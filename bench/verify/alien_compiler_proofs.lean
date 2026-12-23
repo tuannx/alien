@@ -115,67 +115,49 @@ def decodeI32 (bs : UInt8 × UInt8 × UInt8 × UInt8) : Int :=
 
 private theorem uint8_toNat_ofNat_lt {n : Nat} (hn : n < 256) :
     (UInt8.ofNat n).toNat = n := by
-  change (BitVec.ofNat 8 n).toNat = n
-  rw [BitVec.toNat_ofNat]
-  exact Nat.mod_eq_of_lt hn
+  change (BitVec.ofNat 8 n).toNat = n; rw [BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt hn
 
 private theorem le4_reconstruct {u : Nat} (hu : u < 4294967296) :
     (u % 256) + 256 * ((u / 256) % 256) +
-    65536 * ((u / 65536) % 256) + 16777216 * ((u / 16777216) % 256) = u := by
-  omega
+    65536 * ((u / 65536) % 256) + 16777216 * ((u / 16777216) % 256) = u := by omega
 
 /-- Every 4-byte sequence decodes into the signed 32-bit range `[-2^31, 2^31 - 1]`. -/
 theorem decodeI32_fitsI32 (bs : UInt8 × UInt8 × UInt8 × UInt8) :
     fitsI32 (decodeI32 bs) := by
   rcases bs with ⟨b0, b1, b2, b3⟩
-  have h0 : b0.toNat < 256 := b0.toBitVec.isLt
-  have h1 : b1.toNat < 256 := b1.toBitVec.isLt
-  have h2 : b2.toNat < 256 := b2.toBitVec.isLt
-  have h3 : b3.toNat < 256 := b3.toBitVec.isLt
-  unfold decodeI32 fitsI32
+  have h0 : b0.toNat < 256 := b0.toBitVec.isLt; have h1 : b1.toNat < 256 := b1.toBitVec.isLt
+  have h2 : b2.toNat < 256 := b2.toBitVec.isLt; have h3 : b3.toNat < 256 := b3.toBitVec.isLt; unfold decodeI32 fitsI32
   dsimp only [U32_HALF, U32_MOD]
   split <;> omega
 
 /-- Exact round-trip soundness of `xa-chk-i32` + little-endian 4-byte encoding. -/
 theorem decodeI32_encodeI32 (v : Int) (hv : fitsI32 v) :
     decodeI32 (encodeI32 v) = v := by
-  unfold encodeI32 decodeI32
-  dsimp only [U32_HALF, U32_MOD]
-  have hmod_lo : 0 ≤ Int.emod v 4294967296 := Int.emod_nonneg v (by decide)
+  unfold encodeI32 decodeI32; dsimp only [U32_HALF, U32_MOD]
+  have hmod_lo : 0 <= Int.emod v 4294967296 := Int.emod_nonneg v (by decide)
   have hmod_hi : Int.emod v 4294967296 < 4294967296 := Int.emod_lt_of_pos v (by decide)
-  have hu_lt : toU32Nat v < 4294967296 := by
-    dsimp only [toU32Nat, U32_MOD]
-    omega
-  rw [uint8_toNat_ofNat_lt (Nat.mod_lt _ (by decide)),
-      uint8_toNat_ofNat_lt (Nat.mod_lt _ (by decide)),
-      uint8_toNat_ofNat_lt (Nat.mod_lt _ (by decide)),
-      uint8_toNat_ofNat_lt (Nat.mod_lt _ (by decide)),
+  have hu_lt : toU32Nat v < 4294967296 := by dsimp only [toU32Nat, U32_MOD]; omega
+  rw [uint8_toNat_ofNat_lt (Nat.mod_lt _ (by decide)), uint8_toNat_ofNat_lt (Nat.mod_lt _ (by decide)),
+      uint8_toNat_ofNat_lt (Nat.mod_lt _ (by decide)), uint8_toNat_ofNat_lt (Nat.mod_lt _ (by decide)),
       le4_reconstruct hu_lt]
-  have hu_eq : ((toU32Nat v : Nat) : Int) = Int.emod v 4294967296 := by
-    dsimp only [toU32Nat, U32_MOD]
-    omega
+  have hu_eq : ((toU32Nat v : Nat) : Int) = Int.emod v 4294967296 := by dsimp only [toU32Nat, U32_MOD]; omega
   rw [hu_eq]
   rcases hv with ⟨hlo, hhi⟩
-  by_cases hneg : 0 ≤ v
-  · have he : Int.emod v 4294967296 = v := Int.emod_eq_of_lt hneg (by omega)
-    rw [he]
-    split <;> omega
+  by_cases hneg : 0 <= v
+  . have he : Int.emod v 4294967296 = v := Int.emod_eq_of_lt hneg (by omega); rw [he]; split <;> omega
   · have hpos : 0 ≤ v + 4294967296 := by omega
     have hlt  : v + 4294967296 < 4294967296 := by omega
     have he   : Int.emod v 4294967296 = v + 4294967296 := by
       calc Int.emod v 4294967296
           = Int.emod (v + 4294967296) 4294967296 := (Int.add_emod_right v 4294967296).symm
         _ = v + 4294967296 := Int.emod_eq_of_lt hpos hlt
-    rw [he]
-    split <;> omega
+    rw [he]; split <;> omega
 
 /-- Exact RIP-relative `rel32` branch/call/data displacement target resolution
     matching `xa-enc-rel5-raw`, `xa-enc-jcc-raw`, and `xa-enc-ripop-raw`. -/
 theorem rel32_branch_target_exact (target nextPC : Int)
     (h : fitsI32 (target - nextPC)) :
-    nextPC + decodeI32 (encodeI32 (target - nextPC)) = target := by
-  rw [decodeI32_encodeI32 (target - nextPC) h]
-  omega
+    nextPC + decodeI32 (encodeI32 (target - nextPC)) = target := by rw [decodeI32_encodeI32 (target - nextPC) h]; omega
 
 /-- Alien's SIB index guard (`src/xa_ir_asm.aln:1580,1593`): `idx ≠ rsp` (reg 4). -/
 @[simp] def validSIBIdx (idx : Reg) : Bool := decide (idx ≠ .rsp)
@@ -203,13 +185,9 @@ def decodeSIBIdx (rexX sib : UInt8) : Option Reg :=
 
 private theorem rawSIBByte_idx_field (scale : Fin 4) (idx base : Reg) :
     ((rawSIBByte scale idx base).toNat / 8) % 8 = idx.lo := by
-  unfold rawSIBByte
-  have hs : scale.val < 4 := scale.isLt
-  have hi : idx.lo < 8 := Nat.mod_lt _ (by decide)
-  have hb : base.lo < 8 := Nat.mod_lt _ (by decide)
-  have hlt : scale.val * 64 + idx.lo * 8 + base.lo < 256 := by omega
-  rw [uint8_toNat_ofNat_lt hlt]
-  omega
+  unfold rawSIBByte; have hs : scale.val < 4 := scale.isLt; have hi : idx.lo < 8 := Nat.mod_lt _ (by decide)
+  have hb : base.lo < 8 := Nat.mod_lt _ (by decide); have hlt : scale.val * 64 + idx.lo * 8 + base.lo < 256 := by omega
+  rw [uint8_toNat_ofNat_lt hlt]; omega
 
 /-- Alien's `idx ≠ rsp` guard ensures `encodeSIB` NEVER emits the x86-64 "no index"
     `(REX.X = 0, SIB.index = 4)` misencoding, and that the emitted `(REX.X, SIB)`
@@ -217,37 +195,28 @@ private theorem rawSIBByte_idx_field (scale : Fin 4) (idx base : Reg) :
 theorem sib_guard_forbids_rsp (scale : Fin 4) (idx base : Reg) (rexX sib : UInt8)
     (h : encodeSIB scale idx base = some (rexX, sib)) :
     idx ≠ .rsp ∧ ¬ isNoIndexSIB rexX sib ∧ decodeSIBIdx rexX sib = some idx := by
-  unfold encodeSIB at h
-  by_cases hrsp : idx = .rsp
-  · subst hrsp; simp at h
+  unfold encodeSIB at h; by_cases hrsp : idx = .rsp; . subst hrsp; simp at h
   · have hv : validSIBIdx idx = true := by simp [hrsp]
-    rw [hv] at h
-    simp only [ite_true, Option.some.injEq, Prod.mk.injEq] at h
+    rw [hv] at h; simp only [ite_true, Option.some.injEq, Prod.mk.injEq] at h
     rcases h with ⟨rfl, rfl⟩
-    have hfld := rawSIBByte_idx_field scale idx base
-    refine ⟨hrsp, ?_, ?_⟩
+    have hfld := rawSIBByte_idx_field scale idx base; refine .intro hrsp (.intro ?_ ?_)
     · intro hno
       rcases hno with ⟨hx0, hil4⟩
-      rw [hfld] at hil4
-      cases idx <;> simp at hrsp hx0 hil4
-    · unfold decodeSIBIdx
-      dsimp only
-      rw [hfld]
-      cases idx <;> simp_all
+      rw [hfld] at hil4; cases idx <;> simp at hrsp hx0 hil4
+    . unfold decodeSIBIdx; dsimp only; rw [hfld]; cases idx <;> simp_all
 
 /-- Explicit rejection of `rsp` as a SIB index register. -/
 theorem encodeSIB_rsp_none (scale : Fin 4) (base : Reg) :
-    encodeSIB scale .rsp base = none := by
-  rfl
+    encodeSIB scale .rsp base = none := by rfl
 
 /-- `r12` (`code = 12`, `REX.X = 1`, `SIB.index = 4`) IS a valid x86-64 SIB index
     and is accepted by Alien's guard (matching ISA semantics). -/
 theorem encodeSIB_r12_valid (scale : Fin 4) (base : Reg) :
     ∃ rexX sib, encodeSIB scale .r12 base = some (rexX, sib) ∧
       ¬ isNoIndexSIB rexX sib ∧ decodeSIBIdx rexX sib = some .r12 := by
-  refine ⟨UInt8.ofNat 1, rawSIBByte scale .r12 base, rfl, ?_⟩
+  refine .intro (UInt8.ofNat 1) (.intro (rawSIBByte scale .r12 base) (.intro rfl ?_))
   have h := sib_guard_forbids_rsp scale .r12 base (UInt8.ofNat 1) (rawSIBByte scale .r12 base) rfl
-  exact ⟨h.2.1, h.2.2⟩
+  exact .intro h.2.1 h.2.2
 
 /-- Architectural x86-64 arithmetic status flags (`RFLAGS`). -/
 structure RFlags where
@@ -304,14 +273,12 @@ def encodeMovRI (imm : Int) : MovRIEncoding :=
 
 /-- Because `xa-u32-fits` accepts `0`, `xa-enc-movri-raw` encodes `mov-ri dst 0`
     as `mov r32, 0` (never `xor r32, r32`), preserving `RFLAGS` before `cmovcc`/`jcc`. -/
-theorem encodeMovRI_zero_uses_movImm32 : encodeMovRI 0 = .movImm32 0 := by
-  decide
+theorem encodeMovRI_zero_uses_movImm32 : encodeMovRI 0 = .movImm32 0 := by decide
 
 /-- `mov r32, 0` zeroes `dst` while strictly preserving every bit of `RFLAGS`. -/
 theorem mov_zero_preserves_rflags (dst : Reg) (st : CPUState) :
     (execMovImm32 dst 0 st).rflags = st.rflags ∧
-    (execMovImm32 dst 0 st).regs dst = 0 := by
-  simp [execMovImm32]
+    (execMovImm32 dst 0 st).regs dst = 0 := by simp [execMovImm32]
 
 /-- Counterexample: `xor r32, r32` clobbers `RFLAGS` (e.g. forcing `ZF = true, CF = false`),
     breaking flag-dependent sequences such as `cmp` -> `mov-ri r, 0` -> `cmovcc`/`jcc`. -/
@@ -356,11 +323,9 @@ def Word.reloc (σ : Addr → Addr) : Word → Word
   | .nil   => true
   | .ptr _ => false
 
-@[simp] theorem Word.reloc_id (w : Word) : w.reloc id = w := by
-  cases w <;> rfl
+@[simp] theorem Word.reloc_id (w : Word) : w.reloc id = w := by cases w <;> rfl
 
-theorem Word.reloc_id_fun (w : Word) : w.reloc (fun a => a) = w := by
-  cases w <;> rfl
+theorem Word.reloc_id_fun (w : Word) : w.reloc (fun a => a) = w := by cases w <;> rfl
 
 theorem Word.reloc_comp (τ σ : Addr → Addr) (w : Word) :
     (w.reloc σ).reloc τ = w.reloc (fun a => τ (σ a)) := by
@@ -368,7 +333,7 @@ theorem Word.reloc_comp (τ σ : Addr → Addr) (w : Word) :
 
 theorem Word.reloc_of_isNonPtr {w : Word} (σ : Addr → Addr) (h : w.isNonPtr = true) :
     w.reloc σ = w := by
-  cases w <;> simp at h ⊢
+  cases w <;> simp at h |-
 
 /-- Function injectivity (Init-only, no Mathlib). -/
 def Injective {α β : Type} (f : α → β) : Prop :=
@@ -389,9 +354,7 @@ structure GCReloc where
   inv_fwd : ∀ b a, inv b = some a → fwd a = b
 
 theorem GCReloc.fwd_injective (g : GCReloc) : Injective g.fwd := by
-  intro x y h
-  have h1 : g.inv (g.fwd x) = g.inv (g.fwd y) := congrArg g.inv h
-  rw [g.fwd_inv, g.fwd_inv] at h1
+  intro x y h; have h1 : g.inv (g.fwd x) = g.inv (g.fwd y) := congrArg g.inv h; rw [g.fwd_inv, g.fwd_inv] at h1
   exact Option.some.inj h1
 
 /-- Identity GC relocation (fast-path bump allocation without collection). -/
@@ -433,10 +396,7 @@ def HeapReloc (σ : Addr → Addr) (H₁ H₂ : Heap) : Prop :=
   ∀ a : Addr, (H₁ a).map (fun p => (p.1.reloc σ, p.2.reloc σ)) = H₂ (σ a)
 
 theorem relocHeap_id (H : Heap) : relocHeap GCReloc.id H = H := by
-  funext b
-  unfold relocHeap GCReloc.id
-  dsimp only
-  cases hb : H b with
+  funext b; unfold relocHeap GCReloc.id; dsimp only; cases hb : H b with
   | none => rfl
   | some p =>
       rcases p with ⟨c, d⟩
@@ -444,18 +404,10 @@ theorem relocHeap_id (H : Heap) : relocHeap GCReloc.id H = H := by
 
 theorem relocHeap_preserves_heapReloc (g : GCReloc) (H : Heap) :
     HeapReloc g.fwd H (relocHeap g H) := by
-  refine ⟨g.fwd_injective, ?_⟩
-  intro a
-  unfold relocHeap
-  rw [g.fwd_inv]
-  dsimp only
-  cases H a <;> rfl
+  refine .intro g.fwd_injective ?_; intro a; unfold relocHeap; rw [g.fwd_inv]; dsimp only; cases H a <;> rfl
 
 theorem heapReloc_id (H : Heap) : HeapReloc id H H := by
-  refine ⟨fun _ _ h => h, ?_⟩
-  intro a
-  dsimp only [id]
-  cases hb : H a with
+  refine .intro (fun _ _ h => h) ?_; intro a; dsimp only [id]; cases hb : H a with
   | none => rfl
   | some p =>
       rcases p with ⟨c, d⟩
@@ -465,10 +417,9 @@ theorem heapReloc_comp {σ τ : Addr → Addr} {H₁ H₂ H₃ : Heap}
     (h1 : HeapReloc σ H₁ H₂) (h2 : HeapReloc τ H₂ H₃) :
     HeapReloc (fun a => τ (σ a)) H₁ H₃ := by
   refine ⟨fun x y hxy => h1.1 x y (h2.1 (σ x) (σ y) hxy), ?_⟩
-  intro a
-  have ha1 := h1.2 a
+  intro a; have ha1 := h1.2 a
   have ha2 := h2.2 (σ a)
-  rw [← ha2, ← ha1]
+  rw [<- ha2, <- ha1]
   cases H₁ a with
   | none => rfl
   | some p =>
@@ -517,11 +468,9 @@ def removeReg (r : Reg) (rs : List Reg) : List Reg :=
 
 theorem mem_insertReg (x r : Reg) (rs : List Reg) :
     x ∈ insertReg r rs ↔ x = r ∨ x ∈ rs := by
-  unfold insertReg
-  split
+  unfold insertReg; split
   · next h =>
-      constructor
-      · intro hx; exact Or.inr hx
+      constructor; . intro hx; exact Or.inr hx
       · intro hx; rcases hx with rfl | hx <;> assumption
   · simp
 
@@ -588,9 +537,7 @@ def NonPtrSafe {nslots : Nat} (ptrRegs : List Reg) (s : MachState nslots) : Prop
   ∀ r : Reg, r ∉ ptrRegs → (s.regs r).isNonPtr = true
 
 theorem nonPtrSafe_allRegs {nslots : Nat} (s : MachState nslots) :
-    NonPtrSafe allRegs s := by
-  intro r hr
-  exact absurd (mem_allRegs r) hr
+    NonPtrSafe allRegs s := by intro r hr; exact absurd (mem_allRegs r) hr
 
 /-- State relocation relation on live registers `L`, all GC-traced stack slots, and heap. -/
 def StateReloc {nslots : Nat} (L : List Reg) (σ : Addr → Addr)
@@ -602,9 +549,8 @@ def StateReloc {nslots : Nat} (L : List Reg) (σ : Addr → Addr)
 
 theorem stateReloc_id {nslots : Nat} (L : List Reg) (s : MachState nslots) :
     StateReloc L id s s := by
-  refine ⟨heapReloc_id s.heap, ?_, ?_, rfl⟩
-  · intro k; exact (Word.reloc_id _).symm
-  · intro r _; exact (Word.reloc_id _).symm
+  refine .intro (heapReloc_id s.heap) (.intro ?_ (.intro ?_ rfl)); . intro k; exact (Word.reloc_id _).symm
+  . intro r _; exact (Word.reloc_id _).symm
 
 /-- Single-step operational semantics of `IRInstr`.
     At `callAlloc`, `rt_b_cons` saves args `rdi, rsi`, invokes Cheney GC `g` on the heap
@@ -694,77 +640,60 @@ theorem gc_relocation_commutes_step
   rcases hrel with ⟨hheap, hslots, hregs, hhalt⟩
   cases instr with
   | movRR dst src =>
-      simp only [stepIR, Option.some.injEq] at hstep
-      subst hstep
+      simp only [stepIR, Option.some.injEq] at hstep; subst hstep
       refine ⟨{ s₂ with regs := setReg s₂.regs dst (s₂.regs src) }, rfl, ?_, ?_⟩
       · refine ⟨hheap, hslots, ?_, hhalt⟩
-        intro r hr
-        by_cases hrd : r = dst
+        intro r hr; by_cases hrd : r = dst
         · subst hrd
           simp only [setReg, ite_true]
           exact hregs src ((mem_insertReg src src _).mpr (Or.inl rfl))
         · simp only [setReg, hrd, ite_false]
           exact hregs r ((mem_insertReg r src _).mpr (Or.inr ((mem_removeReg r dst _).mpr ⟨hr, hrd⟩)))
       · intro r hr
-        dsimp only [nextPtrRegs] at hr
-        split at hr
+        dsimp only [nextPtrRegs] at hr; split at hr
         · next hsrc =>
             rw [mem_insertReg] at hr
             have hrd : r ≠ dst := fun h => hr (Or.inl h)
             have hrp : r ∉ ptrRegs := fun h => hr (Or.inr h)
-            simp only [setReg, hrd, ite_false]
-            exact hnp r hrp
+            simp only [setReg, hrd, ite_false]; exact hnp r hrp
         · next hsrc =>
             by_cases hrd : r = dst
-            · subst hrd
-              simp only [setReg, ite_true]
-              exact hnp src hsrc
+            . subst hrd; simp only [setReg, ite_true]; exact hnp src hsrc
             · have hrp : r ∉ ptrRegs := fun h => hr ((mem_removeReg r dst _).mpr ⟨h, hrd⟩)
-              simp only [setReg, hrd, ite_false]
-              exact hnp r hrp
+              simp only [setReg, hrd, ite_false]; exact hnp r hrp
   | loadImm dst imm =>
-      simp only [stepIR, Option.some.injEq] at hstep
-      subst hstep
+      simp only [stepIR, Option.some.injEq] at hstep; subst hstep
       refine ⟨{ s₂ with regs := setReg s₂.regs dst (.fix imm) }, rfl, ?_, ?_⟩
       · refine ⟨hheap, hslots, ?_, hhalt⟩
-        intro r hr
-        by_cases hrd : r = dst
-        · subst hrd; simp [setReg]
+        intro r hr; by_cases hrd : r = dst
+        . subst hrd; simp [setReg]
         · simp only [setReg, hrd, ite_false]
           exact hregs r ((mem_removeReg r dst _).mpr ⟨hr, hrd⟩)
       · intro r hr
         by_cases hrd : r = dst
-        · subst hrd; simp [setReg]
+        . subst hrd; simp [setReg]
         · have hrp : r ∉ ptrRegs := fun h => hr ((mem_removeReg r dst _).mpr ⟨h, hrd⟩)
-          simp only [setReg, hrd, ite_false]
-          exact hnp r hrp
+          simp only [setReg, hrd, ite_false]; exact hnp r hrp
   | loadNil dst =>
-      simp only [stepIR, Option.some.injEq] at hstep
-      subst hstep
+      simp only [stepIR, Option.some.injEq] at hstep; subst hstep
       refine ⟨{ s₂ with regs := setReg s₂.regs dst .nil }, rfl, ?_, ?_⟩
       · refine ⟨hheap, hslots, ?_, hhalt⟩
-        intro r hr
-        by_cases hrd : r = dst
-        · subst hrd; simp [setReg]
+        intro r hr; by_cases hrd : r = dst
+        . subst hrd; simp [setReg]
         · simp only [setReg, hrd, ite_false]
           exact hregs r ((mem_removeReg r dst _).mpr ⟨hr, hrd⟩)
       · intro r hr
         by_cases hrd : r = dst
-        · subst hrd; simp [setReg]
+        . subst hrd; simp [setReg]
         · have hrp : r ∉ ptrRegs := fun h => hr ((mem_removeReg r dst _).mpr ⟨h, hrd⟩)
-          simp only [setReg, hrd, ite_false]
-          exact hnp r hrp
+          simp only [setReg, hrd, ite_false]; exact hnp r hrp
   | loadSlot dst slot =>
-      have hsl : slot < nslots := by
-        simp only [safepointSafe, decide_eq_true_eq] at hsafe
-        exact hsafe
-      simp only [stepIR, hsl, dite_true, Option.some.injEq] at hstep
-      subst hstep
+      have hsl : slot < nslots := by simp only [safepointSafe, decide_eq_true_eq] at hsafe; exact hsafe
+      simp only [stepIR, hsl, dite_true, Option.some.injEq] at hstep; subst hstep
       refine ⟨{ s₂ with regs := setReg s₂.regs dst (s₂.slots ⟨slot, hsl⟩) }, ?_, ?_, ?_⟩
-      · simp [stepIR, hsl]
+      . simp [stepIR, hsl]
       · refine ⟨hheap, hslots, ?_, hhalt⟩
-        intro r hr
-        by_cases hrd : r = dst
+        intro r hr; by_cases hrd : r = dst
         · subst hrd
           simp only [setReg, ite_true]
           exact hslots ⟨slot, hsl⟩
@@ -773,27 +702,19 @@ theorem gc_relocation_commutes_step
       · intro r hr
         have hrd : r ≠ dst := fun h => hr ((mem_insertReg r dst _).mpr (Or.inl h))
         have hrp : r ∉ ptrRegs := fun h => hr ((mem_insertReg r dst _).mpr (Or.inr h))
-        simp only [setReg, hrd, ite_false]
-        exact hnp r hrp
+        simp only [setReg, hrd, ite_false]; exact hnp r hrp
   | storeSlot slot src =>
-      have hsl : slot < nslots := by
-        simp only [safepointSafe, decide_eq_true_eq] at hsafe
-        exact hsafe
-      simp only [stepIR, hsl, dite_true, Option.some.injEq] at hstep
-      subst hstep
+      have hsl : slot < nslots := by simp only [safepointSafe, decide_eq_true_eq] at hsafe; exact hsafe
+      simp only [stepIR, hsl, dite_true, Option.some.injEq] at hstep; subst hstep
       refine ⟨{ s₂ with slots := setSlot s₂.slots ⟨slot, hsl⟩ (s₂.regs src) }, ?_, ?_, ?_⟩
-      · simp [stepIR, hsl]
+      . simp [stepIR, hsl]
       · refine ⟨hheap, ?_, ?_, hhalt⟩
         · intro k
           by_cases hk : k = ⟨slot, hsl⟩
-          · subst hk
-            simp only [setSlot, ite_true]
-            exact hregs src ((mem_insertReg src src _).mpr (Or.inl rfl))
-          · simp only [setSlot, hk, ite_false]
-            exact hslots k
-        · intro r hr
-          exact hregs r ((mem_insertReg r src _).mpr (Or.inr hr))
-      · exact hnp
+          . subst hk; simp only [setSlot, ite_true]; exact hregs src ((mem_insertReg src src _).mpr (Or.inl rfl))
+          . simp only [setSlot, hk, ite_false]; exact hslots k
+        . intro r hr; exact hregs r ((mem_insertReg r src _).mpr (Or.inr hr))
+      . exact hnp
   | addFx dst src =>
       unfold stepIR at hstep
       have hdst : s₂.regs dst = (s₁.regs dst).reloc σ :=
@@ -808,23 +729,19 @@ theorem gc_relocation_commutes_step
           | nil => simp [h1, h2] at hstep
           | ptr _ => simp [h1, h2] at hstep
           | fix b =>
-              simp only [h1, h2, Option.some.injEq] at hstep
-              subst hstep
-              rw [h1] at hdst; rw [h2] at hsrc
+              simp only [h1, h2, Option.some.injEq] at hstep; subst hstep; rw [h1] at hdst; rw [h2] at hsrc
               refine ⟨{ s₂ with regs := setReg s₂.regs dst (.fix (a + b)) }, ?_, ?_, ?_⟩
-              · simp [stepIR, hdst, hsrc]
+              . simp [stepIR, hdst, hsrc]
               · refine ⟨hheap, hslots, ?_, hhalt⟩
-                intro r hr
-                by_cases hrd : r = dst
-                · subst hrd; simp [setReg]
+                intro r hr; by_cases hrd : r = dst
+                . subst hrd; simp [setReg]
                 · simp only [setReg, hrd, ite_false]
                   exact hregs r ((mem_insertReg r dst _).mpr (Or.inr ((mem_insertReg r src _).mpr (Or.inr hr))))
               · intro r hr
                 by_cases hrd : r = dst
-                · subst hrd; simp [setReg]
+                . subst hrd; simp [setReg]
                 · have hrp : r ∉ ptrRegs := fun h => hr ((mem_removeReg r dst _).mpr ⟨h, hrd⟩)
-                  simp only [setReg, hrd, ite_false]
-                  exact hnp r hrp
+                  simp only [setReg, hrd, ite_false]; exact hnp r hrp
   | addImm dst imm =>
       unfold stepIR at hstep
       have hdst : s₂.regs dst = (s₁.regs dst).reloc σ :=
@@ -833,23 +750,18 @@ theorem gc_relocation_commutes_step
       | nil => simp [h1] at hstep
       | ptr _ => simp [h1] at hstep
       | fix a =>
-          simp only [h1, Option.some.injEq] at hstep
-          subst hstep
-          rw [h1] at hdst
+          simp only [h1, Option.some.injEq] at hstep; subst hstep; rw [h1] at hdst
           refine ⟨{ s₂ with regs := setReg s₂.regs dst (.fix (a + imm)) }, ?_, ?_, ?_⟩
-          · simp [stepIR, hdst]
+          . simp [stepIR, hdst]
           · refine ⟨hheap, hslots, ?_, hhalt⟩
-            intro r hr
-            by_cases hrd : r = dst
-            · subst hrd; simp [setReg]
-            · simp only [setReg, hrd, ite_false]
-              exact hregs r ((mem_insertReg r dst _).mpr (Or.inr hr))
+            intro r hr; by_cases hrd : r = dst
+            . subst hrd; simp [setReg]
+            . simp only [setReg, hrd, ite_false]; exact hregs r ((mem_insertReg r dst _).mpr (Or.inr hr))
           · intro r hr
             by_cases hrd : r = dst
-            · subst hrd; simp [setReg]
+            . subst hrd; simp [setReg]
             · have hrp : r ∉ ptrRegs := fun h => hr ((mem_removeReg r dst _).mpr ⟨h, hrd⟩)
-              simp only [setReg, hrd, ite_false]
-              exact hnp r hrp
+              simp only [setReg, hrd, ite_false]; exact hnp r hrp
   | loadCar dst ptr =>
       unfold stepIR at hstep
       have hptr : s₂.regs ptr = (s₁.regs ptr).reloc σ :=
@@ -862,26 +774,20 @@ theorem gc_relocation_commutes_step
           | none => simp [hp, hh] at hstep
           | some cell =>
               rcases cell with ⟨c, d⟩
-              simp only [hp, hh, Option.some.injEq] at hstep
-              subst hstep
-              rw [hp] at hptr
+              simp only [hp, hh, Option.some.injEq] at hstep; subst hstep; rw [hp] at hptr
               have hh2 : s₂.heap (σ a) = some (c.reloc σ, d.reloc σ) := by
-                have := hheap.2 a
-                rw [hh] at this
-                exact this.symm
+                have := hheap.2 a; rw [hh] at this; exact this.symm
               refine ⟨{ s₂ with regs := setReg s₂.regs dst (c.reloc σ) }, ?_, ?_, ?_⟩
-              · simp [stepIR, hptr, hh2]
+              . simp [stepIR, hptr, hh2]
               · refine ⟨hheap, hslots, ?_, hhalt⟩
-                intro r hr
-                by_cases hrd : r = dst
-                · subst hrd; simp [setReg]
+                intro r hr; by_cases hrd : r = dst
+                . subst hrd; simp [setReg]
                 · simp only [setReg, hrd, ite_false]
                   exact hregs r ((mem_insertReg r ptr _).mpr (Or.inr ((mem_removeReg r dst _).mpr ⟨hr, hrd⟩)))
               · intro r hr
                 have hrd : r ≠ dst := fun h => hr ((mem_insertReg r dst _).mpr (Or.inl h))
                 have hrp : r ∉ ptrRegs := fun h => hr ((mem_insertReg r dst _).mpr (Or.inr h))
-                simp only [setReg, hrd, ite_false]
-                exact hnp r hrp
+                simp only [setReg, hrd, ite_false]; exact hnp r hrp
   | loadCdr dst ptr =>
       unfold stepIR at hstep
       have hptr : s₂.regs ptr = (s₁.regs ptr).reloc σ :=
@@ -894,26 +800,20 @@ theorem gc_relocation_commutes_step
           | none => simp [hp, hh] at hstep
           | some cell =>
               rcases cell with ⟨c, d⟩
-              simp only [hp, hh, Option.some.injEq] at hstep
-              subst hstep
-              rw [hp] at hptr
+              simp only [hp, hh, Option.some.injEq] at hstep; subst hstep; rw [hp] at hptr
               have hh2 : s₂.heap (σ a) = some (c.reloc σ, d.reloc σ) := by
-                have := hheap.2 a
-                rw [hh] at this
-                exact this.symm
+                have := hheap.2 a; rw [hh] at this; exact this.symm
               refine ⟨{ s₂ with regs := setReg s₂.regs dst (d.reloc σ) }, ?_, ?_, ?_⟩
-              · simp [stepIR, hptr, hh2]
+              . simp [stepIR, hptr, hh2]
               · refine ⟨hheap, hslots, ?_, hhalt⟩
-                intro r hr
-                by_cases hrd : r = dst
-                · subst hrd; simp [setReg]
+                intro r hr; by_cases hrd : r = dst
+                . subst hrd; simp [setReg]
                 · simp only [setReg, hrd, ite_false]
                   exact hregs r ((mem_insertReg r ptr _).mpr (Or.inr ((mem_removeReg r dst _).mpr ⟨hr, hrd⟩)))
               · intro r hr
                 have hrd : r ≠ dst := fun h => hr ((mem_insertReg r dst _).mpr (Or.inl h))
                 have hrp : r ∉ ptrRegs := fun h => hr ((mem_insertReg r dst _).mpr (Or.inr h))
-                simp only [setReg, hrd, ite_false]
-                exact hnp r hrp
+                simp only [setReg, hrd, ite_false]; exact hnp r hrp
   | leaSIB dst base idx scale disp =>
       unfold stepIR at hstep
       have hbase : s₂.regs base = (s₁.regs base).reloc σ :=
@@ -928,42 +828,32 @@ theorem gc_relocation_commutes_step
           | nil => simp [h1, h2] at hstep
           | ptr _ => simp [h1, h2] at hstep
           | fix i =>
-              simp only [h1, h2, Option.some.injEq] at hstep
-              subst hstep
-              rw [h1] at hbase; rw [h2] at hidx
+              simp only [h1, h2, Option.some.injEq] at hstep; subst hstep; rw [h1] at hbase; rw [h2] at hidx
               refine ⟨{ s₂ with regs := setReg s₂.regs dst (.fix (b + i * Int.ofNat (2 ^ scale.val) + disp)) }, ?_, ?_, ?_⟩
-              · simp [stepIR, hbase, hidx]
+              . simp [stepIR, hbase, hidx]
               · refine ⟨hheap, hslots, ?_, hhalt⟩
-                intro r hr
-                by_cases hrd : r = dst
-                · subst hrd; simp [setReg]
+                intro r hr; by_cases hrd : r = dst
+                . subst hrd; simp [setReg]
                 · simp only [setReg, hrd, ite_false]
                   exact hregs r ((mem_insertReg r base _).mpr (Or.inr ((mem_insertReg r idx _).mpr
                     (Or.inr ((mem_removeReg r dst _).mpr ⟨hr, hrd⟩)))))
               · intro r hr
                 by_cases hrd : r = dst
-                · subst hrd; simp [setReg]
+                . subst hrd; simp [setReg]
                 · have hrp : r ∉ ptrRegs := fun h => hr ((mem_removeReg r dst _).mpr ⟨h, hrd⟩)
-                  simp only [setReg, hrd, ite_false]
-                  exact hnp r hrp
+                  simp only [setReg, hrd, ite_false]; exact hnp r hrp
   | jmpRel _ =>
-      simp only [stepIR, Option.some.injEq] at hstep
-      subst hstep
+      simp only [stepIR, Option.some.injEq] at hstep; subst hstep
       exact ⟨s₂, rfl, ⟨hheap, hslots, hregs, hhalt⟩, hnp⟩
   | callAlloc =>
-      unfold stepIR at hstep
-      dsimp only at hstep
-      rw [relocHeap_id] at hstep
-      split at hstep
+      unfold stepIR at hstep; dsimp only at hstep; rw [relocHeap_id] at hstep; split at hstep
       · next hfree1 =>
-          simp only [Option.some.injEq] at hstep
-          subst hstep
+          simp only [Option.some.injEq] at hstep; subst hstep
           have hrel_g : HeapReloc (fun a => g.fwd (σ a)) s₁.heap (relocHeap g s₂.heap) :=
             heapReloc_comp hheap (relocHeap_preserves_heapReloc g s₂.heap)
           have hfree2 : relocHeap g s₂.heap (g.fwd (σ a₁)) = none := by
             have := hrel_g.2 a₁
-            rw [hfree1] at this
-            exact this.symm
+            rw [hfree1] at this; exact this.symm
           have hrdi : s₂.regs .rdi = (s₁.regs .rdi).reloc σ :=
             hregs .rdi ((mem_insertReg .rdi .rdi _).mpr (Or.inl rfl))
           have hrsi : s₂.regs .rsi = (s₁.regs .rsi).reloc σ :=
@@ -973,40 +863,32 @@ theorem gc_relocation_commutes_step
                   , heap   := writeHeap (relocHeap g s₂.heap) (g.fwd (σ a₁))
                                 ((s₂.regs .rdi).reloc g.fwd, (s₂.regs .rsi).reloc g.fwd)
                   , halted := s₂.halted }, ?_, ?_, ?_⟩
-          · unfold stepIR
-            dsimp only
-            rw [hfree2]
-            simp
+          . unfold stepIR; dsimp only; rw [hfree2]; simp
           · refine ⟨?_, ?_, ?_, hhalt⟩
             · refine ⟨hrel_g.1, ?_⟩
-              intro a
-              dsimp only [stepReloc]
+              intro a; dsimp only [stepReloc]
               by_cases ha : a = a₁
               · subst ha
-                simp only [writeHeap, ite_true, Option.map_some]
-                rw [hrdi, hrsi]
+                simp only [writeHeap, ite_true, Option.map_some]; rw [hrdi, hrsi]
                 have hcar_id : (s₁.regs .rdi).reloc GCReloc.id.fwd = s₁.regs .rdi := Word.reloc_id_fun _
                 have hcdr_id : (s₁.regs .rsi).reloc GCReloc.id.fwd = s₁.regs .rsi := Word.reloc_id_fun _
                 rw [hcar_id, hcdr_id, Word.reloc_comp, Word.reloc_comp]
               · have hne : g.fwd (σ a) ≠ g.fwd (σ a₁) := fun h => ha (hrel_g.1 a a₁ h)
-                simp only [writeHeap, ha, hne, ite_false]
-                exact hrel_g.2 a
+                simp only [writeHeap, ha, hne, ite_false]; exact hrel_g.2 a
             · intro k
-              dsimp only [stepReloc]
-              rw [hslots k, Word.reloc_comp]
+              dsimp only [stepReloc]; rw [hslots k, Word.reloc_comp]
               have hk_id : (s₁.slots k).reloc GCReloc.id.fwd = s₁.slots k := Word.reloc_id_fun _
               rw [hk_id]
             · intro r hr
-              dsimp only [stepReloc]
-              by_cases hrax : r = .rax
-              · subst hrax; simp [setReg]
+              dsimp only [stepReloc]; by_cases hrax : r = .rax
+              . subst hrax; simp [setReg]
               · simp only [setReg, hrax, ite_false]
                 have hsafe_all : ∀ x ∈ liveAfter, x = .rax ∨ x ∉ ptrRegs := by
                   simpa [safepointSafe, List.all_eq_true] using hsafe
                 have hr_nonptr_reg : r ∉ ptrRegs := by
                   rcases hsafe_all r hr with heq | hnot
-                  · exact absurd heq hrax
-                  · exact hnot
+                  . exact absurd heq hrax
+                  . exact hnot
                 have hnonptr : (s₁.regs r).isNonPtr = true := hnp r hr_nonptr_reg
                 have hmem_before : r ∈ liveBefore .callAlloc liveAfter :=
                   (mem_insertReg r .rdi _).mpr (Or.inr ((mem_insertReg r .rsi _).mpr
@@ -1017,16 +899,13 @@ theorem gc_relocation_commutes_step
           · intro r hr
             have hrax : r ≠ .rax := fun h => hr ((mem_insertReg r .rax _).mpr (Or.inl h))
             have hrp  : r ∉ ptrRegs := fun h => hr ((mem_insertReg r .rax _).mpr (Or.inr h))
-            simp only [setReg, hrax, ite_false]
-            exact hnp r hrp
-      · simp at hstep
+            simp only [setReg, hrax, ite_false]; exact hnp r hrp
+      . simp at hstep
   | ret =>
-      simp only [stepIR, Option.some.injEq] at hstep
-      subst hstep
+      simp only [stepIR, Option.some.injEq] at hstep; subst hstep
       refine ⟨{ s₂ with halted := true }, rfl, ?_, hnp⟩
       refine ⟨hheap, hslots, ?_, rfl⟩
-      intro r hr
-      exact hregs r ((mem_insertReg r .rax _).mpr (Or.inr hr))
+      intro r hr; exact hregs r ((mem_insertReg r .rax _).mpr (Or.inr hr))
 
 /-- Whole-sequence safepoint & slot-bounds invariant (Prop). -/
 def allSafepointsSafeFrom (nslots : Nat) (ptrRegs liveEnd : List Reg) : List IRInstr → Prop
@@ -1053,7 +932,7 @@ private theorem safepointSafe_of_prop {nslots : Nat} {ptrRegs liveAfter : List R
          | .storeSlot slot _ => slot < nslots
          | _                 => True) :
     safepointSafe nslots ptrRegs liveAfter instr = true := by
-  cases instr <;> simp [safepointSafe, List.all_eq_true] at h ⊢ <;> exact h
+  cases instr <;> simp [safepointSafe, List.all_eq_true] at h |- <;> exact h
 
 /-- Helper extracting next fresh address from schedule (defaults to `0`). -/
 @[simp] def headAddr : List Addr → Addr
@@ -1107,8 +986,7 @@ private theorem gc_relocation_commutes_exec_aux
       StateReloc liveEnd σ' s₁' s₂' := by
   induction code generalizing addrs gcs ptrRegs σ s₁ s₂ with
   | nil =>
-      simp only [execNoGC, Option.some.injEq] at hexec
-      subst hexec
+      simp only [execNoGC, Option.some.injEq] at hexec; subst hexec
       exact ⟨s₂, σ, rfl, hrel⟩
   | cons instr rest ih =>
       rcases hsafe with ⟨hhead, hrest⟩
@@ -1116,8 +994,7 @@ private theorem gc_relocation_commutes_exec_aux
       cases hst : stepIR nslots instr s₁ GCReloc.id (headAddr addrs) with
       | none => rw [hst] at hexec; cases hexec
       | some s₁_mid =>
-          rw [hst] at hexec
-          have hsb := safepointSafe_of_prop hhead
+          rw [hst] at hexec; have hsb := safepointSafe_of_prop hhead
           rcases gc_relocation_commutes_step instr ptrRegs (liveBeforeSeq rest liveEnd)
             σ (headGC gcs) (headAddr addrs) s₁ s₂ s₁_mid hrel hnp hsb hst with
             ⟨s₂_mid, hst2, hrel_mid, hnp_mid⟩
@@ -1125,9 +1002,7 @@ private theorem gc_relocation_commutes_exec_aux
             (stepReloc instr σ (headGC gcs)) s₁_mid s₂_mid hrel_mid hnp_mid hrest hexec with
             ⟨s₂', σ', hex2, hrel_end⟩
           refine ⟨s₂', σ', ?_, hrel_end⟩
-          dsimp only [execWithGC]
-          rw [hst2]
-          exact hex2
+          dsimp only [execWithGC]; rw [hst2]; exact hex2
 
 /-- Multi-step GC relocation commutation:
     for ANY `allSafepointsSafe` IR sequence and ANY initial machine state `s`,
@@ -1187,15 +1062,11 @@ theorem unspilled_reg_root_dangles_after_gc :
            , heap := writeHeap (relocHeap GCReloc.id unspilledInitState.heap) 1
                        ((unspilledInitState.regs .rdi).reloc GCReloc.id.fwd,
                         (unspilledInitState.regs .rsi).reloc GCReloc.id.fwd)
-           , halted := false } := by
-    dsimp only [stepIR]
-    rw [hfree_id]
-    rfl
+           , halted := false } := by dsimp only [stepIR]; rw [hfree_id]; rfl
   have hcell0_id : writeHeap (relocHeap GCReloc.id unspilledInitState.heap) 1
                      ((unspilledInitState.regs .rdi).reloc GCReloc.id.fwd,
-                      (unspilledInitState.regs .rsi).reloc GCReloc.id.fwd) 0
-                   = some (.fix 10, .fix 20) := by
-    simp [writeHeap, relocHeap, GCReloc.id, unspilledInitState]
+                       (unspilledInitState.regs .rsi).reloc GCReloc.id.fwd) 0 = some (.fix 10,
+                       .fix 20) := by simp [writeHeap, relocHeap, GCReloc.id, unspilledInitState]
   have hfree_gc : relocHeap (cheneyShift 100) unspilledInitState.heap 101 = none := by
     simp [relocHeap, cheneyShift, unspilledInitState]
   have hstep_gc : stepIR 1 .callAlloc unspilledInitState (cheneyShift 100) 101 =
@@ -1204,10 +1075,7 @@ theorem unspilled_reg_root_dangles_after_gc :
            , heap := writeHeap (relocHeap (cheneyShift 100) unspilledInitState.heap) 101
                        ((unspilledInitState.regs .rdi).reloc (cheneyShift 100).fwd,
                         (unspilledInitState.regs .rsi).reloc (cheneyShift 100).fwd)
-           , halted := false } := by
-    dsimp only [stepIR]
-    rw [hfree_gc]
-    rfl
+           , halted := false } := by dsimp only [stepIR]; rw [hfree_gc]; rfl
   have h0_gc : writeHeap (relocHeap (cheneyShift 100) unspilledInitState.heap) 101
                  ((unspilledInitState.regs .rdi).reloc (cheneyShift 100).fwd,
                   (unspilledInitState.regs .rsi).reloc (cheneyShift 100).fwd) 0 = none := by
@@ -1220,39 +1088,25 @@ theorem unspilled_reg_root_dangles_after_gc :
                    (unspilledInitState.regs .rsi).reloc (cheneyShift 100).fwd)
       , halted := false } GCReloc.id 102 = none := by
     dsimp only [stepIR]
-    have hrbx : setReg unspilledInitState.regs .rax (.ptr 101) .rbx = .ptr 0 := by
-      simp [setReg, unspilledInitState]
-    rw [hrbx]
-    dsimp only
-    rw [h0_gc]
-  refine ⟨?_, ?_, ?_, ?_⟩
+    have hrbx : setReg unspilledInitState.regs .rax (.ptr 101) .rbx = .ptr 0 := by simp [setReg, unspilledInitState]
+    rw [hrbx]; dsimp only; rw [h0_gc]
+  refine .intro ?_ (.intro ?_ (.intro ?_ ?_))
   · refine ⟨{ regs := setReg (setReg unspilledInitState.regs .rax (.ptr 1)) .rax (.fix 10)
             , slots := fun k => (unspilledInitState.slots k).reloc GCReloc.id.fwd
             , heap := writeHeap (relocHeap GCReloc.id unspilledInitState.heap) 1
                         ((unspilledInitState.regs .rdi).reloc GCReloc.id.fwd,
                          (unspilledInitState.regs .rsi).reloc GCReloc.id.fwd)
             , halted := true }, ?_, by simp [setReg]⟩
-    dsimp only [execNoGC, buggyUnspilledKernel, headAddr, tailAddr]
-    rw [hstep_id]
-    dsimp only [stepIR]
-    have hrbx : setReg unspilledInitState.regs .rax (.ptr 1) .rbx = .ptr 0 := by
-      simp [setReg, unspilledInitState]
-    rw [hrbx]
-    dsimp only
-    rw [hcell0_id]
+    dsimp only [execNoGC, buggyUnspilledKernel, headAddr, tailAddr]; rw [hstep_id]; dsimp only [stepIR]
+    have hrbx : setReg unspilledInitState.regs .rax (.ptr 1) .rbx = .ptr 0 := by simp [setReg, unspilledInitState]
+    rw [hrbx]; dsimp only; rw [hcell0_id]
   · refine ⟨_, hstep_gc, ?_, h0_gc, ?_, hload_gc⟩
-    · simp [setReg, unspilledInitState]
-    · simp [writeHeap, relocHeap, cheneyShift, unspilledInitState]
+    (. simp [setReg, unspilledInitState]); . simp [writeHeap, relocHeap, cheneyShift, unspilledInitState]
   · dsimp only [execWithGC, buggyUnspilledKernel, headAddr, tailAddr, headGC, tailGC, id]
-    have h101 : (cheneyShift 100).fwd 1 = 101 := rfl
-    rw [h101, hstep_gc]
-    dsimp only [stepIR]
-    have hrbx : setReg unspilledInitState.regs .rax (.ptr 101) .rbx = .ptr 0 := by
-      simp [setReg, unspilledInitState]
-    rw [hrbx]
-    dsimp only
-    rw [h0_gc]
-  · decide
+    have h101 : (cheneyShift 100).fwd 1 = 101 := rfl; rw [h101, hstep_gc]; dsimp only [stepIR]
+    have hrbx : setReg unspilledInitState.regs .rax (.ptr 101) .rbx = .ptr 0 := by simp [setReg, unspilledInitState]
+    rw [hrbx]; dsimp only; rw [h0_gc]
+  . decide
 
 
 /-! ============================================================================
@@ -1307,13 +1161,11 @@ def paramTypesOKB : List ParamType → List RuntimeVal → Bool
 theorem paramTypesOKB_iff (pts : List ParamType) (vals : List RuntimeVal) :
     paramTypesOKB pts vals = true ↔ ParamTypesOK pts vals := by
   induction pts generalizing vals with
-  | nil =>
-      cases vals <;> simp [paramTypesOKB, ParamTypesOK]
+  | nil => cases vals <;> simp [paramTypesOKB, ParamTypesOK]
   | cons t ts ih =>
       cases vals with
       | nil => simp [paramTypesOKB, ParamTypesOK]
-      | cons v vs =>
-          simp [paramTypesOKB, ParamTypesOK, ih vs]
+      | cons v vs => simp [paramTypesOKB, ParamTypesOK, ih vs]
 
 /-- Abstract call-stack frame state modeling `flbl` (entry guards) vs `bodylbl` (TCO target). -/
 structure FrameState where
@@ -1410,20 +1262,14 @@ private theorem tco_step_preserves_depth {act : FrameAction} {st st' : FrameStat
     st'.frameDepth = st.frameDepth := by
   cases act with
   | enterBody =>
-      dsimp only [stepFrame] at hstep
-      split at hstep
-      · simp only [Option.some.injEq] at hstep; subst hstep; rfl
-      · cases hstep
+      dsimp only [stepFrame] at hstep; split at hstep; . simp only [Option.some.injEq] at hstep; subst hstep; rfl
+      . cases hstep
   | tailCall ct args =>
-      dsimp only [stepFrame] at hstep
-      split at hstep
-      · simp only [Option.some.injEq] at hstep; subst hstep; rfl
-      · cases hstep
+      dsimp only [stepFrame] at hstep; split at hstep; . simp only [Option.some.injEq] at hstep; subst hstep; rfl
+      . cases hstep
   | selfTCO nextArgs =>
-      dsimp only [stepFrame] at hstep
-      split at hstep
-      · simp only [Option.some.injEq] at hstep; subst hstep; rfl
-      · cases hstep
+      dsimp only [stepFrame] at hstep; split at hstep; . simp only [Option.some.injEq] at hstep; subst hstep; rfl
+      . cases hstep
   | call _ _ => cases htco
   | ret _ _  => cases htco
 
@@ -1436,19 +1282,13 @@ theorem tco_constant_stack_depth (n : Nat) (policy : Nat → FrameState → Fram
     (hexec : execFrameN n policy st = some st') :
     st'.frameDepth = st.frameDepth := by
   induction n generalizing st with
-  | zero =>
-      simp only [execFrameN, Option.some.injEq] at hexec
-      subst hexec; rfl
+  | zero => simp only [execFrameN, Option.some.injEq] at hexec; subst hexec; rfl
   | succ m ih =>
-      unfold execFrameN at hexec
-      cases hstep : stepFrame (policy m st) st with
+      unfold execFrameN at hexec; cases hstep : stepFrame (policy m st) st with
       | none => simp [hstep] at hexec
       | some st_mid =>
-          rw [hstep] at hexec
-          have h1 : st_mid.frameDepth = st.frameDepth :=
-            tco_step_preserves_depth (htco m st) hstep
-          have h2 : st'.frameDepth = st_mid.frameDepth := ih st_mid hexec
-          exact h2.trans h1
+          rw [hstep] at hexec; have h1 : st_mid.frameDepth = st.frameDepth := tco_step_preserves_depth (htco m st) hstep
+          have h2 : st'.frameDepth = st_mid.frameDepth := ih st_mid hexec; exact h2.trans h1
 
 /-- Explicit trace-list form of `tco_constant_stack_depth`. -/
 theorem tco_trace_constant_stack_depth (actions : List FrameAction) (st st' : FrameState)
@@ -1456,19 +1296,14 @@ theorem tco_trace_constant_stack_depth (actions : List FrameAction) (st st' : Fr
     (hexec : execFrameTrace actions st = some st') :
     st'.frameDepth = st.frameDepth := by
   induction actions generalizing st with
-  | nil =>
-      simp only [execFrameTrace, Option.some.injEq] at hexec
-      subst hexec; rfl
+  | nil => simp only [execFrameTrace, Option.some.injEq] at hexec; subst hexec; rfl
   | cons a rest ih =>
-      unfold execFrameTrace at hexec
-      cases hstep : stepFrame a st with
+      unfold execFrameTrace at hexec; cases hstep : stepFrame a st with
       | none => simp [hstep] at hexec
       | some st_mid =>
           rw [hstep] at hexec
-          have h1 : st_mid.frameDepth = st.frameDepth :=
-            tco_step_preserves_depth (htco a (by simp)) hstep
-          have h2 : st'.frameDepth = st_mid.frameDepth :=
-            ih st_mid (fun b hb => htco b (by simp [hb])) hexec
+          have h1 : st_mid.frameDepth = st.frameDepth := tco_step_preserves_depth (htco a (by simp)) hstep
+          have h2 : st'.frameDepth = st_mid.frameDepth := ih st_mid (fun b hb => htco b (by simp [hb])) hexec
           exact h2.trans h1
 
 /-- Concrete 1,000,000-iteration specialization confirming 0 stack growth. -/
@@ -1476,8 +1311,7 @@ theorem tco_million_steps_constant_depth (policy : Nat → FrameState → FrameA
     (st st' : FrameState)
     (htco : ∀ k s, isTCOAction (policy k s))
     (hexec : execFrameN 1000000 policy st = some st') :
-    st'.frameDepth = st.frameDepth :=
-  tco_constant_stack_depth 1000000 policy st st' htco hexec
+    st'.frameDepth = st.frameDepth := tco_constant_stack_depth 1000000 policy st st' htco hexec
 
 /-- Executes `n` recursive `selfTCO` jumps directly back to `bodylbl` (bypassing entry guards). -/
 def execSelfTCON (nextArgs : List RuntimeVal → List RuntimeVal) :
@@ -1505,12 +1339,9 @@ theorem self_tco_preserves_param_type_invariant
       st_n.paramTypes = st₀.paramTypes ∧
       ParamTypesOK st₀.paramTypes st_n.paramVals := by
   have h1 : st₁ = { st₀ with atBodyLbl := true } ∧ ParamTypesOK st₀.paramTypes st₀.paramVals := by
-    dsimp only [stepFrame] at hentry
-    split at hentry
-    · next hok =>
-        simp only [Option.some.injEq] at hentry
-        exact ⟨hentry.symm, (paramTypesOKB_iff _ _).mp hok⟩
-    · cases hentry
+    dsimp only [stepFrame] at hentry; split at hentry
+    . next hok => simp only [Option.some.injEq] at hentry; exact .intro hentry.symm ((paramTypesOKB_iff _ _).mp hok)
+    . cases hentry
   rcases h1 with ⟨rfl, hok0⟩
   intro n
   have haux : ∀ k (st : FrameState),
@@ -1524,21 +1355,15 @@ theorem self_tco_preserves_param_type_invariant
         st_k.atBodyLbl = true ∧
         st_k.paramTypes = st₀.paramTypes ∧
         ParamTypesOK st₀.paramTypes st_k.paramVals := by
-    intro k
-    induction k with
-    | zero =>
-        intro st hd hb hp hok
-        exact ⟨st, rfl, hd, hb, hp, hok⟩
+    intro k; induction k with
+    | zero => intro st hd hb hp hok; exact .intro st (.intro rfl (.intro hd (.intro hb (.intro hp hok))))
     | succ m ih =>
         intro st hd hb hp hok
         have hstep : stepFrame (.selfTCO (nextArgs st.paramVals)) st =
-            some { st with paramVals := nextArgs st.paramVals, atBodyLbl := true } := by
-          simp [stepFrame, hb]
+            some { st with paramVals := nextArgs st.paramVals, atBodyLbl := true } := by simp [stepFrame, hb]
         rcases ih { st with paramVals := nextArgs st.paramVals, atBodyLbl := true }
           hd rfl hp (hwt st.paramVals hok) with ⟨st_m, hex, hdm, hbm, hpm, hokm⟩
-        refine ⟨st_m, ?_, hdm, hbm, hpm, hokm⟩
-        unfold execSelfTCON
-        rw [hstep]
+        refine .intro st_m (.intro ?_ (.intro hdm (.intro hbm (.intro hpm hokm)))); unfold execSelfTCON; rw [hstep]
         exact hex
   exact haux n { st₀ with atBodyLbl := true } rfl rfl rfl hok0
 
@@ -1553,8 +1378,7 @@ theorem untyped_self_tco_violates_param_type :
       st₂.atBodyLbl = true ∧
       ¬ ParamTypesOK st₂.paramTypes st₂.paramVals := by
   refine ⟨⟨1, [.fixnum], [.fix 5], true⟩, ⟨1, [.fixnum], [.str "oops"], true⟩, rfl, rfl, rfl, ?_⟩
-  intro h
-  simp [ParamTypesOK, valMatchesType] at h
+  intro h; simp [ParamTypesOK, valMatchesType] at h
 
 /-- Guarded self-TCO transition (A3-C1, matching gradual `any -> T` self-TCO in
     `src/xa_comp_mod.aln` / `src/xa_be_x64.aln`): checks `paramTypesOKB st.paramTypes nextArgs`
@@ -1594,12 +1418,9 @@ theorem self_tco_untyped_with_guard_preserves_param_type
     st_n.paramTypes = st₀.paramTypes ∧
     ParamTypesOK st₀.paramTypes st_n.paramVals := by
   have h1 : st₁ = { st₀ with atBodyLbl := true } ∧ ParamTypesOK st₀.paramTypes st₀.paramVals := by
-    dsimp only [stepFrame] at hentry
-    split at hentry
-    · next hok =>
-        simp only [Option.some.injEq] at hentry
-        exact ⟨hentry.symm, (paramTypesOKB_iff _ _).mp hok⟩
-    · cases hentry
+    dsimp only [stepFrame] at hentry; split at hentry
+    . next hok => simp only [Option.some.injEq] at hentry; exact .intro hentry.symm ((paramTypesOKB_iff _ _).mp hok)
+    . cases hentry
   rcases h1 with ⟨rfl, hok0⟩
   have haux : ∀ k (st stF : FrameState),
       st.frameDepth = st₀.frameDepth →
@@ -1611,32 +1432,21 @@ theorem self_tco_untyped_with_guard_preserves_param_type
       stF.atBodyLbl = true ∧
       stF.paramTypes = st₀.paramTypes ∧
       ParamTypesOK st₀.paramTypes stF.paramVals := by
-    intro k
-    induction k with
-    | zero =>
-        intro st stF hd hb hp hok hx
-        simp only [execSelfTCOGuardedN, Option.some.injEq] at hx
-        subst hx
-        exact ⟨hd, hb, hp, hok⟩
+    intro k; induction k with
+    | zero => intro st stF hd hb hp hok hx; simp only [execSelfTCOGuardedN,
+        Option.some.injEq] at hx; subst hx; exact .intro hd (.intro hb (.intro hp hok))
     | succ m ih =>
-        intro st stF hd hb hp hok hx
-        unfold execSelfTCOGuardedN at hx
+        intro st stF hd hb hp hok hx; unfold execSelfTCOGuardedN at hx
         cases hstep : stepSelfTCOGuarded (nextArgs st.paramVals) st with
         | none => rw [hstep] at hx; cases hx
         | some st' =>
-            rw [hstep] at hx
-            unfold stepSelfTCOGuarded at hstep
-            simp only [hb, ↓reduceIte] at hstep
-            split at hstep
+            rw [hstep] at hx; unfold stepSelfTCOGuarded at hstep; simp only [hb, reduceIte] at hstep; split at hstep
             · next hguard =>
-                simp only [Option.some.injEq] at hstep
-                subst hstep
+                simp only [Option.some.injEq] at hstep; subst hstep
                 have hok' : ParamTypesOK st₀.paramTypes (nextArgs st.paramVals) := by
-                  rw [← hp]
-                  exact (paramTypesOKB_iff _ _).mp hguard
-                exact ih { st with paramVals := nextArgs st.paramVals, atBodyLbl := true }
-                  stF hd rfl hp hok' hx
-            · cases hstep
+                  rw [<- hp]; exact (paramTypesOKB_iff _ _).mp hguard
+                exact ih { st with paramVals := nextArgs st.paramVals, atBodyLbl := true } stF hd rfl hp hok' hx
+            . cases hstep
   exact haux n { st₀ with atBodyLbl := true } st_n rfl rfl rfl hok0 hexec
 
 /-- Guarded self-TCO traps (`= none`) on the exact ill-typed gradual argument that bypassed
@@ -1697,18 +1507,10 @@ def verifyIRFn (nslots : Nat) (code : List IRInstr) : Bool :=
 private theorem encBoundsOKB_sound (instr : IRInstr) (h : encBoundsOKB instr = true) :
     encBoundsOK instr := by
   cases instr with
-  | loadImm _ imm =>
-      simp only [encBoundsOKB, fitsI32B_iff] at h
-      exact h
-  | addImm _ imm =>
-      simp only [encBoundsOKB, fitsI32B_iff] at h
-      exact h
-  | leaSIB _ _ idx _ disp =>
-      simp only [encBoundsOKB, Bool.and_eq_true, fitsI32B_iff] at h
-      exact h
-  | jmpRel rel =>
-      simp only [encBoundsOKB, fitsI32B_iff] at h
-      exact h
+  | loadImm _ imm => simp only [encBoundsOKB, fitsI32B_iff] at h; exact h
+  | addImm _ imm => simp only [encBoundsOKB, fitsI32B_iff] at h; exact h
+  | leaSIB _ _ idx _ disp => simp only [encBoundsOKB, Bool.and_eq_true, fitsI32B_iff] at h; exact h
+  | jmpRel rel => simp only [encBoundsOKB, fitsI32B_iff] at h; exact h
   | movRR _ _ | loadNil _ | loadSlot _ _ | storeSlot _ _
   | addFx _ _ | loadCar _ _ | loadCdr _ _ | callAlloc | ret =>
       trivial
@@ -1717,9 +1519,8 @@ private theorem allEncBoundsOKB_sound (code : List IRInstr) (h : allEncBoundsOKB
     allEncBoundsOK code := by
   induction code with
   | nil => trivial
-  | cons instr rest ih =>
-      simp only [allEncBoundsOKB, Bool.and_eq_true] at h
-      exact ⟨encBoundsOKB_sound instr h.1, ih h.2⟩
+  | cons instr rest ih => simp only [allEncBoundsOKB,
+      Bool.and_eq_true] at h; exact .intro (encBoundsOKB_sound instr h.1) (ih h.2)
 
 private theorem allSafepointsSafeB_sound (nslots : Nat) (ptrRegs liveEnd : List Reg)
     (code : List IRInstr) (h : allSafepointsSafeB nslots ptrRegs liveEnd code = true) :
@@ -1727,26 +1528,20 @@ private theorem allSafepointsSafeB_sound (nslots : Nat) (ptrRegs liveEnd : List 
   induction code generalizing ptrRegs with
   | nil => trivial
   | cons instr rest ih =>
-      simp only [allSafepointsSafeB, Bool.and_eq_true] at h
-      refine ⟨?_, ih (nextPtrRegs ptrRegs instr) h.2⟩
-      have h1 := h.1
-      cases instr with
-      | callAlloc =>
-          simpa [safepointSafe, List.all_eq_true] using h1
-      | loadSlot _ slot =>
-          simpa [safepointSafe] using h1
-      | storeSlot slot _ =>
-          simpa [safepointSafe] using h1
+      simp only [allSafepointsSafeB, Bool.and_eq_true] at h; refine .intro ?_ (ih (nextPtrRegs ptrRegs instr) h.2)
+      have h1 := h.1; cases instr with
+      | callAlloc => simpa [safepointSafe, List.all_eq_true] using h1
+      | loadSlot _ slot => simpa [safepointSafe] using h1
+      | storeSlot slot _ => simpa [safepointSafe] using h1
       | movRR _ _ | loadImm _ _ | loadNil _ | addFx _ _ | addImm _ _
-      | loadCar _ _ | loadCdr _ _ | leaSIB _ _ _ _ _ | jmpRel _ | ret =>
-          trivial
+      | loadCar _ _ | loadCdr _ _ | leaSIB _ _ _ _ _ | jmpRel _ | ret => trivial
 
 /-- Soundness of the certified executable IR validator `verifyIRFn`. -/
 theorem verifyIRFn_sound (nslots : Nat) (code : List IRInstr)
     (h : verifyIRFn nslots code = true) :
     allEncBoundsOK code ∧ allSafepointsSafe nslots code := by
   simp only [verifyIRFn, Bool.and_eq_true] at h
-  exact ⟨allEncBoundsOKB_sound code h.1, allSafepointsSafeB_sound nslots allRegs [.rax] code h.2⟩
+  exact .intro (allEncBoundsOKB_sound code h.1) (allSafepointsSafeB_sound nslots allRegs [.rax] code h.2)
 
 /-- End-to-end translation-validation corollary: any IR function accepted by `verifyIRFn`
     automatically commutes with arbitrary Cheney GC relocations at every `callAlloc`. -/
@@ -1797,7 +1592,7 @@ theorem consAllocKernel_certified :
     allEncBoundsOK consAllocKernel ∧
     allSafepointsSafe 2 consAllocKernel := by
   have h : verifyIRFn 2 consAllocKernel = true := by decide
-  exact ⟨h, verifyIRFn_sound 2 consAllocKernel h⟩
+  exact .intro h (verifyIRFn_sound 2 consAllocKernel h)
 
 /-- End-to-end GC commutation certification for `consAllocKernel`. -/
 theorem consAllocKernel_gc_safe (addrs : List Addr) (gcs : List GCReloc)
@@ -1817,7 +1612,7 @@ theorem tcoSumLoopKernel_certified :
     allEncBoundsOK tcoSumLoopKernel ∧
     allSafepointsSafe 1 tcoSumLoopKernel := by
   have h : verifyIRFn 1 tcoSumLoopKernel = true := by decide
-  exact ⟨h, verifyIRFn_sound 1 tcoSumLoopKernel h⟩
+  exact .intro h (verifyIRFn_sound 1 tcoSumLoopKernel h)
 
 /-- Negative validation checks confirming `verifyIRFn` rejects all 4 bug classes:
     bad SIB `idx = rsp`, out-of-range i32 immediate, out-of-bounds slot, and unspilled GC root. -/
@@ -1825,8 +1620,7 @@ theorem verifyIRFn_rejects_bad_kernels :
     verifyIRFn 1 [.leaSIB .rax .rbx .rsp ⟨0, by decide⟩ 0, .ret] = false ∧
     verifyIRFn 1 [.loadImm .rax 2147483648, .ret] = false ∧
     verifyIRFn 1 [.loadSlot .rax 1, .ret] = false ∧
-    verifyIRFn 1 buggyUnspilledKernel = false := by
-  decide
+    verifyIRFn 1 buggyUnspilledKernel = false := by decide
 
 
 /-! ============================================================================
@@ -1941,9 +1735,8 @@ theorem verifyRawIRStream_sound (cs : List RawEncCheck)
     allRawEncBoundsOK cs := by
   induction cs with
   | nil => trivial
-  | cons c rest ih =>
-      simp only [verifyRawIRStream, Bool.and_eq_true] at h
-      exact ⟨(rawEncBoundsOKB_iff c).mp h.1, ih h.2⟩
+  | cons c rest ih => simp only [verifyRawIRStream,
+      Bool.and_eq_true] at h; exact .intro ((rawEncBoundsOKB_iff c).mp h.1) (ih h.2)
 
 /-- Membership projection of the whole-stream invariant: every record of a stream satisfying
     `allRawEncBoundsOK` individually satisfies `rawEncBoundsOK`. -/
@@ -1952,10 +1745,8 @@ theorem allRawEncBoundsOK_mem {cs : List RawEncCheck} {c : RawEncCheck}
   induction cs with
   | nil => cases hc
   | cons d rest ih =>
-      simp only [allRawEncBoundsOK] at h
-      rcases List.mem_cons.mp hc with heq | hrest
-      · rw [heq]; exact h.1
-      · exact ih h.2 hrest
+      simp only [allRawEncBoundsOK] at h; rcases List.mem_cons.mp hc with heq | hrest; . rw [heq]; exact h.1
+      . exact ih h.2 hrest
 
 /-- Exact acceptance condition of the opcode-142 `mov-mi64` record: a single `.memImm32`
     check passes iff its base is a GPR (`< 16`) and both its displacement and its
@@ -1964,9 +1755,7 @@ theorem allRawEncBoundsOK_mem {cs : List RawEncCheck} {c : RawEncCheck}
 theorem memImm32_accept_iff (op base : Nat) (disp imm : Int) :
     verifyRawIRStream [.memImm32 op base disp imm] = true ↔
       base < 16 ∧ fitsI32 disp ∧ fitsI32 imm := by
-  have h := rawEncBoundsOKB_iff (.memImm32 op base disp imm)
-  simp only [verifyRawIRStream, Bool.and_true]
-  exact h
+  have h := rawEncBoundsOKB_iff (.memImm32 op base disp imm); simp only [verifyRawIRStream, Bool.and_true]; exact h
 
 /-- Stream-level soundness of every accepted store-immediate record: in ANY stream accepted by
     `verifyRawIRStream` (in particular the live `-O2` dynamic GC slot-count stores
@@ -1978,16 +1767,14 @@ theorem verifyRawIRStream_memImm32_exact (cs : List RawEncCheck)
     (h : verifyRawIRStream cs = true) (op base : Nat) (disp imm : Int)
     (hmem : RawEncCheck.memImm32 op base disp imm ∈ cs) :
     base < 16 ∧ decodeI32 (encodeI32 disp) = disp ∧ decodeI32 (encodeI32 imm) = imm := by
-  have hb : base < 16 ∧ fitsI32 disp ∧ fitsI32 imm :=
-    allRawEncBoundsOK_mem (verifyRawIRStream_sound cs h) hmem
-  exact ⟨hb.1, decodeI32_encodeI32 disp hb.2.1, decodeI32_encodeI32 imm hb.2.2⟩
+  have hb : base < 16 /\ fitsI32 disp /\ fitsI32 imm := allRawEncBoundsOK_mem (verifyRawIRStream_sound cs h) hmem
+  exact .intro hb.1 (.intro (decodeI32_encodeI32 disp hb.2.1) (decodeI32_encodeI32 imm hb.2.2))
 
 /-- The signed imm32 bound of `.memImm32` is tight: the first value above it, `2^31`, would be
     stored by the CPU's sign extension as `-2^31`, so accepting it would silently corrupt the qword. -/
 theorem memImm32_imm_bound_tight :
     decodeI32 (encodeI32 2147483648) = -2147483648 ∧
-    verifyRawIRStream [.memImm32 142 5 (-8) 2147483648] = false := by
-  decide
+    verifyRawIRStream [.memImm32 142 5 (-8) 2147483648] = false := by decide
 
 /-- Completeness witness for the dynamic `-O2` GC slot-count pass (`xa-gcd-run` declines frames
     with more than 50 GC slots): every count store `mov qword [rbp-8], n` with `n ≤ 50` and
@@ -2001,12 +1788,9 @@ theorem gcd_frame_stores_accepted :
 theorem branchRel8_oob_rejected (op : Nat) (rel : Int)
     (hoob : rel < -128 ∨ rel > 127) :
     verifyRawIRStream [.branchRel8 op rel] = false := by
-  unfold verifyRawIRStream rawEncBoundsOKB fitsI8B
-  rcases hoob with hlt | hgt
-  · have h1 : decide (-128 ≤ rel) = false := decide_eq_false (by omega)
-    simp [h1]
-  · have h2 : decide (rel ≤ 127) = false := decide_eq_false (by omega)
-    simp [h2]
+  unfold verifyRawIRStream rawEncBoundsOKB fitsI8B; rcases hoob with hlt | hgt
+  . have h1 : decide (-128 <= rel) = false := decide_eq_false (by omega); simp [h1]
+  . have h2 : decide (rel <= 127) = false := decide_eq_false (by omega); simp [h2]
 
 /-- Any unrecognized/invalid IR opcode fails closed unconditionally (`false` / `False`). -/
 theorem invalidOp_rejected (op : Nat) :
@@ -2042,8 +1826,7 @@ theorem verifyRawIRStream_rejects_bad :
     verifyRawIRStream [.branchRel 0 2147483648] = false ∧
     verifyRawIRStream [.branchRel8 0 128] = false ∧
     verifyRawIRStream [.branchRel8 0 (-129)] = false ∧
-    verifyRawIRStream [.invalidOp 999] = false := by
-  decide
+    verifyRawIRStream [.invalidOp 999] = false := by decide
 
 /-! ============================================================================
     Section 11: Disjoint-Bit `l.or -> l.add` BCE, Wasm32 Shadow-Slot Coloring &
@@ -2083,44 +1866,30 @@ private theorem nat_or_eq_add_of_and_zero : ∀ (a b : Nat), (a &&& b) = 0 → (
 /-- Exact 64-bit two's-complement bit-disjointness: if `(a &&& b) = 0`, then `(a ||| b) = a + b`. -/
 theorem or_disjoint_eq_add_u64 (a b : UInt64) (h : (a &&& b) = 0) :
     (a ||| b) = a + b := by
-  apply UInt64.eq_of_toBitVec_eq
-  apply BitVec.eq_of_toNat_eq
-  have hand : a.toNat &&& b.toNat = 0 := by
-    have := congrArg UInt64.toNat h
-    simpa [UInt64.toNat_and] using this
+  apply UInt64.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+  have hand : a.toNat &&& b.toNat = 0 := by have := congrArg UInt64.toNat h; simpa [UInt64.toNat_and] using this
   have hnat := nat_or_eq_add_of_and_zero a.toNat b.toNat hand
-  have hlt : a.toNat ||| b.toNat < 2 ^ 64 := (a ||| b).toBitVec.isLt
-  show (a ||| b).toNat = (a + b).toNat
+  have hlt : a.toNat ||| b.toNat < 2 ^ 64 := (a ||| b).toBitVec.isLt; show (a ||| b).toNat = (a + b).toNat
   rw [UInt64.toNat_or, UInt64.toNat_add, hnat, Nat.mod_eq_of_lt (hnat ▸ hlt)]
 
 /-- Disjoint mask `l.and` rule (`xa-air-opt-or-disjoint-p`): `(m &&& c) = 0 -> ((y &&& m) ||| c) = (y &&& m) + c`. -/
 theorem or_disjoint_mask_eq_add (y m c : UInt64) (h : (m &&& c) = 0) :
     ((y &&& m) ||| c) = (y &&& m) + c := by
-  apply or_disjoint_eq_add_u64
-  have hbv : m.toBitVec &&& c.toBitVec = 0#64 := congrArg UInt64.toBitVec h
-  apply UInt64.eq_of_toBitVec_eq
-  change (y.toBitVec &&& m.toBitVec) &&& c.toBitVec = 0#64
+  apply or_disjoint_eq_add_u64; have hbv : m.toBitVec &&& c.toBitVec = 0#64 := congrArg UInt64.toBitVec h
+  apply UInt64.eq_of_toBitVec_eq; change (y.toBitVec &&& m.toBitVec) &&& c.toBitVec = 0#64
   rw [BitVec.and_assoc, hbv, BitVec.and_zero]
 
 /-- Disjoint shift `l.shl` rule (`xa-air-opt-or-disjoint-p`): `s <= 20` and `c < 2^s` implies `((y <<< s) ||| c) = (y <<< s) + c`. -/
 theorem or_disjoint_shl_eq_add (y c : UInt64) (s : Nat) (hs : s ≤ 20) (hc : c.toNat < 2 ^ s) :
     ((y <<< UInt64.ofNat s) ||| c) = (y <<< UInt64.ofNat s) + c := by
-  apply or_disjoint_eq_add_u64
-  apply UInt64.eq_of_toBitVec_eq
+  apply or_disjoint_eq_add_u64; apply UInt64.eq_of_toBitVec_eq
   simp only [UInt64.toBitVec_and, UInt64.toBitVec_shiftLeft]
   have hs64 : ((UInt64.ofNat s).toBitVec % 64).toNat = s := by
-    change ((BitVec.ofNat 64 s) % 64#64).toNat = s
-    simp [BitVec.toNat_umod, BitVec.toNat_ofNat]
-    omega
-  ext i hi
-  simp only [BitVec.getElem_and, UInt64.toBitVec_zero, BitVec.getElem_zero, Bool.and_eq_false_iff]
-  by_cases hlt : i < s
-  · left
-    rw [BitVec.shiftLeft_eq', hs64, BitVec.getElem_shiftLeft]
-    simp [hlt]
+    change ((BitVec.ofNat 64 s) % 64#64).toNat = s; simp [BitVec.toNat_umod, BitVec.toNat_ofNat]; omega
+  ext i hi; simp only [BitVec.getElem_and, UInt64.toBitVec_zero, BitVec.getElem_zero, Bool.and_eq_false_iff]
+  by_cases hlt : i < s; . left; rw [BitVec.shiftLeft_eq', hs64, BitVec.getElem_shiftLeft]; simp [hlt]
   · right
-    have hge : s ≤ i := Nat.le_of_not_lt hlt
-    have hpow : 2 ^ s ≤ 2 ^ i := Nat.pow_le_pow_right (by omega) hge
+    have hge : s <= i := Nat.le_of_not_lt hlt; have hpow : 2 ^ s <= 2 ^ i := Nat.pow_le_pow_right (by omega) hge
     have hdiv : c.toNat / 2 ^ i = 0 := Nat.div_eq_of_lt (Nat.lt_of_lt_of_le hc hpow)
     simp [BitVec.getElem_eq_testBit_toNat, Nat.testBit, Nat.shiftRight_eq_div_pow, hdiv]
 
@@ -2128,37 +1897,26 @@ theorem or_disjoint_shl_eq_add (y c : UInt64) (s : Nat) (hs : s ≤ 20) (hc : c.
 theorem or_disjoint_tag0_shl_eq_add (y c : UInt64) (s : Nat) (hs : s ≤ 17)
     (htag : (y &&& 7) = 0) (hc : c.toNat < 2 ^ (s + 3)) :
     ((y <<< UInt64.ofNat s) ||| c) = (y <<< UInt64.ofNat s) + c := by
-  apply or_disjoint_eq_add_u64
-  apply UInt64.eq_of_toBitVec_eq
+  apply or_disjoint_eq_add_u64; apply UInt64.eq_of_toBitVec_eq
   simp only [UInt64.toBitVec_and, UInt64.toBitVec_shiftLeft]
   have htagbv : y.toBitVec &&& (7#64) = 0#64 := congrArg UInt64.toBitVec htag
   have hs64 : ((UInt64.ofNat s).toBitVec % 64).toNat = s := by
-    change ((BitVec.ofNat 64 s) % 64#64).toNat = s
-    simp [BitVec.toNat_umod, BitVec.toNat_ofNat]
-    omega
-  ext i hi
-  simp only [BitVec.getElem_and, UInt64.toBitVec_zero, BitVec.getElem_zero, Bool.and_eq_false_iff]
+    change ((BitVec.ofNat 64 s) % 64#64).toNat = s; simp [BitVec.toNat_umod, BitVec.toNat_ofNat]; omega
+  ext i hi; simp only [BitVec.getElem_and, UInt64.toBitVec_zero, BitVec.getElem_zero, Bool.and_eq_false_iff]
   by_cases hlt : i < s + 3
   · left
-    rw [BitVec.shiftLeft_eq', hs64, BitVec.getElem_shiftLeft]
-    by_cases hls : i < s
-    · simp [hls]
+    rw [BitVec.shiftLeft_eq', hs64, BitVec.getElem_shiftLeft]; by_cases hls : i < s; . simp [hls]
     · have hge : s ≤ i := Nat.le_of_not_lt hls
       have hsub : i - s < 3 := by omega
-      have hb : (y.toBitVec &&& 7#64)[i - s]'(by omega) = false := by
-        rw [htagbv]; simp
+      have hb : (y.toBitVec &&& 7#64)[i - s]'(by omega) = false := by rw [htagbv]; simp
       simp only [BitVec.getElem_and] at hb
       have h7 : (7#64)[i - s]'(by omega) = true := by
-        have hcases : i - s = 0 ∨ i - s = 1 ∨ i - s = 2 := by omega
-        rcases hcases with h0 | h1 | h2
-        · simp [h0]
-        · simp [h1]
-        · simp [h2]
-      rw [h7, Bool.and_true] at hb
-      simp [hls, hb]
+        have hcases : i - s = 0 \/ i - s = 1 \/ i - s = 2 := by omega
+        rcases hcases with h0 | h1 | h2; (. simp [h0]); (. simp [h1]); . simp [h2]
+      rw [h7, Bool.and_true] at hb; simp [hls, hb]
   · right
-    have hge : s + 3 ≤ i := Nat.le_of_not_lt hlt
-    have hpow : 2 ^ (s + 3) ≤ 2 ^ i := Nat.pow_le_pow_right (by omega) hge
+    have hge : s + 3 <= i := Nat.le_of_not_lt hlt
+    have hpow : 2 ^ (s + 3) <= 2 ^ i := Nat.pow_le_pow_right (by omega) hge
     have hdiv : c.toNat / 2 ^ i = 0 := Nat.div_eq_of_lt (Nat.lt_of_lt_of_le hc hpow)
     simp [BitVec.getElem_eq_testBit_toNat, Nat.testBit, Nat.shiftRight_eq_div_pow, hdiv]
 
@@ -2176,9 +1934,7 @@ theorem wasm_shadow_color_ssync_sound
         | none => mem (slot u)) = loc u) := by
   constructor
   · intro u v hu hv heq
-    by_cases huv : u = v
-    · exact huv
-    · exact False.elim (hcolor u v hu hv huv heq)
+    by_cases huv : u = v; (. exact huv); . exact False.elim (hcolor u v hu hv huv heq)
   · intro u hsu hno
     cases hf : across.find? (fun v => decide (slot v = slot u)) with
     | none => exact hsync u hsu
@@ -2186,9 +1942,7 @@ theorem wasm_shadow_color_ssync_sound
       have hvmem : v ∈ across := List.mem_of_find?_eq_some hf
       have hvdec : decide (slot v = slot u) = true :=
         @List.find?_some Nat (fun w => decide (slot w = slot u)) v across hf
-      have hveq : slot v = slot u := of_decide_eq_true hvdec
-      have huv : v = u := hno v hvmem hveq
-      rw [huv]
+      have hveq : slot v = slot u := of_decide_eq_true hvdec; have huv : v = u := hno v hvmem hveq; rw [huv]
 
 /-- Wasm32 non-trapping preheader `g_memlim` loop-split soundness:
     when `4096 <= base` and `base + max_off + width <= memlim`, every loop iteration offset `off <= max_off`

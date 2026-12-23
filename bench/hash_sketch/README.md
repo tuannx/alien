@@ -60,7 +60,7 @@ Optional overrides: `ALIEN_CC` / `ALIEN_GCC`, `ALIEN_SANITIZER_CC`, `ALIEN_PYTHO
 ## Methodology & API Transparency
 
 - **Batch/range APIs vs single-key APIs**: Alien's benchmark driver (`bench/hash_sketch/driver.aln`) calls the library's general batch/range APIs (`hll-add-range`, `cms-add-range`/`cms-sum-range`, `bloom-add-batch`/`bloom-count-range`), which validate untrusted sketch state once at the API boundary so per-key work matches C/Rust/Go's tight loops over a validated struct. Calling the single-key APIs (`cms-estimate`, `bloom-contains?`) inside a 1M-iteration user loop re-validates untrusted state and wraps `Result` on every key (~44.9 ms CMS, ~103.6 ms Bloom).
-- **General kernels**: All three compact scratch kernels in `lib/sketch.aln` generalize across arbitrary precision `p` (`4..18` for HLL `!u8-vec`), arbitrary row count `d` (`1..32` for CMS `!i32-vec` branchless `fx-min-bl!` when `total <= 2^31-1`), arbitrary probe count `k` (`1..32` for Bloom `!u8-vec`), and arbitrary 64-bit seeds `(sl, sh)`.
+- **General kernels**: All three compact scratch kernels in `lib/query/sketch.aln` generalize across arbitrary precision `p` (`4..18` for HLL `!u8-vec`), arbitrary row count `d` (`1..32` for CMS `!i32-vec` branchless `fx-min-bl!` when `total <= 2^31-1`), arbitrary probe count `k` (`1..32` for Bloom `!u8-vec`), and arbitrary 64-bit seeds `(sl, sh)`.
 
 ## Open Compiler Optimization Opportunities (Active WIP)
 

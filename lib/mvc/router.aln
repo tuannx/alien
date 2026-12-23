@@ -50,10 +50,24 @@
   (def mvc__build-routes ((docs (list core/RouteDoc)) (scopes BearerScopeTable)) -> (res/Result MvcRoutes wt/WebErr)
     (compile-docs docs 0 nil nil nil scopes))
 
+  ;; Shared empty capture map avoiding a fresh map allocation on every static route hit.
+  (def- empty-captures () -> (map str str) (map))
+
+  ;; Single-pass ASCII slug validator (rejects '/', '\', NUL; falls back to full UTF-8 only on byte >= 128).
+  (def- slug-scan ((s str) (i i64) (n i64) (non-ascii bool)) -> bool
+    (if (fx>= i n)
+      (or (not non-ascii) (scan/valid-utf8-p s))
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx= b 47) (fx= b 92) (fx= b 0)) nil)
+          ((fx>= b 128) (slug-scan s (fx+ i 1) n t))
+          (t (slug-scan s (fx+ i 1) n non-ascii))))))
+
   (def- slug-p ((s str)) -> bool
-    (and (fx> (len s) 0) (not (equal s ".")) (not (equal s ".."))
-         (fx< (bytes-find-byte s 0 47) 0) (fx< (bytes-find-byte s 0 92) 0)
-         (fx< (bytes-find-byte s 0 0) 0) (scan/valid-utf8-p s)))
+    (let ((n (len s)))
+      (and (fx> n 0)
+           (not (and (fx= (byte s 0) 46) (or (fx= n 1) (and (fx= n 2) (fx= (byte s 1) 46)))))
+           (slug-scan s 0 n nil))))
 
   (def- collision-p ((s str) (siblings (list str))) -> bool
     (and (not (null siblings)) (or (equal s (car siblings)) (collision-p s (cdr siblings)))))
@@ -80,14 +94,33 @@
 
   (def mvc__no-route () -> mvc/MvcResp (mvc/mvc-resp-of (wt/resp-text 500 "Invalid route id")))
 
-  (def- decode-captures ((xs (vec (pair str str))) (i i64) (acc (map str str)) (policy mvc/RoutePolicy)) -> MvcRouteOutcome
-    (if (fx>= i (len xs)) (MvcRouteHit policy acc)
-      (let ((kv (at xs i)))
-        (match (uri/uri-decode-component (cdr kv))
-          ((res/Err _) (MvcRouteBad "Invalid path escape"))
-          ((res/Ok value)
-           (if (slug-p value) (decode-captures xs (fx+ i 1) (put acc (car kv) value) policy)
-             (MvcRouteBad "Invalid path parameter")))))))
+  ;; Single-pass safe capture check: rejects '%', C0 (<32), DEL (127), '/', '\', and falls back to UTF-8 if >=128.
+  (def- fast-capture-scan ((s str) (i i64) (n i64) (non-ascii bool)) -> bool
+    (if (fx>= i n)
+      (or (not non-ascii) (scan/valid-utf8-p s))
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx< b 32) (fx= b 37) (fx= b 47) (fx= b 92) (fx= b 127)) nil)
+          ((fx>= b 128) (fast-capture-scan s (fx+ i 1) n t))
+          (t (fast-capture-scan s (fx+ i 1) n non-ascii))))))
+
+  ;; True iff raw needs no URI decoding and is already a valid slug (1..65536 bytes, no '%'/C0/DEL/'/'/'\', not '.'/'..').
+  (def- fast-capture-ok-p ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx> n 0) (fx<= n 65536)
+           (not (and (fx= (byte s 0) 46) (or (fx= n 1) (and (fx= n 2) (fx= (byte s 1) 46)))))
+           (fast-capture-scan s 0 n nil))))
+
+  (def- decode-captures ((xs (vec (pair str str))) (i i64) (n i64) (acc (map str str)) (policy mvc/RoutePolicy)) -> MvcRouteOutcome
+    (if (fx>= i n) (MvcRouteHit policy acc)
+      (let* ((kv (at xs i)) (raw (cdr kv)))
+        (if (fast-capture-ok-p raw)
+          (decode-captures xs (fx+ i 1) n (put acc (car kv) raw) policy)
+          (match (uri/uri-decode-component raw)
+            ((res/Err _) (MvcRouteBad "Invalid path escape"))
+            ((res/Ok value)
+             (if (slug-p value) (decode-captures xs (fx+ i 1) n (put acc (car kv) value) policy)
+               (MvcRouteBad "Invalid path parameter"))))))))
 
   (def mvc-route-match ((routes MvcRoutes) (method str) (path str)) -> MvcRouteOutcome
     (match (web/router-match-with-head (mvcroutes-router routes) method path)
@@ -98,8 +131,12 @@
                                 (fx< (string-find allow "HEAD" 0) 0))
                          (cat allow ", HEAD") allow)))
       ((web/RouteHit hit)
-       (let ((policy (at (mvcroutes-policies routes) (web/routematch-id hit))))
-         (decode-captures (web/routematch-params hit) 0 (map) policy)))))
+       (let* ((policy (at (mvcroutes-policies routes) (web/routematch-id hit)))
+              (ps (web/routematch-params hit))
+              (np (len ps)))
+         (if (fx= np 0)
+           (MvcRouteHit policy (empty-captures))
+           (decode-captures ps 0 np (map) policy))))))
 
   ;; Expansion records are (verb segments action helper auth format group). Segments are literals or (name type).
   (def- keyword-p (x) (and (symbolp x) (string-eq-at (str x) 0 ":")))
@@ -235,16 +272,16 @@
                (nested (nested-rows (cdr tail) member (prefixed prefix one) a f scopes)))
           (cons (append rows (car nested)) (cdr nested))))))
 
-  ;; AlienLive mount id of a view name: lowercase with - mapped to _ (the mvc.live_core/live-mount-id rule).
+  ;; AlienLive mount id of a view name: lowercase with - mapped to _ (O(n) via !strbuf).
   (def mvc__live-mount-id ((name str)) -> str
     (let ((n (len name)))
-      (if (fx= n 0) "" (live-id-loop name 0 n ""))))
+      (if (fx= n 0) "" (live-id-loop name 0 n (strbuf-new n)))))
 
-  ;; Byte loop of mvc__live-mount-id.
-  (def- live-id-loop ((s str) (i i64) (n i64) (acc str)) -> str
-    (if (fx>= i n) acc
+  ;; O(n) byte loop of mvc__live-mount-id.
+  (def- live-id-loop ((s str) (i i64) (n i64) (out !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str out)
       (let* ((b (byte s i)) (c (cond ((and (fx>= b 65) (fx<= b 90)) (fx+ b 32)) ((fx= b 45) 95) (t b))))
-        (live-id-loop s (fx+ i 1) n (cat acc (bytes-byte c))))))
+        (live-id-loop s (fx+ i 1) n (strbuf-push-byte! out c)))))
 
   ;; (:live "/seg" Name [:as helper]), one literal segment: four rows under the enclosing scope, the mount page
   ;; and the JSON event, render and grant endpoints below <scope>/_live/<mount> (the mount derives <scope> from its

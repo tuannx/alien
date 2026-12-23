@@ -1,0 +1,532 @@
+;;; lib/os/net_quic_access.aln -- Zero-import AlienNet v3 scalar QUIC v1 client decision kernel.
+;;;
+;;; Pure (--caps none --strict-types), zero imports, fx* scalar arithmetic only, so build/alien-lean
+;;; extracts every function into bench/verify/os/OsNetQuicExtracted.lean for Lean 4 proofs Q1..Q8.
+;;; Specification: docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Sections 1.1, 5.1-5.3, 7.1.
+
+(module os.net_quic_access
+  (export
+    ;; Packet number space, lifecycle state, and RX key-phase dispatch constants
+    QUIC-SPACE-INITIAL QUIC-SPACE-HANDSHAKE QUIC-SPACE-1RTT
+    QUIC-STATE-INIT QUIC-STATE-INITIAL-SENT QUIC-STATE-HANDSHAKE
+    QUIC-STATE-ESTABLISHED QUIC-STATE-CLOSING QUIC-STATE-CLOSED
+    QUIC-RX-DISP-REJECT QUIC-RX-DISP-CUR QUIC-RX-DISP-PREV QUIC-RX-DISP-CAND
+    ;; RFC 9000/9001/9002 hard caps & numeric bounds
+    QUIC-VERSION-1 QUIC-MAX-PN QUIC-REPLAY-WINDOW
+    QUIC-INITIAL-MIN-DGRAM QUIC-PRE-VER-INITIAL-BUDGET QUIC-PRE-VER-HS-BUDGET
+    QUIC-MAX-PTO-PROBES QUIC-PTO-MAX-MS
+    QUIC-LOCAL-MAX-DATA QUIC-LOCAL-STREAM-MAX-DATA
+    QUIC-MAX-BIDI-STREAMS QUIC-MAX-CRIT-UNI-STREAMS QUIC-MAX-UNKNOWN-UNI-STREAMS
+    QUIC-AEAD-LIMIT-GCM QUIC-AEAD-LIMIT-CHACHA QUIC-AEAD-FAIL-LIMIT
+    QUIC-PREV-KEY-MAX-PKTS QUIC-STATELESS-RESET-MIN-LEN
+    ;; Scalar domain validators
+    os-net-quic-flag-p os-net-quic-space-ok os-net-quic-state-ok os-net-quic-pn-valid-p
+    ;; Q1: PN reconstruction & 64-packet replay window
+    os-net-quic-pn-reconstruct os-net-quic-replay-ok os-net-quic-pn-replay-ok
+    ;; Q2: Client-role Initial padding, pre-verified TX budget, PTO probes & Spin Bit = 0
+    os-net-quic-spin-zero-ok os-net-quic-initial-tx-ok os-net-quic-pre-verified-ok
+    os-net-quic-client-tx-budget-ok
+    ;; Q3: Flow-control & cumulative MAX_STREAMS monotonicity
+    os-net-quic-flow-ok os-net-quic-flow-mono-ok os-net-quic-max-streams-ok
+    os-net-quic-final-size-ok
+    ;; Q4 & Q5: RFC 9002 PTO ceiling, K4 exact-peer path lock & AEAD limits/failure ledger
+    os-net-quic-pto-ok os-net-quic-path-ok
+    os-net-quic-aead-limit-ok os-net-quic-aead-fail-ok os-net-quic-aead-fail-inc
+    ;; Q6: Zero post-revocation / post-close emission & OrderlyCloseAuth
+    os-net-quic-tx-auth-ok os-net-quic-close-emit-ok os-net-quic-post-ok
+    ;; Q7: Bounded stream concurrency, Retry, Version Negotiation & Stateless Reset
+    os-net-quic-stream-admit-ok os-net-quic-uni-admit-ok
+    os-net-quic-retry-ok os-net-quic-retry-tp-ok os-net-quic-vn-ok
+    os-net-quic-stateless-reset-ok
+    ;; Q8: Moving [cur_epoch_min_pn, cur_epoch_max_pn] RX key-phase guards & TX key update
+    os-net-quic-cur-commit-ok os-net-quic-prev-commit-ok os-net-quic-ku-commit-ok
+    os-net-quic-rx-ku-dispatch os-net-quic-peer-tx-ku-required-p
+    os-net-quic-local-tx-ku-ok os-net-quic-prev-key-retain-ok)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants (RFC 9000 / 9001 / 9002 & Design Sections 5.1-5.3, 7.1)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Packet number space 0: Initial.
+  (def QUIC-SPACE-INITIAL () -> i64 0)
+  ;; Packet number space 1: Handshake.
+  (def QUIC-SPACE-HANDSHAKE () -> i64 1)
+  ;; Packet number space 2: 1-RTT (Application Data).
+  (def QUIC-SPACE-1RTT () -> i64 2)
+
+  ;; Lifecycle state 0: unstarted.
+  (def QUIC-STATE-INIT () -> i64 0)
+  ;; Lifecycle state 1: Client Initial sent, awaiting Server Initial.
+  (def QUIC-STATE-INITIAL-SENT () -> i64 1)
+  ;; Lifecycle state 2: Server Initial processed, Handshake in progress.
+  (def QUIC-STATE-HANDSHAKE () -> i64 2)
+  ;; Lifecycle state 3: Server identity + Finished verified; 1-RTT active.
+  (def QUIC-STATE-ESTABLISHED () -> i64 3)
+  ;; Lifecycle state 4: orderly local CONNECTION_CLOSE staged/sent.
+  (def QUIC-STATE-CLOSING () -> i64 4)
+  ;; Lifecycle state 5: terminal closed and key-wiped state.
+  (def QUIC-STATE-CLOSED () -> i64 5)
+
+  ;; RX 1-RTT key-phase dispatch outcome 0: reject fail-closed.
+  (def QUIC-RX-DISP-REJECT () -> i64 0)
+  ;; RX 1-RTT key-phase dispatch outcome 1: open with current RX epoch key.
+  (def QUIC-RX-DISP-CUR () -> i64 1)
+  ;; RX 1-RTT key-phase dispatch outcome 2: open with retained previous RX epoch key.
+  (def QUIC-RX-DISP-PREV () -> i64 2)
+  ;; RX 1-RTT key-phase dispatch outcome 3: derive candidate next RX key and open.
+  (def QUIC-RX-DISP-CAND () -> i64 3)
+
+  ;; RFC 9000 QUIC version 1 wire constant (0x00000001).
+  (def QUIC-VERSION-1 () -> i64 1)
+  ;; Hard packet number ceiling (2^52 - 1); connection closes strictly before reaching this value.
+  (def QUIC-MAX-PN () -> i64 4503599627370495)
+  ;; Per-space duplicate/stale packet replay window size.
+  (def QUIC-REPLAY-WINDOW () -> i64 64)
+
+  ;; RFC 9000 Section 14.1 minimum client Initial UDP datagram payload size in bytes.
+  (def QUIC-INITIAL-MIN-DGRAM () -> i64 1200)
+  ;; Derived client pre-verified Initial TX cap (2*1200 + 2*1200 Retry + 6*1200 PTO = 12000 <= 16384).
+  (def QUIC-PRE-VER-INITIAL-BUDGET () -> i64 16384)
+  ;; Separate pre-authentication Handshake progress cap before verified identity + Finished.
+  (def QUIC-PRE-VER-HS-BUDGET () -> i64 8192)
+  ;; Maximum client PTO probe datagrams before abort.
+  (def QUIC-MAX-PTO-PROBES () -> i64 6)
+  ;; RFC 9002 upper PTO timeout ceiling in milliseconds.
+  (def QUIC-PTO-MAX-MS () -> i64 60000)
+
+  ;; Local connection receive flow-control ceiling (2 MiB).
+  (def QUIC-LOCAL-MAX-DATA () -> i64 2097152)
+  ;; Local per-stream receive flow-control ceiling (256 KiB).
+  (def QUIC-LOCAL-STREAM-MAX-DATA () -> i64 262144)
+
+  ;; Maximum concurrent client bidirectional streams.
+  (def QUIC-MAX-BIDI-STREAMS () -> i64 8)
+  ;; Maximum critical unidirectional streams per side (Control, QPACK Enc, QPACK Dec).
+  (def QUIC-MAX-CRIT-UNI-STREAMS () -> i64 3)
+  ;; Maximum peer unknown unidirectional streams admitted.
+  (def QUIC-MAX-UNKNOWN-UNI-STREAMS () -> i64 4)
+
+  ;; RFC 9001 Section 6.6 conservative AES-GCM per-phase confidentiality limit (2^23).
+  (def QUIC-AEAD-LIMIT-GCM () -> i64 8388608)
+  ;; Maximum legal per-phase AEAD limit for ChaCha-family suites (2^48 - 1).
+  (def QUIC-AEAD-LIMIT-CHACHA () -> i64 281474976710655)
+  ;; Connection-lifetime saturating protected AEAD failure ceiling across Handshake + 1-RTT.
+  (def QUIC-AEAD-FAIL-LIMIT () -> i64 1024)
+
+  ;; Maximum packets retained under previous RX key before mandatory wipe.
+  (def QUIC-PREV-KEY-MAX-PKTS () -> i64 64)
+  ;; Minimum short-header datagram length eligible for Stateless Reset token fallback.
+  (def QUIC-STATELESS-RESET-MIN-LEN () -> i64 21)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Scalar Domain Validators
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff x is a canonical 0/1 scalar flag.
+  (def os-net-quic-flag-p ((x i64)) -> bool
+    (or (fx= x 0) (fx= x 1)))
+
+  ;; True iff space is a valid QUIC packet number space (0 = Initial, 1 = Handshake, 2 = 1-RTT).
+  (def os-net-quic-space-ok ((space i64)) -> bool
+    (and (fx>= space (QUIC-SPACE-INITIAL)) (fx<= space (QUIC-SPACE-1RTT))))
+
+  ;; True iff state lies within the 6-state QUIC client lifecycle domain 0..5.
+  (def os-net-quic-state-ok ((state i64)) -> bool
+    (and (fx>= state (QUIC-STATE-INIT)) (fx<= state (QUIC-STATE-CLOSED))))
+
+  ;; True iff pn is strictly within [0, 2^52 - 2] (pre-exhaustion close strictly before 2^52 - 1).
+  (def os-net-quic-pn-valid-p ((pn i64)) -> bool
+    (and (fx>= pn 0) (fx< pn (QUIC-MAX-PN))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Q1: RFC 9000 Appendix A.3 PN Reconstruction & 64-Packet Replay Window
+  ;; ---------------------------------------------------------------------------
+
+  ;; Return the packet-number window 2^pn-bits for valid pn-bits in {8, 16, 24, 32}, or -1.
+  (def- pn-window-size ((pn-bits i64)) -> i64
+    (cond
+      ((fx= pn-bits 8) 256)
+      ((fx= pn-bits 16) 65536)
+      ((fx= pn-bits 24) 16777216)
+      ((fx= pn-bits 32) 4294967296)
+      (t -1)))
+
+  ;; Reconstruct full QUIC packet number from largest-pn (-1 if none), truncated wire value, and
+  ;; pn-bits in {8, 16, 24, 32}; returns reconstructed PN in [0, 2^52 - 2] or -1 on invalid/exhausted.
+  (def os-net-quic-pn-reconstruct ((largest-pn i64) (trunc-pn i64) (pn-bits i64)) -> i64
+    (let ((pn-win (pn-window-size pn-bits)))
+      (cond
+        ((fx< pn-win 0) -1)
+        ((or (fx< largest-pn -1) (fx>= largest-pn (QUIC-MAX-PN))) -1)
+        ((or (fx< trunc-pn 0) (fx>= trunc-pn pn-win)) -1)
+        ((fx= largest-pn -1) trunc-pn)
+        (t
+         (let* ((expected (fx+ largest-pn 1))
+                (half (fxshr pn-win 1))
+                (mask (fx- pn-win 1))
+                (base (fx- expected (fxand expected mask)))
+                (cand0 (fx+ base trunc-pn))
+                (cand1
+                 (cond
+                   ((and (fx<= cand0 (fx- expected half))
+                         (fx< cand0 (fx- (QUIC-MAX-PN) pn-win)))
+                    (fx+ cand0 pn-win))
+                   ((and (fx> cand0 (fx+ expected half))
+                         (fx>= cand0 pn-win))
+                    (fx- cand0 pn-win))
+                   (t cand0))))
+           (if (os-net-quic-pn-valid-p cand1) cand1 -1))))))
+
+  ;; Single-word replay window check (exact Section 7.1 signature): rejects exhausted, duplicate,
+  ;; or stale packets before AEAD state mutation. Fails closed if diff >= 60 for single-fixnum safety.
+  (def os-net-quic-replay-ok ((largest-pn i64) (window-mask i64) (pn i64)) -> bool
+    (cond
+      ((not (os-net-quic-pn-valid-p pn)) nil)
+      ((or (fx< largest-pn -1) (fx>= largest-pn (QUIC-MAX-PN))) nil)
+      ((fx< window-mask 0) nil)
+      ((fx= largest-pn -1) t)
+      ((fx> pn largest-pn) t)
+      (t
+       (let ((diff (fx- largest-pn pn)))
+         (cond
+           ((or (fx<= diff 0) (fx>= diff 60)) nil)
+           (t (fx= (fxand (fxshr window-mask diff) 1) 0)))))))
+
+  ;; Full 64-packet split-limb (win-lo bits 0..31, win-hi bits 32..63) replay window check.
+  (def os-net-quic-pn-replay-ok ((largest-pn i64) (win-lo i64) (win-hi i64) (pn i64)) -> bool
+    (cond
+      ((not (os-net-quic-pn-valid-p pn)) nil)
+      ((or (fx< largest-pn -1) (fx>= largest-pn (QUIC-MAX-PN))) nil)
+      ((or (fx< win-lo 0) (fx> win-lo 4294967295)) nil)
+      ((or (fx< win-hi 0) (fx> win-hi 4294967295)) nil)
+      ((fx= largest-pn -1) t)
+      ((fx> pn largest-pn) t)
+      (t
+       (let ((diff (fx- largest-pn pn)))
+         (cond
+           ((or (fx<= diff 0) (fx>= diff (QUIC-REPLAY-WINDOW))) nil)
+           ((fx< diff 32) (fx= (fxand (fxshr win-lo diff) 1) 0))
+           (t (fx= (fxand (fxshr win-hi (fx- diff 32)) 1) 0)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Q2: Client-Role Initial Padding, Pre-Verified TX Budget & Spin Bit = 0
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff QUIC short-header Spin Bit is fixed to 0 (zero passive RTT side-channel).
+  (def os-net-quic-spin-zero-ok ((spin-bit i64)) -> bool
+    (fx= spin-bit 0))
+
+  ;; True iff a client Initial UDP datagram meets >= 1,200 B padding, <= 6 PTO probes, and the
+  ;; derived <= 16,384 B pre-verified Initial budget.
+  (def os-net-quic-initial-tx-ok ((dgram-len i64) (pre-ver-sent i64) (pto-probes i64)) -> bool
+    (and (fx>= dgram-len (QUIC-INITIAL-MIN-DGRAM))
+         (fx<= dgram-len (QUIC-PRE-VER-INITIAL-BUDGET))
+         (fx>= pre-ver-sent 0)
+         (fx<= pre-ver-sent (QUIC-PRE-VER-INITIAL-BUDGET))
+         (fx<= (fx+ pre-ver-sent dgram-len) (QUIC-PRE-VER-INITIAL-BUDGET))
+         (fx>= pto-probes 0)
+         (fx<= pto-probes (QUIC-MAX-PTO-PROBES))))
+
+  ;; True iff a pre-verified client TX (Initial or pre-Finished Handshake) stays within its
+  ;; respective cap (16,384 B Initial / 8,192 B pre-auth Handshake), lifted ONLY on verified-id-fin.
+  (def os-net-quic-pre-verified-ok ((verified-id-fin i64) (is-initial i64) (dgram-len i64)
+                                    (pre-ver-sent i64) (hs-pre-auth-sent i64)
+                                    (pto-probes i64)) -> bool
+    (cond
+      ((not (and (os-net-quic-flag-p verified-id-fin) (os-net-quic-flag-p is-initial))) nil)
+      ((or (fx<= dgram-len 0) (fx> dgram-len 65535)) nil)
+      ((or (fx< pto-probes 0) (fx> pto-probes (QUIC-MAX-PTO-PROBES))) nil)
+      ((fx= verified-id-fin 1)
+       (if (fx= is-initial 1) (fx>= dgram-len (QUIC-INITIAL-MIN-DGRAM)) t))
+      ((fx= is-initial 1)
+       (os-net-quic-initial-tx-ok dgram-len pre-ver-sent pto-probes))
+      (t
+       (and (fx>= hs-pre-auth-sent 0)
+            (fx<= hs-pre-auth-sent (QUIC-PRE-VER-HS-BUDGET))
+            (fx<= (fx+ hs-pre-auth-sent dgram-len) (QUIC-PRE-VER-HS-BUDGET))))))
+
+  ;; Exact Section 7.1 Q2 root: enforces Spin Bit == 0, Initial >= 1,200 B padding, <= 6 PTO probes,
+  ;; and pre-verified byte budget (<= 16,384 B Initial / <= 8,192 B non-Initial pre-Finished),
+  ;; lifted ONLY when verified-id-fin == 1 (verified TLS server identity + Finished).
+  (def os-net-quic-client-tx-budget-ok ((verified-id-fin i64) (dgram-len i64) (pre-ver-sent i64)
+                                        (pto-probes i64) (is-initial i64) (spin-bit i64)) -> bool
+    (and (os-net-quic-spin-zero-ok spin-bit)
+         (os-net-quic-pre-verified-ok verified-id-fin is-initial dgram-len
+                                      pre-ver-sent pre-ver-sent pto-probes)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Q3: Flow-Control & Cumulative MAX_STREAMS Monotonicity
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff TX bytes stay within peer-advertised limit and RX bytes stay within local limit.
+  (def os-net-quic-flow-ok ((sent i64) (peer-max i64) (recvd i64) (local-max i64)) -> bool
+    (and (fx>= sent 0) (fx>= peer-max 0) (fx<= peer-max (QUIC-MAX-PN))
+         (fx<= sent peer-max)
+         (fx>= recvd 0) (fx>= local-max 0) (fx<= local-max (QUIC-LOCAL-MAX-DATA))
+         (fx<= recvd local-max)))
+
+  ;; True iff a flow-control limit update is monotonically non-decreasing within ceiling.
+  (def os-net-quic-flow-mono-ok ((prev-max i64) (next-max i64) (ceiling i64)) -> bool
+    (and (fx>= prev-max 0) (fx>= next-max prev-max) (fx<= next-max ceiling)
+         (fx<= ceiling (QUIC-MAX-PN))))
+
+  ;; True iff cumulative MAX_STREAMS update is monotonic and active/cumulative counts stay in bounds.
+  (def os-net-quic-max-streams-ok ((prev-max i64) (next-max i64) (cum-opened i64)
+                                   (active-cnt i64) (active-cap i64)) -> bool
+    (and (fx>= prev-max 0) (fx>= next-max prev-max) (fx<= next-max (QUIC-MAX-PN))
+         (fx>= cum-opened 0) (fx<= cum-opened next-max)
+         (fx>= active-cnt 0) (fx>= active-cap 0) (fx<= active-cnt active-cap)))
+
+  ;; True iff a stream final-size observation (STREAM FIN / RESET_STREAM) is consistent.
+  (def os-net-quic-final-size-ok ((has-final i64) (prev-final i64)
+                                  (next-final i64) (max-recvd i64)) -> bool
+    (and (os-net-quic-flag-p has-final)
+         (fx>= next-final 0) (fx<= next-final (QUIC-LOCAL-STREAM-MAX-DATA))
+         (fx>= max-recvd 0) (fx<= max-recvd next-final)
+         (if (fx= has-final 1) (fx= next-final prev-final) t)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Q4 & Q5: RFC 9002 PTO Ceiling, K4 Path Lock & AEAD Limits / Failure Ledger
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff RFC 9002 PTO duration and probe count stay within [1, 60000 ms] and [0, 6].
+  (def os-net-quic-pto-ok ((pto-ms i64) (probes i64)) -> bool
+    (and (fx>= pto-ms 1) (fx<= pto-ms (QUIC-PTO-MAX-MS))
+         (fx>= probes 0) (fx<= probes (QUIC-MAX-PTO-PROBES))))
+
+  ;; True iff UDP datagram source (IP, port) matches the exact bound K4 peer 4-tuple.
+  (def os-net-quic-path-ok ((src-ip-match i64) (src-port-match i64)) -> bool
+    (and (fx= src-ip-match 1) (fx= src-port-match 1)))
+
+  ;; True iff packets sealed under current key phase stay strictly below the per-suite AEAD limit.
+  (def os-net-quic-aead-limit-ok ((pkts-sealed i64) (aead-limit i64)) -> bool
+    (and (fx>= pkts-sealed 0)
+         (fx>= aead-limit 1)
+         (fx<= aead-limit (QUIC-AEAD-LIMIT-CHACHA))
+         (fx< pkts-sealed aead-limit)))
+
+  ;; True iff connection-lifetime saturating protected AEAD failure count is strictly below limit.
+  (def os-net-quic-aead-fail-ok ((conn-aead-fail-count i64) (limit i64)) -> bool
+    (and (fx>= conn-aead-fail-count 0)
+         (fx>= limit 1)
+         (fx<= limit (QUIC-AEAD-FAIL-LIMIT))
+         (fx< conn-aead-fail-count limit)))
+
+  ;; Saturating increment of connection-lifetime protected AEAD failure count (never resets).
+  (def os-net-quic-aead-fail-inc ((conn-aead-fail-count i64) (limit i64)) -> i64
+    (cond
+      ((or (fx< limit 1) (fx> limit (QUIC-AEAD-FAIL-LIMIT))) (QUIC-AEAD-FAIL-LIMIT))
+      ((fx< conn-aead-fail-count 0) 1)
+      ((fx>= conn-aead-fail-count limit) limit)
+      (t (fx+ conn-aead-fail-count 1))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. Q6: Zero Post-Revocation / Post-Close Emission & OrderlyCloseAuth
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff ordinary QUIC TX emission is authorized under live slot, lease, epoch, and quarantine.
+  (def os-net-quic-tx-auth-ok ((state i64) (slot-live i64) (lease-ok i64)
+                               (net-ep-match i64) (quarantined i64)) -> bool
+    (and (fx>= state (QUIC-STATE-INITIAL-SENT))
+         (fx<= state (QUIC-STATE-ESTABLISHED))
+         (fx= slot-live 1)
+         (fx= lease-ok 1)
+         (fx= net-ep-match 1)
+         (fx= quarantined 0)))
+
+  ;; True iff emitting a single CONNECTION_CLOSE frame is authorized (requires OrderlyCloseAuth == 1,
+  ;; live authority, and close-already-sent == 0; authority loss emits ZERO CONNECTION_CLOSE).
+  (def os-net-quic-close-emit-ok ((state i64) (slot-live i64) (lease-ok i64)
+                                  (net-ep-match i64) (quarantined i64)
+                                  (orderly-close-auth i64) (close-already-sent i64)) -> bool
+    (and (fx>= state (QUIC-STATE-INITIAL-SENT))
+         (fx<= state (QUIC-STATE-CLOSING))
+         (fx= slot-live 1)
+         (fx= lease-ok 1)
+         (fx= net-ep-match 1)
+         (fx= quarantined 0)
+         (fx= orderly-close-auth 1)
+         (fx= close-already-sent 0)))
+
+  ;; Exact Section 7.1 Q6 final UDP submit cut root: requires live admitted PIN-only NetSlot,
+  ;; lease, net_ep match, not quarantined, and valid OrderlyCloseAuth flag (0 for ordinary, 1 for close).
+  (def os-net-quic-post-ok ((slot-live i64) (lease-ok i64) (net-ep-match i64)
+                            (quarantined i64) (tls-mode-is-pin i64)
+                            (orderly-close-auth i64)) -> bool
+    (and (fx= slot-live 1)
+         (fx= lease-ok 1)
+         (fx= net-ep-match 1)
+         (fx= quarantined 0)
+         (fx= tls-mode-is-pin 1)
+         (os-net-quic-flag-p orderly-close-auth)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. Q7: Bounded Stream Concurrency, Retry, Version Negotiation & Stateless Reset
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff a new client bidirectional stream is admitted within active <= 8, cumulative peer
+  ;; MAX_STREAMS_BIDI, and K7 connection/stream slot budget (1 + active <= max_conns).
+  (def os-net-quic-stream-admit-ok ((active-bidi i64) (cum-bidi i64) (peer-max-bidi i64)
+                                    (k7-slots i64) (max-conns i64)) -> bool
+    (and (fx>= active-bidi 0) (fx< active-bidi (QUIC-MAX-BIDI-STREAMS))
+         (fx>= cum-bidi 0) (fx>= peer-max-bidi 0) (fx<= peer-max-bidi (QUIC-MAX-PN))
+         (fx< cum-bidi peer-max-bidi)
+         (fx>= max-conns 1) (fx<= max-conns (QUIC-MAX-PN))
+         (fx>= k7-slots 1) (fx< k7-slots max-conns)))
+
+  ;; True iff a peer unidirectional stream (3 critical or <= 4 unknown) stays within bounds.
+  (def os-net-quic-uni-admit-ok ((is-critical i64) (crit-cnt i64) (unknown-cnt i64)) -> bool
+    (cond
+      ((not (os-net-quic-flag-p is-critical)) nil)
+      ((fx= is-critical 1)
+       (and (fx>= crit-cnt 0) (fx< crit-cnt (QUIC-MAX-CRIT-UNI-STREAMS))))
+      (t
+       (and (fx>= unknown-cnt 0) (fx< unknown-cnt (QUIC-MAX-UNKNOWN-UNI-STREAMS))))))
+
+  ;; True iff an incoming Retry packet satisfies RFC 9000 Section 17.2.5.2 (INITIAL_SENT before any
+  ;; server Initial, retry_count == 0, non-empty token, retry_dcid == client_initial_scid,
+  ;; retry_scid != original_initial_dcid, and verified Retry Integrity Tag).
+  (def os-net-quic-retry-ok ((state i64) (server-initial-seen i64) (retry-count i64)
+                             (token-len i64) (dcid-eq-client-scid i64)
+                             (scid-neq-orig-dcid i64) (tag-valid i64)) -> bool
+    (and (fx= state (QUIC-STATE-INITIAL-SENT))
+         (fx= server-initial-seen 0)
+         (fx= retry-count 0)
+         (fx> token-len 0) (fx<= token-len 1024)
+         (fx= dcid-eq-client-scid 1)
+         (fx= scid-neq-orig-dcid 1)
+         (fx= tag-valid 1)))
+
+  ;; True iff server transport parameters satisfy RFC 9000 Section 7.3 CID bindings.
+  (def os-net-quic-retry-tp-ok ((retry-used i64) (init-scid-match i64)
+                                (orig-dcid-match i64) (retry-scid-match i64)) -> bool
+    (and (os-net-quic-flag-p retry-used)
+         (fx= init-scid-match 1)
+         (fx= orig-dcid-match 1)
+         (if (fx= retry-used 1) (fx= retry-scid-match 1) t)))
+
+  ;; True iff a Version Negotiation packet is accepted as fatal protocol mismatch (only in
+  ;; INITIAL_SENT before any server packet, echoed CIDs match, and QUIC v1 is NOT listed).
+  (def os-net-quic-vn-ok ((state i64) (server-pkt-seen i64) (dcid-echo-ok i64)
+                          (scid-echo-ok i64) (has-v1 i64)) -> bool
+    (and (fx= state (QUIC-STATE-INITIAL-SENT))
+         (fx= server-pkt-seen 0)
+         (fx= dcid-echo-ok 1)
+         (fx= scid-echo-ok 1)
+         (fx= has-v1 0)))
+
+  ;; True iff a short-header datagram (>= 21 B, fixed_bit == 1) that failed processing matches an
+  ;; authenticated peer stateless reset token on the exact K4 peer path.
+  (def os-net-quic-stateless-reset-ok ((peer-path-match i64) (is-short-hdr i64) (fixed-bit i64)
+                                       (dgram-len i64) (pkt-processed i64)
+                                       (token-match i64)) -> bool
+    (and (fx= peer-path-match 1)
+         (fx= is-short-hdr 1)
+         (fx= fixed-bit 1)
+         (fx>= dgram-len (QUIC-STATELESS-RESET-MIN-LEN))
+         (fx= pkt-processed 0)
+         (fx= token-match 1)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 9. Q8: Three Executable Ordering Guards, RX Key-Phase Dispatch & TX Key Update
+  ;; ---------------------------------------------------------------------------
+
+  ;; Ordering guard 1 (ordinary open_1rtt_cur commit): enforces prev_epoch_max_pn < cur_epoch_min_pn
+  ;; <= cur_epoch_max_pn and pn > prev_epoch_max_pn (permitting epoch-0 initial (-1, -1, -1)).
+  (def os-net-quic-cur-commit-ok ((pn i64) (prev-epoch-max-pn i64)
+                                  (cur-epoch-min-pn i64) (cur-epoch-max-pn i64)) -> bool
+    (cond
+      ((not (os-net-quic-pn-valid-p pn)) nil)
+      ((or (fx< prev-epoch-max-pn -1) (fx>= prev-epoch-max-pn (QUIC-MAX-PN))) nil)
+      ((and (fx= cur-epoch-min-pn -1) (fx= cur-epoch-max-pn -1))
+       (and (fx= prev-epoch-max-pn -1) (fx> pn prev-epoch-max-pn)))
+      (t
+       (and (os-net-quic-pn-valid-p cur-epoch-min-pn)
+            (os-net-quic-pn-valid-p cur-epoch-max-pn)
+            (fx<= cur-epoch-min-pn cur-epoch-max-pn)
+            (fx< prev-epoch-max-pn cur-epoch-min-pn)
+            (fx> pn prev-epoch-max-pn)))))
+
+  ;; Ordering guard 2 (ordinary open_1rtt_prev commit): enforces prev_key_live == 1,
+  ;; 0 <= prev_epoch_max_pn < cur_epoch_min_pn, and pn < cur_epoch_min_pn.
+  (def os-net-quic-prev-commit-ok ((pn i64) (prev-epoch-max-pn i64)
+                                   (cur-epoch-min-pn i64) (prev-key-live i64)) -> bool
+    (and (fx= prev-key-live 1)
+         (os-net-quic-pn-valid-p pn)
+         (os-net-quic-pn-valid-p prev-epoch-max-pn)
+         (os-net-quic-pn-valid-p cur-epoch-min-pn)
+         (fx< prev-epoch-max-pn cur-epoch-min-pn)
+         (fx< pn cur-epoch-min-pn)))
+
+  ;; Ordering guard 3 (candidate rotation commit via ku_commit_rx_and_respond_tx): enforces linear
+  ;; VerifiedCandToken validity, monotonic cand_epoch == rx_epoch + 1, invariant
+  ;; prev_epoch_max_pn < cur_epoch_min_pn <= cur_epoch_max_pn, and cand_pn > cur_epoch_max_pn.
+  (def os-net-quic-ku-commit-ok ((token-valid i64) (rx-epoch i64) (cand-epoch i64) (cand-pn i64)
+                                 (prev-epoch-max-pn i64) (cur-epoch-min-pn i64)
+                                 (cur-epoch-max-pn i64)) -> bool
+    (and (fx= token-valid 1)
+         (fx>= rx-epoch 0) (fx< rx-epoch (QUIC-MAX-PN))
+         (fx= cand-epoch (fx+ rx-epoch 1))
+         (os-net-quic-pn-valid-p cand-pn)
+         (fx>= prev-epoch-max-pn -1) (fx< prev-epoch-max-pn (QUIC-MAX-PN))
+         (os-net-quic-pn-valid-p cur-epoch-min-pn)
+         (os-net-quic-pn-valid-p cur-epoch-max-pn)
+         (fx< prev-epoch-max-pn cur-epoch-min-pn)
+         (fx<= cur-epoch-min-pn cur-epoch-max-pn)
+         (fx> cand-pn cur-epoch-max-pn)))
+
+  ;; Moving [cur_epoch_min_pn, cur_epoch_max_pn] RX 1-RTT key-phase dispatch:
+  ;;   same phase -> CUR if cur-commit-ok else REJECT;
+  ;;   opposite phase with pn < cur_epoch_min_pn -> PREV if prev-commit-ok else REJECT;
+  ;;   opposite phase with pn > cur_epoch_max_pn -> CAND if epoch window valid else REJECT;
+  ;;   opposite phase inside [cur_epoch_min_pn, cur_epoch_max_pn] -> REJECT fail-closed.
+  (def os-net-quic-rx-ku-dispatch ((pkt-phase i64) (cur-rx-phase i64) (pn i64)
+                                   (prev-epoch-max-pn i64) (cur-epoch-min-pn i64)
+                                   (cur-epoch-max-pn i64) (prev-key-live i64)) -> i64
+    (cond
+      ((not (and (os-net-quic-flag-p pkt-phase)
+                 (os-net-quic-flag-p cur-rx-phase)
+                 (os-net-quic-flag-p prev-key-live)))
+       (QUIC-RX-DISP-REJECT))
+      ((not (os-net-quic-pn-valid-p pn)) (QUIC-RX-DISP-REJECT))
+      ((fx= pkt-phase cur-rx-phase)
+       (if (os-net-quic-cur-commit-ok pn prev-epoch-max-pn cur-epoch-min-pn cur-epoch-max-pn)
+         (QUIC-RX-DISP-CUR)
+         (QUIC-RX-DISP-REJECT)))
+      ((or (fx< cur-epoch-min-pn 0) (fx< cur-epoch-max-pn 0))
+       (QUIC-RX-DISP-REJECT))
+      ((fx< pn cur-epoch-min-pn)
+       (if (os-net-quic-prev-commit-ok pn prev-epoch-max-pn cur-epoch-min-pn prev-key-live)
+         (QUIC-RX-DISP-PREV)
+         (QUIC-RX-DISP-REJECT)))
+      ((fx> pn cur-epoch-max-pn)
+       (if (and (fx>= prev-epoch-max-pn -1)
+                (os-net-quic-pn-valid-p cur-epoch-min-pn)
+                (os-net-quic-pn-valid-p cur-epoch-max-pn)
+                (fx< prev-epoch-max-pn cur-epoch-min-pn)
+                (fx<= cur-epoch-min-pn cur-epoch-max-pn))
+         (QUIC-RX-DISP-CAND)
+         (QUIC-RX-DISP-REJECT)))
+      (t (QUIC-RX-DISP-REJECT))))
+
+  ;; True iff a peer-initiated RX key update requires atomic TX key advance (RFC 9001 Section 6.2).
+  (def os-net-quic-peer-tx-ku-required-p ((rx-ku-epoch-next i64) (tx-ku-epoch i64)) -> bool
+    (and (fx>= rx-ku-epoch-next 1) (fx<= rx-ku-epoch-next (QUIC-MAX-PN))
+         (fx>= tx-ku-epoch 0) (fx< tx-ku-epoch rx-ku-epoch-next)))
+
+  ;; True iff locally initiated TX key update (ku_advance_tx) is permitted: requires
+  ;; HANDSHAKE_CONFIRMED == 1 and an ACK received for the current tx_ku_epoch.
+  (def os-net-quic-local-tx-ku-ok ((hs-confirmed i64) (cur-tx-phase-acked i64)
+                                   (tx-ku-epoch i64) (rx-ku-epoch i64)) -> bool
+    (and (fx= hs-confirmed 1)
+         (fx= cur-tx-phase-acked 1)
+         (fx>= tx-ku-epoch 0) (fx< tx-ku-epoch (QUIC-MAX-PN))
+         (fx>= rx-ku-epoch 0) (fx<= tx-ku-epoch rx-ku-epoch)))
+
+  ;; True iff retained previous RX key is still within <= 3 * PTO and <= 64 packets (RFC 9001 6.5).
+  (def os-net-quic-prev-key-retain-ok ((elapsed-ms i64) (pto-ms i64) (prev-pkts-used i64)) -> bool
+    (and (fx>= elapsed-ms 0)
+         (fx>= pto-ms 1) (fx<= pto-ms (QUIC-PTO-MAX-MS))
+         (fx<= elapsed-ms (fx+ pto-ms (fx+ pto-ms pto-ms)))
+         (fx>= prev-pkts-used 0)
+         (fx< prev-pkts-used (QUIC-PREV-KEY-MAX-PKTS)))))

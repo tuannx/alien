@@ -823,7 +823,7 @@
       (xa-cl2 (car fixed) (list 'nth idx '__xam_args) acc))))
 
 ;; Lower one `defmacro` form into a sandbox-runnable `(def __xam_m<idx> (__xam_args __xam_mid) ...)` with arity check and gensym rewrite.
-(def- xa-umac-compile-one (idx mf)
+(def xa-umac-compile-one (idx mf)
   (let* ((mname (string-downcase (str (nth 1 mf))))
          (ps (xa-umac-parse-params-loop (nth 2 mf) nil nil mname))
          (fixed (car ps))
@@ -910,21 +910,58 @@
       (if (and (equal (len (car mtab)) 0) (null (cdr mtab))) nil '(__xam_map_lk (nth 1 (map-get gm 0)) h)))
     (list 'def '__xam_mres_sym '(mm s) (if (null ral) nil '(if (null (cdr mm)) nil (__xam_map_lk (cdr mm) s))))))
 
+;; Take up to `n` leading elements from `xs`, returning `(chunk . rest)` in original order.
+(def- xa-umac-take-chunk (xs (n i64) acc)
+  (if (or (null xs) (fx<= n 0)) (cons (reverse acc) xs) (xa-umac-take-chunk (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Split large (`> 64`) macro dispatch tables into 64-clause `__xam_{is,call,defids}_<k>` helper functions and top-level
+;; two-level dispatchers so every generated sandbox function stays well under the 32 KiB native frame limit.
+(def- xa-umac-chunk-disps (is-xs disp-xs ids-xs (idx i64) fns-acc is-top disp-top ids-top)
+  (if (null disp-xs)
+    (let* ((is-fn (list 'def '__xam_is '(h) (cons 'or (reverse is-top))))
+           (disp-fn (list 'def '__xam_call '(h a m)
+                      (cons 'cond (reverse (xa-cl2 t '(error (cat "Unknown macro: " h)) disp-top)))))
+           (ids-fn (list 'def '__xam_defids '(h) (cons 'cond (reverse (xa-cl2 t nil ids-top))))))
+      (xa-append-fast (reverse fns-acc) (if (null ids-top) (list is-fn disp-fn) (list is-fn disp-fn ids-fn))))
+    (let* ((ic (xa-umac-take-chunk is-xs 64 nil))
+           (dc (xa-umac-take-chunk disp-xs 64 nil))
+           (idsc (if (null ids-xs) nil (xa-umac-take-chunk ids-xs 64 nil)))
+           (is-s (sym (cat "__xam_is_" (str idx))))
+           (dc-s (sym (cat "__xam_call_" (str idx))))
+           (f-is (list 'def is-s '(h) (cons 'or (car ic))))
+           (f-dc (list 'def dc-s '(h a m)
+                   (cons 'cond (xa-append-fast (car dc) (list (list t '(error (cat "Unknown macro: " h))))))))
+           (f0 (cons f-dc (cons f-is fns-acc)))
+           (id-s (if (null idsc) nil (sym (cat "__xam_defids_" (str idx)))))
+           (f1 (if (null idsc) f0 (cons (list 'def id-s '(h) (cons 'cond (xa-append-fast (car idsc) (list (list t nil))))) f0))))
+      (xa-umac-chunk-disps (cdr ic) (cdr dc) (if (null idsc) nil (cdr idsc)) (fx+ idx 1) f1
+        (cons (list is-s 'h) is-top)
+        (cons (list (list is-s 'h) (list dc-s 'h 'a 'm)) disp-top)
+        (if (null idsc) ids-top (cons (list (list is-s 'h) (list id-s 'h)) ids-top))))))
+
+;; Build `__xam_is`, `__xam_call`, and optional `__xam_defids` functions from forward-order clause lists (`<= 64` flat,
+;; `> 64` chunked into 64-clause two-level dispatchers shared by `xa-umac-compile-ready` and `xa-fev-sb-tchk-core`).
+(def xa-umac-build-disp-fns (is-xs disp-xs ids-xs (n i64))
+  (if (fx<= n 64)
+    (let* ((is-fn (list 'def '__xam_is '(h) (cons 'or is-xs)))
+           (disp-fn (list 'def '__xam_call '(h a m)
+                      (cons 'cond (xa-append-fast disp-xs (list (list t '(error (cat "Unknown macro: " h))))))))
+           (ids-fn (if (null ids-xs) nil (list 'def '__xam_defids '(h) (cons 'cond (xa-append-fast ids-xs (list (list t nil))))))))
+      (if (null ids-fn) (list is-fn disp-fn) (list is-fn disp-fn ids-fn)))
+    (xa-umac-chunk-disps is-xs disp-xs ids-xs 0 nil nil nil nil)))
+
 ;; Compile a wave of ready macros plus the generated `__xam_is`, `__xam_call`, `__xam_defids`, `__xam_priv_mod`,
 ;; `__xam_mac_mod` and `__xam_mres_sym` (over the resolution entries `ral`, see xa-umac-mres-table) dispatchers,
 ;; consuming `mac:` authcounts and returning `(compiled-fns . updated-authcounts)`. `mmod-acc` collects the reversed
 ;; `(<macro> . <module>)` pairs of module macros.
 (def xa-umac-compile-ready (ready idx fns-acc disp-acc is-acc ids-acc privmap hasauth authcounts pre-mset mmod-acc ral)
   (if (null ready)
-    (let* ((is-fn (list 'def '__xam_is (list 'h) (cons 'or (reverse is-acc))))
-           (disp-fn (list 'def '__xam_call (list 'h 'a 'm)
-                      (cons 'cond (reverse (xa-cl2 t (list 'error (list 'cat "Unknown macro: " 'h)) disp-acc)))))
-           (ids-fn (list 'def '__xam_defids (list 'h) (cons 'cond (reverse (xa-cl2 t nil ids-acc)))))
+    (let* ((disp-fns (xa-umac-build-disp-fns (reverse is-acc) (reverse disp-acc) (reverse ids-acc) idx))
            (pks (if (null privmap) nil (xa-avl-keys-stk (list privmap) nil)))
            (ptab (xa-umac-pack-tab (if (null pks) nil (xa-umac-priv-pairs pks privmap nil)) nil nil))
            (mtab (xa-umac-pack-tab (reverse mmod-acc) nil nil))
            (tbl-fns (xa-umac-tbl-fns ptab mtab ral)))
-      (cons (xa-append-fast (reverse fns-acc) (cons is-fn (cons disp-fn (cons ids-fn tbl-fns)))) authcounts))
+      (cons (xa-append-fast (reverse fns-acc) (xa-append-fast disp-fns tbl-fns)) authcounts))
     (let* ((mf (car ready))
            (mname (string-downcase (str (nth 1 mf))))
            (fn-sym (sym (cat "__xam_m" (str idx))))
@@ -2144,7 +2181,7 @@
 
 ;; Attempt direct pure host macro expansion for one wave under global fuel budget `left`; returns
 ;; `(list amap nid ntot gm rem-left)` on success, or `nil` to fall back seamlessly to the sandbox JIT.
-(def- xa-umac-fast-exec-wave (ready helpers work forms start-id privmap mmod-al ral rset rmeta defids-map prev-gm left)
+(def- xa-umac-fast-exec-wave (ready helpers work forms start-id privmap mmod-al ral rset rmeta defids-map prev-gm left) !try
   (if (<= left 0)
     nil
     (let ((fenv (xa-fev-build-env ready helpers forms)))
@@ -2171,8 +2208,8 @@
          (walker (xa-std-parse-lisp (xa-umac-walker-src))))
     (xa-append-fast helpers (xa-append-fast mac-fns walker))))
 
-;; Plan one macro-expansion wave lazily (without compiling macro ASTs or parsing `xa-umac-walker-src` unless fallback
-;; runs); returns `(t . (ready helpers skel work rset privmap hasauth authcounts pre-mset mmod-al ral defids-map forms2 rmeta))`
+;; Plan one macro-expansion wave lazily (deferring `xa-umac-walker-src` parsing and full bundle assembly unless sandbox
+;; fallback runs); returns `(t . (ready helpers skel work rset privmap hasauth authcounts pre-mset mmod-al ral defids-map forms2 rmeta))`
 ;; or `(nil . err-msg)`.
 (def- xa-umac-plan-pass-lazy (forms allow-pre ifm)
   (let* ((_tmc (if allow-pre t (xa-tr-chk-macro-collide forms ifm)))
@@ -2217,7 +2254,7 @@
 (def- xa-umac-plan-pass (forms) (xa-umac-plan-pass-if forms nil nil))
 
 ;; Internal wave loop threading optional cached gensym-owner map `prev-gm` and optional 0-based form ordinals `ords` (`nil` when disabled).
-(def- xa-umac-run-pass-core-gm-ords (forms ords start-id pass-num allow-pre hset left ifm seen-unit imp-unqual prev-gm) !jit
+(def- xa-umac-run-pass-core-gm-ords (forms ords start-id pass-num allow-pre hset left ifm seen-unit imp-unqual prev-gm) (!jit !try)
   (let* ((uforms (if allow-pre (xa-xao-after-sep forms) forms))
          (seen-unit2 (xa-tr-macro-names uforms seen-unit))
          (_tmc (xa-tr-chk-macro-set uforms ifm seen-unit2))
@@ -2253,24 +2290,14 @@
                        ifm seen-unit2 imp-unqual nil))))))))))))
 
 ;; Internal wave loop threading optional cached gensym-owner map `prev-gm` without ordinal tracking.
-(def- xa-umac-run-pass-core-gm (forms start-id pass-num allow-pre hset left ifm seen-unit imp-unqual prev-gm) !jit
+(def- xa-umac-run-pass-core-gm (forms start-id pass-num allow-pre hset left ifm seen-unit imp-unqual prev-gm) (!jit !try)
   (xa-umac-run-pass-core-gm-ords forms nil start-id pass-num allow-pre hset left ifm seen-unit imp-unqual prev-gm))
 
 ;; Execute iterative macro-expansion waves (up to 16 passes), preferring the direct pure host fast path when eligible
 ;; and falling back seamlessly to sandbox batches, tracking every macro name defined in the unit across all waves.
 ;; Returns `(t final-forms hset seen-unit)` or `(nil . err-msg)`.
-(def xa-umac-run-pass-core (forms start-id pass-num allow-pre hset left ifm seen-unit imp-unqual) !jit
+(def xa-umac-run-pass-core (forms start-id pass-num allow-pre hset left ifm seen-unit imp-unqual) (!jit !try)
   (xa-umac-run-pass-core-gm forms start-id pass-num allow-pre hset left ifm seen-unit imp-unqual nil))
-
-;; Execute iterative macro-expansion waves (up to 16 passes) in sandbox batches, checking trait/macro collisions
-;; against both `forms` and sibling metadata `ifm` on every wave and accumulating private macro helper candidates.
-(def- xa-umac-run-pass-if (forms start-id pass-num allow-pre hset left ifm) !jit
-  (let ((res (xa-umac-run-pass-core forms start-id pass-num allow-pre hset left ifm nil nil)))
-    (if (null (car res)) res (cons t (cons (nth 0 (cdr res)) (nth 1 (cdr res)))))))
-
-;; Execute iterative macro-expansion waves with no sibling interface metadata.
-(def- xa-umac-run-pass-h (forms start-id pass-num allow-pre hset left) !jit
-  (xa-umac-run-pass-if forms start-id pass-num allow-pre hset left nil))
 
 ;; Exception-safe (`xa-try`) iterative wave loop tracking cumulative macros `seen-all` and top-level unqualified
 ;; imports `imp-unqual` across every wave and on the final post-expansion forms for daemon/JIT builds. When
@@ -2367,8 +2394,9 @@
 ;; byte.
 (def xa-mod-localize-gen-privs (forms pm) (xa-mod-localize-priv-defs forms pm nil))
 
-;; Body of `xa-expand-user-macros-safe-opts` with fused prescan flags `pf` (`>= 0`) after `defmacro` detection.
-(def- xa-expand-user-macros-safe-body-pf (forms0 allow-stash ifm (pf i64)) !jit
+;; Expand user macros with fused prescan flags `pf` (`>= 0`) after `defmacro` detection, enforcing privacy and pruning
+;; dead private helpers; returns `(t forms . privmap)` or `(nil . err-msg)`.
+(def- xa-expand-user-macros-safe-body-pf (forms0 allow-stash ifm (pf i64)) (!jit !try)
   (let* ((pr (xa-umac-prep-opts-pf forms0 allow-stash ifm pf))
          (hasm (nth 0 pr))
          (mforms (nth 1 pr))
@@ -2386,18 +2414,6 @@
              (_msc (xa-umac-chk-scope-traits out1 scope))
              (out (xa-umac-prune-dead-helpers out1 hset)))
         (cons t (cons out (xa-umac-out-privmap hasm out0)))))))
-
-;; Body of `xa-expand-user-macros-safe-opts` after `xa-umac-scan-mf-top` already confirmed a `defmacro` is present.
-(def- xa-expand-user-macros-safe-body (forms0 allow-stash ifm) !jit
-  (xa-expand-user-macros-safe-body-pf forms0 allow-stash ifm -1))
-
-;; Expand all user `defmacro` definitions safely in `--caps none` sandboxes, enforce module privacy, and prune
-;; dead private helpers (optionally allowing host stash ops in trusted evaluator builds); returns
-;; `(t forms . privmap)` (see `xa-umac-out-privmap`) or `(nil . err-msg)`.
-(def- xa-expand-user-macros-safe-opts (forms0 allow-stash ifm) !jit
-  (if (null (xa-umac-scan-mf-top forms0 nil nil))
-    (cons t (cons forms0 nil))
-    (xa-expand-user-macros-safe-body forms0 allow-stash ifm)))
 
 ;; Daemon-safe (`xa-try`) newtype desugar around `xa-expand-user-macros-try-core`, returning its `(t forms . privmap)`
 ;; or `(nil . err-msg)`, with macro-generated newtype declarations desugared too.
@@ -2449,12 +2465,12 @@
                    (cons nil (if (stringp (at etry 1)) (at etry 1) (format-sexp (at etry 1))))))))))))))
 
 ;; Top-level user macro expander raising a compile error on expansion failure (optionally allowing host stash ops).
-(def- xa-expand-user-macros-opts (forms0 allow-stash) !jit
+(def- xa-expand-user-macros-opts (forms0 allow-stash) (!jit !try)
   (xa-expand-user-macros-if forms0 allow-stash nil))
 
 ;; Expand user macros (field type names of sibling XIF metadata `ifm` recognized), raising a compile error on failure;
 ;; returns `(forms . privmap)` for `xa-mod-localize-gen-privs`.
-(def xa-expand-user-macros-pm (forms0 allow-stash ifm) !jit
+(def xa-expand-user-macros-pm (forms0 allow-stash ifm) (!jit !try)
   (let* ((pf0 (xa-umac-prescan-top forms0 nil 0))
          (nt-clean (fx= (fxand pf0 20) 0))
          (forms1 (if nt-clean forms0 (xa-nt-desugar-forms forms0)))
@@ -2503,7 +2519,7 @@
                      (and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "__xa_mod_priv_meta")))))
       (xa-umac-strip-mh-pm-ords (cdr forms) (cdr ords) (if drop acc (cons (car ords) acc))))))
 ;; Expand user macros returning `(list expanded-forms privmap ordinals)` tracking exact 0-based input-form ordinals.
-(def xa-expand-user-macros-ords (forms0 allow-stash ifm) !jit
+(def xa-expand-user-macros-ords (forms0 allow-stash ifm) (!jit !try)
   (let* ((forms1 (xa-nt-desugar-forms forms0)) (ords0 (xa-umac-iota-ords forms1 0 nil)))
     (if (null (xa-umac-scan-mf-top forms1 nil nil)) (list forms1 nil ords0)
       (let* ((forms (xa-norm-vec-lits forms1)) (_chk (xa-check-no-internal-syms-only-opts forms allow-stash))
@@ -2528,14 +2544,14 @@
             (list (xa-umac-nt-desugar-fast (car pr)) (xa-umac-out-privmap hasm out0) (cdr pr))))))))
 
 ;; Expand user macros after recognizing field type names supplied by sibling XIF metadata.
-(def- xa-expand-user-macros-if (forms0 allow-stash ifm) !jit
+(def- xa-expand-user-macros-if (forms0 allow-stash ifm) (!jit !try)
   (car (xa-expand-user-macros-pm forms0 allow-stash ifm)))
 
 ;; Top-level user macro expander raising a compile error on expansion failure (fast no-op when no `defmacro` exists).
-(def xa-expand-user-macros (forms0) !jit (xa-expand-user-macros-opts forms0 nil))
+(def xa-expand-user-macros (forms0) (!jit !try) (xa-expand-user-macros-opts forms0 nil))
 
 ;; Unified program frontend expansion: runs user macro expansion if `defmacro` is present, else normalizes vec literals and expands modules.
-(def xa-expand-program (forms0) !jit (xa-expand-program-if forms0 nil))
+(def xa-expand-program (forms0) (!jit !try) (xa-expand-program-if forms0 nil))
 
 ;; Check whether a formatted `f64` string already contains `.`, `e`, or `E` so integer-valued floats get a `.0` suffix.
 (def- xa-fmt-f64-has-dot-exp-p (s i n)

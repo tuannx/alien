@@ -1,0 +1,100 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/w4i_split_and_guards_test.aln -- Regression, disassembly, IR-verify & cross-target parity gate
+;;; for Wave-4I Commit 2 (Fix B): short-circuit multi-predicate BCE conjunction guard splitting (`xa-air-opt-split-and-guards-fn`).
+;;; Usage: [ALIEN=...] [EVAL=...] [IRV=...] ./tests/multi_target/w4i_split_and_guards_test.aln [work-dir]
+
+(import sh :as sh)
+(import w4i_harness :as h)
+
+;; Multi-vector counted loop whose BCE dispatch conjoins >= 4 bounds predicates (`l.and`/`l.zext`/`sat_sub`).
+(def- corpus () -> str
+  (cat
+    "(def dot3-bce-sum ((a &i64-vec) (b &i64-vec) (c &i64-vec) (i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (dot3-bce-sum a b c (fx+ i 1) n\n"
+    "      (fx+ acc (fx+ (i64-vec-ref a i) (fx+ (i64-vec-ref b (fx+ i 2)) (i64-vec-ref c (fx+ i 4))))))))\n"
+    "(def- fill-iv ((v !i64-vec) (i i64) (n i64) (salt i64)) -> !i64-vec\n"
+    "  (if (fx>= i n) v (fill-iv (i64-vec-set v i (fx+ (fx* i 3) salt)) (fx+ i 1) n salt)))\n"
+    "(def run-main () -> i64 !io\n"
+    "  (let* ((a (fill-iv (i64-vec-make 64 0) 0 64 1))\n"
+    "         (b (fill-iv (i64-vec-make 66 0) 0 66 7))\n"
+    "         (c (fill-iv (i64-vec-make 68 0) 0 68 13))\n"
+    "         (s1 (dot3-bce-sum a b c 0 64 0))\n"
+    "         (s2 (dot3-bce-sum a b c 3 19 5))\n"
+    "         (s3 (dot3-bce-sum a b c 10 10 42))\n"
+    "         (s4 (dot3-bce-sum a b c 0 1 0))\n"
+    "         (s5 (dot3-bce-sum a b c 63 64 0)))\n"
+    "    (print (cat (str s1) (cat \":\" (cat (str s2) (cat \":\" (cat (str s3) (cat \":\" (cat (str s4) (cat \":\" (str s5))))))))))\n"
+    "    0))\n"
+    "(run-main)\n"))
+
+;; Count adjacent `(cmp-pat on line k, br-pat on line k+1)` fused compare+branch pairs inside disassembly `txt`.
+(def- count-cmp-br-pairs ((txt str) (cmp-pat str) (br-pat str) (pos i64) (n i64) (prev-cmp bool) (acc i64)) -> i64
+  (if (fx>= pos n)
+    acc
+    (let* ((nl0 (string-find txt "\n" pos))
+           (nl (if (fx< nl0 0) n nl0))
+           (ln (sub txt pos nl))
+           (is-cmp (fx>= (string-find ln cmp-pat 0) 0))
+           (is-br (and prev-cmp (fx>= (string-find ln br-pat 0) 0) (fx< (string-find ln "\tjmp" 0) 0))))
+      (count-cmp-br-pairs txt cmp-pat br-pat (fx+ nl 1) n is-cmp (if is-br (fx+ acc 1) acc)))))
+
+;; CLI entrypoint for the Wave-4I Commit 2 BCE conjunction-guard splitting end-to-end verification gate.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((args (sys-argv))
+         (alien (h/env-or "ALIEN" "build/alien"))
+         (eval-bin (h/env-or "EVAL" "build/alien-eval"))
+         (irv (h/env-or "IRV" "build/alien-ir-verify"))
+         (td (if (and (pairp args) (pairp (cdr args))) (nth 1 args) "build/w4i_split_and_guards_test"))
+         (_mk (sh/exec-cmd (list "mkdir" "-p" td) ""))
+         (src (h/join-path td "prog.aln"))
+         (bin-x64 (h/join-path td "prog_x64"))
+         (bin-a64 (h/join-path td "prog_a64"))
+         (_w (write-file src (corpus)))
+         (r-x64 (h/run-cmd (list alien "--lib-dir" "lib" "--file" src "-O2" "-g" "--bin" bin-x64)))
+         (f0 (h/ck (car r-x64) "compile-o2-x64" (cdr r-x64)))
+         (r-run (if (car r-x64) (h/run-cmd (list bin-x64)) (cons nil "skipped")))
+         (r-ev (h/run-cmd (list eval-bin "--eval-file" src "--call" "run-main")))
+         (ev-out (h/eval-first-line (cdr r-ev)))
+         (f1 (h/ck (and (car r-run) (car r-ev) (equal (cdr r-run) ev-out))
+                   "x64-o2-runtime-parity-vs-eval" (cat "x64=" (cat (cdr r-run) (cat " eval=" ev-out)))))
+         ;; Disassembly pin (x86-64): dot3-bce-sum fuses BCE comparisons into paired `cmp; jcc` with 0 `setcc`.
+         (od (h/find-objdump))
+         (r-dis (if (car r-x64) (h/run-cmd (list od "-d" bin-x64)) (cons nil "skipped")))
+         (fdis (if (car r-dis) (h/extract-fn-disasm (cdr r-dis) "<dot3-bce-sum>:") ""))
+         (n-x64-pairs (count-cmp-br-pairs fdis "\tcmp" "\tj" 0 (len fdis) nil 0))
+         (n-setcc (fx+ (h/count-of fdis "\tsetl" 0 0)
+                    (fx+ (h/count-of fdis "\tsetg" 0 0)
+                      (fx+ (h/count-of fdis "\tsetb" 0 0)
+                        (fx+ (h/count-of fdis "\tsetae" 0 0) (h/count-of fdis "\tsetge" 0 0))))))
+         (f2 (h/ck (and (car r-dis) (fx> (len fdis) 0) (fx>= n-x64-pairs 2) (fx= n-setcc 0))
+                   "x64-disasm-paired-cmp-jcc-zero-setcc"
+                   (cat "len=" (cat (str (len fdis)) (cat " pairs=" (cat (str n-x64-pairs) (cat " setcc=" (str n-setcc))))))))
+         ;; AArch64 cross-target compile + disassembly pin + qemu parity.
+         (r-a64 (h/run-cmd (list alien "--lib-dir" "lib" "--file" src "-O2" "-g" "--target" "aarch64-linux" "--bin" bin-a64)))
+         (f3 (h/ck (car r-a64) "compile-o2-aarch64" (cdr r-a64)))
+         (a64-od (h/find-a64-objdump))
+         (f3b (if (and (car r-a64) (fx> (len a64-od) 0))
+                (let* ((r-dis-a64 (h/run-cmd (list a64-od "-d" bin-a64)))
+                       (fdis-a64 (if (car r-dis-a64) (h/extract-fn-disasm (cdr r-dis-a64) "<dot3-bce-sum>:") ""))
+                       (n-a64-pairs (count-cmp-br-pairs fdis-a64 "\tcmp\t" "\tb." 0 (len fdis-a64) nil 0))
+                       (n-cset-cmp (fx- (h/count-of fdis-a64 "\tcset\t" 0 0) (h/count-of fdis-a64 ", vs" 0 0))))
+                  (h/ck (and (car r-dis-a64) (fx> (len fdis-a64) 0) (fx>= n-a64-pairs 6) (fx= n-cset-cmp 0))
+                        "aarch64-disasm-paired-cmp-bcc-zero-cmp-cset"
+                        (cat "len=" (cat (str (len fdis-a64)) (cat " pairs=" (cat (str n-a64-pairs) (cat " cset-cmp=" (str n-cset-cmp))))))))
+                (progn (print "[SKIP] aarch64-disasm-paired-cmp-bcc-zero-cset: aarch64 objdump not found") 0)))
+         (qemu (sh/which "qemu-aarch64"))
+         (f4 (if (and (car r-a64) (stringp qemu) (fx> (len qemu) 0))
+               (let ((rq (h/run-cmd (list qemu bin-a64))))
+                 (h/ck (and (car rq) (equal (cdr rq) ev-out))
+                       "aarch64-o2-qemu-parity-vs-eval" (cat "a64=" (cat (cdr rq) (cat " eval=" ev-out)))))
+               (progn (print "[SKIP] aarch64-o2-qemu-parity-vs-eval: qemu-aarch64 not found") 0)))
+         ;; Standalone alien-ir-verify on both x86-64 and AArch64.
+         (r-irv-x64 (h/run-cmd (list irv "--file" src)))
+         (f5 (h/ck (car r-irv-x64) "alien-ir-verify-x64" (cdr r-irv-x64)))
+         (r-irv-a64 (h/run-cmd (list irv "--target" "aarch64-linux" "--file" src)))
+         (f6 (h/ck (car r-irv-a64) "alien-ir-verify-aarch64" (cdr r-irv-a64)))
+         (tot (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f3b (fx+ f4 (fx+ f5 f6)))))))))
+    (if (fx= tot 0)
+      (progn (print "w4i_split_and_guards_test: PASS") 0)
+      (progn (print (cat "w4i_split_and_guards_test: FAIL (" (cat (str tot) " check(s))"))) 1))))

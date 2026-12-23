@@ -1273,10 +1273,14 @@
          (_4 (xa-be-wasm-p6-peep-dedup-selftest))
          (_5 (xa-be-wasm-liveness-bigo-selftest))
          (r-cmp (xa-try (lambda () (xa-be-wasm-q-check-cap 20000 mc-cmp))))
-         (r-def (xa-try (lambda () (xa-be-wasm-q-check-cap 150000 mc-def)))))
-    (if (and (eq (at r-cmp 0) 'err) (eq (at r-def 0) 'err))
+         (r-def (xa-try (lambda () (xa-be-wasm-q-check-cap 150000 mc-def))))
+         (r-sc (xa-try (lambda () (xa-obj-wasm-pp-copy-imm 253 '(128 2 99) nil))))
+         (r-ss (xa-try (lambda () (xa-obj-wasm-pp-skip-imm 253 '(128 2 99))))))
+    (if (and (eq (at r-cmp 0) 'err) (eq (at r-def 0) 'err)
+             (eq (at r-sc 0) 'err) (equal (at r-sc 1) "xa-obj-wasm: undecodable SIMD128 opcode 256")
+             (eq (at r-ss 0) 'err) (equal (at r-ss 1) "xa-obj-wasm: undecodable SIMD128 opcode 256"))
       (progn (print "[PASS] wasm p4 mchk-skip + mixed-width + shadow-cap + p6 peep/dedup self-test") 0)
-      (error (cat "p4 shadow-cap guard did not fail closed: " (format-sexp (list r-cmp r-def)))))))
+      (error (cat "p4 shadow-cap/simd guard failed: " (format-sexp (list r-cmp r-def r-sc r-ss)))))))
 
 ;; AIR fixture (part A) with negative diamond/bounds/strbuf/veclen counterexamples that MUST NOT outline.
 (def- xa-be-wasm-diet-neg-fixture-a ()
@@ -2459,7 +2463,120 @@
       (equal (reverse (cdr wp-ok)) '(32 6 16 106))
       (not (null s2-ok))
       (equal (reverse (cdr s2-ok)) (list (list 'loc 32 2) (list 'loc 32 3) (list 'loc 32 1)))
-      (null s2-al))))
+      (null s2-al)
+      (xa-be-wasm-st-ssync-rev-ok-p))))
+
+;; Build a synthetic block with `insts` (vector) for `xa-be-wasm-st-ssync-rev-ok-p`.
+(def- xa-be-wasm-st-ssync-blk (bi insts) (xa-air-mk-blk bi (cat "b" (str bi)) nil insts nil nil))
+
+;; Build a single-instruction vector with a safepoint call (syncing `across[bi*100000]`).
+(def- xa-be-wasm-st-ssync-sp-iv () (vec (xa-air-mk-inst nil "call" '((imm-sym "f")) nil nil nil)))
+
+;; Build a single-instruction vector that redefines `nm` (killing `nm` from the sync set).
+(def- xa-be-wasm-st-ssync-kill-iv (nm) (vec (xa-air-mk-inst (list (list nm "val")) "l.mov" (list (list 'var nm)) nil nil nil)))
+
+;; Build 64-block reverse chain `0 -> 63 -> 62 -> ... -> 1` blocks & infos.
+(def- xa-be-wasm-st-ssync-rev64 (i bacc im)
+  (if (fx>= i 64)
+    (cons (xa-air-list-to-vec (reverse bacc)) im)
+    (let ((b (xa-be-wasm-st-ssync-blk i (if (fx= i 0) (xa-be-wasm-st-ssync-sp-iv) (vec))))
+          (ss (cond ((fx= i 0) '(63)) ((fx= i 1) nil) (t (list (fx- i 1))))))
+      (xa-be-wasm-st-ssync-rev64 (fx+ i 1) (cons b bacc) (put im i (list ss (map) (map)))))))
+
+;; Build 64-block staggered fan-in + late retraction CFG (`0 -> (1, 2)`, `2..62 -> (1, k+1)`, `63` kills `"v0"` `-> (1)`).
+(def- xa-be-wasm-st-ssync-fan64 (i bacc im)
+  (if (fx>= i 64)
+    (cons (xa-air-list-to-vec (reverse bacc)) im)
+    (let ((b (xa-be-wasm-st-ssync-blk i
+               (cond ((fx= i 0) (xa-be-wasm-st-ssync-sp-iv))
+                     ((fx= i 63) (xa-be-wasm-st-ssync-kill-iv "v0"))
+                     (t (vec)))))
+          (ss (cond ((fx= i 0) '(1 2)) ((fx= i 1) nil) ((fx= i 63) '(1)) (t (list 1 (fx+ i 1))))))
+      (xa-be-wasm-st-ssync-fan64 (fx+ i 1) (cons b bacc) (put im i (list ss (map) (map)))))))
+
+;; Build multi-name (`S=32` + survivor `"vk"`) staggered fan-in feeding 32-block forwarding chain `1 -> 2 -> ... -> 33` (`n=66`).
+(def- xa-be-wasm-st-ssync-multi66 (i bacc im)
+  (if (fx>= i 66)
+    (cons (xa-air-list-to-vec (reverse bacc)) im)
+    (let ((b (xa-be-wasm-st-ssync-blk i
+               (cond ((fx= i 0) (xa-be-wasm-st-ssync-sp-iv))
+                     ((fx>= i 34) (xa-be-wasm-st-ssync-kill-iv (cat "v" (str (fx- i 34)))))
+                     (t (vec)))))
+          (ss (cond ((fx= i 0) '(1 34))
+                    ((and (fx>= i 1) (fx<= i 32)) (list (fx+ i 1)))
+                    ((fx= i 33) nil)
+                    ((fx= i 65) '(1))
+                    (t (list 1 (fx+ i 1))))))
+      (xa-be-wasm-st-ssync-multi66 (fx+ i 1) (cons b bacc) (put im i (list ss (map) (map)))))))
+
+;; Build distinct slot map for names `xs` starting at slot `k`.
+(def- xa-be-wasm-st-ssync-slots (xs k m)
+  (if (null xs) m (xa-be-wasm-st-ssync-slots (cdr xs) (fx+ k 1) (put m (car xs) k))))
+
+;; Build `n` safepoint call instructions + `across` map (`0 -> all-nms`, `1..n-1 -> '("v0")`) for single-block probe test.
+(def- xa-be-wasm-st-ssync-sb-loop (i n all-nms iacc ac)
+  (if (fx>= i n)
+    (cons (xa-air-list-to-vec (reverse iacc)) ac)
+    (xa-be-wasm-st-ssync-sb-loop (fx+ i 1) n all-nms
+      (cons (xa-air-mk-inst nil "call" '((imm-sym "f")) nil nil nil) iacc)
+      (put ac i (if (fx= i 0) all-nms '("v0"))))))
+
+;; Verify delta-removal forward `ssync` worklist & O(|xs|) single-block slot-owner index:
+;; (1) 64-block reverse chain (`visits == 64`, `eops == 63`),
+;; (2) 64-block staggered fan-in + late retraction (`visits <= 66`, `eops <= 130`), (3) diamond shrink,
+;; (4) multi-name (`S=32` + `"vk"`) staggered fan-in -> 32-block chain (`mops < 4500`, exact survivor `"vk"`),
+;; (5) single-block `N=128` probe-count regression (`128` probes, NOT `16,384` O(N^2)), and
+;; (6) single-block cold-spill invalidation, dst kill, and `h.arena.exit` reset on the slot-owner index.
+(def xa-be-wasm-st-ssync-rev-ok-p ()
+  (let* (;; 1. 64-block reverse chain
+         (r1 (xa-be-wasm-st-ssync-rev64 0 nil (map)))
+         (p1 (xa-be-wasm-ssync-preds (cdr r1) 0 64 (map)))
+         (s1 (xa-be-wasm-ssync-solve (car r1) (cdr r1) 64 p1 (map) (put (map) 0 '("v0")) (put (map) "v0" 0) nil))
+         (ok1 (and (fx= (nth 2 s1) 64) (fx= (nth 3 s1) 63)
+                   (has (get (nth 1 s1) 1) "v0") (fx= (map-len (get (nth 1 s1) 1)) 1)))
+         ;; 2. 64-block staggered fan-in + late retraction
+         (r2 (xa-be-wasm-st-ssync-fan64 0 nil (map)))
+         (p2 (xa-be-wasm-ssync-preds (cdr r2) 0 64 (map)))
+         (s2 (xa-be-wasm-ssync-solve (car r2) (cdr r2) 64 p2 (map) (put (map) 0 '("v0")) (put (map) "v0" 0) nil))
+         (ok2 (and (fx<= (nth 2 s2) 66) (fx<= (nth 3 s2) 130) (fx= (map-len (get (nth 1 s2) 1)) 0)))
+         ;; 3. Diamond shrink
+         (bd (vec (xa-be-wasm-st-ssync-blk 0 (xa-be-wasm-st-ssync-sp-iv))
+                  (xa-be-wasm-st-ssync-blk 1 (vec))
+                  (xa-be-wasm-st-ssync-blk 2 (xa-be-wasm-st-ssync-kill-iv "a"))
+                  (xa-be-wasm-st-ssync-blk 3 (vec))))
+         (id (put (put (put (put (map) 0 (list '(1 2) (map) (map))) 1 (list '(3) (map) (map)))
+                    2 (list '(3) (map) (map))) 3 (list nil (map) (map))))
+         (pd (xa-be-wasm-ssync-preds id 0 4 (map)))
+         (sd (xa-be-wasm-ssync-solve bd id 4 pd (map) (put (map) 0 '("a" "b")) (put (put (map) "a" 0) "b" 1) nil))
+         (ok3 (and (not (has (get (nth 1 sd) 3) "a")) (has (get (nth 1 sd) 3) "b") (fx= (map-len (get (nth 1 sd) 3)) 1)))
+         ;; 4. Multi-name (S=32 + survivor "vk") staggered fan-in feeding 32-block chain (1 -> 2 -> ... -> 33)
+         (nms (cons "vk" (xa-be-wasm-st-names "v" 0 32 nil)))
+         (r4 (xa-be-wasm-st-ssync-multi66 0 nil (map)))
+         (p4 (xa-be-wasm-ssync-preds (cdr r4) 0 66 (map)))
+         (s4 (xa-be-wasm-ssync-solve (car r4) (cdr r4) 66 p4 (map) (put (map) 0 nms) (xa-be-wasm-st-ssync-slots nms 0 (map)) nil))
+         (in33 (get (nth 1 s4) 33))
+         (ok4 (and (has in33 "vk") (fx= (map-len in33) 1) (fx< (nth 4 s4) 4500)))
+         ;; 5. Single-block N=128 safepoints: 128 live at sp0, then 128 safepoints with only "v0" live -> 128 probes total.
+         (nms5 (xa-be-wasm-st-names "v" 0 128 nil))
+         (sb5 (xa-be-wasm-st-ssync-sb-loop 0 129 nms5 nil (map)))
+         (sl5 (xa-be-wasm-st-ssync-slots nms5 0 (map)))
+         (r5 (xa-be-wasm-ssync-insts-stats (car sb5) 0 129 0 (map) (cdr sb5) sl5 (map) nil))
+         (ok5 (and (fx= (nth 2 r5) 128) (fx= (map-len (nth 0 r5)) 128)
+                   (has (get (nth 1 r5) 128) "v0") (fx= (map-len (get (nth 1 r5) 128)) 1)))
+         ;; 6. Single-block slot-owner semantics: cold l.alloc invalidates colliding slot owner without adding; dst kill; arena exit.
+         (iv6 (vec (xa-air-mk-inst nil "call" '((imm-sym "f")) nil nil nil)
+                   (xa-air-mk-inst nil "l.alloc" '((imm-i 16) (imm-i 0)) nil nil nil)
+                   (xa-air-mk-inst '(("c" "val")) "l.mov" '((var "c")) nil nil nil)
+                   (xa-air-mk-inst nil "h.arena.exit" nil nil nil nil)))
+         (sl6 (put (put (put (put (map) "a" 0) "b" 0) "c" 1) "d" 2))
+         (ac6 (put (put (put (map) 0 '("a" "c" "d")) 1 '("b")) 3 '("d")))
+         (r6a (xa-be-wasm-ssync-insts-stats iv6 0 2 0 (map) ac6 sl6 (map) nil))
+         (r6b (xa-be-wasm-ssync-insts-stats iv6 0 3 0 (map) ac6 sl6 (map) nil))
+         (r6c (xa-be-wasm-ssync-insts-stats iv6 0 4 0 (map) ac6 sl6 (map) nil))
+         (ok6 (and (not (has (nth 0 r6a) "a")) (not (has (nth 0 r6a) "b")) (has (nth 0 r6a) "c") (has (nth 0 r6a) "d")
+                   (not (has (nth 0 r6b) "c")) (has (nth 0 r6b) "d")
+                   (fx= (map-len (nth 0 r6c)) 1) (has (nth 0 r6c) "d"))))
+    (and ok1 ok2 ok3 ok4 ok5 ok6)))
 
 ;; Build a synthetic list of variable names `p0..p(n-1)` with prefix `pfx`.
 (def- xa-be-wasm-st-names (pfx i n acc)
@@ -3710,5 +3827,13 @@
          (ok6 (and (car (xa-air-verify-mod-opts m6b nil))
                    (xa-be-wasm-sw-verify-ssa-fn (nth 1 fs6))))
          (ok7 (xa-be-wasm-st-sw-guard-checks))
-         (ok8 (xa-be-wasm-st-sw-hardening-checks)))
-    (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8)))
+         (ok8 (xa-be-wasm-st-sw-hardening-checks))
+         ;; 9. ULEB128 decoder preserves nonzero seeds, avoids fixnum wrap on max-fixnum seeds, and decodes 10-byte 2^63.
+         (ok9 (and (equal (xa-obj-wasm-pp-uleb '(5 11) 9 1) '(14 11))
+                   (fx= (xa-obj-wasm-pp-uleb-val '(5 11) 9 1) 14)
+                   (equal (xa-obj-wasm-pp-uleb '(5 11) 0 1) '(5 11))
+                   (equal (xa-obj-wasm-pp-uleb '(5 11) 1152921504606846975 1) '(1152921504606846980 11))
+                   (equal (xa-obj-wasm-pp-uleb-val '(5 11) 1152921504606846975 1) 1152921504606846980)
+                   (equal (xa-obj-wasm-pp-uleb '(128 128 128 128 128 128 128 128 128 1 99) 0 1) '(9223372036854775808 99))
+                   (equal (xa-obj-wasm-pp-uleb-val '(128 128 128 128 128 128 128 128 128 1 99) 0 1) 9223372036854775808))))
+    (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9)))

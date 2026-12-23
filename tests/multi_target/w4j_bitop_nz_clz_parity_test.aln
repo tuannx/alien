@@ -1,0 +1,322 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/w4j_bitop_nz_clz_parity_test.aln -- Wave-4J Commit 1 multi-target parity & codegen gate.
+;;; Verifies:
+;;;   1) Multi-value fixnum return feeding `i64-ctz`, `i64-clz`, `i64-popcnt`, `f32-bits->f64`, and `bits->f64`:
+;;;      exact semantics on 0, 1, 2, -1, min-fixnum, max-fixnum, IEEE f32 patterns, boxed BigInts, and error paths.
+;;;   2) x86-64 -O2 disassembly pins: 0 `testb $7` / `test $0x7` tag checks in multi-value bitop consumers,
+;;;      bare `bsr` + `xor $0x3f` (0 `cmov`) on proven non-zero `i64-clz`, and exact `clz(0) == 64` on dynamic zero.
+;;;   3) Differential parity across x86-64 (-O1, -O2), `alien-eval`, AArch64 (`--target aarch64-linux`), Wasm32, and `alien-ir-verify`.
+
+(import str :as s)
+(import sh :as sh)
+
+;; Return env var value when non-empty, else fallback.
+(def- env-or ((name str) (fallback str)) -> str !exec
+  (let ((v (sh/getenv name))) (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Print PASS/FAIL line and return 0 on pass, 1 on fail.
+(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
+  (progn
+    (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
+    (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 400 "..."))))
+    (if ok 0 1)))
+
+;; Locate an external tool via env override or `sh/which`.
+(def- find-tool ((env-name str) (bin-name str)) -> (? str) (!fs-ro !exec)
+  (let ((ov (sh/getenv env-name)))
+    (if (and (stringp ov) (fx> (len ov) 0) (sh/safe-exe-p ov)) ov (sh/which bin-name))))
+
+;; Find function header `<pfx...>` ending with `>:` in objdump output `dis`, or -1.
+(def- find-fn-hdr ((dis str) (pfx str) (pos i64)) -> i64
+  (let ((i (string-find dis pfx pos)))
+    (if (fx< i 0) -1
+      (let ((nl (string-find dis "\n" i)))
+        (if (and (fx>= nl 2) (equal (sub dis (fx- nl 2) nl) ">:")) i (find-fn-hdr dis pfx (fx+ i 1)))))))
+
+;; Extract disassembled body of `name` (preferring `<name.lambda...>`, then `<name>:`, then `<name__...>`) from objdump.
+(def- extract-fn-dis ((dis str) (name str)) -> str
+  (let* ((pl (find-fn-hdr dis (cat "<" (cat name ".lambda")) 0))
+         (p0 (cond ((fx>= pl 0) pl)
+                   ((fx>= (find-fn-hdr dis (cat "<" (cat name ">:")) 0) 0) (find-fn-hdr dis (cat "<" (cat name ">:")) 0))
+                   (t (find-fn-hdr dis (cat "<" (cat name "__")) 0))))
+         (p1 (if (fx>= p0 0) (string-find dis "\n\n" p0) -1)))
+    (if (and (fx>= p0 0) (fx> p1 p0)) (sub dis p0 p1) "")))
+
+;; True when disassembly line `ln` tests low 3 fixnum tag bits (`test $0x7` / `testb $0x7` / `test $7`).
+(def- test7-line-p ((ln str)) -> bool
+  (and (or (s/contains ln "\ttest") (s/contains ln " test"))
+       (or (s/contains ln "$0x7,") (s/contains ln "$7,"))))
+
+;; Count matching lines in `ls` using predicate `pred`.
+(def- count-lines-p ((ls (list str)) (pred any) (acc i64)) -> i64
+  (if (null ls) acc
+    (count-lines-p (cdr ls) pred (if (funcall pred (car ls)) (fx+ acc 1) acc))))
+
+;; True when disassembly line `ln` is a `bsr`/`bsrq` instruction.
+(def- bsr-line-p ((ln str)) -> bool
+  (or (s/contains ln "\tbsr ") (s/contains ln "\tbsr\t") (s/contains ln "\tbsrq ") (s/contains ln " bsr ")))
+
+;; True when disassembly line `ln` is a `xor` with `$0x3f` / `$63`.
+(def- xor63-line-p ((ln str)) -> bool
+  (and (or (s/contains ln "\txor") (s/contains ln " xor"))
+       (or (s/contains ln "$0x3f,") (s/contains ln "$63,"))))
+
+;; True when disassembly line `ln` is a `cmov` instruction.
+(def- cmov-line-p ((ln str)) -> bool
+  (or (s/contains ln "\tcmov") (s/contains ln " cmov")))
+
+;; Generate the self-contained test fixture exercising multi-value fixnum bitops, non-zero clz, and edge cases.
+(def- fixture-src () -> str
+  (string-join
+    (list
+      ";; Multi-value fixnum producer (non-trivial loop so call site stays a real MV call)."
+      "(def- mv-pair-loop ((v &i64-vec) (i i64) (n i64) (a i64) (b i64)) -> (values i64 i64)"
+      "  (if (fx>= i n) (values a b)"
+      "    (mv-pair-loop v (fx+ i 1) n (fx+ a (i64-vec-ref v i)) (fxxor b (i64-vec-ref v i)))))"
+      ""
+      "(def- mv-pair ((v &i64-vec) (n i64)) -> (values i64 i64)"
+      "  (mv-pair-loop v 0 n 0 0))"
+      ""
+      ";; Consumer 1: MV fixnum return feeds proven non-zero i64-clz, i64-ctz, and i64-popcnt."
+      "(def mv-nz-clz ((v &i64-vec) (n i64)) -> i64"
+      "  (mv-let (m _b) (mv-pair v n)"
+      "    (if (fx= m 0) 999999"
+      "      (fx+ (fx* (i64-clz m) 10000) (fx+ (fx* (i64-ctz m) 100) (i64-popcnt m))))))"
+      ""
+      ";; Consumer 1b: CLZ-only (ZERO i64-ctz in function!) MV fixnum return with proven non-zero guard."
+      "(def mv-nz-clz-only ((v &i64-vec) (n i64)) -> i64"
+      "  (mv-let (m _b) (mv-pair v n)"
+      "    (if (fx= m 0) 64 (i64-clz m))))"
+      ""
+      ";; Consumer 2b: CLZ-only dynamic zero-input check (no i64-ctz, must retain zero guard returning 64)."
+      "(def mv-clz-only-dyn ((v &i64-vec) (n i64)) -> i64"
+      "  (mv-let (m _b) (mv-pair v n)"
+      "    (i64-clz m)))"
+      ""
+      ";; Consumer 2: MV fixnum return feeds dynamic (possibly zero!) i64-clz/ctz/popcnt."
+      "(def mv-clz-dyn ((v &i64-vec) (n i64)) -> i64"
+      "  (mv-let (m _b) (mv-pair v n)"
+      "    (fx+ (fx* (i64-clz m) 10000) (fx+ (fx* (i64-ctz m) 100) (i64-popcnt m)))))"
+      ""
+      ";; Consumer 3: MV fixnum return feeds f32-bits->f64 (zero tag check)."
+      "(def mv-f32-bits ((v &i64-vec) (n i64)) -> f64"
+      "  (mv-let (_a fbits) (mv-pair v n)"
+      "    (f32-bits->f64 fbits)))"
+      ""
+      ";; Consumer 4: MV fixnum return feeds bits->f64 (zero tag check, sign check preserved)."
+      "(def mv-b2f ((v &i64-vec) (n i64)) -> f64"
+      "  (mv-let (_a b64) (mv-pair v n)"
+      "    (bits->f64 b64)))"
+      ""
+      ";; Dynamic `any` wrapper exercising boxed BigInts + negative fixnums + min/max fixnum."
+      "(def- dyn-bitop-str ((x any)) -> str"
+      "  (cat (str (i64-clz x)) (cat \":\" (cat (str (i64-ctz x)) (cat \":\" (str (i64-popcnt x)))))))"
+      ""
+      "(def- mk2 ((a i64) (b i64)) -> i64-vec"
+      "  (let* ((v0 (i64-vec-make 2 0)) (v1 (i64-vec-set v0 0 a))) (i64-vec-set v1 1 b)))"
+      ""
+      "(def- run-all () -> str !try"
+      "  (let* ((min-fx -1152921504606846976)"
+      "         (max-fx 1152921504606846975)"
+      "         (big-p (+ max-fx 1))"
+      "         (big-n (- min-fx 1))"
+      "         (neg-err (let ((r (xa-try (lambda () (mv-b2f (mk2 -1 0) 2))))) (if (eq (at r 0) 'err) \"ERR\" \"OK\")))"
+      "         (b64-big (f64->bits (bits->f64 4607182418800017408)))"
+      "         (b64-mv (f64->bits (mv-b2f (mk2 1234567 0) 2)))"
+      "         (f32-1 (f64->bits (mv-f32-bits (mk2 1065353216 0) 2)))"
+      "         (f32-m0 (f64->bits (mv-f32-bits (mk2 2147483648 0) 2)))"
+      "         (f32-m1 (f64->bits (mv-f32-bits (mk2 -1 0) 2)))"
+      "         (f32-mn (f64->bits (mv-f32-bits (mk2 min-fx 0) 2)))"
+      "         (f32-mx (f64->bits (mv-f32-bits (mk2 max-fx 0) 2)))"
+      "         (c1 (mv-nz-clz (mk2 1065353216 0) 2))"
+      "         (c2 (mv-nz-clz (mk2 0 0) 2))"
+      "         (c3 (mv-nz-clz (mk2 -1 0) 2))"
+      "         (c4 (mv-nz-clz (mk2 min-fx 0) 2))"
+      "         (c5 (mv-nz-clz (mk2 max-fx 0) 2))"
+      "         (co0 (mv-nz-clz-only (mk2 0 0) 2))"
+      "         (co1 (mv-nz-clz-only (mk2 1 0) 2))"
+      "         (co2 (mv-nz-clz-only (mk2 1065353216 0) 2))"
+      "         (co3 (mv-nz-clz-only (mk2 -1 0) 2))"
+      "         (cd0 (mv-clz-only-dyn (mk2 0 0) 2))"
+      "         (cd1 (mv-clz-only-dyn (mk2 1 0) 2))"
+      "         (d0 (mv-clz-dyn (mk2 0 0) 2))"
+      "         (d1 (mv-clz-dyn (mk2 1 0) 2))"
+      "         (d2 (mv-clz-dyn (mk2 -1 0) 2))"
+      "         (d3 (mv-clz-dyn (mk2 min-fx 0) 2))"
+      "         (d4 (mv-clz-dyn (mk2 max-fx 0) 2)))"
+      "    (string-join"
+      "      (list (cat \"mv-nz=\" (string-join (list (str c1) (str c2) (str c3) (str c4) (str c5)) \",\"))"
+      "            (cat \"clz-only=\" (string-join (list (str co0) (str co1) (str co2) (str co3) (str cd0) (str cd1)) \",\"))"
+      "            (cat \"mv-dyn=\" (string-join (list (str d0) (str d1) (str d2) (str d3) (str d4)) \",\"))"
+      "            (cat \"box=\" (string-join (list (dyn-bitop-str 0) (dyn-bitop-str 1) (dyn-bitop-str -1)"
+      "                                           (dyn-bitop-str min-fx) (dyn-bitop-str max-fx)"
+      "                                           (dyn-bitop-str big-p) (dyn-bitop-str big-n)) \",\"))"
+      "            (cat \"bits=\" (string-join (list neg-err (str b64-big) (str b64-mv) (str f32-1) (str f32-m0) (str f32-m1) (str f32-mn) (str f32-mx)) \",\")))"
+      "      \"\\n\")))"
+      ""
+      "(def xa-cli-main () -> i64 (!io !try) (progn (print (run-all)) 0))")
+    "\n"))
+
+;; Slice disassembly of `fn-dis` strictly AFTER the `call` to `mv-pair` (returns "" if not a real call).
+(def- after-mv-call ((fn-dis str)) -> str
+  (let ((ci (string-find fn-dis "<mv-pair" 0)))
+    (if (fx< ci 0) ""
+      (let ((nl (string-find fn-dis "\n" ci)))
+        (if (fx< nl 0) "" (sub fn-dis (fx+ nl 1) (len fn-dis)))))))
+
+;; Verify x86-64 -O2 disassembly pins on all 4 multi-value fixnum consumer functions.
+(def- check-x64-disasm ((alien str) (src str) (dir str) (objd (? str))) -> i64 (!io !fs !exec)
+  (if (null objd)
+    (progn (print "[SKIP] x86-64 objdump disassembly pins: objdump not found") 0)
+    (let* ((bg (sh/path-join dir "w4j_c1_o2_g"))
+           (cg (sys-exec (list alien "--target" "x86-64-linux" "--file" src "-O2" "-g" "--bin" bg) ""))
+           (dr (if (fx= (nth 0 cg) 0) (sys-exec (list objd "-d" bg) "") (list 1 "" (nth 2 cg))))
+           (dis (nth 1 dr))
+           (f-nz (after-mv-call (extract-fn-dis dis "mv-nz-clz")))
+           (f-co (after-mv-call (extract-fn-dis dis "mv-nz-clz-only")))
+           (f-cd (after-mv-call (extract-fn-dis dis "mv-clz-only-dyn")))
+           (f-dn (after-mv-call (extract-fn-dis dis "mv-clz-dyn")))
+           (f-f32 (after-mv-call (extract-fn-dis dis "mv-f32-bits")))
+           (f-b2f (after-mv-call (extract-fn-dis dis "mv-b2f")))
+           (ln-nz (s/split-lines f-nz))
+           (ln-co (s/split-lines f-co))
+           (ln-cd (s/split-lines f-cd))
+           (ln-dn (s/split-lines f-dn))
+           (t7-nz (count-lines-p ln-nz test7-line-p 0))
+           (t7-co (count-lines-p ln-co test7-line-p 0))
+           (t7-cd (count-lines-p ln-cd test7-line-p 0))
+           (t7-dn (count-lines-p ln-dn test7-line-p 0))
+           (t7-f32 (count-lines-p (s/split-lines f-f32) test7-line-p 0))
+           (t7-b2f (count-lines-p (s/split-lines f-b2f) test7-line-p 0))
+           (bsr-nz (count-lines-p ln-nz bsr-line-p 0))
+           (xor-nz (count-lines-p ln-nz xor63-line-p 0))
+           (cmv-nz (count-lines-p ln-nz cmov-line-p 0))
+           (bsr-co (count-lines-p ln-co bsr-line-p 0))
+           (xor-co (count-lines-p ln-co xor63-line-p 0))
+           (cmv-co (count-lines-p ln-co cmov-line-p 0))
+           (cmv-cd (count-lines-p ln-cd cmov-line-p 0))
+           (cmv-dn (count-lines-p ln-dn cmov-line-p 0)))
+      (fx+ (ck (and (fx= (nth 0 cg) 0) (fx= (nth 0 dr) 0) (fx> (len f-nz) 0) (fx= t7-nz 0)
+                    (fx> (len f-co) 0) (fx= t7-co 0) (fx> (len f-cd) 0) (fx= t7-cd 0)
+                    (fx> (len f-dn) 0) (fx= t7-dn 0) (fx> (len f-f32) 0) (fx= t7-f32 0)
+                    (fx> (len f-b2f) 0) (fx= t7-b2f 0))
+               "x86-64 -O2 post-MV-call bitop/bitcast consumers: 0 `test $7` fixnum tag checks across all 6 functions"
+               (cat "lens=" (cat (string-join (list (str (len f-nz)) (str (len f-co)) (str (len f-cd)) (str (len f-dn)) (str (len f-f32)) (str (len f-b2f))) ",")
+                              (cat " t7=" (string-join (list (str t7-nz) (str t7-co) (str t7-cd) (str t7-dn) (str t7-f32) (str t7-b2f)) ",")))))
+           (fx+ (ck (and (fx>= bsr-nz 1) (fx>= xor-nz 1) (fx= cmv-nz 0)
+                         (fx>= bsr-co 1) (fx>= xor-co 1) (fx= cmv-co 0))
+                    "x86-64 -O2 mv-nz-clz & CLZ-only mv-nz-clz-only: proven non-zero clz emits `bsr` + `xor $63` with 0 `cmov`"
+                    (cat "nz=" (cat (str bsr-nz) (cat "/" (cat (str xor-nz) (cat "/" (cat (str cmv-nz)
+                      (cat " clz-only=" (cat (str bsr-co) (cat "/" (cat (str xor-co) (cat "/" (str cmv-co)))))))))))))
+                (ck (and (fx>= cmv-dn 1) (fx>= cmv-cd 1))
+                    "x86-64 -O2 mv-clz-dyn & mv-clz-only-dyn: dynamic-zero clz retains `cmov` zero guard"
+                    (cat "cmov=" (cat (str cmv-dn) (cat "," (str cmv-cd))))))))))
+
+;; Freestanding Typed Alien-S fixture mirroring `qd_as_quant_block -> qd_as_f32_to_f16 -> qd_as_f16_to_f32`
+;; (call-clobbering leaf followed by a proven-nonzero `clz` leaf whose `(- 63 (clz m))` triggers `mov r11, rcx`).
+(def- fs-nz-clz-src () -> str
+  (cat "(def fs-w4j-src ()\n"
+       "  '(\n"
+       "    (def fs_clobber_r11 ((x i64)) -> i64\n"
+       "      (let* ((a i64 (bit-and x 65535))\n"
+       "             (b i64 (bit-xor a 43690))\n"
+       "             (c i64 (shl b 3)))\n"
+       "        (return (bit-and (+ a (+ b c)) 65535))))\n"
+       "    (def fs_f16_to_f32 ((h_in i64)) -> i64\n"
+       "      (let* ((h i64 (bit-and h_in 65535))\n"
+       "             (sign i64 (shl (bit-and h 32768) 16))\n"
+       "             (e i64 (bit-and (shr h 10) 31))\n"
+       "             (m i64 (bit-and h 1023)))\n"
+       "        (if (= e 0)\n"
+       "          (progn\n"
+       "            (if (= m 0) (return sign))\n"
+       "            (let* ((msb i64 (- 63 (clz m)))\n"
+       "                   (e32 i64 (+ msb 103))\n"
+       "                   (m32 i64 (bit-and (shl m (- 23 msb)) 8388607)))\n"
+       "              (return (bit-or sign (bit-or (shl e32 23) m32))))))\n"
+       "        (if (= e 31)\n"
+       "          (return (bit-or sign (bit-or 2139095040 (shl m 13)))))\n"
+       "        (return (bit-or sign (bit-or (shl (+ e 112) 23) (shl m 13))))))\n"
+       "    (def fs_nz_ctz_leaf ((x i64)) -> i64\n"
+       "      (if (= x 0) (return 64))\n"
+       "      (return (- 63 (ctz x))))\n"
+       "    (def fs_caller ((x i64)) -> i64\n"
+       "      (let* ((h i64 (call-leaf fs_clobber_r11 x))\n"
+       "             (u i64 (call-leaf fs_f16_to_f32 h))\n"
+       "             (v i64 (call-leaf fs_nz_ctz_leaf (+ u 1))))\n"
+       "        (return (+ u v))))))\n"))
+
+;; Verify freestanding x86-64-none -O2 --trap-mode inline --verify-ir + --strict-unpriv on clz/ctz leaf callers.
+(def- check-fs-nz-clz ((alien str) (irv str) (dir str)) -> i64 (!io !fs !exec)
+  (if (not (sh/file-p irv))
+    (progn (print "[SKIP] freestanding nz-clz verify: alien-ir-verify not found") 0)
+    (let* ((fsrc (sh/path-join dir "w4j_fs_nz_clz.aln"))
+           (_w (write-file fsrc (fs-nz-clz-src)))
+           (fobj (sh/path-join dir "w4j_fs_nz_clz.o"))
+           (fmir (sh/path-join dir "w4j_fs_nz_clz.mir"))
+           (fc (sys-exec (list alien "--target" "x86-64-none" "-O2" "--file" fsrc "--quoted-def" "fs-w4j-src"
+                               "--trap-mode" "inline" "--out-obj" fobj "--emit-mir" fmir
+                               "--verify-ir" "--ir-verify-bin" irv) ""))
+           (fv (if (fx= (nth 0 fc) 0)
+                 (sys-exec (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" fmir) "")
+                 (list 1 "" "skipped"))))
+      (fx+ (ck (fx= (nth 0 fc) 0)
+               "freestanding x86-64-none -O2 --verify-ir on call-clobbering caller of nonzero clz/ctz leaves"
+               (cat (nth 1 fc) (nth 2 fc)))
+           (ck (fx= (nth 0 fv) 0)
+               "alien-ir-verify --target x86-64-none --strict-unpriv on nonzero clz/ctz leaves"
+               (cat (nth 1 fv) (nth 2 fv)))))))
+
+;; Run cross-target checks (AArch64 build + optional qemu-aarch64, Wasm32 build, and `alien-ir-verify`).
+(def- check-cross-targets ((alien str) (irv str) (src str) (dir str) (want str)) -> i64 (!io !fs !exec)
+  (let* ((a64-b (sh/path-join dir "w4j_c1_a64"))
+         (a64-c (sys-exec (list alien "--target" "aarch64-linux" "--file" src "-O2" "--bin" a64-b) ""))
+         (qemu (find-tool "QEMU_AARCH64" "qemu-aarch64"))
+         (a64-r (if (and (fx= (nth 0 a64-c) 0) (not (null qemu))) (sys-exec (list qemu a64-b) "") nil))
+         (w32-o (sh/path-join dir "w4j_c1.wasm"))
+         (w32-c (sys-exec (list alien "--target" "wasm32" "--file" src "-O2" "--out-obj" w32-o) ""))
+         (irv-r (if (sh/file-p irv) (sys-exec (list irv "--file" src) "") nil)))
+    (fx+ (ck (fx= (nth 0 a64-c) 0) "AArch64 -O2 compile succeeded" (nth 2 a64-c))
+         (fx+ (if (null a64-r)
+                (progn (print "[SKIP] AArch64 runtime parity: qemu-aarch64 not found") 0)
+                (ck (and (fx= (nth 0 a64-r) 0) (equal (s/trim (nth 1 a64-r)) want))
+                    "AArch64 -O2 runtime output matches x86-64 & eval" (nth 1 a64-r)))
+              (fx+ (ck (fx= (nth 0 w32-c) 0) "Wasm32 -O2 compile succeeded" (nth 2 w32-c))
+                   (fx+ (if (null irv-r)
+                          (progn (print "[SKIP] alien-ir-verify: binary not found") 0)
+                          (ck (fx= (nth 0 irv-r) 0) "alien-ir-verify -O1/-O2 on Wave-4J Commit 1 fixture"
+                              (cat (nth 1 irv-r) (nth 2 irv-r))))
+                        (check-fs-nz-clz alien irv dir)))))))
+
+;; Entry point: run x86-64 -O1/-O2 vs eval parity, disassembly pins, and cross-target checks.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
+  (let* ((alien (env-or "ALIEN" "./build/alien"))
+         (evalb (env-or "ALIEN_EVAL" "./build/alien-eval"))
+         (irv (env-or "ALIEN_IR_VERIFY" "./build/alien-ir-verify"))
+         (objd (find-tool "OBJDUMP" "objdump"))
+         (dir (sh/mktemp-dir "w4j_c1"))
+         (src (sh/path-join dir "w4j_c1_fixture.aln"))
+         (_w (write-file src (fixture-src)))
+         (b1 (sh/path-join dir "w4j_c1_o1"))
+         (b2 (sh/path-join dir "w4j_c1_o2"))
+         (c1 (sys-exec (list alien "--file" src "-O1" "--bin" b1) ""))
+         (c2 (sys-exec (list alien "--file" src "-O2" "--bin" b2) ""))
+         (r1 (if (fx= (nth 0 c1) 0) (sys-exec (list b1) "") (list 1 "" (nth 2 c1))))
+         (r2 (if (fx= (nth 0 c2) 0) (sys-exec (list b2) "") (list 1 "" (nth 2 c2))))
+         (re (if (sh/file-p evalb) (sys-exec (list evalb "--eval-file" src "--call" "run-all" "--raw") "") nil))
+         (o1 (s/trim (nth 1 r1)))
+         (o2 (s/trim (nth 1 r2)))
+         (f0 (fx+ (ck (and (fx= (nth 0 c1) 0) (fx= (nth 0 r1) 0) (fx= (nth 0 c2) 0) (fx= (nth 0 r2) 0) (equal o1 o2)
+                           (s/contains o2 "clz-only=64,63,34,0,64,63")
+                           (s/contains o2 "mv-dyn=646400,630001,64,6004,40060")
+                           (s/contains o2 "box=64:64:0,63:0:1,0:0:64,0:60:4,4:0:60,3:60:1,0:0:63")
+                           (s/contains o2 "bits=ERR,4607182418800017408,1234567,4607182418800017408,9223372036854775808,"))
+                      "x86-64 -O1 == -O2 bitop/clz/bits->f64/f32-bits->f64 exact output"
+                      (cat "O1=" (cat o1 (cat " | O2=" o2))))
+                  (fx+ (if (null re) 0
+                         (ck (and (fx= (nth 0 re) 0) (equal (s/trim (nth 1 re)) o2))
+                             "alien-eval matches x86-64 -O2" (cat (nth 1 re) (nth 2 re))))
+                       (fx+ (check-x64-disasm alien src dir objd)
+                            (check-cross-targets alien irv src dir o2)))))
+         (_rm (sh/rm-rf dir)))
+    (if (fx= f0 0) (progn (print "w4j_bitop_nz_clz_parity_test: ALL PASSED") 0) 1)))

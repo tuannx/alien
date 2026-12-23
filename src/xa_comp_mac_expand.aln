@@ -1857,3 +1857,210 @@
 
 ;; Post-module/macro guard ensuring expanded code introduces no forbidden user-facing `__xa_*` symbol references.
 (def xa-check-no-internal-syms-only (forms) (xa-check-no-internal-syms-only-opts forms nil))
+
+;; Wrap base type tag `ty` in `d` nested `(list-of ...)` constructors for runtime helper guards.
+(def- xa-fev-wrap-list-ty (ty (d i64))
+  (cond
+    ((or (null ty) (fx<= d 0)) ty)
+    (t (xa-fev-wrap-list-ty (list 'list-of ty) (fx- d 1)))))
+
+;; Continuation dispatcher for tail-recursive `xa-fev-scalar-ty-loop`.
+(def- xa-fev-scalar-ty-co (val kstk)
+  (cond
+    ((null val) nil)
+    ((null kstk) val)
+    (t
+     (let* ((fr (car kstk)) (rem (cdr kstk)))
+       (if (eq (car fr) 'pair-a)
+         (xa-fev-scalar-ty-loop (nth 1 fr) 0 (nth 2 fr) (cons (list 'pair-b val (nth 3 fr)) rem))
+         (xa-fev-scalar-ty-co (xa-fev-wrap-list-ty (list 'pair-of (nth 1 fr) val) (nth 2 fr)) rem))))))
+
+;; Tail-recursive CPS parser for scalar/list, nested `(list T)`, or `(pair A B)` type annotations (up to depth `rem`), else `nil`.
+(def- xa-fev-scalar-ty-loop (rawt (d i64) (rem i64) kstk)
+  (cond
+    ((and (symbolp rawt) (not (null rawt)))
+     (let ((s (string-downcase (str rawt))))
+       (if (or (equal s "i64") (equal s "int") (equal s "str") (equal s "bool") (equal s "sym") (equal s "any") (equal s "list"))
+         (xa-fev-scalar-ty-co (xa-fev-wrap-list-ty s d) kstk)
+         nil)))
+    ((and (fx> rem 0) (pairp rawt) (fx= (xa-fev-plen rawt 0) 2) (symbolp (car rawt))
+          (equal (string-downcase (str (car rawt))) "list"))
+     (xa-fev-scalar-ty-loop (nth 1 rawt) (fx+ d 1) (fx- rem 1) kstk))
+    ((and (fx> rem 0) (pairp rawt) (fx= (xa-fev-plen rawt 0) 3) (symbolp (car rawt))
+          (equal (string-downcase (str (car rawt))) "pair"))
+     (xa-fev-scalar-ty-loop (nth 1 rawt) 0 (fx- rem 1) (cons (list 'pair-a (nth 2 rawt) (fx- rem 1) d) kstk)))
+    (t nil)))
+
+;; Normalize a simple scalar/list, nested `(list T)`, or `(pair A B)` type annotation to a tag, else `nil`.
+(def xa-fev-scalar-ty (rawt) (xa-fev-scalar-ty-loop rawt 0 4 nil))
+
+;; Return proper-list length of `xs` (>= 0), or negative `-(acc + 1)` on improper tail / budget exhaustion (`lim <= 0`).
+(def xa-fev-plen-lim (xs acc lim)
+  (cond
+    ((null xs) acc)
+    ((or (fx<= lim 0) (not (pairp xs))) (fx- -1 acc))
+    (t (xa-fev-plen-lim (cdr xs) (fx+ acc 1) (fx- lim 1)))))
+
+;; Return proper-list length of `xs` (>= 0), or a negative value if improper or exceeding 200,000 cells.
+(def xa-fev-plen (xs acc) (xa-fev-plen-lim xs acc 200000))
+
+;; True when every binding in a `let`/`let*` header is a plain `(sym init)` form (<= 1,024 bindings, no reserved binders; rejects duplicate binders in parallel `let`, allows sequential `let*` shadowing).
+(def xa-fev-let-bnds-ok-p (bs is-star seen (n i64))
+  (cond
+    ((null bs) t)
+    ((fx>= n 1024) nil)
+    ((and (pairp bs) (pairp (car bs)) (fx= (xa-fev-plen (car bs) 0) 2)
+          (symbolp (car (car bs))) (not (null (car (car bs)))) (not (eq (car (car bs)) t)))
+     (let ((bn (string-downcase (str (car (car bs))))))
+       (if (or (and (xa-chk-bad-local-bind-p bn nil) (not (equal bn "__xa_qs"))) (and (not is-star) (has seen bn)))
+         nil
+         (xa-fev-let-bnds-ok-p (cdr bs) is-star (if is-star seen (put seen bn t)) (fx+ n 1)))))
+    (t nil)))
+
+;; Push every expression in `xs` onto `(expr . live)` worklist `stk` with live-slot depth `live`.
+(def- xa-fev-bnds-push-all (xs (live i64) stk)
+  (if (null xs) stk (xa-fev-bnds-push-all (cdr xs) live (cons (cons (car xs) live) stk))))
+
+;; Push all executable `case` clause body forms onto `(expr . live)` worklist `stk`.
+(def- xa-fev-bnds-push-case (cls (live i64) stk)
+  (if (null cls) stk (xa-fev-bnds-push-case (cdr cls) live (xa-fev-bnds-push-all (cdr (car cls)) live stk))))
+
+;; Push all `cond` clause test and body expressions onto `(expr . live)` worklist `stk`.
+(def- xa-fev-bnds-push-cond (cls (live i64) stk)
+  (if (null cls) stk (xa-fev-bnds-push-cond (cdr cls) live (xa-fev-bnds-push-all (car cls) live stk))))
+
+;; Push `let`/`let*` binding initializers and body expressions onto `(expr . live)` worklist `stk`.
+(def- xa-fev-bnds-push-let (bnds body (live i64) stk)
+  (if (null bnds)
+    (xa-fev-bnds-push-all body live stk)
+    (xa-fev-bnds-push-let (cdr bnds) body live (cons (cons (nth 1 (car bnds)) live) stk))))
+
+;; Weighted key count for a proper `case` key list `ks` (string keys weight 2, others 1; `-1` on improper list).
+(def- xa-fev-case-klist-w (ks (acc i64)) -> i64
+  (cond
+    ((null ks) acc)
+    ((pairp ks) (xa-fev-case-klist-w (cdr ks) (fx+ acc (if (stringp (car ks)) 2 1))))
+    (t -1)))
+
+;; Weighted literal datum key count across `case` clauses `cls` (string keys weight 2, other non-default keys 1; `-1` on improper list).
+(def- xa-fev-case-keys-n (cls (acc i64)) -> i64
+  (if (null cls)
+    acc
+    (let ((ks (car (car cls))))
+      (cond
+        ((pairp ks)
+         (let ((n (xa-fev-case-klist-w ks 0)))
+           (if (fx< n 0) -1 (xa-fev-case-keys-n (cdr cls) (fx+ acc n)))))
+        ((or (eq ks 'else) (eq ks t) (null ks)) (xa-fev-case-keys-n (cdr cls) acc))
+        (t (xa-fev-case-keys-n (cdr cls) (fx+ acc (if (stringp ks) 2 1))))))))
+
+;; Tail-recursive check that a quoted datum has `car`-nesting depth <= 128 (linear in datum size; flat tables allowed).
+(def- xa-fev-quote-depth-ok-p (stk) -> bool
+  (if (null stk)
+    t
+    (let* ((it (car stk)) (d (car it)) (dp (cdr it)) (r (cdr stk)))
+      (cond
+        ((fx> dp 128) nil)
+        ((pairp d) (xa-fev-quote-depth-ok-p (cons (cons (car d) (fx+ dp 1)) (cons (cons (cdr d) dp) r))))
+        (t (xa-fev-quote-depth-ok-p r))))))
+
+;; Sum conservative prologue native stack-slot budgets across helper parameter types (`list` 8, `int` 5, other typed 4, untyped/`any`/`bool` 2).
+(def xa-fev-pty-slots (ptys (acc i64)) -> i64
+  (if (null ptys)
+    acc
+    (let* ((ty (car ptys))
+           (w (cond
+                ((or (null ty) (equal ty "any") (equal ty "bool")) 2)
+                ((or (equal ty "list") (and (pairp ty) (eq (car ty) 'list-of))) 8)
+                ((equal ty "int") 5)
+                (t 4))))
+      (xa-fev-pty-slots (cdr ptys) (fx+ acc w)))))
+
+;; Cumulative O(N) native stack-frame slot budget check per macro/helper/nested-lambda under the 32 KiB sandbox cap.
+;; Debits leaf, quote, special-form, and call slot weights across the AST and checks nested lambdas with live-var costs.
+(def xa-fev-fn-bnds-ok-p (stk (rem i64) fns) -> bool
+  (cond
+    ((fx< rem 0) nil)
+    ((null stk)
+     (if (null fns)
+       t
+       (let* ((nf (car fns)) (el (cdr nf)))
+         (xa-fev-fn-bnds-ok-p (list (cons (car nf) el)) (fx- 3840 (fx* el 2)) (cdr fns)))))
+    (t
+     (let* ((it (car stk)) (e (car it)) (el (cdr it)) (r (cdr stk)))
+       (if (not (pairp e))
+         (let ((lw (cond ((f64p e) 2) ((and (symbolp e) (not (null e)) (not (eq e t))) 0) (t 1))))
+           (xa-fev-fn-bnds-ok-p r (fx- rem lw) fns))
+         (let ((hd (car e)))
+           (cond
+             ((eq hd 'quote)
+              (let ((qd (nth 1 e)))
+                (if (xa-fev-quote-depth-ok-p (list (cons qd 0)))
+                  (xa-fev-fn-bnds-ok-p r (fx- rem (if (f64p qd) 2 1)) fns)
+                  nil)))
+             ((eq hd 'lambda)
+              (xa-fev-fn-bnds-ok-p r (fx- rem (fx+ 4 (fx* el 2))) (cons (cons (nth 2 e) (fx+ (nth 3 e) el)) fns)))
+             ((eq hd 'case)
+              (let ((nc (xa-fev-plen (cdr (cdr e)) 0)) (nk (xa-fev-case-keys-n (cdr (cdr e)) 0)))
+                (if (or (fx< nc 0) (fx< nk 0))
+                  nil
+                  (xa-fev-fn-bnds-ok-p (cons (cons (nth 1 e) el) (xa-fev-bnds-push-case (cdr (cdr e)) el r))
+                    (fx- rem (fx+ 2 (fx* (fx+ nc nk) 3))) fns))))
+             ((eq hd 'cond)
+              (let ((nc (xa-fev-plen (cdr e) 0)))
+                (if (fx< nc 0)
+                  nil
+                  (xa-fev-fn-bnds-ok-p (xa-fev-bnds-push-cond (cdr e) el r) (fx- rem (fx+ 2 (fx* nc 3))) fns))))
+             ((or (eq hd 'let) (eq hd 'let*))
+              (let ((nb (xa-fev-plen (nth 1 e) 0)))
+                (if (fx< nb 0)
+                  nil
+                  (xa-fev-fn-bnds-ok-p (xa-fev-bnds-push-let (nth 1 e) (cdr (cdr e)) (fx+ el nb) r) (fx- rem (fx+ 2 (fx* nb 4))) fns))))
+             ((eq hd 'if) (xa-fev-fn-bnds-ok-p (xa-fev-bnds-push-all (cdr e) el r) (fx- rem 4) fns))
+             ((eq hd 'progn) (xa-fev-fn-bnds-ok-p (xa-fev-bnds-push-all (cdr e) el r) (fx- rem 2) fns))
+             ((or (eq hd 'and) (eq hd 'or))
+              (let ((no (xa-fev-plen (cdr e) 0)))
+                (if (fx< no 0)
+                  nil
+                  (xa-fev-fn-bnds-ok-p (xa-fev-bnds-push-all (cdr e) el r) (fx- rem (fx+ 2 (fx* no 2))) fns))))
+             ((or (eq hd 'cons) (eq hd '__xa_b_cons))
+              (xa-fev-fn-bnds-ok-p (xa-fev-bnds-push-all (cdr e) el r) (fx- rem 2) fns))
+             ((eq hd '__xam_mg)
+              (xa-fev-fn-bnds-ok-p (xa-fev-bnds-push-all (cdr e) el r) (fx- rem 1) fns))
+             ((or (eq hd 'list) (eq hd '__xa_b_list))
+              (let ((na (xa-fev-plen (cdr e) 0)))
+                (if (fx< na 0) nil (xa-fev-fn-bnds-ok-p (xa-fev-bnds-push-all (cdr e) el r) (fx- rem (fx+ 1 (fx* na 2))) fns))))
+             ((or (eq hd 'append) (eq hd '__xa_b_append))
+              (let ((na (xa-fev-plen (cdr e) 0)))
+                (if (fx< na 0) nil (xa-fev-fn-bnds-ok-p (xa-fev-bnds-push-all (cdr e) el r) (fx- rem (if (fx<= na 2) 1 (fx+ 1 na))) fns))))
+             (t
+              (let ((na (xa-fev-plen (cdr e) 0)))
+                (if (fx< na 0)
+                  nil
+                  (let ((w (cond
+                             ((or (eq hd '+) (eq hd '-) (eq hd '*) (eq hd '/) (eq hd 'mod)
+                                  (eq hd 'fx/) (eq hd 'fxmod) (eq hd '=) (eq hd '<) (eq hd '>) (eq hd '<=) (eq hd '>=)) 6)
+                             ((or (eq hd 'caar) (eq hd 'cadr) (eq hd 'cdar) (eq hd 'cddr)
+                                  (eq hd 'vecp) (eq hd 'f64p) (eq hd 'numberp)) 7)
+                             (t 2))))
+                    (xa-fev-fn-bnds-ok-p (xa-fev-bnds-push-all (cdr e) el r) (fx- rem (fx+ 2 (fx* na w))) fns))))))))))))
+
+;; Validate plain unannotated `lambda` parameter list (<= 1,030 params, no reserved/duplicate binders) into `(argc . syms)` or `nil`.
+(def xa-fev-lam-params-ok (ps seen acc (n i64))
+  (cond
+    ((null ps) (cons n (reverse acc)))
+    ((fx>= n 1030) nil)
+    ((and (pairp ps) (symbolp (car ps)) (not (null (car ps))) (not (eq (car ps) t)))
+     (let ((bn (string-downcase (str (car ps)))))
+       (if (or (equal bn "&rest") (xa-chk-bad-local-bind-p bn nil) (has seen bn))
+         nil
+         (xa-fev-lam-params-ok (cdr ps) (put seen bn t) (cons (sym bn) acc) (fx+ n 1)))))
+    (t nil)))
+
+;; Bind lowercase symbols `xs` into lowercase-string lexical scope map `lex` (allowing shadowing of outer names).
+(def xa-fev-shadow-names (xs lex)
+  (if (null xs) lex (xa-fev-shadow-names (cdr xs) (put lex (str (car xs)) t))))
+
+;; Insert a list of lowercase variable names into lexical scope map `lex`, returning `nil` on reserved or duplicate binders.
+(def xa-fev-put-names (xs lex)
+  (cond ((null xs) lex) ((or (xa-chk-bad-local-bind-p (car xs) nil) (has lex (car xs))) nil) (t (xa-fev-put-names (cdr xs) (put lex (car xs) t)))))

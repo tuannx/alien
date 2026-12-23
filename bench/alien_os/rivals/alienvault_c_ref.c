@@ -4,7 +4,7 @@
  * Compiles with: gcc -O3 -march=native -Wall -Wextra -Werror bench/alien_os/rivals/alienvault_c_ref.c -lcrypto -o ...
  * Implements exact same-work twins (zero unfair constant-folding, zero unchecked crypto, reused KDF ctx):
  *   1. roots18   : ALL 18 scalar access/lease/publish/unlock predicates with runtime-varying inputs
- *                  (identical check work & exact checksum parity vs lib/os_vault_access.aln).
+ *                  (identical check work & exact checksum parity vs lib/os/vault_access.aln).
  *   2. siv       : RFC 8452 KAT-verified AES-256-GCM-SIV 256 B seal+open + HKDF-Expand-Only DEK
  *                  (reused EVP_KDF_CTX) + OPENSSL_cleanse (checked decrypt + memcmp).
  *   3. gcm       : Separate labeled OpenSSL 3.5.9 AES-256-GCM 256 B reference row.
@@ -56,7 +56,7 @@ static inline int action_rcpt_ok(int64_t rv, int64_t ru, int64_t rcd, int64_t rt
            rbe == 1 && rle == 1 && rde == 1 && rdec == 1 && lease_time_ok(nm, rexp);
 }
 
-/* All 18 roots declared noinline with full parameter lists matching lib/os_vault_access.aln! */
+/* All 18 roots declared noinline with full parameter lists matching lib/os/vault_access.aln! */
 __attribute__((noinline)) static int r01_valid_id(int64_t x) { return valid_id(x); }
 __attribute__((noinline)) static int r02_valid_ts(int64_t x) { return valid_ts(x); }
 __attribute__((noinline)) static int r03_flag_p(int64_t x) { return flag_p(x); }

@@ -1,0 +1,1361 @@
+;;; ext/ml/kernels/rt_w8b_cuda_core_leaves_a.aln -- Wave 8B freestanding Typed Alien-S leaves
+;;; for ext/ml/rt_cuda_kernels.h (CUDA driver init/hwcaps/search-path, shutdown handle collection,
+;;; device pool & alloc-log state machines, C11 cache-key/path formatting, kernel slot lifecycle,
+;;; launch arg/PTX param packing, 3D grid decoding, and strided/vec op preparation).
+;;;
+;;; All struct sizes and field offsets are pinned by _Static_assert in ext/ml/rt_cuda_kernels.h.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln --strict-unpriv --visibility hidden.
+
+;; Shared C ABI struct layouts pinned by _Static_assert in ext/ml/rt_cuda_kernels.h.
+(def xa-w8b-ck-layout-src ()
+  '(
+    ;; CudaPoolEntry (24 B): alloc_bytes, dev_ptr, free_epoch.
+    (struct-layout W8bPoolEntry
+      (alloc_bytes u64) (dev_ptr u64) (free_epoch u64))
+
+    ;; RtCgAllocLog (32 B): ptrs, bytes, n, cap, active, overflow.
+    (struct-layout W8bAllocLog
+      (ptrs u64) (bytes u64) (n u32) (cap u32) (active u8) (overflow u8) (p0 u16) (p1 u32))
+
+    ;; AlienArg (32 B): kind, dtype, ptr, len, val.
+    (struct-layout W8bAlienArg
+      (kind u32) (dtype u32) (ptr u64) (len i64) (val u64))
+
+    ;; CkLaunchArg (40 B): kind, flags, slot_nbytes, slot_addr, slot_id_ptr.
+    (struct-layout W8bCkLaunchArg
+      (kind i64) (flags i64) (slot_nbytes i64) (slot_addr i64) (slot_id_ptr i64))
+
+    ;; Compact launch slot snapshot (32 B): flags, nbytes, addr, slot_ptr.
+    (struct-layout W8bLaunchSlotSnap
+      (flags i64) (nbytes i64) (addr i64) (slot_ptr i64))
+
+    ;; Contiguous pool metadata slice at &st->cu_pool_len (60 B).
+    (struct-layout W8bPoolMeta
+      (plen u32) (p0 u32) (pbytes u64) (cap_bytes u64) (trims u64)
+      (trimmed u64) (evictions u64) (oom_flushes u64) (backoff u32))
+
+    ;; RtCtxPoolStats (56 B): pool_bytes, cap_bytes, entries, trims, trimmed_bytes, evictions, oom_flushes.
+    (struct-layout W8bPoolStats
+      (pool_bytes u64) (cap_bytes u64) (entries u64) (trims u64)
+      (trimmed_bytes u64) (evictions u64) (oom_flushes u64))))
+
+;; Private integer, decimal-formatting, byte-copy, and path-literal primitives (0 .rodata, 0 relocs).
+(def xa-w8b-ck-prim-src ()
+  '(
+    ;; Copies n bytes from src[soff..soff+n) to dst[doff..doff+n). Returns doff+n or -1 on bad bounds.
+    (def- w8b_ck_copy ((dst (slice u8 mut)) (doff i64) (src (slice u8)) (soff i64) (n i64)) -> i64
+      (let ((dn i64 (len dst)) (sn i64 (len src)))
+        (if (or (< dn 0) (< sn 0) (< doff 0) (< soff 0) (< n 0)
+                (> n dn) (> doff (- dn n)) (> n sn) (> soff (- sn n)))
+          (return -1))
+        (let ((i i64 0))
+          (while (< i n)
+            (put! dst (+ doff i) (at src (+ soff i)))
+            (set! i (+ i 1)))
+          (return (+ doff n)))))
+
+    ;; Copies n bytes within one mutable slice from buf[soff..soff+n) to buf[doff..doff+n). Returns doff+n or -1.
+    (def- w8b_ck_dup ((buf (slice u8 mut)) (doff i64) (soff i64) (n i64)) -> i64
+      (let ((bn i64 (len buf)))
+        (if (or (< bn 0) (< doff 0) (< soff 0) (< n 0)
+                (> n bn) (> doff (- bn n)) (> soff (- bn n)))
+          (return -1))
+        (let ((i i64 0))
+          (while (< i n)
+            (put! buf (+ doff i) (at buf (+ soff i)))
+            (set! i (+ i 1)))
+          (return (+ doff n)))))
+
+    ;; Appends unsigned 64-bit decimal val into dst[off..lim) (reserving space for NUL at lim). Returns end or -1.
+    (def- w8b_ck_fmt_u64 ((dst (slice u8 mut)) (off i64) (lim i64) (val i64)) -> i64
+      (let ((dn i64 (len dst)))
+        (if (or (< dn 0) (< off 0) (< lim off) (> lim dn)) (return -1))
+        (let ((ds i64 off) (pos i64 off) (v i64 val))
+          (if (= v 0)
+            (if (>= pos lim) (return -1) (progn (put! dst pos 48) (return (+ pos 1)))))
+          (while (!= v 0)
+            (if (>= pos lim) (return -1))
+            (let ((q i64 (shr (umulh v -3689348814741910323) 3)))
+              (put! dst pos (+ 48 (- v (* q 10))))
+              (set! pos (+ pos 1))
+              (set! v q)))
+          (let ((l i64 ds) (r i64 (- pos 1)))
+            (while (< l r)
+              (let ((t0 i64 (at dst l)))
+                (put! dst l (at dst r))
+                (put! dst r t0)
+                (set! l (+ l 1))
+                (set! r (- r 1)))))
+          (return pos))))
+
+    ;; Appends signed 64-bit decimal val into dst[off..lim). Returns end or -1.
+    (def- w8b_ck_fmt_i64 ((dst (slice u8 mut)) (off i64) (lim i64) (val i64)) -> i64
+      (if (< val 0)
+        (progn
+          (if (or (< off 0) (>= off lim) (> lim (len dst))) (return -1))
+          (put! dst off 45)
+          (return (call-leaf w8b_ck_fmt_u64 dst (+ off 1) lim (- 0 val))))
+        (return (call-leaf w8b_ck_fmt_u64 dst off lim val))))
+
+    ;; Appends "libcuda.so.1" (12 B) at dst[off..lim). Returns off+12 or -1.
+    (def- w8b_ck_put_libcuda ((dst (slice u8 mut)) (off i64) (lim i64)) -> i64
+      (if (or (< off 0) (< lim 12) (> off (- lim 12)) (> lim (len dst))) (return -1))
+      (put! dst off 108) (put! dst (+ off 1) 105) (put! dst (+ off 2) 98) (put! dst (+ off 3) 99)
+      (put! dst (+ off 4) 117) (put! dst (+ off 5) 100) (put! dst (+ off 6) 97) (put! dst (+ off 7) 46)
+      (put! dst (+ off 8) 115) (put! dst (+ off 9) 111) (put! dst (+ off 10) 46) (put! dst (+ off 11) 49)
+      (return (+ off 12)))
+
+    ;; Appends "glibc-hwcaps/" (13 B) at dst[off..lim). Returns off+13 or -1.
+    (def- w8b_ck_put_ghwcaps ((dst (slice u8 mut)) (off i64) (lim i64)) -> i64
+      (if (or (< off 0) (< lim 13) (> off (- lim 13)) (> lim (len dst))) (return -1))
+      (put! dst off 103) (put! dst (+ off 1) 108) (put! dst (+ off 2) 105) (put! dst (+ off 3) 98)
+      (put! dst (+ off 4) 99) (put! dst (+ off 5) 45) (put! dst (+ off 6) 104) (put! dst (+ off 7) 119)
+      (put! dst (+ off 8) 99) (put! dst (+ off 9) 97) (put! dst (+ off 10) 112) (put! dst (+ off 11) 115)
+      (put! dst (+ off 12) 47)
+      (return (+ off 13)))
+
+    ;; Total trap-free unsigned 64-bit division (returns 0 if den == 0).
+    (def- w8b_ck_udiv64 ((num i64) (den i64)) -> i64
+      (if (= den 0) (return 0))
+      (if (u< num den) (return 0))
+      (let ((r i64 num) (q i64 0) (sh i64 (- (clz den) (clz num))))
+        (while (>= sh 0)
+          (let ((dv i64 (shl den sh)))
+            (if (u>= r dv)
+              (progn (set! r (- r dv)) (set! q (bit-or q (shl 1 sh))))))
+          (set! sh (- sh 1)))
+        (return q)))))
+
+;; Cache directory path builder/validator and glibc/CPUID hwcaps classification.
+(def xa-w8b-ck-hwcaps-src ()
+  '(
+    ;; Op 0: builds XDG ("<xdg>/alien-ml") or "/tmp/alien-ml-cache-<uid>" path into out_path.
+    ;;   Returns 1 (XDG, needs parent mkdir), 2 (/tmp fallback), or 0 on overflow/bad bounds.
+    ;; Op 1: validates lstat mode (S_ISDIR, 077 bits clear) and uid == my_uid. Returns 1 ok, 0 unsafe.
+    ;; io (32 B): [0]=uid(u64), [8]=stat_mode(u32), [12]=stat_uid(u32), [16]=op(u64), [24]=out_len(u64).
+    (def w8b_ck_cache_dir_plan ((xdg (slice u8)) (out_path (slice u8 mut)) (io (slice u8 mut))) -> i64
+      (let ((xn i64 (len xdg)) (on i64 (len out_path)) (in_n i64 (len io)))
+        (if (or (< xn 0) (< on 0) (< in_n 32)) (return 0))
+        (let ((op i64 (load-u64 io 16)) (uid i64 (load-u64 io 0)))
+          (if (= op 1)
+            (let ((sm i64 (load-u32 io 8)) (su i64 (load-u32 io 12)))
+              (return (if (and (= (bit-and sm 61440) 16384)
+                               (= su (bit-and uid 4294967295))
+                               (= (bit-and sm 63) 0))
+                        1 0)))
+            (if (!= op 0) (return 0)))
+          (if (< on 32) (return 0))
+          (if (and (> xn 0) (= (at xdg 0) 47))
+            (progn
+              (if (> xn (- (- on 1) 9)) (return 0))
+              (let ((p i64 (call-leaf w8b_ck_copy out_path 0 xdg 0 xn)))
+                (if (< p 0) (return 0))
+                (put! out_path p 47) (put! out_path (+ p 1) 97) (put! out_path (+ p 2) 108)
+                (put! out_path (+ p 3) 105) (put! out_path (+ p 4) 101) (put! out_path (+ p 5) 110)
+                (put! out_path (+ p 6) 45) (put! out_path (+ p 7) 109) (put! out_path (+ p 8) 108)
+                (put! out_path (+ p 9) 0)
+                (put-u64! io 24 (+ p 9))
+                (return 1)))
+            (progn
+              (put! out_path 0 47) (put! out_path 1 116) (put! out_path 2 109) (put! out_path 3 112)
+              (put! out_path 4 47) (put! out_path 5 97) (put! out_path 6 108) (put! out_path 7 105)
+              (put! out_path 8 101) (put! out_path 9 110) (put! out_path 10 45) (put! out_path 11 109)
+              (put! out_path 12 108) (put! out_path 13 45) (put! out_path 14 99) (put! out_path 15 97)
+              (put! out_path 16 99) (put! out_path 17 104) (put! out_path 18 101) (put! out_path 19 45)
+              (let ((e i64 (call-leaf w8b_ck_fmt_u64 out_path 20 (- on 1) uid)))
+                (if (< e 0) (return 0))
+                (put! out_path e 0)
+                (put-u64! io 24 e)
+                (return 2)))))))
+
+    ;; Computes active x86-64 hwcaps bitmask, legacy flags, and 5-bit legacy-platform selector
+    ;; from CPUID / glibc feature words and writes hw_mask/legacy flags directly into RtCudaHwcapsCtx.
+    ;; in_w (>= 96 B): [0]=mode (0=glibc, 1=cpuid, 2=fallback), [8]=b0, [16]=d0, [24]=c0,
+    ;;   [32]=c1, [40]=d1, [48]=b7, [56]=cx, [64]=xcr0_lo, [72]=at_hwcap, [80]=has_linux_aux, [88]=glibc_bits.
+    ;; Returns 5-bit flags for ck_as_legacy_platform_x86(f), or -1 on invalid slice bounds.
+    (def w8b_ck_hwcaps_bits ((in_w (slice u8)) (out_ctx (slice u8 mut))) -> i64
+      (if (or (< (len in_w) 96) (< (len out_ctx) 4136)) (return -1))
+      (let* ((mode i64 (load-u64 in_w 0))
+             (b0 i64 (load-u64 in_w 8)) (d0 i64 (load-u64 in_w 16)) (c0 i64 (load-u64 in_w 24))
+             (is_intel i64 (if (and (= b0 1970169159) (= d0 1231384169) (= c0 1818588270)) 1 0))
+             (hw i64 0) (has_xp i64 0) (has_zmm i64 0) (has_hsw i64 0) (has_ymm i64 0) (v4f i64 0))
+        (if (= mode 0)
+          (let* ((gb i64 (load-u64 in_w 88))
+                 (v2 i64 (if (!= (bit-and gb 1) 0) 1 0))
+                 (v3 i64 (if (and (!= v2 0) (!= (bit-and gb 2) 0)) 1 0))
+                 (v4 i64 (if (and (!= v3 0) (!= (bit-and gb 4) 0)) 1 0)))
+            (set! hw (bit-or v2 (bit-or (shl v3 1) (shl v4 2))))
+            (set! v4f v4)
+            (set! has_xp (if (!= (bit-and gb 8) 0) 1 0))
+            (set! has_zmm 1)
+            (set! has_hsw (if (!= (bit-and gb 16) 0) 1 0))
+            (set! has_ymm (if (!= (bit-and gb 32) 0) 1 0)))
+          (if (= mode 1)
+            (let* ((c1 i64 (load-u64 in_w 32)) (d1 i64 (load-u64 in_w 40))
+                   (b7 i64 (load-u64 in_w 48)) (cx i64 (load-u64 in_w 56))
+                   (xlo i64 (load-u64 in_w 64))
+                   (v2 i64 (if (and (= (bit-and d1 67141888) 67141888)
+                                    (= (bit-and c1 9970177) 9970177)
+                                    (!= (bit-and cx 1) 0)) 1 0))
+                   (osx i64 (if (!= (bit-and c1 134217728) 0) 1 0)))
+              (set! has_ymm (if (and (!= osx 0) (= (bit-and xlo 6) 6)) 1 0))
+              (set! has_zmm (if (and (!= osx 0) (= (bit-and xlo 230) 230)) 1 0))
+              (set! has_hsw (if (and (= (bit-and b7 296) 296) (= (bit-and c1 12587008) 12587008)
+                                     (!= (bit-and cx 32) 0)) 1 0))
+              (set! has_xp (if (= (bit-and b7 469762048) 469762048) 1 0))
+              (let* ((v3 i64 (if (and (!= v2 0) (!= has_ymm 0) (!= has_hsw 0)
+                                      (= (bit-and c1 805306368) 805306368)) 1 0))
+                     (v4 i64 (if (and (!= v3 0) (!= has_zmm 0)
+                                      (= (bit-and b7 3489857536) 3489857536)) 1 0)))
+                (set! hw (bit-or v2 (bit-or (shl v3 1) (shl v4 2))))
+                (set! v4f v4)))
+            (set! hw 7)))
+        (let ((aux i64 (load-u64 in_w 80)) (hwcap i64 (load-u64 in_w 72)))
+          (if (!= aux 0)
+            (progn
+              (put! out_ctx 6 (if (!= (bit-and hwcap 2) 0) 1 0))
+              (put! out_ctx 5 (if (!= (bit-and hwcap 4) 0) 1 0)))
+            (progn
+              (put! out_ctx 6 1)
+              (put! out_ctx 5 (if (and (!= is_intel 0) (!= v4f 0)) 1 0)))))
+        (if (!= (at out_ctx 8) 0) (set! hw (bit-and hw (load-u32 out_ctx 12))))
+        (put-u32! out_ctx 0 (bit-and hw 4294967295))
+        (return (bit-or is_intel (bit-or (shl has_xp 1) (bit-or (shl has_zmm 2)
+                         (bit-or (shl has_hsw 3) (shl has_ymm 4))))))))))
+
+;; Private helpers for non-glibc $ORIGIN/$LIB/$PLATFORM expansion and /proc/self/maps parsing.
+(def xa-w8b-ck-path-a-src ()
+  '(
+    ;; Matches $NAME or ${NAME} token at src[off..sn) (which: 0=ORIGIN, 1=LIB, 2=PLATFORM). Returns consumed bytes or 0.
+    (def- w8b_ck_dst_adv ((src (slice u8)) (off i64) (which i64)) -> i64
+      (let ((sn i64 (len src)))
+        (if (or (< off 0) (>= off sn) (!= (at src off) 36)) (return 0))
+        (let* ((br i64 (if (and (< (+ off 1) sn) (= (at src (+ off 1)) 123)) 1 0))
+               (p i64 (+ off (+ 1 br))) (rem i64 (- sn p)) (ml i64 0))
+          (if (and (= which 0) (>= rem 6) (= (at src p) 79) (= (at src (+ p 1)) 82)
+                   (= (at src (+ p 2)) 73) (= (at src (+ p 3)) 71) (= (at src (+ p 4)) 73) (= (at src (+ p 5)) 78))
+            (set! ml 6))
+          (if (and (= which 1) (>= rem 3) (= (at src p) 76) (= (at src (+ p 1)) 73) (= (at src (+ p 2)) 66))
+            (set! ml 3))
+          (if (and (= which 2) (>= rem 8) (= (at src p) 80) (= (at src (+ p 1)) 76) (= (at src (+ p 2)) 65)
+                   (= (at src (+ p 3)) 84) (= (at src (+ p 4)) 70) (= (at src (+ p 5)) 79)
+                   (= (at src (+ p 6)) 82) (= (at src (+ p 7)) 77))
+            (set! ml 8))
+          (if (= ml 0) (return 0))
+          (let ((e i64 (+ p ml)))
+            (if (!= br 0)
+              (return (if (and (< e sn) (= (at src e) 125)) (+ ml 3) 0)))
+            (if (< e sn)
+              (let ((ch i64 (at src e)))
+                (if (or (and (>= ch 48) (<= ch 57)) (and (>= ch 65) (<= ch 90))
+                        (and (>= ch 97) (<= ch 122)) (= ch 95))
+                  (return 0))))
+            (return (+ ml 1))))))
+
+    ;; Expands DSTs in src using a(ORIGIN), b(LIB), c(PLATFORM) into out (NUL-terminated). Returns len or -1.
+    (def- w8b_ck_expand_dst ((src (slice u8)) (a (slice u8)) (b (slice u8)) (c (slice u8))
+                             (out (slice u8 mut))) -> i64
+      (let ((sn i64 (len src)) (on i64 (len out)) (i i64 0) (j i64 0))
+        (if (or (< sn 0) (< on 1) (< (len a) 0) (< (len b) 0) (< (len c) 0)) (return -1))
+        (while (< i sn)
+          (let ((adv i64 0) (which i64 -1))
+            (if (= (at src i) 36)
+              (progn
+                (set! adv (call-leaf w8b_ck_dst_adv src i 0))
+                (if (> adv 0) (set! which 0)
+                  (progn
+                    (set! adv (call-leaf w8b_ck_dst_adv src i 1))
+                    (if (> adv 0) (set! which 1)
+                      (progn
+                        (set! adv (call-leaf w8b_ck_dst_adv src i 2))
+                        (if (> adv 0) (set! which 2))))))))
+            (if (>= which 0)
+              (let ((nj i64 (if (= which 0) (call-leaf w8b_ck_copy out j a 0 (len a))
+                              (if (= which 1) (call-leaf w8b_ck_copy out j b 0 (len b))
+                                (call-leaf w8b_ck_copy out j c 0 (len c))))))
+                (if (or (< nj 0) (>= nj on)) (return -1))
+                (set! j nj) (set! i (+ i adv)))
+              (progn
+                (if (>= (+ j 1) on) (return -1))
+                (put! out j (at src i)) (set! j (+ j 1)) (set! i (+ i 1))))))
+        (put! out j 0) (return j)))))
+
+;; /proc/self/maps parser and unified path/loader-text utility leaf.
+(def xa-w8b-ck-path-b-src ()
+  '(
+    ;; Parses one /proc/self/maps line for addr; extracts absolute path (stripping " (deleted)") into out. Returns len or 0.
+    (def- w8b_ck_parse_maps ((line (slice u8)) (addr i64) (out (slice u8 mut))) -> i64
+      (let ((ln i64 (len line)) (on i64 (len out)) (p i64 0) (s0 i64 0) (e0 i64 0))
+        (if (or (< ln 4) (< on 2)) (return 0))
+        (while (< p ln)
+          (let* ((ch i64 (at line p))
+                 (d i64 (if (and (>= ch 48) (<= ch 57)) (- ch 48)
+                          (if (and (>= ch 97) (<= ch 102)) (- ch 87)
+                            (if (and (>= ch 65) (<= ch 70)) (- ch 55) -1)))))
+            (if (< d 0) (break))
+            (if (!= (shr s0 60) 0) (return 0))
+            (set! s0 (bit-or (shl s0 4) d)) (set! p (+ p 1))))
+        (if (or (= p 0) (>= p ln) (!= (at line p) 45)) (return 0))
+        (set! p (+ p 1))
+        (let ((p1 i64 p))
+          (while (< p ln)
+            (let* ((ch i64 (at line p))
+                   (d i64 (if (and (>= ch 48) (<= ch 57)) (- ch 48)
+                            (if (and (>= ch 97) (<= ch 102)) (- ch 87)
+                              (if (and (>= ch 65) (<= ch 70)) (- ch 55) -1)))))
+              (if (< d 0) (break))
+              (if (!= (shr e0 60) 0) (return 0))
+              (set! e0 (bit-or (shl e0 4) d)) (set! p (+ p 1))))
+          (if (or (= p p1) (u< addr s0) (u>= addr e0)) (return 0)))
+        (let ((col i64 0))
+          (while (< col 4)
+            (while (and (< p ln) (or (= (at line p) 32) (= (at line p) 9))) (set! p (+ p 1)))
+            (while (and (< p ln) (!= (at line p) 32) (!= (at line p) 9) (!= (at line p) 10) (!= (at line p) 13))
+              (set! p (+ p 1)))
+            (set! col (+ col 1))))
+        (while (and (< p ln) (or (= (at line p) 32) (= (at line p) 9))) (set! p (+ p 1)))
+        (let ((end i64 ln))
+          (while (and (> end p) (or (= (at line (- end 1)) 10) (= (at line (- end 1)) 13) (= (at line (- end 1)) 0)))
+            (set! end (- end 1)))
+          (if (or (<= end p) (!= (at line p) 47)) (return 0))
+          (let ((pl i64 (- end p)))
+            (if (and (> pl 10) (= (at line (- end 10)) 32) (= (at line (- end 9)) 40)
+                     (= (at line (- end 8)) 100) (= (at line (- end 7)) 101) (= (at line (- end 6)) 108)
+                     (= (at line (- end 5)) 101) (= (at line (- end 4)) 116) (= (at line (- end 3)) 101)
+                     (= (at line (- end 2)) 100) (= (at line (- end 1)) 41))
+              (set! pl (- pl 10)))
+            (if (>= pl on) (set! pl (- on 1)))
+            (let ((nw i64 (call-leaf w8b_ck_copy out 0 line p pl)))
+              (if (< nw 0) (return 0))
+              (put! out nw 0) (return nw))))))
+
+    ;; Path & loader-text utility leaf (op=0 live in Linux glibc; ops 1..4 used in non-glibc fallback):
+    ;; op 0: strips trailing "/." (len>2) and "/" (len>1) from src; returns normalized len.
+    ;; op 1: expands $ORIGIN/${ORIGIN}, $LIB/${LIB}, $PLATFORM/${PLATFORM} in src using a/b/c into out; returns out_len or -1.
+    ;; op 2: parses one /proc/self/maps line in src for target addr io[0]; strips \r\n & " (deleted)", writes path to out; returns len (>0) or 0.
+    ;; op 3: splits path list src from io[0] on ':' (and ';' if io[1]!=0); writes start->io[2], len->io[3], next->io[0]; returns 1/0.
+    ;; op 4: parses Elf64_Phdr[] (src) + vDSO name (a) + dlpi_addr (io[0]); returns 1 if PT_DYNAMIC found (writes dyn->io[1], load_addr->io[2], has_load->io[3]), 0 skip.
+    ;; op 5: parses Elf64_Dyn[] (src, capped at 4096 entries) + dlpi_addr (io[0]); writes strtab->io[1], rpath_off->io[2], runpath_off->io[3], flags(b0=has_rp,b1=has_runp)->io[4]; returns 1/0.
+    (def w8b_ck_path_ops ((op i64) (src (slice u8)) (a (slice u8)) (b (slice u8)) (c (slice u8))
+                          (out (slice u8 mut)) (io (slice u8 mut))) -> i64
+      (let ((sn i64 (len src)))
+        (if (< sn 0) (return -1))
+        (if (= op 0)
+          (let ((n i64 sn))
+            (while (and (> n 2) (= (at src (- n 2)) 47) (= (at src (- n 1)) 46)) (set! n (- n 2)))
+            (while (and (> n 1) (= (at src (- n 1)) 47)) (set! n (- n 1)))
+            (return n)))
+        (if (= op 1) (return (call-leaf w8b_ck_expand_dst src a b c out)))
+        (if (= op 2) (return (if (< (len io) 8) 0 (call-leaf w8b_ck_parse_maps src (load-u64 io 0) out))))
+        (if (= op 3)
+          (if (< (len io) 32) (return 0)
+            (let ((pos i64 (load-u64 io 0)) (semi i64 (load-u64 io 8)))
+              (if (or (< pos 0) (> pos sn)) (return 0))
+              (if (and (= pos sn) (= sn 0)) (return 0))
+              (let ((st i64 pos))
+                (while (and (< pos sn) (!= (at src pos) 58) (or (= semi 0) (!= (at src pos) 59)))
+                  (set! pos (+ pos 1)))
+                (put-u64! io 16 st) (put-u64! io 24 (- pos st))
+                (put-u64! io 0 (if (< pos sn) (+ pos 1) (+ sn 1)))
+                (return 1)))))
+        (if (= op 4)
+          (let ((an i64 (len a)))
+            (if (or (< (len io) 32) (< an 0)) (return 0))
+            (let ((has_sl i64 0) (k i64 0))
+              (while (< k an) (if (= (at a k) 47) (set! has_sl 1)) (set! k (+ k 1)))
+              (if (and (= has_sl 0) (>= an 10) (= (at a 0) 108) (= (at a 1) 105) (= (at a 2) 110)
+                       (= (at a 3) 117) (= (at a 4) 120) (= (at a 5) 45)
+                       (or (and (= (at a 6) 118) (= (at a 7) 100) (= (at a 8) 115) (= (at a 9) 111))
+                           (and (= (at a 6) 103) (= (at a 7) 97) (= (at a 8) 116) (= (at a 9) 101))))
+                (return 0)))
+            (let ((base i64 (load-u64 io 0)) (dyn i64 0) (laddr i64 0) (hl i64 0) (p i64 0))
+              (while (<= (+ p 56) sn)
+                (let ((pt i64 (load-u32 src p)) (va i64 (load-u64 src (+ p 16))) (ms i64 (load-u64 src (+ p 40))))
+                  (if (and (= dyn 0) (= pt 2))
+                    (let ((s i64 (+ base va))) (if (u< s base) (return 0)) (set! dyn s)))
+                  (if (and (= hl 0) (= pt 1) (!= ms 0))
+                    (let ((s i64 (+ base va))) (if (u< s base) (return 0)) (set! laddr s) (set! hl 1))))
+                (set! p (+ p 56)))
+              (if (= dyn 0) (return 0))
+              (put-u64! io 8 dyn) (put-u64! io 16 laddr) (put-u64! io 24 hl)
+              (return 1))))
+        (if (= op 5)
+          (if (< (len io) 40) (return 0)
+            (let ((base i64 (load-u64 io 0)) (lim i64 (if (> sn 65536) 65536 sn))
+                  (strt i64 0) (strsz i64 0) (hrp i64 0) (hrun i64 0) (rpo i64 0) (runo i64 0) (p i64 0))
+              (while (<= (+ p 16) lim)
+                (let ((tag i64 (load-u64 src p)) (val i64 (load-u64 src (+ p 8))))
+                  (if (= tag 0) (break))
+                  (if (= tag 5) (set! strt val))
+                  (if (= tag 10) (set! strsz val))
+                  (if (= tag 15) (progn (set! hrp 1) (set! rpo val)))
+                  (if (= tag 29) (progn (set! hrun 1) (set! runo val))))
+                (set! p (+ p 16)))
+              (if (or (= strt 0) (and (= hrp 0) (= hrun 0))) (return 0))
+              (let* ((rel_s i64 (if (and (!= base 0) (u< strt base)) 1 0))
+                     (st_p i64 (if (!= rel_s 0) (+ base strt) strt))
+                     (wrap_s i64 (if (and (!= rel_s 0) (u< st_p base)) 1 0))
+                     (ok_rp i64 (if (and (= wrap_s 0) (!= hrp 0) (or (= strsz 0) (u< rpo strsz)) (u>= (+ st_p rpo) st_p)) 1 0))
+                     (ok_rn i64 (if (and (= wrap_s 0) (!= hrun 0) (or (= strsz 0) (u< runo strsz)) (u>= (+ st_p runo) st_p)) 1 0)))
+                (if (or (!= wrap_s 0) (and (= ok_rp 0) (= ok_rn 0))) (return 0))
+                (put-u64! io 8 st_p) (put-u64! io 16 rpo) (put-u64! io 24 runo)
+                (put-u64! io 32 (bit-or ok_rp (shl ok_rn 1)))
+                (return 1)))))
+        (return -1)))))
+
+;; Legacy hwcaps token emission helpers for search-directory candidate generation.
+(def xa-w8b-ck-dir-a-src ()
+  '(
+    ;; Appends legacy hwcaps token id (1=tls, 2=at_plat, 3=avx512_1, 4=x86_64, 5=aarch64, 6=v8, 7=neon).
+    (def- w8b_ck_put_ltok ((dst (slice u8 mut)) (off i64) (lim i64) (tid i64) (atp (slice u8))) -> i64
+      (if (or (< off 0) (< lim off) (> lim (len dst))) (return -1))
+      (if (= tid 1)
+        (if (> off (- lim 3)) (return -1)
+          (progn (put! dst off 116) (put! dst (+ off 1) 108) (put! dst (+ off 2) 115) (return (+ off 3)))))
+      (if (= tid 2)
+        (let ((al i64 (len atp)))
+          (if (or (< al 0) (> al (- lim off))) (return -1))
+          (return (call-leaf w8b_ck_copy dst off atp 0 al))))
+      (if (= tid 3)
+        (if (> off (- lim 8)) (return -1)
+          (progn
+            (put! dst off 97) (put! dst (+ off 1) 118) (put! dst (+ off 2) 120) (put! dst (+ off 3) 53)
+            (put! dst (+ off 4) 49) (put! dst (+ off 5) 50) (put! dst (+ off 6) 95) (put! dst (+ off 7) 49)
+            (return (+ off 8)))))
+      (if (= tid 4)
+        (if (> off (- lim 6)) (return -1)
+          (progn
+            (put! dst off 120) (put! dst (+ off 1) 56) (put! dst (+ off 2) 54)
+            (put! dst (+ off 3) 95) (put! dst (+ off 4) 54) (put! dst (+ off 5) 52)
+            (return (+ off 6)))))
+      (if (= tid 5)
+        (if (> off (- lim 7)) (return -1)
+          (progn
+            (put! dst off 97) (put! dst (+ off 1) 97) (put! dst (+ off 2) 114) (put! dst (+ off 3) 99)
+            (put! dst (+ off 4) 104) (put! dst (+ off 5) 54) (put! dst (+ off 6) 52)
+            (return (+ off 7)))))
+      (if (= tid 6)
+        (if (> off (- lim 2)) (return -1)
+          (progn (put! dst off 118) (put! dst (+ off 1) 56) (return (+ off 2)))))
+      (if (= tid 7)
+        (if (> off (- lim 4)) (return -1)
+          (progn (put! dst off 110) (put! dst (+ off 1) 101) (put! dst (+ off 2) 111) (put! dst (+ off 3) 110)
+                 (return (+ off 4)))))
+      (return -1))
+
+    ;; Builds '/'-joined legacy token path for bits 0..up_to set in mask. Returns byte len or -1.
+    (def- w8b_ck_build_lpath ((dst (slice u8 mut)) (lim i64) (mask i64) (up_to i64)
+                              (tok_bits i64) (atp (slice u8))) -> i64
+      (if (or (< lim 0) (> lim (len dst))) (return -1))
+      (let ((pos i64 0) (b i64 0))
+        (while (<= b up_to)
+          (if (!= (bit-and mask (shl 1 b)) 0)
+            (progn
+              (if (> pos 0)
+                (if (>= pos lim) (return -1) (progn (put! dst pos 47) (set! pos (+ pos 1)))))
+              (let ((tid i64 (bit-and (shr tok_bits (shl b 2)) 15)))
+                (set! pos (call-leaf w8b_ck_put_ltok dst pos lim tid atp))
+                (if (< pos 0) (return -1)))))
+          (set! b (+ b 1)))
+        (return pos)))))
+
+;; Stateful search-directory candidate generator for rt_cuda_check_dir_for_libcuda.
+(def xa-w8b-ck-dir-b-src ()
+  '(
+    ;; Steps through glibc search-directory candidates for libcuda.so.1 in exact loader order:
+    ;; base dir, --glibc-hwcaps-prepend, x86-64-v{4,3,2}, and glibc < 2.37 legacy token power-set.
+    ;; st (64 B): [0]=phase, [8]=pos, [16]=mask, [24]=bit, [32]=n_tok, [40]=arch(0=x64,1=a64,2=oth),
+    ;;   [48]=last_dir_ok, [56]=tok_bits.
+    ;; Returns: 0=done, 1=probe_file(out_rel), 2=probe_dir(out_rel), 3=probe_file_prepend_strict, -2=prepend_trunc.
+    (def w8b_ck_hwcaps_dir_step ((ctx (slice u8)) (at_plat (slice u8))
+                                 (st (slice u8 mut)) (out_rel (slice u8 mut))) -> i64
+      (let ((cn i64 (len ctx)) (an i64 (len at_plat)) (sn i64 (len st)) (on i64 (len out_rel)))
+        (if (or (< cn 4136) (< an 0) (< sn 64) (< on 64)) (return 0))
+        (let ((phase i64 (load-u64 st 0)) (lim i64 (- on 1)))
+          (if (= phase 0)
+            (let ((e i64 (call-leaf w8b_ck_put_libcuda out_rel 0 lim)))
+              (if (< e 0) (return 0))
+              (put! out_rel e 0) (put-u64! st 0 1) (put-u64! st 8 0)
+              (return 1)))
+          (if (= phase 1)
+            (let ((plen i64 (load-u64 ctx 4120)) (pos i64 (load-u64 st 8)))
+              (if (or (< plen 0) (> plen 4096)) (set! plen 4096))
+              (if (or (< pos 0) (> pos plen)) (return -1))
+              (while (< pos plen)
+                (let ((s0 i64 pos))
+                  (while (and (< pos plen) (!= (at ctx (+ 24 pos)) 58)) (set! pos (+ pos 1)))
+                  (let ((cl i64 (- pos s0)))
+                    (if (and (< pos plen) (= (at ctx (+ 24 pos)) 58)) (set! pos (+ pos 1)))
+                    (if (> cl 0)
+                      (progn
+                        (put-u64! st 8 pos)
+                        (let ((p1 i64 (call-leaf w8b_ck_put_ghwcaps out_rel 0 lim)))
+                          (if (< p1 0) (return -2))
+                          (let ((p2 i64 (call-leaf w8b_ck_copy out_rel p1 ctx (+ 24 s0) cl)))
+                            (if (or (< p2 0) (>= p2 lim)) (return -2))
+                            (put! out_rel p2 47)
+                            (let ((p3 i64 (call-leaf w8b_ck_put_libcuda out_rel (+ p2 1) lim)))
+                              (if (< p3 0) (return -2))
+                              (put! out_rel p3 0)
+                              (return 3)))))))))
+              (set! phase 2) (put-u64! st 0 2) (put-u64! st 8 0)))
+          (if (= phase 2)
+            (let ((arch i64 (load-u64 st 40)) (hw i64 (load-u32 ctx 0)) (pos i64 (load-u64 st 8)))
+              (if (or (< pos 0) (> pos 3)) (return -1))
+              (if (= arch 0)
+                (while (< pos 3)
+                  (let ((bit i64 (if (= pos 0) 4 (if (= pos 1) 2 1)))
+                        (dig i64 (if (= pos 0) 52 (if (= pos 1) 51 50))))
+                    (set! pos (+ pos 1))
+                    (if (!= (bit-and hw bit) 0)
+                      (progn
+                        (put-u64! st 8 pos)
+                        (let ((p1 i64 (call-leaf w8b_ck_put_ghwcaps out_rel 0 lim)))
+                          (if (or (< p1 0) (> p1 (- lim 22))) (return 0))
+                          (put! out_rel p1 120) (put! out_rel (+ p1 1) 56) (put! out_rel (+ p1 2) 54)
+                          (put! out_rel (+ p1 3) 45) (put! out_rel (+ p1 4) 54) (put! out_rel (+ p1 5) 52)
+                          (put! out_rel (+ p1 6) 45) (put! out_rel (+ p1 7) 118) (put! out_rel (+ p1 8) dig)
+                          (put! out_rel (+ p1 9) 47)
+                          (let ((p2 i64 (call-leaf w8b_ck_put_libcuda out_rel (+ p1 10) lim)))
+                            (if (< p2 0) (return 0))
+                            (put! out_rel p2 0)
+                            (return 1))))))))
+              (set! phase 3) (put-u64! st 0 3)))
+          (if (= phase 3)
+            (if (= (at ctx 4) 0)
+              (progn (put-u64! st 0 5) (return 0))
+              (let ((arch i64 (load-u64 st 40)) (nt i64 1) (tb i64 1)
+                    (is_tls i64 (if (and (= an 3) (= (at at_plat 0) 116)
+                                         (= (at at_plat 1) 108) (= (at at_plat 2) 115)) 1 0)))
+                (if (= arch 1)
+                  (progn (set! tb (bit-or 1 (bit-or (shl 5 4) (bit-or (shl 6 8) (shl 7 12))))) (set! nt 4))
+                  (progn
+                    (if (and (> an 0) (= is_tls 0))
+                      (progn (set! tb (bit-or tb (shl 2 (shl nt 2)))) (set! nt (+ nt 1))))
+                    (if (= arch 0)
+                      (progn
+                        (if (!= (at ctx 5) 0) (progn (set! tb (bit-or tb (shl 3 (shl nt 2)))) (set! nt (+ nt 1))))
+                        (if (!= (at ctx 6) 0) (progn (set! tb (bit-or tb (shl 4 (shl nt 2)))) (set! nt (+ nt 1))))))))
+                (put-u64! st 32 nt) (put-u64! st 56 tb)
+                (put-u64! st 16 (- (shl 1 nt) 1)) (put-u64! st 24 0) (put-u64! st 48 1)
+                (set! phase 4) (put-u64! st 0 4))))
+          (if (= phase 4)
+            (let ((mask i64 (load-u64 st 16)) (bit i64 (load-u64 st 24))
+                  (nt i64 (load-u64 st 32)) (tb i64 (load-u64 st 56)))
+              (if (or (< nt 1) (> nt 6) (< mask 0) (>= mask (shl 1 nt)) (< bit 0) (> bit nt)) (return -1))
+              (if (= (load-u64 st 48) 0) (progn (set! mask (- mask 1)) (set! bit 0) (put-u64! st 48 1)))
+              (while (>= mask 1)
+                (while (and (< bit nt) (= (bit-and mask (shl 1 bit)) 0)) (set! bit (+ bit 1)))
+                (if (< bit nt)
+                  (let ((pl i64 (call-leaf w8b_ck_build_lpath out_rel lim mask bit tb at_plat)))
+                    (if (or (< pl 0) (>= pl lim))
+                      (progn (set! mask (- mask 1)) (set! bit 0))
+                      (progn
+                        (put! out_rel pl 0)
+                        (put-u64! st 16 mask) (put-u64! st 24 (+ bit 1))
+                        (return 2))))
+                  (let ((pl i64 (call-leaf w8b_ck_build_lpath out_rel lim mask (- nt 1) tb at_plat)))
+                    (set! mask (- mask 1)) (set! bit 0)
+                    (if (and (>= pl 0) (< pl lim))
+                      (progn
+                        (put! out_rel pl 47)
+                        (let ((pe i64 (call-leaf w8b_ck_put_libcuda out_rel (+ pl 1) lim)))
+                          (if (>= pe 0)
+                            (progn (put! out_rel pe 0) (put-u64! st 16 mask) (put-u64! st 24 0) (return 1)))))))))
+              (put-u64! st 0 5) (return 0)))
+          (return 0))))))
+
+;; CUDA driver init classification, shutdown handle extraction, and kernel PTX cleanup.
+(def xa-w8b-ck-life-src ()
+  '(
+    ;; Classifies rt_cuda_init_ex outcomes and formats sm_arch + smem caps.
+    ;; io (64 B): [0]=op (0=dev/mock, 1=dlopen_fail, 2=cuinit, 3=devcount, 4=attrs),
+    ;;   [8]=require_cuda, [16]=dev_id, [24]=a, [32]=b, [40]=c, [48]=d/out0, [56]=out1.
+    ;; Op 0: a=allow_mock_1, b=mock_lib_nonempty -> returns 0=ok_mock(out1=1)/real(out1=0), or init_status (<0 or 0 if !req).
+    ;; Op 1: a=is_mock, b=is_absent, c=on_path, d=drv_present -> returns RT_CUDA_INIT_*, out1=reason(0=plain,1=path,2=drv,3=unavail).
+    ;; Op 2: a=cuInit_rc -> returns RT_CUDA_INIT_*.
+    ;; Op 3: a=rc, b=dev_count -> returns 1=proceed, or RT_CUDA_INIT_* (<=0), out1=reason(0=getcount,1=range).
+    ;; Op 4: a=cc_ok_major_pack((ok<<16)|(maj<<8)|min), b=smem_std_ok, c=smem_std, d=smem_opt_ok, [56]=smem_opt ->
+    ;;   writes "sm_XY\0" into out_arch (>=16 B), writes max_smem@[48], optin@[56], returns 1.
+    (def w8b_ck_init_classify ((io (slice u8 mut)) (out_arch (slice u8 mut))) -> i64
+      (if (< (len io) 64) (return -1))
+      (let ((op i64 (load-u64 io 0)) (req i64 (load-u64 io 8)) (did i64 (load-u64 io 16))
+            (a i64 (load-u64 io 24)) (b i64 (load-u64 io 32)) (c i64 (load-u64 io 40)) (d i64 (load-u64 io 48)))
+        (if (= op 0)
+          (progn
+            (if (< did 0) (progn (put-u64! io 56 2) (return (if (!= req 0) -1 0))))
+            (put-u64! io 56 (if (and (!= a 0) (!= b 0)) 1 0))
+            (return 1)))
+        (if (= op 1)
+          (progn
+            (if (= req 0) (progn (put-u64! io 56 0) (return 0)))
+            (if (and (= a 0) (!= b 0))
+              (progn
+                (if (!= c 0) (progn (put-u64! io 56 1) (return -1)))
+                (if (!= d 0) (progn (put-u64! io 56 2) (return -1)))
+                (put-u64! io 56 3) (return -2)))
+            (put-u64! io 56 0) (return -1)))
+        (if (= op 2)
+          (if (= req 0) (return 0) (return (if (= a 100) -2 -1))))
+        (if (= op 3)
+          (progn
+            (if (or (!= a 0) (<= b 0))
+              (progn
+                (put-u64! io 56 0)
+                (if (= req 0) (return 0))
+                (return (if (or (and (= a 0) (= b 0)) (= a 100)) -2 -1))))
+            (if (>= did b) (progn (put-u64! io 56 1) (return (if (!= req 0) -1 0))))
+            (return 1)))
+        (if (= op 4)
+          (progn
+            (if (< (len out_arch) 16) (return -1))
+            (put! out_arch 0 115) (put! out_arch 1 109) (put! out_arch 2 95)
+            (let ((ok i64 (shr a 16)) (maj i64 (bit-and (shr a 8) 255)) (mn i64 (bit-and a 255)))
+              (if (and (!= ok 0) (> maj 0) (< maj 100) (>= mn 0) (< mn 10))
+                (let ((p i64 (call-leaf w8b_ck_fmt_u64 out_arch 3 14 maj)))
+                  (if (< p 0) (return -1))
+                  (put! out_arch p (+ 48 mn)) (put! out_arch (+ p 1) 0))
+                (progn (put! out_arch 3 56) (put! out_arch 4 48) (put! out_arch 5 0))))
+            (let ((sm i64 49152) (opt i64 49152) (opt_v i64 (load-u64 io 56)))
+              (if (and (!= b 0) (> c 0)) (progn (set! sm c) (set! opt c)))
+              (if (and (!= d 0) (> opt_v opt)) (set! opt opt_v))
+              (put-u64! io 48 sm) (put-u64! io 56 opt)
+              (return 1))))
+        (return -1)))
+
+    ;; Helper: reads u64 at cu[off], zeroes it, and appends to out_u64[base + cnt*8] if non-zero.
+    (def- w8b_ck_take_u64 ((cu (slice u8 mut)) (off i64) (out_u64 (slice u8 mut)) (base i64) (cnt i64)) -> i64
+      (let ((v i64 (load-u64 cu off)))
+        (put-u64! cu off 0)
+        (if (!= v 0) (progn (put-u64! out_u64 (+ base (shl cnt 3)) v) (return (+ cnt 1))))
+        (return cnt)))
+
+    ;; Helper: zeroes cu[off..off+sz) in-place.
+    (def- w8b_ck_zero_span ((cu (slice u8 mut)) (off i64) (sz i64)) -> i64
+      (let ((i i64 0))
+        (while (< i sz) (put! cu (+ off i) 0) (set! i (+ i 1)))
+        (return 0)))
+
+    ;; Direct ABI-pinned CudaApi (6344 B) shutdown handle extractor & state zeroer (zero C descriptor tables).
+    ;; phase 0: extracts 7 scratch devptrs (out[0..14) as (ptr,is_awq)), 35 built-in CUmodules (out[14..49)),
+    ;;   6 nvfp4 events (out[49..55)), nvfp4_aux_stream (out[55]), counts (ndp,nm,nev) at out[56..59); zeroes fn/state spans.
+    ;; phase 1: extracts 5 session events (out[0..5)), aux_stream (out[5]), count at out[6]; zeroes batch/aux flags.
+    (def w8b_ck_shutdown_extract ((cu (slice u8 mut)) (phase i64) (out_u64 (slice u8 mut))) -> i64
+      (if (or (< (len cu) 6344) (< (len out_u64) 480)) (return -1))
+      (if (= phase 1)
+        (let ((nev i64 0))
+          (set! nev (call-leaf w8b_ck_take_u64 cu 424 out_u64 0 nev))
+          (set! nev (call-leaf w8b_ck_take_u64 cu 432 out_u64 0 nev))
+          (set! nev (call-leaf w8b_ck_take_u64 cu 520 out_u64 0 nev))
+          (set! nev (call-leaf w8b_ck_take_u64 cu 456 out_u64 0 nev))
+          (set! nev (call-leaf w8b_ck_take_u64 cu 464 out_u64 0 nev))
+          (put-u64! out_u64 40 (load-u64 cu 448)) (put-u64! cu 448 0)
+          (put! cu 440 0) (put-u64! cu 472 0) (put! cu 480 0)
+          (put-u64! out_u64 48 nev)
+          (return nev)))
+      (if (!= phase 0) (return -1))
+      (let ((ndp i64 0) (nm i64 0) (nev i64 0) (i i64 0))
+        (while (< i 3)
+          (let ((v i64 (load-u64 cu (+ 2208 (shl i 3)))))
+            (put-u64! cu (+ 2208 (shl i 3)) 0)
+            (if (!= v 0) (progn (put-u64! out_u64 (shl ndp 4) v) (put-u64! out_u64 (+ (shl ndp 4) 8) 0) (set! ndp (+ ndp 1)))))
+          (set! i (+ i 1)))
+        (set! i 0)
+        (while (< i 4)
+          (let ((v i64 (load-u64 cu (+ 3344 (shl i 3)))))
+            (put-u64! cu (+ 3344 (shl i 3)) 0)
+            (if (!= v 0) (progn (put-u64! out_u64 (shl ndp 4) v) (put-u64! out_u64 (+ (shl ndp 4) 8) 1) (set! ndp (+ ndp 1)))))
+          (set! i (+ i 1)))
+        (call-leaf w8b_ck_zero_span cu 3376 36)
+        (set! nm (call-leaf w8b_ck_take_u64 cu 568 out_u64 112 nm))
+        (set! nm (call-leaf w8b_ck_take_u64 cu 696 out_u64 112 nm))
+        (set! nm (call-leaf w8b_ck_take_u64 cu 816 out_u64 112 nm))
+        (set! nm (call-leaf w8b_ck_take_u64 cu 1024 out_u64 112 nm))
+        (set! nm (call-leaf w8b_ck_take_u64 cu 1144 out_u64 112 nm))
+        (set! nm (call-leaf w8b_ck_take_u64 cu 1600 out_u64 112 nm))
+        (set! nm (call-leaf w8b_ck_take_u64 cu 1136 out_u64 112 nm))
+        (set! nm (call-leaf w8b_ck_take_u64 cu 2256 out_u64 112 nm))
+        (set! nm (call-leaf w8b_ck_take_u64 cu 1312 out_u64 112 nm))
+        (set! nm (call-leaf w8b_ck_take_u64 cu 1696 out_u64 112 nm))
+        (set! nm (call-leaf w8b_ck_take_u64 cu 1968 out_u64 112 nm))
+        (set! nm (call-leaf w8b_ck_take_u64 cu 1720 out_u64 112 nm))
+        (set! nm (call-leaf w8b_ck_take_u64 cu 1728 out_u64 112 nm))
+        (set! nm (call-leaf w8b_ck_take_u64 cu 2056 out_u64 112 nm))
+        (set! nm (call-leaf w8b_ck_take_u64 cu 2064 out_u64 112 nm))
+        (set! nm (call-leaf w8b_ck_take_u64 cu 2472 out_u64 112 nm))
+        (set! nm (call-leaf w8b_ck_take_u64 cu 2520 out_u64 112 nm))
+        (set! nm (call-leaf w8b_ck_take_u64 cu 2752 out_u64 112 nm))
+        (set! nm (call-leaf w8b_ck_take_u64 cu 2792 out_u64 112 nm))
+        (set! nm (call-leaf w8b_ck_take_u64 cu 2832 out_u64 112 nm))
+        (set! nm (call-leaf w8b_ck_take_u64 cu 2856 out_u64 112 nm))
+        (set! nm (call-leaf w8b_ck_take_u64 cu 2984 out_u64 112 nm))
+        (set! nm (call-leaf w8b_ck_take_u64 cu 3168 out_u64 112 nm))
+        (set! nm (call-leaf w8b_ck_take_u64 cu 3136 out_u64 112 nm))
+        (set! nm (call-leaf w8b_ck_take_u64 cu 3208 out_u64 112 nm))
+        (set! nm (call-leaf w8b_ck_take_u64 cu 3416 out_u64 112 nm))
+        (set! nm (call-leaf w8b_ck_take_u64 cu 4000 out_u64 112 nm))
+        (set! nm (call-leaf w8b_ck_take_u64 cu 4040 out_u64 112 nm))
+        (set! nm (call-leaf w8b_ck_take_u64 cu 4208 out_u64 112 nm))
+        (set! nm (call-leaf w8b_ck_take_u64 cu 4472 out_u64 112 nm))
+        (set! nm (call-leaf w8b_ck_take_u64 cu 4736 out_u64 112 nm))
+        (set! nm (call-leaf w8b_ck_take_u64 cu 5000 out_u64 112 nm))
+        (set! nm (call-leaf w8b_ck_take_u64 cu 5272 out_u64 112 nm))
+        (set! nm (call-leaf w8b_ck_take_u64 cu 5136 out_u64 112 nm))
+        (set! nm (call-leaf w8b_ck_take_u64 cu 5336 out_u64 112 nm))
+        (set! i 0)
+        (while (< i 6) (set! nev (call-leaf w8b_ck_take_u64 cu (+ 3944 (shl i 3)) out_u64 392 nev)) (set! i (+ i 1)))
+        (put-u64! out_u64 440 (load-u64 cu 3936)) (put-u64! cu 3936 0)
+        (call-leaf w8b_ck_zero_span cu 1152 16) (call-leaf w8b_ck_zero_span cu 1608 17)
+        (call-leaf w8b_ck_zero_span cu 1288 17) (call-leaf w8b_ck_zero_span cu 1520 72)
+        (call-leaf w8b_ck_zero_span cu 1704 8)  (call-leaf w8b_ck_zero_span cu 1976 72)
+        (call-leaf w8b_ck_zero_span cu 1944 16) (call-leaf w8b_ck_zero_span cu 2056 200)
+        (call-leaf w8b_ck_zero_span cu 2840 9)  (call-leaf w8b_ck_zero_span cu 2864 16)
+        (call-leaf w8b_ck_zero_span cu 3160 2)  (call-leaf w8b_ck_zero_span cu 3992 4)
+        (call-leaf w8b_ck_zero_span cu 5280 16)
+        (put-u64! out_u64 448 ndp) (put-u64! out_u64 456 nm) (put-u64! out_u64 464 nev)
+        (return 1)))))
+
+;; Kernel table PTX shutdown module collector.
+(def xa-w8b-ck-life-b-src ()
+  '(
+    ;; Scans st->kernels[1..4096) (552 B stride), collects live PTX cu_mod handles into out_mods,
+    ;; and zeroes cu_mod, cu_fn, and in_use. Returns count collected or -1 on invalid bounds.
+    (def w8b_ck_shutdown_kernels ((kernels (slice u8 mut)) (out_mods (slice u8 mut))) -> i64
+      (let ((kn i64 (len kernels)) (on i64 (len out_mods)))
+        (if (or (< kn 2260992) (< on 0)) (return -1))
+        (let ((cnt i64 0) (i i64 1))
+          (while (< i 4096)
+            (let ((base i64 (* i 552)))
+              (if (and (!= (at kernels base) 0) (!= (at kernels (+ base 8)) 0))
+                (let ((cm i64 (load-u64 kernels (+ base 504))))
+                  (if (!= cm 0)
+                    (progn
+                      (if (> (shl (+ cnt 1) 3) on) (return -1))
+                      (put-u64! out_mods (shl cnt 3) cm)
+                      (put-u64! kernels (+ base 504) 0)
+                      (put-u64! kernels (+ base 512) 0)
+                      (put! kernels base 0)
+                      (set! cnt (+ cnt 1)))))))
+            (set! i (+ i 1)))
+          (return cnt))))))
+
+;; Device allocation log and pool hit/drain state machines.
+(def xa-w8b-ck-pool-a-src ()
+  '(
+    ;; Steps RtCgAllocLog (32 B): returns 0 (skip or appended), -1 (overflow), or >0 (new_cap to realloc).
+    (def w8b_ck_alloc_log_step ((log_hdr (slice u8 mut)) (ptrs (slice u8 mut)) (bytes (slice u8 mut))
+                                (p i64) (nbytes i64)) -> i64
+      (if (< (len log_hdr) 32) (return -1))
+      (if (or (= (field-get W8bAllocLog active log_hdr 0) 0)
+              (!= (field-get W8bAllocLog overflow log_hdr 0) 0))
+        (return 0))
+      (let ((n i64 (sar (shl (field-get W8bAllocLog n log_hdr 0) 32) 32))
+            (cap i64 (sar (shl (field-get W8bAllocLog cap log_hdr 0) 32) 32)))
+        (if (or (< n 0) (< cap 0) (> n cap))
+          (progn (field-put! W8bAllocLog overflow log_hdr 0 1) (return -1)))
+        (if (= n cap)
+          (if (>= cap 16777216)
+            (progn (field-put! W8bAllocLog overflow log_hdr 0 1) (return -1))
+            (return (if (> cap 0) (shl cap 1) 256))))
+        (if (or (< (len ptrs) (shl (+ n 1) 3)) (< (len bytes) (shl (+ n 1) 3)))
+          (progn (field-put! W8bAllocLog overflow log_hdr 0 1) (return -1)))
+        (put-u64! ptrs (shl n 3) p)
+        (put-u64! bytes (shl n 3) nbytes)
+        (field-put! W8bAllocLog n log_hdr 0 (bit-and (+ n 1) 4294967295))
+        (return 0)))
+
+    ;; Pops matched entry hit_i from cu_pool (24 B stride) directly updating W8bPoolMeta (60 B at &st->cu_pool_len).
+    ;; out_ep (16 B): [0]=dev_ptr, [8]=free_epoch. Returns 1 ok, 0 invalid.
+    (def w8b_ck_pool_take_hit ((pool (slice u8 mut)) (pmeta (slice u8 mut)) (hit_i i64) (alloc i64)
+                               (out_ep (slice u8 mut))) -> i64
+      (if (or (< (len pool) 0) (< (len pmeta) 60) (< (len out_ep) 16)) (return 0))
+      (let ((plen i64 (sar (shl (field-get W8bPoolMeta plen pmeta 0) 32) 32)))
+        (if (or (< plen 1) (> plen 20480) (< hit_i 0) (>= hit_i plen) (> (* plen 24) (len pool)))
+          (return 0))
+        (let* ((ho i64 (* hit_i 24)) (lo i64 (* (- plen 1) 24))
+               (dp i64 (field-get W8bPoolEntry dev_ptr pool ho))
+               (ep i64 (field-get W8bPoolEntry free_epoch pool ho))
+               (pb i64 (field-get W8bPoolMeta pbytes pmeta 0)))
+          (put-u64! pool ho (load-u64 pool lo))
+          (put-u64! pool (+ ho 8) (load-u64 pool (+ lo 8)))
+          (put-u64! pool (+ ho 16) (load-u64 pool (+ lo 16)))
+          (field-put! W8bPoolMeta plen pmeta 0 (bit-and (- plen 1) 4294967295))
+          (field-put! W8bPoolMeta pbytes pmeta 0 (if (u>= pb alloc) (- pb alloc) 0))
+          (put-u64! out_ep 0 dp)
+          (put-u64! out_ep 8 ep)
+          (return 1))))
+
+    ;; Allocation-free chunked cu_pool drain/trim operating directly on W8bPoolMeta (60 B at &st->cu_pool_len).
+    ;; step_io (24 B): [0]=mode(0=drain,1=trim_first,2=trim_cont), [8]=evict_or_oom_stats(0=none,1=first->2), [16]=freed_out.
+    ;; Returns number of non-zero dev_ptrs written to out_ptrs (0 when complete), or -1 on invalid bounds.
+    (def w8b_ck_pool_drain_commit ((pool (slice u8 mut)) (pmeta (slice u8 mut)) (out_ptrs (slice u8 mut))
+                                   (step_io (slice u8 mut))) -> i64
+      (let ((pn i64 (len pool)) (on i64 (len out_ptrs)))
+        (if (or (< pn 0) (< (len pmeta) 60) (< on 8) (< (len step_io) 24)) (return -1))
+        (let ((mode i64 (load-u64 step_io 0)) (cap i64 (shr on 3))
+              (plen i64 (sar (shl (field-get W8bPoolMeta plen pmeta 0) 32) 32))
+              (pb i64 (field-get W8bPoolMeta pbytes pmeta 0)))
+          (if (or (< plen 0) (> plen 20480) (> (* plen 24) pn)) (return -1))
+          (if (= mode 0)
+            (let ((cnt i64 0) (cs i64 (load-u64 step_io 8)))
+              (if (= cs 1)
+                (progn
+                  (field-put! W8bPoolMeta oom_flushes pmeta 0 (+ (field-get W8bPoolMeta oom_flushes pmeta 0) 1))
+                  (field-put! W8bPoolMeta trimmed pmeta 0 (+ (field-get W8bPoolMeta trimmed pmeta 0) pb))
+                  (field-put! W8bPoolMeta evictions pmeta 0 (+ (field-get W8bPoolMeta evictions pmeta 0) plen))
+                  (put-u64! step_io 16 pb)
+                  (put-u64! step_io 8 2)))
+              (while (and (> plen 0) (< cnt cap))
+                (set! plen (- plen 1))
+                (let* ((eo i64 (* plen 24))
+                       (ab i64 (field-get W8bPoolEntry alloc_bytes pool eo))
+                       (dp i64 (field-get W8bPoolEntry dev_ptr pool eo)))
+                  (set! pb (if (u>= pb ab) (- pb ab) 0))
+                  (if (!= dp 0) (progn (put-u64! out_ptrs (shl cnt 3) dp) (set! cnt (+ cnt 1))))))
+              (if (= plen 0) (set! pb 0))
+              (field-put! W8bPoolMeta plen pmeta 0 (bit-and plen 4294967295))
+              (field-put! W8bPoolMeta pbytes pmeta 0 pb)
+              (return cnt)))
+          (if (or (= mode 1) (= mode 2))
+            (let ((ev i64 (load-u64 step_io 8)) (cnt i64 0) (freed i64 (load-u64 step_io 16)))
+              (if (= mode 1)
+                (progn (field-put! W8bPoolMeta trims pmeta 0 (+ (field-get W8bPoolMeta trims pmeta 0) 1))
+                       (put-u64! step_io 0 2)))
+              (if (< ev 0) (set! ev 0))
+              (if (> ev plen) (set! ev plen))
+              (while (and (> ev 0) (< cnt cap))
+                (set! plen (- plen 1)) (set! ev (- ev 1))
+                (let* ((eo i64 (* plen 24))
+                       (ab i64 (field-get W8bPoolEntry alloc_bytes pool eo))
+                       (dp i64 (field-get W8bPoolEntry dev_ptr pool eo)))
+                  (set! pb (if (u>= pb ab) (- pb ab) 0))
+                  (if (!= dp 0) (progn (put-u64! out_ptrs (shl cnt 3) dp) (set! cnt (+ cnt 1))))
+                  (set! freed (+ freed ab))
+                  (field-put! W8bPoolMeta trimmed pmeta 0 (+ (field-get W8bPoolMeta trimmed pmeta 0) ab))
+                  (field-put! W8bPoolMeta evictions pmeta 0 (+ (field-get W8bPoolMeta evictions pmeta 0) 1))))
+              (if (= plen 0) (set! pb 0))
+              (field-put! W8bPoolMeta plen pmeta 0 (bit-and plen 4294967295))
+              (field-put! W8bPoolMeta pbytes pmeta 0 pb)
+              (put-u64! step_io 8 ev) (put-u64! step_io 16 freed)
+              (return cnt)))
+          (return -1))))))
+
+;; Device pool free, cap enforcement, and telemetry stats controller.
+(def xa-w8b-ck-pool-b-src ()
+  '(
+    ;; Direct W8bPoolMeta (60 B at &st->cu_pool_len) free / set_cap / stats / enforce_cap controller.
+    ;; op_pk: low 8 bits = op (0=free, 1=set_cap_mb, 2=stats, 3=enforce_cap);
+    ;;   for op==0: bit 8 = reclaimable, bits 16..31 = pool_lim; a0=ptr, a1=alloc, a2=full 64-bit comp_epoch.
+    ;; out_target (8 B, optional for op 2): receives trim target bytes when returning 3 (op 0) or 1 (op 1/3).
+    (def w8b_ck_pool_free_ctrl ((op_pk i64) (pool_or_stats (slice u8 mut)) (pmeta (slice u8 mut))
+                                (a0 i64) (a1 i64) (a2 i64) (out_target (slice u8 mut))) -> i64
+      (if (or (< (len pool_or_stats) 0) (< (len pmeta) 60)) (return 0))
+      (let ((op i64 (bit-and op_pk 255))
+            (plen i64 (sar (shl (field-get W8bPoolMeta plen pmeta 0) 32) 32))
+            (pb i64 (field-get W8bPoolMeta pbytes pmeta 0))
+            (cap i64 (field-get W8bPoolMeta cap_bytes pmeta 0)))
+        (if (= op 1)
+          (let ((mb i64 a0))
+            (if (u> mb 16777216) (set! mb 16777216))
+            (let ((ncap i64 (shl mb 20)))
+              (field-put! W8bPoolMeta cap_bytes pmeta 0 ncap)
+              (field-put! W8bPoolMeta backoff pmeta 0 0)
+              (if (>= (len out_target) 8) (put-u64! out_target 0 ncap))
+              (return (if (and (!= ncap 0) (u> pb ncap)) 1 0)))))
+        (if (= op 2)
+          (progn
+            (if (< (len pool_or_stats) 56) (return 0))
+            (field-put! W8bPoolStats pool_bytes pool_or_stats 0 pb)
+            (field-put! W8bPoolStats cap_bytes pool_or_stats 0 cap)
+            (field-put! W8bPoolStats entries pool_or_stats 0 plen)
+            (field-put! W8bPoolStats trims pool_or_stats 0 (field-get W8bPoolMeta trims pmeta 0))
+            (field-put! W8bPoolStats trimmed_bytes pool_or_stats 0 (field-get W8bPoolMeta trimmed pmeta 0))
+            (field-put! W8bPoolStats evictions pool_or_stats 0 (field-get W8bPoolMeta evictions pmeta 0))
+            (field-put! W8bPoolStats oom_flushes pool_or_stats 0 (field-get W8bPoolMeta oom_flushes pmeta 0))
+            (return 1)))
+        (if (= op 3)
+          (let ((bo i64 (sar (shl (field-get W8bPoolMeta backoff pmeta 0) 32) 32)))
+            (if (or (= cap 0) (u<= pb cap)) (return 0))
+            (if (> bo 0) (progn (field-put! W8bPoolMeta backoff pmeta 0 (bit-and (- bo 1) 4294967295)) (return 0)))
+            (if (>= (len out_target) 8) (put-u64! out_target 0 (- cap (shr cap 2))))
+            (return 1)))
+        (if (!= op 0) (return 0))
+        (let ((ptr i64 a0) (alloc i64 a1) (ep i64 a2)
+              (recl i64 (bit-and (shr op_pk 8) 1)) (plim i64 (bit-and (shr op_pk 16) 65535)))
+          (if (= ptr 0) (return 0))
+          (if (and (!= cap 0) (u> alloc cap) (!= recl 0)) (return 1))
+          (if (or (< plen 0) (> plen 20480) (< plim 0) (> plim 20480)) (return 4))
+          (if (< plen plim)
+            (progn
+              (if (or (> (* (+ plen 1) 24) (len pool_or_stats)) (u< (+ pb alloc) pb)) (return 4))
+              (let ((eo i64 (* plen 24)))
+                (field-put! W8bPoolEntry alloc_bytes pool_or_stats eo alloc)
+                (field-put! W8bPoolEntry dev_ptr pool_or_stats eo ptr)
+                (field-put! W8bPoolEntry free_epoch pool_or_stats eo (if (!= ep 0) ep 1)))
+              (set! plen (+ plen 1)) (set! pb (+ pb alloc))
+              (field-put! W8bPoolMeta plen pmeta 0 (bit-and plen 4294967295))
+              (field-put! W8bPoolMeta pbytes pmeta 0 pb)
+              (if (and (!= cap 0) (u> pb cap))
+                (let ((bo i64 (sar (shl (field-get W8bPoolMeta backoff pmeta 0) 32) 32)))
+                  (if (> bo 0)
+                    (progn (field-put! W8bPoolMeta backoff pmeta 0 (bit-and (- bo 1) 4294967295)) (return 2))
+                    (progn (if (>= (len out_target) 8) (put-u64! out_target 0 (- cap (shr cap 2)))) (return 3)))))
+              (return 2)))
+          (return 4))))))
+
+;; C11 cache-key header serializer and kernel cache path formatter.
+(def xa-w8b-ck-cache-src ()
+  '(
+    ;; Writes exact c11-v14 flag prefix (94 B or 100 B with -mfma) + [nw,'i','s','a'] + LE u32 ISA words + '|'.
+    ;; Returns total byte length written into out_buf, or -1 on invalid bounds.
+    (def w8b_ck_c11_key_hdr ((isa_words (slice u8)) (nwords i64) (use_fma i64) (out_buf (slice u8 mut))) -> i64
+      (let ((in_n i64 (len isa_words)) (on i64 (len out_buf)))
+        (if (or (< in_n 0) (< on 256)) (return -1))
+        (let ((nw i64 nwords))
+          (if (< nw 0) (set! nw 0))
+          (if (> nw 32) (set! nw 32))
+          (if (> (shl nw 2) in_n) (return -1))
+          ;; "c11-v14|-O3 -march=native -ffp-contract=off -fno-fast-math -fno-math-errno -fno-trapping-math" (93 B)
+          (put-u64! out_buf 0 8949832743126118755)   ;; "c11-v14|"
+          (put-u64! out_buf 8 8241988833645907757)   ;; "-O3 -mar"
+          (put-u64! out_buf 16 8532478930840283235)  ;; "ch=nativ"
+          (put-u64! out_buf 24 7146491768810053733)  ;; "e -ffp-c"
+          (put-u64! out_buf 32 4428273603795250799)  ;; "ontract="
+          (put-u64! out_buf 40 8029467529651316335)  ;; "off -fno"
+          (put-u64! out_buf 48 7020317372315690541)  ;; "-fast-ma"
+          (put-u64! out_buf 56 3273956839244458100)  ;; "th -fno-"
+          (put-u64! out_buf 64 8246765113369190765)  ;; "math-err"
+          (put-u64! out_buf 72 3273956839244459886)  ;; "no -fno-"
+          (put-u64! out_buf 80 7453010364987437684)  ;; "trapping"
+          (put! out_buf 88 45) (put! out_buf 89 109) (put! out_buf 90 97) (put! out_buf 91 116) (put! out_buf 92 104)
+          (let ((pos i64 93))
+            (if (!= use_fma 0)
+              (progn
+                (put! out_buf 93 32) (put! out_buf 94 45) (put! out_buf 95 109)
+                (put! out_buf 96 102) (put! out_buf 97 109) (put! out_buf 98 97)
+                (set! pos 99)))
+            (put! out_buf pos 124)
+            (set! pos (+ pos 1))
+            (put! out_buf pos (bit-and nw 255))
+            (put! out_buf (+ pos 1) 105)
+            (put! out_buf (+ pos 2) 115)
+            (put! out_buf (+ pos 3) 97)
+            (set! pos (+ pos 4))
+            (let ((i i64 0))
+              (while (< i nw)
+                (put-u32! out_buf pos (load-u32 isa_words (shl i 2)))
+                (set! pos (+ pos 4))
+                (set! i (+ i 1))))
+            (put! out_buf pos 124)
+            (return (+ pos 1))))))
+
+    ;; Formats 3 contiguous cache paths into out_buf (stride io[0]):
+    ;; Mode 0: "<dir>/k_<hex>.so", "<dir>/k_<hex>.sha", "<dir>/.compile.lock".
+    ;; Mode 1: "<dir>/.tmp_<pid>_<seq>.c", "...so", "...sha".
+    ;; io (32 B): [0]=stride, [8]=mode, [16]=pid, [24]=seq. Returns 1 ok, 0 overflow/bad bounds.
+    (def w8b_ck_kcache_paths ((cdir (slice u8)) (hex (slice u8)) (out_buf (slice u8 mut)) (io (slice u8))) -> i64
+      (let ((dn i64 (len cdir)) (hn i64 (len hex)) (on i64 (len out_buf)))
+        (if (or (< dn 0) (< hn 0) (< on 0) (< (len io) 32)) (return 0))
+        (let ((st i64 (load-u64 io 0)) (mode i64 (load-u64 io 8)))
+          (if (or (< st 32) (> st 65536) (> (* st 3) on)) (return 0))
+          (if (= mode 0)
+            (let ((lim0 i64 (- st 1)))
+              (if (or (> dn (- lim0 15)) (> hn (- (- lim0 10) dn))) (return 0))
+              ;; Slot 0: <dir>/k_<hex>.so
+              (let ((p i64 (call-leaf w8b_ck_copy out_buf 0 cdir 0 dn)))
+                (if (< p 0) (return 0))
+                (put! out_buf p 47) (put! out_buf (+ p 1) 107) (put! out_buf (+ p 2) 95)
+                (set! p (call-leaf w8b_ck_copy out_buf (+ p 3) hex 0 hn))
+                (if (< p 0) (return 0))
+                (put! out_buf p 46) (put! out_buf (+ p 1) 115) (put! out_buf (+ p 2) 111) (put! out_buf (+ p 3) 0)
+                ;; Slot 1: <dir>/k_<hex>.sha
+                (let ((p1 i64 (call-leaf w8b_ck_dup out_buf st 0 (+ p 3))))
+                  (if (< p1 0) (return 0))
+                  (put! out_buf (- p1 1) 104) (put! out_buf p1 97) (put! out_buf (+ p1 1) 0))
+                ;; Slot 2: <dir>/.compile.lock
+                (let ((b2 i64 (* st 2)) (p2 i64 (call-leaf w8b_ck_copy out_buf (* st 2) cdir 0 dn)))
+                  (if (or (< p2 0) (> p2 (- (+ b2 lim0) 14))) (return 0))
+                  (put! out_buf p2 47) (put! out_buf (+ p2 1) 46) (put! out_buf (+ p2 2) 99)
+                  (put! out_buf (+ p2 3) 111) (put! out_buf (+ p2 4) 109) (put! out_buf (+ p2 5) 112)
+                  (put! out_buf (+ p2 6) 105) (put! out_buf (+ p2 7) 108) (put! out_buf (+ p2 8) 101)
+                  (put! out_buf (+ p2 9) 46) (put! out_buf (+ p2 10) 108) (put! out_buf (+ p2 11) 111)
+                  (put! out_buf (+ p2 12) 99) (put! out_buf (+ p2 13) 107) (put! out_buf (+ p2 14) 0)
+                  (return 1))))
+            (if (= mode 1)
+              (let ((lim0 i64 (- st 5)) (p i64 (call-leaf w8b_ck_copy out_buf 0 cdir 0 dn)))
+                (if (or (< p 0) (> p (- lim0 6))) (return 0))
+                (put! out_buf p 47) (put! out_buf (+ p 1) 46) (put! out_buf (+ p 2) 116)
+                (put! out_buf (+ p 3) 109) (put! out_buf (+ p 4) 112) (put! out_buf (+ p 5) 95)
+                (set! p (call-leaf w8b_ck_fmt_i64 out_buf (+ p 6) lim0 (load-u64 io 16)))
+                (if (or (< p 0) (>= p lim0)) (return 0))
+                (put! out_buf p 95)
+                (set! p (call-leaf w8b_ck_fmt_i64 out_buf (+ p 1) lim0 (load-u64 io 24)))
+                (if (or (< p 0) (> p (- (- st 1) 4))) (return 0))
+                ;; Slot 0: .c
+                (put! out_buf p 46) (put! out_buf (+ p 1) 99) (put! out_buf (+ p 2) 0)
+                ;; Slot 1: .so
+                (let ((p1 i64 (call-leaf w8b_ck_dup out_buf st 0 (+ p 1))))
+                  (if (< p1 0) (return 0))
+                  (put! out_buf p1 115) (put! out_buf (+ p1 1) 111) (put! out_buf (+ p1 2) 0))
+                ;; Slot 2: .sha
+                (let ((p2 i64 (call-leaf w8b_ck_dup out_buf (* st 2) 0 (+ p 1))))
+                  (if (< p2 0) (return 0))
+                  (put! out_buf p2 115) (put! out_buf (+ p2 1) 104) (put! out_buf (+ p2 2) 97)
+                  (put! out_buf (+ p2 3) 0))
+                (return 1))
+              (return 0))))))))
+
+;; Kernel hash-table descriptor packing and O(1) slot validation/allocation.
+(def xa-w8b-ck-kslot-a-src ()
+  '(
+    ;; Op 0: populates CkHtDesc (160 B) from ABI-pinned RtKernel constants + io[0]=slot, io[1]=ht_used.
+    ;; Op 1: populates CkHtLookup (672 B, including CkHtDesc header) for rt_kernel_identity_hash (clamp=1)
+    ;;   or rt_kernel_ht_find (clamp=0, rejects len(name)>=128).
+    ;;   io (72 B for op 1, 16 B for op 0): [0]=slot, [8]=ht_used, [16]=is_ptx, [24]=bx, [32]=by,
+    ;;   [40]=bz, [48]=smem_bytes, [56]=naliases, [64]=clamp_name.
+    ;; Returns 1 ok, 0 invalid/too-long.
+    (def w8b_ck_ht_pack ((op i64) (out_buf (slice u8 mut)) (name (slice u8)) (code_sha (slice u8))
+                         (aliases (slice u8)) (io (slice u8))) -> i64
+      (if (or (< (len out_buf) 160) (< (len io) 16)) (return 0))
+      (if (and (!= op 0) (!= op 1)) (return 0))
+      (if (= op 1)
+        (if (or (< (len out_buf) 672) (< (len io) 72) (< (len name) 0) (< (len code_sha) 0) (< (len aliases) 0))
+          (return 0)))
+      (let ((z_lim i64 (if (= op 1) 672 160)) (z i64 0))
+        (while (< z z_lim) (put-u64! out_buf z 0) (set! z (+ z 8))))
+      (put-u64! out_buf 0 552)  (put-u64! out_buf 8 0)    (put-u64! out_buf 16 8)
+      (put-u64! out_buf 24 9)   (put-u64! out_buf 32 137) (put-u64! out_buf 40 204)
+      (put-u64! out_buf 48 208) (put-u64! out_buf 56 212) (put-u64! out_buf 64 216)
+      (put-u64! out_buf 72 220) (put-u64! out_buf 80 224) (put-u64! out_buf 88 544)
+      (put-u64! out_buf 96 4096) (put-u64! out_buf 104 8192) (put-u64! out_buf 112 8191)
+      (put-u64! out_buf 120 (load-u64 io 0))
+      (put-u64! out_buf 128 (load-u64 io 8))
+      (if (= op 0) (return 1))
+      (let ((nl i64 (len name)) (na i64 (load-u64 io 56)) (cl i64 (load-u64 io 64)))
+        (if (or (< na 0) (> na 32)) (return 0))
+        (if (>= nl 128) (if (!= cl 0) (set! nl 127) (return 0)))
+        (put-u64! out_buf 160 (if (!= (load-u64 io 16) 0) 1 0))
+        (put-u64! out_buf 168 (load-u64 io 24))
+        (put-u64! out_buf 176 (load-u64 io 32))
+        (put-u64! out_buf 184 (load-u64 io 40))
+        (put-u64! out_buf 192 (load-u64 io 48))
+        (put-u64! out_buf 200 na)
+        (put-u64! out_buf 208 nl)
+        (if (> nl 0) (if (< (call-leaf w8b_ck_copy out_buf 224 name 0 nl) 0) (return 0)))
+        (put! out_buf (+ 224 nl) 0)
+        (if (>= (len code_sha) 64)
+          (if (< (call-leaf w8b_ck_copy out_buf 352 code_sha 0 64) 0) (return 0)))
+        (if (and (> na 0) (>= (len aliases) (shl na 3)))
+          (if (< (call-leaf w8b_ck_copy out_buf 416 aliases 0 (shl na 3)) 0) (return 0)))
+        (return 1)))
+
+    ;; Op 0: validates rt_kernel_load args (io >= 64 B). Returns 0=ok, -1=ERR_INVALID, -2=ERR_UNSUPPORTED, -3=ERR_CAPTURE.
+    ;; Op 1: O(1) free-slot pick directly from kmeta (12 B at &st->kernel_free_top: free_top@0, bump@4, count@8).
+    ;;   Returns (from_stack << 16) | slot (> 0), -1=ERR_LIMIT, or -2=needs_rebuild.
+    (def w8b_ck_kload_validate_pick ((op i64) (name (slice u8)) (kernels (slice u8)) (fstack (slice u8))
+                                     (io_or_kmeta (slice u8))) -> i64
+      (if (= op 0)
+        (if (< (len io_or_kmeta) 56) (return -1)
+          (let ((nl i64 (len name)) (is_ptx i64 (load-u64 io_or_kmeta 0))
+                (bx i64 (load-u64 io_or_kmeta 8)) (by i64 (load-u64 io_or_kmeta 16)) (bz i64 (load-u64 io_or_kmeta 24))
+                (na i64 (load-u64 io_or_kmeta 32)) (dsm i64 (load-u64 io_or_kmeta 40)) (cap i64 (load-u64 io_or_kmeta 48)))
+            (if (or (<= nl 0) (>= nl 128) (<= bx 0) (> bx 4294967295) (<= by 0) (> by 4294967295)
+                    (<= bz 0) (> bz 4294967295) (< na 0) (> na 32) (< dsm 0) (> dsm 4294967295))
+              (return -1))
+            (if (and (= is_ptx 0) (> dsm 0)) (return -2))
+            (if (and (!= is_ptx 0) (!= cap 0)) (return -3))
+            (return 0))))
+      (if (= op 1)
+        (if (or (< (len kernels) 2260992) (< (len fstack) 8192) (< (len io_or_kmeta) 12)) (return -2)
+          (let ((ft i64 (sar (shl (load-u32 io_or_kmeta 0) 32) 32))
+                (kb i64 (sar (shl (load-u32 io_or_kmeta 4) 32) 32))
+                (kc i64 (sar (shl (load-u32 io_or_kmeta 8) 32) 32)))
+            (if (or (< kc 0) (< ft 0) (> ft 4096) (< kb 0)) (return -2))
+            (if (>= kc 4095) (return -1))
+            (let* ((fs i64 (if (> ft 0) 1 0))
+                   (slot i64 (if (!= fs 0) (load-u16 fstack (shl (- ft 1) 1)) (+ kb 1))))
+              (if (or (<= slot 0) (>= slot 4096) (!= (at kernels (* slot 552)) 0)) (return -2))
+              (return (bit-or (shl fs 16) slot))))))
+      (return -1))))
+
+;; Kernel slot commit, free, and CPU bulk cleanup.
+(def xa-w8b-ck-kslot-b-src ()
+  '(
+    ;; Commits RtKernel (552 B) fields and updates kmeta (12 B at &st->kernel_free_top) directly.
+    ;; io (72 B): [0]=op(0=final_commit,1=ptx_smem_setup), [8]=slot, [16]=is_ptx/st_ok, [24]=bx/st_smem,
+    ;;   [32]=by, [40]=bz, [48]=smem_bytes, [56]=naliases, [64]=from_stack.
+    (def w8b_ck_kslot_commit ((k_slot (slice u8 mut)) (kmeta (slice u8 mut)) (name (slice u8))
+                              (code_sha (slice u8)) (aliases (slice u8)) (io (slice u8))) -> i64
+      (if (or (< (len k_slot) 552) (< (len io) 72)) (return -1))
+      (let ((op i64 (load-u64 io 0)))
+        (if (= op 1)
+          (let ((st_ok i64 (load-u64 io 16)) (st_sm i64 (load-u64 io 24)))
+            (put-u32! k_slot 536 4294967295)
+            (put-u32! k_slot 520 (if (and (!= st_ok 0) (>= st_sm 0)) (bit-and st_sm 4294967295) 0))
+            (put! k_slot 524 (if (and (!= st_ok 0) (>= st_sm 0)) 1 0))
+            (put-u32! k_slot 528 0) (put! k_slot 8 1)
+            (return (if (and (!= st_ok 0) (>= st_sm 48640)) 1 0))))
+        (if (or (!= op 0) (< (len kmeta) 12)) (return -1))
+        (let ((nl i64 (len name)) (sl i64 (len code_sha)) (al i64 (len aliases))
+              (slot i64 (load-u64 io 8)) (na i64 (load-u64 io 56)))
+          (if (or (<= slot 0) (>= slot 4096) (<= nl 0) (>= nl 128) (< sl 65) (< al 0) (< na 0) (> na 32) (> (shl na 3) al)) (return -1))
+          (put! k_slot 0 1) (put-u32! k_slot 4 (bit-and slot 4294967295))
+          (put! k_slot 8 (if (!= (load-u64 io 16) 0) 1 0))
+          (if (< (call-leaf w8b_ck_copy k_slot 9 name 0 nl) 0) (return -1))
+          (put! k_slot (+ 9 nl) 0)
+          (if (< (call-leaf w8b_ck_copy k_slot 137 code_sha 0 64) 0) (return -1))
+          (put! k_slot 201 0)
+          (put-u32! k_slot 204 (bit-and (load-u64 io 24) 4294967295))
+          (put-u32! k_slot 208 (bit-and (load-u64 io 32) 4294967295))
+          (put-u32! k_slot 212 (bit-and (load-u64 io 40) 4294967295))
+          (put-u32! k_slot 216 (bit-and (load-u64 io 48) 4294967295))
+          (put-u32! k_slot 220 (bit-and na 4294967295))
+          (if (> na 0) (if (< (call-leaf w8b_ck_copy k_slot 224 aliases 0 (shl na 3)) 0) (return -1)))
+          (let ((ft i64 (sar (shl (load-u32 kmeta 0) 32) 32))
+                (kb i64 (sar (shl (load-u32 kmeta 4) 32) 32))
+                (kc i64 (sar (shl (load-u32 kmeta 8) 32) 32)))
+            (if (!= (load-u64 io 64) 0)
+              (if (> ft 0) (set! ft (- ft 1)))
+              (set! kb slot))
+            (if (< kc 4095) (set! kc (+ kc 1)))
+            (put-u32! kmeta 0 (bit-and ft 4294967295))
+            (put-u32! kmeta 4 (bit-and kb 4294967295))
+            (put-u32! kmeta 8 (bit-and kc 4294967295)))
+          (return 1))))
+
+    ;; Op 0 (rt_kernel_free_slot): validates slot, extracts (is_ptx, handle), zeroes RtKernel, updates count & fstack.
+    ;; Op 1 (rt_kernels_cleanup): collects (slot, dl_handle) pairs for CPU kernels, clears them, fast-clears ht if 0 live.
+    ;; io (48 B): [0]=op, [8]=slot/out_removed, [16]=kcount/out_any_live, [24]=ftop/ht_used, [32]=out_is_ptx, [40]=out_handle.
+    (def w8b_ck_kslot_free_cleanup ((kernels (slice u8 mut)) (fstack (slice u8 mut)) (ht (slice u8 mut))
+                                    (io (slice u8 mut)) (out_handles (slice u8 mut))) -> i64
+      (let ((kn i64 (len kernels)) (in_n i64 (len io)))
+        (if (or (< kn 2260992) (< in_n 48)) (return -1))
+        (let ((op i64 (load-u64 io 0)))
+          (if (= op 0)
+            (let ((slot i64 (load-u64 io 8)) (kc i64 (load-u64 io 16)) (ft i64 (load-u64 io 24)))
+              (if (or (<= slot 0) (>= slot 4096) (< (len fstack) 8192)) (return 0))
+              (let ((base i64 (* slot 552)))
+                (if (= (at kernels base) 0) (return 0))
+                (let* ((ip i64 (at kernels (+ base 8)))
+                       (h i64 (load-u64 kernels (+ base (if (!= ip 0) 504 480)))))
+                  (put-u64! io 32 ip) (put-u64! io 40 h)
+                  (let ((z i64 0))
+                    (while (< z 552) (put-u64! kernels (+ base z) 0) (set! z (+ z 8))))
+                  (if (> kc 0) (set! kc (- kc 1)))
+                  (if (and (>= ft 0) (< ft 4096))
+                    (progn (put-u16! fstack (shl ft 1) (bit-and slot 65535)) (set! ft (+ ft 1))))
+                  (put-u64! io 16 kc) (put-u64! io 24 ft)
+                  (return 1)))))
+          (if (= op 1)
+            (let ((on i64 (len out_handles)) (cnt i64 0) (any_live i64 0) (i i64 1))
+              (if (< on 0) (return -1))
+              (while (< i 4096)
+                (let ((base i64 (* i 552)))
+                  (if (!= (at kernels base) 0)
+                    (let ((ip i64 (at kernels (+ base 8))) (dlh i64 (load-u64 kernels (+ base 480))))
+                      (if (and (= ip 0) (!= dlh 0))
+                        (progn
+                          (if (> (shl (+ cnt 1) 4) on) (return -1))
+                          (put-u64! out_handles (shl cnt 4) i)
+                          (put-u64! out_handles (+ (shl cnt 4) 8) dlh)
+                          (put-u64! kernels (+ base 480) 0)
+                          (put-u64! kernels (+ base 488) 0)
+                          (put-u64! kernels (+ base 496) 0)
+                          (put! kernels base 0)
+                          (set! cnt (+ cnt 1)))
+                        (set! any_live 1)))))
+                (set! i (+ i 1)))
+              (put-u64! io 8 (if (> cnt 0) 1 0))
+              (put-u64! io 16 any_live)
+              (if (and (> cnt 0) (= any_live 0))
+                (if (>= (len ht) 16384)
+                  (let ((z i64 0))
+                    (while (< z 16384) (put-u64! ht z 0) (set! z (+ z 8)))
+                    (put-u64! io 24 0))))
+              (return cnt)))
+          (return -1))))))
+
+;; Launch arg/PTX param packing and 3D grid coordinate decoding.
+(def xa-w8b-ck-launch-a-src ()
+  '(
+    ;; Op 0: packs CkLaunchArg[0..nargs) (40 B) and CkLaunchPlan (248 B) from AlienArg[], W8bLaunchSlotSnap[], RtKernel, and io.
+    ;;   io (120 B): [0]=op, [8]=kvalid, [16]=cuda_ready, [24]=is_cap, [32]=checked, [40]=plan_launch,
+    ;;     [48]=cpu_budget, [56]=gx, [64]=gy, [72]=gz, [80]=bx, [88]=by, [96]=bz, [104]=nargs(full i64), [112]=dsm|(has_sp<<32).
+    ;;   Returns larg_bytes (>=0) or -1 on invalid bounds.
+    ;; Op 1: packs PTX cuLaunchKernel dev_ptrs[], lens[], and params[] addresses directly.
+    ;;   lp_out = dev_ptrs_out (u64[64]), largs_out = lens_out (i64[64]), k_slot = params_out (u64[129]).
+    ;;   io (>=40 B): [8]=nargs, [16]=base_dev_ptrs, [24]=base_lens, [32]=base_args_val (addr of &args[0].val).
+    ;;   Returns p_idx (>=0) or -1 on invalid bounds.
+    (def w8b_ck_launch_prep ((args (slice u8)) (slot_snaps (slice u8)) (k_slot (slice u8 mut))
+                             (lp_out (slice u8 mut)) (largs_out (slice u8 mut)) (io (slice u8))) -> i64
+      (if (< (len io) 120) (return -1))
+      (let ((op i64 (load-u64 io 0)))
+        (if (= op 0)
+          (let* ((nargs i64 (load-u64 io 104))
+                 (pk i64 (load-u64 io 112))
+                 (dsm i64 (bit-and pk 4294967295))
+                 (has_sp i64 (bit-and (shr pk 32) 1))
+                 (kv i64 (load-u64 io 8)))
+            (if (or (< (len lp_out) 248) (< (len largs_out) 0) (< (len slot_snaps) 0)) (return -1))
+            (let ((larg_b i64 0) (has_sn i64 (if (and (> nargs 0) (>= (len slot_snaps) (shl nargs 5))) 1 0)))
+              (if (and (> nargs 0) (<= nargs 64) (>= (len args) (shl nargs 5)) (>= (len largs_out) (* nargs 40))
+                       (or (!= has_sn 0) (= (len slot_snaps) 0)))
+                (let ((i i64 0))
+                  (set! larg_b (* nargs 40))
+                  (while (< i nargs)
+                    (let ((ao i64 (shl i 5)) (lo i64 (* i 40)))
+                      (field-put! W8bCkLaunchArg kind largs_out lo (field-get W8bAlienArg kind args ao))
+                      (if (!= has_sn 0)
+                        (progn
+                          (field-put! W8bCkLaunchArg flags largs_out lo (field-get W8bLaunchSlotSnap flags slot_snaps ao))
+                          (field-put! W8bCkLaunchArg slot_nbytes largs_out lo (field-get W8bLaunchSlotSnap nbytes slot_snaps ao))
+                          (field-put! W8bCkLaunchArg slot_addr largs_out lo (field-get W8bLaunchSlotSnap addr slot_snaps ao))
+                          (field-put! W8bCkLaunchArg slot_id_ptr largs_out lo (field-get W8bLaunchSlotSnap slot_ptr slot_snaps ao)))
+                        (progn
+                          (put-u64! largs_out (+ lo 8) 0) (put-u64! largs_out (+ lo 16) 0)
+                          (put-u64! largs_out (+ lo 24) 0) (put-u64! largs_out (+ lo 32) 0))))
+                    (set! i (+ i 1)))))
+              (put-u64! lp_out 0 (if (!= kv 0) 1 0))
+              (put-u64! lp_out 16 (load-u64 io 16))
+              (put-u64! lp_out 24 (load-u64 io 24))
+              (put-u64! lp_out 32 (load-u64 io 32))
+              (put-u64! lp_out 40 (load-u64 io 40))
+              (put-u64! lp_out 48 (load-u64 io 48))
+              (put-u64! lp_out 80 (load-u64 io 56))
+              (put-u64! lp_out 88 (load-u64 io 64))
+              (put-u64! lp_out 96 (load-u64 io 72))
+              (put-u64! lp_out 104 (load-u64 io 80))
+              (put-u64! lp_out 112 (load-u64 io 88))
+              (put-u64! lp_out 120 (load-u64 io 96))
+              (put-u64! lp_out 128 dsm)
+              (put-u64! lp_out 136 nargs)
+              (put-u64! lp_out 168 has_sp)
+              (if (and (!= kv 0) (>= (len k_slot) 552))
+                (progn
+                  (put-u64! lp_out 8 (if (!= (at k_slot 8) 0) 1 0))
+                  (put-u64! lp_out 56 (load-u32 k_slot 204))
+                  (put-u64! lp_out 64 (load-u32 k_slot 208))
+                  (put-u64! lp_out 72 (load-u32 k_slot 212))
+                  (put-u64! lp_out 144 (sar (shl (load-u32 k_slot 536) 32) 32))
+                  (put-u64! lp_out 152 (sar (shl (load-u32 k_slot 540) 32) 32))
+                  (put-u64! lp_out 160 (sar (shl (load-u32 k_slot 220) 32) 32)))
+                (progn
+                  (put-u64! lp_out 8 0) (put-u64! lp_out 56 0) (put-u64! lp_out 64 0) (put-u64! lp_out 72 0)
+                  (put-u64! lp_out 144 -1) (put-u64! lp_out 152 -1) (put-u64! lp_out 160 0)))
+              (put-u64! lp_out 176 0) (put-u64! lp_out 184 0) (put-u64! lp_out 192 0)
+              (put-u64! lp_out 200 0) (put-u64! lp_out 208 0) (put-u64! lp_out 216 0)
+              (put-u64! lp_out 224 0) (put-u64! lp_out 232 0) (put-u64! lp_out 240 0)
+              (return larg_b))))
+        (if (= op 1)
+          (let ((nargs i64 (load-u64 io 8)) (bdp i64 (load-u64 io 16))
+                (bln i64 (load-u64 io 24)) (bval i64 (load-u64 io 32))
+                (sn_len i64 (len slot_snaps)))
+            (if (or (< nargs 0) (> nargs 64) (< sn_len 0)
+                    (< (len args) (shl nargs 5)) (and (!= sn_len 0) (< sn_len (shl nargs 5)))
+                    (< (len lp_out) (shl nargs 3)) (< (len largs_out) (shl nargs 3))
+                    (< (len k_slot) (shl (+ (shl nargs 1) 1) 3)))
+              (return -1))
+            (if (> nargs 0)
+              (let ((mp i64 (shl (- nargs 1) 3)) (mv i64 (shl (- nargs 1) 5)))
+                (if (or (u< (+ bdp mp) bdp) (u< (+ bln mp) bln) (u< (+ bval mv) bval)) (return -1))))
+            (let ((pi i64 0) (i i64 0))
+              (while (< i nargs)
+                (let ((ao i64 (shl i 5)) (ak i64 (field-get W8bAlienArg kind args (shl i 5))))
+                  (if (or (= ak 1) (= ak 2))
+                    (let ((has_s i64 (if (!= sn_len 0) (bit-and (field-get W8bLaunchSlotSnap flags slot_snaps ao) 8) 0))
+                          (sdp i64 (if (!= sn_len 0) (field-get W8bLaunchSlotSnap addr slot_snaps ao) 0)))
+                      (put-u64! lp_out (shl i 3) (if (!= has_s 0) sdp (field-get W8bAlienArg ptr args ao)))
+                      (put-u64! largs_out (shl i 3) (field-get W8bAlienArg len args ao))
+                      (put-u64! k_slot (shl pi 3) (+ bdp (shl i 3)))
+                      (put-u64! k_slot (shl (+ pi 1) 3) (+ bln (shl i 3)))
+                      (set! pi (+ pi 2)))
+                    (progn
+                      (put-u64! k_slot (shl pi 3) (+ bval ao))
+                      (set! pi (+ pi 1)))))
+                (set! i (+ i 1)))
+              (return pi))))
+        (return -1)))
+
+    ;; Trap-free 3D grid coordinate decoder: writes (bx_i, by_i, bz_i) as u32[3] into out_xyz (12 B).
+    (def w8b_ck_grid3d_decode ((idx i64) (gx i64) (gxy i64) (out_xyz (slice u8 mut))) -> i64
+      (if (or (< (len out_xyz) 12) (<= gx 0) (<= gxy 0) (< idx 0) (< gxy gx)) (return 0))
+      (let* ((bz_i i64 (call-leaf w8b_ck_udiv64 idx gxy))
+             (rem i64 (- idx (* bz_i gxy)))
+             (by_i i64 (call-leaf w8b_ck_udiv64 rem gx))
+             (bx_i i64 (- rem (* by_i gx))))
+        (if (or (u> bx_i 4294967295) (u> by_i 4294967295) (u> bz_i 4294967295)) (return 0))
+        (put-u32! out_xyz 0 (bit-and bx_i 4294967295))
+        (put-u32! out_xyz 4 (bit-and by_i 4294967295))
+        (put-u32! out_xyz 8 (bit-and bz_i 4294967295))
+        (return 1)))))
+
+;; Strided-copy and vectorized f32 op slot validation and plan population.
+(def xa-w8b-ck-launch-b-src ()
+  '(
+    ;; Validates RtSlot(s) (224 B each) and populates CkStridedPlan (440 B) or CkVecOpPlan (128 B).
+    ;; op: 0=half_strided, 1=f32_strided_into, 2=vec_op.
+    ;; io (64 B):
+    ;;   op 0/1: [0]=rank, [8]=in_off, [16]=out_off, [24]=out_numel(op0), [32]=st_is_cuda, [40]=has_a, [48]=has_b.
+    ;;   op 2:   [0]=kind(0..5), [8]=mode, [16]=swap, [24]=rows, [32]=cols, [40]=flags(b0=st_cuda,b1=has_a,b2=has_b,b3=has_op).
+    ;; Returns 0 ok, -1 invalid args.
+    (def w8b_ck_strided_vec_prep ((op i64) (slot_a (slice u8)) (slot_b (slice u8))
+                                  (dims_in (slice u8)) (plan_out (slice u8 mut)) (io (slice u8))) -> i64
+      (if (< (len io) 64) (return -1))
+      (if (or (= op 0) (= op 1))
+        (let ((rk i64 (load-u64 io 0)) (has_a i64 (load-u64 io 40)) (has_b i64 (load-u64 io 48)))
+          (if (or (< (len plan_out) 440) (= has_a 0) (< (len slot_a) 224) (< rk 1) (> rk 8) (< (len dims_in) (* rk 24)))
+            (return -1))
+          (let ((sa_cu i64 (at slot_a 48)) (sa_dt i64 (load-u32 slot_a 20)))
+            (if (= op 0)
+              (if (or (= sa_cu 0) (and (!= sa_dt 8) (!= sa_dt 7))) (return -1))
+              (progn
+                (if (or (= (load-u64 io 32) 0) (= has_b 0) (< (len slot_b) 224)) (return -1))
+                (let ((sb_cu i64 (at slot_b 48)) (sb_dt i64 (load-u32 slot_b 20))
+                      (sb_mm i64 (at slot_b 52)) (sb_mw i64 (at slot_b 53))
+                      (sb_ro i64 (at slot_b 54)) (sb_op i64 (at slot_b 56)))
+                  (if (or (= sa_cu 0) (= sb_cu 0) (!= sa_dt 0) (!= sb_dt 0)
+                          (!= sb_mm 0) (!= sb_ro 0) (!= sb_op 0) (and (!= sb_mm 0) (= sb_mw 0)))
+                    (return -1))))))
+          (let ((z i64 0)) (while (< z 440) (put-u64! plan_out z 0) (set! z (+ z 8))))
+          (put-u64! plan_out 0 op)
+          (put-u64! plan_out 8 rk)
+          (put-u64! plan_out 16 (load-u64 io 8))
+          (put-u64! plan_out 24 (load-u64 io 16))
+          (put-u64! plan_out 32 (load-u64 slot_a 24))
+          (put-u64! plan_out 40 (if (= op 0) (load-u64 io 24) (load-u64 slot_b 24)))
+          (put-u64! plan_out 48 (if (= op 0) (load-u64 slot_a 104) 0))
+          (let ((d i64 0))
+            (while (< d rk)
+              (put-u64! plan_out (+ 152 (shl d 3)) (load-u64 dims_in (shl d 3)))
+              (put-u64! plan_out (+ 216 (shl d 3)) (load-u64 dims_in (+ (shl rk 3) (shl d 3))))
+              (put-u64! plan_out (+ 280 (shl d 3)) (load-u64 dims_in (+ (shl rk 4) (shl d 3))))
+              (set! d (+ d 1))))
+          (return 0)))
+      (if (= op 2)
+        (let* ((kind i64 (load-u64 io 0)) (fl i64 (load-u64 io 40))
+               (st_cu i64 (bit-and fl 1)) (ha i64 (bit-and (shr fl 1) 1))
+               (hb i64 (bit-and (shr fl 2) 1)) (hop i64 (bit-and (shr fl 3) 1)))
+          (if (or (< (len plan_out) 128) (= st_cu 0) (< kind 0) (> kind 5)) (return -1))
+          (if (and (!= kind 3) (or (= ha 0) (< (len slot_a) 224) (= (at slot_a 48) 0) (!= (load-u32 slot_a 20) 0)))
+            (return -1))
+          (if (and (or (= kind 0) (= kind 1))
+                   (or (= hb 0) (< (len slot_b) 224) (= (at slot_b 48) 0) (!= (load-u32 slot_b 20) 0)))
+            (return -1))
+          (if (and (or (= kind 0) (= kind 1) (= kind 2) (= kind 5)) (= hop 0)) (return -1))
+          (let ((z i64 0)) (while (< z 128) (put-u64! plan_out z 0) (set! z (+ z 8))))
+          (put-u64! plan_out 0 kind)
+          (put-u64! plan_out 8 (load-u64 io 8))
+          (put-u64! plan_out 16 (load-u64 io 16))
+          (put-u64! plan_out 24 (load-u64 io 24))
+          (put-u64! plan_out 32 (load-u64 io 32))
+          (if (!= kind 3)
+            (progn
+              (put-u64! plan_out 40 (load-u64 slot_a 24))
+              (if (or (= kind 0) (= kind 1) (= kind 2))
+                (put-u64! plan_out 56 (load-u64 slot_a 104)))))
+          (if (or (= kind 0) (= kind 1))
+            (progn
+              (put-u64! plan_out 48 (load-u64 slot_b 24))
+              (put-u64! plan_out 64 (load-u64 slot_b 104))))
+          (return 0)))
+      (return -1))))

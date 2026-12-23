@@ -1,0 +1,59 @@
+;;; LZMA2 chunk boundaries and reset protocol, scanned before dictionary allocation.
+(module compress.lzma_chunks
+  (export Chunk chunk-control chunk-size chunk-payload chunk-end chunk-props read-chunk scan dictionary-size)
+  (import compress.lzma_model :as m)
+  (import result :as res)
+
+  ;; Describes one checked chunk without slicing its compressed source bytes.
+  (struct Chunk (control i64) (size i64) (payload i64) (end i64) (props i64))
+
+  ;; Parses a checked big-endian LZMA2 length, stored minus one.
+  (def- size-at ((s str) (p i64)) -> i64
+    (fx+ 1 (bytes-u16be-at s p)))
+
+  ;; Rejects reserved controls, truncated headers, and payloads crossing the caller's boundary.
+  (def read-chunk ((s str) (p i64) (end i64)) -> (res/Option Chunk)
+    (if (or (fx< p 0) (fx> end (len s)) (fx>= p end)) (res/None)
+      (let ((ctrl (byte s p)))
+        (cond ((fx= ctrl 0) (res/Some (make-chunk 0 0 (fx+ p 1) (fx+ p 1) -1)))
+              ((fx< ctrl 3)
+               (let ((q (fx+ p 3)))
+                 (if (fx> q end) (res/None)
+                   (let* ((n (size-at s (fx+ p 1))) (next (fx+ q n)))
+                     (if (fx> next end) (res/None) (res/Some (make-chunk ctrl n q next -1)))))))
+              ((fx< ctrl 128) (res/None))
+              (t (let ((q (fx+ p (if (fx>= ctrl 192) 6 5))))
+                   (if (fx> q end) (res/None)
+                     (let* ((n (fx+ (fxshl (fxand ctrl 31) 16) (size-at s (fx+ p 1))))
+                            (c (size-at s (fx+ p 3))) (next (fx+ q c))
+                            (prop (if (fx>= ctrl 192) (byte s (fx- q 1)) -1)))
+                       (if (or (fx< c 5) (fx> next end)) (res/None) (res/Some (make-chunk ctrl n q next prop)))))))))))
+
+  ;; Validates reset ordering and bounds the cumulative decoded length without decoding any chunk.
+  (def- scan-loop ((s str) (p i64) (end i64) (cap i64) (total i64)
+                   (need-dict bool) (need-props bool) (need-state bool)) -> (res/Result (pair i64 i64) str)
+    (match (read-chunk s p end)
+      ((res/None) (res/Err "lzma2: invalid or truncated chunk"))
+      ((res/Some ch)
+       (let* ((c (chunk-control ch)) (n (fx+ total (chunk-size ch))) (next (chunk-end ch))
+              (dreset (or (fx= c 1) (fx>= c 224))))
+         (cond ((fx= c 0) (res/Ok (cons next total)))
+               ((fx> n cap) (res/Err "lzma2: output exceeds limit"))
+               ((and need-dict (not dreset)) (res/Err "lzma2: missing dictionary reset"))
+               ((fx< c 128) (scan-loop s next end cap n nil (or dreset need-props) (or dreset need-state)))
+               ((and need-state (fx< c 160)) (res/Err "lzma2: missing state reset"))
+               ((and need-props (fx< c 192)) (res/Err "lzma2: missing properties reset"))
+               ((fx< c 192) (scan-loop s next end cap n nil nil nil))
+               (t (match (m/properties (chunk-props ch))
+                    ((res/None) (res/Err "lzma2: invalid LZMA properties"))
+                    ((res/Some _) (scan-loop s next end cap n nil nil nil)))))))))
+
+  ;; Returns the end-marker cursor and precise output count for an LZMA2 payload.
+  (def scan ((s str) (p i64) (end i64) (cap i64)) -> (res/Result (pair i64 i64) str)
+    (scan-loop s p end cap 0 t t t))
+
+  ;; Decodes the LZMA2 filter property without narrowing a possible 4 GiB dictionary.
+  (def dictionary-size ((property i64)) -> i64
+    (cond ((or (fx< property 0) (fx> property 40)) -1)
+          ((fx= property 40) 4294967295)
+          (t (fxshl (fx+ 2 (fxand property 1)) (fx+ 11 (fxshr property 1)))))))

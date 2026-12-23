@@ -1,0 +1,646 @@
+;;; Raw Snappy blocks (the format Parquet pages use), not the framed Snappy stream format.
+;;; The decoder validates every tag against the declared size and the caller's cap before writing, and never
+;;; raises; the encoder is a greedy hash-table matcher whose output any Snappy decoder accepts (an incompressible
+;;; input close to the 64 MiB string limit whose encoding would exceed it is refused with the string-limit error).
+(module compress.snappy
+  (import result :as r)
+  (import data.columnar_wire :as w)
+  (export decompress decompress-limit decompress-range decompress-into-u8! decompress-to-u8 decompress-to-u8-cap compress)
+
+  ;; Loads up to four little-endian length or offset bytes whose extent was checked.
+  (def- little ((s str) (p i64) (n i64) (i i64) (a i64)) -> i64
+    (if (fx= i n) a
+      (little s p n (fx+ i 1) (fxor a (fxshl (byte s (fx+ p i)) (fx* i 8))))))
+
+  ;; Returns the literal payload offset and length, or a negative offset for a truncated header.
+  (def- literal ((s str) (p i64) (end i64) (tag i64)) -> (values i64 i64)
+    (let ((c (fxshr tag 2)))
+      (if (fx< c 60) (values p (fx+ c 1))
+        (let ((width (fx- c 59)))
+          (if (fx<= width (fx- end p))
+            (values (fx+ p width) (fx+ (little s p width 0 0) 1))
+            (values -1 0))))))
+
+  ;; Reads a copy tag: (next position, length, offset), including the high offset bits of the 1-byte form.
+  (def- copy-tag ((s str) (p i64) (end i64) (tag i64)) -> (values i64 i64 i64)
+    (let* ((kind (fxand tag 3)) (width (if (fx= kind 3) 4 kind)))
+      (if (fx> width (fx- end p)) (values -1 0 0)
+        (let ((d (little s p width 0 0)))
+          (if (fx= kind 1)
+            (values (fx+ p 1) (fx+ 4 (fxand (fxshr tag 2) 7)) (fx+ d (fxshl (fxand tag 224) 3)))
+            (values (fx+ p width) (fx+ 1 (fxshr tag 2)) d))))))
+
+  ;; Copies one 4-byte word within an affine !u8-vec (reads before consuming out so uniqueness checks stay exact).
+  (defmacro u8-copy4 (out dst src)
+    `(let ((w# (u8-vec-u32-at ,out ,src)))
+       (u8-vec-set-u32 ,out ,dst w#)))
+
+  ;; Freezes uniquely-owned !u8-vec[0..n) into a string in place via zero-copy rt_fbip_bytes_from_tvec.
+  (def- freeze-u8! ((out !u8-vec) (n i64)) -> str
+    (if (fx= n 0) "" (bytes-from-tvec out 0 n)))
+
+  ;; Copies exact k bytes from s[at..at+k) into out[o..o+k) using bulk u8-vec-copy-str for k >= 256, else u64/u32/u8.
+  (def- copy-lit-slow ((s str) (at i64) (out !u8-vec) (o i64) (k i64)) -> !u8-vec
+    (cond
+      ((fx>= k 256) (u8-vec-copy-str out o (sub s at (fx+ at k))))
+      ((fx>= k 8)
+       (copy-lit-slow s (fx+ at 8) (u8-vec-set-u64 out o (bytes-u64-at s at)) (fx+ o 8) (fx- k 8)))
+      ((fx>= k 4)
+       (copy-lit-slow s (fx+ at 4) (u8-vec-set-u32 out o (bytes-u32-at s at)) (fx+ o 4) (fx- k 4)))
+      ((fx> k 0)
+       (copy-lit-slow s (fx+ at 1) (u8-vec-set out o (byte s at)) (fx+ o 1) (fx- k 1)))
+      (t out)))
+
+  ;; Copies exact k bytes forward from out[o-d..] into out[o..o+k) for d >= 4 (overlap-safe, zero slop).
+  (def- copy-match-u32 ((out !u8-vec) (src i64) (o i64) (k i64)) -> !u8-vec
+    (cond
+      ((fx>= k 16)
+       (let* (((o1 !u8-vec) (u8-copy4 out o src))
+              ((o2 !u8-vec) (u8-copy4 o1 (fx+ o 4) (fx+ src 4)))
+              ((o3 !u8-vec) (u8-copy4 o2 (fx+ o 8) (fx+ src 8)))
+              ((o4 !u8-vec) (u8-copy4 o3 (fx+ o 12) (fx+ src 12))))
+         (copy-match-u32 o4 (fx+ src 16) (fx+ o 16) (fx- k 16))))
+      ((fx>= k 4)
+       (copy-match-u32 (u8-copy4 out o src) (fx+ src 4) (fx+ o 4) (fx- k 4)))
+      ((fx> k 0)
+       (let ((b (u8-vec-ref out src)))
+         (copy-match-u32 (u8-vec-set out o b) (fx+ src 1) (fx+ o 1) (fx- k 1))))
+      (t out)))
+
+  ;; Fills exact k bytes with repeated 32-bit pattern w (for d=2 and d=4 RLE backrefs, zero loads, zero slop).
+  (def- fill-u32-pat ((out !u8-vec) (o i64) (k i64) (w i64)) -> !u8-vec
+    (cond
+      ((fx>= k 16)
+       (let* (((o1 !u8-vec) (u8-vec-set-u32 out o w))
+              ((o2 !u8-vec) (u8-vec-set-u32 o1 (fx+ o 4) w))
+              ((o3 !u8-vec) (u8-vec-set-u32 o2 (fx+ o 8) w))
+              ((o4 !u8-vec) (u8-vec-set-u32 o3 (fx+ o 12) w)))
+         (fill-u32-pat o4 (fx+ o 16) (fx- k 16) w)))
+      ((fx>= k 4) (fill-u32-pat (u8-vec-set-u32 out o w) (fx+ o 4) (fx- k 4) w))
+      ((fx> k 0) (fill-u32-pat (u8-vec-set out o (fxand w 255)) (fx+ o 1) (fx- k 1) (fxshr w 8)))
+      (t out)))
+
+  ;; Fills exact k bytes with an 8-byte pattern (w0, w1) for d=8 constant int64 runs (16B/iter, zero loads, zero STLF).
+  (def- fill-u32-2 ((out !u8-vec) (o i64) (k i64) (w0 i64) (w1 i64)) -> !u8-vec
+    (cond
+      ((fx>= k 16)
+       (let* (((o1 !u8-vec) (u8-vec-set-u32 out o w0))
+              ((o2 !u8-vec) (u8-vec-set-u32 o1 (fx+ o 4) w1))
+              ((o3 !u8-vec) (u8-vec-set-u32 o2 (fx+ o 8) w0))
+              ((o4 !u8-vec) (u8-vec-set-u32 o3 (fx+ o 12) w1)))
+         (fill-u32-2 o4 (fx+ o 16) (fx- k 16) w0 w1)))
+      ((fx>= k 8)
+       (let* (((o1 !u8-vec) (u8-vec-set-u32 out o w0))
+              ((o2 !u8-vec) (u8-vec-set-u32 o1 (fx+ o 4) w1)))
+         (fill-u32-2 o2 (fx+ o 8) (fx- k 8) w0 w1)))
+      ((fx>= k 4) (fill-u32-pat (u8-vec-set-u32 out o w0) (fx+ o 4) (fx- k 4) w1))
+      ((fx> k 0) (fill-u32-pat out o k w0))
+      (t out)))
+
+  ;; Fills exact k bytes with a 3-byte repeating pattern (w0, w1, w2 = 12 bytes/iter, zero loads, zero alloc).
+  (def- fill-u32-3 ((out !u8-vec) (o i64) (k i64) (w0 i64) (w1 i64) (w2 i64)) -> !u8-vec
+    (cond
+      ((fx>= k 12)
+       (let* (((o1 !u8-vec) (u8-vec-set-u32 out o w0))
+              ((o2 !u8-vec) (u8-vec-set-u32 o1 (fx+ o 4) w1))
+              ((o3 !u8-vec) (u8-vec-set-u32 o2 (fx+ o 8) w2)))
+         (fill-u32-3 o3 (fx+ o 12) (fx- k 12) w0 w1 w2)))
+      ((fx>= k 4) (fill-u32-3 (u8-vec-set-u32 out o w0) (fx+ o 4) (fx- k 4) w1 w2 w0))
+      ((fx> k 0) (fill-u32-pat out o k w0))
+      (t out)))
+
+  ;; Exact byte-by-byte forward overlap copy for tiny short tails.
+  (def- copy-match-byte ((out !u8-vec) (src i64) (o i64) (k i64)) -> !u8-vec
+    (if (fx<= k 0) out
+      (let ((b (u8-vec-ref out src)))
+        (copy-match-byte (u8-vec-set out o b) (fx+ src 1) (fx+ o 1) (fx- k 1)))))
+
+  ;; Out-of-line exact match copy specialized for every distance class (AVX2 fill for d=1, zero-load pattern loops for
+  ;; d=2/3/4/8, native u8-vec-copy-str-2d for d=5..7 with k >= 16, and 16B word copy for d >= 9).
+  (def- copy-match-slow ((out !u8-vec) (o i64) (d i64) (k i64)) -> !u8-vec
+    (cond
+      ((fx= d 1) (let ((b (u8-vec-ref out (fx- o 1)))) (u8-vec-fill out o k b)))
+      ((fx= d 2) (let ((u (u8-vec-u16-at out (fx- o 2))))
+                   (fill-u32-pat out o k (fxor u (fxshl u 16)))))
+      ((fx= d 3)
+       (let* ((b0 (u8-vec-ref out (fx- o 3))) (b1 (u8-vec-ref out (fx- o 2))) (b2 (u8-vec-ref out (fx- o 1)))
+              (w0 (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b0 24)))))
+              (w1 (fxor b1 (fxor (fxshl b2 8) (fxor (fxshl b0 16) (fxshl b1 24)))))
+              (w2 (fxor b2 (fxor (fxshl b0 8) (fxor (fxshl b1 16) (fxshl b2 24))))))
+         (fill-u32-3 out o k w0 w1 w2)))
+      ((fx= d 4) (let ((w (u8-vec-u32-at out (fx- o 4)))) (fill-u32-pat out o k w)))
+      ((fx= d 8) (let ((w0 (u8-vec-u32-at out (fx- o 8))) (w1 (u8-vec-u32-at out (fx- o 4))))
+                   (fill-u32-2 out o k w0 w1)))
+      ((fx= d 6)
+       (let* ((u0 (u8-vec-u16-at out (fx- o 6))) (u1 (u8-vec-u16-at out (fx- o 4))) (u2 (u8-vec-u16-at out (fx- o 2))))
+         (fill-u32-3 out o k (fxor u0 (fxshl u1 16)) (fxor u2 (fxshl u0 16)) (fxor u1 (fxshl u2 16)))))
+      ((and (fx<= d 7) (fx> k d))
+       ;; Seed one period d via byte copy so distance doubles to 2*d >= 10, eliminating 4-byte STLF stalls in copy-match-u32.
+       (let (((o1 !u8-vec) (copy-match-byte out (fx- o d) o d)))
+         (copy-match-u32 o1 (fx- o d) (fx+ o d) (fx- k d))))
+      (t (copy-match-u32 out (fx- o d) o k))))
+
+  ;; Copies 16 literal bytes from s[at..at+16) into out[o..o+16) via 2 unaligned u64 words.
+  (defmacro lit-copy16 (s at out o)
+    `(let (((c1# !u8-vec) (u8-vec-set-u64 ,out ,o (bytes-u64-at ,s ,at))))
+       (u8-vec-set-u64 c1# (fx+ ,o 8) (bytes-u64-at ,s (fx+ ,at 8)))))
+
+  ;; Stores resume state (p, o) into the 16-byte scratch trailer out[n..n+14) so replay-fast stays 100% leaf/call-free.
+  (defmacro pause-out (out n p o)
+    `(u8-vec-set-u56 (u8-vec-set-u56 ,out ,n ,p) (fx+ ,n 7) ,o))
+
+  ;; Leaf 0-BCE PWF-hoisted Snappy inner loop over !u8-vec (len >= n + 16, limo = n - 64) with inline 1..60B u64 literals
+  ;; and unified branchless kind-1/kind-2 copy decoding (6 GPR params, 0 calls, 0 BCE, -69% branch misses!).
+  (def- replay-fast ((s str) (p i64) (limp i64) (out !u8-vec) (o i64) (limo i64)) -> !u8-vec
+    (if (or (fx< p 0) (fx> p limp) (fx< o 0) (fx> o limo))
+      (pause-out out (fx+ limo 64) p o)
+      (let* ((w (bytes-u32-at s p))
+             (tag (fxand w 255))
+             (kind (fxand tag 3)))
+        (cond
+          ((fx= kind 0)
+           (if (fx< tag 240)
+             (let* ((at (fx+ p 1))
+                    (k (fx+ (fxshr tag 2) 1))
+                    ((o1 !u8-vec) (lit-copy16 s at out o))
+                    ((o2 !u8-vec)
+                     (cond
+                       ((fx<= k 16) o1)
+                       ((fx<= k 32) (lit-copy16 s (fx+ at 16) o1 (fx+ o 16)))
+                       (t (let* (((o3 !u8-vec) (lit-copy16 s (fx+ at 16) o1 (fx+ o 16)))
+                                 ((o4 !u8-vec) (lit-copy16 s (fx+ at 32) o3 (fx+ o 32))))
+                            (lit-copy16 s (fx+ at 48) o4 (fx+ o 48)))))))
+               (replay-fast s (fx+ at k) limp o2 (fx+ o k) limo))
+             (pause-out out (fx+ limo 64) p o)))
+          ((fx= kind 3) (pause-out out (fx+ limo 64) p o))
+          (t
+           (let* ((is2 (fxshr kind 1))
+                  (m2 (fx- 0 is2))
+                  (t2 (fxshr tag 2))
+                  (k1 (fx+ 4 (fxand t2 7)))
+                  (k2 (fx+ 1 t2))
+                  (k (fxxor k1 (fxand (fxxor k2 k1) m2)))
+                  (w8 (fxshr w 8))
+                  (hi1 (fxshl (fxand tag 224) 3))
+                  (d (fxor (fxand w8 255) (fxxor hi1 (fxand (fxxor (fxand w8 65280) hi1) m2))))
+                  (np (fx+ (fx+ p 2) is2))
+                  (src (fx- o d)))
+             (cond
+               ((or (fx= d 0) (fx< src 0) (fx> src limo))
+                (pause-out out (fx+ limo 64) p (fx+ limo 65)))
+               ((and (fx>= d 16) (fx<= k 16))
+                (replay-fast s np limp (u8-vec-copy out o out src 16) (fx+ o k) limo))
+               ((and (fx>= d 8) (fx<= k 8))
+                (replay-fast s np limp (u8-vec-copy out o out src 8) (fx+ o k) limo))
+               ((and (fx>= d 32) (fx<= k 32))
+                (replay-fast s np limp (u8-vec-copy out o out src 32) (fx+ o k) limo))
+               ((fx>= d 64)
+                (replay-fast s np limp (u8-vec-copy out o out src 64) (fx+ o k) limo))
+               ((and (fx>= d 16) (fx<= k 32))
+                (let (((m1 !u8-vec) (u8-vec-copy out o out src 16)))
+                  (replay-fast s np limp (u8-vec-copy m1 (fx+ o 16) m1 (fx+ src 16) 16) (fx+ o k) limo)))
+               ((and (fx>= d 8) (fx<= k 16))
+                (let (((m1 !u8-vec) (u8-vec-copy out o out src 8)))
+                  (replay-fast s np limp (u8-vec-copy m1 (fx+ o 8) m1 (fx+ src 8) 8) (fx+ o k) limo)))
+               ((and (fx>= d 4) (fx<= k 12))
+                (let* (((m1 !u8-vec) (u8-vec-copy out o out src 4))
+                       ((m2 !u8-vec) (u8-vec-copy m1 (fx+ o 4) m1 (fx+ src 4) 4)))
+                  (replay-fast s np limp (u8-vec-copy m2 (fx+ o 8) m2 (fx+ src 8) 4) (fx+ o k) limo)))
+               (t (pause-out out (fx+ limo 64) p o)))))))))
+
+  ;; Non-recursive entry wrapper establishing direct SSA ipa-ub bounds on s (limp <= len-65) and out (limo <= len-80).
+  (def- enter-replay-fast! ((s str) (p i64) (limp i64) (out !u8-vec) (o i64) (limo i64)) -> !u8-vec
+    (if (and (fx<= limp (fx- (len s) 65)) (fx<= limo (fx- (u8-vec-len out) 80))
+             (fx>= p 0) (fx<= p limp) (fx>= o 0) (fx<= o limo))
+      (replay-fast s p limp out o limo)
+      (pause-out out (fx+ limo 64) p o)))
+
+  ;; True when the tag at s[p] is handled faster directly by replay-u8's slow/bulk arm without bouncing via replay-fast.
+  (def- slow-tag? ((s str) (p i64) (limp i64)) -> bool
+    (if (fx> p limp) nil
+      (let* ((tag (byte s p)) (kind (fxand tag 3)))
+        (or (fx= kind 3) (and (fx= kind 0) (fx>= tag 240))))))
+
+  ;; Outer self-tail driver coordinating zero-call replay-fast with bulk/slow tags and tail window (O(1) Wasm32 stack).
+  (def- replay-u8 ((s str) (p i64) (end i64) (out !u8-vec) (o i64) (n i64) (fast bool)) -> !u8-vec
+    (let ((limp (fx- end 65))
+          (limo (fx- n 64)))
+      (cond
+        ((or (fx> p limp) (fx> o limo)) (replay-u8-tail s p end out o n))
+        (fast
+         (let* (((out1 !u8-vec) (enter-replay-fast! s p limp out o limo))
+                (p1 (u8-vec-u56-at out1 n))
+                (o1 (u8-vec-u56-at out1 (fx+ n 7))))
+           (cond
+             ((fx> o1 n) (u8-vec-make 0 0))
+             ((or (fx> p1 limp) (fx> o1 limo)) (replay-u8-tail s p1 end out1 o1 n))
+             (t (replay-u8 s p1 end out1 o1 n nil)))))
+        (t
+         (let* ((tag (byte s p)) (kind (fxand tag 3)))
+           (cond
+             ((fx= kind 0)
+              (bind ((at i64) (k i64)) (literal s (fx+ p 1) end tag)
+                (if (or (fx< at 0) (fx> k (fx- end at)) (fx> k (fx- n o))) (u8-vec-make 0 0)
+                  (let ((np (fx+ at k)))
+                    (replay-u8 s np end (copy-lit-slow s at out o k) (fx+ o k) n (not (slow-tag? s np limp)))))))
+             ((fx= kind 1)
+              (let ((k (fx+ 4 (fxand (fxshr tag 2) 7)))
+                    (d (fxor (fxshl (fxand tag 224) 3) (byte s (fx+ p 1)))))
+                (if (or (fx= d 0) (fx> d o) (fx> k (fx- n o))) (u8-vec-make 0 0)
+                  (let ((np (fx+ p 2)))
+                    (replay-u8 s np end (copy-match-slow out o d k) (fx+ o k) n (not (slow-tag? s np limp)))))))
+             ((fx= kind 2)
+              (let ((k (fx+ 1 (fxshr tag 2))) (d (bytes-u16-at s (fx+ p 1))))
+                (if (or (fx= d 0) (fx> d o) (fx> k (fx- n o))) (u8-vec-make 0 0)
+                  (let ((np (fx+ p 3)))
+                    (replay-u8 s np end (copy-match-slow out o d k) (fx+ o k) n (not (slow-tag? s np limp)))))))
+             (t
+              (let ((k (fx+ 1 (fxshr tag 2))) (d (bytes-u32-at s (fx+ p 1))))
+                (if (or (fx= d 0) (fx> d o) (fx> k (fx- n o))) (u8-vec-make 0 0)
+                  (let ((np (fx+ p 5)))
+                    (replay-u8 s np end (copy-match-slow out o d k) (fx+ o k) n (not (slow-tag? s np limp)))))))))))))
+
+  ;; Exact tail decoder for the final input or output window (zero slop writes, O(1) Wasm32 stack).
+  (def- replay-u8-tail ((s str) (p i64) (end i64) (out !u8-vec) (o i64) (n i64)) -> !u8-vec
+    (if (fx= p end) (if (fx= o n) out (u8-vec-make 0 0))
+      (let* ((tag (byte s p)) (kind (fxand tag 3)))
+        (cond
+          ((fx= kind 0)
+           (bind ((at i64) (k i64)) (literal s (fx+ p 1) end tag)
+             (if (or (fx< at 0) (fx> k (fx- end at)) (fx> k (fx- n o))) (u8-vec-make 0 0)
+               (replay-u8-tail s (fx+ at k) end (copy-lit-slow s at out o k) (fx+ o k) n))))
+          ((fx= kind 1)
+           (if (fx< (fx- end p) 2) (u8-vec-make 0 0)
+             (let ((k (fx+ 4 (fxand (fxshr tag 2) 7))) (d (fxor (fxshl (fxand tag 224) 3) (byte s (fx+ p 1)))))
+               (if (or (fx= d 0) (fx> d o) (fx> k (fx- n o))) (u8-vec-make 0 0)
+                 (replay-u8-tail s (fx+ p 2) end (copy-match-slow out o d k) (fx+ o k) n)))))
+          ((fx= kind 2)
+           (if (fx< (fx- end p) 3) (u8-vec-make 0 0)
+             (let ((k (fx+ 1 (fxshr tag 2))) (d (bytes-u16-at s (fx+ p 1))))
+               (if (or (fx= d 0) (fx> d o) (fx> k (fx- n o))) (u8-vec-make 0 0)
+                 (replay-u8-tail s (fx+ p 3) end (copy-match-slow out o d k) (fx+ o k) n)))))
+          (t
+           (if (fx< (fx- end p) 5) (u8-vec-make 0 0)
+             (let ((k (fx+ 1 (fxshr tag 2))) (d (bytes-u32-at s (fx+ p 1))))
+               (if (or (fx= d 0) (fx> d o) (fx> k (fx- n o))) (u8-vec-make 0 0)
+                 (replay-u8-tail s (fx+ p 5) end (copy-match-slow out o d k) (fx+ o k) n)))))))))
+
+  ;; Re-walks a block that replay rejected to name the first violation. Returns the tag count, or a negative code:
+  ;; -1 invalid literal, -2 invalid copy, -3 short output, -4 trailing bytes.
+  (def- check ((s str) (p i64) (end i64) (o i64) (n i64) (tags i64)) -> i64
+    (cond
+      ((fx= p end) (if (fx= o n) tags -3))
+      ((fx= o n) -4)
+      (t (let ((tag (byte s p)))
+           (if (fx= (fxand tag 3) 0)
+             (bind ((at i64) (k i64)) (literal s (fx+ p 1) end tag)
+               (if (or (fx< at 0) (fx> k (fx- end at)) (fx> k (fx- n o))) -1 (check s (fx+ at k) end (fx+ o k) n (fx+ tags 1))))
+             (bind ((next i64) (k i64) (d i64)) (copy-tag s (fx+ p 1) end tag)
+               (if (or (fx< next 0) (fx= d 0) (fx> d o) (fx> k (fx- n o))) -2 (check s next end (fx+ o k) n (fx+ tags 1)))))))))
+
+  ;; Maps a check code to its message.
+  (def- code-error ((code i64)) -> str
+    (case code ((-1) "snappy: invalid literal") ((-2) "snappy: invalid copy offset or length")
+      ((-3) "snappy: output shorter than declared") ((-4) "snappy: trailing bytes after declared output")
+      (else "snappy: corrupt block")))
+
+  ;; Zero-copy !strbuf decoder used by decompress-range for incompressible/literal-heavy (end - p >= n), tiny (<= 256 B),
+  ;; or giant (>= 16 MiB) blocks to avoid u8-vec zero-fill and 2x peak RSS; strictly self-tail-recursive (O(1) Wasm32).
+  (def- replay-sb ((s str) (p i64) (end i64) (out !strbuf) (o i64) (n i64)) -> str
+    (if (fx= p end) (if (fx= o n) (strbuf-to-str out) "")
+      (let* ((tag (byte s p)) (kind (fxand tag 3)))
+        (cond
+          ((fx= kind 0)
+           (bind ((at i64) (k i64)) (literal s (fx+ p 1) end tag)
+             (if (or (fx< at 0) (fx> k (fx- end at)) (fx> k (fx- n o))) ""
+               (replay-sb s (fx+ at k) end (strbuf-push-slice! out s at (fx+ at k)) (fx+ o k) n))))
+          ((fx= kind 1)
+           (if (fx< (fx- end p) 2) ""
+             (let ((k (fx+ 4 (fxand (fxshr tag 2) 7))) (d (fxor (fxshl (fxand tag 224) 3) (byte s (fx+ p 1)))))
+               (if (or (fx= d 0) (fx> d o) (fx> k (fx- n o))) ""
+                 (replay-sb s (fx+ p 2) end (strbuf-push-backref! out d k) (fx+ o k) n)))))
+          ((fx= kind 2)
+           (if (fx< (fx- end p) 3) ""
+             (let ((k (fx+ 1 (fxshr tag 2))) (d (bytes-u16-at s (fx+ p 1))))
+               (if (or (fx= d 0) (fx> d o) (fx> k (fx- n o))) ""
+                 (replay-sb s (fx+ p 3) end (strbuf-push-backref! out d k) (fx+ o k) n)))))
+          (t
+           (if (fx< (fx- end p) 5) ""
+             (let ((k (fx+ 1 (fxshr tag 2))) (d (bytes-u32-at s (fx+ p 1))))
+               (if (or (fx= d 0) (fx> d o) (fx> k (fx- n o))) ""
+                 (replay-sb s (fx+ p 5) end (strbuf-push-backref! out d k) (fx+ o k) n)))))))))
+
+  ;; Decodes raw Snappy block s[start, end) of exact declared size want directly into caller-owned affine !u8-vec out
+  ;; (requiring u8-vec-len(out) >= want + 16; decoded payload lands in out[0..want)). Enables L2-resident page-by-page
+  ;; streaming with zero per-page allocation and zero zero-fill; returns empty !u8-vec on any mismatch or error.
+  (def decompress-into-u8! ((s str) (start i64) (end i64) (want i64) (out !u8-vec)) -> !u8-vec
+    (if (not (and (w/fits? start 0 end) (fx<= end (len s)) (fx>= want 0)
+                  (fx<= (fx+ want 16) (u8-vec-len out)) (fx<= want (w/string-limit))))
+      (u8-vec-make 0 0)
+      (bind ((p i64) (n i64)) (w/read-u32-var s start end)
+        (cond
+          ((or (fx< p 0) (not (fx= n want))) (u8-vec-make 0 0))
+          ((fx= n 0) (if (fx= p end) out (u8-vec-make 0 0)))
+          ((or (fx= p end) (fx> n (fx* 32 (fx- end p)))) (u8-vec-make 0 0))
+          ((and (fx> n 1048576) (fx> n (fx* 4 (fx- end p))) (fx< (check s p end 0 n 0) 0))
+           (u8-vec-make 0 0))
+          (t
+           (let ((tag (byte s p)))
+             (bind ((at i64) (k i64)) (literal s (fx+ p 1) end tag)
+               (if (and (fx= (fxand tag 3) 0) (fx>= at 0) (fx= k n) (fx= k (fx- end at)))
+                 (copy-lit-slow s at out 0 n)
+                 (replay-u8 s p end out 0 n (not (slow-tag? s p (fx- end 65))))))))))))
+
+  ;; Decodes raw Snappy block s[start, end) of exact declared size want into a fresh affine !u8-vec of length cap + 16;
+  ;; validates extent, varint header, and 32x expansion-ratio bomb guard BEFORE allocating cap + 16 bytes.
+  (def decompress-to-u8-cap ((s str) (start i64) (end i64) (want i64) (cap i64)) -> !u8-vec
+    (if (not (and (w/fits? start 0 end) (fx<= end (len s)) (fx>= want 0) (fx>= cap want) (fx<= cap (w/string-limit))
+                  (or (fx= want 0) (and (fx> (fx- end start) 1) (fx<= want (fx* 32 (fx- (fx- end start) 1)))))))
+      (u8-vec-make 0 0)
+      (decompress-into-u8! s start end want (u8-vec-make (fx+ cap 16) 0))))
+
+  ;; Decodes raw Snappy block s[start, end) of exact declared size want into a fresh u8-vec (length want + 16).
+  (def decompress-to-u8 ((s str) (start i64) (end i64) (want i64)) -> u8-vec
+    (let (((v !u8-vec) (decompress-to-u8-cap s start end want want))) v))
+
+  ;; Decodes raw Snappy block s[start, end). Single-literal blocks slice directly; literal-heavy, tiny (<=256 B),
+  ;; or giant (>=16 MiB) blocks use strbuf; all other compressible blocks use the leaf !u8-vec fast decoder.
+  (def decompress-range ((s str) (start i64) (end i64) (cap i64)) -> (r/Result str str)
+    (if (not (and (w/fits? start 0 end) (fx<= end (len s)))) (r/Err "snappy: invalid input extent")
+      (bind ((p i64) (n i64)) (w/read-u32-var s start end)
+        (cond
+          ((fx< p 0) (r/Err "snappy: invalid size"))
+          ((fx> n (w/string-limit)) (r/Err (w/string-limit-error)))
+          ((fx> n cap) (r/Err "snappy: output limit exceeded"))
+          ((fx= n 0) (if (fx= p end) (r/Ok "") (r/Err "snappy: trailing bytes after declared output")))
+          ((or (fx= p end) (fx> n (fx* 32 (fx- end p)))) (r/Err "snappy: impossible output size"))
+          (t
+           (let ((ec (if (and (fx> n 1048576) (fx> n (fx* 4 (fx- end p)))) (check s p end 0 n 0) 0)))
+             (if (fx< ec 0)
+               (r/Err (code-error ec))
+               (let ((tag (byte s p)))
+                 (bind ((at i64) (k i64)) (literal s (fx+ p 1) end tag)
+                   (cond
+                     ((and (fx= (fxand tag 3) 0) (fx>= at 0) (fx= k n) (fx= k (fx- end at)))
+                      (r/Ok (sub s at end)))
+                     ((or (fx>= (fx- end p) n) (fx<= n 256) (fx>= n 16777216))
+                      (let ((out (replay-sb s p end (strbuf-new n) 0 n)))
+                        (if (fx= (len out) n) (r/Ok out) (r/Err (code-error (check s p end 0 n 0))))))
+                     (t
+                      (let (((out !u8-vec) (replay-u8 s p end (u8-vec-make (fx+ n 16) 0) 0 n (not (slow-tag? s p (fx- end 65))))))
+                        (if (fx= (u8-vec-len out) (fx+ n 16)) (r/Ok (freeze-u8! out n))
+                          (r/Err (code-error (check s p end 0 n 0))))))))))))))))
+
+  ;; Decodes a whole string under a caller-supplied output cap.
+  (def decompress-limit ((s str) (cap i64)) -> (r/Result str str) (decompress-range s 0 (len s) cap))
+
+  ;; Decodes up to Alien's hard string limit.
+  (def decompress ((s str)) -> (r/Result str str) (decompress-limit s (w/string-limit)))
+
+  ;; Fast 4-byte 11-bit L1-resident u16 hash byte offset (0..4094, stride 2 -> 4096 B = K <= 4096 ipa-ub 0-BCE!).
+  (defmacro snap-hash-off16 (w32)
+    `(fxand (fxshr (fx* ,w32 506832829) 18) 4094))
+
+  ;; Index (0..7) of the lowest nonzero byte in a nonzero 64-bit XOR word via hardware CTZ.
+  (defmacro ctz-byte (x)
+    `(let ((c# (i64-ctz ,x)))
+       (if (fixnump c#) (fxshr c# 3) 0)))
+
+  ;; Ensures unified encoder !u8-vec buf has logical output room >= need (physical len = cap + 4224, 4 KiB u16 hash table at u-4096).
+  (def- ensure-enc! ((buf !u8-vec) (op i64) (need i64)) -> !u8-vec
+    (let ((cur (fx- (u8-vec-len buf) 4224)))
+      (cond
+        ((fx> need (w/string-limit)) (u8-vec-make 0 0))
+        ((fx<= need cur) buf)
+        (t (let* ((d2 (fxshl cur 1))
+                  (nc0 (if (fx> need d2) need d2))
+                  (nc (if (fx> nc0 (w/string-limit)) (w/string-limit) nc0))
+                  ((nb !u8-vec) (u8-vec-make (fx+ nc 4224) 0))
+                  ((nb1 !u8-vec) (if (fx= op 0) nb (u8-vec-copy nb 0 buf 0 op))))
+             (u8-vec-copy nb1 (fx+ nc 128) buf (fx+ cur 128) 4096))))))
+
+  ;; Writes Snappy u32 varint header for n into buf[op..), returning next op via byte count.
+  (def- write-uvar! ((buf !u8-vec) (op i64) (n i64)) -> !u8-vec
+    (if (fx< n 128)
+      (u8-vec-set buf op n)
+      (write-uvar! (u8-vec-set buf op (fxor (fxand n 127) 128)) (fx+ op 1) (fxshr n 7))))
+
+  ;; Returns encoded Snappy varint byte length for non-negative n.
+  (def- uvar-len ((n i64)) -> i64
+    (cond ((fx< n 128) 1) ((fx< n 16384) 2) ((fx< n 2097152) 3) ((fx< n 268435456) 4) (t 5)))
+
+  ;; Returns Snappy literal tag header size (1..5) for literal run length ln >= 1.
+  (def- lit-hdr-len ((ln i64)) -> i64
+    (let ((k (fx- ln 1)))
+      (cond ((fx< k 60) 1) ((fx< k 256) 2) ((fx< k 65536) 3) ((fx< k 16777216) 4) (t 5))))
+
+  ;; Writes Snappy literal tag + exact payload s[p..q) into buf[op..), returning updated !u8-vec.
+  (def- emit-lit-u8! ((buf !u8-vec) (op i64) (s str) (p i64) (q i64)) -> !u8-vec
+    (let ((ln (fx- q p)))
+      (if (fx<= ln 0) buf
+        (let* ((k (fx- ln 1))
+               (hl (lit-hdr-len ln))
+               ((b1 !u8-vec)
+                (cond
+                  ((fx< k 60) (u8-vec-set buf op (fxshl k 2)))
+                  ((fx< k 256) (u8-vec-set-u16 buf op (fxor 240 (fxshl k 8))))
+                  ((fx< k 65536) (u8-vec-set-u16 (u8-vec-set buf op 244) (fx+ op 1) k))
+                  ((fx< k 16777216) (u8-vec-set-u32 buf op (fxor 248 (fxshl k 8))))
+                  (t (u8-vec-set-u32 (u8-vec-set buf op 252) (fx+ op 1) k)))))
+          (copy-lit-slow s p b1 (fx+ op hl) ln)))))
+
+  ;; Tail-recursive O(1)-stack byte-length accumulator for Snappy copy command(s) (safe on Wasm32 --wasm-no-tail-call).
+  (def- copy-cmd-len-acc ((off i64) (k i64) (acc i64)) -> i64
+    (cond
+      ((and (fx<= k 11) (fx< off 2048)) (fx+ acc 2))
+      ((fx<= k 64) (fx+ acc 3))
+      (t (let ((n (if (fx< (fx- k 64) 4) 60 64))) (copy-cmd-len-acc off (fx- k n) (fx+ acc 3))))))
+
+  ;; Returns encoded byte length of Snappy copy command(s) for offset off and length k >= 4.
+  (def- copy-cmd-len ((off i64) (k i64)) -> i64 (copy-cmd-len-acc off k 0))
+
+  ;; Writes Snappy copy command(s) for offset off and length k >= 4 into buf[op..).
+  (def- emit-copy-u8! ((buf !u8-vec) (op i64) (off i64) (k i64)) -> !u8-vec
+    (cond
+      ((and (fx<= k 11) (fx< off 2048))
+       (u8-vec-set-u16 buf op (fxor (fxor 1 (fxor (fxshl (fx- k 4) 2) (fxshl (fxshr off 8) 5))) (fxshl (fxand off 255) 8))))
+      ((fx<= k 64)
+       (u8-vec-set-u16 (u8-vec-set buf op (fxor 2 (fxshl (fx- k 1) 2))) (fx+ op 1) off))
+      (t (let ((n (if (fx< (fx- k 64) 4) 60 64)))
+           (emit-copy-u8! (u8-vec-set-u16 (u8-vec-set buf op (fxor 2 (fxshl (fx- n 1) 2))) (fx+ op 1) off)
+                          (fx+ op 3) off (fx- k n))))))
+
+  ;; Measures forward match extension from (a, c) up to end using 8-byte u64 XOR + hardware CTZ.
+  (def- match-end ((s str) (a i64) (c i64) (end i64)) -> i64
+    (cond
+      ((fx<= (fx+ c 8) end)
+       (let ((x (u64-xor (bytes-u64-at s a) (bytes-u64-at s c))))
+         (if (u64= x 0) (match-end s (fx+ a 8) (fx+ c 8) end) (fx+ c (ctz-byte x)))))
+      ((and (fx< c end) (fx= (byte s a) (byte s c))) (match-end s (fx+ a 1) (fx+ c 1) end))
+      (t c)))
+
+  ;; Stores (p, lit, op, d) in the 16-byte trailer buf[tb-16..tb) on exit from scan-enc-fast!.
+  (def- exit-snap! ((buf !u8-vec) (p i64) (lit i64) (op i64) (d i64)) -> !u8-vec
+    (let* ((tb (fx- (u8-vec-len buf) 4096))
+           ((b1 !u8-vec) (u8-vec-set-u32 buf (fx- tb 16) p))
+           ((b2 !u8-vec) (u8-vec-set-u32 b1 (fx- tb 12) lit))
+           ((b3 !u8-vec) (u8-vec-set-u32 b2 (fx- tb 8) op)))
+      (u8-vec-set-u32 b3 (fx- tb 4) d)))
+
+  ;; Inline 32-byte XOR+CTZ forward match extension starting at +4 (0 calls inside scan-enc-fast!).
+  (defmacro snap-ext32 (s ref p)
+    `(let ((x0# (u64-xor (bytes-u64-at ,s (fx+ ,ref 4)) (bytes-u64-at ,s (fx+ ,p 4)))))
+       (if (not (u64= x0# 0))
+         (fx+ 4 (ctz-byte x0#))
+         (let ((x1# (u64-xor (bytes-u64-at ,s (fx+ ,ref 12)) (bytes-u64-at ,s (fx+ ,p 12)))))
+           (if (not (u64= x1# 0))
+             (fx+ 12 (ctz-byte x1#))
+             (let ((x2# (u64-xor (bytes-u64-at ,s (fx+ ,ref 20)) (bytes-u64-at ,s (fx+ ,p 20)))))
+               (if (not (u64= x2# 0))
+                 (fx+ 20 (ctz-byte x2#))
+                 (let ((x3# (u64-xor (bytes-u64-at ,s (fx+ ,ref 28)) (bytes-u64-at ,s (fx+ ,p 28)))))
+                   (if (not (u64= x3# 0)) (fx+ 28 (ctz-byte x3#)) -1)))))))))
+
+  ;; Leaf 0-BCE PWF-hoisted Snappy encoder over unified !u8-vec buf (output [0..tbase-128), 4 KiB u16 hash table at [tbase..tbase+4096)).
+  ;; Zero !strbuf calls, zero separate !i32-vec alloc, libsnappy skip=32 acceleration, inline 0..32B lits & 4..35B matches!
+  (def- scan-enc-fast! ((s str) (p i64) (lit i64) (snb i64) (flim i64) (tbase i64) (op i64) (buf !u8-vec)) -> !u8-vec
+    (if (or (fx< p 0) (fx> p flim))
+      (exit-snap! buf p lit op 0)
+      (let* ((w (bytes-u32-at s p))
+             (toff (fx+ tbase (snap-hash-off16 w)))
+             (old16 (u8-vec-u16-at buf toff))
+             ((b1 !u8-vec) (u8-vec-set-u16 buf toff (fxand p 65535)))
+             (d (fxand (fx- p old16) 65535))
+             (ref (fx- p d)))
+        (if (or (fx= d 0) (fx< ref 0) (not (fx= (bytes-u32-at s ref) w)))
+          (scan-enc-fast! s (fx+ p (fxshr snb 5)) lit (fx+ snb 1) flim tbase op b1)
+          (let* ((ln (fx- p lit))
+                 (k (snap-ext32 s ref p))
+                 (olim (fx- tbase 128)))
+            (if (or (fx< k 0) (fx> ln 32) (fx< op 0) (fx> op olim) (fx< lit 0) (fx> lit flim))
+              (exit-snap! b1 p lit op d)
+              (let* (((b2 !u8-vec)
+                      (cond
+                        ((fx= ln 0) b1)
+                        ((fx<= ln 7)
+                         (u8-vec-set-u64 b1 op (u64-or (fxshl (fx- ln 1) 2) (u64-shl (bytes-u64-at s lit) 8))))
+                        ((fx<= ln 15)
+                         (let (((c0 !u8-vec) (u8-vec-set-u64 b1 op (u64-or (fxshl (fx- ln 1) 2) (u64-shl (bytes-u64-at s lit) 8)))))
+                           (u8-vec-set-u64 c0 (fx+ op 8) (bytes-u64-at s (fx+ lit 7)))))
+                        (t
+                         (let* (((c0 !u8-vec) (u8-vec-set b1 op (fxshl (fx- ln 1) 2)))
+                                (q0 (fx+ op 1))
+                                ((c1 !u8-vec) (u8-vec-set-u64 c0 q0 (bytes-u64-at s lit)))
+                                ((c2 !u8-vec) (u8-vec-set-u64 c1 (fx+ q0 8) (bytes-u64-at s (fx+ lit 8))))
+                                ((c3 !u8-vec) (u8-vec-set-u64 c2 (fx+ q0 16) (bytes-u64-at s (fx+ lit 16)))))
+                           (u8-vec-set-u64 c3 (fx+ q0 24) (bytes-u64-at s (fx+ lit 24)))))))
+                     (op1 (if (fx= ln 0) op (fx+ (fx+ op 1) ln)))
+                     ((b3 !u8-vec)
+                      (if (and (fx<= k 11) (fx< d 2048))
+                        (u8-vec-set-u16 b2 op1 (fxor (fxor 1 (fxor (fxshl (fx- k 4) 2) (fxshl (fxshr d 8) 5))) (fxshl (fxand d 255) 8)))
+                        (u8-vec-set-u32 b2 op1 (fxor (fxor 2 (fxshl (fx- k 1) 2)) (fxshl d 8)))))
+                     (op2 (fx+ op1 (if (and (fx<= k 11) (fx< d 2048)) 2 3)))
+                     (nx (fx+ p k)))
+                (if (or (fx> nx flim) (fx> op2 olim))
+                  (exit-snap! b3 nx nx op2 0)
+                  (let* ((hp (fx- nx 1))
+                         (toff2 (fx+ tbase (snap-hash-off16 (bytes-u32-at s hp))))
+                         ((b4 !u8-vec) (u8-vec-set-u16 b3 toff2 (fxand hp 65535))))
+                    (scan-enc-fast! s nx nx 32 flim tbase op2 b4))))))))))
+
+  ;; Non-recursive entry wrapper proving ipa-ub bounds (K <= 4096) on s (flim <= len-37) and buf (tbase <= len-4096).
+  (def- enter-snap-enc! ((s str) (p i64) (lit i64) (flim i64) (tbase i64) (op i64) (buf !u8-vec)) -> !u8-vec
+    (let ((sn (len s)) (un (u8-vec-len buf)))
+      (if (and (fx>= sn 37) (fx>= un 4224)
+               (fx>= flim 0) (fx< flim 268435456) (fx<= flim (fx- sn 37))
+               (fx>= tbase 128) (fx< tbase 268435456) (fx<= tbase (fx- un 4096))
+               (fx>= p 0) (fx<= p flim) (fx>= lit 0) (fx<= lit flim) (fx>= op 0) (fx<= op (fx- tbase 128)))
+        (scan-enc-fast! s p lit 32 flim tbase op buf)
+        (exit-snap! buf p lit op 0))))
+
+  ;; Emits trailing literals and freezes buf[0..tot) into a zero-copy string (checks 64 MiB limit).
+  (def- finish-snap! ((s str) (lit i64) (end i64) (op i64) (buf !u8-vec)) -> (r/Result str str)
+    (let* ((ln (fx- end lit))
+           (tot (if (fx<= ln 0) op (fx+ op (fx+ (lit-hdr-len ln) ln))))
+           ((b0 !u8-vec) (ensure-enc! buf op tot)))
+      (if (fx= (u8-vec-len b0) 0)
+        (r/Err (w/string-limit-error))
+        (let (((b1 !u8-vec) (if (fx<= ln 0) b0 (emit-lit-u8! b0 op s lit end))))
+          (r/Ok (freeze-u8! b1 tot))))))
+
+  ;; Outer strictly self-tail-recursive Snappy encoder driver (O(1) Wasm32 stack).
+  (def- scan-enc-outer ((s str) (p i64) (lit i64) (end i64) (flim i64) (op i64) (buf !u8-vec)) -> (r/Result str str)
+    (let ((lim4 (fx- end 4)))
+      (cond
+        ((fx> p lim4) (finish-snap! s lit end op buf))
+        ((fx<= p flim)
+         (let* ((tb (fx- (u8-vec-len buf) 4096))
+                (olim (fx- tb 128))
+                ((b1 !u8-vec) (if (fx<= op olim) (enter-snap-enc! s p lit flim tb op buf) (exit-snap! buf p lit op 0)))
+                (tb1 (fx- (u8-vec-len b1) 4096))
+                (p1 (u8-vec-u32-at b1 (fx- tb1 16)))
+                (lit1 (u8-vec-u32-at b1 (fx- tb1 12)))
+                (op1 (u8-vec-u32-at b1 (fx- tb1 8)))
+                (d1 (u8-vec-u32-at b1 (fx- tb1 4))))
+           (cond
+             ((fx> p1 lim4) (finish-snap! s lit1 end op1 b1))
+             ((fx> d1 0)
+              (let* ((ref (fx- p1 d1))
+                     (nx (match-end s (fx+ ref 4) (fx+ p1 4) end))
+                     (ln (fx- p1 lit1))
+                     (k (fx- nx p1))
+                     (lbytes (if (fx<= ln 0) 0 (fx+ (lit-hdr-len ln) ln)))
+                     (cbytes (copy-cmd-len d1 k))
+                     (tot (fx+ op1 (fx+ lbytes cbytes)))
+                     ((b2 !u8-vec) (ensure-enc! b1 op1 tot)))
+                (if (fx= (u8-vec-len b2) 0)
+                  (r/Err (w/string-limit-error))
+                  (let* (((b3 !u8-vec) (if (fx<= ln 0) b2 (emit-lit-u8! b2 op1 s lit1 p1)))
+                         ((b4 !u8-vec) (emit-copy-u8! b3 (fx+ op1 lbytes) d1 k))
+                         (tb2 (fx- (u8-vec-len b4) 4096))
+                         ((b5 !u8-vec)
+                          (if (fx> nx lim4) b4
+                            (let ((hp (fx- nx 1)))
+                              (u8-vec-set-u16 b4 (fx+ tb2 (snap-hash-off16 (bytes-u32-at s hp))) (fxand hp 65535))))))
+                    (scan-enc-outer s nx nx end flim tot b5)))))
+             ((fx> op1 (w/string-limit)) (r/Err (w/string-limit-error)))
+             ((fx> op1 olim)
+              (let (((b2 !u8-vec) (ensure-enc! b1 op1 (if (fx> (fx+ op1 65536) (w/string-limit)) (w/string-limit) (fx+ op1 65536)))))
+                (if (fx= (u8-vec-len b2) 0) (r/Err (w/string-limit-error))
+                  (scan-enc-outer s p1 lit1 end flim op1 b2))))
+             (t (scan-enc-outer s p1 lit1 end flim op1 b1)))))
+        (t
+         (let* ((tb (fx- (u8-vec-len buf) 4096))
+                (w (bytes-u32-at s p))
+                (toff (fx+ tb (snap-hash-off16 w)))
+                (old16 (u8-vec-u16-at buf toff))
+                ((b1 !u8-vec) (u8-vec-set-u16 buf toff (fxand p 65535)))
+                (d (fxand (fx- p old16) 65535))
+                (ref (fx- p d)))
+           (if (and (fx> d 0) (fx>= ref 0) (fx= (bytes-u32-at s ref) w))
+             (let* ((nx (match-end s (fx+ ref 4) (fx+ p 4) end))
+                    (ln (fx- p lit))
+                    (k (fx- nx p))
+                    (lbytes (if (fx<= ln 0) 0 (fx+ (lit-hdr-len ln) ln)))
+                    (cbytes (copy-cmd-len d k))
+                    (tot (fx+ op (fx+ lbytes cbytes)))
+                    ((b2 !u8-vec) (ensure-enc! b1 op tot)))
+               (if (fx= (u8-vec-len b2) 0) (r/Err (w/string-limit-error))
+                 (let* (((b3 !u8-vec) (if (fx<= ln 0) b2 (emit-lit-u8! b2 op s lit p)))
+                        ((b4 !u8-vec) (emit-copy-u8! b3 (fx+ op lbytes) d k)))
+                   (scan-enc-outer s nx nx end flim tot b4))))
+             (scan-enc-outer s (fx+ p 1) lit end flim op b1)))))))
+
+  ;; Compresses s into one raw Snappy block with zero !strbuf allocations and zero-copy freeze.
+  (def compress ((s str)) -> (r/Result str str)
+    (let ((n (len s)))
+      (cond
+        ((fx> n (w/string-limit)) (r/Err (w/string-limit-error)))
+        ((fx= n 0) (r/Ok (bytes-byte 0)))
+        (t
+         (let* ((init (if (fx<= n 4096) (fx+ 32 (fx+ n (fxshr n 5)))
+                        (let ((est (fx+ 64 (fx+ (fxshr n 1) (fxshr n 3)))))
+                          (if (fx> est 16777216) 16777216 est))))
+                (hl (uvar-len n))
+                ((b0 !u8-vec) (write-uvar! (u8-vec-make (fx+ init 4224) 0) 0 n)))
+           (scan-enc-outer s 0 0 n (fx- n 37) hl b0)))))))

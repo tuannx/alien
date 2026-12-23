@@ -732,29 +732,37 @@
       (if (fx< n 0) (res/Err "cidr: expected a proper list of at most 262144 CIDRs")
         (res/Ok (sweep (sort-blocks blocks n) nil)))))
 
-  ;; A Patricia node has a route, two children, or both; unary unrouted nodes are compressed.
-  (struct (LpmNode a) (net Cidr) (route (? (res/Option a)))
-    (lo (? (LpmNode a))) (hi (? (LpmNode a))) (count i64))
+  ;; Flat Patricia node parameterized by raw payload b (instantiated at (res/Option a) in LpmTrie so inner loops
+  ;; erase Option ADT guards completely while remaining 100% --strict-types clean with zero `any`).
+  (struct (LpmNode b) (pw0 i64) (w1 i64) (w2 i64) (w3 i64) (route (? b))
+    (lo (? (LpmNode b))) (hi (? (LpmNode b))) (count i64))
 
   ;; Keep separate roots so IPv4, IPv6 and their default routes never collide.
-  (struct (LpmTrie a) (v4 (? (LpmNode a))) (v6 (? (LpmNode a))))
+  (struct (LpmTrie a) (v4 (? (LpmNode (res/Option a)))) (v6 (? (LpmNode (res/Option a)))))
 
   ;; Start with no default route in either family.
   (def (lpm-empty a) () -> (LpmTrie a)
     (make-lpmtrie nil nil))
 
   ;; Null children contribute no routes.
-  (def- (node-size a) ((n (? (LpmNode a)))) -> i64
+  (def- (node-size b) ((n (? (LpmNode b)))) -> i64
     (if (null n) 0 (lpmnode-count n)))
 
   ;; Cache subtree cardinality so size is O(1), even after route replacement.
   (def (lpm-size a) ((trie (LpmTrie a))) -> i64
     (fx+ (node-size (lpmtrie-v4 trie)) (node-size (lpmtrie-v6 trie))))
 
-  ;; Construct a node and recalculate its count from shared children.
-  (def- (join-node a) ((net Cidr) (route (? (res/Option a))) (lo (? (LpmNode a))) (hi (? (LpmNode a))))
-    -> (LpmNode a)
-    (make-lpmnode net route lo hi (fx+ (if (null route) 0 1) (fx+ (node-size lo) (node-size hi)))))
+  ;; Construct a flat node and recalculate its count from shared children.
+  (def- (join-node b) ((pw0 i64) (w1 i64) (w2 i64) (w3 i64) (route (? b))
+                       (lo (? (LpmNode b))) (hi (? (LpmNode b)))) -> (LpmNode b)
+    (make-lpmnode pw0 w1 w2 w3 route lo hi (fx+ (if (null route) 0 1) (fx+ (node-size lo) (node-size hi)))))
+
+  ;; Pack prefix length p (0..128) and unsigned 32-bit word w0 into one 40-bit fixnum.
+  (def- pack-pw0 ((p i64) (w0 i64)) -> i64 (fxor (fxshl p 32) w0))
+
+  ;; Reconstruct an IpAddr from a flat node's inline words for cold fork-bit/mask helpers.
+  (def- (node-ip b) ((n (LpmNode b)) (width IpWidth)) -> IpAddr
+    (make-ipaddr width (fxand (lpmnode-pw0 n) 4294967295) (lpmnode-w1 n) (lpmnode-w2 n) (lpmnode-w3 n)))
 
   ;; Binary search for the branch bit when prefixes disagree before the shorter length.
   (def- fork-bit ((a IpAddr) (b IpAddr) (lo i64) (hi i64)) -> i64
@@ -763,39 +771,66 @@
         (if (prefix-matches? a b m) (fork-bit a b m hi) (fork-bit a b lo m)))))
 
   ;; Zipper frame for O(1)-stack persistent Patricia insert and delete on 128-bit IPv6 tries.
-  (struct (LpmZip a) (net Cidr) (route (? (res/Option a))) (sib (? (LpmNode a))) (go-hi bool))
+  (struct (LpmZip b) (pw0 i64) (w1 i64) (w2 i64) (w3 i64) (route (? b)) (sib (? (LpmNode b))) (go-hi bool))
 
   ;; Rebuilds ancestor Patricia nodes along an insert zipper in O(1) call stack.
-  (def- (zip-insert a) ((z (list (LpmZip a))) (child (LpmNode a))) -> (LpmNode a)
+  (def- (zip-insert b) ((z (list (LpmZip b))) (child (LpmNode b))) -> (LpmNode b)
     (if (null z) child
       (let ((f (car z)))
         (zip-insert (cdr z)
           (if (lpmzip-go-hi f)
-            (join-node (lpmzip-net f) (lpmzip-route f) (lpmzip-sib f) child)
-            (join-node (lpmzip-net f) (lpmzip-route f) child (lpmzip-sib f)))))))
+            (join-node (lpmzip-pw0 f) (lpmzip-w1 f) (lpmzip-w2 f) (lpmzip-w3 f) (lpmzip-route f) (lpmzip-sib f) child)
+            (join-node (lpmzip-pw0 f) (lpmzip-w1 f) (lpmzip-w2 f) (lpmzip-w3 f) (lpmzip-route f) child (lpmzip-sib f)))))))
 
-  ;; Tail-recursive descent for insert-node accumulating ancestors onto z.
-  (def- (insert-loop a) ((old (? (LpmNode a))) (net Cidr) (route (res/Option a)) (z (list (LpmZip a)))) -> (LpmNode a)
-    (if (null old) (zip-insert z (join-node net route nil nil))
-      (let* ((prev (lpmnode-net old)) (p (cidr-prefix prev)) (q (cidr-prefix net))
-             (x (cidr-addr prev)) (y (cidr-addr net)) (short (if (fx< p q) p q))
-             (lo (lpmnode-lo old)) (hi (lpmnode-hi old)) (saved (lpmnode-route old)))
-        (if (prefix-matches? x y short)
-          (cond
-            ((fx= p q)
-             (zip-insert z (lpmnode-with-route (lpmnode-with-count old
-                                                 (fx+ (lpmnode-count old) (if (null saved) 1 0))) route)))
-            ((fx< p q)
-             (if (one-at? y p)
-               (insert-loop hi net route (cons (make-lpmzip prev saved lo t) z))
-               (insert-loop lo net route (cons (make-lpmzip prev saved hi nil) z))))
-            ((one-at? x q) (zip-insert z (join-node net route nil old)))
-            (t (zip-insert z (join-node net route old nil))))
-          (let* ((at-bit (fork-bit x y 0 short)) (parent (block x at-bit)) (leaf (join-node net route nil nil)))
-            (zip-insert z (if (one-at? y at-bit) (join-node parent nil old leaf) (join-node parent nil leaf old))))))))
+  ;; Inline prefix match of flat LpmNode inline words against four register words (zero Cidr/IpAddr derefs).
+  (defmacro v6-match-node! (nd nw0 w0 w1 w2 w3 p)
+    `(let ((vm--p ,p))
+       (cond
+         ((fx<= vm--p 32) (or (fx= vm--p 0) (fx= (fxshr (fxxor ,nw0 ,w0) (fx- 32 vm--p)) 0)))
+         ((fx<= vm--p 64)
+          (and (fx= ,nw0 ,w0)
+               (fx= (fxshr (fxxor (lpmnode-w1 ,nd) ,w1) (fx- 64 vm--p)) 0)))
+         ((fx<= vm--p 96)
+          (and (fx= ,nw0 ,w0) (fx= (lpmnode-w1 ,nd) ,w1)
+               (fx= (fxshr (fxxor (lpmnode-w2 ,nd) ,w2) (fx- 96 vm--p)) 0)))
+         (t (and (fx= ,nw0 ,w0) (fx= (lpmnode-w1 ,nd) ,w1) (fx= (lpmnode-w2 ,nd) ,w2)
+                 (fx= (fxshr (fxxor (lpmnode-w3 ,nd) ,w3) (fx- 128 vm--p)) 0))))))
+
+  ;; Tail-recursive descent for insert-node accumulating ancestors onto z (zero IpAddr alloc on non-forking hops).
+  (def- (insert-loop b) ((old (? (LpmNode b))) (net Cidr) (route b) (z (list (LpmZip b)))) -> (LpmNode b)
+    (let* ((y (cidr-addr net)) (q (cidr-prefix net))
+           (yw0 (ipaddr-w0 y)) (yw1 (ipaddr-w1 y)) (yw2 (ipaddr-w2 y)) (yw3 (ipaddr-w3 y))
+           (npw0 (pack-pw0 q yw0)))
+      (if (null old)
+        (zip-insert z (join-node npw0 yw1 yw2 yw3 route nil nil))
+        (let* ((opw0 (lpmnode-pw0 old)) (p (fxshr opw0 32)) (ow0 (fxand opw0 4294967295))
+               (ow1 (lpmnode-w1 old)) (ow2 (lpmnode-w2 old)) (ow3 (lpmnode-w3 old))
+               (short (if (fx< p q) p q))
+               (lo (lpmnode-lo old)) (hi (lpmnode-hi old)) (saved (lpmnode-route old)))
+          (if (v6-match-node! old ow0 yw0 yw1 yw2 yw3 short)
+            (cond
+              ((fx= p q)
+               (zip-insert z (lpmnode-with-route (lpmnode-with-count old
+                                                   (fx+ (lpmnode-count old) (if (null saved) 1 0))) route)))
+              ((fx< p q)
+               (if (one-at? y p)
+                 (insert-loop hi net route (cons (make-lpmzip opw0 ow1 ow2 ow3 saved lo t) z))
+                 (insert-loop lo net route (cons (make-lpmzip opw0 ow1 ow2 ow3 saved hi nil) z))))
+              ((let ((wd (cond ((fx< q 32) ow0) ((fx< q 64) ow1) ((fx< q 96) ow2) (t ow3))))
+                 (fx= (fxand (fxshr wd (fx- 31 (fxand q 31))) 1) 1))
+               (zip-insert z (join-node npw0 yw1 yw2 yw3 route nil old)))
+              (t (zip-insert z (join-node npw0 yw1 yw2 yw3 route old nil))))
+            (let* ((x (node-ip old (ipaddr-width y)))
+                   (at-bit (fork-bit x y 0 short))
+                   (pa (network-end x at-bit 0))
+                   (ppw0 (pack-pw0 at-bit (ipaddr-w0 pa)))
+                   (leaf (join-node npw0 yw1 yw2 yw3 route nil nil)))
+              (zip-insert z (if (one-at? y at-bit)
+                              (join-node ppw0 (ipaddr-w1 pa) (ipaddr-w2 pa) (ipaddr-w3 pa) nil old leaf)
+                              (join-node ppw0 (ipaddr-w1 pa) (ipaddr-w2 pa) (ipaddr-w3 pa) nil leaf old)))))))))
 
   ;; Insert by replacing, descending, creating a routed ancestor, or forking at a differing bit in O(1) call stack.
-  (def- (insert-node a) ((old (? (LpmNode a))) (net Cidr) (route (res/Option a))) -> (LpmNode a)
+  (def- (insert-node b) ((old (? (LpmNode b))) (net Cidr) (route b)) -> (LpmNode b)
     (insert-loop old net route nil))
 
   ;; Install or replace a payload, without changing any previously returned trie.
@@ -805,76 +840,39 @@
         (lpmtrie-with-v4 trie (insert-node (lpmtrie-v4 trie) net route))
         (lpmtrie-with-v6 trie (insert-node (lpmtrie-v6 trie) net route)))))
 
-  ;; Specialized IPv4 Patricia lookup keeping the 32-bit address word in a register.
-  (def- (lookup-v4 a) ((n (? (LpmNode a))) (w0 i64) (known i64) (best (res/Option a))) -> (res/Option a)
+  ;; Parametric IPv4 Patricia lookup with flat inline pw0 and erased (? b) route (zero Cidr/IpAddr/Option guards).
+  (def- (lookup-v4 b) ((n (? (LpmNode b))) (w0 i64) (known i64) (best (? b))) -> (? b)
     (if (null n) best
-      (let* ((net (lpmnode-net n)) (p (cidr-prefix net)))
-        (if (and (fx> p known) (fx> p 0) (not (fx= (fxshr (fxxor (ipaddr-w0 (cidr-addr net)) w0) (fx- 32 p)) 0)))
+      (let* ((pw0 (lpmnode-pw0 n)) (p (fxshr pw0 32)))
+        (if (and (fx> p known) (not (fx= (fxshr (fxxor (fxand pw0 4294967295) w0) (fx- 32 p)) 0)))
           best
           (let* ((route (lpmnode-route n)) (next (if (null route) best route)))
             (if (fx= p 32) next
               (lookup-v4 (if (fx= (fxand (fxshr w0 (fx- 31 p)) 1) 1) (lpmnode-hi n) (lpmnode-lo n))
                 w0 (fx+ p 1) next)))))))
 
-  ;; Inline prefix match of an IPv6 node address against four register words.
-  (defmacro v6-match! (na w0 w1 w2 w3 p)
-    `(let ((vm--a ,na) (vm--p ,p))
-       (cond
-         ((fx<= vm--p 32) (or (fx= vm--p 0) (fx= (fxshr (fxxor (ipaddr-w0 vm--a) ,w0) (fx- 32 vm--p)) 0)))
-         ((fx<= vm--p 64)
-          (and (fx= (ipaddr-w0 vm--a) ,w0)
-               (fx= (fxshr (fxxor (ipaddr-w1 vm--a) ,w1) (fx- 64 vm--p)) 0)))
-         ((fx<= vm--p 96)
-          (and (fx= (ipaddr-w0 vm--a) ,w0) (fx= (ipaddr-w1 vm--a) ,w1)
-               (fx= (fxshr (fxxor (ipaddr-w2 vm--a) ,w2) (fx- 96 vm--p)) 0)))
-         (t (and (fx= (ipaddr-w0 vm--a) ,w0) (fx= (ipaddr-w1 vm--a) ,w1) (fx= (ipaddr-w2 vm--a) ,w2)
-                 (fx= (fxshr (fxxor (ipaddr-w3 vm--a) ,w3) (fx- 128 vm--p)) 0))))))
-
-  ;; Specialized IPv6 Patricia lookup keeping all four address words in registers.
-  (def- (lookup-v6 a) ((n (? (LpmNode a))) (w0 i64) (w1 i64) (w2 i64) (w3 i64) (known i64)
-                       (best (res/Option a))) -> (res/Option a)
+  ;; 6-register zero-spill parametric IPv6 Patricia lookup (kw0=(known<<32)|w0, zero Cidr/IpAddr/Option guards).
+  (def- (lookup-v6 b) ((n (? (LpmNode b))) (kw0 i64) (w1 i64) (w2 i64) (w3 i64) (best (? b))) -> (? b)
     (if (null n) best
-      (let* ((net (lpmnode-net n)) (p (cidr-prefix net)))
-        (if (and (fx> p known) (not (v6-match! (cidr-addr net) w0 w1 w2 w3 p)))
+      (let* ((pw0 (lpmnode-pw0 n)) (p (fxshr pw0 32)) (w0 (fxand kw0 4294967295)))
+        (if (and (fx> p (fxshr kw0 32)) (not (v6-match-node! n (fxand pw0 4294967295) w0 w1 w2 w3 p)))
           best
           (let* ((route (lpmnode-route n)) (next (if (null route) best route)))
             (if (fx= p 128) next
               (let ((wd (cond ((fx< p 32) w0) ((fx< p 64) w1) ((fx< p 96) w2) (t w3))))
                 (lookup-v6 (if (fx= (fxand (fxshr wd (fx- 31 (fxand p 31))) 1) 1) (lpmnode-hi n) (lpmnode-lo n))
-                  w0 w1 w2 w3 (fx+ p 1) next))))))))
-
-  ;; Zero-alloc IPv4 LPM lookup returning payload directly or default on miss.
-  (def- (lookup-v4-or a) ((n (? (LpmNode a))) (w0 i64) (known i64) (best a)) -> a
-    (if (null n) best
-      (let* ((net (lpmnode-net n)) (p (cidr-prefix net)))
-        (if (and (fx> p known) (fx> p 0) (not (fx= (fxshr (fxxor (ipaddr-w0 (cidr-addr net)) w0) (fx- 32 p)) 0)))
-          best
-          (let* ((route (lpmnode-route n))
-                 (next (if (null route) best (match route ((res/Some x) x) ((res/None) best)))))
-            (if (fx= p 32) next
-              (lookup-v4-or (if (fx= (fxand (fxshr w0 (fx- 31 p)) 1) 1) (lpmnode-hi n) (lpmnode-lo n))
-                w0 (fx+ p 1) next)))))))
-
-  ;; Zero-alloc IPv6 LPM lookup returning payload directly or default on miss.
-  (def- (lookup-v6-or a) ((n (? (LpmNode a))) (w0 i64) (w1 i64) (w2 i64) (w3 i64) (known i64) (best a)) -> a
-    (if (null n) best
-      (let* ((net (lpmnode-net n)) (p (cidr-prefix net)))
-        (if (and (fx> p known) (not (v6-match! (cidr-addr net) w0 w1 w2 w3 p)))
-          best
-          (let* ((route (lpmnode-route n))
-                 (next (if (null route) best (match route ((res/Some x) x) ((res/None) best)))))
-            (if (fx= p 128) next
-              (let ((wd (cond ((fx< p 32) w0) ((fx< p 64) w1) ((fx< p 96) w2) (t w3))))
-                (lookup-v6-or (if (fx= (fxand (fxshr wd (fx- 31 (fxand p 31))) 1) 1) (lpmnode-hi n) (lpmnode-lo n))
-                  w0 w1 w2 w3 (fx+ p 1) next))))))))
+                  (fxor (fxshl (fx+ p 1) 32) w0) w1 w2 w3 next))))))))
 
   ;; Zero-alloc IPv4 longest-prefix match returning the matched route or default on miss.
   (def (lpm-lookup-v4-or a) ((trie (LpmTrie a)) (w0 i64) (default a)) -> a
-    (lookup-v4-or (lpmtrie-v4 trie) w0 0 default))
+    (let ((hit (lookup-v4 (lpmtrie-v4 trie) w0 0 nil)))
+      (if (null hit) default (match hit ((res/Some x) x) ((res/None) default)))))
 
-  ;; Zero-alloc IPv6 longest-prefix match returning the matched route or default on miss.
+  ;; Zero-alloc IPv6 longest-prefix match returning the matched route or default on miss (masks all 4 u32 words like lpm-flat-lookup-v6).
   (def (lpm-lookup-v6-or a) ((trie (LpmTrie a)) (w0 i64) (w1 i64) (w2 i64) (w3 i64) (default a)) -> a
-    (lookup-v6-or (lpmtrie-v6 trie) w0 w1 w2 w3 0 default))
+    (let ((hit (lookup-v6 (lpmtrie-v6 trie) (fxand w0 4294967295) (fxand w1 4294967295)
+                 (fxand w2 4294967295) (fxand w3 4294967295) nil)))
+      (if (null hit) default (match hit ((res/Some x) x) ((res/None) default)))))
 
   ;; Compiled flat L1-resident multi-bit Patricia LPM tables for i64 route payloads:
   ;;   v4: i32-vec stride 6 -> (w0_s32, 32-p, -(disp-base+1) or lo, hi, miss-r, eff-r)
@@ -885,7 +883,7 @@
                   (v6 i32-vec) (d6 i32-vec) (r6 i64-vec) (default-val i64))
 
   ;; O(1)-stack worklist counter for persistent LpmNode subtrees.
-  (def- (count-lpm-work a) ((stk (list (LpmNode a))) (acc i64)) -> i64
+  (def- (count-lpm-work b) ((stk (list (LpmNode b))) (acc i64)) -> i64
     (if (null stk) acc
       (let* ((n (car stk)) (lo (lpmnode-lo n)) (hi (lpmnode-hi n))
              (s1 (if (null hi) (cdr stk) (cons hi (cdr stk))))
@@ -893,14 +891,14 @@
         (count-lpm-work s2 (fx+ acc 1)))))
 
   ;; Count total nodes in a persistent LpmNode subtree in O(1) call stack.
-  (def- (count-lpm-nodes a) ((n (? (LpmNode a)))) -> i64
+  (def- (count-lpm-nodes b) ((n (? (LpmNode b)))) -> i64
     (if (null n) 0 (count-lpm-work (list n) 0)))
 
   ;; Worklist item pairing an assigned flat table index, its LpmNode, and nearest routed ancestor id.
-  (struct FlatJob (idx i64) (node (LpmNode i64)) (miss-r i64))
+  (struct FlatJob (idx i64) (node (LpmNode (res/Option i64))) (miss-r i64))
 
   ;; Worklist item for O(1)-stack pre-order 8-bit dispatch horizon expansion.
-  (struct HorizJob (node (LpmNode i64)) (miss-r i64))
+  (struct HorizJob (node (LpmNode (res/Option i64))) (miss-r i64))
 
   ;; Compiled tables for one address family (i32-vec nodes, 8-bit dispatch blocks, i64 route payloads).
   (struct FamCompiled (nodes i32-vec) (disp i32-vec) (routes i64-vec))
@@ -909,9 +907,14 @@
   (def- u32->s32 ((w i64)) -> i64
     (if (fx>= w 2147483648) (fx- w 4294967296) w))
 
-  ;; Extract 8 bits of addr starting at bit p (requires (p & 31) <= 24 and p <= width - 8).
-  (def- addr-bits8 ((a IpAddr) (p i64)) -> i64
-    (fxand (fxshr (word-at a (fxshr p 5)) (fx- 24 (fxand p 31))) 255))
+  ;; Extract 8 bits of flat LpmNode words starting at bit p (requires (p & 31) <= 24 and p <= width - 8).
+  (def- (node-bits8 b) ((n (LpmNode b)) (p i64)) -> i64
+    (let ((wd (case (fxshr p 5)
+                (0 (fxand (lpmnode-pw0 n) 4294967295))
+                (1 (lpmnode-w1 n))
+                (2 (lpmnode-w2 n))
+                (else (lpmnode-w3 n)))))
+      (fxand (fxshr wd (fx- 24 (fxand p 31))) 255)))
 
   ;; Fill dst[i..end) with val in O(1) call stack.
   (def- fill-i32-range ((dst !i32-vec) (i i64) (end i64) (val i64)) -> !i32-vec
@@ -921,23 +924,28 @@
   (def- fill-routes-rev ((dst !i64-vec) (idx i64) (xs (list i64))) -> !i64-vec
     (if (null xs) dst (fill-routes-rev (i64-vec-set dst idx (car xs)) (fx- idx 1) (cdr xs))))
 
-  ;; Write one packed i32-vec flat node entry for IPv4 (stride 6) or IPv6 (stride 9) with shared head and 4-field tail.
-  (def- write-flat-node ((dst !i32-vec) (is-v6 bool) (me i64) (a IpAddr) (p i64)
+  ;; Write one packed i32-vec flat node entry for IPv4 (stride 6) or IPv6 (stride 9) directly from flat LpmNode fields.
+  (def- write-flat-node ((dst !i32-vec) (is-v6 bool) (me i64) (nd (LpmNode (res/Option i64)))
                          (lo-ch i64) (hi-ch i64) (miss-r i64) (eff-r i64)) -> !i32-vec
-    (let* ((off (if is-v6 (fx+ (fxshl me 3) me) (fx+ (fxshl me 2) (fxshl me 1))))
-           ((d0 !i32-vec) (i32-vec-set dst off (u32->s32 (ipaddr-w0 a))))
+    (let* ((pw0 (lpmnode-pw0 nd)) (p (fxshr pw0 32)) (w0 (fxand pw0 4294967295))
+           (off (if is-v6 (fx+ (fxshl me 3) me) (fx+ (fxshl me 2) (fxshl me 1))))
+           ((d0 !i32-vec) (i32-vec-set dst off (u32->s32 w0)))
            ((d1 !i32-vec)
             (if is-v6
               (i32-vec-set
                 (i32-vec-set
                   (i32-vec-set
-                    (i32-vec-set d0 (fx+ off 1) (u32->s32 (ipaddr-w1 a)))
-                    (fx+ off 2) (u32->s32 (ipaddr-w2 a)))
-                  (fx+ off 3) (u32->s32 (ipaddr-w3 a)))
+                    (i32-vec-set d0 (fx+ off 1) (u32->s32 (lpmnode-w1 nd)))
+                    (fx+ off 2) (u32->s32 (lpmnode-w2 nd)))
+                  (fx+ off 3) (u32->s32 (lpmnode-w3 nd)))
                 (fx+ off 4) p)
               (i32-vec-set d0 (fx+ off 1) (fx- 32 p))))
            (b (if is-v6 (fx+ off 5) (fx+ off 2))))
       (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set d1 b lo-ch) (fx+ b 1) hi-ch) (fx+ b 2) miss-r) (fx+ b 3) eff-r)))
+
+  ;; Unwrap a stored (res/Some i64) route cell in LpmFlat compilation, falling back to defv.
+  (def- unwrap-i64-route ((rt (? (res/Option i64))) (defv i64)) -> i64
+    (if (null rt) defv (match rt ((res/Some x) x) ((res/None) defv))))
 
   ;; O(1)-stack compiler for one family: performs all FBIP writes to dst/disp BEFORE worklist allocations
   ;; so PWF ownership proofs are never killed by intervening l.alloc instructions.
@@ -948,15 +956,15 @@
       ((not (null hstk))
        (let* ((hj (car hstk)) (hrest (cdr hstk)) (c (horizjob-node hj)) (pr (horizjob-miss-r hj))
               (base (fxshr hinfo 8)) (hp (fxand hinfo 255))
-              (net (lpmnode-net c)) (a (cidr-addr net)) (q (cidr-prefix net)) (k (fx- q hp))
-              (b8 (addr-bits8 a hp)) (rt (lpmnode-route c))
+              (q (fxshr (lpmnode-pw0 c) 32)) (k (fx- q hp))
+              (b8 (node-bits8 c hp)) (rt (lpmnode-route c))
               (lo-c (lpmnode-lo c)) (hi-c (lpmnode-hi c)))
          (if (fx>= k 8)
            (let* ((leaf (and (fx= k 8) (null lo-c) (null hi-c)))
                   (has-rt (and leaf (not (null rt))))
                   (val (cond (has-rt rnext) (leaf pr) (t (fx- -1 fnext))))
                   ((disp1 !i32-vec) (i32-vec-set disp (fx+ base b8) val))
-                  (rrev1 (if has-rt (cons (match rt ((res/Some x) x) ((res/None) defv)) rrev) rrev))
+                  (rrev1 (if has-rt (cons (unwrap-i64-route rt defv) rrev) rrev))
                   (fstk1 (if leaf fstk (cons (make-flatjob fnext c pr) fstk))))
              (compile-fam-work fstk1 hrest hinfo (if leaf fnext (fx+ fnext 1)) bnext bcap
                (if has-rt (fx+ rnext 1) rnext) rrev1 is-v6 defv dst disp1))
@@ -967,7 +975,7 @@
                   (cr (if has-rt rnext pr))
                   (rnext1 (if has-rt (fx+ rnext 1) rnext))
                   ((disp1 !i32-vec) (if has-rt (fill-i32-range disp (fx+ base b8-lo) (fx+ (fx+ base b8-lo) cnt) cr) disp))
-                  (rrev1 (if has-rt (cons (match rt ((res/Some x) x) ((res/None) defv)) rrev) rrev))
+                  (rrev1 (if has-rt (cons (unwrap-i64-route rt defv) rrev) rrev))
                   (h1 (if (null hi-c) hrest (cons (make-horizjob hi-c cr) hrest)))
                   (h2 (if (null lo-c) h1 (cons (make-horizjob lo-c cr) h1))))
              (compile-fam-work fstk h2 hinfo fnext bnext bcap rnext1 rrev1 is-v6 defv dst disp1)))))
@@ -980,9 +988,7 @@
               (me (flatjob-idx job))
               (n (flatjob-node job))
               (miss-r (flatjob-miss-r job))
-              (net (lpmnode-net n))
-              (a (cidr-addr net))
-              (p (cidr-prefix net))
+              (p (fxshr (lpmnode-pw0 n) 32))
               (rt (lpmnode-route n))
               (has-rt (not (null rt)))
               (eff-r (if has-rt rnext miss-r))
@@ -1005,9 +1011,9 @@
                   ((null hi-n) 16777215)
                   (t fnext1)))
               (fnext2 (if (or use-disp (null hi-n)) fnext1 (fx+ fnext1 1)))
-              ((dst1 !i32-vec) (write-flat-node dst is-v6 me a p lo-ch hi-ch miss-r eff-r))
+              ((dst1 !i32-vec) (write-flat-node dst is-v6 me n lo-ch hi-ch miss-r eff-r))
               ((disp1 !i32-vec) (if use-disp (fill-i32-range disp bnext (fx+ bnext 256) eff-r) disp))
-              (rrev1 (if has-rt (cons (match rt ((res/Some x) x) ((res/None) defv)) rrev) rrev)))
+              (rrev1 (if has-rt (cons (unwrap-i64-route rt defv) rrev) rrev)))
          (if use-disp
            (let* ((h1 (if (null hi-n) nil (list (make-horizjob hi-n eff-r))))
                   (h2 (if (null lo-n) h1 (cons (make-horizjob lo-n eff-r) h1))))
@@ -1018,7 +1024,7 @@
 
   ;; Compile one family subtree into packed i32-vec Patricia + bounded O(N) 8-bit dispatch tables.
   ;; Always emits at least 1 root node (empty trie -> p=0 terminal root) so lookup needs zero empty checks.
-  (def- compile-fam ((root (? (LpmNode i64))) (n i64) (is-v6 bool) (defv i64)) -> FamCompiled
+  (def- compile-fam ((root (? (LpmNode (res/Option i64)))) (n i64) (is-v6 bool) (defv i64)) -> FamCompiled
     (if (or (null root) (fx= n 0))
       (let* ((b (if is-v6 5 2))
              ((n0 !i32-vec) (i32-vec-make (if is-v6 9 6) 0))
@@ -1106,43 +1112,47 @@
     (flat-v6-loop f 0 (fxand w0 4294967295) (fxand w1 4294967295)
       (fxand w2 4294967295) (fxand w3 4294967295)))
 
-  ;; Longest-prefix match with at most one visit per bit; None on a miss, Some even for nil.
+  ;; Longest-prefix match with at most one visit per bit; None on a miss, Some even for nil (zero alloc on hits).
   (def (lpm-lookup a) ((trie (LpmTrie a)) (addr IpAddr)) -> (res/Option a)
-    (if (fx= (ipaddr-width addr) 32)
-      (lookup-v4 (lpmtrie-v4 trie) (ipaddr-w0 addr) 0 (res/None))
-      (lookup-v6 (lpmtrie-v6 trie) (ipaddr-w0 addr) (ipaddr-w1 addr) (ipaddr-w2 addr) (ipaddr-w3 addr) 0 (res/None))))
+    (let ((hit (if (fx= (ipaddr-width addr) 32)
+                 (lookup-v4 (lpmtrie-v4 trie) (ipaddr-w0 addr) 0 nil)
+                 (lookup-v6 (lpmtrie-v6 trie) (ipaddr-w0 addr) (ipaddr-w1 addr) (ipaddr-w2 addr) (ipaddr-w3 addr) nil))))
+      (if (null hit) (res/None) hit)))
 
   ;; Prune a vanished route's branch if no second child keeps it necessary.
-  (def- (prune-node a) ((net Cidr) (route (? (res/Option a))) (lo (? (LpmNode a))) (hi (? (LpmNode a))))
-    -> (? (LpmNode a))
+  (def- (prune-node b) ((pw0 i64) (w1 i64) (w2 i64) (w3 i64) (route (? b))
+                        (lo (? (LpmNode b))) (hi (? (LpmNode b)))) -> (? (LpmNode b))
     (cond
-      ((not (null route)) (join-node net route lo hi))
+      ((not (null route)) (join-node pw0 w1 w2 w3 route lo hi))
       ((null lo) hi)
       ((null hi) lo)
-      (t (join-node net nil lo hi))))
+      (t (join-node pw0 w1 w2 w3 nil lo hi))))
 
   ;; Rebuilds ancestor Patricia nodes along a delete zipper, pruning redundant branches in O(1) call stack.
-  (def- (zip-delete a) ((z (list (LpmZip a))) (child (? (LpmNode a)))) -> (? (LpmNode a))
+  (def- (zip-delete b) ((z (list (LpmZip b))) (child (? (LpmNode b)))) -> (? (LpmNode b))
     (if (null z) child
       (let ((f (car z)))
         (zip-delete (cdr z)
           (if (lpmzip-go-hi f)
-            (prune-node (lpmzip-net f) (lpmzip-route f) (lpmzip-sib f) child)
-            (prune-node (lpmzip-net f) (lpmzip-route f) child (lpmzip-sib f)))))))
+            (prune-node (lpmzip-pw0 f) (lpmzip-w1 f) (lpmzip-w2 f) (lpmzip-w3 f) (lpmzip-route f) (lpmzip-sib f) child)
+            (prune-node (lpmzip-pw0 f) (lpmzip-w1 f) (lpmzip-w2 f) (lpmzip-w3 f) (lpmzip-route f) child (lpmzip-sib f)))))))
 
   ;; Tail-recursive descent for delete-node accumulating ancestors onto z.
-  (def- (delete-loop a) ((old (? (LpmNode a))) (net Cidr) (z (list (LpmZip a)))) -> (? (LpmNode a))
+  (def- (delete-loop b) ((old (? (LpmNode b))) (net Cidr) (z (list (LpmZip b)))) -> (? (LpmNode b))
     (if (null old) (zip-delete z nil)
-      (let* ((prev (lpmnode-net old)) (p (cidr-prefix prev)) (q (cidr-prefix net))
+      (let* ((opw0 (lpmnode-pw0 old)) (p (fxshr opw0 32)) (q (cidr-prefix net))
+             (ow0 (fxand opw0 4294967295)) (ow1 (lpmnode-w1 old)) (ow2 (lpmnode-w2 old)) (ow3 (lpmnode-w3 old))
+             (y (cidr-addr net))
              (lo (lpmnode-lo old)) (hi (lpmnode-hi old)) (route (lpmnode-route old)))
         (cond
-          ((not (cidr-contains-cidr? prev net)) (zip-delete z old))
-          ((fx= p q) (zip-delete z (prune-node prev nil lo hi)))
-          ((one-at? (cidr-addr net) p) (delete-loop hi net (cons (make-lpmzip prev route lo t) z)))
-          (t (delete-loop lo net (cons (make-lpmzip prev route hi nil) z)))))))
+          ((or (fx> p q) (not (v6-match-node! old ow0 (ipaddr-w0 y) (ipaddr-w1 y) (ipaddr-w2 y) (ipaddr-w3 y) p)))
+           (zip-delete z old))
+          ((fx= p q) (zip-delete z (prune-node opw0 ow1 ow2 ow3 nil lo hi)))
+          ((one-at? y p) (delete-loop hi net (cons (make-lpmzip opw0 ow1 ow2 ow3 route lo t) z)))
+          (t (delete-loop lo net (cons (make-lpmzip opw0 ow1 ow2 ow3 route hi nil) z)))))))
 
   ;; Remove only an exact prefix; keep descendants and merge away redundant branches in O(1) call stack.
-  (def- (delete-node a) ((old (? (LpmNode a))) (net Cidr)) -> (? (LpmNode a))
+  (def- (delete-node b) ((old (? (LpmNode b))) (net Cidr)) -> (? (LpmNode b))
     (delete-loop old net nil))
 
   ;; Return a new table without the route, or an equivalent table when it was absent.

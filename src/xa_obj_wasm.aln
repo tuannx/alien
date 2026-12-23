@@ -401,82 +401,75 @@
 ;;; - direct call targets are collected so `xa-obj-wasm-pp-shake` can drop functions no export, table slot or
 ;;;   start function reaches, renumbering every call.
 
-;; Immediate shape of an opcode: 0 none, 1 one LEB, 2 two LEBs, 3 one raw byte, 4 and 8 raw bytes, 9 br_table,
-;; 10 the 0xFC prefix, 11 the 0xFD prefix, -1 unknown.
+;; O(1) 256B ASCII LUT for immediate shape of opcode `op`: 0 none, 1 one LEB, 2 two LEBs, 3 one raw byte,
+;; 4 and 8 raw bytes, 9 br_table, 10 the 0xFC prefix, 11 the 0xFD prefix, -1 unknown.
 (def- xa-obj-wasm-pp-shape (op)
-  (cond
-    ((or (fx<= op 1) (fx= op 5) (fx= op 11) (fx= op 15) (fx= op 25) (fx= op 26) (fx= op 27)) 0)
-    ((or (and (fx>= op 2) (fx<= op 4)) (fx= op 6)) 1)
-    ((or (and (fx>= op 7) (fx<= op 9)) (fx= op 12) (fx= op 13) (fx= op 16) (fx= op 18)) 1)
-    ((fx= op 14) 9)
-    ((or (fx= op 17) (fx= op 19)) 2)
-    ((and (fx>= op 32) (fx<= op 38)) 1)
-    ((and (fx>= op 40) (fx<= op 62)) 2)
-    ((or (fx= op 63) (fx= op 64)) 3)
-    ((or (fx= op 65) (fx= op 66)) 1)
-    ((fx= op 67) 4)
-    ((fx= op 68) 8)
-    ((and (fx>= op 69) (fx<= op 196)) 0)
-    ((fx= op 208) 3)
-    ((fx= op 209) 0)
-    ((fx= op 210) 1)
-    ((fx= op 252) 10)
-    ((fx= op 253) 11)
-    (t -1)))
+  (if (or (fx< op 0) (fx>= op 256))
+    -1
+    (fx- (char-code-at "0011101111/011901212/////000////1111111/2222222222222222222222233114800000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000///////////301/////////////////////////////////////////:;//" op) 48)))
+;; Zero-alloc single-value unsigned LEB128 decoder returning the exact decoded integer (arbitrary seeds & widths).
+(def xa-obj-wasm-pp-uleb-val (xs v sh)
+  (let ((b (car xs)))
+    (if (fx= (fxand b 128) 0)
+      (cond ((and (eq v 0) (eq sh 1)) b) ((and (>= v 0) (<= v 1125899906842624) (> sh 0) (< sh 268435456)) (fx+ v (fx* b sh))) (t (+ v (* b sh))))
+      (let ((ok (and (>= v 0) (<= v 1125899906842624) (> sh 0) (< sh 268435456))))
+        (xa-obj-wasm-pp-uleb-val (cdr xs) (if ok (fx+ v (fx* (fxand b 127) sh)) (+ v (* (fxand b 127) sh))) (if ok (fxshl sh 7) (* sh 128)))))))
 ;; Read one unsigned LEB128 from a forward byte list, returning (value . rest).
 (def xa-obj-wasm-pp-uleb (xs v sh)
   (let ((b (car xs)))
     (if (fx= (fxand b 128) 0)
-      (cons (+ v (* b sh)) (cdr xs))
-      (xa-obj-wasm-pp-uleb (cdr xs) (+ v (* (fxand b 127) sh)) (* sh 128)))))
-;; Copy one LEB128 (signed or unsigned) from xs onto the reversed accumulator, returning (rest . acc).
+      (cons (cond ((and (eq v 0) (eq sh 1)) b) ((and (>= v 0) (<= v 1125899906842624) (> sh 0) (< sh 268435456)) (fx+ v (fx* b sh))) (t (+ v (* b sh)))) (cdr xs))
+      (cons (xa-obj-wasm-pp-uleb-val xs v sh) (xa-obj-wasm-pp-skip-leb xs)))))
+;; Skip one LEB128, `k` LEB128s, or `n` raw bytes from `xs` with zero allocations.
+(def xa-obj-wasm-pp-skip-leb (xs) (if (fx= (fxand (car xs) 128) 0) (cdr xs) (xa-obj-wasm-pp-skip-leb (cdr xs))))
+(def- xa-obj-wasm-pp-skip-lebs (xs k) (if (fx<= k 0) xs (xa-obj-wasm-pp-skip-lebs (xa-obj-wasm-pp-skip-leb xs) (fx- k 1))))
+(def- xa-obj-wasm-pp-skip-n (xs n) (if (fx<= n 0) xs (xa-obj-wasm-pp-skip-n (cdr xs) (fx- n 1))))
+;; Copy one LEB128, `k` LEB128s, or `n` raw bytes onto `acc`, returning `(rest . acc1)`.
 (def- xa-obj-wasm-pp-copy-leb (xs acc)
-  (if (fx= (fxand (car xs) 128) 0)
-    (cons (cdr xs) (cons (car xs) acc))
-    (xa-obj-wasm-pp-copy-leb (cdr xs) (cons (car xs) acc))))
-;; Copy n raw bytes from xs onto the reversed accumulator, returning (rest . acc).
+  (if (fx= (fxand (car xs) 128) 0) (cons (cdr xs) (cons (car xs) acc)) (xa-obj-wasm-pp-copy-leb (cdr xs) (cons (car xs) acc))))
 (def- xa-obj-wasm-pp-copy-n (xs n acc)
   (if (fx<= n 0) (cons xs acc) (xa-obj-wasm-pp-copy-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
-;; Copy k LEB128 values from xs onto the reversed accumulator, returning (rest . acc).
 (def- xa-obj-wasm-pp-copy-lebs (xs k acc)
-  (if (fx<= k 0)
-    (cons xs acc)
-    (let ((r (xa-obj-wasm-pp-copy-leb xs acc))) (xa-obj-wasm-pp-copy-lebs (car r) (fx- k 1) (cdr r)))))
-;; Copy the immediates after the sub-opcode of a 0xFD SIMD128 instruction: a memarg (2 LEBs) for the loads and
-;; stores 0..11 and 92..93, a memarg plus a lane byte for the lane loads/stores 84..91, 16 raw bytes for `v128.const`
-;; (12) and `i8x16.shuffle` (13), a lane byte for `extract_lane`/`replace_lane` (21..34), and none for the rest.
-(def- xa-obj-wasm-pp-copy-simd (sub xs acc)
+  (if (fx<= k 0) (cons xs acc) (let ((r (xa-obj-wasm-pp-copy-leb xs acc))) (xa-obj-wasm-pp-copy-lebs (car r) (fx- k 1) (cdr r)))))
+;; Shared trailing-immediate kind for 0xFC (252) and 0xFD (253) sub-opcodes: 0..7, -1 unknown.
+(def- xa-obj-wasm-pp-prefixed-kind (op sub)
   (cond
-    ((or (fx<= sub 11) (fx= sub 92) (fx= sub 93)) (xa-obj-wasm-pp-copy-lebs xs 2 acc))
-    ((or (fx= sub 12) (fx= sub 13)) (xa-obj-wasm-pp-copy-n xs 16 acc))
-    ((and (fx>= sub 21) (fx<= sub 34)) (xa-obj-wasm-pp-copy-n xs 1 acc))
-    ((and (fx>= sub 84) (fx<= sub 91))
-     (let ((r (xa-obj-wasm-pp-copy-lebs xs 2 acc))) (xa-obj-wasm-pp-copy-n (car r) 1 (cdr r))))
-    ((fx<= sub 255) (cons xs acc))
-    (t (error (cat "xa-obj-wasm: undecodable SIMD128 opcode " (str sub))))))
-;; Copy the immediates of a 0xFC (bulk memory, saturating truncation) or 0xFD (SIMD128) instruction.
-(def- xa-obj-wasm-pp-copy-prefixed (op xs acc)
-  (let* ((sv (xa-obj-wasm-pp-uleb xs 0 1)) (sub (car sv)) (r (xa-obj-wasm-pp-copy-leb xs acc)))
+    ((fx= op 252) (cond ((fx<= sub 7) 0) ((fx= sub 8) 6) ((fx= sub 9) 1) ((fx= sub 10) 4) ((fx= sub 11) 3) (t -1)))
+    ((or (fx<= sub 11) (fx= sub 92) (fx= sub 93)) 2) ((or (fx= sub 12) (fx= sub 13)) 5)
+    ((and (fx>= sub 21) (fx<= sub 34)) 3) ((and (fx>= sub 84) (fx<= sub 91)) 7) ((fx<= sub 255) 0) (t -1)))
+;; Skip immediates of opcode `op` (already consumed) from `xs` with zero allocations across shapes 0..11.
+(def xa-obj-wasm-pp-skip-imm (op xs)
+  (let ((sh (xa-obj-wasm-pp-shape op)))
     (cond
-      ((and (fx= op 252) (fx<= sub 7)) r)
-      ((and (fx= op 252) (fx= sub 8))
-       (let ((r2 (xa-obj-wasm-pp-copy-leb (car r) (cdr r)))) (xa-obj-wasm-pp-copy-n (car r2) 1 (cdr r2))))
-      ((and (fx= op 252) (fx= sub 9)) (xa-obj-wasm-pp-copy-leb (car r) (cdr r)))
-      ((and (fx= op 252) (fx= sub 10)) (xa-obj-wasm-pp-copy-n (car r) 2 (cdr r)))
-      ((and (fx= op 252) (fx= sub 11)) (xa-obj-wasm-pp-copy-n (car r) 1 (cdr r)))
-      ((fx= op 253) (xa-obj-wasm-pp-copy-simd sub (car r) (cdr r)))
-      (t (error (cat "xa-obj-wasm: undecodable prefixed opcode " (str op) " " (str sub)))))))
-;; Copy the immediates of opcode op (already consumed) from xs onto acc by its shape, returning (rest . acc).
+      ((fx= sh 0) xs) ((fx= sh 1) (xa-obj-wasm-pp-skip-leb xs))
+      ((fx= sh 2) (xa-obj-wasm-pp-skip-leb (xa-obj-wasm-pp-skip-leb xs)))
+      ((fx= sh 3) (cdr xs)) ((or (fx= sh 4) (fx= sh 8)) (xa-obj-wasm-pp-skip-n xs sh))
+      ((fx= sh 9) (xa-obj-wasm-pp-skip-lebs (xa-obj-wasm-pp-skip-leb xs) (fx+ (xa-obj-wasm-pp-uleb-val xs 0 1) 1)))
+      ((fx>= sh 10)
+       (let ((sub (xa-obj-wasm-pp-uleb-val xs 0 1)) (r (xa-obj-wasm-pp-skip-leb xs)))
+         (case (xa-obj-wasm-pp-prefixed-kind op sub)
+           (0 r) (1 (xa-obj-wasm-pp-skip-leb r)) (2 (xa-obj-wasm-pp-skip-leb (xa-obj-wasm-pp-skip-leb r)))
+           (3 (cdr r)) (4 (cdr (cdr r))) (5 (xa-obj-wasm-pp-skip-n r 16))
+           (6 (cdr (xa-obj-wasm-pp-skip-leb r))) (7 (cdr (xa-obj-wasm-pp-skip-leb (xa-obj-wasm-pp-skip-leb r))))
+           (else (error (if (fx= op 253) (cat "xa-obj-wasm: undecodable SIMD128 opcode " (str sub)) (cat "xa-obj-wasm: undecodable prefixed opcode " (str op) " " (str sub))))))))
+      (t (error (cat "xa-obj-wasm: undecodable opcode " (str op)))))))
+;; Copy the immediates of opcode `op` (already consumed) from `xs` onto `acc`, returning `(rest . acc1)`.
 (def xa-obj-wasm-pp-copy-imm (op xs acc)
   (let ((sh (xa-obj-wasm-pp-shape op)))
     (cond
-      ((fx= sh 0) (cons xs acc))
-      ((fx= sh 1) (xa-obj-wasm-pp-copy-leb xs acc))
-      ((fx= sh 2) (xa-obj-wasm-pp-copy-lebs xs 2 acc))
-      ((fx= sh 3) (xa-obj-wasm-pp-copy-n xs 1 acc))
-      ((or (fx= sh 4) (fx= sh 8)) (xa-obj-wasm-pp-copy-n xs sh acc))
-      ((fx= sh 9) (xa-obj-wasm-pp-copy-lebs xs (fx+ (car (xa-obj-wasm-pp-uleb xs 0 1)) 2) acc))
-      ((fx>= sh 10) (xa-obj-wasm-pp-copy-prefixed op xs acc))
+      ((fx= sh 0) (cons xs acc)) ((fx= sh 1) (xa-obj-wasm-pp-copy-leb xs acc))
+      ((fx= sh 2) (let ((r (xa-obj-wasm-pp-copy-leb xs acc))) (xa-obj-wasm-pp-copy-leb (car r) (cdr r))))
+      ((fx= sh 3) (cons (cdr xs) (cons (car xs) acc))) ((or (fx= sh 4) (fx= sh 8)) (xa-obj-wasm-pp-copy-n xs sh acc))
+      ((fx= sh 9) (let ((p (xa-obj-wasm-pp-copy-leb xs acc))) (xa-obj-wasm-pp-copy-lebs (car p) (fx+ (xa-obj-wasm-pp-uleb-val xs 0 1) 1) (cdr p))))
+      ((fx>= sh 10)
+       (let* ((sub (xa-obj-wasm-pp-uleb-val xs 0 1)) (p (xa-obj-wasm-pp-copy-leb xs acc)) (r (car p)) (a (cdr p)))
+         (case (xa-obj-wasm-pp-prefixed-kind op sub)
+           (0 p) (1 (xa-obj-wasm-pp-copy-leb r a))
+           (2 (let ((p2 (xa-obj-wasm-pp-copy-leb r a))) (xa-obj-wasm-pp-copy-leb (car p2) (cdr p2))))
+           (3 (cons (cdr r) (cons (car r) a))) (4 (xa-obj-wasm-pp-copy-n r 2 a)) (5 (xa-obj-wasm-pp-copy-n r 16 a))
+           (6 (let ((p2 (xa-obj-wasm-pp-copy-leb r a))) (cons (cdr (car p2)) (cons (car (car p2)) (cdr p2)))))
+           (7 (let ((p2 (xa-obj-wasm-pp-copy-lebs r 2 a))) (cons (cdr (car p2)) (cons (car (car p2)) (cdr p2)))))
+           (else (error (if (fx= op 253) (cat "xa-obj-wasm: undecodable SIMD128 opcode " (str sub)) (cat "xa-obj-wasm: undecodable prefixed opcode " (str op) " " (str sub))))))))
       (t (error (cat "xa-obj-wasm: undecodable opcode " (str op)))))))
 ;; Increment the integer count of key k in map m.
 (def xa-obj-wasm-pp-inc (m k) (let ((c (get m k))) (put m k (if (null c) 1 (fx+ c 1)))))
@@ -513,12 +506,13 @@
        ((eq (car (car xs)) 'reloc) (xa-obj-wasm-pp-scan (cdr xs) gets writes ntbr -1 has-nld))
        (t (error (cat "xa-obj-wasm: unexpected body placeholder " (str (car xs)))))))
     ((and (fx>= (car xs) 32) (fx<= (car xs) 34))
-     (let ((r (xa-obj-wasm-pp-uleb (cdr xs) 0 1)))
+     (let* ((s (cdr xs)) (b (car s)) (idx (if (fx< b 128) b (xa-obj-wasm-pp-uleb-val s 0 1)))
+            (rest (if (fx< b 128) (cdr s) (xa-obj-wasm-pp-skip-leb s))))
        (if (fx= (car xs) 32)
-         (xa-obj-wasm-pp-scan (cdr r) (xa-obj-wasm-pp-inc gets (car r)) writes ntbr 32 has-nld)
-         (xa-obj-wasm-pp-scan (cdr r) gets (xa-obj-wasm-pp-inc writes (car r)) ntbr (car xs) has-nld))))
+         (xa-obj-wasm-pp-scan rest (xa-obj-wasm-pp-inc gets idx) writes ntbr 32 has-nld)
+         (xa-obj-wasm-pp-scan rest gets (xa-obj-wasm-pp-inc writes idx) ntbr (car xs) has-nld))))
     (t (let ((op (car xs)))
-         (xa-obj-wasm-pp-scan (car (xa-obj-wasm-pp-copy-imm op (cdr xs) nil)) gets writes ntbr op
+         (xa-obj-wasm-pp-scan (xa-obj-wasm-pp-skip-imm op (cdr xs)) gets writes ntbr op
            (or has-nld (fx= op 48) (fx= op 50) (fx= op 52)))))))
 ;; End of a straight-line region. Trap placeholders only side-exit; they cannot enter another region in this body.
 (def xa-obj-wasm-pp-copy-barrier-p (op)
@@ -547,10 +541,11 @@
             (put pending (car dst) (cons v (get versions v))) copies))
          (t (xa-obj-wasm-pp-copies (cdr r) np gets writes versions pending copies)))))
     ((or (fx= (car xs) 33) (fx= (car xs) 34))
-     (let ((r (xa-obj-wasm-pp-uleb (cdr xs) 0 1)))
-       (xa-obj-wasm-pp-copies (cdr r) np gets writes (xa-obj-wasm-pp-inc versions (car r)) pending copies)))
+     (let* ((s (cdr xs)) (b (car s)) (idx (if (fx< b 128) b (xa-obj-wasm-pp-uleb-val s 0 1)))
+            (rest (if (fx< b 128) (cdr s) (xa-obj-wasm-pp-skip-leb s))))
+       (xa-obj-wasm-pp-copies rest np gets writes (xa-obj-wasm-pp-inc versions idx) pending copies)))
     (t
-     (let ((rest (car (xa-obj-wasm-pp-copy-imm (car xs) (cdr xs) nil))))
+     (let ((rest (xa-obj-wasm-pp-skip-imm (car xs) (cdr xs))))
        (if (xa-obj-wasm-pp-copy-barrier-p (car xs))
          (xa-obj-wasm-pp-copies rest np gets writes (map) (map) copies)
          (xa-obj-wasm-pp-copies rest np gets writes versions pending copies))))))
@@ -564,8 +559,9 @@
 (def- xa-obj-wasm-pp-brt (xs k d w acc)
   (if (fx<= k 0)
     (cons xs acc)
-    (let ((r (xa-obj-wasm-pp-uleb xs 0 1)))
-      (xa-obj-wasm-pp-brt (cdr r) (fx- k 1) d w (xa-obj-wasm-uleb (xa-obj-wasm-pp-lbl (car r) d w) acc)))))
+    (let* ((b (car xs)) (lbl (if (fx< b 128) b (xa-obj-wasm-pp-uleb-val xs 0 1)))
+           (rest (if (fx< b 128) (cdr xs) (xa-obj-wasm-pp-skip-leb xs))))
+      (xa-obj-wasm-pp-brt rest (fx- k 1) d w (xa-obj-wasm-uleb (xa-obj-wasm-pp-lbl lbl d w) acc)))))
 ;; Inverse of an integer comparison opcode (i32 and i64 eq/ne/lt/gt/le/ge, signed and unsigned), or -1.
 (def xa-obj-wasm-pp-inv-cmp (op)
   (cond
@@ -723,38 +719,46 @@
   (cond
     ((and (fx= op 5) (xa-obj-wasm-pp-next-end-p xs)) (xa-obj-wasm-pp-rw xs lp d w -1 0 cs acc))
     ((or (fx= op 12) (fx= op 13))
-     (let ((r (xa-obj-wasm-pp-uleb xs 0 1)))
-       (xa-obj-wasm-pp-rw (cdr r) lp d w -1 0 cs (xa-obj-wasm-uleb (xa-obj-wasm-pp-lbl (car r) d w) (cons op acc)))))
+     (let* ((b (car xs)) (lbl (if (fx< b 128) b (xa-obj-wasm-pp-uleb-val xs 0 1)))
+            (rest (if (fx< b 128) (cdr xs) (xa-obj-wasm-pp-skip-leb xs))))
+       (xa-obj-wasm-pp-rw rest lp d w -1 0 cs (xa-obj-wasm-uleb (xa-obj-wasm-pp-lbl lbl d w) (cons op acc)))))
     ((fx= op 14)
-     (let* ((r (xa-obj-wasm-pp-uleb xs 0 1))
-            (b (xa-obj-wasm-pp-brt (cdr r) (fx+ (car r) 1) d w (xa-obj-wasm-uleb (car r) (cons op acc)))))
-       (xa-obj-wasm-pp-rw (car b) lp d w -1 0 cs (cdr b))))
+     (let* ((b (car xs)) (cnt (if (fx< b 128) b (xa-obj-wasm-pp-uleb-val xs 0 1)))
+            (rest (if (fx< b 128) (cdr xs) (xa-obj-wasm-pp-skip-leb xs)))
+            (br (xa-obj-wasm-pp-brt rest (fx+ cnt 1) d w (xa-obj-wasm-uleb cnt (cons op acc)))))
+       (xa-obj-wasm-pp-rw (car br) lp d w -1 0 cs (cdr br))))
     ((or (fx= op 16) (fx= op 18) (fx= op 210))
-     (let ((r (xa-obj-wasm-pp-uleb xs 0 1)))
-       (xa-obj-wasm-pp-rw (cdr r) lp d w -1 0 (cons (car r) cs) (xa-cl3 'call op (car r) acc))))
+     (let* ((b (car xs)) (fi (if (fx< b 128) b (xa-obj-wasm-pp-uleb-val xs 0 1)))
+            (rest (if (fx< b 128) (cdr xs) (xa-obj-wasm-pp-skip-leb xs))))
+       (xa-obj-wasm-pp-rw rest lp d w -1 0 (cons fi cs) (xa-cl3 'call op fi acc))))
     (t
-     (let ((r (xa-obj-wasm-pp-copy-imm op xs (cons op acc)))
-           (d2 (cond ((or (and (fx>= op 2) (fx<= op 4)) (fx= op 6)) (fx+ d 1)) ((fx= op 11) (fx- d 1)) (t d)))
-           (lc2 (cond ((fx>= (xa-obj-wasm-pp-inv-cmp op) 0) 1)
-                      ((or (fx= op 172) (fx= op 173)) 2)
-                      ((fx= op 194) 3) ((fx= op 195) 4) ((fx= op 196) 5)
-                      ((fx= op 48) 6) ((fx= op 50) 7) ((fx= op 52) 8)
-                      (t 0))))
-       (xa-obj-wasm-pp-rw (car r) lp d2 w -1 lc2 cs (cdr r))))))
+     (let* ((sh (xa-obj-wasm-pp-shape op))
+            (d2 (cond ((or (and (fx>= op 2) (fx<= op 4)) (fx= op 6)) (fx+ d 1)) ((fx= op 11) (fx- d 1)) (t d)))
+            (lc2 (cond ((fx>= (xa-obj-wasm-pp-inv-cmp op) 0) 1)
+                       ((or (fx= op 172) (fx= op 173)) 2)
+                       ((fx= op 194) 3) ((fx= op 195) 4) ((fx= op 196) 5)
+                       ((fx= op 48) 6) ((fx= op 50) 7) ((fx= op 52) 8)
+                       (t 0))))
+       (cond
+         ((fx= sh 0) (xa-obj-wasm-pp-rw xs lp d2 w -1 lc2 cs (cons op acc)))
+         ((and (fx= sh 1) (fx< (car xs) 128)) (xa-obj-wasm-pp-rw (cdr xs) lp d2 w -1 lc2 cs (cons (car xs) (cons op acc))))
+         (t (let ((cp (xa-obj-wasm-pp-copy-imm op xs (cons op acc))))
+              (xa-obj-wasm-pp-rw (car cp) lp d2 w -1 lc2 cs (cdr cp)))))))))
 ;; Count `local.get p; i32.wrap_i64` occurrences for immutable parameters `p < np` (`writes[p] == nil`) in O(N).
 (def- xa-obj-wasm-pp-wrap-counts (xs np writes m)
   (cond
     ((null xs) m)
     ((pairp (car xs)) (xa-obj-wasm-pp-wrap-counts (cdr xs) np writes m))
     ((fx= (car xs) 32)
-     (let* ((r (xa-obj-wasm-pp-uleb (cdr xs) 0 1)) (v (car r)))
+     (let* ((s (cdr xs)) (b (car s)) (v (if (fx< b 128) b (xa-obj-wasm-pp-uleb-val s 0 1)))
+            (rest (if (fx< b 128) (cdr s) (xa-obj-wasm-pp-skip-leb s))))
        (if (and (fx< v np) (null (get writes v)))
-         (let ((sk (car (xa-obj-wasm-pp-skip-dbg (cdr r) nil))))
+         (let ((sk (car (xa-obj-wasm-pp-skip-dbg rest nil))))
            (if (and (pairp sk) (not (pairp (car sk))) (fx= (car sk) 167))
              (xa-obj-wasm-pp-wrap-counts (cdr sk) np writes (xa-obj-wasm-pp-inc m v))
-             (xa-obj-wasm-pp-wrap-counts (cdr r) np writes m)))
-         (xa-obj-wasm-pp-wrap-counts (cdr r) np writes m))))
-    (t (xa-obj-wasm-pp-wrap-counts (car (xa-obj-wasm-pp-copy-imm (car xs) (cdr xs) nil)) np writes m))))
+             (xa-obj-wasm-pp-wrap-counts rest np writes m)))
+         (xa-obj-wasm-pp-wrap-counts rest np writes m))))
+    (t (xa-obj-wasm-pp-wrap-counts (xa-obj-wasm-pp-skip-imm (car xs) (cdr xs)) np writes m))))
 ;; Collect unused scratch `i32` (`127`) local indices in the tail scratch region `idx >= start` of `locals`.
 (def- xa-obj-wasm-pp-free-i32 (locals i np start gets writes acc)
   (if (null locals)
@@ -834,13 +838,13 @@
                      (cons v tees) any-opt has-copy)))))
            (t (xa-obj-wasm-pp-o2-scan (cdr xs) np has-nld gets writes ld-def ld-msk 0 -1 tees any-opt has-copy))))
         (t
-         (let* ((r (xa-obj-wasm-pp-copy-imm x (cdr xs) nil))
+         (let* ((rest (xa-obj-wasm-pp-skip-imm x (cdr xs)))
                 (nld (if (or (fx= x 48) (fx= x 50) (fx= x 52)) x 0))
                 (is-and1 (and (fx= x 65) (pairp (cdr xs)) (not (pairp (cadr xs))) (fx= (cadr xs) 1)
                               (let ((r2 (cddr xs)))
                                 (and (pairp r2) (or (pairp (car r2)) (fx= (car r2) 113))))))
                 (ao (or any-opt (fx> nld 0) is-and1)))
-           (xa-obj-wasm-pp-o2-scan (car r) np has-nld gets writes ld-def ld-msk nld -1 tees ao has-copy)))))))
+           (xa-obj-wasm-pp-o2-scan rest np has-nld gets writes ld-def ld-msk nld -1 tees ao has-copy)))))))
 ;; Select locals `v >= np` eligible for indirect narrow signed->unsigned load promotion (`v -> ldop + 1`).
 (def- xa-obj-wasm-pp-prom-map (ks np gets writes ld-def ld-msk out)
   (if (null ks)
@@ -904,8 +908,10 @@
                (xa-obj-wasm-pp-o2-rw (car lr) gets prom nil
                  (xa-obj-wasm-bs (reverse (cdr lr)) (cons (if (null pv) x pv) acc)))))))
         (t
-         (let ((cp (xa-obj-wasm-pp-copy-imm x (cdr xs) (cons x acc))))
-           (xa-obj-wasm-pp-o2-rw (car cp) gets prom (and (fx>= x 69) (fx<= x 102)) (cdr cp))))))))
+         (let ((sh (xa-obj-wasm-pp-shape x)) (pb (and (fx>= x 69) (fx<= x 102))))
+           (if (fx= sh 0) (xa-obj-wasm-pp-o2-rw (cdr xs) gets prom pb (cons x acc))
+             (let ((cp (xa-obj-wasm-pp-copy-imm x (cdr xs) (cons x acc))))
+               (xa-obj-wasm-pp-o2-rw (car cp) gets prom pb (cdr cp))))))))))
 ;; True when raw opcode `op` is a control-flow instruction that resets loop pre-header straight-line writes.
 (def- xa-obj-wasm-pp-cf-op-p (op)
   (or (fx= op 0) (and (fx>= op 2) (fx<= op 15)) (fx= op 17) (fx= op 18) (fx= op 19) (fx= op 25)))
@@ -930,7 +936,7 @@
         ((pairp x)
          (xa-obj-wasm-pp-pc-scan (cdr xs) (fx+ pos 1) np gets writes min-g max-g (map) lpre lend cstk -1 has-copy))
         (t
-         (let ((rest (car (xa-obj-wasm-pp-copy-imm x (cdr xs) nil))))
+         (let ((rest (xa-obj-wasm-pp-skip-imm x (cdr xs))))
            (cond
              ((fx= x 3)
               (xa-obj-wasm-pp-pc-scan rest (fx+ pos 1) np gets writes min-g max-g (map)
@@ -986,10 +992,10 @@
         ((pairp x)
          (xa-obj-wasm-pp-pc-find (cdr xs) (fx+ pos 1) cfg cstk cdepth ltouch pos lexit dpos dbar gseen used rmap dmap))
         (t
-         (let* ((rest (car (xa-obj-wasm-pp-copy-imm x (cdr xs) nil)))
+         (let* ((rest (xa-obj-wasm-pp-skip-imm x (cdr xs)))
                 (nbar (cond
                         ((fx= x 13)
-                         (let* ((d (car (xa-obj-wasm-pp-uleb (cdr xs) 0 1)))
+                         (let* ((d (xa-obj-wasm-pp-uleb-val (cdr xs) 0 1))
                                 (tp (and (fx> (at cfg 2) 0) (fx= d (fx- cdepth 1))))
                                 (ep (and (not tp) (pairp cstk) (pairp (car cstk)) (eq (car (car cstk)) 'loop) (fx>= d 1))))
                            (cons (if (or tp ep) lbar pos) (if ep pos lexit))))
@@ -1020,8 +1026,10 @@
                (cons (if (null nv) x (list 'loc (nth 1 x) nv)) acc)))))
         ((pairp x) (xa-obj-wasm-pp-pc-rw (cdr xs) (fx+ pos 1) rmap dmap (cons x acc)))
         (t
-         (let ((cp (xa-obj-wasm-pp-copy-imm x (cdr xs) (cons x acc))))
-           (xa-obj-wasm-pp-pc-rw (car cp) (fx+ pos 1) rmap dmap (cdr cp))))))))
+         (if (fx= (xa-obj-wasm-pp-shape x) 0)
+           (xa-obj-wasm-pp-pc-rw (cdr xs) (fx+ pos 1) rmap dmap (cons x acc))
+           (let ((cp (xa-obj-wasm-pp-copy-imm x (cdr xs) (cons x acc))))
+             (xa-obj-wasm-pp-pc-rw (car cp) (fx+ pos 1) rmap dmap (cdr cp)))))))))
 ;; True when `r` starts with a raw opcode byte (not a structured `(dbg ...)` / `(call ...)` pair).
 (def- xa-obj-wasm-pp-op-p (r) (and (pairp r) (not (pairp (car r)))))
 ;; Append reversed byte/marker list `rev` onto `acc`.
@@ -1216,9 +1224,11 @@
           (t nil))))))
 ;; O(N) Pass 3 rewriter over post-Pass-2 stream `xs`, returning `(cons rev-acc changed-p)`.
 (def- xa-obj-wasm-pp-o3-rw (xs chg acc)
-  (if (null xs) (cons acc chg)
+  (if (null xs)
+    (cons acc chg)
     (let ((x (car xs)))
-      (if (pairp x) (xa-obj-wasm-pp-o3-rw (cdr xs) chg (cons x acc))
+      (if (pairp x)
+        (xa-obj-wasm-pp-o3-rw (cdr xs) chg (cons x acc))
         (let* ((i32ld (xa-obj-wasm-pp-nld-to-i32 x))
                (hit (cond
                       ((fx> i32ld 0) (xa-obj-wasm-pp-o3-nld x i32ld (cdr xs) acc))
@@ -1232,9 +1242,13 @@
                       ((or (fx= x 66) (fx= x 65))
                        (xa-obj-wasm-pp-o3-k (fx= x 66) (cdr xs) acc))
                       (t nil))))
-          (if (not (null hit)) (xa-obj-wasm-pp-o3-rw (car hit) t (cdr hit))
-            (let ((cp (xa-obj-wasm-pp-copy-imm x (cdr xs) (cons x acc))))
-              (xa-obj-wasm-pp-o3-rw (car cp) chg (cdr cp)))))))))
+          (cond
+            ((not (null hit)) (xa-obj-wasm-pp-o3-rw (car hit) t (cdr hit)))
+            ((fx= (xa-obj-wasm-pp-shape x) 0)
+             (xa-obj-wasm-pp-o3-rw (cdr xs) chg (cons x acc)))
+            (t
+             (let ((cp (xa-obj-wasm-pp-copy-imm x (cdr xs) (cons x acc))))
+               (xa-obj-wasm-pp-o3-rw (car cp) chg (cdr cp))))))))))
 ;; True when Wasm opcode `op` produces a sign-extended 32-bit `i64` (i8/i16/i32 signed load or extend).
 (def- xa-obj-wasm-pp-s32-op-p (op)
   (or (fx= op 172) (fx= op 52) (fx= op 50) (fx= op 48) (fx= op 196) (fx= op 195) (fx= op 194)))
@@ -1254,8 +1268,7 @@
                   (if (and (fx>= v np) ps32) (put good v t) good)
                   (if (and (fx>= v np) (not ps32)) (put bad v t) bad) has196))))
            (t (xa-obj-wasm-pp-s32-scan (cdr xs) np nil good bad has196))))
-        (t (let ((cp (xa-obj-wasm-pp-copy-imm x (cdr xs) nil)))
-             (xa-obj-wasm-pp-s32-scan (car cp) np (xa-obj-wasm-pp-s32-op-p x) good bad (or has196 (fx= x 196)))))))))
+        (t (xa-obj-wasm-pp-s32-scan (xa-obj-wasm-pp-skip-imm x (cdr xs)) np (xa-obj-wasm-pp-s32-op-p x) good bad (or has196 (fx= x 196))))))))
 ;; O(N) rewrite eliminating dead `i64.extend32_s` (`196`) after s32-producing ops or proven s32 locals.
 (def- xa-obj-wasm-pp-s32-rw (xs good bad ps32 acc)
   (if (null xs) acc
@@ -2099,8 +2112,8 @@
     (let ((op (car xs)))
       (cond
         ((or (fx= op 17) (fx= op 19) (fx= op 37) (fx= op 38)) t)
-        ((and (fx= op 252) (fx>= (car (xa-obj-wasm-pp-uleb (cdr xs) 0 1)) 12)) t)
-        (t (xa-obj-wasm-body-uses-table-p (car (xa-obj-wasm-pp-copy-imm op (cdr xs) nil))))))))
+        ((and (fx= op 252) (fx>= (xa-obj-wasm-pp-uleb-val (cdr xs) 0 1) 12)) t)
+        (t (xa-obj-wasm-body-uses-table-p (xa-obj-wasm-pp-skip-imm op (cdr xs))))))))
 ;; True when any surviving function body in `fs` references a Wasm table instruction.
 (def xa-obj-wasm-funcs-use-table-p (fs)
   (cond
@@ -2123,9 +2136,10 @@
     m
     (let ((op (car xs)))
       (if (or (fx= op 35) (fx= op 36))
-        (let ((r (xa-obj-wasm-pp-uleb (cdr xs) 0 1)))
-          (xa-obj-wasm-pp-guse-body (cdr r) (put m (car r) t)))
-        (xa-obj-wasm-pp-guse-body (car (xa-obj-wasm-pp-copy-imm op (cdr xs) nil)) m)))))
+        (let* ((s (cdr xs)) (b (car s)) (gi (if (fx< b 128) b (xa-obj-wasm-pp-uleb-val s 0 1)))
+               (rest (if (fx< b 128) (cdr s) (xa-obj-wasm-pp-skip-leb s))))
+          (xa-obj-wasm-pp-guse-body rest (put m gi t)))
+        (xa-obj-wasm-pp-guse-body (xa-obj-wasm-pp-skip-imm op (cdr xs)) m)))))
 ;; Mark global indices referenced across all surviving function bodies.
 (def- xa-obj-wasm-pp-guse-funcs (fs m)
   (if (null fs) m (xa-obj-wasm-pp-guse-funcs (cdr fs) (xa-obj-wasm-pp-guse-body (nth 2 (car fs)) m))))
@@ -2140,11 +2154,17 @@
   (if (null xs)
     (reverse acc)
     (let ((op (car xs)))
-      (if (or (fx= op 35) (fx= op 36))
-        (let ((r (xa-obj-wasm-pp-uleb (cdr xs) 0 1)))
-          (xa-obj-wasm-pp-grew-body (cdr r) gm (xa-obj-wasm-uleb (get gm (car r)) (cons op acc))))
-        (let ((r (xa-obj-wasm-pp-copy-imm op (cdr xs) (cons op acc))))
-          (xa-obj-wasm-pp-grew-body (car r) gm (cdr r)))))))
+      (cond
+        ((or (fx= op 35) (fx= op 36))
+         (let* ((s (cdr xs)) (b (car s))
+                (gi (if (fx< b 128) b (xa-obj-wasm-pp-uleb-val s 0 1)))
+                (rest (if (fx< b 128) (cdr s) (xa-obj-wasm-pp-skip-leb s))))
+           (xa-obj-wasm-pp-grew-body rest gm (xa-obj-wasm-uleb (get gm gi) (cons op acc)))))
+        ((fx= (xa-obj-wasm-pp-shape op) 0)
+         (xa-obj-wasm-pp-grew-body (cdr xs) gm (cons op acc)))
+        (t
+         (let ((cp (xa-obj-wasm-pp-copy-imm op (cdr xs) (cons op acc))))
+           (xa-obj-wasm-pp-grew-body (car cp) gm (cdr cp))))))))
 ;; Rewrite global indices across all surviving function records.
 (def- xa-obj-wasm-pp-grew-funcs (fs gm acc)
   (if (null fs)

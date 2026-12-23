@@ -2599,55 +2599,6 @@ _Static_assert(POP_FILL == 1 && POP_CAST == 6 && POP_COPY_STRIDED == 7 && POP_GE
                POP_EMB_BAG_MULTI == 54 && POP_EMB_BAG_BWD_MULTI == 55 && POP_RWAD_MULTI == 56, "RtPlanOpKind enums");
 
 /* --- Multi-tensor GRAD_NORM / EMB_BAG / ROWWISE_ADAGRAD, VIEW, and PLAN_PROFILE --- */
-static bool rt_gnorm_multi_build_desc(int k, RtSlot *const *slots, uint64_t **desc_out, size_t *bytes_out,
-                                      uint64_t *blk_off_out, uint64_t *part_off_out, uint64_t *chunk_out,
-                                      uint32_t *nblk_out, char *ec, char *eb, size_t esz) {
-    int64_t numels[RT_PLAN_ADAMW_MULTI_MAX_K];
-    uint64_t dptrs[RT_PLAN_ADAMW_MULTI_MAX_K];
-    for (int t = 0; t < k; ++t) {
-        numels[t] = slots[t]->numel;
-        dptrs[t] = (uint64_t)slots[t]->dev_ptr;
-    }
-    W7GnormPlan gp;
-    int64_t pr = w7rt_gnorm_multi_plan((int64_t)k, (const uint8_t *)numels, (int64_t)k * 8,
-                                       (const uint8_t *)dptrs, (int64_t)k * 8,
-                                       (uint8_t *)&gp, (int64_t)sizeof(gp), NULL, 0);
-    if (pr == -2) return rt_op_errf(ec, eb, esz, "ERR_INVALID_ARG", "GRAD_NORM_MULTI tensor too large");
-    if (pr <= 0) return rt_op_errf(ec, eb, esz, "ERR_INVALID_ARG", "GRAD_NORM_MULTI grid overflow");
-    uint64_t *buf = (uint64_t *)calloc((size_t)gp.words, sizeof(uint64_t));
-    if (!buf) return rt_op_errf(ec, eb, esz, "ERR_OOM", "GRAD_NORM_MULTI desc OOM");
-    (void)w7rt_gnorm_multi_plan((int64_t)k, (const uint8_t *)numels, (int64_t)k * 8,
-                                (const uint8_t *)dptrs, (int64_t)k * 8,
-                                (uint8_t *)&gp, (int64_t)sizeof(gp), (uint8_t *)buf, (int64_t)gp.poff);
-    *desc_out = buf;
-    *bytes_out = (size_t)gp.poff;
-    *blk_off_out = gp.boff;
-    *part_off_out = gp.poff;
-    *chunk_out = gp.chunk;
-    *nblk_out = (uint32_t)gp.nblk;
-    return true;
-}
-static void rt_gnorm_multi_cpu(RtSlot *state, int k, RtSlot *const *slots, double max_norm, uint32_t flags) {
-    RtOptimStateImg img; memcpy(&img, state->host_ptr, sizeof(img));
-    float inv_sc = (flags & RT_OPTIM_N_USE_SCALER) ? (float)(1.0 / (double)img.scale) : 1.0f;
-    double acc = img.acc_sq; uint32_t inf_f = img.acc_inf;
-    for (int t = 0; t < k; ++t) {
-        int64_t n = slots[t]->numel; bool bf = (slots[t]->dtype == DT_BF16);
-        for (int64_t i = 0; i < n; ++i) {
-            float g; if (bf) { uint32_t u = ((uint32_t)((const uint16_t *)slots[t]->host_ptr)[i]) << 16; memcpy(&g, &u, 4); }
-            else g = ((const float *)slots[t]->host_ptr)[i];
-            float gs = g * inv_sc; acc = fma((double)gs, (double)gs, acc); if (!isfinite(gs)) inf_f = 1u;
-        }
-    }
-    if (flags & RT_OPTIM_N_NO_FINALIZE) { img.acc_sq = acc; img.acc_inf = inf_f; img.reserved[0] = 1u; }
-    else {
-        img.acc_sq = 0.0; img.acc_inf = 0u; img.reserved[0] = 2u; float norm = (float)sqrt(acc), cc = 1.0f;
-        img.total_norm = norm; img.norm_sq = (float)acc; img.found_inf = inf_f ? 1.0f : 0.0f;
-        if (max_norm > 0.0) { float raw = (1.0f / (norm + 1e-6f)) * (float)max_norm; cc = isnan(raw) ? raw : (raw < 1.0f ? raw : 1.0f); }
-        img.clip_coef = cc;
-    }
-    memcpy(state->host_ptr, &img, sizeof(img));
-}
 static bool rt_plan_multi_stage_desc(RtState *st, const RtPlanOp *op, struct RtPlanAdamwMulti *am,
                                      uint64_t **desc_io, size_t db, size_t tot, uint64_t bo, uint64_t po,
                                      uint64_t ch, uint32_t nb, CUdeviceptr *base_out, uint64_t *blk_out,
@@ -2669,11 +2620,11 @@ static bool rt_plan_multi_stage_desc(RtState *st, const RtPlanOp *op, struct RtP
     }
     bool same = am->eager_uploaded && am->eager_dscratch.ptr && am->eager_host_desc &&
                 am->eager_host_desc_bytes == db && am->eager_chunk == ch && am->eager_n_blocks == nb &&
-                memcmp(am->eager_host_desc, desc, db) == 0;
+                (!desc || memcmp(am->eager_host_desc, desc, db) == 0); /* NULL desc: the caller proved an O(K) hit */
     if (!same) {
         bool fresh = false;
         am->eager_uploaded = false; am->eager_host_desc_bytes = 0;
-        if (!rt_cuda_scratch_ensure(st, &am->eager_dscratch, tot, &fresh, ec, eb, esz) || rt_cuda_sync(st) != CUDA_SUCCESS ||
+        if (!desc || !rt_cuda_scratch_ensure(st, &am->eager_dscratch, tot, &fresh, ec, eb, esz) || rt_cuda_sync(st) ||
             st->cu.cuMemcpyHtoD_v2(am->eager_dscratch.ptr, desc, db) != CUDA_SUCCESS) {
             free(desc); return rt_op_errf(ec, eb, esz, "ERR_CUDA", "multi-op desc upload failed");
         }
@@ -2770,12 +2721,38 @@ static bool rt_plan_exec_grad_norm_multi(RtState *st, const RtPlanOp *op, const 
     RtDtype gdt = (RtDtype)gdt_r;
     int oslot = rt_alloc_slot_ex(st, DT_U32, 1, false, out_h, eb, esz);
     if (oslot < 0) { strcpy(ec, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM"); return false; }
-    if (!st->is_cuda) { *(uint32_t *)st->slots[oslot].host_ptr = 0u; rt_gnorm_multi_cpu(state, am->k, gs, am->max_norm, am->flags); if (mutated_ext && rt_plan_op_mutates_ext(op)) *mutated_ext = true; return true; }
+    if (!st->is_cuda) {
+        *(uint32_t *)st->slots[oslot].host_ptr = 0u;
+        int64_t ok = 1;
+        int mode = (am->flags & RT_OPTIM_N_USE_SCALER ? 2 : 0) | (am->flags & RT_OPTIM_N_NO_FINALIZE ? 8 : 0);
+        if (mutated_ext && rt_plan_op_mutates_ext(op)) *mutated_ext = true;
+        for (int t = 0; ok == 1 && t <= am->k; ++t) { /* per-tensor f64 sum of squares into the state, then finalize */
+            const RtSlot *g = t < am->k ? gs[t] : NULL;
+            ok = pml_gnorm_cpu(state->host_ptr, 256, g ? g->host_ptr : NULL, g ? (W6I)g->nbytes : 0, g ? g->numel : 0,
+                               (g ? gdt == DT_BF16 : 4) | mode, am->max_norm);
+        }
+        if (ok == 1) return true;
+        rt_free_slot_idx(st, oslot); *out_h = 0;
+        return rt_op_errf(ec, eb, esz, "ERR_INTERNAL", "GRAD_NORM_MULTI CPU step failed");
+    }
     if (!rt_cuda_ensure_optim_mod(st, ec, eb, esz)) { rt_free_slot_idx(st, oslot); *out_h = 0; return false; }
-    uint64_t *desc = NULL, bo = 0, po = 0, ch = 0; size_t db = 0; uint32_t nb = 0;
-    if (!rt_gnorm_multi_build_desc(am->k, gs, &desc, &db, &bo, &po, &ch, &nb, ec, eb, esz)) { rt_free_slot_idx(st, oslot); *out_h = 0; return false; }
+    int64_t gv[2 * RT_PLAN_ADAMW_MULTI_MAX_K], *gp_ = gv + RT_PLAN_ADAMW_MULTI_MAX_K, k8 = (int64_t)am->k * 8;
+    W7GnormPlan gp; uint64_t *desc = NULL;
+    for (int t = 0; t < am->k; ++t) { gv[t] = gs[t]->numel; gp_[t] = (int64_t)gs[t]->dev_ptr; }
+    const uint8_t *gn = (const uint8_t *)gv, *gd = (const uint8_t *)gp_;
+    int64_t pr = w7rt_gnorm_multi_plan(am->k, gn, k8, gd, k8, (uint8_t *)&gp, sizeof gp, NULL, 0);
+    if (pr == 1 && (desc = (uint64_t *)calloc(gp.words, 8)) != NULL)
+        pr = w7rt_gnorm_multi_plan(am->k, gn, k8, gd, k8, (uint8_t *)&gp, sizeof gp, (uint8_t *)desc, (int64_t)gp.poff);
+    if (pr != 1 || !desc) {
+        const char *c = pr != 1 ? (desc ? "ERR_INTERNAL" : "ERR_INVALID_ARG") : "ERR_OOM";
+        const char *m = pr == 1 ? "desc OOM" : pr == -2 ? "tensor too large" : desc ? "desc fill" : "grid overflow";
+        free(desc); rt_free_slot_idx(st, oslot); *out_h = 0;
+        return rt_op_errf(ec, eb, esz, c, "GRAD_NORM_MULTI %s", m);
+    }
     CUdeviceptr base = 0; uint64_t ubo = 0, upo = 0, uch = 0; uint32_t unb = 0; bool dry = false;
-    if (!rt_plan_multi_prep_cuda(st, op, am, oslot, out_h, &desc, db, (size_t)po + (size_t)nb * 8u, bo, po, ch, nb, &base, &ubo, &upo, &uch, &unb, &dry, ec, eb, esz)) return false;
+    if (!rt_plan_multi_prep_cuda(st, op, am, oslot, out_h, &desc, gp.poff, gp.poff + gp.nblk * 8u, gp.boff, gp.poff,
+                                 gp.chunk, (uint32_t)gp.nblk, &base, &ubo, &upo, &uch, &unb, &dry, ec, eb, esz))
+        return false;
     if (dry) return true;
     RtOptimCtx *cx = (RtOptimCtx *)st->cu.optim_ctx;
     CUdeviceptr pblk = base + (CUdeviceptr)ubo, ptens = base + 64u, pst = state->dev_ptr, ppart = base + (CUdeviceptr)upo;
@@ -2877,14 +2854,24 @@ static bool rt_plan_exec_emb_multi(RtState *st, const RtPlanOp *op, const uint64
         hd[t].p_offs = st->is_cuda ? (uint64_t)so->dev_ptr : (uint64_t)(uintptr_t)so->host_ptr;
         hd[t].p_w = sw ? (st->is_cuda ? (uint64_t)sw->dev_ptr : (uint64_t)(uintptr_t)sw->host_ptr) : 0ULL;
         hd[t].p_out = st->is_cuda ? (uint64_t)su->dev_ptr : (uint64_t)(uintptr_t)su->host_ptr;
-        hd[t].V = V; hd[t].D = D; hd[t].L = L; hd[t].B = B;
+        hd[t].V = V; hd[t].D = D; hd[t].L = L; hd[t].B = B; /* rsv[0..4]: slot byte sizes for the CPU reference */
+        hd[t].rsv[0] = s0->nbytes; hd[t].rsv[1] = sv->nbytes; hd[t].rsv[2] = so->nbytes;
+        hd[t].rsv[3] = sw ? sw->nbytes : 0; hd[t].rsv[4] = su->nbytes;
         hd[t].flags = eout[1];
     }
     bool alias_ok = rt_plan_multi_spans_ok(spans, ns); free(spans);
     if (!alias_ok) { free(hd); return rt_op_errf(ec, eb, esz, "ERR_INVALID_ARG", "overlapping EMB_BAG_MULTI buffers"); }
     int oslot = rt_alloc_slot_ex(st, DT_U32, 1, false, out_h, eb, esz);
     if (oslot < 0) { free(hd); strcpy(ec, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM"); return false; }
-    if (!st->is_cuda) { *(uint32_t *)st->slots[oslot].host_ptr = 0u; (is_bwd ? rt_cpu_emb_bag_bwd_multi_f32 : rt_cpu_emb_bag_multi_f32)(hd, am->k); free(hd); if (mutated_ext && rt_plan_op_mutates_ext(op)) *mutated_ext = true; return true; }
+    if (!st->is_cuda) {
+        *(uint32_t *)st->slots[oslot].host_ptr = 0u;
+        if (mutated_ext && rt_plan_op_mutates_ext(op)) *mutated_ext = true;
+        bool ok = rt_cpu_emb_multi(hd, am->k, is_bwd);
+        free(hd);
+        if (ok) return true;
+        rt_free_slot_idx(st, oslot); *out_h = 0;
+        return rt_op_errf(ec, eb, esz, "ERR_INTERNAL", "EMB_BAG_MULTI CPU step failed");
+    }
     if (!rt_cuda_plan_ops_ready(st, ec, eb, esz)) { free(hd); rt_free_slot_idx(st, oslot); *out_h = 0; return false; }
     size_t db = (size_t)am->k * sizeof(*hd); const uint8_t *desc = (const uint8_t *)hd;
     bool atom = is_bwd && w5a_cp_emb_atom_mode(desc, db, am->k, st->deterministic), dry = false;
@@ -2993,9 +2980,21 @@ static bool rt_plan_exec_rwad_multi(RtState *st, const RtPlanOp *op, const uint6
     RtSlot *out_s = &st->slots[oslot];
     if (!st->is_cuda) {
         *(uint32_t *)out_s->host_ptr = 0u;
-        rt_cpu_rwad_multi_f32(hd, am->k, state ? (const uint8_t *)state->host_ptr : NULL, (float)am->lr, (float)am->eps, (float)am->wd);
-        free(hd); if (mutated_ext && rt_plan_op_mutates_ext(op)) *mutated_ext = true;
-        return true;
+        float ls[32];
+        int64_t ok = 1;
+        if (mutated_ext && rt_plan_op_mutates_ext(op)) *mutated_ext = true;
+        for (int t = 0; ok == 1 && t < am->k; ++t) {
+            int64_t v = hd[t].V, vd = v * hd[t].D; /* V, D >= 0 and V * D were overflow-checked with the table */
+            ok = (v > INT64_MAX / 4 || vd > INT64_MAX / 4) ? 0
+               : pml_rwad_cpu(&hd[t], 64, (void *)(uintptr_t)hd[t].p_w, vd * (is_f16 ? 2 : 4),
+                              (const void *)(uintptr_t)hd[t].p_g, vd * 4, (void *)(uintptr_t)hd[t].p_acc, v * 4,
+                              state ? state->host_ptr : NULL, state ? 256 : 0, ls, 128, (float)am->lr, (float)am->eps,
+                              (float)am->wd);
+        }
+        free(hd);
+        if (ok == 1) return true;
+        rt_free_slot_idx(st, oslot); *out_h = 0;
+        return rt_op_errf(ec, eb, esz, "ERR_INTERNAL", "ROWWISE_ADAGRAD_MULTI CPU step failed");
     }
     if (!rt_cuda_plan_ops_ready(st, ec, eb, esz)) {
         free(hd); rt_free_slot_idx(st, oslot); *out_h = 0; return false;
@@ -3025,11 +3024,11 @@ static bool rt_plan_exec_rwad_multi(RtState *st, const RtPlanOp *op, const uint6
 
 typedef struct { const char *name; double ms; uint32_t cnt; } RtPlanProfCat;
 static const char *rt_plan_op_prof_label(const RtState *st, const RtPlanOp *op) {
-    static const char *const LBL[26] = {
+    static const char *const LBL[27] = {
         NULL, "k:fused", "k:unknown", "ALLOC", "FILL", "VIEW", "GEMM", "LT_GEMM", "BMM", "BMM_EX",
         "EMBEDDING_BAG", "EMBEDDING_BAG_BWD", "EMB_BAG_MULTI", "EMB_BAG_BWD_MULTI", "ROWWISE_ADAGRAD_MULTI",
-        "ROWWISE_ADAGRAD_STATE", "ROWWISE_ADAGRAD_PARAM", "ADAMW_MULTI_STEP", "GRAD_NORM_MULTI",
-        "CAST", "COPY_STRIDED", "REDUCE_AXIS", "TBE_FWD", "OTHER", "TBE_BWD_ADAGRAD", "ADAMW_AMP_MULTI_STEP"
+        "ROWWISE_ADAGRAD_STATE", "ROWWISE_ADAGRAD_PARAM", "ADAMW_MULTI_STEP", "GRAD_NORM_MULTI", "CAST", "COPY_STRIDED",
+        "REDUCE_AXIS", "TBE_FWD", "OTHER", "TBE_BWD_ADAGRAD", "ADAMW_AMP_MULTI_STEP", "MUON_GNS_MULTI_STEP"
     };
     const char *kn = "";
     int has_k = 0;
@@ -3042,7 +3041,7 @@ static const char *rt_plan_op_prof_label(const RtState *st, const RtPlanOp *op) 
     }
     int64_t lid = w7rt_plan_prof_label_id((int64_t)op->kind, (int64_t)has_k, (const uint8_t *)kn, (int64_t)strlen(kn));
     if (lid == 0) return kn;
-    return (lid > 0 && lid < 26) ? LBL[lid] : "OTHER";
+    return (lid > 0 && lid < 27) ? LBL[lid] : "OTHER";
 }
 RT_NOINLINE static void handle_plan_profile(RtState *st, int fd, uint64_t req_id, char **toks, int ntoks) {
 #define P_FAIL(i, c, m) rt_plan_reply_err(st, fd, req_id, (i), (c), (m))

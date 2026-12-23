@@ -5,7 +5,7 @@
   framed_ro monotonicity, host-authenticated monotonic clock, honest 2-step presentation handoff,
   Root 6 overlay exposure delay, framed_ro authority refusal, and SAK immediate teardown).
   Proved directly over the mechanically extracted kernel OsUiSessionSmExtracted (generated from
-  lib/os_ui_session_sm.aln by build/alien-lean).
+  lib/os/ui_session_sm.aln by build/alien-lean).
   Init-only Lean 4, zero sorry, zero axiom, zero native_decide, 100% #print axioms audited.
 -/
 

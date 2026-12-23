@@ -1958,7 +1958,7 @@
                (isf (and (stringp d)
                          (or (numberp k)
                              (xa-fsc-irw-has-fix-fact-p (xa-air-inst-facts ins))
-                             (xa-air-v-has-attr-p (xa-air-inst-attrs ins) "tag0")
+                             (and (equal op "l.fix.word") (xa-air-v-has-attr-p (xa-air-inst-attrs ins) "tag0"))
                              (and (fx>= (len op) 5) (string-eq-at op 0 "h.fx.")
                                   (not (xa-set-has op " h.fx.lt h.fx.gt h.fx.le h.fx.ge h.fx.eq ")))
                              (and (stringp cn)
@@ -2884,3 +2884,84 @@
          (rt-fn-p (and (stringp fn-lbl) (fx>= (len fn-lbl) 3) (string-eq-at fn-lbl 0 "rt_")))
          (ir4 (if (and deep-p safe-dt (not rt-fn-p)) (xa-be-x64-merge-tails ir3 fn-lbl) ir3)))
     (if safe-dt (xa-be-x64-dedup-cold-stubs ir4) ir4)))
+
+;; Swap 2-address `(1 rB rA); (34|35|36 rB k); (23|24|25|26|27 rB rA); [0..1 indep add/sub/lea]; (1 rA rB)` ->
+;; `(1 rB rA); (34|35|36 rA k); (23|24|25|26|27 rA rB); [indep]` when `rB` is dead after `(1 rA rB)`.
+;; Computes exact same `(rA op1 k) op2 rA` and identical RFLAGS while eliminating the trailing copy.
+(def xa-be-x64-pp-try-shbin-swap (ins r1 lt-m no-mv-ret-p)
+  (let ((rb (nth 1 ins)) (ra (nth 2 ins)))
+    (if (not (and (not (fx= rb ra)) (not (fx= rb 4)) (not (fx= rb 5)) (not (fx= ra 4)) (not (fx= ra 5))
+                  (pairp r1) (pairp (cdr r1)) (pairp (cddr r1))))
+      nil
+      (let* ((i1 (car r1)) (o1 (car i1)) (i2 (cadr r1)) (o2 (car i2))
+             (r3 (cddr r1)) (i3 (car r3)) (r4 (cdr r3)))
+        (cond
+          ((not (and (or (fx= o1 34) (fx= o1 35) (fx= o1 36)) (fx= (nth 1 i1) rb)
+                     (or (fx= o2 23) (fx= o2 24) (fx= o2 25) (fx= o2 26) (fx= o2 27))
+                     (fx= (nth 1 i2) rb) (fx= (nth 2 i2) ra)))
+           nil)
+          ((and (equal i3 (list 1 ra rb)) (xa-be-x64-pp-r2-dead-sr-p rb r4 lt-m no-mv-ret-p 64))
+           (xa-cl3 (list o2 ra rb) (list o1 ra (nth 2 i1)) ins r4))
+          ((and (pairp r4) (equal (car r4) (list 1 ra rb))
+                (let ((o3 (car i3)))
+                  (or (and (or (fx= o3 11) (fx= o3 12)) (not (fx= (nth 1 i3) ra)) (not (fx= (nth 1 i3) rb)))
+                      (and (fx= o3 14) (not (fx= (nth 1 i3) ra)) (not (fx= (nth 1 i3) rb)) (not (fx= (nth 2 i3) ra)) (not (fx= (nth 2 i3) rb)))))
+                (xa-be-x64-pp-r2-dead-sr-p rb (cdr r4) lt-m no-mv-ret-p 64))
+           (xa-cl4 i3 (list o2 ra rb) (list o1 ra (nth 2 i1)) ins (cdr r4)))
+          (t nil))))))
+
+;; Index unclassified parallel copies `rem` into `(cons gvec adj)` (`loc -> list of copy-indices`) in one O(G log G) pass.
+(def- xa-air-ra-pcpart-build (rem (i i64) adj acc)
+  (if (null rem)
+    (cons (xa-air-list-to-vec (reverse acc)) adj)
+    (let* ((p (car rem)) (d (car p)) (s (cdr p))
+           (a1 (put adj d (cons i (get adj d))))
+           (a2 (if (equal d s) a1 (put a1 s (cons i (get a1 s))))))
+      (xa-air-ra-pcpart-build (cdr rem) (fx+ i 1) a2 (cons p acc)))))
+
+;; Mark all copy indices in `cis` incident to an FP/SIMD-connected location and enqueue newly reached endpoints.
+(def- xa-air-ra-pcpart-visit (cis gvec fp-locs taken wl (steps i64))
+  (if (null cis)
+    (vec fp-locs taken wl steps)
+    (let ((ci (car cis)) (s1 (fx+ steps 1)))
+      (if (has taken ci)
+        (xa-air-ra-pcpart-visit (cdr cis) gvec fp-locs taken wl s1)
+        (let* ((p (at gvec ci)) (d (car p)) (s (cdr p))
+               (t1 (put taken ci t))
+               (fl1 (if (has fp-locs d) fp-locs (put fp-locs d t)))
+               (wl1 (if (has fp-locs d) wl (cons d wl)))
+               (fl2 (if (has fl1 s) fl1 (put fl1 s t)))
+               (wl2 (if (has fl1 s) wl1 (cons s wl1))))
+          (xa-air-ra-pcpart-visit (cdr cis) gvec fl2 t1 wl2 s1))))))
+
+;; O(P log P) worklist BFS closure over shared raw-slots in mixed GPR + FP/SIMD parallel-copy edges.
+(def- xa-air-ra-pcpart-bfs (wl adj gvec fp-locs taken (steps i64))
+  (if (null wl)
+    (cons taken steps)
+    (let ((cis (get adj (car wl))))
+      (if (null cis)
+        (xa-air-ra-pcpart-bfs (cdr wl) adj gvec fp-locs taken steps)
+        (let ((r (xa-air-ra-pcpart-visit cis gvec fp-locs taken (cdr wl) steps)))
+          (xa-air-ra-pcpart-bfs (at r 2) adj gvec (at r 0) (at r 1) (at r 3)))))))
+
+(def- xa-air-ra-pcpart-split (gvec (i i64) (n i64) taken fp-acc gpr-acc)
+  (if (fx>= i n)
+    (list (reverse gpr-acc) (reverse fp-acc))
+    (let ((p (at gvec i)))
+      (if (has taken i)
+        (xa-air-ra-pcpart-split gvec (fx+ i 1) n taken (cons p fp-acc) gpr-acc)
+        (xa-air-ra-pcpart-split gvec (fx+ i 1) n taken fp-acc (cons p gpr-acc))))))
+
+;; O(P log P) worklist FP/SIMD partition closure returning `(vec gpr-part fp-simd-part edge-steps)` for selftest pinning.
+(def xa-air-ra-parcopy-expand-wl-counted (rem fp-locs fp-simd-acc)
+  (let* ((ba (xa-air-ra-pcpart-build rem 0 (map) nil))
+         (gvec (car ba))
+         (wl0 (map-fold (lambda (acc k _v) (cons k acc)) nil fp-locs))
+         (br (xa-air-ra-pcpart-bfs wl0 (cdr ba) gvec fp-locs (map) 0))
+         (sp (xa-air-ra-pcpart-split gvec 0 (vec-len gvec) (car br) fp-simd-acc nil)))
+    (vec (nth 0 sp) (nth 1 sp) (cdr br))))
+
+;; O(P log P) worklist transitive slot-closure partitioning wide mixed parallel copies into `(list gpr-part fp-simd-part)`.
+(def xa-air-ra-parcopy-expand-wl (rem fp-locs fp-simd-acc)
+  (let ((r (xa-air-ra-parcopy-expand-wl-counted rem fp-locs fp-simd-acc)))
+    (list (at r 0) (at r 1))))

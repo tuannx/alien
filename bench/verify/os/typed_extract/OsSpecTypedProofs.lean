@@ -220,7 +220,7 @@ theorem OSP1_rights_clamp_bounds_and_idempotent [AValModel] (r : Int) (hr : alie
     `AlienNative` and `AVal`) computes the monotonic numeric upper-bound clamp
     `min parent bound` in `[0, min parent bound]` (distinct from `AlienOS.cap_derive`'s
     bitwise right-mask intersection; `OsRefKernelTypedProofs` extracts the 8 live
-    `lib/os_sys.aln` right-bit masks and `os-rights-p` predicate, while `lib/os_ref.aln`
+    `lib/os/sys.aln` right-bit masks and `os-rights-p` predicate, while `lib/os/ref.aln`
     capability derivation is not extracted here). -/
 theorem OSP2_rights_clamp_mask_monotonic [AValModel]
     (parent bound : Int) (hp : 0 <= parent /\ parent <= 255) (hb : 0 <= bound /\ bound <= 255) :

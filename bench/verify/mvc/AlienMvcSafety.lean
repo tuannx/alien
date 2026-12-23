@@ -169,23 +169,14 @@ theorem emit_budget (b : Builder) (n : Nat) : budget (emit b n) = budget b + n :
 
 theorem write_cap {b : Builder} (h : budget b ≤ maxBytes) (next : Builder) :
     budget (write b next) ≤ maxBytes := by
-  unfold write; split
-  · exact h
-  · omega
+  unfold write; split; (. exact h); . omega
 
 theorem write_over_cap {b next : Builder} (h : budget next > maxBytes) :
     write b next = { b with overflowed := true } := by simp [write, h]
 
 theorem close_budget (b : Builder) : budget (close b) = budget b := by
-  unfold close; split
-  · exact seal_budget b
-  split
-  · rfl
-  split
-  · exact seal_budget b
-  split
-  · exact seal_budget b
-  · simp_all [budget, reservedCloseBytes, sealStart, reserve, pendingBytes]; omega
+  unfold close; split; (. exact seal_budget b); split; (. rfl); split; (. exact seal_budget b); split
+  (. exact seal_budget b); . simp_all [budget, reservedCloseBytes, sealStart, reserve, pendingBytes]; omega
 
 theorem close_pops_even_overflowed (b : Builder) (hstack : b.stack ≠ [])
     (hi : b.ignoredVoid = false) (hd : b.drop = 0) (hp : b.pending ≠ .voidTag) :
@@ -196,7 +187,7 @@ theorem close_pops_even_overflowed (b : Builder) (hstack : b.stack ≠ [])
 
 theorem void_completion (b : Builder) (hp : b.pending = .voidTag) :
     (sealStart b).stack = b.stack ∧ depth (sealStart b) < depth b ∧ budget (sealStart b) = budget b := by
-  exact ⟨rfl, by simp [depth, sealStart, hp], seal_budget b⟩
+  exact .intro rfl (.intro (by simp [depth, sealStart, hp]) (seal_budget b))
 
 theorem void_leaf_keeps_parent (b : Builder) (t : Tag) (ok : Bool) :
     (voidLeaf b t ok).stack = b.stack := by
@@ -220,7 +211,7 @@ theorem open_cap {b : Builder} (h : budget b ≤ maxBytes) (t : Tag) (v ok : Boo
   unfold openTag; split <;> try exact h
   split
   · exact (seal_budget b) ▸ h
-  · exact write_cap h _
+  . exact write_cap h _
 
 theorem step_cap {b} (h : budget b ≤ maxBytes) (c : Command) : budget (run b c) ≤ maxBytes := by
   cases c with
@@ -245,8 +236,7 @@ theorem seal_depth_le (b : Builder) : depth (sealStart b) ≤ depth b := by
   simp [depth, sealStart]
 
 theorem start_depth (b : Builder) (t : Tag) (v : Bool) :
-    depth (start b t v) = depth (sealStart b) + 1 := by
-  cases v <;> simp [depth, start, sealStart, emit]
+    depth (start b t v) = depth (sealStart b) + 1 := by cases v <;> simp [depth, start, sealStart, emit]
 
 theorem write_depth_cap {b next : Builder} (hb : depth b ≤ 128) (hn : depth next ≤ 128) :
     depth (write b next) ≤ 128 := by
@@ -263,40 +253,23 @@ theorem open_at_raw_depth_limit {b : Builder} (h : depth b ≥ 128)
     (hp : b.pending ≠ .voidTag ∨ depth b > 128) (t : Tag) (v ok : Bool) :
     openTag b t v ok = if b.overflowed then b else
       { sealStart b with ignoredVoid := v, drop := b.drop + (if v then 0 else 1) } := by
-  apply open_at_depth_limit
-  rcases hp with noVoid | over
-  · simpa [depth, sealStart, noVoid] using h
-  · simp [depth, sealStart] at over ⊢
-    split at over <;> omega
+  apply open_at_depth_limit; rcases hp with noVoid | over; . simpa [depth, sealStart, noVoid] using h
+  . simp [depth, sealStart] at over |-; split at over <;> omega
 
 theorem open_depth_cap {b : Builder} (hb : depth b ≤ 128) (t : Tag) (v ok : Bool) :
     depth (openTag b t v ok) ≤ 128 := by
-  unfold openTag; split
-  · exact hb
-  split
-  · exact Nat.le_trans (seal_depth_le b) hb
+  unfold openTag; split; (. exact hb); split; . exact Nat.le_trans (seal_depth_le b) hb
   · rename_i room
-    apply write_depth_cap hb
-    rw [start_depth]
+    apply write_depth_cap hb; rw [start_depth]
     have h : ¬ depth (sealStart b) ≥ 128 := fun hd => room (Or.inr (Or.inr (Or.inr hd)))
     omega
 
 theorem close_depth_le (b : Builder) : depth (close b) ≤ depth b := by
-  unfold close; split
-  · exact seal_depth_le b
-  split
-  · exact Nat.le_refl _
-  split
-  · exact seal_depth_le b
-  split
-  · exact seal_depth_le b
-  · rename_i t ts hs
-    simp [depth, sealStart, hs]
-    omega
+  unfold close; split; (. exact seal_depth_le b); split; (. exact Nat.le_refl _); split; . exact seal_depth_le b
+  split; (. exact seal_depth_le b); . rename_i t ts hs; simp [depth, sealStart, hs]; omega
 
 theorem step_depth_cap {b : Builder} (hb : depth b ≤ 128) (c : Command) : depth (run b c) ≤ 128 := by
-  have hs := Nat.le_trans (seal_depth_le b) hb
-  cases c with
+  have hs := Nat.le_trans (seal_depth_le b) hb; cases c with
   | openTag t v ok => exact open_depth_cap hb t v ok
   | close => exact Nat.le_trans (close_depth_le b) hb
   | endOpen => exact hs
@@ -304,11 +277,9 @@ theorem step_depth_cap {b : Builder} (hb : depth b ≤ 128) (c : Command) : dept
   | liveRoot =>
     simp only [run, liveRoot]; split
     · rename_i room
-      apply write_depth_cap hb
-      have h := room.1.2.1
-      simp [depth, sealStart] at h
-      simpa [depth, emit, sealStart] using (show b.stack.length + 1 ≤ 128 by omega)
-    · exact hb
+      apply write_depth_cap hb; have h := room.1.2.1; simp [depth, sealStart] at h
+      simpa [depth, emit, sealStart] using (show b.stack.length + 1 <= 128 by omega)
+    . exact hb
   | attr | text | embed | jsonScript | bootstrap | doctype =>
     simp only [run, attr, text, embed, jsonScript, bootstrap, doctype]
     split <;> first | exact write_depth_cap hb hs | exact write_depth_cap hb hb | exact hb
@@ -320,17 +291,15 @@ theorem reachable_depth_cap {b} (h : Reachable b) : depth b ≤ 128 := by
 
 theorem leaf_depth_cap {b : Builder} (hb : depth b ≤ 128) (t : Tag) (v ok : Bool) (n : Nat) :
     depth (leaf b t v ok n) ≤ 128 := by
-  cases v
-  · exact step_depth_cap (step_depth_cap (open_depth_cap hb t false ok) (.text n)) .close
-  · exact step_depth_cap hb (.voidLeaf t ok)
+  cases v; . exact step_depth_cap (step_depth_cap (open_depth_cap hb t false ok) (.text n)) .close
+  . exact step_depth_cap hb (.voidLeaf t ok)
 
 theorem close_cap_and_progress {b : Builder} (h : budget b ≤ maxBytes) (hi : b.ignoredVoid = false)
     (hd : b.drop = 0) (hframe : b.pending = .voidTag ∨ b.stack ≠ []) :
     budget (close b) ≤ maxBytes ∧ depth (close b) < depth b := by
-  refine ⟨by rwa [close_budget], ?_⟩
-  by_cases hp : b.pending = .voidTag
-  · simpa [close, hi, hd, hp] using (void_completion b hp).2.1
-  · exact (close_pops_even_overflowed b (hframe.resolve_left hp) hi hd hp).2
+  refine .intro (by rwa [close_budget]) ?_; by_cases hp : b.pending = .voidTag
+  . simpa [close, hi, hd, hp] using (void_completion b hp).2.1
+  . exact (close_pops_even_overflowed b (hframe.resolve_left hp) hi hd hp).2
 
 theorem embed_refusal {b f} (h : ¬ embedOK b f) : embed b f = b := by simp [embed, h]
 theorem refused_embed_keeps_pending_void {b f} (bad : ¬ embedOK b f) (hp : b.pending = .voidTag) :
@@ -339,23 +308,18 @@ theorem embed_internal_duplicates {b f} (h : ¬ f.scriptIds.Nodup) : embed b f =
   embed_refusal fun ok => h ok.2.2.2.2.1
 theorem embed_over_cap_keeps_state {b f} (ok : embedOK b f) (h : budget b + f.bytes > maxBytes) :
     embed b f = { b with overflowed := true } := by
-  simp only [embed, ok, ite_true]
-  apply write_over_cap
-  change budget (emit (sealStart b) f.bytes) > maxBytes
+  simp only [embed, ok, ite_true]; apply write_over_cap; change budget (emit (sealStart b) f.bytes) > maxBytes
   rwa [emit_budget, seal_budget]
 
 theorem embed_at_depth_limit {b f} (h : depth (sealStart b) ≥ 128) : embed b f = b :=
   embed_refusal fun ok => by have := ok.2.1.2.1; omega
 
 theorem embed_depth_sum {b f} (h : embed b f ≠ b) : depth (sealStart b) + f.maxDepth ≤ 128 := by
-  by_cases ok : embedOK b f
-  · exact ok.2.2.1
-  · exact False.elim (h (embed_refusal ok))
+  by_cases ok : embedOK b f; (. exact ok.2.2.1); . exact False.elim (h (embed_refusal ok))
 
 theorem embed_doc_root_refused {b f} (root : f.hasDocRoot = true)
     (used : b.stack ≠ [] ∨ b.totalBytes > 0 ∨ b.hasDocRoot = true) : embed b f = b := by
-  apply embed_refusal
-  intro ok
+  apply embed_refusal; intro ok
   obtain ⟨hs, hb, hd⟩ := ok.2.2.2.2.2.2.2.1 root
   exact used.elim (fun h => h hs) (fun h => h.elim (fun ht => by omega) (by simp [hd]))
 
@@ -366,17 +330,13 @@ theorem embed_nested_anchor_or_button {b f} (has : f.containsInteractive = true)
     (d : interactiveDepth b > 0) : embed b f = b :=
   embed_refusal fun ok => ok.2.2.2.2.2.2.2.2.2.1 ⟨has, d⟩
 
-theorem embed_rcdata {b f} (h : inRcdata b) : embed b f = b :=
-  embed_refusal fun ok => ok.2.1.2.2 h
+theorem embed_rcdata {b f} (h : inRcdata b) : embed b f = b := embed_refusal fun ok => ok.2.1.2.2 h
 
 theorem embed_duplicate_id {b f id} (hf : id ∈ f.scriptIds) (hb : id ∈ b.scriptIds) : embed b f = b := by
-  apply embed_refusal
-  intro ok
+  apply embed_refusal; intro ok
   have hit : f.scriptIds.any (fun id => b.scriptIds.contains id) = true :=
     List.any_eq_true.mpr ⟨id, hf, by simpa using hb⟩
-  have miss := ok.2.2.2.2.2.2.2.2.2.2
-  rw [hit] at miss
-  contradiction
+  have miss := ok.2.2.2.2.2.2.2.2.2.2; rw [hit] at miss; contradiction
 
 theorem json_duplicate {b id n} (h : id ∈ b.scriptIds) : jsonScript b id n = b := by simp [jsonScript, h]
 
@@ -385,9 +345,7 @@ theorem json_reserved_live_root (b : Builder) (n : Nat) : jsonScript b "aw-live-
   simp [jsonScript, h]
 
 theorem fragment_admission {f result} (h : toFragment f = some result) : admissible f ∧ result.val = f := by
-  unfold toFragment at h; split at h
-  · cases h; exact ⟨by assumption, rfl⟩
-  · contradiction
+  unfold toFragment at h; split at h; (. cases h; exact .intro (by assumption) rfl); . contradiction
 
 end SafeHtmlEmbedStateMachine
 
@@ -572,15 +530,15 @@ def dispatch (cfg : Config) (r : Request) (hooks : List Hook) (action : Action) 
 theorem override_only_session_post_form {r mode} (h : effective r mode ≠ r.orig) :
     mode = .session ∧ r.orig = .post ∧ formMedia r.media = true ∧
     r.bodyMethod = some (effective r mode) ∧ overrideTarget (effective r mode) = true := by
-  by_cases guard : mode = .session ∧ r.orig = .post ∧ formMedia r.media = true
+  by_cases guard : mode = .session /\ r.orig = .post /\ formMedia r.media = true
   · cases hr : r.bodyMethod with
     | none => simp [effective, guard, hr] at h
     | some m =>
       by_cases target : overrideTarget m = true
       · exact ⟨guard.1, guard.2.1, guard.2.2, by simp [effective, guard, hr, target],
           by simp [effective, guard, hr, target]⟩
-      · simp [effective, guard, hr, target] at h
-  · simp [effective, guard] at h
+      . simp [effective, guard, hr, target] at h
+  . simp [effective, guard] at h
 
 theorem override_never_safe {r mode} (h : effective r mode ≠ r.orig) : safe (effective r mode) = false := by
   have ht := (override_only_session_post_form h).2.2.2.2
@@ -592,16 +550,13 @@ theorem query_method_inert (cfg : Config) (r : Request) (q : Option Method) (hs 
     dispatch cfg { r with queryMethod := q } hs a = dispatch cfg r hs a := rfl
 
 theorem safe_request_not_overridden {r mode} (h : safe r.orig = true) : effective r mode = r.orig := by
-  by_cases e : effective r mode = r.orig
-  · exact e
-  · have hp := (override_only_session_post_form e).2.1
-    simp [hp, safe] at h
+  by_cases e : effective r mode = r.orig; . exact e
+  . have hp := (override_only_session_post_form e).2.1; simp [hp, safe] at h
 
 theorem safe_handlers_no_write {r mode hs a} (h : safe r.orig = true)
     (contract : ∀ m ctx, safe m = true → a.writes m ctx = false) :
     Event.write ∉ (finish hs a (effective r mode)).1 := by
-  have hm := safe_request_not_overridden (mode := mode) h
-  cases hc : chain hs 0 with
+  have hm := safe_request_not_overridden (mode := mode) h; cases hc : chain hs 0 with
   | beforeHalt resp => simp [finish, hc]
   | beforeContinue ctx => simp [finish, hc, hm, contract _ _ h]
 
@@ -609,9 +564,7 @@ theorem three_origin_checks {cfg r} (h : originOK cfg r) :
     (r.origin ≠ none ∨ r.fetchSite ≠ none) ∧
     (∀ s, r.fetchSite = some s → s = "same-origin") ∧
     (∀ o, r.origin = some o → o = cfg.canonical) := by
-  refine ⟨h.1, ?_, ?_⟩ <;> intro x hx
-  · simpa [hx] using h.2.1
-  · simpa [hx] using h.2.2
+  refine .intro h.1 (.intro ?_ ?_) <;> intro x hx; (. simpa [hx] using h.2.1); . simpa [hx] using h.2.2
 
 theorem duplicate_header_ambiguous {r} (h : r.headerTokens.length > 1) : ambiguous r := Or.inl h
 theorem duplicate_form_ambiguous {r} (h : (bodyTokens r).length > 1) : ambiguous r := Or.inr (Or.inl h)
@@ -624,24 +577,17 @@ theorem conflicting_tokens_ambiguous {r h f} (hh : r.headerTokens.head? = some h
   exact Or.inr (Or.inr (Or.inr (by simpa [hh, hf] using hne)))
 
 theorem ambiguous_mutating_400 {cfg r m} (hc : r.cookieOK = true) (ho : originOK cfg r)
-    (hm : mutating r m) (ha : ambiguous r) : sessionGate cfg r m = some 400 := by
-  simp [sessionGate, hc, hm, ho, ha]
+    (hm : mutating r m) (ha : ambiguous r) : sessionGate cfg r m = some 400 := by simp [sessionGate, hc, hm, ho, ha]
 
 theorem session_gate_sound {cfg r m} (hm : mutating r m) (h : sessionGate cfg r m = none) :
     originOK cfg r ∧ maskedOK cfg r = true := by
-  unfold sessionGate at h
-  simp only [hm, ite_true] at h
-  repeat (split at h <;> simp_all)
+  unfold sessionGate at h; simp only [hm, ite_true] at h; repeat (split at h <;> simp_all)
 
 theorem masked_verification_sound {cfg r} (h : maskedOK cfg r = true) :
     ∃ token, (r.headerTokens.head?.or (bodyTokens r).head?).bind cfg.decodeToken = some token ∧
       token.length = 64 ∧ cfg.subkey.length = 32 ∧ cfg.sid ≠ [] ∧
       cfg.checkMaskedMac cfg.subkey cfg.sid token = true := by
-  unfold maskedOK at h
-  split at h
-  · contradiction
-  · rename_i token ht
-    simp_all [Bool.and_eq_true]
+  unfold maskedOK at h; split at h; (. contradiction); . rename_i token ht; simp_all [Bool.and_eq_true]
 
 theorem bearer_trace {cfg r hs a} (hc : Consistent cfg) (hb : cfg.scope r.path = .bearer) :
     dispatch cfg r hs a = record [.headers] (if !r.headersOK then ([], 400) else
@@ -650,27 +596,24 @@ theorem bearer_trace {cfg r hs a} (hc : Consistent cfg) (hb : cfg.scope r.path =
         | some _ => record [.authCsrfGate] (bearerGate r (fun () => finish hs a r.orig)))) := by
   cases hr : cfg.route r.path r.orig with
   | none => simp [dispatch, routeStage, hb, hr, bearer_method, preBodyGate, preParse, record]
-  | some policy =>
-    have hp : policy = .bearer := (hc _ _ _ hr).symm.trans hb
-    simp [dispatch, routeStage, hb, hr, hp, bearer_method, preBodyGate, preParse, authCsrfGate, record]
+  | some policy => have hp : policy = .bearer := (hc _ _ _ hr).symm.trans hb; simp [dispatch, routeStage, hb, hr, hp,
+      bearer_method, preBodyGate, preParse, authCsrfGate, record]
 
 theorem bearer_never_reads_cookie {cfg r hs a} (hc : Consistent cfg) (hb : cfg.scope r.path = .bearer) :
     Event.cookie ∉ (dispatch cfg r hs a).1 := by
   rw [bearer_trace hc hb]
   have hfinish : Event.cookie ∉ (finish hs a r.orig).1 := by unfold finish; split <;> simp
-  cases r.headersOK <;> cases cfg.route r.path r.orig <;> cases ha : r.bearerOK <;>
-    simp [bearerGate, ha, record]
+  cases r.headersOK <;> cases cfg.route r.path r.orig <;> cases ha : r.bearerOK <;> simp [bearerGate, ha, record]
   by_cases hm : r.media = .other <;> cases r.parsedOK <;> simp [hm, hfinish]
 
 theorem bearer_parse_post_auth {cfg r hs a} (hc : Consistent cfg) (hb : cfg.scope r.path = .bearer)
     (h : Event.parseBody ∈ (dispatch cfg r hs a).1) :
     r.bearerOK = true ∧ ∃ pre post, (dispatch cfg r hs a).1 = pre ++ [.bearerVerified, .parseBody] ++ post := by
-  rw [bearer_trace hc hb] at h ⊢
+  rw [bearer_trace hc hb] at h |-
   have hfinish : Event.parseBody ∉ (finish hs a r.orig).1 := by unfold finish; split <;> simp
   cases hh : r.headersOK <;> cases hr : cfg.route r.path r.orig <;> cases ha : r.bearerOK <;>
     simp [hh, hr, bearerGate, ha, record] at h ⊢
-  by_cases hm : r.media = .other
-  · simp [hm, hfinish] at h
+  by_cases hm : r.media = .other; . simp [hm, hfinish] at h
   · refine ⟨[.headers, .pathAuthMode .bearer, .preBodyGate, .route r.orig, .authCsrfGate],
       if r.parsedOK then (finish hs a r.orig).1 else [], ?_⟩
     cases r.parsedOK <;> simp [hm]
@@ -680,7 +623,7 @@ theorem prebody_no_action {cfg r mode next} (h : Event.action ∉ (next ()).1) :
   by_cases hp : preParse r mode
   · by_cases hf : ¬ originOK cfg r ∨ r.cookieOK = false <;>
       cases hr : r.parsedOK <;> simp [preBodyGate, hp, hf, hr, record, h]
-  · simp [preBodyGate, hp, record, h]
+  . simp [preBodyGate, hp, record, h]
 
 theorem session_action_passes_both {cfg r hs a} (hc : Consistent cfg)
     (hsession : cfg.scope r.path = .session) (hm : mutating r (effective r .session))
@@ -692,9 +635,8 @@ theorem session_action_passes_both {cfg r hs a} (hc : Consistent cfg)
         (fun () => finish hs a (effective r .session))).1 := by
       cases hr : cfg.route r.path (effective r .session) with
       | none => simp [routeStage, hr, record]
-      | some p =>
-        have hp : p = .session := (hc _ _ _ hr).symm.trans hsession
-        simp [routeStage, hr, hp, authCsrfGate, hg, record]
+      | some p => have hp : p = .session := (hc _ _ _ hr).symm.trans hsession; simp [routeStage, hr, hp, authCsrfGate,
+          hg, record]
     cases hh : r.headersOK with
     | false => simp [dispatch, hh, record] at h
     | true =>
@@ -762,14 +704,11 @@ theorem distinct_spellings_400 {fields a b} (ha : a ∈ fields) (hb : b ∈ fiel
 
 theorem prefixed_and_plain_400 {fields k a b} (ha : ('u' :: '-' :: k, a) ∈ fields)
     (hb : (k, b) ∈ fields) (plain : normalize k = k) : parse fields = .error 400 := by
-  apply distinct_spellings_400 ha hb (by exact plain.symm)
-  intro h
-  have hl := congrArg List.length h
+  apply distinct_spellings_400 ha hb (by exact plain.symm); intro h; have hl := congrArg List.length h
   simp at hl; omega
 
 theorem duplicate_control_400 {fields} (h : (values fields "_csrf".toList).length > 1 ∨
-    (values fields "_method".toList).length > 1) : parse fields = .error 400 := by
-  exact ite_eq_left (Or.inr h)
+    (values fields "_method".toList).length > 1) : parse fields = .error 400 := by exact ite_eq_left (Or.inr h)
 
 theorem scalar_ambiguity_400 {vs} (h : vs.length > 1) : scalar vs = .error 400 := by
   cases vs with
@@ -779,8 +718,7 @@ theorem scalar_ambiguity_400 {vs} (h : vs.length > 1) : scalar vs = .error 400 :
 theorem permitted_domain {raw allowed deny k} (h : permit raw allowed deny k ≠ []) :
     k ∈ allowed ∧ k ∉ deny ∧ permit raw allowed deny k = raw k := by
   by_cases ok : k ∈ allowed ∧ k ∉ deny
-  · exact ⟨ok.1, ok.2, by simp [permit, ok]⟩
-  · simp [permit, ok] at h
+  (. exact .intro ok.1 (.intro ok.2 (by simp [permit, ok]))); . simp [permit, ok] at h
 
 theorem protected_absent {raw allowed deny k} (h : k ∈ deny) :
     permit raw allowed deny k = [] := by simp [permit, h]
@@ -790,8 +728,7 @@ theorem unpermitted_absent {raw allowed deny k} (h : k ∉ allowed) :
 
 theorem permit_scalar_rejects_multiple {raw : RawParams} {allowed deny k}
     (ha : k ∈ allowed) (hp : k ∉ deny) (h : (raw k).length > 1) :
-    permitScalar raw allowed deny k = .error 400 := by
-  simpa [permitScalar, permit, ha, hp] using scalar_ambiguity_400 h
+    permitScalar raw allowed deny k = .error 400 := by simpa [permitScalar, permit, ha, hp] using scalar_ambiguity_400 h
 
 theorem namespace_isolation {path : ParamLookup V} {k value} (h : path k = some value)
     (query body : ParamLookup V) :
@@ -801,12 +738,10 @@ theorem namespace_isolation {path : ParamLookup V} {k value} (h : path k = some 
 theorem path_shadows_insertions {path : ParamLookup V} {k value} (h : path k = some value)
     (query body : ParamLookup V) (qv bv : V) :
     resolvePathParam path k = some value ∧
-    resolveParam path (insertParam query k qv) (insertParam body k bv) k = some value :=
-  namespace_isolation h _ _
+    resolveParam path (insertParam query k qv) (insertParam body k bv) k = some value := namespace_isolation h _ _
 
 theorem resolve_param_falls_back {path query body : ParamLookup V} {k} (h : path k = none) :
-    resolveParam path query body k = (query k).or (body k) := by
-  simp [resolveParam, resolvePathParam, h]
+    resolveParam path query body k = (query k).or (body k) := by simp [resolveParam, resolvePathParam, h]
 
 end StrongParamsAndNamespaceSafety
 
@@ -854,8 +789,7 @@ def csChain (cs : Changeset D) (edits : List (CsEdit D)) : Changeset D :=
 def CsInv (cs : Changeset D) : Prop := cs.valid = true ↔ cs.errors = []
 
 theorem cast_validity (tag : String) (op : OpKind) (version : Nat) (data : D) (errors : List String) :
-    CsInv (csCast tag op version data errors) := by
-  cases errors <;> simp [CsInv, csCast]
+    CsInv (csCast tag op version data errors) := by cases errors <;> simp [CsInv, csCast]
 
 theorem cs_step_validity {cs : Changeset D} (h : CsInv cs) (edit : CsEdit D) : CsInv (csApply cs edit) := by
   cases edit with
@@ -890,11 +824,10 @@ def writeGate (cs : Changeset D) (tag : String) (op : OpKind) : Bool :=
 
 theorem write_gate_sound {cs : Changeset D} {tag op} (h : writeGate cs tag op = true) :
     cs.valid = true ∧ cs.modelTag = tag ∧ cs.opKind = op := by
-  simp [writeGate] at h; exact ⟨h.1.1, h.1.2, h.2⟩
+  simp [writeGate] at h; exact .intro h.1.1 (.intro h.1.2 h.2)
 theorem write_rejects_invalid_or_mismatched {cs : Changeset D} {tag op}
     (h : cs.valid = false ∨ cs.modelTag ≠ tag ∨ cs.opKind ≠ op) : writeGate cs tag op = false := by
-  cases hw : writeGate cs tag op
-  · rfl
+  cases hw : writeGate cs tag op; . rfl
   · obtain ⟨hv, ht, ho⟩ := write_gate_sound hw
     simp [hv, ht, ho] at h
 
@@ -918,18 +851,13 @@ theorem redirect_guard_sound {u} (h : safeLocalRedirect u = true) :
     u[1]? ≠ some 92 ∧ ∀ b ∈ u, b > 31 ∧ b ≠ 127 ∧ b ≠ 92 := by
   simp [safeLocalRedirect] at h
   obtain ⟨⟨⟨⟨hlen, hfirst⟩, hsecond⟩, hslash⟩, hall⟩ := h
-  have hn : u ≠ [] := by intro e; simp [e] at hfirst
-  refine ⟨by cases u <;> simp_all, hlen, hfirst, hsecond, hslash, ?_⟩
-  intro b hb
-  have hc := hall b hb
-  simp [cleanByte] at hc
-  exact ⟨hc.1.1, hc.1.2, hc.2⟩
+  have hn : Not (u = []) := by intro e; simp [e] at hfirst
+  refine .intro (by cases u <;> simp_all) (.intro hlen (.intro hfirst (.intro hsecond (.intro hslash ?_)))); intro b hb
+  have hc := hall b hb; simp [cleanByte] at hc; exact .intro hc.1.1 (.intro hc.1.2 hc.2)
 
 theorem fallback_safe : safeLocalRedirect [47] = true := by decide
 theorem redirect_always_safe (u : List UInt8) : safeLocalRedirect (redirect u) = true := by
-  unfold redirect; split
-  · assumption
-  · exact fallback_safe
+  unfold redirect; split; (. assumption); . exact fallback_safe
 
 structure NonceInput where
   bootEpoch : Nat
@@ -954,13 +882,10 @@ theorem nonce_lex_order {a b} (ha : fits a) (hb : fits b) : lexLt a b ↔ encode
 
 theorem nonce_no_collision {a b} (ha : fits a) (hb : fits b) (hne : a ≠ b) :
     nonce96 a ha ≠ nonce96 b hb := by
-  intro h
-  have he := congrArg Fin.val h
+  intro h; have he := congrArg Fin.val h
   have hab : ¬ lexLt a b := fun hl => by have := (nonce_lex_order ha hb).mp hl; change encode a = encode b at he; omega
   have hba : ¬ lexLt b a := fun hl => by have := (nonce_lex_order hb ha).mp hl; change encode a = encode b at he; omega
-  apply hne
-  unfold lexLt at hab hba
-  have e : a.bootEpoch = b.bootEpoch := by omega
+  apply hne; unfold lexLt at hab hba; have e : a.bootEpoch = b.bootEpoch := by omega
   have w : a.workerSlot = b.workerSlot := by omega
   have s : a.sealSeq = b.sealSeq := by omega
   cases a; cases b; simp_all
@@ -1001,17 +926,16 @@ theorem migration_duplicate (h : History) (m : Migration) : migrate h (some m.ve
   simp [migrate]
 theorem migration_old_unseen {h prev m} (hu : h.checksumAt m.version = none) (hv : m.version ≤ h.maxApplied) :
     ∃ e, migrate h prev m = .error e := by
-  by_cases same : prev = some m.version
-  · exact ⟨.duplicate, by simp [migrate, same]⟩
+  by_cases same : prev = some m.version; . exact .intro (.duplicate) (by simp [migrate, same])
   by_cases old : prev.any (fun v => m.version < v) = true <;> exact
     ⟨.outOfOrder, by simp [migrate, same, old, hu, hv]⟩
 theorem migration_batch_order {h v m} (hv : m.version < v) :
     migrate h (some v) m = .error .outOfOrder := by
-  have hn : v ≠ m.version := by omega
+  have hn : Not (v = m.version) := by omega
   simp [migrate, hn, hv]
 theorem migration_drift {h prev m old} (ho : h.checksumAt m.version = some old) (hne : old ≠ m.checksum) :
     ∃ e, migrate h prev m = .error e := by
-  unfold migrate; split <;> try exact ⟨_, rfl⟩
+  unfold migrate; split <;> try exact .intro _ rfl
   split <;> simp [ho, hne]
 theorem successful_batch_strictly_ascending {h prev ms next} (ok : migrateAll h prev ms = .ok next) :
     Ascending prev ms := by
@@ -1036,13 +960,11 @@ theorem migration_rerun {ms h prev} (order : Ascending prev ms)
   | cons m ms ih =>
     obtain ⟨lt, rest⟩ := order
     have step : migrate h prev m = .ok h := by
-      have hm := known m (by simp)
-      cases prev with
+      have hm := known m (by simp); cases prev with
       | none => simp [migrate, hm]
       | some v =>
-        have hv := lt v rfl
-        have ne : v ≠ m.version := by omega
-        have nlt : ¬ m.version < v := by omega
+        have hv := lt v rfl; have ne : Not (v = m.version) := by omega
+        have nlt : Not (m.version < v) := by omega
         simp [migrate, ne, nlt, hm]
     simpa only [migrateAll, step] using ih rest (fun x hx => known x (List.mem_cons_of_mem m hx))
 
@@ -1075,31 +997,19 @@ def sweep (b : Channel) (s : Subscriber) (watermark : Nat) : Channel × Subscrib
 
 theorem reanchor_sync (watermark : Nat) (s : Subscriber) :
     SubSyncInv (reanchor watermark s).1 (reanchor watermark s).2.1 := by
-  intro _ gap
-  have h : ¬ s.lastSent < watermark := by simpa [reanchor] using (Bool.or_eq_false_iff.mp gap).2
+  intro _ gap; have h : Not (s.lastSent < watermark) := by simpa [reanchor] using (Bool.or_eq_false_iff.mp gap).2
   exact Nat.le_of_not_gt h
 
 theorem receive_sync {b s} (inv : SubSyncInv b s) (seq w : Nat) :
     SubSyncInv (receive b s seq w).1 (receive b s seq w).2.1 := by
-  unfold receive; split
-  · exact inv
-  split
-  · exact reanchor_sync _ _
-  split
-  · intro _ _; exact Nat.le_refl _
+  unfold receive; split; (. exact inv); split; (. exact reanchor_sync _ _); split; . intro _ _; exact Nat.le_refl _
   · rename_i newer contiguous skip
-    intro auth gap
-    change s.gapPending = false at gap
-    have hs := inv auth gap
-    have ne : seq ≠ s.lastSent + 1 := fun he => skip ⟨auth, by simp [gap], he⟩
-    show seq ≤ s.lastSent
-    omega
+    intro auth gap; change s.gapPending = false at gap; have hs := inv auth gap
+    have ne : Not (seq = s.lastSent + 1) := fun he => skip (.intro auth (.intro (by simp [gap]) he))
+    show seq <= s.lastSent; omega
 
 theorem sweep_sync {b s} (inv : SubSyncInv b s) (w : Nat) :
-    SubSyncInv (sweep b s w).1 (sweep b s w).2.1 := by
-  unfold sweep; split
-  · exact reanchor_sync _ _
-  · exact inv
+    SubSyncInv (sweep b s w).1 (sweep b s w).2.1 := by unfold sweep; split; (. exact reanchor_sync _ _); . exact inv
 
 theorem sweep_detects_missed_commit {b s watermark} (h : b.brokerSeq < watermark)
     (hs : s.lastSent < watermark) :
@@ -1110,20 +1020,18 @@ theorem duplicate_op_dropped {b s seq watermark} (h : seq ≤ b.brokerSeq) :
 theorem gap_reanchors {b s seq watermark} (hg : seq > b.brokerSeq + 1) (hw : seq ≤ watermark)
     (behind : s.lastSent < watermark) :
     receive b s seq watermark = (⟨watermark, none⟩, { s with gapPending := true }, false) := by
-  have hn : ¬ seq ≤ b.brokerSeq := by omega
+  have hn : Not (seq <= b.brokerSeq) := by omega
   simp [receive, hg, hw, hn, reanchor, behind, Nat.max_eq_right]
 theorem gap_sticky {b s seq w} (h : s.gapPending = true) :
     (receive b s seq w).2.1.gapPending = true ∧ (receive b s seq w).2.2 = false := by
-  unfold receive; split <;> try exact ⟨h, rfl⟩
+  unfold receive; split <;> try exact .intro h rfl
   split <;> simp [reanchor, h]
 theorem patch_only_contiguous_authorized {b s seq w} (h : (receive b s seq w).2.2 = true) :
     seq = b.brokerSeq + 1 ∧ seq = s.lastSent + 1 ∧ s.authorized = true ∧ s.gapPending = false := by
-  unfold receive at h
+  unfold receive at h; split at h <;> try contradiction
   split at h <;> try contradiction
   split at h <;> try contradiction
-  split at h <;> try contradiction
-  rename_i hd hg deliver
-  exact ⟨by omega, deliver.2.2, deliver.1, by simpa using deliver.2.1⟩
+  rename_i hd hg deliver; exact .intro (by omega) (.intro deliver.2.2 (.intro deliver.1 (by simpa using deliver.2.1)))
 
 -- Typed broker input: removal has no payload, every other operation carries a
 -- materialized fragment, and the target is a single canonical user ID.
@@ -1150,22 +1058,19 @@ theorem contiguous_op_delivered_or_covered {b s op w} (inv : SubSyncInv b s)
     result.1.brokerSeq = op.seq ∧
       ((s.lastSent = b.brokerSeq ∧ result.2 = ({ s with lastSent := op.seq }, true)) ∨
        (s.lastSent > b.brokerSeq ∧ result.2 = (s, false) ∧ op.seq ≤ s.lastSent)) := by
-  have hs := inv auth gap
-  have hd : ¬ op.seq ≤ b.brokerSeq := by omega
-  have hg : ¬ op.seq > b.brokerSeq + 1 := by omega
-  simp only [receiveOp, receive, hd, hg, ite_false]
-  by_cases eq : s.lastSent = b.brokerSeq
+  have hs := inv auth gap; have hd : Not (op.seq <= b.brokerSeq) := by omega
+  have hg : Not (op.seq > b.brokerSeq + 1) := by omega
+  simp only [receiveOp, receive, hd, hg, ite_false]; by_cases eq : s.lastSent = b.brokerSeq
   · have deliver : op.seq = s.lastSent + 1 := by omega
     simp [auth, gap, eq, deliver]
   · have covered : op.seq ≤ s.lastSent := by omega
     have ahead : s.lastSent > b.brokerSeq := by omega
-    have skip : op.seq ≠ s.lastSent + 1 := by omega
+    have skip : Not (op.seq = s.lastSent + 1) := by omega
     simp [auth, gap, eq, skip, ahead, covered]
 
 theorem patch_delivery_fenced {b s op w} (h : (receiveOp b s op w).2.2 = true) :
     s.authorized = true ∧ s.gapPending = false ∧ userTarget op.target.val = true := by
-  have guard := (patch_only_contiguous_authorized h).2.2
-  exact ⟨guard.1, guard.2, op.target.property⟩
+  have guard := (patch_only_contiguous_authorized h).2.2; exact .intro guard.1 (.intro guard.2 op.target.property)
 
 def ringCovers (b : Channel) (after : Nat) : Bool := b.ringOldest.any (fun oldest => oldest ≤ after + 1)
 inductive Attach where | equal | ahead | replay (first last : Nat) | resync (minSnapSeq : Nat)
@@ -1184,33 +1089,17 @@ theorem attach_ahead {b after} : cursorCase b after = .ahead ↔ after > b.broke
     cases hr : ringCovers b after <;> simp_all [cursorCase]
 theorem attach_replays_exact_range {b after first last} : cursorCase b after = .replay first last ↔
     after < b.brokerSeq ∧ ringCovers b after = true ∧ first = after + 1 ∧ last = b.brokerSeq := by
-  unfold cursorCase
-  split
-  · simp_all
-  split
-  · simp_all <;> omega
-  split <;> simp_all <;> omega
+  unfold cursorCase; split; (. simp_all); split; (. simp_all <;> omega); split <;> simp_all <;> omega
 theorem attach_resync_if_outside_ring {b after minSnap} : cursorCase b after = .resync minSnap ↔
     after < b.brokerSeq ∧ ringCovers b after = false ∧ minSnap = b.brokerSeq := by
-  unfold cursorCase
-  split
-  · simp_all
-  split
-  · simp_all <;> omega
-  split <;> simp_all <;> omega
+  unfold cursorCase; split; (. simp_all); split; (. simp_all <;> omega); split <;> simp_all <;> omega
 theorem attach_cases_exhaustive (b : Channel) (after : Nat) :
     cursorCase b after = .equal ∨ cursorCase b after = .ahead ∨
     cursorCase b after = .replay (after + 1) b.brokerSeq ∨ cursorCase b after = .resync b.brokerSeq := by
-  unfold cursorCase; split
-  · exact Or.inl rfl
-  split
-  · exact Or.inr (Or.inl rfl)
-  split <;> simp
+  unfold cursorCase; split; (. exact Or.inl rfl); split; (. exact Or.inr (Or.inl rfl)); split <;> simp
 theorem ahead_subscriber_skips_catchup {b s seq w} (h : seq ≤ s.lastSent) :
     (receive b s seq w).2.2 = false := by
-  cases hp : (receive b s seq w).2.2
-  · rfl
-  · have := (patch_only_contiguous_authorized hp).2.1; omega
+  cases hp : (receive b s seq w).2.2; (. rfl); . have := (patch_only_contiguous_authorized hp).2.1; omega
 
 def resume (after : Nat) : Attach → Subscriber
   | .equal | .ahead => ⟨after, false, true⟩
@@ -1219,17 +1108,14 @@ def resume (after : Nat) : Attach → Subscriber
 
 theorem resume_sync (b : Channel) (after : Nat) : SubSyncInv b (resume after (cursorCase b after)) := by
   rcases attach_cases_exhaustive b after with he | ha | hr | hg
-  · simpa [he, resume, SubSyncInv] using (Nat.le_of_eq (attach_equal.mp he).symm)
-  · simpa [ha, resume, SubSyncInv] using (Nat.le_of_lt (attach_ahead.mp ha))
-  · simp [hr, resume, SubSyncInv]
-  · simp [hg, resume, SubSyncInv]
+  . simpa [he, resume, SubSyncInv] using (Nat.le_of_eq (attach_equal.mp he).symm)
+  (. simpa [ha, resume, SubSyncInv] using (Nat.le_of_lt (attach_ahead.mp ha))); . simp [hr, resume, SubSyncInv]
+  . simp [hg, resume, SubSyncInv]
 
 theorem snapshot_retry_resumes_if_covered {b after} (h : after ≥ b.brokerSeq ∨ ringCovers b after = true) :
     (resume after (cursorCase b after)).gapPending = false := by
-  rcases attach_cases_exhaustive b after with he | ha | hr | hg
-  · simp [he, resume]
-  · simp [ha, resume]
-  · simp [hr, resume]
+  rcases attach_cases_exhaustive b after with he | ha | hr | hg; (. simp [he, resume]); . simp [ha, resume]
+  . simp [hr, resume]
   · obtain ⟨behind, uncovered, _⟩ := attach_resync_if_outside_ring.mp hg
     exact False.elim (h.elim (by omega) (by simp [uncovered]))
 
@@ -1250,10 +1136,7 @@ theorem resync_retries_bounded {floor channels last} (h : ResyncRetries floor ch
     floor + channels.length ≤ last := by
   induction h with
   | finished => simp
-  | retry _ fresh retry _ ih =>
-    have := resync_floor_advances fresh retry
-    simp only [List.length_cons]
-    omega
+  | retry _ fresh retry _ ih => have := resync_floor_advances fresh retry; simp only [List.length_cons]; omega
 
 structure Principal where
   uid : Nat
@@ -1282,17 +1165,12 @@ def streamRevoke (b : Broker) (s : Subscriber) (p : Principal) (uid minEp : Nat)
   (next, { s with authorized := s.authorized && allowed next p })
 
 theorem stream_attach_sync {b c p after result s next} (h : streamAttach b c p after = some (result, s, next)) :
-    SubSyncInv c s := by
-  unfold streamAttach at h; split at h
-  · cases h; exact resume_sync c after
-  · contradiction
+    SubSyncInv c s := by unfold streamAttach at h; split at h; (. cases h; exact resume_sync c after); . contradiction
 
 theorem stream_revoke_sync {b c s p uid minEp sid} (inv : SubSyncInv c s) :
     SubSyncInv c (streamRevoke b s p uid minEp sid).2 := by
-  intro auth gap
-  change (s.authorized && allowed (revoke b uid minEp sid) p) = true at auth
-  simp only [Bool.and_eq_true] at auth
-  exact inv auth.1 gap
+  intro auth gap; change (s.authorized && allowed (revoke b uid minEp sid) p) = true at auth
+  simp only [Bool.and_eq_true] at auth; exact inv auth.1 gap
 
 inductive SubReachable : Broker → Channel → Principal → Subscriber → Prop where
   | attached : streamAttach b c p after = some (result, s, next) → SubReachable next c p s
@@ -1312,7 +1190,7 @@ theorem reachable_sub_sync {b c p s} (h : SubReachable b c p s) : SubSyncInv c s
 theorem stale_epoch_denied {b uid minEp sid p} (hu : p.uid = uid) (he : p.epoch < minEp) :
     allowed (revoke b uid minEp sid) p = false := by
   have hl : p.epoch < max (b.minEpoch uid) minEp := by omega
-  simp [allowed, revoke, hu, show ¬ max (b.minEpoch uid) minEp ≤ p.epoch by omega]
+  simp [allowed, revoke, hu, show Not (max (b.minEpoch uid) minEp <= p.epoch) by omega]
 theorem revoked_sid_denied (b : Broker) (uid minEp : Nat) (p : Principal) :
     allowed (revoke b uid minEp (some p.sid)) p = false := by simp [allowed, revoke]
 theorem revoke_disconnects {b uid minEp sid p} (h : allowed (revoke b uid minEp sid) p = false) :
@@ -1326,15 +1204,13 @@ theorem revoke_fences_inflight {b uid minEp sid p} (h : sid = some p.sid ∨ (p.
     p ∉ (revoke b uid minEp sid).active ∧ streamAttach (revoke b uid minEp sid) c p after = none := by
   have denied : allowed (revoke b uid minEp sid) p = false :=
     h.elim (fun hs => hs ▸ revoked_sid_denied b uid minEp p) (fun he => stale_epoch_denied he.1 he.2)
-  exact ⟨revoke_disconnects denied, by simp [streamAttach, denied]⟩
+  exact .intro (revoke_disconnects denied) (by simp [streamAttach, denied])
 
 theorem stream_revoke_fences_patches {b s p uid minEp sid} (denied : allowed (revoke b uid minEp sid) p = false)
     (c : Channel) (op : StreamOp) (w : Nat) :
     (receiveOp c (streamRevoke b s p uid minEp sid).2 op w).2.2 = false := by
-  cases h : (receiveOp c (streamRevoke b s p uid minEp sid).2 op w).2.2
-  · rfl
-  · have auth := (patch_delivery_fenced h).1
-    simp [streamRevoke, denied] at auth
+  cases h : (receiveOp c (streamRevoke b s p uid minEp sid).2 op w).2.2; . rfl
+  . have auth := (patch_delivery_fenced h).1; simp [streamRevoke, denied] at auth
 
 inductive Status where | pending | running | done | dlq
   deriving DecidableEq
@@ -1371,7 +1247,7 @@ def workerWrite (j : Job) (expected now : Nat) (op : JobOp) : Option Job :=
 
 theorem claim_exhausted_dlq {j now lease} (hd : claimable j now) (h : j.attempts ≥ j.maxAttempts) :
     claim j now lease = some { j with status := .dlq } := by
-  simp [claim, hd, show ¬ j.attempts < j.maxAttempts by omega]
+  simp [claim, hd, show Not (j.attempts < j.maxAttempts) by omega]
 theorem claim_increments_both {j now lease next} (h : claim j now lease = some next) (hr : next.status = .running) :
     j.attempts < j.maxAttempts ∧ next.attempts = j.attempts + 1 ∧ next.leaseEpoch = j.leaseEpoch + 1 := by
   unfold claim at h; split at h <;> try contradiction
@@ -1381,11 +1257,11 @@ theorem worker_write_fence {j expected now op} (h : workerWrite j expected now o
   unfold workerWrite at h; split at h <;> simp_all
 theorem expired_worker_rejected {j expected now} (h : now > j.leaseUntil) (op : JobOp) :
     workerWrite j expected now op = none := by
-  have hn : ¬ now ≤ j.leaseUntil := by omega
+  have hn : Not (now <= j.leaseUntil) := by omega
   simp [workerWrite, hn]
 theorem superseded_worker_rejected {j expected now} (h : expected < j.leaseEpoch) (op : JobOp) :
     workerWrite j expected now op = none := by
-  have hn : j.leaseEpoch ≠ expected := by omega
+  have hn : Not (j.leaseEpoch = expected) := by omega
   simp [workerWrite, hn]
 
 end MigrationStreamJobFencingSafety
@@ -1438,22 +1314,14 @@ def validCrossPlatformId (n : Nat) : Bool :=
 
 theorem attenuate_never_widens (parent allow : Nat) :
     (capAttenuate parent allow &&& parent) = capAttenuate parent allow := by
-  unfold capAttenuate
-  apply Nat.eq_of_testBit_eq
-  intro i
-  simp [Nat.testBit_and]
-  cases parent.testBit i <;> simp
+  unfold capAttenuate; apply Nat.eq_of_testBit_eq; intro i; simp [Nat.testBit_and]; cases parent.testBit i <;> simp
 
 theorem attenuate_idempotent (parent allow : Nat) :
     capAttenuate (capAttenuate parent allow) allow = capAttenuate parent allow := by
-  unfold capAttenuate
-  apply Nat.eq_of_testBit_eq
-  intro i
-  simp [Nat.testBit_and]
+  unfold capAttenuate; apply Nat.eq_of_testBit_eq; intro i; simp [Nat.testBit_and]
 
 theorem attenuate_zero_denies_all (parent : Nat) :
-    capAttenuate parent 0 = 0 := by
-  simp [capAttenuate]
+    capAttenuate parent 0 = 0 := by simp [capAttenuate]
 
 theorem read_only_never_grants_touch_storage (hostPolicy : Nat) :
     hasBit (capsToTouchMask CAP_DB_READ hostPolicy) AM_CAP_STORAGE = false := by
@@ -1462,17 +1330,11 @@ theorem read_only_never_grants_touch_storage (hostPolicy : Nat) :
 
 theorem touch_mask_bounded_by_host_policy (caps hostPolicy : Nat) :
     (capsToTouchMask caps hostPolicy &&& hostPolicy) = capsToTouchMask caps hostPolicy := by
-  unfold capsToTouchMask
-  dsimp only
-  apply Nat.eq_of_testBit_eq
-  intro i
-  simp [Nat.testBit_and]
+  unfold capsToTouchMask; dsimp only; apply Nat.eq_of_testBit_eq; intro i; simp [Nat.testBit_and]
 
 theorem cross_platform_id_within_js_and_imob (n : Nat) (h : validCrossPlatformId n = true) :
     n ≤ 9007199254740991 ∧ n ≤ 288230376151711743 := by
-  have h1 : n ≤ SYNC_MAX_ID := of_decide_eq_true h
-  unfold SYNC_MAX_ID at h1
-  omega
+  have h1 : n <= SYNC_MAX_ID := of_decide_eq_true h; unfold SYNC_MAX_ID at h1; omega
 
 theorem cross_platform_id_rejects_2_52 :
     validCrossPlatformId 4503599627370496 = false := by
@@ -1569,119 +1431,84 @@ theorem revoked_blocks_delta (c : SyncCursor) (ch : String) (eg es : Nat)
 
 theorem revoked_blocks_snapshot (c : SyncCursor) (ch : String) (dg ss : Nat)
     (hr : c.state = .revoked) :
-    applySnapshot c ch dg ss = none := by
-  unfold applySnapshot
-  split
-  · rfl
-  · simp [hr]
+    applySnapshot c ch dg ss = none := by unfold applySnapshot; split; (. rfl); . simp [hr]
 
 theorem applied_delta_is_contiguous (c c1 : SyncCursor) (ch : String) (eg es : Nat)
     (h : advance c (.delta ch eg es) = (c1, true)) :
     ch = c.channel ∧ c.state = .live ∧ eg = c.dbGen ∧ es = c.lastSeq + 1 ∧
     c1.lastSeq = es ∧ c1.dbGen = c.dbGen ∧ c1.state = .live := by
-  unfold advance at h
-  dsimp only at h
-  split at h
-  · simp at h
+  unfold advance at h; dsimp only at h; split at h; . simp at h
   · rename_i hch
-    have hcheq : ch = c.channel := Classical.not_not.mp hch
-    cases hs : c.state with
+    have hcheq : ch = c.channel := Classical.not_not.mp hch; cases hs : c.state with
     | live =>
-      simp only [hs] at h
-      split at h
-      · simp at h
+      simp only [hs] at h; split at h; . simp at h
       · split at h
-        · simp at h
+        . simp at h
         · split at h
-          · simp at h
+          . simp at h
           · split at h
             · rename_i hlt hgt hle hok
-              simp only [Prod.mk.injEq, and_true] at h
-              rw [← h]
-              exact ⟨hcheq, rfl, by omega, hok.2, rfl, rfl, rfl⟩
-            · simp at h
+              simp only [Prod.mk.injEq, and_true] at h; rw [<- h]
+              exact .intro hcheq (.intro rfl (.intro (by omega) (.intro hok.2 (.intro rfl (.intro rfl rfl)))))
+            . simp at h
     | needsResync _ _ => simp [hs] at h
     | revoked => simp [hs] at h
 
 theorem duplicate_delta_dropped (c : SyncCursor) (es : Nat)
     (hl : c.state = .live) (hdup : es ≤ c.lastSeq) :
-    advance c (.delta c.channel c.dbGen es) = (c, false) := by
-  simp [advance, hl, hdup]
+    advance c (.delta c.channel c.dbGen es) = (c, false) := by simp [advance, hl, hdup]
 
 theorem corrupt_tail_does_not_stall_past_last_seq (c : SyncCursor) (hl : c.state = .live) :
-    advance c .invalid = ({ c with state := .needsResync c.dbGen c.lastSeq }, false) := by
-  simp [advance, hl]
+    advance c .invalid = ({ c with state := .needsResync c.dbGen c.lastSeq }, false) := by simp [advance, hl]
 
 theorem live_resync_always_honored (c : SyncCursor) (mg ms : Nat) (hl : c.state = .live) :
-    (advance c (.resync c.channel mg ms)).1.state = resyncMax c.dbGen c.lastSeq mg ms := by
-  simp [advance, hl]
+    (advance c (.resync c.channel mg ms)).1.state = resyncMax c.dbGen c.lastSeq mg ms := by simp [advance, hl]
 
 theorem snapshot_never_rolls_back_same_gen (c c1 : SyncCursor) (ch : String) (dg ss : Nat)
     (h : applySnapshot c ch dg ss = some c1) :
     dg ≥ c.dbGen ∧ (dg = c.dbGen → ss ≥ c.lastSeq) ∧ c1.state = .live := by
-  unfold applySnapshot at h
-  split at h
-  · contradiction
+  unfold applySnapshot at h; split at h; . contradiction
   · cases hs : c.state with
     | revoked => simp [hs] at h
     | live =>
-      simp only [hs] at h
-      split at h
-      · contradiction
+      simp only [hs] at h; split at h; . contradiction
       · split at h
-        · contradiction
+        . contradiction
         · rename_i hbad hlt hfl
-          simp only [Option.some.injEq] at h
-          rw [← h]
-          refine ⟨by omega, ?_, rfl⟩
-          intro heq
-          have hns : ¬ ss < c.lastSeq := fun hss => hfl ⟨heq, hss⟩
+          simp only [Option.some.injEq] at h; rw [<- h]; refine .intro (by omega) (.intro ?_ rfl); intro heq
+          have hns : Not (ss < c.lastSeq) := fun hss => hfl (.intro heq hss)
           omega
     | needsResync tg ts =>
-      simp only [hs] at h
-      by_cases htg : tg > c.dbGen
+      simp only [hs] at h; by_cases htg : tg > c.dbGen
       · have hne : tg ≠ c.dbGen := by omega
-        simp only [htg, hne, ↓reduceIte] at h
-        by_cases hlt : dg < tg
-        · simp [hlt] at h
+        simp only [htg, hne, reduceIte] at h; by_cases hlt : dg < tg; . simp [hlt] at h
         · by_cases hfl : dg = tg ∧ ss < ts
-          · simp [hfl] at h
-          · simp only [hlt, hfl, ↓reduceIte, Option.some.injEq] at h
-            rw [← h]
-            exact ⟨by omega, fun heq => by omega, rfl⟩
+          . simp [hfl] at h
+          . simp only [hlt, hfl, reduceIte,
+              Option.some.injEq] at h; rw [<- h]; exact .intro (by omega) (.intro (fun heq => by omega) rfl)
       · simp only [htg, ↓reduceIte] at h
-        by_cases hlt : dg < c.dbGen
-        · simp [hlt] at h
+        by_cases hlt : dg < c.dbGen; . simp [hlt] at h
         · by_cases hfl : dg = c.dbGen ∧ ss < (if c.lastSeq > ts then c.lastSeq else ts)
-          · simp [hfl] at h
+          . simp [hfl] at h
           · simp only [hlt, hfl, ↓reduceIte, Option.some.injEq] at h
-            rw [← h]
-            refine ⟨by omega, ?_, rfl⟩
-            intro heq
-            have hns : ¬ ss < (if c.lastSeq > ts then c.lastSeq else ts) := fun hss => hfl ⟨heq, hss⟩
-            by_cases hcs : c.lastSeq > ts <;> simp only [hcs, ↓reduceIte] at hns <;> omega
+            rw [<- h]; refine .intro (by omega) (.intro ?_ rfl); intro heq
+            have hns : Not (ss < (if c.lastSeq > ts then c.lastSeq else ts)) := fun hss => hfl (.intro heq hss)
+            by_cases hcs : c.lastSeq > ts <;> simp only [hcs, reduceIte] at hns <;> omega
 
 theorem reauth_monotonic (c c1 : SyncCursor) (ch : String) (dg ss : Nat)
     (h : reauthorize c ch dg ss = some c1) :
     c.state = .revoked ∧ dg ≥ c.dbGen ∧ (dg = c.dbGen → ss ≥ c.lastSeq) ∧ c1.state = .live := by
-  unfold reauthorize at h
-  split at h
-  · contradiction
+  unfold reauthorize at h; split at h; . contradiction
   · cases hs : c.state with
     | live => simp [hs] at h
     | needsResync _ _ => simp [hs] at h
     | revoked =>
-      simp only [hs] at h
-      split at h
-      · contradiction
+      simp only [hs] at h; split at h; . contradiction
       · split at h
-        · contradiction
+        . contradiction
         · rename_i hbad hlt hfl
-          simp only [Option.some.injEq] at h
-          rw [← h]
-          refine ⟨rfl, by omega, ?_, rfl⟩
-          intro heq
-          have hns : ¬ ss < c.lastSeq := fun hss => hfl ⟨heq, hss⟩
+          simp only [Option.some.injEq] at h; rw [<- h]; refine .intro rfl (.intro (by omega) (.intro ?_ rfl))
+          intro heq; have hns : Not (ss < c.lastSeq) := fun hss => hfl (.intro heq hss)
           omega
 
 end UniversalSyncCursorSafety

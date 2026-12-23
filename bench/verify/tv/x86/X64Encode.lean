@@ -749,14 +749,10 @@ private theorem decode0FNoRex_setcc (cc : CondCode) (rm : BitVec 3) (hLe : rm.to
   intro cc rm hLe
   revert rm
   apply bv3_cases
-  · intro _; revert cc; apply fin16_cases <;> rfl
-  · intro _; revert cc; apply fin16_cases <;> rfl
-  · intro _; revert cc; apply fin16_cases <;> rfl
-  · intro _; revert cc; apply fin16_cases <;> rfl
-  · intro h; simp at h
-  · intro h; simp at h
-  · intro h; simp at h
-  · intro h; simp at h
+  iterate 4
+    . intro _; revert cc; apply fin16_cases <;> rfl
+  iterate 4
+    . intro h; simp at h
 
 private theorem decode0FNoRex_bswap32 (lo : BitVec 3) (tail : List UInt8) :
     decode0FNoRex (UInt8.ofNat (0xC8 + lo.toNat) :: tail) = some (.bswap32 (Reg64.ofHiLo false lo), 2) := by
@@ -794,10 +790,8 @@ private theorem decodeRexW0_0F_setcc (cc : CondCode) (b : Bool) (rm : BitVec 3)
     · intro h; simp [Reg64.ofHiLo] at h
     · intro h; simp [Reg64.ofHiLo] at h
     · intro h; exfalso; have : (Reg64.ofHiLo false 3#3).val = 3 := rfl; omega
-    · intro _; revert cc; apply fin16_cases <;> rfl
-    · intro _; revert cc; apply fin16_cases <;> rfl
-    · intro _; revert cc; apply fin16_cases <;> rfl
-    · intro _; revert cc; apply fin16_cases <;> rfl
+    iterate 4
+      . intro _; revert cc; apply fin16_cases <;> rfl
   · revert rm
     apply bv3_cases <;> (intro _; revert cc; apply fin16_cases <;> rfl)
 
@@ -1595,12 +1589,11 @@ theorem decode_encode_roundtrip_append (ins : X64Inst) (bs tail : List UInt8)
       cases hS : src.hi <;> cases hD : dst.hi
       · simp only [Bool.false_or, Bool.false_eq_true, ↓reduceIte, List.nil_append, List.cons_append, List.length_cons, List.length_nil]
         rw [dNR_89_rr _ _ hM]; simp only [unpackModRM_packModRM, reg_ofHiLo_eq _ _ hD, reg_ofHiLo_eq _ _ hS]
-      · simp only [Bool.false_or, ↓reduceIte, List.cons_append, List.nil_append, List.length_cons, List.length_nil]
-        rw [rexW0_decode, dW0_89_rr _ rfl _ _ hM]; simp only [Bool.false_eq_true, ↓reduceIte, unpackModRM_packModRM, reg_ofHiLo_eq _ _ hD, reg_ofHiLo_eq _ _ hS]
-      · simp only [Bool.true_or, ↓reduceIte, List.cons_append, List.nil_append, List.length_cons, List.length_nil]
-        rw [rexW0_decode, dW0_89_rr _ rfl _ _ hM]; simp only [Bool.false_eq_true, ↓reduceIte, unpackModRM_packModRM, reg_ofHiLo_eq _ _ hD, reg_ofHiLo_eq _ _ hS]
-      · simp only [Bool.true_or, ↓reduceIte, List.cons_append, List.nil_append, List.length_cons, List.length_nil]
-        rw [rexW0_decode, dW0_89_rr _ rfl _ _ hM]; simp only [Bool.false_eq_true, ↓reduceIte, unpackModRM_packModRM, reg_ofHiLo_eq _ _ hD, reg_ofHiLo_eq _ _ hS]
+      all_goals (
+        simp only [Bool.false_or, Bool.true_or, reduceIte, List.cons_append, List.nil_append, List.length_cons,
+            List.length_nil]
+        rw [rexW0_decode, dW0_89_rr _ rfl _ _ hM]; simp only [Bool.false_eq_true, reduceIte, unpackModRM_packModRM,
+            reg_ofHiLo_eq _ _ hD, reg_ofHiLo_eq _ _ hS])
     | movImm32Z dst imm =>
       simp only [encodeInstRaw, encodeU32LE, List.append_assoc, List.cons_append, List.nil_append]
       cases hD : dst.hi
@@ -1630,24 +1623,19 @@ theorem decode_encode_roundtrip_append (ins : X64Inst) (bs tail : List UInt8)
       cases hD : dst.hi <;> cases hB : addr.base.hi
       · simp only [Bool.false_or, Bool.false_eq_true, ↓reduceIte, List.nil_append, List.cons_append, List.length_cons]
         rw [dNR_8B, decodeMemTail_baseDisp_eq _ _ _ hB]; simp [reg_ofHiLo_eq _ _ hD]; omega
-      · simp only [Bool.false_or, ↓reduceIte, List.cons_append, List.nil_append, List.length_cons]
-        rw [rexW0_decode, dW0_8B _ rfl, decodeMemTail_baseDisp_eq _ _ _ hB]; simp [reg_ofHiLo_eq _ _ hD]; omega
-      · simp only [Bool.true_or, ↓reduceIte, List.cons_append, List.nil_append, List.length_cons]
-        rw [rexW0_decode, dW0_8B _ rfl, decodeMemTail_baseDisp_eq _ _ _ hB]; simp [reg_ofHiLo_eq _ _ hD]; omega
-      · simp only [Bool.true_or, ↓reduceIte, List.cons_append, List.nil_append, List.length_cons]
-        rw [rexW0_decode, dW0_8B _ rfl, decodeMemTail_baseDisp_eq _ _ _ hB]; simp [reg_ofHiLo_eq _ _ hD]; omega
+      all_goals (
+        simp only [Bool.false_or, Bool.true_or, reduceIte, List.cons_append, List.nil_append, List.length_cons]
+        rw [rexW0_decode, dW0_8B _ rfl, decodeMemTail_baseDisp_eq _ _ _ hB]; simp [reg_ofHiLo_eq _ _ hD]; omega)
     | movMR32 addr src =>
       obtain ⟨m, r, hEq, hNe3, _⟩ := decodeBaseDispTail_head_info src.lo addr tail
       simp only [encodeInstRaw, optRexW0, List.append_assoc]
       cases hS : src.hi <;> cases hB : addr.base.hi
       · simp only [Bool.false_or, Bool.false_eq_true, ↓reduceIte, List.nil_append, List.cons_append, List.length_cons]
         rw [hEq, dNR_89_mem _ _ hNe3, ← hEq, decodeMemTail_baseDisp_eq _ _ _ hB]; simp [reg_ofHiLo_eq _ _ hS]; omega
-      · simp only [Bool.false_or, ↓reduceIte, List.cons_append, List.nil_append, List.length_cons]
-        rw [rexW0_decode, hEq, dW0_89_mem _ rfl _ _ hNe3, ← hEq, decodeMemTail_baseDisp_eq _ _ _ hB]; simp [reg_ofHiLo_eq _ _ hS]; omega
-      · simp only [Bool.true_or, ↓reduceIte, List.cons_append, List.nil_append, List.length_cons]
-        rw [rexW0_decode, hEq, dW0_89_mem _ rfl _ _ hNe3, ← hEq, decodeMemTail_baseDisp_eq _ _ _ hB]; simp [reg_ofHiLo_eq _ _ hS]; omega
-      · simp only [Bool.true_or, ↓reduceIte, List.cons_append, List.nil_append, List.length_cons]
-        rw [rexW0_decode, hEq, dW0_89_mem _ rfl _ _ hNe3, ← hEq, decodeMemTail_baseDisp_eq _ _ _ hB]; simp [reg_ofHiLo_eq _ _ hS]; omega
+      all_goals (
+        simp only [Bool.false_or, Bool.true_or, reduceIte, List.cons_append, List.nil_append, List.length_cons]
+        rw [rexW0_decode, hEq, dW0_89_mem _ rfl _ _ hNe3, <- hEq,
+            decodeMemTail_baseDisp_eq _ _ _ hB]; simp [reg_ofHiLo_eq _ _ hS]; omega)
     | movMR16 addr src =>
       simp only [encodeInstRaw, optRexW0, List.append_assoc, List.cons_append, List.nil_append]
       rw [dB_66]
@@ -2115,15 +2103,7 @@ theorem decode_encode_roundtrip_append (ins : X64Inst) (bs tail : List UInt8)
       rw [dNR_E8, decodeU32LE_encodeU32LE]
     | ret => rfl
     | leave => rfl
-    | callReg target =>
-      simp only [encodeInstRaw, List.append_assoc, List.cons_append, List.nil_append]
-      cases hT : target.hi
-      · simp only [Bool.false_eq_true, ↓reduceIte, List.nil_append, List.length_cons, List.length_nil]
-        rw [dNR_FF]; simp [unpackModRM_packModRM, reg_ofHiLo_eq _ _ hT]
-      · have h41 : (0x41 : UInt8) = packRex false false false true := rfl
-        simp only [↓reduceIte, List.cons_append, List.nil_append, List.length_cons, List.length_nil]
-        rw [h41, rexW0_decode, dW0_FF]; simp [unpackModRM_packModRM, reg_ofHiLo_eq _ _ hT]
-    | jmpReg target =>
+    | callReg target | jmpReg target =>
       simp only [encodeInstRaw, List.append_assoc, List.cons_append, List.nil_append]
       cases hT : target.hi
       · simp only [Bool.false_eq_true, ↓reduceIte, List.nil_append, List.length_cons, List.length_nil]
@@ -2183,10 +2163,7 @@ theorem decode_encode_roundtrip_append (ins : X64Inst) (bs tail : List UInt8)
     | gsStore64 off src =>
       simp only [encodeInstRaw, encodeU32LE, List.cons_append, List.nil_append, List.length_cons, List.length_nil]
       rw [dB_65, dGS_rex _ _ _ _ _ _ _ _ (Or.inr rfl)]; simp [unpackModRM_packModRM, decodeU32LE_encodeU32LE, Reg64.ofHiLo_hi_lo]
-    | gsStoreImm64 off imm =>
-      simp only [encodeInstRaw, encodeU32LE, List.cons_append, List.nil_append, List.length_cons, List.length_nil]; rw [dB_65]
-      simp [decodeGS, decodeU32LE_encodeU32LE]
-    | gsCmpStk off =>
+    | gsStoreImm64 off imm | gsCmpStk off =>
       simp only [encodeInstRaw, encodeU32LE, List.cons_append, List.nil_append, List.length_cons, List.length_nil]; rw [dB_65]
       simp [decodeGS, decodeU32LE_encodeU32LE]
     | nop k => exact decodeBytes_nop k tail
@@ -2377,6 +2354,21 @@ private theorem bwd_decodeGS (rs : List UInt8) (ins : X64Inst) (n : Nat)
 
 private theorem encodeU8_toBitVec (b : UInt8) : encodeU8 b.toBitVec = b := rfl
 
+/-- Helper: a REX byte with `w` fixed and `x` cleared. -/
+private theorem rex_noX {b0 : UInt8} {w r x b W : Bool} (hPR : packRex w r x b = b0) (hW : w = W)
+    (hX : x = false) : packRex W r false b = b0 := by
+  subst hW hX; exact hPR
+
+/-- Helper: a REX byte with `w` fixed and `r`, `x` cleared. -/
+private theorem rex_noRX {b0 : UInt8} {w r x b W : Bool} (hPR : packRex w r x b = b0) (hW : w = W)
+    (hR : r = false) (hX : x = false) : packRex W false false b = b0 := by
+  subst hW hR hX; exact hPR
+
+/-- Helper: a register-direct (`mod = 3`) ModRM byte re-encodes to itself. -/
+private theorem packModRM_mod3 {b : UInt8} (hM : ((unpackModRM b).mod == 3#2) = true) :
+    packModRM 3#2 (unpackModRM b).reg (unpackModRM b).rm = b := by
+  rw [<- (beq_iff_eq.mp hM)]; exact packModRM_unpackModRM b
+
 private theorem bool_eq_false_of_ne_true {b : Bool} (h : ¬ b = true) : b = false := by
   cases b <;> simp_all
 private theorem or_l_false {a b : Bool} (h : ¬ (a || b) = true) : a = false := by cases a <;> simp_all
@@ -2513,10 +2505,8 @@ private theorem bwd_decode66 (rs : List UInt8) (ins : X64Inst) (n : Nat)
     encodeInst ins = some ((0x66 :: rs).take n) := by
   unfold decode66 at h
   split at h
-  · injection h with hP; cases hP; rfl
-  · injection h with hP; cases hP; rfl
-  · injection h with hP; cases hP; rfl
-  · injection h with hP; cases hP; rfl
+  iterate 4
+    . injection h with hP; cases hP; rfl
   · rename_i b1 rest1 _ _ _ _
     cases hrx : unpackRex? b1 with
     | some rx =>
@@ -2635,11 +2625,8 @@ private theorem bwd_decode0FNoRex (rs : List UInt8) (ins : X64Inst) (n : Nat)
     encodeInst ins = some ((0x0F :: rs).take n) := by
   unfold decode0FNoRex at h
   split at h
-  · injection h with hP; cases hP; rfl
-  · injection h with hP; cases hP; rfl
-  · injection h with hP; cases hP; rfl
-  · injection h with hP; cases hP; rfl
-  · injection h with hP; cases hP; rfl
+  iterate 5
+    . injection h with hP; cases hP; rfl
   · rename_i mrmB _
     dsimp only at h; split at h
     · rename_i hM
@@ -2836,8 +2823,7 @@ private theorem bwd_decodeNoRex (b0 : UInt8) (rs : List UInt8) (ins : X64Inst) (
       · contradiction
   · cases rs with | nil => simp at h | cons mrmB tail =>
     simp only at h; split at h
-    · rename_i hM; have hM' : (unpackModRM mrmB).mod = 3#2 := by simpa using hM
-      have hMrm : packModRM 3#2 (unpackModRM mrmB).reg (unpackModRM mrmB).rm = mrmB := by rw [← hM']; exact packModRM_unpackModRM mrmB
+    . rename_i hM; have hMrm := packModRM_mod3 hM
       injection h with hP; cases hP; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, optRexW0, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hMrm]
     · cases hm : decodeMemTail false false (mrmB :: tail) with
       | none => simp [hm] at h
@@ -2862,8 +2848,7 @@ private theorem bwd_decodeNoRex (b0 : UInt8) (rs : List UInt8) (ins : X64Inst) (
       | sibDisp a  => simp only at h; injection h with hP; cases hP; have ⟨⟨hWfA, hIHi, hBHi, hEncT⟩, _⟩ := encodeMemTail_decodeMemTail false false rs regLo (.sibDisp a) mLen rest hm; rw [take_add_cons, ← hEncT]; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, optRexW0, hWfA, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hIHi, hBHi]
   · cases rs with | nil => simp at h | cons mrmB t1 => cases t1 with | nil => simp at h | cons i0 _ =>
     simp only at h; split at h
-    · rename_i hM; have hM' : (unpackModRM mrmB).mod = 3#2 := by simpa using hM
-      have hMrm : packModRM 3#2 (unpackModRM mrmB).reg (unpackModRM mrmB).rm = mrmB := by rw [← hM']; exact packModRM_unpackModRM mrmB
+    . rename_i hM; have hMrm := packModRM_mod3 hM
       injection h with hP; cases hP; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, optRexW0, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hMrm, encodeU8_toBitVec]
     · contradiction
   · cases rs with | nil => simp at h | cons mrmB t1 => cases t1 with | nil => simp at h | cons i0 t2 => cases t2 with | nil => simp at h | cons i1 t3 => cases t3 with | nil => simp at h | cons i2 t4 => cases t4 with | nil => simp at h | cons i3 _ =>
@@ -2916,36 +2901,13 @@ private theorem bwd_decodeNoRex (b0 : UInt8) (rs : List UInt8) (ins : X64Inst) (
           injection h with hP; cases hP; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hMrm]
         · contradiction
     · contradiction
-  · cases rs with | nil => simp at h | cons mrmB _ =>
-    simp only [decodeAlu32RROp?] at h; split at h
-    · rename_i hM; have hM' : (unpackModRM mrmB).mod = 3#2 := by simpa using hM
-      have hMrm : packModRM 3#2 (unpackModRM mrmB).reg (unpackModRM mrmB).rm = mrmB := by rw [← hM']; exact packModRM_unpackModRM mrmB
-      injection h with hP; cases hP; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, optRexW0, encodeAlu32RROp, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hMrm]
-    · contradiction
-  · cases rs with | nil => simp at h | cons mrmB _ =>
-    simp only [decodeAlu32RROp?] at h; split at h
-    · rename_i hM; have hM' : (unpackModRM mrmB).mod = 3#2 := by simpa using hM
-      have hMrm : packModRM 3#2 (unpackModRM mrmB).reg (unpackModRM mrmB).rm = mrmB := by rw [← hM']; exact packModRM_unpackModRM mrmB
-      injection h with hP; cases hP; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, optRexW0, encodeAlu32RROp, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hMrm]
-    · contradiction
-  · cases rs with | nil => simp at h | cons mrmB _ =>
-    simp only [decodeAlu32RROp?] at h; split at h
-    · rename_i hM; have hM' : (unpackModRM mrmB).mod = 3#2 := by simpa using hM
-      have hMrm : packModRM 3#2 (unpackModRM mrmB).reg (unpackModRM mrmB).rm = mrmB := by rw [← hM']; exact packModRM_unpackModRM mrmB
-      injection h with hP; cases hP; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, optRexW0, encodeAlu32RROp, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hMrm]
-    · contradiction
-  · cases rs with | nil => simp at h | cons mrmB _ =>
-    simp only [decodeAlu32RROp?] at h; split at h
-    · rename_i hM; have hM' : (unpackModRM mrmB).mod = 3#2 := by simpa using hM
-      have hMrm : packModRM 3#2 (unpackModRM mrmB).reg (unpackModRM mrmB).rm = mrmB := by rw [← hM']; exact packModRM_unpackModRM mrmB
-      injection h with hP; cases hP; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, optRexW0, encodeAlu32RROp, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hMrm]
-    · contradiction
-  · cases rs with | nil => simp at h | cons mrmB _ =>
-    simp only [decodeAlu32RROp?] at h; split at h
-    · rename_i hM; have hM' : (unpackModRM mrmB).mod = 3#2 := by simpa using hM
-      have hMrm : packModRM 3#2 (unpackModRM mrmB).reg (unpackModRM mrmB).rm = mrmB := by rw [← hM']; exact packModRM_unpackModRM mrmB
-      injection h with hP; cases hP; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, optRexW0, encodeAlu32RROp, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hMrm]
-    · contradiction
+  iterate 5
+    . cases rs with | nil => simp at h | cons mrmB _ =>
+      simp only [decodeAlu32RROp?] at h; split at h
+      . rename_i hM; have hMrm := packModRM_mod3 hM
+        injection h with hP; cases hP; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, optRexW0, encodeAlu32RROp,
+            Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hMrm]
+      . contradiction
   · cases hr1 : decodeRegOffset? 0x50 b0 with
     | some lo => simp only [hr1] at h; injection h with hP; cases hP; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, decodeRegOffset?_eq 0x50 b0 lo hr1]
     | none =>
@@ -3140,10 +3102,8 @@ private theorem bwd_decodeRexW0 (b0 : UInt8) (rx : Rex) (rs : List UInt8) (ins :
       split at h
       · split at h; · contradiction
         · rename_i hCond
-          have hR : rx.r = false := or3_1_false hCond
-          have hX : rx.x = false := or3_2_false hCond
-          have hB : rx.b = true := or3_3_true hCond
-          have h41 : b0 = 0x41 := by rw [← hPR, hW, hR, hX, hB]; rfl
+          have h41 : b0 = 0x41 := by
+            rw [<- hPR, hW, or3_1_false hCond, or3_2_false hCond, or3_3_true hCond]; rfl
           split at h
           · rename_i _ a mLen i0 r2 hm
             injection h with hP; cases hP
@@ -3153,10 +3113,8 @@ private theorem bwd_decodeRexW0 (b0 : UInt8) (rx : Rex) (rs : List UInt8) (ins :
           · contradiction
       · split at h; · contradiction
         · rename_i hCond
-          have hR : rx.r = false := or3_1_false hCond
-          have hX : rx.x = false := or3_2_false hCond
-          have hB : rx.b = true := or3_3_true hCond
-          have h41 : b0 = 0x41 := by rw [← hPR, hW, hR, hX, hB]; rfl
+          have h41 : b0 = 0x41 := by
+            rw [<- hPR, hW, or3_1_false hCond, or3_2_false hCond, or3_3_true hCond]; rfl
           cases tail with | nil => simp at h | cons mrmB t2 =>
           simp only at h; split at h
           · rename_i hM; have hM' : (unpackModRM mrmB).mod = 3#2 := by simpa using hM
@@ -3174,10 +3132,8 @@ private theorem bwd_decodeRexW0 (b0 : UInt8) (rx : Rex) (rs : List UInt8) (ins :
             · contradiction
       · split at h; · contradiction
         · rename_i hCond
-          have hR : rx.r = false := or3_1_false hCond
-          have hX : rx.x = false := or3_2_false hCond
-          have hB : rx.b = true := or3_3_true hCond
-          have h41 : b0 = 0x41 := by rw [← hPR, hW, hR, hX, hB]; rfl
+          have h41 : b0 = 0x41 := by
+            rw [<- hPR, hW, or3_1_false hCond, or3_2_false hCond, or3_3_true hCond]; rfl
           cases tail with | nil => simp at h | cons mrmB t2 =>
           simp only at h; split at h
           · rename_i hM; have hM' : (unpackModRM mrmB).mod = 3#2 := by simpa using hM
@@ -3268,8 +3224,7 @@ private theorem bwd_decodeRexW0 (b0 : UInt8) (rx : Rex) (rs : List UInt8) (ins :
           have hRexEq : packRex false rx.r false rx.b = b0 := by rw [hW, hX] at hPR; exact hPR
           cases tail with | nil => simp at h | cons mrmB t1 => cases t1 with | nil => simp at h | cons i0 _ =>
           simp only at h; split at h
-          · rename_i hM; have hM' : (unpackModRM mrmB).mod = 3#2 := by simpa using hM
-            have hMrm : packModRM 3#2 (unpackModRM mrmB).reg (unpackModRM mrmB).rm = mrmB := by rw [← hM']; exact packModRM_unpackModRM mrmB
+          . rename_i hM; have hMrm := packModRM_mod3 hM
             injection h with hP; cases hP; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, optRexW0, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hRB, hRexEq, hMrm, encodeU8_toBitVec]
           · contradiction
       · split at h; · contradiction
@@ -3284,10 +3239,8 @@ private theorem bwd_decodeRexW0 (b0 : UInt8) (rx : Rex) (rs : List UInt8) (ins :
           · contradiction
       · split at h; · contradiction
         · rename_i hCond
-          have hR : rx.r = false := or3_1_false hCond
-          have hX : rx.x = false := or3_2_false hCond
-          have hB : rx.b = true := or3_3_true hCond
-          have h41 : b0 = 0x41 := by rw [← hPR, hW, hR, hX, hB]; rfl
+          have h41 : b0 = 0x41 := by
+            rw [<- hPR, hW, or3_1_false hCond, or3_2_false hCond, or3_3_true hCond]; rfl
           cases tail with | nil => simp at h | cons mrmB _ =>
           simp only at h; split at h
           · rename_i hM; have hM' : (unpackModRM mrmB).mod = 3#2 := by simpa using hM
@@ -3301,10 +3254,8 @@ private theorem bwd_decodeRexW0 (b0 : UInt8) (rx : Rex) (rs : List UInt8) (ins :
           · contradiction
       · split at h; · contradiction
         · rename_i hCond
-          have hR : rx.r = false := or3_1_false hCond
-          have hX : rx.x = false := or3_2_false hCond
-          have hB : rx.b = true := or3_3_true hCond
-          have h41 : b0 = 0x41 := by rw [← hPR, hW, hR, hX, hB]; rfl
+          have h41 : b0 = 0x41 := by
+            rw [<- hPR, hW, or3_1_false hCond, or3_2_false hCond, or3_3_true hCond]; rfl
           cases tail with | nil => simp at h | cons mrmB t1 => cases t1 with | nil => simp at h | cons c0 _ =>
           simp only at h; split at h
           · rename_i hM; have hM' : (unpackModRM mrmB).mod = 3#2 := by simpa using hM
@@ -3323,10 +3274,8 @@ private theorem bwd_decodeRexW0 (b0 : UInt8) (rx : Rex) (rs : List UInt8) (ins :
           · contradiction
       · split at h; · contradiction
         · rename_i hCond
-          have hR : rx.r = false := or3_1_false hCond
-          have hX : rx.x = false := or3_2_false hCond
-          have hB : rx.b = true := or3_3_true hCond
-          have h41 : b0 = 0x41 := by rw [← hPR, hW, hR, hX, hB]; rfl
+          have h41 : b0 = 0x41 := by
+            rw [<- hPR, hW, or3_1_false hCond, or3_2_false hCond, or3_3_true hCond]; rfl
           cases tail with | nil => simp at h | cons mrmB _ =>
           simp only at h; split at h
           · rename_i hC; simp only [Bool.and_eq_true, beq_iff_eq] at hC
@@ -3335,10 +3284,8 @@ private theorem bwd_decodeRexW0 (b0 : UInt8) (rx : Rex) (rs : List UInt8) (ins :
           · contradiction
       · split at h; · contradiction
         · rename_i hCond
-          have hR : rx.r = false := or3_1_false hCond
-          have hX : rx.x = false := or3_2_false hCond
-          have hB : rx.b = true := or3_3_true hCond
-          have h41 : b0 = 0x41 := by rw [← hPR, hW, hR, hX, hB]; rfl
+          have h41 : b0 = 0x41 := by
+            rw [<- hPR, hW, or3_1_false hCond, or3_2_false hCond, or3_3_true hCond]; rfl
           cases tail with | nil => simp at h | cons mrmB _ =>
           simp only at h; split at h
           · rename_i hM; have hM' : (unpackModRM mrmB).mod = 3#2 := by simpa using hM
@@ -3351,63 +3298,22 @@ private theorem bwd_decodeRexW0 (b0 : UInt8) (rx : Rex) (rs : List UInt8) (ins :
               · contradiction
           · contradiction
       -- 5 alu32-rr arms (`0x01 | 0x29 | 0x09 | 0x21 | 0x31`)
-      · split at h; · contradiction
-        · rename_i hNX; have hX : rx.x = false := bool_eq_false_of_ne_true hNX
-          have hRB : (rx.r || rx.b) = true := by rw [hX] at hNZB; simpa using hNZB
-          have hRexEq : packRex false rx.r false rx.b = b0 := by rw [hW, hX] at hPR; exact hPR
-          cases tail with | nil => simp at h | cons mrmB _ =>
-          simp only [decodeAlu32RROp?] at h; split at h
-          · rename_i hM; have hM' : (unpackModRM mrmB).mod = 3#2 := by simpa using hM
-            have hMrm : packModRM 3#2 (unpackModRM mrmB).reg (unpackModRM mrmB).rm = mrmB := by rw [← hM']; exact packModRM_unpackModRM mrmB
-            injection h with hP; cases hP; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, optRexW0, encodeAlu32RROp, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hRB, hRexEq, hMrm]
-          · contradiction
-      · split at h; · contradiction
-        · rename_i hNX; have hX : rx.x = false := bool_eq_false_of_ne_true hNX
-          have hRB : (rx.r || rx.b) = true := by rw [hX] at hNZB; simpa using hNZB
-          have hRexEq : packRex false rx.r false rx.b = b0 := by rw [hW, hX] at hPR; exact hPR
-          cases tail with | nil => simp at h | cons mrmB _ =>
-          simp only [decodeAlu32RROp?] at h; split at h
-          · rename_i hM; have hM' : (unpackModRM mrmB).mod = 3#2 := by simpa using hM
-            have hMrm : packModRM 3#2 (unpackModRM mrmB).reg (unpackModRM mrmB).rm = mrmB := by rw [← hM']; exact packModRM_unpackModRM mrmB
-            injection h with hP; cases hP; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, optRexW0, encodeAlu32RROp, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hRB, hRexEq, hMrm]
-          · contradiction
-      · split at h; · contradiction
-        · rename_i hNX; have hX : rx.x = false := bool_eq_false_of_ne_true hNX
-          have hRB : (rx.r || rx.b) = true := by rw [hX] at hNZB; simpa using hNZB
-          have hRexEq : packRex false rx.r false rx.b = b0 := by rw [hW, hX] at hPR; exact hPR
-          cases tail with | nil => simp at h | cons mrmB _ =>
-          simp only [decodeAlu32RROp?] at h; split at h
-          · rename_i hM; have hM' : (unpackModRM mrmB).mod = 3#2 := by simpa using hM
-            have hMrm : packModRM 3#2 (unpackModRM mrmB).reg (unpackModRM mrmB).rm = mrmB := by rw [← hM']; exact packModRM_unpackModRM mrmB
-            injection h with hP; cases hP; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, optRexW0, encodeAlu32RROp, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hRB, hRexEq, hMrm]
-          · contradiction
-      · split at h; · contradiction
-        · rename_i hNX; have hX : rx.x = false := bool_eq_false_of_ne_true hNX
-          have hRB : (rx.r || rx.b) = true := by rw [hX] at hNZB; simpa using hNZB
-          have hRexEq : packRex false rx.r false rx.b = b0 := by rw [hW, hX] at hPR; exact hPR
-          cases tail with | nil => simp at h | cons mrmB _ =>
-          simp only [decodeAlu32RROp?] at h; split at h
-          · rename_i hM; have hM' : (unpackModRM mrmB).mod = 3#2 := by simpa using hM
-            have hMrm : packModRM 3#2 (unpackModRM mrmB).reg (unpackModRM mrmB).rm = mrmB := by rw [← hM']; exact packModRM_unpackModRM mrmB
-            injection h with hP; cases hP; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, optRexW0, encodeAlu32RROp, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hRB, hRexEq, hMrm]
-          · contradiction
-      · split at h; · contradiction
-        · rename_i hNX; have hX : rx.x = false := bool_eq_false_of_ne_true hNX
-          have hRB : (rx.r || rx.b) = true := by rw [hX] at hNZB; simpa using hNZB
-          have hRexEq : packRex false rx.r false rx.b = b0 := by rw [hW, hX] at hPR; exact hPR
-          cases tail with | nil => simp at h | cons mrmB _ =>
-          simp only [decodeAlu32RROp?] at h; split at h
-          · rename_i hM; have hM' : (unpackModRM mrmB).mod = 3#2 := by simpa using hM
-            have hMrm : packModRM 3#2 (unpackModRM mrmB).reg (unpackModRM mrmB).rm = mrmB := by rw [← hM']; exact packModRM_unpackModRM mrmB
-            injection h with hP; cases hP; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, optRexW0, encodeAlu32RROp, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hRB, hRexEq, hMrm]
-          · contradiction
+      iterate 5
+        . split at h; . contradiction
+          . rename_i hNX; have hX : rx.x = false := bool_eq_false_of_ne_true hNX
+            have hRB : (rx.r || rx.b) = true := by rw [hX] at hNZB; simpa using hNZB
+            have hRexEq : packRex false rx.r false rx.b = b0 := by rw [hW, hX] at hPR; exact hPR
+            cases tail with | nil => simp at h | cons mrmB _ =>
+            simp only [decodeAlu32RROp?] at h; split at h
+            . rename_i hM; have hMrm := packModRM_mod3 hM
+              injection h with hP; cases hP; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, optRexW0,
+                  encodeAlu32RROp, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hRB, hRexEq, hMrm]
+            . contradiction
       -- push/pop/movImm32Z hi
       · split at h; · contradiction
         · rename_i hCond
-          have hR : rx.r = false := or3_1_false hCond
-          have hX : rx.x = false := or3_2_false hCond
-          have hB : rx.b = true := or3_3_true hCond
-          have h41 : b0 = 0x41 := by rw [← hPR, hW, hR, hX, hB]; rfl
+          have h41 : b0 = 0x41 := by
+            rw [<- hPR, hW, or3_1_false hCond, or3_2_false hCond, or3_3_true hCond]; rfl
           cases hr1 : decodeRegOffset? 0x50 opc with
           | some lo => simp only [hr1] at h; injection h with hP; cases hP; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, decodeRegOffset?_eq 0x50 opc lo hr1, h41]
           | none =>
@@ -3431,63 +3337,37 @@ private theorem bwd_decodeRexW1_0F (b0 : UInt8) (rx : Rex) (rs : List UInt8) (in
   have hPR := packRex_unpackRex b0 rx hRx
   unfold decodeRexW1_0F at h
   split at h
-  · rename_i mrmB _
-    split at h; · contradiction
-    · rename_i hNX; have hX : rx.x = false := bool_eq_false_of_ne_true hNX
-      have hRexEq : packRex true rx.r false rx.b = b0 := by rw [hW, hX] at hPR; exact hPR
-      dsimp only at h; split at h
-      · rename_i hM; have hMrm : packModRM 3#2 (unpackModRM mrmB).reg (unpackModRM mrmB).rm = mrmB := by rw [← (by simpa using hM : (unpackModRM mrmB).mod = 3#2)]; exact packModRM_unpackModRM mrmB
-        injection h with hP; cases hP; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hRexEq, hMrm]
-      · contradiction
-  · rename_i mrmB _
-    split at h; · contradiction
-    · rename_i hNX; have hX : rx.x = false := bool_eq_false_of_ne_true hNX
-      have hRexEq : packRex true rx.r false rx.b = b0 := by rw [hW, hX] at hPR; exact hPR
-      dsimp only at h; split at h
-      · rename_i hM; have hMrm : packModRM 3#2 (unpackModRM mrmB).reg (unpackModRM mrmB).rm = mrmB := by rw [← (by simpa using hM : (unpackModRM mrmB).mod = 3#2)]; exact packModRM_unpackModRM mrmB
-        injection h with hP; cases hP; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hRexEq, hMrm]
-      · contradiction
+  iterate 2
+    . rename_i mrmB _
+      split at h; . contradiction
+      . rename_i hNX; have hX := bool_eq_false_of_ne_true hNX; have hRexEq := rex_noX hPR hW hX
+        dsimp only at h; split at h
+        . rename_i hM; have hMrm := packModRM_mod3 hM
+          injection h with hP; cases hP; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, Reg64.hi_ofHiLo,
+              Reg64.lo_ofHiLo, hRexEq, hMrm]
+        . contradiction
   · rename_i mrmB i0 _
     split at h; · contradiction
-    · rename_i hNRX
-      have hR : rx.r = false := or_l_false hNRX
-      have hX : rx.x = false := or_r_false hNRX
-      have hRexEq : packRex true false false rx.b = b0 := by rw [hW, hR, hX] at hPR; exact hPR
+    . rename_i hNRX; have hRexEq := rex_noRX hPR hW (or_l_false hNRX) (or_r_false hNRX)
       dsimp only at h; split at h
       · rename_i hC; simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hC
         have hMrm : packModRM 3#2 4#3 (unpackModRM mrmB).rm = mrmB := by rw [← hC.1.1, ← hC.1.2]; exact packModRM_unpackModRM mrmB
         injection h with hP; cases hP; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, hC.2, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hRexEq, hMrm, encodeU8_toBitVec]
       · contradiction
-  · rename_i mrmB _
-    split at h; · contradiction
-    · rename_i hNX; have hX : rx.x = false := bool_eq_false_of_ne_true hNX
-      have hRexEq : packRex true rx.r false rx.b = b0 := by rw [hW, hX] at hPR; exact hPR
-      dsimp only at h; split at h
-      · rename_i hM; have hMrm : packModRM 3#2 (unpackModRM mrmB).reg (unpackModRM mrmB).rm = mrmB := by rw [← (by simpa using hM : (unpackModRM mrmB).mod = 3#2)]; exact packModRM_unpackModRM mrmB
-        injection h with hP; cases hP; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hRexEq, hMrm]
-      · contradiction
-  · rename_i mrmB _
-    split at h; · contradiction
-    · rename_i hNX; have hX : rx.x = false := bool_eq_false_of_ne_true hNX
-      have hRexEq : packRex true rx.r false rx.b = b0 := by rw [hW, hX] at hPR; exact hPR
-      dsimp only at h; split at h
-      · rename_i hM; have hMrm : packModRM 3#2 (unpackModRM mrmB).reg (unpackModRM mrmB).rm = mrmB := by rw [← (by simpa using hM : (unpackModRM mrmB).mod = 3#2)]; exact packModRM_unpackModRM mrmB
-        injection h with hP; cases hP; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hRexEq, hMrm]
-      · contradiction
-  · rename_i mrmB _
-    split at h; · contradiction
-    · rename_i hNX; have hX : rx.x = false := bool_eq_false_of_ne_true hNX
-      have hRexEq : packRex true rx.r false rx.b = b0 := by rw [hW, hX] at hPR; exact hPR
-      dsimp only at h; split at h
-      · rename_i hM; have hMrm : packModRM 3#2 (unpackModRM mrmB).reg (unpackModRM mrmB).rm = mrmB := by rw [← (by simpa using hM : (unpackModRM mrmB).mod = 3#2)]; exact packModRM_unpackModRM mrmB
-        injection h with hP; cases hP; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hRexEq, hMrm]
-      · contradiction
+  iterate 3
+    . rename_i mrmB _
+      split at h; . contradiction
+      . rename_i hNX; have hX := bool_eq_false_of_ne_true hNX; have hRexEq := rex_noX hPR hW hX
+        dsimp only at h; split at h
+        . rename_i hM; have hMrm := packModRM_mod3 hM
+          injection h with hP; cases hP; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, Reg64.hi_ofHiLo,
+              Reg64.lo_ofHiLo, hRexEq, hMrm]
+        . contradiction
   · rename_i tail
     cases tail with | nil => simp at h | cons mrmB t1 =>
     simp only at h; split at h
     · rename_i hM; split at h; · contradiction
-      · rename_i hNX; have hX : rx.x = false := bool_eq_false_of_ne_true hNX
-        have hRexEq : packRex true rx.r false rx.b = b0 := by rw [hW, hX] at hPR; exact hPR
+      . rename_i hNX; have hX := bool_eq_false_of_ne_true hNX; have hRexEq := rex_noX hPR hW hX
         have hMrm : packModRM 3#2 (unpackModRM mrmB).reg (unpackModRM mrmB).rm = mrmB := by rw [← (by simpa using hM : (unpackModRM mrmB).mod = 3#2)]; exact packModRM_unpackModRM mrmB
         injection h with hP; cases hP; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hRexEq, hMrm]
     · split at h; · contradiction
@@ -3509,8 +3389,7 @@ private theorem bwd_decodeRexW1_0F (b0 : UInt8) (rx : Rex) (rs : List UInt8) (in
       cases mem with
       | baseDisp a =>
         simp only at h; split at h; · contradiction
-        · rename_i hNX; have hX : rx.x = false := bool_eq_false_of_ne_true hNX
-          have hRexEq : packRex true rx.r false rx.b = b0 := by rw [hW, hX] at hPR; exact hPR
+        . rename_i hNX; have hX := bool_eq_false_of_ne_true hNX; have hRexEq := rex_noX hPR hW hX
           injection h with hP; cases hP
           have ⟨_, hBHi, hEncT⟩ := (encodeMemTail_decodeMemTail rx.x rx.b tail regLo (.baseDisp a) mLen rest hm).1
           rw [take_add3_cons, ← hEncT]; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hBHi, hRexEq]
@@ -3530,8 +3409,7 @@ private theorem bwd_decodeRexW1_0F (b0 : UInt8) (rx : Rex) (rs : List UInt8) (in
       cases mem with
       | baseDisp a =>
         simp only at h; split at h; · contradiction
-        · rename_i hNX; have hX : rx.x = false := bool_eq_false_of_ne_true hNX
-          have hRexEq : packRex true rx.r false rx.b = b0 := by rw [hW, hX] at hPR; exact hPR
+        . rename_i hNX; have hX := bool_eq_false_of_ne_true hNX; have hRexEq := rex_noX hPR hW hX
           injection h with hP; cases hP
           have ⟨_, hBHi, hEncT⟩ := (encodeMemTail_decodeMemTail rx.x rx.b tail regLo (.baseDisp a) mLen rest hm).1
           rw [take_add3_cons, ← hEncT]; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hBHi, hRexEq]
@@ -3562,8 +3440,7 @@ private theorem bwd_decodeRexW1_0F (b0 : UInt8) (rx : Rex) (rs : List UInt8) (in
         simp [hr] at h
       | cons mrmB _ =>
         simp only at h; split at h; · contradiction
-        · rename_i hNX; have hX : rx.x = false := bool_eq_false_of_ne_true hNX
-          have hRexEq : packRex true rx.r false rx.b = b0 := by rw [hW, hX] at hPR; exact hPR
+        . rename_i hNX; have hX := bool_eq_false_of_ne_true hNX; have hRexEq := rex_noX hPR hW hX
           split at h
           · rename_i hM; have hMrm : packModRM 3#2 (unpackModRM mrmB).reg (unpackModRM mrmB).rm = mrmB := by rw [← (by simpa using hM : (unpackModRM mrmB).mod = 3#2)]; exact packModRM_unpackModRM mrmB
             injection h with hP; cases hP; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, decodeCcOffset?_eq 0x40 opc2 cc hc, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hRexEq, hMrm]
@@ -3574,10 +3451,7 @@ private theorem bwd_decodeRexW1_0F (b0 : UInt8) (rx : Rex) (rs : List UInt8) (in
       | none => simp [hr] at h
       | some lo =>
         simp only [hr] at h; split at h; · contradiction
-        · rename_i hNRX
-          have hR : rx.r = false := or_l_false hNRX
-          have hX : rx.x = false := or_r_false hNRX
-          have hRexEq : packRex true false false rx.b = b0 := by rw [hW, hR, hX] at hPR; exact hPR
+        . rename_i hNRX; have hRexEq := rex_noRX hPR hW (or_l_false hNRX) (or_r_false hNRX)
           injection h with hP; cases hP; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, decodeRegOffset?_eq 0xC8 opc2 lo hr, hRexEq]
   · contradiction
 
@@ -3596,10 +3470,7 @@ private theorem bwd_decodeRexW1 (b0 : UInt8) (rx : Rex) (rs : List UInt8) (ins :
     · contradiction
   · rename_i tail
     split at h; · contradiction
-    · rename_i hNRX
-      have hR : rx.r = false := or_l_false hNRX
-      have hX : rx.x = false := or_r_false hNRX
-      have hRexEq : packRex true false false rx.b = b0 := by rw [hW, hR, hX] at hPR; exact hPR
+    . rename_i hNRX; have hRexEq := rex_noRX hPR hW (or_l_false hNRX) (or_r_false hNRX)
       cases tail with | nil => simp at h | cons mrmB t2 =>
       simp only at h; split at h
       · rename_i hM; have hM' : (unpackModRM mrmB).mod = 3#2 := by simpa using hM
@@ -3617,10 +3488,7 @@ private theorem bwd_decodeRexW1 (b0 : UInt8) (rx : Rex) (rs : List UInt8) (ins :
         · contradiction
   · rename_i tail
     split at h; · contradiction
-    · rename_i hNRX
-      have hR : rx.r = false := or_l_false hNRX
-      have hX : rx.x = false := or_r_false hNRX
-      have hRexEq : packRex true false false rx.b = b0 := by rw [hW, hR, hX] at hPR; exact hPR
+    . rename_i hNRX; have hRexEq := rex_noRX hPR hW (or_l_false hNRX) (or_r_false hNRX)
       cases tail with | nil => simp at h | cons mrmB t2 =>
       simp only at h; split at h
       · rename_i hM; have hM' : (unpackModRM mrmB).mod = 3#2 := by simpa using hM
@@ -3639,42 +3507,23 @@ private theorem bwd_decodeRexW1 (b0 : UInt8) (rx : Rex) (rs : List UInt8) (ins :
             have hMrm : packModRM 3#2 (encodeUnary64Ext op) (unpackModRM mrmB).rm = mrmB := by rw [encodeUnary64Ext_decode _ _ hu, ← hM']; exact packModRM_unpackModRM mrmB
             simp [encodeInst, X64Inst.wfInst, encodeInstRaw, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hRexEq, hMrm]
       · contradiction
-  · rename_i mrmB _
-    split at h; · contradiction
-    · rename_i hNRX
-      have hR : rx.r = false := or_l_false hNRX
-      have hX : rx.x = false := or_r_false hNRX
-      have hRexEq : packRex true false false rx.b = b0 := by rw [hW, hR, hX] at hPR; exact hPR
-      dsimp only at h; split at h
-      · rename_i hM; have hM' : (unpackModRM mrmB).mod = 3#2 := by simpa using hM
-        cases hsh : decodeShiftExt? (unpackModRM mrmB).reg with
-        | none => simp [hsh] at h
-        | some op =>
-          simp only [hsh] at h; injection h with hP; cases hP
-          have hMrm : packModRM 3#2 (encodeShiftExt op) (unpackModRM mrmB).rm = mrmB := by rw [encodeShiftExt_decode _ _ hsh, ← hM']; exact packModRM_unpackModRM mrmB
-          simp [encodeInst, X64Inst.wfInst, encodeInstRaw, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hRexEq, hMrm]
-      · contradiction
-  · rename_i mrmB _
-    split at h; · contradiction
-    · rename_i hNRX
-      have hR : rx.r = false := or_l_false hNRX
-      have hX : rx.x = false := or_r_false hNRX
-      have hRexEq : packRex true false false rx.b = b0 := by rw [hW, hR, hX] at hPR; exact hPR
-      dsimp only at h; split at h
-      · rename_i hM; have hM' : (unpackModRM mrmB).mod = 3#2 := by simpa using hM
-        cases hsh : decodeShiftExt? (unpackModRM mrmB).reg with
-        | none => simp [hsh] at h
-        | some op =>
-          simp only [hsh] at h; injection h with hP; cases hP
-          have hMrm : packModRM 3#2 (encodeShiftExt op) (unpackModRM mrmB).rm = mrmB := by rw [encodeShiftExt_decode _ _ hsh, ← hM']; exact packModRM_unpackModRM mrmB
-          simp [encodeInst, X64Inst.wfInst, encodeInstRaw, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hRexEq, hMrm]
-      · contradiction
+  iterate 2
+    . rename_i mrmB _
+      split at h; . contradiction
+      . rename_i hNRX; have hRexEq := rex_noRX hPR hW (or_l_false hNRX) (or_r_false hNRX)
+        dsimp only at h; split at h
+        . rename_i hM; have hM' : (unpackModRM mrmB).mod = 3#2 := by simpa using hM
+          cases hsh : decodeShiftExt? (unpackModRM mrmB).reg with
+          | none => simp [hsh] at h
+          | some op =>
+            simp only [hsh] at h; injection h with hP; cases hP
+            have hMrm : packModRM 3#2 (encodeShiftExt op) (unpackModRM mrmB).rm = mrmB := by
+              rw [encodeShiftExt_decode _ _ hsh, <- hM']; exact packModRM_unpackModRM mrmB
+            simp [encodeInst, X64Inst.wfInst, encodeInstRaw, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hRexEq, hMrm]
+        . contradiction
   · rename_i mrmB c0 _
     split at h; · contradiction
-    · rename_i hNRX
-      have hR : rx.r = false := or_l_false hNRX
-      have hX : rx.x = false := or_r_false hNRX
-      have hRexEq : packRex true false false rx.b = b0 := by rw [hW, hR, hX] at hPR; exact hPR
+    . rename_i hNRX; have hRexEq := rex_noRX hPR hW (or_l_false hNRX) (or_r_false hNRX)
       dsimp only at h; split at h
       · rename_i hM; have hM' : (unpackModRM mrmB).mod = 3#2 := by simpa using hM
         split at h
@@ -3692,10 +3541,7 @@ private theorem bwd_decodeRexW1 (b0 : UInt8) (rx : Rex) (rs : List UInt8) (ins :
       · contradiction
   · rename_i tail
     split at h; · contradiction
-    · rename_i hNRX
-      have hR : rx.r = false := or_l_false hNRX
-      have hX : rx.x = false := or_r_false hNRX
-      have hRexEq : packRex true false false rx.b = b0 := by rw [hW, hR, hX] at hPR; exact hPR
+    . rename_i hNRX; have hRexEq := rex_noRX hPR hW (or_l_false hNRX) (or_r_false hNRX)
       cases tail with | nil => simp at h | cons mrmB t2 =>
       simp only at h; split at h
       · rename_i hM; have hM' : (unpackModRM mrmB).mod = 3#2 := by simpa using hM
@@ -3715,10 +3561,7 @@ private theorem bwd_decodeRexW1 (b0 : UInt8) (rx : Rex) (rs : List UInt8) (ins :
         · contradiction
   · rename_i tail
     split at h; · contradiction
-    · rename_i hNRX
-      have hR : rx.r = false := or_l_false hNRX
-      have hX : rx.x = false := or_r_false hNRX
-      have hRexEq : packRex true false false rx.b = b0 := by rw [hW, hR, hX] at hPR; exact hPR
+    . rename_i hNRX; have hRexEq := rex_noRX hPR hW (or_l_false hNRX) (or_r_false hNRX)
       cases tail with | nil => simp at h | cons mrmB t2 =>
       simp only at h; split at h
       · rename_i hM; have hM' : (unpackModRM mrmB).mod = 3#2 := by simpa using hM
@@ -3745,16 +3588,14 @@ private theorem bwd_decodeRexW1 (b0 : UInt8) (rx : Rex) (rs : List UInt8) (ins :
         · contradiction
   · rename_i mrmB i0 _
     split at h; · contradiction
-    · rename_i hNX; have hX : rx.x = false := bool_eq_false_of_ne_true hNX
-      have hRexEq : packRex true rx.r false rx.b = b0 := by rw [hW, hX] at hPR; exact hPR
+    . rename_i hNX; have hX := bool_eq_false_of_ne_true hNX; have hRexEq := rex_noX hPR hW hX
       dsimp only at h; split at h
       · rename_i hM; have hMrm : packModRM 3#2 (unpackModRM mrmB).reg (unpackModRM mrmB).rm = mrmB := by rw [← (by simpa using hM : (unpackModRM mrmB).mod = 3#2)]; exact packModRM_unpackModRM mrmB
         injection h with hP; cases hP; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hRexEq, hMrm, encodeU8_toBitVec]
       · contradiction
   · rename_i mrmB i0 i1 i2 i3 _
     split at h; · contradiction
-    · rename_i hNX; have hX : rx.x = false := bool_eq_false_of_ne_true hNX
-      have hRexEq : packRex true rx.r false rx.b = b0 := by rw [hW, hX] at hPR; exact hPR
+    . rename_i hNX; have hX := bool_eq_false_of_ne_true hNX; have hRexEq := rex_noX hPR hW hX
       dsimp only at h; split at h
       · rename_i hC; simp only [Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true'] at hC
         have hMrm : packModRM 3#2 (unpackModRM mrmB).reg (unpackModRM mrmB).rm = mrmB := by rw [← hC.1]; exact packModRM_unpackModRM mrmB
@@ -3764,8 +3605,7 @@ private theorem bwd_decodeRexW1 (b0 : UInt8) (rx : Rex) (rs : List UInt8) (ins :
     cases tail with | nil => simp at h | cons mrmB t2 =>
     simp only at h; split at h
     · rename_i hM; split at h; · contradiction
-      · rename_i hNX; have hX : rx.x = false := bool_eq_false_of_ne_true hNX
-        have hRexEq : packRex true rx.r false rx.b = b0 := by rw [hW, hX] at hPR; exact hPR
+      . rename_i hNX; have hX := bool_eq_false_of_ne_true hNX; have hRexEq := rex_noX hPR hW hX
         have hMrm : packModRM 3#2 (unpackModRM mrmB).reg (unpackModRM mrmB).rm = mrmB := by rw [← (by simpa using hM : (unpackModRM mrmB).mod = 3#2)]; exact packModRM_unpackModRM mrmB
         injection h with hP; cases hP; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hRexEq, hMrm]
     · cases hm : decodeMemTail rx.x rx.b (mrmB :: t2) with
@@ -3775,8 +3615,7 @@ private theorem bwd_decodeRexW1 (b0 : UInt8) (rx : Rex) (rs : List UInt8) (ins :
         cases mem with
         | baseDisp a =>
           simp only at h; split at h; · contradiction
-          · rename_i hNX; have hX : rx.x = false := bool_eq_false_of_ne_true hNX
-            have hRexEq : packRex true rx.r false rx.b = b0 := by rw [hW, hX] at hPR; exact hPR
+          . rename_i hNX; have hX := bool_eq_false_of_ne_true hNX; have hRexEq := rex_noX hPR hW hX
             injection h with hP; cases hP
             have ⟨_, hBHi, hEncT⟩ := (encodeMemTail_decodeMemTail rx.x rx.b (mrmB :: t2) regLo (.baseDisp a) mLen rest hm).1
             rw [take_add2_cons, ← hEncT]; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hBHi, hRexEq]
@@ -3791,8 +3630,7 @@ private theorem bwd_decodeRexW1 (b0 : UInt8) (rx : Rex) (rs : List UInt8) (ins :
     cases tail with | nil => simp at h | cons mrmB t2 =>
     simp only at h; split at h
     · rename_i hM; split at h; · contradiction
-      · rename_i hNX; have hX : rx.x = false := bool_eq_false_of_ne_true hNX
-        have hRexEq : packRex true rx.r false rx.b = b0 := by rw [hW, hX] at hPR; exact hPR
+      . rename_i hNX; have hX := bool_eq_false_of_ne_true hNX; have hRexEq := rex_noX hPR hW hX
         have hMrm : packModRM 3#2 (unpackModRM mrmB).reg (unpackModRM mrmB).rm = mrmB := by rw [← (by simpa using hM : (unpackModRM mrmB).mod = 3#2)]; exact packModRM_unpackModRM mrmB
         injection h with hP; cases hP; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hRexEq, hMrm]
     · split at h
@@ -3813,8 +3651,7 @@ private theorem bwd_decodeRexW1 (b0 : UInt8) (rx : Rex) (rs : List UInt8) (ins :
           cases mem with
           | baseDisp a =>
             simp only at h; split at h; · contradiction
-            · rename_i hNX; have hX : rx.x = false := bool_eq_false_of_ne_true hNX
-              have hRexEq : packRex true rx.r false rx.b = b0 := by rw [hW, hX] at hPR; exact hPR
+            . rename_i hNX; have hX := bool_eq_false_of_ne_true hNX; have hRexEq := rex_noX hPR hW hX
               injection h with hP; cases hP
               have ⟨_, hBHi, hEncT⟩ := (encodeMemTail_decodeMemTail rx.x rx.b (mrmB :: t2) regLo (.baseDisp a) mLen rest hm).1
               rw [take_add2_cons, ← hEncT]; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hBHi, hRexEq]
@@ -3843,8 +3680,7 @@ private theorem bwd_decodeRexW1 (b0 : UInt8) (rx : Rex) (rs : List UInt8) (ins :
         cases mem with
         | baseDisp a =>
           simp only at h; split at h; · contradiction
-          · rename_i hNX; have hX : rx.x = false := bool_eq_false_of_ne_true hNX
-            have hRexEq : packRex true rx.r false rx.b = b0 := by rw [hW, hX] at hPR; exact hPR
+          . rename_i hNX; have hX := bool_eq_false_of_ne_true hNX; have hRexEq := rex_noX hPR hW hX
             injection h with hP; cases hP
             have ⟨_, hBHi, hEncT⟩ := (encodeMemTail_decodeMemTail rx.x rx.b (mrmB :: t2) regLo (.baseDisp a) mLen rest hm).1
             rw [take_add2_cons, ← hEncT]; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hBHi, hRexEq]
@@ -3873,8 +3709,7 @@ private theorem bwd_decodeRexW1 (b0 : UInt8) (rx : Rex) (rs : List UInt8) (ins :
         cases mem with
         | baseDisp a =>
           simp only at h; split at h; · contradiction
-          · rename_i hNX; have hX : rx.x = false := bool_eq_false_of_ne_true hNX
-            have hRexEq : packRex true rx.r false rx.b = b0 := by rw [hW, hX] at hPR; exact hPR
+          . rename_i hNX; have hX := bool_eq_false_of_ne_true hNX; have hRexEq := rex_noX hPR hW hX
             injection h with hP; cases hP
             have ⟨_, hBHi, hEncT⟩ := (encodeMemTail_decodeMemTail rx.x rx.b (mrmB :: t2) regLo (.baseDisp a) mLen rest hm).1
             rw [take_add2_cons, ← hEncT]; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hBHi, hRexEq]
@@ -3893,61 +3728,22 @@ private theorem bwd_decodeRexW1 (b0 : UInt8) (rx : Rex) (rs : List UInt8) (ins :
       simp [encodeInst, X64Inst.wfInst, encodeInstRaw, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hRexEq, hMrm, encodeU32LE_decodeU32LE]
     · contradiction
   -- 6 accumulator imm32 arms (`0x05`, `0x0D`, `0x25`, `0x2D`, `0x35`, `0x3D`)
-  · rename_i i0 i1 i2 i3 _; split at h; · contradiction
-    · rename_i hC; have hR : rx.r = false := or3_1_false hC
-      have hX : rx.x = false := or3_2_false hC
-      have hB : rx.b = false := or3_3_false hC
-      have h48 : b0 = 0x48 := by rw [← hPR, hW, hR, hX, hB]; rfl
-      dsimp only at h; split at h; · contradiction
-      · rename_i hNI; have hNIB := bool_eq_false_of_ne_true hNI
-        injection h with hP; cases hP; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, encodeAluRIAccOp, Reg64.rax, hNIB, encodeU32LE_decodeU32LE, h48]
-  · rename_i i0 i1 i2 i3 _; split at h; · contradiction
-    · rename_i hC; have hR : rx.r = false := or3_1_false hC
-      have hX : rx.x = false := or3_2_false hC
-      have hB : rx.b = false := or3_3_false hC
-      have h48 : b0 = 0x48 := by rw [← hPR, hW, hR, hX, hB]; rfl
-      dsimp only at h; split at h; · contradiction
-      · rename_i hNI; have hNIB := bool_eq_false_of_ne_true hNI
-        injection h with hP; cases hP; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, encodeAluRIAccOp, Reg64.rax, hNIB, encodeU32LE_decodeU32LE, h48]
-  · rename_i i0 i1 i2 i3 _; split at h; · contradiction
-    · rename_i hC; have hR : rx.r = false := or3_1_false hC
-      have hX : rx.x = false := or3_2_false hC
-      have hB : rx.b = false := or3_3_false hC
-      have h48 : b0 = 0x48 := by rw [← hPR, hW, hR, hX, hB]; rfl
-      dsimp only at h; split at h; · contradiction
-      · rename_i hNI; have hNIB := bool_eq_false_of_ne_true hNI
-        injection h with hP; cases hP; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, encodeAluRIAccOp, Reg64.rax, hNIB, encodeU32LE_decodeU32LE, h48]
-  · rename_i i0 i1 i2 i3 _; split at h; · contradiction
-    · rename_i hC; have hR : rx.r = false := or3_1_false hC
-      have hX : rx.x = false := or3_2_false hC
-      have hB : rx.b = false := or3_3_false hC
-      have h48 : b0 = 0x48 := by rw [← hPR, hW, hR, hX, hB]; rfl
-      dsimp only at h; split at h; · contradiction
-      · rename_i hNI; have hNIB := bool_eq_false_of_ne_true hNI
-        injection h with hP; cases hP; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, encodeAluRIAccOp, Reg64.rax, hNIB, encodeU32LE_decodeU32LE, h48]
-  · rename_i i0 i1 i2 i3 _; split at h; · contradiction
-    · rename_i hC; have hR : rx.r = false := or3_1_false hC
-      have hX : rx.x = false := or3_2_false hC
-      have hB : rx.b = false := or3_3_false hC
-      have h48 : b0 = 0x48 := by rw [← hPR, hW, hR, hX, hB]; rfl
-      dsimp only at h; split at h; · contradiction
-      · rename_i hNI; have hNIB := bool_eq_false_of_ne_true hNI
-        injection h with hP; cases hP; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, encodeAluRIAccOp, Reg64.rax, hNIB, encodeU32LE_decodeU32LE, h48]
-  · rename_i i0 i1 i2 i3 _; split at h; · contradiction
-    · rename_i hC; have hR : rx.r = false := or3_1_false hC
-      have hX : rx.x = false := or3_2_false hC
-      have hB : rx.b = false := or3_3_false hC
-      have h48 : b0 = 0x48 := by rw [← hPR, hW, hR, hX, hB]; rfl
-      dsimp only at h; split at h; · contradiction
-      · rename_i hNI; have hNIB := bool_eq_false_of_ne_true hNI
-        injection h with hP; cases hP; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, encodeAluRIAccOp, Reg64.rax, hNIB, encodeU32LE_decodeU32LE, h48]
+  iterate 6
+    . rename_i i0 i1 i2 i3 _; split at h; . contradiction
+      . rename_i hC; have hR : rx.r = false := or3_1_false hC
+        have hX : rx.x = false := or3_2_false hC
+        have hB : rx.b = false := or3_3_false hC
+        have h48 : b0 = 0x48 := by rw [<- hPR, hW, hR, hX, hB]; rfl
+        dsimp only at h; split at h; . contradiction
+        . rename_i hNI; have hNIB := bool_eq_false_of_ne_true hNI
+          injection h with hP; cases hP; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, encodeAluRIAccOp, Reg64.rax,
+              hNIB, encodeU32LE_decodeU32LE, h48]
   -- 0x39 (cmp rr / cmpRipMR)
   · rename_i tail
     cases tail with | nil => simp at h | cons mrmB t2 =>
     simp only at h; split at h
     · rename_i hM; split at h; · contradiction
-      · rename_i hNX; have hX : rx.x = false := bool_eq_false_of_ne_true hNX
-        have hRexEq : packRex true rx.r false rx.b = b0 := by rw [hW, hX] at hPR; exact hPR
+      . rename_i hNX; have hX := bool_eq_false_of_ne_true hNX; have hRexEq := rex_noX hPR hW hX
         have hMrm : packModRM 3#2 (unpackModRM mrmB).reg (unpackModRM mrmB).rm = mrmB := by rw [← (by simpa using hM : (unpackModRM mrmB).mod = 3#2)]; exact packModRM_unpackModRM mrmB
         injection h with hP; cases hP; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, encodeAluRR64Op, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hRexEq, hMrm]
     · split at h
@@ -3975,10 +3771,7 @@ private theorem bwd_decodeRexW1 (b0 : UInt8) (rx : Rex) (rs : List UInt8) (ins :
       match tail with
       | b0' :: b1 :: b2 :: b3 :: b4 :: b5 :: b6 :: b7 :: _ =>
         simp only at h; split at h; · contradiction
-        · rename_i hNRX
-          have hR : rx.r = false := or_l_false hNRX
-          have hX : rx.x = false := or_r_false hNRX
-          have hRexEq : packRex true false false rx.b = b0 := by rw [hW, hR, hX] at hPR; exact hPR
+        . rename_i hNRX; have hRexEq := rex_noRX hPR hW (or_l_false hNRX) (or_r_false hNRX)
           injection h with hP; cases hP
           simp [encodeInst, X64Inst.wfInst, encodeInstRaw, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, decodeRegOffset?_eq 0xB8 opc lo hr, hRexEq, encodeU64LE_decodeU64LE]
       | [] | [_] | [_, _] | [_, _, _] | [_, _, _, _] | [_, _, _, _, _] | [_, _, _, _, _, _] | [_, _, _, _, _, _, _] =>
@@ -3992,8 +3785,7 @@ private theorem bwd_decodeRexW1 (b0 : UInt8) (rx : Rex) (rs : List UInt8) (ins :
         cases tail with | nil => simp at h | cons mrmB t2 =>
         simp only at h; split at h
         · rename_i hM; split at h; · contradiction
-          · rename_i hNX; have hX : rx.x = false := bool_eq_false_of_ne_true hNX
-            have hRexEq : packRex true rx.r false rx.b = b0 := by rw [hW, hX] at hPR; exact hPR
+          . rename_i hNX; have hX := bool_eq_false_of_ne_true hNX; have hRexEq := rex_noX hPR hW hX
             have hMrm : packModRM 3#2 (unpackModRM mrmB).reg (unpackModRM mrmB).rm = mrmB := by rw [← (by simpa using hM : (unpackModRM mrmB).mod = 3#2)]; exact packModRM_unpackModRM mrmB
             injection h with hP; cases hP
             simp [encodeInst, X64Inst.wfInst, encodeInstRaw, encodeAluRR64Op_decode _ _ ha, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hRexEq, hMrm]

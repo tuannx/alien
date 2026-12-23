@@ -47,48 +47,12 @@ theorem alignUp256_props (x : Nat) :
     alignUp256Nat x < x + 256 ∧
     alignUp256Nat (alignUp256Nat x) = alignUp256Nat x := by
   unfold alignUp256Nat
-  have hmod : ((x + 255) / 256 * 256) % 256 = 0 := Nat.mul_mod_left _ _
-  have hdiv : ((x + 255) / 256) * 256 + (x + 255) % 256 = x + 255 := by
-    rw [Nat.mul_comm]; exact Nat.div_add_mod (x + 255) 256
-  have hrem : (x + 255) % 256 < 256 := Nat.mod_lt (x + 255) (by omega)
-  refine ⟨by omega, hmod, by omega, ?_⟩
-  rw [Nat.mul_comm ((x + 255) / 256) 256, Nat.mul_add_div (by omega : 0 < 256),
-      Nat.div_eq_of_lt (by omega : 255 < 256), Nat.add_zero, Nat.mul_comm]
+  exact .intro (by omega) (.intro (by omega) (.intro (by omega) (by omega)))
 
 /-- Bitwise `& (2^64 - 256)` on a 64-bit value rounds down to a multiple of 256. -/
 theorem mask256_eq_round_down (n : Nat) (hn : n < 2 ^ 64) :
     n &&& (2 ^ 64 - 256) = (n / 256) * 256 := by
-  apply Nat.eq_of_testBit_eq
-  intro i
-  rw [Nat.testBit_and]
-  have hmSplit : 2 ^ 64 - 256 = 2 ^ 8 * (2 ^ 56 - 1) := by
-    rw [Nat.mul_sub_left_distrib, ← Nat.pow_add, Nat.mul_one]
-  by_cases hi : i < 8
-  · have hm : (2 ^ 64 - 256).testBit i = false := by
-      rw [hmSplit, Nat.testBit_two_pow_mul]; simp; omega
-    have hr : (n / 256 * 256).testBit i = false := by
-      rw [show n / 256 * 256 = 2 ^ 8 * (n / 2 ^ 8) by rw [Nat.mul_comm], Nat.testBit_two_pow_mul]
-      simp; omega
-    rw [hm, hr]; simp
-  · by_cases hi2 : i < 64
-    · have hm : (2 ^ 64 - 256).testBit i = true := by
-        rw [hmSplit, Nat.testBit_two_pow_mul]
-        simp only [Bool.and_eq_true, decide_eq_true_eq]
-        refine ⟨by omega, ?_⟩
-        rw [Nat.testBit_two_pow_sub_one]; simp; omega
-      have hr : (n / 256 * 256).testBit i = n.testBit i := by
-        rw [show n / 256 * 256 = 2 ^ 8 * (n / 2 ^ 8) by rw [Nat.mul_comm],
-            Nat.testBit_two_pow_mul, Nat.testBit_div_two_pow]
-        simp only [show 8 ≤ i by omega, decide_true, Bool.true_and]
-        congr 1; omega
-      rw [hm, hr]; simp
-    · have hle : 2 ^ 64 ≤ 2 ^ i := Nat.pow_le_pow_right (by omega) (by omega)
-      have hn' : n.testBit i = false := Nat.testBit_lt_two_pow (by omega)
-      have hr : (n / 256 * 256).testBit i = false := by
-        apply Nat.testBit_lt_two_pow
-        have : n / 256 * 256 ≤ n := Nat.div_mul_le_self n 256
-        omega
-      rw [hn', hr]; simp
+  grind
 
 /-- Fixed-width `UInt64` `alignUp256U64` never wraps when `x + 255 < 2^64` and
     equals `alignUp256Nat x.toNat` identically. -/
@@ -203,19 +167,16 @@ theorem bumpPlan_spec :
   | cons sz rest ih =>
     intro base hbase
     have hp := alignUp256_props sz
-    have hnextMod : (base + alignUp256Nat sz) % 256 = 0 := by omega
-    have hr := ih (base + alignUp256Nat sz) hnextMod
+    have hr := ih (base + alignUp256Nat sz) (by omega)
     simp only [bumpPlan]
-    obtain ⟨hEndGe, hEndMod, hLen, hMem, hPw⟩ := hr
-    refine ⟨by omega, hEndMod, by simp [hLen], ?_, ?_⟩
-    · intro s hs
+    have .intro hEndGe (.intro hEndMod (.intro hLen (.intro hMem hPw))) := hr
+    refine .intro (by omega) (.intro hEndMod (.intro (by simp [hLen]) (.intro ?_ ?_)))
+    . intro s hs
       rcases List.mem_cons.mp hs with rfl | htail
-      · exact ⟨hbase, hp.2.1, hp.1, Nat.le_refl _, by omega⟩
-      · obtain ⟨ho, ha, hraw, hge, hle⟩ := hMem s htail
-        exact ⟨ho, ha, hraw, by omega, hle⟩
-    · refine List.Pairwise.cons ?_ hPw
-      intro b hb
-      exact (hMem b hb).2.2.2.1
+      . exact .intro hbase (.intro hp.2.1 (.intro hp.1 (.intro (Nat.le_refl _) (by omega))))
+      . have h := hMem s htail
+        exact .intro h.1 (.intro h.2.1 (.intro h.2.2.1 (.intro (by omega) h.2.2.2.2)))
+    . exact List.Pairwise.cons (fun b hb => (hMem b hb).2.2.2.1) hPw
 
 /-- `bumpPlan` over `mainSizes ++ sharedSizes` equals sequential planning of
     `mainSizes` followed by `sharedSizes` starting at `mainEnd`. -/
@@ -243,23 +204,17 @@ theorem pairwise_distinct_disjoint :
   | nil => intro _ i _ hi; simp at hi
   | cons x xs ih =>
     intro hpw i j hi hj hne
-    obtain ⟨hx, hxs⟩ := List.pairwise_cons.mp hpw
+    have .intro hx hxs := List.pairwise_cons.mp hpw
+    simp only [List.length_cons] at hi hj
     cases i with
     | zero =>
       cases j with
       | zero => exact absurd rfl hne
-      | succ j' =>
-        have hj' : j' < xs.length := by simp at hj; omega
-        left
-        exact hx xs[j'] (List.getElem_mem hj')
+      | succ j' => exact Or.inl (hx xs[j'] (List.getElem_mem (by omega)))
     | succ i' =>
       cases j with
-      | zero =>
-        have hi' : i' < xs.length := by simp at hi; omega
-        right
-        exact hx xs[i'] (List.getElem_mem hi')
-      | succ j' =>
-        exact ih hxs i' j' (by simp at hi; omega) (by simp at hj; omega) (by omega)
+      | zero => exact Or.inr (hx xs[i'] (List.getElem_mem (by omega)))
+      | succ j' => exact ih hxs i' j' (by omega) (by omega) (by omega)
 
 /-- Sub-buffer alignment, containment, pairwise disjointness, and strict
     main-stream vs shared-stream region disjointness given any `>= 256B`-aligned base. -/
@@ -403,27 +358,19 @@ theorem planTotalU64_no_wrap :
   | cons sz rest ih =>
     intro acc htot hmem
     have hsz : sz + 255 < 2 ^ 64 := hmem sz List.mem_cons_self
-    have hszLt : sz < 2 ^ 64 := by omega
-    have huSz : (UInt64.ofNat sz).toNat = sz := by
-      rw [UInt64.toNat_ofNat', Nat.mod_eq_of_lt hszLt]
+    have huSz : (UInt64.ofNat sz).toNat = sz := by rw [UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]
     have hAl := alignUp256_u64_no_wrap (UInt64.ofNat sz) (by rw [huSz]; exact hsz)
     rw [huSz] at hAl
-    have hmono : ∀ (l : List Nat) (a : Nat), a ≤ planTotalNat a l := by
+    have hmono : forall (l : List Nat) (a : Nat), a <= planTotalNat a l := by
       intro l
       induction l with
       | nil => intro a; exact Nat.le_refl _
-      | cons x xs ihx =>
-        intro a
-        simp only [planTotalNat]
-        have := ihx (a + alignUp256Nat x)
-        omega
-    have hstepLt : acc.toNat + alignUp256Nat sz < 2 ^ 64 := by
-      simp only [planTotalNat] at htot
-      have := hmono rest (acc.toNat + alignUp256Nat sz)
-      omega
+      | cons x xs ihx => intro a; exact Nat.le_trans (Nat.le_add_right _ _) (ihx _)
+    have hstepLt : acc.toNat + alignUp256Nat sz < 2 ^ 64 :=
+      Nat.lt_of_le_of_lt (hmono rest _) htot
     have hadd : (acc + alignUp256U64 (UInt64.ofNat sz)).toNat = acc.toNat + alignUp256Nat sz := by
       rw [UInt64.toNat_add, hAl.1, Nat.mod_eq_of_lt hstepLt]
-    simp only [planTotalU64, planTotalNat] at htot ⊢
+    simp only [planTotalU64, planTotalNat] at htot |-
     rw [ih (acc + alignUp256U64 (UInt64.ofNat sz)) (by rw [hadd]; exact htot)
         (fun x hx => hmem x (List.mem_cons_of_mem _ hx)), hadd]
 
@@ -436,12 +383,10 @@ theorem sum_align256_bound :
   | nil => intro acc B _; simp [planTotalNat]
   | cons sz rest ih =>
     intro acc B hB
-    have hsz : sz ≤ B := hB sz List.mem_cons_self
+    have hsz : sz <= B := hB sz List.mem_cons_self
     have hal := (alignUp256_props sz).2.2.1
     have hr := ih (acc + alignUp256Nat sz) B (fun x hx => hB x (List.mem_cons_of_mem _ hx))
-    simp only [planTotalNat, List.length_cons]
-    have hmul : (rest.length + 1) * (B + 256) = rest.length * (B + 256) + (B + 256) := by
-      rw [Nat.add_mul, Nat.one_mul]
+    simp only [planTotalNat, List.length_cons, Nat.add_mul, Nat.one_mul]
     omega
 
 /-- Fixed-width `UInt64` workspace zero-wrap theorem across all legal Section 2
@@ -456,22 +401,11 @@ theorem workspace_no_wrap (g : MoeGeom) (hg : g.Valid) :
     (planTotalU64 0 allSizes).toNat = planTotalNat 0 allSizes := by
   obtain ⟨hB1, hBHi, hK1, hKHi, _, hEHi, hMK, _, hDHi, _, hIHi, _, hISHi, _⟩ := hg
   have hP : g.Bmax * g.K + g.E * 63 ≤ 1080832 := by omega
-  have hMdec : min g.Bmax 32 * g.K ≤ 512 := by
-    have : min g.Bmax 32 ≤ 32 := Nat.min_le_right _ _
-    have := Nat.mul_le_mul this hKHi
-    omega
-  have hCT : 32 ≤ 512 / g.K := by
-    have : 32 * g.K ≤ 512 := by omega
-    exact (Nat.le_div_iff_mul_le (by omega : 0 < g.K)).mpr this
-  have hC : ceilDiv g.Bmax (512 / g.K) ≤ 65536 := by
-    unfold ceilDiv
-    have hpos : 0 < 512 / g.K := by omega
-    have h1 : g.Bmax + 512 / g.K - 1 ≤ 65536 * (512 / g.K) + (512 / g.K - 1) := by
-      have : g.Bmax ≤ 65536 * (512 / g.K) := by
-        have : 65536 * 1 ≤ 65536 * (512 / g.K) := Nat.mul_le_mul_left 65536 (by omega)
-        omega
-      omega
-    exact (Nat.div_le_iff_le_mul_add_pred hpos).mpr (by rw [Nat.mul_comm]; omega)
+  have hMdec : min g.Bmax 32 * g.K <= 512 := by have := Nat.mul_le_mul (Nat.min_le_right g.Bmax 32) hKHi; omega
+  have hCT : 32 <= 512 / g.K := (Nat.le_div_iff_mul_le (by omega)).mpr (by omega)
+  have hC : ceilDiv g.Bmax (512 / g.K) <= 65536 := by
+    have : 65536 * 1 <= 65536 * (512 / g.K) := Nat.mul_le_mul_left 65536 (by omega)
+    exact (Nat.div_le_iff_le_mul_add_pred (by omega)).mpr (by omega)
   have hCblk : ceilDiv (ceilDiv g.Bmax (512 / g.K)) 64 ≤ 65536 := by
     change (ceilDiv g.Bmax (512 / g.K) + 64 - 1) / 64 ≤ 65536
     omega
@@ -479,81 +413,34 @@ theorem workspace_no_wrap (g : MoeGeom) (hg : g.Valid) :
   have hBufBound : ∀ sz ∈ (mainStreamBufferSizes g ++ sharedStreamBufferSizes g),
       sz ≤ 2 ^ 40 := by
     intro sz hmem
+    have := Nat.mul_le_mul hP hDHi
+    have := Nat.mul_le_mul (Nat.min_le_right g.Bmax 32) hDHi
+    have := Nat.mul_le_mul hP hIHi
+    have := Nat.mul_le_mul hMK hDHi
+    have := Nat.mul_le_mul (by omega : 16 * (min g.Bmax 32 * g.K) <= 16 * 512) hMax2ID
+    have := Nat.mul_le_mul hC hEHi
+    have := Nat.mul_le_mul hCblk hEHi
+    have := Nat.mul_le_mul (by unfold ceilDiv; omega : ceilDiv g.Bmax 32 <= 2048) hEHi
+    have := Nat.mul_le_mul hP (by omega : g.D / 128 <= 512)
+    have := Nat.mul_le_mul (Nat.min_le_right g.Bmax 32) (by omega : g.D / 128 <= 512)
+    have := Nat.mul_le_mul hP (by omega : g.I / 128 <= 512)
+    have := Nat.mul_le_mul hBHi hDHi
+    have := Nat.mul_le_mul hBHi hISHi
+    have := Nat.mul_le_mul hBHi (by omega : g.D / 128 <= 512)
+    have := Nat.mul_le_mul hBHi (by omega : g.IShared / 128 <= 512)
     simp only [mainStreamBufferSizes, sharedStreamBufferSizes, List.mem_append,
                List.mem_cons, List.not_mem_nil, or_false] at hmem
     rcases hmem with
       (rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
        rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl) |
-      (rfl | rfl | rfl | rfl | rfl | rfl)
-    · have : (g.Bmax * g.K + g.E * 63) * g.D ≤ 1080832 * 65536 := Nat.mul_le_mul hP hDHi
-      omega
-    · have : min g.Bmax 32 * g.D ≤ 32 * 65536 := Nat.mul_le_mul (Nat.min_le_right _ _) hDHi
-      omega
-    · have : (g.Bmax * g.K + g.E * 63) * g.I ≤ 1080832 * 65536 := Nat.mul_le_mul hP hIHi
-      omega
-    · have : (g.Bmax * g.K + g.E * 63) * g.I ≤ 1080832 * 65536 := Nat.mul_le_mul hP hIHi
-      omega
-    · have : (g.Bmax * g.K) * g.D ≤ 1048576 * 65536 := Nat.mul_le_mul hMK hDHi
-      omega
-    · have : (16 * (min g.Bmax 32 * g.K)) * max (2 * g.I) g.D ≤ (16 * 512) * 131072 :=
-        Nat.mul_le_mul (by omega) hMax2ID
-      omega
-    · omega
-    · omega
-    · have : ceilDiv g.Bmax (512 / g.K) * g.E ≤ 65536 * 512 := Nat.mul_le_mul hC hEHi
-      omega
-    · have : ceilDiv g.Bmax (512 / g.K) * g.E ≤ 65536 * 512 := Nat.mul_le_mul hC hEHi
-      omega
-    · have : ceilDiv (ceilDiv g.Bmax (512 / g.K)) 64 * g.E ≤ 65536 * 512 :=
-        Nat.mul_le_mul hCblk hEHi
-      omega
-    · omega
-    · omega
-    · omega
-    · omega
-    · omega
-    · omega
-    · omega
-    · omega
-    · omega
-    · omega
-    · have hB32 : ceilDiv g.Bmax 32 ≤ 2048 := by unfold ceilDiv; omega
-      have : ceilDiv g.Bmax 32 * g.E ≤ 2048 * 512 := Nat.mul_le_mul hB32 hEHi
-      omega
-    · omega
-    · have : (g.Bmax * g.K + g.E * 63) * (g.D / 128) ≤ 1080832 * 512 :=
-        Nat.mul_le_mul hP (by omega)
-      omega
-    · have : min g.Bmax 32 * (g.D / 128) ≤ 32 * 512 :=
-        Nat.mul_le_mul (Nat.min_le_right _ _) (by omega)
-      omega
-    · have : (g.Bmax * g.K + g.E * 63) * (g.I / 128) ≤ 1080832 * 512 :=
-        Nat.mul_le_mul hP (by omega)
-      omega
-    · have : g.Bmax * g.D ≤ 65536 * 65536 := Nat.mul_le_mul hBHi hDHi
-      omega
-    · have : g.Bmax * g.IShared ≤ 65536 * 65536 := Nat.mul_le_mul hBHi hISHi
-      omega
-    · have : g.Bmax * g.IShared ≤ 65536 * 65536 := Nat.mul_le_mul hBHi hISHi
-      omega
-    · have : g.Bmax * g.D ≤ 65536 * 65536 := Nat.mul_le_mul hBHi hDHi
-      omega
-    · have : g.Bmax * (g.D / 128) ≤ 65536 * 512 := Nat.mul_le_mul hBHi (by omega)
-      omega
-    · have : g.Bmax * (g.IShared / 128) ≤ 65536 * 512 := Nat.mul_le_mul hBHi (by omega)
-      omega
+      (rfl | rfl | rfl | rfl | rfl | rfl) <;> omega
   have hlen : (mainStreamBufferSizes g ++ sharedStreamBufferSizes g).length = 32 := by
     simp [mainStreamBufferSizes, sharedStreamBufferSizes]
   have hTotLe := sum_align256_bound (mainStreamBufferSizes g ++ sharedStreamBufferSizes g) 0 (2 ^ 40) hBufBound
   rw [hlen] at hTotLe
-  have hLt46 : planTotalNat 0 (mainStreamBufferSizes g ++ sharedStreamBufferSizes g) < 2 ^ 46 := by
-    omega
-  have hLt64 : planTotalNat 0 (mainStreamBufferSizes g ++ sharedStreamBufferSizes g) < 2 ^ 64 := by
-    omega
-  refine ⟨hLt46, hLt64, ?_⟩
-  have hU := planTotalU64_no_wrap (mainStreamBufferSizes g ++ sharedStreamBufferSizes g) 0 hLt64
-    (fun sz hsz => by have := hBufBound sz hsz; omega)
-  exact hU
+  have hLt64 : planTotalNat 0 (mainStreamBufferSizes g ++ sharedStreamBufferSizes g) < 2 ^ 64 := by omega
+  exact .intro (by omega) (.intro hLt64 (planTotalU64_no_wrap _ 0 hLt64 fun sz hsz => by
+    have := hBufBound sz hsz; omega))
 
 /-! ## 5. Unpadded decode Split-K scratch bounds (`splitK_unpadded_in_bounds`) -/
 
@@ -575,38 +462,24 @@ theorem splitK_unpadded_in_bounds (B Bmax K D I splitK : Nat)
     (∀ s < splitK, ∀ slot < M, ∀ c < D,
       ((s * M + slot) * D + c) * 4 + 4 ≤ cap) := by
   intro M cap
-  have hBmin : B ≤ min Bmax 32 := Nat.le_min.mpr ⟨hBBmax, hB32⟩
-  have hMMdec : M ≤ min Bmax 32 * K := Nat.mul_le_mul_right K hBmin
-  have hAl : 16 * (min Bmax 32 * K) * max (2 * I) D * 4 ≤ cap :=
-    (alignUp256_props _).1
-  have hGU : splitK * M * (2 * I) * 4 ≤ cap := by
-    have h1 : splitK * M ≤ 16 * (min Bmax 32 * K) := Nat.mul_le_mul hSK hMMdec
-    have h2 : splitK * M * (2 * I) ≤ 16 * (min Bmax 32 * K) * max (2 * I) D :=
-      Nat.mul_le_mul h1 (Nat.le_max_left _ _)
-    have h3 : splitK * M * (2 * I) * 4 ≤ 16 * (min Bmax 32 * K) * max (2 * I) D * 4 :=
-      Nat.mul_le_mul_right 4 h2
-    omega
-  have hDn : splitK * M * D * 4 ≤ cap := by
-    have h1 : splitK * M ≤ 16 * (min Bmax 32 * K) := Nat.mul_le_mul hSK hMMdec
-    have h2 : splitK * M * D ≤ 16 * (min Bmax 32 * K) * max (2 * I) D :=
-      Nat.mul_le_mul h1 (Nat.le_max_right _ _)
-    have h3 : splitK * M * D * 4 ≤ 16 * (min Bmax 32 * K) * max (2 * I) D * 4 :=
-      Nat.mul_le_mul_right 4 h2
-    omega
-  have hElem : ∀ W s slot c, s < splitK → slot < M → c < W →
-      (s * M + slot) * W + c + 1 ≤ splitK * M * W := by
+  have hMMdec : M <= min Bmax 32 * K := Nat.mul_le_mul_right K (Nat.le_min.mpr (.intro hBBmax hB32))
+  have hAl : 16 * (min Bmax 32 * K) * max (2 * I) D * 4 <= cap := (alignUp256_props _).1
+  have h1 : splitK * M <= 16 * (min Bmax 32 * K) := Nat.mul_le_mul hSK hMMdec
+  have hGU := Nat.mul_le_mul_right 4 (Nat.mul_le_mul h1 (Nat.le_max_left (2 * I) D))
+  have hDn := Nat.mul_le_mul_right 4 (Nat.mul_le_mul h1 (Nat.le_max_right (2 * I) D))
+  have hElem : forall W s slot c, s < splitK -> slot < M -> c < W ->
+      (s * M + slot) * W + c + 1 <= splitK * M * W := by
     intro W s slot c hs hslot hc
-    have h1 : s * M + slot + 1 ≤ splitK * M := by
-      have : (s + 1) * M ≤ splitK * M := Nat.mul_le_mul_right M (by omega)
-      rw [Nat.add_mul, Nat.one_mul] at this; omega
-    have h2 : (s * M + slot + 1) * W ≤ (splitK * M) * W := Nat.mul_le_mul_right W h1
+    have h1 := Nat.mul_le_mul_right M (Nat.succ_le_of_lt hs)
+    rw [Nat.succ_mul] at h1
+    have h2 := Nat.mul_le_mul_right W (show s * M + slot + 1 <= splitK * M by omega)
     rw [Nat.add_mul, Nat.one_mul] at h2
     omega
-  refine ⟨hGU, hDn, ?_, ?_⟩
-  · intro s hs slot hslot c hc
+  refine .intro (by omega) (.intro (by omega) (.intro ?_ ?_))
+  . intro s hs slot hslot c hc
     have := hElem (2 * I) s slot c hs hslot hc
     omega
-  · intro s hs slot hslot c hc
+  . intro s hs slot hslot c hc
     have := hElem D s slot c hs hslot hc
     omega
 
@@ -723,107 +596,33 @@ theorem tma_desc_legal_sound (wAddr aAddr E D I paddedRows TM : Nat)
     (tmaActBf16 aAddr paddedRows I TM).Legal ∧
     (tmaActFp8 aAddr paddedRows D TM).Legal ∧
     (tmaActFp8 aAddr paddedRows I TM).Legal := by
-  have hDI : D * I ≤ 65536 * 65536 := Nat.mul_le_mul hDHi hIHi
+  have hDI : D * I <= 65536 * 65536 := Nat.mul_le_mul hDHi hIHi
   have hDIpos : 0 < D * I := Nat.mul_pos (by omega) (by omega)
   have hIDpos : 0 < I * D := Nat.mul_pos (by omega) (by omega)
-  have hID : I * D ≤ 65536 * 65536 := Nat.mul_le_mul hIHi hDHi
+  have hID : I * D <= 65536 * 65536 := Nat.mul_le_mul hIHi hDHi
   have hD16 : D % 16 = 0 := by omega
   have hI16 : I % 16 = 0 := by omega
-  have hI2_16 : (I / 2) % 16 = 0 := by omega
-  have hD2_16 : (D / 2) % 16 = 0 := by omega
   have hDI16 : (D * I) % 16 = 0 := by rw [Nat.mul_mod, hD16]; simp
   have hID16 : (I * D) % 16 = 0 := by rw [Nat.mul_mod, hI16]; simp
   have hDI2_16 : (D * (I / 2)) % 16 = 0 := by rw [Nat.mul_mod, hD16]; simp
-  have hID2_16 : (2 * I * (D / 2)) % 16 = 0 := by rw [Nat.mul_mod, hD2_16]; simp
-  have hDI2 : D * (I / 2) ≤ 65536 * 32768 := Nat.mul_le_mul hDHi (by omega)
+  have hID2_16 : (2 * I * (D / 2)) % 16 = 0 := by rw [Nat.mul_mod, (by omega : D / 2 % 16 = 0)]; simp
+  have hDI2 : D * (I / 2) <= 65536 * 32768 := Nat.mul_le_mul hDHi (by omega)
   have hDI2pos : 0 < D * (I / 2) := Nat.mul_pos (by omega) (by omega)
-  have h2ID2 : 2 * I * (D / 2) ≤ 131072 * 32768 := Nat.mul_le_mul (by omega) (by omega)
+  have h2ID2 : 2 * I * (D / 2) <= 131072 * 32768 := Nat.mul_le_mul (by omega) (by omega)
   have h2ID2pos : 0 < 2 * I * (D / 2) := Nat.mul_pos (by omega) (by omega)
-  have hTMbounds : 1 ≤ TM ∧ TM ≤ 256 := by rcases hTM with rfl | rfl <;> omega
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-  · -- BF16 Down
-    unfold tmaWeightBf16Down TmaDesc3D.Legal; dsimp only
-    have h2DI16 : (2 * D * I) % 16 = 0 := by
-      rw [Nat.mul_assoc, Nat.mul_mod, hDI16]
-    have h2DI : 2 * D * I = 2 * (D * I) := Nat.mul_assoc 2 D I
-    refine ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega,
-            by omega, by omega, by omega, by omega, h2DI16, by omega,
-            by omega, by omega, by omega, by omega, by omega, by omega,
-            by omega, by omega, by omega, rfl, rfl, rfl, fun _ => rfl⟩
-  · -- BF16 Gate+Up
-    unfold tmaWeightBf16GateUp TmaDesc3D.Legal; dsimp only
-    have h4ID16 : (4 * I * D) % 16 = 0 := by
-      rw [Nat.mul_assoc, Nat.mul_mod, hID16]
-    have h4ID : 4 * I * D = 4 * (I * D) := Nat.mul_assoc 4 I D
-    refine ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega,
-            by omega, by omega, by omega, by omega, h4ID16, by omega,
-            by omega, by omega, by omega, by omega, by omega, by omega,
-            by omega, by omega, by omega, rfl, rfl, rfl, fun _ => rfl⟩
-  · -- FP8 W8A8 Down
-    unfold tmaWeightFp8Down TmaDesc3D.Legal; dsimp only
-    refine ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega,
-            by omega, hI16, by omega, hDIpos, hDI16, by omega,
-            by omega, by omega, by omega, by omega, by omega, by omega,
-            by omega, by omega, by omega, rfl, rfl, rfl, fun _ => rfl⟩
-  · -- FP8 W8A8 Gate+Up
-    unfold tmaWeightFp8GateUp TmaDesc3D.Legal; dsimp only
-    have h2ID16 : (2 * I * D) % 16 = 0 := by
-      rw [Nat.mul_assoc, Nat.mul_mod, hID16]
-    have h2ID : 2 * I * D = 2 * (I * D) := Nat.mul_assoc 2 I D
-    refine ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega,
-            by omega, hD16, by omega, by omega, h2ID16, by omega,
-            by omega, by omega, by omega, by omega, by omega, by omega,
-            by omega, by omega, by omega, rfl, rfl, rfl, fun _ => rfl⟩
-  · -- W8A16 Down
-    unfold tmaWeightW8A16 TmaDesc3D.Legal; dsimp only
-    refine ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega,
-            by omega, hI16, by omega, hDIpos, hDI16, by omega,
-            by omega, by omega, by omega, by omega, by omega, by omega,
-            by omega, by omega, by omega, rfl, rfl, rfl, fun h => by cases h⟩
-  · -- W8A16 Gate+Up
-    unfold tmaWeightW8A16 TmaDesc3D.Legal; dsimp only
-    have h2ID16 : (2 * I * D) % 16 = 0 := by
-      rw [Nat.mul_assoc, Nat.mul_mod, hID16]
-    have h2ID : 2 * I * D = 2 * (I * D) := Nat.mul_assoc 2 I D
-    refine ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega,
-            by omega, hD16, by omega, by omega, h2ID16, by omega,
-            by omega, by omega, by omega, by omega, by omega, by omega,
-            by omega, by omega, by omega, rfl, rfl, rfl, fun h => by cases h⟩
-  · -- W4T Down
-    unfold tmaWeightW4T TmaDesc3D.Legal; dsimp only
-    refine ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega,
-            by omega, hI2_16, by omega, hDI2pos, hDI2_16, by omega,
-            by omega, by omega, by omega, by omega, by omega, by omega,
-            by omega, by omega, by omega, rfl, rfl, rfl, fun h => by cases h⟩
-  · -- W4T Gate+Up
-    unfold tmaWeightW4T TmaDesc3D.Legal; dsimp only
-    refine ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega,
-            by omega, hD2_16, by omega, h2ID2pos, hID2_16, by omega,
-            by omega, by omega, by omega, by omega, by omega, by omega,
-            by omega, by omega, by omega, rfl, rfl, rfl, fun h => by cases h⟩
-  · -- BF16 2D activation X_perm
-    unfold tmaActBf16 TmaDesc2D.Legal; dsimp only
-    refine ⟨by omega, by omega, by omega, by omega, by omega,
-            by omega, by omega, by omega,
-            by omega, by omega, by omega, by omega, by omega, by omega,
-            rfl, rfl, fun _ => rfl⟩
-  · -- BF16 2D activation inter
-    unfold tmaActBf16 TmaDesc2D.Legal; dsimp only
-    refine ⟨by omega, by omega, by omega, by omega, by omega,
-            by omega, by omega, by omega,
-            by omega, by omega, by omega, by omega, by omega, by omega,
-            rfl, rfl, fun _ => rfl⟩
-  · -- FP8 2D activation X_perm
-    unfold tmaActFp8 TmaDesc2D.Legal; dsimp only
-    refine ⟨by omega, by omega, by omega, by omega, by omega,
-            by omega, hD16, by omega,
-            by omega, by omega, by omega, by omega, by omega, by omega,
-            rfl, rfl, fun _ => rfl⟩
-  · -- FP8 2D activation inter_fp8
-    unfold tmaActFp8 TmaDesc2D.Legal; dsimp only
-    refine ⟨by omega, by omega, by omega, by omega, by omega,
-            by omega, hI16, by omega,
-            by omega, by omega, by omega, by omega, by omega, by omega,
-            rfl, rfl, fun _ => rfl⟩
+  have h2DI : 2 * D * I = 2 * (D * I) := Nat.mul_assoc 2 D I
+  have h4ID : 4 * I * D = 4 * (I * D) := Nat.mul_assoc 4 I D
+  have h2ID : 2 * I * D = 2 * (I * D) := Nat.mul_assoc 2 I D
+  refine .intro ?_ (.intro ?_ (.intro ?_ (.intro ?_ (.intro ?_ (.intro ?_ (.intro ?_ (.intro ?_
+    (.intro ?_ (.intro ?_ (.intro ?_ ?_))))))))))
+  all_goals
+    simp only [tmaWeightBf16Down, tmaWeightBf16GateUp, tmaWeightFp8Down, tmaWeightFp8GateUp, tmaWeightW8A16,
+      tmaWeightW4T, tmaActBf16, tmaActFp8, TmaDesc3D.Legal, TmaDesc2D.Legal]
+    repeat' apply And.intro
+  all_goals first
+    | exact True.intro
+    | (intro _; exact True.intro)
+    | (intro h; cases h)
+    | omega
 
 end AlienMoE.Workspace

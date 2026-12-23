@@ -1,0 +1,115 @@
+;;; tests/ml/m45_wip_sweeper_pure_aln_test.aln -- M45 Pure-Alien Wave 1 Sweeper CPU contract tests.
+;;;
+;;; Verifies on CPU (--run xa-cli-main, zero FFI):
+;;;   - Parameterized SW128 layout/descriptor and O(k_tiles) WGMMA pipeline verifiers (positive + negative).
+;;;   - Static PTX contracts across all 19 Wave 1A (sm_80) and Wave 1B (sm_90a) kernels:
+;;;     exact .target, 0 bra.uni, 0 .local, fail-closed 719 trap;, %dynamic_smem_size on dyn-SMEM kernels.
+;;;   - Fail-closed plan validation for rse-bwd-w32-plan-compile!.
+
+(import ml.cuda_recsys_sparse_emb :as rse)
+(import cuda_a100_p1b_opt_ptx :as a100opt)
+(import cuda_h100_seq_dcn_ptx :as h90sd)
+(import cuda_h100_dlrm_hstu_ptx :as h90dh)
+
+;; Asserts cond is true or aborts with message.
+(def- assert! ((cond bool) (msg str)) -> i64
+  (if cond 0 (error (cat "M45 FAIL: " msg))))
+
+;; Returns true if pat occurs inside s.
+(def- has-sub ((s str) (pat str)) -> bool (fx>= (string-find s pat 0) 0))
+
+;; Validates static PTX invariants for one emitted kernel string.
+(def- check-ptx! ((tag str) (ptx str) (arch str) (dyn-smem bool)) -> i64
+  (assert! (has-sub ptx (cat ".target " arch)) (cat tag ": missing .target " arch))
+  (assert! (not (has-sub ptx "bra.uni")) (cat tag ": forbidden bra.uni"))
+  (assert! (not (has-sub ptx ".local")) (cat tag ": forbidden .local"))
+  (assert! (has-sub ptx "trap;") (cat tag ": missing 719 trap guard"))
+  (if dyn-smem
+    (assert! (has-sub ptx "%dynamic_smem_size") (cat tag ": missing %dynamic_smem_size trap"))
+    0)
+  0)
+
+;; Runs positive and negative SW128 and WGMMA pipeline verifier checks.
+(def- check-verifiers! () -> i64
+  ;; Positive SW128 layout & descriptor checks
+  (assert! (h90sd/sw128-verify-layout 64 64 2 16384 4 'k_major) "sw128 64x64 2-panel k_major")
+  (assert! (h90sd/sw128-verify-layout 64 64 4 32768 4 'mn_major) "sw128 64x64 4-panel mn_major")
+  (assert! (h90sd/sw128-verify-layout 64 64 1 8192 31 'k_major) "sw128 31-stage fits 14-bit desc window with 1024B align")
+  ;; Negative SW128 checks (reject zero rows, bad stage bytes, undersized panel count, 14-bit desc alias, unknown layout)
+  (assert! (not (h90sd/sw128-verify-layout 0 64 2 16384 4 'k_major)) "sw128 must reject rows=0")
+  (assert! (not (h90sd/sw128-verify-layout 64 0 2 16384 4 'k_major)) "sw128 must reject k_cols=0")
+  (assert! (not (h90sd/sw128-verify-layout 128 64 1 8192 4 'k_major)) "sw128 must reject 1-panel for 128x64")
+  (assert! (not (h90sd/sw128-verify-layout 4294967296 4294967296 1 8192 1 'k_major)) "sw128 must reject rows*k overflow")
+  (assert! (not (h90sd/sw128-verify-layout 64 2112 33 270336 1 'k_major)) "sw128 must reject panel-32 14-bit desc alias")
+  (assert! (not (h90sd/sw128-verify-layout 64 64 1 8192 32 'k_major)) "sw128 must reject stage-32 14-bit desc alias")
+  (assert! (not (h90sd/sw128-verify-layout 64 64 2 8192 4 'k_major)) "sw128 must reject undersized stage")
+  (assert! (not (h90sd/sw128-verify-layout 64 64 2 16384 4 'bad_kind)) "sw128 must reject unknown layout")
+  ;; Positive O(1) WGMMA pipeline checks (2-tile preload + lookahead disjoint from live stages)
+  (assert! (h90sd/wgmma-pipe-verify 4 1 8) "wgmma-pipe 4-stage wait=1 safe")
+  (assert! (h90sd/wgmma-pipe-verify 4 0 8) "wgmma-pipe 4-stage wait=0 safe")
+  (assert! (h90sd/wgmma-pipe-verify 3 0 8) "wgmma-pipe 3-stage wait=0 safe")
+  ;; Negative WGMMA pipeline hazard checks (preload alias and lookahead overwrite before wait_group)
+  (assert! (not (h90sd/wgmma-pipe-verify 1 0 2)) "wgmma-pipe 1-stage k_tiles=2 must detect preload alias")
+  (assert! (not (h90sd/wgmma-pipe-verify 4 2 8)) "wgmma-pipe 4-stage wait=2 must detect hazard")
+  (assert! (not (h90sd/wgmma-pipe-verify 3 1 8)) "wgmma-pipe 3-stage wait=1 must detect hazard")
+  (assert! (not (h90sd/wgmma-pipe-verify 2 0 8)) "wgmma-pipe 2-stage wait=0 must detect hazard")
+  ;; Verify bar_silu grid helper accepts large supported cols=524296 (unit=65537 <= 1048576)
+  (assert! (fx= (car (h90sd/h100-bar-silu-grid 1 524296)) 65537) "bar_silu grid must return 65537 for cols=524296")
+  0)
+
+;; Mock kernel loader for fail-closed plan-compiler unit tests.
+(def- dummy-load ((nm str) (ptx str) (bx i64)) -> (pair sym any) (!io !fs !net !try)
+  (cons 'ok 0))
+
+;; Mock plan creator for fail-closed plan-compiler unit tests.
+(def- dummy-create ((ni i64) (outs (list i64)) (ls (list str))) -> (pair sym any) (!io !fs !net !try)
+  (cons 'ok 0))
+
+;; Verifies fail-closed input validation in rse-bwd-w32-plan-compile!.
+(def- check-plan-guards! () -> i64 (!io !fs !net !try)
+  (let* ((refs (put (put (put (map) "d_out" "i:0") "indices" "i:1") "offsets" "i:2"))
+         (lr-b (rse/rse-f32-bits-lr-default))
+         (eps-b (rse/rse-f32-bits-eps-default))
+         (c-d128 (rse/make-rsecfg 'bf16 'sum 64 16 64 128 16 lr-b eps-b))
+         (c-f32 (rse/make-rsecfg 'f32 'sum 64 16 64 64 16 lr-b eps-b))
+         (c-badm (rse/make-rsecfg 'bf16 'max 64 16 64 64 16 lr-b eps-b))
+         (c-ok (rse/make-rsecfg 'bf16 'sum 64 16 64 64 16 lr-b eps-b))
+         (r1 (a100opt/rse-bwd-w32-plan-compile! dummy-load dummy-create c-d128 refs 3))
+         (r2 (a100opt/rse-bwd-w32-plan-compile! dummy-load dummy-create c-f32 refs 3))
+         (r3 (a100opt/rse-bwd-w32-plan-compile! dummy-load dummy-create c-badm refs 3))
+         (r4 (a100opt/rse-bwd-w32-plan-compile! dummy-load dummy-create c-ok (map) 3))
+         (r5 (a100opt/rse-bwd-w32-plan-compile! dummy-load dummy-create c-ok refs 3)))
+    (assert! (eq (car r1) 'err) "rse-bwd-w32 must reject dim=128")
+    (assert! (eq (car r2) 'err) "rse-bwd-w32 must reject dtype=f32")
+    (assert! (eq (car r3) 'err) "rse-bwd-w32 must reject invalid mode")
+    (assert! (eq (car r4) 'err) "rse-bwd-w32 must reject missing refs")
+    (assert! (eq (car r5) 'ok) "rse-bwd-w32 must accept valid bf16 d=64 config")
+    0))
+
+;; CPU test entrypoint invoked by tests/ml/run_ml_tests.aln.
+(def xa-cli-main () -> i64 (!io !fs !net !try)
+  (check-verifiers!)
+  (check-plan-guards!)
+  ;; Static PTX contracts for Wave 1A (sm_80)
+  (check-ptx! "sdpa_bf16_opt" (a100opt/pr1-sdpa-full-bf16-d128-opt-ptx) "sm_80" t)
+  (check-ptx! "rse_scatter_sum" (a100opt/rse-bwd-w32-ptx 'sum) "sm_80" nil)
+  (check-ptx! "rse_scatter_mean" (a100opt/rse-bwd-w32-ptx 'mean) "sm_80" nil)
+  ;; Static PTX contracts for Wave 1B (sm_90a)
+  (check-ptx! "h100_colsum_bf16" (h90sd/h100-colsum-ptx 'bf16) "sm_90a" nil)
+  (check-ptx! "h100_colsum_f16" (h90sd/h100-colsum-ptx 'f16) "sm_90a" nil)
+  (check-ptx! "h100_bar_silu_bf16" (h90sd/h100-bar-silu-ptx 'bf16) "sm_90a" nil)
+  (check-ptx! "h100_bar_silu_f16" (h90sd/h100-bar-silu-ptx 'f16) "sm_90a" nil)
+  (check-ptx! "h100_dcn_f32" (h90sd/h100-dcn-f32-fwd-ptx) "sm_90a" nil)
+  (check-ptx! "h100_dcn_fwd_bf16" (h90sd/h100-dcn-wgmma-fwd-ptx 'bf16) "sm_90a" t)
+  (check-ptx! "h100_dcn_fwd_f16" (h90sd/h100-dcn-wgmma-fwd-ptx 'f16) "sm_90a" t)
+  (check-ptx! "h100_dcn_bwd1_bf16" (h90sd/h100-dcn-wgmma-bwd-dx-prep-ptx 'bf16 t) "sm_90a" t)
+  (check-ptx! "h100_dcn_bwd0_bf16" (h90sd/h100-dcn-wgmma-bwd-dx-prep-ptx 'bf16 nil) "sm_90a" t)
+  (check-ptx! "h100_dcn_bwd1_f16" (h90sd/h100-dcn-wgmma-bwd-dx-prep-ptx 'f16 t) "sm_90a" t)
+  (check-ptx! "h100_dcn_bwd0_f16" (h90sd/h100-dcn-wgmma-bwd-dx-prep-ptx 'f16 nil) "sm_90a" t)
+  (check-ptx! "h100_dcn_prep_bf16" (h90sd/h100-dcn-bwd-prep-nodx0-ptx 'bf16) "sm_90a" nil)
+  (check-ptx! "h100_dcn_prep_f16" (h90sd/h100-dcn-bwd-prep-nodx0-ptx 'f16) "sm_90a" nil)
+  (check-ptx! "h100_dcn_dw4_bf16" (h90sd/h100-dcn-wgmma-dw4-ptx 'bf16) "sm_90a" t)
+  (check-ptx! "h100_dcn_dw4_f16" (h90sd/h100-dcn-wgmma-dw4-ptx 'f16) "sm_90a" t)
+  (check-ptx! "h100_jagged_hstu_bf16" (h90dh/h100-jagged-hstu-attn-ptx) "sm_90a" nil)
+  (print "M45_WIP_SWEEPER_CPU_PASS")
+  0)

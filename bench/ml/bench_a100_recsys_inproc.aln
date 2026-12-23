@@ -43,6 +43,9 @@
 (import ml.plan_jagged_wire :as pw)
 (import ml.cuda_jagged_attn :as ja)
 (import ml.cuda_jagged_plan :as jp)
+(import ml.cuda_recsys_sm90a :as s90)
+(import cuda_h100_seq_dcn_ptx :as h90sd)
+(import cuda_h100_dlrm_hstu_ptx :as h90dh)
 (import ml.cuda_moe_route_fused :as mr)
 (import ml.cuda_moe_v2 :as mv2)
 
@@ -115,6 +118,24 @@
 ;; In-process FFI GPU helpers (plan, PTX, GIR, kernel launch, arch)
 ;; ---------------------------------------------------------------------------
 
+;; Parses the sm_arch=<tok> token from INFO (e.g. "sm_90" or "sm_80").
+(def- extract-sm-arch ((info str)) -> str
+  (let ((i (string-find info "sm_arch=" 0)))
+    (if (fx< i 0) "sm_80"
+      (let* ((st (fx+ i 8))
+             (rest (sub info st (len info)))
+             (sp (s/index-of rest " "))
+             (nl (s/index-of rest "\n"))
+             (e1 (if (fx>= sp 0) sp (len rest)))
+             (e2 (if (fx>= nl 0) nl (len rest)))
+             (en (if (fx< e1 e2) e1 e2)))
+        (s/trim (sub rest 0 en))))))
+
+;; True strictly on Hopper CC 9.0 (sm_90 / sm_90a ONLY; false on sm_80, sm_100, sm_120).
+(def- detect-sm90a-p ((ctx g/FfiGpuCtx)) -> bool (!ffi)
+  (let ((sm-s (extract-sm-arch (ok "INFO" (g/ffi-gpu-cmd ctx "INFO")))))
+    (s90/recsys-sm90a-wgmma-available-p sm-s)))
+
 ;; Detects PTX target arch ('sm_90 for sm_90+ else 'sm_80) from INFO.
 (def- detect-arch! ((ctx g/FfiGpuCtx)) -> sym (!ffi)
   (let ((info (ok "INFO" (g/ffi-gpu-cmd ctx "INFO"))))
@@ -152,16 +173,21 @@
          (_w (write-file path payload)))
     bid))
 
-;; Loads or reuses one raw PTX kernel into ctx and returns (ok . kid).
-(def- load-ptx! ((ctx g/FfiGpuCtx) (nm str) (ptx-src str) (bx i64)) -> (pair sym any) (!fs !ffi)
+;; Loads or reuses one raw PTX kernel into ctx with optional eager DYN_SMEM=<bytes> opt-in.
+(def- load-ptx-smem! ((ctx g/FfiGpuCtx) (nm str) (ptx-src str) (bx i64) (dyn-smem i64)) -> (pair sym any) (!fs !ffi)
   (let ((dhit (map-get-or (kernel-list! ctx) nm 0)))
     (if (fx> dhit 0)
       (cons 'ok dhit)
       (let* ((bid (write-blob! ctx ptx-src))
-             (r (g/ffi-gpu-cmd ctx (cat "KERNEL_LOAD ptx " nm " " (str bx) " 1 1 0 0 " bid))))
+             (tail (if (fx> dyn-smem 0) (cat " DYN_SMEM=" (str dyn-smem)) ""))
+             (r (g/ffi-gpu-cmd ctx (cat "KERNEL_LOAD ptx " nm " " (str bx) " 1 1 0 0 " bid tail))))
         (if (eq (car r) 'err)
           (progn (g/ffi-gpu-cmd ctx (cat "BLOB_ACK " bid)) r)
           (cons 'ok (parse-i64! "KERNEL_LOAD" (cdr r))))))))
+
+;; Loads or reuses one raw PTX kernel into ctx and returns (ok . kid).
+(def- load-ptx! ((ctx g/FfiGpuCtx) (nm str) (ptx-src str) (bx i64)) -> (pair sym any) (!fs !ffi)
+  (load-ptx-smem! ctx nm ptx-src bx 0))
 
 ;; Finds 0-based parameter index matching name in GirKernel params, or -1.
 (def- find-param-idx ((params (list ir/GirParam)) (name str) (idx i64)) -> i64
@@ -595,13 +621,14 @@
 ;; 2. DCN-V2 Fused Infer & Train (B=4096, D=512, L=4)
 ;; ---------------------------------------------------------------------------
 
-;; Loads DCN-V2 dynamic-SMEM TensorCore kernel specs into ctx.
+;; Loads DCN-V2 dynamic-SMEM TensorCore kernel specs into ctx (configuring eager DYN_SMEM when > 0).
 (def- load-dcn-ks! ((ctx g/FfiGpuCtx) (ks (list dcn/DcnTcDynKSpec)) (acc (map str i64)))
   -> (map str i64) (!fs !ffi)
   (if (null ks) acc
     (let* ((k (car ks))
            (nm (dcn/dcntcdynkspec-name k))
-           (kid (ok nm (load-ptx! ctx nm (dcn/dcntcdynkspec-ptx k) (dcn/dcntcdynkspec-block k)))))
+           (kid (ok nm (load-ptx-smem! ctx nm (dcn/dcntcdynkspec-ptx k)
+                                       (dcn/dcntcdynkspec-block k) (dcn/dcntcdynkspec-dyn-smem k)))))
       (load-dcn-ks! ctx (cdr ks) (put acc nm kid)))))
 
 ;; Allocates L cross-layer seeded random weight and zero bias handles into hmap.
@@ -613,20 +640,24 @@
       (alloc-dcn-wb! ctx dt d (fx+ i 1) l
                      (put (put hmap (cat "w." (str i)) hw) (cat "b." (str i)) hb)))))
 
-;; Benchmarks 16-bit dynamic-SMEM TensorCore DCN-V2 (bf16/f16, infer or params-only train).
-(def- bench-dcn-16! ((ctx g/FfiGpuCtx) (prec sym) (train bool) (warm i64) (wins i64) (k i64) (pdir str))
+;; Benchmarks 16-bit TensorCore DCN-V2 (Hopper sm_90a WGMMA on CC 9.0, Ampere sm_80 wide TC elsewhere).
+(def- bench-dcn-16! ((ctx g/FfiGpuCtx) (is-sm90a bool) (prec sym) (train bool) (warm i64) (wins i64) (k i64) (pdir str))
   -> str (!io !fs !ffi)
   (let* ((b 4096) (d 512) (l 4)
          (cfg (dcn/make-dcntcdyncfg b d l prec train t prec))
-         (ks (if train (dcn/dcn-tc-dyn-kernels-params-only cfg) (dcn/dcn-tc-dyn-kernels cfg)))
+         (ks (cond
+               (is-sm90a (h90sd/h100-dcn-wgmma-kernels cfg))
+               (train (dcn/dcn-tc-dyn-kernels-params-only cfg))
+               (t (dcn/dcn-tc-dyn-kernels cfg))))
          (kids (load-dcn-ks! ctx ks (map)))
          (hx (rand-h! ctx prec (fx* b d) 2001 0.5 0.0))
          (m0 (alloc-dcn-wb! ctx prec d 0 l (put (map) "x0" hx)))
          (m1 (if train (put m0 "d_out" (rand-h! ctx prec (fx* b d) 2020 0.1 0.0)) m0))
          (pin (bind-inputs (dcn/dcn-tc-dyn-input-keys cfg) m1 0 (map) nil))
-         (plan (if train
-                 (dcn/dcn-tc-dyn-plan-compile-params-only! cfg kids (car pin))
-                 (dcn/dcn-tc-dyn-plan-compile! cfg kids (car pin))))
+         (plan (cond
+                 (is-sm90a (h90sd/h100-dcn-wgmma-plan-compile-params-only! cfg kids (car pin)))
+                 (train (dcn/dcn-tc-dyn-plan-compile-params-only! cfg kids (car pin)))
+                 (t (dcn/dcn-tc-dyn-plan-compile! cfg kids (car pin)))))
          (pid (ok "dcn-pc" (plan-create! ctx (length (cdr pin))
                                          (dcn/dcntcdynplan-out-regs plan) (dcn/dcntcdynplan-lines plan))))
          (mstr (if train "train" "infer"))
@@ -651,8 +682,8 @@
   (if (fx>= i l) (reverse acc)
     (mk-dcn-f32-bs! ctx d (fx+ i 1) l (cons (fill-h! ctx 'f32 d 0.0) acc))))
 
-;; Benchmarks strict-f32 DCN-V2 (infer or train) directly via pure pdf/dcn-fused-plan.
-(def- bench-dcn-f32! ((ctx g/FfiGpuCtx) (arch sym) (train bool) (warm i64) (wins i64) (k i64) (pdir str))
+;; Benchmarks strict-f32 DCN-V2 (Hopper sm_90a 128x64x8 infer on CC 9.0, pdf/dcn-fused-plan elsewhere).
+(def- bench-dcn-f32! ((ctx g/FfiGpuCtx) (arch sym) (is-sm90a bool) (train bool) (warm i64) (wins i64) (k i64) (pdir str))
   -> str (!io !fs !ffi)
   (let* ((b 4096) (d 512) (l 4)
          (hx (rand-h! ctx 'f32 (fx* b d) 2001 0.5 0.0))
@@ -663,10 +694,27 @@
          (ys (if train (list (rand-bin-h! ctx b 2022)) nil))
          (inhs (append (list hx) (append ws (append bs (append (list hw hb) ys)))))
          (cfg (pdf/make-dcncfg 'f32 'f32 'f32 b d l train 'f32 nil))
-         (kids (load-dcn-gir-specs! ctx arch (pdf/dcn-kernel-specs cfg) nil))
-         (pl (pdf/dcn-fused-plan cfg kids))
-         (pid (ok "dcn-f32" (plan-create! ctx (pdf/dcn-n-inputs cfg)
-                                          (pdf/dcnplan-out-regs pl) (pdf/dcnplan-lines pl))))
+         (pid (if (and is-sm90a (not train))
+                (let* ((kf (ok "dcn-f32-h100" (load-ptx! ctx (h90sd/h100-dcn-f32-fwd-name)
+                                                         (h90sd/h100-dcn-f32-fwd-ptx)
+                                                         (h90sd/h100-dcn-f32-fwd-block))))
+                       (gx (h90sd/h100-dcn-f32-fwd-grid-x b d))
+                       (bd (fx* b d))
+                       (mk-l (lambda ((li i64))
+                               (let ((xin (if (fx= li 0) "p:0" (cat "r:" (str (fx* (fx- li 1) 2)))))
+                                     (xout (cat "r:" (str (fx* li 2)))))
+                                 (list (cat "ALLOC f32 " (str bd) " UNINIT")
+                                       (cat "KERNEL_LAUNCH " (str kf) " " (str gx) " 1 1 128 1 1 0 9 "
+                                            "r:f32:" xin " r:f32:p:" (str (fx+ 1 li)) " r:f32:p:" (str (fx+ 5 li))
+                                            " r:f32:p:0 r:f32:" xin " w:f32:" xout
+                                            " s:u32:" (str b) " s:u32:" (str d) " s:u32:" (str d))))))
+                       (ops (append (mk-l 0) (append (mk-l 1) (append (mk-l 2) (append (mk-l 3)
+                              (list (cat "LT_GEMM bias r:6 p:9 p:10 " (str b) " 1 " (str d) " 0 1 f32"))))))))
+                  (ok "dcn-f32-h100-pc" (plan-create! ctx (pdf/dcn-n-inputs cfg) '(8) ops)))
+                (let* ((kids (load-dcn-gir-specs! ctx arch (pdf/dcn-kernel-specs cfg) nil))
+                       (pl (pdf/dcn-fused-plan cfg kids)))
+                  (ok "dcn-f32" (plan-create! ctx (pdf/dcn-n-inputs cfg)
+                                              (pdf/dcnplan-out-regs pl) (pdf/dcnplan-lines pl))))))
          (mstr (if train "train" "infer"))
          (nm (cat "dcnv2_b4096_d512_l4_" mstr "_f32"))
          (po (ok "dcn-f32-po" (g/ffi-gpu-plan-run-handles! ctx pid inhs nil 64 (g/ffi-plan-flag-cg-patch))))
@@ -796,7 +844,7 @@
                         attn-kid gate-kid o-pid xn cu-in (cons xn prod)))))
 
 ;; Benchmarks 4-layer Jagged HSTU Stack infer in-process for dt in (f32, bf16).
-(def- bench-hstu! ((ctx g/FfiGpuCtx) (arch sym) (dt sym) (warm i64) (wins i64) (k i64) (pdir str))
+(def- bench-hstu! ((ctx g/FfiGpuCtx) (arch sym) (is-sm90a bool) (dt sym) (warm i64) (wins i64) (k i64) (pdir str))
   -> str (!io !fs !ffi)
   (let* ((b 64) (s 128) (l 4) (h 4) (dh 64) (dm (fx* h dh))
          (lens (unif-lens b s nil))
@@ -805,8 +853,12 @@
          (lx (mk-hstu-layers! ctx dt dm 0 l nil nil))
          (hx (rand-h! ctx dt (fx* tl dm) 4001 0.5 0.0))
          (hcu (upload-i32-list! ctx (ja/ja-cu-seqlens lens)))
-         (attn-kid (ok "hstu-ak" (load-ptx! ctx (pw/jagged-hstu-attn-key cfg)
-                                            (pw/jagged-hstu-attn-ptx cfg arch) 128)))
+         (attn-kid (if (and is-sm90a (eq dt 'bf16))
+                     (ok "hstu-ak-h100" (load-ptx! ctx (h90dh/h100-jagged-hstu-attn-name)
+                                                   (h90dh/h100-jagged-hstu-attn-ptx)
+                                                   (h90dh/h100-jagged-hstu-attn-block)))
+                     (ok "hstu-ak" (load-ptx! ctx (pw/jagged-hstu-attn-key cfg)
+                                              (pw/jagged-hstu-attn-ptx cfg arch) 128))))
          (gate-kid (ok "hstu-gk" (load-ptx! ctx (pw/jagged-hstu-gate-key cfg)
                                             (pw/jagged-hstu-gate-ptx cfg arch) 256)))
          (o-pid (ok "hstu-op" (plan-create! ctx (pw/jagged-hstu-o-res-n-inputs cfg) '(0)
@@ -888,7 +940,7 @@
     (json-row nm "seq_ops" "kernel" (str dt) us k)))
 
 ;; Benchmarks the 5 wired 16-bit sequence ops at [65536, 384] using in-process CUDA Graphs.
-(def- bench-seq-ops! ((ctx g/FfiGpuCtx) (dt sym) (warm i64) (wins i64) (k i64) (pdir str))
+(def- bench-seq-ops! ((ctx g/FfiGpuCtx) (is-sm90a bool) (dt sym) (warm i64) (wins i64) (k i64) (pdir str))
   -> (list str) (!io !fs !ffi)
   (let* ((rows 65536) (cols 384) (n (fx* rows cols)) (dts (str dt))
          (ha (rand-h! ctx dt n 6001 1.0 0.0))
@@ -902,14 +954,20 @@
          (ho-c (fill-h! ctx 'f32 cols 0.0))
          (ho-c2 (fill-h! ctx 'f32 cols 0.0))
          (dw-sp (v8/pk-sr-splits 'dwdb rows cols))
-         (hp-cs (fill-h! ctx 'f32 (v8/pk-cs-1k-part-elems rows cols) 0.0))
+         (hp-cs (fill-h! ctx 'f32
+                         (if is-sm90a (h90sd/h100-colsum-1k-part-elems rows cols) (v8/pk-cs-1k-part-elems rows cols))
+                         0.0))
          (hp-dw (fill-h! ctx 'f32 (fx* dw-sp cols) 0.0))
          (hp-db (fill-h! ctx 'f32 (fx* dw-sp cols) 0.0))
          (ln-w (lw/ln-pk-warp-ok-p dt cols))
          (k-ln (ok "k-ln" (load-ptx! ctx (if ln-w (lw/ln-pk-warp-name dt cols) (lw/ln-pk-name-for dt cols))
                                      (if ln-w (lw/ln-pk-warp-module dt cols) (lw/ln-pk-module dt cols)) 256)))
-         (k-cs (ok "k-cs" (load-ptx! ctx (v8/pk-cs-1k-name dt) (v8/pk-cs-1k-module dt) (car (v8/pk-cs-1k-block)))))
-         (k-bs (ok "k-bs" (load-ptx! ctx (v8/pk-ew-name 'bar 'silu dt) (v8/pk-ew-ptx-module 'bar 'silu dt rows cols) 256)))
+         (k-cs (if is-sm90a
+                 (ok "k-cs-h100" (load-ptx! ctx (h90sd/h100-colsum-name dt) (h90sd/h100-colsum-ptx dt) 256))
+                 (ok "k-cs" (load-ptx! ctx (v8/pk-cs-1k-name dt) (v8/pk-cs-1k-module dt) (car (v8/pk-cs-1k-block))))))
+         (k-bs (if is-sm90a
+                 (ok "k-bs-h100" (load-ptx! ctx (h90sd/h100-bar-silu-name dt) (h90sd/h100-bar-silu-ptx dt) 256))
+                 (ok "k-bs" (load-ptx! ctx (v8/pk-ew-name 'bar 'silu dt) (v8/pk-ew-ptx-module 'bar 'silu dt rows cols) 256))))
          (k-am (ok "k-am" (load-ptx! ctx (v8/pk-ew-name 'ams 'none dt) (v8/pk-ew-ptx-module 'ams 'none dt 1 n) 256)))
          (k-d1 (ok "k-d1" (load-ptx! ctx (v8/pk-sr-s1-name 'dwdb dt) (v8/pk-sr-s1-module 'dwdb dt) 256)))
          (k-d2 (ok "k-d2" (load-ptx! ctx (v8/pk-sr-s2-name 'dwdb) (v8/pk-sr-s2-module 'dwdb) 512)))
@@ -918,12 +976,17 @@
                        (list (cat "r:" dts ":" (str ha)) (cat "r:" dts ":" (str hw)) (cat "r:" dts ":" (str hbi))
                              (cat "w:" dts ":" (str ho-n)) (cat "s:u32:" (str rows)) (cat "s:u32:" (str cols))
                              (cat "s:f32:" eps-s)))))
-         (c-cs (list (erc/fmt-cuda-launch k-cs (v8/pk-cs-1k-grid dt rows cols) (v8/pk-cs-1k-block)
+         (c-cs (list (erc/fmt-cuda-launch k-cs
+                       (if is-sm90a (h90sd/h100-colsum-grid rows cols) (v8/pk-cs-1k-grid dt rows cols))
+                       (if is-sm90a (h90sd/h100-colsum-block) (v8/pk-cs-1k-block))
                        (list (cat "r:" dts ":" (str ha)) (cat "w:f32:" (str hp-cs))
                              (cat "w:f32:" (str ho-c)) (cat "s:u32:" (str rows))
                              (cat "s:u32:" (str cols))
-                             (cat "s:u32:" (str (v8/pk-cs-1k-rows-per-split rows cols)))))))
-         (c-bs (list (erc/fmt-cuda-launch k-bs (v8/pk-ew-grid 'bar dt rows cols) '(256 1 1)
+                             (cat "s:u32:" (str (if is-sm90a (h90sd/h100-colsum-1k-rows-per-split rows)
+                                                  (v8/pk-cs-1k-rows-per-split rows cols))))))))
+         (c-bs (list (erc/fmt-cuda-launch k-bs
+                       (if is-sm90a (h90sd/h100-bar-silu-grid rows cols) (v8/pk-ew-grid 'bar dt rows cols))
+                       (if is-sm90a (h90sd/h100-bar-silu-block) '(256 1 1))
                        (list (cat "r:" dts ":" (str ha)) (cat "r:" dts ":" (str hc)) (cat "r:" dts ":" (str hbi))
                              (cat "w:" dts ":" (str ho-n)) (cat "s:u32:" (str rows)) (cat "s:u32:" (str cols))))))
          (c-am (list (erc/fmt-cuda-launch k-am (v8/pk-ew-grid 'ams dt 1 n) '(256 1 1)
@@ -986,7 +1049,8 @@
 (def- run-families! ((ctx g/FfiGpuCtx) (fams (list str)) (warm i64) (wins i64)
                      (km i64) (ks i64) (pdir str)) -> (list str) (!io !fs !ffi)
   (let* ((arch (detect-arch! ctx))
-         (_pa (print (cat "  [bench_a100_recsys_inproc] detected arch=" (str arch))))
+         (is-sm90a (detect-sm90a-p ctx))
+         (_pa (print (cat "  [bench_a100_recsys_inproc] detected arch=" (str arch) " sm90a=" (if is-sm90a "1" "0"))))
          (_tf (ok "no-tf32" (g/ffi-gpu-cmd ctx "SET_TF32 0")))
          (r1 (if (run-fam-p fams "dlrm")
                (list (bench-dlrm-infer! ctx 'f32 warm wins km pdir)
@@ -997,12 +1061,12 @@
                      (bench-dlrm-train! ctx 'f16 warm wins km pdir))
                nil))
          (r2 (if (run-fam-p fams "dcnv2")
-               (list (bench-dcn-f32! ctx arch nil warm wins km pdir)
-                     (bench-dcn-f32! ctx arch t warm wins km pdir)
-                     (bench-dcn-16! ctx 'bf16 nil warm wins km pdir)
-                     (bench-dcn-16! ctx 'bf16 t warm wins km pdir)
-                     (bench-dcn-16! ctx 'f16 nil warm wins km pdir)
-                     (bench-dcn-16! ctx 'f16 t warm wins km pdir))
+               (list (bench-dcn-f32! ctx arch is-sm90a nil warm wins km pdir)
+                     (bench-dcn-f32! ctx arch is-sm90a t warm wins km pdir)
+                     (bench-dcn-16! ctx is-sm90a 'bf16 nil warm wins km pdir)
+                     (bench-dcn-16! ctx is-sm90a 'bf16 t warm wins km pdir)
+                     (bench-dcn-16! ctx is-sm90a 'f16 nil warm wins km pdir)
+                     (bench-dcn-16! ctx is-sm90a 'f16 t warm wins km pdir))
                nil))
          (r3 (if (run-fam-p fams "mmoe")
                (list (bench-mmoe! ctx 'f32 nil warm wins km pdir)
@@ -1013,8 +1077,8 @@
                      (bench-mmoe! ctx 'f16 t warm wins km pdir))
                nil))
          (r4 (if (run-fam-p fams "hstu")
-               (list (bench-hstu! ctx arch 'f32 warm wins km pdir)
-                     (bench-hstu! ctx arch 'bf16 warm wins km pdir))
+               (list (bench-hstu! ctx arch is-sm90a 'f32 warm wins km pdir)
+                     (bench-hstu! ctx arch is-sm90a 'bf16 warm wins km pdir))
                nil))
          (r5 (if (run-fam-p fams "sparse_moe")
                (list (bench-moe-infer! ctx 'f32 warm wins km pdir)
@@ -1022,8 +1086,8 @@
                      (bench-moe-infer! ctx 'f16 warm wins km pdir))
                nil))
          (r6 (if (run-fam-p fams "seq_ops")
-               (append (bench-seq-ops! ctx 'bf16 warm wins ks pdir)
-                       (bench-seq-ops! ctx 'f16 warm wins ks pdir))
+               (append (bench-seq-ops! ctx is-sm90a 'bf16 warm wins ks pdir)
+                       (bench-seq-ops! ctx is-sm90a 'f16 warm wins ks pdir))
                nil)))
     (append r1 (append r2 (append r3 (append r4 (append r5 r6)))))))
 

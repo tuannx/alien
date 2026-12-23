@@ -924,11 +924,8 @@ def symPopN : Nat → List SymExpr → List SymExpr → Option (List SymExpr × 
 
 /-- Normalize `i32.wrap_i64(x) &&& 7` -> `x &&& 7` (exact 64-bit bitvector identity, 0 sorry!). -/
 theorem tvZext32_and7 (x : Int64) : tvAnd64 (tvZext32 x) 7 = tvAnd64 x 7 := by
-  apply Int64.toBitVec_inj.mp
-  change (x.toBitVec &&& 4294967295#64) &&& 7#64 = x.toBitVec &&& 7#64
-  apply BitVec.eq_of_getLsbD_eq; intro i hi
-  simp only [BitVec.getLsbD_and]
-  by_cases hlt : i < 3
+  apply Int64.toBitVec_inj.mp; change (x.toBitVec &&& 4294967295#64) &&& 7#64 = x.toBitVec &&& 7#64
+  apply BitVec.eq_of_getLsbD_eq; intro i hi; simp only [BitVec.getLsbD_and]; by_cases hlt : i < 3
   · have h32 : (4294967295#64 : BitVec 64).getLsbD i = true := by
       have : i = 0 ∨ i = 1 ∨ i = 2 := by omega
       rcases this with rfl | rfl | rfl <;> decide
@@ -951,19 +948,16 @@ theorem evalSym_wasmNormBin (slots effEnv : Nat → Option Int64) (facts : List 
     (hf : Low3FactsHold slots effEnv facts) (op : PureBinOp) (a b : SymExpr) (va vb : Int64)
     (ha : evalSym slots effEnv a = some va) (hb : evalSym slots effEnv b = some vb) :
     evalSym slots effEnv (wasmNormBin facts op a b) = some (evalPureBin op va vb) := by
-  unfold wasmNormBin
-  split
+  unfold wasmNormBin; split
   · rename_i x
-    simp only [evalSym, Option.some.injEq] at ha hb; subst hb
-    cases hx : evalSym slots effEnv x with
+    simp only [evalSym, Option.some.injEq] at ha hb; subst hb; cases hx : evalSym slots effEnv x with
     | none => simp [hx] at ha
     | some vx =>
         simp only [hx, Option.map_some, Option.some.injEq] at ha; subst ha
         rw [evalSym_normBinFacts slots effEnv facts hf .bitAnd x (.const 7) vx 7 hx rfl]
         congr 1; exact (tvZext32_and7 vx).symm
   · rename_i x
-    simp only [evalSym, Option.some.injEq] at ha hb; subst ha
-    cases hx : evalSym slots effEnv x with
+    simp only [evalSym, Option.some.injEq] at ha hb; subst ha; cases hx : evalSym slots effEnv x with
     | none => simp [hx] at hb
     | some vx =>
         simp only [hx, Option.map_some, Option.some.injEq] at hb; subst hb
@@ -975,15 +969,13 @@ theorem evalSym_wasmNormBin (slots effEnv : Nat → Option Int64) (facts : List 
 
 theorem wasmNormBin_fresh (k : Nat) (facts : List SymExpr) (op : PureBinOp) (a b : SymExpr)
     (ha : FreshEffs k a) (hb : FreshEffs k b) : FreshEffs k (wasmNormBin facts op a b) := by
-  unfold wasmNormBin
-  split
+  unfold wasmNormBin; split
   · exact normBinFacts_fresh k facts .bitAnd _ (.const 7) ha trivial
   · exact normBinFacts_fresh k facts .bitAnd _ (.const 7) hb trivial
   · exact normBinFacts_fresh k facts op a b ha hb
 
 private theorem tvZext32_idem (x : Int64) : tvZext32 (tvZext32 x) = tvZext32 x := by
-  apply Int64.toBitVec_inj.mp
-  change (x.toBitVec &&& 4294967295#64) &&& 4294967295#64 = x.toBitVec &&& 4294967295#64
+  apply Int64.toBitVec_inj.mp; change (x.toBitVec &&& 4294967295#64) &&& 4294967295#64 = x.toBitVec &&& 4294967295#64
   apply BitVec.eq_of_getLsbD_eq; intro i _; simp [BitVec.getLsbD_and]
 
 private theorem tvZext32_cmp01 (op : PureBinOp) (a b : Int64)
@@ -996,8 +988,7 @@ private theorem tvZext32_cmp01 (op : PureBinOp) (a b : Int64)
 
 private theorem tvZext32_and7_full (x : Int64) : tvZext32 (tvAnd64 (tvZext32 x) (tvZext32 7)) = tvAnd64 x 7 := by
   have h7 : tvZext32 7 = 7 := by decide
-  rw [h7, tvZext32_and7]
-  apply Int64.toBitVec_inj.mp
+  rw [h7, tvZext32_and7]; apply Int64.toBitVec_inj.mp
   change (x.toBitVec &&& 7#64) &&& 4294967295#64 = x.toBitVec &&& 7#64
   have hmask : (7#64 : BitVec 64) &&& 4294967295#64 = 7#64 := by decide
   rw [BitVec.and_assoc, hmask]
@@ -1008,10 +999,8 @@ def isCmpBinOp : PureBinOp → Bool
 
 private theorem tvZext32_and_maskR (x k : Int64) (hk : tvZext32 k = k) :
     tvZext32 (tvAnd64 x k) = tvAnd64 x k := by
-  have hk' : k.toBitVec &&& 4294967295#64 = k.toBitVec := congrArg Int64.toBitVec hk
-  apply Int64.toBitVec_inj.mp
-  change (x.toBitVec &&& k.toBitVec) &&& 4294967295#64 = x.toBitVec &&& k.toBitVec
-  rw [BitVec.and_assoc, hk']
+  have hk' : k.toBitVec &&& 4294967295#64 = k.toBitVec := congrArg Int64.toBitVec hk; apply Int64.toBitVec_inj.mp
+  change (x.toBitVec &&& k.toBitVec) &&& 4294967295#64 = x.toBitVec &&& k.toBitVec; rw [BitVec.and_assoc, hk']
 
 private theorem tvZext32_and_maskL (k x : Int64) (hk : tvZext32 k = k) :
     tvZext32 (tvAnd64 k x) = tvAnd64 k x := by
@@ -1040,25 +1029,20 @@ private theorem evalSym_wasmNormCond32 (slots effEnv : Nat → Option Int64) (ec
   | un uop a =>
       cases uop with
       | zext32 =>
-          simp only [wasmNormCond32, evalSym] at hc ⊢
-          cases ha : evalSym slots effEnv a with
+          simp only [wasmNormCond32, evalSym] at hc |-; cases ha : evalSym slots effEnv a with
           | none => simp [ha] at hc
           | some va =>
               simp only [ha, Option.map_some, Option.some.injEq] at hc; subst hc
               simp only [evalPureUn, tvZext32_idem, Option.map_some]
       | valBits | fixWord | neg | bitNot | zext8 | zext16 | sext32 | clz | ctz | popcnt =>
-          simp only [wasmNormCond32]
-          exact evalSym_normUn slots effEnv .zext32 _ vc hc
+          simp only [wasmNormCond32]; exact evalSym_normUn slots effEnv .zext32 _ vc hc
   | bin op a b =>
       cases op with
       | bitAnd =>
-          simp only [wasmNormCond32]
-          cases hm : isU32Mask a b with
+          simp only [wasmNormCond32]; cases hm : isU32Mask a b with
           | false => simp only [Bool.false_eq_true, ite_false]; exact evalSym_normUn slots effEnv .zext32 _ vc hc
           | true =>
-              simp only [ite_true]
-              simp only [evalSym] at hc
-              cases ha : evalSym slots effEnv a with
+              simp only [ite_true]; simp only [evalSym] at hc; cases ha : evalSym slots effEnv a with
               | none => simp [ha] at hc
               | some va =>
                   cases hb : evalSym slots effEnv b with
@@ -1069,8 +1053,7 @@ private theorem evalSym_wasmNormCond32 (slots effEnv : Nat → Option Int64) (ec
                         cases b with
                         | const kb =>
                             simp only [isU32Mask, beq_iff_eq] at hm
-                            simp only [evalSym, Option.some.injEq] at hb; subst hb
-                            exact tvZext32_and_maskR va kb hm
+                            simp only [evalSym, Option.some.injEq] at hb; subst hb; exact tvZext32_and_maskR va kb hm
                         | slot _ | bin _ _ _ | un _ _ | select _ _ _ | eff _ =>
                             cases a with
                             | const ka =>
@@ -1083,8 +1066,7 @@ private theorem evalSym_wasmNormCond32 (slots effEnv : Nat → Option Int64) (ec
           simp only [wasmNormCond32, isCmpBinOp, Bool.false_eq_true, ite_false]
           exact evalSym_normUn slots effEnv .zext32 _ vc hc
       | eq | ne | ltS | leS | gtS | geS | ltU | leU | gtU | geU =>
-          simp only [wasmNormCond32, isCmpBinOp, ite_true]
-          simp only [evalSym] at hc
+          simp only [wasmNormCond32, isCmpBinOp, ite_true]; simp only [evalSym] at hc
           cases ha : evalSym slots effEnv a with
           | none => simp [ha] at hc
           | some va =>
@@ -1093,28 +1075,23 @@ private theorem evalSym_wasmNormCond32 (slots effEnv : Nat → Option Int64) (ec
               | some vb =>
                   simp only [ha, hb, Option.some.injEq] at hc; subst hc
                   rw [tvZext32_cmp01 _ va vb (by simp)]; simp [evalSym, ha, hb]
-  | slot _ | select _ _ _ | eff _ =>
-      simp only [wasmNormCond32]
-      exact evalSym_normUn slots effEnv .zext32 _ vc hc
+  | slot _ | select _ _ _ | eff _ => simp only [wasmNormCond32]; exact evalSym_normUn slots effEnv .zext32 _ vc hc
 
 private theorem wasmNormCond32_fresh (k : Nat) (ec : SymExpr) (hf : FreshEffs k ec) :
     FreshEffs k (wasmNormCond32 ec) := by
   cases ec with
   | const _ => trivial
   | un uop _ =>
-      cases uop <;> simp only [wasmNormCond32]
-      all_goals try exact hf
+      cases uop <;> simp only [wasmNormCond32]; all_goals try exact hf
       all_goals exact normUn_fresh k .zext32 _ hf
   | bin op a b =>
       cases op with
       | bitAnd =>
-          simp only [wasmNormCond32]
-          cases isU32Mask a b <;> simp only [ite_true, Bool.false_eq_true, ite_false]
+          simp only [wasmNormCond32]; cases isU32Mask a b <;> simp only [ite_true, Bool.false_eq_true, ite_false]
           · exact normUn_fresh k .zext32 _ hf
           · exact hf
       | add | sub | mul | mulh | bitOr | bitXor | shl | shrU | shrS | sfSet | sfClr =>
-          simp only [wasmNormCond32, isCmpBinOp, Bool.false_eq_true, ite_false]
-          exact normUn_fresh k .zext32 _ hf
+          simp only [wasmNormCond32, isCmpBinOp, Bool.false_eq_true, ite_false]; exact normUn_fresh k .zext32 _ hf
       | eq | ne | ltS | leS | gtS | geS | ltU | leU | gtU | geU =>
           simp only [wasmNormCond32, isCmpBinOp, ite_true]; exact hf
   | slot _ | select _ _ _ | eff _ => exact normUn_fresh k .zext32 _ hf
@@ -1155,20 +1132,16 @@ private theorem evalSym_wasmNormI32Bin (slots effEnv : Nat → Option Int64) (fa
     (hf : Low3FactsHold slots effEnv facts) (bop : PureBinOp) (ea eb : SymExpr) (va vb : Int64)
     (ha : evalSym slots effEnv ea = some va) (hb : evalSym slots effEnv eb = some vb) :
     evalSym slots effEnv (wasmNormI32Bin facts bop ea eb) = some (evalWasmI32Bin bop va vb) := by
-  unfold wasmNormI32Bin
-  split
+  unfold wasmNormI32Bin; split
   · rename_i x
-    simp only [evalSym, Option.some.injEq] at ha hb; subst hb
-    cases hx : evalSym slots effEnv x with
+    simp only [evalSym, Option.some.injEq] at ha hb; subst hb; cases hx : evalSym slots effEnv x with
     | none => simp [hx] at ha
     | some vx =>
         simp only [hx, Option.map_some, Option.some.injEq] at ha; subst ha
         rw [evalSym_normBinFacts slots effEnv facts hf .bitAnd x (.const 7) vx 7 hx rfl]
-        congr 1; simp only [evalWasmI32Bin, evalPureBin, evalPureUn, tvZext32_idem]
-        exact (tvZext32_and7_full vx).symm
+        congr 1; simp only [evalWasmI32Bin, evalPureBin, evalPureUn, tvZext32_idem]; exact (tvZext32_and7_full vx).symm
   · rename_i x
-    simp only [evalSym, Option.some.injEq] at ha hb; subst ha
-    cases hx : evalSym slots effEnv x with
+    simp only [evalSym, Option.some.injEq] at ha hb; subst ha; cases hx : evalSym slots effEnv x with
     | none => simp [hx] at hb
     | some vx =>
         simp only [hx, Option.map_some, Option.some.injEq] at hb; subst hb
@@ -1184,8 +1157,7 @@ private theorem evalSym_wasmNormI32Bin (slots effEnv : Nat → Option Int64) (fa
 
 private theorem wasmNormI32Bin_fresh (k : Nat) (facts : List SymExpr) (bop : PureBinOp) (ea eb : SymExpr)
     (ha : FreshEffs k ea) (hb : FreshEffs k eb) : FreshEffs k (wasmNormI32Bin facts bop ea eb) := by
-  unfold wasmNormI32Bin
-  split
+  unfold wasmNormI32Bin; split
   · exact normBinFacts_fresh k facts .bitAnd _ (.const 7) ha trivial
   · exact normBinFacts_fresh k facts .bitAnd _ (.const 7) hb trivial
   · exact normUn_fresh k .zext32 _ (normBinFacts_fresh k facts bop _ _ (normUn_fresh k .zext32 ea ha) (normUn_fresh k .zext32 eb hb))
@@ -1475,16 +1447,13 @@ private theorem evalSymTree_normIteIdem
     (ec : SymExpr) (tBr fBr : SymTree) (st : AirState) (fuel : Nat) :
     evalSymTree onCall onCut slots effIdx effEnv (normIteIdem ec tBr fBr) st fuel =
     evalSymTree onCall onCut slots effIdx effEnv (normIte ec tBr fBr) st fuel := by
-  unfold normIteIdem
-  generalize normIte ec tBr fBr = r
-  cases r with
+  unfold normIteIdem; generalize normIte ec tBr fBr = r; cases r with
   | branch c tb fb =>
       cases tb with
       | branch c1 t1 f1 =>
           dsimp only; split
           · rename_i heq; have hcc := symExprEq_eq c c1 heq; subst hcc
-            simp only [evalSymTree]
-            cases hcv : evalSym slots effEnv c with
+            simp only [evalSymTree]; cases hcv : evalSym slots effEnv c with
             | none => rfl
             | some cv => dsimp only; cases (cv != 0) <;> simp
           · rfl
@@ -1493,8 +1462,7 @@ private theorem evalSymTree_normIteIdem
           | branch c2 t2 f2 =>
               dsimp only; split
               · rename_i heq; have hcc := symExprEq_eq c c2 heq; subst hcc
-                simp only [evalSymTree]
-                cases hcv : evalSym slots effEnv c with
+                simp only [evalSymTree]; cases hcv : evalSym slots effEnv c with
                 | none => rfl
                 | some cv => dsimp only; cases (cv != 0) <;> simp
               · rfl
@@ -3694,207 +3662,27 @@ theorem evalWasm_mono_aux (bt : ByteTree) (idx : WasmModuleIndex) (stubs : List 
         fuel ≤ fuel' →
         evalWasmFuncSt bt idx stubs gShSp fidx args ast fuel = .done o →
         evalWasmFuncSt bt idx stubs gShSp fidx args ast fuel' = .done o) := by
-  intro fuel
-  induction fuel with
-  | zero =>
-      have hI : ∀ insts ctls st o fuel', 0 ≤ fuel' →
-          evalWasmInsts bt idx stubs gShSp insts ctls st 0 = .done o →
+  intro fuel; induction fuel using Nat.strongRecOn with
+  | ind F ihF0 =>
+      have hI : forall insts ctls st o fuel', F <= fuel' ->
+          evalWasmInsts bt idx stubs gShSp insts ctls st F = .done o ->
           evalWasmInsts bt idx stubs gShSp insts ctls st fuel' = .done o := by
         intro insts; induction insts with
         | nil =>
-            intro ctls st o fuel' _ h
-            cases ctls with | nil => simpa [evalWasmInsts] using h | cons _ _ => simp [evalWasmInsts] at h
-        | cons ins rest ih =>
-            intro ctls st o fuel' hle h
-            cases ins with
-            | endOp => cases ctls with | nil => simpa [evalWasmInsts] using h | cons _ _ => simp [evalWasmInsts] at h
-            | nop => simp only [evalWasmInsts] at h ⊢; exact ih ctls st o fuel' hle h
-            | wasmTrap => simpa [evalWasmInsts] using h
-            | i64Const _ | i32Const _ => simp only [evalWasmInsts] at h ⊢; exact ih ctls _ o fuel' hle h
-            | localGet l =>
-                simp only [evalWasmInsts] at h ⊢; cases hl : st.locals l <;> simp only [hl] at h ⊢
-                · exact h
-                · exact ih ctls _ o fuel' hle h
-            | localSet l | localTee l | drop =>
-                simp only [evalWasmInsts] at h ⊢; cases hs : st.stack <;> simp only [hs] at h ⊢
-                · exact h
-                · exact ih ctls _ o fuel' hle h
-            | select =>
-                simp only [evalWasmInsts] at h ⊢
-                cases hs : st.stack with
-                | nil => simp only [hs] at h ⊢; exact h
-                | cons c s1 => cases s1 with
-                  | nil => simp only [hs] at h ⊢; exact h
-                  | cons vf s2 => cases s2 with
-                    | nil => simp only [hs] at h ⊢; exact h
-                    | cons vt s3 => simp only [hs] at h ⊢; exact ih ctls _ o fuel' hle h
-            | returnOp => simpa [evalWasmInsts] using h
-            | memLoad op al off =>
-                simp only [evalWasmInsts] at h ⊢
-                cases hw : wasmMemLoadWidth? op <;> cases hs : st.stack <;> simp only [hw, hs] at h ⊢
-                all_goals first | exact h | exact ih ctls _ o fuel' hle h
-            | memStore op al off =>
-                simp only [evalWasmInsts] at h ⊢
-                cases hw : wasmMemStoreWidth? op <;> cases hs : st.stack <;> simp only [hw, hs] at h ⊢
-                all_goals try exact h
-                rename_i s1; cases s1 <;> simp at h ⊢
-                · exact h
-                · exact ih ctls _ o fuel' hle h
-            | arithOp op =>
-                simp only [evalWasmInsts] at h ⊢
-                split at h <;> split <;> try contradiction
-                · cases hs : st.stack <;> simp only [hs] at h ⊢
-                  · exact h
-                  · rename_i s1; cases s1 <;> simp only at h ⊢
-                    · exact h
-                    · cases hd : tvWasmDivS64 _ _ <;> simp only [hd] at h ⊢
-                      · exact h
-                      · exact ih ctls _ o fuel' hle h
-                · split at h <;> split <;> try contradiction
-                  · cases hs : st.stack <;> simp only [hs] at h ⊢
-                    · exact h
-                    · rename_i s1; cases s1 <;> simp only at h ⊢
-                      · exact h
-                      · cases hd : tvWasmRemS64 _ _ <;> simp only [hd] at h ⊢
-                        · exact h
-                        · exact ih ctls _ o fuel' hle h
-                  · split at h <;> split <;> try contradiction
-                    · cases hs : st.stack <;> simp only [hs] at h ⊢
-                      · exact h
-                      · exact ih ctls _ o fuel' hle h
-                    · split at h <;> split <;> try contradiction
-                      · cases hs : st.stack <;> simp only [hs] at h ⊢
-                        · exact h
-                        · exact ih ctls _ o fuel' hle h
-                      · split at h <;> split <;> try contradiction
-                        · cases hs : st.stack <;> simp only [hs] at h ⊢
-                          · exact h
-                          · exact ih ctls _ o fuel' hle h
-                        · split at h <;> split <;> try contradiction
-                          · cases hs : st.stack <;> simp only [hs] at h ⊢
-                            · exact h
-                            · exact ih ctls _ o fuel' hle h
-                          · cases h1 : wasmI32Cmp? op with
-                            | some p =>
-                                cases hs : st.stack <;> simp only [h1, hs] at h ⊢
-                                · exact h
-                                · rename_i s1; cases s1 <;> simp only at h ⊢
-                                  · exact h
-                                  · exact ih ctls _ o fuel' hle h
-                            | none =>
-                                cases h2 : wasmI32Bin? op with
-                                | some bop =>
-                                    cases hs : st.stack <;> simp only [h1, h2, hs] at h ⊢
-                                    · exact h
-                                    · rename_i s1; cases s1 <;> simp only at h ⊢
-                                      · exact h
-                                      · exact ih ctls _ o fuel' hle h
-                                | none =>
-                                    cases hw : wasmOpToPureBin? op <;> cases hs : st.stack <;> simp only [h1, h2, hw, hs] at h ⊢
-                                    all_goals try exact h
-                                    rename_i s1; cases s1 <;> simp only at h ⊢
-                                    · exact h
-                                    · exact ih ctls _ o fuel' hle h
-            | block _ | loop _ | ifOp _ | br _ | brIf _ => simp [evalWasmInsts] at h
-            | returnCall _ =>
-                unfold evalWasmInsts at h ⊢; dsimp only at h ⊢
-                cases hsd : (st.shSpDelta != 0)
-                · simp [hsd] at h
-                · simp only [hsd, ite_true] at h ⊢; exact h
-            | call fidx =>
-                unfold evalWasmInsts at h ⊢; dsimp only at h ⊢
-                cases hst : wasmLookupStub stubs fidx with
-                | none =>
-                    simp only [hst] at h ⊢
-                    by_cases hgt : st.shSpDelta > 0
-                    · simp only [hgt, ite_true] at h ⊢; exact h
-                    · simp only [hgt, ite_false] at h; contradiction
-                | some sr =>
-                    simp only [hst] at h ⊢
-                    cases sr with
-                    | ld64 off =>
-                        cases hs : st.stack with
-                        | nil => simp only [hs] at h ⊢; exact h
-                        | cons vb s1 => simp only [hs] at h ⊢; exact ih ctls _ o fuel' hle h
-                    | ld8uX sc off =>
-                        cases hs : st.stack with
-                        | nil => simp only [hs] at h ⊢; exact h
-                        | cons vi s1 => cases s1 with
-                          | nil => simp only [hs] at h ⊢; exact h
-                          | cons vb s2 => simp only [hs] at h ⊢; exact ih ctls _ o fuel' hle h
-                    | st64 off =>
-                        cases hs : st.stack with
-                        | nil => simp only [hs] at h ⊢; exact h
-                        | cons vv s1 => cases s1 with
-                          | nil => simp only [hs] at h ⊢; exact h
-                          | cons vb s2 => simp only [hs] at h ⊢; exact ih ctls _ o fuel' hle h
-                    | chkTag tag =>
-                        cases hs : st.stack with
-                        | nil => simp only [hs] at h ⊢; exact h
-                        | cons vv s1 =>
-                            simp only [hs] at h ⊢
-                            split at h <;> split <;> try contradiction
-                            · exact h
-                            · exact ih ctls _ o fuel' hle h
-                    | framePrologue bytes =>
-                        by_cases hpos : bytes.toInt > 0 && st.shSpDelta ≤ 0
-                        · simp only [hpos, ite_true] at h ⊢; exact ih ctls _ o fuel' hle h
-                        · simp only [hpos] at h ⊢; exact h
-                    | frameEpilogue bytes =>
-                        by_cases hpos : bytes.toInt > 0 && st.shSpDelta + bytes.toInt ≤ 0
-                        · simp only [hpos, ite_true] at h ⊢; exact ih ctls _ o fuel' hle h
-                        · simp only [hpos] at h ⊢; exact h
-                    | trapCall k => exact h
-                    | callRt sym =>
-                        by_cases hgt : st.shSpDelta > 0
-                        · simp only [hgt, ite_true] at h ⊢; exact h
-                        · simp only [hgt, ite_false] at h ⊢
-                          cases hft : (idx.funcTypes[fidx]? >>= fun ti => idx.types[ti]?) with
-                          | none => simp only [hft] at h ⊢; exact h
-                          | some ft =>
-                              cases hp : popNArgs ft.params.length st.stack [] with
-                              | none => simp only [hft, hp] at h ⊢; exact h
-                              | some p => simp only [hft, hp] at h ⊢; exact ih ctls _ o fuel' hle h
-            | globalGet g =>
-                unfold evalWasmInsts at h ⊢; dsimp only at h ⊢
-                cases hs : stripShadowEpilogue? gShSp g rest with
-                | none => simp only [hs] at h ⊢; exact h
-                | some dp =>
-                    simp only [hs] at h ⊢
-                    by_cases hgt : st.shSpDelta + dp.1 > 0
-                    · simp only [hgt, ite_true] at h ⊢; exact h
-                    · simp only [hgt, ite_false] at h; contradiction
-            | _ => simpa [evalWasmInsts] using h
-      refine ⟨hI, ?_⟩
-      intro fidx args ast o fuel' hle h
-      simp only [evalWasmFuncSt] at h ⊢
-      cases h1 : (idx.funcTypes[fidx]? >>= fun ti => idx.types[ti]?) <;>
-      cases h2 : (idx.codes[fidx]? >>= decodeWasmFuncBody bt) <;> simp only [h1, h2] at h ⊢
-      all_goals try exact h
-      split at h <;> split <;> try contradiction
-      · exact h
-      · exact hI _ [] _ o fuel' hle h
-  | succ f ihf =>
-      obtain ⟨ihI, ihF⟩ := ihf
-      have hI : ∀ insts ctls st o fuel', f + 1 ≤ fuel' →
-          evalWasmInsts bt idx stubs gShSp insts ctls st (f + 1) = .done o →
-          evalWasmInsts bt idx stubs gShSp insts ctls st fuel' = .done o := by
-        intro insts; induction insts with
-        | nil =>
-            intro ctls st o fuel' hle h
-            cases ctls with
+            intro ctls st o fuel' hle h; cases ctls with
             | nil => simpa [evalWasmInsts] using h
             | cons c cRest =>
-                cases fuel' with | zero => omega | succ f' =>
+                cases F with | zero => (first | simp at h | simp [evalWasmInsts] at h) | succ f =>
+                have .intro ihI ihF := ihF0 f (Nat.lt_succ_self f); cases fuel' with | zero => omega | succ f' =>
                 simp only [evalWasmInsts] at h ⊢; exact ihI c.afterInsts cRest st o f' (Nat.le_of_succ_le_succ hle) h
         | cons ins rest ih =>
-            intro ctls st o fuel' hle h
-            cases ins with
+            intro ctls st o fuel' hle h; cases ins with
             | endOp =>
                 cases ctls with
                 | nil => simpa [evalWasmInsts] using h
                 | cons c cRest =>
-                    cases fuel' with | zero => omega | succ f' =>
+                    cases F with | zero => (first | simp at h | simp [evalWasmInsts] at h) | succ f =>
+                    have .intro ihI ihF := ihF0 f (Nat.lt_succ_self f); cases fuel' with | zero => omega | succ f' =>
                     simp only [evalWasmInsts] at h ⊢; exact ihI c.afterInsts cRest st o f' (Nat.le_of_succ_le_succ hle) h
             | nop => simp only [evalWasmInsts] at h ⊢; exact ih ctls st o fuel' hle h
             | wasmTrap => simpa [evalWasmInsts] using h
@@ -3908,8 +3696,7 @@ theorem evalWasm_mono_aux (bt : ByteTree) (idx : WasmModuleIndex) (stubs : List 
                 · exact h
                 · exact ih ctls _ o fuel' hle h
             | select =>
-                simp only [evalWasmInsts] at h ⊢
-                cases hs : st.stack with
+                simp only [evalWasmInsts] at h |-; cases hs : st.stack with
                 | nil => simp only [hs] at h ⊢; exact h
                 | cons c s1 => cases s1 with
                   | nil => simp only [hs] at h ⊢; exact h
@@ -3929,8 +3716,7 @@ theorem evalWasm_mono_aux (bt : ByteTree) (idx : WasmModuleIndex) (stubs : List 
                 · exact h
                 · exact ih ctls _ o fuel' hle h
             | arithOp op =>
-                simp only [evalWasmInsts] at h ⊢
-                split at h <;> split <;> try contradiction
+                simp only [evalWasmInsts] at h |-; split at h <;> split <;> try contradiction
                 · cases hs : st.stack <;> simp only [hs] at h ⊢
                   · exact h
                   · rename_i s1; cases s1 <;> simp only at h ⊢
@@ -3984,40 +3770,42 @@ theorem evalWasm_mono_aux (bt : ByteTree) (idx : WasmModuleIndex) (stubs : List 
                                     · exact h
                                     · exact ih ctls _ o fuel' hle h
             | block btv =>
-                cases fuel' with | zero => omega | succ f' =>
+                cases F with | zero => (first | simp at h | simp [evalWasmInsts] at h) | succ f =>
+                have .intro ihI ihF := ihF0 f (Nat.lt_succ_self f); cases fuel' with | zero => omega | succ f' =>
                 simp only [evalWasmInsts] at h ⊢
                 cases ha : wasmBlockArity btv false <;> cases hs : splitBlockEnd 0 [] rest <;> simp only [ha, hs] at h ⊢
                 all_goals try exact h
                 exact ihI _ _ st o f' (Nat.le_of_succ_le_succ hle) h
             | loop btv =>
-                cases fuel' with | zero => omega | succ f' =>
+                cases F with | zero => (first | simp at h | simp [evalWasmInsts] at h) | succ f =>
+                have .intro ihI ihF := ihF0 f (Nat.lt_succ_self f); cases fuel' with | zero => omega | succ f' =>
                 simp only [evalWasmInsts] at h ⊢
                 cases ha : wasmBlockArity btv true <;> cases hs : splitBlockEnd 0 [] rest <;> simp only [ha, hs] at h ⊢
                 all_goals try exact h
                 exact ihI _ _ st o f' (Nat.le_of_succ_le_succ hle) h
             | ifOp btv =>
-                cases fuel' with | zero => omega | succ f' =>
+                cases F with | zero => (first | simp at h | simp [evalWasmInsts] at h) | succ f =>
+                have .intro ihI ihF := ihF0 f (Nat.lt_succ_self f); cases fuel' with | zero => omega | succ f' =>
                 simp only [evalWasmInsts] at h ⊢
                 cases hs : st.stack <;> cases ha : wasmBlockArity btv false <;> cases hsp : splitIfElseEnd 0 [] rest <;> simp only [hs, ha, hsp] at h ⊢
                 all_goals try exact h
                 exact ihI _ _ _ o f' (Nat.le_of_succ_le_succ hle) h
             | br d =>
-                cases fuel' with | zero => omega | succ f' =>
-                simp only [evalWasmInsts] at h ⊢
-                cases hc : ctls[d]? <;> simp only [hc] at h ⊢
+                cases F with | zero => (first | simp at h | simp [evalWasmInsts] at h) | succ f =>
+                have .intro ihI ihF := ihF0 f (Nat.lt_succ_self f); cases fuel' with | zero => omega | succ f' =>
+                simp only [evalWasmInsts] at h |-; cases hc : ctls[d]? <;> simp only [hc] at h |-
                 · exact h
                 · rename_i cf
                   cases hu : unwindWasmStack st.stack cf.arity cf.baseDepth <;> simp only [hu] at h ⊢
                   · exact h
                   · exact ihI _ _ _ o f' (Nat.le_of_succ_le_succ hle) h
             | brIf d =>
-                cases fuel' with | zero => omega | succ f' =>
-                simp only [evalWasmInsts] at h ⊢
-                cases hs : st.stack with
+                cases F with | zero => (first | simp at h | simp [evalWasmInsts] at h) | succ f =>
+                have .intro ihI ihF := ihF0 f (Nat.lt_succ_self f); cases fuel' with | zero => omega | succ f' =>
+                simp only [evalWasmInsts] at h |-; cases hs : st.stack with
                 | nil => simp only [hs] at h ⊢; exact h
                 | cons c stk' =>
-                    simp only [hs] at h ⊢
-                    split at h <;> split <;> try contradiction
+                    simp only [hs] at h |-; split at h <;> split <;> try contradiction
                     · cases hc : ctls[d]? with
                       | none => simp only [hc] at h ⊢; exact h
                       | some cf =>
@@ -4027,11 +3815,9 @@ theorem evalWasm_mono_aux (bt : ByteTree) (idx : WasmModuleIndex) (stubs : List 
                           · exact ihI _ _ _ o f' (Nat.le_of_succ_le_succ hle) h
                     · exact ihI rest ctls _ o f' (Nat.le_of_succ_le_succ hle) h
             | call fidx =>
-                unfold evalWasmInsts at h ⊢; dsimp only at h ⊢
-                cases hst : wasmLookupStub stubs fidx with
+                unfold evalWasmInsts at h |-; dsimp only at h |-; cases hst : wasmLookupStub stubs fidx with
                 | some sr =>
-                    simp only [hst] at h ⊢
-                    cases sr with
+                    simp only [hst] at h |-; cases sr with
                     | ld64 off =>
                         cases hs : st.stack with
                         | nil => simp only [hs] at h ⊢; exact h
@@ -4052,8 +3838,7 @@ theorem evalWasm_mono_aux (bt : ByteTree) (idx : WasmModuleIndex) (stubs : List 
                         cases hs : st.stack with
                         | nil => simp only [hs] at h ⊢; exact h
                         | cons vv s1 =>
-                            simp only [hs] at h ⊢
-                            split at h <;> split <;> try contradiction
+                            simp only [hs] at h |-; split at h <;> split <;> try contradiction
                             · exact h
                             · exact ih ctls _ o fuel' hle h
                     | framePrologue bytes =>
@@ -4076,11 +3861,11 @@ theorem evalWasm_mono_aux (bt : ByteTree) (idx : WasmModuleIndex) (stubs : List 
                               | none => simp only [hft, hp] at h ⊢; exact h
                               | some p => simp only [hft, hp] at h ⊢; exact ih ctls _ o fuel' hle h
                 | none =>
-                    simp only [hst] at h ⊢
-                    by_cases hgt : st.shSpDelta > 0
+                    simp only [hst] at h |-; by_cases hgt : st.shSpDelta > 0
                     · simp only [hgt, ite_true] at h ⊢; exact h
                     · simp only [hgt, ite_false] at h ⊢
-                      cases fuel' with | zero => omega | succ f' =>
+                      cases F with | zero => (first | simp at h | simp [evalWasmInsts] at h) | succ f =>
+                      have .intro ihI ihF := ihF0 f (Nat.lt_succ_self f); cases fuel' with | zero => omega | succ f' =>
                       have hle' := Nat.le_of_succ_le_succ hle
                       cases hft : (idx.funcTypes[fidx]? >>= fun ti => idx.types[ti]?) with
                       | none => simp only [hft] at h ⊢; exact h
@@ -4092,17 +3877,15 @@ theorem evalWasm_mono_aux (bt : ByteTree) (idx : WasmModuleIndex) (stubs : List 
                               cases hc : evalWasmFuncSt bt idx stubs gShSp fidx p.1 st.ast f with
                               | timeout => simp only [hc] at h; contradiction
                               | done co =>
-                                  simp only [hc] at h
-                                  rw [ihF fidx p.1 st.ast co f' hle' hc]
-                                  cases co with
+                                  simp only [hc] at h; rw [ihF fidx p.1 st.ast co f' hle' hc]; cases co with
                                   | ub | trap _ _ => exact h
                                   | ret rvs tr' => cases rvs with | nil => exact h | cons rv rt => cases rt with
                                     | nil => exact ihI rest ctls _ o f' hle' h | cons _ _ => exact h
             | returnCall fidx =>
-                unfold evalWasmInsts at h ⊢; dsimp only at h ⊢
-                cases hsd : (st.shSpDelta != 0)
+                unfold evalWasmInsts at h |-; dsimp only at h |-; cases hsd : (st.shSpDelta != 0)
                 · simp only [hsd, Bool.false_eq_true, ite_false] at h ⊢
-                  cases fuel' with | zero => omega | succ f' =>
+                  cases F with | zero => (first | simp at h | simp [evalWasmInsts] at h) | succ f =>
+                  have .intro ihI ihF := ihF0 f (Nat.lt_succ_self f); cases fuel' with | zero => omega | succ f' =>
                   cases hft : (idx.funcTypes[fidx]? >>= fun ti => idx.types[ti]?) <;> simp only [hft] at h ⊢
                   · exact h
                   · cases hp : popNArgs _ st.stack [] <;> simp only [hp] at h ⊢
@@ -4110,23 +3893,19 @@ theorem evalWasm_mono_aux (bt : ByteTree) (idx : WasmModuleIndex) (stubs : List 
                     · exact ihF fidx _ st.ast o f' (Nat.le_of_succ_le_succ hle) h
                 · simp only [hsd, ite_true] at h ⊢; exact h
             | globalGet g =>
-                unfold evalWasmInsts at h ⊢; dsimp only at h ⊢
-                cases hs : stripShadowEpilogue? gShSp g rest with
+                unfold evalWasmInsts at h |-; dsimp only at h |-; cases hs : stripShadowEpilogue? gShSp g rest with
                 | none => simp only [hs] at h ⊢; exact h
                 | some dp =>
-                    simp only [hs] at h ⊢
-                    by_cases hgt : st.shSpDelta + dp.1 > 0
+                    simp only [hs] at h |-; by_cases hgt : st.shSpDelta + dp.1 > 0
                     · simp only [hgt, ite_true] at h ⊢; exact h
                     · simp only [hgt, ite_false] at h ⊢
-                      cases fuel' with | zero => omega | succ f' =>
+                      cases F with | zero => (first | simp at h | simp [evalWasmInsts] at h) | succ f =>
+                      have .intro ihI ihF := ihF0 f (Nat.lt_succ_self f); cases fuel' with | zero => omega | succ f' =>
                       exact ihI dp.2 ctls { st with shSpDelta := st.shSpDelta + dp.1 } o f' (Nat.le_of_succ_le_succ hle) h
             | _ => simpa [evalWasmInsts] using h
-      refine ⟨hI, ?_⟩
-      intro fidx args ast o fuel' hle h
-      simp only [evalWasmFuncSt] at h ⊢
+      refine .intro hI ?_; intro fidx args ast o fuel' hle h; simp only [evalWasmFuncSt] at h |-
       cases h1 : (idx.funcTypes[fidx]? >>= fun ti => idx.types[ti]?) <;>
-      cases h2 : (idx.codes[fidx]? >>= decodeWasmFuncBody bt) <;> simp only [h1, h2] at h ⊢
-      all_goals try exact h
+      cases h2 : (idx.codes[fidx]? >>= decodeWasmFuncBody bt) <;> simp only [h1, h2] at h |-; all_goals try exact h
       split at h <;> split <;> try contradiction
       · exact h
       · exact hI _ [] _ o fuel' hle h
@@ -4168,24 +3947,18 @@ private theorem stkAgrees_unwind (slots effEnv : Nat → Option Int64) (s : List
     (ar bd : Nat) (h : StkAgrees slots effEnv s v) (sU : List SymExpr)
     (hu : unwindWasmStack s ar bd = some sU) :
     ∃ vU, unwindWasmStack v ar bd = some vU ∧ StkAgrees slots effEnv sU vU := by
-  have hlen := stkAgrees_len slots effEnv s v h
-  simp only [unwindWasmStack] at hu ⊢
-  rw [← hlen]
-  split at hu
+  have hlen := stkAgrees_len slots effEnv s v h; simp only [unwindWasmStack] at hu |-; rw [<- hlen]; split at hu
   · simp only [Option.some.injEq] at hu; subst hu
-    rename_i hge
-    refine ⟨v.take ar ++ v.drop (s.length - bd), by simp [hge], ?_⟩
+    rename_i hge; refine .intro (v.take ar ++ v.drop (s.length - bd)) (.intro (by simp [hge]) ?_)
     exact stkAgrees_append slots effEnv _ _ _ _
       (stkAgrees_take slots effEnv ar s v h) (stkAgrees_drop slots effEnv (s.length - bd) s v h)
   · cases hu
 
 private theorem stkFresh_unwind (k : Nat) (s sU : List SymExpr) (ar bd : Nat)
     (h : StkFresh k s) (hu : unwindWasmStack s ar bd = some sU) : StkFresh k sU := by
-  simp only [unwindWasmStack] at hu
-  split at hu
+  simp only [unwindWasmStack] at hu; split at hu
   · simp only [Option.some.injEq] at hu; subst hu
-    intro e he; rw [List.mem_append] at he
-    cases he with
+    intro e he; rw [List.mem_append] at he; cases he with
     | inl hm => exact h e (List.mem_of_mem_take hm)
     | inr hm => exact h e (List.mem_of_mem_drop hm)
   · cases hu
@@ -4208,9 +3981,7 @@ private theorem ctlMatch_get (sctls : List SymWasmCtl) (rctls : List WasmCtlFram
       cases rctls with
       | nil => cases hm
       | cons rc0 rrs =>
-          obtain ⟨h1, h2, h3, h4, h5, hmr⟩ := hm
-          intro d sc hd
-          cases d with
+          have .intro h1 (.intro h2 (.intro h3 (.intro h4 (.intro h5 hmr)))) := hm; intro d sc hd; cases d with
           | zero =>
               simp only [List.getElem?_cons_zero, Option.some.injEq] at hd; subst hd
               exact ⟨rc0, rfl, h1, h2, h3, h4, h5, ⟨h1, h2, h3, h4, h5, hmr⟩, hmr⟩
@@ -4222,8 +3993,7 @@ private theorem ctlMatch_get (sctls : List SymWasmCtl) (rctls : List WasmCtlFram
 private theorem locAgrees_insert (slots effEnv : Nat → Option Int64) (lm : NatMap SymExpr) (ls : Nat → Option Int64)
     (hag : LocAgrees slots effEnv lm ls) (l : Nat) (e : SymExpr) (v : Int64) (he : evalSym slots effEnv e = some v) :
     LocAgrees slots effEnv (lm.insert l e) (localSet ls l v) := by
-  intro u e' hf; rw [NatMap.find?_insert] at hf
-  by_cases hu : u == l
+  intro u e' hf; rw [NatMap.find?_insert] at hf; by_cases hu : u == l
   · simp [hu] at hf; subst hf; exact ⟨v, he, by simp [localSet, hu]⟩
   · simp [hu] at hf; obtain ⟨w, hw1, hw2⟩ := hag u e' hf; exact ⟨w, hw1, by simp [localSet, hu, hw2]⟩
 
@@ -4257,20 +4027,17 @@ private theorem symPopN_sound (slots effEnv : Nat → Option Int64) :
         eargs.mapM (evalSym slots effEnv) = some argVals ∧ StkAgrees slots effEnv stk' vs' := by
   intro n; induction n with
   | zero =>
-      intro stk vs acc accV eargs stk' hag hacc hp
-      simp [symPopN] at hp; obtain ⟨rfl, rfl⟩ := hp
+      intro stk vs acc accV eargs stk' hag hacc hp; simp [symPopN] at hp; have .intro rfl rfl := hp
       exact ⟨accV, vs, rfl, hacc, hag⟩
   | succ n ih =>
-      intro stk vs acc accV eargs stk' hag hacc hp
-      cases stk with
+      intro stk vs acc accV eargs stk' hag hacc hp; cases stk with
       | nil => simp [symPopN] at hp
       | cons e er =>
           cases vs with
           | nil => exact False.elim hag
           | cons v vr =>
               simp only [symPopN] at hp
-              exact ih er vr (e :: acc) (v :: accV) eargs stk' hag.2
-                (by simp [List.mapM_cons, hag.1, hacc]) hp
+              exact ih er vr (e :: acc) (v :: accV) eargs stk' hag.2 (by simp [List.mapM_cons, hag.1, hacc]) hp
 
 private theorem symLookupList_loc (slots effEnv : Nat → Option Int64) (lm : NatMap SymExpr) (ls : Nat → Option Int64)
     (hag : LocAgrees slots effEnv lm ls) (qs : List Nat) (es : List SymExpr) (h : symLookupList lm qs = some es) :
@@ -4278,34 +4045,28 @@ private theorem symLookupList_loc (slots effEnv : Nat → Option Int64) (lm : Na
   induction qs generalizing es with
   | nil => simp [symLookupList] at h; subst h; exact ⟨[], rfl, rfl⟩
   | cons q qr ih =>
-      simp only [symLookupList] at h
-      cases hq : lm.find? q with
+      simp only [symLookupList] at h; cases hq : lm.find? q with
       | none => simp [hq] at h
       | some eq =>
           cases hrest : symLookupList lm qr with
           | none => simp [hq, hrest] at h
           | some es' =>
-              simp only [hq, hrest, Option.some.injEq] at h; subst h
-              obtain ⟨v, hve, hvl⟩ := hag q eq hq
+              simp only [hq, hrest, Option.some.injEq] at h; subst h; have .intro v (.intro hve hvl) := hag q eq hq
               obtain ⟨vs, hm, hls⟩ := ih es' hrest
               exact ⟨v :: vs, by simp [List.mapM_cons, hve, hm], by simp [List.mapM_cons, hvl, hls]⟩
 
 private theorem initWasmSymLocals_agrees (args : List Int64) (nExtra : Nat) :
     LocAgrees (fun i => args[i]?) (fun _ => none) (initWasmSymLocals args.length nExtra) (initLocals args nExtra) := by
   have hgoP : ∀ i n m,
-      LocAgrees (fun k => args[k]?) (fun _ => none) m (initLocals args nExtra) →
-      i + n ≤ args.length →
+      LocAgrees (fun k => args[k]?) (fun _ => none) m (initLocals args nExtra) -> i + n <= args.length ->
       LocAgrees (fun k => args[k]?) (fun _ => none) (initWasmSymLocals.goP i m n) (initLocals args nExtra) := by
     intro i n; induction n generalizing i with
     | zero => intro m hm _; exact hm
     | succ n ih =>
-        intro m hm hle
-        apply ih (i + 1) (m.insert i (.slot i)) _ (by omega)
-        intro l e hf; rw [NatMap.find?_insert] at hf
-        by_cases hl : l == i
+        intro m hm hle; apply ih (i + 1) (m.insert i (.slot i)) _ (by omega)
+        intro l e hf; rw [NatMap.find?_insert] at hf; by_cases hl : l == i
         · simp [hl] at hf; subst hf
-          have heq : l = i := beq_iff_eq.mp hl; subst heq
-          have hlt : l < args.length := by omega
+          have heq : l = i := beq_iff_eq.mp hl; subst heq; have hlt : l < args.length := by omega
           exact ⟨args[l], by simp [evalSym, List.getElem?_eq_getElem hlt], by simp [initLocals, hlt]⟩
         · simp [hl] at hf; exact hm l e hf
   have hgoE : ∀ i n m,
@@ -4315,10 +4076,8 @@ private theorem initWasmSymLocals_agrees (args : List Int64) (nExtra : Nat) :
     intro i n; induction n generalizing i with
     | zero => intro m hm _ _; exact hm
     | succ n ih =>
-        intro m hm hge hle
-        apply ih (i + 1) (m.insert i (.const 0)) _ (by omega) (by omega)
-        intro l e hf; rw [NatMap.find?_insert] at hf
-        by_cases hl : l == i
+        intro m hm hge hle; apply ih (i + 1) (m.insert i (.const 0)) _ (by omega) (by omega)
+        intro l e hf; rw [NatMap.find?_insert] at hf; by_cases hl : l == i
         · simp [hl] at hf; subst hf
           have heq : l = i := beq_iff_eq.mp hl; subst heq
           have hnlt : ¬ (l < args.length) := by omega
@@ -4358,33 +4117,27 @@ private theorem stubMap_agrees (stubs : List (Nat × WasmStubRole)) (k : Nat) :
     intro xs; induction xs with
     | nil => intro m; rfl
     | cons q qr ih =>
-        intro m; simp only [List.foldl_cons, List.reverse_cons]
-        rw [ih (m.insert q.1 q.2)]
+        intro m; simp only [List.foldl_cons, List.reverse_cons]; rw [ih (m.insert q.1 q.2)]
         have hfind : ∀ (ys : List (Nat × WasmStubRole)),
             wasmLookupStub (ys ++ [q]) k =
             match wasmLookupStub ys k with | some v => some v | none => if q.1 == k then some q.2 else none := by
           intro ys; induction ys with
           | nil => simp only [List.nil_append, wasmLookupStub, List.find?_cons, List.find?_nil]; cases (q.1 == k) <;> rfl
           | cons y yr ihy =>
-              simp only [List.cons_append, wasmLookupStub, List.find?_cons]
-              cases (y.1 == k)
+              simp only [List.cons_append, wasmLookupStub, List.find?_cons]; cases (y.1 == k)
               · exact ihy
               · rfl
-        rw [hfind qr.reverse]
-        cases wasmLookupStub qr.reverse k with
+        rw [hfind qr.reverse]; cases wasmLookupStub qr.reverse k with
         | some v => rfl
         | none =>
-            rw [NatMap.find?_insert]
-            by_cases h : k == q.1
-            · have h2 : (q.1 == k) = true := beq_iff_eq.mpr (beq_iff_eq.mp h).symm
-              simp [h, h2]
+            rw [NatMap.find?_insert]; by_cases h : k == q.1
+            . have h2 : (q.1 == k) = true := beq_iff_eq.mpr (beq_iff_eq.mp h).symm; simp [h, h2]
             · have h2 : (q.1 == k) = false := by
                 by_cases he : q.1 == k
                 · exact absurd (beq_iff_eq.mpr (beq_iff_eq.mp he).symm) h
                 · exact Bool.eq_false_iff.mpr he
               simp [h, h2]
-  have h1 := hgo stubs .empty
-  cases h2 : wasmLookupStub stubs.reverse k with
+  have h1 := hgo stubs .empty; cases h2 : wasmLookupStub stubs.reverse k with
   | some v => simpa [buildStubMap, h2] using h1
   | none => simpa [buildStubMap, h2, NatMap.find?, NatMap.findAux] using h1
 
@@ -4396,25 +4149,21 @@ private theorem strMap_ofList_find_mem {α : Type} (xs : List (String × α)) (k
     intro ys; induction ys with
     | nil => intro m hm; exact Or.inr hm
     | cons q qr ih =>
-        intro m hm; simp only [List.foldl_cons] at hm
-        rcases ih (m.insert q.1 q.2) hm with hmem | h0
+        intro m hm; simp only [List.foldl_cons] at hm; rcases ih (m.insert q.1 q.2) hm with hmem | h0
         · exact Or.inl (List.Mem.tail _ hmem)
         · simp only [TvStrMap.find?, TvStrMap.insert] at h0
-          rw [NatMap.find?_insert] at h0
-          by_cases hh : tvStrHash10 k == tvStrHash10 q.1
+          rw [NatMap.find?_insert] at h0; by_cases hh : tvStrHash10 k == tvStrHash10 q.1
           · simp only [hh, ite_true] at h0
             cases hf : ((q.1, q.2) :: ((m.buckets.find? (tvStrHash10 q.1)).getD []).filter (fun p => p.1 != q.1)).find? (fun p => p.1 == k) with
             | none => simp [hf] at h0
             | some p =>
-                simp only [hf, Option.map_some, Option.some.injEq] at h0; subst h0
-                simp only [List.find?_cons] at hf
+                simp only [hf, Option.map_some, Option.some.injEq] at h0; subst h0; simp only [List.find?_cons] at hf
                 cases hqk : (q.1 == k) with
                 | true =>
                     simp only [hqk, Option.some.injEq] at hf; subst hf
                     have heq : k = q.1 := (beq_iff_eq.mp hqk).symm; subst heq; exact Or.inl (List.Mem.head _)
                 | false =>
-                    simp only [hqk] at hf
-                    cases hfb : m.buckets.find? (tvStrHash10 q.1) with
+                    simp only [hqk] at hf; cases hfb : m.buckets.find? (tvStrHash10 q.1) with
                     | none => simp [hfb] at hf
                     | some ps =>
                         simp only [hfb, Option.getD_some] at hf
@@ -4423,16 +4172,14 @@ private theorem strMap_ofList_find_mem {α : Type} (xs : List (String × α)) (k
                           intro ls; induction ls with
                           | nil => rfl
                           | cons a ar iha =>
-                              simp only [List.filter_cons, List.find?_cons]
-                              cases ha1 : (a.1 != q.1) with
+                              simp only [List.filter_cons, List.find?_cons]; cases ha1 : (a.1 != q.1) with
                               | true => simp only [ite_true, List.find?_cons]; cases (a.1 == k); exact iha; rfl
                               | false =>
                                   simp only [Bool.false_eq_true, ite_false]
                                   have haq : a.1 = q.1 := by cases h00 : (a.1 == q.1) <;> simp [bne, h00] at ha1; exact beq_iff_eq.mp h00
                                   have hak : (a.1 == k) = false := by rw [haq]; exact hqk
                                   simp only [hak]; exact iha
-                        rw [hfilt ps] at hf
-                        have hhh : tvStrHash10 k = tvStrHash10 q.1 := beq_iff_eq.mp hh
+                        rw [hfilt ps] at hf; have hhh : tvStrHash10 k = tvStrHash10 q.1 := beq_iff_eq.mp hh
                         exact Or.inr (by simp only [TvStrMap.find?, hhh, hfb, hf, Option.map_some])
           · simp only [hh, Bool.false_eq_true, ite_false] at h0; exact Or.inr h0
   rcases hgo xs {} h with hmem | h0
@@ -4446,25 +4193,21 @@ private theorem strMap_find_insert_same {α : Type} (m : TvStrMap α) (k : Strin
 
 private theorem strMap_find_insert_ne {α : Type} (m : TvStrMap α) (k k' : String) (v : α) (hne : k' ≠ k) :
     (m.insert k v).find? k' = m.find? k' := by
-  simp only [TvStrMap.find?, TvStrMap.insert, NatMap.find?_insert]
-  by_cases hh : tvStrHash10 k' == tvStrHash10 k
+  simp only [TvStrMap.find?, TvStrMap.insert, NatMap.find?_insert]; by_cases hh : tvStrHash10 k' == tvStrHash10 k
   · simp only [hh, ite_true, List.find?_cons]
-    have hkk : (k == k') = false := beq_false_of_ne hne.symm
-    simp only [hkk]
+    have hkk : (k == k') = false := beq_false_of_ne hne.symm; simp only [hkk]
     have hfilt : ∀ (ls : List (String × α)),
         (ls.filter (fun p => p.1 != k)).find? (fun p => p.1 == k') = ls.find? (fun p => p.1 == k') := by
       intro ls; induction ls with
       | nil => rfl
       | cons a ar ih =>
-          simp only [List.filter_cons, List.find?_cons]
-          cases ha : (a.1 != k) with
+          simp only [List.filter_cons, List.find?_cons]; cases ha : (a.1 != k) with
           | true => simp only [ite_true, List.find?_cons]; cases (a.1 == k'); exact ih; rfl
           | false =>
               simp only [Bool.false_eq_true, ite_false]
               have hak : a.1 = k := by cases h0 : (a.1 == k) <;> simp [bne, h0] at ha; exact beq_iff_eq.mp h0
               rw [hak, hkk]; exact ih
-    have hheq : tvStrHash10 k' = tvStrHash10 k := beq_iff_eq.mp hh
-    rw [hheq]
+    have hheq : tvStrHash10 k' = tvStrHash10 k := beq_iff_eq.mp hh; rw [hheq]
     cases hb : m.buckets.find? (tvStrHash10 k) with
     | none => simp [Option.getD]
     | some ps => simp only [Option.getD_some, hfilt]
@@ -4479,12 +4222,10 @@ private theorem buildUniqueFnMap_sound (fs : List AirFn) :
       intro m m' h; simp [buildUniqueFnMap] at h; subst h
       exact ⟨fun _ _ h => h, fun _ _ h1 h2 => by rw [h2] at h1; cases h1⟩
   | cons g gr ih =>
-      intro m m' h; simp only [buildUniqueFnMap] at h
-      cases hg : m.find? g.name with
+      intro m m' h; simp only [buildUniqueFnMap] at h; cases hg : m.find? g.name with
       | some _ => simp [hg] at h
       | none =>
-          simp only [hg] at h
-          obtain ⟨hpres, hnew⟩ := ih (m.insert g.name g) m' h
+          simp only [hg] at h; have .intro hpres hnew := ih (m.insert g.name g) m' h
           refine ⟨fun nm f hf => ?_, fun nm f hf hnone => ?_⟩
           · by_cases heq : nm = g.name
             · rw [heq, hg] at hf; cases hf
@@ -4513,14 +4254,12 @@ private theorem buildWasmToAirMap_mem (fmap : List (String × Nat)) (fidx : Nat)
     intro xs; induction xs with
     | nil => intro m hm; exact Or.inr hm
     | cons q qr ih =>
-        intro m hm; simp only [List.foldl_cons] at hm
-        rcases ih (m.insert q.2 q.1) hm with hmem | h0
+        intro m hm; simp only [List.foldl_cons] at hm; rcases ih (m.insert q.2 q.1) hm with hmem | h0
         · exact Or.inl (List.Mem.tail _ hmem)
         · rw [NatMap.find?_insert] at h0
           by_cases hk : fidx == q.2
           · simp [hk] at h0; subst h0
-            have heq : fidx = q.2 := beq_iff_eq.mp hk
-            rw [heq]; exact Or.inl (List.Mem.head _)
+            have heq : fidx = q.2 := beq_iff_eq.mp hk; rw [heq]; exact Or.inl (List.Mem.head _)
           · simp [hk] at h0; exact Or.inr h0
   rcases hgo fmap .empty h with hmem | h0
   · exact hmem
@@ -4549,23 +4288,20 @@ private theorem locAgrees_of_initSymMap (vs : List Nat) (args : List Int64) (ls 
   have hgo : ∀ (i : Nat) (us : List Nat) (m : NatMap SymExpr),
       (∀ u e, m.find? u = some e → ∃ v, evalSym (fun k => args[k]?) (fun _ => none) e = some v ∧ ls u = some v) →
       (∀ u, u ∈ us → ∀ v, m.find? u = some v → False) →
-      i + us.length ≤ args.length →
-      varsDistinct us = true →
+      i + us.length <= args.length -> varsDistinct us = true ->
       (∀ k (hk : k < us.length), ls us[k] = args[i + k]?) →
       LocAgrees (fun k => args[k]?) (fun _ => none) (initSymMap.go i m us) ls := by
     intro i us; induction us generalizing i with
     | nil => intro m hm _ _ _ _; exact hm
     | cons u ur ih =>
-        intro m hm hdisj hle hnd hvals
-        have hnd := varsDistinct_cons u ur hnd
+        intro m hm hdisj hle hnd hvals; have hnd := varsDistinct_cons u ur hnd
         have hnotmem : u ∉ ur := by
           intro hmem; have := List.contains_iff_mem.mpr hmem; rw [hnd.1] at this; cases this
         apply ih (i + 1) (m.insert u (.slot i)) _ _ (by simp at hle; omega) hnd.2 _
         · intro l e hf; rw [NatMap.find?_insert] at hf
           by_cases hl : l == u
           · simp [hl] at hf; subst hf
-            have heq : l = u := beq_iff_eq.mp hl; subst heq
-            have hi : i < args.length := by simp at hle; omega
+            have heq : l = u := beq_iff_eq.mp hl; subst heq; have hi : i < args.length := by simp at hle; omega
             have h0 := hvals 0 (by simp)
             simp only [List.getElem_cons_zero, Nat.add_zero, List.getElem?_eq_getElem hi] at h0
             exact ⟨args[i], by simp [evalSym, List.getElem?_eq_getElem hi], h0⟩
@@ -4575,24 +4311,20 @@ private theorem locAgrees_of_initSymMap (vs : List Nat) (args : List Int64) (ls 
           · exact hnotmem ((beq_iff_eq.mp hw) ▸ hwm)
           · simp [hw] at hf; exact hdisj w (List.Mem.tail _ hwm) v hf
         · intro k hk
-          have := hvals (k + 1) (by simp; omega)
-          simp only [List.getElem_cons_succ] at this
+          have := hvals (k + 1) (by simp; omega); simp only [List.getElem_cons_succ] at this
           simpa [Nat.add_assoc, Nat.add_comm 1 k] using this
   have hmapM : ∀ (us : List Nat) (as : List Int64), us.mapM ls = some as →
       ∀ k (hk1 : k < us.length), ls us[k] = as[k]? := by
     intro us; induction us with
     | nil => intro as _ k hk1; simp at hk1
     | cons u ur ih =>
-        intro as hm k hk1
-        simp only [List.mapM_cons, bind, Option.bind] at hm
-        cases hlu : ls u with
+        intro as hm k hk1; simp only [List.mapM_cons, bind, Option.bind] at hm; cases hlu : ls u with
         | none => simp [hlu] at hm
         | some v =>
             cases hmr : ur.mapM ls with
             | none => simp [hlu, hmr] at hm
             | some vr =>
-                simp only [hlu, hmr, Option.pure_def, Option.some.injEq] at hm; subst hm
-                cases k with
+                simp only [hlu, hmr, Option.pure_def, Option.some.injEq] at hm; subst hm; cases k with
                 | zero => simpa using hlu
                 | succ k' => exact ih vr hmr k' (by simp at hk1; omega)
   exact hgo 0 vs .empty (fun _ _ hf => by cases hf) (fun _ _ _ hf => by cases hf) (by omega) hnd
@@ -4614,15 +4346,12 @@ private theorem symExecWasmPureRegion_sound (bt : ByteTree) (idx : WasmModuleInd
         (∀ u, w0.contains u = true → w'.contains u = true) ∧
         ∀ ctls fuel, evalWasmInsts bt idx stubs gShSp insts ctls st fuel =
           evalWasmInsts bt idx stubs gShSp [] ctls { st with stack := vs', locals := ls' } fuel := by
-  intro insts
-  induction insts with
+  intro insts; induction insts with
   | nil =>
-      intro stk stk' locs locs' w0 w' st hStk hLoc hSfr hLfr h
-      cases h
+      intro stk stk' locs locs' w0 w' st hStk hLoc hSfr hLfr h; cases h
       exact ⟨st.stack, st.locals, hStk, hLoc, hSfr, hLfr, fun _ _ _ => rfl, fun _ hu => hu, fun _ _ => rfl⟩
   | cons ins rest ih =>
-      intro stk stk' locs locs' w0 w' st hStk hLoc hSfr hLfr h
-      cases ins with
+      intro stk stk' locs locs' w0 w' st hStk hLoc hSfr hLfr h; cases ins with
       | nop =>
           dsimp only [symExecWasmPureRegion] at h
           obtain ⟨vs', ls', h1, h2, h3, h4, h5, h6, h7⟩ := ih stk stk' locs locs' w0 w' st hStk hLoc hSfr hLfr h
@@ -4642,26 +4371,22 @@ private theorem symExecWasmPureRegion_sound (bt : ByteTree) (idx : WasmModuleInd
           obtain ⟨vs', ls', h1, h2, h3, h4, h5, h6, h7⟩ := ih (.const (tvZext32 (Int64.ofInt c)) :: stk) stk' locs locs' w0 w' { st with stack := tvZext32 (Int64.ofInt c) :: st.stack } hStk' hLoc hSfr' hLfr h
           exact ⟨vs', ls', h1, h2, h3, h4, h5, h6, fun ctls fuel => by rw [evalWasmInsts]; exact h7 ctls fuel⟩
       | localGet l =>
-          dsimp only [symExecWasmPureRegion] at h
-          cases hl : locs.find? l with
+          dsimp only [symExecWasmPureRegion] at h; cases hl : locs.find? l with
           | none => rw [hl] at h; cases h
           | some e =>
-              rw [hl] at h; dsimp only at h
-              obtain ⟨v, hve, hlv⟩ := hLoc l e hl
+              rw [hl] at h; dsimp only at h; have .intro v (.intro hve hlv) := hLoc l e hl
               have hSfr' : StkFresh nextEff (e :: stk) := by
                 intro x hx; cases hx with | head => exact hLfr l e hl | tail _ hm => exact hSfr x hm
               obtain ⟨vs', ls', h1, h2, h3, h4, h5, h6, h7⟩ := ih (e :: stk) stk' locs locs' w0 w' { st with stack := v :: st.stack } ⟨hve, hStk⟩ hLoc hSfr' hLfr h
               exact ⟨vs', ls', h1, h2, h3, h4, h5, h6, fun ctls fuel => by rw [evalWasmInsts]; rw [hlv]; exact h7 ctls fuel⟩
       | localSet l =>
-          dsimp only [symExecWasmPureRegion] at h
-          cases stk with
+          dsimp only [symExecWasmPureRegion] at h; cases stk with
           | nil => cases h
           | cons e er =>
               cases hst : st.stack with
               | nil => rw [hst] at hStk; exact False.elim hStk
               | cons v vr =>
-                  rw [hst] at hStk
-                  have hSfr' : StkFresh nextEff er := fun x hx => hSfr x (List.Mem.tail _ hx)
+                  rw [hst] at hStk; have hSfr' : StkFresh nextEff er := fun x hx => hSfr x (List.Mem.tail _ hx)
                   have hLfr' := mapFresh_insert nextEff locs hLfr l e (hSfr e (List.Mem.head _))
                   obtain ⟨vs', ls', h1, h2, h3, h4, h5, h6, h7⟩ := ih er stk' (locs.insert l e) locs' (l :: w0) w'
                     { st with stack := vr, locals := localSet st.locals l v } hStk.2 (locAgrees_insert slots effEnv locs st.locals hLoc l e v hStk.1) hSfr' hLfr' h
@@ -4674,15 +4399,13 @@ private theorem symExecWasmPureRegion_sound (bt : ByteTree) (idx : WasmModuleInd
                   have hnd0 : (l :: w0).contains u = false := by simp only [List.contains_cons, hne, hnu0, Bool.or_self]
                   rw [h5 u hnu hnd0]; simp [localSet, hne]
       | localTee l =>
-          dsimp only [symExecWasmPureRegion] at h
-          cases stk with
+          dsimp only [symExecWasmPureRegion] at h; cases stk with
           | nil => cases h
           | cons e er =>
               cases hst : st.stack with
               | nil => rw [hst] at hStk; exact False.elim hStk
               | cons v vr =>
-                  rw [hst] at hStk
-                  have hLfr' := mapFresh_insert nextEff locs hLfr l e (hSfr e (List.Mem.head _))
+                  rw [hst] at hStk; have hLfr' := mapFresh_insert nextEff locs hLfr l e (hSfr e (List.Mem.head _))
                   obtain ⟨vs', ls', h1, h2, h3, h4, h5, h6, h7⟩ := ih (e :: er) stk' (locs.insert l e) locs' (l :: w0) w'
                     { st with stack := v :: vr, locals := localSet st.locals l v } hStk (locAgrees_insert slots effEnv locs st.locals hLoc l e v hStk.1) hSfr hLfr' h
                   refine ⟨vs', ls', h1, h2, h3, h4, fun u hnu hnu0 => ?_, fun u hu => h6 u (by simp only [List.contains_cons, hu, Bool.or_true]), fun ctls fuel => by
@@ -4694,20 +4417,17 @@ private theorem symExecWasmPureRegion_sound (bt : ByteTree) (idx : WasmModuleInd
                   have hnd0 : (l :: w0).contains u = false := by simp only [List.contains_cons, hne, hnu0, Bool.or_self]
                   rw [h5 u hnu hnd0]; simp [localSet, hne]
       | drop =>
-          dsimp only [symExecWasmPureRegion] at h
-          cases stk with
+          dsimp only [symExecWasmPureRegion] at h; cases stk with
           | nil => cases h
           | cons e er =>
               cases hst : st.stack with
               | nil => rw [hst] at hStk; exact False.elim hStk
               | cons v vr =>
-                  rw [hst] at hStk
-                  have hSfr' : StkFresh nextEff er := fun x hx => hSfr x (List.Mem.tail _ hx)
+                  rw [hst] at hStk; have hSfr' : StkFresh nextEff er := fun x hx => hSfr x (List.Mem.tail _ hx)
                   obtain ⟨vs', ls', h1, h2, h3, h4, h5, h6, h7⟩ := ih er stk' locs locs' w0 w' { st with stack := vr } hStk.2 hLoc hSfr' hLfr h
                   exact ⟨vs', ls', h1, h2, h3, h4, h5, h6, fun ctls fuel => by rw [evalWasmInsts]; rw [hst]; exact h7 ctls fuel⟩
       | select =>
-          dsimp only [symExecWasmPureRegion] at h
-          cases stk with
+          dsimp only [symExecWasmPureRegion] at h; cases stk with
           | nil => cases h
           | cons ec s1 => cases s1 with
             | nil => cases h
@@ -4721,8 +4441,7 @@ private theorem symExecWasmPureRegion_sound (bt : ByteTree) (idx : WasmModuleInd
                     | cons vf v2 => cases v2 with
                       | nil => rw [hst] at hStk; exact False.elim hStk.2.2
                       | cons vt vr =>
-                          rw [hst] at hStk
-                          have hce32 := evalSym_wasmNormCond32 slots effEnv ec vc hStk.1
+                          rw [hst] at hStk; have hce32 := evalSym_wasmNormCond32 slots effEnv ec vc hStk.1
                           have hsel := evalSym_normSelect_s3 slots effEnv (wasmNormCond32 ec) et ef (tvZext32 vc) vt vf hce32 hStk.2.2.1 hStk.2.1
                           have hSfr' : StkFresh nextEff (normSelect (wasmNormCond32 ec) et ef :: er) := by
                             intro x hx; cases hx with
@@ -4733,8 +4452,7 @@ private theorem symExecWasmPureRegion_sound (bt : ByteTree) (idx : WasmModuleInd
                             { st with stack := (if tvZext32 vc != 0 then vt else vf) :: vr } ⟨hsel, hStk.2.2.2⟩ hLoc hSfr' hLfr h
                           exact ⟨vs', ls', h1, h2, h3, h4, h5, h6, fun ctls fuel => by rw [evalWasmInsts]; rw [hst]; exact h7 ctls fuel⟩
       | arithOp op =>
-          dsimp only [symExecWasmPureRegion] at h
-          by_cases hop50 : op == 0x50
+          dsimp only [symExecWasmPureRegion] at h; by_cases hop50 : op == 0x50
           · simp only [hop50, ite_true] at h
             cases stk with | nil => cases h | cons ea er =>
             cases hst : st.stack with | nil => rw [hst] at hStk; exact False.elim hStk | cons va vr =>
@@ -4764,8 +4482,7 @@ private theorem symExecWasmPureRegion_sound (bt : ByteTree) (idx : WasmModuleInd
               · simp only [hopZ32, ite_true] at h
                 cases stk with | nil => cases h | cons ea er =>
                 cases hst : st.stack with | nil => rw [hst] at hStk; exact False.elim hStk | cons va vr =>
-                rw [hst] at hStk
-                have hres := evalSym_normUn slots effEnv .zext32 ea va hStk.1
+                rw [hst] at hStk; have hres := evalSym_normUn slots effEnv .zext32 ea va hStk.1
                 have hSfr' : StkFresh nextEff (normUn .zext32 ea :: er) := by
                   intro x hx; cases hx with | head => exact normUn_fresh nextEff .zext32 ea (hSfr ea (List.Mem.head _)) | tail _ hm => exact hSfr x (List.Mem.tail _ hm)
                 have hne7f : (op == 0x7f) = false := by
@@ -4783,8 +4500,7 @@ private theorem symExecWasmPureRegion_sound (bt : ByteTree) (idx : WasmModuleInd
                 · simp only [hopAc, ite_true] at h
                   cases stk with | nil => cases h | cons ea er =>
                   cases hst : st.stack with | nil => rw [hst] at hStk; exact False.elim hStk | cons va vr =>
-                  rw [hst] at hStk
-                  have hres := evalSym_normUn slots effEnv .sext32 ea va hStk.1
+                  rw [hst] at hStk; have hres := evalSym_normUn slots effEnv .sext32 ea va hStk.1
                   have hSfr' : StkFresh nextEff (normUn .sext32 ea :: er) := by
                     intro x hx; cases hx with | head => exact normUn_fresh nextEff .sext32 ea (hSfr ea (List.Mem.head _)) | tail _ hm => exact hSfr x (List.Mem.tail _ hm)
                   have hne7f : (op == 0x7f) = false := by have := beq_iff_eq.mp hopAc; subst this; rfl
@@ -4842,8 +4558,7 @@ private theorem symExecWasmPureRegion_sound (bt : ByteTree) (idx : WasmModuleInd
       | returnOp | call _ | callIndirect _ _ | returnCall _ | returnCallIndirect _ _ | selectTyped _
       | globalGet _ | globalSet _ | memLoad _ _ _ | memStore _ _ _ | memSize | memGrow
       | memCopy | memFill | f32Const | f64Const | simdOp _ | tryOp _ | catchOp _
-      | catchAll | throwOp _ | rethrowOp _ | delegateOp _ | tableOp _ _ _ =>
-          cases h
+      | catchAll | throwOp _ | rethrowOp _ | delegateOp _ | tableOp _ _ _ => cases h
 
 private theorem mergeWasmStk_sound (slots effEnv : Nat → Option Int64) (nextEff : Nat)
     (ec : SymExpr) (cv : Int64) (hce : evalSym slots effEnv ec = some cv) (hcf : FreshEffs nextEff ec) :
@@ -4852,26 +4567,21 @@ private theorem mergeWasmStk_sound (slots effEnv : Nat → Option Int64) (nextEf
       StkFresh nextEff sT → StkFresh nextEff sF →
       mergeWasmStk ec sT sF = some sM →
       StkAgrees slots effEnv sM (if cv != 0 then vT else vF) ∧ StkFresh nextEff sM := by
-  intro sT
-  induction sT with
+  intro sT; induction sT with
   | nil =>
-      intro sF sM vT vF hT hF _ _ h
-      cases sF with
+      intro sF sM vT vF hT hF _ _ h; cases sF with
       | cons _ _ => cases h
       | nil =>
-          cases h
-          cases vT with | cons _ _ => exact False.elim hT | nil =>
+          cases h; cases vT with | cons _ _ => exact False.elim hT | nil =>
           cases vF with | cons _ _ => exact False.elim hF | nil =>
           exact ⟨by cases (cv != 0) <;> trivial, fun _ hm => by cases hm⟩
   | cons t ts ih =>
-      intro sF sM vT vF hT hF hft hff h
-      cases sF with
+      intro sF sM vT vF hT hF hft hff h; cases sF with
       | nil => cases h
       | cons f fs =>
           cases vT with | nil => exact False.elim hT | cons vt vts =>
           cases vF with | nil => exact False.elim hF | cons vf vfs =>
-          dsimp only [mergeWasmStk] at h
-          cases hm : mergeWasmStk ec ts fs with
+          dsimp only [mergeWasmStk] at h; cases hm : mergeWasmStk ec ts fs with
           | none => rw [hm] at h; cases h
           | some sm' =>
               rw [hm] at h; simp only [Option.map_some, Option.some.injEq] at h; subst h
@@ -4894,34 +4604,25 @@ private theorem mergeWasmLocs_sound (slots effEnv : Nat → Option Int64) (nextE
       MapFresh nextEff base →
       mergeWasmLocs ec locT locF base ws = some locM →
       LocAgrees slots effEnv locM (if cv != 0 then lsT else lsF) ∧ MapFresh nextEff locM := by
-  intro ws
-  induction ws with
-  | nil =>
-      intro base locM hbase hfrB h
-      cases h; exact ⟨fun u e hu => hbase u e hu rfl, hfrB⟩
+  intro ws; induction ws with
+  | nil => intro base locM hbase hfrB h; cases h; exact .intro (fun u e hu => hbase u e hu rfl) hfrB
   | cons l ls ih =>
-      intro base locM hbase hfrB h
-      dsimp only [mergeWasmLocs] at h
-      cases ht : locT.find? l with
+      intro base locM hbase hfrB h; dsimp only [mergeWasmLocs] at h; cases ht : locT.find? l with
       | none => rw [ht] at h; cases h
       | some eT =>
           cases hf : locF.find? l with
           | none => rw [ht, hf] at h; cases h
           | some eF =>
-              rw [ht, hf] at h; dsimp only at h
-              obtain ⟨vT, hTe, hTv⟩ := hagT l eT ht
+              rw [ht, hf] at h; dsimp only at h; have .intro vT (.intro hTe hTv) := hagT l eT ht
               obtain ⟨vF, hFe, hFv⟩ := hagF l eF hf
               have hsel := evalSym_normSelect_s3 slots effEnv ec eT eF cv vT vF hce hTe hFe
               have hfr' := mapFresh_insert nextEff base hfrB l _ (normSelect_fresh_s3 nextEff ec eT eF hcf (hfrT l eT ht) (hfrF l eF hf))
-              apply ih (base.insert l (normSelect ec eT eF)) locM _ hfr' h
-              intro u e hu hnot
-              rw [NatMap.find?_insert] at hu
-              cases hul : (u == l) with
+              apply ih (base.insert l (normSelect ec eT eF)) locM _ hfr' h; intro u e hu hnot
+              rw [NatMap.find?_insert] at hu; cases hul : (u == l) with
               | true =>
                   simp only [hul, ite_true, Option.some.injEq] at hu; subst hu
                   have huEq : u = l := beq_iff_eq.mp hul; subst huEq
-                  refine ⟨if cv != 0 then vT else vF, hsel, ?_⟩
-                  cases hcvb : (cv != 0)
+                  refine .intro (if cv != 0 then vT else vF) (.intro hsel ?_); cases hcvb : (cv != 0)
                   · simp only [Bool.false_eq_true, ite_false]; exact hFv
                   · simp only [ite_true]; exact hTv
               | false =>
@@ -4934,27 +4635,23 @@ private theorem natMapEraseAux_find? {α : Type} :
         if u == k then none else NatMap.findAux f2 u m
   | 0, _, _, _, _, hk, _ => absurd hk (Nat.not_lt_zero _)
   | _, 0, _, _, _, _, hu => absurd hu (Nat.not_lt_zero _)
-  | f1 + 1, f2 + 1, k, u, .empty, _, _ => by
-      cases k <;> cases u <;> simp [natMapEraseAux, NatMap.findAux]
+  | f1 + 1, f2 + 1, k, u, .empty, _, _ => by cases k <;> cases u <;> simp [natMapEraseAux, NatMap.findAux]
   | f1 + 1, f2 + 1, 0, 0, .node v e o, _, _ => by simp [natMapEraseAux, NatMap.findAux]
   | f1 + 1, f2 + 1, 0, u + 1, .node v e o, _, _ => by
       simp only [natMapEraseAux, NatMap.findAux, Nat.succ_ne_zero, beq_iff_eq, ite_false]
   | f1 + 1, f2 + 1, k + 1, 0, .node v e o, _, _ => by
       have hne : (0 == k + 1) = false := by simp
-      simp only [natMapEraseAux, hne, Bool.false_eq_true, ite_false]
-      split <;> simp [NatMap.findAux]
+      simp only [natMapEraseAux, hne, Bool.false_eq_true, ite_false]; split <;> simp [NatMap.findAux]
   | f1 + 1, f2 + 1, k + 1, u + 1, .node v e o, hk, hu => by
       have hkd : (k + 1) / 2 < f1 := by omega
       have hud : (u + 1) / 2 < f2 := by omega
-      simp only [natMapEraseAux]
-      by_cases hkm : (k + 1) % 2 == 0
+      simp only [natMapEraseAux]; by_cases hkm : (k + 1) % 2 == 0
       · simp only [hkm, ite_true, NatMap.findAux]
         by_cases hum : (u + 1) % 2 == 0
         · simp only [hum, ite_true]
           rw [natMapEraseAux_find? f1 f2 ((k + 1) / 2) ((u + 1) / 2) e hkd hud]
           have hiff : ((u + 1) / 2 == (k + 1) / 2) = (u + 1 == k + 1) := by
-            have h1 : (k + 1) % 2 = 0 := beq_iff_eq.mp hkm
-            have h2 : (u + 1) % 2 = 0 := beq_iff_eq.mp hum
+            have h1 : (k + 1) % 2 = 0 := beq_iff_eq.mp hkm; have h2 : (u + 1) % 2 = 0 := beq_iff_eq.mp hum
             by_cases h : (u + 1) / 2 = (k + 1) / 2
             · have heq : u + 1 = k + 1 := by omega
               simp [heq]
@@ -4972,8 +4669,7 @@ private theorem natMapEraseAux_find? {α : Type} :
         · simp only [hum, ite_true]
           have hne : (u + 1 == k + 1) = false := by
             have h1 : (k + 1) % 2 ≠ 0 := fun he => hkm (beq_iff_eq.mpr he)
-            have h2 : (u + 1) % 2 = 0 := beq_iff_eq.mp hum
-            exact beq_false_of_ne (by omega)
+            have h2 : (u + 1) % 2 = 0 := beq_iff_eq.mp hum; exact beq_false_of_ne (by omega)
           simp [hne]
         · simp only [hum, Bool.false_eq_true, ite_false]
           rw [natMapEraseAux_find? f1 f2 ((k + 1) / 2) ((u + 1) / 2) o hkd hud]
@@ -4996,10 +4692,8 @@ private theorem natMapEraseList_find? {α : Type} (ks : List Nat) (m : NatMap α
   induction ks generalizing m with
   | nil => exact ⟨rfl, h⟩
   | cons k kr ih =>
-      simp only [natMapEraseList, List.foldl_cons] at h
-      obtain ⟨hnot, h1⟩ := ih (natMapErase m k) h
-      rw [natMapErase_find?] at h1
-      cases huk : (u == k) with
+      simp only [natMapEraseList, List.foldl_cons] at h; have .intro hnot h1 := ih (natMapErase m k) h
+      rw [natMapErase_find?] at h1; cases huk : (u == k) with
       | true => simp [huk] at h1
       | false =>
           simp only [huk, Bool.false_eq_true, ite_false] at h1
@@ -5029,21 +4723,17 @@ private theorem symExecWasmRoArm_sound (bt : ByteTree) (idx : WasmModuleIndex)
             { st with stack := match outMode with | none => rv :: outerV | some _ => outerV, locals := ls' } fuel) := by
   have hStub : ∀ k, (buildStubMap stubs.reverse).find? k = wasmLookupStub stubs k := by
     intro k; rw [stubMap_agrees, List.reverse_reverse]
-  intro insts
-  induction insts with
+  intro insts; induction insts with
   | nil =>
-      intro nextEff effEnv stk locs arm curV st hst hStk hLoc _ _ _ _ h
-      cases outMode with
+      intro nextEff effEnv stk locs arm curV st hst hStk hLoc _ _ _ _ h; cases outMode with
       | none =>
-          simp only [symExecWasmRoArm] at h
-          cases stk with
+          simp only [symExecWasmRoArm] at h; cases stk with
           | nil => cases h
           | cons e er =>
               cases er with
               | cons _ _ => cases h
               | nil =>
-                  simp only [Option.some.injEq] at h; subst h
-                  cases curV with
+                  simp only [Option.some.injEq] at h; subst h; cases curV with
                   | nil => exact False.elim hStk
                   | cons v vr =>
                       cases vr with
@@ -5055,12 +4745,10 @@ private theorem symExecWasmRoArm_sound (bt : ByteTree) (idx : WasmModuleIndex)
                           have hEqSt : { st with stack := v :: outerV, locals := st.locals } = st := by cases st; simp at hst; simp [hst]
                           rw [hEqSt]
       | some l =>
-          simp only [symExecWasmRoArm] at h
-          cases he : stk.isEmpty with
+          simp only [symExecWasmRoArm] at h; cases he : stk.isEmpty with
           | false => simp [he] at h
           | true =>
-              simp only [he, ite_true] at h
-              have hsnil : stk = [] := List.isEmpty_iff.mp he
+              simp only [he, ite_true] at h; have hsnil : stk = [] := List.isEmpty_iff.mp he
               have hcnil : curV = [] := by rw [hsnil] at hStk; cases curV with | nil => rfl | cons _ _ => exact False.elim hStk
               cases hfl : locs.find? l with
               | none => simp [hfl] at h
@@ -5073,8 +4761,7 @@ private theorem symExecWasmRoArm_sound (bt : ByteTree) (idx : WasmModuleIndex)
                   have hEqSt : { st with stack := outerV, locals := st.locals } = st := by cases st; simp at hst; simp [hst]
                   rw [hEqSt]
   | cons ins rest ih =>
-      intro nextEff effEnv stk locs arm curV st hst hStk hLoc hSfr hLfr hFacts hFfr h
-      cases ins with
+      intro nextEff effEnv stk locs arm curV st hst hStk hLoc hSfr hLfr hFacts hFfr h; cases ins with
       | nop =>
           dsimp only [symExecWasmRoArm] at h
           obtain ⟨rv, ls', h1, h2, h3, h4⟩ := ih nextEff effEnv stk locs arm curV st hst hStk hLoc hSfr hLfr hFacts hFfr h
@@ -5094,20 +4781,17 @@ private theorem symExecWasmRoArm_sound (bt : ByteTree) (idx : WasmModuleIndex)
             { st with stack := tvZext32 (Int64.ofInt c) :: st.stack } (by simp [hst]) ⟨rfl, hStk⟩ hLoc hSfr' hLfr hFacts hFfr h
           exact ⟨rv, ls', h1, h2, h3, fun ctls fuel => by rw [evalWasmInsts]; exact h4 ctls fuel⟩
       | localGet l =>
-          dsimp only [symExecWasmRoArm] at h
-          cases hfl : locs.find? l with
+          dsimp only [symExecWasmRoArm] at h; cases hfl : locs.find? l with
           | none => rw [hfl] at h; cases h
           | some e =>
-              rw [hfl] at h; dsimp only at h
-              obtain ⟨v, hve, hvl⟩ := hLoc l e hfl
+              rw [hfl] at h; dsimp only at h; have .intro v (.intro hve hvl) := hLoc l e hfl
               have hSfr' : StkFresh nextEff (e :: stk) := by
                 intro x hx; cases hx with | head => exact hLfr l e hfl | tail _ hm => exact hSfr x hm
               obtain ⟨rv, ls', h1, h2, h3, h4⟩ := ih nextEff effEnv (e :: stk) locs arm (v :: curV)
                 { st with stack := v :: st.stack } (by simp [hst]) ⟨hve, hStk⟩ hLoc hSfr' hLfr hFacts hFfr h
               exact ⟨rv, ls', h1, h2, h3, fun ctls fuel => by rw [evalWasmInsts, hvl]; exact h4 ctls fuel⟩
       | localSet l =>
-          dsimp only [symExecWasmRoArm] at h
-          cases stk with | nil => cases h | cons e er =>
+          dsimp only [symExecWasmRoArm] at h; cases stk with | nil => cases h | cons e er =>
           cases curV with | nil => exact False.elim hStk | cons v vr =>
           have hSfr' : StkFresh nextEff er := fun x hx => hSfr x (List.Mem.tail _ hx)
           have hLfr' := mapFresh_insert nextEff locs hLfr l e (hSfr e (List.Mem.head _))
@@ -5119,8 +4803,7 @@ private theorem symExecWasmRoArm_sound (bt : ByteTree) (idx : WasmModuleIndex)
           have hne : (u == l) = false := by cases h0 : (u == l) with | false => rfl | true => have := beq_iff_eq.mp h0; subst this; simp at hu
           rw [h2 u hu.2]; simp [localSet, hne]
       | localTee l =>
-          dsimp only [symExecWasmRoArm] at h
-          cases stk with | nil => cases h | cons e er =>
+          dsimp only [symExecWasmRoArm] at h; cases stk with | nil => cases h | cons e er =>
           cases curV with | nil => exact False.elim hStk | cons v vr =>
           have hLfr' := mapFresh_insert nextEff locs hLfr l e (hSfr e (List.Mem.head _))
           obtain ⟨rv, ls', h1, h2, h3, h4⟩ := ih nextEff effEnv (e :: er) (locs.insert l e) arm (v :: vr)
@@ -5131,8 +4814,7 @@ private theorem symExecWasmRoArm_sound (bt : ByteTree) (idx : WasmModuleIndex)
           have hne : (u == l) = false := by cases h0 : (u == l) with | false => rfl | true => have := beq_iff_eq.mp h0; subst this; simp at hu
           rw [h2 u hu.2]; simp [localSet, hne]
       | drop =>
-          dsimp only [symExecWasmRoArm] at h
-          cases stk with | nil => cases h | cons e er =>
+          dsimp only [symExecWasmRoArm] at h; cases stk with | nil => cases h | cons e er =>
           cases curV with | nil => exact False.elim hStk | cons v vr =>
           have hSfr' : StkFresh nextEff er := fun x hx => hSfr x (List.Mem.tail _ hx)
           obtain ⟨rv, ls', h1, h2, h3, h4⟩ := ih nextEff effEnv er locs arm vr
@@ -5154,15 +4836,13 @@ private theorem symExecWasmRoArm_sound (bt : ByteTree) (idx : WasmModuleIndex)
             { st with stack := (if tvZext32 vc != 0 then vt else vf) :: (vr ++ outerV) } rfl ⟨hsel, hStk.2.2.2⟩ hLoc hSfr' hLfr hFacts hFfr h
           exact ⟨rv, ls', h1, h2, h3, fun ctls fuel => by rw [evalWasmInsts, hst]; exact h4 ctls fuel⟩
       | memLoad op al off =>
-          dsimp only [symExecWasmRoArm] at h
-          cases hw : wasmMemLoadWidth? op with
+          dsimp only [symExecWasmRoArm] at h; cases hw : wasmMemLoadWidth? op with
           | none => simp [hw] at h
           | some wu =>
               rcases wu with ⟨w, isU8⟩
               cases stk with | nil => simp [hw] at h | cons ea er =>
               cases curV with | nil => exact False.elim hStk | cons va vr =>
-              simp only [hw] at h
-              let rSym := if isU8 then normUn .zext8 (.eff nextEff) else .eff nextEff
+              simp only [hw] at h; let rSym := if isU8 then normUn .zext8 (.eff nextEff) else .eff nextEff
               cases hrest : symExecWasmRoArm (buildStubMap stubs.reverse) facts outMode (nextEff + 1) (rSym :: er) locs rest with
               | none => dsimp only [rSym] at hrest; rw [hrest] at h; cases h
               | some arm' =>
@@ -5191,13 +4871,10 @@ private theorem symExecWasmRoArm_sound (bt : ByteTree) (idx : WasmModuleIndex)
                   · simp only [evalSymTree, haddr, evalPureBin, tvAdd64]; exact h1 onCall onCut fuel
                   · rw [evalWasmInsts]; simp only [hw, hst]; exact h4 ctls fuel
       | call fidx =>
-          dsimp only [symExecWasmRoArm] at h
-          rw [hStub] at h
-          cases hsr : wasmLookupStub stubs fidx with
+          dsimp only [symExecWasmRoArm] at h; rw [hStub] at h; cases hsr : wasmLookupStub stubs fidx with
           | none => simp [hsr] at h
           | some sr =>
-              simp only [hsr] at h
-              cases sr with
+              simp only [hsr] at h; cases sr with
               | ld64 off =>
                   cases stk with | nil => cases h | cons eb er =>
                   cases curV with | nil => exact False.elim hStk | cons vb vr =>
@@ -5229,8 +4906,7 @@ private theorem symExecWasmRoArm_sound (bt : ByteTree) (idx : WasmModuleIndex)
                   | none => simp [hrest] at h
                   | some arm' =>
                       simp only [hrest, Option.map_some, Option.some.injEq] at h; subst h
-                      let raw := memReadBytes st.ast.mem (vb + off + tvMul64 vi scale) 1
-                      let rVal := tvZext8 raw
+                      let raw := memReadBytes st.ast.mem (vb + off + tvMul64 vi scale) 1; let rVal := tvZext8 raw
                       let effEnv' := fun k => if k == nextEff then some raw else effEnv k
                       have h1a := evalSym_normBinFacts slots effEnv facts hFacts .add eb (.const off) vb off hStk.2.1 rfl
                       have h1b := evalSym_normBinFacts slots effEnv facts hFacts .mul ei (.const scale) vi scale hStk.1 rfl
@@ -5253,8 +4929,7 @@ private theorem symExecWasmRoArm_sound (bt : ByteTree) (idx : WasmModuleIndex)
                         exact h4 ctls fuel
               | st64 _ | chkTag _ | framePrologue _ | frameEpilogue _ | trapCall _ | callRt _ => cases h
       | arithOp op =>
-          dsimp only [symExecWasmRoArm] at h
-          by_cases hop50 : op == 0x50
+          dsimp only [symExecWasmRoArm] at h; by_cases hop50 : op == 0x50
           · simp only [hop50, ite_true] at h
             cases stk with | nil => cases h | cons ea er =>
             cases curV with | nil => exact False.elim hStk | cons va vr =>
@@ -5359,8 +5034,7 @@ private theorem symExecWasmRoArm_sound (bt : ByteTree) (idx : WasmModuleIndex)
       | returnOp | callIndirect _ _ | returnCall _ | returnCallIndirect _ _ | selectTyped _
       | globalGet _ | globalSet _ | memStore _ _ _ | memSize | memGrow
       | memCopy | memFill | f32Const | f64Const | simdOp _ | tryOp _ | catchOp _
-      | catchAll | throwOp _ | rethrowOp _ | delegateOp _ | tableOp _ _ _ =>
-          cases h
+      | catchAll | throwOp _ | rethrowOp _ | delegateOp _ | tableOp _ _ _ => cases h
 
 private theorem findWasmRoJoin_sound (bt : ByteTree) (idx : WasmModuleIndex)
     (stubs : List (Nat × WasmStubRole)) (gShSp : Nat) (slots effEnv : Nat → Option Int64)
@@ -5558,11 +5232,9 @@ theorem symExecWasmTree_sound (bt : ByteTree) (idx : WasmModuleIndex) (stubs : L
       | nil =>
           intro sctls tree slots effEnv rctls st hStk hLoc hShSp hCtl hSfr hLfr hFacts hFfr hSym
             onCall onCut hCmono hKmono
-          unfold symExecWasmTree at hSym; unfold symExecWasmInstsAux at hSym
-          cases sctls with
+          unfold symExecWasmTree at hSym; unfold symExecWasmInstsAux at hSym; cases sctls with
           | nil =>
-              dsimp only at hSym
-              cases rctls with
+              dsimp only at hSym; cases rctls with
               | cons _ _ => exact False.elim hCtl
               | nil =>
                   by_cases hsd : shSpDelta != 0
@@ -5575,26 +5247,22 @@ theorem symExecWasmTree_sound (bt : ByteTree) (idx : WasmModuleIndex) (stubs : L
                         cases er with
                         | cons _ _ => simp at hSym
                         | nil =>
-                            simp only [Option.some.injEq] at hSym; subst hSym
-                            cases hst : st.stack with
+                            simp only [Option.some.injEq] at hSym; subst hSym; cases hst : st.stack with
                             | nil => rw [hst] at hStk; exact False.elim hStk
                             | cons rv rr =>
                                 cases rr with
                                 | cons _ _ => rw [hst] at hStk; exact False.elim hStk.2
                                 | nil =>
-                                    rw [hst] at hStk
-                                    constructor
+                                    rw [hst] at hStk; constructor
                                     · intro o f1 _ _ hEv; simp [evalWasmInsts, hsdSt, hst] at hEv; subst hEv
                                       exact ⟨1, by simp [evalSymTree, hStk.1]⟩
                                     · intro o f2 _ _ hEv; simp [evalSymTree, hStk.1] at hEv; subst hEv
                                       exact ⟨1, by simp [evalWasmInsts, hsdSt, hst]⟩
           | cons sc sRest =>
-              dsimp only at hSym
-              cases rctls with
+              dsimp only at hSym; cases rctls with
               | nil => exact False.elim hCtl
               | cons rc rRest =>
-                  obtain ⟨_, _, _, _, hAf, hCr⟩ := hCtl
-                  rw [hAf] at hSym
+                  have .intro _ (.intro _ (.intro _ (.intro _ (.intro hAf hCr)))) := hCtl; rw [hAf] at hSym
                   obtain ⟨hF, hB⟩ := ihd loopTgt stk locs shSpDelta facts nextEff rc.afterInsts sRest tree
                     slots effEnv rRest st hStk hLoc hShSp hCr hSfr hLfr hFacts hFfr hSym onCall onCut hCmono hKmono
                   constructor
@@ -5606,18 +5274,15 @@ theorem symExecWasmTree_sound (bt : ByteTree) (idx : WasmModuleIndex) (stubs : L
                         exact hF o f1' (fun nm fi as st' o' f' hm hlt => hOC nm fi as st' o' f' hm (Nat.lt_succ_of_lt hlt))
                           (fun lt as st' o' f' hl hsk hsh hlm hlt => hOK lt as st' o' f' hl hsk hsh hlm (Nat.lt_succ_of_lt hlt)) hEv
                   · intro o f2 hOC hOK hEv
-                    obtain ⟨f1, hf1⟩ := hB o f2 hOC hOK hEv
-                    exact ⟨f1 + 1, by simp [evalWasmInsts, hf1]⟩
+                    have .intro f1 hf1 := hB o f2 hOC hOK hEv; exact .intro (f1 + 1) (by simp [evalWasmInsts, hf1])
       | cons ins rest ih =>
           intro sctls tree slots effEnv rctls st hStk hLoc hShSp hCtl hSfr hLfr hFacts hFfr hSym
             onCall onCut hCmono hKmono
           cases ins with
           | endOp =>
-              unfold symExecWasmTree at hSym; unfold symExecWasmInstsAux at hSym
-              cases sctls with
+              unfold symExecWasmTree at hSym; unfold symExecWasmInstsAux at hSym; cases sctls with
               | nil =>
-                  dsimp only at hSym
-                  cases rctls with
+                  dsimp only at hSym; cases rctls with
                   | cons _ _ => exact False.elim hCtl
                   | nil =>
                       by_cases hre : rest.isEmpty && shSpDelta == 0
@@ -5628,22 +5293,19 @@ theorem symExecWasmTree_sound (bt : ByteTree) (idx : WasmModuleIndex) (stubs : L
                         | cons e er => cases er with
                           | cons _ _ => simp at hSym
                           | nil =>
-                              simp only [Option.some.injEq] at hSym; subst hSym
-                              cases hst : st.stack with
+                              simp only [Option.some.injEq] at hSym; subst hSym; cases hst : st.stack with
                               | nil => rw [hst] at hStk; exact False.elim hStk
                               | cons rv rr => cases rr with
                                 | cons _ _ => rw [hst] at hStk; exact False.elim hStk.2
                                 | nil =>
-                                    rw [hst] at hStk
-                                    constructor
+                                    rw [hst] at hStk; constructor
                                     · intro o f1 _ _ hEv; simp [evalWasmInsts, hreSt, hst] at hEv; subst hEv
                                       exact ⟨1, by simp [evalSymTree, hStk.1]⟩
                                     · intro o f2 _ _ hEv; simp [evalSymTree, hStk.1] at hEv; subst hEv
                                       exact ⟨1, by simp [evalWasmInsts, hreSt, hst]⟩
                       · simp [hre] at hSym
               | cons sc sRest =>
-                  dsimp only at hSym
-                  cases rctls with
+                  dsimp only at hSym; cases rctls with
                   | nil => exact False.elim hCtl
                   | cons rc rRest =>
                       obtain ⟨_, _, _, _, hAf, hCr⟩ := hCtl; rw [hAf] at hSym
@@ -5656,8 +5318,7 @@ theorem symExecWasmTree_sound (bt : ByteTree) (idx : WasmModuleIndex) (stubs : L
                         exact hF o f1' (fun nm fi as st' o' f' hm hlt => hOC nm fi as st' o' f' hm (Nat.lt_succ_of_lt hlt))
                           (fun lt as st' o' f' hl hsk hsh hlm hlt => hOK lt as st' o' f' hl hsk hsh hlm (Nat.lt_succ_of_lt hlt)) hEv
                       · intro o f2 hOC hOK hEv
-                        obtain ⟨f1, hf1⟩ := hB o f2 hOC hOK hEv
-                        exact ⟨f1 + 1, by simp [evalWasmInsts, hf1]⟩
+                        have .intro f1 hf1 := hB o f2 hOC hOK hEv; exact .intro (f1 + 1) (by simp [evalWasmInsts, hf1])
           | nop =>
               unfold symExecWasmTree at hSym; unfold symExecWasmInstsAux at hSym; dsimp only at hSym; simp only [symExecWasmInstsAux_eq] at hSym
               obtain ⟨hF, hB⟩ := ih stk locs shSpDelta facts nextEff sctls tree slots effEnv rctls st hStk hLoc hShSp hCtl hSfr hLfr hFacts hFfr hSym onCall onCut hCmono hKmono
@@ -5691,8 +5352,7 @@ theorem symExecWasmTree_sound (bt : ByteTree) (idx : WasmModuleIndex) (stubs : L
               cases hl : locs.find? l with
               | none => simp [hl] at hSym
               | some e =>
-                  simp only [hl] at hSym
-                  obtain ⟨v, hve, hlv⟩ := hLoc l e hl
+                  simp only [hl] at hSym; have .intro v (.intro hve hlv) := hLoc l e hl
                   have hSfr' : StkFresh nextEff (e :: stk) := by
                     intro x hx; cases hx with | head => exact hLfr l e hl | tail _ hm => exact hSfr x hm
                   obtain ⟨hF, hB⟩ := ih (e :: stk) locs shSpDelta facts nextEff sctls tree slots effEnv rctls
@@ -5708,8 +5368,7 @@ theorem symExecWasmTree_sound (bt : ByteTree) (idx : WasmModuleIndex) (stubs : L
                   cases hst : st.stack with
                   | nil => rw [hst] at hStk; exact False.elim hStk
                   | cons v vr =>
-                      rw [hst] at hStk
-                      have hSfr' : StkFresh nextEff er := fun x hx => hSfr x (List.Mem.tail _ hx)
+                      rw [hst] at hStk; have hSfr' : StkFresh nextEff er := fun x hx => hSfr x (List.Mem.tail _ hx)
                       have hLfr' : MapFresh nextEff (locs.insert l e) := mapFresh_insert nextEff locs hLfr l e (hSfr e (List.Mem.head _))
                       obtain ⟨hF, hB⟩ := ih er (locs.insert l e) shSpDelta facts nextEff sctls tree slots effEnv rctls
                         { st with stack := vr, locals := localSet st.locals l v }
@@ -5741,8 +5400,7 @@ theorem symExecWasmTree_sound (bt : ByteTree) (idx : WasmModuleIndex) (stubs : L
                   cases hst : st.stack with
                   | nil => rw [hst] at hStk; exact False.elim hStk
                   | cons v vr =>
-                      rw [hst] at hStk
-                      have hSfr' : StkFresh nextEff er := fun x hx => hSfr x (List.Mem.tail _ hx)
+                      rw [hst] at hStk; have hSfr' : StkFresh nextEff er := fun x hx => hSfr x (List.Mem.tail _ hx)
                       obtain ⟨hF, hB⟩ := ih er locs shSpDelta facts nextEff sctls tree slots effEnv rctls
                         { st with stack := vr } hStk.2 hLoc hShSp hCtl hSfr' hLfr hFacts hFfr hSym
                         onCall onCut hCmono hKmono
@@ -5764,8 +5422,7 @@ theorem symExecWasmTree_sound (bt : ByteTree) (idx : WasmModuleIndex) (stubs : L
                         | cons vf v2 => cases v2 with
                           | nil => rw [hst] at hStk; exact False.elim hStk.2.2
                           | cons vt vr =>
-                              rw [hst] at hStk
-                              let r := normSelect (wasmNormCond32 ec) et ef
+                              rw [hst] at hStk; let r := normSelect (wasmNormCond32 ec) et ef
                               have hce32 := evalSym_wasmNormCond32 slots effEnv ec vc hStk.1
                               have hre : evalSym slots effEnv r = some (if tvZext32 vc != 0 then vt else vf) :=
                                 evalSym_normSelect_s3 slots effEnv (wasmNormCond32 ec) et ef (tvZext32 vc) vt vf hce32 hStk.2.2.1 hStk.2.1
@@ -5791,8 +5448,7 @@ theorem symExecWasmTree_sound (bt : ByteTree) (idx : WasmModuleIndex) (stubs : L
                     cases hst : st.stack with
                     | nil => rw [hst] at hStk; exact False.elim hStk
                     | cons rv vr =>
-                        rw [hst] at hStk; simp only [Option.some.injEq] at hSym; subst hSym
-                        constructor
+                        rw [hst] at hStk; simp only [Option.some.injEq] at hSym; subst hSym; constructor
                         · intro o f1 _ _ hEv; simp [evalWasmInsts, hsdSt, hst] at hEv; subst hEv
                           exact ⟨1, by simp [evalSymTree, hStk.1]⟩
                         · intro o f2 _ _ hEv; simp [evalSymTree, hStk.1] at hEv; subst hEv
@@ -5901,8 +5557,7 @@ theorem symExecWasmTree_sound (bt : ByteTree) (idx : WasmModuleIndex) (stubs : L
                           | cons vb v1 => cases v1 with
                             | nil => rw [hst] at hStk; exact False.elim hStk.2
                             | cons va vr =>
-                                rw [hst] at hStk
-                                have hvb : vb = cb := by simpa [evalSym] using hStk.1.symm
+                                rw [hst] at hStk; have hvb : vb = cb := by simpa [evalSym] using hStk.1.symm
                                 subst hvb
                                 cases ht' : symExecWasmTree idx.types.toArray idx.funcTypes.toArray (buildWasmToAirMap fmap) (buildStubMap stubs.reverse) gShSp
                                     loopTgt (d + 1) (.eff nextEff :: er) locs shSpDelta facts (nextEff + 1) rest sctls with
@@ -5954,8 +5609,7 @@ theorem symExecWasmTree_sound (bt : ByteTree) (idx : WasmModuleIndex) (stubs : L
                       loopTgt (d + 1) (.eff nextEff :: er) locs shSpDelta facts (nextEff + 1) rest sctls with
                   | none => simp [ht'] at hSym
                   | some t' =>
-                      simp only [ht', Option.map_some, Option.some.injEq] at hSym; subst hSym
-                      by_cases h0 : vb == 0
+                      simp only [ht', Option.map_some, Option.some.injEq] at hSym; subst hSym; by_cases h0 : vb == 0
                       · have hrem0 : tvWasmRemS64 va vb = .error .divByZero := by simp [tvWasmRemS64, h0]
                         constructor
                         · intro o f1 _ _ hEv; simp only [evalWasmInsts, hop7f, hop81, Bool.false_eq_true, ite_false, ite_true, hst, hrem0] at hEv; cases hEv
@@ -5966,8 +5620,7 @@ theorem symExecWasmTree_sound (bt : ByteTree) (idx : WasmModuleIndex) (stubs : L
                       · have h0f : (vb == 0) = false := Bool.eq_false_iff.mpr h0
                         have hremOk : tvWasmRemS64 va vb = .ok (tvRemS64 va vb) := by
                           by_cases hm : va == INT64_MIN && vb == (-1) <;> simp [tvWasmRemS64, tvRemS64, h0f, hm]
-                        let q := tvRemS64 va vb
-                        let effEnv' := fun k => if k == nextEff then some q else effEnv k
+                        let q := tvRemS64 va vb; let effEnv' := fun k => if k == nextEff then some q else effEnv k
                         have hStk' : StkAgrees slots effEnv' (.eff nextEff :: er) (q :: vr) :=
                           ⟨by simp [evalSym, effEnv'], stkAgrees_stepEff slots effEnv er vr nextEff q hStk.2.2 (fun x hx => hSfr x (List.Mem.tail _ (List.Mem.tail _ hx)))⟩
                         have hLoc' := locAgrees_stepEff slots effEnv locs st.locals nextEff hLoc hLfr q
@@ -6017,8 +5670,7 @@ theorem symExecWasmTree_sound (bt : ByteTree) (idx : WasmModuleIndex) (stubs : L
                       · simp only [hopZ32, ite_true] at hSym
                         cases stk with | nil => simp at hSym | cons ea er =>
                         cases hst : st.stack with | nil => rw [hst] at hStk; exact False.elim hStk | cons va vr =>
-                        rw [hst] at hStk
-                        have hres := evalSym_normUn slots effEnv .zext32 ea va hStk.1
+                        rw [hst] at hStk; have hres := evalSym_normUn slots effEnv .zext32 ea va hStk.1
                         have hSfr' : StkFresh nextEff (normUn .zext32 ea :: er) := by
                           intro x hx; cases hx with | head => exact normUn_fresh nextEff .zext32 ea (hSfr ea (List.Mem.head _)) | tail _ hm => exact hSfr x (List.Mem.tail _ hm)
                         obtain ⟨hF, hB⟩ := ih (normUn .zext32 ea :: er) locs shSpDelta facts nextEff sctls tree slots effEnv rctls
@@ -6030,8 +5682,7 @@ theorem symExecWasmTree_sound (bt : ByteTree) (idx : WasmModuleIndex) (stubs : L
                         · simp only [hopAc, ite_true] at hSym
                           cases stk with | nil => simp at hSym | cons ea er =>
                           cases hst : st.stack with | nil => rw [hst] at hStk; exact False.elim hStk | cons va vr =>
-                          rw [hst] at hStk
-                          have hres := evalSym_normUn slots effEnv .sext32 ea va hStk.1
+                          rw [hst] at hStk; have hres := evalSym_normUn slots effEnv .sext32 ea va hStk.1
                           have hSfr' : StkFresh nextEff (normUn .sext32 ea :: er) := by
                             intro x hx; cases hx with | head => exact normUn_fresh nextEff .sext32 ea (hSfr ea (List.Mem.head _)) | tail _ hm => exact hSfr x (List.Mem.tail _ hm)
                           obtain ⟨hF, hB⟩ := ih (normUn .sext32 ea :: er) locs shSpDelta facts nextEff sctls tree slots effEnv rctls
@@ -6147,8 +5798,7 @@ theorem symExecWasmTree_sound (bt : ByteTree) (idx : WasmModuleIndex) (stubs : L
                             have hstSd : st.shSpDelta = 0 := hShSp.trans hsd0
                             subst har0; subst hlb; subst hla; subst hoc
                             have hrctlsEq : rctls = lt.outerCtls.map symCtlToRun := ctlMatch_eq_symToRun lt.outerCtls rctls hCtl
-                            subst hrctlsEq
-                            cases hlu : symLookupList locs lt.spec.liveLocals with
+                            subst hrctlsEq; cases hlu : symLookupList locs lt.spec.liveLocals with
                             | none => simp [hlu] at hSym
                             | some es =>
                                 simp only [hlu, Option.map_some, Option.some.injEq] at hSym; subst hSym
@@ -6176,8 +5826,7 @@ theorem symExecWasmTree_sound (bt : ByteTree) (idx : WasmModuleIndex) (stubs : L
               | some tfa =>
                   rcases tfa with ⟨tBr, fBr, after⟩; simp only [har, hsp] at hSym
                   cases hst : st.stack with | nil => rw [hst] at hStk; exact False.elim hStk | cons vc vr =>
-                  rw [hst] at hStk
-                  let ec := wasmNormCond32 ec0
+                  rw [hst] at hStk; let ec := wasmNormCond32 ec0
                   have hce32 : evalSym slots effEnv ec = some (tvZext32 vc) :=
                     evalSym_wasmNormCond32 slots effEnv ec0 vc hStk.1
                   have hcf32 : FreshEffs nextEff ec := wasmNormCond32_fresh nextEff ec0 (hSfr ec0 (List.Mem.head _))
@@ -6191,8 +5840,7 @@ theorem symExecWasmTree_sound (bt : ByteTree) (idx : WasmModuleIndex) (stubs : L
                       | _, _ => none) : Option (List SymExpr × NatMap SymExpr)) with
                   | some pM =>
                       rcases pM with ⟨stkM, locM⟩
-                      rw [hmrg] at hSym; dsimp only at hSym
-                      cases hpT : symExecWasmPureRegion facts er locs [] tBr with
+                      rw [hmrg] at hSym; dsimp only at hSym; cases hpT : symExecWasmPureRegion facts er locs [] tBr with
                       | none => simp [hpT] at hmrg
                       | some rT =>
                           rcases rT with ⟨stkT, locT, wT⟩
@@ -6200,8 +5848,7 @@ theorem symExecWasmTree_sound (bt : ByteTree) (idx : WasmModuleIndex) (stubs : L
                           | none => simp [hpT, hpF] at hmrg
                           | some rF =>
                               rcases rF with ⟨stkF, locF, wF⟩
-                              simp only [hpT, hpF] at hmrg
-                              cases hms : mergeWasmStk (wasmNormCond32 ec0) stkT stkF with
+                              simp only [hpT, hpF] at hmrg; cases hms : mergeWasmStk (wasmNormCond32 ec0) stkT stkF with
                               | none => simp [hms] at hmrg
                               | some stkM0 =>
                                   cases hml : mergeWasmLocs (wasmNormCond32 ec0) locT locF locs (wT ++ wF) with
@@ -6217,8 +5864,7 @@ theorem symExecWasmTree_sound (bt : ByteTree) (idx : WasmModuleIndex) (stubs : L
                                       obtain ⟨hLoM, hLfM⟩ := mergeWasmLocs_sound slots effEnv nextEff ec (tvZext32 vc) hce32 hcf32 locT locF lsT lsF hLoT hLoF hLfT hLfF (wT ++ wF) locs locM0
                                         (fun u e hu hnot => by
                                           simp only [List.contains_append, Bool.or_eq_false_iff] at hnot
-                                          obtain ⟨v, hv1, hv2⟩ := hLoc u e hu
-                                          refine ⟨v, hv1, ?_⟩
+                                          have .intro v (.intro hv1 hv2) := hLoc u e hu; refine .intro v (.intro hv1 ?_)
                                           cases hcvb : (tvZext32 vc != 0)
                                           · simp only [Bool.false_eq_true, ite_false]; rw [hKeepF u hnot.2 rfl]; exact hv2
                                           · simp only [ite_true]; rw [hKeepT u hnot.1 rfl]; exact hv2)
@@ -6343,8 +5989,7 @@ theorem symExecWasmTree_sound (bt : ByteTree) (idx : WasmModuleIndex) (stubs : L
                                   exact ⟨f2, by rw [evalSymTree_normIteIdem, evalSymTree_normIte onCall onCut slots nextEff effEnv ec (tvZext32 vc) hce32 tT tF st.ast f2]; simp [evalSymTree, hce32, hvc, hf2]⟩
                                 · intro o f2 hOC hOK hEv
                                   rw [evalSymTree_normIteIdem, evalSymTree_normIte onCall onCut slots nextEff effEnv ec (tvZext32 vc) hce32 tT tF st.ast f2] at hEv
-                                  simp only [evalSymTree, hce32, hvc] at hEv
-                                  obtain ⟨f1, hf1⟩ := hB o f2 hOC hOK hEv
+                                  simp only [evalSymTree, hce32, hvc] at hEv; have .intro f1 hf1 := hB o f2 hOC hOK hEv
                                   exact ⟨f1 + 1, by unfold evalWasmInsts; simp only [hst, har, hsp, hvc]; exact hf1⟩
           | br lbl =>
               unfold symExecWasmTree at hSym; unfold symExecWasmInstsAux at hSym; dsimp only at hSym
@@ -6359,8 +6004,7 @@ theorem symExecWasmTree_sound (bt : ByteTree) (idx : WasmModuleIndex) (stubs : L
                       simp only [huS] at hSym
                       obtain ⟨vU, huR, hStkU⟩ := stkAgrees_unwind slots effEnv stk st.stack sc.arity sc.baseDepth hStk stkU huS
                       have hSfrU := stkFresh_unwind nextEff stk stkU sc.arity sc.baseDepth hSfr huS
-                      rw [hAr, hBd] at huR
-                      cases hlc : sc.loopCut? with
+                      rw [hAr, hBd] at huR; cases hlc : sc.loopCut? with
                       | none =>
                           simp only [hlc] at hSym
                           have hCt' : CtlMatch (if sc.isLoop then sctls.drop lbl else sctls.drop (lbl + 1))
@@ -6391,8 +6035,7 @@ theorem symExecWasmTree_sound (bt : ByteTree) (idx : WasmModuleIndex) (stubs : L
                                 obtain ⟨⟨⟨⟨⟨⟨⟨⟨hemp, hsd0⟩, hscL⟩, hscAr⟩, hscBd⟩, hlsEq⟩, hlb⟩, hla⟩, hoc⟩ := hcond
                                 have hstkNil : stkU = [] := List.isEmpty_iff.mp hemp
                                 have hvUNil : vU = [] := by rw [hstkNil] at hStkU; cases vU with | nil => rfl | cons _ _ => exact False.elim hStkU
-                                have hstSd : st.shSpDelta = 0 := hShSp.trans hsd0
-                                subst hlsEq
+                                have hstSd : st.shSpDelta = 0 := hShSp.trans hsd0; subst hlsEq
                                 have hrcL : rc.isLoop = true := hisL.symm.trans hscL
                                 have hrcAr : rc.arity = 0 := hAr.symm.trans hscAr
                                 have hrcBd : rc.baseDepth = 0 := hBd.symm.trans hscBd
@@ -6428,8 +6071,7 @@ theorem symExecWasmTree_sound (bt : ByteTree) (idx : WasmModuleIndex) (stubs : L
               | some sc =>
                   simp only [hsc] at hSym
                   cases hst : st.stack with | nil => rw [hst] at hStk; exact False.elim hStk | cons vc vr =>
-                  rw [hst] at hStk
-                  let ec := wasmNormCond32 ec0
+                  rw [hst] at hStk; let ec := wasmNormCond32 ec0
                   have hce32 : evalSym slots effEnv ec = some (tvZext32 vc) :=
                     evalSym_wasmNormCond32 slots effEnv ec0 vc hStk.1
                   have hcf32 : FreshEffs nextEff ec := wasmNormCond32_fresh nextEff ec0 (hSfr ec0 (List.Mem.head _))
@@ -6507,8 +6149,7 @@ theorem symExecWasmTree_sound (bt : ByteTree) (idx : WasmModuleIndex) (stubs : L
                                         obtain ⟨⟨⟨⟨⟨⟨⟨⟨hemp, hsd0⟩, hscL⟩, hscAr⟩, hscBd⟩, hlsEq⟩, hlb⟩, hla⟩, hoc⟩ := hcond
                                         have hstkNil : stkU = [] := List.isEmpty_iff.mp hemp
                                         have hvUNil : vU = [] := by rw [hstkNil] at hStkU; cases vU with | nil => rfl | cons _ _ => exact False.elim hStkU
-                                        have hstSd : st.shSpDelta = 0 := hShSp.trans hsd0
-                                        subst hlsEq
+                                        have hstSd : st.shSpDelta = 0 := hShSp.trans hsd0; subst hlsEq
                                         have hrcL : rc.isLoop = true := hisL.symm.trans hscL
                                         have hrcAr : rc.arity = 0 := hAr.symm.trans hscAr
                                         have hrcBd : rc.baseDepth = 0 := hBd.symm.trans hscBd
@@ -6535,8 +6176,7 @@ theorem symExecWasmTree_sound (bt : ByteTree) (idx : WasmModuleIndex) (stubs : L
                                               obtain ⟨f1, hf1⟩ := hOK lt as { st with stack := vU } o f2' rfl hvUNil hstSd hasL (Nat.lt_succ_self _) hEv
                                               exact ⟨f1, by simp only [hrcL, ite_true, hrcLab, hDropEq]; exact hf1⟩
                                       · simp [hcond] at htT
-                            obtain ⟨hFT, hBT⟩ := hTakenPair
-                            constructor
+                            have .intro hFT hBT := hTakenPair; constructor
                             · intro o f1 hOC hOK hEv
                               cases f1 with | zero => simp [evalWasmInsts] at hEv | succ f1' =>
                               simp only [evalWasmInsts, hst, hvc, ite_true, hrc, huR] at hEv
@@ -6564,15 +6204,13 @@ theorem symExecWasmTree_sound (bt : ByteTree) (idx : WasmModuleIndex) (stubs : L
                               exact ⟨f2, by rw [evalSymTree_normIte onCall onCut slots nextEff effEnv ec (tvZext32 vc) hce32 tT tF st.ast f2]; simp [evalSymTree, hce32, hvc, hf2]⟩
                             · intro o f2 hOC hOK hEv
                               rw [evalSymTree_normIte onCall onCut slots nextEff effEnv ec (tvZext32 vc) hce32 tT tF st.ast f2] at hEv
-                              simp only [evalSymTree, hce32, hvc] at hEv
-                              obtain ⟨f1, hf1⟩ := hBF o f2 hOC hOK hEv
+                              simp only [evalSymTree, hce32, hvc] at hEv; have .intro f1 hf1 := hBF o f2 hOC hOK hEv
                               exact ⟨f1 + 1, by simp [evalWasmInsts, hst, hvc, hf1]⟩
           | call fidx =>
               unfold symExecWasmTree at hSym; unfold symExecWasmInstsAux at hSym; dsimp only at hSym; simp only [symExecWasmInstsAux_eq] at hSym; rw [hStub] at hSym
               cases hsr : wasmLookupStub stubs fidx with
               | some sr =>
-                  simp only [hsr] at hSym
-                  cases sr with
+                  simp only [hsr] at hSym; cases sr with
                   | ld64 off =>
                       cases stk with | nil => simp at hSym | cons eb er =>
                       cases hst : st.stack with | nil => rw [hst] at hStk; exact False.elim hStk | cons vb vr =>
@@ -6613,8 +6251,7 @@ theorem symExecWasmTree_sound (bt : ByteTree) (idx : WasmModuleIndex) (stubs : L
                       | none => simp [ht'] at hSym
                       | some t' =>
                           simp only [ht', Option.map_some, Option.some.injEq] at hSym; subst hSym
-                          let raw := memReadBytes st.ast.mem (vb + off + tvMul64 vi scale) 1
-                          let rv := tvZext8 raw
+                          let raw := memReadBytes st.ast.mem (vb + off + tvMul64 vi scale) 1; let rv := tvZext8 raw
                           let effEnv' := fun k => if k == nextEff then some raw else effEnv k
                           have h1 := evalSym_normBinFacts slots effEnv facts hFacts .add eb (.const off) vb off hStk.2.1 rfl
                           have h2 := evalSym_normBinFacts slots effEnv facts hFacts .mul ei (.const scale) vi scale hStk.1 rfl
@@ -6690,8 +6327,7 @@ theorem symExecWasmTree_sound (bt : ByteTree) (idx : WasmModuleIndex) (stubs : L
                                 (tvAnd64 vv 7) (Int64.ofNat tag) h1 rfl
                             have hAndNat : (tvAnd64 vv 7).toBitVec.toNat = (vv.toUInt64 &&& 7).toNat := rfl
                             have hOfNat : (Int64.ofNat tag).toBitVec.toNat = tag := by
-                              have hlt8 : tag < 8 := Nat.lt_of_not_le htg
-                              change (BitVec.ofNat 64 tag).toNat = tag
+                              have hlt8 : tag < 8 := Nat.lt_of_not_le htg; change (BitVec.ofNat 64 tag).toNat = tag
                               rw [BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt (by omega)
                             have hTagIff : ((vv.toUInt64 &&& 7).toNat != tag) = (tvEq64 (tvAnd64 vv 7) (Int64.ofNat tag) == 0) := by
                               by_cases he : (vv.toUInt64 &&& 7).toNat = tag
@@ -6767,8 +6403,7 @@ theorem symExecWasmTree_sound (bt : ByteTree) (idx : WasmModuleIndex) (stubs : L
                                fun o f2 hOC hOK hEv => by obtain ⟨f1, hf1⟩ := hB o f2 hOC hOK hEv; exact ⟨f1, by unfold evalWasmInsts; simp only [hsr, hposSt, ite_true]; exact hf1⟩⟩
                       · simp [hpos] at hSym
                   | trapCall k =>
-                      simp only [Option.some.injEq] at hSym; subst hSym
-                      constructor
+                      simp only [Option.some.injEq] at hSym; subst hSym; constructor
                       · intro o f1 _ _ hEv; unfold evalWasmInsts at hEv; simp only [hsr] at hEv; cases hEv; exact ⟨1, rfl⟩
                       · intro o f2 _ _ hEv; simp [evalSymTree] at hEv; cases hEv; exact ⟨1, by unfold evalWasmInsts; simp only [hsr]⟩
                   | callRt sym =>
@@ -6779,12 +6414,10 @@ theorem symExecWasmTree_sound (bt : ByteTree) (idx : WasmModuleIndex) (stubs : L
                         have hftEq : (idx.funcTypes.toArray[fidx]? >>= fun ti => idx.types.toArray[ti]?) =
                                      (idx.funcTypes[fidx]? >>= fun ti => idx.types[ti]?) := by
                           rw [hFTGet]; cases idx.funcTypes[fidx]? <;> simp [hTypesGet]
-                        rw [hftEq] at hSym
-                        cases hft : (idx.funcTypes[fidx]? >>= fun ti => idx.types[ti]?) with
+                        rw [hftEq] at hSym; cases hft : (idx.funcTypes[fidx]? >>= fun ti => idx.types[ti]?) with
                         | none => simp [hft] at hSym
                         | some ft =>
-                            simp only [hft] at hSym
-                            cases hpop : symPopN ft.params.length stk [] with
+                            simp only [hft] at hSym; cases hpop : symPopN ft.params.length stk [] with
                             | none => simp [hpop] at hSym
                             | some esPair =>
                                 rcases esPair with ⟨eargs, stk'⟩; simp only [hpop] at hSym
@@ -6826,8 +6459,7 @@ theorem symExecWasmTree_sound (bt : ByteTree) (idx : WasmModuleIndex) (stubs : L
                                       obtain ⟨f2, hf2⟩ := hF o f1 hOC hOK hEv
                                       exact ⟨f2, by simp only [evalSymTree, hmapE]; exact hf2⟩
                                     · intro o f2 hOC hOK hEv
-                                      simp only [evalSymTree, hmapE] at hEv
-                                      obtain ⟨f1, hf1⟩ := hB o f2 hOC hOK hEv
+                                      simp only [evalSymTree, hmapE] at hEv; have .intro f1 hf1 := hB o f2 hOC hOK hEv
                                       exact ⟨f1, by unfold evalWasmInsts; simp only [hsr, hgtSt, ite_false, hft, hpopV]; exact hf1⟩
               | none =>
                   by_cases hgt : shSpDelta > 0
@@ -6843,8 +6475,7 @@ theorem symExecWasmTree_sound (bt : ByteTree) (idx : WasmModuleIndex) (stubs : L
                         cases hft : (idx.funcTypes[fidx]? >>= fun ti => idx.types[ti]?) with
                         | none => simp [hw2a, hft] at hSym
                         | some ft =>
-                            simp only [hw2a, hft] at hSym
-                            cases hpop : symPopN ft.params.length stk [] with
+                            simp only [hw2a, hft] at hSym; cases hpop : symPopN ft.params.length stk [] with
                             | none => simp [hpop] at hSym
                             | some esPair =>
                                 rcases esPair with ⟨eargs, stk'⟩; simp only [hpop] at hSym
@@ -6880,8 +6511,7 @@ theorem symExecWasmTree_sound (bt : ByteTree) (idx : WasmModuleIndex) (stubs : L
                                             ∃ f1, evalWasmInsts bt idx stubs gShSp lt.lbody ({ isLoop := true, labelInsts := lt.lbody, afterInsts := lt.lafter } :: lt.outerCtls.map symCtlToRun) st' f1 = .done o') →
                                           evalSymTree onCall onCut slots (nextEff + 1) effEnv' t' { st.ast with trace := tr' } f2 = .done o →
                                           ∃ f1, evalWasmInsts bt idx stubs gShSp rest rctls { st with stack := rv :: vs', ast := { st.ast with trace := tr' } } f1 = .done o) := by
-                                      intro rv tr'
-                                      let effEnv' := fun k => if k == nextEff then some rv else effEnv k
+                                      intro rv tr'; let effEnv' := fun k => if k == nextEff then some rv else effEnv k
                                       have hStk'' : StkAgrees slots effEnv' (.eff nextEff :: stk') (rv :: vs') :=
                                         ⟨by simp [evalSym, effEnv'], stkAgrees_stepEff slots effEnv stk' vs' nextEff rv hStkP hSfrP⟩
                                       have hSfr'' : StkFresh (nextEff + 1) (.eff nextEff :: stk') := by
@@ -6902,8 +6532,7 @@ theorem symExecWasmTree_sound (bt : ByteTree) (idx : WasmModuleIndex) (stubs : L
                                           simp only [hc] at hEv
                                           obtain ⟨fc, hfc⟩ := hOC callee fidx argVals st.ast co f1' hMem (Nat.lt_succ_self _) hc
                                           cases co with
-                                          | ub =>
-                                              cases hEv; exact ⟨fc + 1, by simp [evalSymTree, hmapE, hfc]⟩
+                                          | ub => cases hEv; exact .intro (fc + 1) (by simp [evalSymTree, hmapE, hfc])
                                           | trap k tr =>
                                               cases hEv; exact ⟨fc + 1, by simp [evalSymTree, hmapE, hfc]⟩
                                           | ret rvs tr' =>
@@ -6960,8 +6589,7 @@ theorem symExecWasmTree_sound (bt : ByteTree) (idx : WasmModuleIndex) (stubs : L
                     cases hft : (idx.funcTypes[fidx]? >>= fun ti => idx.types[ti]?) with
                     | none => simp [hw2a, hft] at hSym
                     | some ft =>
-                        simp only [hw2a, hft] at hSym
-                        cases hpop : symPopN ft.params.length stk [] with
+                        simp only [hw2a, hft] at hSym; cases hpop : symPopN ft.params.length stk [] with
                         | none => simp [hpop] at hSym
                         | some esPair =>
                             rcases esPair with ⟨eargs, stk'⟩; simp only [hpop, Option.some.injEq] at hSym; subst hSym
@@ -6984,8 +6612,7 @@ theorem symExecWasmTree_sound (bt : ByteTree) (idx : WasmModuleIndex) (stubs : L
               | none => simp [hs] at hSym
               | some dp =>
                   rcases dp with ⟨delta, rest2⟩
-                  simp only [hs] at hSym
-                  by_cases hgt : shSpDelta + delta > 0
+                  simp only [hs] at hSym; by_cases hgt : shSpDelta + delta > 0
                   · simp [hgt] at hSym
                   · simp only [hgt, ite_false] at hSym
                     have hgtSt : ¬ (st.shSpDelta + delta > 0) := by rw [hShSp]; exact hgt
@@ -7092,71 +6719,42 @@ theorem checkWasmMod_eval_eq (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : 
       ∀ (args : List Int64) (ast : AirState) (o : Obs),
         (∃ f1, evalAirFn optMod fnName args ast f1 = .done o) ↔
         (∃ f2, evalWasmFuncSt bt idx m.stubRoles g.gShSp fidx args ast f2 = .done o) := by
-  simp only [checkWasmMod, hDec] at hchk
-  cases hU : buildUniqueFnMap {} optMod.funcs with
+  simp only [checkWasmMod, hDec] at hchk; cases hU : buildUniqueFnMap {} optMod.funcs with
   | none => simp [hU] at hchk
   | some fnMap =>
-      simp only [hU, Bool.and_eq_true] at hchk
-      have hAllFn := List.all_eq_true.mp hchk.2.1.2
+      simp only [hU, Bool.and_eq_true] at hchk; have hAllFn := List.all_eq_true.mp hchk.2.1.2
       let witMap := TvStrMap.ofList (wit.fnWits.reverse.map (fun w => (w.fnName, w)))
       have hFnRef : ∀ fnName fidx, (fnName, fidx) ∈ m.userFnMap →
           ∃ fL, findFn? optMod fnName = some fL ∧
             checkWasmFnRefinesFast bt idx.types.toArray idx.funcTypes.toArray idx.codes.toArray
               (buildWasmToAirMap m.userFnMap) (buildStubMap m.stubRoles.reverse) g m.wasmLayout optMod witMap fL fidx = true := by
-        intro fnName fidx hmem
-        have h1 := hAllFn (fnName, fidx) hmem
-        cases hf : fnMap.find? fnName with
+        intro fnName fidx hmem; have h1 := hAllFn (fnName, fidx) hmem; cases hf : fnMap.find? fnName with
         | none => simp [hf] at h1
         | some fL =>
-            simp only [hf] at h1
-            exact ⟨fL, buildUniqueFnMap_findFn optMod fnMap hU fnName fL hf, h1⟩
-      -- Note: for any `nm` called inside a verified `AIR-L` tree that matches a verified Wasm tree,
-      -- `wasmCallOracle` is only ever queried on names present in `m.userFnMap`! Wait: what if `evalAirFn`
-      -- calls a name NOT in `m.userFnMap`? Then `wasmCallOracle` would be vacuously true for EVERY `o` --
-      -- EXCEPT `wasmCallOracle` is passed to `symExecAirTree_sound` Forward! If `h : ∃ o, ...` picks a DIFFERENT `o`
-      -- when no `fidx` exists, `hOC` would fail!
-      -- FIX IN 1 LINE: in `wasmCallOracle`, add `(∃ fidx, (nm, fidx) ∈ m.userFnMap)`? No: if `nm` is NOT in `m.userFnMap`,
-      -- `symExecWasmTree` NEVER produces `.call nm` or `.tailcall nm`! So `tL = tW` NEVER CONTAINS `.call nm` or `.tailcall nm`!
-      -- Even better: for `nm` NOT in `m.userFnMap`, `evalAirFn optMod nm as st' f' = .done o'` can simply be returned by `wasmCallOracle`?
-      -- YES!! Define `onCallFwd nm as st' _ := if ∃ fi, (nm, fi) ∈ m.userFnMap then wasmCallOracle bt idx m g.gShSp nm as st' 0 else .done .ub`?
-      -- Wait: if `nm ∉ m.userFnMap`, `evalSymTree` NEVER reaches `.call nm` because `tL = tW` and `symExecWasmTree` only emits `.call nm` when `w2a.find? fidx = some nm`, which proves `(nm, fidx) ∈ m.userFnMap`!
-      -- Actually, even simpler: `wasmCallOracle` ONLY needs `Classical.choose` to match `o'` when `∃ fidx, (nm, fidx) ∈ m.userFnMap`,
-      -- and if `¬ ∃ fidx, (nm, fidx) ∈ m.userFnMap`, then in `onCallFwd` return `evalAirFn optMod nm as st' fuel`!!
-      -- OMG!! LOOK AT THAT:
-      -- `onCallFwd nm as st' f := if ∃ fi, (nm, fi) ∈ m.userFnMap then wasmCallOracle bt idx m g.gShSp nm as st' f else evalAirFn optMod nm as st' f`!
-      -- - Monotonic? YES (`rfl` in true branch, `evalAirFn_mono` in false branch)!
-      -- - In `symExecAirTree_sound` Forward `hOC`:
-      --   * If `∃ fi, (nm, fi) ∈ m.userFnMap`: `ihN` gives `∀ fi, ... → ∃ f2, evalWasmFuncSt ... = .done o'`, and since `∃ fi` exists, `evalWasmFuncSt_det` proves `Classical.choose h = o'`!!
-      --   * If `¬ ∃ fi, (nm, fi) ∈ m.userFnMap`: `onCallFwd nm as st' f' = evalAirFn optMod nm as st' f' = .done o'`!!
-      -- - In `symExecWasmTree_sound` Backward `hOC`: we are GIVEN `(nm, fidx) ∈ m.userFnMap`, so we are AUTOMATICALLY in the true branch `wasmCallOracle`, which immediately unpacks `∃ f1, evalWasmFuncSt bt idx m.stubRoles g.gShSp fidx as st' f1 = .done o'`!!
+            simp only [hf] at h1; exact .intro fL (.intro (buildUniqueFnMap_findFn optMod fnMap hU fnName fL hf) h1)
       let onCallFwd : String → List Int64 → AirState → Nat → EvalRes := fun nm as st' f =>
         letI := Classical.propDecidable
         if ∃ fi, (nm, fi) ∈ m.userFnMap then wasmCallOracle bt idx m g.gShSp nm as st' f
         else evalAirFn optMod nm as st' f
       have hCallFwdMono : ∀ nm as st' o f1 f2, f1 ≤ f2 → onCallFwd nm as st' f1 = .done o → onCallFwd nm as st' f2 = .done o := by
-        intro nm as st' o f1 f2 hle h; dsimp only [onCallFwd] at h ⊢
-        split at h <;> split <;> try contradiction
+        intro nm as st' o f1 f2 hle h; dsimp only [onCallFwd] at h |-; split at h <;> split <;> try contradiction
         · exact h
         · exact evalAirFn_mono optMod nm as st' o f1 f2 hle h
       have hCallFwdElim : ∀ nm fidx as st' o f, (nm, fidx) ∈ m.userFnMap →
           onCallFwd nm as st' f = .done o → ∃ f1, evalWasmFuncSt bt idx m.stubRoles g.gShSp fidx as st' f1 = .done o := by
         intro nm fidx as st' o f hmem h
         have hex : ∃ fi, (nm, fi) ∈ m.userFnMap := ⟨fidx, hmem⟩
-        dsimp only [onCallFwd, wasmCallOracle] at h
-        simp only [hex, ite_true] at h
-        split at h
+        dsimp only [onCallFwd, wasmCallOracle] at h; simp only [hex, ite_true] at h; split at h
         · rename_i hexO; cases h; exact Classical.choose_spec hexO fidx hmem
         · cases h
       have hWasmCutMono : ∀ lt? cid as st' o f1 f2, f1 ≤ f2 →
           wasmCutOracle bt idx m.stubRoles g.gShSp lt? cid as st' f1 = .done o →
-          wasmCutOracle bt idx m.stubRoles g.gShSp lt? cid as st' f2 = .done o := by
-        intro _ _ _ _ _ _ _ _ h; exact h
+          wasmCutOracle bt idx m.stubRoles g.gShSp lt? cid as st' f2 = .done o := by intro _ _ _ _ _ _ _ _ h; exact h
       have hWasmCutElim : ∀ lt as stW o f, stW.stack = [] → stW.shSpDelta = 0 → lt.spec.liveLocals.mapM stW.locals = some as →
           wasmCutOracle bt idx m.stubRoles g.gShSp (some lt) lt.spec.airCut as stW.ast f = .done o →
           ∃ f1, evalWasmInsts bt idx m.stubRoles g.gShSp lt.lbody
             ({ isLoop := true, labelInsts := lt.lbody, afterInsts := lt.lafter } :: lt.outerCtls.map symCtlToRun) stW f1 = .done o := by
-        intro lt as stW o f hsk hsh hlm h
-        dsimp only [wasmCutOracle] at h; simp only [beq_self_eq_true, ite_true] at h
+        intro lt as stW o f hsk hsh hlm h; dsimp only [wasmCutOracle] at h; simp only [beq_self_eq_true, ite_true] at h
         split at h
         · rename_i hexO; cases h; exact Classical.choose_spec hexO stW hsk hsh rfl hlm
         · cases h
@@ -7166,9 +6764,7 @@ theorem checkWasmMod_eval_eq (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : 
       have hAirCutElim : ∀ fL cid b as e0 e' st' o f, findBlk? fL cid = some b → envBindList e0 b.params as = some e' →
           airCutOracle optMod fL cid as st' f = .done o →
           ∃ f1, evalAirInsts optMod fL b.insts b.term e' st' f1 = .done o := by
-        intro fL cid b as e0 e' st' o f hfb hbe h
-        dsimp only [airCutOracle] at h
-        split at h
+        intro fL cid b as e0 e' st' o f hfb hbe h; dsimp only [airCutOracle] at h; split at h
         · rename_i hexO; cases h; exact Classical.choose_spec hexO b e0 e' hfb hbe
         · cases h
       -- Direction 1: AIR-L -> Wasm32 (strong induction on AIR fuel `N`)!
@@ -7181,8 +6777,7 @@ theorem checkWasmMod_eval_eq (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : 
             ((witMap.find? fL.name) >>= (·.loopCut)) = some lt.spec →
             (idx.codes[fidx]? >>= decodeWasmFuncBody bt >>= (fun b => findFirstLoop b.insts)) = some (lt.lbody, lt.lafter, lt.outerCtls) →
             (∃ bLc e0 e', findBlk? fL lt.spec.airCut = some bLc ∧
-              envBindList e0 bLc.params as = some e' ∧
-              evalAirInsts optMod fL bLc.insts bLc.term e' ast N = .done o) →
+              envBindList e0 bLc.params as = some e' /\ evalAirInsts optMod fL bLc.insts bLc.term e' ast N = .done o) ->
             ∀ stW, stW.stack = [] → stW.shSpDelta = 0 → stW.ast = ast → lt.spec.liveLocals.mapM stW.locals = some as →
             ∃ f2, evalWasmInsts bt idx m.stubRoles g.gShSp lt.lbody
               ({ isLoop := true, labelInsts := lt.lbody, afterInsts := lt.lafter } :: lt.outerCtls.map symCtlToRun) stW f2 = .done o) := by
@@ -7190,15 +6785,13 @@ theorem checkWasmMod_eval_eq (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : 
         | ind N ihN =>
             have hFwdCall : ∀ nm as st' o' f', f' < N → evalAirFn optMod nm as st' f' = .done o' →
                 ∃ f2, onCallFwd nm as st' f2 = .done o' := by
-              intro nm as st' o' f' hlt hEv
-              letI := Classical.propDecidable
+              intro nm as st' o' f' hlt hEv; letI := Classical.propDecidable
               by_cases hex : ∃ fi, (nm, fi) ∈ m.userFnMap
               · refine ⟨0, ?_⟩
                 dsimp only [onCallFwd, wasmCallOracle]; simp only [hex, ite_true]
                 have hexO : ∃ o, ∀ fi, (nm, fi) ∈ m.userFnMap → ∃ f2, evalWasmFuncSt bt idx m.stubRoles g.gShSp fi as st' f2 = .done o :=
                   ⟨o', fun fi hfi => (ihN f' hlt).1 nm fi as st' o' hfi hEv⟩
-                simp only [hexO, dite_true]
-                obtain ⟨fi0, hfi0⟩ := hex
+                simp only [hexO, dite_true]; have .intro fi0 hfi0 := hex
                 obtain ⟨fa, hfa⟩ := Classical.choose_spec hexO fi0 hfi0
                 obtain ⟨fb, hfb⟩ := (ihN f' hlt).1 nm fi0 as st' o' hfi0 hEv
                 rw [evalWasmFuncSt_det bt idx m.stubRoles g.gShSp fi0 as st' _ o' fa fb hfa hfb]
@@ -7216,11 +6809,8 @@ theorem checkWasmMod_eval_eq (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : 
                       cases hbod : (idx.codes[fidx]? >>= decodeWasmFuncBody bt) with
                       | none => simp [hBlks, hft, hbod] at hRef
                       | some body =>
-                          simp only [hBlks, hft, hbod, Bool.and_eq_true] at hRef
-                          have hLtok := hRef.1.1.1.1.1
-                          have hLen := hRef.1.1.1.1.2
-                          have hNd := hRef.1.1.1.2
-                          have hEnt := hRef.2.1
+                          simp only [hBlks, hft, hbod, Bool.and_eq_true] at hRef; have hLtok := hRef.1.1.1.1.1
+                          have hLen := hRef.1.1.1.1.2; have hNd := hRef.1.1.1.2; have hEnt := hRef.2.1
                           have hLoop := hRef.2.2
                           have hArLen : fL.params.length = ft.params.length := beq_iff_eq.mp hLen
                           let fw? := witMap.find? fL.name
@@ -7238,8 +6828,7 @@ theorem checkWasmMod_eval_eq (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : 
                                   [] (initWasmSymLocals ft.params.length body.localTypes.length) 0 [] 0 body.insts [] with
                               | none => dsimp only [fw?, loopTgt?] at hWasmT; simp only [hAirL, hWasmT] at hEnt; cases hEnt
                               | some tW =>
-                                  dsimp only [fw?, loopTgt?] at hWasmT
-                                  simp only [hAirL, hWasmT] at hEnt
+                                  dsimp only [fw?, loopTgt?] at hWasmT; simp only [hAirL, hWasmT] at hEnt
                                   have hEntEq := symTreeEq_eq _ _ hEnt; subst hEntEq
                                   simp only [evalAirFn, hFind, hBlks] at hEv
                                   cases hBind : envBindList emptyEnv fL.params args with
@@ -7270,8 +6859,7 @@ theorem checkWasmMod_eval_eq (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : 
                                           | none => simp only [hlc] at hcm; cases hcm
                                           | some ls =>
                                               simp only [hlc, List.contains_cons, List.contains_nil, Bool.or_false, beq_iff_eq] at hcm
-                                              subst hcm
-                                              cases hfl : findFirstLoop body.insts with
+                                              subst hcm; cases hfl : findFirstLoop body.insts with
                                               | none => simp only [hlc, hfl] at hLtok; cases hLtok
                                               | some tup =>
                                                   rcases tup with ⟨lb, la, oc⟩
@@ -7309,8 +6897,7 @@ theorem checkWasmMod_eval_eq (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : 
                                       exact ⟨f2, by simp [evalWasmFuncSt, hft, hbod, hArW, hf2]⟩
             · intro fnName fidx fL lt as ast o hmem hFind hlc hfl hBlkEv stW hskW hshW hastW hlmW
               obtain ⟨bLc, e0, e', hbLc, hbind, hEv⟩ := hBlkEv
-              obtain ⟨fL', hFind', hRef⟩ := hFnRef fnName fidx hmem
-              rw [hFind] at hFind'; cases hFind'
+              have .intro fL' (.intro hFind' hRef) := hFnRef fnName fidx hmem; rw [hFind] at hFind'; cases hFind'
               unfold checkWasmFnRefinesFast at hRef; simp only [List.getElem?_toArray] at hRef
               cases hBlks : fL.blks with
               | nil => simp [hBlks] at hRef
@@ -7324,9 +6911,7 @@ theorem checkWasmMod_eval_eq (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : 
                           rw [hbod] at hfl; simp only [Option.bind_eq_bind, Option.bind_some] at hfl
                           simp only [hBlks, hft, hbod, Bool.and_eq_true] at hRef
                           have hLoop := hRef.2.2; simp only [hlc, hfl, hbLc, Bool.and_eq_true] at hLoop
-                          have hLen := hLoop.1.1.1
-                          have hNd1 := hLoop.1.1.2
-                          have hNd2 := hLoop.1.2
+                          have hLen := hLoop.1.1.1; have hNd1 := hLoop.1.1.2; have hNd2 := hLoop.1.2
                           have hCut := hLoop.2
                           have hArLen : bLc.params.length = lt.spec.liveLocals.length := beq_iff_eq.mp hLen
                           have hasLen : as.length = lt.spec.liveLocals.length := by
@@ -7346,8 +6931,7 @@ theorem checkWasmMod_eval_eq (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : 
                                   [] (initSymMap lt.spec.liveLocals) 0 [] 0 lt.lbody lctls with
                               | none => dsimp only [fw?, lt', lctls] at hAirL hWasmT; simp [hAirL, hWasmT] at hCut
                               | some tW =>
-                                  dsimp only [fw?, lt', lctls] at hAirL hWasmT
-                                  simp only [hAirL, hWasmT] at hCut
+                                  dsimp only [fw?, lt', lctls] at hAirL hWasmT; simp only [hAirL, hWasmT] at hCut
                                   have hCutEq := symTreeEq_eq _ _ hCut; subst hCutEq
                                   obtain ⟨hAirSnd, _⟩ := symExecAirTree_sound optMod _ fL [lt.spec.airCut] [] (initSymMap bLc.params) [] 0 bLc.insts bLc.term tL
                                     (fun i => as[i]?) (fun _ => none) e' ast
@@ -7418,11 +7002,8 @@ theorem checkWasmMod_eval_eq (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : 
                       cases hbod : (idx.codes[fidx]? >>= decodeWasmFuncBody bt) with
                       | none => simp [hBlks, hft, hbod] at hRef
                       | some body =>
-                          simp only [hBlks, hft, hbod, Bool.and_eq_true] at hRef
-                          have hLen := hRef.1.1.1.1.2
-                          have hNd := hRef.1.1.1.2
-                          have hEnt := hRef.2.1
-                          have hLoop := hRef.2.2
+                          simp only [hBlks, hft, hbod, Bool.and_eq_true] at hRef; have hLen := hRef.1.1.1.1.2
+                          have hNd := hRef.1.1.1.2; have hEnt := hRef.2.1; have hLoop := hRef.2.2
                           have hArLen : fL.params.length = ft.params.length := beq_iff_eq.mp hLen
                           let fw? := witMap.find? fL.name
                           let loopTgt? : Option WasmLoopTarget :=
@@ -7439,8 +7020,7 @@ theorem checkWasmMod_eval_eq (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : 
                                   [] (initWasmSymLocals ft.params.length body.localTypes.length) 0 [] 0 body.insts [] with
                               | none => dsimp only [fw?, loopTgt?] at hWasmT; simp only [hAirL, hWasmT] at hEnt; cases hEnt
                               | some tW =>
-                                  dsimp only [fw?, loopTgt?] at hWasmT
-                                  simp only [hAirL, hWasmT] at hEnt
+                                  dsimp only [fw?, loopTgt?] at hWasmT; simp only [hAirL, hWasmT] at hEnt
                                   have hEntEq := symTreeEq_eq _ _ hEnt; subst hEntEq
                                   simp only [evalWasmFuncSt, hft, hbod] at hEv
                                   by_cases hAr : args.length != ft.params.length
@@ -7481,8 +7061,7 @@ theorem checkWasmMod_eval_eq (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : 
                                               | some tup =>
                                                   rcases tup with ⟨lb, la, oc⟩
                                                   simp only [hlc, hfl, Option.some.injEq] at hl; subst hl
-                                                  simp only [hlc, hfl] at hLoop
-                                                  cases hbLc : findBlk? fL ls.airCut with
+                                                  simp only [hlc, hfl] at hLoop; cases hbLc : findBlk? fL ls.airCut with
                                                   | none => simp [hbLc] at hLoop
                                                   | some bLc =>
                                                       simp only [hbLc, Bool.and_eq_true] at hLoop
@@ -7503,8 +7082,7 @@ theorem checkWasmMod_eval_eq (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : 
                                                           have h2 := envBindList_isSome_iff emptyEnv bLc.params as'
                                                           rw [hbEmpty, beq_iff_eq.mpr (hPLen.trans hasLen.symm)] at h2; cases h2
                                                       | some envE =>
-                                                          refine ⟨0, ?_⟩
-                                                          dsimp only [airCutOracle]
+                                                          refine .intro 0 ?_; dsimp only [airCutOracle]
                                                           have hexO : ∃ o0, ∀ b e0 e', findBlk? fL ls.airCut = some b → envBindList e0 b.params as' = some e' →
                                                               ∃ f1, evalAirInsts optMod fL b.insts b.term e' stW'.ast f1 = .done o0 :=
                                                             ⟨o', (ihN f' hlt).2 fnName fidx fL { spec := ls, lbody := lb, lafter := la, outerCtls := oc } as' stW' o' hmem hFind hlc (by simp [hbod, hfl]) hsk hsh' hlm hEvK⟩
@@ -7521,8 +7099,7 @@ theorem checkWasmMod_eval_eq (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : 
                                           (fun cid b as' e0 e' st' o' f' _ hfb hbe _ hEvK => hAirCutElim fL cid b as' e0 e' st' o' f' hfb hbe hEvK) hft2
                                         exact ⟨f1, by simp [evalAirFn, hFind, hBlks, hBind, hf1]⟩
             · intro fnName fidx fL lt as stW o hmem hFind hlc hfl hsk hsh hlm hEv bLc e0 e' hbLc hbind
-              obtain ⟨fL', hFind', hRef⟩ := hFnRef fnName fidx hmem
-              rw [hFind] at hFind'; cases hFind'
+              have .intro fL' (.intro hFind' hRef) := hFnRef fnName fidx hmem; rw [hFind] at hFind'; cases hFind'
               unfold checkWasmFnRefinesFast at hRef; simp only [List.getElem?_toArray] at hRef
               cases hBlks : fL.blks with
               | nil => simp [hBlks] at hRef
@@ -7536,9 +7113,7 @@ theorem checkWasmMod_eval_eq (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : 
                           rw [hbod] at hfl; simp only [Option.bind_eq_bind, Option.bind_some] at hfl
                           simp only [hBlks, hft, hbod, Bool.and_eq_true] at hRef
                           have hLoop := hRef.2.2; simp only [hlc, hfl, hbLc, Bool.and_eq_true] at hLoop
-                          have hLen := hLoop.1.1.1
-                          have hNd1 := hLoop.1.1.2
-                          have hNd2 := hLoop.1.2
+                          have hLen := hLoop.1.1.1; have hNd1 := hLoop.1.1.2; have hNd2 := hLoop.1.2
                           have hCut := hLoop.2
                           have hArLen : bLc.params.length = lt.spec.liveLocals.length := beq_iff_eq.mp hLen
                           have hasLen : as.length = lt.spec.liveLocals.length := by
@@ -7557,8 +7132,7 @@ theorem checkWasmMod_eval_eq (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : 
                                   [] (initSymMap lt.spec.liveLocals) 0 [] 0 lt.lbody lctls with
                               | none => dsimp only [fw?, lt', lctls] at hAirL hWasmT; simp [hAirL, hWasmT] at hCut
                               | some tW =>
-                                  dsimp only [fw?, lt', lctls] at hAirL hWasmT
-                                  simp only [hAirL, hWasmT] at hCut
+                                  dsimp only [fw?, lt', lctls] at hAirL hWasmT; simp only [hAirL, hWasmT] at hCut
                                   have hCutEq := symTreeEq_eq _ _ hCut; subst hCutEq
                                   have hLocL : LocAgrees (fun i => as[i]?) (fun _ => none) (initSymMap lt.spec.liveLocals) stW.locals :=
                                     locAgrees_of_initSymMap lt.spec.liveLocals as stW.locals hasLen.symm hNd2 hlm
@@ -7573,8 +7147,7 @@ theorem checkWasmMod_eval_eq (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : 
                                     (evalAirFn optMod) (airCutOracle optMod fL) (evalAirFn_mono optMod) (hAirCutMono fL)).1 o N
                                     (fun nm fi as' st' o' f' hm hlt hEvC => (ihN f' hlt).1 nm fi as' st' o' hm hEvC)
                                     (fun lt2 as' stW' o' f' hl hsk' hsh' hlm' hlt hEvK => by
-                                      have heq2 : lt2 = lt := Option.some.inj hl.symm
-                                      subst heq2
+                                      have heq2 : lt2 = lt := Option.some.inj hl.symm; subst heq2
                                       have hasLen' : as'.length = lt2.spec.liveLocals.length := by
                                         have hgo : ∀ (qs : List Nat) (vs : List Int64), qs.mapM stW'.locals = some vs → vs.length = qs.length := by
                                           intro qs; induction qs with
@@ -7591,8 +7164,7 @@ theorem checkWasmMod_eval_eq (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : 
                                           have h2 := envBindList_isSome_iff emptyEnv bLc.params as'
                                           rw [hbEmpty, beq_iff_eq.mpr (hArLen.trans hasLen'.symm)] at h2; cases h2
                                       | some envE =>
-                                          refine ⟨0, ?_⟩
-                                          dsimp only [airCutOracle]
+                                          refine .intro 0 ?_; dsimp only [airCutOracle]
                                           have hexO : ∃ o0, ∀ b e1 e1', findBlk? fL lt2.spec.airCut = some b → envBindList e1 b.params as' = some e1' →
                                               ∃ f1, evalAirInsts optMod fL b.insts b.term e1' stW'.ast f1 = .done o0 :=
                                             ⟨o', (ihN f' hlt).2 fnName fidx fL lt2 as' stW' o' hmem hFind hlc (by rw [hbod]; exact hfl) hsk' hsh' hlm' hEvK⟩
@@ -7626,20 +7198,13 @@ private theorem collectVerifiedInitFns_fold_sound (p : Nat → Bool) (xs : List 
   induction xs with
   | nil => intro _ _ hok k hk; exact hok k hk
   | cons x rest ih =>
-      intro seen ok hok k hk
-      simp only [List.foldl] at hk
-      cases hs : seen.find? x with
-      | some _ =>
-          simp only [hs] at hk
-          exact ih seen ok hok k hk
+      intro seen ok hok k hk; simp only [List.foldl] at hk; cases hs : seen.find? x with
+      | some _ => simp only [hs] at hk; exact ih seen ok hok k hk
       | none =>
-          simp only [hs] at hk
-          refine ih (seen.insert x ()) (if p x then ok.insert x () else ok) ?_ k hk
-          intro k' hk'
+          simp only [hs] at hk; refine ih (seen.insert x ()) (if p x then ok.insert x () else ok) ?_ k hk; intro k' hk'
           by_cases hpx : p x = true
           · simp only [hpx, ↓reduceIte] at hk'
-            rw [NatMap.find?_insert] at hk'
-            by_cases hkx : k' == x
+            rw [NatMap.find?_insert] at hk'; by_cases hkx : k' == x
             · have heq := beq_iff_eq.mp hkx; subst heq; exact hpx
             · simp only [hkx, Bool.false_eq_true, ↓reduceIte] at hk'
               exact hok k' hk'
@@ -7650,8 +7215,7 @@ private theorem collectVerifiedInitFns_sound (typesArr : Array WasmFuncType) (fu
     (bodiesArr : Array (Option WasmFuncBody)) (m : TvManifest) (g : GlobalRoleMap) :
     ∀ f, ((collectVerifiedInitFns typesArr funcTypesArr bodiesArr m g).find? f).isSome = true →
       checkInitFn typesArr funcTypesArr bodiesArr m g f = true := by
-  intro f hf
-  unfold collectVerifiedInitFns at hf
+  intro f hf; unfold collectVerifiedInitFns at hf
   exact collectVerifiedInitFns_fold_sound
     (checkInitFnWith typesArr funcTypesArr bodiesArr m.wasmLayout
       (buildMergedImmIvsArr m.transcript) (buildMergedImmRangesArr m.immutableRanges) g)
@@ -7663,14 +7227,10 @@ private theorem checkExportCBodyWith_mono (bt : ByteTree) (typesArr : Array Wasm
     (w2a : NatMap String) (userIdx arity s0 s1 : Nat) (s2? : Option Nat) (isEh : Bool) (ins : List WasmInst)
     (h : checkExportCBodyWith bt typesArr funcTypesArr bodiesArr segs m g p w2a userIdx arity s0 s1 s2? isEh ins = true) :
     checkExportCBodyWith bt typesArr funcTypesArr bodiesArr segs m g q w2a userIdx arity s0 s1 s2? isEh ins = true := by
-  unfold checkExportCBodyWith at h ⊢
-  simp only [Bool.and_eq_true] at h ⊢
-  refine ⟨h.1, ?_⟩
-  have h2 := h.2
+  unfold checkExportCBodyWith at h |-; simp only [Bool.and_eq_true] at h |-; refine .intro h.1 ?_; have h2 := h.2
   split at h2
   · rename_i initF clrA le rest0
-    simp only [Bool.and_eq_true] at h2 ⊢
-    exact ⟨⟨⟨hpq initF h2.1.1.1, h2.1.1.2⟩, h2.1.2⟩, h2.2⟩
+    simp only [Bool.and_eq_true] at h2 |-; exact .intro (.intro (.intro (hpq initF h2.1.1.1) h2.1.1.2) h2.1.2) h2.2
   · cases h2
 
 private theorem checkExpInitColdFnWith_mono (typesArr : Array WasmFuncType) (funcTypesArr : Array Nat)
@@ -7678,12 +7238,9 @@ private theorem checkExpInitColdFnWith_mono (typesArr : Array WasmFuncType) (fun
     (p q : Nat → Bool) (hpq : ∀ f, p f = true → q f = true) (fidx : Nat)
     (h : checkExpInitColdFnWith typesArr funcTypesArr bodiesArr m g p fidx = true) :
     checkExpInitColdFnWith typesArr funcTypesArr bodiesArr m g q fidx = true := by
-  unfold checkExpInitColdFnWith at h ⊢
-  split at h
+  unfold checkExpInitColdFnWith at h |-; split at h
   · simp only [Bool.and_eq_true] at h ⊢
-    refine ⟨h.1, ?_⟩
-    have h2 := h.2
-    split at h2
+    refine .intro h.1 ?_; have h2 := h.2; split at h2
     · simp only [Bool.and_eq_true] at h2 ⊢; exact ⟨h2.1, hpq _ h2.2⟩
     · simp only [Bool.and_eq_true] at h2 ⊢; exact ⟨h2.1, hpq _ h2.2⟩
     · cases h2
@@ -7694,20 +7251,17 @@ private theorem stripExpInitGateWith_mono (typesArr : Array WasmFuncType) (funcT
     (p q : Nat → Bool) (hpq : ∀ f, p f = true → q f = true) (ins rest : List WasmInst)
     (h : stripExpInitGateWith? typesArr funcTypesArr bodiesArr m g p ins = some rest) :
     stripExpInitGateWith? typesArr funcTypesArr bodiesArr m g q ins = some rest := by
-  unfold stripExpInitGateWith? at h ⊢
-  split at h
+  unfold stripExpInitGateWith? at h |-; split at h
   · rename_i gin1 gin2 initF clrA le gin3 restSlow
     split at h
     · rename_i hc
-      simp only [Option.some.injEq] at h; subst h
-      simp only [Bool.and_eq_true, beq_iff_eq] at hc
+      simp only [Option.some.injEq] at h; subst h; simp only [Bool.and_eq_true, beq_iff_eq] at hc
       simp [hc.1.1.1.1.1, hc.1.1.1.1.2, hc.1.1.1.2, hc.1.1.2, hc.1.2, hpq initF hc.2]
     · cases h
   · rename_i gin1 coldF restSlow
     split at h
     · rename_i hc
-      simp only [Option.some.injEq] at h; subst h
-      simp only [Bool.and_eq_true, beq_iff_eq] at hc
+      simp only [Option.some.injEq] at h; subst h; simp only [Bool.and_eq_true, beq_iff_eq] at hc
       simp [hc.1, checkExpInitColdFnWith_mono typesArr funcTypesArr bodiesArr m g p q hpq coldF hc.2]
     · cases h
   · cases h
@@ -7721,36 +7275,25 @@ private theorem checkWasmExportWrapperWith_mono (bt : ByteTree) (typesArr : Arra
   have hSlow : ∀ u ar ins,
       checkExportCO2SlowOnlyWith bt typesArr funcTypesArr bodiesArr segs m g p w2a u ar ins = true →
       checkExportCO2SlowOnlyWith bt typesArr funcTypesArr bodiesArr segs m g q w2a u ar ins = true := by
-    intro u ar ins hs
-    unfold checkExportCO2SlowOnlyWith at hs ⊢
-    split at hs
+    intro u ar ins hs; unfold checkExportCO2SlowOnlyWith at hs |-; split at hs
     · simp only [Bool.and_eq_true] at hs ⊢
-      refine ⟨hs.1, ?_⟩
-      have hs2 := hs.2
-      split at hs2
+      refine .intro hs.1 ?_; have hs2 := hs.2; split at hs2
       · rename_i s2? afterSave _
         split at hs2
         · rename_i restSlow hgate
-          rw [stripExpInitGateWith_mono typesArr funcTypesArr bodiesArr m g p q hpq afterSave restSlow hgate]
-          exact hs2
+          rw [stripExpInitGateWith_mono typesArr funcTypesArr bodiesArr m g p q hpq afterSave restSlow hgate]; exact hs2
         · cases hs2
       · cases hs2
     · cases hs
   have hFast : ∀ u ar ins,
       checkExportCO2FastSlowWith bt typesArr funcTypesArr bodiesArr segs m g p w2a u ar ins = true →
       checkExportCO2FastSlowWith bt typesArr funcTypesArr bodiesArr segs m g q w2a u ar ins = true := by
-    intro u ar ins hs
-    unfold checkExportCO2FastSlowWith at hs ⊢
-    split at hs
+    intro u ar ins hs; unfold checkExportCO2FastSlowWith at hs |-; split at hs
     · simp only [Bool.and_eq_true] at hs ⊢
-      refine ⟨hs.1, ?_⟩
-      have h1 := hs.2
-      split at h1
+      refine .intro hs.1 ?_; have h1 := hs.2; split at h1
       · split at h1
         · simp only [Bool.and_eq_true] at h1 ⊢
-          refine ⟨h1.1, ?_⟩
-          have h2 := h1.2
-          split at h2
+          refine .intro h1.1 ?_; have h2 := h1.2; split at h2
           · rename_i s2? afterSave _
             split at h2
             · rename_i restSlow hgate
@@ -7764,32 +7307,22 @@ private theorem checkWasmExportWrapperWith_mono (bt : ByteTree) (typesArr : Arra
   have hNoEh : ∀ u ar ins,
       checkExportCNoEhLeafWith typesArr funcTypesArr bodiesArr m g p u ar ins = true →
       checkExportCNoEhLeafWith typesArr funcTypesArr bodiesArr m g q u ar ins = true := by
-    intro u ar ins hs
-    unfold checkExportCNoEhLeafWith at hs ⊢
-    split at hs
+    intro u ar ins hs; unfold checkExportCNoEhLeafWith at hs |-; split at hs
     · cases hs
     · split at hs
       · simp only [Bool.and_eq_true] at hs ⊢
-        refine ⟨⟨⟨hs.1.1.1, ?_⟩, hs.1.2⟩, hs.2⟩
-        have hlc := hs.1.1.2
-        unfold checkLeafColdFnWith at hlc ⊢
-        split at hlc
+        refine .intro (.intro (.intro hs.1.1.1 ?_) hs.1.2) hs.2; have hlc := hs.1.1.2
+        unfold checkLeafColdFnWith at hlc |-; split at hlc
         · simp only [Bool.and_eq_true] at hlc ⊢
-          refine ⟨hlc.1, ?_⟩
-          have hb := hlc.2
-          split at hb
-          · simp only [Bool.and_eq_true] at hb ⊢
-            exact ⟨hb.1, hpq _ hb.2⟩
+          refine .intro hlc.1 ?_; have hb := hlc.2; split at hb
+          . simp only [Bool.and_eq_true] at hb |-; exact .intro hb.1 (hpq _ hb.2)
           · cases hb
         · cases hlc
       · cases hs
-  unfold checkWasmExportWrapperWith at h ⊢
-  cases hu : userMap.find? ce.2.2 with
+  unfold checkWasmExportWrapperWith at h |-; cases hu : userMap.find? ce.2.2 with
   | none => simp [hu] at h
   | some userIdx =>
-      simp only [hu, Bool.and_eq_true] at h ⊢
-      refine ⟨h.1, ?_⟩
-      have h2 := h.2
+      simp only [hu, Bool.and_eq_true] at h |-; refine .intro h.1 ?_; have h2 := h.2
       cases hft : (funcTypesArr[userIdx]? >>= fun ti => typesArr[ti]?) with
       | none => simp [hft] at h2
       | some uft =>
@@ -7803,8 +7336,7 @@ private theorem checkWasmExportWrapperWith_mono (bt : ByteTree) (typesArr : Arra
               · have hcq : (checkExportCO2FastSlowWith bt typesArr funcTypesArr bodiesArr segs m g q w2a userIdx uft.params.length body.insts ||
                             checkExportCO2SlowOnlyWith bt typesArr funcTypesArr bodiesArr segs m g q w2a userIdx uft.params.length body.insts ||
                             checkExportCNoEhLeafWith typesArr funcTypesArr bodiesArr m g q userIdx uft.params.length body.insts) = true := by
-                  simp only [Bool.or_eq_true] at hc ⊢
-                  rcases hc with (hA | hB) | hC
+                  simp only [Bool.or_eq_true] at hc |-; rcases hc with (hA | hB) | hC
                   · exact Or.inl (Or.inl (hFast _ _ _ hA))
                   · exact Or.inl (Or.inr (hSlow _ _ _ hB))
                   · exact Or.inr (hNoEh _ _ _ hC)
@@ -7816,8 +7348,7 @@ private theorem checkWasmExportWrapperWith_mono (bt : ByteTree) (typesArr : Arra
                   | none => simp [hpr] at h2
                   | some pr =>
                       rcases pr with ⟨s0, s1, s2?, rest⟩
-                      simp only [hpr, Bool.or_eq_true] at h2 ⊢
-                      rcases h2 with ((hME | hMN) | hCE) | hCN
+                      simp only [hpr, Bool.or_eq_true] at h2 |-; rcases h2 with ((hME | hMN) | hCE) | hCN
                       · left; left; left
                         split at hME
                         · simp only [Bool.and_eq_true] at hME ⊢
@@ -7825,8 +7356,7 @@ private theorem checkWasmExportWrapperWith_mono (bt : ByteTree) (typesArr : Arra
                         · cases hME
                       · left; left; right
                         split at hMN
-                        · simp only [Bool.and_eq_true] at hMN ⊢
-                          exact ⟨⟨hMN.1.1, hpq _ hMN.1.2⟩, hMN.2⟩
+                        . simp only [Bool.and_eq_true] at hMN |-; exact .intro (.intro hMN.1.1 (hpq _ hMN.1.2)) hMN.2
                         · cases hMN
                       · left; right
                         split at hCE
@@ -7842,9 +7372,7 @@ private theorem initInlinedLocals_agrees (args : List Int64) (nExtra : Nat) (kl?
   cases kl? with
   | none => exact initWasmSymLocals_agrees args nExtra
   | some kl =>
-      intro j e hfind
-      rw [NatMap.find?_erase] at hfind
-      by_cases hj : j == kl
+      intro j e hfind; rw [NatMap.find?_erase] at hfind; by_cases hj : j == kl
       · simp [hj] at hfind
       · simp only [hj, Bool.false_eq_true, ↓reduceIte] at hfind
         simp only [initInlinedLocals, hj, Bool.false_eq_true, ↓reduceIte]
@@ -7855,9 +7383,7 @@ private theorem initInlinedSymLocals_fresh (nP nE : Nat) (kl? : Option Nat) :
   cases kl? with
   | none => exact initWasmSymLocals_fresh nP nE
   | some kl =>
-      intro j e hfind
-      rw [NatMap.find?_erase] at hfind
-      by_cases hj : j == kl
+      intro j e hfind; rw [NatMap.find?_erase] at hfind; by_cases hj : j == kl
       · simp [hj] at hfind
       · simp only [hj, Bool.false_eq_true, ↓reduceIte] at hfind
         exact initWasmSymLocals_fresh nP nE j e hfind
@@ -7868,22 +7394,16 @@ theorem checkWasmMod_sound (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : Tv
     (hValid : validateWasmModuleFull bt len = true)
     (hchk : checkWasmMod optMod bt len m g wit = true) :
     WasmPipelineCertifiedL optMod bt len m g := by
-  have hchk0 := hchk
-  simp only [checkWasmMod] at hchk
-  cases hU : buildUniqueFnMap {} optMod.funcs with
+  have hchk0 := hchk; simp only [checkWasmMod] at hchk; cases hU : buildUniqueFnMap {} optMod.funcs with
   | none => simp [hU] at hchk
   | some fnMap =>
       cases hDec : decodeWasmModuleOnce bt len with
       | none => simp [hU, hDec] at hchk
       | some idx =>
-          simp only [hU, hDec, Bool.and_eq_true] at hchk
-          have hAllExp := List.all_eq_true.mp hchk.2.2
-          have hAllStub := List.all_eq_true.mp hchk.2.1.1.1.1.2
-          have hStat := hchk.2.1.1.1.1.1.2.1
-          have hGlob := hchk.2.1.1.1.1.1.1.2
-          have hAllUsr := hchk.2.1.1.1.1.1.1.1.2
-          have hExpSch := hchk.2.1.1.1.1.1.1.1.1.2
-          have hLay := hchk.2.1.1.1.1.1.1.1.1.1
+          simp only [hU, hDec, Bool.and_eq_true] at hchk; have hAllExp := List.all_eq_true.mp hchk.2.2
+          have hAllStub := List.all_eq_true.mp hchk.2.1.1.1.1.2; have hStat := hchk.2.1.1.1.1.1.2.1
+          have hGlob := hchk.2.1.1.1.1.1.1.2; have hAllUsr := hchk.2.1.1.1.1.1.1.1.2
+          have hExpSch := hchk.2.1.1.1.1.1.1.1.1.2; have hLay := hchk.2.1.1.1.1.1.1.1.1.1
           have hUserRef : ∀ fnName userIdx, (fnName, userIdx) ∈ m.userFnMap →
               ∀ ast args tgtObs,
                 ¬ AirBehavAt ast optMod fnName args (.fin .ub) →
@@ -7894,13 +7414,10 @@ theorem checkWasmMod_sound (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : Tv
             refine ⟨tgtObs, ?_, ?_⟩
             · cases tgtObs with
               | fin o =>
-                  obtain ⟨idx', fuel, hDec', hf⟩ := hTgt
-                  rw [hDec] at hDec'; cases hDec'
+                  have .intro idx' (.intro fuel (.intro hDec' hf)) := hTgt; rw [hDec] at hDec'; cases hDec'
                   exact (heq o).mpr ⟨fuel, hf⟩
               | diverge =>
-                  obtain ⟨idx', hDec', hdiv⟩ := hTgt
-                  rw [hDec] at hDec'; cases hDec'
-                  intro f1
+                  have .intro idx' (.intro hDec' hdiv) := hTgt; rw [hDec] at hDec'; cases hDec'; intro f1
                   cases hr : evalAirFn optMod fnName args ast f1 with
                   | timeout => rfl
                   | done o =>
@@ -7911,19 +7428,16 @@ theorem checkWasmMod_sound (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : Tv
               | fin o =>
                   cases o with
                   | ub =>
-                      obtain ⟨idx', fuel, hDec', hf⟩ := hTgt
-                      rw [hDec] at hDec'; cases hDec'
+                      have .intro idx' (.intro fuel (.intro hDec' hf)) := hTgt; rw [hDec] at hDec'; cases hDec'
                       exact absurd ((heq .ub).mpr ⟨fuel, hf⟩) hNotUb
                   | ret _ _ => exact ⟨rfl, rfl⟩
                   | trap _ _ => exact ⟨rfl, rfl⟩
           refine ⟨hValid, idx, hDec, hLay, hExpSch, hAllUsr, (Bool.and_eq_true _ _).mpr hGlob, hStat, fun p hp => hAllStub p hp, hUserRef, ?_⟩
-          intro ce hce
-          have hex := hAllExp ce hce
+          intro ce hce; have hex := hAllExp ce hce
           cases hf : (TvStrMap.ofList (idx.exports.map (fun e => (e.name, e)))).find? ce.1 with
           | none => simp [hf] at hex
           | some e =>
-              simp only [hf, Bool.and_eq_true] at hex
-              cases hu : (TvStrMap.ofList m.userFnMap).find? ce.2.2 with
+              simp only [hf, Bool.and_eq_true] at hex; cases hu : (TvStrMap.ofList m.userFnMap).find? ce.2.2 with
               | some u =>
                   simp only [hu] at hex
                   have hw := checkWasmExportWrapperWith_mono bt idx.types.toArray idx.funcTypes.toArray
@@ -7933,17 +7447,14 @@ theorem checkWasmMod_sound (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : Tv
                   have hMem := strMap_ofList_find_mem m.userFnMap ce.2.2 u hu
                   exact Or.inl ⟨hw, u, hMem, hUserRef ce.2.2 u hMem⟩
               | none =>
-                  simp only [hu] at hex
-                  cases hfn : fnMap.find? ce.2.2 with
+                  simp only [hu] at hex; cases hfn : fnMap.find? ce.2.2 with
                   | none => simp [hfn] at hex
                   | some fL =>
-                      simp only [hfn, Bool.and_eq_true] at hex
-                      have hInl := hex.2.2
+                      simp only [hfn, Bool.and_eq_true] at hex; have hInl := hex.2.2
                       have hFindL : findFn? optMod ce.2.2 = some fL :=
                         buildUniqueFnMap_findFn optMod fnMap hU ce.2.2 fL hfn
                       have hEvalEq := checkWasmMod_eval_eq optMod bt len m g wit idx hDec hchk0
-                      unfold checkWasmInlinedLeafExport at hInl
-                      simp only [List.getElem?_toArray] at hInl
+                      unfold checkWasmInlinedLeafExport at hInl; simp only [List.getElem?_toArray] at hInl
                       cases hBlks : fL.blks with
                       | nil => simp [hBlks] at hInl
                       | cons bL0 bLr =>
@@ -7981,8 +7492,7 @@ theorem checkWasmMod_sound (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : Tv
                                               refine Or.inr ⟨body, kl?, innerInsts, ft.params.length, rfl, hStr, hPure, ?_⟩
                                               intro ast args initKl tgtObs hArgsLen hLow3Args hNotUb hTgt
                                               have hLow3Hold : Low3FactsHold (fun i => args[i]?) (fun _ => none) low3Facts := by
-                                                intro e he
-                                                simp only [low3Facts, List.mem_map, List.mem_range] at he
+                                                intro e he; simp only [low3Facts, List.mem_map, List.mem_range] at he
                                                 rcases he with ⟨i, hi, rfl⟩
                                                 have hi2 : i < args.length := by omega
                                                 refine ⟨args[i], by simp [evalSym, hi2], hLow3Args args[i] (List.getElem_mem hi2)⟩
@@ -8035,8 +7545,7 @@ theorem checkWasmMod_sound (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : Tv
                                                     simp only [WasmInlinedBehavAt, hDec] at hTgt
                                                     exact (hIff o).mpr hTgt
                                                 | diverge =>
-                                                    simp only [WasmInlinedBehavAt, hDec] at hTgt
-                                                    intro f1
+                                                    simp only [WasmInlinedBehavAt, hDec] at hTgt; intro f1
                                                     cases hr : evalAirFn optMod ce.2.2 args ast f1 with
                                                     | timeout => rfl
                                                     | done o =>
@@ -8069,15 +7578,13 @@ theorem i32_wrap_eq_neg1_exact :
     evalWasmInsts (.leaf 0 0) emptyWasmIdx [] 3
       [.i64Const 4294967295, .arithOp 0xa7, .i32Const (-1), .arithOp 0x46, .arithOp 0xad, .endOp]
       [] { stack := [], locals := fun _ => none, shSpDelta := 0, ast := {} } 8 = .done (.ret [1] []) := by
-  simp only [evalWasmInsts, wasmI32Cmp?, wasmI32Bin?, evalWasmI32Cmp, evalPureBin, tvZext32, tvEq64]
-  decide
+  simp only [evalWasmInsts, wasmI32Cmp?, wasmI32Bin?, evalWasmI32Cmp, evalPureBin, tvZext32, tvEq64]; decide
 
 theorem i32_wrap_sext32_exact :
     evalWasmInsts (.leaf 0 0) emptyWasmIdx [] 3
       [.i64Const 2147483648, .arithOp 0xa7, .arithOp 0xac, .endOp]
       [] { stack := [], locals := fun _ => none, shSpDelta := 0, ast := {} } 8 = .done (.ret [(-2147483648)] []) := by
-  simp only [evalWasmInsts, tvZext32, tvSext32]
-  decide
+  simp only [evalWasmInsts, tvZext32, tvSext32]; decide
 
 -- Panel A C3 & Panel B H1: arbitrary global.set rejected (only pinned gShSp with positive delta accepted)!
 theorem stripShadowEpilogue_rejects_memlim :

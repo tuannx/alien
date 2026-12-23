@@ -37,9 +37,31 @@
           (dup-report (cdr xs) (put m x 0) rule pre (cons (verr rule (cat pre (clip x) "\".")) acc))
           (dup-report (cdr xs) m rule pre acc)))))
 
+  ;; Typed string equality so -O2 emits inline word compare instead of rt_b_equal.
+  (def- str-eq? ((a str) (b str)) -> bool (or (eq a b) (equal a b)))
+
   ;; True when string x occurs in short list xs (used only for lists bounded to <= 6 items).
   (def- list-has-str? ((x str) (xs (list str))) -> bool
-    (and (pairp xs) (or (equal x (car xs)) (list-has-str? x (cdr xs)))))
+    (and (pairp xs) (or (str-eq? x (car xs)) (list-has-str? x (cdr xs)))))
+
+  ;; True when variable name x is defined in short GVarDef list vs (zero var-names list allocation!).
+  (def- vars-has-name? ((x str) (vs (list ast/GVarDef))) -> bool
+    (and (pairp vs) (or (str-eq? x (ast/gvardef-name (car vs))) (vars-has-name? x (cdr vs)))))
+
+  ;; True when GVarDef list vs has at most k items.
+  (def- short-vars? ((vs (list ast/GVarDef)) (k i64)) -> bool
+    (cond ((null vs) t) ((fx<= k 0) nil) (t (short-vars? (cdr vs) (fx- k 1)))))
+
+  ;; NoUndefinedVariables over short GVarDef list (<= 6 items) without allocating var-names or a map.
+  (def- undef-errs-vars ((uses (list str)) (vs (list ast/GVarDef)) (op str) (acc (list str))) -> (list str)
+    (if (null uses)
+      acc
+      (undef-errs-vars (cdr uses) vs op
+        (if (vars-has-name? (car uses) vs)
+          acc
+          (cons (verr "NoUndefinedVariables"
+                  (cat "Variable \"$" (clip (car uses)) "\" is not defined" (if (fx= (string-length op) 0) "." (cat " by operation " (qn op) "."))))
+            acc)))))
 
   ;; True when xs has at most k elements (O(min(len, k))).
   (def- short-list? ((xs (list str)) (k i64)) -> bool
@@ -59,7 +81,7 @@
     (cond
       ((or (null xs) (null (cdr xs))) acc)
       ((null (cdr (cdr xs)))
-       (if (equal (car xs) (car (cdr xs)))
+       (if (str-eq? (car xs) (car (cdr xs)))
          (cons (verr rule (cat pre (clip (car xs)) "\".")) acc)
          acc))
       ((short-list? xs 6) (dup-names-small xs nil rule pre acc))
@@ -141,76 +163,104 @@
   ;; Work item shared by O(1)-stack value walkers in GraphQL validation.
   (data GValW (GVList (vs (list ast/GVal))) (GVArgs (as (list ast/GArg))))
 
-  ;; Collects variable names from values/arguments in O(1) Wasm32 call stack.
-  (def- u-val-work ((stk (list GValW)) (acc (list str))) -> (list str)
+  ;; Fused O(1)-stack value walker collecting VVar uses and checking UniqueInputFieldNames in one pass.
+  (def- uw-val-work ((stk (list GValW)) (uses (list str)) (w Walk)) -> (values (list str) Walk)
     (if (null stk)
-      acc
+      (values uses w)
       (let ((rest (cdr stk)))
         (match (car stk)
           ((GVList vs)
-           (if (null vs) (u-val-work rest acc)
+           (if (null vs) (uw-val-work rest uses w)
              (let ((s1 (if (null (cdr vs)) rest (cons (GVList (cdr vs)) rest))))
                (match (car vs)
-                 ((ast/VVar name) (u-val-work s1 (cons name acc)))
-                 ((ast/VList items) (u-val-work (if (null items) s1 (cons (GVList items) s1)) acc))
-                 ((ast/VObj fields) (u-val-work (if (null fields) s1 (cons (GVArgs fields) s1)) acc))
-                 (_ (u-val-work s1 acc))))))
+                 ((ast/VVar name) (uw-val-work s1 (cons name uses) w))
+                 ((ast/VList items) (uw-val-work (if (null items) s1 (cons (GVList items) s1)) uses w))
+                 ((ast/VObj fields) (uw-val-work (if (null fields) s1 (cons (GVArgs fields) s1)) uses (w-check-obj fields w)))
+                 (_ (uw-val-work s1 uses w))))))
           ((GVArgs as)
-           (if (null as) (u-val-work rest acc)
+           (if (null as) (uw-val-work rest uses w)
              (let ((s1 (if (null (cdr as)) rest (cons (GVArgs (cdr as)) rest))))
                (match (ast/garg-value (car as))
-                 ((ast/VVar name) (u-val-work s1 (cons name acc)))
-                 ((ast/VList items) (u-val-work (if (null items) s1 (cons (GVList items) s1)) acc))
-                 ((ast/VObj fields) (u-val-work (if (null fields) s1 (cons (GVArgs fields) s1)) acc))
-                 (_ (u-val-work s1 acc))))))))))
+                 ((ast/VVar name) (uw-val-work s1 (cons name uses) w))
+                 ((ast/VList items) (uw-val-work (if (null items) s1 (cons (GVList items) s1)) uses w))
+                 ((ast/VObj fields) (uw-val-work (if (null fields) s1 (cons (GVArgs fields) s1)) uses (w-check-obj fields w)))
+                 (_ (uw-val-work s1 uses w))))))))))
 
-  ;; Variable names used in argument values with zero GValW allocation for scalar arguments.
-  (def- u-args ((as (list ast/GArg)) (acc (list str))) -> (list str)
+  ;; Fused single-pass walker over argument values collecting VVar uses and checking UniqueInputFieldNames.
+  (def- uw-arg-vals ((as (list ast/GArg)) (uses (list str)) (w Walk)) -> (values (list str) Walk)
     (if (null as)
-      acc
+      (values uses w)
       (match (ast/garg-value (car as))
-        ((ast/VVar name) (u-args (cdr as) (cons name acc)))
-        ((ast/VList items) (u-args (cdr as) (if (null items) acc (u-val-work (list (GVList items)) acc))))
-        ((ast/VObj fields) (u-args (cdr as) (if (null fields) acc (u-val-work (list (GVArgs fields)) acc))))
-        (_ (u-args (cdr as) acc)))))
+        ((ast/VVar name) (uw-arg-vals (cdr as) (cons name uses) w))
+        ((ast/VList items)
+         (if (null items) (uw-arg-vals (cdr as) uses w)
+           (bind ((u1 (list str)) (w1 Walk)) (uw-val-work (list (GVList items)) uses w) (uw-arg-vals (cdr as) u1 w1))))
+        ((ast/VObj fields)
+         (let ((w1 (w-check-obj fields w)))
+           (if (null fields) (uw-arg-vals (cdr as) uses w1)
+             (bind ((u1 (list str)) (w2 Walk)) (uw-val-work (list (GVArgs fields)) uses w1) (uw-arg-vals (cdr as) u1 w2)))))
+        (_ (uw-arg-vals (cdr as) uses w)))))
 
-  ;; Variable names used in directive arguments.
-  (def- u-dirs ((ds (list ast/GDir)) (acc (list str))) -> (list str)
-    (if (null ds) acc (u-dirs (cdr ds) (u-args (ast/gdir-args (car ds)) acc))))
+  ;; Fused UniqueArgumentNames + variable-use + UniqueInputFieldNames pass over field/directive arguments.
+  (def- uw-args ((as (list ast/GArg)) (uses (list str)) (w Walk)) -> (values (list str) Walk)
+    (let ((w1 (cond
+                ((or (null as) (null (cdr as))) w)
+                ((null (cdr (cdr as)))
+                 (let ((n0 (ast/garg-name (car as))))
+                   (if (str-eq? n0 (ast/garg-name (car (cdr as))))
+                     (walk-with-argerrs w (cons (verr "UniqueArgumentNames" (cat "There can be only one argument named \"" (clip n0) "\".")) (walk-argerrs w)))
+                     w)))
+                (t (walk-with-argerrs w (dup-names (arg-names as nil) "UniqueArgumentNames" "There can be only one argument named \"" (walk-argerrs w)))))))
+      (uw-arg-vals as uses w1)))
 
-  ;; Self-tail-recursive selection-set variable collector over explicit worklist (O(1) Wasm32 stack).
-  (def- u-sels-work ((sels (list ast/GSel)) (stk (list (list ast/GSel))) (acc (list str))) -> (list str)
+  ;; Walks directive argument lists in one fused pass for uses + uniqueness rules.
+  (def- uw-dir-args ((ds (list ast/GDir)) (uses (list str)) (w Walk)) -> (values (list str) Walk)
+    (if (null ds)
+      (values uses w)
+      (let ((as (ast/gdir-args (car ds))))
+        (if (null as)
+          (uw-dir-args (cdr ds) uses w)
+          (bind ((u1 (list str)) (w1 Walk)) (uw-args as uses w) (uw-dir-args (cdr ds) u1 w1))))))
+
+  ;; Fused UniqueDirectivesPerLocation + directive-argument pass for fresh (executable) directive lists.
+  (def- uw-dirs ((ds (list ast/GDir)) (custom bool) (uniq (map str bool)) (uses (list str)) (w Walk)) -> (values (list str) Walk)
+    (cond
+      ((null ds) (values uses w))
+      ((null (cdr ds)) (uw-dir-args ds uses w))
+      (t (bind (_seen errs) (dir-dups ds custom uniq (make-map) (walk-direrrs w))
+           (uw-dir-args ds uses (make-walk (walk-argerrs w) (walk-objerrs w) errs (walk-groups w)))))))
+
+  ;; Fused O(1)-stack selection-set walker collecting variable uses, checking uniqueness rules, and flagging any SSpread.
+  (def- uw-sels-work ((sels (list ast/GSel)) (stk (list (list ast/GSel))) (custom bool) (u (map str bool))
+                      (uses (list str)) (saw-sp bool) (w Walk)) -> (values (list str) bool Walk)
     (if (null sels)
-      (if (null stk) acc (u-sels-work (car stk) (cdr stk) acc))
+      (if (null stk) (values uses saw-sp w) (uw-sels-work (car stk) (cdr stk) custom u uses saw-sp w))
       (let ((rest (cdr sels)))
         (match (car sels)
           ((ast/SField _ _ args dirs sub)
-           (let* ((a1 (if (null args) acc (u-args args acc)))
-                  (a2 (if (null dirs) a1 (u-dirs dirs a1))))
+           (if (and (null args) (null dirs))
              (if (null sub)
-               (u-sels-work rest stk a2)
-               (u-sels-work sub (if (null rest) stk (cons rest stk)) a2))))
+               (uw-sels-work rest stk custom u uses saw-sp w)
+               (uw-sels-work sub (if (null rest) stk (cons rest stk)) custom u uses saw-sp w))
+             (bind ((u1 (list str)) (w1 Walk)) (if (null args) (values uses w) (uw-args args uses w))
+               (bind ((u2 (list str)) (w2 Walk)) (if (null dirs) (values u1 w1) (uw-dirs dirs custom u u1 w1))
+                 (if (null sub)
+                   (uw-sels-work rest stk custom u u2 saw-sp w2)
+                   (uw-sels-work sub (if (null rest) stk (cons rest stk)) custom u u2 saw-sp w2))))))
           ((ast/SSpread _ dirs)
-           (u-sels-work rest stk (if (null dirs) acc (u-dirs dirs acc))))
+           (if (null dirs)
+             (uw-sels-work rest stk custom u uses t w)
+             (bind ((u1 (list str)) (w1 Walk)) (uw-dirs dirs custom u uses w)
+               (uw-sels-work rest stk custom u u1 t w1))))
           ((ast/SInline _ dirs sub)
-           (let ((a1 (if (null dirs) acc (u-dirs dirs acc))))
+           (if (null dirs)
              (if (null sub)
-               (u-sels-work rest stk a1)
-               (u-sels-work sub (if (null rest) stk (cons rest stk)) a1))))))))
-
-  ;; Variable names used anywhere in selections (depth-first in-order, matching graphql-js NoUndefinedVariables order).
-  (def- u-sels ((sels (list ast/GSel)) (acc (list str))) -> (list str)
-    (u-sels-work sels nil acc))
-
-  ;; Builds FragInfo in place: depth-first variable usages paired with getFragmentSpreads-order spreads.
-  (def- frag-info ((ds (list ast/GDef)) (m (!map str (pair (list str) (list str))))) -> FragInfo
-    (if (null ds)
-      m
-      (frag-info (cdr ds)
-        (match (car ds)
-          ((ast/DFrag name _ dirs sel)
-           (put m name (cons (u-sels sel (if (null dirs) nil (u-dirs dirs nil))) (spreads-of sel))))
-          (_ m)))))
+               (uw-sels-work rest stk custom u uses saw-sp w)
+               (uw-sels-work sub (if (null rest) stk (cons rest stk)) custom u uses saw-sp w))
+             (bind ((u1 (list str)) (w1 Walk)) (uw-dirs dirs custom u uses w)
+               (if (null sub)
+                 (uw-sels-work rest stk custom u u1 saw-sp w1)
+                 (uw-sels-work sub (if (null rest) stk (cons rest stk)) custom u u1 saw-sp w1)))))))))
 
   ;; UniqueOperationNames: every repeat of an operation name is an error.
   (def- r-op-names ((ds (list ast/GDef)) (seen (!map str bool)) (acc (list str))) -> (list str)
@@ -348,13 +398,21 @@
   (def- arg-names ((as (list ast/GArg)) (acc (list str))) -> (list str)
     (if (null as) (reverse acc) (arg-names (cdr as) (cons (ast/garg-name (car as)) acc))))
 
-  ;; UniqueVariableNames: one error per variable name defined twice in an operation.
+  ;; UniqueVariableNames: one error per variable name defined twice in an operation (zero-alloc for <= 2 variables).
   (def- r-var-names ((ds (list ast/GDef)) (acc (list str))) -> (list str)
     (if (null ds)
       acc
       (r-var-names (cdr ds)
         (match (car ds)
-          ((ast/DOp _ _ vars _ _) (dup-names (var-names vars nil) "UniqueVariableNames" "There can be only one variable named \"$" acc))
+          ((ast/DOp _ _ vars _ _)
+           (cond
+             ((or (null vars) (null (cdr vars))) acc)
+             ((null (cdr (cdr vars)))
+              (let ((n0 (ast/gvardef-name (car vars))))
+                (if (str-eq? n0 (ast/gvardef-name (car (cdr vars))))
+                  (cons (verr "UniqueVariableNames" (cat "There can be only one variable named \"$" (clip n0) "\".")) acc)
+                  acc)))
+             (t (dup-names (var-names vars nil) "UniqueVariableNames" "There can be only one variable named \"$" acc))))
           (_ acc)))))
 
   ;; NoUnusedVariables over short uses list (<= 6 items) without allocating a map.
@@ -393,7 +451,7 @@
 
   ;; True when name is one of the four built-in non-repeatable GraphQL directives.
   (def- builtin-uniq-dir? ((name str)) -> bool
-    (or (equal name "include") (equal name "skip") (equal name "deprecated") (equal name "specifiedBy")))
+    (or (str-eq? name "include") (str-eq? name "skip") (str-eq? name "deprecated") (str-eq? name "specifiedBy")))
 
   ;; True when directive name is non-repeatable under custom map uniq (or built-in defaults when custom is nil).
   (def- dir-uniq? ((name str) (custom bool) (uniq (map str bool))) -> bool
@@ -431,60 +489,20 @@
       ((or (null fields) (null (cdr fields))) w)
       ((null (cdr (cdr fields)))
        (let ((n0 (ast/garg-name (car fields))))
-         (if (equal n0 (ast/garg-name (car (cdr fields))))
+         (if (str-eq? n0 (ast/garg-name (car (cdr fields))))
            (walk-with-objerrs w (cons (verr "UniqueInputFieldNames" (cat "There can be only one input field named " (qn n0) ".")) (walk-objerrs w)))
            w)))
       ((short-args? fields 6) (walk-with-objerrs w (obj-dups-small fields nil (walk-objerrs w))))
       (t (walk-with-objerrs w (obj-dups fields (make-map) (walk-objerrs w))))))
 
-  ;; Self-tail-recursive value/object-field walker over explicit GValW stack (O(1) Wasm32 stack).
-  (def- w-val-work ((stk (list GValW)) (w Walk)) -> Walk
-    (if (null stk)
-      w
-      (let ((rest (cdr stk)))
-        (match (car stk)
-          ((GVList vs)
-           (if (null vs) (w-val-work rest w)
-             (let ((s1 (if (null (cdr vs)) rest (cons (GVList (cdr vs)) rest))))
-               (match (car vs)
-                 ((ast/VList items) (w-val-work (if (null items) s1 (cons (GVList items) s1)) w))
-                 ((ast/VObj fields) (w-val-work (if (null fields) s1 (cons (GVArgs fields) s1)) (w-check-obj fields w)))
-                 (_ (w-val-work s1 w))))))
-          ((GVArgs as)
-           (if (null as) (w-val-work rest w)
-             (let ((s1 (if (null (cdr as)) rest (cons (GVArgs (cdr as)) rest))))
-               (match (ast/garg-value (car as))
-                 ((ast/VList items) (w-val-work (if (null items) s1 (cons (GVList items) s1)) w))
-                 ((ast/VObj fields) (w-val-work (if (null fields) s1 (cons (GVArgs fields) s1)) (w-check-obj fields w)))
-                 (_ (w-val-work s1 w))))))))))
-
-  ;; Walks a value for object values in O(1) call stack.
+  ;; Walks a value for object values in O(1) call stack (reusing uw-val-work to avoid duplicate walker code).
   (def- w-val ((v ast/GVal) (w Walk)) -> Walk
     (match v
-      ((ast/VList items) (if (null items) w (w-val-work (list (GVList items)) w)))
-      ((ast/VObj fields) (if (null fields) w (w-val-work (list (GVArgs fields)) (w-check-obj fields w))))
+      ((ast/VList items) (if (null items) w (bind ((_u (list str)) (w1 Walk)) (uw-val-work (list (GVList items)) nil w) w1)))
+      ((ast/VObj fields)
+       (let ((w1 (w-check-obj fields w)))
+         (if (null fields) w1 (bind ((_u (list str)) (w2 Walk)) (uw-val-work (list (GVArgs fields)) nil w1) w2))))
       (_ w)))
-
-  ;; Walks the values of named items directly with zero GValW allocation for scalar arguments.
-  (def- w-fields ((as (list ast/GArg)) (w Walk)) -> Walk
-    (if (null as)
-      w
-      (match (ast/garg-value (car as))
-        ((ast/VList items) (w-fields (cdr as) (if (null items) w (w-val-work (list (GVList items)) w))))
-        ((ast/VObj fields) (w-fields (cdr as) (if (null fields) w (w-val-work (list (GVArgs fields)) (w-check-obj fields w)))))
-        (_ (w-fields (cdr as) w)))))
-
-  ;; UniqueArgumentNames for a field's or directive's arguments, then their values (fast-paths 2-arg calls).
-  (def- w-args ((as (list ast/GArg)) (w Walk)) -> Walk
-    (w-fields as
-      (cond
-        ((or (null as) (null (cdr as))) w)
-        ((null (cdr (cdr as)))
-         (let ((n0 (ast/garg-name (car as))))
-           (if (equal n0 (ast/garg-name (car (cdr as))))
-             (walk-with-argerrs w (cons (verr "UniqueArgumentNames" (cat "There can be only one argument named \"" (clip n0) "\".")) (walk-argerrs w)))
-             w)))
-        (t (walk-with-argerrs w (dup-names (arg-names as nil) "UniqueArgumentNames" "There can be only one argument named \"" (walk-argerrs w)))))))
 
   ;; Repeated non-repeatable known directives of one location against seen.
   (def- dir-dups ((ds (list ast/GDir)) (custom bool) (uniq (map str bool)) (seen (map str bool)) (errs (list str))) -> (values (map str bool) (list str))
@@ -498,79 +516,51 @@
              (cons (verr "UniqueDirectivesPerLocation" (cat "The directive \"@" (clip name) "\" can only be used once at this location.")) errs)))
           (t (dir-dups (cdr ds) custom uniq (put seen name t) errs))))))
 
-  ;; Walks directive arguments.
-  (def- w-dir-args ((ds (list ast/GDir)) (w Walk)) -> Walk
-    (if (null ds) w (w-dir-args (cdr ds) (w-args (ast/gdir-args (car ds)) w))))
-
   ;; UniqueDirectivesPerLocation for one directive list: key "" is a fresh location, other keys share a seen-set.
   (def- w-dirs ((ds (list ast/GDir)) (key str) (custom bool) (uniq (map str bool)) (w Walk)) -> Walk
     (if (null ds)
       w
-      (let* ((groups (walk-groups w)) (fresh (fx= (len key) 0)))
+      (let* ((groups (walk-groups w)) (fresh (fx= (string-length key) 0)))
         (if (and fresh (null (cdr ds)))
-          (w-dir-args ds w)
+          (bind ((_u (list str)) (w1 Walk)) (uw-dir-args ds nil w) w1)
           (bind (seen errs) (dir-dups ds custom uniq (if fresh (make-map) (get-or groups key (make-map))) (walk-direrrs w))
-            (w-dir-args ds (make-walk (walk-argerrs w) (walk-objerrs w) errs (if fresh groups (put groups key seen)))))))))
+            (bind ((_u (list str)) (w1 Walk))
+                  (uw-dir-args ds nil (make-walk (walk-argerrs w) (walk-objerrs w) errs (if fresh groups (put groups key seen))))
+              w1))))))
 
-  ;; Self-tail-recursive selection-set validator over explicit worklist (O(1) Wasm32 stack).
-  (def- w-sels-work ((sels (list ast/GSel)) (stk (list (list ast/GSel))) (custom bool) (u (map str bool)) (w Walk)) -> Walk
-    (if (null sels)
-      (if (null stk) w (w-sels-work (car stk) (cdr stk) custom u w))
-      (let ((rest (cdr sels)))
-        (match (car sels)
-          ((ast/SField _ _ args dirs sub)
-           (let* ((w1 (if (null args) w (w-args args w)))
-                  (w2 (if (null dirs) w1 (w-dirs dirs "" custom u w1))))
-             (if (null sub)
-               (w-sels-work rest stk custom u w2)
-               (w-sels-work sub (if (null rest) stk (cons rest stk)) custom u w2))))
-          ((ast/SSpread _ dirs)
-           (w-sels-work rest stk custom u (if (null dirs) w (w-dirs dirs "" custom u w))))
-          ((ast/SInline _ dirs sub)
-           (let ((w1 (if (null dirs) w (w-dirs dirs "" custom u w))))
-             (if (null sub)
-               (w-sels-work rest stk custom u w1)
-               (w-sels-work sub (if (null rest) stk (cons rest stk)) custom u w1))))))))
-
-  ;; Walks selections in O(1) call stack.
-  (def- w-sels ((sels (list ast/GSel)) (custom bool) (u (map str bool)) (w Walk)) -> Walk
-    (w-sels-work sels nil custom u w))
-
-  ;; Walks an optional default value.
-  (def- w-default ((d (res/Option ast/GVal)) (w Walk)) -> Walk
-    (match d ((res/Some v) (w-val v w)) ((res/None) w)))
-
-  ;; Walks variable definitions.
+  ;; Walks variable definitions, skipping empty default/directive lists without calls.
   (def- w-vardefs ((vs (list ast/GVarDef)) (custom bool) (u (map str bool)) (w Walk)) -> Walk
-    (if (null vs) w (w-vardefs (cdr vs) custom u (w-dirs (ast/gvardef-dirs (car vs)) "" custom u (w-default (ast/gvardef-default (car vs)) w)))))
-
-  ;; Walks input value definitions.
-  (def- w-inputs ((as (list ast/GInputVal)) (custom bool) (u (map str bool)) (w Walk)) -> Walk
-    (if (null as) w (w-inputs (cdr as) custom u (w-dirs (ast/ginputval-dirs (car as)) "" custom u (w-default (ast/ginputval-default (car as)) w)))))
-
-  ;; Walks field definitions.
-  (def- w-fielddefs ((fs (list ast/GFieldDef)) (custom bool) (u (map str bool)) (w Walk)) -> Walk
-    (if (null fs) w (w-fielddefs (cdr fs) custom u (w-inputs (ast/gfielddef-args (car fs)) custom u (w-dirs (ast/gfielddef-dirs (car fs)) "" custom u w)))))
-
-  ;; Walks enum value definitions.
-  (def- w-enumvals ((es (list ast/GEnumVal)) (custom bool) (u (map str bool)) (w Walk)) -> Walk
-    (if (null es) w (w-enumvals (cdr es) custom u (w-dirs (ast/genumval-dirs (car es)) "" custom u w))))
-
-  ;; Walks every definition; schema definitions share one directive seen-set and types one per type name.
-  (def- w-defs ((ds (list ast/GDef)) (custom bool) (u (map str bool)) (w Walk)) -> Walk
-    (if (null ds)
+    (if (null vs)
       w
-      (w-defs (cdr ds) custom u
-        (match (car ds)
-          ((ast/DOp _ _ vars dirs sel) (w-sels sel custom u (w-dirs dirs "" custom u (w-vardefs vars custom u w))))
-          ((ast/DFrag _ _ dirs sel) (w-sels sel custom u (w-dirs dirs "" custom u w)))
-          ((ast/DSchema _ _ dirs _) (w-dirs dirs "!schema" custom u w))
-          ((ast/DScalar _ _ name dirs) (w-dirs dirs name custom u w))
-          ((ast/DObject _ _ _ name _ dirs fields) (w-fielddefs fields custom u (w-dirs dirs name custom u w)))
-          ((ast/DUnion _ _ name dirs _) (w-dirs dirs name custom u w))
-          ((ast/DEnum _ _ name dirs vals) (w-enumvals vals custom u (w-dirs dirs name custom u w)))
-          ((ast/DInput _ _ name dirs fields) (w-inputs fields custom u (w-dirs dirs name custom u w)))
-          ((ast/DDirective _ _ args _ _) (w-inputs args custom u w))))))
+      (let* ((v (car vs)) (ds (ast/gvardef-dirs v))
+             (w1 (match (ast/gvardef-default v) ((res/Some dv) (w-val dv w)) ((res/None) w)))
+             (w2 (if (null ds) w1 (w-dirs ds "" custom u w1))))
+        (w-vardefs (cdr vs) custom u w2))))
+
+  ;; Walks input value definitions, skipping empty defaults/directives without calls.
+  (def- w-inputs ((as (list ast/GInputVal)) (custom bool) (u (map str bool)) (w Walk)) -> Walk
+    (if (null as)
+      w
+      (let* ((a (car as)) (ds (ast/ginputval-dirs a))
+             (w1 (match (ast/ginputval-default a) ((res/Some dv) (w-val dv w)) ((res/None) w)))
+             (w2 (if (null ds) w1 (w-dirs ds "" custom u w1))))
+        (w-inputs (cdr as) custom u w2))))
+
+  ;; Walks field definitions, skipping empty directives/arguments without calls.
+  (def- w-fielddefs ((fs (list ast/GFieldDef)) (custom bool) (u (map str bool)) (w Walk)) -> Walk
+    (if (null fs)
+      w
+      (let* ((f (car fs)) (ds (ast/gfielddef-dirs f)) (as (ast/gfielddef-args f))
+             (w1 (if (null ds) w (w-dirs ds "" custom u w)))
+             (w2 (if (null as) w1 (w-inputs as custom u w1))))
+        (w-fielddefs (cdr fs) custom u w2))))
+
+  ;; Walks enum value definitions, skipping empty directive lists without calls.
+  (def- w-enumvals ((es (list ast/GEnumVal)) (custom bool) (u (map str bool)) (w Walk)) -> Walk
+    (if (null es)
+      w
+      (let ((ds (ast/genumval-dirs (car es))))
+        (w-enumvals (cdr es) custom u (if (null ds) w (w-dirs ds "" custom u w))))))
 
   ;; Non-repeatable directives: the four specified ones, overridden by definitions in the document.
   (def- uniq-map ((ds (list ast/GDef)) (m (!map str bool))) -> (map str bool)
@@ -579,16 +569,43 @@
   ;; Precomputed per-operation scan: name, vars, variable uses, and spreads.
   (struct OpScan (name str) (vars (list ast/GVarDef)) (uses (list str)) (spreads (list str)))
 
-  ;; Scans all operations once, collecting depth-first variable uses and (when fragments exist) fragment spreads.
-  (def- scan-ops ((ds (list ast/GDef)) (has-frags bool) (oacc (list OpScan)) (sacc (list str))) -> (values (list OpScan) (list str))
+  ;; Single unified AST walk over all definitions: builds FragInfo, OpScan list, op spreads, spread flag, and Walk errors together.
+  (def- walk-all-defs ((ds (list ast/GDef)) (has-frags bool) (custom bool) (u (map str bool))
+                       (info (!map str (pair (list str) (list str)))) (oacc (list OpScan))
+                       (sacc (list str)) (any-sp bool) (w Walk))
+                      -> (values FragInfo (list OpScan) (list str) bool Walk)
     (if (null ds)
-      (values (reverse oacc) sacc)
+      (values info (reverse oacc) sacc any-sp w)
       (match (car ds)
         ((ast/DOp _ name vars dirs sel)
-         (let ((uses (u-sels sel (if (null dirs) nil (u-dirs dirs nil))))
-               (sps (if has-frags (spreads-of sel) nil)))
-           (scan-ops (cdr ds) has-frags (cons (make-opscan name vars uses sps) oacc) (if (null sps) sacc (append sps sacc)))))
-        (_ (scan-ops (cdr ds) has-frags oacc sacc)))))
+         (let ((w1 (if (null vars) w (w-vardefs vars custom u w))))
+           (bind ((u0 (list str)) (w2 Walk)) (if (null dirs) (values nil w1) (uw-dirs dirs custom u nil w1))
+             (bind ((u1 (list str)) (saw-sp bool) (w3 Walk)) (uw-sels-work sel nil custom u u0 nil w2)
+               (let ((sps (if (and has-frags saw-sp) (spreads-of sel) nil)))
+                 (walk-all-defs (cdr ds) has-frags custom u info (cons (make-opscan name vars u1 sps) oacc)
+                   (if (null sps) sacc (append sps sacc)) (or any-sp saw-sp) w3))))))
+        ((ast/DFrag name _ dirs sel)
+         (bind ((u0 (list str)) (w1 Walk)) (if (null dirs) (values nil w) (uw-dirs dirs custom u nil w))
+           (bind ((u1 (list str)) (saw-sp bool) (w2 Walk)) (uw-sels-work sel nil custom u u0 nil w1)
+             (let ((sps (if saw-sp (spreads-of sel) nil)))
+               (walk-all-defs (cdr ds) has-frags custom u (put info name (cons u1 sps)) oacc sacc (or any-sp saw-sp) w2)))))
+        ((ast/DSchema _ _ dirs _)
+         (walk-all-defs (cdr ds) has-frags custom u info oacc sacc any-sp (if (null dirs) w (w-dirs dirs "!schema" custom u w))))
+        ((ast/DScalar _ _ name dirs)
+         (walk-all-defs (cdr ds) has-frags custom u info oacc sacc any-sp (if (null dirs) w (w-dirs dirs name custom u w))))
+        ((ast/DObject _ _ _ name _ dirs fields)
+         (let ((w1 (if (null dirs) w (w-dirs dirs name custom u w))))
+           (walk-all-defs (cdr ds) has-frags custom u info oacc sacc any-sp (if (null fields) w1 (w-fielddefs fields custom u w1)))))
+        ((ast/DUnion _ _ name dirs _)
+         (walk-all-defs (cdr ds) has-frags custom u info oacc sacc any-sp (if (null dirs) w (w-dirs dirs name custom u w))))
+        ((ast/DEnum _ _ name dirs vals)
+         (let ((w1 (if (null dirs) w (w-dirs dirs name custom u w))))
+           (walk-all-defs (cdr ds) has-frags custom u info oacc sacc any-sp (if (null vals) w1 (w-enumvals vals custom u w1)))))
+        ((ast/DInput _ _ name dirs fields)
+         (let ((w1 (if (null dirs) w (w-dirs dirs name custom u w))))
+           (walk-all-defs (cdr ds) has-frags custom u info oacc sacc any-sp (if (null fields) w1 (w-inputs fields custom u w1)))))
+        ((ast/DDirective _ _ args _ _)
+         (walk-all-defs (cdr ds) has-frags custom u info oacc sacc any-sp (if (null args) w (w-inputs args custom u w)))))))
 
   ;; True when every spread name in sps exists in fragment map info.
   (def- all-known-sps? ((sps (list str)) (info FragInfo)) -> bool
@@ -605,7 +622,7 @@
            ((res/None) nil)))
         (_ (all-frag-sps-known? (cdr ds) info)))))
 
-  ;; Runs both variable rules over pre-scanned operations without re-walking AST selections.
+  ;; Runs both variable rules over pre-scanned operations without re-walking AST selections or allocating var-names for <= 6 vars.
   (def- r-vars-scanned ((ops (list OpScan)) (info FragInfo) (has-frags bool) (budget i64)
                         (undef (list str)) (unused (list str))) -> (values (list str) (list str) i64)
     (if (or (null ops) (fx< budget 0))
@@ -618,12 +635,11 @@
                 (if (and has-frags (pairp sps))
                   (op-closure sps info (make-map) own (fx- budget (fx+ (len vars) (fx+ 1 (len own)))))
                   (values own (fx- budget (fx+ (len vars) (fx+ 1 (len own))))))
-            (let* ((vnames (if (null vars) nil (var-names vars nil)))
-                   (u1 (cond
+            (let* ((u1 (cond
                          ((null uses) undef)
-                         ((null vnames) (undef-errs-small uses nil name undef))
-                         ((short-list? vnames 6) (undef-errs-small uses vnames name undef))
-                         (t (undef-errs uses (name-set vnames (make-map)) name undef))))
+                         ((null vars) (undef-errs-small uses nil name undef))
+                         ((short-vars? vars 6) (undef-errs-vars uses vars name undef))
+                         (t (undef-errs uses (name-set (var-names vars nil) (make-map)) name undef))))
                    (u2 (cond
                          ((null vars) unused)
                          ((null uses) (unused-errs-small vars nil name unused))
@@ -631,29 +647,28 @@
                          (t (unused-errs vars (name-set uses (make-map)) name unused)))))
               (r-vars-scanned (cdr ops) info has-frags b1 u1 u2)))))))
 
-  ;; Runs all twelve rules with a work budget for the variable rules; shares single-pass scans across fragment and
-  ;; variable rules and skips inapplicable passes in O(1), preserving exact rule error order.
+  ;; Runs all twelve rules with a work budget for the variable rules; shares a single unified AST walk across fragment,
+  ;; variable, argument, input-field, and directive rules while skipping inapplicable passes in O(1) with exact error order.
   (def- validate-core ((ds (list ast/GDef)) (budget i64)) -> (list str)
     (bind (n-ops n-frags n-dirs) (doc-counts ds 0 0 0)
       (let* ((has-frags (fx> n-frags 0))
              (has-ops (fx> n-ops 0))
              (has-custom (fx> n-dirs 0))
-             (info (if has-frags (frag-info ds (make-map)) (map)))
-             (a1 (if (fx> n-ops 1) (r-op-names ds (make-map) nil) nil))
-             (a2 (if (fx> n-ops 1) (r-lone-anon ds a1) a1))
-             (a3 (if (fx> n-frags 1) (r-frag-names ds (make-map) a2) a2)))
-        (bind (ops opsps) (if has-ops (scan-ops ds has-frags nil nil) (values nil nil))
-          (let* ((uniq-frags (and has-frags (fx= n-frags (len info))))
-                 (all-known (and uniq-frags (all-known-sps? opsps info) (all-frag-sps-known? ds info)))
+             (umap (if has-custom (uniq-map ds (put (put (put (put (make-map) "include" t) "skip" t) "deprecated" t) "specifiedBy" t)) (map))))
+        (bind (info ops opsps any-sp w)
+              (walk-all-defs ds has-frags has-custom umap (make-map) nil nil nil (make-walk nil nil nil (map)))
+          (let* ((a1 (if (fx> n-ops 1) (r-op-names ds (make-map) nil) nil))
+                 (a2 (if (fx> n-ops 1) (r-lone-anon ds a1) a1))
+                 (a3 (if (fx> n-frags 1) (r-frag-names ds (make-map) a2) a2))
+                 (uniq-frags (and has-frags (fx= n-frags (len info))))
+                 (all-known (or (not any-sp) (and uniq-frags (all-known-sps? opsps info) (all-frag-sps-known? ds info))))
                  (a4 (if (and (or has-ops has-frags) (not all-known)) (r-known ds info a3) a3))
                  (a5 (if has-frags (r-unused-frags ds (if (pairp opsps) (reach-all opsps info (make-map)) (map)) a4) a4))
                  (a6 (if has-frags
                        (let ((cinfo (if uniq-frags info (cycle-info-union ds (make-map)))))
                          (r-cycles nil ds cinfo (make-map) a5))
                        a5))
-                 (a7 (if has-ops (r-var-names ds a6) a6))
-                 (umap (if has-custom (uniq-map ds (put (put (put (put (make-map) "include" t) "skip" t) "deprecated" t) "specifiedBy" t)) (map)))
-                 (w (w-defs ds has-custom umap (make-walk nil nil nil (map)))))
+                 (a7 (if has-ops (r-var-names ds a6) a6)))
             (bind (undef unused left) (if has-ops (r-vars-scanned ops info has-frags budget nil nil) (values nil nil budget))
               (let ((a9 (if (fx< left 0)
                           (cons (verr "ValidationBudget" (cat "Variable analysis exceeded the work budget (" (str budget) " steps).")) a7)

@@ -1,4 +1,4 @@
--- Mechanically emitted by lib/os_net_cert.aln (Lean 4 Init only, 0 sorry).
+-- Mechanically emitted by lib/os/net_cert.aln (Lean 4 Init only, 0 sorry).
 -- Specification: docs/ALIEN-OS-NETWORKING-DESIGN.md sections 3.5, 9.1, 9.3, Appendix A.3.
 import AlienPrelude
 import OsNetAccessExtracted

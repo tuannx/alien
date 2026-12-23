@@ -1,0 +1,749 @@
+;;; ext/ml/kernels/rt_w8a_cublas_leaves_c.aln -- Wave 8A freestanding Typed Alien-S leaves (Module C).
+;;;
+;;; Covers ext/ml/rt_cublaslt_fp8.h (capability policy, dead-graph pool reclamation, capture/eager
+;;; scratch & workspace lease state machines, stream detach, warm-scratch bitmask, heuristic select,
+;;; autotune candidate collector, exec algo/workspace/c_arg plan, and direct RtFp8GemmDesc packing)
+;;; and ext/ml/rt_cublaslt_fp4.h (capability policy, heuristic scan, entry commit, capture/det
+;;; workspace selection, and strict batch u64/i32 verb token parsing).
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
+
+;; Shared flat struct layouts pinned with _Static_assert in rt_cublaslt_fp8.h and rt_cublaslt_fp4.h.
+(def xa-w8a-c-layout-src ()
+  '(
+    ;; Mirror of RtFp8StreamSlot (32 B, 4 x u64).
+    (struct-layout W8aFp8Stream
+      (stream u64) (workspace u64) (scratch u64) (sc_bytes u64))
+
+    ;; Mirror of RtFp8ExtGraphWs (32 B, 4 x u64).
+    (struct-layout W8aFp8ExtG
+      (capture_id u64) (workspace u64) (scratch u64) (sc_bytes u64))
+
+    ;; Request for w8a_fp8_ensure_scratch_plan (56 B, 7 x i64).
+    (struct-layout W8aFp8ScrReq
+      (slot_idx i64) (needed i64) (flags i64) (gid i64) (ext_cid i64) (new_node i64) (new_bytes i64))
+
+    ;; Request for w8a_fp8_pick_workspace (48 B, 6 x i64).
+    (struct-layout W8aFp8WsReq
+      (slot_ws i64) (plan_ws i64) (flags i64) (gid i64) (ext_cid i64) (rsv i64))
+
+    ;; Output of w8a_fp8_heur_select (24 B, 3 x i64).
+    (struct-layout W8aFp8HeurSel
+      (found i64) (main_idx i64) (has_no_ws i64))
+
+    ;; Output of w8a_fp8_exec_algo_plan (24 B, 3 x i64).
+    (struct-layout W8aFp8ExecPlan
+      (algo_sel i64) (eff_ws i64) (c_arg_sel i64))
+
+    ;; Mirror of RtFp8GemmDesc (160 B).
+    (struct-layout W8aFp8GemmDesc
+      (m i64) (n i64) (k i64)
+      (trans_a u32) (trans_b u32)
+      (a_dtype u32) (b_dtype u32) (d_dtype u32) (bias_dtype u32)
+      (epilogue u32) (scale_mode u32) (fast_accum u32)
+      (alpha_u32 u32) (beta_u32 u32) (pad0 u32)
+      (a_ptr u64) (b_ptr u64) (c_ptr u64) (d_ptr u64) (bias_ptr u64)
+      (scale_a_ptr u64) (scale_b_ptr u64) (scale_c_ptr u64)
+      (scale_d_ptr u64) (amax_d_ptr u64) (row_amax_d_ptr u64))
+
+    ;; Output of w8a_fp4_ws_select (24 B, 3 x i64).
+    (struct-layout W8aFp4WsPlan
+      (algo_sel i64) (eff_ws i64) (ws_ptr i64))
+
+    ;; Request for w8a_fp4_entry_commit (40 B, 5 x i64).
+    (struct-layout W8aFp4CommitReq
+      (best_i i64) (heur0_i i64) (no_ws_i i64) (h0_ok i64) (cnt i64))
+
+    ;; Token span (8 B: off u32, slen u32).
+    (struct-layout W8aCSpan
+      (off u32) (slen u32))
+
+    ;; Descriptor op_set attribute entry (16 B: attr u32, sz u32, val u64).
+    (struct-layout W8aDescAttr
+      (attr u32) (sz u32) (val u64))
+
+    ;; Matrix layout descriptor entry (32 B: cu_dt u64, rows u64, cols u64, ld i64).
+    (struct-layout W8aDescLay
+      (cu_dt u64) (rows u64) (cols u64) (ld i64))))
+
+;; FP8 cuBLASLt pool, lease, heuristic, autotune, and descriptor packing leaves (10 exports).
+;; Pinned RtFp8PoolState layout (7,864 B, RT_MAX_CGRAPHS=258):
+;;   streams[32] @ 0 (32 B each = 1024 B)
+;;   ext_graph_ws[16] @ 1024 (32 B each = 512 B)
+;;   graph_ws[258] @ 1536 (u64 = 2064 B)
+;;   graph_scratch[258] @ 3600 (u64 = 2064 B)
+;;   graph_sc_bytes[258] @ 5664 (u64 = 2064 B)
+;;   spare_graph_ws[4] @ 7728 (u64 = 32 B)
+;;   spare_graph_scratch[4] @ 7760 (u64 = 32 B)
+;;   spare_sc_bytes[4] @ 7792 (u64 = 32 B)
+;;   plan_scratch @ 7824 (u64), plan_sc_bytes @ 7832 (u64)
+;;   n_streams @ 7840 (i32), n_ext_graph_ws @ 7844 (i32)
+;;   n_spare_graph_ws @ 7848 (i32), n_spare_graph_scratch @ 7852 (i32)
+;;   has_external_capture @ 7856 (u8), pad[7] @ 7857..7864
+(def xa-w8a-c-fp8-util-src ()
+  '(
+    ;; Helper: sign-extends i32 from pool[off].
+    (def- w8a_c_rd_i32 ((b (slice u8)) (off i64)) -> i64
+      (return (sar (shl (load-u32 b off) 32) 32)))
+
+    ;; Helper: validates cgraphs slice against cg_meta = sizeof(RtCudaGraph) | (offsetof(in_use) << 32).
+    (def- w8a_c_cg_ok ((cgraphs (slice u8)) (cg_meta i64)) -> i64
+      (if (< (len cgraphs) 0) (return 0))
+      (let ((cg_st i64 (bit-and cg_meta 4294967295)) (iu_off i64 (shr cg_meta 32)))
+        (if (or (<= cg_st 0) (< iu_off 0) (>= iu_off cg_st)
+                (!= (umulh 258 cg_st) 0) (u> (* 258 cg_st) (len cgraphs)))
+          (return 0))
+        (return 1)))
+
+    ;; Helper: reads cgraphs[gid].in_use.
+    (def- w8a_c_in_use ((cgraphs (slice u8)) (gid i64) (cg_meta i64)) -> i64
+      (let ((cg_st i64 (bit-and cg_meta 4294967295)) (iu_off i64 (shr cg_meta 32)))
+        (return (if (!= (at cgraphs (+ (* gid cg_st) iu_off)) 0) 1 0))))
+
+    ;; Helper: finds or inserts ext_capture_id in pool.ext_graph_ws[0..16); returns index or -1.
+    (def- w8a_fp8_ext_get ((pool (slice u8 mut)) (cid i64)) -> i64
+      (if (= cid 0) (return -1))
+      (put! pool 7856 1)
+      (let* ((ne0 i64 (call-leaf w8a_c_rd_i32 pool 7844))
+             (ne i64 (if (< ne0 0) 0 (if (> ne0 16) 16 ne0)))
+             (i i64 0))
+        (while (< i ne)
+          (if (= (field-get W8aFp8ExtG capture_id pool (+ 1024 (shl i 5))) cid) (return i))
+          (set! i (+ i 1)))
+        (if (>= ne 16) (return -1))
+        (let ((off i64 (+ 1024 (shl ne 5))))
+          (field-put! W8aFp8ExtG capture_id pool off cid)
+          (field-put! W8aFp8ExtG workspace pool off 0)
+          (field-put! W8aFp8ExtG scratch pool off 0)
+          (field-put! W8aFp8ExtG sc_bytes pool off 0)
+          (put-u32! pool 7844 (bit-and (+ ne 1) 4294967295))
+          (return ne))))
+
+    ;; Helper: pops first spare_graph_scratch >= needed into out[0]=node_ptr, out[8]=bytes; returns 1 if popped.
+    (def- w8a_fp8_pop_spare_sc ((pool (slice u8 mut)) (needed i64) (out (slice u8 mut))) -> i64
+      (let* ((ns0 i64 (call-leaf w8a_c_rd_i32 pool 7852))
+             (ns i64 (if (< ns0 0) 0 (if (> ns0 4) 4 ns0)))
+             (i i64 0))
+        (while (< i ns)
+          (let ((sc i64 (load-u64 pool (+ 7760 (shl i 3))))
+                (sb i64 (load-u64 pool (+ 7792 (shl i 3)))))
+            (if (and (!= sc 0) (u>= sb needed))
+              (let ((last i64 (- ns 1)))
+                (put-u64! pool (+ 7760 (shl i 3)) (load-u64 pool (+ 7760 (shl last 3))))
+                (put-u64! pool (+ 7792 (shl i 3)) (load-u64 pool (+ 7792 (shl last 3))))
+                (put-u64! pool (+ 7760 (shl last 3)) 0)
+                (put-u64! pool (+ 7792 (shl last 3)) 0)
+                (put-u32! pool 7852 (bit-and last 4294967295))
+                (put-u64! out 0 sc)
+                (put-u64! out 8 sb)
+                (return 1))))
+          (set! i (+ i 1)))
+        (return 0)))
+
+    ;; Evaluates FP8 engine hardware capability flags from CC (maj, min_cc), lt_ver, and ALIEN_ML_FP8_LT_FORCE_FALLBACK.
+    ;; Returns bit0=has_hw_fp8, bit1=has_native_outer_vec.
+    (def w8a_fp8_init_caps ((maj i64) (min_cc i64) (lt_ver i64) (force_fb (slice u8))) -> i64
+      (if (< (len force_fb) 0) (return 0))
+      (let* ((fb i64 (if (and (= (len force_fb) 1) (= (at force_fb 0) 49)) 1 0))
+             (hw i64 (if (and (= fb 0) (or (> maj 8) (and (= maj 8) (>= min_cc 9)))) 1 0))
+             (ov i64 (if (and (!= hw 0) (u>= lt_ver 120900)) 1 0)))
+        (return (bit-or hw (shl ov 1)))))
+
+    ;; Fail-closed CUDA stream capture classifier matching rt_fp8_get_capture_state invariants.
+    ;; mode: 0=st_is_capturing, 1=v2_query (rc=d0, cap=d1, cid=d2), 2=is_capturing_query (rc=d0, cap=d1).
+    ;; Writes external capture ID (only when mode==1 && rc==0 && cap==1 ACTIVE) to out_cid[0..8); returns 1 if capturing/invalidated/err, else 0.
+    (def w8a_fp8_capture_classify ((mode i64) (rc i64) (cap i64) (cid i64) (out_cid (slice u8 mut))) -> i64
+      (if (< (len out_cid) 8) (return 1))
+      (put-u64! out_cid 0 0)
+      (if (= mode 0) (return 1))
+      (if (= mode 1)
+        (progn
+          (if (!= rc 0) (return 1))
+          (if (!= cap 0)
+            (progn (if (= cap 1) (put-u64! out_cid 0 cid)) (return 1)))
+          (return 0)))
+      (if (= mode 2)
+        (return (if (or (!= rc 0) (!= cap 0)) 1 0)))
+      (return 0))))
+
+;; FP8 dead-graph pool reclamation and capture/eager scratch lease leaves (2 exports).
+(def xa-w8a-c-fp8-pool-src ()
+  '(
+    ;; Reclaims dead graph_scratch[1..258) and optionally dead graph_ws[1..258) into spare pools.
+    ;; mode: bit0=reclaim_scratch, bit1=reclaim_ws.
+    ;; Writes overflow scratch pointers to out_free[0..2064); returns n_free_sc | (ws_alloc_need << 16).
+    (def w8a_fp8_reclaim_dead ((pool (slice u8 mut)) (cgraphs (slice u8)) (cg_meta i64)
+                               (mode i64) (out_free (slice u8 mut))) -> i64
+      (if (or (< (len pool) 7864) (< (len out_free) 2064)
+              (= (call-leaf w8a_c_cg_ok cgraphs cg_meta) 0))
+        (return 0))
+      (let ((n_free i64 0) (ws_need i64 0))
+        (if (!= (bit-and mode 1) 0)
+          (let* ((ns0 i64 (call-leaf w8a_c_rd_i32 pool 7852))
+                 (ns i64 (if (< ns0 0) 0 (if (> ns0 4) 4 ns0)))
+                 (i i64 1))
+            (while (< i 258)
+              (let ((sc i64 (load-u64 pool (+ 3600 (shl i 3))))
+                    (sb i64 (load-u64 pool (+ 5664 (shl i 3)))))
+                (if (and (!= sc 0) (= (call-leaf w8a_c_in_use cgraphs i cg_meta) 0))
+                  (progn
+                    (put-u64! pool (+ 3600 (shl i 3)) 0)
+                    (put-u64! pool (+ 5664 (shl i 3)) 0)
+                    (if (< ns 4)
+                      (progn
+                        (put-u64! pool (+ 7760 (shl ns 3)) sc)
+                        (put-u64! pool (+ 7792 (shl ns 3)) sb)
+                        (set! ns (+ ns 1)))
+                      (progn
+                        (put-u64! out_free (shl n_free 3) sc)
+                        (set! n_free (+ n_free 1)))))))
+              (set! i (+ i 1)))
+            (put-u32! pool 7852 (bit-and ns 4294967295))))
+        (if (!= (bit-and mode 2) 0)
+          (let* ((nw0 i64 (call-leaf w8a_c_rd_i32 pool 7848))
+                 (nw i64 (if (< nw0 0) 0 (if (> nw0 4) 4 nw0)))
+                 (i i64 1))
+            (while (and (< nw 4) (< i 258))
+              (let ((w i64 (load-u64 pool (+ 1536 (shl i 3)))))
+                (if (and (!= w 0) (= (call-leaf w8a_c_in_use cgraphs i cg_meta) 0))
+                  (progn
+                    (put-u64! pool (+ 1536 (shl i 3)) 0)
+                    (put-u64! pool (+ 7728 (shl nw 3)) w)
+                    (set! nw (+ nw 1)))))
+              (set! i (+ i 1)))
+            (put-u32! pool 7848 (bit-and nw 4294967295))
+            (set! ws_need (- 4 nw))))
+        (return (bit-or n_free (shl ws_need 16)))))
+
+    ;; Unified capture & eager scratch lookup / spare pop / eager install for rt_fp8_ensure_scratch.
+    ;; out[0]=node_ptr (or old_node to free when installing new_node), out[8]=tmp.
+    ;; Returns: 1=hit (out[0]=node_ptr), 2=installed new_node (out[0]=old_node), 0=need_alloc, -1=cold_plan, -2=cold_graph, -3=cold_ext.
+    (def w8a_fp8_ensure_scratch_plan ((pool (slice u8 mut)) (cgraphs (slice u8)) (cg_meta i64)
+                                      (req (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len pool) 7864) (< (len req) 56) (< (len out) 16)
+              (= (call-leaf w8a_c_cg_ok cgraphs cg_meta) 0))
+        (return -2))
+      (put-u64! out 0 0) (put-u64! out 8 0)
+      (let* ((sidx i64 (field-get W8aFp8ScrReq slot_idx req 0))
+             (needed i64 (field-get W8aFp8ScrReq needed req 0))
+             (fl i64 (field-get W8aFp8ScrReq flags req 0))
+             (gid i64 (field-get W8aFp8ScrReq gid req 0))
+             (ecid i64 (field-get W8aFp8ScrReq ext_cid req 0))
+             (nnode i64 (field-get W8aFp8ScrReq new_node req 0))
+             (nbytes i64 (field-get W8aFp8ScrReq new_bytes req 0)))
+        (if (= needed 0) (return 1))
+        (if (!= (bit-and fl 1) 0)
+          (if (!= (bit-and fl 2) 0)
+            (progn
+              (if (!= (bit-and fl 4) 0)
+                (let ((ps i64 (load-u64 pool 7824)) (pb i64 (load-u64 pool 7832)))
+                  (if (and (!= ps 0) (u>= pb needed))
+                    (progn (put-u64! out 0 ps) (return 1)))
+                  (return -1)))
+              (if (and (> gid 0) (< gid 258) (!= (call-leaf w8a_c_in_use cgraphs gid cg_meta) 0))
+                (let ((gs i64 (load-u64 pool (+ 3600 (shl gid 3))))
+                      (gb i64 (load-u64 pool (+ 5664 (shl gid 3)))))
+                  (if (= gs 0)
+                    (if (!= (call-leaf w8a_fp8_pop_spare_sc pool needed out) 0)
+                      (progn
+                        (set! gs (load-u64 out 0)) (set! gb (load-u64 out 8))
+                        (put-u64! pool (+ 3600 (shl gid 3)) gs)
+                        (put-u64! pool (+ 5664 (shl gid 3)) gb))))
+                  (if (and (!= gs 0) (u>= gb needed))
+                    (progn (put-u64! out 0 gs) (return 1)))))
+              (return -2))
+            (progn
+              (let ((eg i64 (call-leaf w8a_fp8_ext_get pool ecid)))
+                (if (>= eg 0)
+                  (let* ((eoff i64 (+ 1024 (shl eg 5)))
+                         (es i64 (field-get W8aFp8ExtG scratch pool eoff))
+                         (eb i64 (field-get W8aFp8ExtG sc_bytes pool eoff)))
+                    (if (= es 0)
+                      (if (!= (call-leaf w8a_fp8_pop_spare_sc pool needed out) 0)
+                        (progn
+                          (set! es (load-u64 out 0)) (set! eb (load-u64 out 8))
+                          (field-put! W8aFp8ExtG scratch pool eoff es)
+                          (field-put! W8aFp8ExtG sc_bytes pool eoff eb))))
+                    (if (and (!= es 0) (u>= eb needed))
+                      (progn (put-u64! out 0 es) (return 1))))))
+              (return -3))))
+        (if (or (< sidx 0) (>= sidx 32)) (return -2))
+        (let* ((soff i64 (shl sidx 5))
+               (cur i64 (field-get W8aFp8Stream scratch pool soff))
+               (cb i64 (field-get W8aFp8Stream sc_bytes pool soff)))
+          (if (!= nnode 0)
+            (if (u< nbytes needed)
+              (return -2)
+              (progn
+                (put-u64! out 0 cur)
+                (field-put! W8aFp8Stream scratch pool soff nnode)
+                (field-put! W8aFp8Stream sc_bytes pool soff nbytes)
+                (return 2))))
+          (if (and (!= cur 0) (u>= cb needed))
+            (progn (put-u64! out 0 cur) (return 1)))
+          (return 0))))))
+
+;; FP8 workspace lease, stream detach, warm mask, heuristic select, and autotune collector leaves (5 exports).
+(def xa-w8a-c-fp8-ws-src ()
+  '(
+    ;; Selects eager, plan, per-graph, or per-external-capture 32 MiB workspace for rt_fp8_pick_workspace.
+    (def w8a_fp8_pick_workspace ((pool (slice u8 mut)) (cgraphs (slice u8)) (cg_meta i64)
+                                 (req (slice u8))) -> i64
+      (if (or (< (len pool) 7864) (< (len req) 48)
+              (= (call-leaf w8a_c_cg_ok cgraphs cg_meta) 0))
+        (return 0))
+      (let* ((fl i64 (field-get W8aFp8WsReq flags req 0))
+             (gid i64 (field-get W8aFp8WsReq gid req 0))
+             (ecid i64 (field-get W8aFp8WsReq ext_cid req 0))
+             (nw0 i64 (call-leaf w8a_c_rd_i32 pool 7848))
+             (nw i64 (if (< nw0 0) 0 (if (> nw0 4) 4 nw0))))
+        (if (= (bit-and fl 1) 0) (return (field-get W8aFp8WsReq slot_ws req 0)))
+        (if (!= (bit-and fl 2) 0)
+          (progn
+            (if (!= (bit-and fl 4) 0) (return (field-get W8aFp8WsReq plan_ws req 0)))
+            (if (and (> gid 0) (< gid 258) (!= (call-leaf w8a_c_in_use cgraphs gid cg_meta) 0))
+              (let ((w i64 (load-u64 pool (+ 1536 (shl gid 3)))))
+                (if (and (= w 0) (> nw 0))
+                  (progn
+                    (set! nw (- nw 1))
+                    (set! w (load-u64 pool (+ 7728 (shl nw 3))))
+                    (put-u64! pool (+ 7728 (shl nw 3)) 0)
+                    (put-u32! pool 7848 (bit-and nw 4294967295))
+                    (put-u64! pool (+ 1536 (shl gid 3)) w)))
+                (return w)))
+            (return 0)))
+        (let ((eg i64 (call-leaf w8a_fp8_ext_get pool ecid)))
+          (if (>= eg 0)
+            (let* ((eoff i64 (+ 1024 (shl eg 5)))
+                   (w i64 (field-get W8aFp8ExtG workspace pool eoff)))
+              (if (and (= w 0) (> nw 0))
+                (progn
+                  (set! nw (- nw 1))
+                  (set! w (load-u64 pool (+ 7728 (shl nw 3))))
+                  (put-u64! pool (+ 7728 (shl nw 3)) 0)
+                  (put-u32! pool 7848 (bit-and nw 4294967295))
+                  (field-put! W8aFp8ExtG workspace pool eoff w)))
+              (return w)))
+          (return 0))))
+
+    ;; Detaches pool.streams[idx] via swap-remove, writing (workspace, scratch) to out[0..16); returns 1 ok / 0 invalid.
+    (def w8a_fp8_stream_detach ((pool (slice u8 mut)) (idx i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len pool) 7864) (< (len out) 16)) (return 0))
+      (let* ((ns0 i64 (call-leaf w8a_c_rd_i32 pool 7840))
+             (ns i64 (if (< ns0 0) 0 (if (> ns0 32) 32 ns0))))
+        (if (or (< idx 0) (>= idx ns)) (return 0))
+        (let ((ioff i64 (shl idx 5)) (loff i64 (shl (- ns 1) 5)))
+          (put-u64! out 0 (field-get W8aFp8Stream workspace pool ioff))
+          (put-u64! out 8 (field-get W8aFp8Stream scratch pool ioff))
+          (put-u64! pool ioff (load-u64 pool loff))
+          (put-u64! pool (+ ioff 8) (load-u64 pool (+ loff 8)))
+          (put-u64! pool (+ ioff 16) (load-u64 pool (+ loff 16)))
+          (put-u64! pool (+ ioff 24) (load-u64 pool (+ loff 24)))
+          (put-u64! pool loff 0) (put-u64! pool (+ loff 8) 0)
+          (put-u64! pool (+ loff 16) 0) (put-u64! pool (+ loff 24) 0)
+          (put-u32! pool 7840 (bit-and (- ns 1) 4294967295))
+          (return 1))))
+
+    ;; Returns bitmask of spare_graph_scratch[0..3] (bits 0..3) and plan_scratch (bit 4) needing >= min_bytes.
+    (def w8a_fp8_warm_scratch_mask ((pool (slice u8)) (min_bytes i64)) -> i64
+      (if (or (< (len pool) 7864) (= min_bytes 0)) (return 0))
+      (let* ((ns0 i64 (call-leaf w8a_c_rd_i32 pool 7852))
+             (ns i64 (if (< ns0 0) 0 (if (> ns0 4) 4 ns0)))
+             (mask i64 0) (i i64 0))
+        (while (< i 4)
+          (if (or (>= i ns) (= (load-u64 pool (+ 7760 (shl i 3))) 0)
+                  (u< (load-u64 pool (+ 7792 (shl i 3))) min_bytes))
+            (set! mask (bit-or mask (shl 1 i))))
+          (set! i (+ i 1)))
+        (if (or (= (load-u64 pool 7824) 0) (u< (load-u64 pool 7832) min_bytes))
+          (set! mask (bit-or mask 16)))
+        (return mask)))
+
+    ;; Selects first valid FP8 heuristic in hs[0..cnt) + optional no_ws h0 (96 B RtLtHeuristic stride).
+    (def w8a_fp8_heur_select ((hs (slice u8)) (cnt i64) (h0 (slice u8)) (h0_cnt i64)
+                              (max_ws i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len hs) 0) (< (len h0) 0) (< (len out) 24)) (return 0))
+      (let ((c i64 (if (< cnt 0) 0 (if (> cnt 64) 64 cnt)))
+            (midx i64 -1) (i i64 0))
+        (while (< i c)
+          (let ((off i64 (* i 96)))
+            (if (u> (+ off 96) (len hs)) (break))
+            (if (and (= (load-u32 hs (+ off 72)) 0) (u<= (load-u64 hs (+ off 64)) max_ws))
+              (progn (set! midx i) (break))))
+          (set! i (+ i 1)))
+        (let* ((hnw i64 (if (and (= h0_cnt 1) (>= (len h0) 96)
+                                 (= (load-u32 h0 72) 0) (= (load-u64 h0 64) 0)) 1 0))
+               (found i64 (if (or (>= midx 0) (!= hnw 0)) 1 0)))
+          (field-put! W8aFp8HeurSel found out 0 found)
+          (field-put! W8aFp8HeurSel main_idx out 0 midx)
+          (field-put! W8aFp8HeurSel has_no_ws out 0 hnw)
+          (return found))))
+
+    ;; Filters FP8 autotune candidates hs[0..cnt) into out[0]=first_i, out[8]=n_valid, out[16..80)=valid_idxs[64].
+    (def w8a_fp8_tune_collect ((hs (slice u8)) (cnt i64) (lim_cnt i64) (has_ws i64)
+                               (max_ws i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len hs) 0) (< (len out) 80)) (return 0))
+      (put-u64! out 0 -1) (put-u64! out 8 0)
+      (let* ((c i64 (if (< cnt 0) 0 (if (> cnt 64) 64 cnt)))
+             (lim i64 (if (< lim_cnt 0) 0 (if (> lim_cnt c) c lim_cnt)))
+             (first_i i64 -1) (nv i64 0) (i i64 0))
+        (while (< i c)
+          (let ((off i64 (* i 96)))
+            (if (u> (+ off 96) (len hs)) (break))
+            (let ((st i64 (load-u32 hs (+ off 72)))
+                  (ws i64 (load-u64 hs (+ off 64))))
+              (if (and (= st 0) (u<= ws max_ws) (or (= ws 0) (!= has_ws 0)))
+                (progn
+                  (if (< first_i 0) (set! first_i i))
+                  (if (< i lim)
+                    (progn (put! out (+ 16 nv) (bit-and i 255)) (set! nv (+ nv 1))))))))
+          (set! i (+ i 1)))
+        (put-u64! out 0 first_i)
+        (put-u64! out 8 nv)
+        (return nv)))))
+
+;; FP8 exec algo plan, pack_plan_req, and descriptor attr/layout planning leaves (3 exports + helpers).
+(def xa-w8a-c-fp8-desc-a-src ()
+  '(
+    ;; Selects algo (0=algo, 1=det_algo, 2=no_ws_algo, -1=fail), effective ws_bytes, and c_arg (0=c, 1=d, 2=NULL).
+    ;; flags: bit0=deterministic, bit1=has_no_ws, bit2=has_ws_ptr, bit3=beta_nz, bit4=c_eq_d.
+    (def w8a_fp8_exec_algo_plan ((flags i64) (ws_bytes i64) (det_ws_bytes i64) (out (slice u8 mut))) -> i64
+      (if (< (len out) 24) (return -1))
+      (let* ((det i64 (bit-and flags 1))
+             (hnw i64 (bit-and (shr flags 1) 1))
+             (hwp i64 (bit-and (shr flags 2) 1))
+             (bnz i64 (bit-and (shr flags 3) 1))
+             (ceq i64 (bit-and (shr flags 4) 1))
+             (asel i64 (if (!= det 0) 1 0))
+             (ews i64 (if (!= det 0) det_ws_bytes ws_bytes))
+             (csel i64 (if (!= bnz 0) 0 (if (!= ceq 0) 1 2))))
+        (if (and (!= ews 0) (= hwp 0))
+          (if (!= hnw 0)
+            (progn (set! asel 2) (set! ews 0))
+            (set! asel -1)))
+        (field-put! W8aFp8ExecPlan algo_sel out 0 asel)
+        (field-put! W8aFp8ExecPlan eff_ws out 0 ews)
+        (field-put! W8aFp8ExecPlan c_arg_sel out 0 csel)
+        (return (if (< asel 0) 0 1))))
+
+    ;; Packs RtFp8GemmDesc (160 B) + eng_flags directly into RtFp8PlanReq (208 B, 26 x i64).
+    (def w8a_fp8_pack_plan_req ((desc (slice u8)) (eng_flags i64) (out_rq (slice u8 mut))) -> i64
+      (if (or (< (len desc) 160) (< (len out_rq) 208)) (return 0))
+      (put-u64! out_rq 0 (field-get W8aFp8GemmDesc m desc 0))
+      (put-u64! out_rq 8 (field-get W8aFp8GemmDesc n desc 0))
+      (put-u64! out_rq 16 (field-get W8aFp8GemmDesc k desc 0))
+      (put-u64! out_rq 24 (sar (shl (field-get W8aFp8GemmDesc trans_a desc 0) 32) 32))
+      (put-u64! out_rq 32 (sar (shl (field-get W8aFp8GemmDesc trans_b desc 0) 32) 32))
+      (put-u64! out_rq 40 (field-get W8aFp8GemmDesc a_dtype desc 0))
+      (put-u64! out_rq 48 (field-get W8aFp8GemmDesc b_dtype desc 0))
+      (put-u64! out_rq 56 (field-get W8aFp8GemmDesc d_dtype desc 0))
+      (put-u64! out_rq 64 (field-get W8aFp8GemmDesc bias_dtype desc 0))
+      (put-u64! out_rq 72 (field-get W8aFp8GemmDesc epilogue desc 0))
+      (put-u64! out_rq 80 (field-get W8aFp8GemmDesc scale_mode desc 0))
+      (put-u64! out_rq 88 (sar (shl (field-get W8aFp8GemmDesc fast_accum desc 0) 32) 32))
+      (put-u64! out_rq 96 (field-get W8aFp8GemmDesc alpha_u32 desc 0))
+      (put-u64! out_rq 104 (field-get W8aFp8GemmDesc beta_u32 desc 0))
+      (let ((i i64 0))
+        (while (< i 11)
+          (put-u64! out_rq (+ 112 (shl i 3)) (load-u64 desc (+ 72 (shl i 3))))
+          (set! i (+ i 1))))
+      (put-u64! out_rq 200 eng_flags)
+      (return 1))
+
+    ;; Helper: appends one W8aDescAttr (16 B) at out_attrs[n*16] and returns n+1.
+    (def- w8a_c_put_attr ((out (slice u8 mut)) (n i64) (attr i64) (sz i64) (val i64)) -> i64
+      (let ((off i64 (shl n 4)))
+        (field-put! W8aDescAttr attr out off attr)
+        (field-put! W8aDescAttr sz out off sz)
+        (field-put! W8aDescAttr val out off val)
+        (return (+ n 1))))
+
+    ;; Helper: writes one W8aDescLay (32 B) at out_lays[idx*32].
+    (def- w8a_c_put_lay ((out (slice u8 mut)) (idx i64) (dt i64) (r i64) (c i64) (ld i64)) -> i64
+      (let ((off i64 (shl idx 5)))
+        (field-put! W8aDescLay cu_dt out off dt)
+        (field-put! W8aDescLay rows out off r)
+        (field-put! W8aDescLay cols out off c)
+        (field-put! W8aDescLay ld out off ld)
+        (return 0)))
+
+    ;; Builds cuBLASLt descriptor op_set attributes (up to 13 x 16 B = 208 B) and 4 MatrixLayout descriptors (128 B)
+    ;; directly from RtFp8CacheKey (52 B). Returns n_attrs (0 on invalid input).
+    (def w8a_fp8_desc_attr_plan ((key (slice u8)) (out_attrs (slice u8 mut)) (out_lays (slice u8 mut))) -> i64
+      (if (or (< (len key) 52) (< (len out_attrs) 208) (< (len out_lays) 128)) (return 0))
+      (let* ((m i64 (sar (shl (load-u32 key 0) 32) 32))
+             (n i64 (sar (shl (load-u32 key 4) 32) 32))
+             (k i64 (sar (shl (load-u32 key 8) 32) 32)))
+        (if (or (<= m 0) (<= n 0) (<= k 0)) (return 0))
+        (let* ((adt i64 (load-u32 key 12)) (bdt i64 (load-u32 key 16))
+               (cdt i64 (load-u32 key 20)) (ddt i64 (load-u32 key 24))
+               (bid i64 (load-u32 key 28)) (epi i64 (load-u32 key 32))
+               (sm i64 (load-u32 key 36)) (fa i64 (if (!= (load-u32 key 40) 0) 1 0))
+               (na i64 0))
+          (set! na (call-leaf w8a_c_put_attr out_attrs na 3 4 1))
+          (set! na (call-leaf w8a_c_put_attr out_attrs na 4 4 0))
+          (set! na (call-leaf w8a_c_put_attr out_attrs na 7 4 epi))
+          (if (or (= adt 28) (= adt 29))
+            (set! na (call-leaf w8a_c_put_attr out_attrs na 25 1 fa)))
+          (if (!= (at key 49) 0)
+            (progn
+              (set! na (call-leaf w8a_c_put_attr out_attrs na 8 8 256))
+              (set! na (call-leaf w8a_c_put_attr out_attrs na 26 4 bid))))
+          (if (!= sm 0)
+            (progn
+              (set! na (call-leaf w8a_c_put_attr out_attrs na 31 4 sm))
+              (set! na (call-leaf w8a_c_put_attr out_attrs na 32 4 sm))))
+          (if (!= (at key 45) 0) (set! na (call-leaf w8a_c_put_attr out_attrs na 17 8 256)))
+          (if (!= (at key 44) 0) (set! na (call-leaf w8a_c_put_attr out_attrs na 18 8 256)))
+          (if (!= (at key 46) 0) (set! na (call-leaf w8a_c_put_attr out_attrs na 19 8 256)))
+          (if (!= (at key 47) 0) (set! na (call-leaf w8a_c_put_attr out_attrs na 20 8 256)))
+          (if (!= (at key 48) 0) (set! na (call-leaf w8a_c_put_attr out_attrs na 21 8 256)))
+          (let ((_l0 i64 (call-leaf w8a_c_put_lay out_lays 0 bdt k n k))
+                (_l1 i64 (call-leaf w8a_c_put_lay out_lays 1 adt k m k))
+                (_l2 i64 (call-leaf w8a_c_put_lay out_lays 2 cdt n m n))
+                (_l3 i64 (call-leaf w8a_c_put_lay out_lays 3 ddt n m n)))
+            (return na)))))))
+
+;; FP8 runtime bind attrs, H2H autotune step, and scratch path planning leaves (3 exports).
+(def xa-w8a-c-fp8-desc-b-src ()
+  '(
+    ;; Builds up to 6 runtime pointer-bind W8aDescAttr entries (96 B) from RtFp8CacheKey (52 B) and ptrs[6]
+    ;; (bias, sc_b, sc_a, sc_c, sc_d, amax_d) for rt_fp8_bind_and_run_lt; returns count (0..6).
+    (def w8a_fp8_bind_attrs_plan ((key (slice u8)) (ptrs (slice u8)) (out_attrs (slice u8 mut))) -> i64
+      (if (or (< (len key) 52) (< (len ptrs) 48) (< (len out_attrs) 96)) (return 0))
+      (let ((na i64 0))
+        (if (!= (at key 49) 0) (set! na (call-leaf w8a_c_put_attr out_attrs na 8 8 (load-u64 ptrs 0))))
+        (if (!= (at key 45) 0) (set! na (call-leaf w8a_c_put_attr out_attrs na 17 8 (load-u64 ptrs 8))))
+        (if (!= (at key 44) 0) (set! na (call-leaf w8a_c_put_attr out_attrs na 18 8 (load-u64 ptrs 16))))
+        (if (!= (at key 46) 0) (set! na (call-leaf w8a_c_put_attr out_attrs na 19 8 (load-u64 ptrs 24))))
+        (if (!= (at key 47) 0) (set! na (call-leaf w8a_c_put_attr out_attrs na 20 8 (load-u64 ptrs 32))))
+        (if (!= (at key 48) 0) (set! na (call-leaf w8a_c_put_attr out_attrs na 21 8 (load-u64 ptrs 40))))
+        (return na)))
+
+    ;; ABBA head-to-head step for large FP8 autotune (r in 0..1, q in 0..3).
+    ;; When mu < 0: returns candidate index seq[q] = (q==0 || q==3) ? base_idx : ci.
+    ;; When mu >= 0: stores u32(mu) into ra_u[0..16) or rb_u[0..16) and returns 1.
+    (def w8a_fp8_tune_h2h_step ((r i64) (q i64) (base_idx i64) (ci i64) (mu i64)
+                                (ra_u (slice u8 mut)) (rb_u (slice u8 mut))) -> i64
+      (if (or (< r 0) (>= r 2) (< q 0) (>= q 4)) (return -1))
+      (if (< mu 0) (return (if (or (= q 0) (= q 3)) base_idx ci)))
+      (if (or (< (len ra_u) 16) (< (len rb_u) 16)) (return 0))
+      (let ((u i64 (bit-and mu 4294967295)) (r2 i64 (shl r 1)))
+        (if (= q 0) (put-u32! ra_u (shl r2 2) u))
+        (if (= q 1) (put-u32! rb_u (shl r2 2) u))
+        (if (= q 2) (put-u32! rb_u (shl (+ r2 1) 2) u))
+        (if (= q 3) (put-u32! ra_u (shl (+ r2 1) 2) u))
+        (return 1)))
+
+    ;; Computes scratch byte offsets and overflow/wrap guard for FP8 GEMM path
+    ;; (0=direct, 1=hw_f32, 2=f32_fallback) from Fp8PlanOut (368 B).
+    ;; out (32 B, 4 x u64): [0]=scr_need, [8]=a_f32_ptr, [16]=b_f32_ptr, [24]=acc_ptr.
+    ;; Returns 1 ok, 0 overflow/pointer-wrap.
+    (def w8a_fp8_path_plan ((po (slice u8)) (path_id i64) (scr i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len po) 368) (< (len out) 32)) (return 0))
+      (let* ((ovf i64 (load-u64 po 112))
+             (tr_a i64 (load-u64 po 48))
+             (tr_b i64 (load-u64 po 56))
+             (scr_d i64 (load-u64 po 64))
+             (acc_b i64 (load-u64 po 72))
+             (af_b i64 (load-u64 po 80))
+             (bf_b i64 (load-u64 po 88))
+             (scr_hw i64 (load-u64 po 96))
+             (scr_fb i64 (load-u64 po 104))
+             (tr_end i64 (+ scr tr_a)))
+        (if (or (u< tr_end scr) (u< (+ tr_end tr_b) tr_end) (u< (+ scr scr_d) scr)) (return 0))
+        (if (= path_id 0)
+          (progn
+            (put-u64! out 0 scr_d)
+            (put-u64! out 8 0)
+            (put-u64! out 16 0)
+            (put-u64! out 24 0)
+            (return 1)))
+        (if (= path_id 1)
+          (progn
+            (if (!= (bit-and ovf 2) 0) (return 0))
+            (let ((acc i64 (+ scr scr_d)))
+              (if (or (u< acc scr) (u< (+ acc acc_b) acc) (u< (+ scr scr_hw) scr)) (return 0))
+              (put-u64! out 0 scr_hw)
+              (put-u64! out 8 0)
+              (put-u64! out 16 0)
+              (put-u64! out 24 acc)
+              (return 1))))
+        (if (= path_id 2)
+          (progn
+            (if (!= (bit-and ovf 4) 0) (return 0))
+            (let* ((a32 i64 (+ scr scr_d))
+                   (b32 i64 (+ a32 af_b))
+                   (acc i64 (+ b32 bf_b)))
+              (if (or (u< a32 scr) (u< b32 a32) (u< acc b32) (u< (+ acc acc_b) acc) (u< (+ scr scr_fb) scr))
+                (return 0))
+              (put-u64! out 0 scr_fb)
+              (put-u64! out 8 a32)
+              (put-u64! out 16 b32)
+              (put-u64! out 24 acc)
+              (return 1))))
+        (return 0)))))
+
+;; FP4 Blackwell cuBLASLt capability, descriptor, heuristic, and entry commit leaves (4 exports).
+(def xa-w8a-c-fp4-a-src ()
+  '(
+    ;; Evaluates Blackwell FP4 HW capability and writes workspace try schedule [256Mi, 64Mi, 32Mi].
+    (def w8a_fp4_init_caps ((cc_major i64) (lt_ver i64) (out_ws_try (slice u8 mut))) -> i64
+      (if (< (len out_ws_try) 24) (return 0))
+      (put-u64! out_ws_try 0 268435456)
+      (put-u64! out_ws_try 8 67108864)
+      (put-u64! out_ws_try 16 33554432)
+      (return (if (and (>= cc_major 10) (u>= lt_ver 120800)) 1 0)))
+
+    ;; Builds 6 Blackwell FP4 descriptor op_set attributes (96 B) and 3 MatrixLayout descriptors (96 B)
+    ;; from RtFp4LtKey (24 B) + (psa, psb). Returns 6 on success, 0 on bad bounds or non-positive dims.
+    (def w8a_fp4_desc_plan ((key (slice u8)) (psa i64) (psb i64)
+                            (out_attrs (slice u8 mut)) (out_lays (slice u8 mut))) -> i64
+      (if (or (< (len key) 24) (< (len out_attrs) 96) (< (len out_lays) 96)) (return 0))
+      (let* ((m i64 (sar (shl (load-u32 key 0) 32) 32))
+             (n i64 (sar (shl (load-u32 key 4) 32) 32))
+             (k i64 (sar (shl (load-u32 key 8) 32) 32)))
+        (if (or (<= m 0) (<= n 0) (<= k 0)) (return 0))
+        (let* ((ddt i64 (load-u32 key 12)) (sm i64 (load-u32 key 16))
+               (na i64 0))
+          (set! na (call-leaf w8a_c_put_attr out_attrs na 3 4 1))
+          (set! na (call-leaf w8a_c_put_attr out_attrs na 4 4 0))
+          (set! na (call-leaf w8a_c_put_attr out_attrs na 31 4 sm))
+          (set! na (call-leaf w8a_c_put_attr out_attrs na 32 4 sm))
+          (set! na (call-leaf w8a_c_put_attr out_attrs na 17 8 psb))
+          (set! na (call-leaf w8a_c_put_attr out_attrs na 18 8 psa))
+          (let ((_l0 i64 (call-leaf w8a_c_put_lay out_lays 0 33 k n k))
+                (_l1 i64 (call-leaf w8a_c_put_lay out_lays 1 33 k m k))
+                (_l2 i64 (call-leaf w8a_c_put_lay out_lays 2 ddt n m n)))
+            (return na)))))
+
+    ;; Scans FP4 RtLtHeuristic[0..cnt) (96 B stride): out[0]=best_i, out[8]=no_ws_i, out[16]=n_valid, out[24..88)=idxs.
+    (def w8a_fp4_heur_scan ((hs (slice u8)) (cnt i64) (ws_cap i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len hs) 0) (< (len out) 88)) (return -1))
+      (put-u64! out 0 -1) (put-u64! out 8 -1) (put-u64! out 16 0)
+      (let ((c i64 (if (< cnt 0) 0 (if (> cnt 64) 64 cnt)))
+            (best i64 -1) (nw i64 -1) (nv i64 0) (i i64 0))
+        (while (< i c)
+          (let ((off i64 (* i 96)))
+            (if (u> (+ off 96) (len hs)) (break))
+            (let ((st i64 (load-u32 hs (+ off 72)))
+                  (ws i64 (load-u64 hs (+ off 64))))
+              (if (and (= st 0) (u<= ws ws_cap))
+                (progn
+                  (if (< best 0) (set! best i))
+                  (if (and (< nw 0) (= ws 0)) (set! nw i))
+                  (put! out (+ 24 nv) (bit-and i 255))
+                  (set! nv (+ nv 1))))))
+          (set! i (+ i 1)))
+        (put-u64! out 0 best)
+        (put-u64! out 8 nw)
+        (put-u64! out 16 nv)
+        (return best)))
+
+    ;; Commits winning / det / no_ws algorithms directly into RtFp4LtEntry (280 B: algo@64, no_ws@128, det@192, ws@256, det_ws@264, valid@272, has_no_ws@273).
+    ;; Returns 1 if entry is valid, 0 if no valid algorithm found.
+    (def w8a_fp4_entry_commit ((entry (slice u8 mut)) (hs (slice u8)) (h0 (slice u8)) (req (slice u8))) -> i64
+      (if (or (< (len entry) 280) (< (len hs) 0) (< (len h0) 0) (< (len req) 40)) (return 0))
+      (let* ((bi i64 (field-get W8aFp4CommitReq best_i req 0))
+             (h0i i64 (field-get W8aFp4CommitReq heur0_i req 0))
+             (nwi i64 (field-get W8aFp4CommitReq no_ws_i req 0))
+             (h0_ok i64 (field-get W8aFp4CommitReq h0_ok req 0))
+             (cnt0 i64 (field-get W8aFp4CommitReq cnt req 0))
+             (cnt i64 (if (< cnt0 0) 0 (if (> cnt0 64) 64 cnt0)))
+             (found i64 0) (has_nw i64 0))
+        (if (and (>= nwi 0) (< nwi cnt) (u<= (* (+ nwi 1) 96) (len hs)))
+          (let ((off i64 (* nwi 96)) (w i64 0))
+            (while (< w 64) (put-u64! entry (+ 128 w) (load-u64 hs (+ off w))) (set! w (+ w 8)))
+            (set! has_nw 1)))
+        (if (and (>= bi 0) (< bi cnt) (>= h0i 0) (< h0i cnt)
+                 (u<= (* (+ bi 1) 96) (len hs)) (u<= (* (+ h0i 1) 96) (len hs)))
+          (let ((bo i64 (* bi 96)) (do_ i64 (* h0i 96)) (w i64 0))
+            (while (< w 64)
+              (put-u64! entry (+ 64 w) (load-u64 hs (+ bo w)))
+              (put-u64! entry (+ 192 w) (load-u64 hs (+ do_ w)))
+              (set! w (+ w 8)))
+            (put-u64! entry 256 (load-u64 hs (+ bo 64)))
+            (put-u64! entry 264 (load-u64 hs (+ do_ 64)))
+            (set! found 1)))
+        (if (and (= has_nw 0) (!= h0_ok 0) (>= (len h0) 96)
+                 (= (load-u32 h0 72) 0) (= (load-u64 h0 64) 0))
+          (let ((w i64 0))
+            (while (< w 64) (put-u64! entry (+ 128 w) (load-u64 h0 w)) (set! w (+ w 8)))
+            (set! has_nw 1)
+            (if (= found 0)
+              (let ((j i64 0))
+                (while (< j 64)
+                  (put-u64! entry (+ 64 j) (load-u64 h0 j))
+                  (put-u64! entry (+ 192 j) (load-u64 h0 j))
+                  (set! j (+ j 8)))
+                (put-u64! entry 256 0)
+                (put-u64! entry 264 0)
+                (set! found 1)))))
+        (put! entry 273 has_nw)
+        (put! entry 272 found)
+        (return found)))))
+
+;; FP4 Blackwell workspace selection and strict batch verb token parsing leaves (2 exports).
+(def xa-w8a-c-fp4-b-src ()
+  '(
+    ;; Selects FP4 algo (0=algo, 1=det_algo, 2=no_ws_algo, -1=ERR_CAPTURE), eff_ws, and ws_ptr.
+    ;; flags: bit0=deterministic, bit1=is_capturing, bit2=has_no_ws.
+    (def w8a_fp4_ws_select ((flags i64) (ws_bytes i64) (det_ws_bytes i64)
+                            (ws_eager i64) (ws_graph i64) (out (slice u8 mut))) -> i64
+      (if (< (len out) 24) (return -1))
+      (let* ((det i64 (bit-and flags 1))
+             (cap i64 (bit-and (shr flags 1) 1))
+             (hnw i64 (bit-and (shr flags 2) 1))
+             (asel i64 (if (!= det 0) 1 0))
+             (ews i64 (if (!= det 0) det_ws_bytes ws_bytes))
+             (wptr i64 0))
+        (if (!= ews 0)
+          (if (!= cap 0)
+            (if (!= ws_graph 0)
+              (set! wptr ws_graph)
+              (if (!= hnw 0)
+                (progn (set! asel 2) (set! ews 0) (set! wptr 0))
+                (set! asel -1)))
+            (set! wptr ws_eager)))
+        (field-put! W8aFp4WsPlan algo_sel out 0 asel)
+        (field-put! W8aFp4WsPlan eff_ws out 0 ews)
+        (field-put! W8aFp4WsPlan ws_ptr out 0 wptr)
+        (return (if (< asel 0) 0 1))))
+
+    ;; Helper: strict unsigned decimal u64 parser matching rt_parse_u64.
+    (def- w8a_c_parse_u64 ((buf (slice u8)) (off i64) (slen i64) (out (slice u8 mut)) (ooff i64)) -> i64
+      (if (or (< off 0) (<= slen 0) (> slen (len buf)) (> off (- (len buf) slen))) (return 0))
+      (let ((i i64 0) (v i64 0))
+        (while (< i slen)
+          (let ((d i64 (- (at buf (+ off i)) 48)))
+            (if (or (< d 0) (> d 9)) (return 0))
+            (if (or (u> v 1844674407370955161) (and (= v 1844674407370955161) (> d 5))) (return 0))
+            (set! v (+ (* v 10) d)))
+          (set! i (+ i 1)))
+        (put-u64! out ooff v)
+        (return 1)))
+
+    ;; Batch parses count (1..10) FP4 verb tokens into out_vals (i64[count]).
+    ;; Bit i of mask_u64: 1=strict u64 (rt_parse_u64), 0=strict signed i32 (rt_parse_int).
+    (def w8a_fp4_parse_tokens ((tok_buf (slice u8)) (spans (slice u8)) (mask_u64 i64)
+                               (count i64) (out_vals (slice u8 mut))) -> i64
+      (if (or (<= count 0) (> count 10) (< (len tok_buf) 0) (< (len spans) (shl count 3))
+              (< (len out_vals) (shl count 3)))
+        (return 0))
+      (let ((i i64 0))
+        (while (< i count)
+          (let ((oo i64 (field-get W8aCSpan off spans (shl i 3)))
+                (ll i64 (field-get W8aCSpan slen spans (shl i 3)))
+                (is_u64 i64 (bit-and (shr mask_u64 i) 1)))
+            (if (!= is_u64 0)
+              (if (= (call-leaf w8a_c_parse_u64 tok_buf oo ll out_vals (shl i 3)) 0) (return 0))
+              (progn
+                (if (or (< oo 0) (<= ll 0) (> ll (len tok_buf)) (> oo (- (len tok_buf) ll))) (return 0))
+                (let ((neg i64 (if (= (at tok_buf oo) 45) 1 0)))
+                  (if (= ll neg) (return 0))
+                  (if (= (call-leaf w8a_c_parse_u64 tok_buf (+ oo neg) (- ll neg) out_vals (shl i 3)) 0)
+                    (return 0))
+                  (let ((v i64 (load-u64 out_vals (shl i 3))) (lim i64 (+ 2147483647 neg)))
+                    (if (u> v lim) (return 0))
+                    (if (!= neg 0) (put-u64! out_vals (shl i 3) (- 0 v))))))))
+          (set! i (+ i 1)))
+        (return 1)))))

@@ -1,0 +1,1092 @@
+;;; lib/os/boot_commit.aln -- Kernel boot commit service (C2..C6, R0), HealthToken, StoreStatusWord & phase-2 formatter
+;;;
+;;; Pure kernel-compatible module implementing Section 6.5 (watchdog trial confirmation), Section 7.4 (C2, C3 single-
+;;; reboot fence, C4, C4r, R0 anchor-copy planner, C5 peer retirement, C6 sticky release-confirmed), Section 8.6/8.7
+;;; (phase-2 factory-reset formatter genesis decision table, AOSFB1 spec+object verification, milestone rewind), and
+;;; Section 9.6 (128-bit StoreStatusWord, 64-slot exact-sequence SubmissionClaim ring, HealthToken with Root 8 & profile
+;;; boot-identity binding).
+;;;
+;;; Freestanding (--caps none --check-only), zero crypto, zero os.keystore* imports; imports ONLY result, os.sys,
+;;; os.boot_access, os.boot_codec, os.boot_blob, and os.boot_ctl.
+
+(module os.boot_commit
+  (import result :as res)
+  (import os.sys :as sys)
+  (import os.boot_access :as ba)
+  (import os.boot_sm :as sm)
+  (import os.boot_codec :as bc)
+  (import os.boot_blob :as bb)
+  (import os.boot_ctl :as ctl)
+  (export
+    ;; profile identifiers
+    BPK-PROF-T0 BPK-PROF-T1 BPK-PROF-T2-HOST BPK-PROF-T2-TPM BPK-PROF-T3-WASM BPK-PROF-T3-HW
+    ;; 128-bit store-status word & 64-slot exact-sequence claim ring
+    BPK-STORE-VER-MAX BPK-MOUNT-GEN-MAX BPK-CLAIM-RING-SIZE
+    StoreStatusWord make-storestatusword storestatusword-version storestatusword-eligible
+    storestatusword-mount-gen storestatusword-claim-seq storestatusword-active-claims
+    SubmissionClaim make-submissionclaim submissionclaim-seq submissionclaim-step submissionclaim-unit
+    submissionclaim-token-digest submissionclaim-target submissionclaim-slot
+    ClaimPort make-claimport claimport-claim claimport-record claimport-check-live bpk-claim-port-from-word
+    bpk-store-status-init bpk-store-publish-mount bpk-store-invalidate bpk-claim-publish bpk-claim-record-outcome
+    ;; health token & watchdog confirmation
+    HealthToken make-healthtoken healthtoken-boot-nonce healthtoken-boot-index healthtoken-choice healthtoken-aosu1
+    healthtoken-crit-digest healthtoken-gen-digest healthtoken-issued-ms healthtoken-store-status-version
+    healthtoken-mount-gen bpk-token-digest bpk-health-issue bpk-wdt-trial-confirm-ok-p bpk-wdt-recovery-confirm-ok-p
+    ;; kernel boot commit service (C2..C6, R0)
+    BPK-STEP-C2 BPK-STEP-C4 BPK-STEP-C4R BPK-STEP-R0 BPK-STEP-C5 BPK-STEP-C6
+    BootCommitSvc make-bootcommitsvc bootcommitsvc-ho bootcommitsvc-profile bootcommitsvc-sw bootcommitsvc-has-store
+    bootcommitsvc-has-tpm bootcommitsvc-has-rw-bcb bootcommitsvc-ro-media bootcommitsvc-boot-nonce bootcommitsvc-run-svn
+    bootcommitsvc-run-rec-floor bootcommitsvc-run-max-tries bootcommitsvc-token-valid bootcommitsvc-token
+    bootcommitsvc-token-live bootcommitsvc-bcb-frozen bootcommitsvc-bcb-unknown bootcommitsvc-copy-a
+    bootcommitsvc-copy-b bootcommitsvc-c2-done bootcommitsvc-c2-durable bootcommitsvc-c4-done bootcommitsvc-c4r-done
+    bootcommitsvc-r0-done bootcommitsvc-c5-done bootcommitsvc-rel-confirmed bootcommitsvc-bcb-pred-valid
+    bootcommitsvc-bcb-pred bootcommitsvc-first-pub bootcommitsvc-fs-svn bootcommitsvc-fs-rec
+    bootcommitsvc-need-c3-reboot bootcommitsvc-reset-reason bootcommitsvc-claim-unresolved
+    CommitRes make-commitres commitres-svc commitres-status commitres-code commitres-err
+    PeerVerdict make-peerverdict peerverdict-tag peerverdict-slot-id peerverdict-write-gen
+    peerverdict-trust-epoch peerverdict-svn peerverdict-boot-nonce peerverdict-boot-index
+    peerverdict-aosu1 peerverdict-floor-checked
+    RecWitness make-recwitness recwitness-slot-id recwitness-write-gen recwitness-aosu1 recwitness-trust-epoch
+    recwitness-svn recwitness-boot-nonce recwitness-boot-index recwitness-floor-checked recwitness-full-ok
+    SlotCheck make-slotcheck slotcheck-slot-id slotcheck-aosu1 slotcheck-write-gen slotcheck-exp-write-gen
+    slotcheck-full-ok
+    bpk-commit-init bpk-commit-issue-token bpk-commit-invalidate-token bpk-commit-c2 bpk-commit-c4 bpk-commit-c4r
+    bpk-commit-r0 bpk-commit-c5 bpk-commit-c6
+    ;; phase-2 factory-reset formatter (Sections 8.6 & 8.7)
+    FMT-IMG-BLANK FMT-IMG-VERIFIED FMT-IMG-UNMATCHED FMT-IMG-IOERR
+    FMT-ACT-KEEP FMT-ACT-COMMIT-PEND FMT-ACT-NEW-GENESIS
+    bpk-format-genesis-decide bpk-format-check-aosfb1 bpk-format-next-step)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Profile IDs, 128-bit StoreStatusWord & 64-slot exact-sequence claim ring
+  ;; ---------------------------------------------------------------------------
+
+  ;; T0 embedded-min (storeless, no TPM, no runtime AOSC write).
+  (def BPK-PROF-T0 () -> i64 0)
+  ;; T1 embedded-io (storeless in v1, no TPM, no runtime AOSC write).
+  (def BPK-PROF-T1 () -> i64 1)
+  ;; Hosted T2 / native T2 without TPM (plaintext store, writable BCB, kernel RNG boot_nonce).
+  (def BPK-PROF-T2-HOST () -> i64 2)
+  ;; Native T2 with TPM 2.0 (anchored store, writable BCB, TPM boot_nonce).
+  (def BPK-PROF-T2-TPM () -> i64 3)
+  ;; T3-Wasm browser profile (no persistence, no promotion tokens in v1).
+  (def BPK-PROF-T3-WASM () -> i64 4)
+  ;; T3-HW desktop-hw with TPM 2.0 (anchored store, writable BCB, TPM boot_nonce).
+  (def BPK-PROF-T3-HW () -> i64 5)
+
+  ;; 48-bit store-status version ceiling (2^48 - 1; terminally ineligible at saturation).
+  (def BPK-STORE-VER-MAX () -> i64 281474976710655)
+  ;; 15-bit mount_gen ceiling (2^15 - 1; terminally ineligible at saturation).
+  (def BPK-MOUNT-GEN-MAX () -> i64 32767)
+  ;; Per-boot bounded submission claim ring size (64 slots indexed by (seq - 1) mod 64).
+  (def BPK-CLAIM-RING-SIZE () -> i64 64)
+
+  ;; Kernel 128-bit store-status word + active (seq . slot) ring entries.
+  (struct StoreStatusWord
+    (version i64) (eligible bool) (mount-gen i64) (claim-seq i64) (active-claims (list (pair i64 i64))))
+  ;; Immutable per-unit submission claim published under LifecycleLock (Appendix A).
+  (struct SubmissionClaim
+    (seq i64) (step i64) (unit i64) (token-digest str) (target str) (slot i64))
+
+  ;; Initial ineligible store-status word at boot start.
+  (def bpk-store-status-init () -> StoreStatusWord
+    (make-storestatusword 0 nil 0 0 nil))
+
+  ;; Publish an eligible AlienFS mount: (v+1, 1, g+1, c). Saturates terminally ineligible BEFORE reaching MAX with eligible=true.
+  (def bpk-store-publish-mount ((sw StoreStatusWord)) -> StoreStatusWord
+    (let ((v (storestatusword-version sw)) (g (storestatusword-mount-gen sw))
+          (c (storestatusword-claim-seq sw)) (ac (storestatusword-active-claims sw)))
+      (if (or (fx< v 0) (fx< g 0)
+              (fx>= v (fx- (BPK-STORE-VER-MAX) 1)) (fx>= g (fx- (BPK-MOUNT-GEN-MAX) 1)))
+          (make-storestatusword (BPK-STORE-VER-MAX) nil (BPK-MOUNT-GEN-MAX) c ac)
+        (make-storestatusword (fx+ v 1) t (fx+ g 1) c ac))))
+
+  ;; Invalidate store eligibility (mount failure/unmount): advances version and clears eligible bit.
+  (def bpk-store-invalidate ((sw StoreStatusWord)) -> StoreStatusWord
+    (let* ((v (storestatusword-version sw))
+           (v1 (if (fx< v (BPK-STORE-VER-MAX)) (fx+ v 1) (BPK-STORE-VER-MAX))))
+      (make-storestatusword v1 nil (storestatusword-mount-gen sw) (storestatusword-claim-seq sw)
+                            (storestatusword-active-claims sw))))
+
+  ;; True iff modulo slot s is currently occupied in active-claims.
+  (def- slot-occupied-p ((xs (list (pair i64 i64))) (s i64)) -> bool
+    (and (not (null xs)) (or (fx= (cdr (car xs)) s) (slot-occupied-p (cdr xs) s))))
+
+  ;; Remove exact (seq . slot) entry from active-claims; returns (found . remaining).
+  (def- remove-exact-claim ((xs (list (pair i64 i64))) (seq i64) (slot i64) (acc (list (pair i64 i64))))
+    -> (pair bool (list (pair i64 i64)))
+    (cond
+      ((null xs) (cons nil (reverse acc)))
+      ((and (fx= (car (car xs)) seq) (fx= (cdr (car xs)) slot))
+       (cons t (append (reverse acc) (cdr xs))))
+      (t (remove-exact-claim (cdr xs) seq slot (cons (car xs) acc)))))
+
+  ;; Publish a per-unit SubmissionClaim into the 64-slot ring under LifecycleLock (refuses stale store, wrap, or full slot).
+  (def bpk-claim-publish ((sw StoreStatusWord) (tok HealthToken) (has-store bool) (step i64) (unit i64)
+                          (target str)) -> (res/Result (pair StoreStatusWord SubmissionClaim) str)
+    (let* ((v (storestatusword-version sw)) (g (storestatusword-mount-gen sw))
+           (c (storestatusword-claim-seq sw)) (ac (storestatusword-active-claims sw))
+           (slot (fxand c 63)))
+      (cond
+        ((and has-store
+              (or (not (storestatusword-eligible sw)) (fx>= v (BPK-STORE-VER-MAX))
+                  (not (fx= v (healthtoken-store-status-version tok)))
+                  (not (fx= g (healthtoken-mount-gen tok)))))
+         (res/Err (sys/os-err "ERR_STATE" "store status no longer matches live health token")))
+        ((or (fx< c 0) (fx>= c (ba/BA-MAX-ID))) (res/Err (sys/os-err "ERR_LIMIT" "submission claim sequence exhausted")))
+        ((slot-occupied-p ac slot) (res/Err (sys/os-err "ERR_BUSY" "claim ring slot still unrecorded")))
+        (t (let* ((seq1 (fx+ c 1))
+                  (cl (make-submissionclaim seq1 step unit (bpk-token-digest tok) target slot))
+                  (sw1 (make-storestatusword v (storestatusword-eligible sw) g seq1 (cons (cons seq1 slot) ac))))
+             (res/Ok (cons sw1 cl)))))))
+
+  ;; Authoritative kernel compare-and-claim / record-outcome port under LifecycleLock (Section 9.6):
+  ;; claim atomically verifies requesting token digest == live current token digest & live StoreStatusWord BEFORE
+  ;; publishing an immutable SubmissionClaim; record records classified outcome (0 OK, 1 CLEAN, 2 INDET) into live ring;
+  ;; check-live inspects live (sw . token-live-now).
+  (struct ClaimPort
+    (claim (fn (any str i64 i64 str) (pair any (res/Result (pair StoreStatusWord SubmissionClaim) str))))
+    (record (fn (any SubmissionClaim i64) (pair any (res/Result StoreStatusWord str))))
+    (check-live (fn (any) (pair StoreStatusWord bool))))
+
+  ;; Reference ClaimPort backed by authoritative state `(sw . live-now)` bound to authoritative token tok.
+  ;; Validates classified outcomes (0 OK, 1 CLEAN, 2 INDET) and frees exact (seq . slot) in the live ring.
+  (def bpk-claim-port-from-word ((tok HealthToken) (has-store bool)) -> ClaimPort
+    (let ((auth-dig (bpk-token-digest tok)))
+      (make-claimport
+        (lambda ((st any) (req-tok-dig str) (step i64) (unit i64) (target str))
+          -> (pair any (res/Result (pair StoreStatusWord SubmissionClaim) str))
+          (let* ((sw (car st)) (live (cdr st)))
+            (cond
+              ((not live) (cons st (res/Err (sys/os-err "ERR_STATE" "health token invalidated before claim cut"))))
+              ((not (equal req-tok-dig auth-dig))
+               (cons st (res/Err (sys/os-err "ERR_STATE" "stale BootCommitSvc token mismatches live authoritative token"))))
+              (t (let ((r (bpk-claim-publish sw tok has-store step unit target)))
+                   (if (res/err-p r) (cons st r)
+                     (cons (cons (car (res/ok-val r)) live) r)))))))
+        (lambda ((st any) (cl SubmissionClaim) (outcome i64)) -> (pair any (res/Result StoreStatusWord str))
+          (if (or (fx< outcome 0) (fx> outcome 2))
+              (cons st (res/Err (sys/os-err "ERR_ARG" "invalid claim outcome classification")))
+            (let* ((sw (car st)) (live (cdr st)) (r (bpk-claim-record-outcome sw cl)))
+              (if (res/err-p r) (cons st r) (cons (cons (res/ok-val r) live) r)))))
+        (lambda ((st any)) -> (pair StoreStatusWord bool) st))))
+
+  ;; Record exact completion of a SubmissionClaim, freeing ONLY the matching (seq . slot) entry (refuses duplicate/stale).
+  (def bpk-claim-record-outcome ((sw StoreStatusWord) (cl SubmissionClaim)) -> (res/Result StoreStatusWord str)
+    (let ((rm (remove-exact-claim (storestatusword-active-claims sw) (submissionclaim-seq cl)
+                                  (submissionclaim-slot cl) nil)))
+      (if (not (car rm))
+          (res/Err (sys/os-err "ERR_STATE" "claim sequence not active in ring (duplicate or stale completion)"))
+        (res/Ok (make-storestatusword (storestatusword-version sw) (storestatusword-eligible sw)
+                                      (storestatusword-mount-gen sw) (storestatusword-claim-seq sw) (cdr rm))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. HealthToken, Root 8 & Watchdog Trial Confirmation (Sections 6.5 & 9.6)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Kernel-issued health token (Section 9.6).
+  (struct HealthToken
+    (boot-nonce str) (boot-index i64) (choice i64) (aosu1 str) (crit-digest str) (gen-digest str)
+    (issued-ms i64) (store-status-version i64) (mount-gen i64))
+
+  ;; Length-prefixed canonical SHA-256 digest of a HealthToken (unambiguous across variable-length boot_nonce).
+  (def bpk-token-digest ((tok HealthToken)) -> str
+    (let ((bn (healthtoken-boot-nonce tok)) (au (healthtoken-aosu1 tok))
+          (cd (healthtoken-crit-digest tok)) (gd (healthtoken-gen-digest tok)))
+      (sha256 (cat "AOSHT1" (bc/bpk-u8 0) (bc/bpk-u32 (len bn)) bn (bc/bpk-u64 (healthtoken-boot-index tok))
+                   (bc/bpk-u64 (healthtoken-choice tok)) (bc/bpk-u32 (len au)) au (bc/bpk-u32 (len cd)) cd
+                   (bc/bpk-u32 (len gd)) gd (bc/bpk-u64 (healthtoken-issued-ms tok))
+                   (bc/bpk-u64 (healthtoken-store-status-version tok))
+                   (bc/bpk-u64 (healthtoken-mount-gen tok))))))
+
+  ;; True iff profile id is valid (0..5).
+  (def- prof-ok-p ((p i64)) -> bool (and (fx>= p 0) (fx<= p 5)))
+  ;; True iff profile uses a TPM keystore.
+  (def- prof-tpm-p ((p i64)) -> bool (or (fx= p (BPK-PROF-T2-TPM)) (fx= p (BPK-PROF-T3-HW))))
+  ;; True iff profile has an AlienFS device store in v1.
+  (def- prof-store-p ((p i64)) -> bool
+    (or (fx= p (BPK-PROF-T2-HOST)) (fx= p (BPK-PROF-T2-TPM)) (fx= p (BPK-PROF-T3-HW))))
+  ;; True iff profile has a runtime writable BCB path in v1.
+  (def- prof-rw-bcb-p ((p i64)) -> bool (prof-store-p p))
+
+  ;; Issue a HealthToken gated by profile, ro-media, mount-ok (separate from claim-word eligibility!), policy-ok,
+  ;; root 8 (os-ba-confirm-ok), strict < first-issuance deadline, slot verify, watchdog clients, phase-2 & claim-word
+  ;; eligibility (Section 9.6: T0, T1 and read-only non-TPM media keep no StoreStatusWord and bind (0, 0)).
+  (def bpk-health-issue ((ho bc/BootHandoff) (profile i64) (boot-nonce str) (sw StoreStatusWord) (ro-media bool)
+                         (mount-ok bool) (first-issue bool) (crit-ready i64) (crit-total i64) (exits-since i64)
+                         (now-ms i64) (ready-since i64) (settle-ms i64) (handoff-ms i64) (crit-digest str)
+                         (gen-digest str) (slot-verified bool) (wdt-ok bool) (phase2-done bool) (policy-ok bool))
+    -> (res/Result HealthToken str)
+    (let* ((ch (bc/boothandoff-choice ho)) (mode (bc/boothandoff-mode ho))
+           (rs (bc/boothandoff-running-state ho)) (dl (bc/boothandoff-trial-deadline-ms ho))
+           (p2 (bc/boothandoff-phase2-boot ho)) (has-tpm (prof-tpm-p profile))
+           (has-rw-bcb (and (prof-rw-bcb-p profile) (not ro-media)))
+           ;; Claim-word profiles = every profile with a runtime AOSC write path OR a TPM (Section 9.6).
+           (has-claim-word (or has-tpm has-rw-bcb))
+           (has-trial (and has-rw-bcb (fx= (bc/boothandoff-bcb-degraded ho) 0)
+                           (fx= (bc/boothandoff-bcb-write-frozen ho) 0))))
+      (cond
+        ((or (not (prof-ok-p profile)) (fx= profile (BPK-PROF-T3-WASM)))
+         (res/Err (sys/os-err "ERR_NOSYS" "health token not supported on this profile")))
+        ((and ro-media has-tpm)
+         (res/Err (sys/os-err "ERR_ARG" "v1 TPM profiles require writable device storage")))
+        ((not policy-ok) (res/Err (sys/os-err "ERR_SIG" "health token refused after policy-digest mismatch")))
+        ((or (not (fx= mode 1)) (not (or (fx= ch 0) (fx= ch 1))))
+         (res/Err (sys/os-err "ERR_RIGHTS" "health token issued only on MODE-VENDOR system boots")))
+        ((and (prof-store-p profile) (not (fx= (len boot-nonce) 16)))
+         (res/Err (sys/os-err "ERR_ARG" "16-byte boot_nonce required on T2/T3-HW profiles")))
+        ((and has-tpm (not (equal boot-nonce (bc/boothandoff-boot-nonce ho))))
+         (res/Err (sys/os-err "ERR_ARG" "TPM boot_nonce must match Stage 1 BootHandoff")))
+        ((and (not (prof-store-p profile)) (not (fx= (len boot-nonce) 0)))
+         (res/Err (sys/os-err "ERR_ARG" "T0/T1 profiles bind health token to boot_index with empty nonce")))
+        ((or (not (fx= (len crit-digest) 32)) (not (fx= (len gen-digest) 32)))
+         (res/Err (sys/os-err "ERR_ARG" "crit-digest and gen-digest must be 32 bytes")))
+        ((and first-issue (or has-trial (fx> dl 0))
+              (or (fx< handoff-ms 0) (fx> dl (fx- (ba/BA-MAX-ID) handoff-ms)) (fx>= now-ms (fx+ handoff-ms dl))))
+         (res/Err (sys/os-err "ERR_STATE" "first health-token trial deadline expired")))
+        ((not (ba/os-ba-confirm-ok rs crit-total crit-ready exits-since now-ms ready-since settle-ms))
+         (res/Err (sys/os-err "ERR_STATE" "root 8 os-ba-confirm-ok health predicate failed")))
+        ((not slot-verified) (res/Err (sys/os-err "ERR_STATE" "running slot not verified in this boot")))
+        ((not wdt-ok) (res/Err (sys/os-err "ERR_STATE" "HW-HAL trial-critical watchdog clients not ready")))
+        ((and (fx= p2 1) (not phase2-done)) (res/Err (sys/os-err "ERR_STATE" "phase-2 format not completed and read back")))
+        ((and (prof-store-p profile) (not mount-ok))
+         (res/Err (sys/os-err "ERR_STATE" "system/store mount verification failed")))
+        ((and has-claim-word (or (not (storestatusword-eligible sw)) (fx>= (storestatusword-version sw) (BPK-STORE-VER-MAX))))
+         (res/Err (sys/os-err "ERR_STATE" "device store claim-word is not eligible for health token")))
+        (t (let ((sv (if has-claim-word (storestatusword-version sw) 0))
+                 (mg (if has-claim-word (storestatusword-mount-gen sw) 0)))
+             (res/Ok (make-healthtoken boot-nonce (bc/boothandoff-boot-index ho) ch
+                                       (sha256 (bc/boothandoff-aosu1-wire ho)) crit-digest gen-digest now-ms sv mg)))))))
+
+  ;; True iff live token and current store-status word match and remain eligible.
+  (def- token-and-store-live-p ((svc BootCommitSvc) (sw StoreStatusWord)) -> bool
+    (and (bootcommitsvc-token-live svc)
+         (or (not (bootcommitsvc-has-store svc))
+             (and (storestatusword-eligible sw)
+                  (fx< (storestatusword-version sw) (BPK-STORE-VER-MAX))
+                  (fx= (storestatusword-version sw) (healthtoken-store-status-version (bootcommitsvc-token svc)))
+                  (fx= (storestatusword-mount-gen sw) (healthtoken-mount-gen (bootcommitsvc-token svc)))))))
+
+  ;; Section 6.5 watchdog trial confirmation predicate against authoritative live token-live-now, live token digest,
+  ;; & StoreStatusWord under LifecycleLock (rejects stale snapshots after same-mount token replacement or unresolved claim!).
+  (def bpk-wdt-trial-confirm-ok-p ((svc BootCommitSvc) (sw StoreStatusWord) (token-live-now bool)
+                                   (live-tok-digest str)) -> bool
+    (let ((rs (bc/boothandoff-running-state (bootcommitsvc-ho svc))))
+      (cond
+        ((or (bootcommitsvc-claim-unresolved svc) (not token-live-now)
+             (not (equal (bpk-token-digest (bootcommitsvc-token svc)) live-tok-digest))
+             (not (token-and-store-live-p svc sw)))
+         nil)
+        ((fx= rs (ctl/BPK-ST-PENDING)) (bootcommitsvc-c2-durable svc))
+        ((fx= rs (ctl/BPK-ST-GOOD)) t)
+        (t nil))))
+
+  ;; Section 9.6 recovery-boot watchdog confirmation predicate (mode == 3, choice in {2, 3}):
+  ;; bound to current boot identity (boot_nonce on T2/T3-HW, boot_index everywhere), recovery critical-service
+  ;; readiness (root 8 os-ba-confirm-ok), and strict < trial deadline when positive; grants NO HealthToken and
+  ;; enables ZERO commit steps (C2..C6 remain refused).
+  (def bpk-wdt-recovery-confirm-ok-p ((svc BootCommitSvc) (boot-nonce str) (boot-index i64) (crit-ready i64)
+                                      (crit-total i64) (exits-since i64) (now-ms i64) (ready-since i64)
+                                      (settle-ms i64) (handoff-ms i64) (slot-verified bool) (wdt-ok bool)
+                                      (policy-ok bool)) -> bool
+    (let* ((ho (bootcommitsvc-ho svc)) (ch (bc/boothandoff-choice ho)) (dl (bc/boothandoff-trial-deadline-ms ho))
+           (prof (bootcommitsvc-profile svc))
+           (id-ok (and (fx= boot-index (bc/boothandoff-boot-index ho))
+                       (equal boot-nonce (bootcommitsvc-boot-nonce svc))))
+           (dl-ok (or (fx<= dl 0)
+                      (and (fx>= handoff-ms 0) (fx<= dl (fx- (ba/BA-MAX-ID) handoff-ms))
+                           (fx< now-ms (fx+ handoff-ms dl))))))
+      (and (not (fx= prof (BPK-PROF-T3-WASM))) (fx= (bc/boothandoff-mode ho) 3)
+           (or (fx= ch 2) (fx= ch 3)) id-ok dl-ok policy-ok slot-verified wdt-ok
+           (ba/os-ba-confirm-ok (ctl/BPK-ST-GOOD) crit-total crit-ready exits-since now-ms ready-since settle-ms))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Kernel Boot Commit Service phase machine (C2..C6, R0, C3 reboot fence)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Step tags for SubmissionClaim.step.
+  (def BPK-STEP-C2 () -> i64 2)
+  ;; C4 system floor step tag.
+  (def BPK-STEP-C4 () -> i64 4)
+  ;; C4r recovery floor step tag.
+  (def BPK-STEP-C4R () -> i64 41)
+  ;; R0 anchor-copy repair tag.
+  (def BPK-STEP-R0 () -> i64 10)
+  ;; C5 peer retirement tag.
+  (def BPK-STEP-C5 () -> i64 5)
+  ;; C6 sticky release-confirmed RAM transition tag.
+  (def BPK-STEP-C6 () -> i64 6)
+
+  ;; Kernel BootCommitSvc state under BootCoordinator (Section 9.6; has-store tracks StoreStatusWord / claim-word presence).
+  (struct BootCommitSvc
+    (ho bc/BootHandoff) (profile i64) (sw StoreStatusWord) (has-store bool) (has-tpm bool) (has-rw-bcb bool)
+    (ro-media bool) (boot-nonce str) (run-svn i64) (run-rec-floor i64) (run-max-tries i64)
+    (token-valid bool) (token HealthToken) (token-live bool) (bcb-frozen bool) (bcb-unknown bool)
+    (copy-a i64) (copy-b i64)
+    (c2-done bool) (c2-durable bool) (c4-done bool) (c4r-done bool) (r0-done bool) (c5-done bool)
+    (rel-confirmed str) (bcb-pred-valid bool) (bcb-pred ctl/BootControl) (first-pub bool)
+    (fs-svn ctl/FloorState) (fs-rec ctl/FloorState) (need-c3-reboot bool) (reset-reason str)
+    (claim-unresolved bool))
+
+  ;; Uniform commit-step outcome (status: 0 OK, 1 CLEAN/REFUSED, 2 INDET/FROZEN, 3 PARTIAL/REBOOT).
+  (struct CommitRes (svc BootCommitSvc) (status i64) (code i64) (err str))
+
+  ;; Typed kernel peer-slot verification verdict produced under BootCoordinator, bound to this boot's identity
+  ;; (boot-nonce, boot-index), physical slot, write-gen, peer aosu1 digest, committed epoch, and post-C4 floor
+  ;; (tag: 0 admitted at current floor, 1 proven failure at committed epoch & post-C4 floor, 2 skipped/unknown).
+  (struct PeerVerdict
+    (tag i64) (slot-id i64) (write-gen i64) (trust-epoch i64) (svn i64)
+    (boot-nonce str) (boot-index i64) (aosu1 str) (floor-checked i64))
+
+  ;; Typed kernel recovery-slot full verification witness for C4r (bound to boot identity, slot, write-gen,
+  ;; handoff recovery aosu1 digest, committed epoch, and verified recovery floor).
+  (struct RecWitness
+    (slot-id i64) (write-gen i64) (aosu1 str) (trust-epoch i64) (svn i64)
+    (boot-nonce str) (boot-index i64) (floor-checked i64) (full-ok bool))
+
+  ;; Trusted BootCoordinator C2-time running-slot full verification witness (bound to running slot-id, handoff
+  ;; AOSU1 digest, and physical write generation held stable across C2 publication).
+  (struct SlotCheck (slot-id i64) (aosu1 str) (write-gen i64) (exp-write-gen i64) (full-ok bool))
+
+  ;; Latch bcb-unknown and/or sticky claim-unresolved on BootCommitSvc (blocks further submissions until reboot).
+  (def- svc-latch-flags ((s BootCommitSvc) (u bool) (unres bool)) -> BootCommitSvc
+    (make-bootcommitsvc (bootcommitsvc-ho s) (bootcommitsvc-profile s) (bootcommitsvc-sw s) (bootcommitsvc-has-store s)
+                        (bootcommitsvc-has-tpm s) (bootcommitsvc-has-rw-bcb s) (bootcommitsvc-ro-media s)
+                        (bootcommitsvc-boot-nonce s)
+                        (bootcommitsvc-run-svn s) (bootcommitsvc-run-rec-floor s) (bootcommitsvc-run-max-tries s)
+                        (bootcommitsvc-token-valid s) (bootcommitsvc-token s) (bootcommitsvc-token-live s)
+                        (bootcommitsvc-bcb-frozen s) (or (bootcommitsvc-bcb-unknown s) u) (bootcommitsvc-copy-a s)
+                        (bootcommitsvc-copy-b s) (bootcommitsvc-c2-done s) (bootcommitsvc-c2-durable s)
+                        (bootcommitsvc-c4-done s) (bootcommitsvc-c4r-done s) (bootcommitsvc-r0-done s)
+                        (bootcommitsvc-c5-done s) (bootcommitsvc-rel-confirmed s) (bootcommitsvc-bcb-pred-valid s)
+                        (bootcommitsvc-bcb-pred s) (bootcommitsvc-first-pub s) (bootcommitsvc-fs-svn s)
+                        (bootcommitsvc-fs-rec s) (bootcommitsvc-need-c3-reboot s) (bootcommitsvc-reset-reason s)
+                        (or (bootcommitsvc-claim-unresolved s) unres)))
+
+  ;; Internal result of per-step claimed floor advance loop (preserves updated ClaimPort state, live-now & rec-err).
+  (struct FloorLoopRes
+    (pst any) (cp-st any) (sw StoreStatusWord) (live-now bool) (status i64) (code i64) (fs ctl/FloorState)
+    (committed bool) (rec-err bool) (err str))
+
+  ;; Placeholder HealthToken when no token has been issued yet.
+  (def- empty-token () -> HealthToken (make-healthtoken "" 0 0 "" "" "" 0 0 0))
+
+  ;; Update mutable fields of BootCommitSvc cleanly.
+  (def- svc-set ((s BootCommitSvc) (sw StoreStatusWord) (tv bool) (tok HealthToken) (tl bool) (frz bool)
+                 (ca i64) (cb i64) (c2 bool) (c2d bool) (c4 bool) (c4r bool) (r0 bool) (c5 bool) (rc str)
+                 (pv bool) (pr ctl/BootControl) (fp bool) (fsv ctl/FloorState) (fsr ctl/FloorState)
+                 (c3rb bool) (rr str)) -> BootCommitSvc
+    (make-bootcommitsvc (bootcommitsvc-ho s) (bootcommitsvc-profile s) sw (bootcommitsvc-has-store s)
+                        (bootcommitsvc-has-tpm s) (bootcommitsvc-has-rw-bcb s) (bootcommitsvc-ro-media s)
+                        (bootcommitsvc-boot-nonce s)
+                        (bootcommitsvc-run-svn s) (bootcommitsvc-run-rec-floor s) (bootcommitsvc-run-max-tries s)
+                        tv tok tl frz (bootcommitsvc-bcb-unknown s) ca cb c2 c2d c4 c4r r0 c5 rc pv pr fp fsv fsr
+                        c3rb rr (bootcommitsvc-claim-unresolved s)))
+
+  ;; Initialize BootCommitSvc from verified Stage 1 BootHandoff, profile, StoreStatusWord, kernel boot_nonce,
+  ;; bcb-unknown flag, and permanently read-only media flag ro-media (distinguishing permanently read-only media
+  ;; with no StoreStatusWord from a writable backend frozen for this boot!).
+  (def bpk-commit-init ((ho bc/BootHandoff) (profile i64) (sw StoreStatusWord) (kernel-boot-nonce str)
+                        (bcb-unknown bool) (ro-media bool)) -> (res/Result BootCommitSvc str)
+    (let* ((ht (prof-tpm-p profile)) (hrw (and (prof-rw-bcb-p profile) (not ro-media)))
+           (hs (or ht hrw))
+           (eff-bn (cond (ht (bc/boothandoff-boot-nonce ho))
+                         ((fx= profile (BPK-PROF-T2-HOST)) kernel-boot-nonce)
+                         (t "")))
+           (ho-ok (bc/bpk-handoff-encode ho))
+           (is-sys (and (fx= (bc/boothandoff-mode ho) 1) (or (fx= (bc/boothandoff-choice ho) 0) (fx= (bc/boothandoff-choice ho) 1))))
+           (frz (or (not hrw) (not (fx= (bc/boothandoff-bcb-degraded ho) 0))
+                    (not (fx= (bc/boothandoff-bcb-write-frozen ho) 0))))
+           (has-trial (not frz))
+           (dm (if is-sys (bc/bpk-aosu1-decode (bc/boothandoff-aosu1-wire ho) has-trial)
+                 (res/Ok (bc/make-releasemanifest 1 0 1 1 1 1 1 1 4096 1 0 0 "" 1 "" 1 "" "" "" "" "" "" "" "" nil ""))))
+           (ptag (bc/boothandoff-bcb-pred-tag ho)) (pbytes (bc/boothandoff-bcb-pred ho))
+           (has-pred (and (or (fx= ptag 1) (fx= ptag 2)) (fx= (len pbytes) (ctl/BPK-AOSC-LEN))))
+           (dec-p (if has-pred (ctl/bpk-aosc-decode pbytes) (res/Ok (ctl/bpk-no-record))))
+           (eff-unk (or bcb-unknown (fx= ptag 0))))
+      (cond
+        ((not (prof-ok-p profile)) (res/Err (sys/os-err "ERR_ARG" "invalid profile id")))
+        ((and ro-media ht) (res/Err (sys/os-err "ERR_ARG" "v1 TPM profiles require writable device storage")))
+        ((res/err-p ho-ok) (res/Err (res/err-err ho-ok)))
+        ((and ro-media is-sys
+              (or (and (fx= (bc/boothandoff-bcb-degraded ho) 0) (fx= (bc/boothandoff-bcb-write-frozen ho) 0))
+                  (not (fx= (bc/boothandoff-running-state ho) (ctl/BPK-ST-GOOD)))))
+         (res/Err (sys/os-err "ERR_STATE" "ro-media requires restricted handoff and GOOD running state")))
+        ((and ht (not (fx= (len eff-bn) 16))) (res/Err (sys/os-err "ERR_ARG" "TPM profile requires 16-byte Stage 1 boot_nonce")))
+        ((and (fx= profile (BPK-PROF-T2-HOST)) (not (fx= (len eff-bn) 16)))
+         (res/Err (sys/os-err "ERR_ARG" "hosted/non-TPM T2 requires 16-byte kernel RngCap boot_nonce")))
+        ((res/err-p dm) (res/Err (res/err-err dm)))
+        ((and has-pred (res/err-p dec-p)) (res/Err (res/err-err dec-p)))
+        (t (let ((m (res/ok-val dm)))
+             (res/Ok (make-bootcommitsvc ho profile sw hs ht hrw ro-media eff-bn (bc/releasemanifest-svn m)
+                                         (bc/releasemanifest-recovery-floor m) (bc/releasemanifest-max-tries m)
+                                         nil (empty-token) nil frz eff-unk (bc/boothandoff-anchor-copy-a ho)
+                                         (bc/boothandoff-anchor-copy-b ho) nil nil (not ht) (not ht) nil nil ""
+                                         has-pred (res/ok-val dec-p) (fx= ptag 1)
+                                         (ctl/make-floorstate 0 nil) (ctl/make-floorstate 0 nil) nil "" nil)))))))
+
+  ;; Issue the boot's HealthToken under LifecycleLock and latch it on BootCommitSvc.
+  (def bpk-commit-issue-token ((svc BootCommitSvc) (sw StoreStatusWord) (mount-ok bool) (crit-ready i64) (crit-total i64)
+                               (exits-since i64) (now-ms i64) (ready-since i64) (settle-ms i64) (handoff-ms i64)
+                               (crit-digest str) (gen-digest str) (slot-verified bool) (wdt-ok bool)
+                               (phase2-done bool) (policy-ok bool)) -> CommitRes
+    (let ((r (bpk-health-issue (bootcommitsvc-ho svc) (bootcommitsvc-profile svc) (bootcommitsvc-boot-nonce svc) sw
+                               (bootcommitsvc-ro-media svc) mount-ok (not (bootcommitsvc-token-valid svc)) crit-ready
+                               crit-total exits-since now-ms ready-since settle-ms handoff-ms crit-digest gen-digest
+                               slot-verified wdt-ok phase2-done policy-ok)))
+      (if (res/err-p r) (make-commitres svc 1 0 (res/err-err r))
+        (make-commitres (svc-set svc sw t (res/ok-val r) t (bootcommitsvc-bcb-frozen svc)
+                                 (bootcommitsvc-copy-a svc) (bootcommitsvc-copy-b svc) (bootcommitsvc-c2-done svc)
+                                 (bootcommitsvc-c2-durable svc) (bootcommitsvc-c4-done svc) (bootcommitsvc-c4r-done svc)
+                                 (bootcommitsvc-r0-done svc) (bootcommitsvc-c5-done svc)
+                                 (bootcommitsvc-rel-confirmed svc) (bootcommitsvc-bcb-pred-valid svc)
+                                 (bootcommitsvc-bcb-pred svc) (bootcommitsvc-first-pub svc) (bootcommitsvc-fs-svn svc)
+                                 (bootcommitsvc-fs-rec svc) (bootcommitsvc-need-c3-reboot svc)
+                                 (bootcommitsvc-reset-reason svc)) 0 0 ""))))
+
+  ;; Invalidate the live HealthToken (on critical lifecycle event or store eligibility loss).
+  (def bpk-commit-invalidate-token ((svc BootCommitSvc) (sw StoreStatusWord)) -> BootCommitSvc
+    (svc-set svc sw (bootcommitsvc-token-valid svc) (bootcommitsvc-token svc) nil (bootcommitsvc-bcb-frozen svc)
+             (bootcommitsvc-copy-a svc) (bootcommitsvc-copy-b svc) (bootcommitsvc-c2-done svc)
+             (bootcommitsvc-c2-durable svc) (bootcommitsvc-c4-done svc) (bootcommitsvc-c4r-done svc)
+             (bootcommitsvc-r0-done svc) (bootcommitsvc-c5-done svc) (bootcommitsvc-rel-confirmed svc)
+             (bootcommitsvc-bcb-pred-valid svc) (bootcommitsvc-bcb-pred svc) (bootcommitsvc-first-pub svc)
+             (bootcommitsvc-fs-svn svc) (bootcommitsvc-fs-rec svc) (bootcommitsvc-need-c3-reboot svc)
+             (bootcommitsvc-reset-reason svc)))
+
+  ;; True iff rotation commit C3 is still pending (uncommitted epoch differs from effective epoch).
+  (def- rotation-uncommitted-p ((ho bc/BootHandoff)) -> bool
+    (not (fx= (bc/boothandoff-committed-epoch ho) (bc/boothandoff-effective-epoch ho))))
+
+  ;; True iff C2 must succeed before C4/C4r/R0/C5/C6 (always on PENDING; also on writable unrestricted GOOD boots!).
+  (def- c2-required-p ((svc BootCommitSvc)) -> bool
+    (or (fx= (bc/boothandoff-running-state (bootcommitsvc-ho svc)) (ctl/BPK-ST-PENDING))
+        (and (not (bootcommitsvc-bcb-frozen svc)) (bootcommitsvc-bcb-pred-valid svc))))
+
+  ;; Record classified claim outcome (0 OK, 1 CLEAN, 2 INDET) through ClaimPort without discarding errors!
+  (def- cp-rec ((cp ClaimPort) (cp-st any) (cl SubmissionClaim) (outcome i64)) -> (pair any (res/Result StoreStatusWord str))
+    ((claimport-record cp) cp-st cl outcome))
+
+  ;; Execute C2 Confirm (or GOOD tries refresh) over BootBackend with fresh running-slot SlotCheck & token-bound ClaimPort!
+  ;; Handles GOOD terminal bcb_seq==BA-MAX-ID refusal by latching bcb-frozen (preserving restricted GOOD exception without
+  ;; inventing C2 durability), latches bcb-unknown on SINGLE-FROZEN/EXEC-NONE, and fails closed if claim recording fails!
+  (def bpk-commit-c2 ((svc BootCommitSvc) (be ctl/BootBackend) (be-st any) (cp ClaimPort) (cp-st any)
+                      (sc SlotCheck)) -> (pair (pair any any) CommitRes)
+    (let* ((ho (bootcommitsvc-ho svc)) (ch (bc/boothandoff-choice ho)) (rs (bc/boothandoff-running-state ho))
+           (max-tr (bootcommitsvc-run-max-tries svc)) (au-dig (sha256 (bc/boothandoff-aosu1-wire ho)))
+           (sc-ok (and (slotcheck-full-ok sc) (fx= (slotcheck-slot-id sc) ch) (equal (slotcheck-aosu1 sc) au-dig)
+                       (fx= (slotcheck-write-gen sc) (slotcheck-exp-write-gen sc)))))
+      (cond
+        ((not (fx= (sm/sm-com-claim-admit (if (bootcommitsvc-claim-unresolved svc) 1 0)
+                                          (if (bootcommitsvc-need-c3-reboot svc) 1 0)
+                                          (if (bootcommitsvc-bcb-frozen svc) 1 0) 1) 1))
+         (cond
+           ((bootcommitsvc-claim-unresolved svc)
+            (cons (cons be-st cp-st) (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "C2 blocked: unresolved claim requires reboot"))))
+           ((bootcommitsvc-need-c3-reboot svc)
+            (cons (cons be-st cp-st) (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "C2 blocked: C3 reboot fence latched"))))
+           (t (cons (cons be-st cp-st) (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "C2 refused: BCB restricted or frozen"))))))
+        ((not (bootcommitsvc-bcb-pred-valid svc))
+         (cons (cons be-st cp-st) (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "C2 missing AOSC predecessor"))))
+        ((not (bootcommitsvc-token-live svc))
+         (cons (cons be-st cp-st) (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "C2 requires live health token"))))
+        ((not sc-ok)
+         (cons (cons be-st cp-st) (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "C2 requires fresh full-slot verification with stable running write-gen"))))
+        (t (let* ((tdig (bpk-token-digest (bootcommitsvc-token svc)))
+                  (cl-r ((claimport-claim cp) cp-st tdig (BPK-STEP-C2) 1 au-dig)) (cp1 (car cl-r)))
+             (if (res/err-p (cdr cl-r))
+                 (let* ((lv ((claimport-check-live cp) cp1))
+                        (svc0 (svc-set svc (car lv) t (bootcommitsvc-token svc) (and (bootcommitsvc-token-live svc) (cdr lv))
+                                       (bootcommitsvc-bcb-frozen svc) (bootcommitsvc-copy-a svc) (bootcommitsvc-copy-b svc)
+                                       (bootcommitsvc-c2-done svc) (bootcommitsvc-c2-durable svc) (bootcommitsvc-c4-done svc)
+                                       (bootcommitsvc-c4r-done svc) (bootcommitsvc-r0-done svc) (bootcommitsvc-c5-done svc)
+                                       (bootcommitsvc-rel-confirmed svc) t (bootcommitsvc-bcb-pred svc)
+                                       (bootcommitsvc-first-pub svc) (bootcommitsvc-fs-svn svc) (bootcommitsvc-fs-rec svc) nil "")))
+                   (cons (cons be-st cp1) (make-commitres svc0 1 0 (res/err-err (cdr cl-r)))))
+               (let* ((sw1 (car (res/ok-val (cdr cl-r)))) (cl (cdr (res/ok-val (cdr cl-r))))
+                      (pred (bootcommitsvc-bcb-pred svc)) (fp (bootcommitsvc-first-pub svc))
+                      (pub (ctl/bpk-pub-c2-confirm pred ch max-tr fp)))
+                 (if (or (fx= (ctl/pub-kind pub) (ctl/BPK-PUB-INVALID)) (fx= (ctl/pub-kind pub) (ctl/BPK-PUB-REFUSED)))
+                     (let* ((rc (cp-rec cp cp1 cl 1)) (cp2 (car rc)) (lv ((claimport-check-live cp) cp2))
+                            ;; GOOD slot at terminal bcb_seq==BA-MAX-ID becomes restricted (bcb-frozen=t) without C2 durability!
+                            (term-good (and (fx= rs (ctl/BPK-ST-GOOD)) (fx= (ctl/pub-kind pub) (ctl/BPK-PUB-REFUSED))
+                                            (fx>= (ctl/bootcontrol-bcb-seq pred) (ba/BA-MAX-ID)))))
+                       (if (res/err-p (cdr rc))
+                           (cons (cons be-st cp2)
+                                 (make-commitres (svc-latch-flags
+                                                   (svc-set svc sw1 t (bootcommitsvc-token svc) (and (bootcommitsvc-token-live svc) (cdr lv))
+                                                            (or (bootcommitsvc-bcb-frozen svc) term-good)
+                                                            (bootcommitsvc-copy-a svc) (bootcommitsvc-copy-b svc)
+                                                            (bootcommitsvc-c2-done svc) (bootcommitsvc-c2-durable svc)
+                                                            (bootcommitsvc-c4-done svc) (bootcommitsvc-c4r-done svc)
+                                                            (bootcommitsvc-r0-done svc) (bootcommitsvc-c5-done svc)
+                                                            (bootcommitsvc-rel-confirmed svc) t pred fp
+                                                            (bootcommitsvc-fs-svn svc) (bootcommitsvc-fs-rec svc) nil "")
+                                                   nil t) 2 0 (res/err-err (cdr rc))))
+                         (cons (cons be-st cp2)
+                               (make-commitres (svc-set svc (res/ok-val (cdr rc)) t (bootcommitsvc-token svc)
+                                                        (and (bootcommitsvc-token-live svc) (cdr lv))
+                                                        (or (bootcommitsvc-bcb-frozen svc) term-good)
+                                                        (bootcommitsvc-copy-a svc) (bootcommitsvc-copy-b svc)
+                                                        (bootcommitsvc-c2-done svc) (bootcommitsvc-c2-durable svc)
+                                                        (bootcommitsvc-c4-done svc) (bootcommitsvc-c4r-done svc)
+                                                        (bootcommitsvc-r0-done svc) (bootcommitsvc-c5-done svc)
+                                                        (bootcommitsvc-rel-confirmed svc) t pred fp
+                                                        (bootcommitsvc-fs-svn svc) (bootcommitsvc-fs-rec svc) nil "")
+                                               1 0 (sys/os-err "ERR_STATE" "C2 transition refused")))))
+                   (let* ((er (ctl/bpk-exec-publish be be-st pred pub fp nil))
+                          (st1 (ctl/execresult-state er)) (ec (ctl/execresult-outcome er))
+                          (dur (or (fx= ec (ctl/BPK-EXEC-DUAL)) (fx= ec (ctl/BPK-EXEC-SINGLE))
+                                   (fx= ec (ctl/BPK-EXEC-SINGLE-FROZEN)) (fx= ec (ctl/BPK-EXEC-NOOP))))
+                          (rc (cp-rec cp cp1 cl (if dur 0 2))) (cp2 (car rc)) (lv ((claimport-check-live cp) cp2))
+                          (rec-err (res/err-p (cdr rc)))
+                          (sw2 (if rec-err sw1 (res/ok-val (cdr rc))))
+                          (frz-now (or (ctl/execresult-frozen er) (fx= ec (ctl/BPK-EXEC-SINGLE-FROZEN))
+                                       (fx= ec (ctl/BPK-EXEC-NONE))))
+                          (unk-now (or (fx= ec (ctl/BPK-EXEC-SINGLE-FROZEN)) (fx= ec (ctl/BPK-EXEC-NONE))))
+                          (do-c3 (and dur (not (fx= ec (ctl/BPK-EXEC-NOOP)))
+                                      (fx= rs (ctl/BPK-ST-PENDING)) (fx= (bc/boothandoff-c3-state ho) 2)))
+                          (c3-rb (fx= (sm/sm-com-c3-next-latch (if (bootcommitsvc-need-c3-reboot svc) 1 0) (if do-c3 1 0)) 1))
+                          (fp1 (if (or (fx= ec (ctl/BPK-EXEC-DUAL)) (fx= ec (ctl/BPK-EXEC-SINGLE))
+                                       (fx= ec (ctl/BPK-EXEC-SINGLE-FROZEN))) nil fp))
+                          (svc1 (svc-latch-flags
+                                  (svc-set svc sw2 t (bootcommitsvc-token svc) (and (bootcommitsvc-token-live svc) (cdr lv))
+                                           (or (bootcommitsvc-bcb-frozen svc) frz-now)
+                                           (bootcommitsvc-copy-a svc) (bootcommitsvc-copy-b svc) (and dur (not rec-err)) dur
+                                           (bootcommitsvc-c4-done svc) (bootcommitsvc-c4r-done svc)
+                                           (bootcommitsvc-r0-done svc) (bootcommitsvc-c5-done svc)
+                                           (bootcommitsvc-rel-confirmed svc) dur (if dur (ctl/execresult-record er) pred)
+                                           fp1 (bootcommitsvc-fs-svn svc) (bootcommitsvc-fs-rec svc)
+                                           c3-rb (if c3-rb "c3-rotation-commit" ""))
+                                  unk-now rec-err)))
+                     (cond
+                       (rec-err (cons (cons st1 cp2) (make-commitres svc1 2 ec (res/err-err (cdr rc)))))
+                       ((not dur) (cons (cons st1 cp2) (make-commitres svc1 2 ec (ctl/execresult-err er))))
+                       (c3-rb (cons (cons st1 cp2) (make-commitres svc1 3 ec "")))
+                       (t (cons (cons st1 cp2) (make-commitres svc1 0 ec "")))))))))))))
+
+  ;; Execute single-step FloorPort advance loop with authoritative ClaimPort compare-and-claim + FloorPort.floor-claim.
+  (def- run-claimed-floor ((svc BootCommitSvc) (port ctl/FloorPort) (port-st any) (cp ClaimPort) (cp-st any)
+                           (fstate ctl/FloorState) (step-tag i64) (ub i64) (target i64) (target-id str)) -> FloorLoopRes
+    (let* ((lv0 ((claimport-check-live cp) cp-st)) (sw0 (car lv0))
+           (pub (ctl/floorport-usable-bound port)) (eff-ub (if (fx< pub ub) pub ub)))
+      (cond
+        ((or (not (cdr lv0)) (not (token-and-store-live-p svc sw0)))
+         (make-floorloopres port-st cp-st sw0 (cdr lv0) 1 (ctl/BPK-PORT-CLEAN) fstate nil nil
+                            (sys/os-err "ERR_STATE" "live health token or store status invalidated before floor step")))
+        ((ctl/floorstate-frozen fstate)
+         (make-floorloopres port-st cp-st sw0 (cdr lv0) 2 (ctl/BPK-PORT-INDET) fstate nil nil (sys/os-err "ERR_STATE" "floor counter frozen until reboot")))
+        ((not (ctl/floorport-writable port))
+         (make-floorloopres port-st cp-st sw0 (cdr lv0) 1 (ctl/BPK-PORT-CLEAN) fstate nil nil (sys/os-err "ERR_NOSYS" "floor port is read-only")))
+        ((or (fx< eff-ub 1) (fx> target eff-ub))
+         (make-floorloopres port-st cp-st sw0 (cdr lv0) 1 (ctl/BPK-PORT-CLEAN) fstate nil nil (sys/os-err "ERR_LIMIT" "floor target exceeds usable bound")))
+        (t (let ((rd ((ctl/floorport-floor-read port) port-st)))
+             (cond
+               ((fx= (ctl/portres-status rd) (ctl/BPK-PORT-INDET))
+                (make-floorloopres (ctl/portres-state rd) cp-st sw0 (cdr lv0) 2 (ctl/BPK-PORT-INDET)
+                                   (ctl/make-floorstate (ctl/floorstate-steps-used fstate) t) nil nil (ctl/portres-err rd)))
+               ((not (fx= (ctl/portres-status rd) (ctl/BPK-PORT-OK)))
+                (make-floorloopres (ctl/portres-state rd) cp-st sw0 (cdr lv0) 1 (ctl/portres-status rd) fstate nil nil (ctl/portres-err rd)))
+               ((or (fx< (ctl/portres-val rd) 0) (fx> (ctl/portres-val rd) eff-ub))
+                (make-floorloopres (ctl/portres-state rd) cp-st sw0 (cdr lv0) 1 (ctl/BPK-PORT-CLEAN) fstate nil nil
+                                   (sys/os-err "ERR_CORRUPT" "corrupt floor readback")))
+               ((fx> (ctl/portres-val rd) target)
+                (make-floorloopres (ctl/portres-state rd) cp-st sw0 (cdr lv0) 1 (ctl/BPK-PORT-CLEAN) fstate nil nil
+                                   (sys/os-err "ERR_ROLLBACK" "hardware floor already exceeds target release SVN")))
+               (t (floor-step-loop svc port (ctl/portres-state rd) cp cp-st fstate step-tag eff-ub target target-id
+                                   (ctl/portres-val rd)))))))))
+
+  ;; Per-increment loop: atomic ClaimPort.claim BEFORE FloorPort.floor-claim(pst, target) -> step -> readback -> record!
+  (def- floor-step-loop ((svc BootCommitSvc) (port ctl/FloorPort) (pst any) (cp ClaimPort) (cp-st any) (fs ctl/FloorState)
+                         (step-tag i64) (ub i64) (target i64) (target-id str) (cur i64)) -> FloorLoopRes
+    (let ((used (ctl/floorstate-steps-used fs)) (lim (ctl/floorport-n-step port)))
+      (cond
+        ((fx= cur target)
+         (let ((lv ((claimport-check-live cp) cp-st)))
+           (make-floorloopres pst cp-st (car lv) (cdr lv) 0 (ctl/BPK-PORT-OK) fs t nil "")))
+        ((fx>= used lim)
+         (let ((lv ((claimport-check-live cp) cp-st)))
+           (make-floorloopres pst cp-st (car lv) (cdr lv) 3 (ctl/BPK-PORT-PARTIAL) fs nil nil (sys/os-err "ERR_BUSY" "floor N_STEP pacing budget reached"))))
+        ((not (fx= (ba/os-ba-floor-next cur 1 1 target ub) target))
+         (let ((lv ((claimport-check-live cp) cp-st)))
+           (make-floorloopres pst cp-st (car lv) (cdr lv) 1 (ctl/BPK-PORT-CLEAN) fs nil nil (sys/os-err "ERR_LIMIT" "root 9 os-ba-floor-next refused step"))))
+        (t (let* ((tdig (bpk-token-digest (bootcommitsvc-token svc)))
+                  (cl-r ((claimport-claim cp) cp-st tdig step-tag (fx+ cur 1) target-id)) (cp1 (car cl-r)))
+             (if (res/err-p (cdr cl-r))
+                 (let ((lv ((claimport-check-live cp) cp1)))
+                   (make-floorloopres pst cp1 (car lv) (cdr lv) 1 (ctl/BPK-PORT-CLEAN) fs nil nil (res/err-err (cdr cl-r))))
+               (let* ((sw1 (car (res/ok-val (cdr cl-r)))) (cl (cdr (res/ok-val (cdr cl-r))))
+                      (fc ((ctl/floorport-floor-claim port) pst target)) (pst0 (ctl/portres-state fc)))
+                 (cond
+                   ((fx= (ctl/portres-status fc) (ctl/BPK-PORT-INDET))
+                    (let* ((rc (cp-rec cp cp1 cl 2)) (lv ((claimport-check-live cp) (car rc))))
+                      (make-floorloopres pst0 (car rc) (if (res/ok-p (cdr rc)) (res/ok-val (cdr rc)) sw1) (cdr lv) 2
+                                         (ctl/BPK-PORT-INDET) (ctl/make-floorstate used t) nil (res/err-p (cdr rc))
+                                         (if (res/err-p (cdr rc)) (res/err-err (cdr rc)) (ctl/portres-err fc)))))
+                   ((not (fx= (ctl/portres-status fc) (ctl/BPK-PORT-OK)))
+                    (let* ((rc (cp-rec cp cp1 cl 1)) (lv ((claimport-check-live cp) (car rc))))
+                      (if (res/err-p (cdr rc))
+                          (make-floorloopres pst0 (car rc) sw1 (cdr lv) 2 (ctl/BPK-PORT-INDET) fs nil t (res/err-err (cdr rc)))
+                        (make-floorloopres pst0 (car rc) (res/ok-val (cdr rc)) (cdr lv) 1 (ctl/portres-status fc) fs nil nil (ctl/portres-err fc)))))
+                   (t (let* ((st-r ((ctl/floorport-floor-step port) pst0))
+                             (pst1 (ctl/portres-state st-r)) (u1 (fx+ used 1)))
+                        (cond
+                          ((fx= (ctl/portres-status st-r) (ctl/BPK-PORT-INDET))
+                           (let* ((rc (cp-rec cp cp1 cl 2)) (lv ((claimport-check-live cp) (car rc))))
+                             (make-floorloopres pst1 (car rc) (if (res/ok-p (cdr rc)) (res/ok-val (cdr rc)) sw1) (cdr lv) 2
+                                                (ctl/BPK-PORT-INDET) (ctl/make-floorstate u1 t) nil (res/err-p (cdr rc))
+                                                (if (res/err-p (cdr rc)) (res/err-err (cdr rc)) (ctl/portres-err st-r)))))
+                          ((not (fx= (ctl/portres-status st-r) (ctl/BPK-PORT-OK)))
+                           (let* ((chg (if (fx= (ctl/portres-val st-r) 0) 0 1))
+                                  (rc (cp-rec cp cp1 cl 1)) (lv ((claimport-check-live cp) (car rc))))
+                             (if (res/err-p (cdr rc))
+                                 (make-floorloopres pst1 (car rc) sw1 (cdr lv) 2 (ctl/BPK-PORT-INDET) (ctl/make-floorstate (fx+ used chg) nil) nil t (res/err-err (cdr rc)))
+                               (make-floorloopres pst1 (car rc) (res/ok-val (cdr rc)) (cdr lv) 1 (ctl/portres-status st-r)
+                                                  (ctl/make-floorstate (fx+ used chg) nil) nil nil (ctl/portres-err st-r)))))
+                          ;; Record classified outcome ONLY AFTER post-step floor-read completes (Section 9.6)!
+                          (t (let* ((rb ((ctl/floorport-floor-read port) pst1))
+                                    (rb-ok (fx= (ctl/portres-status rb) (ctl/BPK-PORT-OK)))
+                                    (out-cls (cond ((and rb-ok (fx= (ctl/portres-val rb) (fx+ cur 1))) 0)
+                                                   ((and rb-ok (fx= (ctl/portres-val rb) cur)) 1)
+                                                   (t 2)))
+                                    (rc (cp-rec cp cp1 cl out-cls)) (cp2 (car rc)) (lv ((claimport-check-live cp) cp2)))
+                               (cond
+                                 ((res/err-p (cdr rc))
+                                  (make-floorloopres (ctl/portres-state rb) cp2 sw1 (cdr lv) 2 (ctl/BPK-PORT-INDET)
+                                                     (ctl/make-floorstate u1 t) nil t (res/err-err (cdr rc))))
+                                 ((fx= out-cls 0)
+                                  (floor-step-loop svc port (ctl/portres-state rb) cp cp2
+                                                   (ctl/make-floorstate u1 nil) step-tag ub target target-id (fx+ cur 1)))
+                                 ((fx= out-cls 1)
+                                  (make-floorloopres (ctl/portres-state rb) cp2 (res/ok-val (cdr rc)) (cdr lv) 1 (ctl/BPK-PORT-CLEAN)
+                                                     (ctl/make-floorstate u1 nil) nil nil
+                                                     (sys/os-err "ERR_STATE" "floor step did not advance counter")))
+                                 (t (make-floorloopres (ctl/portres-state rb) cp2 (res/ok-val (cdr rc)) (cdr lv) 2 (ctl/BPK-PORT-INDET)
+                                                       (ctl/make-floorstate u1 t) nil nil
+                                                       (if rb-ok (sys/os-err "ERR_CORRUPT" "unexpected floor readback value")
+                                                         (ctl/portres-err rb))))))))))))))))))
+
+  ;; Execute C4 System Floor advance targeting authenticated running release SVN (requires C2 when C2 applies).
+  (def bpk-commit-c4 ((svc BootCommitSvc) (port ctl/FloorPort) (port-st any) (cp ClaimPort) (cp-st any))
+    -> (pair (pair any any) CommitRes)
+    (let ((ho (bootcommitsvc-ho svc)) (target (bootcommitsvc-run-svn svc)))
+      (cond
+        ((not (bootcommitsvc-has-tpm svc)) (cons (cons port-st cp-st) (make-commitres svc 0 -1 "")))
+        ((not (fx= (sm/sm-com-claim-admit (if (bootcommitsvc-claim-unresolved svc) 1 0)
+                                          (if (bootcommitsvc-need-c3-reboot svc) 1 0)
+                                          (if (bootcommitsvc-bcb-frozen svc) 1 0) 0) 1))
+         (if (bootcommitsvc-claim-unresolved svc)
+             (cons (cons port-st cp-st) (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "C4 blocked: unresolved claim")))
+           (cons (cons port-st cp-st) (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "C4 blocked: C3 reboot required first")))))
+        ((rotation-uncommitted-p ho) (cons (cons port-st cp-st) (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "C4 blocked until C3 rotation commits"))))
+        ((not (bootcommitsvc-token-live svc)) (cons (cons port-st cp-st) (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "C4 requires live health token"))))
+        ((and (c2-required-p svc) (not (bootcommitsvc-c2-durable svc)))
+         (cons (cons port-st cp-st) (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "C4 requires durable C2 first"))))
+        (t (let* ((r (run-claimed-floor svc port port-st cp cp-st (bootcommitsvc-fs-svn svc)
+                                        (BPK-STEP-C4) (bc/boothandoff-svn-bound ho) target
+                                        (sha256 (bc/boothandoff-aosu1-wire ho))))
+                  (tl1 (and (bootcommitsvc-token-live svc) (floorloopres-live-now r)))
+                  (svc1 (svc-latch-flags
+                          (svc-set svc (floorloopres-sw r) t (bootcommitsvc-token svc) tl1
+                                   (bootcommitsvc-bcb-frozen svc) (bootcommitsvc-copy-a svc) (bootcommitsvc-copy-b svc)
+                                   (bootcommitsvc-c2-done svc) (bootcommitsvc-c2-durable svc)
+                                   (or (bootcommitsvc-c4-done svc) (floorloopres-committed r)) (bootcommitsvc-c4r-done svc)
+                                   (bootcommitsvc-r0-done svc) (bootcommitsvc-c5-done svc)
+                                   (bootcommitsvc-rel-confirmed svc) (bootcommitsvc-bcb-pred-valid svc)
+                                   (bootcommitsvc-bcb-pred svc) (bootcommitsvc-first-pub svc) (floorloopres-fs r)
+                                   (bootcommitsvc-fs-rec svc) nil "")
+                          nil (floorloopres-rec-err r))))
+             (cons (cons (floorloopres-pst r) (floorloopres-cp-st r))
+                   (make-commitres svc1 (floorloopres-status r) (floorloopres-code r) (floorloopres-err r))))))))
+
+  ;; Execute C4r Recovery Floor advance targeting authenticated AOSU1.recovery_floor (requires C2 + C4) with
+  ;; typed boot/digest/floor-bound RecWitness cross-checked against BootHandoff rec-a/rec-b!
+  (def bpk-commit-c4r ((svc BootCommitSvc) (port ctl/FloorPort) (port-st any) (cp ClaimPort) (cp-st any)
+                       (rw RecWitness)) -> (pair (pair any any) CommitRes)
+    (let* ((ho (bootcommitsvc-ho svc)) (target (bootcommitsvc-run-rec-floor svc))
+           (sid (recwitness-slot-id rw))
+           (rv (cond ((fx= sid 2) (bc/boothandoff-rec-a ho)) ((fx= sid 3) (bc/boothandoff-rec-b ho)) (t (bc/bpk-empty-rv 0))))
+           (wit-ok (and (recwitness-full-ok rw) (or (fx= sid 2) (fx= sid 3))
+                        (equal (recwitness-boot-nonce rw) (bootcommitsvc-boot-nonce svc))
+                        (fx= (recwitness-boot-index rw) (bc/boothandoff-boot-index ho))
+                        (fx= (recwitness-trust-epoch rw) (bc/boothandoff-committed-epoch ho))
+                        (fx>= (recwitness-floor-checked rw) target)
+                        (fx= (bc/recoveryverdict-tag rv) 0) (fx= (bc/recoveryverdict-slot-id rv) sid)
+                        (fx= (bc/recoveryverdict-write-gen rv) (recwitness-write-gen rw))
+                        (equal (bc/recoveryverdict-aosu1 rv) (recwitness-aosu1 rw))
+                        (fx= (bc/recoveryverdict-trust-epoch rv) (bc/boothandoff-committed-epoch ho))
+                        (fx>= (bc/recoveryverdict-svn rv) target) (fx= (recwitness-svn rw) (bc/recoveryverdict-svn rv)))))
+      (cond
+        ((not (bootcommitsvc-has-tpm svc)) (cons (cons port-st cp-st) (make-commitres svc 0 -1 "")))
+        ((not (fx= (sm/sm-com-claim-admit (if (bootcommitsvc-claim-unresolved svc) 1 0)
+                                          (if (bootcommitsvc-need-c3-reboot svc) 1 0)
+                                          (if (bootcommitsvc-bcb-frozen svc) 1 0) 0) 1))
+         (if (bootcommitsvc-claim-unresolved svc)
+             (cons (cons port-st cp-st) (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "C4r blocked: unresolved claim")))
+           (cons (cons port-st cp-st) (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "C4r blocked: C3 reboot required first")))))
+        ((rotation-uncommitted-p ho) (cons (cons port-st cp-st) (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "C4r blocked until C3 rotation commits"))))
+        ((not (bootcommitsvc-token-live svc)) (cons (cons port-st cp-st) (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "C4r requires live health token"))))
+        ((and (c2-required-p svc) (not (bootcommitsvc-c2-durable svc)))
+         (cons (cons port-st cp-st) (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "C4r requires durable C2 first"))))
+        ((not (bootcommitsvc-c4-done svc))
+         (cons (cons port-st cp-st) (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "C4r requires C4 system floor step first"))))
+        ((fx<= target (bc/boothandoff-recovery-floor ho))
+         (let* ((lv ((claimport-check-live cp) cp-st))
+                (live-ok (and (cdr lv) (token-and-store-live-p svc (car lv))))
+                (svc1 (svc-set svc (car lv) t (bootcommitsvc-token svc) (and (bootcommitsvc-token-live svc) (cdr lv))
+                               (bootcommitsvc-bcb-frozen svc) (bootcommitsvc-copy-a svc) (bootcommitsvc-copy-b svc)
+                               (bootcommitsvc-c2-done svc) (bootcommitsvc-c2-durable svc) (bootcommitsvc-c4-done svc)
+                               (or (bootcommitsvc-c4r-done svc) live-ok)
+                               (bootcommitsvc-r0-done svc) (bootcommitsvc-c5-done svc) (bootcommitsvc-rel-confirmed svc)
+                               (bootcommitsvc-bcb-pred-valid svc) (bootcommitsvc-bcb-pred svc)
+                               (bootcommitsvc-first-pub svc) (bootcommitsvc-fs-svn svc) (bootcommitsvc-fs-rec svc) nil "")))
+           (if live-ok
+               (cons (cons port-st cp-st) (make-commitres svc1 0 0 ""))
+             (cons (cons port-st cp-st)
+                   (make-commitres svc1 1 0 (sys/os-err "ERR_STATE" "live health token or store invalidated before C4r"))))))
+        ((not wit-ok)
+         (cons (cons port-st cp-st) (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "C4r requires boot/digest/floor-bound verified RecWitness"))))
+        (t (let* ((r (run-claimed-floor svc port port-st cp cp-st (bootcommitsvc-fs-rec svc)
+                                        (BPK-STEP-C4R) (bc/boothandoff-recovery-bound ho) target
+                                        (bc/recoveryverdict-aosu1 rv)))
+                  (tl1 (and (bootcommitsvc-token-live svc) (floorloopres-live-now r)))
+                  (svc1 (svc-latch-flags
+                          (svc-set svc (floorloopres-sw r) t (bootcommitsvc-token svc) tl1
+                                   (bootcommitsvc-bcb-frozen svc) (bootcommitsvc-copy-a svc) (bootcommitsvc-copy-b svc)
+                                   (bootcommitsvc-c2-done svc) (bootcommitsvc-c2-durable svc) (bootcommitsvc-c4-done svc)
+                                   (or (bootcommitsvc-c4r-done svc) (floorloopres-committed r)) (bootcommitsvc-r0-done svc)
+                                   (bootcommitsvc-c5-done svc) (bootcommitsvc-rel-confirmed svc)
+                                   (bootcommitsvc-bcb-pred-valid svc) (bootcommitsvc-bcb-pred svc)
+                                   (bootcommitsvc-first-pub svc) (bootcommitsvc-fs-svn svc) (floorloopres-fs r) nil "")
+                          nil (floorloopres-rec-err r))))
+             (cons (cons (floorloopres-pst r) (floorloopres-cp-st r))
+                   (make-commitres svc1 (floorloopres-status r) (floorloopres-code r) (floorloopres-err r))))))))
+
+  ;; Helper: authorize and execute ONE R0 anchor-copy write via token-bound ClaimPort.claim -> write -> ClaimPort.record!
+  ;; Returns ((st' . cp-st') . (sw' . (live-now . (status . (wrote-ok . (rec-err . err)))))) so verified copy writes
+  ;; stay promoted to MATCH even when claim recording fails (with sticky claim-unresolved latched!).
+  (def- r0-write-one ((tdig str) (write-copy (fn (any i64 str) (pair any bool))) (st any) (cp ClaimPort) (cp-st any)
+                      (slot i64) (anc-w str) (pin str))
+    -> (pair (pair any any) (pair StoreStatusWord (pair bool (pair i64 (pair bool (pair bool str))))))
+    (let* ((cl-r ((claimport-claim cp) cp-st tdig (BPK-STEP-R0) slot pin)) (cp1 (car cl-r)))
+      (if (res/err-p (cdr cl-r))
+          (let ((lv ((claimport-check-live cp) cp1)))
+            (cons (cons st cp1) (cons (car lv) (cons (cdr lv) (cons 1 (cons nil (cons nil (res/err-err (cdr cl-r)))))))))
+        (let* ((sw1 (car (res/ok-val (cdr cl-r)))) (cl (cdr (res/ok-val (cdr cl-r))))
+               (wr (write-copy st slot anc-w)) (wok (cdr wr))
+               (rc (cp-rec cp cp1 cl (if wok 0 2))) (cp2 (car rc)) (lv ((claimport-check-live cp) cp2)))
+          (cond
+            ((res/err-p (cdr rc))
+             (cons (cons (car wr) cp2) (cons sw1 (cons (cdr lv) (cons 2 (cons wok (cons t (res/err-err (cdr rc)))))))))
+            (wok (cons (cons (car wr) cp2) (cons (res/ok-val (cdr rc)) (cons (cdr lv) (cons 0 (cons t (cons nil "")))))))
+            (t (cons (cons (car wr) cp2) (cons (res/ok-val (cdr rc)) (cons (cdr lv) (cons 2 (cons nil (cons nil (sys/os-err "ERR_IO" "R0 anchor-copy write/readback failed")))))))))))))
+
+  ;; Execute R0 Anchor-Copy Repair following the full Section 7.4 decision table (permitted on restricted/frozen boots
+  ;; with complete steering snapshot; deferred on UNKNOWN scan; atomic ClaimPort per copy write A then B!).
+  (def bpk-commit-r0 ((svc BootCommitSvc) (write-copy (fn (any i64 str) (pair any bool))) (st any)
+                      (cp ClaimPort) (cp-st any)) -> (pair (pair any any) CommitRes)
+    (let* ((ho (bootcommitsvc-ho svc)) (ep (bc/boothandoff-committed-epoch ho))
+           (ca (bootcommitsvc-copy-a svc)) (cb (bootcommitsvc-copy-b svc))
+           (anc-w (bc/boothandoff-anchors-committed ho)) (pin (bc/boothandoff-anchor-pin ho)))
+      (cond
+        ((not (fx= (sm/sm-com-claim-admit (if (bootcommitsvc-claim-unresolved svc) 1 0)
+                                          (if (bootcommitsvc-need-c3-reboot svc) 1 0)
+                                          (if (bootcommitsvc-bcb-frozen svc) 1 0) 0) 1))
+         (if (bootcommitsvc-claim-unresolved svc)
+             (cons (cons st cp-st) (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "R0 blocked: unresolved claim")))
+           (cons (cons st cp-st) (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "R0 blocked: C3 reboot required first")))))
+        ((rotation-uncommitted-p ho) (cons (cons st cp-st) (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "R0 blocked until C3 rotation commits"))))
+        ((not (bootcommitsvc-token-live svc)) (cons (cons st cp-st) (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "R0 requires live health token"))))
+        ((and (c2-required-p svc) (not (bootcommitsvc-c2-durable svc)))
+         (cons (cons st cp-st) (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "R0 requires durable C2 first"))))
+        ((and (bootcommitsvc-has-tpm svc) (or (not (bootcommitsvc-c4-done svc)) (not (bootcommitsvc-c4r-done svc))))
+         (cons (cons st cp-st) (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "R0 requires C4 and C4r floor steps first"))))
+        ((not (bootcommitsvc-has-tpm svc))
+         (let* ((lv ((claimport-check-live cp) cp-st))
+                (live-ok (and (cdr lv) (token-and-store-live-p svc (car lv))))
+                (svc1 (svc-set svc (car lv) t (bootcommitsvc-token svc) (and (bootcommitsvc-token-live svc) (cdr lv))
+                               (bootcommitsvc-bcb-frozen svc) ca cb (bootcommitsvc-c2-done svc)
+                               (bootcommitsvc-c2-durable svc) (bootcommitsvc-c4-done svc)
+                               (bootcommitsvc-c4r-done svc) (or (bootcommitsvc-r0-done svc) live-ok)
+                               (bootcommitsvc-c5-done svc) (bootcommitsvc-rel-confirmed svc)
+                               (bootcommitsvc-bcb-pred-valid svc) (bootcommitsvc-bcb-pred svc)
+                               (bootcommitsvc-first-pub svc) (bootcommitsvc-fs-svn svc) (bootcommitsvc-fs-rec svc) nil "")))
+           (if live-ok
+               (cons (cons st cp-st) (make-commitres svc1 0 -1 ""))
+             (cons (cons st cp-st)
+                   (make-commitres svc1 1 0 (sys/os-err "ERR_STATE" "live health token or store invalidated before R0"))))))
+        ((bootcommitsvc-bcb-unknown svc)
+         (cons (cons st cp-st) (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "R0 deferred: incomplete steering snapshot (UNKNOWN block)"))))
+        ((or (fx< ep 2) (and (fx= ca (ctl/BPK-ANC-MATCH)) (fx= cb (ctl/BPK-ANC-MATCH)))
+             (and (fx= ca (ctl/BPK-ANC-MATCH)) (fx= cb (ctl/BPK-ANC-RESERVED)))
+             (and (fx= ca (ctl/BPK-ANC-RESERVED)) (fx= cb (ctl/BPK-ANC-MATCH))))
+         (let* ((lv ((claimport-check-live cp) cp-st))
+                (live-ok (and (cdr lv) (token-and-store-live-p svc (car lv))))
+                (svc1 (svc-set svc (car lv) t (bootcommitsvc-token svc) (and (bootcommitsvc-token-live svc) (cdr lv))
+                               (bootcommitsvc-bcb-frozen svc) ca cb (bootcommitsvc-c2-done svc)
+                               (bootcommitsvc-c2-durable svc) (bootcommitsvc-c4-done svc)
+                               (bootcommitsvc-c4r-done svc) (or (bootcommitsvc-r0-done svc) live-ok)
+                               (bootcommitsvc-c5-done svc) (bootcommitsvc-rel-confirmed svc)
+                               (bootcommitsvc-bcb-pred-valid svc) (bootcommitsvc-bcb-pred svc)
+                               (bootcommitsvc-first-pub svc) (bootcommitsvc-fs-svn svc) (bootcommitsvc-fs-rec svc) nil "")))
+           (if live-ok
+               (cons (cons st cp-st) (make-commitres svc1 0 0 ""))
+             (cons (cons st cp-st)
+                   (make-commitres svc1 1 0 (sys/os-err "ERR_STATE" "live health token or store invalidated before R0"))))))
+        ((and (not (fx= ca (ctl/BPK-ANC-FREE))) (not (fx= cb (ctl/BPK-ANC-FREE))))
+         (cons (cons st cp-st) (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "R0 has no free anchor copy (both reserved)"))))
+        ((not (equal (sha256 anc-w) pin))
+         (cons (cons st cp-st) (make-commitres svc 1 0 (sys/os-err "ERR_CORRUPT" "committed anchor bytes mismatch anchor pin"))))
+        (t (r0-repair-loop svc write-copy st cp cp-st anc-w pin ca cb)))))
+
+  ;; Repair loop: authorizes copy A and copy B with separate atomic ClaimPort claims; preserves verified MATCH on record err!
+  (def- r0-repair-loop ((svc BootCommitSvc) (write-copy (fn (any i64 str) (pair any bool))) (st any)
+                        (cp ClaimPort) (cp-st any) (anc-w str) (pin str) (ca i64) (cb i64))
+    -> (pair (pair any any) CommitRes)
+    (let* ((lv0 ((claimport-check-live cp) cp-st)) (tdig (bpk-token-digest (bootcommitsvc-token svc)))
+           (wa-safe (fx= (sm/sm-ctl-anchor-copy-safe ca) 1))
+           (wb-safe (fx= (sm/sm-ctl-anchor-copy-safe cb) 1))
+           (r0 (if wa-safe
+                   (r0-write-one tdig write-copy st cp cp-st 0 anc-w pin)
+                 (cons (cons st cp-st) (cons (car lv0) (cons (cdr lv0) (cons 0 (cons nil (cons nil ""))))))))
+           (st1 (car (car r0))) (cp1 (cdr (car r0))) (sw1 (car (cdr r0)))
+           (live1 (car (cdr (cdr r0)))) (s0 (car (cdr (cdr (cdr r0)))))
+           (w0 (car (cdr (cdr (cdr (cdr r0)))))) (re0 (car (cdr (cdr (cdr (cdr (cdr r0)))))))
+           (e0 (cdr (cdr (cdr (cdr (cdr (cdr r0)))))))
+           (ca1 (if (and wa-safe w0) (ctl/BPK-ANC-MATCH) ca)))
+      (if (not (fx= s0 0))
+          (cons (cons st1 cp1)
+                (make-commitres (svc-latch-flags
+                                  (svc-set svc sw1 t (bootcommitsvc-token svc) (and (bootcommitsvc-token-live svc) live1)
+                                           (bootcommitsvc-bcb-frozen svc) ca1 cb (bootcommitsvc-c2-done svc)
+                                           (bootcommitsvc-c2-durable svc) (bootcommitsvc-c4-done svc)
+                                           (bootcommitsvc-c4r-done svc) nil (bootcommitsvc-c5-done svc)
+                                           (bootcommitsvc-rel-confirmed svc) (bootcommitsvc-bcb-pred-valid svc)
+                                           (bootcommitsvc-bcb-pred svc) (bootcommitsvc-first-pub svc)
+                                           (bootcommitsvc-fs-svn svc) (bootcommitsvc-fs-rec svc) nil "")
+                                  nil re0) s0 0 e0))
+        (let* ((r1 (if wb-safe
+                       (r0-write-one tdig write-copy st1 cp cp1 1 anc-w pin)
+                     (cons (cons st1 cp1) (cons sw1 (cons live1 (cons 0 (cons nil (cons nil ""))))))))
+               (st2 (car (car r1))) (cp2 (cdr (car r1))) (sw2 (car (cdr r1)))
+               (live2 (car (cdr (cdr r1)))) (s1 (car (cdr (cdr (cdr r1)))))
+               (w1 (car (cdr (cdr (cdr (cdr r1)))))) (re1 (car (cdr (cdr (cdr (cdr (cdr r1)))))))
+               (e1 (cdr (cdr (cdr (cdr (cdr (cdr r1)))))))
+               (cb1 (if (and wb-safe w1) (ctl/BPK-ANC-MATCH) cb))
+               (svc1 (svc-latch-flags
+                       (svc-set svc sw2 t (bootcommitsvc-token svc) (and (bootcommitsvc-token-live svc) live1 live2)
+                                (bootcommitsvc-bcb-frozen svc) ca1 cb1 (bootcommitsvc-c2-done svc)
+                                (bootcommitsvc-c2-durable svc) (bootcommitsvc-c4-done svc) (bootcommitsvc-c4r-done svc)
+                                (fx= s1 0) (bootcommitsvc-c5-done svc) (bootcommitsvc-rel-confirmed svc)
+                                (bootcommitsvc-bcb-pred-valid svc) (bootcommitsvc-bcb-pred svc)
+                                (bootcommitsvc-first-pub svc) (bootcommitsvc-fs-svn svc) (bootcommitsvc-fs-rec svc) nil "")
+                       nil re1)))
+          (cons (cons st2 cp2) (make-commitres svc1 s1 0 e1))))))
+
+  ;; Execute C5 Peer Slot Retirement (Sections 7.4 & 9.6): atomic ClaimPort compare-and-claim, full phase order,
+  ;; profile-appropriate expected-floor (post-C4 run-svn on TPM, unchanged handoff svn-floor on non-TPM; refuses
+  ;; retiring an unchanged Stage-1-admitted fallback peer on non-TPM!), and pre-dispatch REFUSED/INVALID handling!
+  (def bpk-commit-c5 ((svc BootCommitSvc) (be ctl/BootBackend) (be-st any) (cp ClaimPort) (cp-st any)
+                      (pv PeerVerdict)) -> (pair (pair any any) CommitRes)
+    (let* ((ho (bootcommitsvc-ho svc)) (ch (bc/boothandoff-choice ho)) (peer-slot (if (fx= ch 0) 1 0))
+           (prv (bc/boothandoff-peer ho)) (ep (bc/boothandoff-committed-epoch ho))
+           (ca (bootcommitsvc-copy-a svc)) (cb (bootcommitsvc-copy-b svc))
+           (has-tpm (bootcommitsvc-has-tpm svc))
+           (exp-floor (if has-tpm (bootcommitsvc-run-svn svc) (bc/boothandoff-svn-floor ho)))
+           (needs-r0 (and has-tpm (fx>= ep 2)
+                          (or (fx= ca (ctl/BPK-ANC-FREE)) (fx= cb (ctl/BPK-ANC-FREE))
+                              (and (not (fx= ca (ctl/BPK-ANC-MATCH))) (not (fx= cb (ctl/BPK-ANC-MATCH))))))))
+      (cond
+        ((not (fx= (sm/sm-com-claim-admit (if (bootcommitsvc-claim-unresolved svc) 1 0)
+                                          (if (bootcommitsvc-need-c3-reboot svc) 1 0)
+                                          (if (bootcommitsvc-bcb-frozen svc) 1 0) 1) 1))
+         (cond
+           ((bootcommitsvc-claim-unresolved svc)
+            (cons (cons be-st cp-st) (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "C5 blocked: unresolved claim"))))
+           ((bootcommitsvc-need-c3-reboot svc)
+            (cons (cons be-st cp-st) (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "C5 blocked: C3 reboot required"))))
+           (t (cons (cons be-st cp-st) (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "C5 refused: BCB restricted or frozen"))))))
+        ((rotation-uncommitted-p ho) (cons (cons be-st cp-st) (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "C5 blocked until C3 commits"))))
+        ((not (bootcommitsvc-token-live svc)) (cons (cons be-st cp-st) (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "C5 requires live health token"))))
+        ((and (c2-required-p svc) (not (bootcommitsvc-c2-durable svc)))
+         (cons (cons be-st cp-st) (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "C5 requires durable C2 first"))))
+        ((and has-tpm (or (not (bootcommitsvc-c4-done svc)) (not (bootcommitsvc-c4r-done svc))))
+         (cons (cons be-st cp-st) (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "C5 requires C4 and C4r floor steps first"))))
+        ((and needs-r0 (not (bootcommitsvc-r0-done svc)))
+         (cons (cons be-st cp-st) (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "C5 blocked: run R0 anchor-copy repair first"))))
+        ((not (bootcommitsvc-bcb-pred-valid svc)) (cons (cons be-st cp-st) (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "C5 missing AOSC predecessor"))))
+        ((not (fx= (peerverdict-tag pv) 1))
+         (cons (cons be-st cp-st) (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "C5 requires proven peer failure (tag=1); refuses admitted/skipped"))))
+        ((or (not (equal (peerverdict-boot-nonce pv) (bootcommitsvc-boot-nonce svc)))
+             (not (fx= (peerverdict-boot-index pv) (bc/boothandoff-boot-index ho)))
+             (not (fx= (peerverdict-floor-checked pv) exp-floor))
+             (not (fx= (peerverdict-slot-id pv) peer-slot))
+             (not (fx= (peerverdict-trust-epoch pv) ep))
+             (not (fx= (bc/recoveryverdict-slot-id prv) peer-slot))
+             (not (fx= (peerverdict-write-gen pv) (bc/recoveryverdict-write-gen prv))))
+         (cons (cons be-st cp-st) (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "C5 refused: peer verdict not bound to this boot/slot/gen/epoch/floor"))))
+        ((and (fx= (bc/recoveryverdict-tag prv) 0)
+              (or (not has-tpm)
+                  (not (equal (peerverdict-aosu1 pv) (bc/recoveryverdict-aosu1 prv)))
+                  (not (fx= (peerverdict-svn pv) (bc/recoveryverdict-svn prv)))
+                  (fx>= (peerverdict-svn pv) exp-floor)))
+         (cons (cons be-st cp-st) (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "C5 refused: Stage-1-admitted peer still admits at applicable floor"))))
+        (t (let* ((tdig (bpk-token-digest (bootcommitsvc-token svc)))
+                  (cl-r ((claimport-claim cp) cp-st tdig (BPK-STEP-C5) peer-slot (sha256 (bc/boothandoff-aosu1-wire ho))))
+                  (cp1 (car cl-r)))
+             (if (res/err-p (cdr cl-r))
+                 (let* ((lv ((claimport-check-live cp) cp1))
+                        (svc0 (svc-set svc (car lv) t (bootcommitsvc-token svc) (and (bootcommitsvc-token-live svc) (cdr lv))
+                                       (bootcommitsvc-bcb-frozen svc) ca cb (bootcommitsvc-c2-done svc)
+                                       (bootcommitsvc-c2-durable svc) (bootcommitsvc-c4-done svc) (bootcommitsvc-c4r-done svc)
+                                       (bootcommitsvc-r0-done svc) (bootcommitsvc-c5-done svc) (bootcommitsvc-rel-confirmed svc)
+                                       t (bootcommitsvc-bcb-pred svc) (bootcommitsvc-first-pub svc)
+                                       (bootcommitsvc-fs-svn svc) (bootcommitsvc-fs-rec svc) nil "")))
+                   (cons (cons be-st cp1) (make-commitres svc0 1 0 (res/err-err (cdr cl-r)))))
+               (let* ((sw1 (car (res/ok-val (cdr cl-r)))) (cl (cdr (res/ok-val (cdr cl-r))))
+                      (pred (bootcommitsvc-bcb-pred svc)) (fp (bootcommitsvc-first-pub svc))
+                      (pub (ctl/bpk-pub-c5-retire pred peer-slot t fp)))
+                 (cond
+                   ((or (fx= (ctl/pub-kind pub) (ctl/BPK-PUB-INVALID)) (fx= (ctl/pub-kind pub) (ctl/BPK-PUB-REFUSED)))
+                    (let* ((rc (cp-rec cp cp1 cl 1)) (lv ((claimport-check-live cp) (car rc))))
+                      (if (res/err-p (cdr rc))
+                          (cons (cons be-st (car rc)) (make-commitres (svc-latch-flags svc nil t) 2 0 (res/err-err (cdr rc))))
+                        (cons (cons be-st (car rc))
+                              (make-commitres (svc-set svc (res/ok-val (cdr rc)) t (bootcommitsvc-token svc)
+                                                       (and (bootcommitsvc-token-live svc) (cdr lv))
+                                                       (bootcommitsvc-bcb-frozen svc) ca cb (bootcommitsvc-c2-done svc)
+                                                       (bootcommitsvc-c2-durable svc) (bootcommitsvc-c4-done svc)
+                                                       (bootcommitsvc-c4r-done svc) (bootcommitsvc-r0-done svc)
+                                                       (bootcommitsvc-c5-done svc) (bootcommitsvc-rel-confirmed svc)
+                                                       t pred fp (bootcommitsvc-fs-svn svc) (bootcommitsvc-fs-rec svc) nil "")
+                                              1 0 (sys/os-err "ERR_STATE" "C5 transition refused before dispatch"))))))
+                   ((fx= (ctl/pub-kind pub) (ctl/BPK-PUB-NOOP))
+                    (let* ((rc (cp-rec cp cp1 cl 0)) (lv ((claimport-check-live cp) (car rc))))
+                      (if (res/err-p (cdr rc))
+                          (cons (cons be-st (car rc)) (make-commitres (svc-latch-flags svc nil t) 2 0 (res/err-err (cdr rc))))
+                        (cons (cons be-st (car rc))
+                              (make-commitres (svc-set svc (res/ok-val (cdr rc)) t (bootcommitsvc-token svc)
+                                                       (and (bootcommitsvc-token-live svc) (cdr lv))
+                                                       (bootcommitsvc-bcb-frozen svc) ca cb (bootcommitsvc-c2-done svc)
+                                                       (bootcommitsvc-c2-durable svc) (bootcommitsvc-c4-done svc)
+                                                       (bootcommitsvc-c4r-done svc) (bootcommitsvc-r0-done svc) t
+                                                       (bootcommitsvc-rel-confirmed svc) t pred fp
+                                                       (bootcommitsvc-fs-svn svc) (bootcommitsvc-fs-rec svc) nil "") 0 0 "")))))
+                   (t (let* ((er (ctl/bpk-exec-publish be be-st pred pub fp nil))
+                             (st1 (ctl/execresult-state er)) (ec (ctl/execresult-outcome er))
+                             (dur (or (fx= ec (ctl/BPK-EXEC-DUAL)) (fx= ec (ctl/BPK-EXEC-SINGLE)) (fx= ec (ctl/BPK-EXEC-SINGLE-FROZEN))))
+                             (rc (cp-rec cp cp1 cl (if dur 0 2))) (cp2 (car rc)) (lv ((claimport-check-live cp) cp2))
+                             (rec-err (res/err-p (cdr rc)))
+                             (sw2 (if rec-err sw1 (res/ok-val (cdr rc))))
+                             (frz-now (or (ctl/execresult-frozen er) (fx= ec (ctl/BPK-EXEC-SINGLE-FROZEN)) (fx= ec (ctl/BPK-EXEC-NONE))))
+                             (unk-now (or (fx= ec (ctl/BPK-EXEC-SINGLE-FROZEN)) (fx= ec (ctl/BPK-EXEC-NONE))))
+                             (svc1 (svc-latch-flags
+                                     (svc-set svc sw2 t (bootcommitsvc-token svc) (and (bootcommitsvc-token-live svc) (cdr lv))
+                                              (or (bootcommitsvc-bcb-frozen svc) frz-now) ca cb (bootcommitsvc-c2-done svc)
+                                              (bootcommitsvc-c2-durable svc) (bootcommitsvc-c4-done svc)
+                                              (bootcommitsvc-c4r-done svc) (bootcommitsvc-r0-done svc) (and dur (not rec-err))
+                                              (bootcommitsvc-rel-confirmed svc) dur (if dur (ctl/execresult-record er) pred)
+                                              (if dur nil fp) (bootcommitsvc-fs-svn svc) (bootcommitsvc-fs-rec svc) nil "")
+                                     unk-now rec-err)))
+                        (cond
+                          (rec-err (cons (cons st1 cp2) (make-commitres svc1 2 ec (res/err-err (cdr rc)))))
+                          (dur (cons (cons st1 cp2) (make-commitres svc1 0 ec "")))
+                          (t (cons (cons st1 cp2) (make-commitres svc1 2 ec (ctl/execresult-err er)))))))))))))))
+
+  ;; Execute C6 Release Confirmed (RAM-only sticky kernel record, Sections 7.4 & 9.6): revalidates authoritative
+  ;; live token-live-now & live-tok-digest under LifecycleLock AND live StoreStatusWord!
+  (def bpk-commit-c6 ((svc BootCommitSvc) (sw StoreStatusWord) (token-live-now bool) (live-tok-digest str)) -> CommitRes
+    (let* ((ho (bootcommitsvc-ho svc)) (aosu1 (sha256 (bc/boothandoff-aosu1-wire ho))))
+      (cond
+        ;; Sticky C6 is idempotent once already latched (intentional early no-op return).
+        ((not (equal (bootcommitsvc-rel-confirmed svc) "")) (make-commitres svc 0 0 ""))
+        ((bootcommitsvc-claim-unresolved svc) (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "C6 blocked: unresolved claim")))
+        ((bootcommitsvc-need-c3-reboot svc) (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "C6 blocked: C3 reboot required")))
+        ((rotation-uncommitted-p ho) (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "C6 blocked until C3 rotation commits")))
+        ((or (not (fx= (sm/sm-com-c6-ram-ok (if token-live-now 1 0) (if (bootcommitsvc-need-c3-reboot svc) 1 0)
+                                            (if (bootcommitsvc-bcb-frozen svc) 1 0)) 1))
+             (not (equal (bpk-token-digest (bootcommitsvc-token svc)) live-tok-digest))
+             (not (token-and-store-live-p svc sw)))
+         (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "C6 requires matching live health token and eligible store")))
+        ((and (c2-required-p svc) (not (bootcommitsvc-c2-durable svc)))
+         (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "C6 requires durable C2 first")))
+        ((and (bootcommitsvc-has-tpm svc) (or (not (bootcommitsvc-c4-done svc)) (not (bootcommitsvc-c4r-done svc))))
+         (make-commitres svc 1 0 (sys/os-err "ERR_STATE" "C6 requires C4 and C4r floor readbacks on TPM profiles")))
+        (t (make-commitres (svc-set svc sw t (bootcommitsvc-token svc) t (bootcommitsvc-bcb-frozen svc)
+                                    (bootcommitsvc-copy-a svc) (bootcommitsvc-copy-b svc) (bootcommitsvc-c2-done svc)
+                                    (bootcommitsvc-c2-durable svc) (bootcommitsvc-c4-done svc)
+                                    (bootcommitsvc-c4r-done svc) (bootcommitsvc-r0-done svc)
+                                    (bootcommitsvc-c5-done svc) aosu1 (bootcommitsvc-bcb-pred-valid svc)
+                                    (bootcommitsvc-bcb-pred svc) (bootcommitsvc-first-pub svc)
+                                    (bootcommitsvc-fs-svn svc) (bootcommitsvc-fs-rec svc) nil "") 0 0 "")))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Phase-2 factory-reset formatter decision table & AOSFB1 check (8.6, 8.7)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Read-only genesis verdict input states.
+  (def FMT-IMG-BLANK () -> i64 0)
+  ;; Fully verified image whose commitment was computed under deterministic store_uuid.
+  (def FMT-IMG-VERIFIED () -> i64 1)
+  ;; Readable image that failed auth under expected identity or is incomplete/unmatched.
+  (def FMT-IMG-UNMATCHED () -> i64 2)
+  ;; I/O error or unknown read state (formatter writes nothing).
+  (def FMT-IMG-IOERR () -> i64 3)
+  ;; Formatter genesis actions: keep already-committed image.
+  (def FMT-ACT-KEEP () -> i64 0)
+  ;; Commit verified image matching hw.pend.
+  (def FMT-ACT-COMMIT-PEND () -> i64 1)
+  ;; New genesis at hw.gen + 1 (only when hw.gen == g0 and hw.gen < BA-MAX-ID).
+  (def FMT-ACT-NEW-GENESIS () -> i64 2)
+
+  ;; Section 8.6 phase-2 genesis decision table: fails closed on unknown img-state or out-of-range generations,
+  ;; allows in-sync KEEP at BA-MAX-ID, and refuses COMMIT-PEND or NEW-GENESIS when no successor is representable.
+  (def bpk-format-genesis-decide ((hw-gen i64) (hw-cur str) (hw-pend str) (start-g0 i64)
+                                  (img-state i64) (img-commit str)) -> (res/Result i64 str)
+    (cond
+      ((or (fx< img-state 0) (fx> img-state 3) (fx< hw-gen 0) (fx> hw-gen (ba/BA-MAX-ID))
+           (fx< start-g0 0) (fx> start-g0 (ba/BA-MAX-ID)))
+       (res/Err (sys/os-err "ERR_ARG" "formatter verdict or generation out of bounds")))
+      ((fx= img-state (FMT-IMG-IOERR)) (res/Err (sys/os-err "ERR_IO" "formatter I/O error; writing nothing")))
+      ((and (fx= img-state (FMT-IMG-VERIFIED)) (fx= (len img-commit) 32) (equal img-commit hw-cur) (not (bc/bpk-zero32-p hw-cur)))
+       (res/Ok (FMT-ACT-KEEP)))
+      ((fx>= hw-gen (ba/BA-MAX-ID))
+       (res/Err (sys/os-err "ERR_LIMIT" "AOSK freshness record at terminal BA-MAX-ID; no successor representable")))
+      ((and (fx= img-state (FMT-IMG-VERIFIED)) (fx= (len img-commit) 32) (equal img-commit hw-pend) (not (bc/bpk-zero32-p hw-pend)))
+       (res/Ok (FMT-ACT-COMMIT-PEND)))
+      ((not (fx= hw-gen start-g0))
+       (res/Err (sys/os-err "ERR_STATE" "single-successor binding forbids reformatting after g0 -> g0 + 1 committed")))
+      (t (res/Ok (FMT-ACT-NEW-GENESIS)))))
+
+  ;; Verify every split AOSFB1 object matches expected ascending CID list exactly and passes streaming BlobRef CID check.
+  (def- check-fb-objs ((objs (list (pair str str))) (want-cids (list str)) (chunk-size i64)) -> bool
+    (cond
+      ((and (null objs) (null want-cids)) t)
+      ((or (null objs) (null want-cids)) nil)
+      (t (let* ((cid (car (car objs))) (bytes (cdr (car objs)))
+                (ck (bb/bpk-blob-check bytes cid chunk-size)))
+           (and (equal cid (car want-cids)) (res/ok-p ck) (res/ok-val ck)
+                (check-fb-objs (cdr objs) (cdr want-cids) chunk-size))))))
+
+  ;; Verify AOSFB1 factory sealed-bundle against aosbs1_pin FIRST (authenticate-before-parse), then split within cap
+  ;; and verify exact object CID set and every object's BlobRef CID (Section 6.4 & Section 8.7).
+  (def bpk-format-check-aosfb1 ((aosfb1-wire str) (cap i64) (expected-aosbs1-pin str)
+                                (expected-cids (list str)) (chunk-size i64)) -> (res/Result str str)
+    (if (not (fx= (len expected-aosbs1-pin) 32))
+        (res/Err (sys/os-err "ERR_ARG" "expected aosbs1_pin must be 32 bytes"))
+      (let ((sp (bc/bpk-aosfb1-spec aosfb1-wire cap)))
+        (cond
+          ((res/err-p sp) sp)
+          ((not (equal (sha256 (res/ok-val sp)) expected-aosbs1-pin))
+           (res/Err (sys/os-err "ERR_SIG" "AOSFB1 BootSealedSpec digest does not match aosbs1_pin")))
+          (t (let ((spl (bc/bpk-aosfb1-split aosfb1-wire cap)))
+               (cond
+                 ((res/err-p spl) (res/Err (res/err-err spl)))
+                 ((not (check-fb-objs (cdr (res/ok-val spl)) expected-cids chunk-size))
+                  (res/Err (sys/os-err "ERR_CORRUPT" "AOSFB1 objects mismatch expected sealed spec CIDs or BlobRef digest")))
+                 (t sp))))))))
+
+  ;; Determine next phase-2 formatter milestone (0 create store, 1 verify store, 2 complete); rewinds unverified milestone.
+  (def bpk-format-next-step ((target-epoch i64) (prog-epoch i64) (prog-step i64) (milestone-verified bool)) -> i64
+    (cond ((not (fx= prog-epoch target-epoch)) 0) ((or (fx<= prog-step 0) (fx> prog-step 2)) 0)
+          ((not milestone-verified) 0) (t prog-step))))

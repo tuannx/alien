@@ -116,9 +116,17 @@
           ((fx= bits 4) (fxand (fxshr (byte s (fx+ p (fxshr x 1))) (if (fx= (fxand x 1) 0) 4 0)) 15))
           (t (fxand (fxshr (byte s (fx+ p (fxshr x 3))) (fx- 7 (fxand x 7))) 1))))
 
-  ;; Looks for actual alpha samples in 32-bit BI_RGB inputs; all-zero legacy reserved bytes imply opacity.
+  ;; Looks for actual alpha samples in 32-bit BI_RGB inputs (4x unrolled); all-zero legacy reserved bytes imply opacity.
   (def- reserved-alpha ((s str) (p i64) (end i64)) -> bool
-    (and (fx< p end) (or (not (fx= (byte s p) 0)) (reserved-alpha s (fx+ p 4) end))))
+    (cond
+      ((fx<= (fx+ p 16) end)
+       (if (not (fx= (fxor (fxor (byte s p) (byte s (fx+ p 4)))
+                           (fxor (byte s (fx+ p 8)) (byte s (fx+ p 12))))
+                     0))
+         t
+         (reserved-alpha s (fx+ p 16) end)))
+      ((fx< p end) (or (not (fx= (byte s p) 0)) (reserved-alpha s (fx+ p 4) end)))
+      (t nil)))
 
   ;; Supplies the source row without reversing any input buffer.
   (def- source-row ((sp Spec) (y i64)) -> i64
@@ -149,45 +157,43 @@
         (t (let ((v (true-pixel s (fx+ p (fx* x (fxshr bits 3))) bits m keep-alpha)))
              (raster sp tab m indices keep-alpha (c/put-rgba out i v) (fx+ x 1) y p (fx+ i 4)))))))
 
-  ;; Fast 2x-unrolled path for 24-bit BGR rows using inline 32-bit loads and stores.
+  ;; Fast 4x-unrolled path for 24-bit BGR rows writing directly into affine !u8-vec via inline u64 stores (zero strbuf copy).
   (def- raster-bgr24 ((s str) (w i64) (h i64) (first i64) (stride i64) (end i64) (top bool)
-                      (y i64) (x i64) (p i64) (out !strbuf)) -> str
+                      (y i64) (x i64) (p i64) (d i64) (out !u8-vec)) -> u8-vec
     (cond
-      ((fx= y h) (strbuf-to-str out))
+      ((fx= y h) out)
       ((fx= x w)
        (let* ((ny (fx+ y 1)) (row (bg/bmp-source-row h top ny)))
-         (raster-bgr24 s w h first stride end top ny 0 (fx+ first (fx* row stride)) out)))
+         (raster-bgr24 s w h first stride end top ny 0 (fx+ first (fx* row stride)) d out)))
+      ((and (fx<= (fx+ x 4) w) (fx<= (fx+ p 13) end))
+       (let* ((p0 (fxor 4278190080 (fxshr (bytes-u32be-at s p) 8)))
+              (p1 (fxor 4278190080 (fxshr (bytes-u32be-at s (fx+ p 3)) 8)))
+              (p2 (fxor 4278190080 (fxshr (bytes-u32be-at s (fx+ p 6)) 8)))
+              (p3 (fxor 4278190080 (fxshr (bytes-u32be-at s (fx+ p 9)) 8)))
+              ;; Opaque second pixel's top byte is 0xFF, so (p - 2^32) << 32 fits in a signed 61-bit fixnum.
+              ((o1 !u8-vec) (u8-vec-set-u64 out d (fxor p0 (fxshl (fx- p1 4294967296) 32))))
+              ((o2 !u8-vec) (u8-vec-set-u64 o1 (fx+ d 8) (fxor p2 (fxshl (fx- p3 4294967296) 32)))))
+         (raster-bgr24 s w h first stride end top y (fx+ x 4) (fx+ p 12) (fx+ d 16) o2)))
       ((and (fx<= (fx+ x 2) w) (fx<= (fx+ p 7) end))
        (let* ((p0 (fxor 4278190080 (fxshr (bytes-u32be-at s p) 8)))
               (p1 (fxor 4278190080 (fxshr (bytes-u32be-at s (fx+ p 3)) 8))))
-         ;; The second pixel is opaque, so its top byte is sign extension in a 64-bit fixnum store.
-         (raster-bgr24 s w h first stride end top y (fx+ x 2) (fx+ p 6)
-                       (strbuf-push-u64! out (fxor p0 (fxshl (fx- p1 4294967296) 32))))))
+         (raster-bgr24 s w h first stride end top y (fx+ x 2) (fx+ p 6) (fx+ d 8)
+                       (u8-vec-set-u64 out d (fxor p0 (fxshl (fx- p1 4294967296) 32))))))
       (t (let ((px (if (fx<= (fx+ p 4) end)
                      (fxor 4278190080 (fxshr (bytes-u32be-at s p) 8))
                      (bgr s p))))
-           (raster-bgr24 s w h first stride end top y (fx+ x 1) (fx+ p 3) (strbuf-push-u32! out px))))))
+           (raster-bgr24 s w h first stride end top y (fx+ x 1) (fx+ p 3) (fx+ d 4) (u8-vec-set-u32 out d px))))))
 
-  ;; Fast 2x-unrolled path for 32-bit BGRA rows with standard 8-bit channel positions.
+  ;; Fast SIMD path for 32-bit BGRA rows: native row copy into affine !u8-vec + single in-place SIMD swizzle4 (AVX2/SSSE3/NEON).
   (def- raster-bgra32 ((s str) (w i64) (h i64) (first i64) (stride i64) (top bool) (keep-alpha bool)
-                       (y i64) (x i64) (p i64) (out !strbuf)) -> str
-    (cond
-      ((fx= y h) (strbuf-to-str out))
-      ((fx= x w)
-       (let* ((ny (fx+ y 1)) (row (bg/bmp-source-row h top ny)))
-         (raster-bgra32 s w h first stride top keep-alpha ny 0 (fx+ first (fx* row stride)) out)))
-      ((fx<= (fx+ x 2) w)
-       (let* ((v0 (bytes-u32be-at s p)) (v1 (bytes-u32be-at s (fx+ p 4)))
-              (a1 (if keep-alpha (fxand v1 255) 255))
-              (p0 (fxor (fxshr v0 8) (fxshl (if keep-alpha (fxand v0 255) 255) 24)))
-              ((dst !strbuf)
-               (if (fx= a1 255)
-                 (strbuf-push-u64! out (fxor p0 (fxshl (fx- (fxshr v1 8) 16777216) 32)))
-                 (strbuf-push-u32! (strbuf-push-u32! out p0) (fxor (fxshr v1 8) (fxshl a1 24))))))
-         (raster-bgra32 s w h first stride top keep-alpha y (fx+ x 2) (fx+ p 8) dst)))
-      (t (let* ((v (bytes-u32be-at s p))
-                (px (fxor (fxshr v 8) (fxshl (if keep-alpha (fxand v 255) 255) 24))))
-           (raster-bgra32 s w h first stride top keep-alpha y (fx+ x 1) (fx+ p 4) (strbuf-push-u32! out px))))))
+                       (y i64) (d i64) (p i64) (emp u8-vec) (out !u8-vec)) -> u8-vec
+    (if (fx= y h)
+      (u8-vec-swizzle4 out 0 out 0 (if keep-alpha 1546 2570) (fx* w h))
+      (let* ((rb (fxshl w 2))
+             ((o1 !u8-vec) (u8-vec-png-unfilter-row 0 1 out d s p emp 0 rb))
+             (ny (fx+ y 1))
+             (row (bg/bmp-source-row h top ny)))
+        (raster-bgra32 s w h first stride top keep-alpha ny (fx+ d rb) (fx+ first (fx* row stride)) emp o1))))
 
   ;; True when a 32-bit bitmap uses canonical BGRA byte layout (with optional straight alpha).
   (def- canonical-bgra? ((m Masks)) -> bool
@@ -217,14 +223,18 @@
                            (reserved-alpha s (fx+ (spec-first sp) 3) (fx+ (spec-first sp) bytes)))))
          (cond
            ((fx= bits 24)
-            (let ((raw (raster-bgr24 s w h (spec-first sp) (spec-stride sp) (spec-end sp) (spec-top-down sp)
-                                     0 0 (row-offset sp indices 0) (strbuf-new bytes))))
-              (img/image-make w h 4 8 (u8-vec-copy-str (u8-vec-make bytes 0) 0 raw))))
+            (img/image-make w h 4 8
+              (raster-bgr24 s w h (spec-first sp) (spec-stride sp) (spec-end sp) (spec-top-down sp)
+                            0 0 (row-offset sp indices 0) 0 (u8-vec-make bytes 0))))
            ((and (fx= bits 32) (canonical-bgra? m))
             (let* ((keep (or alpha (fx= (field-max (masks-a m)) 255)))
-                   (raw (raster-bgra32 s w h (spec-first sp) (spec-stride sp) (spec-top-down sp) keep
-                                       0 0 (row-offset sp indices 0) (strbuf-new bytes))))
-              (img/image-make w h 4 8 (u8-vec-copy-str (u8-vec-make bytes 0) 0 raw))))
+                   (emp (u8-vec-make 0 0))
+                   (out (if (and (spec-top-down sp) (fx= (spec-stride sp) (fxshl w 2)))
+                          (let (((o0 !u8-vec) (u8-vec-png-unfilter-row 0 1 (u8-vec-make bytes 0) 0 s (spec-first sp) emp 0 bytes)))
+                            (u8-vec-swizzle4 o0 0 o0 0 (if keep 1546 2570) (fx* w h)))
+                          (raster-bgra32 s w h (spec-first sp) (spec-stride sp) (spec-top-down sp) keep
+                                         0 0 (row-offset sp indices 0) emp (u8-vec-make bytes 0)))))
+              (img/image-make w h 4 8 out)))
            ((and (fx<= bits 8) (fx= (u8-vec-len indices) 0) (fx< n (fxshl 1 bits))
                  (not (raw-indices-ok? s w h bits (spec-first sp) (spec-stride sp) n 0 0 (spec-first sp))))
             (res/Err "bmp: palette index out of range"))

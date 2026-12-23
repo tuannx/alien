@@ -49,24 +49,20 @@ def clampSeq (lo hi q : Int) : Int := clampHi hi (clampLo lo q)
 
 theorem clampSeq_range (lo hi q : Int) (h : lo ≤ hi) :
     lo ≤ clampSeq lo hi q ∧ clampSeq lo hi q ≤ hi := by
-  simp only [clampSeq, clampHi, clampLo]; repeat' split
-  all_goals omega
+  simp only [clampSeq, clampHi, clampLo]; (repeat' split) <;> omega
 
 /-- Clamping is the identity on values already in range. -/
 theorem clampSeq_id (lo hi q : Int) (h1 : lo ≤ q) (h2 : q ≤ hi) : clampSeq lo hi q = q := by
-  simp only [clampSeq, clampHi, clampLo]; repeat' split
-  all_goals omega
+  simp only [clampSeq, clampHi, clampLo]; (repeat' split) <;> omega
 
 /-- Clamping is monotone, so it preserves the ordering of quantized values. -/
 theorem clampSeq_mono (lo hi a b : Int) (h : lo ≤ hi) (hab : a ≤ b) :
     clampSeq lo hi a ≤ clampSeq lo hi b := by
-  simp only [clampSeq, clampHi, clampLo]; repeat' split
-  all_goals omega
+  simp only [clampSeq, clampHi, clampLo]; (repeat' split) <;> omega
 
 /-- Symmetric clamping commutes with negation. -/
 theorem clampSeq_neg (m q : Int) (hm : 0 ≤ m) : clampSeq (-m) m (-q) = -clampSeq (-m) m q := by
-  simp only [clampSeq, clampHi, clampLo]; repeat' split
-  all_goals omega
+  simp only [clampSeq, clampHi, clampLo]; (repeat' split) <;> omega
 
 def INT32_MIN : Int := -2147483648
 def INT32_MAX : Int := 2147483647
@@ -156,86 +152,41 @@ def rneDiv (N M : Int) : Int :=
 
 /-- The rounded quotient is the floor or the floor plus one. -/
 theorem rneDiv_cases (N M : Int) : rneDiv N M = N / M ∨ rneDiv N M = N / M + 1 := by
-  unfold rneDiv; simp only; split
-  · exact Or.inl rfl
-  · split
-    · exact Or.inr rfl
-    · split
-      · exact Or.inl rfl
-      · exact Or.inr rfl
+  unfold rneDiv; simp only; (repeat' split) <;> first | exact .inl rfl | exact .inr rfl
 
 /-- Nearest rounding: `2 |N - q M| ≤ M`. -/
 theorem rneDiv_err (N M : Int) (hM : 0 < M) :
     -M ≤ 2 * (N - rneDiv N M * M) ∧ 2 * (N - rneDiv N M * M) ≤ M := by
-  have h1 := Int.emod_add_mul_ediv N M
-  have h2 := Int.emod_nonneg N (show M ≠ 0 by omega)
-  have h3 := Int.emod_lt_of_pos N hM
-  have hc : (N / M + 1) * M = M * (N / M) + M := by rw [Int.add_mul, Int.one_mul, Int.mul_comm]
-  have hf : N / M * M = M * (N / M) := Int.mul_comm _ _
-  unfold rneDiv
-  simp only
-  split
-  · rw [hf]; omega
-  · split
-    · rw [hc]; omega
-    · split
-      · rw [hf]; omega
-      · rw [hc]; omega
+  have := Int.emod_add_ediv_mul N M; have := Int.emod_nonneg N (Int.ne_of_gt hM); have := Int.emod_lt_of_pos N hM
+  unfold rneDiv; simp only; (repeat' split) <;> (try rw [Int.add_mul, Int.one_mul]) <;> omega
 
 /-- Ties go to the even neighbour (banker's rounding, as `rt_rne_i32`). -/
 theorem rneDiv_tie_even (N M : Int) (htie : 2 * (N % M) = M) :
     rneDiv N M % 2 = 0 := by
-  unfold rneDiv
-  simp only
-  rw [ite_eq_right (by omega), ite_eq_right (by omega)]
-  split
-  · assumption
-  · omega
+  unfold rneDiv; simp only; (repeat' split) <;> omega
 
 /-- Exact values are reproduced: `rneDiv (q M) M = q`. -/
 theorem rneDiv_exact (q M : Int) (hM : 0 < M) : rneDiv (q * M) M = q := by
   have hd : q * M / M = q := Int.mul_ediv_cancel q (by omega)
-  have hm : q * M % M = 0 := Int.mul_emod_left q M
-  unfold rneDiv; simp only [hd, hm]; rw [ite_eq_left (by omega)]
+  unfold rneDiv; simp only [hd, Int.mul_emod_left]; rw [ite_eq_left (by omega)]
 
 /-- Range: `|N| ≤ Q M` implies `|rneDiv N M| ≤ Q`. -/
 theorem rneDiv_range (N M Q : Int) (hM : 0 < M)
     (hlo : -(Q * M) ≤ N) (hhi : N ≤ Q * M) :
     -Q ≤ rneDiv N M ∧ rneDiv N M ≤ Q := by
-  have he := rneDiv_err N M hM
-  constructor
-  · apply Int.not_lt.mp
-    intro hlt
-    have hq : rneDiv N M + 1 ≤ -Q := by omega
-    have := Int.mul_le_mul_of_nonneg_right hq (Int.le_of_lt hM)
-    rw [Int.add_mul, Int.one_mul, Int.neg_mul] at this
-    omega
-  · apply Int.not_lt.mp
-    intro hlt
-    have hq : Q + 1 ≤ rneDiv N M := by omega
-    have := Int.mul_le_mul_of_nonneg_right hq (Int.le_of_lt hM)
-    rw [Int.add_mul, Int.one_mul] at this
-    omega
+  have := rneDiv_err N M hM
+  refine .intro ?_ ?_ <;> refine Int.le_of_lt_add_one (Int.lt_of_mul_lt_mul_right ?_ (Int.le_of_lt hM)) <;>
+    simp only [Int.add_mul, Int.one_mul, Int.neg_mul] <;> omega
 
 /-- Lower bound: `L · M ≤ N` implies `L ≤ rneDiv N M`. -/
 theorem rneDiv_ge (N M L : Int) (hM : 0 < M) (h : L * M ≤ N) : L ≤ rneDiv N M := by
-  have he := rneDiv_err N M hM
-  apply Int.not_lt.mp
-  intro hlt
-  have hq : rneDiv N M + 1 ≤ L := by omega
-  have := Int.mul_le_mul_of_nonneg_right hq (Int.le_of_lt hM)
-  rw [Int.add_mul, Int.one_mul] at this
-  omega
+  have := rneDiv_err N M hM
+  exact Int.le_of_lt_add_one (Int.lt_of_mul_lt_mul_right (by rw [Int.add_mul, Int.one_mul]; omega) (Int.le_of_lt hM))
 
 /-- Upper bound: `N ≤ H · M` implies `rneDiv N M ≤ H`. -/
 theorem rneDiv_le (N M H : Int) (hM : 0 < M) (h : N ≤ H * M) : rneDiv N M ≤ H := by
-  have he := rneDiv_err N M hM
-  apply Int.not_lt.mp
-  intro hlt
-  have hq : H + 1 ≤ rneDiv N M := by omega
-  have := Int.mul_le_mul_of_nonneg_right hq (Int.le_of_lt hM)
-  rw [Int.add_mul, Int.one_mul] at this
-  omega
+  have := rneDiv_err N M hM
+  exact Int.le_of_lt_add_one (Int.lt_of_mul_lt_mul_right (by rw [Int.add_mul, Int.one_mul]; omega) (Int.le_of_lt hM))
 
 /-- `rt_quant_round16_avx512` clamps the quotient to `[lo, hi]` before rounding
     (`max(lo, min(hi, x / s))`, then `cvt_roundps`); the scalar tail rounds first
@@ -248,21 +199,11 @@ def roundClampFirst (N M lo hi : Int) : Int :=
     identical bytes. -/
 theorem clamp_round_commute (N M lo hi : Int) (hM : 0 < M) (hlh : lo ≤ hi) :
     roundClampFirst N M lo hi = clampSeq lo hi (rneDiv N M) := by
-  unfold roundClampFirst
-  split
-  · rename_i h1
-    have := rneDiv_le N M lo hM (by omega)
-    simp only [clampSeq, clampHi, clampLo]; repeat' split
-    all_goals omega
-  · split
-    · rename_i h1 h2
-      have := rneDiv_ge N M hi hM (by omega)
-      simp only [clampSeq, clampHi, clampLo]; repeat' split
-      all_goals omega
-    · rename_i h1 h2
-      have a := rneDiv_ge N M lo hM (by omega)
-      have b := rneDiv_le N M hi hM (by omega)
-      exact (clampSeq_id _ _ _ a b).symm
+  unfold roundClampFirst; split
+  . have := rneDiv_le N M lo hM (by omega); simp only [clampSeq, clampHi, clampLo]; (repeat' split) <;> omega
+  . split
+    . have := rneDiv_ge N M hi hM (by omega); simp only [clampSeq, clampHi, clampLo]; (repeat' split) <;> omega
+    . exact (clampSeq_id _ _ _ (rneDiv_ge N M lo hM (by omega)) (rneDiv_le N M hi hM (by omega))).symm
 
 /-- Q8_0 on exactly rounded data: with `x, amax` as integers (fixed-point
     numerators) and `|x| ≤ amax`, `q = rne(127 x / amax)` lies in `[-127, 127]`
@@ -271,16 +212,14 @@ theorem q8_exact_in_range (x amax : Int) (ha : 0 < amax) (h1 : -amax ≤ x) (h2 
     let q := rneDiv (127 * x) amax;
     -127 ≤ q ∧ q ≤ 127 ∧ clampSeq (-127) 127 q = q := by
   have := rneDiv_range (127 * x) amax 127 ha (by omega) (by omega)
-  simp only
-  exact ⟨this.1, this.2, clampSeq_id _ _ _ this.1 this.2⟩
+  exact .intro this.1 (.intro this.2 (clampSeq_id _ _ _ this.1 this.2))
 
 /-- Q4 on exactly rounded data: `q = rne(7 x / amax) ∈ [-7, 7]` and the clamp is the identity. -/
 theorem q4_exact_in_range (x amax : Int) (ha : 0 < amax) (h1 : -amax ≤ x) (h2 : x ≤ amax) :
     let q := rneDiv (7 * x) amax;
     -7 ≤ q ∧ q ≤ 7 ∧ clampSeq (-7) 7 q = q := by
   have := rneDiv_range (7 * x) amax 7 ha (by omega) (by omega)
-  simp only
-  exact ⟨this.1, this.2, clampSeq_id _ _ _ this.1 this.2⟩
+  exact .intro this.1 (.intro this.2 (clampSeq_id _ _ _ this.1 this.2))
 
 /-- Integer form of the dequantisation bound with `scale = amax / qmax`:
     `|qmax · x - q · amax| ≤ amax / 2`, i.e. `|x - q · scale| ≤ scale / 2`. -/
@@ -295,27 +234,12 @@ theorem dequant_err_rat (x amax qmax : Int) (ha : 0 < amax) (hq : 0 < qmax) :
     let q := rneDiv (qmax * x) amax
     let s : Rat := (amax : Rat) / (qmax : Rat);
     -(s / 2) ≤ (x : Rat) - (q : Rat) * s ∧ (x : Rat) - (q : Rat) * s ≤ s / 2 := by
-  have h := dequant_err_int x amax qmax ha
-  simp only at h ⊢
-  generalize rneDiv (qmax * x) amax = q at h ⊢
-  have hq' : (0 : Rat) < (qmax : Rat) := by
-    have : ((0 : Int) : Rat) < (qmax : Rat) := Rat.intCast_lt_intCast.mpr hq
-    simpa using this
-  have c1 : ((-amax : Int) : Rat) ≤ ((2 * (qmax * x - q * amax) : Int) : Rat) :=
-    Rat.intCast_le_intCast.mpr h.1
-  have c2 : ((2 * (qmax * x - q * amax) : Int) : Rat) ≤ ((amax : Int) : Rat) :=
-    Rat.intCast_le_intCast.mpr h.2
-  simp only [Rat.intCast_neg, Rat.intCast_mul, Rat.intCast_sub, Rat.intCast_ofNat] at c1 c2
-  have hq0 : (qmax : Rat) ≠ 0 := by grind
-  have e1 : ((x : Rat) - (q : Rat) * ((amax : Rat) / (qmax : Rat))) * (qmax : Rat) =
-      (qmax : Rat) * (x : Rat) - (q : Rat) * (amax : Rat) := by grind
-  have e2 : ((amax : Rat) / (qmax : Rat) / 2) * (qmax : Rat) = (amax : Rat) / 2 := by grind
-  have e3 : (-((amax : Rat) / (qmax : Rat) / 2)) * (qmax : Rat) = -((amax : Rat) / 2) := by grind
-  constructor
-  · refine Rat.le_of_mul_le_mul_right ?_ hq'
-    rw [e1, e3]; grind
-  · refine Rat.le_of_mul_le_mul_right ?_ hq'
-    rw [e1, e2]; grind
+  have h := dequant_err_int x amax qmax ha; simp only at h |-; generalize rneDiv (qmax * x) amax = q at h |-
+  have c1 := Rat.intCast_le_intCast.mpr h.1; have c2 := Rat.intCast_le_intCast.mpr h.2
+  have hq' := Rat.intCast_lt_intCast.mpr hq
+  have e1 : ((x : Rat) - q * (amax / qmax)) * qmax = qmax * x - q * amax := by grind
+  have e2 : ((amax : Rat) / qmax / 2) * qmax = amax / 2 := by grind
+  constructor <;> refine Rat.le_of_mul_le_mul_right ?_ hq' <;> simp only [e1, e2, Rat.neg_mul] <;> grind
 
 /-! ## 4. Scale computation (`rt_quant_compute_scale_f32`) -/
 
@@ -336,10 +260,7 @@ theorem scanAmax_none_iff (xs : List (Option Int)) (m : Int) :
     scanAmax xs m = none ↔ none ∈ xs := by
   induction xs generalizing m with
   | nil => simp [scanAmax]
-  | cons x xs ih =>
-    cases x with
-    | none => simp [scanAmax]
-    | some v => simp [scanAmax, ih]
+  | cons x xs ih => cases x <;> simp [scanAmax, ih]
 
 /-- The running maximum never decreases. -/
 theorem scanAmax_ge_init (xs : List (Option Int)) (m a : Int) (h : scanAmax xs m = some a) :
@@ -349,10 +270,7 @@ theorem scanAmax_ge_init (xs : List (Option Int)) (m a : Int) (h : scanAmax xs m
   | cons x xs ih =>
     cases x with
     | none => simp [scanAmax] at h
-    | some v =>
-      simp only [scanAmax] at h
-      have := ih _ h
-      split at this <;> omega
+    | some v => simp only [scanAmax] at h; have := ih _ h; split at this <;> omega
 
 /-- `amax` dominates every element: `|x| ≤ amax`. -/
 theorem scanAmax_bound (xs : List (Option Int)) (m a : Int) (h : scanAmax xs m = some a) :
@@ -360,15 +278,11 @@ theorem scanAmax_bound (xs : List (Option Int)) (m a : Int) (h : scanAmax xs m =
   induction xs generalizing m with
   | nil => intro x hx; cases hx
   | cons y ys ih =>
-    intro x hx
-    cases y with
+    intro x hx; cases y with
     | none => simp [scanAmax] at h
     | some v =>
-      simp only [scanAmax] at h
-      cases hx with
-      | head =>
-        have := scanAmax_ge_init _ _ _ h
-        split at this <;> omega
+      simp only [scanAmax] at h; cases hx with
+      | head => have := scanAmax_ge_init _ _ _ h; split at this <;> omega
       | tail _ hx' => exact ih _ h x hx'
 
 /-- `amax` is attained by an element or is the initial `0`. -/
@@ -380,12 +294,9 @@ theorem scanAmax_attained (xs : List (Option Int)) (m a : Int) (h : scanAmax xs 
     cases y with
     | none => simp [scanAmax] at h
     | some v =>
-      simp only [scanAmax] at h
-      rcases ih _ h with h1 | ⟨x, hx, hx2⟩
-      · split at h1
-        · exact Or.inr ⟨v, List.mem_cons_self, h1.symm⟩
-        · exact Or.inl h1
-      · exact Or.inr ⟨x, List.mem_cons_of_mem _ hx, hx2⟩
+      simp only [scanAmax] at h; cases ih _ h with
+      | inl h1 => split at h1 <;> first | exact .inl h1 | exact .inr (.intro v (.intro List.mem_cons_self h1.symm))
+      | inr h1 => exact .inr (h1.elim fun x hx => .intro x (.intro (List.mem_cons_of_mem _ hx.1) hx.2))
 
 theorem iabs_eq_zero (x : Int) : iabs x = 0 ↔ x = 0 := by unfold iabs; split <;> omega
 
@@ -393,14 +304,10 @@ theorem iabs_eq_zero (x : Int) : iabs x = 0 ↔ x = 0 := by unfold iabs; split <
 theorem amax_zero_iff_all_zero (xs : List (Option Int)) (a : Int) (h : scanAmax xs 0 = some a) :
     a = 0 ↔ ∀ x, some x ∈ xs → x = 0 := by
   constructor
-  · intro ha x hx
-    have := scanAmax_bound xs 0 a h x hx
-    have := iabs_nonneg x
-    exact (iabs_eq_zero x).mp (by omega)
-  · intro hall
-    rcases scanAmax_attained xs 0 a h with h1 | ⟨x, hx, hx2⟩
-    · exact h1
-    · rw [← hx2, iabs_eq_zero]; exact hall x hx
+  . intro ha x hx; have := scanAmax_bound xs 0 a h x hx; have := iabs_nonneg x; exact (iabs_eq_zero x).mp (by omega)
+  . intro hall; cases scanAmax_attained xs 0 a h with
+    | inl h1 => exact h1
+    | inr h1 => exact h1.elim fun x hx => by rw [<- hx.2, iabs_eq_zero]; exact hall x hx.1
 
 /-- Scale selection with an arbitrary float division `fdiv` (which may
     underflow to `0`): `amax = 0 → 1`, else `sc > 0 ? sc : FLT_TRUE_MIN`. -/
@@ -413,9 +320,7 @@ def chooseScale (fdiv : Int → Int → Int) (trueMin amax qmax : Int) : Int :=
     division outcome, including underflow. -/
 theorem chooseScale_pos (fdiv : Int → Int → Int) (trueMin amax qmax : Int)
     (ht : 0 < trueMin) : 0 < chooseScale fdiv trueMin amax qmax := by
-  unfold chooseScale; split
-  · omega
-  · simp only; split <;> omega
+  unfold chooseScale; simp only; (repeat' split) <;> omega
 
 /-- An all-zero group gets the exact scale `1.0f` (never `0 / qmax`). -/
 theorem chooseScale_zero (fdiv : Int → Int → Int) (trueMin qmax : Int) :
@@ -428,9 +333,7 @@ theorem chooseScale_nonzero_group (fdiv : Int → Int → Int) (trueMin amax qma
     (ha : amax ≠ 0) :
     chooseScale fdiv trueMin amax qmax = fdiv amax qmax ∨
     chooseScale fdiv trueMin amax qmax = trueMin := by
-  unfold chooseScale; rw [ite_eq_right ha]; simp only; split
-  · exact Or.inl rfl
-  · exact Or.inr rfl
+  unfold chooseScale; rw [ite_eq_right ha]; simp only; split <;> first | exact .inl rfl | exact .inr rfl
 
 /-- All-zero group exactness: every element quantizes to `0` (for any positive
     scale) and dequantizes to exactly `0 = x`. -/
@@ -438,12 +341,8 @@ theorem all_zero_group_exact (xs : List (Option Int)) (s : Int) (hs : 0 < s)
     (hall : ∀ x, some x ∈ xs → x = 0) :
     ∀ x, some x ∈ xs → clampSeq (-127) 127 (rneDiv x s) * s = x ∧
                         clampSeq (-7) 7 (rneDiv x s) * s = x := by
-  intro x hx
-  have hx0 := hall x hx
-  subst hx0
-  have : rneDiv 0 s = 0 := by
-    have := rneDiv_exact 0 s hs; simpa using this
-  rw [this]; simp [clampSeq, clampHi, clampLo]
+  intro x hx; cases hall x hx
+  have := rneDiv_exact 0 s hs; rw [Int.zero_mul] at this; simp [this, clampSeq, clampHi, clampLo]
 
 /-! ## 5. Index and footprint arithmetic -/
 
@@ -452,8 +351,7 @@ def I64MAX : Nat := 9223372036854775807
 
 /-- q8 packed row offset `row * k + j` stays below the checked `n * k`. -/
 theorem q8_index_lt (n k row j : Nat) (hr : row < n) (hj : j < k) : row * k + j < n * k := by
-  have : (row + 1) * k ≤ n * k := Nat.mul_le_mul_right k hr
-  rw [Nat.add_mul, Nat.one_mul] at this; omega
+  have : (row + 1) * k <= n * k := Nat.mul_le_mul_right k hr; rw [Nat.add_mul, Nat.one_mul] at this; omega
 
 /-- With `n * k ≤ INT64_MAX` (the `__builtin_mul_overflow` check), every q8
     source and packed index fits `int64_t`. -/
@@ -463,16 +361,13 @@ theorem q8_index_fits (n k row j : Nat) (hnk : n * k ≤ I64MAX) (hr : row < n) 
 
 /-- Index of element `i` of group `g`: `g * gsz + i < ng * gsz = k`. -/
 theorem group_index_lt (ng gsz g i : Nat) (hg : g < ng) (hi : i < gsz) : g * gsz + i < ng * gsz := by
-  have : (g + 1) * gsz ≤ ng * gsz := Nat.mul_le_mul_right gsz hg
-  rw [Nat.add_mul, Nat.one_mul] at this; omega
+  exact q8_index_lt ng gsz g i hg hi
 
 /-- q4 packed byte offset `row * half_k + g * half_g + i` (with `half_k = ng * half_g`)
     stays below the checked `n * half_k`. -/
 theorem q4_packed_index_lt (n ng halfG row g i : Nat) (hr : row < n) (hg : g < ng) (hi : i < halfG) :
     row * (ng * halfG) + g * halfG + i < n * (ng * halfG) := by
-  have h1 := group_index_lt ng halfG g i hg hi
-  have h2 := q8_index_lt n (ng * halfG) row (g * halfG + i) hr h1
-  omega
+  have := q8_index_lt n (ng * halfG) row (g * halfG + i) hr (group_index_lt ng halfG g i hg hi); omega
 
 /-- q4 source reads `sg[2 i]` and `sg[2 i + 1]` with `sg = src + row * k + g * gsz`,
     `gsz = 2 half_g`, stay below `n * k`. -/
@@ -500,15 +395,12 @@ def rowLo (n T t : Nat) : Nat := n * t / T
 /-- Discrete intermediate value: a value between `f 0` and `f T` falls in some step `[f t, f (t+1))`. -/
 theorem exists_step (f : Nat → Nat) (row : Nat) :
     ∀ T, f 0 ≤ row → row < f T → ∃ t, t < T ∧ f t ≤ row ∧ row < f (t + 1) := by
-  intro T
-  induction T with
-  | zero => intro h0 hT; omega
+  intro T; induction T with
+  | zero => omega
   | succ T ih =>
-    intro h0 hT
-    by_cases hlt : row < f T
-    · obtain ⟨t, ht, h1, h2⟩ := ih h0 hlt
-      exact ⟨t, by omega, h1, h2⟩
-    · exact ⟨T, by omega, by omega, hT⟩
+    intro h0 hT; by_cases hlt : row < f T
+    . exact (ih h0 hlt).elim fun t h => .intro t (.intro (by omega) h.2)
+    . exact .intro T (.intro (by omega) (.intro (by omega) hT))
 
 /-- Each worker's range is well formed, and later workers start after earlier ones end. -/
 theorem partition_monotone (n T t t' : Nat) (h : t ≤ t') : rowLo n T t ≤ rowLo n T t' :=
@@ -516,15 +408,13 @@ theorem partition_monotone (n T t t' : Nat) (h : t ≤ t') : rowLo n T t ≤ row
 
 /-- The partition covers exactly `[0, n)`. -/
 theorem partition_covers (n T : Nat) (hT : 0 < T) : rowLo n T 0 = 0 ∧ rowLo n T T = n := by
-  unfold rowLo
-  exact ⟨by simp, Nat.mul_div_cancel n hT⟩
+  exact .intro (by simp [rowLo]) (Nat.mul_div_cancel n hT)
 
 /-- Coverage: every row `< n` is owned by some worker `t < T`, i.e. lies in
     `[rowLo t, rowLo (t + 1))`, so no row is skipped by the pool. -/
 theorem partition_every_row_owned (n T row : Nat) (hT : 0 < T) (hr : row < n) :
     ∃ t, t < T ∧ rowLo n T t ≤ row ∧ row < rowLo n T (t + 1) := by
-  have hc := partition_covers n T hT
-  exact exists_step (rowLo n T) row T (by omega) (by omega)
+  have := partition_covers n T hT; exact exists_step (rowLo n T) row T (by omega) (by omega)
 
 /-- Disjointness: a row owned by worker `t` is not owned by any later worker `t' > t`. -/
 theorem partition_disjoint (n T t t' row : Nat) (h : t < t')
@@ -541,8 +431,7 @@ theorem q8_footprint (n k : Nat) : n * packedRowBytes k 0 = n * k + 4 * n := by
 /-- Q4 footprint: `n · packed-row-bytes = n·(k/2)` packed bytes `+ 4·(n·ng)` scale bytes. -/
 theorem q4_footprint (n k gsz : Nat) (hg : gsz ≠ 0) :
     n * packedRowBytes k gsz = n * (k / 2) + 4 * (n * (k / gsz)) := by
-  unfold packedRowBytes; rw [ite_eq_right hg, Nat.mul_add]
-  rw [Nat.mul_comm (k / gsz) 4, Nat.mul_left_comm]
+  unfold packedRowBytes; rw [ite_eq_right hg, Nat.mul_add, Nat.mul_comm (k / gsz) 4, Nat.mul_left_comm]
 
 /-- The `quantize-weight!` guard `w-bytes ≤ 2^60 - 1` bounds both daemon
     element counts, so the daemon's `__builtin_mul_overflow` checks cannot trip
@@ -550,14 +439,12 @@ theorem q4_footprint (n k gsz : Nat) (hg : gsz ≠ 0) :
 theorem q4_guard_bounds_daemon (n k gsz : Nat) (hg : gsz ≠ 0)
     (hguard : n * packedRowBytes k gsz ≤ 1152921504606846975) :
     n * (k / 2) ≤ I64MAX ∧ n * (k / gsz) ≤ I64MAX := by
-  rw [q4_footprint n k gsz hg] at hguard
-  unfold I64MAX; omega
+  rw [q4_footprint n k gsz hg] at hguard; unfold I64MAX; omega
 
 /-- Same for q8: the guard bounds `n * k` and the scale count `n`. -/
 theorem q8_guard_bounds_daemon (n k : Nat)
     (hguard : n * packedRowBytes k 0 ≤ 1152921504606846975) :
     n * k ≤ I64MAX ∧ n ≤ I64MAX := by
-  rw [q8_footprint n k] at hguard
-  unfold I64MAX; omega
+  rw [q8_footprint n k] at hguard; unfold I64MAX; omega
 
 end AlienML.Quant

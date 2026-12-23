@@ -7,7 +7,7 @@ Status: **Shipped / Archived Historical Design Record** (implemented on `main`; 
 ## 1. Scope, Goals, and Non-Goals
 
 Expands the V1 [AlienOS Desktop Shell](alien-os-desktop-shell-design.md) across three pillars while keeping cold `alien_os_desktop.wasm` free of heavy codecs and package verifiers:
-- **Pillar A (Interactive UX & Demo `AOSA1` App Store):** Window Manager 2.0 (`lib/os_wm.aln` + `lib/os_ui_v2_sm.aln` snap-tiling, drag, resize, z-order), capability-scoped UTF-8 clipboard (`CLIP-CAP <= 4,096 B` under V1 Root 10/11), and lazy-loaded hybrid Ed25519 + ML-DSA-65 `AOSA1` verifier (`alien_pkg_verify.wasm`) reusing Boot Roots 13-15.
+- **Pillar A (Interactive UX & Demo `AOSA1` App Store):** Window Manager 2.0 (`lib/os/wm.aln` + `lib/os/ui_v2_sm.aln` snap-tiling, drag, resize, z-order), capability-scoped UTF-8 clipboard (`CLIP-CAP <= 4,096 B` under V1 Root 10/11), and lazy-loaded hybrid Ed25519 + ML-DSA-65 `AOSA1` verifier (`alien_pkg_verify.wasm`) reusing Boot Roots 13-15.
 - **Pillar B (Freestanding Alien Bare-Metal `T3-HW` Compositor & AArch64 Parity):** replaces all guest C11 TCB/scanout pixel loops with 6 freestanding Typed Alien-S leaves (`desktop_hw_leaves.aln`, `<= 6` ABI register words each), adds trusted-VMM interactive KVM fixture mode (`desktop_hw_vmm`), and verifies AArch64 AAPCS64 ELF64 parity under `qemu-aarch64`.
 - **Pillar C (Opt-In Live Camera/Mic, Compiled `lib/audio_rt` Wasm DSP, and `AlienTerm`):** browser `getUserMedia` behind V1 `CameraCap`/`MicCap` overlays and kernel-owned `MediaSlotState` retirement (`M-HW-STOP`), lazy zero-import `adsp-wasm32-bundle-v1` DSP (`alien_audio_dsp.unshared.wasm`), and `AlienTerm` (`dom=4`) capability-scoped shell.
 
@@ -23,7 +23,8 @@ Cold `alien_os_desktop.wasm` retains `0` Wasm imports (`483,880 B` gzip V1 basel
 
 ### 2.2 Pillar A: Window Manager 2.0, Capability Clipboard, and Demo `AOSA1` Installer
 
-#### 2.2.1 Window Manager 2.0 (`lib/os_wm.aln` + `lib/os_ui_v2_sm.aln`)
+<a id="221-window-manager-20-libos_wmaln--libos_ui_v2_smaln"></a>
+#### 2.2.1 Window Manager 2.0 (`lib/os/wm.aln` + `lib/os/ui_v2_sm.aln`)
 
 Enforces authoritative content-rectangle bounds (`min_content_y = strip_h + title_h = 68`, `w >= 320`, `h >= 120`, zero trusted-strip overlap), closed snap modes (`WM-SNAP-NONE/LEFT/RIGHT/MAX`), and per-contact vs global pointer fencing (`os-ui-v2-wm-grab-live-ok`).
 
@@ -67,7 +68,7 @@ Runs on canonical `dom=4` (`<= 64` Wasm pages / 4 MiB, `TC1` ABI, zero JS `eval`
 
 ## 3. Formal Verification & Proof Plan (Init-Only Lean 4.36.0)
 
-Extracts 13 pure zero-import scalar guards from `lib/os_ui_v2_sm.aln` into `bench/verify/os/OsUiV2SmExtracted.lean` and proves **93 public theorems** in `bench/verify/os/OsUiV2SmSafety.lean` (`V2-T1..V2-T6` composing with `OsBootAccessExtracted` and `OsUiAccessExtracted`, `0 sorry`, wired into `make verify-os-ui` and `make verify`), backed by wrapper trace suite `V2-T7` and `>= 14` semantic mutation kills in `tests/os/run_os_ui_v2_sm_test.aln`.
+Extracts 13 pure zero-import scalar guards from `lib/os/ui_v2_sm.aln` into `bench/verify/os/OsUiV2SmExtracted.lean` and proves **93 public theorems** in `bench/verify/os/OsUiV2SmSafety.lean` (`V2-T1..V2-T6` composing with `OsBootAccessExtracted` and `OsUiAccessExtracted`, `0 sorry`, wired into `make verify-os-ui` and `make verify`), backed by wrapper trace suite `V2-T7` and `>= 14` semantic mutation kills in `tests/os/run_os_ui_v2_sm_test.aln`.
 
 ---
 

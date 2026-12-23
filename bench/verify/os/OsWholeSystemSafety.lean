@@ -1,7 +1,7 @@
 -- @alien-proof: extracted
 /-
   OsWholeSystemSafety: universal Lean 4 theorems W1..W6 of the Whole-OS composed access layer, proved directly over
-  the mechanically extracted composition OsWholeSystemExtracted (generated from lib/os_whole_access.aln by
+  the mechanically extracted composition OsWholeSystemExtracted (generated from lib/os/whole_access.aln by
   build/alien-lean; docs/ALIEN-OS-PROVEN-ACCESS-COMPOSED-DESIGN.md Section 5.2). Per-kernel facts are transported
   through the definitional W5c bridges or stated over the per-kernel extracted modules directly.
   Init-only Lean 4, zero sorry, zero axiom, zero native_decide, 100% #print axioms audited.

@@ -136,47 +136,36 @@ private theorem isFixnumWord_iff_low3 (w : UInt64) :
   constructor
   · intro h i hi
     have hbv : w.toBitVec &&& (7 : UInt64).toBitVec = 0#64 := congrArg UInt64.toBitVec h
-    have hbit := congrArg (fun x => x.getLsbD i) hbv
-    simp only [BitVec.getLsbD_and, BitVec.getLsbD_zero] at hbit
+    have hbit := congrArg (fun x => x.getLsbD i) hbv; simp only [BitVec.getLsbD_and, BitVec.getLsbD_zero] at hbit
     have h7i : ((7 : UInt64).toBitVec).getLsbD i = true := by
-      have : i = 0 ∨ i = 1 ∨ i = 2 := by omega
+      have : i = 0 \/ i = 1 \/ i = 2 := by omega
       rcases this with rfl | rfl | rfl <;> decide
-    rw [h7i, Bool.and_true] at hbit
-    exact hbit
+    rw [h7i, Bool.and_true] at hbit; exact hbit
   · intro h
-    apply UInt64.toBitVec_inj.mp
-    change w.toBitVec &&& (7 : UInt64).toBitVec = 0#64
-    apply BitVec.eq_of_getLsbD_eq
-    intro i hi
-    simp only [BitVec.getLsbD_and, BitVec.getLsbD_zero]
-    by_cases h3 : i < 3
-    · rw [h i h3, Bool.false_and]
+    apply UInt64.toBitVec_inj.mp; change w.toBitVec &&& (7 : UInt64).toBitVec = 0#64; apply BitVec.eq_of_getLsbD_eq
+    intro i hi; simp only [BitVec.getLsbD_and, BitVec.getLsbD_zero]; by_cases h3 : i < 3
+    . rw [h i h3, Bool.false_and]
     · have h7i : ((7 : UInt64).toBitVec).getLsbD i = false := by
         rw [show ((7 : UInt64).toBitVec) = 7#64 from rfl, BitVec.getLsbD_ofNat]
         simp only [Nat.testBit, Nat.shiftRight_eq_div_pow]
         have hpow : 8 ≤ 2 ^ i := by
-          have : 2 ^ 3 ≤ 2 ^ i := Nat.pow_le_pow_right (by omega) (by omega)
-          simpa using this
-        have hdiv : 7 / 2 ^ i = 0 := Nat.div_eq_of_lt (by omega)
-        rw [hdiv]
+          have : 2 ^ 3 <= 2 ^ i := Nat.pow_le_pow_right (by omega) (by omega); simpa using this
+        have hdiv : 7 / 2 ^ i = 0 := Nat.div_eq_of_lt (by omega); rw [hdiv]
         simp
       rw [h7i, Bool.and_false]
 
 /-- Every encoded 61-bit fixnum has low 3-bit tag `0`. -/
 theorem encodeFixBV_isFixnumWord (v : BitVec 61) : isFixnumWord (encodeFixBV v) := by
-  rw [isFixnumWord_iff_low3]
-  intro i hi
-  simp only [encodeFixBV, UInt64.toBitVec_ofBitVec, BitVec.getLsbD_shiftLeft]
-  have hge : ¬ (3 ≤ i) := by omega
+  rw [isFixnumWord_iff_low3]; intro i hi; simp only [encodeFixBV, UInt64.toBitVec_ofBitVec, BitVec.getLsbD_shiftLeft]
+  have hge : Not (3 <= i) := by omega
   simp [hge]
 
 /-- Bijection (left inverse): decoding an encoded 61-bit fixnum recovers the exact `BitVec 61`. -/
 theorem decodeFixBV_encodeFixBV (v : BitVec 61) : decodeFixBV (encodeFixBV v) = v := by
-  apply BitVec.eq_of_getLsbD_eq
-  intro i hi
+  apply BitVec.eq_of_getLsbD_eq; intro i hi
   simp only [decodeFixBV, encodeFixBV, UInt64.toBitVec_ofBitVec, BitVec.getLsbD_setWidth,
              BitVec.getLsbD_ushiftRight, BitVec.getLsbD_shiftLeft]
-  have h1 : ¬ (3 + i < 3) := by omega
+  have h1 : Not (3 + i < 3) := by omega
   have h2 : 3 + i < 64 := by omega
   have h3 : 3 + i - 3 = i := by omega
   have h4 : i < 64 := by omega
@@ -185,14 +174,10 @@ theorem decodeFixBV_encodeFixBV (v : BitVec 61) : decodeFixBV (encodeFixBV v) = 
 /-- Bijection (right inverse): encoding a decoded low-tag-`0` word recovers the exact `UInt64`. -/
 theorem encodeFixBV_decodeFixBV (w : UInt64) (hw : isFixnumWord w) :
     encodeFixBV (decodeFixBV w) = w := by
-  apply UInt64.toBitVec_inj.mp
-  apply BitVec.eq_of_getLsbD_eq
-  intro i hi
+  apply UInt64.toBitVec_inj.mp; apply BitVec.eq_of_getLsbD_eq; intro i hi
   simp only [encodeFixBV, decodeFixBV, UInt64.toBitVec_ofBitVec, BitVec.getLsbD_shiftLeft,
              BitVec.getLsbD_setWidth, BitVec.getLsbD_ushiftRight]
-  by_cases h3 : i < 3
-  · have hlow := (isFixnumWord_iff_low3 w).mp hw i h3
-    simp [h3, hlow]
+  by_cases h3 : i < 3; . have hlow := (isFixnumWord_iff_low3 w).mp hw i h3; simp [h3, hlow]
   · have hsub : i - 3 < 61 := by omega
     have hsub64 : i - 3 < 64 := by omega
     have hadd : 3 + (i - 3) = i := by omega
@@ -200,39 +185,29 @@ theorem encodeFixBV_decodeFixBV (w : UInt64) (hw : isFixnumWord w) :
 
 /-- Every `BitVec 61` signed integer lies strictly inside `[-2^60, 2^60 - 1]`. -/
 theorem bv61_toInt_fits (v : BitVec 61) : isFixnumInt v.toInt := by
-  unfold isFixnumInt
-  have hlo : -(2 : Int) ^ (61 - 1) ≤ v.toInt := BitVec.le_toInt v
+  unfold isFixnumInt; have hlo : -(2 : Int) ^ (61 - 1) <= v.toInt := BitVec.le_toInt v
   have hhi : v.toInt < (2 : Int) ^ (61 - 1) := BitVec.toInt_lt (x := v)
   have hpow : (2 : Int) ^ (61 - 1) = FX_HALF := by decide
-  rw [hpow] at hlo hhi
-  exact ⟨hlo, hhi⟩
+  rw [hpow] at hlo hhi; exact .intro hlo hhi
 
 /-- `BitVec.toInt` of `BitVec.ofInt 61 n` agrees exactly with `fxWrap61 n`. -/
 theorem bv61_ofInt_toInt_eq_fxWrap61 (n : Int) :
     (BitVec.ofInt 61 n).toInt = fxWrap61 n := by
-  rw [BitVec.toInt_ofInt]
-  unfold fxWrap61 Int.bmod
-  dsimp only [FX_MOD, FX_HALF]
+  rw [BitVec.toInt_ofInt]; unfold fxWrap61 Int.bmod; dsimp only [FX_MOD, FX_HALF]
   have hpow : ((2 ^ 61 : Nat) : Int) = 2305843009213693952 := by decide
-  rw [hpow]
-  have hnonneg : 0 ≤ n % (2305843009213693952 : Int) := Int.emod_nonneg n (by decide)
-  have hlt : n % (2305843009213693952 : Int) < 2305843009213693952 :=
-    Int.emod_lt_of_pos n (by decide)
+  rw [hpow]; have hnonneg : 0 <= n % (2305843009213693952 : Int) := Int.emod_nonneg n (by decide)
+  have hlt : n % (2305843009213693952 : Int) < 2305843009213693952 := Int.emod_lt_of_pos n (by decide)
   split <;> split <;> omega
 
 /-- `fxWrap61` is the identity on any integer in `[-2^60, 2^60 - 1]`. -/
 theorem fxWrap61_of_fits {n : Int} (hn : isFixnumInt n) : fxWrap61 n = n := by
-  unfold isFixnumInt at hn
-  unfold fxWrap61
-  dsimp only [FX_HALF, FX_MOD] at hn ⊢
-  by_cases h0 : 0 ≤ n
+  unfold isFixnumInt at hn; unfold fxWrap61; dsimp only [FX_HALF, FX_MOD] at hn |-; by_cases h0 : 0 <= n
   · have hmod : n % (2305843009213693952 : Int) = n :=
       Int.emod_eq_of_lt h0 (by omega)
     rw [hmod]
     split <;> omega
   · have h1 : (n + 2305843009213693952) % (2305843009213693952 : Int) =
-              n + 2305843009213693952 :=
-      Int.emod_eq_of_lt (by omega) (by omega)
+              n + 2305843009213693952 := Int.emod_eq_of_lt (by omega) (by omega)
     have h2 : (n + 2305843009213693952) % (2305843009213693952 : Int) =
               n % (2305843009213693952 : Int) := Int.add_emod_right n 2305843009213693952
     have hmod : n % (2305843009213693952 : Int) = n + 2305843009213693952 := by omega
@@ -242,43 +217,35 @@ theorem fxWrap61_of_fits {n : Int} (hn : isFixnumInt n) : fxWrap61 n = n := by
 private theorem signExtend64_toNat_mod (a : BitVec 61) :
     (BitVec.signExtend 64 a).toNat % 2 ^ 61 = a.toNat := by
   have htr : BitVec.setWidth 61 (BitVec.signExtend 64 a) = a := by
-    apply BitVec.eq_of_getLsbD_eq
-    intro i hi
+    apply BitVec.eq_of_getLsbD_eq; intro i hi
     simp only [BitVec.getLsbD_setWidth, BitVec.getLsbD_signExtend, hi,
                show i < 64 by omega, decide_true, Bool.true_and, ite_true]
-  have h := congrArg BitVec.toNat htr
-  simpa [BitVec.toNat_setWidth] using h
+  have h := congrArg BitVec.toNat htr; simpa [BitVec.toNat_setWidth] using h
 
 /-- Encoding is a ring & bitwise homomorphism from `BitVec 61` into low-tag-`0` `UInt64` machine words. -/
 private theorem sar64_encodeFixBV_eq_signExtend (v : BitVec 61) :
     (sar64 (encodeFixBV v) 3).toBitVec = BitVec.signExtend 64 v := by
-  apply BitVec.eq_of_getLsbD_eq
-  intro i hi
+  apply BitVec.eq_of_getLsbD_eq; intro i hi
   simp only [sar64, encodeFixBV, UInt64.toBitVec_ofBitVec, BitVec.getLsbD_sshiftRight,
              BitVec.getLsbD_shiftLeft, BitVec.getLsbD_setWidth, BitVec.getLsbD_signExtend]
   have h3 : (3 : UInt64).toNat % 64 = 3 := by decide
-  rw [h3]
-  have hnot64 : ¬ (64 ≤ i) := by omega
+  rw [h3]; have hnot64 : Not (64 <= i) := by omega
   by_cases hlt : i < 61
   · have hsum : 3 + i < 64 := by omega
-    have hnot3 : ¬ (3 + i < 3) := by omega
+    have hnot3 : Not (3 + i < 3) := by omega
     have hsub : 3 + i - 3 = i := by omega
     simp [hi, hlt, hsum, hsub, hnot64, hnot3]
   · have hnot : ¬ (3 + i < 64) := by omega
     have hmsb : ((BitVec.setWidth 64 v) <<< 3).msb = v.msb := by
-      rw [BitVec.msb_eq_getLsbD_last, BitVec.msb_eq_getLsbD_last]
-      simp
+      rw [BitVec.msb_eq_getLsbD_last, BitVec.msb_eq_getLsbD_last]; simp
     simp [hi, hlt, hnot, hnot64, hmsb]
 
 theorem rawFxAdd_faithful (a b : BitVec 61) :
     rawFxAdd (encodeFixBV a) (encodeFixBV b) = encodeFixBV (a + b) := by
-  apply UInt64.toBitVec_inj.mp
-  apply BitVec.eq_of_toNat_eq
+  apply UInt64.toBitVec_inj.mp; apply BitVec.eq_of_toNat_eq
   simp only [rawFxAdd, encodeFixBV, UInt64.toBitVec_add, UInt64.toBitVec_ofBitVec,
              BitVec.toNat_add, BitVec.toNat_shiftLeft, BitVec.toNat_setWidth]
-  have ha : a.toNat < 2 ^ 61 := a.isLt
-  have hb : b.toNat < 2 ^ 61 := b.isLt
-  have h1 : a.toNat < 2 ^ 64 := by omega
+  have ha : a.toNat < 2 ^ 61 := a.isLt; have hb : b.toNat < 2 ^ 61 := b.isLt; have h1 : a.toNat < 2 ^ 64 := by omega
   have h2 : b.toNat < 2 ^ 64 := by omega
   have h3 : (a.toNat + b.toNat) % 2 ^ 61 < 2 ^ 64 := by
     have := Nat.mod_lt (a.toNat + b.toNat) (by decide : 0 < 2 ^ 61)
@@ -286,90 +253,66 @@ theorem rawFxAdd_faithful (a b : BitVec 61) :
   simp only [Nat.shiftLeft_eq, Nat.mod_eq_of_lt h1, Nat.mod_eq_of_lt h2, Nat.mod_eq_of_lt h3]
   have h64 : (2 : Nat) ^ 64 = 2 ^ 61 * 8 := by decide
   have h8 : (2 : Nat) ^ 3 = 8 := by decide
-  rw [h64, h8]
-  omega
+  rw [h64, h8]; omega
 
 theorem rawFxSub_faithful (a b : BitVec 61) :
     rawFxSub (encodeFixBV a) (encodeFixBV b) = encodeFixBV (a - b) := by
-  apply UInt64.toBitVec_inj.mp
-  apply BitVec.eq_of_toNat_eq
+  apply UInt64.toBitVec_inj.mp; apply BitVec.eq_of_toNat_eq
   simp only [rawFxSub, encodeFixBV, UInt64.toBitVec_sub, UInt64.toBitVec_ofBitVec,
              BitVec.toNat_sub, BitVec.toNat_shiftLeft, BitVec.toNat_setWidth]
-  have ha : a.toNat < 2 ^ 61 := a.isLt
-  have hb : b.toNat < 2 ^ 61 := b.isLt
-  have h1 : a.toNat < 2 ^ 64 := by omega
+  have ha : a.toNat < 2 ^ 61 := a.isLt; have hb : b.toNat < 2 ^ 61 := b.isLt; have h1 : a.toNat < 2 ^ 64 := by omega
   have h2 : b.toNat < 2 ^ 64 := by omega
   have h3 : (2 ^ 61 - b.toNat + a.toNat) % 2 ^ 61 < 2 ^ 64 := by
-    have := Nat.mod_lt (2 ^ 61 - b.toNat + a.toNat) (by decide : 0 < 2 ^ 61)
-    omega
+    have := Nat.mod_lt (2 ^ 61 - b.toNat + a.toNat) (by decide : 0 < 2 ^ 61); omega
   simp only [Nat.shiftLeft_eq, Nat.mod_eq_of_lt h1, Nat.mod_eq_of_lt h2, Nat.mod_eq_of_lt h3]
   have h64 : (2 : Nat) ^ 64 = 2 ^ 61 * 8 := by decide
   have h8 : (2 : Nat) ^ 3 = 8 := by decide
-  rw [h64, h8]
-  omega
+  rw [h64, h8]; omega
 
 theorem rawFxMul_faithful (a b : BitVec 61) :
     rawFxMul (encodeFixBV a) (encodeFixBV b) = encodeFixBV (a * b) := by
   apply UInt64.toBitVec_inj.mp
-  change (sar64 (encodeFixBV a) 3).toBitVec * ((BitVec.setWidth 64 b) <<< 3) =
-         (BitVec.setWidth 64 (a * b)) <<< 3
-  rw [sar64_encodeFixBV_eq_signExtend]
-  apply BitVec.eq_of_toNat_eq
-  simp only [BitVec.toNat_mul, BitVec.toNat_shiftLeft, BitVec.toNat_setWidth]
-  have hb : b.toNat < 2 ^ 61 := b.isLt
+  change (sar64 (encodeFixBV a) 3).toBitVec * ((BitVec.setWidth 64 b) <<< 3) = (BitVec.setWidth 64 (a * b)) <<< 3
+  rw [sar64_encodeFixBV_eq_signExtend]; apply BitVec.eq_of_toNat_eq
+  simp only [BitVec.toNat_mul, BitVec.toNat_shiftLeft, BitVec.toNat_setWidth]; have hb : b.toNat < 2 ^ 61 := b.isLt
   have hb64 : b.toNat < 2 ^ 64 := by omega
   have hab64 : a.toNat * b.toNat % 2 ^ 61 < 2 ^ 64 := by
-    have := Nat.mod_lt (a.toNat * b.toNat) (by decide : 0 < 2 ^ 61)
-    omega
-  simp only [Nat.shiftLeft_eq, Nat.mod_eq_of_lt hb64, Nat.mod_eq_of_lt hab64]
-  have h8 : (2 : Nat) ^ 3 = 8 := by decide
-  rw [h8]
-  have hmul8 : (b.toNat * 8) % 2 ^ 64 = b.toNat * 8 := Nat.mod_eq_of_lt (by omega)
-  rw [hmul8]
+    have := Nat.mod_lt (a.toNat * b.toNat) (by decide : 0 < 2 ^ 61); omega
+  simp only [Nat.shiftLeft_eq, Nat.mod_eq_of_lt hb64, Nat.mod_eq_of_lt hab64]; have h8 : (2 : Nat) ^ 3 = 8 := by decide
+  rw [h8]; have hmul8 : (b.toNat * 8) % 2 ^ 64 = b.toNat * 8 := Nat.mod_eq_of_lt (by omega); rw [hmul8]
   have hgoal : ∀ x y : Nat,
       (x * (y * 8)) % 2 ^ 64 = (((x % 2 ^ 61) * y) % 2 ^ 61) * 8 % 2 ^ 64 := by
-    intro x y
-    have h64 : (2 : Nat) ^ 64 = 2 ^ 61 * 8 := by decide
-    rw [h64, ← Nat.mul_assoc, Nat.mul_mod_mul_right, Nat.mul_mod_mul_right]
-    congr 1
+    intro x y; have h64 : (2 : Nat) ^ 64 = 2 ^ 61 * 8 := by decide
+    rw [h64, <- Nat.mul_assoc, Nat.mul_mod_mul_right, Nat.mul_mod_mul_right]; congr 1
     rw [Nat.mod_mod, Nat.mul_mod x y, Nat.mul_mod (x % 2 ^ 61) y, Nat.mod_mod]
   rw [hgoal (BitVec.signExtend 64 a).toNat b.toNat, signExtend64_toNat_mod]
 
 theorem rawFxAnd_faithful (a b : BitVec 61) :
     rawFxAnd (encodeFixBV a) (encodeFixBV b) = encodeFixBV (a &&& b) := by
-  apply UInt64.toBitVec_inj.mp
-  apply BitVec.eq_of_getLsbD_eq
-  intro i hi
+  apply UInt64.toBitVec_inj.mp; apply BitVec.eq_of_getLsbD_eq; intro i hi
   simp only [rawFxAnd, encodeFixBV, UInt64.toBitVec_and, UInt64.toBitVec_ofBitVec,
              BitVec.getLsbD_and, BitVec.getLsbD_shiftLeft, BitVec.getLsbD_setWidth]
-  by_cases h3 : i < 3
-  · simp [h3]
+  by_cases h3 : i < 3; . simp [h3]
   · have hsub : i - 3 < 61 := by omega
     have hsub64 : i - 3 < 64 := by omega
     simp [hi, h3, hsub, hsub64]
 
 theorem rawFxOr_faithful (a b : BitVec 61) :
     rawFxOr (encodeFixBV a) (encodeFixBV b) = encodeFixBV (a ||| b) := by
-  apply UInt64.toBitVec_inj.mp
-  apply BitVec.eq_of_getLsbD_eq
-  intro i hi
+  apply UInt64.toBitVec_inj.mp; apply BitVec.eq_of_getLsbD_eq; intro i hi
   simp only [rawFxOr, encodeFixBV, UInt64.toBitVec_or, UInt64.toBitVec_ofBitVec,
              BitVec.getLsbD_or, BitVec.getLsbD_shiftLeft, BitVec.getLsbD_setWidth]
-  by_cases h3 : i < 3
-  · simp [h3]
+  by_cases h3 : i < 3; . simp [h3]
   · have hsub : i - 3 < 61 := by omega
     have hsub64 : i - 3 < 64 := by omega
     simp [hi, h3, hsub, hsub64]
 
 theorem rawFxXor_faithful (a b : BitVec 61) :
     rawFxXor (encodeFixBV a) (encodeFixBV b) = encodeFixBV (a ^^^ b) := by
-  apply UInt64.toBitVec_inj.mp
-  apply BitVec.eq_of_getLsbD_eq
-  intro i hi
+  apply UInt64.toBitVec_inj.mp; apply BitVec.eq_of_getLsbD_eq; intro i hi
   simp only [rawFxXor, encodeFixBV, UInt64.toBitVec_xor, UInt64.toBitVec_ofBitVec,
              BitVec.getLsbD_xor, BitVec.getLsbD_shiftLeft, BitVec.getLsbD_setWidth]
-  by_cases h3 : i < 3
-  · simp [h3]
+  by_cases h3 : i < 3; . simp [h3]
   · have hsub : i - 3 < 61 := by omega
     have hsub64 : i - 3 < 64 := by omega
     simp [hi, h3, hsub, hsub64]
@@ -382,24 +325,20 @@ private theorem shiftMask63_encodeFixBV (s : BitVec 61) :
   have h2 : ((sar64 (encodeFixBV s) 3) &&& 63).toNat =
       ((BitVec.signExtend 64 s) &&& (63 : UInt64).toBitVec).toNat :=
     congrArg BitVec.toNat h1
-  rw [h2, BitVec.toNat_and]
-  have h63 : ((63 : UInt64).toBitVec).toNat = 2 ^ 6 - 1 := by decide
+  rw [h2, BitVec.toNat_and]; have h63 : ((63 : UInt64).toBitVec).toNat = 2 ^ 6 - 1 := by decide
   rw [h63, Nat.and_two_pow_sub_one_eq_mod]
   have hdvd : 64 ∣ 2 ^ 61 := by decide
-  rw [← signExtend64_toNat_mod s, Nat.mod_mod_of_dvd _ hdvd]
+  rw [<- signExtend64_toNat_mod s, Nat.mod_mod_of_dvd _ hdvd]
 
 theorem rawFxShl_faithful (a s : BitVec 61) :
     rawFxShl (encodeFixBV a) (encodeFixBV s) = encodeFixBV (fxShl61 a s) := by
   apply UInt64.toBitVec_inj.mp
   change ((BitVec.setWidth 64 a) <<< 3) <<< (((sar64 (encodeFixBV s) 3) &&& 63).toNat % 64) =
          (BitVec.setWidth 64 (a <<< (s.toNat % 64))) <<< 3
-  rw [shiftMask63_encodeFixBV, Nat.mod_mod]
-  apply BitVec.eq_of_getLsbD_eq
-  intro i hi
-  simp only [BitVec.getLsbD_shiftLeft, BitVec.getLsbD_setWidth]
-  by_cases hlt1 : i < s.toNat % 64
+  rw [shiftMask63_encodeFixBV, Nat.mod_mod]; apply BitVec.eq_of_getLsbD_eq; intro i hi
+  simp only [BitVec.getLsbD_shiftLeft, BitVec.getLsbD_setWidth]; by_cases hlt1 : i < s.toNat % 64
   · by_cases hlt3 : i < 3
-    · simp [hlt1, hlt3]
+    . simp [hlt1, hlt3]
     · have hlt2 : i - 3 < s.toNat % 64 := by omega
       simp [hlt1, hlt3, hlt2]
   · by_cases hlt3 : i < 3
@@ -424,25 +363,19 @@ theorem rawFxShr_faithful (a s : BitVec 61) :
          (BitVec.setWidth 64 (BitVec.sshiftRight a (s.toNat % 64))) <<< 3
   rw [sar64_encodeFixBV_eq_signExtend, shiftMask63_encodeFixBV, Nat.mod_mod]
   have h3 : (3 : UInt64).toNat % 64 = 3 := by decide
-  rw [h3]
-  apply BitVec.eq_of_getLsbD_eq
-  intro i hi
-  simp only [BitVec.getLsbD_shiftLeft, BitVec.getLsbD_setWidth,
-             BitVec.getLsbD_sshiftRight, BitVec.getLsbD_signExtend]
-  by_cases hlt3 : i < 3
-  · simp [hlt3]
+  rw [h3]; apply BitVec.eq_of_getLsbD_eq; intro i hi
+  simp only [BitVec.getLsbD_shiftLeft, BitVec.getLsbD_setWidth, BitVec.getLsbD_sshiftRight, BitVec.getLsbD_signExtend]
+  by_cases hlt3 : i < 3; . simp [hlt3]
   · have hsub64 : i - 3 < 64 := by omega
-    have hnot64 : ¬ (64 ≤ i - 3) := by omega
-    have hnot61 : ¬ (61 ≤ i - 3) := by omega
+    have hnot64 : Not (64 <= i - 3) := by omega
+    have hnot61 : Not (61 <= i - 3) := by omega
     have hmsb : (BitVec.signExtend 64 a).msb = a.msb := by
-      rw [BitVec.msb_eq_getLsbD_last, BitVec.getLsbD_signExtend]
-      simp
+      rw [BitVec.msb_eq_getLsbD_last, BitVec.getLsbD_signExtend]; simp
     by_cases hlt : s.toNat % 64 + (i - 3) < 61
     · have hlt64 : s.toNat % 64 + (i - 3) < 64 := by omega
       simp [hlt3, hsub64, hnot64, hnot61, hlt, hlt64]
     · by_cases hlt64 : s.toNat % 64 + (i - 3) < 64
-      · simp [hlt3, hsub64, hnot64, hnot61, hlt, hlt64]
-      · simp [hlt3, hsub64, hnot64, hnot61, hlt, hlt64, hmsb]
+      (. simp [hlt3, hsub64, hnot64, hnot61, hlt, hlt64]); . simp [hlt3, hsub64, hnot64, hnot61, hlt, hlt64, hmsb]
 
 
 /-! ============================================================================
@@ -702,67 +635,48 @@ def valRevAppend : OptVal → OptVal → OptVal
     Section 3: Core Algebraic, BitVec-61 & List Helper Lemmas
     ============================================================================ -/
 
-private theorem bv61_ofInt_toInt (v : BitVec 61) : BitVec.ofInt 61 v.toInt = v := by
-  exact BitVec.ofInt_toInt
+private theorem bv61_ofInt_toInt (v : BitVec 61) : BitVec.ofInt 61 v.toInt = v := by exact BitVec.ofInt_toInt
 
 private theorem ofInt_asInt_id {v : OptVal} (hv : isIntVal v) :
     ∃ n : Int, asInt? v = some n ∧ ofInt n = v := by
   cases v with
-  | fix bv =>
-    refine ⟨bv.toInt, rfl, ?_⟩
-    simp only [ofInt, bv61_toInt_fits bv, ↓reduceIte, bv61_ofInt_toInt]
-  | big n =>
-    simp only [isIntVal] at hv
-    refine ⟨n, rfl, ?_⟩
-    simp only [ofInt, hv, ↓reduceIte]
+  | fix bv => refine .intro bv.toInt (.intro rfl ?_); simp only [ofInt, bv61_toInt_fits bv, reduceIte, bv61_ofInt_toInt]
+  | big n => simp only [isIntVal] at hv; refine .intro n (.intro rfl ?_); simp only [ofInt, hv, reduceIte]
   | nil => simp [isIntVal] at hv
   | tVal => simp [isIntVal] at hv
   | pair _ _ => simp [isIntVal] at hv
   | other _ => simp [isIntVal] at hv
 
 private theorem asInt_ofInt (n : Int) : asInt? (ofInt n) = some n := by
-  unfold ofInt
-  split
-  · rename_i h
-    simp only [asInt?, bv61_ofInt_toInt_eq_fxWrap61, fxWrap61_of_fits h]
-  · rfl
+  unfold ofInt; split; (. rename_i h; simp only [asInt?, bv61_ofInt_toInt_eq_fxWrap61, fxWrap61_of_fits h]); . rfl
 
 private theorem ofInt_zero : ofInt 0 = ofFix 0 := by
   have h : isFixnumInt 0 := by decide
-  simp only [ofInt, ofFix, h, ↓reduceIte]
+  simp only [ofInt, ofFix, h, reduceIte]
 
 private theorem asInt_ofFix0 : asInt? (ofFix 0) = some 0 := by decide
 private theorem asInt_ofFix1 : asInt? (ofFix 1) = some 1 := by decide
 
 private theorem bv61_sub_add_cancel (a b : BitVec 61) : a - b + b = a := by
-  apply BitVec.eq_of_toNat_eq
-  simp only [BitVec.toNat_add, BitVec.toNat_sub]
-  have ha : a.toNat < 2 ^ 61 := a.isLt
-  have hb : b.toNat < 2 ^ 61 := b.isLt
-  omega
+  apply BitVec.eq_of_toNat_eq; simp only [BitVec.toNat_add, BitVec.toNat_sub]; have ha : a.toNat < 2 ^ 61 := a.isLt
+  have hb : b.toNat < 2 ^ 61 := b.isLt; omega
 
 private theorem bv61_add_sub_cancel (a b : BitVec 61) : a + b - b = a := by
-  apply BitVec.eq_of_toNat_eq
-  simp only [BitVec.toNat_sub, BitVec.toNat_add]
-  have ha : a.toNat < 2 ^ 61 := a.isLt
-  have hb : b.toNat < 2 ^ 61 := b.isLt
-  omega
+  apply BitVec.eq_of_toNat_eq; simp only [BitVec.toNat_sub, BitVec.toNat_add]; have ha : a.toNat < 2 ^ 61 := a.isLt
+  have hb : b.toNat < 2 ^ 61 := b.isLt; omega
 
 private theorem bv61_mul_2 (v : BitVec 61) : v * BitVec.ofInt 61 2 = fxShl61 v (BitVec.ofInt 61 1) := by
-  apply BitVec.eq_of_toNat_eq
-  have h2 : (BitVec.ofInt 61 2).toNat = 2 := by decide
+  apply BitVec.eq_of_toNat_eq; have h2 : (BitVec.ofInt 61 2).toNat = 2 := by decide
   have h1 : (BitVec.ofInt 61 1).toNat % 64 = 1 := by decide
   simp only [fxShl61, BitVec.toNat_mul, BitVec.toNat_shiftLeft, h2, h1, Nat.shiftLeft_eq]
 
 private theorem bv61_mul_4 (v : BitVec 61) : v * BitVec.ofInt 61 4 = fxShl61 v (BitVec.ofInt 61 2) := by
-  apply BitVec.eq_of_toNat_eq
-  have h4 : (BitVec.ofInt 61 4).toNat = 4 := by decide
+  apply BitVec.eq_of_toNat_eq; have h4 : (BitVec.ofInt 61 4).toNat = 4 := by decide
   have h2 : (BitVec.ofInt 61 2).toNat % 64 = 2 := by decide
   simp only [fxShl61, BitVec.toNat_mul, BitVec.toNat_shiftLeft, h4, h2, Nat.shiftLeft_eq]
 
 private theorem bv61_mul_8 (v : BitVec 61) : v * BitVec.ofInt 61 8 = fxShl61 v (BitVec.ofInt 61 3) := by
-  apply BitVec.eq_of_toNat_eq
-  have h8 : (BitVec.ofInt 61 8).toNat = 8 := by decide
+  apply BitVec.eq_of_toNat_eq; have h8 : (BitVec.ofInt 61 8).toNat = 8 := by decide
   have h3 : (BitVec.ofInt 61 3).toNat % 64 = 3 := by decide
   simp only [fxShl61, BitVec.toNat_mul, BitVec.toNat_shiftLeft, h8, h3, Nat.shiftLeft_eq]
 
@@ -770,14 +684,10 @@ private theorem valRevAppend_revAppend (xs acc : OptVal) (hxs : isProperList xs)
     valRevAppend (valRevAppend xs acc) .nil = valRevAppend acc xs := by
   induction hxs generalizing acc with
   | nil => rfl
-  | cons a d _ ih =>
-    simpa [valRevAppend] using ih (.pair a acc)
+  | cons a d _ ih => simpa [valRevAppend] using ih (.pair a acc)
 
 private theorem valReverse_reverse_proper {xs : OptVal} (hxs : isProperList xs) :
-    valReverse (valReverse xs) = xs := by
-  simp only [valReverse]
-  rw [valRevAppend_revAppend xs .nil hxs]
-  rfl
+    valReverse (valReverse xs) = xs := by simp only [valReverse]; rw [valRevAppend_revAppend xs .nil hxs]; rfl
 
 
 /-! ============================================================================
@@ -788,7 +698,7 @@ theorem isIntRes_of_isFixRes {r : EvalRes} (h : isFixRes r) : isIntRes r := by
   cases r with
   | trap => trivial
   | mv _ _ _ => exact False.elim h
-  | ok v => cases v <;> simp [isFixRes, isFixVal, isIntRes, isIntVal] at h ⊢
+  | ok v => cases v <;> simp [isFixRes, isFixVal, isIntRes, isIntVal] at h |-
 
 /-- Law 1 (`add-zero-r`): `(+ x 0) -> x` when `x : fix`. -/
 theorem law_add_zero_r_sound (rx : EvalRes) (hx : isFixRes rx) :
@@ -942,8 +852,7 @@ theorem law_fxadd_sub_cancel_sound (rx ry : EvalRes) (hx : isFixRes rx) (hy : is
   | mv _ _ _ => exact False.elim hx
   | ok vx =>
     cases vx with
-    | fix bx =>
-      simp only [evalFxSub, evalFxAdd, EvalRes.primary?, bv61_sub_add_cancel]
+    | fix bx => simp only [evalFxSub, evalFxAdd, EvalRes.primary?, bv61_sub_add_cancel]
     | _ => simp [isFixRes, isFixVal] at hx
 
 /-- Law 16 (`fxsub-add-cancel`): `(fx- (fx+ x y) y) -> x` when `x : fix`, `y` pure & `total-fix`. -/
@@ -955,8 +864,7 @@ theorem law_fxsub_add_cancel_sound (rx ry : EvalRes) (hx : isFixRes rx) (hy : is
   | mv _ _ _ => exact False.elim hx
   | ok vx =>
     cases vx with
-    | fix bx =>
-      simp only [evalFxAdd, evalFxSub, EvalRes.primary?, bv61_add_sub_cancel]
+    | fix bx => simp only [evalFxAdd, evalFxSub, EvalRes.primary?, bv61_add_sub_cancel]
     | _ => simp [isFixRes, isFixVal] at hx
 
 /-- Law 17 (`fxmul-one-r`): `(fx* x 1) -> x` when `x : fix`. -/
@@ -1042,15 +950,11 @@ theorem law_fxmul_2_l_sound (rx : EvalRes) :
   | trap => rfl
   | ok v =>
     cases v with
-    | fix bv =>
-      simp only [evalFxMul, evalFxShl, EvalRes.primary?, ofFix]
-      rw [BitVec.mul_comm, bv61_mul_2]
+    | fix bv => simp only [evalFxMul, evalFxShl, EvalRes.primary?, ofFix]; rw [BitVec.mul_comm, bv61_mul_2]
     | _ => rfl
   | mv v _ _ =>
     cases v with
-    | fix bv =>
-      simp only [evalFxMul, evalFxShl, EvalRes.primary?, ofFix]
-      rw [BitVec.mul_comm, bv61_mul_2]
+    | fix bv => simp only [evalFxMul, evalFxShl, EvalRes.primary?, ofFix]; rw [BitVec.mul_comm, bv61_mul_2]
     | _ => rfl
 
 /-- Law 25 (`fxmul-4-l`): `(fx* 4 x) -> (fxshl x 2)` unconditionally for ALL `EvalRes`. -/
@@ -1060,15 +964,11 @@ theorem law_fxmul_4_l_sound (rx : EvalRes) :
   | trap => rfl
   | ok v =>
     cases v with
-    | fix bv =>
-      simp only [evalFxMul, evalFxShl, EvalRes.primary?, ofFix]
-      rw [BitVec.mul_comm, bv61_mul_4]
+    | fix bv => simp only [evalFxMul, evalFxShl, EvalRes.primary?, ofFix]; rw [BitVec.mul_comm, bv61_mul_4]
     | _ => rfl
   | mv v _ _ =>
     cases v with
-    | fix bv =>
-      simp only [evalFxMul, evalFxShl, EvalRes.primary?, ofFix]
-      rw [BitVec.mul_comm, bv61_mul_4]
+    | fix bv => simp only [evalFxMul, evalFxShl, EvalRes.primary?, ofFix]; rw [BitVec.mul_comm, bv61_mul_4]
     | _ => rfl
 
 /-- Law 26 (`fxmul-8-l`): `(fx* 8 x) -> (fxshl x 3)` unconditionally for ALL `EvalRes`. -/
@@ -1078,15 +978,11 @@ theorem law_fxmul_8_l_sound (rx : EvalRes) :
   | trap => rfl
   | ok v =>
     cases v with
-    | fix bv =>
-      simp only [evalFxMul, evalFxShl, EvalRes.primary?, ofFix]
-      rw [BitVec.mul_comm, bv61_mul_8]
+    | fix bv => simp only [evalFxMul, evalFxShl, EvalRes.primary?, ofFix]; rw [BitVec.mul_comm, bv61_mul_8]
     | _ => rfl
   | mv v _ _ =>
     cases v with
-    | fix bv =>
-      simp only [evalFxMul, evalFxShl, EvalRes.primary?, ofFix]
-      rw [BitVec.mul_comm, bv61_mul_8]
+    | fix bv => simp only [evalFxMul, evalFxShl, EvalRes.primary?, ofFix]; rw [BitVec.mul_comm, bv61_mul_8]
     | _ => rfl
 
 /-- Law 27 (`fxand-zero-r`): `(fxand x 0) -> 0` when `x` is pure & `total-fix`. -/
@@ -1263,13 +1159,11 @@ theorem law_fxmul_distrib_sound (rx ry rz : EvalRes)
 
 /-- Law 44 (`if-true`): `(if t a b) -> a` unconditionally (even for trapping/impure `a`, `b`). -/
 theorem law_if_true_sound (ra rb : EvalRes) :
-    evalIf (.ok .tVal) ra rb = ra := by
-  rfl
+    evalIf (.ok .tVal) ra rb = ra := by rfl
 
 /-- Law 45 (`if-false`): `(if nil a b) -> b` unconditionally (even for trapping/impure `a`, `b`). -/
 theorem law_if_false_sound (ra rb : EvalRes) :
-    evalIf (.ok .nil) ra rb = rb := by
-  rfl
+    evalIf (.ok .nil) ra rb = rb := by rfl
 
 /-- Law 46 (`if-same`): `(if c a a) -> a` when `c` is pure & `total`. -/
 theorem law_if_same_sound (rc ra : EvalRes) (hc : isTotalRes rc) :
@@ -1279,23 +1173,19 @@ theorem law_if_same_sound (rc ra : EvalRes) (hc : isTotalRes rc) :
 
 /-- Law 47 (`and-true`): `(and t x) -> x` unconditionally. -/
 theorem law_and_true_sound (rx : EvalRes) :
-    evalAnd (.ok .tVal) rx = rx := by
-  rfl
+    evalAnd (.ok .tVal) rx = rx := by rfl
 
 /-- Law 48 (`and-false`): `(and nil x) -> nil` unconditionally (short-circuit never evaluates `x`). -/
 theorem law_and_false_sound (rx : EvalRes) :
-    evalAnd (.ok .nil) rx = .ok .nil := by
-  rfl
+    evalAnd (.ok .nil) rx = .ok .nil := by rfl
 
 /-- Law 49 (`or-false`): `(or nil x) -> x` unconditionally. -/
 theorem law_or_false_sound (rx : EvalRes) :
-    evalOr (.ok .nil) rx = rx := by
-  rfl
+    evalOr (.ok .nil) rx = rx := by rfl
 
 /-- Law 50 (`or-true`): `(or t x) -> t` unconditionally (short-circuit never evaluates `x`). -/
 theorem law_or_true_sound (rx : EvalRes) :
-    evalOr (.ok .tVal) rx = .ok .tVal := by
-  rfl
+    evalOr (.ok .tVal) rx = .ok .tVal := by rfl
 
 
 /-! ============================================================================
@@ -1309,8 +1199,7 @@ theorem reverse_reverse_structural (rxs : EvalRes) (hxs : isListRes rxs) :
   cases rxs with
   | trap => rfl
   | mv _ _ _ => exact False.elim hxs
-  | ok xs =>
-    simp only [evalReverse, EvalRes.primary?, valReverse_reverse_proper hxs]
+  | ok xs => simp only [evalReverse, EvalRes.primary?, valReverse_reverse_proper hxs]
 
 /-- Appending nil preserves structural equality and allocates a fresh
     spine for a nonempty list. This lemma supports the structural model. -/
@@ -1319,9 +1208,8 @@ theorem append_nil_right_structural (rxs : EvalRes) (hxs : isListRes rxs) :
   cases rxs with
   | trap => rfl
   | mv _ _ _ => exact False.elim hxs
-  | ok xs =>
-    simp only [evalAppend, EvalRes.primary?, valAppend]
-    exact congrArg EvalRes.ok (valReverse_reverse_proper hxs)
+  | ok xs => simp only [evalAppend, EvalRes.primary?,
+      valAppend]; exact congrArg EvalRes.ok (valReverse_reverse_proper hxs)
 
 /-- Law 51 (`append-nil-l`): `(append nil xs) -> xs` when `xs` is `total` (single-value). -/
 theorem law_append_nil_l_sound (rxs : EvalRes) (hxs : isTotalRes rxs) :
@@ -1571,8 +1459,7 @@ instance : SingleValPred isTotalRes where no_mv _ _ _ h := by rcases h with ⟨_
 theorem evalLet_congr {a a' : EvalRes} {f f' : OptVal → EvalRes}
     (ha : a = a') (hf : ∀ v, f v = f' v) :
     evalLet a f = evalLet a' f' := by
-  subst ha
-  cases a with
+  subst ha; cases a with
   | trap => rfl
   | ok v => exact hf v
   | mv v _ _ => exact hf v
@@ -1581,16 +1468,14 @@ theorem evalLet_congr_pred {P : EvalRes → Prop} [hP : SingleValPred P]
     {a a' : EvalRes} {f f' : OptVal → EvalRes}
     (ha : a = a') (hp : P a') (hf : ∀ v, P (.ok v) → f v = f' v) :
     evalLet a f = evalLet a' f' := by
-  subst ha
-  cases a with
+  subst ha; cases a with
   | trap => rfl
   | ok v => exact hf v hp
   | mv v v2 rest => exact False.elim (hP.no_mv v v2 rest hp)
 
 -- Strict CBV `.ok` promotion lemmas (inside `evalLet` body, any bound value is non-trapping)
 theorem isTotalFixRes_of_ok_isFixRes {v : OptVal} (h : isFixRes (.ok v)) : isTotalFixRes (.ok v) := by
-  cases v <;> simp [isFixRes, isFixVal] at h
-  exact ⟨_, rfl⟩
+  cases v <;> simp [isFixRes, isFixVal] at h; exact .intro _ rfl
 
 theorem isTotalIntRes_of_ok_isIntRes {v : OptVal} (h : isIntRes (.ok v)) : isTotalIntRes (.ok v) :=
   ⟨v, rfl, h⟩
@@ -1640,8 +1525,7 @@ theorem isFixRes_of_isTotalFixRes {r : EvalRes} (h : isTotalFixRes r) : isFixRes
   rcases h with ⟨v, rfl⟩; trivial
 
 theorem isFixRes_evalFxAdd (a b : EvalRes) : isFixRes (evalFxAdd a b) := by
-  simp only [evalFxAdd]
-  cases a.primary? with
+  simp only [evalFxAdd]; cases a.primary? with
   | none => trivial
   | some va =>
     cases b.primary? with
@@ -1649,8 +1533,7 @@ theorem isFixRes_evalFxAdd (a b : EvalRes) : isFixRes (evalFxAdd a b) := by
     | some vb => cases va <;> cases vb <;> trivial
 
 theorem isFixRes_evalFxSub (a b : EvalRes) : isFixRes (evalFxSub a b) := by
-  simp only [evalFxSub]
-  cases a.primary? with
+  simp only [evalFxSub]; cases a.primary? with
   | none => trivial
   | some va =>
     cases b.primary? with
@@ -1658,8 +1541,7 @@ theorem isFixRes_evalFxSub (a b : EvalRes) : isFixRes (evalFxSub a b) := by
     | some vb => cases va <;> cases vb <;> trivial
 
 theorem isFixRes_evalFxMul (a b : EvalRes) : isFixRes (evalFxMul a b) := by
-  simp only [evalFxMul]
-  cases a.primary? with
+  simp only [evalFxMul]; cases a.primary? with
   | none => trivial
   | some va =>
     cases b.primary? with
@@ -1667,8 +1549,7 @@ theorem isFixRes_evalFxMul (a b : EvalRes) : isFixRes (evalFxMul a b) := by
     | some vb => cases va <;> cases vb <;> trivial
 
 theorem isFixRes_evalFxAnd (a b : EvalRes) : isFixRes (evalFxAnd a b) := by
-  simp only [evalFxAnd]
-  cases a.primary? with
+  simp only [evalFxAnd]; cases a.primary? with
   | none => trivial
   | some va =>
     cases b.primary? with
@@ -1676,8 +1557,7 @@ theorem isFixRes_evalFxAnd (a b : EvalRes) : isFixRes (evalFxAnd a b) := by
     | some vb => cases va <;> cases vb <;> trivial
 
 theorem isFixRes_evalFxOr (a b : EvalRes) : isFixRes (evalFxOr a b) := by
-  simp only [evalFxOr]
-  cases a.primary? with
+  simp only [evalFxOr]; cases a.primary? with
   | none => trivial
   | some va =>
     cases b.primary? with
@@ -1685,8 +1565,7 @@ theorem isFixRes_evalFxOr (a b : EvalRes) : isFixRes (evalFxOr a b) := by
     | some vb => cases va <;> cases vb <;> trivial
 
 theorem isFixRes_evalFxXor (a b : EvalRes) : isFixRes (evalFxXor a b) := by
-  simp only [evalFxXor]
-  cases a.primary? with
+  simp only [evalFxXor]; cases a.primary? with
   | none => trivial
   | some va =>
     cases b.primary? with
@@ -1694,8 +1573,7 @@ theorem isFixRes_evalFxXor (a b : EvalRes) : isFixRes (evalFxXor a b) := by
     | some vb => cases va <;> cases vb <;> trivial
 
 theorem isFixRes_evalFxShl (a b : EvalRes) : isFixRes (evalFxShl a b) := by
-  simp only [evalFxShl]
-  cases a.primary? with
+  simp only [evalFxShl]; cases a.primary? with
   | none => trivial
   | some va =>
     cases b.primary? with
@@ -1703,8 +1581,7 @@ theorem isFixRes_evalFxShl (a b : EvalRes) : isFixRes (evalFxShl a b) := by
     | some vb => cases va <;> cases vb <;> trivial
 
 theorem isFixRes_evalFxShr (a b : EvalRes) : isFixRes (evalFxShr a b) := by
-  simp only [evalFxShr]
-  cases a.primary? with
+  simp only [evalFxShr]; cases a.primary? with
   | none => trivial
   | some va =>
     cases b.primary? with
@@ -1719,9 +1596,7 @@ theorem isFixRes_evalIf (c : EvalRes) {a b : EvalRes} (ha : isFixRes a) (hb : is
   | mv vc _ _ => cases vc <;> simp [evalIf] <;> assumption
 
 -- Closure lemmas for `isTotalIntRes` and `isIntRes`
-private theorem isIntVal_ofInt (n : Int) : isIntVal (ofInt n) := by
-  unfold ofInt
-  split <;> simp_all [isIntVal]
+private theorem isIntVal_ofInt (n : Int) : isIntVal (ofInt n) := by unfold ofInt; split <;> simp_all [isIntVal]
 
 theorem isTotalIntRes_ofInt (n : Int) : isTotalIntRes (.ok (ofInt n)) :=
   ⟨ofInt n, rfl, isIntVal_ofInt n⟩
@@ -1739,42 +1614,37 @@ theorem isTotalIntRes_evalAdd {a b : EvalRes} (ha : isTotalIntRes a) (hb : isTot
     isTotalIntRes (evalAdd a b) := by
   rcases ha with ⟨va, rfl, hva⟩; rcases hb with ⟨vb, rfl, hvb⟩
   rcases ofInt_asInt_id hva with ⟨na, hasa, _⟩; rcases ofInt_asInt_id hvb with ⟨nb, hasb, _⟩
-  simp only [evalAdd, EvalRes.primary?, hasa, hasb]
-  exact isTotalIntRes_ofInt (na + nb)
+  simp only [evalAdd, EvalRes.primary?, hasa, hasb]; exact isTotalIntRes_ofInt (na + nb)
 
 theorem isTotalIntRes_evalSub {a b : EvalRes} (ha : isTotalIntRes a) (hb : isTotalIntRes b) :
     isTotalIntRes (evalSub a b) := by
   rcases ha with ⟨va, rfl, hva⟩; rcases hb with ⟨vb, rfl, hvb⟩
   rcases ofInt_asInt_id hva with ⟨na, hasa, _⟩; rcases ofInt_asInt_id hvb with ⟨nb, hasb, _⟩
-  simp only [evalSub, EvalRes.primary?, hasa, hasb]
-  exact isTotalIntRes_ofInt (na - nb)
+  simp only [evalSub, EvalRes.primary?, hasa, hasb]; exact isTotalIntRes_ofInt (na - nb)
 
 theorem isTotalIntRes_evalMul {a b : EvalRes} (ha : isTotalIntRes a) (hb : isTotalIntRes b) :
     isTotalIntRes (evalMul a b) := by
   rcases ha with ⟨va, rfl, hva⟩; rcases hb with ⟨vb, rfl, hvb⟩
   rcases ofInt_asInt_id hva with ⟨na, hasa, _⟩; rcases ofInt_asInt_id hvb with ⟨nb, hasb, _⟩
-  simp only [evalMul, EvalRes.primary?, hasa, hasb]
-  exact isTotalIntRes_ofInt (na * nb)
+  simp only [evalMul, EvalRes.primary?, hasa, hasb]; exact isTotalIntRes_ofInt (na * nb)
 
 theorem isTotalIntRes_evalIf {c a b : EvalRes}
     (hc : isTotalRes c) (ha : isTotalIntRes a) (hb : isTotalIntRes b) :
     isTotalIntRes (evalIf c a b) := by
   rcases hc with ⟨vc, rfl⟩
-  cases vc <;> simp only [evalIf, isTruthyBool, ↓reduceIte, Bool.false_eq_true] <;> assumption
+  cases vc <;> simp only [evalIf, isTruthyBool, reduceIte, Bool.false_eq_true] <;> assumption
 
 theorem isIntRes_of_isTotalIntRes {r : EvalRes} (h : isTotalIntRes r) : isIntRes r := by
   rcases h with ⟨v, rfl, hv⟩; exact hv
 
 theorem isIntRes_evalAdd (a b : EvalRes) : isIntRes (evalAdd a b) := by
-  simp only [evalAdd]
-  cases a.primary? with
+  simp only [evalAdd]; cases a.primary? with
   | none => trivial
   | some va =>
     cases b.primary? with
     | none => trivial
     | some vb =>
-      dsimp only
-      cases asInt? va with
+      dsimp only; cases asInt? va with
       | none => trivial
       | some x =>
         cases asInt? vb with
@@ -1782,15 +1652,13 @@ theorem isIntRes_evalAdd (a b : EvalRes) : isIntRes (evalAdd a b) := by
         | some y => exact isIntVal_ofInt (x + y)
 
 theorem isIntRes_evalSub (a b : EvalRes) : isIntRes (evalSub a b) := by
-  simp only [evalSub]
-  cases a.primary? with
+  simp only [evalSub]; cases a.primary? with
   | none => trivial
   | some va =>
     cases b.primary? with
     | none => trivial
     | some vb =>
-      dsimp only
-      cases asInt? va with
+      dsimp only; cases asInt? va with
       | none => trivial
       | some x =>
         cases asInt? vb with
@@ -1798,15 +1666,13 @@ theorem isIntRes_evalSub (a b : EvalRes) : isIntRes (evalSub a b) := by
         | some y => exact isIntVal_ofInt (x - y)
 
 theorem isIntRes_evalMul (a b : EvalRes) : isIntRes (evalMul a b) := by
-  simp only [evalMul]
-  cases a.primary? with
+  simp only [evalMul]; cases a.primary? with
   | none => trivial
   | some va =>
     cases b.primary? with
     | none => trivial
     | some vb =>
-      dsimp only
-      cases asInt? va with
+      dsimp only; cases asInt? va with
       | none => trivial
       | some x =>
         cases asInt? vb with
@@ -1817,25 +1683,22 @@ theorem isIntRes_evalIf (c : EvalRes) {a b : EvalRes} (ha : isIntRes a) (hb : is
     isIntRes (evalIf c a b) := by
   cases c with
   | trap => trivial
-  | ok vc => cases vc <;> simp only [evalIf, isTruthyBool, ↓reduceIte, Bool.false_eq_true] <;> assumption
-  | mv vc _ _ => cases vc <;> simp only [evalIf, isTruthyBool, ↓reduceIte, Bool.false_eq_true] <;> assumption
+  | ok vc => cases vc <;> simp only [evalIf, isTruthyBool, reduceIte, Bool.false_eq_true] <;> assumption
+  | mv vc _ _ => cases vc <;> simp only [evalIf, isTruthyBool, reduceIte, Bool.false_eq_true] <;> assumption
 
 -- Closure lemmas for `isListRes`
 private theorem valRevAppend_proper (xs acc : OptVal) (hacc : isProperList acc) :
     isProperList (valRevAppend xs acc) := by
   induction xs generalizing acc with
-  | pair a d _ ihd =>
-    simpa [valRevAppend] using ihd (.pair a acc) (isProperList.cons a acc hacc)
-  | nil | fix _ | big _ | tVal | other _ =>
-    exact hacc
+  | pair a d _ ihd => simpa [valRevAppend] using ihd (.pair a acc) (isProperList.cons a acc hacc)
+  | nil | fix _ | big _ | tVal | other _ => exact hacc
 
 theorem isListRes_nil : isListRes (.ok .nil) := isProperList.nil
 
 theorem isListRes_evalCons (a : EvalRes) {d : EvalRes} (hd : isListRes d) :
     isListRes (evalCons a d) := by
   cases d with
-  | trap =>
-    cases a <;> trivial
+  | trap => cases a <;> trivial
   | mv _ _ _ => exact False.elim hd
   | ok vd =>
     cases a with
@@ -1852,8 +1715,7 @@ theorem isListRes_evalReverse (xs : EvalRes) : isListRes (evalReverse xs) := by
 theorem isListRes_evalAppend (a : EvalRes) {b : EvalRes} (hb : isListRes b) :
     isListRes (evalAppend a b) := by
   cases b with
-  | trap =>
-    cases a <;> trivial
+  | trap => cases a <;> trivial
   | mv _ _ _ => exact False.elim hb
   | ok vb =>
     cases a with
@@ -1881,17 +1743,17 @@ theorem isTotalListRes_nil : isTotalListRes (.ok .nil) := ⟨.nil, rfl, isProper
 theorem isTotalListRes_evalCons {a d : EvalRes} (ha : isTotalRes a) (hd : isTotalListRes d) :
     isTotalListRes (evalCons a d) := by
   rcases ha with ⟨va, rfl⟩; rcases hd with ⟨vd, rfl, hvd⟩
-  exact ⟨.pair va vd, rfl, isProperList.cons va vd hvd⟩
+  exact .intro (.pair va vd) (.intro rfl (isProperList.cons va vd hvd))
 
 theorem isTotalListRes_evalReverse {xs : EvalRes} (hxs : isTotalRes xs) :
     isTotalListRes (evalReverse xs) := by
   rcases hxs with ⟨v, rfl⟩
-  exact ⟨valReverse v, rfl, valRevAppend_proper v .nil isProperList.nil⟩
+  exact .intro (valReverse v) (.intro rfl (valRevAppend_proper v .nil isProperList.nil))
 
 theorem isTotalListRes_evalAppend {a b : EvalRes} (ha : isTotalRes a) (hb : isTotalListRes b) :
     isTotalListRes (evalAppend a b) := by
   rcases ha with ⟨va, rfl⟩; rcases hb with ⟨vb, rfl, hvb⟩
-  exact ⟨valAppend va vb, rfl, valRevAppend_proper (valReverse va) vb hvb⟩
+  exact .intro (valAppend va vb) (.intro rfl (valRevAppend_proper (valReverse va) vb hvb))
 
 theorem isTotalListRes_evalIf {c a b : EvalRes}
     (hc : isTotalRes c) (ha : isTotalListRes a) (hb : isTotalListRes b) :
@@ -1932,12 +1794,12 @@ theorem isTotalRes_evalNot {a : EvalRes} (ha : isTotalRes a) :
 theorem isTotalRes_evalAnd {a b : EvalRes} (ha : isTotalRes a) (hb : isTotalRes b) :
     isTotalRes (evalAnd a b) := by
   rcases ha with ⟨va, rfl⟩; rcases hb with ⟨vb, rfl⟩
-  cases va <;> simp [evalAnd] <;> exact ⟨_, rfl⟩
+  cases va <;> simp [evalAnd] <;> exact .intro _ rfl
 
 theorem isTotalRes_evalOr {a b : EvalRes} (ha : isTotalRes a) (hb : isTotalRes b) :
     isTotalRes (evalOr a b) := by
   rcases ha with ⟨va, rfl⟩; rcases hb with ⟨vb, rfl⟩
-  cases va <;> simp [evalOr] <;> exact ⟨_, rfl⟩
+  cases va <;> simp [evalOr] <;> exact .intro _ rfl
 
 theorem isTotalRes_evalIf {c a b : EvalRes}
     (hc : isTotalRes c) (ha : isTotalRes a) (hb : isTotalRes b) :
@@ -1981,31 +1843,31 @@ theorem isTotalRes_evalLt {a b : EvalRes} (ha : isTotalIntRes a) (hb : isTotalIn
     isTotalRes (evalLt a b) := by
   rcases ha with ⟨va, rfl, hva⟩; rcases hb with ⟨vb, rfl, hvb⟩
   rcases ofInt_asInt_id hva with ⟨na, hasa, _⟩; rcases ofInt_asInt_id hvb with ⟨nb, hasb, _⟩
-  simp only [evalLt, EvalRes.primary?, hasa, hasb]; exact ⟨_, rfl⟩
+  simp only [evalLt, EvalRes.primary?, hasa, hasb]; exact .intro _ rfl
 
 theorem isTotalRes_evalGt {a b : EvalRes} (ha : isTotalIntRes a) (hb : isTotalIntRes b) :
     isTotalRes (evalGt a b) := by
   rcases ha with ⟨va, rfl, hva⟩; rcases hb with ⟨vb, rfl, hvb⟩
   rcases ofInt_asInt_id hva with ⟨na, hasa, _⟩; rcases ofInt_asInt_id hvb with ⟨nb, hasb, _⟩
-  simp only [evalGt, EvalRes.primary?, hasa, hasb]; exact ⟨_, rfl⟩
+  simp only [evalGt, EvalRes.primary?, hasa, hasb]; exact .intro _ rfl
 
 theorem isTotalRes_evalLe {a b : EvalRes} (ha : isTotalIntRes a) (hb : isTotalIntRes b) :
     isTotalRes (evalLe a b) := by
   rcases ha with ⟨va, rfl, hva⟩; rcases hb with ⟨vb, rfl, hvb⟩
   rcases ofInt_asInt_id hva with ⟨na, hasa, _⟩; rcases ofInt_asInt_id hvb with ⟨nb, hasb, _⟩
-  simp only [evalLe, EvalRes.primary?, hasa, hasb]; exact ⟨_, rfl⟩
+  simp only [evalLe, EvalRes.primary?, hasa, hasb]; exact .intro _ rfl
 
 theorem isTotalRes_evalGe {a b : EvalRes} (ha : isTotalIntRes a) (hb : isTotalIntRes b) :
     isTotalRes (evalGe a b) := by
   rcases ha with ⟨va, rfl, hva⟩; rcases hb with ⟨vb, rfl, hvb⟩
   rcases ofInt_asInt_id hva with ⟨na, hasa, _⟩; rcases ofInt_asInt_id hvb with ⟨nb, hasb, _⟩
-  simp only [evalGe, EvalRes.primary?, hasa, hasb]; exact ⟨_, rfl⟩
+  simp only [evalGe, EvalRes.primary?, hasa, hasb]; exact .intro _ rfl
 
 theorem isTotalRes_evalNumEq {a b : EvalRes} (ha : isTotalIntRes a) (hb : isTotalIntRes b) :
     isTotalRes (evalNumEq a b) := by
   rcases ha with ⟨va, rfl, hva⟩; rcases hb with ⟨vb, rfl, hvb⟩
   rcases ofInt_asInt_id hva with ⟨na, hasa, _⟩; rcases ofInt_asInt_id hvb with ⟨nb, hasb, _⟩
-  simp only [evalNumEq, EvalRes.primary?, hasa, hasb]; exact ⟨_, rfl⟩
+  simp only [evalNumEq, EvalRes.primary?, hasa, hasb]; exact .intro _ rfl
 
 /-- Complete manifest of all 53 built-in e-graph rewrite law names in `tools/xa_opt.aln`
     (`xao-builtin-laws`), each paired 1-to-1 with a kernel-checked `law_<name>_sound` theorem. -/
@@ -2040,8 +1902,7 @@ def certifiedBuiltinLaws : List String :=
 @[simp] def allStepsCertified (used : List String) : Bool :=
   used.all isCertifiedRuleOrFold
 
-theorem certifiedBuiltinLaws_length : certifiedBuiltinLaws.length = 53 := by
-  decide
+theorem certifiedBuiltinLaws_length : certifiedBuiltinLaws.length = 53 := by decide
 
 theorem allLawsCertified_iff (used : List String) :
     allLawsCertified used = true ↔ ∀ s ∈ used, s ∈ certifiedBuiltinLaws := by

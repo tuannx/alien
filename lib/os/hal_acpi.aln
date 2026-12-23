@@ -1,0 +1,890 @@
+;;; lib/os/hal_acpi.aln -- Pure ACPI static-table parser and validator (no AML)
+;;;
+;;; Parses and validates RSDP (20-byte and v2+ extended checksums), SDT headers, Generic Address
+;;; Structures (for named register purposes only, with natural alignment, access width and aperture
+;;; checks), XSDT, MADT, MCFG, DMAR (DRHD/RMRR/ATSR/RHSA/ANDD/SATC + device scopes), FADT (reading
+;;; revision-dependent fields only when covered by Length), HPET and SPCR. Never parses AML.
+;;; Pure (--caps none --strict-types); imports result only.
+;;; Specification: docs/ALIEN-OS-HW-HAL-DESIGN.md (Section 7.1, Appendix C.4).
+
+(module os.hal_acpi
+  (export
+    ;; Constants
+    ACPI-SPACE-MEM ACPI-SPACE-IO
+    ACPI-GAS-PURPOSE-RESET ACPI-GAS-PURPOSE-PM1A-CNT ACPI-GAS-PURPOSE-PM1B-CNT
+    ACPI-GAS-PURPOSE-SLEEP-CTRL ACPI-GAS-PURPOSE-HPET ACPI-GAS-PURPOSE-SPCR
+    ACPI-FADT-FLAG-RESET-REG-SUP ACPI-FADT-FLAG-HW-REDUCED
+    ;; Data structures
+    AcpiAperture make-acpiaperture acpiaperture-p acpiaperture-space-id acpiaperture-base acpiaperture-size
+    AcpiRsdp make-acpirsdp acpirsdp-p acpirsdp-oem-id acpirsdp-revision acpirsdp-rsdt-addr
+    acpirsdp-length acpirsdp-xsdt-addr
+    AcpiSdtHeader make-acpisdtheader acpisdtheader-p acpisdtheader-signature acpisdtheader-length
+    acpisdtheader-revision acpisdtheader-checksum acpisdtheader-oem-id acpisdtheader-oem-table-id
+    acpisdtheader-oem-revision acpisdtheader-creator-id acpisdtheader-creator-revision
+    AcpiGas make-acpigas acpigas-p acpigas-space-id acpigas-bit-width acpigas-bit-offset
+    acpigas-access-size acpigas-address
+    AcpiXsdt make-acpixsdt acpixsdt-p acpixsdt-header acpixsdt-entries
+    AcpiMadtEntry make-acpimadtentry acpimadtentry-p acpimadtentry-kind acpimadtentry-length
+    acpimadtentry-id acpimadtentry-addr acpimadtentry-gsi acpimadtentry-flags acpimadtentry-uid
+    acpimadtentry-vgic-gsi acpimadtentry-gicr-base acpimadtentry-mpidr
+    AcpiMadt make-acpimadt acpimadt-p acpimadt-header acpimadt-local-apic-addr acpimadt-flags
+    acpimadt-entries
+    AcpiMcfgEntry make-acpimcfgentry acpimcfgentry-p acpimcfgentry-base-addr acpimcfgentry-segment
+    acpimcfgentry-start-bus acpimcfgentry-end-bus acpimcfgentry-eff-base acpimcfgentry-eff-size
+    AcpiMcfg make-acpimcfg acpimcfg-p acpimcfg-header acpimcfg-entries
+    AcpiDmarScope make-acpidmarscope acpidmarscope-p acpidmarscope-kind acpidmarscope-enum-id
+    acpidmarscope-start-bus acpidmarscope-path
+    AcpiDmarDrhd make-acpidmardrhd acpidmardrhd-p acpidmardrhd-flags acpidmardrhd-segment
+    acpidmardrhd-reg-base acpidmardrhd-reg-size acpidmardrhd-scopes
+    AcpiDmarRmrr make-acpidmarrmrr acpidmarrmrr-p acpidmarrmrr-segment acpidmarrmrr-base
+    acpidmarrmrr-limit acpidmarrmrr-scopes
+    AcpiDmar make-acpidmar acpidmar-p acpidmar-header acpidmar-host-addr-width acpidmar-flags
+    acpidmar-drhds acpidmar-rmrrs acpidmar-other-count
+    AcpiFadt make-acpifadt acpifadt-p acpifadt-header acpifadt-pm1a-cnt-blk acpifadt-pm1b-cnt-blk
+    acpifadt-pm1-cnt-len acpifadt-flags acpifadt-hw-reduced acpifadt-reset-reg-sup
+    acpifadt-reset-reg acpifadt-reset-value acpifadt-x-pm1a-cnt-blk acpifadt-x-pm1b-cnt-blk
+    acpifadt-sleep-control-reg
+    AcpiHpet make-acpihpet acpihpet-p acpihpet-header acpihpet-block-id acpihpet-base-address
+    acpihpet-number acpihpet-min-tick acpihpet-page-prot
+    AcpiSpcr make-acpispcr acpispcr-p acpispcr-header acpispcr-interface-type
+    acpispcr-base-address acpispcr-interrupt-type acpispcr-irq acpispcr-gsi
+    acpispcr-baud-rate acpispcr-parity acpispcr-stop-bits acpispcr-flow-control
+    acpispcr-terminal-type
+    ;; Functions
+    acpi-checksum-ok-p acpi-parse-rsdp acpi-parse-sdt-header
+    acpi-parse-gas acpi-validate-gas acpi-gas-in-apertures-p acpi-qualify-gas
+    acpi-parse-xsdt acpi-parse-madt acpi-parse-mcfg acpi-mcfg-check-apertures
+    acpi-parse-dmar acpi-parse-fadt acpi-fadt-check-apertures
+    acpi-parse-hpet acpi-parse-spcr)
+
+  (import result :as res)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants & data structures
+  ;; ---------------------------------------------------------------------------
+
+  ;; GAS address space ID for System Memory.
+  (def ACPI-SPACE-MEM () -> i64 0)
+  ;; GAS address space ID for System I/O.
+  (def ACPI-SPACE-IO () -> i64 1)
+  ;; Named GAS purpose: FADT RESET_REG.
+  (def ACPI-GAS-PURPOSE-RESET () -> i64 1)
+  ;; Named GAS purpose: FADT X_PM1a_CNT_BLK.
+  (def ACPI-GAS-PURPOSE-PM1A-CNT () -> i64 2)
+  ;; Named GAS purpose: FADT X_PM1b_CNT_BLK.
+  (def ACPI-GAS-PURPOSE-PM1B-CNT () -> i64 3)
+  ;; Named GAS purpose: FADT SLEEP_CONTROL_REG.
+  (def ACPI-GAS-PURPOSE-SLEEP-CTRL () -> i64 4)
+  ;; Named GAS purpose: HPET base address.
+  (def ACPI-GAS-PURPOSE-HPET () -> i64 5)
+  ;; Named GAS purpose: SPCR base address.
+  (def ACPI-GAS-PURPOSE-SPCR () -> i64 6)
+  ;; FADT flags bit 10: RESET_REG_SUP.
+  (def ACPI-FADT-FLAG-RESET-REG-SUP () -> i64 1024)
+  ;; FADT flags bit 20: HW_REDUCED_ACPI.
+  (def ACPI-FADT-FLAG-HW-REDUCED () -> i64 1048576)
+  ;; Upper bound on 52-bit physical addresses (2^52 - 1).
+  (def- MAX-PHYS () -> i64 4503599627370495)
+
+  ;; Permitted physical memory or I/O aperture supplied by the board map / boot minter.
+  (struct AcpiAperture (space-id i64) (base i64) (size i64))
+
+  ;; Validated Root System Description Pointer (v1 or v2+).
+  (struct AcpiRsdp (oem-id str) (revision i64) (rsdt-addr i64) (length i64) (xsdt-addr i64))
+
+  ;; Validated 36-byte common ACPI System Description Table header.
+  (struct AcpiSdtHeader
+    (signature str) (length i64) (revision i64) (checksum i64)
+    (oem-id str) (oem-table-id str) (oem-revision i64) (creator-id i64) (creator-revision i64))
+
+  ;; 12-byte ACPI Generic Address Structure.
+  (struct AcpiGas (space-id i64) (bit-width i64) (bit-offset i64) (access-size i64) (address i64))
+
+  ;; Parsed XSDT table with 64-bit physical table addresses.
+  (struct AcpiXsdt (header AcpiSdtHeader) (entries (vec i64)))
+
+  ;; Parsed MADT interrupt controller structure entry.
+  (struct AcpiMadtEntry
+    (kind i64) (length i64) (id i64) (addr i64) (gsi i64) (flags i64) (uid i64)
+    (vgic-gsi i64) (gicr-base i64) (mpidr i64))
+
+  ;; Parsed MADT (signature "APIC") table.
+  (struct AcpiMadt (header AcpiSdtHeader) (local-apic-addr i64) (flags i64) (entries (vec AcpiMadtEntry)))
+
+  ;; Parsed MCFG PCIe ECAM allocation entry with resolved effective physical range.
+  (struct AcpiMcfgEntry
+    (base-addr i64) (segment i64) (start-bus i64) (end-bus i64) (eff-base i64) (eff-size i64))
+
+  ;; Parsed MCFG table.
+  (struct AcpiMcfg (header AcpiSdtHeader) (entries (vec AcpiMcfgEntry)))
+
+  ;; Parsed DMAR device scope with PCI path pairs encoded as (dev << 8) | fn.
+  (struct AcpiDmarScope (kind i64) (enum-id i64) (start-bus i64) (path (vec i64)))
+
+  ;; Parsed DMAR Type 0 DRHD (DMA Remapping Hardware Unit Definition).
+  (struct AcpiDmarDrhd (flags i64) (segment i64) (reg-base i64) (reg-size i64) (scopes (vec AcpiDmarScope)))
+
+  ;; Parsed DMAR Type 1 RMRR (Reserved Memory Region Reporting).
+  (struct AcpiDmarRmrr (segment i64) (base i64) (limit i64) (scopes (vec AcpiDmarScope)))
+
+  ;; Parsed DMAR table.
+  (struct AcpiDmar
+    (header AcpiSdtHeader) (host-addr-width i64) (flags i64)
+    (drhds (vec AcpiDmarDrhd)) (rmrrs (vec AcpiDmarRmrr)) (other-count i64))
+
+  ;; Parsed FADT (signature "FACP") table with revision-gated extended register fields.
+  (struct AcpiFadt
+    (header AcpiSdtHeader) (pm1a-cnt-blk i64) (pm1b-cnt-blk i64) (pm1-cnt-len i64)
+    (flags i64) (hw-reduced bool) (reset-reg-sup bool)
+    (reset-reg (res/Option AcpiGas)) (reset-value i64)
+    (x-pm1a-cnt-blk (res/Option AcpiGas)) (x-pm1b-cnt-blk (res/Option AcpiGas))
+    (sleep-control-reg (res/Option AcpiGas)))
+
+  ;; Parsed HPET table.
+  (struct AcpiHpet
+    (header AcpiSdtHeader) (block-id i64) (base-address AcpiGas)
+    (number i64) (min-tick i64) (page-prot i64))
+
+  ;; Parsed SPCR (Serial Port Console Redirection) table.
+  (struct AcpiSpcr
+    (header AcpiSdtHeader) (interface-type i64) (base-address (res/Option AcpiGas))
+    (interrupt-type i64) (irq i64) (gsi i64) (baud-rate i64) (parity i64)
+    (stop-bits i64) (flow-control i64) (terminal-type i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Little-endian readers, checksums & range helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Read an unsigned 16-bit little-endian integer at offset off.
+  (def- read-u16-le ((buf str) (off i64)) -> i64
+    (bytes-u16-at buf off))
+
+  ;; Read an unsigned 32-bit little-endian integer at offset off.
+  (def- read-u32-le ((buf str) (off i64)) -> i64
+    (bytes-u32-at buf off))
+
+  ;; Read an unsigned 64-bit little-endian integer, or -1 if it overflows 60-bit fixnum.
+  (def- read-u64-le-raw ((buf str) (off i64)) -> i64
+    (let ((lo (bytes-u32-at buf off)) (hi (bytes-u32-at buf (fx+ off 4))))
+      (if (fx>= hi 268435456) -1 (fxor (fxshl hi 32) lo))))
+
+  ;; Sum bytes buf[pos..end) modulo 256 using 16-byte SWAR u32 word accumulation.
+  (def- checksum-loop ((buf str) (pos i64) (end i64) (acc i64)) -> i64
+    (cond
+      ((fx<= (fx+ pos 16) end)
+       (let* ((w0 (bytes-u32-at buf pos)) (w1 (bytes-u32-at buf (fx+ pos 4)))
+              (w2 (bytes-u32-at buf (fx+ pos 8))) (w3 (bytes-u32-at buf (fx+ pos 12)))
+              (s0 (fx+ (fx+ (fxand w0 16711935) (fxand w1 16711935))
+                       (fx+ (fxand w2 16711935) (fxand w3 16711935))))
+              (s1 (fx+ (fx+ (fxand (fxshr w0 8) 16711935) (fxand (fxshr w1 8) 16711935))
+                       (fx+ (fxand (fxshr w2 8) 16711935) (fxand (fxshr w3 8) 16711935))))
+              (s (fx+ s0 s1)))
+         (checksum-loop buf (fx+ pos 16) end (fx+ acc (fx+ (fxand s 65535) (fxshr s 16))))))
+      ((fx<= (fx+ pos 4) end)
+       (let* ((w (bytes-u32-at buf pos))
+              (s (fx+ (fxand w 16711935) (fxand (fxshr w 8) 16711935))))
+         (checksum-loop buf (fx+ pos 4) end (fx+ acc (fx+ (fxand s 65535) (fxshr s 16))))))
+      ((fx< pos end) (checksum-loop buf (fx+ pos 1) end (fx+ acc (byte buf pos))))
+      (t (fxand acc 255))))
+
+  ;; True when buf[off..off+n) lies inside buf and its byte sum modulo 256 is zero.
+  (def acpi-checksum-ok-p ((buf str) (off i64) (n i64)) -> bool
+    (if (or (fx< off 0) (fx< n 0) (fx> off (len buf)) (fx> n (fx- (len buf) off)))
+      nil
+      (fx= (checksum-loop buf off (fx+ off n) 0) 0)))
+
+  ;; True when 2-key entry a <= b lexicographically on (a[0], a[1]).
+  (def- ent-le-p ((a (vec i64)) (b (vec i64))) -> bool
+    (let ((a0 (at a 0)) (b0 (at b 0))) (or (fx< a0 b0) (and (fx= a0 b0) (fx<= (at a 1) (at b 1))))))
+
+  ;; Reverse-prepend rev onto tail in O(1) stack.
+  (def- rev-app-ents ((rev (list (vec i64))) (tail (list (vec i64)))) -> (list (vec i64))
+    (if (null rev) tail (rev-app-ents (cdr rev) (cons (car rev) tail))))
+
+  ;; Merge two ascending entry lists in O(1) stack.
+  (def- merge-ents ((a (list (vec i64))) (b (list (vec i64))) (acc (list (vec i64)))) -> (list (vec i64))
+    (cond ((null a) (rev-app-ents acc b))
+          ((null b) (rev-app-ents acc a))
+          ((ent-le-p (car a) (car b)) (merge-ents (cdr a) b (cons (car a) acc)))
+          (t (merge-ents a (cdr b) (cons (car b) acc)))))
+
+  ;; Pairwise-merge one bottom-up pass of sorted runs in O(1) stack.
+  (def- merge-runs-pass ((runs (list (list (vec i64)))) (acc (list (list (vec i64))))) -> (list (list (vec i64)))
+    (cond ((null runs) acc)
+          ((null (cdr runs)) (cons (car runs) acc))
+          (t (merge-runs-pass (cdr (cdr runs)) (cons (merge-ents (car runs) (car (cdr runs)) nil) acc)))))
+
+  ;; Bottom-up iterative merge sort over singleton runs in O(N log N) time and O(1) stack.
+  (def- sort-runs ((runs (list (list (vec i64))))) -> (list (vec i64))
+    (cond ((null runs) nil)
+          ((null (cdr runs)) (car runs))
+          (t (sort-runs (merge-runs-pass runs nil)))))
+
+  ;; True when sorted half-open intervals (key, lo, hi) contain any overlapping pair with equal key.
+  (def- runs-overlap-lt-p ((xs (list (vec i64))) (pk i64) (pe i64)) -> bool
+    (if (null xs) nil
+      (let* ((e (car xs)) (k (at e 0)) (lo (at e 1)) (hi (at e 2)))
+        (if (and (fx= k pk) (fx< lo pe)) t (runs-overlap-lt-p (cdr xs) k hi)))))
+
+  ;; True when sorted closed intervals (key, lo, hi) contain any overlapping pair with equal key.
+  (def- runs-overlap-le-p ((xs (list (vec i64))) (pk i64) (pe i64)) -> bool
+    (if (null xs) nil
+      (let* ((e (car xs)) (k (at e 0)) (lo (at e 1)) (hi (at e 2)))
+        (if (and (fx= k pk) (fx<= lo pe)) t (runs-overlap-le-p (cdr xs) k hi)))))
+
+  ;; True when [base, base + size) in space-id lies completely inside at least one permitted aperture.
+  (def- range-in-apertures-p ((space-id i64) (base i64) (size i64) (aps (vec AcpiAperture)) (i i64)) -> bool
+    (if (or (fx< base 0) (fx<= size 0) (fx>= i (len aps)))
+      nil
+      (let* ((a (at aps i)) (ab (acpiaperture-base a)) (as (acpiaperture-size a)))
+        (if (and (fx= (acpiaperture-space-id a) space-id) (fx>= ab 0) (fx> as 0)
+                 (fx>= base ab) (fx>= as size) (fx<= (fx- base ab) (fx- as size)))
+          t
+          (range-in-apertures-p space-id base size aps (fx+ i 1))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. RSDP & common SDT header parsing
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parse and validate an ACPI RSDP (20-byte checksum and, for revision >= 2, extended checksum over Length).
+  (def acpi-parse-rsdp ((buf str)) -> (res/Result AcpiRsdp str)
+    (let ((blen (len buf)))
+      (cond
+        ((fx< blen 20) (res/Err "ERR_CORRUPT: acpi: RSDP shorter than 20 bytes"))
+        ((not (string-eq-at buf 0 "RSD PTR ")) (res/Err "ERR_CORRUPT: acpi: bad RSDP signature"))
+        ((not (fx= (checksum-loop buf 0 20 0) 0)) (res/Err "ERR_CORRUPT: acpi: bad RSDP v1 checksum"))
+        (t
+         (let ((oem (sub buf 9 15)) (rev (byte buf 15)) (rsdt (read-u32-le buf 16)))
+           (cond
+             ((fx= rev 0)
+              (if (fx= rsdt 0)
+                (res/Err "ERR_CORRUPT: acpi: RSDP v1 has zero RsdtAddress")
+                (res/Ok (make-acpirsdp oem rev rsdt 20 0))))
+             ((fx= rev 1) (res/Err "ERR_CORRUPT: acpi: invalid RSDP revision 1"))
+             (t
+              (if (fx< blen 36)
+                (res/Err "ERR_CORRUPT: acpi: RSDP v2 shorter than 36 bytes")
+                (let ((rlen (read-u32-le buf 20)))
+                  (cond
+                    ((or (fx< rlen 36) (fx> rlen blen))
+                     (res/Err "ERR_CORRUPT: acpi: RSDP v2 length out of bounds"))
+                    ((not (fx= (checksum-loop buf 20 rlen 0) 0))
+                     (res/Err "ERR_CORRUPT: acpi: bad RSDP v2 extended checksum"))
+                    (t
+                     (let ((xsdt (read-u64-le-raw buf 24)))
+                       (cond
+                         ((fx< xsdt 0) (res/Err "ERR_CORRUPT: acpi: u64 overflows 60-bit fixnum"))
+                         ((or (fx= xsdt 0) (fx> xsdt (MAX-PHYS)))
+                          (res/Err "ERR_CORRUPT: acpi: invalid XsdtAddress"))
+                         (t (res/Ok (make-acpirsdp oem rev rsdt rlen xsdt))))))))))))))))
+
+  ;; Parse and validate a 36-byte ACPI SDT header and its full-table checksum over Length.
+  (def acpi-parse-sdt-header ((buf str)) -> (res/Result AcpiSdtHeader str)
+    (let ((blen (len buf)))
+      (if (fx< blen 36)
+        (res/Err "ERR_CORRUPT: acpi: table shorter than 36-byte SDT header")
+        (let ((tlen (read-u32-le buf 4)))
+          (cond
+            ((or (fx< tlen 36) (fx> tlen blen))
+             (res/Err "ERR_CORRUPT: acpi: table Length out of bounds"))
+            ((not (fx= (checksum-loop buf 0 tlen 0) 0))
+             (res/Err "ERR_CORRUPT: acpi: bad table checksum"))
+            (t
+             (res/Ok (make-acpisdtheader (sub buf 0 4) tlen (byte buf 8) (byte buf 9)
+                       (sub buf 10 16) (sub buf 16 24) (read-u32-le buf 24)
+                       (read-u32-le buf 28) (read-u32-le buf 32)))))))))
+
+  ;; Parse an SDT header and verify its 4-byte signature and minimum table length without extra signature copy.
+  (def- parse-sdt-expect ((buf str) (sig str) (min-len i64)) -> (res/Result AcpiSdtHeader str)
+    (let ((blen (len buf)))
+      (if (fx< blen 36)
+        (res/Err "ERR_CORRUPT: acpi: table shorter than 36-byte SDT header")
+        (let ((tlen (read-u32-le buf 4)))
+          (cond
+            ((or (fx< tlen 36) (fx> tlen blen))
+             (res/Err "ERR_CORRUPT: acpi: table Length out of bounds"))
+            ((not (fx= (checksum-loop buf 0 tlen 0) 0))
+             (res/Err "ERR_CORRUPT: acpi: bad table checksum"))
+            ((not (string-eq-at buf 0 sig))
+             (res/Err (cat "ERR_CORRUPT: acpi: unexpected signature, expected " sig)))
+            ((fx< tlen min-len)
+             (res/Err (cat "ERR_CORRUPT: acpi: " sig " table shorter than minimum header")))
+            (t
+             (res/Ok (make-acpisdtheader sig tlen (byte buf 8) (byte buf 9)
+                       (sub buf 10 16) (sub buf 16 24) (read-u32-le buf 24)
+                       (read-u32-le buf 28) (read-u32-le buf 32)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Generic Address Structure (GAS) parsing & validation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Decode a 12-byte GAS at buf[off..off+12).
+  (def acpi-parse-gas ((buf str) (off i64)) -> (res/Result AcpiGas str)
+    (if (or (fx< off 0) (fx> off (len buf)) (fx> 12 (fx- (len buf) off)))
+      (res/Err "ERR_CORRUPT: acpi: truncated GAS structure")
+      (let ((addr (read-u64-le-raw buf (fx+ off 4))))
+        (if (fx< addr 0)
+          (res/Err "ERR_CORRUPT: acpi: u64 overflows 60-bit fixnum")
+          (res/Ok (make-acpigas (byte buf off) (byte buf (fx+ off 1))
+                    (byte buf (fx+ off 2)) (byte buf (fx+ off 3)) addr))))))
+
+  ;; Convert GAS access_size (1..4) to byte width (1, 2, 4, 8), or 0 if invalid.
+  (def- gas-access-bytes ((access-size i64)) -> i64
+    (cond ((fx= access-size 1) 1) ((fx= access-size 2) 2) ((fx= access-size 3) 4) ((fx= access-size 4) 8) (t 0)))
+
+  ;; Validate a GAS for a named register purpose, returning "" when valid or an error string.
+  (def- validate-gas-err ((sp i64) (bw i64) (bo i64) (abytes i64) (addr i64) (purpose i64)) -> str
+    (let ((abits (fxshl abytes 3)))
+      (cond
+        ((or (fx< purpose 1) (fx> purpose 6)) "ERR_ARG: acpi: unknown GAS purpose")
+        ((fx<= addr 0) "ERR_CORRUPT: acpi: GAS address must be non-zero")
+        ((or (fx< bo 0) (fx<= bw 0)) "ERR_CORRUPT: acpi: GAS bit offset/width out of range")
+        ((fx= sp (ACPI-SPACE-MEM))
+         (cond
+           ((fx= abytes 0) "ERR_CORRUPT: acpi: memory GAS access size must be 8/16/32/64 bits")
+           ((not (fx= (fxand addr (fx- abytes 1)) 0)) "ERR_CORRUPT: acpi: memory GAS address not naturally aligned")
+           ((or (fx> addr (MAX-PHYS)) (fx> abytes (fx- (fx+ (MAX-PHYS) 1) addr)))
+            "ERR_CORRUPT: acpi: memory GAS address outside 52-bit physical space")
+           ((or (fx> bo abits) (fx> bw (fx- abits bo)))
+            "ERR_CORRUPT: acpi: memory GAS bit width/offset outside access size")
+           (t "")))
+        ((fx= sp (ACPI-SPACE-IO))
+         (cond
+           ((fx= purpose (ACPI-GAS-PURPOSE-HPET)) "ERR_CORRUPT: acpi: HPET GAS must be system memory")
+           ((or (fx= abytes 0) (fx= abytes 8)) "ERR_CORRUPT: acpi: I/O GAS access size must be 8/16/32 bits")
+           ((or (fx> addr 65535) (fx> abytes (fx- 65536 addr)))
+            "ERR_CORRUPT: acpi: I/O GAS address outside 16-bit port space")
+           ((or (fx> bo abits) (fx> bw (fx- abits bo)))
+            "ERR_CORRUPT: acpi: I/O GAS bit width/offset outside access size")
+           (t "")))
+        (t "ERR_CORRUPT: acpi: unsupported GAS address space"))))
+
+  ;; Validate a GAS for a named register purpose (memory alignment, access size, bit range, non-zero address).
+  (def acpi-validate-gas ((gas AcpiGas) (purpose i64)) -> (res/Result i64 str)
+    (let* ((abytes (gas-access-bytes (acpigas-access-size gas)))
+           (err (validate-gas-err (acpigas-space-id gas) (acpigas-bit-width gas)
+                  (acpigas-bit-offset gas) abytes (acpigas-address gas) purpose)))
+      (if (fx= (len err) 0) (res/Ok abytes) (res/Err err))))
+
+  ;; True when a validated GAS lies inside at least one permitted aperture of its address space.
+  (def acpi-gas-in-apertures-p ((gas AcpiGas) (apertures (vec AcpiAperture))) -> bool
+    (let ((abytes (gas-access-bytes (acpigas-access-size gas)))
+          (sp (acpigas-space-id gas)) (addr (acpigas-address gas)))
+      (if (or (fx= abytes 0) (fx<= addr 0) (and (not (fx= sp (ACPI-SPACE-MEM))) (not (fx= sp (ACPI-SPACE-IO)))))
+        nil
+        (range-in-apertures-p sp addr abytes apertures 0))))
+
+  ;; Validate a GAS for its named purpose, board-qualified address/bit-mask, and permitted apertures.
+  (def acpi-qualify-gas ((gas AcpiGas) (purpose i64) (expected-addr i64) (expected-mask i64)
+                         (apertures (vec AcpiAperture))) -> (res/Result bool str)
+    (match (acpi-validate-gas gas purpose)
+      ((res/Err e) (res/Err e))
+      ((res/Ok abytes)
+       (let ((bw (acpigas-bit-width gas)) (bo (acpigas-bit-offset gas)))
+         (cond
+           ((fx<= expected-addr 0)
+            (res/Err "ERR_ARG: acpi: missing board-qualified GAS address"))
+           ((or (fx= expected-mask 0) (fx< expected-mask -1))
+            (res/Err "ERR_ARG: acpi: missing or invalid board-qualified GAS bit mask"))
+           ((not (fx= (acpigas-address gas) expected-addr))
+            (res/Err "ERR_ARG: acpi: GAS address does not match board qualification"))
+           ((not (range-in-apertures-p (acpigas-space-id gas) (acpigas-address gas) abytes apertures 0))
+            (res/Err "ERR_ARG: acpi: GAS address outside permitted apertures"))
+           ((fx= expected-mask -1) (res/Ok t))
+           ((fx>= (fx+ bo bw) 60)
+            (res/Err "ERR_ARG: acpi: GAS bit mask exceeds board qualification"))
+           (t
+            (let ((gmask (fxshl (fx- (fxshl 1 bw) 1) bo)))
+              (if (not (fx= (fxand gmask expected-mask) gmask))
+                (res/Err "ERR_ARG: acpi: GAS bit mask exceeds board qualification")
+                (res/Ok t)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. XSDT & MADT parsers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parse and validate an XSDT table into its list of 64-bit physical table pointers.
+  (def acpi-parse-xsdt ((buf str)) -> (res/Result AcpiXsdt str)
+    (match (parse-sdt-expect buf "XSDT" 36)
+      ((res/Err e) (res/Err e))
+      ((res/Ok h)
+       (let ((tlen (acpisdtheader-length h)))
+         (if (not (fx= (fxand (fx- tlen 36) 7) 0))
+           (res/Err "ERR_CORRUPT: acpi: XSDT payload not multiple of 8 bytes")
+           (match (parse-xsdt-entries buf 36 tlen nil 0 (map))
+             ((res/Err e) (res/Err e))
+             ((res/Ok es) (res/Ok (make-acpixsdt h es)))))))))
+
+  ;; Fill a pre-allocated !vec of i64 backwards from a reversed list.
+  (def- fill-i64-vec ((v (!vec i64)) (xs (list i64)) (i i64)) -> (vec i64)
+    (if (null xs) v (fill-i64-vec (put v i (car xs)) (cdr xs) (fx- i 1))))
+
+  ;; Loop reading 64-bit physical pointers from XSDT in O(N), rejecting duplicates via hash map.
+  (def- parse-xsdt-entries ((buf str) (pos i64) (end i64) (acc (list i64)) (cnt i64) (seen (!map i64 bool)))
+        -> (res/Result (vec i64) str)
+    (if (fx>= pos end)
+      (res/Ok (if (null acc) (vec) (fill-i64-vec (vec-make cnt 0) acc (fx- cnt 1))))
+      (let ((addr (read-u64-le-raw buf pos)))
+        (cond
+          ((fx< addr 0) (res/Err "ERR_CORRUPT: acpi: u64 overflows 60-bit fixnum"))
+          ((or (fx= addr 0) (fx> addr (MAX-PHYS)))
+           (res/Err "ERR_CORRUPT: acpi: XSDT entry address out of range"))
+          ((has seen addr)
+           (res/Err "ERR_CORRUPT: acpi: duplicate XSDT entry"))
+          (t (parse-xsdt-entries buf (fx+ pos 8) end (cons addr acc) (fx+ cnt 1) (put seen addr t)))))))
+
+  ;; Minimum valid substructure length for a MADT entry type.
+  (def- madt-min-len ((kind i64)) -> i64
+    (cond
+      ((fx= kind 0) 8) ((fx= kind 1) 12) ((fx= kind 2) 10) ((fx= kind 4) 6)
+      ((fx= kind 5) 12) ((fx= kind 9) 16) ((fx= kind 11) 76) ((fx= kind 12) 24)
+      ((fx= kind 14) 16) ((fx= kind 15) 20) (t 2)))
+
+  ;; True when addr is a non-zero, 4 KiB-aligned 52-bit physical MMIO base.
+  (def- madt-mmio-ok-p ((addr i64)) -> bool
+    (and (fx> addr 0) (fx<= addr (MAX-PHYS)) (fx= (fxand addr 4095) 0)))
+
+  ;; Decode one validated MADT substructure entry at buf[pos..pos+elen).
+  (def- decode-madt-entry ((buf str) (pos i64) (kind i64) (elen i64)) -> (res/Result AcpiMadtEntry str)
+    (cond
+      ((fx= kind 0)
+       (res/Ok (make-acpimadtentry kind elen (byte buf (fx+ pos 3)) 0 0 (read-u32-le buf (fx+ pos 4))
+                 (byte buf (fx+ pos 2)) 0 0 0)))
+      ((fx= kind 1)
+       (let ((addr (read-u32-le buf (fx+ pos 4))))
+         (if (not (madt-mmio-ok-p addr))
+           (res/Err "ERR_CORRUPT: acpi: invalid MADT IOAPIC address")
+           (res/Ok (make-acpimadtentry kind elen (byte buf (fx+ pos 2)) addr
+                     (read-u32-le buf (fx+ pos 8)) 0 0 0 0 0)))))
+      ((fx= kind 2)
+       (res/Ok (make-acpimadtentry kind elen (byte buf (fx+ pos 3)) 0 (read-u32-le buf (fx+ pos 4))
+                 (read-u16-le buf (fx+ pos 8)) (byte buf (fx+ pos 2)) 0 0 0)))
+      ((fx= kind 4)
+       (res/Ok (make-acpimadtentry kind elen (byte buf (fx+ pos 5)) 0 0 (read-u16-le buf (fx+ pos 3))
+                 (byte buf (fx+ pos 2)) 0 0 0)))
+      ((fx= kind 5)
+       (let ((addr (read-u64-le-raw buf (fx+ pos 4))))
+         (cond
+           ((fx< addr 0) (res/Err "ERR_CORRUPT: acpi: u64 overflows 60-bit fixnum"))
+           ((not (madt-mmio-ok-p addr)) (res/Err "ERR_CORRUPT: acpi: invalid MADT LAPIC override address"))
+           (t (res/Ok (make-acpimadtentry kind elen 0 addr 0 0 0 0 0 0))))))
+      ((fx= kind 9)
+       (res/Ok (make-acpimadtentry kind elen (read-u32-le buf (fx+ pos 4)) 0 0
+                 (read-u32-le buf (fx+ pos 8)) (read-u32-le buf (fx+ pos 12)) 0 0 0)))
+      ((fx= kind 11)
+       (let ((addr (read-u64-le-raw buf (fx+ pos 32)))
+             (gicr-base (read-u64-le-raw buf (fx+ pos 60)))
+             (mpidr (read-u64-le-raw buf (fx+ pos 68))))
+         (cond
+           ((or (fx< addr 0) (fx< gicr-base 0) (fx< mpidr 0))
+            (res/Err "ERR_CORRUPT: acpi: u64 overflows 60-bit fixnum"))
+           ((or (and (fx> addr 0) (not (madt-mmio-ok-p addr)))
+                (and (fx> gicr-base 0) (not (madt-mmio-ok-p gicr-base))))
+            (res/Err "ERR_CORRUPT: acpi: invalid MADT GICC physical address"))
+           (t
+            (res/Ok (make-acpimadtentry kind elen (read-u32-le buf (fx+ pos 4)) addr
+                      (read-u32-le buf (fx+ pos 20)) (read-u32-le buf (fx+ pos 12))
+                      (read-u32-le buf (fx+ pos 8)) (read-u32-le buf (fx+ pos 56))
+                      gicr-base mpidr))))))
+      ((fx= kind 12)
+       (let ((addr (read-u64-le-raw buf (fx+ pos 8))))
+         (cond
+           ((fx< addr 0) (res/Err "ERR_CORRUPT: acpi: u64 overflows 60-bit fixnum"))
+           ((not (madt-mmio-ok-p addr)) (res/Err "ERR_CORRUPT: acpi: invalid MADT GICD address"))
+           (t (res/Ok (make-acpimadtentry kind elen (read-u32-le buf (fx+ pos 4)) addr 0
+                        (byte buf (fx+ pos 20)) 0 0 0 0))))))
+      ((fx= kind 14)
+       (let ((addr (read-u64-le-raw buf (fx+ pos 4))) (rlen (read-u32-le buf (fx+ pos 12))))
+         (cond
+           ((fx< addr 0) (res/Err "ERR_CORRUPT: acpi: u64 overflows 60-bit fixnum"))
+           ((or (not (madt-mmio-ok-p addr)) (fx<= rlen 0) (not (fx= (fxand rlen 4095) 0))
+                (fx> rlen (fx- (fx+ (MAX-PHYS) 1) addr)))
+            (res/Err "ERR_CORRUPT: acpi: invalid MADT GICR range"))
+           (t (res/Ok (make-acpimadtentry kind elen 0 addr 0 rlen 0 0 0 0))))))
+      ((fx= kind 15)
+       (let ((addr (read-u64-le-raw buf (fx+ pos 8))))
+         (cond
+           ((fx< addr 0) (res/Err "ERR_CORRUPT: acpi: u64 overflows 60-bit fixnum"))
+           ((not (madt-mmio-ok-p addr)) (res/Err "ERR_CORRUPT: acpi: invalid MADT GIC ITS address"))
+           (t (res/Ok (make-acpimadtentry kind elen (read-u32-le buf (fx+ pos 4)) addr 0 0 0 0 0 0))))))
+      (t (res/Ok (make-acpimadtentry kind elen 0 0 0 0 0 0 0 0)))))
+
+  ;; Fill a pre-allocated !vec of AcpiMadtEntry backwards from a reversed list.
+  (def- fill-madt-vec ((v (!vec AcpiMadtEntry)) (xs (list AcpiMadtEntry)) (i i64)) -> (vec AcpiMadtEntry)
+    (if (null xs) v (fill-madt-vec (put v i (car xs)) (cdr xs) (fx- i 1))))
+
+  ;; Loop parsing MADT substructures in O(N), rejecting duplicate GICD entries.
+  (def- parse-madt-entries ((buf str) (pos i64) (end i64) (seen-gicd bool)
+                            (acc (list AcpiMadtEntry)) (cnt i64))
+        -> (res/Result (vec AcpiMadtEntry) str)
+    (cond
+      ((fx= pos end)
+       (res/Ok (if (null acc) (vec) (fill-madt-vec (vec-make cnt (car acc)) (cdr acc) (fx- cnt 2)))))
+      ((fx> 2 (fx- end pos)) (res/Err "ERR_CORRUPT: acpi: truncated MADT substructure header"))
+      (t
+       (let ((kind (byte buf pos)) (elen (byte buf (fx+ pos 1))))
+         (cond
+           ((fx< elen (madt-min-len kind))
+            (res/Err "ERR_CORRUPT: acpi: MADT substructure shorter than minimum header"))
+           ((fx> elen (fx- end pos))
+            (res/Err "ERR_CORRUPT: acpi: MADT substructure past table end"))
+           ((and (fx= kind 12) seen-gicd)
+            (res/Err "ERR_CORRUPT: acpi: duplicate MADT GICD entry"))
+           (t
+            (match (decode-madt-entry buf pos kind elen)
+              ((res/Err e) (res/Err e))
+              ((res/Ok ent)
+               (parse-madt-entries buf (fx+ pos elen) end (or seen-gicd (fx= kind 12))
+                 (cons ent acc) (fx+ cnt 1))))))))))
+
+  ;; Parse and validate a MADT (signature "APIC") table.
+  (def acpi-parse-madt ((buf str)) -> (res/Result AcpiMadt str)
+    (match (parse-sdt-expect buf "APIC" 44)
+      ((res/Err e) (res/Err e))
+      ((res/Ok h)
+       (let ((lapic (read-u32-le buf 36)) (flags (read-u32-le buf 40)))
+         (match (parse-madt-entries buf 44 (acpisdtheader-length h) nil nil 0)
+           ((res/Err e) (res/Err e))
+           ((res/Ok es) (res/Ok (make-acpimadt h lapic flags es))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. MCFG parser & aperture/overlap validation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build singleton physical and (segment, bus) runs for O(N log N) MCFG conflict detection.
+  (def- mcfg-collect-runs ((es (vec AcpiMcfgEntry)) (i i64)
+                           (pr (list (list (vec i64)))) (br (list (list (vec i64)))))
+        -> (pair (list (list (vec i64))) (list (list (vec i64))))
+    (if (fx>= i (len es))
+      (cons pr br)
+      (let* ((e (at es i))
+             (eb (acpimcfgentry-eff-base e))
+             (ee (fx+ eb (acpimcfgentry-eff-size e))))
+        (mcfg-collect-runs es (fx+ i 1)
+          (cons (list (vec 0 eb ee)) pr)
+          (cons (list (vec (acpimcfgentry-segment e) (acpimcfgentry-start-bus e) (acpimcfgentry-end-bus e))) br)))))
+
+  ;; Verify no two MCFG entries overlap in physical address or (segment, bus) range in O(N log N).
+  (def- mcfg-check-conflicts ((es (vec AcpiMcfgEntry))) -> (res/Result bool str)
+    (if (fx<= (len es) 1)
+      (res/Ok t)
+      (let ((runs (mcfg-collect-runs es 0 nil nil)))
+        (if (or (runs-overlap-lt-p (sort-runs (car runs)) -1 0)
+                (runs-overlap-le-p (sort-runs (cdr runs)) -1 -1))
+          (res/Err "ERR_CORRUPT: acpi: overlapping or duplicate MCFG entry")
+          (res/Ok t)))))
+
+  ;; Parse and validate an MCFG table with resolved effective physical ECAM ranges.
+  (def acpi-parse-mcfg ((buf str)) -> (res/Result AcpiMcfg str)
+    (match (parse-sdt-expect buf "MCFG" 44)
+      ((res/Err e) (res/Err e))
+      ((res/Ok h)
+       (let ((tlen (acpisdtheader-length h)))
+         (if (not (fx= (fxand (fx- tlen 44) 15) 0))
+           (res/Err "ERR_CORRUPT: acpi: MCFG entry area not multiple of 16 bytes")
+           (match (parse-mcfg-entries buf 44 tlen nil 0)
+             ((res/Err e) (res/Err e))
+             ((res/Ok es)
+              (match (mcfg-check-conflicts es)
+                ((res/Err e) (res/Err e))
+                ((res/Ok _ok) (res/Ok (make-acpimcfg h es)))))))))))
+
+  ;; Loop parsing 16-byte MCFG allocation entries.
+  (def- parse-mcfg-entries ((buf str) (pos i64) (end i64) (acc (list AcpiMcfgEntry)) (cnt i64))
+        -> (res/Result (vec AcpiMcfgEntry) str)
+    (if (fx>= pos end)
+      (res/Ok (if (null acc) (vec) (fill-mcfg-vec (vec-make cnt (car acc)) (cdr acc) (fx- cnt 2))))
+      (let ((base (read-u64-le-raw buf pos)))
+        (if (fx< base 0)
+          (res/Err "ERR_CORRUPT: acpi: u64 overflows 60-bit fixnum")
+          (let* ((seg (read-u16-le buf (fx+ pos 8)))
+                 (sb (byte buf (fx+ pos 10))) (eb (byte buf (fx+ pos 11)))
+                 (eff-base (fx+ base (fxshl sb 20)))
+                 (eff-size (fxshl (fx+ (fx- eb sb) 1) 20)))
+            (cond
+              ((fx<= base 0) (res/Err "ERR_CORRUPT: acpi: MCFG zero base address"))
+              ((not (fx= (fxand base 1048575) 0)) (res/Err "ERR_CORRUPT: acpi: MCFG base not 1 MiB aligned"))
+              ((fx> sb eb) (res/Err "ERR_CORRUPT: acpi: MCFG start_bus exceeds end_bus"))
+              ((or (fx> base (MAX-PHYS)) (fx> eff-base (MAX-PHYS))
+                   (fx> eff-size (fx- (fx+ (MAX-PHYS) 1) eff-base)))
+               (res/Err "ERR_CORRUPT: acpi: MCFG effective range outside 52-bit physical space"))
+              (t
+               (parse-mcfg-entries buf (fx+ pos 16) end
+                 (cons (make-acpimcfgentry base seg sb eb eff-base eff-size) acc) (fx+ cnt 1)))))))))
+
+  ;; Fill a pre-allocated !vec of AcpiMcfgEntry backwards from a reversed list.
+  (def- fill-mcfg-vec ((v (!vec AcpiMcfgEntry)) (xs (list AcpiMcfgEntry)) (i i64)) -> (vec AcpiMcfgEntry)
+    (if (null xs) v (fill-mcfg-vec (put v i (car xs)) (cdr xs) (fx- i 1))))
+
+  ;; Validate that all MCFG effective ranges lie in permitted MMIO apertures with no overlaps or duplicates in O(N log N).
+  (def acpi-mcfg-check-apertures ((mcfg AcpiMcfg) (apertures (vec AcpiAperture))) -> (res/Result bool str)
+    (mcfg-ap-loop (acpimcfg-entries mcfg) apertures 0))
+
+  ;; Loop checking MCFG entry 52-bit/bus bounds and apertures, followed by O(N log N) conflict sweep.
+  (def- mcfg-ap-loop ((es (vec AcpiMcfgEntry)) (aps (vec AcpiAperture)) (i i64)) -> (res/Result bool str)
+    (if (fx>= i (len es))
+      (mcfg-check-conflicts es)
+      (let* ((e (at es i))
+             (eb (acpimcfgentry-eff-base e)) (esize (acpimcfgentry-eff-size e))
+             (sb (acpimcfgentry-start-bus e)) (ebus (acpimcfgentry-end-bus e)))
+        (cond
+          ;; eb > MAX-PHYS is implied: esize >= 1 and eb + esize <= 2^52.
+          ((or (fx< sb 0) (fx> ebus 255) (fx> sb ebus) (fx<= eb 0) (fx<= esize 0) (fx> esize (fx- 4503599627370496 eb)))
+           (res/Err "ERR_CORRUPT: acpi: MCFG effective range or bus range invalid"))
+          ((not (range-in-apertures-p 0 eb esize aps 0))
+           (res/Err "ERR_ARG: acpi: MCFG effective range outside permitted apertures"))
+          (t (mcfg-ap-loop es aps (fx+ i 1)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. DMAR parser (VT-d DRHD, RMRR, ATSR, RHSA, ANDD, SATC + device scopes)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parse and validate (dev <= 31, fn <= 7) pairs inside one DMAR device scope into a pre-allocated !vec.
+  (def- parse-scope-path ((buf str) (pos i64) (end i64) (idx i64) (acc (!vec i64))) -> (res/Result (vec i64) str)
+    (if (fx>= pos end)
+      (res/Ok acc)
+      (let ((dev (byte buf pos)) (fn (byte buf (fx+ pos 1))))
+        (if (or (fx> dev 31) (fx> fn 7))
+          (res/Err "ERR_CORRUPT: acpi: DMAR device scope dev/fn out of range")
+          (parse-scope-path buf (fx+ pos 2) end (fx+ idx 1) (put acc idx (fxor (fxshl dev 8) fn)))))))
+
+  ;; Fill a pre-allocated !vec of AcpiDmarScope backwards from a reversed list.
+  (def- fill-scope-vec ((v (!vec AcpiDmarScope)) (xs (list AcpiDmarScope)) (i i64)) -> (vec AcpiDmarScope)
+    (if (null xs) v (fill-scope-vec (put v i (car xs)) (cdr xs) (fx- i 1))))
+
+  ;; Parse DMAR device scope list in buf[pos..end), restricting scope types to [min-kind..max-kind].
+  (def- parse-dmar-scopes ((buf str) (pos i64) (end i64) (min-kind i64) (max-kind i64)
+                           (acc (list AcpiDmarScope)) (cnt i64))
+        -> (res/Result (vec AcpiDmarScope) str)
+    (cond
+      ((fx= pos end)
+       (res/Ok (if (null acc) (vec) (fill-scope-vec (vec-make cnt (car acc)) (cdr acc) (fx- cnt 2)))))
+      ((fx> 6 (fx- end pos)) (res/Err "ERR_CORRUPT: acpi: truncated DMAR device scope"))
+      (t
+       (let ((kind (byte buf pos)) (slen (byte buf (fx+ pos 1))))
+         (cond
+           ((or (fx< slen 8) (not (fx= (fxand (fx- slen 6) 1) 0)))
+            (res/Err "ERR_CORRUPT: acpi: invalid DMAR device scope length"))
+           ((fx> slen (fx- end pos))
+            (res/Err "ERR_CORRUPT: acpi: DMAR device scope past substructure end"))
+           ((or (fx< kind min-kind) (fx> kind max-kind))
+            (res/Err "ERR_CORRUPT: acpi: invalid DMAR device scope type"))
+           (t
+            (let ((eid (byte buf (fx+ pos 4))) (sbus (byte buf (fx+ pos 5)))
+                  (plen (fxshr (fx- slen 6) 1)))
+              (match (parse-scope-path buf (fx+ pos 6) (fx+ pos slen) 0 (vec-make plen 0))
+                ((res/Err e) (res/Err e))
+                ((res/Ok path)
+                 (parse-dmar-scopes buf (fx+ pos slen) end min-kind max-kind
+                   (cons (make-acpidmarscope kind eid sbus path) acc) (fx+ cnt 1)))))))))))
+
+  ;; Fill a pre-allocated !vec of AcpiDmarDrhd backwards from a reversed list.
+  (def- fill-drhd-vec ((v (!vec AcpiDmarDrhd)) (xs (list AcpiDmarDrhd)) (i i64)) -> (vec AcpiDmarDrhd)
+    (if (null xs) v (fill-drhd-vec (put v i (car xs)) (cdr xs) (fx- i 1))))
+
+  ;; Fill a pre-allocated !vec of AcpiDmarRmrr backwards from a reversed list.
+  (def- fill-rmrr-vec ((v (!vec AcpiDmarRmrr)) (xs (list AcpiDmarRmrr)) (i i64)) -> (vec AcpiDmarRmrr)
+    (if (null xs) v (fill-rmrr-vec (put v i (car xs)) (cdr xs) (fx- i 1))))
+
+  ;; Minimum valid length for a DMAR remapping structure type.
+  (def- dmar-min-len ((rtype i64)) -> i64
+    (cond
+      ((fx= rtype 0) 16) ((fx= rtype 1) 24) ((fx= rtype 2) 8)
+      ((fx= rtype 3) 20) ((fx= rtype 4) 9) ((fx= rtype 5) 8) (t 4)))
+
+  ;; Loop parsing DMAR remapping structures in O(N), then O(N log N) sorted DRHD/RMRR overlap sweeps.
+  (def- parse-dmar-loop ((buf str) (pos i64) (end i64) (drhds (list AcpiDmarDrhd)) (nd i64)
+                         (rmrrs (list AcpiDmarRmrr)) (nr i64)
+                         (inc-all (!map i64 bool))
+                         (drhd-runs (list (list (vec i64)))) (rmrr-runs (list (list (vec i64))))
+                         (other i64) (h AcpiSdtHeader) (haw i64) (dflags i64))
+        -> (res/Result AcpiDmar str)
+    (cond
+      ((fx= pos end)
+       (cond
+         ((runs-overlap-lt-p (sort-runs drhd-runs) -1 0)
+          (res/Err "ERR_CORRUPT: acpi: duplicate or overlapping DMAR DRHD register range"))
+         ((runs-overlap-lt-p (sort-runs rmrr-runs) -1 0)
+          (res/Err "ERR_CORRUPT: acpi: overlapping DMAR RMRR ranges"))
+         (t
+          (let ((dv (if (null drhds) (vec) (fill-drhd-vec (vec-make nd (car drhds)) (cdr drhds) (fx- nd 2))))
+                (rv (if (null rmrrs) (vec) (fill-rmrr-vec (vec-make nr (car rmrrs)) (cdr rmrrs) (fx- nr 2)))))
+            (res/Ok (make-acpidmar h haw dflags dv rv other))))))
+      ((fx> 4 (fx- end pos)) (res/Err "ERR_CORRUPT: acpi: truncated DMAR remapping header"))
+      (t
+       (let ((rtype (read-u16-le buf pos)) (rlen (read-u16-le buf (fx+ pos 2))))
+         (cond
+           ((fx< rlen (dmar-min-len rtype))
+            (res/Err "ERR_CORRUPT: acpi: DMAR substructure shorter than minimum header"))
+           ((fx> rlen (fx- end pos))
+            (res/Err "ERR_CORRUPT: acpi: DMAR substructure past table end"))
+           ((fx= rtype 0)
+            (let ((rbase (read-u64-le-raw buf (fx+ pos 8))))
+              (if (fx< rbase 0)
+                (res/Err "ERR_CORRUPT: acpi: u64 overflows 60-bit fixnum")
+                (let* ((fl (byte buf (fx+ pos 4))) (sz-pow (byte buf (fx+ pos 5)))
+                       (seg (read-u16-le buf (fx+ pos 6)))
+                       (rsz (if (fx<= sz-pow 12) (fxshl 4096 sz-pow) 0)))
+                  (cond
+                    ((or (fx> sz-pow 12) (fx<= rbase 0) (not (fx= (fxand rbase (fx- rsz 1)) 0))
+                         (fx> rbase (fx- (fx+ (MAX-PHYS) 1) rsz)))
+                     (res/Err "ERR_CORRUPT: acpi: invalid DMAR DRHD register base or size"))
+                    ((has inc-all seg)
+                     (res/Err "ERR_CORRUPT: acpi: DRHD after include-all DRHD for segment"))
+                    (t
+                     (match (parse-dmar-scopes buf (fx+ pos 16) (fx+ pos rlen)
+                              (if (fx= (fxand fl 1) 0) 1 3) 5 nil 0)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok scopes)
+                        (let (((ia2 (!map i64 bool))
+                               (if (not (fx= (fxand fl 1) 0)) (put inc-all seg t) inc-all)))
+                          (parse-dmar-loop buf (fx+ pos rlen) end
+                            (cons (make-acpidmardrhd fl seg rbase rsz scopes) drhds) (fx+ nd 1)
+                            rmrrs nr ia2 (cons (list (vec 0 rbase (fx+ rbase rsz))) drhd-runs) rmrr-runs
+                            other h haw dflags))))))))))
+           ((fx= rtype 1)
+            (let ((base (read-u64-le-raw buf (fx+ pos 8))) (lim (read-u64-le-raw buf (fx+ pos 16))))
+              (cond
+                ((or (fx< base 0) (fx< lim 0))
+                 (res/Err "ERR_CORRUPT: acpi: u64 overflows 60-bit fixnum"))
+                ((or (fx> base lim) (fx> lim (MAX-PHYS)))
+                 (res/Err "ERR_CORRUPT: acpi: invalid DMAR RMRR range"))
+                ((or (not (fx= (fxand base 4095) 0)) (not (fx= (fxand (fx+ lim 1) 4095) 0)))
+                 (res/Err "ERR_CORRUPT: acpi: DMAR RMRR range not 4 KiB aligned"))
+                (t
+                 (match (parse-dmar-scopes buf (fx+ pos 24) (fx+ pos rlen) 1 2 nil 0)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok scopes)
+                    (if (fx= (len scopes) 0)
+                      (res/Err "ERR_CORRUPT: acpi: DMAR RMRR requires at least one device scope")
+                      (parse-dmar-loop buf (fx+ pos rlen) end drhds nd
+                        (cons (make-acpidmarrmrr (read-u16-le buf (fx+ pos 6)) base lim scopes) rmrrs) (fx+ nr 1)
+                        inc-all drhd-runs (cons (list (vec 0 base (fx+ lim 1))) rmrr-runs)
+                        other h haw dflags))))))))
+           ((or (fx= rtype 2) (fx= rtype 5))
+            (match (parse-dmar-scopes buf (fx+ pos 8) (fx+ pos rlen) 1 5 nil 0)
+              ((res/Err e) (res/Err e))
+              ((res/Ok _scopes)
+               (parse-dmar-loop buf (fx+ pos rlen) end drhds nd rmrrs nr inc-all drhd-runs rmrr-runs
+                 (fx+ other 1) h haw dflags))))
+           (t (parse-dmar-loop buf (fx+ pos rlen) end drhds nd rmrrs nr inc-all drhd-runs rmrr-runs
+                (fx+ other 1) h haw dflags)))))))
+
+  ;; Parse and validate a DMAR table (DRHD, RMRR and other remapping structures with scopes).
+  (def acpi-parse-dmar ((buf str)) -> (res/Result AcpiDmar str)
+    (match (parse-sdt-expect buf "DMAR" 48)
+      ((res/Err e) (res/Err e))
+      ((res/Ok h)
+       (let ((haw (fx+ (byte buf 36) 1)) (flags (byte buf 37)))
+         (if (fx> haw 64)
+           (res/Err "ERR_CORRUPT: acpi: DMAR host address width exceeds 64")
+           (parse-dmar-loop buf 48 (acpisdtheader-length h) nil 0 nil 0 (map) nil nil 0 h haw flags))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. FADT, HPET & SPCR parsers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parse and validate an optional GAS field only when covered by table length; address 0 means absent.
+  (def- parse-opt-gas ((buf str) (tlen i64) (off i64) (purpose i64)) -> (res/Result (res/Option AcpiGas) str)
+    (if (fx< tlen (fx+ off 12))
+      (res/Ok (res/None))
+      (let ((addr (read-u64-le-raw buf (fx+ off 4))))
+        (cond
+          ((fx< addr 0) (res/Err "ERR_CORRUPT: acpi: u64 overflows 60-bit fixnum"))
+          ((fx= addr 0) (res/Ok (res/None)))
+          (t
+           (let* ((sp (byte buf off)) (bw (byte buf (fx+ off 1)))
+                  (bo (byte buf (fx+ off 2))) (as (byte buf (fx+ off 3)))
+                  (err (validate-gas-err sp bw bo (gas-access-bytes as) addr purpose)))
+             (if (fx= (len err) 0)
+               (res/Ok (res/Some (make-acpigas sp bw bo as addr)))
+               (res/Err err))))))))
+
+  ;; Parse and validate an FADT (signature "FACP") table, reading extended fields only when revision and Length cover them.
+  (def acpi-parse-fadt ((buf str)) -> (res/Result AcpiFadt str)
+    (match (parse-sdt-expect buf "FACP" 116)
+      ((res/Err e) (res/Err e))
+      ((res/Ok h)
+       (let* ((tlen (acpisdtheader-length h)) (rev (acpisdtheader-revision h))
+              (pm1a (read-u32-le buf 64)) (pm1b (read-u32-le buf 68))
+              (pm1-len (byte buf 89)) (flags (read-u32-le buf 112))
+              (hw-red (not (fx= (fxand flags (ACPI-FADT-FLAG-HW-REDUCED)) 0)))
+              (rst-sup (not (fx= (fxand flags (ACPI-FADT-FLAG-RESET-REG-SUP)) 0)))
+              (has-rst (and rst-sup (fx>= rev 2) (fx>= tlen 129)))
+              (rst-val (if has-rst (byte buf 128) 0)))
+         (cond
+           ((and (or (fx> pm1a 0) (fx> pm1b 0)) (fx< pm1-len 2))
+            (res/Err "ERR_CORRUPT: acpi: FADT PM1_CNT_LEN must be at least 2"))
+           ((or (and (fx> pm1a 0) (or (fx> pm1a 65535) (fx> pm1-len (fx- 65536 pm1a))))
+                (and (fx> pm1b 0) (or (fx> pm1b 65535) (fx> pm1-len (fx- 65536 pm1b)))))
+            (res/Err "ERR_CORRUPT: acpi: legacy PM1 control block exceeds 16-bit I/O space"))
+           (t
+            (match (parse-opt-gas buf (if has-rst tlen 0) 116 (ACPI-GAS-PURPOSE-RESET))
+              ((res/Err e) (res/Err e))
+              ((res/Ok rst-reg)
+               (match (parse-opt-gas buf (if (fx>= rev 2) tlen 0) 172 (ACPI-GAS-PURPOSE-PM1A-CNT))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok x-pm1a)
+                  (match (parse-opt-gas buf (if (fx>= rev 2) tlen 0) 184 (ACPI-GAS-PURPOSE-PM1B-CNT))
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok x-pm1b)
+                     (match (parse-opt-gas buf (if (fx>= rev 5) tlen 0) 244 (ACPI-GAS-PURPOSE-SLEEP-CTRL))
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok slp-ctrl)
+                        (res/Ok (make-acpifadt h pm1a pm1b pm1-len flags hw-red rst-sup
+                                  rst-reg rst-val x-pm1a x-pm1b slp-ctrl))))))))))))))))
+
+  ;; Validate all populated FADT control registers against the permitted apertures.
+  (def acpi-fadt-check-apertures ((fadt AcpiFadt) (apertures (vec AcpiAperture))) -> (res/Result bool str)
+    (cond
+      ((match (acpifadt-reset-reg fadt) ((res/Some g) (not (acpi-gas-in-apertures-p g apertures))) (_ nil))
+       (res/Err "ERR_ARG: acpi: FADT RESET_REG outside permitted apertures"))
+      ((match (acpifadt-x-pm1a-cnt-blk fadt) ((res/Some g) (not (acpi-gas-in-apertures-p g apertures))) (_ nil))
+       (res/Err "ERR_ARG: acpi: FADT X_PM1a_CNT_BLK outside permitted apertures"))
+      ((match (acpifadt-x-pm1b-cnt-blk fadt) ((res/Some g) (not (acpi-gas-in-apertures-p g apertures))) (_ nil))
+       (res/Err "ERR_ARG: acpi: FADT X_PM1b_CNT_BLK outside permitted apertures"))
+      ((match (acpifadt-sleep-control-reg fadt) ((res/Some g) (not (acpi-gas-in-apertures-p g apertures))) (_ nil))
+       (res/Err "ERR_ARG: acpi: FADT SLEEP_CONTROL_REG outside permitted apertures"))
+      (t
+       (let ((pm1a (acpifadt-pm1a-cnt-blk fadt))
+             (pm1b (acpifadt-pm1b-cnt-blk fadt))
+             (plen (acpifadt-pm1-cnt-len fadt)))
+         (cond
+           ((and (not (fx= pm1a 0))
+                 (or (fx< pm1a 0) (fx< plen 2) (fx> pm1a 65535) (fx> plen (fx- 65536 pm1a))))
+            (res/Err "ERR_CORRUPT: acpi: legacy PM1 control block exceeds 16-bit I/O space"))
+           ((and (not (fx= pm1b 0))
+                 (or (fx< pm1b 0) (fx< plen 2) (fx> pm1b 65535) (fx> plen (fx- 65536 pm1b))))
+            (res/Err "ERR_CORRUPT: acpi: legacy PM1 control block exceeds 16-bit I/O space"))
+           ((and (fx> pm1a 0) (not (range-in-apertures-p 1 pm1a plen apertures 0)))
+            (res/Err "ERR_ARG: acpi: FADT PM1a_CNT_BLK outside permitted apertures"))
+           ((and (fx> pm1b 0) (not (range-in-apertures-p 1 pm1b plen apertures 0)))
+            (res/Err "ERR_ARG: acpi: FADT PM1b_CNT_BLK outside permitted apertures"))
+           (t (res/Ok t)))))))
+
+  ;; Parse and validate an HPET table, requiring a valid System Memory GAS.
+  (def acpi-parse-hpet ((buf str)) -> (res/Result AcpiHpet str)
+    (match (parse-sdt-expect buf "HPET" 56)
+      ((res/Err e) (res/Err e))
+      ((res/Ok h)
+       (let ((addr (read-u64-le-raw buf 44)))
+         (if (fx< addr 0)
+           (res/Err "ERR_CORRUPT: acpi: u64 overflows 60-bit fixnum")
+           (let* ((sp (byte buf 40)) (bw (byte buf 41)) (bo (byte buf 42)) (as (byte buf 43))
+                  (err (validate-gas-err sp bw bo (gas-access-bytes as) addr (ACPI-GAS-PURPOSE-HPET))))
+             (if (fx= (len err) 0)
+               (res/Ok (make-acpihpet h (read-u32-le buf 36) (make-acpigas sp bw bo as addr)
+                         (byte buf 52) (read-u16-le buf 53) (byte buf 55)))
+               (res/Err err))))))))
+
+  ;; Parse and validate an SPCR table, validating Base Address GAS when non-zero.
+  (def acpi-parse-spcr ((buf str)) -> (res/Result AcpiSpcr str)
+    (match (parse-sdt-expect buf "SPCR" 80)
+      ((res/Err e) (res/Err e))
+      ((res/Ok h)
+       (match (parse-opt-gas buf (acpisdtheader-length h) 40 (ACPI-GAS-PURPOSE-SPCR))
+         ((res/Err e) (res/Err e))
+         ((res/Ok gas-opt)
+          (res/Ok (make-acpispcr h (byte buf 36) gas-opt (byte buf 52) (byte buf 53)
+                    (read-u32-le buf 54) (byte buf 58) (byte buf 59) (byte buf 60)
+                    (byte buf 61) (byte buf 62)))))))))

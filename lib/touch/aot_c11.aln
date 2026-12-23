@@ -110,7 +110,7 @@
          (eval-int-arg-boxed e env st)))
       ((fe/MEPrim op args)
        (cond
-         ((equal op "vec-len") (eval-int-vec-len args env st))
+         ((equal op "vec-len") (eval-int-rt-call "am_rt_vec_len(ctx, " (nth 0 args) env st))
          ((equal op "mob-min") (eval-int-mob-mm "<" args env st))
          ((equal op "mob-max") (eval-int-mob-mm ">" args env st))
          ((equal op "mob-abs") (eval-int-mob-abs args env st))
@@ -118,12 +118,12 @@
          (t (eval-int-arg-boxed e env st))))
       ((fe/MEStrOp op args)
        (cond
-         ((equal op "byte-len") (eval-int-str-len "am_rt_str_byte_len" args env st))
-         ((equal op "codepoints") (eval-int-str-len "am_rt_str_codepoints" args env st))
+         ((equal op "byte-len") (eval-int-rt-call "am_rt_str_byte_len(ctx, " (nth 0 args) env st))
+         ((equal op "codepoints") (eval-int-rt-call "am_rt_str_codepoints(ctx, " (nth 0 args) env st))
          (t (eval-int-arg-boxed e env st))))
       ((fe/MEStructGet obj fidx _)
        (if (= fidx 255)
-         (eval-int-struct-tag obj env st)
+         (eval-int-rt-call "(int64_t)am_rt_struct_tag_of(ctx, " obj env st)
          (eval-int-arg-boxed e env st)))
       (_ (eval-int-arg-boxed e env st))))
 
@@ -182,44 +182,17 @@
                  (res (emit-int-arith-op op (cdr u1) (cdr u2) (car u2))))
             (res/Ok (cons (car res) (IntRaw (cdr res))))))))))
 
-  ;; Evaluate (vec-len v) directly into a raw int64_t temp.
-  (def- eval-int-vec-len ((args (list fe/MirExpr)) (env (list (pair str str))) (st ce/EmitSt))
+  ;; Evaluate (vec-len v), (str-byte-len s), (str-codepoints s) or a raw struct type_tag (fidx == 255)
+  ;; directly into a raw int64_t temp; call is the runtime call prefix up to the operand.
+  (def- eval-int-rt-call ((call str) (e fe/MirExpr) (env (list (pair str str))) (st ce/EmitSt))
                          -> (res/Result (pair ce/EmitSt IntArg) (pair i64 str))
-    (match (lower-expr (nth 0 args) env st nil)
+    (match (lower-expr e env st nil)
       ((ce/LowErr c m) (res/Err (cons c m)))
-      ((ce/LowOk st1 vex)
+      ((ce/LowOk st1 ex)
        (let* ((fr (ce/fresh-tmp st1))
               (st2 (car fr))
               (rn (cdr fr))
-              (st3 (ce/emit-line st2 (cat "int64_t " rn " = am_rt_vec_len(ctx, " vex ", &err);")))
-              (st4 (ce/emit-err-check st3)))
-         (res/Ok (cons st4 (IntRaw rn)))))))
-
-  ;; Evaluate (str-byte-len s) / (str-codepoints s) directly into a raw int64_t temp.
-  (def- eval-int-str-len ((rt-fn str) (args (list fe/MirExpr))
-                          (env (list (pair str str))) (st ce/EmitSt))
-                         -> (res/Result (pair ce/EmitSt IntArg) (pair i64 str))
-    (match (lower-expr (nth 0 args) env st nil)
-      ((ce/LowErr c m) (res/Err (cons c m)))
-      ((ce/LowOk st1 sex)
-       (let* ((fr (ce/fresh-tmp st1))
-              (st2 (car fr))
-              (rn (cdr fr))
-              (st3 (ce/emit-line st2 (cat "int64_t " rn " = " rt-fn "(ctx, " sex ", &err);")))
-              (st4 (ce/emit-err-check st3)))
-         (res/Ok (cons st4 (IntRaw rn)))))))
-
-  ;; Evaluate raw struct type_tag extraction (fidx == 255) into a raw int64_t temp.
-  (def- eval-int-struct-tag ((obj fe/MirExpr) (env (list (pair str str))) (st ce/EmitSt))
-                            -> (res/Result (pair ce/EmitSt IntArg) (pair i64 str))
-    (match (lower-expr obj env st nil)
-      ((ce/LowErr c m) (res/Err (cons c m)))
-      ((ce/LowOk st1 oex)
-       (let* ((fr (ce/fresh-tmp st1))
-              (st2 (car fr))
-              (rn (cdr fr))
-              (st3 (ce/emit-line st2 (cat "int64_t " rn " = (int64_t)am_rt_struct_tag_of(ctx, "
-                                       oex ", &err);")))
+              (st3 (ce/emit-line st2 (cat "int64_t " rn " = " call ex ", &err);")))
               (st4 (ce/emit-err-check st3)))
          (res/Ok (cons st4 (IntRaw rn)))))))
 
@@ -374,8 +347,8 @@
       ((fe/MEIf ce te ee) (lower-if ce te ee env st in-tail))
       ((fe/MECase sc arms def-e) (lower-case sc arms def-e env st in-tail))
       ((fe/MEMatch sc arms) (lower-match sc arms env st in-tail))
-      ((fe/MEAnd es) (lower-and es env st))
-      ((fe/MEOr es) (lower-or es env st))
+      ((fe/MEAnd es) (lower-sc es env st "AM_TRUE" "AM_FALSE" ""))
+      ((fe/MEOr es) (lower-sc es env st "AM_NIL" "AM_NIL" "!"))
       ((fe/MENot a)
        (match (lower-expr a env st nil)
          ((ce/LowErr c m) (ce/LowErr c m))
@@ -655,21 +628,23 @@
       st
       (close-c-blocks (ce/emit-line (ce/indent-1 st) "}") (- n 1))))
 
-  ;; Lower MEAnd/MEOr via short-circuit nested C temporaries.
-  (def- lower-and ((es (list fe/MirExpr)) (env (list (pair str str))) (st ce/EmitSt)) -> ce/LowRes
+  ;; Lower MEAnd (neg "") or MEOr (neg "!") via short-circuit nested C temporaries seeded with init;
+  ;; empty is the zero-operand value (AM_TRUE for and, AM_NIL for or).
+  (def- lower-sc ((es (list fe/MirExpr)) (env (list (pair str str))) (st ce/EmitSt)
+                  (empty str) (init str) (neg str)) -> ce/LowRes
     (cond
-      ((null es) (ce/LowOk st "AM_TRUE"))
+      ((null es) (ce/LowOk st empty))
       ((null (cdr es)) (lower-expr (car es) env st nil))
       (t
        (let* ((fr (ce/fresh-tmp st))
               (st1 (car fr))
               (tn (cdr fr))
-              (st2 (ce/emit-line st1 (cat "AmVal " tn " = AM_FALSE;"))))
-         (lower-and-loop es env st2 tn 0)))))
+              (st2 (ce/emit-line st1 (cat "AmVal " tn " = " init ";"))))
+         (lower-sc-loop es env st2 tn 0 neg)))))
 
-  ;; Tail-recursive short-circuit `and` chain (O(1) stack across arbitrarily wide operand lists).
-  (def- lower-and-loop ((es (list fe/MirExpr)) (env (list (pair str str))) (st ce/EmitSt)
-                        (tn str) (opened i64)) -> ce/LowRes
+  ;; Tail-recursive short-circuit `and`/`or` chain (O(1) stack across arbitrarily wide operand lists).
+  (def- lower-sc-loop ((es (list fe/MirExpr)) (env (list (pair str str))) (st ce/EmitSt)
+                       (tn str) (opened i64) (neg str)) -> ce/LowRes
     (if (null (cdr es))
       (match (lower-expr (car es) env st nil)
         ((ce/LowErr c m) (ce/LowErr c m))
@@ -679,37 +654,9 @@
         ((ce/LowErr c m) (ce/LowErr c m))
         ((ce/LowOk st1 ex)
          (let* ((st2 (ce/emit-line st1 (cat tn " = " ex ";")))
-                (st3 (ce/emit-line st2 (cat "if (am_val_truthy(" tn ")) {")))
+                (st3 (ce/emit-line st2 (cat "if (" neg "am_val_truthy(" tn ")) {")))
                 (st4 (ce/indent+1 st3)))
-           (lower-and-loop (cdr es) env st4 tn (+ opened 1)))))))
-
-  ;; Lower `or` into a fresh AM_NIL temp updated by a short-circuit chain.
-  (def- lower-or ((es (list fe/MirExpr)) (env (list (pair str str))) (st ce/EmitSt)) -> ce/LowRes
-    (cond
-      ((null es) (ce/LowOk st "AM_NIL"))
-      ((null (cdr es)) (lower-expr (car es) env st nil))
-      (t
-       (let* ((fr (ce/fresh-tmp st))
-              (st1 (car fr))
-              (tn (cdr fr))
-              (st2 (ce/emit-line st1 (cat "AmVal " tn " = AM_NIL;"))))
-         (lower-or-loop es env st2 tn 0)))))
-
-  ;; Tail-recursive short-circuit `or` chain (O(1) stack across arbitrarily wide operand lists).
-  (def- lower-or-loop ((es (list fe/MirExpr)) (env (list (pair str str))) (st ce/EmitSt)
-                       (tn str) (opened i64)) -> ce/LowRes
-    (if (null (cdr es))
-      (match (lower-expr (car es) env st nil)
-        ((ce/LowErr c m) (ce/LowErr c m))
-        ((ce/LowOk st1 ex)
-         (ce/LowOk (close-c-blocks (ce/emit-line st1 (cat tn " = " ex ";")) opened) tn)))
-      (match (lower-expr (car es) env st nil)
-        ((ce/LowErr c m) (ce/LowErr c m))
-        ((ce/LowOk st1 ex)
-         (let* ((st2 (ce/emit-line st1 (cat tn " = " ex ";")))
-                (st3 (ce/emit-line st2 (cat "if (!am_val_truthy(" tn ")) {")))
-                (st4 (ce/indent+1 st3)))
-           (lower-or-loop (cdr es) env st4 tn (+ opened 1)))))))
+           (lower-sc-loop (cdr es) env st4 tn (+ opened 1) neg))))))
 
   ;; Lower MEProgn as sequential statements with last expression as the result.
   (def- lower-progn ((es (list fe/MirExpr)) (env (list (pair str str))) (st ce/EmitSt)
@@ -783,7 +730,7 @@
   ;; pack/unpack while preserving exact left-to-right VM trap order.
   (def- lower-strop ((op str) (args (list fe/MirExpr)) (env (list (pair str str))) (st ce/EmitSt)) -> ce/LowRes
     (cond
-      ((equal op "slice") (lower-strop-slice args env st))
+      ((equal op "slice") (lower-slice3 "am_rt_str_slice" args env st))
       ((equal op "from-int") (lower-strop-from-int args env st))
       (t (lower-strop-generic op args env st))))
 
@@ -834,9 +781,9 @@
            ((equal op "cat") (emit-amval-err st1 (cat "am_rt_str_cat(ctx, " (nth 0 ans) ", " (nth 1 ans) ", &err)")))
            (t (emit-amval-err st1 "AM_NIL; err = -1")))))))
 
-  ;; Lower (str-slice-bytes s start end), evaluating all three operands
-  ;; left-to-right before unpacking start/end to match VM trap ordering.
-  (def- lower-strop-slice ((args (list fe/MirExpr)) (env (list (pair str str))) (st ce/EmitSt)) -> ce/LowRes
+  ;; Lower (str-slice-bytes s start end) or (vec-slice v start end) via rt-fn, evaluating all three
+  ;; operands left-to-right before unpacking start/end to match VM trap ordering.
+  (def- lower-slice3 ((rt-fn str) (args (list fe/MirExpr)) (env (list (pair str str))) (st ce/EmitSt)) -> ce/LowRes
     (match (lower-expr (nth 0 args) env st nil)
       ((ce/LowErr c m) (ce/LowErr c m))
       ((ce/LowOk st1 sex)
@@ -851,7 +798,7 @@
                     (fr (ce/fresh-tmp (car u2)))
                     (st2 (car fr))
                     (tn (cdr fr))
-                    (st3 (ce/emit-line st2 (cat "AmVal " tn " = am_rt_str_slice(ctx, "
+                    (st3 (ce/emit-line st2 (cat "AmVal " tn " = " rt-fn "(ctx, "
                                              sex ", " (cdr u1) ", " (cdr u2) ", &err);")))
                     (st4 (ce/emit-err-check st3)))
                (ce/LowOk st4 tn)))))))))
@@ -878,7 +825,7 @@
       ((equal op "vec") (lower-prim-vec args env st))
       ((equal op "vec-get") (lower-prim-vec-get args env st))
       ((equal op "vec-set") (lower-prim-vec-set args env st))
-      ((equal op "vec-slice") (lower-prim-vec-slice args env st))
+      ((equal op "vec-slice") (lower-slice3 "am_rt_vec_slice" args env st))
       ((equal op "mob-clamp") (box-int-res (eval-int-mob-clamp args env st)))
       ((equal op "mob-min") (box-int-res (eval-int-mob-mm "<" args env st)))
       ((equal op "mob-max") (box-int-res (eval-int-mob-mm ">" args env st)))
@@ -949,27 +896,6 @@
                                              vex ", " (cdr u) ", " vxex ", &err);")))
                     (st5 (ce/emit-err-check st4)))
                (ce/LowOk st5 tn)))))))))
-
-  ;; Lower (vec-slice v start end), evaluating both bounds before unpacking.
-  (def- lower-prim-vec-slice ((args (list fe/MirExpr)) (env (list (pair str str))) (st ce/EmitSt)) -> ce/LowRes
-    (match (lower-expr (nth 0 args) env st nil)
-      ((ce/LowErr c m) (ce/LowErr c m))
-      ((ce/LowOk st1 vex)
-       (match (eval-int-arg (nth 1 args) env st1)
-         ((res/Err ep) (ce/LowErr (car ep) (cdr ep)))
-         ((res/Ok pr1)
-          (match (eval-int-arg (nth 2 args) env (car pr1))
-            ((res/Err ep) (ce/LowErr (car ep) (cdr ep)))
-            ((res/Ok pr2)
-             (let* ((u1 (unpack-int-arg (cdr pr1) (car pr2)))
-                    (u2 (unpack-int-arg (cdr pr2) (car u1)))
-                    (fr (ce/fresh-tmp (car u2)))
-                    (st2 (car fr))
-                    (tn (cdr fr))
-                    (st3 (ce/emit-line st2 (cat "AmVal " tn " = am_rt_vec_slice(ctx, "
-                                             vex ", " (cdr u1) ", " (cdr u2) ", &err);")))
-                    (st4 (ce/emit-err-check st3)))
-               (ce/LowOk st4 tn)))))))))
 
   ;; Lower (make-effect kind payload-str), evaluating payload BEFORE unpacking
   ;; boxed kind so left-to-right operand trap ordering matches the AMBC VM.

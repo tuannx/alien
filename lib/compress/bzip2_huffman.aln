@@ -1,0 +1,180 @@
+;;; Length-limited Huffman trees (packed min-heap + O(n) top-down depths) and SWAR 6-way selector refinement.
+(module compress.bzip2_huffman
+  (export Model model-lengths model-codes model-selectors model-groups fit)
+
+  ;; Final per-group lengths/codes and the selected table for each window of 50 symbols.
+  (struct Model (lengths i32-vec) (codes i32-vec) (selectors str) (groups i64))
+
+  ;; Moves the hole toward the root in the packed (weight << 10 | node) binary min-heap (single fx< compare).
+  (def- up ((hp !i64-vec) (i i64) (entry i64)) -> !i64-vec
+    (if (fx= i 1) (i64-vec-set hp 1 entry)
+      (let* ((j (fxshr i 1)) (parent (i64-vec-ref hp j)))
+        (if (fx< entry parent) (up (i64-vec-set hp i parent) j entry)
+          (i64-vec-set hp i entry)))))
+
+  ;; Moves the hole toward the lighter child in the packed (weight << 10 | node) min-heap.
+  (def- down ((hp !i64-vec) (n i64) (i i64) (entry i64)) -> !i64-vec
+    (let ((j (fxshl i 1)))
+      (if (fx> j n) (i64-vec-set hp i entry)
+        (let* ((left (i64-vec-ref hp j))
+               (use-r (and (fx< j n) (fx< (i64-vec-ref hp (fx+ j 1)) left)))
+               (k (if use-r (fx+ j 1) j))
+               (child (if use-r (i64-vec-ref hp k) left)))
+          (if (fx< child entry) (down (i64-vec-set hp i child) n k entry)
+            (i64-vec-set hp i entry))))))
+
+  ;; Joins the two lightest packed entries while recording parent links in par[0..2*alpha-1].
+  (def- join ((hp !i64-vec) (par !i32-vec) (n i64) (node i64)) -> !i32-vec
+    (if (fx= n 1) par
+      (let* ((ea (i64-vec-ref hp 1)) (next (fx- n 1)) (last (i64-vec-ref hp n))
+             ((hp1 !i64-vec) (down hp next 1 last)) (eb (i64-vec-ref hp1 1))
+             (sum (fx+ (fxshr ea 10) (fxshr eb 10)))
+             ((par1 !i32-vec) (i32-vec-set (i32-vec-set par (fxand ea 1023) node) (fxand eb 1023) node)))
+        (join (down hp1 next 1 (fxor (fxshl sum 10) node)) par1 next (fx+ node 1)))))
+
+  ;; Inserts alpha leaves with positive weights into the packed min-heap and builds parent links.
+  (def- leaves ((freq i32-vec) (base i64) (alpha i64) (i i64) (scale i64)
+                (hp !i64-vec) (par !i32-vec)) -> !i32-vec
+    (if (fx= i alpha) (join hp par alpha alpha)
+      (let ((w (fx+ 1 (fxshr (i32-vec-ref freq (fx+ base i)) scale))))
+        (leaves freq base alpha (fx+ i 1) scale (up hp (fx+ i 1) (fxor (fxshl w 10) i)) par))))
+
+  ;; Computes all node depths top-down in one O(alpha) reverse pass; stores max depth in par[2*alpha - 1].
+  (def- compute-depths ((par !i32-vec) (i i64) (max-d i64) (slot i64)) -> i32-vec
+    (if (fx< i 0) (i32-vec-set par slot max-d)
+      (let ((d (fx+ 1 (i32-vec-ref par (i32-vec-ref par i)))))
+        (compute-depths (i32-vec-set par i d) (fx- i 1) (if (fx> d max-d) d max-d) slot))))
+
+  ;; Installs one group's computed leaf depths into the dense length table.
+  (def- collect ((depths i32-vec) (i i64) (n i64) (base i64) (out !i32-vec)) -> !i32-vec
+    (if (fx= i n) out
+      (collect depths (fx+ i 1) n base (i32-vec-set out (fx+ base i) (i32-vec-ref depths i)))))
+
+  ;; If needed, flatten the weight distribution until every symbol fits in at most 20 bits.
+  (def- lengths-for ((freq i32-vec) (base i64) (alpha i64) (scale i64) (out !i32-vec)) -> !i32-vec
+    (let* ((root (fx- (fxshl alpha 1) 2)) (slot (fx+ root 1))
+           ((par !i32-vec) (leaves freq base alpha 0 scale (i64-vec-make (fx+ alpha 1) 0) (i32-vec-make (fxshl alpha 1) 0)))
+           (depths (compute-depths (i32-vec-set par root 0) (fx- root 1) 0 slot)))
+      (if (fx<= (i32-vec-ref depths slot) 20) (collect depths 0 alpha base out)
+        (lengths-for freq base alpha (fx+ scale 1) out))))
+
+  ;; Computes new code lengths from the assignment counts of one refinement pass.
+  (def- rebuild ((freq i32-vec) (alpha i64) (b i64) (end i64) (out !i32-vec)) -> i32-vec
+    (if (fx= b end) out
+      (rebuild freq alpha (fx+ b alpha) end (lengths-for freq b alpha 0 out))))
+
+  ;; Packs all 2..6 table code lengths for symbol s into six 10-bit SWAR lanes of one 61-bit fixnum
+  ;; (max 50 * 20 = 1000 < 1024 per lane, so one addition sums all 6 table costs without carry).
+  (def- pack-lens ((lens i32-vec) (alpha i64) (g i64) (s i64) (out !i64-vec)) -> i64-vec
+    (if (fx= s alpha) out
+      (let* ((l0 (i32-vec-ref lens s))
+             (l1 (i32-vec-ref lens (fx+ s alpha)))
+             (l2 (if (fx> g 2) (i32-vec-ref lens (fx+ s (fxshl alpha 1))) 0))
+             (l3 (if (fx> g 3) (i32-vec-ref lens (fx+ s (fx* alpha 3))) 0))
+             (l4 (if (fx> g 4) (i32-vec-ref lens (fx+ s (fxshl alpha 2))) 0))
+             (l5 (if (fx> g 5) (i32-vec-ref lens (fx+ s (fx* alpha 5))) 0))
+             (w (fxor (fxor l0 (fxshl l1 10))
+                      (fxor (fxor (fxshl l2 20) (fxshl l3 30))
+                            (fxor (fxshl l4 40) (fxshl l5 50))))))
+        (pack-lens lens alpha g (fx+ s 1) (i64-vec-set out s w)))))
+
+  ;; Accumulates all g table costs across one <= 50-symbol window in one 4x-unrolled SWAR pass.
+  (def- swar-cost ((syms &i32-vec) (p i64) (end i64) (packed i64-vec) (acc i64)) -> i64
+    (cond
+      ((fx<= (fx+ p 4) end)
+       (let ((a (fx+ (i64-vec-ref packed (i32-vec-ref syms p))
+                     (i64-vec-ref packed (i32-vec-ref syms (fx+ p 1)))))
+             (b (fx+ (i64-vec-ref packed (i32-vec-ref syms (fx+ p 2)))
+                     (i64-vec-ref packed (i32-vec-ref syms (fx+ p 3))))))
+         (swar-cost syms (fx+ p 4) end packed (fx+ acc (fx+ a b)))))
+      ((fx= p end) acc)
+      (t (swar-cost syms (fx+ p 1) end packed (fx+ acc (i64-vec-ref packed (i32-vec-ref syms p)))))))
+
+  ;; Picks the cheapest table index in 0..g-1 from the 6 packed 10-bit lane sums, breaking ties to lower indices.
+  (def- argmin-lanes ((acc i64) (t-idx i64) (g i64) (best i64) (score i64)) -> i64
+    (if (fx= t-idx g) best
+      (let ((c (fxand acc 1023)))
+        (if (fx< c score)
+          (argmin-lanes (fxshr acc 10) (fx+ t-idx 1) g t-idx c)
+          (argmin-lanes (fxshr acc 10) (fx+ t-idx 1) g best score)))))
+
+  ;; Rebuilds the frequency counts of every selected table independently (4x unrolled).
+  (def- tally ((syms &i32-vec) (p i64) (end i64) (base i64) (freq !i32-vec)) -> !i32-vec
+    (cond
+      ((fx<= (fx+ p 4) end)
+       (let* ((j0 (fx+ base (i32-vec-ref syms p)))
+              ((f1 !i32-vec) (i32-vec-set freq j0 (fx+ (i32-vec-ref freq j0) 1)))
+              (j1 (fx+ base (i32-vec-ref syms (fx+ p 1))))
+              ((f2 !i32-vec) (i32-vec-set f1 j1 (fx+ (i32-vec-ref f1 j1) 1)))
+              (j2 (fx+ base (i32-vec-ref syms (fx+ p 2))))
+              ((f3 !i32-vec) (i32-vec-set f2 j2 (fx+ (i32-vec-ref f2 j2) 1)))
+              (j3 (fx+ base (i32-vec-ref syms (fx+ p 3)))))
+         (tally syms (fx+ p 4) end base (i32-vec-set f3 j3 (fx+ (i32-vec-ref f3 j3) 1)))))
+      ((fx= p end) freq)
+      (t (let ((j (fx+ base (i32-vec-ref syms p))))
+           (tally syms (fx+ p 1) end base (i32-vec-set freq j (fx+ (i32-vec-ref freq j) 1)))))))
+
+  ;; Assigns each 50-symbol window to its cheapest table via one SWAR cost pass and records frequencies.
+  (def- assign ((syms &i32-vec) (p i64) (end i64) (packed i64-vec) (alpha i64) (g i64)
+                (freq !i32-vec)) -> i32-vec
+    (if (fx= p end) freq
+      (let* ((q (if (fx< (fx+ p 50) end) (fx+ p 50) end))
+             (acc (swar-cost syms p q packed 0))
+             (k (argmin-lanes acc 0 g 0 1001)))
+        (assign syms q end packed alpha g (tally syms p q (fx* k alpha) freq)))))
+
+  ;; Seeds distinct tables from contiguous symbol ranges split by cumulative weight.
+  (def- seed ((freq i32-vec) (alpha i64) (n i64) (g i64) (i i64) (sum i64) (v !i32-vec)) -> i32-vec
+    (if (fx= i alpha) v
+      (let* ((weight (i32-vec-ref freq i)) (bin (fx/ (fx* g (fx+ sum (fxshr weight 1))) (fx+ n 1))))
+        (seed freq alpha n g (fx+ i 1) (fx+ sum weight) (i32-vec-set v (fx+ i (fx* bin alpha)) 0)))))
+
+  ;; Walks symbols at each nonempty length to assign successive canonical codes.
+  (def- codes-at ((len i32-vec) (start i64) (end i64) (i i64) (k i64) (c i64) (out !i32-vec)) -> !i32-vec
+    (cond ((fx= k 21) out)
+          ((fx= i end) (codes-at len start end start (fx+ k 1) (fxshl c 1) out))
+          ((fx= (i32-vec-ref len i) k) (codes-at len start end (fx+ i 1) k (fx+ c 1) (i32-vec-set out i c)))
+          (t (codes-at len start end (fx+ i 1) k c out))))
+
+  ;; Builds codes for every group in ascending (length, symbol) order.
+  (def- canonical ((lens i32-vec) (alpha i64) (i i64) (n i64) (out !i32-vec)) -> i32-vec
+    (if (fx= i n) out
+      (canonical lens alpha (fx+ i alpha) n (codes-at lens i (fx+ i alpha) i 1 0 out))))
+
+  ;; Final window assignment pass: picks cheapest table per 50-symbol window directly into !strbuf (skips unused tally).
+  (def- assign-final ((syms &i32-vec) (p i64) (end i64) (packed i64-vec) (g i64) (out !strbuf)) -> str
+    (if (fx= p end) (strbuf-to-str out)
+      (let* ((q (if (fx< (fx+ p 50) end) (fx+ p 50) end))
+             (acc (swar-cost syms p q packed 0))
+             (k (argmin-lanes acc 0 g 0 1001)))
+        (assign-final syms q end packed g (strbuf-push-byte! out k)))))
+
+  ;; Iteratively assigns windows then rebuilds all tables; the last pass fixes the selections without redundant tally.
+  (def- refine ((syms &i32-vec) (end i64) (alpha i64) (g i64) (pass i64) (lens i32-vec)) -> Model
+    (let* ((count (fx/ (fx+ end 48) 50)) (base (fx* g alpha))
+           (packed (pack-lens lens alpha g 0 (i64-vec-make alpha 0))))
+      (if (fx= pass 0)
+        (make-model lens (canonical lens alpha 0 base (i32-vec-make base 0))
+                    (assign-final syms 1 end packed g (strbuf-new count)) g)
+        (let ((freq (assign syms 1 end packed alpha g (i32-vec-make base 0))))
+          (refine syms end alpha g (fx- pass 1) (rebuild freq alpha 0 base (i32-vec-make base 0)))))))
+
+  ;; Tallies symbol frequencies for syms[p..end) into freq[0..alpha), flagging freq[alpha] = -1 on any OOB symbol.
+  (def- tally-checked ((syms &i32-vec) (p i64) (end i64) (alpha i64) (freq !i32-vec)) -> !i32-vec
+    (if (fx= p end) freq
+      (let ((sym (i32-vec-ref syms p)))
+        (if (or (fx< sym 0) (fx>= sym alpha))
+          (i32-vec-set freq alpha -1)
+          (tally-checked syms (fx+ p 1) end alpha (i32-vec-set freq sym (fx+ (i32-vec-ref freq sym) 1)))))))
+
+  ;; Chooses 2..6 tables and performs four rounds of group-local Huffman refinement.
+  ;; Guards invalid n, alpha (must fit 2..258 for Bzip2 and 10-bit heap node ids), short syms, and OOB symbols.
+  (def fit ((syms &i32-vec) (n i64) (alpha i64)) -> Model
+    (if (or (fx< n 0) (fx< alpha 2) (fx> alpha 258) (fx> (fx+ n 1) (i32-vec-len syms)))
+      (make-model (i32-vec-make 0 0) (i32-vec-make 0 0) "" 0)
+      (let* ((g (cond ((fx< n 200) 2) ((fx< n 600) 3) ((fx< n 1200) 4) ((fx< n 2400) 5) (t 6)))
+             ((freq !i32-vec) (tally-checked syms 1 (fx+ n 1) alpha (i32-vec-make (fx+ alpha 1) 0))))
+        (if (fx< (i32-vec-ref freq alpha) 0)
+          (make-model (i32-vec-make 0 0) (i32-vec-make 0 0) "" 0)
+          (let ((lens (seed freq alpha n g 0 0 (i32-vec-make (fx* g alpha) 15))))
+            (refine syms (fx+ n 1) alpha g 3 lens)))))))

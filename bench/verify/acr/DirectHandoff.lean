@@ -88,6 +88,12 @@ def upd {α β : Type} [DecidableEq α] (f : α → β) (a : α) (v : β) : α �
 @[simp] theorem upd_other {α β : Type} [DecidableEq α] (f : α → β) {a x : α} (v : β)
     (h : x ≠ a) : upd f a v x = f x := by simp [upd, h]
 
+private theorem upd_cases {A B : Type} [DecidableEq A] {P : B -> Prop} {f : A -> B} {a : A} {v : B} (x : A)
+    (hv : x = a -> P v) (hf : Not (x = a) -> P (f x)) : P (upd f a v x) := by
+  by_cases h : x = a
+  . rw [h, upd_same]; exact hv h
+  . rw [upd_other _ _ h]; exact hf h
+
 /-! =========================================================================
     Pillar 1: Bidirectional Dekker StoreLoad Soundness of `w+80` (`runnext`)
     ========================================================================= -/
@@ -237,161 +243,78 @@ structure Inv (a : Nat) (s : State) : Prop where
     (s.sPC = .done ∧ (s.wakeSignaled = true ∨ s.extraNappers > 0))
 
 theorem init_inv {a : Nat} {s : State} (h : Init s) : Inv a s := by
-  obtain ⟨_, hspc, hwpc, _⟩ := h
-  refine ⟨?_, ?_⟩
-  · intro hne; exact absurd hspc hne
-  · intro hbad
-    rcases hwpc with hw | hw <;> rcases hbad with h1 | h1 <;> rw [hw] at h1 <;> cases h1
+  refine .mk (fun hne => absurd h.2.1 hne) fun hbad => ?_
+  rcases h.2.2.1 with hw | hw <;> rcases hbad with h1 | h1 <;> rw [hw] at h1 <;> cases h1
+
+private theorem obs_of {a : Nat} {s : State} (hi : Inv a s) (h : s.w1PC = .checked none \/ s.w1PC = .sleeping) :
+    (forall n, s.sPC = .readNappers n -> n = 0 \/ s.extraNappers > 0 \/ s.wakeSignaled = true) /\
+      (forall sl, s.sPC = .readSleepersFirst sl -> sl > 0 \/ s.extraNappers > 0 \/ s.wakeSignaled = true) /\
+      (s.sPC = .done -> s.wakeSignaled = true \/ s.extraNappers > 0) := by
+  have h1 := hi.noneObsSafe h
+  refine .intro (fun n hs => ?_) (.intro (fun sl hs => ?_) fun hs => ?_) <;> simp [hs] at h1 <;> exact h1
+
+private theorem obs_counts {s : State} (h : s.w1PC = .checked none \/ s.w1PC = .sleeping) :
+    s.nappers = s.extraNappers /\ s.sleepers > 0 := by
+  rcases h with h | h <;> simp [State.nappers, State.sleepers, h] <;> omega
 
 theorem step_inv {a : Nat} {s s' : State} (hi : Inv a s) (hst : Step a s s') : Inv a s' := by
+  have pub := hi.pubImpliesSome
   cases hst with
-  | sPublish hs =>
-    refine ⟨fun _ => rfl, ?_⟩
-    intro _
-    exact Or.inr (Or.inl rfl)
-  | sReadNappers hs =>
-    refine ⟨fun _ => hi.pubImpliesSome (by rw [hs]; intro h; cases h), ?_⟩
-    intro hbad
-    dsimp at hbad
-    refine Or.inr (Or.inr (Or.inl ⟨s.nappers, rfl, ?_⟩))
-    have hnapEq : s.nappers = s.extraNappers := by
-      rcases hbad with h | h <;> simp [State.nappers, h]
-    by_cases he : s.extraNappers = 0
-    · left; rw [hnapEq, he]
-    · right; left; dsimp; omega
-  | sReadSleepers n hs =>
-    refine ⟨fun _ => hi.pubImpliesSome (by rw [hs]; intro h; cases h), ?_⟩
-    intro hbad
-    dsimp at hbad
-    refine Or.inr (Or.inr (Or.inr (Or.inr ⟨rfl, ?_⟩)))
-    have hsl : s.sleepers > 0 := by
-      rcases hbad with h | h <;> simp [State.sleepers, h] <;> omega
-    rcases hi.noneObsSafe hbad with h0 | h1 | ⟨m, hm, hmn⟩ | ⟨_, hsf, _⟩ | ⟨hd, _⟩
-    · rw [hs] at h0; cases h0
-    · rw [hs] at h1; cases h1
-    · rw [hs] at hm; injection hm with hnm; subst hnm
-      rcases hmn with rfl | hex | hsig
-      · left; simp [hsl]
-      · right; exact hex
-      · left; simp [hsig]
-    · rw [hs] at hsf; cases hsf
-    · rw [hs] at hd; cases hd
-  | sReadSleepersFirst hs =>
-    refine ⟨fun _ => hi.pubImpliesSome (by rw [hs]; intro h; cases h), ?_⟩
-    intro hbad
-    dsimp at hbad
-    have hsl : s.sleepers > 0 := by
-      rcases hbad with h | h <;> simp [State.sleepers, h] <;> omega
-    exact Or.inr (Or.inr (Or.inr (Or.inl ⟨s.sleepers, rfl, Or.inl hsl⟩)))
-  | sReadNappersSecond sl hs =>
-    refine ⟨fun _ => hi.pubImpliesSome (by rw [hs]; intro h; cases h), ?_⟩
-    intro hbad
-    dsimp at hbad
-    refine Or.inr (Or.inr (Or.inr (Or.inr ⟨rfl, ?_⟩)))
-    have hnapEq : s.nappers = s.extraNappers := by
-      rcases hbad with h | h <;> simp [State.nappers, h]
-    rcases hi.noneObsSafe hbad with h0 | h1 | ⟨_, hm, _⟩ | ⟨sl', hsf, hsl'⟩ | ⟨hd, _⟩
-    · rw [hs] at h0; cases h0
-    · rw [hs] at h1; cases h1
-    · rw [hs] at hm; cases hm
-    · rw [hs] at hsf; injection hsf with heq; subst heq
-      rcases hsl' with hpos | hex | hsig
-      · by_cases he : s.extraNappers = 0
-        · left; simp [hnapEq, he, hpos]
-        · right; dsimp; omega
-      · right; exact hex
-      · left; simp [hsig]
-    · rw [hs] at hd; cases hd
-  | w1IncSleepers hw =>
-    refine ⟨hi.pubImpliesSome, ?_⟩
-    intro hbad; dsimp at hbad; rcases hbad with h | h <;> cases h
-  | w1DecNappers hw =>
-    refine ⟨hi.pubImpliesSome, ?_⟩
-    intro hbad; dsimp at hbad; rcases hbad with h | h <;> cases h
-  | w1PreIncSleepers hw =>
-    refine ⟨hi.pubImpliesSome, ?_⟩
-    intro hbad; dsimp at hbad; rcases hbad with h | h <;> cases h
-  | w1ProbeRunnext hw =>
-    refine ⟨hi.pubImpliesSome, ?_⟩
-    intro hbad
-    dsimp at hbad
-    rcases hbad with h | h
-    · injection h with hrn
-      have hinit : s.sPC = .init := by
-        by_cases hne : s.sPC = .init
-        · exact hne
-        · have := hi.pubImpliesSome hne
-          rw [hrn] at this; cases this
-      exact Or.inl hinit
-    · cases h
-  | w1EnterSleep hw =>
-    refine ⟨hi.pubImpliesSome, ?_⟩
-    intro _
-    exact hi.noneObsSafe (Or.inl hw)
-  | w1AbortSleep x hw =>
-    refine ⟨hi.pubImpliesSome, ?_⟩
-    intro hbad; dsimp at hbad; rcases hbad with h | h <;> cases h
-  | w1Wake hw hsig =>
-    refine ⟨hi.pubImpliesSome, ?_⟩
-    intro hbad; dsimp at hbad; rcases hbad with h | h <;> cases h
-  | extraNapperJoin =>
-    refine ⟨hi.pubImpliesSome, ?_⟩
-    intro hbad
-    dsimp at hbad
-    rcases hi.noneObsSafe hbad with h0 | h1 | ⟨n, hn, _⟩ | ⟨sl, hsf, _⟩ | ⟨hd, _⟩
-    · exact Or.inl h0
-    · exact Or.inr (Or.inl h1)
-    · exact Or.inr (Or.inr (Or.inl ⟨n, hn, Or.inr (Or.inl (Nat.succ_pos _))⟩))
-    · exact Or.inr (Or.inr (Or.inr (Or.inl ⟨sl, hsf, Or.inr (Or.inl (Nat.succ_pos _))⟩)))
-    · exact Or.inr (Or.inr (Or.inr (Or.inr ⟨hd, Or.inr (Nat.succ_pos _)⟩)))
-  | extraNapperLeaveToRun hn =>
-    refine ⟨hi.pubImpliesSome, ?_⟩
-    intro hbad
-    dsimp at hbad
-    have hnapEq : s.nappers = s.extraNappers := by
-      rcases hbad with h | h <;> simp [State.nappers, h]
-    have hsl : s.sleepers > 0 := by
-      rcases hbad with h | h <;> simp [State.sleepers, h] <;> omega
-    rcases hi.noneObsSafe hbad with h0 | h1 | ⟨n, hpc, hmn⟩ | ⟨sl, hpc, hsl'⟩ | ⟨hd, hor⟩
-    · exact Or.inl h0
-    · exact Or.inr (Or.inl h1)
-    · refine Or.inr (Or.inr (Or.inl ⟨n, hpc, ?_⟩))
-      rcases hmn with rfl | _ | hsig
-      · exact Or.inl rfl
-      · by_cases h1n : s.extraNappers = 1
-        · right; right
-          have hrn : s.runnext = some a := hi.pubImpliesSome (by rw [hpc]; intro hc; cases hc)
-          simp [hnapEq, h1n, hsl, hrn]
-        · right; left; dsimp; omega
-      · right; right; simp [hsig]
-    · refine Or.inr (Or.inr (Or.inr (Or.inl ⟨sl, hpc, ?_⟩)))
-      rcases hsl' with hpos | _ | hsig
-      · exact Or.inl hpos
-      · by_cases h1n : s.extraNappers = 1
-        · right; right
-          have hrn : s.runnext = some a := hi.pubImpliesSome (by rw [hpc]; intro hc; cases hc)
-          simp [hnapEq, h1n, hsl, hrn]
-        · right; left; dsimp; omega
-      · right; right; simp [hsig]
-    · refine Or.inr (Or.inr (Or.inr (Or.inr ⟨hd, ?_⟩)))
-      rcases hor with hsig | _
-      · left; simp [hsig]
-      · by_cases h1n : s.extraNappers = 1
-        · left
-          have hrn : s.runnext = some a := hi.pubImpliesSome (by rw [hd]; intro hc; cases hc)
-          simp [hnapEq, h1n, hsl, hrn]
-        · right; dsimp; omega
+  | sPublish hs => exact .mk (fun _ => rfl) fun _ => Or.inr (Or.inl rfl)
+  | extraSleeperJoin => exact .mk pub hi.noneObsSafe
+  | w1EnterSleep hw => exact .mk pub fun _ => hi.noneObsSafe (Or.inl hw)
   | extraNapperLeaveToSleep hn hrn =>
-    refine ⟨hi.pubImpliesSome, ?_⟩
-    intro hbad
-    have hinit : s.sPC = .init := by
-      by_cases hne : s.sPC = .init
-      · exact hne
-      · have := hi.pubImpliesSome hne
-        rw [hrn] at this; cases this
-    exact Or.inl hinit
-  | extraSleeperJoin =>
-    exact ⟨hi.pubImpliesSome, hi.noneObsSafe⟩
+    refine .mk pub fun _ => Or.inl (Decidable.byContradiction fun hne => ?_)
+    have := pub hne; rw [hrn] at this; cases this
+  | w1ProbeRunnext hw =>
+    refine .mk pub fun h => Or.inl (Decidable.byContradiction fun hne => ?_)
+    have := pub hne; rcases h with h | h <;> injection h; rename_i h; rw [h] at this; cases this
+  | w1IncSleepers hw | w1DecNappers hw | w1PreIncSleepers hw | w1AbortSleep _ hw | w1Wake hw _ =>
+    exact .mk pub fun h => by rcases h with h | h <;> cases h
+  | sReadNappers hs =>
+    refine .mk (fun _ => pub (by simp [hs])) fun h => Or.inr (Or.inr (Or.inl (.intro _ (.intro rfl ?_))))
+    dsimp only at h |-; rw [(obs_counts h).1]; exact (Nat.eq_zero_or_pos _).imp_right Or.inl
+  | sReadSleepersFirst hs =>
+    exact .mk (fun _ => pub (by simp [hs]))
+      fun h => Or.inr (Or.inr (Or.inr (Or.inl (.intro _ (.intro rfl (Or.inl (obs_counts h).2))))))
+  | extraNapperJoin =>
+    refine .mk pub fun h => (hi.noneObsSafe h).imp id (Or.imp id (Or.imp ?_ (Or.imp ?_ ?_)))
+    . exact fun h => h.imp fun _ h => .intro h.1 (Or.inr (Or.inl (Nat.succ_pos _)))
+    . exact fun h => h.imp fun _ h => .intro h.1 (Or.inr (Or.inl (Nat.succ_pos _)))
+    . exact fun h => .intro h.1 (Or.inr (Nat.succ_pos _))
+  | sReadSleepers n hs =>
+    refine .mk (fun _ => pub (by simp [hs])) fun h => Or.inr (Or.inr (Or.inr (Or.inr (.intro rfl ?_))))
+    dsimp only at h |-
+    rcases (obs_of hi h).1 n hs with h1 | h1 | h1
+    . exact Or.inl (by simp [h1, (obs_counts h).2])
+    . exact Or.inr h1
+    . exact Or.inl (by simp [h1])
+  | sReadNappersSecond sl hs =>
+    refine .mk (fun _ => pub (by simp [hs])) fun h => Or.inr (Or.inr (Or.inr (Or.inr (.intro rfl ?_))))
+    dsimp only at h |-
+    rcases (obs_of hi h).2.1 sl hs with h1 | h1 | h1
+    . rcases Nat.eq_zero_or_pos s.extraNappers with h2 | h2
+      . exact Or.inl (by simp [(obs_counts h).1, h1, h2])
+      . exact Or.inr h2
+    . exact Or.inr h1
+    . exact Or.inl (by simp [h1])
+  | extraNapperLeaveToRun hn =>
+    refine .mk pub fun h => ?_
+    dsimp only at h |-
+    have key : Not (s.sPC = .init) -> s.extraNappers > 0 \/ s.wakeSignaled = true -> s.extraNappers - 1 > 0 \/
+        (s.wakeSignaled || (decide (s.nappers = 1) && decide (s.sleepers > 0) && s.runnext.isSome)) = true := by
+      intro hne h2
+      rcases Nat.lt_or_ge 1 s.extraNappers with h3 | h3
+      . exact Or.inl (by omega)
+      . rcases h2 with h2 | h2
+        . simp [(obs_counts h).1, (obs_counts h).2, pub hne]; omega
+        . simp [h2]
+    rcases hi.noneObsSafe h with h1 | h1 | h1 | h1 | h1
+    . exact Or.inl h1
+    . exact Or.inr (Or.inl h1)
+    . exact Or.inr (Or.inr (Or.inl (h1.imp fun _ h1 => .intro h1.1 (h1.2.imp_right (key (by simp [h1.1]))))))
+    . exact Or.inr (Or.inr (Or.inr (Or.inl (h1.imp fun _ h1 => .intro h1.1 (h1.2.imp_right (key (by simp [h1.1])))))))
+    . exact Or.inr (Or.inr (Or.inr (Or.inr (.intro h1.1 (key (by simp [h1.1]) h1.2.symm).symm))))
 
 theorem reachable_inv {a : Nat} {s : State} (hr : Reachable a s) : Inv a s := by
   induction hr with
@@ -406,25 +329,15 @@ theorem dekker_no_stranded_actor {a : Nat} {s : State} (hr : Reachable a s)
     (hs : s.sPC = .done) :
     s.w1PC ≠ .sleeping ∨ s.wakeSignaled = true ∨ s.extraNappers > 0 := by
   by_cases hw : s.w1PC = .sleeping
-  · right
-    have hi := reachable_inv hr
-    rcases hi.noneObsSafe (Or.inr hw) with h0 | h1 | ⟨_, hm, _⟩ | ⟨_, hsf, _⟩ | ⟨_, hor⟩
-    · rw [hs] at h0; cases h0
-    · rw [hs] at h1; cases h1
-    · rw [hs] at hm; cases hm
-    · rw [hs] at hsf; cases hsf
-    · exact hor
-  · exact Or.inl hw
+  . exact Or.inr ((obs_of (reachable_inv hr) (Or.inr hw)).2.2 hs)
+  . exact Or.inl hw
 
 /-- Corollary when no other napper exists: if W1 sleeps after S finishes,
     `wakeSignaled = true` is guaranteed. -/
 theorem dekker_zero_nappers_must_signal {a : Nat} {s : State} (hr : Reachable a s)
     (hs : s.sPC = .done) (hw : s.w1PC = .sleeping) (hn : s.extraNappers = 0) :
     s.wakeSignaled = true := by
-  rcases dekker_no_stranded_actor hr hs with hne | hsig | hpos
-  · exact absurd hw hne
-  · exact hsig
-  · omega
+  exact ((dekker_no_stranded_actor hr hs).resolve_left (not_not_intro hw)).resolve_right (by omega)
 
 /-- Non-vacuity witness: three key Dekker races are reachable:
     1. Split two-RMW intermediate state (`nappingAndSleeper`, counted in both
@@ -438,56 +351,36 @@ theorem dekker_both_outcomes_reachable (a : Nat) :
     (∃ sMid sEnd, Reachable a sMid ∧ Step a sMid sEnd ∧
       sMid.sPC = .done ∧ sMid.w1PC = .sleeping ∧ sMid.wakeSignaled = false ∧ sMid.extraNappers = 1 ∧
       sEnd.extraNappers = 0 ∧ sEnd.wakeSignaled = true) := by
-  refine ⟨?_, ?_, ?_⟩
-  · let s0 : State := ⟨none, .init, .napping, 0, 0, false⟩
-    let s1 : State := ⟨none, .init, .nappingAndSleeper, 0, 0, false⟩
-    let s2 : State := ⟨some a, .published, .nappingAndSleeper, 0, 0, false⟩
-    let s3 : State := ⟨some a, .readNappers 1, .nappingAndSleeper, 0, 0, false⟩
-    let s4 : State := ⟨some a, .done, .nappingAndSleeper, 0, 0, false⟩
-    let s5 : State := ⟨some a, .done, .enteringSleep, 0, 0, false⟩
-    let s6 : State := ⟨some a, .done, .checked (some a), 0, 0, false⟩
-    let s7 : State := ⟨some a, .done, .awake, 0, 0, false⟩
-    have h0 : Reachable a s0 := .init s0 ⟨rfl, rfl, Or.inl rfl, rfl⟩
-    have h1 : Reachable a s1 := .step s0 s1 h0 (.w1IncSleepers s0 rfl)
-    have h2 : Reachable a s2 := .step s1 s2 h1 (.sPublish s1 rfl)
-    have h3 : Reachable a s3 := .step s2 s3 h2 (.sReadNappers s2 rfl)
-    have h4 : Reachable a s4 := .step s3 s4 h3 (.sReadSleepers s3 1 rfl)
-    have h5 : Reachable a s5 := .step s4 s5 h4 (.w1DecNappers s4 rfl)
-    have h6 : Reachable a s6 := .step s5 s6 h5 (.w1ProbeRunnext s5 rfl)
-    have h7 : Reachable a s7 := .step s6 s7 h6 (.w1AbortSleep s6 a rfl)
-    exact ⟨s7, h7, rfl, rfl, rfl⟩
-  · let s0 : State := ⟨none, .init, .preSleep, 0, 0, false⟩
-    let s1 : State := ⟨none, .init, .enteringSleep, 0, 0, false⟩
-    let s2 : State := ⟨none, .init, .checked none, 0, 0, false⟩
-    let s3 : State := ⟨none, .init, .sleeping, 0, 0, false⟩
-    let s4 : State := ⟨some a, .published, .sleeping, 0, 0, false⟩
-    let s5 : State := ⟨some a, .readNappers 0, .sleeping, 0, 0, false⟩
-    let s6 : State := ⟨some a, .done, .sleeping, 0, 0, true⟩
-    have h0 : Reachable a s0 := .init s0 ⟨rfl, rfl, Or.inr rfl, rfl⟩
-    have h1 : Reachable a s1 := .step s0 s1 h0 (.w1PreIncSleepers s0 rfl)
-    have h2 : Reachable a s2 := .step s1 s2 h1 (.w1ProbeRunnext s1 rfl)
-    have h3 : Reachable a s3 := .step s2 s3 h2 (.w1EnterSleep s2 rfl)
-    have h4 : Reachable a s4 := .step s3 s4 h3 (.sPublish s3 rfl)
-    have h5 : Reachable a s5 := .step s4 s5 h4 (.sReadNappers s4 rfl)
-    have h6 : Reachable a s6 := .step s5 s6 h5 (.sReadSleepers s5 0 rfl)
-    exact ⟨s6, h6, rfl, rfl, rfl, rfl⟩
-  · let s0 : State := ⟨none, .init, .preSleep, 1, 0, false⟩
-    let s1 : State := ⟨none, .init, .enteringSleep, 1, 0, false⟩
-    let s2 : State := ⟨none, .init, .checked none, 1, 0, false⟩
-    let s3 : State := ⟨none, .init, .sleeping, 1, 0, false⟩
-    let s4 : State := ⟨some a, .published, .sleeping, 1, 0, false⟩
-    let s5 : State := ⟨some a, .readNappers 1, .sleeping, 1, 0, false⟩
-    let s6 : State := ⟨some a, .done, .sleeping, 1, 0, false⟩
-    let s7 : State := ⟨some a, .done, .sleeping, 0, 0, true⟩
-    have h0 : Reachable a s0 := .init s0 ⟨rfl, rfl, Or.inr rfl, rfl⟩
-    have h1 : Reachable a s1 := .step s0 s1 h0 (.w1PreIncSleepers s0 rfl)
-    have h2 : Reachable a s2 := .step s1 s2 h1 (.w1ProbeRunnext s1 rfl)
-    have h3 : Reachable a s3 := .step s2 s3 h2 (.w1EnterSleep s2 rfl)
-    have h4 : Reachable a s4 := .step s3 s4 h3 (.sPublish s3 rfl)
-    have h5 : Reachable a s5 := .step s4 s5 h4 (.sReadNappers s4 rfl)
-    have h6 : Reachable a s6 := .step s5 s6 h5 (.sReadSleepers s5 1 rfl)
-    have h7 : Step a s6 s7 := .extraNapperLeaveToRun s6 (by simp [s6])
-    exact ⟨s6, s7, h6, h7, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  refine .intro ?_ (.intro ?_ ?_)
+  . have h := Reachable.init (a := a) (State.mk none .init .napping 0 0 false)
+      (.intro rfl (.intro rfl (.intro (Or.inl rfl) rfl)))
+    have h := Reachable.step _ _ h (.w1IncSleepers _ rfl)
+    have h := Reachable.step _ _ h (.sPublish _ rfl)
+    have h := Reachable.step _ _ h (.sReadNappers _ rfl)
+    have h := Reachable.step _ _ h (.sReadSleepers _ _ rfl)
+    have h := Reachable.step _ _ h (.w1DecNappers _ rfl)
+    have h := Reachable.step _ _ h (.w1ProbeRunnext _ rfl)
+    have h := Reachable.step _ _ h (.w1AbortSleep _ a rfl)
+    exact .intro _ (.intro h (.intro rfl (.intro rfl rfl)))
+  . have h := Reachable.init (a := a) (State.mk none .init .preSleep 0 0 false)
+      (.intro rfl (.intro rfl (.intro (Or.inr rfl) rfl)))
+    have h := Reachable.step _ _ h (.w1PreIncSleepers _ rfl)
+    have h := Reachable.step _ _ h (.w1ProbeRunnext _ rfl)
+    have h := Reachable.step _ _ h (.w1EnterSleep _ rfl)
+    have h := Reachable.step _ _ h (.sPublish _ rfl)
+    have h := Reachable.step _ _ h (.sReadNappers _ rfl)
+    have h := Reachable.step _ _ h (.sReadSleepers _ _ rfl)
+    exact .intro _ (.intro h (.intro rfl (.intro rfl (.intro rfl rfl))))
+  . have h := Reachable.init (a := a) (State.mk none .init .preSleep 1 0 false)
+      (.intro rfl (.intro rfl (.intro (Or.inr rfl) rfl)))
+    have h := Reachable.step _ _ h (.w1PreIncSleepers _ rfl)
+    have h := Reachable.step _ _ h (.w1ProbeRunnext _ rfl)
+    have h := Reachable.step _ _ h (.w1EnterSleep _ rfl)
+    have h := Reachable.step _ _ h (.sPublish _ rfl)
+    have h := Reachable.step _ _ h (.sReadNappers _ rfl)
+    have h := Reachable.step _ _ h (.sReadSleepers _ _ rfl)
+    exact .intro _ (.intro _ (.intro h (.intro (.extraNapperLeaveToRun _ Nat.one_pos)
+      (.intro rfl (.intro rfl (.intro rfl (.intro rfl (.intro rfl rfl))))))))
 
 /-- Negative control (pre-fix Wave 6 H1 bug): Sender S reads `nappers`/`sleepers`
     BEFORE publishing `W0.runnext` (or store-buffer reorders the write past the reads). -/
@@ -542,19 +435,12 @@ theorem broken_no_fence_counterexample (a : Nat) :
          s.w1PC = .sleeping ∧
          s.wakeSignaled = false ∧
          s.nappers = 0 := by
-  let s0 : BrokenState := ⟨none, .init, .preSleep, false⟩
-  let s1 : BrokenState := ⟨none, .readBoth 0 0, .preSleep, false⟩
-  let s2 : BrokenState := ⟨none, .readBoth 0 0, .enteringSleep, false⟩
-  let s3 : BrokenState := ⟨none, .readBoth 0 0, .checked none, false⟩
-  let s4 : BrokenState := ⟨none, .readBoth 0 0, .sleeping, false⟩
-  let s5 : BrokenState := ⟨some a, .done, .sleeping, false⟩
-  have h0 : BrokenReachable a s0 := .init
-  have h1 : BrokenReachable a s1 := .step s0 s1 h0 (.sReadBeforePublish s0 rfl)
-  have h2 : BrokenReachable a s2 := .step s1 s2 h1 (.w1PreToSleep s1 rfl)
-  have h3 : BrokenReachable a s3 := .step s2 s3 h2 (.w1CheckRunnext s2 rfl)
-  have h4 : BrokenReachable a s4 := .step s3 s4 h3 (.w1CommitSleep s3 rfl)
-  have h5 : BrokenReachable a s5 := .step s4 s5 h4 (.sPublishAfterRead s4 0 0 rfl)
-  exact ⟨s5, h5, rfl, rfl, rfl, rfl, rfl⟩
+  have h := BrokenReachable.step _ _ (.init (a := a)) (.sReadBeforePublish _ rfl)
+  have h := BrokenReachable.step _ _ h (.w1PreToSleep _ rfl)
+  have h := BrokenReachable.step _ _ h (.w1CheckRunnext _ rfl)
+  have h := BrokenReachable.step _ _ h (.w1CommitSleep _ rfl)
+  have h := BrokenReachable.step _ _ h (.sPublishAfterRead _ _ _ rfl)
+  exact .intro _ (.intro h (.intro rfl (.intro rfl (.intro rfl (.intro rfl rfl)))))
 
 end DekkerRunnext
 
@@ -679,13 +565,8 @@ def runtimeHasRoom (s : State) : Bool :=
 theorem runtimeHasRoom_iff_exact (s : State) :
     runtimeHasRoom s = true ↔ dataCount (toList s) < s.cap := by
   cases hd : s.directSlot with
-  | none =>
-    simp [runtimeHasRoom, toList, hd]
-    omega
-  | some m =>
-    cases hs : m.isSignal <;>
-      simp [runtimeHasRoom, toList, hd, dataCount_cons, hs] <;>
-      omega
+  | none => simp [runtimeHasRoom, toList, hd]; omega
+  | some m => cases hs : m.isSignal <;> simp [runtimeHasRoom, toList, hd, dataCount_cons, hs] <;> omega
 
 /-- Labeled mailbox transitions for enqueue, dequeue, and actor scheduling flags. -/
 inductive Label where
@@ -742,10 +623,8 @@ structure Inv (cap : Nat) (s : State) : Prop where
   bounded : dataCount (toList s) ≤ cap
 
 theorem init_inv {cap : Nat} {s : State} (h : Init cap s) : Inv cap s := by
-  obtain ⟨hd, hq, hc⟩ := h
-  refine ⟨hc, ?_, ?_⟩
-  · intro m hm; rw [hd] at hm; cases hm
-  · simp [toList, hd, hq, dataCount]
+  refine .mk h.2.2 (fun m hm => by rw [h.1] at hm; cases hm) ?_
+  simp [toList, h.1, h.2.1, dataCount]
 
 theorem step_inv {cap : Nat} {s s' : State} {l : Label} (hi : Inv cap s) (hst : Step s l s') :
     Inv cap s' := by
@@ -753,44 +632,27 @@ theorem step_inv {cap : Nat} {s s' : State} {l : Label} (hi : Inv cap s) (hst : 
   have hb := hi.bounded
   cases hst with
   | deliverDirect m himm hdir hq htc hpk hroom =>
-    refine ⟨hcap, ?_, ?_⟩
-    · intro m' hm'; injection hm' with heq; subst heq; exact himm
-    · rcases hroom with hsig | hr
-      · simp [toList, hq, hsig, dataCount]
-      · have hlt : dataCount (toList s) < s.cap := (runtimeHasRoom_iff_exact s).mp hr
-        cases hs : m.isSignal <;>
-          simp [toList, hdir, hq, hs, dataCount] at hlt ⊢ <;>
-          omega
-  | deliverQueue m hroom =>
-    refine ⟨hcap, hi.gcSafe, ?_⟩
-    have hq : dataCount (toList { s with queue := s.queue ++ [m], parkedUntimed := false }) =
-        dataCount (toList s) + if m.isSignal then 0 else 1 := by
-      cases hd : s.directSlot with
-      | none =>
-        simp [toList, hd, dataCount_append, dataCount_singleton]
-      | some d =>
-        have h0 : dataCount [] = 0 := rfl
-        simp [toList, hd, dataCount_cons, dataCount_append, h0]
-        omega
-    rw [hq]
+    refine .mk hcap (fun m' hm' => by cases hm'; exact himm) ?_
     rcases hroom with hsig | hr
-    · simp [hsig]; exact hb
-    · have hlt : dataCount (toList s) < s.cap := (runtimeHasRoom_iff_exact s).mp hr
-      cases hs : m.isSignal <;> simp <;> omega
+    . simp [toList, hq, hsig, dataCount]
+    . have hlt : dataCount (toList s) < s.cap := (runtimeHasRoom_iff_exact s).mp hr
+      cases hs : m.isSignal <;> simp [toList, hdir, hq, hs, dataCount] at hlt |- <;> omega
+  | deliverQueue m hroom =>
+    refine .mk hcap hi.gcSafe ?_
+    have hq : toList { s with queue := s.queue ++ [m], parkedUntimed := false } = toList s ++ [m] := by
+      cases hd : s.directSlot <;> simp [toList, hd]
+    rw [hq, dataCount_append, dataCount_singleton]
+    rcases hroom with hsig | hr
+    . simp [hsig]; omega
+    . have hlt : dataCount (toList s) < s.cap := (runtimeHasRoom_iff_exact s).mp hr
+      split <;> omega
   | recvDirect m hdir =>
-    refine ⟨hcap, ?_, ?_⟩
-    · intro m' hm'; cases hm'
-    · simp [toList, hdir, dataCount_cons] at hb ⊢
-      omega
+    refine .mk hcap (fun _ h => by cases h) ?_
+    simp [toList, hdir, dataCount_cons] at hb |-; omega
   | recvQueue m rest hdir hq =>
-    refine ⟨hcap, ?_, ?_⟩
-    · intro m' hm'; rw [hdir] at hm'; cases hm'
-    · simp [toList, hdir, hq, dataCount_cons] at hb ⊢
-      omega
-  | parkUntimed hdir hq =>
-    exact ⟨hcap, hi.gcSafe, hi.bounded⟩
-  | setTcAttached b hdir =>
-    exact ⟨hcap, hi.gcSafe, hi.bounded⟩
+    refine .mk hcap hi.gcSafe ?_
+    simp [toList, hdir, hq, dataCount_cons] at hb |-; omega
+  | parkUntimed | setTcAttached => exact .mk hcap hi.gcSafe hb
 
 theorem reachable_inv {cap : Nat} {s : State} (hr : Reachable cap s) : Inv cap s := by
   induction hr with
@@ -805,19 +667,8 @@ theorem direct_slot_fifo_equivalence {s s' : State} {l : Label} (hst : Step s l 
     | .deq m => toList s = m :: toList s'
     | .tau   => toList s' = toList s := by
   cases hst with
-  | deliverDirect m _ hdir hq _ _ _ =>
-    simp [toList, hdir, hq]
-  | deliverQueue m _ =>
-    dsimp
-    cases hd : s.directSlot <;> simp [toList, hd]
-  | recvDirect m hdir =>
-    simp [toList, hdir]
-  | recvQueue m rest hdir hq =>
-    simp [toList, hdir, hq]
-  | parkUntimed _ _ =>
-    rfl
-  | setTcAttached _ _ =>
-    rfl
+  | deliverQueue m _ => dsimp only; cases hd : s.directSlot <;> simp [toList, hd]
+  | _ => first | rfl | simp [toList, *]
 
 /-- Multi-step FIFO trace relation on the concrete mailbox. -/
 inductive Trace : State → List Label → State → Prop where
@@ -844,15 +695,9 @@ theorem direct_slot_trace_fifo {s t : State} {ls : List Label} (htr : Trace s ls
   | cons s mid t l ls hst _ ih =>
     have hstep := direct_slot_fifo_equivalence hst
     cases l with
-    | enq m =>
-      rw [hstep] at ih
-      exact .enq (toList s) (toList t) m ls ih
-    | deq m =>
-      rw [hstep]
-      exact .deq (toList mid) (toList t) m ls ih
-    | tau =>
-      rw [hstep] at ih
-      exact .tau (toList s) (toList t) ls ih
+    | enq m => rw [hstep] at ih; exact .enq _ _ m ls ih
+    | deq m => rw [hstep]; exact .deq _ _ m ls ih
+    | tau => rw [hstep] at ih; exact .tau _ _ ls ih
 
 /-- Pillar 2 Theorem 2: every value ever placed in `directSlot` is an immediate
     word (never a heap pointer requiring GC root scanning). -/
@@ -893,11 +738,7 @@ theorem direct_slot_signal_never_dropped_at_cap {cap : Nat} {s : State}
     can enter via `deliverDirect` or `deliverQueue`. -/
 theorem direct_slot_data_rejected_at_cap {s : State} (hfull : dataCount (toList s) ≥ s.cap) :
     runtimeHasRoom s = false := by
-  cases hr : runtimeHasRoom s with
-  | false => rfl
-  | true =>
-    have hlt := (runtimeHasRoom_iff_exact s).mp hr
-    omega
+  exact Bool.eq_false_iff.mpr fun hr => by have := (runtimeHasRoom_iff_exact s).mp hr; omega
 
 /-- Pillar 2 Theorem 6 (GH #7): total mailbox occupancy is the exact sum of ordinary
     data count and lifecycle signal count, so empty iff both counts are zero
@@ -906,12 +747,8 @@ theorem direct_slot_packed_len_conservation (s : State) :
     (toList s).length = dataCount (toList s) + sigCount (toList s) ∧
     (toList s = [] ↔ dataCount (toList s) = 0 ∧ sigCount (toList s) = 0) := by
   have hlen := length_eq_data_plus_sig (toList s)
-  refine ⟨hlen, ?_⟩
-  constructor
-  · intro heq; simp [heq, dataCount, sigCount]
-  · intro ⟨hd, hs⟩
-    have h0 : (toList s).length = 0 := by omega
-    exact List.eq_nil_of_length_eq_zero h0
+  refine .intro hlen (.intro (fun heq => by simp [heq, dataCount, sigCount]) fun h => ?_)
+  exact List.eq_nil_of_length_eq_zero (by omega)
 
 /-- Pillar 2 Theorem 7 (GH #7, tag-2 / bit-56 recv classification and mode-5 guard):
     every message with a valid runtime encoding is classified identically by the
@@ -921,19 +758,9 @@ theorem direct_slot_recv_classify_and_mode5_sound :
     (∀ m : Msg, m.validRuntimeEncoding = true → m.recvIsSignal = m.isSignal) ∧
     (∀ mode wordTag : Nat, (mode / 4) % 2 ≠ 0 → mode % 4 ≠ 0 →
       (deliverModeValid mode wordTag = true ↔ mode % 4 = 1 ∧ wordTag % 8 = 2)) := by
-  constructor
-  · intro m hv
-    cases m with
-    | immediate tag =>
-      simp only [Msg.validRuntimeEncoding, decide_eq_true_eq] at hv
-      simp [Msg.recvIsSignal, Msg.isSignal, hv]
-    | signalImm tag =>
-      simp only [Msg.validRuntimeEncoding, decide_eq_true_eq] at hv
-      simp [Msg.recvIsSignal, Msg.isSignal, hv]
-    | heapPtr _ => rfl
-    | signalWire _ => rfl
-  · intro mode wordTag hsig himm
-    simp [deliverModeValid, hsig, himm]
+  refine .intro (fun m hv => ?_) fun mode wordTag hsig himm => by simp [deliverModeValid, hsig, himm]
+  cases m <;> simp only [Msg.validRuntimeEncoding, decide_eq_true_eq] at hv <;>
+    simp [Msg.recvIsSignal, Msg.isSignal, hv]
 
 end DirectSlot
 
@@ -1014,59 +841,37 @@ structure KillInv (s : KillState) : Prop where
   doneNotParked : s.killPC = .done → s.actState ≠ .parked
 
 theorem kill_init_inv {s : KillState} (h : KillInit s) : KillInv s := by
-  obtain ⟨ha, _, hm, hr, hk⟩ := h
-  refine ⟨?_, ?_, ?_, ?_⟩
-  · constructor
-    · intro h1; rcases h1 with h1 | h1 <;> rw [hr] at h1 <;> cases h1
-    · intro h1; rw [hm] at h1; cases h1
-  · constructor
-    · intro h1; rw [hk] at h1; cases h1
-    · intro h1; rw [hm] at h1; cases h1
-  · intro h1; rw [hk] at h1; cases h1
-  · intro h1; rw [hk] at h1; cases h1
+  have hm := h.2.2.1; have hr := h.2.2.2.1; have hk := h.2.2.2.2
+  refine .mk (.intro (fun h1 => ?_) fun h1 => ?_) (.intro (fun h1 => ?_) fun h1 => ?_) (fun h1 => ?_) fun h1 => ?_
+  all_goals first
+    | (rw [hm] at h1; cases h1)
+    | (rw [hk] at h1; cases h1)
+    | (rcases h1 with h1 | h1 <;> rw [hr] at h1 <;> cases h1)
+
+private theorem mlk_ne {s : KillState} {a b : Option LockOwner} (ha : s.mlk = a) (hb : s.mlk = b)
+    (hne : Not (a = b)) : False :=
+  hne (ha.symm.trans hb)
 
 theorem kill_step_inv {s s' : KillState} (hi : KillInv s) (hst : KillStep s s') : KillInv s' := by
+  have r1 := hi.recvMlk; have k1 := hi.killMlk; have d1 := hi.doneImpliesFlag; have d2 := hi.doneNotParked
+  have no2 : forall pc : RecvPC, Not (pc = .holdingMlk) -> Not (pc = .parkedHoldingMlk) ->
+      Not (pc = .holdingMlk \/ pc = .parkedHoldingMlk) := fun _ h1 h2 h => h.elim h1 h2
   cases hst with
   | recvAcquireMlk hmlk hr =>
-    refine ⟨by simp, ?_, hi.doneImpliesFlag, hi.doneNotParked⟩
-    constructor
-    · intro hk; have := hi.killMlk.mp hk; rw [hmlk] at this; cases this
-    · intro h; cases h
+    exact .mk (iff_of_true (Or.inl rfl) rfl) (iff_of_false (fun h => mlk_ne (k1.mp h) hmlk nofun) nofun) d1 d2
   | recvCheckKillAbort hmlk hr hk =>
-    refine ⟨by simp, ?_, hi.doneImpliesFlag, ?_⟩
-    · constructor
-      · intro hkp; have := hi.killMlk.mp hkp; rw [hmlk] at this; cases this
-      · intro h; cases h
-    · intro _ h; cases h
-  | recvCommitPark hmlk hr hk =>
-    have hnotDone : s.killPC ≠ .done := by
-      intro hd; exact hk (hi.doneImpliesFlag hd)
-    refine ⟨by simp [hmlk], ?_, hi.doneImpliesFlag, ?_⟩
-    · constructor
-      · intro hkp; have := hi.killMlk.mp hkp; rw [hmlk] at this; cases this
-      · intro h; rw [hmlk] at h; cases h
-    · intro hd; exact absurd hd hnotDone
+    exact .mk (iff_of_false (no2 _ nofun nofun) nofun) (iff_of_false (fun h => mlk_ne (k1.mp h) hmlk nofun) nofun) d1
+      fun _ => nofun
+  | recvCommitPark hmlk hr hk => exact .mk (iff_of_true (Or.inr rfl) hmlk) k1 d1 fun h => absurd (d1 h) hk
   | recvFinishHandoff hmlk hr =>
-    refine ⟨by simp, ?_, hi.doneImpliesFlag, hi.doneNotParked⟩
-    constructor
-    · intro hkp; have := hi.killMlk.mp hkp; rw [hmlk] at this; cases this
-    · intro h; cases h
+    exact .mk (iff_of_false (no2 _ nofun nofun) nofun) (iff_of_false (fun h => mlk_ne (k1.mp h) hmlk nofun) nofun) d1 d2
   | killAcquireMlk hmlk hk =>
-    refine ⟨?_, by simp, ?_, ?_⟩
-    · constructor
-      · intro hr; have := hi.recvMlk.mp hr; rw [hmlk] at this; cases this
-      · intro h; cases h
-    · intro h; cases h
-    · intro h; cases h
+    exact .mk (iff_of_false (fun h => mlk_ne (r1.mp h) hmlk nofun) nofun) (iff_of_true rfl rfl) nofun nofun
   | killMarkAndWake hmlk hk =>
-    refine ⟨?_, by simp, fun _ => rfl, ?_⟩
-    · constructor
-      · intro hr; have := hi.recvMlk.mp hr; rw [hmlk] at this; cases this
-      · intro h; cases h
-    · intro _
-      by_cases hp : s.actState = .parked
-      · simp [hp]
-      · simp [hp]
+    refine .mk (iff_of_false (fun h => mlk_ne (r1.mp h) hmlk nofun) nofun) (iff_of_false nofun nofun) (fun _ => rfl) ?_
+    intro _; dsimp only; split
+    . nofun
+    . assumption
 
 theorem kill_reachable_inv {s : KillState} (hr : KillReachable s) : KillInv s := by
   induction hr with
@@ -1085,29 +890,20 @@ theorem kill_under_mlk_no_lost_kill {s : KillState} (hr : KillReachable s)
 theorem kill_both_interleavings_reachable :
     (∃ s, KillReachable s ∧ s.killPC = .done ∧ s.actState = .recvSlow) ∧
     (∃ s, KillReachable s ∧ s.killPC = .done ∧ s.actState = .wokenForKill) := by
-  let s0 : KillState := ⟨.running, 0, none, .start, .start⟩
-  have h0 : KillReachable s0 := .init s0 ⟨rfl, rfl, rfl, rfl, rfl⟩
+  have h0 := KillReachable.init (KillState.mk .running 0 none .start .start) (.intro rfl (.intro rfl (.intro rfl
+    (.intro rfl rfl))))
   constructor
-  · let s1 : KillState := ⟨.running, 0, some .killer, .start, .holdingMlk⟩
-    let s2 : KillState := ⟨.running, 2, none, .start, .done⟩
-    let s3 : KillState := ⟨.running, 2, some .receiver, .holdingMlk, .done⟩
-    let s4 : KillState := ⟨.recvSlow, 2, none, .abortedToSlow, .done⟩
-    have h1 : KillReachable s1 := .step s0 s1 h0 (.killAcquireMlk s0 rfl rfl)
-    have h2 : KillReachable s2 := .step s1 s2 h1 (.killMarkAndWake s1 rfl rfl)
-    have h3 : KillReachable s3 := .step s2 s3 h2 (.recvAcquireMlk s2 rfl rfl)
-    have h4 : KillReachable s4 := .step s3 s4 h3 (.recvCheckKillAbort s3 rfl rfl rfl)
-    exact ⟨s4, h4, rfl, rfl⟩
-  · let s1 : KillState := ⟨.running, 0, some .receiver, .holdingMlk, .start⟩
-    let s2 : KillState := ⟨.parked, 0, some .receiver, .parkedHoldingMlk, .start⟩
-    let s3 : KillState := ⟨.parked, 0, none, .parkedReleasedMlk, .start⟩
-    let s4 : KillState := ⟨.parked, 0, some .killer, .parkedReleasedMlk, .holdingMlk⟩
-    let s5 : KillState := ⟨.wokenForKill, 2, none, .parkedReleasedMlk, .done⟩
-    have h1 : KillReachable s1 := .step s0 s1 h0 (.recvAcquireMlk s0 rfl rfl)
-    have h2 : KillReachable s2 := .step s1 s2 h1 (.recvCommitPark s1 rfl rfl (by decide))
-    have h3 : KillReachable s3 := .step s2 s3 h2 (.recvFinishHandoff s2 rfl rfl)
-    have h4 : KillReachable s4 := .step s3 s4 h3 (.killAcquireMlk s3 rfl rfl)
-    have h5 : KillReachable s5 := .step s4 s5 h4 (.killMarkAndWake s4 rfl rfl)
-    exact ⟨s5, h5, rfl, rfl⟩
+  . have h := KillReachable.step _ _ h0 (.killAcquireMlk _ rfl rfl)
+    have h := KillReachable.step _ _ h (.killMarkAndWake _ rfl rfl)
+    have h := KillReachable.step _ _ h (.recvAcquireMlk _ rfl rfl)
+    have h := KillReachable.step _ _ h (.recvCheckKillAbort _ rfl rfl rfl)
+    exact .intro _ (.intro h (.intro rfl rfl))
+  . have h := KillReachable.step _ _ h0 (.recvAcquireMlk _ rfl rfl)
+    have h := KillReachable.step _ _ h (.recvCommitPark _ rfl rfl (by decide))
+    have h := KillReachable.step _ _ h (.recvFinishHandoff _ rfl rfl)
+    have h := KillReachable.step _ _ h (.killAcquireMlk _ rfl rfl)
+    have h := KillReachable.step _ _ h (.killMarkAndWake _ rfl rfl)
+    exact .intro _ (.intro h (.intro rfl rfl))
 
 /-! ### Part 3B: Per-Actor Destination Cache (`TC+122944`/`+122952`) & Worker Cache (`w+104`) Refcount Conservation -/
 
@@ -1122,14 +918,12 @@ def countPins {m n : Nat} (f : Fin m → Option (Fin n)) (t : Fin n) : Nat :=
 
 theorem countPins_zero {m n : Nat} (t : Fin n) :
     countPins (fun (_ : Fin m) => (none : Option (Fin n))) t = 0 := by
-  unfold countPins
-  suffices ∀ k (hk : k ≤ m), countPins.go (fun (_ : Fin m) => (none : Option (Fin n))) t k hk = 0 from
-    this m (Nat.le_refl m)
+  suffices h : forall k (hk : k <= m), countPins.go (fun (_ : Fin m) => (none : Option (Fin n))) t k hk = 0 from
+    h m (Nat.le_refl m)
   intro k hk
   induction k with
   | zero => rfl
-  | succ k ih =>
-    simp [countPins.go, ih (Nat.le_of_succ_le hk)]
+  | succ k ih => simp [countPins.go, ih (Nat.le_of_succ_le hk)]
 
 theorem countPins_upd_go {m n : Nat} (f : Fin m → Option (Fin n))
     (i : Fin m) (v : Option (Fin n)) (t : Fin n) :
@@ -1142,15 +936,11 @@ theorem countPins_upd_go {m n : Nat} (f : Fin m → Option (Fin n))
   | succ k ih =>
     have ihk := ih (Nat.le_of_succ_le hk)
     simp only [countPins.go]
-    by_cases heq : (⟨k, hk⟩ : Fin m) = i
-    · have hval : i.val = k := by cases heq; rfl
-      have hnotlt : ¬ (i.val < k) := by omega
-      have hlt : i.val < k + 1 := by omega
-      simp only [heq, upd_same, hnotlt, false_and, ↓reduceIte, hlt, true_and] at ihk ⊢
+    by_cases heq : (Fin.mk k hk) = i
+    . subst heq; simp only [upd_same, Nat.lt_irrefl, false_and, Nat.lt_succ_self, true_and, ite_false] at ihk |-
       split <;> split <;> omega
-    · have hne : i.val ≠ k := by
-        intro h; apply heq; exact Fin.ext h.symm
-      have hiff : i.val < k + 1 ↔ i.val < k := by omega
+    . have hne : Not (i.val = k) := fun h => heq (Fin.ext h.symm)
+      have hiff : i.val < k + 1 <-> i.val < k := by omega
       simp only [upd_other f v heq, hiff]
       split <;> omega
 
@@ -1259,113 +1049,78 @@ inductive CacheReachable {nA nW : Nat} : CacheState nA nW → Prop where
   | step (s t : CacheState nA nW) (hr : CacheReachable s) (hst : CacheStep s t) :
       CacheReachable t
 
+private theorem ite_le {m n : Nat} (f : Fin m -> Option (Fin n)) (i : Fin m) (t : Fin n) :
+    (if f i = some t then 1 else 0) <= countPins f t := by
+  split
+  . exact countPins_pos_of_eq f i t (by assumption)
+  . exact Nat.zero_le _
+
+private theorem dec_apply {nA : Nat} (rc : Fin nA -> Nat) (o : Option (Fin nA)) (t : Fin nA)
+    (hle : (if o = some t then 1 else 0) <= rc t) : decOptRef rc o t + (if o = some t then 1 else 0) = rc t := by
+  cases o with
+  | none => rfl
+  | some x =>
+    by_cases h : x = t
+    . subst h; simp [decOptRef, decRef] at hle |-; omega
+    . simp [decOptRef, decRef, upd, Ne.symm h, h]
+
+private theorem slot_clear {m nA : Nat} (f : Fin m -> Option (Fin nA)) (i : Fin m) (rc : Fin nA -> Nat)
+    (t : Fin nA) (hle : countPins f t <= rc t) :
+    decOptRef rc (f i) t + countPins f t = rc t + countPins (upd f i none) t := by
+  have : countPins (upd f i none) t + (if f i = some t then 1 else 0) = countPins f t := countPins_upd f i none t
+  have := ite_le f i t
+  have := dec_apply rc (f i) t (by omega)
+  omega
+
+private theorem slot_swap {m nA : Nat} (f : Fin m -> Option (Fin nA)) (i : Fin m) (d : Fin nA)
+    (rc : Fin nA -> Nat) (t : Fin nA) (hle : countPins f t <= rc t) :
+    decOptRef (incRef rc d) (f i) t + countPins f t = rc t + countPins (upd f i (some d)) t := by
+  have := countPins_upd f i (some d) t
+  have hinc : incRef rc d t = rc t + (if some d = some t then 1 else 0) := by
+    by_cases h : d = t
+    . subst h; simp [incRef]
+    . simp [incRef, upd, h, Ne.symm h]
+  have := ite_le f i t
+  have := dec_apply (incRef rc d) (f i) t (by omega)
+  omega
+
 theorem cache_init_inv {nA nW : Nat} {s : CacheState nA nW} (h : CacheInit s) :
     ∀ t, s.refcount t = activePins s t := by
-  obtain ⟨hac, hwc, hrc⟩ := h
   intro t
-  have ha : s.actorCache = fun _ => none := funext hac
-  have hw : s.workerCache = fun _ => none := funext hwc
-  simp [hrc t, activePins, ha, hw, countPins_zero]
+  have ha : s.actorCache = fun _ => none := funext h.1
+  have hw : s.workerCache = fun _ => none := funext h.2.1
+  simp [h.2.2 t, activePins, ha, hw, countPins_zero]
 
 theorem cache_step_inv {nA nW : Nat} {s s' : CacheState nA nW}
     (hi : ∀ t, s.refcount t = activePins s t) (hst : CacheStep s s') :
     ∀ t, s'.refcount t = activePins s' t := by
+  intro t
+  have h0 := hi t
+  unfold activePins at h0
   cases hst with
-  | actorCacheHit _ _ _ _ => exact hi
-  | workerCacheHit _ _ _ _ => exact hi
+  | actorCacheHit _ _ _ _ | workerCacheHit _ _ _ _ => exact hi t
   | actorCacheMissSwap sender dst =>
-    intro t
-    have hbase := hi t
-    have hupd := countPins_upd s.actorCache sender (some dst) t
-    cases hold : s.actorCache sender with
-    | none =>
-      simp only [decOptRef, incRef, activePins, hold] at hupd hbase ⊢
-      by_cases ht : t = dst
-      · subst ht; simp at hupd ⊢; omega
-      · simp [ht, Ne.symm ht] at hupd ⊢; omega
-    | some old =>
-      have hpos : 0 < countPins s.actorCache old := countPins_pos_of_eq s.actorCache sender old hold
-      simp only [decOptRef, decRef, incRef, activePins, hold] at hupd hbase ⊢
-      by_cases ho : t = old <;> by_cases hd : t = dst
-      · subst ho; subst hd; simp at hupd ⊢; omega
-      · subst ho; simp [hd, Ne.symm hd] at hupd ⊢; omega
-      · subst hd; simp [ho, Ne.symm ho] at hupd ⊢; omega
-      · simp [ho, Ne.symm ho, hd, Ne.symm hd] at hupd ⊢; omega
-  | tcDetach a =>
-    intro t
-    have hbase := hi t
-    have hupd := countPins_upd s.actorCache a none t
-    cases hold : s.actorCache a with
-    | none =>
-      simp only [decOptRef, activePins, hold] at hupd hbase ⊢
-      omega
-    | some old =>
-      have hpos : 0 < countPins s.actorCache old := countPins_pos_of_eq s.actorCache a old hold
-      simp only [decOptRef, decRef, activePins, hold] at hupd hbase ⊢
-      by_cases ho : t = old
-      · subst ho; simp at hupd ⊢; omega
-      · simp [ho, Ne.symm ho] at hupd ⊢; omega
-  | reapRelease w a sc hsc _ =>
-    intro t
-    have hbase := hi t
-    have hupd := countPins_upd s.actorCache a none t
-    have hpos : 0 < countPins s.actorCache sc := countPins_pos_of_eq s.actorCache a sc hsc
-    simp only [decRef, activePins, hsc] at hupd hbase ⊢
-    by_cases ho : t = sc
-    · subst ho; simp at hupd ⊢; omega
-    · simp [ho, Ne.symm ho] at hupd ⊢; omega
-  | reapTransfer w a sc hsc _ _ _ =>
-    intro t
-    have hbase := hi t
-    have hupdA := countPins_upd s.actorCache a none t
-    have hupdW := countPins_upd s.workerCache w (some sc) t
-    have hposA : 0 < countPins s.actorCache sc := countPins_pos_of_eq s.actorCache a sc hsc
-    cases hold : s.workerCache w with
-    | none =>
-      simp only [decOptRef, activePins, hsc, hold] at hupdA hupdW hbase ⊢
-      by_cases hs : t = sc
-      · subst hs; simp at hupdA hupdW ⊢; omega
-      · simp [Ne.symm hs] at hupdA hupdW ⊢; omega
-    | some old =>
-      have hposW : 0 < countPins s.workerCache old := countPins_pos_of_eq s.workerCache w old hold
-      simp only [decOptRef, decRef, activePins, hsc, hold] at hupdA hupdW hbase ⊢
-      by_cases ho : t = old <;> by_cases hs : t = sc
-      · subst ho; subst hs; simp at hupdA hupdW ⊢; omega
-      · subst ho; simp [Ne.symm hs] at hupdA hupdW ⊢; omega
-      · subst hs; simp [ho, Ne.symm ho] at hupdA hupdW ⊢; omega
-      · simp [ho, Ne.symm ho, Ne.symm hs] at hupdA hupdW ⊢; omega
+    have := slot_swap s.actorCache sender dst s.refcount t (by omega)
+    dsimp only [activePins]; omega
   | workerCacheUpdate w dst =>
-    intro t
-    have hbase := hi t
-    have hupd := countPins_upd s.workerCache w (some dst) t
-    cases hold : s.workerCache w with
-    | none =>
-      simp only [decOptRef, incRef, activePins, hold] at hupd hbase ⊢
-      by_cases ht : t = dst
-      · subst ht; simp at hupd ⊢; omega
-      · simp [ht, Ne.symm ht] at hupd ⊢; omega
-    | some old =>
-      have hpos : 0 < countPins s.workerCache old := countPins_pos_of_eq s.workerCache w old hold
-      simp only [decOptRef, decRef, incRef, activePins, hold] at hupd hbase ⊢
-      by_cases ho : t = old <;> by_cases hd : t = dst
-      · subst ho; subst hd; simp at hupd ⊢; omega
-      · subst ho; simp [hd, Ne.symm hd] at hupd ⊢; omega
-      · subst hd; simp [ho, Ne.symm ho] at hupd ⊢; omega
-      · simp [ho, Ne.symm ho, hd, Ne.symm hd] at hupd ⊢; omega
+    have := slot_swap s.workerCache w dst s.refcount t (by omega)
+    dsimp only [activePins]; omega
+  | tcDetach a =>
+    have := slot_clear s.actorCache a s.refcount t (by omega)
+    dsimp only [activePins]; omega
   | workerCacheClear w =>
-    intro t
-    have hbase := hi t
-    have hupd := countPins_upd s.workerCache w none t
-    cases hold : s.workerCache w with
-    | none =>
-      simp only [decOptRef, activePins, hold] at hupd hbase ⊢
-      omega
-    | some old =>
-      have hpos : 0 < countPins s.workerCache old := countPins_pos_of_eq s.workerCache w old hold
-      simp only [decOptRef, decRef, activePins, hold] at hupd hbase ⊢
-      by_cases ho : t = old
-      · subst ho; simp at hupd ⊢; omega
-      · simp [ho, Ne.symm ho] at hupd ⊢; omega
+    have := slot_clear s.workerCache w s.refcount t (by omega)
+    dsimp only [activePins]; omega
+  | reapRelease w a sc hsc _ =>
+    have := slot_clear s.actorCache a s.refcount t (by omega)
+    simp only [hsc, decOptRef] at this; dsimp only [activePins]; omega
+  | reapTransfer w a sc hsc _ _ _ =>
+    have h1 : countPins (upd s.actorCache a none) t + (if s.actorCache a = some t then 1 else 0) =
+      countPins s.actorCache t := countPins_upd s.actorCache a none t
+    have h2 := countPins_upd s.workerCache w (some sc) t
+    have := ite_le s.workerCache w t
+    have := dec_apply s.refcount (s.workerCache w) t (by omega)
+    rw [hsc] at h1; dsimp only [activePins]; omega
 
 /-- Pillar 3B main theorem: in every reachable state, each target actor's
     refcount equals the exact sum of active per-actor and per-worker cache pins
@@ -1373,11 +1128,9 @@ theorem cache_step_inv {nA nW : Nat} {s s' : CacheState nA nW}
 theorem dest_cache_refcount_conservation {nA nW : Nat} {s : CacheState nA nW}
     (hr : CacheReachable s) (t : Fin nA) :
     s.refcount t = activePins s t := by
-  have hall : ∀ x, s.refcount x = activePins s x := by
-    induction hr with
-    | init _ h => exact cache_init_inv h
-    | step _ _ _ hst ih => exact cache_step_inv ih hst
-  exact hall t
+  induction hr generalizing t with
+  | init _ h => exact cache_init_inv h t
+  | step _ _ _ hst ih => exact cache_step_inv ih hst t
 
 /-- Corollary (no UAF): any target held in an actor or worker cache has strictly
     positive refcount. -/
@@ -1387,9 +1140,9 @@ theorem dest_cache_pinned_pos {nA nW : Nat} {s : CacheState nA nW}
     0 < s.refcount t := by
   rw [dest_cache_refcount_conservation hr t]
   unfold activePins
-  rcases hpin with ⟨a, ha⟩ | ⟨w, hw⟩
-  · have := countPins_pos_of_eq s.actorCache a t ha; omega
-  · have := countPins_pos_of_eq s.workerCache w t hw; omega
+  rcases hpin with h | h <;> cases h <;> rename_i x hx
+  . have := countPins_pos_of_eq s.actorCache x t hx; omega
+  . have := countPins_pos_of_eq s.workerCache x t hx; omega
 
 end KillAndDestCache
 
@@ -1444,9 +1197,7 @@ theorem mkToken_bounded_inj {g1 g2 fd1 fd2 : Nat}
     (mkToken g1 fd1 = mkToken g2 fd2 → g1 = g2 ∧ fd1 = fd2) := by
   unfold MAX_GEN at hg1
   unfold mkToken U64_LIMIT
-  constructor
-  · omega
-  · intro heq; omega
+  exact .intro (by omega) fun _ => by omega
 
 /-- Wave 11C bit 60..62 headroom: for every `gen < 2^43` and `fd < 2^17 - 1` the readiness token
     stays strictly below `2^60` (hence below `2^61` and `2^64`), so `rt_acr_uring_harvest_locked`'s
@@ -1456,11 +1207,7 @@ theorem mkToken_lt_2pow60 {gen fd : Nat} (hg : gen < MAX_GEN) (hfd : fd < 131071
     mkToken gen fd < 2 ^ 60 ∧ mkToken gen fd < 2 ^ 61 ∧ mkToken gen fd < 2 ^ 64 := by
   unfold MAX_GEN at hg
   unfold mkToken
-  have h60 : (2 : Nat) ^ 60 = 1152921504606846976 := by decide
-  have h61 : (2 : Nat) ^ 61 = 2305843009213693952 := by decide
-  have h64 : (2 : Nat) ^ 64 = 18446744073709551616 := by decide
-  rw [h60, h61, h64]
-  omega
+  refine .intro ?_ (.intro ?_ ?_) <;> omega
 
 /-- The bound is tight: the largest accepted generation `2^43 - 1` with `fd = 2^17 - 2` lands
     exactly at `2^60 - 1`, while the first rejected generation `2^43` would already set bit 60
@@ -1529,36 +1276,28 @@ theorem countList_append {α : Type} [DecidableEq α] (x : α) (l1 l2 : List α)
     countList x (l1 ++ l2) = countList x l1 + countList x l2 := by
   induction l1 with
   | nil => simp [countList]
-  | cons y ys ih =>
-    simp [countList, ih]
-    omega
+  | cons y ys ih => simp [countList, ih]; omega
 
 theorem countList_reverse {α : Type} [DecidableEq α] (x : α) (l : List α) :
     countList x l.reverse = countList x l := by
   induction l with
   | nil => rfl
-  | cons y ys ih =>
-    simp [List.reverse_cons, countList_append, countList, ih]
-    omega
+  | cons y ys ih => simp [List.reverse_cons, countList_append, countList, ih]; omega
 
 theorem mem_of_countList_pos {α : Type} [DecidableEq α] {x : α} {l : List α}
     (h : 0 < countList x l) : x ∈ l := by
   induction l with
   | nil => simp [countList] at h
   | cons y ys ih =>
-    simp only [countList] at h
     by_cases heq : y = x
-    · subst heq; exact List.Mem.head _
-    · simp [heq] at h
-      exact List.Mem.tail _ (ih h)
+    . subst heq; exact List.Mem.head _
+    . simp [countList, heq] at h; exact List.Mem.tail _ (ih h)
 
 theorem countList_pos_of_mem {α : Type} [DecidableEq α] {x : α} {l : List α}
     (h : x ∈ l) : 0 < countList x l := by
   induction h with
   | head _ => simp [countList]; omega
-  | tail _ _ ih =>
-    simp only [countList]
-    omega
+  | tail _ _ ih => simp only [countList]; omega
 
 /-- Remove one matching timer entry from the shard timer heap (`rt_acr_reactor_heap_remove`). -/
 def heapRemove (e : TimerEntry) : List TimerEntry → List TimerEntry
@@ -1573,28 +1312,27 @@ theorem countList_heapRemove_same (e : TimerEntry) (h : List TimerEntry) :
     countList e (heapRemove e h) = countList e h - 1 := by
   induction h with
   | nil => rfl
-  | cons x xs ih =>
-    by_cases hx : x = e
-    · subst hx; simp [heapRemove, countList]
-    · simp [heapRemove, hx, countList, ih]
+  | cons x xs ih => by_cases hx : x = e <;> simp [heapRemove, hx, countList, ih]
 
 theorem countList_heapRemove_other {e e' : TimerEntry} (hne : e' ≠ e) (h : List TimerEntry) :
     countList e' (heapRemove e h) = countList e' h := by
   induction h with
   | nil => rfl
-  | cons x xs ih =>
-    by_cases hx : x = e
-    · subst hx; simp [heapRemove, countList, Ne.symm hne]
-    · simp [heapRemove, hx, countList, ih]
+  | cons x xs ih => by_cases hx : x = e <;> simp [heapRemove, hx, countList, ih, Ne.symm hne]
 
 theorem countList_heapPush_same (e : TimerEntry) (h : List TimerEntry) :
     countList e (heapPush e h) = countList e h + 1 := by
-  simp [heapPush, countList]
-  omega
+  simp [heapPush, countList]; omega
 
 theorem countList_heapPush_other {e e' : TimerEntry} (hne : e' ≠ e) (h : List TimerEntry) :
     countList e' (heapPush e h) = countList e' h := by
   simp [heapPush, countList, Ne.symm hne]
+
+private theorem count_heapRemove (x e : TimerEntry) (h : List TimerEntry) :
+    countList e (heapRemove x h) = countList e h - (if x = e then 1 else 0) := by
+  by_cases hx : x = e
+  . subst hx; simp [countList_heapRemove_same]
+  . simp [countList_heapRemove_other (Ne.symm hx), hx]
 
 /-- Extract all timed `(actor, deadline)` entries from a waiter list. -/
 def timedEntries : List Waiter → List TimerEntry
@@ -1623,12 +1361,8 @@ theorem mem_timedEntries_of_mem {w : Waiter} {ws : List Waiter} {dl : Nat}
     (hw : w ∈ ws) (hdl : w.deadline = some dl) :
     ⟨w.actor, dl⟩ ∈ timedEntries ws := by
   induction hw with
-  | head _ =>
-    simp [timedEntries, hdl]
-  | tail w' _ ih =>
-    cases h' : w'.deadline
-    · simp [timedEntries, h']; exact ih
-    · simp [timedEntries, h']; right; exact ih
+  | head _ => simp [timedEntries, hdl]
+  | tail w' _ ih => cases h' : w'.deadline <;> simp [timedEntries, h', ih]
 
 /-- Shard timer-heap invariant: the timer heap contains the exact multiset of
     `(w.actor, dl)` entries for all timed waiters currently in `ws`. -/
@@ -1681,28 +1415,13 @@ theorem migrateLoop_clears_uring (epollLink : Waiter → Nat)
     (hkept : ∀ w ∈ kept, w.backend = .epoll) :
     ∀ w ∈ (migrateLoop epollLink rem kept heap errs).waiters, w.backend = .epoll := by
   induction rem generalizing kept heap errs with
-  | nil =>
-    intro w hw
-    simp [migrateLoop] at hw
-    exact hkept w hw
+  | nil => intro w hw; simp [migrateLoop] at hw; exact hkept w hw
   | cons w rest ih =>
-    cases hb : w.backend with
-    | epoll =>
-      simp only [migrateLoop, hb]
-      apply ih
-      intro x hx
-      cases hx with
-      | head _ => exact hb
-      | tail _ htail => exact hkept x htail
-    | uring =>
-      simp only [migrateLoop, hb]
-      split
-      · apply ih
-        intro x hx
-        cases hx with
-        | head _ => rfl
-        | tail _ htail => exact hkept x htail
-      · exact ih kept _ _ hkept
+    cases hb : w.backend <;> simp only [migrateLoop, hb] <;> try split
+    all_goals first
+      | exact ih _ _ _ hkept
+      | exact ih _ _ _ (List.forall_mem_cons.mpr (.intro hb hkept))
+      | exact ih _ _ _ (List.forall_mem_cons.mpr (.intro rfl hkept))
 
 /-- Pillar 4 Theorem (H1.1): after `migrateWaiters`, ZERO waiters remain with
     `backend == .uring` (every retained waiter is in `.epoll`). -/
@@ -1723,60 +1442,12 @@ theorem migrateLoop_heapSynced (epollLink : Waiter → Nat)
     rw [countList_timedEntries_reverse]
     simpa using hsync e
   | cons w rest ih =>
-    cases hb : w.backend with
-    | epoll =>
-      simp only [migrateLoop, hb]
-      apply ih
-      intro e
+    cases hb : w.backend <;> simp only [migrateLoop, hb] <;> try split
+    all_goals
+      refine ih _ _ _ fun e => ?_
       have h0 := hsync e
-      rw [h0]
-      cases hdl : w.deadline <;>
-        simp [List.cons_append, timedEntries_append, timedEntries, hdl, countList_append, countList] <;>
-        omega
-    | uring =>
-      simp only [migrateLoop, hb]
-      split
-      · apply ih
-        intro e
-        have h0 := hsync e
-        cases hdl : w.deadline with
-        | none =>
-          rw [h0]
-          simp only [List.cons_append, timedEntries_append, timedEntries, hdl, countList_append]
-        | some dl =>
-          by_cases he : e = ⟨w.actor, dl⟩
-          · subst he
-            have hpos : 0 < countList ⟨w.actor, dl⟩ heap := by
-              rw [h0]
-              simp [timedEntries, hdl, countList]
-              omega
-            rw [countList_heapPush_same, countList_heapRemove_same, h0]
-            simp only [List.cons_append, timedEntries_append, timedEntries, hdl,
-              countList_append, countList, ↓reduceIte]
-            omega
-          · rw [countList_heapPush_other he, countList_heapRemove_other he, h0]
-            simp only [List.cons_append, timedEntries_append, timedEntries, hdl,
-              countList_append, countList]
-            omega
-      · apply ih
-        intro e
-        have h0 := hsync e
-        cases hdl : w.deadline with
-        | none =>
-          rw [h0]
-          simp only [List.cons_append, timedEntries_append, timedEntries, hdl, countList_append]
-        | some dl =>
-          by_cases he : e = ⟨w.actor, dl⟩
-          · subst he
-            rw [countList_heapRemove_same, h0]
-            simp only [List.cons_append, timedEntries_append, timedEntries, hdl,
-              countList_append, countList, ↓reduceIte]
-            omega
-          · rw [countList_heapRemove_other he, h0]
-            simp only [List.cons_append, timedEntries_append, timedEntries, hdl,
-              countList_append, countList]
-            have hne : (⟨w.actor, dl⟩ : TimerEntry) ≠ e := Ne.symm he
-            simp [hne]
+      cases hdl : w.deadline <;> simp only [hdl, List.cons_append, timedEntries_append, timedEntries,
+        countList_append, countList, count_heapRemove, heapPush] at h0 |- <;> omega
 
 /-- `migrateWaiters` preserves exact timer-heap synchronization. -/
 theorem migration_heap_synced (epollLink : Waiter → Nat)
@@ -1795,10 +1466,8 @@ theorem migration_deadline_preservation (epollLink : Waiter → Nat)
     (hw : w ∈ (migrateWaiters epollLink ws heap err0).waiters)
     (hdl : w.deadline = some dl) :
     ⟨w.actor, dl⟩ ∈ (migrateWaiters epollLink ws heap err0).timerHeap := by
-  have hs' := migration_heap_synced epollLink ws heap err0 hsync ⟨w.actor, dl⟩
-  have hmem := mem_timedEntries_of_mem hw hdl
-  have hpos := countList_pos_of_mem hmem
-  rw [← hs'] at hpos
+  have hpos := countList_pos_of_mem (mem_timedEntries_of_mem hw hdl)
+  rw [<- migration_heap_synced epollLink ws heap err0 hsync] at hpos
   exact mem_of_countList_pos hpos
 
 theorem migrateLoop_preserves_kept (epollLink : Waiter → Nat)
@@ -1806,36 +1475,20 @@ theorem migrateLoop_preserves_kept (epollLink : Waiter → Nat)
     {w : Waiter} (hw : w ∈ kept) :
     w ∈ (migrateLoop epollLink rem kept heap errs).waiters := by
   induction rem generalizing kept heap errs with
-  | nil =>
-    simp [migrateLoop, hw]
+  | nil => simp [migrateLoop, hw]
   | cons x rest ih =>
-    cases hb : x.backend with
-    | epoll =>
-      simp only [migrateLoop, hb]
-      exact ih (x :: kept) heap errs (List.Mem.tail _ hw)
-    | uring =>
-      simp only [migrateLoop, hb]
-      split
-      · exact ih ({ x with backend := .epoll } :: kept) _ errs (List.Mem.tail _ hw)
-      · exact ih kept _ _ hw
+    cases hb : x.backend <;> simp only [migrateLoop, hb] <;> try split
+    all_goals first | exact ih _ _ _ hw | exact ih _ _ _ (List.Mem.tail _ hw)
 
 theorem migrateLoop_preserves_errs (epollLink : Waiter → Nat)
     (rem kept : List Waiter) (heap : List TimerEntry) (errs : List (Nat × Nat))
     {p : Nat × Nat} (hp : p ∈ errs) :
     p ∈ (migrateLoop epollLink rem kept heap errs).wokenWithErr := by
   induction rem generalizing kept heap errs with
-  | nil =>
-    simpa [migrateLoop] using hp
+  | nil => simpa [migrateLoop] using hp
   | cons x rest ih =>
-    cases hb : x.backend with
-    | epoll =>
-      simp only [migrateLoop, hb]
-      exact ih (x :: kept) heap errs hp
-    | uring =>
-      simp only [migrateLoop, hb]
-      split
-      · exact ih ({ x with backend := .epoll } :: kept) _ errs hp
-      · exact ih kept _ (errs ++ [(x.actor, epollLink x)]) (List.mem_append_left _ hp)
+    cases hb : x.backend <;> simp only [migrateLoop, hb] <;> try split
+    all_goals first | exact ih _ _ _ hp | exact ih _ _ _ (List.mem_append_left _ hp)
 
 theorem migrateLoop_no_dropped (epollLink : Waiter → Nat)
     (rem kept : List Waiter) (heap : List TimerEntry) (errs : List (Nat × Nat))
@@ -1848,34 +1501,16 @@ theorem migrateLoop_no_dropped (epollLink : Waiter → Nat)
   | cons x rest ih =>
     cases hw with
     | head _ =>
-      cases hb : w.backend with
-      | epoll =>
-        left
-        simp only [migrateLoop, hb]
-        have heq : ({ w with backend := .epoll } : Waiter) = w := by
-          cases w; simp at hb; subst hb; rfl
-        rw [heq]
+      cases hb : w.backend <;> simp only [migrateLoop, hb] <;> try split
+      . refine Or.inl ?_
+        rw [show ({ w with backend := .epoll } : Waiter) = w by rw [<- hb]]
         exact migrateLoop_preserves_kept epollLink rest (w :: kept) heap errs (List.Mem.head _)
-      | uring =>
-        simp only [migrateLoop, hb]
-        split
-        · left
-          exact migrateLoop_preserves_kept epollLink rest ({ w with backend := .epoll } :: kept) _ errs (List.Mem.head _)
-        · rename_i hne
-          right
-          refine ⟨trivial, hne, ?_⟩
-          exact migrateLoop_preserves_errs epollLink rest kept _ (errs ++ [(w.actor, epollLink w)])
-            (List.mem_append_right _ (List.Mem.head _))
+      . exact Or.inl (migrateLoop_preserves_kept _ _ _ _ _ (List.Mem.head _))
+      . exact Or.inr (.intro trivial (.intro (by assumption) (migrateLoop_preserves_errs _ _ _ _ _
+          (List.mem_append_right _ (List.Mem.head _)))))
     | tail _ htail =>
-      cases hb : x.backend with
-      | epoll =>
-        simp only [migrateLoop, hb]
-        exact ih (x :: kept) heap errs htail
-      | uring =>
-        simp only [migrateLoop, hb]
-        split
-        · exact ih ({ x with backend := .epoll } :: kept) _ errs htail
-        · exact ih kept _ _ htail
+      cases hb : x.backend <;> simp only [migrateLoop, hb] <;> try split
+      all_goals exact ih _ _ _ htail
 
 /-- Pillar 4 Theorem (H1.3): EVERY original waiter is either still parked in
     epoll (with its exact original deadline preserved in both the waiter entry
@@ -1889,13 +1524,8 @@ theorem migration_no_dropped_waiters (epollLink : Waiter → Nat)
         ⟨w.actor, dl⟩ ∈ (migrateWaiters epollLink ws heap err0).timerHeap) ∨
     (w.backend = .uring ∧ epollLink w ≠ 0 ∧
       (w.actor, epollLink w) ∈ (migrateWaiters epollLink ws heap err0).wokenWithErr) := by
-  rcases migrateLoop_no_dropped epollLink ws [] heap err0 hw with hkept | herr
-  · left
-    refine ⟨hkept, ?_⟩
-    intro dl hdl
-    exact @migration_deadline_preservation epollLink ws heap err0 hsync
-      { w with backend := .epoll } dl hkept (by simpa using hdl)
-  · exact Or.inr herr
+  exact (migrateLoop_no_dropped epollLink ws [] heap err0 hw).imp_left fun hkept => .intro hkept fun dl hdl =>
+    migration_deadline_preservation (w := { w with backend := .epoll }) epollLink ws heap err0 hsync hkept hdl
 
 /-- Per-FD reactor slot state (`acr_reactor_fdst[fd]` + TCP handle `+8` word). -/
 structure FdSlot where
@@ -1942,21 +1572,8 @@ theorem countList_removeWaitersFromHeap (removed : List Waiter) (h : List TimerE
   induction removed generalizing h with
   | nil => simp [removeWaitersFromHeap, timedEntries, countList]
   | cons w ws ih =>
-    cases hdl : w.deadline with
-    | none =>
-      simp only [removeWaitersFromHeap, timedEntries, hdl]
-      exact ih h
-    | some dl =>
-      simp only [removeWaitersFromHeap, timedEntries, hdl, countList]
-      rw [ih]
-      by_cases he : e = ⟨w.actor, dl⟩
-      · subst he
-        rw [countList_heapRemove_same]
-        simp
-        omega
-      · rw [countList_heapRemove_other he]
-        have hne : (⟨w.actor, dl⟩ : TimerEntry) ≠ e := Ne.symm he
-        simp [hne]
+    cases hdl : w.deadline <;>
+      simp only [removeWaitersFromHeap, timedEntries, hdl, countList, ih, count_heapRemove] <;> omega
 
 theorem countList_timedEntries_filter_partition (p : Waiter → Bool) (ws : List Waiter) (e : TimerEntry) :
     countList e (timedEntries (ws.filter p)) + countList e (timedEntries (ws.filter (fun w => !p w))) =
@@ -2063,134 +1680,91 @@ structure ReactorInv (s : ReactorState) : Prop where
       tok = mkToken (s.slots fd).gen fd ∧ (s.slots fd).gen ≤ s.ringGen r
   heapSynced : HeapSynced s.waiters s.timerHeap
 
+private def SlotOk (rg : RingId -> Nat) (x : Nat) (sl : FdSlot) : Prop :=
+  (forall r, sl.owner = some r -> sl.gen <= rg r) /\ (forall tok, sl.watchToken = some tok ->
+    x < MAX_FD /\ exists r, sl.owner = some r /\ tok = mkToken sl.gen x /\ sl.gen <= rg r)
+
+private theorem slotOk_mono {rg rg' : RingId -> Nat} {x : Nat} {sl : FdSlot} (h : SlotOk rg x sl)
+    (hle : forall r, rg r <= rg' r) : SlotOk rg' x sl :=
+  .intro (fun r ho => Nat.le_trans (h.1 r ho) (hle r)) fun tok ht => (h.2 tok ht).imp_right fun h =>
+    h.imp fun r h => .intro h.1 (.intro h.2.1 (Nat.le_trans h.2.2 (hle r)))
+
+private theorem inv_of {s : ReactorState} (hb : forall r, s.ringGen r < MAX_GEN)
+    (hs : forall x, SlotOk s.ringGen x (s.slots x)) (hh : HeapSynced s.waiters s.timerHeap) : ReactorInv s :=
+  .mk hb (fun x => (hs x).1) (fun x => (hs x).2) hh
+
 theorem reactor_init_inv {s : ReactorState} (h : ReactorInit s) : ReactorInv s := by
-  obtain ⟨hrg, hsl, hw, hh, _, _⟩ := h
-  refine ⟨?_, ?_, ?_, ?_⟩
-  · intro r; rw [hrg r]; decide
-  · intro fd r ho; simp [hsl fd] at ho
-  · intro fd tok htok; simp [hsl fd] at htok
-  · intro e; simp [hw, hh, timedEntries, countList]
+  refine .mk (fun r => by rw [h.1 r]; decide) (fun fd r ho => by simp [h.2.1 fd] at ho)
+    (fun fd tok ht => by simp [h.2.1 fd] at ht) fun e => by simp [h.2.2.1, h.2.2.2.1, timedEntries, countList]
 
 theorem reactor_step_inv {s s' : ReactorState} (hi : ReactorInv s) (hst : ReactorStep s s') :
     ReactorInv s' := by
+  have ok : forall x, SlotOk s.ringGen x (s.slots x) := fun x => .intro (hi.slotGenLeRing x) (hi.tokenMatchesSlot x)
+  have none_ok : forall rg x (sl : FdSlot), sl.watchToken = none -> (forall r, sl.owner = some r -> sl.gen <= rg r) ->
+      SlotOk rg x sl := fun _ _ _ ht ho => .intro ho fun _ h => by rw [ht] at h; cases h
   cases hst with
   | armWatch r fd hfd hgen =>
-    refine ⟨?_, ?_, ?_, hi.heapSynced⟩
-    · intro r'
-      by_cases hr : r' = r
-      · subst hr; simp [hgen]
-      · simp [hr, hi.ringGenBound r']
-    · intro x r' ho
-      by_cases hx : x = fd
-      · subst hx
-        simp at ho
-        subst ho
-        simp
-      · simp [hx] at ho ⊢
-        by_cases hr : r' = r
-        · subst hr; simp; have := hi.slotGenLeRing x r' ho; omega
-        · simp [hr]; exact hi.slotGenLeRing x r' ho
-    · intro x tok htok
-      by_cases hx : x = fd
-      · subst hx
-        simp at htok
-        refine ⟨hfd, r, by simp, ?_, by simp⟩
-        simp [htok]
-      · simp [hx] at htok ⊢
-        obtain ⟨hxlt, r', ho, htokEq, hle⟩ := hi.tokenMatchesSlot x tok htok
-        refine ⟨hxlt, r', ho, htokEq, ?_⟩
-        by_cases hr : r' = r
-        · subst hr; simp; omega
-        · simp [hr]; exact hle
+    have hle : forall r', s.ringGen r' <= upd s.ringGen r (s.ringGen r + 1) r' := fun r' =>
+      upd_cases (P := fun v => s.ringGen r' <= v) r' (fun h => by rw [h]; omega) fun _ => Nat.le_refl _
+    refine inv_of (fun r' => upd_cases (P := fun v => v < MAX_GEN) r' (fun _ => hgen) fun _ => hi.ringGenBound r')
+      (fun x => upd_cases (P := SlotOk _ x) x (fun h => ?_) fun _ => slotOk_mono (ok x) hle) hi.heapSynced
+    rw [h]
+    refine .intro (fun r' ho => ?_) fun tok ht => ?_
+    . cases ho; simp
+    . cases ht; exact .intro hfd (.intro r (.intro rfl (.intro rfl (by simp))))
   | addWaiter w hfd =>
-    refine ⟨hi.ringGenBound, hi.slotGenLeRing, hi.tokenMatchesSlot, ?_⟩
-    intro e
-    cases hdl : w.deadline with
-    | none =>
-      simp [hdl, timedEntries, hi.heapSynced e]
-    | some dl =>
-      simp only [hdl, timedEntries, countList]
-      by_cases he : e = ⟨w.actor, dl⟩
-      · subst he
-        rw [countList_heapPush_same, hi.heapSynced ⟨w.actor, dl⟩]
-        simp; omega
-      · rw [countList_heapPush_other he, hi.heapSynced e]
-        have hne : (⟨w.actor, dl⟩ : TimerEntry) ≠ e := Ne.symm he
-        simp [hne]
+    refine .mk hi.ringGenBound hi.slotGenLeRing hi.tokenMatchesSlot fun e => ?_
+    have := hi.heapSynced e
+    cases hdl : w.deadline <;> simp [hdl, timedEntries, countList, heapPush, this]
   | markClosing fd =>
-    refine ⟨hi.ringGenBound, ?_, ?_, hi.heapSynced⟩
-    · intro x r ho
-      by_cases hx : x = fd
-      · subst hx; simp at ho ⊢; exact hi.slotGenLeRing x r ho
-      · simp [hx] at ho ⊢; exact hi.slotGenLeRing x r ho
-    · intro x tok htok
-      by_cases hx : x = fd
-      · subst hx; simp at htok ⊢; exact hi.tokenMatchesSlot x tok htok
-      · simp [hx] at htok ⊢; exact hi.tokenMatchesSlot x tok htok
+    exact inv_of hi.ringGenBound (fun x => upd_cases (P := SlotOk _ x) x (fun h => by rw [h]; exact ok fd)
+      fun _ => ok x) hi.heapSynced
   | delFd fd hfd =>
-    refine ⟨hi.ringGenBound, ?_, ?_, heapSynced_after_drain _ hi.heapSynced⟩
-    · intro x r ho
-      by_cases hx : x = fd
-      · subst hx; simp at ho
-      · simp [hx] at ho ⊢; exact hi.slotGenLeRing x r ho
-    · intro x tok htok
-      by_cases hx : x = fd
-      · subst hx; simp at htok
-      · simp [hx] at htok ⊢; exact hi.tokenMatchesSlot x tok htok
+    exact inv_of hi.ringGenBound (fun x => upd_cases (P := SlotOk _ x) x
+      (fun _ => none_ok _ _ _ rfl fun _ h => by cases h) fun _ => ok x) (heapSynced_after_drain _ hi.heapSynced)
   | harvestCqeMatch r fd tok hasMore hfd hmatch =>
-    refine ⟨hi.ringGenBound, ?_, ?_, heapSynced_after_drain _ hi.heapSynced⟩
-    · intro x r' ho
-      by_cases hx : x = fd
-      · subst hx; simp at ho ⊢; exact hi.slotGenLeRing x r' ho
-      · simp [hx] at ho ⊢; exact hi.slotGenLeRing x r' ho
-    · intro x t ht
-      by_cases hx : x = fd
-      · subst hx
-        cases hasMore
-        · simp at ht
-        · simp at ht ⊢; exact hi.tokenMatchesSlot x t ht
-      · simp [hx] at ht ⊢; exact hi.tokenMatchesSlot x t ht
-  | harvestCqeStale r fd tok hfd hmismatch =>
-    exact hi
+    refine inv_of hi.ringGenBound (fun x => upd_cases (P := SlotOk _ x) x (fun h => ?_) fun _ => ok x)
+      (heapSynced_after_drain _ hi.heapSynced)
+    rw [h]; cases hasMore
+    . exact none_ok _ _ _ rfl (ok fd).1
+    . exact ok fd
+  | harvestCqeStale r fd tok hfd hmismatch => exact hi
   | migrateToEpoll r epollLink =>
-    refine ⟨hi.ringGenBound, ?_, ?_, migration_heap_synced epollLink s.waiters s.timerHeap s.wokenWithErr hi.heapSynced⟩
-    · intro x r' ho
-      by_cases hown : (s.slots x).owner = some r
-      · simp [hown] at ho ⊢; subst ho; exact hi.slotGenLeRing x r hown
-      · simp [hown] at ho ⊢; exact hi.slotGenLeRing x r' ho
-    · intro x tok htok
-      by_cases hown : (s.slots x).owner = some r
-      · simp [hown] at htok
-      · simp [hown] at htok ⊢; exact hi.tokenMatchesSlot x tok htok
+    refine inv_of hi.ringGenBound (fun x => ?_)
+      (migration_heap_synced epollLink s.waiters s.timerHeap s.wokenWithErr hi.heapSynced)
+    dsimp only
+    split
+    . exact none_ok _ _ _ rfl (ok x).1
+    . exact ok x
 
 theorem reactor_reachable_inv {s : ReactorState} (hr : ReactorReachable s) : ReactorInv s := by
   induction hr with
   | init _ h => exact reactor_init_inv h
   | step _ _ _ hst ih => exact reactor_step_inv ih hst
 
+private theorem tok_facts {s : ReactorState} (hr : ReactorReachable s) {fd tok : Nat}
+    (htok : (s.slots fd).watchToken = some tok) :
+    (s.slots fd).gen < MAX_GEN /\ fd < 131071 /\ tok = mkToken (s.slots fd).gen fd := by
+  have hi := reactor_reachable_inv hr
+  have h := hi.tokenMatchesSlot fd tok htok
+  cases h.2; rename_i r hr'
+  have := h.1; unfold MAX_FD at this
+  exact .intro (Nat.lt_of_le_of_lt hr'.2.2 (hi.ringGenBound r)) (.intro (by omega) hr'.2.1)
+
 /-- Pillar 4 Theorem (M3): every reachable `watchToken` stays strictly below `2^64`. -/
 theorem reachable_tokens_bounded {s : ReactorState} (hr : ReactorReachable s)
     {fd tok : Nat} (htok : (s.slots fd).watchToken = some tok) :
     tok < U64_LIMIT := by
-  have hi := reactor_reachable_inv hr
-  obtain ⟨hfd, r, _, htokEq, hle⟩ := hi.tokenMatchesSlot fd tok htok
-  have hrg : s.ringGen r < MAX_GEN := hi.ringGenBound r
-  have hg : (s.slots fd).gen < MAX_GEN := Nat.lt_of_le_of_lt hle hrg
-  have hfd' : fd < 131071 := by unfold MAX_FD at hfd; omega
-  rw [htokEq]
-  exact (mkToken_bounded_inj hg hg hfd' hfd').1
+  have h := tok_facts hr htok
+  rw [h.2.2]; exact (mkToken_bounded_inj h.1 h.1 h.2.1 h.2.1).1
 
 /-- Wave 11C (review finding L1): every reachable `watchToken` stays strictly below `2^60`, so it
     never carries a completion kind tag in bits 60..62 nor the bit-63 cancel sign. -/
 theorem reachable_tokens_below_kind_tags {s : ReactorState} (hr : ReactorReachable s)
     {fd tok : Nat} (htok : (s.slots fd).watchToken = some tok) :
     tok < KIND_TAG_FLOOR := by
-  have hi := reactor_reachable_inv hr
-  obtain ⟨hfd, r, _, htokEq, hle⟩ := hi.tokenMatchesSlot fd tok htok
-  have hg : (s.slots fd).gen < MAX_GEN := Nat.lt_of_le_of_lt hle (hi.ringGenBound r)
-  have hfd' : fd < 131071 := by unfold MAX_FD at hfd; omega
-  rw [htokEq, KIND_TAG_FLOOR_eq]
-  exact (mkToken_lt_2pow60 hg hfd').1
+  have h := tok_facts hr htok
+  rw [h.2.2, KIND_TAG_FLOOR_eq]; exact (mkToken_lt_2pow60 h.1 h.2.1).1
 
 /-- Pillar 4 Theorem (M2): a stale CQE from an old ring (rehomed or unowned FD)
     OR from an old generation on the same ring (`oldGen < slot.gen`) can NEVER
@@ -2199,17 +1773,10 @@ theorem stale_cqe_rejected_on_rehome_or_reuse {s : ReactorState} (hr : ReactorRe
     {r : RingId} {fd : Nat} :
     (∀ tok, (s.slots fd).owner ≠ some r → ¬ cqeMatches s r fd tok) ∧
     (∀ oldGen, oldGen < (s.slots fd).gen → ¬ cqeMatches s r fd (mkToken oldGen fd)) := by
-  constructor
-  · intro tok hne ⟨hown, _⟩
-    exact hne hown
-  · intro oldGen hlt ⟨_, htok⟩
-    have hi := reactor_reachable_inv hr
-    obtain ⟨hfd, r', _, htokEq, hle⟩ := hi.tokenMatchesSlot fd (mkToken oldGen fd) htok
-    have hgCur : (s.slots fd).gen < MAX_GEN := Nat.lt_of_le_of_lt hle (hi.ringGenBound r')
-    have hgOld : oldGen < MAX_GEN := Nat.lt_trans hlt hgCur
-    have hfd' : fd < 131071 := by unfold MAX_FD at hfd; omega
-    have ⟨hgenEq, _⟩ := (mkToken_bounded_inj hgOld hgCur hfd' hfd').2 htokEq
-    omega
+  refine .intro (fun tok hne h => hne h.1) fun oldGen hlt h => ?_
+  have h2 := tok_facts hr h.2
+  have := ((mkToken_bounded_inj (Nat.lt_trans hlt h2.1) h2.1 h2.2.1 h2.2.1).2 h2.2.2).1
+  omega
 
 /-- End-to-end reuse & cross-ring rehome witness:
     after `armWatch` on `r1` at `g1 = ringGen r1 + 1`, `delFd` keeps `slot.gen = g1`
@@ -2229,38 +1796,11 @@ theorem delFd_then_rehome_or_reuse_rejects_stale_cqe {s0 : ReactorState}
       cqeMatches s1 r1 fd (mkToken (s0.ringGen r1 + 1) fd) ∧
       ¬ cqeMatches sSame r1 fd (mkToken (s0.ringGen r1 + 1) fd) ∧
       ¬ cqeMatches sRehome r1 fd (mkToken (s0.ringGen r1 + 1) fd) := by
-  let g1 := s0.ringGen r1 + 1
-  let s1 : ReactorState := { s0 with
-    ringGen := upd s0.ringGen r1 g1
-    slots := upd s0.slots fd {
-      owner := some r1, gen := g1, slotWord := 0, watchToken := some (mkToken g1 fd) } }
-  let s2 : ReactorState := { s1 with
-    slots := upd s1.slots fd { (s1.slots fd) with owner := none, slotWord := 0, watchToken := none }
-    waiters := s1.waiters.filter (fun w => !isFdWaiter fd w)
-    timerHeap := removeWaitersFromHeap (s1.waiters.filter (isFdWaiter fd)) s1.timerHeap
-    woken := s1.woken ++ wakeWaiters (s1.waiters.filter (isFdWaiter fd)) }
-  let sSame : ReactorState := { s2 with
-    ringGen := upd s2.ringGen r1 (s2.ringGen r1 + 1)
-    slots := upd s2.slots fd {
-      owner := some r1, gen := s2.ringGen r1 + 1, slotWord := 0,
-      watchToken := some (mkToken (s2.ringGen r1 + 1) fd) } }
-  let sRehome : ReactorState := { s2 with
-    ringGen := upd s2.ringGen r2 (s2.ringGen r2 + 1)
-    slots := upd s2.slots fd {
-      owner := some r2, gen := s2.ringGen r2 + 1, slotWord := 0,
-      watchToken := some (mkToken (s2.ringGen r2 + 1) fd) } }
-  have st1 : ReactorStep s0 s1 := .armWatch s0 r1 fd hfd (by omega)
-  have st2 : ReactorStep s1 s2 := .delFd s1 fd hfd
-  have stSame : ReactorStep s2 sSame := .armWatch s2 r1 fd hfd (by dsimp [s2, s1, g1]; simp; omega)
-  have stRehome : ReactorStep s2 sRehome := .armWatch s2 r2 fd hfd (by dsimp [s2, s1]; simp [hne]; omega)
-  have hr1 : ReactorReachable s1 := .step s0 s1 hr0 st1
-  have hr2 : ReactorReachable s2 := .step s1 s2 hr1 st2
-  have hrSame : ReactorReachable sSame := .step s2 sSame hr2 stSame
-  have hrRehome : ReactorReachable sRehome := .step s2 sRehome hr2 stRehome
-  refine ⟨s1, s2, sSame, sRehome, st1, st2, stSame, stRehome, by simp [s2, s1, g1],
-    ⟨by simp [s1], by simp [s1, g1]⟩, ?_, ?_⟩
-  · exact (stale_cqe_rejected_on_rehome_or_reuse hrSame).2 g1 (by simp [sSame, s2, s1, g1])
-  · exact (stale_cqe_rejected_on_rehome_or_reuse hrRehome).1 (mkToken g1 fd) (by simp [sRehome, hne])
+  have _ := hr0
+  refine .intro _ (.intro _ (.intro _ (.intro _ (.intro (.armWatch s0 r1 fd hfd (by omega)) (.intro (.delFd _ fd hfd)
+    (.intro (.armWatch _ r1 fd hfd ?_) (.intro (.armWatch _ r2 fd hfd ?_) ?_)))))))
+  all_goals simp [cqeMatches, mkToken, hne]
+  all_goals omega
 
 /-- Pillar 4 Theorem (L1): state-transition connection between `ReactorStep.markClosing`
     and `classifyRead`. Setting bit `2097152` via `markClosing` forces a 0-byte read
@@ -2276,15 +1816,9 @@ theorem close_then_zero_read_is_closed (s : ReactorState) (fd : Nat) :
           owner := some r, gen := s.ringGen r + 1, slotWord := 0,
           watchToken := some (mkToken (s.ringGen r + 1) fd) } } →
       ReactorStep s s' ∧ classifyRead 0 (s'.slots fd).slotWord = .eof) := by
-  constructor
-  · intro s' hs'
-    subst hs'
-    refine ⟨.markClosing s fd, ?_⟩
-    simp [classifyRead, isClosingBit_setClosingBit]
-  · intro r s' hfd hgen hs'
-    subst hs'
-    refine ⟨.armWatch s r fd hfd hgen, ?_⟩
-    simp [classifyRead, isClosingBit, CLOSING_BIT]
+  refine .intro (fun s' hs' => ?_) fun r s' hfd hgen hs' => ?_ <;> subst hs'
+  . exact .intro (.markClosing s fd) (by simp [classifyRead, isClosingBit_setClosingBit])
+  . exact .intro (.armWatch s r fd hfd hgen) (by simp [classifyRead, isClosingBit, CLOSING_BIT])
 
 /-- Pillar 4 Theorem (H1.4): state-transition theorem connecting `ReactorStep.migrateToEpoll`
     to `migration_no_dropped_waiters`, `migration_clears_uring_waiters`, and

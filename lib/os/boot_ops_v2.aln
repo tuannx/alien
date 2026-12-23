@@ -1,0 +1,461 @@
+;;; lib/os/boot_ops_v2.aln -- Amendment M5c: Recovery Re-Imaging, AOSPV2 Credential Rollover, AOSUPD1 OTA & BoardQual
+;;;
+;;; Hardened through Round-2 3-way adversarial review (T2-TPM / T3-HW only):
+;;;   1. Recovery SERVICE re-imaging: enforces Stage-1 MODE-RECOVERY (3), overflow-free AOSC ledger bounds,
+;;;      complete AOSSLOT1 verification (kernel + init BlobRefs + all SysBundleRef manifests), constructs &
+;;;      validates bpk-aosc-valid-p BEFORE invoking destructive write-and-readback, preserves non-target slot!
+;;;   2. AOSPV2 Stage-1 W-CEREMONY writer-credential rollover: v1 AOSPV1 -> ERR_NOSYS; step derives target
+;;;      credentials internally from (root-seed, lineage-id, pending-gen) before NV_ChangeAuth + readback + persist!
+;;;   3. Live AlienNet AOSUPD1 OTA staging: parses real AOSUPD1 container (<= 64 MiB F1 cap), explicitly rejects
+;;;      unsupported inline TrustPackage rotation (ERR_NOSYS), verifies system slot (trial=t, Root 4, V1 strict
+;;;      schema equality, aosh1, kernel+init+SysBundles) AND verifies optional recovery half with BPK-KIND-RECOVERY!
+;;;   4. BoardQualReport evaluator: requires positive workload (nv-writes-per-boot >= 1, max-boots >= 1) and
+;;;      strict overflow-free subtraction/division bounds!
+
+(module os.boot_ops_v2
+  (export
+    ;; 1. Recovery SERVICE re-imaging
+    MODE-RECOVERY
+    RecoveryReimageReq make-recoveryreimagereq RecoveryReimageRes recoveryreimageres-aosc-wire
+    recoveryreimageres-flags recoveryreimageres-slot-state
+    ops-recovery-reimage
+    ;; 2. AOSPV2 Stage-1 ceremony writer-credential rollover
+    CRED-POLICY-AOSPV1 CRED-POLICY-AOSPV2
+    CredRolloverState make-credrolloverstate credrolloverstate-active-gen credrolloverstate-pending-gen
+    credrolloverstate-done-mask credrolloverstate-converged
+    ops-cred-derive-gen ops-cred-rollover-begin ops-cred-rollover-step ops-cred-rollover-complete
+    ;; 3. Live AlienNet AOSUPD1 OTA fetch & staging
+    OtaFetchReq make-otafetchreq OtaStagedUpdate otastagedupdate-aosu1-dig otastagedupdate-sys-slot-dig
+    otastagedupdate-rec-slot-dig otastagedupdate-rel-seq otastagedupdate-rel-svn otastagedupdate-schema-epoch
+    ops-ota-stage-aosupd1
+    ;; 4. Complete Section 11.1 Board Qualification Evaluator
+    QUAL-MODE-FIXTURE QUAL-MODE-PHYSICAL-BOARD
+    BoardQualReport make-boardqualreport BoardQualEval boardqualeval-pass boardqualeval-certifiable boardqualeval-failures
+    ops-board-qual-eval)
+
+  (import result :as res)
+  (import os.sys :as sys)
+  (import os.boot_access :as ba)
+  (import os.boot_m5_sm :as m5sm)
+  (import os.boot_codec :as bc)
+  (import os.boot_blob :as bb)
+  (import os.boot_sig :as sg)
+  (import os.boot_ctl :as ctl)
+  (import crypto :as c)
+
+  (def MODE-RECOVERY () -> i64 3)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Full AOSSLOT1 Region Verifier (kernel + init BlobRefs + all SysBundles)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Walk every AppEntry & AppResource blob in a SysBundle, checking exact span & BlobRef CIDs!
+  (def- check-bundle-entries ((sw str) (p i64) (end i64) (es (list bc/AppEntry)) (csz i64)) -> i64
+    (if (null es) p
+      (let* ((e (car es)) (sz (bc/appentry-size e)))
+        (if (or (fx< sz 0) (fx> sz (fx- end p))
+                (res/err-p (bb/bpk-blob-check (sub sw p (fx+ p sz)) (bc/appentry-cid e) csz)))
+            -1
+          (check-bundle-entries sw (fx+ p sz) end (cdr es) csz)))))
+
+  (def- check-bundle-res ((sw str) (p i64) (end i64) (rs (list bc/AppResource)) (csz i64)) -> i64
+    (if (null rs) p
+      (let* ((r (car rs)) (sz (bc/appresource-size r)))
+        (if (or (fx< sz 0) (fx> sz (fx- end p))
+                (res/err-p (bb/bpk-blob-check (sub sw p (fx+ p sz)) (bc/appresource-cid r) csz)))
+            -1
+          (check-bundle-res sw (fx+ p sz) end (cdr rs) csz)))))
+
+  (def- verify-bundles-p ((slot-wire str) (off i64) (rel-csz i64) (rel-tier i64) (bs (list bc/SysBundleRef))) -> bool
+    (if (null bs) t
+      (let* ((r (car bs))
+             (bo (fx+ off (bc/sysbundleref-offset r)))
+             (bl (bc/sysbundleref-len r))
+             (sp (bc/bpk-sysbundle-split-at slot-wire bo bl)))
+        (and (res/ok-p sp)
+             (let* ((aw (car (res/ok-val sp))) (p0 (cdr (res/ok-val sp))) (bend (fx+ bo bl))
+                    (dm (if (c/ct-eq (c/sha256 aw) (bc/sysbundleref-aosa1 r)) (bc/bpk-aosa1-decode aw) (res/Err "dig"))))
+               (and (res/ok-p dm)
+                    (let* ((am (res/ok-val dm))
+                           (csz-ok (fx= (bc/appmanifest-chunk-size am) rel-csz))
+                           (tier-ok (not (fx= (fxand (bc/appmanifest-tier-mask am) (fxshl 1 rel-tier)) 0)))
+                           (p1 (if (and csz-ok tier-ok (equal (bc/appmanifest-app-id am) (bc/sysbundleref-app-id r))
+                                        (res/ok-p (bc/bpk-aosa1-v1-check am)))
+                                   (check-bundle-entries slot-wire p0 bend (bc/appmanifest-entries am) rel-csz)
+                                 -1))
+                           (p2 (if (fx>= p1 0) (check-bundle-res slot-wire p1 bend (bc/appmanifest-resources am) rel-csz) -1)))
+                      (fx= p2 bend))))
+             (verify-bundles-p slot-wire off rel-csz rel-tier (cdr bs))))))
+
+  (def- verify-slot-region-p ((slot-wire str) (off i64) (rel bc/ReleaseManifest)) -> bool
+    (let* ((ks (bc/releasemanifest-kernel-size rel))
+           (is (bc/releasemanifest-init-size rel))
+           (rlen (bc/bpk-region-len rel))
+           (csz (bc/releasemanifest-chunk-size rel))
+           (tier (bc/releasemanifest-tier rel)))
+      (and (fx>= off 0) (fx>= ks 0) (fx>= is 0)
+           (fx= (fx- (len slot-wire) off) rlen)
+           (fx<= (fx+ ks is) rlen)
+           (let ((kb (sub slot-wire off (fx+ off ks)))
+                 (ib (sub slot-wire (fx+ off ks) (fx+ (fx+ off ks) is))))
+             (and (res/ok-p (bb/bpk-blob-check kb (bc/releasemanifest-kernel-cid rel) csz))
+                  (res/ok-p (bb/bpk-blob-check ib (bc/releasemanifest-init-cid rel) csz))
+                  (verify-bundles-p slot-wire off csz tier (bc/releasemanifest-apps rel)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Recovery SERVICE Partition Re-Imaging (validates AOSC BEFORE destructive write!)
+  ;; ---------------------------------------------------------------------------
+
+  (struct RecoveryReimageReq
+    (boot-choice i64)         ;; must be 2 (RECOVERY-A) or 3 (RECOVERY-B)
+    (handoff-mode i64)        ;; must be 3 (MODE-RECOVERY)
+    (surviving-rec-ok bool)   ;; surviving recovery slot verified admissible BEFORE erase
+    (erase-isolated bool)     ;; target system slot erase blocks strictly disjoint from surviving recovery
+    (writable-aosc bool)      ;; t on T2-TPM/T3-HW -> flags bit 2 BCB-RESET; nil on T0/T1/RO -> direct GOOD
+    (cur-ctl ctl/BootControl) ;; current AOSC record (preserves non-target slot!)
+    (ledger-rem i64)          ;; remaining ledger steps (>= 0)
+    (target-slot i64)         ;; 0=Slot A, 1=Slot B
+    (dev-class i64) (dev-tier i64) (s1-ver i64) (eff-epoch i64) (svn-floor i64) (max-svn i64)
+    (board-aosh1 str)
+    (slot-wire str))          ;; complete AOSSLOT1 container image
+
+  (struct RecoveryReimageRes (aosc-wire str) (flags i64) (slot-state i64))
+
+  (def ops-recovery-reimage ((rel-keys (list sg/SigKey)) (thr-rel i64) (req RecoveryReimageReq)
+                             (write-and-readback (fn (i64 str) (res/Result str str))))
+      -> (res/Result RecoveryReimageRes str)
+    (let* ((cc (recoveryreimagereq-cur-ctl req))
+           (cseq (ctl/bootcontrol-bcb-seq cc))
+           (bseq (ctl/bootcontrol-boot-seq cc))
+           (lrem (recoveryreimagereq-ledger-rem req))
+           (ts (recoveryreimagereq-target-slot req))
+           (sw (recoveryreimagereq-slot-wire req))
+           (mx (ba/BA-MAX-ID)))
+      (cond
+        ((or (not (or (fx= (recoveryreimagereq-boot-choice req) 2) (fx= (recoveryreimagereq-boot-choice req) 3)))
+             (not (fx= (recoveryreimagereq-handoff-mode req) (MODE-RECOVERY))))
+         (res/Err (sys/os-err "ERR_RIGHTS" "recovery re-imaging requires Stage-1 verified MODE-RECOVERY (3) handoff")))
+        ((or (not (recoveryreimagereq-surviving-rec-ok req)) (not (recoveryreimagereq-erase-isolated req)))
+         (res/Err (sys/os-err "ERR_STATE" "pre-write survivability requires verified isolated surviving recovery slot")))
+        ((or (fx< ts 0) (fx> ts 1) (fx< cseq 0) (fx< bseq 1) (fx< lrem 0)
+             (fx> lrem (fx- mx 2)) (fx> cseq (fx- (fx- mx 2) lrem)))
+         (res/Err (sys/os-err "ERR_LIMIT" "invalid target-slot, boot_seq, or insufficient AOSC ledger headroom")))
+        (t (let ((sfr (bc/bpk-slot-split sw (bc/BPK-STR-CAP))))
+             (if (res/err-p sfr) (res/Err (res/err-err sfr))
+               (let* ((sf (res/ok-val sfr))
+                      (aw (bc/slotframe-aosu1-wire sf))
+                      (sv (sg/bpk-sig-count-doc rel-keys (sg/BPK-KIND-RELEASE) aw (bc/slotframe-sigblock sf))))
+                 (cond
+                   ((fx> (len (bc/slotframe-trust-pkg sf)) 0)
+                    (res/Err (sys/os-err "ERR_NOSYS" "recovery re-imaging inline TrustPackage rotation unsupported")))
+                   ((or (res/err-p sv) (not (sg/bpk-sig-meets (res/ok-val sv) thr-rel)))
+                    (res/Err (sys/os-err "ERR_SIG" "recovery re-imaging release signature failed")))
+                   (t (let ((dr (bc/bpk-aosu1-decode aw (recoveryreimagereq-writable-aosc req))))
+                        (if (res/err-p dr) (res/Err (res/err-err dr))
+                          (let* ((rel (res/ok-val dr))
+                                 (r3 (ba/os-ba-release-admit-core
+                                       (res/ok-val sv) thr-rel 0 0 0 (bc/releasemanifest-kind rel) 1
+                                       (bc/releasemanifest-trust-epoch rel) (recoveryreimagereq-eff-epoch req)
+                                       (bc/releasemanifest-svn rel) (recoveryreimagereq-svn-floor req)
+                                       (recoveryreimagereq-max-svn req) (bc/releasemanifest-device-class rel)
+                                       (recoveryreimagereq-dev-class req) (bc/releasemanifest-tier rel)
+                                       (recoveryreimagereq-dev-tier req) (bc/releasemanifest-min-stage1 rel)
+                                       (recoveryreimagereq-s1-ver req)))
+                                 (fl (if (recoveryreimagereq-writable-aosc req) 4 0))
+                                 (st (if (recoveryreimagereq-writable-aosc req) (ctl/BPK-ST-PENDING) (ctl/BPK-ST-GOOD)))
+                                 (tr (if (recoveryreimagereq-writable-aosc req) 1 (bc/releasemanifest-max-tries rel)))
+                                 (dig (c/sha256 aw))
+                                 (aosc (ctl/make-bootcontrol
+                                         fl (fx+ cseq 1) bseq ts
+                                         (if (fx= ts 0) st (ctl/bootcontrol-state-a cc))
+                                         (if (fx= ts 0) tr (ctl/bootcontrol-tries-a cc))
+                                         (if (fx= ts 1) st (ctl/bootcontrol-state-b cc))
+                                         (if (fx= ts 1) tr (ctl/bootcontrol-tries-b cc))
+                                         (if (fx= ts 0) dig (ctl/bootcontrol-release-a cc))
+                                         (if (fx= ts 1) dig (ctl/bootcontrol-release-b cc))
+                                         (if (fx= ts 0) (bc/releasemanifest-svn rel) (ctl/bootcontrol-svn-a cc))
+                                         (if (fx= ts 1) (bc/releasemanifest-svn rel) (ctl/bootcontrol-svn-b cc))
+                                         (if (fx= ts 0) (bc/releasemanifest-release-seq rel) (ctl/bootcontrol-rel-seq-a cc))
+                                         (if (fx= ts 1) (bc/releasemanifest-release-seq rel) (ctl/bootcontrol-rel-seq-b cc)))))
+                            (cond
+                              ((not (bc/bpk-zero32-p (bc/releasemanifest-trust-pkg-digest rel)))
+                               (res/Err (sys/os-err "ERR_NOSYS" "signed recovery manifest requires TrustPackage rotation")))
+                              ((not r3) (res/Err (sys/os-err "ERR_POLICY" "Root 3 release admission refused recovery image")))
+                              ((not (equal (bc/releasemanifest-aosh1 rel) (recoveryreimagereq-board-aosh1 req)))
+                               (res/Err (sys/os-err "ERR_POLICY" "V3 board aosh1 digest pin mismatch")))
+                              ((not (verify-slot-region-p sw (bc/slotframe-region-off sf) rel))
+                               (res/Err (sys/os-err "ERR_DIGEST" "AOSSLOT1 kernel/init/SysBundle verification failed")))
+                              ((not (ctl/bpk-aosc-valid-p aosc))
+                               (res/Err (sys/os-err "ERR_STATE" "constructed AOSC steering record failed validity preflight")))
+                              ;; All preflight checks passed: NOW issue destructive flash write + byte-for-byte readback!
+                              (t (let ((rb-r (funcall write-and-readback ts sw)))
+                                   (cond
+                                     ((res/err-p rb-r)
+                                      (res/Err (sys/os-err "ERR_IO" (cat "flash write failed: " (res/err-err rb-r)))))
+                                     ((not (equal (res/ok-val rb-r) sw))
+                                      (res/Err (sys/os-err "ERR_IO" "flash byte-for-byte readback mismatch")))
+                                     (t (res/Ok (make-recoveryreimageres (ctl/bpk-aosc-encode aosc) fl st)))))))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. AOSPV2 Stage-1 Ceremony Writer-Credential Rollover (19 NV Indices)
+  ;; ---------------------------------------------------------------------------
+
+  (def CRED-POLICY-AOSPV1 () -> i64 1)
+  (def CRED-POLICY-AOSPV2 () -> i64 2)
+  (def- CRED-ALL-19-MASK () -> i64 524287)
+
+  (struct CredRolloverState
+    (policy-ver i64) (in-stage1-ceremony bool) (active-gen i64) (pending-gen i64) (done-mask i64))
+
+  (def credrolloverstate-converged ((s CredRolloverState)) -> bool
+    (and (fx= (credrolloverstate-pending-gen s) 0) (fx= (credrolloverstate-done-mask s) 0)))
+
+  (def ops-cred-derive-gen ((root-seed str) (lineage-id str) (cred-gen i64)) -> (res/Result (vec str) str)
+    (if (or (not (fx= (len root-seed) 32)) (not (fx= (len lineage-id) 32))
+            (fx< cred-gen 1) (fx> cred-gen (ba/BA-MAX-ID)))
+        (res/Err (sys/os-err "ERR_ARG" "invalid credential rollover seed/lineage/gen"))
+      (let* ((pfx (cat "AOS-CRED-ROLL-V2" (bytes-byte 0) lineage-id (bc/bpk-u64 cred-gen)))
+             (sv (c/hmac-sha256 root-seed (cat pfx "|S_vendor")))
+             (sr (c/hmac-sha256 root-seed (cat pfx "|S_rec")))
+             (bb (c/hmac-sha256 root-seed (cat pfx "|B_bind"))))
+        (res/Ok (vec sv sr bb)))))
+
+  (def ops-cred-rollover-begin ((st CredRolloverState) (persist-fn (fn (CredRolloverState) bool)))
+      -> (res/Result CredRolloverState str)
+    (let ((pv (credrolloverstate-policy-ver st))
+          (s1 (if (credrolloverstate-in-stage1-ceremony st) 1 0))
+          (ag (credrolloverstate-active-gen st)) (pg (credrolloverstate-pending-gen st))
+          (dm (credrolloverstate-done-mask st)))
+      (cond
+        ((not (fx= pv (CRED-POLICY-AOSPV2)))
+         (res/Err (sys/os-err "ERR_NOSYS" "v1 AOSPV1 TPM indices are WRITELOCKED; requires AOSPV2 ceremony provisioning")))
+        ((fx= s1 0)
+         (res/Err (sys/os-err "ERR_RIGHTS" "writer-credential rollover is Stage-1 W-CEREMONY only")))
+        ((or (fx< ag 1) (fx>= ag (ba/BA-MAX-ID)) (fx< dm 0) (fx> dm (CRED-ALL-19-MASK)))
+         (res/Err (sys/os-err "ERR_LIMIT" "credential rollover active-gen or done-mask out of range")))
+        ((not (fx= (m5sm/m5-roll-begin-ok pv s1 ag pg dm) 1))
+         (res/Err (sys/os-err "ERR_STATE" "resumed rollover pending_gen must equal active_gen + 1")))
+        ((not (fx= pg 0)) (res/Ok st))
+        ((not (fx= dm 0))
+         (res/Err (sys/os-err "ERR_STATE" "converged rollover state with pending_gen=0 must have done_mask=0")))
+        (t (let ((st1 (make-credrolloverstate (CRED-POLICY-AOSPV2) t ag (fx+ ag 1) 0)))
+             (if (not (funcall persist-fn st1))
+                 (res/Err (sys/os-err "ERR_IO" "failed to durably persist AOSPV2 rollover pending_gen"))
+               (res/Ok st1)))))))
+
+  ;; Validates transition via Lean-proven m5-roll-step-mask BEFORE calling nv-change-fn or readback-fn!
+  (def ops-cred-rollover-step ((st CredRolloverState) (idx i64) (root-seed str) (lineage-id str)
+                               (nv-change-fn (fn (i64 str) bool)) (readback-fn (fn (i64 str) bool))
+                               (persist-fn (fn (CredRolloverState) bool)))
+      -> (res/Result CredRolloverState str)
+    (let* ((pv (credrolloverstate-policy-ver st))
+           (s1 (if (credrolloverstate-in-stage1-ceremony st) 1 0))
+           (ag (credrolloverstate-active-gen st)) (pg (credrolloverstate-pending-gen st))
+           (dm (credrolloverstate-done-mask st))
+           (nm (m5sm/m5-roll-step-mask pv s1 ag pg dm idx)))
+      (cond
+        ((or (fx< idx 0) (fx> idx 18))
+         (res/Err (sys/os-err "ERR_ARG" "rolled NV index out of range 0..18")))
+        ((fx< nm 0)
+         (res/Err (sys/os-err "ERR_STATE" "no valid active AOSPV2 Stage-1 rollover")))
+        (t (let ((cr-r (ops-cred-derive-gen root-seed lineage-id pg)))
+             (if (res/err-p cr-r) (res/Err (res/err-err cr-r))
+               (let* ((creds (res/ok-val cr-r))
+                      (cred (cond ((fx= idx 0) (at creds 0))
+                                  ((fx= idx 1) (at creds 2))
+                                  (t (at creds 1)))))
+                 (if (or (not (funcall nv-change-fn idx cred)) (not (funcall readback-fn idx cred)))
+                     (res/Err (sys/os-err "ERR_IO" "TPM2_NV_ChangeAuth or post-rollover readback failed"))
+                   (let ((st1 (make-credrolloverstate (CRED-POLICY-AOSPV2) t ag pg nm)))
+                     (if (not (funcall persist-fn st1))
+                         (res/Err (sys/os-err "ERR_IO" "failed to persist AOSPV2 rollover bitmap"))
+                       (res/Ok st1)))))))))))
+
+  (def ops-cred-rollover-complete ((st CredRolloverState) (persist-fn (fn (CredRolloverState) bool)))
+      -> (res/Result CredRolloverState str)
+    (let* ((pv (credrolloverstate-policy-ver st))
+           (s1 (if (credrolloverstate-in-stage1-ceremony st) 1 0))
+           (ag (credrolloverstate-active-gen st)) (pg (credrolloverstate-pending-gen st))
+           (dm (credrolloverstate-done-mask st))
+           (ng (m5sm/m5-roll-complete-next-gen pv s1 ag pg dm)))
+      (cond
+        ((or (not (fx= pv (CRED-POLICY-AOSPV2))) (fx= s1 0))
+         (res/Err (sys/os-err "ERR_RIGHTS" "rollover completion requires Stage-1 AOSPV2 W-CEREMONY")))
+        ((or (fx< ag 1) (fx>= ag (ba/BA-MAX-ID)))
+         (res/Err (sys/os-err "ERR_LIMIT" "rollover active_gen out of bounds")))
+        ((not (fx= pg (fx+ ag 1)))
+         (res/Err (sys/os-err "ERR_STATE" "invalid pending rollover generation to complete")))
+        ((fx< ng 0)
+         (res/Err (sys/os-err "ERR_STATE" "cannot commit rollover until all 19 NV indices converge")))
+        (t (let ((st1 (make-credrolloverstate (CRED-POLICY-AOSPV2) t ng 0 0)))
+             (if (not (funcall persist-fn st1))
+                 (res/Err (sys/os-err "ERR_IO" "failed to persist converged AOSPV2 active_gen"))
+               (res/Ok st1)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Live AlienNet AOSUPD1 OTA Container Staging (System + Optional Recovery Half!)
+  ;; ---------------------------------------------------------------------------
+
+  (struct OtaFetchReq
+    (net-prereqs-ok bool)     ;; certified AlienNet TLS/endpoint prerequisites passed
+    (dev-class i64) (dev-tier i64) (s1-ver i64) (eff-epoch i64)
+    (svn-floor i64) (rec-floor i64) (max-svn i64) (run-seq i64) (run-svn i64) (run-schema i64)
+    (board-aosh1 str)
+    (aosupd1-wire str)        ;; complete AOSUPD1 container (<= 64 MiB F1 cap)
+    (retained-rec-svn i64))   ;; verified surviving recovery slot SVN (>= max(rec_floor, rel.recovery_floor) when no rec half)
+
+  (struct OtaStagedUpdate
+    (aosu1-dig str) (sys-slot-dig str) (rec-slot-dig str) (rel-seq i64) (rel-svn i64) (schema-epoch i64))
+
+  ;; Verify optional recovery half (or retained witness SVN when empty) against eff-rec-floor = max(rec_floor, rel.recovery_floor)!
+  (def- verify-opt-rec-slot ((rec-keys (list sg/SigKey)) (thr-rec i64) (req OtaFetchReq) (eff-rec-flr i64) (rec-slot str))
+      -> (res/Result str str)
+    (if (fx= (len rec-slot) 0)
+        (if (and (fx>= (otafetchreq-retained-rec-svn req) 1) (fx>= (otafetchreq-retained-rec-svn req) eff-rec-flr))
+            (res/Ok (bc/bpk-zero32))
+          (res/Err (sys/os-err "ERR_STATE" "retained recovery witness SVN below required max(rec_floor, rel.recovery_floor)")))
+      (let ((sfr (bc/bpk-slot-split rec-slot (bc/BPK-STR-CAP))))
+        (if (res/err-p sfr) (res/Err (res/err-err sfr))
+          (let* ((sf (res/ok-val sfr))
+                 (aw (bc/slotframe-aosu1-wire sf))
+                 (sv (sg/bpk-sig-count-doc rec-keys (sg/BPK-KIND-RECOVERY) aw (bc/slotframe-sigblock sf))))
+            (cond
+              ((fx> (len (bc/slotframe-trust-pkg sf)) 0)
+               (res/Err (sys/os-err "ERR_NOSYS" "OTA recovery slot inline TrustPackage unsupported")))
+              ((or (res/err-p sv) (not (sg/bpk-sig-meets (res/ok-val sv) thr-rec)))
+               (res/Err (sys/os-err "ERR_SIG" "OTA recovery slot BPK-KIND-RECOVERY signature failed")))
+              (t (let ((dr (bc/bpk-aosu1-decode aw nil)))
+                   (if (res/err-p dr) (res/Err (res/err-err dr))
+                     (let* ((rel (res/ok-val dr))
+                            (r3 (ba/os-ba-release-admit-core
+                                  (res/ok-val sv) thr-rec 0 0 0 (bc/releasemanifest-kind rel) 2
+                                  (bc/releasemanifest-trust-epoch rel) (otafetchreq-eff-epoch req)
+                                  (bc/releasemanifest-svn rel) eff-rec-flr (otafetchreq-max-svn req)
+                                  (bc/releasemanifest-device-class rel) (otafetchreq-dev-class req)
+                                  (bc/releasemanifest-tier rel) (otafetchreq-dev-tier req)
+                                  (bc/releasemanifest-min-stage1 rel) (otafetchreq-s1-ver req))))
+                       (cond
+                         ((not (bc/bpk-zero32-p (bc/releasemanifest-trust-pkg-digest rel)))
+                          (res/Err (sys/os-err "ERR_NOSYS" "signed OTA recovery manifest requires TrustPackage rotation")))
+                         ((not r3) (res/Err (sys/os-err "ERR_POLICY" "OTA recovery slot Root 3 admission denied")))
+                         ((not (equal (bc/releasemanifest-aosh1 rel) (otafetchreq-board-aosh1 req)))
+                          (res/Err (sys/os-err "ERR_POLICY" "OTA recovery slot aosh1 pin mismatch")))
+                         ((not (verify-slot-region-p rec-slot (bc/slotframe-region-off sf) rel))
+                          (res/Err (sys/os-err "ERR_DIGEST" "OTA recovery slot region BlobRef/SysBundle failed")))
+                         (t (res/Ok (c/sha256 rec-slot))))))))))))))
+
+  (def ops-ota-stage-aosupd1 ((rel-keys (list sg/SigKey)) (thr-rel i64) (rec-keys (list sg/SigKey)) (thr-rec i64)
+                              (req OtaFetchReq)) -> (res/Result OtaStagedUpdate str)
+    (let ((uw (otafetchreq-aosupd1-wire req)))
+      (cond
+        ((not (otafetchreq-net-prereqs-ok req))
+         (res/Err (sys/os-err "ERR_RIGHTS" "OTA requires certified AlienNet transport prerequisites")))
+        ((or (fx<= (len uw) 0) (fx> (len uw) (bc/BPK-STR-CAP)))
+         (res/Err (sys/os-err "ERR_LIMIT" "OTA AOSUPD1 container empty or exceeds F1 64 MiB cap")))
+        (t (let ((ur (bc/bpk-update-split uw (bc/BPK-STR-CAP) (bc/BPK-STR-CAP))))
+             (if (res/err-p ur) (res/Err (res/err-err ur))
+               (let* ((sys-slot (car (res/ok-val ur)))
+                      (rec-slot (cdr (res/ok-val ur)))
+                      (sfr (bc/bpk-slot-split sys-slot (bc/BPK-STR-CAP))))
+                 (if (res/err-p sfr) (res/Err (res/err-err sfr))
+                   (let* ((sf (res/ok-val sfr))
+                          (aw (bc/slotframe-aosu1-wire sf))
+                          (sv (sg/bpk-sig-count-doc rel-keys (sg/BPK-KIND-RELEASE) aw (bc/slotframe-sigblock sf))))
+                     (cond
+                       ((fx> (len (bc/slotframe-trust-pkg sf)) 0)
+                        (res/Err (sys/os-err "ERR_NOSYS" "OTA inline TrustPackage rotation requires Root-10 rotation path")))
+                       ((or (res/err-p sv) (not (sg/bpk-sig-meets (res/ok-val sv) thr-rel)))
+                        (res/Err (sys/os-err "ERR_SIG" "OTA AOSU1 hybrid signature failed")))
+                       (t (let ((dr (bc/bpk-aosu1-decode aw t)))
+                            (if (res/err-p dr) (res/Err (res/err-err dr))
+                              (let* ((rel (res/ok-val dr))
+                                     (r4 (ba/os-ba-update-admit-core
+                                           (res/ok-val sv) thr-rel 0 0 0 (bc/releasemanifest-kind rel) 1
+                                           (bc/releasemanifest-trust-epoch rel) (otafetchreq-eff-epoch req)
+                                           (bc/releasemanifest-svn rel) (otafetchreq-svn-floor req) (otafetchreq-max-svn req)
+                                           (bc/releasemanifest-device-class rel) (otafetchreq-dev-class req)
+                                           (bc/releasemanifest-tier rel) (otafetchreq-dev-tier req)
+                                           (bc/releasemanifest-min-stage1 rel) (otafetchreq-s1-ver req)
+                                           (bc/releasemanifest-release-seq rel) (otafetchreq-run-seq req)
+                                           (otafetchreq-run-svn req) (bc/releasemanifest-schema-epoch rel)
+                                           (otafetchreq-run-schema req)))
+                                     (eff-rec-flr (if (fx> (bc/releasemanifest-recovery-floor rel) (otafetchreq-rec-floor req))
+                                                      (bc/releasemanifest-recovery-floor rel) (otafetchreq-rec-floor req))))
+                                (cond
+                                  ((not (bc/bpk-zero32-p (bc/releasemanifest-trust-pkg-digest rel)))
+                                   (res/Err (sys/os-err "ERR_NOSYS" "signed OTA manifest requires TrustPackage rotation")))
+                                  ((not r4) (res/Err (sys/os-err "ERR_POLICY" "Root 4 update admission denied OTA")))
+                                  ((not (fx= (bc/releasemanifest-schema-epoch rel) (otafetchreq-run-schema req)))
+                                   (res/Err (sys/os-err "ERR_POLICY" "v1.20 V1 refuses schema_epoch change without trial snapshots")))
+                                  ((not (equal (bc/releasemanifest-aosh1 rel) (otafetchreq-board-aosh1 req)))
+                                   (res/Err (sys/os-err "ERR_POLICY" "OTA board aosh1 pin mismatch")))
+                                  ((not (verify-slot-region-p sys-slot (bc/slotframe-region-off sf) rel))
+                                   (res/Err (sys/os-err "ERR_DIGEST" "OTA AOSSLOT1 kernel/init/SysBundle verification failed")))
+                                  (t (let ((rr (verify-opt-rec-slot rec-keys thr-rec req eff-rec-flr rec-slot)))
+                                       (if (res/err-p rr) (res/Err (res/err-err rr))
+                                         (res/Ok (make-otastagedupdate (c/sha256 aw) (c/sha256 sys-slot) (res/ok-val rr)
+                                                                       (bc/releasemanifest-release-seq rel)
+                                                                       (bc/releasemanifest-svn rel)
+                                                                       (bc/releasemanifest-schema-epoch rel)))))))))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Complete Section 11.1 / SPINE-9 Board Qualification Evaluator (Positive & Overflow-Free!)
+  ;; ---------------------------------------------------------------------------
+
+  (def QUAL-MODE-FIXTURE () -> i64 1)
+  (def QUAL-MODE-PHYSICAL-BOARD () -> i64 2)
+
+  (struct BoardQualReport
+    (board-id str) (fw-ver str) (s1-ver i64) (tpm-profile str) (qual-mode i64)
+    (worst-case-boot-ms i64) (wdt-budget-ms i64) (hw-wdt-max-ms i64) (progress-to-confirm-ok bool)
+    (s1-peak-mem-bytes i64) (payload-bytes i64) (board-mem-bound i64)
+    (tpm-atomic-nv-ok bool) (nv-writes-per-boot i64) (max-boots i64)
+    (unlock-install-nv-budget i64) (tpm-nv-endurance i64)
+    (all-resets-via-stage1 bool) (secondary-cpu-reset-ok bool) (dma-reset-qualified bool)
+    (tcg-mor-locked bool) (s3-ph-disabled bool) (crb-retire-ok bool) (nor-readback-ok bool) (vb-enforced bool))
+
+  (struct BoardQualEval (pass bool) (certifiable bool) (failures (list str)))
+
+  (def- push-if ((ok bool) (msg str) (fs (list str))) -> (list str) (if ok fs (cons msg fs)))
+
+  ;; Enforces positive TPM boot workload (nv-writes-per-boot >= 1, max-boots >= 1) and overflow-free bounds!
+  (def ops-board-qual-eval ((r BoardQualReport)) -> BoardQualEval
+    (let* ((wcb (boardqualreport-worst-case-boot-ms r))
+           (wdt (boardqualreport-wdt-budget-ms r))
+           (wmax (boardqualreport-hw-wdt-max-ms r))
+           (s1m (boardqualreport-s1-peak-mem-bytes r))
+           (pl (boardqualreport-payload-bytes r))
+           (bmem (boardqualreport-board-mem-bound r))
+           (wpb (boardqualreport-nv-writes-per-boot r))
+           (mb (boardqualreport-max-boots r))
+           (uib (boardqualreport-unlock-install-nv-budget r))
+           (endur (boardqualreport-tpm-nv-endurance r))
+           (qm (boardqualreport-qual-mode r))
+           (f nil)
+           (f (push-if (and (fx> (len (boardqualreport-board-id r)) 0)
+                            (fx> (len (boardqualreport-fw-ver r)) 0)
+                            (fx> (len (boardqualreport-tpm-profile r)) 0)
+                            (fx>= (boardqualreport-s1-ver r) 1)
+                            (or (fx= qm (QUAL-MODE-FIXTURE)) (fx= qm (QUAL-MODE-PHYSICAL-BOARD))))
+                       "missing board/firmware/TPM provenance or invalid qual-mode" f))
+           (f (push-if (and (fx> wcb 0) (fx> wdt 0) (fx> wmax 0)
+                            (fx<= wdt wmax) (fx>= wdt wcb) (fx>= (fx- wdt wcb) wcb)
+                            (boardqualreport-progress-to-confirm-ok r))
+                       "watchdog 2x worst-case or progress-to-confirm budget failed" f))
+           (f (push-if (and (fx> s1m 0) (fx<= s1m 458752) (fx>= pl 0) (fx> bmem 0)
+                            (fx<= s1m bmem) (fx<= pl (fx- bmem s1m)))
+                       "Stage-1 448 KiB working-memory or total memory bound failed" f))
+           (f (push-if (and (boardqualreport-tpm-atomic-nv-ok r)
+                            (fx>= wpb 1) (fx>= mb 1) (fx>= uib 0) (fx> endur 0)
+                            (fx<= uib endur)
+                            (fx<= mb (fx/ (fx- endur uib) wpb)))
+                       "TPM atomic NV write or positive lifetime NV endurance budget failed" f))
+           (f (push-if (and (boardqualreport-all-resets-via-stage1 r) (boardqualreport-secondary-cpu-reset-ok r)
+                            (boardqualreport-dma-reset-qualified r) (boardqualreport-tcg-mor-locked r)
+                            (boardqualreport-s3-ph-disabled r) (boardqualreport-crb-retire-ok r)
+                            (boardqualreport-nor-readback-ok r) (boardqualreport-vb-enforced r))
+                       "reset-routing, secondary-CPU, DMA, TCG-MOR, S3-phEnable, CRB, NOR or VB gate failed" f))
+           (ok (null f))
+           (cert (and ok (fx= qm (QUAL-MODE-PHYSICAL-BOARD)))))
+      (make-boardqualeval ok cert (reverse f))))
+)

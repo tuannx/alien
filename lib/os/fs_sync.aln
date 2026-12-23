@@ -1,0 +1,1397 @@
+;;; lib/os/fs_sync.aln -- Opt-in Authenticated Merkle Diff Sync for AlienFS
+;;;
+;;; Pure (`--caps none --strict-types`), opt-in (excluded from T0/T1/T1-Enc). Implements
+;;; sink/channel/manifest-bound SyncTransportAuth, ACK-driven SyncOutboundLedger, filtered
+;;; Merkle export/fetch, auth-before-DAG canonical import, PolicyFloor safety, and ERR_ONESHOT.
+
+(module os.fs_sync
+  (export
+    SyncTransportAuth synctransportauth-boot-id synctransportauth-issuer-dom synctransportauth-peer-id
+    synctransportauth-channel-id synctransportauth-sink-bit synctransportauth-manifest-digest
+    SyncCap synccap-boot-id synccap-peer-id synccap-space-id synccap-allow-export synccap-allow-import
+    synccap-op-mask synccap-sink-bit synccap-cap-slot-id
+    SyncExportEntry make-syncexportentry syncexportentry-remote-obj-id syncexportentry-cid
+    syncexportentry-type-bit syncexportentry-conf-cls syncexportentry-allowed-sinks syncexportentry-size
+    syncexportentry-rev syncexportentry-label syncexportentry-tags syncexportentry-attrs
+    SyncDeleteTombstone make-syncdeletetombstone syncdeletetombstone-remote-obj-id syncdeletetombstone-deleted-at-seq
+    SyncManifest make-syncmanifest syncmanifest-peer-id syncmanifest-source-space-id syncmanifest-source-space-gen
+    syncmanifest-chunk-size syncmanifest-entries syncmanifest-deletes syncmanifest-reachable-cids
+    SyncOutboundLedger syncoutboundledger-boot-id syncoutboundledger-space-id syncoutboundledger-peer-id
+    syncoutboundledger-exported-objs SyncPeerAckAuth syncpeerackauth-boot-id syncpeerackauth-space-id
+    syncpeerackauth-peer-id syncpeerackauth-channel-id syncpeerackauth-sink-bit syncpeerackauth-manifest-digest
+    syncpeerackauth-ack-remote-seq SyncAckProof syncackproof-boot-id syncackproof-space-id syncackproof-peer-id
+    syncackproof-channel-id syncackproof-sink-bit syncackproof-manifest-digest syncackproof-ack-remote-seq
+    os-fs-sync-make-outbound-ledger os-fs-sync-rebind-ledger os-fs-sync-mint-peer-ack-auth
+    os-fs-sync-mint-ack-proof os-fs-sync-ack-export SyncExportSession syncexportsession-cap
+    syncexportsession-caller-dom syncexportsession-channel-id syncexportsession-manifest
+    syncexportsession-manifest-digest syncexportsession-obj-cids syncexportsession-obj-blob-cids
+    syncexportsession-proposed-objs syncexportsession-obj-envs os-fs-sync-peer-key os-fs-sync-enable-space
+    os-fs-sync-verify-store-peers os-fs-sync-encode-manifest os-fs-sync-manifest-digest
+    os-fs-sync-mint-transport-auth os-fs-sync-mint-transport-token os-fs-sync-mint-cap os-fs-sync-validate-delta
+    os-fs-sync-encode-delta os-fs-sync-decode-delta os-fs-sync-export-manifest os-fs-sync-fetch-blob
+    os-fs-sync-fetch-node os-fs-sync-diff-cids os-fs-sync-import)
+
+  (import result :as res)
+  (import ct :as ct)
+  (import os.access :as acc)
+  (import os.fs_wire)
+  (import os.fs_log)
+  (import os.fs_store)
+  (import os.fs_core)
+
+  ;; Maximum synced object payload size in bytes (16 MiB).
+  (def- SYNC-MAX-OBJ-BYTES () -> i64 16777216)
+
+  ;; Supervisor-minted transport authority binding boot_id, peer_id, channel_id, sink_bit, and manifest digest.
+  (struct SyncTransportAuth
+    (boot-id i64) (issuer-dom i64) (peer-id i64) (channel-id i64) (sink-bit i64) (manifest-digest str))
+
+  ;; Peer-bound synchronization capability (Appendix A.1), minted only via os-fs-sync-mint-cap.
+  (struct SyncCap
+    (boot-id i64) (peer-id i64) (space-id i64) (allow-export bool) (allow-import bool)
+    (op-mask i64) (sink-bit i64) (cap-slot-id i64))
+
+  ;; Exported object envelope carrying source policy and remote identity.
+  (struct SyncExportEntry
+    (remote-obj-id i64) (cid str) (type-bit i64) (conf-cls i64) (allowed-sinks i64)
+    (size i64) (rev i64) (label str) (tags (list str)) (attrs (map str str)))
+
+  ;; Explicit authenticated delete tombstone referencing a remote object ID and peer seq.
+  (struct SyncDeleteTombstone
+    (remote-obj-id i64) (deleted-at-seq i64))
+
+  ;; Filtered Merkle diff manifest exported from a source Space at a specific space_gen and chunk_size.
+  (struct SyncManifest
+    (peer-id i64) (source-space-id i64) (source-space-gen i64) (chunk-size i64)
+    (entries (list SyncExportEntry)) (deletes (list SyncDeleteTombstone))
+    (reachable-cids (map str bool)))
+
+  ;; Opaque, unforgeable outbound export ledger bound to (boot_id, space_id, peer_id); constructor is private.
+  (struct SyncOutboundLedger
+    (boot-id i64) (space-id i64) (peer-id i64) (exported-objs (map i64 (pair i64 i64))))
+
+  ;; Opaque supervisor-minted peer-ACK authority (private constructor); required to mint SyncAckProof.
+  (struct SyncPeerAckAuth
+    (boot-id i64) (space-id i64) (peer-id i64) (channel-id i64) (sink-bit i64)
+    (manifest-digest str) (ack-remote-seq i64))
+
+  ;; Opaque, proposal-bound ACK proof minted only via os-fs-sync-mint-ack-proof (constructor is private).
+  (struct SyncAckProof
+    (boot-id i64) (space-id i64) (peer-id i64) (channel-id i64) (sink-bit i64)
+    (manifest-digest str) (ack-remote-seq i64))
+
+  ;; Export session binding SyncCap, caller, live channel_id, manifest, digest, CIDs, envelopes, and proposals.
+  (struct SyncExportSession
+    (cap SyncCap) (caller-dom i64) (channel-id i64) (manifest SyncManifest) (manifest-digest str)
+    (obj-cids (map i64 str)) (obj-blob-cids (map i64 (map str bool)))
+    (proposed-objs (map i64 (pair i64 i64))) (obj-envs (map i64 (vec any))))
+
+  ;; Create an empty opaque SyncOutboundLedger bound to (st.boot_id, space_id, peer_id).
+  (def os-fs-sync-make-outbound-ledger ((st FsStore) (space-id i64) (peer-id i64)) -> SyncOutboundLedger
+    (make-syncoutboundledger (fsstore-boot-id st) space-id peer-id (map)))
+
+  ;; Supervisor-only rebind of a durable SyncOutboundLedger to the current boot_id after reboot.
+  (def os-fs-sync-rebind-ledger ((st FsStore) (caller-dom i64) (old-ledger SyncOutboundLedger))
+      -> (res/Result SyncOutboundLedger str)
+    (let ((sid (syncoutboundledger-space-id old-ledger)) (pid (syncoutboundledger-peer-id old-ledger)))
+      (cond
+        ((os-fs-store-quarantined-p st) (res/Err "ERR_STATE: store quarantined"))
+        ((and (not (fx= caller-dom 1)) (not (fx= caller-dom 2)))
+         (res/Err "ERR_RIGHTS: SyncOutboundLedger rebind is supervisor-only"))
+        ((or (not (acc/os-acc-valid-id-p sid)) (not (acc/os-acc-valid-id-p pid)))
+         (res/Err "ERR_ARG: ledger space_id or peer_id out of 52-bit range"))
+        ((not (has (fsstore-spaces st) sid)) (res/Err "ERR_RIGHTS: unknown space"))
+        (t (res/Ok (make-syncoutboundledger (fsstore-boot-id st) sid pid
+                                            (syncoutboundledger-exported-objs old-ledger)))))))
+
+  ;; Composite injective key for SpaceState.sync-peers: str(peer_id) || 0x00 || str(remote_space_id).
+  (def os-fs-sync-peer-key ((peer-id i64) (remote-space-id i64)) -> str
+    (cat (str peer-id) (bytes-byte 0) (str remote-space-id)))
+
+  ;; Enable or disable sync on a Space by delegating strictly to os-fs-set-sync.
+  (def os-fs-sync-enable-space ((st FsStore) (cap-slot i64) (caller-dom i64) (now-ms i64)
+                                (space-id i64) (enabled bool)) -> FsOutcome
+    (os-fs-set-sync st cap-slot caller-dom now-ms space-id enabled))
+
+  ;; Validate one peer's id-map for 52-bit positive IDs, < next_obj_id, unique local IDs, and erm disjointness.
+  (def- verify-peer-id-map ((ks (list i64)) (idm (map i64 i64)) (erm (map i64 i64))
+                            (noid i64) (seen-lids (map i64 bool))) -> (res/Result bool str)
+    (if (null ks) (res/Ok t)
+      (let* ((rid (car ks)) (lid (get idm rid)))
+        (cond
+          ((or (not (acc/os-acc-valid-id-p rid)) (not (acc/os-acc-valid-id-p lid))) (res/Err "ERR_CORRUPT: sync peer id_map entry out of 52-bit range"))
+          ((fx>= lid noid) (res/Err "ERR_CORRUPT: sync peer local_obj_id >= next_obj_id"))
+          ((has seen-lids lid) (res/Err "ERR_CORRUPT: duplicate local_obj_id in sync peer id_map"))
+          ((has erm rid) (res/Err "ERR_CORRUPT: remote_obj_id present in both id_map and erased_remote_ids"))
+          (t (verify-peer-id-map (cdr ks) idm erm noid (put seen-lids lid t)))))))
+
+  ;; Validate one peer's erased_remote_ids map for 52-bit positive IDs and 1 <= deleted_at_seq <= last_remote_seq.
+  (def- verify-peer-erased-map ((ks (list i64)) (erm (map i64 i64)) (lseq i64)) -> (res/Result bool str)
+    (if (null ks) (res/Ok t)
+      (let* ((rid (car ks)) (dseq (get erm rid)))
+        (cond
+          ((not (acc/os-acc-valid-id-p rid)) (res/Err "ERR_CORRUPT: sync peer erased remote_obj_id out of 52-bit range"))
+          ((or (fx< dseq 1) (fx> dseq lseq)) (res/Err "ERR_CORRUPT: sync peer erased_at_seq out of [1..last_remote_seq]"))
+          (t (verify-peer-erased-map (cdr ks) erm lseq))))))
+
+  ;; Verify consistency of all SyncPeerState records mounted on a Space.
+  (def- verify-peers-loop ((pks (list str)) (peers (map str SyncPeerState)) (noid i64)) -> (res/Result bool str)
+    (if (null pks) (res/Ok t)
+      (let* ((pk (car pks)) (ps (get peers pk)) (pid (syncpeerstate-peer-id ps))
+             (rsid (syncpeerstate-remote-space-id ps)) (lseq (syncpeerstate-last-remote-seq ps))
+             (idm (syncpeerstate-id-map ps)) (erm (syncpeerstate-erased-remote-ids ps)))
+        (cond
+          ((or (not (acc/os-acc-valid-id-p pid)) (not (acc/os-acc-valid-id-p rsid)) (fx< lseq 0) (fx> lseq 4503599627370495))
+           (res/Err "ERR_CORRUPT: sync peer header out of 52-bit range"))
+          ((not (equal pk (os-fs-sync-peer-key pid rsid))) (res/Err "ERR_CORRUPT: sync peer composite key mismatch"))
+          (t
+           (let ((r1 (verify-peer-id-map (map-keys idm) idm erm noid (map))))
+             (if (res/err-p r1) r1
+               (let ((r2 (verify-peer-erased-map (map-keys erm) erm lseq)))
+                 (if (res/err-p r2) r2 (verify-peers-loop (cdr pks) peers noid))))))))))
+
+  ;; Verify on-media sync peer state consistency on a mounted Space (keys, ranges, disjointness, seq bounds).
+  (def os-fs-sync-verify-store-peers ((st FsStore) (space-id i64) (peer-id i64)) -> (res/Result bool str)
+    (cond
+      ((not (acc/os-acc-valid-id-p peer-id)) (res/Err "ERR_ARG: peer_id out of 52-bit range"))
+      ((not (has (fsstore-spaces st) space-id)) (res/Err "ERR_RIGHTS: unknown space"))
+      (t (let ((sp (get (fsstore-spaces st) space-id)))
+           (verify-peers-loop (map-keys (spacestate-sync-peers sp)) (spacestate-sync-peers sp) (spacestate-next-obj-id sp))))))
+
+  ;; 1. Canonical Manifest & SyncDelta Wire Codecs + Strict Validators
+
+  ;; Append a 32-bit little-endian integer to a string buffer.
+  (def- sb-u32 ((sb !strbuf) (v i64)) -> !strbuf
+    (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (fxand v 255))
+      (fxand (fxshr v 8) 255)) (fxand (fxshr v 16) 255)) (fxand (fxshr v 24) 255)))
+
+  ;; Append a 64-bit little-endian integer to a string buffer.
+  (def- sb-u64 ((sb !strbuf) (v i64)) -> !strbuf (sb-u32 (sb-u32 sb (fxand v 4294967295)) (fxshr v 32)))
+
+  ;; Append a length-prefixed byte string (u32_le len || bytes) to a string buffer.
+  (def- sb-str ((sb !strbuf) (s str)) -> !strbuf (strbuf-push-str! (sb-u32 sb (len s)) s))
+
+  ;; Append a list of length-prefixed strings to a string buffer.
+  (def- sb-str-list ((sb !strbuf) (xs (list str))) -> !strbuf (if (null xs) sb (sb-str-list (sb-str sb (car xs)) (cdr xs))))
+
+  ;; Append sorted key/value string attributes to a string buffer.
+  (def- sb-attrs ((sb !strbuf) (ks (list str)) (m (map str str))) -> !strbuf
+    (if (null ks) sb (let ((k (car ks))) (sb-attrs (sb-str (sb-str sb k) (get m k)) (cdr ks) m))))
+
+  ;; Append a list of SyncExportEntry records canonically to a string buffer.
+  (def- sb-entries ((sb !strbuf) (es (list SyncExportEntry))) -> !strbuf
+    (if (null es) sb
+      (let* ((e (car es)) (aks (os-fs-sort-str (map-keys (syncexportentry-attrs e)))))
+        (sb-entries (sb-attrs (sb-u32 (sb-str-list (sb-u32 (sb-str (sb-u64 (sb-u64 (sb-u64 (sb-u64 (sb-u64
+          (sb-str (sb-u64 sb (syncexportentry-remote-obj-id e)) (syncexportentry-cid e))
+          (syncexportentry-type-bit e)) (syncexportentry-conf-cls e)) (syncexportentry-allowed-sinks e))
+          (syncexportentry-size e)) (syncexportentry-rev e)) (syncexportentry-label e))
+          (len (syncexportentry-tags e))) (syncexportentry-tags e)) (len aks)) aks (syncexportentry-attrs e)) (cdr es)))))
+
+  ;; Append a list of SyncDeleteTombstone records canonically to a string buffer.
+  (def- sb-deletes ((sb !strbuf) (ds (list SyncDeleteTombstone))) -> !strbuf
+    (if (null ds) sb
+      (let ((d (car ds)))
+        (sb-deletes (sb-u64 (sb-u64 sb (syncdeletetombstone-remote-obj-id d)) (syncdeletetombstone-deleted-at-seq d)) (cdr ds)))))
+
+  ;; Canonical deterministic encoding of a SyncManifest for channel-bound SHA-256 digests.
+  (def os-fs-sync-encode-manifest ((mf SyncManifest)) -> str
+    (let ((rcids (os-fs-sort-str (map-keys (syncmanifest-reachable-cids mf)))))
+      (strbuf-to-str (sb-str-list (sb-u32 (sb-deletes (sb-u32 (sb-entries (sb-u32
+        (sb-u64 (sb-u64 (sb-u64 (sb-u64 (strbuf-push-str! (strbuf-new 256) "AOSSYNC1")
+          (syncmanifest-peer-id mf)) (syncmanifest-source-space-id mf))
+          (syncmanifest-source-space-gen mf)) (syncmanifest-chunk-size mf))
+        (len (syncmanifest-entries mf))) (syncmanifest-entries mf))
+        (len (syncmanifest-deletes mf))) (syncmanifest-deletes mf))
+        (len rcids)) rcids))))
+
+  ;; Compute the 32-byte SHA-256 digest of the canonical encoded SyncManifest.
+  (def os-fs-sync-manifest-digest ((mf SyncManifest)) -> str (sha256 (os-fs-sync-encode-manifest mf)))
+
+  ;; Read a 32-bit little-endian integer at byte offset off.
+  (def- rd-u32 ((b str) (off i64)) -> i64
+    (fxor (byte b off) (fxor (fxshl (byte b (fx+ off 1)) 8)
+      (fxor (fxshl (byte b (fx+ off 2)) 16) (fxshl (byte b (fx+ off 3)) 24)))))
+
+  ;; Read a 64-bit little-endian integer and validate it fits in the exact 52-bit counter range.
+  (def- rd-u64-52 ((b str) (off i64)) -> (res/Result i64 str)
+    (let ((lo (rd-u32 b off)) (hi (rd-u32 b (fx+ off 4))))
+      (if (fx> hi 1048575) (res/Err "ERR_CORRUPT: u64 exceeds 52-bit exact range") (res/Ok (fxor lo (fxshl hi 32))))))
+
+  ;; Validate strict ascending sortedness and 52-bit range of an i64 list.
+  (def- check-strict-asc-i64 ((xs (list i64)) (prev i64) (has-prev bool)) -> bool
+    (if (null xs) t
+      (let ((x (car xs)))
+        (and (fx>= x 1) (fx<= x 4503599627370495) (or (not has-prev) (fx> x prev)) (check-strict-asc-i64 (cdr xs) x t)))))
+
+  ;; Validate strict ascending sortedness and 52-bit range of a (key . val) pair list.
+  (def- check-strict-asc-pairs ((ps (list (pair i64 i64))) (prev i64) (has-prev bool) (max-val i64)) -> bool
+    (if (null ps) t
+      (let ((k (car (car ps))) (v (cdr (car ps))))
+        (and (fx>= k 1) (fx<= k 4503599627370495) (fx>= v 1) (fx<= v max-val)
+             (or (not has-prev) (fx> k prev)) (check-strict-asc-pairs (cdr ps) k t max-val)))))
+
+  ;; Validate SyncDelta strict ascending uniqueness on all three arrays and sequence monotonicity.
+  (def os-fs-sync-validate-delta ((d SyncDelta) (prev-remote-seq i64)) -> (res/Result bool str)
+    (let ((pid (syncdelta-peer-id d)) (rsid (syncdelta-remote-space-id d)) (lseq (syncdelta-last-remote-seq d)))
+      (cond
+        ((or (fx< pid 1) (fx> pid 4503599627370495) (fx< rsid 1) (fx> rsid 4503599627370495) (fx< lseq 0) (fx> lseq 4503599627370495))
+         (res/Err "ERR_CORRUPT: SyncDelta header out of 52-bit range"))
+        ((fx< lseq prev-remote-seq) (res/Err "ERR_CORRUPT: SyncDelta last_remote_seq regression"))
+        ((not (check-strict-asc-i64 (syncdelta-map-removes d) 0 nil)) (res/Err "ERR_CORRUPT: SyncDelta map_removes unsorted or duplicate"))
+        ((not (check-strict-asc-pairs (syncdelta-map-adds d) 0 nil 4503599627370495)) (res/Err "ERR_CORRUPT: SyncDelta map_adds unsorted or duplicate"))
+        ((not (check-strict-asc-pairs (syncdelta-erased-adds d) 0 nil lseq)) (res/Err "ERR_CORRUPT: SyncDelta erased_adds unsorted, duplicate, or seq > last_remote_seq"))
+        (t (res/Ok t)))))
+
+  ;; Append a list of u64_le integers to a string buffer.
+  (def- sb-u64-list ((sb !strbuf) (xs (list i64))) -> !strbuf (if (null xs) sb (sb-u64-list (sb-u64 sb (car xs)) (cdr xs))))
+
+  ;; Append a list of (u64_le, u64_le) pairs to a string buffer.
+  (def- sb-pair-list ((sb !strbuf) (ps (list (pair i64 i64)))) -> !strbuf
+    (if (null ps) sb (sb-pair-list (sb-u64 (sb-u64 sb (car (car ps))) (cdr (car ps))) (cdr ps))))
+
+  ;; Encode a SyncDelta in canonical wire format matching os.fs_wire.
+  (def os-fs-sync-encode-delta ((d SyncDelta)) -> str
+    (strbuf-to-str (sb-pair-list (sb-u32 (sb-pair-list (sb-u32 (sb-u64-list (sb-u32
+      (sb-u64 (sb-u64 (sb-u64 (strbuf-new 64) (syncdelta-peer-id d)) (syncdelta-remote-space-id d)) (syncdelta-last-remote-seq d))
+      (len (syncdelta-map-removes d))) (syncdelta-map-removes d)) (len (syncdelta-map-adds d))) (syncdelta-map-adds d))
+      (len (syncdelta-erased-adds d))) (syncdelta-erased-adds d))))
+
+  ;; Decode cnt u64_le values from b starting at off.
+  (def- dec-delta-u64s ((b str) (off i64) (end i64) (cnt i64) (acc (list i64))) -> (res/Result (pair (list i64) i64) str)
+    (cond
+      ((fx<= cnt 0) (res/Ok (cons (reverse acc) off)))
+      ((fx> (fx+ off 8) end) (res/Err "ERR_CORRUPT: truncated SyncDelta u64 array"))
+      (t (let ((rv (rd-u64-52 b off)))
+           (if (res/err-p rv) (res/Err (res/err-err rv)) (dec-delta-u64s b (fx+ off 8) end (fx- cnt 1) (cons (res/ok-val rv) acc)))))))
+
+  ;; Decode cnt (u64_le, u64_le) pairs from b starting at off.
+  (def- dec-delta-pairs ((b str) (off i64) (end i64) (cnt i64) (acc (list (pair i64 i64))))
+      -> (res/Result (pair (list (pair i64 i64)) i64) str)
+    (cond
+      ((fx<= cnt 0) (res/Ok (cons (reverse acc) off)))
+      ((fx> (fx+ off 16) end) (res/Err "ERR_CORRUPT: truncated SyncDelta pair array"))
+      (t (let ((ra (rd-u64-52 b off)) (rb (rd-u64-52 b (fx+ off 8))))
+           (if (or (res/err-p ra) (res/err-p rb)) (res/Err "ERR_CORRUPT: invalid SyncDelta pair value")
+             (dec-delta-pairs b (fx+ off 16) end (fx- cnt 1) (cons (cons (res/ok-val ra) (res/ok-val rb)) acc)))))))
+
+  ;; Decode a SyncDelta from canonical wire bytes and enforce strict sortedness + monotonicity.
+  (def os-fs-sync-decode-delta ((b str) (prev-remote-seq i64)) -> (res/Result SyncDelta str)
+    (let ((n (len b)))
+      (if (fx< n 28) (res/Err "ERR_CORRUPT: truncated SyncDelta")
+        (let* ((rp (rd-u64-52 b 0)) (rrs (rd-u64-52 b 8)) (rls (rd-u64-52 b 16)) (rc (rd-u32 b 24)))
+          (if (or (res/err-p rp) (res/err-p rrs) (res/err-p rls)) (res/Err "ERR_CORRUPT: invalid SyncDelta header")
+            (let ((rrem (dec-delta-u64s b 28 n rc nil)))
+              (if (or (res/err-p rrem) (fx> (fx+ (cdr (res/ok-val rrem)) 4) n)) (res/Err "ERR_CORRUPT: invalid SyncDelta map_removes")
+                (let* ((o1 (cdr (res/ok-val rrem))) (radd (dec-delta-pairs b (fx+ o1 4) n (rd-u32 b o1) nil)))
+                  (if (or (res/err-p radd) (fx> (fx+ (cdr (res/ok-val radd)) 4) n)) (res/Err "ERR_CORRUPT: invalid SyncDelta map_adds")
+                    (let* ((o2 (cdr (res/ok-val radd))) (rer (dec-delta-pairs b (fx+ o2 4) n (rd-u32 b o2) nil)))
+                      (cond
+                        ((res/err-p rer) (res/Err (res/err-err rer)))
+                        ((not (fx= (cdr (res/ok-val rer)) n)) (res/Err "ERR_CORRUPT: trailing bytes in SyncDelta"))
+                        (t (let* ((d (make-syncdelta (res/ok-val rp) (res/ok-val rrs) (res/ok-val rls)
+                                                     (car (res/ok-val rrem)) (car (res/ok-val radd)) (car (res/ok-val rer))))
+                                  (rv (os-fs-sync-validate-delta d prev-remote-seq)))
+                             (if (res/err-p rv) (res/Err (res/err-err rv)) (res/Ok d)))))))))))))))
+
+  ;; 2. Transport Authority & Peer-Bound SyncCap Minting
+
+  ;; True when sink-bit is one of the documented sync transport sinks: LOCAL(1), NET-LOOPBACK(8), NET-EXTERNAL(16).
+  (def- valid-sync-sink-p ((sink-bit i64)) -> bool
+    (or (fx= sink-bit (acc/SINK-LOCAL)) (fx= sink-bit (acc/SINK-NET-LOOPBACK))
+        (fx= sink-bit (acc/SINK-NET-EXTERNAL))))
+
+  ;; Shared supervisor-only SyncTransportAuth validator and constructor.
+  (def- mint-tauth-checked ((st FsStore) (sup-dom i64) (peer-id i64)
+                            (chan-id i64) (sink-bit i64) (digest str)) -> (res/Result SyncTransportAuth str)
+    (cond
+      ((os-fs-store-quarantined-p st) (res/Err "ERR_STATE: store quarantined"))
+      ((and (not (fx= sup-dom 1)) (not (fx= sup-dom 2))) (res/Err "ERR_RIGHTS: SyncTransportAuth is supervisor-only"))
+      ((not (acc/os-acc-valid-id-p peer-id)) (res/Err "ERR_ARG: peer_id must be in 52-bit positive range"))
+      ((not (acc/os-acc-valid-id-p chan-id)) (res/Err "ERR_ARG: channel_id must be in 52-bit positive range"))
+      ((not (valid-sync-sink-p sink-bit)) (res/Err "ERR_ARG: sink_bit must be a single allowed sync sink bit"))
+      (t (res/Ok (make-synctransportauth (fsstore-boot-id st) sup-dom peer-id chan-id sink-bit digest)))))
+
+  ;; Mint a supervisor-only channel- and sink-bound SyncTransportAuth (requires channel_id > 0 and valid sink_bit).
+  (def os-fs-sync-mint-transport-auth ((st FsStore) (supervisor-dom i64) (peer-id i64)
+                                       (channel-id i64) (sink-bit i64)) -> (res/Result SyncTransportAuth str)
+    (mint-tauth-checked st supervisor-dom peer-id channel-id sink-bit ""))
+
+  ;; Mint a supervisor-only SyncTransportAuth bound to live channel_id, sink_bit, and 32B manifest digest.
+  (def os-fs-sync-mint-transport-token ((st FsStore) (supervisor-dom i64) (peer-id i64)
+                                        (channel-id i64) (sink-bit i64) (manifest-digest str)) -> (res/Result SyncTransportAuth str)
+    (let ((r (mint-tauth-checked st supervisor-dom peer-id channel-id sink-bit manifest-digest)))
+      (cond
+        ((res/err-p r) r)
+        ((not (fx= (len manifest-digest) 32)) (res/Err "ERR_ARG: manifest_digest must be a 32-byte SHA-256 digest"))
+        (t r))))
+
+  ;; True when tauth is a supervisor-issued token bound to st.boot_id, peer-id, channel_id > 0, and valid sink_bit.
+  (def- tauth-valid-p ((st FsStore) (tauth SyncTransportAuth) (peer-id i64)) -> bool
+    (and (fx= (synctransportauth-boot-id tauth) (fsstore-boot-id st))
+         (fx= (synctransportauth-peer-id tauth) peer-id)
+         (acc/os-acc-valid-id-p (synctransportauth-channel-id tauth))
+         (valid-sync-sink-p (synctransportauth-sink-bit tauth))
+         (or (fx= (synctransportauth-issuer-dom tauth) 1) (fx= (synctransportauth-issuer-dom tauth) 2))))
+
+  ;; Mint a supervisor-only peer-ACK authority bound to boot, space, peer, channel, sink, digest, and remote seq.
+  (def os-fs-sync-mint-peer-ack-auth ((st FsStore) (caller-dom i64) (space-id i64) (peer-id i64)
+                                      (channel-id i64) (sink-bit i64) (manifest-digest str)
+                                      (ack-remote-seq i64)) -> (res/Result SyncPeerAckAuth str)
+    (cond
+      ((os-fs-store-quarantined-p st) (res/Err "ERR_STATE: store quarantined"))
+      ((and (not (fx= caller-dom 1)) (not (fx= caller-dom 2))) (res/Err "ERR_RIGHTS: SyncPeerAckAuth is supervisor-only"))
+      ((not (acc/os-acc-valid-id-p space-id)) (res/Err "ERR_ARG: space_id out of 52-bit range"))
+      ((not (acc/os-acc-valid-id-p peer-id)) (res/Err "ERR_ARG: peer_id out of 52-bit range"))
+      ((not (acc/os-acc-valid-id-p channel-id)) (res/Err "ERR_ARG: channel_id out of 52-bit range"))
+      ((not (valid-sync-sink-p sink-bit)) (res/Err "ERR_ARG: sink_bit must be a single allowed sync sink bit"))
+      ((not (fx= (len manifest-digest) 32)) (res/Err "ERR_ARG: manifest_digest must be a 32-byte SHA-256 digest"))
+      ((not (acc/os-acc-valid-id-p ack-remote-seq)) (res/Err "ERR_ARG: ack_remote_seq out of 52-bit positive range"))
+      (t (res/Ok (make-syncpeerackauth (fsstore-boot-id st) space-id peer-id channel-id
+                                       sink-bit manifest-digest ack-remote-seq)))))
+
+  ;; Mint an opaque proposal-bound SyncAckProof strictly from a supervisor-verified SyncPeerAckAuth.
+  (def os-fs-sync-mint-ack-proof ((st FsStore) (peer-ack SyncPeerAckAuth) (space-id i64)
+                                  (live-channel-id i64) (manifest-digest str)) -> (res/Result SyncAckProof str)
+    (let ((pdig (syncpeerackauth-manifest-digest peer-ack))
+          (pseq (syncpeerackauth-ack-remote-seq peer-ack)))
+      (cond
+        ((os-fs-store-quarantined-p st) (res/Err "ERR_STATE: store quarantined"))
+        ((not (fx= (syncpeerackauth-boot-id peer-ack) (fsstore-boot-id st)))
+         (res/Err "ERR_RIGHTS: SyncPeerAckAuth boot_id mismatch"))
+        ((or (not (acc/os-acc-valid-id-p space-id)) (not (fx= space-id (syncpeerackauth-space-id peer-ack))))
+         (res/Err "ERR_RIGHTS: SyncPeerAckAuth space_id mismatch"))
+        ((or (not (acc/os-acc-valid-id-p live-channel-id))
+             (not (fx= live-channel-id (syncpeerackauth-channel-id peer-ack))))
+         (res/Err "ERR_RIGHTS: transport channel mismatch"))
+        ((not (valid-sync-sink-p (syncpeerackauth-sink-bit peer-ack)))
+         (res/Err "ERR_RIGHTS: invalid SyncPeerAckAuth sink_bit"))
+        ((or (not (fx= (len manifest-digest) 32)) (not (fx= (len pdig) 32)) (not (ct/ct-eq manifest-digest pdig)))
+         (res/Err "ERR_RIGHTS: SyncPeerAckAuth manifest_digest mismatch"))
+        ((not (acc/os-acc-valid-id-p pseq)) (res/Err "ERR_ARG: invalid ack_remote_seq"))
+        (t (res/Ok (make-syncackproof (fsstore-boot-id st) space-id (syncpeerackauth-peer-id peer-ack)
+                                      live-channel-id (syncpeerackauth-sink-bit peer-ack)
+                                      manifest-digest pseq))))))
+
+  ;; Validate underlying CapRecord lifecycle, lease, boot_id, ancestor chain, and Space binding.
+  (def- cap-live-for-space-p ((st FsStore) (cap acc/CapRecord) (dom acc/DomainState) (sp SpaceState)
+                               (caller-dom i64) (now-ms i64) (sid i64) (require-active bool)) -> bool
+    (let* ((ctx (os-fs-make-ctx-for st cap now-ms (spacestate-obj-epoch sp)))
+           (life-ok (acc/os-acc-lifecycle-ok
+                      (if (or (not require-active) (acc/caprecord-active cap)) 1 0) 0 (acc/accctx-anc-alive ctx)
+                      (acc/caprecord-boot-id cap) (fsstore-boot-id st) (acc/caprecord-owner-dom cap) caller-dom
+                      (acc/caprecord-owner-gen cap) (acc/domainstate-gen dom) (acc/caprecord-obj-epoch cap)
+                      (spacestate-obj-epoch sp) (acc/caprecord-slot-epoch cap) (acc/caprecord-slot-epoch cap))))
+      (and life-ok (acc/os-acc-lease-ok now-ms (acc/caprecord-lease-exp cap)) (fx= (acc/caprecord-space-id cap) sid))))
+
+  ;; Mint a peer-bound SyncCap validated against full cap lifecycle first, then Space policy and sink binding.
+  (def os-fs-sync-mint-cap ((st FsStore) (tauth SyncTransportAuth) (cap-slot i64) (caller-dom i64)
+                            (now-ms i64) (peer-id i64) (space-id i64)
+                            (allow-export bool) (allow-import bool) (op-mask i64) (sink-bit i64))
+      -> (res/Result SyncCap str)
+    (cond
+      ((os-fs-store-quarantined-p st) (res/Err "ERR_STATE: store quarantined"))
+      ((not (tauth-valid-p st tauth peer-id)) (res/Err "ERR_RIGHTS: invalid SyncTransportAuth"))
+      ((or (not (has (fsstore-spaces st) space-id)) (not (has (fsstore-cap-table st) cap-slot))
+           (not (has (fsstore-domains st) caller-dom)))
+       (res/Err "ERR_RIGHTS: unknown space, cap slot, or caller domain"))
+      ((and (not allow-export) (not allow-import)) (res/Err "ERR_ARG: SyncCap must grant allow-export and/or allow-import"))
+      (t
+       (let* ((sp (get (fsstore-spaces st) space-id)) (cap (get (fsstore-cap-table st) cap-slot))
+              (dom (get (fsstore-domains st) caller-dom)))
+         (cond
+           ((and (not (fx= (fxand (acc/caprecord-flags cap) (acc/CAP-FLAG-ONESHOT)) 0))
+                 (not (acc/caprecord-active cap)) (cap-live-for-space-p st cap dom sp caller-dom now-ms space-id nil))
+            (res/Err "ERR_ONESHOT: capability slot already burned"))
+           ((not (cap-live-for-space-p st cap dom sp caller-dom now-ms space-id t))
+            (res/Err "ERR_RIGHTS: underlying CapRecord not live for Space"))
+           ((spacestate-encrypted sp) (res/Err "ERR_KIND: encrypted Spaces do not support v1 sync"))
+           ((spacestate-op-revoked sp) (res/Err "ERR_REVOKED: space revoked"))
+           ((not (spacestate-sync-ceiling sp)) (res/Err "ERR_RIGHTS: sync_ceiling is false"))
+           ((not (fx= (acc/caprecord-cap-kind cap) (acc/CAP-KIND-SPACE))) (res/Err "ERR_RIGHTS: SyncCap requires a SpaceCap"))
+           ((and (not (fx= caller-dom 1)) (not (fx= caller-dom 2)) (not (fx= caller-dom (spacestate-owner-dom sp))))
+            (res/Err "ERR_RIGHTS: SyncCap mint requires supervisor or Space owner"))
+           ((or (fx<= op-mask 0) (not (fx= (fxand op-mask (acc/caprecord-op-mask cap)) op-mask)))
+            (res/Err "ERR_RIGHTS: SyncCap op_mask exceeds underlying CapRecord"))
+           ((and allow-export (fx= (fxand op-mask 1) 0)) (res/Err "ERR_RIGHTS: export SyncCap requires OP-READ (1)"))
+           ((and allow-import (fx= (fxand op-mask 10) 0)) (res/Err "ERR_RIGHTS: import SyncCap requires OP-WRITE|OP-DELETE"))
+           ((and allow-export (or (not (valid-sync-sink-p sink-bit)) (not (fx= sink-bit (synctransportauth-sink-bit tauth)))
+                                  (not (fx= (fxand (acc/caprecord-sink-mask cap) sink-bit) sink-bit))))
+            (res/Err "ERR_RIGHTS: invalid or unauthorized SyncCap sink_bit"))
+           (t (res/Ok (make-synccap (fsstore-boot-id st) peer-id space-id allow-export allow-import
+                                    op-mask sink-bit cap-slot))))))))
+
+  ;; 3. Guard Helpers, Auth-First Validation & Merkle Reachability
+
+  ;; Acquire DeliveryGate (shared) -> SpaceCommitBarrier -> DomainProvLock in lock order.
+  (def- acquire-sync-guards ((st FsStore) (sid i64) (did i64)) -> (res/Result FsStore str)
+    (let ((r1 (os-fs-enter-delivery-shared st)))
+      (if (res/err-p r1) r1
+        (let ((r2 (os-fs-enter-space-barrier-id (res/ok-val r1) sid)))
+          (if (res/err-p r2) r2
+            (os-fs-enter-dom-prov-id (res/ok-val r2) did))))))
+
+  ;; Release DomainProvLock -> SpaceCommitBarrier -> DeliveryGate (shared) in reverse order.
+  (def- release-sync-guards ((st FsStore) (sid i64) (did i64)) -> FsStore
+    (let* ((s1 (os-fs-leave-dom-prov-id st did))
+           (s2 (os-fs-leave-space-barrier-id s1 sid))
+           (o3 (os-fs-leave-delivery-shared s2)))
+      (fsoutcome-store o3)))
+
+  ;; Burn CAP-FLAG-ONESHOT on the underlying CapRecord inside FsStore.
+  (def- burn-sync-oneshot ((st FsStore) (cap acc/CapRecord)) -> FsStore
+    (if (fx= (fxand (acc/caprecord-flags cap) (acc/CAP-FLAG-ONESHOT)) 0) st
+      (os-fs-store-with-caps st
+        (put (fsstore-cap-table st) (acc/caprecord-slot-id cap) (acc/os-acc-burn-oneshot cap))
+        (fsstore-next-slot-id st))))
+
+  ;; Return st with pending-cids replaced (used to pin deduped CIDs across prerequisite compaction).
+  (def- store-with-pending-cids ((st FsStore) (pcids (list str))) -> FsStore
+    (make-fsstore (fsstore-tier st) (fsstore-boot-id st) (fsstore-sb st) (fsstore-backend st) (fsstore-media st) (fsstore-ro-token st) (fsstore-ro-epoch st) (fsstore-promoted-rw st) (fsstore-spaces st) (fsstore-blobs st) (fsstore-blob-locs st) (fsstore-cap-table st) (fsstore-domains st) (fsstore-streams st) (fsstore-hot-segments st) pcids (fsstore-pinned-views st) (fsstore-next-space-id st) (fsstore-next-slot-id st) (fsstore-next-stream-id st) (fsstore-next-seq st) (fsstore-next-snap-id st) (fsstore-lru-clock st) (fsstore-enc-mode st) (fsstore-quarantine-pending st) (fsstore-quarantined st) (fsstore-repair-pending st) (fsstore-nor-dirty-tail st) (fsstore-aosk-mirror-degraded st) (fsstore-staged-slot-pending st) (fsstore-pending-aosb-mirror st) (fsstore-fallback-quarantine st) (fsstore-emerg-q-pending st) (fsstore-guards st) (fsstore-locked-recs st) (fsstore-locked-slices st) (fsstore-locked-blob-cids st) (fsstore-wiped-spaces st) (fsstore-broker-resvs st) (fsstore-next-resv-id st) (fsstore-held-spaces st) (fsstore-held-doms st) (fsstore-active-handoffs st) (fsstore-next-handoff-id st) (fsstore-extent-cids st) (fsstore-wire-cache st)))
+
+  ;; Restore original pending-cids on any outcome, and restore pre-burn cap table on ERR_CLEAN.
+  (def- keep-caps-on-clean ((orig FsStore) (out FsOutcome)) -> FsOutcome
+    (let* ((st0 (store-with-pending-cids (fsoutcome-store out) (fsstore-pending-cids orig)))
+           (st1 (if (fx= (fsoutcome-kind out) (FS-OUTCOME-ERR-CLEAN))
+                  (os-fs-store-with-caps st0 (fsstore-cap-table orig) (fsstore-next-slot-id orig)) st0)))
+      (make-fsoutcome (fsoutcome-kind out) st1 (fsoutcome-val out) (fsoutcome-err out))))
+
+  ;; Auth-first validation for export or import operations (checks cap ownership before Space errors).
+  (def- check-sync-cap-live ((st FsStore) (tauth SyncTransportAuth) (scap SyncCap)
+                             (caller-dom i64) (now-ms i64) (for-export bool)) -> (res/Result SpaceState str)
+    (let ((sid (synccap-space-id scap))
+          (cslot (synccap-cap-slot-id scap))
+          (pid (synccap-peer-id scap))
+          (tsink (synctransportauth-sink-bit tauth)))
+      (cond
+        ((os-fs-store-quarantined-p st) (res/Err "ERR_STATE: store quarantined"))
+        ((not (tauth-valid-p st tauth pid)) (res/Err "ERR_RIGHTS: invalid SyncTransportAuth"))
+        ((not (fx= (synccap-boot-id scap) (fsstore-boot-id st))) (res/Err "ERR_RIGHTS: SyncCap boot_id mismatch"))
+        ((and for-export (not (synccap-allow-export scap))) (res/Err "ERR_RIGHTS: SyncCap lacks allow-export"))
+        ((and (not for-export) (not (synccap-allow-import scap))) (res/Err "ERR_RIGHTS: SyncCap lacks allow-import"))
+        ((not (has (fsstore-spaces st) sid)) (res/Err "ERR_RIGHTS: unknown space"))
+        ((not (has (fsstore-cap-table st) cslot)) (res/Err "ERR_RIGHTS: unknown cap slot"))
+        ((not (has (fsstore-domains st) caller-dom)) (res/Err "ERR_RIGHTS: unknown caller domain"))
+        (t
+         (let* ((sp (get (fsstore-spaces st) sid))
+                (cap (get (fsstore-cap-table st) cslot))
+                (dom (get (fsstore-domains st) caller-dom))
+                (ctx (os-fs-make-ctx-for st cap now-ms (spacestate-obj-epoch sp))))
+           (cond
+             ((and (not (fx= (fxand (acc/caprecord-flags cap) (acc/CAP-FLAG-ONESHOT)) 0))
+                   (not (acc/caprecord-active cap))
+                   (cap-live-for-space-p st cap dom sp caller-dom now-ms sid nil))
+              (res/Err "ERR_ONESHOT: capability slot already burned"))
+             ((not (cap-live-for-space-p st cap dom sp caller-dom now-ms sid t))
+              (res/Err "ERR_RIGHTS: underlying CapRecord not live"))
+             ((spacestate-encrypted sp) (res/Err "ERR_KIND: encrypted Spaces do not support v1 sync"))
+             ((spacestate-op-revoked sp) (res/Err "ERR_REVOKED: space revoked"))
+             ((not (spacestate-sync-enabled sp)) (res/Err "ERR_RIGHTS: sync_enabled is false"))
+             ((not (fx= (fxand (synccap-op-mask scap) (acc/caprecord-op-mask cap)) (synccap-op-mask scap)))
+              (res/Err "ERR_RIGHTS: SyncCap op_mask exceeds underlying CapRecord"))
+             ((and for-export
+                   (or (fx= (fxand (synccap-op-mask scap) 1) 0)
+                       (not (fx= (synccap-sink-bit scap) tsink))
+                       (not (acc/os-acc-check-egress cap (acc/caprecord-slot-epoch cap) dom ctx tsink))
+                       (and (not (fx= tsink (acc/SINK-LOCAL)))
+                            (not (acc/os-acc-check-egress cap (acc/caprecord-slot-epoch cap) dom ctx (acc/SINK-LOCAL))))))
+              (res/Err "ERR_RIGHTS: export denied by op_mask or egress check"))
+             ((and (not for-export) (fx= (fxand (synccap-op-mask scap) 10) 0))
+              (res/Err "ERR_RIGHTS: import SyncCap lacks OP-WRITE|OP-DELETE"))
+             (t (res/Ok sp))))))))
+
+  ;; Recursively collect all Merkle node and leaf CIDs reachable from cid.
+  (def- collect-cid-tree ((cid str) (get-node (fn (str) (res/Result str str)))
+                          (acc (map str bool))) -> (res/Result (map str bool) str)
+    (if (has acc cid) (res/Ok acc)
+      (let ((rn (funcall get-node cid)))
+        (if (res/err-p rn) (res/Err (res/err-err rn))
+          (let* ((raw (res/ok-val rn))
+                 (rlen (len raw))
+                 (acc1 (put acc cid t)))
+            (if (and (fx>= rlen 68) (fx<= rlen 2052) (equal (os-fs-merkle-node-cid raw) cid))
+              (let ((k (rd-u32 raw 0)))
+                (if (or (fx< k 2) (fx> k 64) (not (fx= rlen (fx+ 4 (fx* k 32)))))
+                  (res/Err "ERR_CORRUPT: malformed merkle node")
+                  (collect-children raw 4 k get-node acc1)))
+              (res/Ok acc1)))))))
+
+  ;; Walk k child CIDs in a Merkle internal node buffer.
+  (def- collect-children ((raw str) (off i64) (rem i64) (get-node (fn (str) (res/Result str str)))
+                          (acc (map str bool))) -> (res/Result (map str bool) str)
+    (if (fx<= rem 0) (res/Ok acc)
+      (let ((rc (collect-cid-tree (sub raw off (fx+ off 32)) get-node acc)))
+        (if (res/err-p rc) rc
+          (collect-children raw (fx+ off 32) (fx- rem 1) get-node (res/ok-val rc))))))
+
+  ;; Merge all keys from src CID set into dst CID set.
+  (def- merge-cid-set ((ks (list str)) (dst (map str bool))) -> (map str bool)
+    (if (null ks) dst (merge-cid-set (cdr ks) (put dst (car ks) t))))
+
+  ;; 4. Filtered Manifest Export, ACK-Driven Ledger & Live-Revalidated Blob Fetch
+
+  ;; True when ao is authorized for transport tsink and caller-memory delivery (SINK-LOCAL).
+  (def- export-obj-flow-ok-p ((cap acc/CapRecord) (cur-dom acc/DomainState) (ctx acc/AccCtx)
+                              (ao acc/AccObject) (tsink i64)) -> bool
+    (and (valid-sync-sink-p tsink)
+         (acc/os-acc-check-flow cap (acc/caprecord-slot-epoch cap) cur-dom ctx ao tsink)
+         (or (fx= tsink (acc/SINK-LOCAL))
+             (acc/os-acc-check-flow cap (acc/caprecord-slot-epoch cap) cur-dom ctx ao (acc/SINK-LOCAL)))))
+
+  ;; Collect authorized exportable entries (eff-cls<=1, non-log), record live envelopes, and merge provenance.
+  (def- collect-export-entries ((ids (list i64)) (sp SpaceState) (cap acc/CapRecord)
+                                (ctx acc/AccCtx) (tsink i64)
+                                (get-node (fn (str) (res/Result str str)))
+                                (ents (list SyncExportEntry)) (obcids (map i64 (map str bool)))
+                                (cur-dom acc/DomainState) (oenvs (map i64 (vec any))))
+      -> (res/Result (vec any) str)
+    (if (null ids)
+      (res/Ok (vec (reverse ents) obcids cur-dom oenvs))
+      (let* ((oid (car ids))
+             (om (os-fs-overlay-read-meta (get (spacestate-entries sp) oid) sp))
+             (ao (os-fs-meta-to-acc-obj (spacestate-space-id sp) om (os-fs-obj-erased-bit sp oid)))
+             (eff-cls (if (fx> (objectmeta-conf-cls om) (acc/domainstate-hwm-cls cur-dom))
+                        (objectmeta-conf-cls om) (acc/domainstate-hwm-cls cur-dom)))
+             (eff-sinks (fxand (objectmeta-allowed-sinks om)
+                               (fxand (acc/caprecord-sink-mask cap) (acc/domainstate-sinks-ceil cur-dom))))
+             (ok (and (fx<= (objectmeta-conf-cls om) 1) (fx<= eff-cls 1)
+                      (fx<= eff-cls (acc/caprecord-max-cls cap))
+                      (not (fx= (fxand eff-sinks tsink) 0))
+                      (not (os-fs-is-log-attrs-p (objectmeta-attrs om)))
+                      (export-obj-flow-ok-p cap cur-dom ctx ao tsink))))
+        (if (not ok)
+          (collect-export-entries (cdr ids) sp cap ctx tsink get-node ents obcids cur-dom oenvs)
+          (let ((rc (collect-cid-tree (objectmeta-cid om) get-node (map))))
+            (if (res/err-p rc) (res/Err (res/err-err rc))
+              (let* ((obj-set (res/ok-val rc))
+                     (d1 (acc/os-acc-dom-after-read cur-dom ao (acc/caprecord-sink-mask cap)))
+                     (env (vec (objectmeta-cid om) (objectmeta-rev om) (objectmeta-conf-cls om)
+                               (objectmeta-allowed-sinks om) (objectmeta-origin-foreign om)
+                               eff-cls eff-sinks)))
+                (if (null d1) (res/Err "ERR_STATE: provenance overflow")
+                  (collect-export-entries (cdr ids) sp cap ctx tsink get-node
+                    (cons (make-syncexportentry oid (objectmeta-cid om) (objectmeta-type-bit om)
+                                                eff-cls eff-sinks (objectmeta-size om) (objectmeta-rev om)
+                                                (objectmeta-label om) (objectmeta-tags om) (objectmeta-attrs om))
+                          ents)
+                    (put obcids oid obj-set) d1 (put oenvs oid env))))))))))
+
+  ;; Clamp collected export entries, CIDs, proposals, and obj-envs against final-dom; drop entries failing flow.
+  (def- finalize-export-entries ((es (list SyncExportEntry)) (sp SpaceState) (cap acc/CapRecord)
+                                 (ctx acc/AccCtx) (tsink i64) (final-dom acc/DomainState)
+                                 (obcids-in (map i64 (map str bool))) (oenvs-in (map i64 (vec any)))
+                                 (ents (list SyncExportEntry)) (rcids (map str bool))
+                                 (ocids (map i64 str)) (obcids (map i64 (map str bool)))
+                                 (pobjs (map i64 (pair i64 i64))) (oenvs (map i64 (vec any)))) -> (vec any)
+    (if (null es)
+      (vec (reverse ents) rcids ocids obcids pobjs oenvs)
+      (let* ((e (car es)) (oid (syncexportentry-remote-obj-id e))
+             (om (os-fs-overlay-read-meta (get (spacestate-entries sp) oid) sp))
+             (ao (os-fs-meta-to-acc-obj (spacestate-space-id sp) om (os-fs-obj-erased-bit sp oid)))
+             (f-cls (if (fx> (syncexportentry-conf-cls e) (acc/domainstate-hwm-cls final-dom))
+                      (syncexportentry-conf-cls e) (acc/domainstate-hwm-cls final-dom)))
+             (f-sinks (fxand (syncexportentry-allowed-sinks e) (acc/domainstate-sinks-ceil final-dom)))
+             (ok (and (fx<= f-cls 1) (fx<= f-cls (acc/caprecord-max-cls cap))
+                      (not (fx= (fxand f-sinks tsink) 0))
+                      (export-obj-flow-ok-p cap final-dom ctx ao tsink))))
+        (if (not ok)
+          (finalize-export-entries (cdr es) sp cap ctx tsink final-dom obcids-in oenvs-in
+            ents rcids ocids obcids pobjs oenvs)
+          (let* ((e1 (make-syncexportentry oid (syncexportentry-cid e) (syncexportentry-type-bit e)
+                                           f-cls f-sinks (syncexportentry-size e) (syncexportentry-rev e)
+                                           (syncexportentry-label e) (syncexportentry-tags e)
+                                           (syncexportentry-attrs e)))
+                 (oset (get obcids-in oid)) (env (get oenvs-in oid))
+                 (env1 (vec (at env 0) (at env 1) (at env 2) (at env 3) (at env 4) f-cls f-sinks)))
+            (finalize-export-entries (cdr es) sp cap ctx tsink final-dom obcids-in oenvs-in
+              (cons e1 ents) (merge-cid-set (map-keys oset) rcids) (put ocids oid (syncexportentry-cid e))
+              (put obcids oid oset) (put pobjs oid (cons (syncexportentry-type-bit e) f-cls))
+              (put oenvs oid env1)))))))
+
+  ;; Build synthetic AccObject from a retained PolicyFloor for tombstone flow and provenance checks.
+  (def- tombstone-floor-ao ((sp SpaceState) (pf PolicyFloor) (tid i64) (entry-type i64)) -> acc/AccObject
+    (acc/make-accobject (spacestate-space-id sp) tid (policyfloor-min-conf-cls pf)
+                        (policyfloor-ever-sealed pf) (spacestate-owner-dom sp) entry-type
+                        (policyfloor-max-allowed-sinks pf) (policyfloor-origin-foreign pf)
+                        (policyfloor-max-policy-epoch pf) 0 "" nil))
+
+  ;; Policy-tightening-safe tombstone check; enforces effective class <= 1 and retained PolicyFloor flow.
+  (def- tombstone-authorized-p ((sp SpaceState) (tsink i64) (cap acc/CapRecord)
+                                (cur-dom acc/DomainState) (ctx acc/AccCtx)
+                                (eobjs (map i64 (pair i64 i64))) (tid i64)) -> bool
+    (let ((scoped (not (fx= (fxand (acc/caprecord-flags cap) (acc/CAP-FLAG-SCOPED-OBJ)) 0))))
+      (cond
+        ((or (not (has eobjs tid)) (not (has (spacestate-policy-floors sp) tid))) nil)
+        ((and scoped (not (fx= (acc/caprecord-obj-id cap) tid))) nil)
+        ((or (not (equal (acc/caprecord-req-tag cap) "")) (not (equal (acc/caprecord-pinned-cid cap) ""))) nil)
+        ((not (valid-sync-sink-p tsink)) nil)
+        (t
+         (let* ((entry (get eobjs tid)) (entry-type (car entry)) (entry-cls (cdr entry))
+                (pf (get (spacestate-policy-floors sp) tid))
+                (eff-tomb-cls (if (fx> (policyfloor-min-conf-cls pf) (acc/domainstate-hwm-cls cur-dom))
+                                (policyfloor-min-conf-cls pf) (acc/domainstate-hwm-cls cur-dom)))
+                (ao (tombstone-floor-ao sp pf tid entry-type)))
+           (and (acc/os-acc-single-type-p entry-type)
+                (not (fx= (fxand (acc/caprecord-type-mask cap) entry-type) 0))
+                (fx>= entry-cls 0) (fx<= entry-cls 1) (fx<= entry-cls (acc/caprecord-max-cls cap))
+                (fx<= eff-tomb-cls 1) (fx<= eff-tomb-cls (acc/caprecord-max-cls cap))
+                (export-obj-flow-ok-p cap cur-dom ctx ao tsink)))))))
+
+  ;; Filter collected erase tombstones against final-dom so tombstones and st-f are mutually consistent.
+  (def- finalize-export-tombstones ((tbs (list SyncDeleteTombstone)) (sp SpaceState) (tsink i64)
+                                    (cap acc/CapRecord) (final-dom acc/DomainState) (ctx acc/AccCtx)
+                                    (eobjs (map i64 (pair i64 i64))) (acc (list SyncDeleteTombstone)))
+      -> (list SyncDeleteTombstone)
+    (if (null tbs) (reverse acc)
+      (let ((tb (car tbs)))
+        (finalize-export-tombstones (cdr tbs) sp tsink cap final-dom ctx eobjs
+          (if (tombstone-authorized-p sp tsink cap final-dom ctx eobjs (syncdeletetombstone-remote-obj-id tb))
+            (cons tb acc) acc)))))
+
+  ;; Collect authorized ERASE_OBJ tombstones with retained PolicyFloor and merge provenance into cur-dom.
+  (def- collect-erase-tombstones ((fks (list str)) (sp SpaceState) (tsink i64) (cap acc/CapRecord)
+                                  (ctx acc/AccCtx) (eobjs (map i64 (pair i64 i64)))
+                                  (cur-dom acc/DomainState) (acc (list SyncDeleteTombstone)))
+      -> (res/Result (pair (list SyncDeleteTombstone) acc/DomainState) str)
+    (if (null fks) (res/Ok (cons (reverse acc) cur-dom))
+      (let* ((fe (get (spacestate-fences sp) (car fks))) (tid (fenceentry-target-id fe)))
+        (if (and (fx= (fenceentry-fence-kind fe) 1)
+                 (tombstone-authorized-p sp tsink cap cur-dom ctx eobjs tid))
+          (let* ((acc1 (cons (make-syncdeletetombstone tid (spacestate-space-gen sp)) acc))
+                 (et (car (get eobjs tid)))
+                 (ao (tombstone-floor-ao sp (get (spacestate-policy-floors sp) tid) tid et))
+                 (d1 (acc/os-acc-dom-after-read cur-dom ao (acc/caprecord-sink-mask cap))))
+            (if (null d1) (res/Err "ERR_STATE: provenance overflow")
+              (collect-erase-tombstones (cdr fks) sp tsink cap ctx eobjs d1 acc1)))
+          (collect-erase-tombstones (cdr fks) sp tsink cap ctx eobjs cur-dom acc)))))
+
+  ;; Merge proposed exported objects into an acknowledged outbound ledger map.
+  (def- merge-exported-objs ((ks (list i64)) (src (map i64 (pair i64 i64)))
+                             (dst (map i64 (pair i64 i64)))) -> (map i64 (pair i64 i64))
+    (if (null ks) dst
+      (let ((k (car ks)))
+        (merge-exported-objs (cdr ks) src (put dst k (get src k))))))
+
+  ;; Advance an opaque SyncOutboundLedger only after a proposal-bound SyncAckProof matches the session.
+  (def os-fs-sync-ack-export ((st FsStore) (ack SyncAckProof) (ledger SyncOutboundLedger)
+                              (sess SyncExportSession) (live-channel-id i64))
+      -> (res/Result SyncOutboundLedger str)
+    (let* ((scap (syncexportsession-cap sess)) (mf (syncexportsession-manifest sess))
+           (bid (fsstore-boot-id st)) (sid (synccap-space-id scap)) (pid (synccap-peer-id scap))
+           (adig (syncackproof-manifest-digest ack)) (sdig (syncexportsession-manifest-digest sess)))
+      (cond
+        ((os-fs-store-quarantined-p st) (res/Err "ERR_STATE: store quarantined"))
+        ((or (fx<= live-channel-id 0) (not (fx= live-channel-id (syncackproof-channel-id ack)))
+             (not (fx= live-channel-id (syncexportsession-channel-id sess))))
+         (res/Err "ERR_RIGHTS: transport channel mismatch"))
+        ((or (not (fx= (syncackproof-boot-id ack) bid)) (not (fx= (syncoutboundledger-boot-id ledger) bid))
+             (not (fx= (synccap-boot-id scap) bid)) (not (fx= (syncackproof-space-id ack) sid))
+             (not (fx= (syncoutboundledger-space-id ledger) sid)) (not (fx= (syncmanifest-source-space-id mf) sid))
+             (not (fx= (syncackproof-peer-id ack) pid)) (not (fx= (syncoutboundledger-peer-id ledger) pid))
+             (not (fx= (syncmanifest-peer-id mf) pid)) (not (valid-sync-sink-p (syncackproof-sink-bit ack)))
+             (not (fx= (syncackproof-sink-bit ack) (synccap-sink-bit scap))))
+         (res/Err "ERR_RIGHTS: outbound ledger or ACK scope mismatch"))
+        ((or (not (fx= (len adig) 32)) (not (fx= (len sdig) 32)) (not (ct/ct-eq adig sdig)))
+         (res/Err "ERR_RIGHTS: ACK manifest_digest mismatch"))
+        ((not (acc/os-acc-valid-id-p (syncackproof-ack-remote-seq ack)))
+         (res/Err "ERR_ARG: invalid ack_remote_seq"))
+        (t
+         (let* ((pobjs (syncexportsession-proposed-objs sess))
+                (merged (merge-exported-objs (map-keys pobjs) pobjs (syncoutboundledger-exported-objs ledger))))
+           (res/Ok (make-syncoutboundledger bid sid pid merged)))))))
+
+  ;; Export an authorized filtered Merkle manifest without advancing ledger (caller must ACK via ack-export).
+  (def os-fs-sync-export-manifest ((st FsStore) (tauth SyncTransportAuth) (scap SyncCap)
+                                   (caller-dom i64) (now-ms i64) (ledger SyncOutboundLedger))
+      -> (res/Result (pair FsStore SyncExportSession) str)
+    (let ((rp (check-sync-cap-live st tauth scap caller-dom now-ms t)))
+      (cond
+        ((res/err-p rp) (res/Err (res/err-err rp)))
+        ((or (not (fx= (syncoutboundledger-boot-id ledger) (fsstore-boot-id st)))
+             (not (fx= (syncoutboundledger-space-id ledger) (synccap-space-id scap)))
+             (not (fx= (syncoutboundledger-peer-id ledger) (synccap-peer-id scap))))
+         (res/Err "ERR_RIGHTS: outbound ledger scope mismatch"))
+        (t
+         (let ((rvp (os-fs-sync-verify-store-peers st (synccap-space-id scap) (synccap-peer-id scap))))
+           (if (res/err-p rvp) (res/Err (res/err-err rvp))
+             (let* ((sid (synccap-space-id scap))
+                    (rg (acquire-sync-guards st sid caller-dom)))
+               (if (res/err-p rg) (res/Err (res/err-err rg))
+                 (let* ((st1 (res/ok-val rg))
+                        (rp2 (check-sync-cap-live st1 tauth scap caller-dom now-ms t)))
+                   (if (res/err-p rp2) (res/Err (res/err-err rp2))
+                     (let* ((sp (res/ok-val rp2)) (cap (get (fsstore-cap-table st1) (synccap-cap-slot-id scap)))
+                            (dom (get (fsstore-domains st1) caller-dom))
+                            (ctx (os-fs-make-ctx-for st1 cap now-ms (spacestate-obj-epoch sp)))
+                            (tsink (synctransportauth-sink-bit tauth))
+                            (sids (os-fs-sort-i64 (map-keys (spacestate-entries sp))))
+                            (prior-objs (syncoutboundledger-exported-objs ledger))
+                            (rc (collect-export-entries sids sp cap ctx tsink
+                                  (os-fs-store-node-getter st1) nil (map) dom (map))))
+                       (if (res/err-p rc) (res/Err (res/err-err rc))
+                         (let* ((v (res/ok-val rc))
+                                (rdel (collect-erase-tombstones (os-fs-sort-str (map-keys (spacestate-fences sp)))
+                                        sp tsink cap ctx prior-objs (at v 2) nil)))
+                           (if (res/err-p rdel) (res/Err (res/err-err rdel))
+                             (let* ((td (res/ok-val rdel)) (fdom (cdr td))
+                                    (fv (finalize-export-entries (at v 0) sp cap ctx tsink fdom
+                                          (at v 1) (at v 3) nil (map) (map) (map) (map) (map)))
+                                    (ftbs (finalize-export-tombstones (car td) sp tsink cap fdom ctx prior-objs nil))
+                                    (mf (make-syncmanifest (synccap-peer-id scap) sid (spacestate-space-gen sp)
+                                                           (spacestate-chunk-size sp) (at fv 0) ftbs (at fv 1)))
+                                    (sess (make-syncexportsession scap caller-dom (synctransportauth-channel-id tauth)
+                                                                  mf (os-fs-sync-manifest-digest mf)
+                                                                  (at fv 2) (at fv 3) (at fv 4) (at fv 5)))
+                                    (st-f (release-sync-guards (os-fs-set-domain (burn-sync-oneshot st1 cap) fdom)
+                                                               sid caller-dom)))
+                               (res/Ok (cons st-f sess)))))))))))))))))
+
+  ;; Map non-state/non-kind/non-oneshot errors to uniform ERR_RIGHTS to prevent object-existence oracles.
+  (def- uniform-fetch-err ((err str)) -> (res/Result SpaceState str)
+    (cond
+      ((and (fx>= (len err) 9) (string-eq-at err 0 "ERR_STATE")) (res/Err err))
+      ((and (fx>= (len err) 8) (string-eq-at err 0 "ERR_KIND")) (res/Err err))
+      ((and (fx>= (len err) 11) (string-eq-at err 0 "ERR_ONESHOT")) (res/Err err))
+      (t (res/Err "ERR_RIGHTS: access denied"))))
+
+  ;; Session-bound, live-channel-verified, zero-oracle precheck for fetching a blob bound to obj-id.
+  (def- fetch-blob-precheck ((st FsStore) (tauth SyncTransportAuth) (sess SyncExportSession)
+                             (caller-dom i64) (now-ms i64) (live-channel-id i64) (obj-id i64) (cid str))
+      -> (res/Result SpaceState str)
+    (let* ((scap (syncexportsession-cap sess)) (mf (syncexportsession-manifest sess))
+           (ocids (syncexportsession-obj-cids sess)) (obcids (syncexportsession-obj-blob-cids sess))
+           (oenvs (syncexportsession-obj-envs sess)) (cslot (synccap-cap-slot-id scap))
+           (tsink (synctransportauth-sink-bit tauth)))
+      (cond
+        ((os-fs-store-quarantined-p st) (res/Err "ERR_STATE: store quarantined"))
+        ((or (fx<= live-channel-id 0) (not (fx= live-channel-id (synctransportauth-channel-id tauth)))
+             (not (fx= live-channel-id (syncexportsession-channel-id sess)))
+             (not (fx= caller-dom (syncexportsession-caller-dom sess)))
+             (not (has (fsstore-cap-table st) cslot))
+             (not (fx= (acc/caprecord-owner-dom (get (fsstore-cap-table st) cslot)) caller-dom)))
+         (res/Err "ERR_RIGHTS: access denied"))
+        ((not (fx= (fxand (acc/caprecord-flags (get (fsstore-cap-table st) cslot)) (acc/CAP-FLAG-ONESHOT)) 0))
+         (res/Err "ERR_ONESHOT: multi-call sync blob fetch rejects CAP-FLAG-ONESHOT"))
+        ((or (not (has ocids obj-id)) (not (has oenvs obj-id)) (not (has obcids obj-id))
+             (not (has (get obcids obj-id) cid)) (not (has (syncmanifest-reachable-cids mf) cid)))
+         (res/Err "ERR_RIGHTS: access denied"))
+        (t
+         (let ((rp (check-sync-cap-live st tauth scap caller-dom now-ms t)))
+           (if (res/err-p rp) (uniform-fetch-err (res/err-err rp))
+             (let* ((sp (res/ok-val rp)) (cap (get (fsstore-cap-table st) cslot))
+                    (dom (get (fsstore-domains st) caller-dom))
+                    (ctx (os-fs-make-ctx-for st cap now-ms (spacestate-obj-epoch sp))))
+               (if (not (has (spacestate-entries sp) obj-id))
+                 (res/Err "ERR_RIGHTS: access denied")
+                 (let* ((om (os-fs-overlay-read-meta (get (spacestate-entries sp) obj-id) sp))
+                        (ao (os-fs-meta-to-acc-obj (spacestate-space-id sp) om (os-fs-obj-erased-bit sp obj-id)))
+                        (env (get oenvs obj-id))
+                        (cur-eff-cls (if (fx> (objectmeta-conf-cls om) (acc/domainstate-hwm-cls dom))
+                                       (objectmeta-conf-cls om) (acc/domainstate-hwm-cls dom)))
+                        (cur-eff-sinks (fxand (objectmeta-allowed-sinks om)
+                                              (fxand (acc/caprecord-sink-mask cap) (acc/domainstate-sinks-ceil dom))))
+                        (adv-eff-cls (at env 5)) (adv-eff-sinks (at env 6))
+                        (stale (or (not (equal (objectmeta-cid om) (at env 0))) (not (fx= (objectmeta-rev om) (at env 1)))
+                                   (not (fx= (objectmeta-conf-cls om) (at env 2))) (not (fx= (objectmeta-allowed-sinks om) (at env 3)))
+                                   (not (fx= (objectmeta-origin-foreign om) (at env 4))) (not (fx<= cur-eff-cls adv-eff-cls))
+                                   (not (fx= (fxand adv-eff-sinks cur-eff-sinks) adv-eff-sinks)))))
+                   (cond
+                     (stale (res/Err "ERR_STALE: exported object security metadata changed since manifest"))
+                     ((and (fx<= (objectmeta-conf-cls om) 1) (not (os-fs-is-log-attrs-p (objectmeta-attrs om)))
+                           (export-obj-flow-ok-p cap dom ctx ao tsink)) (res/Ok sp))
+                     (t (res/Err "ERR_RIGHTS: access denied"))))))))))))
+
+  ;; Fetch a single Merkle node or leaf blob bound to obj-id and live-channel-id in O(1) with provenance merge.
+  (def os-fs-sync-fetch-blob ((st FsStore) (tauth SyncTransportAuth) (sess SyncExportSession)
+                              (caller-dom i64) (now-ms i64) (live-channel-id i64) (obj-id i64) (cid str))
+      -> (res/Result (pair FsStore str) str)
+    (let ((rp (fetch-blob-precheck st tauth sess caller-dom now-ms live-channel-id obj-id cid)))
+      (if (res/err-p rp) (res/Err (res/err-err rp))
+        (let* ((scap (syncexportsession-cap sess)) (sid (synccap-space-id scap))
+               (rg (acquire-sync-guards st sid caller-dom)))
+          (if (res/err-p rg) (res/Err (res/err-err rg))
+            (let* ((st1 (res/ok-val rg))
+                   (rp2 (fetch-blob-precheck st1 tauth sess caller-dom now-ms live-channel-id obj-id cid)))
+              (if (res/err-p rp2) (res/Err (res/err-err rp2))
+                (let* ((sp (res/ok-val rp2)) (cap (get (fsstore-cap-table st1) (synccap-cap-slot-id scap)))
+                       (dom (get (fsstore-domains st1) caller-dom))
+                       (om (os-fs-overlay-read-meta (get (spacestate-entries sp) obj-id) sp))
+                       (ao (os-fs-meta-to-acc-obj sid om (os-fs-obj-erased-bit sp obj-id)))
+                       (rn (os-fs-resolve-blob (fsstore-backend st1) (fsstore-media st1)
+                                               (fsstore-blobs st1) (fsstore-blob-locs st1) cid)))
+                  (if (res/err-p rn) (res/Err (res/err-err rn))
+                    (let ((raw (res/ok-val rn)))
+                      (if (and (not (equal (os-fs-leaf-cid raw) cid)) (not (equal (os-fs-merkle-node-cid raw) cid)))
+                        (res/Err "ERR_CORRUPT: blob digest mismatch")
+                        (let ((d1 (acc/os-acc-dom-after-read dom ao (acc/caprecord-sink-mask cap))))
+                          (if (null d1) (res/Err "ERR_STATE: provenance overflow")
+                            (res/Ok (cons (release-sync-guards (os-fs-set-domain st1 d1) sid caller-dom) raw)))))))))))))))
+
+  ;; Alias for os-fs-sync-fetch-blob preserving the session- and live-channel-bound fetch contract.
+  (def os-fs-sync-fetch-node ((st FsStore) (tauth SyncTransportAuth) (sess SyncExportSession)
+                              (caller-dom i64) (now-ms i64) (live-channel-id i64) (obj-id i64) (cid str))
+      -> (res/Result (pair FsStore str) str)
+    (os-fs-sync-fetch-blob st tauth sess caller-dom now-ms live-channel-id obj-id cid))
+
+  ;; Collect Merkle CIDs from live non-fenced Space entries passing visibility, zero-taint & destination policy checks.
+  (def- collect-space-auth-loop ((ids (list i64)) (sp SpaceState) (fks (list str))
+                                 (safe-get (fn (str) (res/Result str str))) (dst-cls i64)
+                                 (dst-sinks i64) (dst-fgn i64) (cap acc/CapRecord)
+                                 (dom acc/DomainState) (ctx acc/AccCtx) (acc (map str bool))) -> (map str bool)
+    (if (null ids) acc
+      (let* ((oid (car ids)) (om (os-fs-overlay-read-meta (get (spacestate-entries sp) oid) sp)) (cid (objectmeta-cid om))
+             (ao (os-fs-meta-to-acc-obj (spacestate-space-id sp) om 0))
+             (eff-sinks (fxand (objectmeta-allowed-sinks om) (acc/caprecord-sink-mask cap)))
+             (ok (and (acc/os-acc-check-visible cap (acc/caprecord-slot-epoch cap) dom ctx ao 1)
+                      (fx<= (objectmeta-conf-cls om) (acc/domainstate-hwm-cls dom))
+                      (fx<= (objectmeta-origin-foreign om) (if (fx>= (acc/domainstate-foreign-hwm dom) 2) 1 0))
+                      (fx= (fxand (acc/domainstate-sinks-ceil dom) eff-sinks) (acc/domainstate-sinks-ceil dom))
+                      (fx= (os-fs-obj-erased-bit sp oid) 0) (not (cid-erased-in-fences-p fks (spacestate-fences sp) cid))
+                      (fx<= (objectmeta-conf-cls om) dst-cls) (fx<= (objectmeta-origin-foreign om) dst-fgn)
+                      (fx= (fxand dst-sinks (objectmeta-allowed-sinks om)) dst-sinks)))
+             (acc1 (if (not ok) acc (let ((rc (collect-cid-tree cid safe-get acc))) (if (res/ok-p rc) (res/ok-val rc) acc)))))
+        (collect-space-auth-loop (cdr ids) sp fks safe-get dst-cls dst-sinks dst-fgn cap dom ctx acc1))))
+
+  ;; Collect Merkle CIDs authorized for zero-taint local reuse under live scap+cap+dom (empty on non-READ or ONESHOT).
+  (def- collect-space-auth-cids ((st FsStore) (sp SpaceState) (dst-cls i64) (dst-sinks i64) (dst-fgn i64)
+                                 (scap SyncCap) (cap acc/CapRecord) (dom acc/DomainState) (ctx acc/AccCtx)) -> (map str bool)
+    (if (or (spacestate-encrypted sp) (spacestate-op-revoked sp)
+            (not (fx= (fxand (synccap-op-mask scap) (acc/OP-READ)) (acc/OP-READ)))
+            (not (fx= (fxand (acc/caprecord-flags cap) (acc/CAP-FLAG-ONESHOT)) 0))) (map)
+      (let* ((st-get (os-fs-store-node-getter st)) (locked (fsstore-locked-blob-cids st))
+             (safe-get (lambda ((c str)) -> (res/Result str str) (if (has locked c) (res/Err "locked") (funcall st-get c)))))
+        (collect-space-auth-loop (map-keys (spacestate-entries sp)) sp (map-keys (spacestate-fences sp)) safe-get dst-cls dst-sinks dst-fgn cap dom ctx (map)))))
+
+  ;; Compute the sorted list of manifest CIDs missing from live authority-scoped zero-taint reuse in scap's Space.
+  (def os-fs-sync-diff-cids ((local-st FsStore) (tauth SyncTransportAuth) (scap SyncCap)
+                             (caller-dom i64) (now-ms i64) (mf SyncManifest)) -> (list str)
+    (let* ((all (os-fs-sort-str (map-keys (syncmanifest-reachable-cids mf))))
+           (rp (check-sync-cap-live local-st tauth scap caller-dom now-ms nil))
+           (auth (if (res/err-p rp) (map)
+                   (let* ((sp (res/ok-val rp))
+                          (cap (get (fsstore-cap-table local-st) (synccap-cap-slot-id scap)))
+                          (dom (get (fsstore-domains local-st) caller-dom))
+                          (ctx (os-fs-make-ctx-for local-st cap now-ms (spacestate-obj-epoch sp))))
+                     (collect-space-auth-cids local-st sp 0 63 0 scap cap dom ctx)))))
+      (filter-missing-cids all auth nil)))
+
+  ;; True if any CID in cids is absent from blobs-in (enabling O(0) Space scan when all blobs are provided).
+  (def- any-cid-missing-p ((cids (list str)) (blobs-in (map str str))) -> bool
+    (cond ((null cids) nil) ((not (has blobs-in (car cids))) t) (t (any-cid-missing-p (cdr cids) blobs-in))))
+
+  ;; Filter CID list to those absent from the authorized same-Space CID set.
+  (def- filter-missing-cids ((cids (list str)) (auth (map str bool)) (acc (list str))) -> (list str)
+    (if (null cids) (reverse acc)
+      (filter-missing-cids (cdr cids) auth (if (has auth (car cids)) acc (cons (car cids) acc)))))
+
+  ;; 5. Inbound Authenticated Sync Import: Auth-Before-DAG & Canonical Merkle
+
+  ;; True if cid matches any ERASE_OBJ fence's erased-cid in SpaceState.fences.
+  (def- cid-erased-in-fences-p ((fks (list str)) (fcs (map str FenceEntry)) (cid str)) -> bool
+    (if (null fks) nil
+      (let ((fe (get fcs (car fks))))
+        (if (and (fx= (fenceentry-fence-kind fe) 1) (equal (fenceentry-erased-cid fe) cid)) t
+          (cid-erased-in-fences-p (cdr fks) fcs cid)))))
+
+  ;; True if any incoming SyncExportEntry declares alienfs.kind == "log".
+  (def- any-entry-is-log-p ((es (list SyncExportEntry))) -> bool
+    (cond
+      ((null es) nil)
+      ((os-fs-is-log-attrs-p (syncexportentry-attrs (car es))) t)
+      (t (any-entry-is-log-p (cdr es)))))
+
+  ;; Validate manifest delete tombstones for 52-bit IDs, 1 <= tomb_seq <= remote_seq, and uniqueness.
+  (def- validate-manifest-deletes ((dels (list SyncDeleteTombstone)) (remote-seq i64)
+                                   (seen (map i64 bool))) -> (res/Result bool str)
+    (if (null dels) (res/Ok t)
+      (let* ((d (car dels)) (rid (syncdeletetombstone-remote-obj-id d))
+             (dseq (syncdeletetombstone-deleted-at-seq d)))
+        (cond
+          ((not (acc/os-acc-valid-id-p rid)) (res/Err "ERR_ARG: tombstone remote_obj_id out of 52-bit range"))
+          ((or (fx< dseq 1) (fx> dseq remote-seq)) (res/Err "ERR_CORRUPT: tombstone deleted_at_seq out of [1..remote_seq] range"))
+          ((has seen rid) (res/Err "ERR_ARG: duplicate remote_obj_id in sync manifest deletes"))
+          (t (validate-manifest-deletes (cdr dels) remote-seq (put seen rid t)))))))
+
+  ;; Validate manifest export entries for 52-bit IDs, 16 MiB size cap, cls<=1, sinks, single type_bit, uniqueness.
+  (def- validate-manifest-entries ((es (list SyncExportEntry)) (seen (map i64 bool))) -> (res/Result bool str)
+    (if (null es) (res/Ok t)
+      (let* ((e (car es)) (rid (syncexportentry-remote-obj-id e)) (sz (syncexportentry-size e))
+             (cls (syncexportentry-conf-cls e)) (ty (syncexportentry-type-bit e))
+             (sk (syncexportentry-allowed-sinks e)))
+        (cond
+          ((not (acc/os-acc-valid-id-p rid)) (res/Err "ERR_ARG: entry remote_obj_id out of 52-bit range"))
+          ((or (fx< sz 0) (fx> sz (SYNC-MAX-OBJ-BYTES))) (res/Err "ERR_SIZE: entry size exceeds 16 MiB sync budget"))
+          ((and (not (fx= cls 0)) (not (fx= cls 1))) (res/Err "ERR_CORRUPT: entry conf_cls must be 0 or 1 for v1 sync"))
+          ((or (fx< sk 0) (fx> sk 63)) (res/Err "ERR_CORRUPT: entry allowed_sinks out of [0..63] range"))
+          ((not (acc/os-acc-single-type-p ty)) (res/Err "ERR_CORRUPT: entry type_bit must be a valid single object type bit"))
+          ((has seen rid) (res/Err "ERR_ARG: duplicate remote_obj_id in sync manifest entries"))
+          (t (validate-manifest-entries (cdr es) (put seen rid t)))))))
+
+  ;; Validate all SyncManifest header, chunk_size, delete tombstone, and entry invariants.
+  (def- validate-sync-manifest ((mf SyncManifest)) -> (res/Result bool str)
+    (let ((pid (syncmanifest-peer-id mf)) (ssid (syncmanifest-source-space-id mf))
+          (sgen (syncmanifest-source-space-gen mf)) (cs (syncmanifest-chunk-size mf)))
+      (cond
+        ((not (acc/os-acc-valid-id-p pid)) (res/Err "ERR_ARG: manifest peer_id out of 52-bit range"))
+        ((not (acc/os-acc-valid-id-p ssid)) (res/Err "ERR_ARG: manifest source_space_id out of 52-bit range"))
+        ((not (acc/os-acc-valid-id-p sgen)) (res/Err "ERR_ARG: manifest source_space_gen out of 52-bit range"))
+        ((or (fx< cs 64) (fx> cs 65536) (not (os-fs-pow2-p cs))) (res/Err "ERR_INVAL: invalid manifest chunk_size"))
+        (t
+         (let ((rd (validate-manifest-deletes (syncmanifest-deletes mf) sgen (map))))
+           (if (res/err-p rd) rd (validate-manifest-entries (syncmanifest-entries mf) (map))))))))
+
+  ;; Deduplicate a sorted ascending list of i64 IDs into strictly ascending order.
+  (def- dedup-sorted-i64 ((xs (list i64)) (prev i64) (has-prev bool) (acc (list i64))) -> (list i64)
+    (if (null xs) (reverse acc)
+      (let ((x (car xs)))
+        (if (and has-prev (fx= x prev))
+          (dedup-sorted-i64 (cdr xs) prev t acc)
+          (dedup-sorted-i64 (cdr xs) x t (cons x acc))))))
+
+  ;; Insert a (key . val) pair into a strictly ascending pair list, replacing equal keys.
+  (def- ins-pair-asc ((p (pair i64 i64)) (xs (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (cond
+      ((null xs) (list p))
+      ((fx< (car p) (car (car xs))) (cons p xs))
+      ((fx= (car p) (car (car xs))) (cons p (cdr xs)))
+      (t (cons (car xs) (ins-pair-asc p (cdr xs))))))
+
+  ;; Sort and deduplicate a list of (remote_obj_id . val) pairs in strictly ascending key order.
+  (def- sort-dedup-pairs ((xs (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null xs) nil (ins-pair-asc (car xs) (sort-dedup-pairs (cdr xs)))))
+
+  ;; Compute exact power 64^exp (exp <= 4).
+  (def- sync-pow64 ((e i64) (acc i64)) -> i64
+    (if (fx<= e 0) acc (sync-pow64 (fx- e 1) (fx* acc 64))))
+
+  ;; Canonical height h >= 0 of a left-packed 64-ary Merkle tree with n leaves.
+  (def- sync-merkle-height ((n-leaves i64) (h i64)) -> i64
+    (if (fx<= n-leaves 1) h (sync-merkle-height (fx/ (fx+ n-leaves 63) 64) (fx+ h 1))))
+
+  ;; Record one verified node; skip buffering authorized same-Space reused CIDs while capping novel CIDs.
+  (def- record-verified-node ((auth (map str bool)) (cid str) (kind i64) (raw str) (max-blobs i64)
+                              (acc (list (pair str (pair i64 str)))) (seen (map str i64)) (cur-u i64)) -> (res/Result (vec any) str)
+    (cond
+      ((has seen cid) (res/Ok (vec acc seen cur-u)))
+      ((has auth cid) (res/Ok (vec acc (put seen cid kind) cur-u)))
+      ((fx> (fx+ cur-u 1) max-blobs) (res/Err "ERR_QUOTA: profile blob limit exceeded"))
+      (t (res/Ok (vec (cons (cons cid (cons kind raw)) acc) (put seen cid -1) (fx+ cur-u 1))))))
+
+  ;; Append any verified previously-present nodes reclaimed during compaction (from blobs-in), or fail closed.
+  (def- collect-reclaimed-nodes ((ks (list str)) (seen (map str i64)) (st-cur FsStore)
+                                 (blobs-in (map str str)) (acc (list (pair str (pair i64 str))))) -> (res/Result (list (pair str (pair i64 str))) str)
+    (if (null ks) (res/Ok acc)
+      (let* ((cid (car ks)) (kind (get seen cid))
+             (still-ok (and (os-fs-store-has-blob-p st-cur cid) (not (has (fsstore-locked-blob-cids st-cur) cid)))))
+        (cond
+          ((or (fx< kind 0) still-ok) (collect-reclaimed-nodes (cdr ks) seen st-cur blobs-in acc))
+          ((has blobs-in cid) (collect-reclaimed-nodes (cdr ks) seen st-cur blobs-in (cons (cons cid (cons kind (get blobs-in cid))) acc)))
+          ((and (fx= kind 0) (equal cid (os-fs-leaf-cid ""))) (collect-reclaimed-nodes (cdr ks) seen st-cur blobs-in (cons (cons cid (cons 0 "")) acc)))
+          (t (res/Err "ERR_NOT_FOUND: uncompacted blob reclaimed during prerequisite compaction"))))))
+
+  ;; Prepend locally reused plaintext CIDs (seen[cid] >= 0) onto pending-cids before publish.
+  (def- collect-pinned-cids ((ks (list str)) (seen (map str i64)) (acc (list str))) -> (list str)
+    (if (null ks) acc
+      (collect-pinned-cids (cdr ks) seen (if (fx>= (get seen (car ks)) 0) (cons (car ks) acc) acc))))
+
+  ;; Verify children [idx..k-1] of a canonical Merkle internal node at sub-lvl with shared v-memo and blob budget.
+  (def- verify-merkle-children ((raw str) (idx i64) (k i64) (child-span i64) (rem-size i64)
+                                (cs i64) (sub-lvl i64) (auth (map str bool)) (max-blobs i64)
+                                (get-node (fn (str) (res/Result str str)))
+                                (acc (list (pair str (pair i64 str)))) (seen (map str i64))
+                                (v-memo (map str i64)) (cur-u i64)) -> (res/Result (vec any) str)
+    (if (fx>= idx k) (res/Ok (vec acc seen v-memo cur-u))
+      (let* ((off (fx+ 4 (fx* idx 32))) (ccid (sub raw off (fx+ off 32)))
+             (c-sz (if (fx= (fx+ idx 1) k) (fx- rem-size (fx* idx child-span)) child-span))
+             (r (verify-merkle-at-level ccid sub-lvl c-sz cs auth max-blobs get-node acc seen v-memo cur-u)))
+        (if (res/err-p r) r
+          (let ((v (res/ok-val r)))
+            (verify-merkle-children raw (fx+ idx 1) k child-span rem-size cs sub-lvl auth max-blobs get-node (at v 0) (at v 1) (at v 2) (at v 3)))))))
+
+  ;; Shared-memo, size-before-hash canonical 64-ary Merkle verifier capping novel CIDs at max-blobs.
+  (def- verify-merkle-at-level ((cid str) (level i64) (rem-size i64) (cs i64) (auth (map str bool)) (max-blobs i64)
+                                (get-node (fn (str) (res/Result str str)))
+                                (acc (list (pair str (pair i64 str)))) (seen (map str i64))
+                                (v-memo (map str i64)) (cur-u i64)) -> (res/Result (vec any) str)
+    (cond
+      ((has v-memo cid)
+       (if (fx= (get v-memo cid) rem-size) (res/Ok (vec acc seen v-memo cur-u))
+         (res/Err (if (fx<= rem-size cs) "ERR_SIZE: sync blob leaf length violates canonical size"
+                    "ERR_CORRUPT: sync blob is not canonical Merkle tree for Space chunk_size"))))
+      ((fx= level 0)
+       (let ((rn (funcall get-node cid)))
+         (if (res/err-p rn) (res/Err (res/err-err rn))
+           (let ((raw (res/ok-val rn)))
+             (cond
+               ((not (fx= (len raw) rem-size)) (res/Err "ERR_SIZE: sync blob leaf length violates canonical size"))
+               ((not (equal (os-fs-leaf-cid raw) cid)) (res/Err "ERR_CORRUPT: sync blob leaf sha256 mismatch"))
+               (t
+                (let ((pr (record-verified-node auth cid 0 raw max-blobs acc seen cur-u)))
+                  (if (res/err-p pr) pr
+                    (let ((pv (res/ok-val pr))) (res/Ok (vec (at pv 0) (at pv 1) (put v-memo cid rem-size) (at pv 2))))))))))))
+      (t
+       (let* ((child-span (fx* (sync-pow64 (fx- level 1) 1) cs))
+              (exp-k (fx/ (fx+ rem-size (fx- child-span 1)) child-span)))
+         (if (fx= exp-k 1)
+           (verify-merkle-at-level cid (fx- level 1) rem-size cs auth max-blobs get-node acc seen v-memo cur-u)
+           (let ((rn (funcall get-node cid)))
+             (if (res/err-p rn) (res/Err (res/err-err rn))
+               (let* ((raw (res/ok-val rn)) (rlen (len raw)))
+                 (if (or (fx< rlen 68) (fx> rlen 2052))
+                   (res/Err "ERR_CORRUPT: sync blob internal node size out of bounds")
+                   (let ((k (rd-u32 raw 0)))
+                     (cond
+                       ((or (not (fx= k exp-k)) (fx< k 2) (fx> k 64) (not (fx= rlen (fx+ 4 (fx* k 32)))))
+                        (res/Err "ERR_CORRUPT: sync blob is not canonical Merkle tree for Space chunk_size"))
+                       ((not (equal (os-fs-merkle-node-cid raw) cid)) (res/Err "ERR_CORRUPT: sync blob internal node sha256 mismatch"))
+                       (t
+                        (let ((pr (record-verified-node auth cid 1 raw max-blobs acc seen cur-u)))
+                          (if (res/err-p pr) pr
+                            (let* ((pv (res/ok-val pr))
+                                   (rc (verify-merkle-children raw 0 k child-span rem-size cs (fx- level 1)
+                                         auth max-blobs get-node (at pv 0) (at pv 1) v-memo (at pv 2))))
+                              (if (res/err-p rc) rc
+                                (let ((v (res/ok-val rc))) (res/Ok (vec (at v 0) (at v 1) (put (at v 2) cid rem-size) (at v 3))))))))))))))))))))
+
+  ;; Shared-memo, 16 MiB- and max-blobs-bounded canonical Merkle validator collecting novel verified nodes.
+  (def- sync-verify-and-materialize-tree ((cid str) (declared-size i64) (cs i64) (auth (map str bool))
+                                          (get-node (fn (str) (res/Result str str))) (max-blobs i64)
+                                          (acc (list (pair str (pair i64 str)))) (seen (map str i64))
+                                          (v-memo (map str i64)) (cur-u i64)) -> (res/Result (vec any) str)
+    (cond
+      ((or (fx< declared-size 0) (fx> declared-size (SYNC-MAX-OBJ-BYTES))) (res/Err "ERR_SIZE: sync blob exceeds 16 MiB byte budget"))
+      ((or (fx< cs 64) (fx> cs 65536) (not (os-fs-pow2-p cs))) (res/Err "ERR_INVAL: invalid chunk_size"))
+      ((fx= declared-size 0)
+       (if (has v-memo cid)
+         (if (fx= (get v-memo cid) 0) (res/Ok (vec acc seen v-memo cur-u)) (res/Err "ERR_CORRUPT: zero-length sync blob CID mismatch"))
+         (let ((rn (funcall get-node cid)))
+           (cond
+             ((res/err-p rn) (res/Err (res/err-err rn)))
+             ((not (fx= (len (res/ok-val rn)) 0)) (res/Err "ERR_SIZE: zero-length sync blob must be empty"))
+             ((not (equal cid (os-fs-leaf-cid ""))) (res/Err "ERR_CORRUPT: zero-length sync blob CID mismatch"))
+             (t
+              (let ((pr (record-verified-node auth cid 0 "" max-blobs acc seen cur-u)))
+                (if (res/err-p pr) pr
+                  (let ((pv (res/ok-val pr))) (res/Ok (vec (at pv 0) (at pv 1) (put v-memo cid 0) (at pv 2)))))))))))
+      (t
+       (verify-merkle-at-level cid (sync-merkle-height (fx/ (fx+ declared-size (fx- cs 1)) cs) 0)
+         declared-size cs auth max-blobs get-node acc seen v-memo cur-u))))
+
+  ;; Apply explicit inbound delete tombstones; already-erased IDs are idempotent no-ops, unmapped reject ERR_NOT_FOUND.
+  (def- apply-import-deletes ((dels (list SyncDeleteTombstone)) (scap SyncCap) (sp SpaceState)
+                              (cap acc/CapRecord) (dom acc/DomainState) (ctx acc/AccCtx)
+                              (idm (map i64 i64)) (erm (map i64 i64)) (ents (map i64 ObjectMeta))
+                              (ops (list CommitOp)) (mrems (list i64)) (eadds (list (pair i64 i64))))
+      -> (res/Result (vec any) str)
+    (cond
+      ((null dels) (res/Ok (vec idm erm ents ops mrems eadds)))
+      ((fx= (fxand (synccap-op-mask scap) (acc/OP-DELETE)) 0) (res/Err "ERR_RIGHTS: SyncCap lacks OP-DELETE"))
+      (t
+       (let* ((d (car dels)) (rid (syncdeletetombstone-remote-obj-id d))
+              (dseq (syncdeletetombstone-deleted-at-seq d)))
+         (cond
+           ((has erm rid) (apply-import-deletes (cdr dels) scap sp cap dom ctx idm erm ents ops mrems eadds))
+           ((not (has idm rid)) (res/Err "ERR_NOT_FOUND: tombstone remote_obj_id is not mapped for peer"))
+           (t
+            (let* ((lid (get idm rid)) (erm1 (put erm rid dseq)) (eadds1 (cons (cons rid dseq) eadds)))
+              (if (not (has ents lid))
+                (apply-import-deletes (cdr dels) scap sp cap dom ctx (del idm rid) erm1 ents ops (cons rid mrems) eadds1)
+                (let* ((om (os-fs-overlay-read-meta (get ents lid) sp))
+                       (ao (os-fs-meta-to-acc-obj (spacestate-space-id sp) om (os-fs-obj-erased-bit sp lid))))
+                  (cond
+                    ((os-fs-is-log-attrs-p (objectmeta-attrs om)) (res/Err "ERR_KIND: sync cannot delete alienfs.kind=log object"))
+                    ((not (fx= (objectmeta-sealed om) 0)) (res/Err "ERR_RO: sync cannot delete sealed object"))
+                    ((fx> (objectmeta-conf-cls om) 1) (res/Err "ERR_RIGHTS: sync cannot delete class>=2 object"))
+                    ((not (acc/os-acc-check-fs cap (acc/caprecord-slot-epoch cap) dom ctx ao
+                            (spacestate-min-cls sp) (objectmeta-conf-cls om) (objectmeta-sealed om)
+                            (objectmeta-allowed-sinks om) (objectmeta-origin-foreign om) (acc/OP-DELETE)))
+                     (res/Err "ERR_RIGHTS: sync delete denied by os_access"))
+                    (t
+                     (apply-import-deletes (cdr dels) scap sp cap dom ctx (del idm rid) erm1
+                       (del ents lid) (cons (make-commitop 2 nil 0 "" lid) ops) (cons rid mrems) eadds1))))))))))))
+
+  ;; Admit updating an existing local object from an inbound SyncExportEntry (pure auth & PolicyFloor).
+  (def- admit-update-existing ((e SyncExportEntry) (lid i64) (st FsStore) (scap SyncCap) (sp SpaceState)
+                               (cap acc/CapRecord) (dom acc/DomainState) (ctx acc/AccCtx) (now-ms i64)
+                               (idm (map i64 i64)) (ents (map i64 ObjectMeta)) (flrs (map i64 PolicyFloor))
+                               (noid i64) (ops (list CommitOp)) (madds (list (pair i64 i64))))
+      -> (res/Result (vec any) str)
+    (let* ((old (os-fs-overlay-read-meta (get ents lid) sp))
+           (fl (if (has flrs lid) (get flrs lid) nil))
+           (fl-cls (if (null fl) 0 (policyfloor-min-conf-cls fl)))
+           (fl-sk (if (null fl) 63 (policyfloor-max-allowed-sinks fl)))
+           (fl-fgn (if (null fl) 0 (policyfloor-origin-foreign fl)))
+           (fl-es (if (null fl) 0 (policyfloor-ever-sealed fl)))
+           (fl-ep (if (null fl) (objectmeta-policy-epoch old) (policyfloor-max-policy-epoch fl)))
+           (c0 (if (fx> (syncexportentry-conf-cls e) (spacestate-min-cls sp)) (syncexportentry-conf-cls e) (spacestate-min-cls sp)))
+           (c1 (if (fx> c0 fl-cls) c0 fl-cls))
+           (c2 (if (fx> c1 (acc/domainstate-hwm-cls dom)) c1 (acc/domainstate-hwm-cls dom)))
+           (fcls (if (fx> c2 (objectmeta-conf-cls old)) c2 (objectmeta-conf-cls old)))
+           (fsinks (fxand (fxand (syncexportentry-allowed-sinks e) (acc/caprecord-sink-mask cap))
+                          (fxand (acc/domainstate-sinks-ceil dom) (fxand fl-sk (objectmeta-allowed-sinks old)))))
+           (ffgn (if (or (fx= (objectmeta-origin-foreign old) 1) (fx= fl-fgn 1) (fx>= (acc/domainstate-foreign-hwm dom) 2)) 1 0))
+           (ever-sealed (if (or (fx= fl-es 1) (fx= (objectmeta-sealed old) 1)) 1 0))
+           (ao (os-fs-meta-to-acc-obj (spacestate-space-id sp) old (os-fs-obj-erased-bit sp lid))))
+      (cond
+        ((fx= (fxand (synccap-op-mask scap) (acc/OP-WRITE)) 0) (res/Err "ERR_RIGHTS: SyncCap lacks OP-WRITE"))
+        ((not (fx= (syncexportentry-type-bit e) (objectmeta-type-bit old))) (res/Err "ERR_INVAL: sync update cannot change object type"))
+        ((os-fs-is-log-attrs-p (objectmeta-attrs old)) (res/Err "ERR_KIND: sync cannot replace alienfs.kind=log object"))
+        ((not (fx= (objectmeta-sealed old) 0)) (res/Err "ERR_RO: sync cannot update sealed object"))
+        ((fx> fcls 1) (res/Err "ERR_RIGHTS: merged sync class exceeds v1 sync ceiling (conf_cls <= 1)"))
+        ((not (acc/os-acc-check-fs cap (acc/caprecord-slot-epoch cap) dom ctx ao
+                (spacestate-min-cls sp) fcls 0 fsinks ffgn (acc/OP-WRITE)))
+         (res/Err "ERR_RIGHTS: sync update denied by os_access"))
+        (t
+         (let* ((utags (os-fs-unique-sorted-tags (syncexportentry-tags e)))
+                (tightened (or (fx> fcls (objectmeta-conf-cls old)) (not (fx= fsinks (objectmeta-allowed-sinks old)))
+                               (fx> ffgn (objectmeta-origin-foreign old)) (not (os-fs-tags-subset-p (objectmeta-tags old) utags))))
+                (cid-changed (not (equal (syncexportentry-cid e) (objectmeta-cid old))))
+                (base-ep (if (fx> (objectmeta-policy-epoch old) fl-ep) (objectmeta-policy-epoch old) fl-ep))
+                (new-ep (if (or tightened cid-changed) (fx+ base-ep 1) (objectmeta-policy-epoch old)))
+                (om1 (make-objectmeta lid (syncexportentry-cid e) (objectmeta-type-bit old) fcls 0 fsinks
+                                      ffgn new-ep (objectmeta-owner-dom old) (syncexportentry-size e)
+                                      (objectmeta-created-ms old) now-ms (fx+ (objectmeta-rev old) 1)
+                                      (syncexportentry-label e) utags (syncexportentry-attrs e))))
+           (if (not (os-fs-obj-meta-t1-ok om1 (fsstore-tier st)))
+             (res/Err "ERR_LIMIT: synced ObjectMeta exceeds tier bounds")
+             (let ((fl1 (make-policyfloor lid fcls fsinks ffgn ever-sealed (if (fx> new-ep fl-ep) new-ep fl-ep))))
+               (res/Ok (vec idm (put ents lid om1) (put flrs lid fl1) noid
+                            (cons (make-commitop 1 om1 0 "" 0) ops) madds)))))))))
+
+  ;; Admit creating a fresh local object from an inbound SyncExportEntry (pure auth & PolicyFloor).
+  (def- admit-create-new ((e SyncExportEntry) (rid i64) (st FsStore) (scap SyncCap) (sp SpaceState)
+                          (cap acc/CapRecord) (dom acc/DomainState) (ctx acc/AccCtx) (now-ms i64)
+                          (idm (map i64 i64)) (ents (map i64 ObjectMeta)) (flrs (map i64 PolicyFloor))
+                          (noid i64) (ops (list CommitOp)) (madds (list (pair i64 i64))))
+      -> (res/Result (vec any) str)
+    (let* ((c0 (if (fx> (syncexportentry-conf-cls e) (spacestate-min-cls sp)) (syncexportentry-conf-cls e) (spacestate-min-cls sp)))
+           (fcls (if (fx> c0 (acc/domainstate-hwm-cls dom)) c0 (acc/domainstate-hwm-cls dom)))
+           (fsinks (fxand (syncexportentry-allowed-sinks e) (fxand (acc/caprecord-sink-mask cap) (acc/domainstate-sinks-ceil dom))))
+           (fgn (if (fx>= (acc/domainstate-foreign-hwm dom) 2) 1 0)))
+      (cond
+        ((fx= (fxand (synccap-op-mask scap) (acc/OP-CREATE)) 0) (res/Err "ERR_RIGHTS: SyncCap lacks OP-CREATE"))
+        ((fx>= noid 4503599627370495) (res/Err "ERR_LIMIT: Space next_obj_id 52-bit ceiling exhausted"))
+        ((or (has ents noid) (has flrs noid) (has (spacestate-fences sp) (os-fs-fence-key 1 noid)))
+         (res/Err "ERR_CORRUPT: next_obj_id collides with existing object"))
+        ((fx> fcls 1) (res/Err "ERR_RIGHTS: merged sync class exceeds v1 sync ceiling (conf_cls <= 1)"))
+        ((not (acc/os-acc-check-create cap (acc/caprecord-slot-epoch cap) dom ctx
+                (spacestate-space-id sp) noid (spacestate-min-cls sp) (syncexportentry-type-bit e) fcls fsinks fgn))
+         (res/Err "ERR_RIGHTS: sync create denied by os_access"))
+        (t
+         (let* ((lid noid)
+                (om1 (make-objectmeta lid (syncexportentry-cid e) (syncexportentry-type-bit e) fcls 0 fsinks
+                                      fgn 1 (acc/domainstate-dom-id dom) (syncexportentry-size e) now-ms now-ms 1
+                                      (syncexportentry-label e) (os-fs-unique-sorted-tags (syncexportentry-tags e))
+                                      (syncexportentry-attrs e))))
+           (if (not (os-fs-obj-meta-t1-ok om1 (fsstore-tier st)))
+             (res/Err "ERR_LIMIT: synced ObjectMeta exceeds tier bounds")
+             (let ((fl1 (make-policyfloor lid fcls fsinks fgn 0 1)))
+               (res/Ok (vec (put idm rid lid) (put ents lid om1) (put flrs lid fl1) (fx+ noid 1)
+                            (cons (make-commitop 1 om1 0 "" 0) ops) (cons (cons rid lid) madds))))))))))
+
+  ;; Phase A: admit all inbound SyncExportEntries (auth, cls<=1, quotas, labels) BEFORE any DAG hashing.
+  (def- admit-import-entries ((es (list SyncExportEntry)) (st FsStore) (scap SyncCap) (sp SpaceState)
+                              (cap acc/CapRecord) (dom acc/DomainState) (ctx acc/AccCtx) (now-ms i64)
+                              (idm (map i64 i64)) (erm (map i64 i64)) (ents (map i64 ObjectMeta))
+                              (flrs (map i64 PolicyFloor)) (noid i64) (ops (list CommitOp))
+                              (madds (list (pair i64 i64))) (to-mat (list ObjectMeta)) (cur-used i64))
+      -> (res/Result (vec any) str)
+    (if (null es)
+      (res/Ok (vec idm ents flrs noid (reverse ops) (reverse madds) (reverse to-mat)))
+      (let* ((e (car es)) (rid (syncexportentry-remote-obj-id e)) (cid (syncexportentry-cid e))
+             (esz (syncexportentry-size e)) (fks (map-keys (spacestate-fences sp)))
+             (existing-lid (if (has idm rid) (get idm rid) 0))
+             (has-ex (and (fx> existing-lid 0) (has ents existing-lid)))
+             (base-used (if has-ex (fx- cur-used (objectmeta-size (get ents existing-lid))) cur-used))
+             (max-b (spacestate-max-bytes sp)))
+        (cond
+          ((or (has erm rid) (cid-erased-in-fences-p fks (spacestate-fences sp) cid))
+           (admit-import-entries (cdr es) st scap sp cap dom ctx now-ms idm erm ents flrs noid ops madds to-mat cur-used))
+          ((os-fs-is-log-attrs-p (syncexportentry-attrs e)) (res/Err "ERR_KIND: sync cannot import alienfs.kind=log object"))
+          ((and (fx> (len (syncexportentry-label e)) 0) (not (os-fs-valid-label-p (syncexportentry-label e))))
+           (res/Err "ERR_PATH: invalid label in sync import"))
+          ((or (fx> esz max-b) (fx> (fx+ base-used esz) max-b)) (res/Err "ERR_QUOTA: sync entry exceeds Space max_bytes"))
+          (t
+           (let ((ru (if has-ex
+                       (admit-update-existing e existing-lid st scap sp cap dom ctx now-ms idm ents flrs noid ops madds)
+                       (admit-create-new e rid st scap sp cap dom ctx now-ms idm ents flrs noid ops madds))))
+             (if (res/err-p ru) ru
+               (let* ((v (res/ok-val ru)) (om1 (get (at v 1) (if has-ex existing-lid noid))))
+                 (admit-import-entries (cdr es) st scap sp cap dom ctx now-ms
+                   (at v 0) erm (at v 1) (at v 2) (at v 3) (at v 4) (at v 5) (cons om1 to-mat) (fx+ base-used esz))))))))))
+
+  ;; Phase B: verify and materialize canonical Merkle trees with lazy cap-visible, zero-taint same-Space reuse.
+  (def- materialize-import-trees ((oms (list ObjectMeta)) (cs i64) (st FsStore) (sp SpaceState)
+                                  (scap SyncCap) (cap acc/CapRecord) (dom acc/DomainState) (ctx acc/AccCtx)
+                                  (need-local bool) (blobs-in (map str str)) (st-get (fn (str) (res/Result str str))) (max-blobs i64)
+                                  (nodes (list (pair str (pair i64 str)))) (seen (map str i64))
+                                  (v-memos (map i64 (map str i64))) (auth-cache (map i64 (map str bool))) (cur-u i64))
+      -> (res/Result (vec any) str)
+    (if (null oms) (res/Ok (vec (reverse nodes) seen))
+      (let* ((om (car oms)) (dcls (objectmeta-conf-cls om)) (dsinks (objectmeta-allowed-sinks om))
+             (dfgn (objectmeta-origin-foreign om)) (pkey (fxor (fxshl dcls 7) (fxor (fxshl dfgn 6) dsinks)))
+             (auth (cond ((not need-local) (map))
+                         ((has auth-cache pkey) (get auth-cache pkey))
+                         (t (collect-space-auth-cids st sp dcls dsinks dfgn scap cap dom ctx))))
+             (ac1 (if (or (not need-local) (has auth-cache pkey)) auth-cache (put auth-cache pkey auth)))
+             (vm0 (if (has v-memos pkey) (get v-memos pkey) (map)))
+             (get-node (lambda ((c str)) -> (res/Result str str)
+                         (cond ((has blobs-in c) (res/Ok (get blobs-in c)))
+                               ((has auth c) (funcall st-get c))
+                               (t (res/Err "ERR_NOT_FOUND: sync blob missing from blobs-in and authorized Space reuse")))))
+             (rgn (sync-verify-and-materialize-tree (objectmeta-cid om) (objectmeta-size om)
+                    cs auth get-node max-blobs nodes seen vm0 cur-u)))
+        (if (res/err-p rgn) (res/Err (res/err-err rgn))
+          (let ((v (res/ok-val rgn)))
+            (materialize-import-trees (cdr oms) cs st sp scap cap dom ctx need-local blobs-in st-get max-blobs
+              (at v 0) (at v 1) (put v-memos pkey (at v 2)) ac1 (at v 3)))))))
+
+  ;; Sum object sizes across all entries in a map.
+  ;; Sum logical byte sizes across all entries in ents (O(n) unordered fold, zero map-keys sort).
+  (def- sum-entry-bytes-map ((ents (map i64 ObjectMeta))) -> i64
+    (if (fx= (len ents) 0) 0
+      (map-fold (lambda ((acc i64) (_k i64) (m ObjectMeta)) -> i64 (fx+ acc (objectmeta-size m))) 0 ents)))
+
+  ;; Build the atomic publish vector against a live (possibly post-compaction) FsStore without stale maps.
+  (def- build-sync-publish-vec ((st-cur FsStore) (sid i64) (sdelta SyncDelta) (pk str)
+                                (idm1 (map i64 i64)) (erm1 (map i64 i64)) (ents1 (map i64 ObjectMeta))
+                                (flrs-raw (map i64 PolicyFloor)) (noid1 i64) (ops1 (list CommitOp))
+                                (nodes1 (list (pair str (pair i64 str)))) (seen1 (map str i64))
+                                (blobs-in (map str str)) (lbls1 (map str i64)) (used1 i64) (sbytes1 i64)) -> (res/Result (vec any) str)
+    (if (not (has (fsstore-spaces st-cur) sid)) (res/Err "ERR_STATE: target space missing after compaction")
+      (let* ((sp (get (fsstore-spaces st-cur) sid))
+             (cur-peer (if (has (spacestate-sync-peers sp) pk) (get (spacestate-sync-peers sp) pk) nil))
+             (prev-seq (if (null cur-peer) 0 (syncpeerstate-last-remote-seq cur-peer)))
+             (rvd (os-fs-sync-validate-delta sdelta prev-seq)))
+        (if (res/err-p rvd) (res/Err (res/err-err rvd))
+          (let* ((flrs1 (os-fs-prune-policy-floors st-cur sid ents1 (spacestate-snapshots sp) flrs-raw))
+                 (sgen1 (fx+ (spacestate-space-gen sp) 1))
+                 (rcid (os-fs-space-root-cid sid sgen1 (spacestate-root-cid sp)
+                         (os-fs-entries-root ents1) (os-fs-fences-root (spacestate-fences sp))))
+                 (peer1 (make-syncpeerstate (syncdelta-peer-id sdelta) (syncdelta-remote-space-id sdelta)
+                                            (syncdelta-last-remote-seq sdelta) idm1 erm1))
+                 (sp1 (make-spacestate sid (spacestate-name sp) (spacestate-owner-dom sp) (spacestate-min-cls sp)
+                                       (spacestate-chunk-size sp) sgen1 (spacestate-snap-op-seq sp) noid1
+                                       (spacestate-obj-epoch sp) (spacestate-space-key-gen sp) (spacestate-op-revoked sp)
+                                       (spacestate-encrypted sp) (spacestate-sync-enabled sp) (spacestate-sync-ceiling sp) t
+                                       (spacestate-root-op-mask sp) (spacestate-root-type-mask sp) (spacestate-root-sink-mask sp)
+                                       (spacestate-root-meta-mask sp) (spacestate-root-max-cls sp) (spacestate-root-remint-allowed sp)
+                                       (spacestate-root-cid sp) rcid (spacestate-max-bytes sp) used1
+                                       (spacestate-max-snap-bytes sp) sbytes1 (spacestate-max-objs sp)
+                                       (spacestate-max-snapshots sp) (spacestate-max-ckpt-bytes sp)
+                                       ents1 flrs1 lbls1 (spacestate-snapshots sp) (spacestate-fences sp)
+                                       (put (spacestate-sync-peers sp) pk peer1)))
+                 (sps1 (put (fsstore-spaces st-cur) sid sp1))
+                 (rbud (os-fs-check-snap-budgets sps1 (fsstore-wiped-spaces st-cur) (fsstore-tier st-cur))))
+            (if (res/err-p rbud) (res/Err (res/err-err rbud))
+              (let ((rrec (collect-reclaimed-nodes (os-fs-sort-str (map-keys seen1)) seen1 st-cur blobs-in nodes1)))
+                (if (res/err-p rrec) (res/Err (res/err-err rrec))
+                  (let ((stage-nodes (res/ok-val rrec)))
+                    (if (fx> (len stage-nodes) (os-fs-profile-max-blobs (fsstore-tier st-cur)))
+                      (res/Err "ERR_LIMIT: sync import exceeds tier blob budget")
+                      (let* ((cp (make-commitpayload sgen1 (spacestate-root-cid sp) rcid noid1
+                                                     (spacestate-obj-epoch sp) (spacestate-min-cls sp) 1
+                                                     (spacestate-snap-op-seq sp) ops1 nil (list sdelta)))
+                             (brecs (os-fs-blob-nodes-recs stage-nodes sid nil))
+                             (crec (make-logrecord 2 0 0 sid (os-fs-encode-commit-payload cp)))
+                             (bls1 (os-fs-store-put-nodes stage-nodes (fsstore-blobs st-cur))))
+                        (res/Ok (vec brecs (list crec) sps1 bls1
+                                     (fsstore-next-space-id st-cur) (fsstore-next-snap-id st-cur) sgen1)))))))))))))
+
+  ;; Check quotas/labels and commit payload limit before DAG walk, then materialize and publish with ONESHOT restore.
+  (def- finalize-sync-import ((st-orig FsStore) (st-held FsStore) (sp SpaceState) (scap SyncCap) (cap acc/CapRecord)
+                              (dom acc/DomainState) (ctx acc/AccCtx) (caller-dom i64) (mf SyncManifest)
+                              (blobs-in (map str str)) (pk str) (vd (vec any)) (ve (vec any))) -> FsOutcome
+    (let* ((sid (spacestate-space-id sp)) (idm1 (at ve 0)) (ents1 (at ve 1)) (flrs-raw (at ve 2))
+           (noid1 (at ve 3)) (ops1 (at ve 4)) (to-mat (at ve 6)) (erm1 (at vd 1))
+           (sdelta (make-syncdelta (syncmanifest-peer-id mf) (syncmanifest-source-space-id mf)
+                     (syncmanifest-source-space-gen mf) (dedup-sorted-i64 (os-fs-sort-i64 (at vd 4)) 0 nil nil)
+                     (sort-dedup-pairs (at ve 5)) (sort-dedup-pairs (at vd 5))))
+           (rlbl (map-fold (lambda ((acc (res/Result (map str i64) str)) (oid i64) (om ObjectMeta)) -> (res/Result (map str i64) str)
+                             (if (or (res/err-p acc) (equal (objectmeta-label om) "")) acc
+                               (let ((lbls (res/ok-val acc)) (k (os-fs-label-key (objectmeta-owner-dom om) (objectmeta-label om))))
+                                 (if (has lbls k) (res/Err "ERR_CORRUPT: invalid") (res/Ok (put lbls k oid))))))
+                           (res/Ok (map)) ents1)))
+      (if (res/err-p rlbl)
+        (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st-orig nil "ERR_EXIST: duplicate scoped label in sync import")
+        (let* ((lbls1 (res/ok-val rlbl)) (used1 (sum-entry-bytes-map ents1))
+               (hot-res (os-fs-hot-reserved-for-space (fsstore-hot-segments st-held) sid (spacestate-chunk-size sp)))
+               (sbytes1 (os-fs-snap-delta-bytes (spacestate-snapshots sp) ents1)) (n-objs (len ents1)))
+          (cond
+            ((fx>= (spacestate-space-gen sp) 4503599627370495) (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st-orig nil "ERR_LIMIT: space_gen 52-bit ceiling exhausted"))
+            ((fx> (fx+ used1 hot-res) (spacestate-max-bytes sp)) (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st-orig nil "ERR_QUOTA: sync import exceeds Space max_bytes"))
+            ((fx> n-objs (spacestate-max-objs sp)) (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st-orig nil "ERR_QUOTA: sync import exceeds Space max_objs"))
+            ((fx> sbytes1 (spacestate-max-snap-bytes sp)) (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st-orig nil "ERR_QUOTA: sync import exceeds Space max_snap_bytes"))
+            ((fx> (len (os-fs-encode-commit-payload (make-commitpayload (fx+ (spacestate-space-gen sp) 1) (spacestate-root-cid sp)
+                    (spacestate-root-cid sp) noid1 (spacestate-obj-epoch sp) (spacestate-min-cls sp) 1
+                    (spacestate-snap-op-seq sp) ops1 nil (list sdelta))))
+                  (superblock-max-rec-payload (fsstore-sb st-held)))
+             (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st-orig nil "ERR_LIMIT: sync import commit exceeds max_rec_payload"))
+            (t
+             (let ((rmat (materialize-import-trees to-mat (spacestate-chunk-size sp) st-held sp scap cap dom ctx
+                           (any-cid-missing-p (map-keys (syncmanifest-reachable-cids mf)) blobs-in) blobs-in
+                           (os-fs-store-node-getter st-held) (os-fs-profile-max-blobs (fsstore-tier st-held))
+                           nil (map) (map) (map) 0)))
+               (if (res/err-p rmat)
+                 (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st-orig nil (res/err-err rmat))
+                 (let* ((mat (res/ok-val rmat)) (nodes1 (at mat 0)) (seen1 (at mat 1))
+                        (st-b (burn-sync-oneshot st-held cap))
+                        (st-rel (os-fs-leave-space-barrier-id (os-fs-leave-dom-prov-id st-b caller-dom) sid))
+                        (st-pin (store-with-pending-cids st-rel (collect-pinned-cids (os-fs-sort-str (map-keys seen1)) seen1 (fsstore-pending-cids st-rel))))
+                        (rv0 (build-sync-publish-vec st-pin sid sdelta pk idm1 erm1 ents1 flrs-raw noid1 ops1
+                               nodes1 seen1 blobs-in lbls1 used1 sbytes1)))
+                   (if (res/err-p rv0)
+                     (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st-orig nil (res/err-err rv0))
+                     (let ((v (res/ok-val rv0)))
+                       (keep-caps-on-clean st-orig
+                         (os-fs-publish-atomic st-pin (at v 0) (at v 1) (at v 2) (at v 3) (at v 4) (at v 5) (at v 6) nil
+                           (lambda ((st-post FsStore)) -> (res/Result (vec any) str)
+                             (build-sync-publish-vec st-post sid sdelta pk idm1 erm1 ents1 flrs-raw noid1 ops1
+                               nodes1 seen1 blobs-in lbls1 used1 sbytes1)))))))))))))))
+
+  ;; Import an authenticated, channel- and manifest-bound SyncManifest with inline atomic SyncDelta.
+  (def os-fs-sync-import ((st FsStore) (tauth SyncTransportAuth) (scap SyncCap) (caller-dom i64)
+                          (now-ms i64) (live-channel-id i64) (mf SyncManifest)
+                          (blobs-in (map str str))) -> FsOutcome
+    (let ((rp (check-sync-cap-live st tauth scap caller-dom now-ms nil))
+          (rm (validate-sync-manifest mf))
+          (rvp (os-fs-sync-verify-store-peers st (synccap-space-id scap) (synccap-peer-id scap)))
+          (tdig (synctransportauth-manifest-digest tauth)))
+      (cond
+        ((res/err-p rp) (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil (res/err-err rp)))
+        ((not (fx= (synccap-peer-id scap) (syncmanifest-peer-id mf))) (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil "ERR_RIGHTS: SyncCap peer_id mismatch"))
+        ((or (fx<= live-channel-id 0) (not (fx= (synctransportauth-channel-id tauth) live-channel-id)))
+         (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil "ERR_RIGHTS: transport channel mismatch"))
+        ((or (not (fx= (len tdig) 32)) (not (ct/ct-eq tdig (os-fs-sync-manifest-digest mf))))
+         (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil "ERR_RIGHTS: transport token manifest mismatch"))
+        ((res/err-p rm) (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil (res/err-err rm)))
+        ((res/err-p rvp) (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil (res/err-err rvp)))
+        ((not (fx= (syncmanifest-chunk-size mf) (spacestate-chunk-size (res/ok-val rp)))) (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil "ERR_INVAL: chunk_size mismatch"))
+        ((any-entry-is-log-p (syncmanifest-entries mf)) (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil "ERR_KIND: sync cannot import alienfs.kind=log object"))
+        (t
+         (let* ((sid (synccap-space-id scap)) (rb1 (os-fs-enter-space-barrier-id st sid))
+                (rb2 (if (res/err-p rb1) rb1 (os-fs-enter-dom-prov-id (res/ok-val rb1) caller-dom))))
+           (if (res/err-p rb2) (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil (res/err-err rb2))
+             (let* ((st1 (res/ok-val rb2)) (rp2 (check-sync-cap-live st1 tauth scap caller-dom now-ms nil)))
+               (if (res/err-p rp2) (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil (res/err-err rp2))
+                 (let* ((sp (res/ok-val rp2))
+                        (pk (os-fs-sync-peer-key (syncmanifest-peer-id mf) (syncmanifest-source-space-id mf)))
+                        (cur-peer (if (has (spacestate-sync-peers sp) pk) (get (spacestate-sync-peers sp) pk)
+                                    (make-syncpeerstate (syncmanifest-peer-id mf) (syncmanifest-source-space-id mf) 0 (map) (map)))))
+                   (if (fx<= (syncmanifest-source-space-gen mf) (syncpeerstate-last-remote-seq cur-peer))
+                     (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil "ERR_CAS: stale remote_seq for sync peer")
+                     (let* ((cap (get (fsstore-cap-table st1) (synccap-cap-slot-id scap)))
+                            (dom (get (fsstore-domains st1) caller-dom))
+                            (ctx (os-fs-make-ctx-for st1 cap now-ms (spacestate-obj-epoch sp)))
+                            (rd (apply-import-deletes (syncmanifest-deletes mf) scap sp cap dom ctx
+                                  (syncpeerstate-id-map cur-peer) (syncpeerstate-erased-remote-ids cur-peer)
+                                  (spacestate-entries sp) nil nil nil)))
+                       (if (res/err-p rd) (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil (res/err-err rd))
+                         (let* ((vd (res/ok-val rd)) (ents0 (at vd 2))
+                                (hot-res (os-fs-hot-reserved-for-space (fsstore-hot-segments st1) sid (spacestate-chunk-size sp)))
+                                (init-used (fx+ (sum-entry-bytes-map ents0) hot-res))
+                                (re (admit-import-entries (syncmanifest-entries mf) st1 scap sp cap dom ctx
+                                      now-ms (at vd 0) (at vd 1) ents0 (spacestate-policy-floors sp)
+                                      (spacestate-next-obj-id sp) (at vd 3) nil nil init-used)))
+                           (if (res/err-p re) (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil (res/err-err re))
+                             (finalize-sync-import st st1 sp scap cap dom ctx caller-dom mf blobs-in pk vd (res/ok-val re)))))))))))))))))

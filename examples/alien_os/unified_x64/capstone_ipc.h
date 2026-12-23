@@ -103,7 +103,7 @@ struct afs_policy_info {
   uint8_t aosbs1[32];
 };
 
-/* ---- Canonical 28-code wire IPC error registry (1-based index into lib/os_sys.aln err-codes) ----
+/* ---- Canonical 28-code wire IPC error registry (1-based index into lib/os/sys.aln err-codes) ----
  */
 #define CAP_ERR_OK 0u
 #define CAP_ERR_ARG 1u

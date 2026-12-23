@@ -1,0 +1,345 @@
+;;; lib/devtools/prof_elf.aln -- Internal static Alien ELF64 symbolizer (BTBL backtrace table) of prof
+;;;
+;;; Macro-free, 100% pure helper module imported only by lib/devtools/prof.aln, which keeps the public elf-symtab entry.
+
+(module devtools.prof_elf
+  (import result :as r)
+  (import devtools.prof_text)
+  (export u64-at u16-at elf-segs btbl-loop btbl2-end btbl2-loop exports-loop find-term seg-ends sym-vec
+          parse-symtab parse-symtab-strict)
+
+  ;; Little-endian u64 at byte i of img when it fits a fixnum, else -1 (also -1 out of bounds; the bound is checked
+  ;; by subtraction so a crafted offset cannot wrap the fixnum sum).
+  (def u64-at ((img str) (i i64)) -> i64
+    (if (or (fx< i 0) (fx> i (fx- (len img) 8)))
+      -1
+      (let ((hi (bytes-u32-at img (fx+ i 4))))
+        (if (fx>= hi 268435456) -1 (fx+ (fx* hi 4294967296) (bytes-u32-at img i))))))
+
+  ;; Little-endian u16 at byte i of img (-1 out of bounds).
+  (def u16-at ((img str) (i i64)) -> i64
+    (if (or (fx< i 0) (fx> i (fx- (len img) 2))) -1 (fx+ (byte img i) (fx* 256 (byte img (fx+ i 1))))))
+
+  ;; Collects PT_LOAD segments as (vaddr offset filesz executable) tuples; every header field is validated with
+  ;; subtraction-form bounds (and vaddr <= 2^59) so crafted e_phoff, p_offset, p_filesz or p_vaddr values cannot wrap.
+  (def elf-segs ((img str) (ph i64) (k i64) (num i64) (ent i64) (acc (list (tuple i64 i64 i64 bool)))) -> (list (tuple i64 i64 i64 bool))
+    (if (or (fx>= k num) (fx< ph 0) (fx< ent 56) (fx> ph (len img)) (fx> k (fx/ (fx- (len img) ph) ent)))
+      acc
+      (let* ((o (fx+ ph (fx* k ent)))
+             (typ (if (fx> o (fx- (len img) 56)) 0 (bytes-u32-at img o)))
+             (flags (if (fx= typ 1) (bytes-u32-at img (fx+ o 4)) 0))
+             (off (if (fx= typ 1) (u64-at img (fx+ o 8)) -1))
+             (va (if (fx= typ 1) (u64-at img (fx+ o 16)) -1))
+             (sz (if (fx= typ 1) (u64-at img (fx+ o 32)) -1)))
+        (elf-segs img ph (fx+ k 1) num ent
+          (if (and (fx= typ 1) (fx>= off 0) (fx<= off (len img)) (fx>= sz 0) (fx<= sz (fx- (len img) off)) (fx>= va 0)
+                   (fx<= va (cap59)))
+            (cons (vec va off sz (fx= (fxand flags 1) 1)) acc)
+            acc)))))
+
+  ;; Wraps non-empty PT_LOAD segments into singleton runs in forward program-header order (reversing elf-segs acc).
+  (def- seg-singletons ((xs (list (tuple i64 i64 i64 bool))) (acc (list (list (tuple i64 i64 i64 bool)))))
+    -> (list (list (tuple i64 i64 i64 bool)))
+    (if (null xs)
+      acc
+      (let ((g (car xs)))
+        (seg-singletons (cdr xs) (if (fx> (at g 2) 0) (cons (list g) acc) acc)))))
+
+  ;; Stable tail-recursive merge of two sorted PT_LOAD segment runs ordered by p_vaddr ascending.
+  (def- seg-merge ((a (list (tuple i64 i64 i64 bool))) (b (list (tuple i64 i64 i64 bool)))
+                   (acc (list (tuple i64 i64 i64 bool)))) -> (list (tuple i64 i64 i64 bool))
+    (cond
+      ((null a) (rev-append acc b))
+      ((null b) (rev-append acc a))
+      ((fx<= (at (car a) 0) (at (car b) 0)) (seg-merge (cdr a) b (cons (car a) acc)))
+      (t (seg-merge a (cdr b) (cons (car b) acc)))))
+
+  ;; Tail-recursive list rev-append helper for O(P log P) merge sort.
+  (def- rev-append ((rev (list (tuple i64 i64 i64 bool))) (tail (list (tuple i64 i64 i64 bool))))
+    -> (list (tuple i64 i64 i64 bool))
+    (if (null rev) tail (rev-append (cdr rev) (cons (car rev) tail))))
+
+  ;; One bottom-up pairwise merge pass over sorted PT_LOAD segment runs.
+  (def- seg-pass ((runs (list (list (tuple i64 i64 i64 bool)))) (acc (list (list (tuple i64 i64 i64 bool)))))
+    -> (list (list (tuple i64 i64 i64 bool)))
+    (cond
+      ((null runs) (reverse acc))
+      ((null (cdr runs)) (reverse (cons (car runs) acc)))
+      (t (seg-pass (cdr (cdr runs)) (cons (seg-merge (car runs) (car (cdr runs)) nil) acc)))))
+
+  ;; Folds pairwise merge passes until at most one sorted PT_LOAD run remains (O(P log P) worst-case).
+  (def- seg-sort-runs ((runs (list (list (tuple i64 i64 i64 bool))))) -> (list (tuple i64 i64 i64 bool))
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (seg-sort-runs (seg-pass runs nil)))))
+
+  ;; Normalizes p_vaddr-sorted PT_LOAD segments into strictly disjoint [va, va+sz) entries for O(log P) va-off lookup.
+  (def- seg-norm-disjoint ((xs (list (tuple i64 i64 i64 bool))) (prev-end i64) (acc (list (tuple i64 i64 i64 bool))))
+    -> (vec (tuple i64 i64 i64 bool))
+    (if (null xs)
+      (list-to-vec (reverse acc))
+      (let* ((g (car xs)) (va (at g 0)) (off (at g 1)) (sz (at g 2)) (ex (at g 3)))
+        (if (fx>= va prev-end)
+          (seg-norm-disjoint (cdr xs) (sat-add va sz) (cons g acc))
+          (let ((delta (fx- prev-end va)))
+            (if (fx<= sz delta)
+              (seg-norm-disjoint (cdr xs) prev-end acc)
+              (let ((nsz (fx- sz delta)))
+                (seg-norm-disjoint (cdr xs) (sat-add prev-end nsz)
+                  (cons (vec prev-end (fx+ off delta) nsz ex) acc)))))))))
+
+  ;; Merges p_vaddr-sorted executable PT_LOAD segments into disjoint [start, end) intervals for O(log P) exec-va-p.
+  (def- seg-exec-intervals ((xs (list (tuple i64 i64 i64 bool))) (has-cur bool) (cs i64) (ce i64)
+                            (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (if (null xs)
+      (list-to-vec (reverse (if has-cur (cons (cons cs ce) acc) acc)))
+      (let ((g (car xs)))
+        (if (not (at g 3))
+          (seg-exec-intervals (cdr xs) has-cur cs ce acc)
+          (let ((s (at g 0)) (e (sat-add (at g 0) (at g 2))))
+            (cond
+              ((not has-cur) (seg-exec-intervals (cdr xs) t s e acc))
+              ((fx<= s ce) (seg-exec-intervals (cdr xs) t cs (if (fx> e ce) e ce) acc))
+              (t (seg-exec-intervals (cdr xs) t s e (cons (cons cs ce) acc)))))))))
+
+  ;; Builds O(log P) sorted segment lookup index (seg-vec . exec-vec) from PT_LOAD list segs in O(P log P).
+  (def- build-seg-idx ((segs (list (tuple i64 i64 i64 bool))))
+    -> (pair (vec (tuple i64 i64 i64 bool)) (vec (pair i64 i64)))
+    (let ((sorted (seg-sort-runs (seg-singletons segs nil))))
+      (cons (seg-norm-disjoint sorted 0 nil) (seg-exec-intervals sorted nil 0 0 nil))))
+
+  ;; Binary search over sorted disjoint seg-vec for (file_off . seg_end_off) of virtual address va, or (-1 . 0) (O(log P)).
+  (def- va-span-bs ((sv (vec (tuple i64 i64 i64 bool))) (va i64) (lo i64) (hi i64) (cand i64)) -> (pair i64 i64)
+    (if (fx> lo hi)
+      (if (fx< cand 0)
+        (cons -1 0)
+        (let ((g (at sv cand)))
+          (if (fx< (fx- va (at g 0)) (at g 2))
+            (cons (fx+ (at g 1) (fx- va (at g 0))) (fx+ (at g 1) (at g 2)))
+            (cons -1 0))))
+      (let ((mid (fx+ lo (fxshr (fx- hi lo) 1))))
+        (if (fx<= (at (at sv mid) 0) va)
+          (va-span-bs sv va (fx+ mid 1) hi mid)
+          (va-span-bs sv va lo (fx- mid 1) cand)))))
+
+  ;; (file_off . seg_end_off) of virtual address va using O(log P) sorted PT_LOAD vector sv, or (-1 . 0).
+  (def- va-span-vec ((sv (vec (tuple i64 i64 i64 bool))) (va i64)) -> (pair i64 i64)
+    (if (or (fx< va 0) (fx= (vec-len sv) 0)) (cons -1 0) (va-span-bs sv va 0 (fx- (vec-len sv) 1) -1)))
+
+  ;; Binary search over sorted merged executable intervals ev to test whether va lies in executable code (O(log P)).
+  (def- exec-va-bs ((ev (vec (pair i64 i64))) (va i64) (lo i64) (hi i64) (cand i64)) -> bool
+    (if (fx> lo hi)
+      (if (fx< cand 0) nil (fx< va (cdr (at ev cand))))
+      (let ((mid (fx+ lo (fxshr (fx- hi lo) 1))))
+        (if (fx<= (car (at ev mid)) va)
+          (exec-va-bs ev va (fx+ mid 1) hi mid)
+          (exec-va-bs ev va lo (fx- mid 1) cand)))))
+
+  ;; True when va lies inside an executable PT_LOAD segment in sorted interval vector ev (O(log P)).
+  (def- exec-va-vec-p ((ev (vec (pair i64 i64))) (va i64)) -> bool
+    (if (or (fx< va 0) (fx= (vec-len ev) 0)) nil (exec-va-bs ev va 0 (fx- (vec-len ev) 1) -1)))
+
+  ;; Byte index of the NUL that ends a name starting at file offset o within mapped segment end lim, searched strictly
+  ;; within [o, min(lim, len(img), o + 4097)) (a 128-byte window first) so crafted pointers cannot cross past PT_LOAD
+  ;; p_offset + p_filesz into unmapped file bytes or scan unbounded tails; -1 when no NUL lies in that span.
+  (def- name-end ((img str) (o i64) (lim i64)) -> i64
+    (let* ((cap (if (fx> lim (len img)) (len img) lim))
+           (room (fx- cap o)))
+      (if (fx<= room 0)
+        -1
+        (let* ((j0 (bytes-find-byte (sub img o (fx+ o (if (fx> room 128) 128 room))) 0 0))
+               (j (cond
+                    ((fx>= j0 0) j0)
+                    ((fx<= room 128) -1)
+                    (t (bytes-find-byte (sub img o (fx+ o (if (fx> room 4097) 4097 room))) 0 0)))))
+          (if (fx< j 0) -1 (fx+ o j))))))
+
+  ;; NUL-terminated printable name at va (at most 4096 bytes) strictly within its file-backed PT_LOAD segment, or "".
+  (def- cstr-at-vec ((img str) (sv (vec (tuple i64 i64 i64 bool))) (va i64)) -> str
+    (let* ((sp (va-span-vec sv va))
+           (o (car sp))
+           (lim (cdr sp))
+           (e (if (or (fx< o 0) (fx>= o (len img)) (fx<= lim o)) -1 (name-end img o lim))))
+      (if (or (fx< e 0) (fx= e o) (fx> (fx- e o) 4096))
+        ""
+        (let ((nm (sub img o e))) (if (clean-p nm 0 (len nm)) nm "")))))
+
+  ;; Code address stored in a closure object at va (+8) when pointing into executable code, else -1 (O(log P)).
+  (def- clo-entry-idx ((img str) (idx (pair (vec (tuple i64 i64 i64 bool)) (vec (pair i64 i64)))) (clo i64)) -> i64
+    (let* ((sp (va-span-vec (car idx) clo))
+           (o (car sp))
+           (lim (cdr sp))
+           (fn-va (if (or (fx< o 0) (fx> 16 (fx- lim o))) -1 (u64-at img (fx+ o 8)))))
+      (if (and (fx>= fn-va 0) (exec-va-vec-p (cdr idx) fn-va)) fn-va -1)))
+
+  ;; Reads extended BTBL1 records (name, closure, barrier) from i using O(log P) segment index idx until zero terminator.
+  (def- btbl-loop-idx ((img str) (idx (pair (vec (tuple i64 i64 i64 bool)) (vec (pair i64 i64)))) (i i64) (k i64)
+                       (m (map i64 str))) -> (map i64 str)
+    (let ((nv (u64-at img i)))
+      (if (or (fx<= nv 0) (fx>= k 1000000))
+        m
+        (let* ((clo (u64-at img (fx+ i 8)))
+               (bar (u64-at img (fx+ i 16)))
+               (start (if (fx> clo 0) (clo-entry-idx img idx clo) bar))
+               (nm (if (fx> clo 0) (cstr-at-vec img (car idx) nv) "")))
+          (btbl-loop-idx img idx (fx+ i 24) (fx+ k 1)
+            (cond
+              ((fx<= start 0) m)
+              ((and (fx> (len nm) 0) (fx= (len (get-or m start "")) 0)) (put m start nm))
+              ((has m start) m)
+              (t (put m start nm))))))))
+
+  ;; Reads extended BTBL records (name, closure, barrier) from i until the zero terminator.
+  (def btbl-loop ((img str) (segs (list (tuple i64 i64 i64 bool))) (i i64) (k i64) (m (map i64 str))) -> (map i64 str)
+    (btbl-loop-idx img (build-seg-idx segs) i k m))
+
+  ;; Signed little-endian 32-bit integer at byte offset i of img.
+  (def- s32-at ((img str) (i i64)) -> i64
+    (let ((u (bytes-u32-at img i)))
+      (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+  ;; Finds (end-off . va-minus-off) of the PT_LOAD segment mapping both term and start (term + 24), or (-1 . 0).
+  (def- seg-file-span-l ((segs (list (tuple i64 i64 i64 bool))) (term i64) (start i64) (best i64) (vdel i64)) -> (pair i64 i64)
+    (if (null segs)
+      (cons best vdel)
+      (let* ((g (car segs)) (off (at g 1)) (e (fx+ off (at g 2))))
+        (if (and (fx>= term off) (fx< start e) (fx> e best))
+          (seg-file-span-l (cdr segs) term start e (fx- (at g 0) off))
+          (seg-file-span-l (cdr segs) term start best vdel)))))
+
+  ;; Exclusive mapped file offset end of the PT_LOAD segment containing the BTBL2/BTBL3 table at term, or -1 if unmapped.
+  (def btbl2-end ((segs (list (tuple i64 i64 i64 bool))) (term i64)) -> i64
+    (car (seg-file-span-l segs term (fx+ term 24) -1 0)))
+
+  ;; Reads compact 8-byte BTBL3 self-rel32 records (s32 name_rel32, s32 fn_rel32) from i within [i, end) using O(log P)
+  ;; segment index idx until (0, 0). no == 1 marks a runtime barrier (""); strict-p fails closed on malformed pointers.
+  (def- btbl3-loop-idx ((img str) (idx (pair (vec (tuple i64 i64 i64 bool)) (vec (pair i64 i64)))) (i i64) (end i64)
+                        (vdel i64) (k i64) (m (map i64 str)) (strict-p bool)) -> (r/Result (map i64 str) str)
+    (if (or (fx< i 0) (fx< end 8) (fx> i (fx- end 8)) (fx>= k 1000000))
+      (r/Err "truncated BTBL3 table")
+      (let ((no (s32-at img i))
+            (fo (s32-at img (fx+ i 4))))
+        (cond
+          ((and (fx= no 0) (fx= fo 0)) (r/Ok m))
+          ((fx= no 0) (r/Err "truncated BTBL3 table"))
+          (t
+           (let* ((cur-va (fx+ i vdel))
+                  (fp (fx+ (fx+ cur-va 4) fo))
+                  (start (if (and (fx> fp 0) (exec-va-vec-p (cdr idx) fp)) fp -1)))
+             (if (and strict-p (fx<= start 0))
+               (r/Err "malformed BTBL3 function pointer")
+               (let ((nm (if (fx= no 1) "" (cstr-at-vec img (car idx) (fx+ cur-va no)))))
+                 (if (and strict-p (not (fx= no 1)) (fx= (len nm) 0))
+                   (r/Err "malformed BTBL3 name pointer")
+                   (btbl3-loop-idx img idx (fx+ i 8) end vdel (fx+ k 1)
+                     (cond
+                       ((fx<= start 0) m)
+                       ((and (fx> (len nm) 0) (fx= (len (get-or m start "")) 0)) (put m start nm))
+                       ((has m start) m)
+                       (t (put m start nm)))
+                     strict-p))))))))))
+
+  ;; Reads compact 16-byte BTBL2 records (name_vaddr, fn_start_vaddr) from i within [i, end) using O(log P) segment
+  ;; index idx until a complete 16-byte (0, 0) terminator. When strict-p is true, fails closed on any non-executable /
+  ;; unmapped fn_start_vaddr or invalid name_vaddr (strictly distinguishing explicit name_vaddr == 1 runtime barrier).
+  (def- btbl2-loop-idx ((img str) (idx (pair (vec (tuple i64 i64 i64 bool)) (vec (pair i64 i64)))) (i i64) (end i64)
+                        (k i64) (m (map i64 str)) (strict-p bool)) -> (r/Result (map i64 str) str)
+    (if (or (fx< i 0) (fx< end 16) (fx> i (fx- end 16)) (fx>= k 1000000))
+      (r/Err "truncated BTBL2 table")
+      (let ((nv (u64-at img i))
+            (fp (u64-at img (fx+ i 8))))
+        (cond
+          ((and (fx= nv 0) (fx= fp 0)) (r/Ok m))
+          ((fx<= nv 0) (r/Err "truncated BTBL2 table"))
+          (t
+           (let ((start (if (and (fx> fp 0) (exec-va-vec-p (cdr idx) fp)) fp -1)))
+             (if (and strict-p (fx<= start 0))
+               (r/Err "malformed BTBL2 function pointer")
+               (let ((nm (if (fx= nv 1) "" (cstr-at-vec img (car idx) nv))))
+                 (if (and strict-p (not (fx= nv 1)) (fx= (len nm) 0))
+                   (r/Err "malformed BTBL2 name pointer")
+                   (btbl2-loop-idx img idx (fx+ i 16) end (fx+ k 1)
+                     (cond
+                       ((fx<= start 0) m)
+                       ((and (fx> (len nm) 0) (fx= (len (get-or m start "")) 0)) (put m start nm))
+                       ((has m start) m)
+                       (t (put m start nm)))
+                     strict-p))))))))))
+
+  ;; Reads compact 16-byte BTBL2 records (permissive backward-compatible entry for elf-symtab).
+  (def btbl2-loop ((img str) (segs (list (tuple i64 i64 i64 bool))) (i i64) (end i64) (k i64) (m (map i64 str)))
+    -> (r/Result (map i64 str) str)
+    (btbl2-loop-idx img (build-seg-idx segs) i end k m nil))
+
+  ;; Reads the exported-function table backwards from the terminator at i using O(log P) segment index idx.
+  (def- exports-loop-idx ((img str) (idx (pair (vec (tuple i64 i64 i64 bool)) (vec (pair i64 i64)))) (i i64) (k i64)
+                          (m (map i64 str))) -> (map i64 str)
+    (if (or (fx< i 0) (fx>= k 100000))
+      m
+      (let* ((nm (cstr-at-vec img (car idx) (u64-at img i)))
+             (start (clo-entry-idx img idx (u64-at img (fx+ i 8)))))
+        (if (or (fx= (len nm) 0) (fx< start 0))
+          m
+          (exports-loop-idx img idx (fx- i 24) (fx+ k 1) (if (fx> (len (get-or m start "")) 0) m (put m start nm)))))))
+
+  ;; Reads the exported-function table backwards from the terminator at i while its records stay valid.
+  (def exports-loop ((img str) (segs (list (tuple i64 i64 i64 bool))) (i i64) (k i64) (m (map i64 str))) -> (map i64 str)
+    (exports-loop-idx img (build-seg-idx segs) i k m))
+
+  ;; Parses an Alien static ELF64 BTBL2/BTBL1 symbol table in O(P log P + R log P), failing closed when strict-p is true.
+  (def- parse-symtab-core ((img str) (strict-p bool)) -> (r/Result (vec (pair i64 str)) str)
+    (cond
+      ((or (fx< (len img) 64) (not (fx= (byte img 0) 127)) (not (string-eq-at img 1 "ELF")))
+       (r/Err "not an ELF file"))
+      ((or (not (fx= (byte img 4) 2)) (not (fx= (byte img 5) 1))) (r/Err "not a little-endian ELF64 file"))
+      (t
+       (let ((segs (elf-segs img (u64-at img 32) 0 (u16-at img 56) (u16-at img 54) nil)))
+         (if (null segs)
+           (r/Err "ELF file has no loadable segments")
+           (let* ((term3 (find-term img (bytes-u64 1112817988) 0))
+                  (term2 (if (fx>= term3 0) -1 (find-term img (bytes-u64 1112817987) 0)))
+                  (term (cond ((fx>= term3 0) term3) ((fx>= term2 0) term2) (t (find-term img (bytes-u64 1112817986) 0)))))
+             (if (fx< term 0)
+               (r/Err "no BTBL backtrace table found (not an Alien binary?)")
+               (let* ((idx (build-seg-idx segs))
+                      ((m0 (map i64 str)) (map))
+                      (sp (seg-file-span-l segs term (fx+ term 24) -1 0))
+                      (r1 (cond
+                            ((fx>= term3 0) (btbl3-loop-idx img idx (fx+ term 24) (car sp) (cdr sp) 0 m0 strict-p))
+                            ((fx>= term2 0) (btbl2-loop-idx img idx (fx+ term 24) (car sp) 0 m0 strict-p))
+                            (t (r/Ok (btbl-loop-idx img idx (fx+ term 24) 0 m0))))))
+                 (match r1
+                   ((r/Err e) (r/Err e))
+                   ((r/Ok m1)
+                    (let* ((m2 (exports-loop-idx img idx (fx- term 24) 0 m1))
+                           (m3 (seg-ends segs m2)))
+                      (r/Ok (sym-vec (map-keys m3) m3 nil)))))))))))))
+
+  ;; Parses an Alien ELF64 symbol table (permissive mode preserving legacy elf-symtab behavior).
+  (def parse-symtab ((img str)) -> (r/Result (vec (pair i64 str)) str)
+    (parse-symtab-core img nil))
+
+  ;; Parses an Alien ELF64 symbol table in strict fail-closed mode for PGO profile symbolization.
+  (def parse-symtab-strict ((img str)) -> (r/Result (vec (pair i64 str)) str)
+    (parse-symtab-core img t))
+
+  ;; Byte offset of a 24-byte BTBL terminator (0, magic, 0) at or after from (8-byte aligned), or -1.
+  (def find-term ((img str) (magic str) (from i64)) -> i64
+    (let ((j (string-find img magic from)))
+      (cond
+        ((fx< j 0) -1)
+        ((and (fx>= j 8) (fx= (fxand j 7) 0) (fx= (u64-at img (fx- j 8)) 0) (fx= (u64-at img (fx+ j 8)) 0)) (fx- j 8))
+        (t (find-term img magic (fx+ j 1))))))
+
+  ;; Adds an end-of-code sentinel for every executable segment so addresses past user code resolve to "".
+  (def seg-ends ((segs (list (tuple i64 i64 i64 bool))) (m (map i64 str))) -> (map i64 str)
+    (cond
+      ((null segs) m)
+      ((at (car segs) 3)
+       (let ((e (sat-add (at (car segs) 0) (at (car segs) 2)))) (seg-ends (cdr segs) (if (has m e) m (put m e "")))))
+      (t (seg-ends (cdr segs) m))))
+
+  ;; Converts sorted symbol map keys into a (start . name) vector.
+  (def sym-vec ((ks (list i64)) (m (map i64 str)) (acc (list (pair i64 str)))) -> (vec (pair i64 str))
+    (if (null ks) (list-to-vec (reverse acc)) (sym-vec (cdr ks) m (cons (cons (car ks) (get-or m (car ks) "")) acc)))))

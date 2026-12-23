@@ -1,0 +1,421 @@
+;;; ext/ml/kernels/rt_w8c_dist_leaves_b.aln -- Wave 8C freestanding Typed Alien-S leaves
+;;; for ext/ml/rt_dist.h (prefix w8c_dist_*).
+;;;
+;;; Strictly complements existing Wave 2H dist_as_* leaves (zero duplicate exports):
+;;; implements SHM name formatting, RtDistGroup init, 256-bit O(1) bootstrap
+;;; peer-seen tracking & cap-byte codec, TCP ring/addr/listen/connect planners,
+;;; collective preflight/into-slot planning, AllGather/Broadcast ring roles,
+;;; AllToAllv precheck/relay/NCCL P2P op emission, trap-free bit-level f32
+;;; non-finite scan, and launch-wait env parsing.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--prelude rt_w3_common_leaves.aln
+;;; --strict-unpriv --verify-ir --visibility hidden).
+
+;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_dist.h).
+(def xa-w8c-dist-layout-src ()
+  '(
+    ;; rt_dist_init group-init input (64 bytes, 8 x i64).
+    (struct-layout W8cDistInitIn
+      (pg_id i64) (rank i64) (w i64) (timeout_ms i64)
+      (is_cuda i64) (allow_mock i64) (pad0 i64) (pad1 i64))
+
+    ;; Collective pre-validation request (112 bytes, 14 x i64).
+    (struct-layout W8cDistCollReq
+      (op_code i64) (pg_id i64) (seq_num i64) (w i64) (rank i64) (is_nccl i64)
+      (in_dt i64) (in_numel i64) (in_cuda i64) (red_op_or_src i64)
+      (has_into i64) (out_dt i64) (out_numel i64) (out_flags i64))
+
+    ;; Collective plan output (80 bytes: 6 x i64 + embedded 32B DistPreflight at offset 48).
+    (struct-layout W8cDistCollPlan
+      (nop i64) (es i64) (out_numel i64) (need_uneven_rs i64) (ndt_ok i64) (pad0 i64)
+      (pf_pg u32) (pf_op u32) (pf_seq i64) (pf_meta1 i64) (pf_meta2 u32) (pf_meta3 u32))
+
+    ;; AllToAllv / QComms precheck request (72 bytes, 9 x i64).
+    (struct-layout W8cDistA2avReq
+      (w i64) (rank i64) (n_splits i64) (in_dt i64) (in_numel i64)
+      (is_nccl i64) (has_p2p_syms i64) (qmode i64) (row_dim i64))
+
+    ;; Flat NCCL P2P transfer descriptor (32 bytes, 4 x i64).
+    (struct-layout W8cDistNcclOp
+      (is_recv i64) (peer i64) (byte_off i64) (count i64))))
+
+;; Private checked multiply and decimal-formatting helpers.
+(def xa-w8c-dist-priv-src ()
+  '(
+    ;; Checked non-negative i64 multiply; returns -1 on overflow or negative arg.
+    (def- w8c_d_mul_ok ((a i64) (b i64)) -> i64
+      (if (or (< a 0) (< b 0)) (return -1))
+      (if (or (= a 0) (= b 0)) (return 0))
+      (if (!= (umulh a b) 0) (return -1))
+      (let ((p i64 (* a b)))
+        (return (if (< p 0) -1 p))))
+
+    ;; Appends unsigned 64-bit decimal of v into out[pos..cap); returns new pos or -1 on overflow.
+    (def- w8c_d_append_u64 ((out (slice u8 mut)) (pos i64) (cap i64) (v i64)) -> i64
+      (if (or (< pos 0) (>= pos cap)) (return -1))
+      (if (= v 0)
+        (progn (put! out pos 48) (return (+ pos 1))))
+      (let ((start i64 pos) (cur i64 v) (p i64 pos))
+        (while (!= cur 0)
+          (if (>= p cap) (return -1))
+          (let* ((q i64 (call-leaf w3_udiv64 cur 10))
+                 (rem i64 (- cur (* q 10))))
+            (put! out p (+ 48 rem))
+            (set! p (+ p 1))
+            (set! cur q)))
+        (let ((lo i64 start) (hi i64 (- p 1)))
+          (while (< lo hi)
+            (let ((tmp i64 (at out lo)))
+              (put! out lo (at out hi))
+              (put! out hi tmp))
+            (set! lo (+ lo 1))
+            (set! hi (- hi 1))))
+        (return p)))
+
+    ;; Appends signed 64-bit decimal of v into out[pos..cap); returns new pos or -1 on overflow.
+    (def- w8c_d_append_i64 ((out (slice u8 mut)) (pos i64) (cap i64) (v i64)) -> i64
+      (if (or (< pos 0) (>= pos cap)) (return -1))
+      (if (< v 0)
+        (progn
+          (put! out pos 45)
+          (if (= v -9223372036854775808)
+            (return (call-leaf w8c_d_append_u64 out (+ pos 1) cap v)))
+          (return (call-leaf w8c_d_append_u64 out (+ pos 1) cap (- 0 v)))))
+      (return (call-leaf w8c_d_append_u64 out pos cap v)))))
+
+;; SHM formatting/stat and RtDistGroup initialization.
+(def xa-w8c-dist-init-src ()
+  '(
+    ;; Formats "<prefix><pid>-<pg>-<gen>-<ctr>\0" into out; pid_pg = (u32)pid | ((u32)pg << 32).
+    (def w8c_dist_fmt_shm_name ((out (slice u8 mut)) (prefix (slice u8))
+                                (pid_pg i64) (gen i64) (ctr i64)) -> i64
+      (let ((cap i64 (len out)) (plen i64 (len prefix)))
+        (if (or (< cap 2) (< plen 0) (>= plen cap)) (return -1))
+        (let ((lim i64 (- cap 1)) (i i64 0))
+          (while (< i plen) (put! out i (at prefix i)) (set! i (+ i 1)))
+          (let* ((pid i64 (call-leaf w3_sext32 (bit-and pid_pg 4294967295)))
+                 (pg i64 (call-leaf w3_sext32 (shr pid_pg 32)))
+                 (p1 i64 (call-leaf w8c_d_append_i64 out plen lim pid)))
+            (if (or (< p1 0) (>= p1 lim)) (return -1))
+            (put! out p1 45)
+            (let ((p2 i64 (call-leaf w8c_d_append_i64 out (+ p1 1) lim pg)))
+              (if (or (< p2 0) (>= p2 lim)) (return -1))
+              (put! out p2 45)
+              (let ((p3 i64 (call-leaf w8c_d_append_u64 out (+ p2 1) lim gen)))
+                (if (or (< p3 0) (>= p3 lim)) (return -1))
+                (put! out p3 45)
+                (let ((p4 i64 (call-leaf w8c_d_append_u64 out (+ p3 1) lim (bit-and ctr 4294967295))))
+                  (if (or (< p4 0) (> p4 lim)) (return -1))
+                  (put! out p4 0)
+                  (return p4))))))))
+
+    ;; Validates backend ("tcp"->0, "nccl"->1, -1 unknown, -2 no_cuda) & zeroes/initializes 1600B RtDistGroup.
+    (def w8c_dist_init_group ((in (slice u8)) (backend (slice u8)) (auth (slice u8))
+                              (pg (slice u8 mut))) -> i64
+      (if (or (< (len in) (sizeof W8cDistInitIn)) (< (len backend) 0) (< (len auth) 0) (< (len pg) 1600)) (return -1))
+      (let* ((pg_id i64 (field-get W8cDistInitIn pg_id in 0))
+             (rk i64 (field-get W8cDistInitIn rank in 0))
+             (w i64 (field-get W8cDistInitIn w in 0))
+             (tmo0 i64 (field-get W8cDistInitIn timeout_ms in 0))
+             (tmo i64 (if (> tmo0 2147483647) 2147483647 (if (> tmo0 0) tmo0 5000)))
+             (cuda i64 (field-get W8cDistInitIn is_cuda in 0))
+             (mock i64 (field-get W8cDistInitIn allow_mock in 0))
+             (alen i64 (len auth)) (blen i64 (len backend)) (is_nccl i64 -1))
+        (if (or (< pg_id 0) (>= pg_id 16) (< w 1) (> w 256) (< rk 0) (>= rk w) (<= alen 0) (>= alen 128)) (return -1))
+        (if (and (= blen 4) (= (load-u32 backend 0) 1818452846)) (set! is_nccl 1))
+        (if (and (= blen 3) (= (at backend 0) 116) (= (at backend 1) 99) (= (at backend 2) 112)) (set! is_nccl 0))
+        (if (< is_nccl 0) (return -1))
+        (if (and (= is_nccl 1) (= cuda 0) (= mock 0)) (return -2))
+        (let ((zi i64 0)) (while (< zi 1600) (put-u64! pg zi 0) (set! zi (+ zi 8))))
+        (put! pg 2 is_nccl)
+        (put-u32! pg 4 pg_id)
+        (put-u32! pg 8 rk)
+        (put-u32! pg 12 w)
+        (put-u32! pg 16 tmo)
+        (put-u32! pg 148 4294967295)
+        (put-u32! pg 152 4294967295)
+        (let ((i i64 0)) (while (< i alen) (put! pg (+ 20 i) (at auth i)) (set! i (+ i 1))))
+        (return is_nccl)))))
+
+;; Bootstrap seen-bitmap, cap-byte codec, ring wiring, and TCP address/listen/connect planners.
+(def xa-w8c-dist-boot-src ()
+  '(
+    ;; Records verified bootstrap peer (hv from dist_as_hello_verify) in 32B O(1) seen_bits bitmap.
+    ;; Writes [rank, port_or_caps] to out[0..16); returns 1 ok / 0 duplicate or invalid.
+    (def w8c_dist_boot_seen_mark ((hv i64) (w i64) (seen (slice u8 mut)) (out (slice u8 mut))) -> i64
+      (if (or (< hv 0) (< w 2) (> w 256) (< (len seen) 32) (< (len out) 16)) (return 0))
+      (let ((rk i64 (bit-and hv 65535)) (aux i64 (shr hv 16)))
+        (if (or (<= rk 0) (>= rk w)) (return 0))
+        (let* ((bi i64 (shr rk 3))
+               (bit i64 (shl 1 (bit-and rk 7)))
+               (old i64 (at seen bi)))
+          (if (!= (bit-and old bit) 0) (return 0))
+          (put! seen bi (bit-or old bit))
+          (put-u64! out 0 rk)
+          (put-u64! out 8 aux)
+          (return 1))))
+
+    ;; Encodes (mode=0) or decodes (mode=1) NCCL bootstrap status/capability byte (sentinel bit 7 + ok bit 0).
+    (def w8c_dist_boot_cap_codec ((mode i64) (val i64)) -> i64
+      (if (= mode 0) (return (bit-or 129 (shl (bit-and val 63) 1))))
+      (if (!= (bit-and val 129) 129) (return -1))
+      (return (bit-and (shr val 1) 63)))
+
+    ;; Plans TCP ring wiring neighbors & verify metadata into out[0..32): [next_rank, prev_rank, next_port, ring_meta].
+    (def w8c_dist_ring_wire_plan ((rk_w_pg i64) (ring_ports (slice u8)) (out (slice u8 mut))) -> i64
+      (let ((rk i64 (bit-and rk_w_pg 65535))
+            (w i64 (bit-and (shr rk_w_pg 16) 65535))
+            (pg i64 (bit-and (shr rk_w_pg 32) 65535)))
+        (if (or (!= (shr rk_w_pg 48) 0) (>= pg 16) (< w 2) (> w 256) (< rk 0) (>= rk w)
+                (< (len ring_ports) (shl w 2)) (< (len out) 32))
+          (return -1))
+        (let* ((nxt i64 (if (= (+ rk 1) w) 0 (+ rk 1)))
+               (prv i64 (if (= rk 0) (- w 1) (- rk 1)))
+               (npt i64 (call-leaf w3_sext32 (load-u32 ring_ports (shl nxt 2))))
+               (rmeta i64 (bit-or pg (bit-or (shl prv 16) (shl 1 33)))))
+          (if (or (< npt 1) (> npt 65535)) (return -1))
+          (put-u64! out 0 nxt)
+          (put-u64! out 8 prv)
+          (put-u64! out 16 npt)
+          (put-u64! out 24 rmeta)
+          (return 0))))
+
+    ;; Classifies raw IPv4 (4B, is_v6=0) or IPv6 (16B, is_v6=1) address for unspecified/v4-mapped-unspec.
+    (def w8c_dist_addr_is_unspec ((is_v6 i64) (addr (slice u8))) -> i64
+      (if (= is_v6 0)
+        (return (if (and (>= (len addr) 4) (= (load-u32 addr 0) 0)) 1 0)))
+      (if (< (len addr) 16) (return 0))
+      (let ((lo i64 (load-u64 addr 0)) (hi i64 (load-u64 addr 8)))
+        (if (and (= lo 0) (= hi 0)) (return 2))
+        (if (and (= lo 0) (= (load-u32 addr 8) 4294901760) (= (load-u32 addr 12) 0)) (return 1))
+        (return 0)))
+
+    ;; Selects TCP listen mode from normalized host & flags (bit0=v4, bit1=v6, bit2=bracketed).
+    (def w8c_dist_listen_plan ((hbuf (slice u8)) (flags i64)) -> i64
+      (let ((n i64 (len hbuf))
+            (uv4 i64 (bit-and flags 1))
+            (uv6 i64 (bit-and (shr flags 1) 1))
+            (brk i64 (bit-and (shr flags 2) 1)))
+        (if (or (<= n 0) (!= uv6 0) (and (= n 1) (= (at hbuf 0) 42))) (return 0))
+        (if (!= uv4 0) (return 1))
+        (return (if (!= brk 0) 2 3))))
+
+    ;; Validates connect target (rejects wildcard "*", unspec v4/v6) & computes [attempt_ms, sleep_ms] into out[0..16).
+    (def w8c_dist_connect_plan ((hbuf (slice u8)) (unspec_flags i64) (rem_ms i64)
+                                (has_next i64) (out (slice u8 mut))) -> i64
+      (let ((n i64 (len hbuf)))
+        (if (or (< n 0) (< (len out) 16)) (return 0))
+        (if (or (!= (bit-and unspec_flags 3) 0) (and (= n 1) (= (at hbuf 0) 42))) (return 0))
+        (let* ((cap i64 (if (!= has_next 0) 500 2000))
+               (r i64 (if (< rem_ms 0) 0 rem_ms))
+               (att i64 (if (< r cap) r cap))
+               (slp i64 (if (< r 25) r 25)))
+          (put-u64! out 0 att)
+          (put-u64! out 8 slp)
+          (return 1))))))
+
+;; Collective validation/preflight planning and AllGather/Broadcast ring helpers.
+(def xa-w8c-dist-coll-src ()
+  '(
+    ;; Validates collective dtype/root/into-slot, computes nop/out_numel/uneven_rs, and builds 32B DistPreflight.
+    ;; is_nccl: 0=tcp, 1=nccl (valid dtype), 2=nccl (invalid dtype -> returns -2 before into-handle check).
+    ;; Returns 0 ok, -1 bad root/op, -2 bad dtype, -3 stale into, -4 bad into slot, -5 invalid req.
+    (def w8c_dist_coll_plan ((req (slice u8)) (my_numel i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len req) (sizeof W8cDistCollReq)) (< (len out) (sizeof W8cDistCollPlan))) (return -5))
+      (let ((zi i64 0)) (while (< zi 80) (put-u64! out zi 0) (set! zi (+ zi 8))))
+      (let* ((op i64 (field-get W8cDistCollReq op_code req 0))
+             (pg i64 (field-get W8cDistCollReq pg_id req 0))
+             (seq i64 (field-get W8cDistCollReq seq_num req 0))
+             (w i64 (field-get W8cDistCollReq w req 0))
+             (rk i64 (field-get W8cDistCollReq rank req 0))
+             (nccl i64 (field-get W8cDistCollReq is_nccl req 0))
+             (idt i64 (field-get W8cDistCollReq in_dt req 0))
+             (inum i64 (field-get W8cDistCollReq in_numel req 0))
+             (icuda i64 (field-get W8cDistCollReq in_cuda req 0))
+             (rs i64 (field-get W8cDistCollReq red_op_or_src req 0))
+             (hinto i64 (field-get W8cDistCollReq has_into req 0))
+             (odt i64 (field-get W8cDistCollReq out_dt req 0))
+             (onum i64 (field-get W8cDistCollReq out_numel req 0))
+             (ofl i64 (field-get W8cDistCollReq out_flags req 0)))
+        (if (or (< op 1) (> op 5) (< pg 0) (>= pg 16) (< w 1) (> w 256) (< rk 0) (>= rk w) (< inum 0)) (return -5))
+        (let ((nop i64 0) (es i64 (call-leaf w3_rt_dtype_size idt))
+              (want_n i64 (if (= op 3) my_numel inum)) (uneven i64 0) (m3 i64 0))
+          (if (or (= op 1) (= op 3))
+            (progn
+              (if (or (< rs 0) (> rs (if (= op 1) 2 1))) (return -1))
+              (set! nop (if (= rs 0) 0 (if (= rs 1) 4 2)))
+              (set! m3 rs)))
+          (if (= op 4)
+            (progn
+              (if (or (< rs 0) (>= rs w)) (return -1))
+              (set! m3 rs)))
+          (if (or (= nccl 2) (and (!= op 5) (or (< idt 0) (u> idt 4294967295))))
+            (return -2))
+          (if (and (= nccl 0) (or (= op 1) (= op 3))
+                   (!= idt 0) (!= idt 1) (!= idt 2) (!= idt 4) (!= idt 7) (!= idt 8))
+            (return -2))
+          (if (= op 3)
+            (let ((q i64 (call-leaf w3_udiv64 inum w)))
+              (if (< my_numel 0) (return -5))
+              (if (!= (* q w) inum) (set! uneven 1))))
+          (if (and (!= hinto 0) (or (= op 1) (= op 3) (= op 4)))
+            (progn
+              (if (= (bit-and ofl 1) 0) (return -3))
+              (if (or (!= odt idt) (!= onum want_n) (!= (bit-and (shr ofl 1) 1) icuda)
+                      (and (= op 1) (!= (bit-and ofl 12) 0)))
+                (return -4))))
+          (field-put! W8cDistCollPlan nop out 0 nop)
+          (field-put! W8cDistCollPlan es out 0 es)
+          (field-put! W8cDistCollPlan out_numel out 0 want_n)
+          (field-put! W8cDistCollPlan need_uneven_rs out 0 uneven)
+          (field-put! W8cDistCollPlan pf_pg out 0 pg)
+          (field-put! W8cDistCollPlan pf_op out 0 op)
+          (field-put! W8cDistCollPlan pf_seq out 0 seq)
+          (field-put! W8cDistCollPlan pf_meta1 out 0 (if (= op 5) 0 inum))
+          (field-put! W8cDistCollPlan pf_meta2 out 0 (if (= op 5) 0 (bit-and idt 4294967295)))
+          (field-put! W8cDistCollPlan pf_meta3 out 0 (bit-and m3 4294967295))
+          (return 0))))
+
+    ;; Plans one TCP AllGather ring relay step into out[0..48): [sr, rr, soff, slen, roff, rlen].
+    (def w8c_dist_ag_ring_step ((r_s_w i64) (boffs (slice u8)) (blens (slice u8))
+                                (out (slice u8 mut))) -> i64
+      (let ((rk i64 (bit-and r_s_w 65535))
+            (s i64 (bit-and (shr r_s_w 16) 65535))
+            (w i64 (shr r_s_w 32)))
+        (if (or (< w 2) (> w 256) (< rk 0) (>= rk w) (< s 0) (>= s (- w 1))
+                (< (len boffs) (shl w 3)) (< (len blens) (shl w 3)) (< (len out) 48))
+          (return -1))
+        (let* ((sr0 i64 (- (+ rk (shl w 1)) s))
+               (sr i64 (- sr0 (* (call-leaf w3_udiv64 sr0 w) w)))
+               (rr i64 (if (= sr 0) (- w 1) (- sr 1))))
+          (put-u64! out 0 sr)
+          (put-u64! out 8 rr)
+          (put-u64! out 16 (load-u64 boffs (shl sr 3)))
+          (put-u64! out 24 (load-u64 blens (shl sr 3)))
+          (put-u64! out 32 (load-u64 boffs (shl rr 3)))
+          (put-u64! out 40 (load-u64 blens (shl rr 3)))
+          (return 0))))
+
+    ;; Broadcast ring role: 0=noop (W<2), 1=root_send, 2=mid_recv_send, 3=last_recv.
+    (def w8c_dist_bcast_role ((rank i64) (src_rank i64) (w i64)) -> i64
+      (if (or (< w 2) (< rank 0) (>= rank w) (< src_rank 0) (>= src_rank w)) (return 0))
+      (if (= rank src_rank) (return 1))
+      (let ((last i64 (if (= src_rank 0) (- w 1) (- src_rank 1))))
+        (return (if (= rank last) 3 2))))))
+
+;; AllToAllv / QComms precheck, relay step, and NCCL P2P op emission (complements dist_as_a2av_plan).
+(def xa-w8c-dist-a2av-src ()
+  '(
+    ;; Validates AllToAllv (qmode<0) or QComms (qmode>=0) world/dtype/nccl/row_dim & writes [es, hdr_bytes, cur_len] to out[0..24).
+    ;; Returns 0 ok, -1 bad world/splits, -2 bad dtype/qcomms-nccl, -3 bad row_dim, -4 packet len overflow, -5 bad NCCL P2P.
+    (def w8c_dist_a2av_precheck ((req (slice u8)) (payload_bytes i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len req) (sizeof W8cDistA2avReq)) (< (len out) 24)) (return -1))
+      (let* ((w i64 (field-get W8cDistA2avReq w req 0))
+             (rk i64 (field-get W8cDistA2avReq rank req 0))
+             (nsp i64 (field-get W8cDistA2avReq n_splits req 0))
+             (dt i64 (field-get W8cDistA2avReq in_dt req 0))
+             (in_n i64 (field-get W8cDistA2avReq in_numel req 0))
+             (nccl i64 (field-get W8cDistA2avReq is_nccl req 0))
+             (p2p i64 (field-get W8cDistA2avReq has_p2p_syms req 0))
+             (qm i64 (field-get W8cDistA2avReq qmode req 0))
+             (rdim i64 (field-get W8cDistA2avReq row_dim req 0))
+             (es i64 (call-leaf w3_rt_dtype_size dt)))
+        (if (or (<= w 0) (> w 256) (< rk 0) (>= rk w) (!= nsp w) (< in_n 0)) (return -1))
+        (if (>= qm 0)
+          (progn
+            (if (or (!= dt 0) (!= nccl 0)) (return -2))
+            (if (or (<= rdim 0) (and (= qm 3) (< rdim 3))) (return -3)))
+          (progn
+            (if (= es 0) (return -2))
+            (if (and (!= nccl 0) (= p2p 0)) (return -5))))
+        (let ((hdr_b i64 (shl w 3)))
+          (if (or (< payload_bytes 0) (u> payload_bytes (- 9223372036854775807 hdr_b))) (return -4))
+          (put-u64! out 0 es)
+          (put-u64! out 8 hdr_b)
+          (put-u64! out 16 (+ hdr_b payload_bytes))
+          (return 0))))
+
+    ;; Validates AllToAllv/QComms received packet length & computes source rank = (r - step - 1 + 2W) % W.
+    (def w8c_dist_a2av_relay_step ((r_step_w i64) (rlen64 i64) (hdr_bytes i64) (max_slot_bytes i64)) -> i64
+      (let ((rk i64 (bit-and r_step_w 65535))
+            (step i64 (bit-and (shr r_step_w 16) 65535))
+            (w i64 (shr r_step_w 32)))
+        (if (or (< w 2) (> w 256) (< rk 0) (>= rk w) (< step 0) (>= step (- w 1))
+                (<= hdr_bytes 0) (< max_slot_bytes 0) (u> hdr_bytes (- -1 max_slot_bytes)))
+          (return -1))
+        (let ((lim i64 (+ max_slot_bytes hdr_bytes)))
+          (if (or (u< rlen64 hdr_bytes) (u> rlen64 lim)) (return -1))
+          (let ((s0 i64 (- (- (+ rk (shl w 1)) step) 1)))
+            (return (- s0 (* (call-leaf w3_udiv64 s0 w) w)))))))
+
+    ;; Emits compact array of non-zero NCCL P2P ops (32B W8cDistNcclOp each, up to 2*W) for AllToAllv.
+    (def w8c_dist_a2av_nccl_ops ((w i64) (es i64) (splits (slice u8)) (offs (slice u8))
+                                 (out (slice u8 mut))) -> i64
+      (if (or (<= w 0) (> w 256) (<= es 0)
+              (< (len splits) (shl w 4)) (< (len offs) (shl w 4)) (< (len out) (shl w 6)))
+        (return -1))
+      (let ((wb i64 (shl w 3)) (n i64 0) (p i64 0))
+        (while (< p w)
+          (let* ((so i64 (shl p 3))
+                 (ss i64 (load-u64 splits so))
+                 (rs i64 (load-u64 splits (+ wb so))))
+            (if (> ss 0)
+              (let ((bo i64 (call-leaf w8c_d_mul_ok (load-u64 offs so) es)) (oo i64 (shl n 5)))
+                (if (< bo 0) (return -1))
+                (field-put! W8cDistNcclOp is_recv out oo 0)
+                (field-put! W8cDistNcclOp peer out oo p)
+                (field-put! W8cDistNcclOp byte_off out oo bo)
+                (field-put! W8cDistNcclOp count out oo ss)
+                (set! n (+ n 1))))
+            (if (> rs 0)
+              (let ((bo i64 (call-leaf w8c_d_mul_ok (load-u64 offs (+ wb so)) es)) (oo i64 (shl n 5)))
+                (if (< bo 0) (return -1))
+                (field-put! W8cDistNcclOp is_recv out oo 1)
+                (field-put! W8cDistNcclOp peer out oo p)
+                (field-put! W8cDistNcclOp byte_off out oo bo)
+                (field-put! W8cDistNcclOp count out oo rs)
+                (set! n (+ n 1)))))
+          (set! p (+ p 1)))
+        (return n)))))
+
+;; IEEE-754 non-finite scan and launch-wait env parser.
+(def xa-w8c-dist-misc-src ()
+  '(
+    ;; Trap-free bit-level IEEE-754 finite check over f32 slice (zero FP ops, zero FE_INVALID).
+    (def w8c_dist_f32_all_finite ((src (slice u8)) (nelem i64)) -> i64
+      (if (<= nelem 0) (return 1))
+      (if (or (< (len src) 0) (!= (umulh nelem 4) 0) (< (shl nelem 2) 0) (< (len src) (shl nelem 2))) (return 0))
+      (let ((i i64 0) (nb i64 (shl nelem 2)) (emask i64 2139095040))
+        (while (<= (+ i 8) nb)
+          (let* ((w i64 (load-u64 src i))
+                 (lo i64 (bit-and w emask))
+                 (hi i64 (bit-and (shr w 32) emask)))
+            (if (or (= lo emask) (= hi emask)) (return 0)))
+          (set! i (+ i 8)))
+        (if (<= (+ i 4) nb)
+          (if (= (bit-and (load-u32 src i) emask) emask) (return 0)))
+        (return 1)))
+
+    ;; Parses ALIEN_ML_NCCL_LAUNCH_WAIT_MS with exact strtoll parity (leading ws, +/-, "-0" -> 0, overflow -> INT64_MAX).
+    (def w8c_dist_parse_launch_wait ((s (slice u8)) (default_ms i64)) -> i64
+      (let ((n i64 (len s)) (i i64 0) (neg i64 0))
+        (if (<= n 0) (return default_ms))
+        (while (< i n)
+          (let ((ch i64 (at s i)))
+            (if (or (= ch 32) (and (>= ch 9) (<= ch 13))) (set! i (+ i 1)) (break))))
+        (if (< i n)
+          (let ((ch i64 (at s i)))
+            (if (= ch 43) (set! i (+ i 1))
+              (if (= ch 45) (progn (set! neg 1) (set! i (+ i 1)))))))
+        (if (>= i n) (return default_ms))
+        (let ((v i64 0) (ovf i64 0) (l10 i64 922337203685477580))
+          (while (< i n)
+            (let ((d i64 (- (at s i) 48)))
+              (if (or (< d 0) (> d 9)) (return default_ms))
+              (if (= ovf 0)
+                (if (or (u> v l10) (and (= v l10) (> d 7)))
+                  (progn (set! ovf 1) (set! v 9223372036854775807))
+                  (set! v (+ (* v 10) d)))))
+            (set! i (+ i 1)))
+          (if (!= neg 0)
+            (return (if (and (= ovf 0) (= v 0)) 0 default_ms)))
+          (return v))))))

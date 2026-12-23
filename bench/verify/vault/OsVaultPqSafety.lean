@@ -1,7 +1,7 @@
 -- @alien-proof: extracted
 /-
   OsVaultPqSafety: universal Lean 4.36.0 safety theorems (PQ1..PQ11) for the AlienKey v2.1
-  Post-Quantum Hybrid Amendment (`lib/os_vault_pq_access.aln`, Approved v9.1), proved directly
+  Post-Quantum Hybrid Amendment (`lib/os/vault_pq_access.aln`, Approved v9.1), proved directly
   over the `_typed` companions of the mechanically extracted `OsVaultPqExtracted`:
     - PQ1  : Fresh MIG-2 genesis (PQ-0) + positive witness & negative rejection lemma.
     - PQ2  : Mandatory AOSVLTSYNC2 hybrid wrap (PQ-1) + revoked exclusion + witness.

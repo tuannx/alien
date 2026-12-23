@@ -12,8 +12,6 @@ export const ED_STATE = Object.freeze({
   UNSTABLE: 'unstable', CORRUPT: 'corrupt', GARBAGE: 'garbage',
 });
 const { dbErr, toOwnedBytes, defaultRng, errStr: errMsg, DUR_MODE_NONE, DUR_CLASS_TERM, ADMN_SLOT_BYTES } = C;
-const META_FILES = ['.destroying', '.stable', '.created'];
-const PLAN_ERRS = ['', 'persist-failed', 'exists', 'not-found', 'database-corrupt', 'durability-unavailable'];
 const bytesToHex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
 const isNotFound = (e) => Boolean(e && (e.name === 'NotFoundError' || e.code === 'ENOENT'));
 const isTypeMis = (e) => Boolean(e && e.name === 'TypeMismatchError');
@@ -377,15 +375,15 @@ export class OpfsAdapter {
   // Execute a Pure-Alien Wasm32 lifecycle plan (0=CREATE, 1=OPEN, 2=DESTROY, 3=STABILIZE).
   async _execPlan(op, nd, eds, encName) {
     const [errB, acts] = C.wcCtl(20, [op, this._durabilityClass & 0xff, this._edSums(eds)]) ?? [6n, []];
-    const err = Number(errB); if (err) throw dbErr(PLAN_ERRS[err] || 'persist-failed', `lifecycle ${op} (${err})`);
+    const err = Number(errB); if (err) throw dbErr(C.planErrName(err), `lifecycle ${op} (${err})`);
     let selected = -1;
-    for (const [act, idx, a0, a1] of acts) { // Wasm op 20 emits each action field as a JS Number (MvU32)
+    for (const [act, idx, a0, a1] of acts) { // Wasm op 20: JS Numbers, except acts 3/4 name their meta file in a0
       const ed = eds[idx];
       if (act === 1) await this.finishDestroyingEdition(nd, ed, { skipBarrier: Boolean(a0) });
       else if (act === 2) { try { await this.removeGarbageEdition(nd, ed); } catch (e) { if (!a0) throw e; } }
-      else if (act === 3) await rmEntry(ed.edDir, META_FILES[a0], `rm ${META_FILES[a0]}`);
+      else if (act === 3) await rmEntry(ed.edDir, a0, `rm ${a0}`);
       else if (act === 4) {
-        try { await this._flushExisting(ed.edDir, META_FILES[a0]); }
+        try { await this._flushExisting(ed.edDir, a0); }
         catch (e) { if (a1) await this._quarantine(ed.edDir, ed.edId, encName); throw e; }
       } else if (act === 5) {
         const ir = { mode: a0, cls: a1, edId: ed.edId, encName };
@@ -397,7 +395,7 @@ export class OpfsAdapter {
       } else if (act === 6)
         await this._writeMetaOrQuar(ed.edDir, [['.stable', C.admtEncode(ed.rec)]], a0 === 1, ed.edId, encName);
       else if (act === 7) selected = idx;
-      else if (act === 8) throw dbErr(PLAN_ERRS[idx] || 'persist-failed', `lifecycle ${op}`);
+      else if (act === 8) throw dbErr(C.planErrName(idx), `lifecycle ${op}`);
     }
     return selected;
   }
@@ -413,9 +411,9 @@ export class OpfsAdapter {
       const e = Number((C.wcCtl(20, [op, dc, this._edSums(list.slice(i, i + 4096))]) ?? [6n])[0]);
       if (!e) continue;
       if (op === 4 ? e === 1 : e === 5) { def = e; continue; }
-      throw dbErr(PLAN_ERRS[e] || 'persist-failed', `lifecycle ${msgOp} (${e})`);
+      throw dbErr(C.planErrName(e), `lifecycle ${msgOp} (${e})`);
     }
-    if (def) throw dbErr(PLAN_ERRS[def] || 'persist-failed', `lifecycle ${msgOp} (${def})`);
+    if (def) throw dbErr(C.planErrName(def), `lifecycle ${msgOp} (${def})`);
   }
   async _runChunks(op, nd, list, encName) {
     for (let i = 0; i < list.length; i += 4096) await this._execPlan(op, nd, list.slice(i, i + 4096), encName);

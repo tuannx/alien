@@ -1,0 +1,1980 @@
+;;; lib/os/net_profiles.aln -- AOSN1 certified network policy structs, codec, validator & demo policies.
+;;;
+;;; Pure (--caps none --strict-types), imports ONLY os.net_access, os.net_url, os.net_profiles_v5, os.net_profiles_v6, result (0 B crypto).
+;;; Implements Section 9.1 (wire layout v3, magic "AOSN1POL"), Section 9.2 (fail-closed boot
+;;; validator V1..V15), Section 9.3 (three canonical demo policies), and Appendix A.1 structs.
+;;; Specification: docs/ALIEN-OS-NETWORKING-DESIGN.md sections 2.3, 8.2, 9.1-9.3, Appendix A.1, A.3.
+
+(module os.net_profiles
+  (export
+    ;; Constants
+    AOSN1-MAGIC AOSN1-VERSION AOSN1-VERSION-V4 AOSN1-VERSION-V5 AOSN1-VERSION-V6
+    AOSN1-MAX-WIRE-BYTES AOSN1-MAX-HTTP-RESP-BYTES
+    GFLAG-ALLOW-LOOPBACK GFLAG-ALLOW-PLAINTEXT-LAN GFLAG-ALLOW-NATIVE-TCP
+    GFLAG-ALLOW-IPV6 GFLAG-ALLOW-DUPLEX-TLS GFLAG-ALLOW-QUIC-H3 GFLAG-ALLOW-TIMED
+    GFLAG-ALLOW-WIRELESS
+    PROFILE-T0 PROFILE-T1 PROFILE-T1-TLS PROFILE-T2 PROFILE-T3-WASM PROFILE-T3-HW
+    BACKEND-NONE BACKEND-NATIVE BACKEND-HOST BACKEND-BROWSER-LIVE BACKEND-NATIVE-VMM
+    DOM-KERNEL DOM-INIT DOM-FILES DOM-ALIEN-BROWSER DOM-ALIEN-PIC DOM-COUNTER DOM-TIMED
+    ;; Appendix A.1 policy structs
+    NetDomainSpec make-netdomainspec netdomainspec-p
+    netdomainspec-dom-id netdomainspec-untrusted netdomainspec-net-recv-ok
+    NetInterfaceV6Ext make-netinterfacev6ext netinterfacev6ext-p
+    netinterfacev6ext-has-v6 netinterfacev6ext-ipv6 netinterfacev6ext-v6-prefix-len
+    netinterfacev6ext-gateway-ipv6 netinterfacev6ext-link-local-ipv6
+    NetInterfaceSpec make-netinterfacespec make-netinterfacespec-v4 make-netinterfacespec-v5
+    netinterfacespec-p netinterfacespec-ifc-id netinterfacespec-link-kind netinterfacespec-addr
+    netinterfacespec-prefix-len netinterfacespec-gateway netinterfacespec-mtu
+    netinterfacespec-v6-ext netinterfacespec-has-v6-p netinterfacespec-wl-flags
+    netinterfacespec-is-wireless-p netinterfacespec-has-v4-p netinterfacespec-owe-p
+    netinterfacespec-dynamic-wwan-p os-net-policy-is-v5-p
+    NetAddr make-netaddr netaddr-p netaddr-family netaddr-bytes
+    NetResolverSpec make-netresolverspec netresolverspec-p
+    netresolverspec-resolver-id netresolverspec-mode netresolverspec-tls-mode
+    netresolverspec-kex-policy netresolverspec-pin-set-id netresolverspec-host
+    netresolverspec-port netresolverspec-path netresolverspec-addrs
+    NetPinSet make-netpinset netpinset-p netpinset-pin-set-id netpinset-pins
+    NetHostMapEntry make-nethostmapentry nethostmapentry-p
+    nethostmapentry-host nethostmapentry-addrs
+    NetGrantSpec make-netgrantspec netgrantspec-p
+    netgrantspec-dom-id netgrantspec-grant-id netgrantspec-cap-kind netgrantspec-op-mask
+    netgrantspec-sink-mask netgrantspec-zone-mask netgrantspec-scheme-mask
+    netgrantspec-tls-mode netgrantspec-kex-policy netgrantspec-pin-set-id
+    netgrantspec-resolver-id netgrantspec-meta-mask netgrantspec-flags
+    netgrantspec-port-min netgrantspec-port-max netgrantspec-max-conns
+    netgrantspec-max-redirects netgrantspec-max-req-bytes netgrantspec-max-resp-bytes
+    netgrantspec-ingress-cls netgrantspec-ingress-sinks netgrantspec-flow-method
+    netgrantspec-flow-path netgrantspec-host-pattern
+    NetPolicy make-netpolicy make-netpolicy-v6 netpolicy-p
+    netpolicy-profile netpolicy-backend netpolicy-global-flags
+    netpolicy-aosp1-digest netpolicy-ca-bundle-digest netpolicy-domains
+    netpolicy-interfaces netpolicy-resolvers netpolicy-pinsets
+    netpolicy-hostmap netpolicy-grants netpolicy-v6-ext os-net-policy-ver
+    netpolicy-allow-hal-admin-resume-p netpolicy-allow-h2-alpn-p
+    ;; Helper constructors
+    os-net-ipv4-bytes os-net-zero-digest32 os-net-hex-to-bytes
+    ;; Codec & fail-closed validator V1..V15 (sections 9.1, 9.2)
+    os-net-policy-encode os-net-policy-decode
+    os-net-policy-validate os-net-policy-validate-with-aosp1
+    os-net-policy-decode-and-validate
+    ;; Canonical demo policies (section 9.3 & Appendix A.3)
+    os-net-demo-policy-t1 os-net-demo-policy-t3w os-net-demo-policy-t2h)
+
+  (import os.net_access :as acc)
+  (import os.net_url :as url)
+  (import os.net_profiles_v5 :as v5)
+  (import os.net_profiles_v6 :as v6)
+  (import result :as res)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants & Appendix A.1 Structs
+  ;; ---------------------------------------------------------------------------
+  ;; 8-byte AOSN1 wire magic.
+  (def AOSN1-MAGIC () -> str "AOSN1POL")
+  ;; AOSN1 wire format version (version 3, canonical when all interfaces have has_v6 = 0).
+  (def AOSN1-VERSION () -> i64 3)
+  ;; AOSN1 v2 canonical wire version 4 (emitted iff >= 1 interface has has_v6 = 1).
+  (def AOSN1-VERSION-V4 () -> i64 4)
+  ;; AOSN1 v5 canonical wire version 5 (emitted iff allow_wireless = 1 and >= 1 wireless row, non-v6).
+  (def AOSN1-VERSION-V5 () -> i64 (v5/AOSN1-VERSION-V5))
+  ;; AOSN1 v3 canonical wire version 6 (superset of v3/v4/v5).
+  (def AOSN1-VERSION-V6 () -> i64 6)
+  ;; Global flag bit 0: allow_loopback (admitted in v6 with LoopbackBindSpec or loopback listener).
+  (def GFLAG-ALLOW-LOOPBACK () -> i64 1)
+  ;; Global flag bit 1: allow_plaintext_lan (PLAIN on ZONE-LAN only).
+  (def GFLAG-ALLOW-PLAINTEXT-LAN () -> i64 2)
+  ;; Global flag bit 2: allow_native_tcp (admits native TCP/HTTP and T1-TLS).
+  (def GFLAG-ALLOW-NATIVE-TCP () -> i64 4)
+  ;; Global flag bit 3: allow_ipv6 (admits IPv6 hostmap/resolver/interface rows and AAAA DNS).
+  (def GFLAG-ALLOW-IPV6 () -> i64 8)
+  ;; Global flag bit 4: allow_duplex_tls (admits wss and alnr schemes on host backend).
+  (def GFLAG-ALLOW-DUPLEX-TLS () -> i64 16)
+  ;; Global flag bit 5: allow_quic_h3 (admits host QUIC/H3 policy shape for https grants).
+  (def GFLAG-ALLOW-QUIC-H3 () -> i64 32)
+  ;; Global flag bit 6: allow_timed (admits DOM-TIMED = 33 Roughtime UDP port 2002 rows).
+  (def GFLAG-ALLOW-TIMED () -> i64 64)
+  ;; Global flag bit 7: allow_wireless (admits wireless v5 interfaces in AOSN1 v5 and v6).
+  (def GFLAG-ALLOW-WIRELESS () -> i64 (v5/GFLAG-ALLOW-WIRELESS))
+  ;; Maximum AOSN1 policy wire size in bytes (V1).
+  (def AOSN1-MAX-WIRE-BYTES () -> i64 65536)
+  ;; HTTP/1.1 response body clamp (64 MiB, V8).
+  (def AOSN1-MAX-HTTP-RESP-BYTES () -> i64 67108864)
+  ;; Maximum authority ID / counter (2^52 - 1).
+  (def- acc-max-id () -> i64 4503599627370495)
+  ;; Profile enum T0 (section 9.1): no broker, the empty policy only.
+  (def PROFILE-T0 () -> i64 0)
+  ;; Profile enum T1 (section 9.1): static native UDP-only board.
+  (def PROFILE-T1 () -> i64 1)
+  ;; Profile enum T1-TLS (section 9.1): rejected in v1 (section 2.5).
+  (def PROFILE-T1-TLS () -> i64 2)
+  ;; Profile enum T2 (section 9.1): native, native-vmm, or host backend.
+  (def PROFILE-T2 () -> i64 3)
+  ;; Profile enum T3-Wasm (section 9.1): browser-live backend.
+  (def PROFILE-T3-WASM () -> i64 4)
+  ;; Profile enum T3-HW (section 9.1): native backend.
+  (def PROFILE-T3-HW () -> i64 5)
+  ;; Backend enum none (section 9.1): T0 only.
+  (def BACKEND-NONE () -> i64 0)
+  ;; Backend enum native (section 9.1): virtio or HAL frame driver.
+  (def BACKEND-NATIVE () -> i64 1)
+  ;; Backend enum host (section 9.1): hosted TCP/TLS through acr_net.
+  (def BACKEND-HOST () -> i64 2)
+  ;; Backend enum browser-live (section 9.1): the Fetch bridge of section 8.2.
+  (def BACKEND-BROWSER-LIVE () -> i64 3)
+  ;; Backend enum native-vmm (section 9.1): the reference VMM of section 7.3.
+  (def BACKEND-NATIVE-VMM () -> i64 4)
+  ;; Registry domain kernel (section 1.4): implicit trusted row, admin cap only, no grant rows (V7).
+  (def DOM-KERNEL () -> i64 1)
+  ;; Registry domain init (section 1.4): implicit trusted row, at most the one update grant (V7).
+  (def DOM-INIT () -> i64 2)
+  ;; Registry domain files: certified net_recv_ok = 0 in every demo policy (section 9.3).
+  (def DOM-FILES () -> i64 3)
+  ;; Registry domain alien-browser, the single browser principal (section 1.4).
+  (def DOM-ALIEN-BROWSER () -> i64 5)
+  ;; Registry domain alien-pic, the FLOW-only photo uploader (section 10.1).
+  (def DOM-ALIEN-PIC () -> i64 6)
+  ;; Registry domain counter, the T1 UDP demo principal (section 9.3).
+  (def DOM-COUNTER () -> i64 9)
+  ;; HW-HAL time service timed (dom = 33): Roughtime UDP port 2002 when allow_timed = 1.
+  (def DOM-TIMED () -> i64 33)
+  ;; Certified domain row (Appendix A.1): registry dom_id with its trust and net_recv_ok flags.
+  (struct NetDomainSpec (dom-id i64) (untrusted bool) (net-recv-ok bool))
+  ;; Optional v4 IPv6 interface extension carrying global/ULA, prefix, gateway, and link-local (v2 Section 8.1).
+  (struct NetInterfaceV6Ext
+    (has-v6 bool) (ipv6 str) (v6-prefix-len i64) (gateway-ipv6 str) (link-local-ipv6 str))
+  ;; Internal interface row holding v3 IPv4 fields, optional v4 IPv6 extension, and v5 wl_flags.
+  (struct NetInterfaceSpecRec
+    (ifc-id i64) (link-kind i64) (addr str) (prefix-len i64) (gateway str) (mtu i64)
+    (v6-ext (? NetInterfaceV6Ext)) (wl-flags i64))
+  ;; Public NetInterfaceSpec type alias preserving all v1 6-arg callers and accessors.
+  (type NetInterfaceSpec NetInterfaceSpecRec)
+  ;; Construct a v3 IPv4-only NetInterfaceSpec with no IPv6 extension (backwards-compatible v1 arity).
+  (def make-netinterfacespec ((ifc-id i64) (link-kind i64) (addr str) (prefix-len i64)
+                              (gateway str) (mtu i64)) -> NetInterfaceSpec
+    (make-netinterfacespecrec ifc-id link-kind addr prefix-len gateway mtu nil 2))
+  ;; Construct a v4 NetInterfaceSpec with optional IPv6 extension (v2 Section 8.1).
+  (def make-netinterfacespec-v4 ((ifc-id i64) (link-kind i64) (addr str) (prefix-len i64)
+                                 (gateway str) (mtu i64) (has-v6 bool) (ipv6 str)
+                                 (v6-prefix-len i64) (gateway-ipv6 str)
+                                 (link-local-ipv6 str)) -> NetInterfaceSpec
+    (make-netinterfacespecrec
+      ifc-id link-kind addr prefix-len gateway mtu
+      (if has-v6 (make-netinterfacev6ext t ipv6 v6-prefix-len gateway-ipv6 link-local-ipv6) nil)
+      (if has-v6 6 2)))
+
+  ;; Construct a v5 NetInterfaceSpec carrying explicit wl_ifc_flags and optional IPv4/IPv6 blocks.
+  (def make-netinterfacespec-v5 ((ifc-id i64) (link-kind i64) (wl-flags i64) (mtu i64)
+                                 (addr str) (prefix-len i64) (gateway str) (ipv6 str)
+                                 (v6-prefix-len i64) (gateway-ipv6 str) (link-local-ipv6 str)) -> NetInterfaceSpec
+    (let ((has-v4 (v5/v5-flag-has-v4-p wl-flags)) (has-v6 (v5/v5-flag-has-v6-p wl-flags)))
+      (make-netinterfacespecrec
+        ifc-id link-kind (if has-v4 addr "") (if has-v4 prefix-len 0) (if has-v4 gateway "") mtu
+        (if has-v6 (make-netinterfacev6ext t ipv6 v6-prefix-len gateway-ipv6 link-local-ipv6) nil) wl-flags)))
+  ;; True iff x is a NetInterfaceSpec record.
+  (def (netinterfacespec-p a) ((x a)) -> bool (netinterfacespecrec-p x))
+  ;; Return ifc-id of NetInterfaceSpec.
+  (def netinterfacespec-ifc-id ((x NetInterfaceSpec)) -> i64 (netinterfacespecrec-ifc-id x))
+  ;; Return link-kind of NetInterfaceSpec.
+  (def netinterfacespec-link-kind ((x NetInterfaceSpec)) -> i64 (netinterfacespecrec-link-kind x))
+  ;; Return 4-byte raw IPv4 address of NetInterfaceSpec.
+  (def netinterfacespec-addr ((x NetInterfaceSpec)) -> str (netinterfacespecrec-addr x))
+  ;; Return IPv4 prefix length of NetInterfaceSpec.
+  (def netinterfacespec-prefix-len ((x NetInterfaceSpec)) -> i64 (netinterfacespecrec-prefix-len x))
+  ;; Return 4-byte raw IPv4 gateway of NetInterfaceSpec.
+  (def netinterfacespec-gateway ((x NetInterfaceSpec)) -> str (netinterfacespecrec-gateway x))
+  ;; Return MTU of NetInterfaceSpec.
+  (def netinterfacespec-mtu ((x NetInterfaceSpec)) -> i64 (netinterfacespecrec-mtu x))
+  ;; Return optional NetInterfaceV6Ext of NetInterfaceSpec.
+  (def netinterfacespec-v6-ext ((x NetInterfaceSpec)) -> (? NetInterfaceV6Ext) (netinterfacespecrec-v6-ext x))
+  ;; Return wl_ifc_flags bitmask of NetInterfaceSpec.
+  (def netinterfacespec-wl-flags ((x NetInterfaceSpec)) -> i64 (netinterfacespecrec-wl-flags x))
+  ;; True iff NetInterfaceSpec carries an active IPv6 extension (has_v6 = 1).
+  (def netinterfacespec-has-v6-p ((x NetInterfaceSpec)) -> bool
+    (let ((ext (netinterfacespecrec-v6-ext x)))
+      (and (not (null ext)) (netinterfacev6ext-has-v6 ext))))
+  ;; True iff NetInterfaceSpec is a wireless row (link_kind in {2, 3} or wl_flags bit 0 set).
+  (def netinterfacespec-is-wireless-p ((x NetInterfaceSpec)) -> bool
+    (v5/v5-is-wireless-row-p (netinterfacespecrec-link-kind x) (netinterfacespecrec-wl-flags x)))
+  ;; True iff NetInterfaceSpec carries static IPv4 addressing (wl_flags bit 1 set).
+  (def netinterfacespec-has-v4-p ((x NetInterfaceSpec)) -> bool
+    (v5/v5-flag-has-v4-p (netinterfacespecrec-wl-flags x)))
+  ;; True iff NetInterfaceSpec is an unauthenticated OWE wireless interface.
+  (def netinterfacespec-owe-p ((x NetInterfaceSpec)) -> bool
+    (v5/v5-flag-owe-p (netinterfacespecrec-wl-flags x)))
+  ;; True iff NetInterfaceSpec uses dynamic WWAN PDN addressing.
+  (def netinterfacespec-dynamic-wwan-p ((x NetInterfaceSpec)) -> bool
+    (v5/v5-flag-dynamic-wwan-p (netinterfacespecrec-wl-flags x)))
+  ;; Raw address: family 4 (4 B) or 6 (16 B).
+  (struct NetAddr (family i64) (bytes str))
+  ;; Certified resolver row (Appendix A.1): DoH (mode 1) or DNS over UDP (mode 2).
+  (struct NetResolverSpec
+    (resolver-id i64) (mode i64) (tls-mode i64) (kex-policy i64) (pin-set-id i64) (host str) (port i64)
+    (path str) (addrs (list NetAddr)))
+  ;; Certified pin set (Appendix A.1): ascending unique 32 B SPKI pins.
+  (struct NetPinSet (pin-set-id i64) (pins (list str)))
+  ;; Certified host-map entry (Appendix A.1): authoritative name -> addresses.
+  (struct NetHostMapEntry (host str) (addrs (list NetAddr)))
+  ;; Certified boot grant row (Appendix A.1, the NetGrantSpec of section 9.1).
+  (struct NetGrantSpec
+    (dom-id i64) (grant-id i64) (cap-kind i64) (op-mask i64) (sink-mask i64) (zone-mask i64)
+    (scheme-mask i64) (tls-mode i64) (kex-policy i64) (pin-set-id i64) (resolver-id i64)
+    (meta-mask i64) (flags i64) (port-min i64) (port-max i64) (max-conns i64) (max-redirects i64)
+    (max-req-bytes i64) (max-resp-bytes i64) (ingress-cls i64) (ingress-sinks i64)
+    (flow-method i64) (flow-path str) (host-pattern str))
+  ;; Internal whole AOSN1 policy carrying base v3/v4 tables plus optional v6 extension.
+  (struct NetPolicyRec
+    (profile i64) (backend i64) (global-flags i64) (aosp1-digest str) (ca-bundle-digest str)
+    (domains (list NetDomainSpec)) (interfaces (list NetInterfaceSpec)) (resolvers (list NetResolverSpec))
+    (pinsets (list NetPinSet)) (hostmap (list NetHostMapEntry)) (grants (list NetGrantSpec))
+    (v6-ext (? v6/NetPolicyV6Ext)))
+  ;; Public NetPolicy type alias preserving all 11-arg v1/v2 callers.
+  (type NetPolicy NetPolicyRec)
+  ;; Construct a v3/v4 NetPolicy with no v6 extension (backwards-compatible 11-arg arity).
+  (def make-netpolicy ((prof i64) (back i64) (gf i64) (aosp1 str) (ca str)
+                       (doms (list NetDomainSpec)) (ifcs (list NetInterfaceSpec))
+                       (rs (list NetResolverSpec)) (pins (list NetPinSet))
+                       (hm (list NetHostMapEntry)) (gs (list NetGrantSpec))) -> NetPolicy
+    (make-netpolicyrec prof back gf aosp1 ca doms ifcs rs pins hm gs nil))
+  ;; Construct an AOSN1 v6 NetPolicy with an explicit NetPolicyV6Ext extension.
+  (def make-netpolicy-v6 ((prof i64) (back i64) (gf i64) (aosp1 str) (ca str)
+                          (doms (list NetDomainSpec)) (ifcs (list NetInterfaceSpec))
+                          (rs (list NetResolverSpec)) (pins (list NetPinSet))
+                          (hm (list NetHostMapEntry)) (gs (list NetGrantSpec))
+                          (v6-ext (? v6/NetPolicyV6Ext))) -> NetPolicy
+    (make-netpolicyrec prof back gf aosp1 ca doms ifcs rs pins hm gs v6-ext))
+  ;; True iff x is a NetPolicy record.
+  (def (netpolicy-p a) ((x a)) -> bool (netpolicyrec-p x))
+  ;; Return profile enum of NetPolicy.
+  (def netpolicy-profile ((x NetPolicy)) -> i64 (netpolicyrec-profile x))
+  ;; Return backend enum of NetPolicy.
+  (def netpolicy-backend ((x NetPolicy)) -> i64 (netpolicyrec-backend x))
+  ;; Return global_flags of NetPolicy.
+  (def netpolicy-global-flags ((x NetPolicy)) -> i64 (netpolicyrec-global-flags x))
+  ;; Return aosp1_digest of NetPolicy.
+  (def netpolicy-aosp1-digest ((x NetPolicy)) -> str (netpolicyrec-aosp1-digest x))
+  ;; Return ca_bundle_digest of NetPolicy.
+  (def netpolicy-ca-bundle-digest ((x NetPolicy)) -> str (netpolicyrec-ca-bundle-digest x))
+  ;; Return domains table of NetPolicy.
+  (def netpolicy-domains ((x NetPolicy)) -> (list NetDomainSpec) (netpolicyrec-domains x))
+  ;; Return interfaces table of NetPolicy.
+  (def netpolicy-interfaces ((x NetPolicy)) -> (list NetInterfaceSpec) (netpolicyrec-interfaces x))
+  ;; Return resolvers table of NetPolicy.
+  (def netpolicy-resolvers ((x NetPolicy)) -> (list NetResolverSpec) (netpolicyrec-resolvers x))
+  ;; Return pinsets table of NetPolicy.
+  (def netpolicy-pinsets ((x NetPolicy)) -> (list NetPinSet) (netpolicyrec-pinsets x))
+  ;; Return hostmap table of NetPolicy.
+  (def netpolicy-hostmap ((x NetPolicy)) -> (list NetHostMapEntry) (netpolicyrec-hostmap x))
+  ;; Return grants table of NetPolicy.
+  (def netpolicy-grants ((x NetPolicy)) -> (list NetGrantSpec) (netpolicyrec-grants x))
+  ;; Return optional NetPolicyV6Ext of NetPolicy.
+  (def netpolicy-v6-ext ((x NetPolicy)) -> (? v6/NetPolicyV6Ext) (netpolicyrec-v6-ext x))
+  ;; True iff NetPolicy has v6_ext_flags bit 7 (allow_hal_admin_resume, V24) set.
+  (def netpolicy-allow-hal-admin-resume-p ((p NetPolicy)) -> bool
+    (let ((ext (netpolicy-v6-ext p))) (and (not (null ext)) (not (fx= (fxand (v6/netpolicyv6ext-v6-ext-flags ext) (v6/V6FLAG-ALLOW-HAL-ADMIN-RESUME)) 0)))))
+  ;; True iff NetPolicy has v6_ext_flags bit 3 (allow_h2_alpn, V22) set.
+  (def netpolicy-allow-h2-alpn-p ((p NetPolicy)) -> bool
+    (let ((ext (netpolicy-v6-ext p))) (and (not (null ext)) (not (fx= (fxand (v6/netpolicyv6ext-v6-ext-flags ext) (v6/V6FLAG-ALLOW-H2-ALPN)) 0)))))
+  ;; Compute total canonical wire version ver(policy) in {3, 4, 5, 6} (v3 Section 2.1, awl-1 v5).
+  (def os-net-policy-ver ((p NetPolicy)) -> i64
+    (if (os-net-policy-is-v5-p p)
+      (AOSN1-VERSION-V5)
+      (v6/os-net-policy-ver (netpolicy-global-flags p)
+                            (policy-has-v6-ifc-p (netpolicy-interfaces p))
+                            (netpolicy-v6-ext p))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Byte / hex / endian helpers
+  ;; ---------------------------------------------------------------------------
+  ;; Build a 4-byte raw IPv4 string from four octets.
+  (def os-net-ipv4-bytes ((a i64) (b i64) (c i64) (d i64)) -> str
+    (let* (((sb !strbuf) (strbuf-new 4))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxand a 255)))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxand b 255)))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxand c 255)))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxand d 255))))
+      (strbuf-to-str sb)))
+  ;; Push n zero bytes to sb.
+  (def- push-zeros ((sb !strbuf) (n i64)) -> !strbuf
+    (if (fx<= n 0) sb (push-zeros (strbuf-push-byte! sb 0) (fx- n 1))))
+  ;; Return 32 zero bytes (all-zero digest sentinel).
+  (def os-net-zero-digest32 () -> str
+    (strbuf-to-str (push-zeros (strbuf-new 32) 32)))
+  ;; True iff digest is all-zero (length 32; single-pass 8x u32 OR, zero loop).
+  (def- zero-digest32-p ((s str)) -> bool
+    (and (fx= (len s) 32)
+         (fx= (fxor (fxor (fxor (bytes-u32-at s 0) (bytes-u32-at s 4))
+                          (fxor (bytes-u32-at s 8) (bytes-u32-at s 12)))
+                    (fxor (fxor (bytes-u32-at s 16) (bytes-u32-at s 20))
+                          (fxor (bytes-u32-at s 24) (bytes-u32-at s 28))))
+              0)))
+  ;; Decode an even-length hex string into raw binary bytes.
+  (def os-net-hex-to-bytes ((hex str)) -> (res/Result str str) (v6/v6-hex-to-bytes hex))
+  ;; True iff raw byte string a is strictly less than b.
+  (def- bytes-lt-p ((a str) (b str)) -> bool (v6/v6-bytes-lt-p a b))
+  ;; Push one u8.
+  (def- push-u8 ((sb !strbuf) (v i64)) -> !strbuf (v6/v6-push-u8 sb v))
+  ;; Push one u16_le.
+  (def- push-u16-le ((sb !strbuf) (v i64)) -> !strbuf (v6/v6-push-u16-le sb v))
+  ;; Push one u32_le.
+  (def- push-u32-le ((sb !strbuf) (v i64)) -> !strbuf (v6/v6-push-u32-le sb v))
+  ;; Push one u64_le.
+  (def- push-u64-le ((sb !strbuf) (v i64)) -> !strbuf (v6/v6-push-u64-le sb v))
+  ;; Push enc_str(s) = u16_le(len) || bytes.
+  (def- push-enc-str ((sb !strbuf) (s str)) -> !strbuf
+    (strbuf-push-str! (push-u16-le sb (len s)) s))
+  ;; Read one u8 at off.
+  (def- read-u8 ((w str) (off i64)) -> i64 (v6/v6-read-u8 w off))
+  ;; Read one u16_le at off.
+  (def- read-u16-le ((w str) (off i64)) -> i64 (v6/v6-read-u16-le w off))
+  ;; Read one u32_le at off.
+  (def- read-u32-le ((w str) (off i64)) -> i64 (v6/v6-read-u32-le w off))
+  ;; Read u64_le; returns -1 if top bits exceed 52-bit safe range.
+  (def- read-u64-le-checked ((w str) (off i64)) -> i64 (v6/v6-read-u64-le-checked w off))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. AOSN1 Wire Encoder (section 9.1, version 3)
+  ;; ---------------------------------------------------------------------------
+  ;; Encode list of NetAddr rows.
+  (def- enc-addrs ((sb !strbuf) (xs (list NetAddr))) -> !strbuf
+    (if (null xs)
+      sb
+      (let* ((a (car xs))
+             ((sb1 !strbuf) (strbuf-push-str! (push-u8 sb (netaddr-family a)) (netaddr-bytes a))))
+        (enc-addrs sb1 (cdr xs)))))
+  ;; Encode domain rows.
+  (def- enc-domains ((sb !strbuf) (xs (list NetDomainSpec))) -> !strbuf
+    (if (null xs)
+      sb
+      (let* ((d (car xs))
+             ((sb1 !strbuf) (push-u8 (push-u8 (push-u64-le sb (netdomainspec-dom-id d))
+                                              (if (netdomainspec-untrusted d) 1 0))
+                                     (if (netdomainspec-net-recv-ok d) 1 0))))
+        (enc-domains sb1 (cdr xs)))))
+  ;; True iff at least one interface row is wireless (link_kind in {2, 3} or wl_flags bit 0 set).
+  (def- policy-has-wireless-ifc-p ((xs (list NetInterfaceSpec))) -> bool
+    (cond ((null xs) nil) ((netinterfacespec-is-wireless-p (car xs)) t) (t (policy-has-wireless-ifc-p (cdr xs)))))
+  ;; True iff policy p selects canonical AOSN1 version 5 (non-v6, allow_wireless = 1, >= 1 wireless row).
+  (def os-net-policy-is-v5-p ((p NetPolicy)) -> bool
+    (and (not (v6/netpolicyv6ext-active-p (netpolicy-v6-ext p)))
+         (v5/v5-needs-v5-p (netpolicy-global-flags p) (policy-has-wireless-ifc-p (netpolicy-interfaces p)))))
+  ;; Convert NetInterfaceSpec to NetInterfaceV5Wire for v5 encoding and wire-width checks.
+  (def- ifc-to-v5-wire ((ifc NetInterfaceSpec)) -> v5/NetInterfaceV5Wire
+    (let ((ext (netinterfacespec-v6-ext ifc)))
+      (if (and (not (null ext)) (netinterfacev6ext-has-v6 ext))
+        (v5/make-netinterfacev5wire
+          (netinterfacespec-ifc-id ifc) (netinterfacespec-link-kind ifc) (netinterfacespec-wl-flags ifc)
+          (netinterfacespec-mtu ifc) (netinterfacespec-addr ifc) (netinterfacespec-prefix-len ifc)
+          (netinterfacespec-gateway ifc) (netinterfacev6ext-ipv6 ext) (netinterfacev6ext-v6-prefix-len ext)
+          (netinterfacev6ext-gateway-ipv6 ext) (netinterfacev6ext-link-local-ipv6 ext))
+        (v5/make-netinterfacev5wire
+          (netinterfacespec-ifc-id ifc) (netinterfacespec-link-kind ifc) (netinterfacespec-wl-flags ifc)
+          (netinterfacespec-mtu ifc) (netinterfacespec-addr ifc) (netinterfacespec-prefix-len ifc)
+          (netinterfacespec-gateway ifc) "" 0 "" ""))))
+  ;; Encode interface rows in canonical version 5 via os.net_profiles_v5.
+  (def- enc-interfaces-v5 ((sb !strbuf) (xs (list NetInterfaceSpec))) -> !strbuf
+    (if (null xs) sb (enc-interfaces-v5 (v5/v5-encode-row sb (ifc-to-v5-wire (car xs))) (cdr xs))))
+  ;; True iff at least one interface row carries has_v6 = 1 (determines canonical version 4 vs 3).
+  (def- policy-has-v6-ifc-p ((xs (list NetInterfaceSpec))) -> bool
+    (cond
+      ((null xs) nil)
+      ((netinterfacespec-has-v6-p (car xs)) t)
+      (t (policy-has-v6-ifc-p (cdr xs)))))
+  ;; Encode interface rows in canonical version 3 (13 B each) or version 4 (14 B / 63 B each).
+  (def- enc-interfaces ((sb !strbuf) (xs (list NetInterfaceSpec)) (is-v4 bool)) -> !strbuf
+    (if (null xs)
+      sb
+      (let* ((ifc (car xs))
+             ((sb1 !strbuf)
+              (push-u16-le
+                (strbuf-push-str!
+                  (push-u8
+                    (strbuf-push-str!
+                      (push-u8 (push-u8 sb (netinterfacespec-ifc-id ifc))
+                               (netinterfacespec-link-kind ifc))
+                      (netinterfacespec-addr ifc))
+                    (netinterfacespec-prefix-len ifc))
+                  (netinterfacespec-gateway ifc))
+                (netinterfacespec-mtu ifc))))
+        (if (not is-v4)
+          (enc-interfaces sb1 (cdr xs) nil)
+          (let ((ext (netinterfacespec-v6-ext ifc)))
+            (if (or (null ext) (not (netinterfacev6ext-has-v6 ext)))
+              (enc-interfaces (push-u8 sb1 0) (cdr xs) t)
+              (let* (((sb2 !strbuf)
+                      (strbuf-push-str!
+                        (strbuf-push-str!
+                          (push-u8
+                            (strbuf-push-str! (push-u8 sb1 1) (netinterfacev6ext-ipv6 ext))
+                            (netinterfacev6ext-v6-prefix-len ext))
+                          (netinterfacev6ext-gateway-ipv6 ext))
+                        (netinterfacev6ext-link-local-ipv6 ext))))
+                (enc-interfaces sb2 (cdr xs) t))))))))
+  ;; Encode resolver rows.
+  (def- enc-resolvers ((sb !strbuf) (xs (list NetResolverSpec))) -> !strbuf
+    (if (null xs)
+      sb
+      (let* ((r (car xs))
+             ((sb1 !strbuf)
+              (enc-addrs
+                (push-u8
+                  (push-enc-str
+                    (push-u16-le
+                      (push-enc-str
+                        (push-u32-le
+                          (push-u8
+                            (push-u8
+                              (push-u8
+                                (push-u32-le sb (netresolverspec-resolver-id r))
+                                (netresolverspec-mode r))
+                              (netresolverspec-tls-mode r))
+                            (netresolverspec-kex-policy r))
+                          (netresolverspec-pin-set-id r))
+                        (netresolverspec-host r))
+                      (netresolverspec-port r))
+                    (netresolverspec-path r))
+                  (len (netresolverspec-addrs r)))
+                (netresolverspec-addrs r))))
+        (enc-resolvers sb1 (cdr xs)))))
+  ;; Push list of 32-byte pins.
+  (def- enc-pins ((sb !strbuf) (ps (list str))) -> !strbuf
+    (if (null ps) sb (enc-pins (strbuf-push-str! sb (car ps)) (cdr ps))))
+  ;; Encode pinset rows.
+  (def- enc-pinsets ((sb !strbuf) (xs (list NetPinSet))) -> !strbuf
+    (if (null xs)
+      sb
+      (let* ((ps (car xs))
+             ((sb1 !strbuf) (enc-pins (push-u8 (push-u32-le sb (netpinset-pin-set-id ps))
+                                               (len (netpinset-pins ps)))
+                                      (netpinset-pins ps))))
+        (enc-pinsets sb1 (cdr xs)))))
+  ;; Encode hostmap rows.
+  (def- enc-hostmap ((sb !strbuf) (xs (list NetHostMapEntry))) -> !strbuf
+    (if (null xs)
+      sb
+      (let* ((h (car xs))
+             ((sb1 !strbuf) (enc-addrs (push-u8 (push-enc-str sb (nethostmapentry-host h))
+                                                (len (nethostmapentry-addrs h)))
+                                       (nethostmapentry-addrs h))))
+        (enc-hostmap sb1 (cdr xs)))))
+  ;; Encode one grant row.
+  (def- enc-one-grant ((sb !strbuf) (g NetGrantSpec)) -> !strbuf
+    (let* (((s1 !strbuf) (push-u32-le (push-u64-le sb (netgrantspec-dom-id g)) (netgrantspec-grant-id g)))
+           ((s2 !strbuf) (push-u8 (push-u8 (push-u8 (push-u8 s1 (netgrantspec-cap-kind g))
+                                                    (netgrantspec-op-mask g))
+                                           (netgrantspec-sink-mask g))
+                                  (netgrantspec-zone-mask g)))
+           ((s3 !strbuf) (push-u8 (push-u8 (push-u8 s2 (netgrantspec-scheme-mask g))
+                                           (netgrantspec-tls-mode g))
+                                  (netgrantspec-kex-policy g)))
+           ((s4 !strbuf) (push-u32-le (push-u32-le s3 (netgrantspec-pin-set-id g)) (netgrantspec-resolver-id g)))
+           ((s5 !strbuf) (push-u8 (push-u8 s4 (netgrantspec-meta-mask g)) (netgrantspec-flags g)))
+           ((s6 !strbuf) (push-u16-le (push-u16-le (push-u16-le s5 (netgrantspec-port-min g))
+                                                   (netgrantspec-port-max g))
+                                      (netgrantspec-max-conns g)))
+           ((s7 !strbuf) (push-u64-le (push-u64-le (push-u8 s6 (netgrantspec-max-redirects g))
+                                                   (netgrantspec-max-req-bytes g))
+                                      (netgrantspec-max-resp-bytes g)))
+           ((s8 !strbuf) (push-u8 (push-u8 (push-u8 s7 (netgrantspec-ingress-cls g))
+                                           (netgrantspec-ingress-sinks g))
+                                  (netgrantspec-flow-method g))))
+      (push-enc-str (push-enc-str s8 (netgrantspec-flow-path g)) (netgrantspec-host-pattern g))))
+  ;; Encode grant rows.
+  (def- enc-grants ((sb !strbuf) (xs (list NetGrantSpec))) -> !strbuf
+    (if (null xs) sb (enc-grants (enc-one-grant sb (car xs)) (cdr xs))))
+
+  ;; True iff 0 <= v <= maxv (the field fits its wire width; encoder and struct validator both use it).
+  (def- fits-p ((v i64) (maxv i64)) -> bool
+    (and (fx>= v 0) (fx<= v maxv)))
+
+  ;; True iff every NetAddr has family 4 with 4 bytes or family 6 with 16 bytes.
+  (def- addrs-wire-ok-p ((xs (list NetAddr))) -> bool
+    (if (null xs)
+      t
+      (let* ((a (car xs)) (f (netaddr-family a)) (bl (len (netaddr-bytes a))))
+        (and (or (and (fx= f 4) (fx= bl 4)) (and (fx= f 6) (fx= bl 16)))
+             (addrs-wire-ok-p (cdr xs))))))
+
+  ;; True iff every domain row fits the wire (u64 dom_id within the 52-bit decoder range).
+  (def- domains-wire-ok-p ((xs (list NetDomainSpec))) -> bool
+    (if (null xs)
+      t
+      (and (fits-p (netdomainspec-dom-id (car xs)) (acc-max-id)) (domains-wire-ok-p (cdr xs)))))
+
+  ;; True iff every interface row fits the wire (v3/v4 IPv4+IPv6 widths or v5 wire widths).
+  (def- ifcs-wire-ok-p ((xs (list NetInterfaceSpec)) (is-v5 bool)) -> bool
+    (if (null xs)
+      t
+      (let ((ifc (car xs)))
+        (if is-v5
+          (and (v5/v5-wire-row-ok-p (ifc-to-v5-wire ifc)) (ifcs-wire-ok-p (cdr xs) t))
+          (let* ((ext (netinterfacespec-v6-ext ifc))
+                 (wlf (netinterfacespec-wl-flags ifc))
+                 (v6-ok (if (or (null ext) (not (netinterfacev6ext-has-v6 ext)))
+                          (fx= wlf 2)
+                          (and (fx= wlf 6)
+                               (fx= (len (netinterfacev6ext-ipv6 ext)) 16)
+                               (fits-p (netinterfacev6ext-v6-prefix-len ext) 255)
+                               (fx= (len (netinterfacev6ext-gateway-ipv6 ext)) 16)
+                               (fx= (len (netinterfacev6ext-link-local-ipv6 ext)) 16)))))
+            (and (fits-p (netinterfacespec-ifc-id ifc) 255)
+                 (fits-p (netinterfacespec-link-kind ifc) 255)
+                 (fits-p (netinterfacespec-prefix-len ifc) 255)
+                 (fits-p (netinterfacespec-mtu ifc) 65535)
+                 (fx= (len (netinterfacespec-addr ifc)) 4)
+                 (fx= (len (netinterfacespec-gateway ifc)) 4)
+                 v6-ok
+                 (ifcs-wire-ok-p (cdr xs) nil)))))))
+
+  ;; True iff every pin is exactly 32 bytes.
+  (def- pins-wire-ok-p ((ps (list str))) -> bool
+    (if (null ps) t (and (fx= (len (car ps)) 32) (pins-wire-ok-p (cdr ps)))))
+
+  ;; True iff every pin set fits the wire (u32 id, u8 pin_count, 32 B pins).
+  (def- pinsets-wire-ok-p ((xs (list NetPinSet))) -> bool
+    (if (null xs)
+      t
+      (and (fits-p (netpinset-pin-set-id (car xs)) 4294967295)
+           (fx<= (len (netpinset-pins (car xs))) 255)
+           (pins-wire-ok-p (netpinset-pins (car xs)))
+           (pinsets-wire-ok-p (cdr xs)))))
+
+  ;; True iff every resolver row fits the wire (u32 ids, u8 enums, u16 port, enc_str, u8 addr_count).
+  (def- resolvers-wire-ok-p ((xs (list NetResolverSpec))) -> bool
+    (if (null xs)
+      t
+      (let ((r (car xs)))
+        (and (fits-p (netresolverspec-resolver-id r) 4294967295)
+             (fits-p (netresolverspec-mode r) 255)
+             (fits-p (netresolverspec-tls-mode r) 255)
+             (fits-p (netresolverspec-kex-policy r) 255)
+             (fits-p (netresolverspec-pin-set-id r) 4294967295)
+             (fits-p (netresolverspec-port r) 65535)
+             (fx<= (len (netresolverspec-host r)) 65535)
+             (fx<= (len (netresolverspec-path r)) 65535)
+             (fx<= (len (netresolverspec-addrs r)) 255)
+             (addrs-wire-ok-p (netresolverspec-addrs r))
+             (resolvers-wire-ok-p (cdr xs))))))
+
+  ;; True iff every host-map entry fits the wire (enc_str host, u8 addr_count, valid addresses).
+  (def- hostmap-wire-ok-p ((xs (list NetHostMapEntry))) -> bool
+    (if (null xs)
+      t
+      (let ((h (car xs)))
+        (and (fx<= (len (nethostmapentry-host h)) 65535)
+             (fx<= (len (nethostmapentry-addrs h)) 255)
+             (addrs-wire-ok-p (nethostmapentry-addrs h))
+             (hostmap-wire-ok-p (cdr xs))))))
+
+  ;; True iff the u8 fields of grant g all fit one byte.
+  (def- grant-u8s-ok-p ((g NetGrantSpec)) -> bool
+    (and (fits-p (netgrantspec-cap-kind g) 255) (fits-p (netgrantspec-op-mask g) 255)
+         (fits-p (netgrantspec-sink-mask g) 255) (fits-p (netgrantspec-zone-mask g) 255)
+         (fits-p (netgrantspec-scheme-mask g) 255) (fits-p (netgrantspec-tls-mode g) 255)
+         (fits-p (netgrantspec-kex-policy g) 255) (fits-p (netgrantspec-meta-mask g) 255)
+         (fits-p (netgrantspec-flags g) 255) (fits-p (netgrantspec-max-redirects g) 255)
+         (fits-p (netgrantspec-ingress-cls g) 255) (fits-p (netgrantspec-ingress-sinks g) 255)
+         (fits-p (netgrantspec-flow-method g) 255)))
+
+  ;; True iff every grant row fits the wire (u64, u32, u16, u8 widths and enc_str lengths).
+  (def- grants-wire-ok-p ((xs (list NetGrantSpec))) -> bool
+    (if (null xs)
+      t
+      (let ((g (car xs)))
+        (and (fits-p (netgrantspec-dom-id g) (acc-max-id))
+             (fits-p (netgrantspec-grant-id g) 4294967295)
+             (fits-p (netgrantspec-pin-set-id g) 4294967295)
+             (fits-p (netgrantspec-resolver-id g) 4294967295)
+             (fits-p (netgrantspec-port-min g) 65535)
+             (fits-p (netgrantspec-port-max g) 65535)
+             (fits-p (netgrantspec-max-conns g) 65535)
+             (fits-p (netgrantspec-max-req-bytes g) (acc-max-id))
+             (fits-p (netgrantspec-max-resp-bytes g) (acc-max-id))
+             (grant-u8s-ok-p g)
+             (fx<= (len (netgrantspec-flow-path g)) 65535)
+             (fx<= (len (netgrantspec-host-pattern g)) 65535)
+             (grants-wire-ok-p (cdr xs))))))
+
+  ;; True iff the header fields and table counts of p fit their wire widths.
+  (def- header-wire-ok-p ((p NetPolicy)) -> bool
+    (and (fits-p (netpolicy-profile p) 255) (fits-p (netpolicy-backend p) 255)
+         (fits-p (netpolicy-global-flags p) 255)
+         (fx<= (len (netpolicy-domains p)) 65535) (fx<= (len (netpolicy-interfaces p)) 65535)
+         (fx<= (len (netpolicy-resolvers p)) 65535) (fx<= (len (netpolicy-pinsets p)) 65535)
+         (fx<= (len (netpolicy-hostmap p)) 65535) (fx<= (len (netpolicy-grants p)) 65535)))
+
+  ;; Encode NetPolicy into canonical AOSN1 version 3 wire bytes (section 9.1). Every integer is checked
+  ;; against its wire width first (an out-of-width value is ERR_ARG, never silently truncated), so the
+  ;; bytes always decode back to exactly the struct that was encoded.
+  (def os-net-policy-encode ((p NetPolicy)) -> (res/Result str str)
+    (let* ((ver (os-net-policy-ver p))
+           (is-v5 (fx= ver (AOSN1-VERSION-V5)))
+           (is-v6 (fx= ver (AOSN1-VERSION-V6)))
+           (allow-wl (not (fx= (fxand (netpolicy-global-flags p) (GFLAG-ALLOW-WIRELESS)) 0)))
+           (any-wl (policy-has-wireless-ifc-p (netpolicy-interfaces p))))
+      (cond
+        ((not (fx= (len (netpolicy-aosp1-digest p)) 32))
+         (res/Err "ERR_ARG: aosp1_digest must be 32 bytes"))
+        ((not (fx= (len (netpolicy-ca-bundle-digest p)) 32))
+         (res/Err "ERR_ARG: ca_bundle_digest must be 32 bytes"))
+        ((and (not is-v6) allow-wl (not any-wl))
+         (res/Err "ERR_ARG: V1 allow_wireless requires >= 1 wireless interface"))
+        ((and (not is-v6) (not allow-wl) any-wl)
+         (res/Err "ERR_ARG: V1 wireless interface requires allow_wireless"))
+        ((not (header-wire-ok-p p)) (res/Err "ERR_ARG: V2 header field or table count exceeds wire width"))
+        ((not (domains-wire-ok-p (netpolicy-domains p))) (res/Err "ERR_ARG: V2 domain dom_id exceeds wire width"))
+        ((not (grants-wire-ok-p (netpolicy-grants p))) (res/Err "ERR_ARG: V2 grant field exceeds wire width"))
+        ((not (ifcs-wire-ok-p (netpolicy-interfaces p) is-v5))
+         (res/Err "ERR_ARG: V2 interface field exceeds wire width"))
+        ((not (resolvers-wire-ok-p (netpolicy-resolvers p)))
+         (res/Err "ERR_ARG: invalid resolver wire field"))
+        ((not (pinsets-wire-ok-p (netpolicy-pinsets p)))
+         (res/Err "ERR_ARG: invalid pinset wire field"))
+        ((not (hostmap-wire-ok-p (netpolicy-hostmap p)))
+         (res/Err "ERR_ARG: invalid hostmap wire field"))
+        ((not (v6/v6-wire-ok-p (netpolicy-v6-ext p)))
+         (res/Err "ERR_ARG: V16 invalid v6 extension wire field"))
+        (t
+         (let* ((is-v4 (or (fx= ver (AOSN1-VERSION-V4)) is-v6))
+                (ext0 (netpolicy-v6-ext p))
+                (ext (if (null ext0) (v6/make-netpolicyv6ext-empty) ext0))
+                (is-wl-v6 (and is-v6 allow-wl))
+                (ic (if is-wl-v6 (len (v6/netpolicyv6ext-v5-interfaces ext)) (len (netpolicy-interfaces p))))
+                ((sb !strbuf) (strbuf-new 256))
+                ((sb !strbuf) (strbuf-push-str! sb (AOSN1-MAGIC)))
+                ((sb !strbuf) (push-u16-le sb ver))
+                ((sb !strbuf) (push-u8 sb (netpolicy-profile p)))
+                ((sb !strbuf) (push-u8 sb (netpolicy-backend p)))
+                ((sb !strbuf) (push-u8 sb (netpolicy-global-flags p)))
+                ((sb !strbuf) (strbuf-push-str! sb (netpolicy-aosp1-digest p)))
+                ((sb !strbuf) (strbuf-push-str! sb (netpolicy-ca-bundle-digest p)))
+                ((sb !strbuf) (push-u16-le sb (len (netpolicy-domains p))))
+                ((sb !strbuf) (push-u16-le sb ic))
+                ((sb !strbuf) (push-u16-le sb (len (netpolicy-resolvers p))))
+                ((sb !strbuf) (push-u16-le sb (len (netpolicy-pinsets p))))
+                ((sb !strbuf) (push-u16-le sb (len (netpolicy-hostmap p))))
+                ((sb !strbuf) (push-u16-le sb (len (netpolicy-grants p))))
+                ((sb !strbuf) (if is-v6 (v6/v6-header-ext-encode sb ext) sb))
+                ((sb !strbuf) (enc-domains sb (netpolicy-domains p)))
+                ((sb !strbuf)
+                 (cond
+                   (is-wl-v6 (v6/enc-v5-interfaces sb (v6/netpolicyv6ext-v5-interfaces ext)))
+                   (is-v5 (enc-interfaces-v5 sb (netpolicy-interfaces p)))
+                   (t (enc-interfaces sb (netpolicy-interfaces p) is-v4))))
+                ((sb !strbuf) (enc-resolvers sb (netpolicy-resolvers p)))
+                ((sb !strbuf) (enc-pinsets sb (netpolicy-pinsets p)))
+                ((sb !strbuf) (enc-hostmap sb (netpolicy-hostmap p)))
+                ((sb !strbuf) (enc-grants sb (netpolicy-grants p)))
+                ((sb !strbuf) (if is-v6 (v6/enc-listen-grants sb (v6/netpolicyv6ext-listen-grants ext)) sb))
+                ((sb !strbuf) (if is-v6 (v6/enc-loopback-binds sb (v6/netpolicyv6ext-loopback-binds ext)) sb))
+                (out (strbuf-to-str sb)))
+           (if (fx> (len out) (AOSN1-MAX-WIRE-BYTES))
+             (res/Err "ERR_SIZE: encoded AOSN1 exceeds 65536 B")
+             (res/Ok out)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. AOSN1 Wire Decoder (section 9.1, V1 framing)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Decode length-prefixed string at off; returns Result (str . next-off) str.
+  (def- dec-str ((w str) (off i64) (n i64)) -> (res/Result (pair str i64) str)
+    (if (fx> (fx+ off 2) n)
+      (res/Err "ERR_CORRUPT: truncated string length")
+      (let* ((slen (read-u16-le w off))
+             (s0 (fx+ off 2))
+             (s1 (fx+ s0 slen)))
+        (if (fx> s1 n)
+          (res/Err "ERR_CORRUPT: truncated string bytes")
+          (res/Ok (cons (sub w s0 s1) s1))))))
+
+  ;; Decode count NetAddr entries.
+  (def- dec-addrs ((w str) (off i64) (n i64) (cnt i64) (acc (list NetAddr))) -> (res/Result (pair (list NetAddr) i64) str)
+    (cond
+      ((fx<= cnt 0) (res/Ok (cons (reverse acc) off)))
+      ((fx>= off n) (res/Err "ERR_CORRUPT: truncated addr family"))
+      (t
+       (let* ((fam (read-u8 w off))
+              (alen (cond ((fx= fam 4) 4) ((fx= fam 6) 16) (t -1))))
+         (cond
+           ((fx< alen 0) (res/Err "ERR_ARG: invalid addr family"))
+           ((fx> (fx+ off (fx+ 1 alen)) n) (res/Err "ERR_CORRUPT: truncated addr bytes"))
+           (t (dec-addrs w (fx+ off (fx+ 1 alen)) n (fx- cnt 1)
+                         (cons (make-netaddr fam (sub w (fx+ off 1) (fx+ off (fx+ 1 alen)))) acc))))))))
+
+  ;; Decode count NetDomainSpec rows.
+  (def- dec-domains ((w str) (off i64) (n i64) (cnt i64) (acc (list NetDomainSpec))) -> (res/Result (pair (list NetDomainSpec) i64) str)
+    (cond
+      ((fx<= cnt 0) (res/Ok (cons (reverse acc) off)))
+      ((fx> (fx+ off 10) n) (res/Err "ERR_CORRUPT: truncated domain row"))
+      (t
+       (let ((did (read-u64-le-checked w off))
+             (untr (read-u8 w (fx+ off 8)))
+             (recv (read-u8 w (fx+ off 9))))
+         (cond
+           ((fx< did 0) (res/Err "ERR_ARG: domain dom_id out of range"))
+           ((or (fx> untr 1) (fx> recv 1)) (res/Err "ERR_ARG: domain bool flag out of range"))
+           (t (dec-domains w (fx+ off 10) n (fx- cnt 1)
+                           (cons (make-netdomainspec did (fx= untr 1) (fx= recv 1)) acc))))))))
+
+  ;; Decode count NetInterfaceSpec rows for wire version 3 (is-v4 = nil) or version 4 (is-v4 = t).
+  (def- dec-interfaces ((w str) (off i64) (n i64) (cnt i64) (is-v4 bool)
+                        (acc (list NetInterfaceSpec))) -> (res/Result (pair (list NetInterfaceSpec) i64) str)
+    (cond
+      ((fx<= cnt 0) (res/Ok (cons (reverse acc) off)))
+      ((fx> (fx+ off 13) n) (res/Err "ERR_CORRUPT: truncated interface row"))
+      (t
+       (let ((iid (read-u8 w off))
+             (lk (read-u8 w (fx+ off 1)))
+             (addr (sub w (fx+ off 2) (fx+ off 6)))
+             (plen (read-u8 w (fx+ off 6)))
+             (gw (sub w (fx+ off 7) (fx+ off 11)))
+             (mtu (read-u16-le w (fx+ off 11))))
+         (cond
+           ((not is-v4)
+            (dec-interfaces w (fx+ off 13) n (fx- cnt 1) nil
+                            (cons (make-netinterfacespec iid lk addr plen gw mtu) acc)))
+           ((fx>= (fx+ off 13) n)
+            (res/Err "ERR_CORRUPT: truncated v4 interface has_v6"))
+           (t
+            (let ((hv6 (read-u8 w (fx+ off 13))))
+              (cond
+                ((fx= hv6 0)
+                 (dec-interfaces w (fx+ off 14) n (fx- cnt 1) t
+                                 (cons (make-netinterfacespec iid lk addr plen gw mtu) acc)))
+                ((fx= hv6 1)
+                 (if (fx> (fx+ off 63) n)
+                   (res/Err "ERR_CORRUPT: truncated v4 interface ipv6 fields")
+                   (let ((v6 (sub w (fx+ off 14) (fx+ off 30)))
+                         (v6p (read-u8 w (fx+ off 30)))
+                         (gw6 (sub w (fx+ off 31) (fx+ off 47)))
+                         (ll6 (sub w (fx+ off 47) (fx+ off 63))))
+                     (dec-interfaces w (fx+ off 63) n (fx- cnt 1) t
+                                     (cons (make-netinterfacespec-v4
+                                             iid lk addr plen gw mtu t v6 v6p gw6 ll6)
+                                           acc)))))
+                (t (res/Err "ERR_ARG: V1 interface has_v6 must be 0 or 1"))))))))))
+
+  ;; Decode count NetInterfaceSpec_v5 rows via os.net_profiles_v5.
+  (def- dec-interfaces-v5 ((w str) (off i64) (n i64) (cnt i64)
+                           (acc (list NetInterfaceSpec))) -> (res/Result (pair (list NetInterfaceSpec) i64) str)
+    (if (fx<= cnt 0)
+      (res/Ok (cons (reverse acc) off))
+      (let ((rr (v5/v5-decode-row w off n)))
+        (if (res/err-p rr)
+          (res/Err (res/err-err rr))
+          (let* ((pr (res/ok-val rr)) (r (car pr))
+                 (ifc (make-netinterfacespec-v5 (v5/netinterfacev5wire-ifc-id r) (v5/netinterfacev5wire-link-kind r)
+                        (v5/netinterfacev5wire-wl-flags r) (v5/netinterfacev5wire-mtu r)
+                        (v5/netinterfacev5wire-ipv4 r) (v5/netinterfacev5wire-prefix-len r)
+                        (v5/netinterfacev5wire-gateway-ipv4 r) (v5/netinterfacev5wire-ipv6 r)
+                        (v5/netinterfacev5wire-v6-prefix-len r) (v5/netinterfacev5wire-gateway-ipv6 r)
+                        (v5/netinterfacev5wire-link-local-ipv6 r))))
+            (dec-interfaces-v5 w (cdr pr) n (fx- cnt 1) (cons ifc acc)))))))
+
+  ;; Decode count NetResolverSpec rows.
+  (def- dec-resolvers ((w str) (off i64) (n i64) (cnt i64) (acc (list NetResolverSpec))) -> (res/Result (pair (list NetResolverSpec) i64) str)
+    (cond
+      ((fx<= cnt 0) (res/Ok (cons (reverse acc) off)))
+      ((fx> (fx+ off 11) n)
+       (res/Err "ERR_CORRUPT: truncated resolver header"))
+      (t
+       (let* ((rid (read-u32-le w off))
+              (mode (read-u8 w (fx+ off 4)))
+              (tls (read-u8 w (fx+ off 5)))
+              (kex (read-u8 w (fx+ off 6)))
+              (psid (read-u32-le w (fx+ off 7)))
+              (hr (dec-str w (fx+ off 11) n)))
+         (if (res/err-p hr)
+           (res/Err (res/err-err hr))
+           (let* ((host (car (res/ok-val hr)))
+                  (o1 (cdr (res/ok-val hr))))
+             (if (fx> (fx+ o1 2) n)
+               (res/Err "ERR_CORRUPT: truncated resolver port")
+               (let* ((port (read-u16-le w o1))
+                      (pr (dec-str w (fx+ o1 2) n)))
+                 (if (res/err-p pr)
+                   (res/Err (res/err-err pr))
+                   (let* ((path (car (res/ok-val pr)))
+                          (o2 (cdr (res/ok-val pr))))
+                     (if (fx>= o2 n)
+                       (res/Err "ERR_CORRUPT: truncated resolver addr_count")
+                       (let* ((ac (read-u8 w o2))
+                              (ar (dec-addrs w (fx+ o2 1) n ac nil)))
+                         (if (res/err-p ar)
+                           (res/Err (res/err-err ar))
+                           (dec-resolvers
+                             w (cdr (res/ok-val ar)) n (fx- cnt 1)
+                             (cons (make-netresolverspec rid mode tls kex psid host port path (car (res/ok-val ar)))
+                                   acc)))))))))))))))
+
+  ;; Decode count 32-byte pins.
+  (def- dec-pins ((w str) (off i64) (n i64) (cnt i64) (acc (list str))) -> (res/Result (pair (list str) i64) str)
+    (cond
+      ((fx<= cnt 0) (res/Ok (cons (reverse acc) off)))
+      ((fx> (fx+ off 32) n) (res/Err "ERR_CORRUPT: truncated pin bytes"))
+      (t
+       (dec-pins w (fx+ off 32) n (fx- cnt 1) (cons (sub w off (fx+ off 32)) acc)))))
+
+  ;; Decode count NetPinSet rows.
+  (def- dec-pinsets ((w str) (off i64) (n i64) (cnt i64) (acc (list NetPinSet))) -> (res/Result (pair (list NetPinSet) i64) str)
+    (cond
+      ((fx<= cnt 0) (res/Ok (cons (reverse acc) off)))
+      ((fx> (fx+ off 5) n) (res/Err "ERR_CORRUPT: truncated pinset header"))
+      (t
+       (let* ((pid (read-u32-le w off))
+              (pc (read-u8 w (fx+ off 4)))
+              (pr (dec-pins w (fx+ off 5) n pc nil)))
+         (if (res/err-p pr)
+           (res/Err (res/err-err pr))
+           (dec-pinsets w (cdr (res/ok-val pr)) n (fx- cnt 1)
+                        (cons (make-netpinset pid (car (res/ok-val pr))) acc)))))))
+
+  ;; Decode count NetHostMapEntry rows.
+  (def- dec-hostmap ((w str) (off i64) (n i64) (cnt i64) (acc (list NetHostMapEntry)))
+    -> (res/Result (pair (list NetHostMapEntry) i64) str)
+    (if (fx<= cnt 0)
+      (res/Ok (cons (reverse acc) off))
+      (let ((hr (dec-str w off n)))
+        (if (res/err-p hr)
+          (res/Err (res/err-err hr))
+          (let* ((host (car (res/ok-val hr)))
+                 (o1 (cdr (res/ok-val hr))))
+            (if (fx>= o1 n)
+              (res/Err "ERR_CORRUPT: truncated hostmap addr_count")
+              (let* ((ac (read-u8 w o1))
+                     (ar (dec-addrs w (fx+ o1 1) n ac nil)))
+                (if (res/err-p ar)
+                  (res/Err (res/err-err ar))
+                  (dec-hostmap w (cdr (res/ok-val ar)) n (fx- cnt 1)
+                               (cons (make-nethostmapentry host (car (res/ok-val ar))) acc))))))))))
+
+  ;; Decode one NetGrantSpec row at off.
+  (def- dec-one-grant ((w str) (off i64) (n i64)) -> (res/Result (pair NetGrantSpec i64) str)
+    (if (fx> (fx+ off 56) n)
+      (res/Err "ERR_CORRUPT: truncated grant row")
+      (let* ((dom (read-u64-le-checked w off))
+             (gid (read-u32-le w (fx+ off 8)))
+             (kind (read-u8 w (fx+ off 12)))
+             (ops (read-u8 w (fx+ off 13)))
+             (sinks (read-u8 w (fx+ off 14)))
+             (zones (read-u8 w (fx+ off 15)))
+             (schemes (read-u8 w (fx+ off 16)))
+             (tls (read-u8 w (fx+ off 17)))
+             (kex (read-u8 w (fx+ off 18)))
+             (psid (read-u32-le w (fx+ off 19)))
+             (rid (read-u32-le w (fx+ off 23)))
+             (meta (read-u8 w (fx+ off 27)))
+             (flags (read-u8 w (fx+ off 28)))
+             (pmin (read-u16-le w (fx+ off 29)))
+             (pmax (read-u16-le w (fx+ off 31)))
+             (conns (read-u16-le w (fx+ off 33)))
+             (redir (read-u8 w (fx+ off 35)))
+             (reqb (read-u64-le-checked w (fx+ off 36)))
+             (respb (read-u64-le-checked w (fx+ off 44)))
+             (icls (read-u8 w (fx+ off 52)))
+             (isinks (read-u8 w (fx+ off 53)))
+             (fmeth (read-u8 w (fx+ off 54))))
+        (if (or (fx< dom 0) (fx< reqb 0) (fx< respb 0))
+          (res/Err "ERR_ARG: grant u64 field out of range")
+          (let ((fpr (dec-str w (fx+ off 55) n)))
+            (if (res/err-p fpr)
+              (res/Err (res/err-err fpr))
+              (let* ((fpath (car (res/ok-val fpr)))
+                     (o1 (cdr (res/ok-val fpr)))
+                     (hpr (dec-str w o1 n)))
+                (if (res/err-p hpr)
+                  (res/Err (res/err-err hpr))
+                  (let ((hpat (car (res/ok-val hpr)))
+                        (o2 (cdr (res/ok-val hpr))))
+                    (res/Ok (cons (make-netgrantspec dom gid kind ops sinks zones schemes tls kex psid rid
+                                                     meta flags pmin pmax conns redir reqb respb icls isinks
+                                                     fmeth fpath hpat)
+                                  o2)))))))))))
+
+  ;; Decode count NetGrantSpec rows.
+  (def- dec-grants ((w str) (off i64) (n i64) (cnt i64) (acc (list NetGrantSpec)))
+    -> (res/Result (pair (list NetGrantSpec) i64) str)
+    (if (fx<= cnt 0)
+      (res/Ok (cons (reverse acc) off))
+      (let ((gr (dec-one-grant w off n)))
+        (if (res/err-p gr)
+          (res/Err (res/err-err gr))
+          (dec-grants w (cdr (res/ok-val gr)) n (fx- cnt 1) (cons (car (res/ok-val gr)) acc))))))
+
+  ;; True iff w[0..8) equals the 8-byte AOSN1 wire magic "AOSN1POL" (zero allocation).
+  (def- has-aosn1-magic-p ((w str)) -> bool
+    (and (fx= (byte w 0) 65) (fx= (byte w 1) 79) (fx= (byte w 2) 83) (fx= (byte w 3) 78)
+         (fx= (byte w 4) 49) (fx= (byte w 5) 80) (fx= (byte w 6) 79) (fx= (byte w 7) 76)))
+
+  ;; Decode AOSN1 version 3, 4, 5, or 6 policy body tables and verify canonical discriminators.
+  (def- dec-policy-body ((w str) (off0 i64) (n i64) (ver i64) (prof i64) (back i64) (gf i64)
+                         (aosp1 str) (ca str) (dc i64) (ic i64) (rc i64) (pc i64) (hc i64) (gc i64)
+                         (v6f i64) (lgc i64) (lbc i64)) -> (res/Result NetPolicy str)
+    (let* ((is-v5 (fx= ver (AOSN1-VERSION-V5)))
+           (is-v6 (fx= ver (AOSN1-VERSION-V6)))
+           (is-v4 (or (fx= ver (AOSN1-VERSION-V4)) is-v6))
+           (is-wl-v6 (and is-v6 (fx= (fxand gf (GFLAG-ALLOW-WIRELESS)) (GFLAG-ALLOW-WIRELESS))))
+           (dr (dec-domains w off0 n dc nil)))
+      (if (res/err-p dr)
+        (res/Err (res/err-err dr))
+        (let* ((off1 (cdr (res/ok-val dr)))
+               (v5r (if is-wl-v6 (v6/dec-v5-interfaces w off1 n ic nil) (res/Ok (cons nil off1))))
+               (ir (cond
+                     (is-wl-v6 (res/Ok (cons nil off1)))
+                     (is-v5 (dec-interfaces-v5 w off1 n ic nil))
+                     (t (dec-interfaces w off1 n ic is-v4 nil)))))
+          (cond
+            ((res/err-p v5r) (res/Err (res/err-err v5r)))
+            ((res/err-p ir) (res/Err (res/err-err ir)))
+            ((and (fx= ver (AOSN1-VERSION-V4)) (not (policy-has-v6-ifc-p (car (res/ok-val ir)))))
+             (res/Err "ERR_CORRUPT: V1 non-canonical version 4 without has_v6 interface"))
+            ((and is-v5 (not (policy-has-wireless-ifc-p (car (res/ok-val ir)))))
+             (res/Err "ERR_CORRUPT: V1 non-canonical version 5 without wireless interface"))
+            (t
+             (let* ((off2 (if is-wl-v6 (cdr (res/ok-val v5r)) (cdr (res/ok-val ir))))
+                    (rr (dec-resolvers w off2 n rc nil)))
+               (if (res/err-p rr)
+                 (res/Err (res/err-err rr))
+                 (let ((pr (dec-pinsets w (cdr (res/ok-val rr)) n pc nil)))
+                   (if (res/err-p pr)
+                     (res/Err (res/err-err pr))
+                     (let ((hr (dec-hostmap w (cdr (res/ok-val pr)) n hc nil)))
+                       (if (res/err-p hr)
+                         (res/Err (res/err-err hr))
+                         (let ((gr (dec-grants w (cdr (res/ok-val hr)) n gc nil)))
+                           (if (res/err-p gr)
+                             (res/Err (res/err-err gr))
+                             (let* ((off-g (cdr (res/ok-val gr)))
+                                    (lgr (if is-v6 (v6/dec-listen-grants w off-g n lgc nil) (res/Ok (cons nil off-g)))))
+                               (if (res/err-p lgr)
+                                 (res/Err (res/err-err lgr))
+                                 (let ((lbr (if is-v6
+                                              (v6/dec-loopback-binds w (cdr (res/ok-val lgr)) n lbc nil)
+                                              (res/Ok (cons nil (cdr (res/ok-val lgr)))))))
+                                   (cond
+                                     ((res/err-p lbr) (res/Err (res/err-err lbr)))
+                                     ((not (fx= (cdr (res/ok-val lbr)) n))
+                                      (res/Err "ERR_CORRUPT: V1 trailing bytes in AOSN1 wire"))
+                                     (t
+                                      (let* ((ext (if is-v6
+                                                    (v6/make-netpolicyv6ext v6f (car (res/ok-val lgr))
+                                                                            (car (res/ok-val lbr))
+                                                                            (car (res/ok-val v5r)))
+                                                    nil))
+                                             (pol (make-netpolicy-v6 prof back gf aosp1 ca
+                                                                     (car (res/ok-val dr))
+                                                                     (car (res/ok-val ir))
+                                                                     (car (res/ok-val rr))
+                                                                     (car (res/ok-val pr))
+                                                                     (car (res/ok-val hr))
+                                                                     (car (res/ok-val gr)) ext)))
+                                        (if (not (fx= (os-net-policy-ver pol) ver))
+                                          (res/Err "ERR_CORRUPT: V16 non-canonical AOSN1 version")
+                                          (canonical-order-result pol))))))))))))))))))))))
+
+  ;; Decode AOSN1 version 3, 4, 5, or 6 wire bytes: V1 framing, canonical version discriminators,
+  ;; decoder-level V2, V16 v6 header ext, and V3 canonical order.
+  (def os-net-policy-decode ((w str)) -> (res/Result NetPolicy str)
+    (let ((n (len w)))
+      (cond
+        ((fx> n (AOSN1-MAX-WIRE-BYTES)) (res/Err "ERR_SIZE: V1 wire exceeds 65536 B"))
+        ((fx< n 89) (res/Err "ERR_CORRUPT: V1 truncated AOSN1 header"))
+        ((not (has-aosn1-magic-p w)) (res/Err "ERR_CORRUPT: V1 bad AOSN1 magic"))
+        (t
+         (let ((ver (read-u16-le w 8)))
+           (if (not (or (fx= ver (AOSN1-VERSION)) (fx= ver (AOSN1-VERSION-V4))
+                        (fx= ver (AOSN1-VERSION-V5)) (fx= ver (AOSN1-VERSION-V6))))
+             (res/Err "ERR_CORRUPT: V1 bad AOSN1 version")
+             (let* ((is-v4 (fx= ver (AOSN1-VERSION-V4)))
+                    (is-v5 (fx= ver (AOSN1-VERSION-V5)))
+                    (is-v6 (fx= ver (AOSN1-VERSION-V6)))
+                    (prof (read-u8 w 10)) (back (read-u8 w 11)) (gf (read-u8 w 12))
+                    (has-wl (not (fx= (fxand gf (GFLAG-ALLOW-WIRELESS)) 0)))
+                    (aosp1 (sub w 13 45)) (ca (sub w 45 77))
+                    (dc (read-u16-le w 77)) (ic (read-u16-le w 79)) (rc (read-u16-le w 81))
+                    (pc (read-u16-le w 83)) (hc (read-u16-le w 85)) (gc (read-u16-le w 87)))
+               (cond
+                 ((and (not is-v5) (not is-v6) has-wl)
+                  (res/Err "ERR_ARG: V1 allow_wireless forbidden in version 3/4"))
+                 ((and is-v5 (not has-wl))
+                  (res/Err "ERR_CORRUPT: V1 non-canonical version 5 without allow_wireless"))
+                 ((and is-v4 (not (fx= (fxand gf (GFLAG-ALLOW-IPV6)) (GFLAG-ALLOW-IPV6))))
+                  (res/Err "ERR_ARG: V1 version 4 requires allow_ipv6"))
+                 (is-v6
+                  (let ((hr (v6/v6-header-ext-decode w n)))
+                    (if (res/err-p hr)
+                      (res/Err (res/err-err hr))
+                      (let* ((xs (res/ok-val hr))
+                             (v6f (car xs)) (lgc (car (cdr xs))) (lbc (car (cdr (cdr xs)))))
+                        (dec-policy-body w 97 n ver prof back gf aosp1 ca dc ic rc pc hc gc v6f lgc lbc)))))
+                 (t (dec-policy-body w 89 n ver prof back gf aosp1 ca dc ic rc pc hc gc 0 0 0))))))))))
+
+  ;; V3: true iff every table of p is in strictly ascending canonical order with no duplicates.
+  ;; Short-circuits empty/singleton tables and nil v6-ext with zero helper calls.
+  (def- canonical-order-p ((p NetPolicy)) -> bool
+    (let ((ds (netpolicy-domains p)) (is (netpolicy-interfaces p)) (rs (netpolicy-resolvers p))
+          (ps (netpolicy-pinsets p)) (hm (netpolicy-hostmap p)) (gs (netpolicy-grants p))
+          (ext (netpolicy-v6-ext p)))
+      (and (or (null ds) (if (null (cdr ds)) (fx> (netdomainspec-dom-id (car ds)) 0) (domains-sorted-p ds 0)))
+           (or (null is) (if (null (cdr is)) (fx> (netinterfacespec-ifc-id (car is)) 0) (ifcs-sorted-p is 0)))
+           (or (null rs) (if (null (cdr rs)) (fx> (netresolverspec-resolver-id (car rs)) 0) (resolvers-sorted-p rs 0)))
+           (or (null ps) (pinsets-sorted-p ps 0))
+           (or (null hm) (null (cdr hm)) (hostmap-sorted-p hm nil ""))
+           (or (null gs) (null (cdr gs)) (grants-sorted-p gs nil 0 0))
+           (or (null ext) (v6/v6-canonical-order-p ext)))))
+
+  ;; Return Ok p if p is canonically ordered (V3), so the public decoder never yields a
+  ;; non-canonical policy (any accepted wire satisfies encode(decode(w)) = w).
+  (def- canonical-order-result ((p NetPolicy)) -> (res/Result NetPolicy str)
+    (if (canonical-order-p p)
+      (res/Ok p)
+      (res/Err "ERR_ARG: V3 tables not in strictly ascending canonical order")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Boot Validator V2..V15 (section 9.2, all rules fail-closed)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Convert 4-byte raw IPv4 to unsigned 32-bit integer.
+  (def- ipv4-u32 ((b str)) -> i64 (v6/v6-ipv4-u32 b))
+  ;; Classify a 4-byte raw IPv4 via os.net_access/os-net-zone-v4.
+  (def- classify-v4-bytes ((b str)) -> i64 (v6/v6-classify-v4-bytes b))
+  ;; True iff 4-byte IPv4 b is neither network nor broadcast address of prefix-len (8..30).
+  (def- v4-host-addr-ok-p ((b str) (plen i64)) -> bool (v6/v6-v4-host-addr-ok-p b plen))
+  ;; True iff 4-byte IPv4 target is strictly on-link for interface ifc (in prefix, not net/bcast/own).
+  (def- v4-on-link-ifc-p ((target str) (ifc NetInterfaceSpec)) -> bool
+    (and (netinterfacespec-has-v4-p ifc)
+         (v6/v6-v4-on-link-p target (netinterfacespec-addr ifc) (netinterfacespec-prefix-len ifc))))
+
+  ;; True iff target IPv4 is on-link for at least one certified interface.
+  (def- v4-on-link-any-p ((target str) (ifcs (list NetInterfaceSpec))) -> bool
+    (if (null ifcs)
+      nil
+      (or (v4-on-link-ifc-p target (car ifcs)) (v4-on-link-any-p target (cdr ifcs)))))
+
+  ;; V3: domain rows strictly ascending by dom_id.
+  (def- domains-sorted-p ((xs (list NetDomainSpec)) (prev i64)) -> bool
+    (or (null xs) (let ((id (netdomainspec-dom-id (car xs)))) (and (fx> id prev) (domains-sorted-p (cdr xs) id)))))
+  ;; V3: interface rows strictly ascending by ifc_id.
+  (def- ifcs-sorted-p ((xs (list NetInterfaceSpec)) (prev i64)) -> bool
+    (or (null xs) (let ((id (netinterfacespec-ifc-id (car xs)))) (and (fx> id prev) (ifcs-sorted-p (cdr xs) id)))))
+  ;; V3: resolver rows strictly ascending by resolver_id.
+  (def- resolvers-sorted-p ((xs (list NetResolverSpec)) (prev i64)) -> bool
+    (or (null xs) (let ((id (netresolverspec-resolver-id (car xs)))) (and (fx> id prev) (resolvers-sorted-p (cdr xs) id)))))
+  ;; V3: pins of one set strictly ascending as unsigned bytes (so unique).
+  (def- pins-sorted-p ((ps (list str)) (has-prev bool) (prev str)) -> bool
+    (or (null ps) (let ((cur (car ps))) (and (or (not has-prev) (bytes-lt-p prev cur)) (pins-sorted-p (cdr ps) t cur)))))
+  ;; V3: pin sets strictly ascending by pin_set_id, each with sorted unique pins.
+  (def- pinsets-sorted-p ((xs (list NetPinSet)) (prev i64)) -> bool
+    (or (null xs)
+        (let ((ps (car xs)))
+          (and (fx> (netpinset-pin-set-id ps) prev)
+               (pins-sorted-p (netpinset-pins ps) nil "")
+               (pinsets-sorted-p (cdr xs) (netpinset-pin-set-id ps))))))
+  ;; V3: host-map entries strictly ascending by host bytes.
+  (def- hostmap-sorted-p ((xs (list NetHostMapEntry)) (has-prev bool) (prev str)) -> bool
+    (or (null xs)
+        (let ((h (nethostmapentry-host (car xs))))
+          (and (or (not has-prev) (bytes-lt-p prev h)) (hostmap-sorted-p (cdr xs) t h)))))
+  ;; V3: grant rows strictly ascending by (dom_id, grant_id).
+  (def- grants-sorted-p ((xs (list NetGrantSpec)) (has-prev bool) (pd i64) (pg i64)) -> bool
+    (or (null xs)
+        (let* ((g (car xs)) (d (netgrantspec-dom-id g)) (gi (netgrantspec-grant-id g)))
+          (and (or (not has-prev) (fx> d pd) (and (fx= d pd) (fx> gi pg)))
+               (grants-sorted-p (cdr xs) t d gi)))))
+
+  ;; Classify a 16-byte raw IPv6 address via os.net_access/os-net-zone-v6.
+  (def- classify-v6-bytes ((b str)) -> i64 (v6/v6-classify-v6-bytes b))
+  ;; True iff 16-byte IPv6 b is IPv4-mapped ::ffff:0:0/96.
+  (def- v6-is-mapped-p ((b str)) -> bool (v6/v6-addr-is-mapped-p b))
+  ;; True iff 16-byte IPv6 b is NAT64 well-known prefix 64:ff9b::/96.
+  (def- v6-is-nat64-p ((b str)) -> bool (v6/v6-addr-is-nat64-p b))
+  ;; True iff 16-byte IPv6 target is on-link unicast inside interface ifc's v6 prefix.
+  (def- v6-on-link-ifc-p ((target str) (ifc NetInterfaceSpec)) -> bool
+    (let ((ext (netinterfacespec-v6-ext ifc)))
+      (if (or (null ext) (not (netinterfacev6ext-has-v6 ext)))
+        nil
+        (let ((ip6 (netinterfacev6ext-ipv6 ext))
+              (plen (netinterfacev6ext-v6-prefix-len ext))
+              (ll6 (netinterfacev6ext-link-local-ipv6 ext)))
+          (and (fx= (len target) 16) (fx= (len ip6) 16) (fx>= plen 8) (fx<= plen 126)
+               (v6/v6-addr-prefix-eq-p target ip6 0 plen)
+               (not (v6/v6-addr-host-zero-p target 0 plen))
+               (not (equal target ip6))
+               (not (equal target ll6)))))))
+
+  ;; True iff 16-byte IPv6 target is on-link for at least one certified v6 interface.
+  (def- v6-on-link-any-p ((target str) (ifcs (list NetInterfaceSpec))) -> bool
+    (if (null ifcs)
+      nil
+      (or (v6-on-link-ifc-p target (car ifcs)) (v6-on-link-any-p target (cdr ifcs)))))
+
+  ;; Shared cold error Result constructor (non-acyclic & ret-sroa-opaque: keeps 1 copy at -O2).
+  (def- (perr a) ((msg str)) -> (res/Result a str)
+    (cond ((fx< (len msg) 0) (at (vec (res/Err msg)) 0)) ((fx< (len msg) -1) (perr msg)) (t (res/Err msg))))
+
+  ;; Validate v4 IPv6 interface extension fields per v2 Section 8.2 V1 rules.
+  (def- validate-ifc-v6 ((ifc NetInterfaceSpec) (allow-v6 bool)) -> (res/Result bool str)
+    (let ((ext (netinterfacespec-v6-ext ifc)))
+      (if (or (null ext) (not (netinterfacev6ext-has-v6 ext)))
+        (res/Ok t)
+        (v6/v6-validate-ifc-v6-fields
+          (netinterfacespec-mtu ifc) (netinterfacev6ext-ipv6 ext) (netinterfacev6ext-v6-prefix-len ext)
+          (netinterfacev6ext-gateway-ipv6 ext) (netinterfacev6ext-link-local-ipv6 ext) allow-v6))))
+
+  ;; Validate static IPv4 interface fields per V15 & V17 (called when has_v4 = 1; non-acyclic).
+  (def- validate-ifc-v4 ((ifc NetInterfaceSpec) (is-v6 bool) (v6-flags i64) (back i64)) -> (res/Result bool str)
+    (let ((addr (netinterfacespec-addr ifc)) (plen (netinterfacespec-prefix-len ifc))
+          (gw (netinterfacespec-gateway ifc)))
+      (cond
+        ((fx< (len addr) 0) (validate-ifc-v4 ifc is-v6 v6-flags back))
+        ((or (not (fx= (len addr) 4)) (not (fx= (len gw) 4))) (perr "ERR_ARG: V15 ipv4 addr/gateway must be 4 B"))
+        ((or (fx< plen 8) (fx> plen 30)) (perr "ERR_ARG: V15 prefix_len out of 8..30"))
+        ((not (v4-host-addr-ok-p addr plen)) (perr "ERR_ARG: V15 addr is network or broadcast"))
+        ((fx<= (classify-v4-bytes addr) 1) (perr "ERR_ARG: V15 addr classifies DENY or LOOPBACK"))
+        ((and (not is-v6) (not (fx= (ipv4-u32 gw) 0))) (perr "ERR_ARG: V15 gateway must be 0.0.0.0 in v1"))
+        (is-v6 (v6/v6-validate-ipv4-gateway v6-flags back addr plen gw))
+        (t (res/Ok t)))))
+
+  ;; V15, V1 (v4 IPv6 / v5 wireless) & V17 (v6 IPv4 gateway): validate interface rows.
+  (def- validate-ifcs ((xs (list NetInterfaceSpec)) (allow-v6 bool) (res-cnt i64) (is-v5 bool)
+                       (is-v6 bool) (v6-flags i64) (back i64)) -> (res/Result bool str)
+    (if (null xs)
+      (res/Ok t)
+      (let* ((ifc (car xs)) (iid (netinterfacespec-ifc-id ifc))
+             (lk (netinterfacespec-link-kind ifc)) (mtu (netinterfacespec-mtu ifc))
+             (hdr-r
+               (cond
+                 (is-v5 (v5/v5-validate-ifc-row iid lk (netinterfacespec-wl-flags ifc) mtu allow-v6 res-cnt))
+                 ((or (fx< iid 1) (fx> iid 8)) (perr "ERR_ARG: V15 ifc_id out of 1..8"))
+                 ((not (fx= lk 1)) (perr "ERR_ARG: V15 link_kind must be 1"))
+                 ((or (fx< mtu 576) (fx> mtu 1500)) (perr "ERR_ARG: V15 mtu out of 576..1500"))
+                 (t (res/Ok t)))))
+        (if (res/err-p hdr-r) hdr-r
+          (let ((v4r (if (or (not is-v5) (netinterfacespec-has-v4-p ifc))
+                       (validate-ifc-v4 ifc is-v6 v6-flags back) (res/Ok t))))
+            (if (res/err-p v4r) v4r
+              (let ((v6r (validate-ifc-v6 ifc allow-v6)))
+                (if (res/err-p v6r) v6r
+                  (validate-ifcs (cdr xs) allow-v6 res-cnt is-v5 is-v6 v6-flags back)))))))))
+
+  ;; Map negative compact validator error codes back to exact V2..V21 error strings (non-acyclic).
+  (def- val-err-str ((c i64) (tag str)) -> str
+    (if (fx< (len tag) 0) (val-err-str c tag)
+      (case c
+      (-1 "ERR_ARG: V3 tables not in strictly ascending canonical order")
+      (-2 "ERR_ARG: V2 pin_set_id out of range")
+      (-3 "ERR_ARG: V2 pin must be 32 B")
+      (-4 "ERR_ARG: V5 pin_count must be 1..8")
+      (-5 "ERR_ARG: V6 timed (33) rows refused without allow_timed")
+      (-6 "ERR_ARG: V6 domain id not in registry 1..13")
+      (-7 "ERR_ARG: V11 timed domain row only on native backends")
+      (-8 "ERR_ARG: V11 timed domain must be trusted")
+      (-9 "ERR_ARG: V11 browser-live forbids untrusted domain rows")
+      (-10 "ERR_ARG: V6 kernel/init row must be trusted with net_recv_ok=1")
+      (-11 "ERR_ARG: V2 ipv4 len must be 4")
+      (-12 "ERR_ARG: V11 host resolver cannot use LOOPBACK")
+      (-13 "ERR_ARG: V12 DoH/DoT bootstrap must be PUBLIC or LAN")
+      (-14 "ERR_ARG: V12 UDP resolver bootstrap must be on-link LAN")
+      (-15 "ERR_ARG: V11 resolver IPv6 requires allow_ipv6")
+      (-16 "ERR_ARG: V11 host DoH resolver IPv6 forbidden until host IPv6 TLS lands")
+      (-17 "ERR_ARG: V2 ipv6 len must be 16")
+      (-18 "ERR_ARG: V11 resolver forbids IPv4-mapped and NAT64 IPv6")
+      (-19 "ERR_ARG: V12 resolver ipv6 classifies DENY or LOOPBACK")
+      (-20 "ERR_ARG: V12 native IPv6 UDP resolver requires has_v6=1 on-link address")
+      (-21 "ERR_ARG: V2 invalid resolver addr family")
+      (-22 "ERR_ARG: V2 resolver_id out of range")
+      (-23 "ERR_ARG: V2 resolver mode must be 1 or 2 (or 3 in v6)")
+      (-24 "ERR_ARG: V2 resolver tls_mode out of range")
+      (-25 "ERR_ARG: V2 resolver kex_policy out of range")
+      (-26 "ERR_ARG: V2 resolver port out of range")
+      (-27 "ERR_ARG: V4 invalid resolver host")
+      (-28 "ERR_ARG: V11 DoH resolver only on host backend")
+      (-29 "ERR_ARG: V11 UDP resolver only on native backends")
+      (-30 "ERR_ARG: V4 invalid DoH path or head > 1024 B")
+      (-31 "ERR_ARG: V12 UDP resolver requires empty path, port 53, tls_mode 0")
+      (-32 "ERR_ARG: V12 DoH/DoT requires tls_mode 1..3")
+      (-33 "ERR_ARG: V5 resolver tls_mode 2/3 requires valid pin_set_id")
+      (-34 "ERR_ARG: V5 resolver tls_mode 0/1 requires pin_set_id 0")
+      (-35 "ERR_ARG: V5 resolver tls_mode 1/2 requires non-zero CA digest")
+      (-36 "ERR_ARG: V5 resolver tls_mode 0 requires kex_policy 0")
+      (-37 "ERR_ARG: V12 resolver addr_count must be 1..4")
+      (-38 "ERR_ARG: V14 table count exceeds limit")
+      (t "ERR_ARG: V2 invalid policy"))))
+
+  ;; Single-pass pin checker: verifies all pins are 32 B and strictly ascending, returning count (or -1 / -2 on error).
+  (def- check-pins-32-sorted ((ps (list str)) (has-prev bool) (prev str) (cnt i64)) -> i64
+    (if (null ps) cnt
+      (let ((cur (car ps)))
+        (cond
+          ((not (fx= (len cur) 32)) -1)
+          ((and has-prev (not (bytes-lt-p prev cur))) -2)
+          (t (check-pins-32-sorted (cdr ps) t cur (fx+ cnt 1)))))))
+
+  ;; V3, V5, V14: single-pass pinset validator returning packed (pc<<20 | wsz) >= 0 or negative error code.
+  (def- validate-pinsets ((xs (list NetPinSet)) (prev i64) (pc i64) (wsz i64)) -> i64
+    (if (null xs)
+      (fxor (fxshl pc 20) wsz)
+      (let* ((ps (car xs)) (pid (netpinset-pin-set-id ps))
+             (cnt (check-pins-32-sorted (netpinset-pins ps) nil "" 0)))
+        (cond
+          ((fx<= pid prev) -1)
+          ((fx>= pc 16) -38)
+          ((or (fx< pid 1) (fx> pid 4294967295)) -2)
+          ((fx= cnt -2) -1)
+          ((fx= cnt -1) -3)
+          ((or (fx< cnt 1) (fx> cnt 8)) -4)
+          (t (validate-pinsets (cdr xs) pid (fx+ pc 1) (fx+ wsz (fx+ 5 (fx* 32 cnt)))))))))
+
+  ;; True iff pin_set_id pid is present in sorted pinsets list (<= 16 entries, zero alloc).
+  (def- pinset-exists-p ((xs (list NetPinSet)) (pid i64)) -> bool
+    (if (null xs) nil
+      (let ((cur (netpinset-pin-set-id (car xs))))
+        (cond ((fx= cur pid) t) ((fx> cur pid) nil) (t (pinset-exists-p (cdr xs) pid))))))
+
+  ;; V3, V6, V11: single-pass domain validator returning count >= 0 or negative error code.
+  ;; Constants: DOM-KERNEL=1, DOM-INIT=2, DOM-TIMED=33, PROFILE-T0=0, BACKEND-NATIVE=1/VMM=4/BROWSER-LIVE=3.
+  (def- validate-domains ((xs (list NetDomainSpec)) (prof i64) (back i64)
+                          (allow-timed bool) (prev i64) (dc i64)) -> i64
+    (if (null xs) dc
+      (let* ((d (car xs)) (did (netdomainspec-dom-id d))
+             (untr (netdomainspec-untrusted d)) (recv (netdomainspec-net-recv-ok d)))
+        (cond
+          ((fx<= did prev) -1)
+          ((fx>= dc 14) -38)
+          ((fx= did 33)
+           (cond ((not allow-timed) -5)
+                 ((not (or (fx= back 1) (fx= back 4))) -7)
+                 (untr -8)
+                 (t (validate-domains (cdr xs) prof back allow-timed did (fx+ dc 1)))))
+          ((or (fx< did 1) (fx> did 13)) -6)
+          ((and (fx= back 3) untr) -9)
+          ((and (not (fx= prof 0)) (fx<= did 2) (or untr (not recv))) -10)
+          (t (validate-domains (cdr xs) prof back allow-timed did (fx+ dc 1)))))))
+
+  ;; Find domain row for did in sorted domains list (<= 14 entries, zero alloc).
+  (def- find-domain ((xs (list NetDomainSpec)) (did i64)) -> (? NetDomainSpec)
+    (if (null xs)
+      nil
+      (let* ((d (car xs)) (cur (netdomainspec-dom-id d)))
+        (cond
+          ((fx= cur did) d)
+          ((fx> cur did) nil)
+          (t (find-domain (cdr xs) did))))))
+
+  ;; Check all NetAddrs in a host-map entry (V11 IPv6 gated by allow_ipv6, V13 non-DENY/non-LOOPBACK).
+  (def- validate-hm-addrs ((addrs (list NetAddr)) (allow-v6 bool)) -> str
+    (if (null addrs)
+      ""
+      (let* ((a (car addrs))
+             (r (v6/v6-validate-hm-addr (netaddr-family a) (netaddr-bytes a) allow-v6)))
+        (if (res/err-p r) (res/err-err r) (validate-hm-addrs (cdr addrs) allow-v6)))))
+
+  ;; V4, V11, V13: validate hostmap entries (zero allocations; "" = ok).
+  (def- validate-hostmap ((xs (list NetHostMapEntry)) (prof i64) (allow-v6 bool)) -> str
+    (if (null xs)
+      ""
+      (let* ((h (car xs))
+             (name (nethostmapentry-host h))
+             (ac (len (nethostmapentry-addrs h))))
+        (cond
+          ((or (not (url/os-net-canonical-dns-name-p name))
+               (url/os-net-special-use-name-p name))
+           "ERR_ARG: V4 invalid or special-use hostmap name")
+          ((or (fx< ac 1) (fx> ac 4)) "ERR_ARG: V13 hostmap addr_count must be 1..4")
+          ((and (fx= prof (PROFILE-T1)) (or (fx> (len name) 63) (not (fx= ac 1))))
+           "ERR_ARG: V11 T1 hostmap entry exceeds 63 B or 1 addr")
+          (t (let ((ae (validate-hm-addrs (nethostmapentry-addrs h) allow-v6)))
+               (if (not (equal ae "")) ae (validate-hostmap (cdr xs) prof allow-v6))))))))
+
+  ;; Find host-map entry by exact host name (zero map allocations).
+  (def- find-hostmap ((xs (list NetHostMapEntry)) (host str)) -> (? NetHostMapEntry)
+    (if (null xs)
+      nil
+      (let ((h (car xs)))
+        (if (equal (nethostmapentry-host h) host) h (find-hostmap (cdr xs) host)))))
+
+  ;; Fixed bytes of the DoH request head (V4, sections 5.3, 6.4) around path and Host value:
+  ;; "POST " (5) + " HTTP/1.1\r\n" (11) + "Host: " (6) + "\r\n" (2) +
+  ;; "Content-Type: application/dns-message\r\n" (39) + "Accept: application/dns-message\r\n" (33) +
+  ;; "Content-Length: 65535\r\n" (23) + "Connection: close\r\n" (19) +
+  ;; "Accept-Encoding: identity\r\n" (27) + "\r\n" (2) = 167 bytes.
+  (def- doh-head-fixed-len () -> i64 167)
+
+  ;; Decimal digit count of port in 1..65535 (zero string allocation).
+  (def- port-dec-digits ((port i64)) -> i64
+    (cond
+      ((fx< port 10) 1)
+      ((fx< port 100) 2)
+      ((fx< port 1000) 3)
+      ((fx< port 10000) 4)
+      (t 5)))
+
+  ;; Upper bound of the serialized DoH request head in bytes (V4: must fit 1,024 B); the Host value
+  ;; carries ":<port>" whenever the port is not the https default 443.
+  (def- doh-head-len ((host str) (port i64) (path str)) -> i64
+    (let ((psuf (if (fx= port 443) 0 (fx+ 1 (port-dec-digits port)))))
+      (fx+ (doh-head-fixed-len) (fx+ (len path) (fx+ (len host) psuf)))))
+
+  ;; Validate resolver bootstrap addresses returning packed (has_lan<<20 | ac<<12 | awsz) >= 0 or negative error.
+  ;; Constants: BACKEND-HOST=2.
+  (def- validate-res-addrs ((addrs (list NetAddr)) (mode i64) (back i64)
+                            (ifcs (list NetInterfaceSpec)) (allow-v6 bool)
+                            (has-lan i64) (ac i64) (awsz i64)) -> i64
+    (cond
+      ((null addrs) (fxor (fxshl has-lan 20) (fxor (fxshl ac 12) awsz)))
+      ((fx>= ac 4) -37)
+      (t
+       (let* ((a (car addrs)) (fam (netaddr-family a)) (bs (netaddr-bytes a)))
+         (cond
+           ((fx= fam 4)
+            (if (not (fx= (len bs) 4)) -11
+              (let ((z (classify-v4-bytes bs)))
+                (cond
+                  ((and (fx= back 2) (fx= z 1)) -12)
+                  ((and (or (fx= mode 1) (fx= mode 3)) (not (or (fx= z 2) (fx= z 3)))) -13)
+                  ((and (fx= mode 2) (or (not (fx= z 2)) (not (v4-on-link-any-p bs ifcs)))) -14)
+                  (t (validate-res-addrs (cdr addrs) mode back ifcs allow-v6
+                                         (if (fx= z 2) 1 has-lan) (fx+ ac 1) (fx+ awsz 5)))))))
+           ((fx= fam 6)
+            (cond
+              ((not allow-v6) -15)
+              ((fx= back 2) -16)
+              ((not (fx= (len bs) 16)) -17)
+              ((or (v6-is-mapped-p bs) (v6-is-nat64-p bs)) -18)
+              (t (let ((z6 (classify-v6-bytes bs)))
+                   (cond
+                     ((fx<= z6 1) -19)
+                     ((and (fx= mode 2) (not (and (policy-has-v6-ifc-p ifcs) (v6-on-link-any-p bs ifcs)))) -20)
+                     (t (validate-res-addrs (cdr addrs) mode back ifcs allow-v6 1 (fx+ ac 1) (fx+ awsz 17))))))))
+           (t -21))))))
+
+  ;; V3..V20: single-pass resolver validator returning packed (rc<<28 | lan_bits<<20 | wsz) >= 0 or negative error.
+  ;; Constants: BACKEND-NATIVE=1, BACKEND-HOST=2, BACKEND-NATIVE-VMM=4.
+  (def- validate-resolvers ((xs (list NetResolverSpec)) (back i64) (ca-zero bool)
+                            (pins (list NetPinSet)) (ifcs (list NetInterfaceSpec)) (allow-v6 bool)
+                            (is-v6 bool) (prev i64) (idx i64) (wsz i64) (lan-bits i64)) -> i64
+    (if (null xs)
+      (fxor (fxshl idx 28) (fxor (fxshl lan-bits 20) wsz))
+      (let* ((r (car xs)) (rid (netresolverspec-resolver-id r)) (mode (netresolverspec-mode r))
+             (tls (netresolverspec-tls-mode r)) (kex (netresolverspec-kex-policy r))
+             (psid (netresolverspec-pin-set-id r)) (host (netresolverspec-host r))
+             (port (netresolverspec-port r)) (path (netresolverspec-path r)))
+        (cond
+          ((fx<= rid prev) -1)
+          ((fx>= idx 8) -38)
+          ((or (fx< rid 1) (fx> rid 4294967295)) -22)
+          ((not (or (fx= mode 1) (fx= mode 2) (and is-v6 (fx= mode 3)))) -23)
+          ((or (fx< tls 0) (fx> tls 3)) -24)
+          ((not (or (fx= kex 0) (fx= kex 1))) -25)
+          ((or (fx< port 1) (fx> port 65535)) -26)
+          ((not (fx= (url/os-net-host-pattern-kind host) 1)) -27)
+          ((and (fx= mode 1) (not is-v6) (not (fx= back 2))) -28)
+          ((and (fx= mode 2) (not (or (fx= back 1) (fx= back 4)))) -29)
+          ((and (fx= mode 1) (or (not (url/os-net-valid-origin-path-p path 1024))
+                                 (fx> (fx+ 167 (fx+ (len path) (fx+ (len host) (if (fx= port 443) 0 (fx+ 1 (port-dec-digits port)))))) 1024))) -30)
+          ((and (fx= mode 2) (or (not (equal path "")) (not (fx= port 53)) (not (fx= tls 0)))) -31)
+          ((and (or (fx= mode 1) (fx= mode 3)) (fx= tls 0)) -32)
+          ((and (or (fx= tls 2) (fx= tls 3)) (or (fx= psid 0) (not (pinset-exists-p pins psid)))) -33)
+          ((and (or (fx= tls 0) (fx= tls 1)) (not (fx= psid 0))) -34)
+          ((and (or (fx= tls 1) (fx= tls 2)) ca-zero) -35)
+          ((and (fx= tls 0) (not (fx= kex 0))) -36)
+          (t (let ((ap (validate-res-addrs (netresolverspec-addrs r) mode back ifcs allow-v6 0 0 0)))
+               (if (fx< ap 0) ap
+                 (let ((ac (fxand (fxshr ap 12) 255)) (awsz (fxand ap 4095)) (hlan (fxshr ap 20)))
+                   (if (or (fx< ac 1) (fx> ac 4)) -37
+                     (validate-resolvers (cdr xs) back ca-zero pins ifcs allow-v6 is-v6 rid (fx+ idx 1)
+                                         (fx+ wsz (fx+ 18 (fx+ (len host) (fx+ (len path) awsz))))
+                                         (if (fx= hlan 1) (fxor lan-bits (fxshl 1 idx)) lan-bits)))))))))))
+
+  ;; Lookup resolver_id in sorted resolvers list using precomputed lan-bits: -1 missing, 0 no LAN, 1 LAN.
+  (def- lookup-resolver-lan ((xs (list NetResolverSpec)) (lan-bits i64) (rid i64) (idx i64)) -> i64
+    (if (null xs) -1
+      (let ((cur (netresolverspec-resolver-id (car xs))))
+        (cond ((fx= cur rid) (fxand (fxshr lan-bits idx) 1))
+              ((fx> cur rid) -1)
+              (t (lookup-resolver-lan (cdr xs) lan-bits rid (fx+ idx 1)))))))
+
+  ;; Check whether all hostmap addresses for host are on-link LAN (v4-only when ipv4-only=t, V21).
+  (def- addrs-all-on-link-lan-p ((addrs (list NetAddr)) (ifcs (list NetInterfaceSpec))
+                                 (ipv4-only bool)) -> bool
+    (if (null addrs)
+      t
+      (let* ((a (car addrs)) (fam (netaddr-family a)) (b (netaddr-bytes a)))
+        (and (cond
+               ((fx= fam 4) (and (fx= (classify-v4-bytes b) 2) (v4-on-link-any-p b ifcs)))
+               ((and (fx= fam 6) (not ipv4-only))
+                (and (fx= (classify-v6-bytes b) 2) (v6-on-link-any-p b ifcs)))
+               (t nil))
+             (addrs-all-on-link-lan-p (cdr addrs) ifcs ipv4-only)))))
+
+  ;; Check V7 init update-row envelope (section 4.6 / 9.2 V7), reusing precomputed hkind.
+  (def- init-update-envelope-ok-p ((g NetGrantSpec) (prof i64) (back i64) (hkind i64)) -> bool
+    (and (fx= prof (PROFILE-T2))
+      (fx= back (BACKEND-HOST))
+      (fx= (netgrantspec-op-mask g) 1)
+      (fx= (netgrantspec-meta-mask g) 0)
+      (fx= (netgrantspec-flags g) 0)
+      (fx= (netgrantspec-scheme-mask g) 1)
+      (fx= (netgrantspec-port-min g) 443)
+      (fx= (netgrantspec-port-max g) 443)
+      (or (fx= (netgrantspec-tls-mode g) 2) (fx= (netgrantspec-tls-mode g) 3))
+      (fx= (netgrantspec-zone-mask g) 4)
+      (fx= (netgrantspec-sink-mask g) 16)
+      (fx>= hkind 1)
+      (fx<= hkind 3)
+      (fx= (netgrantspec-max-redirects g) 0)
+      (fx>= (netgrantspec-max-resp-bytes g) 1)
+      (fx<= (netgrantspec-max-resp-bytes g) (AOSN1-MAX-HTTP-RESP-BYTES))
+      (fx= (netgrantspec-ingress-cls g) 0)
+      (fx= (netgrantspec-ingress-sinks g) 63)))
+
+  ;; Check V11/V21 timed (dom 33) Roughtime-only grant shape (port 2002 strictly; IPv4-only on T1-TLS-CA).
+  (def- timed-grant-ok-p ((g NetGrantSpec) (hkind i64) (hm (list NetHostMapEntry))
+                          (ifcs (list NetInterfaceSpec)) (ipv4-only bool)) -> bool
+    (let* ((hpat (netgrantspec-host-pattern g))
+           (pmin (netgrantspec-port-min g))
+           (hme (find-hostmap hm hpat)))
+      (and (fx= (netgrantspec-op-mask g) 1)
+        (fx= (netgrantspec-scheme-mask g) 32)
+        (fx= (netgrantspec-zone-mask g) 2)
+        (fx= (netgrantspec-sink-mask g) 16)
+        (fx= (netgrantspec-tls-mode g) 0)
+        (fx= (netgrantspec-meta-mask g) 0)
+        (fx= (netgrantspec-flags g) 0)
+        (fx= pmin 2002)
+        (fx= (netgrantspec-port-max g) 2002)
+        (fx<= (netgrantspec-max-conns g) 4)
+        (fx= (netgrantspec-max-redirects g) 0)
+        (fx>= hkind 1)
+        (fx<= hkind 3)
+        (if (null hme)
+          nil
+          (addrs-all-on-link-lan-p (nethostmapentry-addrs hme) ifcs ipv4-only)))))
+
+  ;; Validate V7, V8, V9, V10, V11, V12 rules for one grant row (non-acyclic: keeps 1 copy at -O2).
+  (def- validate-one-grant ((g NetGrantSpec) (p NetPolicy) (is-v6 bool) (untr bool) (ca-zero bool)
+                            (pins (list NetPinSet)) (ress (list NetResolverSpec)) (lan-bits i64)
+                            (hm (list NetHostMapEntry))) -> str
+    (let* ((back (netpolicy-backend p)) (gf (netpolicy-global-flags p)) (did (netgrantspec-dom-id g))
+           (ops (netgrantspec-op-mask g)) (sinks (netgrantspec-sink-mask g))
+           (zones (netgrantspec-zone-mask g)) (schemes (netgrantspec-scheme-mask g))
+           (tls (netgrantspec-tls-mode g)) (kex (netgrantspec-kex-policy g))
+           (flags (netgrantspec-flags g)) (meta (netgrantspec-meta-mask g))
+           (hpat (netgrantspec-host-pattern g))
+           (hkind (if (and (fx= (len hpat) 1) (fx= (byte hpat 0) 42)) 5 (url/os-net-host-pattern-kind hpat)))
+           (hexact (and (fx>= hkind 1) (fx<= hkind 3)))
+           (is-flow (not (fx= (fxand ops 2) 0)))
+           (lo-ok (and is-v6
+                       (v6/v6-loopback-grant-ok-fam-p (netpolicy-v6-ext p) gf did zones sinks schemes
+                                                      (if (fx= hkind 2) 1 (if (fx= hkind 3) 2 0))
+                                                      (netgrantspec-port-min g) (netgrantspec-port-max g)))))
+      (cond
+        ((fx< (len hpat) 0) (validate-one-grant g p is-v6 untr ca-zero pins ress lan-bits hm))
+        ((or (fx< (netgrantspec-grant-id g) 1) (fx> (netgrantspec-grant-id g) 4294967295))
+         "ERR_ARG: V2 grant_id out of range")
+        ((or (fx< kex 0) (fx> kex 1)) "ERR_ARG: V2 grant kex_policy out of range")
+        ((not (fx= (netgrantspec-cap-kind g) 0)) "ERR_ARG: V7 cap_kind must be 0 in v1")
+        ((fx= did 1) "ERR_ARG: V7 kernel cannot hold grant rows")
+        ((and (fx= did 2) (not (init-update-envelope-ok-p g (netpolicy-profile p) back hkind)))
+         "ERR_ARG: V7 init grant violates update envelope")
+        ((or (fx< ops 1) (fx> ops 3)) "ERR_ARG: V7 invalid op_mask")
+        ((or (fx< sinks 1) (fx> sinks 63) (not (fx= (fxand sinks 39) 0))) "ERR_ARG: V7 invalid sink_mask")
+        ((or (fx< zones 1) (fx> zones 7)) "ERR_ARG: V7 zone_mask out of 1..7")
+        ((and (not (fx= (fxand zones 1) 0)) (not lo-ok))
+         "ERR_ARG: V9 loopback zone forbidden outside narrow v6 TCP loopback grant")
+        ((and (not (fx= sinks 16)) (not lo-ok))
+         "ERR_ARG: V9 sink_mask must be 16 (or 8 for narrow v6 TCP loopback grant)")
+        ((and (not (fx= (fxand schemes 6) 0))
+              (or (not (fx= back 2)) (fx= (fxand gf 16) 0) (fx< tls 1) (fx> tls 3) is-flow))
+         "ERR_ARG: V7 wss/alnr requires host backend, allow_duplex_tls, tls_mode 1..3, and non-FLOW")
+        ((or (fx< schemes 1) (fx> schemes 63) (fx< tls 0) (fx> tls 3)
+             (not (fx= (fxand schemes (if (fx= tls 0) 7 56)) 0)))
+         "ERR_ARG: V7 scheme_mask/tls_mode mismatch")
+        ((or (fx< meta 0) (fx> meta 3)) "ERR_ARG: V7 meta_mask out of 0..3")
+        ((not (fx= (fxand flags 3) 0)) "ERR_ARG: V7 ONESHOT or reserved flag set on boot")
+        ((and (not untr) (not (fx= flags 0))) "ERR_ARG: V7 trusted grant flags must be 0")
+        ((and untr (or (not (fx= flags 4)) (not (fx= meta 0)) (not (fx= ops 1))
+                       (not (fx= zones 4)) (not (fx= sinks 16)) (fx< tls 1) (not hexact)))
+         "ERR_ARG: V7 untrusted grant violates confinement shape")
+        ((fx= hkind 0) "ERR_ARG: V4 invalid host_pattern")
+        ((and (or (fx= hkind 2) (fx= hkind 3)) (or (fx= tls 1) (fx= tls 2)))
+         "ERR_ARG: V7 IP literal host requires tls_mode 0 or 3")
+        ((and (fx= hkind 5) (or untr (not (fx= zones 4))))
+         "ERR_ARG: V10 wildcard * requires trusted domain and zone_mask 4")
+        ((and untr (not (fx= (fxand zones (fx- zones 1)) 0)))
+         "ERR_ARG: V10 multi-zone grant requires trusted domain")
+        ((and (not (fx= (fxand schemes 56) 0)) (not lo-ok)
+              (or (fx= (fxand gf 2) 0) (not (fx= (fxand zones 4) 0))))
+         "ERR_ARG: V9 PLAIN scheme requires allow_plaintext_lan and no PUBLIC zone")
+        (t (validate-one-grant-limits g p back ca-zero pins ress lan-bits hm hkind hexact is-flow lo-ok)))))
+
+  ;; Phase 2 of validate-one-grant: ports, quotas, FLOW, pin/CA/resolver references, and backend rules (non-acyclic).
+  (def- validate-one-grant-limits ((g NetGrantSpec) (p NetPolicy) (back i64) (ca-zero bool)
+                                   (pins (list NetPinSet)) (ress (list NetResolverSpec)) (lan-bits i64)
+                                   (hm (list NetHostMapEntry)) (hkind i64) (hexact bool)
+                                   (is-flow bool) (lo-ok bool)) -> str
+    (let* ((schemes (netgrantspec-scheme-mask g)) (zones (netgrantspec-zone-mask g))
+           (tls (netgrantspec-tls-mode g)) (psid (netgrantspec-pin-set-id g))
+           (rid (netgrantspec-resolver-id g)) (pmin (netgrantspec-port-min g))
+           (pmax (netgrantspec-port-max g)) (conns (netgrantspec-max-conns g))
+           (redir (netgrantspec-max-redirects g)) (reqb (netgrantspec-max-req-bytes g))
+           (respb (netgrantspec-max-resp-bytes g)) (icls (netgrantspec-ingress-cls g))
+           (isinks (netgrantspec-ingress-sinks g)) (fmeth (netgrantspec-flow-method g))
+           (fpath (netgrantspec-flow-path g))
+           (rlan (if (fx= rid 0) 0 (lookup-resolver-lan ress lan-bits rid 0))))
+      (cond
+        ((fx< (len fpath) 0)
+         (validate-one-grant-limits g p back ca-zero pins ress lan-bits hm hkind hexact is-flow lo-ok))
+        ((or (fx< pmin 1) (fx> pmin pmax) (fx> pmax 65535)) "ERR_ARG: V8 invalid port range")
+        ((or (fx< conns 1) (fx> conns 65535)) "ERR_ARG: V8 invalid max_conns")
+        ((or (fx< redir 0) (fx> redir 5)) "ERR_ARG: V8 max_redirects out of 0..5")
+        ((or (fx< reqb 0) (fx> reqb 4503599627370495) (fx< respb 0) (fx> respb 4503599627370495))
+         "ERR_ARG: V8 byte limit out of range")
+        ((and (not (fx= (fxand schemes 9) 0)) (fx> respb 67108864))
+         "ERR_ARG: V8 HTTP/HTTPS max_resp_bytes exceeds 64 MiB")
+        ((or (fx< icls 0) (fx> icls 3) (fx< isinks 0) (fx> isinks 63))
+         "ERR_ARG: V2 ingress_cls/ingress_sinks out of range")
+        ((and (fx>= icls 2) (not (fx= (fxand schemes 48) 0)))
+         "ERR_ARG: V8 ingress_cls >= 2 forbidden on tcp/udp")
+        ((and (not (fx= (fxand schemes 48) 0))
+              (or (fx> icls 1)
+                  (if lo-ok (not (fx= (fxand isinks 8) 8)) (not (fx= (fxand isinks 16) 16)))))
+         "ERR_ARG: V8 tcp/udp requires ingress_cls <= 1 and matching sink")
+        ((and is-flow
+              (or (not (or (fx= fmeth 1) (fx= fmeth 2)))
+                  (not (url/os-net-valid-origin-path-p fpath 1024))
+                  (not (fx= schemes 1)) (not (fx= (netgrantspec-sink-mask g) 16)) (not (fx= zones 4))
+                  (not (fx= redir 0)) (not hexact) (not (fx= pmin pmax))))
+         "ERR_ARG: V8 FLOW grant shape violated")
+        ((and (not is-flow) (or (not (fx= fmeth 0)) (not (equal fpath ""))))
+         "ERR_ARG: V8 non-FLOW grant must have flow_method 0 and empty flow_path")
+        ((and (or (fx= tls 2) (fx= tls 3)) (or (fx= psid 0) (not (pinset-exists-p pins psid))))
+         "ERR_ARG: V5 grant tls_mode 2/3 requires valid pin_set_id")
+        ((and (or (fx= tls 0) (fx= tls 1)) (not (fx= psid 0)))
+         "ERR_ARG: V5 grant tls_mode 0/1 requires pin_set_id 0")
+        ((and (or (fx= tls 1) (fx= tls 2)) (not (fx= back 3)) ca-zero)
+         "ERR_ARG: V5 grant tls_mode 1/2 requires non-zero CA digest")
+        ((and (fx= tls 0) (not (fx= (netgrantspec-kex-policy g) 0))) "ERR_ARG: V5 tls_mode 0 requires kex_policy 0")
+        ((and (not (fx= rid 0)) (fx< rlan 0)) "ERR_ARG: V5 grant references unknown resolver_id")
+        ((and (not (fx= rid 0)) (fx= rlan 1) (not (fx= (fxand zones 2) 2)))
+         "ERR_ARG: V12 LAN-bootstrap resolver requires LAN in grant zone_mask")
+        (t (if (and (fx= back 2) (fx= (fxand schemes 32) 0) (not (fx= (netgrantspec-dom-id g) 33)))
+             ""
+             (validate-one-grant-backend g p hkind hexact hm))))))
+
+  ;; Profile/backend-specific grant checks (non-acyclic: keeps 1 copy at -O2).
+  (def- validate-one-grant-backend ((g NetGrantSpec) (p NetPolicy) (hkind i64) (hexact bool)
+                                    (hm (list NetHostMapEntry))) -> str
+    (let* ((prof (netpolicy-profile p)) (back (netpolicy-backend p)) (gf (netpolicy-global-flags p))
+           (allow-ntcp (fx= (fxand gf (GFLAG-ALLOW-NATIVE-TCP)) (GFLAG-ALLOW-NATIVE-TCP)))
+           (did (netgrantspec-dom-id g)) (ops (netgrantspec-op-mask g)) (zones (netgrantspec-zone-mask g))
+           (schemes (netgrantspec-scheme-mask g)) (tls (netgrantspec-tls-mode g))
+           (kex (netgrantspec-kex-policy g)) (meta (netgrantspec-meta-mask g))
+           (pmin (netgrantspec-port-min g)) (pmax (netgrantspec-port-max g))
+           (conns (netgrantspec-max-conns g)) (redir (netgrantspec-max-redirects g))
+           (hpat (netgrantspec-host-pattern g))
+           (t1-ca (and (fx= prof (PROFILE-T1-TLS)) (v6/v6-t1-tls-ca-enabled-p (netpolicy-v6-ext p))))
+           (native-ok (if allow-ntcp
+                        (or (and (fx= tls 0) (fx> schemes 0) (fx= (fxand schemes 56) schemes))
+                            (and (fx>= tls 1) (fx<= tls 3) (fx= schemes 1)))
+                        (and (fx= tls 0) (fx= schemes 32)))))
+      (cond
+        ((fx< (len hpat) 0) (validate-one-grant-backend g p hkind hexact hm))
+        ((and (fx= prof (PROFILE-T1-TLS)) (not t1-ca)
+              (or (not allow-ntcp) (not (fx= zones 2)) (not (fx= schemes 1))
+                  (not (fx= tls 3)) (not (fx= redir 0)) (not (fx= meta 0))
+                  (not (fx= conns 1)) (fx> (netgrantspec-max-req-bytes g) 4096)
+                  (not hexact) (null (find-hostmap hm hpat))))
+         "ERR_ARG: V11 T1-TLS grant requires LAN PIN https hostmap max_redirects=0 max_conns=1 max_req_bytes<=4096")
+        ((and t1-ca (not (fx= did (DOM-TIMED)))
+              (or (not allow-ntcp) (not (fx= zones 2)) (not (fx= schemes 1))
+                  (not (or (fx= tls 1) (fx= tls 2))) (not (fx= redir 0)) (not (fx= meta 0))
+                  (not (fx= conns 1)) (fx> (netgrantspec-max-req-bytes g) 4096)
+                  (not hexact) (null (find-hostmap hm hpat))))
+         "ERR_ARG: V21 T1-TLS-CA HTTPS grant requires LAN CA tls_mode 1..2 max_conns=1")
+        ((and t1-ca (fx= did (DOM-TIMED)) (not (fx= conns 1)))
+         "ERR_ARG: V21 T1-TLS-CA timed grant requires max_conns=1")
+        ((and (or (fx= back (BACKEND-NATIVE)) (fx= back (BACKEND-NATIVE-VMM))) (not native-ok))
+         "ERR_ARG: V11 native backend grant violates scheme/tls_mode constraints")
+        ((and (fx= prof (PROFILE-T1))
+              (or (not (fx= zones 2)) (not (fx= schemes 32)) (not (fx= meta 0))
+                  (not hexact) (null (find-hostmap hm hpat))))
+         "ERR_ARG: V11 T1 grant must be exact hostmap UDP LAN with meta 0")
+        ((and (fx= back (BACKEND-HOST)) (not (fx= (fxand schemes 32) 0)))
+         "ERR_ARG: V11 host backend forbids UDP scheme")
+        ((and (fx= back (BACKEND-BROWSER-LIVE))
+              (or (not (fx= ops 1)) (not (fx= schemes 1)) (not (fx= tls 1))
+                  (not (fx= kex 0)) (not (fx= zones 4)) (not (fx= redir 0)) (not (fx= pmin pmax))))
+         "ERR_ARG: V8/V11 browser-live grant violates constraints")
+        ((and (fx= did (DOM-TIMED)) (not (timed-grant-ok-p g hkind hm (netpolicy-interfaces p) t1-ca)))
+         "ERR_ARG: V11 timed grant violates Roughtime port 2002 envelope")
+        (t ""))))
+
+  ;; Single-pass grant validator returning Result (gc<<20 | wsz) str (strictly typed, 1 Ok at loop end).
+  (def- validate-grants-loop ((xs (list NetGrantSpec)) (p NetPolicy) (is-v6 bool) (ca-zero bool)
+                              (doms (list NetDomainSpec)) (pins (list NetPinSet))
+                              (ress (list NetResolverSpec)) (lan-bits i64) (hm (list NetHostMapEntry))
+                              (has-prev bool) (cur-dom i64) (prev-gid i64) (cur-cnt i64) (init-cnt i64)
+                              (t1-conns i64) (t1-timed-conns i64) (gc i64) (wsz i64)) -> (res/Result i64 str)
+    (if (null xs)
+      (let* ((prof (netpolicy-profile p))
+             (t1-ca (and (fx= prof 2) (v6/v6-t1-tls-ca-enabled-p (netpolicy-v6-ext p)))))
+        (cond
+          ((and (fx= prof 1) (fx> (fx+ t1-conns t1-timed-conns) 4)) (perr "ERR_ARG: V11 T1 sum of max_conns exceeds 4"))
+          ((and (fx= prof 2) (not t1-ca) (fx> (fx+ t1-conns t1-timed-conns) 1))
+           (perr "ERR_ARG: V11 T1-TLS sum of max_conns exceeds 1"))
+          ((and t1-ca (or (fx> t1-conns 1) (fx> t1-timed-conns 1)))
+           (perr "ERR_ARG: V21 T1-TLS-CA allows <= 1 HTTPS conn and <= 1 timed UDP conn"))
+          (t (res/Ok (fxor (fxshl gc 20) wsz)))))
+      (let* ((g (car xs)) (did (netgrantspec-dom-id g)) (gid (netgrantspec-grant-id g))
+             (prof (netpolicy-profile p)) (drow (find-domain doms did))
+             (implicit-sup (and (not (fx= prof 0)) (or (fx= did 1) (fx= did 2))))
+             (recv-ok (if (null drow) implicit-sup (netdomainspec-net-recv-ok drow)))
+             (untr (if (null drow) nil (netdomainspec-untrusted drow)))
+             (new-init (if (fx= did 2) (fx+ init-cnt 1) init-cnt))
+             (prev-cnt (cond ((fx= did cur-dom) cur-cnt) (implicit-sup 1) (t 0)))
+             (new-cnt (fx+ prev-cnt 1)) (mc (netgrantspec-max-conns g)))
+        (cond
+          ((and has-prev (not (or (fx> did cur-dom) (and (fx= did cur-dom) (fx> gid prev-gid)))))
+           (perr "ERR_ARG: V3 tables not in strictly ascending canonical order"))
+          ((fx>= gc 256) (perr "ERR_ARG: V14 table count exceeds limit"))
+          ((not recv-ok) (perr "ERR_ARG: V5 grant dom_id lacks net_recv_ok=1"))
+          ((fx> new-init 1) (perr "ERR_ARG: V7 at most one init grant allowed"))
+          ((fx> new-cnt 96) (perr "ERR_ARG: V14 domain exceeds 96 boot NetCap slots"))
+          (t (let ((ge (validate-one-grant g p is-v6 untr ca-zero pins ress lan-bits hm)))
+               (if (not (equal ge "")) (perr ge)
+                 (validate-grants-loop (cdr xs) p is-v6 ca-zero doms pins ress lan-bits hm
+                                       t did gid new-cnt new-init
+                                       (if (fx= did 33) t1-conns (fx+ t1-conns mc))
+                                       (if (fx= did 33) (fx+ t1-timed-conns mc) t1-timed-conns)
+                                       (fx+ gc 1)
+                                       (fx+ wsz (fx+ 59 (fx+ (len (netgrantspec-flow-path g))
+                                                             (len (netgrantspec-host-pattern g)))))))))))))
+
+  ;; V11: check profile/backend pair, v2/v6 global_flags, and pre-counted table limits (non-acyclic).
+  (def- validate-profile-backend ((p NetPolicy) (is-v6 bool) (ca-zero bool)
+                                  (dc i64) (ic i64) (rc i64) (pc i64) (hc i64) (gc i64)) -> str
+    (let* ((prof (netpolicy-profile p)) (back (netpolicy-backend p))
+           (gf (netpolicy-global-flags p)) (ext (netpolicy-v6-ext p))
+           (is-wl (and is-v6 (not (null ext)) (not (null (v6/netpolicyv6ext-v5-interfaces ext)))
+                       (not (fx= (fxand gf 128) 0))))
+           (allow-ntcp (not (fx= (fxand gf 4) 0))) (allow-dup (not (fx= (fxand gf 16) 0)))
+           (allow-q (not (fx= (fxand gf 32) 0))) (allow-wl (not (fx= (fxand gf 128) 0)))
+           (any-wl (if (null (netpolicy-interfaces p)) nil (policy-has-wireless-ifc-p (netpolicy-interfaces p))))
+           (pair-ok (or (and (fx= prof 3) (or (fx= back 2) (fx= back 1) (fx= back 4)))
+                        (and (fx= prof 0) (fx= back 0)) (and (fx= prof 1) (fx= back 1))
+                        (and (fx= prof 2) (fx= back 1)) (and (fx= prof 4) (fx= back 3))
+                        (and (fx= prof 5) (fx= back 1)))))
+      (cond
+        ((fx< (len (netpolicy-aosp1-digest p)) 0) (validate-profile-backend p is-v6 ca-zero dc ic rc pc hc gc))
+        ((not pair-ok) "ERR_ARG: V11 invalid profile/backend pair")
+        ((or (fx< gf 0) (fx> gf 255)) "ERR_ARG: V2 invalid global_flags")
+        ((and (not is-v6) allow-wl (not any-wl)) "ERR_ARG: V11 allow_wireless requires wireless interface")
+        ((and (not is-v6) any-wl (not allow-wl)) "ERR_ARG: V11 wireless interface requires allow_wireless")
+        ((and is-v6 allow-wl (not is-wl)) "ERR_ARG: V11 allow_wireless requires wireless interface")
+        ((and (not (fx= (fxand gf 1) 0)) (not (and is-v6 (v6/v6-has-loopback-authority-p ext))))
+         "ERR_ARG: V9 allow_loopback requires v6 with LoopbackBindSpec or loopback listener")
+        ((or (fx> dc 14) (fx> ic 1) (fx> rc 8) (fx> pc 16) (fx> hc 256) (fx> gc 256))
+         "ERR_ARG: V14 table count exceeds limit")
+        ((and (or allow-dup allow-q) (not (fx= back 2)))
+         "ERR_ARG: V11 allow_duplex_tls and allow_quic_h3 require BACKEND_HOST")
+        ((and allow-ntcp (or (fx= back 2) (fx= back 3)))
+         "ERR_ARG: V11 allow_native_tcp forbidden on host/browser-live backend")
+        ((and (fx= prof 0) (or (not (fx= gf 0)) (not ca-zero) (fx> dc 0) (fx> ic 0)
+                               (fx> rc 0) (fx> pc 0) (fx> hc 0) (fx> gc 0)))
+         "ERR_ARG: V11 T0 policy must be empty")
+        ((and (or (fx= back 1) (fx= back 4)) (not (fx= ic 1)))
+         "ERR_ARG: V11 native backend requires exactly 1 interface")
+        ((and (fx= prof 1) (or (fx> rc 0) (fx> hc 8) (fx> gc 6)))
+         "ERR_ARG: V11 T1 exceeds resolver/hostmap/grant limits")
+        ((and (fx= prof 2) (or (not allow-ntcp) (fx> rc 0) (fx> hc 8) (fx> gc 6)))
+         "ERR_ARG: V11 T1-TLS requires allow_native_tcp and hostmap-only limits")
+        ((and (fx= back 2) (fx> ic 0)) "ERR_ARG: V11 host backend requires 0 interfaces")
+        ((and (fx= back 3) (or (fx> ic 0) (fx> rc 0) (fx> pc 0) (fx> hc 0) (not ca-zero) (not (fx= gf 0))))
+         "ERR_ARG: V11 browser-live requires empty tables, zero CA, global_flags 0")
+        (t ""))))
+
+  ;; Sum wire bytes of a NetAddr list (1 byte family + addr byte length per entry).
+  (def- wire-size-addrs ((xs (list NetAddr)) (acc i64)) -> i64
+    (if (null xs) acc (wire-size-addrs (cdr xs) (fx+ acc (fx+ 1 (len (netaddr-bytes (car xs))))))))
+
+  ;; Sum wire bytes of hostmap rows.
+  (def- wire-size-hostmap ((xs (list NetHostMapEntry)) (acc i64)) -> i64
+    (if (null xs) acc
+      (let ((h (car xs)))
+        (wire-size-hostmap (cdr xs) (fx+ acc (fx+ 3 (fx+ (len (nethostmapentry-host h))
+                                                         (wire-size-addrs (nethostmapentry-addrs h) 0))))))))
+
+  ;; Sum wire bytes of interface rows for canonical version 3 (13 B), 4 (14/63 B), or 5 (5..63 B).
+  (def- wire-size-ifcs ((xs (list NetInterfaceSpec)) (is-v4 bool) (is-v5 bool) (acc i64)) -> i64
+    (if (null xs)
+      acc
+      (let* ((ifc (car xs))
+             (row (cond
+                    (is-v5 (v5/v5-wire-row-size (netinterfacespec-has-v4-p ifc)
+                                                (netinterfacespec-has-v6-p ifc)))
+                    ((not is-v4) 13)
+                    ((netinterfacespec-has-v6-p ifc) 63)
+                    (t 14))))
+        (wire-size-ifcs (cdr xs) is-v4 is-v5 (fx+ acc row)))))
+
+  ;; Collect trusted net_recv_ok=1 domain IDs directly (zero V6DomProj allocation).
+  (def- trusted-recv-doms ((xs (list NetDomainSpec)) (acc (list i64))) -> (list i64)
+    (if (null xs) acc
+      (let ((d (car xs)))
+        (trusted-recv-doms (cdr xs)
+                           (if (and (not (netdomainspec-untrusted d)) (netdomainspec-net-recv-ok d))
+                             (cons (netdomainspec-dom-id d) acc) acc)))))
+
+  ;; True iff any interface (v5 or legacy) forbids TCP listeners (OWE unauthenticated AP or WWAN link_kind=2).
+  (def- has-listen-forbid-ifc-p ((xs (list NetInterfaceSpec)) (v5s (list v6/NetInterfaceSpecV5))) -> bool
+    (cond
+      ((not (null v5s))
+       (let ((r (car v5s)))
+         (or (not (fx= (fxand (v6/netinterfacespecv5-wl-ifc-flags r) 16) 0))
+             (fx= (v6/netinterfacespecv5-link-kind r) 2)
+             (has-listen-forbid-ifc-p xs (cdr v5s)))))
+      ((not (null xs))
+       (or (fx= (netinterfacespec-link-kind (car xs)) 2) (has-listen-forbid-ifc-p (cdr xs) nil)))
+      (t nil)))
+
+  ;; Reverse a short resolver list tail-recursively so raw-v6-resolvers emits rows in forward order.
+  (def- rev-v6-res ((xs (list NetResolverSpec)) (acc (list NetResolverSpec))) -> (list NetResolverSpec)
+    (if (null xs) acc (rev-v6-res (cdr xs) (cons (car xs) acc))))
+
+  ;; Project resolver rows in forward order to raw tuples (zero V6ResolverProj struct allocation).
+  (def- raw-v6-resolvers ((xs (list NetResolverSpec)) (acc (list (pair i64 (pair i64 (pair i64 str))))))
+    -> (list (pair i64 (pair i64 (pair i64 str))))
+    (if (null xs) acc
+      (let ((r (car xs)))
+        (raw-v6-resolvers (cdr xs)
+                          (cons (cons (netresolverspec-mode r)
+                                      (cons (netresolverspec-tls-mode r)
+                                            (cons (netresolverspec-port r) (netresolverspec-path r)))) acc)))))
+
+  ;; Single-pass grant scan for V16..V24: returns (any-https-tls . (browser-zero-redir . lo-grants)).
+  (def- scan-v6-grants ((xs (list NetGrantSpec)) (any-h bool) (br-z bool)
+                        (lo (list (pair i64 (pair i64 i64)))))
+    -> (pair bool (pair bool (list (pair i64 (pair i64 i64)))))
+    (if (null xs)
+      (cons any-h (cons br-z lo))
+      (let* ((g (car xs))
+             (h1 (or any-h (and (not (fx= (fxand (netgrantspec-scheme-mask g) 1) 0))
+                                (fx>= (netgrantspec-tls-mode g) 1) (fx<= (netgrantspec-tls-mode g) 3))))
+             (b1 (and br-z (or (not (fx= (netgrantspec-dom-id g) 5)) (fx= (netgrantspec-max-redirects g) 0))))
+             (l1 (if (and (fx= (netgrantspec-zone-mask g) 1) (fx= (netgrantspec-sink-mask g) 8)
+                          (fx= (netgrantspec-scheme-mask g) 16))
+                   (cons (cons (netgrantspec-dom-id g)
+                               (cons (netgrantspec-port-min g) (netgrantspec-port-max g))) lo)
+                   lo)))
+        (scan-v6-grants (cdr xs) h1 b1 l1))))
+
+  ;; Run V16..V24 validation directly over NetPolicy tables without V6*Proj wrapper allocations (non-acyclic).
+  (def- validate-v6-ext ((p NetPolicy) (ca-zero bool)) -> (res/Result bool str)
+    (if (fx< (len (netpolicy-aosp1-digest p)) 0)
+      (validate-v6-ext p ca-zero)
+      (let* ((ext0 (netpolicy-v6-ext p))
+             (ext (if (null ext0) (v6/make-netpolicyv6ext-empty) ext0))
+             (gf (netpolicy-global-flags p)) (vf (v6/netpolicyv6ext-v6-ext-flags ext))
+             (back (netpolicy-backend p))
+             (is-wl (fx= (fxand gf (GFLAG-ALLOW-WIRELESS)) (GFLAG-ALLOW-WIRELESS)))
+             (allow-v6 (fx= (fxand gf (GFLAG-ALLOW-IPV6)) (GFLAG-ALLOW-IPV6)))
+             (v5s (if is-wl (v6/netpolicyv6ext-v5-interfaces ext) nil))
+             (v5r (if is-wl (v6/v6-validate-v5-interfaces v5s allow-v6 vf back (len (netpolicy-resolvers p)) nil) (res/Ok t))))
+        (if (res/err-p v5r) v5r
+          (let ((gs (scan-v6-grants (netpolicy-grants p) nil t nil)))
+            (v6/v6-validate-all-raw ext (netpolicy-profile p) back gf ca-zero
+                                    (trusted-recv-doms (netpolicy-domains p) nil)
+                                    (has-listen-forbid-ifc-p (netpolicy-interfaces p) v5s)
+                                    (raw-v6-resolvers (rev-v6-res (netpolicy-resolvers p) nil) nil)
+                                    (car gs) (car (cdr gs)) (cdr (cdr gs))))))))
+
+  ;; Validate a NetPolicy against all static boot rules V1..V24 (fail-closed) in a single pass.
+  (def os-net-policy-validate ((p NetPolicy)) -> (res/Result bool str)
+    (let ((err (validate-tables p (os-net-policy-ver p))))
+      (if (equal err "") (res/Ok t) (perr err))))
+
+  ;; Single-pass table validator V1..V24 behind os-net-policy-validate (returns "" on success; non-acyclic).
+  (def- validate-tables ((p NetPolicy) (ver i64)) -> str
+    (let* ((aosp1 (netpolicy-aosp1-digest p))
+           (ca (netpolicy-ca-bundle-digest p))
+           (ifcs (netpolicy-interfaces p))
+           (hm (netpolicy-hostmap p))
+           (ext0 (netpolicy-v6-ext p)))
+      (cond
+        ((fx< (len aosp1) 0) (validate-tables p ver))
+        ((or (not (fx= (len aosp1) 32)) (not (fx= (len ca) 32)))
+         "ERR_ARG: V2 digest must be 32 bytes")
+        ((or (and (not (null ifcs)) (not (null (cdr ifcs))) (not (ifcs-sorted-p ifcs 0)))
+             (and (not (null hm)) (not (null (cdr hm))) (not (hostmap-sorted-p hm nil "")))
+             (and (not (null ext0)) (not (v6/v6-canonical-order-p ext0))))
+         "ERR_ARG: V3 tables not in strictly ascending canonical order")
+        (t
+         (let* ((ca-zero (zero-digest32-p ca))
+                (gf (netpolicy-global-flags p))
+                (prof (netpolicy-profile p))
+                (back (netpolicy-backend p))
+                (is-v5 (fx= ver 5))
+                (is-v6 (fx= ver 6))
+                (is-v4 (or (fx= ver 4) is-v6))
+                (v6f (if (null ext0) 0 (v6/netpolicyv6ext-v6-ext-flags ext0)))
+                (is-wl (and is-v6 (not (fx= (fxand gf 128) 0))))
+                (has-v5-ifcs (and (not (null ext0)) (not (null (v6/netpolicyv6ext-v5-interfaces ext0)))))
+                (allow-v6 (not (fx= (fxand gf 8) 0)))
+                (allow-timed (not (fx= (fxand gf 64) 0)))
+                (ress (netpolicy-resolvers p))
+                (pins (netpolicy-pinsets p))
+                (doms (netpolicy-domains p)))
+           (cond
+             ((and is-wl (not (null ifcs))) "ERR_ARG: V15 wireless policy forbids legacy interfaces")
+             ((and (not is-wl) has-v5-ifcs) "ERR_ARG: V15 v5_interfaces requires allow_wireless flag")
+             (t
+              (let ((pp (validate-pinsets pins 0 0 0)))
+                (if (fx< pp 0)
+                  (val-err-str pp aosp1)
+                  (let ((dc (validate-domains doms prof back allow-timed 0 0)))
+                    (if (fx< dc 0)
+                      (val-err-str dc aosp1)
+                      (let ((hme (if (null hm) "" (validate-hostmap hm prof allow-v6))))
+                        (if (not (equal hme ""))
+                          hme
+                          (let ((rp (validate-resolvers ress back ca-zero pins ifcs allow-v6 is-v6 0 0 0 0)))
+                            (if (fx< rp 0)
+                              (val-err-str rp aosp1)
+                              (let* ((rc (fxshr rp 28))
+                                     (lbits (fxand (fxshr rp 20) 255))
+                                     (rwsz (fxand rp 1048575))
+                                     (ir (if (null ifcs) (res/Ok t)
+                                           (validate-ifcs ifcs allow-v6 rc is-v5 is-v6 v6f back))))
+                                (if (res/err-p ir)
+                                  (res/err-err ir)
+                                  (let ((gr (validate-grants-loop (netpolicy-grants p) p is-v6 ca-zero
+                                                                  doms pins ress lbits hm nil -1 0 0 0 0 0 0 0)))
+                                    (if (res/err-p gr)
+                                      (res/err-err gr)
+                                      (let* ((gp (res/ok-val gr))
+                                             (pc (fxshr pp 20))
+                                             (pwsz (fxand pp 1048575))
+                                             (gc (fxshr gp 20))
+                                             (gwsz (fxand gp 1048575))
+                                             (ic
+                                               (cond
+                                                 ((and is-wl (not (null ext0)))
+                                                  (len (v6/netpolicyv6ext-v5-interfaces ext0)))
+                                                 ((null ifcs) 0)
+                                                 (t (len ifcs))))
+                                             (hc (if (null hm) 0 (len hm)))
+                                             (pbe (validate-profile-backend p is-v6 ca-zero dc ic rc pc hc gc)))
+                                        (if (not (equal pbe "")) pbe
+                                          (let ((v6e (if (not is-v6) ""
+                                                       (let ((r (validate-v6-ext p ca-zero)))
+                                                         (if (res/err-p r) (res/err-err r) "")))))
+                                            (if (not (equal v6e "")) v6e
+                                              (let* ((ifc-sz (cond
+                                                               ((and is-wl (not (null ext0)))
+                                                                (v6/wire-size-v5-interfaces (v6/netpolicyv6ext-v5-interfaces ext0) 0))
+                                                               ((null ifcs) 0)
+                                                               (t (wire-size-ifcs ifcs is-v4 is-v5 0))))
+                                                     (ext-sz (if (and is-v6 (not (null ext0))) (v6/v6-wire-size-ext ext0) 0))
+                                                     (hwsz (if (null hm) 0 (wire-size-hostmap hm 0)))
+                                                     (tot (fx+ (fx+ 89 ext-sz)
+                                                               (fx+ (fx* 10 dc)
+                                                                    (fx+ ifc-sz (fx+ rwsz (fx+ pwsz (fx+ hwsz gwsz))))))))
+                                                (if (fx> tot 65536)
+                                                  "ERR_SIZE: encoded AOSN1 exceeds 65536 B"
+                                                  "")))))))))))))))))))))))))
+
+  ;; Check V6 trust-flag agreement between AOSN1 domains and AlienFS trust map.
+  (def- check-fs-trust-loop ((xs (list NetDomainSpec)) (fs-trust (map i64 bool))) -> bool
+    (if (null xs)
+      t
+      (let* ((d (car xs))
+             (did (netdomainspec-dom-id d)))
+        (if (and (has fs-trust did) (not (eq (get fs-trust did) (netdomainspec-untrusted d))))
+          nil
+          (check-fs-trust-loop (cdr xs) fs-trust)))))
+
+  ;; True iff AlienFS agrees that the implicit supervisor dom (kernel or init, trusted on every non-T0
+  ;; profile, V6) is trusted; an explicit AOSN1 row for it is checked by check-fs-trust-loop instead.
+  (def- implicit-sup-trust-ok-p ((p NetPolicy) (did i64) (fs-trust (map i64 bool))) -> bool
+    (or (fx= (netpolicy-profile p) (PROFILE-T0))
+        (not (has fs-trust did))
+        (not (get fs-trust did))))
+
+  ;; Validate NetPolicy including V6 boot-time aosp1_digest equality and AlienFS trust-flag agreement
+  ;; over the EFFECTIVE AOSN1 trust table: explicit rows plus the implicit trusted kernel and init rows.
+  ;; fs-trust maps dom_id -> AlienFS untrusted flag for every dom with AppGrantSpec rows.
+  (def os-net-policy-validate-with-aosp1 ((p NetPolicy) (expected-aosp1 str) (fs-trust (map i64 bool)))
+    -> (res/Result bool str)
+    (cond
+      ((not (equal (netpolicy-aosp1-digest p) expected-aosp1))
+       (res/Err "ERR_ARG: V6 aosp1_digest mismatch"))
+      ((not (check-fs-trust-loop (netpolicy-domains p) fs-trust))
+       (res/Err "ERR_ARG: V6 domain trust flag disagrees with AlienFS"))
+      ((not (and (implicit-sup-trust-ok-p p (DOM-KERNEL) fs-trust)
+                 (implicit-sup-trust-ok-p p (DOM-INIT) fs-trust)))
+       (res/Err "ERR_ARG: V6 implicit kernel/init trust disagrees with AlienFS"))
+      (t (os-net-policy-validate p))))
+
+  ;; Decode AOSN1 wire bytes (V1) and validate all rules V2..V15 fail-closed; additionally require the
+  ;; canonical round trip encode(decode(wire)) = wire, so the admitted struct is exactly the certified bytes.
+  (def os-net-policy-decode-and-validate ((wire str)) -> (res/Result NetPolicy str)
+    (let ((dr (os-net-policy-decode wire)))
+      (if (res/err-p dr)
+        dr
+        (let ((vr (os-net-policy-validate (res/ok-val dr))))
+          (if (res/err-p vr)
+            (res/Err (res/err-err vr))
+            (let ((er (os-net-policy-encode (res/ok-val dr))))
+              (if (and (res/ok-p er) (equal (res/ok-val er) wire))
+                dr
+                (res/Err "ERR_CORRUPT: V1 AOSN1 wire is not the canonical encoding"))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Canonical Demo Policies (section 9.3 & Appendix A.3)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Unwrap a known-valid constant hex literal to raw bytes.
+  (def- must-hex ((h str)) -> str
+    (let ((r (os-net-hex-to-bytes h)))
+      (if (res/ok-p r) (res/ok-val r) "")))
+
+  ;; Canonical demo policy aosn1_demo_t1 (T1, native, 215 B).
+  (def os-net-demo-policy-t1 () -> NetPolicy
+    (let ((aosp1-t1 (must-hex "ba227b08acb4bca6f538a8cb936207df89afe5e7fa15eff3ba12aab0b8bb80bc"))
+          (doms (list (make-netdomainspec 3 nil nil) (make-netdomainspec 9 nil t)))
+          (ifcs (list (make-netinterfacespec 1 1 (os-net-ipv4-bytes 192 168 1 20) 24
+                                             (os-net-ipv4-bytes 0 0 0 0) 1500)))
+          (hm (list (make-nethostmapentry "collector.lan"
+                                          (list (make-netaddr 4 (os-net-ipv4-bytes 192 168 1 10))))))
+          (grants (list (make-netgrantspec 9 1 0 1 16 2 32 0 0 0 0 0 0 9000 9000 1 0
+                                           65536 65536 1 63 0 "" "collector.lan"))))
+      (make-netpolicy (PROFILE-T1) (BACKEND-NATIVE) 2 aosp1-t1 (os-net-zero-digest32)
+                      doms ifcs nil nil hm grants)))
+
+  ;; Canonical demo policy aosn1_demo_t3w (T3-Wasm, browser-live, 169 B).
+  (def os-net-demo-policy-t3w () -> NetPolicy
+    (let ((aosp1-t3 (must-hex "1b14b8d9433c23dfe6ed08f77e7dbc4fac727626f48e7267eea9e0cddc71dfb9"))
+          (doms (list (make-netdomainspec 3 nil nil) (make-netdomainspec 5 nil t)))
+          (grants (list (make-netgrantspec 5 1 0 1 16 4 1 1 0 0 0 3 0 443 443 16 0
+                                           4194304 33554432 0 63 0 "" "*"))))
+      (make-netpolicy (PROFILE-T3-WASM) (BACKEND-BROWSER-LIVE) 0 aosp1-t3 (os-net-zero-digest32)
+                      doms nil nil nil nil grants)))
+
+  ;; Canonical demo policy aosn1_demo_t2h (T2, host, 364 B).
+  (def os-net-demo-policy-t2h () -> NetPolicy
+    (let* ((aosp1-t3 (must-hex "1b14b8d9433c23dfe6ed08f77e7dbc4fac727626f48e7267eea9e0cddc71dfb9"))
+          (ca (must-hex "d48c772d38ff495bb2656f10920eeb44affb4c9140ec79c09050479bf55287ff"))
+          (pin (must-hex "a72bee36b52e8cb2e693acac7ee450457fed1a25a9f9d7db02b6c6b5eaefb65b"))
+          (doms (list (make-netdomainspec 3 nil nil)
+                      (make-netdomainspec 5 nil t)
+                      (make-netdomainspec 6 nil t)))
+          (resolvers (list (make-netresolverspec 1 1 3 0 1 "dns.alienos.example" 443 "/dns-query"
+                                                 (list (make-netaddr 4 (os-net-ipv4-bytes 1 1 1 1))
+                                                       (make-netaddr 4 (os-net-ipv4-bytes 1 0 0 1))))))
+          (pinsets (list (make-netpinset 1 (list pin))))
+          (grants (list (make-netgrantspec 5 1 0 1 16 4 1 1 0 0 1 3 0 443 443 16 0
+                                           4194304 33554432 0 63 0 "" "*")
+                        (make-netgrantspec 6 1 0 2 16 4 1 1 0 0 1 0 0 443 443 2 0
+                                           16777216 65536 1 63 1 "/v1/photos" "upload.alienos.example"))))
+      (make-netpolicy (PROFILE-T2) (BACKEND-HOST) 0 aosp1-t3 ca
+                      doms nil resolvers pinsets nil grants))))

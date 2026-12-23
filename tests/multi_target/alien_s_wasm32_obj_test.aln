@@ -13,9 +13,16 @@
 ;;;   3. --hidden (WASM_SYM_VISIBILITY_HIDDEN + --export-dynamic + header visibility pragma) and
 ;;;      --trap-mode sym:NAME / extern (custom C trap handler linked & executed live, 0 imports).
 ;;;   4. Fail-closed negative matrix (hosted wasm32/wasm32-wasi rejected, unsupported flags/ops rejected).
+;;;   7. -Os code density (structured CFG with 0 br_table, single-use stackification, fused unsigned loads,
+;;;      hoisted wraparound guards, per-leaf size ratchets) and live parity: 0x80000000/0xFFFFFFFF zero extension,
+;;;      stackified loads vs aliasing stores and storing call-leafs, dominated vs non-dominated BCE, a byte-exact
+;;;      4 GiB straddle model (traps land after every earlier store) under inline and sym trap modes, and an
+;;;      irreducible-CFG fixture that must keep the flat br_table fallback.
 
 (import sh :as sh)
 (import str :as s)
+(import json :as json)
+(import testkit :as tk)
 
 ;; Print PASS or abort immediately with a diagnostic message.
 (def- w32-check ((label str) (ok bool)) -> bool !io
@@ -290,33 +297,34 @@
          (sr (rd-uleb bs p0 p1)) (cr (rd-uleb bs (at sr 1) p1)))
     (vec (at sr 0) (parse-relocs-loop bs (at cr 1) p1 (at cr 0) nil))))
 
-;; Walk Wasm instructions inside one function body `[pos..end)` counting `memory.grow` (opcode 0x40) hits.
-(def- scan-body-mgrow ((bs str) (pos i64) (end i64) (hits i64)) -> i64
+;; Walk Wasm instructions inside one function body `[pos..end)` counting hits of opcode `want`
+;; (`memory.grow` = 0x40, `br_table` = 0x0e).
+(def- scan-body-op ((bs str) (pos i64) (end i64) (want i64) (hits i64)) -> i64
   (if (fx>= pos end) hits
-    (let ((op (byte bs pos)) (p1 (fx+ pos 1)))
+    (let* ((op (byte bs pos)) (p1 (fx+ pos 1)) (h (if (fx= op want) (fx+ hits 1) hits)))
       (cond
-        ((fx= op 64) (scan-body-mgrow bs (fx+ p1 1) end (fx+ hits 1)))
-        ((or (fx= op 2) (fx= op 3) (fx= op 4)) (scan-body-mgrow bs (fx+ p1 1) end hits))
+        ((fx= op 64) (scan-body-op bs (fx+ p1 1) end want h))
+        ((or (fx= op 2) (fx= op 3) (fx= op 4)) (scan-body-op bs (fx+ p1 1) end want h))
         ((or (fx= op 12) (fx= op 13) (fx= op 16) (fx= op 18)
              (fx= op 32) (fx= op 33) (fx= op 34) (fx= op 35) (fx= op 36) (fx= op 63))
-         (scan-body-mgrow bs (at (rd-uleb bs p1 end) 1) end hits))
+         (scan-body-op bs (at (rd-uleb bs p1 end) 1) end want h))
         ((or (fx= op 17) (fx= op 19))
-         (let ((r1 (rd-uleb bs p1 end))) (scan-body-mgrow bs (at (rd-uleb bs (at r1 1) end) 1) end hits)))
+         (let ((r1 (rd-uleb bs p1 end))) (scan-body-op bs (at (rd-uleb bs (at r1 1) end) 1) end want h)))
         ((fx= op 14)
          (let* ((cr (rd-uleb bs p1 end)) (p2 (skip-uleb-n bs (at cr 1) end (fx+ (at cr 0) 1))))
-           (scan-body-mgrow bs p2 end hits)))
-        ((or (fx= op 65) (fx= op 66)) (scan-body-mgrow bs (skip-sleb bs p1 end) end hits))
-        ((fx= op 67) (scan-body-mgrow bs (fx+ p1 4) end hits))
-        ((fx= op 68) (scan-body-mgrow bs (fx+ p1 8) end hits))
+           (scan-body-op bs p2 end want h)))
+        ((or (fx= op 65) (fx= op 66)) (scan-body-op bs (skip-sleb bs p1 end) end want h))
+        ((fx= op 67) (scan-body-op bs (fx+ p1 4) end want h))
+        ((fx= op 68) (scan-body-op bs (fx+ p1 8) end want h))
         ((and (fx>= op 40) (fx<= op 62))
-         (let ((r1 (rd-uleb bs p1 end))) (scan-body-mgrow bs (at (rd-uleb bs (at r1 1) end) 1) end hits)))
+         (let ((r1 (rd-uleb bs p1 end))) (scan-body-op bs (at (rd-uleb bs (at r1 1) end) 1) end want h)))
         ((fx= op 252)
          (let* ((sr (rd-uleb bs p1 end)) (sub (at sr 0)) (p2 (at sr 1)))
            (cond
-             ((fx= sub 10) (scan-body-mgrow bs (fx+ p2 2) end hits))
-             ((fx= sub 11) (scan-body-mgrow bs (fx+ p2 1) end hits))
-             (t (scan-body-mgrow bs p2 end hits)))))
-        (t (scan-body-mgrow bs p1 end hits))))))
+             ((fx= sub 10) (scan-body-op bs (fx+ p2 2) end want h))
+             ((fx= sub 11) (scan-body-op bs (fx+ p2 1) end want h))
+             (t (scan-body-op bs p2 end want h)))))
+        (t (scan-body-op bs p1 end want h))))))
 
 (def- skip-uleb-n ((bs str) (pos i64) (lim i64) (k i64)) -> i64
   (if (fx<= k 0) pos (skip-uleb-n bs (at (rd-uleb bs pos lim) 1) lim (fx- k 1))))
@@ -325,19 +333,22 @@
   (if (fx<= rem 0) pos
     (skip-local-runs bs (fx+ (at (rd-uleb bs pos lim) 1) 1) lim (fx- rem 1))))
 
-;; Count `memory.grow` across all function bodies in a Wasm `CODE` section.
-(def- scan-code-mgrow-loop ((bs str) (pos i64) (lim i64) (rem i64) (hits i64)) -> i64
+;; Count opcode `want` across all function bodies in a Wasm `CODE` section.
+(def- scan-code-op-loop ((bs str) (pos i64) (lim i64) (rem i64) (want i64) (hits i64)) -> i64
   (if (fx<= rem 0) hits
     (let* ((sr (rd-uleb bs pos lim)) (bstart (at sr 1)) (bend (fx+ bstart (at sr 0)))
            (lr (rd-uleb bs bstart bend)) (istart (skip-local-runs bs (at lr 1) bend (at lr 0))))
-      (scan-code-mgrow-loop bs bend lim (fx- rem 1) (scan-body-mgrow bs istart bend hits)))))
+      (scan-code-op-loop bs bend lim (fx- rem 1) want (scan-body-op bs istart bend want hits)))))
 
-(def- count-wasm-mgrow ((bs str)) -> i64
+;; Count opcode `want` in every function body of Wasm object bytes `bs`.
+(def- count-wasm-op ((bs str) (want i64)) -> i64
   (let* ((ps (parse-wasm-secs bs 8 (len bs) nil (map) (map)))
          (cspan (get (at ps 2) 10)))
     (if (null cspan) 0
       (let* ((p0 (at cspan 0)) (p1 (at cspan 1)) (cr (rd-uleb bs p0 p1)))
-        (scan-code-mgrow-loop bs (at cr 1) p1 (at cr 0) 0)))))
+        (scan-code-op-loop bs (at cr 1) p1 (at cr 0) want 0)))))
+
+(def- count-wasm-mgrow ((bs str)) -> i64 (count-wasm-op bs 64))
 
 ;; Check whether integer `x` appears in list `xs`.
 (def- has-i64 ((xs (list i64)) (x i64)) -> bool
@@ -997,13 +1008,14 @@
 (def- gen-rep-stmts ((i i64) (n i64) (line str) (acc (list str))) -> (list str)
   (if (fx>= i n) (reverse acc) (gen-rep-stmts (fx+ i 1) n line (cons line acc))))
 
-;; Compiler-only checks for Suite 6 (1024-way fan-out + exact 50000 accepted vs 50001 rejected).
+;; Compiler-only checks for Suite 6 (1024-way fan-out + exact 50000 accepted vs 50001 rejected). After single-use
+;; stackification and local compaction each `set!` keeps exactly one live `i64` local and the final value folds into
+;; the return, so N statements need exactly N Wasm locals (the `x` parameter included).
 (def- test-scale-and-local-cap-compile ((alien str) (dir str)) -> bool (!io !fs !exec)
   (let* ((d (cat dir "/s6")) (f-fan (cat d "/fan1024.aln")) (o-fan (cat d "/fan1024.o"))
          (f-ok50 (cat d "/exact50k.aln")) (o-ok50 (cat d "/exact50k.o"))
          (f-big (cat d "/over50k.aln")) (o-big (cat d "/over50k.o"))
-         (s3 "  (set! x (bit-xor (+ x 1) (shr x 1)))\n")
-         (s2 "  (set! x (bit-xor x (shr x 7)))\n"))
+         (s3 "  (set! x (bit-xor (+ x 1) (shr x 1)))\n"))
     (sh/mkdir-p d)
     (write-file f-fan
       (bytes-concat (append (gen-fanout-leaves 0 1024 nil)
@@ -1013,12 +1025,12 @@
       (list alien "--alien-s" "--target" "wasm32-none" "-O2" "--file" f-fan "--out-obj" o-fan))
     (write-file f-ok50
       (bytes-concat (cons "(def exact50k ((x i64)) -> i64\n"
-        (append (gen-rep-stmts 0 16665 s3 nil) (list "  (return x))\n")))))
+        (append (gen-rep-stmts 0 50000 s3 nil) (list "  (return x))\n")))))
     (w32-ok "6b: compile exact 50000-local boundary leaf (-O1)"
       (list alien "--target" "wasm32-none" "-O1" "--file" f-ok50 "--out-obj" o-ok50))
     (write-file f-big
       (bytes-concat (cons "(def over50k ((x i64)) -> i64\n"
-        (append (gen-rep-stmts 0 16664 s3 nil) (append (gen-rep-stmts 0 2 s2 nil) (list "  (return x))\n"))))))
+        (append (gen-rep-stmts 0 50001 s3 nil) (list "  (return x))\n")))))
     (w32-fail "6c: fail-closed at exact 50001 Wasm locals (exceeds 50000)" "50001 Wasm locals"
       (list alien "--target" "wasm32-none" "-O1" "--file" f-big "--out-obj" o-big))))
 
@@ -1040,11 +1052,583 @@
     (write-file j-ok50
       (bytes-concat (list
         "const fs=require('fs'), e=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2]))).exports;\n"
-        "let x = 7n; for (let i = 0; i < 16665; i++) x = BigInt.asIntN(64, (x + 1n) ^ (BigInt.asUintN(64, x) >> 1n));\n"
+        "let x = 7n; for (let i = 0; i < 50000; i++) x = BigInt.asIntN(64, (x + 1n) ^ (BigInt.asUintN(64, x) >> 1n));\n"
         "if (e.exact50k(7n) !== x) { console.error('exact50k mismatch:', e.exact50k(7n), x); process.exit(1); }\n"
         "console.log('EXACT_50000_OK');\n")))
     (w32-check "6b: Node instantiates and verifies exact 50000-local leaf"
       (s/contains (w32-ok "6b: run Node exact 50000-local leaf" (list nd j-ok50 w-ok50)) "EXACT_50000_OK"))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 7: -Os Code Density (structured CFG, stackification, fused unsigned loads, dominated wraparound guards)
+;;          + Live Parity (zero extension, load/store ordering, dominated vs non-dominated BCE, 4 GiB straddle,
+;;            short-memory engine fault order, negative indexed offsets, and disjoint composite guard keys)
+;; ---------------------------------------------------------------------------
+
+;; Density/parity kernels: guarded and checked 4x load-u32 sums, 0x80000000/0xFFFFFFFF zero extension, unsigned
+;; compares, stackified load before an aliasing store or a storing call-leaf, dominated vs non-dominated length guards,
+;; a break loop, an ampk-style header/zero-padding validator, and a store-then-load straddle kernel.
+(def- s7-alien-src () -> str
+  (bytes-concat (list
+    "(def k_sum4g ((b (slice u8))) -> i64\n"
+    "  (if (< (len b) 16) (return -1))\n"
+    "  (return (+ (+ (+ (load-u32 b 0) (load-u32 b 4)) (load-u32 b 8)) (load-u32 b 12))))\n"
+    "(def k_sum4 ((b (slice u8))) -> i64\n"
+    "  (return (+ (+ (+ (load-u32 b 0) (load-u32 b 4)) (load-u32 b 8)) (load-u32 b 12))))\n"
+    "(def k_ext ((b (slice u8))) -> i64\n"
+    "  (if (< (len b) 16) (return -1))\n"
+    "  (return (bit-xor (+ (load-u32 b 0) (load-u16 b 4)) (+ (at b 6) (shl (load-u32 b 8) 1)))))\n"
+    "(def k_cmpu ((b (slice u8))) -> i64\n"
+    "  (if (< (len b) 16) (return -1))\n"
+    "  (let ((a i64 (load-u32 b 0)) (c i64 (load-u32 b 8)))\n"
+    "    (return (+ (if (u< a c) 1 0) (+ (if (< a 0) 10 0) (if (> c 4294967294) 100 0))))))\n"
+    "(def k_alias ((b (slice u8 mut)) (v i64)) -> i64\n"
+    "  (if (< (len b) 16) (return -1))\n"
+    "  (let ((a i64 (load-u64 b 0)))\n"
+    "    (put-u64! b 0 v)\n"
+    "    (return (+ (* a 3) (load-u64 b 0)))))\n"
+    "(def- s7_bump ((s (slice u8 mut))) -> i64 (put-u32! s 0 7) (return 0))\n"
+    "(def k_alias2 ((b (slice u8 mut))) -> i64\n"
+    "  (if (< (len b) 8) (return -1))\n"
+    "  (return (+ (load-u32 b 0) (+ (call-leaf s7_bump b) (* (load-u32 b 0) 1000)))))\n"
+    "(def k_dom ((b (slice u8)) (x i64)) -> i64\n"
+    "  (if (> x 0) (if (< (len b) 16) (return -1)))\n"
+    "  (return (load-u32 b 12)))\n"
+    "(def k_domok ((b (slice u8))) -> i64\n"
+    "  (if (or (slice-null? b) (< (len b) 16)) (return -1))\n"
+    "  (return (load-u32 b 12)))\n"
+    "(def k_loop ((b (slice u8)) (n i64)) -> i64\n"
+    "  (let ((i i64 0) (s i64 0))\n"
+    "    (while (< i n)\n"
+    "      (if (= (at b i) 255) (break))\n"
+    "      (set! s (+ s (at b i)))\n"
+    "      (set! i (+ i 1)))\n"
+    "    (return s)))\n"
+    "(def k_val ((b (slice u8))) -> i64\n"
+    "  (if (< (len b) 64) (return -1))\n"
+    "  (if (!= (load-u32 b 0) 0x4b504d41) (return -2))\n"
+    "  (if (!= (load-u16 b 4) 1) (return -3))\n"
+    "  (if (!= (load-u32 b 8) 64) (return -4))\n"
+    "  (let ((cnt i64 (load-u32 b 12)))\n"
+    "    (if (or (< cnt 5) (> cnt 8)) (return -5))\n"
+    "    (if (!= (load-u64 b 16) (len b)) (return -6))\n"
+    "    (if (!= (load-u32 b 24) 0) (return -7))\n"
+    "    (let ((i i64 32))\n"
+    "      (while (< i 64)\n"
+    "        (if (!= (at b i) 0) (return -8))\n"
+    "        (set! i (+ i 1))))\n"
+    "    (return cnt)))\n"
+    "(def k_st ((b (slice u8 mut)) (v i64)) -> i64\n"
+    "  (put-u64! b 0 v)\n"
+    "  (put-u32! b 8 (bit-and v 0xffffffff))\n"
+    "  (put-u16! b 12 (bit-and v 0xffff))\n"
+    "  (put! b 14 (bit-and v 0xff))\n"
+    "  (return (+ (load-u64 b 16) (+ (load-u32 b 40) (load-u8 b 63)))))\n")))
+
+;; C harness: fixed 64-byte buffer fixtures plus `t_top_st` placing `k_st` at base 2^32 - k with a lying length.
+(def- s7-c-src () -> str
+  (bytes-concat (list
+    "#include <stdint.h>\n"
+    "#include \"s7.h\"\n"
+    "static uint8_t g[64];\n"
+    "static int hits;\n"
+    "void s7_trap(void) { hits++; }\n"
+    "int get_hits(void) { return hits; }\n"
+    "static void fill(int pat) { for (int i = 0; i < 64; i++) g[i] = (uint8_t)(pat == 0 ? 0 : (i * 7 + pat)); }\n"
+    "int64_t t_sum4g(int64_t len) { fill(3); return k_sum4g(g, len); }\n"
+    "int64_t t_sum4(int64_t len) { fill(3); return k_sum4(g, len); }\n"
+    "int64_t t_ext(void) { fill(0); g[3] = 0x80; g[4] = 0xff; g[5] = 0xff; g[6] = 0xff; for (int i = 8; i < 12; i++) g[i] = 0xff; return k_ext(g, 16); }\n"
+    "int64_t t_cmpu(void) { fill(0); g[3] = 0x80; for (int i = 8; i < 12; i++) g[i] = 0xff; return k_cmpu(g, 16); }\n"
+    "int64_t t_alias(int64_t v) { fill(5); return k_alias(g, 16, v); }\n"
+    "int64_t t_alias2(void) { fill(9); return k_alias2(g, 8); }\n"
+    "int64_t t_dom(int64_t len, int64_t x) { fill(1); return k_dom(g, len, x); }\n"
+    "int64_t t_domok(int64_t len) { fill(1); return k_domok(len ? g : (uint8_t *)0, len); }\n"
+    "int64_t t_loop(int64_t n) { fill(2); g[20] = 255; return k_loop(g, 64, n); }\n"
+    "int64_t t_val(int bad) {\n"
+    "  fill(0); g[0] = 'A'; g[1] = 'M'; g[2] = 'P'; g[3] = 'K'; g[4] = 1; g[8] = 64; g[12] = 6; g[16] = 64;\n"
+    "  if (bad == 1) g[2] = 'X'; else if (bad == 2) g[5] = 1; else if (bad == 3) g[9] = 1; else if (bad == 4) g[12] = 9;\n"
+    "  else if (bad == 5) g[17] = 1; else if (bad == 6) g[25] = 1; else if (bad == 7) g[63] = 1;\n"
+    "  return k_val(g, 64);\n"
+    "}\n"
+    "int64_t t_top_st(uint32_t k, int64_t v) { return k_st((uint8_t *)(uintptr_t)(0u - k), (int64_t)1 << 40, v); }\n")))
+
+;; Node driver: exact expected values (x86-64-none reference), traps (and the hook under `sym`), and a byte-exact
+;; 4 GiB straddle model of `k_st` (each wrapping access traps after every earlier store, never before).
+(def- s7-js () -> str
+  (bytes-concat (list
+    "const fs = require('fs');\n"
+    "const mode = process.argv[3];\n"
+    "const mod = new WebAssembly.Module(fs.readFileSync(process.argv[2]));\n"
+    "const e = new WebAssembly.Instance(mod).exports;\n"
+    "function fail(m) { console.error('S7 FAIL:', m); process.exit(1); }\n"
+    "function eq(nm, got, exp) { if (got !== exp) fail(nm + ' got ' + got + ' want ' + exp); }\n"
+    "function trap(nm, fn) {\n"
+    "  const h0 = e.get_hits(); let ok = false;\n"
+    "  try { fn(); } catch (x) { ok = x instanceof WebAssembly.RuntimeError; }\n"
+    "  if (!ok) fail('no trap: ' + nm);\n"
+    "  if (mode === 'sym' && e.get_hits() !== h0 + 1) fail('hook missed: ' + nm);\n"
+    "}\n"
+    "eq('sum4g16', e.t_sum4g(16n), 4444704948n); eq('sum4g15', e.t_sum4g(15n), -1n);\n"
+    "eq('sum4_16', e.t_sum4(16n), 4444704948n); trap('sum4_12', () => e.t_sum4(12n));\n"
+    "eq('ext', e.t_ext(), 10737483522n); eq('cmpu', e.t_cmpu(), 101n);\n"
+    "eq('alias', e.t_alias(1000n), -6733593499939559433n); eq('alias2', e.t_alias2(), 504834913n);\n"
+    "trap('dom8_0', () => e.t_dom(8n, 0n)); eq('dom8_1', e.t_dom(8n, 1n), -1n); eq('dom16_0', e.t_dom(16n, 0n), 1784896597n);\n"
+    "eq('domok8', e.t_domok(8n), -1n); eq('domok0', e.t_domok(0n), -1n); eq('domok16', e.t_domok(16n), 1784896597n);\n"
+    "eq('loop5', e.t_loop(5n), 80n); eq('loop64', e.t_loop(64n), 1370n); eq('loop0', e.t_loop(0n), 0n);\n"
+    "const vexp = [6n, -2n, -3n, -4n, -5n, -6n, -7n, -8n];\n"
+    "for (let b = 0; b < 8; b++) eq('val' + b, e.t_val(b), vexp[b]);\n"
+    "// 4 GiB straddle: k_st's 7 literal-offset accesses at base 2^32 - k must trap exactly at the first wrapping\n"
+    "// access, after every earlier store (hoisted guards never move a trap across an observable store).\n"
+    "const mem = e.memory; mem.grow(65536 - mem.buffer.byteLength / 65536);\n"
+    "const top = 4294967296 - 128;\n"
+    "const acc = [[1, 0, 8], [1, 8, 4], [1, 12, 2], [1, 14, 1], [0, 16, 8], [0, 40, 4], [0, 63, 1]];\n"
+    "for (let k = 1; k <= 128; k++) {\n"
+    "  for (const v of [0x1122334455667788n, -1n]) {\n"
+    "    const u8 = new Uint8Array(mem.buffer, top, 128);\n"
+    "    for (let j = 0; j < 128; j++) u8[j] = (j * 37 + k) & 255;\n"
+    "    const model = Uint8Array.from(u8);\n"
+    "    const base = 128 - k; let ti = -1;\n"
+    "    for (let i = 0; i < acc.length; i++) {\n"
+    "      const [st, off, nb] = acc[i];\n"
+    "      if (off + nb > k) { ti = i; break; }\n"
+    "      if (st) { const w = BigInt.asUintN(64, v); for (let j = 0; j < nb; j++) model[base + off + j] = Number((w >> BigInt(8 * j)) & 255n); }\n"
+    "    }\n"
+    "    if (ti >= 0) trap('st_k' + k, () => e.t_top_st(k, v));\n"
+    "    else {\n"
+    "      let r = 0n; for (let j = 0; j < 8; j++) r += BigInt(model[base + 16 + j]) << BigInt(8 * j);\n"
+    "      let r4 = 0n; for (let j = 0; j < 4; j++) r4 += BigInt(model[base + 40 + j]) << BigInt(8 * j);\n"
+    "      eq('st_ret_k' + k, e.t_top_st(k, v), BigInt.asIntN(64, r + r4 + BigInt(model[base + 63])));\n"
+    "    }\n"
+    "    const got = new Uint8Array(mem.buffer, top, 128);\n"
+    "    for (let j = 0; j < 128; j++) if (got[j] !== model[j]) fail('straddle memory k=' + k + ' byte ' + j);\n"
+    "  }\n"
+    "}\n"
+    "console.log('S7_PARITY_OK mode=' + mode + ' hits=' + e.get_hits());\n")))
+
+;; -Os per-leaf `.o` size ratchets (symmap `size`, bytes) for the Suite 7 kernels.
+(def- s7-size-caps () -> (list (pair str i64))
+  (list (cons "k_sum4g" 40) (cons "k_sum4" 88) (cons "k_cmpu" 54) (cons "k_alias" 50) (cons "k_loop" 100)
+        (cons "k_val" 200) (cons "k_st" 140)))
+
+;; Size of leaf `nm` in parsed symmap `sm` (or -1 when absent).
+(def- s7-leaf-size ((sm (map str any)) (nm str)) -> i64
+  (let* ((ls (get sm "leaves")) (n (vec-len ls)))
+    (s7-leaf-size-loop ls 0 n nm)))
+
+(def- s7-leaf-size-loop ((ls (vec any)) (i i64) (n i64) (nm str)) -> i64
+  (cond ((fx>= i n) -1)
+        ((equal (get (at ls i) "name") nm) (get (at ls i) "size"))
+        (t (s7-leaf-size-loop ls (fx+ i 1) n nm))))
+
+;; True when every `(leaf . cap)` in `caps` fits its -Os size cap.
+(def- s7-caps-ok ((sm (map str any)) (caps (list (pair str i64)))) -> bool !io
+  (cond ((null caps) t)
+        ((let ((z (s7-leaf-size sm (car (car caps))))) (and (fx> z 0) (fx<= z (cdr (car caps))))) (s7-caps-ok sm (cdr caps)))
+        (t (progn (print (cat "[INFO] 7: size cap exceeded for " (car (car caps)) ": " (str (s7-leaf-size sm (car (car caps))))))
+                  nil))))
+
+;; Compile Suite 7 at -O1/-O2/-Os (inline trap) and -Os `sym:s7_trap`; check structured CFG (zero `br_table`),
+;; deterministic bytes, and the -Os size ratchets.
+(def- test-s7-compile ((alien str) (dir str)) -> bool (!io !fs !exec)
+  (let* ((d (cat dir "/s7")) (src (cat d "/s7.aln")) (sym (cat d "/s7_os.json")))
+    (sh/mkdir-p d)
+    (write-file src (s7-alien-src))
+    (s7-compile-one alien d src "-O1" nil)
+    (s7-compile-one alien d src "-O2" nil)
+    (s7-compile-one alien d src "-Os" t)
+    (w32-ok "7: compile Suite 7 -Os --trap-mode sym:s7_trap"
+      (list alien "--alien-s" "--target" "wasm32-none" "--lib" "--freestanding" "-Os" "--trap-mode" "sym:s7_trap"
+            "--file" src "--out-obj" (cat d "/s7_Os_sym.o")))
+    (let ((sm (json/parse (read-file sym))))
+      (w32-check "7: -Os per-leaf size ratchets (k_sum4g <= 40 B: 4x load-u32 + 3 adds behind one length guard)"
+        (and (car sm) (s7-caps-ok (cdr sm) (s7-size-caps))))
+      (w32-check "7: -Os whole-module CODE <= 850 B (Suite 7 kernels)"
+        (fx<= (get (cdr sm) "code_size") 850)))))
+
+;; Compile one Suite 7 object at `opt` and assert zero `br_table` (every kernel lowers to structured control flow).
+(def- s7-compile-one ((alien str) (d str) (src str) (opt str) (sym-p bool)) -> bool (!io !fs !exec)
+  (let* ((tag (sub opt 1 (len opt))) (obj (cat d "/s7_" tag ".o")) (obj2 (cat d "/s7_" tag "_b.o")))
+    (w32-ok (cat "7: compile Suite 7 kernels " opt)
+      (append (list alien "--alien-s" "--target" "wasm32-none" "--lib" "--freestanding" opt "--file" src "--out-obj" obj
+                    "--emit-header" (cat d "/s7.h"))
+              (if sym-p (list "--emit-symmap" (cat d "/s7_os.json")) nil)))
+    (w32-ok (cat "7: compile Suite 7 kernels " opt " (determinism)")
+      (list alien "--alien-s" "--target" "wasm32-none" "--lib" "--freestanding" opt "--file" src "--out-obj" obj2))
+    (w32-check (cat "7: " opt " deterministic bytes + structured CFG (0 br_table)")
+      (and (equal (read-file obj) (read-file obj2)) (fx= (count-wasm-op (read-file obj) 14) 0)))))
+
+;; Link and run Suite 7 under Node for `opt` and trap mode `tm` (`inline` or `sym`).
+(def- test-s7-live-one ((alien str) (cc str) (ld (list str)) (nd str) (d str) (opt str) (tm str)) -> bool (!io !fs !exec)
+  (let* ((tag (cat (sub opt 1 (len opt)) "_" tm)) (obj (cat d "/l7_" tag ".o")) (co (cat d "/c7_" tag ".o"))
+         (wasm (cat d "/s7_" tag ".wasm")) (hdr (cat d "/s7.h")))
+    (w32-ok (cat "7: compile Suite 7 live object " opt " " tm)
+      (append (list alien "--alien-s" "--target" "wasm32-none" "--lib" "--freestanding" opt "--file" (cat d "/s7.aln")
+                    "--out-obj" obj "--emit-header" hdr)
+              (if (equal tm "sym") (list "--trap-mode" "sym:s7_trap") nil)))
+    (w32-ok (cat "7: clang Suite 7 C harness " opt " " tm)
+      (list cc "--target=wasm32-unknown-unknown" "-ffreestanding" "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+            (cat "-I" d) "-c" (cat d "/s7c.c") "-o" co))
+    (w32-ok (cat "7: link Suite 7 with a 4 GiB maximum memory " opt " " tm)
+      (append ld (list "--no-entry" "--max-memory=4294967296" "--export=t_sum4g" "--export=t_sum4" "--export=t_ext"
+                       "--export=t_cmpu" "--export=t_alias" "--export=t_alias2" "--export=t_dom" "--export=t_domok"
+                       "--export=t_loop" "--export=t_val" "--export=t_top_st" "--export=get_hits" co obj "-o" wasm)))
+    (w32-check (cat "7: Node zero-extension/ordering/BCE/4 GiB straddle parity " opt " " tm)
+      (s/contains (w32-ok (cat "7: run Suite 7 " opt " " tm) (list nd (cat d "/s7v.js") wasm tm)) "S7_PARITY_OK"))))
+
+;; Live Suite 7 at -O1/-O2/-Os (inline) plus -O2/-Os `sym:s7_trap` (hook counted once per trap), then the
+;; R2 soundness regressions (engine-fault order, negative indexed offsets, composite guard key collisions)
+;; and the AIR-L irreducible-CFG / stackified `l.rotr32` / negative `l.loadx` / `l.sdiv` fixtures.
+(def- test-s7-live ((alien str) (cc str) (ld (list str)) (nd str) (dir str)) -> bool (!io !fs !exec)
+  (let ((d (cat dir "/s7")))
+    (write-file (cat d "/s7c.c") (s7-c-src))
+    (write-file (cat d "/s7v.js") (s7-js))
+    (test-s7-live-one alien cc ld nd d "-O1" "inline")
+    (test-s7-live-one alien cc ld nd d "-O2" "inline")
+    (test-s7-live-one alien cc ld nd d "-Os" "inline")
+    (test-s7-live-one alien cc ld nd d "-O2" "sym")
+    (test-s7-live-one alien cc ld nd d "-Os" "sym")
+    (test-s7-r2-soundness alien cc ld nd d)
+    (test-s7-r3-sp alien ld nd d)
+    (test-s7-irred ld nd d)))
+
+;; R2 soundness regression kernels:
+;;   - `k_h1_leaf` / `k_h1_sp`: reads at offset 0 then 12 under `len >= 16` (leaf and `commit-sp` non-leaf); in
+;;     short linear memory at base `0xFFFFFFF8`, offset-0 must engine-fault with 0 `sym` trap hook calls.
+;;   - `k_neg_ld64` / `k_neg_ld8` / `k_neg_st64` / `k_neg_sc8`: valid negative index components (`base + idx < 0`
+;;     cancelled by `+ 16` displacement) must succeed at -O1/-O2/-Os without falsely trapping on Wasm memarg.
+;;   - `k_ckey_star` / `k_ckey_pipe` / `k_ckey_at`: Alien identifiers with `*`, `|`, `@` (`x` vs `x*8`, `b|c` + `d`
+;;     vs `b` + `c|d`, `@b|x` vs `b + x`) must never collide in `xa-fs-wasm-wplan` or bypass 2^32 wrap guards.
+(def- s7-r2-alien-src () -> str
+  (bytes-concat (list
+    "(struct-layout Pq7 (a u32) (pad u32) (b u64))\n"
+    "(def- s7_nop ((x i64)) -> i64 (return x))\n"
+    "(def k_h1_leaf ((b (slice u8))) -> i64\n"
+    "  (if (< (len b) 16) (return -1))\n"
+    "  (return (+ (load-u32 b 0) (load-u32 b 12))))\n"
+    "(def k_h1_sp ((b (slice u8))) -> i64\n"
+    "  (local-buf tmp 16)\n"
+    "  (if (< (len b) 16) (return -1))\n"
+    "  (let ((x i64 (call-leaf s7_nop (load-u32 b 0))))\n"
+    "    (put-u64! tmp 0 x)\n"
+    "    (return (+ (load-u64 tmp 0) (load-u32 b 12)))))\n"
+    "(def k_neg_ld64 ((b (slice u8)) (idx i64)) -> i64\n"
+    "  (return (load-u64 b (+ idx 16))))\n"
+    "(def k_neg_ld8 ((b (slice u8)) (idx i64)) -> i64\n"
+    "  (return (load-u8 b (+ idx 16))))\n"
+    "(def k_neg_st64 ((b (slice u8 mut)) (idx i64) (v i64)) -> i64\n"
+    "  (let ((o i64 (+ idx 16)))\n"
+    "    (put-u64! b o v)\n"
+    "    (return (load-u64 b o))))\n"
+    "(def k_neg_sc8 ((b (slice u8)) (idx i64)) -> i64\n"
+    "  (return (load-u64 b (+ (* idx 8) 16))))\n"
+    "(def- s7_star_wr ((b (slice u8 mut)) (x i64) (x*8 i64)) -> i64\n"
+    "  (let ((v i64 (field-get Pq7 b b (* x 8))))\n"
+    "    (put-u64! b x*8 0x1122334455667788)\n"
+    "    (return v)))\n"
+    "(def k_ckey_star ((b (slice u8 mut)) (x i64) (y i64)) -> i64\n"
+    "  (return (call-leaf s7_star_wr b x y)))\n"
+    "(def- s7_pipe_wr ((b|c (slice u8)) (d i64) (b (slice u8 mut)) (c|d i64)) -> i64\n"
+    "  (let ((v i64 (load-u64 b|c d)))\n"
+    "    (put-u64! b c|d 0x2233445566778899)\n"
+    "    (return v)))\n"
+    "(def k_ckey_pipe ((b1 (slice u8)) (b2 (slice u8 mut)) (d i64) (y i64)) -> i64\n"
+    "  (return (call-leaf s7_pipe_wr b1 d b2 y)))\n"
+    "(def- s7_at_wr ((b (slice u8 mut)) (x i64) (@b|x (slice u8))) -> i64\n"
+    "  (let ((v i64 (load-u64 @b|x 0)))\n"
+    "    (put-u64! b x 0x33445566778899aa)\n"
+    "    (return v)))\n"
+    "(def k_ckey_at ((b1 (slice u8)) (b2 (slice u8 mut)) (x i64)) -> i64\n"
+    "  (return (call-leaf s7_at_wr b2 x b1)))\n")))
+
+;; C wrapper for `s7_r2.aln`: thin typed entrypoints plus trap counter `r2_trap`.
+(def- s7-r2-c-src () -> str
+  (bytes-concat (list
+    "#include <stdint.h>\n"
+    "#include \"s7r2.h\"\n"
+    "static int hits;\n"
+    "void r2_trap(void) { hits++; }\n"
+    "int r2_hits(void) { return hits; }\n"
+    "int64_t t_h1_leaf(uint32_t p, int64_t n) { return k_h1_leaf((const uint8_t *)(uintptr_t)p, n); }\n"
+    "int64_t t_h1_sp(uint32_t p, int64_t n) { return k_h1_sp((const uint8_t *)(uintptr_t)p, n); }\n"
+    "int64_t t_neg_ld64(uint32_t p, int64_t n, int64_t idx) { return k_neg_ld64((const uint8_t *)(uintptr_t)p, n, idx); }\n"
+    "int64_t t_neg_ld8(uint32_t p, int64_t n, int64_t idx) { return k_neg_ld8((const uint8_t *)(uintptr_t)p, n, idx); }\n"
+    "int64_t t_neg_st64(uint32_t p, int64_t n, int64_t idx, int64_t v) { return k_neg_st64((uint8_t *)(uintptr_t)p, n, idx, v); }\n"
+    "int64_t t_neg_sc8(uint32_t p, int64_t n, int64_t idx) { return k_neg_sc8((const uint8_t *)(uintptr_t)p, n, idx); }\n"
+    "int64_t t_ckey_star(uint32_t p, int64_t n, int64_t x, int64_t y) { return k_ckey_star((uint8_t *)(uintptr_t)p, n, x, y); }\n"
+    "int64_t t_ckey_pipe(uint32_t p, int64_t n, int64_t d, int64_t y) { return k_ckey_pipe((const uint8_t *)(uintptr_t)p, n, (uint8_t *)(uintptr_t)p, n, d, y); }\n"
+    "int64_t t_ckey_at(uint32_t p, int64_t n, int64_t x) { return k_ckey_at((const uint8_t *)(uintptr_t)p, n, (uint8_t *)(uintptr_t)p, n, x); }\n")))
+
+;; Node verifier for R2 soundness regressions:
+;;   1. Short memory (before growing to 4 GiB): H1 engine OOB on offset-0 fires with 0 sym hook calls.
+;;   2. H2 negative index components at base=8 (`base+idx = -8`, final EA = 8) succeed without trapping.
+;;   3. H1 (Neon) composite key collisions (`x*8`, `b|c`, `@b|x`) at offset 2^32 trap cleanly leaving mem[0..7] untouched.
+;;   4. After growing memory to 4 GiB: H1 offset-12 wrap calls sym hook once, and H2 4 GiB boundaries are exact.
+(def- s7-r2-js () -> str
+  (bytes-concat (list
+    "'use strict';\n"
+    "const fs = require('fs');\n"
+    "const mode = process.argv[3];\n"
+    "const e = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2]))).exports;\n"
+    "const mem = e.memory;\n"
+    "function fail(m) { console.error('S7_R2 FAIL:', m); process.exit(1); }\n"
+    "function eq(nm, got, exp) { if (got !== exp) fail(nm + ' got ' + got + ' want ' + exp); }\n"
+    "function trapWant(nm, wantDelta, fn) {\n"
+    "  const h0 = e.r2_hits(); let ok = false;\n"
+    "  try { fn(); } catch (x) { ok = x instanceof WebAssembly.RuntimeError; }\n"
+    "  if (!ok) fail('no trap: ' + nm);\n"
+    "  const dh = e.r2_hits() - h0;\n"
+    "  if (mode === 'sym' && dh !== wantDelta) fail(nm + ' hook delta ' + dh + ' want ' + wantDelta);\n"
+    "}\n"
+    "// 1. Short-memory H1: base=0xFFFFFFF8, len=16 -> offset-0 read is outside linear memory (< 4 GiB) but\n"
+    "//    within u32, so the Wasm engine must fault on offset-0 BEFORE offset-12's wrap guard (0 hook calls).\n"
+    "trapWant('h1_leaf_short', 0, () => e.t_h1_leaf(0xFFFFFFF8, 16n));\n"
+    "trapWant('h1_sp_short', 0, () => e.t_h1_sp(0xFFFFFFF8, 16n));\n"
+    "// 2. H2 negative index components at base=8: base + idx = -8 (negative!), final EA = 8 (valid!).\n"
+    "const lo = new DataView(mem.buffer);\n"
+    "const save = Uint8Array.from(new Uint8Array(mem.buffer, 0, 32));\n"
+    "lo.setBigUint64(8, 76n, true);\n"
+    "eq('neg_ld64', e.t_neg_ld64(8, 24n, -16n), 76n);\n"
+    "eq('neg_ld8', e.t_neg_ld8(8, 24n, -16n), 76n);\n"
+    "eq('neg_sc8', e.t_neg_sc8(8, 24n, -2n), 76n);\n"
+    "eq('neg_st64', e.t_neg_st64(8, 24n, -16n, 41n), 41n);\n"
+    "eq('neg_st64_mem', lo.getBigUint64(8, true), 41n);\n"
+    "// 3. Neon H1 composite key collisions: offset 2^32 must trap and never wrap to overwrite mem[0..7].\n"
+    "const m0 = new Uint8Array(mem.buffer, 0, 8);\n"
+    "const big = 4294967296n;\n"
+    "for (const [nm, fn] of [\n"
+    "  ['ckey_star', () => e.t_ckey_star(0, 8589934592n, 0n, big)],\n"
+    "  ['ckey_pipe', () => e.t_ckey_pipe(0, 8589934592n, 0n, big)],\n"
+    "  ['ckey_at', () => e.t_ckey_at(0, 8589934592n, big)],\n"
+    "]) {\n"
+    "  m0.fill(0); m0[0] = 0xAA;\n"
+    "  trapWant(nm, 1, fn);\n"
+    "  if (m0[0] !== 0xAA || m0[1] !== 0 || m0[7] !== 0) fail(nm + ' overwrote mem[0..7]');\n"
+    "}\n"
+    "new Uint8Array(mem.buffer, 0, 32).set(save);\n"
+    "// 4. Full 4 GiB memory: offset-0 succeeds on 0xFFFFFFF8 so offset-12 wrap guard fires (1 hook under sym),\n"
+    "//    and H2 indexed upper-4GiB boundaries match exact 64-bit effective-address semantics.\n"
+    "mem.grow(65536 - mem.buffer.byteLength / 65536);\n"
+    "const dv = new DataView(mem.buffer);\n"
+    "trapWant('h1_leaf_4g', 1, () => e.t_h1_leaf(0xFFFFFFF8, 16n));\n"
+    "trapWant('h1_sp_4g', 1, () => e.t_h1_sp(0xFFFFFFF8, 16n));\n"
+    "dv.setBigUint64(4294967296 - 8, 9001n, true);\n"
+    "eq('h2_4g_ok0', e.t_neg_ld64(4294967296 - 24, 64n, 0n), 9001n);\n"
+    "trapWant('h2_4g_oob0', 1, () => e.t_neg_ld64(4294967296 - 23, 64n, 0n));\n"
+    "eq('h2_4g_okneg', e.t_neg_ld64(4294967296 - 8, 64n, -16n), 9001n);\n"
+    "trapWant('h2_4g_oobneg', 1, () => e.t_neg_ld64(4294967296 - 7, 64n, -16n));\n"
+    "eq('h2_4g_sc8_ok', e.t_neg_sc8(4294967296 - 8, 64n, -2n), 9001n);\n"
+    "trapWant('h2_4g_sc8_oob', 1, () => e.t_neg_sc8(4294967296 - 7, 64n, -2n));\n"
+    "eq('h2_4g_st_ok', e.t_neg_st64(4294967296 - 8, 64n, -16n, 555n), 555n);\n"
+    "trapWant('h2_4g_st_oob', 1, () => e.t_neg_st64(4294967296 - 7, 64n, -16n, 555n));\n"
+    "console.log('S7_R2_OK mode=' + mode + ' hits=' + e.r2_hits());\n")))
+
+;; Compile, link, and run R2 soundness regressions across -O1/-O2/-Os (inline and sym).
+(def- test-s7-r2-soundness ((alien str) (cc str) (ld (list str)) (nd str) (d str)) -> bool (!io !fs !exec)
+  (let ((src (cat d "/s7r2.aln")) (csrc (cat d "/s7r2c.c")) (js (cat d "/s7r2.js")))
+    (write-file src (s7-r2-alien-src))
+    (write-file csrc (s7-r2-c-src))
+    (write-file js (s7-r2-js))
+    (test-s7-r2-one alien cc ld nd d src csrc js "-O1" "inline")
+    (test-s7-r2-one alien cc ld nd d src csrc js "-O2" "inline")
+    (test-s7-r2-one alien cc ld nd d src csrc js "-Os" "inline")
+    (test-s7-r2-one alien cc ld nd d src csrc js "-O2" "sym")
+    (test-s7-r2-one alien cc ld nd d src csrc js "-Os" "sym")))
+
+(def- test-s7-r2-one ((alien str) (cc str) (ld (list str)) (nd str) (d str) (src str) (csrc str) (js str) (opt str) (tm str)) -> bool (!io !fs !exec)
+  (let* ((tag (cat (sub opt 1 (len opt)) "_" tm)) (obj (cat d "/r2_" tag ".o")) (co (cat d "/r2c_" tag ".o"))
+         (wasm (cat d "/r2_" tag ".wasm")) (hdr (cat d "/s7r2.h")))
+    (w32-ok (cat "7r2: compile R2 regressions " opt " " tm)
+      (append (list alien "--alien-s" "--target" "wasm32-none" "--lib" "--freestanding" opt "--file" src
+                    "--out-obj" obj "--emit-header" hdr)
+              (if (equal tm "sym") (list "--trap-mode" "sym:r2_trap") nil)))
+    (w32-ok (cat "7r2: clang R2 C harness " opt " " tm)
+      (list cc "--target=wasm32-unknown-unknown" "-ffreestanding" "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+            (cat "-I" d) "-c" csrc "-o" co))
+    (w32-ok (cat "7r2: link R2 regressions " opt " " tm)
+      (append ld (list "--no-entry" "--max-memory=4294967296" "--export=t_h1_leaf" "--export=t_h1_sp"
+                       "--export=t_neg_ld64" "--export=t_neg_ld8" "--export=t_neg_st64" "--export=t_neg_sc8"
+                       "--export=t_ckey_star" "--export=t_ckey_pipe" "--export=t_ckey_at" "--export=r2_hits"
+                       co obj "-o" wasm)))
+    (w32-check (cat "7r2: Node H1/H2/ckey parity " opt " " tm)
+      (s/contains (w32-ok (cat "7r2: run R2 " opt " " tm) (list nd js wasm tm)) "S7_R2_OK"))))
+
+;; R3 soundness regression kernels (64 KiB linear memory, 8 KiB stack reservation, exported `__stack_pointer`):
+;;   - `k_zleaf` / `k_znonleaf` / `k_zouter` (Sol R2 H1): normal nested call through an 8,176-byte outer frame
+;;     leaves 16 B at inner entry so a 32-byte inner `local-buf` computes wrapped base `0xFFFFFFF0`. Ascending
+;;     zero-init must engine-fault on offset 0 (`memory access out of bounds`, 0 sym hook calls, leaf SP = 16,
+;;     non-leaf SP = `0xFFFFFFF0`), matching exact parent across -O1/-O2/-Os, inline/sym, TurboFan & Liftoff.
+;;   - `k_ma` / `k_ma2` (Opus R2 M1): `commit-sp` non-leaf frames straddling 2^32 (`0xFFFFFFF8` + idx 4 `load-u64`,
+;;     `0xFFFFFFFA` + offset 4 `load-u32`) under `--trap-mode inline` (and `sym`) must raise `"unreachable"` and
+;;     restore `__stack_pointer` with 0 B leaked over 200 caught traps each.
+(def- s7-r3-alien-src () -> str
+  (bytes-concat (list
+    "(def- r3_nop ((x i64)) -> i64 (return x))\n"
+    "(def k_zleaf ((x i64)) -> i64\n"
+    "  (local-buf z 32)\n"
+    "  (let ((o i64 (bit-and x 0)))\n"
+    "    (return (+ x (+ (load-u64 z o) (+ (load-u64 z 8) (+ (load-u64 z 16) (load-u64 z 24))))))))\n"
+    "(def k_znonleaf ((x i64)) -> i64\n"
+    "  (local-buf z 32)\n"
+    "  (let* ((y i64 (call-leaf r3_nop x)) (o i64 (bit-and y 0)))\n"
+    "    (return (+ y (+ (load-u64 z o) (+ (load-u64 z 8) (+ (load-u64 z 16) (load-u64 z 24))))))))\n"
+    "(def k_zouter ((kind i64) (x i64)) -> i64\n"
+    "  (local-buf pad 8176)\n"
+    "  (let ((p0 i64 (load-u8 pad 0)))\n"
+    "    (if (= kind 0)\n"
+    "      (return (+ p0 (call-leaf k_zleaf x)))\n"
+    "      (return (+ p0 (call-leaf k_znonleaf x))))))\n"
+    "(def k_ma ((b (slice u8)) (x i64)) -> i64\n"
+    "  (local-buf tmp 16)\n"
+    "  (let ((y i64 (call-leaf r3_nop x)))\n"
+    "    (put-u64! tmp 0 y)\n"
+    "    (return (+ (load-u64 tmp 0) (load-u64 b y)))))\n"
+    "(def k_ma2 ((b (slice u8))) -> i64\n"
+    "  (local-buf tmp 16)\n"
+    "  (let ((y i64 (call-leaf r3_nop 0)))\n"
+    "    (put-u64! tmp 0 y)\n"
+    "    (return (+ (load-u64 tmp 0) (load-u32 b 4)))))\n")))
+
+;; Node verifier for R3 stack-exhaustion zero-init order + `commit-sp` straddle-wrap SP restoration.
+(def- s7-r3-js () -> str
+  (bytes-concat (list
+    "'use strict';\n"
+    "const fs = require('fs');\n"
+    "const mode = process.argv[3];\n"
+    "let hits = 0;\n"
+    "const imp = mode === 'sym' ? { env: { r3_trap: () => { hits++; } } } : {};\n"
+    "const e = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2])), imp).exports;\n"
+    "const mem = new Uint8Array(e.memory.buffer);\n"
+    "const sp = e.__stack_pointer;\n"
+    "function fail(m) { console.error('S7_R3 FAIL:', m); process.exit(1); }\n"
+    "if (sp.value !== 8192) fail('expected initial SP 8192, got ' + sp.value);\n"
+    "// 1. In-bounds zero-init controls: dirty [8160..8192) with 0xA5 and verify all 32 bytes are zeroed + SP = 8192.\n"
+    "for (const [nm, fn] of [['zleaf_ok', () => e.k_zleaf(7n)], ['znonleaf_ok', () => e.k_znonleaf(7n)]]) {\n"
+    "  mem.fill(0xA5, 8160, 8192);\n"
+    "  const r = fn();\n"
+    "  if (r !== 7n) fail(nm + ' ret ' + r);\n"
+    "  if (hits !== 0) fail(nm + ' unexpected hook hits ' + hits);\n"
+    "  if (sp.value !== 8192) fail(nm + ' SP drift ' + sp.value);\n"
+    "  for (let i = 8160; i < 8192; i++) if (mem[i] !== 0) fail(nm + ' nonzero byte at ' + i);\n"
+    "}\n"
+    "// 2. Nested stack exhaustion (Sol R2 H1): outer 8,176 B frame leaves 16 B -> inner 32 B frame wraps to 0xFFFFFFF0.\n"
+    "//    Ascending offset-0 store must raise engine OOB ('memory access out of bounds') with 0 hook calls,\n"
+    "//    leaving SP = 16 (leaf) or SP = 0xFFFFFFF0 (non-leaf), matching exact parent on both sym and inline.\n"
+    "for (const [nm, kind, wantSp] of [['zouter_leaf', 0n, 16], ['zouter_nonleaf', 1n, 0xFFFFFFF0]]) {\n"
+    "  const h0 = hits; let err = null;\n"
+    "  try { e.k_zouter(kind, 7n); } catch (x) { err = x; }\n"
+    "  if (!(err instanceof WebAssembly.RuntimeError)) fail(nm + ' did not trap');\n"
+    "  if (!/out of bounds/i.test(err.message)) fail(nm + ' wrong trap: ' + err.message);\n"
+    "  if (hits !== h0) fail(nm + ' hook delta ' + (hits - h0) + ' want 0');\n"
+    "  if ((sp.value >>> 0) !== wantSp) fail(nm + ' SP ' + (sp.value >>> 0).toString(16) + ' want ' + wantSp.toString(16));\n"
+    "  sp.value = 8192;\n"
+    "}\n"
+    "// 3. Opus R2 M1: commit-sp straddle-wrap traps must raise 'unreachable' and restore SP (0 B leak over 200 calls).\n"
+    "const bigLen = 1n << 40n;\n"
+    "for (const [nm, fn] of [\n"
+    "  ['ma_dyn', () => e.k_ma(0xFFFFFFF8 | 0, bigLen, 4n)],\n"
+    "  ['ma_lit', () => e.k_ma2(0xFFFFFFFA | 0, bigLen)],\n"
+    "]) {\n"
+    "  const h0 = hits;\n"
+    "  for (let i = 0; i < 200; i++) {\n"
+    "    let err = null;\n"
+    "    try { fn(); } catch (x) { err = x; }\n"
+    "    if (!(err instanceof WebAssembly.RuntimeError)) fail(nm + ' iter ' + i + ' did not trap');\n"
+    "    if (!/unreachable/i.test(err.message)) fail(nm + ' iter ' + i + ' wrong trap: ' + err.message);\n"
+    "    if (sp.value !== 8192) fail(nm + ' iter ' + i + ' SP leaked to ' + sp.value);\n"
+    "  }\n"
+    "  const wantH = mode === 'sym' ? 200 : 0;\n"
+    "  if (hits - h0 !== wantH) fail(nm + ' hooks ' + (hits - h0) + ' want ' + wantH);\n"
+    "}\n"
+    "console.log('S7_R3_OK mode=' + mode + ' hits=' + hits);\n")))
+
+;; Run R3 stack-exhaustion + `commit-sp` straddle-wrap regressions across -O1/-O2/-Os, inline/sym, TurboFan & Liftoff.
+(def- test-s7-r3-sp ((alien str) (ld (list str)) (nd str) (d str)) -> bool (!io !fs !exec)
+  (let ((src (cat d "/s7r3.aln")) (js (cat d "/s7r3.js")))
+    (write-file src (s7-r3-alien-src))
+    (write-file js (s7-r3-js))
+    (test-s7-r3-one alien ld nd d src js "-O1" "inline")
+    (test-s7-r3-one alien ld nd d src js "-O2" "inline")
+    (test-s7-r3-one alien ld nd d src js "-Os" "inline")
+    (test-s7-r3-one alien ld nd d src js "-O1" "sym")
+    (test-s7-r3-one alien ld nd d src js "-O2" "sym")
+    (test-s7-r3-one alien ld nd d src js "-Os" "sym")))
+
+(def- test-s7-r3-one ((alien str) (ld (list str)) (nd str) (d str) (src str) (js str) (opt str) (tm str)) -> bool (!io !fs !exec)
+  (let* ((tag (cat (sub opt 1 (len opt)) "_" tm)) (obj (cat d "/r3_" tag ".o")) (wasm (cat d "/r3_" tag ".wasm")))
+    (w32-ok (cat "7r3: compile R3 stack/SP regressions " opt " " tm)
+      (append (list alien "--alien-s" "--target" "wasm32-none" "--lib" "--freestanding" opt "--file" src "--out-obj" obj)
+              (if (equal tm "sym") (list "--trap-mode" "sym:r3_trap") nil)))
+    (w32-ok (cat "7r3: link R3 regressions (64 KiB mem, 8 KiB stack) " opt " " tm)
+      (append ld (list "--no-entry" "--initial-memory=65536" "--max-memory=65536" "--stack-first" "-z" "stack-size=8192"
+                       "--allow-undefined" "--export=__stack_pointer" "--export=k_zleaf" "--export=k_znonleaf"
+                       "--export=k_zouter" "--export=k_ma" "--export=k_ma2" obj "-o" wasm)))
+    (w32-check (cat "7r3: Node TurboFan zero-init order + commit-sp SP pin " opt " " tm)
+      (s/contains (w32-ok (cat "7r3: run R3 TurboFan " opt " " tm)
+                    (list nd "--no-liftoff" "--no-wasm-lazy-compilation" js wasm tm)) "S7_R3_OK"))
+    (w32-check (cat "7r3: Node Liftoff zero-init order + commit-sp SP pin " opt " " tm)
+      (s/contains (w32-ok (cat "7r3: run R3 Liftoff " opt " " tm)
+                    (list nd "--liftoff-only" "--no-wasm-lazy-compilation" js wasm tm)) "S7_R3_OK"))))
+
+;; Node driver for the AIR-L selftest fixtures: `irred`, `nest2`, two-stackified-operand `l.rotr32` (`rotr_loads`,
+;; `rotr_bswap`), negative-index `l.loadx` (`loadx_neg`), and `--trap-mode sym` `div_then_wrap` (0 hook calls on
+;; divide-by-zero or short-memory offset-0 fault, 1 hook call on offset-0 wrap).
+(def- s7-irred-js () -> str
+  (bytes-concat (list
+    "'use strict';\n"
+    "const fs = require('fs');\n"
+    "const e = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2])), {}).exports;\n"
+    "function irred(c, n) { let k = n, s = c !== 0n ? 1n : 2n, a = c !== 0n;\n"
+    "  for (;;) { if (k <= 0n) return s; k -= 1n; s += a ? 10n : 3n; a = !a; } }\n"
+    "function nest2(n, m) { let acc = 0n; for (let i = 0n; i < n; i++) for (let j = 0n; j < m; j++) acc += i * j; return acc; }\n"
+    "function bswap64(v) { let u = BigInt.asUintN(64, v), r = 0n; for (let i = 0; i < 8; i++) r = (r << 8n) | ((u >> BigInt(8 * i)) & 255n); return r; }\n"
+    "function rotr32(x, y) { const u = Number(BigInt.asUintN(32, x)), s = Number(BigInt.asUintN(32, y)) & 31; return BigInt(((u >>> s) | (u << ((32 - s) & 31))) >>> 0); }\n"
+    "for (const c of [0n, 1n, -1n, 7n, -9223372036854775808n]) for (let n = -3n; n <= 40n; n++) {\n"
+    "  if (e.irred(c, n) !== irred(c, n)) throw new Error(`irred(${c}, ${n}) = ${e.irred(c, n)}`); }\n"
+    "if (e.irred(1n, 100001n) !== irred(1n, 100001n)) throw new Error('irred long run');\n"
+    "for (let n = -2n; n <= 12n; n++) for (let m = -2n; m <= 9n; m++) {\n"
+    "  if (e.nest2(n, m) !== nest2(n, m)) throw new Error(`nest2(${n}, ${m}) = ${e.nest2(n, m)}`); }\n"
+    "const dv = new DataView(e.memory.buffer);\n"
+    "for (const [x, y] of [[16n, 1n], [0x123456789abcdef0n, 4n], [-1n, 7n], [0x80000001n, 0n], [0x80000001n, 33n], [0xdeadbeefn, -1n]]) {\n"
+    "  dv.setBigUint64(0, BigInt.asUintN(64, x), true); dv.setBigUint64(8, BigInt.asUintN(64, y), true);\n"
+    "  if (e.rotr_loads(0) !== rotr32(x, y)) throw new Error(`rotr_loads(${x},${y})=${e.rotr_loads(0)}`);\n"
+    "  if (e.rotr_bswap(x, y) !== rotr32(bswap64(x), bswap64(y))) throw new Error(`rotr_bswap(${x},${y})=${e.rotr_bswap(x,y)}`);\n"
+    "}\n"
+    "dv.setBigUint64(8, 16n, true);\n"
+    "if (e.loadx_neg(8, -2n) !== 16n) throw new Error(`loadx_neg(8,-2)=${e.loadx_neg(8, -2n)}`);\n"
+    "let hits = 0;\n"
+    "const es = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[3])), { env: { s7_trap: () => { hits++; } } }).exports;\n"
+    "const dvs = new DataView(es.memory.buffer);\n"
+    "dvs.setBigUint64(0, 10n, true); dvs.setBigUint64(16, 20n, true);\n"
+    "if (es.div_then_wrap(0, 2n) !== 80n || hits !== 0) throw new Error('div_then_wrap ok');\n"
+    "for (const [nm, p, d, wantH] of [['div0', 0xFFFFFFFC, 0n, 0], ['short_oob', 0xFFFFFFF0, 2n, 0], ['wrap0', 0xFFFFFFFC, 2n, 1]]) {\n"
+    "  const h0 = hits; let tr = false;\n"
+    "  try { es.div_then_wrap(p, d); } catch (x) { tr = x instanceof WebAssembly.RuntimeError; }\n"
+    "  if (!tr || hits - h0 !== wantH) throw new Error(`${nm}: tr=${tr} dh=${hits - h0} want=${wantH}`);\n"
+    "}\n"
+    "console.log('S7_IRRED_OK');\n")))
+
+;; AIR-L backend fixtures: irreducible-CFG fallback (`irred` keeps 1 `br_table`; `nest2`, `rotr_loads`, `rotr_bswap`,
+;; `loadx_neg` structured) plus `--trap-mode sym` `div_then_wrap`; validated and run under both TurboFan and Liftoff.
+(def- test-s7-irred ((ld (list str)) (nd str) (d str)) -> bool (!io !fs !exec)
+  (let ((obj (cat d "/irred.o")) (wasm (cat d "/irred.wasm")) (js (cat d "/irred.js"))
+        (sobj (cat d "/sym_air.o")) (swasm (cat d "/sym_air.wasm")))
+    (w32-ok "7: selftest compiler lowers the irreducible-CFG + rotr32 + loadx_neg fixture"
+      (list (tk/resolve-selftest-compiler) "--call" "xa-fs-wasm-irred-selftest-cli" "--" obj))
+    (w32-ok "7: selftest compiler lowers the sym div_then_wrap fixture"
+      (list (tk/resolve-selftest-compiler) "--call" "xa-fs-wasm-sym-selftest-cli" "--" sobj))
+    (w32-check "7: irreducible fixture keeps the flat br_table fallback (exactly 1 br_table; others structured)"
+      (fx= (count-wasm-op (read-file obj) 14) 1))
+    (w32-ok "7: link irreducible-CFG + rotr32 + loadx_neg fixture"
+      (append ld (list "--no-entry" "--initial-memory=65536" "--export=irred" "--export=nest2" "--export=rotr_loads"
+                       "--export=rotr_bswap" "--export=loadx_neg" obj "-o" wasm)))
+    (w32-ok "7: link sym div_then_wrap fixture"
+      (append ld (list "--no-entry" "--initial-memory=65536" "--allow-undefined" "--export=div_then_wrap" sobj "-o" swasm)))
+    (write-file js (s7-irred-js))
+    (w32-check "7: Node TurboFan parity (irred/nest2/rotr32/loadx_neg/div_then_wrap)"
+      (s/contains (w32-ok "7: run AIR-L fixtures (TurboFan)"
+                    (list nd "--no-liftoff" "--no-wasm-lazy-compilation" js wasm swasm)) "S7_IRRED_OK"))
+    (w32-check "7: Node Liftoff parity (irred/nest2/rotr32/loadx_neg/div_then_wrap)"
+      (s/contains (w32-ok "7: run AIR-L fixtures (Liftoff)"
+                    (list nd "--liftoff-only" "--no-wasm-lazy-compilation" js wasm swasm)) "S7_IRRED_OK"))))
 
 ;; ---------------------------------------------------------------------------
 ;; Suite 4: Fail-Closed Negative Matrix
@@ -1119,6 +1703,7 @@
                          (run-opt-compile alien dir "-Os" src-f)
                          (test-hidden-and-traps-compile alien dir src-f)
                          (test-scale-and-local-cap-compile alien dir)
+                         (test-s7-compile alien dir)
                          (test-negatives alien dir src-f)
                          (let* ((cc (w32-find-clang dir))
                                 (ld (w32-find-ld))
@@ -1137,6 +1722,7 @@
                                (test-hidden-and-traps-live cc ld nd dir)
                                (test-trap-sp-and-literal-off alien cc ld nd dir)
                                (test-scale-and-local-cap-live ld nd dir)
+                               (test-s7-live alien cc ld nd dir)
                                'ok))))))))
     (sh/rm-rf dir)
     (cond

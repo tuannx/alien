@@ -1,0 +1,910 @@
+;;; lib/query/jmespath_parse.aln -- Internal to jmespath: JMESPath lexer, Pratt parser and AST
+;;;
+;;; 100% pure (`--caps none --strict-types`). The lexer turns an expression into a token vector (identifiers, quoted
+;;; identifiers, raw strings, JSON literals through jsonpath, numbers and operators); the parser is a Pratt
+;;; recursive-descent parser with the binding powers of the reference implementation, so projections stop at
+;;; pipes and comparisons exactly as the specification requires. Function names and arities are resolved here.
+;;; Nesting past max-depth, expressions over max-bytes and every malformed construct are Err results.
+
+(module query.jmespath_parse
+  (export Jm JmField JmCurrent JmLit JmSub JmIndex JmSlice JmProj JmVProj JmFilter JmFlatten JmCmp JmOr JmAnd JmNot
+          JmPipe JmMList JmMHash JmCall JmRef jm-parse slice-none fn-name
+          ast-deep? JmPlan make-jmplan jmplan-tag jmplan-flags jmplan-op1 jmplan-op2 jmplan-i0 jmplan-i1 jmplan-f0
+          jmplan-f1 jmplan-s0 jmplan-s1 jmplan-s2 jmplan-v0 jmplan-ks jmplan-kids jmplan-ast fb-plan compile-plan
+          cmp-f64-op cmp-val-num cmp-val-cold fast-num-ord vsize ref-of push-vec
+          jp-make-int-cache jp-make-ok-int-cache jp-clamp jp-log2)
+  (import result :as res)
+  (import common_util :as _cu)
+  (import jtools.jsonpath :as jp)
+
+  ;; ---------------------------------------------------------------------------
+  ;; AST
+  ;; ---------------------------------------------------------------------------
+
+  ;; JMESPath expression tree. JmSub applies r to the result of l (sub-expressions and index chains); JmProj,
+  ;; JmVProj and JmFilter project r over the array (or object values) l yields; JmCmp ops: 0 ==, 1 !=, 2 <, 3 <=,
+  ;; 4 >, 5 >=; JmCall holds a resolved function id; JmRef is an &expression argument. Absent slice parts are
+  ;; slice-none.
+  (data Jm
+    (JmField (name str))
+    (JmCurrent)
+    (JmLit (v jp/JVal))
+    (JmSub (l Jm) (r Jm))
+    (JmIndex (i i64))
+    (JmSlice (start i64) (stop i64) (step i64))
+    (JmProj (l Jm) (r Jm))
+    (JmVProj (l Jm) (r Jm))
+    (JmFilter (l Jm) (r Jm) (c Jm))
+    (JmFlatten (c Jm))
+    (JmCmp (op i64) (l Jm) (r Jm))
+    (JmOr (l Jm) (r Jm))
+    (JmAnd (l Jm) (r Jm))
+    (JmNot (c Jm))
+    (JmPipe (l Jm) (r Jm))
+    (JmMList (xs (vec Jm)))
+    (JmMHash (keys (vec str)) (vals (vec Jm)))
+    (JmCall (fid i64) (args (vec Jm)))
+    (JmRef (c Jm)))
+
+  ;; Sentinel for an omitted slice part.
+  (def slice-none () -> i64
+    1152921504606846975)
+
+  ;; Largest magnitude kept for index and slice numbers (larger ones are clamped, which never changes a result).
+  (def- num-cap () -> i64
+    1099511627776)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Tokens
+  ;; ---------------------------------------------------------------------------
+
+  ;; One token: kind, text (identifier names and operators), JSON value (literals and raw strings), number value
+  ;; and byte offset. Kinds: 0 eof, 1 identifier, 2 quoted identifier, 3 number, 4 literal, 5 raw string, 6 ., 7 *,
+  ;; 8 [, 9 ], 10 [], 11 [?, 12 {, 13 }, 14 (, 15 ), 16 ",", 17 :, 18 |, 19 ||, 20 &&, 21 !, 22 @, 23 &, 24 ==,
+  ;; 25 !=, 26 <, 27 <=, 28 >, 29 >=.
+  (struct Tok (kind i64) (text str) (val jp/JVal) (num i64) (pos i64))
+
+  ;; Token without a value.
+  (def- tk ((kind i64) (pos i64)) -> Tok
+    (make-tok kind "" (jp/JNull) 0 pos))
+
+  ;; Error text.
+  (def- syn ((pos i64) (msg str)) -> str
+    (cat "jmespath: syntax error at " (str pos) ": " msg))
+
+  ;; True for an identifier byte.
+  (def- id-byte? ((b i64)) -> bool
+    (or (_cu/id-start? b) (and (fx>= b 48) (fx<= b 57))))
+
+  ;; End of the identifier run starting at i.
+  (def- id-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (id-byte? (byte s i))) (id-end s (fx+ i 1) n) i))
+
+  ;; Index of the closing delimiter d after i, skipping backslash escapes, or -1.
+  (def- close-at ((s str) (i i64) (n i64) (d i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((fx= (byte s i) 92) (close-at s (fx+ i 2) n d))
+      ((fx= (byte s i) d) i)
+      (t (close-at s (fx+ i 1) n d))))
+
+  ;; s with every two-byte sequence "\" d replaced by d.
+  (def- unescape ((s str) (d i64)) -> str
+    (let ((n (len s)))
+      (if (fx< (bytes-find-byte-in s 0 n 92) 0) s (strbuf-to-str (unesc-loop s 0 n d (strbuf-new n))))))
+
+  ;; Writes s[i, n) with escaped delimiters collapsed.
+  (def- unesc-loop ((s str) (i i64) (n i64) (d i64) (out !strbuf)) -> !strbuf
+    (cond
+      ((fx>= i n) out)
+      ((and (fx= (byte s i) 92) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) d)) (unesc-loop s (fx+ i 2) n d (strbuf-push-byte! out d)))
+      (t (unesc-loop s (fx+ i 1) n d (strbuf-push-byte! out (byte s i))))))
+
+  ;; Decimal value of s[i, j) clamped to num-cap.
+  (def- clamp-digits ((s str) (i i64) (j i64) (acc i64)) -> i64
+    (cond
+      ((fx>= i j) acc)
+      ((fx> acc (num-cap)) (num-cap))
+      (t (clamp-digits s (fx+ i 1) j (fx+ (fx* acc 10) (fx- (byte s i) 48))))))
+
+  ;; Materializes a newest-first token list into a vector in source order without reversing into an intermediate list.
+  (def- tok-rvec ((xs (list Tok)) (k i64)) -> (vec Tok)
+    (tok-rvec-fill xs (fx- k 1) (vec-make k (tk 0 0))))
+
+  ;; Fills out[i..0] from newest-first list xs.
+  (def- tok-rvec-fill ((xs (list Tok)) (i i64) (out (!vec Tok))) -> (vec Tok)
+    (if (null xs) out (tok-rvec-fill (cdr xs) (fx- i 1) (put out i (car xs)))))
+
+  ;; Materializes a newest-first AST list into a vector in source order without an intermediate reverse.
+  (def- jm-rvec ((xs (list Jm)) (k i64)) -> (vec Jm)
+    (jm-rvec-fill xs (fx- k 1) (vec-make k (JmCurrent))))
+
+  ;; Fills out[i..0] from newest-first AST list xs.
+  (def- jm-rvec-fill ((xs (list Jm)) (i i64) (out (!vec Jm))) -> (vec Jm)
+    (if (null xs) out (jm-rvec-fill (cdr xs) (fx- i 1) (put out i (car xs)))))
+
+  ;; Materializes a newest-first string list into a vector in source order.
+  (def- str-rvec ((xs (list str)) (k i64)) -> (vec str)
+    (str-rvec-fill xs (fx- k 1) (vec-make k "")))
+
+  ;; Fills out[i..0] from newest-first string list xs.
+  (def- str-rvec-fill ((xs (list str)) (i i64) (out (!vec str))) -> (vec str)
+    (if (null xs) out (str-rvec-fill (cdr xs) (fx- i 1) (put out i (car xs)))))
+
+  ;; Lexes the whole expression into tokens (an eof token last).
+  (def- lex ((s str)) -> (res/Result (vec Tok) str)
+    (lex-loop s 0 (len s) nil 0))
+
+  ;; Lexes from i, accumulating tokens newest first along with their count k (strictly self-tail-recursive).
+  (def- lex-loop ((s str) (i i64) (n i64) (acc (list Tok)) (k i64)) -> (res/Result (vec Tok) str)
+    (if (fx>= i n)
+      (res/Ok (tok-rvec (cons (tk 0 n) acc) (fx+ k 1)))
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)) (lex-loop s (fx+ i 1) n acc k))
+          ((_cu/id-start? b) (let ((e (id-end s (fx+ i 1) n))) (lex-loop s e n (cons (make-tok 1 (sub s i e) (jp/JNull) 0 i) acc) (fx+ k 1))))
+          ((or (and (fx>= b 48) (fx<= b 57)) (and (fx= b 45) (fx< (fx+ i 1) n) (fx>= (byte s (fx+ i 1)) 48) (fx<= (byte s (fx+ i 1)) 57)))
+           (let* ((d0 (if (fx= b 45) (fx+ i 1) i))
+                  (e (_cu/digit-end s d0 n))
+                  (v (clamp-digits s d0 e 0)))
+             (lex-loop s e n (cons (make-tok 3 "" (jp/JNull) (if (fx= b 45) (fx- 0 v) v) i) acc) (fx+ k 1))))
+          (t
+           (bind ((nx i64) (tok Tok) (err (? str)))
+                 (cond
+                   ((fx= b 34) (lex-quoted s i n))
+                   ((fx= b 39) (lex-raw s i n))
+                   ((fx= b 96) (lex-literal s i n))
+                   (t (lex-op s i n b)))
+             (if (not (null err))
+               (res/Err err)
+               (lex-loop s nx n (cons tok acc) (fx+ k 1)))))))))
+
+  ;; Lexes a quoted identifier (a JSON string), returning (values next-pos tok err).
+  (def- lex-quoted ((s str) (i i64) (n i64)) -> (values i64 Tok (? str))
+    (let ((e (close-at s (fx+ i 1) n 34)))
+      (if (fx< e 0)
+        (values i (tk 0 i) (syn i "unterminated quoted identifier"))
+        (match (jp/jval-parse (sub s i (fx+ e 1)))
+          ((res/Ok (jp/JStr name)) (values (fx+ e 1) (make-tok 2 name (jp/JNull) 0 i) nil))
+          (_ (values i (tk 0 i) (syn i "invalid quoted identifier")))))))
+
+  ;; Lexes a raw string literal ('...' where \' is a quote), returning (values next-pos tok err).
+  (def- lex-raw ((s str) (i i64) (n i64)) -> (values i64 Tok (? str))
+    (let ((e (close-at s (fx+ i 1) n 39)))
+      (if (fx< e 0)
+        (values i (tk 0 i) (syn i "unterminated raw string"))
+        (values (fx+ e 1) (make-tok 5 "" (jp/JStr (unescape (sub s (fx+ i 1) e) 39)) 0 i) nil))))
+
+  ;; Lexes a JSON literal (`...` where \` is a backtick), returning (values next-pos tok err); text that is not JSON
+  ;; is read (after leading blanks) as a JSON string body, as the reference implementation still allows.
+  (def- lex-literal ((s str) (i i64) (n i64)) -> (values i64 Tok (? str))
+    (let ((e (close-at s (fx+ i 1) n 96)))
+      (if (fx< e 0)
+        (values i (tk 0 i) (syn i "unterminated JSON literal"))
+        (let ((body (unescape (sub s (fx+ i 1) e) 96)))
+          (match (jp/jval-parse body)
+            ((res/Ok v) (values (fx+ e 1) (make-tok 4 "" v 0 i) nil))
+            ((res/Err _)
+             (match (jp/jval-parse (cat "\"" (sub body (trim-l body 0 (len body)) (len body)) "\""))
+               ((res/Ok v) (values (fx+ e 1) (make-tok 4 "" v 0 i) nil))
+               ((res/Err _) (values i (tk 0 i) (syn i "invalid JSON literal"))))))))))
+
+  ;; First non-blank index.
+  (def- trim-l ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (let ((b (byte s i))) (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))) (trim-l s (fx+ i 1) n) i))
+
+  ;; Lexes an operator or punctuation token, returning (values next-pos tok err).
+  (def- lex-op ((s str) (i i64) (n i64) (b i64)) -> (values i64 Tok (? str))
+    (let* ((c (if (fx< (fx+ i 1) n) (byte s (fx+ i 1)) 0))
+           (k2 (case b
+                 ((91) (case c ((93) 10) ((63) 11) (else 0)))
+                 ((124) (if (fx= c 124) 19 0))
+                 ((38) (if (fx= c 38) 20 0))
+                 ((61) (if (fx= c 61) 24 0))
+                 ((33) (if (fx= c 61) 25 0))
+                 ((60) (if (fx= c 61) 27 0))
+                 ((62) (if (fx= c 61) 29 0))
+                 (else 0)))
+           (k1 (case b
+                 ((46) 6) ((42) 7) ((91) 8) ((93) 9) ((123) 12) ((125) 13) ((40) 14) ((41) 15) ((44) 16) ((58) 17)
+                 ((124) 18) ((33) 21) ((64) 22) ((38) 23) ((60) 26) ((62) 28)
+                 (else -1))))
+      (cond
+        ((fx> k2 0) (values (fx+ i 2) (tk k2 i) nil))
+        ((fx>= k1 0) (values (fx+ i 1) (tk k1 i) nil))
+        ((fx= b 61) (values i (tk 0 i) (syn i "unexpected '=' (use ==)")))
+        (t (values i (tk 0 i) (syn i (cat "unexpected character " (str b))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Functions
+  ;; ---------------------------------------------------------------------------
+
+  ;; Function id of a built-in name, or -1.
+  (def- fn-id ((name str)) -> i64
+    (case name
+      (("abs") 0) (("avg") 1) (("ceil") 2) (("contains") 3) (("ends_with") 4) (("floor") 5) (("join") 6) (("keys") 7)
+      (("length") 8) (("map") 9) (("max") 10) (("max_by") 11) (("merge") 12) (("min") 13) (("min_by") 14)
+      (("not_null") 15) (("reverse") 16) (("sort") 17) (("sort_by") 18) (("starts_with") 19) (("sum") 20)
+      (("to_array") 21) (("to_number") 22) (("to_string") 23) (("type") 24) (("values") 25)
+      (else -1)))
+
+  ;; Name of a function id without allocating a lookup vector.
+  (def fn-name ((fid i64)) -> str
+    (case fid
+      ((0) "abs") ((1) "avg") ((2) "ceil") ((3) "contains") ((4) "ends_with") ((5) "floor") ((6) "join") ((7) "keys")
+      ((8) "length") ((9) "map") ((10) "max") ((11) "max_by") ((12) "merge") ((13) "min") ((14) "min_by")
+      ((15) "not_null") ((16) "reverse") ((17) "sort") ((18) "sort_by") ((19) "starts_with") ((20) "sum")
+      ((21) "to_array") ((22) "to_number") ((23) "to_string") ((24) "type")
+      (else "values")))
+
+  ;; Arity of a function id: exact count, or -1 for variadic (one or more).
+  (def- fn-arity ((fid i64)) -> i64
+    (case fid
+      ((3 4 6 9 11 14 18 19) 2)
+      ((12 15) -1)
+      (else 1)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pratt parser
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parser input: tokens, the nesting cap and whether the jmespath.py 1.0.1 grammar quirks are reproduced.
+  (struct Ps (toks (vec Tok)) (max-depth i64) (compat bool))
+
+  ;; Parse result: a node, next token index and error (nil on success) returned in registers without boxing.
+  (type Pr (values Jm i64 (? str)))
+
+  ;; Left binding power of a token kind (the reference implementation's table).
+  (def- bp ((kind i64)) -> i64
+    (case kind
+      ((18) 1) ((19) 2) ((20) 3) ((24 25 26 27 28 29) 5) ((10) 9) ((7) 20) ((11) 21) ((6) 40) ((21) 45) ((12) 50)
+      ((8) 55) ((14) 60)
+      (else 0)))
+
+  ;; Token at index i (the eof token past the end).
+  (def- tok-at ((ps Ps) (i i64)) -> Tok
+    (let ((ts (ps-toks ps)))
+      (if (fx< i (len ts)) (at ts i) (at ts (fx- (len ts) 1)))))
+
+  ;; Kind of the token at i.
+  (def- kind-at ((ps Ps) (i i64)) -> i64
+    (tok-kind (tok-at ps i)))
+
+  ;; Error parse result.
+  (def- pr-err ((msg str)) -> Pr
+    (values (JmCurrent) 0 msg))
+
+  ;; Error for an unexpected token at i.
+  (def- unexpected-pr ((ps Ps) (i i64) (what str)) -> Pr
+    (pr-err (syn (tok-pos (tok-at ps i)) (cat "unexpected token, expected " what))))
+
+  ;; Requires a token of kind k at i, returning (values next-index err).
+  (def- expect ((ps Ps) (i i64) (k i64) (what str)) -> (values i64 (? str))
+    (if (fx= (kind-at ps i) k)
+      (values (fx+ i 1) nil)
+      (values 0 (syn (tok-pos (tok-at ps i)) (cat "unexpected token, expected " what)))))
+
+  ;; Trampoline task for O(1)-stack JMESPath Pratt parsing (prevents Wasm32 overflow up to max-depth 1024).
+  (data PTask
+    (PTExpr (i i64) (rbp i64) (depth i64))
+    (PTLedLoop (left Jm) (i i64) (rbp i64) (depth i64) (chain i64))
+    (PTProjRhs (i i64) (rbp i64) (depth i64))
+    (PTDotRhs (i i64) (rbp i64) (depth i64))
+    (PTMList (i i64) (depth i64) (acc (list Jm)) (cnt i64))
+    (PTMHash (i i64) (depth i64) (ks (list str)) (vs (list Jm)) (cnt i64))
+    (PTArgs (fid i64) (name str) (i i64) (depth i64) (acc (list Jm)) (cnt i64))
+    (PTRet (n Jm) (j i64))
+    (PTDone (n Jm) (j i64) (err (? str))))
+
+  ;; Explicit continuation frame for O(1)-stack JMESPath Pratt parsing on Wasm32.
+  (data PK
+    (PKLedLoop (rbp i64) (depth i64) (chain i64))
+    (PKParen)
+    (PKNot)
+    (PKRef)
+    (PKWrap (kind i64) (left Jm))
+    (PKFilterC (left Jm) (depth i64))
+    (PKFilterR (left Jm) (cond Jm))
+    (PKDotM (rbp i64) (depth i64))
+    (PKMList (depth i64) (acc (list Jm)) (cnt i64))
+    (PKMHash (key str) (depth i64) (ks (list str)) (vs (list Jm)) (cnt i64))
+    (PKArgs (fid i64) (name str) (depth i64) (acc (list Jm)) (cnt i64)))
+
+  ;; Terminal error task for p-run.
+  (def- pt-err ((msg str)) -> (values PTask (list PK))
+    (values (PTDone (JmCurrent) 0 msg) nil))
+
+  ;; Unexpected-token terminal error task at token index i.
+  (def- pt-unexpected ((ps Ps) (i i64) (what str)) -> (values PTask (list PK))
+    (pt-err (syn (tok-pos (tok-at ps i)) (cat "unexpected token, expected " what))))
+
+  ;; Checks arity for built-in fid with n arguments and emits PTRet or error task.
+  (def- finish-call ((fid i64) (name str) (args (vec Jm)) (n i64) (j i64) (ks (list PK))) -> (values PTask (list PK))
+    (let ((want (fn-arity fid)))
+      (if (or (and (fx< want 0) (fx< n 1)) (and (fx>= want 0) (not (fx= n want))))
+        (pt-err (cat "jmespath: invalid-arity: " name " expects " (if (fx< want 0) "at least 1" (str want))
+                     " arguments, got " (str n)))
+        (values (PTRet (JmCall fid args) j) ks))))
+
+  ;; Parses an index [n] or slice [a:b:c] (the "[" consumed) as a non-recursive trampoline step.
+  (def- step-index ((ps Ps) (left Jm) (i i64) (depth i64) (ks (list PK))) -> (values PTask (list PK))
+    (if (or (fx= (kind-at ps i) 17) (fx= (kind-at ps (fx+ i 1)) 17))
+      (bind ((sl Jm) (j i64) (e (? str))) (slice-parts ps i 0 (slice-none) (slice-none) (slice-none))
+        (cond
+          ((not (null e)) (pt-err e))
+          ((and (ps-compat ps) (indexed? left)) (values (PTRet (JmSub left sl) j) ks))
+          (t (values (PTProjRhs j 20 depth) (cons (PKWrap 2 (JmSub left sl)) ks)))))
+      (bind ((j i64) (e (? str))) (expect ps (fx+ i 1) 9 "']' after an index")
+        (if (not (null e)) (pt-err e) (values (PTRet (JmSub left (JmIndex (tok-num (tok-at ps i)))) j) ks)))))
+
+  ;; Prefix (null denotation) trampoline step at token i.
+  (def- step-nud ((ps Ps) (i i64) (depth i64) (ks (list PK))) -> (values PTask (list PK))
+    (let* ((t0 (tok-at ps i)) (j (fx+ i 1)))
+      (case (tok-kind t0)
+        ((1) (values (PTRet (JmField (tok-text t0)) j) ks))
+        ((2) (if (fx= (kind-at ps j) 14)
+               (pt-err (syn (tok-pos t0) "a quoted identifier cannot name a function"))
+               (values (PTRet (JmField (tok-text t0)) j) ks)))
+        ((4 5) (values (PTRet (JmLit (tok-val t0)) j) ks))
+        ((22) (values (PTRet (JmCurrent) j) ks))
+        ((7) (if (fx= (kind-at ps j) 9)
+               (values (PTRet (JmVProj (JmCurrent) (JmCurrent)) j) ks)
+               (values (PTProjRhs j 20 depth) (cons (PKWrap 0 (JmCurrent)) ks))))
+        ((11) (values (PTExpr j 0 (fx+ depth 1)) (cons (PKFilterC (JmCurrent) depth) ks)))
+        ((12) (values (PTMHash j depth nil nil 0) ks))
+        ((14) (values (PTExpr j 0 (fx+ depth 1)) (cons (PKParen) ks)))
+        ((10) (values (PTProjRhs j 9 depth) (cons (PKWrap 2 (JmFlatten (JmCurrent))) ks)))
+        ((21) (values (PTExpr j 45 (fx+ depth 1)) (cons (PKNot) ks)))
+        ((8)
+         (let ((k (kind-at ps j)))
+           (cond
+             ((or (fx= k 3) (fx= k 17)) (step-index ps (JmCurrent) j depth ks))
+             ((and (fx= k 7) (fx= (kind-at ps (fx+ j 1)) 9))
+              (values (PTProjRhs (fx+ j 2) 20 depth) (cons (PKWrap 2 (JmCurrent)) ks)))
+             (t (values (PTMList j depth nil 0) ks)))))
+        ((23) (values (PTExpr j 0 (fx+ depth 1)) (cons (PKRef) ks)))
+        ((0) (pt-err (syn (tok-pos t0) "unexpected end of expression")))
+        (else (pt-unexpected ps i "an expression")))))
+
+  ;; Infix (left denotation) trampoline step; i is the index after operator token kind k.
+  (def- step-led ((ps Ps) (left Jm) (k i64) (i i64) (depth i64) (ks (list PK))) -> (values PTask (list PK))
+    (case k
+      ((6) (if (fx= (kind-at ps i) 7)
+             (values (PTProjRhs (fx+ i 1) (if (ps-compat ps) 40 20) depth) (cons (PKWrap 0 left) ks))
+             (values (PTDotRhs i 40 depth) (cons (PKWrap 1 left) ks))))
+      ((18) (values (PTExpr i 1 (fx+ depth 1)) (cons (PKWrap 3 left) ks)))
+      ((19) (values (PTExpr i 2 (fx+ depth 1)) (cons (PKWrap 4 left) ks)))
+      ((20) (values (PTExpr i 3 (fx+ depth 1)) (cons (PKWrap 5 left) ks)))
+      ((24 25 26 27 28 29) (values (PTExpr i 5 (fx+ depth 1)) (cons (PKWrap (fx+ 6 (fx- k 24)) left) ks)))
+      ((14)
+       (match left
+         ((JmField name)
+          (if (or (ps-compat ps) (fx= (kind-at ps (fx- i 2)) 1))
+            (let ((fid (fn-id name)))
+              (cond
+                ((fx< fid 0) (pt-err (cat "jmespath: unknown-function: " (if (fx> (len name) 64) (sub name 0 64) name))))
+                ((fx= (kind-at ps i) 15) (finish-call fid name (vec) 0 (fx+ i 1) ks))
+                (t (values (PTArgs fid name i depth nil 0) ks))))
+            (pt-err (syn (tok-pos (tok-at ps (fx- i 1))) "invalid function name"))))
+         (_ (pt-err (syn (tok-pos (tok-at ps (fx- i 1))) "invalid function name")))))
+      ((11) (values (PTExpr i 0 (fx+ depth 1)) (cons (PKFilterC left depth) ks)))
+      ((10) (values (PTProjRhs i 9 depth) (cons (PKWrap 2 (JmFlatten left)) ks)))
+      ((8)
+       (let ((n (kind-at ps i)))
+         (if (or (fx= n 3) (fx= n 17))
+           (step-index ps left i depth ks)
+           (bind ((j i64) (e1 (? str))) (expect ps i 7 "'*' or an index")
+             (if (not (null e1))
+               (pt-err e1)
+               (bind ((j2 i64) (e2 (? str))) (expect ps j 9 "']'")
+                 (if (not (null e2))
+                   (pt-err e2)
+                   (values (PTProjRhs j2 20 depth) (cons (PKWrap 2 left) ks)))))))))
+      (else (pt-unexpected ps (fx- i 1) "an operator"))))
+
+  ;; Delivers a parsed expression (n, j) to the top continuation frame in ks.
+  (def- step-ret ((ps Ps) (n Jm) (j i64) (ks (list PK))) -> (values PTask (list PK))
+    (if (null ks)
+      (values (PTDone n j nil) nil)
+      (let ((rest (cdr ks)))
+        (match (car ks)
+          ((PKLedLoop rbp depth chain) (values (PTLedLoop n j rbp depth chain) rest))
+          ((PKParen)
+           (bind ((k2 i64) (e2 (? str))) (expect ps j 15 "')'")
+             (if (not (null e2)) (pt-err e2) (values (PTRet n k2) rest))))
+          ((PKNot) (values (PTRet (JmNot n) j) rest))
+          ((PKRef) (values (PTRet (JmRef n) j) rest))
+          ((PKWrap kind left)
+           (values (PTRet (case kind
+                            ((0) (JmVProj left n)) ((1) (JmSub left n)) ((2) (JmProj left n))
+                            ((3) (JmPipe left n)) ((4) (JmOr left n)) ((5) (JmAnd left n))
+                            (else (JmCmp (fx- kind 6) left n))) j) rest))
+          ((PKFilterC left depth)
+           (bind ((j2 i64) (e2 (? str))) (expect ps j 9 "']' closing the filter")
+             (cond
+               ((not (null e2)) (pt-err e2))
+               ((fx= (kind-at ps j2) 10) (values (PTRet (JmFilter left (JmCurrent) n) j2) rest))
+               (t (values (PTProjRhs j2 21 depth) (cons (PKFilterR left n) rest))))))
+          ((PKFilterR left c) (values (PTRet (JmFilter left n c) j) rest))
+          ((PKDotM rbp depth)
+           (if (ps-compat ps) (values (PTRet n j) rest) (values (PTLedLoop n j rbp (fx+ depth 1) 0) rest)))
+          ((PKMList depth acc cnt)
+           (case (kind-at ps j)
+             ((9) (values (PTRet (JmMList (jm-rvec (cons n acc) (fx+ cnt 1))) (fx+ j 1)) rest))
+             ((16) (values (PTMList (fx+ j 1) depth (cons n acc) (fx+ cnt 1)) rest))
+             (else (pt-unexpected ps j "',' or ']'"))))
+          ((PKMHash key depth ks0 vs0 cnt)
+           (let ((ks2 (cons key ks0)) (vs2 (cons n vs0)) (c2 (fx+ cnt 1)))
+             (case (kind-at ps j)
+               ((13) (values (PTRet (JmMHash (str-rvec ks2 c2) (jm-rvec vs2 c2)) (fx+ j 1)) rest))
+               ((16) (values (PTMHash (fx+ j 1) depth ks2 vs2 c2) rest))
+               (else (pt-unexpected ps j "',' or '}'")))))
+          ((PKArgs fid name depth acc cnt)
+           (let ((c2 (fx+ cnt 1)))
+             (case (kind-at ps j)
+               ((15) (finish-call fid name (jm-rvec (cons n acc) c2) c2 (fx+ j 1) rest))
+               ((16) (values (PTArgs fid name (fx+ j 1) depth (cons n acc) c2) rest))
+               (else (pt-unexpected ps j "',' or ')'")))))))))
+
+  ;; Single self-tail-recursive Pratt parser trampoline (O(1) Wasm32 stack up to max-depth 1024).
+  (def- p-run ((ps Ps) (t0 PTask) (ks (list PK))) -> Pr
+    (match t0
+      ((PTDone n j e) (values n j e))
+      ((PTExpr i rbp depth)
+       (if (fx> depth (ps-max-depth ps))
+         (pr-err (cat "jmespath: syntax error: expression nests deeper than " (str (ps-max-depth ps)) " levels"))
+         (bind ((t1 PTask) (ks1 (list PK))) (step-nud ps i depth (cons (PKLedLoop rbp depth 0) ks)) (p-run ps t1 ks1))))
+      ((PTLedLoop left i rbp depth chain)
+       (let ((k (kind-at ps i)))
+         (cond
+           ((fx>= rbp (bp k)) (p-run ps (PTRet left i) ks))
+           ((fx> (fx+ depth chain) (ps-max-depth ps))
+            (pr-err (cat "jmespath: syntax error: expression nests deeper than " (str (ps-max-depth ps)) " levels")))
+           (t (bind ((t1 PTask) (ks1 (list PK)))
+                    (step-led ps left k (fx+ i 1) (fx+ depth chain) (cons (PKLedLoop rbp depth (fx+ chain 1)) ks))
+                (p-run ps t1 ks1))))))
+      ((PTProjRhs i rbp depth)
+       (let ((k (kind-at ps i)))
+         (cond
+           ((fx< (bp k) 10) (p-run ps (PTRet (JmCurrent) i) ks))
+           ((and (fx= k 8) (not (ps-compat ps)) (not (bracket-spec? ps (fx+ i 1))))
+            (unexpected-pr ps (fx+ i 1) "a number, ':' or '*' in a bracket after a projection"))
+           ((or (fx= k 8) (fx= k 11)) (p-run ps (PTExpr i rbp (fx+ depth 1)) ks))
+           ((fx= k 6) (p-run ps (PTDotRhs (fx+ i 1) rbp (fx+ depth 1)) ks))
+           (t (unexpected-pr ps i "'.', '[' or the end of the projection")))))
+      ((PTDotRhs i rbp depth)
+       (if (fx> depth (ps-max-depth ps))
+         (pr-err (cat "jmespath: syntax error: expression nests deeper than " (str (ps-max-depth ps)) " levels"))
+         (let ((k (kind-at ps i)))
+           (cond
+             ((or (fx= k 1) (fx= k 2) (fx= k 7)) (p-run ps (PTExpr i rbp (fx+ depth 1)) ks))
+             ((fx= k 8) (p-run ps (PTMList (fx+ i 1) depth nil 0) (cons (PKDotM rbp depth) ks)))
+             ((fx= k 12) (p-run ps (PTMHash (fx+ i 1) depth nil nil 0) (cons (PKDotM rbp depth) ks)))
+             (t (unexpected-pr ps i "an identifier, '*', '[' or '{' after '.'"))))))
+      ((PTMList i depth acc cnt)
+       (p-run ps (PTExpr i 0 (fx+ depth 1)) (cons (PKMList depth acc cnt) ks)))
+      ((PTMHash i depth ks0 vs0 cnt)
+       (let ((t0k (tok-at ps i)))
+         (if (not (or (fx= (tok-kind t0k) 1) (fx= (tok-kind t0k) 2)))
+           (unexpected-pr ps i "a key name")
+           (bind ((j i64) (e1 (? str))) (expect ps (fx+ i 1) 17 "':'")
+             (if (not (null e1)) (pr-err e1)
+               (p-run ps (PTExpr j 0 (fx+ depth 1)) (cons (PKMHash (tok-text t0k) depth ks0 vs0 cnt) ks)))))))
+      ((PTArgs fid name i depth acc cnt)
+       (p-run ps (PTExpr i 0 (fx+ depth 1)) (cons (PKArgs fid name depth acc cnt) ks)))
+      ((PTRet n j)
+       (bind ((t1 PTask) (ks1 (list PK))) (step-ret ps n j ks) (p-run ps t1 ks1)))))
+
+  ;; Parses an expression from token i whose operators bind tighter than rbp in O(1) call stack.
+  (def- expr ((ps Ps) (i i64) (rbp i64) (depth i64)) -> Pr
+    (p-run ps (PTExpr i rbp depth) nil))
+
+  ;; True when the bracket whose contents start at j is an index, a slice or [*] rather than a multi-select list.
+  (def- bracket-spec? ((ps Ps) (j i64)) -> bool
+    (let ((k (kind-at ps j)))
+      (or (fx= k 3) (fx= k 17) (and (fx= k 7) (fx= (kind-at ps (fx+ j 1)) 9)))))
+
+  ;; True for an index expression: a node ending in an index, or (compat mode only) in a slice folded into one.
+  ;; jmespath.py appends a slice that follows an index to that index expression, so x[0][1:] starts no projection.
+  (def- indexed? ((x Jm)) -> bool
+    (match x
+      ((JmSub _ r)
+       (match r
+         ((JmIndex _) t)
+         ((JmSlice _ _ _) t)
+         (_ nil)))
+      (_ nil)))
+
+  ;; Reads slice numbers and colons up to "]"; part is the slot being filled (0 start, 1 stop, 2 step).
+  (def- slice-parts ((ps Ps) (i i64) (part i64) (a i64) (b i64) (c i64)) -> Pr
+    (let ((k (kind-at ps i)))
+      (cond
+        ((fx= k 9)
+         (if (fx= c 0) (pr-err "jmespath: invalid-value: slice step cannot be 0") (values (JmSlice a b c) (fx+ i 1) nil)))
+        ((fx= k 17) (if (fx>= part 2) (unexpected-pr ps i "']'") (slice-parts ps (fx+ i 1) (fx+ part 1) a b c)))
+        ((fx= k 3)
+         (let ((v (tok-num (tok-at ps i))))
+           (case part
+             ((0) (if (fx= a (slice-none)) (slice-parts ps (fx+ i 1) part v b c) (unexpected-pr ps i "':'")))
+             ((1) (if (fx= b (slice-none)) (slice-parts ps (fx+ i 1) part a v c) (unexpected-pr ps i "':'")))
+             (else (if (fx= c (slice-none)) (slice-parts ps (fx+ i 1) part a b v) (unexpected-pr ps i "':' or ']'"))))))
+        (t (unexpected-pr ps i "a number, ':' or ']'")))))
+
+  ;; Parses a whole expression (at most max-bytes bytes, nesting at most max-depth), with the jmespath.py 1.0.1 grammar
+  ;; when compat.
+  (def jm-parse ((s str) (max-bytes i64) (max-depth i64) (compat bool)) -> (res/Result Jm str)
+    (cond
+      ((fx> (len s) max-bytes) (res/Err (cat "jmespath: syntax error: expression exceeds " (str max-bytes) " bytes")))
+      (t
+       (match (lex s)
+         ((res/Err e) (res/Err e))
+         ((res/Ok toks)
+          (let ((ps (make-ps toks max-depth compat)))
+            (bind ((n Jm) (j i64) (e (? str))) (expr ps 0 0 0)
+              (cond
+                ((not (null e)) (res/Err e))
+                ((fx= (kind-at ps j) 0) (res/Ok n))
+                (t (res/Err (syn (tok-pos (tok-at ps j)) "unexpected token, expected the end of the expression")))))))))))
+  ;; Pushes every node of vec xs onto stk at depth d1 for O(1)-stack AST depth checking.
+  (def- push-jm-vec ((xs (vec Jm)) (i i64) (n i64) (d1 i64) (stk (list (pair Jm i64)))) -> (list (pair Jm i64))
+    (if (fx>= i n) stk (push-jm-vec xs (fx+ i 1) n d1 (cons (cons (at xs i) d1) stk))))
+
+  ;; Self-tail-recursive check whether AST exceeds 12 nesting levels (Wasm32 192 KiB shadow-stack safe).
+  (def- ast-deep-work ((stk (list (pair Jm i64)))) -> bool
+    (if (null stk)
+      nil
+      (let* ((top (car stk)) (nd (car top)) (d (cdr top)) (rest (cdr stk)))
+        (if (fx> d 12)
+          t
+          (let ((d1 (fx+ d 1)))
+            (match nd
+              ((JmSub l r) (ast-deep-work (cons (cons l d1) (cons (cons r d1) rest))))
+              ((JmPipe l r) (ast-deep-work (cons (cons l d1) (cons (cons r d1) rest))))
+              ((JmProj l r) (ast-deep-work (cons (cons l d1) (cons (cons r d1) rest))))
+              ((JmVProj l r) (ast-deep-work (cons (cons l d1) (cons (cons r d1) rest))))
+              ((JmFilter l r c) (ast-deep-work (cons (cons l d1) (cons (cons r d1) (cons (cons c d1) rest)))))
+              ((JmFlatten c) (ast-deep-work (cons (cons c d1) rest)))
+              ((JmCmp _ l r) (ast-deep-work (cons (cons l d1) (cons (cons r d1) rest))))
+              ((JmOr l r) (ast-deep-work (cons (cons l d1) (cons (cons r d1) rest))))
+              ((JmAnd l r) (ast-deep-work (cons (cons l d1) (cons (cons r d1) rest))))
+              ((JmNot c) (ast-deep-work (cons (cons c d1) rest)))
+              ((JmRef c) (ast-deep-work (cons (cons c d1) rest)))
+              ((JmMList xs) (ast-deep-work (push-jm-vec xs 0 (len xs) d1 rest)))
+              ((JmMHash _ vs) (ast-deep-work (push-jm-vec vs 0 (len vs) d1 rest)))
+              ((JmCall _ args) (ast-deep-work (push-jm-vec args 0 (len args) d1 rest)))
+              (_ (ast-deep-work rest))))))))
+
+  ;; True when AST ast exceeds 12 nesting levels (routes to O(1)-stack ev-tramp on Wasm32).
+  (def ast-deep? ((ast Jm)) -> bool
+    (ast-deep-work (list (cons ast 0))))
+
+  ;; Compiled execution plan for common JMESPath shapes (struct tag avoids Jm ADT guards on hot paths):
+  ;; 0=fallback(ev), 1=field1, 2=field2, 3=len-field, 4=sum-proj-field, 5=ext-proj-field, 6=sort-by-first-field,
+  ;; 7=filter-field, 8=len-filter, 9=contains-or-lit, 10=mhash-plan, 11=and-str-num-cmp.
+  ;; op1/op2 encode comparison op in low 4 bits; bit 4 (16) marks exact integer literal in i0/i1.
+  (struct JmPlan (tag i64) (flags i64) (op1 i64) (op2 i64) (i0 i64) (i1 i64) (f0 f64) (f1 f64)
+    (s0 str) (s1 str) (s2 str) (v0 jp/JVal) (ks (vec str)) (kids (vec JmPlan)) (ast Jm))
+
+  ;; Generic fallback plan delegating directly to eval-ast.
+  (def fb-plan ((ast Jm)) -> JmPlan
+    (make-jmplan 0 0 0 0 0 0 0.0 0.0 "" "" "" (jp/JNull) (vec) (vec) ast))
+
+  ;; Extracts a field name from JmField, or nil.
+  (def- field-name ((n Jm)) -> (? str)
+    (match n ((JmField s) s) (_ nil)))
+
+  ;; Extracts a safe 53-bit numeric literal from JmLit as (values ok is-int i64-val f64-val).
+  (def- safe-num-lit ((n Jm)) -> (values bool bool i64 f64)
+    (match n
+      ((JmLit v)
+       (match v
+         ((jp/JInt x) (if (and (fx>= x -9007199254740992) (fx<= x 9007199254740992)) (values t t x (f64 x)) (values nil nil 0 0.0)))
+         ((jp/JFloat x)
+          (if (f64= x x)
+            (if (and (f64> x -9007199254740992.0) (f64< x 9007199254740992.0) (f64= (f64 (f64->int x)) x))
+              (values t t (f64->int x) x)
+              (values t nil 0 x))
+            (values nil nil 0 0.0)))
+         (_ (values nil nil 0 0.0))))
+      (_ (values nil nil 0 0.0))))
+
+  ;; Matches (JmCmp op (JmField f) (JmLit safe-num)) returning (values ok op-packed field i64-val f64-val).
+  (def- match-num-cmp ((c Jm)) -> (values bool i64 str i64 f64)
+    (match c
+      ((JmCmp op l r)
+       (let ((f (field-name l)))
+         (if (null f)
+           (values nil 0 "" 0 0.0)
+           (bind ((ok bool) (isi bool) (iv i64) (fv f64)) (safe-num-lit r)
+             (values ok (if isi (fxor op 16) op) f iv fv)))))
+      (_ (values nil 0 "" 0 0.0))))
+
+  ;; Matches sort_by(JmField s0, &JmField s1)[0], returning (values ok s0 s1).
+  (def- match-sort-by-first ((n Jm)) -> (values bool str str)
+    (match n
+      ((JmSub l r)
+       (match r
+         ((JmIndex idx)
+          (if (not (fx= idx 0))
+            (values nil "" "")
+            (match l
+              ((JmCall fid args)
+               (if (and (fx= fid 18) (fx= (len args) 2))
+                 (let ((f0 (field-name (at args 0)))
+                       (r1 (ref-of (at args 1))))
+                   (if (or (null f0) (null r1))
+                     (values nil "" "")
+                     (let ((f1 (field-name r1)))
+                       (if (null f1) (values nil "" "") (values t f0 f1)))))
+                 (values nil "" "")))
+              (_ (values nil "" "")))))
+         (_ (values nil "" ""))))
+      (_ (values nil "" ""))))
+
+  ;; Compiles a filter node (JmFilter l r c) for length(l[?c]) when r is JmCurrent and c is 1 or 2 num cmps.
+  (def- try-len-filter-plan ((ast Jm) (l Jm) (r Jm) (c Jm) (compat bool)) -> JmPlan
+    (let ((f0 (field-name l)))
+      (if (or compat (null f0) (match r ((JmCurrent) nil) (_ t)))
+        (fb-plan ast)
+        (match c
+          ((JmAnd c1 c2)
+           (bind ((ok1 bool) (op1 i64) (s1 str) (i1 i64) (v1 f64)) (match-num-cmp c1)
+             (if (not ok1)
+               (fb-plan ast)
+               (bind ((ok2 bool) (op2 i64) (s2 str) (i2 i64) (v2 f64)) (match-num-cmp c2)
+                 (if (not ok2)
+                   (fb-plan ast)
+                   (make-jmplan 8 1 op1 op2 i1 i2 v1 v2 f0 s1 s2 (jp/JNull) (vec) (vec) ast))))))
+          (_
+           (bind ((ok1 bool) (op1 i64) (s1 str) (i1 i64) (v1 f64)) (match-num-cmp c)
+             (if (not ok1) (fb-plan ast) (make-jmplan 8 0 op1 0 i1 0 v1 0.0 f0 s1 "" (jp/JNull) (vec) (vec) ast))))))))
+
+  ;; Compiles JmCall nodes into specialized plans (length, sum/max/min over projection, contains(a || [], 's')).
+  (def- compile-call-plan ((ast Jm) (fid i64) (args (vec Jm)) (compat bool)) -> JmPlan
+    (cond
+      ((and (fx= fid 8) (fx= (len args) 1))
+       (let ((a0 (at args 0)))
+         (match a0
+           ((JmField s0) (make-jmplan 3 0 0 0 0 0 0.0 0.0 s0 "" "" (jp/JNull) (vec) (vec) ast))
+           ((JmFilter fl fr fc) (try-len-filter-plan ast fl fr fc compat))
+           (_ (fb-plan ast)))))
+      ((and (or (fx= fid 20) (fx= fid 10) (fx= fid 13)) (fx= (len args) 1))
+       (match (at args 0)
+         ((JmProj pl pr)
+           (let ((s0 (field-name pl))
+                 (s1 (field-name pr)))
+             (cond
+               ((or (null s0) (null s1)) (fb-plan ast))
+               ((fx= fid 20)
+                (make-jmplan 4 0 0 0 0 0 0.0 0.0 s0 s1 "" (jp/JNull) (vec) (vec) ast))
+               (t
+                (make-jmplan 5 (if (fx= fid 10) 1 0) 0 0 0 0 0.0 0.0 s0 s1 "" (jp/JNull) (vec) (vec) ast)))))
+         (_ (fb-plan ast))))
+      ((and (fx= fid 3) (fx= (len args) 2))
+       (match (at args 1)
+         ((JmLit (jp/JStr needle))
+          (match (at args 0)
+            ((JmOr l r)
+             (let ((s0 (field-name l)))
+               (if (null s0)
+                 (fb-plan ast)
+                 (match r
+                   ((JmLit (jp/JArr ys))
+                    (if (fx= (len ys) 0) (make-jmplan 9 1 0 0 0 0 0.0 0.0 s0 needle "" (jp/JNull) (vec) (vec) ast) (fb-plan ast)))
+                   (_ (fb-plan ast))))))
+            ((JmField s0) (make-jmplan 9 0 0 0 0 0 0.0 0.0 s0 needle "" (jp/JNull) (vec) (vec) ast))
+            (_ (fb-plan ast))))
+         (_ (fb-plan ast))))
+      (t (fb-plan ast))))
+
+  ;; Compiles multi-select hash value plans vs[i..n) (a nested hash is tag 0: no recursion) into dst; (values ok kids).
+  (def- compile-mhash-kids ((vs (vec Jm)) (i i64) (n i64) (compat bool) (dst (!vec JmPlan))) -> (values bool (vec JmPlan))
+    (if (fx>= i n)
+      (values t (let ((done dst)) done))
+      (let* ((p (match (at vs i) ((JmMHash _ _) (fb-plan (at vs i))) (_ (compile-plan (at vs i) compat))))
+             (tg (jmplan-tag p)))
+        (if (or (fx= tg 1) (fx= tg 2) (fx= tg 3))
+          (compile-mhash-kids vs (fx+ i 1) n compat (put dst i p))
+          (values nil (let ((done dst)) done))))))
+
+  ;; Compiles a JMESPath AST into a flat struct JmPlan (tag 0 falls back to general ev).
+  (def compile-plan ((ast Jm) (compat bool)) -> JmPlan
+    (match ast
+      ((JmField s0) (make-jmplan 1 0 0 0 0 0 0.0 0.0 s0 "" "" (jp/JNull) (vec) (vec) ast))
+      ((JmSub l r)
+       (let ((f0 (field-name l)) (f1 (field-name r)))
+         (cond
+           ((and (not (null f0)) (not (null f1))) (make-jmplan 2 0 0 0 0 0 0.0 0.0 f0 f1 "" (jp/JNull) (vec) (vec) ast))
+           ((not (null f1))
+            (bind ((ok bool) (s0 str) (s1 str)) (match-sort-by-first l)
+              (if ok (make-jmplan 6 1 0 0 0 0 0.0 0.0 s0 s1 f1 (jp/JNull) (vec) (vec) ast) (fb-plan ast))))
+           (t
+            (bind ((ok bool) (s0 str) (s1 str)) (match-sort-by-first ast)
+              (if ok (make-jmplan 6 0 0 0 0 0 0.0 0.0 s0 s1 "" (jp/JNull) (vec) (vec) ast) (fb-plan ast)))))))
+      ((JmCall fid args) (compile-call-plan ast fid args compat))
+      ((JmFilter l r c)
+       (let ((s0 (field-name l)) (s2 (field-name r)))
+         (if (or compat (null s0) (null s2))
+           (fb-plan ast)
+           (bind ((ok bool) (op1 i64) (s1 str) (i1 i64) (v1 f64)) (match-num-cmp c)
+             (if ok (make-jmplan 7 0 op1 0 i1 0 v1 0.0 s0 s1 s2 (jp/JNull) (vec) (vec) ast) (fb-plan ast))))))
+      ((JmPipe l r)
+       (match r
+         ((JmCall fid args)
+          (if (and (fx= fid 8) (fx= (len args) 1) (match (at args 0) ((JmCurrent) t) (_ nil)))
+            (match l
+              ((JmFilter fl fr fc) (try-len-filter-plan ast fl fr fc compat))
+              (_ (fb-plan ast)))
+            (fb-plan ast)))
+         (_ (fb-plan ast))))
+      ((JmMHash ks vs)
+       (let ((n (len ks)))
+         (if (fx= n 0)
+           (fb-plan ast)
+           (bind ((ok bool) (kids (vec JmPlan))) (compile-mhash-kids vs 0 n compat (vec-make n (fb-plan ast)))
+             (if ok (make-jmplan 10 0 0 0 0 0 0.0 0.0 "" "" "" (jp/JNull) ks kids ast) (fb-plan ast))))))
+      ((JmAnd l r)
+       (if compat
+         (fb-plan ast)
+         (match l
+           ((JmCmp op1 ll lr)
+            (let ((s0 (field-name ll)))
+              (if (or (not (fx= op1 0)) (null s0))
+                (fb-plan ast)
+                (match lr
+                  ((JmLit (jp/JStr lit))
+                   (bind ((ok2 bool) (op2 i64) (s2 str) (i2 i64) (v2 f64)) (match-num-cmp r)
+                     (if (and ok2 (fx>= (fxand op2 15) 2))
+                       (make-jmplan 11 0 0 op2 i2 0 v2 0.0 s0 lit s2 (jp/JNull) (vec) (vec) ast)
+                       (fb-plan ast))))
+                  (_ (fb-plan ast))))))
+           (_ (fb-plan ast)))))
+      (_ (fb-plan ast))))
+
+  ;; Compares two unboxed f64 values with op (0 ==, 1 !=, 2 <, 3 <=, 4 >, 5 >=) returning 1 or 0.
+  (def cmp-f64-op ((x f64) (op i64) (lim f64)) -> i64
+    (if (case op ((0) (f64= x lim)) ((1) (not (f64= x lim))) ((2) (f64< x lim))
+              ((3) (or (f64< x lim) (f64= x lim))) ((4) (f64> x lim))
+              (else (or (f64> x lim) (f64= x lim))))
+      1 0))
+
+  ;; Cold non-numeric comparison fallback for compiled filter predicates (op in 0..5).
+  (def cmp-val-cold ((v jp/JVal) (op i64)) -> i64
+    (match v
+      ((jp/JBig _) -1)
+      ((jp/JArr _) (if (fx< op 2) -1 -2))
+      ((jp/JObj _) (if (fx< op 2) -1 -2))
+      ((jp/JStr s) (cond ((fx= op 1) 1) ((fx= op 0) 0) ((fx>= (string-length s) 64) -1) (t -2)))
+      (_ (cond ((fx= op 1) 1) ((fx= op 0) 0) (t -2)))))
+
+  ;; Compares numeric JVal v against exact-int ilim (when op-p bit 4 set) or f64 bound from p (slot 0=f0, 1=f1).
+  ;; Keeps f64 values unboxed (zero heap allocation on JInt and JFloat comparisons).
+  (def cmp-val-num ((v (? jp/JVal)) (op-p i64) (ilim i64) (p JmPlan) (slot i64)) -> i64
+    (let ((op (fxand op-p 15)))
+      (if (null v)
+        (cond
+          ((fx= op 1) 1)
+          ((fx= op 0) 0)
+          (t -2))
+        (match v
+          ((jp/JInt x)
+            (cond
+              ((not (fx= (fxand op-p 16) 0))
+               (if (case op ((0) (fx= x ilim)) ((1) (not (fx= x ilim))) ((2) (fx< x ilim))
+                         ((3) (fx<= x ilim)) ((4) (fx> x ilim)) (else (fx>= x ilim)))
+                 1 0))
+              ((or (fx< x -9007199254740992) (fx> x 9007199254740992)) -1)
+              ((fx= slot 0) (cmp-f64-op (f64 x) op (jmplan-f0 p)))
+              (t (cmp-f64-op (f64 x) op (jmplan-f1 p)))))
+          ((jp/JFloat x)
+           (cond
+             ((not (f64= x x)) -1)
+             ((not (fx= (fxand op-p 16) 0)) (cmp-f64-op x op (f64 ilim)))
+             ((fx= slot 0) (cmp-f64-op x op (jmplan-f0 p)))
+             (t (cmp-f64-op x op (jmplan-f1 p)))))
+          ((jp/JBig _) -1)
+          ((jp/JArr _) (if (fx< op 2) -1 -2))
+          ((jp/JObj _) (if (fx< op 2) -1 -2))
+          ((jp/JStr s)
+            (cond
+              ((fx= op 1) 1)
+              ((fx= op 0) 0)
+              ((fx>= (len s) 64) -1)
+              (t -2)))
+          (_
+            (cond
+              ((fx= op 1) 1)
+              ((fx= op 0) 0)
+              (t -2)))))))
+
+  ;; Fast safe numeric order of two JInt/JFloat values (-1/0/1, or 2 to bail on JBig/NaN/wide-int/non-num), zero f64 boxing.
+  (def fast-num-ord ((a jp/JVal) (b jp/JVal)) -> i64
+    (match a
+      ((jp/JInt x)
+       (match b
+         ((jp/JInt y) (cond ((fx< x y) -1) ((fx> x y) 1) (t 0)))
+         ((jp/JFloat y)
+          (if (and (fx>= x -9007199254740992) (fx<= x 9007199254740992) (f64= y y))
+            (let ((fx (f64 x))) (cond ((f64< fx y) -1) ((f64> fx y) 1) (t 0)))
+            2))
+         (_ 2)))
+      ((jp/JFloat x)
+       (match b
+         ((jp/JFloat y)
+          (if (and (f64= x x) (f64= y y))
+            (cond ((f64< x y) -1) ((f64> x y) 1) (t 0))
+            2))
+         ((jp/JInt y)
+          (if (and (fx>= y -9007199254740992) (fx<= y 9007199254740992) (f64= x x))
+            (let ((fy (f64 y))) (cond ((f64< x fy) -1) ((f64> x fy) 1) (t 0)))
+            2))
+         (_ 2)))
+      (_ 2)))
+
+  ;; Non-capturing map-fold predicate returning t iff every map value is a scalar (no JArr/JObj).
+  (def- vsize-flat-step ((ok bool) (_k str) (val jp/JVal)) -> bool
+    (and ok (match val ((jp/JArr _) nil) ((jp/JObj _) nil) (_ t))))
+
+  ;; Logical node count of v (shared subtrees counted per occurrence), stopping once it passes cap.
+  (def vsize ((v jp/JVal) (cap i64)) -> i64
+    (match v
+      ((jp/JArr xs) (if (fx= (len xs) 0) 1 (vsize-vec xs 0 (len xs) 1 cap)))
+      ((jp/JObj m)
+       (let ((sz (fx+ 1 (len m))))
+         (cond
+           ((fx= sz 1) 1)
+           ((fx> sz cap) sz)
+           ((map-fold vsize-flat-step t m) sz)
+           (t (vsize-loop (list v) 0 cap)))))
+      (_ 1)))
+
+  ;; Fast flat-array node counter: avoids work-list allocation when array elements are scalars.
+  (def- vsize-vec ((xs (vec jp/JVal)) (i i64) (n i64) (cnt i64) (cap i64)) -> i64
+    (cond
+      ((fx>= i n) cnt)
+      ((fx> cnt cap) cnt)
+      (t (let ((x (at xs i)))
+           (match x
+             ((jp/JArr _) (vsize-loop (push-vec xs i nil) cnt cap))
+             ((jp/JObj _) (vsize-loop (push-vec xs i nil) cnt cap))
+             (_ (vsize-vec xs (fx+ i 1) n (fx+ cnt 1) cap)))))))
+
+  ;; Counts nodes on the work stack.
+  (def- vsize-loop ((work (list jp/JVal)) (n i64) (cap i64)) -> i64
+    (cond
+      ((null work) n)
+      ((fx> n cap) n)
+      (t
+       (match (car work)
+         ((jp/JArr xs) (vsize-loop (push-vec xs 0 (cdr work)) (fx+ n 1) cap))
+         ((jp/JObj m) (vsize-loop (push-vals m (map-keys m) (cdr work)) (fx+ n 1) cap))
+         (_ (vsize-loop (cdr work) (fx+ n 1) cap))))))
+
+  ;; Pushes the elements of xs onto rest.
+  (def push-vec ((xs (vec jp/JVal)) (i i64) (rest (list jp/JVal))) -> (list jp/JVal)
+    (if (fx>= i (len xs)) rest (push-vec xs (fx+ i 1) (cons (at xs i) rest))))
+
+  ;; Pushes the member values of m onto rest.
+  (def- push-vals ((m (map str jp/JVal)) (ks (list str)) (rest (list jp/JVal))) -> (list jp/JVal)
+    (if (null ks) rest (push-vals m (cdr ks) (cons (get m (car ks)) rest))))
+
+  ;; Extracts the inner expression of a JmRef node, or nil.
+  (def ref-of ((n Jm)) -> (? Jm)
+    (match n ((JmRef e) e) (_ nil)))
+
+  ;; Builds the 129-entry small-integer JVal cache 0..128.
+  (def jp-make-int-cache ((i i64) (dst (!vec jp/JVal))) -> (vec jp/JVal)
+    (if (fx> i 128) (let ((done dst)) done) (jp-make-int-cache (fx+ i 1) (put dst i (jp/JInt i)))))
+
+  ;; Builds the 129-entry cached (res/Ok (JInt i)) table 0..128 from ints.
+  (def jp-make-ok-int-cache ((ints (vec jp/JVal)) (i i64) (dst (!vec (res/Result jp/JVal str)))) -> (vec (res/Result jp/JVal str))
+    (if (fx> i 128) (let ((done dst)) done) (jp-make-ok-int-cache ints (fx+ i 1) (put dst i (res/Ok (at ints i))))))
+
+  ;; Clamps a cap (an exact integer of any size) into [1, hi].
+  (def jp-clamp ((x int) (hi i64)) -> i64
+    (cond ((fixnump x) (cond ((fx< x 1) 1) ((fx> x hi) hi) (t x))) ((< x 1) 1) (t hi)))
+
+  ;; floor(log2 n).
+  (def jp-log2 ((n i64) (acc i64)) -> i64
+    (if (fx<= n 1) acc (fx+ acc (fx- 63 (i64-clz n)))))
+)

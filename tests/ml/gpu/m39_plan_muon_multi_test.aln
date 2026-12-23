@@ -1,0 +1,2106 @@
+;;; tests/ml/gpu/m39_plan_muon_multi_test.aln -- Certification suite for the multi-tensor Gram-Newton-Schulz
+;;; Muon plan op (MUON_GNS_MULTI_STEP / POP_MUON_GNS_MULTI): Pure-Alien GIR->PTX kernels, freestanding
+;;; Typed Alien-S leaves (ext/ml/kernels/rt_plan_multi_leaves.aln), the CPU daemon path, and Mock-CUDA capture.
+;;;
+;;; Gates (no physical GPU required):
+;;;   1. Purity + emission: emit_plan_ops_multi --caps none, check-pure-aln-gpu, RT_CUDA_PLAN_OPS_PTX carries 17
+;;;      entries, verify-cabi-ptx on the 4 Muon kernels (.reqntid 256/128, 8 bf16 mma.m16n8k16, f64 Frobenius partials,
+;;;      f64 1 / (||U||_F + eps), LR_FROM_STATE range check + FLT_MAX saturation, 0 .local, 0 atomics).
+;;;   2. Leaf objects: x86-64 + aarch64 ELF64 built via build_fs_leaf_obj (--allow-fp-simd,
+;;;      --strict-unpriv) with exactly 5 GLOBAL HIDDEN exports, 0 UND, and 0 relocations.
+;;;   3. Leaf C-ABI unit + hostile tests: K = 0 / 1 / 17 / 513, non-multiple-of-64 and r > c sizing checked against
+;;;      a Pure-Alien layout model (blob header, descriptors, 26-bit tile tables, launch list), the max(R, C) = 2^30
+;;;      boundary, f32-finite hyperparameter bounds, state slot, dtype, residency, alignment, overflow, wrap, CPU
+;;;      consuming USE_NORM state-span writability vs NO_ADVANCE / LR_FROM_STATE / CUDA, and O(K) LSB radix overlap
+;;;      rejection (incl. 1025-span and 2049-span permuted adversarial probes), mode 4 CUDA size-only, the O(K)
+;;;      warm-hit compare (one call, launch list filled; every input change and crafted header probe on 2-tensor and
+;;;      1x1 blobs including nch/nmm/nmn 1->2, tot=UINT64_MAX, offsets, and scalars miss without mutating io[80..]),
+;;;      NULL-base / short-slice probes of all 5 exports, hostile byte products (EMB_BAG V D = 2^63, B = INT64_MAX),
+;;;      the CPU step (found_inf + ZERO_GRAD skip, 2^66-scaled grads, LR_FROM_STATE sanitising, K / ti caps, short
+;;;      state, bounds), plus bit-exact parity of the retired C helpers (ROWWISE_ADAGRAD_MULTI CPU incl. FP16 SR,
+;;;      GRAD_NORM_MULTI CPU, EMB_BAG_MULTI fwd / bwd incl. 1M f16 / bf16 stores and multi-operand NaN
+;;;      classification) against the former C.
+;;;   4. ptx_interp execution of the leaf-built blob through the full launch list (pre_sum, pre_norm, 15 GEMM
+;;;      phases, post) for K = 4 tensors (r <= c, bf16 r > c, zero gradient, 66 x 65 multi-tile) vs the
+;;;      Pure-Alien reference (bitwise momentum, f64 Frobenius norm, per-element <= 1 bf16 ULP X0, Newton-Schulz
+;;;      output and update, finite outputs), a USE_NORM + ZERO_GRAD + LR_FROM_STATE + NESTEROV step (clip 0.25,
+;;;      eps 0.25: bit-exact momentum, per-element <= 1 bf16 ULP X0 verifying clip and eps in pre_norm, W bit-exact
+;;;      from the kernel's X, model store, zeroed grads), and the found_inf + ZERO_GRAD skip across all 18 launches
+;;;      (grads zeroed, every other byte untouched).
+;;;   5. CPU compiled-plan parity: bitwise vs the f32/bf16-emulating Pure-Alien model and tolerance vs the
+;;;      exact f64 Newton-Schulz reference (momentum, Nesterov, 5-step quintic (3.4445, -4.7750, 2.0315),
+;;;      ||X X^T - I||_F, decoupled weight decay, aspect / RMS scaling, r > c and r <= c, K = 1 and K = 5,
+;;;      ZERO_GRAD, bf16 I/O, GRAD_NORM_MULTI clip + found_inf skip, LR_FROM_STATE, OPTIM_STATE_DUMP / RESTORE
+;;;      across sessions, 2^66-scaled gradients), USE_NORM rounds (NO_FINALIZE and consumed rounds rejected without
+;;;      bogus "(code 1)", a Muon-only plan consumes its round so run 2 fails, NO_ADVANCE leaves it to a later
+;;;      ADAMW_MULTI_STEP), CPU consuming USE_NORM state-grad aliasing rejection without mutating any lane (and
+;;;      NO_ADVANCE allowing read-only state-grad aliasing), session poisoning when register-only Muon consumes an
+;;;      external state handle before a later failing op, and parse / run invalid-arg rejection (incl. no bogus
+;;;      "(code 1)" on bad hyperparameters and bad CPU state slots).
+;;;   6. Mock-CUDA: the op captures into one CUDA Graph (3 + 3 ns launches), replays with zero kernel launches,
+;;;      zero host syncs, and zero D2H copies, then tears down cleanly; eager reruns hit the O(K) blob cache (0
+;;;      uploads); cold-miss mode 4 -> mode 1 invalid-plan rejection (overlapping buffers, eager + graph) fails
+;;;      cleanly with zero leaked handles / bytes / graphs; eager and graph USE_NORM reject NO_FINALIZE partials and
+;;;      consume a finalized round (a rerun without GRAD_NORM fails), NO_ADVANCE hybrids with AdamW run, and
+;;;      LR_FROM_STATE / USE_NORM graphs replay with the state restored at step = 2^24.
+
+(import str :as s)
+(import sh :as sh)
+(import ptx_emit_cabi :as cg)
+(import ml.runtime :as rt)
+(import ml.cuda_optim :as opt)
+(import ml.simt_sim :as sim)
+(import ml.ptx_interp :as pi)
+
+;; ---------------------------------------------------------------------------
+;; Assertions and small utilities
+;; ---------------------------------------------------------------------------
+
+;; Fails with a tagged diagnostic when ok is false.
+(def- check! ((msg str) (ok bool)) -> bool
+  (if ok t (error (cat "m39_plan_muon_multi FAIL: " msg))))
+
+;; Unwraps (ok . v) or fails.
+(def- ok! ((msg str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "m39_plan_muon_multi FAIL: " msg " -> " (str r)))))
+
+;; Asserts that r is an (err . ...) result.
+(def- err! ((msg str) (r any)) -> bool
+  (check! (cat "expected error: " msg " got " (str r)) (and (pairp r) (eq (car r) 'err))))
+
+;; Counts non-overlapping occurrences of needle in hay from pos.
+(def- count-sub-lp ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((idx (string-find hay needle pos)))
+    (if (fx< idx 0) acc (count-sub-lp hay needle (fx+ idx (len needle)) (fx+ acc 1)))))
+
+;; Returns the number of non-overlapping occurrences of needle in hay.
+(def- count-sub ((hay str) (needle str)) -> i64 (count-sub-lp hay needle 0 0))
+
+;; Integer range [lo, hi) as a list.
+(def- range ((lo i64) (hi i64)) -> (list i64)
+  (if (fx>= lo hi) nil (cons lo (range (fx+ lo 1) hi))))
+
+;; a <= b on f64.
+(def- fle ((a f64) (b f64)) -> bool (not (f64> a b)))
+
+;; Absolute value of an f64.
+(def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Rounds up to a multiple of 256.
+(def- al256 ((v i64)) -> i64 (fx* (fx/ (fx+ v 255) 256) 256))
+
+;; Locates build/alien-run.
+(def- alien-run () -> str (!io !fs !fs-ro !exec !net !try)
+  (if (sh/exec-p "build/alien-run") "build/alien-run" (error "build/alien-run not found")))
+
+;; Locates the C compiler.
+(def- cc-bin () -> str (!io !fs !fs-ro !exec !net !try)
+  (let ((w (sh/which "cc"))) (if (stringp w) (str w) "cc")))
+
+;; Runs argv, failing with tag unless it exits 0; returns stdout.
+(def- run-ok! ((tag str) (argv (list str))) -> str (!io !fs !fs-ro !exec !net !try)
+  (let ((r (sh/exec-cmd argv "")))
+    (check! (cat tag ": " (at r 1) (at r 2)) (fx= (at r 0) 0))
+    (at r 1)))
+
+;; ---------------------------------------------------------------------------
+;; f32 / bf16 rounding model
+;; ---------------------------------------------------------------------------
+
+;; bf16 RNE bits of an f32-valued f64 (NaN -> 0x7FFF, matching cvt.rn.bf16.f32 and the leaf).
+(def- bf16-bits ((x f64)) -> i64
+  (let ((b (f64->f32-bits x)))
+    (if (fx> (fxand b 2147483647) 2139095040)
+      32767
+      (fxand (fxshr (fx+ b (fx+ 32767 (fxand (fxshr b 16) 1))) 16) 65535))))
+
+;; f32 value of bf16 bits.
+(def- bf16-val ((h i64)) -> f64 (f32-bits->f64 (fxshl (fxand h 65535) 16)))
+
+;; Rounds to f32 when emu (f32 arithmetic emulation), identity otherwise.
+(def- rf ((emu bool) (x f64)) -> f64 (if emu (f32-round x) x))
+
+;; Rounds through bf16 when emu, identity otherwise.
+(def- rb ((emu bool) (x f64)) -> f64 (if emu (bf16-val (bf16-bits x)) x))
+
+;; Builds an f64-vec from a list.
+(def- vec-of-lp ((xs (list f64)) (i i64) (v !f64-vec)) -> f64-vec
+  (if (null xs) v (vec-of-lp (cdr xs) (fx+ i 1) (f64-vec-set v i (car xs)))))
+(def- vec-of ((xs (list f64))) -> f64-vec (vec-of-lp xs 0 (f64-vec-make (length xs) 0.0)))
+
+;; Deterministic xorshift-style f32-valued pseudo random vector in [-amp, amp), bf16-exact when bf.
+(def- prand-lp ((n i64) (i i64) (seed i64) (amp f64) (bf bool) (v !f64-vec)) -> f64-vec
+  (if (fx>= i n) v
+    (let* ((h (fxand (fx+ (fx* (fx+ seed (fx* i 7919)) 1103515245) 12345) 2147483647))
+           (u (f64- (f64* (f64/ (f64 (fxand h 1048575)) 1048576.0) 2.0) 1.0))
+           (x (f32-round (f64* u amp))))
+      (prand-lp n (fx+ i 1) seed amp bf (f64-vec-set v i (if bf (bf16-val (bf16-bits x)) x))))))
+(def- prand ((n i64) (seed i64) (amp f64) (bf bool)) -> f64-vec (prand-lp n 0 seed amp bf (f64-vec-make n 0.0)))
+
+;; Well-conditioned [r, c] gradient: identity-like diagonal plus 0.15 amp noise (singular values near 1), so the exact
+;; f64 Newton-Schulz output is a meaningful (non-chaotic) oracle for the bf16 pipeline.
+(def- wellcond-lp ((r i64) (c i64) (v f64-vec) (i i64) (bf bool) (o !f64-vec)) -> f64-vec
+  (if (fx>= i (fx* r c)) o
+    (let ((x (f32-round (f64+ (f64-vec-ref v i) (if (fx= (fx/ i c) (fxmod i c)) 1.0 0.0)))))
+      (wellcond-lp r c v (fx+ i 1) bf (f64-vec-set o i (if bf (bf16-val (bf16-bits x)) x))))))
+(def- wellcond ((r i64) (c i64) (seed i64) (bf bool)) -> f64-vec
+  (wellcond-lp r c (prand (fx* r c) seed 0.15 nil) 0 bf (f64-vec-make (fx* r c) 0.0)))
+
+;; f64-vec -> f32-vec.
+(def- to-f32-lp ((v f64-vec) (i i64) (n i64) (o !f32-vec)) -> f32-vec
+  (if (fx>= i n) o (to-f32-lp v (fx+ i 1) n (f32-vec-set o i (f64-vec-ref v i)))))
+(def- to-f32 ((v f64-vec)) -> f32-vec (to-f32-lp v 0 (f64-vec-len v) (f32-vec-make (f64-vec-len v) 0.0)))
+
+;; f32-vec -> f64-vec.
+(def- of-f32-lp ((v f32-vec) (i i64) (n i64) (o !f64-vec)) -> f64-vec
+  (if (fx>= i n) o (of-f32-lp v (fx+ i 1) n (f64-vec-set o i (f32-vec-ref v i)))))
+(def- of-f32 ((v f32-vec)) -> f64-vec (of-f32-lp v 0 (f32-vec-len v) (f64-vec-make (f32-vec-len v) 0.0)))
+
+;; Number of positions where a and b differ bitwise (as f32 values).
+(def- ndiff-lp ((a f64-vec) (b f64-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (ndiff-lp a b (fx+ i 1) n (if (fx= (f64->f32-bits (f64-vec-ref a i)) (f64->f32-bits (f64-vec-ref b i))) acc (fx+ acc 1)))))
+(def- ndiff ((a f64-vec) (b f64-vec)) -> i64
+  (if (fx= (f64-vec-len a) (f64-vec-len b)) (ndiff-lp a b 0 (f64-vec-len a) 0) 1000000000))
+
+;; Max |a - b| over the vectors.
+(def- maxdiff-lp ((a f64-vec) (b f64-vec) (i i64) (n i64) (m f64)) -> f64
+  (if (fx>= i n) m
+    (let ((d (fabs (f64- (f64-vec-ref a i) (f64-vec-ref b i))))) (maxdiff-lp a b (fx+ i 1) n (if (f64> d m) d m)))))
+(def- maxdiff ((a f64-vec) (b f64-vec)) -> f64 (maxdiff-lp a b 0 (f64-vec-len a) 0.0))
+
+;; Exact per-element bf16 ULP distance (rejects NaN / Inf with 65536; +0 and -0 have distance 0).
+(def- bf16-ord ((h i64)) -> i64 (if (fx< h 32768) h (fx- 32768 h)))
+(def- bf16-ulp-one ((a f64) (b f64)) -> i64
+  (let ((ha (bf16-bits a)) (hb (bf16-bits b)))
+    (if (or (fx>= (fxand ha 32767) 32640) (fx>= (fxand hb 32767) 32640))
+      65536
+      (let ((d (fx- (bf16-ord ha) (bf16-ord hb)))) (if (fx< d 0) (fx- 0 d) d)))))
+(def- max-bf16-ulp-lp ((a f64-vec) (b f64-vec) (i i64) (n i64) (m i64)) -> i64
+  (if (fx>= i n) m
+    (let ((d (bf16-ulp-one (f64-vec-ref a i) (f64-vec-ref b i))))
+      (max-bf16-ulp-lp a b (fx+ i 1) n (if (fx> d m) d m)))))
+(def- max-bf16-ulp ((a f64-vec) (b f64-vec)) -> i64
+  (if (fx= (f64-vec-len a) (f64-vec-len b)) (max-bf16-ulp-lp a b 0 (f64-vec-len a) 0) 65536))
+
+;; True when every element of v is a finite f32 value (the oracles fail on any NaN / Inf output).
+(def- all-finite-lp ((v f64-vec) (i i64)) -> bool
+  (cond ((fx>= i (f64-vec-len v)) t)
+        ((let ((x (f64-vec-ref v i))) (or (not (f64= x x)) (f64> (fabs x) 3.5e38))) nil)
+        (t (all-finite-lp v (fx+ i 1)))))
+(def- all-finite ((v f64-vec)) -> bool (all-finite-lp v 0))
+
+;; Max |x| over v.
+(def- maxabs-lp ((v f64-vec) (i i64) (m f64)) -> f64
+  (if (fx>= i (f64-vec-len v)) m (maxabs-lp v (fx+ i 1) (let ((x (fabs (f64-vec-ref v i)))) (if (f64> x m) x m)))))
+(def- maxabs ((v f64-vec)) -> f64 (maxabs-lp v 0 0.0))
+
+;; ---------------------------------------------------------------------------
+;; Pure-Alien Muon reference. emu = t reproduces the leaf / kernel rounding points (f32 element math, f32
+;; sequential dot products, bf16 X / A / B storage); emu = nil is the exact f64 Newton-Schulz reference.
+;; ---------------------------------------------------------------------------
+
+(struct MuHyp (lr f64) (mom f64) (ns i64) (eps f64) (wd f64) (flags i64) (clip f64))
+(struct MuTen (r i64) (c i64) (bf bool) (w f64-vec) (g f64-vec) (b f64-vec))
+(struct MuMom (b f64-vec) (u f64-vec) (ss f64))
+(struct MuOut (w f64-vec) (b f64-vec) (x0 f64-vec) (x f64-vec) (ss f64))
+
+;; Newton-Schulz quintic coefficients (a, b, c) = (3.4445, -4.7750, 2.0315) as their exact f32 values.
+(def- ns-a () -> f64 (f32-bits->f64 1079800496))
+(def- ns-b () -> f64 (f32-bits->f64 3231239373))
+(def- ns-c () -> f64 (f32-bits->f64 1073873945))
+
+;; Momentum pass: buf = mom * buf + clip * g, u = nesterov ? g + mom * buf : buf, and the sequential f64 sum of u^2
+;; (exact f64 squares of the f32 u, as in the leaf; the GPU folds the same f64 terms per chunk).
+(def- mu-mom ((emu bool) (h MuHyp) (tn MuTen) (i i64) (mn i64) (b !f64-vec) (u !f64-vec) (ss f64)) -> MuMom
+  (if (fx>= i mn)
+    (make-mumom b u ss)
+    (let* ((mom (rf emu (muhyp-mom h)))
+           (g (rf emu (f64* (f64-vec-ref (muten-g tn) i) (rf emu (muhyp-clip h)))))
+           (bv (rf emu (f64+ (rf emu (f64* mom (f64-vec-ref (muten-b tn) i))) g)))
+           (uv (if (fx= (fxand (muhyp-flags h) 4) 0) bv (rf emu (f64+ g (rf emu (f64* mom bv)))))))
+      (mu-mom emu h tn (fx+ i 1) mn (f64-vec-set b i bv) (f64-vec-set u i uv) (f64+ ss (f64* uv uv))))))
+
+;; Transposed X index of flat [R, C] index i (X is [min, max], transposed when R > C).
+(def- mu-xi ((r i64) (c i64) (i i64)) -> i64
+  (if (fx> r c) (fx+ (fx* (fxmod i c) r) (fx/ i c)) i))
+
+;; X0[xi(i)] = bf16(f32(u[i] * inv)) with inv = 1 / (||u||_F + eps) in f64.
+(def- mu-x0 ((emu bool) (r i64) (c i64) (u f64-vec) (inv f64) (i i64) (x !f64-vec)) -> f64-vec
+  (if (fx>= i (fx* r c)) x
+    (mu-x0 emu r c u inv (fx+ i 1) (f64-vec-set x (mu-xi r c i) (rb emu (rf emu (f64* (f64-vec-ref u i) inv)))))))
+
+;; Sequential dot product sum_k p[po + k] * q[qo + k * qs].
+(def- mu-dot ((emu bool) (p f64-vec) (po i64) (q f64-vec) (qo i64) (qs i64) (k i64) (kd i64) (acc f64)) -> f64
+  (if (fx>= k kd) acc
+    (mu-dot emu p (fx+ po 1) q (fx+ qo qs) qs (fx+ k 1) kd (rf emu (f64+ acc (rf emu (f64* (f64-vec-ref p po) (f64-vec-ref q qo))))))))
+
+;; out[i, j] = bf16(alpha * sum_k P[i, k] Q[k, j] (+ beta * R[i, j])), P row stride prs, Q[k, j] = q[k qks + j qcs].
+(def- mu-mm ((emu bool) (p f64-vec) (prs i64) (q f64-vec) (qks i64) (qcs i64) (rr f64-vec) (has-r bool)
+             (rows i64) (cols i64) (kd i64) (alpha f64) (beta f64) (e i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= e (fx* rows cols)) out
+    (let* ((i (fx/ e cols)) (j (fxmod e cols))
+           (v0 (rf emu (f64* alpha (mu-dot emu p (fx* i prs) q (fx* j qcs) qks 0 kd 0.0))))
+           (v (if has-r (rf emu (f64+ v0 (rf emu (f64* beta (f64-vec-ref rr e))))) v0)))
+      (mu-mm emu p prs q qks qcs rr has-r rows cols kd alpha beta (fx+ e 1) (f64-vec-set out e (rb emu v))))))
+
+;; ns quintic Newton-Schulz iterations A = X X^T, B = b A + c A A, X = a X + B X on X [m, n].
+(def- mu-ns ((emu bool) (x f64-vec) (m i64) (n i64) (it i64)) -> f64-vec
+  (if (fx<= it 0) x
+    (let* ((a (mu-mm emu x n x 1 n x nil m m n 1.0 0.0 0 (f64-vec-make (fx* m m) 0.0)))
+           (b (mu-mm emu a m a m 1 a t m m m (ns-c) (ns-b) 0 (f64-vec-make (fx* m m) 0.0)))
+           (x2 (mu-mm emu b m x n 1 x t m n m 1.0 (ns-a) 0 (f64-vec-make (fx* m n) 0.0))))
+      (mu-ns emu x2 m n (fx- it 1)))))
+
+;; Update scale: sqrt(max(1, R / C)) (aspect), or 0.2 sqrt(max(R, C)) with flags bit 7 (RMS match).
+(def- mu-scale ((emu bool) (r i64) (c i64) (flags i64)) -> f64
+  (if (fx= (fxand flags 128) 0)
+    (let ((q (rf emu (f64/ (f64 r) (f64 c))))) (rf emu (f64sqrt (if (f64> q 1.0) q 1.0))))
+    (rf emu (f64* (rf emu 0.2) (rf emu (f64sqrt (f64 (if (fx> r c) r c))))))))
+
+;; Saturates a non-negative f32 product to FLT_MAX (as the leaf and kernel do for lr * scale and lr * wd).
+(def- fsat ((x f64)) -> f64 (let ((m (f32-bits->f64 2139095039))) (if (f64< x m) x m)))
+
+;; W = W (1 - sat(lr wd)) - sat(lr scale) X[xi(i)].
+(def- mu-upd ((emu bool) (tn MuTen) (x f64-vec) (stp f64) (wdf f64) (i i64) (w !f64-vec)) -> f64-vec
+  (if (fx>= i (fx* (muten-r tn) (muten-c tn))) w
+    (let ((xv (f64-vec-ref x (mu-xi (muten-r tn) (muten-c tn) i))))
+      (mu-upd emu tn x stp wdf (fx+ i 1)
+              (f64-vec-set w i (rf emu (f64- (rf emu (f64* (f64-vec-ref (muten-w tn) i) wdf)) (rf emu (f64* stp xv)))))))))
+
+;; One full Muon step for a tensor.
+(def- mu-step ((emu bool) (h MuHyp) (tn MuTen)) -> MuOut
+  (let* ((r (muten-r tn)) (c (muten-c tn)) (mn (fx* r c)) (m (if (fx< r c) r c)) (n (if (fx< r c) c r))
+         (mm (mu-mom emu h tn 0 mn (f64-vec-make mn 0.0) (f64-vec-make mn 0.0) 0.0))
+         (inv (f64/ 1.0 (f64+ (f64sqrt (mumom-ss mm)) (rf emu (muhyp-eps h)))))
+         (x0 (mu-x0 emu r c (mumom-u mm) inv 0 (f64-vec-make mn 0.0)))
+         (x (mu-ns emu x0 m n (muhyp-ns h)))
+         (lr (rf emu (muhyp-lr h)))
+         (stp (fsat (rf emu (f64* lr (mu-scale emu r c (muhyp-flags h))))))
+         (wdf (rf emu (f64- 1.0 (fsat (rf emu (f64* lr (rf emu (muhyp-wd h)))))))))
+    (make-muout (mu-upd emu tn x stp wdf 0 (f64-vec-make mn 0.0)) (mumom-b mm) x0 x (mumom-ss mm))))
+
+;; Frobenius norm of X X^T - I for X [m, n] (exact f64).
+(def- ortho-lp ((x f64-vec) (m i64) (n i64) (e i64) (acc f64)) -> f64
+  (if (fx>= e (fx* m m)) (f64sqrt acc)
+    (let* ((i (fx/ e m)) (j (fxmod e m))
+           (d (f64- (mu-dot nil x (fx* i n) x (fx* j n) 1 0 n 0.0) (if (fx= i j) 1.0 0.0))))
+      (ortho-lp x m n (fx+ e 1) (f64+ acc (f64* d d))))))
+(def- ortho-err ((x f64-vec) (m i64) (n i64)) -> f64 (ortho-lp x m n 0 0.0))
+
+;; bf16-rounded copy (model store for bf16 I/O).
+(def- bf-vec-lp ((v f64-vec) (i i64) (o !f64-vec)) -> f64-vec
+  (if (fx>= i (f64-vec-len v)) o (bf-vec-lp v (fx+ i 1) (f64-vec-set o i (bf16-val (bf16-bits (f64-vec-ref v i)))))))
+(def- bf-vec ((v f64-vec)) -> f64-vec (bf-vec-lp v 0 (f64-vec-make (f64-vec-len v) 0.0)))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: purity, generated RT_CUDA_PLAN_OPS_PTX module, and verify-cabi-ptx on the 4 Muon kernels
+;; ---------------------------------------------------------------------------
+
+;; Decodes the C string-literal bytes of the RT_CUDA_PLAN_OPS_PTX initializer.
+(def- decode-c-str-lp ((src str) (i i64) (end i64) (in-q bool) (sb !strbuf)) -> str
+  (if (fx>= i end)
+    (strbuf-to-str sb)
+    (let ((b (byte src i)))
+      (cond
+        ((not in-q) (decode-c-str-lp src (fx+ i 1) end (fx= b 34) sb))
+        ((fx= b 34) (decode-c-str-lp src (fx+ i 1) end nil sb))
+        ((and (fx= b 92) (fx< (fx+ i 1) end))
+         (let ((nx (byte src (fx+ i 1))))
+           (decode-c-str-lp src (fx+ i 2) end t (strbuf-push-byte! sb (cond ((fx= nx 110) 10) ((fx= nx 116) 9) (t nx))))))
+        (t (decode-c-str-lp src (fx+ i 1) end t (strbuf-push-byte! sb b)))))))
+
+;; Extracts the decoded RT_CUDA_PLAN_OPS_PTX module from the generated rt_cuda_plan_ops_ptx.h.
+(def- extract-plan-ops-ptx ((hdr str)) -> str
+  (let* ((k0 (string-find hdr "RT_CUDA_PLAN_OPS_PTX[]" 0))
+         (_0 (check! "RT_CUDA_PLAN_OPS_PTX[] found" (fx>= k0 0)))
+         (eq (string-find hdr "=" k0))
+         (semi (string-find hdr "\";\n" eq)))
+    (check! "RT_CUDA_PLAN_OPS_PTX terminator" (and (fx> eq 0) (fx> semi eq)))
+    (decode-c-str-lp hdr (fx+ eq 1) (fx+ semi 1) nil (strbuf-new 65536))))
+
+;; Slices one `.visible .entry <name>(` block up to the next entry or EOF.
+(def- slice-entry ((ptx str) (name str)) -> str
+  (let* ((pat (cat ".visible .entry " name "("))
+         (st (string-find ptx pat 0))
+         (_0 (check! (cat "kernel present: " name) (fx>= st 0)))
+         (nx (string-find ptx ".visible .entry " (fx+ st (len pat)))))
+    (sub ptx st (if (fx< nx 0) (len ptx) nx))))
+
+;; PTX module header used for standalone verification and ptx_interp.
+(def- ptx-hdr () -> str ".version 7.0\n.target sm_80\n.address_size 64\n\n")
+
+;; Kernel names in launch-table order (fn 0..3).
+(def- muon-names () -> (list str)
+  (list "alien_plan_muon_pre_sum_bf16" "alien_plan_muon_pre_norm_bf16" "alien_plan_muon_gns_gemm_bf16" "alien_plan_muon_post_bf16"))
+
+;; Runs Gate 1 and returns the 4 single-entry PTX modules (launch order).
+(def- gate-emit! ((tmp str)) -> (list str) (!io !fs !fs-ro !exec !net !try)
+  (let* ((_c (run-ok! "emit_plan_ops_multi --caps none"
+                      (list "build/alien" "--lib-dir" "lib" "--caps" "none" "--check-only" "--file" "ext/ml/kernels/emit_plan_ops_multi.aln")))
+         (_p (run-ok! "check-pure-aln-gpu --check" (list (alien-run) "--lib-dir" "lib" "tools/scripts/check-pure-aln-gpu.aln" "--check")))
+         (pd (sh/realpath tmp))
+         (r (sh/exec-env (list (cons "TMPDIR" pd)) (list (alien-run) "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" pd "--only" "plan-ops") ""))
+         (_r (check! (cat "emit_ml_ptx --only plan-ops: " (at r 2)) (fx= (at r 0) 0)))
+         (ptx (extract-plan-ops-ptx (read-file (sh/path-join pd "rt_cuda_plan_ops_ptx.h"))))
+         (_n (check! "17 RT_CUDA_PLAN_OPS_PTX entries" (fx= (count-sub ptx ".visible .entry ") 17)))
+         (ks (map-list-str (muon-names) ptx))
+         (mod4 (cat (ptx-hdr) (string-join ks "\n")))
+         (vr (cg/verify-cabi-ptx mod4))
+         (_v (check! (cat "verify-cabi-ptx (4 Muon entries): " (str (cdr vr))) (and (eq (car vr) 'ok) (fx= (cdr vr) 4))))
+         (k-sum (nth 0 ks)) (k-nrm (nth 1 ks)) (k-mm (nth 2 ks)) (k-post (nth 3 ks)))
+    (check! "0 .local in Muon kernels" (fx= (count-sub mod4 ".local") 0))
+    (check! "0 atomics / reductions in Muon kernels" (and (fx= (count-sub mod4 "atom.") 0) (fx= (count-sub mod4 "red.global") 0) (fx= (count-sub mod4 "\nred.") 0)))
+    (check! ".reqntid 256 (pre_sum / pre_norm / post)"
+            (and (s/contains k-sum ".reqntid 256, 1, 1") (s/contains k-nrm ".reqntid 256, 1, 1") (s/contains k-post ".reqntid 256, 1, 1")))
+    (check! ".reqntid 128 + 8 bf16 mma.m16n8k16 + 2 bar.sync in the GEMM"
+            (and (s/contains k-mm ".reqntid 128, 1, 1")
+                 (fx= (count-sub k-mm "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32") 8)
+                 (fx= (count-sub k-mm "bar.sync 0;") 2)))
+    (check! "f64 partial sums: warp down-shuffle (hi / lo halves) + SMEM fold in pre_sum, f64 partial stores"
+            (and (fx= (count-sub k-sum "shfl.sync.down.b32") 10) (s/contains k-sum "st.global.f64") (s/contains k-sum "mul.rn.f64")))
+    (check! "pre_norm: f64 fold, f64 sqrt, 1 / (||U||_F + eps) in f64, f64 -> f32 -> bf16 X0"
+            (and (s/contains k-nrm "ld.global.f64") (s/contains k-nrm "sqrt.rn.f64") (s/contains k-nrm "div.rn.f64")
+                 (s/contains k-nrm "cvt.rn.f32.f64") (s/contains k-nrm "cvt.rn.bf16.f32") (not (s/contains k-nrm "sqrt.rn.f32"))))
+    (check! "post: LR_FROM_STATE f64 range check, FLT_MAX saturation, bf16 model store"
+            (and (s/contains k-post "ld.global.f64") (s/contains k-post "setp.ge.f64") (s/contains k-post "setp.le.f64")
+                 (fx= (count-sub k-post "setp.lt.f32") 2) (s/contains k-post "cvt.rn.bf16.f32")))
+    (print (cat "[PASS] Gate 1: purity + 17-entry RT_CUDA_PLAN_OPS_PTX + verify-cabi-ptx 4/4 Muon kernels ("
+                (str (len mod4)) " B, 8 mma.m16n8k16, 0 .local, 0 atomics)"))
+    (map-list-mod ks)))
+
+;; Slices each named entry from ptx.
+(def- map-list-str ((names (list str)) (ptx str)) -> (list str)
+  (if (null names) nil (cons (slice-entry ptx (car names)) (map-list-str (cdr names) ptx))))
+
+;; Prefixes each entry with the module header.
+(def- map-list-mod ((ks (list str))) -> (list str)
+  (if (null ks) nil (cons (cat (ptx-hdr) (car ks)) (map-list-mod (cdr ks)))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2: freestanding leaf objects (x86-64 + aarch64 ELF64): exports, visibility, UND, relocations
+;; ---------------------------------------------------------------------------
+
+;; Little-endian readers.
+(def- u16le ((b str) (o i64)) -> i64 (fxor (byte b o) (fxshl (byte b (fx+ o 1)) 8)))
+(def- u32le ((b str) (o i64)) -> i64 (fxor (u16le b o) (fxshl (u16le b (fx+ o 2)) 16)))
+(def- u64le ((b str) (o i64)) -> i64 (fxor (u32le b o) (fxshl (u32le b (fx+ o 4)) 32)))
+
+;; Reads a NUL-terminated string at o.
+(def- cstr-end ((b str) (o i64)) -> i64 (if (or (fx>= o (len b)) (fx= (byte b o) 0)) o (cstr-end b (fx+ o 1))))
+(def- cstr ((b str) (o i64)) -> str (sub b o (cstr-end b o)))
+
+;; Sums the sizes of REL / RELA sections and locates (symtab-off symtab-size strtab-off) over section headers.
+(def- elf-scan ((b str) (sh i64) (se i64) (n i64) (i i64) (rel i64) (sym (list i64))) -> (list i64)
+  (if (fx>= i n) (cons rel sym)
+    (let* ((p (fx+ sh (fx* i se))) (ty (u32le b (fx+ p 4))) (sz (u64le b (fx+ p 32))))
+      (elf-scan b sh se n (fx+ i 1) (if (or (fx= ty 4) (fx= ty 9)) (fx+ rel sz) rel)
+                (if (fx= ty 2)
+                  (let ((lk (fx+ sh (fx* (u32le b (fx+ p 40)) se)))) (list (u64le b (fx+ p 24)) sz (u64le b (fx+ lk 24))))
+                  sym)))))
+
+;; Collects GLOBAL symbol names (failing on UND or non-hidden globals).
+(def- elf-syms ((b str) (so i64) (n i64) (stro i64) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) acc
+    (let* ((p (fx+ so (fx* i 24))) (nm (cstr b (fx+ stro (u32le b p)))) (bind (fxshr (byte b (fx+ p 4)) 4)))
+      (check! (cat "UND symbol " nm) (not (and (fx= (u16le b (fx+ p 6)) 0) (fx> (len nm) 0))))
+      (if (fx= bind 1)
+        (progn (check! (cat "non-hidden global " nm) (fx= (fxand (byte b (fx+ p 5)) 3) 2))
+               (elf-syms b so n stro (fx+ i 1) (cons nm acc)))
+        (elf-syms b so n stro (fx+ i 1) acc)))))
+
+;; Builds the leaf object for tgt into out and audits it; returns the object path.
+(def- build-audit-leaf! ((tgt str) (out str)) -> str (!io !fs !fs-ro !exec !net !try)
+  (let* ((_b (run-ok! (cat "build_fs_leaf_obj " tgt)
+                      (list (alien-run) "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                            "--src" "ext/ml/kernels/rt_plan_multi_leaves.aln" "--quoted-def" "auto" "--visibility" "hidden"
+                            "--allow-fp-simd" "--no-cache" "--target" tgt "--out" out "--alien" "build/alien"
+                            "--compiler" "build/alien-compiler" "--verifier" "build/alien-ir-verify")))
+         (b (read-file out))
+         (_h (check! (cat "ELF64 ET_REL header " tgt) (and (fx> (len b) 64) (fx= (byte b 0) 127) (fx= (byte b 4) 2) (fx= (u16le b 16) 1))))
+         (sc (elf-scan b (u64le b 40) (u16le b 58) (u16le b 60) 0 0 nil))
+         (syms (s/sort-strings (elf-syms b (nth 1 sc) (fx/ (nth 2 sc) 24) (nth 3 sc) 1 nil))))
+    (check! (cat "0 relocation bytes " tgt) (fx= (car sc) 0))
+    (check! (cat "exact 5 hidden exports " tgt ": " (str syms))
+            (equal syms (list "pml_emb_cpu" "pml_gnorm_cpu" "pml_muon_cpu" "pml_muon_plan" "pml_rwad_cpu")))
+    out))
+
+;; ---------------------------------------------------------------------------
+;; Gate 3: C-ABI harness over the freestanding leaf (generated at test time; former C helpers embedded as
+;; the bit-exact parity oracle).
+;; ---------------------------------------------------------------------------
+
+;; C harness part 1: leaf externs, io layout helpers (setup / slot / tens), CASE reporting, RNG.
+(def- harness-prelude () -> (list str)
+  (list
+    "#define _POSIX_C_SOURCE 200809L"
+    "#include <stdbool.h>"
+    "#include <math.h>"
+    "#include <stdint.h>"
+    "#include <stdio.h>"
+    "#include <stdlib.h>"
+    "#include <string.h>"
+    "typedef int64_t I;"
+    "extern I pml_muon_plan(void *io, I ion, void *blob, I bn);"
+    "extern I pml_muon_cpu(const void *io, I ion, I t, void *m, I mn, void *g, I gn, void *b, I bn, void *md, I mdn, void *ws, I wsn, const void *st, I stn);"
+    "extern I pml_gnorm_cpu(void *st, I stn, const void *g, I gn, I n, I mode, double mx);"
+    "extern I pml_rwad_cpu(const void *d, I dn, void *w, I wn, const void *g, I gn, void *acc, I an, const void *st, I stn, void *ls, I lsn, float lr, float eps, float wd);"
+    "extern I pml_emb_cpu(const void *d, I dn, const void *p0, I n0, const void *v, I nv, const void *o, I no, const void *w, I nw, void *out, I nout, I bwd);"
+    "extern I cmn_as_f16_to_f32_bits(I h);"
+    "extern I cmn_as_f32_to_f16_bits(I u);"
+    "extern I cmn_as_f32_to_bf16_bits(I u);"
+    "extern I w5a_cp_philox(I c0, I c1, I c2, I c3, I k0, I k1);"
+    ""
+    "/* io words: [0]K [1]flags [2..6]hyper [7]mode [8..9]state [95]state meta, records at word 96 (18 words per tensor). */"
+    "static uint64_t io[100 + 30 * 520];"
+    "static uint64_t al(uint64_t v) { return (v + 255u) & ~(uint64_t)255u; }"
+    "static I ion(int k) { return (100 + 30 * (I)k) * 8; }"
+    "static void setup(int k, uint64_t fl, double lr, double mom, double ns, double eps, double wd, int cuda) {"
+    "    memset(io, 0, sizeof io);"
+    "    double h[5] = { lr, mom, ns, eps, wd };"
+    "    io[0] = (uint64_t)k; io[1] = fl; memcpy(io + 2, h, 40); io[7] = (uint64_t)cuda; io[95] = (uint64_t)cuda << 9;"
+    "}"
+    "static void slot(int t, int j, uint64_t p, uint64_t nb, uint64_t ne, uint64_t meta) {"
+    "    uint64_t *r = io + 96 + 18 * t + 4 * j; r[0] = p; r[1] = nb; r[2] = ne; r[3] = meta;"
+    "}"
+    "/* Lays out tensor t at base: master f32, grad (f32|bf16), buf f32, model (f32|bf16 or == master). Returns end. */"
+    "static uint64_t tens(int t, uint64_t base, I r, I c, int gdt, int same) {"
+    "    uint64_t mn = (uint64_t)(r * c), ge = gdt ? 2 : 4, cu = io[7] << 9;"
+    "    uint64_t m = base, g = m + al(4 * mn), b = g + al(ge * mn), md = same ? m : b + al(4 * mn);"
+    "    slot(t, 0, m, 4 * mn, mn, cu); slot(t, 1, g, ge * mn, mn, (uint64_t)gdt | cu);"
+    "    slot(t, 2, b, 4 * mn, mn, cu); slot(t, 3, md, same ? 4 * mn : ge * mn, mn, (same ? 0u : (uint64_t)gdt) | cu);"
+    "    io[96 + 18 * t + 16] = (uint64_t)r; io[96 + 18 * t + 17] = (uint64_t)c;"
+    "    return (same ? b + al(4 * mn) : md + al(ge * mn));"
+    "}"
+    "static void report(const char *nm, int k, I rc, const uint64_t *blob) {"
+    "    printf(\"CASE %s %lld\", nm, (long long)rc);"
+    "    if (rc == 1) {"
+    "        for (int i = 10; i <= 16; ++i) printf(\" %llu\", (unsigned long long)io[i]);"
+    "        if (blob) {"
+    "            printf(\" H\");"
+    "            for (int i = 0; i < 16; ++i) printf(\" %llu\", (unsigned long long)blob[i]);"
+    "            for (int t = 0; t < k; ++t) { printf(\" D\"); for (int i = 0; i < 14; ++i) printf(\" %llu\", (unsigned long long)blob[16 + 16 * t + i]); }"
+    "            uint64_t oc = blob[2] / 8, om = blob[4] / 8, on = blob[6] / 8;"
+    "            printf(\" T %llu %llu %llu %llu %llu %llu\", (unsigned long long)blob[oc], (unsigned long long)blob[oc + blob[1] - 1],"
+    "                   (unsigned long long)blob[om], (unsigned long long)blob[om + blob[3] - 1], (unsigned long long)blob[on], (unsigned long long)blob[on + blob[5] - 1]);"
+    "            printf(\" L\");"
+    "            const uint32_t *L = (const uint32_t *)(io + 17);"
+    "            for (uint64_t i = 0; i < io[16]; ++i) printf(\" %u:%u:%u:%u\", L[4 * i], L[4 * i + 1], L[4 * i + 2], L[4 * i + 3]);"
+    "        }"
+    "    }"
+    "    printf(\"\\n\");"
+    "}"
+    "static I plan_case(const char *nm, int k, int with_blob) {"
+    "    I rc = pml_muon_plan(io, ion(k), NULL, 0);"
+    "    uint64_t *blob = NULL;"
+    "    if (rc == 1 && with_blob) {"
+    "        blob = (uint64_t *)calloc(1, io[10]);"
+    "        if (!blob || pml_muon_plan(io, ion(k), blob, (I)io[10]) != 1) { printf(\"CASE %s fill-failed\\n\", nm); free(blob); return -99; }"
+    "    }"
+    "    report(nm, k, rc, blob);"
+    "    free(blob);"
+    "    return rc;"
+    "}"
+    "static void hostile(const char *nm, int k) { (void)plan_case(nm, k, 0); }"
+    "static int finite_f32(const float *v, size_t n) { for (size_t i = 0; i < n; ++i) if (!isfinite(v[i])) return 0; return 1; }"
+    "static uint64_t rng = 0x9E3779B97F4A7C15ULL;"
+    "static uint64_t nx(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; }"
+    "static float rf(void) { return (float)((double)(nx() >> 11) / 9007199254740992.0 * 2.0 - 1.0); }"))
+
+;; C harness part 2: former C references (f16 SR, ROWWISE_ADAGRAD_MULTI CPU).
+(def- harness-old-refs () -> (list str)
+  (list
+    "/* ---- Former C references (pre-port semantics) ---- */"
+    "static float h2f(uint16_t h) { uint32_t u = (uint32_t)cmn_as_f16_to_f32_bits(h); float f; memcpy(&f, &u, 4); return f; }"
+    "static uint16_t f2h(float f) { uint32_t u; memcpy(&u, &f, 4); return (uint16_t)cmn_as_f32_to_f16_bits(u); }"
+    "static uint16_t old_f16_sr(float f, uint32_t rnd) {"
+    "    uint32_t u; memcpy(&u, &f, 4);"
+    "    uint16_t s16 = (uint16_t)((u >> 16) & 0x8000u);"
+    "    uint32_t a = u & 0x7FFFFFFFu;"
+    "    if (a >= 0x7F800000u) return f2h(f);"
+    "    if (a == 0u) return s16;"
+    "    if (a >= 0x47800000u) return (uint16_t)(s16 | 0x7C00u);"
+    "    if (a >= 0x38800000u) {"
+    "        uint32_t rn = a + (rnd & 0x1FFFu), e32 = (rn >> 23) & 0xFFu;"
+    "        return e32 >= 143u ? (uint16_t)(s16 | 0x7C00u) : (uint16_t)(s16 | ((e32 - 112u) << 10) | ((rn >> 13) & 0x3FFu));"
+    "    }"
+    "    float af; memcpy(&af, &a, 4);"
+    "    float sc = af * 16777216.0f; uint32_t q = (uint32_t)sc;"
+    "    float fr24 = (sc - (float)q) * 16777216.0f; uint32_t su = (uint32_t)fr24, sk = rnd >> 8;"
+    "    if (su > sk || (su == sk && (fr24 - (float)su) > 0.5f)) q++;"
+    "    return (uint16_t)(s16 | (uint16_t)q);"
+    "}"
+    "typedef struct { uint64_t p_w, p_g, p_acc; int64_t V, D; uint64_t flags, sr_seed, rsv0; } Rw;"
+    "static void old_rwad(const Rw *t, const uint8_t *state_buf, float lr, float eps, float wd) {"
+    "    bool has_wd = (wd != 0.0f);"
+    "    if (t->V <= 0 || t->D <= 0) return;"
+    "    bool is_f16 = (t->flags & 2u) != 0;"
+    "    float lr_eff = lr; uint32_t sr_step = 0;"
+    "    if (state_buf && (t->flags & 1u)) { double l64; memcpy(&l64, state_buf + 88, 8); lr_eff = (float)l64; }"
+    "    if (state_buf && is_f16) { float sf; uint32_t sk = 0; memcpy(&sf, state_buf + 48, 4); memcpy(&sk, state_buf + 76, 4); sr_step = ((isfinite(sf) && sf >= 0.0f && sf <= 16777216.0f) ? (uint32_t)sf : 0u) + sk; }"
+    "    const float *g = (const float *)(uintptr_t)t->p_g; float *acc = (float *)(uintptr_t)t->p_acc;"
+    "    float *wf32 = (float *)(uintptr_t)t->p_w; uint16_t *wf16 = (uint16_t *)(uintptr_t)t->p_w;"
+    "    uint32_t k0 = (uint32_t)t->sr_seed, k1 = (uint32_t)(t->sr_seed >> 32) ^ UINT32_C(0x52574144);"
+    "    for (int64_t r = 0; r < t->V; ++r) {"
+    "        float ls[32] = {0}; bool any_nz = false; int64_t base = r * t->D;"
+    "        for (int64_t c = 0; c < t->D; ++c) {"
+    "            float gv = g[base + c]; if (gv != 0.0f) any_nz = true;"
+    "            float ge = has_wd ? (gv + wd * (is_f16 ? h2f(wf16[base + c]) : wf32[base + c])) : gv;"
+    "            ls[c & 31] += ge * ge;"
+    "        }"
+    "        for (int s = 16; s >= 1; s >>= 1) for (int l = 0; l < 32; ++l) if (l < (l ^ s)) ls[l] = ls[l ^ s] = ls[l] + ls[l ^ s];"
+    "        float sum_sq = ls[0];"
+    "        if (!has_wd && !any_nz) continue;"
+    "        float av = acc[r];"
+    "        if (sum_sq != 0.0f) { av += sum_sq / (float)t->D; acc[r] = av; }"
+    "        float dn = sqrtf(av) + eps, sc = lr_eff / dn;"
+    "        bool fast_sc = isfinite(sc) && (lr_eff == 0.0f || sc != 0.0f);"
+    "        for (int64_t c = 0; c < t->D; ++c) {"
+    "            float gv = g[base + c], wv = is_f16 ? h2f(wf16[base + c]) : wf32[base + c];"
+    "            float ge = has_wd ? (gv + wd * wv) : gv;"
+    "            float wn = wv - (fast_sc ? (ge * sc) : (lr_eff * (ge / dn)));"
+    "            if (is_f16) wf16[base + c] = old_f16_sr(wn, (uint32_t)w5a_cp_philox((uint32_t)c, (uint32_t)r, (uint32_t)((uint64_t)r >> 32), sr_step, k0, k1));"
+    "            else wf32[base + c] = wn;"
+    "        }"
+    "    }"
+    "}"))
+
+
+;; C harness part 3: former C references (GRAD_NORM_MULTI CPU, EMB_BAG_MULTI CPU fwd / bwd).
+(def- harness-old-refs2 () -> (list str)
+  (list
+    "typedef struct { double acc_sq; uint32_t acc_inf, nt; float total_norm, found_inf, clip_coef; uint32_t ot; double b1p, b2p; float step, scale; uint32_t gt, gi; double gf; float norm_sq; uint32_t sk; double bf, lr; uint8_t rsv[160]; } Img;"
+    "static void old_gnorm(uint8_t *st, int k, void *const *gp, const int64_t *n, int bf, double max_norm, uint32_t flags) {"
+    "    Img img; memcpy(&img, st, sizeof(img));"
+    "    float inv_sc = (flags & 1u) ? (float)(1.0 / (double)img.scale) : 1.0f;"
+    "    double acc = img.acc_sq; uint32_t inf_f = img.acc_inf;"
+    "    for (int t = 0; t < k; ++t) {"
+    "        for (int64_t i = 0; i < n[t]; ++i) {"
+    "            float g; if (bf) { uint32_t u = ((uint32_t)((const uint16_t *)gp[t])[i]) << 16; memcpy(&g, &u, 4); }"
+    "            else g = ((const float *)gp[t])[i];"
+    "            float gs = g * inv_sc; acc = fma((double)gs, (double)gs, acc); if (!isfinite(gs)) inf_f = 1u;"
+    "        }"
+    "    }"
+    "    if (flags & 2u) { img.acc_sq = acc; img.acc_inf = inf_f; img.rsv[0] = 1u; }"
+    "    else {"
+    "        img.acc_sq = 0.0; img.acc_inf = 0u; img.rsv[0] = 2u; float norm = (float)sqrt(acc), cc = 1.0f;"
+    "        img.total_norm = norm; img.norm_sq = (float)acc; img.found_inf = inf_f ? 1.0f : 0.0f;"
+    "        if (max_norm > 0.0) { float raw = (1.0f / (norm + 1e-6f)) * (float)max_norm; cc = isnan(raw) ? raw : (raw < 1.0f ? raw : 1.0f); }"
+    "        img.clip_coef = cc;"
+    "    }"
+    "    memcpy(st, &img, sizeof(img));"
+    "}"
+    "static float bf2f(uint16_t b) { uint32_t u = (uint32_t)b << 16; float f; memcpy(&f, &u, 4); return f; }"
+    "static uint16_t f2bf(float f) { uint32_t u; memcpy(&u, &f, 4); return (uint16_t)cmn_as_f32_to_bf16_bits(u); }"
+    "typedef struct { uint64_t p0, p_vals, p_offs, p_w, p_out; int64_t V, D, L, B; uint64_t flags, rsv[6]; } Emb;"
+    "static float old_ld(uint64_t p, int64_t i, uint64_t dt) {"
+    "    if (dt == 1) return h2f(((const uint16_t *)(uintptr_t)p)[i]);"
+    "    if (dt == 2) return bf2f(((const uint16_t *)(uintptr_t)p)[i]);"
+    "    return ((const float *)(uintptr_t)p)[i];"
+    "}"
+    "static void old_st(uint64_t p, int64_t i, float v, uint64_t dt) {"
+    "    if (dt == 1) ((uint16_t *)(uintptr_t)p)[i] = f2h(v);"
+    "    else if (dt == 2) ((uint16_t *)(uintptr_t)p)[i] = f2bf(v);"
+    "    else ((float *)(uintptr_t)p)[i] = v;"
+    "}"
+    "static int64_t old_ix(uint64_t p, int64_t i, bool w) { return w ? ((const int64_t *)(uintptr_t)p)[i] : ((const int32_t *)(uintptr_t)p)[i]; }"
+    "/* Former rt_cpu_emb_bag_multi_f32 / rt_cpu_emb_bag_bwd_multi_f32 for one table. */"
+    "static void old_emb(const Emb *t, int bwd) {"
+    "    bool mean = (t->flags & 1) != 0, hw = (t->flags & 2) != 0, i64 = (t->flags & 4) != 0, o64 = (t->flags & 8) != 0;"
+    "    uint64_t p0_dt = (t->flags >> 4) & 3ULL, out_dt = (t->flags >> 6) & 3ULL, w_dt = (t->flags >> 8) & 3ULL;"
+    "    if (!bwd) {"
+    "        if (t->B <= 0 || t->D <= 0) return;"
+    "        for (int64_t b = 0; b < t->B; ++b) {"
+    "            int64_t s = old_ix(t->p_offs, b, o64), e = old_ix(t->p_offs, b + 1, o64);"
+    "            for (int64_t c = 0; c < t->D; ++c) {"
+    "                float acc = 0.0f;"
+    "                if (s >= 0 && e <= t->L && s < e) {"
+    "                    for (int64_t p = s; p < e; ++p) {"
+    "                        int64_t ix = old_ix(t->p_vals, p, i64);"
+    "                        if (ix >= 0 && ix < t->V) { float v = old_ld(t->p0, ix * t->D + c, p0_dt); if (hw) v *= old_ld(t->p_w, p, w_dt); acc += v; }"
+    "                    }"
+    "                    if (mean && (e - s) > 1) acc *= (1.0f / (float)(e - s));"
+    "                }"
+    "                old_st(t->p_out, b * t->D + c, acc, out_dt);"
+    "            }"
+    "        }"
+    "        return;"
+    "    }"
+    "    float *dtbl = (float *)(uintptr_t)t->p_out;"
+    "    if (t->V > 0 && t->D > 0) memset(dtbl, 0, (size_t)t->V * (size_t)t->D * sizeof(float));"
+    "    if (t->V <= 0 || t->D <= 0 || t->L <= 0 || t->B <= 0) return;"
+    "    for (int64_t b = 0; b < t->B; ++b) {"
+    "        int64_t s = old_ix(t->p_offs, b, o64), e = old_ix(t->p_offs, b + 1, o64);"
+    "        if (s < 0 || e > t->L || s >= e) continue;"
+    "        float inv = (mean && (e - s) > 1) ? (1.0f / (float)(e - s)) : 1.0f;"
+    "        for (int64_t p = s; p < e; ++p) {"
+    "            int64_t ix = old_ix(t->p_vals, p, i64);"
+    "            if (ix < 0 || ix >= t->V) continue;"
+    "            float pw = hw ? old_ld(t->p_w, p, w_dt) : 1.0f;"
+    "            for (int64_t c = 0; c < t->D; ++c) {"
+    "                float g = old_ld(t->p0, b * t->D + c, p0_dt); if (mean && (e - s) > 1) g *= inv; if (hw) g *= pw;"
+    "                dtbl[ix * t->D + c] += g;"
+    "            }"
+    "        }"
+    "    }"
+    "}"))
+
+;; C harness part 4: bit-exact parity of the ported ROWWISE_ADAGRAD / GRAD_NORM leaves.
+(def- harness-parity () -> (list str)
+  (list
+    "static void parity(void) {"
+    "    /* ROWWISE_ADAGRAD_MULTI CPU: f32 / f16-SR, wd 0 / > 0, lr from state, zero rows, subnormal / huge values. */"
+    "    int bad = 0, cases = 0;"
+    "    for (int it = 0; it < 64; ++it) {"
+    "        int64_t V = 1 + (int64_t)(nx() % 9), D = 1 + (int64_t)(nx() % 70); int f16 = (int)(it & 1), lrs = (int)((it >> 1) & 1);"
+    "        float wd = (it & 4) ? 0.0f : 0.01f * (float)(1 + it % 3), lr = 0.05f + 0.01f * (float)(it % 5), eps = 1e-6f;"
+    "        size_t n = (size_t)(V * D);"
+    "        float *g = calloc(n, 4), *w0 = calloc(n, 4), *w1 = calloc(n, 4), *a0 = calloc((size_t)V, 4), *a1 = calloc((size_t)V, 4);"
+    "        uint16_t *h0 = calloc(n, 2), *h1 = calloc(n, 2);"
+    "        uint8_t st[256] = {0}; double l64 = 0.0375; float stp = (float)(it * 7); uint32_t sk = (uint32_t)it;"
+    "        memcpy(st + 88, &l64, 8); memcpy(st + 48, &stp, 4); memcpy(st + 76, &sk, 4);"
+    "        for (size_t i = 0; i < n; ++i) {"
+    "            float s = (i % 11 == 0) ? 0.0f : (i % 13 == 0 ? 1e-30f : (i % 17 == 0 ? 3e4f : 1.0f));"
+    "            g[i] = (i / (size_t)D) % 3 == 1 ? 0.0f : rf() * s; w0[i] = w1[i] = rf() * (i % 7 == 0 ? 1e-5f : 2.0f); h0[i] = h1[i] = f2h(w0[i]);"
+    "        }"
+    "        for (int64_t r = 0; r < V; ++r) a0[r] = a1[r] = (float)r * 0.25f;"
+    "        Rw d = { f16 ? (uint64_t)(uintptr_t)h0 : (uint64_t)(uintptr_t)w0, (uint64_t)(uintptr_t)g, (uint64_t)(uintptr_t)a0, V, D, (uint64_t)(f16 * 2 + lrs), nx(), 0 };"
+    "        old_rwad(&d, st, lr, eps, wd);"
+    "        Rw d2 = d; d2.p_w = f16 ? (uint64_t)(uintptr_t)h1 : (uint64_t)(uintptr_t)w1; d2.p_acc = (uint64_t)(uintptr_t)a1;"
+    "        float ls[32];"
+    "        I rc = pml_rwad_cpu(&d2, 64, (void *)(uintptr_t)d2.p_w, V * D * (f16 ? 2 : 4), g, V * D * 4, a1, V * 4, st, 256, ls, 128, lr, eps, wd);"
+    "        if (rc != 1 || memcmp(a0, a1, (size_t)V * 4) || (f16 ? memcmp(h0, h1, n * 2) : memcmp(w0, w1, n * 4))) bad++;"
+    "        cases++;"
+    "        free(g); free(w0); free(w1); free(a0); free(a1); free(h0); free(h1);"
+    "    }"
+    "    printf(\"PARITY rwad %d %d\\n\", bad, cases);"
+    "    /* GRAD_NORM_MULTI CPU. */"
+    "    bad = 0; cases = 0;"
+    "    for (int it = 0; it < 48; ++it) {"
+    "        int k = 1 + it % 4, bf = it & 1; uint32_t fl = (uint32_t)((it >> 1) & 3); double mx = (it % 5 == 0) ? 0.0 : 0.5 * (double)(1 + it % 3);"
+    "        void *gp[4]; int64_t nn[4]; uint8_t s0[256] = {0}, s1[256];"
+    "        float sc = 0.5f + (float)(it % 4); double acc0 = (it % 3) * 0.125; uint32_t inf0 = (it % 7 == 0);"
+    "        memcpy(s0 + 52, &sc, 4); memcpy(s0, &acc0, 8); memcpy(s0 + 8, &inf0, 4); memcpy(s1, s0, 256);"
+    "        for (int t = 0; t < k; ++t) {"
+    "            nn[t] = (int64_t)(nx() % 300); gp[t] = calloc((size_t)nn[t] + 1, 4);"
+    "            for (int64_t i = 0; i < nn[t]; ++i) {"
+    "                float v = rf() * 3.0f; if (it % 9 == 0 && i == 3) v = INFINITY;"
+    "                if (bf) { uint32_t u; memcpy(&u, &v, 4); ((uint16_t *)gp[t])[i] = (uint16_t)(u >> 16); } else ((float *)gp[t])[i] = v;"
+    "            }"
+    "        }"
+    "        old_gnorm(s0, k, gp, nn, bf, mx, fl);"
+    "        for (int t = 0; t <= k; ++t)"
+    "            (void)pml_gnorm_cpu(s1, 256, t < k ? gp[t] : NULL, t < k ? nn[t] * (bf ? 2 : 4) : 0, t < k ? nn[t] : 0, (t == k ? 4 : bf) | (fl & 1u ? 2 : 0) | (fl & 2u ? 8 : 0), mx);"
+    "        if (memcmp(s0, s1, 256)) bad++;"
+    "        cases++;"
+    "        for (int t = 0; t < k; ++t) free(gp[t]);"
+    "    }"
+    "    printf(\"PARITY gnorm %d %d\\n\", bad, cases);"
+    "}"))
+
+;; C harness part 5: bit-exact EMB_BAG_MULTI fwd / bwd and f16 / bf16 store parity.
+(def- harness-parity-emb () -> (list str)
+  (list
+    "/* EMB_BAG_MULTI / EMB_BAG_BWD_MULTI CPU: leaf vs former C over random dtypes, CSR widths, invalid bags / indices. */"
+    "static void fill_fp(uint16_t *h, float *f, int64_t n, uint64_t dt, float amp) {"
+    "    for (int64_t i = 0; i < n; ++i) {"
+    "        float v = rf() * amp * ((nx() % 13 == 0) ? 1e-6f : 1.0f);"
+    "        if (nx() % 29 == 0) v = (nx() & 1) ? 7.0e4f : 1e-41f;"
+    "        if (dt == 0) f[i] = v; else h[i] = dt == 1 ? f2h(v) : f2bf(v);"
+    "    }"
+    "}"
+    "static void parity_emb(void) {"
+    "    int bad = 0, cases = 0;"
+    "    for (int it = 0; it < 400; ++it) {"
+    "        int bwd = it & 1, i64 = (it >> 1) & 1, o64 = (it >> 2) & 1, hw = (nx() % 3) == 0, mean = (nx() & 1) != 0;"
+    "        int64_t V = (int64_t)(nx() % 40), D = 1 + (int64_t)(nx() % 9), B = (int64_t)(nx() % 13), L = (int64_t)(nx() % 30);"
+    "        uint64_t dt0 = nx() % 3, dto = bwd ? 0 : nx() % 3, dtw = nx() % 3;"
+    "        int64_t n0 = bwd ? B * D : V * D, nout = bwd ? V * D : B * D;"
+    "        uint8_t *p0 = calloc((size_t)n0 + 1, 4), *w = calloc((size_t)L + 1, 4), *o1 = calloc((size_t)nout + 1, 4), *o2 = calloc((size_t)nout + 1, 4);"
+    "        int64_t *vals = calloc((size_t)L + 1, 8), *offs = calloc((size_t)B + 2, 8);"
+    "        fill_fp((uint16_t *)p0, (float *)p0, n0, dt0, 3.0f); fill_fp((uint16_t *)w, (float *)w, L, dtw, 2.0f);"
+    "        for (int64_t p = 0; p < L; ++p) { int64_t v = (int64_t)(nx() % (uint64_t)(V + 4)) - 2; if (i64) vals[p] = v; else ((int32_t *)vals)[p] = (int32_t)v; }"
+    "        int64_t cur = 0;"
+    "        for (int64_t b = 0; b <= B; ++b) {"
+    "            int64_t o = cur; if (nx() % 11 == 0) o = -1; else if (nx() % 13 == 0) o = L + 3; else cur = o = cur + (int64_t)(nx() % 4) - (nx() % 9 == 0);"
+    "            if (o64) offs[b] = o; else ((int32_t *)offs)[b] = (int32_t)o;"
+    "        }"
+    "        for (int64_t i = 0; i < nout * 4; ++i) o1[i] = o2[i] = (uint8_t)nx();"
+    "        uint64_t fl = (uint64_t)mean | (uint64_t)hw << 1 | (uint64_t)i64 << 2 | (uint64_t)o64 << 3 | dt0 << 4 | dto << 6 | dtw << 8;"
+    "        Emb d = { (uint64_t)(uintptr_t)p0, (uint64_t)(uintptr_t)vals, (uint64_t)(uintptr_t)offs, hw ? (uint64_t)(uintptr_t)w : 0,"
+    "                  (uint64_t)(uintptr_t)o1, V, D, L, B, fl, {0} };"
+    "        old_emb(&d, bwd);"
+    "        I es0 = dt0 ? 2 : 4, eso = dto ? 2 : 4, esw = dtw ? 2 : 4;"
+    "        I rc = pml_emb_cpu(&d, 128, p0, n0 * es0, vals, L * (i64 ? 8 : 4), offs, (B + 1) * (o64 ? 8 : 4), hw ? w : NULL, hw ? L * esw : 0,"
+    "                           o2, nout * (bwd ? 4 : eso), bwd);"
+    "        if (rc != 1 || memcmp(o1, o2, (size_t)nout * 4)) bad++;"
+    "        cases++;"
+    "        free(p0); free(w); free(o1); free(o2); free(vals); free(offs);"
+    "    }"
+    "    printf(\"PARITY emb %d %d\\n\", bad, cases);"
+    "    /* f16 / bf16 stores of random and boundary f32 bit patterns (out = table row b), bit-exact vs cmn_as_* codecs. */"
+    "    enum { N = 4096 };"
+    "    static float tab[N]; static int32_t vals[N], offs[N + 1]; static uint16_t q1[N], q2[N];"
+    "    static const uint32_t sp[] = { 0x00000000u, 0x80000000u, 0x00000001u, 0x007FFFFFu, 0x00800000u, 0x33000000u, 0x33000001u, 0x337FFFFFu,"
+    "                                   0x387FC000u, 0x387FE000u, 0x38800000u, 0x477FE000u, 0x477FEFFFu, 0x477FF000u, 0x47800000u, 0x7F7FFFFFu,"
+    "                                   0x7F800000u, 0xFF800000u, 0x7FC00001u, 0x7F800001u, 0x3F7FFFFFu, 0x3F808000u, 0x3F818000u, 0xC77FF000u };"
+    "    bad = 0; cases = 0;"
+    "    for (int it = 0; it < 128; ++it) {"
+    "        for (int i = 0; i < N; ++i) {"
+    "            uint32_t u = (uint32_t)nx(); if (it % 3 == 1) u = (u & 0x807FFFFFu) | ((uint32_t)(96 + nx() % 64) << 23);"
+    "            if (i < (int)(sizeof sp / sizeof sp[0])) u = sp[i];"
+    "            memcpy(&tab[i], &u, 4); vals[i] = i; offs[i] = i;"
+    "        }"
+    "        offs[N] = N;"
+    "        for (int dto = 1; dto <= 2; ++dto) {"
+    "            Emb d = { (uint64_t)(uintptr_t)tab, (uint64_t)(uintptr_t)vals, (uint64_t)(uintptr_t)offs, 0, (uint64_t)(uintptr_t)q1, N, 1, N, N, (uint64_t)dto << 6, {0} };"
+    "            old_emb(&d, 0);"
+    "            if (pml_emb_cpu(&d, 128, tab, N * 4, vals, N * 4, offs, (N + 1) * 4, NULL, 0, q2, N * 2, 0) != 1 || memcmp(q1, q2, sizeof q1)) bad++;"
+    "            cases += N;"
+    "        }"
+    "    }"
+    "    printf(\"PARITY emb_codec %d %d\\n\", bad, cases);"
+    "    /* Multi-operand NaNs: table rows and weights carry NaNs with different payloads (quiet and signalling, both signs),"
+    "     * plus Inf * 0; every output keeps the former C's NaN classification, and every non-NaN output is bit-exact. */"
+    "    static const uint32_t n32[4] = { 0x7FC00001u, 0x7F800005u, 0xFFC12345u, 0x7F800000u };"
+    "    static const uint16_t n16[4] = { 0x7E01u, 0x7C05u, 0xFE55u, 0x7C00u }, nbf[4] = { 0x7FC1u, 0x7F81u, 0xFFD5u, 0x7F80u };"
+    "    int cls_bad = 0, ncases = 0, nans = 0;"
+    "    for (int it = 0; it < 192; ++it) {"
+    "        int bwd = it & 1, mean = (it >> 1) & 1; uint64_t dt0 = (uint64_t)((it >> 2) % 3), dtw = (uint64_t)((it >> 3) % 3);"
+    "        uint64_t dto = bwd ? 0 : (uint64_t)((it >> 4) % 3); int64_t V = 5, D = 3, B = 4, L = 9;"
+    "        int64_t n0 = bwd ? B * D : V * D, nout = bwd ? V * D : B * D;"
+    "        static uint8_t p0[4 * 64], w[4 * 16], o1[4 * 64], o2[4 * 64]; static int32_t vals[16], offs[8];"
+    "        fill_fp((uint16_t *)p0, (float *)p0, n0, dt0, 3.0f); fill_fp((uint16_t *)w, (float *)w, L, dtw, 2.0f);"
+    "        for (int64_t i = 0; i < n0; ++i) if (nx() % 3 == 0) {"
+    "            int k = (int)(nx() % 4);"
+    "            if (dt0 == 0) memcpy(p0 + 4 * i, &n32[k], 4); else ((uint16_t *)p0)[i] = dt0 == 1 ? n16[k] : nbf[k];"
+    "        }"
+    "        for (int64_t p = 0; p < L; ++p) {"
+    "            int k = (int)(nx() % 6); if (k > 3) { if (dtw == 0) ((float *)w)[p] = 0.0f; else ((uint16_t *)w)[p] = 0; continue; }"
+    "            if (dtw == 0) memcpy(w + 4 * p, &n32[k], 4); else ((uint16_t *)w)[p] = dtw == 1 ? n16[k] : nbf[k];"
+    "        }"
+    "        for (int64_t p = 0; p < L; ++p) vals[p] = (int32_t)(nx() % (uint64_t)V);"
+    "        offs[0] = 0; offs[1] = 3; offs[2] = 5; offs[3] = 5; offs[4] = 9;"
+    "        memset(o1, 0x5A, sizeof o1); memset(o2, 0x5A, sizeof o2);"
+    "        uint64_t fl = (uint64_t)mean | 2u | dt0 << 4 | dto << 6 | dtw << 8;"
+    "        Emb d = { (uint64_t)(uintptr_t)p0, (uint64_t)(uintptr_t)vals, (uint64_t)(uintptr_t)offs, (uint64_t)(uintptr_t)w,"
+    "                  (uint64_t)(uintptr_t)o1, V, D, L, B, fl, {0} };"
+    "        old_emb(&d, bwd);"
+    "        I es = (bwd || dto == 0) ? 4 : 2;"
+    "        I rc = pml_emb_cpu(&d, 128, p0, n0 * (dt0 ? 2 : 4), vals, L * 4, offs, (B + 1) * 4, w, L * (dtw ? 2 : 4), o2, nout * es, bwd);"
+    "        if (rc != 1) cls_bad++;"
+    "        for (int64_t i = 0; i < nout; ++i) {"
+    "            uint32_t a, b; int na, nb;"
+    "            if (es == 4) { memcpy(&a, o1 + 4 * i, 4); memcpy(&b, o2 + 4 * i, 4); na = (a & 0x7FFFFFFFu) > 0x7F800000u; nb = (b & 0x7FFFFFFFu) > 0x7F800000u; }"
+    "            else { a = ((uint16_t *)o1)[i]; b = ((uint16_t *)o2)[i];"
+    "                   na = dto == 1 ? (a & 0x7FFFu) > 0x7C00u : (a & 0x7FFFu) > 0x7F80u; nb = dto == 1 ? (b & 0x7FFFu) > 0x7C00u : (b & 0x7FFFu) > 0x7F80u; }"
+    "            if (na != nb || (!na && a != b)) cls_bad++;"
+    "            nans += na; ncases++;"
+    "        }"
+    "    }"
+    "    printf(\"PARITY emb_nan %d %d %d\\n\", cls_bad, ncases, nans > 0);"
+    "}"))
+
+;; C harness part 6: Muon CPU skip / scale / LR-state cases, O(K) compare mode, NULL and overflow probes.
+(def- harness-probes () -> (list str)
+  (list
+    "/* Muon CPU leaf: found_inf + ZERO_GRAD skip, 2^66-scaled gradients (f64 norm), LR_FROM_STATE sanitising, bad slices. */"
+    "static void cpu_cases(void) {"
+    "    static float m[15], g[15], b[15], md[15], m0[15], b0[15], md0[15], ma[15], mb[15];"
+    "    static uint8_t ws[8192], st[256];"
+    "    setup(1, 1 | 8, 0.02, 0.9, 5.0, 1e-7, 0.0, 0); tens(0, 0x10000, 3, 5, 0, 0); io[8] = 0x8000000; io[9] = 256;"
+    "    I rp = pml_muon_plan(io, ion(1), NULL, 0);"
+    "    for (int i = 0; i < 15; ++i) { m[i] = m0[i] = md[i] = md0[i] = rf(); g[i] = rf() + 2.0f; b[i] = b0[i] = rf(); }"
+    "    float one = 1.0f; memset(st, 0, sizeof st); memcpy(st + 20, &one, 4); st[96] = 2;"
+    "    I rs = pml_muon_cpu(io, ion(1), 0, m, 60, g, 60, b, 60, md, 60, ws, 8192, st, 256);"
+    "    int gz = 1; for (int i = 0; i < 15; ++i) gz &= g[i] == 0.0f;"
+    "    printf(\"CPU skip_zg %lld %lld %d %d\\n\", (long long)rp, (long long)rs, gz, !memcmp(m, m0, 60) && !memcmp(b, b0, 60) && !memcmp(md, md0, 60));"
+    "    /* Exactly 2^66-scaled gradients give the bit-identical step (the f32 sum of squares overflowed to +Inf). */"
+    "    I r2[2];"
+    "    for (int k = 0; k < 2; ++k) {"
+    "        setup(1, 0, 0.1, 0.0, 5.0, 1e-30, 0.0, 0); tens(0, 0x10000, 3, 5, 0, 0);"
+    "        rng = 0x1234567ULL;"
+    "        for (int i = 0; i < 15; ++i) { m[i] = md[i] = rf(); g[i] = rf() * (k ? 73786976294838206464.0f : 1.0f); b[i] = 0.0f; }"
+    "        memcpy(m0, m, 60);"
+    "        r2[k] = pml_muon_cpu(io, ion(1), 0, m, 60, g, 60, b, 60, md, 60, ws, 8192, NULL, 0);"
+    "        memcpy(k ? mb : ma, m, 60);"
+    "    }"
+    "    printf(\"CPU scale %lld %lld %d %d %d\\n\", (long long)r2[0], (long long)r2[1], !memcmp(ma, mb, 60), finite_f32(mb, 15), memcmp(mb, m0, 60) != 0);"
+    "    /* LR_FROM_STATE NaN / 1e300 / -1: lr = 0, so W = W (1 - 0 wd) - 0 X leaves the master bit-identical. */"
+    "    int lr_ok = 1;"
+    "    static const double bad_lr[3] = { NAN, 1e300, -1.0 };"
+    "    for (int k = 0; k < 3; ++k) {"
+    "        setup(1, 32, 0.1, 0.9, 5.0, 1e-7, 0.5, 0); tens(0, 0x10000, 3, 5, 0, 0);"
+    "        for (int i = 0; i < 15; ++i) { m[i] = m0[i] = md[i] = rf(); g[i] = rf(); b[i] = rf(); }"
+    "        memset(st, 0, sizeof st); memcpy(st + 88, &bad_lr[k], 8);"
+    "        lr_ok &= pml_muon_cpu(io, ion(1), 0, m, 60, g, 60, b, 60, md, 60, ws, 8192, st, 256) == 1 && !memcmp(m, m0, 60) && finite_f32(b, 15);"
+    "    }"
+    "    setup(1, 0, 0.1, 0.9, 5.0, 1e-7, 0.0, 0); tens(0, 0x10000, 3, 5, 0, 0);"
+    "    printf(\"CPU lr_state %d %lld %lld %lld %lld %lld\\n\", lr_ok,"
+    "           (long long)pml_muon_cpu(io, ion(1), 0, m, 60, g, 60, b, 60, md, 60, ws, 8192, NULL, 256),"
+    "           (long long)pml_muon_cpu(io, ion(1), 0, NULL, 60, g, 60, b, 60, md, 60, ws, 8192, NULL, 0),"
+    "           (long long)pml_muon_cpu(NULL, ion(1), 0, m, 60, g, 60, b, 60, md, 60, ws, 8192, NULL, 0),"
+    "           (long long)pml_muon_cpu(io, 792, 0, m, 60, g, 60, b, 60, md, 60, ws, 8192, NULL, 0),"
+    "           (long long)pml_muon_cpu(io, ion(1), 0, m, 60, g, 60, b, 60, md, 60, NULL, 8192, NULL, 0));"
+    "    /* K / ti caps (no record-offset wrap: K = 2^57 with ti = 0x00E38E38E38E38E4, K = 2^60 + 1 with ti = 2^60) and"
+    "     * USE_NORM / LR_FROM_STATE with a short (128 B) or missing state: -1, never a trap or a silent ignore. */"
+    "    setup(1, 0, 0.1, 0.9, 5.0, 1e-7, 0.0, 0); tens(0, 0x10000, 3, 5, 0, 0); memset(st, 0, sizeof st);"
+    "    I hk[5];"
+    "    io[0] = 1ULL << 57; hk[0] = pml_muon_cpu(io, ion(1), (I)0x00E38E38E38E38E4LL, m, 60, g, 60, b, 60, md, 60, ws, 8192, NULL, 0);"
+    "    io[0] = (1ULL << 60) + 1; hk[1] = pml_muon_cpu(io, ion(1), (I)(1LL << 60), m, 60, g, 60, b, 60, md, 60, ws, 8192, NULL, 0);"
+    "    io[0] = 1; io[1] = 1; hk[2] = pml_muon_cpu(io, ion(1), 0, m, 60, g, 60, b, 60, md, 60, ws, 8192, st, 128);"
+    "    io[1] = 32; hk[3] = pml_muon_cpu(io, ion(1), 0, m, 60, g, 60, b, 60, md, 60, ws, 8192, st, 128);"
+    "    io[1] = 1; hk[4] = pml_muon_cpu(io, ion(1), 0, m, 60, g, 60, b, 60, md, 60, ws, 8192, NULL, 0);"
+    "    printf(\"CPU hostile %lld %lld %lld %lld %lld\\n\", (long long)hk[0], (long long)hk[1], (long long)hk[2], (long long)hk[3],"
+    "           (long long)hk[4]);"
+    "}"
+    "/* O(K) warm-hit compare (mode 3) against a filled blob: one call on a fresh io (outputs cleared, no sizing call)"
+    " * returns 2 with desc / total bytes, table counts, and the launch list equal to the full path's; any change of"
+    " * K, flags, a hyperparameter, the state ptr / bytes / meta, or a tensor's ptr / bytes / numel / meta / R / C, a short"
+    " * blob, or a NULL blob returns 0; mode 2 (compare without CUDA) is -1. The cached blob is never written. */"
+    "static uint64_t io0[100 + 30 * 520];"
+    "static I cmp_one(int fld, uint64_t *bl, I db) {"
+    "    memcpy(io, io0, sizeof io); io[7] = 3;"
+    "    uint64_t *rec = io + 96;"
+    "    switch (fld) {"
+    "    case 0: io[1] = 4 | 128; break; case 1: { double v = 0.03; memcpy(io + 2, &v, 8); break; }"
+    "    case 2: io[8] += 256; break; case 3: io[9] = 512; break; case 4: io[95] |= 256; break;"
+    "    case 5: rec[18] += 256; break; case 6: rec[1] += 4; break; case 7: rec[2] += 1; break;"
+    "    case 8: rec[4 + 3] |= 256; break; case 9: rec[16] = 70; rec[17] = 3; break; case 10: rec[18 + 17] = 1; break;"
+    "    case 11: io[0] = 1; break; default: break;"
+    "    }"
+    "    return pml_muon_plan(io, ion(2), bl, db);"
+    "}"
+    "static void cmp_cases(void) {"
+    "    setup(2, 4, 0.02, 0.9, 5.0, 1e-7, 0.0, 1); tens(1, tens(0, 0x10000, 3, 70, 8, 0), 65, 2, 0, 0);"
+    "    io[8] = 0x8000000; io[9] = 256; memcpy(io0, io, sizeof io);"
+    "    I r0 = pml_muon_plan(io, ion(2), NULL, 0), db = (I)io[10];"
+    "    uint64_t *bl = calloc(1, (size_t)db + 8), *cp = calloc(1, (size_t)db + 8);"
+    "    I r1 = pml_muon_plan(io, ion(2), bl, db);"
+    "    static uint64_t ref[95]; memcpy(ref, io, sizeof ref); memcpy(cp, bl, (size_t)db);"
+    "    memcpy(io, io0, sizeof io); io[7] = 3;"
+    "    I hit = pml_muon_plan(io, ion(2), bl, db);"
+    "    int out_eq = io[10] == ref[10] && io[11] == ref[11] && !memcmp(io + 13, ref + 13, (95 - 13) * 8) && io[16] == 18;"
+    "    int miss = 0;"
+    "    for (int fld = 0; fld < 12; ++fld) miss += cmp_one(fld, bl, db) == 0;"
+    "    memcpy(io, io0, sizeof io); io[7] = 3;"
+    "    I shortb = pml_muon_plan(io, ion(2), bl, db - 8), nullb = pml_muon_plan(io, ion(2), NULL, 0);"
+    "    io[7] = 2; I mode2 = pml_muon_plan(io, ion(2), bl, db);"
+    "    /* Crafted blob header probes: blob[104] (ns = 0, 13, 1000, -1, 6 != io[32]) and bad nch / nmm / tot must"
+    "     * return 0 without trapping or mutating io[80..] (byte offset 80 = io[10]..). */"
+    "    static const uint64_t bad_ns[5] = { 0ULL, 13ULL, 1000ULL, ~(uint64_t)0ULL, 6ULL };"
+    "    static uint64_t saved[100 + 30 * 520];"
+    "    int craft_ok = 1;"
+    "    for (int i = 0; i < 8; ++i) {"
+    "        memcpy(cp, bl, (size_t)db);"
+    "        if (i < 5) cp[13] = bad_ns[i];"
+    "        else if (i == 5) cp[1] = 0;"
+    "        else if (i == 6) cp[3] = 0;"
+    "        else cp[14] = 0;"
+    "        memcpy(io, io0, sizeof io); io[7] = 3; memcpy(saved, io, sizeof io);"
+    "        I cr = pml_muon_plan(io, ion(2), cp, db);"
+    "        craft_ok &= (cr == 0) && !memcmp(io + 10, saved + 10, sizeof io - 10 * sizeof(uint64_t));"
+    "    }"
+    "    /* Adversarial crafted-header probes on a valid 1 x 1 blob: mutate all remaining header words one field"
+    "     * at a time (nch, nmm, nmn 1 -> 2; tot UINT64_MAX and +256; off_ch, off_mm, off_mn, off_key; lr, mom, wd,"
+    "     * eps f32 words; flags; k; db), complementing the 5 ns probes above so all 16 header words in blob[0..128)"
+    "     * have direct single-field mutation coverage; every probe must return 0 and leave io[80..] untouched. */"
+    "    static uint64_t io1[100 + 30 * 520];"
+    "    setup(1, 4, 0.02, 0.9, 5.0, 1e-7, 0.0, 1); tens(0, 0x10000, 1, 1, 0, 0); memcpy(io1, io, sizeof io);"
+    "    I r10 = pml_muon_plan(io, ion(1), NULL, 0), db1 = (I)io[10];"
+    "    uint64_t *bl1 = calloc(1, (size_t)db1 + 8), *cp1 = calloc(1, (size_t)db1 + 8);"
+    "    I r11 = pml_muon_plan(io, ion(1), bl1, db1);"
+    "    memcpy(io, io1, sizeof io); io[7] = 3;"
+    "    int craft1_ok = (r10 == 1) && (r11 == 1) && (pml_muon_plan(io, ion(1), bl1, db1) == 2);"
+    "    for (int i = 0; i < 16; ++i) {"
+    "        memcpy(cp1, bl1, (size_t)db1);"
+    "        if (i == 0) cp1[1] = 2;"
+    "        else if (i == 1) cp1[3] = 2;"
+    "        else if (i == 2) cp1[5] = 2;"
+    "        else if (i == 3) cp1[14] = ~(uint64_t)0ULL;"
+    "        else if (i == 4) cp1[14] = bl1[14] + 256;"
+    "        else if (i == 5) cp1[2] = bl1[2] + 8;"
+    "        else if (i == 6) cp1[4] = bl1[4] + 8;"
+    "        else if (i == 7) cp1[6] = bl1[6] + 8;"
+    "        else if (i == 8) cp1[15] = bl1[15] + 8;"
+    "        else if (i == 9) cp1[8] ^= 1ULL;"
+    "        else if (i == 10) cp1[9] ^= 1ULL;"
+    "        else if (i == 11) cp1[10] ^= 1ULL;"
+    "        else if (i == 12) cp1[11] ^= 1ULL;"
+    "        else if (i == 13) cp1[12] ^= 4ULL;"
+    "        else if (i == 14) cp1[0] = 2;"
+    "        else cp1[7] = bl1[7] + 256;"
+    "        memcpy(io, io1, sizeof io); io[7] = 3; memcpy(saved, io, sizeof io);"
+    "        I cr = pml_muon_plan(io, ion(1), cp1, db1);"
+    "        craft1_ok &= (cr == 0) && !memcmp(io + 10, saved + 10, sizeof io - 10 * sizeof(uint64_t));"
+    "    }"
+    "    free(bl1); free(cp1);"
+    "    memcpy(cp, bl, (size_t)db);"
+    "    printf(\"CMP %lld %lld %lld %d %d %lld %lld %lld %d %d %d\\n\", (long long)r0, (long long)r1, (long long)hit, out_eq, miss,"
+    "           (long long)shortb, (long long)nullb, (long long)mode2, !memcmp(bl, cp, (size_t)db), craft_ok, craft1_ok);"
+    "    /* Mode 4 (CUDA size-only) + single-pass mode 1 fill parity and rejections. */"
+    "    memcpy(io, io0, sizeof io); io[7] = 4;"
+    "    uint64_t *bl4 = calloc(1, (size_t)db + 8);"
+    "    I m4_sz = pml_muon_plan(io, ion(2), NULL, 0), m4_db = (I)io[10];"
+    "    io[7] = 1; I m4_fl = pml_muon_plan(io, ion(2), bl4, m4_db);"
+    "    int m4_eq = (m4_sz == 1) && (m4_db == db) && (m4_fl == 1) && !memcmp(bl4, bl, (size_t)db) && !memcmp(io + 10, ref + 10, (95 - 10) * 8);"
+    "    memcpy(io, io0, sizeof io); io[7] = 4; io[96 + 3] = 8 | 512; I m4_dt = pml_muon_plan(io, ion(2), NULL, 0);"
+    "    memcpy(io, io0, sizeof io); io[7] = 4; io[96 + 2] = 999; I m4_ne = pml_muon_plan(io, ion(2), NULL, 0);"
+    "    memcpy(io, io0, sizeof io); io[7] = 4; io[96 + 1] = 8; I m4_nb = pml_muon_plan(io, ion(2), NULL, 0);"
+    "    memcpy(io, io0, sizeof io); io[7] = 4; io[9] = 128; I m4_st = pml_muon_plan(io, ion(2), NULL, 0);"
+    "    printf(\"MODE4 %d %lld %lld %lld %lld\\n\", m4_eq, (long long)m4_dt, (long long)m4_ne, (long long)m4_nb, (long long)m4_st);"
+    "    free(bl4); free(bl); free(cp);"
+    "}"
+    "/* Adversarial O(K) LSB radix overlap tests: 1025 (K = 256) and 2049 (K = 512) permuted spans across high-bit"
+    " * and multi-lane 64-bit addresses, touching boundaries, shared reads, and buried / same-start overlaps. */"
+    "static void radix_cases(void) {"
+    "    static uint64_t perm[512];"
+    "    int ok = 1;"
+    "    for (int ki = 0; ki < 2; ++ki) {"
+    "        int K = ki ? 512 : 256;"
+    "        for (int t = 0; t < K; ++t) perm[t] = (uint64_t)t;"
+    "        rng = ki ? 0xCAFEBABE12345678ULL : 0xDEADBEEF87654321ULL;"
+    "        for (int t = K - 1; t > 0; --t) { int j = (int)(nx() % (uint64_t)(t + 1)); uint64_t tmp = perm[t]; perm[t] = perm[j]; perm[j] = tmp; }"
+    "        setup(K, 0, 0.02, 0.9, 5.0, 1e-7, 0.0, 1);"
+    "        /* Mix low and high-bit 64-bit addresses across all 8 byte lanes, with tightly touching spans (hi == lo). */"
+    "        for (int t = 0; t < K; ++t) {"
+    "            uint64_t id = perm[t];"
+    "            uint64_t hi_bit = (id & 1u) ? (1ULL << 63) : 0ULL;"
+    "            uint64_t base = hi_bit | ((id & 15u) << 40) | (((id >> 4) & 31u) << 24) | (0x10000ULL + id * 180ULL);"
+    "            uint64_t m = base, b = m + 60, g = b + 60, md = g + 30;"
+    "            if (t > 0 && (t % 7 == 0)) g = io[96 + 18 * (t - 1) + 4]; /* shared read-only grad */"
+    "            slot(t, 0, m, 60, 15, 512); slot(t, 1, g, 30, 15, 8 | 512);"
+    "            slot(t, 2, b, 60, 15, 512); slot(t, 3, md, 30, 15, 8 | 512);"
+    "            io[96 + 18 * t + 16] = 3; io[96 + 18 * t + 17] = 5;"
+    "        }"
+    "        io[8] = 0x7FFF000010000000ULL; io[9] = 256;"
+    "        ok &= (pml_muon_plan(io, ion(K), NULL, 0) == 1);"
+    "        /* Buried 2-byte write-read overlap between distant tensor indices (t=17 buf vs t=213 grad). */"
+    "        uint64_t save_b = io[96 + 18 * 17 + 8];"
+    "        io[96 + 18 * 17 + 8] = io[96 + 18 * 213 + 4] + 28;"
+    "        ok &= (pml_muon_plan(io, ion(K), NULL, 0) == -6);"
+    "        io[96 + 18 * 17 + 8] = save_b;"
+    "        /* Buried write-state overlap (last tensor master vs state). */"
+    "        uint64_t save_m = io[96 + 18 * (K - 1)];"
+    "        io[96 + 18 * (K - 1)] = io[8] + 252;"
+    "        ok &= (pml_muon_plan(io, ion(K), NULL, 0) == -6);"
+    "        io[96 + 18 * (K - 1)] = save_m;"
+    "        /* Equal-start write-read (lo1 == lo2, read vs write) and write-write overlap. */"
+    "        uint64_t save_g = io[96 + 18 * 5 + 4];"
+    "        io[96 + 18 * 5 + 4] = io[96 + 18 * 200];"
+    "        ok &= (pml_muon_plan(io, ion(K), NULL, 0) == -6);"
+    "        io[96 + 18 * 5 + 4] = save_g;"
+    "        uint64_t save_m2 = io[96 + 18 * 5];"
+    "        io[96 + 18 * 5] = io[96 + 18 * 200];"
+    "        ok &= (pml_muon_plan(io, ion(K), NULL, 0) == -6);"
+    "        io[96 + 18 * 5] = save_m2;"
+    "    }"
+    "    printf(\"RADIX %d\\n\", ok);"
+    "}"
+    "/* NULL-base slices with non-zero lengths and short io across all 5 exports return an error code instead of faulting. */"
+    "static void null_probes(void) {"
+    "    static uint64_t d[16]; static uint8_t st[256], ls[128], ws[8192]; static float f[64];"
+    "    setup(1, 0, 0.02, 0.9, 5.0, 1e-7, 0.0, 0); tens(0, 0x10000, 3, 5, 0, 0);"
+    "    I r[11] = {"
+    "        pml_muon_plan(NULL, ion(1), NULL, 0), pml_muon_plan(io, ion(1), NULL, 64),"
+    "        pml_muon_cpu(io, ion(1), 0, f, 60, NULL, 60, f, 60, f, 60, ws, 8192, NULL, 0),"
+    "        pml_gnorm_cpu(NULL, 256, NULL, 0, 0, 4, 0.0), pml_gnorm_cpu(st, 256, NULL, 64, 16, 0, 0.0),"
+    "        pml_rwad_cpu(NULL, 64, f, 64, f, 64, f, 4, NULL, 0, ls, 128, 0.1f, 1e-6f, 0.0f),"
+    "        pml_rwad_cpu(d, 64, NULL, 64, f, 64, f, 4, NULL, 0, ls, 128, 0.1f, 1e-6f, 0.0f),"
+    "        pml_emb_cpu(NULL, 128, f, 64, f, 64, f, 64, NULL, 0, f, 64, 0), pml_emb_cpu(d, 128, NULL, 64, f, 64, f, 64, NULL, 0, f, 64, 0),"
+    "        pml_emb_cpu(d, 128, f, 64, f, 64, f, 64, NULL, 64, f, 64, 0), pml_emb_cpu(d, 128, f, 64, f, 64, f, 64, NULL, 0, NULL, 64, 1) };"
+    "    printf(\"NULL\");"
+    "    for (int i = 0; i < 11; ++i) printf(\" %lld\", (long long)r[i]);"
+    "    printf(\"\\n\");"
+    "    /* Hostile byte products: ROWWISE V D 4 >= 2^64; EMB_BAG V D overflow, V D = 2^63 (V = 2^62, D = 2, B = L = 1; a"
+    "     * signed-negative product) fwd and bwd, and B = INT64_MAX (B D wraps): all rejected before any access. */"
+    "    uint64_t rw[8] = { 0, 0, 0, 1ULL << 31, 1ULL << 31, 0, 0, 0 }, em[16] = { 0 }, e2[16] = { 0 }, e3[16] = { 0 };"
+    "    em[5] = 1ULL << 40; em[6] = 1ULL << 40; em[7] = 1; em[8] = 1;"
+    "    e2[5] = 1ULL << 62; e2[6] = 2; e2[7] = 1; e2[8] = 1; e3[5] = 1; e3[6] = 2; e3[7] = 1; e3[8] = (uint64_t)INT64_MAX;"
+    "    printf(\"HOSTILE %lld %lld %lld %lld %lld %lld\\n\","
+    "           (long long)pml_rwad_cpu(rw, 64, f, 256, f, 256, f, 256, NULL, 0, ls, 128, 0.1f, 1e-6f, 0.0f),"
+    "           (long long)pml_emb_cpu(em, 128, f, 256, f, 256, f, 256, NULL, 0, f, 256, 0),"
+    "           (long long)pml_emb_cpu(em, 128, f, 256, f, 256, f, 256, NULL, 0, f, 256, 1),"
+    "           (long long)pml_emb_cpu(e2, 128, f, 256, f, 256, f, 256, NULL, 0, f, 256, 0),"
+    "           (long long)pml_emb_cpu(e2, 128, f, 256, f, 256, f, 256, NULL, 0, f, 256, 1),"
+    "           (long long)pml_emb_cpu(e3, 128, f, 256, f, 256, f, 256, NULL, 0, f, 256, 0));"
+    "}"))
+
+;; C harness part 7: ptx_interp blob, layout and hostile plan cases, and main.
+(def- harness-cases () -> (list str)
+  (list
+    "/* ptx_interp blob: K = 4 tensors in one synthetic buffer at 2^52 (bid 2^20), tensors after the workspace. */"
+    "static void interp_case(void) {"
+    "    static const int64_t sh[4][3] = { {3, 5, 0}, {7, 2, 8}, {2, 3, 0}, {66, 65, 0} };"
+    "    const uint64_t BA = 1ULL << 52;"
+    "    setup(4, 4 | 32, 0.5, 0.9, 5.0, 1e-7, 0.1, 1);"
+    "    uint64_t p = 0x10000;"
+    "    for (int t = 0; t < 4; ++t) p = tens(t, p, sh[t][0], sh[t][1], (int)sh[t][2], 0);"
+    "    io[8] = p; io[9] = 256;"
+    "    if (pml_muon_plan(io, ion(4), NULL, 0) != 1) { printf(\"IBLOB fail\\n\"); return; }"
+    "    uint64_t tb = al(io[11]); p = BA + tb;"
+    "    for (int t = 0; t < 4; ++t) p = tens(t, p, sh[t][0], sh[t][1], (int)sh[t][2], 0);"
+    "    io[8] = p; io[9] = 256;"
+    "    uint64_t *blob = calloc(1, io[10] + 8);"
+    "    if (!blob || pml_muon_plan(io, ion(4), NULL, 0) != 1 || pml_muon_plan(io, ion(4), blob, (I)io[10]) != 1) { printf(\"IBLOB fail\\n\"); return; }"
+    "    printf(\"IBLOB %llu %llu %llu\", (unsigned long long)io[10], (unsigned long long)io[11], (unsigned long long)(p + 256 - BA));"
+    "    for (uint64_t i = 0; i < io[10] / 8; ++i) printf(\" %u %u\", (unsigned)(blob[i] & 0xFFFFFFFFu), (unsigned)(blob[i] >> 32));"
+    "    printf(\"\\nITOFF %llu\", (unsigned long long)(io[8] - BA));"
+    "    for (int t = 0; t < 4; ++t) for (int j = 0; j < 4; ++j) printf(\" %llu\", (unsigned long long)(io[96 + 18 * t + 4 * j] - BA));"
+    "    printf(\"\\nILAUNCH\");"
+    "    const uint32_t *L = (const uint32_t *)(io + 17);"
+    "    for (uint64_t i = 0; i < io[16]; ++i) printf(\" %u:%u:%u:%u\", L[4 * i], L[4 * i + 1], L[4 * i + 2], L[4 * i + 3]);"
+    "    printf(\"\\n\");"
+    "    free(blob);"
+    "}"
+    "/* Valid layouts (K = 1, K = 17 mixed incl. r > c and non-multiple-of-64, 4096^2 sizing, CPU + state) and the"
+    " * max(R, C) = 2^30 column-tile boundary (2^24 column tiles in the 26-bit field) on both sides. */"
+    "static void layout_cases(void) {"
+    "    const uint64_t B = 0x10000;"
+    "    setup(1, 4, 0.02, 0.95, 5.0, 1e-7, 0.01, 1); tens(0, B, 3, 5, 8, 0); plan_case(\"k1\", 1, 1);"
+    "    static const int64_t sh[17][2] = { {1,1}, {64,64}, {65,64}, {64,65}, {3,200}, {200,3}, {129,1}, {1,129}, {17,33}, {33,17},"
+    "                                       {128,192}, {192,128}, {2,2}, {7,130}, {130,7}, {63,63}, {5,5} };"
+    "    setup(17, 128 | 8, 0.01, 0.9, 5.0, 1e-7, 0.1, 1);"
+    "    { uint64_t p = B; for (int t = 0; t < 17; ++t) p = tens(t, p, sh[t][0], sh[t][1], (t % 3) ? 8 : 0, t == 3); }"
+    "    plan_case(\"k17\", 17, 1);"
+    "    setup(1, 0, 0.02, 0.0, 1.0, 1e-7, 0.0, 1); tens(0, B, 4096, 4096, 8, 0); plan_case(\"big\", 1, 0);"
+    "    setup(2, 32, 0.02, 0.5, 12.0, 1e-3, 0.0, 0); tens(1, tens(0, B, 10, 3, 0, 1), 3, 10, 0, 0); io[8] = 0x8000000; io[9] = 256;"
+    "    plan_case(\"cpu_state\", 2, 1);"
+    "    setup(1, 0, 0.02, 0.9, 1.0, 1e-7, 0.0, 1); tens(0, B, 1, 1 << 30, 8, 0); plan_case(\"cols_2p30\", 1, 0);"
+    "    setup(1, 0, 0.02, 0.9, 1.0, 1e-7, 0.0, 1); tens(0, B, 1 << 30, 1, 8, 0); plan_case(\"rows_2p30\", 1, 0);"
+    "    setup(1, 0, 0.02, 0.9, 1.0, 1e-7, 0.0, 1); tens(0, B, 1, (1 << 30) + 1, 8, 0); hostile(\"cols_over\", 1);"
+    "    setup(1, 0, 0.02, 0.9, 1.0, 1e-7, 0.0, 1); tens(0, B, (1 << 30) + 1, 1, 8, 0); hostile(\"rows_over\", 1);"
+    "}"
+    "/* Hostile: bounds / f32-finite hyperparameters / state slot / dtype / residency / alignment / overflow / overlap. */"
+    "static void hostile_cases(void) {"
+    "    const uint64_t B = 0x10000;"
+    "    setup(0, 0, 0.02, 0.9, 5.0, 1e-7, 0.0, 1); hostile(\"k0\", 0);"
+    "    setup(513, 0, 0.02, 0.9, 5.0, 1e-7, 0.0, 1); hostile(\"k513\", 513);"
+    "    setup(1, 0, 0.02, 0.9, 5.0, 1e-7, 0.0, 1); tens(0, B, 3, 5, 0, 0); printf(\"CASE io_short %lld\\n\", (long long)pml_muon_plan(io, ion(1) - 16, NULL, 0));"
+    "    setup(1, 0, 0.02, 0.9, 5.0, 1e-7, 0.0, 1); tens(0, B, 3, 5, 0, 0); io[7] = 5; hostile(\"mode_bad\", 1);"
+    "    { struct { const char *nm; uint64_t fl; double h[5]; } hy[] = {"
+    "        { \"flag_scaler\", 2, { 0.02, 0.9, 5, 1e-7, 0 } }, { \"flag_64\", 64, { 0.02, 0.9, 5, 1e-7, 0 } },"
+    "        { \"flag_16\", 16, { 0.02, 0.9, 5, 1e-7, 0 } }, { \"flag_256\", 256, { 0.02, 0.9, 5, 1e-7, 0 } }, { \"lr_nan\", 0, { NAN, 0.9, 5, 1e-7, 0 } },"
+    "        { \"lr_neg\", 0, { -1, 0.9, 5, 1e-7, 0 } }, { \"mom_one\", 0, { 0.02, 1.0, 5, 1e-7, 0 } }, { \"ns_zero\", 0, { 0.02, 0.9, 0, 1e-7, 0 } },"
+    "        { \"ns_13\", 0, { 0.02, 0.9, 13, 1e-7, 0 } }, { \"ns_frac\", 0, { 0.02, 0.9, 2.5, 1e-7, 0 } }, { \"eps_zero\", 0, { 0.02, 0.9, 5, 0, 0 } },"
+    "        { \"wd_neg\", 0, { 0.02, 0.9, 5, 1e-7, -0.5 } }, { \"wd_inf\", 0, { 0.02, 0.9, 5, 1e-7, INFINITY } }, { \"state_missing\", 32, { 0.02, 0.9, 5, 1e-7, 0 } },"
+    "        { \"norm_missing\", 1, { 0.02, 0.9, 5, 1e-7, 0 } }, { \"lr_big\", 0, { 1e100, 0.9, 5, 1e-7, 0 } }, { \"lr_max\", 0, { 1e38, 0.9, 5, 1e-7, 0 } },"
+    "        { \"eps_tiny\", 0, { 0.02, 0.9, 5, 1e-50, 0 } }, { \"eps_min\", 0, { 0.02, 0.9, 5, 1e-37, 0 } }, { \"eps_big\", 0, { 0.02, 0.9, 5, 1e39, 0 } },"
+    "        { \"wd_big\", 0, { 0.02, 0.9, 5, 1e-7, 1e39 } }, { \"wd_max\", 0, { 0.02, 0.9, 5, 1e-7, 1e38 } } };"
+    "      for (size_t i = 0; i < sizeof hy / sizeof hy[0]; ++i) {"
+    "          setup(1, hy[i].fl, hy[i].h[0], hy[i].h[1], hy[i].h[2], hy[i].h[3], hy[i].h[4], 1); tens(0, B, 3, 5, 0, 0); hostile(hy[i].nm, 1);"
+    "      } }"
+    "#define HS(nm, stmt) do { setup(1, 1, 0.02, 0.9, 5.0, 1e-7, 0.0, 1); tens(0, B, 3, 5, 0, 0); io[8] = 0x8000000; io[9] = 256; stmt; hostile(nm, 1); } while (0)"
+    "    HS(\"state_ok\", (void)0);"
+    "    HS(\"state_bf16\", io[95] = 8 | 512);"
+    "    HS(\"state_ro\", io[95] |= 256);"
+    "    HS(\"state_residency\", io[95] = 0);"
+    "    HS(\"state_short\", io[9] = 252);"
+    "    HS(\"state_misaligned\", io[8] += 4);"
+    "    HS(\"state_wrap\", io[8] = 0xFFFFFFFFFFFFFF00ULL);"
+    "#define H1(nm, stmt) do { setup(1, 8, 0.02, 0.9, 5.0, 1e-7, 0.0, 1); tens(0, B, 3, 5, 8, 0); stmt; hostile(nm, 1); } while (0)"
+    "    H1(\"master_bf16\", io[96 + 3] = 8 | 512);"
+    "    H1(\"grad_f16\", io[96 + 4 + 3] = 7 | 512);"
+    "    H1(\"model_dtype\", io[96 + 12 + 3] = 0 | 512);"
+    "    H1(\"numel\", io[96 + 8 + 2] = 14);"
+    "    H1(\"nbytes\", io[96 + 1] = 59);"
+    "    H1(\"ro_master\", io[96 + 3] |= 256);"
+    "    H1(\"ro_grad_zg\", io[96 + 4 + 3] |= 256);"
+    "    H1(\"cuda_mismatch\", io[96 + 8 + 3] &= ~(uint64_t)512);"
+    "    H1(\"null_ptr\", io[96 + 12] = 0);"
+    "    H1(\"misaligned_f32\", io[96] += 2);"
+    "    H1(\"misaligned_bf16\", io[96 + 4] += 1);"
+    "    H1(\"wrap\", (io[96 + 8] = 0xFFFFFFFFFFFFFFF0ULL, io[96 + 8 + 1] = 60));"
+    "    H1(\"rows_zero\", io[96 + 16] = 0);"
+    "    H1(\"overflow\", (io[96 + 16] = 2147483647, io[96 + 17] = 2));"
+    "    H1(\"overlap_buf\", io[96 + 8] = io[96] + 4);"
+    "    H1(\"overlap_state\", (io[8] = io[96 + 8] + 8, io[9] = 256));"
+    "    H1(\"model_eq_master_bf16\", (io[96 + 12] = io[96], io[96 + 12 + 1] = 60));"
+    "    setup(2, 0, 0.02, 0.9, 5.0, 1e-7, 0.0, 1); tens(1, tens(0, B, 3, 5, 0, 0), 5, 3, 0, 0); io[96 + 18 + 4] = io[96]; hostile(\"x_grad_on_master\", 2);"
+    "    setup(2, 0, 0.02, 0.9, 5.0, 1e-7, 0.0, 1); tens(1, tens(0, B, 3, 5, 0, 0), 5, 3, 0, 0); io[96 + 18 + 4] = io[96 + 4]; hostile(\"shared_grad_read\", 2);"
+    "    setup(2, 8, 0.02, 0.9, 5.0, 1e-7, 0.0, 1); tens(1, tens(0, B, 3, 5, 0, 0), 5, 3, 0, 0); io[96 + 18 + 4] = io[96 + 4]; hostile(\"shared_grad_zg\", 2);"
+    "    setup(1, 0, 0.02, 0.9, 5.0, 1e-7, 0.0, 1); tens(0, B, 3, 5, 0, 1); hostile(\"model_eq_master_f32\", 1);"
+    "    /* CPU consuming USE_NORM (without NO_ADVANCE) marks state writable (rejects state == grad overlap -6);"
+    "     * NO_ADVANCE, LR_FROM_STATE-only, and CUDA keep state read-only (state == grad allowed). */"
+    "    setup(1, 1, 0.02, 0.9, 5.0, 1e-7, 0.0, 0); tens(0, B, 8, 8, 0, 0); io[8] = io[96 + 4]; io[9] = 256; hostile(\"cpu_state_eq_grad_consume\", 1);"
+    "    setup(1, 1 | 64, 0.02, 0.9, 5.0, 1e-7, 0.0, 0); tens(0, B, 8, 8, 0, 0); io[8] = io[96 + 4]; io[9] = 256; hostile(\"cpu_state_eq_grad_noadv\", 1);"
+    "    setup(1, 32, 0.02, 0.9, 5.0, 1e-7, 0.0, 0); tens(0, B, 8, 8, 0, 0); io[8] = io[96 + 4]; io[9] = 256; hostile(\"cpu_state_eq_grad_lr\", 1);"
+    "    setup(1, 1, 0.02, 0.9, 5.0, 1e-7, 0.0, 1); tens(0, B, 8, 8, 0, 0); io[8] = io[96 + 4]; io[9] = 256; hostile(\"cuda_state_eq_grad_consume\", 1);"
+    "    /* CPU step bounds. */"
+    "    setup(1, 0, 0.02, 0.9, 5.0, 1e-7, 0.0, 0); tens(0, B, 3, 5, 0, 0);"
+    "    { I rc = pml_muon_plan(io, ion(1), NULL, 0); static float m[15], g[15], b[15], md[15]; static uint8_t ws[8192];"
+    "      printf(\"CASE cpu_short %lld %lld %lld %lld\\n\", (long long)rc, (long long)pml_muon_cpu(io, ion(1), 0, m, 56, g, 60, b, 60, md, 60, ws, 8192, NULL, 0),"
+    "             (long long)pml_muon_cpu(io, ion(1), 1, m, 60, g, 60, b, 60, md, 60, ws, 8192, NULL, 0),"
+    "             (long long)pml_muon_cpu(io, ion(1), 0, m, 60, g, 60, b, 60, md, 60, ws, 16, NULL, 0)); }"
+    "}"
+    "int main(void) {"
+    "    layout_cases();"
+    "    hostile_cases();"
+    "    cpu_cases();"
+    "    cmp_cases();"
+    "    radix_cases();"
+    "    null_probes();"
+    "    interp_case();"
+    "    parity();"
+    "    parity_emb();"
+    "    return 0;"
+    "}"))
+
+;; Full C11 source of the leaf unit / hostile / ptx_interp-blob / ported-helper parity harness.
+(def- harness-src () -> str
+  (string-join (append (harness-prelude) (append (harness-old-refs) (append (harness-old-refs2) (append (harness-parity)
+               (append (harness-parity-emb) (append (harness-probes) (harness-cases)))))))
+               "\n"))
+
+;; Compiles and runs the harness against the audited leaf object; returns stdout lines as token lists.
+(def- run-harness! ((tmp str) (leaf-o str)) -> (list (list str)) (!io !fs !fs-ro !exec !net !try)
+  (let* ((c-path (sh/path-join tmp "pml_harness.c")) (bin (sh/path-join tmp "pml_harness"))
+         (_w (sh/write-atomic c-path (harness-src) 384))
+         (_c (run-ok! "cc pml_harness" (list (cc-bin) "-std=c11" "-O1" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror" "-o" bin c-path leaf-o
+                                             "ext/ml/build/rt_common_leaves.o" "ext/ml/build/w5a_cuda_plan_leaves.o" "-lm")))
+         (out (run-ok! "pml_harness" (list bin))))
+    (split-lines-ws (s/split-lines out))))
+
+;; Splits each line into whitespace tokens.
+(def- split-lines-ws ((ls (list str))) -> (list (list str))
+  (if (null ls) nil (cons (s/split-ws (car ls)) (split-lines-ws (cdr ls)))))
+
+;; Finds the token list whose first two tokens are (tag name).
+(def- find-line ((ls (list (list str))) (tag str) (name str)) -> (list str)
+  (cond ((null ls) (error (cat "harness line missing: " tag " " name)))
+        ((and (fx>= (length (car ls)) 2) (equal (nth 0 (car ls)) tag) (equal (nth 1 (car ls)) name)) (car ls))
+        (t (find-line (cdr ls) tag name))))
+
+;; Finds the token list whose first token is tag.
+(def- find-tag ((ls (list (list str))) (tag str)) -> (list str)
+  (cond ((null ls) (error (cat "harness line missing: " tag)))
+        ((and (pairp (car ls)) (equal (car (car ls)) tag)) (car ls))
+        (t (find-tag (cdr ls) tag))))
+
+;; Integer token i of a line.
+(def- tok-i ((l (list str)) (i i64)) -> i64 (int (nth i l)))
+
+;; Expected-layout tensor spec: (r c gdt same).
+(struct LSpec (r i64) (c i64) (gdt i64) (same bool))
+
+;; Pure-Alien model of the leaf layout: renders the expected CASE line tail for specs at base (harness tens()).
+(def- model-case ((specs (list LSpec)) (base i64) (flags i64) (lr f64) (mom f64) (ns i64) (eps f64) (wd f64)) -> (list str)
+  (let* ((k (length specs))
+         (st (model-scan specs 0 0 0 0 0))
+         (nch-all (nth 0 st)) (nmm (nth 1 st)) (nmn (nth 2 st)) (cws (nth 3 st))
+         (off-ch (fx+ 128 (fx* 128 k))) (off-mm (fx+ off-ch (fx* 8 nch-all))) (off-mn (fx+ off-mm (fx* 8 nmm)))
+         (off-key (fx+ off-mn (fx* 8 nmn))) (db (al256 (fx+ off-key (fx* 8 (fx+ 11 (fx* 18 k))))))
+         (ws0 (al256 (fx+ db (fx* 8 nch-all))))
+         (descs (model-descs specs 0 base ws0 0 flags))
+         (total (car descs))
+         (hdr (list k nch-all off-ch nmm off-mm nmn off-mn db (f64->f32-bits lr) (f64->f32-bits mom) (f64->f32-bits wd)
+                    (f64->f32-bits eps) flags ns total off-key))
+         (last (nth (fx- k 1) specs))
+         (lm (if (fx< (lspec-r last) (lspec-c last)) (lspec-r last) (lspec-c last)))
+         (ln (if (fx< (lspec-r last) (lspec-c last)) (lspec-c last) (lspec-r last)))
+         (ltm (fx/ (fx+ lm 63) 64)) (ltn (fx/ (fx+ ln 63) 64))
+         (tbl (list 0 (fxor (fxshl (fx- k 1) 32) (fx- (model-nch (fx* (lspec-r last) (lspec-c last))) 1))
+                    0 (fxor (fxshl (fx- k 1) 48) (fxor (fxshl (fx- ltm 1) 26) (fx- ltm 1)))
+                    0 (fxor (fxshl (fx- k 1) 48) (fxor (fxshl (fx- ltm 1) 26) (fx- ltn 1))))))
+    (append (map-str (list 1 db total cws nch-all nmm nmn (fx+ 3 (fx* 3 ns))))
+            (append (cons "H" (map-str hdr))
+                    (append (cdr descs)
+                            (append (cons "T" (map-str tbl)) (cons "L" (model-launch nch-all nmm nmn ns))))))))
+
+;; Chunks per tensor: min(256, ceil(mn / 256)).
+(def- model-nch ((mn i64)) -> i64 (if (fx> mn 65536) 256 (fx/ (fx+ mn 255) 256)))
+
+;; Accumulates (n_chunks n_mm n_mn cpu_ws) over specs.
+(def- model-scan ((specs (list LSpec)) (i i64) (nch i64) (nmm i64) (nmn i64) (cws i64)) -> (list i64)
+  (if (null specs) (list nch nmm nmn cws)
+    (let* ((sp (car specs)) (r (lspec-r sp)) (c (lspec-c sp)) (mn (fx* r c)) (m (if (fx< r c) r c)) (n (if (fx< r c) c r))
+           (tm (fx/ (fx+ m 63) 64)) (tn (fx/ (fx+ n 63) 64))
+           (w (fx+ (fx* 2 (al256 (fx* 2 mn))) (fx* 2 (al256 (fx* 2 (fx* m m)))))))
+      (model-scan (cdr specs) (fx+ i 1) (fx+ nch (model-nch mn)) (fx+ nmm (fx* tm tm)) (fx+ nmn (fx* tm tn)) (if (fx> w cws) w cws)))))
+
+;; Renders the D descriptor groups; returns (total . tokens).
+(def- model-descs ((specs (list LSpec)) (t0 i64) (p i64) (cur i64) (cb i64) (flags i64)) -> (pair i64 (list str))
+  (if (null specs) (cons cur nil)
+    (let* ((sp (car specs)) (r (lspec-r sp)) (c (lspec-c sp)) (mn (fx* r c)) (m (if (fx< r c) r c))
+           (ge (if (fx= (lspec-gdt sp) 0) 4 2)) (same (lspec-same sp))
+           (pm p) (pg (fx+ pm (al256 (fx* 4 mn)))) (pb (fx+ pg (al256 (fx* ge mn))))
+           (pmd (if same pm (fx+ pb (al256 (fx* 4 mn)))))
+           (np (if same (fx+ pb (al256 (fx* 4 mn))) (fx+ pmd (al256 (fx* ge mn)))))
+           (xs (al256 (fx* 2 mn))) (as (al256 (fx* 2 (fx* m m))))
+           (tfl (fxor (if (fx= (lspec-gdt sp) 0) 1 0) (if same 2 0)))
+           (d (list pm pg pb pmd r c cur (fx+ cur xs) (fx+ cur (fx* 2 xs)) (fx+ (fx+ cur (fx* 2 xs)) as) cb (model-nch mn) tfl
+                    (f64->f32-bits (mu-scale t r c flags))))
+           (rest (model-descs (cdr specs) (fx+ t0 1) np (fx+ cur (fx+ (fx* 2 xs) (fx* 2 as))) (fx+ cb (model-nch mn)) flags)))
+      (cons (car rest) (append (cons "D" (map-str d)) (cdr rest))))))
+
+;; Renders the launch list.
+(def- model-launch ((nch i64) (nmm i64) (nmn i64) (ns i64)) -> (list str)
+  (append (list (cat "0:" (str nch) ":256:0") (cat "1:" (str nch) ":256:0"))
+          (append (model-ns-launch nmm nmn 0 ns) (list (cat "3:" (str nch) ":256:0")))))
+(def- model-ns-launch ((nmm i64) (nmn i64) (it i64) (ns i64)) -> (list str)
+  (if (fx>= it ns) nil
+    (let ((par (fxshl (fxand it 1) 2)))
+      (append (list (cat "2:" (str nmm) ":128:" (str par)) (cat "2:" (str nmm) ":128:" (str (fx+ par 1)))
+                    (cat "2:" (str nmn) ":128:" (str (fx+ par 2))))
+              (model-ns-launch nmm nmn (fx+ it 1) ns)))))
+
+;; Renders integers as strings.
+(def- map-str ((xs (list i64))) -> (list str) (if (null xs) nil (cons (str (car xs)) (map-str (cdr xs)))))
+
+;; Expected hostile return codes.
+(def- hostile-cases () -> (list (pair str i64))
+  (list (cons "k0" -1) (cons "k513" -1) (cons "io_short" -1) (cons "flag_scaler" -1) (cons "flag_64" 1) (cons "flag_16" -1) (cons "flag_256" -1) (cons "lr_nan" -1)
+        (cons "lr_neg" -1) (cons "mom_one" -1) (cons "ns_zero" -1) (cons "ns_13" -1) (cons "ns_frac" -1) (cons "eps_zero" -1)
+        (cons "wd_neg" -1) (cons "wd_inf" -1) (cons "state_missing" -1) (cons "norm_missing" -1) (cons "master_bf16" -3)
+        (cons "grad_f16" -3) (cons "model_dtype" -3) (cons "numel" -2) (cons "nbytes" -2) (cons "ro_master" -4)
+        (cons "ro_grad_zg" -4) (cons "cuda_mismatch" -4) (cons "null_ptr" -5) (cons "misaligned_f32" -5)
+        (cons "misaligned_bf16" -5) (cons "wrap" -2) (cons "rows_zero" -2) (cons "overflow" -2) (cons "overlap_buf" -6)
+        (cons "overlap_state" -6) (cons "model_eq_master_bf16" -6) (cons "x_grad_on_master" -6) (cons "shared_grad_read" 1)
+        (cons "shared_grad_zg" -6) (cons "model_eq_master_f32" 1) (cons "mode_bad" -1) (cons "lr_big" -1) (cons "lr_max" 1)
+        (cons "eps_tiny" -1) (cons "eps_min" 1) (cons "eps_big" -1) (cons "wd_big" -1) (cons "wd_max" 1) (cons "state_ok" 1)
+        (cons "state_bf16" -7) (cons "state_ro" -7) (cons "state_residency" -7) (cons "state_short" -7)
+        (cons "state_misaligned" -7) (cons "state_wrap" -7)
+        (cons "cpu_state_eq_grad_consume" -6) (cons "cpu_state_eq_grad_noadv" 1)
+        (cons "cpu_state_eq_grad_lr" 1) (cons "cuda_state_eq_grad_consume" 1)))
+
+;; Checks every hostile case code.
+(def- check-hostile! ((ls (list (list str))) (cs (list (pair str i64)))) -> i64
+  (if (null cs) 0
+    (let ((l (find-line ls "CASE" (car (car cs)))))
+      (check! (cat "hostile " (car (car cs)) " -> " (nth 2 l)) (fx= (tok-i l 2) (cdr (car cs))))
+      (fx+ 1 (check-hostile! ls (cdr cs))))))
+
+;; Asserts that a CASE line tail equals the model rendering.
+(def- check-model! ((ls (list (list str))) (name str) (want (list str))) -> bool
+  (let ((got (cdr (cdr (find-line ls "CASE" name)))))
+    (check! (cat "layout model mismatch for " name ":\n got  " (string-join got " ") "\n want " (string-join want " "))
+            (equal got want))))
+
+;; 17 mixed shapes of the k17 case (bf16 unless t % 3 == 0; t == 3 aliases model to master).
+(def- k17-specs () -> (list LSpec)
+  (k17-lp (list (cons 1 1) (cons 64 64) (cons 65 64) (cons 64 65) (cons 3 200) (cons 200 3) (cons 129 1) (cons 1 129)
+                (cons 17 33) (cons 33 17) (cons 128 192) (cons 192 128) (cons 2 2) (cons 7 130) (cons 130 7) (cons 63 63) (cons 5 5)) 0))
+(def- k17-lp ((xs (list (pair i64 i64))) (t0 i64)) -> (list LSpec)
+  (if (null xs) nil
+    (cons (make-lspec (car (car xs)) (cdr (car xs)) (if (fx= (fxmod t0 3) 0) 0 8) (fx= t0 3)) (k17-lp (cdr xs) (fx+ t0 1)))))
+
+;; Runs Gate 3 and returns the harness lines (reused by Gate 4).
+(def- gate-leaf! ((tmp str)) -> (list (list str)) (!io !fs !fs-ro !exec !net !try)
+  (let* ((leaf (build-audit-leaf! "x86-64-none" (sh/path-join tmp "pml_x64.o")))
+         (_a64 (build-audit-leaf! "aarch64-none" (sh/path-join tmp "pml_a64.o")))
+         (_p2 (print "[PASS] Gate 2: x86-64 + aarch64 leaf ELF64 (--allow-fp-simd, --strict-unpriv): 5 hidden exports, 0 UND, 0 relocs"))
+         (ls (run-harness! tmp leaf)))
+    (check-model! ls "k1" (model-case (list (make-lspec 3 5 8 nil)) 65536 4 0.02 0.95 5 1e-7 0.01))
+    (check-model! ls "k17" (model-case (k17-specs) 65536 136 0.01 0.9 5 1e-7 0.1))
+    (check-model! ls "cpu_state" (model-case (list (make-lspec 10 3 0 t) (make-lspec 3 10 0 nil)) 65536 32 0.02 0.5 12 1e-3 0.0))
+    (let ((big (find-line ls "CASE" "big")))
+      (check! "4096 x 4096 sizing (256 chunks, 64 x 64 tiles, 29-word key, f64 partials, 128 MiB workspace)"
+              (and (fx= (tok-i big 2) 1) (fx= (tok-i big 6) 256) (fx= (tok-i big 7) 4096) (fx= (tok-i big 8) 4096)
+                   (fx= (tok-i big 4) (fx+ (al256 (fx+ (al256 (fx+ 128 (fx+ 128 (fx+ (fx* 8 (fx+ 256 8192)) 232)))) 2048))
+                                         134217728)))))
+    (let ((c1 (find-line ls "CASE" "cols_2p30")) (r1 (find-line ls "CASE" "rows_2p30")))
+      (check! "max(R, C) = 2^30 accepted with 2^24 column tiles (26-bit tile field), 2^30 + 1 rejected"
+              (and (fx= (tok-i c1 2) 1) (fx= (tok-i c1 8) 16777216) (fx= (tok-i r1 2) 1) (fx= (tok-i r1 8) 16777216)
+                   (fx= (tok-i (find-line ls "CASE" "cols_over") 2) -2) (fx= (tok-i (find-line ls "CASE" "rows_over") 2) -2))))
+    (let ((n (check-hostile! ls (hostile-cases))) (cs (find-line ls "CASE" "cpu_short")))
+      (check! "pml_muon_cpu bounds (short master -2, bad t -1, short ws -2)"
+              (and (fx= (tok-i cs 2) 1) (fx= (tok-i cs 3) -2) (fx= (tok-i cs 4) -1) (fx= (tok-i cs 5) -2)))
+      (check-parity! ls "rwad" 64) (check-parity! ls "gnorm" 48)
+      (check-parity! ls "emb" 400) (check-parity! ls "emb_codec" 1048576) (check-parity! ls "emb_nan" 2592)
+      (check! "multi-operand NaN parity cases produce NaN outputs" (fx= (tok-i (find-line ls "PARITY" "emb_nan") 4) 1))
+      (check-probes! ls)
+      (print (cat "[PASS] Gate 3: leaf layout model (K = 1 / 17 / 2 + 4096^2 + 2^30 boundary), " (str n)
+                  " hostile cases, CPU skip / 2^66 scale / LR-state / K + ti caps / short state / bounds, O(K) radix"
+                  " 1025/2049 permuted spans, mode 4 size-only, O(K) warm-hit compare (1 call, 12 misses, 8 + 16 crafted header"
+                  " probes), NULL + overflow probes, bit-exact ported-helper parity (rwad 64, gnorm 48, emb 400,"
+                  " f16 / bf16 stores 1048576, multi-operand NaN classes 2592)")))
+    ls))
+
+;; Checks the harness CPU / CMP / MODE4 / RADIX / NULL / HOSTILE probe lines (expected codes in each line's comment).
+(def- check-probes! ((ls (list (list str)))) -> bool
+  (let ((sk (find-line ls "CPU" "skip_zg")) (sc (find-line ls "CPU" "scale")) (lr (find-line ls "CPU" "lr_state"))
+        (hk (find-line ls "CPU" "hostile"))
+        (cm (find-tag ls "CMP")) (m4 (find-tag ls "MODE4")) (rx (find-tag ls "RADIX"))
+        (nl (cdr (find-tag ls "NULL"))) (ho (cdr (find-tag ls "HOSTILE"))))
+    (check! (cat "found_inf + ZERO_GRAD CPU skip zeroes grads, keeps master / momentum / model: " (string-join sk " "))
+            (equal (cdr (cdr sk)) (list "1" "2" "1" "1")))
+    (check! (cat "2^66-scaled grads: bit-identical, finite, non-zero update (f64 norm): " (string-join sc " "))
+            (equal (cdr (cdr sc)) (list "1" "1" "1" "1" "1")))
+    (check! (cat "LR_FROM_STATE NaN / 1e300 / -1 -> lr 0; NULL / short slices rejected: " (string-join lr " "))
+            (equal (cdr (cdr lr)) (list "1" "-1" "-1" "-1" "-1" "-1")))
+    (check! (cat "pml_muon_cpu K = 2^57 / 2^60 + 1 caps and USE_NORM / LR_FROM_STATE short state: " (string-join hk " "))
+            (equal (cdr (cdr hk)) (list "-1" "-1" "-1" "-1" "-1")))
+    (check! (cat "O(K) warm hit 2 in one call (outputs equal the full path), 12 input misses, short / NULL blob 0, mode 2 -1,"
+                 " cached blob unchanged, 8 crafted header probes + 16 adversarial 1x1 header probes (all 16 header words:"
+                 " k/nch/nmm/nmn/db/tot/offsets/lr/mom/wd/eps/flags) leaving io[80..] untouched: " (string-join cm " "))
+            (equal (cdr cm) (list "1" "1" "2" "1" "12" "0" "0" "-1" "1" "1" "1")))
+    (check! (cat "mode 4 CUDA size-only parity + single-pass fill and rejections: " (string-join m4 " "))
+            (equal (cdr m4) (list "1" "-3" "-2" "-2" "-7")))
+    (check! (cat "O(K) LSB radix adversarial 1025 & 2049 permuted-span overlap checks: " (string-join rx " "))
+            (equal (cdr rx) (list "1")))
+    (check! (cat "NULL-base (NULL, n > 0) and short io probes: " (string-join nl " "))
+            (equal nl (list "-1" "-1" "-1" "0" "0" "0" "0" "0" "0" "0" "0")))
+    (check! (cat "overflow probes (ROWWISE V D 4, EMB_BAG V D, V D = 2^63 fwd / bwd, B = INT64_MAX): " (string-join ho " "))
+            (equal ho (list "0" "0" "0" "0" "0" "0")))))
+
+;; Asserts 0 mismatches over the expected number of parity cases.
+(def- check-parity! ((ls (list (list str))) (name str) (want i64)) -> bool
+  (let ((l (find-line ls "PARITY" name)))
+    (check! (cat "parity " name ": " (string-join l " ")) (and (fx= (tok-i l 2) 0) (fx= (tok-i l 3) want)))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 4: ptx_interp execution of the leaf-built blob through the full launch list
+;; ---------------------------------------------------------------------------
+
+;; Integer token parse.
+(def- to-i ((x str)) -> i64 (int x))
+
+;; Synthetic ptx_interp address of byte 0 of the first slice argument (buffer id 2^20).
+(def- interp-base () -> i64 4503599627370496)
+
+;; Word-map writers (byte offsets, little-endian u32 words).
+(def- wput ((m (map i64 i64)) (off i64) (v i64)) -> (map i64 i64) (put m (fxshr off 2) (fxand v 4294967295)))
+(def- wput64 ((m (map i64 i64)) (off i64) (v i64)) -> (map i64 i64)
+  (wput (wput m off (fxand v 4294967295)) (fx+ off 4) (fxand (fxshr v 32) 4294967295)))
+(def- wput16 ((m (map i64 i64)) (off i64) (h i64)) -> (map i64 i64)
+  (let ((old (map-get-or m (fxshr off 2) 0)))
+    (put m (fxshr off 2) (if (fx= (fxand off 2) 0) (fxor (fxand old 4294901760) h) (fxor (fxand old 65535) (fxshl h 16))))))
+
+;; Writes v (f32 or bf16 elements) at byte offset off.
+(def- wput-vec ((m (map i64 i64)) (off i64) (v f64-vec) (bf bool) (i i64)) -> (map i64 i64)
+  (if (fx>= i (f64-vec-len v)) m
+    (wput-vec (if bf (wput16 m (fx+ off (fx* i 2)) (bf16-bits (f64-vec-ref v i))) (wput m (fx+ off (fx* i 4)) (f64->f32-bits (f64-vec-ref v i))))
+              off v bf (fx+ i 1))))
+
+;; Writes the blob as consecutive u32 words (IBLOB prints each u64 blob word as its lo and hi halves, so key words such
+;; as f64 hyperparameter bits never exceed the fixnum range).
+(def- wput-blob ((m (map i64 i64)) (toks (list str)) (off i64)) -> (map i64 i64)
+  (if (null toks) m (wput-blob (wput m off (to-i (car toks))) (cdr toks) (fx+ off 4))))
+
+;; Materializes the word map as an i32 SimBuf of nw words.
+(def- to-simbuf-lp ((m (map i64 i64)) (i i64) (nw i64) (pv any)) -> any
+  (if (fx>= i nw) pv
+    (to-simbuf-lp m (fx+ i 1) nw (pvec-push pv (let ((v (map-get-or m i 0))) (if (fx>= v 2147483648) (fx- v 4294967296) v))))))
+
+;; Reads u32 word / f32 / bf16 values back from an interp result buffer (list of i32 words).
+(def- rw ((ws any) (off i64)) -> i64 (fxand (pvec-ref ws (fxshr off 2)) 4294967295))
+(def- rf32 ((ws any) (off i64)) -> f64 (f32-bits->f64 (rw ws off)))
+(def- rbf ((ws any) (off i64)) -> f64 (let ((w (rw ws off))) (bf16-val (if (fx= (fxand off 2) 0) (fxand w 65535) (fxshr w 16)))))
+
+;; Reads n f32 (or bf16) elements at off into an f64-vec.
+(def- read-vec ((ws any) (off i64) (n i64) (bf bool) (i i64) (v !f64-vec)) -> f64-vec
+  (if (fx>= i n) v (read-vec ws off n bf (fx+ i 1) (f64-vec-set v i (if bf (rbf ws (fx+ off (fx* i 2))) (rf32 ws (fx+ off (fx* i 4))))))))
+
+;; Launches one Muon kernel in ptx_interp and returns the updated buffer.
+(def- interp-launch! ((mods (list str)) (fn i64) (grid i64) (block i64) (arg i64) (buf any) (st-addr i64)) -> any (!io !fs !fs-ro !exec !net !try)
+  (let ((res (pi/ptx-launch (nth fn mods) (list grid 1 1) (list block 1 1)
+                            (list (sim/sim-arg-slice 'i32 buf) (sim/sim-arg-scalar 'u64 st-addr) (sim/sim-arg-scalar 'u32 arg))
+                            1000000000)))
+    (if (eq (car res) 'ok)
+      (map-get (nth 1 (cdr res)) "base")
+      (error (cat "ptx_interp " (nth fn (muon-names)) ": " (str (cdr res)))))))
+
+;; Runs launches (fn:grid:block:arg tokens) in order.
+(def- interp-run! ((mods (list str)) (ls (list str)) (buf any) (st-addr i64)) -> any (!io !fs !fs-ro !exec !net !try)
+  (if (null ls) buf
+    (let ((p (s/split-str (car ls) ":")))
+      (interp-run! mods (cdr ls) (interp-launch! mods (to-i (nth 0 p)) (to-i (nth 1 p)) (to-i (nth 2 p)) (to-i (nth 3 p)) buf st-addr)
+                   st-addr))))
+
+;; Interp tensors: (r c bf) as in the harness interp_case, with deterministic master / grad / buf values.
+(def- interp-tens () -> (list MuTen)
+  (list (make-muten 3 5 nil (prand 15 11 1.0 nil) (prand 15 12 2.0 nil) (prand 15 13 0.25 nil))
+        (make-muten 7 2 t (prand 14 21 1.0 nil) (prand 14 22 2.0 t) (prand 14 23 0.25 nil))
+        (make-muten 2 3 nil (prand 6 31 1.0 nil) (f64-vec-make 6 0.0) (f64-vec-make 6 0.0))
+        (make-muten 66 65 nil (prand 4290 41 1.0 nil) (prand 4290 42 1.5 nil) (prand 4290 43 0.1 nil))))
+
+;; Lays the interp tensors into the word map at the harness slot offsets (ITOFF tokens, 4 per tensor).
+(def- interp-fill ((m (map i64 i64)) (ts (list MuTen)) (offs (list str))) -> (map i64 i64)
+  (if (null ts) m
+    (let* ((tn (car ts)) (bf (muten-bf tn))
+           (m1 (wput-vec m (to-i (nth 0 offs)) (muten-w tn) nil 0))
+           (m2 (wput-vec m1 (to-i (nth 1 offs)) (muten-g tn) bf 0))
+           (m3 (wput-vec m2 (to-i (nth 2 offs)) (muten-b tn) nil 0))
+           (m4 (wput-vec m3 (to-i (nth 3 offs)) (if bf (bf-vec (muten-w tn)) (muten-w tn)) bf 0)))
+      (interp-fill m4 (cdr ts) (cdr (cdr (cdr (cdr offs))))))))
+
+;; Checks one tensor after the full interp step against the Pure-Alien reference.
+(def- interp-check! ((wp any) (ws any) (tn MuTen) (h MuHyp) (offs (list str)) (desc (list i64)) (odd bool) (ti i64)) -> f64 (!io !fs !fs-ro !exec !net !try)
+  (let* ((r (muten-r tn)) (c (muten-c tn)) (mn (fx* r c)) (m (if (fx< r c) r c)) (n (if (fx< r c) c r))
+         (emu (mu-step t h tn)) (ex (mu-step nil h tn))
+         (bufv (read-vec wp (to-i (nth 2 offs)) mn nil 0 (f64-vec-make mn 0.0)))
+         (x0g (read-vec wp (nth 6 desc) mn t 0 (f64-vec-make mn 0.0)))
+         (xg (read-vec ws (nth (if odd 7 6) desc) mn t 0 (f64-vec-make mn 0.0)))
+         (wg (read-vec ws (to-i (nth 0 offs)) mn nil 0 (f64-vec-make mn 0.0)))
+         (mg (read-vec ws (to-i (nth 3 offs)) mn (muten-bf tn) 0 (f64-vec-make mn 0.0)))
+         (u0 (max-bf16-ulp x0g (muout-x0 emu))) (dx (maxdiff xg (muout-x emu))) (dxe (maxdiff xg (muout-x ex)))
+         (dw (maxdiff wg (muout-w emu))) (stp (f64* (muhyp-lr h) (mu-scale t r c (muhyp-flags h)))))
+    (check! (cat "interp t" (str ti) " finite outputs")
+            (and (all-finite bufv) (all-finite x0g) (all-finite xg) (all-finite wg) (all-finite mg)))
+    (check! (cat "interp t" (str ti) " momentum buffer bit-exact") (fx= (ndiff bufv (muout-b emu)) 0))
+    (check! (cat "interp t" (str ti) " X0 per-element <= 1 bf16 ulp: max_ulp=" (str u0)) (fx<= u0 1))
+    (check! (cat "interp t" (str ti) " Newton-Schulz X vs emulated: " (str dx)) (fle dx 0.03))
+    (check! (cat "interp t" (str ti) " Newton-Schulz X vs exact f64: " (str dxe)) (fle dxe 0.06))
+    (check! (cat "interp t" (str ti) " update vs emulated: " (str dw)) (fle dw (f64+ (f64* stp 0.03) 1e-6)))
+    (check! (cat "interp t" (str ti) " model store") (fx= (ndiff mg (if (muten-bf tn) (bf-vec wg) wg)) 0))
+    dx))
+
+;; Checks one tensor after the normal USE_NORM + ZERO_GRAD + LR_FROM_STATE + NESTEROV step: finite outputs, bit-exact
+;; momentum (clip-scaled Nesterov), X0 within 1 bf16 ulp (verifying pre_norm reads both clip 0.25 and eps 0.25),
+;; W bit-exact against W (1 - sat(lr wd)) - sat(lr scale) X from the kernel's own Newton-Schulz output X, X within the
+;; emulation tolerance, the model store, and an all-zero grad.
+(def- interp-norm-check! ((wp any) (ws any) (tn MuTen) (h MuHyp) (offs (list str)) (desc (list i64)) (ti i64)) -> bool (!io !fs !fs-ro !exec !net !try)
+  (let* ((r (muten-r tn)) (c (muten-c tn)) (mn (fx* r c)) (bf (muten-bf tn)) (emu (mu-step t h tn))
+         (bufv (read-vec ws (to-i (nth 2 offs)) mn nil 0 (f64-vec-make mn 0.0)))
+         (x0g (read-vec wp (nth 6 desc) mn t 0 (f64-vec-make mn 0.0)))
+         (xg (read-vec ws (nth 7 desc) mn t 0 (f64-vec-make mn 0.0)))
+         (wg (read-vec ws (to-i (nth 0 offs)) mn nil 0 (f64-vec-make mn 0.0)))
+         (mg (read-vec ws (to-i (nth 3 offs)) mn bf 0 (f64-vec-make mn 0.0)))
+         (gg (read-vec ws (to-i (nth 1 offs)) mn bf 0 (f64-vec-make mn 0.0)))
+         (lr (rf t (muhyp-lr h)))
+         (stp (fsat (rf t (f64* lr (mu-scale t r c (muhyp-flags h))))))
+         (wdf (rf t (f64- 1.0 (fsat (rf t (f64* lr (rf t (muhyp-wd h))))))))
+         (wx (mu-upd t tn xg stp wdf 0 (f64-vec-make mn 0.0)))
+         (u0 (max-bf16-ulp x0g (muout-x0 emu)))
+         (dx (maxdiff xg (muout-x emu)))
+         (tag (cat "interp normal step t" (str ti))))
+    (check! (cat tag " finite outputs") (and (all-finite bufv) (all-finite x0g) (all-finite xg) (all-finite wg) (all-finite mg)))
+    (check! (cat tag " momentum bit-exact (clip 0.25, Nesterov)") (fx= (ndiff bufv (muout-b emu)) 0))
+    (check! (cat tag " X0 per-element <= 1 bf16 ulp (clip 0.25, eps 0.25): max_ulp=" (str u0)) (fx<= u0 1))
+    (if (fx= ti 0)
+      (let* ((no-eps (mu-step t (make-muhyp (muhyp-lr h) (muhyp-mom h) (muhyp-ns h) 1e-7 (muhyp-wd h) (muhyp-flags h) 0.25) tn))
+             (no-clp (mu-step t (make-muhyp (muhyp-lr h) (muhyp-mom h) (muhyp-ns h) 0.25 (muhyp-wd h) (muhyp-flags h) 1.0) tn)))
+        (check! (cat tag " X0 distinguishes eps=0.25 from eps=1e-7 and clip=0.25 from clip=1.0")
+                (and (f64> (maxdiff x0g (muout-x0 no-eps)) 0.02) (f64> (maxdiff x0g (muout-x0 no-clp)) 0.02))))
+      t)
+    (check! (cat tag " W bit-exact from the kernel's X (" (str (ndiff wg wx)) " diffs)") (fx= (ndiff wg wx) 0))
+    (check! (cat tag " Newton-Schulz X vs emulated: " (str dx)) (fle dx 0.03))
+    (check! (cat tag " model store bit-exact") (fx= (ndiff mg (if bf (bf-vec wg) wg)) 0))
+    (check! (cat tag " ZERO_GRAD: grad all 0.0f") (f64= (maxabs gg) 0.0))))
+
+;; Runs interp-norm-check! over the interp tensors from index ti.
+(def- interp-norm-all! ((wp any) (ws any) (ts (list MuTen)) (h MuHyp) (toffs (list str)) (bl (list str)) (ti i64)) -> bool (!io !fs !fs-ro !exec !net !try)
+  (if (fx>= ti (length ts)) t
+    (progn (interp-norm-check! wp ws (nth ti ts) h (nth-tail toffs (fx* 4 ti)) (desc-of bl ti) ti)
+           (interp-norm-all! wp ws ts h toffs bl (fx+ ti 1)))))
+
+;; Writes the ZERO_GRAD zeros of every interp tensor's grad into the word map.
+(def- zero-grads ((m (map i64 i64)) (ts (list MuTen)) (offs (list str))) -> (map i64 i64)
+  (if (null ts) m
+    (let ((tn (car ts)))
+      (zero-grads (wput-vec m (to-i (nth 1 offs)) (f64-vec-make (fx* (muten-r tn) (muten-c tn)) 0.0) (muten-bf tn) 0)
+                  (cdr ts) (cdr (cdr (cdr (cdr offs))))))))
+
+;; Reads the 14 descriptor words of tensor t from the blob tokens (IBLOB u32 halves start at token 4).
+(def- desc-of ((toks (list str)) (t0 i64)) -> (list i64)
+  (map-int2 (nth-tail toks (fx+ 4 (fx* 2 (fx+ 16 (fx* 16 t0))))) 14))
+(def- map-int2 ((xs (list str)) (n i64)) -> (list i64)
+  (if (fx<= n 0) nil (cons (fx+ (to-i (car xs)) (fxshl (to-i (car (cdr xs))) 32)) (map-int2 (cdr (cdr xs)) (fx- n 1)))))
+(def- nth-tail ((xs (list str)) (n i64)) -> (list str) (if (fx<= n 0) xs (nth-tail (cdr xs) (fx- n 1))))
+(def- map-int ((xs (list str)) (n i64)) -> (list i64) (if (fx<= n 0) nil (cons (to-i (car xs)) (map-int (cdr xs) (fx- n 1)))))
+
+;; Runs Gate 4.
+(def- gate-interp! ((mods (list str)) (ls (list (list str)))) -> bool (!io !fs !fs-ro !exec !net !try)
+  (let* ((bl (find-tag ls "IBLOB")) (db (tok-i bl 1)) (buflen (tok-i bl 3))
+         (offs (find-tag ls "ITOFF")) (st-off (tok-i offs 1)) (toffs (cdr (cdr offs)))
+         (launch (cdr (find-tag ls "ILAUNCH")))
+         (ts (interp-tens))
+         (lr-st 0.25) ;; state lr: f64 0x3FD00000_00000000 written as two words at state + 88
+         (h (make-muhyp lr-st 0.9 5 1e-7 0.1 36 1.0))
+         (m0 (interp-fill (wput-blob (make-map) (nth-tail bl 4) 0) ts toffs))
+         (m1 (wput (wput (wput (wput m0 (fx+ st-off 24) (f64->f32-bits 1.0)) (fx+ st-off 20) 0) (fx+ st-off 88) 0) (fx+ st-off 92) 1070596096))
+         (_db (check! "blob fits" (fx> buflen db)))
+         (st-addr (fx+ (interp-base) st-off))
+         ;; Skip contract: USE_NORM + ZERO_GRAD with found_inf != 0 runs all 18 launches, zeroes every grad, and leaves
+         ;; every other byte (master, momentum, model, workspaces) untouched.
+         (m-skip (wput (wput64 m1 96 45) (fx+ st-off 20) (f64->f32-bits 1.0)))
+         (bs1 (interp-run! mods launch (sim/make-simbuf -1 'i32 (to-simbuf-lp m-skip 0 (fxshr buflen 2) (pvec-empty))) st-addr))
+         (want (to-simbuf-lp (zero-grads m-skip ts toffs) 0 (fxshr buflen 2) (pvec-empty)))
+         (_sk (check! "found_inf + ZERO_GRAD skip (18 launches): grads zeroed, everything else untouched"
+                      (equal (sim/simbuf-data bs1) (sim/simbuf-data (sim/make-simbuf -1 'i32 want)))))
+         ;; Normal step: USE_NORM | ZERO_GRAD | LR_FROM_STATE | NESTEROV (header flags 45) with found_inf = 0, clip 0.25 in
+         ;; the state, and eps 0.25 in the header (f32 word 11). Split after pre_norm so X0 is verified before GEMM overwrites it.
+         (m-norm (wput (wput (wput64 (wput64 m1 96 45) 88 (f64->f32-bits 0.25)) (fx+ st-off 24) (f64->f32-bits 0.25))
+                       (fx+ st-off 20) 0))
+         (bn-pre (interp-run! mods (list (nth 0 launch) (nth 1 launch))
+                              (sim/make-simbuf -1 'i32 (to-simbuf-lp m-norm 0 (fxshr buflen 2) (pvec-empty)))
+                              st-addr))
+         (wn-pre (sim/simbuf-data bn-pre))
+         (wn (sim/simbuf-data (interp-run! mods (cdr (cdr launch)) bn-pre st-addr)))
+         (hn (make-muhyp lr-st 0.9 5 0.25 0.1 45 0.25))
+         (_nm (interp-norm-all! wn-pre wn ts hn toffs bl 0))
+         (bufp (interp-run! mods (list (nth 0 launch) (nth 1 launch)) (sim/make-simbuf -1 'i32 (to-simbuf-lp m1 0 (fxshr buflen 2) (pvec-empty))) st-addr))
+         (wp (sim/simbuf-data bufp))
+         (buf1 (interp-run! mods (cdr (cdr launch)) bufp st-addr))
+         (ws (sim/simbuf-data buf1)))
+    (check! "launch list = pre_sum, pre_norm, 15 GEMM phases, post" (fx= (length launch) 18))
+    (let ((d0 (interp-check! wp ws (nth 0 ts) h (nth-tail toffs 0) (desc-of bl 0) t 0))
+          (d1 (interp-check! wp ws (nth 1 ts) h (nth-tail toffs 4) (desc-of bl 1) t 1))
+          (d2 (interp-check! wp ws (nth 2 ts) h (nth-tail toffs 8) (desc-of bl 2) t 2))
+          (d3 (interp-check! wp ws (nth 3 ts) h (nth-tail toffs 12) (desc-of bl 3) t 3)))
+      (check! "zero-gradient tensor: X stays exactly 0 (||U||_F = 0)" (f64= (maxabs (read-vec ws (nth 7 (desc-of bl 2)) 6 t 0 (f64-vec-make 6 0.0))) 0.0))
+      (print (cat "[PASS] Gate 4: ptx_interp full Muon step (K = 4: 3x5, bf16 7x2 r > c, zero-grad 2x3, 66x65 multi-tile; "
+                  "bit-exact momentum, X0 <= 1 bf16 ulp, max |dX| " (str d0) " / " (str d1) " / " (str d2) " / " (str d3)
+                  "; USE_NORM + ZERO_GRAD + LR_FROM_STATE + NESTEROV step with clip 0.25 / eps 0.25: bit-exact momentum,"
+                  " X0 <= 1 bf16 ulp (clip + eps verified), W from X, model, zeroed grads; found_inf + ZERO_GRAD skip"
+                  " over 18 launches)"))
+      t)))
+
+;; ---------------------------------------------------------------------------
+;; Gate 5: CPU compiled-plan parity (bitwise vs emulation, tolerance vs exact f64) and invalid-arg rejection
+;; ---------------------------------------------------------------------------
+
+;; Locates the alien-ml-rt daemon.
+(def- find-rt-bin () -> str (!io !fs !fs-ro !exec !net !try)
+  (let ((eb (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (cond ((fx> (len eb) 0) eb)
+          ((sh/exec-p "ext/ml/build/alien-ml-rt") "ext/ml/build/alien-ml-rt")
+          (t (error "alien-ml-rt binary not found")))))
+
+;; Uploads v as f32 (or bf16 when bf) and returns the handle.
+(def- up! ((sess rt/RtSession) (v f64-vec) (bf bool)) -> i64 (!io !fs !fs-ro !exec !net !try)
+  (ok! "upload" (if bf (rt/rt-upload-bf16 sess (to-f32 v)) (rt/rt-upload-f32 sess (to-f32 v)))))
+
+;; Downloads a handle as f64-vec (bf16 when bf).
+(def- down! ((sess rt/RtSession) (h i64) (bf bool)) -> f64-vec (!io !fs !fs-ro !exec !net !try)
+  (of-f32 (ok! "download" (if bf (rt/rt-download-bf16 sess h) (rt/rt-download-f32 sess h)))))
+
+;; Resident handles of one tensor: (master grad buf model).
+(struct MuH4 (m i64) (g i64) (b i64) (md i64))
+
+;; Uploads a tensor (model aliases master when same).
+(def- up-ten! ((sess rt/RtSession) (tn MuTen) (same bool)) -> MuH4 (!io !fs !fs-ro !exec !net !try)
+  (let ((m (up! sess (muten-w tn) nil)))
+    (make-muh4 m (up! sess (muten-g tn) (muten-bf tn)) (up! sess (muten-b tn) nil)
+               (if same m (up! sess (if (muten-bf tn) (bf-vec (muten-w tn)) (muten-w tn)) (muten-bf tn))))))
+
+;; MUON_GNS_MULTI_STEP line for the tensors (state token, hyper tokens).
+(def- muon-line ((st str) (hyp str) (hs (list MuH4)) (ts (list MuTen))) -> str
+  (cat "MUON_GNS_MULTI_STEP " st " " hyp " " (str (length hs)) (muon-tuples hs ts)))
+(def- muon-tuples ((hs (list MuH4)) (ts (list MuTen))) -> str
+  (if (null hs) ""
+    (let ((h (car hs)) (tn (car ts)))
+      (cat " h:" (str (muh4-m h)) " h:" (str (muh4-g h)) " h:" (str (muh4-b h)) " h:" (str (muh4-md h))
+           " " (str (muten-r tn)) " " (str (muten-c tn)) (muon-tuples (cdr hs) (cdr ts))))))
+
+;; Downloads the post-step tensor state as a MuTen (master, grad, buf).
+(def- down-ten! ((sess rt/RtSession) (h MuH4) (tn MuTen)) -> MuTen (!io !fs !fs-ro !exec !net !try)
+  (make-muten (muten-r tn) (muten-c tn) (muten-bf tn) (down! sess (muh4-m h) nil) (down! sess (muh4-g h) (muten-bf tn))
+              (down! sess (muh4-b h) nil)))
+
+;; Bitwise master / buf check vs the emulated reference; returns max |W - W_exact| / (lr scale).
+(def- cmp-step! ((tag str) (got MuTen) (h MuHyp) (tn MuTen)) -> f64 (!io !fs !fs-ro !exec !net !try)
+  (let* ((emu (mu-step t h tn)) (ex (mu-step nil h tn))
+         (stp (f64* (muhyp-lr h) (mu-scale nil (muten-r tn) (muten-c tn) (muhyp-flags h))))
+         (de (f64/ (maxdiff (muten-w got) (muout-w ex)) (if (f64> stp 0.0) stp 1.0))))
+    (check! (cat tag ": finite master / momentum / grad") (and (all-finite (muten-w got)) (all-finite (muten-b got)) (all-finite (muten-g got))))
+    (check! (cat tag ": master bit-exact vs emulated model (" (str (ndiff (muten-w got) (muout-w emu))) " diffs)")
+            (fx= (ndiff (muten-w got) (muout-w emu)) 0))
+    (check! (cat tag ": momentum bit-exact") (fx= (ndiff (muten-b got) (muout-b emu)) 0))
+    (check! (cat tag ": |W - W_f64| / (lr scale) = " (str de)) (fle de 0.05))
+    de))
+
+;; Next-step tensor after a step: keeps grad, takes new master / buf.
+(def- advance ((tn MuTen) (got MuTen)) -> MuTen
+  (make-muten (muten-r tn) (muten-c tn) (muten-bf tn) (muten-w got) (muten-g tn) (muten-b got)))
+
+;; Case A: K = 1, 5 x 8, two consecutive steps, orthogonality of the exact and emulated Newton-Schulz output.
+(def- case-k1! ((sess rt/RtSession)) -> f64 (!io !fs !fs-ro !exec !net !try)
+  (let* ((tn (make-muten 5 8 nil (prand 40 101 1.0 nil) (wellcond 5 8 102 nil) (f64-vec-make 40 0.0)))
+         (h (make-muhyp 0.1 0.9 5 1e-7 0.0 0 1.0))
+         (hs (up-ten! sess tn t))
+         (p (ok! "k1 plan" (rt/rt-plan-create sess 0 nil (list (muon-line "none" "0.1 0.9 5 1e-7 0.0 0" (list hs) (list tn))))))
+         (_r1 (ok! "k1 run1" (rt/rt-plan-run sess p nil nil)))
+         (g1 (down-ten! sess hs tn))
+         (d1 (cmp-step! "K=1 step 1" g1 h tn))
+         (tn2 (advance tn g1))
+         (_r2 (ok! "k1 run2" (rt/rt-plan-run sess p nil nil)))
+         (d2 (cmp-step! "K=1 step 2 (momentum)" (down-ten! sess hs tn) h tn2))
+         (ex (mu-step nil h tn)) (emu (mu-step t h tn))
+         (o0 (ortho-err (muout-x0 ex) 5 8)) (ox (ortho-err (muout-x ex) 5 8)) (oe (ortho-err (muout-x emu) 5 8)))
+    (check! (cat "5-step quintic NS orthogonalizes: ||X0 X0^T - I|| " (str o0) " -> " (str ox) " (emulated " (str oe) ")")
+            (and (f64< ox (f64* 0.5 o0)) (f64< ox 0.9) (f64< (fabs (f64- oe ox)) 0.05)))
+    (ok! "k1 free" (rt/rt-plan-free sess p))
+    (if (f64> d1 d2) d1 d2)))
+
+;; Case B: K = 5 mixed (bf16 r > c, model == master, wide, 65 x 2 non-multiple-of-64, 1 x 1) with Nesterov,
+;; ZERO_GRAD, RMS scaling, and decoupled weight decay.
+(def- case-k5! ((sess rt/RtSession)) -> f64 (!io !fs !fs-ro !exec !net !try)
+  (let* ((ts (list (make-muten 7 3 t (prand 21 201 1.0 nil) (wellcond 7 3 202 t) (prand 21 203 0.1 nil))
+                   (make-muten 4 4 nil (prand 16 211 1.0 nil) (wellcond 4 4 212 nil) (prand 16 213 0.1 nil))
+                   (make-muten 3 70 nil (prand 210 221 1.0 nil) (wellcond 3 70 222 nil) (prand 210 223 0.1 nil))
+                   (make-muten 65 2 t (prand 130 231 1.0 nil) (wellcond 65 2 232 t) (prand 130 233 0.1 nil))
+                   (make-muten 1 1 nil (prand 1 241 1.0 nil) (prand 1 242 1.0 nil) (prand 1 243 0.1 nil))))
+         (h (make-muhyp 0.05 0.95 5 1e-7 0.02 140 1.0))
+         (hs (list (up-ten! sess (nth 0 ts) nil) (up-ten! sess (nth 1 ts) t) (up-ten! sess (nth 2 ts) nil)
+                   (up-ten! sess (nth 3 ts) nil) (up-ten! sess (nth 4 ts) nil)))
+         (p (ok! "k5 plan" (rt/rt-plan-create sess 0 nil (list (muon-line "none" "0.05 0.95 5 1e-7 0.02 140" hs ts)))))
+         (_r (ok! "k5 run" (rt/rt-plan-run sess p nil nil)))
+         (worst (k5-check! sess hs ts h 0 0.0)))
+    (ok! "k5 free" (rt/rt-plan-free sess p))
+    worst))
+(def- k5-check! ((sess rt/RtSession) (hs (list MuH4)) (ts (list MuTen)) (h MuHyp) (i i64) (worst f64)) -> f64 (!io !fs !fs-ro !exec !net !try)
+  (if (null hs) worst
+    (let* ((tn (car ts)) (got (down-ten! sess (car hs) tn))
+           (d (cmp-step! (cat "K=5 t" (str i)) got h tn))
+           (md (down! sess (muh4-md (car hs)) (muten-bf tn))))
+      (check! (cat "K=5 t" (str i) " ZERO_GRAD") (f64= (maxabs (muten-g got)) 0.0))
+      (check! (cat "K=5 t" (str i) " model store") (fx= (ndiff md (if (muten-bf tn) (bf-vec (muten-w got)) (muten-w got))) 0))
+      (k5-check! sess (cdr hs) (cdr ts) h (fx+ i 1) (if (f64> d worst) d worst)))))
+
+;; Case C: GRAD_NORM_MULTI clip + LR_FROM_STATE in one plan, then a found_inf (+Inf grad) step that must skip.
+(def- case-state! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !exec !net !try)
+  (let* ((st (ok! "state" (opt/optim-state-new! sess 1.0 2.0 0.5 100)))
+         (_lr (ok! "set lr" (opt/optim-state-set! sess st "lr" 0.07)))
+         (ts (list (make-muten 6 4 nil (prand 24 301 1.0 nil) (wellcond 6 4 302 nil) (f64-vec-make 24 0.0))
+                   (make-muten 4 9 nil (prand 36 311 1.0 nil) (wellcond 4 9 312 nil) (f64-vec-make 36 0.0))))
+         (hs (list (up-ten! sess (nth 0 ts) t) (up-ten! sess (nth 1 ts) t)))
+         (p (ok! "state plan" (rt/rt-plan-create sess 0 nil
+               (list (cat "GRAD_NORM_MULTI h:" (str st) " 1.0 0 2 h:" (str (muh4-g (nth 0 hs))) " h:" (str (muh4-g (nth 1 hs))))
+                     (muon-line (cat "h:" (str st)) "0.5 0.9 5 1e-7 0.01 33" hs ts)))))
+         (_r (ok! "state run" (rt/rt-plan-run sess p nil nil)))
+         (rd (ok! "state read" (opt/optim-state-read! sess st)))
+         (clip (nth 2 rd))
+         (h (make-muhyp 0.07 0.9 5 1e-7 0.01 33 clip)))
+    (check! (cat "GRAD_NORM_MULTI clip active (clip " (str clip) ")") (and (f64< clip 1.0) (f64= (nth 1 rd) 0.0)))
+    (cmp-step! "USE_NORM + LR_FROM_STATE t0" (down-ten! sess (nth 0 hs) (nth 0 ts)) h (nth 0 ts))
+    (cmp-step! "USE_NORM + LR_FROM_STATE t1" (down-ten! sess (nth 1 hs) (nth 1 ts)) h (nth 1 ts))
+    (let* ((before (down-ten! sess (nth 0 hs) (nth 0 ts)))
+           (ginf (up! sess (vec-of (list 1.0 (f64/ 1.0 0.0) 2.0)) nil))
+           (ps (ok! "skip plan" (rt/rt-plan-create sess 0 nil
+                 (list (cat "GRAD_NORM_MULTI h:" (str st) " 1.0 0 1 h:" (str ginf))
+                       (muon-line (cat "h:" (str st)) "0.5 0.9 5 1e-7 0.01 41" (list (nth 0 hs)) (list (nth 0 ts)))))))
+           (_s (ok! "skip run" (rt/rt-plan-run sess ps nil nil)))
+           (after (down-ten! sess (nth 0 hs) (nth 0 ts))))
+      (check! "found_inf skip (USE_NORM + ZERO_GRAD) zeroes the grads, leaves master and momentum untouched"
+              (and (f64= (nth 1 (ok! "read2" (opt/optim-state-read! sess st))) 1.0) (f64> (maxabs (muten-g before)) 0.0)
+                   (f64= (maxabs (muten-g after)) 0.0)
+                   (fx= (ndiff (muten-w before) (muten-w after)) 0) (fx= (ndiff (muten-b before) (muten-b after)) 0)))
+      (ok! "free p" (rt/rt-plan-free sess p)) (ok! "free ps" (rt/rt-plan-free sess ps))
+      t)))
+
+;; Case F: USE_NORM rounds. NO_FINALIZE partials are rejected; a Muon-only USE_NORM plan consumes its finalized round, so
+;; run 2 without a fresh GRAD_NORM_MULTI fails (never reusing a stale found_inf / clip_coef) and a fresh round runs again;
+;; with NO_ADVANCE (flag 64) Muon only checks the round, so GRAD_NORM -> Muon (USE_NORM | NO_ADVANCE) -> ADAMW_MULTI_STEP
+;; (USE_NORM) runs on one round and AdamW consumes it (a later consuming Muon is rejected).
+(def- case-rounds! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !exec !net !try)
+  (let* ((tn (make-muten 4 6 nil (prand 24 701 1.0 nil) (wellcond 4 6 702 nil) (f64-vec-make 24 0.0)))
+         (hs (up-ten! sess tn nil))
+         (gn (lambda ((st i64) (fl i64)) -> str (cat "GRAD_NORM_MULTI h:" (str st) " 1.0 " (str fl) " 1 h:" (str (muh4-g hs)))))
+         (mu (lambda ((st i64) (fl i64)) -> str
+               (muon-line (cat "h:" (str st)) (cat "0.1 0.9 5 1e-7 0.0 " (str fl)) (list hs) (list tn))))
+         (st1 (ok! "st1" (opt/optim-state-new! sess 1.0 2.0 0.5 100)))
+         (p0 (ok! "no-finalize norm plan" (rt/rt-plan-create sess 0 nil (list (funcall gn st1 2)))))
+         (_n0 (ok! "GRAD_NORM_MULTI NO_FINALIZE partials" (rt/rt-plan-run sess p0 nil nil)))
+         (p1 (ok! "Muon plan" (rt/rt-plan-create sess 0 nil (list (funcall mu st1 1)))))
+         (r-e1 (rt/rt-plan-run sess p1 nil nil))
+         (_e1 (err! "Muon USE_NORM after NO_FINALIZE partials" r-e1))
+         (_e1m (check! (cat "CPU USE_NORM error omits bogus (code 1): " (str r-e1))
+                       (not (s/contains (str r-e1) "(code 1)"))))
+         (st3 (ok! "st3" (opt/optim-state-new! sess 1.0 2.0 0.5 100)))
+         (pg3 (ok! "norm plan" (rt/rt-plan-create sess 0 nil (list (funcall gn st3 0)))))
+         (pm3 (ok! "Muon-only USE_NORM plan" (rt/rt-plan-create sess 0 nil (list (funcall mu st3 1)))))
+         (_a0 (ok! "GRAD_NORM_MULTI round" (rt/rt-plan-run sess pg3 nil nil)))
+         (_a1 (ok! "Muon-only USE_NORM run 1 consumes the round" (rt/rt-plan-run sess pm3 nil nil)))
+         (r-a2 (rt/rt-plan-run sess pm3 nil nil))
+         (_a2 (err! "Muon-only USE_NORM run 2 without a fresh GRAD_NORM_MULTI" r-a2))
+         (_a2m (check! (cat "CPU consumed USE_NORM error omits bogus (code 1): " (str r-a2))
+                       (not (s/contains (str r-a2) "(code 1)"))))
+         (_a3 (ok! "fresh GRAD_NORM_MULTI round" (rt/rt-plan-run sess pg3 nil nil)))
+         (_a4 (ok! "Muon-only USE_NORM on the fresh round" (rt/rt-plan-run sess pm3 nil nil)))
+         (st2 (ok! "st2" (opt/optim-state-new! sess 1.0 2.0 0.5 100)))
+         (aw (list (up! sess (prand 8 711 1.0 nil) nil) (up! sess (prand 8 712 1.0 nil) nil) (up! sess (f64-vec-make 8 0.0) nil)
+                   (up! sess (f64-vec-make 8 0.0) nil)))
+         (p2 (ok! "hybrid plan" (rt/rt-plan-create sess 0 nil
+               (list (funcall gn st2 0) (funcall mu st2 65)
+                     (cat "ADAMW_MULTI_STEP h:" (str st2) " 0.001 0.9 0.999 1e-8 0.0 1 1 h:" (str (nth 0 aw)) " h:" (str (nth 1 aw))
+                          " h:" (str (nth 2 aw)) " h:" (str (nth 3 aw)))))))
+         (_r2 (ok! "GRAD_NORM -> Muon (USE_NORM | NO_ADVANCE) -> ADAMW_MULTI_STEP (USE_NORM) on one round"
+                   (rt/rt-plan-run sess p2 nil nil)))
+         (p3 (ok! "stale plan" (rt/rt-plan-create sess 0 nil (list (funcall mu st2 1)))))
+         (_e3 (err! "Muon USE_NORM on a round ADAMW_MULTI_STEP consumed" (rt/rt-plan-run sess p3 nil nil))))
+    (ok! "free p0" (rt/rt-plan-free sess p0)) (ok! "free p1" (rt/rt-plan-free sess p1)) (ok! "free p2" (rt/rt-plan-free sess p2))
+    (ok! "free p3" (rt/rt-plan-free sess p3)) (ok! "free pg3" (rt/rt-plan-free sess pg3)) (ok! "free pm3" (rt/rt-plan-free sess pm3))
+    t))
+
+;; Scales an f64-vec by k.
+(def- scale-vec-lp ((v f64-vec) (k f64) (i i64) (o !f64-vec)) -> f64-vec
+  (if (fx>= i (f64-vec-len v)) o (scale-vec-lp v k (fx+ i 1) (f64-vec-set o i (f64* k (f64-vec-ref v i))))))
+
+;; Case G: gradients scaled by exactly 2^66 (||U||_F^2 ~ 2^132 overflows f32) give the bit-identical, finite step.
+(def- case-scale! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !exec !net !try)
+  (let* ((w (prand 30 801 1.0 nil)) (g (wellcond 5 6 802 nil))
+         (t1 (make-muten 5 6 nil w g (f64-vec-make 30 0.0)))
+         (t2 (make-muten 5 6 nil w (scale-vec-lp g 73786976294838206464.0 0 (f64-vec-make 30 0.0)) (f64-vec-make 30 0.0)))
+         (h1 (up-ten! sess t1 nil)) (h2 (up-ten! sess t2 nil))
+         (p (ok! "scale plan" (rt/rt-plan-create sess 0 nil (list (muon-line "none" "0.1 0.0 5 1e-30 0.0 0" (list h1 h2) (list t1 t2))))))
+         (_r (ok! "scale run" (rt/rt-plan-run sess p nil nil)))
+         (g1 (down-ten! sess h1 t1)) (g2 (down-ten! sess h2 t2)) (h (make-muhyp 0.1 0.0 5 1e-30 0.0 0 1.0)))
+    (cmp-step! "unit grads" g1 h t1)
+    (cmp-step! "2^66-scaled grads" g2 h t2)
+    (check! "2^66-scaled grads: bit-identical, non-zero update (f64 Frobenius norm)"
+            (and (fx= (ndiff (muten-w g1) (muten-w g2)) 0) (fx> (ndiff (muten-w g1) w) 0)))
+    (ok! "scale free" (rt/rt-plan-free sess p))
+    t))
+
+;; Case D: OPTIM_STATE_DUMP / RESTORE into a fresh session reproduces the LR_FROM_STATE step bit-exactly.
+(def- case-dump! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !exec !net !try)
+  (let* ((st (ok! "st" (opt/optim-state-new! sess 1.0 2.0 0.5 100)))
+         (_lr (ok! "lr" (opt/optim-state-set! sess st "lr" 0.031)))
+         (dump (ok! "dump" (opt/optim-state-dump! sess st)))
+         (tn (make-muten 9 6 t (prand 54 401 1.0 nil) (wellcond 9 6 402 t) (prand 54 403 0.2 nil)))
+         (run1 (dump-run! sess st tn))
+         (sess2 (ok! "sess2" (rt/rt-start (find-rt-bin) "cpu")))
+         (_pad (ok! "pad" (rt/rt-upload-f32 sess2 (f32-vec-make 3 0.0))))
+         (st2 (ok! "st2" (opt/optim-state-new! sess2 1.0 2.0 0.5 100)))
+         (_rs (ok! "restore" (opt/optim-state-restore! sess2 st2 dump)))
+         (run2 (dump-run! sess2 st2 tn)))
+    (rt/rt-stop sess2)
+    (check! "OPTIM_STATE_DUMP / RESTORE: cross-session bit-exact Muon step"
+            (and (fx= (ndiff (muten-w run1) (muten-w run2)) 0) (fx= (ndiff (muten-b run1) (muten-b run2)) 0)))
+    (cmp-step! "restored LR_FROM_STATE" run2 (make-muhyp 0.031 0.8 5 1e-7 0.0 32 1.0) tn)
+    t))
+(def- dump-run! ((sess rt/RtSession) (st i64) (tn MuTen)) -> MuTen (!io !fs !fs-ro !exec !net !try)
+  (let* ((hs (up-ten! sess tn nil))
+         (p (ok! "dump plan" (rt/rt-plan-create sess 0 nil (list (muon-line (cat "h:" (str st)) "9.0 0.8 5 1e-7 0.0 32" (list hs) (list tn))))))
+         (_r (ok! "dump run" (rt/rt-plan-run sess p nil nil))))
+    (ok! "dump free" (rt/rt-plan-free sess p))
+    (down-ten! sess hs tn)))
+
+;; Case E: parse-time and run-time invalid-arg rejection.
+(def- case-invalid! ((sess rt/RtSession)) -> i64 (!io !fs !fs-ro !exec !net !try)
+  (let* ((tn (make-muten 3 4 nil (prand 12 501 1.0 nil) (prand 12 502 1.0 nil) (f64-vec-make 12 0.0)))
+         (hs (up-ten! sess tn nil))
+         (tup (cat " h:" (str (muh4-m hs)) " h:" (str (muh4-g hs)) " h:" (str (muh4-b hs)) " h:" (str (muh4-md hs))))
+         (bad (list (cat "MUON_GNS_MULTI_STEP none 0.1 0.9 5 1e-7 0 0 0")
+                    (cat "MUON_GNS_MULTI_STEP none 0.1 0.9 5 1e-7 0 0 2" tup " 3 4")
+                    (cat "MUON_GNS_MULTI_STEP none 0.1 0.9 5 1e-7 0 2 1" tup " 3 4")
+                    (cat "MUON_GNS_MULTI_STEP none 0.1 0.9 5 1e-7 0 16 1" tup " 3 4")
+                    (cat "MUON_GNS_MULTI_STEP none 0.1 0.9 5 1e-7 0 256 1" tup " 3 4")
+                    (cat "MUON_GNS_MULTI_STEP none 0.1 0.9 0 1e-7 0 0 1" tup " 3 4")
+                    (cat "MUON_GNS_MULTI_STEP none 0.1 0.9 13 1e-7 0 0 1" tup " 3 4")
+                    (cat "MUON_GNS_MULTI_STEP none 0.1 0.9 2.5 1e-7 0 0 1" tup " 3 4")
+                    (cat "MUON_GNS_MULTI_STEP none 0.1 1.0 5 1e-7 0 0 1" tup " 3 4")
+                    (cat "MUON_GNS_MULTI_STEP none 0.1 0.9 5 0 0 0 1" tup " 3 4")
+                    (cat "MUON_GNS_MULTI_STEP none -0.1 0.9 5 1e-7 0 0 1" tup " 3 4")
+                    (cat "MUON_GNS_MULTI_STEP none 0.1 0.9 5 1e-7 0 0 1" tup " 0 4")
+                    (cat "MUON_GNS_MULTI_STEP none 0.1 0.9 5 1e-7 0 32 1" tup " 3 4")
+                    (cat "MUON_GNS_MULTI_STEP none 0.1 0.9 5 1e-7 0 0 1" tup " 3 2147483648")
+                    (cat "MUON_GNS_MULTI_STEP none 1e100 0.9 5 1e-7 0 0 1" tup " 3 4")
+                    (cat "MUON_GNS_MULTI_STEP none 0.1 0.9 5 1e-50 0 0 1" tup " 3 4")
+                    (cat "MUON_GNS_MULTI_STEP none 0.1 0.9 5 1e39 0 0 1" tup " 3 4")
+                    (cat "MUON_GNS_MULTI_STEP none 0.1 0.9 5 1e-7 1e39 0 1" tup " 3 4")
+                    (cat "MUON_GNS_MULTI_STEP none 0.1 0.9 5 1e-7 0 0 1" tup " 1 1073741825")
+                    (cat "ADAMW_MULTI_STEP h:" (str (muh4-m hs)) " -0.1 0.9 0.999 1e-8 0 0 1" tup)))
+         (nbad (parse-rejects! sess bad 0))
+         (_in (err! "master as plan input" (rt/rt-plan-create sess 1 nil
+                 (list (cat "MUON_GNS_MULTI_STEP none 0.1 0.9 5 1e-7 0 0 1 p:0 h:" (str (muh4-g hs)) " h:" (str (muh4-b hs))
+                            " h:" (str (muh4-md hs)) " 3 4")))))
+         (h16 (ok! "f16" (rt/rt-upload-f16 sess (f32-vec-make 12 1.0))))
+         (st32 (ok! "f32[32] state" (rt/rt-upload-f32 sess (f32-vec-make 32 0.0))))
+         (stbf (ok! "bf16[64] state" (rt/rt-upload-bf16 sess (f32-vec-make 64 0.0))))
+         (runbad (list (cat "MUON_GNS_MULTI_STEP none 0.1 0.9 5 1e-7 0 0 1" tup " 4 4")
+                       (cat "MUON_GNS_MULTI_STEP none 0.1 0.9 5 1e-7 0 0 1 h:" (str h16) " h:" (str (muh4-g hs)) " h:" (str (muh4-b hs))
+                            " h:" (str (muh4-md hs)) " 3 4")
+                       (cat "MUON_GNS_MULTI_STEP none 0.1 0.9 5 1e-7 0 0 1 h:" (str (muh4-m hs)) " h:" (str h16) " h:" (str (muh4-b hs))
+                            " h:" (str (muh4-md hs)) " 3 4")
+                       (cat "MUON_GNS_MULTI_STEP none 0.1 0.9 5 1e-7 0 0 1 h:" (str (muh4-m hs)) " h:" (str (muh4-g hs)) " h:" (str (muh4-m hs))
+                            " h:" (str (muh4-md hs)) " 3 4")
+                       (cat "MUON_GNS_MULTI_STEP h:" (str st32) " 0.1 0.9 5 1e-7 0 32 1" tup " 3 4")
+                       (cat "MUON_GNS_MULTI_STEP h:" (str stbf) " 0.1 0.9 5 1e-7 0 32 1" tup " 3 4")))
+         (nrun (run-rejects! sess runbad 0)))
+    (fx+ (fx+ nbad 1) nrun)))
+(def- parse-rejects! ((sess rt/RtSession) (ls (list str)) (n i64)) -> i64 (!io !fs !fs-ro !exec !net !try)
+  (if (null ls) n
+    (let ((r (rt/rt-plan-create sess 0 nil (list (car ls)))))
+      (err! (cat "parse reject: " (car ls)) r)
+      (check! (cat "parse error omits bogus (code 1): " (str r)) (not (s/contains (str r) "(code 1)")))
+      (parse-rejects! sess (cdr ls) (fx+ n 1)))))
+(def- run-rejects! ((sess rt/RtSession) (ls (list str)) (n i64)) -> i64 (!io !fs !fs-ro !exec !net !try)
+  (if (null ls) n
+    (let ((p (ok! (cat "plan for run reject: " (car ls)) (rt/rt-plan-create sess 0 nil (list (car ls))))))
+      (err! (cat "run reject: " (car ls)) (rt/rt-plan-run sess p nil nil))
+      (ok! "free" (rt/rt-plan-free sess p))
+      (run-rejects! sess (cdr ls) (fx+ n 1)))))
+
+;; Case H (M1 regression): after GRAD_NORM_MULTI on an external state handle st, a plan with register-only FILL
+;; r:0..r:3, MUON_GNS_MULTI_STEP h:<st> ... USE_NORM (without NO_ADVANCE) consuming the external state round, and a
+;; subsequent failing op MUST poison the session (ERR_SESSION_POISONED) rather than leaving an unpoisoned session
+;; with a silently consumed round.
+(def- case-poison! () -> bool (!io !fs !fs-ro !exec !net !try)
+  (let* ((sess-p (ok! "poison cpu session" (rt/rt-start (find-rt-bin) "cpu")))
+         (st (ok! "poison st" (opt/optim-state-new! sess-p 1.0 2.0 0.5 100)))
+         (gh (up! sess-p (prand 12 901 1.0 nil) nil))
+         (pg (ok! "poison gnorm plan"
+                  (rt/rt-plan-create sess-p 0 nil (list (cat "GRAD_NORM_MULTI h:" (str st) " 1.0 0 1 h:" (str gh))))))
+         (_rg (ok! "poison gnorm run" (rt/rt-plan-run sess-p pg nil nil)))
+         (pf (ok! "poison muon plan"
+                  (rt/rt-plan-create sess-p 0 nil
+                    (list "FILL f32 12 0x3f800000"
+                          "FILL f32 12 0x3f000000"
+                          "FILL f32 12 0x00000000"
+                          "FILL f32 12 0x3f800000"
+                          (cat "MUON_GNS_MULTI_STEP h:" (str st) " 0.1 0.9 5 1e-7 0.0 1 1 r:0 r:1 r:2 r:3 3 4")
+                          "MUON_GNS_MULTI_STEP none 0.1 0.9 5 1e-7 0.0 0 1 r:0 r:1 r:2 r:3 4 4"))))
+         (rr (rt/rt-plan-run sess-p pf nil nil))
+         (rp (rt/rt-ping sess-p))
+         (rs (opt/optim-state-read! sess-p st)))
+    (rt/rt-stop sess-p)
+    (err! "plan failing after register-only Muon external state consumption" rr)
+    (check! (cat "plan failure must report ERR_SESSION_POISONED, got " (str rr))
+            (s/contains (str rr) "ERR_SESSION_POISONED"))
+    (err! "ping on poisoned session must fail" rp)
+    (check! (cat "ping must report ERR_SESSION_POISONED, got " (str rp))
+            (s/contains (str rp) "ERR_SESSION_POISONED"))
+    (err! "state read on poisoned session must fail" rs)
+    (check! (cat "state read must report ERR_SESSION_POISONED, got " (str rs))
+            (s/contains (str rs) "ERR_SESSION_POISONED"))
+    t))
+
+;; Case I (Sol M2 regression): a writable f32[64] tensor passed as both state and gradient with USE_NORM without
+;; NO_ADVANCE on CPU must be rejected cleanly (code -6) before mutating any lane (including reserved[0] at lane 24),
+;; while the same aliasing with NO_ADVANCE (flag 64) succeeds and leaves all 64 lanes untouched.
+(def- case-state-grad-alias! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !exec !net !try)
+  (let* ((sg0 (f64-vec-set (f64-vec-set (f64-vec-set (prand 64 951 0.5 nil) 5 0.0) 6 1.0)
+                           24 (f32-bits->f64 1065353218))) ;; 0x3f800002: normal f32 with (reserved[0] & 3) == 2
+         (m0 (prand 64 952 1.0 nil))
+         (b0 (prand 64 953 0.25 nil))
+         (md0 (prand 64 954 1.0 nil))
+         (sg (up! sess sg0 nil)) (m (up! sess m0 nil)) (b (up! sess b0 nil)) (md (up! sess md0 nil))
+         (tup (cat " h:" (str m) " h:" (str sg) " h:" (str b) " h:" (str md) " 8 8"))
+         (p1 (ok! "alias consume plan" (rt/rt-plan-create sess 0 nil
+               (list (cat "MUON_GNS_MULTI_STEP h:" (str sg) " 0.1 0.9 5 1e-7 0.0 1 1" tup)))))
+         (r1 (rt/rt-plan-run sess p1 nil nil))
+         (_e1 (err! "CPU consuming USE_NORM rejects state == grad overlap" r1))
+         (_c1 (check! (cat "CPU consuming USE_NORM state == grad error reports (code -6): " (str r1))
+                      (s/contains (str r1) "(code -6)")))
+         (_u0 (check! "state/grad tensor untouched on rejection (0 diffs, lane 24 intact)" (fx= (ndiff (down! sess sg nil) sg0) 0)))
+         (_u1 (check! "master untouched on rejection" (fx= (ndiff (down! sess m nil) m0) 0)))
+         (_u2 (check! "momentum untouched on rejection" (fx= (ndiff (down! sess b nil) b0) 0)))
+         (_u3 (check! "model untouched on rejection" (fx= (ndiff (down! sess md nil) md0) 0)))
+         (p2 (ok! "alias no-advance plan" (rt/rt-plan-create sess 0 nil
+               (list (cat "MUON_GNS_MULTI_STEP h:" (str sg) " 0.1 0.9 5 1e-7 0.0 65 1" tup)))))
+         (_r2 (ok! "CPU USE_NORM | NO_ADVANCE allows read-only state == grad" (rt/rt-plan-run sess p2 nil nil)))
+         (_u4 (check! "state/grad tensor untouched with NO_ADVANCE (0 diffs)" (fx= (ndiff (down! sess sg nil) sg0) 0))))
+    (ok! "free p1" (rt/rt-plan-free sess p1)) (ok! "free p2" (rt/rt-plan-free sess p2))
+    t))
+
+;; Runs Gate 5.
+(def- gate-cpu! () -> bool (!io !fs !fs-ro !exec !net !try)
+  (let* ((sess (ok! "cpu session" (rt/rt-start (find-rt-bin) "cpu")))
+         (d1 (case-k1! sess)) (d5 (case-k5! sess)) (_c (case-state! sess)) (_d (case-dump! sess)) (ni (case-invalid! sess))
+         (_r (case-rounds! sess)) (_s (case-scale! sess)) (_a (case-state-grad-alias! sess)) (_p (case-poison!)))
+    (rt/rt-stop sess)
+    (print (cat "[PASS] Gate 5: CPU MUON_GNS_MULTI_STEP bit-exact vs emulated model; max |W - W_f64| / (lr scale) K=1 "
+                (str d1) " K=5 " (str d5) "; Nesterov / ZERO_GRAD / RMS / bf16 / clip / found_inf + ZERO_GRAD skip / LR_FROM_STATE /"
+                " DUMP-RESTORE / 2^66-scaled grads; USE_NORM rounds (NO_FINALIZE and consumed rounds rejected without"
+                " (code 1), Muon-only run 2 rejected, NO_ADVANCE + ADAMW hybrid); CPU state == grad overlap rejected"
+                " before mutation (NO_ADVANCE allowed); external-state session poisoning; "
+                (str ni) " invalid-arg rejections (no bogus (code 1))"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 6: Mock-CUDA single-graph capture, sync-free replay, and teardown
+;; ---------------------------------------------------------------------------
+
+;; Builds mock libcuda / libcublas and an exec launcher (mock CUDA call log at log) under tmp.
+(def- build-mock-launcher! ((tmp str) (log str)) -> str (!io !fs !fs-ro !exec !net !try)
+  (let* ((cu-so (sh/path-join tmp "mock_libcuda.so")) (bl-so (sh/path-join tmp "mock_libcublas.so"))
+         (_a (run-ok! "mock_libcuda_fs.o" (list (alien-run) "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" tmp "--leaf" "mock_libcuda_fs")))
+         (_b (run-ok! "mock_libcuda.so" (list (cc-bin) "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml" "-o" cu-so "ext/ml/mock_libcuda.c"
+                                              (sh/path-join tmp "mock_libcuda_fs.o") "-lm")))
+         (_c (run-ok! "mock_libcublas_fs.o" (list (alien-run) "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" tmp "--leaf" "mock_libcublas_fs")))
+         (_d (run-ok! "mock_libcublas.so" (list (cc-bin) "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml" "-o" bl-so "ext/ml/mock_libcublas.c"
+                                                (sh/path-join tmp "mock_libcublas_fs.o") "-lm")))
+         (c-path (sh/path-join tmp "muon_mock_launcher.c")) (bin (sh/path-join tmp "muon_mock_launcher"))
+         (src (cat "#define _POSIX_C_SOURCE 200809L\n#include <stdlib.h>\n#include <unistd.h>\n"
+                   "int main(int argc, char **argv) {\n    (void)argc;\n"
+                   "    setenv(\"ALIEN_ML_ALLOW_MOCK\", \"1\", 1);\n"
+                   "    setenv(\"ALIEN_ML_CUDA_LIB\", \"" cu-so "\", 1);\n"
+                   "    setenv(\"ALIEN_ML_CUBLAS_LIB\", \"" bl-so "\", 1);\n"
+                   "    setenv(\"ALIEN_ML_PLAN_CGRAPH\", \"0\", 1);\n"
+                   "    setenv(\"ALIEN_ML_MOCK_CUDA_LOG\", \"" log "\", 1);\n"
+                   "    argv[0] = \"" (find-rt-bin) "\";\n    execv(\"" (find-rt-bin) "\", argv);\n    return 127;\n}\n"))
+         (_w (sh/write-atomic c-path src 384)))
+    (run-ok! "mock launcher" (list (cc-bin) "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" bin c-path))
+    bin))
+
+;; Reads the mock CUDA call log suffix starting at byte off.
+(def- log-from ((log str) (off i64)) -> str (!io !fs !fs-ro !exec !net !try)
+  (let ((b (if (sh/file-p log) (read-file log) ""))) (if (fx>= off (len b)) "" (sub b off (len b)))))
+
+;; Runs Gate 6.
+(def- gate-mock! ((tmp str)) -> bool (!io !fs !fs-ro !exec !net !try)
+  (let* ((log (sh/path-join (sh/realpath tmp) "mock_cuda.log"))
+         (sess (ok! "mock cuda session" (rt/rt-start (build-mock-launcher! tmp log) "cuda")))
+         (_cg (ok! "plan cgraph on" (rt/rt-set-plan-cgraph sess t)))
+         (st (ok! "state" (opt/optim-state-new! sess 1.0 2.0 0.5 100)))
+         (_lr (ok! "lr" (opt/optim-state-set! sess st "lr" 0.02)))
+         (ts (list (make-muten 6 4 nil (prand 24 601 1.0 nil) (wellcond 6 4 602 nil) (f64-vec-make 24 0.0))
+                   (make-muten 70 130 t (prand 9100 611 1.0 nil) (prand 9100 612 1.0 t) (f64-vec-make 9100 0.0))))
+         (hs (list (up-ten! sess (nth 0 ts) nil) (up-ten! sess (nth 1 ts) nil)))
+         (p (ok! "mock plan" (rt/rt-plan-create sess 0 nil (list (muon-line (cat "h:" (str st)) "0.5 0.9 5 1e-7 0.01 40" hs ts)))))
+         (l0 (len (log-from log 0)))
+         (_r1 (ok! "run 1 (warm-up + capture)" (rt/rt-plan-run sess p nil nil)))
+         (_r2 (ok! "run 2" (rt/rt-plan-run sess p nil nil)))
+         (l1 (len (log-from log 0)))
+         (cap (log-from log l0))
+         (_r3 (ok! "replay 1" (rt/rt-plan-run-async sess p nil nil)))
+         (_r4 (ok! "replay 2" (rt/rt-plan-run-async sess p nil nil)))
+         (rep (log-from log l1))
+         (_sy (ok! "sync" (rt/rt-sync sess)))
+         (info (ok! "plan info" (rt/rt-plan-info sess p)))
+         (l3 (len (log-from log 0)))
+         (_fp (ok! "free plan" (rt/rt-plan-free sess p)))
+         (tear (log-from log l3)))
+    (check! (cat "one capture with 3 + 3 * 5 = 18 kernel launches: " (str (count-sub cap "cuLaunchKernel")))
+            (and (fx= (count-sub cap "cuStreamBeginCapture") 1) (fx= (count-sub cap "cuStreamEndCapture") 1)
+                 (fx= (count-sub cap "cuLaunchKernel") 18)))
+    (check! (cat "replays: graph launches only, zero host syncs / D2H / H2D / captures (log: " (s/trim rep) ")")
+            (and (fx= (count-sub rep "cuGraphLaunch") 2) (fx= (count-sub rep "cuLaunchKernel") 0) (fx= (count-sub rep "Synchronize") 0)
+                 (fx= (count-sub rep "DtoH") 0) (fx= (count-sub rep "HtoD") 0) (fx= (count-sub rep "BeginCapture") 0)))
+    (check! (cat "PLAN_INFO captures=1 replays=3: " info) (and (s/contains info "captures=1 ") (s/contains info "replays=3 ")))
+    (check! "clean teardown destroys the graph exec" (fx>= (count-sub tear "cuGraphExecDestroy") 1))
+    (ok! "ping after teardown" (rt/rt-ping sess))
+    (mock-eager-rounds! sess log st hs ts)
+    (mock-invalid-cold-miss! sess log hs)
+    (rt/rt-stop sess)
+    (print (cat "[PASS] Gate 6: Mock-CUDA one CUDA Graph capture (18 launches), 2 async replays with 0 launches / 0 syncs /"
+                " 0 copies, clean teardown; eager O(K) blob cache hit (0 uploads); cold-miss mode 4 -> mode 1 invalid"
+                " plan rejection with 0 leaked handles / bytes / graphs; USE_NORM round consumption (eager + graph),"
+                " NO_ADVANCE + ADAMW hybrid; LR_FROM_STATE / USE_NORM graphs at step 2^24"))
+    t))
+
+;; Extracts integer value of key from an rt-info (map str str).
+(def- info-int ((m any) (key str)) -> i64
+  (let ((v (map-get-or m key "")))
+    (if (fx= (len v) 0) (error (cat "missing info key: " key " in " (str m))) (int v))))
+
+;; Gate 6d (Opus L4): pushing an invalid plan (overlapping buffers: master == buf) through the CUDA cold-miss
+;; mode 4 -> mode 1 path (both eager and cgraph-on) must fail cleanly with (code -6), launch 0 kernels, upload 0
+;; blobs, leave session healthy, and leak 0 handles, 0 active bytes, 0 graphs, and 0 pool growth on repeated runs.
+(def- mock-invalid-cold-miss! ((sess rt/RtSession) (log str) (hs (list MuH4))) -> bool (!io !fs !fs-ro !exec !net !try)
+  (let* ((h0 (nth 0 hs))
+         (line (cat "MUON_GNS_MULTI_STEP none 0.1 0.9 5 1e-7 0.0 0 1 h:" (str (muh4-m h0)) " h:" (str (muh4-g h0))
+                    " h:" (str (muh4-m h0)) " h:" (str (muh4-md h0)) " 6 4"))
+         (_off (ok! "cgraph off" (rt/rt-set-plan-cgraph sess nil)))
+         (pe (ok! "invalid eager plan" (rt/rt-plan-create sess 0 nil (list line))))
+         (i0 (ok! "info before" (rt/rt-info sess)))
+         (ah0 (info-int i0 "active_handles")) (ab0 (info-int i0 "active_bytes")) (lg0 (info-int i0 "live_graphs"))
+         (l0 (len (log-from log 0)))
+         (r1 (rt/rt-plan-run sess pe nil nil))
+         (_e1 (err! "cold-miss mode 4 -> mode 1 overlap fail 1" r1))
+         (_c1 (check! (cat "cold-miss error reports (code -6): " (str r1)) (s/contains (str r1) "(code -6)")))
+         (i1 (ok! "info after 1st fail" (rt/rt-info sess)))
+         (ca1 (info-int i1 "cuda_allocs")) (cp1 (info-int i1 "cu_pool_bytes"))
+         (_e2 (err! "cold-miss overlap fail 2" (rt/rt-plan-run sess pe nil nil)))
+         (_e3 (err! "cold-miss overlap fail 3" (rt/rt-plan-run sess pe nil nil)))
+         (_e4 (err! "cold-miss overlap fail 4" (rt/rt-plan-run sess pe nil nil)))
+         (_on (ok! "cgraph on" (rt/rt-set-plan-cgraph sess t)))
+         (pg (ok! "invalid graph plan" (rt/rt-plan-create sess 0 nil (list line))))
+         (rg (rt/rt-plan-run sess pg nil nil))
+         (_eg (err! "cold-miss graph mode 4 -> mode 1 overlap fail" rg))
+         (_cg (check! (cat "cold-miss graph error reports (code -6): " (str rg)) (s/contains (str rg) "(code -6)")))
+         (_eg2 (err! "cold-miss graph overlap fail 2" (rt/rt-plan-run sess pg nil nil)))
+         (flog (log-from log l0))
+         (_fe (ok! "free pe" (rt/rt-plan-free sess pe)))
+         (_fg (ok! "free pg" (rt/rt-plan-free sess pg)))
+         (i2 (ok! "info after" (rt/rt-info sess))))
+    (check! (cat "zero leaked active_handles: before=" (str ah0) " after=" (str (info-int i2 "active_handles")))
+            (fx= (info-int i2 "active_handles") ah0))
+    (check! (cat "zero leaked active_bytes: before=" (str ab0) " after=" (str (info-int i2 "active_bytes")))
+            (fx= (info-int i2 "active_bytes") ab0))
+    (check! (cat "zero leaked live_graphs: before=" (str lg0) " after=" (str (info-int i2 "live_graphs")))
+            (fx= (info-int i2 "live_graphs") lg0))
+    (check! (cat "zero cuda_allocs / pool growth across repeated cold-miss failures: allocs " (str ca1) "->"
+                 (str (info-int i2 "cuda_allocs")) " pool " (str cp1) "->" (str (info-int i2 "cu_pool_bytes")))
+            (and (fx= (info-int i2 "cuda_allocs") ca1) (fx= (info-int i2 "cu_pool_bytes") cp1)))
+    (check! (cat "cold-miss failures launch 0 kernels and upload 0 blobs (launches=" (str (count-sub flog "cuLaunchKernel"))
+                 " HtoD=" (str (count-sub flog "cuMemcpyHtoD")) ")")
+            (and (fx= (count-sub flog "cuLaunchKernel") 0) (fx= (count-sub flog "cuMemcpyHtoD") 0)))
+    (ok! "session healthy after cold-miss failures" (rt/rt-ping sess))
+    t))
+
+;; Gate 6b: eager (no CUDA Graph) runs reuse the uploaded blob after an O(K) header / descriptor compare, an eager
+;; USE_NORM step rejects NO_FINALIZE partials, and a finalized round is read (not consumed) eagerly and under capture.
+(def- mock-eager-rounds! ((sess rt/RtSession) (log str) (st i64) (hs (list MuH4)) (ts (list MuTen))) -> bool (!io !fs !fs-ro !exec !net !try)
+  (let* ((sh (cat "h:" (str st)))
+         (gn (lambda ((fl i64)) -> str (cat "GRAD_NORM_MULTI " sh " 1.0 " (str fl) " 1 h:" (str (muh4-g (nth 0 hs))))))
+         (_off (ok! "plan cgraph off" (rt/rt-set-plan-cgraph sess nil)))
+         (pe (ok! "eager plan" (rt/rt-plan-create sess 0 nil (list (muon-line sh "0.5 0.9 5 1e-7 0.01 40" hs ts)))))
+         (_e1 (ok! "eager run 1" (rt/rt-plan-run sess pe nil nil)))
+         (l0 (len (log-from log 0)))
+         (_e2 (ok! "eager run 2" (rt/rt-plan-run sess pe nil nil)))
+         (_e3 (ok! "eager run 3" (rt/rt-plan-run sess pe nil nil)))
+         (eg (log-from log l0))
+         (pn (ok! "no-finalize plan" (rt/rt-plan-create sess 0 nil (list (funcall gn 2)))))
+         (_n0 (ok! "eager GRAD_NORM_MULTI NO_FINALIZE partials" (rt/rt-plan-run sess pn nil nil)))
+         (pm (ok! "Muon-only plan" (rt/rt-plan-create sess 0 nil (list (muon-line sh "0.5 0.9 5 1e-7 0.0 1" hs ts)))))
+         (_n (err! "eager Muon USE_NORM after NO_FINALIZE partials" (rt/rt-plan-run sess pm nil nil)))
+         (pf (ok! "finalized plan" (rt/rt-plan-create sess 0 nil (list (funcall gn 0) (muon-line sh "0.5 0.9 5 1e-7 0.0 1" hs ts)))))
+         (_f (ok! "eager GRAD_NORM + Muon USE_NORM" (rt/rt-plan-run sess pf nil nil)))
+         (_m (err! "eager Muon-only USE_NORM rerun: the round was consumed" (rt/rt-plan-run sess pm nil nil)))
+         (aw (list (up! sess (prand 8 721 1.0 nil) nil) (up! sess (prand 8 722 1.0 nil) nil) (up! sess (f64-vec-make 8 0.0) nil)
+                   (up! sess (f64-vec-make 8 0.0) nil)))
+         (ph (ok! "hybrid plan" (rt/rt-plan-create sess 0 nil
+               (list (funcall gn 0) (muon-line sh "0.5 0.9 5 1e-7 0.0 65" hs ts)
+                     (cat "ADAMW_MULTI_STEP " sh " 0.001 0.9 0.999 1e-8 0.0 1 1 h:" (str (nth 0 aw)) " h:" (str (nth 1 aw))
+                          " h:" (str (nth 2 aw)) " h:" (str (nth 3 aw)))))))
+         (_h (ok! "eager GRAD_NORM -> Muon (USE_NORM | NO_ADVANCE) -> ADAMW_MULTI_STEP (USE_NORM)" (rt/rt-plan-run sess ph nil nil)))
+         (_hm (err! "eager Muon USE_NORM after AdamW consumed the hybrid round" (rt/rt-plan-run sess pm nil nil)))
+         (_on (ok! "plan cgraph on" (rt/rt-set-plan-cgraph sess t)))
+         (pg (ok! "graph round plan" (rt/rt-plan-create sess 0 nil (list (funcall gn 0) (muon-line sh "0.5 0.9 5 1e-7 0.0 9" hs ts)))))
+         (_g1 (ok! "graph run 1" (rt/rt-plan-run sess pg nil nil)))
+         (_g2 (ok! "graph run 2" (rt/rt-plan-run sess pg nil nil)))
+         (_g3 (ok! "graph run 3 (replay with rounds_prepare)" (rt/rt-plan-run sess pg nil nil)))
+         (pn1 (ok! "graph norm plan" (rt/rt-plan-create sess 0 nil (list (funcall gn 0)))))
+         (pmg (ok! "graph Muon-only plan" (rt/rt-plan-create sess 0 nil (list (muon-line sh "0.5 0.9 5 1e-7 0.0 1" hs ts)))))
+         (_c0 (ok! "graph GRAD_NORM_MULTI" (rt/rt-plan-run sess pn1 nil nil)))
+         (_c1 (ok! "graph Muon-only USE_NORM run 1 (capture) consumes the round" (rt/rt-plan-run sess pmg nil nil)))
+         (_c2 (err! "graph Muon-only USE_NORM replay without a fresh GRAD_NORM_MULTI" (rt/rt-plan-run sess pmg nil nil)))
+         (_c3 (ok! "graph GRAD_NORM_MULTI again" (rt/rt-plan-run sess pn1 nil nil)))
+         (_c4 (ok! "graph Muon-only USE_NORM replay on the fresh round" (rt/rt-plan-run sess pmg nil nil))))
+    (check! (cat "eager reruns: 2 x 18 launches, 0 blob re-uploads (O(K) compare hit): launches " (str (count-sub eg "cuLaunchKernel"))
+                 " HtoD " (str (count-sub eg "cuMemcpyHtoD")))
+            (and (fx= (count-sub eg "cuLaunchKernel") 36) (fx= (count-sub eg "cuMemcpyHtoD") 0)))
+    (ok! "free pe" (rt/rt-plan-free sess pe)) (ok! "free pn" (rt/rt-plan-free sess pn)) (ok! "free pf" (rt/rt-plan-free sess pf))
+    (ok! "free pm" (rt/rt-plan-free sess pm)) (ok! "free pg" (rt/rt-plan-free sess pg)) (ok! "free ph" (rt/rt-plan-free sess ph))
+    (ok! "free pn1" (rt/rt-plan-free sess pn1)) (ok! "free pmg" (rt/rt-plan-free sess pmg))
+    (mock-step-ceiling! sess st hs ts)
+    t))
+
+;; Gate 6c: Muon never reads or advances the f32 AdamW step, so with the state restored at step = 2^24 (0x4b800000) an
+;; LR_FROM_STATE Muon graph and a GRAD_NORM + USE_NORM Muon graph capture and replay (no 2^24 ceiling check).
+(def- mock-step-ceiling! ((sess rt/RtSession) (st i64) (hs (list MuH4)) (ts (list MuTen))) -> bool (!io !fs !fs-ro !exec !net !try)
+  (let* ((toks (s/split-ws (s/trim (ok! "dump" (opt/optim-state-dump! sess st)))))
+         (st24 (ok! "st24" (opt/optim-state-new! sess 1.0 2.0 0.5 100)))
+         (_rs (ok! "restore at step 2^24" (opt/optim-state-restore! sess st24 (string-join (cons "4b800000" (cdr toks)) " "))))
+         (sh (cat "h:" (str st24)))
+         (_on (ok! "plan cgraph on" (rt/rt-set-plan-cgraph sess t)))
+         (pl (ok! "LR_FROM_STATE graph plan" (rt/rt-plan-create sess 0 nil (list (muon-line sh "0.5 0.9 5 1e-7 0.0 32" hs ts)))))
+         (pn (ok! "USE_NORM graph plan" (rt/rt-plan-create sess 0 nil
+               (list (cat "GRAD_NORM_MULTI " sh " 1.0 0 1 h:" (str (muh4-g (nth 0 hs)))) (muon-line sh "0.5 0.9 5 1e-7 0.0 33" hs ts))))))
+    (ok! "LR_FROM_STATE graph run 1 (capture) at step 2^24" (rt/rt-plan-run sess pl nil nil))
+    (ok! "LR_FROM_STATE graph replay 1 at step 2^24" (rt/rt-plan-run sess pl nil nil))
+    (ok! "LR_FROM_STATE graph replay 2 at step 2^24" (rt/rt-plan-run sess pl nil nil))
+    (ok! "GRAD_NORM + USE_NORM graph run 1 (capture) at step 2^24" (rt/rt-plan-run sess pn nil nil))
+    (ok! "GRAD_NORM + USE_NORM graph replay 1 at step 2^24" (rt/rt-plan-run sess pn nil nil))
+    (ok! "GRAD_NORM + USE_NORM graph replay 2 at step 2^24" (rt/rt-plan-run sess pn nil nil))
+    (check! "restored step stays 2^24 (Muon never advances it)"
+            (equal (car (s/split-ws (s/trim (ok! "dump2" (opt/optim-state-dump! sess st24))))) "4b800000"))
+    (ok! "free pl" (rt/rt-plan-free sess pl)) (ok! "free pn" (rt/rt-plan-free sess pn))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Entry point
+;; ---------------------------------------------------------------------------
+
+;; Runs all 6 gates.
+(def main () -> i64 (!io !fs !fs-ro !exec !net !try)
+  (let* ((mods (sh/with-temp-dir "m39_muon_" (lambda ((d str)) -> (list str) (gate-emit! d))))
+         (ls (sh/with-temp-dir "m39_muon_leaf_" (lambda ((d str)) -> (list (list str)) (gate-leaf! d))))
+         (_g4 (gate-interp! mods ls))
+         (_g5 (gate-cpu!))
+         (_g6 (sh/with-temp-dir "m39_muon_mock_" (lambda ((d str)) -> bool (gate-mock! d)))))
+    (print "M39_PLAN_MUON_MULTI_PASS")
+    0))

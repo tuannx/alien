@@ -1,0 +1,567 @@
+;;; ext/ml/kernels/rt_w8b_cuda_core_leaves_b.aln -- Wave 8B freestanding Typed Alien-S leaves
+;;; for ext/ml/rt_cuda_streams.h (stream resolution, comm-stream & capture-stream collection,
+;;; parked-list growth, streams shutdown handle extraction, direct RtSlot handle resolution,
+;;; bucket ring preparation, unified 25-verb dispatch parser/validator, flat handle-list parsing,
+;;; and direct RtCudaStreamsState collective/event/stream state mutations).
+;;;
+;;; All struct sizes and field offsets are pinned by _Static_assert in ext/ml/rt_cuda_streams.h.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln --strict-unpriv --visibility hidden.
+
+;; Shared C ABI struct layouts pinned by _Static_assert in ext/ml/rt_cuda_streams.h.
+(def xa-w8b-stm-layout-src ()
+  '(
+    ;; Snapshot of one RtDistGroup entry (32 B): nccl_comm_stream, timeout_ms, flags, pad.
+    ;; flags: b0=active, b1=foreign, b2=is_nccl, b3=(nccl_comm != NULL || aborted).
+    (struct-layout W8bDistGroupSnap
+      (comm_stream u64) (timeout_ms i64) (flags u64) (pad u64))
+
+    ;; Token span (8 B): byte offset and byte length into packed token buffer.
+    (struct-layout W8bTokSpan
+      (off u32) (slen u32))
+
+    ;; Exact ABI mirror of RtStmSlotDesc (48 B).
+    (struct-layout W8bStmSlotDesc
+      (dev_ptr i64) (numel i64) (nbytes i64) (dtype i64) (is_cuda i64) (present i64))))
+
+;; Private strict ASCII decimal parsers and comma scanner (0 .rodata, 0 relocs).
+(def xa-w8b-stm-prim-src ()
+  '(
+    ;; Parses strict unsigned ASCII decimal at buf[off..off+n) into out[out_off..out_off+8). Returns 1 ok, 0 fail.
+    (def- w8b_stm_parse_u64 ((buf (slice u8)) (off i64) (n i64) (out (slice u8 mut)) (out_off i64)) -> i64
+      (let ((bn i64 (len buf)) (on i64 (len out)))
+        (if (or (< bn 0) (< on 8) (< off 0) (<= n 0) (> n bn) (> off (- bn n))
+                (< out_off 0) (> out_off (- on 8)))
+          (return 0))
+        (let ((v i64 0) (i i64 0) (max_d10 i64 1844674407370955161))
+          (while (< i n)
+            (let ((d i64 (- (at buf (+ off i)) 48)))
+              (if (or (< d 0) (> d 9)) (return 0))
+              (if (or (u> v max_d10) (and (= v max_d10) (> d 5))) (return 0))
+              (set! v (+ (* v 10) d))
+              (set! i (+ i 1))))
+          (put-u64! out out_off v)
+          (return 1))))
+
+    ;; Parses strict signed int32 ASCII decimal (optional '-', no '+') into out[out_off..out_off+8) as sign-extended i64.
+    (def- w8b_stm_parse_i32 ((buf (slice u8)) (off i64) (n i64) (out (slice u8 mut)) (out_off i64)) -> i64
+      (let ((bn i64 (len buf)) (on i64 (len out)))
+        (if (or (< bn 0) (< on 8) (< off 0) (<= n 0) (> n bn) (> off (- bn n))
+                (< out_off 0) (> out_off (- on 8)))
+          (return 0))
+        (let ((neg i64 0) (i i64 0))
+          (if (= (at buf off) 45)
+            (progn (set! neg 1) (set! i 1) (if (>= i n) (return 0))))
+          (let ((v i64 0) (lim i64 (if (!= neg 0) 2147483648 2147483647)))
+            (while (< i n)
+              (let ((d i64 (- (at buf (+ off i)) 48)))
+                (if (or (< d 0) (> d 9)) (return 0))
+                (set! v (+ (* v 10) d))
+                (if (> v lim) (return 0))
+                (set! i (+ i 1))))
+            (put-u64! out out_off (if (!= neg 0) (- 0 v) v))
+            (return 1)))))
+
+    ;; Helper: parses token idx from tok_spans into out[out_off] as i32 (kind=0) or u64 (kind=1).
+    (def- w8b_stm_parse_tok ((tb (slice u8)) (sp (slice u8)) (idx i64) (kind i64)
+                             (out (slice u8 mut)) (out_off i64)) -> i64
+      (if (or (< idx 0) (> (shl (+ idx 1) 3) (len sp))) (return 0))
+      (let ((o i64 (field-get W8bTokSpan off sp (shl idx 3)))
+            (l i64 (field-get W8bTokSpan slen sp (shl idx 3))))
+        (if (= kind 0)
+          (return (call-leaf w8b_stm_parse_i32 tb o l out out_off))
+          (return (call-leaf w8b_stm_parse_u64 tb o l out out_off)))))
+
+    ;; Returns 1 iff token idx in tok_spans contains ASCII comma (44).
+    (def- w8b_stm_tok_has_comma ((tb (slice u8)) (sp (slice u8)) (idx i64)) -> i64
+      (let ((tbn i64 (len tb)) (spn i64 (len sp)))
+        (if (or (< tbn 0) (< idx 0) (> (shl (+ idx 1) 3) spn)) (return 0))
+        (let ((o i64 (field-get W8bTokSpan off sp (shl idx 3)))
+              (l i64 (field-get W8bTokSpan slen sp (shl idx 3))))
+          (if (or (< o 0) (< l 0) (> l tbn) (> o (- tbn l))) (return 0))
+          (let ((i i64 0))
+            (while (< i l)
+              (if (= (at tb (+ o i)) 44) (return 1))
+              (set! i (+ i 1)))
+            (return 0)))))
+
+    ;; Appends non-zero stream s into out[0..cnt) if not already present (max 34 entries). Returns new cnt.
+    (def- w8b_stm_push_uniq ((out (slice u8 mut)) (cnt i64) (cap i64) (s i64)) -> i64
+      (if (or (= s 0) (< cnt 0) (>= cnt cap)) (return cnt))
+      (let ((i i64 0))
+        (while (< i cnt)
+          (if (= (load-u64 out (shl i 3)) s) (return cnt))
+          (set! i (+ i 1)))
+        (put-u64! out (shl cnt 3) s)
+        (return (+ cnt 1))))))
+
+;; Stream resolution, comm/capture stream collection, parked growth, and shutdown handle extraction.
+(def xa-w8b-stm-pool-src ()
+  '(
+    ;; Resolves stream id sid against RtCudaStreamsState (3488 B).
+    ;; out (16 B): [0]=resolved_stream, [8]=lane_join_mask (16-bit mask for sid==-1 && !is_cap).
+    ;; Returns: 0=resolved_direct, 1=need_ensure_comm, 2=comm_ready_join_mask, -1=invalid_sid.
+    (def w8b_stm_resolve_plan ((ss (slice u8)) (sid i64) (cur_stream i64) (is_cap i64)
+                               (out (slice u8 mut))) -> i64
+      (if (or (< (len ss) 3488) (< (len out) 16)) (return -1))
+      (put-u64! out 0 0) (put-u64! out 8 0)
+      (if (= sid 0) (progn (put-u64! out 0 (load-u64 ss 56)) (return 0)))
+      (if (= sid -2) (progn (put-u64! out 0 cur_stream) (return 0)))
+      (if (and (>= sid 1) (< sid 16))
+        (if (!= (at ss (+ 200 sid)) 0)
+          (let ((s i64 (load-u64 ss (+ 72 (shl sid 3)))))
+            (if (!= s 0) (progn (put-u64! out 0 s) (return 0))))))
+      (if (= sid -1)
+        (let ((hc i64 (at ss 224)) (cs i64 (load-u64 ss 216)))
+          (if (or (= hc 0) (= cs 0)) (return 1))
+          (put-u64! out 0 cs)
+          (if (= is_cap 0)
+            (let ((mask i64 0) (i i64 0))
+              (while (< i 16)
+                (let ((ls i64 (load-u64 ss (+ 1456 (shl i 4)))))
+                  (if (and (!= ls 0) (!= ls cs)) (set! mask (bit-or mask (shl 1 i)))))
+                (set! i (+ i 1)))
+              (put-u64! out 8 mask)))
+          (return 2)))
+      (return -1))
+
+    ;; Collects all active comm streams (ss->comm_stream, ss->lanes[], active non-foreign dg_snap[]),
+    ;; plus has_nccl, max timeout_ms (default 5000), and NCCL abort_mask.
+    ;; ss may be empty (len 0) when st->streams_state == NULL; dg_snap is 16 * 32 B = 512 B.
+    ;; out_streams (>= 34 * 8 = 272 B), out_meta (>= 32 B): [0]=n_streams, [8]=has_nccl, [16]=timeout_ms, [24]=abort_mask.
+    (def w8b_stm_collect_comm ((ss (slice u8)) (dg_snap (slice u8))
+                               (out_streams (slice u8 mut)) (out_meta (slice u8 mut))) -> i64
+      (let ((sn i64 (len ss)) (dn i64 (len dg_snap)) (osn i64 (len out_streams)) (omn i64 (len out_meta)))
+        (if (or (< sn 0) (< dn 512) (< osn 272) (< omn 32)) (return -1))
+        (let ((cnt i64 0) (has_nccl i64 0) (tmo i64 0) (amask i64 0))
+          (if (>= sn 3488)
+            (let ((hc i64 (at ss 224)) (cs i64 (load-u64 ss 216)))
+              (if (and (!= hc 0) (!= cs 0))
+                (set! cnt (call-leaf w8b_stm_push_uniq out_streams cnt 34 cs)))
+              (let ((i i64 0))
+                (while (< i 16)
+                  (let ((ls i64 (load-u64 ss (+ 1456 (shl i 4)))))
+                    (if (!= ls 0)
+                      (set! cnt (call-leaf w8b_stm_push_uniq out_streams cnt 34 ls))))
+                  (set! i (+ i 1))))))
+          (let ((i i64 0))
+            (while (< i 16)
+              (let* ((go i64 (shl i 5))
+                     (fl i64 (field-get W8bDistGroupSnap flags dg_snap go))
+                     (act i64 (bit-and fl 1)) (forn i64 (bit-and (shr fl 1) 1))
+                     (nc i64 (bit-and (shr fl 2) 1)) (hc i64 (bit-and (shr fl 3) 1)))
+                (if (and (!= act 0) (= forn 0))
+                  (progn
+                    (let ((ps i64 (field-get W8bDistGroupSnap comm_stream dg_snap go)))
+                      (if (!= ps 0)
+                        (set! cnt (call-leaf w8b_stm_push_uniq out_streams cnt 34 ps))))
+                    (if (!= nc 0)
+                      (progn
+                        (set! amask (bit-or amask (shl 1 i)))
+                        (if (!= hc 0)
+                          (let ((gt i64 (field-get W8bDistGroupSnap timeout_ms dg_snap go)))
+                            (set! has_nccl 1)
+                            (if (> gt tmo) (set! tmo gt)))))))))
+              (set! i (+ i 1))))
+          (if (<= tmo 0) (set! tmo 5000))
+          (put-u64! out_meta 0 cnt)
+          (put-u64! out_meta 8 has_nccl)
+          (put-u64! out_meta 16 tmo)
+          (put-u64! out_meta 24 amask)
+          (return cnt))))
+
+    ;; Collects raw streams for rt_streams_rejoin_captured (mode=0) or rt_streams_cleanup_unjoined (mode=1).
+    ;; hdr (40 B): [0]=origin, [8]=cur, [16]=aux, [24]=nvfp4_aux, [32]=cap_origin_sid.
+    ;; Mode 1 also restores ss->active_sid = cap_origin_sid when ss is non-empty. Returns nr count.
+    (def w8b_stm_collect_cap_streams ((ss (slice u8 mut)) (hdr (slice u8)) (mode i64)
+                                      (out_raw (slice u8 mut))) -> i64
+      (let ((sn i64 (len ss)) (hn i64 (len hdr)) (on i64 (len out_raw)))
+        (if (or (< sn 0) (< hn 40) (< on 0)) (return 0))
+        (let ((cap i64 (shr on 3)) (nr i64 0))
+          (if (= mode 0)
+            (if (< nr cap) (progn (put-u64! out_raw (shl nr 3) (load-u64 hdr 8)) (set! nr (+ nr 1))))
+            (let ((k i64 0))
+              (while (and (< k 4) (< nr cap))
+                (put-u64! out_raw (shl nr 3) (load-u64 hdr (shl k 3)))
+                (set! nr (+ nr 1)) (set! k (+ k 1)))))
+          (if (>= sn 3488)
+            (progn
+              (if (< nr cap) (progn (put-u64! out_raw (shl nr 3) (load-u64 ss 56)) (set! nr (+ nr 1))))
+              (let ((i i64 1))
+                (while (< i 16)
+                  (if (and (!= (at ss (+ 200 i)) 0) (< nr cap))
+                    (progn (put-u64! out_raw (shl nr 3) (load-u64 ss (+ 72 (shl i 3)))) (set! nr (+ nr 1))))
+                  (set! i (+ i 1))))
+              (if (and (!= (at ss 224) 0) (< nr cap))
+                (progn (put-u64! out_raw (shl nr 3) (load-u64 ss 216)) (set! nr (+ nr 1))))
+              (if (= mode 1)
+                (progn
+                  (if (< nr cap) (progn (put-u64! out_raw (shl nr 3) (load-u64 ss 232)) (set! nr (+ nr 1))))
+                  (if (< nr cap) (progn (put-u64! out_raw (shl nr 3) (load-u64 ss 240)) (set! nr (+ nr 1))))
+                  (let ((j i64 0))
+                    (while (< j 16)
+                      (if (< nr cap)
+                        (progn (put-u64! out_raw (shl nr 3) (load-u64 ss (+ 1456 (shl j 4)))) (set! nr (+ nr 1))))
+                      (set! j (+ j 1))))
+                  (put-u32! ss 64 (bit-and (load-u64 hdr 32) 4294967295))))))
+          (return nr))))
+
+    ;; Overflow-safe parked-list capacity planner: returns 0 (fits), >0 (new_cap), or -1 (overflow/bad).
+    (def w8b_stm_park_grow ((cur_len i64) (cur_cap i64)) -> i64
+      (if (or (< cur_len 0) (< cur_cap 0) (> cur_len cur_cap)) (return -1))
+      (if (< cur_len cur_cap) (return 0))
+      (if (> cur_cap 1073741823) (return -1))
+      (return (if (> cur_cap 0) (shl cur_cap 1) 64)))))
+
+;; Streams shutdown handle collector (streams, events, device ptrs, pinned/malloc host meta, bucket_mod).
+(def xa-w8b-stm-shut-src ()
+  '(
+    ;; Extracts all live CUDA/host handles from RtCudaStreamsState (3488 B) and resets fields in-place.
+    ;; out_buf (1792 B = 224 * u64) partitioned into fixed slots:
+    ;;   [0..35)   streams (u64[35])        off 0
+    ;;   [35..140) events (u64[105])        off 280
+    ;;   [140..158) dev_ptrs (u64[18])      off 1120
+    ;;   [158..174) host_cu (u64[16])       off 1264
+    ;;   [174..192) host_defer (u64[18])    off 1392
+    ;;   [192..208) host_free (u64[16])     off 1536
+    ;;   [208]      bucket_mod_unload       off 1664
+    ;; out_hdr (64 B): [0]=n_st, [8]=n_ev, [16]=n_dp, [24]=n_hcu, [32]=n_hdef, [40]=n_hfree, [48]=bmod_un, [56]=default_s.
+    (def w8b_stm_shutdown_collect ((ss (slice u8 mut)) (loaded i64) (cap_blk i64)
+                                   (out_hdr (slice u8 mut)) (out_buf (slice u8 mut))) -> i64
+      (if (or (< (len ss) 3488) (< (len out_hdr) 64) (< (len out_buf) 1792)) (return -1))
+      (let ((nst i64 0) (nev i64 0) (ndp i64 0) (nhcu i64 0) (nhdef i64 0) (nhfr i64 0) (bmod i64 0))
+        (put-u64! out_hdr 56 (load-u64 ss 56))
+        (if (!= loaded 0)
+          (let ((cs i64 (load-u64 ss 216)) (i i64 0))
+            (while (< i 16)
+              (let ((ls i64 (load-u64 ss (+ 1456 (shl i 4)))) (lev i64 (load-u64 ss (+ 1712 (shl i 3)))))
+                (if (and (!= ls 0) (!= ls cs)) (progn (put-u64! out_buf (shl nst 3) ls) (set! nst (+ nst 1))))
+                (put-u64! ss (+ 1456 (shl i 4)) 0) (put-u64! ss (+ 1464 (shl i 4)) 0)
+                (if (!= lev 0) (progn (put-u64! out_buf (+ 280 (shl nev 3)) lev) (set! nev (+ nev 1))))
+                (put-u64! ss (+ 1712 (shl i 3)) 0))
+              (set! i (+ i 1)))
+            (let ((r0 i64 (load-u64 ss 2424)) (r1 i64 (load-u64 ss 2432)))
+              (if (!= r0 0) (progn (put-u64! out_buf (+ 280 (shl nev 3)) r0) (set! nev (+ nev 1))))
+              (if (!= r1 0) (progn (put-u64! out_buf (+ 280 (shl nev 3)) r1) (set! nev (+ nev 1))))
+              (put-u64! ss 2424 0) (put-u64! ss 2432 0))
+            (if (!= (at ss 224) 0)
+              (progn
+                (if (!= cs 0) (progn (put-u64! out_buf (shl nst 3) cs) (set! nst (+ nst 1))))
+                (put-u64! ss 216 0) (put! ss 224 0)))
+            (let ((si i64 1))
+              (while (< si 16)
+                (if (!= (at ss (+ 200 si)) 0)
+                  (let ((us i64 (load-u64 ss (+ 72 (shl si 3)))))
+                    (if (!= us 0) (progn (put-u64! out_buf (shl nst 3) us) (set! nst (+ nst 1))))
+                    (put-u64! ss (+ 72 (shl si 3)) 0) (put! ss (+ 200 si) 0)))
+                (set! si (+ si 1))))
+            (let ((h2 i64 (load-u64 ss 232)) (d2 i64 (load-u64 ss 240)))
+              (if (!= h2 0) (progn (put-u64! out_buf (shl nst 3) h2) (set! nst (+ nst 1))))
+              (if (!= d2 0) (progn (put-u64! out_buf (shl nst 3) d2) (set! nst (+ nst 1))))
+              (put-u64! ss 232 0) (put-u64! ss 240 0))
+            (let ((ci i64 0))
+              (while (< ci 4)
+                (let ((ce i64 (load-u64 ss (+ 248 (shl ci 3)))))
+                  (if (!= ce 0) (progn (put-u64! out_buf (+ 280 (shl nev 3)) ce) (set! nev (+ nev 1))))
+                  (put-u64! ss (+ 248 (shl ci 3)) 0))
+                (set! ci (+ ci 1))))
+            (put! ss 280 0)
+            (let ((ei i64 1))
+              (while (< ei 64)
+                (if (!= (at ss (+ 800 ei)) 0)
+                  (let ((ev i64 (load-u64 ss (+ 288 (shl ei 3)))))
+                    (if (!= ev 0) (progn (put-u64! out_buf (+ 280 (shl nev 3)) ev) (set! nev (+ nev 1))))
+                    (put-u64! ss (+ 288 (shl ei 3)) 0)
+                    (put! ss (+ 800 ei) 0) (put! ss (+ 864 ei) 0)))
+                (set! ei (+ ei 1))))
+            (let ((ri i64 0))
+              (while (< ri 16)
+                (let ((me i64 (load-u64 ss (+ 1288 (shl ri 3))))
+                      (dm i64 (load-u64 ss (+ 1160 (shl ri 3))))
+                      (pm i64 (load-u64 ss (+ 1016 (shl ri 3))))
+                      (isp i64 (at ss (+ 1144 ri))))
+                  (if (!= me 0) (progn (put-u64! out_buf (+ 280 (shl nev 3)) me) (set! nev (+ nev 1))))
+                  (put-u64! ss (+ 1288 (shl ri 3)) 0)
+                  (if (and (!= dm 0) (= cap_blk 0)) (progn (put-u64! out_buf (+ 1120 (shl ndp 3)) dm) (set! ndp (+ ndp 1))))
+                  (put-u64! ss (+ 1160 (shl ri 3)) 0)
+                  (if (!= pm 0)
+                    (if (!= isp 0)
+                      (if (= cap_blk 0)
+                        (progn (put-u64! out_buf (+ 1264 (shl nhcu 3)) pm) (set! nhcu (+ nhcu 1)))
+                        (progn (put-u64! out_buf (+ 1392 (shl nhdef 3)) pm) (set! nhdef (+ nhdef 1))))
+                      (progn (put-u64! out_buf (+ 1536 (shl nhfr 3)) pm) (set! nhfr (+ nhfr 1)))))
+                  (put-u64! ss (+ 1016 (shl ri 3)) 0)
+                  (put! ss (+ 1144 ri) 0) (put! ss (+ 1416 ri) 0))
+                (set! ri (+ ri 1))))
+            (put! ss 1436 0)
+            (let ((fb i64 (load-u64 ss 1000)) (bm i64 (load-u64 ss 928)))
+              (if (and (!= fb 0) (= cap_blk 0)) (progn (put-u64! out_buf (+ 1120 (shl ndp 3)) fb) (set! ndp (+ ndp 1))))
+              (put-u64! ss 1000 0) (put-u64! ss 1008 0)
+              (if (!= bm 0)
+                (if (= cap_blk 0) (set! bmod bm)
+                  (progn (put-u64! out_buf (+ 1392 (shl nhdef 3)) bm) (set! nhdef (+ nhdef 1)))))
+              (put-u64! ss 928 0)))
+          (let ((ri i64 0))
+            (while (< ri 16)
+              (let ((pm i64 (load-u64 ss (+ 1016 (shl ri 3)))) (isp i64 (at ss (+ 1144 ri))))
+                (if (and (!= pm 0) (= isp 0))
+                  (progn (put-u64! out_buf (+ 1536 (shl nhfr 3)) pm) (set! nhfr (+ nhfr 1))
+                         (put-u64! ss (+ 1016 (shl ri 3)) 0))))
+              (set! ri (+ ri 1)))))
+        (put-u64! out_hdr 0 nst) (put-u64! out_hdr 8 nev) (put-u64! out_hdr 16 ndp)
+        (put-u64! out_hdr 24 nhcu) (put-u64! out_hdr 32 nhdef) (put-u64! out_hdr 40 nhfr)
+        (put-u64! out_hdr 48 bmod) (put-u64! out_buf 1664 bmod)
+        (return 1)))))
+
+;; Direct RtSlot handle resolution, bucket ring preparation, flat u64 parsing, and collective state ops.
+(def xa-w8b-stm-coll-src ()
+  '(
+    ;; Resolves n handles directly against st->slots[0..32768) (224 B stride), updating last_use_epoch on CUDA slots,
+    ;; and writes slot indices into out_idx (u32[n]) and packed RtStmSlotDesc (48 B * n) into out_desc.
+    ;; Returns n on success or -1 on invalid bounds.
+    (def w8b_stm_resolve_slots ((slots (slice u8 mut)) (handles (slice u8)) (n i64) (comp_epoch i64)
+                                (out_idx (slice u8 mut)) (out_desc (slice u8 mut))) -> i64
+      (if (or (< (len slots) 7340032) (< n 0) (> n 1024)
+              (< (len handles) (shl n 3)) (< (len out_idx) (shl n 2)) (< (len out_desc) (* n 48)))
+        (return -1))
+      (let ((ep i64 (if (!= comp_epoch 0) comp_epoch 1)) (i i64 0))
+        (while (< i n)
+          (let* ((h i64 (load-u64 handles (shl i 3)))
+                 (sl i64 (bit-and h 32767)) (gn i64 (shr h 15))
+                 (doff i64 (* i 48)) (ok i64 0))
+            (if (and (> sl 0) (!= gn 0))
+              (let ((so i64 (* sl 224)))
+                (if (and (!= (at slots so) 0) (= (load-u64 slots (+ so 8)) gn) (= (at slots (+ so 56)) 0))
+                  (let ((isc i64 (at slots (+ so 48))))
+                    (if (!= isc 0) (put-u64! slots (+ so 160) ep))
+                    (put-u32! out_idx (shl i 2) (bit-and sl 4294967295))
+                    (field-put! W8bStmSlotDesc dev_ptr out_desc doff (load-u64 slots (+ so 104)))
+                    (field-put! W8bStmSlotDesc numel out_desc doff (load-u64 slots (+ so 24)))
+                    (field-put! W8bStmSlotDesc nbytes out_desc doff (load-u64 slots (+ so 32)))
+                    (field-put! W8bStmSlotDesc dtype out_desc doff (load-u32 slots (+ so 20)))
+                    (field-put! W8bStmSlotDesc is_cuda out_desc doff (if (!= isc 0) 1 0))
+                    (field-put! W8bStmSlotDesc present out_desc doff 1)
+                    (set! ok 1)))))
+            (if (= ok 0)
+              (progn
+                (put-u32! out_idx (shl i 2) 0)
+                (put-u64! out_desc doff 0) (put-u64! out_desc (+ doff 8) 0)
+                (put-u64! out_desc (+ doff 16) 0) (put-u64! out_desc (+ doff 24) 0)
+                (put-u64! out_desc (+ doff 32) 0) (put-u64! out_desc (+ doff 40) 0))))
+          (set! i (+ i 1)))
+        (return n)))
+
+    ;; Advances bucket metadata ring slot and builds info[3 + 3*m] directly from st->slots + pair indices.
+    ;; idx_buf: u32[2*n] interleaved (in_idx[k], out_idx[k]); ne_idx: u32[m]; bp: RtStmBucketPlan (64 B).
+    ;; io (40 B): [0]=has_htod_async(in), [8]=n_pairs(in), [16]=out_ridx, [24]=out_flags(b0=need_drain,b1=in_flight,b2=async_meta), [32]=out_info_bytes.
+    (def w8b_stm_bucket_ring_prep ((ss (slice u8 mut)) (slots (slice u8)) (idx_buf (slice u8))
+                                   (ne_idx (slice u8)) (bp (slice u8)) (io (slice u8 mut))
+                                   (info_out (slice u8 mut))) -> i64
+      (if (or (< (len ss) 3488) (< (len slots) 7340032) (< (len bp) 64) (< (len io) 40)) (return -1))
+      (let* ((m i64 (load-u64 bp 0)) (np i64 (load-u64 io 8))
+             (ridx i64 (sar (shl (load-u32 ss 1432) 32) 32)))
+        (if (or (< m 1) (> m 512) (< np m) (> np 512) (< ridx 0) (>= ridx 16)
+                (< (len idx_buf) (shl np 3)) (< (len ne_idx) (shl m 2))
+                (< (len info_out) (shl (+ 3 (* m 3)) 3)))
+          (return -1))
+        (let* ((nd i64 (if (!= (at ss 1437) 0) 1 0))
+               (ifl i64 (if (!= (at ss (+ 1416 ridx)) 0) 1 0))
+               (am i64 (if (and (!= (at ss (+ 1144 ridx)) 0) (!= (load-u64 io 0) 0)) 1 0))
+               (fb i64 (load-u64 ss 1000)))
+          (put-u64! info_out 0 m)
+          (put-u64! info_out 8 (load-u64 bp 32))
+          (put-u64! info_out 16 (bit-or (load-u64 bp 40) fb))
+          (let ((i i64 0))
+            (while (< i m)
+              (let ((k i64 (load-u32 ne_idx (shl i 2))))
+                (if (or (< k 0) (>= k np)) (return -1))
+                (let ((si i64 (load-u32 idx_buf (shl k 3)))
+                      (so i64 (load-u32 idx_buf (+ (shl k 3) 4))))
+                  (if (or (<= si 0) (>= si 32768) (<= so 0) (>= so 32768)) (return -1))
+                  (let ((bi i64 (shl (+ 3 (* i 3)) 3)))
+                    (put-u64! info_out bi (load-u64 slots (+ (* si 224) 104)))
+                    (put-u64! info_out (+ bi 8) (load-u64 slots (+ (* so 224) 104)))
+                    (put-u64! info_out (+ bi 16) (load-u64 slots (+ (* si 224) 32))))))
+              (set! i (+ i 1))))
+          (put-u64! io 16 ridx)
+          (put-u64! io 24 (bit-or nd (bit-or (shl ifl 1) (shl am 2))))
+          (put-u64! io 32 (shl (+ 3 (* m 3)) 3))
+          (put-u32! ss 1432 (bit-and (+ ridx 1) 15))
+          (return 0))))
+
+    ;; Parses n flat decimal u64 handle tokens (tok_spans[0..n)) into out_u64[0..n). Returns 0 ok, or -(i+1) on bad token i.
+    (def w8b_stm_parse_flat_u64s ((tok_bytes (slice u8)) (tok_spans (slice u8)) (n i64)
+                                  (out_u64 (slice u8 mut))) -> i64
+      (if (or (< n 1) (> n 512) (< (len tok_spans) (shl n 3)) (< (len out_u64) (shl n 3))) (return -1))
+      (let ((i i64 0))
+        (while (< i n)
+          (if (= (call-leaf w8b_stm_parse_tok tok_bytes tok_spans i 1 out_u64 (shl i 3)) 0)
+            (return (- 0 (+ i 1))))
+          (set! i (+ i 1)))
+        (return 0)))
+
+    ;; Direct RtCudaStreamsState collective / stream / event state validator & mutator.
+    ;; op: 0=check_ev_pair(a0=wait,a1=done), 1=lane_bump(a0=pg_id)->out[0]=lane_s,
+    ;;     2=stream_create(a0=sid,a1=s), 3=stream_free(a0=sid)->out[0]=old_s,
+    ;;     4=event_create(a0=eid,a1=ev), 5=event_free(a0=eid)->out[0]=old_ev,
+    ;;     6=check_ev_elapsed(a0=e1,a1=e2).
+    (def w8b_stm_coll_state_op ((ss (slice u8 mut)) (op i64) (a0 i64) (a1 i64)
+                                (out (slice u8 mut))) -> i64
+      (if (or (< (len ss) 3488) (< (len out) 8)) (return -1))
+      (if (= op 0)
+        (progn
+          (if (!= a0 0)
+            (if (or (< a0 1) (>= a0 64) (= (at ss (+ 800 a0)) 0) (= (load-u64 ss (+ 288 (shl a0 3))) 0)) (return -1)))
+          (if (!= a1 0)
+            (if (or (< a1 1) (>= a1 64) (= (at ss (+ 800 a1)) 0) (= (load-u64 ss (+ 288 (shl a1 3))) 0)) (return -2)))
+          (return 0)))
+      (if (= op 1)
+        (progn
+          (if (or (< a0 0) (>= a0 16)) (return -1))
+          (put-u64! ss 1840 (+ (load-u64 ss 1840) 1))
+          (put-u64! ss (+ 1464 (shl a0 4)) (+ (load-u64 ss (+ 1464 (shl a0 4))) 1))
+          (let ((ls i64 (load-u64 ss (+ 1456 (shl a0 4)))))
+            (put-u64! out 0 (if (!= ls 0) ls (load-u64 ss 216)))
+            (return 0))))
+      (if (= op 2)
+        (progn
+          (if (or (< a0 1) (>= a0 16)) (return -1))
+          (put-u64! ss (+ 72 (shl a0 3)) a1) (put! ss (+ 200 a0) 1)
+          (return 0)))
+      (if (= op 3)
+        (progn
+          (if (or (< a0 1) (>= a0 16) (= (at ss (+ 200 a0)) 0)) (return -1))
+          (put-u64! out 0 (load-u64 ss (+ 72 (shl a0 3))))
+          (put-u64! ss (+ 72 (shl a0 3)) 0) (put! ss (+ 200 a0) 0)
+          (if (= (sar (shl (load-u32 ss 64) 32) 32) a0) (put-u32! ss 64 0))
+          (return 0)))
+      (if (= op 4)
+        (progn
+          (if (or (< a0 1) (>= a0 64)) (return -1))
+          (put-u64! ss (+ 288 (shl a0 3)) a1) (put! ss (+ 800 a0) 1) (put! ss (+ 864 a0) 0)
+          (put-u32! ss (+ 3232 (shl a0 2)) 4294967295) (put-u64! ss (+ 2720 (shl a0 3)) 0)
+          (return 0)))
+      (if (= op 5)
+        (progn
+          (if (or (< a0 1) (>= a0 64) (= (at ss (+ 800 a0)) 0)) (return -1))
+          (put-u64! out 0 (load-u64 ss (+ 288 (shl a0 3))))
+          (put-u64! ss (+ 288 (shl a0 3)) 0) (put! ss (+ 800 a0) 0) (put! ss (+ 864 a0) 0)
+          (put-u32! ss (+ 3232 (shl a0 2)) 4294967295) (put-u64! ss (+ 2720 (shl a0 3)) 0)
+          (return 0)))
+      (if (= op 6)
+        (if (or (< a0 1) (>= a0 64) (= (at ss (+ 800 a0)) 0) (= (at ss (+ 864 a0)) 0)
+                (< a1 1) (>= a1 64) (= (at ss (+ 800 a1)) 0) (= (at ss (+ 864 a1)) 0))
+          (return -1) (return 0)))
+      (return -1))))
+
+;; Unified 25-verb argument parser & preflight validator for rt_cuda_streams_try_dispatch.
+(def xa-w8b-stm-disp-src ()
+  '(
+    ;; Parses header tokens for bucket verbs vid 18..21 (private helper keeping dispatch <= 150 LOC).
+    ;; out (112 B): [0..32)=a0..a3, [32..80)=h0..h5, [80]=csv, [88]=hdr, [96]=two_lists, [104]=has_op.
+    (def- w8b_stm_parse_bucket ((vid i64) (ntoks i64) (tb (slice u8)) (sp (slice u8))
+                                (out (slice u8 mut))) -> i64
+      (let* ((has_op i64 (if (!= vid 20) 1 0))
+             (two i64 (if (!= vid 18) 1 0))
+             (hdr i64 (if (!= has_op 0) 8 7))
+             (min_t i64 (+ hdr (if (!= two 0) 2 1)))
+             (wi i64 (if (!= has_op 0) 2 1)))
+        (if (or (< ntoks min_t)
+                (= (call-leaf w8b_stm_parse_tok tb sp 0 0 out 0) 0)
+                (= (call-leaf w8b_stm_parse_tok tb sp wi 0 out 8) 0)
+                (= (call-leaf w8b_stm_parse_tok tb sp (+ wi 1) 0 out 16) 0)
+                (= (call-leaf w8b_stm_parse_tok tb sp (+ wi 2) 0 out 24) 0))
+          (return -1))
+        (let ((n i64 (load-u64 out 24)))
+          (if (or (< n 1) (> n 512)) (return -2))
+          (let* ((hi i64 (- hdr 3))
+                 (c0 i64 (call-leaf w8b_stm_tok_has_comma tb sp hi))
+                 (c1 i64 (if (!= two 0) (call-leaf w8b_stm_tok_has_comma tb sp (+ hi 1)) 0))
+                 (csv i64 (if (!= two 0)
+                            (if (and (= ntoks (+ hdr 2)) (or (= n 1) (and (!= c0 0) (!= c1 0)))) 1 0)
+                            (if (and (= ntoks (+ hdr 1)) (or (= n 1) (!= c0 0))) 1 0))))
+            (if (and (= csv 0) (!= ntoks (+ hdr (if (!= two 0) (shl n 1) n)))) (return -1))
+            (put-u64! out 80 csv) (put-u64! out 88 hdr) (put-u64! out 96 two) (put-u64! out 104 has_op)
+            (return 0)))))
+
+    ;; Unified parser and preflight validator for all 25 stream/event/NCCL dispatch verbs.
+    ;; tok_spans holds spans for toks[3..min(ntoks, 12)) (index 0 == toks[3]).
+    ;; flags: b0=is_cap, b1=aux_forked, b2=is_cuda_loaded, b3=poisoned.
+    ;; out (112 B): [0..32)=a0..a3, [32..80)=h0..h5, [80]=csv, [88]=hdr, [96]=two_lists, [104]=has_op.
+    ;; Returns: 0=ok, -1=ERR_PARSE, -2=ERR_INVALID_ARG, -3=ERR_UNSUPPORTED, -4=ERR_NO_CUDA, -5=ERR_SESSION_POISONED.
+    (def w8b_stm_dispatch_parse ((vid i64) (ntoks i64) (tok_bytes (slice u8)) (tok_spans (slice u8))
+                                 (flags i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len tok_bytes) 0) (< (len tok_spans) 0) (< (len out) 112)) (return -1))
+      (let ((z i64 0)) (while (< z 112) (put-u64! out z 0) (set! z (+ z 8))))
+      (let ((ic i64 (bit-and flags 1)) (af i64 (bit-and (shr flags 1) 1))
+            (cu i64 (bit-and (shr flags 2) 1)) (po i64 (bit-and (shr flags 3) 1)))
+        (if (or (= vid 1) (= vid 7))
+          (progn
+            (if (or (< ntoks 3) (> ntoks 4)) (return -1))
+            (if (= ntoks 4)
+              (if (= (call-leaf w8b_stm_parse_tok tok_bytes tok_spans 0 0 out 0) 0) (return -1)))
+            (if (and (= vid 7) (< (load-u64 out 0) 0)) (return -1))
+            (return 0)))
+        (if (or (= vid 2) (= vid 3) (= vid 5) (= vid 6) (= vid 10) (= vid 12))
+          (progn
+            (if (or (!= ntoks 4) (= (call-leaf w8b_stm_parse_tok tok_bytes tok_spans 0 0 out 0) 0)) (return -1))
+            (if (and (= vid 3) (< (load-u64 out 0) 0)) (return -1))
+            (if (and (= vid 2) (or (!= ic 0) (!= af 0))) (return -2))
+            (if (and (= vid 3) (or (= ic 0) (!= af 0))) (return -2))
+            (if (and (or (= vid 6) (= vid 12)) (!= ic 0)) (return -2))
+            (return 0)))
+        (if (= vid 4) (return (if (= ntoks 3) 0 -1)))
+        (if (or (= vid 8) (= vid 9) (= vid 11))
+          (if (or (!= ntoks 5)
+                  (= (call-leaf w8b_stm_parse_tok tok_bytes tok_spans 0 0 out 0) 0)
+                  (= (call-leaf w8b_stm_parse_tok tok_bytes tok_spans 1 0 out 8) 0))
+            (return -1) (return 0)))
+        (if (= vid 13)
+          (progn
+            (if (!= ntoks 3) (return -1))
+            (if (= cu 0) (return -4))
+            (if (!= po 0) (return -5))
+            (return 0)))
+        (if (or (= vid 14) (= vid 16))
+          (if (or (!= ntoks 9)
+                  (= (call-leaf w8b_stm_parse_tok tok_bytes tok_spans 0 0 out 0) 0)
+                  (= (call-leaf w8b_stm_parse_tok tok_bytes tok_spans 1 1 out 32) 0)
+                  (= (call-leaf w8b_stm_parse_tok tok_bytes tok_spans 2 1 out 40) 0)
+                  (= (call-leaf w8b_stm_parse_tok tok_bytes tok_spans 4 0 out 8) 0)
+                  (= (call-leaf w8b_stm_parse_tok tok_bytes tok_spans 5 0 out 16) 0))
+            (return -1) (return 0)))
+        (if (= vid 15)
+          (if (or (!= ntoks 8)
+                  (= (call-leaf w8b_stm_parse_tok tok_bytes tok_spans 0 0 out 0) 0)
+                  (= (call-leaf w8b_stm_parse_tok tok_bytes tok_spans 1 1 out 32) 0)
+                  (= (call-leaf w8b_stm_parse_tok tok_bytes tok_spans 2 1 out 40) 0)
+                  (= (call-leaf w8b_stm_parse_tok tok_bytes tok_spans 3 0 out 8) 0)
+                  (= (call-leaf w8b_stm_parse_tok tok_bytes tok_spans 4 0 out 16) 0))
+            (return -1) (return 0)))
+        (if (= vid 17)
+          (if (or (!= ntoks 9)
+                  (= (call-leaf w8b_stm_parse_tok tok_bytes tok_spans 0 0 out 0) 0)
+                  (= (call-leaf w8b_stm_parse_tok tok_bytes tok_spans 1 1 out 32) 0)
+                  (= (call-leaf w8b_stm_parse_tok tok_bytes tok_spans 2 1 out 40) 0)
+                  (= (call-leaf w8b_stm_parse_tok tok_bytes tok_spans 3 0 out 24) 0)
+                  (= (call-leaf w8b_stm_parse_tok tok_bytes tok_spans 4 0 out 8) 0)
+                  (= (call-leaf w8b_stm_parse_tok tok_bytes tok_spans 5 0 out 16) 0))
+            (return -1) (return 0)))
+        (if (and (>= vid 18) (<= vid 21))
+          (return (call-leaf w8b_stm_parse_bucket vid ntoks tok_bytes tok_spans out)))
+        (if (or (= vid 22) (= vid 24) (= vid 23))
+          (let ((want i64 (if (= vid 23) 6 7)))
+            (if (or (!= ntoks want)
+                    (= (call-leaf w8b_stm_parse_tok tok_bytes tok_spans 0 0 out 0) 0)
+                    (= (call-leaf w8b_stm_parse_tok tok_bytes tok_spans 1 1 out 32) 0)
+                    (= (call-leaf w8b_stm_parse_tok tok_bytes tok_spans 2 1 out 40) 0))
+              (return -1) (return 0))))
+        (if (= vid 25)
+          (progn
+            (if (or (!= ntoks 11) (= (call-leaf w8b_stm_parse_tok tok_bytes tok_spans 0 0 out 0) 0)) (return -1))
+            (let ((k i64 0))
+              (while (< k 6)
+                (if (= (call-leaf w8b_stm_parse_tok tok_bytes tok_spans (+ k 1) 1 out (+ 32 (shl k 3))) 0)
+                  (return -1))
+                (set! k (+ k 1))))
+            (return 0)))
+        (return -1)))))

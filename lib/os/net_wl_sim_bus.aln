@@ -1,0 +1,313 @@
+;;; lib/os/net_wl_sim_bus.aln -- Pure deterministic simulated wireless loopback bus & fault injector.
+;;; Pure (--caps none --strict-types), zero os.sys import, zero inline crypto (CRYPTO_HITS = 0).
+;;; Connects WPA3/EAPOL, BLE v4 multi-slot, 802.15.4 6LoWPAN, WWAN MBIM NTB, and wireless failover.
+
+(module os.net_wl_sim_bus
+  (export
+    ;; Radio kind and fault-injection bitmask constants
+    SIM-RADIO-WLAN SIM-RADIO-BLE SIM-RADIO-WPAN SIM-RADIO-WWAN
+    SIM-FAULT-NONE SIM-FAULT-DROP SIM-FAULT-CORRUPT SIM-FAULT-REPLAY
+    SIM-FAULT-RFKILL SIM-FAULT-USB-RESET
+    ;; Structs
+    WlSimFrame make-wlsimframe wlsimframe-p
+    wlsimframe-radio-kind wlsimframe-src-id wlsimframe-dst-id
+    wlsimframe-seq wlsimframe-payload wlsimframe-fault-mask
+    WlSimMetrics make-wlsimmetrics wlsimmetrics-p
+    wlsimmetrics-delivered wlsimmetrics-dropped wlsimmetrics-corrupted
+    wlsimmetrics-replayed wlsimmetrics-rfkill-blocked wlsimmetrics-usb-resets
+    WlSimBus make-wlsimbus wlsimbus-p
+    wlsimbus-rfkill-mask wlsimbus-global-fault-mask wlsimbus-next-seq
+    wlsimbus-queue wlsimbus-metrics
+    WlSimStepOut make-wlsimstepout wlsimstepout-p
+    wlsimstepout-bus wlsimstepout-frame wlsimstepout-status
+    ;; Core fabric operations
+    wl-sim-bus-new wl-sim-set-rfkill wl-sim-rfkill-active-p
+    wl-sim-set-global-fault wl-sim-corrupt-payload
+    wl-sim-tx wl-sim-rx-next wl-sim-queue-len wl-sim-purge-radio
+    ;; Multi-daemon E2E step helpers
+    wl-sim-wlan-eapol-step wl-sim-wlan-v4-parse-step
+    wl-sim-ble-v4-acl-step wl-sim-wpan-6lo-step
+    wl-sim-wwan-ntb-step wl-sim-failover-rx-step)
+
+  (import os.net_wl_abi_v4 :as v4abi)
+  (import os.net_wpa3 :as wpa3)
+  (import os.net_wpa3_v4 :as wpa3v4)
+  (import os.net_ble_v4 :as blev4)
+  (import os.net_wpan :as wpan)
+  (import os.net_wwan :as wwan)
+  (import os.net_wl_failover :as fo)
+  (import result :as res)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Radio Kind & Fault-Injection Constants
+  ;; ---------------------------------------------------------------------------
+
+  ;; Simulated radio kind 1: IEEE 802.11 FullMAC Wi-Fi (wland).
+  (def SIM-RADIO-WLAN () -> i64 1)
+  ;; Simulated radio kind 2: Bluetooth Low Energy 5.x HCI (bled).
+  (def SIM-RADIO-BLE () -> i64 2)
+  ;; Simulated radio kind 3: IEEE 802.15.4 / 6LoWPAN (wpand).
+  (def SIM-RADIO-WPAN () -> i64 3)
+  ;; Simulated radio kind 4: USB-IF MBIM cellular modem (wwand).
+  (def SIM-RADIO-WWAN () -> i64 4)
+
+  ;; Fault mask 0: clean delivery with zero injected faults.
+  (def SIM-FAULT-NONE () -> i64 0)
+  ;; Fault bit 0: silently drop the transmitted frame before queuing.
+  (def SIM-FAULT-DROP () -> i64 1)
+  ;; Fault bit 1: flip bits in the transmitted payload to test auth/integrity rejection.
+  (def SIM-FAULT-CORRUPT () -> i64 2)
+  ;; Fault bit 2: enqueue a duplicate copy of the frame to test replay rejection.
+  (def SIM-FAULT-REPLAY () -> i64 4)
+  ;; Fault bit 3: block transmission as if hardware RFKILL were asserted.
+  (def SIM-FAULT-RFKILL () -> i64 8)
+  ;; Fault bit 4: simulate a USB bus reset, dropping the frame and purging radio queues.
+  (def SIM-FAULT-USB-RESET () -> i64 16)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Fabric Structs
+  ;; ---------------------------------------------------------------------------
+
+  ;; Single tagged loopback frame carried across the simulated wireless fabric.
+  (struct WlSimFrame
+    (radio-kind i64) (src-id i64) (dst-id i64)
+    (seq i64) (payload str) (fault-mask i64))
+
+  ;; Deterministic counters tracking deliveries and every injected fault class.
+  (struct WlSimMetrics
+    (delivered i64) (dropped i64) (corrupted i64)
+    (replayed i64) (rfkill-blocked i64) (usb-resets i64))
+
+  ;; Pure simulated wireless loopback bus state shared across multi-daemon tests.
+  (struct WlSimBus
+    (rfkill-mask i64) (global-fault-mask i64) (next-seq i64)
+    (queue (list WlSimFrame)) (metrics WlSimMetrics))
+
+  ;; Result of popping one matching frame from the simulated loopback fabric.
+  (struct WlSimStepOut
+    (bus WlSimBus) (frame (? WlSimFrame)) (status str))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Internal Queue & Metrics Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Return the RFKILL bitmask bit corresponding to radio-kind.
+  (def- rfkill-bit ((radio-kind i64)) -> i64
+    (if (and (fx>= radio-kind 1) (fx<= radio-kind 8))
+      (fxshl 1 radio-kind)
+      0))
+
+  ;; Increment selected metric counters by deltas and return the updated WlSimMetrics.
+  (def- bump-metrics ((m WlSimMetrics) (d-del i64) (d-drop i64) (d-corr i64)
+                      (d-rep i64) (d-rfk i64) (d-rst i64)) -> WlSimMetrics
+    (make-wlsimmetrics
+      (fx+ (wlsimmetrics-delivered m) d-del)
+      (fx+ (wlsimmetrics-dropped m) d-drop)
+      (fx+ (wlsimmetrics-corrupted m) d-corr)
+      (fx+ (wlsimmetrics-replayed m) d-rep)
+      (fx+ (wlsimmetrics-rfkill-blocked m) d-rfk)
+      (fx+ (wlsimmetrics-usb-resets m) d-rst)))
+
+  ;; Filter out all queued frames belonging to radio-kind, preserving FIFO order of others.
+  (def- purge-radio-loop ((xs (list WlSimFrame)) (radio-kind i64)
+                          (acc (list WlSimFrame))) -> (list WlSimFrame)
+    (if (null xs)
+      (reverse acc)
+      (let ((h (car xs)))
+        (if (fx= (wlsimframe-radio-kind h) radio-kind)
+          (purge-radio-loop (cdr xs) radio-kind acc)
+          (purge-radio-loop (cdr xs) radio-kind (cons h acc))))))
+
+  ;; Pop the first frame matching radio-kind and dst-id (dst-id = 0 matches any destination).
+  (def- pop-frame-loop ((xs (list WlSimFrame)) (radio-kind i64) (dst-id i64)
+                        (acc (list WlSimFrame))) -> (pair (? WlSimFrame) (list WlSimFrame))
+    (if (null xs)
+      (cons nil (reverse acc))
+      (let ((h (car xs)))
+        (if (and (fx= (wlsimframe-radio-kind h) radio-kind)
+                 (or (fx= dst-id 0) (fx= (wlsimframe-dst-id h) dst-id)))
+          (cons h (append (reverse acc) (cdr xs)))
+          (pop-frame-loop (cdr xs) radio-kind dst-id (cons h acc))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Core Loopback Fabric & Fault Injection API
+  ;; ---------------------------------------------------------------------------
+
+  ;; Construct an empty simulated wireless loopback bus with zero faults and zero metrics.
+  (def wl-sim-bus-new () -> WlSimBus
+    (make-wlsimbus 0 0 1 nil (make-wlsimmetrics 0 0 0 0 0 0)))
+
+  ;; Return true iff RFKILL is currently asserted for radio-kind on bus.
+  (def wl-sim-rfkill-active-p ((bus WlSimBus) (radio-kind i64)) -> bool
+    (not (fx= (fxand (wlsimbus-rfkill-mask bus) (rfkill-bit radio-kind)) 0)))
+
+  ;; Enable or clear RFKILL for radio-kind on bus (enabling also purges queued frames for that radio).
+  (def wl-sim-set-rfkill ((bus WlSimBus) (radio-kind i64) (enabled bool)) -> WlSimBus
+    (let* ((bit (rfkill-bit radio-kind))
+           (old-m (wlsimbus-rfkill-mask bus))
+           (new-m (if enabled (fxor old-m bit) (fxand old-m (fxxor bit -1))))
+           (new-q (if enabled (purge-radio-loop (wlsimbus-queue bus) radio-kind nil) (wlsimbus-queue bus))))
+      (make-wlsimbus new-m (wlsimbus-global-fault-mask bus) (wlsimbus-next-seq bus) new-q (wlsimbus-metrics bus))))
+
+  ;; Set the bus-wide fault-injection mask ORed into every subsequent transmission.
+  (def wl-sim-set-global-fault ((bus WlSimBus) (fault-mask i64)) -> WlSimBus
+    (make-wlsimbus (wlsimbus-rfkill-mask bus) fault-mask (wlsimbus-next-seq bus)
+                   (wlsimbus-queue bus) (wlsimbus-metrics bus)))
+
+  ;; Return the number of frames currently queued across all radios on bus.
+  (def wl-sim-queue-len ((bus WlSimBus)) -> i64
+    (length (wlsimbus-queue bus)))
+
+  ;; Purge all queued frames for radio-kind without altering fault or metric state.
+  (def wl-sim-purge-radio ((bus WlSimBus) (radio-kind i64)) -> WlSimBus
+    (make-wlsimbus (wlsimbus-rfkill-mask bus) (wlsimbus-global-fault-mask bus) (wlsimbus-next-seq bus)
+                   (purge-radio-loop (wlsimbus-queue bus) radio-kind nil) (wlsimbus-metrics bus)))
+
+  ;; Deterministically corrupt the final byte of payload (XOR 0xFF) to test integrity checks.
+  (def wl-sim-corrupt-payload ((payload str)) -> str
+    (let ((n (len payload)))
+      (if (fx<= n 0)
+        payload
+        (cat (sub payload 0 (fx- n 1)) (bytes-byte (fxxor (byte payload (fx- n 1)) 255))))))
+
+  ;; Transmit a frame onto the simulated fabric, applying RFKILL, USB reset, drop, corrupt, or replay faults.
+  (def wl-sim-tx ((bus WlSimBus) (radio-kind i64) (src-id i64) (dst-id i64)
+                  (payload str) (fault-mask i64)) -> WlSimBus
+    (let* ((eff (fxor fault-mask (wlsimbus-global-fault-mask bus)))
+           (seq (wlsimbus-next-seq bus))
+           (m (wlsimbus-metrics bus))
+           (rfk-hit (or (wl-sim-rfkill-active-p bus radio-kind)
+                        (not (fx= (fxand eff (SIM-FAULT-RFKILL)) 0))))
+           (rst-hit (not (fx= (fxand eff (SIM-FAULT-USB-RESET)) 0)))
+           (drop-hit (not (fx= (fxand eff (SIM-FAULT-DROP)) 0)))
+           (corr-hit (not (fx= (fxand eff (SIM-FAULT-CORRUPT)) 0)))
+           (rep-hit (not (fx= (fxand eff (SIM-FAULT-REPLAY)) 0))))
+      (cond
+        (rfk-hit
+         (make-wlsimbus (wlsimbus-rfkill-mask bus) (wlsimbus-global-fault-mask bus) (fx+ seq 1)
+                        (wlsimbus-queue bus) (bump-metrics m 0 0 0 0 1 0)))
+        (rst-hit
+         (make-wlsimbus (wlsimbus-rfkill-mask bus) (wlsimbus-global-fault-mask bus) (fx+ seq 1)
+                        (purge-radio-loop (wlsimbus-queue bus) radio-kind nil)
+                        (bump-metrics m 0 0 0 0 0 1)))
+        (drop-hit
+         (make-wlsimbus (wlsimbus-rfkill-mask bus) (wlsimbus-global-fault-mask bus) (fx+ seq 1)
+                        (wlsimbus-queue bus) (bump-metrics m 0 1 0 0 0 0)))
+        (t
+         (let* ((wire (if corr-hit (wl-sim-corrupt-payload payload) payload))
+                (fr (make-wlsimframe radio-kind src-id dst-id seq wire eff))
+                (q1 (append (wlsimbus-queue bus) (if rep-hit (list fr fr) (list fr))))
+                (m2 (bump-metrics m 0 0 (if corr-hit 1 0) (if rep-hit 1 0) 0 0)))
+           (make-wlsimbus (wlsimbus-rfkill-mask bus) (wlsimbus-global-fault-mask bus) (fx+ seq 1) q1 m2))))))
+
+  ;; Pop the next queued frame for (radio-kind, dst-id) and advance the delivered metric counter.
+  (def wl-sim-rx-next ((bus WlSimBus) (radio-kind i64) (dst-id i64)) -> WlSimStepOut
+    (let* ((pr (pop-frame-loop (wlsimbus-queue bus) radio-kind dst-id nil))
+           (fr (car pr))
+           (rest (cdr pr)))
+      (if (null fr)
+        (make-wlsimstepout bus nil "EMPTY")
+        (let ((bus2 (make-wlsimbus
+                      (wlsimbus-rfkill-mask bus)
+                      (wlsimbus-global-fault-mask bus)
+                      (wlsimbus-next-seq bus)
+                      rest
+                      (bump-metrics (wlsimbus-metrics bus) 1 0 0 0 0 0))))
+          (make-wlsimstepout bus2 fr "OK")))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Multi-Daemon E2E Protocol Step Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Pop one WLAN EAPOL-Key frame for dst-id, run wpa3-eapol-rx-step, and loopback any reply wire.
+  (def wl-sim-wlan-eapol-step ((bus WlSimBus) (dst-id i64) (sess wpa3/Wpa3Session)
+                               (rx-attempt-id i64) (mic-ok bool) (kde-valid bool)
+                               (rsne-match bool))
+      -> (pair WlSimBus (res/Result wpa3/EapolRxStepOut str))
+    (let* ((pop (wl-sim-rx-next bus (SIM-RADIO-WLAN) dst-id))
+           (bus2 (wlsimstepout-bus pop))
+           (fr (wlsimstepout-frame pop)))
+      (if (null fr)
+        (cons bus2 (res/Err "ERR_ENOENT: no WLAN frame queued"))
+        (let* ((rfk (if (wl-sim-rfkill-active-p bus2 (SIM-RADIO-WLAN)) 1 0))
+               (r (wpa3/wpa3-eapol-rx-step sess (wlsimframe-payload fr) rx-attempt-id
+                                           mic-ok kde-valid rsne-match rfk 0)))
+          (match r
+            ((res/Err e) (cons bus2 (res/Err e)))
+            ((res/Ok out)
+             (let* ((reply (wpa3/eapolrxstepout-reply-wire out))
+                    (bus3 (if (fx> (len reply) 0)
+                            (wl-sim-tx bus2 (SIM-RADIO-WLAN) dst-id (wlsimframe-src-id fr)
+                                       reply (SIM-FAULT-NONE))
+                            bus2)))
+               (cons bus3 (res/Ok out)))))))))
+
+  ;; Pop one WLAN v4 EAPOL-Key frame for dst-id and validate/parse it via os.net_wpa3_v4.
+  (def wl-sim-wlan-v4-parse-step ((bus WlSimBus) (dst-id i64) (suite-id i64) (phase i64)
+                                  (attempt-eq i64) (mic-ok i64) (rsne-match i64)
+                                  (anonce-match i64) (kde-valid i64) (has-last-rc i64)
+                                  (last-hi i64) (last-lo i64) (ptk-installed i64))
+      -> (pair WlSimBus (res/Result wpa3v4/EapolV4Frame str))
+    (let* ((pop (wl-sim-rx-next bus (SIM-RADIO-WLAN) dst-id))
+           (bus2 (wlsimstepout-bus pop))
+           (fr (wlsimstepout-frame pop)))
+      (if (null fr)
+        (cons bus2 (res/Err "ERR_ENOENT: no WLAN v4 frame queued"))
+        (let ((rfk (if (wl-sim-rfkill-active-p bus2 (SIM-RADIO-WLAN)) 1 0)))
+          (cons bus2
+                (wpa3v4/wpa3-v4-parse-eapol-key suite-id phase (wlsimframe-payload fr)
+                                                attempt-eq mic-ok rsne-match anonce-match
+                                                kde-valid has-last-rc last-hi last-lo
+                                                ptk-installed rfk 0))))))
+
+  ;; Pop one BLE ACL fragment for dst-id, stamp WlRxCompletionV4, and ingest via ble-v4-acl-rx-slot.
+  (def wl-sim-ble-v4-acl-step ((bus WlSimBus) (dst-id i64) (pool blev4/BleV4Pool)
+                               (slot-idx i64) (hci-handle i64) (handle-epoch i64) (pb i64))
+      -> (pair WlSimBus (res/Result (pair blev4/BleV4Pool (? (pair i64 str))) str))
+    (let* ((pop (wl-sim-rx-next bus (SIM-RADIO-BLE) dst-id))
+           (bus2 (wlsimstepout-bus pop))
+           (fr (wlsimstepout-frame pop)))
+      (if (null fr)
+        (cons bus2 (res/Err "ERR_ENOENT: no BLE frame queued"))
+        (let ((rx (v4abi/make-wlrxcompletionv4 slot-idx hci-handle handle-epoch
+                                              1 1 (wlsimframe-payload fr))))
+          (cons bus2 (blev4/ble-v4-acl-rx-slot pool rx pb))))))
+
+  ;; Pop one 802.15.4 6LoWPAN fragment for dst-id and ingest via wpan-6lo-ingest-frag.
+  (def wl-sim-wpan-6lo-step ((bus WlSimBus) (dst-id i64) (tbl wpan/SixLoReasmTable)
+                             (peer wpan/WpanPeerConfig) (ifc-id i64) (rf-ep i64)
+                             (ifc-ep i64) (dst-ext str) (now-ms i64))
+      -> (pair WlSimBus (res/Result (pair wpan/SixLoReasmTable (? str)) str))
+    (let* ((pop (wl-sim-rx-next bus (SIM-RADIO-WPAN) dst-id))
+           (bus2 (wlsimstepout-bus pop))
+           (fr (wlsimstepout-frame pop)))
+      (if (null fr)
+        (cons bus2 (res/Err "ERR_ENOENT: no WPAN frame queued"))
+        (let ((rfk (if (wl-sim-rfkill-active-p bus2 (SIM-RADIO-WPAN)) 1 0)))
+          (cons bus2
+                (wpan/wpan-6lo-ingest-frag tbl peer ifc-id rf-ep ifc-ep dst-ext
+                                           (wlsimframe-payload fr) now-ms rfk 0))))))
+
+  ;; Pop one WWAN MBIM NTB frame for dst-id and deframe IP packets via wwan-ntb-deframe.
+  (def wl-sim-wwan-ntb-step ((bus WlSimBus) (dst-id i64) (params wwan/NtbParams)
+                             (session-id i64) (allowed-families i64))
+      -> (pair WlSimBus (res/Result (list str) str))
+    (let* ((pop (wl-sim-rx-next bus (SIM-RADIO-WWAN) dst-id))
+           (bus2 (wlsimstepout-bus pop))
+           (fr (wlsimstepout-frame pop)))
+      (if (null fr)
+        (cons bus2 (res/Err "ERR_ENOENT: no WWAN frame queued"))
+        (cons bus2 (wwan/wwan-ntb-deframe params session-id (wlsimframe-payload fr) allowed-families)))))
+
+  ;; Pop one frame on radio-kind for dst-id, stamp WlRxCompletionV4, and deliver to failover broker.
+  (def wl-sim-failover-rx-step ((bus WlSimBus) (radio-kind i64) (dst-id i64)
+                                (broker fo/FailoverBrokerState) (ifc-id i64)
+                                (ifc-epoch i64) (rx-rt-ep i64) (rx-fo-ep i64))
+      -> (pair WlSimBus (pair fo/FailoverBrokerState (res/Result i64 str)))
+    (let* ((pop (wl-sim-rx-next bus radio-kind dst-id))
+           (bus2 (wlsimstepout-bus pop))
+           (fr (wlsimstepout-frame pop)))
+      (if (null fr)
+        (cons bus2 (cons broker (res/Err "ERR_ENOENT: no failover frame queued")))
+        (let ((rx (v4abi/make-wlrxcompletionv4 0 0 0 ifc-id ifc-epoch (wlsimframe-payload fr))))
+          (cons bus2 (fo/wl-failover-intake-rx broker rx rx-rt-ep rx-fo-ep)))))))

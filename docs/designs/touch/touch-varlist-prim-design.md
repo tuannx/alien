@@ -1,6 +1,6 @@
 # AlienTouch Variable-Height LazyList & Native Primitives Host Wiring (Design)
 
-- **Status:** Approved (v3, unanimous 3-way adversarial design review: `claude-opus-4-6`, `gemini-4-neon`, `gpt-6.2-sol` per [`docs/design-review.md`](../../design-review.md))
+- **Status:** Approved (unanimous 3-way adversarial design review per [`docs/design-review.md`](../../design-review.md))
 - **Scope:** Host-side wiring of `ext/touch/core/am_layout_v2.{h,c}` (`AmVarList` Fenwick variable-height `LazyList` + scroll-anchor stability) and `ext/touch/core/am_primitives.{h,c}` (sticky section headers, pull-to-refresh / bottom-sheet / swipe-action gesture reducers) across iOS, Android, Web/Wasm32, and `touch_cli.aln a11y-lint`, plus formal Lean 4 proofs (`lib/touch/verify_touch_theorems.lean`: `157 -> 177` public Init-only zero-sorry theorems).
 - **Non-Goals:** Zero changes to `AM_SLAB_WIDGET` (`629,056 B`), `sizeof(AmTNode)` (`144 B`), `sizeof(AmLayoutStyle)` (`60 B`), `AMBP v1` / `AMBS v2` wire framing, or `src/` compiler internals.
 
@@ -8,7 +8,7 @@
 
 ## 1. Motivation & Hard Constraints
 
-Waves 11 and 12 introduced freestanding, zero-allocation C11 units (`ext/touch/core/am_layout_v2.{h,c}` and `ext/touch/core/am_primitives.{h,c}`) with bit-exact pure-Alien mirrors (`lib/touch/layout_v2.aln` and `lib/touch/primitives.aln`), while only `am_prim_sheet_anchor` was wired into Android JNI.
+Waves 11 and 12 added freestanding, zero-allocation C11 units (`ext/touch/core/am_layout_v2.{h,c}` and `ext/touch/core/am_primitives.{h,c}`) with bit-exact pure-Alien mirrors (`lib/touch/layout_v2.aln` and `lib/touch/primitives.aln`), while only `am_prim_sheet_anchor` was wired into Android JNI.
 
 Wiring these subsystems end-to-end across iOS, Android, Web/Wasm32, and the CLI must satisfy every hard gate:
 
@@ -59,7 +59,9 @@ Each host manages an optional, lazily initialized `AmVarList` separate from `AM_
   - **Commit:** Samples `anchor_old_y = am_varlist_prefix(vl, anchor_idx)`, calls `am_varlist_set_height(vl, idx, new_h_q4, &delta)` (infallible after pre-validation), samples `anchor_new_y = am_varlist_prefix(vl, anchor_idx)` and `total_h = am_varlist_total_height(vl)`, computes `new_scroll = am_varlist_anchor_scroll(old_scroll_q4, anchor_old_y, anchor_new_y, total_h, viewport_h_q4)`, writes non-NULL outputs, and returns `AM_OK`.
 - **Window Query (`am_varlist_window`):**
   - Pre-validates initialized `vl`, `viewport_h_q4 > 0 && viewport_h_q4 <= AM_VARLIST_COORD_MAX`, and `scroll_y_q4 >= -AM_VARLIST_COORD_MAX && scroll_y_q4 <= AM_VARLIST_COORD_MAX`.
-  - **Exact `AM_MAX_LAZY_ROWS` (`256`) budget rule (matching existing `am_layout_v2.c`):** The 256-row limit applies to **visible rows first**: if the count of rows intersecting `[clamped_scroll, clamped_scroll + viewport_h)` alone exceeds `AM_MAX_LAZY_ROWS` (`256`), `am_varlist_window` fails closed with `AM_ERR_VIEWPORT_ROWS` and writes the empty sentinel (`first_idx = 0, end_idx = 0`). Otherwise all visible rows are kept, and `overscan` spends only the remaining budget `256 - visible_count` (top first, then bottom), so `end_idx - first_idx <= 256` always holds on `AM_OK`.
+  - **Exact `AM_MAX_LAZY_ROWS` (`256`) budget rule (matching existing `am_layout_v2.c`):** The 256-row limit applies to **visible rows first**.
+    - If the count of rows intersecting `[clamped_scroll, clamped_scroll + viewport_h)` alone exceeds `AM_MAX_LAZY_ROWS` (`256`), `am_varlist_window` fails closed with `AM_ERR_VIEWPORT_ROWS` and writes the empty sentinel (`first_idx = 0, end_idx = 0`).
+    - Otherwise all visible rows are kept, and `overscan` spends only the remaining budget `256 - visible_count` (top first, then bottom), so `end_idx - first_idx <= 256` always holds on `AM_OK`.
 
 ### 2.2 Sticky Header & Gesture Reducer Host Contracts
 
@@ -71,7 +73,7 @@ Each host manages an optional, lazily initialized `AmVarList` separate from `AM_
     - `scroll_y_q4 < -AM_VARLIST_COORD_MAX || scroll_y_q4 > AM_VARLIST_COORD_MAX`,
     - Any section has `top < -AM_VARLIST_COORD_MAX || top > AM_VARLIST_COORD_MAX`, `height < 0 || height > AM_PRIM_MAX_EXTENT (1000000000)`, or `top < prev_top` (must be non-decreasing).
   - **Tie-breaking on duplicate `top`:** Because `am_prim_sticky_header` uses `upper_bound` (`xs[mid].top <= y`), when consecutive sections share identical `top <= y`, the **last** matching section in array order wins deterministically (`xs[lo - 1]`).
-  - **Streaming zero-stack Wasm32 implementation:** `am_wasm_prim_sticky_header` validates and runs a binary search directly over `AM_WASM_BUF_AMEV` using `memcpy` per 24-byte `(id:i64, top:i64, height:i64)` record (`<= 256 * 24 = 6,144 B <= buf_caps[AM_WASM_BUF_AMEV]`) with **`0 B` stack array** (preserving the `12,704 B` release stack witness!).
+  - **Streaming zero-stack Wasm32 implementation:** `am_wasm_prim_sticky_header` validates and runs a binary search directly over `AM_WASM_BUF_AMEV` using `memcpy` per 24-byte `(id:i64, top:i64, height:i64)` record (`<= 256 * 24 = 6,144 B <= buf_caps[AM_WASM_BUF_AMEV]`) with **`0 B` stack array** (preserving the `12,704 B` release stack witness).
   - **Android JNI stack safety:** `nativeStickyHeader` stages `<= 128` sections on stack (`3 KiB`) and uses `malloc`/`free` for `129..4096` sections (never a `64 KiB` stack VLA on the Android UI thread).
 - **Gesture Reducers (`am_prim_pull_step`, `am_prim_sheet_step`, `am_prim_swipe_step`):**
   - Exact signatures matching `ext/touch/core/am_primitives.h`:
@@ -130,7 +132,9 @@ Add **20** Init-only, zero-sorry, `#print axioms`-clean Lean 4 v4.36.0 theorems 
    - `touch_varlist_anchor_scroll_identity`: `an = ao /\ 0 <= old <= max 0 (tot - max 0 vp) -> varlistAnchorScroll old ao an tot vp = old`.
    - `touch_varlist_anchor_scroll_preserves_offset`: when `0 <= old + (an - ao) <= max 0 (tot - max 0 vp)`, `an - varlistAnchorScroll old ao an tot vp = ao - old`.
    - `touch_varlist_anchor_scroll_short_zero`: `tot <= max 0 vp -> varlistAnchorScroll old ao an tot vp = 0`.
-   - `touch_varlist_window_covers_visible`: given a monotone prefix function `pref : Nat -> Nat` (strictly increasing on `[0, count]` because every clamped item height is `>= 16 > 0`), clamped scroll `s`, viewport `vp > 0`, and visible interval `[visFirst, visEnd)` defined directly as the set of rows `i < count` satisfying `pref (i + 1) > s /\ pref i < s + vp` (covering exact top/bottom row-boundary cases `pref i == s` and `pref (i + 1) == s + vp`), when `visEnd - visFirst <= 256` the window succeeds (`ok = true`), **covers every visible row** (`forall i, visFirst <= i /\ i < visEnd -> first <= i /\ i < end`), is bounded (`end <= count /\ end - first <= 256`), and is non-empty (`first < end`) whenever `visFirst < visEnd`.
+   - `touch_varlist_window_covers_visible`: given a monotone prefix function `pref : Nat -> Nat` (strictly increasing on `[0, count]` because every clamped item height is `>= 16 > 0`), clamped scroll `s`, and viewport `vp > 0`:
+     - The visible interval `[visFirst, visEnd)` is defined directly as the set of rows `i < count` satisfying `pref (i + 1) > s /\ pref i < s + vp` (covering exact top/bottom row-boundary cases `pref i == s` and `pref (i + 1) == s + vp`).
+     - When `visEnd - visFirst <= 256`, the window succeeds (`ok = true`), **covers every visible row** (`forall i, visFirst <= i /\ i < visEnd -> first <= i /\ i < end`), is bounded (`end <= count /\ end - first <= 256`), and is non-empty (`first < end`) whenever `visFirst < visEnd`.
    - `touch_varlist_window_rejects_excess_visible`: over the exact same prefix-defined visible interval `[visFirst, visEnd)`, when `visEnd - visFirst > 256`, the window fails closed (`ok = false`) and writes the empty sentinel `first = 0 /\ end = 0`.
 2. **Sticky Section Headers (4 theorems):**
    - `touch_sticky_empty_none`: `n = 0 -> stickyPin = none`.
@@ -142,7 +146,7 @@ Add **20** Init-only, zero-sorry, `#print axioms`-clean Lean 4 v4.36.0 theorems 
    - `touch_prim_pack_roundtrip_offset`: for `kind < 8` and `0 <= off < 2^59`, `primOffset (primPack kind off) = off`.
    - `touch_sheet_anchor_nonneg`: for all `detent vp kb peek top : Int`, `0 <= sheetAnchor detent vp kb peek top` (matching `extent(x) = clamp(x, 0, 10^9)` and `usable = h - min h kb >= 0`).
    - `touch_sheet_anchor_expanded_le_usable`: `sheetAnchor 2 vp kb peek top <= usable(vp, kb)`.
-   - `touch_sheet_anchor_monotone_all`: for all `vp kb peek top : Int`, `sheetAnchor 2 <= sheetAnchor 1 <= sheetAnchor 0 <= sheetAnchor 3` (holds unconditionally under `am_prim_sheet_anchor`'s exact clamping!).
+   - `touch_sheet_anchor_monotone_all`: for all `vp kb peek top : Int`, `sheetAnchor 2 <= sheetAnchor 1 <= sheetAnchor 0 <= sheetAnchor 3` (holds unconditionally under `am_prim_sheet_anchor`'s exact clamping).
    - `touch_pull_cancel_from_dragging_returns_settling`: matching `am_prim_pull_step`, `CANCEL` from phase `1` or `2` transitions to `(phase = 4, offset = 0)`, and `SETTLED` from phase `4` returns idle `0`.
    - `touch_swipe_reset_always_idle`: `RESET` from any state returns `0` (`phase = 0, offset = 0`).
    - `touch_a11y_tap_target_predicate`: `a11yTapTargetOk h = decide (h >= 704)` rejects every `h < 704` (`< 44 pt`) and accepts `h = 704` (`44 pt`).

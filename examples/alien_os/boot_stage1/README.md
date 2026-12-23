@@ -20,11 +20,11 @@ It links zero AlienFS modules, zero AlienNet modules, zero `crypto_safe`, zero `
 
 `stage1-boot` takes a `Stage1Config` (static board/build constants pinned inside Stage 1's signed read-only image, including `has-otp-floors` and user-domain `init` virtual bounds) and a `Stage1Platform` callback record binding:
 
-- `ks-be` (`os_keystore_be/KeystoreBackend`) and `bcb-be` (`os_boot_ctl/BootBackend`)
+- `ks-be` (`os.keystore_be/KeystoreBackend`) and `bcb-be` (`os.boot_ctl/BootBackend`)
 - pre-boot slot and anchor-copy readers, `AOSCR1` mailbox reader, non-mutating `presence-held` probe, console/presence ceremony confirmation hook, physical recovery/dev trigger hook
 - fallible hardware security leaves: `dma-isolate` (pre-secret DMA cut), `wdt-arm`, `otp-lock`, `otp-uds-lock`, `rec-wp` (power-on recovery write protection on non-vendor boots), `exit-bs` (`ExitBootServices`), fallible per-exchange `retire-bufs`, `ph-check`, `session-sweep`, `tpm-pre-unseal` (TPM classification: `0=EMPTY`, `1=INCOMPLETE`, `2=OPERATIONAL`, `3=TAMPERED`), `tpm-cleanup-incomplete` (reverse-order cleanup returning `Ok(0=EMPTY)`), `tpm-provision` (Section 8.2 provisioning returning `Ok(0)` before Stage 1 closes PCR 12, sweeps sessions, and retires buffers), `tpm-verify-op` (post-close Section 6.2 (i)-(v) integrity check returning pinned 34-byte SRK Name), 3-outcome `pcr13-extend` (`OK`, `IDLE-INDET`, `FATAL`), `load-image` (loads verified kernel `ElfSeg`s, `init`, and `SysBundle` slice into zero-filled owned RAM and returns the full page allowlist), and final `scrub-and-enter` stub.
 
-Hardware-platform entry carriers (PVH / Multiboot2 / Linux `Image` DTB, SPINE-9 (k)), the assembly RAM-scrub-and-enter stub (SPINE-9 (m)), CRB/TIS MMIO buffer-retirement leaves (SPINE-9 (n)), and the concrete board adapter binding `lib/os_keystore_tpm_s1.aln` directly to a hardware TPM transport remain pending HW-HAL implementation.
+Hardware-platform entry carriers (PVH / Multiboot2 / Linux `Image` DTB, SPINE-9 (k)), the assembly RAM-scrub-and-enter stub (SPINE-9 (m)), CRB/TIS MMIO buffer-retirement leaves (SPINE-9 (n)), and the concrete board adapter binding `lib/os/keystore_tpm_s1.aln` directly to a hardware TPM transport remain pending HW-HAL implementation.
 
 ## Verification
 

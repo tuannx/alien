@@ -1,0 +1,644 @@
+;;; tests/db_mobile/c_core_rotate_walk_suite.aln -- Pure-Alien adm_s_rotate_walk differential and edge driver.
+;;; Generates randomized WAL rotation plans (mode 0 rotate-start, mode 1 deferred open-end, mode 2 eager open-end write;
+;;; sealed or unsealed, flush, parsed reply spans) with table-driven nonce/engine/name/store/seal outcomes, drives the
+;;; Typed Alien-S walker through the thin C bridge (rtw_walk), replays the same outcome table through the independent
+;;; Pure-Alien legacy oracle (ref-run, a transcription of the retired adm_core.c rotation plan using the real
+;;; adm_s_rotate_err_is_fatal leaf), and compares results, poison verdicts, published generations, and request traces.
+;;; Built and run under ASan/UBSan by c_core_test_core_s_helpers.aln (c_core_test.aln).
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-walk "rtw_walk" ((ws c-ptr) (rc i64) (rq c-ptr)) -> i64)
+(extern-c c-fatal "adm_s_rotate_err_is_fatal" ((st i64)) -> i64)
+
+;; Slot layout of the one i64 block m: ws[0..40) at 0, rq[0..4) at 40, plan p[0..17) at 44 ({mode, sealed, flush,
+;; seq, gen, body length, parse result, reply r[0..10)}), per-op table fill counts at 64 (17 ops), oracle out {n,
+;; poison, gen, seq} at 81, walker request count at 85, rng at 86, stats at 88..100, outcome table at 100 (17 ops x
+;; 8 entries x {st, v0, v1, v2}), walker trace at 644, oracle trace at 900 (64 requests of 4 slots each), oracle
+;; per-op replay cursors at 1156 (17 ops), and the oracle's last outcome {v0, v1} at 1173.
+(def- block-slots () -> i64 1175)
+
+;; Read slot i of block m as a signed int64.
+(def- slot ((m int) (i i64)) -> int !ffi
+  (ffi-read-i64 m (fx* i 8)))
+
+;; Read small slot i of block m as a fixnum (counters, ops, and lengths; anything else reads as -1).
+(def- sfx ((m int) (i i64)) -> i64 !ffi
+  (let ((v (ffi-read-i64 m (fx* i 8))))
+    (if (fixnump v) v -1)))
+
+;; Store v into slot i of block m.
+(def- put ((m int) (i i64) (v int)) -> i64 !ffi
+  (ffi-write-i64 m (fx* i 8) v)
+  0)
+
+;; C pointer to slot i of block m.
+(def- sp ((m int) (i i64)) -> int
+  (+ m (fx* i 8)))
+
+;; Zero slots [i, end) of block m.
+(def- zero-slots ((m int) (i i64) (end i64)) -> i64 !ffi
+  (if (fx>= i end)
+    0
+    (progn (put m i 0) (zero-slots m (fx+ i 1) end))))
+
+;; Deterministic xorshift32 step over the rng slot (86); returns the next state in 1..2^32-1.
+(def- rnd ((m int)) -> i64 !ffi
+  (let* ((x (sfx m 86))
+         (x1 (fxand (fxxor x (fxshl x 13)) 4294967295))
+         (x2 (fxxor x1 (fxshr x1 17)))
+         (x3 (fxand (fxxor x2 (fxshl x2 5)) 4294967295)))
+    (put m 86 x3)
+    x3))
+
+;; Random AdmStatus: fatal IO (-16), PERSIST_FAILED (-7), CORRUPT (-6), DURABILITY_DEGRADED (-9), POISONED (-13),
+;; UNMAP_FAILED (-21), and non-fatal CAPACITY_EXCEEDED (-11) or BAD_RECORD (-2), else OK (55 in 64).
+(def- pick ((r i64)) -> i64
+  (let ((x (fxmod r 64)))
+    (cond
+      ((fx< x 2) -16)
+      ((fx= x 2) -7)
+      ((fx= x 3) -6)
+      ((fx= x 4) -9)
+      ((fx= x 5) -13)
+      ((fx= x 6) -21)
+      ((fx= x 7) -11)
+      ((fx= x 8) -2)
+      (t 0))))
+
+;; Plan slot i (p[i] at 44 + i).
+(def- pl ((m int) (i i64)) -> int !ffi
+  (slot m (fx+ 44 i)))
+
+;; Reply slot j (r[j] at 51 + j).
+(def- rp ((m int) (j i64)) -> int !ffi
+  (slot m (fx+ 51 j)))
+
+;; Table entry slot of the c-th request of op.
+(def- tab-slot ((op i64) (c i64)) -> i64
+  (fx+ 100 (fx* 4 (fx+ (fx* op 8) c))))
+
+;; Write table entry {st, v0, v1, v2} at slot e and return e.
+(def- entry ((m int) (e i64) (st int) (v0 int) (v1 int) (v2 int)) -> i64 !ffi
+  (put m e st)
+  (put m (fx+ e 1) v0)
+  (put m (fx+ e 2) v1)
+  (put m (fx+ e 3) v2)
+  e)
+
+;; Engine send outcome (op 1): transport failures, an ADMR refusal {0, admr, mapped}, else OK.
+(def- draw-send ((m int) (e i64) (r i64)) -> i64 !ffi
+  (let ((x (fxmod r 32)))
+    (cond
+      ((fx= x 0) (entry m e -16 0 0 0))
+      ((fx= x 1) (entry m e -11 0 0 0))
+      ((fx= x 2) (entry m e 0 3 -20 0))
+      ((fx= x 3) (entry m e 0 7 -12 0))
+      (t (entry m e 0 0 0 0)))))
+
+;; Flow plan outcome (op 3) like adm_s_open_flow_plan mode 3 sub 1: an invalid reply rejects -9 (degraded) or -2,
+;; else mostly 1 with occasional -2 / -9.
+(def- draw-flow ((m int) (e i64) (r i64)) -> i64 !ffi
+  (let ((x (fxmod r 16)))
+    (cond
+      ((or (= (rp m 0) 0) (not (= (rp m 1) 0)) (not (= (rp m 4) 65536))) (entry m e (if (= (rp m 1) 0) -2 -9) 0 0 0))
+      ((fx= x 0) (entry m e -2 0 0 0))
+      ((fx= x 1) (entry m e -9 0 0 0))
+      (t (entry m e 1 0 0 0)))))
+
+;; Engine name outcome (op 4) {rc, copied length}: mode 0 the planned sequence (mismatched, short copy, or invalid
+;; occasionally), mode 1 a positive adopted sequence (or 0 / -1), mode 2 validity 1 (or 0).
+(def- draw-name ((m int) (e i64) (r i64)) -> i64 !ffi
+  (let ((x (fxmod r 16))
+        (md (pl m 0))
+        (n (rp m (if (= (pl m 0) 0) 1 6))))
+    (cond
+      ((fx= x 0) (entry m e 0 n 0 0))
+      ((fx= x 1) (entry m e -1 n 0 0))
+      ((= md 2) (entry m e 1 n 0 0))
+      ((= md 1) (entry m e (fx+ 1 (rnd m)) n 0 0))
+      ((fx= x 2) (entry m e (+ (pl m 3) 1) n 0 0))
+      ((fx= x 3) (entry m e (pl m 3) (- n 1) 0 0))
+      (t (entry m e (pl m 3) n 0 0)))))
+
+;; Outcome of a seal header (op 11, sealed bytes 100 or 99), pair count (op 12, 0..16 or a status), slot header
+;; (op 5, valid with a generation or 0), or commit / OP-MANIFEST-FAILED (ops 14..15, always 0).
+(def- draw-misc ((m int) (e i64) (op i64) (r i64)) -> i64 !ffi
+  (let ((x (fxmod r 16)))
+    (cond
+      ((fx= op 5) (if (fx= x 0) (entry m e 0 0 0 0) (entry m e 1 (fx+ 1 (fxmod (rnd m) 100000)) 0 0)))
+      ((fx= op 11) (entry m e (pick r) (if (fx= x 0) 99 100) 0 0))
+      ((fx= op 12) (entry m e (cond ((fx= x 0) -16) ((fx= x 1) -2) ((fx= x 2) 0) (t (fxmod (rnd m) 17))) 0 0 0))
+      (t (entry m e 0 0 0 0)))))
+
+;; Draw the outcome of the walker's current request into the next table entry of its op; returns the entry slot or
+;; -1 when op is out of range or its table is full.
+(def- draw ((m int) (op i64)) -> i64 !ffi
+  (if (or (fx< op 0) (fx> op 16))
+    -1
+    (let ((c (sfx m (fx+ 64 op))))
+      (if (fx>= c 8)
+        -1
+        (let ((e (tab-slot op c))
+              (r (rnd m)))
+          (put m (fx+ 64 op) (fx+ c 1))
+          (cond
+            ((fx= op 1) (draw-send m e r))
+            ((fx= op 2) (entry m e (pl m 6) 0 0 0))
+            ((fx= op 3) (draw-flow m e r))
+            ((fx= op 4) (draw-name m e r))
+            ((or (fx= op 5) (and (fx>= op 11) (fx<= op 15))) (draw-misc m e op r))
+            (t (entry m e (if (and (fx= op 16) (fx= (fxmod r 32) 0)) -20 (pick r)) 0 0 0))))))))
+
+;; 1 iff the walker's flow plan inputs ws[30..38) equal {1, writable, degraded, fence, slot, manifest bytes, 1, 0}.
+(def- flow-ok ((m int)) -> bool !ffi
+  (and (= (slot m 30) 1) (= (slot m 31) (rp m 0)) (= (slot m 32) (rp m 1)) (= (slot m 33) (rp m 9))
+       (= (slot m 34) (rp m 2)) (= (slot m 35) (rp m 4)) (= (slot m 36) 1) (= (slot m 37) 0)))
+
+;; Copy reply r[i..10) into ws[20 + i..30).
+(def- put-reply ((m int) (i i64)) -> i64 !ffi
+  (if (fx>= i 10)
+    0
+    (progn (put m (fx+ 20 i) (rp m i)) (put-reply m (fx+ i 1)))))
+
+;; Apply table entry e for op to the walker caller results like the adm_core.c db_rotate_locked executor (ADMR
+;; refusal ws[5], reply body ws[6] and table ws[20..30), slot generation ws[7], name length ws[8], sealed header bytes
+;; ws[9]) and return its status (-99 when the flow plan inputs differ from the reply).
+(def- apply-entry ((m int) (e i64) (op i64)) -> int !ffi
+  (let ((st (slot m e))
+        (v0 (slot m (fx+ e 1))))
+    (cond
+      ((fx= op 1)
+       (let ((rf (if (and (= st 0) (not (= v0 0))) v0 0)))
+         (put m 5 rf)
+         (if (= rf 0) st (slot m (fx+ e 2)))))
+      ((fx= op 2) (progn (put m 6 (pl m 5)) (put-reply m 0) st))
+      ((fx= op 3) (if (flow-ok m) st -99))
+      ((fx= op 4) (progn (put m 8 v0) st))
+      ((fx= op 5) (progn (put m 7 (if (= st 1) v0 0)) st))
+      ((fx= op 11) (progn (put m 9 v0) st))
+      (t st))))
+
+;; Copy the 4-slot request rq into slot dst.
+(def- copy-req ((m int) (dst i64) (i i64)) -> i64 !ffi
+  (if (fx>= i 4)
+    0
+    (progn (put m (fx+ dst i) (slot m (fx+ 40 i))) (copy-req m dst (fx+ i 1)))))
+
+;; Drive adm_s_rotate_walk like the adm_core.c caller loop, drawing each outcome lazily; returns the walk result.
+(def- walk-loop ((m int) (rc int)) -> int !ffi
+  (let ((k (c-walk (sp m 0) rc (sp m 40))))
+    (if (not (= k 1))
+      k
+      (let ((n (sfx m 85))
+            (op (sfx m 40)))
+        (if (fx< n 64) (copy-req m (fx+ 644 (fx* n 4)) 0) 0)
+        (put m 85 (fx+ n 1))
+        (if (fx>= n 64)
+          -98
+          (let ((e (draw m op)))
+            (walk-loop m (if (fx< e 0) -99 (apply-entry m e op)))))))))
+
+;; Draw a mode 0 parsed rotate-start reply {name o, n, log header o, n, slot, generation, manifest o, n} and its parse
+;; result (1, or -1 zeroing every span, or -2 keeping only the generation).
+(def- gen-reply0 ((m int)) -> i64 !ffi
+  (let ((x (fxmod (rnd m) 10))
+        (g (fx+ 1 (fxmod (rnd m) 100000))))
+    (put-plan m (vec 8 (fx+ 1 (fxmod (rnd m) 63)) 80 (fxmod (rnd m) 257) (fxmod (rnd m) 2) g 400 65536 0 0) 7)
+    (cond
+      ((fx= x 0) (progn (put m 50 -1) (zero-slots m 51 61)))
+      ((fx= x 1) (progn (put m 50 -2) (zero-slots m 51 61) (put m 56 g)))
+      (t (put m 50 1)))))
+
+;; Draw a mode 1..2 parsed open-end reply {writable, degraded, slot, manifest o, n, name o, n, log header o, n, fence}
+;; (mode 2 always caller-validated) and its parse result (1, or 0 keeping only the writable..manifest prefix).
+(def- gen-reply1 ((m int) (md i64)) -> i64 !ffi
+  (let* ((x (fxmod (rnd m) 40))
+         (w (if (and (fx= md 1) (fx< x 4)) 0 1))
+         (dg (if (and (fx= md 1) (fx>= x 4) (fx< x 8)) 1 0))
+         (mn (if (and (fx= md 1) (fx>= x 8) (fx< x 11)) 0 65536)))
+    (put-plan m (vec w dg (fxmod (rnd m) 2) 400 mn 8 (fx+ 1 (fxmod (rnd m) 63)) 80 (fx+ 36 (fxmod (rnd m) 64))
+                     (fxmod (rnd m) 2))
+              7)
+    (if (and (fx= md 1) (fx= (fxmod (rnd m) 10) 0))
+      (progn (put m 50 0) (zero-slots m 56 61))
+      (put m 50 1))))
+
+;; Copy vector p into plan slots 44 + off.. (off 0 plan header, off 7 reply).
+(def- put-plan ((m int) (p (vec i64)) (off i64)) -> i64 !ffi
+  (put-plan-at m p off 0))
+
+;; Copy p[i..) into plan slots 44 + off + i.. one element at a time.
+(def- put-plan-at ((m int) (p (vec i64)) (off i64) (i i64)) -> i64 !ffi
+  (if (fx>= i (len p))
+    0
+    (progn (put m (fx+ 44 (fx+ off i)) (at p i)) (put-plan-at m p off (fx+ i 1)))))
+
+;; Draw one plan into the plan slots and the walker inputs (ws[1..5), and for mode 2 ws[6] and ws[20..30)),
+;; resetting the loop, fill counts, and traces.
+(def- gen-plan ((m int)) -> i64 !ffi
+  (let* ((md (fxmod (rnd m) 3))
+         (sl (fxmod (rnd m) 2))
+         (fl (fxmod (rnd m) 2))
+         (sq (cond ((fx= md 1) 0) ((fx= (fxmod (rnd m) 50) 0) 1152921504606846975) (t (fx+ 1 (rnd m)))))
+         (g (fxmod (rnd m) 100000)))
+    (zero-slots m 0 86)
+    (put-plan m (vec md sl fl sq g (fx+ 65936 (fxmod (rnd m) 4000))) 0)
+    (if (fx= md 0) (gen-reply0 m) (gen-reply1 m md))
+    (put m 1 md)
+    (put m 2 (fxor sl (fx* 2 fl)))
+    (put m 3 sq)
+    (put m 4 g)
+    (if (fx= md 2) (progn (put m 6 (pl m 5)) (put-reply m 0)) 0)))
+
+;; Oracle request: record {op, a, b, c} in the oracle trace (first 64), bump the request count (81) and the per-op
+;; replay cursor (1156 + op), and return the op's next drawn outcome status with its v0 and v1 in slots 1173..1174,
+;; or -98 (keeping v0 and v1) once the walker never drew that many requests of op.
+(def- ref-env ((m int) (op i64) (a int) (b int) (c int)) -> int !ffi
+  (let ((n (sfx m 81))
+        (k (sfx m (fx+ 1156 op))))
+    (if (fx< n 64) (entry m (fx+ 900 (fx* n 4)) op a b c) 0)
+    (put m 81 (fx+ n 1))
+    (put m (fx+ 1156 op) (fx+ k 1))
+    (if (fx>= k (sfx m (fx+ 64 op)))
+      -98
+      (let ((e (tab-slot op k)))
+        (put m 1173 (slot m (fx+ e 1)))
+        (put m 1174 (slot m (fx+ e 2)))
+        (slot m e)))))
+
+;; Oracle v0 of the last replayed outcome.
+(def- ev0 ((m int)) -> int !ffi
+  (slot m 1173))
+
+;; True iff st is a fatal rotation status per the real adm_s_rotate_err_is_fatal leaf.
+(def- ref-fatal-p ((st int)) -> bool !ffi
+  (not (= (c-fatal st) 0)))
+
+;; Oracle poison: record verdict pv (slot 82) and return st.
+(def- ref-poison ((m int) (pv i64) (st int)) -> int !ffi
+  (put m 82 pv)
+  st)
+
+;; Legacy unsealed rotation write: plain log header, flush under the flush flag, then manifest slot ts.
+(def- ref-plain ((m int) (lo int) (ln int) (mo int) (ts int)) -> int !ffi
+  (let* ((s1 (ref-env m 7 0 lo ln))
+         (s2 (if (and (= s1 0) (not (= (pl m 2) 0))) (ref-env m 8 0 0 0) s1)))
+    (if (= s2 0) (ref-env m 9 0 mo ts) s2)))
+
+;; Legacy sealed log header: 24-byte salt, then the sealed header of seq (CORRUPT unless exactly 100 bytes).
+(def- ref-sealed-hdr ((m int) (seq int) (lo int) (ln int)) -> int !ffi
+  (let ((s1 (ref-env m 10 0 0 0)))
+    (if (not (= s1 0))
+      s1
+      (let ((s2 (ref-env m 11 seq lo ln)))
+        (cond
+          ((not (= s2 0)) s2)
+          ((not (= (ev0 m) 100)) -6)
+          (t 0))))))
+
+;; Legacy sealed manifest: salt pairs, sealed manifest, sealed header write, flush, slot ts, then the salt commit.
+(def- ref-sealed-body ((m int) (seq int) (mo int) (ts int)) -> int !ffi
+  (let* ((np (ref-env m 12 seq mo 0))
+         (s1 (if (< np 0) np (ref-env m 13 0 mo np)))
+         (s2 (if (= s1 0) (ref-env m 7 1 0 0) s1))
+         (s3 (if (and (= s2 0) (not (= (pl m 2) 0))) (ref-env m 8 0 0 0) s2))
+         (s4 (if (= s3 0) (ref-env m 9 1 0 ts) s3)))
+    (if (= s4 0) (ref-env m 14 seq 0 np) 0)
+    s4))
+
+;; Legacy rotate_write_log_and_manifest_locked over log header {lo, ln} and manifest mo into slot ts.
+(def- ref-write ((m int) (seq int) (lo int) (ln int) (mo int) (ts int)) -> int !ffi
+  (if (= (pl m 1) 0)
+    (ref-plain m lo ln mo ts)
+    (let ((st (ref-sealed-hdr m seq lo ln)))
+      (if (= st 0) (ref-sealed-body m seq mo ts) st))))
+
+;; Legacy db_publish_rotated_log_locked for generation g: mode 0 passes a fatal status through, else poison and clear
+;; (mode 0 with POISONED); success records g (slot 83).
+(def- ref-pub ((m int) (g int)) -> int !ffi
+  (let ((st (ref-env m 16 g 0 0))
+        (m0 (= (pl m 0) 0)))
+    (cond
+      ((= st 0) (progn (put m 83 g) st))
+      ((and m0 (ref-fatal-p st)) st)
+      (t (ref-poison m 2 (if m0 -13 st))))))
+
+;; Legacy pump_rotate_log_locked after the rotate-start send: parse, canonical name, write, publish.
+(def- ref-m0-reply ((m int)) -> int !ffi
+  (let* ((rk (ref-env m 2 0 0 0))
+         (rok (if (and (= rk 1) (or (not (= (ref-env m 4 1 (rp m 0) (rp m 1)) (pl m 3))) (not (= (ev0 m) (rp m 1)))))
+                -2
+                rk)))
+    (if (not (= rok 1))
+      (progn (ref-env m 15 (if (= rok -2) (rp m 5) (+ (pl m 4) 1)) 0 0) (ref-poison m 1 -13))
+      (let ((st (ref-write m (pl m 3) (rp m 2) (rp m 3) (rp m 6) (rp m 4))))
+        (if (= st 0)
+          (ref-pub m (rp m 5))
+          (progn (ref-env m 15 (rp m 5) 0 0) (if (ref-fatal-p st) st (ref-poison m 1 -13))))))))
+
+;; Legacy pump_rotate_log_locked: nonce (sizing the scratch), rotate-start send, then the reply plan.
+(def- ref-m0 ((m int)) -> int !ffi
+  (let ((st (ref-env m 0 1 0 0)))
+    (if (not (= st 0))
+      st
+      (let ((s1 (ref-env m 1 0 0 0)))
+        (cond
+          ((and (= s1 0) (not (= (ev0 m) 0))) (slot m 1174))
+          ((not (= s1 0)) (if (ref-fatal-p s1) s1 (ref-poison m 1 -13)))
+          (t (ref-m0-reply m)))))))
+
+;; Legacy db_ensure_writable_materialized_locked after an accepted reply whose flow plan is 1: adopted name sequence,
+;; slot header generation, prepare, write, publish (poison and clear on failure).
+(def- ref-m1-write ((m int)) -> int !ffi
+  (let ((ms (ref-env m 4 1 (rp m 5) (rp m 6))))
+    (if (or (<= ms 0) (not (= (ref-env m 5 0 (rp m 3) 0) 1)))
+      (ref-poison m 2 -2)
+      (let* ((g (ev0 m))
+             (_s (put m 84 ms))
+             (s1 (ref-env m 6 0 0 0))
+             (st (if (= s1 0) (ref-write m ms (rp m 7) (rp m 8) (rp m 3) (rp m 2)) s1)))
+        (if (= st 0)
+          (ref-pub m g)
+          (progn (ref-env m 15 g 0 0) (ref-poison m 2 st)))))))
+
+;; Legacy open-end reply verdict: the flow plan over a parsed reply, else DURABILITY_DEGRADED (degraded) or BAD_RECORD.
+(def- ref-m1-flow ((m int)) -> int !ffi
+  (cond
+    ((not (= (ref-env m 2 0 0 0) 0)) (ref-env m 3 0 (rp m 5) (rp m 6)))
+    ((not (= (rp m 1) 0)) -9)
+    (t -2)))
+
+;; Legacy db_ensure_writable_materialized_locked: nonce, open-end send, parse and flow plan; a rejected reply sends
+;; OP-MANIFEST-FAILED for a writable 64 KiB manifest's slot generation, then poisons and clears.
+(def- ref-m1 ((m int)) -> int !ffi
+  (let* ((s0 (ref-env m 0 0 0 0))
+         (st (if (= s0 0) (ref-env m 1 0 0 0) s0)))
+    (cond
+      ((not (= st 0)) st)
+      ((not (= (ev0 m) 0)) (slot m 1174))
+      (t (let ((mer (ref-m1-flow m)))
+           (if (= mer 1)
+             (ref-m1-write m)
+             (progn
+               (if (and (not (= (rp m 0) 0)) (= (rp m 4) 65536) (= (ref-env m 5 0 (rp m 3) 0) 1))
+                 (ref-env m 15 (ev0 m) 0 0)
+                 0)
+               (ref-poison m 2 (if (= mer -9) -9 -2)))))))))
+
+;; Legacy open_phase_end eager rotation write: engine name validity, slot header, prepare, then the write.
+(def- ref-m2 ((m int)) -> int !ffi
+  (if (or (not (= (ref-env m 4 0 (rp m 5) (rp m 6)) 1)) (not (= (ref-env m 5 0 (rp m 3) 0) 1)))
+    -2
+    (let* ((g (ev0 m))
+           (s1 (ref-env m 6 0 0 0))
+           (st (if (= s1 0) (ref-write m (pl m 3) (rp m 7) (rp m 8) (rp m 3) (rp m 2)) s1)))
+      (if (= st 0) (put m 83 g) 0)
+      st)))
+
+;; Independent legacy oracle: replay the walker's drawn outcome table through the retired adm_core.c rotation plan
+;; for the current plan; leaves {requests, poison verdict, generation, sequence} in slots 81..84 (generation and
+;; sequence only on success) and its request trace at 900, and returns the plan status.
+(def- ref-run ((m int)) -> int !ffi
+  (zero-slots m 81 85)
+  (zero-slots m 1156 1175)
+  (put m 84 (pl m 3))
+  (let ((st (cond ((= (pl m 0) 0) (ref-m0 m)) ((= (pl m 0) 1) (ref-m1 m)) (t (ref-m2 m)))))
+    (if (= st 0) 0 (progn (put m 83 0) (put m 84 0)))
+    st))
+
+;; 1 iff the first n slots of the walker and oracle traces are identical.
+(def- traces-eq ((m int) (i i64) (n i64)) -> bool !ffi
+  (cond
+    ((fx>= i n) t)
+    ((not (= (slot m (fx+ 644 i)) (slot m (fx+ 900 i)))) nil)
+    (t (traces-eq m (fx+ i 1) n))))
+
+;; Count one plan result class (mode 0..2 success, poisoned, other reject) and its sealed writes, OP-MANIFEST-FAILED
+;; sends, and publishes.
+(def- count-plan ((m int) (ra int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    (let ((s (fx+ 88 (cond ((= ra 0) (sfx m 44)) ((not (= (slot m 82) 0)) 3) (t 4)))))
+      (put m s (fx+ (sfx m s) 1)))
+    (let* ((b (fx+ 900 (fx* i 4)))
+           (op (sfx m b))
+           (k (cond ((and (fx= op 7) (= (slot m (fx+ b 1)) 1)) 93) ((fx= op 15) 94) ((fx= op 16) 95) (t 96))))
+      (put m k (fx+ (sfx m k) 1))
+      (count-plan m ra (fx+ i 1) n))))
+
+;; 1 iff walker result rb matches oracle result ra: poison verdict, request count, trace, and on success the
+;; published generation and sequence.
+(def- same-p ((m int) (ra int) (rb int)) -> bool !ffi
+  (let ((na (sfx m 81)))
+    (and (= ra rb) (= (slot m 10) (slot m 82)) (= na (sfx m 85)) (fx<= na 64) (traces-eq m 0 (fx* na 4))
+         (or (not (= ra 0)) (and (= (slot m 12) (slot m 83)) (= (slot m 3) (slot m 84)))))))
+
+;; Run one randomized plan through the walker and the legacy oracle; prints a diagnostic and returns 1 on mismatch.
+(def- diff-one ((m int) (it i64)) -> i64 (!io !ffi)
+  (gen-plan m)
+  (let* ((kb (walk-loop m 0))
+         (rb (if (= (slot m 0) -1) kb -97))
+         (ra (ref-run m)))
+    (if (same-p m ra rb)
+      (progn (count-plan m ra 0 (sfx m 81)) 0)
+      (progn
+        (print (cat "[FAIL] core_s rotate walk it=" (str it) " mode=" (str (pl m 0)) " sealed=" (str (pl m 1))
+                    " parse=" (str (pl m 6)) " ref=" (str ra) "/" (str (slot m 82)) "/" (str (sfx m 81)) " walk="
+                    (str rb) "/" (str (slot m 10)) "/" (str (sfx m 85))))
+        1))))
+
+;; Run plans it..count; returns 0 or 1 at the first mismatch.
+(def- diff-loop ((m int) (it i64) (count i64)) -> i64 (!io !ffi)
+  (cond
+    ((fx>= it count) 0)
+    ((fx= (diff-one m it) 0) (diff-loop m (fx+ it 1) count))
+    (t 1)))
+
+;; Mode 0 unsealed setup (flush, sequence 5, generation 9) driven to the outstanding parse with reply {name 8 + 10,
+;; header 80 + 36, slot 1, generation 77, manifest 400 + 65536} in a 70000-byte body.
+(def- e-m0 () -> (vec i64)
+  (vec 0 0 2 1 3 5 1 4 9 2 0 1 3 0 0 3 1 1 2 0 1 3 0 1 2 0 1 3 0 2 1 6 70000 1 20 8 1 21 10 1 22 80 1 23 36 1 24 1
+       1 25 77 1 26 400 1 27 65536))
+
+;; e-m0 past a valid parse to the outstanding canonical name request {4, 1, 8, 10}.
+(def- e-m0n () -> (vec i64)
+  (vec-append (e-m0) (vec 2 1 1 3 0 4 3 1 1 3 2 8 3 3 10)))
+
+;; Mode 1 sealed setup (generation 4) driven to the outstanding parse with reply {writable, slot 1, manifest
+;; 400 + 65536, name 8 + 10, header 80 + 36, fence} in a 70000-byte body.
+(def- e-m1 () -> (vec i64)
+  (vec 0 1 1 1 4 4 2 0 1 3 0 0 3 1 0 2 0 1 2 0 1 3 0 2 1 6 70000 1 20 1 1 22 1 1 23 400 1 24 65536 1 25 8 1 26 10
+       1 27 80 1 28 36 1 29 1))
+
+;; Mode 2 unsealed setup (flush, sequence 7) with the caller-validated table of e-m1 (slot 0).
+(def- e-m2 () -> (vec i64)
+  (vec 0 2 2 1 3 7 1 6 70000 1 20 1 1 23 400 1 24 65536 1 25 8 1 26 10 1 27 80 1 28 36))
+
+;; Fail-closed edge scripts of (code a b) triples over ws/rq: code 0 zeroes ws and sets mode ws[1] = a and flags
+;; ws[2] = b; 1 sets ws[a] = b; 2 steps with rc a expecting result b; 3 expects rq[a] = b; 4 expects ws[a] = b; 5 steps
+;; with rc a ignoring the result; 6 steps with a null ws expecting b; 7 steps with a null rq expecting b. A script is
+;; the concatenation of its setup prefix (e-m0, e-m1, e-m2) and tail.
+(def- edge-scripts () -> (list (vec i64))
+  (list
+    ;; 1..9: null ws/rq (latched), phase outside 0..21, mode 3, flags 4, sequence 0 / 2^60 / 2^60 - 1, a mode 1
+    ;; sequence, and a dirty progress slot.
+    (vec 6 0 -1)
+    (vec 0 0 0 1 3 5 7 0 -1 4 0 -1)
+    (vec 0 0 0 1 3 5 1 0 22 2 0 -1 4 0 -1)
+    (vec 0 3 0 1 3 5 2 0 -1)
+    (vec 0 0 4 1 3 5 2 0 -1)
+    (vec 0 0 0 2 0 -1)
+    (vec 0 0 0 1 3 1152921504606846976 2 0 -1 0 0 0 1 3 1152921504606846975 2 0 1 3 0 0 3 1 1)
+    (vec 0 1 0 1 3 5 2 0 -1)
+    (vec 0 0 0 1 3 5 1 19 1 2 0 -1)
+    ;; 10..15: mode 0 happy path (write, flush, slot, publish), positive nonce rc, nonce failure, transport -16
+    ;; (fatal, no poison) and -11 (poison POISONED), ADMR refusal pass-through.
+    (vec-append (e-m0n) (vec 1 8 10 2 5 1 3 0 7 3 1 0 3 2 80 3 3 36 2 0 1 3 0 8 2 0 1 3 0 9 3 2 400 3 3 1 2 0 1 3 0 16
+                             3 1 77 2 0 0 4 0 -1 4 10 0 4 12 77 4 19 3))
+    (vec 0 0 0 1 3 5 2 0 1 2 3 -1 4 0 -1)
+    (vec 0 0 0 1 3 5 2 0 1 2 -11 -11 4 10 0)
+    (vec 0 0 0 1 3 5 2 0 1 2 0 1 2 -16 -16 4 10 0)
+    (vec 0 0 0 1 3 5 2 0 1 2 0 1 2 -11 -13 4 10 1)
+    (vec 0 0 0 1 3 5 2 0 1 2 0 1 1 5 3 2 -20 -20 4 10 0)
+    ;; 16..21: mode 0 parse -1 (OP-MANIFEST-FAILED for generation 10) and -2 (reply generation 77), name sequence 6
+    ;; and copy length 9 mismatches, then a positive publish status and a non-zero OP-MANIFEST-FAILED result.
+    (vec 0 0 0 1 3 5 1 4 9 2 0 1 2 0 1 2 0 1 2 -1 1 3 0 15 3 1 10 4 10 1 2 0 -13 4 0 -1)
+    (vec 0 0 0 1 3 5 1 4 9 2 0 1 2 0 1 2 0 1 1 25 77 2 -2 1 3 0 15 3 1 77 2 0 -13)
+    (vec-append (e-m0n) (vec 1 8 10 2 6 1 3 0 15 3 1 77 4 10 1 2 0 -13))
+    (vec-append (e-m0n) (vec 1 8 9 2 5 1 3 0 15 3 1 77 2 0 -13))
+    (vec-append (e-m0n) (vec 1 8 10 2 5 1 2 0 1 2 0 1 2 0 1 3 0 16 2 3 -1 4 10 1))
+    (vec-append (e-m0n) (vec 1 8 10 2 6 1 2 5 -1 4 0 -1))
+    ;; 22..26: mode 0 write failures arm OP-MANIFEST-FAILED for 77 then pass fatal -16 through (no poison) or poison
+    ;; non-fatal -11 (POISONED); publish failures pass fatal -9 through or poison and clear (-11 -> POISONED); a
+    ;; positive write status rejects.
+    (vec-append (e-m0n) (vec 1 8 10 2 5 1 2 -16 1 3 0 15 3 1 77 2 0 -16 4 10 0))
+    (vec-append (e-m0n) (vec 1 8 10 2 5 1 2 0 1 2 -11 1 3 0 15 3 1 77 2 0 -13 4 10 1))
+    (vec-append (e-m0n) (vec 1 8 10 2 5 1 2 0 1 2 0 1 2 0 1 2 -9 -9 4 10 0))
+    (vec-append (e-m0n) (vec 1 8 10 2 5 1 2 0 1 2 0 1 2 0 1 2 -11 -13 4 10 2))
+    (vec-append (e-m0n) (vec 1 8 10 2 5 1 2 4 -1 4 10 1))
+    ;; 27..32: mode 0 span and range re-validation: name of 64 bytes, name past the body, slot 2, manifest of 65535
+    ;; bytes, log header past the body, and a 4 MiB + 1 body.
+    (vec-append (e-m0) (vec 1 21 64 2 1 -1 4 0 -1))
+    (vec-append (e-m0) (vec 1 20 69991 2 1 -1))
+    (vec-append (e-m0) (vec 1 24 2 2 1 1 1 8 10 2 5 -1))
+    (vec-append (e-m0) (vec 1 27 65535 2 1 1 1 8 10 2 5 -1))
+    (vec-append (e-m0) (vec 1 22 69965 2 1 1 1 8 10 2 5 -1))
+    (vec-append (e-m0) (vec 1 6 4194305 2 1 -1))
+    ;; 33..36: mode 1 sealed happy path (flow inputs, adopted sequence 42, slot generation 55, salt, seal header,
+    ;; 3 pairs, sealed manifest, sealed write, slot, commit, publish), a 99-byte sealed header (CORRUPT after
+    ;; OP-MANIFEST-FAILED, poison and clear), 17 pairs, and a pair status -16.
+    (vec-append (e-m1) (vec 2 1 1 3 0 3 3 2 8 3 3 10 4 30 1 4 31 1 4 33 1 4 34 1 4 35 65536 4 36 1 2 1 1 3 0 4 3 1 1
+                            2 42 1 3 0 5 3 2 400 1 7 55 2 1 1 3 0 6 2 0 1 3 0 10 2 0 1 3 0 11 3 1 42 3 2 80 3 3 36
+                            1 9 100 2 0 1 3 0 12 3 1 42 3 2 400 2 3 1 3 0 13 3 3 3 2 0 1 3 0 7 3 1 1 2 0 1 3 0 9 3 1 1
+                            3 3 1 2 0 1 3 0 14 3 1 42 3 3 3 2 0 1 3 0 16 3 1 55 2 0 0 4 3 42 4 12 55 4 10 0))
+    (vec-append (e-m1) (vec 2 1 1 2 1 1 2 42 1 1 7 55 2 1 1 2 0 1 2 0 1 1 9 99 2 0 1 3 0 15 3 1 55 4 10 2 2 0 -6))
+    (vec-append (e-m1) (vec 2 1 1 2 1 1 2 42 1 1 7 55 2 1 1 2 0 1 2 0 1 1 9 100 2 0 1 2 17 -1 4 10 2))
+    (vec-append (e-m1) (vec 2 1 1 2 1 1 2 42 1 1 7 55 2 1 1 2 0 1 2 0 1 1 9 100 2 0 1 2 -16 1 3 0 15 2 0 -16 4 10 2))
+    ;; 37..43: mode 1 reply failures: unparsed reply with a writable 64 KiB manifest reads its slot header and sends
+    ;; OP-MANIFEST-FAILED (31) before BAD_RECORD, degraded -9, slot header 0, not writable, failed flow -9, transport
+    ;; -11 (no poison), and the adopted-name and slot-header rejects (BAD_RECORD, poison and clear).
+    (vec-append (e-m1) (vec 2 0 1 3 0 5 3 2 400 1 7 31 2 1 1 3 0 15 3 1 31 4 10 2 2 0 -2))
+    (vec-append (e-m1) (vec 1 21 1 2 0 1 3 0 5 2 0 -9 4 10 2))
+    (vec-append (e-m1) (vec 1 20 0 2 0 -2 4 10 2))
+    (vec-append (e-m1) (vec 2 1 1 2 -9 1 3 0 5 1 7 8 2 1 1 3 0 15 3 1 8 2 0 -9))
+    (vec 0 1 0 2 0 1 2 0 1 2 -11 -11 4 10 0)
+    (vec-append (e-m1) (vec 2 1 1 2 1 1 2 0 -2 4 10 2))
+    (vec-append (e-m1) (vec 2 1 1 2 1 1 2 42 1 2 0 -2 4 10 2))
+    ;; 44..45: mode 1 prepare failure and publish failure (fatal -16 kept, poison and clear).
+    (vec-append (e-m1) (vec 2 1 1 2 1 1 2 42 1 1 7 55 2 1 1 2 -11 1 3 0 15 3 1 55 2 0 -11 4 10 2))
+    (vec 0 1 2 1 4 4 2 0 1 2 0 1 2 0 1 1 6 70000 1 20 1 1 23 400 1 24 65536 1 25 8 1 26 10 1 27 80 1 28 36 2 1 1 2 1 1
+         2 42 1 1 7 55 2 1 1 2 0 1 3 0 7 2 0 1 2 0 1 2 0 1 3 0 16 2 -16 -16 4 10 2)
+    ;; 46..49: mode 2 write-only happy path (name validity, slot header, prepare, write, flush, slot, no publish),
+    ;; invalid name (no poison), write failure pass-through (no OP-MANIFEST-FAILED), and sequence 0.
+    (vec-append (e-m2) (vec 2 0 1 3 0 4 3 1 0 3 2 8 3 3 10 2 1 1 3 0 5 1 7 66 2 1 1 3 0 6 2 0 1 3 0 7 3 2 80 2 0 1
+                            3 0 8 2 0 1 3 0 9 3 3 0 2 0 0 4 12 66 4 3 7 4 10 0))
+    (vec-append (e-m2) (vec 2 0 1 2 0 -2 4 10 0))
+    (vec-append (e-m2) (vec 2 0 1 2 1 1 1 7 66 2 1 1 2 0 1 2 -16 -16 4 10 0))
+    (vec 0 2 0 2 0 -1)
+    ;; 50..53: outstanding phase re-validation rejects -1 (latched): publish before a write, a failure slot header
+    ;; with nothing pending, a mode 0 flow plan, and a sealed phase of an unsealed plan.
+    (vec 0 0 0 1 3 5 1 0 20 2 0 -1 4 0 -1)
+    (vec 0 0 0 1 3 5 1 0 5 2 1 -1)
+    (vec 0 0 0 1 3 5 1 0 4 2 1 -1)
+    (vec-append (e-m0n) (vec 1 8 10 2 5 1 1 0 13 2 0 -1 4 0 -1))
+    ;; 54: an outstanding failure slot header whose reply manifest size changed to 0 rejects -1 (latched).
+    (vec-append (e-m1) (vec 2 0 1 3 0 5 1 24 0 2 1 -1 4 0 -1))
+    ;; 55..60: a tampered mode (3, or -1 on a mode 2 name), flags (4, -1), or progress (4) past entry rejects -1
+    ;; before consuming rc (no OP-MANIFEST-FAILED is armed), poisoning a corrupt mode.
+    (vec-append (e-m0n) (vec 1 1 3 2 5 -1 4 0 -1 4 10 1 4 12 0))
+    (vec-append (e-m2) (vec 2 0 1 1 1 -1 2 0 -1 4 0 -1 4 17 0 4 10 1))
+    (vec-append (e-m0n) (vec 1 2 4 2 5 -1 4 0 -1 4 10 1 4 19 0))
+    (vec-append (e-m0n) (vec 1 2 -1 2 5 -1 4 0 -1))
+    (vec-append (e-m0n) (vec 1 19 4 2 5 -1 4 0 -1))
+    (vec-append (e-m1) (vec 2 1 1 2 1 1 1 1 3 2 42 -1 4 3 0 4 10 1))
+    ;; 61..65: publish fails closed (-1, progress stays written) on generation 0 when emitted, and when outstanding on
+    ;; sequence 0, sequence 2^60, or generation 0 or -5.
+    (vec-append (e-m0n) (vec 1 8 10 2 5 1 2 0 1 2 0 1 1 12 0 2 0 -1 4 0 -1 4 10 1 4 19 2))
+    (vec-append (e-m0n) (vec 1 8 10 2 5 1 2 0 1 2 0 1 2 0 1 3 0 16 1 3 0 2 0 -1 4 19 2 4 10 1))
+    (vec-append (e-m0n) (vec 1 8 10 2 5 1 2 0 1 2 0 1 2 0 1 3 0 16 1 3 1152921504606846976 2 0 -1 4 19 2))
+    (vec-append (e-m0n) (vec 1 8 10 2 5 1 2 0 1 2 0 1 2 0 1 3 0 16 1 12 0 2 0 -1 4 19 2))
+    (vec-append (e-m0n) (vec 1 8 10 2 5 1 2 0 1 2 0 1 2 0 1 3 0 16 1 12 -5 2 0 -1 4 19 2))
+    ;; 66..68: a positive pending failure rejects -1 at an outstanding failure slot header or OP-MANIFEST-FAILED
+    ;; (never looping or succeeding), as does an outstanding failure slot header after progress.
+    (vec-append (e-m1) (vec 2 0 1 3 0 5 1 11 5 2 1 -1 4 0 -1 4 10 2))
+    (vec-append (e-m1) (vec 2 0 1 3 0 5 1 7 31 2 1 1 3 0 15 1 11 5 2 0 -1 4 0 -1))
+    (vec-append (e-m1) (vec 2 0 1 3 0 5 1 19 1 2 1 -1 4 0 -1))
+    ;; 69..72: a mode 1 adopted sequence of 2^60 rejects -1 before adopting it (ws[3], ws[15] stay 0; poison and
+    ;; clear) while 2^60 - 1 is adopted; an outstanding slot header rejects sequence 2^60 and a zero parse result.
+    (vec-append (e-m1) (vec 2 1 1 2 1 1 2 1152921504606846976 -1 4 3 0 4 15 0 4 10 2))
+    (vec-append (e-m1) (vec 2 1 1 2 1 1 2 1152921504606846975 1 3 0 5 4 3 1152921504606846975 4 15 1))
+    (vec-append (e-m1) (vec 2 1 1 2 1 1 2 42 1 1 3 1152921504606846976 2 1 -1 4 0 -1 4 10 2 4 19 0 4 12 0))
+    (vec-append (e-m1) (vec 2 1 1 2 1 1 2 42 1 1 16 0 2 1 -1 4 0 -1))
+    ;; 73..75: dirty salt pair, parse result, or flow result slots on entry reject -1 before any request.
+    (vec 0 0 0 1 3 5 1 14 1 2 0 -1 4 10 0)
+    (vec 0 1 0 1 16 1 2 0 -1 4 10 0)
+    (vec 0 0 0 1 3 5 1 18 1 2 0 -1 4 10 0)
+    ;; 76..78: a fail-closed -1 poisons only past the send: a mode 1 transport -1 passes through unpoisoned, a
+    ;; positive mode 1 send result poisons and clears, and a mode 2 positive write status never poisons.
+    (vec 0 1 0 2 0 1 2 0 1 2 -1 -1 4 10 0)
+    (vec 0 1 0 2 0 1 2 0 1 2 5 -1 4 10 2)
+    (vec-append (e-m2) (vec 2 0 1 2 1 1 1 7 66 2 1 1 2 0 1 2 4 -1 4 10 0))))
+
+;; Run one edge script from triple i; returns 0 or the 1-based failing triple.
+(def- edge-run ((m int) (xs (vec i64)) (i i64)) -> i64 !ffi
+  (if (fx>= i (len xs))
+    0
+    (let* ((c (at xs i))
+           (a (at xs (fx+ i 1)))
+           (b (at xs (fx+ i 2)))
+           (ok (cond
+                 ((fx= c 0) (progn (zero-slots m 0 44) (put m 1 a) (put m 2 b) t))
+                 ((fx= c 1) (progn (put m a b) t))
+                 ((fx= c 2) (= (c-walk (sp m 0) a (sp m 40)) b))
+                 ((fx= c 3) (= (slot m (fx+ 40 a)) b))
+                 ((fx= c 4) (= (slot m a) b))
+                 ((fx= c 5) (progn (c-walk (sp m 0) a (sp m 40)) t))
+                 ((fx= c 6) (= (c-walk 0 a (sp m 40)) b))
+                 (t (= (c-walk (sp m 0) a 0) b)))))
+      (if ok (edge-run m xs (fx+ i 3)) (fx+ (fx/ i 3) 1)))))
+
+;; Run every edge script; prints a diagnostic and returns 1 at the first failure, else 0.
+(def- run-edges ((m int) (xs (list (vec i64))) (id i64)) -> i64 (!io !ffi)
+  (if (null xs)
+    0
+    (let ((r (edge-run m (car xs) 0)))
+      (if (fx= r 0)
+        (run-edges m (cdr xs) (fx+ id 1))
+        (progn (print (cat "[FAIL] core_s rotate walk edge " (str id) " step " (str r))) 1)))))
+
+;; Entrypoint: fail-closed edges, then 500000 randomized plans; exit 1 with a [FAIL] diagnostic on any mismatch.
+(def main () -> i64 (!io !ffi)
+  (let* ((m (c-calloc (block-slots) 8))
+         (edges (edge-scripts))
+         (ne (len edges)))
+    (put m 86 1103515245)
+    (let ((r (if (fx= (run-edges m edges 1) 0) (diff-loop m 0 500000) 1)))
+      (if (fx= r 0)
+        (print (cat "[PASS] adm_core_s rotate walk differential (500000 plans: " (str (slot m 88)) " rotated / "
+                    (str (slot m 89)) " open-end published / " (str (slot m 90)) " eager written, " (str (slot m 91))
+                    " poisoned, " (str (slot m 92)) " other rejects; " (str (slot m 93)) " sealed log writes, "
+                    (str (slot m 94)) " OP-MANIFEST-FAILED, " (str (slot m 95)) " publishes, " (str (slot m 96))
+                    " other requests; " (str ne) " fail-closed edges)"))
+        nil)
+      (c-free m)
+      r)))

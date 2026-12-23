@@ -1,0 +1,451 @@
+;;; lib/os/net_wlan_drv.aln -- Untrusted FullMAC Wi-Fi RX-scheduling adapter (dom = 42).
+;;;
+;;; Effectful (!io) RX-only link adapter with ZERO TX ring, doorbell, or command register write authority.
+;;; Enforces LinkQual (rx-prefix = 0, rx-span = 1514, oversize-drop, completion-after-emission or positive
+;;; drain bound), fails closed on FramePostTx with ERR_RIGHTS, manages one-use RX slots tagged with
+;;; scan-window-gen for SCAN-STOP-DRAIN isolation, and emits immutable WlRxCompletion snapshots.
+;;; Direct imports: os.sys, os.hal_types, os.hal_core, os.hal_pci, os.hal_spi, os.hal_uart,
+;;; os.net_abi, os.net_wl_abi, result.
+;;; Specification: docs/ALIEN-OS-WIRELESS-DESIGN.md Sections 2.1, 2.2, 3.1.
+
+(module os.net_wlan_drv
+  (export
+    ;; Constants
+    WLAN-DRV-RX-PREFIX WLAN-DRV-RX-SPAN WLAN-DRV-MAX-RX-RING WLAN-DRV-MAX-SCAN-RING
+    WLAN-BUS-PCI WLAN-BUS-SPI WLAN-BUS-UART
+    WLAN-DESC-DATA-FRAME WLAN-DESC-SCAN-RESULT WLAN-DESC-EAPOL-FRAME
+    ;; Structs
+    WlanLinkQual make-wlanlinkqual wlanlinkqual-p
+    wlanlinkqual-rx-prefix wlanlinkqual-rx-span wlanlinkqual-oversize-drop
+    wlanlinkqual-completion-after-emission wlanlinkqual-drain-bound-us
+    WlanRxSlot make-wlanrxslot wlanrxslot-p
+    wlanrxslot-buf-id wlanrxslot-gen wlanrxslot-scan-window-gen wlanrxslot-armed
+    WlanRxStamp make-wlanrxstamp wlanrxstamp-p
+    wlanrxstamp-boot-id wlanrxstamp-radio-id wlanrxstamp-att-gen wlanrxstamp-rf-ep
+    wlanrxstamp-permit-gen wlanrxstamp-scan-txn-id wlanrxstamp-sess-id
+    wlanrxstamp-sess-epoch wlanrxstamp-display-epoch wlanrxstamp-scan-window-gen
+    WlanDrvState make-wlandrvstate wlandrvstate-p
+    wlandrvstate-boot-id wlandrvstate-radio-id wlandrvstate-att-gen wlandrvstate-dom-id
+    wlandrvstate-bus-kind wlandrvstate-bus-revoked wlandrvstate-qual wlandrvstate-ifc-epoch
+    wlandrvstate-scan-window-gen wlandrvstate-scan-window-active wlandrvstate-rx-slots
+    wlandrvstate-last-gen wlandrvstate-pending-rx wlandrvstate-dropped-oversize
+    wlandrvstate-dropped-stale-scan
+    ;; Qualification & lifecycle
+    wlan-link-qual-default wlan-link-qual-valid-p wlan-link-qual-to-hal
+    wlan-drv-new wlan-drv-revoke-rx-slice wlan-drv-grant-rx-slice
+    ;; Frame command, scan-window & RX intake
+    wlan-drv-handle-frame-cmd wlan-drv-arm-scan-window wlan-drv-stop-drain-scan-window
+    wlan-drv-intake-rx-frame wlan-drv-pop-completion
+    ;; Read-only bus probe
+    wlan-drv-probe-bus)
+
+  (import os.sys :as sys)
+  (import os.hal_types :as ht)
+  (import os.hal_core :as hc)
+  (import os.hal_pci :as hpci)
+  (import os.hal_spi :as hspi)
+  (import os.hal_uart :as huart)
+  (import os.net_abi :as nabi)
+  (import os.net_wl_abi :as abi)
+  (import result :as res)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants & Structs
+  ;; ---------------------------------------------------------------------------
+
+  ;; Required byte prefix before Ethernet II frames in RX buffers.
+  (def WLAN-DRV-RX-PREFIX () -> i64 0)
+
+  ;; Maximum bare Ethernet II frame span accepted on RX (oversize frames dropped).
+  (def WLAN-DRV-RX-SPAN () -> i64 1514)
+
+  ;; Maximum number of RX ring descriptor slots (0..63).
+  (def WLAN-DRV-MAX-RX-RING () -> i64 64)
+
+  ;; Maximum number of scan RX ring entries (0..63).
+  (def WLAN-DRV-MAX-SCAN-RING () -> i64 64)
+
+  ;; Bus kind identifier for PCIe FullMAC Wi-Fi controllers.
+  (def WLAN-BUS-PCI () -> i64 1)
+
+  ;; Bus kind identifier for SPI FullMAC Wi-Fi controllers.
+  (def WLAN-BUS-SPI () -> i64 2)
+
+  ;; Bus kind identifier for UART FullMAC Wi-Fi controllers.
+  (def WLAN-BUS-UART () -> i64 3)
+
+  ;; Trusted RX descriptor tag: ordinary Ethernet II data frame.
+  (def WLAN-DESC-DATA-FRAME () -> i64 1)
+
+  ;; Trusted RX descriptor tag: wireless scan result frame subject to scan-window isolation.
+  (def WLAN-DESC-SCAN-RESULT () -> i64 2)
+
+  ;; Trusted RX descriptor tag: EAPOL authentication/key-exchange frame.
+  (def WLAN-DESC-EAPOL-FRAME () -> i64 3)
+
+  ;; Link qualification descriptor for FullMAC Wi-Fi RX/TX emission guarantees.
+  (struct WlanLinkQual
+    (rx-prefix i64)
+    (rx-span i64)
+    (oversize-drop bool)
+    (completion-after-emission bool)
+    (drain-bound-us i64))
+
+  ;; One-use RX descriptor slot armed by FrameRepostRx and tagged with live scan-window-gen.
+  (struct WlanRxSlot
+    (buf-id i64)
+    (gen i64)
+    (scan-window-gen i64)
+    (armed bool))
+
+  ;; Immutable intake origin tag stamped at trusted bus intake before driver handoff.
+  (struct WlanRxStamp
+    (boot-id i64)
+    (radio-id i64)
+    (att-gen i64)
+    (rf-ep i64)
+    (permit-gen i64)
+    (scan-txn-id i64)
+    (sess-id i64)
+    (sess-epoch i64)
+    (display-epoch i64)
+    (scan-window-gen i64))
+
+  ;; FullMAC RX-scheduling adapter state; starts bus-revoked until kernel REQUAL-INIT completes.
+  (struct WlanDrvState
+    (boot-id i64)
+    (radio-id i64)
+    (att-gen i64)
+    (dom-id i64)
+    (bus-kind i64)
+    (bus-revoked bool)
+    (qual WlanLinkQual)
+    (ifc-epoch i64)
+    (scan-window-gen i64)
+    (scan-window-active bool)
+    (rx-slots (map i64 WlanRxSlot))
+    (last-gen (map i64 i64))
+    (pending-rx (list abi/WlRxCompletion))
+    (dropped-oversize i64)
+    (dropped-stale-scan i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Internal Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff k names a supported FullMAC bus kind (PCI=1, SPI=2, UART=3).
+  (def- bus-kind-valid-p ((k i64)) -> bool
+    (or (fx= k (WLAN-BUS-PCI))
+        (fx= k (WLAN-BUS-SPI))
+        (fx= k (WLAN-BUS-UART))))
+
+  ;; True iff k names a trusted 1-byte RX descriptor tag (1=DATA, 2=SCAN_RESULT, 3=EAPOL).
+  (def- desc-kind-valid-p ((k i64)) -> bool
+    (or (fx= k (WLAN-DESC-DATA-FRAME))
+        (fx= k (WLAN-DESC-SCAN-RESULT))
+        (fx= k (WLAN-DESC-EAPOL-FRAME))))
+
+  ;; True iff x lies within the exact 52-bit non-negative identity range [0, WL-ACC-MAX-ID].
+  (def- id-in-range-p ((x i64)) -> bool
+    (and (fx>= x 0) (fx<= x (abi/WL-ACC-MAX-ID))))
+
+  ;; Rebuild WlanDrvState updating rx-slots, last-gen, pending-rx, and drop counters.
+  (def- state-update-rx ((st WlanDrvState)
+                         (slots (map i64 WlanRxSlot))
+                         (lgen (map i64 i64))
+                         (pending (list abi/WlRxCompletion))
+                         (drop-ov i64)
+                         (drop-sc i64))
+      -> WlanDrvState
+    (make-wlandrvstate
+      (wlandrvstate-boot-id st)
+      (wlandrvstate-radio-id st)
+      (wlandrvstate-att-gen st)
+      (wlandrvstate-dom-id st)
+      (wlandrvstate-bus-kind st)
+      (wlandrvstate-bus-revoked st)
+      (wlandrvstate-qual st)
+      (wlandrvstate-ifc-epoch st)
+      (wlandrvstate-scan-window-gen st)
+      (wlandrvstate-scan-window-active st)
+      slots
+      lgen
+      pending
+      drop-ov
+      drop-sc))
+
+  ;; Construct an immutable WlRxCompletion from trusted intake stamp, live ifc-epoch, and payload.
+  (def- build-rx-completion ((stamp WlanRxStamp) (ifc-epoch i64) (payload str))
+      -> abi/WlRxCompletion
+    (abi/make-wlrxcompletion
+      (wlanrxstamp-boot-id stamp)
+      (wlanrxstamp-radio-id stamp)
+      (wlanrxstamp-att-gen stamp)
+      (wlanrxstamp-rf-ep stamp)
+      (wlanrxstamp-permit-gen stamp)
+      (wlanrxstamp-scan-txn-id stamp)
+      (wlanrxstamp-sess-id stamp)
+      (wlanrxstamp-sess-epoch stamp)
+      (wlanrxstamp-display-epoch stamp)
+      0
+      0
+      0
+      0
+      0
+      0
+      0
+      ifc-epoch
+      payload))
+
+  ;; True iff a scan result falls outside the active scan window or carries a stale window generation.
+  (def- stale-scan-result-p ((st WlanDrvState) (slot WlanRxSlot) (stamp WlanRxStamp)) -> bool
+    (let ((live-gen (wlandrvstate-scan-window-gen st)))
+      (or (not (wlandrvstate-scan-window-active st))
+          (not (fx= (wlanrxslot-scan-window-gen slot) live-gen))
+          (not (fx= (wlanrxstamp-scan-window-gen stamp) live-gen)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Qualification & Slice Lifecycle
+  ;; ---------------------------------------------------------------------------
+
+  ;; Default qualified FullMAC Wi-Fi LinkQual (0-byte prefix, 1514-byte span, 5 ms drain bound).
+  (def wlan-link-qual-default () -> WlanLinkQual
+    (make-wlanlinkqual (WLAN-DRV-RX-PREFIX) (WLAN-DRV-RX-SPAN) t t 5000))
+
+  ;; Enforce frozen RX layout, pre-DMA oversize drop, and emission-completion or positive drain bound.
+  (def wlan-link-qual-valid-p ((q WlanLinkQual)) -> bool
+    (and (fx= (wlanlinkqual-rx-prefix q) (WLAN-DRV-RX-PREFIX))
+         (fx= (wlanlinkqual-rx-span q) (WLAN-DRV-RX-SPAN))
+         (wlanlinkqual-oversize-drop q)
+         (fx>= (wlanlinkqual-drain-bound-us q) 0)
+         (or (wlanlinkqual-completion-after-emission q)
+             (fx> (wlanlinkqual-drain-bound-us q) 0))))
+
+  ;; Project WlanLinkQual into the shared HW-HAL LinkQual bitmask descriptor.
+  (def wlan-link-qual-to-hal ((q WlanLinkQual)) -> ht/LinkQual
+    (let* ((b0 (if (wlanlinkqual-oversize-drop q) (ht/LINK-QUAL-OVERSIZE-DROP) 0))
+           (b1 (if (wlanlinkqual-completion-after-emission q)
+                 (ht/LINK-QUAL-COMPLETION-AFTER-EMISSION)
+                 0))
+           (b2 (if (fx> (wlanlinkqual-drain-bound-us q) 0) (ht/LINK-QUAL-DRAIN-BOUND) 0))
+           (bits (fxor b0 (fxor b1 b2))))
+      (ht/make-linkqual
+        (wlanlinkqual-rx-prefix q)
+        (wlanlinkqual-rx-span q)
+        bits
+        (wlanlinkqual-drain-bound-us q))))
+
+  ;; Initialize a FullMAC RX adapter starting bus-revoked until kernel REQUAL-INIT grants the RX slice.
+  (def wlan-drv-new ((boot-id i64) (radio-id i64) (att-gen i64) (bus-kind i64) (qual WlanLinkQual))
+      -> (res/Result WlanDrvState str)
+    (cond
+      ((not (bus-kind-valid-p bus-kind))
+       (res/Err (sys/os-err "ERR_ARG" "bus-kind must be 1=PCI, 2=SPI, or 3=UART")))
+      ((not (wlan-link-qual-valid-p qual))
+       (res/Err (sys/os-err "ERR_ARG" "WlanLinkQual failed qualification checks")))
+      ((not (and (id-in-range-p boot-id) (id-in-range-p radio-id) (id-in-range-p att-gen)))
+       (res/Err (sys/os-err "ERR_ARG" "adapter identity field out of 52-bit range")))
+      (t
+       (res/Ok (make-wlandrvstate
+                 boot-id radio-id att-gen (abi/DOM-WLAN-DRV) bus-kind t qual
+                 0 0 nil (map) (map) nil 0 0)))))
+
+  ;; Revoke RX slice access and flush all armed RX slots and queued completions (REQUALIFYING/QUARANTINED/DEAD).
+  (def wlan-drv-revoke-rx-slice ((st WlanDrvState)) -> WlanDrvState
+    (make-wlandrvstate
+      (wlandrvstate-boot-id st)
+      (wlandrvstate-radio-id st)
+      (wlandrvstate-att-gen st)
+      (wlandrvstate-dom-id st)
+      (wlandrvstate-bus-kind st)
+      t
+      (wlandrvstate-qual st)
+      (wlandrvstate-ifc-epoch st)
+      (wlandrvstate-scan-window-gen st)
+      nil
+      (map)
+      (wlandrvstate-last-gen st)
+      nil
+      (wlandrvstate-dropped-oversize st)
+      (wlandrvstate-dropped-stale-scan st)))
+
+  ;; Release the RX-only bus slice after kernel REQUAL-INIT completes, flushing pre-existing slots/queue.
+  (def wlan-drv-grant-rx-slice ((st WlanDrvState) (ifc-epoch i64)) -> WlanDrvState
+    (make-wlandrvstate
+      (wlandrvstate-boot-id st)
+      (wlandrvstate-radio-id st)
+      (wlandrvstate-att-gen st)
+      (wlandrvstate-dom-id st)
+      (wlandrvstate-bus-kind st)
+      nil
+      (wlandrvstate-qual st)
+      ifc-epoch
+      (wlandrvstate-scan-window-gen st)
+      (wlandrvstate-scan-window-active st)
+      (map)
+      (wlandrvstate-last-gen st)
+      nil
+      (wlandrvstate-dropped-oversize st)
+      (wlandrvstate-dropped-stale-scan st)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Frame Commands, Scan Windows & RX Intake
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff gen is non-increasing relative to the highest generation previously armed for buf-id.
+  (def- slot-gen-reused-p ((lgen (map i64 i64)) (buf-id i64) (gen i64)) -> bool
+    (match (res/map-get-opt lgen buf-id)
+      ((res/None) (fx< gen 0))
+      ((res/Some prev) (fx<= gen prev))))
+
+  ;; Process a link FrameCmd: unconditionally reject FramePostTx and arm monotonic FrameRepostRx slots.
+  (def wlan-drv-handle-frame-cmd ((st WlanDrvState) (cmd nabi/FrameCmd))
+      -> (res/Result WlanDrvState str)
+    (match cmd
+      ((nabi/FramePostTx _ _ _ _)
+       (res/Err "ERR_RIGHTS: wlan_drv has zero TX authority"))
+      ((nabi/FrameRepostRx ep buf-id gen)
+       (cond
+         ((wlandrvstate-bus-revoked st)
+          (res/Err (sys/os-err "ERR_STATE" "RX slice is revoked")))
+         ((not (fx= ep (wlandrvstate-ifc-epoch st)))
+          (res/Err (sys/os-err "ERR_STALE" "FrameRepostRx ifc-epoch mismatch")))
+         ((or (fx< buf-id 0) (fx>= buf-id (WLAN-DRV-MAX-RX-RING)))
+          (res/Err (sys/os-err "ERR_LIMIT" "FrameRepostRx buf-id out of 0..63")))
+         ((slot-gen-reused-p (wlandrvstate-last-gen st) buf-id gen)
+          (res/Err (sys/os-err "ERR_STALE" "FrameRepostRx gen must be strictly increasing per buf-id")))
+         (t
+          (let* ((slot (make-wlanrxslot buf-id gen (wlandrvstate-scan-window-gen st) t))
+                 (slots2 (put (wlandrvstate-rx-slots st) buf-id slot))
+                 (lgen2 (put (wlandrvstate-last-gen st) buf-id gen)))
+            (res/Ok (state-update-rx st slots2 lgen2
+                      (wlandrvstate-pending-rx st)
+                      (wlandrvstate-dropped-oversize st)
+                      (wlandrvstate-dropped-stale-scan st)))))))))
+
+  ;; Open a new scan RX window by advancing scan-window-gen and marking the window active.
+  (def wlan-drv-arm-scan-window ((st WlanDrvState)) -> WlanDrvState
+    (make-wlandrvstate
+      (wlandrvstate-boot-id st)
+      (wlandrvstate-radio-id st)
+      (wlandrvstate-att-gen st)
+      (wlandrvstate-dom-id st)
+      (wlandrvstate-bus-kind st)
+      (wlandrvstate-bus-revoked st)
+      (wlandrvstate-qual st)
+      (wlandrvstate-ifc-epoch st)
+      (fx+ (wlandrvstate-scan-window-gen st) 1)
+      t
+      (wlandrvstate-rx-slots st)
+      (wlandrvstate-last-gen st)
+      (wlandrvstate-pending-rx st)
+      (wlandrvstate-dropped-oversize st)
+      (wlandrvstate-dropped-stale-scan st)))
+
+  ;; Execute SCAN-STOP-DRAIN boundary: close window, unlink pre-boundary RX slots, flush queue, bump gen.
+  (def wlan-drv-stop-drain-scan-window ((st WlanDrvState)) -> WlanDrvState
+    (make-wlandrvstate
+      (wlandrvstate-boot-id st)
+      (wlandrvstate-radio-id st)
+      (wlandrvstate-att-gen st)
+      (wlandrvstate-dom-id st)
+      (wlandrvstate-bus-kind st)
+      (wlandrvstate-bus-revoked st)
+      (wlandrvstate-qual st)
+      (wlandrvstate-ifc-epoch st)
+      (fx+ (wlandrvstate-scan-window-gen st) 1)
+      nil
+      (map)
+      (wlandrvstate-last-gen st)
+      nil
+      (wlandrvstate-dropped-oversize st)
+      (wlandrvstate-dropped-stale-scan st)))
+
+  ;; Validate and ingest an RX DMA completion via trusted desc-kind, returning one direct completion.
+  (def wlan-drv-intake-rx-frame ((st WlanDrvState) (buf-id i64) (gen i64)
+                                 (stamp WlanRxStamp) (payload str) (desc-kind i64))
+      -> (res/Result (pair WlanDrvState (? abi/WlRxCompletion)) str)
+    (cond
+      ((wlandrvstate-bus-revoked st)
+       (res/Err (sys/os-err "ERR_STATE" "RX slice is revoked")))
+      ((not (desc-kind-valid-p desc-kind))
+       (res/Err (sys/os-err "ERR_KIND" "unknown RX descriptor desc-kind")))
+      (t
+       (match (res/map-get-opt (wlandrvstate-rx-slots st) buf-id)
+         ((res/None)
+          (res/Err (sys/os-err "ERR_STALE" "unknown RX slot")))
+         ((res/Some slot)
+          (if (or (not (wlanrxslot-armed slot)) (not (fx= (wlanrxslot-gen slot) gen)))
+            (res/Err (sys/os-err "ERR_STALE" "unarmed or stale RX slot"))
+            (let* ((disarmed (make-wlanrxslot buf-id gen (wlanrxslot-scan-window-gen slot) nil))
+                   (slots2 (put (wlandrvstate-rx-slots st) buf-id disarmed))
+                   (lgen (wlandrvstate-last-gen st))
+                   (plen (len payload))
+                   (is-scan (fx= desc-kind (WLAN-DESC-SCAN-RESULT))))
+              (cond
+                ((or (fx= plen 0) (fx> plen (WLAN-DRV-RX-SPAN)))
+                 (let ((st2 (state-update-rx st slots2 lgen
+                              (wlandrvstate-pending-rx st)
+                              (fx+ (wlandrvstate-dropped-oversize st) 1)
+                              (wlandrvstate-dropped-stale-scan st))))
+                   (res/Ok (cons st2 nil))))
+                ((and is-scan (stale-scan-result-p st slot stamp))
+                 (let ((st2 (state-update-rx st slots2 lgen
+                              (wlandrvstate-pending-rx st)
+                              (wlandrvstate-dropped-oversize st)
+                              (fx+ (wlandrvstate-dropped-stale-scan st) 1))))
+                   (res/Ok (cons st2 nil))))
+                (t
+                 (let* ((comp (build-rx-completion stamp (wlandrvstate-ifc-epoch st) payload))
+                        (st2 (state-update-rx st slots2 lgen
+                               (wlandrvstate-pending-rx st)
+                               (wlandrvstate-dropped-oversize st)
+                               (wlandrvstate-dropped-stale-scan st))))
+                   (res/Ok (cons st2 comp))))))))))))
+
+  ;; Dequeue the oldest pending WlRxCompletion in FIFO order, returning nil when empty.
+  (def wlan-drv-pop-completion ((st WlanDrvState))
+      -> (pair WlanDrvState (? abi/WlRxCompletion))
+    (let ((q (wlandrvstate-pending-rx st)))
+      (if (null q)
+        (cons st nil)
+        (let ((st2 (state-update-rx st
+                     (wlandrvstate-rx-slots st)
+                     (wlandrvstate-last-gen st)
+                     (cdr q)
+                     (wlandrvstate-dropped-oversize st)
+                     (wlandrvstate-dropped-stale-scan st))))
+          (cons st2 (car q))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Read-Only Bus Probe (!io, Zero TX Writes)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Verify read-only status register BusOp shape for PCI, SPI, or UART without issuing any writes.
+  (def- probe-bus-readonly-ok-p ((bus-kind i64)) -> bool
+    (cond
+      ((fx= bus-kind (WLAN-BUS-PCI))
+       (and (not (null (hpci/pci-reg-table)))
+            (ht/bus-op-valid-p (ht/MmioRd 0 (hpci/PCI-REG-STATUS) 2 1))))
+      ((fx= bus-kind (WLAN-BUS-SPI))
+       (and (not (null (hspi/spi-reg-table (hspi/SPI-KIND-PL022))))
+            (ht/bus-op-valid-p (ht/MmioRd 0 (hspi/PL022-SR) 4 2))))
+      ((fx= bus-kind (WLAN-BUS-UART))
+       (and (not (null (huart/uart-reg-table (huart/UART-KIND-PL011) 4)))
+            (ht/bus-op-valid-p (ht/MmioRd 0 (huart/PL011-FR) 4 3))))
+      (t nil)))
+
+  ;; Perform a read-only bus and LinkQual sanity probe (!io) with zero TX or MMIO write operations.
+  (def wlan-drv-probe-bus ((st WlanDrvState)) -> (res/Result bool str) !io
+    (cond
+      ((wlandrvstate-bus-revoked st)
+       (res/Err (sys/os-err "ERR_STATE" "cannot probe bus while RX slice is revoked")))
+      ((not (ht/link-qualified-p (wlan-link-qual-to-hal (wlandrvstate-qual st))))
+       (res/Err (sys/os-err "ERR_STATE" "HAL LinkQual check failed")))
+      ((not (probe-bus-readonly-ok-p (wlandrvstate-bus-kind st)))
+       (res/Err (sys/os-err "ERR_KIND" "read-only bus probe failed for bus-kind")))
+      (t
+       (let ((out (hc/hal-ok (ht/DvInt (wlandrvstate-bus-kind st)) 0)))
+         (if (hc/hal-outcome-valid-p out)
+           (res/Ok t)
+           (res/Err (sys/os-err "ERR_STATE" "invalid HAL probe outcome"))))))))

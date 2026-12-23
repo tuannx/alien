@@ -254,7 +254,7 @@ Shell commands:
 - **Crash recovery & bounds:**
   - Replay accepts a valid contiguous prefix plus at most one torn tail sector with a zero suffix (or a torn superblock if all record sectors are zero) without altering disk bytes; the next put repairs it.
   - Bad superblocks on used volumes, malformed checksum-valid records, or nonempty sectors past a hole fail closed. Uncertain writes latch `fs write-failed`; device loss after replay enters `fs cached: device unavailable`. `SYS_FS_LIST` pages live keys from cursor 0 (no compaction).
-- **Companion pure VFS ([`lib/os_vfs.aln`](../lib/os_vfs.aln)):** Runs under `--caps none` with overflow-safe quotas, `y/os-ctr-next`, `os-vfs-immutable-p`, single-pass `segs-scan`, exact order-independent `max-dir < min-len` ancestor-skip, affine FBIP map builds, and `map-fold`.
+- **Companion pure VFS ([`lib/os/vfs.aln`](../lib/os/vfs.aln)):** Runs under `--caps none` with overflow-safe quotas, `y/os-ctr-next`, `os-vfs-immutable-p`, single-pass `segs-scan`, exact order-independent `max-dir < min-len` ancestor-skip, affine FBIP map builds, and `map-fold`.
 
 ---
 

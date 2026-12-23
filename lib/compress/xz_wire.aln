@@ -1,0 +1,216 @@
+;;; XZ framing primitives: bounded VLIs, hardware CRC32, slicing-by-8 CRC64, and zero padding.
+(module compress.xz_wire
+  (export magic zeros? vli vli-value vli-next append-vli check-length checksum checksum-range check-table
+          check-table32 checksum-range32 crc32 crc32-range)
+  (import crypto :as cr)
+  (import internal_util :only (u64->fx))
+
+  ;; Stream magic, expressed as explicit wire bytes.
+  (def magic () -> str (cat (bytes-byte 253) "7zXZ" (bytes-byte 0)))
+
+  ;; Inner loop scanning validated byte range s[p..end) for zero padding bytes.
+  (def- zeros-loop ((s str) (p i64) (end i64)) -> bool
+    (or (fx= p end) (and (fx= (byte s p) 0) (zeros-loop s (fx+ p 1) end))))
+
+  ;; Verifies a checked series of padding bytes without allocating a slice (returns nil on out-of-bounds range).
+  (def zeros? ((s str) (p i64) (end i64)) -> bool
+    (and (fx>= p 0) (fx<= p end) (fx<= end (len s)) (zeros-loop s p end)))
+
+  ;; All meaningful sizes and IDs fit four VLI bytes under Alien's input and output bounds.
+  ;; Reject nonminimal encodings, truncation and larger wire values before any narrowing.
+  (def- vli-loop ((s str) (p i64) (end i64) (k i64) (v i64)) -> i64
+    (if (or (fx= k 28) (fx>= p end)) -1
+      (let* ((b (byte s p)) (n (fxor v (fxshl (fxand b 127) k))) (q (fx+ p 1)))
+        (cond ((fx>= b 128) (vli-loop s q end (fx+ k 7) n))
+              ((and (fx= b 0) (fx> k 0)) -1)
+              (t (fxor (fxshl q 28) n))))))
+
+  ;; Returns the next byte cursor and the bounded VLI packed into a nonnegative scalar.
+  (def vli ((s str) (p i64) (end i64)) -> i64
+    (if (or (fx< p 0) (fx> end (len s))) -1 (vli-loop s p end 0 0)))
+
+  ;; Extracts the VLI value from a verified packed result.
+  (def vli-value ((r i64)) -> i64 (fxand r 268435455))
+
+  ;; Extracts the cursor from a verified packed result.
+  (def vli-next ((r i64)) -> i64 (fxshr r 28))
+
+  ;; Encodes a bounded VLI in canonical wire order.
+  (def append-vli ((dst !strbuf) (n i64)) -> !strbuf
+    (if (fx< n 128) (strbuf-push-byte! dst n)
+      (append-vli (strbuf-push-byte! dst (fxor (fxand n 127) 128)) (fxshr n 7))))
+
+  ;; Only the four check IDs standardized by the XZ format are understood.
+  (def check-length ((check i64)) -> i64
+    (cond ((fx= check 0) 0) ((fx= check 1) 4) ((fx= check 4) 8) ((fx= check 10) 32) (t -1)))
+
+  ;; XZ header, index and footer checks use reflected IEEE CRC32 over a checked span without slicing.
+  (def crc32-range ((s str) (p i64) (end i64)) -> i64
+    (if (or (fx< p 0) (fx> p end) (fx> end (len s))) 0 (crc32-ieee-str 0 s p (fx- end p))))
+
+  ;; XZ header, index and footer checks use reflected IEEE CRC32.
+  (def crc32 ((s str)) -> i64 (crc32-ieee-str 0 s 0 (len s)))
+
+  ;; Computes one 64-bit reflected ECMA-182 CRC64 table entry in branchless unboxed u64 arithmetic (zero BigInt boxing).
+  (def- crc64-entry ((c int) (poly int) (n i64)) -> int
+    (if (fx= n 0) c
+      (crc64-entry (u64-xor (u64-shr c 1) (u64-and (u64- 0 (u64-and c 1)) poly)) poly (fx- n 1))))
+
+  ;; Populates the 256-entry single-byte CRC64 table as signed 64-bit words in tab[0..255].
+  (def- crc64-table ((tab !i64-vec) (poly int) (i i64)) -> !i64-vec
+    (if (fx= i 256) tab
+      (crc64-table (i64-vec-set tab i (u64->i64 (crc64-entry (u64 i) poly 8))) poly (fx+ i 1))))
+
+  ;; Extends the one-byte recurrence into fifteen more tables (4096 i64 slots = 32 KiB L1-resident) for slicing by 16.
+  (def- crc64-extend ((tab !i64-vec) (i i64) (level i64)) -> i64-vec
+    (cond ((fx= level 4096) tab)
+          ((fx= i 256) (crc64-extend tab 0 (fx+ level 256)))
+          (t (let* ((prev (i64-vec-ref tab (fx+ (fx- level 256) i)))
+                    (j (fxand (u64->fx (u64-and prev 255)) 255))
+                    (nxt (u64-xor (u64-shr prev 8) (i64-vec-ref tab j))))
+               (crc64-extend (i64-vec-set tab (fx+ level i) (u64->i64 nxt)) (fx+ i 1) level)))))
+
+  ;; Shares the 32 KiB 16-way native 64-bit CRC64 tables across blocks; other Check kinds need no workspace.
+  (def check-table ((check i64)) -> i64-vec
+    (if (fx= check 4)
+      (let ((poly (u64-or (u64-shl 3379320725 32) 3615952706)))
+        (crc64-extend (crc64-table (i64-vec-make 4096 0) poly 0) 0 256))
+      (i64-vec-make 0 0)))
+
+  ;; Scalar tail for native u64 CRC64, emitting the complemented 8-byte CRC in little-endian wire order.
+  (def- crc64-tail ((s str) (p i64) (n i64) (tab i64-vec) (crc int)) -> str
+    (if (fx>= p n)
+      (strbuf-to-str (strbuf-push-u64! (strbuf-new 8) (u64-not crc)))
+      (let* ((j (fxand (u64->fx (u64-and (u64-xor crc (byte s p)) 255)) 255))
+             (nc (u64-xor (u64-shr crc 8) (i64-vec-ref tab j))))
+        (crc64-tail s (fx+ p 1) n tab nc))))
+
+  ;; Inline one 8-byte slicing-by-8 CRC64 step over s[p..p+7] using the 16 KiB i64-vec table (register-lean).
+  (defmacro crc64-step8 (s p tab crc)
+    `(let* ((c8-x (u64-xor ,crc (bytes-u64-at ,s ,p)))
+            (c8-lo (u64->fx (u64-and c8-x 4294967295)))
+            (c8-a0 (u64-xor (i64-vec-ref ,tab (fx+ 1792 (fxand c8-lo 255)))
+                            (i64-vec-ref ,tab (fx+ 1536 (fxand (fxshr c8-lo 8) 255)))))
+            (c8-a1 (u64-xor c8-a0 (i64-vec-ref ,tab (fx+ 1280 (fxand (fxshr c8-lo 16) 255)))))
+            (c8-a2 (u64-xor c8-a1 (i64-vec-ref ,tab (fx+ 1024 (fxand (fxshr c8-lo 24) 255)))))
+            (c8-hi (u64->fx (u64-shr c8-x 32)))
+            (c8-b0 (u64-xor (i64-vec-ref ,tab (fx+ 768 (fxand c8-hi 255)))
+                            (i64-vec-ref ,tab (fx+ 512 (fxand (fxshr c8-hi 8) 255)))))
+            (c8-b1 (u64-xor c8-b0 (i64-vec-ref ,tab (fx+ 256 (fxand (fxshr c8-hi 16) 255)))))
+            (c8-b2 (u64-xor c8-b1 (i64-vec-ref ,tab (fxand (fxshr c8-hi 24) 255)))))
+       (u64-xor c8-a2 c8-b2)))
+
+  ;; Finishes the remaining 7 slicing-by-8 lookups for x using a 2-accumulator XOR tree (0 spills, cuts serial depth 7 -> 4!).
+  (defmacro crc64-rest7 (x lo tab a0)
+    `(let* ((r7-a1 (u64-xor ,a0 (i64-vec-ref ,tab (fx+ 1536 (fxand (fxshr ,lo 8) 255)))))
+            (r7-a2 (u64-xor r7-a1 (i64-vec-ref ,tab (fx+ 1280 (fxand (fxshr ,lo 16) 255)))))
+            (r7-a3 (u64-xor r7-a2 (i64-vec-ref ,tab (fx+ 1024 (fxand (fxshr ,lo 24) 255)))))
+            (r7-hi (u64->fx (u64-shr ,x 32)))
+            (r7-b0 (u64-xor (i64-vec-ref ,tab (fx+ 768 (fxand r7-hi 255)))
+                            (i64-vec-ref ,tab (fx+ 512 (fxand (fxshr r7-hi 8) 255)))))
+            (r7-b1 (u64-xor r7-b0 (i64-vec-ref ,tab (fx+ 256 (fxand (fxshr r7-hi 16) 255)))))
+            (r7-b2 (u64-xor r7-b1 (i64-vec-ref ,tab (fxand (fxshr r7-hi 24) 255)))))
+       (u64-xor r7-a3 r7-b2)))
+
+  ;; Evaluates a balanced 4-lookup CRC64 XOR quartet with only 2 live accumulators (depth-2 XOR tree).
+  (defmacro crc64-q4 (tab w b3 b2 b1 b0)
+    `(let* ((q4-a (u64-xor (i64-vec-ref ,tab (fx+ ,b3 (fxand ,w 255)))
+                           (i64-vec-ref ,tab (fx+ ,b2 (fxand (fxshr ,w 8) 255)))))
+            (q4-b (u64-xor (i64-vec-ref ,tab (fx+ ,b1 (fxand (fxshr ,w 16) 255)))
+                           (i64-vec-ref ,tab (fx+ ,b0 (fxand (fxshr ,w 24) 255))))))
+       (u64-xor q4-a q4-b)))
+
+  ;; Slicing-by-16 unboxed u64 CRC64 loop (5 params in ABI GPRs, 32 KiB L1-resident table, 0 GF(2) combine overhead).
+  (def- crc64-loop16-inner ((s str) (p i64) (end i64) (tab i64-vec) (c int)) -> int
+    (if (fx> (fx+ p 16) end) c
+      (let* ((x0 (u64-xor c (bytes-u64-at s p)))
+             (x1 (bytes-u64-at s (fx+ p 8)))
+             (lo0 (u64->fx (u64-and x0 4294967295)))
+             (q0 (crc64-q4 tab lo0 3840 3584 3328 3072))
+             (hi0 (u64->fx (u64-shr x0 32)))
+             (q01 (u64-xor q0 (crc64-q4 tab hi0 2816 2560 2304 2048)))
+             (lo1 (u64->fx (u64-and x1 4294967295)))
+             (q2 (crc64-q4 tab lo1 1792 1536 1280 1024))
+             (hi1 (u64->fx (u64-shr x1 32)))
+             (q23 (u64-xor q2 (crc64-q4 tab hi1 768 512 256 0))))
+        (crc64-loop16-inner s (fx+ p 16) end tab (u64-xor q01 q23)))))
+
+  ;; Guards table size and slice bounds once outside crc64-loop16-inner.
+  (def- crc64-loop16 ((s str) (p i64) (end i64) (tab i64-vec) (c int)) -> str
+    (if (or (fx< (i64-vec-len tab) 4096) (fx< p 0) (fx> end (len s)))
+      (crc64-tail s p end tab c)
+      (let* ((rem (fxand (fx- end p) 15)) (lim (fx- end rem))
+             (c1 (crc64-loop16-inner s p lim tab c)))
+        (crc64-tail s lim end tab c1))))
+
+  ;; Computes a block check directly over a checked byte span without allocating substrings.
+  (def checksum-range ((s str) (p i64) (end i64) (check i64) (tab i64-vec)) -> str
+    (cond
+      ((or (fx< p 0) (fx> p end) (fx> end (len s))) "")
+      ((fx= check 1) (bytes-u32 (crc32-range s p end)))
+      ((fx= check 4)
+       (let ((tb (if (fx>= (i64-vec-len tab) 4096) tab (check-table 4))))
+         (if (fx>= (i64-vec-len tb) 4096)
+           (crc64-loop16 s p end tb (u64-not 0))
+           (crc64-tail s p end tb (u64-not 0)))))
+      ((fx= check 10) (cr/sha256 (sub s p end)))
+      (t "")))
+
+  ;; Converts an unsigned 32-bit half to a signed 32-bit i32-vec lane.
+  (def- to-s32 ((x i64)) -> i64 (if (fx>= x 2147483648) (fx- x 4294967296) x))
+
+  ;; Copies the 2048-entry 64-bit CRC64 table into a legacy 4096-entry split-32 i32-vec table.
+  (def- pack-crc64-32 ((src i64-vec) (k i64) (i i64) (dst !i32-vec)) -> i32-vec
+    (cond ((fx= k 8) dst)
+          ((fx= i 256) (pack-crc64-32 src (fx+ k 1) 0 dst))
+          (t (let* ((w (i64-vec-ref src (fx+ (fxshl k 8) i)))
+                    (lo (to-s32 (fxand (u64->fx (u64-and w 4294967295)) 4294967295)))
+                    (hi (to-s32 (fxand (u64->fx (u64-shr w 32)) 4294967295)))
+                    (base (fx+ (fxshl k 9) i)))
+               (pack-crc64-32 src k (fx+ i 1) (i32-vec-set (i32-vec-set dst base lo) (fx+ base 256) hi))))))
+
+  ;; Builds the legacy 16 KiB i32-vec split-32 slicing-by-8 CRC64 table.
+  (def check-table32 ((check i64)) -> i32-vec
+    (if (fx= check 4) (pack-crc64-32 (check-table 4) 0 0 (i32-vec-make 4096 0)) (i32-vec-make 0 0)))
+
+  ;; Looks up four signed i32-vec table contributions; masking to 32 bits happens once after all eight XORs.
+  (defmacro crc64-lanes32 (tab a b c d base)
+    `(fxxor (fxxor (i32-vec-ref ,tab (fx+ ,(fx+ base 1536) ,a)) (i32-vec-ref ,tab (fx+ ,(fx+ base 1024) ,b)))
+            (fxxor (i32-vec-ref ,tab (fx+ ,(fx+ base 512) ,c)) (i32-vec-ref ,tab (fx+ ,base ,d)))))
+
+  ;; Scalar tail for i32-vec CRC64 table, emitting the complemented CRC in little-endian wire order.
+  (def- crc64-tail32 ((s str) (p i64) (n i64) (tab i32-vec) (lo i64) (hi i64)) -> str
+    (if (fx= p n)
+      (cat (bytes-u32 (fxxor lo 4294967295)) (bytes-u32 (fxxor hi 4294967295)))
+      (let ((j (fxxor (byte s p) (fxand lo 255))))
+        (crc64-tail32 s (fx+ p 1) n tab
+          (fxand (fxxor (fxor (fxshr lo 8) (fxshl (fxand hi 255) 24)) (i32-vec-ref tab j)) 4294967295)
+          (fxand (fxxor (fxshr hi 8) (i32-vec-ref tab (fx+ j 256))) 4294967295)))))
+
+  ;; Slicing-by-8 CRC64 loop using a 16 KiB L1-resident i32-vec table (16 loads + 2 masks per 8 bytes).
+  (def- crc64-loop8-32 ((s str) (p i64) (n i64) (tab i32-vec) (lo i64) (hi i64)) -> str
+    (if (fx> (fx+ p 8) n)
+      (crc64-tail32 s p n tab lo hi)
+      (let* ((x0 (fxxor lo (bytes-u32-at s p)))
+             (x1 (fxxor hi (bytes-u32-at s (fx+ p 4))))
+             (a0 (fxand x0 255)) (b0 (fxand (fxshr x0 8) 255)) (c0 (fxand (fxshr x0 16) 255)) (d0 (fxshr x0 24))
+             (a1 (fxand x1 255)) (b1 (fxand (fxshr x1 8) 255)) (c1 (fxand (fxshr x1 16) 255)) (d1 (fxshr x1 24)))
+        (crc64-loop8-32 s (fx+ p 8) n tab
+                        (fxand (fxxor (crc64-lanes32 tab a0 b0 c0 d0 2048) (crc64-lanes32 tab a1 b1 c1 d1 0)) 4294967295)
+                        (fxand (fxxor (crc64-lanes32 tab a0 b0 c0 d0 2304) (crc64-lanes32 tab a1 b1 c1 d1 256)) 4294967295)))))
+
+  ;; Computes a block check over a checked byte span using the compact L1-resident i32-vec CRC64 table.
+  (def checksum-range32 ((s str) (p i64) (end i64) (check i64) (tab i32-vec)) -> str
+    (cond
+      ((or (fx< p 0) (fx> p end) (fx> end (len s))) "")
+      ((fx= check 1) (bytes-u32 (crc32-range s p end)))
+      ((fx= check 4)
+       (if (fx>= (i32-vec-len tab) 4096)
+         (crc64-loop8-32 s p end tab 4294967295 4294967295)
+         (crc64-loop8-32 s p end (check-table32 4) 4294967295 4294967295)))
+      ((fx= check 10) (cr/sha256 (sub s p end)))
+      (t "")))
+
+  ;; Provides a standalone check when no stream workspace is available.
+  (def checksum ((s str) (check i64)) -> str
+    (checksum-range s 0 (len s) check (check-table check))))

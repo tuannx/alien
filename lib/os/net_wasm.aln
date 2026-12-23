@@ -1,0 +1,1620 @@
+;;; lib/os/net_wasm.aln -- Production T3-Wasm browser-live Fetch adapter (Section 8.2).
+;;;
+;;; Effectful, imports ONLY os.net_abi, os.access, os.net_wasm_port, os.net_core_state,
+;;; os.net_core, os.net_access, os.net_url, result.
+;;; ZERO os.fs_store, os.fs_core, os.fs_log, os.fs_wire, os.net_mock, os.net_dns, dns,
+;;; os.net_flow, os.net_http1, http1, os.net_l2l3, os.net_core_t1, os.net_virtio,
+;;; os.net_tls_host, os.net_entropy_*, acr_*.
+;;;
+;;; Implements ALL of docs/ALIEN-OS-NETWORKING-DESIGN.md Section 8.2:
+;;;   - B0: canonical URL + Section 5.1 special-use name refusal; IP literal rejected via
+;;;         os-net-resolve-allowed-core (tls_mode = 1).
+;;;   - B1: single atomic step: method allowlist (GET/HEAD bodyless, POST/PUT/DELETE),
+;;;         Section 6.4 caller header check, 16 in-flight slots/dom-gen, 12.3125 MiB working-set
+;;;         ceiling (4 MiB staged + 1 MiB URL/hdr + 4 MiB move copy + 2 MiB buf pool + 1 MiB head
+;;;         pool + 256 KiB ops + 64 KiB copy-out), bodyless GET/HEAD (has-body = nil) vs empty POST
+;;;         (has-body = t), os-net-resolve-allowed-core(needs-query = 1) + AlienFS
+;;;         os-acc-egress-allowed-core(req_sink = 16), serviceWorker.controller == nil and canonical
+;;;         URL round-trip check, atomic ledger commit + ONESHOT burn + READY bridge ConnRecord
+;;;         (M1 -> M2 FetchCmd with redirect="error", credentials="omit", mode="cors",
+;;;         cache="no-store", referrerPolicy="no-referrer", keepalive=false).
+;;;   - B9: incremental packed response head (<= 64 KiB incl. offsets, <= 128 fields; overflow ->
+;;;         NetErrIndeterminate("head_too_large"), never truncates; content-length = -1 when unknown);
+;;;         BYOB boot check + min(65536, remaining_ledger) view pull + null-body (HEAD/204/304) skip
+;;;         + 1-byte end-of-body probe (done -> NetOk, byte -> response_too_large) + BYOB error ->
+;;;         read_failed; Fetch rejection -> fetch_rejected; ordinary 300/304 delivered.
+;;;   - Bridge lifecycle ACTIVE -> RETIRED and ACTIVE -> ABORTING -> RETIRED holding credits until
+;;;     settled; refuses net-derive to untrusted targets.
+
+(module os.net_wasm
+  (export
+    ;; Working-set & Section 8.2 constants
+    LIVE-MAX-INFLIGHT-PER-DOM LIVE-MAX-STAGED-BODY-BYTES LIVE-MAX-URL-HDR-BYTES
+    LIVE-MAX-TRANSIENT-MOVE-BYTES LIVE-MAX-BUF-POOL-BYTES LIVE-MAX-HEAD-POOL-BYTES
+    LIVE-MAX-OPS-PER-DOM LIVE-OP-RECORD-BYTES LIVE-COPY-OUT-OVERLAP-BYTES
+    LIVE-WORKING-SET-CEILING-BYTES LIVE-BYOB-VIEW-MAX
+    LIVE-PACKED-HEAD-MAX-BYTES LIVE-PACKED-HEAD-MAX-FIELDS
+    BRIDGE-ACTIVE BRIDGE-ABORTING BRIDGE-RETIRED
+    ;; Data structures (Section 8.2)
+    BrowserEnv make-browserenv browserenv-p
+    browserenv-byob-supported browserenv-sw-controller-null browserenv-url-roundtrip-href
+    FetchCmd make-fetchcmd fetchcmd-p
+    fetchcmd-bridge-id fetchcmd-url fetchcmd-method fetchcmd-headers
+    fetchcmd-has-body fetchcmd-body fetchcmd-credentials fetchcmd-redirect
+    fetchcmd-mode fetchcmd-cache fetchcmd-referrer-policy fetchcmd-keepalive
+    BridgeRecord make-bridgerecord bridgerecord-p
+    bridgerecord-bridge-id bridgerecord-op-id bridgerecord-op-gen
+    bridgerecord-handle bridgerecord-handle-gen bridgerecord-conn-id bridgerecord-conn-gen
+    bridgerecord-slot-id bridgerecord-slot-epoch bridgerecord-owner-dom bridgerecord-owner-gen
+    bridgerecord-method bridgerecord-state bridgerecord-abort-requested
+    bridgerecord-staged-body-bytes bridgerecord-url-hdr-bytes bridgerecord-head-credit
+    bridgerecord-buf-credit bridgerecord-max-resp-bytes bridgerecord-resp-delivered
+    bridgerecord-packed-head-bytes bridgerecord-packed-head-fields bridgerecord-head-entries
+    bridgerecord-status bridgerecord-head-begun bridgerecord-head-committed
+    bridgerecord-null-body bridgerecord-probe-pending bridgerecord-planned-view
+    bridgerecord-completed
+    LiveDomCredits make-livedomcredits livedomcredits-p
+    livedomcredits-inflight livedomcredits-staged-body-bytes livedomcredits-url-hdr-bytes
+    livedomcredits-transient-move-bytes livedomcredits-buf-pool-bytes
+    livedomcredits-head-pool-bytes livedomcredits-op-records
+    WasmLiveState make-wasmlivestate wasmlivestate-p
+    wasmlivestate-port wasmlivestate-byob-enabled wasmlivestate-next-bridge-id
+    wasmlivestate-bridges wasmlivestate-dom-credits
+    LiveStepResult make-livestepresult livestepresult-p
+    livestepresult-state livestepresult-outcome livestepresult-cmd
+    livestepresult-head livestepresult-bytes livestepresult-child-slot
+    ;; Lifecycle, credits & B0
+    os-net-wasm-live-new os-net-wasm-live-with-now os-net-wasm-live-sync-fs-prov
+    os-net-wasm-live-working-set-bytes os-net-wasm-live-get-credits os-net-wasm-live-b0-check
+    ;; B1 atomic dispatch
+    os-net-wasm-live-b1-dispatch
+    ;; B9 incremental packed head, BYOB streaming & Fetch rejection
+    os-net-wasm-live-b9-head-begin os-net-wasm-live-b9-head-field os-net-wasm-live-b9-head-commit
+    os-net-wasm-live-b9-byob-plan os-net-wasm-live-b9-byob-chunk
+    os-net-wasm-live-b9-fetch-rejected
+    ;; Bridge abort/settle, handle operations, derive & quarantine
+    os-net-wasm-live-abort os-net-wasm-live-settle
+    os-net-wasm-live-poll os-net-wasm-live-recv os-net-wasm-live-close
+    os-net-wasm-live-derive os-net-wasm-live-revoke os-net-wasm-live-drop
+    os-net-wasm-live-quarantine-latch
+    ;; Wave anet-v3-4 V2 isolated TabFetchTable, no-preflight, ACAO/3xx & 4-exit custody (v3 §6.1)
+    WASM-V2-BRIDGE-BASE WASM-V2-MAX-INFLIGHT WASM-V2-MAX-RECEIPTS
+    WASM-V2-HDR-SINGLE-MAX WASM-V2-HDR-AGG-MAX
+    WASM-V2-EXIT-ADMISSION-FAIL WASM-V2-EXIT-PRE-BIND-CANCEL
+    WASM-V2-EXIT-CLOSE WASM-V2-EXIT-CLOSE-RETIRE
+    WASM-V2-RCPT-ACTIVE WASM-V2-RCPT-TIMED-OUT WASM-V2-RCPT-RETIRED WASM-V2-RCPT-CONSUMED
+    WasmV2Ticket make-wasmv2ticket wasmv2ticket-p
+    wasmv2ticket-bridge-id wasmv2ticket-auth-slot wasmv2ticket-auth-gen
+    wasmv2ticket-tab-slot wasmv2ticket-tab-gen wasmv2ticket-dispatch-id
+    wasmv2ticket-nav-hi28 wasmv2ticket-nav-lo28 wasmv2ticket-tab-origin
+    wasmv2ticket-target-url wasmv2ticket-method wasmv2ticket-state wasmv2ticket-exit-kind
+    WasmV2Table make-wasmv2table wasmv2table-p
+    wasmv2table-host-origin wasmv2table-allow-host-origin wasmv2table-ipc-prov-verified
+    wasmv2table-next-bridge-id wasmv2table-inflight wasmv2table-tickets
+    wasmv2table-tabs wasmv2table-did-hwm
+    os-net-wasm-v2-table-new os-net-wasm-v2-with-ipc-prov
+    WasmV2TabBinding make-wasmv2tabbinding wasmv2tabbinding-p
+    wasmv2tabbinding-auth-slot wasmv2tabbinding-auth-gen wasmv2tabbinding-tab-slot
+    wasmv2tabbinding-tab-gen wasmv2tabbinding-tab-origin wasmv2tabbinding-nav-hi28
+    wasmv2tabbinding-nav-lo28
+    os-net-wasm-v2-register-tab
+    os-net-wasm-v2-method-ok-p os-net-wasm-v2-hdr-safelist-ok-p
+    os-net-wasm-v2-nopreflight-ok-p os-net-wasm-v2-check-response
+    os-net-wasm-v2-admit os-net-wasm-v2-record-no-handle-final
+    os-net-wasm-v2-close-retire os-net-wasm-v2-poll-ticket
+    os-net-wasm-v2-ack-ticket os-net-wasm-v2-teardown-gen
+    os-net-wasm-v2-deliver-gen-prov)
+
+  (import os.net_abi :as abi)
+  (import os.access :as acc-fs)
+  (import os.net_wasm_port :as wp)
+  (import os.net_core_state :as cs)
+  (import os.net_core :as core)
+  (import os.net_access :as acc)
+  (import os.net_url :as url)
+  (import browser.net_tab_access :as tacc)
+  (import result :as res)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants & Data Structures (Section 8.2)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Maximum in-flight Fetch slots per domain generation (Section 8.2 B1).
+  (def LIVE-MAX-INFLIGHT-PER-DOM () -> i64 16)
+  ;; Maximum staged request bodies per domain generation (4 MiB, Section 8.2).
+  (def LIVE-MAX-STAGED-BODY-BYTES () -> i64 4194304)
+  ;; Maximum staged URLs and headers per domain generation (1 MiB, Section 8.2).
+  (def LIVE-MAX-URL-HDR-BYTES () -> i64 1048576)
+  ;; Maximum transient ArrayBuffer move copy per domain generation (4 MiB, Section 8.2).
+  (def LIVE-MAX-TRANSIENT-MOVE-BYTES () -> i64 4194304)
+  ;; Shared BYOB read + published unread buffer pool per domain generation (2 MiB, Section 8.2).
+  (def LIVE-MAX-BUF-POOL-BYTES () -> i64 2097152)
+  ;; Retained response head pool per domain generation (1 MiB, Section 8.2).
+  (def LIVE-MAX-HEAD-POOL-BYTES () -> i64 1048576)
+  ;; Maximum operation records per domain generation (256 * 1 KiB = 256 KiB, Section 8.2).
+  (def LIVE-MAX-OPS-PER-DOM () -> i64 256)
+  ;; Accounted size per operation record (1 KiB, Section 8.2).
+  (def LIVE-OP-RECORD-BYTES () -> i64 1024)
+  ;; Copy-out overlap window into caller linear memory (64 KiB, Section 8.2).
+  (def LIVE-COPY-OUT-OVERLAP-BYTES () -> i64 65536)
+  ;; Total browser-live working-set ceiling per domain generation (12.3125 MiB = 12,910,592 B).
+  (def LIVE-WORKING-SET-CEILING-BYTES () -> i64 12910592)
+  ;; Maximum BYOB view size per pull (64 KiB, Section 8.2 B9).
+  (def LIVE-BYOB-VIEW-MAX () -> i64 65536)
+  ;; Maximum packed response head size including field offsets (64 KiB, Section 8.2 B9).
+  (def LIVE-PACKED-HEAD-MAX-BYTES () -> i64 65536)
+  ;; Maximum response head field count (128 fields, Section 8.2 B9).
+  (def LIVE-PACKED-HEAD-MAX-FIELDS () -> i64 128)
+
+  ;; Bridge record lifecycle state: ACTIVE (1).
+  (def BRIDGE-ACTIVE () -> i64 1)
+  ;; Bridge record lifecycle state: ABORTING (2); credits held until RETIRED.
+  (def BRIDGE-ABORTING () -> i64 2)
+  ;; Bridge record lifecycle state: RETIRED (3); settled and credits released.
+  (def BRIDGE-RETIRED () -> i64 3)
+
+  ;; Browser host environment snapshot consulted synchronously at B1(c) (Section 8.2).
+  ;; Fails closed unless byob-supported is t, sw-controller-null is t, and url-roundtrip-href
+  ;; equals the canonical URL byte-for-byte.
+  (struct BrowserEnv
+    (byob-supported bool)
+    (sw-controller-null bool)
+    (url-roundtrip-href str))
+
+  ;; Typed Fetch invocation emitted synchronously at B1(e) (M2, Section 8.2).
+  ;; For GET/HEAD, has-body is nil (never an empty ArrayBuffer); for empty POST/PUT/DELETE,
+  ;; has-body is t with body "".
+  (struct FetchCmd
+    (bridge-id i64)
+    (url str)
+    (method str)
+    (headers (list (pair str str)))
+    (has-body bool)
+    (body str)
+    (credentials str)
+    (redirect str)
+    (mode str)
+    (cache str)
+    (referrer-policy str)
+    (keepalive bool))
+
+  ;; Per-request bridge state tracking credits, incremental packed head, BYOB state, and lifecycle.
+  (struct BridgeRecord
+    (bridge-id i64)
+    (op-id i64)
+    (op-gen i64)
+    (handle i64)
+    (handle-gen i64)
+    (conn-id i64)
+    (conn-gen i64)
+    (slot-id i64)
+    (slot-epoch i64)
+    (owner-dom i64)
+    (owner-gen i64)
+    (method str)
+    (state i64)
+    (abort-requested bool)
+    (staged-body-bytes i64)
+    (url-hdr-bytes i64)
+    (head-credit i64)
+    (buf-credit i64)
+    (max-resp-bytes i64)
+    (resp-delivered i64)
+    (packed-head-bytes i64)
+    (packed-head-fields i64)
+    (head-entries (list (pair str str)))
+    (status i64)
+    (head-begun bool)
+    (head-committed bool)
+    (null-body bool)
+    (probe-pending bool)
+    (planned-view i64)
+    (completed bool))
+
+  ;; Per-domain-generation browser-live working-set credit counters (Section 8.2, 12.3125 MiB cap).
+  (struct LiveDomCredits
+    (inflight i64)
+    (staged-body-bytes i64)
+    (url-hdr-bytes i64)
+    (transient-move-bytes i64)
+    (buf-pool-bytes i64)
+    (head-pool-bytes i64)
+    (op-records i64))
+
+  ;; Authoritative browser-live adapter state (single JS thread, Section 8.2).
+  (struct WasmLiveState
+    (port wp/WasmPortState)
+    (byob-enabled bool)
+    (next-bridge-id i64)
+    (bridges (map i64 BridgeRecord))
+    (dom-credits (map str LiveDomCredits)))
+
+  ;; Uniform return bundle of every browser-live adapter transition.
+  (struct LiveStepResult
+    (state WasmLiveState)
+    (outcome abi/NetOutcome)
+    (cmd (? FetchCmd))
+    (head (? abi/NetResponseHead))
+    (bytes str)
+    (child-slot i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Lifecycle, Provenance Sync, Working-Set Credits & B0 (Section 8.2)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Convert boolean to 0/1 scalar for os.net_access and os.access roots.
+  (def- b01 ((b bool)) -> i64 (if b 1 0))
+
+  ;; Zeroed per-domain-generation working-set credit record.
+  (def- zero-credits () -> LiveDomCredits
+    (make-livedomcredits 0 0 0 0 0 0 0))
+
+  ;; Retrieve LiveDomCredits for (dom-id, dom-gen).
+  (def os-net-wasm-live-get-credits ((ls WasmLiveState) (dom-id i64) (dom-gen i64)) -> LiveDomCredits
+    (let ((k (cs/net-dom-gen-key dom-id dom-gen)))
+      (if (has (wasmlivestate-dom-credits ls) k)
+        (get (wasmlivestate-dom-credits ls) k)
+        (zero-credits))))
+
+  ;; Store updated LiveDomCredits for (dom-id, dom-gen).
+  (def- put-credits ((ls WasmLiveState) (dom-id i64) (dom-gen i64) (c LiveDomCredits)) -> WasmLiveState
+    (let ((m (put (wasmlivestate-dom-credits ls) (cs/net-dom-gen-key dom-id dom-gen) c)))
+      (make-wasmlivestate (wasmlivestate-port ls) (wasmlivestate-byob-enabled ls)
+                          (wasmlivestate-next-bridge-id ls) (wasmlivestate-bridges ls) m)))
+
+  ;; Compute total accounted working-set bytes for a domain generation (Section 8.2, <= 12.3125 MiB).
+  (def os-net-wasm-live-working-set-bytes ((c LiveDomCredits)) -> i64
+    (fx+ (livedomcredits-staged-body-bytes c)
+         (fx+ (livedomcredits-url-hdr-bytes c)
+              (fx+ (livedomcredits-transient-move-bytes c)
+                   (fx+ (livedomcredits-buf-pool-bytes c)
+                        (fx+ (livedomcredits-head-pool-bytes c)
+                             (fx+ (fx* (livedomcredits-op-records c) (LIVE-OP-RECORD-BYTES))
+                                  (LIVE-COPY-OUT-OVERLAP-BYTES))))))))
+
+  ;; Boot browser-live adapter state; disables backend if BYOB is unsupported at boot (Section 8.2).
+  (def os-net-wasm-live-new ((port wp/WasmPortState) (byob-supported bool)) -> WasmLiveState
+    (let ((ok (and byob-supported (wp/wasmportstate-byob-supported port))))
+      (make-wasmlivestate port ok 1 (map) (map))))
+
+  ;; Replace WasmPortState inside WasmLiveState.
+  (def- with-port ((ls WasmLiveState) (p wp/WasmPortState)) -> WasmLiveState
+    (make-wasmlivestate p (wasmlivestate-byob-enabled ls) (wasmlivestate-next-bridge-id ls)
+                        (wasmlivestate-bridges ls) (wasmlivestate-dom-credits ls)))
+
+  ;; Advance monotonic boot-relative now_ms on WasmLiveState.
+  (def os-net-wasm-live-with-now ((ls WasmLiveState) (now-ms i64)) -> WasmLiveState
+    (with-port ls (wp/os-net-wasm-port-with-now (wasmlivestate-port ls) now-ms)))
+
+  ;; Monotonically synchronize one domain's provenance between broker and AlienFS (Section 4.5).
+  ;; Never lowers AlienFS DomainState provenance.
+  (def os-net-wasm-live-sync-fs-prov ((ls WasmLiveState) (dom-id i64)) -> WasmLiveState
+    (with-port ls (wp/os-net-wasm-port-sync-fs-prov (wasmlivestate-port ls) dom-id)))
+
+  ;; Propagate AlienFS or broker quarantine into browser-live, aborting all active bridges
+  ;; whenever either WasmFsState or NetBrokerState is quarantined (never skips when already latched).
+  (def- sync-fs-quarantine ((ls WasmLiveState)) -> WasmLiveState
+    (let* ((p (wasmlivestate-port ls))
+           (fs-q (wp/os-net-wasm-fs-quarantined-p (wp/wasmportstate-fs p)))
+           (br-q (core/net-quarantined-p (wp/wasmportstate-broker p))))
+      (cond
+        ((and fs-q (not br-q))
+         (os-net-wasm-live-quarantine-latch ls "fs_quarantine_propagated"))
+        ((or fs-q br-q)
+         (let* ((ls1 (abort-all-bridges ls (map-keys (wasmlivestate-bridges ls))))
+                (p1 (if fs-q
+                      (wasmlivestate-port ls1)
+                      (wp/os-net-wasm-port-with-fs
+                        (wasmlivestate-port ls1)
+                        (wp/os-net-wasm-fs-quarantine-latch (wp/wasmportstate-fs (wasmlivestate-port ls1)))))))
+           (with-port ls1 p1)))
+        (t ls))))
+
+  ;; Build a simple LiveStepResult with no FetchCmd, head, bytes, or child slot.
+  (def- live-res ((ls WasmLiveState) (out abi/NetOutcome)) -> LiveStepResult
+    (make-livestepresult ls out nil nil "" 0))
+
+  ;; B0: canonicalize URL and refuse Section 5.1 special-use names (Section 8.2 B0).
+  (def os-net-wasm-live-b0-check ((raw-url str)) -> (res/Result url/ParsedUrl str)
+    (wp/os-net-wasm-port-validate-url-b0 raw-url))
+
+  ;; Measure URL + caller header bytes for working-set accounting.
+  (def- hdr-bytes-loop ((hs (list (pair str str))) (acc-b i64)) -> i64
+    (if (null hs)
+      acc-b
+      (let ((p (car hs)))
+        (hdr-bytes-loop (cdr hs) (fx+ acc-b (fx+ 4 (fx+ (len (car p)) (len (cdr p)))))))))
+
+  ;; True iff method is GET or HEAD (bodyless methods under Section 8.2).
+  (def- bodyless-method-p ((method str)) -> bool
+    (or (equal method "GET") (equal method "HEAD")))
+
+  ;; True iff method is in the strict Section 8.2 browser-live allowlist (GET, HEAD, POST, PUT, DELETE).
+  (def- live-method-allowed-p ((method str)) -> bool
+    (or (equal method "GET") (equal method "HEAD") (equal method "POST")
+        (equal method "PUT") (equal method "DELETE")))
+
+  ;; Clamp integer x to >= 0.
+  (def- nonneg ((x i64)) -> i64 (if (fx< x 0) 0 x))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. B1 Single Atomic Dispatch Step (Section 8.2 B1)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Evaluate Section 8.2 B1(b): os-net-resolve-allowed-core(needs-query = 1) plus
+  ;; AlienFS os-acc-egress-allowed-core(req_sink = 16) on live broker state.
+  (def- b1-auth-ok-p ((st cs/NetBrokerState) (caller cs/NetCaller) (slot cs/NetCapRecord)
+                      (pu url/ParsedUrl) (conn-room i64)) -> bool
+    (let* ((dom-id (cs/netcaller-dom-id caller))
+           (dom-gen (cs/netcaller-domain-gen caller))
+           (pmap (cs/netbrokerstate-principals st)))
+      (if (not (has pmap dom-id))
+        nil
+        (let* ((np (get pmap dom-id))
+               (anc (core/net-slot-anc-alive st slot))
+               (q (b01 (core/net-quarantined-p st)))
+               (hm (b01 (url/os-net-host-match-p (cs/netcaprecord-host-pattern slot)
+                                                 (url/parsedurl-host pu))))
+               (hip (b01 (url/parsedurl-host-ip pu)))
+               (res-ok (acc/os-net-resolve-allowed-core
+                         (b01 (cs/netcaprecord-active slot)) anc
+                         (cs/netcaprecord-boot-id slot) (cs/netbrokerstate-boot-id st)
+                         (cs/netcaprecord-owner-dom slot) dom-id
+                         (cs/netcaprecord-owner-gen slot) dom-gen
+                         (cs/netcaprecord-net-epoch slot) (cs/netbrokerstate-net-epoch st)
+                         (cs/netcaprecord-slot-epoch slot) (cs/netcaprecord-slot-epoch slot)
+                         (cs/netbrokerstate-now-ms st) (cs/netcaprecord-lease-exp slot) q
+                         (b01 (cs/netprincipal-untrusted np))
+                         (cs/netprincipal-hwm-cls np) (cs/netprincipal-foreign-hwm np)
+                         (cs/netprincipal-sinks-ceil np)
+                         (cs/netcaprecord-cap-kind slot) (cs/netcaprecord-op-mask slot)
+                         (cs/netcaprecord-flags slot) (cs/netcaprecord-sink-mask slot)
+                         (cs/netcaprecord-scheme-mask slot) (cs/netcaprecord-tls-mode slot)
+                         (cs/netcaprecord-port-min slot) (cs/netcaprecord-port-max slot)
+                         (cs/NET-OP-REQUEST) (url/parsedurl-scheme-bit pu)
+                         (url/parsedurl-port pu) hm hip 1 conn-room))
+               (fs-ok (acc-fs/os-acc-egress-allowed-core
+                        (b01 (cs/netcaprecord-active slot)) anc
+                        (cs/netcaprecord-boot-id slot) (cs/netbrokerstate-boot-id st)
+                        (cs/netcaprecord-owner-dom slot) dom-id
+                        (cs/netcaprecord-owner-gen slot) dom-gen
+                        1 1
+                        (cs/netcaprecord-slot-epoch slot) (cs/netcaprecord-slot-epoch slot)
+                        (cs/netcaprecord-sink-mask slot)
+                        (cs/netprincipal-hwm-cls np) (cs/netprincipal-foreign-hwm np)
+                        (cs/netprincipal-sinks-ceil np)
+                        16 (cs/netbrokerstate-now-ms st) (cs/netcaprecord-lease-exp slot))))
+          (and res-ok fs-ok)))))
+
+  ;; Check B1(a) working-set admission including the transient ArrayBuffer move copy (Section 8.2).
+  (def- b1-credits-admit-p ((c LiveDomCredits) (body-len i64) (uh-len i64)) -> bool
+    (let* ((next-inf (fx+ (livedomcredits-inflight c) 1))
+           (next-body (fx+ (livedomcredits-staged-body-bytes c) body-len))
+           (next-uh (fx+ (livedomcredits-url-hdr-bytes c) uh-len))
+           (next-head (fx+ (livedomcredits-head-pool-bytes c) (cs/NET-HEAD-CREDIT-SIZE)))
+           (next-ops (fx+ (livedomcredits-op-records c) 1))
+           (during-move (make-livedomcredits
+                          next-inf next-body next-uh body-len
+                          (livedomcredits-buf-pool-bytes c) next-head next-ops)))
+      (and (fx<= next-inf (LIVE-MAX-INFLIGHT-PER-DOM))
+           (fx<= next-body (LIVE-MAX-STAGED-BODY-BYTES))
+           (fx<= next-uh (LIVE-MAX-URL-HDR-BYTES))
+           (fx<= body-len (LIVE-MAX-TRANSIENT-MOVE-BYTES))
+           (fx<= next-head (LIVE-MAX-HEAD-POOL-BYTES))
+           (fx<= next-ops (LIVE-MAX-OPS-PER-DOM))
+           (fx<= (os-net-wasm-live-working-set-bytes during-move)
+                 (LIVE-WORKING-SET-CEILING-BYTES)))))
+
+  ;; Commit B1(d)-(e) after B1(a)-(c) pass: verify conn room, attach READY ConnRecord (which
+  ;; charges the K7 ledger once), burn ONESHOT, reach M1 and M2, and emit FetchCmd (Section 8.2).
+  (def- b1-commit-and-emit ((ls WasmLiveState) (p1 wp/WasmPortState) (caller cs/NetCaller)
+                            (slot-id i64) (slot cs/NetCapRecord) (pu url/ParsedUrl)
+                            (method str) (headers (list (pair str str)))
+                            (has-body bool) (body str) (uh-len i64)
+                            (hid i64) (hgen i64)) -> LiveStepResult
+    (let* ((st0 (wp/wasmportstate-broker p1))
+           (h (get (cs/netbrokerstate-handles st0) hid))
+           (op-id (cs/nethandleentry-op-id h))
+           (op-gen (cs/nethandleentry-op-gen h))
+           (dom-id (cs/netcaller-dom-id caller))
+           (dom-gen (cs/netcaller-domain-gen caller))
+           (cid (cs/netbrokerstate-next-rec-id st0))
+           (cgen (cs/netbrokerstate-next-gen st0))
+           (oneshot (if (fx= (fxand (cs/netcaprecord-flags slot) (cs/NET-FLAG-ONESHOT))
+                             (cs/NET-FLAG-ONESHOT)) 1 0))
+           (q (core/net-quarantined-p st0)))
+      (if (fx<= (core/net-ledger-conn-room st0 slot-id) 0)
+        (live-res ls (cs/net-outcome-clean "ERR_LIMIT" q))
+        (let ((conn (cs/make-connrecord
+                      cid cgen op-id 1 (cs/CONN-STATE-READY)
+                      slot-id (cs/netcaprecord-slot-epoch slot) oneshot
+                      (cs/netbrokerstate-boot-id st0) dom-id dom-gen
+                      (cs/netbrokerstate-net-epoch st0) 0 1 "" "" 0
+                      (url/parsedurl-host pu) (url/parsedurl-port pu) 3 16
+                      (url/parsedurl-host pu) (url/parsedurl-scheme-bit pu)
+                      (len body) 0 0 0
+                      (cs/netcaprecord-max-req-bytes slot) (cs/netcaprecord-max-resp-bytes slot)
+                      (cs/netcaprecord-ingress-cls slot) (cs/netcaprecord-ingress-sinks slot)
+                      (cs/netcaprecord-lease-exp slot) nil 0
+                      (abi/make-flowsnapshot "" 0 0 0 0 0 0 "" 0 "") 0 0 0 "" 0 0 nil 1)))
+          (match (core/net-attach-conn st0 conn)
+            ((res/Err _) (live-res ls (cs/net-outcome-clean "ERR_LIMIT" q)))
+            ((res/Ok st2)
+             (match (core/net-burn-oneshot st2 slot-id cid cgen)
+               ((res/Err _) (live-res ls (cs/net-outcome-clean "ERR_REVOKED" q)))
+               ((res/Ok st3)
+                (let* ((st4 (core/net-op-record-progress st3 op-id 2 (len body) (len body)))
+                       (st5 (core/net-op-add-dep-ingress st4 op-id (cs/DEP-PEER)))
+                       (p2 (wp/os-net-wasm-port-with-broker p1 st5))
+                       (bid (wasmlivestate-next-bridge-id ls))
+                       (br (make-bridgerecord
+                             bid op-id op-gen hid hgen cid cgen slot-id
+                             (cs/netcaprecord-slot-epoch slot) dom-id dom-gen
+                             method (BRIDGE-ACTIVE) nil (len body) uh-len
+                             (cs/NET-HEAD-CREDIT-SIZE) 0 (cs/netcaprecord-max-resp-bytes slot)
+                             0 0 0 nil 0 nil nil nil nil 0 nil))
+                       (c0 (os-net-wasm-live-get-credits ls dom-id dom-gen))
+                       (c1 (make-livedomcredits
+                             (fx+ (livedomcredits-inflight c0) 1)
+                             (fx+ (livedomcredits-staged-body-bytes c0) (len body))
+                             (fx+ (livedomcredits-url-hdr-bytes c0) uh-len)
+                             0
+                             (livedomcredits-buf-pool-bytes c0)
+                             (fx+ (livedomcredits-head-pool-bytes c0) (cs/NET-HEAD-CREDIT-SIZE))
+                             (fx+ (livedomcredits-op-records c0) 1)))
+                       (ls1 (make-wasmlivestate
+                              p2 (wasmlivestate-byob-enabled ls) (fx+ bid 1)
+                              (put (wasmlivestate-bridges ls) bid br)
+                              (put (wasmlivestate-dom-credits ls)
+                                   (cs/net-dom-gen-key dom-id dom-gen) c1)))
+                       (cmd (make-fetchcmd
+                              bid (url/parsedurl-canonical pu) method headers
+                              has-body (if has-body body "")
+                              "omit" "error" "cors" "no-store" "no-referrer" nil))
+                       (out (cs/net-outcome-pending "pending" hid hgen nil)))
+                  (make-livestepresult ls1 out cmd nil "" 0))))))))))
+
+  ;; B0 + B1 single atomic broker-loop step on browser-live (Section 8.2).
+  ;; Any failure in B0 or B1(a)-(c) returns NetErrClean with all reservations returned (no burn).
+  (def os-net-wasm-live-b1-dispatch ((ls0 WasmLiveState) (caller cs/NetCaller) (slot-id i64)
+                                     (raw-url str) (method str) (headers (list (pair str str)))
+                                     (has-body bool) (body str) (redirect-limit i64)
+                                     (env BrowserEnv)) -> LiveStepResult
+    (let* ((ls (sync-fs-quarantine ls0))
+           (p0 (wasmlivestate-port ls))
+           (st0 (wp/wasmportstate-broker p0))
+           (q (core/net-quarantined-p st0))
+           (dom-id (cs/netcaller-dom-id caller))
+           (dom-gen (cs/netcaller-domain-gen caller)))
+      (cond
+        ((not (and (wasmlivestate-byob-enabled ls) (browserenv-byob-supported env)))
+         (live-res ls (cs/net-outcome-clean "ERR_NOSYS" q)))
+        ((not (fx= redirect-limit 0))
+         (live-res ls (cs/net-outcome-clean "ERR_RIGHTS" q)))
+        ((not (live-method-allowed-p method))
+         (live-res ls (cs/net-outcome-clean "ERR_ARG" q)))
+        ((and (bodyless-method-p method) (or has-body (fx> (len body) 0)))
+         (live-res ls (cs/net-outcome-clean "ERR_ARG" q)))
+        ((and (not has-body) (fx> (len body) 0))
+         (live-res ls (cs/net-outcome-clean "ERR_ARG" q)))
+        ((not (equal (cs/net-http-caller-headers-check headers) ""))
+         (live-res ls (cs/net-outcome-clean (cs/net-http-caller-headers-check headers) q)))
+        (t
+         (match (os-net-wasm-live-b0-check raw-url)
+           ((res/Err e) (live-res ls (cs/net-outcome-clean e q)))
+           ((res/Ok pu)
+            (let* ((canon (url/parsedurl-canonical pu))
+                   (uh-len (fx+ (len canon) (hdr-bytes-loop headers 0)))
+                   (eff-has-body (not (bodyless-method-p method)))
+                   (eff-body (if eff-has-body body ""))
+                   (body-len (len eff-body))
+                   (rt-href (browserenv-url-roundtrip-href env))
+                   (href-ok (equal rt-href canon))
+                   (c0 (os-net-wasm-live-get-credits ls dom-id dom-gen)))
+              (cond
+                ((not (b1-credits-admit-p c0 body-len uh-len))
+                 (live-res ls (cs/net-outcome-clean "ERR_LIMIT" q)))
+                ((not (has (cs/netbrokerstate-slots st0) slot-id))
+                 (live-res ls (cs/net-outcome-clean "ERR_RIGHTS" q)))
+                (t
+                 ;; Pull AlienFS DomainState provenance monotonically before B1(b) egress check.
+                 (match (wp/os-net-wasm-port-join-fs-prov p0 dom-id)
+                   ((res/Err e) (live-res ls (cs/net-outcome-clean e q)))
+                   ((res/Ok pj)
+                    (let* ((ls-j (with-port ls pj))
+                           (st (wp/wasmportstate-broker pj))
+                           (slot (get (cs/netbrokerstate-slots st) slot-id))
+                           (room (core/net-ledger-conn-room st slot-id)))
+                      (cond
+                        ((fx<= room 0)
+                         (live-res ls-j (cs/net-outcome-clean "ERR_LIMIT" q)))
+                        ((not (b1-auth-ok-p st caller slot pu room))
+                         (live-res ls-j (cs/net-outcome-clean "ERR_RIGHTS" q)))
+                        ((or (not (browserenv-sw-controller-null env)) (not href-ok))
+                         (live-res ls-j (cs/net-outcome-clean "ERR_STATE" q)))
+                        (t
+                         (let* ((wr (wp/os-net-wasm-port-dispatch
+                                      pj (wp/WasmSysRequest caller slot-id canon method headers eff-body 0)))
+                                (out (wp/wasmportresult-outcome wr)))
+                           (match (abi/netoutcome-res out)
+                             ((abi/NetPending)
+                              (b1-commit-and-emit
+                                ls-j (wp/wasmportresult-port wr) caller slot-id slot pu
+                                method headers eff-has-body eff-body uh-len
+                                (abi/netoutcome-handle out) (abi/netoutcome-handle-gen out)))
+                             (_ (live-res ls-j out))))))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. B9 Incremental Packed Head, BYOB Streaming & Bridge Lifecycle (Section 8.2)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Replace one BridgeRecord inside WasmLiveState.
+  (def- put-bridge ((ls WasmLiveState) (br BridgeRecord)) -> WasmLiveState
+    (make-wasmlivestate (wasmlivestate-port ls) (wasmlivestate-byob-enabled ls)
+                        (wasmlivestate-next-bridge-id ls)
+                        (put (wasmlivestate-bridges ls) (bridgerecord-bridge-id br) br)
+                        (wasmlivestate-dom-credits ls)))
+
+  ;; Release all working-set credits held by a retiring BridgeRecord exactly once (Section 8.2).
+  (def- release-bridge-credits ((ls WasmLiveState) (br BridgeRecord)) -> WasmLiveState
+    (let* ((dom-id (bridgerecord-owner-dom br))
+           (dom-gen (bridgerecord-owner-gen br))
+           (c0 (os-net-wasm-live-get-credits ls dom-id dom-gen))
+           (c1 (make-livedomcredits
+                 (nonneg (fx- (livedomcredits-inflight c0) 1))
+                 (nonneg (fx- (livedomcredits-staged-body-bytes c0) (bridgerecord-staged-body-bytes br)))
+                 (nonneg (fx- (livedomcredits-url-hdr-bytes c0) (bridgerecord-url-hdr-bytes br)))
+                 (livedomcredits-transient-move-bytes c0)
+                 (nonneg (fx- (livedomcredits-buf-pool-bytes c0) (bridgerecord-buf-credit br)))
+                 (nonneg (fx- (livedomcredits-head-pool-bytes c0) (bridgerecord-head-credit br)))
+                 (nonneg (fx- (livedomcredits-op-records c0) 1)))))
+      (put-credits ls dom-id dom-gen c1)))
+
+  ;; Update BridgeRecord state and abort flag.
+  (def- bridge-with-state ((br BridgeRecord) (st-code i64) (abort-req bool)) -> BridgeRecord
+    (make-bridgerecord
+      (bridgerecord-bridge-id br) (bridgerecord-op-id br) (bridgerecord-op-gen br)
+      (bridgerecord-handle br) (bridgerecord-handle-gen br)
+      (bridgerecord-conn-id br) (bridgerecord-conn-gen br)
+      (bridgerecord-slot-id br) (bridgerecord-slot-epoch br)
+      (bridgerecord-owner-dom br) (bridgerecord-owner-gen br) (bridgerecord-method br)
+      st-code abort-req (bridgerecord-staged-body-bytes br) (bridgerecord-url-hdr-bytes br)
+      (bridgerecord-head-credit br) (bridgerecord-buf-credit br)
+      (bridgerecord-max-resp-bytes br) (bridgerecord-resp-delivered br)
+      (bridgerecord-packed-head-bytes br) (bridgerecord-packed-head-fields br)
+      (bridgerecord-head-entries br) (bridgerecord-status br)
+      (bridgerecord-head-begun br) (bridgerecord-head-committed br)
+      (bridgerecord-null-body br) (bridgerecord-probe-pending br)
+      (bridgerecord-planned-view br) (bridgerecord-completed br)))
+
+  ;; Adjust BridgeRecord buf-credit and domain buf-pool-bytes by delta (positive charge or negative release).
+  (def- adjust-buf-credit ((ls WasmLiveState) (br BridgeRecord) (delta i64)
+                           (new-planned i64)) -> (pair WasmLiveState BridgeRecord)
+    (let* ((dom-id (bridgerecord-owner-dom br))
+           (dom-gen (bridgerecord-owner-gen br))
+           (c0 (os-net-wasm-live-get-credits ls dom-id dom-gen))
+           (new-br-buf (nonneg (fx+ (bridgerecord-buf-credit br) delta)))
+           (new-dom-buf (nonneg (fx+ (livedomcredits-buf-pool-bytes c0) delta)))
+           (c1 (make-livedomcredits
+                 (livedomcredits-inflight c0) (livedomcredits-staged-body-bytes c0)
+                 (livedomcredits-url-hdr-bytes c0) (livedomcredits-transient-move-bytes c0)
+                 new-dom-buf (livedomcredits-head-pool-bytes c0)
+                 (livedomcredits-op-records c0)))
+           (br1 (make-bridgerecord
+                  (bridgerecord-bridge-id br) (bridgerecord-op-id br) (bridgerecord-op-gen br)
+                  (bridgerecord-handle br) (bridgerecord-handle-gen br)
+                  (bridgerecord-conn-id br) (bridgerecord-conn-gen br)
+                  (bridgerecord-slot-id br) (bridgerecord-slot-epoch br)
+                  dom-id dom-gen (bridgerecord-method br)
+                  (bridgerecord-state br) (bridgerecord-abort-requested br)
+                  (bridgerecord-staged-body-bytes br) (bridgerecord-url-hdr-bytes br)
+                  (bridgerecord-head-credit br) new-br-buf
+                  (bridgerecord-max-resp-bytes br) (bridgerecord-resp-delivered br)
+                  (bridgerecord-packed-head-bytes br) (bridgerecord-packed-head-fields br)
+                  (bridgerecord-head-entries br) (bridgerecord-status br)
+                  (bridgerecord-head-begun br) (bridgerecord-head-committed br)
+                  (bridgerecord-null-body br) (bridgerecord-probe-pending br)
+                  new-planned (bridgerecord-completed br))))
+      (cons (put-bridge (put-credits ls dom-id dom-gen c1) br1) br1)))
+
+  ;; True iff NetOutcome carries NetOk.
+  (def- outcome-ok-p ((out abi/NetOutcome)) -> bool
+    (match (abi/netoutcome-res out) ((abi/NetOk) t) (_ nil)))
+
+  ;; Publish a sanitized NetErrIndeterminate terminal outcome on a bridge and move ACTIVE -> ABORTING.
+  (def- fail-bridge-indeterminate ((ls WasmLiveState) (br BridgeRecord) (code str)) -> LiveStepResult
+    (let* ((p0 (wasmlivestate-port ls))
+           (st0 (wp/wasmportstate-broker p0))
+           (cr (core/net-publish-sanitized-terminal
+                 st0 (bridgerecord-handle br) (bridgerecord-handle-gen br)
+                 (abi/NetErrIndeterminate) code "" (core/net-quarantined-p st0)))
+           (p1 (wp/os-net-wasm-port-with-broker p0 (cs/netcallresult-state cr)))
+           (br1 (bridge-with-state br (BRIDGE-ABORTING) t))
+           (ls1 (os-net-wasm-live-sync-fs-prov (put-bridge (with-port ls p1) br1)
+                                               (bridgerecord-owner-dom br))))
+      (live-res ls1 (cs/netcallresult-outcome cr))))
+
+  ;; Release any unpublished planned BYOB unit held by br from domain buf-pool-bytes.
+  (def- release-planned-unit ((ls WasmLiveState) (br BridgeRecord)) -> (pair WasmLiveState BridgeRecord)
+    (let ((bc (bridgerecord-buf-credit br)))
+      (cond
+        ((fx> bc 0) (adjust-buf-credit ls br (fx- 0 bc) 0))
+        ((fx> (bridgerecord-planned-view br) 0) (adjust-buf-credit ls br 0 0))
+        (t (cons ls br)))))
+
+  ;; B9: begin incremental response head packing for status (Section 8.2 B9).
+  ;; Enforces strict head phase: may only be called once while ACTIVE before head-commit.
+  (def os-net-wasm-live-b9-head-begin ((ls0 WasmLiveState) (bridge-id i64)
+                                       (status i64)) -> LiveStepResult
+    (let ((ls (sync-fs-quarantine ls0)))
+      (if (not (has (wasmlivestate-bridges ls) bridge-id))
+        (live-res ls (cs/net-outcome-call-err "ERR_PERM" 0 0 (core/net-quarantined-p (wp/wasmportstate-broker (wasmlivestate-port ls)))))
+        (let ((br (get (wasmlivestate-bridges ls) bridge-id)))
+          (cond
+            ((or (not (fx= (bridgerecord-state br) (BRIDGE-ACTIVE)))
+                 (bridgerecord-head-begun br)
+                 (bridgerecord-head-committed br))
+             (live-res ls (cs/net-outcome-clean "ERR_STATE" (core/net-quarantined-p (wp/wasmportstate-broker (wasmlivestate-port ls))))))
+            ((or (fx< status 100) (fx> status 599))
+             (fail-bridge-indeterminate ls br "fetch_rejected"))
+            (t
+             (let* ((null-b (or (equal (bridgerecord-method br) "HEAD")
+                                (fx= status 204) (fx= status 304)))
+                    (br1 (make-bridgerecord
+                           (bridgerecord-bridge-id br) (bridgerecord-op-id br) (bridgerecord-op-gen br)
+                           (bridgerecord-handle br) (bridgerecord-handle-gen br)
+                           (bridgerecord-conn-id br) (bridgerecord-conn-gen br)
+                           (bridgerecord-slot-id br) (bridgerecord-slot-epoch br)
+                           (bridgerecord-owner-dom br) (bridgerecord-owner-gen br)
+                           (bridgerecord-method br) (bridgerecord-state br)
+                           (bridgerecord-abort-requested br)
+                           (bridgerecord-staged-body-bytes br) (bridgerecord-url-hdr-bytes br)
+                           (bridgerecord-head-credit br) (bridgerecord-buf-credit br)
+                           (bridgerecord-max-resp-bytes br) (bridgerecord-resp-delivered br)
+                           16 0 nil status t nil null-b nil 0 nil))
+                    (ls1 (put-bridge ls br1)))
+               (live-res ls1 (cs/net-outcome-pending "head_open" (bridgerecord-handle br)
+                                                     (bridgerecord-handle-gen br) nil)))))))))
+
+  ;; B9: append one header field incrementally into the packed head buffer (<= 64 KiB incl. 8 B
+  ;; offset per field, <= 128 fields); overflow fails with NetErrIndeterminate("head_too_large")
+  ;; without truncating (Section 8.2 B9). Requires head-begin before any field.
+  (def os-net-wasm-live-b9-head-field ((ls0 WasmLiveState) (bridge-id i64)
+                                       (name str) (val str)) -> LiveStepResult
+    (let ((ls (sync-fs-quarantine ls0)))
+      (if (not (has (wasmlivestate-bridges ls) bridge-id))
+        (live-res ls (cs/net-outcome-call-err "ERR_PERM" 0 0 (core/net-quarantined-p (wp/wasmportstate-broker (wasmlivestate-port ls)))))
+        (let ((br (get (wasmlivestate-bridges ls) bridge-id)))
+          (if (or (not (fx= (bridgerecord-state br) (BRIDGE-ACTIVE)))
+                  (not (bridgerecord-head-begun br))
+                  (bridgerecord-head-committed br))
+            (live-res ls (cs/net-outcome-clean "ERR_STATE" (core/net-quarantined-p (wp/wasmportstate-broker (wasmlivestate-port ls)))))
+            (let* ((next-fields (fx+ (bridgerecord-packed-head-fields br) 1))
+                   (field-bytes (fx+ 8 (fx+ (len name) (len val))))
+                   (next-bytes (fx+ (bridgerecord-packed-head-bytes br) field-bytes)))
+              (if (or (fx> next-fields (LIVE-PACKED-HEAD-MAX-FIELDS))
+                      (fx> next-bytes (LIVE-PACKED-HEAD-MAX-BYTES)))
+                (fail-bridge-indeterminate ls br "head_too_large")
+                (let* ((br1 (make-bridgerecord
+                              (bridgerecord-bridge-id br) (bridgerecord-op-id br) (bridgerecord-op-gen br)
+                              (bridgerecord-handle br) (bridgerecord-handle-gen br)
+                              (bridgerecord-conn-id br) (bridgerecord-conn-gen br)
+                              (bridgerecord-slot-id br) (bridgerecord-slot-epoch br)
+                              (bridgerecord-owner-dom br) (bridgerecord-owner-gen br)
+                              (bridgerecord-method br) (bridgerecord-state br)
+                              (bridgerecord-abort-requested br)
+                              (bridgerecord-staged-body-bytes br) (bridgerecord-url-hdr-bytes br)
+                              (bridgerecord-head-credit br) (bridgerecord-buf-credit br)
+                              (bridgerecord-max-resp-bytes br) (bridgerecord-resp-delivered br)
+                              next-bytes next-fields
+                              (append (bridgerecord-head-entries br) (list (cons name val)))
+                              (bridgerecord-status br) t nil (bridgerecord-null-body br) nil 0 nil))
+                       (ls1 (put-bridge ls br1)))
+                  (live-res ls1 (cs/net-outcome-pending "head_field" (bridgerecord-handle br)
+                                                        (bridgerecord-handle-gen br) nil))))))))))
+
+  ;; B9: commit packed response head through core publication (re-validating source-live against
+  ;; live clock/lease/revocation/quarantine). Returns (netcallresult-head cr) so refused publication
+  ;; never leaks raw head, and sets head-committed only on NetOk (Section 8.2 B9).
+  (def os-net-wasm-live-b9-head-commit ((ls0 WasmLiveState) (bridge-id i64)
+                                        (known-delivered-len i64)) -> LiveStepResult
+    (let* ((ls (sync-fs-quarantine ls0))
+           (q (core/net-quarantined-p (wp/wasmportstate-broker (wasmlivestate-port ls)))))
+      (if (not (has (wasmlivestate-bridges ls) bridge-id))
+        (live-res ls (cs/net-outcome-call-err "ERR_PERM" 0 0 q))
+        (let* ((br (get (wasmlivestate-bridges ls) bridge-id))
+               (p0 (wasmlivestate-port ls))
+               (st0 (wp/wasmportstate-broker p0)))
+          (if (or (not (fx= (bridgerecord-state br) (BRIDGE-ACTIVE)))
+                  (not (bridgerecord-head-begun br))
+                  (bridgerecord-head-committed br))
+            (live-res ls (cs/net-outcome-clean "ERR_STATE" q))
+            (let* ((cl (if (fx>= known-delivered-len 0) known-delivered-len -1))
+                   (hd (abi/make-netresponsehead (bridgerecord-status br)
+                                                 (bridgerecord-head-entries br) cl))
+                   (null-b (bridgerecord-null-body br))
+                   (out (cs/net-outcome-ok (if null-b "eof" "ok") 3 (bridgerecord-status br)
+                                           (bridgerecord-staged-body-bytes br) 0 ""
+                                           (bridgerecord-handle br) (bridgerecord-handle-gen br)
+                                           (core/net-quarantined-p st0)))
+                   (cr (core/net-publish-live
+                         st0 (bridgerecord-handle br) (bridgerecord-handle-gen br)
+                         (cs/PUB-CLASS-PEER) t out hd null-b null-b))
+                   (ok-pub (outcome-ok-p (cs/netcallresult-outcome cr)))
+                   (p1 (wp/os-net-wasm-port-with-broker p0 (cs/netcallresult-state cr)))
+                   (br1 (make-bridgerecord
+                          (bridgerecord-bridge-id br) (bridgerecord-op-id br) (bridgerecord-op-gen br)
+                          (bridgerecord-handle br) (bridgerecord-handle-gen br)
+                          (bridgerecord-conn-id br) (bridgerecord-conn-gen br)
+                          (bridgerecord-slot-id br) (bridgerecord-slot-epoch br)
+                          (bridgerecord-owner-dom br) (bridgerecord-owner-gen br)
+                          (bridgerecord-method br)
+                          (if ok-pub (bridgerecord-state br) (BRIDGE-ABORTING))
+                          (if ok-pub (bridgerecord-abort-requested br) t)
+                          (bridgerecord-staged-body-bytes br) (bridgerecord-url-hdr-bytes br)
+                          (bridgerecord-head-credit br) (bridgerecord-buf-credit br)
+                          (bridgerecord-max-resp-bytes br) (bridgerecord-resp-delivered br)
+                          (bridgerecord-packed-head-bytes br) (bridgerecord-packed-head-fields br)
+                          (bridgerecord-head-entries br) (bridgerecord-status br)
+                          t ok-pub null-b nil 0 (and ok-pub null-b)))
+                   (ls1 (os-net-wasm-live-sync-fs-prov (put-bridge (with-port ls p1) br1)
+                                                       (bridgerecord-owner-dom br)))
+                   (ls2 (if (and ok-pub null-b) (os-net-wasm-live-settle ls1 bridge-id) ls1)))
+              (make-livestepresult ls2 (cs/netcallresult-outcome cr) nil
+                                   (cs/netcallresult-head cr) "" 0)))))))
+
+  ;; Revalidate live source authority for an active bridge at the broker's current clock
+  ;; (slot/epoch/lease/conn/op/quarantine via core/net-source-live-p, Section 8.2 B9).
+  (def- bridge-source-live-p ((st cs/NetBrokerState) (br BridgeRecord)) -> bool
+    (let ((oid (bridgerecord-op-id br)))
+      (and (has (cs/netbrokerstate-ops st) oid)
+           (let* ((op0 (get (cs/netbrokerstate-ops st) oid))
+                  (ifc (cs/oprecord-ifc-id op0))
+                  (iep (cs/oprecord-ifc-epoch op0)))
+             (core/net-source-live-p
+               st oid (bridgerecord-slot-id br) (bridgerecord-slot-epoch br)
+               (bridgerecord-conn-id br) (bridgerecord-conn-gen br)
+               ifc iep (cs/CONN-STATE-READY))))))
+
+  ;; B9: compute next BYOB view pull size and reserve 1 unpublished buffer-pool unit (64 KiB) when
+  ;; remaining > 0 against the single shared 2 MiB ceiling (core published unread + live planned).
+  ;; Revalidates live source authority (including lease expiry) before issuing any view or probe;
+  ;; expired or dead bridges transition to BRIDGE-ABORTING and return 0 (Section 8.2 B9).
+  (def os-net-wasm-live-b9-byob-plan ((ls0 WasmLiveState) (bridge-id i64)) -> (pair WasmLiveState i64)
+    (let ((ls (sync-fs-quarantine ls0)))
+      (if (not (has (wasmlivestate-bridges ls) bridge-id))
+        (cons ls 0)
+        (let* ((br (get (wasmlivestate-bridges ls) bridge-id))
+               (st (wp/wasmportstate-broker (wasmlivestate-port ls)))
+               (hid (bridgerecord-handle br)))
+          (cond
+            ((not (fx= (bridgerecord-state br) (BRIDGE-ACTIVE)))
+             (cons ls 0))
+            ((not (bridge-source-live-p st br))
+             (cons (put-bridge ls (bridge-with-state br (BRIDGE-ABORTING) t)) 0))
+            ((or (not (bridgerecord-head-committed br))
+                 (bridgerecord-null-body br)
+                 (fx> (bridgerecord-planned-view br) 0)
+                 (not (has (cs/netbrokerstate-handles st) hid)))
+             (cons ls 0))
+            (t
+             (let ((rem (fx- (bridgerecord-max-resp-bytes br) (bridgerecord-resp-delivered br))))
+               (if (fx<= rem 0)
+                 ;; Remaining ledger == 0: arm 1-byte end-of-body probe (no 64 KiB pool charge).
+                 (let* ((br1 (make-bridgerecord
+                               (bridgerecord-bridge-id br) (bridgerecord-op-id br) (bridgerecord-op-gen br)
+                               hid (bridgerecord-handle-gen br)
+                               (bridgerecord-conn-id br) (bridgerecord-conn-gen br)
+                               (bridgerecord-slot-id br) (bridgerecord-slot-epoch br)
+                               (bridgerecord-owner-dom br) (bridgerecord-owner-gen br)
+                               (bridgerecord-method br) (bridgerecord-state br)
+                               (bridgerecord-abort-requested br)
+                               (bridgerecord-staged-body-bytes br) (bridgerecord-url-hdr-bytes br)
+                               (bridgerecord-head-credit br) (bridgerecord-buf-credit br)
+                               (bridgerecord-max-resp-bytes br) (bridgerecord-resp-delivered br)
+                               (bridgerecord-packed-head-bytes br) (bridgerecord-packed-head-fields br)
+                               (bridgerecord-head-entries br) (bridgerecord-status br)
+                               t t nil t 1 nil)))
+                   (cons (put-bridge ls br1) 1))
+                 ;; Remaining ledger > 0: enforce per-handle 4-unit cap and single shared 2 MiB pool.
+                 (let* ((dom-id (bridgerecord-owner-dom br))
+                        (dom-gen (bridgerecord-owner-gen br))
+                        (h (get (cs/netbrokerstate-handles st) hid))
+                        (dc (cs/net-get-dom-counters st dom-id dom-gen))
+                        (c0 (os-net-wasm-live-get-credits ls dom-id dom-gen))
+                        (unit (cs/NET-BUF-UNIT-SIZE))
+                        (want (if (fx< rem (LIVE-BYOB-VIEW-MAX)) rem (LIVE-BYOB-VIEW-MAX)))
+                        (core-buf-bytes (cs/netdomcounters-buf-credit-bytes dc))
+                        (live-planned-bytes (livedomcredits-buf-pool-bytes c0))
+                        (combined (fx+ (fx+ core-buf-bytes live-planned-bytes) unit)))
+                   (if (or (fx>= (cs/nethandleentry-rx-buf-credits h) (cs/NET-MAX-BUF-UNITS-PER-HANDLE))
+                           (fx> combined (LIVE-MAX-BUF-POOL-BYTES)))
+                     (cons ls 0)
+                     (let ((adj (adjust-buf-credit ls br unit want)))
+                       (cons (car adj) want))))))))))))
+
+  ;; Publish clean end-of-body (NetOk "eof") for a browser-live REQUEST handle (Section 8.2 B9).
+  (def- publish-live-eof ((st cs/NetBrokerState) (br BridgeRecord) (deliv i64)) -> cs/NetCallResult
+    (let ((out (cs/net-outcome-ok "eof" 3 (bridgerecord-status br)
+                                  (bridgerecord-staged-body-bytes br) deliv ""
+                                  (bridgerecord-handle br) (bridgerecord-handle-gen br)
+                                  (core/net-quarantined-p st))))
+      (core/net-publish-live st (bridgerecord-handle br) (bridgerecord-handle-gen br)
+                             (cs/PUB-CLASS-PEER) t out nil t t)))
+
+  ;; Complete a bridge normally after publishing eof, marking completed=t before settling.
+  (def- finish-bridge-eof ((ls WasmLiveState) (br BridgeRecord) (deliv i64)
+                           (st cs/NetBrokerState)) -> LiveStepResult
+    (let* ((cr (publish-live-eof st br deliv))
+           (ok-eof (outcome-ok-p (cs/netcallresult-outcome cr)))
+           (p1 (wp/os-net-wasm-port-with-broker (wasmlivestate-port ls) (cs/netcallresult-state cr)))
+           (br1 (make-bridgerecord
+                  (bridgerecord-bridge-id br) (bridgerecord-op-id br) (bridgerecord-op-gen br)
+                  (bridgerecord-handle br) (bridgerecord-handle-gen br)
+                  (bridgerecord-conn-id br) (bridgerecord-conn-gen br)
+                  (bridgerecord-slot-id br) (bridgerecord-slot-epoch br)
+                  (bridgerecord-owner-dom br) (bridgerecord-owner-gen br)
+                  (bridgerecord-method br) (bridgerecord-state br)
+                  (bridgerecord-abort-requested br)
+                  (bridgerecord-staged-body-bytes br) (bridgerecord-url-hdr-bytes br)
+                  (bridgerecord-head-credit br) (bridgerecord-buf-credit br)
+                  (bridgerecord-max-resp-bytes br) deliv
+                  (bridgerecord-packed-head-bytes br) (bridgerecord-packed-head-fields br)
+                  (bridgerecord-head-entries br) (bridgerecord-status br)
+                  t t nil nil 0 ok-eof))
+           (ls1 (os-net-wasm-live-sync-fs-prov (put-bridge (with-port ls p1) br1)
+                                               (bridgerecord-owner-dom br)))
+           (ls2 (os-net-wasm-live-settle ls1 (bridgerecord-bridge-id br))))
+      (live-res ls2 (cs/netcallresult-outcome cr))))
+
+  ;; Clear a pending 1-byte end-of-body probe after an empty non-final BYOB read so
+  ;; the next byob-plan call re-arms the probe cleanly.
+  (def- clear-probe-pending ((ls WasmLiveState) (br BridgeRecord)) -> WasmLiveState
+    (put-bridge ls
+      (make-bridgerecord
+        (bridgerecord-bridge-id br) (bridgerecord-op-id br) (bridgerecord-op-gen br)
+        (bridgerecord-handle br) (bridgerecord-handle-gen br)
+        (bridgerecord-conn-id br) (bridgerecord-conn-gen br)
+        (bridgerecord-slot-id br) (bridgerecord-slot-epoch br)
+        (bridgerecord-owner-dom br) (bridgerecord-owner-gen br) (bridgerecord-method br)
+        (bridgerecord-state br) (bridgerecord-abort-requested br)
+        (bridgerecord-staged-body-bytes br) (bridgerecord-url-hdr-bytes br)
+        (bridgerecord-head-credit br) (bridgerecord-buf-credit br)
+        (bridgerecord-max-resp-bytes br) (bridgerecord-resp-delivered br)
+        (bridgerecord-packed-head-bytes br) (bridgerecord-packed-head-fields br)
+        (bridgerecord-head-entries br) (bridgerecord-status br)
+        (bridgerecord-head-begun br) (bridgerecord-head-committed br)
+        (bridgerecord-null-body br) nil 0 (bridgerecord-completed br))))
+
+  ;; B9: consume one BYOB reader completion (bytes, done, byob-err). Requires head-committed == t;
+  ;; enforces clen <= planned-view, transfers planned credit into core on publish (or releases it
+  ;; on failure/zero-byte read), and fails closed with NetErrIndeterminate on any error.
+  (def os-net-wasm-live-b9-byob-chunk ((ls0 WasmLiveState) (bridge-id i64)
+                                       (chunk str) (done bool) (byob-err bool)) -> LiveStepResult
+    (let ((ls (sync-fs-quarantine ls0)))
+      (if (not (has (wasmlivestate-bridges ls) bridge-id))
+        (live-res ls (cs/net-outcome-call-err "ERR_PERM" 0 0 (core/net-quarantined-p (wp/wasmportstate-broker (wasmlivestate-port ls)))))
+        (let* ((br (get (wasmlivestate-bridges ls) bridge-id))
+               (p0 (wasmlivestate-port ls))
+               (st0 (wp/wasmportstate-broker p0))
+               (clen (len chunk)))
+          (cond
+            ((or (not (fx= (bridgerecord-state br) (BRIDGE-ACTIVE)))
+                 (not (bridgerecord-head-committed br)))
+             (live-res ls (cs/net-outcome-clean "ERR_STATE" (core/net-quarantined-p st0))))
+            (byob-err
+             (let ((rel (release-planned-unit ls br)))
+               (fail-bridge-indeterminate (car rel) (cdr rel) "read_failed")))
+            ((bridgerecord-probe-pending br)
+             (cond
+               ((and done (fx= clen 0))
+                (finish-bridge-eof ls br (bridgerecord-resp-delivered br) st0))
+               ((fx= clen 0)
+                (live-res (clear-probe-pending ls br)
+                          (cs/net-outcome-ok "ok" 3 (bridgerecord-status br)
+                                             (bridgerecord-staged-body-bytes br)
+                                             (bridgerecord-resp-delivered br) ""
+                                             (bridgerecord-handle br)
+                                             (bridgerecord-handle-gen br) nil)))
+               (t (fail-bridge-indeterminate ls br "response_too_large"))))
+            ((fx= clen 0)
+             (let* ((rel (release-planned-unit ls br))
+                    (ls1 (car rel))
+                    (br1 (cdr rel)))
+               (if done
+                 (finish-bridge-eof ls1 br1 (bridgerecord-resp-delivered br1)
+                                    (wp/wasmportstate-broker (wasmlivestate-port ls1)))
+                 (live-res ls1 (cs/net-outcome-ok "ok" 3 (bridgerecord-status br1)
+                                                  (bridgerecord-staged-body-bytes br1)
+                                                  (bridgerecord-resp-delivered br1) ""
+                                                  (bridgerecord-handle br1)
+                                                  (bridgerecord-handle-gen br1) nil)))))
+            (t
+             (let ((rem (fx- (bridgerecord-max-resp-bytes br) (bridgerecord-resp-delivered br)))
+                   (pview (bridgerecord-planned-view br)))
+               (cond
+                 ((or (fx<= pview 0) (fx> clen pview) (fx> clen rem))
+                  (let ((rel (release-planned-unit ls br)))
+                    (fail-bridge-indeterminate (car rel) (cdr rel) "response_too_large")))
+                 (t
+                  (let ((cr1 (core/net-publish-rx-chunk st0 (bridgerecord-handle br)
+                                                        (bridgerecord-handle-gen br) chunk)))
+                    (if (not (outcome-ok-p (cs/netcallresult-outcome cr1)))
+                      (let ((code (abi/netoutcome-code (cs/netcallresult-outcome cr1)))
+                            (rel (release-planned-unit ls br)))
+                        (fail-bridge-indeterminate
+                          (car rel) (cdr rel)
+                          (if (equal code "ERR_QUOTA") "response_too_large" "read_failed")))
+                      (let* ((rel (release-planned-unit ls br))
+                             (ls-r (car rel))
+                             (br-r (cdr rel))
+                             (st1 (cs/netcallresult-state cr1))
+                             (new-deliv (fx+ (bridgerecord-resp-delivered br-r) clen))
+                             (br1 (make-bridgerecord
+                                    (bridgerecord-bridge-id br-r) (bridgerecord-op-id br-r) (bridgerecord-op-gen br-r)
+                                    (bridgerecord-handle br-r) (bridgerecord-handle-gen br-r)
+                                    (bridgerecord-conn-id br-r) (bridgerecord-conn-gen br-r)
+                                    (bridgerecord-slot-id br-r) (bridgerecord-slot-epoch br-r)
+                                    (bridgerecord-owner-dom br-r) (bridgerecord-owner-gen br-r)
+                                    (bridgerecord-method br-r) (bridgerecord-state br-r)
+                                    (bridgerecord-abort-requested br-r)
+                                    (bridgerecord-staged-body-bytes br-r) (bridgerecord-url-hdr-bytes br-r)
+                                    (bridgerecord-head-credit br-r) 0
+                                    (bridgerecord-max-resp-bytes br-r) new-deliv
+                                    (bridgerecord-packed-head-bytes br-r) (bridgerecord-packed-head-fields br-r)
+                                    (bridgerecord-head-entries br-r) (bridgerecord-status br-r)
+                                    t t nil nil 0 nil))
+                             (p1 (wp/os-net-wasm-port-with-broker (wasmlivestate-port ls-r) st1))
+                             (ls1 (os-net-wasm-live-sync-fs-prov (put-bridge (with-port ls-r p1) br1)
+                                                                 (bridgerecord-owner-dom br-r))))
+                        (if done
+                          (finish-bridge-eof ls1 br1 new-deliv st1)
+                          (live-res ls1 (cs/netcallresult-outcome cr1)))))))))))))))
+
+  ;; B9: Fetch promise rejection (redirect under redirect="error", CORS, or network failure) ->
+  ;; NetErrIndeterminate("fetch_rejected"), exposing neither status nor Location (Section 8.2).
+  (def os-net-wasm-live-b9-fetch-rejected ((ls0 WasmLiveState) (bridge-id i64)) -> LiveStepResult
+    (let ((ls (sync-fs-quarantine ls0)))
+      (if (not (has (wasmlivestate-bridges ls) bridge-id))
+        (live-res ls (cs/net-outcome-call-err "ERR_PERM" 0 0 (core/net-quarantined-p (wp/wasmportstate-broker (wasmlivestate-port ls)))))
+        (let ((br (get (wasmlivestate-bridges ls) bridge-id)))
+          (fail-bridge-indeterminate ls br "fetch_rejected")))))
+
+  ;; Transition ACTIVE -> ABORTING (invoking AbortController.abort() in JS); keeps all admission
+  ;; and backing credits held until os-net-wasm-live-settle transitions to RETIRED (Section 8.2).
+  (def os-net-wasm-live-abort ((ls WasmLiveState) (bridge-id i64)) -> WasmLiveState
+    (if (not (has (wasmlivestate-bridges ls) bridge-id))
+      ls
+      (let ((br (get (wasmlivestate-bridges ls) bridge-id)))
+        (if (fx= (bridgerecord-state br) (BRIDGE-ACTIVE))
+          (put-bridge ls (bridge-with-state br (BRIDGE-ABORTING) t))
+          ls))))
+
+  ;; Transition ACTIVE or ABORTING -> settled when promise and stream reader have settled:
+  ;; publishes sanitized NetErrIndeterminate("cancelled") if not normally completed and still
+  ;; unpublished, retires ConnRecord/OpRecord, releases remaining unpublished credits once, and
+  ;; deletes the retired BridgeRecord from wasmlivestate-bridges so settled records never accumulate.
+  ;; Repeated settle on an already-deleted bridge-id is an idempotent no-op (Section 8.2).
+  (def os-net-wasm-live-settle ((ls WasmLiveState) (bridge-id i64)) -> WasmLiveState
+    (if (not (has (wasmlivestate-bridges ls) bridge-id))
+      ls
+      (let ((br (get (wasmlivestate-bridges ls) bridge-id)))
+        (if (fx= (bridgerecord-state br) (BRIDGE-RETIRED))
+          (make-wasmlivestate (wasmlivestate-port ls) (wasmlivestate-byob-enabled ls)
+                              (wasmlivestate-next-bridge-id ls)
+                              (del (wasmlivestate-bridges ls) bridge-id)
+                              (wasmlivestate-dom-credits ls))
+          (let* ((p0 (wasmlivestate-port ls))
+                 (st0 (wp/wasmportstate-broker p0))
+                 (hid (bridgerecord-handle br))
+                 (need-term (and (not (bridgerecord-completed br))
+                                 (has (cs/netbrokerstate-handles st0) hid)
+                                 (not (cs/nethandleentry-terminal-published
+                                        (get (cs/netbrokerstate-handles st0) hid)))))
+                 (st-t (if need-term
+                         (cs/netcallresult-state
+                           (core/net-publish-sanitized-terminal
+                             st0 hid (bridgerecord-handle-gen br)
+                             (abi/NetErrIndeterminate) "cancelled" "" (core/net-quarantined-p st0)))
+                         st0))
+                 (st1 (core/net-conn-retire st-t (bridgerecord-conn-id br)))
+                 (p1 (wp/os-net-wasm-port-with-broker p0 st1))
+                 (ls1 (with-port ls p1))
+                 (ls2 (if need-term
+                        (os-net-wasm-live-sync-fs-prov ls1 (bridgerecord-owner-dom br))
+                        ls1))
+                 (ls3 (release-bridge-credits ls2 br)))
+            (make-wasmlivestate (wasmlivestate-port ls3) (wasmlivestate-byob-enabled ls3)
+                                (wasmlivestate-next-bridge-id ls3)
+                                (del (wasmlivestate-bridges ls3) bridge-id)
+                                (wasmlivestate-dom-credits ls3)))))))
+
+  ;; Find bridge-id matching exact (handle, handle-gen, owner-dom, owner-gen), or 0 if none.
+  (def- find-bridge-exact-loop ((ks (list i64)) (m (map i64 BridgeRecord))
+                                (hid i64) (hgen i64) (odom i64) (ogen i64)) -> i64
+    (cond
+      ((null ks) 0)
+      (t
+       (let ((br (get m (car ks))))
+         (if (and (fx= (bridgerecord-handle br) hid)
+                  (fx= (bridgerecord-handle-gen br) hgen)
+                  (fx= (bridgerecord-owner-dom br) odom)
+                  (fx= (bridgerecord-owner-gen br) ogen))
+           (car ks)
+           (find-bridge-exact-loop (cdr ks) m hid hgen odom ogen))))))
+
+  ;; Poll a browser-live request handle via KernelPort.
+  (def os-net-wasm-live-poll ((ls0 WasmLiveState) (caller cs/NetCaller)
+                              (handle i64) (handle-gen i64)) -> LiveStepResult
+    (let* ((ls (sync-fs-quarantine ls0))
+           (wr (wp/os-net-wasm-port-dispatch (wasmlivestate-port ls)
+                                             (wp/WasmSysPoll caller handle handle-gen)))
+           (ls1 (os-net-wasm-live-sync-fs-prov (with-port ls (wp/wasmportresult-port wr))
+                                               (cs/netcaller-dom-id caller))))
+      (make-livestepresult ls1 (wp/wasmportresult-outcome wr) nil
+                           (wp/wasmportresult-head wr) (wp/wasmportresult-bytes wr) 0)))
+
+  ;; Receive published body bytes from a browser-live request handle via KernelPort.
+  ;; Published unread RX units are freed by core/net-recv; live buf-pool-bytes tracks only
+  ;; unpublished planned views and is never decremented here (Section 8.2).
+  (def os-net-wasm-live-recv ((ls0 WasmLiveState) (caller cs/NetCaller)
+                              (handle i64) (handle-gen i64) (max-bytes i64)) -> LiveStepResult
+    (let* ((ls (sync-fs-quarantine ls0))
+           (wr (wp/os-net-wasm-port-dispatch (wasmlivestate-port ls)
+                                             (wp/WasmSysRecv caller handle handle-gen max-bytes)))
+           (ls1 (os-net-wasm-live-sync-fs-prov (with-port ls (wp/wasmportresult-port wr))
+                                               (cs/netcaller-dom-id caller))))
+      (make-livestepresult ls1 (wp/wasmportresult-outcome wr) nil
+                           (wp/wasmportresult-head wr) (wp/wasmportresult-bytes wr) 0)))
+
+  ;; Close a browser-live handle: syncs quarantine, dispatches WasmSysClose FIRST so unauthorized
+  ;; callers cannot abort a victim bridge, and aborts the matching bridge whenever core actually
+  ;; removed handle (including M2+ closes that return NetErrIndeterminate("cancelled")).
+  (def os-net-wasm-live-close ((ls0 WasmLiveState) (caller cs/NetCaller)
+                               (handle i64) (handle-gen i64)) -> LiveStepResult
+    (let* ((ls (sync-fs-quarantine ls0))
+           (handles-before (cs/netbrokerstate-handles (wp/wasmportstate-broker (wasmlivestate-port ls))))
+           (wr (wp/os-net-wasm-port-dispatch (wasmlivestate-port ls)
+                                             (wp/WasmSysClose caller handle handle-gen)))
+           (ls1 (with-port ls (wp/wasmportresult-port wr)))
+           (handles-after (cs/netbrokerstate-handles (wp/wasmportstate-broker (wasmlivestate-port ls1))))
+           (removed (and (has handles-before handle) (not (has handles-after handle))))
+           (out (wp/wasmportresult-outcome wr))
+           (ls2 (if removed
+                  (let ((bid (find-bridge-exact-loop
+                               (map-keys (wasmlivestate-bridges ls1))
+                               (wasmlivestate-bridges ls1) handle handle-gen
+                               (cs/netcaller-dom-id caller) (cs/netcaller-domain-gen caller))))
+                    (if (fx> bid 0) (os-net-wasm-live-abort ls1 bid) ls1))
+                  ls1))
+           (ls3 (os-net-wasm-live-sync-fs-prov ls2 (cs/netcaller-dom-id caller))))
+      (make-livestepresult ls3 out nil nil "" 0)))
+
+  ;; Derive a NetCap on browser-live: syncs quarantine, refuses untrusted targets because no zone
+  ;; is enforced (Section 8.2 Derivation), then delegates to core/net-derive.
+  (def os-net-wasm-live-derive ((ls0 WasmLiveState) (caller cs/NetCaller) (slot-id i64)
+                                (target-dom i64) (spec cs/NetDeriveSpec)) -> LiveStepResult
+    (let* ((ls (sync-fs-quarantine ls0))
+           (st (wp/wasmportstate-broker (wasmlivestate-port ls)))
+           (pmap (cs/netbrokerstate-principals st))
+           (q (core/net-quarantined-p st)))
+      (if (and (has pmap target-dom) (cs/netprincipal-untrusted (get pmap target-dom)))
+        (live-res ls (cs/net-outcome-clean "ERR_RIGHTS" q))
+        (let* ((wr (wp/os-net-wasm-port-dispatch
+                     (wasmlivestate-port ls)
+                     (wp/WasmSysDerive caller slot-id target-dom spec)))
+               (ls1 (with-port ls (wp/wasmportresult-port wr))))
+          (make-livestepresult ls1 (wp/wasmportresult-outcome wr) nil nil ""
+                               (wp/wasmportresult-child-slot wr))))))
+
+  ;; True iff bridge's slot was directly revoked/dropped, reclaimed, had its epoch bumped, or has
+  ;; a revoked/dropped ancestor (core/net-slot-anc-alive == 0).
+  (def- bridge-slot-invalidated-p ((st cs/NetBrokerState) (br BridgeRecord) (slot-id i64)) -> bool
+    (let ((bsid (bridgerecord-slot-id br))
+          (smap (cs/netbrokerstate-slots st)))
+      (cond
+        ((fx= bsid slot-id) t)
+        ((not (has smap bsid)) t)
+        (t
+         (let ((s (get smap bsid)))
+           (or (not (fx= (cs/netcaprecord-slot-epoch s) (bridgerecord-slot-epoch br)))
+               (fx= (core/net-slot-anc-alive st s) 0)
+               (and (not (cs/netcaprecord-active s))
+                    (fx= (cs/netcaprecord-burned-by-conn s) 0))))))))
+
+  ;; Abort active bridges whose slot (or ancestor slot) was revoked or dropped (publishing
+  ;; sanitized terminal), holding credits until settled.
+  (def- abort-bridges-for-revoked-slot ((ls WasmLiveState) (ks (list i64))
+                                        (slot-id i64)) -> WasmLiveState
+    (cond
+      ((null ks) ls)
+      (t
+       (let* ((bid (car ks))
+              (br (get (wasmlivestate-bridges ls) bid))
+              (st (wp/wasmportstate-broker (wasmlivestate-port ls)))
+              (hit (and (fx= (bridgerecord-state br) (BRIDGE-ACTIVE))
+                        (bridge-slot-invalidated-p st br slot-id)))
+              (ls1 (if hit
+                     (livestepresult-state (fail-bridge-indeterminate ls br "revoked"))
+                     ls)))
+         (abort-bridges-for-revoked-slot ls1 (cdr ks) slot-id)))))
+
+  ;; Revoke a slot on browser-live: syncs quarantine, dispatches WasmSysRevoke FIRST so
+  ;; unauthorized callers cannot abort victim bridges; aborts matching and descendant bridges
+  ;; only on NetOk (Section 8.2).
+  (def os-net-wasm-live-revoke ((ls0 WasmLiveState) (caller cs/NetCaller)
+                                (slot-id i64)) -> LiveStepResult
+    (let* ((ls (sync-fs-quarantine ls0))
+           (wr (wp/os-net-wasm-port-dispatch (wasmlivestate-port ls)
+                                             (wp/WasmSysRevoke caller slot-id)))
+           (ls1 (with-port ls (wp/wasmportresult-port wr)))
+           (out (wp/wasmportresult-outcome wr))
+           (ls2 (if (outcome-ok-p out)
+                  (abort-bridges-for-revoked-slot ls1 (map-keys (wasmlivestate-bridges ls1)) slot-id)
+                  ls1)))
+      (live-res ls2 out)))
+
+  ;; Drop a slot on browser-live: syncs quarantine, dispatches WasmSysDrop, and aborts all active
+  ;; bridges on that slot and its descendants when core/net-drop succeeds (NetOk).
+  (def os-net-wasm-live-drop ((ls0 WasmLiveState) (caller cs/NetCaller)
+                              (slot-id i64)) -> LiveStepResult
+    (let* ((ls (sync-fs-quarantine ls0))
+           (wr (wp/os-net-wasm-port-dispatch (wasmlivestate-port ls)
+                                             (wp/WasmSysDrop caller slot-id)))
+           (ls1 (with-port ls (wp/wasmportresult-port wr)))
+           (out (wp/wasmportresult-outcome wr))
+           (ls2 (if (outcome-ok-p out)
+                  (abort-bridges-for-revoked-slot ls1 (map-keys (wasmlivestate-bridges ls1)) slot-id)
+                  ls1)))
+      (live-res ls2 out)))
+
+  ;; Abort every active bridge on quarantine (credits held until settled).
+  (def- abort-all-bridges ((ls WasmLiveState) (ks (list i64))) -> WasmLiveState
+    (if (null ks)
+      ls
+      (abort-all-bridges (os-net-wasm-live-abort ls (car ks)) (cdr ks))))
+
+  ;; Latch network and AlienFS quarantine on browser-live, aborting all active bridges (Section 8.2).
+  (def os-net-wasm-live-quarantine-latch ((ls WasmLiveState) (reason str)) -> WasmLiveState
+    (let* ((ls1 (abort-all-bridges ls (map-keys (wasmlivestate-bridges ls))))
+           (p1 (wp/os-net-wasm-port-quarantine-latch (wasmlivestate-port ls1) reason)))
+      (with-port ls1 p1)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Wave anet-v3-4 V2 Isolated TabFetchTable & Host-Bound Broker ABI (v3 §6.1)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Isolated V2 bridge-ID base, inflight/receipt caps, and WHATWG Fetch header caps.
+  (def WASM-V2-BRIDGE-BASE () -> i64 (wp/WASM-V2-HANDLE-BASE))
+  ;; Maximum active V2 in-flight tickets per host-bound table.
+  (def WASM-V2-MAX-INFLIGHT () -> i64 16)
+  ;; Maximum total retained V2 receipts (active + timed-out + retired awaiting ack).
+  (def WASM-V2-MAX-RECEIPTS () -> i64 64)
+  ;; WHATWG Fetch single safelisted header value byte cap.
+  (def WASM-V2-HDR-SINGLE-MAX () -> i64 128)
+  ;; WHATWG Fetch aggregate safelisted request-header value byte cap.
+  (def WASM-V2-HDR-AGG-MAX () -> i64 1024)
+  ;; Exit 1: admission failure (NoHandleFinal).
+  (def WASM-V2-EXIT-ADMISSION-FAIL () -> i64 1)
+  ;; Exit 2: pre-bind cancel (NoHandleFinal).
+  (def WASM-V2-EXIT-PRE-BIND-CANCEL () -> i64 2)
+  ;; Exit 3: legacy NetReqClose.
+  (def WASM-V2-EXIT-CLOSE () -> i64 3)
+  ;; Exit 4: NetReqCloseRetire.
+  (def WASM-V2-EXIT-CLOSE-RETIRE () -> i64 4)
+  ;; Receipt state 0: active in-flight.
+  (def WASM-V2-RCPT-ACTIVE () -> i64 0)
+  ;; Receipt state 1: non-consuming interim CloseTimedOut.
+  (def WASM-V2-RCPT-TIMED-OUT () -> i64 1)
+  ;; Receipt state 2: settled CloseRetired awaiting one-use ack.
+  (def WASM-V2-RCPT-RETIRED () -> i64 2)
+  ;; Receipt state 3: consumed (removed from table).
+  (def WASM-V2-RCPT-CONSUMED () -> i64 3)
+
+  ;; Host-authenticated tab registry entry binding (auth_slot, auth_gen, tab_slot, tab_gen,
+  ;; tab_origin, expected nav_token limbs) so untrusted admit calls cannot spoof origin or nav_token.
+  (struct WasmV2TabBinding
+    (auth-slot str) (auth-gen i64) (tab-slot str) (tab-gen i64)
+    (tab-origin str) (nav-hi28 i64) (nav-lo28 i64))
+
+  ;; Host-bound V2 TabFetchTicket record keyed by (auth_slot, auth_gen, tab_slot, tab_gen, dispatch_id).
+  (struct WasmV2Ticket
+    (bridge-id i64) (auth-slot str) (auth-gen i64) (tab-slot str) (tab-gen i64)
+    (dispatch-id i64) (nav-hi28 i64) (nav-lo28 i64) (tab-origin str) (target-url str)
+    (method str) (state i64) (exit-kind i64))
+
+  ;; Isolated V2 TabFetchTable (inaccessible from legacy raw Wasm exports) with host-authenticated
+  ;; tab registry and monotonic per-(auth_slot, tab_slot, tab_gen) dispatch_id high-water marks.
+  (struct WasmV2Table
+    (host-origin str) (allow-host-origin bool) (ipc-prov-verified bool)
+    (next-bridge-id i64) (inflight i64) (tickets (map str WasmV2Ticket))
+    (tabs (map str WasmV2TabBinding)) (did-hwm (map str i64)))
+
+  ;; Construct an isolated V2 TabFetchTable; BACKEND-BROWSER-LIVE stays gated until ipc-prov-verified=t.
+  (def os-net-wasm-v2-table-new ((host-origin str) (allow-host-origin bool)
+                                 (ipc-prov-verified bool)) -> WasmV2Table
+    (make-wasmv2table host-origin allow-host-origin ipc-prov-verified
+                      (WASM-V2-BRIDGE-BASE) 0 (map) (map) (map)))
+
+  ;; Update the real IPC + provenance readiness gate on a V2 TabFetchTable.
+  (def os-net-wasm-v2-with-ipc-prov ((tbl WasmV2Table) (ok bool)) -> WasmV2Table
+    (make-wasmv2table (wasmv2table-host-origin tbl) (wasmv2table-allow-host-origin tbl)
+                      ok (wasmv2table-next-bridge-id tbl) (wasmv2table-inflight tbl)
+                      (wasmv2table-tickets tbl) (wasmv2table-tabs tbl) (wasmv2table-did-hwm tbl)))
+
+  ;; True iff s is a non-empty slot identifier free of '#' (35) and ASCII control chars (preventing key collisions).
+  (def- v2-slot-name-ok-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((let ((b (byte s i))) (or (fx<= b 32) (fx>= b 127) (fx= b 35))) nil)
+      (t (v2-slot-name-ok-loop s (fx+ i 1) n))))
+
+  (def- v2-slot-name-ok-p ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx> n 0) (fx<= n 128) (v2-slot-name-ok-loop s 0 n))))
+
+  ;; True iff s starts with ASCII prefix p.
+  (def- v2-starts-with-p ((s str) (p str)) -> bool
+    (and (fx>= (len s) (len p)) (equal (sub s 0 (len p)) p)))
+
+  ;; True iff s contains CR (13), LF (10), or NUL (0).
+  (def- v2-has-ctl-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((let ((b (byte s i))) (or (fx= b 0) (fx= b 10) (fx= b 13))) t)
+      (t (v2-has-ctl-p s (fx+ i 1) n))))
+
+  ;; True iff header name is unconditionally restricted across ALL V2 requests (including same-host).
+  (def- v2-restricted-hdr-name-p ((ln str)) -> bool
+    (or (fx= (len ln) 0)
+        (equal ln "origin") (equal ln "cookie") (equal ln "cookie2")
+        (equal ln "authorization") (equal ln "proxy-authorization")
+        (equal ln "host") (equal ln "connection") (equal ln "keep-alive")
+        (equal ln "transfer-encoding") (equal ln "te") (equal ln "upgrade")
+        (equal ln "referer") (equal ln "set-cookie") (equal ln "set-cookie2")
+        (v2-starts-with-p ln "proxy-") (v2-starts-with-p ln "sec-")))
+
+  ;; True iff every header in hs omits restricted names and CR/LF/NUL injection (unconditional even on same-host).
+  (def- v2-hdrs-unrestricted-p ((hs (list (pair str str)))) -> bool
+    (if (null hs)
+      t
+      (let* ((k (car (car hs)))
+             (v (cdr (car hs)))
+             (ln (bytes-ascii-downcase (trim-ows k))))
+        (if (or (v2-restricted-hdr-name-p ln)
+                (v2-has-ctl-p k 0 (len k))
+                (v2-has-ctl-p v 0 (len v)))
+          nil
+          (v2-hdrs-unrestricted-p (cdr hs))))))
+
+  ;; Register or update a host-authenticated tab binding (origin, generations, nav_token limbs).
+  ;; Rejects rebinding an existing slot unless tab-gen strictly increases (ERR_EXIST on equal,
+  ;; ERR_STALE on lower), tearing down old-gen receipts and clearing old-gen did-hwm on upgrade.
+  (def os-net-wasm-v2-register-tab ((tbl WasmV2Table) (auth-slot str) (auth-gen i64)
+                                    (tab-slot str) (tab-gen i64) (tab-origin str)
+                                    (nav-str str)) -> (res/Result WasmV2Table str)
+    (cond
+      ((or (not (v2-slot-name-ok-p auth-slot)) (not (v2-slot-name-ok-p tab-slot))
+           (fx<= auth-gen 0) (fx<= tab-gen 0) (equal tab-origin ""))
+       (res/Err "ERR_ARG"))
+      (t
+       (let ((tabs0 (wasmv2table-tabs tbl)))
+         (cond
+           ((and (has tabs0 tab-slot)
+                 (fx= tab-gen (wasmv2tabbinding-tab-gen (get tabs0 tab-slot))))
+            (res/Err "ERR_EXIST"))
+           ((and (has tabs0 tab-slot)
+                 (fx< tab-gen (wasmv2tabbinding-tab-gen (get tabs0 tab-slot))))
+            (res/Err "ERR_STALE"))
+           (t
+            (match (wp/os-net-wasm-parse-nav-token-limbs nav-str)
+              ((res/Err e) (res/Err e))
+              ((res/Ok limbs)
+               (let* ((has-old (has tabs0 tab-slot))
+                      (tbl1 (if has-old
+                              (os-net-wasm-v2-teardown-gen
+                                tbl tab-slot (wasmv2tabbinding-tab-gen (get tabs0 tab-slot)))
+                              tbl))
+                      (hwm1 (if has-old
+                              (let ((old (get tabs0 tab-slot)))
+                                (del (wasmv2table-did-hwm tbl1)
+                                     (v2-hwm-key (wasmv2tabbinding-auth-slot old)
+                                                 tab-slot (wasmv2tabbinding-tab-gen old))))
+                              (wasmv2table-did-hwm tbl1)))
+                      (tb (make-wasmv2tabbinding auth-slot auth-gen tab-slot tab-gen
+                                                 tab-origin (car limbs) (cdr limbs)))
+                      (tabs1 (put (wasmv2table-tabs tbl1) tab-slot tb)))
+                 (res/Ok (make-wasmv2table (wasmv2table-host-origin tbl1)
+                                           (wasmv2table-allow-host-origin tbl1)
+                                           (wasmv2table-ipc-prov-verified tbl1)
+                                           (wasmv2table-next-bridge-id tbl1)
+                                           (wasmv2table-inflight tbl1)
+                                           (wasmv2table-tickets tbl1)
+                                           tabs1 hwm1)))))))))))
+
+  ;; Rebuild WasmV2Table with updated inflight count and ticket map.
+  (def- v2-tbl-with ((tbl WasmV2Table) (inf i64) (tm (map str WasmV2Ticket))) -> WasmV2Table
+    (make-wasmv2table (wasmv2table-host-origin tbl) (wasmv2table-allow-host-origin tbl)
+                      (wasmv2table-ipc-prov-verified tbl) (wasmv2table-next-bridge-id tbl)
+                      inf tm (wasmv2table-tabs tbl) (wasmv2table-did-hwm tbl)))
+
+  ;; Build monotonic dispatch_id high-water mark key per (auth_slot, tab_slot, tab_gen).
+  (def- v2-hwm-key ((as str) (ts str) (tg i64)) -> str
+    (cat as "#" ts "#" (str tg)))
+
+  ;; Build canonical owner-qualified receipt map key (auth_slot, auth_gen, tab_slot, tab_gen, dispatch_id).
+  (def- v2-rcpt-key ((as str) (ag i64) (ts str) (tg i64) (did i64)) -> str
+    (cat as "#" (str ag) "#" ts "#" (str tg) "#" (str did)))
+
+  ;; Trim leading and trailing ASCII OWS (space/tab) from s.
+  (def- trim-ows-hi ((s str) (lo i64) (hi i64)) -> str
+    (if (and (fx> hi lo) (or (fx= (byte s (fx- hi 1)) 32) (fx= (byte s (fx- hi 1)) 9)))
+      (trim-ows-hi s lo (fx- hi 1))
+      (sub s lo hi)))
+
+  ;; Trim leading ASCII OWS (space/tab) from s.
+  (def- trim-ows ((s str)) -> str
+    (trim-ows-lo s 0 (len s)))
+
+  ;; Loop helper trimming leading ASCII OWS.
+  (def- trim-ows-lo ((s str) (i i64) (n i64)) -> str
+    (if (and (fx< i n) (or (fx= (byte s i) 32) (fx= (byte s i) 9)))
+      (trim-ows-lo s (fx+ i 1) n)
+      (trim-ows-hi s i n)))
+
+  ;; True iff s omits WHATWG Fetch CORS-safelisted unsafe punctuation bytes.
+  (def- v2-safe-bytes-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((b (byte s i)))
+        (if (or (fx< b 32) (fx>= b 127) (fx= b 34) (fx= b 40) (fx= b 41) (fx= b 58)
+                (fx= b 60) (fx= b 62) (fx= b 63) (fx= b 64) (fx= b 91) (fx= b 92)
+                (fx= b 93) (fx= b 123) (fx= b 125))
+          nil (v2-safe-bytes-loop s (fx+ i 1) n)))))
+
+  ;; True iff s uses strictly [0-9A-Za-z *,-.;=] for Accept-Language / Content-Language.
+  (def- v2-lang-bytes-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((b (byte s i)))
+        (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90))
+                (and (fx>= b 97) (fx<= b 122))
+                (fx= b 32) (fx= b 42) (fx= b 44) (fx= b 45) (fx= b 46) (fx= b 59) (fx= b 61))
+          (v2-lang-bytes-loop s (fx+ i 1) n) nil))))
+
+  ;; True iff method is strictly in the V2 browser-live no-preflight set {GET, HEAD, POST}.
+  (def os-net-wasm-v2-method-ok-p ((method str)) -> bool
+    (or (equal method "GET") (equal method "HEAD") (equal method "POST")))
+
+  ;; True iff (name, val) passes the exact browser/cors.aln 4-header safelist (<= 128 B single).
+  (def os-net-wasm-v2-hdr-safelist-ok-p ((name str) (val str)) -> bool
+    (let* ((ln (bytes-ascii-downcase (trim-ows name))) (tv (trim-ows val)))
+      (cond
+        ((or (fx= (len ln) 0) (fx> (len tv) (WASM-V2-HDR-SINGLE-MAX))) nil)
+        ((equal ln "accept") (v2-safe-bytes-loop tv 0 (len tv)))
+        ((or (equal ln "accept-language") (equal ln "content-language")) (v2-lang-bytes-loop tv 0 (len tv)))
+        ((equal ln "content-type")
+         (and (v2-safe-bytes-loop tv 0 (len tv))
+              (let* ((semi (bytes-find-byte tv 0 59))
+                     (ess (bytes-ascii-downcase (trim-ows (if (fx< semi 0) tv (sub tv 0 semi))))))
+                (or (equal ess "application/x-www-form-urlencoded")
+                    (equal ess "multipart/form-data") (equal ess "text/plain")))))
+        (t nil))))
+
+  ;; Check every header against the 4-header safelist and enforce aggregate <= 1,024 B.
+  (def- v2-hdrs-nopreflight-loop ((hs (list (pair str str))) (agg i64)) -> bool
+    (if (null hs) (fx<= agg (WASM-V2-HDR-AGG-MAX))
+      (let* ((k (car (car hs))) (v (cdr (car hs))) (tv (trim-ows v)))
+        (if (not (os-net-wasm-v2-hdr-safelist-ok-p k v)) nil
+          (v2-hdrs-nopreflight-loop (cdr hs) (fx+ agg (len tv)))))))
+
+  ;; Actual-host_origin no-preflight predicate: {GET, HEAD, POST} + 4-header safelist + <= 1,024 B agg.
+  (def os-net-wasm-v2-nopreflight-ok-p ((method str) (headers (list (pair str str)))) -> bool
+    (and (os-net-wasm-v2-method-ok-p method) (v2-hdrs-nopreflight-loop headers 0)))
+
+  ;; Derive canonical HTTPS origin string ("https://host" or "https://host:port") from ParsedUrl.
+  (def- parsed-url-origin ((pu url/ParsedUrl)) -> str
+    (let ((h (url/parsedurl-host pu)) (pt (url/parsedurl-port pu)))
+      (if (fx= pt 443) (cat "https://" h) (cat "https://" h ":" (str pt)))))
+
+  ;; Fail-closed V2 response status (302 vs 304) and ACAO readability check (v3 Section 6.1).
+  (def os-net-wasm-v2-check-response ((status i64) (tab-origin str) (host-origin str)
+                                      (acao-exposed bool) (acao-val str)) -> (res/Result bool str)
+    (cond
+      ((or (fx= status 301) (fx= status 302) (fx= status 303) (fx= status 307) (fx= status 308))
+       (res/Err "fetch_rejected"))
+      ((and (fx>= status 300) (fx<= status 399)) (res/Err "ERR_PROTO"))
+      ((or (fx< status 100) (fx> status 599)) (res/Err "fetch_rejected"))
+      ((and (not (equal tab-origin host-origin))
+            (not (and acao-exposed (or (equal acao-val "*") (equal acao-val tab-origin)))))
+       (res/Err "ERR_PERM"))
+      (t (res/Ok t))))
+
+  ;; Admit a host-bound V2 TabFetchTicket with host-authenticated tab registry verification,
+  ;; monotonic per-(auth_slot, tab_slot, tab_gen) dispatch_id high-water mark (anti-replay),
+  ;; default-deny host_origin, separated no-preflight guard, and split-limb nav_token comparison.
+  (def os-net-wasm-v2-admit ((tbl WasmV2Table) (auth-slot str) (auth-gen i64)
+                             (tab-slot str) (tab-gen i64) (did-str str) (nav-str str)
+                             (tab-origin str) (raw-url str) (method str)
+                             (headers (list (pair str str))))
+      -> (res/Result (pair WasmV2Table WasmV2Ticket) str)
+    (cond
+      ((not (wasmv2table-ipc-prov-verified tbl)) (res/Err "ERR_NOSYS"))
+      ((or (not (v2-slot-name-ok-p auth-slot)) (not (v2-slot-name-ok-p tab-slot))
+           (fx<= auth-gen 0) (fx<= tab-gen 0))
+       (res/Err "ERR_ARG"))
+      ((not (os-net-wasm-v2-method-ok-p method)) (res/Err "ERR_ARG"))
+      ((not (v2-hdrs-unrestricted-p headers)) (res/Err "ERR_RIGHTS"))
+      ((or (fx>= (wasmv2table-inflight tbl) (WASM-V2-MAX-INFLIGHT))
+           (fx>= (length (map-keys (wasmv2table-tickets tbl))) (WASM-V2-MAX-RECEIPTS)))
+       (res/Err "ERR_LIMIT"))
+      (t
+       (match (wp/os-net-wasm-parse-u52-str did-str)
+         ((res/Err e) (res/Err e))
+         ((res/Ok did)
+          (match (wp/os-net-wasm-parse-nav-token-limbs nav-str)
+            ((res/Err e) (res/Err e))
+            ((res/Ok limbs)
+             (let ((tabs (wasmv2table-tabs tbl)))
+               (if (not (has tabs tab-slot))
+                 (res/Err "ERR_RIGHTS")
+                 (let* ((tb (get tabs tab-slot))
+                        (eff-torig (wasmv2tabbinding-tab-origin tb))
+                        (exp-hi (wasmv2tabbinding-nav-hi28 tb))
+                        (exp-lo (wasmv2tabbinding-nav-lo28 tb))
+                        (hk (v2-hwm-key auth-slot tab-slot tab-gen))
+                        (hwm (get-or (wasmv2table-did-hwm tbl) hk 0)))
+                   (cond
+                     ((or (not (equal auth-slot (wasmv2tabbinding-auth-slot tb)))
+                          (not (fx= auth-gen (wasmv2tabbinding-auth-gen tb)))
+                          (not (equal tab-origin eff-torig)))
+                      (res/Err "ERR_RIGHTS"))
+                     ((not (fx= tab-gen (wasmv2tabbinding-tab-gen tb)))
+                      (res/Err "ERR_STALE"))
+                     ((not (tacc/browser-tab-nav-token-limbs-ok (car limbs) (cdr limbs) exp-hi exp-lo))
+                      (res/Err "ERR_STALE"))
+                     ((fx<= did hwm) (res/Err "ERR_EXIST"))
+                     (t
+                      (match (os-net-wasm-live-b0-check raw-url)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok pu)
+                         (let* ((rk (v2-rcpt-key auth-slot auth-gen tab-slot tab-gen did))
+                                (horig (wasmv2table-host-origin tbl))
+                                (same-host (equal (parsed-url-origin pu) horig)))
+                           (cond
+                             ((not (fx= (url/parsedurl-scheme-bit pu) 1)) (res/Err "ERR_RIGHTS"))
+                             ((has (wasmv2table-tickets tbl) rk) (res/Err "ERR_EXIST"))
+                             ((and same-host (not (wasmv2table-allow-host-origin tbl))) (res/Err "ERR_PERM"))
+                             ((and (not same-host) (not (os-net-wasm-v2-nopreflight-ok-p method headers))) (res/Err "ERR_ARG"))
+                             (t
+                              (let* ((bid (wasmv2table-next-bridge-id tbl))
+                                     (tkt (make-wasmv2ticket bid auth-slot auth-gen tab-slot tab-gen did
+                                                             (car limbs) (cdr limbs) eff-torig
+                                                             (url/parsedurl-canonical pu) method (WASM-V2-RCPT-ACTIVE) 0))
+                                     (tbl1 (make-wasmv2table horig (wasmv2table-allow-host-origin tbl) t
+                                                             (fx+ bid 1) (fx+ (wasmv2table-inflight tbl) 1)
+                                                             (put (wasmv2table-tickets tbl) rk tkt)
+                                                             tabs (put (wasmv2table-did-hwm tbl) hk did))))
+                                (res/Ok (cons tbl1 tkt))))))))))))))))))))
+
+  ;; Record Exit 1 (admission-fail) or Exit 2 (pre-bind-cancel) NoHandleFinal receipt.
+  ;; Rejects invalid IDs/slots with ERR_ARG and existing TIMED-OUT or RETIRED tickets with ERR_STATE.
+  (def os-net-wasm-v2-record-no-handle-final ((tbl WasmV2Table) (auth-slot str) (auth-gen i64)
+                                              (tab-slot str) (tab-gen i64) (did i64)
+                                              (exit-kind i64)) -> (res/Result WasmV2Table str)
+    (let ((rk (v2-rcpt-key auth-slot auth-gen tab-slot tab-gen did)) (tm (wasmv2table-tickets tbl)))
+      (cond
+        ((or (not (v2-slot-name-ok-p auth-slot)) (not (v2-slot-name-ok-p tab-slot))
+             (fx<= auth-gen 0) (fx<= tab-gen 0) (fx< did 1) (fx> did (wp/WASM-U52-MAX)))
+         (res/Err "ERR_ARG"))
+        ((not (or (fx= exit-kind (WASM-V2-EXIT-ADMISSION-FAIL)) (fx= exit-kind (WASM-V2-EXIT-PRE-BIND-CANCEL))))
+         (res/Err "ERR_ARG"))
+        ((and (has tm rk)
+              (let ((st (wasmv2ticket-state (get tm rk))))
+                (or (fx= st (WASM-V2-RCPT-TIMED-OUT)) (fx= st (WASM-V2-RCPT-RETIRED)))))
+         (res/Err "ERR_STATE"))
+        ((and (not (has tm rk)) (fx>= (length (map-keys tm)) (WASM-V2-MAX-RECEIPTS))) (res/Err "ERR_LIMIT"))
+        (t
+         (let* ((was-act (and (has tm rk) (fx= (wasmv2ticket-state (get tm rk)) (WASM-V2-RCPT-ACTIVE))))
+                (tkt (make-wasmv2ticket 0 auth-slot auth-gen tab-slot tab-gen did 0 0 "" "" "" (WASM-V2-RCPT-RETIRED) exit-kind))
+                (inf1 (if was-act (nonneg (fx- (wasmv2table-inflight tbl) 1)) (wasmv2table-inflight tbl))))
+           (res/Ok (v2-tbl-with tbl inf1 (put tm rk tkt))))))))
+
+  ;; Transition a V2 ticket through Exit 3 (CLOSE) or Exit 4 (CLOSE-RETIRE):
+  ;; timed-out=t yields non-consuming interim TIMED-OUT; timed-out=nil settles to RETIRED (idempotent).
+  (def os-net-wasm-v2-close-retire ((tbl WasmV2Table) (auth-slot str) (auth-gen i64)
+                                    (tab-slot str) (tab-gen i64) (did i64)
+                                    (exit-kind i64) (timed-out bool)) -> (res/Result WasmV2Table str)
+    (let ((rk (v2-rcpt-key auth-slot auth-gen tab-slot tab-gen did)) (tm (wasmv2table-tickets tbl)))
+      (cond
+        ((not (or (fx= exit-kind (WASM-V2-EXIT-CLOSE)) (fx= exit-kind (WASM-V2-EXIT-CLOSE-RETIRE)))) (res/Err "ERR_ARG"))
+        ((not (has tm rk)) (res/Err "ERR_STALE"))
+        (t
+         (let* ((cur (get tm rk)) (st (wasmv2ticket-state cur)))
+           (cond
+             ((and (fx= st (WASM-V2-RCPT-RETIRED)) (not timed-out)) (res/Ok tbl))
+             ((and (fx= st (WASM-V2-RCPT-RETIRED)) timed-out) (res/Err "ERR_STATE"))
+             (t
+              (let* ((nst (if timed-out (WASM-V2-RCPT-TIMED-OUT) (WASM-V2-RCPT-RETIRED)))
+                     (inf1 (if (and (not timed-out) (not (fx= st (WASM-V2-RCPT-RETIRED))))
+                             (nonneg (fx- (wasmv2table-inflight tbl) 1)) (wasmv2table-inflight tbl)))
+                     (tkt1 (make-wasmv2ticket (wasmv2ticket-bridge-id cur) auth-slot auth-gen tab-slot tab-gen did
+                                              (wasmv2ticket-nav-hi28 cur) (wasmv2ticket-nav-lo28 cur)
+                                              (wasmv2ticket-tab-origin cur) (wasmv2ticket-target-url cur)
+                                              (wasmv2ticket-method cur) nst exit-kind)))
+                (res/Ok (v2-tbl-with tbl inf1 (put tm rk tkt1)))))))))))
+
+  ;; Non-consuming poll of an owner-qualified V2 ticket receipt.
+  (def os-net-wasm-v2-poll-ticket ((tbl WasmV2Table) (auth-slot str) (auth-gen i64)
+                                   (tab-slot str) (tab-gen i64) (did i64)) -> (res/Result WasmV2Ticket str)
+    (let ((rk (v2-rcpt-key auth-slot auth-gen tab-slot tab-gen did)) (tm (wasmv2table-tickets tbl)))
+      (if (has tm rk) (res/Ok (get tm rk)) (res/Err "ERR_STALE"))))
+
+  ;; One-use ack/consumption of a V2 receipt: succeeds ONLY in RETIRED (refuses ACTIVE & TIMED-OUT!).
+  (def os-net-wasm-v2-ack-ticket ((tbl WasmV2Table) (auth-slot str) (auth-gen i64)
+                                  (tab-slot str) (tab-gen i64) (did i64)) -> (res/Result WasmV2Table str)
+    (let ((rk (v2-rcpt-key auth-slot auth-gen tab-slot tab-gen did)) (tm (wasmv2table-tickets tbl)))
+      (cond
+        ((not (has tm rk)) (res/Err "ERR_STALE"))
+        ((not (fx= (wasmv2ticket-state (get tm rk)) (WASM-V2-RCPT-RETIRED))) (res/Err "ERR_STATE"))
+        (t (res/Ok (v2-tbl-with tbl (wasmv2table-inflight tbl) (del tm rk)))))))
+
+  ;; Deterministically reclaim all V2 receipts for (tab-slot, tab-gen) on navigation teardown,
+  ;; tombstone the torn-down tab binding (nav_token=(0,0) -> BT5 fails closed ERR_STALE on post-teardown
+  ;; admit while preserving tab-gen ceiling against same/lower re-registration), and clear its did-hwm.
+  (def os-net-wasm-v2-teardown-gen ((tbl WasmV2Table) (tab-slot str) (tab-gen i64)) -> WasmV2Table
+    (let* ((tm (wasmv2table-tickets tbl))
+           (pr (map-fold (lambda ((acc (pair (map str WasmV2Ticket) i64)) (k str) (tkt WasmV2Ticket))
+                           -> (pair (map str WasmV2Ticket) i64)
+                           (if (and (equal (wasmv2ticket-tab-slot tkt) tab-slot)
+                                    (fx= (wasmv2ticket-tab-gen tkt) tab-gen))
+                             acc
+                             (cons (put (car acc) k tkt)
+                                   (if (not (fx= (wasmv2ticket-state tkt) (WASM-V2-RCPT-RETIRED)))
+                                     (fx+ (cdr acc) 1) (cdr acc)))))
+                         (cons (map) 0) tm))
+           (tabs0 (wasmv2table-tabs tbl))
+           (hwm0 (wasmv2table-did-hwm tbl))
+           (tomb-p (and (has tabs0 tab-slot) (fx= (wasmv2tabbinding-tab-gen (get tabs0 tab-slot)) tab-gen)))
+           (tabs1 (if tomb-p
+                    (let ((old (get tabs0 tab-slot)))
+                      (put tabs0 tab-slot
+                           (make-wasmv2tabbinding (wasmv2tabbinding-auth-slot old)
+                                                  (wasmv2tabbinding-auth-gen old)
+                                                  tab-slot tab-gen
+                                                  (wasmv2tabbinding-tab-origin old) 0 0)))
+                    tabs0))
+           (hwm1 (if tomb-p
+                   (let ((old (get tabs0 tab-slot)))
+                     (del hwm0 (v2-hwm-key (wasmv2tabbinding-auth-slot old) tab-slot tab-gen)))
+                   hwm0)))
+      (make-wasmv2table (wasmv2table-host-origin tbl) (wasmv2table-allow-host-origin tbl)
+                        (wasmv2table-ipc-prov-verified tbl) (wasmv2table-next-bridge-id tbl)
+                        (cdr pr) (car pr) tabs1 hwm1)))
+
+  ;; Single-commit-owner delivery gate: validates ACTIVE ticket + ACAO/3xx status, invokes commit-fn,
+  ;; and atomically moves the ticket ACTIVE -> RETIRED (rejecting any second delivery with ERR_STATE).
+  (def os-net-wasm-v2-deliver-gen-prov ((tbl WasmV2Table) (auth-slot str) (auth-gen i64)
+                                        (tab-slot str) (tab-gen i64) (did i64) (status i64)
+                                        (acao-exposed bool) (acao-val str)
+                                        (commit-fn (fn (WasmV2Ticket) (res/Result bool str))))
+      -> (res/Result WasmV2Table str)
+    (match (os-net-wasm-v2-poll-ticket tbl auth-slot auth-gen tab-slot tab-gen did)
+      ((res/Err e) (res/Err e))
+      ((res/Ok tkt)
+       (if (not (fx= (wasmv2ticket-state tkt) (WASM-V2-RCPT-ACTIVE)))
+         (res/Err "ERR_STATE")
+         (match (os-net-wasm-v2-check-response
+                  status (wasmv2ticket-tab-origin tkt) (wasmv2table-host-origin tbl) acao-exposed acao-val)
+           ((res/Err e) (res/Err e))
+           ((res/Ok _)
+            (match (commit-fn tkt)
+              ((res/Err e) (res/Err e))
+              ((res/Ok _)
+               (let* ((rk (v2-rcpt-key auth-slot auth-gen tab-slot tab-gen did))
+                      (tkt1 (make-wasmv2ticket
+                              (wasmv2ticket-bridge-id tkt) auth-slot auth-gen tab-slot tab-gen did
+                              (wasmv2ticket-nav-hi28 tkt) (wasmv2ticket-nav-lo28 tkt)
+                              (wasmv2ticket-tab-origin tkt) (wasmv2ticket-target-url tkt)
+                              (wasmv2ticket-method tkt) (WASM-V2-RCPT-RETIRED)
+                              (WASM-V2-EXIT-CLOSE-RETIRE)))
+                      (inf1 (nonneg (fx- (wasmv2table-inflight tbl) 1))))
+                 (res/Ok (v2-tbl-with tbl inf1 (put (wasmv2table-tickets tbl) rk tkt1)))))))))))))

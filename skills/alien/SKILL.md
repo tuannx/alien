@@ -5,7 +5,7 @@ description: Write, format, optimize, benchmark, and formally verify production 
 
 # Alien Programming Playbook for Coding Agents
 
-Alien (`.aln`) is a pure-by-default, statically checkable S-expression language that compiles directly through AIR/MIR across 12 canonical targets (10 hosted Linux, macOS, iOS, Android, Windows x64, and `wasm32` targets plus 2 freestanding bare-metal `x86-64-none` / `aarch64-none` targets). Linux and freestanding targets default to static zero-libc ELF64 binaries; Apple, Android, and Windows emit relocatable `.o`/`.obj` objects, and `wasm32` emits `.wasm` modules. Alien includes affine FBIP mutation (`!T`), green actors (`--acr`), 9-language syntax rendering (`alien-render`), and machine-checked verification (`--verify-native`, `--verify` / Lean 4).
+Alien (`.aln`) is a pure-by-default, statically checkable S-expression language that compiles directly through AIR/MIR across 16 canonical targets (12 hosted Linux, macOS, iOS, Android, Windows x64, `wasm32`, and `x86-64-alienos`/`aarch64-alienos` targets plus 4 freestanding bare-metal targets: `x86-64-none`, `aarch64-none`, `aarch64-apple-none`, and `wasm32-none`). Linux and freestanding ELF targets default to static zero-libc ELF64 binaries; Apple, Android, and Windows emit relocatable `.o`/`.obj` objects, and `wasm32` emits `.wasm` (or relocatable `.o` via `--target wasm32 --lib --wasm-embedded --wasm-reloc` for ordinary Alien, or `--alien-s --target wasm32-none --out-obj` for Typed Alien-S). Alien includes optional bidirectional Alien-H (`.al`) braces syntax (`alien-surface`), 10-syntax rendering with Alien-H first (`alien-render`), affine FBIP mutation (`!T`), green actors (`--acr`), Typed Alien-S no-GC systems leaves (`--alien-s`), and machine-checked verification (`--verify-native`, `--verify`, `alien-lean --typed`, `--verify-compile`).
 
 Use this playbook to write idiomatic, fast, verifiable Alien code on the first pass.
 
@@ -43,9 +43,10 @@ build/alien --acr --strict-types -O2 --lib-dir lib \
   --file examples/web/starter_api.aln --out-elf "$tmp_api"
 "$tmp_api" -- --self-test && rm -f "$tmp_api"
 
-# 7. Render any .aln file into familiar syntax for human code review (--lib-dir for imports)
-build/alien --render py --lib-dir lib --file path/to/file.aln
+# 7. Render any .aln file into familiar syntax (Alien-H .al first among 10 syntaxes) or convert .aln <-> .al
+build/alien --render alien-h --lib-dir lib --file path/to/file.aln
 build/alien --render rust --lib-dir lib --file path/to/file.aln
+build/alien-surface from-aln path/to/file.aln --verify
 ```
 
 ---
@@ -65,7 +66,7 @@ build/alien --render rust --lib-dir lib --file path/to/file.aln
 - **3-Layer Error Handling & Value Equality:**
   - Layer 1: Safe pure lookups (`get-or`, `vec-get-or`, `pvec-get-or`, `list-head-or`, `try-parse-lisp`).
   - Layer 2: Explicit `Option` / `Result` from [`lib/result.aln`](../../lib/result.aln) with `match` (or `let-result` / `let-some` from [`lib/macros.aln`](../../lib/macros.aln)).
-  - Layer 3: Reserve `error` + `xa-try` (`!try`) and ACR actor supervision (`start-supervisor-typed` in [`lib/acr_supervisor.aln`](../../lib/acr_supervisor.aln), avoiding `!dyn`) for coarse fault boundaries.
+  - Layer 3: Reserve `error` + `xa-try` (`!try`), linear `O(N)` lexical cleanup (`defer` / `unwind-protect`), and ACR actor supervision (`start-supervisor-typed` in [`lib/acr_supervisor.aln`](../../lib/acr_supervisor.aln), avoiding `!dyn`) for coarse fault boundaries.
   - Use `equal` for structural value equality across strings, BigInts, structs, and collections; use `=` / `fx=` strictly for numeric/fixnum equality and `f64=` for floats; never use pointer `eq` for value equality.
 
 ---
@@ -147,9 +148,12 @@ For full-stack service patterns (typed router, `SafeHtml`, MVCC `db.store` owner
   - `--verify-native` enforces `(decreases ...)` on recursive typed functions and proves 61-bit fixnum bounds on `i64` parameters and `fx+`/`fx*` (use arbitrary-precision `int` + `+`/`*` when accumulators are unbounded).
   - Check fast with `build/alien --verify-native`; run full Lean 4 kernel checking with `build/alien --verify`.
   - Report proof scope honestly: distinguish compiler-extracted contracts (`alien-lean` / `--verify`) from hand-written Lean 4 abstract models, and describe `0 sorry` as zero skipped proof steps inside Lean within the stated formal model.
+- **Typed Alien-S No-GC Systems Leaves (`--alien-s`, `*-none`) & Bootstrap-Only C Policy:**
+  - Write no-GC runtime, driver, bridge, and bare-metal helpers in Typed Alien-S rather than adding new C/C++ files (C is being burned down toward Stage-0 bootstrap `tools/bootstrap/stage0_vm.c` only; see [`docs/alien-s.md`](../../docs/alien-s.md)): use `build/alien --alien-s --target <x86-64-none|aarch64-none|aarch64-apple-none> --out-obj <out.o> --emit-header <out.h> [--header-size-t] [--hidden] [--allow-fp-simd] [--verify-ir]` on native bare-metal targets, or `build/alien --alien-s --target wasm32-none --out-obj <out.o> --emit-header <out.h> [--hidden] [--allow-fp-simd]` on `wasm32-none` (which rejects `--header-size-t` and `--verify-ir`). For ordinary hosted C-ABI `.o` objects calling C function pointers, use `(call-c-fn ...)` under `--lib --caps ffi --out-obj`, and for ordinary freestanding Wasm32 `.o` linking use `--target wasm32 --lib --wasm-embedded --wasm-reloc`.
+  - Alien's production GPU stack (`ext/ml/`, `lib/ml/`) compiles 100% Pure-Alien `.aln -> PTX` (`0` `.cu`/`.cuh` runtime files and `0` frozen PTX headers, enforced by `make check-pure-aln-gpu`).
 - **Verified Zero-Alloc Wire & Auth Codecs (`lib/*_checked.aln`):**
-  - At untrusted network, protocol, media, archive, compression, audio, or serialization boundaries, reuse Alien's mechanically extracted Lean 4.36.0 checked codecs (`lib/{wasm,hpack,dns,ws,asn1,quic,tls13,http2,cbor,proto,msgpack,jwt,http1,uri,pem,x509,cose,multipart,ssh,elf,png,tar,zip,gzip,gif,wav,bmp,xz}_checked.aln` and any newer `lib/*_checked.aln` modules, preferring their zero-alloc reusable `-into` scratch entry points) rather than rolling ad-hoc parsers.
-  - When authoring a new security-critical wire or auth validator, match the same standard: `--caps none --strict-types`, iterative `O(1)`-stack traversal (Wasm32 `--wasm-no-tail-call` safe), mechanical `alien-lean` extraction (`-- @alien-proof: extracted`), exact error-code and encoder-roundtrip proofs (`0 sorry`, `0` axioms), and a real-production mutant gate.
+  - At untrusted network, protocol, media, archive, compression, audio, font, database, or serialization boundaries, reuse Alien's `43` mechanically extracted Lean 4.36.0 checked codecs (listed in Section 6 below, preferring their zero-alloc reusable `-into` scratch entry points) rather than rolling ad-hoc parsers.
+  - When authoring a new security-critical wire or auth validator, match the same standard: `--caps none --strict-types`, iterative `O(1)`-stack traversal (Wasm32 `--wasm-no-tail-call` safe), mechanical `alien-lean --typed` extraction (`-- @alien-proof: extracted`), exact error-code and encoder-roundtrip proofs (`0 sorry`, `0` axioms), and a real-production mutant gate.
 - **IR & Constant-Time Audits (`--verify-ir`, `alien-ir-verify`):**
   - Pass `--verify-ir` when checking non-ACR compiler/optimizer/backend or hot-loop codegen changes.
   - For cryptographic code, annotate audited functions with `;; ct-check:` docblocks, run `build/alien-ir-verify --ct-check-all --file path/to/crypto.aln`, and confirm a nonzero audited function count in `CT-CHECK SUMMARY` (for example [`examples/crypto_ct_verified.aln`](../../examples/crypto_ct_verified.aln)). Audit hand-emitted leaves on a `-g` ELF via `build/alien-ir-verify --ct-leaf <debug.elf> --leaf <sym> --arch x86-64|aarch64` (see [`docs/cryptography.md`](../../docs/cryptography.md)).
@@ -158,7 +162,7 @@ For full-stack service patterns (typed router, `SafeHtml`, MVCC `db.store` owner
 - **Zero-Cost Tracing (`--otel` / `--no-otel`):**
   - Annotate traced functions with `!trace`; compiling with `--no-otel` (the default) erases instrumentation to `0` instructions and `0` bytes (see [`docs/otel.md`](../../docs/otel.md) and [`docs/designs/web/alien-otel-design.md`](../../docs/designs/web/alien-otel-design.md)).
 - **Per-Compile Translation Validation (`--verify-compile`):**
-  - Pass `--verify-compile` (backed by `build/alien-tv`, `make verify-tv`, and `make test-tv`) to emit and check per-compile Lean 4.36.0 compiler-refinement certificates for x86-64, AArch64, and Wasm32 (see [`docs/translation-validation.md`](../../docs/translation-validation.md)).
+  - Pass `--verify-compile` (backed by `build/alien-tv`, `make verify-tv`, and `make test-tv`) to emit and check per-compile Lean 4.36.0 compiler-refinement certificates for x86-64, AArch64, Wasm32, and native `--lib --out-obj` ELF64 `ET_REL` C-ABI objects (see [`docs/translation-validation.md`](../../docs/translation-validation.md)).
 
 ---
 
@@ -169,8 +173,8 @@ For full-stack service patterns (typed router, `SafeHtml`, MVCC `db.store` owner
   - Check `-O1 == -O2 == -O2 --gc-size 65536` parity (byte count, not `64K`) on tricky numeric, GC, or FBIP code.
   - Never overfit a compiler pass to one benchmark or weaken rival baselines; optimize general-purpose passes until Alien ranks `#1` or hits a disassembly- or counter-proven language/hardware ceiling.
   - Triage slow or trailing `-O2` hot paths first with `build/alien --lib-dir lib --file <entry.aln> -O2 --check-only --opt-notes --json --opt-notes-fn <fn>` before manually dumping AIR/disassembly, then select hot targets via `;; @opt-hot` or `--opt-notes-fn` and enforce them with `--fail-on-opt-fallback` in [`tests/tooling/opt_notes_hot_kernels_test.aln`](../../tests/tooling/opt_notes_hot_kernels_test.aln) or the owning package suite.
-  - Leverage `-O2` **overlapping-lap vector tails** (`_vt`/`_vtb` on eligible guarded loops across x86-64/AArch64/Wasm32) and **alias-guarded cell register promotion** (Mode RO invariant cells unlocking SIMD + Mode RMW loop accumulators writing back once per exit edge over packed typed vectors; see [`docs/designs/compiler/alien-vec-tails-alias-design.md`](../../docs/designs/compiler/alien-vec-tails-alias-design.md); Proof-Safe PGO in [`docs/designs/compiler/alien-pgo-design.md`](../../docs/designs/compiler/alien-pgo-design.md) is an approved design pending implementation).
-  - Reuse Alien's 42 Lean-verified checked wire, web, auth, PKI, SSHv2, ELF64, PE32/PE32+, Mach-O, PCAP/PCAPNG, media, archive, compression, audio, font & database codecs (`lib/{wasm,hpack,dns,ws,asn1,quic,tls13,http2,cbor,proto,msgpack,jwt,http1,uri,pem,x509,cose,multipart,ssh,elf,pe,macho,pcap,png,tar,zip,gzip,gif,wav,bmp,webp,zstd,lz4,flac,jpeg,bzip2,xz,ttf,snappy,sqlite,ogg,mp4}_checked.aln`, preferring allocation-free APIs such as `-into` where provided), [`lib/codec_emit.aln`](../../lib/codec_emit.aln) (`make verify-codec`), [`lib/swiss_map.aln`](../../lib/swiss_map.aln), and [`lib/f32_math.aln`](../../lib/f32_math.aln).
+  - Leverage `-O2` **overlapping-lap vector tails** (`_vt`/`_vtb` on eligible guarded loops across x86-64/AArch64/Wasm32), **alias-guarded cell register promotion** (Mode RO invariant cells unlocking SIMD + Mode RMW loop accumulators writing back once per exit edge over packed typed vectors; see [`docs/designs/compiler/alien-vec-tails-alias-design.md`](../../docs/designs/compiler/alien-vec-tails-alias-design.md)), and **Proof-Safe PGO** (`--pgo-profile <path>`, `--pgo-emit-marks`, `--pgo-anchor`; see [`docs/designs/compiler/alien-pgo-design.md`](../../docs/designs/compiler/alien-pgo-design.md)).
+  - Reuse Alien's 43 Lean-verified checked wire, network packet, web, auth, PKI, SSHv2, ELF64, PE32/PE32+, Mach-O, PCAP/PCAPNG, media, archive, compression, audio, font & database codecs (`lib/{wasm,hpack,dns,ws,asn1,quic,tls13,http2,cbor,proto,msgpack,jwt,http1,uri,pem,x509,cose,multipart,ssh,elf,pe,macho,pcap,png,tar,zip,gzip,gif,wav,bmp,webp,zstd,lz4,flac,jpeg,bzip2,xz,ttf,snappy,sqlite,ogg,mp4,net_pkt}_checked.aln`, preferring allocation-free APIs such as `-into` where provided), [`lib/codec_emit.aln`](../../lib/codec_emit.aln) (`make verify-codec`), [`lib/swiss_map.aln`](../../lib/swiss_map.aln), and [`lib/f32_math.aln`](../../lib/f32_math.aln).
 - **Binary Size & Performance Ratchets:**
   - Run `make check-perf-guard-quick` (or full `make check-perf-guard` for compiler/runtime/stdlib hot-path changes) before pushing; tighten `budgets.json` via `make check-perf-guard RATCHET=1` when code gets faster or smaller.
   - Keep optional features strictly opt-in; use `--wasm-strip`, `--wasm-compact`, `--wasm-no-eh` (plus `--wasm-minimal-abi --wasm-embedded --wasm-max-pages 1` for 1-page MCU Wasm32), `--lib --out-obj <out.o> --lib-shared-rt` for lean native shared-runtime objects, and `examples/touch/touch_cli.aln build <APP.aln> --target <ios-arm64|ios-sim|android-arm64> --out <dir> --release --aot-only` for native zero-VM AlienTouch release bundles (`--target wasm` without `--aot-only` for Wasm).
@@ -185,7 +189,7 @@ For full-stack service patterns (typed router, `SafeHtml`, MVCC `db.store` owner
 
 ## 7. Authoritative Reference Map
 
-- [Language Guide](../../docs/language-guide.md) | [API & Builtins Reference](../../docs/api-reference.md) | [CLI & Tooling](../../docs/cli-and-tooling.md)
-- [Why Alien Is Fast](../../docs/why-alien-is-fast.md) | [Verification & Security](../../docs/verification-and-security.md) | [Multi-Target & C-ABI](../../docs/multi-target.md)
+- [Beginner Tutorial](../../docs/tutorial.md) | [Language Guide](../../docs/language-guide.md) | [API & Builtins Reference](../../docs/api-reference.md) | [CLI & Tooling](../../docs/cli-and-tooling.md)
+- [Typed Alien-S](../../docs/alien-s.md) | [Why Alien Is Fast](../../docs/why-alien-is-fast.md) | [Verification & Security](../../docs/verification-and-security.md) | [Multi-Target & C-ABI](../../docs/multi-target.md) | [Alien-Sci](https://github.com/alienlang/alien-sci)
 - [How Alien Is Built](../../docs/how-alien-is-built.md) | [Writing Style Guide](../../docs/writing-style-guide.md) | [Repository Rules (`AGENTS.md`)](../../AGENTS.md)
 - **Role Playbooks ([`docs/agents/`](../../docs/agents/README.md)):** [Perf & Budgets](../../docs/agents/perf.md) | [Optimizer TV](../../docs/agents/tv-for-optimizers.md) | [Compiler & Backends](../../docs/agents/compiler.md) | [Verification & Codecs](../../docs/agents/verification.md) | [3-LLM Review & PRs](../../docs/agents/review.md) | [ML & GPU](../../docs/agents/ml-gpu.md) | [Mobile & Wasm32](../../docs/agents/mobile-embedded.md) | [OS, FS, Net & Browser](../../docs/agents/os-systems.md) | [Docs & Visuals](../../docs/agents/docs.md) | [Ops & Automations](../../docs/agents/ops.md)

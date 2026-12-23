@@ -105,137 +105,65 @@ theorem stepByteLowWater_inv (G : PdaGrammar) (maxDepth fuel : Nat)
     exact ⟨fun _ _ _ _ _ h => by simp [stepByteLowWater] at h,
            fun _ => rfl⟩
   | succ f' ih =>
-    constructor
-    · intro r' s' stk' lowW' saved' h
-      simp only [stepByteLowWater] at h
-      cases hT : G.trans r s b with
-      | dead => rw [hT] at h; cases h
-      | shift ns =>
-        rw [hT] at h; cases h
-        exact ⟨hLow1, hLow2, hBot, hSav, hSavLen, by simp [stepByteFuel, hT]⟩
-      | shiftPush target ret =>
-        rw [hT] at h
-        by_cases hlt : stk.length < maxDepth
-        · simp only [hlt, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at h
-          rcases h with ⟨rfl, rfl, rfl, rfl, rfl⟩
-          have hDropPush : (⟨r, ret⟩ :: stk).drop ((⟨r, ret⟩ :: stk).length - lowW) = stk.drop (stk.length - lowW) := by
-            simp only [List.length_cons]
-            have : stk.length + 1 - lowW = (stk.length - lowW) + 1 := by omega
-            rw [this, List.drop_succ_cons]
-          exact ⟨by simp; omega, hLow2, hDropPush.trans hBot, hSav, hSavLen, by simp [stepByteFuel, hT, hlt]⟩
-        · simp [hlt] at h
-      | push target ret =>
-        rw [hT] at h
-        by_cases hlt : stk.length < maxDepth
-        · simp only [hlt, ↓reduceIte] at h
-          have hDropPush : (⟨r, ret⟩ :: stk).drop ((⟨r, ret⟩ :: stk).length - lowW) = stk.drop (stk.length - lowW) := by
-            simp only [List.length_cons]
-            have : stk.length + 1 - lowW = (stk.length - lowW) + 1 := by omega
-            rw [this, List.drop_succ_cons]
-          have hRec := (ih target (G.startState target) (⟨r, ret⟩ :: stk) lowW saved
-                         (by simp; omega) hLow2 (hDropPush.trans hBot) hSav hSavLen).1 r' s' stk' lowW' saved' h
-          rcases hRec with ⟨a1, a2, a3, a4, a5, a6⟩
-          exact ⟨a1, a2, a3, a4, a5, by simp only [stepByteFuel, hT, hlt, ↓reduceIte]; exact a6⟩
-        · simp [hlt] at h
-      | pop =>
-        rw [hT] at h
-        cases stk with
-        | nil => simp at h
-        | cons hd tl =>
-          simp only [List.length_cons] at hLow1 hBot
-          by_cases hDropLow : tl.length < lowW
-          · -- Here `tl.length < lowW ≤ tl.length + 1`, so `lowW = tl.length + 1`, meaning `hd :: tl` IS the exact untouched bottom!
-            have hLowEq : lowW = tl.length + 1 := by omega
-            simp only [hDropLow, ↓reduceIte] at h
-            have hBotEq : hd :: tl = origStk.drop (origStk.length - (tl.length + 1)) := by
-              rw [hLowEq, Nat.sub_self, List.drop_zero] at hBot; exact hBot
-            have hBotTl : tl.drop (tl.length - tl.length) = origStk.drop (origStk.length - tl.length) := by
-              rw [Nat.sub_self, List.drop_zero]
-              have hStepDrop : origStk.drop (origStk.length - tl.length) = (origStk.drop (origStk.length - (tl.length + 1))).drop 1 := by
-                rw [List.drop_drop]; congr 1; omega
-              rw [hStepDrop, ← hBotEq]; rfl
-            have hSavNew : (hd :: saved).reverse = origStk.take (origStk.length - tl.length) := by
-              rw [List.reverse_cons, hSav, hLowEq]
-              have hIdx : origStk.length - (tl.length + 1) < origStk.length := by omega
-              have hTakeStep : origStk.take (origStk.length - tl.length) =
-                  origStk.take (origStk.length - (tl.length + 1)) ++ [origStk[origStk.length - (tl.length + 1)]'hIdx] := by
-                have hEqS : origStk.length - tl.length = (origStk.length - (tl.length + 1)) + 1 := by omega
-                rw [hEqS, List.take_succ_eq_append_getElem hIdx]
-              have hHdEq : hd = origStk[origStk.length - (tl.length + 1)]'hIdx := by
-                have hD := congrArg List.head? hBotEq
-                rw [List.head?_drop, List.getElem?_eq_getElem hIdx] at hD
-                simpa using hD
-              rw [hTakeStep, hHdEq]
-            have hRec := (ih hd.rule hd.retState tl tl.length (hd :: saved)
-                           (Nat.le_refl _) (by omega) hBotTl hSavNew (by simp [hSavLen]; omega)).1 r' s' stk' lowW' saved' h
-            rcases hRec with ⟨a1, a2, a3, a4, a5, a6⟩
-            exact ⟨a1, a2, a3, a4, a5, by simp only [stepByteFuel, hT]; exact a6⟩
-          · simp only [hDropLow, ↓reduceIte] at h
-            have hBotTl : tl.drop (tl.length - lowW) = origStk.drop (origStk.length - lowW) := by
-              have : tl.length + 1 - lowW = (tl.length - lowW) + 1 := by omega
-              rw [this, List.drop_succ_cons] at hBot; exact hBot
-            have hRec := (ih hd.rule hd.retState tl lowW saved
-                           (by omega) hLow2 hBotTl hSav hSavLen).1 r' s' stk' lowW' saved' h
-            rcases hRec with ⟨a1, a2, a3, a4, a5, a6⟩
-            exact ⟨a1, a2, a3, a4, a5, by simp only [stepByteFuel, hT]; exact a6⟩
-    · intro hNone
-      simp only [stepByteLowWater] at hNone
-      cases hT : G.trans r s b with
-      | dead => simp [stepByteFuel, hT]
-      | shift ns => rw [hT] at hNone; cases hNone
-      | shiftPush target ret =>
-        rw [hT] at hNone
-        by_cases hlt : stk.length < maxDepth
-        · simp [hlt] at hNone
-        · simp [stepByteFuel, hT, hlt]
-      | push target ret =>
-        rw [hT] at hNone
-        by_cases hlt : stk.length < maxDepth
-        · simp only [hlt, ↓reduceIte] at hNone
-          have hDropPush : (⟨r, ret⟩ :: stk).drop ((⟨r, ret⟩ :: stk).length - lowW) = stk.drop (stk.length - lowW) := by
-            simp only [List.length_cons]
-            have : stk.length + 1 - lowW = (stk.length - lowW) + 1 := by omega
-            rw [this, List.drop_succ_cons]
-          simp only [stepByteFuel, hT, hlt, ↓reduceIte]
-          exact (ih target (G.startState target) (⟨r, ret⟩ :: stk) lowW saved
-                  (by simp; omega) hLow2 (hDropPush.trans hBot) hSav hSavLen).2 hNone
-        · simp [stepByteFuel, hT, hlt]
-      | pop =>
-        rw [hT] at hNone
-        cases stk with
-        | nil => simp [stepByteFuel, hT]
-        | cons hd tl =>
-          simp only [List.length_cons] at hLow1 hBot
-          simp only [stepByteFuel, hT]
-          by_cases hDropLow : tl.length < lowW
-          · have hLowEq : lowW = tl.length + 1 := by omega
-            simp only [hDropLow, ↓reduceIte] at hNone
-            have hBotEq : hd :: tl = origStk.drop (origStk.length - (tl.length + 1)) := by
-              rw [hLowEq, Nat.sub_self, List.drop_zero] at hBot; exact hBot
-            have hBotTl : tl.drop (tl.length - tl.length) = origStk.drop (origStk.length - tl.length) := by
-              rw [Nat.sub_self, List.drop_zero]
-              have hStepDrop : origStk.drop (origStk.length - tl.length) = (origStk.drop (origStk.length - (tl.length + 1))).drop 1 := by
-                rw [List.drop_drop]; congr 1; omega
-              rw [hStepDrop, ← hBotEq]; rfl
-            have hSavNew : (hd :: saved).reverse = origStk.take (origStk.length - tl.length) := by
-              rw [List.reverse_cons, hSav, hLowEq]
-              have hIdx : origStk.length - (tl.length + 1) < origStk.length := by omega
-              have hTakeStep : origStk.take (origStk.length - tl.length) =
-                  origStk.take (origStk.length - (tl.length + 1)) ++ [origStk[origStk.length - (tl.length + 1)]'hIdx] := by
-                have hEqS : origStk.length - tl.length = (origStk.length - (tl.length + 1)) + 1 := by omega
-                rw [hEqS, List.take_succ_eq_append_getElem hIdx]
-              have hHdEq : hd = origStk[origStk.length - (tl.length + 1)]'hIdx := by
-                have hD := congrArg List.head? hBotEq
-                rw [List.head?_drop, List.getElem?_eq_getElem hIdx] at hD
-                simpa using hD
-              rw [hTakeStep, hHdEq]
-            exact (ih hd.rule hd.retState tl tl.length (hd :: saved)
-                    (Nat.le_refl _) (by omega) hBotTl hSavNew (by simp [hSavLen]; omega)).2 hNone
-          · simp only [hDropLow, ↓reduceIte] at hNone
-            have hBotTl : tl.drop (tl.length - lowW) = origStk.drop (origStk.length - lowW) := by
-              have : tl.length + 1 - lowW = (tl.length - lowW) + 1 := by omega
-              rw [this, List.drop_succ_cons] at hBot; exact hBot
-            exact (ih hd.rule hd.retState tl lowW saved (by omega) hLow2 hBotTl hSav hSavLen).2 hNone
+    have hDP : forall (x : StackFrame) (l : List StackFrame), lowW <= l.length ->
+        (x :: l).drop ((x :: l).length - lowW) = l.drop (l.length - lowW) := by
+      intro x l hl
+      simp only [List.length_cons]
+      rw [(by omega : l.length + 1 - lowW = (l.length - lowW) + 1), List.drop_succ_cons]
+    cases hT : G.trans r s b with
+    | dead =>
+      refine .intro (fun _ _ _ _ _ h => ?_) fun _ => by simp [stepByteFuel, hT]
+      simp only [stepByteLowWater, hT] at h; cases h
+    | shift ns =>
+      refine .intro (fun _ _ _ _ _ h => ?_) fun h => ?_ <;> simp only [stepByteLowWater, hT] at h <;> cases h
+      exact .intro hLow1 (.intro hLow2 (.intro hBot (.intro hSav (.intro hSavLen (by simp [stepByteFuel, hT])))))
+    | shiftPush target ret =>
+      by_cases hlt : stk.length < maxDepth
+      . refine .intro (fun _ _ _ _ _ h => ?_) fun h => ?_ <;>
+          simp only [stepByteLowWater, hT, hlt, reduceIte] at h <;> cases h
+        exact .intro (by simp; omega) (.intro hLow2 (.intro ((hDP _ _ hLow1).trans hBot)
+          (.intro hSav (.intro hSavLen (by simp [stepByteFuel, hT, hlt])))))
+      . refine .intro (fun _ _ _ _ _ h => ?_) fun _ => by simp [stepByteFuel, hT, hlt]
+        simp [stepByteLowWater, hT, hlt] at h
+    | push target ret =>
+      by_cases hlt : stk.length < maxDepth
+      . simp only [stepByteLowWater, stepByteFuel, hT, hlt, reduceIte]
+        exact ih target (G.startState target) (StackFrame.mk r ret :: stk) lowW saved
+          (by simp; omega) hLow2 ((hDP _ _ hLow1).trans hBot) hSav hSavLen
+      . refine .intro (fun _ _ _ _ _ h => ?_) fun _ => by simp [stepByteFuel, hT, hlt]
+        simp [stepByteLowWater, hT, hlt] at h
+    | pop =>
+      cases stk with
+      | nil =>
+        exact .intro (fun _ _ _ _ _ h => by simp [stepByteLowWater, hT] at h) fun _ => by simp [stepByteFuel, hT]
+      | cons hd tl =>
+        simp only [List.length_cons] at hLow1 hBot
+        simp only [stepByteLowWater, stepByteFuel, hT]
+        by_cases hDropLow : tl.length < lowW
+        . have hLowEq : lowW = tl.length + 1 := by omega
+          simp only [hDropLow, reduceIte]
+          have hBotEq : hd :: tl = origStk.drop (origStk.length - (tl.length + 1)) := by
+            rw [hLowEq, Nat.sub_self, List.drop_zero] at hBot; exact hBot
+          have hBotTl : tl.drop (tl.length - tl.length) = origStk.drop (origStk.length - tl.length) := by
+            rw [Nat.sub_self, List.drop_zero, (by rw [List.drop_drop]; congr 1; omega :
+              origStk.drop (origStk.length - tl.length) = (origStk.drop (origStk.length - (tl.length + 1))).drop 1),
+              <- hBotEq]
+            rfl
+          have hIdx : origStk.length - (tl.length + 1) < origStk.length := by omega
+          have hSavNew : (hd :: saved).reverse = origStk.take (origStk.length - tl.length) := by
+            have hHdEq : hd = origStk[origStk.length - (tl.length + 1)]'hIdx := by
+              have hD := congrArg List.head? hBotEq
+              rw [List.head?_drop, List.getElem?_eq_getElem hIdx] at hD
+              simpa using hD
+            rw [List.reverse_cons, hSav, hLowEq,
+              (by omega : origStk.length - tl.length = (origStk.length - (tl.length + 1)) + 1),
+              List.take_succ_eq_append_getElem hIdx, hHdEq]
+          exact ih hd.rule hd.retState tl tl.length (hd :: saved) (Nat.le_refl _) (by omega) hBotTl hSavNew
+            (by simp [hSavLen]; omega)
+        . simp only [hDropLow, reduceIte]
+          have hBotTl : tl.drop (tl.length - lowW) = origStk.drop (origStk.length - lowW) := by
+            rw [(by omega : tl.length + 1 - lowW = (tl.length - lowW) + 1), List.drop_succ_cons] at hBot; exact hBot
+          exact ih hd.rule hd.retState tl lowW saved (by omega) hLow2 hBotTl hSav hSavLen
 
 theorem stepBytesLowWater_inv (G : PdaGrammar) (maxDepth : Nat)
     (origStk : List StackFrame)
@@ -325,8 +253,7 @@ theorem low_water_rollback_exact (G : PdaGrammar) (V : Vocab) (maxDepth : Nat)
       by_cases hEos : V.isEos tok = true
       · simp only [hEos, ↓reduceIte] at hAcc
         by_cases hEof : canAcceptEof G cfg.rule cfg.state cfg.stack = true
-        · simp only [hEof, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hAcc
-          rcases hAcc with ⟨rfl, rfl⟩
+        . simp only [hEof, reduceIte] at hAcc; cases hAcc
           have hRest : rollbackOne { cfg with terminated := true } ⟨cfg.rule, cfg.state, cfg.stack.length, false, []⟩ = cfg := by
             cases cfg with
             | mk r s stk term =>
@@ -343,8 +270,7 @@ theorem low_water_rollback_exact (G : PdaGrammar) (V : Vocab) (maxDepth : Nat)
           | some quint =>
             rcases quint with ⟨r', s', stk', lowW', saved'⟩
             rw [hLW] at hAcc
-            simp only [Option.some.injEq, Prod.mk.injEq] at hAcc
-            rcases hAcc with ⟨rfl, rfl⟩
+            cases hAcc
             have hInv := (stepBytesLowWater_inv G maxDepth cfg.stack cfg.rule cfg.state cfg.stack cfg.stack.length []
                            (V.bytesOf tok) (Nat.le_refl _) (Nat.le_refl _) rfl (by simp) (by simp)).1
                            r' s' stk' lowW' saved' hLW

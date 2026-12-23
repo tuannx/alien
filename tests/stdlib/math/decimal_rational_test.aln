@@ -1,0 +1,442 @@
+;;; tests/stdlib/math/decimal_rational_test.aln -- Pure zero-caps deterministic + hostile suite for core num.decimal and num.rational.
+;;; Usage: build/alien -O2 --strict-types --caps none --lib-dir lib --file tests/stdlib/math/decimal_rational_test.aln --run main
+;;;
+;;; Covers 41 Python-verified decimal KAT vectors across all rounding modes and 50/100-digit transcendentals,
+;;; random decimal sci/eng round-trips and sqrt(x)^2 properties, hostile exponent/precision/special-value limits,
+;;; H1 100k-place rat-to-fixed stack safety, H3/H4 near-one and |x|==1 power rules, H7 30x30 reciprocal elimination
+;;; limits, M1-M3 negative-zero/parse/leading-zero-exponent regressions, M10 O(p) near-one/trailing-zero checks
+;;; (guarded under a 5 s runtime bound in run-cas), M11 64 MiB dec-to-plain ceiling, exact rational arithmetic,
+;;; 2,000 f64 round-trips, exact Hilbert solves (H_10, H_12), H_8 inverse, rank/singular rejection, and M9
+;;; rat-mat-mul digit-limit enforcement across -O1, -O2, GC64K, and AArch64.
+
+(import num.decimal :as d)
+(import num.rational :as q)
+(import num.rational_mat :as qm)
+(import result :as r)
+
+;; Next state of a 31-bit LCG.
+(def- lcg ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; Value in [0, n) from LCG state x.
+(def- pick ((x i64) (n i64)) -> i64 (fxmod (fxshr x 8) n))
+
+;; Prepends failure message when ok is false.
+(def- check ((ok bool) (msg str) (fails (list str))) -> (list str) (if ok fails (cons msg fails)))
+
+;; Repeats s n times in O(n) via bytes-concat.
+(def- rep-loop ((s str) (n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat (reverse acc)) (rep-loop s (fx- n 1) (cons s acc))))
+
+(def- rep ((s str) (n i64)) -> str (rep-loop s n nil))
+
+;; Parses an exact decimal literal (valid suite constants only).
+(def- dx ((s str)) -> d/Dec (match (d/dec-parse-exact (d/dec-limits-default) s) ((r/Ok v) v) ((r/Err _e) (d/dec-zero))))
+
+;; Builds a decimal context with precision prec and rounding name rn.
+(def- ctx ((prec i64) (rn str)) -> d/DecCtx
+  (match (d/dec-rounding-parse rn)
+    ((r/Ok m) (match (d/dec-ctx prec m) ((r/Ok cx) cx) ((r/Err _e) (d/dec-ctx-default))))
+    ((r/Err _e) (d/dec-ctx-default))))
+
+;; Formats decimal Result as scientific text or "ERR".
+(def- dshow ((x (r/Result d/Dec str))) -> str (match x ((r/Ok v) (d/dec-to-sci v)) ((r/Err _e) "ERR")))
+
+;; Parses an exact rational literal.
+(def- qx ((s str)) -> q/Rat (match (q/rat-from-str (q/rat-limits-default) s) ((r/Ok v) v) ((r/Err _e) (q/rat-zero))))
+
+;; Formats rational Result as canonical text or "ERR".
+(def- qshow ((x (r/Result q/Rat str))) -> str (match x ((r/Ok v) (q/rat-to-str v)) ((r/Err _e) "ERR")))
+
+;; Splits string s on '|'.
+(def- split-bar ((s str) (i i64) (st i64) (acc (list str))) -> (list str)
+  (cond ((fx>= i (len s)) (reverse (cons (sub s st i) acc)))
+        ((fx= (byte s i) 124) (split-bar s (fx+ i 1) (fx+ i 1) (cons (sub s st i) acc)))
+        (t (split-bar s (fx+ i 1) st acc))))
+
+;; 41 known answers verified against Python decimal: op|prec|rounding|a|b|c|result.
+(def- dec-kat () -> (list str)
+  (list
+    "add|28|ROUND_HALF_EVEN|1.20|3.80|0|5.00"
+    "div|28|ROUND_HALF_EVEN|1|3|0|0.3333333333333333333333333333"
+    "div|28|ROUND_HALF_EVEN|100|4|0|25"
+    "div|28|ROUND_HALF_EVEN|1.00|0.1|0|10.0"
+    "mul|6|ROUND_HALF_UP|1.23456|7.89012|0|9.74083"
+    "mul|6|ROUND_DOWN|1.23456|7.89012|0|9.74082"
+    "mul|6|ROUND_CEILING|-1.23456|7.89012|0|-9.74082"
+    "mul|6|ROUND_FLOOR|-1.23456|7.89012|0|-9.74083"
+    "div|6|ROUND_05UP|2|3|0|0.666666"
+    "div|6|ROUND_HALF_DOWN|1|8|0|0.125"
+    "div|2|ROUND_HALF_EVEN|5|2|0|2.5"
+    "div|1|ROUND_HALF_EVEN|25|10|0|2"
+    "div|1|ROUND_HALF_UP|25|10|0|3"
+    "div|1|ROUND_HALF_DOWN|25|10|0|2"
+    "quantize|28|ROUND_HALF_EVEN|2.675|0.01|0|2.68"
+    "quantize|28|ROUND_HALF_UP|2.675|0.01|0|2.68"
+    "quantize|28|ROUND_UP|-7.0001|1|0|-8"
+    "quantize|28|ROUND_HALF_EVEN|123.456|1E+1|0|1.2E+2"
+    "sqrt|50|ROUND_HALF_EVEN|2|0|0|1.4142135623730950488016887242096980785696718753769"
+    "sqrt|28|ROUND_HALF_EVEN|0.0100|0|0|0.10"
+    "exp|50|ROUND_HALF_EVEN|1|0|0|2.7182818284590452353602874713526624977572470937000"
+    "exp|28|ROUND_HALF_EVEN|-2.5|0|0|0.08208499862389879516952867447"
+    "ln|50|ROUND_HALF_EVEN|2|0|0|0.69314718055994530941723212145817656807550013436026"
+    "ln|28|ROUND_HALF_EVEN|0.001|0|0|-6.907755278982137052053974364"
+    "log10|28|ROUND_HALF_EVEN|2|0|0|0.3010299956639811952137388947"
+    "log10|28|ROUND_HALF_EVEN|0.0001|0|0|-4"
+    "pow|28|ROUND_HALF_EVEN|2|0.5|0|1.414213562373095048801688724"
+    "pow|28|ROUND_HALF_EVEN|1.0001|10000|0|2.718145926825224864037664675"
+    "pow|28|ROUND_HALF_EVEN|2|-3|0|0.125"
+    "pow|28|ROUND_HALF_EVEN|-2|3|0|-8"
+    "pow|100|ROUND_HALF_EVEN|3|200|0|265613988875874769338781322035779626829233452653394495974574961739092490901302182994384699044001"
+    "rem|28|ROUND_HALF_EVEN|-7.5|2|0|-1.5"
+    "divint|28|ROUND_HALF_EVEN|7|-2|0|-3"
+    "fma|28|ROUND_HALF_EVEN|1.5|2.5|0.125|3.875"
+    "add|28|ROUND_FLOOR|1|-1|0|-0"
+    "add|28|ROUND_HALF_EVEN|1E+27|1E-50|0|1000000000000000000000000000"
+    "sub|5|ROUND_HALF_EVEN|1.0000|0.00001|0|0.99999"
+    "exp|100|ROUND_HALF_EVEN|0.5|0|0|1.648721270700128146848650787814163571653776100710148011575079311640661021194215608632776520056366643"
+    "sqrt|100|ROUND_HALF_EVEN|10|0|0|3.162277660168379331998893544432718533719555139325216826857504852792594438639238221344248108379300295"
+    "ln|100|ROUND_HALF_EVEN|10|0|0|2.302585092994045684017991454684364207601101488628772976033327900967572609677352480235997205089598298"
+    "pow|50|ROUND_HALF_EVEN|1.5|2.5|0|2.7556759606310753604719445840441278159616909157388"))
+
+;; Evaluates one KAT row.
+(def- kat-eval ((f (list str))) -> str
+  (let* ((cx (ctx (int (nth 1 f)) (nth 2 f))) (op (nth 0 f)) (a (dx (nth 3 f))) (b (dx (nth 4 f))) (x (dx (nth 5 f))))
+    (dshow
+      (cond ((equal op "add") (d/dec-add cx a b)) ((equal op "sub") (d/dec-sub cx a b)) ((equal op "mul") (d/dec-mul cx a b))
+            ((equal op "div") (d/dec-div cx a b)) ((equal op "quantize") (d/dec-quantize cx a b)) ((equal op "sqrt") (d/dec-sqrt cx a))
+            ((equal op "exp") (d/dec-exp cx a)) ((equal op "ln") (d/dec-ln cx a)) ((equal op "log10") (d/dec-log10 cx a))
+            ((equal op "pow") (d/dec-pow cx a b)) ((equal op "rem") (d/dec-rem cx a b)) ((equal op "divint") (d/dec-div-int cx a b))
+            ((equal op "fma") (d/dec-fma cx a b x)) (t (r/Err "op"))))))
+
+;; Checks all KAT rows.
+(def- kat-loop ((xs (list str)) (fails (list str))) -> (list str)
+  (if (null xs) fails
+    (let* ((f (split-bar (car xs) 0 0 nil)) (got (kat-eval f)))
+      (kat-loop (cdr xs) (check (equal got (nth 6 f)) (cat "decimal KAT " (car xs) " got " got) fails)))))
+
+;; Generates n random decimal digits in O(n).
+(def- rand-digits ((x i64) (n i64) (acc (list str))) -> (pair i64 str)
+  (if (fx<= n 0) (cons x (bytes-concat (reverse acc)))
+    (let ((x1 (lcg x))) (rand-digits x1 (fx- n 1) (cons (str (pick x1 10)) acc)))))
+
+;; Generates a random decimal literal with up to k digits and exponent in [-w, w].
+(def- rand-lit ((x i64) (k i64) (w i64)) -> (pair i64 str)
+  (let* ((x1 (lcg x)) (n (fx+ 1 (pick x1 k))) (ds (rand-digits x1 n nil)) (x2 (lcg (car ds)))
+         (e (fx- (pick x2 (fx+ (fx* 2 w) 1)) w)))
+    (cons (lcg x2) (cat (if (fx= (pick x2 3) 0) "-" "") (cdr ds) "E" (str e)))))
+
+;; True when text parses back to identical (sign, coef, exp).
+(def- round-trip-p ((a d/Dec) (text str)) -> bool
+  (match (d/dec-parse-exact (d/dec-limits-default) text)
+    ((r/Ok b) (and (= (d/dec-coef b) (d/dec-coef a)) (= (d/dec-ex b) (d/dec-ex a)) (fx= (d/dec-sign b) (d/dec-sign a))))
+    ((r/Err _e) nil)))
+
+;; True when sqrt(|a|)^2 agrees with |a| to at least 45 of 50 digits.
+(def- sqrt-sq-p ((a d/Dec)) -> bool
+  (let ((c50 (ctx 50 "ROUND_HALF_EVEN")) (pa (d/dec-copy-abs a)))
+    (match (d/dec-sqrt c50 pa)
+      ((r/Ok s) (match (d/dec-mul c50 s s)
+                  ((r/Ok s2) (match (d/dec-sub c50 s2 pa)
+                               ((r/Ok df) (or (d/dec-zero-p df) (< (d/dec-adjusted df) (- (d/dec-adjusted pa) 45))))
+                               ((r/Err _e) nil)))
+                  ((r/Err _e) nil)))
+      ((r/Err _e) nil))))
+
+;; Random decimal round-trip and sqrt properties.
+(def- dec-props ((x i64) (i i64) (n i64) (fails (list str))) -> (list str)
+  (if (fx>= i n) fails
+    (let* ((ra (rand-lit x 40 30)) (a (dx (cdr ra)))
+           (ok (and (round-trip-p a (d/dec-to-sci a)) (d/dec-eq (dx (d/dec-to-eng a)) a) (or (d/dec-zero-p a) (sqrt-sq-p a)))))
+      (dec-props (car ra) (fx+ i 1) n (check ok (cat "decimal property failed for " (cdr ra)) fails)))))
+
+;; Wide context with Emax = 10^18 - 1.
+(def- wide-ctx () -> d/DecCtx
+  (match (d/dec-ctx-full 28 (d/rnd-half-even) -999999999999999999 999999999999999999 0 (d/dec-limits-default))
+    ((r/Ok w) w) ((r/Err _e) (d/dec-ctx-default))))
+
+;; Hostile exponent, precision, special-value, near-one O(p) (M10), and 64 MiB string-ceiling (M11) checks.
+(def- dec-limits-and-hostile ((fails (list str))) -> (list str)
+  (let* ((cx (d/dec-ctx-default)) (wide (wide-ctx)) (lim (d/dec-limits-default))
+         (lim-huge (d/dec-limits 100 100 1073741824))
+         (big-pos (match (d/dec-parse-exact lim-huge "1e70000000") ((r/Ok v) v) ((r/Err _e) (d/dec-zero))))
+         (big-neg (match (d/dec-parse-exact lim-huge "1e-70000000") ((r/Ok v) v) ((r/Err _e) (d/dec-zero))))
+         (small (match (d/dec-parse-exact lim-huge "123.45") ((r/Ok v) v) ((r/Err _e) (d/dec-zero))))
+         (x-log-p (dx (cat "1." (rep "0" 19998) "1")))
+         (x-log-m (dx (cat "0." (rep "9" 19999))))
+         (x-ln-tz (dx (cat "1." (rep "0" 9998) "1" (rep "0" 10000))))
+         (x-ln-tl (dx (cat "1." (rep "0" 3999) "1" (rep "0" 14999) "1")))
+         (x-pow-tz (dx (cat "1.00001" (rep "0" 15000)))))
+    (->> fails
+      (check (equal (dshow (d/dec-parse cx "1e999999999999")) "ERR") "1e999999999999 must overflow")
+      (check (equal (dshow (d/dec-parse cx "1e-999999999999")) "0E-1000026") "tiny literal underflow")
+      (check (equal (dshow (d/dec-pow cx (dx "10") (dx "999999999"))) "ERR") "10^999999999 default overflow")
+      (check (equal (dshow (d/dec-pow wide (dx "10") (dx "999999999"))) "1.000000000000000000000000000E+999999999") "10^999999999 wide")
+      (check (equal (dshow (d/dec-div cx (dx "1") (dx "0"))) "ERR") "1/0 must be Err")
+      (check (equal (dshow (d/dec-div cx (dx "0") (dx "0"))) "ERR") "0/0 must be Err")
+      (check (equal (dshow (d/dec-ln cx (dx "0"))) "ERR") "ln(0) must be Err")
+      (check (equal (dshow (d/dec-sqrt cx (dx "-1"))) "ERR") "sqrt(-1) must be Err")
+      (check (equal (dshow (d/dec-parse cx "NaN")) "ERR") "NaN must be Err")
+      (check (equal (dshow (d/dec-parse cx "-Infinity")) "ERR") "Infinity must be Err")
+      (check (equal (dshow (d/dec-quantize cx (dx "1") (dx "1E-1000000000"))) "ERR") "quantize huge exponent")
+      (check (equal (dshow (d/dec-add wide (dx "1E+999999999999") (dx "1"))) "1.000000000000000000000000000E+999999999999") "sticky add")
+      (check (match (d/dec-to-plain lim (dx "1E+999999999")) ((r/Ok _s) nil) ((r/Err _e) t)) "plain 1E+999999999")
+      (check (match (d/dec-ctx 0 (d/rnd-half-even)) ((r/Ok _c) nil) ((r/Err _e) t)) "precision 0 Err")
+      (check (match (d/dec-ctx 1000001 (d/rnd-half-even)) ((r/Ok _c) nil) ((r/Err _e) t)) "precision past limit Err")
+      (check (equal (dshow (d/dec-log10 cx x-log-p)) "4.342944819032518276511289189E-20000") "M10 dec-log10(1+1e-19999)")
+      (check (equal (dshow (d/dec-log10 cx x-log-m)) "-4.342944819032518276511289189E-20000") "M10 dec-log10(1-1e-19999)")
+      (check (equal (dshow (d/dec-ln cx x-ln-tz)) "1.000000000000000000000000000E-9999") "M10 dec-ln trailing zeros")
+      (check (equal (dshow (d/dec-ln cx x-ln-tl)) "1.000000000000000000000000000E-4000") "M10 dec-ln long tail")
+      (check (equal (dshow (d/dec-pow cx x-pow-tz (dx "1.5"))) "1.000015000037499937500234374") "M10 dec-pow trailing zeros")
+      (check (match (d/dec-to-plain lim-huge big-pos) ((r/Ok _s) nil) ((r/Err m) (fx>= (string-find m "too long" 0) 0))) "M11 70M pos ceiling")
+      (check (match (d/dec-to-plain lim-huge big-neg) ((r/Ok _s) nil) ((r/Err m) (fx>= (string-find m "too long" 0) 0))) "M11 70M neg ceiling")
+      (check (match (d/dec-to-plain lim-huge small) ((r/Ok s) (equal s "123.45")) ((r/Err _m) nil)) "M11 valid plain"))))
+
+;; Rational vector 1..n.
+(def- iota ((k i64) (n i64) (acc (list q/Rat))) -> (list q/Rat)
+  (if (fx> k n) (reverse acc) (iota (fx+ k 1) n (cons (q/rat-from-int k) acc))))
+
+;; Exact Hilbert solve H_n x = H_n (1..n).
+(def- hilbert-ok-p ((n i64)) -> bool
+  (match (qm/rat-mat-hilbert (qm/mat-limits-default) n)
+    ((r/Ok h) (let ((want (iota 1 n nil)))
+                (match (qm/rat-mat-vec h want)
+                  ((r/Ok b) (match (qm/rat-mat-solve (qm/mat-limits-default) h b)
+                              ((r/Ok xs) (and (qm/rat-vec-eq xs want) (match (qm/rat-mat-vec h xs) ((r/Ok ax) (qm/rat-vec-eq ax b)) ((r/Err _e) nil))))
+                              ((r/Err _e) nil)))
+                  ((r/Err _e) nil))))
+    ((r/Err _e) nil)))
+
+;; Exact Hilbert determinant text.
+(def- hilbert-det ((n i64)) -> str
+  (match (qm/rat-mat-hilbert (qm/mat-limits-default) n) ((r/Ok h) (qshow (qm/rat-mat-det (qm/mat-limits-default) h))) ((r/Err _e) "ERR")))
+
+;; Exact H_n * inv(H_n) == I check.
+(def- hilbert-inv-p ((n i64)) -> bool
+  (let ((ml (qm/mat-limits-default)))
+    (match (qm/rat-mat-hilbert ml n)
+      ((r/Ok h) (match (qm/rat-mat-inv ml h)
+                  ((r/Ok hi) (match (qm/rat-mat-mul ml h hi)
+                               ((r/Ok p) (match (qm/rat-mat-identity ml n) ((r/Ok i) (qm/rat-mat-eq p i)) ((r/Err _e) nil)))
+                               ((r/Err _e) nil)))
+                  ((r/Err _e) nil)))
+      ((r/Err _e) nil))))
+
+;; Helpers to construct integer rational matrices.
+(def- map-ints ((xs (list i64)) (acc (list q/Rat))) -> (list q/Rat)
+  (if (null xs) (reverse acc) (map-ints (cdr xs) (cons (q/rat-from-int (car xs)) acc))))
+
+(def- map-rows ((rows (list (list i64))) (acc (list (list q/Rat)))) -> (list (list q/Rat))
+  (if (null rows) (reverse acc) (map-rows (cdr rows) (cons (map-ints (car rows) nil) acc))))
+
+(def- int-mat ((rows (list (list i64)))) -> (r/Result qm/RatMat str)
+  (qm/rat-mat-from-rows (qm/mat-limits-default) (map-rows rows nil)))
+
+;; f64 -> Rat -> f64 round-trip over n pseudo-random doubles.
+(def- f64-trip ((x i64) (i i64) (n i64)) -> bool
+  (or (fx>= i n)
+      (let* ((x1 (lcg x)) (x2 (lcg x1)) (v (f64/ (f64 (fx- (pick x1 2000001) 1000000)) (f64 (fx+ 1 (pick x2 99991))))))
+        (and (match (q/rat-from-f64 v) ((r/Ok rv) (match (q/rat-to-f64 rv) ((r/Ok w) (f64= v w)) ((r/Err _e) nil))) ((r/Err _e) nil))
+             (f64-trip x2 (fx+ i 1) n)))))
+
+;; Rational arithmetic, parsing, limit_denominator, continued fractions, Hilbert solves, and M9 digit-limit checks.
+(def- rat-checks ((fails (list str))) -> (list str)
+  (let* ((lim (q/rat-limits-default))
+         (ml-def (qm/mat-limits-default))
+         (ml16 (qm/mat-limits 8 16 1000))
+         (big-q (q/rat-from-int (q/ipow10 500)))
+         (m-big (match (qm/rat-mat-from-rows ml-def (list (list big-q (q/rat-zero)) (list (q/rat-zero) big-q)))
+                  ((r/Ok m) m) ((r/Err _e) (match (qm/rat-mat-identity ml-def 2) ((r/Ok m) m) ((r/Err _e2) (error "id"))))))
+         (m-ok (match (qm/rat-mat-from-rows ml16 (list (list (qx "1/3") (qx "-2/5")) (list (qx "5/1") (qx "-3/7"))))
+                 ((r/Ok m) m) ((r/Err _e) (match (qm/rat-mat-identity ml16 2) ((r/Ok m) m) ((r/Err _e2) (error "id")))))))
+    (->> fails
+      (check (equal (q/rat-to-str (q/rat-add (qx "1/3") (qx "1/6"))) "1/2") "1/3 + 1/6")
+      (check (equal (q/rat-to-str (q/rat-mul (qx "-2/9") (qx "3/4"))) "-1/6") "-2/9 * 3/4")
+      (check (equal (qshow (q/rat-div (qx "1") (qx "0"))) "ERR") "1 / 0 Err")
+      (check (equal (qshow (q/rat-from-str lim "1.25e-3")) "1/800") "1.25e-3")
+      (check (equal (qshow (q/rat-from-str lim " -0.125 ")) "-1/8") "-0.125")
+      (check (equal (qshow (q/rat-from-str lim "3 / 0")) "ERR") "3 / 0 Err")
+      (check (equal (qshow (q/rat-from-str lim "1e999999999")) "ERR") "1e999999999 limit")
+      (check (equal (qshow (q/rat-pow lim (qx "3/7") 999999999)) "ERR") "(3/7)^999999999 limit")
+      (check (equal (qshow (q/rat-from-f64 0.1)) "3602879701896397/36028797018963968") "Fraction(0.1)")
+      (check (equal (qshow (q/rat-limit-denom (qx "3.14159265358979") 1000)) "355/113") "limit_denom 1000")
+      (check (equal (qshow (q/rat-limit-denom (qx "3.14159265358979") 100)) "311/99") "limit_denom 100")
+      (check (equal (qshow (q/rat-from-cf (q/rat-cf (qx "415/93")))) "415/93") "cf round trip")
+      (check (f64-trip 77 0 2000) "2000 f64 -> Rat -> f64 round trips")
+      (check (equal (hilbert-det 4) "1/6048000") "det(H_4)")
+      (check (hilbert-ok-p 10) "exact H_10 solve")
+      (check (hilbert-ok-p 12) "exact H_12 solve")
+      (check (hilbert-inv-p 8) "H_8 * inv(H_8) == I")
+      (check (match (int-mat (list (list 1 2 3) (list 2 4 6) (list 1 1 1)))
+               ((r/Ok m) (match (qm/rat-mat-rank (qm/mat-limits-default) m) ((r/Ok k) (fx= k 2)) ((r/Err _e) nil)))
+               ((r/Err _e) nil)) "rank 2")
+      (check (match (int-mat (list (list 1 2) (list 2 4)))
+               ((r/Ok m) (match (qm/rat-mat-solve (qm/mat-limits-default) m (list (q/rat-one) (q/rat-one))) ((r/Ok _x) nil) ((r/Err _e) t)))
+               ((r/Err _e) nil)) "singular solve Err")
+      (check (match (qm/rat-mat-mul ml16 m-big m-big)
+               ((r/Ok _m) nil) ((r/Err e) (fx>= (string-find e "digit limit" 0) 0))) "M9 rat-mat-mul digit limit")
+      (check (match (qm/rat-mat-mul ml16 m-ok m-ok)
+               ((r/Ok p) (and (q/rat-eq (qm/rat-mat-ref p 0 0) (qx "-17/9"))
+                              (q/rat-eq (qm/rat-mat-ref p 0 1) (qx "4/105"))
+                              (q/rat-eq (qm/rat-mat-ref p 1 0) (qx "-10/21"))
+                              (q/rat-eq (qm/rat-mat-ref p 1 1) (qx "-89/49"))))
+               ((r/Err _e) nil)) "M9 rat-mat-mul exact small product"))))
+
+;; Returns true iff IEEE-754 f64 v is negative zero (-0.0, sign bit set in little-endian byte 7).
+(def- neg-zero-p ((v f64)) -> bool
+  (let ((b (strbuf-to-str (strbuf-push-f64! (strbuf-new 8) v))))
+    (and (f64= v 0.0) (fx= (byte b 7) 128))))
+
+;; Returns true iff decimal Result is Err containing needle.
+(def- derr-has ((x (r/Result d/Dec str)) (needle str)) -> bool
+  (match x ((r/Ok _v) nil) ((r/Err m) (fx>= (string-find m needle 0) 0))))
+
+;; 2^k by repeated squaring.
+(def- pow2-fast ((k i64)) -> int
+  (if (fx= k 0) 1
+    (let* ((h (pow2-fast (fxshr k 1))) (sq (* h h)))
+      (if (fx= (fxand k 1) 1) (* 2 sq) sq))))
+
+;; Modular exponentiation base^exp mod m over arbitrary-precision int.
+(def- mod-pow ((base int) (exp int) (m int) (acc int)) -> int
+  (if (= exp 0) acc
+    (mod-pow (mod (* base base) m) (/ exp 2) m (if (= (mod exp 2) 1) (mod (* acc base) m) acc))))
+
+;; Write odd n-1 as d * 2^s; returns (d . s).
+(def- split-d ((d int) (s i64)) -> (pair int i64)
+  (if (= (mod d 2) 0) (split-d (/ d 2) (fx+ s 1)) (cons d s)))
+
+;; Repeated squaring step of Miller-Rabin primality test.
+(def- mr-square ((x int) (nm1 int) (n int) (r i64) (s i64)) -> bool
+  (cond ((fx>= r s) nil)
+        (t (let ((x1 (mod (* x x) n)))
+             (if (= x1 nm1) t (mr-square x1 nm1 n (fx+ r 1) s))))))
+
+;; True iff base a does not witness compositeness of odd n.
+(def- mr-witness ((a int) (n int) (d int) (s i64)) -> bool
+  (let ((x (mod-pow (mod a n) d n 1)) (nm1 (- n 1)))
+    (if (or (= x 1) (= x nm1)) t (mr-square x nm1 n 1 s))))
+
+;; True iff all Miller-Rabin bases pass for odd n.
+(def- mr-all ((ws (list int)) (n int) (d int) (s i64)) -> bool
+  (cond ((null ws) t)
+        ((not (mr-witness (car ws) n d s)) nil)
+        (t (mr-all (cdr ws) n d s))))
+
+;; Fast small-prime filter before Miller-Rabin.
+(def- small-div-p ((n int)) -> bool
+  (or (= (mod n 3) 0) (= (mod n 5) 0) (= (mod n 7) 0) (= (mod n 11) 0) (= (mod n 13) 0)
+      (= (mod n 17) 0) (= (mod n 19) 0) (= (mod n 23) 0) (= (mod n 29) 0) (= (mod n 31) 0)
+      (= (mod n 37) 0) (= (mod n 41) 0) (= (mod n 43) 0) (= (mod n 47) 0)))
+
+;; Deterministic primality test for all 64-bit odd n < 2^64 (Sinclair 2011 7-base set).
+(def- prime64-p ((n int)) -> bool
+  (if (small-div-p n) nil
+    (let ((ds (split-d (- n 1) 0)))
+      (mr-all (list 2 325 9375 28178 450775 9780504 1795265022) n (car ds) (cdr ds)))))
+
+;; Next prime >= odd cand.
+(def- next-prime ((cand int)) -> int
+  (if (prime64-p cand) cand (next-prime (+ cand 2))))
+
+;; Take need consecutive primes >= odd cand.
+(def- take-primes ((need i64) (cand int) (acc (list int))) -> (list int)
+  (if (fx<= need 0) (reverse acc)
+    (let ((p (next-prime cand)))
+      (take-primes (fx- need 1) (+ p 2) (cons p acc)))))
+
+;; Build one row of length n of 1 / p from ps, returning (Ok (row . rest-ps)) or propagating any Err.
+(def- recip-prime-row ((n i64) (ps (list int)) (acc (list q/Rat))) -> (r/Result (pair (list q/Rat) (list int)) str)
+  (cond
+    ((fx<= n 0) (r/Ok (cons (reverse acc) ps)))
+    ((null ps) (r/Err "not enough primes"))
+    (t (match (q/rat-make 1 (car ps))
+         ((r/Ok v) (recip-prime-row (fx- n 1) (cdr ps) (cons v acc)))
+         ((r/Err e) (r/Err e))))))
+
+;; Build an n x n matrix of 1 / p_ij from n*n distinct 20-digit primes, failing closed on any construction error.
+(def- recip-prime-rows-loop ((rows-left i64) (cols i64) (ps (list int)) (acc (list (list q/Rat))))
+  -> (r/Result (list (list q/Rat)) str)
+  (if (fx<= rows-left 0)
+    (r/Ok (reverse acc))
+    (match (recip-prime-row cols ps nil)
+      ((r/Ok pr) (recip-prime-rows-loop (fx- rows-left 1) cols (cdr pr) (cons (car pr) acc)))
+      ((r/Err e) (r/Err e)))))
+
+;; Build the H7 30x30 reciprocal 20-digit prime matrix (900 distinct primes >= 10^19 + 3).
+(def- recip-prime-rows ((n i64)) -> (r/Result (list (list q/Rat)) str)
+  (recip-prime-rows-loop n n (take-primes (fx* n n) 10000000000000000003 nil) nil))
+
+;; Retained-API targeted regressions (H1, H3, H4, H7, M1-M3, M10, M11) also exercised under a 5 s bound in run-cas.
+(def- retained-regress-checks ((fails (list str))) -> (list str)
+  (let* ((cx (d/dec-ctx-default))
+         (dl (d/dec-limits-default))
+         (ml (qm/mat-limits-default))
+         (c100 (match (d/dec-ctx-full 100 (d/rnd-half-even) 0 0 0 dl) ((r/Ok v) v) ((r/Err _e) cx)))
+         (lim-huge (d/dec-limits 100 100 1073741824))
+         (big-pos (match (d/dec-parse-exact lim-huge "1e70000000") ((r/Ok v) v) ((r/Err _e) (d/dec-zero))))
+         (big-neg (match (d/dec-parse-exact lim-huge "1e-70000000") ((r/Ok v) v) ((r/Err _e) (d/dec-zero))))
+         (small (match (d/dec-parse-exact lim-huge "123.45") ((r/Ok v) v) ((r/Err _e) (d/dec-zero))))
+         (h7-rows (recip-prime-rows 30))
+         (h7-mat (match h7-rows ((r/Ok rs) (qm/rat-mat-from-rows ml rs)) ((r/Err e) (r/Err e))))
+         (h7-rhs (match h7-rows ((r/Ok rs) (r/Ok (car rs))) ((r/Err e) (r/Err e))))
+         (x-log-p (dx (cat "1." (rep "0" 19998) "1")))
+         (x-log-m (dx (cat "0." (rep "9" 19999))))
+         (x-ln-tz (dx (cat "1." (rep "0" 9998) "1" (rep "0" 10000))))
+         (x-ln-tl (dx (cat "1." (rep "0" 3999) "1" (rep "0" 14999) "1")))
+         (x-pow-tz (dx (cat "1.00001" (rep "0" 15000)))))
+    (->> fails
+      (check (match (q/rat-to-fixed (q/rat-limits 200000) (q/rat-zero) 100000) ((r/Ok s) (fx= (len s) 100002)) ((r/Err _e) nil)) "H1 rat-to-fixed 100,000 places")
+      (check (equal (dshow (d/dec-ln cx (dx (cat "1." (rep "0" 1998) "1")))) "1.000000000000000000000000000E-1999") "H3 ln(1+10^-1999)")
+      (check (equal (dshow (d/dec-ln cx (dx (cat "1." (rep "0" 498) "1")))) "1.000000000000000000000000000E-499") "H3 ln(1+10^-499)")
+      (check (equal (dshow (d/dec-ln cx (dx (cat "0." (rep "9" 1999))))) "-1.000000000000000000000000000E-1999") "H3 ln(1-10^-1999)")
+      (check (equal (dshow (d/dec-pow cx (dx (cat "1." (rep "0" 1998) "1")) (dx "0.5"))) "1.000000000000000000000000000") "H3 (1+10^-1999)^0.5")
+      (check (equal (dshow (d/dec-log10 cx (dx (cat "1." (rep "0" 998) "7")))) "3.040061373322762793557902432E-999") "H3 log10(1+7e-999)")
+      (check (equal (dshow (d/dec-pow cx (dx "1") (dx "1E+50"))) "1") "H4 1**1E+50")
+      (check (equal (dshow (d/dec-pow cx (dx "-1") (dx "1E+50"))) "1") "H4 (-1)**1E+50")
+      (check (equal (dshow (d/dec-pow c100 (dx "100E-2") (dx "19"))) (cat "1." (rep "0" 99))) "H4 100E-2**19 Emax=0")
+      (check (equal (dshow (d/dec-pow cx (dx "1.000") (dx "3"))) "1.000000000") "H4 1.000**3")
+      (check (match h7-mat
+               ((r/Ok m) (match h7-rhs
+                           ((r/Ok b) (match (qm/rat-mat-solve ml m b)
+                                       ((r/Ok _x) nil)
+                                       ((r/Err e) (fx>= (string-find e "elimination needs too much arithmetic" 0) 0))))
+                           ((r/Err _e) nil)))
+               ((r/Err _e) nil)) "H7 30x30 recip-prime rat-mat-solve work-budget Err")
+      (check (match h7-mat
+               ((r/Ok m) (match (qm/rat-mat-rref ml m)
+                           ((r/Ok _x) nil)
+                           ((r/Err e) (fx>= (string-find e "elimination needs too much arithmetic" 0) 0))))
+               ((r/Err _e) nil)) "H7 30x30 recip-prime rat-mat-rref work-budget Err")
+      (check (equal (hilbert-det 12) "1/379106579436304517151885479034796391880188687864118464104324304732160000000000") "H7 exact det(H_12)")
+      (check (match (q/rat-to-f64 (qx (cat "-1/1" (rep "0" 1000)))) ((r/Ok v) (neg-zero-p v)) ((r/Err _e) nil)) "M1 -1/10^1000 is -0.0")
+      (check (match (q/rat-to-f64 (qx (cat "-1/" (q/rat-to-str (q/rat-from-int (pow2-fast 1075))))))
+               ((r/Ok v) (neg-zero-p v)) ((r/Err _e) nil)) "M1 -1/2^1075 is -0.0")
+      (check (match (q/rat-to-f64 (q/rat-from-int (pow2-fast 500000)))
+               ((r/Ok _v) nil) ((r/Err e) (fx>= (string-find e "OverflowError" 0) 0))) "M1 2^500000 OverflowError")
+      (check (derr-has (d/dec-parse cx "1_000") "InvalidOperation") "M2 create_decimal 1_000")
+      (check (derr-has (d/dec-parse cx " 12.50 ") "InvalidOperation") "M2 create_decimal ws")
+      (check (equal (dshow (d/dec-parse-exact dl "1_000")) "1000") "M2 Decimal 1_000")
+      (check (equal (dshow (d/dec-parse-exact dl " 12.50 ")) "12.50") "M2 Decimal ws")
+      (check (derr-has (d/dec-parse cx "nanfoo") "InvalidOperation") "M2 nanfoo")
+      (check (derr-has (d/dec-parse cx "NaN123") "Special") "M2 NaN123")
+      (check (derr-has (d/dec-parse-exact dl "nan_1") "Special") "M2 Decimal nan_1")
+      (check (q/rat-eq (qx "1e00000000000000000001") (q/rat-from-int 10)) "M3 leading-zero exponent")
+      (check (match (q/rat-from-str (q/rat-limits-default) "1e1000000000000000000") ((r/Ok _v) nil) ((r/Err _e) t)) "M3 19-sig-digit exponent")
+      (check (equal (dshow (d/dec-log10 cx x-log-p)) "4.342944819032518276511289189E-20000") "M10 dec-log10(1+1e-19999)")
+      (check (equal (dshow (d/dec-log10 cx x-log-m)) "-4.342944819032518276511289189E-20000") "M10 dec-log10(1-1e-19999)")
+      (check (equal (dshow (d/dec-ln cx x-ln-tz)) "1.000000000000000000000000000E-9999") "M10 dec-ln trailing zeros")
+      (check (equal (dshow (d/dec-ln cx x-ln-tl)) "1.000000000000000000000000000E-4000") "M10 dec-ln long tail")
+      (check (equal (dshow (d/dec-pow cx x-pow-tz (dx "1.5"))) "1.000015000037499937500234374") "M10 dec-pow trailing zeros")
+      (check (match (d/dec-to-plain lim-huge big-pos) ((r/Ok _s) nil) ((r/Err m) (fx>= (string-find m "too long" 0) 0))) "M11 70M pos ceiling")
+      (check (match (d/dec-to-plain lim-huge big-neg) ((r/Ok _s) nil) ((r/Err m) (fx>= (string-find m "too long" 0) 0))) "M11 70M neg ceiling")
+      (check (match (d/dec-to-plain lim-huge small) ((r/Ok s) (equal s "123.45")) ((r/Err _m) nil)) "M11 valid plain"))))
+
+;; Entry point called under a 5 s runtime bound in run-cas to catch asymptotic/budget regressions (H1/H3/H4/H7/M10/M11).
+(def m10-time-bound () -> str
+  (let ((fails (retained-regress-checks nil)))
+    (if (null fails) "DECIMAL_RATIONAL_BOUND_OK ALL_TESTS_PASSED" (cat "DECIMAL_RATIONAL_BOUND_FAIL: " (car fails)))))
+
+;; Runs every deterministic + hostile check; returns DECIMAL_RATIONAL_OK or failure list.
+(def main () -> str
+  (let ((fails (->> nil (kat-loop (dec-kat)) (dec-props 19 0 30) (dec-limits-and-hostile) (retained-regress-checks) (rat-checks))))
+    (if (null fails) "DECIMAL_RATIONAL_OK ALL_TESTS_PASSED" (cat "DECIMAL_RATIONAL_FAIL: " (car fails)))))

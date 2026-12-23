@@ -2,7 +2,7 @@
 /-
   OsWholeSystemSafetyV2: universal Lean 4.36.0 theorems W5-V2 bridges and W7..W9 of the Whole-OS Composed
   Proven Access V2 layer (AOSW2), proved directly over the mechanically extracted 7-subsystem composition
-  OsWholeSystemExtracted (generated from lib/os_whole_access.aln by build/alien-lean;
+  OsWholeSystemExtracted (generated from lib/os/whole_access.aln by build/alien-lean;
   docs/ALIEN-OS-WHOLE-ACCESS-V2-DESIGN.md Sections 4 and 5).
   Init-only Lean 4.36.0, zero sorry, no user-declared axioms, zero native_decide, 100% #print axioms audited.
 -/

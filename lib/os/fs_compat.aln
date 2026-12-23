@@ -1,0 +1,343 @@
+;;; lib/os/fs_compat.aln -- Thin Volatile/Read-Only OsDriver Trap Adapter over AlienFS
+;;;
+;;; Pure (`--caps none --strict-types`), opt-in (Section 3.2 & 4.3). Bridges os.sys traps onto
+;;; os.fs_core for verified volatile RAM or read-only sessions only; rejects ONESHOT and persistent writes.
+
+(module os.fs_compat
+  (export
+    VolatileCompatStore volatilecompatstore-store
+    CompatState compatstate-store compatstate-volatile compatstate-read-only
+    compatstate-now-ms compatstate-dom-ids compatstate-effects
+    os-fs-compat-make-volatile-store os-fs-compat-volatile-adopt
+    os-fs-compat-make-state-volatile os-fs-compat-make-state os-fs-compat-driver)
+
+  (import result :as res)
+  (import str :as s)
+  (import os.sys :as sys)
+  (import os.access :as acc)
+  (import os.fs_wire)
+  (import os.fs_log)
+  (import os.fs_store)
+  (import os.fs_core)
+
+  ;; Opaque unforgeable volatile store handle; constructor make-volatilecompatstore is unexported.
+  (struct VolatileCompatStore
+    (store FsStore) (trusted-backend FsBackend))
+
+  ;; Adapter kernel state wrapping FsStore with validated volatile/read-only flags and effect vec.
+  (struct CompatState
+    (store FsStore) (volatile bool) (read-only bool)
+    (now-ms i64) (dom-ids (map str i64)) (effects (vec any)))
+
+  ;; True only when st uses a positively identified in-memory volatile RAM backend.
+  (def- volatile-backend-ok-p ((st FsStore)) -> bool
+    (let* ((be (fsstore-backend st))
+           (nm (fsbackend-name be)))
+      (and (not (fsbackend-nor-mode be))
+           (or (equal nm "sim-ram") (equal nm "volatile-ram")))))
+
+  ;; Construct a formatted volatile in-memory VolatileCompatStore backed by a genuine RAM backend.
+  (def os-fs-compat-make-volatile-store ((tier i64) (eb i64) (pu i64) (usable i64)
+                                         (store-uuid str) (boot-nonce str))
+      -> (res/Result VolatileCompatStore str)
+    (let* ((be (os-fs-make-ram-backend eb pu usable))
+           (sm (os-fs-make-sim-media usable))
+           (rf (os-fs-format be sm tier store-uuid boot-nonce)))
+      (if (res/err-p rf)
+        (res/Err (res/err-err rf))
+        (res/Ok (make-volatilecompatstore (res/ok-val rf) be)))))
+
+  ;; Re-wrap an evolved FsStore derived from vs only when it shares the exact trusted RAM backend.
+  (def os-fs-compat-volatile-adopt ((vs VolatileCompatStore) (st FsStore))
+      -> (res/Result VolatileCompatStore str)
+    (if (and (eq (fsstore-backend st) (volatilecompatstore-trusted-backend vs))
+             (volatile-backend-ok-p st))
+      (res/Ok (make-volatilecompatstore st (volatilecompatstore-trusted-backend vs)))
+      (res/Err "ERR_KIND: invalid")))
+
+  ;; Build the ONLY writable CompatState (volatile=t, read-only=nil) from an unforgeable VolatileCompatStore.
+  (def os-fs-compat-make-state-volatile ((vs VolatileCompatStore) (now-ms i64)
+                                         (dom-ids (map str i64))) -> CompatState
+    (let* ((st (volatilecompatstore-store vs))
+           (ok (and (eq (fsstore-backend st) (volatilecompatstore-trusted-backend vs))
+                    (volatile-backend-ok-p st))))
+      (make-compatstate st ok (not ok) now-ms dom-ids (vec))))
+
+  ;; Build a strictly read-only CompatState (volatile=nil, read-only=t) from an arbitrary FsStore.
+  (def os-fs-compat-make-state ((st FsStore) (now-ms i64) (dom-ids (map str i64))) -> CompatState
+    (make-compatstate st nil t now-ms dom-ids (vec)))
+
+  ;; Update store and effects inside CompatState while preserving policy flags.
+  (def- compat-with ((cs CompatState) (st FsStore) (effs (vec any))) -> CompatState
+    (make-compatstate st (compatstate-volatile cs) (compatstate-read-only cs)
+                      (compatstate-now-ms cs) (compatstate-dom-ids cs) effs))
+
+  ;; Update store inside CompatState while preserving flags and effects.
+  (def- compat-with-store ((cs CompatState) (st FsStore)) -> CompatState
+    (compat-with cs st (compatstate-effects cs)))
+
+  ;; Resolve a Principal against CompatState boot-id, dom-id map, and live domain generation; returns (values did err).
+  (def- resolve-principal ((cs CompatState) (p sys/Principal)) -> (values i64 str)
+    (let* ((st (compatstate-store cs)) (dname (sys/principal-dom p)))
+      (cond
+        ((not (fx= (sys/principal-boot-id p) (fsstore-boot-id st))) (values 0 "ERR_PRINCIPAL: invalid"))
+        ((not (has (compatstate-dom-ids cs) dname)) (values 0 "ERR_PRINCIPAL: invalid"))
+        (t (let* ((did (get (compatstate-dom-ids cs) dname)) (dom (os-fs-get-domain st did)))
+             (cond ((null dom) (values 0 "ERR_PRINCIPAL: invalid"))
+                   ((not (fx= (sys/principal-gen p) (acc/domainstate-gen dom))) (values 0 "ERR_STALE: stale"))
+                   (t (values did ""))))))))
+
+  ;; Parse a canonical positive decimal slot string into an i64 cap-slot ID; returns (values id err).
+  (def- parse-slot-id ((slot str)) -> (values i64 str)
+    (if (or (fx= (len slot) 0) (fx> (len slot) 16) (not (s/digits-p slot)) (fx= (byte slot 0) 48))
+      (values 0 "ERR_ARG: invalid")
+      (let ((n (string-to-number slot)))
+        (if (and (fixnump n) (fx> n 0)) (values n "") (values 0 "ERR_ARG: invalid")))))
+
+  ;; Validate slot string, check ownership before ONESHOT, and return (values cap-slot space-id err).
+  (def- resolve-durable-slot ((st FsStore) (slot str) (did i64)) -> (values i64 i64 str)
+    (bind (cslot ep) (parse-slot-id slot)
+      (if (fx> (len ep) 0) (values 0 0 ep)
+        (let ((cap (get-or (fsstore-cap-table st) cslot nil)))
+          (cond
+            ((or (null cap) (not (fx= (acc/caprecord-owner-dom cap) did))) (values 0 0 "ERR_RIGHTS: access denied"))
+            ((not (fx= (fxand (acc/caprecord-flags cap) 1) 0))
+             (values 0 0 "ERR_ONESHOT: invalid"))
+            (t (values cslot (acc/caprecord-space-id cap) "")))))))
+
+  ;; Normalize an os.sys VFS path ("/a/b" -> "a/b", "/" -> "") to an AlienFS object label.
+  (def- normalize-vfs-path ((path str)) -> str
+    (if (and (fx> (len path) 0) (fx= (byte path 0) 47))
+      (sub path 1 (len path))
+      path))
+
+  ;; True when oid in sp is visible/readable under cap, dom, and ctx.
+  (def- obj-read-authorized-p ((sp SpaceState) (cap acc/CapRecord) (dom acc/DomainState)
+                                (ctx acc/AccCtx) (oid i64)) -> bool
+    (let* ((om (os-fs-overlay-read-meta (get (spacestate-entries sp) oid) sp))
+           (ao (os-fs-meta-to-acc-obj (spacestate-space-id sp) om (os-fs-obj-erased-bit sp oid))))
+      (acc/os-acc-check-visible cap (acc/caprecord-slot-epoch cap) dom ctx ao 1)))
+
+  ;; Scan sorted object IDs in SpaceState for the lowest-ID authorized entry whose label equals lbl.
+  (def- find-auth-obj-by-label-loop ((ids (list i64)) (sp SpaceState) (cap acc/CapRecord)
+                                     (dom acc/DomainState) (ctx acc/AccCtx) (lbl str)) -> i64
+    (if (null ids) 0
+      (let* ((oid (car ids)) (om (get (spacestate-entries sp) oid)))
+        (if (and (equal (objectmeta-label om) lbl) (obj-read-authorized-p sp cap dom ctx oid))
+          oid
+          (find-auth-obj-by-label-loop (cdr ids) sp cap dom ctx lbl)))))
+
+  ;; Resolve a VFS path label to an authorized object ID (preferring caller-owned match; 0 if none).
+  (def- find-authorized-obj-by-label ((st FsStore) (sp SpaceState) (cap acc/CapRecord)
+                                      (dom acc/DomainState) (now-ms i64) (did i64) (lbl str)) -> i64
+    (let* ((ctx (os-fs-make-ctx-for st cap now-ms (spacestate-obj-epoch sp)))
+           (own-oid (get-or (spacestate-labels sp) (os-fs-label-key did lbl) 0)))
+      (if (and (fx> own-oid 0) (has (spacestate-entries sp) own-oid) (obj-read-authorized-p sp cap dom ctx own-oid))
+        own-oid
+        (find-auth-obj-by-label-loop (os-fs-sort-i64 (map-keys (spacestate-entries sp))) sp cap dom ctx lbl))))
+
+  ;; Split an error string into its registry code and detail suffix.
+  (def- fail-from-err ((cs CompatState) (err str)) -> (vec any)
+    (sys/os-fail cs (if (sys/os-err-known-p err) (sys/os-err-code err) "ERR_STATE") err))
+
+  ;; Shared uniform ERR_RIGHTS denial helper.
+  (def- fail-rights ((cs CompatState)) -> (vec any) (sys/os-fail cs "ERR_RIGHTS" "access denied"))
+
+  ;; Validate live non-ONESHOT cap lifecycle, lease, Space binding, and required op bit; returns (values cslot sid sp cap dom err).
+  (def- validate-compat-cap-live ((st FsStore) (slot str) (did i64) (now-ms i64) (req-op i64))
+      -> (values i64 i64 (? SpaceState) (? acc/CapRecord) (? acc/DomainState) str)
+    (bind (cslot sid es) (resolve-durable-slot st slot did)
+      (if (fx> (len es) 0) (values 0 0 nil nil nil es)
+        (let ((sp (get-or (fsstore-spaces st) sid nil)) (dom (get-or (fsstore-domains st) did nil)))
+          (if (or (null sp) (null dom)) (values 0 0 nil nil nil "ERR_RIGHTS: access denied")
+            (let* ((cap (get (fsstore-cap-table st) cslot))
+                   (ctx (os-fs-make-ctx-for st cap now-ms (spacestate-obj-epoch sp)))
+                   (life-ok (acc/os-acc-lifecycle-ok
+                              (if (acc/caprecord-active cap) 1 0) 0 (acc/accctx-anc-alive ctx)
+                              (acc/caprecord-boot-id cap) (fsstore-boot-id st)
+                              (acc/caprecord-owner-dom cap) did
+                              (acc/caprecord-owner-gen cap) (acc/domainstate-gen dom)
+                              (acc/caprecord-obj-epoch cap) (if (spacestate-op-revoked sp) 0 (spacestate-obj-epoch sp))
+                              (acc/caprecord-slot-epoch cap) (acc/caprecord-slot-epoch cap))))
+              (if (and life-ok (not (spacestate-op-revoked sp))
+                       (acc/os-acc-lease-ok now-ms (acc/caprecord-lease-exp cap))
+                       (not (fx= (fxand (acc/caprecord-op-mask cap) req-op) 0)))
+                (values cslot sid sp cap dom "")
+                (values 0 0 nil nil nil "ERR_RIGHTS: access denied"))))))))
+
+  ;; Return uniform ERR_RIGHTS for access/existence errors to prevent label-existence oracles.
+  (def- fail-zero-oracle ((cs CompatState) (err str)) -> (vec any)
+    (let ((code (sys/os-err-code err)))
+      (if (or (equal code "ERR_RIGHTS") (equal code "ERR_REVOKED") (equal code "ERR_ENOENT"))
+        (fail-rights cs) (fail-from-err cs err))))
+
+  ;; Shared svc-fs-read / svc-fs-stat trap handler (stat-p=nil for fs_read, stat-p=t for fs_stat).
+  (def- trap-fs-read-or-stat ((cs CompatState) (did i64) (args (vec any)) (stat-p bool)) -> (vec any)
+    (if (or (not (fx= (len args) 2)) (not (stringp (at args 0))) (not (stringp (at args 1))))
+      (sys/os-fail cs "ERR_ARG" "invalid")
+      (let ((st (compatstate-store cs)) (now (compatstate-now-ms cs)))
+        (bind (cslot sid sp cap dom ev) (validate-compat-cap-live st (at args 0) did now 1)
+          (if (or (fx> (len ev) 0) (null sp) (null cap) (null dom)) (fail-zero-oracle cs ev)
+            (let ((oid (find-authorized-obj-by-label st sp cap dom now did (normalize-vfs-path (at args 1)))))
+              (cond
+                ((fx<= oid 0) (fail-rights cs))
+                (stat-p
+                 (let ((rr (os-fs-stat st cslot did now sid oid)))
+                   (if (res/err-p rr) (fail-zero-oracle cs (res/err-err rr))
+                     (let* ((rv (res/ok-val rr)) (om (cdr rv)))
+                       (sys/os-ok (compat-with-store cs (car rv))
+                                  (map "rev" (objectmeta-rev om) "size" (objectmeta-size om) "obj_id" (objectmeta-obj-id om)))))))
+                (t (let* ((rr (os-fs-read st cslot did now sid oid)) (cs1 (compat-with-store cs (car rr))))
+                     (if (res/err-p (cdr rr)) (fail-zero-oracle cs1 (res/err-err (cdr rr)))
+                       (sys/os-ok cs1 (res/ok-val (cdr rr)))))))))))))
+
+  ;; Collect labels of visible object IDs matching prefix pfx.
+  (def- collect-list-labels ((ids (list i64)) (sp SpaceState) (pfx str) (acc (list str))) -> (list str)
+    (if (null ids) (os-fs-sort-str acc)
+      (let* ((om (get (spacestate-entries sp) (car ids)))
+             (lbl (objectmeta-label om))
+             (match (or (fx= (len pfx) 0)
+                        (and (fx>= (len lbl) (len pfx)) (string-eq-at lbl 0 pfx)))))
+        (collect-list-labels (cdr ids) sp pfx (if match (cons lbl acc) acc)))))
+
+  ;; Handle svc-fs-list trap: args = #(slot path).
+  (def- trap-fs-list ((cs CompatState) (did i64) (args (vec any))) -> (vec any)
+    (if (or (not (fx= (len args) 2)) (not (stringp (at args 0))) (not (stringp (at args 1))))
+      (sys/os-fail cs "ERR_ARG" "invalid")
+      (let ((st (compatstate-store cs)))
+        (bind (cslot sid es) (resolve-durable-slot st (at args 0) did)
+          (if (fx> (len es) 0) (fail-from-err cs es)
+            (let ((rr (os-fs-list st cslot did (compatstate-now-ms cs) sid)))
+              (if (res/err-p rr) (fail-from-err cs (res/err-err rr))
+                (let* ((rv (res/ok-val rr)) (st1 (car rv)))
+                  (sys/os-ok (compat-with-store cs st1)
+                             (collect-list-labels (cdr rv) (get (fsstore-spaces st1) sid) (normalize-vfs-path (at args 1)) nil))))))))))
+
+  ;; Auth-first scope check for compat update before existence checks (zero absent vs out-of-scope oracle).
+  (def- write-update-scope-ok-p ((sp SpaceState) (cap acc/CapRecord) (dom acc/DomainState) (oid i64)) -> bool
+    (let ((scoped (not (fx= (fxand (acc/caprecord-flags cap) 2) 0)))
+          (pcid (acc/caprecord-pinned-cid cap)))
+      (and (equal (acc/caprecord-req-tag cap) "") (not (fx= (acc/caprecord-type-mask cap) 0))
+           (fx<= (acc/domainstate-hwm-cls dom) (acc/caprecord-max-cls cap))
+           (fx<= (spacestate-min-cls sp) (acc/caprecord-max-cls cap))
+           (or (not scoped) (and (fx> oid 0) (fx= oid (acc/caprecord-obj-id cap))))
+           (or (equal pcid "") (and (fx> oid 0) (equal (objectmeta-cid (get (spacestate-entries sp) oid)) pcid))))))
+
+  ;; Shared post-write outcome + vfs_write effect builder for compat create/update.
+  (def- finish-write-out ((cs CompatState) (out FsOutcome) (path str) (data str) (nrev i64)) -> (vec any)
+    (if (not (os-fs-outcome-ok-p out)) (fail-from-err cs (fsoutcome-err out))
+      (let ((eff (sys/os-effect "vfs_write" (list "path" path "rev" nrev "size" (len data)))))
+        (sys/os-ok (compat-with cs (fsoutcome-store out) (sys/os-vec-push (compatstate-effects cs) eff)) nrev))))
+
+  ;; Phase-2 create branch of trap-fs-write (split out to slash shadow-stack churn).
+  (def- trap-fs-write-create ((cs CompatState) (st FsStore) (cslot i64) (did i64) (sid i64) (sp SpaceState)
+                              (cap acc/CapRecord) (dom acc/DomainState) (ctx acc/AccCtx) (base-sinks i64)
+                              (oid i64) (path str) (lbl str) (data str) (exp-rev i64)) -> (vec any)
+    (let ((eff-cls (if (fx> (spacestate-min-cls sp) (acc/domainstate-hwm-cls dom))
+                     (spacestate-min-cls sp) (acc/domainstate-hwm-cls dom)))
+          (eff-fgn (if (fx>= (acc/domainstate-foreign-hwm dom) 2) 1 0)))
+      (cond
+        ((not (acc/os-acc-check-create cap (acc/caprecord-slot-epoch cap) dom ctx sid
+                (spacestate-next-obj-id sp) (spacestate-min-cls sp) 1 eff-cls base-sinks eff-fgn))
+         (fail-rights cs))
+        ((not (os-fs-valid-label-p lbl)) (sys/os-fail cs "ERR_PATH" "invalid label"))
+        ((fx> oid 0) (sys/os-fail cs "ERR_EXIST" (cat "path already exists: " path)))
+        ((not (fx= exp-rev 0)) (sys/os-fail cs "ERR_CAS" "mismatch"))
+        (t (finish-write-out cs (os-fs-create st cslot did (compatstate-now-ms cs)
+                                  sid 1 (spacestate-min-cls sp) base-sinks 0 lbl nil (map) data)
+                             path data 1)))))
+  ;; Phase-2 update branch of trap-fs-write (split out to slash shadow-stack churn).
+  (def- trap-fs-write-update ((cs CompatState) (st FsStore) (cslot i64) (did i64) (sid i64) (sp SpaceState)
+                              (cap acc/CapRecord) (dom acc/DomainState) (ctx acc/AccCtx) (base-sinks i64)
+                              (oid i64) (path str) (data str) (exp-rev i64)) -> (vec any)
+    (cond
+      ((not (write-update-scope-ok-p sp cap dom oid)) (fail-rights cs))
+      ((fx<= oid 0) (sys/os-fail cs "ERR_ENOENT" (cat "path not found: " path)))
+      (t
+       (let* ((old (get (spacestate-entries sp) oid))
+              (upd-sinks (fxand (objectmeta-allowed-sinks old) base-sinks))
+              (ao (os-fs-meta-to-acc-obj sid old (os-fs-obj-erased-bit sp oid))))
+         (cond
+           ((not (acc/os-acc-check-fs cap (acc/caprecord-slot-epoch cap) dom ctx ao
+                   (spacestate-min-cls sp) (objectmeta-conf-cls old) (objectmeta-sealed old)
+                   upd-sinks (objectmeta-origin-foreign old) 2))
+            (fail-rights cs))
+           ((not (fx= (objectmeta-rev old) exp-rev)) (sys/os-fail cs "ERR_CAS" "mismatch"))
+           (t (let ((out (os-fs-update st cslot did (compatstate-now-ms cs)
+                           sid oid (objectmeta-conf-cls old) upd-sinks (objectmeta-sealed old)
+                           (objectmeta-tags old) (objectmeta-attrs old) data)))
+                (finish-write-out cs out path data
+                  (if (os-fs-outcome-ok-p out) (objectmeta-rev (fsoutcome-val out)) 0)))))))))
+  ;; Handle svc-fs-write trap: args = #(slot path data boot rev create); auth-first & zero-oracle.
+  (def- trap-fs-write ((cs CompatState) (did i64) (args (vec any))) -> (vec any)
+    (let ((st (compatstate-store cs)))
+      (cond
+        ((or (not (compatstate-volatile cs)) (not (volatile-backend-ok-p st))) (sys/os-fail cs "ERR_KIND" "invalid"))
+        ((compatstate-read-only cs) (sys/os-fail cs "ERR_RO" "read-only"))
+        ((or (not (fx= (len args) 6)) (not (stringp (at args 0))) (not (stringp (at args 1)))
+             (not (stringp (at args 2))) (not (fixnump (at args 3))) (not (fixnump (at args 4)))
+             (and (not (eq (at args 5) t)) (not (null (at args 5)))))
+         (sys/os-fail cs "ERR_ARG" "invalid"))
+        (t
+         (let ((create-p (eq (at args 5) t)))
+           (bind (cslot sid sp cap dom ev) (validate-compat-cap-live st (at args 0) did (compatstate-now-ms cs) (if create-p 4 2))
+             (cond
+               ((or (fx> (len ev) 0) (null sp) (null cap) (null dom)) (fail-from-err cs ev))
+               ((not (fx= (at args 3) (fsstore-boot-id st))) (sys/os-fail cs "ERR_CAS" "boot_id mismatch"))
+               (t
+                (let* ((path (at args 1)) (lbl (normalize-vfs-path path)) (data (at args 2)) (exp-rev (at args 4))
+                       (base-sinks (fxand (acc/caprecord-sink-mask cap) (acc/domainstate-sinks-ceil dom)))
+                       (ctx (os-fs-make-ctx-for st cap (compatstate-now-ms cs) (spacestate-obj-epoch sp)))
+                       (oid (get-or (spacestate-labels sp) (os-fs-label-key did lbl) 0)))
+                  (if create-p
+                    (trap-fs-write-create cs st cslot did sid sp cap dom ctx base-sinks oid path lbl data exp-rev)
+                    (trap-fs-write-update cs st cslot did sid sp cap dom ctx base-sinks oid path data exp-rev)))))))))))
+
+  ;; Handle svc-dom-info trap: returns caller-dom info directly without probing any cap slot.
+  (def- trap-dom-info ((cs CompatState) (did i64) (args (vec any))) -> (vec any)
+    (cond
+      ((or (fx= (len args) 0) (and (fx= (len args) 1) (stringp (at args 0))))
+       (dom-info-reply cs did))
+      (t (sys/os-fail cs "ERR_ARG" "invalid"))))
+
+  ;; Build dom_info response tuple #(dom-id gen hwm-cls foreign-hwm sinks-ceil).
+  (def- dom-info-reply ((cs CompatState) (did i64)) -> (vec any)
+    (let ((dom (os-fs-get-domain (compatstate-store cs) did)))
+      (if (null dom) (sys/os-fail cs "ERR_PRINCIPAL" "invalid")
+        (sys/os-ok cs (vec (acc/domainstate-dom-id dom) (acc/domainstate-gen dom)
+                           (acc/domainstate-hwm-cls dom) (acc/domainstate-foreign-hwm dom)
+                           (acc/domainstate-sinks-ceil dom))))))
+
+  ;; Handle svc-latch-ro trap: supervisor-only (caller_dom in {1, 2}); permanently latches read-only.
+  (def- trap-latch-ro ((cs CompatState) (did i64)) -> (vec any)
+    (if (and (not (fx= did 1)) (not (fx= did 2)))
+      (sys/os-fail cs "ERR_RIGHTS" "access denied")
+      (sys/os-ok (make-compatstate (compatstate-store cs) (compatstate-volatile cs) t
+                                   (compatstate-now-ms cs) (compatstate-dom-ids cs) (compatstate-effects cs))
+                 t)))
+
+  ;; Dispatch an OsDriver trap onto the volatile/read-only AlienFS compat adapter.
+  (def- compat-trap ((kst any) (p sys/Principal) (op str) (args (vec any))) -> (vec any)
+    (bind (did ep) (resolve-principal kst p)
+      (cond
+        ((fx> (len ep) 0) (fail-from-err kst ep))
+        ((os-fs-store-quarantined-p (compatstate-store kst)) (sys/os-fail kst "ERR_STATE" "store quarantined"))
+        ((equal op "fs_read") (trap-fs-read-or-stat kst did args nil))
+        ((equal op "fs_stat") (trap-fs-read-or-stat kst did args t))
+        ((equal op "fs_list") (trap-fs-list kst did args))
+        ((equal op "fs_write") (trap-fs-write kst did args))
+        ((equal op "dom_info") (trap-dom-info kst did args))
+        ((equal op "clock_ns") (sys/os-ok kst (fx* (compatstate-now-ms kst) 1000000)))
+        ((equal op "latch_ro") (trap-latch-ro kst did))
+        (t (sys/os-fail kst "ERR_NOSYS" op)))))
+
+  ;; Drain pending compat adapter effects as a vec (matching os.sys os-drain contract).
+  (def- compat-drain ((kst any)) -> (vec any)
+    (vec (make-compatstate (compatstate-store kst) (compatstate-volatile kst)
+                           (compatstate-read-only kst) (compatstate-now-ms kst)
+                           (compatstate-dom-ids kst) (vec))
+         (compatstate-effects kst)))
+
+  ;; Build the thin volatile/read-only OsDriver adapter over os.sys + os.fs_core.
+  (def os-fs-compat-driver () -> sys/OsDriver
+    (sys/make-osdriver "alienfs-compat" 0 compat-trap compat-drain)))

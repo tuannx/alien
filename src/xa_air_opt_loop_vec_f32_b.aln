@@ -751,9 +751,18 @@
          (xa-lvf-rw-bc insts (fx+ i 1) n bckeys ldkeys sub (put env dn (get sub (get bckeys dn))) acc))
         (t (xa-lvf-rw-bc insts (fx+ i 1) n bckeys ldkeys sub env (cons (xa-air-opt-subst-inst ins env) acc)))))))
 
+;; Return exact volatile FP/SIMD splat-hoist register cap for function attrs `fattrs`:
+;; 6 on Win64 (`xmm0..xmm5`), 15 on explicit SysV x86-64 (`tgt-x64-sysv`), conservative 14 on AArch64/Wasm32/unknown.
+(def xa-lvf-splat-cap (fattrs) -> i64
+  (cond
+    ((xa-air-v-has-attr-p fattrs "tgt-win64") 6)
+    ((or (xa-air-v-has-attr-p fattrs "tgt-wasm") (xa-air-v-has-attr-p fattrs "tgt-a64")) 14)
+    ((xa-air-v-has-attr-p fattrs "tgt-x64-sysv") 15)
+    (t 14)))
+
 ;; Hoist up to 8 loop-invariant `v.broadcast` / fused `(l.load|l.loadx + v.broadcast)` pairs (plus `-0.0` setup)
-;; from `vb-insts` into `pre-rev` under exact RA spill guard (`peak_live_vec <= 14 - n_nonbc_fp`).
-(def xa-lvf-hoist-splats (pre-rev (vb-insts vec) vhdr tm0 (fx vec))
+;; from `vb-insts` into `pre-rev` under exact RA spill guard (`peak_live_vec <= cap-reg - n_nonbc_fp`).
+(def xa-lvf-hoist-splats-ex (pre-rev (vb-insts vec) vhdr tm0 (fx vec) (cap-reg i64))
   (let* ((nz (xa-lvf-hoist-nz-sc vb-insts 0 (vec-len vb-insts) pre-rev (map) nil))
          (pre1 (nth 0 nz)) (vb1 (nth 1 nz)) (n1 (vec-len vb1))
          (vhis (xa-air-blk-insts vhdr))
@@ -766,7 +775,7 @@
          (ldkeys (nth 6 sc))
          (ks (xa-lvf-bc-sort (nth 5 sc) (nth 2 sc) (nth 4 sc) n1))
          (nfp (if (null ks) 0 (xa-lvf-nonbc-fp vb1 0 n1 (vec-ref fx 2) ldkeys (map) (map))))
-         (budget (if (fx> nfp 14) 0 (fx- 14 nfp))))
+         (budget (if (fx> nfp cap-reg) 0 (fx- cap-reg nfp))))
     (if (or (null ks) (fx<= budget 0))
       (list (xa-air-list-to-vec (reverse pre1)) vb1 (map))
       (let* ((st0 (xa-lvf-peak-vec vb1 n1 (nth 0 sc) (nth 1 sc) (map) budget (map) (map) 0 (map)))
@@ -776,6 +785,8 @@
           (list (xa-air-list-to-vec (reverse pre1)) vb1 (map))
           (let ((rw (xa-lvf-rw-bc vb1 0 n1 (nth 1 sc) ldkeys (nth 1 pk) (map) nil)))
             (list (xa-air-list-to-vec (reverse (append hlist pre1))) (car rw) (cdr rw))))))))
+;; Backward-compatible wrapper over `xa-lvf-hoist-splats-ex` pinned to the conservative 14-register cap.
+(def xa-lvf-hoist-splats (pre-rev (vb-insts vec) vhdr tm0 (fx vec)) (xa-lvf-hoist-splats-ex pre-rev vb-insts vhdr tm0 fx 14))
 
 ;; Build a name set from block parameter list `ps`.
 (def xa-lvf-hpset (ps m)
@@ -824,7 +835,7 @@
 ;; Build one vector arm (`w` lanes, `vz-nm` for AVX2) with unboxed IV/bitmasks and spill-guarded splat hoisting.
 ;; Returns `(list blks vh-nm taken)`; `q32-p` forces preheader `"f32"` sNaN quieting on Wasm32/AArch64.
 (def- xa-lvf-mk-arm ((w i64) lim (plan vec) (lp vec) (iv vec) (fx vec) am dps scmap0 inv-m bbases
-                     pre-nm vb-nm vz-nm vze-nm taken wf q32-p)
+                     pre-nm vb-nm vz-nm vze-nm taken wf q32-p (cap-reg i64))
   (let* ((eb (vec-ref plan 0)) (sts (vec-ref plan 1)) (early-ref (vec-ref plan 2))
          (early-m (vec-ref plan 3)) (bms (vec-ref plan 4)) (bmns (vec-ref plan 5))
          (hps (xa-air-blk-params (vec-ref (vec-ref fx 0) (vec-ref lp 0))))
@@ -855,7 +866,7 @@
               (jargs (xa-air-opt-l-fmm-put hvars (vec-ref iv 0) (car in) 0 nil))
               (eref (if (null vz-nm) early-ref (xa-air-bref0 vze-nm)))
               (tm0 (xa-air-mk-term "br" (list (car hit) eref (xa-air-bref (nth 1 vh) jargs)) nil nil))
-              (hs (xa-lvf-hoist-splats pre0-rev (xa-air-list-to-vec (reverse (vec-ref (cdr in) 0))) (nth 0 vh) tm0 fx))
+              (hs (xa-lvf-hoist-splats-ex pre0-rev (xa-air-list-to-vec (reverse (vec-ref (cdr in) 0))) (nth 0 vh) tm0 fx cap-reg))
               (vb (xa-air-mk-blk -1 vb-nm nil (nth 1 hs) (xa-air-opt-subst-term tm0 (nth 2 hs)) nil))
               (vhb (if wf (xa-air-opt-lv-mark-wfh (nth 0 vh)) (nth 0 vh)))
               (pre (xa-air-mk-blk -1 pre-nm nil (nth 0 hs) (xa-air-opt-loop-jump (xa-air-bref (nth 1 vh) dps-u)) nil))
@@ -874,7 +885,7 @@
               (in (if sc8 (xa-air-opt-le2 ms2 "lv_vn" "i64" "l.add" xv (xa-air-iop w) fx) (xa-air-opt-lv-step-iv xv iv w ms2 fx)))
               (jargs (xa-air-opt-l-fmm-put (car bm-res) (vec-ref iv 0) (car in) 0 nil))
               (tm0 (xa-air-opt-loop-jump (xa-air-bref (nth 1 vh) jargs)))
-              (hs (xa-lvf-hoist-splats pre0-rev (xa-air-list-to-vec (reverse (vec-ref (cdr in) 0))) (nth 0 vh) tm0 fx))
+              (hs (xa-lvf-hoist-splats-ex pre0-rev (xa-air-list-to-vec (reverse (vec-ref (cdr in) 0))) (nth 0 vh) tm0 fx cap-reg))
               (vb (xa-air-mk-blk -1 vb-nm nil (nth 1 hs) (xa-air-opt-subst-term tm0 (nth 2 hs)) nil))
               (vhb (if wf (xa-air-opt-lv-mark-wfh (nth 0 vh)) (nth 0 vh)))
               (pre (xa-air-mk-blk -1 pre-nm nil (nth 0 hs) (xa-air-opt-loop-jump (xa-air-bref (nth 1 vh) dps-u)) nil))
@@ -961,7 +972,7 @@
     (t nil)))
 ;; Build one straight-line exact-width vector arm (no loop header/backedge/tail) jumping to `vz-nm -> exit` or `exit`.
 ;; Returns `(list blks rm0 taken)` (`q32-p` forces preheader `"f32"` sNaN quieting on Wasm32/AArch64).
-(def- xa-lvf-mk-arm-sl ((w i64) ex1 (plan vec) (lp vec) (iv vec) (fx vec) am dps scmap0 inv-m bbases vb-nm vz-nm taken q32-p)
+(def- xa-lvf-mk-arm-sl ((w i64) ex1 (plan vec) (lp vec) (iv vec) (fx vec) am dps scmap0 inv-m bbases vb-nm vz-nm taken q32-p (cap-reg i64))
   (let* ((b0-el (nth 0 ex1)) (ml-c (nth 1 ex1)) (ei (nth 3 ex1)) (en (nth 4 ex1))
          (eargs (nth 5 ex1)) (us (nth 6 ex1))
          (blocks (vec-ref fx 0)) (h (vec-ref lp 0)) (hblk (vec-ref blocks h)) (hps (xa-air-blk-params hblk))
@@ -995,7 +1006,7 @@
          (ex-ref (xa-air-bref en (xa-lvf-sl-exit-args eargs us pm nil)))
          (dummy-vh (xa-air-mk-blk -1 "_lvf_sl" nil (vec) nil nil))
          (tm-vb (if (null vz-nm) (xa-air-opt-loop-jump ex-ref) (xa-air-opt-loop-jump (xa-air-bref0 vz-nm))))
-         (hs (xa-lvf-hoist-splats pre0-rev (xa-air-list-to-vec (reverse (vec-ref (cdr ml-r) 0))) dummy-vh tm-vb fx))
+         (hs (xa-lvf-hoist-splats-ex pre0-rev (xa-air-list-to-vec (reverse (vec-ref (cdr ml-r) 0))) dummy-vh tm-vb fx cap-reg))
          (vb-is (xa-air-list-to-vec
                   (xa-append-fast (xa-air-opt-licm-vec-to-list (nth 0 hs) (fx- (vec-len (nth 0 hs)) 1) nil)
                                   (xa-air-opt-licm-vec-to-list (nth 1 hs) (fx- (vec-len (nth 1 hs)) 1) nil))))
@@ -1014,6 +1025,7 @@
          (wf (and (not (null a2)) (pairp (vec-ref plan 9))))
          (allow-256 (vec-ref plan 12)) (fattrs (xa-air-fn-attrs fn))
          (q32-p (or (xa-air-v-has-attr-p fattrs "tgt-wasm") (xa-air-v-has-attr-p fattrs "tgt-a64")))
+         (cap-reg (xa-lvf-splat-cap fattrs))
          (w-arm (if allow-256 w256 w128))
          (ex1 (xa-lvf-exact1-p pr iv lp fx w-arm plan))
          (d2-nm (xa-air-opt-loop-fresh-blk hn "_lve" 0 bi tk0)) (tk1 (put tk0 d2-nm t))
@@ -1025,7 +1037,7 @@
     (cond
       ((and (not (null ex1)) (not allow-256))
        (let* ((b2-nm (xa-air-opt-loop-fresh-blk hn "_vb2" 0 bi tk1)) (tk2 (put tk1 b2-nm t))
-              (arm2 (xa-lvf-mk-arm-sl w128 ex1 plan lp iv fx (vec-ref dk 2) dps scmap inv-m bbases b2-nm nil tk2 q32-p))
+              (arm2 (xa-lvf-mk-arm-sl w128 ex1 plan lp iv fx (vec-ref dk 2) dps scmap inv-m bbases b2-nm nil tk2 q32-p cap-reg))
               (d2b (xa-air-mk-blk -1 d2-nm nil (xa-air-list-to-vec (reverse (vec-ref ms2b 0)))
                      (if (null a2) (xa-air-opt-loop-jump (xa-air-bref0 b2-nm))
                        (xa-air-mk-term "br" (list (car a2) (xa-air-bref0 b2-nm) href) nil nil))
@@ -1036,7 +1048,7 @@
        (let* ((sl-nm (xa-air-opt-loop-fresh-blk hn "_lvs" 0 bi tk1)) (tk2 (put tk1 sl-nm t))
               (b4-nm (xa-air-opt-loop-fresh-blk hn "_vb4" 0 bi tk2)) (tk3 (put tk2 b4-nm t))
               (z4-nm (xa-air-opt-loop-fresh-blk hn "_vz4" 0 bi tk3)) (tk4 (put tk3 z4-nm t))
-              (arm4 (xa-lvf-mk-arm-sl w256 ex1 plan lp iv fx (vec-ref dk 2) dps scmap inv-m bbases b4-nm z4-nm tk4 q32-p))
+              (arm4 (xa-lvf-mk-arm-sl w256 ex1 plan lp iv fx (vec-ref dk 2) dps scmap inv-m bbases b4-nm z4-nm tk4 q32-p cap-reg))
               (hx (xa-air-opt-le1 (xa-air-opt-loop-ms (nth 2 arm4)) "lv_hx" "b1" "l.cpu.has" (list 'imm-sym "avx2-fma") fx))
               (sel (xa-air-mk-blk -1 sl-nm nil (xa-air-list-to-vec (reverse (vec-ref (cdr hx) 0)))
                      (xa-air-mk-term "br" (list (car hx) (xa-air-bref0 b4-nm) href) nil nil)
@@ -1052,7 +1064,7 @@
       ((not allow-256)
        (let* ((p2-nm (xa-air-opt-loop-fresh-blk hn "_lp2" 0 bi tk1)) (tk2 (put tk1 p2-nm t))
               (b2-nm (xa-air-opt-loop-fresh-blk hn "_vb2" 0 bi tk2)) (tk3 (put tk2 b2-nm t))
-              (arm2 (xa-lvf-mk-arm w128 (vec-ref pr 1) plan lp iv fx (vec-ref dk 2) dps scmap inv-m bbases p2-nm b2-nm nil nil tk3 wf q32-p))
+              (arm2 (xa-lvf-mk-arm w128 (vec-ref pr 1) plan lp iv fx (vec-ref dk 2) dps scmap inv-m bbases p2-nm b2-nm nil nil tk3 wf q32-p cap-reg))
               (d2b (xa-air-mk-blk -1 d2-nm nil (xa-air-list-to-vec (reverse (vec-ref ms2b 0)))
                      (if (null a2) (xa-air-opt-loop-jump (xa-air-bref0 p2-nm))
                        (xa-air-mk-term "br" (list (car a2) (xa-air-bref0 p2-nm) href) nil nil))
@@ -1065,7 +1077,7 @@
               (b4-nm (xa-air-opt-loop-fresh-blk hn "_vb4" 0 bi tk3)) (tk4 (put tk3 b4-nm t))
               (z4-nm (xa-air-opt-loop-fresh-blk hn "_vz4" 0 bi tk4)) (tk5 (put tk4 z4-nm t))
               (ze-nm (xa-air-opt-loop-fresh-blk hn "_ze4" 0 bi tk5)) (tk6 (put tk5 ze-nm t))
-              (arm4 (xa-lvf-mk-arm w256 (vec-ref pr 1) plan lp iv fx (vec-ref dk 2) dps scmap inv-m bbases p4-nm b4-nm z4-nm ze-nm tk6 wf q32-p))
+              (arm4 (xa-lvf-mk-arm w256 (vec-ref pr 1) plan lp iv fx (vec-ref dk 2) dps scmap inv-m bbases p4-nm b4-nm z4-nm ze-nm tk6 wf q32-p cap-reg))
               (hx (xa-air-opt-le1 (xa-air-opt-loop-ms (nth 2 arm4)) "lv_hx" "b1" "l.cpu.has" (list 'imm-sym "avx2-fma") fx))
               (sel (xa-air-mk-blk -1 sl-nm nil (xa-air-list-to-vec (reverse (vec-ref (cdr hx) 0)))
                      (xa-air-mk-term "br" (list (car hx) (xa-air-bref0 p4-nm) href) nil nil)

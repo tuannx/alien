@@ -1,6 +1,6 @@
 -- @alien-proof: extracted
 -- Mechanically extracted constant and behavioral refinement proofs connecting
--- OsNetHardeningExtracted (from lib/os_net_{quic_reasm,h2,tcp_srv,tcp_srv_access}.aln)
+-- OsNetHardeningExtracted (from lib/os/net_{quic_reasm,h2,tcp_srv,tcp_srv_access}.aln)
 -- to the protocol model definitions in OsNetHardeningSafety.lean.
 import AlienPrelude
 import OsNetHardeningExtracted
@@ -34,8 +34,7 @@ private theorem aIsFix_true {x : Int} (hlo : -1152921504606846976 <= x)
 
 private theorem aIn61_true {x : Int} (hlo : -1152921504606846976 <= x)
     (hhi : x <= 1152921504606846975) : aIn61 (AVal.int x) = true := by
-  simp only [aIn61, decide_eq_true_eq]
-  omega
+  simp_all
 
 private theorem aRet61_eq {x : Int} (hlo : -1152921504606846976 <= x)
     (hhi : x <= 1152921504606846975) : aRet61 (AVal.int x) = AVal.int x := by
@@ -52,7 +51,7 @@ theorem NHE1_extracted_constants_match_model :
     srv_max_consumed_cookies_int = Int.ofNat SRV_MAX_CONSUMED_COOKIES := by
   refine ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
 
-/-- NHE2: Extracted `hpack_entry_size` from `lib/os_net_h2.aln` exactly refines
+/-- NHE2: Extracted `hpack_entry_size` from `lib/os/net_h2.aln` exactly refines
     `OsNetHardeningSafety.hpackEntrySize` for all byte strings within 61-bit fixnum range. -/
 theorem NHE2_extracted_hpack_entry_size_refines_model [AValModel]
     (nm val : List UInt8)
@@ -87,7 +86,7 @@ theorem NHE2_extracted_hpack_entry_size_refines_model [AValModel]
     rw [Int.ofNat_eq_natCast]; omega
   exact congrArg AVal.int heq
 
-/-- NHE3: Extracted `os_net_h2_hpack_dyn_new` from `lib/os_net_h2.aln` constructs an empty
+/-- NHE3: Extracted `os_net_h2_hpack_dyn_new` from `lib/os/net_h2.aln` constructs an empty
     HPACK dynamic table (`entries = nil`, `size = 0`) whose `max_size` is clamped to
     `[0, H2_MAX_HEADER_TABLE_SIZE]`. -/
 theorem NHE3_extracted_hpack_dyn_new_well_formed [AValModel]
@@ -178,7 +177,7 @@ private theorem aFxShl_nonneg_pow (bc : Int) (sh : Nat)
     omega
   exact congrArg AVal.int (aFxWrap_id hprodLo (by omega))
 
-/-- NHE4: Extracted `os_net_quic_compute_pto_from_rtt` from `lib/os_net_quic_reasm.aln`
+/-- NHE4: Extracted `os_net_quic_compute_pto_from_rtt` from `lib/os/net_quic_reasm.aln`
     refines `OsNetHardeningSafety.computePtoFromRtt` identically for ALL 61-bit `srtt`,
     `rvar`, `probes` (including the full `sh ∈ [0..6]` exponential backoff shift path),
     and `maxPtoMs <= 2^50` (including the `maxPtoMs < 1 -> 1` floor), inheriting
@@ -222,24 +221,15 @@ theorem NHE4_extracted_quic_pto_refines_model [AValModel]
       by_cases h1 : rvar < 0
       · simp [h1]; omega
       · by_cases h2 : rvar > maxPtoMs <;> simp [h1, h2] <;> omega
-    have hsE :
-        (if aTruth (aFxLt (AVal.int srtt) (AVal.int 0)) = true then AVal.int 0
-         else if aTruth (aFxGt (AVal.int srtt) (AVal.int maxPtoMs)) = true then AVal.int maxPtoMs
-         else AVal.int srtt) = AVal.int s := by
-      dsimp only [s]
-      simp only [aFxLt, aFxGt, hfixS, hfix0, hfixM, Bool.and_self, ↓reduceIte, aTruth_aBool]
-      by_cases h1 : srtt < 0
-      · simp [h1]
-      · by_cases h2 : srtt > maxPtoMs <;> simp [h1, h2]
-    have hrE :
-        (if aTruth (aFxLt (AVal.int rvar) (AVal.int 0)) = true then AVal.int 0
-         else if aTruth (aFxGt (AVal.int rvar) (AVal.int maxPtoMs)) = true then AVal.int maxPtoMs
-         else AVal.int rvar) = AVal.int rv := by
-      dsimp only [rv]
-      simp only [aFxLt, aFxGt, hfixR, hfix0, hfixM, Bool.and_self, ↓reduceIte, aTruth_aBool]
-      by_cases h1 : rvar < 0
-      · simp [h1]
-      · by_cases h2 : rvar > maxPtoMs <;> simp [h1, h2]
+    have hcE : forall x : Int, aIsFix x = true ->
+        (if aTruth (aFxLt (AVal.int x) (AVal.int 0)) = true then AVal.int 0
+         else if aTruth (aFxGt (AVal.int x) (AVal.int maxPtoMs)) = true then AVal.int maxPtoMs
+         else AVal.int x) = AVal.int (if x < 0 then 0 else if x > maxPtoMs then maxPtoMs else x) := by
+      intro x hx
+      simp only [aFxLt, aFxGt, hx, hfix0, hfixM, Bool.and_self, reduceIte, aTruth_aBool]
+      by_cases h1 : x < 0
+      . simp [h1]
+      . by_cases h2 : x > maxPtoMs <;> simp [h1, h2]
     have hfixRv : aIsFix rv = true := aIsFix_true (by omega) (by omega)
     have hfixS' : aIsFix s = true := aIsFix_true (by omega) (by omega)
     have hwrapS : aFxWrap s = s := aFxWrap_id (by omega) (by omega)
@@ -284,25 +274,23 @@ theorem NHE4_extracted_quic_pto_refines_model [AValModel]
       if v1c > maxPtoMs - s ∨ 25 > maxPtoMs - (s + v1c) then maxPtoMs else s + (v1c + 25)
     have hbcB : 1 <= bc ∧ bc <= maxPtoMs := by
       dsimp only [bc]; split <;> omega
-    have hsub1 : aFxSub (AVal.int maxPtoMs) (AVal.int s) = AVal.int (maxPtoMs - s) := by
-      simp only [aFxSub, hfixM, hfixS', Bool.and_self, ↓reduceIte, aFxSubInt]
-      rw [hwrapM, hwrapS, aFxWrap_id (by omega) (by omega)]
-    have hadd1 : aFxAdd (AVal.int s) (AVal.int v1c) = AVal.int (s + v1c) := by
-      simp only [aFxAdd, hfixS', hfixV1, Bool.and_self, ↓reduceIte, aFxAddInt]
-      rw [hwrapS, hwrapV1, aFxWrap_id (by omega) (by omega)]
-    have hwrapSV1 : aFxWrap (s + v1c) = s + v1c := aFxWrap_id (by omega) (by omega)
-    have hwrapV25 : aFxWrap (v1c + 25) = v1c + 25 := aFxWrap_id (by omega) (by omega)
-    have hsub2 : aFxSub (AVal.int maxPtoMs) (AVal.int (s + v1c)) = AVal.int (maxPtoMs - (s + v1c)) := by
-      simp only [aFxSub, hfixM, aIsFix_true (by omega : (-1152921504606846976 : Int) <= s + v1c) (by omega),
-        Bool.and_self, ↓reduceIte, aFxSubInt]
-      rw [hwrapM, hwrapSV1, aFxWrap_id (by omega) (by omega)]
-    have hadd2 : aFxAdd (AVal.int v1c) (AVal.int 25) = AVal.int (v1c + 25) := by
-      simp only [aFxAdd, hfixV1, hfix25, Bool.and_self, ↓reduceIte, aFxAddInt]
-      rw [hwrapV1, aFxWrap_id (x := 25) (by omega) (by omega), hwrapV25]
-    have hadd3 : aFxAdd (AVal.int s) (AVal.int (v1c + 25)) = AVal.int (s + (v1c + 25)) := by
-      simp only [aFxAdd, hfixS', aIsFix_true (by omega : (-1152921504606846976 : Int) <= v1c + 25) (by omega),
-        Bool.and_self, ↓reduceIte, aFxAddInt]
-      rw [hwrapS, hwrapV25, aFxWrap_id (by omega) (by omega)]
+    have hAdd : forall a b : Int, -1152921504606846976 <= a -> a <= 1152921504606846975 ->
+        -1152921504606846976 <= b -> b <= 1152921504606846975 -> -1152921504606846976 <= a + b ->
+        a + b <= 1152921504606846975 -> aFxAdd (AVal.int a) (AVal.int b) = AVal.int (a + b) := by
+      intro a b h1 h2 h3 h4 h5 h6
+      simp only [aFxAdd, aIsFix_true h1 h2, aIsFix_true h3 h4, Bool.and_self, reduceIte, aFxAddInt]
+      rw [aFxWrap_id h1 h2, aFxWrap_id h3 h4, aFxWrap_id h5 h6]
+    have hSub : forall a b : Int, -1152921504606846976 <= a -> a <= 1152921504606846975 ->
+        -1152921504606846976 <= b -> b <= 1152921504606846975 -> -1152921504606846976 <= a - b ->
+        a - b <= 1152921504606846975 -> aFxSub (AVal.int a) (AVal.int b) = AVal.int (a - b) := by
+      intro a b h1 h2 h3 h4 h5 h6
+      simp only [aFxSub, aIsFix_true h1 h2, aIsFix_true h3 h4, Bool.and_self, reduceIte, aFxSubInt]
+      rw [aFxWrap_id h1 h2, aFxWrap_id h3 h4, aFxWrap_id h5 h6]
+    have hsub1 := hSub maxPtoMs s (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+    have hadd1 := hAdd s v1c (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+    have hsub2 := hSub maxPtoMs (s + v1c) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+    have hadd2 := hAdd v1c 25 (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+    have hadd3 := hAdd s (v1c + 25) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
     have hbaseE :
         (if aTruth
             (let __xal_or := aFxGt (AVal.int v1c) (aFxSub (AVal.int maxPtoMs) (AVal.int s))
@@ -348,7 +336,7 @@ theorem NHE4_extracted_quic_pto_refines_model [AValModel]
       have hle : maxPtoMs / ((2 ^ sh : Nat) : Int) <= maxPtoMs :=
         @Int.ediv_le_self maxPtoMs ((2 ^ sh : Nat) : Int) (by omega)
       exact aIsFix_true (by omega) (by omega)
-    rw [hsE, hrE, hvar4E, hv1E, hbaseE, hshE, hshr]
+    rw [hcE srtt hfixS, hcE rvar hfixR, hvar4E, hv1E, hbaseE, hshE, hshr]
     simp only [aFxGt, hfixBc, hfixDiv, Bool.and_self, ↓reduceIte, aTruth_aBool]
     have hbc_model :
         bc = (if s + (if 4 * rv > 1 then 4 * rv else 1) + 25 > maxPtoMs then maxPtoMs

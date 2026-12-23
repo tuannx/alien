@@ -1,0 +1,291 @@
+;;; lib/os/ui_comp_sm.aln -- Pure Lean-extractable Section 5 compositor geometry,
+;;; clip-confinement, strip-immunity, and hit-test/paint-order agreement kernel for
+;;; the AlienOS Desktop Shell.
+;;;
+;;; 100% pure (--caps none --strict-types), zero imports, zero strings, zero heap containers.
+;;; Every function maps scalar i64 values to scalar i64 values using fx* arithmetic and
+;;; comparisons so build/alien-lean extracts them verbatim into
+;;; bench/verify/os/OsUiCompositorExtracted.lean, where OsUiCompositorSafety.lean proves
+;;; universal strip immunity, clip monotonicity/bounds safety, and hit-test/paint-order
+;;; agreement in Init-only Lean 4.
+
+(module os.ui_comp_sm
+  (export
+    ;; Exact Section 5 screen & compositor geometry constants
+    COMP-MIN-SCR-W COMP-MIN-SCR-H COMP-MIN-STRIP-H COMP-MAX-DIM
+    COMP-SNAP-LEFT COMP-SNAP-RIGHT COMP-OWNER-TCB
+    ;; Screen validation & clamping helpers
+    os-ui-comp-screen-valid-p
+    os-ui-comp-clamp
+    os-ui-comp-place-x
+    os-ui-comp-place-y
+    ;; Maximize & snap-left/snap-right geometry
+    os-ui-comp-maximize-y
+    os-ui-comp-maximize-h
+    os-ui-comp-snap-x
+    os-ui-comp-snap-w
+    os-ui-comp-snap-y
+    os-ui-comp-snap-h
+    ;; Untrusted surface clip intersection
+    os-ui-comp-clip-rect-x0
+    os-ui-comp-clip-rect-x1
+    os-ui-comp-clip-rect-y0
+    os-ui-comp-clip-rect-y1
+    ;; Pixel ownership & strip immunity predicates
+    os-ui-comp-pixel-in-strip-p
+    os-ui-comp-rect-disjoint-strip-p
+    os-ui-comp-surface-paint-allowed-p
+    os-ui-comp-point-in-rect-p
+    ;; Z-ordered pointer hit-test vs bottom-up painter's algorithm owner selection
+    os-ui-comp-hit-owner
+    os-ui-comp-paint-owner)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Exact Section 5 compositor geometry constants
+  ;; ---------------------------------------------------------------------------
+
+  ;; Minimum supported screen width in pixels (Section 5).
+  (def COMP-MIN-SCR-W () -> i64 320)
+  ;; Minimum supported screen height in pixels (Section 5).
+  (def COMP-MIN-SCR-H () -> i64 240)
+  ;; Minimum TCB top-strip height in pixels (Section 5).
+  (def COMP-MIN-STRIP-H () -> i64 40)
+  ;; Maximum display dimension bound (65536 px; keeps all coordinate sums strictly within 61-bit fixnum).
+  (def COMP-MAX-DIM () -> i64 65536)
+  ;; Snap side selector: left half of screen.
+  (def COMP-SNAP-LEFT () -> i64 1)
+  ;; Snap side selector: right half of screen.
+  (def COMP-SNAP-RIGHT () -> i64 2)
+  ;; Owner ID 0 denotes the TCB (strip or desktop background).
+  (def COMP-OWNER-TCB () -> i64 0)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Screen validation & clamping helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns 1 iff (scr-w, scr-h, strip-h) is a valid display configuration:
+  ;; 320 <= scr-w <= 65536, 240 <= scr-h <= 65536, and 40 <= strip-h < scr-h.
+  (def os-ui-comp-screen-valid-p ((scr-w i64) (scr-h i64) (strip-h i64)) -> i64
+    (if (and (fx>= scr-w 320) (fx<= scr-w 65536)
+             (fx>= scr-h 240) (fx<= scr-h 65536)
+             (fx>= strip-h 40) (fx< strip-h scr-h))
+      1
+      0))
+
+  ;; Clamp integer v into the closed interval [lo, hi] (returns lo when v < lo, hi when v > hi).
+  (def os-ui-comp-clamp ((v i64) (lo i64) (hi i64)) -> i64
+    (cond
+      ((fx< v lo) lo)
+      ((fx> v hi) hi)
+      (t v)))
+
+  ;; Clamp untrusted window x-coordinate into [0, scr-w] on valid widths, else 0.
+  (def os-ui-comp-place-x ((x i64) (scr-w i64)) -> i64
+    (if (and (fx>= scr-w 320) (fx<= scr-w 65536))
+      (os-ui-comp-clamp x 0 scr-w)
+      0))
+
+  ;; Clamp untrusted window y-coordinate into [strip-h, scr-h] so it never enters the TCB strip.
+  (def os-ui-comp-place-y ((y i64) (scr-h i64) (strip-h i64)) -> i64
+    (if (and (fx>= scr-h 240) (fx<= scr-h 65536)
+             (fx>= strip-h 40) (fx< strip-h scr-h))
+      (os-ui-comp-clamp y strip-h scr-h)
+      strip-h))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Maximize & snap-left/snap-right geometry (Section 5)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Maximized window top y-coordinate: always strip-h on valid screens (0 on invalid).
+  (def os-ui-comp-maximize-y ((scr-w i64) (scr-h i64) (strip-h i64)) -> i64
+    (if (fx= (os-ui-comp-screen-valid-p scr-w scr-h strip-h) 1)
+      strip-h
+      0))
+
+  ;; Maximized window height: scr-h - strip-h on valid screens (0 on invalid).
+  (def os-ui-comp-maximize-h ((scr-w i64) (scr-h i64) (strip-h i64)) -> i64
+    (if (fx= (os-ui-comp-screen-valid-p scr-w scr-h strip-h) 1)
+      (fx- scr-h strip-h)
+      0))
+
+  ;; Snapped window x-coordinate: 0 for SNAP-LEFT(1), scr-w / 2 for SNAP-RIGHT(2), else 0.
+  (def os-ui-comp-snap-x ((side i64) (scr-w i64) (scr-h i64) (strip-h i64)) -> i64
+    (if (fx= (os-ui-comp-screen-valid-p scr-w scr-h strip-h) 1)
+      (cond
+        ((fx= side 1) 0)
+        ((fx= side 2) (fx/ scr-w 2))
+        (t 0))
+      0))
+
+  ;; Snapped window width: scr-w / 2 for SNAP-LEFT(1), scr-w - scr-w / 2 for SNAP-RIGHT(2), else 0.
+  (def os-ui-comp-snap-w ((side i64) (scr-w i64) (scr-h i64) (strip-h i64)) -> i64
+    (if (fx= (os-ui-comp-screen-valid-p scr-w scr-h strip-h) 1)
+      (cond
+        ((fx= side 1) (fx/ scr-w 2))
+        ((fx= side 2) (fx- scr-w (fx/ scr-w 2)))
+        (t 0))
+      0))
+
+  ;; Snapped window y-coordinate: strip-h for valid screens and side in {1, 2}, else 0.
+  (def os-ui-comp-snap-y ((side i64) (scr-w i64) (scr-h i64) (strip-h i64)) -> i64
+    (if (and (fx= (os-ui-comp-screen-valid-p scr-w scr-h strip-h) 1)
+             (or (fx= side 1) (fx= side 2)))
+      strip-h
+      0))
+
+  ;; Snapped window height: scr-h - strip-h for valid screens and side in {1, 2}, else 0.
+  (def os-ui-comp-snap-h ((side i64) (scr-w i64) (scr-h i64) (strip-h i64)) -> i64
+    (if (and (fx= (os-ui-comp-screen-valid-p scr-w scr-h strip-h) 1)
+             (or (fx= side 1) (fx= side 2)))
+      (fx- scr-h strip-h)
+      0))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Untrusted surface clip intersection (Section 5)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Clipped left x0 of dirty rect rx intersected with parent surface sx inside [0, scr-w].
+  (def os-ui-comp-clip-rect-x0 ((rx i64) (sx i64) (scr-w i64)) -> i64
+    (let ((mx (if (fx> rx sx) rx sx)))
+      (if (and (fx>= scr-w 320) (fx<= scr-w 65536))
+        (os-ui-comp-clamp mx 0 scr-w)
+        0)))
+
+  ;; Compute min(x + w, hi) without 61-bit fixnum wraparound for any w > 0 and 0 <= hi <= 65536.
+  (def- clip-end ((x i64) (w i64) (hi i64)) -> i64
+    (cond
+      ((fx>= x hi) hi)
+      ((fx< x 0) (let ((s (fx+ x w))) (if (fx> s hi) hi s)))
+      ((fx>= w (fx- hi x)) hi)
+      (t (fx+ x w))))
+
+  ;; Clipped right x1 of dirty rect [rx, rx+rw) intersected with parent surface [sx, sx+sw)
+  ;; inside [0, scr-w]. Fails closed to 0 when widths are non-positive or screen width invalid.
+  (def os-ui-comp-clip-rect-x1 ((rx i64) (rw i64) (sx i64) (sw i64) (scr-w i64)) -> i64
+    (if (and (fx>= scr-w 320) (fx<= scr-w 65536) (fx> rw 0) (fx> sw 0))
+      (let* ((re (clip-end rx rw scr-w))
+             (se (clip-end sx sw scr-w))
+             (mn (if (fx< re se) re se)))
+        (os-ui-comp-clamp mn 0 scr-w))
+      0))
+
+  ;; Clipped top y0 of dirty rect ry intersected with parent surface sy inside [strip-h, scr-h].
+  ;; Universally enforces y0 >= strip-h on every valid screen.
+  (def os-ui-comp-clip-rect-y0 ((ry i64) (sy i64) (scr-h i64) (strip-h i64)) -> i64
+    (let ((my (if (fx> ry sy) ry sy)))
+      (if (and (fx>= scr-h 240) (fx<= scr-h 65536)
+               (fx>= strip-h 40) (fx< strip-h scr-h))
+        (os-ui-comp-clamp my strip-h scr-h)
+        strip-h)))
+
+  ;; Clipped bottom y1 of dirty rect [ry, ry+rh) intersected with parent surface [sy, sy+sh)
+  ;; inside [strip-h, scr-h]. Fails closed to strip-h when heights are non-positive or screen invalid.
+  (def os-ui-comp-clip-rect-y1 ((ry i64) (rh i64) (sy i64) (sh i64)
+                                (scr-h i64) (strip-h i64)) -> i64
+    (if (and (fx>= scr-h 240) (fx<= scr-h 65536)
+             (fx>= strip-h 40) (fx< strip-h scr-h)
+             (fx> rh 0) (fx> sh 0))
+      (let* ((re (clip-end ry rh scr-h))
+             (se (clip-end sy sh scr-h))
+             (mn (if (fx< re se) re se)))
+        (os-ui-comp-clamp mn strip-h scr-h))
+      strip-h))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Pixel ownership & strip immunity predicates (Section 5)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns 1 iff pixel (px, py) lies inside the TCB top strip [0, scr-w) x [0, strip-h).
+  (def os-ui-comp-pixel-in-strip-p ((px i64) (py i64) (scr-w i64) (scr-h i64)
+                                    (strip-h i64)) -> i64
+    (if (and (fx= (os-ui-comp-screen-valid-p scr-w scr-h strip-h) 1)
+             (fx>= px 0) (fx< px scr-w)
+             (fx>= py 0) (fx< py strip-h))
+      1
+      0))
+
+  ;; Returns 1 iff half-open rect [x0, x1) x [y0, y1) is disjoint from the TCB strip y < strip-h
+  ;; (either empty with x1 <= x0 or y1 <= y0, or non-empty with y0 >= strip-h).
+  (def os-ui-comp-rect-disjoint-strip-p ((x0 i64) (y0 i64) (x1 i64) (y1 i64)
+                                         (strip-h i64)) -> i64
+    (if (or (fx<= x1 x0) (fx<= y1 y0) (fx>= y0 strip-h))
+      1
+      0))
+
+  ;; Surface paint admission gate: returns 1 iff screen is valid, rect [rx, rx+rw) x [ry, ry+rh)
+  ;; is non-empty and inside [0, scr-w) x [0, scr-h) without 61-bit wraparound, and either
+  ;; is-tcb == 1 or ry >= strip-h.
+  (def os-ui-comp-surface-paint-allowed-p ((is-tcb i64) (rx i64) (ry i64) (rw i64) (rh i64)
+                                           (scr-w i64) (scr-h i64) (strip-h i64)) -> i64
+    (if (and (fx= (os-ui-comp-screen-valid-p scr-w scr-h strip-h) 1)
+             (fx>= rw 1) (fx<= rw scr-w)
+             (fx>= rh 1) (fx<= rh scr-h)
+             (fx>= rx 0) (fx<= rx (fx- scr-w rw))
+             (fx>= ry 0) (fx<= ry (fx- scr-h rh))
+             (or (fx= is-tcb 1) (fx>= ry strip-h)))
+      1
+      0))
+
+  ;; Returns 1 iff coordinate p lies in non-empty [a, a + w) without 61-bit fixnum wraparound.
+  (def- in-span-p ((p i64) (a i64) (w i64)) -> i64
+    (if (and (fx> w 0)
+             (fx>= p a)
+             (if (and (fx< a 0) (fx>= p 0))
+               (fx< p (fx+ a w))
+               (fx< (fx- p a) w)))
+      1
+      0))
+
+  ;; Returns 1 iff point (px, py) lies inside non-empty half-open rect [x, x+w) x [y, y+h).
+  (def os-ui-comp-point-in-rect-p ((px i64) (py i64) (x i64) (y i64) (w i64) (h i64)) -> i64
+    (if (and (fx= (in-span-p px x w) 1)
+             (fx= (in-span-p py y h) 1))
+      1
+      0))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Z-ordered pointer hit-test vs bottom-up paint owner (Section 5)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Top-down pointer hit-test owner selection for a 2-surface z-stack (top over bot) plus TCB strip:
+  ;; returns 0 (TCB) on invalid screen, out-of-bounds, or strip pixels (py < strip-h);
+  ;; otherwise returns top-id if top is visible and hit, else bot-id if bot is visible and hit, else 0.
+  (def os-ui-comp-hit-owner ((px i64) (py i64) (scr-w i64) (scr-h i64) (strip-h i64)
+                             (top-id i64) (top-vis i64) (top-x i64) (top-y i64)
+                             (top-w i64) (top-h i64)
+                             (bot-id i64) (bot-vis i64) (bot-x i64) (bot-y i64)
+                             (bot-w i64) (bot-h i64)) -> i64
+    (cond
+      ((or (not (fx= (os-ui-comp-screen-valid-p scr-w scr-h strip-h) 1))
+           (fx< px 0) (fx>= px scr-w)
+           (fx< py 0) (fx>= py scr-h))
+       0)
+      ((fx< py strip-h) 0)
+      ((and (fx= top-vis 1) (fx>= top-id 1)
+            (fx= (os-ui-comp-point-in-rect-p px py top-x top-y top-w top-h) 1))
+       top-id)
+      ((and (fx= bot-vis 1) (fx>= bot-id 1)
+            (fx= (os-ui-comp-point-in-rect-p px py bot-x bot-y bot-w bot-h) 1))
+       bot-id)
+      (t 0)))
+
+  ;; Bottom-up painter's algorithm owner selection: paints desktop (0), then bot if visible and hit,
+  ;; then top if visible and hit, and finally the TCB strip on top (overwriting any pixel with py < strip-h).
+  (def os-ui-comp-paint-owner ((px i64) (py i64) (scr-w i64) (scr-h i64) (strip-h i64)
+                               (top-id i64) (top-vis i64) (top-x i64) (top-y i64)
+                               (top-w i64) (top-h i64)
+                               (bot-id i64) (bot-vis i64) (bot-x i64) (bot-y i64)
+                               (bot-w i64) (bot-h i64)) -> i64
+    (if (or (not (fx= (os-ui-comp-screen-valid-p scr-w scr-h strip-h) 1))
+            (fx< px 0) (fx>= px scr-w)
+            (fx< py 0) (fx>= py scr-h))
+      0
+      (let* ((o1 (if (and (fx= bot-vis 1) (fx>= bot-id 1)
+                          (fx= (os-ui-comp-point-in-rect-p px py bot-x bot-y bot-w bot-h) 1))
+                   bot-id
+                   0))
+             (o2 (if (and (fx= top-vis 1) (fx>= top-id 1)
+                          (fx= (os-ui-comp-point-in-rect-p px py top-x top-y top-w top-h) 1))
+                   top-id
+                   o1)))
+        (if (fx< py strip-h) 0 o2)))))

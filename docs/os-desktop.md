@@ -64,28 +64,28 @@ Verified metrics from [`bench/alien_os/results/desktop_results.json`](../bench/a
 
 ## Architecture & Trusted Path
 
-AlienOS Desktop separates every application, media decoder, browser tab, and system overlay into distinct capability-confined domains governed by a single verified `AOSD1` topology certificate ([`lib/os_ui_profiles.aln`](../lib/os_ui_profiles.aln)).
+AlienOS Desktop separates every application, media decoder, browser tab, and system overlay into distinct capability-confined domains governed by a single verified `AOSD1` topology certificate ([`lib/os/ui_profiles.aln`](../lib/os/ui_profiles.aln)).
 
-- **Canonical 8-Row `AOSD1` Topology (`lib/os_ui_profiles.aln`, `11` Runtime Domains incl. `dom=1/2` & `dom=100`):**
-  - **System & TCB Domains:** `dom=1` (`os_init` / session lock), `dom=2` (system confirm), `dom=11` (`SecInspector` read-only provenance & grant auditor), `dom=14` (TCB display/compositor/WM authority), and `dom=16` (audio/media arbiter).
+- **Canonical 8-Row `AOSD1` Topology (`lib/os/ui_profiles.aln`, `11` Runtime Domains incl. `dom=1/2` & `dom=100`):**
+  - **System & TCB Domains:** `dom=1` (`os.init` / session lock), `dom=2` (system confirm), `dom=11` (`SecInspector` read-only provenance & grant auditor), `dom=14` (TCB display/compositor/WM authority), and `dom=16` (audio/media arbiter).
   - **Isolated Built-In Apps & Dynamic Store Range:** `dom=3` (`AlienFiles` gallery and OPFS storage), `dom=4` (`AlienTerm` developer shell with self-only `ui_self_info` projection and isolated `alien_term.wasm` S-expression evaluator), `dom=5` (`AlienBrowser` chrome), `dom=6` (`AlienPic` photo viewer with `CameraCap` `cam-sinks=27` and `MicCap` `mic-sinks=3` consent), `dom=17` (`ui_decode` sandboxed PNG decoder under W6 pool limits), `dom=64..99` (monotonic never-reused `AlienStore` installed-app range, strictly below `dom=100`), and `dom=100` (`AlienBrowser` commit-only `KIND-SUB` tab surface with `c_in_mask = 0`).
 - **TCB Trusted Strip (`[0, W) x [0, 40)`):**
-  - Every frame reserves the top 40 device pixels strictly for the kernel compositor (`os_display_paint`).
+  - Every frame reserves the top 40 device pixels strictly for the kernel compositor (`os.display_paint`).
   - Untrusted app windows are clamped strictly below the strip (`title_y >= 40`, content `y >= 68`) and cannot paint, spoof, or overlap the `CAM` / `MIC` hardware indicators, session lock state, or launcher trigger.
   - All sensitive actions (Launcher, Camera/Mic consent, Photo Picker consent, Cross-Domain Clipboard Paste `SYSTGT-CLIPBOARD = 8`, Store Install `CONSENT-INSTALL = 8`, Grant Revocation, and SAK System Menu) render at full luminance on Layer 3 over 35%-dimmed application layers and enforce a 400 ms exposure delay before accepting approval.
 - **Zero-Import `T3-Wasm` Microkernel (`alien_os_desktop.wasm`):**
-  - Compiled from [`examples/alien_os/desktop/desktop_wasm.aln`](../examples/alien_os/desktop/desktop_wasm.aln) (thin ~346 LOC `!ffi` shell backed by Lean-extracted [`lib/os_ui_session_sm.aln`](../lib/os_ui_session_sm.aln), [`lib/os_ui_v2_sm.aln`](../lib/os_ui_v2_sm.aln), [`lib/os_ui_svc_v2.aln`](../lib/os_ui_svc_v2.aln), and [`lib/os_ui_svc_wm.aln`](../lib/os_ui_svc_wm.aln) plus built-in persistent AlienFS) with **0 Wasm imports** and 1 linear memory (`<= 385,000 B` gzip budget; `19` C-ABI function exports).
+  - Compiled from [`examples/alien_os/desktop/desktop_wasm.aln`](../examples/alien_os/desktop/desktop_wasm.aln) (thin ~346 LOC `!ffi` shell backed by Lean-extracted [`lib/os/ui_session_sm.aln`](../lib/os/ui_session_sm.aln), [`lib/os/ui_v2_sm.aln`](../lib/os/ui_v2_sm.aln), [`lib/os/ui_svc_v2.aln`](../lib/os/ui_svc_v2.aln), and [`lib/os/ui_svc_wm.aln`](../lib/os/ui_svc_wm.aln) plus built-in persistent AlienFS) with **0 Wasm imports** and 1 linear memory (`<= 385,000 B` gzip budget; `19` C-ABI function exports).
   - Exposes MAC-authenticated disjoint host/app handles, honest two-step presentation handoffs (`host_report_present`), strict 1:1 DPR view qualification, sticky `framed_ro` view-only latching if embedded in an iframe, split `ptr_fence_gen` vs `session_fence_gen` fencing, and a kernel-owned ordered pointer ingress queue.
   - Each of the 6 certified built-in application and decoder workers (`alien_files`, `alien_term`, `alien_browser`, `alien_pic`, `sec_inspector`, `ui_decode`) compiles under `TC1` (`--wasm-import-memory`, zero Section 5 defined memory, `<= 64` pages for `alien_term.wasm`) and passes binary schema and SHA-256 CID pinning before instantiation.
 - **Bare-Metal `T3-HW` Hardware Profile (`/dev/kvm` & AArch64 Freestanding Leaves):**
   - Runs the same verified AlienOS decision kernel on x86-64 hardware with 6 freestanding Typed Alien-S compositor/strip leaves ([`examples/alien_os/desktop_hw/desktop_hw_leaves.aln`](../examples/alien_os/desktop_hw/desktop_hw_leaves.aln), `<= 6` ABI words each, verified by `alien-ir-verify --strict-unpriv`), per-domain Ring-3 CR3 page tables, LAPIC timer/IPI preemption, VirtIO-Blk A/B persistence, TPM 2.0 CRB NV monotonic counters, an interactive Unix-socket VMM fixture (`--interactive-sock` / `--snap-dir` with priority `SAK` serialization and non-blocking `linkat` snapshots), and AArch64 AAPCS64 ELF64 leaf parity verified under `qemu-aarch64`.
-  - Production `T3-HW` builds exclude the non-confidential browser demo keystore (`os_keystore_fixture`) from every non-test import closure (`0 B` `T2` desktop symbol delta).
+  - Production `T3-HW` builds exclude the non-confidential browser demo keystore (`os.keystore_fixture`) from every non-test import closure (`0 B` `T2` desktop symbol delta).
 
 ---
 
 ## Flagship Apps, WM 2.0, Capability Clipboard, AlienStore, Live Media DSP & Security Attack Lab
 
-- **Window Manager 2.0 ([`lib/os_wm.aln`](../lib/os_wm.aln) & `lib/os_ui_svc_v2.aln`):**
+- **Window Manager 2.0 ([`lib/os/wm.aln`](../lib/os/wm.aln) & `lib/os/ui_svc_v2.aln`):**
   - Authoritative TCB snap-tiling (`WM-SNAP-LEFT` at `x=4`, `WM-SNAP-RIGHT` at `x=642` with a 4 px gutter, `WM-SNAP-MAX`, and `WM-SNAP-NONE` restore) with automatic `dom=100` `SUB` synchronization and narrow/sub-minimum `"Viewport too small"` suspension (`ptr_fence_gen` bump only).
   - Kernel-owned ordered pointer ingress/dispatch queue handling DOM mouse chords (`buttons: 1 -> 5 -> 4`) and touch/pen drags (`button = -1` on `MOVE`) under split pointer vs session fences.
 - **Capability-Scoped Clipboard (`SYSTGT-CLIPBOARD = 8`):**

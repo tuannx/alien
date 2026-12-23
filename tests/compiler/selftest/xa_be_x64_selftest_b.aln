@@ -99,6 +99,218 @@
       t
       (error "x64 selftest: non-zero bsf/bsr cmove peephole regression"))))
 
+;; Helper for `xa-be-x64-nz-clz-selftest`: run `xa-be-x64-nz-ctz-map` on a single-function AIR-L module string.
+(def- xa-be-x64-nz-clz-map-for (src)
+  (let ((pr (xa-air-parse-str src)))
+    (if (xa-air-err-p pr) nil (xa-be-x64-nz-ctz-map (car (xa-air-mod-funcs (cdr pr)))))))
+
+;; Unit tests (positive & negative) for Wave-4J non-zero `l.clz` lowering (`xa-be-x64-emit-clz-ex` & `nz-ctz-map`).
+(def xa-be-x64-nz-clz-selftest ()
+  (let* ((mk-fn
+           (lambda (k attr)
+             (cat "(air-module m_nzc\n"
+                  "  (func f ((w i64)) -> (i64)\n"
+                  "    (block e ((w i64))\n"
+                  "      (= (c b1) (l.ne w (i " (str k) ")))\n"
+                  "      (br c nz z))\n"
+                  "    (block nz ()\n"
+                  "      (= (u i64) (l.sar w (i 3))" attr ")\n"
+                  "      (= (r i64) (l.clz u))\n"
+                  "      (ret r))\n"
+                  "    (block z () (ret (i 64)))))\n")))
+         ;; Positive: k=0 + (attr tag0 t) proves u != 0 -> marks `r` non-zero.
+         (m-pos (xa-be-x64-nz-clz-map-for (funcall mk-fn 0 " (attr tag0 t)")))
+         ;; Negative 1: k=8 != 0 does NOT prove w != 0 -> must NOT mark `r`.
+         (m-nk (xa-be-x64-nz-clz-map-for (funcall mk-fn 8 " (attr tag0 t)")))
+         ;; Negative 2: missing tag0 on unproven `w` -> must NOT mark `r`.
+         (m-noa (xa-be-x64-nz-clz-map-for (funcall mk-fn 0 "")))
+         ;; Negative 3: `(attr tag0 nil)` must NOT be treated as truthy.
+         (m-nil (xa-be-x64-nz-clz-map-for (funcall mk-fn 0 " (attr tag0 nil)")))
+         ;; Frame-scan bit 32 must be set on a CLZ-only function (no l.ctz present!).
+         (pr-clz (xa-air-parse-str (funcall mk-fn 0 " (attr tag0 t)")))
+         (fscan-clz (if (xa-air-err-p pr-clz) 0
+                      (cdr (xa-be-x64-scan-fn-frame (xa-air-fn-blocks (car (xa-air-mod-funcs (cdr pr-clz))))
+                             0 (xa-air-v-nblks (xa-air-fn-blocks (car (xa-air-mod-funcs (cdr pr-clz))))) 0 0))))
+         ;; Emit tests: nz-p = t omits cmov/jcc (both dst != src and dst == src); nz-p = nil keeps cmov!
+         (vm (put (put (map) "a" 0) "b" 1))
+         (lm (put (put (map) 0 "rax") 1 "rcx"))
+         (fr (vec 'x64-frame nil nil 0 0 0 0 nil nil (map) -32 -48 -64 -80 96 96 (map) nil (map) nil 0 0 (map) 0 0 (map)))
+         (cmod0 (xa-cmod-new))
+         (ir-nz-d (reverse (nth 0 (xa-be-x64-emit-clz-ex (cons 'gpr 0) (list 'var "b") t lm vm fr (map) (list nil nil cmod0)))))
+         (ir-nz-a (reverse (nth 0 (xa-be-x64-emit-clz-ex (cons 'gpr 0) (list 'var "a") t lm vm fr (map) (list nil nil cmod0)))))
+         (ir-nz-sp (reverse (nth 0 (xa-be-x64-emit-clz-ex (cons 'mem -16) (list 'var "b") t lm vm fr (map) (list nil nil cmod0)))))
+         (ir-z-d (reverse (nth 0 (xa-be-x64-emit-clz-ex (cons 'gpr 0) (list 'var "b") nil lm vm fr (map) (list nil nil cmod0)))))
+         (ir-z-sp (reverse (nth 0 (xa-be-x64-emit-clz-ex (cons 'mem -16) (list 'var "b") nil lm vm fr (map) (list nil nil cmod0)))))
+         ;; P0 fix-forward: liveness must never retarget bsr/bsf onto uninitialized dst or drop xor32 dst, dst,
+         ;; nz-ctz guard stripping must keep xor32 dst, dst when dst != src, sw-pure-info must mark dst read,
+         ;; and r11-dead-cfg-p must treat bsr/bsf r11, s as reading r11.
+         (lv-bsr (xa-be-x64-liveness-opt-r3
+                   '((0 "f") (28 7 7) (6 "e" 14) (163 1 1) (139 1 7) (33 1 63) (1 11 1) (4 1 63) (24 1 11) (1 0 1) (21) (0 14) (21))
+                   (put (map) 14 t) nil nil nil nil))
+         (lv-bsf (xa-be-x64-liveness-opt-r3
+                   '((0 "f2") (28 7 7) (6 "e" 14) (163 1 1) (78 1 7) (1 11 1) (4 1 63) (24 1 11) (1 0 1) (21) (0 14) (21))
+                   (put (map) 14 t) nil nil nil nil))
+         (lv-nzg (xa-be-x64-liveness-opt-r3
+                   '((0 "f3") (28 7 7) (6 "e" 14) (4 11 127) (139 1 7) (76 "e" 1 11) (33 1 63) (1 0 1) (21) (0 14) (21))
+                   (put (map) 14 t) nil nil nil nil))
+         (lv-nza (xa-be-x64-liveness-opt-r3
+                   '((0 "f4") (28 7 7) (6 "e" 14) (4 11 127) (139 7 7) (76 "e" 7 11) (33 7 63) (1 0 7) (21) (0 14) (21))
+                   (put (map) 14 t) nil nil nil nil))
+         (sw-bsr (xa-be-x64-sw-pure-info '(139 1 7) nil))
+         (sw-bsf (xa-be-x64-sw-pure-info '(78 1 7) nil))
+         (r11-bsr (xa-be-x64-r11-dead-cfg-p '((139 11 7) (21)) (map) (map)))
+         (r11-bsf (xa-be-x64-r11-dead-cfg-p '((78 11 7) (21)) (map) (map))))
+    (if (and (not (null m-pos)) (has m-pos "r")
+             (not (fx= (fxand fscan-clz 32) 0))
+             (or (null m-nk) (not (has m-nk "r")))
+             (or (null m-noa) (not (has m-noa "r")))
+             (or (null m-nil) (not (has m-nil "r")))
+             (xa-be-x64-ir-has-exact-op-p ir-nz-d '(163 0 0))
+             (xa-be-x64-ir-has-exact-op-p ir-nz-d '(139 0 1))
+             (xa-be-x64-ir-has-exact-op-p ir-nz-d '(33 0 63))
+             (not (xa-be-x64-ir-has-op-p ir-nz-d 76))
+             (not (xa-be-x64-ir-has-op-p ir-nz-d 5))
+             ;; dst == src must NOT emit xor r-d, r-d (163) before bsr!
+             (not (xa-be-x64-ir-has-op-p ir-nz-a 163))
+             (xa-be-x64-ir-has-exact-op-p ir-nz-a '(139 0 0))
+             (xa-be-x64-ir-has-exact-op-p ir-nz-a '(33 0 63))
+             (not (xa-be-x64-ir-has-op-p ir-nz-a 76))
+             ;; Spilled dst with nz-p = t emits xor r11d + bsr r11 + xor 63 + store (no branch/cmov).
+             (xa-be-x64-ir-has-exact-op-p ir-nz-sp '(163 11 11))
+             (xa-be-x64-ir-has-exact-op-p ir-nz-sp '(139 11 1))
+             (xa-be-x64-ir-has-exact-op-p ir-nz-sp '(33 11 63))
+             (not (xa-be-x64-ir-has-op-p ir-nz-sp 5))
+             ;; nz-p = nil must preserve cmov (76) / zero-branch (5) for clz(0) == 64 and xor32 r11 before bsr r11.
+             (xa-be-x64-ir-has-op-p ir-z-d 76)
+             (xa-be-x64-ir-has-exact-op-p ir-z-d '(4 11 127))
+             (xa-be-x64-ir-has-exact-op-p ir-z-d '(33 0 63))
+             (xa-be-x64-ir-has-op-p ir-z-sp 5)
+             (xa-be-x64-ir-has-exact-op-p ir-z-sp '(163 11 11))
+             (xa-be-x64-ir-has-exact-op-p lv-bsr '(163 1 1))
+             (not (xa-be-x64-ir-has-exact-op-p lv-bsr '(139 11 7)))
+             (xa-be-x64-ir-has-exact-op-p lv-bsf '(163 1 1))
+             (not (xa-be-x64-ir-has-exact-op-p lv-bsf '(78 11 7)))
+             (xa-be-x64-ir-has-exact-op-p lv-nzg '(163 1 1))
+             (not (xa-be-x64-ir-has-op-p lv-nzg 76))
+             (not (xa-be-x64-ir-has-op-p lv-nza 163))
+             (not (xa-be-x64-ir-has-op-p lv-nza 76))
+             (equal sw-bsr '(130 . 2))
+             (equal sw-bsf '(130 . 2))
+             (null r11-bsr)
+             (null r11-bsf))
+      t
+      (error "x64 selftest: Wave-4J non-zero l.clz regression"))))
+
+;; Unit tests for Wave-4J Commit 2 direct SIB scalar `movsd`/`movss` stores (`op 211`, `k=9/10`):
+;; verifies exact size/encoding on REX/rsp/r12/rbp/r13/disp32 edges, legacy-SSE classification, leaf widths,
+;; and fail-closed rejection of invalid `210 k=9/10`, `211 k=11`, and `rsp` SIB index.
+(def xa-be-x64-vsib-scalar-selftest ()
+  (let* ((cases (list '(211 7 6 0 0 3 9) '(211 7 6 0 0 2 10)
+                      '(211 5 1 7 0 0 9) '(211 13 12 15 0 3 10)
+                      '(211 4 0 8 -100000 1 9) '(211 12 13 15 100000 2 10)))
+         (sz-ok (let ((chk (lambda (ins) (fx= (xa-inst-size ins 0) (xa-enc-chunks-len (xa-enc-inst-raw ins 0 (map) nil) 0)))))
+                  (and (funcall chk (nth 0 cases)) (funcall chk (nth 1 cases))
+                       (funcall chk (nth 2 cases)) (funcall chk (nth 3 cases))
+                       (funcall chk (nth 4 cases)) (funcall chk (nth 5 cases)))))
+         (lean-ok (and (not (equal (car (xa-lean-inst-checks '(211 7 6 0 0 3 9) 0 nil nil)) ".invalidOp 211"))
+                       (not (equal (car (xa-lean-inst-checks '(211 7 6 0 0 2 10) 0 nil nil)) ".invalidOp 211"))
+                       (equal (car (xa-lean-inst-checks '(210 0 7 6 0 3 9) 0 nil nil)) ".invalidOp 210")))
+         (pos-ok (and (null (xa-be-x64-chk-one-inst (nth 0 cases) 0 nil))
+                      (null (xa-be-x64-chk-one-inst (nth 1 cases) 0 nil))
+                      (null (xa-be-x64-chk-one-inst (nth 2 cases) 0 nil))
+                      (null (xa-be-x64-chk-one-inst (nth 3 cases) 0 nil))
+                      (null (xa-be-x64-chk-one-inst (nth 4 cases) 0 nil))
+                      (null (xa-be-x64-chk-one-inst (nth 5 cases) 0 nil))))
+         (neg1 (not (null (xa-be-x64-chk-one-inst '(210 0 7 6 0 3 9) 0 nil))))
+         (neg2 (not (null (xa-be-x64-chk-one-inst '(211 7 6 0 0 3 11) 0 nil))))
+         (neg3 (not (null (xa-be-x64-chk-one-inst '(211 7 4 0 0 3 9) 0 nil))))
+         (sse-ok (and (xa-be-x64-wc-legacy-sse-p '(211 7 6 0 0 3 9))
+                      (xa-be-x64-wc-legacy-sse-p '(211 7 6 0 0 2 10))
+                      (not (xa-be-x64-wc-wide-ins-p '(211 7 6 0 0 3 9)))
+                      (not (xa-be-x64-wc-wide-ins-p '(211 7 6 0 0 2 10)))))
+         (lf-ok (and (fx= (xa-be-leaf-x64-mem-sz '(211 7 6 0 0 3 9) 211) 8)
+                     (fx= (xa-be-leaf-x64-mem-sz '(211 7 6 0 0 2 10) 211) 4)
+                     (fx= (xa-be-x64-leaf-simd-tier '(211 7 6 0 0 3 9)) 0)
+                     (fx= (xa-be-x64-leaf-simd-tier '(211 7 6 0 0 2 10)) 0)))
+         ;; Scalar XMM peephole (`xa-be-x64-xs-peep`) MUST still fire in functions containing `211 k=9/10`,
+         ;; keeping the live producer of `(nth 3 ins)` while dropping dead defs & rewriting `movsd (94) -> movdqa (152)`.
+         (fr-sc (vec 'x64-frame nil nil 0 0 0 0 nil nil (map) -32 -48 -64 -80 96 96 (map) nil (map) nil 0 0 (map) 0 0 (map)))
+         (ir-k9 (list '(0 "f") '(79 3 6) '(79 2 7) '(211 7 6 3 0 3 9) '(94 1 0) '(79 2 7) '(21)))
+         (opt-k9 (xa-be-x64-xs-peep ir-k9 fr-sc nil -32))
+         (ir-k0 (list '(0 "f") '(79 3 6) '(211 7 6 3 0 3 0) '(94 1 0) '(21)))
+         (opt-k0 (xa-be-x64-xs-peep ir-k0 fr-sc nil -32))
+         (xs-ok (and (fx= (xa-be-x64-xs-ins-class '(211 7 6 3 0 3 9)) 1)
+                     (fx= (xa-be-x64-xs-ins-class '(211 7 6 3 0 2 10)) 1)
+                     (fx= (xa-be-x64-xs-ins-class '(211 7 6 3 0 3 0)) 3)
+                     (fx= (xa-be-x64-xs-ins-class '(210 3 7 6 0 3 0)) 3)
+                     ;; `xs-peep` fired on k=9: `94 -> 152`, live `(79 3 6)` kept, dead first `(79 2 7)` dropped!
+                     (xa-be-x64-ir-has-exact-op-p opt-k9 '(152 1 0))
+                     (not (xa-be-x64-ir-has-op-p opt-k9 94))
+                     (xa-be-x64-ir-has-exact-op-p opt-k9 '(79 3 6))
+                     (fx= (xa-list-len opt-k9) 6)
+                     ;; Vector store k=0 keeps `xs-peep` disabled (`94` untouched).
+                     (xa-be-x64-ir-has-exact-op-p opt-k0 '(94 1 0)))))
+    (if (and sz-ok lean-ok pos-ok neg1 neg2 neg3 sse-ok lf-ok xs-ok)
+      t
+      (error "x64 selftest: Wave-4J SIB movsd/movss store (211 k=9/10) regression"))))
+
+;; Count `(148 11 ...)` (`lea r11`) instructions in x86-64 MIR list `xs`.
+(def- xa-be-x64-lea11-cnt (xs (acc i64)) -> i64
+  (if (null xs) acc
+    (let ((ins (car xs)))
+      (xa-be-x64-lea11-cnt (cdr xs) (if (and (fx= (car ins) 148) (fx= (nth 1 ins) 11)) (fx+ acc 1) acc)))))
+
+;; Positive & negative soundness tests for Wave-4J Commit 3 cross-preheader loop-invariant `lea r11` dedup.
+(def xa-be-x64-lea11-inv-selftest ()
+  (let* ((l0 '(148 11 14 0 3 16))
+         (mk (lambda (pre-x body-x tail-x lb lc jop)
+               (append (list l0)
+                 (append pre-x
+                   (append (list (list jop lc) '(51) (list 0 lb) l0 '(96 11 0 0))
+                     (append body-x (list '(11 1 1) (list 0 lc) '(10 1 10) (list 5 "l" lb)) tail-x))))))
+         (pos1 (xa-be-x64-dedup-lea11-inv (funcall mk nil '((86 0 1)) nil 101 102 7)))
+         (pos2 (xa-be-x64-dedup-lea11-inv (funcall mk nil '((108 0 0 1)) nil ".L_b" ".L_c" 8)))
+         ;; Negative cases: every single one MUST keep both `(148 11 ...)` instructions untouched.
+         (negs (list
+                 ;; 1. Multi-entry `lbody` (`jcnt[101] == 2`)
+                 (funcall mk nil nil '((5 "e" 101)) 101 102 7)
+                 ;; 2. Multi-entry `lcond` (`jcnt[102] == 2`)
+                 (funcall mk nil nil '((5 "e" 102)) 101 102 7)
+                 ;; 3. Indirect jump (`op 60`)
+                 (funcall mk nil nil '((60 0)) 101 102 7)
+                 ;; 4. Inline label-address data (`op 47`)
+                 (funcall mk nil nil '((47 101)) 101 102 7)
+                 ;; 5. EH catch / taken-address label (`op 15` referencing `lbody`)
+                 (funcall mk nil nil '((15 2 101)) 101 102 7)
+                 ;; 6. Clobbers `base` register (`r14`) inside loop
+                 (funcall mk nil '((11 14 8)) nil 101 102 7)
+                 ;; 7. Clobbers `idx` register (`rax`) inside loop
+                 (funcall mk nil '((11 0 1)) nil 101 102 7)
+                 ;; 8. Calls helper (`op 9`) inside loop
+                 (funcall mk nil '((9 "rt_helper")) nil 101 102 7)
+                 ;; 9. Different `lea r11` inside loop clobbers `r11`
+                 (funcall mk nil '((148 11 14 0 3 24)) nil 101 102 7)
+                 ;; 10. Implicit `r11` clobber (`op 17` store-to-rip, `op 180` far-JIT movdqu-xrip)
+                 (funcall mk nil '((17 "g_sym" 2)) nil 101 102 7)
+                 (funcall mk nil '((180 0 "c_sym")) nil 101 102 7)
+                 ;; 11. Non-local exported label
+                 (funcall mk nil nil nil "pub_b" "pub_c" 7)
+                 ;; 12. Push/stack op inside loop (`op 18`)
+                 (funcall mk nil '((18 3)) nil 101 102 7)
+                 ;; 13. Self-referential `base == r11`
+                 '((148 11 11 0 3 16) (7 102) (0 101) (148 11 11 0 3 16) (0 102) (5 "l" 101))
+                 ;; 14. Loop-free `>= 2 lea r11` (zero-alloc `xa-lea11-has-loop-shape-p` fast exit)
+                 '((148 11 14 0 3 16) (96 11 0 0) (148 11 14 0 3 16) (21))))
+         (chk-negs (lambda (self xs)
+                     (if (null xs) t
+                       (let* ((ir (car xs)) (out (xa-be-x64-dedup-lea11-inv ir)))
+                         (if (equal out ir) (funcall self self (cdr xs)) nil))))))
+    (if (and (fx= (xa-be-x64-lea11-cnt pos1 0) 1)
+             (fx= (xa-be-x64-lea11-cnt pos2 0) 1)
+             (funcall chk-negs chk-negs negs))
+      t
+      (error "x64 selftest: Wave-4J Commit 3 lea r11 invariant dedup regression"))))
+
 ;; AIR-L module for the 64-bit rotate idiom selftests (shared shape on both backends): three rotates (or, xor, add
 ;; combines, both half orders) and seven near misses (counts not summing to 64, a half with a second use, two
 ;; sources, an arithmetic shift, 32-bit operands, and BigInt `imm-i` counts past the fixnum range in either half,
@@ -598,7 +810,9 @@
              (null (xa-be-x64-chk-one-inst '(210 0 8 1 0 0 8) 0 nil))
              (null (xa-be-x64-chk-one-inst '(211 8 1 0 0 0 8) 0 nil))
              (not (null (xa-be-x64-chk-one-inst '(210 0 8 1 0 0 9) 0 nil)))
-             (not (null (xa-be-x64-chk-one-inst '(211 8 1 0 0 0 9) 0 nil)))
+             (null (xa-be-x64-chk-one-inst '(211 8 1 0 0 0 9) 0 nil))
+             (null (xa-be-x64-chk-one-inst '(211 8 1 0 0 0 10) 0 nil))
+             (not (null (xa-be-x64-chk-one-inst '(211 8 1 0 0 0 11) 0 nil)))
              (not (null (xa-be-x64-chk-one-inst '(211 8 1 0 0 4 0) 0 nil)))
              (equal (xa-be-x64-st-vsib-addr '(var "b") '(var "i") nil) '(13 12 0 0 nil))
              (equal (xa-be-x64-st-vsib-addr '(var "b") '(var "i") '((imm-i -129))) '(13 12 -129 0 nil))
@@ -2849,11 +3063,129 @@
          ;; Positive (slot 0 alive): 0 killed; Negative (slot 0 dead): all 299 dependent slots cascade-killed in O(P).
          (u-r (xa-be-x64-w15-uiv2-wl-chain-test 300))
          ;; W16 counted-loop BCE (`cntub|` vs `cntubt|`/`cntlb|`), `uiv2` `'f50`/`'f57` soundness, `fit61` bounds,
-         ;; `fsl-stlf-fwd`, `lv-zs-scan`, and op-141 peephole positive + negative unit tests.
-         (w16-ok (xa-be-x64-w16-soundness-selftest)))
-    (if (and h1-ok h2-ok h3-ok h4-ok h5-ok h6-ok u-r w16-ok)
+         ;; `fsl-stlf-fwd`, `lv-zs-scan`, op-141 peephole, and Wave-4I `_pa` post-RA `r11` liveness checks.
+         (w16-ok (xa-be-x64-w16-soundness-selftest))
+         (pa-ok (xa-be-x64-pa-r11-liveness-selftest))
+         (pa-ra-ok (eq (car (xa-be-x64-pa-ra-selftest)) t)))
+    (if (and h1-ok h2-ok h3-ok h4-ok h5-ok h6-ok u-r w16-ok pa-ok pa-ra-ok)
       t
-      (error (cat "x64 w15/w16 soundness selftest failed: " (str (list h1-ok h2-ok h3-ok h4-ok h5-ok h6-ok u-r w16-ok)))))))
+      (error (cat "x64 w15/w16 soundness selftest failed: " (str (list h1-ok h2-ok h3-ok h4-ok h5-ok h6-ok u-r w16-ok pa-ok pa-ra-ok)))))))
+
+;; Build synthetic AIR-L function with `k` (`3` or `4`) live `f64` values across a cold `rt_fma_soft_f64` call.
+(def- xa-be-x64-pa-ra-mk-fn ((k i64))
+  (let* ((p4 (if (fx= k 4) " (x3 f64)" ""))
+         (tail (if (fx= k 4)
+                 "      (= (t2 f64) (l.fadd t1 x2))\n      (= (out f64) (l.fmul t2 x3))\n"
+                 "      (= (out f64) (l.fadd t1 x2))\n"))
+         (src (cat "(air-module m_pa_ra_k" (str k) "\n"
+                   "  (func f_k" (str k) " ((cond b1) (a f64) (b f64) (c f64) (x0 f64) (x1 f64) (x2 f64)" p4 ") -> (f64)\n"
+                   "    (attrs loop-opt)\n"
+                   "    (block entry ((cond b1) (a f64) (b f64) (c f64) (x0 f64) (x1 f64) (x2 f64)" p4 ")\n"
+                   "      (br cond fast cold_fma))\n"
+                   "    (block fast ()\n"
+                   "      (= (r0 f64) (l.fadd a b))\n"
+                   "      (jump (join r0)))\n"
+                   "    (block cold_fma () (attrs cold)\n"
+                   "      (= (r1 f64) (call.rt (sym rt_fma_soft_f64) a b c))\n"
+                   "      (jump (join r1)))\n"
+                   "    (block join ((r f64))\n"
+                   "      (= (t0 f64) (l.fadd r x0))\n"
+                   "      (= (t1 f64) (l.fmul t0 x1))\n"
+                   tail
+                   "      (ret out))))\n"))
+         (pr (xa-air-parse-str src)))
+    (if (xa-air-err-p pr) nil (car (xa-air-mod-funcs (cdr pr))))))
+
+;; Return the inline save count recorded at cold-safepoint position `pos` in RA `save-plan` (`0` if absent).
+(def- xa-be-x64-pa-ra-plan-count (plan (pos i64)) -> i64
+  (cond
+    ((null plan) 0)
+    ((fx= (car (car plan)) pos) (xa-list-len (cdr (car plan))))
+    (t (xa-be-x64-pa-ra-plan-count (cdr plan) pos))))
+
+;; Run full x86-64 MIR + RA on the synthetic `k`-save candidate with `_pa` enabled and disabled, returning
+;; `(ok removable-save-count pa-used-p kept-inline-save-count)`.
+(def- xa-be-x64-pa-ra-run-one ((k i64))
+  (let ((fn (xa-be-x64-pa-ra-mk-fn k)))
+    (if (null fn)
+      (list nil -1 nil -1)
+      (let* ((tgt (xa-air-ra-target-x64))
+             (mfn (nth 0 (xa-be-x64-build-mir-nogc-flm fn tgt nil nil)))
+             (ra (xa-air-ra-allocate-opts-pgo mfn tgt t nil))
+             (chk-ok (not (null (car (xa-air-ra-check-result mfn tgt ra)))))
+             (pa-m (xa-air-ra-csp-pa-map mfn (xa-air-ra-res-order ra)
+                     (xa-air-ra-ivinfo-blk-spans (xa-air-ra-res-ivinfo ra))))
+             (pos (if (and (mapp pa-m) (fx= (map-len pa-m) 1)) (car (map-keys pa-m)) -1))
+             (pu (xa-air-ra-res-pa-used ra))
+             (used-p (and (fx>= pos 0) (mapp pu) (has pu pos)))
+             (kept-n (if (fx>= pos 0) (xa-be-x64-pa-ra-plan-count (xa-air-ra-res-save-plan ra) pos) -1))
+             (no-pa (put (map) 'xa-no-pa-fpx t))
+             (mfn0 (nth 0 (xa-be-x64-build-mir-nogc-flm fn tgt nil no-pa)))
+             (ra0 (xa-air-ra-allocate-opts-pgo mfn0 tgt t nil))
+             (chk0-ok (not (null (car (xa-air-ra-check-result mfn0 tgt ra0)))))
+             (base-n (if (fx>= pos 0) (xa-be-x64-pa-ra-plan-count (xa-air-ra-res-save-plan ra0) pos) -1)))
+        (list (and chk-ok chk0-ok (fx>= pos 0)) base-n used-p kept-n)))))
+
+;; Direct RA-level 3-vs-4 profitability boundary selftest and `xa-cli-parse-pa4` overflow/edge-case selftest.
+(def xa-be-x64-pa-ra-selftest ()
+  (let* ((parse-ok (and (fx= (xa-cli-parse-pa4 "0") 0)
+                        (fx= (xa-cli-parse-pa4 "1") 1)
+                        (fx= (xa-cli-parse-pa4 "15") 15)
+                        (fx= (xa-cli-parse-pa4 "16") 0)
+                        (fx= (xa-cli-parse-pa4 "2305843009213693953") 0)
+                        (fx= (xa-cli-parse-pa4 "18446744073709551615") 0)
+                        (fx= (xa-cli-parse-pa4 "1a") 0)
+                        (fx= (xa-cli-parse-pa4 "15x") 0)
+                        (fx= (xa-cli-parse-pa4 "-1") 0)
+                        (fx= (xa-cli-parse-pa4 "") 0)))
+         (e3 (list '(1 "xmm3" fp) '(2 "xmm4" fp) '(3 "xmm5" fp)))
+         (e4 (cons '(4 "xmm6" fp) e3))
+         (fg3 (xa-air-ra-save-filter-pa (map) (put (map) 10 e3)))
+         (fg4 (xa-air-ra-save-filter-pa (put (map) 10 (list '(0 "xmm0" fp))) (put (map) 10 e4)))
+         (filt-ok (and (null (cdr fg3))
+                       (fx= (xa-list-len (get (car fg3) 10)) 3)
+                       (mapp (cdr fg4)) (has (cdr fg4) 10)
+                       (fx= (xa-list-len (get (car fg4) 10)) 1)))
+         (r3 (xa-be-x64-pa-ra-run-one 3))
+         (r4 (xa-be-x64-pa-ra-run-one 4))
+         (ra3-ok (and (nth 0 r3) (fx= (nth 1 r3) 3) (not (nth 2 r3)) (fx= (nth 3 r3) 3)))
+         (ra4-ok (and (nth 0 r4) (fx= (nth 1 r4) 4) (nth 2 r4) (fx= (nth 3 r4) 0)))
+         (all-ok (and parse-ok filt-ok ra3-ok ra4-ok)))
+    (list all-ok "xa-be-x64-pa-ra-selftest"
+          (list 'parse parse-ok 'filter filt-ok 'ra3 r3 'ra4 r4))))
+
+;; Deterministic post-RA unit fixture pinning an `r11` def and use on opposite sides of a `_pa` soft-FMA call
+;; across `xa-peephole-o2`, nil-store coalescing, and `xa-stream-r11-dead-after-p`, plus 4-leaf JIT/fast-path checks.
+(def xa-be-x64-pa-r11-liveness-selftest () -> bool
+  (let* ((ir1 '((0 "xfn_pa_r11") (4 11 42) (9 "rt_fma_soft_f64_pa") (1 0 11) (21)))
+         (p1 (xa-peephole-o2 ir1))
+         (ok-p1 (and (xa-air-rt-in-list-p '(4 11 42) p1)
+                     (xa-air-rt-in-list-p '(9 "rt_fma_soft_f64_pa") p1)
+                     (xa-air-rt-in-list-p '(1 0 11) p1)))
+         ;; Nil-store coalescing (`(142 5 off 7)`) between `r11` def and `_pa` call MUST NOT clobber `r11` with `7`.
+         (ir2 '((0 "xfn_pa_r11_nil") (4 11 99) (142 5 -16 7) (142 5 -24 7) (142 5 -32 7)
+                (9 "rt_fma_soft_f32_pa") (1 0 11) (21)))
+         (p2 (xa-peephole-o2 ir2))
+         (ok-p2 (and (xa-air-rt-in-list-p '(4 11 99) p2)
+                     (not (xa-air-rt-in-list-p '(4 11 7) p2))
+                     (xa-air-rt-in-list-p '(1 0 11) p2)))
+         ;; Streaming `xa-stream-r11-dead-after-p`: `_pa` preserves `r11` (NOT dead before `(1 0 11)`), base helper kills it.
+         (lm (put (map) "xfn_pa_r11" t))
+         (ok-st (and (not (xa-stream-r11-dead-after-p '((9 "rt_fma_soft_f64_pa") (1 0 11) (21)) lm t "xfn_pa_r11" 16))
+                     (not (xa-stream-r11-dead-after-p '((9 "rt_fmsub_soft_f32_pa") (1 0 11) (21)) lm t "xfn_pa_r11" 16))
+                     (xa-stream-r11-dead-after-p '((9 "rt_fma_soft_f64") (1 0 11) (21)) lm t "xfn_pa_r11" 16)))
+         ;; `xa-be-x64-pa-rt-p` suffix fast-path + `xa-be-x64-jit-pa-fpx-ok-p` all-4 verification.
+         (ok-rt (and (xa-be-x64-pa-rt-p "rt_fma_soft_f32_pa") (xa-be-x64-pa-rt-p "rt_fma_soft_f64_pa")
+                     (xa-be-x64-pa-rt-p "rt_fmsub_soft_f32_pa") (xa-be-x64-pa-rt-p "rt_fmsub_soft_f64_pa")
+                     (not (xa-be-x64-pa-rt-p "rt_fma_soft_f64")) (not (xa-be-x64-pa-rt-p "rt_fake_soft_f64_pa"))
+                     (not (xa-be-x64-pa-rt-p "_pa"))))
+         (sa4 '(("rt_fma_soft_f32_pa" . 1) ("rt_fma_soft_f64_pa" . 2)
+                ("rt_fmsub_soft_f32_pa" . 3) ("rt_fmsub_soft_f64_pa" . 4)))
+         (ok-jit (and (xa-be-x64-jit-pa-fpx-ok-p sa4)
+                      (not (xa-be-x64-jit-pa-fpx-ok-p (cdr sa4)))
+                      (not (xa-be-x64-jit-pa-fpx-ok-p nil)))))
+    (if (and ok-p1 ok-p2 ok-st ok-rt ok-jit) t
+      (error (cat "x64 pa-r11 liveness selftest failed: " (str (list ok-p1 ok-p2 ok-st ok-rt ok-jit)))))))
 
 ;; W16 unit selftest: `cntub|` vs `cntubt|` tag-unit isolation (H1), `uiv2` `'f50` vs `'f57` step width (H2),
 ;; `fit61` shift/neg-mask bounds, `fsl-stlf-fwd`, `lv-zs-scan`, and op-141 peephole positive + negative checks.

@@ -1,0 +1,626 @@
+;;; lib/os/ui_hw_state.aln -- T3-HW constants, shared helpers, and P3 scanout authority
+;;; state machine for lib/os/ui_hw.aln.
+;;;
+;;; Pure (--caps none); T3-HW only.
+
+(module os.ui_hw_state
+  (export
+    HW-QSTATE-RUNNING HW-QSTATE-PENDING HW-QSTATE-QUARANTINED HW-QSTATE-RECOVERING HW-LOCK-NEVER HW-LOCK-UNLOCKED HW-LOCK-LOCKED HW-LOCK-LOCKING HW-LOCK-UNLOCKING-DISPLAY HW-FC-ORDINARY HW-FC-LOCK HW-FC-NEUTRAL HW-FC-EMERGENCY HW-FC-RECOVERY HW-RECOVERY-LATCH-MS HW-RECOVERY-MAX-RETRIES HW-RESET-TERMINAL-MS HW-FAULTS-PER-SEC-MAX HW-INPUT-LAG-MAX-US HW-WATERMARK-MAX-US HW-CLOCK-SKEW-US HW-SENSOR-PERMIT-MS HW-EV-KEY-DOWN HW-EV-KEY-UP HW-EV-PTR-DOWN HW-EV-PTR-UP HW-EV-PTR-MOVE HW-EV-PTR-WHEEL HW-EV-TOUCH-DOWN HW-EV-TOUCH-UP HW-SAK-PENDING HW-SAK-MENU HW-SAK-LOCK HW-SAK-UNCLAIMED HW-SAK-MISMATCHED HW-SAK-NOOP HW-SAK-SHOW-LOCK HW-SAK-ALREADY-CLAIMED LOCK-CONSENT-LEDGER LOCK-DISPLAY-COORD LOCK-FOCUS LOCK-SURFACE-BARRIER LOCK-MEDIA-SESSION LOCK-DOMAIN-PROV LOCK-SCANOUT LOCK-INPUT-RING LOCK-SENSOR LOCK-FOCUS-REC LOCK-PERMIT LOCK-LIFECYCLE P8-STABLE P8-UPDATING valid-id-p valid-nat-p lock-rank att-ep-key UiHwSub make-uihwsub uihwsub-p uihwsub-sub-id uihwsub-producer-inc uihwsub-authority-gen uihwsub-fence-gen uihwsub-frame-class uihwsub-recovery-token uihwsub-unlock-token uihwsub-strip-verified UiHwScanout make-uihwscanout uihwscanout-p uihwscanout-boot-id uihwscanout-display-epoch uihwscanout-scanout-gen uihwscanout-fence-gen uihwscanout-authority-gen uihwscanout-lock-state uihwscanout-ever-unlocked uihwscanout-qstate uihwscanout-producer-inc uihwscanout-producer-baselined uihwscanout-vb-seq uihwscanout-last-latch-serial uihwscanout-last-latched-sub-id uihwscanout-last-trusted-ev-sub-id uihwscanout-last-hw-latched-sub-id uihwscanout-custody-pinned-subs uihwscanout-last-latched-auth-gen uihwscanout-lock-frame-latched-gen uihwscanout-keystore-barrier-acked-gen uihwscanout-takeover-complete uihwscanout-takeover-inc uihwscanout-takeover-serial uihwscanout-takeover-scanout-gen uihwscanout-evidence-gen uihwscanout-recovery-token uihwscanout-recovery-unlock-tok uihwscanout-recovery-target-class uihwscanout-recovery-deadline-ms uihwscanout-recovery-retries uihwscanout-reset-terminal-since-ms uihwscanout-blanked uihwscanout-blank-req-id uihwscanout-fault-times os-ui-hw-scanout-new os-ui-hw-scanout-baseline os-ui-hw-scanout-set-lock os-ui-hw-scanout-ack-keystore-barrier os-ui-hw-scanout-lock-fence-complete-p os-ui-hw-scanout-quarantine os-ui-hw-scanout-submit os-ui-hw-scanout-vblank os-ui-hw-scanout-tick os-ui-hw-scanout-retire-ack os-ui-hw-scanout-begin-recovery os-ui-hw-scanout-tick-reset-terminal os-ui-hw-scanout-request-blank os-ui-hw-scanout-blank)
+
+  (import result :as res)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants & Shared Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Quarantine states (Section 4.2): 0 RUNNING, 1 PENDING, 2 QUARANTINED, 3 RECOVERING.
+  (def HW-QSTATE-RUNNING () -> i64 0)
+  ;; Quarantine election won; draining in-flight publication claims.
+  (def HW-QSTATE-PENDING () -> i64 1)
+  ;; Quarantine active; emergency presentation owns scanout.
+  (def HW-QSTATE-QUARANTINED () -> i64 2)
+  ;; Init-authorized T3-HW recovery handoff awaiting recovery frame latch.
+  (def HW-QSTATE-RECOVERING () -> i64 3)
+  ;; Lock session states (Section 7.7 / P8): 0..4.
+  (def HW-LOCK-NEVER () -> i64 0)
+  ;; Session unlocked and routing normally.
+  (def HW-LOCK-UNLOCKED () -> i64 1)
+  ;; Session locked behind kernel lock screen.
+  (def HW-LOCK-LOCKED () -> i64 2)
+  ;; Lock fence in progress awaiting lock frame latch.
+  (def HW-LOCK-LOCKING () -> i64 3)
+  ;; Unlock committed; awaiting neutral frame latch before routing resumes.
+  (def HW-LOCK-UNLOCKING-DISPLAY () -> i64 4)
+  ;; Scanout frame classes: 0 ORDINARY, 1 LOCK, 2 NEUTRAL, 3 EMERGENCY, 4 RECOVERY.
+  (def HW-FC-ORDINARY () -> i64 0)
+  ;; Kernel lock screen frame class.
+  (def HW-FC-LOCK () -> i64 1)
+  ;; Neutral post-unlock frame class.
+  (def HW-FC-NEUTRAL () -> i64 2)
+  ;; Kernel emergency halt frame class (no app pixels, required indicators preserved).
+  (def HW-FC-EMERGENCY () -> i64 3)
+  ;; Recovery frame class admitted only during RECOVERING with live recovery token.
+  (def HW-FC-RECOVERY () -> i64 4)
+  ;; Non-renewable T3-HW recovery latch deadline in milliseconds (Section 4.2).
+  (def HW-RECOVERY-LATCH-MS () -> i64 1000)
+  ;; Maximum T3-HW recovery attempts per quarantine episode (Section 4.2).
+  (def HW-RECOVERY-MAX-RETRIES () -> i64 3)
+  ;; Sustained post-recovery stability window before retry counter clears (Section 4.2).
+  (def HW-RESET-TERMINAL-MS () -> i64 2000)
+  ;; Maximum presentation faults in any rolling 1,000 ms window before quarantine (Section 4.2).
+  (def HW-FAULTS-PER-SEC-MAX () -> i64 8)
+  ;; Maximum EV-L input observation-to-commit lag in microseconds (100 ms, Section 6.1).
+  (def HW-INPUT-LAG-MAX-US () -> i64 100000)
+  ;; Maximum inputd completeness watermark interval in microseconds (10 ms, P7).
+  (def HW-WATERMARK-MAX-US () -> i64 10000)
+  ;; Maximum forward clock skew allowed on watermarks in microseconds (2 ms, Section 3.4/P3).
+  (def HW-CLOCK-SKEW-US () -> i64 2000)
+  ;; Maximum AOSCP1 capture permit lifetime per renewal (250 ms, Section 8.1).
+  (def HW-SENSOR-PERMIT-MS () -> i64 250)
+  ;; Sequenced HID key-down event kind (matching lib/os/hal_hid.aln).
+  (def HW-EV-KEY-DOWN () -> i64 1)
+  ;; Sequenced HID key-up event kind.
+  (def HW-EV-KEY-UP () -> i64 2)
+  ;; Sequenced HID pointer-button-down event kind.
+  (def HW-EV-PTR-DOWN () -> i64 3)
+  ;; Sequenced HID pointer-button-up event kind.
+  (def HW-EV-PTR-UP () -> i64 4)
+  ;; Sequenced HID pointer-move event kind.
+  (def HW-EV-PTR-MOVE () -> i64 5)
+  ;; Sequenced HID pointer-wheel event kind.
+  (def HW-EV-PTR-WHEEL () -> i64 6)
+  ;; Sequenced touch-contact-down event kind.
+  (def HW-EV-TOUCH-DOWN () -> i64 8)
+  ;; Sequenced touch-contact-up event kind.
+  (def HW-EV-TOUCH-UP () -> i64 9)
+  ;; SAK press dispositions: 0 PENDING, 1 MENU, 2 LOCK, 3 UNCLAIMED, 4 MISMATCHED, 5 NOOP, 6 SHOW-LOCK, 7 ALREADY-CLAIMED.
+  (def HW-SAK-PENDING () -> i64 0)
+  ;; Ordinary sequenced SAK claimed system menu (one-shot).
+  (def HW-SAK-MENU () -> i64 1)
+  ;; Signal fallback or blocked-frontier SAK claimed kernel lock fence (one-shot).
+  (def HW-SAK-LOCK () -> i64 2)
+  ;; Ordinary copy arrived first but could not claim menu; awaiting signal fallback.
+  (def HW-SAK-UNCLAIMED () -> i64 3)
+  ;; Second copy disagreed on immutable (t_obs_us, auth_gen, auth_at_obs): no claim.
+  (def HW-SAK-MISMATCHED () -> i64 4)
+  ;; Terminal no-op disposition (during LOCKING or UNLOCKING-DISPLAY, or tied lock transition).
+  (def HW-SAK-NOOP () -> i64 5)
+  ;; Terminal re-show-lock disposition in NEVER-UNLOCKED or LOCKED (never enters new fence or menu).
+  (def HW-SAK-SHOW-LOCK () -> i64 6)
+  ;; Duplicate matching copy of an already-claimed MENU/LOCK press (one-shot: no second action).
+  (def HW-SAK-ALREADY-CLAIMED () -> i64 7)
+  ;; Section 4.2 Desktop Lock Hierarchy identifiers (1..12).
+  (def LOCK-CONSENT-LEDGER () -> i64 1)
+  ;; DisplayCoordinator lock (rank 2).
+  (def LOCK-DISPLAY-COORD () -> i64 2)
+  ;; FocusLock (rank 3).
+  (def LOCK-FOCUS () -> i64 3)
+  ;; SurfaceBarrier[surface_id] (rank 4, strictly ascending obj_id).
+  (def LOCK-SURFACE-BARRIER () -> i64 4)
+  ;; MediaSessionLock[sess_id] (rank 5, strictly ascending obj_id).
+  (def LOCK-MEDIA-SESSION () -> i64 5)
+  ;; DomainProvLock (rank 6, mutually exclusive; cannot take FocusRecLock).
+  (def LOCK-DOMAIN-PROV () -> i64 6)
+  ;; ScanoutLock (rank 6, mutually exclusive).
+  (def LOCK-SCANOUT () -> i64 7)
+  ;; InputRingLock (rank 6, mutually exclusive).
+  (def LOCK-INPUT-RING () -> i64 8)
+  ;; SensorLock (rank 6, mutually exclusive).
+  (def LOCK-SENSOR () -> i64 9)
+  ;; FocusRecLock (rank 7, kernel leaf; only PermitLock may follow).
+  (def LOCK-FOCUS-REC () -> i64 10)
+  ;; PermitLock (rank 8, innermost kernel leaf).
+  (def LOCK-PERMIT () -> i64 11)
+  ;; LifecycleLock (orthogonal to PermitLock: zero edge in either direction, non-reentrant).
+  (def LOCK-LIFECYCLE () -> i64 12)
+  ;; P8 invalidator field states: 0 STABLE, 1 UPDATING.
+  (def P8-STABLE () -> i64 0)
+  ;; Field writer is updating; receipt preparation and burn are refused fail-closed.
+  (def P8-UPDATING () -> i64 1)
+  ;; True when x is a valid positive 52-bit identifier.
+  (def valid-id-p ((x i64)) -> bool (and (fx>= x 1) (fx<= x 4503599627370495)))
+
+  ;; True when x is a valid non-negative 52-bit counter/timestamp.
+  (def valid-nat-p ((x i64)) -> bool (and (fx>= x 0) (fx<= x 4503599627370495)))
+
+  ;; Map desktop lock id to its Section 4.2 rank (0 for LOCK-LIFECYCLE or invalid).
+  (def lock-rank ((lid i64)) -> i64
+    (cond
+      ((fx= lid (LOCK-CONSENT-LEDGER)) 1) ((fx= lid (LOCK-DISPLAY-COORD)) 2) ((fx= lid (LOCK-FOCUS)) 3)
+      ((fx= lid (LOCK-SURFACE-BARRIER)) 4) ((fx= lid (LOCK-MEDIA-SESSION)) 5)
+      ((or (fx= lid (LOCK-DOMAIN-PROV)) (fx= lid (LOCK-SCANOUT))
+           (fx= lid (LOCK-INPUT-RING)) (fx= lid (LOCK-SENSOR))) 6)
+      ((fx= lid (LOCK-FOCUS-REC)) 7) ((fx= lid (LOCK-PERMIT)) 8) (t 0)))
+
+  ;; Composite key "att:epoch" for epoch-bound input attachment tables.
+  (def att-ep-key ((att i64) (ep i64)) -> str (cat (str att) ":" (str ep)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. P3 Scanout Authority, EV-L Vblank/Latch & RECOVERING Handoff
+  ;; ---------------------------------------------------------------------------
+
+  ;; One submitted scanout frame tracked from submission through latch and retirement ack.
+  (struct UiHwSub
+    (sub-id i64) (producer-inc i64) (authority-gen i64) (fence-gen i64)
+    (frame-class i64) (recovery-token i64) (unlock-token i64) (strip-verified bool))
+
+  ;; Kernel-side P3 T3-HW scanout authority & EV-L presentation state.
+  ;; Separates last-hw-latched-sub-id & custody-pinned-subs from last-latched-sub-id (trusted EV-L evidence),
+  ;; and tracks lock-frame-latched-gen + keystore-barrier-acked-gen for exact-generation LOCKING -> LOCKED.
+  (struct UiHwScanout
+    (boot-id i64) (display-epoch i64) (scanout-gen i64) (fence-gen i64) (authority-gen i64)
+    (lock-state i64) (ever-unlocked bool) (qstate i64)
+    (producer-inc i64) (producer-baselined bool) (vb-seq i64) (last-latch-serial i64)
+    (last-latched-sub-id i64) (last-hw-latched-sub-id i64) (custody-pinned-subs (map i64 bool))
+    (last-latched-auth-gen i64) (last-submitted-id i64)
+    (displayed-sub-id i64) (displayed-prod-inc i64)
+    (pending-subs (map i64 UiHwSub)) (retirable-subs (map i64 UiHwSub)) (retired-subs (map i64 bool))
+    (pre-fence-flip-used bool) (fault-times (list i64)) (unaccounted-reject-ms i64)
+    (takeover-complete bool) (takeover-inc i64) (takeover-serial i64) (takeover-scanout-gen i64)
+    (evidence-gen i64) (recovery-token i64) (recovery-unlock-tok i64) (recovery-target-class i64)
+    (recovery-deadline-ms i64) (recovery-retries i64) (reset-terminal-since-ms i64)
+    (blanked bool) (blank-req-id i64) (lock-frame-latched-gen i64) (keystore-barrier-acked-gen i64))
+
+  ;; Return the last qualified (trusted EV-L) latched submission id.
+  (def uihwscanout-last-trusted-ev-sub-id ((s UiHwScanout)) -> i64
+    (uihwscanout-last-latched-sub-id s))
+
+  ;; Construct a fresh T3-HW scanout authority state at boot (NEVER-UNLOCKED, RUNNING, unbaselined).
+  (def os-ui-hw-scanout-new ((boot-id i64) (display-epoch i64)) -> UiHwScanout
+    (make-uihwscanout boot-id display-epoch 1 1 1 (HW-LOCK-NEVER) nil (HW-QSTATE-RUNNING)
+                      0 nil 0 0 0 0 (map) 0 0 0 0 (map) (map) (map) nil nil 0 nil 0 0 0 1 0 0 0 0 0 0 nil 0 0 0))
+
+  ;; Prune fault timestamps older than 1,000 ms for an exact rolling 1-second window.
+  (def- prune-faults ((ts (list i64)) (now-ms i64) (acc (list i64))) -> (list i64)
+    (cond
+      ((null ts) (reverse acc))
+      ((fx< (fx- now-ms (car ts)) 1000) (prune-faults (cdr ts) now-ms (cons (car ts) acc)))
+      (t (prune-faults (cdr ts) now-ms acc))))
+
+  ;; Count elements in a list of i64.
+  (def- len-i64 ((xs (list i64)) (acc i64)) -> i64
+    (if (null xs) acc (len-i64 (cdr xs) (fx+ acc 1))))
+
+  ;; Conservatively pin prior displayed, prior hw-latched, and newly reported sub-ids in custody map.
+  (def- pin-custody ((m (map i64 bool)) (d-sub i64) (hw-sub i64) (new-sub i64)) -> (map i64 bool)
+    (let* ((m1 (if (fx> d-sub 0) (put m d-sub t) m))
+           (m2 (if (fx> hw-sub 0) (put m1 hw-sub t) m1)))
+      (if (fx> new-sub 0) (put m2 new-sub t) m2)))
+
+  ;; Settled lock state once both lock-frame latch and keystore barrier complete for fence-gen.
+  (def- lock-settled-state ((s UiHwScanout)) -> i64
+    (if (uihwscanout-ever-unlocked s) (HW-LOCK-LOCKED) (HW-LOCK-NEVER)))
+
+  ;; Compact helper updating scanout state with new recovery/reset/blank fields.
+  (def- sc-with-reset ((s UiHwScanout) (retries i64) (since i64) (blk bool) (breq i64)) -> UiHwScanout
+    (make-uihwscanout (uihwscanout-boot-id s) (uihwscanout-display-epoch s) (uihwscanout-scanout-gen s)
+      (uihwscanout-fence-gen s) (uihwscanout-authority-gen s) (uihwscanout-lock-state s)
+      (uihwscanout-ever-unlocked s) (uihwscanout-qstate s) (uihwscanout-producer-inc s)
+      (uihwscanout-producer-baselined s) (uihwscanout-vb-seq s) (uihwscanout-last-latch-serial s)
+      (uihwscanout-last-latched-sub-id s) (uihwscanout-last-hw-latched-sub-id s)
+      (uihwscanout-custody-pinned-subs s) (uihwscanout-last-latched-auth-gen s)
+      (uihwscanout-last-submitted-id s) (uihwscanout-displayed-sub-id s)
+      (uihwscanout-displayed-prod-inc s) (uihwscanout-pending-subs s) (uihwscanout-retirable-subs s)
+      (uihwscanout-retired-subs s) (uihwscanout-pre-fence-flip-used s) (uihwscanout-fault-times s)
+      (uihwscanout-unaccounted-reject-ms s) (uihwscanout-takeover-complete s) (uihwscanout-takeover-inc s)
+      (uihwscanout-takeover-serial s) (uihwscanout-takeover-scanout-gen s) (uihwscanout-evidence-gen s)
+      (uihwscanout-recovery-token s) (uihwscanout-recovery-unlock-tok s) (uihwscanout-recovery-target-class s)
+      (uihwscanout-recovery-deadline-ms s) retries since blk breq
+      (uihwscanout-lock-frame-latched-gen s) (uihwscanout-keystore-barrier-acked-gen s)))
+
+  ;; Compact helper updating scanout lock-state and lock-barrier generation trackers.
+  (def- sc-with-lock-barrier ((s UiHwScanout) (nls i64) (lfg i64) (kbg i64)) -> UiHwScanout
+    (make-uihwscanout (uihwscanout-boot-id s) (uihwscanout-display-epoch s) (uihwscanout-scanout-gen s)
+      (uihwscanout-fence-gen s) (uihwscanout-authority-gen s) nls
+      (uihwscanout-ever-unlocked s) (uihwscanout-qstate s) (uihwscanout-producer-inc s)
+      (uihwscanout-producer-baselined s) (uihwscanout-vb-seq s) (uihwscanout-last-latch-serial s)
+      (uihwscanout-last-latched-sub-id s) (uihwscanout-last-hw-latched-sub-id s)
+      (uihwscanout-custody-pinned-subs s) (uihwscanout-last-latched-auth-gen s)
+      (uihwscanout-last-submitted-id s) (uihwscanout-displayed-sub-id s)
+      (uihwscanout-displayed-prod-inc s) (uihwscanout-pending-subs s) (uihwscanout-retirable-subs s)
+      (uihwscanout-retired-subs s) (uihwscanout-pre-fence-flip-used s) (uihwscanout-fault-times s)
+      (uihwscanout-unaccounted-reject-ms s) (uihwscanout-takeover-complete s) (uihwscanout-takeover-inc s)
+      (uihwscanout-takeover-serial s) (uihwscanout-takeover-scanout-gen s) (uihwscanout-evidence-gen s)
+      (uihwscanout-recovery-token s) (uihwscanout-recovery-unlock-tok s) (uihwscanout-recovery-target-class s)
+      (uihwscanout-recovery-deadline-ms s) (uihwscanout-recovery-retries s)
+      (uihwscanout-reset-terminal-since-ms s) (uihwscanout-blanked s) (uihwscanout-blank-req-id s) lfg kbg))
+
+  ;; Acknowledge T3-HW keystore lock barrier for exact (boot-id, fence-gen); completes LOCKING -> LOCKED/NEVER
+  ;; only when the matching-generation lock frame has also latched.
+  (def os-ui-hw-scanout-ack-keystore-barrier ((s UiHwScanout) (boot-id i64) (fence-gen i64))
+    -> (res/Result UiHwScanout str)
+    (cond
+      ((or (not (fx= boot-id (uihwscanout-boot-id s))) (not (fx= fence-gen (uihwscanout-fence-gen s))))
+       (res/Err "ERR_STALE: keystore barrier identity mismatch"))
+      ((not (fx= (uihwscanout-lock-state s) (HW-LOCK-LOCKING)))
+       (res/Err "ERR_STATE: keystore barrier ack requires LOCKING"))
+      ((fx= (uihwscanout-keystore-barrier-acked-gen s) fence-gen)
+       (res/Err "ERR_STATE: duplicate keystore barrier ack"))
+      (t
+       (let ((nls (if (fx= (uihwscanout-lock-frame-latched-gen s) fence-gen)
+                    (lock-settled-state s) (HW-LOCK-LOCKING))))
+         (res/Ok (sc-with-lock-barrier s nls (uihwscanout-lock-frame-latched-gen s) fence-gen))))))
+
+  ;; True when both exact-generation lock-frame latch and keystore barrier ack completed for fence-gen.
+  (def os-ui-hw-scanout-lock-fence-complete-p ((s UiHwScanout)) -> bool
+    (let ((fg (uihwscanout-fence-gen s)))
+      (and (fx= (uihwscanout-lock-frame-latched-gen s) fg)
+           (fx= (uihwscanout-keystore-barrier-acked-gen s) fg)
+           (or (fx= (uihwscanout-lock-state s) (HW-LOCK-LOCKED))
+               (fx= (uihwscanout-lock-state s) (HW-LOCK-NEVER))))))
+
+  ;; Enter QUARANTINED from RUNNING or RECOVERING: bumps scanout_gen/authority_gen/evidence_gen,
+  ;; clears takeover_complete and lock_frame_latched_gen.
+  (def os-ui-hw-scanout-quarantine ((s UiHwScanout)) -> UiHwScanout
+    (make-uihwscanout (uihwscanout-boot-id s) (uihwscanout-display-epoch s) (fx+ (uihwscanout-scanout-gen s) 1)
+      (uihwscanout-fence-gen s) (fx+ (uihwscanout-authority-gen s) 1) (uihwscanout-lock-state s)
+      (uihwscanout-ever-unlocked s) (HW-QSTATE-QUARANTINED) (uihwscanout-producer-inc s)
+      (uihwscanout-producer-baselined s) (uihwscanout-vb-seq s) (uihwscanout-last-latch-serial s)
+      (uihwscanout-last-latched-sub-id s) (uihwscanout-last-hw-latched-sub-id s)
+      (uihwscanout-custody-pinned-subs s) (uihwscanout-last-latched-auth-gen s) (uihwscanout-last-submitted-id s)
+      (uihwscanout-displayed-sub-id s) (uihwscanout-displayed-prod-inc s) (uihwscanout-pending-subs s)
+      (uihwscanout-retirable-subs s) (uihwscanout-retired-subs s) t nil 0 nil 0 0 0
+      (fx+ (uihwscanout-evidence-gen s) 1) 0 0 0 0 (uihwscanout-recovery-retries s) 0 nil 0
+      0 (uihwscanout-keystore-barrier-acked-gen s)))
+
+  ;; Accept certified scanout producer baseline ONCE; preserves displayed buffer, custody pins & retirable-subs.
+  (def os-ui-hw-scanout-baseline ((s UiHwScanout) (boot-id i64) (prod-inc i64) (scanout-gen i64)
+                                  (init-vb i64) (init-serial i64)) -> (res/Result UiHwScanout str)
+    (cond
+      ((or (not (fx= boot-id (uihwscanout-boot-id s))) (not (fx= scanout-gen (uihwscanout-scanout-gen s)))
+           (not (valid-id-p prod-inc)) (not (valid-nat-p init-vb)) (not (valid-nat-p init-serial)))
+       (res/Err "ERR_ARG: invalid scanout baseline identity"))
+      ((and (uihwscanout-producer-baselined s) (fx= prod-inc (uihwscanout-producer-inc s)))
+       (res/Err "ERR_STATE: duplicate baseline for active producer"))
+      ((fx<= prod-inc (uihwscanout-producer-inc s)) (res/Err "ERR_STALE: retired producer incarnation"))
+      (t
+       (let* ((was-rec (fx= (uihwscanout-qstate s) (HW-QSTATE-RECOVERING)))
+              (nqs (if was-rec (HW-QSTATE-QUARANTINED) (uihwscanout-qstate s)))
+              (nsg (if was-rec (fx+ (uihwscanout-scanout-gen s) 1) (uihwscanout-scanout-gen s))))
+         (res/Ok (make-uihwscanout boot-id (uihwscanout-display-epoch s) nsg (uihwscanout-fence-gen s)
+                   (fx+ (uihwscanout-authority-gen s) 1) (uihwscanout-lock-state s) (uihwscanout-ever-unlocked s)
+                   nqs prod-inc t init-vb init-serial 0 (uihwscanout-last-hw-latched-sub-id s)
+                   (uihwscanout-custody-pinned-subs s) 0 (uihwscanout-last-submitted-id s)
+                   (uihwscanout-displayed-sub-id s) (uihwscanout-displayed-prod-inc s) (map)
+                   (uihwscanout-retirable-subs s) (uihwscanout-retired-subs s) nil (uihwscanout-fault-times s)
+                   (uihwscanout-unaccounted-reject-ms s) nil 0 0 0 (fx+ (uihwscanout-evidence-gen s) 1)
+                   0 0 0 0 (uihwscanout-recovery-retries s) 0 nil 0
+                   (uihwscanout-lock-frame-latched-gen s) (uihwscanout-keystore-barrier-acked-gen s)))))))
+
+  ;; Validate & apply legal lock-state transitions (superseding fence during RECOVERING aborts to QUARANTINED).
+  (def os-ui-hw-scanout-set-lock ((s UiHwScanout) (new-lock i64)) -> (res/Result UiHwScanout str)
+    (let ((cur (uihwscanout-lock-state s)))
+      (cond
+        ((and (fx= cur (HW-LOCK-LOCKING)) (fx= new-lock (HW-LOCK-LOCKING))) (res/Ok s))
+        ((not (or (and (or (fx= cur (HW-LOCK-NEVER)) (fx= cur (HW-LOCK-LOCKED))) (fx= new-lock (HW-LOCK-UNLOCKING-DISPLAY)))
+                  (and (fx= cur (HW-LOCK-UNLOCKED)) (fx= new-lock (HW-LOCK-LOCKING)))
+                  (and (fx= cur (HW-LOCK-UNLOCKING-DISPLAY)) (fx= new-lock (HW-LOCK-LOCKING)))))
+         (res/Err "ERR_STATE: illegal lock state transition"))
+        (t
+         (let* ((was-rec (fx= (uihwscanout-qstate s) (HW-QSTATE-RECOVERING)))
+                (nqs (if was-rec (HW-QSTATE-QUARANTINED) (uihwscanout-qstate s)))
+                (nsg (if was-rec (fx+ (uihwscanout-scanout-gen s) 1) (uihwscanout-scanout-gen s))))
+           (res/Ok (make-uihwscanout (uihwscanout-boot-id s) (uihwscanout-display-epoch s) nsg
+                     (fx+ (uihwscanout-fence-gen s) 1) (fx+ (uihwscanout-authority-gen s) 1) new-lock
+                     (uihwscanout-ever-unlocked s) nqs (uihwscanout-producer-inc s)
+                     (uihwscanout-producer-baselined s) (uihwscanout-vb-seq s) (uihwscanout-last-latch-serial s)
+                     (uihwscanout-last-latched-sub-id s) (uihwscanout-last-hw-latched-sub-id s)
+                     (uihwscanout-custody-pinned-subs s) (uihwscanout-last-latched-auth-gen s)
+                     (uihwscanout-last-submitted-id s) (uihwscanout-displayed-sub-id s)
+                     (uihwscanout-displayed-prod-inc s) (uihwscanout-pending-subs s) (uihwscanout-retirable-subs s)
+                     (uihwscanout-retired-subs s) nil (uihwscanout-fault-times s) (uihwscanout-unaccounted-reject-ms s)
+                     nil 0 0 0 (fx+ (uihwscanout-evidence-gen s) 1) 0 0 0 0 (uihwscanout-recovery-retries s) 0
+                     (uihwscanout-blanked s) 0
+                     (uihwscanout-lock-frame-latched-gen s) (uihwscanout-keystore-barrier-acked-gen s))))))))
+
+  ;; Helper: record a validated UiHwSub into pending-subs and retirable-subs.
+  (def- sc-add-sub ((s UiHwScanout) (sub-id i64) (frame-class i64) (rec-tok i64)
+                    (unlock-tok i64) (strip-ok bool)) -> UiHwScanout
+    (let ((sub (make-uihwsub sub-id (uihwscanout-producer-inc s) (uihwscanout-authority-gen s)
+                             (uihwscanout-fence-gen s) frame-class rec-tok unlock-tok strip-ok)))
+      (make-uihwscanout (uihwscanout-boot-id s) (uihwscanout-display-epoch s) (uihwscanout-scanout-gen s)
+        (uihwscanout-fence-gen s) (uihwscanout-authority-gen s) (uihwscanout-lock-state s)
+        (uihwscanout-ever-unlocked s) (uihwscanout-qstate s) (uihwscanout-producer-inc s) t
+        (uihwscanout-vb-seq s) (uihwscanout-last-latch-serial s) (uihwscanout-last-latched-sub-id s)
+        (uihwscanout-last-hw-latched-sub-id s) (uihwscanout-custody-pinned-subs s)
+        (uihwscanout-last-latched-auth-gen s) sub-id (uihwscanout-displayed-sub-id s)
+        (uihwscanout-displayed-prod-inc s) (put (uihwscanout-pending-subs s) sub-id sub)
+        (put (uihwscanout-retirable-subs s) sub-id sub) (uihwscanout-retired-subs s)
+        (uihwscanout-pre-fence-flip-used s) (uihwscanout-fault-times s)
+        (uihwscanout-unaccounted-reject-ms s) (uihwscanout-takeover-complete s) (uihwscanout-takeover-inc s)
+        (uihwscanout-takeover-serial s) (uihwscanout-takeover-scanout-gen s) (uihwscanout-evidence-gen s)
+        (uihwscanout-recovery-token s) (uihwscanout-recovery-unlock-tok s)
+        (uihwscanout-recovery-target-class s) (uihwscanout-recovery-deadline-ms s)
+        (uihwscanout-recovery-retries s) (uihwscanout-reset-terminal-since-ms s) nil
+        (uihwscanout-blank-req-id s) (uihwscanout-lock-frame-latched-gen s)
+        (uihwscanout-keystore-barrier-acked-gen s))))
+
+  ;; Submit a scanout buffer with strictly increasing sub_id, frame-class/qstate/lock/recovery-target-class checks.
+  (def os-ui-hw-scanout-submit ((s UiHwScanout) (sub-id i64) (frame-class i64) (strip-ok bool)
+                                (rec-tok i64) (unlock-tok i64) (now-ms i64)) -> (res/Result UiHwScanout str)
+    (let ((qs (uihwscanout-qstate s)) (ls (uihwscanout-lock-state s)))
+      (cond
+        ((not (and (uihwscanout-producer-baselined s) (valid-id-p sub-id) (valid-nat-p now-ms) strip-ok))
+         (res/Err "ERR_STATE: unbaselined scanout, invalid sub_id/time or strip self-check failed"))
+        ((or (fx<= sub-id (uihwscanout-last-submitted-id s))
+             (has (uihwscanout-pending-subs s) sub-id) (has (uihwscanout-retired-subs s) sub-id))
+         (res/Err "ERR_STATE: non-increasing, duplicate or retired submission id"))
+        ((or (fx< frame-class (HW-FC-ORDINARY)) (fx> frame-class (HW-FC-RECOVERY)))
+         (res/Err "ERR_ARG: unknown frame class"))
+        ((fx= qs (HW-QSTATE-RECOVERING))
+         (if (and (fx= frame-class (uihwscanout-recovery-target-class s))
+                  (valid-id-p rec-tok) (fx= rec-tok (uihwscanout-recovery-token s))
+                  (fx= unlock-tok (uihwscanout-recovery-unlock-tok s))
+                  (fx<= now-ms (uihwscanout-recovery-deadline-ms s)))
+           (res/Ok (sc-add-sub s sub-id frame-class rec-tok unlock-tok strip-ok))
+           (res/Err "ERR_RIGHTS: recovery submission frame class/token/unlock-token/deadline invalid")))
+        ((and (fx= frame-class (HW-FC-ORDINARY)) (not (and (fx= qs (HW-QSTATE-RUNNING)) (fx= ls (HW-LOCK-UNLOCKED)))))
+         (res/Err "ERR_RIGHTS: ordinary submission refused outside RUNNING+UNLOCKED"))
+        ((and (fx= frame-class (HW-FC-LOCK))
+              (not (and (fx= qs (HW-QSTATE-RUNNING))
+                        (or (fx= ls (HW-LOCK-NEVER)) (fx= ls (HW-LOCK-LOCKED)) (fx= ls (HW-LOCK-LOCKING))))))
+         (res/Err "ERR_RIGHTS: lock frame class mismatched with lock state"))
+        ((and (fx= frame-class (HW-FC-NEUTRAL)) (not (and (fx= qs (HW-QSTATE-RUNNING)) (fx= ls (HW-LOCK-UNLOCKING-DISPLAY)))))
+         (res/Err "ERR_RIGHTS: neutral frame requires RUNNING+UNLOCKING-DISPLAY"))
+        ((and (fx= frame-class (HW-FC-EMERGENCY)) (not (fx= qs (HW-QSTATE-QUARANTINED))))
+         (res/Err "ERR_STATE: emergency frame only for QUARANTINED takeover"))
+        ((fx= frame-class (HW-FC-RECOVERY))
+         (res/Err "ERR_RIGHTS: recovery frame class refused outside RECOVERING"))
+        (t (res/Ok (sc-add-sub s sub-id frame-class rec-tok unlock-tok strip-ok))))))
+
+  ;; Record a presentation fault in the rolling 1,000 ms window: advances vb_seq & last-hw-latched-sub-id,
+  ;; conservatively pins both prior and reported sub-ids in custody-pinned-subs, preserves trusted EV-L sub-id.
+  (def- record-present-fault ((s UiHwScanout) (vb-seq i64) (lser i64) (sub-id i64)
+                               (now-ms i64) (unaccounted bool)) -> UiHwScanout
+    (let* ((fts (cons now-ms (prune-faults (uihwscanout-fault-times s) now-ms nil)))
+           (nc (len-i64 fts 0))
+           (urej (if (and unaccounted (fx= (uihwscanout-unaccounted-reject-ms s) 0))
+                   now-ms (uihwscanout-unaccounted-reject-ms s)))
+           (rej-exp (and (fx> urej 0) (fx>= (fx- now-ms urej) (HW-RECOVERY-LATCH-MS))))
+           (nhw (if (fx> sub-id 0) sub-id (uihwscanout-last-hw-latched-sub-id s)))
+           (pins (pin-custody (uihwscanout-custody-pinned-subs s) (uihwscanout-displayed-sub-id s)
+                              (uihwscanout-last-hw-latched-sub-id s) sub-id))
+           (s1 (make-uihwscanout (uihwscanout-boot-id s) (uihwscanout-display-epoch s) (uihwscanout-scanout-gen s)
+                 (uihwscanout-fence-gen s) (uihwscanout-authority-gen s) (uihwscanout-lock-state s)
+                 (uihwscanout-ever-unlocked s) (uihwscanout-qstate s) (uihwscanout-producer-inc s)
+                 (uihwscanout-producer-baselined s) vb-seq lser (uihwscanout-last-latched-sub-id s) nhw pins
+                 (uihwscanout-last-latched-auth-gen s) (uihwscanout-last-submitted-id s)
+                 (uihwscanout-displayed-sub-id s) (uihwscanout-displayed-prod-inc s)
+                 (uihwscanout-pending-subs s) (uihwscanout-retirable-subs s) (uihwscanout-retired-subs s)
+                 (uihwscanout-pre-fence-flip-used s) fts urej nil 0 0 0 (fx+ (uihwscanout-evidence-gen s) 1)
+                 (uihwscanout-recovery-token s) (uihwscanout-recovery-unlock-tok s)
+                 (uihwscanout-recovery-target-class s) (uihwscanout-recovery-deadline-ms s)
+                 (uihwscanout-recovery-retries s) 0 nil 0
+                 0 (uihwscanout-keystore-barrier-acked-gen s))))
+      (if (or (fx> nc (HW-FAULTS-PER-SEC-MAX)) rej-exp (fx= (uihwscanout-qstate s) (HW-QSTATE-RECOVERING)))
+        (os-ui-hw-scanout-quarantine s1) s1)))
+
+  ;; Record a presentation fault and ensure QUARANTINED without double-bumping generations.
+  (def- fault-and-quarantine ((s UiHwScanout) (vb-seq i64) (lser i64) (sub-id i64)
+                               (now-ms i64) (unaccounted bool)) -> UiHwScanout
+    (let ((s1 (record-present-fault s vb-seq lser sub-id now-ms unaccounted)))
+      (if (fx= (uihwscanout-qstate s1) (HW-QSTATE-QUARANTINED))
+        s1
+        (os-ui-hw-scanout-quarantine s1))))
+
+  ;; Time-driven deadline check (fires unaccounted-reject or RECOVERING 1,000 ms deadline even if reports stop).
+  (def os-ui-hw-scanout-tick ((s UiHwScanout) (now-ms i64)) -> UiHwScanout
+    (cond
+      ((and (fx= (uihwscanout-qstate s) (HW-QSTATE-RECOVERING)) (fx> now-ms (uihwscanout-recovery-deadline-ms s)))
+       (os-ui-hw-scanout-quarantine s))
+      ((and (fx> (uihwscanout-unaccounted-reject-ms s) 0)
+            (fx>= (fx- now-ms (uihwscanout-unaccounted-reject-ms s)) (HW-RECOVERY-LATCH-MS)))
+       (os-ui-hw-scanout-quarantine s))
+      (t s)))
+
+  ;; Helper: apply a contiguous, known-pending vblank latch after monotonicity and gap checks pass.
+  (def- vblank-apply-sub ((s UiHwScanout) (prod-inc i64) (vb-seq i64) (latch-serial i64)
+                          (sub-id i64) (now-ms i64)) -> UiHwScanout
+    (let* ((sub (get (uihwscanout-pending-subs s) sub-id))
+           (fg (uihwscanout-fence-gen s))
+           (stale-gen (not (and (fx= (uihwsub-authority-gen sub) (uihwscanout-authority-gen s))
+                                (fx= (uihwsub-fence-gen sub) fg))))
+           (sub-reg (and (not stale-gen)
+                         (fx= (uihwscanout-last-latched-auth-gen s) (uihwscanout-authority-gen s))
+                         (fx<= sub-id (uihwscanout-last-latched-sub-id s))))
+           (pend1 (del (uihwscanout-pending-subs s) sub-id))
+           (ls (uihwscanout-lock-state s))
+           (fc (uihwsub-frame-class sub)))
+      (cond
+        (sub-reg (record-present-fault s vb-seq latch-serial sub-id now-ms t))
+        ((and stale-gen (fx= (uihwscanout-qstate s) (HW-QSTATE-RUNNING))
+              (not (uihwscanout-pre-fence-flip-used s))
+              (or (fx= ls (HW-LOCK-LOCKING)) (fx= ls (HW-LOCK-UNLOCKING-DISPLAY))))
+         (make-uihwscanout (uihwscanout-boot-id s) (uihwscanout-display-epoch s) (uihwscanout-scanout-gen s)
+           fg (uihwscanout-authority-gen s) ls (uihwscanout-ever-unlocked s) (HW-QSTATE-RUNNING)
+           prod-inc t vb-seq latch-serial sub-id sub-id (map) (uihwsub-authority-gen sub)
+           (uihwscanout-last-submitted-id s) sub-id prod-inc pend1 (uihwscanout-retirable-subs s)
+           (uihwscanout-retired-subs s) t (uihwscanout-fault-times s) (uihwscanout-unaccounted-reject-ms s)
+           nil 0 0 0 (uihwscanout-evidence-gen s) 0 0 0 0 (uihwscanout-recovery-retries s) 0 nil 0
+           (uihwscanout-lock-frame-latched-gen s) (uihwscanout-keystore-barrier-acked-gen s)))
+        (stale-gen (record-present-fault s vb-seq latch-serial sub-id now-ms t))
+        ((and (fx= (uihwscanout-qstate s) (HW-QSTATE-QUARANTINED)) (fx= fc (HW-FC-EMERGENCY)))
+         (make-uihwscanout (uihwscanout-boot-id s) (uihwscanout-display-epoch s) (uihwscanout-scanout-gen s)
+           fg (uihwscanout-authority-gen s) ls (uihwscanout-ever-unlocked s) (HW-QSTATE-QUARANTINED)
+           prod-inc t vb-seq latch-serial sub-id sub-id (map) (uihwscanout-authority-gen s)
+           (uihwscanout-last-submitted-id s) sub-id prod-inc pend1 (uihwscanout-retirable-subs s)
+           (uihwscanout-retired-subs s) t nil 0 t prod-inc latch-serial (uihwscanout-scanout-gen s)
+           (fx+ (uihwscanout-evidence-gen s) 1) 0 0 0 0 (uihwscanout-recovery-retries s) 0 nil 0
+           (uihwscanout-lock-frame-latched-gen s) (uihwscanout-keystore-barrier-acked-gen s)))
+        ((fx= (uihwscanout-qstate s) (HW-QSTATE-RECOVERING))
+         (if (or (not (fx= fc (uihwscanout-recovery-target-class s)))
+                 (not (fx= (uihwsub-recovery-token sub) (uihwscanout-recovery-token s)))
+                 (not (fx= (uihwsub-unlock-token sub) (uihwscanout-recovery-unlock-tok s)))
+                 (fx> now-ms (uihwscanout-recovery-deadline-ms s)))
+           (fault-and-quarantine s vb-seq latch-serial sub-id now-ms nil)
+           (let* ((nlfg (if (and (fx= ls (HW-LOCK-LOCKING)) (fx= fc (HW-FC-LOCK))) fg
+                          (uihwscanout-lock-frame-latched-gen s)))
+                  (kb-ok (fx= (uihwscanout-keystore-barrier-acked-gen s) fg))
+                  (nls (cond ((fx= ls (HW-LOCK-UNLOCKING-DISPLAY)) (HW-LOCK-UNLOCKED))
+                             ((and (fx= ls (HW-LOCK-LOCKING)) (fx= nlfg fg) kb-ok) (lock-settled-state s))
+                             (t ls))))
+             (make-uihwscanout (uihwscanout-boot-id s) (uihwscanout-display-epoch s) (uihwscanout-scanout-gen s)
+               fg (uihwscanout-authority-gen s) nls
+               (or (uihwscanout-ever-unlocked s) (fx= nls (HW-LOCK-UNLOCKED))) (HW-QSTATE-RUNNING)
+               prod-inc t vb-seq latch-serial sub-id sub-id (map) (uihwscanout-authority-gen s)
+               (uihwscanout-last-submitted-id s) sub-id prod-inc pend1 (uihwscanout-retirable-subs s)
+               (uihwscanout-retired-subs s) t nil 0 nil 0 0 0 (fx+ (uihwscanout-evidence-gen s) 1)
+               0 0 0 0 (uihwscanout-recovery-retries s) 0 nil 0 nlfg (uihwscanout-keystore-barrier-acked-gen s)))))
+        (t
+         (let* ((is-tk (or (fx= fc (HW-FC-LOCK)) (fx= fc (HW-FC-NEUTRAL))))
+                (nlfg (if (and (fx= ls (HW-LOCK-LOCKING)) (fx= fc (HW-FC-LOCK))) fg
+                        (uihwscanout-lock-frame-latched-gen s)))
+                (kb-ok (fx= (uihwscanout-keystore-barrier-acked-gen s) fg))
+                (nls (cond ((and (fx= ls (HW-LOCK-LOCKING)) (fx= nlfg fg) kb-ok) (lock-settled-state s))
+                           ((and (fx= ls (HW-LOCK-UNLOCKING-DISPLAY)) (fx= fc (HW-FC-NEUTRAL))) (HW-LOCK-UNLOCKED))
+                           (t ls))))
+           (make-uihwscanout (uihwscanout-boot-id s) (uihwscanout-display-epoch s) (uihwscanout-scanout-gen s)
+             fg (uihwscanout-authority-gen s) nls
+             (or (uihwscanout-ever-unlocked s) (fx= nls (HW-LOCK-UNLOCKED))) (uihwscanout-qstate s)
+             prod-inc t vb-seq latch-serial sub-id sub-id (map) (uihwscanout-authority-gen s)
+             (uihwscanout-last-submitted-id s) sub-id prod-inc pend1 (uihwscanout-retirable-subs s)
+             (uihwscanout-retired-subs s) (or (uihwscanout-pre-fence-flip-used s) is-tk)
+             (uihwscanout-fault-times s) 0 (uihwscanout-takeover-complete s) (uihwscanout-takeover-inc s)
+             (uihwscanout-takeover-serial s) (uihwscanout-takeover-scanout-gen s)
+             (fx+ (uihwscanout-evidence-gen s) 1) (uihwscanout-recovery-token s)
+             (uihwscanout-recovery-unlock-tok s) (uihwscanout-recovery-target-class s)
+             (uihwscanout-recovery-deadline-ms s) (uihwscanout-recovery-retries s)
+             (uihwscanout-reset-terminal-since-ms s) nil 0 nlfg (uihwscanout-keystore-barrier-acked-gen s)))))))
+
+  ;; Process one authenticated P3 ui_host_vblank report: accepts unchanged blanks against last-hw-latched-sub-id,
+  ;; advances vb_seq & custody-pinned-subs on gap faults, and enforces keystore barrier + recovery-target-class.
+  (def os-ui-hw-scanout-vblank ((s UiHwScanout) (prod-inc i64) (vb-seq i64) (latch-serial i64)
+                                (sub-id i64) (now-ms i64)) -> (res/Result UiHwScanout str)
+    (let ((pvb (uihwscanout-vb-seq s)) (pser (uihwscanout-last-latch-serial s)))
+      (cond
+        ((or (not (uihwscanout-producer-baselined s)) (not (fx= prod-inc (uihwscanout-producer-inc s)))
+             (not (valid-nat-p vb-seq)) (not (valid-id-p latch-serial)) (not (valid-nat-p now-ms)))
+         (res/Err "ERR_STALE: vblank from uncertified/stale producer or invalid timestamp"))
+        ((or (fx<= vb-seq pvb) (fx< latch-serial pser)) (res/Err "ERR_STALE: backwards vb_seq / latch_serial"))
+        ((and (fx= latch-serial pser) (fx= sub-id (uihwscanout-last-hw-latched-sub-id s)) (fx> sub-id 0))
+         (res/Ok (make-uihwscanout (uihwscanout-boot-id s) (uihwscanout-display-epoch s) (uihwscanout-scanout-gen s)
+                   (uihwscanout-fence-gen s) (uihwscanout-authority-gen s) (uihwscanout-lock-state s)
+                   (uihwscanout-ever-unlocked s) (uihwscanout-qstate s) prod-inc t vb-seq pser
+                   (uihwscanout-last-latched-sub-id s) sub-id (uihwscanout-custody-pinned-subs s)
+                   (uihwscanout-last-latched-auth-gen s) (uihwscanout-last-submitted-id s)
+                   (uihwscanout-displayed-sub-id s) (uihwscanout-displayed-prod-inc s)
+                   (uihwscanout-pending-subs s) (uihwscanout-retirable-subs s) (uihwscanout-retired-subs s)
+                   (uihwscanout-pre-fence-flip-used s) (uihwscanout-fault-times s)
+                   (uihwscanout-unaccounted-reject-ms s) (uihwscanout-takeover-complete s)
+                   (uihwscanout-takeover-inc s) (uihwscanout-takeover-serial s) (uihwscanout-takeover-scanout-gen s)
+                   (uihwscanout-evidence-gen s) (uihwscanout-recovery-token s) (uihwscanout-recovery-unlock-tok s)
+                   (uihwscanout-recovery-target-class s) (uihwscanout-recovery-deadline-ms s)
+                   (uihwscanout-recovery-retries s) (uihwscanout-reset-terminal-since-ms s)
+                   (uihwscanout-blanked s) (uihwscanout-blank-req-id s)
+                   (uihwscanout-lock-frame-latched-gen s) (uihwscanout-keystore-barrier-acked-gen s))))
+        ((fx= latch-serial pser) (res/Err "ERR_STALE: equal latch_serial with mismatched sub_id"))
+        ((fx> vb-seq (fx+ pvb 1)) (res/Ok (record-present-fault s vb-seq latch-serial sub-id now-ms nil)))
+        ((not (has (uihwscanout-pending-subs s) sub-id))
+         (res/Ok (fault-and-quarantine s vb-seq latch-serial sub-id now-ms nil)))
+        (t (res/Ok (vblank-apply-sub s prod-inc vb-seq latch-serial sub-id now-ms))))))
+
+  ;; Acknowledge scanout buffer retirement ONCE per (prod-inc, auth-gen, sub-id); refuses retirement of
+  ;; displayed-sub-id OR any buffer pinned in custody-pinned-subs until reconciled.
+  (def os-ui-hw-scanout-retire-ack ((s UiHwScanout) (prod-inc i64) (auth-gen i64) (sub-id i64)) -> (res/Result UiHwScanout str)
+    (cond
+      ((and (fx= prod-inc (uihwscanout-displayed-prod-inc s)) (fx= sub-id (uihwscanout-displayed-sub-id s)) (fx> sub-id 0))
+       (res/Err "ERR_STATE: cannot retire currently displayed buffer"))
+      ((has (uihwscanout-custody-pinned-subs s) sub-id)
+       (res/Err "ERR_STATE: cannot retire buffer pinned in scanout custody"))
+      ((not (has (uihwscanout-retirable-subs s) sub-id)) (res/Err "ERR_STALE: unknown or already retired submission"))
+      (t
+       (let ((sub (get (uihwscanout-retirable-subs s) sub-id)))
+         (if (not (and (fx= (uihwsub-producer-inc sub) prod-inc) (fx= (uihwsub-authority-gen sub) auth-gen)))
+           (res/Err "ERR_STALE: retirement identity mismatch")
+           (res/Ok (make-uihwscanout (uihwscanout-boot-id s) (uihwscanout-display-epoch s) (uihwscanout-scanout-gen s)
+                     (uihwscanout-fence-gen s) (uihwscanout-authority-gen s) (uihwscanout-lock-state s)
+                     (uihwscanout-ever-unlocked s) (uihwscanout-qstate s) (uihwscanout-producer-inc s)
+                     (uihwscanout-producer-baselined s) (uihwscanout-vb-seq s) (uihwscanout-last-latch-serial s)
+                     (uihwscanout-last-latched-sub-id s) (uihwscanout-last-hw-latched-sub-id s)
+                     (uihwscanout-custody-pinned-subs s) (uihwscanout-last-latched-auth-gen s)
+                     (uihwscanout-last-submitted-id s) (uihwscanout-displayed-sub-id s)
+                     (uihwscanout-displayed-prod-inc s) (del (uihwscanout-pending-subs s) sub-id)
+                     (del (uihwscanout-retirable-subs s) sub-id) (put (uihwscanout-retired-subs s) sub-id t)
+                     (uihwscanout-pre-fence-flip-used s) (uihwscanout-fault-times s)
+                     (uihwscanout-unaccounted-reject-ms s) (uihwscanout-takeover-complete s)
+                     (uihwscanout-takeover-inc s) (uihwscanout-takeover-serial s) (uihwscanout-takeover-scanout-gen s)
+                     (uihwscanout-evidence-gen s) (uihwscanout-recovery-token s) (uihwscanout-recovery-unlock-tok s)
+                     (uihwscanout-recovery-target-class s) (uihwscanout-recovery-deadline-ms s)
+                     (uihwscanout-recovery-retries s) (uihwscanout-reset-terminal-since-ms s)
+                     (uihwscanout-blanked s) (uihwscanout-blank-req-id s)
+                     (uihwscanout-lock-frame-latched-gen s) (uihwscanout-keystore-barrier-acked-gen s))))))))
+
+  ;; Init-authorized QUARANTINED -> RECOVERING handoff: spends 1 retry on entry (preventing infinite
+  ;; recover->re-quarantine loops), binds recovery-token + unlock-token (UNLOCKING-DISPLAY) & 1,000 ms deadline.
+  (def os-ui-hw-scanout-begin-recovery ((s UiHwScanout) (boot-id i64) (new-disp-ep i64) (scanout-gen i64)
+                                        (fence-gen i64) (rec-tok i64) (unlock-tok i64) (now-ms i64))
+    -> (res/Result UiHwScanout str)
+    (let* ((ls (uihwscanout-lock-state s)) (need-unlock (fx= ls (HW-LOCK-UNLOCKING-DISPLAY)))
+           (tgt-cls (if (or (fx= ls (HW-LOCK-UNLOCKED)) need-unlock) (HW-FC-NEUTRAL) (HW-FC-LOCK))))
+      (cond
+        ((not (fx= (uihwscanout-qstate s) (HW-QSTATE-QUARANTINED))) (res/Err "ERR_STATE: recovery requires QUARANTINED"))
+        ((not (and (uihwscanout-takeover-complete s) (fx= (uihwscanout-takeover-scanout-gen s) (uihwscanout-scanout-gen s))))
+         (res/Err "ERR_STATE: takeover_complete not live for current scanout_gen"))
+        ((fx>= (uihwscanout-recovery-retries s) (HW-RECOVERY-MAX-RETRIES)) (res/Err "ERR_LIMIT: recovery retry budget exhausted"))
+        ((and need-unlock (not (valid-id-p unlock-tok))) (res/Err "ERR_RIGHTS: UNLOCKING-DISPLAY recovery needs unlock token"))
+        ((not (and (fx= boot-id (uihwscanout-boot-id s)) (fx= scanout-gen (uihwscanout-scanout-gen s))
+                   (fx= fence-gen (uihwscanout-fence-gen s)) (fx> new-disp-ep (uihwscanout-display-epoch s))
+                   (valid-id-p rec-tok) (valid-nat-p now-ms)))
+         (res/Err "ERR_ARG: recovery handoff identity mismatch"))
+        (t
+         (res/Ok (make-uihwscanout boot-id new-disp-ep scanout-gen fence-gen (fx+ (uihwscanout-authority-gen s) 1)
+                   ls (uihwscanout-ever-unlocked s) (HW-QSTATE-RECOVERING) (uihwscanout-producer-inc s)
+                   (uihwscanout-producer-baselined s) (uihwscanout-vb-seq s) (uihwscanout-last-latch-serial s)
+                   (uihwscanout-last-latched-sub-id s) (uihwscanout-last-hw-latched-sub-id s)
+                   (uihwscanout-custody-pinned-subs s) (uihwscanout-last-latched-auth-gen s)
+                   (uihwscanout-last-submitted-id s) (uihwscanout-displayed-sub-id s)
+                   (uihwscanout-displayed-prod-inc s) (uihwscanout-pending-subs s) (uihwscanout-retirable-subs s)
+                   (uihwscanout-retired-subs s) t nil 0 nil 0 0 0 (fx+ (uihwscanout-evidence-gen s) 1)
+                   rec-tok (if need-unlock unlock-tok 0) tgt-cls (fx+ now-ms (HW-RECOVERY-LATCH-MS))
+                   (fx+ (uihwscanout-recovery-retries s) 1) 0 nil 0
+                   (uihwscanout-lock-frame-latched-gen s) (uihwscanout-keystore-barrier-acked-gen s)))))))
+
+  ;; Clear recovery retry counter ONLY after 2,000 ms of continuous frontiers_usable=t in RUNNING.
+  (def os-ui-hw-scanout-tick-reset-terminal ((s UiHwScanout) (now-ms i64) (frontiers-usable bool)) -> UiHwScanout
+    (cond
+      ((or (not (fx= (uihwscanout-qstate s) (HW-QSTATE-RUNNING))) (not (valid-id-p now-ms))) s)
+      ((not frontiers-usable) (sc-with-reset s (uihwscanout-recovery-retries s) 0 (uihwscanout-blanked s) 0))
+      ((fx= (uihwscanout-reset-terminal-since-ms s) 0)
+       (sc-with-reset s (uihwscanout-recovery-retries s) now-ms (uihwscanout-blanked s) 0))
+      ((fx< now-ms (uihwscanout-reset-terminal-since-ms s)) s)
+      ((fx>= (fx- now-ms (uihwscanout-reset-terminal-since-ms s)) (HW-RESET-TERMINAL-MS))
+       (sc-with-reset s 0 0 (uihwscanout-blanked s) 0))
+      (t s)))
+
+  ;; Arm a blank request in QUARANTINED (refused if a panel-only privacy indicator is required).
+  (def os-ui-hw-scanout-request-blank ((s UiHwScanout) (req-indicators-empty bool) (hw-led-qualified bool)
+                                       (req-id i64)) -> (res/Result UiHwScanout str)
+    (cond
+      ((not (fx= (uihwscanout-qstate s) (HW-QSTATE-QUARANTINED))) (res/Err "ERR_STATE: blanking requires QUARANTINED"))
+      ((not (or req-indicators-empty hw-led-qualified)) (res/Err "ERR_RIGHTS: blanking forbidden for panel-only indicator"))
+      ((not (valid-id-p req-id)) (res/Err "ERR_ARG: invalid blank request id"))
+      (t (res/Ok (sc-with-reset s (uihwscanout-recovery-retries s) 0 nil req-id)))))
+
+  ;; Complete qualified hardware blanking once matching live blank-req-id & monotonic serial; clears displayed & custody.
+  (def os-ui-hw-scanout-blank ((s UiHwScanout) (req-id i64) (blank-serial i64)) -> (res/Result UiHwScanout str)
+    (cond
+      ((or (not (fx= (uihwscanout-qstate s) (HW-QSTATE-QUARANTINED)))
+           (fx= (uihwscanout-blank-req-id s) 0) (not (fx= req-id (uihwscanout-blank-req-id s))))
+       (res/Err "ERR_STALE: blank-complete does not match live blank request"))
+      ((or (not (valid-id-p blank-serial)) (fx<= blank-serial (uihwscanout-last-latch-serial s)))
+       (res/Err "ERR_STALE: invalid or non-monotonic blank serial"))
+      (t
+       (res/Ok (make-uihwscanout (uihwscanout-boot-id s) (uihwscanout-display-epoch s) (uihwscanout-scanout-gen s)
+                 (uihwscanout-fence-gen s) (uihwscanout-authority-gen s) (uihwscanout-lock-state s)
+                 (uihwscanout-ever-unlocked s) (HW-QSTATE-QUARANTINED) (uihwscanout-producer-inc s)
+                 (uihwscanout-producer-baselined s) (uihwscanout-vb-seq s) blank-serial 0 0 (map) 0
+                 (uihwscanout-last-submitted-id s) 0 0 (uihwscanout-pending-subs s) (uihwscanout-retirable-subs s)
+                 (uihwscanout-retired-subs s) t nil 0 t (uihwscanout-producer-inc s) blank-serial
+                 (uihwscanout-scanout-gen s) (fx+ (uihwscanout-evidence-gen s) 1) 0 0 0 0
+                 (uihwscanout-recovery-retries s) 0 t 0
+                 (uihwscanout-lock-frame-latched-gen s) (uihwscanout-keystore-barrier-acked-gen s))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. P7 EV-L Input Sequencer, Watermark, Resync & Timed One-Shot SAK Bridge
+  ;; ---------------------------------------------------------------------------
+)

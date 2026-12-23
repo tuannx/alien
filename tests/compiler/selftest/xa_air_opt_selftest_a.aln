@@ -2926,6 +2926,144 @@
                      (fx= (get lpm 0) 2) (fx= (get lpm 1) 2) (fx= (get lpm 2) 3))))
     (and kv-ok gv-ok lf-ok)))
 
+;; Build `k` AIR-H loop functions emitting deterministic `-O2` loop-vec opt-notes for small-module schedule parity testing.
+(def- xa-air-opt-st-w6-mk-fns ((i i64) (n i64) acc)
+  (if (fx>= i n)
+    (string-join (reverse acc) "\n")
+    (let ((nm (cat "w6_lp_" (str i))))
+      (xa-air-opt-st-w6-mk-fns (fx+ i 1) n
+        (cons (cat "  (func " nm " ((v val) (n i64)) -> (i64)\n"
+                   "    (attrs (effects trap div) loop-opt)\n"
+                   "    (block e ((v val) (n i64)) (jump (h (i 0) (i 0))))\n"
+                   "    (block h ((k i64) (acc i64)) (attrs loop-header)\n"
+                   "      (= (c b1) (l.ge k n)) (br c done body))\n"
+                   "    (block body ()\n"
+                   "      (= (kv val) (l.box.fix k))\n"
+                   "      (= (el val) (h.vec.ref v kv))\n"
+                   "      (= (ev i64) (h.unbox.fix el))\n"
+                   "      (= (na i64) (l.add acc ev))\n"
+                   "      (= (nk i64) (l.add k (i 1)))\n"
+                   "      (jump (h nk na)))\n"
+                   "    (block done () (ret acc)))\n")
+              acc)))))
+
+;; Compute exact post-inlining/post-certification live weight `tot-w` of AIR-H module `hmod` (matching `par-small-sched-on`).
+(def- xa-air-opt-st-w6-tot-w (hmod) -> i64
+  (let* ((rh1 (xa-air-opt-h-inline-mod-on hmod nil))
+         (md (xa-air-mod-data rh1))
+         (dk0 (xa-f64v-tag-dk (xa-air-h2l-build-data-kinds md (map)) (xa-air-mod-funcs rh1)))
+         (wcr (xa-air-wproof-certify-fns-opt (xa-air-mod-funcs rh1) dk0)))
+    (nth 2 (xa-air-opt-par-tag-all (car wcr) 0 nil 0))))
+
+;; Verify `xa-air-m4b-opt-hmod-par-small-sched-on` produces non-empty identical opt-notes and identical AIR-L IR across
+;; `'seq`, `'par`, and `nil` schedules on `hmod`.
+(def- xa-air-opt-st-w6-sched-eq-p (hmod) -> bool
+  (let* ((r-seq (xa-air-m4b-opt-hmod-par-small-sched-on hmod nil t nil nil nil t 'seq))
+         (r-par (xa-air-m4b-opt-hmod-par-small-sched-on hmod nil t nil nil nil t 'par))
+         (r-nil (xa-air-m4b-opt-hmod-par-small-sched-on hmod nil t nil nil nil t nil))
+         (ev-seq (nth 2 r-seq)) (ev-par (nth 2 r-par)) (ev-nil (nth 2 r-nil))
+         (ir-seq (xa-air-print-mod (nth 0 r-seq)))
+         (ir-par (xa-air-print-mod (nth 0 r-par)))
+         (ir-nil (xa-air-print-mod (nth 0 r-nil))))
+    (and (pairp ev-seq)
+         (equal ev-seq ev-par)
+         (equal ev-seq ev-nil)
+         (equal ir-seq ir-par)
+         (equal ir-seq ir-nil))))
+
+;; Regression for W6 dom-prop `case (byte op 2)` arm 115: verifies `(l.shr v (i 3))` still CSEs to 1 `l.shr`.
+(def xa-air-opt-st-w6-dp-lshr-cse-p () -> bool
+  (let* ((src (cat "(air-module w6_dp_lshr\n"
+                   "  (func f ((x i64)) -> (i64)\n"
+                   "    (attrs loop-opt)\n"
+                   "    (block e ((x i64))\n"
+                   "      (= (a i64) (l.shr x (i 3)))\n"
+                   "      (= (b i64) (l.shr x (i 3)))\n"
+                   "      (= (s i64) (l.add a b))\n"
+                   "      (ret s))))\n"))
+         (p (xa-air-parse-str src))
+         (f (if (xa-air-err-p p) nil (xa-air-opt-l-dom-prop-fn (car (xa-air-mod-funcs (cdr p)))))))
+    (and (not (null f)) (fx= (xa-air-opt-st-count-op f "l.shr") 1))))
+
+;; Tag every `__pwf` twin in `fns` with compiler-internal `"mod-local"` attribute (reserved in text parser).
+(def- xa-air-opt-st-w6-tag-pwf-ml (fns acc)
+  (if (null fns) (reverse acc)
+    (let* ((f (car fns)) (nm (xa-air-fn-name f)) (n (len nm))
+           (f1 (if (and (fx>= n 5) (string-eq-at nm (fx- n 5) "__pwf"))
+                 (xa-air-mk-fn nm (xa-air-fn-params f) (xa-air-fn-rets f)
+                   (xa-air-fn-effects f) (xa-air-fn-caps f) (xa-air-fn-blocks f)
+                   (xa-air-fn-valtbl f) (xa-air-fn-valord f) (xa-air-fn-blkidx f)
+                   (cons "mod-local" (xa-air-fn-attrs f)))
+                 f)))
+      (xa-air-opt-st-w6-tag-pwf-ml (cdr fns) (cons f1 acc)))))
+
+;; Emit `k` interleaved `(unbudgeted loop, ptw_sb wrapper, __pwf loop twin)` triples whose `(v val (fix))` loop param
+;; triggers `xa-air-opt-r3-fix-i32-param-fn` (`f1b != f0`) inside `r2post` (untouched by Step-1 R3) and whose two entry
+;; `l.ult` checks make `xa-air-opt-bw-fn-on` emit a named `"bw"` opt-note from BOTH `pmap-vec` partitions.
+(def- xa-air-opt-st-w6-mk-r2p-fns ((i i64) (k i64) acc)
+  (if (fx>= i k) (string-join (reverse acc) "")
+    (let* ((s (str i))
+           (lp (cat "    (block e ((x i64) (y i64)) (= (c0 b1) (l.ult x (i 100))) (br c0 e2 d))\n"
+                    "    (block e2 () (= (c1 b1) (l.ult y (i 50))) (br c1 lp0 d))\n"
+                    "    (block lp0 () (= (v0 val) (l.fix.word (i 0))) (jump (lh v0 x)))\n"
+                    "    (block lh ((v val (fix)) (k i64)) (attrs loop-header) (= (cc b1) (l.ge k y)) (br cc d b))\n"
+                    "    (block b () (= (nk i64) (l.add k (i 1))) (jump (lh v nk)))\n"
+                    "    (block d () (ret x)))\n"))
+           (chunk (cat "  (func w6_u" s " ((x i64) (y i64)) -> (i64) (attrs (effects div) loop-opt)\n" lp
+                       "  (func w6_b" s " ((x i64) (y i64)) -> (i64) (attrs (effects div))\n"
+                       "    (block ptw_sb ((x i64) (y i64)) (tailcall (sym w6_b" s "__pwf) x y)))\n"
+                       "  (func w6_b" s "__pwf ((x i64) (y i64)) -> (i64) (attrs (effects div) loop-opt)\n" lp)))
+      (xa-air-opt-st-w6-mk-r2p-fns (fx+ i 1) k (cons chunk acc)))))
+
+;; Extract named `"bw"` opt-note function names in chronological emission order (`xa-on-cat` stores newest-first).
+(def- xa-air-opt-st-w6-bw-names (evs acc)
+  (if (null evs) acc
+    (let ((e (car evs)))
+      (xa-air-opt-st-w6-bw-names (cdr evs)
+        (if (and (vecp e) (eq (vec-ref e 0) 'N) (equal (vec-ref e 2) "bw")) (cons (vec-ref e 1) acc) acc)))))
+
+;; Build expected alternating weave order `("w6_u0" "w6_b0__pwf" ... "w6_u<k-1>" "w6_b<k-1>__pwf")`.
+(def- xa-air-opt-st-w6-want-bw-ord ((i i64) (k i64) acc)
+  (if (fx>= i k) (reverse acc)
+    (let ((s (str i)))
+      (xa-air-opt-st-w6-want-bw-ord (fx+ i 1) k (cons (cat "w6_b" s "__pwf") (cons (cat "w6_u" s) acc))))))
+
+;; Regression for W6 `xa-air-m4b-r2p-weave-ord`: builds 9 interleaved unbudgeted loop fns + 9 budgeted `ptw_sb`/`__pwf`
+;; `"mod-local"` twins, asserts BOTH actual production `pmap-vec` dispatch decisions via `xa-air-m4b-r2p-mod-sched-on-info`
+;; (`'par` fires both partitions, `'seq` runs both sequentially), exact alternating 18-event weave order, and AIR-L parity.
+(def xa-air-opt-st-w6-r2p-weave-p () -> bool
+  (let ((p (xa-air-parse-str (cat "(air-module w6_r2p_weave\n" (xa-air-opt-st-w6-mk-r2p-fns 0 9 nil) ")\n"))))
+    (if (xa-air-err-p p) nil
+      (let* ((fns (xa-air-opt-st-w6-tag-pwf-ml (xa-air-mod-funcs (cdr p)) nil))
+             (rsi (xa-air-m4b-r2p-mod-sched-on-info fns nil nil 16 t t))
+             (rpi (xa-air-m4b-r2p-mod-sched-on-info fns nil nil 16 nil t))
+             (rs (nth 0 rsi)) (rp (nth 0 rpi))
+             (want-ord (xa-air-opt-st-w6-want-bw-ord 0 9 nil)))
+        (and (not (nth 1 rsi))
+             (not (nth 2 rsi))
+             (nth 1 rpi)
+             (nth 2 rpi)
+             (equal (xa-air-opt-st-w6-bw-names (xa-on-e rs t) nil) want-ord)
+             (equal (xa-on-e rs t) (xa-on-e rp t))
+             (equal (xa-air-print-mod (xa-air-mk-mod "w" nil (xa-on-v rs t) nil))
+                    (xa-air-print-mod (xa-air-mk-mod "w" nil (xa-on-v rp t) nil))))))))
+
+;; Regression for W6 small-module `pmap-vec` live-weight gate: verifies `'seq == 'par == nil` opt-notes and AIR-L IR
+;; parity on multi-function AIR-H modules straddling the exact post-inlining/post-certification `tot-w = 500` threshold.
+(def xa-air-opt-st-w6-par-small-sched-on-p () -> bool
+  (let* ((p-lo (xa-air-parse-str (cat "(air-module w6_sched_lo\n" (xa-air-opt-st-w6-mk-fns 0 10 nil) ")\n")))
+         (p-hi (xa-air-parse-str (cat "(air-module w6_sched_hi\n" (xa-air-opt-st-w6-mk-fns 0 56 nil) ")\n")))
+         (m-lo (if (xa-air-err-p p-lo) nil (cdr p-lo)))
+         (m-hi (if (xa-air-err-p p-hi) nil (cdr p-hi))))
+    (if (or (null m-lo) (null m-hi))
+      nil
+      (let ((w-lo (xa-air-opt-st-w6-tot-w m-lo))
+            (w-hi (xa-air-opt-st-w6-tot-w m-hi)))
+        (and (fx< w-lo 500)
+             (fx>= w-hi 500)
+             (xa-air-opt-st-w6-sched-eq-p m-lo)
+             (xa-air-opt-st-w6-sched-eq-p m-hi))))))
+
 ;; Regressions for 05712de25 AIR passes: (1) dom-prop must not alias raw-struct `vec` across `rt_b_vec_set` into `s104:`/`vl:`,
 ;; and (2) PWF straight-line store-chain fusion must rewrite `(len-of vj1)` facts on cloned instructions to `v0`.
 (def xa-air-opt-r496-selftest ()
@@ -2989,6 +3127,9 @@
               (xa-air-opt-licm-st-check rg-ok "c3-sl-loop-retguard-fix-kept")
               (xa-air-opt-licm-st-check (xa-air-opt-r2-st-guards-p) "r2-trm-width-and-r3-sink-refine")
               (xa-air-opt-licm-st-check (xa-air-opt-pwf-dom-linear-st-p) "pwf-da-dp-vol-chk-root0")
-              (xa-air-opt-licm-st-check (xa-air-opt-p0-audit-st-p) "p0-kv-gvn-listform-audit-guards"))
+              (xa-air-opt-licm-st-check (xa-air-opt-p0-audit-st-p) "p0-kv-gvn-listform-audit-guards")
+              (xa-air-opt-licm-st-check (xa-air-opt-st-w6-par-small-sched-on-p) "w6-par-small-sched-on-opt-notes-parity")
+              (xa-air-opt-licm-st-check (xa-air-opt-st-w6-dp-lshr-cse-p) "w6-dp-lshr-cse")
+              (xa-air-opt-licm-st-check (xa-air-opt-st-w6-r2p-weave-p) "w6-r2p-weave-ord-parity"))
         nil)
       (xa-air-opt-l-c3-selftest))))

@@ -12,23 +12,17 @@ theorem alignUp256_mod (n : Nat) : alignUp256 n % 256 = 0 := by
   unfold alignUp256; exact Nat.mul_mod_left _ _
 
 theorem alignUp256_ge (n : Nat) : n ≤ alignUp256 n := by
-  unfold alignUp256
-  have h1 := Nat.div_add_mod (n + 255) 256
-  have h2 := Nat.mod_lt (n + 255) (show 0 < 256 by omega)
-  omega
+  simp [alignUp256] <;> omega
 
 theorem alignUp256_lt (n : Nat) : alignUp256 n < n + 256 := by
-  unfold alignUp256
-  have h1 := Nat.div_add_mod (n + 255) 256
-  omega
+  simp [alignUp256] <;> omega
 
 theorem alignUp256_mono {a b : Nat} (h : a ≤ b) : alignUp256 a ≤ alignUp256 b := by
   unfold alignUp256
   exact Nat.mul_le_mul_right 256 (Nat.div_le_div_right (by omega))
 
 theorem alignUp256_of_aligned {n : Nat} (h : n % 256 = 0) : alignUp256 n = n := by
-  have h1 := alignUp256_ge n; have h2 := alignUp256_lt n; have h3 := alignUp256_mod n
-  omega
+  simp [alignUp256] <;> omega
 
 theorem alignUp256_idem (n : Nat) : alignUp256 (alignUp256 n) = alignUp256 n :=
   alignUp256_of_aligned (alignUp256_mod n)

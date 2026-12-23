@@ -1,6 +1,6 @@
 # AlienTouch Protocol & Layout Engine v2 Wiring Design
 
-**Status:** Wave 13B Design - Rev 5 (UNANIMOUS 3-way review convergence per `docs/design-review.md`)
+**Status:** Wave 13B Design - Rev 5 (approved per `docs/design-review.md`)
 **Scope:** End-to-end wiring of Layout Engine v2 (`flex-wrap`, `align-content`, RTL/Bidi) into `touch.ui`/`touch.dsl`/`touch.fe`/`touch.layout` and `ext/touch/core/am_{val,aot_rt,vm,layout}.*`, plus `AMBS v2` multi-chunk (`CONTINUES`) host transport across iOS, Android, and Web/Wasm32, plus Lean 4 formal verification expansion (`135 -> 153`).
 **Non-goals:** Zero changes to core `src/` compiler files, zero cryptography, zero desktop scope, zero growth to `AM_SLAB_WIDGET` or `sizeof(AmLayoutStyle)`.
 
@@ -44,7 +44,7 @@ layout_flags_valid(f) :=
 - Existing compiled `AMBC v1`, C11 AOT, Direct ARM64 AOT, and Direct Wasm32 AOT apps pass either `nil` (`default-style`) or a 17-element `vec` (`AM_VN_STYLE_FIELDS = 17`) to `MAKE_VNODE`.
 - `vn_parse_style` (`ext/touch/core/am_vm.c`) accepts:
   - `AM_NIL` -> `vn_default_style` (`layout_flags = 0`)
-  - `n == 17` -> legacy v1 style (`layout_flags = 0`, 100% backward compatible)
+  - `n == 17` -> legacy v1 style (`layout_flags = 0`, backward compatible)
   - `n == 18` -> Layout v2 style where `el[17]` is decoded into signed `int64_t v` via `am_val_get_i64` and validated strictly as `v >= 0 && v <= 63` (preventing negative signed-to-unsigned wrap) AND `(v & 3) <= 2 && ((v >> 2) & 7) <= 5` **before** casting to `uint8_t`; any out-of-range value or reserved bit fails closed with `AM_ERR_INVALID`.
 - `touch.fe` (`lib/touch/fe.aln`) extends `make-style` to accept `17` or `18` args and adds pure builtin helper `pack-layout-flags (wrap align-content rtl)`. No new `AMBC v1` opcodes, no new `AMBP v1` opcodes, and zero ABI changes across `bc_emit.aln`, `aot_c11_emit.aln`, `aot_arm64*.aln`, or `aot_wasm32*.aln`.
 
@@ -55,13 +55,21 @@ All coordinates remain exact `q4` signed 32-bit integers (`1/16 pt`) bounded by 
 1. **Fast path (`layout_flags == 0`):** zero behavioral change from v1 (0 extra work, 0 extra scratch, byte-exact existing `AMBP` output across all existing apps and tests).
 2. **Multi-line `flex-wrap` (`flex_wrap != AM_FLEX_NOWRAP`) - Zero Stale-Height Two-Pass Ordering:**
    - **`AM_VIEW_HSTACK` with wrap (horizontal lines against `inner_w`):**
-     - **Pass 1 (`lay_assign_w`) - Finalize wrapped line widths & persist line boundaries BEFORE height measurement:** Because `W` (hence `inner_w = max(0, W - pad_left - pad_right)`) and every child's clamped main basis/intrinsic width + `flex_grow`/`flex_shrink` are already known in Pass 1, Pass 1 greedily partitions children into lines against `inner_w` (using original unclamped bases), runs `am_flex_resolve` per line to determine each child's **exact final width `cw`** (storing `c->w = cw` and invoking `lay_assign_w(child, cw)`), AND persists each child's Pass-1 line index (`L->aux[c].wrap_line`) and the parent's line count (`L->aux[idx].wrap_line_count`) in the per-turn `Lay.aux` array!
-     - **Pass 2 (`lay_intrinsic_h` & `lay_assign_h`) - Reuse persisted Pass-1 line boundaries:** Neither `lay_intrinsic_h` nor `lay_assign_h` ever re-partitions children by their shrunk `c->w` (preventing e.g. `[120, 30]` shrunk to `[70, 30]` from merging onto one line). Both stages iterate the exact persisted Pass-1 line ranges `(wrap_line == 0 .. wrap_line_count - 1)`, computing each line's cross height (`max(c->h)`), `justify-content` `x` offsets per line via `am_flex_positions` on the finalized `c->w`, and `align-content` (`START`, `CENTER`, `END`, `SPACE_BETWEEN`, `SPACE_AROUND`, `STRETCH`) `y` offsets + `WRAP_REVERSE` cross-axis ordering. For `auto`-height `HSTACK`, `lay_intrinsic_h` returns exact `sum(line_h) + (nlines - 1) * gap + pad_top + pad_bot`.
+     - **Pass 1 (`lay_assign_w`) - Finalize wrapped line widths & persist line boundaries BEFORE height measurement:** `W` (hence `inner_w = max(0, W - pad_left - pad_right)`) and every child's clamped main basis/intrinsic width + `flex_grow`/`flex_shrink` are already known in Pass 1.
+       Pass 1 greedily partitions children into lines against `inner_w` (using original unclamped bases) and runs `am_flex_resolve` per line to determine each child's **exact final width `cw`** (storing `c->w = cw` and invoking `lay_assign_w(child, cw)`).
+       It persists each child's Pass-1 line index (`L->aux[c].wrap_line`) and the parent's line count (`L->aux[idx].wrap_line_count`) in the per-turn `Lay.aux` array.
+     - **Pass 2 (`lay_intrinsic_h` & `lay_assign_h`) - Reuse persisted Pass-1 line boundaries:** Neither `lay_intrinsic_h` nor `lay_assign_h` ever re-partitions children by their shrunk `c->w` (preventing e.g. `[120, 30]` shrunk to `[70, 30]` from merging onto one line).
+       Both stages iterate the exact persisted Pass-1 line ranges `(wrap_line == 0 .. wrap_line_count - 1)`, computing each line's cross height (`max(c->h)`), per-line `justify-content` `x` offsets via `am_flex_positions` on the finalized `c->w`, and `align-content` (`START`, `CENTER`, `END`, `SPACE_BETWEEN`, `SPACE_AROUND`, `STRETCH`) `y` offsets + `WRAP_REVERSE` cross-axis ordering.
+       For `auto`-height `HSTACK`, `lay_intrinsic_h` returns exact `sum(line_h) + (nlines - 1) * gap + pad_top + pad_bot`.
    - **`AM_VIEW_VSTACK` with wrap (vertical columns against `inner_h`):**
      - **Deterministic constraint rule (no chicken-and-egg, no width mutation in Pass 2):** A `VSTACK` wraps into multiple vertical columns **only when its height is explicitly constrained** (`s->h_q4 >= 0`, so `inner_h = max(0, H - pad_top - pad_bot)` is fixed in Pass 2).
      - When `s->h_q4 < 0` (`auto` height), `VSTACK` deterministically degrades to single-column `AM_FLEX_NOWRAP`.
-     - When `s->h_q4 >= 0`, Pass 1 resolves each child's final width `cw` (its clamped intrinsic/explicit width within `inner_w`) without modifying widths in Pass 2; Pass 2 runs the inline vertical column wrapper in `ext/touch/core/am_layout.c` (mirroring `lib/touch/layout_v2.aln` `flex-wrap-layout` with `is_column = true`, `main_size = inner_h`, `cross_size = inner_w`), resolving vertical `flex_grow`/`flex_shrink` + `justify-content` per column and horizontal `align-content` + `WRAP_REVERSE` across columns (never changing any child's Pass-1 width `cw`, keeping wrapped text heights 100% consistent!).
-   - **Scratch arena safety & inductive invariant:** Forward (`fwd_used`) and backward (`back_used`) allocations in `app->layout_scratch` maintain the inductive invariant `fwd_used + back_used <= L->scratch_cap` (base case: `0 + 0 <= cap`; every allocation checks `need > L->scratch_cap - fwd_used - back_used` before advancing either cursor, guaranteeing subtraction never underflows and forward/backward slices never overlap -> fail-closed `AM_ERR_OOM`). Work units (`O(n)`) are charged via `lay_charge` (`AM_ERR_FUEL`).
+     - When `s->h_q4 >= 0`:
+       - Pass 1 resolves each child's final width `cw` (its clamped intrinsic/explicit width within `inner_w`).
+       - Pass 2 runs the inline vertical column wrapper in `ext/touch/core/am_layout.c` (mirroring `lib/touch/layout_v2.aln` `flex-wrap-layout` with `is_column = true`, `main_size = inner_h`, `cross_size = inner_w`).
+         It resolves vertical `flex_grow`/`flex_shrink` + `justify-content` per column and horizontal `align-content` + `WRAP_REVERSE` across columns without modifying any child's Pass-1 width `cw`, keeping wrapped text heights consistent.
+   - **Scratch arena safety & inductive invariant:** Forward (`fwd_used`) and backward (`back_used`) allocations in `app->layout_scratch` maintain the inductive invariant `fwd_used + back_used <= L->scratch_cap` (base case: `0 + 0 <= cap`).
+     Every allocation returns `AM_ERR_OOM` (fail-closed) when `need > L->scratch_cap - fwd_used - back_used` and advances the cursor otherwise, so the subtraction never underflows and forward/backward slices never overlap. Work units (`O(n)`) are charged via `lay_charge` (`AM_ERR_FUEL`).
    - **Zero-line and single-line boundary safety:** `n == 0` emits `0` lines and `0` cross extent; `SPACE_BETWEEN` with `nlines <= 1` places line 0 at `0` without dividing by `(nlines - 1)`; `SPACE_AROUND` with `nlines == 0` returns immediately without dividing by `nlines`.
 3. **Single-Pass Horizontal RTL Mirroring (`dir == AM_DIR_RTL`) - Zero Double-Swap:**
    - Children are always laid out in **logical coordinates** first using `pad_start = s->pad_left_q4` and `pad_end = s->pad_right_q4`, so a start-aligned child begins at `x_log = pad_start`.
@@ -86,15 +94,17 @@ Wave 13B wires `AMBS v2` end-to-end into all three platform hosts without modify
 ### 2.1 Shared Watermark, Envelope-vs-AMBP Binding & Two-Phase Atomic Apply
 
 Each host owns one bounded reassembly buffer (`AMBS_HOST_CAP = 65536 B`), one `AmAmbpStreamReader`, and two monotonic tuples shared with direct single-buffer `AMBP v1` apply:
-- **Applied watermark:** `(applied_epoch, applied_seq, has_applied)` - updated **only after** native reconciliation succeeds (`AM_OK`), whether triggered by direct `AMBP` apply or completed `AMBS` apply!
+- **Applied watermark:** `(applied_epoch, applied_seq, has_applied)` - updated **only after** native reconciliation succeeds (`AM_OK`), whether triggered by direct `AMBP` apply or completed `AMBS` apply.
 - **In-flight watermark:** `(inflight_epoch, inflight_seq, has_inflight)` - active while chunks `0 .. chunk_count - 2` have been accepted and the stream is neither complete nor aborted.
 - **Effective admission watermark:** `wm = max(applied, inflight)` (comparing lexicographically on `(epoch, seq)` when both are present).
 
 Strict universal monotonic ordering law (zero same-epoch rollback loopholes):
-Every accepted frame (whether `FULL_RESET` or incremental, and whether delivered via `AMBS` or direct `AMBP`) MUST satisfy strict lexicographic monotonicity **`(epoch, seq) > watermark`**, i.e., `epoch > wm.epoch || (epoch == wm.epoch && seq > wm.seq)`. Any full reset that restarts `frame_seq = 0` MUST increment `view_epoch` (`epoch > wm.epoch`); a same-epoch `FULL_RESET` MUST carry a strictly newer `frame_seq > wm.seq`. Consequently `(applied_epoch, applied_seq)` is strictly monotonic for the entire lifetime of a host, so a delayed pre-reset frame can NEVER be replayed.
+Every accepted frame (whether `FULL_RESET` or incremental, and whether delivered via `AMBS` or direct `AMBP`) MUST satisfy strict lexicographic monotonicity **`(epoch, seq) > watermark`**, i.e., `epoch > wm.epoch || (epoch == wm.epoch && seq > wm.seq)`.
+Any full reset that restarts `frame_seq = 0` MUST increment `view_epoch` (`epoch > wm.epoch`); a same-epoch `FULL_RESET` MUST carry a strictly newer `frame_seq > wm.seq`.
+Consequently `(applied_epoch, applied_seq)` is strictly monotonic for the entire lifetime of a host, so a delayed pre-reset frame can NEVER be replayed.
 
 1. **`chunk_idx == 0` admission (protects both applied AND in-flight frames):**
-   - If either `has_applied` or `has_inflight` is set, require `(h.view_epoch, h.frame_seq) > wm` strictly (rejecting stale frames, duplicate chunk-0 retries, same-epoch lower-seq resets, and out-of-order frames like seq 11 while seq 12 is in flight -> fail-closed `AM_ERR_RELOAD_SEQ` without disturbing the active stream!).
+   - If either `has_applied` or `has_inflight` is set, require `(h.view_epoch, h.frame_seq) > wm` strictly (rejecting stale frames, duplicate chunk-0 retries, same-epoch lower-seq resets, and out-of-order frames like seq 11 while seq 12 is in flight -> fail-closed `AM_ERR_RELOAD_SEQ` without disturbing the active stream).
    - Only after passing admission does chunk 0 reset `AmAmbpStreamReader`, record `chunk0_flags = h.flags`, set `has_inflight = true` with `(h.view_epoch, h.frame_seq)`, and copy chunk 0 payload.
 2. **Continuation chunks `0 < chunk_idx < chunk_count` (not a new admission):**
    - Continuations match the already-admitted in-flight tuple (`has_inflight == true`, exact `(view_epoch, frame_seq, chunk_count)`, `chunk_idx == expected`, `AMBS_FLAG_FULL_RESET == 0`, and `AMBS_FLAG_CONTINUES == (chunk_idx + 1 < chunk_count)`). Any error sets `reader.aborted = true`, clears `has_inflight`, and returns negative `AmStatus` with zero native mutations.
@@ -106,9 +116,10 @@ Every accepted frame (whether `FULL_RESET` or incremental, and whether delivered
      - Strict freshness against `applied` at completion time: if `has_applied`, require `(reader.view_epoch, reader.frame_seq) > (applied_epoch, applied_seq)` strictly.
    - Any mismatch or stale frame aborts fail-closed (`AM_ERR_INVALID` / `AM_ERR_RELOAD_SEQ`), clears `has_inflight`, touches zero native views, and leaves `(applied_epoch, applied_seq)` unchanged.
 4. **Two-Phase Validate-Before-Mutate Atomicity:**
-   - Every host reconciler (`am_ios_apply_patch`, `AlienViewReconciler.apply`, `am_web_reconciler.apply`) validates the **entire** `AMBP` op stream in a read-only pass (checking header, `op_count`, exact byte consumption, every opcode/prop/bounds) **before** executing any native UIKit/Android/DOM mutation. A stream with valid leading ops (e.g., `OP_CREATE`) followed by a malformed trailing op MUST fail closed with `AM_ERR_INVALID` and **zero native view mutations**, leaving `(applied_epoch, applied_seq)` unchanged.
+   - Every host reconciler (`am_ios_apply_patch`, `AlienViewReconciler.apply`, `am_web_reconciler.apply`) validates the **entire** `AMBP` op stream in a read-only pass (checking header, `op_count`, exact byte consumption, every opcode/prop/bounds) **before** executing any native UIKit/Android/DOM mutation.
+     A stream with valid leading ops (e.g., `OP_CREATE`) followed by a malformed trailing op MUST fail closed with `AM_ERR_INVALID` and **zero native view mutations**, leaving `(applied_epoch, applied_seq)` unchanged.
 5. **Direct `AMBP` Admission Against `wm = max(applied, inflight)`, Watermark Commit & In-Flight Invalidation:**
-   - Direct single-buffer `AMBP` apply enforces the **exact same universal admission law** against `wm = max(applied, inflight)`: when either `has_applied` or `has_inflight` is true, require `(bp_epoch, bp_seq) > wm` strictly (rejecting stale frames, same-epoch lower-seq resets, AND out-of-order direct frames such as direct `(7, 11)` while `AMBS` `(7, 12)` is in flight with `AM_ERR_RELOAD_SEQ`, touching zero native views and leaving the active `(7, 12)` stream intact!).
+   - Direct single-buffer `AMBP` apply enforces the **exact same universal admission law** against `wm = max(applied, inflight)`: when either `has_applied` or `has_inflight` is true, require `(bp_epoch, bp_seq) > wm` strictly (rejecting stale frames, same-epoch lower-seq resets, AND out-of-order direct frames such as direct `(7, 11)` while `AMBS` `(7, 12)` is in flight with `AM_ERR_RELOAD_SEQ`, touching zero native views and leaving the active `(7, 12)` stream intact).
    - Only after the native reconciler returns `AM_OK` does the host commit `(applied_epoch, applied_seq) = (epoch, seq)` (via internal commit on iOS, `nativeCommitAmbsApplied(handle, epoch, seq)` on Android, and `am_wasm_ambs_commit(epoch, seq)` on Web/Wasm32).
    - **In-flight invalidation on direct `AMBP` commit:** Whenever a newer direct `AMBP` apply (e.g., `(7, 13) > wm`) succeeds and advances `(applied_epoch, applied_seq)`, any in-flight `AMBS` stream (`(inflight_epoch, inflight_seq) <= (applied_epoch, applied_seq)`) is immediately aborted and cleared (`has_inflight = false`, `reader.aborted = true`) so subsequent chunks of the superseded stream fail closed with `AM_ERR_RELOAD_SEQ` and can never regress native views.
 
@@ -129,16 +140,22 @@ All host APIs enforce the existing AlienTouch single-UI-thread confinement contr
 
 ## 3. Safety Argument, Budgets & Wasm32 Witness Invariants
 
-- **Memory safety (freestanding C11):** Zero `malloc`, zero libc headers, zero VLAs. Inductive scratch invariant `fwd_used + back_used <= L->scratch_cap` enforced before every allocation (`need > L->scratch_cap - fwd_used - back_used` -> `AM_ERR_OOM`). Overflow-safe payload bounds (`payload_len > dst_cap - bytes_written`).
+- **Memory safety (freestanding C11):** Zero `malloc`, zero libc headers, zero VLAs. Inductive scratch invariant `fwd_used + back_used <= L->scratch_cap` (Section 1.3) enforced before every allocation (`AM_ERR_OOM`). Overflow-safe payload bounds (`payload_len > dst_cap - bytes_written`).
 - **Slab & binary budgets:**
   - `_Static_assert(sizeof(AmLayoutStyle) == 60)` and `_Static_assert(sizeof(AmTNode) == 144)`.
   - `AM_SLAB_WIDGET` stays unchanged (`629,056 B` AOT-only / `<= 1 MiB` dev).
   - **Wasm32 budgets:** Release `.wasm` code+data stays `<= 48 KiB` gzipped (64 KiB BSS contributes `0 B` to `.wasm` file size and `+1` linear memory page at runtime), and the linked recursion stack witness remains exact at **`12,704 B`**.
-  - `ext/touch/web/build_wasm.aln` SHA-256 `bound-sources` updated cleanly for `am_layout.c`, `am_vm.c`, and added `am_layout_v2.c` / `am_ambp_stream.c`.
+  - `ext/touch/web/build_wasm.aln` SHA-256 `bound-sources` updated for `am_layout.c`, `am_vm.c`, and added `am_layout_v2.c` / `am_ambp_stream.c`.
   - Zero dev/hot-reload/tape symbols under `-DALIEN_TOUCH_RELEASE` and zero VM symbols under `-DALIEN_TOUCH_AOT_ONLY`.
 - **Non-core host integration tests (per `docs/design-review.md`):**
-  - **Wave 13B C11 + Alien differential parity suite (`tests/touch/test_layout_v2_e2e.{aln,c}`):** verifies 17-arg vs 18-arg `make-style`, Pass-1 width finalization for wrapped `HSTACK` with growing/shrinking children (verifying height measurement matches final width), explicit-height vs auto-height `VSTACK` wrap, `WRAP_REVERSE` & all 6 `align-content` modes, single-pass `RTL` mirror (`x_rtl = W - p_start - w`, overflow clamp), fail-closed negative/reserved flag bits, and bit-exact `AMBP` parity between `am_layout.c` and `touch.layout`.
-  - **Wave 13B Host `AMBS v2` atomicity & ordering tests (iOS `test_ios_ui_v1.c`, Android `AndroidBridgeHardening.java`, Web `slice_w_wasm_test.aln`):** verify multi-chunk apply, envelope-vs-AMBP header mismatch rejection, stale/out-of-order chunk-0 rejection against **both** applied and in-flight frames (seq 11 rejected while seq 12 in flight), **same-epoch lower-seq `FULL_RESET` rejection** (`(7, 5)` rejected after `(7, 13)`, whereas `(8, 0)` with `FULL_RESET` succeeds and blocks delayed `(7, 12)`), **direct-AMBP vs in-flight-AMBS interleaving** (with `(7, 10)` applied and `AMBS` `(7, 12)` in flight: direct `(7, 11)` is rejected with zero mutation and leaves `(7, 12)` intact; direct `(7, 13)` succeeds and invalidates `(7, 12)` so its continuation fails closed), AND **atomic rollback / zero native mutations on a valid leading `OP_CREATE` followed by a malformed trailing op**!
+  - **Wave 13B C11 + Alien differential parity suite (`tests/touch/test_layout_v2_e2e.{aln,c}`):** verifies 17-arg vs 18-arg `make-style`, Pass-1 width finalization for wrapped `HSTACK` with growing/shrinking children (height measurement matches final width), and explicit-height vs auto-height `VSTACK` wrap.
+    It further covers `WRAP_REVERSE` & all 6 `align-content` modes, single-pass `RTL` mirror (`x_rtl = W - p_start - w`, overflow clamp), fail-closed negative/reserved flag bits, and bit-exact `AMBP` parity between `am_layout.c` and `touch.layout`.
+  - **Wave 13B Host `AMBS v2` atomicity & ordering tests (iOS `test_ios_ui_v1.c`, Android `AndroidBridgeHardening.java`, Web `slice_w_wasm_test.aln`):** verify:
+    - multi-chunk apply and envelope-vs-AMBP header mismatch rejection;
+    - stale/out-of-order chunk-0 rejection against **both** applied and in-flight frames (seq 11 rejected while seq 12 in flight);
+    - **same-epoch lower-seq `FULL_RESET` rejection** (`(7, 5)` rejected after `(7, 13)`, whereas `(8, 0)` with `FULL_RESET` succeeds and blocks delayed `(7, 12)`);
+    - **direct-AMBP vs in-flight-AMBS interleaving** (with `(7, 10)` applied and `AMBS` `(7, 12)` in flight: direct `(7, 11)` is rejected with zero mutation and leaves `(7, 12)` intact; direct `(7, 13)` succeeds and invalidates `(7, 12)` so its continuation fails closed);
+    - **atomic rollback / zero native mutations** on a valid leading `OP_CREATE` followed by a malformed trailing op.
 
 ---
 

@@ -2,7 +2,7 @@
 /-
   OsNetQuicSafety: universal Lean 4 safety theorems Q1..Q8 for the zero-import
   AlienNet v3 scalar QUIC v1 client decision kernel
-  (lib/os_net_quic_access.aln -> bench/verify/os/OsNetQuicExtracted.lean).
+  (lib/os/net_quic_access.aln -> bench/verify/os/OsNetQuicExtracted.lean).
   Specification: docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Sections 5.1-5.3, 7.1.
   Init-only Lean 4, zero sorry, zero axiom, zero native_decide, 100% #print axioms audited.
 -/

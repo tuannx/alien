@@ -4,10 +4,11 @@
 ;;; Retires the C11 unsealed checkpoint readback verifier (ADMS v1/v2 header, CRC32C chunk/footer/block
 ;;; checks, ADRS v2 batch walker, EOF probe), the plaintext suspect-log frame scan, the public
 ;;; `adm_hc_verify_adrs_step` io marshalling, the GC host-codec engine file-name / log-sequence checks plus
-;;; checkpoint response name extraction, the obsolete-file name filter plus MvStr list walk, and the open-phase
-;;; OP-LOAD plan (host mmap, small read, chunk streaming, sealed open/unseal), and the OP-MAINTAIN checkpoint
-;;; persist plan (chunk streaming, write, flush, readback or mmap attach, seal + reopen verify) from
-;;; ext/db_mobile/core/adm_core.c.
+;;; checkpoint response name extraction, the obsolete-file name filter plus MvStr list walk, the open-phase
+;;; OP-LOAD plan (host mmap, small read, chunk streaming, sealed open/unseal), the OP-MAINTAIN checkpoint
+;;; persist plan (chunk streaming, write, flush, readback or mmap attach, seal + reopen verify), and the WAL rotation
+;;; plan (rotate-start, deferred or eager open-end, plain or sealed log header and manifest slot, publish, and the
+;;; manifest-failed / poison policy) from ext/db_mobile/core/adm_core.c.
 ;;; Leaves never call C; the C shell performs each requested bounded pread, CRC32C span, structural validator,
 ;;; store, seal, or engine call.
 
@@ -1002,5 +1003,341 @@
   (let ((k i64 (call-leaf adm_s_cp_step ws rc rq)))
     (if (= k 1)
       (if (= (call-leaf adm_s_cp_req_ok ws rq) 0) (set! k -1)))
+    (if (!= k 1) (ptr-put-i64! ws 0 -1))
+    (return k)))
+
+;; ---------------------------------------------------------------------------
+;; Section 9: WAL Rotation Plan Walker
+;; ---------------------------------------------------------------------------
+;; Zero-GC port of the adm_core.c WAL rotation plan: pump_rotate_log_locked (mode 0, rotate-start to the planned
+;; sequence), db_ensure_writable_materialized_locked (mode 1, deferred OP-OPEN-END), the eager open-end rotation write
+;; of open_phase_end (mode 2, write only), rotate_write_log_and_manifest_locked (plain or sealed log header and manifest
+;; slot), and db_publish_rotated_log_locked, with their failure policy: the OP-MANIFEST-FAILED generation, fatal
+;; pass-through, and the poison verdict.
+;; Walker state ws[0..40) (int64 slots, caller-zeroed): ws[0] phase; inputs ws[1] mode, ws[2] flags (bit 0 sealed,
+;;   bit 1 flush), ws[3] sequence (modes 0 and 2; mode 1 adopts the reply name sequence), ws[4] manifest generation,
+;;   ws[6] reply body length (mode 2; rewritten by op 2), ws[20..30) the mode 2 open-end table; caller results ws[5]
+;;   rotate-start or open-end ADMR status (0 unless refused), ws[7] slot header generation, ws[8] copied name length,
+;;   ws[9] sealed log header bytes, ws[13] new log first LSN (caller scratch), ws[20..30) the parsed reply (mode 0
+;;   {name o, n, log header o, n, slot, generation, manifest o, n}, else {writable, degraded, slot, manifest o, n,
+;;   name o, n, log header o, n, fence}), ws[38] flow plan output; walker outputs ws[10] poison verdict (0 none, 1
+;;   poison, 2 poison and clear the deferred open-end), ws[11] pending failure, ws[12] manifest generation, ws[14]
+;;   salt pairs, ws[15] name accepted, ws[16] parse result, ws[17] OP-MANIFEST-FAILED armed, ws[18] flow result,
+;;   ws[19] progress (1 reply validated, 2 written, 3 published), ws[30..38) flow plan inputs.
+;; Request rq[0..4) = {op, a, b, c} with reply spans at body offset b of c bytes: op 0 rc = 8-byte nonce status (a = 1
+;;   also sizes the 72 KiB scratch); op 1 rc = send status of the mode 0 OP-MAINTAIN rotate-start (sequence ws[3]) or
+;;   the mode 1 OP-OPEN-END; op 2 rc = reply parse result into ws[20..30); op 3 rc = open-end flow plan over the name;
+;;   op 4 rc = engine name leaf mode a over the name into the log name; op 5 rc = 1 iff the 64 KiB manifest at b has a
+;;   valid slot header; op 6 rc = prepare-mutation status; op 7 rc = write the plain (a = 0) or sealed (a = 1) log
+;;   header; op 8 rc = flush the log; op 9 rc = write manifest slot c from the plain (a = 0, at b) or sealed manifest;
+;;   op 10 rc = 24-byte log salt status; op 11 rc = seal the log header of sequence a; op 12 rc = salt pair count (or
+;;   status) for sequence a; op 13 rc = seal the manifest with c pairs; op 14 commit c pairs for sequence a, rc = 0;
+;;   op 15 OP-MANIFEST-FAILED for generation a, rc = 0; op 16 rc = OP-MANIFEST-PUBLISHED status for generation a.
+;; Phases: 1 nonce, 2 send, 3 parse, 4 flow, 5 failure slot header, 6 name, 7 slot header, 8 prepare, unsealed 9..11,
+;;   sealed 12..19, 20 publish, 21 OP-MANIFEST-FAILED. AdmStatus values used: 0 OK, -1 BAD_ARG, -2 BAD_RECORD,
+;;   -6 CORRUPT, -9 DURABILITY_DEGRADED, -13 POISONED. Every step re-validates the phase (0..21), mode (0..2), flags
+;;   (0..3), and pending failure (never positive); a fail-closed -1 of modes 0..1 once the engine accepted the send
+;;   poisons (mode 0) or poisons and clears the deferred open-end (mode 1).
+
+;; 1 iff AdmStatus st is a fatal rotation error that propagates instead of poisoning (adm_s_rotate_err_is_fatal parity:
+;; IO, PERSIST_FAILED, POISONED, CORRUPT, DURABILITY_LOST, DURABILITY_DEGRADED, QUOTA_FULL, UNMAP_FAILED,
+;; UNKNOWN_OUTCOME).
+(def- adm_s_rw_fatal ((st i64)) -> i64
+  (return (if (or (= st -16) (= st -7) (= st -13) (= st -6) (= st -15) (= st -9) (= st -10) (= st -21) (= st -14))
+            1
+            0)))
+
+;; Emit rotation request rq[0..4) = {op, a, b, c} for phase p, store p in ws[0], and return 1.
+(def- adm_s_rw_req ((ws (ptr i64 mut)) (rq (ptr i64 mut)) (p i64) (op i64) (a i64) (b i64) (c i64)) -> i64
+  (ptr-put-i64! rq 0 op)
+  (ptr-put-i64! rq 1 a)
+  (ptr-put-i64! rq 2 b)
+  (ptr-put-i64! rq 3 c)
+  (ptr-put-i64! ws 0 p)
+  (return 1))
+
+;; 1 iff the reply span {off, n} with lo <= n <= hi lies inside the ws[6]-byte body (0..4 MiB), else 0.
+(def- adm_s_rw_span ((ws (ptr i64 mut)) (off i64) (n i64) (lo i64) (hi i64)) -> i64
+  (let ((bl i64 (ptr-load-i64 ws 6)))
+    (if (or (< bl 0) (> bl 4194304) (< off 0) (< n lo) (> n hi) (> off (- bl n))) (return 0))
+    (return 1)))
+
+;; Arm OP-MANIFEST-FAILED for generation g before terminal status st with poison verdict pv; returns phase 21.
+(def- adm_s_rw_arm ((ws (ptr i64 mut)) (st i64) (g i64) (pv i64)) -> i64
+  (ptr-put-i64! ws 10 pv)
+  (ptr-put-i64! ws 11 st)
+  (ptr-put-i64! ws 12 g)
+  (ptr-put-i64! ws 17 1)
+  (return 21))
+
+;; Phase 5 (mode 1 reply failure pending, OP-MANIFEST-FAILED not armed): read the reply manifest slot header when the
+;; engine reported a writable open with a 64 KiB manifest (in-body, else -1), otherwise skip. Fails closed (-1)
+;; unless the pending failure is negative and no progress was made.
+(def- adm_s_rw_failgen ((ws (ptr i64 mut)) (rq (ptr i64 mut))) -> i64
+  (if (or (>= (ptr-load-i64 ws 11) 0) (!= (ptr-load-i64 ws 19) 0)) (return -1))
+  (if (or (!= (ptr-load-i64 ws 1) 1) (!= (ptr-load-i64 ws 17) 0) (= (ptr-load-i64 ws 20) 0)
+          (!= (ptr-load-i64 ws 24) 65536))
+    (return 0))
+  (if (= (call-leaf adm_s_rw_span ws (ptr-load-i64 ws 23) 65536 65536 65536) 0) (return -1))
+  (return (call-leaf adm_s_rw_req ws rq 5 5 0 (ptr-load-i64 ws 23) 0)))
+
+;; Reply phases 1..7 (no failure pending, reply not validated): modes 0..1 draw the 8-byte nonce (mode 0 also sizes
+;; the scratch), send rotate-start (mode 0) or open-end (mode 1), and parse; mode 1 runs the flow plan (4) on a parsed
+;; reply with vals ws[30..38) = {1, writable, degraded, fence, slot, manifest bytes, 1, 0}. The name (6: canonical log
+;; sequence, or mode 2 engine file name validity) follows an accepted reply, and modes 1..2 read the manifest slot
+;; header (7) once the name passed. Spans: name 1..63 bytes (0..63 for the flow plan) and a 64 KiB manifest inside the
+;; body, else -1.
+(def- adm_s_rw_front ((ws (ptr i64 mut)) (rq (ptr i64 mut)) (p i64)) -> i64
+  (let* ((m i64 (ptr-load-i64 ws 1))
+         (pz i64 (ptr-load-i64 ws 16))
+         (fr i64 (ptr-load-i64 ws 18))
+         (no i64 (ptr-load-i64 ws (if (= m 0) 20 25)))
+         (nn i64 (ptr-load-i64 ws (if (= m 0) 21 26))))
+    (if (and (= m 2) (<= p 4)) (return 0))
+    (if (= p 1) (return (call-leaf adm_s_rw_req ws rq 1 0 (if (= m 0) 1 0) 0 0)))
+    (if (= p 2) (return (call-leaf adm_s_rw_req ws rq 2 1 0 0 0)))
+    (if (= p 3) (return (call-leaf adm_s_rw_req ws rq 3 2 0 0 0)))
+    (if (= p 4)
+      (progn
+        (if (or (= m 0) (= pz 0)) (return 0))
+        (if (= (call-leaf adm_s_rw_span ws no nn 0 63) 0) (return -1))
+        (ptr-put-i64! ws 30 1)
+        (ptr-put-i64! ws 31 (ptr-load-i64 ws 20))
+        (ptr-put-i64! ws 32 (ptr-load-i64 ws 21))
+        (ptr-put-i64! ws 33 (ptr-load-i64 ws 29))
+        (ptr-put-i64! ws 34 (ptr-load-i64 ws 22))
+        (ptr-put-i64! ws 35 (ptr-load-i64 ws 24))
+        (ptr-put-i64! ws 36 1)
+        (ptr-put-i64! ws 37 0)
+        (return (call-leaf adm_s_rw_req ws rq 4 3 0 no nn))))
+    (if (= p 6)
+      (progn
+        (if (or (and (= m 0) (!= pz 1)) (and (= m 1) (or (= pz 0) (!= fr 1)))) (return 0))
+        (if (= (call-leaf adm_s_rw_span ws no nn 1 63) 0) (return -1))
+        (return (call-leaf adm_s_rw_req ws rq 6 4 (if (= m 2) 0 1) no nn))))
+    (if (or (!= p 7) (= m 0) (< (ptr-load-i64 ws 3) 1) (!= (ptr-load-i64 ws 15) 1)
+            (and (= m 1) (or (= pz 0) (!= fr 1))))
+      (return 0))
+    (if (> (ptr-load-i64 ws 3) 1152921504606846975) (return -1))
+    (if (= (call-leaf adm_s_rw_span ws (ptr-load-i64 ws 23) (ptr-load-i64 ws 24) 65536 65536) 0) (return -1))
+    (return (call-leaf adm_s_rw_req ws rq 7 5 0 (ptr-load-i64 ws 23) 0))))
+
+;; Write phases 8..19 once the reply is validated: modes 1..2 prepare the store mutation (8); unsealed plans write the
+;; plain log header, flush it under the flush flag, and write the manifest slot (9..11); sealed plans draw a 24-byte
+;; log salt, seal the log header, build and seal the manifest salt pairs, write the sealed header, flush, write the
+;; sealed manifest slot, and commit the salts (12..19). Every phase re-checks the sequence (1..2^60 - 1), target slot
+;; (0..1), salt pair count (0..16), log header span, and 64 KiB manifest span (else -1).
+(def- adm_s_rw_write ((ws (ptr i64 mut)) (rq (ptr i64 mut)) (p i64)) -> i64
+  (let* ((m i64 (ptr-load-i64 ws 1))
+         (fl i64 (ptr-load-i64 ws 2))
+         (s i64 (bit-and fl 1))
+         (sq i64 (ptr-load-i64 ws 3))
+         (ts i64 (ptr-load-i64 ws (if (= m 0) 24 22)))
+         (lo i64 (ptr-load-i64 ws (if (= m 0) 22 27)))
+         (ln i64 (ptr-load-i64 ws (if (= m 0) 23 28)))
+         (mo i64 (ptr-load-i64 ws (if (= m 0) 26 23)))
+         (np i64 (ptr-load-i64 ws 14)))
+    (if (or (< sq 1) (> sq 1152921504606846975) (< ts 0) (> ts 1) (< np 0) (> np 16)) (return -1))
+    (if (= (call-leaf adm_s_rw_span ws lo ln 0 4194304) 0) (return -1))
+    (if (= (call-leaf adm_s_rw_span ws mo (ptr-load-i64 ws (if (= m 0) 27 24)) 65536 65536) 0) (return -1))
+    (if (= p 8) (return (if (= m 0) 0 (call-leaf adm_s_rw_req ws rq 8 6 0 0 0))))
+    (if (or (= p 10) (= p 17))
+      (if (= (bit-and fl 2) 0) (return 0)))
+    (if (<= p 11)
+      (return (cond
+                ((!= s 0) 0)
+                ((= p 9) (call-leaf adm_s_rw_req ws rq 9 7 0 lo ln))
+                ((= p 10) (call-leaf adm_s_rw_req ws rq 10 8 0 0 0))
+                (t (call-leaf adm_s_rw_req ws rq 11 9 0 mo ts)))))
+    (if (= s 0) (return 0))
+    (return (cond
+              ((= p 12) (call-leaf adm_s_rw_req ws rq 12 10 0 0 0))
+              ((= p 13) (call-leaf adm_s_rw_req ws rq 13 11 sq lo ln))
+              ((= p 14) (call-leaf adm_s_rw_req ws rq 14 12 sq mo 0))
+              ((= p 15) (call-leaf adm_s_rw_req ws rq 15 13 0 mo np))
+              ((= p 16) (call-leaf adm_s_rw_req ws rq 16 7 1 0 0))
+              ((= p 17) (call-leaf adm_s_rw_req ws rq 17 8 0 0 0))
+              ((= p 18) (call-leaf adm_s_rw_req ws rq 18 9 1 0 ts))
+              ((= p 19) (call-leaf adm_s_rw_req ws rq 19 14 sq 0 np))
+              (t -1)))))
+
+;; Phase 20 OP-MANIFEST-PUBLISHED request for generation ws[12]; fails closed (-1) unless sequence ws[3] lies in
+;; 1..2^60 - 1 and the generation is positive.
+(def- adm_s_rw_pub ((ws (ptr i64 mut)) (rq (ptr i64 mut))) -> i64
+  (let ((sq i64 (ptr-load-i64 ws 3)) (g i64 (ptr-load-i64 ws 12)))
+    (if (or (< sq 1) (> sq 1152921504606846975) (< g 1)) (return -1))
+    (return (call-leaf adm_s_rw_req ws rq 20 16 g 0 0))))
+
+;; Emit the request of phase p (1..21) from the mode, progress, and reply spans, returning 1, 0 when p is skipped, or
+;; -1 when a span or range it would use is out of range. A pending failure (never positive) only allows phases 5 and
+;; 21, phases 1..7 need an unvalidated reply, 8..19 a validated one, and 20 (modes 0..1) a written one.
+(def- adm_s_rw_emit ((ws (ptr i64 mut)) (rq (ptr i64 mut)) (p i64)) -> i64
+  (let ((m i64 (ptr-load-i64 ws 1)) (pend i64 (ptr-load-i64 ws 11)) (pr i64 (ptr-load-i64 ws 19)))
+    (if (= p 21)
+      (return (if (and (< m 2) (< pend 0) (= (ptr-load-i64 ws 17) 1))
+                (call-leaf adm_s_rw_req ws rq 21 15 (ptr-load-i64 ws 12) 0 0)
+                0)))
+    (if (!= pend 0) (return (if (= p 5) (call-leaf adm_s_rw_failgen ws rq) 0)))
+    (if (<= p 7) (return (if (= pr 0) (call-leaf adm_s_rw_front ws rq p) 0)))
+    (if (= p 20)
+      (return (if (and (< m 2) (= pr 2)) (call-leaf adm_s_rw_pub ws rq) 0)))
+    (return (if (= pr 1) (call-leaf adm_s_rw_write ws rq p) 0))))
+
+;; Mode 1 open-end reply failure st: poison (clearing the deferred open-end) after an OP-MANIFEST-FAILED for the reply
+;; manifest generation, read by phase 5 only when the engine reported a writable open with a 64 KiB manifest;
+;; otherwise return st at once.
+(def- adm_s_rw_ofail ((ws (ptr i64 mut)) (st i64)) -> i64
+  (ptr-put-i64! ws 10 2)
+  (ptr-put-i64! ws 11 st)
+  (if (and (!= (ptr-load-i64 ws 20) 0) (= (ptr-load-i64 ws 24) 65536)) (return 5))
+  (return st))
+
+;; Send result rc (phase 2): an engine refusal (ws[5] != 0) returns its mapped status; a transport failure returns rc
+;; in mode 1 and in mode 0 passes a fatal rc through or poisons (POISONED) keeping any deferred open-end; a
+;; non-negative rc with a refusal or a positive rc fails closed as -1.
+(def- adm_s_rw_sent ((ws (ptr i64 mut)) (rc i64)) -> i64
+  (if (and (= rc 0) (= (ptr-load-i64 ws 5) 0)) (return 3))
+  (if (>= rc 0) (return -1))
+  (if (or (!= (ptr-load-i64 ws 5) 0) (= (ptr-load-i64 ws 1) 1) (= (call-leaf adm_s_rw_fatal rc) 1)) (return rc))
+  (ptr-put-i64! ws 10 1)
+  (return -13))
+
+;; Name result rc (phase 6): mode 0 needs the planned sequence ws[3] and a NUL-free copy of the whole name (else arm
+;; OP-MANIFEST-FAILED for the reply generation and poison); mode 1 adopts a positive sequence (else poison and clear
+;; the deferred open-end with BAD_RECORD); mode 2 needs a valid engine file name (rc 1, else BAD_RECORD).
+(def- adm_s_rw_named ((ws (ptr i64 mut)) (rc i64)) -> i64
+  (let ((m i64 (ptr-load-i64 ws 1)))
+    (if (= m 1)
+      (progn
+        (if (<= rc 0) (progn (ptr-put-i64! ws 10 2) (return -2)))
+        (if (> rc 1152921504606846975) (return -1))
+        (ptr-put-i64! ws 3 rc)
+        (ptr-put-i64! ws 15 1)
+        (return 7)))
+    (if (= m 2)
+      (progn
+        (if (!= rc 1) (return -2))
+        (ptr-put-i64! ws 15 1)
+        (return 7)))
+    (if (or (!= rc (ptr-load-i64 ws 3)) (!= (ptr-load-i64 ws 8) (ptr-load-i64 ws 21)))
+      (return (call-leaf adm_s_rw_arm ws -13 (ptr-load-i64 ws 25) 1)))
+    (ptr-put-i64! ws 12 (ptr-load-i64 ws 25))
+    (ptr-put-i64! ws 19 1)
+    (return 8)))
+
+;; Consume result rc of reply phase ph (1..7): returns the phase to scan from next, or a terminal status. A mode 0
+;; parse other than 1 arms OP-MANIFEST-FAILED for the reply generation (rc -2) or the current one plus 1 and poisons;
+;; a mode 1 unparsed reply or failed flow plan fails with DURABILITY_DEGRADED (degraded or flow -9) else BAD_RECORD.
+(def- adm_s_rw_rdone ((ws (ptr i64 mut)) (ph i64) (rc i64)) -> i64
+  (let ((m i64 (ptr-load-i64 ws 1)))
+    (if (= ph 1) (return (cond
+                           ((= rc 0) 2)
+                           ((< rc 0) rc)
+                           (t -1))))
+    (if (= ph 2) (return (call-leaf adm_s_rw_sent ws rc)))
+    (if (= ph 3)
+      (progn
+        (ptr-put-i64! ws 16 rc)
+        (if (= m 1) (return (if (!= rc 0) 4 (call-leaf adm_s_rw_ofail ws (if (!= (ptr-load-i64 ws 21) 0) -9 -2)))))
+        (if (= rc 1) (return 4))
+        (return (call-leaf adm_s_rw_arm ws -13 (if (= rc -2) (ptr-load-i64 ws 25) (+ (ptr-load-i64 ws 4) 1)) 1))))
+    (if (= ph 4)
+      (progn
+        (ptr-put-i64! ws 18 rc)
+        (return (if (= rc 1) 5 (call-leaf adm_s_rw_ofail ws (if (= rc -9) -9 -2))))))
+    (if (= ph 5)
+      (return (cond
+                ((= rc 1) (call-leaf adm_s_rw_arm ws (ptr-load-i64 ws 11) (ptr-load-i64 ws 7) 2))
+                ((= rc 0) (ptr-load-i64 ws 11))
+                (t -1))))
+    (if (= ph 6) (return (call-leaf adm_s_rw_named ws rc)))
+    (if (= rc 1) (progn (ptr-put-i64! ws 12 (ptr-load-i64 ws 7)) (ptr-put-i64! ws 19 1) (return 8)))
+    (if (= rc 0) (progn (if (= m 1) (ptr-put-i64! ws 10 2)) (return -2)))
+    (return -1)))
+
+;; Write failure st of phases 8..19 (a positive st fails closed as -1): mode 2 returns st; mode 1 arms
+;; OP-MANIFEST-FAILED then poisons with st and clears the deferred open-end; mode 0 arms it then passes a fatal st
+;; through or poisons (POISONED) keeping any deferred open-end.
+(def- adm_s_rw_wfail ((ws (ptr i64 mut)) (st i64)) -> i64
+  (let ((m i64 (ptr-load-i64 ws 1)) (g i64 (ptr-load-i64 ws 12)))
+    (if (> st 0) (return -1))
+    (if (= m 2) (return st))
+    (if (= m 1) (return (call-leaf adm_s_rw_arm ws st g 2)))
+    (if (= (call-leaf adm_s_rw_fatal st) 1) (return (call-leaf adm_s_rw_arm ws st g 0)))
+    (return (call-leaf adm_s_rw_arm ws -13 g 1))))
+
+;; OP-MANIFEST-PUBLISHED failure pst (a positive pst fails closed as -1): mode 0 passes a fatal pst through, else both
+;; modes poison and clear the deferred open-end (mode 0 with POISONED, mode 1 with pst).
+(def- adm_s_rw_pfail ((ws (ptr i64 mut)) (pst i64)) -> i64
+  (if (> pst 0) (return -1))
+  (if (and (= (ptr-load-i64 ws 1) 0) (= (call-leaf adm_s_rw_fatal pst) 1)) (return pst))
+  (ptr-put-i64! ws 10 2)
+  (return (if (= (ptr-load-i64 ws 1) 0) -13 pst)))
+
+;; Consume result rc of write phase ph (8..19) or publish 20: returns the next phase to scan from, or a terminal status.
+;; The salt pair count (14) must lie in 0..16 (a negative count is a status), a sealed log header must be exactly 100
+;; bytes (else CORRUPT), the last write (11 or 19) marks the rotation written and a publish marks it published.
+(def- adm_s_rw_wdone ((ws (ptr i64 mut)) (ph i64) (rc i64)) -> i64
+  (if (= ph 14)
+    (progn
+      (if (< rc 0) (return (call-leaf adm_s_rw_wfail ws rc)))
+      (if (> rc 16) (return -1))
+      (ptr-put-i64! ws 14 rc)
+      (return 15)))
+  (if (!= rc 0) (return (if (= ph 20) (call-leaf adm_s_rw_pfail ws rc) (call-leaf adm_s_rw_wfail ws rc))))
+  (if (and (= ph 13) (!= (ptr-load-i64 ws 9) 100)) (return (call-leaf adm_s_rw_wfail ws -6)))
+  (if (or (= ph 11) (= ph 19)) (ptr-put-i64! ws 19 2))
+  (if (= ph 20) (progn (ptr-put-i64! ws 19 3) (return 22)))
+  (return (+ ph 1)))
+
+;; Entry checks (mode and flags already range-checked): clean verdict, pending, salt pair, name, parse, armed, flow,
+;; and progress slots, and a sequence in 1..2^60 - 1 for modes 0 and 2 (mode 1 starts with none and adopts the reply
+;; name sequence); mode 2 starts from a caller-validated open-end table. Returns 1 to scan from phase 1, else -1.
+(def- adm_s_rw_entry ((ws (ptr i64 mut))) -> i64
+  (let ((m i64 (ptr-load-i64 ws 1)) (sq i64 (ptr-load-i64 ws 3)))
+    (if (or (!= (ptr-load-i64 ws 10) 0) (!= (ptr-load-i64 ws 11) 0) (!= (ptr-load-i64 ws 14) 0)
+            (!= (ptr-load-i64 ws 15) 0) (!= (ptr-load-i64 ws 16) 0) (!= (ptr-load-i64 ws 17) 0)
+            (!= (ptr-load-i64 ws 18) 0) (!= (ptr-load-i64 ws 19) 0))
+      (return -1))
+    (if (= m 1) (return (if (= sq 0) 1 -1)))
+    (if (or (< sq 1) (> sq 1152921504606846975)) (return -1))
+    (return 1)))
+
+;; One rotation transition: first reject (-1) a phase outside 0..21, mode outside 0..2, flags outside 0..3, or a
+;; positive pending failure, then re-emit the outstanding phase ws[0] (none on entry), rejecting with -1 unless it
+;; still emits a request under the current state, consume rc for it, then emit the first request of a later phase.
+;; Past phase 21 the plan succeeds (0) only when mode 2 wrote the rotation or modes 0..1 published it, else -1. At
+;; most 22 phase probes per call (O(1)).
+(def- adm_s_rw_step ((ws (ptr i64 mut)) (rc i64) (rq (ptr i64 mut))) -> i64
+  (let ((ph i64 (ptr-load-i64 ws 0)) (nx i64 1) (m i64 (ptr-load-i64 ws 1)) (fl i64 (ptr-load-i64 ws 2)))
+    (if (or (< ph 0) (> ph 21) (< m 0) (> m 2) (< fl 0) (> fl 3) (> (ptr-load-i64 ws 11) 0)) (return -1))
+    (if (= ph 0)
+      (if (!= (call-leaf adm_s_rw_entry ws) 1) (return -1)))
+    (if (> ph 0)
+      (progn
+        (if (!= (call-leaf adm_s_rw_emit ws rq ph) 1) (return -1))
+        (set! nx (cond
+                   ((= ph 21) (if (= rc 0) (ptr-load-i64 ws 11) -1))
+                   ((<= ph 7) (call-leaf adm_s_rw_rdone ws ph rc))
+                   (t (call-leaf adm_s_rw_wdone ws ph rc))))
+        (if (<= nx 0) (return (if (= nx 0) -1 nx)))))
+    (while (<= nx 21)
+      (let ((r i64 (call-leaf adm_s_rw_emit ws rq nx)))
+        (if (!= r 0) (return r)))
+      (set! nx (+ nx 1)))
+    (let ((pr i64 (ptr-load-i64 ws 19)))
+      (return (if (or (and (= m 2) (= pr 2)) (and (< m 2) (= pr 3))) 0 -1)))))
+
+;; Advance the WAL rotation plan given the previous request result rc (ignored on entry). Returns 1 with rq[0..4) set
+;; (perform the request), 0 once the rotation is written (mode 2) or published (modes 0..1), or a negative AdmStatus;
+;; ws[10] then holds the poison verdict. Fails closed (-1) on null ws/rq; a -1 of a mode other than 2 from an
+;; outstanding phase past the send (3..21, or 2 with a non-negative send result) also poisons (mode 0 or a corrupt
+;; mode) or poisons and clears the deferred open-end (mode 1). Terminal results latch ws[0] = -1.
+(def adm_s_rotate_walk ((ws (ptr i64 mut)) (rc i64) (rq (ptr i64 mut))) -> i64
+  (if (ptr-null? ws) (return -1))
+  (let ((ph i64 (ptr-load-i64 ws 0)) (m i64 (ptr-load-i64 ws 1)) (k i64 -1))
+    (if (not (ptr-null? rq)) (set! k (call-leaf adm_s_rw_step ws rc rq)))
+    (if (and (= k -1) (!= m 2) (= (ptr-load-i64 ws 10) 0) (or (> ph 2) (and (= ph 2) (>= rc 0))))
+      (ptr-put-i64! ws 10 (if (= m 1) 2 1)))
     (if (!= k 1) (ptr-put-i64! ws 0 -1))
     (return k)))

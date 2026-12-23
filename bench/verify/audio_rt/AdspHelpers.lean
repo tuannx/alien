@@ -126,10 +126,9 @@ def elapsed32 (clock stamp : Int) : Int :=
 /-- Floored remainder modulo `4294967296` is always in `[0, 4294967296)`. -/
 theorem fmod_word32_bounds (x : Int) :
     0 ≤ Int.fmod x 4294967296 ∧ Int.fmod x 4294967296 < 4294967296 := by
-  rw [Int.fmod_eq_emod]
-  have hpos : (0 : Int) ≤ 4294967296 := by omega
+  rw [Int.fmod_eq_emod]; have hpos : (0 : Int) <= 4294967296 := by omega
   simp only [hpos, true_or, ite_true, Int.add_zero]
-  exact ⟨Int.emod_nonneg x (by omega), Int.emod_lt_of_pos x (by omega)⟩
+  exact .intro (Int.emod_nonneg x (by omega)) (Int.emod_lt_of_pos x (by omega))
 
 /-- `va_age_next` produces a valid 32-bit unsigned timestamp in `[0, 2^32)`. -/
 theorem va_age_next_bounded (a : Int) :
@@ -143,27 +142,21 @@ theorem uniqueActive_set (notes : List Int) (k : Nat) (note : Int)
     (hu : UniqueActive notes) (hk : k < notes.length)
     (hother : ∀ j : Nat, j < notes.length → j ≠ k → notes[j]! ≠ note) :
     UniqueActive (notes.set k note) := by
-  intro i j hi hj hnonneg heq
-  rw [List.length_set] at hi hj
-  by_cases hik : i = k
+  intro i j hi hj hnonneg heq; rw [List.length_set] at hi hj; by_cases hik : i = k
   · by_cases hjk : j = k
-    · omega
+    . omega
     · subst hik
       rw [List.getElem!_eq_getElem?_getD, List.getElem?_set_self hk,
           List.getElem!_eq_getElem?_getD, List.getElem?_set_ne (Ne.symm hjk),
           ← List.getElem!_eq_getElem?_getD] at heq
       exact False.elim (hother j hj hjk heq.symm)
   · by_cases hjk : j = k
-    · subst hjk
-      rw [List.getElem!_eq_getElem?_getD, List.getElem?_set_ne (Ne.symm hik),
-          List.getElem!_eq_getElem?_getD, List.getElem?_set_self hk,
-          ← List.getElem!_eq_getElem?_getD] at heq
-      exact False.elim (hother i hi hik heq)
+    . subst hjk; rw [List.getElem!_eq_getElem?_getD, List.getElem?_set_ne (Ne.symm hik), List.getElem!_eq_getElem?_getD,
+        List.getElem?_set_self hk, <- List.getElem!_eq_getElem?_getD] at heq; exact False.elim (hother i hi hik heq)
     · simp only [List.getElem!_eq_getElem?_getD, List.getElem?_set_ne (Ne.symm hik),
                  List.getElem?_set_ne (Ne.symm hjk)] at hnonneg heq
-      rw [← List.getElem!_eq_getElem?_getD] at hnonneg
-      rw [← List.getElem!_eq_getElem?_getD, ← List.getElem!_eq_getElem?_getD] at heq
-      exact hu i j hi hj hnonneg heq
+      rw [<- List.getElem!_eq_getElem?_getD] at hnonneg
+      rw [<- List.getElem!_eq_getElem?_getD, <- List.getElem!_eq_getElem?_getD] at heq; exact hu i j hi hj hnonneg heq
 
 section ExtractedProofs
 variable [AValModel]
@@ -172,16 +165,13 @@ variable [AValModel]
 theorem va_word32_spec (x : Int) :
     audio_rt_voice_alloc_va_word32 (AVal.int x) = AVal.int (Int.fmod x 4294967296) ∧
     0 ≤ Int.fmod x 4294967296 ∧ Int.fmod x 4294967296 < 4294967296 := by
-  refine ⟨?_, fmod_word32_bounds x⟩
-  simp [audio_rt_voice_alloc_va_word32]
+  refine .intro ?_ (fmod_word32_bounds x); simp [audio_rt_voice_alloc_va_word32]
 
 /-- Extracted `va_age_elapsed` computes `elapsed32 clock stamp` in `[0, 2^32)`. -/
 theorem va_age_elapsed_spec (clock stamp : Int) :
     audio_rt_voice_alloc_va_age_elapsed (AVal.int clock) (AVal.int stamp) = AVal.int (elapsed32 clock stamp) ∧
     0 ≤ elapsed32 clock stamp ∧ elapsed32 clock stamp < 4294967296 := by
-  have hw := va_word32_spec (clock - stamp)
-  refine ⟨?_, hw.2⟩
-  unfold audio_rt_voice_alloc_va_age_elapsed elapsed32
+  have hw := va_word32_spec (clock - stamp); refine .intro ?_ hw.2; unfold audio_rt_voice_alloc_va_age_elapsed elapsed32
   simp [aIsInt, aGuardTy, aSub, hw.1]
 
 /-- Specification of extracted `va_find_note`: returns either `-1` (note absent from prefix) or an in-range
@@ -198,23 +188,17 @@ theorem va_find_note_spec (fuel : Nat) (notes : List Int) (note idx lim : Int)
   cases fuel with
   | zero => omega
   | succ fuel =>
-    by_cases hle : lim ≤ 0
+    by_cases hle : lim <= 0
     · refine ⟨-1, 0, ?_, ?_, by omega, by omega, ?_, Or.inl ⟨rfl, fun k _ hk => by omega⟩⟩
-      · unfold audio_rt_voice_alloc_va_find_note; rw [isList_toAList]
-        simp [aIsInt, aGuardTy, aLe, hle, aBool, aTruth]
-      · unfold audio_rt_voice_alloc_scan_steps; rw [isList_toAList]
-        simp [aIsInt, aGuardTy, aLe, hle, aBool, aTruth]
-      · unfold audio_rt_voice_alloc_va_find_note; rw [isList_toAList]
-        simp [aIsInt, aGuardTy, aLe, hle, aBool, aTruth]
+      . unfold audio_rt_voice_alloc_va_find_note; rw [isList_toAList]; simp [aIsInt, aGuardTy, aLe, hle, aBool, aTruth]
+      . unfold audio_rt_voice_alloc_scan_steps; rw [isList_toAList]; simp [aIsInt, aGuardTy, aLe, hle, aBool, aTruth]
+      . unfold audio_rt_voice_alloc_va_find_note; rw [isList_toAList]; simp [aIsInt, aGuardTy, aLe, hle, aBool, aTruth]
     · cases notes with
       | nil =>
         refine ⟨-1, 0, ?_, ?_, by omega, by omega, ?_, Or.inl ⟨rfl, fun k hk _ => by simp at hk⟩⟩
-        · unfold audio_rt_voice_alloc_va_find_note
-          simp [aIsInt, aGuardTy, aLe, hle, toAList, aNull, aBool, aTruth]
-        · unfold audio_rt_voice_alloc_scan_steps
-          simp [aIsInt, aGuardTy, aLe, hle, toAList, aNull, aBool, aTruth]
-        · unfold audio_rt_voice_alloc_va_find_note
-          simp [aIsInt, aGuardTy, aLe, hle, toAList, aNull, aBool, aTruth]
+        . unfold audio_rt_voice_alloc_va_find_note; simp [aIsInt, aGuardTy, aLe, hle, toAList, aNull, aBool, aTruth]
+        . unfold audio_rt_voice_alloc_scan_steps; simp [aIsInt, aGuardTy, aLe, hle, toAList, aNull, aBool, aTruth]
+        . unfold audio_rt_voice_alloc_va_find_note; simp [aIsInt, aGuardTy, aLe, hle, toAList, aNull, aBool, aTruth]
       | cons hd tl =>
         by_cases heq : hd = note
         · refine ⟨idx, 1, ?_, ?_, by omega, by omega, ?_, Or.inr ⟨by omega, by omega, by simp, by simp [heq]⟩⟩
@@ -233,9 +217,8 @@ theorem va_find_note_spec (fuel : Nat) (notes : List Int) (note idx lim : Int)
             simp [aIsInt, aGuardTy, aLe, hle, heq, toAList, aNull, aCar, aCdr, aNumEq, aAdd, aSub, aBool, aTruth, hrec]
           · unfold audio_rt_voice_alloc_scan_steps
             simp [aIsInt, aGuardTy, aLe, hle, heq, toAList, aNull, aCar, aCdr, aNumEq, aAdd, aSub, aBool, aTruth, hsrec]
-          · rw [hst]
-            unfold audio_rt_voice_alloc_va_find_note
-            simp [aIsInt, aGuardTy, aLe, hle, heq, toAList, aNull, aCar, aCdr, aNumEq, aAdd, aSub, aBool, aTruth, hsfuel]
+          . rw [hst]; unfold audio_rt_voice_alloc_va_find_note; simp [aIsInt, aGuardTy, aLe, hle, heq, toAList, aNull,
+              aCar, aCdr, aNumEq, aAdd, aSub, aBool, aTruth, hsfuel]
           · rcases hspec with ⟨rfl, hmiss⟩ | ⟨hlo, hhi, hlt, hget⟩
             · refine Or.inl ⟨rfl, fun k hk1 hk2 => ?_⟩
               cases k with
@@ -264,23 +247,17 @@ theorem va_find_free_spec (fuel : Nat) (notes : List Int) (idx lim : Int)
   cases fuel with
   | zero => omega
   | succ fuel =>
-    by_cases hle : lim ≤ 0
+    by_cases hle : lim <= 0
     · refine ⟨-1, 0, ?_, ?_, by omega, by omega, ?_, Or.inl ⟨rfl, fun k _ hk => by omega⟩⟩
-      · unfold audio_rt_voice_alloc_va_find_free; rw [isList_toAList]
-        simp [aIsInt, aGuardTy, aLe, hle, aBool, aTruth]
-      · unfold audio_rt_voice_alloc_scan_steps; rw [isList_toAList]
-        simp [aIsInt, aGuardTy, aLe, hle, aBool, aTruth]
-      · unfold audio_rt_voice_alloc_va_find_free; rw [isList_toAList]
-        simp [aIsInt, aGuardTy, aLe, hle, aBool, aTruth]
+      . unfold audio_rt_voice_alloc_va_find_free; rw [isList_toAList]; simp [aIsInt, aGuardTy, aLe, hle, aBool, aTruth]
+      . unfold audio_rt_voice_alloc_scan_steps; rw [isList_toAList]; simp [aIsInt, aGuardTy, aLe, hle, aBool, aTruth]
+      . unfold audio_rt_voice_alloc_va_find_free; rw [isList_toAList]; simp [aIsInt, aGuardTy, aLe, hle, aBool, aTruth]
     · cases notes with
       | nil =>
         refine ⟨-1, 0, ?_, ?_, by omega, by omega, ?_, Or.inl ⟨rfl, fun k hk _ => by simp at hk⟩⟩
-        · unfold audio_rt_voice_alloc_va_find_free
-          simp [aIsInt, aGuardTy, aLe, hle, toAList, aNull, aBool, aTruth]
-        · unfold audio_rt_voice_alloc_scan_steps
-          simp [aIsInt, aGuardTy, aLe, hle, toAList, aNull, aBool, aTruth]
-        · unfold audio_rt_voice_alloc_va_find_free
-          simp [aIsInt, aGuardTy, aLe, hle, toAList, aNull, aBool, aTruth]
+        . unfold audio_rt_voice_alloc_va_find_free; simp [aIsInt, aGuardTy, aLe, hle, toAList, aNull, aBool, aTruth]
+        . unfold audio_rt_voice_alloc_scan_steps; simp [aIsInt, aGuardTy, aLe, hle, toAList, aNull, aBool, aTruth]
+        . unfold audio_rt_voice_alloc_va_find_free; simp [aIsInt, aGuardTy, aLe, hle, toAList, aNull, aBool, aTruth]
       | cons hd tl =>
         by_cases heq : hd = -1
         · refine ⟨idx, 1, ?_, ?_, by omega, by omega, ?_, Or.inr ⟨by omega, by omega, by simp, by simp [heq]⟩⟩
@@ -299,9 +276,8 @@ theorem va_find_free_spec (fuel : Nat) (notes : List Int) (idx lim : Int)
             simp [aIsInt, aGuardTy, aLe, hle, heq, toAList, aNull, aCar, aCdr, aNumEq, aAdd, aSub, aBool, aTruth, hrec]
           · unfold audio_rt_voice_alloc_scan_steps
             simp [aIsInt, aGuardTy, aLe, hle, heq, toAList, aNull, aCar, aCdr, aNumEq, aAdd, aSub, aBool, aTruth, hsrec]
-          · rw [hst]
-            unfold audio_rt_voice_alloc_va_find_free
-            simp [aIsInt, aGuardTy, aLe, hle, heq, toAList, aNull, aCar, aCdr, aNumEq, aAdd, aSub, aBool, aTruth, hsfuel]
+          . rw [hst]; unfold audio_rt_voice_alloc_va_find_free; simp [aIsInt, aGuardTy, aLe, hle, heq, toAList, aNull,
+              aCar, aCdr, aNumEq, aAdd, aSub, aBool, aTruth, hsfuel]
           · rcases hspec with ⟨rfl, hmiss⟩ | ⟨hlo, hhi, hlt, hget⟩
             · refine Or.inl ⟨rfl, fun k hk1 hk2 => ?_⟩
               cases k with
@@ -335,23 +311,19 @@ theorem va_find_oldest_spec (fuel : Nat) (full rem : List Int) (clock idx bidx b
   cases fuel with
   | zero => omega
   | succ fuel =>
-    by_cases hle : lim ≤ 0
+    by_cases hle : lim <= 0
     · refine ⟨bidx, 0, ?_, ?_, by omega, by omega, ?_, hb0, hbn, by omega, fun k _ hk => by omega⟩
       · unfold audio_rt_voice_alloc_va_find_oldest; rw [isList_toAList]
         simp [aIsInt, aGuardTy, aLe, hle, aBool, aTruth]
-      · unfold audio_rt_voice_alloc_tail_steps; rw [isList_toAList]
-        simp [aIsInt, aGuardTy, aLe, hle, aBool, aTruth]
+      . unfold audio_rt_voice_alloc_tail_steps; rw [isList_toAList]; simp [aIsInt, aGuardTy, aLe, hle, aBool, aTruth]
       · unfold audio_rt_voice_alloc_va_find_oldest; rw [isList_toAList]
         simp [aIsInt, aGuardTy, aLe, hle, aBool, aTruth]
     · cases rem with
       | nil =>
         refine ⟨bidx, 0, ?_, ?_, by omega, by omega, ?_, hb0, hbn, by omega, fun k hk _ => by simp at hk⟩
-        · unfold audio_rt_voice_alloc_va_find_oldest
-          simp [aIsInt, aGuardTy, aLe, hle, toAList, aNull, aBool, aTruth]
-        · unfold audio_rt_voice_alloc_tail_steps
-          simp [aIsInt, aGuardTy, aLe, hle, toAList, aNull, aBool, aTruth]
-        · unfold audio_rt_voice_alloc_va_find_oldest
-          simp [aIsInt, aGuardTy, aLe, hle, toAList, aNull, aBool, aTruth]
+        . unfold audio_rt_voice_alloc_va_find_oldest; simp [aIsInt, aGuardTy, aLe, hle, toAList, aNull, aBool, aTruth]
+        . unfold audio_rt_voice_alloc_tail_steps; simp [aIsInt, aGuardTy, aLe, hle, toAList, aNull, aBool, aTruth]
+        . unfold audio_rt_voice_alloc_va_find_oldest; simp [aIsInt, aGuardTy, aLe, hle, toAList, aNull, aBool, aTruth]
       | cons hd tl =>
         have hfuel' : (lim - 1).toNat < fuel := by omega
         have hhd_pair := hrem 0 (by simp) (by omega)
@@ -359,13 +331,10 @@ theorem va_find_oldest_spec (fuel : Nat) (full rem : List Int) (clock idx bidx b
         have hhd_eq : hd = full[idx.toNat]! := by simpa using hhd_pair.2
         have htl : ∀ k : Nat, k < tl.length → k < (lim - 1).toNat →
             (idx + 1).toNat + k < full.length ∧ tl[k]! = full[(idx + 1).toNat + k]! := by
-          intro k hk1 hk2
-          have hp := hrem (k + 1) (by simp; omega) (by omega)
+          intro k hk1 hk2; have hp := hrem (k + 1) (by simp; omega) (by omega)
           have hadd : idx.toNat + (k + 1) = (idx + 1).toNat + k := by omega
-          rw [hadd] at hp
-          simpa using hp
-        have hel_hd := (va_age_elapsed_spec clock hd).1
-        by_cases hgt : elapsed32 clock hd > bel
+          rw [hadd] at hp; simpa using hp
+        have hel_hd := (va_age_elapsed_spec clock hd).1; by_cases hgt : elapsed32 clock hd > bel
         · obtain ⟨r, s, hrec, hsrec, hs0, hsl, hsfuel, hr0, hrn, hge, hall⟩ :=
             va_find_oldest_spec fuel full tl clock (idx + 1) idx (elapsed32 clock hd) (lim - 1)
               hfuel' hi0 hidx_lt (by rw [hhd_eq]) (by omega) (by omega) htl
@@ -375,9 +344,8 @@ theorem va_find_oldest_spec (fuel : Nat) (full rem : List Int) (clock idx bidx b
             simp [aIsInt, aGuardTy, aLe, hle, hgt, toAList, aNull, aCar, aCdr, aGt, aAdd, aSub, aBool, aTruth, hel_hd, hrec]
           · unfold audio_rt_voice_alloc_tail_steps
             simp [aIsInt, aGuardTy, aLe, hle, toAList, aNull, aCdr, aAdd, aSub, aBool, aTruth, hsrec]
-          · rw [hst]
-            unfold audio_rt_voice_alloc_va_find_oldest
-            simp [aIsInt, aGuardTy, aLe, hle, hgt, toAList, aNull, aCar, aCdr, aGt, aAdd, aSub, aBool, aTruth, hel_hd, hsfuel]
+          . rw [hst]; unfold audio_rt_voice_alloc_va_find_oldest; simp [aIsInt, aGuardTy, aLe, hle, hgt, toAList, aNull,
+              aCar, aCdr, aGt, aAdd, aSub, aBool, aTruth, hel_hd, hsfuel]
           · intro k hk1 hk2
             cases k with
             | zero => simpa using hge
@@ -391,12 +359,11 @@ theorem va_find_oldest_spec (fuel : Nat) (full rem : List Int) (clock idx bidx b
             simp [aIsInt, aGuardTy, aLe, hle, hgt, toAList, aNull, aCar, aCdr, aGt, aAdd, aSub, aBool, aTruth, hel_hd, hrec]
           · unfold audio_rt_voice_alloc_tail_steps
             simp [aIsInt, aGuardTy, aLe, hle, toAList, aNull, aCdr, aAdd, aSub, aBool, aTruth, hsrec]
-          · rw [hst]
-            unfold audio_rt_voice_alloc_va_find_oldest
-            simp [aIsInt, aGuardTy, aLe, hle, hgt, toAList, aNull, aCar, aCdr, aGt, aAdd, aSub, aBool, aTruth, hel_hd, hsfuel]
+          . rw [hst]; unfold audio_rt_voice_alloc_va_find_oldest; simp [aIsInt, aGuardTy, aLe, hle, hgt, toAList, aNull,
+              aCar, aCdr, aGt, aAdd, aSub, aBool, aTruth, hel_hd, hsfuel]
           · intro k hk1 hk2
             cases k with
-            | zero => change elapsed32 clock hd ≤ elapsed32 clock (full[r.toNat]!); omega
+            | zero => change elapsed32 clock hd <= elapsed32 clock (full[r.toNat]!); omega
             | succ k' => simpa using hall k' (by simp at hk1; omega) (by omega)
 
 /-- Specification of extracted `va_assign_at`: equals `List.set` on `toAList`. -/
@@ -411,14 +378,11 @@ theorem va_assign_at_spec (fuel : Nat) (notes : List Int) (slot note : Int)
     | nil => simp at hlt; omega
     | cons hd tl =>
       unfold audio_rt_voice_alloc_va_assign_at
-      simp only [aIsInt, aGuardTy, ite_true, toAList, aNull, aBool, aTruth, aNumEq, aIsList]
-      by_cases hz : slot = 0
-      · subst hz
-        simp [toAList, aCons, aCdr]
+      simp only [aIsInt, aGuardTy, ite_true, toAList, aNull, aBool, aTruth, aNumEq, aIsList]; by_cases hz : slot = 0
+      . subst hz; simp [toAList, aCons, aCdr]
       · have hrec := va_assign_at_spec fuel tl (slot - 1) note (by simp at hfuel; omega) (by omega) (by simp at hlt; omega)
         have hidx : slot.toNat = (slot - 1).toNat + 1 := by omega
-        rw [hidx]
-        simp [hz, aCons, aCar, aCdr, aSub, hrec, toAList]
+        rw [hidx]; simp [hz, aCons, aCar, aCdr, aSub, hrec, toAList]
 
 /-- Specification of extracted `va_set_age`: writes `va_word32(age) ∈ [0, 2^32)` into `slot` preserving length. -/
 theorem va_set_age_spec (fuel : Nat) (ages : List Int) (slot age : Int)
@@ -428,18 +392,14 @@ theorem va_set_age_spec (fuel : Nat) (ages : List Int) (slot age : Int)
       ages'.length = ages.length ∧
       ages'[slot.toNat]! = Int.fmod age 4294967296 ∧
       0 ≤ ages'[slot.toNat]! ∧ ages'[slot.toNat]! < 4294967296 := by
-  have hw := va_word32_spec age
-  have hass := va_assign_at_spec fuel ages slot (Int.fmod age 4294967296) hfuel hs0 hslt
+  have hw := va_word32_spec age; have hass := va_assign_at_spec fuel ages slot (Int.fmod age 4294967296) hfuel hs0 hslt
   have hsn : slot.toNat < ages.length := by omega
   refine ⟨ages.set slot.toNat (Int.fmod age 4294967296), ?_, List.length_set, ?_, ?_, ?_⟩
-  · unfold audio_rt_voice_alloc_va_set_age
-    rw [isList_toAList, hw.1, hass]
-    dsimp only
-    rw [isList_toAList]
-    simp [aIsInt, aGuardTy]
-  · rw [List.getElem!_eq_getElem?_getD, List.getElem?_set_self hsn]; rfl
-  · rw [List.getElem!_eq_getElem?_getD, List.getElem?_set_self hsn]; exact hw.2.1
-  · rw [List.getElem!_eq_getElem?_getD, List.getElem?_set_self hsn]; exact hw.2.2
+  . unfold audio_rt_voice_alloc_va_set_age; rw [isList_toAList, hw.1,
+      hass]; dsimp only; rw [isList_toAList]; simp [aIsInt, aGuardTy]
+  . rw [List.getElem!_eq_getElem?_getD, List.getElem?_set_self hsn]; rfl
+  . rw [List.getElem!_eq_getElem?_getD, List.getElem?_set_self hsn]; exact hw.2.1
+  . rw [List.getElem!_eq_getElem?_getD, List.getElem?_set_self hsn]; exact hw.2.2
 
 /-- Unfolding helper for `va_pick_voice` on non-empty lists. -/
 theorem va_pick_voice_cases (fuel : Nat) (nh ah : Int) (nt at_ : List Int) (note clock n ex fr ol : Int)
@@ -449,23 +409,16 @@ theorem va_pick_voice_cases (fuel : Nat) (nh ah : Int) (nt at_ : List Int) (note
     (hol : audio_rt_voice_alloc_va_find_oldest fuel (toAList at_) (AVal.int clock) (AVal.int 1) (AVal.int 0) (AVal.int (elapsed32 clock ah)) (AVal.int (n - 1)) = AVal.int ol) :
     audio_rt_voice_alloc_va_pick_voice fuel (toAList (nh :: nt)) (toAList (ah :: at_)) (AVal.int note) (AVal.int clock) (AVal.int n) =
       AVal.int (if 0 ≤ ex then ex else if 0 ≤ fr then fr else ol) := by
-  have hnotle : ¬ (n ≤ 0) := by omega
-  have hel := (va_age_elapsed_spec clock ah).1
-  unfold audio_rt_voice_alloc_va_pick_voice
-  rw [hex, hfr]
-  rw [isList_toAList, isList_toAList]
-  have hnull_n : aNull (toAList (nh :: nt)) = AVal.nil := rfl
+  have hnotle : Not (n <= 0) := by omega
+  have hel := (va_age_elapsed_spec clock ah).1; unfold audio_rt_voice_alloc_va_pick_voice; rw [hex, hfr]
+  rw [isList_toAList, isList_toAList]; have hnull_n : aNull (toAList (nh :: nt)) = AVal.nil := rfl
   have hnull_a : aNull (toAList (ah :: at_)) = AVal.nil := rfl
   have hcar_a : aCar (toAList (ah :: at_)) = AVal.int ah := rfl
-  have hcdr_a : aCdr (toAList (ah :: at_)) = toAList at_ := rfl
-  rw [hnull_n, hnull_a, hcar_a, hcdr_a, hel]
-  have hsub : aSub (AVal.int n) (AVal.int 1) = AVal.int (n - 1) := rfl
-  rw [hsub, hol]
-  by_cases hex0 : 0 ≤ ex
-  · simp [hnotle, hex0]
+  have hcdr_a : aCdr (toAList (ah :: at_)) = toAList at_ := rfl; rw [hnull_n, hnull_a, hcar_a, hcdr_a, hel]
+  have hsub : aSub (AVal.int n) (AVal.int 1) = AVal.int (n - 1) := rfl; rw [hsub, hol]; by_cases hex0 : 0 <= ex
+  . simp [hnotle, hex0]
   · by_cases hfr0 : 0 ≤ fr
-    · simp [hnotle, hex0, hfr0]
-    · simp [hnotle, hex0, hfr0]
+    (. simp [hnotle, hex0, hfr0]); . simp [hnotle, hex0, hfr0]
 
 /-- Unfolding helper for `va_alloc_steps` on non-empty lists. -/
 theorem va_alloc_steps_cases (fuel : Nat) (nh ah : Int) (nt at_ : List Int) (note n ex fr s1 s2 s3 : Int)
@@ -477,20 +430,15 @@ theorem va_alloc_steps_cases (fuel : Nat) (nh ah : Int) (nt at_ : List Int) (not
     (hs3 : audio_rt_voice_alloc_tail_steps fuel (toAList at_) (AVal.int (n - 1)) = AVal.int s3) :
     audio_rt_voice_alloc_va_alloc_steps fuel (toAList (nh :: nt)) (toAList (ah :: at_)) (AVal.int note) (AVal.int n) =
       AVal.int (if 0 ≤ ex then s1 else if 0 ≤ fr then s1 + s2 else s1 + s2 + s3) := by
-  have hnotle : ¬ (n ≤ 0) := by omega
-  unfold audio_rt_voice_alloc_va_alloc_steps
-  rw [hex, hfr, hs1, hs2]
-  rw [isList_toAList, isList_toAList]
+  have hnotle : Not (n <= 0) := by omega
+  unfold audio_rt_voice_alloc_va_alloc_steps; rw [hex, hfr, hs1, hs2]; rw [isList_toAList, isList_toAList]
   have hnull_n : aNull (toAList (nh :: nt)) = AVal.nil := rfl
   have hnull_a : aNull (toAList (ah :: at_)) = AVal.nil := rfl
   have hcdr_a : aCdr (toAList (ah :: at_)) = toAList at_ := rfl
-  have hsub : aSub (AVal.int n) (AVal.int 1) = AVal.int (n - 1) := rfl
-  rw [hnull_n, hnull_a, hcdr_a, hsub, hs3]
-  by_cases hex0 : 0 ≤ ex
-  · simp [hnotle, hex0]
+  have hsub : aSub (AVal.int n) (AVal.int 1) = AVal.int (n - 1) := rfl; rw [hnull_n, hnull_a, hcdr_a, hsub, hs3]
+  by_cases hex0 : 0 <= ex; . simp [hnotle, hex0]
   · by_cases hfr0 : 0 ≤ fr
-    · simp [hnotle, hex0, hfr0]
-    · simp [hnotle, hex0, hfr0]
+    (. simp [hnotle, hex0, hfr0]); . simp [hnotle, hex0, hfr0]
 
 /-- `voice_alloc_bounded` (design section 6.4): for any non-empty voice bank of `n` voices, the extracted
 allocator selects a slot in `[0, n)`, its exact lockstep element-visit count `va_alloc_steps` is in
@@ -504,6 +452,13 @@ theorem voice_alloc_bounded (fuel : Nat) (notes ages : List Int) (note clock n :
     (∃ steps : Int,
       audio_rt_voice_alloc_va_alloc_steps fuel (toAList notes) (toAList ages) (AVal.int note) (AVal.int n) = AVal.int steps ∧
       0 ≤ steps ∧ steps ≤ 3 * n) := by
+  have hn0 : (0 : Int) <= n := by omega
+  have hnl1 : n.toNat < n.toNat + 1 := by omega
+  have hz : (0 : Int) <= 0 := by omega
+  have hm1 : (n - 1).toNat < n.toNat + 1 := by omega
+  have hm1f : (n - 1).toNat < fuel := by omega
+  have hm10 : (0 : Int) <= n - 1 := by omega
+  have h10 : (0 : Int) <= 1 := by omega
   cases hns : notes with
   | nil => rw [hns] at hnl; simp at hnl; omega
   | cons nh nt =>
@@ -513,25 +468,23 @@ theorem voice_alloc_bounded (fuel : Nat) (notes ages : List Int) (note clock n :
       have hal' : (ah :: at_).length = n.toNat := by simpa [has] using hal
       have htl : ∀ k : Nat, k < at_.length → k < (n - 1).toNat →
           (1 : Int).toNat + k < (ah :: at_).length ∧ at_[k]! = (ah :: at_)[(1 : Int).toNat + k]! := by
-        intro k hk1 _
-        constructor
-        · simp; omega
+        intro k hk1 _; constructor; . simp; omega
         · have : (1 : Int).toNat + k = k + 1 := by omega
           rw [this]; rfl
       obtain ⟨ex, s1, hex_eq, hs1_eq, hs10, hs1l, _, hex_sp⟩ :=
-        va_find_note_spec fuel (nh :: nt) note 0 n hfuel (by omega) (by omega)
+        va_find_note_spec fuel (nh :: nt) note 0 n hfuel hz hn0
       obtain ⟨fr, s2, hfr_eq, hs2_eq, hs20, hs2l, _, hfr_sp⟩ :=
-        va_find_free_spec fuel (nh :: nt) 0 n hfuel (by omega) (by omega)
+        va_find_free_spec fuel (nh :: nt) 0 n hfuel hz hn0
       obtain ⟨ol, s3, hol_eq, hs3_eq, hs30, hs3l, _, hol0, holn, _, _⟩ :=
-        va_find_oldest_spec fuel (ah :: at_) at_ clock 1 0 (elapsed32 clock ah) (n - 1)
-          (by omega) (by omega) (by simp) rfl (by omega) (by omega) htl
+        va_find_oldest_spec fuel (ah :: at_) at_ clock 1 0 (elapsed32 clock ah) (n - 1) hm1f hz (by simp) rfl h10
+          hm10 htl
       obtain ⟨ex', _, hex'_eq, _, _, _, _, hex'_sp⟩ :=
-        va_find_note_spec (n.toNat + 1) (nh :: nt) note 0 n (by omega) (by omega) (by omega)
+        va_find_note_spec (n.toNat + 1) (nh :: nt) note 0 n hnl1 hz hn0
       obtain ⟨fr', _, hfr'_eq, _, _, _, _, hfr'_sp⟩ :=
-        va_find_free_spec (n.toNat + 1) (nh :: nt) 0 n (by omega) (by omega) (by omega)
+        va_find_free_spec (n.toNat + 1) (nh :: nt) 0 n hnl1 hz hn0
       obtain ⟨ol', _, hol'_eq, _, _, _, _, _, _, _, _⟩ :=
-        va_find_oldest_spec (n.toNat + 1) (ah :: at_) at_ clock 1 0 (elapsed32 clock ah) (n - 1)
-          (by omega) (by omega) (by simp) rfl (by omega) (by omega) htl
+        va_find_oldest_spec (n.toNat + 1) (ah :: at_) at_ clock 1 0 (elapsed32 clock ah) (n - 1) hm1 hz (by simp) rfl
+          h10 hm10 htl
       have hpick := va_pick_voice_cases fuel nh ah nt at_ note clock n ex fr ol hn hex_eq hfr_eq hol_eq
       have hsteps := va_alloc_steps_cases fuel nh ah nt at_ note n ex fr s1 s2 s3 hn hex_eq hfr_eq hs1_eq hs2_eq hs3_eq
       -- Also obtain equality at minimal fuel `n.toNat + 1`:
@@ -539,82 +492,66 @@ theorem voice_alloc_bounded (fuel : Nat) (notes ages : List Int) (note clock n :
           lim.toNat < f1 → lim.toNat < f2 → 0 ≤ idx → 0 ≤ lim →
           audio_rt_voice_alloc_va_find_note f1 (toAList xs) (AVal.int tgt) (AVal.int idx) (AVal.int lim) =
             audio_rt_voice_alloc_va_find_note f2 (toAList xs) (AVal.int tgt) (AVal.int idx) (AVal.int lim) := by
-        intro f1 f2 xs tgt idx lim hf1 hf2 hi0 hl0
-        induction f1 generalizing f2 xs idx lim with
+        intro f1 f2 xs tgt idx lim hf1 hf2 hi0 hl0; induction f1 generalizing f2 xs idx lim with
         | zero => omega
         | succ f1' ih =>
           cases f2 with
           | zero => omega
           | succ f2' =>
-            unfold audio_rt_voice_alloc_va_find_note
-            simp only [isList_toAList, aIsInt, aGuardTy, ite_true, aLe]
-            by_cases hle : lim ≤ 0
-            · simp [hle, aBool, aTruth]
+            unfold audio_rt_voice_alloc_va_find_note; simp only [isList_toAList, aIsInt, aGuardTy, ite_true, aLe]
+            by_cases hle : lim <= 0; . simp [hle, aBool, aTruth]
             · cases xs with
               | nil => simp [hle, toAList, aNull, aBool, aTruth]
               | cons h t =>
-                by_cases he : h = tgt
-                · simp [hle, he, toAList, aNull, aCar, aNumEq, aBool, aTruth]
+                by_cases he : h = tgt; . simp [hle, he, toAList, aNull, aCar, aNumEq, aBool, aTruth]
                 · have hsub := ih f2' t (idx + 1) (lim - 1) (by omega) (by omega) (by omega) (by omega)
                   simp [hle, he, toAList, aNull, aCar, aCdr, aNumEq, aAdd, aSub, aBool, aTruth, hsub]
       have hsame_fr : ∀ (f1 f2 : Nat) (xs : List Int) (idx lim : Int),
           lim.toNat < f1 → lim.toNat < f2 → 0 ≤ idx → 0 ≤ lim →
           audio_rt_voice_alloc_va_find_free f1 (toAList xs) (AVal.int idx) (AVal.int lim) =
             audio_rt_voice_alloc_va_find_free f2 (toAList xs) (AVal.int idx) (AVal.int lim) := by
-        intro f1 f2 xs idx lim hf1 hf2 hi0 hl0
-        induction f1 generalizing f2 xs idx lim with
+        intro f1 f2 xs idx lim hf1 hf2 hi0 hl0; induction f1 generalizing f2 xs idx lim with
         | zero => omega
         | succ f1' ih =>
           cases f2 with
           | zero => omega
           | succ f2' =>
-            unfold audio_rt_voice_alloc_va_find_free
-            simp only [isList_toAList, aIsInt, aGuardTy, ite_true, aLe]
-            by_cases hle : lim ≤ 0
-            · simp [hle, aBool, aTruth]
+            unfold audio_rt_voice_alloc_va_find_free; simp only [isList_toAList, aIsInt, aGuardTy, ite_true, aLe]
+            by_cases hle : lim <= 0; . simp [hle, aBool, aTruth]
             · cases xs with
               | nil => simp [hle, toAList, aNull, aBool, aTruth]
               | cons h t =>
-                by_cases he : h = -1
-                · simp [hle, he, toAList, aNull, aCar, aNumEq, aBool, aTruth]
+                by_cases he : h = -1; . simp [hle, he, toAList, aNull, aCar, aNumEq, aBool, aTruth]
                 · have hsub := ih f2' t (idx + 1) (lim - 1) (by omega) (by omega) (by omega) (by omega)
                   simp [hle, he, toAList, aNull, aCar, aCdr, aNumEq, aAdd, aSub, aBool, aTruth, hsub]
       have hsame_ol : ∀ (f1 f2 : Nat) (xs : List Int) (idx bidx bel lim : Int),
           lim.toNat < f1 → lim.toNat < f2 → 0 ≤ idx → 0 ≤ lim →
           audio_rt_voice_alloc_va_find_oldest f1 (toAList xs) (AVal.int clock) (AVal.int idx) (AVal.int bidx) (AVal.int bel) (AVal.int lim) =
             audio_rt_voice_alloc_va_find_oldest f2 (toAList xs) (AVal.int clock) (AVal.int idx) (AVal.int bidx) (AVal.int bel) (AVal.int lim) := by
-        intro f1 f2 xs idx bidx bel lim hf1 hf2 hi0 hl0
-        induction f1 generalizing f2 xs idx bidx bel lim with
+        intro f1 f2 xs idx bidx bel lim hf1 hf2 hi0 hl0; induction f1 generalizing f2 xs idx bidx bel lim with
         | zero => omega
         | succ f1' ih =>
           cases f2 with
           | zero => omega
           | succ f2' =>
-            unfold audio_rt_voice_alloc_va_find_oldest
-            simp only [isList_toAList, aIsInt, aGuardTy, ite_true, aLe]
-            by_cases hle : lim ≤ 0
-            · simp [hle, aBool, aTruth]
+            unfold audio_rt_voice_alloc_va_find_oldest; simp only [isList_toAList, aIsInt, aGuardTy, ite_true, aLe]
+            by_cases hle : lim <= 0; . simp [hle, aBool, aTruth]
             · cases xs with
               | nil => simp [hle, toAList, aNull, aBool, aTruth]
               | cons h t =>
-                have hel_h := (va_age_elapsed_spec clock h).1
-                by_cases hgt : elapsed32 clock h > bel
+                have hel_h := (va_age_elapsed_spec clock h).1; by_cases hgt : elapsed32 clock h > bel
                 · have hsub := ih f2' t (idx + 1) idx (elapsed32 clock h) (lim - 1) (by omega) (by omega) (by omega) (by omega)
                   simp [hle, hgt, toAList, aNull, aCar, aCdr, aGt, aAdd, aSub, aBool, aTruth, hel_h, hsub]
                 · have hsub := ih f2' t (idx + 1) bidx bel (lim - 1) (by omega) (by omega) (by omega) (by omega)
                   simp [hle, hgt, toAList, aNull, aCar, aCdr, aGt, aAdd, aSub, aBool, aTruth, hel_h, hsub]
       have hex_same : AVal.int ex' = AVal.int ex := by
-        rw [← hex'_eq, ← hex_eq]
-        exact hsame_fn (n.toNat + 1) fuel (nh :: nt) note 0 n (by omega) hfuel (by omega) (by omega)
+        rw [<- hex'_eq, <- hex_eq]; exact hsame_fn (n.toNat + 1) fuel (nh :: nt) note 0 n hnl1 hfuel hz hn0
       have hfr_same : AVal.int fr' = AVal.int fr := by
-        rw [← hfr'_eq, ← hfr_eq]
-        exact hsame_fr (n.toNat + 1) fuel (nh :: nt) 0 n (by omega) hfuel (by omega) (by omega)
+        rw [<- hfr'_eq, <- hfr_eq]; exact hsame_fr (n.toNat + 1) fuel (nh :: nt) 0 n hnl1 hfuel hz hn0
       have hol_same : AVal.int ol' = AVal.int ol := by
-        rw [← hol'_eq, ← hol_eq]
-        exact hsame_ol (n.toNat + 1) fuel at_ 1 0 (elapsed32 clock ah) (n - 1) (by omega) (by omega) (by omega) (by omega)
-      injection hex_same with hex_eq_val
-      injection hfr_same with hfr_eq_val
-      injection hol_same with hol_eq_val
+        rw [<- hol'_eq, <- hol_eq]
+        exact hsame_ol (n.toNat + 1) fuel at_ 1 0 (elapsed32 clock ah) (n - 1) hm1 hm1f h10 hm10
+      injection hex_same with hex_eq_val; injection hfr_same with hfr_eq_val; injection hol_same with hol_eq_val
       have hpick_min : audio_rt_voice_alloc_va_pick_voice (n.toNat + 1) (toAList (nh :: nt)) (toAList (ah :: at_)) (AVal.int note) (AVal.int clock) (AVal.int n) =
           AVal.int (if 0 ≤ ex then ex else if 0 ≤ fr then fr else ol) := by
         rw [va_pick_voice_cases (n.toNat + 1) nh ah nt at_ note clock n ex' fr' ol' hn hex'_eq hfr'_eq hol'_eq,
@@ -622,22 +559,19 @@ theorem voice_alloc_bounded (fuel : Nat) (notes ages : List Int) (note clock n :
       constructor
       · refine ⟨if 0 ≤ ex then ex else if 0 ≤ fr then fr else ol, hpick, hpick_min, ?_, ?_⟩
         · split
-          · assumption
+          . assumption
           · split
-            · assumption
-            · exact hol0
+            (. assumption); . exact hol0
         · split
           · rcases hex_sp with ⟨rfl, _⟩ | ⟨_, hhi, _, _⟩ <;> omega
           · split
             · rcases hfr_sp with ⟨rfl, _⟩ | ⟨_, hhi, _, _⟩ <;> omega
-            · omega
+            . omega
       · refine ⟨if 0 ≤ ex then s1 else if 0 ≤ fr then s1 + s2 else s1 + s2 + s3, hsteps, ?_, ?_⟩
         · split
-          · exact hs10
-          · split <;> omega
+          (. exact hs10); . split <;> omega
         · split
-          · omega
-          · split <;> omega
+          (. omega); . split <;> omega
 
 /-- `voice_alloc_unique` (design section 6.4): allocating any active note (`note ≥ 0`) via the extracted
 `va_pick_voice` and `va_assign_at` preserves uniqueness: no active note is ever assigned to two voices. -/
@@ -659,9 +593,7 @@ theorem voice_alloc_unique (fuel : Nat) (notes ages : List Int) (note clock n : 
       have hu' : UniqueActive (nh :: nt) := by simpa [hns] using hu
       have htl : ∀ k : Nat, k < at_.length → k < (n - 1).toNat →
           (1 : Int).toNat + k < (ah :: at_).length ∧ at_[k]! = (ah :: at_)[(1 : Int).toNat + k]! := by
-        intro k hk1 _
-        constructor
-        · simp; omega
+        intro k hk1 _; constructor; . simp; omega
         · have : (1 : Int).toNat + k = k + 1 := by omega
           rw [this]; rfl
       obtain ⟨ex, _, hex_eq, _, _, _, _, hex_sp⟩ :=
@@ -680,37 +612,33 @@ theorem voice_alloc_unique (fuel : Nat) (notes ages : List Int) (note clock n : 
             audio_rt_voice_alloc_va_pick_voice fuel (toAList (nh :: nt)) (toAList (ah :: at_)) (AVal.int note) (AVal.int clock) (AVal.int n) = AVal.int s ∧
             audio_rt_voice_alloc_va_assign_at fuel (toAList (nh :: nt)) (AVal.int s) (AVal.int note) = toAList notes' ∧
             0 ≤ s ∧ s < n ∧ notes'.length = (nh :: nt).length ∧ notes'[s.toNat]! = note ∧ UniqueActive notes' := by
-        intro slot hpick hs0 hsn hother
-        have hlt_len : slot < (nh :: nt).length := by omega
+        intro slot hpick hs0 hsn hother; have hlt_len : slot < (nh :: nt).length := by omega
         have hsl_nat : slot.toNat < (nh :: nt).length := by omega
         have hass := va_assign_at_spec fuel (nh :: nt) slot note (by omega) hs0 hlt_len
         refine ⟨slot, (nh :: nt).set slot.toNat note, hpick, hass, hs0, hsn, List.length_set, ?_, ?_⟩
-        · rw [List.getElem!_eq_getElem?_getD, List.getElem?_set_self hsl_nat]; rfl
-        · exact uniqueActive_set (nh :: nt) slot.toNat note hu' hsl_nat hother
-      by_cases hex0 : 0 ≤ ex
+        . rw [List.getElem!_eq_getElem?_getD, List.getElem?_set_self hsl_nat]; rfl
+        . exact uniqueActive_set (nh :: nt) slot.toNat note hu' hsl_nat hother
+      by_cases hex0 : 0 <= ex
       · rcases hex_sp with ⟨rfl, _⟩ | ⟨_, hhi, hlt, hget⟩
-        · omega
+        . omega
         · have hpick : audio_rt_voice_alloc_va_pick_voice fuel (toAList (nh :: nt)) (toAList (ah :: at_)) (AVal.int note) (AVal.int clock) (AVal.int n) = AVal.int ex := by
             simpa [hex0] using hpick_all
-          apply finish ex hpick (by omega) (by omega)
-          intro j hj hne hjnote
+          apply finish ex hpick (by omega) (by omega); intro j hj hne hjnote
           have hsub : (ex - 0).toNat = ex.toNat := by omega
-          rw [hsub] at hget hlt
-          have hjeq := hu' j ex.toNat hj hlt (by omega) (by rw [hjnote, hget])
-          exact hne hjeq
+          rw [hsub] at hget hlt; have hjeq := hu' j ex.toNat hj hlt (by omega) (by rw [hjnote, hget]); exact hne hjeq
       · rcases hex_sp with ⟨_, hmiss⟩ | ⟨hlo, _, _, _⟩
         · have hno : ∀ j : Nat, j < (nh :: nt).length → (nh :: nt)[j]! ≠ note := fun j hj =>
             hmiss j hj (by omega)
-          by_cases hfr0 : 0 ≤ fr
+          by_cases hfr0 : 0 <= fr
           · rcases hfr_sp with ⟨rfl, _⟩ | ⟨_, hhi, _, _⟩
-            · omega
+            . omega
             · have hpick : audio_rt_voice_alloc_va_pick_voice fuel (toAList (nh :: nt)) (toAList (ah :: at_)) (AVal.int note) (AVal.int clock) (AVal.int n) = AVal.int fr := by
                 simpa [hex0, hfr0] using hpick_all
               exact finish fr hpick (by omega) (by omega) (fun j hj _ => hno j hj)
           · have hpick : audio_rt_voice_alloc_va_pick_voice fuel (toAList (nh :: nt)) (toAList (ah :: at_)) (AVal.int note) (AVal.int clock) (AVal.int n) = AVal.int ol := by
               simpa [hex0, hfr0] using hpick_all
             exact finish ol hpick hol0 (by omega) (fun j hj _ => hno j hj)
-        · omega
+        . omega
 
 /-- `voice_alloc_steals_oldest` (design section 6.4): when a full voice bank neither already holds `note`
 nor has any free (`-1`) slot, `va_pick_voice` steals a slot in `[0, n)` whose modular 32-bit elapsed age
@@ -732,9 +660,7 @@ theorem voice_alloc_steals_oldest (fuel : Nat) (notes ages : List Int) (note clo
       have hal' : (ah :: at_).length = n.toNat := by simpa [has] using hal
       have htl : ∀ k : Nat, k < at_.length → k < (n - 1).toNat →
           (1 : Int).toNat + k < (ah :: at_).length ∧ at_[k]! = (ah :: at_)[(1 : Int).toNat + k]! := by
-        intro k hk1 _
-        constructor
-        · simp; omega
+        intro k hk1 _; constructor; . simp; omega
         · have : (1 : Int).toNat + k = k + 1 := by omega
           rw [this]; rfl
       obtain ⟨ex, _, hex_eq, _, _, _, _, hex_sp⟩ :=
@@ -746,17 +672,12 @@ theorem voice_alloc_steals_oldest (fuel : Nat) (notes ages : List Int) (note clo
           (by omega) (by omega) (by simp) rfl (by omega) (by omega) htl
       have hex_neg : ex = -1 := by
         rcases hex_sp with ⟨rfl, _⟩ | ⟨_, _, hlt, hget⟩
-        · rfl
-        · exfalso
-          exact hno_note (ex - 0).toNat (by simpa [hns] using hlt) (by simpa [hns] using hget)
+        (. rfl); . exfalso; exact hno_note (ex - 0).toNat (by simpa [hns] using hlt) (by simpa [hns] using hget)
       have hfr_neg : fr = -1 := by
         rcases hfr_sp with ⟨rfl, _⟩ | ⟨_, _, hlt, hget⟩
-        · rfl
-        · exfalso
-          exact hno_free (fr - 0).toNat (by simpa [hns] using hlt) (by simpa [hns] using hget)
+        (. rfl); . exfalso; exact hno_free (fr - 0).toNat (by simpa [hns] using hlt) (by simpa [hns] using hget)
       have hpick := va_pick_voice_cases fuel nh ah nt at_ note clock n ex fr ol hn hex_eq hfr_eq hol_eq
-      refine ⟨ol, ?_, hol0, by omega, ?_⟩
-      · simpa [hex_neg, hfr_neg] using hpick
+      refine .intro ol (.intro ?_ (.intro hol0 (.intro (by omega) ?_))); . simpa [hex_neg, hfr_neg] using hpick
       · intro k hk
         cases k with
         | zero => simpa using hge0

@@ -2,7 +2,7 @@
 /-
   OsNetTlsNativeSafety: universal Lean 4 safety theorems TL1..TL8 for the zero-import
   AlienNet v3 scalar native TLS 1.3 decision kernel
-  (lib/os_net_tls_access.aln -> bench/verify/os/OsNetTlsNativeExtracted.lean).
+  (lib/os/net_tls_access.aln -> bench/verify/os/OsNetTlsNativeExtracted.lean).
   Specification: docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Sections 4.1, 4.4, 7.1.
   Init-only Lean 4, zero sorry, zero axiom, zero native_decide, 100% #print axioms audited.
 -/

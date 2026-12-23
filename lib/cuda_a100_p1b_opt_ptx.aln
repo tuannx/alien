@@ -1,0 +1,526 @@
+;;; lib/cuda_a100_p1b_opt_ptx.aln -- Pure-Alien Ampere sm_80 PTX upgrades for A100 P1-B.
+;;;
+;;; Pure-Alien PTX emitter (zero !dyn, zero bra.uni, zero .local). Emits two zero-spill sm_80 PTX
+;;; kernels and runtime/plan wiring helpers targeting the two trailing A100 P1-B cells:
+;;;   1. pr1_sdpa_full_bf16_d128_opt: 81920 B dynamic-SMEM 3-slot K/V ring FlashAttention-2
+;;;      (Br=128, Bc=64, D=128, 128 threads, 2 CTAs/SM, hoisted loop invariants, ldmatrix
+;;;      double-buffering, t==0 rescale guard + +Inf/-Inf equality guards, 719 traps).
+;;;   2. rse_bwd_scatter_bf16_d64_w32_{sum,mean}: 32-lane full-warp-per-bag coalesced FP32
+;;;      atomic scatter backward (256 threads = 8 bags/CTA, 2x unrolled with odd-length tail,
+;;;      full 64-bit length/alignment/grid/monotonicity/range 719 traps).
+
+(module cuda_a100_p1b_opt_ptx
+  (import ml.runtime :as rt)
+  (import ml.cuda_pr1_ops :as pr1)
+  (import ml.cuda_recsys_sparse_emb :as rse)
+  (export pr1-sdpa-full-bf16-d128-opt-name pr1-sdpa-full-bf16-d128-opt-smem
+          pr1-sdpa-full-bf16-d128-opt-ptx pr1-sdpa-full-bf16-d128-opt-load!
+          pr1-sdpa-full-bf16-d128-opt-launch!
+          rse-bwd-w32-name rse-bwd-w32-block rse-bwd-w32-grid-x
+          rse-bwd-w32-ptx rse-bwd-w32-plan-compile!)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Shared PTX formatting helpers
+  ;; ---------------------------------------------------------------------------
+
+  (def- rev-push ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (rev-push (cdr xs) (cons (car xs) acc))))
+
+  (def- flat-rev ((xss (list (list str))) (acc (list str))) -> (list str)
+    (if (null xss) (reverse acc) (flat-rev (cdr xss) (rev-push (car xss) acc))))
+
+  (def- flat ((xss (list (list str))) (acc (list str))) -> (list str)
+    (flat-rev xss (rev-push acc nil)))
+
+  (def- map-range-loop ((i i64) (n i64) (f (fn (i64) (list str))) (acc (list (list str)))) -> (list str)
+    (if (fx>= i n) (flat (reverse acc) nil)
+      (map-range-loop (fx+ i 1) n f (cons (f i) acc))))
+
+  (def- map-range ((lo i64) (hi i64) (f (fn (i64) (list str)))) -> (list str)
+    (map-range-loop lo hi f nil))
+
+  (def- lr ((pfx str) (i i64)) -> str (cat "%" pfx (str i)))
+
+  (def- mma-bf16 ((d str) (di i64) (a str) (ai i64) (b0 str) (b1 str)) -> str
+    (cat "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {"
+         (lr d di) ", " (lr d (fx+ di 1)) ", " (lr d (fx+ di 2)) ", " (lr d (fx+ di 3)) "}, {"
+         (lr a ai) ", " (lr a (fx+ ai 1)) ", " (lr a (fx+ ai 2)) ", " (lr a (fx+ ai 3)) "}, {"
+         b0 ", " b1 "}, {"
+         (lr d di) ", " (lr d (fx+ di 1)) ", " (lr d (fx+ di 2)) ", " (lr d (fx+ di 3)) "}"))
+
+  (def- zero-f32s ((pfx str) (n i64)) -> (list str)
+    (map-range 0 n (lambda ((i i64)) (list (cat "mov.f32 " (lr pfx i) ", 0f00000000")))))
+
+  (def- fmt-ins ((s str)) -> str
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) "")
+        ((equal (sub s 0 1) " ") s)
+        ((equal (sub s (fx- n 1) n) ":") s)
+        (t (cat "  " s ";")))))
+
+  (def- fmt-body ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc)
+      (fmt-body (cdr xs) (cons (fmt-ins (car xs)) acc))))
+
+  (def- ceil-div ((a i64) (b i64)) -> i64 (fx/ (fx+ a (fx- b 1)) b))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. pr1_sdpa_full_bf16_d128_opt (Br=128, Bc=64, 4 warps, 80 KiB 3-slot K/V ring, cold OOL safe path)
+  ;; ---------------------------------------------------------------------------
+
+  (def pr1-sdpa-full-bf16-d128-opt-name () -> str "pr1_sdpa_full_bf16_d128_opt")
+  (def pr1-sdpa-full-bf16-d128-opt-smem () -> i64 81920)
+
+  ;; Emits 8 cp.async.cg.L2::256B 16B transfers (128 threads x 128B = 16 KiB = 64 x 128 BF16).
+  (def- emit-cp64 ((bank-reg str) (src-reg str)) -> (list str)
+    (append
+      (list (cat "add.u32 %r23, " bank-reg ", %cp_off"))
+      (map-range 0 8 (lambda ((i i64))
+        (let ((off (str (fx* i 2048))))
+          (list (cat "cp.async.cg.shared.global.L2::256B [%r23 + " off "], [" src-reg " + " off "], 16")))))
+      (list "cp.async.commit_group")))
+
+  ;; Emits 16 cp.async.cg.L2::256B 16B transfers (128 threads x 256B = 32 KiB = 128 x 128 BF16) for sQ.
+  (def- emit-cpq128 ((base-reg str) (src-reg str)) -> (list str)
+    (append
+      (list (cat "add.u32 %r23, " base-reg ", %cp_off"))
+      (map-range 0 16 (lambda ((i i64))
+        (let ((off (str (fx* i 2048))))
+          (list (cat "cp.async.cg.shared.global.L2::256B [%r23 + " off "], [" src-reg " + " off "], 16")))))
+      (list "cp.async.commit_group")))
+
+  ;; Emits Q[32,128] (from sQ) @ K[64,128]^T -> S0 (%s0..31) & S1 (%s32..63), 0 RAW stalls.
+  (def- emit-qkt-m2 () -> (list str)
+    (map-range 0 8 (lambda ((k i64))
+      (let ((xoff (str (fx* k 32))))
+        (append
+          (list (cat "xor.b32 %r20, %ko_q, " xoff)
+                "ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%qr0, %qr1, %qr2, %qr3}, [%r20 + 0]"
+                "ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%qr4, %qr5, %qr6, %qr7}, [%r20 + 4096]"
+                (cat "xor.b32 %r20, %ko_cur, " xoff)
+                "ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%kb0, %kb1, %kb2, %kb3}, [%r20 + 0]")
+          (map-range 0 4 (lambda ((n2 i64))
+            (let* ((cur (if (fx= (fxand n2 1) 0) 0 4))
+                   (nxt (if (fx= (fxand n2 1) 0) 4 0))
+                   (s0 (fx* (fx* n2 2) 4)) (s1 (fx* (fx+ (fx* n2 2) 1) 4)))
+              (append
+                (if (fx< n2 3)
+                  (list (cat "ldmatrix.sync.aligned.x4.m8n8.shared.b16 {"
+                             (lr "kb" nxt) ", " (lr "kb" (fx+ nxt 1)) ", "
+                             (lr "kb" (fx+ nxt 2)) ", " (lr "kb" (fx+ nxt 3))
+                             "}, [%r20 + " (str (fx* (fx+ n2 1) 4096)) "]"))
+                  nil)
+                (list (mma-bf16 "s" s0 "qr" 0 (lr "kb" cur) (lr "kb" (fx+ cur 1)))
+                      (mma-bf16 "s" s1 "qr" 0 (lr "kb" (fx+ cur 2)) (lr "kb" (fx+ cur 3)))
+                      (mma-bf16 "s" (fx+ 32 s0) "qr" 4 (lr "kb" cur) (lr "kb" (fx+ cur 1)))
+                      (mma-bf16 "s" (fx+ 32 s1) "qr" 4 (lr "kb" (fx+ cur 2)) (lr "kb" (fx+ cur 3)))))))))))))
+
+  ;; Emits P[32,64] @ V[64,128] -> A0 & A1, k-outer d2-inner (0 RAW MMA stalls, continuous ping-pong!).
+  (def- emit-pv-m2 () -> (list str)
+    (append
+      (list "ldmatrix.sync.aligned.x4.trans.m8n8.shared.b16 {%kb0, %kb1, %kb2, %kb3}, [%ko_cur + 0]")
+      (map-range 0 32 (lambda ((idx i64))
+        (let* ((k (fx/ idx 8)) (d2 (fxand idx 7))
+               (cur (if (fx= (fxand idx 1) 0) 0 4))
+               (nxt (if (fx= (fxand idx 1) 0) 4 0))
+               (a0 (fx* (fx* d2 2) 4)) (a1 (fx* (fx+ (fx* d2 2) 1) 4))
+               (ni (fx+ idx 1)) (nk (fx/ ni 8)) (nd2 (fxand ni 7)))
+          (append
+            (if (fx< ni 32)
+              (list (cat "xor.b32 %r20, %ko_cur, " (str (fx* nd2 32)))
+                    (cat "ldmatrix.sync.aligned.x4.trans.m8n8.shared.b16 {"
+                         (lr "kb" nxt) ", " (lr "kb" (fx+ nxt 1)) ", "
+                         (lr "kb" (fx+ nxt 2)) ", " (lr "kb" (fx+ nxt 3))
+                         "}, [%r20 + " (str (fx* nk 4096)) "]"))
+              nil)
+            (list (mma-bf16 "a" a0 "pr" (fx* k 4) (lr "kb" cur) (lr "kb" (fx+ cur 1)))
+                  (mma-bf16 "a" a1 "pr" (fx* k 4) (lr "kb" (fx+ cur 2)) (lr "kb" (fx+ cur 3)))
+                  (mma-bf16 "a" (fx+ 64 a0) "pr" (fx+ 16 (fx* k 4)) (lr "kb" cur) (lr "kb" (fx+ cur 1)))
+                  (mma-bf16 "a" (fx+ 64 a1) "pr" (fx+ 16 (fx* k 4)) (lr "kb" (fx+ cur 2)) (lr "kb" (fx+ cur 3))))))))))
+
+  (def- sdpa-scores-max ((s-off i64) (r0 str) (r1 str)) -> (list str)
+    (map-range 0 8 (lambda ((t i64))
+      (let ((b (fx+ s-off (fx* t 4))))
+        (list (cat "max.f32 " r0 ", " r0 ", " (lr "s" b))
+              (cat "max.f32 " r0 ", " r0 ", " (lr "s" (fx+ b 1)))
+              (cat "max.f32 " r1 ", " r1 ", " (lr "s" (fx+ b 2)))
+              (cat "max.f32 " r1 ", " r1 ", " (lr "s" (fx+ b 3))))))))
+
+  (def- sdpa-shfl2 ((op str) (r0 str) (r1 str)) -> (list str)
+    (list (cat "shfl.sync.bfly.b32 %ft0, " r0 ", 2, 31, 0xffffffff") (cat op " " r0 ", " r0 ", %ft0")
+          (cat "shfl.sync.bfly.b32 %ft0, " r0 ", 1, 31, 0xffffffff") (cat op " " r0 ", " r0 ", %ft0")
+          (cat "shfl.sync.bfly.b32 %ft0, " r1 ", 2, 31, 0xffffffff") (cat op " " r1 ", " r1 ", %ft0")
+          (cat "shfl.sync.bfly.b32 %ft0, " r1 ", 1, 31, 0xffffffff") (cat op " " r1 ", " r1 ", %ft0")))
+
+  ;; 32-score ex2 + pack + interleaved 64 acc FMULs (dual-issued FP32+SFU on Ampere!).
+  (def- emit-sdpa-ex2-mg ((mg i64) (use-fma bool) (do-scale bool)) -> (list str)
+    (let ((s-off (fx* mg 32)) (p-off (fx* mg 16)) (a-off (fx* mg 64))
+          (m0 (if (fx= mg 0) "%m0" "%m2")) (m1 (if (fx= mg 0) "%m1" "%m3")))
+      (map-range 0 8 (lambda ((t i64))
+        (let* ((b (fx+ s-off (fx* t 4))) (g (fx/ t 2)) (lo (fx= (fxand t 1) 0))
+               (pr0 (lr "pr" (fx+ p-off (fx+ (fx* g 4) (if lo 0 2)))))
+               (pr1 (lr "pr" (fx+ p-off (fx+ (fx* g 4) (if lo 1 3)))))
+               (ab0 (fx+ a-off (fx* t 8))) (ab1 (fx+ ab0 4))
+               (sc (lambda ((idx i64) (m str) (al str) (ta str) (tb str))
+                     (if use-fma
+                       (list (cat "fma.rn.f32 " ta ", " (lr "s" idx) ", %fsc, " al)
+                             (cat "fma.rn.f32 " tb ", " (lr "s" (fx+ idx 1)) ", %fsc, " al))
+                       (list (cat "sub.f32 " ta ", " (lr "s" idx) ", " m)
+                             (cat "setp.eq.f32 %p2, " (lr "s" idx) ", " m)
+                             (cat "selp.f32 " ta ", 0f00000000, " ta ", %p2")
+                             (cat "mul.f32 " ta ", " ta ", %fsc")
+                             (cat "sub.f32 " tb ", " (lr "s" (fx+ idx 1)) ", " m)
+                             (cat "setp.eq.f32 %p2, " (lr "s" (fx+ idx 1)) ", " m)
+                             (cat "selp.f32 " tb ", 0f00000000, " tb ", %p2")
+                             (cat "mul.f32 " tb ", " tb ", %fsc")))))
+               (acc4 (lambda ((ab i64))
+                       (if do-scale
+                         (list (cat "mul.f32 " (lr "a" ab) ", " (lr "a" ab) ", %sc0")
+                               (cat "mul.f32 " (lr "a" (fx+ ab 1)) ", " (lr "a" (fx+ ab 1)) ", %sc0")
+                               (cat "mul.f32 " (lr "a" (fx+ ab 2)) ", " (lr "a" (fx+ ab 2)) ", %sc1")
+                               (cat "mul.f32 " (lr "a" (fx+ ab 3)) ", " (lr "a" (fx+ ab 3)) ", %sc1"))
+                         nil))))
+          (flat
+            (list
+              (sc b m0 "%al0" "%ft0" "%ft1")
+              (sc (fx+ b 2) m1 "%al1" "%ft2" "%ft3")
+              '("ex2.approx.ftz.f32 %ft0, %ft0" "ex2.approx.ftz.f32 %ft1, %ft1")
+              (acc4 ab0)
+              '("ex2.approx.ftz.f32 %ft2, %ft2" "ex2.approx.ftz.f32 %ft3, %ft3")
+              (acc4 ab1)
+              (list (cat "cvt.rn.bf16x2.f32 " pr0 ", %ft1, %ft0")
+                    (cat "cvt.rn.bf16x2.f32 " pr1 ", %ft3, %ft2"))
+              '("add.f32 %ft0, %ft0, %ft1" "add.f32 %ft2, %ft2, %ft3"
+                "add.f32 %rs0, %rs0, %ft0" "add.f32 %rs1, %rs1, %ft2"))
+            nil))))))
+
+  ;; Straight-line hot-path softmax for m-group mg (branchless t==0 selp, cold safe path moved OOL after ret!).
+  (def- emit-sdpa-softmax-hot ((mg i64)) -> (list str)
+    (let* ((s-off (fx* mg 32))
+           (m0 (if (fx= mg 0) "%m0" "%m2")) (m1 (if (fx= mg 0) "%m1" "%m3"))
+           (l0 (if (fx= mg 0) "%l0" "%l2")) (l1 (if (fx= mg 0) "%l1" "%l3"))
+           (sfx (str mg)))
+      (flat
+        (list
+          (list (cat "mov.f32 %rs0, " m0) (cat "mov.f32 %rs1, " m1))
+          (sdpa-scores-max s-off "%rs0" "%rs1")
+          (sdpa-shfl2 "max.f32" "%rs0" "%rs1")
+          (list (cat "sub.f32 %ft0, " m0 ", %rs0") (cat "setp.eq.f32 %p2, " m0 ", %rs0")
+                "selp.f32 %ft0, 0f00000000, %ft0, %p2" "mul.f32 %ft0, %ft0, %fsc" "ex2.approx.ftz.f32 %sc0, %ft0"
+                "selp.f32 %sc0, 0f00000000, %sc0, %p4"
+                (cat "sub.f32 %ft1, " m1 ", %rs1") (cat "setp.eq.f32 %p2, " m1 ", %rs1")
+                "selp.f32 %ft1, 0f00000000, %ft1, %p2" "mul.f32 %ft1, %ft1, %fsc" "ex2.approx.ftz.f32 %sc1, %ft1"
+                "selp.f32 %sc1, 0f00000000, %sc1, %p4"
+                (cat "mul.f32 " l0 ", " l0 ", %sc0") (cat "mul.f32 " l1 ", " l1 ", %sc1")
+                (cat "mov.f32 " m0 ", %rs0") (cat "mov.f32 " m1 ", %rs1")
+                "mov.f32 %rs0, 0f00000000" "mov.f32 %rs1, 0f00000000"
+                (cat "neg.f32 %al0, " m0) "mul.f32 %al0, %al0, %fsc"
+                (cat "neg.f32 %al1, " m1) "mul.f32 %al1, %al1, %fsc"
+                "abs.f32 %ft0, %al0" "abs.f32 %ft1, %al1"
+                "setp.lt.f32 %p2, %ft0, 0f43800000" "setp.lt.and.f32 %p2, %ft1, 0f43800000, %p2"
+                "vote.sync.all.pred %p2, %p2, 0xffffffff" (cat "@!%p2 bra L_sm_safe_" sfx))
+          (emit-sdpa-ex2-mg mg t t)
+          (list (cat "L_sm_sum_" sfx ":"))
+          (sdpa-shfl2 "add.f32" "%rs0" "%rs1")
+          (list (cat "add.f32 " l0 ", " l0 ", %rs0") (cat "add.f32 " l1 ", " l1 ", %rs1")))
+        nil)))
+
+  ;; Cold out-of-line safe +Inf/-Inf fallback placed AFTER ret; keeps hot loop 100% compact in L0 I-cache!
+  (def- emit-sdpa-softmax-cold ((mg i64)) -> (list str)
+    (let ((sfx (str mg)))
+      (append
+        (list (cat "L_sm_safe_" sfx ":"))
+        (emit-sdpa-ex2-mg mg nil t)
+        (list (cat "bra L_sm_sum_" sfx)))))
+
+  ;; Emits sm_80 PTX for pr1_sdpa_full_bf16_d128_opt (Br=128, Bc=64, 128T, 80 KiB dyn SMEM, OOL safe path, freed regs).
+  (def pr1-sdpa-full-bf16-d128-opt-ptx () -> str
+    (let ((body
+            (flat
+              (list
+                '("  .reg .pred %p<6>;"
+                  "  .reg .b32 %r<29>, %qr<8>, %kb<8>, %pr<32>;"
+                  "  .reg .b32 %cp_off, %ko_q, %ko_k, %ko_v, %ko_cur, %b_k, %b_v, %b_f;"
+                  "  .reg .f32 %a<128>, %s<64>, %m<4>, %l<4>, %al<2>, %sc<2>, %rs<2>, %ft<4>, %fsc;"
+                  "  .reg .b64 %rd<18>, %rd_kbase, %rd_vbase;"
+                  ;; Fail-closed 719 traps before any SMEM/GMEM access or barrier
+                  "mov.u32 %r0, %ntid.x" "setp.ne.u32 %p0, %r0, 128" "@%p0 trap"
+                  "mov.u32 %r0, %ntid.y" "setp.ne.u32 %p0, %r0, 1" "@%p0 trap"
+                  "mov.u32 %r0, %ntid.z" "setp.ne.u32 %p0, %r0, 1" "@%p0 trap"
+                  "mov.u32 %r0, %nctaid.z" "setp.ne.u32 %p0, %r0, 1" "@%p0 trap"
+                  "mov.u32 %r0, %dynamic_smem_size" "setp.lt.u32 %p0, %r0, 81920" "@%p0 trap"
+                  "ld.param.u64 %rd1, [p_q]" "ld.param.u64 %rd2, [p_k]"
+                  "ld.param.u64 %rd3, [p_v]" "ld.param.u64 %rd4, [p_o]"
+                  "or.b64 %rd5, %rd1, %rd2" "or.b64 %rd5, %rd5, %rd3" "or.b64 %rd5, %rd5, %rd4"
+                  "and.b64 %rd5, %rd5, 15" "setp.ne.u64 %p0, %rd5, 0" "@%p0 trap"
+                  "ld.param.u32 %r2, [p_Sq]" "ld.param.u32 %r3, [p_Sk]"
+                  "setp.eq.u32 %p0, %r2, 0" "@%p0 trap" "setp.eq.u32 %p0, %r3, 0" "@%p0 trap"
+                  "and.b32 %r0, %r2, 127" "setp.ne.u32 %p0, %r0, 0" "@%p0 trap"
+                  "and.b32 %r0, %r3, 63" "setp.ne.u32 %p0, %r0, 0" "@%p0 trap"
+                  "shr.u32 %r0, %r2, 7" "mov.u32 %r1, %nctaid.x" "setp.ne.u32 %p0, %r1, %r0" "@%p0 trap"
+                  "mov.u32 %r4, %nctaid.y"
+                  "mul.wide.u32 %rd5, %r4, %r2" "shl.b64 %rd5, %rd5, 7"
+                  "ld.param.u64 %rd6, [p_ql]" "setp.lt.u64 %p0, %rd6, %rd5" "@%p0 trap"
+                  "ld.param.u64 %rd6, [p_ol]" "setp.lt.u64 %p0, %rd6, %rd5" "@%p0 trap"
+                  "mul.wide.u32 %rd5, %r4, %r3" "shl.b64 %rd5, %rd5, 7"
+                  "ld.param.u64 %rd6, [p_kl]" "setp.lt.u64 %p0, %rd6, %rd5" "@%p0 trap"
+                  "ld.param.u64 %rd6, [p_vl]" "setp.lt.u64 %p0, %rd6, %rd5" "@%p0 trap"
+                  ;; Hoisted coords (keep %rd4, %r2, %r4, %r8, %r5, %r6, %r7 dead across loop, reloaded at epilogue!)
+                  "ld.param.f32 %fsc, [p_scale_log2]"
+                  "mov.u32 %r8, %ctaid.x" "shl.b32 %r8, %r8, 7" "mov.u32 %r4, %ctaid.y"
+                  "mov.u32 %r5, %tid.x" "shr.u32 %r7, %r5, 5" "shl.b32 %r7, %r7, 5" "and.b32 %r6, %r5, 31"
+                  "and.b32 %r20, %r5, 15" "shr.u32 %r19, %r5, 4" "and.b32 %r21, %r19, 7"
+                  "xor.b32 %r21, %r20, %r21" "shl.b32 %r22, %r19, 8" "shl.b32 %r21, %r21, 4"
+                  "add.u32 %cp_off, %r22, %r21"
+                  "mov.u32 %r0, smem"
+                  "and.b32 %r20, %r6, 15" "add.u32 %r20, %r20, %r7" "and.b32 %r22, %r20, 7"
+                  "shl.b32 %r20, %r20, 8" "shr.u32 %r21, %r6, 4" "xor.b32 %r21, %r21, %r22"
+                  "shl.b32 %r21, %r21, 4" "add.u32 %ko_q, %r20, %r21" "add.u32 %ko_q, %ko_q, %r0"
+                  "and.b32 %r20, %r6, 7" "shr.u32 %r21, %r6, 4" "shl.b32 %r21, %r21, 3" "add.u32 %r20, %r20, %r21"
+                  "and.b32 %r22, %r20, 7" "shl.b32 %r20, %r20, 8" "shr.u32 %r23, %r6, 3" "and.b32 %r23, %r23, 1"
+                  "xor.b32 %r21, %r23, %r22" "shl.b32 %r21, %r21, 4" "add.u32 %ko_k, %r20, %r21"
+                  "and.b32 %r20, %r6, 15" "and.b32 %r22, %r20, 7" "shl.b32 %r20, %r20, 8"
+                  "shr.u32 %r23, %r6, 4" "xor.b32 %r21, %r23, %r22" "shl.b32 %r21, %r21, 4"
+                  "add.u32 %ko_v, %r20, %r21"
+                  "add.u32 %b_k, %r0, 32768" "add.u32 %b_v, %r0, 49152" "add.u32 %b_f, %r0, 65536"
+                  "mul.wide.u32 %rd6, %r4, %r2" "cvt.u64.u32 %rd7, %r8" "add.u64 %rd6, %rd6, %rd7" "shl.b64 %rd6, %rd6, 8"
+                  "mul.wide.u32 %rd13, %r5, 16" "add.u64 %rd1, %rd1, %rd6" "add.u64 %rd1, %rd1, %rd13"
+                  "mul.wide.u32 %rd8, %r4, %r3" "shl.b64 %rd8, %rd8, 8" "add.u64 %rd8, %rd8, %rd13"
+                  "add.u64 %rd_kbase, %rd2, %rd8" "add.u64 %rd_vbase, %rd3, %rd8")
+                ;; Prologue: Q -> sQ, K[0] -> b_k, V[0] -> b_v; wait_group 1 -> Q & K[0] ready!
+                (emit-cpq128 "%r0" "%rd1")
+                (emit-cp64 "%b_k" "%rd_kbase")
+                (emit-cp64 "%b_v" "%rd_vbase")
+                '("cp.async.wait_group 1" "bar.sync 0")
+                (zero-f32s "a" 128)
+                '("mov.f32 %m0, 0fFF7FFFFF" "mov.f32 %m1, 0fFF7FFFFF"
+                  "mov.f32 %m2, 0fFF7FFFFF" "mov.f32 %m3, 0fFF7FFFFF"
+                  "mov.f32 %l0, 0f00000000" "mov.f32 %l1, 0f00000000"
+                  "mov.f32 %l2, 0f00000000" "mov.f32 %l3, 0f00000000"
+                  "mov.u32 %r17, 0"
+                  "L_k:" "setp.ge.u32 %p1, %r17, %r3" "@%p1 bra L_k_done"
+                  "setp.eq.u32 %p4, %r17, 0"
+                  "add.u32 %r20, %r17, 64" "setp.lt.u32 %p3, %r20, %r3"
+                  "@!%p3 bra L_sk_knxt"
+                  "mul.wide.u32 %rd14, %r20, 256" "add.u64 %rd14, %rd_kbase, %rd14")
+                (emit-cp64 "%b_f" "%rd14")
+                '("L_sk_knxt:" "add.u32 %ko_cur, %ko_k, %b_k")
+                (zero-f32s "s" 64)
+                (emit-qkt-m2)
+                (emit-sdpa-softmax-hot 0)
+                (emit-sdpa-softmax-hot 1)
+                '("@%p3 cp.async.wait_group 1" "@!%p3 cp.async.wait_group 0" "bar.sync 0"
+                  "@!%p3 bra L_sk_vnxt"
+                  "add.u32 %r20, %r17, 64" "mul.wide.u32 %rd14, %r20, 256" "add.u64 %rd14, %rd_vbase, %rd14")
+                (emit-cp64 "%b_k" "%rd14")
+                '("L_sk_vnxt:" "add.u32 %ko_cur, %ko_v, %b_v")
+                (emit-pv-m2)
+                '("@%p3 cp.async.wait_group 1" "bar.sync 0"
+                  "mov.u32 %r0, %b_k" "mov.u32 %b_k, %b_f" "mov.u32 %b_f, %b_v" "mov.u32 %b_v, %r0"
+                  "add.u32 %r17, %r17, 64" "bra L_k"
+                  "L_k_done:"
+                  ;; Reload epilogue coords from params/special regs (kept dead across hot loop -> saves 8+ regs!)
+                  "mov.u32 %r0, smem"
+                  "mov.u32 %r5, %tid.x" "shr.u32 %r7, %r5, 5" "shl.b32 %r7, %r7, 5" "and.b32 %r6, %r5, 31"
+                  "shr.u32 %r10, %r6, 2" "and.b32 %r11, %r6, 3" "shl.b32 %r11, %r11, 2" "add.u32 %r27, %r7, %r10"
+                  "shl.b32 %r21, %r27, 8" "add.u32 %r21, %r21, %r11" "add.u32 %r21, %r21, %r0"
+                  "rcp.rn.f32 %ft0, %l0" "setp.gt.f32 %p2, %l0, 0f00000000" "selp.f32 %ft0, %ft0, 0f00000000, %p2"
+                  "rcp.rn.f32 %ft1, %l1" "setp.gt.f32 %p2, %l1, 0f00000000" "selp.f32 %ft1, %ft1, 0f00000000, %p2")
+                (map-range 0 16 (lambda ((d i64))
+                  (let ((b (fx* d 4)) (o0 (str (fx* d 16))) (o1 (str (fx+ 2048 (fx* d 16)))))
+                    (list (cat "mul.f32 %rs0, " (lr "a" b) ", %ft0") (cat "mul.f32 %rs1, " (lr "a" (fx+ b 1)) ", %ft0")
+                          "cvt.rn.bf16x2.f32 %r20, %rs1, %rs0" (cat "st.shared.b32 [%r21 + " o0 "], %r20")
+                          (cat "mul.f32 %rs0, " (lr "a" (fx+ b 2)) ", %ft1") (cat "mul.f32 %rs1, " (lr "a" (fx+ b 3)) ", %ft1")
+                          "cvt.rn.bf16x2.f32 %r20, %rs1, %rs0" (cat "st.shared.b32 [%r21 + " o1 "], %r20")))))
+                '("rcp.rn.f32 %ft0, %l2" "setp.gt.f32 %p2, %l2, 0f00000000" "selp.f32 %ft0, %ft0, 0f00000000, %p2"
+                  "rcp.rn.f32 %ft1, %l3" "setp.gt.f32 %p2, %l3, 0f00000000" "selp.f32 %ft1, %ft1, 0f00000000, %p2")
+                (map-range 0 16 (lambda ((d i64))
+                  (let ((b (fx+ 64 (fx* d 4))) (o0 (str (fx+ 4096 (fx* d 16)))) (o1 (str (fx+ 6144 (fx* d 16)))))
+                    (list (cat "mul.f32 %rs0, " (lr "a" b) ", %ft0") (cat "mul.f32 %rs1, " (lr "a" (fx+ b 1)) ", %ft0")
+                          "cvt.rn.bf16x2.f32 %r20, %rs1, %rs0" (cat "st.shared.b32 [%r21 + " o0 "], %r20")
+                          (cat "mul.f32 %rs0, " (lr "a" (fx+ b 2)) ", %ft1") (cat "mul.f32 %rs1, " (lr "a" (fx+ b 3)) ", %ft1")
+                          "cvt.rn.bf16x2.f32 %r20, %rs1, %rs0" (cat "st.shared.b32 [%r21 + " o1 "], %r20")))))
+                '("bar.sync 0"
+                  "ld.param.u64 %rd4, [p_o]" "ld.param.u32 %r2, [p_Sq]"
+                  "mov.u32 %r4, %ctaid.y" "mov.u32 %r8, %ctaid.x" "shl.b32 %r8, %r8, 7"
+                  "mul.wide.u32 %rd6, %r4, %r2" "cvt.u64.u32 %rd7, %r8" "add.u64 %rd6, %rd6, %rd7"
+                  "shl.b64 %rd6, %rd6, 8" "add.u64 %rd4, %rd4, %rd6"
+                  "mul.wide.u32 %rd13, %r5, 16" "add.u64 %rd4, %rd4, %rd13"
+                  "shl.b32 %r21, %r5, 4" "add.u32 %r21, %r21, %r0")
+                (map-range 0 16 (lambda ((i i64))
+                  (let ((off (str (fx* i 2048))))
+                    (list (cat "ld.shared.v4.u32 {%r20, %r22, %r23, %r24}, [%r21 + " off "]")
+                          (cat "st.global.v4.u32 [%rd4 + " off "], {%r20, %r22, %r23, %r24}")))))
+                '("ret")
+                (emit-sdpa-softmax-cold 0)
+                (emit-sdpa-softmax-cold 1))
+              nil)))
+      (string-join
+        (append
+          '(".version 7.5" ".target sm_80" ".address_size 64"
+            ".extern .shared .align 256 .b8 smem[];"
+            ".visible .entry pr1_sdpa_full_bf16_d128_opt("
+            "  .param .u64 p_q, .param .u64 p_ql, .param .u64 p_k, .param .u64 p_kl,"
+            "  .param .u64 p_v, .param .u64 p_vl, .param .u64 p_o, .param .u64 p_ol,"
+            "  .param .u32 p_Sq, .param .u32 p_Sk, .param .f32 p_scale_log2"
+            ") .maxntid 128, 1, 1 .minnctapersm 2" "{")
+          (fmt-body body nil)
+          '("}"))
+        "\n")))
+
+  ;; Loads pr1_sdpa_full_bf16_d128_opt with eager DYN_SMEM=81920 opt-in before capture.
+  (def pr1-sdpa-full-bf16-d128-opt-load! ((sess rt/RtSession)) -> (pair sym any) (!io !fs !net !try)
+    (rt/rt-kernel-load-ptx-smem sess (pr1-sdpa-full-bf16-d128-opt-name)
+      (pr1-sdpa-full-bf16-d128-opt-ptx) 128 (pr1-sdpa-full-bf16-d128-opt-smem)))
+
+  ;; Launches pr1_sdpa_full_bf16_d128_opt (Br=128, Bc=64, 128 threads, 80 KiB dyn SMEM).
+  (def pr1-sdpa-full-bf16-d128-opt-launch! ((sess rt/RtSession) (kid i64)
+                                            (q i64) (k i64) (v i64) (o i64)
+                                            (b i64) (h i64) (sq i64) (sk i64) (scale f64)) -> (pair sym any) (!io !net !try)
+    (let ((chk (pr1/pr1-validate-sdpa-full-bf16-d128 b h sq sk scale)))
+      (cond
+        ((eq (car chk) 'err) chk)
+        ((not (fx= (fxmod sq 128) 0))
+         (cons 'err "pr1-sdpa-full-bf16-d128-opt: sq must be multiple of 128"))
+        (t
+         (let ((scale-log2 (f64* scale 1.4426950408889634)))
+           (rt/rt-kernel-launch-smem sess kid (list (fx/ sq 128) (fx* b h) 1) '(128 1 1)
+             (pr1-sdpa-full-bf16-d128-opt-smem) nil
+             (list (list 'r 'bf16 q) (list 'r 'bf16 k) (list 'r 'bf16 v) (list 'w 'bf16 o)
+                   (list 's 'u32 sq) (list 's 'u32 sk) (list 's 'f32 scale-log2))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. rse_bwd_scatter_bf16_d64_w32 (32-lane full-warp-per-bag coalesced scatter)
+  ;; ---------------------------------------------------------------------------
+
+  (def rse-bwd-w32-name ((mode sym)) -> str
+    (if (eq mode 'mean) "rse_bwd_scatter_bf16_mean_d64_w32" "rse_bwd_scatter_bf16_sum_d64_w32"))
+
+  (def rse-bwd-w32-block () -> i64 256)
+  (def rse-bwd-w32-grid-x ((nbags i64)) -> i64 (ceil-div nbags 8))
+
+  ;; Emits sm_80 PTX for 32-lane coalesced warp-per-bag EmbeddingBag BF16 D=64 backward scatter.
+  (def rse-bwd-w32-ptx ((mode sym)) -> str
+    (let* ((is-mean (eq mode 'mean))
+           (nm (rse-bwd-w32-name mode))
+           (body
+             (append
+               '("  .reg .pred %p_bad, %p_oob, %p_empty, %p_done;"
+                 "  .reg .u32 %tidx, %cta, %lane, %lbag, %bag, %nbags, %nrows, %nnz;"
+                 "  .reg .u32 %k, %k1, %st, %en, %blen, %idx0, %idx1, %b0, %b1;"
+                 "  .reg .u16 %h0, %h1;"
+                 "  .reg .u64 %dout, %pidx, %poff, %dw, %p_dout, %p_cur, %p_dw0, %p_dw1, %tmp64, %lane4;"
+                 "  .reg .f32 %v0, %v1, %flen, %inv;"
+                 ;; Fail-closed launch, alignment, and 64-bit buffer-length 719 traps
+                 "mov.u32 %tidx, %ntid.x" "setp.ne.u32 %p_bad, %tidx, 256" "@%p_bad trap"
+                 "mov.u32 %tidx, %ntid.y" "setp.ne.u32 %p_bad, %tidx, 1" "@%p_bad trap"
+                 "mov.u32 %tidx, %ntid.z" "setp.ne.u32 %p_bad, %tidx, 1" "@%p_bad trap"
+                 "mov.u32 %tidx, %nctaid.y" "setp.ne.u32 %p_bad, %tidx, 1" "@%p_bad trap"
+                 "mov.u32 %tidx, %nctaid.z" "setp.ne.u32 %p_bad, %tidx, 1" "@%p_bad trap"
+                 "ld.param.u64 %dout, [p_dout]" "ld.param.u64 %pidx, [p_idx]"
+                 "ld.param.u64 %poff, [p_off]" "ld.param.u64 %dw, [p_dw]"
+                 "ld.param.u32 %nbags, [p_nbags]" "ld.param.u32 %nrows, [p_nrows]" "ld.param.u32 %nnz, [p_nnz]"
+                 "setp.eq.u32 %p_bad, %nbags, 0" "@%p_bad trap"
+                 "setp.eq.u32 %p_bad, %nrows, 0" "@%p_bad trap"
+                 "sub.u32 %cta, %nbags, 1" "shr.u32 %cta, %cta, 3" "add.u32 %cta, %cta, 1"
+                 "mov.u32 %tidx, %nctaid.x" "setp.ne.u32 %p_bad, %tidx, %cta" "@%p_bad trap"
+                 "or.b64 %tmp64, %pidx, %poff" "or.b64 %tmp64, %tmp64, %dw"
+                 "and.b64 %tmp64, %tmp64, 3" "setp.ne.u64 %p_bad, %tmp64, 0" "@%p_bad trap"
+                 "and.b64 %tmp64, %dout, 1" "setp.ne.u64 %p_bad, %tmp64, 0" "@%p_bad trap"
+                 "ld.param.u64 %p_cur, [p_dout_len]" "mul.wide.u32 %tmp64, %nbags, 64"
+                 "setp.lt.u64 %p_bad, %p_cur, %tmp64" "@%p_bad trap"
+                 "ld.param.u64 %p_cur, [p_dw_len]" "mul.wide.u32 %tmp64, %nrows, 64"
+                 "setp.lt.u64 %p_bad, %p_cur, %tmp64" "@%p_bad trap"
+                 "ld.param.u64 %p_cur, [p_idx_len]" "cvt.u64.u32 %tmp64, %nnz"
+                 "setp.lt.u64 %p_bad, %p_cur, %tmp64" "@%p_bad trap"
+                 "ld.param.u64 %p_cur, [p_off_len]" "cvt.u64.u32 %tmp64, %nbags" "add.u64 %tmp64, %tmp64, 1"
+                 "setp.lt.u64 %p_bad, %p_cur, %tmp64" "@%p_bad trap"
+                 ;; 32 lanes (1 full warp) per bag, 8 bags per CTA
+                 "mov.u32 %tidx, %tid.x" "and.b32 %lane, %tidx, 31" "shr.u32 %lbag, %tidx, 5"
+                 "mov.u32 %cta, %ctaid.x" "mul.lo.u32 %bag, %cta, 8" "add.u32 %bag, %bag, %lbag"
+                 "setp.ge.u32 %p_oob, %bag, %nbags" "@%p_oob bra L_EXIT"
+                 ;; Monotonic offset and empty-bag guard
+                 "mul.wide.u32 %tmp64, %bag, 4" "add.u64 %p_cur, %poff, %tmp64"
+                 "ld.global.nc.u32 %st, [%p_cur]" "ld.global.nc.u32 %en, [%p_cur + 4]"
+                 "setp.gt.u32 %p_bad, %st, %en" "@%p_bad trap"
+                 "setp.gt.u32 %p_bad, %en, %nnz" "@%p_bad trap"
+                 "sub.u32 %blen, %en, %st" "setp.eq.u32 %p_empty, %blen, 0" "@%p_empty bra L_EXIT"
+                 ;; Coalesced warp load of d_out[bag, lane] and d_out[bag, lane + 32]
+                 "mul.wide.u32 %tmp64, %bag, 128" "mul.wide.u32 %lane4, %lane, 2"
+                 "add.u64 %p_dout, %dout, %tmp64" "add.u64 %p_dout, %p_dout, %lane4"
+                 "ld.global.nc.u16 %h0, [%p_dout]" "ld.global.nc.u16 %h1, [%p_dout + 64]"
+                 "cvt.u32.u16 %b0, %h0" "shl.b32 %b0, %b0, 16" "mov.b32 %v0, %b0"
+                 "cvt.u32.u16 %b1, %h1" "shl.b32 %b1, %b1, 16" "mov.b32 %v1, %b1")
+               (if is-mean
+                 '("cvt.rn.f32.u32 %flen, %blen" "rcp.rn.f32 %inv, %flen"
+                   "mul.f32 %v0, %v0, %inv" "mul.f32 %v1, %v1, %inv")
+                 nil)
+               '("mul.wide.u32 %lane4, %lane, 4" "add.u64 %lane4, %dw, %lane4"
+                 "mov.u32 %k, %st"
+                 ;; 2x unrolled coalesced warp-wide red.global.add.f32 (wraparound-free remaining-count guard)
+                 "L_LOOP2:" "sub.u32 %k1, %en, %k" "setp.lt.u32 %p_done, %k1, 2" "@%p_done bra L_TAIL"
+                 "mul.wide.u32 %tmp64, %k, 4" "add.u64 %p_cur, %pidx, %tmp64"
+                 "ld.global.nc.u32 %idx0, [%p_cur]" "ld.global.nc.u32 %idx1, [%p_cur + 4]"
+                 "setp.ge.u32 %p_bad, %idx0, %nrows" "@%p_bad trap"
+                 "setp.ge.u32 %p_bad, %idx1, %nrows" "@%p_bad trap"
+                 "mul.wide.u32 %tmp64, %idx0, 256" "add.u64 %p_dw0, %lane4, %tmp64"
+                 "mul.wide.u32 %tmp64, %idx1, 256" "add.u64 %p_dw1, %lane4, %tmp64"
+                 "red.global.add.f32 [%p_dw0], %v0" "red.global.add.f32 [%p_dw0 + 128], %v1"
+                 "red.global.add.f32 [%p_dw1], %v0" "red.global.add.f32 [%p_dw1 + 128], %v1"
+                 "add.u32 %k, %k, 2" "bra L_LOOP2"
+                 ;; Guarded odd-length tail
+                 "L_TAIL:" "setp.ge.u32 %p_done, %k, %en" "@%p_done bra L_EXIT"
+                 "mul.wide.u32 %tmp64, %k, 4" "add.u64 %p_cur, %pidx, %tmp64"
+                 "ld.global.nc.u32 %idx0, [%p_cur]"
+                 "setp.ge.u32 %p_bad, %idx0, %nrows" "@%p_bad trap"
+                 "mul.wide.u32 %tmp64, %idx0, 256" "add.u64 %p_dw0, %lane4, %tmp64"
+                 "red.global.add.f32 [%p_dw0], %v0" "red.global.add.f32 [%p_dw0 + 128], %v1"
+                 "L_EXIT:" "ret"))))
+      (string-join
+        (append
+          (list ".version 7.4" ".target sm_80" ".address_size 64"
+                (cat ".visible .entry " nm "(")
+                "  .param .u64 p_dout, .param .u64 p_dout_len,"
+                "  .param .u64 p_idx, .param .u64 p_idx_len,"
+                "  .param .u64 p_off, .param .u64 p_off_len,"
+                "  .param .u64 p_dw, .param .u64 p_dw_len,"
+                "  .param .u32 p_nbags, .param .u32 p_nrows, .param .u32 p_nnz"
+                ") .maxntid 256, 1, 1" "{")
+          (fmt-body body nil)
+          '("}"))
+        "\n")))
+
+  ;; Compiles a standalone CUDA-Graph-capturable scatter-backward plan using rse_bwd_scatter_bf16_d64_w32.
+  (def rse-bwd-w32-plan-compile! ((load-fn (fn (str str i64) (pair sym any) (!io !fs !net !try)))
+                                  (create-fn (fn (i64 (list i64) (list str)) (pair sym any) (!io !fs !net !try)))
+                                  (cfg rse/RseCfg) (refs (map str str)) (n-in i64))
+    -> (pair sym any) (!io !fs !net !try)
+    (let* ((mode (rse/rsecfg-mode cfg))
+           (nb (rse/rsecfg-num-bags cfg)) (nr (rse/rsecfg-total-rows cfg))
+           (nnz (rse/rsecfg-total-nnz cfg)) (d (rse/rsecfg-dim cfg))
+           (dt (rse/rsecfg-dt cfg))
+           (r-do (map-get-or refs "d_out" ""))
+           (r-ix (map-get-or refs "indices" ""))
+           (r-of (map-get-or refs "offsets" "")))
+      (cond
+        ((not (rse/rse-cfg-ok-p cfg)) (cons 'err "rse-bwd-w32: invalid RseCfg"))
+        ((not (eq dt 'bf16)) (cons 'err "rse-bwd-w32: requires bf16 dtype"))
+        ((not (fx= d 64)) (cons 'err "rse-bwd-w32: requires dim=64"))
+        ((not (or (eq mode 'sum) (eq mode 'mean))) (cons 'err "rse-bwd-w32: mode must be sum or mean"))
+        ((or (equal r-do "") (equal r-ix "") (equal r-of ""))
+          (cons 'err "rse-bwd-w32: missing required refs (d_out, indices, offsets)"))
+        (t
+          (let ((lk (load-fn (rse-bwd-w32-name mode) (rse-bwd-w32-ptx mode) (rse-bwd-w32-block))))
+            (if (eq (car lk) 'err) lk
+              (let* ((kid (cdr lk))
+                     (gx (rse-bwd-w32-grid-x nb))
+                     (l0 (cat "ALLOC f32 " (str (fx* nr d))))
+                     (l1 (cat "KERNEL_LAUNCH " (str kid) " " (str gx) " 1 1 256 1 1 0 7 "
+                              "r:bf16:" r-do " r:i32:" r-ix " r:i32:" r-of " w:f32:r:0 "
+                              "s:u32:" (str nb) " s:u32:" (str nr) " s:u32:" (str nnz)))
+                     (lines (list l0 l1))
+                     (plan (rse/make-rseplan lines '(0) (list "d_weights") (put (map) "d_weights" 0)))
+                     (cp (create-fn n-in '(0) lines)))
+                (if (eq (car cp) 'err) cp
+                  (cons 'ok (rse/make-rsehandle (cdr cp) plan (put (map) (rse-bwd-w32-name mode) kid))))))))))))

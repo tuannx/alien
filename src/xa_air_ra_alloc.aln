@@ -61,7 +61,7 @@
 ;; Classifies any location belonging to the unified FP/SIMD register-and-slot partition: SIMD slots and the register
 ;; names `xmm*`/`ymm*`/`zmm*` and `d`/`q`/`v` followed by a digit (`simd-loc-p` or `fp-reg-p`, dispatched on the
 ;; first character so general-purpose register names cost one test).
-(def- xa-air-ra-parcopy-fp-simd-p (loc)
+(def xa-air-ra-parcopy-fp-simd-p (loc)
   (cond
     ((pairp loc) (xa-air-ra-parcopy-simd-loc-p loc))
     ((stringp loc)
@@ -115,11 +115,15 @@
         (xa-air-ra-parcopy-expand (cdr rem) fp-locs fp-simd-acc (cons p gpr-acc) changed)))))
 
 ;; Partition GPR vs unified FP/SIMD moves (with transitive slot-closure so shared raw-slots stay together); without an
-;; FP/SIMD move no location can join that partition, so the closure is skipped.
+;; FP/SIMD move no location can join that partition, and wide mixed edges (`> 16`) use the O(P log P) worklist closure.
 (def- xa-air-ra-parcopy-partition (copies)
   (let ((seeded (xa-air-ra-parcopy-seed copies (map) nil nil)))
-    (if (null (nth 1 seeded)) (list (nth 2 seeded) nil)
-      (xa-air-ra-parcopy-expand (nth 2 seeded) (nth 0 seeded) (nth 1 seeded) nil nil))))
+    (cond
+      ((null (nth 1 seeded)) (list (nth 2 seeded) nil))
+      ((null (nth 2 seeded)) (list nil (reverse (nth 1 seeded))))
+      ((xa-air-ra-len-le-p (nth 2 seeded) 16)
+       (xa-air-ra-parcopy-expand (nth 2 seeded) (nth 0 seeded) (nth 1 seeded) nil nil))
+      (t (xa-air-ra-parcopy-expand-wl (nth 2 seeded) (nth 0 seeded) (nth 1 seeded))))))
 
 ;; Counts how many pending parallel copies still read each source location to find safe overwrite targets.
 (def- xa-air-ra-parcopy-src-counts (rem counts)
@@ -155,7 +159,7 @@
         (cons (if (equal (cdr p) old-src) (cons (car p) new-src) p) acc)))))
 
 ;; Emit move lowering mem-to-mem via `mem-tmp` (never emitting mem-to-mem directly!)
-(def- xa-air-ra-parcopy-emit-mov (dst src mem-tmp acc)
+(def xa-air-ra-parcopy-emit-mov (dst src mem-tmp acc)
   (if (and (xa-air-ra-parcopy-slot-p dst) (xa-air-ra-parcopy-slot-p src))
     (cons (list 'mov dst mem-tmp) (cons (list 'mov mem-tmp src) acc))
     (cons (list 'mov dst src) acc)))
@@ -235,13 +239,13 @@
            (xa-air-ra-parcopy-loop
              nrem cycle-tmp mem-tmp slot-cycle-tmp rtmps pref-reg-p (fx+ steps 1) max-steps acc1)))))))
 
-;; Runs the parallel-copy scheduler on one non-empty class partition with a `4*(N+1)` step bound.
+;; Runs the parallel-copy scheduler on one non-empty class partition (fast scan for `P <= 16`, O(P log P) worklist for `P > 16`).
 (def- xa-air-ra-parcopy-run-part (part cycle-tmp mem-tmp slot-cycle-tmp rtmps pref-reg-p)
-  (if (null part)
-    nil
-    (xa-air-ra-parcopy-loop
-      part cycle-tmp mem-tmp slot-cycle-tmp rtmps pref-reg-p
-      0 (fx* 4 (fx+ 1 (xa-list-len part))) nil)))
+  (cond
+    ((null part) nil)
+    ((xa-air-ra-len-le-p part 16)
+     (xa-air-ra-parcopy-loop part cycle-tmp mem-tmp slot-cycle-tmp rtmps pref-reg-p 0 (fx* 4 (fx+ 1 (xa-list-len part))) nil))
+    (t (xa-air-ra-parcopy-wl part cycle-tmp mem-tmp slot-cycle-tmp rtmps pref-reg-p))))
 
 ;; Top-level parallel-copy resolver without frame facts (xa-air-ra-resolve-parcopy-fp).
 (def xa-air-ra-resolve-parcopy (copies tmp-reg) (xa-air-ra-resolve-parcopy-fp copies tmp-reg nil))
@@ -340,6 +344,8 @@
 (def xa-air-ra-res-ivinfo (r) (vec-ref r 16))
 ;; Accessor for the cold-safepoint save plan `((pos (reg save-loc rk) ...) ...)` (ascending positions; nil if none).
 (def xa-air-ra-res-save-plan (r) (if (fx> (vec-len r) 17) (vec-ref r 17) nil))
+;; Accessor for RA-confirmed profitable preserve-all cold soft-FMA sites (`ipos -> t`, or nil when 0 saves eliminated).
+(def xa-air-ra-res-pa-used (r) (if (fx> (vec-len r) 18) (vec-ref r 18) nil))
 
 ;; Returns true if a location is a GC-traced stack slot `(gc-slot idx)`.
 (def xa-air-ra-gc-slot-p (loc) (and (pairp loc) (eq (car loc) 'gc-slot)))
@@ -1198,7 +1204,7 @@
 
 ;; Copy classes of the intervals `ivs` with a raw-integer member (`l.val.bits` of a `val`), as a set of class roots: such
 ;; a member shares its class's register only while the class stays out of the root registers, which raws never use.
-(def- xa-air-ra-lx-raw-copied (ivs m)
+(def- xa-air-ra-lx-raw-copied (ivs (m !map)) -> !map
   (if (null ivs)
     m
     (let* ((iv (car ivs)) (r (xa-air-ra-iv-croot iv)))
@@ -1207,7 +1213,7 @@
 
 ;; Adds the register bit of every numbered register in `regs` at each of its explicit clobber positions (`exp-m`:
 ;; register -> ascending position vector) to the position -> register mask map `m`.
-(def xa-air-ra-lx-pos-masks (regs exp-m idx-m m)
+(def xa-air-ra-lx-pos-masks (regs exp-m idx-m (m !map)) -> !map
   (if (null regs)
     m
     (let ((i (xa-air-ra-idx-get idx-m (car regs))))
@@ -1215,7 +1221,7 @@
         (if (null i) m (xa-air-ra-lx-pos-masks-v (get exp-m (car regs)) 0 (fxshl 1 i) m))))))
 
 ;; Adds register bit `bit` at every position of vector `v` from index `k`.
-(def- xa-air-ra-lx-pos-masks-v (v k bit m)
+(def- xa-air-ra-lx-pos-masks-v (v k bit (m !map)) -> !map
   (if (fx>= k (vec-len v))
     m
     (let* ((p (vec-ref v k)) (c (get m p)))
@@ -1576,10 +1582,10 @@
          (ord-ivs (xa-air-ra-prio-same-start sorted-ivs nil))
          (loc-n (fx+ (xa-air-ra-max-vid ord-ivs -1) 1)))
     (xa-air-ra-ls-loop-u ord-ivs ord-ivs cx (i64-vec-make (fx+ loc-n 1) -1) loc-n
-      (xa-air-list-to-vec (xa-air-w13b-n-nils n nil)) nil wst 0 (i64-vec-make n -1))))
+      (vec-make n nil) nil wst 0 (i64-vec-make n -1))))
 
 ;; Collects the set of all physical registers actually assigned to at least one vreg.
-(def- xa-air-ra-collect-used-regs-map ((vregs vec) (i i64) (n i64) (loc-map map) (used-m xa-air-ra-str-set)) -> xa-air-ra-str-set
+(def- xa-air-ra-collect-used-regs-map ((vregs vec) (i i64) (n i64) (loc-map map) (used-m !map)) -> !map
   (if (fx>= i n)
     used-m
     (let* ((vid (vec-ref (vec-ref vregs i) 0)) (loc (get loc-map vid)))
@@ -2038,7 +2044,7 @@
     loc))
 
 ;; Maps `(dst-vid . src-vid)` edge-copy pairs into allocated physical locations with SIMD slot tagging.
-(def- xa-air-ra-map-ec-pairs (pairs loc-map vrep-m acc)
+(def xa-air-ra-map-ec-pairs (pairs loc-map vrep-m acc)
   (if (null pairs)
     (reverse acc)
     (let* ((p (car pairs))
@@ -2053,25 +2059,6 @@
                 acc))
         (xa-air-ra-map-ec-pairs (cdr pairs) loc-map vrep-m acc)))))
 
-;; Resolves every outgoing SSA edge-copy list of one block into sequentialized move lists.
-(def- xa-air-ra-resolve-blk-ecs (ecs bid loc-map vrep-m tmp-reg acc)
-  (if (null ecs)
-    acc
-    (let* ((e (car ecs))
-           (sbid (nth 0 e))
-           (loc-pairs (xa-air-ra-map-ec-pairs (nth 1 e) loc-map vrep-m nil))
-           (movs (xa-air-ra-resolve-parcopy loc-pairs tmp-reg)))
-      (xa-air-ra-resolve-blk-ecs (cdr ecs) bid loc-map vrep-m tmp-reg (cons (list bid sbid movs) acc)))))
-
-;; Resolves all CFG edge-copies across the function in RPO order using the target's reserved temp register.
-(def- xa-air-ra-resolve-all-parcopies (ord blks loc-map vrep-m tmp-reg acc)
-  (if (null ord)
-    (reverse acc)
-    (let* ((bid (car ord))
-           (blk (vec-ref blks bid))
-           (acc1 (xa-air-ra-resolve-blk-ecs (vec-ref blk 6) bid loc-map vrep-m tmp-reg acc)))
-      (xa-air-ra-resolve-all-parcopies (cdr ord) blks loc-map vrep-m tmp-reg acc1))))
-
 ;; Shifts every `gc-slot` index in `loc-map` up by `k` to make room for saved-root GC slots.
 (def- xa-air-ra-offset-gc-loc-only (vregs i n k loc-map)
   (if (fx>= i n)
@@ -2083,7 +2070,7 @@
         (xa-air-ra-offset-gc-loc-only vregs (fx+ i 1) n k loc-map)))))
 
 ;; Builds a sparse vreg-ID map containing only `"simd"` entries for fast edge-copy slot tagging.
-(def- xa-air-ra-build-simd-vrep-map (vregs i n m)
+(def xa-air-ra-build-simd-vrep-map (vregs i n (m !map)) -> !map
   (if (fx>= i n)
     m
     (let* ((vr (vec-ref vregs i)) (rep (vec-ref vr 2)))
@@ -2092,14 +2079,14 @@
         (xa-air-ra-build-simd-vrep-map vregs (fx+ i 1) n m)))))
 
 ;; Returns true if any block in `ord` carries parallel edge copies requiring resolution.
-(def- xa-air-ra-has-any-ecs-p (ord blks)
+(def xa-air-ra-has-any-ecs-p (ord blks)
   (cond
     ((null ord) nil)
     ((not (null (vec-ref (vec-ref blks (car ord)) 6))) t)
     (t (xa-air-ra-has-any-ecs-p (cdr ord) blks))))
 
 ;; Indexes each vreg ID to its normalized rep string for SIMD slot tagging during edge-copy resolution.
-(def xa-air-ra-build-vrep-map (vregs i n m)
+(def xa-air-ra-build-vrep-map (vregs i n (m !map)) -> !map
   (if (fx>= i n)
     m
     (let ((vr (vec-ref vregs i)))
@@ -2122,42 +2109,33 @@
 (def- xa-air-ra-span-csps (csp-v s e)
   (if (fx< s 0) nil (xa-air-ra-span-csps-loop csp-v (xa-air-ra-vec-first-gt csp-v s 0 (vec-len csp-v)) e nil)))
 
-;; Adds save entry `ent` under each cold-safepoint position of `ps` (`csp-m`: set, or nil when all of `ps` qualify).
-(def- xa-air-ra-save-add (ps csp-m ent m)
+;; Adds save entry `ent` under each cold-safepoint position of `ps` (`csp-m`: set or nil); routes non-`xmm0..2`,
+;; non-`'simd` saves at `pa-m` positions into `pa-u` for `>= 4` profitability filtering, returning `(cons save-map pa-rem)`.
+(def- xa-air-ra-save-add (ps csp-m pa-m xmm012-p ent m pa-u)
   (cond
-    ((null ps) m)
-    ((or (null csp-m) (has csp-m (car ps)))
-     (xa-air-ra-save-add (cdr ps) csp-m ent (put m (car ps) (cons ent (get m (car ps))))))
-    (t (xa-air-ra-save-add (cdr ps) csp-m ent m))))
+    ((null ps) (cons m pa-u))
+    ((and (not (null csp-m)) (not (has csp-m (car ps)))) (xa-air-ra-save-add (cdr ps) csp-m pa-m xmm012-p ent m pa-u))
+    ((and (not xmm012-p) (not (eq (nth 2 ent) 'simd)) (not (null pa-m)) (has pa-m (car ps)))
+     (xa-air-ra-save-add (cdr ps) csp-m pa-m xmm012-p ent m (put (if (null pa-u) (map) pa-u) (car ps) (cons ent (if (null pa-u) nil (get pa-u (car ps)))))))
+    (t (xa-air-ra-save-add (cdr ps) csp-m pa-m xmm012-p ent (put m (car ps) (cons ent (get m (car ps)))) pa-u))))
 
-;; Groups the intervals held in caller-saved registers (scratch or FP class) by the cold-safepoint positions they are
-;; live across (hole-aware crossed positions, else the linear span, kept only inside a live range so a register shared
-;; through lifetime holes is saved for the one vreg it holds there): `pos -> ((vid loc rk) ...)`. Span and compact
-;; (`csp`) records draw their positions from `csp-v` itself; only an explicit crossed-position list needs the position
-;; set `csp-m` of `csps`, built on first use (nil until then).
-(def- xa-air-ra-save-group (ivs csps csp-m csp-v loc-map target m)
-  (if (null ivs)
-    m
-    (let* ((iv (car ivs))
-           (xp0 (xa-air-ra-iv-xp iv))
-           (xp (if (eq xp0 'crossed) nil xp0))
-           (vid (vec-ref iv 0))
-           (loc (if (null xp) nil (get loc-map vid))))
+;; Groups caller-saved register intervals by crossed cold-safepoint positions -> `(cons (pos -> ((vid loc rk) ...)) pa-u)`.
+(def- xa-air-ra-save-group (ivs csps csp-m csp-v pa-m loc-map target m pa-u)
+  (if (null ivs) (cons m pa-u)
+    (let* ((iv (car ivs)) (xp0 (xa-air-ra-iv-xp iv)) (xp (if (eq xp0 'crossed) nil xp0))
+           (vid (vec-ref iv 0)) (loc (if (null xp) nil (get loc-map vid))))
       (if (and (stringp loc) (or (xa-air-ra-tgt-is-scratch-p target loc) (xa-air-ra-tgt-is-fp-p target loc)))
         (let* ((list-p (and (not (eq xp 'span)) (not (eq xp 'csp))))
-               (cm (if (and list-p (null csp-m)) (xa-air-ra-wl-set-loop csps (map)) csp-m)))
-          (xa-air-ra-save-group (cdr ivs) csps cm csp-v loc-map target
-            (xa-air-ra-save-add
-              (xa-air-ra-ranges-keep-across
-                (cond
-                  ((eq xp 'span) (xa-air-ra-span-csps csp-v (vec-ref iv 2) (vec-ref iv 3)))
-                  ((eq xp 'csp) (xa-air-ra-xq-csps (xa-air-ra-iv-ranges iv) csp-v nil))
-                  (t xp))
-                (xa-air-ra-iv-ranges iv) nil)
-              (if list-p cm nil)
-              (list vid loc (xa-air-ra-rep-kind (vec-ref iv 1)))
-              m)))
-        (xa-air-ra-save-group (cdr ivs) csps csp-m csp-v loc-map target m)))))
+               (cm (if (and list-p (null csp-m)) (xa-air-ra-wl-set-loop csps (map)) csp-m))
+               (x012 (and (not (null pa-m)) (or (equal loc "xmm0") (equal loc "xmm1") (equal loc "xmm2"))))
+               (sr (xa-air-ra-save-add
+                     (xa-air-ra-ranges-keep-across
+                       (cond ((eq xp 'span) (xa-air-ra-span-csps csp-v (vec-ref iv 2) (vec-ref iv 3)))
+                             ((eq xp 'csp) (xa-air-ra-xq-csps (xa-air-ra-iv-ranges iv) csp-v nil)) (t xp))
+                       (xa-air-ra-iv-ranges iv) nil)
+                     (if list-p cm nil) pa-m x012 (list vid loc (xa-air-ra-rep-kind (vec-ref iv 1))) m pa-u)))
+          (xa-air-ra-save-group (cdr ivs) csps cm csp-v pa-m loc-map target (car sr) (cdr sr)))
+        (xa-air-ra-save-group (cdr ivs) csps csp-m csp-v pa-m loc-map target m pa-u)))))
 
 ;; The positions of ascending `ps` lying strictly inside some range of `rs`, in order.
 (def xa-air-ra-ranges-keep-across (ps rs acc)
@@ -2196,15 +2174,15 @@
             (xa-air-ra-max2 kg (nth 1 r)) (xa-air-ra-max2 kr (nth 2 r))
             (cons (cons (car poss) (nth 0 r)) acc)))))))
 
-;; Save plan of a finished allocation (`(plan k-gc k-raw)`, all empty without cold safepoints); `gc-base` is the
+;; Save plan of a finished allocation (`(plan k-gc k-raw pa-used)`, all empty without cold safepoints); `gc-base` is the
 ;; first free final GC slot index (after saved roots and GC spill slots), `raw-base` the first free raw slot.
-(def- xa-air-ra-build-save-plan (csps ivs loc-map target counted-p gc-base raw-base)
-  (if (null csps)
-    (list nil 0 0)
-    (let ((grp (xa-air-ra-save-group ivs csps nil (xa-air-list-to-vec csps) loc-map target (map))))
-      (if (fx= (map-len grp) 0)
-        (list nil 0 0)
-        (xa-air-ra-save-plan-loop csps grp counted-p gc-base raw-base 0 0 nil)))))
+(def- xa-air-ra-build-save-plan (csps pa-m ivs loc-map target counted-p gc-base raw-base)
+  (if (null csps) (list nil 0 0 nil)
+    (let* ((gr (xa-air-ra-save-group ivs csps nil (xa-air-list-to-vec csps) pa-m loc-map target (map) nil))
+           (fg (xa-air-ra-save-filter-pa (car gr) (cdr gr))) (grp (car fg)) (pa-u (cdr fg)))
+      (if (fx= (map-len grp) 0) (list nil 0 0 pa-u)
+        (let ((sp (xa-air-ra-save-plan-loop csps grp counted-p gc-base raw-base 0 0 nil)))
+          (list (nth 0 sp) (nth 1 sp) (nth 2 sp) pa-u))))))
 
 ;; Callee-saved registers of `regs` (canonical order kept) set in the linear scan's used-register mask.
 (def- xa-air-ra-filter-mask-used (regs idx-m mask acc)
@@ -2254,7 +2232,9 @@
          (k-roots (xa-list-len saved-root-names))
          (counted-p (not (null has-sp)))
          (k-shift (if counted-p k-roots 0))
-         (splan (xa-air-ra-build-save-plan (xa-air-ra-ivinfo-csps ivinfo) ivs loc-map target counted-p (fx+ k-shift gc-next) raw-next))
+         (csps (xa-air-ra-ivinfo-csps ivinfo))
+         (pa-m (if (null csps) nil (xa-air-ra-csp-pa-map mfn order (xa-air-ra-ivinfo-blk-spans ivinfo))))
+         (splan (xa-air-ra-build-save-plan csps pa-m ivs loc-map target counted-p (fx+ k-shift gc-next) raw-next))
          (_splan-ok (if (and (not counted-p) (fx> (nth 1 splan) 0))
                       (error "air-ra: cold-safepoint GC save slots need a counted frame")
                       nil))
@@ -2305,13 +2285,15 @@
                           (nth 3 (xa-air-ra-arena-cfg-probe blks))
                           (xa-air-ra-build-vrep-map vregs 0 nv (map)) nil))
                        (t (xa-air-ra-build-scrub-plan ae-list ivs final-loc-map target nil))))
-         (parcopies
+         (pc-pr
            (if (or skip-parcopy-p (not (xa-air-ra-has-any-ecs-p order blks)))
-             nil
+             (cons nil nil)
              (let* ((resv (xa-air-ra-tgt-reserved target))
                     (tmp-reg (if (null resv) "r11" (car resv)))
                     (vrep-m (xa-air-ra-build-simd-vrep-map vregs 0 nv (map))))
-               (xa-air-ra-resolve-all-parcopies order blks final-loc-map vrep-m tmp-reg nil)))))
+               (xa-air-ra-resolve-all-parcopies-idx order blks final-loc-map vrep-m tmp-reg))))
+         (parcopies (car pc-pr))
+         (ec-v2e (cdr pc-pr)))
     (vec 'ra-result
       mode
       (xa-air-ra-tgt-name target)
@@ -2329,7 +2311,7 @@
       moves
       order
       ivinfo
-      (nth 0 splan))))
+      (nth 0 splan) (nth 3 splan) ec-v2e)))
 
 ;; Accumulates 16-byte-aligned stack offsets for constant-sized `l.alloca` instructions in one AIR block.
 (def- xa-air-ra-scan-allocas-insts (insts i n tot offs-m)
@@ -2952,6 +2934,10 @@
      (let* ((blk (vec-ref blocks b)) (is (xa-air-blk-insts blk)))
        (xa-air-ra-remat-sp-split-u blocks (fx+ b 1) nb 0 is (vec-len is) (xa-air-blk-term blk) 0 defpos totals bad split)))))
 
+;; Re-resolve ONLY edge parallel copies referencing rematerialized vregs in `repl` (preserving unaffected edges by `eq`).
+(def xa-air-ra-retarget-parcopies (ra-res mfn lm repl target)
+  (xa-air-ra-retarget-parcopies-sel ra-res mfn lm repl target))
+
 ;; Pre-allocation rematerialization: clones every cheap constant whose value is live across a call or safepoint at
 ;; its uses (where it would otherwise occupy a root register or a GC slot; for an `f64` constant only on x86-64, which
 ;; has no callee-saved FP register, xa-air-ra-remat-presplit-keep), so the common case needs no second
@@ -2974,3 +2960,24 @@
           air-fn
           (xa-air-opt-rebuild-fn air-fn
             (xa-air-ra-remat-blks blocks 0 nb split (nth 0 sc) (xa-air-fn-valtbl air-fn) (map) nil)))))))
+
+;; Single-pass O(E) dense `!vec` builder for reverse-program-order `(vid . val)` events (last write = first in program order).
+(def xa-air-ra-dh-first (evs (nv i64) (v !vec)) -> !vec
+  (if (null evs) v
+    (let* ((e (car evs)) (vid (car e)))
+      (xa-air-ra-dh-first (cdr evs) nv (if (and (fx>= vid 0) (fx< vid nv)) (vec-set v vid (cdr e)) v)))))
+
+;; Single-pass O(E) dense `!i64-vec` builder for reverse-program-order or unique `(vid . i64)` events.
+(def xa-air-ra-dh-i64 (evs (nv i64) (v !i64-vec)) -> !i64-vec
+  (if (null evs) v
+    (let* ((e (car evs)) (vid (car e)))
+      (xa-air-ra-dh-i64 (cdr evs) nv (if (and (fx>= vid 0) (fx< vid nv)) (i64-vec-set v vid (cdr e)) v)))))
+
+;; Single-pass O(E) dense `!i64-vec` builder for reverse-program-order tied/copy hints: `-1` unset, `>= 0` copy, `<= -2` tied.
+(def xa-air-ra-dh-tied (evs (nv i64) (v !i64-vec)) -> !i64-vec
+  (if (null evs) v
+    (let* ((e (car evs)) (vid (car e)) (x (cdr e)))
+      (if (or (fx< vid 0) (fx>= vid nv) (fx<= (i64-vec-ref v vid) -2))
+        (xa-air-ra-dh-tied (cdr evs) nv v)
+        (xa-air-ra-dh-tied (cdr evs) nv
+          (cond ((pairp x) (i64-vec-set v vid (car x))) ((fx>= x 0) (i64-vec-set v vid (fx- -2 x))) (t v)))))))

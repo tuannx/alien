@@ -1,7 +1,7 @@
 -- @alien-proof: extracted
 /-
   OsInitSafety: universal & multi-step inductive Lean 4 safety proofs for the AlienOS declarative
-  os_init supervisor (lib/os_init.aln & lib/os_init_pkg.aln): live service state IDs (0=STOPPED,
+  os_init supervisor (lib/os/init.aln & lib/os/init_pkg.aln): live service state IDs (0=STOPPED,
   1=STARTING, 2=READY, 3=BACKOFF, 4=QUARANTINED, 6=STOPPING), QUARANTINED(4) absorption over all
   non-release traces (ev in 1..5), authorized RELEASE (ev=6) leaving quarantine, restart-budget
   exhaustion quarantine, Root-8-aligned health snapshot guards (1..4096), X19-M13 hydration
@@ -87,7 +87,7 @@ theorem init_crash_exhausted_quarantines (st r b : Int)
   repeat rw [aFxWrap_of_inFix61 (by unfold inFix61; omega)]
   rcases hst with rfl | rfl <;> simp [hr.1, hr.2, hb.1, hb.2, show r >= b from hexh]
 
--- 5. Crash with remaining budget (r < b) transitions to BACKOFF (3) matching live lib/os_init.aln & Root 16/17!
+-- 5. Crash with remaining budget (r < b) transitions to BACKOFF (3) matching live lib/os/init.aln & Root 16/17!
 theorem init_crash_with_budget_backoff (st r b : Int)
     (hst : st = 1 \/ st = 2) (hr : 0 <= r /\ r <= 1024) (hb : 0 <= b /\ b <= 1024) (hrem : r < b) :
     os_boot_sm_sm_init_svc_next_typed st 3 r b = 3 := by

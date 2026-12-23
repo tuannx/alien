@@ -1,0 +1,458 @@
+;;; lib/jtools/jsonpath_codec.aln -- Single-pass direct JSON-to-JVal parser for jsonpath (pure, --caps none --strict-types)
+;;; Internal macro-free sub-module imported by lib/jtools/jsonpath.aln (not a standalone public API).
+
+(module jtools.jsonpath_codec
+  (export JCodec make-jcodec jcodec-v-null jcodec-v-true jcodec-v-false jcodec-mk-int jcodec-mk-big jcodec-mk-float
+          jcodec-mk-str jcodec-mk-arr jcodec-mk-obj parse-jval)
+  (import result :as res)
+  (import common_util :as _cu)
+  (import json_scan :as scan)
+  (import jtools.jsonpath_lex :as lex)
+
+  ;; Constructor callbacks decoupling the direct RFC 8259 parser from the JVal ADT definition.
+  (struct (JCodec v)
+    (v-null v)
+    (v-true v)
+    (v-false v)
+    (mk-int (fn (i64) v))
+    (mk-big (fn (str) v))
+    (mk-float (fn (f64) v))
+    (mk-str (fn (str) v))
+    (mk-arr (fn ((vec v)) v))
+    (mk-obj (fn ((map str v)) v)))
+
+  ;; Skips RFC 8259 whitespace starting at i with an inline zero-whitespace fast path for compact JSON.
+  (def- skip-ws ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((fx> (byte s i) 32) i)
+      (t (bytes-skip-ws s i))))
+
+  ;; Decodes 4 hex digits at s[i..i+4), or -1 on invalid hex / truncation.
+  (def- parse-hex4 ((s str) (i i64) (n i64)) -> i64
+    (if (fx> (fx+ i 4) n)
+      -1
+      (let ((d0 (_cu/hex-val (byte s i)))
+            (d1 (_cu/hex-val (byte s (fx+ i 1))))
+            (d2 (_cu/hex-val (byte s (fx+ i 2))))
+            (d3 (_cu/hex-val (byte s (fx+ i 3)))))
+        (if (or (fx< d0 0) (fx< d1 0) (fx< d2 0) (fx< d3 0))
+          -1
+          (fxor (fxshl d0 12) (fxor (fxshl d1 8) (fxor (fxshl d2 4) d3)))))))
+
+  ;; Encodes a Unicode scalar value to a 1-to-4 byte UTF-8 string.
+  (def- utf8-encode ((cp i64)) -> str
+    (cond
+      ((fx< cp 128) (bytes-byte cp))
+      ((fx< cp 2048)
+       (bytes-concat (list (bytes-byte (fxor 192 (fxshr cp 6)))
+                           (bytes-byte (fxor 128 (fxand cp 63))))))
+      ((fx< cp 65536)
+       (bytes-concat (list (bytes-byte (fxor 224 (fxshr cp 12)))
+                           (bytes-byte (fxor 128 (fxand (fxshr cp 6) 63)))
+                           (bytes-byte (fxor 128 (fxand cp 63))))))
+      (t
+       (bytes-concat (list (bytes-byte (fxor 240 (fxshr cp 18)))
+                           (bytes-byte (fxor 128 (fxand (fxshr cp 12) 63)))
+                           (bytes-byte (fxor 128 (fxand (fxshr cp 6) 63)))
+                           (bytes-byte (fxor 128 (fxand cp 63))))))))
+
+  ;; Collapses the newest k chunks in acc into one string to bound list growth on escape-heavy strings.
+  (def- collapse-top ((acc (list str)) (k i64) (out (list str))) -> (list str)
+    (if (or (fx<= k 0) (null acc))
+      (cons (bytes-concat out) acc)
+      (collapse-top (cdr acc) (fx- k 1) (cons (car acc) out))))
+
+  ;; Parses a JSON string body starting after the opening quote; returns (values ok text-or-err next-pos).
+  (def- parse-str-loop ((s str) (i i64) (n i64) (acc (list str)) (k i64)) -> (values bool str i64)
+    (let ((j (scan/scan-plain s i n)))
+      (if (fx>= j n)
+        (values nil "unterminated JSON string" j)
+        (let ((b (byte s j)))
+          (cond
+            ((fx= b 34)
+             (let ((body (if (null acc)
+                           (sub s i j)
+                           (bytes-concat (reverse (if (fx> j i) (cons (sub s i j) acc) acc))))))
+               (values t body (fx+ j 1))))
+            ((fx< b 32) (values nil "unescaped control character in JSON string" j))
+            ((fx>= b 128) (values nil "invalid UTF-8 in JSON string" j))
+            ((fx>= (fx+ j 1) n) (values nil "unterminated escape in JSON string" j))
+            ((fx>= k 62) (parse-str-loop s i n (collapse-top acc k nil) 0))
+            (t
+             (let ((e (byte s (fx+ j 1)))
+                   (acc1 (if (fx> j i) (cons (sub s i j) acc) acc))
+                   (k1 (if (fx> j i) (fx+ k 2) (fx+ k 1))))
+               (case e
+                 ((34)  (parse-str-loop s (fx+ j 2) n (cons "\"" acc1) k1))
+                 ((92)  (parse-str-loop s (fx+ j 2) n (cons "\\" acc1) k1))
+                 ((47)  (parse-str-loop s (fx+ j 2) n (cons "/" acc1) k1))
+                 ((98)  (parse-str-loop s (fx+ j 2) n (cons (bytes-byte 8) acc1) k1))
+                 ((102) (parse-str-loop s (fx+ j 2) n (cons (bytes-byte 12) acc1) k1))
+                 ((110) (parse-str-loop s (fx+ j 2) n (cons "\n" acc1) k1))
+                 ((114) (parse-str-loop s (fx+ j 2) n (cons "\r" acc1) k1))
+                 ((116) (parse-str-loop s (fx+ j 2) n (cons "\t" acc1) k1))
+                 ((117)
+                  (let ((u1 (parse-hex4 s (fx+ j 2) n)))
+                    (cond
+                      ((fx< u1 0) (values nil "invalid \\uXXXX escape" j))
+                      ((and (fx>= u1 55296) (fx<= u1 56319))
+                       (if (and (fx<= (fx+ j 12) n) (fx= (byte s (fx+ j 6)) 92) (fx= (byte s (fx+ j 7)) 117))
+                         (let ((u2 (parse-hex4 s (fx+ j 8) n)))
+                           (if (and (fx>= u2 56320) (fx<= u2 57343))
+                             (let ((cp (fx+ 65536 (fxor (fxshl (fx- u1 55296) 10) (fx- u2 56320)))))
+                               (parse-str-loop s (fx+ j 12) n (cons (utf8-encode cp) acc1) k1))
+                             (values nil "invalid low surrogate in JSON string" j)))
+                         (values nil "unpaired high surrogate in JSON string" j)))
+                      ((and (fx>= u1 56320) (fx<= u1 57343))
+                       (values nil "unpaired low surrogate in JSON string" j))
+                      (t (parse-str-loop s (fx+ j 6) n (cons (utf8-encode u1) acc1) k1)))))
+                 (else (values nil "unknown escape in JSON string" j))))))))))
+
+  ;; Scans contiguous ASCII digits starting at i.
+  (def- scan-digits ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (let ((b (byte s i))) (and (fx>= b 48) (fx<= b 57))))
+      (scan-digits s (fx+ i 1) n)
+      i))
+
+  ;; Accumulates up to lim - i decimal digits into a guaranteed 61-bit fixnum.
+  (def- scan-int-fast ((s str) (i i64) (lim i64) (acc i64)) -> (values i64 i64)
+    (if (fx>= i lim)
+      (values acc i)
+      (let ((d (fx- (byte s i) 48)))
+        (if (and (fx>= d 0) (fx<= d 9))
+          (scan-int-fast s (fx+ i 1) lim (fx+ (fx* acc 10) d))
+          (values acc i)))))
+
+  ;; Exact IEEE-754 binary64 powers of ten 10^k for 1 <= k <= 15 (all exact in 53-bit significand; Clinger PLDI 1990).
+  (def- pow10-exact ((k i64)) -> f64
+    (case k
+      ((1) 10.0) ((2) 100.0) ((3) 1000.0) ((4) 10000.0) ((5) 100000.0)
+      ((6) 1000000.0) ((7) 10000000.0) ((8) 100000000.0) ((9) 1000000000.0)
+      ((10) 10000000000.0) ((11) 100000000000.0) ((12) 1000000000000.0)
+      ((13) 10000000000000.0) ((14) 100000000000000.0) (else 1000000000000000.0)))
+
+  ;; Parses floats and >= 18-digit exact integers into a JVal via codec, with Clinger's bit-exact <=15-digit decimal fast path.
+  (def- (parse-number-slow v) ((c (JCodec v)) (s str) (start i64) (i1 i64) (i2-in i64) (n i64) (neg bool) (acc0 i64))
+                              -> (values bool v str i64)
+    (let* ((i2 (scan-digits s i2-in n))
+           (digits (fx- i2 i1))
+           (has-frac (and (fx< i2 n) (fx= (byte s i2) 46)))
+           (fstart (fx+ i2 1)))
+      (if (and has-frac (fx= i2 i2-in) (fx<= digits 14) (fx< fstart n))
+        (let* ((flim0 (fx+ fstart (fx- 15 digits)))
+               (flim (if (fx< flim0 n) flim0 n)))
+          (bind ((mant i64) (i3 i64)) (scan-int-fast s fstart flim acc0)
+            (let ((fdigits (fx- i3 fstart)))
+              (if (and (fx> fdigits 0) (fx> mant 0)
+                       (or (fx>= i3 n)
+                           (let ((nb (byte s i3)))
+                             (not (or (fx= nb 101) (fx= nb 69) (and (fx>= nb 48) (fx<= nb 57)))))))
+                (let ((fv (f64/ (f64 mant) (pow10-exact fdigits))))
+                  (values t (funcall (jcodec-mk-float c) (if neg (f64- 0.0 fv) fv)) "" i3))
+                (parse-number-general c s start i1 i2 digits has-frac n)))))
+        (parse-number-general c s start i1 i2 digits has-frac n))))
+
+  ;; General fallback for floats with exponents, >15 digits, -0.0, or >=18-digit integers.
+  (def- (parse-number-general v) ((c (JCodec v)) (s str) (start i64) (i1 i64) (i2 i64) (digits i64) (has-frac bool) (n i64))
+                                 -> (values bool v str i64)
+    (let ((i3 (if has-frac (scan-digits s (fx+ i2 1) n) i2)))
+      (if (and has-frac (fx= i3 (fx+ i2 1)))
+        (values nil (jcodec-v-null c) "invalid fraction in JSON number" i2)
+        (let* ((has-exp (and (fx< i3 n) (let ((eb (byte s i3))) (or (fx= eb 101) (fx= eb 69)))))
+               (ed0 (if has-exp
+                      (let ((e1 (fx+ i3 1)))
+                        (if (and (fx< e1 n) (let ((sb (byte s e1))) (or (fx= sb 43) (fx= sb 45)))) (fx+ e1 1) e1))
+                      i3))
+               (i4 (if has-exp (scan-digits s ed0 n) i3)))
+          (cond
+            ((and has-exp (fx= i4 ed0))
+             (values nil (jcodec-v-null c) "invalid exponent in JSON number" i3))
+            ((or has-frac has-exp)
+             (let ((fv (f64 (sub s start i4))))
+               (if (lex/f64-finite? fv)
+                 (values t (funcall (jcodec-mk-float c) fv) "" i4)
+                 (values nil (jcodec-v-null c) "JSON float overflow (non-finite)" start))))
+            ((fx> digits 4300)
+             (values nil (jcodec-v-null c) "JSON integer literal exceeds 4300 digits" start))
+            (t
+             (let* ((txt (sub s start i4))
+                    (iv (int txt)))
+               (if (and (>= iv (- -1 (lex/fix-max))) (<= iv (lex/fix-max)))
+                 (values t (funcall (jcodec-mk-int c) iv) "" i4)
+                 (values t (funcall (jcodec-mk-big c) (str iv)) "" i4)))))))))
+
+  ;; Parses an RFC 8259 number directly into JInt, JBig or JFloat (1-pass <=17-digit fixnum fast path).
+  (def- (parse-number v) ((c (JCodec v)) (s str) (i i64) (n i64)) -> (values bool v str i64)
+    (let* ((neg (fx= (byte s i) 45))
+           (i1 (if neg (fx+ i 1) i)))
+      (if (fx>= i1 n)
+        (values nil (jcodec-v-null c) "invalid JSON number" i)
+        (let ((d0 (fx- (byte s i1) 48)))
+          (cond
+            ((or (fx< d0 0) (fx> d0 9))
+             (values nil (jcodec-v-null c) "invalid JSON number" i))
+            ((fx= d0 0)
+             (let ((next (fx+ i1 1)))
+               (if (fx>= next n)
+                 (values t (funcall (jcodec-mk-int c) 0) "" next)
+                 (let ((nb (byte s next)))
+                   (cond
+                     ((and (fx>= nb 48) (fx<= nb 57))
+                      (values nil (jcodec-v-null c) "leading zero in JSON number" i))
+                     ((or (fx= nb 46) (fx= nb 101) (fx= nb 69))
+                      (parse-number-slow c s i i1 next n neg 0))
+                     (t (values t (funcall (jcodec-mk-int c) 0) "" next)))))))
+            (t
+             (let* ((cap (fx+ i1 17))
+                    (lim (if (fx< cap n) cap n)))
+               (bind ((acc i64) (i2 i64)) (scan-int-fast s (fx+ i1 1) lim d0)
+                 (if (fx>= i2 n)
+                   (values t (funcall (jcodec-mk-int c) (if neg (fx- 0 acc) acc)) "" i2)
+                   (let ((nb (byte s i2)))
+                     (if (or (fx= nb 46) (fx= nb 101) (fx= nb 69) (and (fx>= nb 48) (fx<= nb 57)))
+                       (parse-number-slow c s i i1 i2 n neg acc)
+                       (values t (funcall (jcodec-mk-int c) (if neg (fx- 0 acc) acc)) "" i2))))))))))))
+
+  ;; Fills affine dst[i..0] from newest-first list xs with zero intermediate reverse allocation.
+  (def- (rev-fill v) ((xs (list v)) (i i64) (dst (!vec v))) -> (vec v)
+    (if (null xs) (let ((done dst)) done) (rev-fill (cdr xs) (fx- i 1) (put dst i (car xs)))))
+
+  ;; Converts non-empty newest-first element list xs directly into a forward vector without reverse or apply.
+  (def- (rev-list->vec v) ((xs (list v))) -> (vec v)
+    (let ((n (length xs)))
+      (rev-fill xs (fx- n 1) (vec-make n (car xs)))))
+
+  ;; Parses comma-separated array elements directly into a JArr.
+  (def- (parse-arr v) ((c (JCodec v)) (s str) (i i64) (n i64) (acc (list v)) (depth i64) (uniq bool))
+                      -> (values bool v str i64)
+    (bind ((ok bool) val (err str) (next i64)) (parse-val c s i n (fx+ depth 1) uniq)
+      (if (not ok)
+        (values nil val err next)
+        (let ((j (skip-ws s next n)))
+          (if (fx>= j n)
+            (values nil (jcodec-v-null c) "unterminated JSON array" j)
+            (let ((b (byte s j))
+                  (acc1 (cons val acc)))
+              (cond
+                ((fx= b 93) (values t (funcall (jcodec-mk-arr c) (rev-list->vec acc1)) "" (fx+ j 1)))
+                ((fx= b 44) (parse-arr c s (skip-ws s (fx+ j 1) n) n acc1 depth uniq))
+                (t (values nil (jcodec-v-null c) "expected ',' or ']' in JSON array" j)))))))))
+
+  ;; Parses array elements 1..4 without cons-list allocation, spilling to parse-arr on 5+ elements.
+  (def- (parse-arr-fast v) ((c (JCodec v)) (s str) (i i64) (n i64) (depth i64) (uniq bool))
+                           -> (values bool v str i64)
+    (bind ((ok0 bool) v0 (e0 str) (p0 i64)) (parse-val c s i n (fx+ depth 1) uniq)
+      (if (not ok0)
+        (values nil v0 e0 p0)
+        (let ((j0 (skip-ws s p0 n)))
+          (cond
+            ((fx>= j0 n) (values nil (jcodec-v-null c) "unterminated JSON array" j0))
+            ((fx= (byte s j0) 93) (values t (funcall (jcodec-mk-arr c) (vec v0)) "" (fx+ j0 1)))
+            ((not (fx= (byte s j0) 44)) (values nil (jcodec-v-null c) "expected ',' or ']' in JSON array" j0))
+            (t
+             (bind ((ok1 bool) v1 (e1 str) (p1 i64)) (parse-val c s (skip-ws s (fx+ j0 1) n) n (fx+ depth 1) uniq)
+               (if (not ok1)
+                 (values nil v1 e1 p1)
+                 (let ((j1 (skip-ws s p1 n)))
+                   (cond
+                     ((fx>= j1 n) (values nil (jcodec-v-null c) "unterminated JSON array" j1))
+                     ((fx= (byte s j1) 93) (values t (funcall (jcodec-mk-arr c) (vec v0 v1)) "" (fx+ j1 1)))
+                     ((not (fx= (byte s j1) 44)) (values nil (jcodec-v-null c) "expected ',' or ']' in JSON array" j1))
+                     (t
+                      (bind ((ok2 bool) v2 (e2 str) (p2 i64)) (parse-val c s (skip-ws s (fx+ j1 1) n) n (fx+ depth 1) uniq)
+                        (if (not ok2)
+                          (values nil v2 e2 p2)
+                          (let ((j2 (skip-ws s p2 n)))
+                            (cond
+                              ((fx>= j2 n) (values nil (jcodec-v-null c) "unterminated JSON array" j2))
+                              ((fx= (byte s j2) 93) (values t (funcall (jcodec-mk-arr c) (vec v0 v1 v2)) "" (fx+ j2 1)))
+                              ((not (fx= (byte s j2) 44)) (values nil (jcodec-v-null c) "expected ',' or ']' in JSON array" j2))
+                              (t
+                               (bind ((ok3 bool) v3 (e3 str) (p3 i64)) (parse-val c s (skip-ws s (fx+ j2 1) n) n (fx+ depth 1) uniq)
+                                 (if (not ok3)
+                                   (values nil v3 e3 p3)
+                                   (let ((j3 (skip-ws s p3 n)))
+                                     (cond
+                                       ((fx>= j3 n) (values nil (jcodec-v-null c) "unterminated JSON array" j3))
+                                       ((fx= (byte s j3) 93) (values t (funcall (jcodec-mk-arr c) (vec v0 v1 v2 v3)) "" (fx+ j3 1)))
+                                       ((not (fx= (byte s j3) 44)) (values nil (jcodec-v-null c) "expected ',' or ']' in JSON array" j3))
+                                       (t (parse-arr c s (skip-ws s (fx+ j3 1) n) n (cons v3 (cons v2 (cons v1 (cons v0 nil)))) depth uniq))))))))))))))))))))))
+
+  ;; Parses object members directly into an affine !map with inline plain-key fast path (strictly self-tail-recursive).
+  (def- (parse-obj v) ((c (JCodec v)) (s str) (i i64) (n i64) (m (!map str v)) (depth i64) (uniq bool))
+                      -> (values bool v str i64)
+    (if (or (fx>= i n) (not (fx= (byte s i) 34)))
+      (values nil (jcodec-v-null c) "expected string key in JSON object" i)
+      (let* ((k0 (fx+ i 1))
+             (ke (scan/scan-plain s k0 n)))
+        (bind ((kok bool) (key str) (kn i64))
+              (if (and (fx< ke n) (fx= (byte s ke) 34))
+                (values t (sub s k0 ke) (fx+ ke 1))
+                (parse-str-loop s k0 n nil 0))
+          (if (not kok)
+            (values nil (jcodec-v-null c) key kn)
+            (let ((cpos (skip-ws s kn n)))
+              (cond
+                ((or (fx>= cpos n) (not (fx= (byte s cpos) 58)))
+                 (values nil (jcodec-v-null c) "expected ':' after JSON object key" cpos))
+                ((and uniq (has m key))
+                 (values nil (jcodec-v-null c) (cat "duplicate JSON object key at offset " (str i)) i))
+                (t
+                 (bind ((vok bool) val (err str) (vn i64)) (parse-val c s (skip-ws s (fx+ cpos 1) n) n (fx+ depth 1) uniq)
+                   (if (not vok)
+                     (values nil val err vn)
+                     (let* ((j (skip-ws s vn n))
+                            ((m1 (!map str v)) (put m key val)))
+                       (if (fx>= j n)
+                         (values nil (jcodec-v-null c) "unterminated JSON object" j)
+                         (let ((b (byte s j)))
+                           (cond
+                             ((fx= b 125) (values t (funcall (jcodec-mk-obj c) m1) "" (fx+ j 1)))
+                             ((fx= b 44) (parse-obj c s (skip-ws s (fx+ j 1) n) n m1 depth uniq))
+                             (t (values nil (jcodec-v-null c) "expected ',' or '}' in JSON object" j))))))))))))))))
+
+  ;; Continuation frame for O(1)-stack deep JSON container parsing (depth >= 20 on Wasm32 --wasm-compact).
+  (data (DPK v)
+    (DPKArr (acc (list v)))
+    (DPKObj (m (map str v)) (key str)))
+
+  ;; Value-dispatch step for the deep JSON trampoline (mode: 0=val, 1=obj-key, 2=ret, 3=done-ok, 4=done-err).
+  (def- (deep-step-val v) ((c (JCodec v)) (s str) (p i64) (n i64) (depth i64) (uniq bool) (ks (list (DPK v))))
+                          -> (values i64 i64 i64 v str (map str v) (list (DPK v)))
+    (if (fx>= p n)
+      (values 4 p depth (jcodec-v-null c) "unexpected end of JSON input" (map) nil)
+      (let ((b (byte s p)))
+        (cond
+          ((and (fx>= depth 128) (or (fx= b 123) (fx= b 91)))
+           (values 4 p depth (jcodec-v-null c) "JSON nesting depth exceeded" (map) nil))
+          ((fx= b 123)
+           (let ((p1 (skip-ws s (fx+ p 1) n)))
+             (if (and (fx< p1 n) (fx= (byte s p1) 125))
+               (values 2 (fx+ p1 1) depth (funcall (jcodec-mk-obj c) (map)) "" (map) ks)
+               (values 1 p1 (fx+ depth 1) (jcodec-v-null c) "" (map) ks))))
+          ((fx= b 91)
+           (let ((p1 (skip-ws s (fx+ p 1) n)))
+             (if (and (fx< p1 n) (fx= (byte s p1) 93))
+               (values 2 (fx+ p1 1) depth (funcall (jcodec-mk-arr c) (vec)) "" (map) ks)
+               (values 0 p1 (fx+ depth 1) (jcodec-v-null c) "" (map) (cons (DPKArr nil) ks)))))
+          (t
+           (bind ((ok bool) val (err str) (nxt i64)) (parse-val c s p n depth uniq)
+             (if ok
+               (values 2 nxt depth val "" (map) ks)
+               (values 4 nxt depth val err (map) nil))))))))
+
+  ;; Object-key step for the deep JSON trampoline, preserving exact key, colon, and duplicate-key error messages.
+  (def- (deep-step-key v) ((c (JCodec v)) (s str) (i i64) (n i64) (depth i64) (uniq bool) (m (map str v))
+                           (ks (list (DPK v))))
+                          -> (values i64 i64 i64 v str (map str v) (list (DPK v)))
+    (if (or (fx>= i n) (not (fx= (byte s i) 34)))
+      (values 4 i depth (jcodec-v-null c) "expected string key in JSON object" (map) nil)
+      (let* ((k0 (fx+ i 1))
+             (ke (scan/scan-plain s k0 n)))
+        (bind ((kok bool) (key str) (kn i64))
+              (if (and (fx< ke n) (fx= (byte s ke) 34))
+                (values t (sub s k0 ke) (fx+ ke 1))
+                (parse-str-loop s k0 n nil 0))
+          (if (not kok)
+            (values 4 kn depth (jcodec-v-null c) key (map) nil)
+            (let ((cpos (skip-ws s kn n)))
+              (cond
+                ((or (fx>= cpos n) (not (fx= (byte s cpos) 58)))
+                 (values 4 cpos depth (jcodec-v-null c) "expected ':' after JSON object key" (map) nil))
+                ((and uniq (has m key))
+                 (values 4 i depth (jcodec-v-null c) (cat "duplicate JSON object key at offset " (str i)) (map) nil))
+                (t
+                 (values 0 (skip-ws s (fx+ cpos 1) n) depth (jcodec-v-null c) "" (map) (cons (DPKObj m key) ks))))))))))
+
+  ;; Return-continuation step for the deep JSON trampoline, closing or advancing the top array/object frame.
+  (def- (deep-step-ret v) ((c (JCodec v)) (s str) (pos i64) (n i64) (depth i64) (val v) (ks (list (DPK v))))
+                          -> (values i64 i64 i64 v str (map str v) (list (DPK v)))
+    (if (null ks)
+      (values 3 pos depth val "" (map) nil)
+      (let ((j (skip-ws s pos n))
+            (rest (cdr ks)))
+        (match (car ks)
+          ((DPKArr acc)
+           (if (fx>= j n)
+             (values 4 j depth (jcodec-v-null c) "unterminated JSON array" (map) nil)
+             (let ((b (byte s j))
+                   (acc1 (cons val acc)))
+               (cond
+                 ((fx= b 93)
+                  (values 2 (fx+ j 1) (fx- depth 1) (funcall (jcodec-mk-arr c) (rev-list->vec acc1)) "" (map) rest))
+                 ((fx= b 44)
+                  (values 0 (skip-ws s (fx+ j 1) n) depth (jcodec-v-null c) "" (map) (cons (DPKArr acc1) rest)))
+                 (t (values 4 j depth (jcodec-v-null c) "expected ',' or ']' in JSON array" (map) nil))))))
+          ((DPKObj m key)
+           (if (fx>= j n)
+             (values 4 j depth (jcodec-v-null c) "unterminated JSON object" (map) nil)
+             (let ((b (byte s j))
+                   (m1 (put m key val)))
+               (cond
+                 ((fx= b 125)
+                  (values 2 (fx+ j 1) (fx- depth 1) (funcall (jcodec-mk-obj c) m1) "" (map) rest))
+                 ((fx= b 44)
+                  (values 1 (skip-ws s (fx+ j 1) n) depth (jcodec-v-null c) "" m1 rest))
+                 (t (values 4 j depth (jcodec-v-null c) "expected ',' or '}' in JSON object" (map) nil))))))))))
+
+  ;; Self-tail-recursive deep JSON parser trampoline (O(1) Wasm32 stack up to depth 128 under --wasm-no-tail-call).
+  (def- (parse-deep-run v) ((c (JCodec v)) (s str) (pos i64) (n i64) (depth i64) (uniq bool)
+                            (mode i64) (val v) (m (map str v)) (ks (list (DPK v)))) -> (values bool v str i64)
+    (bind ((m1 i64) (p1 i64) (d1 i64) v1 (e1 str) (mp1 (map str v)) (ks1 (list (DPK v))))
+          (case mode
+            ((0) (deep-step-val c s pos n depth uniq ks))
+            ((1) (deep-step-key c s pos n depth uniq m ks))
+            (else (deep-step-ret c s pos n depth val ks)))
+      (cond
+        ((fx= m1 3) (values t v1 "" p1))
+        ((fx= m1 4) (values nil v1 e1 p1))
+        (t (parse-deep-run c s p1 n d1 uniq m1 v1 mp1 ks1)))))
+
+  ;; Dispatches one JSON value at whitespace-skipped offset p.
+  (def- (parse-val v) ((c (JCodec v)) (s str) (p i64) (n i64) (depth i64) (uniq bool)) -> (values bool v str i64)
+    (if (fx>= p n)
+      (values nil (jcodec-v-null c) "unexpected end of JSON input" p)
+      (let ((b (byte s p)))
+        (cond
+          ((fx= b 34)
+           (let* ((s0 (fx+ p 1))
+                  (se (scan/scan-plain s s0 n)))
+             (if (and (fx< se n) (fx= (byte s se) 34))
+               (values t (funcall (jcodec-mk-str c) (sub s s0 se)) "" (fx+ se 1))
+               (bind ((ok bool) (txt str) (nxt i64)) (parse-str-loop s s0 n nil 0)
+                 (if ok (values t (funcall (jcodec-mk-str c) txt) "" nxt) (values nil (jcodec-v-null c) txt nxt))))))
+          ((and (fx>= depth 128) (or (fx= b 123) (fx= b 91)))
+           (values nil (jcodec-v-null c) "JSON nesting depth exceeded" p))
+          ((and (fx>= depth 20) (or (fx= b 123) (fx= b 91)))
+           (parse-deep-run c s p n depth uniq 0 (jcodec-v-null c) (map) nil))
+          ((fx= b 123)
+           (let ((p1 (skip-ws s (fx+ p 1) n)))
+             (if (and (fx< p1 n) (fx= (byte s p1) 125))
+               (values t (funcall (jcodec-mk-obj c) (map)) "" (fx+ p1 1))
+               (parse-obj c s p1 n (map) depth uniq))))
+          ((fx= b 91)
+           (let ((p1 (skip-ws s (fx+ p 1) n)))
+             (if (and (fx< p1 n) (fx= (byte s p1) 93))
+               (values t (funcall (jcodec-mk-arr c) (vec)) "" (fx+ p1 1))
+               (parse-arr-fast c s p1 n depth uniq))))
+          ((and (fx= b 116) (fx<= (fx+ p 4) n) (string-eq-at s p "true"))
+           (values t (jcodec-v-true c) "" (fx+ p 4)))
+          ((and (fx= b 102) (fx<= (fx+ p 5) n) (string-eq-at s p "false"))
+           (values t (jcodec-v-false c) "" (fx+ p 5)))
+          ((and (fx= b 110) (fx<= (fx+ p 4) n) (string-eq-at s p "null"))
+           (values t (jcodec-v-null c) "" (fx+ p 4)))
+          ((or (fx= b 45) (and (fx>= b 48) (fx<= b 57)))
+           (parse-number c s p n))
+          (t (values nil (jcodec-v-null c) (cat "unexpected character at offset " (str p)) p))))))
+
+  ;; Parses RFC 8259 JSON text directly into v via codec c, enforcing unique keys when uniq is true.
+  (def (parse-jval v) ((c (JCodec v)) (s str) (uniq bool)) -> (res/Result v str)
+    (let ((n (len s)))
+      (bind ((ok bool) val (err str) (pos i64)) (parse-val c s (skip-ws s 0 n) n 0 uniq)
+        (if (not ok)
+          (res/Err (cat "jsonpath: invalid JSON: " err))
+          (let ((end (skip-ws s pos n)))
+            (if (fx= end n)
+              (res/Ok val)
+              (res/Err (cat "jsonpath: invalid JSON: trailing characters at offset " (str end))))))))))

@@ -1,6 +1,6 @@
 ;; regress: modes=o1,noa64
 ;; Structural AIR-L vectorization assertions for multi-store AVX2/SSE2 loop vectorization (positive + negative controls)
-;; and prox_pdhg 4-row strip wavefront `-O1 == -O2` differential + duality-oracle verification (`rows % 4 == 1`, `2`, tol > 0, tol == 0).
+;; and self-contained 4-row strip wavefront ROF PDHG `-O1 == -O2` differential + duality-oracle verification (`rows % 4 == 1`, `2`, tol > 0, tol == 0).
 
 ;; Slice the AIR-L text for function `fn-name` from `(func <fn-name> ` to the next `(func ` or EOF.
 (def- slice-fn ((txt str) (fn-name str)) -> str
@@ -51,56 +51,169 @@
          (has-sub f-i32 "(v.store (type (v i32 8))") (has-sub f-i32 "(i 63))")
          (has-sub f-u8 "(v.store (type (v i8 32))") (has-sub f-u8 "(i 63))"))))
 
-;; Build source for prox_pdhg wavefront differential & duality-oracle check (`257x64` rows%4==1, `130x130` rows%4==2, tol>0 & tol==0).
+;; Build self-contained 4-row strip wavefront ROF PDHG multi-store SIMD & duality-oracle probe
+;; (`257x64` rows%4==1, `130x130` rows%4==2, tol>0 & tol==0) with independent scalar reference solver.
 (def- wf-probe-src () -> str
   (cat
-    "(import result :as r)\n(import prox_ops :as po)\n(import prox_pdhg :as pp)\n"
     "(def- fill-img ((v !f64-vec) (i i64) (n i64) (w i64)) -> !f64-vec\n"
     "  (if (fx>= i n) v\n"
     "    (let* ((col (fxmod i w)) (s (if (fx>= (fxshl col 1) w) 1.0 0.0))\n"
     "           (noise (f64* 0.125 (f64 (fx- (fxmod (fx* i 37) 17) 8)))))\n"
     "      (fill-img (f64-vec-set v i (f64+ s noise)) (fx+ i 1) n w))))\n"
-    "(def- hash-f ((v &f64-vec) (i i64) (n i64) (h int)) -> int\n"
-    "  (if (fx>= i n) h (hash-f v (fx+ i 1) n (u64+ (u64* (u64-xor h (u64 (f64->bits (f64-vec-ref v i)))) 11400714819323198485) (u64 (fx+ i 1))))))\n"
-    "(def- rof-oracle ((y &f64-vec) (x &f64-vec) (p &f64-vec) (w i64) (n i64) (lam f64) (i i64) (pr f64) (du f64) (bad f64)) -> (values f64 f64)\n"
+    "(def- hash-f ((v &f64-vec) (i i64) (end i64) (h int)) -> int\n"
+    "  (if (fx>= i end) h (hash-f v (fx+ i 1) end (u64+ (u64* (u64-xor h (u64 (f64->bits (f64-vec-ref v i)))) 11400714819323198485) (u64 (fx+ i 1))))))\n"
+    "(def- clip-rad ((x f64) (radius f64)) -> f64\n"
+    "  (let* ((nx (f64- 0.0 x)) (ax (if (f64> x nx) x nx)) (m (if (f64> ax radius) ax radius)))\n"
+    "    (f64* (f64/ radius m) x)))\n"
+    "(def- zero-range ((v !f64-vec) (i i64) (end i64)) -> !f64-vec\n"
+    "  (if (fx>= i end) v (zero-range (f64-vec-set v i 0.0) (fx+ i 1) end)))\n"
+    "(def- init-two-planes ((y &f64-vec) (uu !f64-vec) (i i64) (n i64) (ps i64)) -> !f64-vec\n"
+    "  (if (fx>= i n) uu (let ((v (f64-vec-ref y i))) (init-two-planes y (f64-vec-set (f64-vec-set uu i v) (fx+ ps i) v) (fx+ i 1) n ps))))\n"
+    "(def- right-save ((edge !f64-vec) (p &f64-vec) (uu &f64-vec) (ps i64) (e i64) (end i64) (w i64) (radius f64) (r i64)) -> !f64-vec\n"
+    "  (if (fx>= e end) edge\n"
+    "    (let* ((ue (fx+ ps e)) (x (f64-vec-ref uu ue))\n"
+    "           (b (f64+ (f64-vec-ref p (fx+ e ps)) (f64* 0.35 (f64- (f64-vec-ref uu (fx+ ue w)) x)))))\n"
+    "      (right-save (f64-vec-set edge r (clip-rad b radius)) p uu ps (fx+ e w) end w radius (fx+ r 1)))))\n"
+    "(def- right-put-ph ((p !f64-vec) (e i64) (end i64) (w i64)) -> !f64-vec\n"
+    "  (if (fx>= e end) p (right-put-ph (f64-vec-set p e 0.0) (fx+ e w) end w)))\n"
+    "(def- right-put-pv ((p !f64-vec) (edge &f64-vec) (ps i64) (e i64) (end i64) (w i64) (r i64)) -> !f64-vec\n"
+    "  (if (fx>= e end) p (right-put-pv (f64-vec-set p (fx+ e ps) (f64-vec-ref edge r)) edge ps (fx+ e w) end w (fx+ r 1))))\n"
+    "(def- dual-last-ph ((p !f64-vec) (uu &f64-vec) (ps i64) (i i64) (end i64) (radius f64)) -> !f64-vec\n"
+    "  (if (fx>= i end) (f64-vec-set p end 0.0)\n"
+    "    (let* ((ui (fx+ ps i)) (a (f64+ (f64-vec-ref p i) (f64* 0.35 (f64- (f64-vec-ref uu (fx+ ui 1)) (f64-vec-ref uu ui))))))\n"
+    "      (dual-last-ph (f64-vec-set p i (clip-rad a radius)) uu ps (fx+ i 1) end radius))))\n"
+    "(def- dual-proj-hv ((radius f64) (hi f64) (ps i64) (nw i64) (i i64) (end i64) (pk !f64-vec) (uu &f64-vec)) -> !f64-vec\n"
+    "  (if (fx>= i end) pk\n"
+    "    (let* ((ni (fx+ ps i)) (ub (f64-vec-ref uu ni))\n"
+    "           (a (f64+ (f64-vec-ref pk i) (f64* (f64- (f64-vec-ref uu (fx+ ni 1)) ub) 0.35)))\n"
+    "           (b (f64+ (f64-vec-ref pk ni) (f64* (f64- (f64-vec-ref uu (fx+ nw i)) ub) 0.35)))\n"
+    "           (k0 (f64/ radius (f64sqrt (f64+ (f64* a a) (f64* b b)))))\n"
+    "           (k (if (f64< k0 hi) k0 hi)))\n"
+    "      (dual-proj-hv radius hi ps nw (fx+ i 1) end (f64-vec-set (f64-vec-set pk i (f64* a k)) ni (f64* b k)) uu))))\n"
+    "(def- primal-row0-both ((y &f64-vec) (i i64) (w i64) (ps i64) (pk &f64-vec) (uu !f64-vec)) -> !f64-vec\n"
+    "  (if (fx>= i w) uu\n"
+    "    (let* ((c2 (f64/ 0.7 1.35)) (omc2 (f64- 1.0 c2)) (ni (fx+ i ps)) (ui (f64-vec-ref uu i))\n"
+    "           (inflow (if (fx= i 0) 0.0 (f64-vec-ref pk (fx- i 1))))\n"
+    "           (div (f64- (f64+ (f64-vec-ref pk i) (f64-vec-ref pk ni)) inflow))\n"
+    "           (ub (f64+ (f64* ui omc2) (f64* (f64+ (f64-vec-ref y i) div) c2))))\n"
+    "      (primal-row0-both y (fx+ i 1) w ps pk (f64-vec-set (f64-vec-set uu ni ub) i (f64* 0.5 (f64+ ui ub)))))))\n"
+    "(def- primal-int-both ((y &f64-vec) (i i64) (end i64) (ps i64) (nmw i64) (pk &f64-vec) (uu !f64-vec)) -> !f64-vec\n"
+    "  (if (fx>= i end) uu\n"
+    "    (let* ((c2 (f64/ 0.7 1.35)) (omc2 (f64- 1.0 c2)) (ni (fx+ i ps)) (ui (f64-vec-ref uu i))\n"
+    "           (inflow (f64+ (f64-vec-ref pk (fx- i 1)) (f64-vec-ref pk (fx+ i nmw))))\n"
+    "           (div (f64- (f64+ (f64-vec-ref pk i) (f64-vec-ref pk ni)) inflow))\n"
+    "           (ub (f64+ (f64* ui omc2) (f64* (f64+ (f64-vec-ref y i) div) c2))))\n"
+    "      (primal-int-both y (fx+ i 1) end ps nmw pk (f64-vec-set (f64-vec-set uu ni ub) i (f64* 0.5 (f64+ ui ub)))))))\n"
+    "(def- rof-oracle ((y &f64-vec) (u &f64-vec) (p &f64-vec) (w i64) (n i64) (ps i64) (lam f64) (i i64) (pr f64) (du f64) (bad f64)) -> (values f64 f64)\n"
     "  (if (fx>= i n) (values (f64- pr du) bad)\n"
-    "    (let* ((col (fxmod i w)) (down (fx+ i w)) (v (f64-vec-ref x i)) (p1 (f64-vec-ref p i)) (p2 (f64-vec-ref p (fx+ n i)))\n"
-    "           (a (if (fx= (fx+ col 1) w) 0.0 (f64- (f64-vec-ref x (fx+ i 1)) v)))\n"
-    "           (b (if (fx>= down n) 0.0 (f64- (f64-vec-ref x down) v)))\n"
+    "    (let* ((col (fxmod i w)) (down (fx+ i w)) (v (f64-vec-ref u i)) (p1 (f64-vec-ref p i)) (p2 (f64-vec-ref p (fx+ ps i)))\n"
+    "           (a (if (fx= (fx+ col 1) w) 0.0 (f64- (f64-vec-ref u (fx+ i 1)) v)))\n"
+    "           (b (if (fx>= down n) 0.0 (f64- (f64-vec-ref u down) v)))\n"
     "           (tv (f64sqrt (f64+ (f64* a a) (f64* b b)))) (nrm (f64sqrt (f64+ (f64* p1 p1) (f64* p2 p2))))\n"
-    "           (div (f64- (f64+ p1 p2) (f64+ (if (fx= col 0) 0.0 (f64-vec-ref p (fx- i 1))) (if (fx< i w) 0.0 (f64-vec-ref p (fx+ n (fx- i w)))))))\n"
+    "           (div (f64- (f64+ p1 p2) (f64+ (if (fx= col 0) 0.0 (f64-vec-ref p (fx- i 1))) (if (fx< i w) 0.0 (f64-vec-ref p (fx+ ps (fx- i w)))))))\n"
     "           (dy (f64- v (f64-vec-ref y i))) (inf (f64- nrm lam)))\n"
-    "      (rof-oracle y x p w n lam (fx+ i 1)\n"
+    "      (rof-oracle y u p w n ps lam (fx+ i 1)\n"
     "        (f64+ pr (f64+ (f64* 0.5 (f64* dy dy)) (f64* lam tv)))\n"
     "        (f64+ du (f64- (f64* (f64- 0.0 div) (f64-vec-ref y i)) (f64* 0.5 (f64* div div))))\n"
     "        (if (f64> inf bad) inf bad)))))\n"
+    "(def- wf-loop ((y &f64-vec) (rows i64) (w i64) (n i64) (ps i64) (lam f64) (radius f64) (tol f64) (steps i64)\n"
+    "               (iter i64) (phase i64) (base i64) (d i64) (klen i64) (mdiag i64) (pk !f64-vec) (uu !f64-vec) (edge !f64-vec)) -> (values f64-vec f64-vec i64 i64)\n"
+    "  (if (fx= phase 1)\n"
+    "    (let* ((nstrips (fxshr (fx+ rows 3) 2)) (sr (fx- base d)) (nd (fx+ d 1)) (st (fx>= nd klen))\n"
+    "           (t1 (if st (fx+ base 1) base)) (d1 (if st 0 nd)) (done (and st (fx>= t1 (fx+ nstrips (fx- klen 1))))))\n"
+    "      (if (or (fx< sr 0) (fx>= sr nstrips))\n"
+    "        (if done (wf-loop y rows w n ps lam radius tol steps (fx+ iter klen) 0 0 0 0 mdiag pk uu edge)\n"
+    "          (wf-loop y rows w n ps lam radius tol steps iter 1 t1 d1 klen mdiag pk uu edge))\n"
+    "        (let* ((r0 (fxshl sr 2)) (r1a (fx+ r0 4)) (r1 (if (fx< r1a rows) r1a rows))\n"
+    "               (rb (fx* r0 w)) (end (fx* r1 w)) (stop (fx- n w)) (iend (if (fx< end stop) end stop))\n"
+    "               ((edge1 !f64-vec) (right-save edge pk uu ps (fx+ rb (fx- w 1)) iend w radius 0))\n"
+    "               ((pk0 !f64-vec) (dual-proj-hv radius 1.0 ps (fx+ ps w) rb iend pk uu))\n"
+    "               ((pk1 !f64-vec) (right-put-pv (right-put-ph pk0 (fx+ rb (fx- w 1)) iend w) edge1 ps (fx+ rb (fx- w 1)) iend w 0))\n"
+    "               ((pk2 !f64-vec) (if (fx= end n) (zero-range (dual-last-ph pk1 uu ps stop (fx- n 1) radius) (fx+ ps stop) (fx+ ps n)) pk1))\n"
+    "               ((uu0 !f64-vec) (if (fx= rb 0) (primal-row0-both y 0 w ps pk2 uu) uu))\n"
+    "               (pb (if (fx= rb 0) w rb))\n"
+    "               ((uu1 !f64-vec) (primal-int-both y pb end ps (fx- ps w) pk2 uu0))\n"
+    "               (md1 (if (and (fx>= klen 4) (fx> d 0)) (fx+ mdiag 1) mdiag)))\n"
+    "          (if done (wf-loop y rows w n ps lam radius tol steps (fx+ iter klen) 0 0 0 0 md1 pk2 uu1 edge1)\n"
+    "            (wf-loop y rows w n ps lam radius tol steps iter 1 t1 d1 klen md1 pk2 uu1 edge1)))))\n"
+    "    (let ((check? (or (fx= iter steps) (and (f64> tol 0.0) (fx= (fxand iter 7) 0)))))\n"
+    "      (bind (g _inf) (if check? (rof-oracle y uu pk w n ps lam 0 0.0 0.0 0.0) (values 1.0e99 0.0))\n"
+    "        (if (and check? (or (f64< g tol) (fx= iter steps)))\n"
+    "          (values uu pk iter mdiag)\n"
+    "          (let* ((next-chk (if (f64> tol 0.0) (let ((nc (fx+ (fxand iter -8) 8))) (if (fx< nc steps) nc steps)) steps))\n"
+    "                 (rem (fx- next-chk iter)) (kl (if (fx< rem 8) rem 8)))\n"
+    "            (wf-loop y rows w n ps lam radius tol steps iter 1 0 0 kl mdiag pk uu edge)))))))\n"
+    "(def- seq-dual ((p !f64-vec) (uu &f64-vec) (w i64) (n i64) (ps i64) (radius f64) (i i64)) -> !f64-vec\n"
+    "  (if (fx>= i n) p\n"
+    "    (let* ((col (fxmod i w)) (down (fx+ i w)) (ub (f64-vec-ref uu (fx+ ps i)))\n"
+    "           (a (if (fx= (fx+ col 1) w) 0.0 (f64+ (f64-vec-ref p i) (f64* 0.35 (f64- (f64-vec-ref uu (fx+ ps (fx+ i 1))) ub)))))\n"
+    "           (b (if (fx>= down n) 0.0 (f64+ (f64-vec-ref p (fx+ ps i)) (f64* 0.35 (f64- (f64-vec-ref uu (fx+ ps down)) ub)))))\n"
+    "           (k0 (f64/ radius (f64sqrt (f64+ (f64* a a) (f64* b b))))) (k (if (f64< k0 1.0) k0 1.0)))\n"
+    "      (seq-dual (f64-vec-set (f64-vec-set p i (if (fx= (fx+ col 1) w) 0.0 (f64* a k))) (fx+ ps i) (if (fx>= down n) 0.0 (f64* b k)))\n"
+    "                uu w n ps radius (fx+ i 1)))))\n"
+    "(def- seq-primal ((y &f64-vec) (p &f64-vec) (uu !f64-vec) (w i64) (n i64) (ps i64) (i i64)) -> !f64-vec\n"
+    "  (if (fx>= i n) uu\n"
+    "    (let* ((col (fxmod i w)) (c2 (f64/ 0.7 1.35)) (omc2 (f64- 1.0 c2)) (ui (f64-vec-ref uu i))\n"
+    "           (inflow (f64+ (if (fx= col 0) 0.0 (f64-vec-ref p (fx- i 1))) (if (fx< i w) 0.0 (f64-vec-ref p (fx+ ps (fx- i w))))))\n"
+    "           (div (f64- (f64+ (f64-vec-ref p i) (f64-vec-ref p (fx+ ps i))) inflow))\n"
+    "           (ub (f64+ (f64* ui omc2) (f64* (f64+ (f64-vec-ref y i) div) c2))))\n"
+    "      (seq-primal y p (f64-vec-set (f64-vec-set uu (fx+ ps i) ub) i (f64* 0.5 (f64+ ui ub))) w n ps (fx+ i 1)))))\n"
+    "(def- seq-run ((y &f64-vec) (w i64) (n i64) (ps i64) (radius f64) (it i64) (steps i64) (p !f64-vec) (uu !f64-vec)) -> (values f64-vec f64-vec)\n"
+    "  (if (fx>= it steps) (values uu p)\n"
+    "    (let* (((p1 !f64-vec) (seq-dual p uu w n ps radius 0))\n"
+    "           ((uu1 !f64-vec) (seq-primal y p1 uu w n ps 0)))\n"
+    "      (seq-run y w n ps radius (fx+ it 1) steps p1 uu1))))\n"
+    "(def- max-abs-diff ((a &f64-vec) (b &f64-vec) (i i64) (end i64) (m f64)) -> f64\n"
+    "  (if (fx>= i end) m\n"
+    "    (let* ((d (f64- (f64-vec-ref a i) (f64-vec-ref b i))) (ad (if (f64< d 0.0) (f64- 0.0 d) d)))\n"
+    "      (max-abs-diff a b (fx+ i 1) end (if (f64> ad m) ad m)))))\n"
     "(def- one ((rows i64) (cols i64) (tol f64) (steps i64)) -> list\n"
-    "  (let* ((n (fx* rows cols)) (y (fill-img (f64-vec-make n 0.0) 0 n cols)) (lam 0.15))\n"
-    "    (match (po/prox-limits 1048576 4096) ((r/Err _) (list nil 0)) ((r/Ok lim)\n"
-    "      (match (if (f64> tol 0.0) (pp/prox-rof-tv2d y rows cols lam t tol steps lim) (pp/prox-rof-tv2d-fixed y rows cols lam t steps lim))\n"
-    "        ((r/Err _) (list nil 0))\n"
-    "        ((r/Ok fit)\n"
-    "         (let ((u (pp/roffit-u fit)) (p (pp/roffit-dual fit)) (rep (pp/roffit-gap fit)))\n"
-    "           (bind (gap infeas) (rof-oracle y u p cols n lam 0 0.0 0.0 0.0)\n"
-    "             (let ((ok (and (fx= (f64-vec-len u) n) (fx= (f64-vec-len p) (fxshl n 1)) (not (f64< gap 0.0)) (not (f64> infeas 0.0))\n"
-    "                            (f64< (let ((d (f64- gap rep))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1.0e-7)\n"
-    "                            (or (f64= tol 0.0) (f64< rep tol)))))\n"
-    "               (list ok (hash-f p 0 (fxshl n 1) (hash-f u 0 n 14695981039346656037))))))))))))\n"
+    "  (let* ((n (fx* rows cols)) (ps (fx+ n 16)) (ps2 (fxshl ps 1))\n"
+    "         (y (fill-img (f64-vec-make n 0.0) 0 n cols))\n"
+    "         (lam 0.15) (radius (f64* 0.9999999999999991 lam))\n"
+    "         ((uu0 !f64-vec) (init-two-planes y (f64-vec-make ps2 0.0) 0 n ps))\n"
+    "         ((p0 !f64-vec) (f64-vec-make ps2 0.0)) ((edge0 !f64-vec) (f64-vec-make 4 0.0)))\n"
+    "    (bind (uu pk ran-it mdiag) (wf-loop y rows cols n ps lam radius tol steps 0 0 0 0 0 0 p0 uu0 edge0)\n"
+    "      (bind (gap infeas) (rof-oracle y uu pk cols n ps lam 0 0.0 0.0 0.0)\n"
+    "        (let* (((ru0 !f64-vec) (init-two-planes y (f64-vec-make ps2 0.0) 0 n ps))\n"
+    "               ((rp0 !f64-vec) (f64-vec-make ps2 0.0)))\n"
+    "          (bind (ru rp) (seq-run y cols n ps radius 0 ran-it rp0 ru0)\n"
+    "            (bind (rgap _rinf) (rof-oracle y ru rp cols n ps lam 0 0.0 0.0 0.0)\n"
+    "              (let* ((du (max-abs-diff uu ru 0 n 0.0))\n"
+    "                     (dp1 (max-abs-diff pk rp 0 n 0.0))\n"
+    "                     (dp2 (max-abs-diff pk rp ps (fx+ ps n) 0.0))\n"
+    "                     (dg (let ((d (f64- gap rgap))) (if (f64< d 0.0) (f64- 0.0 d) d)))\n"
+    "                     (ok (and (fx> mdiag 0) (not (f64< gap 0.0)) (not (f64> infeas 0.0))\n"
+    "                              (f64< du 1.0e-12) (f64< dp1 1.0e-12) (f64< dp2 1.0e-12) (f64< dg 1.0e-10)\n"
+    "                              (or (f64= tol 0.0) (f64< gap tol)))))\n"
+    "                (list ok ran-it mdiag (hash-f pk ps (fx+ ps n) (hash-f pk 0 n (hash-f uu 0 n 14695981039346656037))))))))))))\n"
     "(def main () (list (one 257 64 0.0 24) (one 257 64 250.0 100) (one 130 130 0.0 20) (one 130 130 250.0 100)))\n"))
 
-;; Compile and run the wavefront ROF probe at `-O1` and `-O2 --verify-ir` and assert bit-exact parity + duality oracle pass.
+;; Compile and run the wavefront ROF probe at `-O1` and `-O2 --verify-ir`, assert `-O2` AIR-L vectorizes
+;; both multi-store kernels with >=2 AVX2 stores each (`dual-proj-hv` and `primal-int-both`), and verify
+;; multi-diagonal K-sweep execution, bit-exact parity, and independent scalar PDHG + duality oracle pass.
 (def- check-wf-parity () -> bool (!io !fs !exec)
   (let* ((pfx (cat "/tmp/alien_ms_wf_" (str (sys-time-ns))))
-         (src (cat pfx ".aln")) (b1 (cat pfx "_o1")) (b2 (cat pfx "_o2"))
+         (src (cat pfx ".aln")) (air (cat pfx ".airl")) (b1 (cat pfx "_o1")) (b2 (cat pfx "_o2"))
          (_w (write-file src (wf-probe-src)))
+         (ca (sys-exec (list "./build/alien" "-O2" "--lib-dir" "lib" "--file" src "--emit-air-l" "--out" air) ""))
+         (atxt (if (fx= (car ca) 0) (read-file air) ""))
+         (f-dual (slice-fn atxt "dual-proj-hv"))
+         (f-prim (slice-fn atxt "primal-int-both"))
+         (vec-ok (and (fx= (car ca) 0)
+                      (fx>= (count-sub f-dual "(v.store (type (v f64 4))" 0 0) 2)
+                      (has-sub f-dual "(v.sqrt")
+                      (has-sub f-dual "(v.div")
+                      (fx>= (count-sub f-prim "(v.store (type (v f64 4))" 0 0) 2)))
          (c1 (sys-exec (list "./build/alien" "-O1" "--lib-dir" "lib" "--file" src "--bin" b1) ""))
          (c2 (sys-exec (list "./build/alien" "-O2" "--verify-ir" "--lib-dir" "lib" "--file" src "--bin" b2) ""))
          (r1 (if (fx= (car c1) 0) (sys-exec (list b1 "--call" "main") "") (list 1 "" "")))
          (r2 (if (fx= (car c2) 0) (sys-exec (list b2 "--call" "main") "") (list 1 "" "")))
+         (_u0 (if (fx= (car ca) 0) (sys-unlink air) nil))
          (_u1 (sys-unlink src))
          (_u2 (if (fx= (car c1) 0) (sys-unlink b1) nil))
          (_u3 (if (fx= (car c2) 0) (sys-unlink b2) nil)))
-    (and (fx= (car c1) 0) (fx= (car c2) 0) (fx= (car r1) 0) (fx= (car r2) 0)
+    (and vec-ok (fx= (car c1) 0) (fx= (car c2) 0) (fx= (car r1) 0) (fx= (car r2) 0)
          (equal (cadr r1) (cadr r2))
          (not (has-sub (cadr r1) "nil")))))
 

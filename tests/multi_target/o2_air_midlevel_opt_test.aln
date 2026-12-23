@@ -559,6 +559,83 @@
                      (check-rec-leaf-target cmd dir "wasm32-wasi" (list bun "-e" js) "bun")
                      (progn (print "[SKIP] Wasm32 recursive leaf: bun not found") 0)))))))
 
+;; Corpus for `-O2`-only `rt_b_error_str`/`rt_fatal_str` NHR/NOGC admission (call-free accumulator loop + exact
+;; error backtrace) and `"ptw-wrap"` BMI2-clone suppression (with normal and `ALIEN_NO_BMI2=1` parity).
+(def- o2-nhr-ptw-src () -> str
+  (cat
+    "(def- nhr-err-loop ((i i64) (n i64) (k i64) (a i64) (b i64) (c i64) (d i64) (e i64)) -> i64\n"
+    "  (cond ((fx>= i n) (fx+ (fx+ a b) (fx+ c (fx+ d e))))\n"
+    "        ((fx< k 0) (error \"neg-k\"))\n"
+    "        ((fx= k 999) (error \"bad-k\"))\n"
+    "        (t (nhr-err-loop (fx+ i 1) n k (fxxor a (fx+ b i)) (fx+ b c) (fxxor c d) (fx+ d e) (fxxor e (fx+ a k))))))\n"
+    "(def- ptw-bmi2-lp ((v !i64-vec) (i i64) (n i64) (sh i64)) -> !i64-vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (let* ((s (fxand (fx+ sh i) 7))\n"
+    "           (x (fxshr (i64-vec-ref v i) s))\n"
+    "           ((v1 !i64-vec) (i64-vec-set v i (fx+ x (fxshl i s)))))\n"
+    "      (ptw-bmi2-lp v1 (fx+ i 1) n sh))))\n"
+    "(def main () -> i64 (!io !try)\n"
+    "  (let* ((args (cli-args))\n"
+    "         (ac (if (pairp args) (int (car args)) 1))\n"
+    "         (n (fx+ 32 (fxand ac 7)))\n"
+    "         (r-nhr (nhr-err-loop 0 n (if (fx< ac 0) 1 ac) 3 5 7 11 13))\n"
+    "         ((pv !i64-vec) (ptw-bmi2-lp (i64-vec-make 64 1024) 0 n (fxand ac 3)))\n"
+    "         (r-ptw (fx+ (i64-vec-ref pv 0) (i64-vec-ref pv (fx- n 1))))\n"
+    "         (e1 (let ((r (xa-try (lambda () (nhr-err-loop 0 4 -1 1 2 3 4 5))))) (if (eq (at r 0) 'ok) \"OK\" \"ERR\"))))\n"
+    "    (if (fx< ac 0)\n"
+    "      (progn (nhr-err-loop 0 4 -1 1 2 3 4 5) 0)\n"
+    "      (progn (print (cat (str r-nhr) \"|\" (str r-ptw) \"|\" e1)) 0))))\n"
+    "(main)\n"))
+
+;; Direct compiler unit pins for `-O2`-only `rt_b_error_str` NHR/NOGC gating (`-O1`/`-Os` `"loop-opt"` counted frame,
+;; `-O2` NHR sentinel `(20 1515870800)`) and live x86-64/AArch64/GC64K/`-O2` backtrace parity.
+(def- check-o2-nhr-ptw ((alien str) (comp str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((run-fn (lambda (fn arg) (run-bin (list comp "--call" fn "--args" arg))))
+         (cm-o1 "(nil nil 1 . #(nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil \"\" t nil nil nil))")
+         (cm-os "(nil nil 1 . #(nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil \"\" t size nil nil))")
+         (cm-o2 "(nil nil 1 . #(nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil \"\" t t nil nil))")
+         (fn5 "(air-fn \"f\" ((\"x\" \"val\" nil) (\"a\" \"val\" nil) (\"b\" \"val\" nil) (\"c\" \"val\" nil) (\"d\" \"val\" nil)) (\"val\") 511 0 #(#(air-blk 0 \"entry\" ((\"x\" \"val\" nil) (\"a\" \"val\" nil) (\"b\" \"val\" nil) (\"c\" \"val\" nil) (\"d\" \"val\" nil)) #(#(air-inst ((\"r\" \"val\")) \"call.rt\" ((imm-sym \"rt_b_error_str\") (var \"x\")) nil nil nil) #(air-inst ((\"z\" \"i64\")) \"l.val.bits\" ((var \"a\")) nil nil nil) #(air-inst ((\"q\" \"b1\")) \"l.eq\" ((var \"z\") (imm-i 0)) nil nil nil) #(air-inst ((\"t1\" \"val\")) \"l.select\" ((var \"q\") (var \"b\") (var \"c\")) nil nil nil) #(air-inst ((\"t2\" \"val\")) \"l.select\" ((var \"q\") (var \"t1\") (var \"d\")) nil nil nil)) #(air-term \"ret\" ((var \"t2\")) nil nil) nil)) nil (\"x\" \"a\" \"b\" \"c\" \"d\" \"r\" \"z\" \"q\" \"t1\" \"t2\") nil (\"loop-opt\"))")
+         (r-o1 (run-fn "xa-be-x64-compile-mod-full-opts" (cat "((air-mod \"u\" nil (" fn5 ") nil) nil " cm-o1 " nil nil nil t)")))
+         (r-os (run-fn "xa-be-x64-compile-mod-full-opts" (cat "((air-mod \"u\" nil (" fn5 ") nil) nil " cm-os " nil nil nil t)")))
+         (r-o2 (run-fn "xa-be-x64-compile-mod-full-opts" (cat "((air-mod \"u\" nil (" fn5 ") nil) nil " cm-o2 " nil nil nil t)")))
+         (nhr-0 (run-fn "xa-be-x64-compute-nhr-fns-o2" (cat "((" fn5 ") nil)")))
+         (nhr-1 (run-fn "xa-be-x64-compute-nhr-fns-o2" (cat "((" fn5 ") t)")))
+         (src-p (join-path dir "nhr_ptw.aln"))
+         (b1 (join-path dir "nhr_o1")) (b2 (join-path dir "nhr_o2"))
+         (a1 (join-path dir "nhr_a1")) (a2 (join-path dir "nhr_a2"))
+         (_w (write-file src-p (o2-nhr-ptw-src)))
+         (c1 (sh/exec-cmd (list alien "--compiler" comp "-O1" "--file" src-p "--bin" b1) ""))
+         (c2 (sh/exec-cmd (list alien "--compiler" comp "-O2" "--verify-ir" "--file" src-p "--bin" b2) ""))
+         (r1 (if (fx= (at c1 0) 0) (run-bin (list b1 "--" "3")) (cons nil (cat (at c1 1) (at c1 2)))))
+         (r2 (if (fx= (at c2 0) 0) (run-bin (list b2 "--" "3")) (cons nil (cat (at c2 1) (at c2 2)))))
+         (rg (if (fx= (at c2 0) 0) (run-bin (list b2 "--gc-size" "65536" "--" "3")) (cons nil (cat (at c2 1) (at c2 2)))))
+         (bt (if (fx= (at c2 0) 0) (sh/exec-cmd (list b2 "--" "-1") "") (vec 0 "" "")))
+         (bt-err (cat (at bt 1) (at bt 2)))
+         (qemu (find-host-bin "qemu-aarch64"))
+         (fa (if (sh/exec-p qemu)
+               (let* ((ca1 (sh/exec-cmd (list alien "--compiler" comp "--target" "aarch64" "-O1" "--file" src-p "--bin" a1) ""))
+                      (ca2 (sh/exec-cmd (list alien "--compiler" comp "--target" "aarch64" "-O2" "--verify-ir" "--file" src-p "--bin" a2) ""))
+                      (ra1 (if (fx= (at ca1 0) 0) (run-bin (list qemu a1 "--" "3")) (cons nil (cat (at ca1 1) (at ca1 2)))))
+                      (ra2 (if (fx= (at ca2 0) 0) (run-bin (list qemu a2 "--" "3")) (cons nil (cat (at ca2 1) (at ca2 2))))))
+                 (fx+ (ck (and (car ra1) (equal (cdr ra1) (cdr r1))) "nhr-ptw AArch64 -O1 parity" (cdr ra1))
+                      (ck (and (car ra2) (equal (cdr ra2) (cdr r1))) "nhr-ptw AArch64 -O2 --verify-ir parity" (cdr ra2))))
+               (progn (print "[SKIP] nhr-ptw AArch64 parity: qemu-aarch64 not found") 0))))
+    (fx+ (fx+ (ck (and (car r-o1) (string-eq-at (cdr r-o1) 0 "(t ")
+                       (car r-os) (string-eq-at (cdr r-os) 0 "(t ")
+                       (car r-o2) (string-eq-at (cdr r-o2) 0 "(t ")
+                       (car nhr-0) (equal (cdr nhr-0) "nil")
+                       (car nhr-1) (not (equal (cdr nhr-1) "nil"))
+                       (not (s/contains (cdr r-o1) "(20 1515870800)"))
+                       (not (s/contains (cdr r-os) "(20 1515870800)"))
+                       (s/contains (cdr r-o2) "(20 1515870800)"))
+                  "O2 NHR/NOGC: -Os/-O1 loop-opt rt_b_error_str compiles ok (counted frame); -O2 emits NHR frame" (cdr r-o2))
+              fa)
+         (fx+ (ck (and (car r1) (car r2) (equal (cdr r2) (cdr r1)) (s/contains (cdr r2) "|ERR"))
+                  "nhr-ptw x86-64 -O1 == -O2 --verify-ir parity" (cdr r2))
+              (fx+ (ck (and (car rg) (equal (cdr rg) (cdr r1))) "nhr-ptw x86-64 -O2 GC64K parity" (cdr rg))
+                   (ck (and (not (fx= (at bt 0) 0)) (s/contains bt-err "neg-k") (s/contains bt-err "at nhr-err-loop"))
+                       "nhr-ptw x86-64 -O2 call-free NHR error backtrace names nhr-err-loop" bt-err))))))
+
 ;; CLI entrypoint.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((args (cli-args))
@@ -574,7 +651,8 @@
     (write-file pure-p (pure-src))
     (let* ((r1 (check-x64 alien comp irv dir full-p pure-p))
            (f2 (check-other alien comp ev dir full-p pure-p (cdr r1)))
-           (fails (fx+ (fx+ (car r1) f2) (check-rec-leaf alien comp dir))))
+           (fails (fx+ (fx+ (fx+ (car r1) f2) (check-rec-leaf alien comp dir))
+                       (check-o2-nhr-ptw alien comp dir))))
       (if own (sh/rm-rf dir) nil)
       (if (fx= fails 0)
         (progn (print "[OK] o2_air_midlevel_opt_test: ALL PASSED") 0)

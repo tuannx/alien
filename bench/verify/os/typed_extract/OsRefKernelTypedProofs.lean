@@ -1,6 +1,6 @@
 -- @alien-proof: extracted
 -- Lean 4.36.0 (Init-only, kernel-verified) proofs bridging live typed-extracted
--- `lib/os_sys.aln` + `lib/os_vfs.aln` (`OsRefKernelTypedExtracted`) to `AlienOSModel`.
+-- `lib/os/sys.aln` + `lib/os/vfs.aln` (`OsRefKernelTypedExtracted`) to `AlienOSModel`.
 import Init
 import AlienPrelude
 import AlienTypedPrelude
@@ -345,7 +345,7 @@ theorem RK7_extracted_ctr_next_saturates_fail_closed [AValModel] (n : Int)
     simp [hnotlt]
   exact ⟨hnat, haval, hrej, href⟩
 
-/-- RK8: Extracted `lib/os_vfs.aln` `quota_p` accepts `AVal.int q` iff
+/-- RK8: Extracted `lib/os/vfs.aln` `quota_p` accepts `AVal.int q` iff
     `0 <= q /\ q <= 1152921504606846975`, and rejects negative fixnums, BigInts, and non-ints. -/
 theorem RK8_extracted_quota_p_exact [AValModel] :
     (∀ q : Int,
@@ -386,7 +386,7 @@ theorem RK8_extracted_quota_p_exact [AValModel] :
 
 /-! ## Section 3: Extracted VFS Path Validation & Traversal-Rejection Theorems (RK9-RK13) -/
 
-/-- RK9: Extracted `lib/os_vfs.aln` `seg_end_ok_p` (both `AlienNative` and `AVal` via
+/-- RK9: Extracted `lib/os/vfs.aln` `seg_end_ok_p` (both `AlienNative` and `AVal` via
     `seg_end_ok_p_aval_bridge`) accepts iff `size > 0 /\ (dots = 0 \/ size > 2)`:
     rejects empty (`size <= 0`), `"."` (`size = 1, dots = 1`), and `".."` (`size = 2, dots = 1`),
     and accepts all non-dot segments (`size >= 1, dots = 0`) and segments of length `>= 3`. -/

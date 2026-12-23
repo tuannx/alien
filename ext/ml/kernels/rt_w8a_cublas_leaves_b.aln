@@ -1,0 +1,549 @@
+;;; ext/ml/kernels/rt_w8a_cublas_leaves_b.aln -- Wave 8A freestanding Typed Alien-S leaves (Module B).
+;;;
+;;; Covers ext/ml/rt_cublaslt.h heuristic candidate scanning & query planning, RtLtEntry algo commit,
+;;; hot-call autotune state transitions, 4D algo-sweep cursor state machine, deadline-aware event poll
+;;; step, init policy, family bucket ordering / dedup / failure bitmasks, symbolic routing policy,
+;;; launch/transpose planning, and unified LT_* verb classification + strict integer token parsing.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
+
+;; Shared flat struct layouts pinned with _Static_assert in ext/ml/rt_cublaslt.h.
+(def xa-w8a-b-layout-src ()
+  '(
+    ;; Mirror of RtLtKey (48 B, 12 x u32).
+    (struct-layout W8aBLtKey
+      (m u32) (n u32) (k u32) (ta u32) (tb u32) (lda u32)
+      (ldb u32) (ldc u32) (dtype u32) (ep u32) (tf32 u32) (acc u32))
+
+    ;; Output of w8a_lt_heur_scan (32 B, 4 x i64).
+    (struct-layout W8aHeurScan
+      (first_valid i64) (first_no_ws i64) (max_valid_ws i64) (valid_count i64))
+
+    ;; Output of w8a_lt_heur_query_plan (32 B, 4 x i64).
+    (struct-layout W8aHeurPlan
+      (use_dual i64) (eff_cap i64) (first_req i64) (prepare_req i64))
+
+    ;; State & output of w8a_lt_sweep_init_step (64 B, 16 x u32).
+    (struct-layout W8aSweepState
+      (inited u32) (nt u32) (ns u32) (splitk u32) (swz u32) (red_mask u32)
+      (ti u32) (g u32) (si u32) (sw u32)
+      (out_tile u32) (out_stage u32) (out_sk u32) (out_sw u32) (out_r2 u32) (pad u32))
+
+    ;; Output of w8a_lt_exec_launch_plan (40 B, 5 x i64).
+    (struct-layout W8aLaunchPlan
+      (use_det i64) (run_ws i64) (use_classic i64) (need_cap_ws i64) (tr_bytes i64))
+
+    ;; Token span (8 B: off u32, slen u32).
+    (struct-layout W8aTokSpan
+      (off u32) (slen u32))
+
+    ;; Output of w8a_lt_verb_parse (64 B, 8 x i64).
+    ;; [0]=vid, [1]=m/handle, [2]=n/reset, [3]=k, [4]=ta, [5]=tb, [6]=is_prepare, [7]=is_acc.
+    (struct-layout W8aVerbOut
+      (vid i64) (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64) (is_prep i64) (is_acc i64))
+
+    ;; Descriptor op_set attribute entry (16 B: attr u32, sz u32, val u64).
+    (struct-layout W8aBDescAttr
+      (attr u32) (sz u32) (val u64))
+
+    ;; Matrix layout descriptor entry (32 B: cu_dt u64, rows u64, cols u64, ld i64).
+    (struct-layout W8aBDescLay
+      (cu_dt u64) (rows u64) (cols u64) (ld i64))))
+
+;; Heuristic scanning, query planning, and entry commit/install leaves (4 exports + shared algo-eq helper).
+(def xa-w8a-b-heur-a-src ()
+  '(
+    ;; Helper: compares 64-byte RtLtAlgo at a[oa] vs b[ob].
+    (def- w8a_b_algo_eq ((a (slice u8)) (oa i64) (b (slice u8)) (ob i64)) -> i64
+      (let ((i i64 0))
+        (while (< i 8)
+          (if (!= (load-u64 a (+ oa (shl i 3))) (load-u64 b (+ ob (shl i 3)))) (return 0))
+          (set! i (+ i 1)))
+        (return 1)))
+
+    ;; Scans RtLtHeuristic[0..count) (96 B stride: algo@0, ws@64, state@72).
+    ;; Writes first_valid, first_no_ws, max_valid_ws, valid_count; returns first_valid (-1 if none).
+    (def w8a_lt_heur_scan ((hs (slice u8)) (count i64) (max_ws i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len hs) 0) (< (len out) 32)) (return -1))
+      (field-put! W8aHeurScan first_valid out 0 -1)
+      (field-put! W8aHeurScan first_no_ws out 0 -1)
+      (field-put! W8aHeurScan max_valid_ws out 0 0)
+      (field-put! W8aHeurScan valid_count out 0 0)
+      (if (<= count 0) (return -1))
+      (let ((cap_n i64 (if (> count 64) 64 count))
+            (fv i64 -1) (fnw i64 -1) (mws i64 0) (vc i64 0) (i i64 0))
+        (while (< i cap_n)
+          (let ((off i64 (* i 96)))
+            (if (u> (+ off 96) (len hs)) (break))
+            (let ((st i64 (load-u32 hs (+ off 72)))
+                  (ws i64 (load-u64 hs (+ off 64))))
+              (if (and (= st 0) (u<= ws max_ws))
+                (progn
+                  (if (< fv 0) (set! fv i))
+                  (if (and (< fnw 0) (= ws 0)) (set! fnw i))
+                  (if (u> ws mws) (set! mws ws))
+                  (set! vc (+ vc 1))))))
+          (set! i (+ i 1)))
+        (field-put! W8aHeurScan first_valid out 0 fv)
+        (field-put! W8aHeurScan first_no_ws out 0 fnw)
+        (field-put! W8aHeurScan max_valid_ws out 0 mws)
+        (field-put! W8aHeurScan valid_count out 0 vc)
+        (return fv)))
+
+    ;; Plans pref16 vs pref heuristic query counts for rt_lt_heuristics and rt_lt_entry_prepare_acc.
+    ;; flags: bit0=fp32_red, bit1=has_pref16, bit2=has_cfg_and_check, bit3=is_plain_out.
+    (def w8a_lt_heur_query_plan ((key (slice u8)) (flags i64) (cap i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len key) 48) (< (len out) 32)) (return 0))
+      (let* ((dt i64 (field-get W8aBLtKey dtype key 0))
+             (is16 i64 (if (or (= dt 7) (= dt 8)) 1 0))
+             (fp32 i64 (bit-and flags 1))
+             (hp16 i64 (bit-and (shr flags 1) 1))
+             (hcfg i64 (bit-and (shr flags 2) 1))
+             (ispl i64 (bit-and (shr flags 3) 1))
+             (dual i64 (if (and (!= is16 0) (!= hp16 0) (or (= fp32 0) (!= hcfg 0))) 1 0))
+             (ec i64 (if (< cap 0) 0 (if (> cap 64) 64 cap)))
+             (fq i64 (if (>= ec 4) (- ec (shr ec 2)) ec))
+             (pr i64 (if (!= ispl 0) (if (and (!= is16 0) (!= fp32 0)) 4 1) 64)))
+        (field-put! W8aHeurPlan use_dual out 0 dual)
+        (field-put! W8aHeurPlan eff_cap out 0 ec)
+        (field-put! W8aHeurPlan first_req out 0 fq)
+        (field-put! W8aHeurPlan prepare_req out 0 pr)
+        (return dual)))
+
+    ;; Commits det_algo (from det_h) and winning algo (from win_h) directly into RtLtEntry (320 B).
+    ;; flags: bit0=prefer_classic, bit1=tune_done.
+    (def w8a_lt_entry_commit_algo ((entry (slice u8 mut)) (det_h (slice u8))
+                                   (win_h (slice u8)) (flags i64)) -> i64
+      (if (or (< (len entry) 320) (< (len det_h) 72) (< (len win_h) 72)) (return 0))
+      (let ((w i64 0))
+        (while (< w 64)
+          (put-u64! entry (+ 224 w) (load-u64 det_h w))
+          (put-u64! entry (+ 96 w) (load-u64 win_h w))
+          (set! w (+ w 8))))
+      (put-u64! entry 296 (load-u64 det_h 64))
+      (put-u64! entry 288 (load-u64 win_h 64))
+      (put! entry 305 1)
+      (put! entry 306 (bit-and flags 1))
+      (put! entry 307 (bit-and (shr flags 1) 1))
+      (return 1))
+
+    ;; Installs validated algo + optional no_ws_algo directly into RtLtEntry (320 B) for bucket_build / family_derive.
+    ;; flags: bit0=has_no_ws, bit1=tune_done, bit2=set_hot_calls_1.
+    (def w8a_lt_entry_install_checked ((entry (slice u8 mut)) (algo (slice u8)) (ws i64)
+                                       (no_ws (slice u8)) (flags i64)) -> i64
+      (if (or (< (len entry) 320) (< (len algo) 64) (< (len no_ws) 0)) (return 0))
+      (let ((w i64 0))
+        (while (< w 64)
+          (put-u64! entry (+ 96 w) (load-u64 algo w))
+          (set! w (+ w 8))))
+      (put-u64! entry 288 ws)
+      (if (and (!= (bit-and flags 1) 0) (>= (len no_ws) 64))
+        (let ((j i64 0))
+          (while (< j 64) (put-u64! entry (+ 160 j) (load-u64 no_ws j)) (set! j (+ j 8)))
+          (put! entry 304 1)))
+      (if (!= (bit-and flags 2) 0) (put! entry 307 1))
+      (if (!= (bit-and flags 4) 0) (put-u32! entry 308 1))
+      (return 1))))
+
+;; Hot-tune promotion, 4D algo-sweep cursor, and deadline-aware event wait step leaves (3 exports).
+(def xa-w8a-b-heur-b-src ()
+  '(
+    ;; Updates RtLtEntry hot_calls / tune_done directly in place for rt_lt_maybe_tune_hot & rt_cublaslt_gemm.
+    ;; flags: bit0=capturing, bit1=deterministic, bit2=no_stall_cache, bit3=force, bit4=plan_warmup_dry, bit5=plain_mode.
+    ;; Returns 1 iff caller should autotune now, else 0.
+    (def w8a_lt_hot_tune_step ((entry (slice u8 mut)) (clock i64) (min_hits i64) (flags i64)) -> i64
+      (if (< (len entry) 320) (return 0))
+      (if (or (!= (at entry 307) 0) (!= (bit-and flags 3) 0)) (return 0))
+      (let ((nsc i64 (bit-and (shr flags 2) 1))
+            (force i64 (bit-and (shr flags 3) 1))
+            (pwarm i64 (bit-and (shr flags 4) 1))
+            (plain i64 (bit-and (shr flags 5) 1))
+            (used i64 (load-u64 entry 0))
+            (hc i64 (load-u32 entry 308)))
+        (if (and (= plain 0) (= force 0) (!= nsc 0))
+          (progn (put! entry 307 1) (return 0)))
+        (let ((tick i64 (if (!= plain 0) clock (+ clock 1))))
+          (if (and (!= used 0) (u>= tick used) (u<= (- tick used) 32))
+            (if (u< hc 4294967295) (set! hc (+ hc 1)))
+            (set! hc 1))
+          (put-u32! entry 308 (bit-and hc 4294967295))
+          (if (!= plain 0)
+            (return (if (and (= nsc 0) (u>= hc min_hits)) 1 0)))
+          (if (and (= force 0) (= pwarm 0) (u< hc min_hits)) (return 0))
+          (put! entry 307 1)
+          (return 1))))
+
+    ;; 4D algo-sweep config cursor state machine for rt_lt_algo_sweep (splits = {1,2,3,4,6,8}).
+    ;; Returns 1 with valid (out_tile, out_stage, out_sk, out_sw, out_r2), or 0 when exhausted.
+    (def w8a_lt_sweep_init_step ((tiles (slice u8)) (stages (slice u8)) (st (slice u8 mut))) -> i64
+      (if (or (< (len st) 64) (< (len tiles) 0) (< (len stages) 0)) (return 0))
+      (let ((inited i64 (field-get W8aSweepState inited st 0))
+            (nt i64 (sar (shl (field-get W8aSweepState nt st 0) 32) 32))
+            (ns i64 (sar (shl (field-get W8aSweepState ns st 0) 32) 32))
+            (splitk i64 (field-get W8aSweepState splitk st 0))
+            (swz i64 (field-get W8aSweepState swz st 0))
+            (rmask i64 (field-get W8aSweepState red_mask st 0))
+            (ti i64 0) (g i64 0) (si i64 0) (sw i64 0))
+        (if (= inited 0)
+          (progn
+            (if (> nt 64) (set! nt 64))
+            (if (> ns 64) (set! ns 64))
+            (if (< nt 0) (set! nt 0))
+            (if (< ns 0) (set! ns 0))
+            (let ((nt_eff i64 (if (= nt 0) 1 nt)))
+              (set! ti (- nt_eff 1))
+              (set! g 0) (set! si 0) (set! sw 0)
+              (field-put! W8aSweepState inited st 0 1)
+              (field-put! W8aSweepState nt st 0 nt)
+              (field-put! W8aSweepState ns st 0 ns)))
+          (progn
+            (set! ti (sar (shl (field-get W8aSweepState ti st 0) 32) 32))
+            (set! g (sar (shl (field-get W8aSweepState g st 0) 32) 32))
+            (set! si (sar (shl (field-get W8aSweepState si st 0) 32) 32))
+            (set! sw (sar (shl (field-get W8aSweepState sw st 0) 32) 32))))
+        (let ((nt_eff i64 (if (<= nt 0) 1 (if (> nt 64) 64 nt)))
+              (ns_eff i64 (if (<= ns 0) 1 (if (> ns 64) 64 ns)))
+              (sw_lim i64 (if (!= swz 0) 2 1))
+              (can_sk i64 (if (and (!= splitk 0) (!= (bit-and rmask 2) 0)) 1 0))
+              (steps i64 0))
+          (if (or (>= ti nt_eff) (< g 0) (>= g ns_eff) (< si 0) (>= si 6) (< sw 0) (>= sw sw_lim))
+            (return 0))
+          (while (and (>= ti 0) (< steps 65536))
+            (let ((sk i64 (if (= si 0) 1 (if (= si 1) 2 (if (= si 2) 3 (if (= si 3) 4 (if (= si 4) 6 8))))))
+                  (cur_t i64 ti) (cur_g i64 g) (cur_sw i64 sw))
+              ;; Advance cursor to next tuple.
+              (set! sw (+ sw 1))
+              (if (>= sw sw_lim)
+                (progn (set! sw 0) (set! si (+ si 1))
+                  (if (>= si 6)
+                    (progn (set! si 0) (set! g (+ g 1))
+                      (if (>= g ns_eff) (progn (set! g 0) (set! ti (- ti 1))))))))
+              (if (or (= sk 1) (!= can_sk 0))
+                (let ((tv i64 (if (and (> nt 0) (u<= (shl (+ cur_t 1) 2) (len tiles)))
+                                (load-u32 tiles (shl cur_t 2)) 0))
+                      (gv i64 (if (and (> ns 0) (u<= (shl (+ cur_g 1) 2) (len stages)))
+                                (load-u32 stages (shl cur_g 2)) 0)))
+                  (field-put! W8aSweepState ti st 0 (bit-and ti 4294967295))
+                  (field-put! W8aSweepState g st 0 (bit-and g 4294967295))
+                  (field-put! W8aSweepState si st 0 (bit-and si 4294967295))
+                  (field-put! W8aSweepState sw st 0 (bit-and sw 4294967295))
+                  (field-put! W8aSweepState out_tile st 0 tv)
+                  (field-put! W8aSweepState out_stage st 0 gv)
+                  (field-put! W8aSweepState out_sk st 0 sk)
+                  (field-put! W8aSweepState out_sw st 0 cur_sw)
+                  (field-put! W8aSweepState out_r2 st 0 (if (> sk 1) 2 0))
+                  (return 1))))
+            (set! steps (+ steps 1)))
+          (field-put! W8aSweepState ti st 0 4294967295)
+          (return 0))))
+
+    ;; Deadline-aware event wait step for rt_lt_wait_event_ex.
+    ;; mode_flags: bit0=has_evq, bit1=plain_20us_mode (0=epilogue yield+50us, 1=plain 20us).
+    ;; q_res: -1 before query, else CUresult (0=SUCCESS, 600=NOT_READY).
+    ;; Returns: 0=expired, 1=done_ok, 2=cuda_err, 3=blocking_sync, 4=yield, 5=sleep_50us, 6=query, 7=sleep_20us.
+    (def w8a_lt_wait_event_step ((now_ns i64) (deadline i64) (mode_flags i64) (q_res i64) (spins i64)) -> i64
+      (if (and (!= q_res -1) (!= q_res 0) (!= q_res 600)) (return 2))
+      (let ((has_evq i64 (bit-and mode_flags 1))
+            (is_plain i64 (bit-and (shr mode_flags 1) 1))
+            (has_bud i64 (if (and (!= now_ns 0) (u< now_ns deadline)) 1 0)))
+        (if (and (= q_res 0) (!= is_plain 0)) (return 1))
+        (if (and (!= deadline 0) (= has_bud 0)) (return 0))
+        (if (= q_res 0) (return 1))
+        (if (= q_res -1) (return (if (or (= deadline 0) (= has_evq 0)) 3 6)))
+        (if (!= is_plain 0) (return 7))
+        (return (if (< spins 64) 4 5))))))
+
+;; Init policy, candidate filtering, and descriptor attribute/layout planning leaves (3 exports).
+(def xa-w8a-b-heur-c-src ()
+  '(
+    ;; Evaluates rt_cublaslt_init env/driver policy.
+    ;; Returns: bits0..3 = mode (0=mock_lt, 1=cands from 0, 2=cands from 1), bit4 = plain_enabled.
+    (def w8a_lt_init_policy ((allow_mock (slice u8)) (mock_lt (slice u8))
+                             (no_lt (slice u8)) (driver_v13 i64)) -> i64
+      (if (or (< (len allow_mock) 0) (< (len mock_lt) 0) (< (len no_lt) 0)) (return 2))
+      (let* ((mm i64 (if (and (= (len allow_mock) 1) (= (at allow_mock 0) 49)) 1 0))
+             (pl i64 (if (and (= (len no_lt) 1) (= (at no_lt 0) 49)) 0 1))
+             (mode i64 (if (and (!= mm 0) (> (len mock_lt) 0)) 0 (if (!= driver_v13 0) 1 2))))
+        (return (bit-or mode (shl pl 4)))))
+
+    ;; Filters valid RtLtHeuristic[first..count) (96 B stride) with state==0 && ws<=max_ws,
+    ;; optionally skipping entries matching 64-byte skip_algo (when len(skip_algo)>=64).
+    (def w8a_lt_cand_filter ((hs (slice u8)) (count i64) (first i64) (max_ws i64)
+                             (skip_algo (slice u8)) (out_idxs (slice u8 mut))) -> i64
+      (if (or (< (len hs) 0) (< (len skip_algo) 0) (< (len out_idxs) 64) (< first 0)) (return 0))
+      (let* ((c i64 (if (< count 0) 0 (if (> count 64) 64 count)))
+             (do_skip i64 (if (>= (len skip_algo) 64) 1 0))
+             (n i64 0) (i i64 first))
+        (while (< i c)
+          (let ((off i64 (* i 96)))
+            (if (u> (+ off 96) (len hs)) (break))
+            (if (and (= (load-u32 hs (+ off 72)) 0) (u<= (load-u64 hs (+ off 64)) max_ws))
+              (if (or (= do_skip 0) (= (call-leaf w8a_b_algo_eq hs off skip_algo 0) 0))
+                (progn (put! out_idxs n (bit-and i 255)) (set! n (+ n 1))))))
+          (set! i (+ i 1)))
+        (return n)))
+
+    ;; Helper: appends one W8aBDescAttr (16 B).
+    (def- w8a_b_put_attr ((out (slice u8 mut)) (n i64) (attr i64) (sz i64) (val i64)) -> i64
+      (let ((off i64 (shl n 4)))
+        (field-put! W8aBDescAttr attr out off attr)
+        (field-put! W8aBDescAttr sz out off sz)
+        (field-put! W8aBDescAttr val out off val)
+        (return (+ n 1))))
+
+    ;; Helper: writes one W8aBDescLay (32 B).
+    (def- w8a_b_put_lay ((out (slice u8 mut)) (idx i64) (dt i64) (r i64) (c i64) (ld i64)) -> i64
+      (let ((off i64 (shl idx 5)))
+        (field-put! W8aBDescLay cu_dt out off dt)
+        (field-put! W8aBDescLay rows out off r)
+        (field-put! W8aBDescLay cols out off c)
+        (field-put! W8aBDescLay ld out off ld)
+        (return 0)))
+
+    ;; Builds cuBLASLt descriptor op_set attributes (up to 6 x 16 B = 96 B) and 3-4 MatrixLayout descriptors (128 B)
+    ;; from RtLtDescGeom (128 B) + key.ldb + flags (bit0=has_bias, bit1=has_aux) + (bias_ptr, aux_ptr, aux_ld).
+    ;; Returns n_attrs | (n_lays << 8).
+    (def w8a_lt_desc_attr_plan ((geom (slice u8)) (key_ldb i64) (flags i64) (bias_ptr i64)
+                                (aux_ptr i64) (aux_ld i64) (out_attrs (slice u8 mut))
+                                (out_lays (slice u8 mut))) -> i64
+      (if (or (< (len geom) 128) (< (len out_attrs) 96) (< (len out_lays) 128)) (return 0))
+      (let* ((dt i64 (load-u64 geom 0)) (tr_f i64 (load-u64 geom 8))
+             (tf1 i64 (load-u64 geom 16)) (tf2 i64 (load-u64 geom 24))
+             (nep i64 (load-u64 geom 32))
+             (has_bias i64 (bit-and flags 1))
+             (has_aux i64 (bit-and (shr flags 1) 1))
+             (na i64 0))
+        (set! na (call-leaf w8a_b_put_attr out_attrs na 3 4 tf1))
+        (set! na (call-leaf w8a_b_put_attr out_attrs na 4 4 tf2))
+        (set! na (call-leaf w8a_b_put_attr out_attrs na 7 4 nep))
+        (if (!= has_aux 0) (set! na (call-leaf w8a_b_put_attr out_attrs na 12 8 aux_ld)))
+        (if (!= has_bias 0) (set! na (call-leaf w8a_b_put_attr out_attrs na 8 8 bias_ptr)))
+        (if (!= has_aux 0) (set! na (call-leaf w8a_b_put_attr out_attrs na 11 8 aux_ptr)))
+        (let ((_l0 i64 (call-leaf w8a_b_put_lay out_lays 0 dt (load-u64 geom 40) (load-u64 geom 48) (load-u64 geom 56)))
+              (_l1 i64 (call-leaf w8a_b_put_lay out_lays 1 dt (load-u64 geom 64) (load-u64 geom 72) (load-u64 geom 80)))
+              (_l2 i64 (call-leaf w8a_b_put_lay out_lays 2 dt (load-u64 geom 88) (load-u64 geom 96) (load-u64 geom 104)))
+              (nl i64 3))
+          (if (!= tr_f 0)
+            (let ((_l3 i64 (call-leaf w8a_b_put_lay out_lays 3 dt (load-u64 geom 112) (load-u64 geom 88) key_ldb)))
+              (set! nl 4)))
+          (return (bit-or na (shl nl 8))))))))
+
+;; Family bucket ordering/warming and symbolic routing policy leaves (4 exports).
+(def xa-w8a-b-fam-src ()
+  '(
+    ;; Generates nearest-bucket probe order (bm, bm+1, bm-1, bm+2, bm-2, ...) filtered by have_mask.
+    (def w8a_lt_fam_bucket_order ((have_mask i64) (bm_in i64) (out_order (slice u8 mut))) -> i64
+      (if (< (len out_order) 17) (return 0))
+      (let ((bm i64 (if (< bm_in 0) 0 (if (>= bm_in 17) 16 bm_in)))
+            (n i64 0) (d i64 0))
+        (while (< d 17)
+          (let ((b0 i64 (+ bm d)))
+            (if (and (< b0 17) (!= (bit-and have_mask (shl 1 b0)) 0))
+              (progn (put! out_order n (bit-and b0 255)) (set! n (+ n 1)))))
+          (if (> d 0)
+            (let ((b1 i64 (- bm d)))
+              (if (and (>= b1 0) (!= (bit-and have_mask (shl 1 b1)) 0))
+                (progn (put! out_order n (bit-and b1 255)) (set! n (+ n 1))))))
+          (set! d (+ d 1)))
+        (return n)))
+
+    ;; Filters pending family buckets in RtLtFamily (1160 B: have@56, tried@60, warmed@64, algo[17]@72)
+    ;; against e_algo and already-warmed buckets; marks duplicates warmed in place and writes unique indices.
+    (def w8a_lt_fam_warm_filter ((fam (slice u8 mut)) (pending i64) (e_algo (slice u8))
+                                 (out_idxs (slice u8 mut))) -> i64
+      (if (or (< (len fam) 1160) (< (len e_algo) 64) (< (len out_idxs) 17)) (return 0))
+      (let ((warmed i64 (load-u32 fam 64)) (n i64 0) (i i64 0))
+        (while (< i 17)
+          (let ((bit i64 (shl 1 i)))
+            (if (!= (bit-and pending bit) 0)
+              (let ((ai i64 (+ 72 (shl i 6)))
+                    (dup i64 (call-leaf w8a_b_algo_eq fam (+ 72 (shl i 6)) e_algo 0))
+                    (j i64 0))
+                (while (and (< j 17) (= dup 0))
+                  (if (and (!= (bit-and warmed (shl 1 j)) 0)
+                           (!= (call-leaf w8a_b_algo_eq fam (+ 72 (shl j 6)) fam ai) 0))
+                    (set! dup 1))
+                  (set! j (+ j 1)))
+                (if (!= dup 0)
+                  (set! warmed (bit-or warmed bit))
+                  (progn
+                    ;; Also deduplicate against earlier entries queued in out_idxs[0..n).
+                    (let ((q i64 0))
+                      (while (and (< q n) (= dup 0))
+                        (let ((qi i64 (at out_idxs q)))
+                          (if (!= (call-leaf w8a_b_algo_eq fam (+ 72 (shl qi 6)) fam ai) 0)
+                            (set! dup 1)))
+                        (set! q (+ q 1))))
+                    (if (!= dup 0)
+                      (set! warmed (bit-or warmed bit))
+                      (progn (put! out_idxs n (bit-and i 255)) (set! n (+ n 1)))))))))
+          (set! i (+ i 1)))
+        (put-u32! fam 64 (bit-and warmed 4294967295))
+        (return n)))
+
+    ;; Applies failure rollback masks to RtLtFamily (have@56, tried@60, warmed@64) on warm launch failure at fail_i.
+    (def w8a_lt_fam_warm_fail ((fam (slice u8 mut)) (pending i64) (fail_i i64)) -> i64
+      (if (or (< (len fam) 1160) (< fail_i 0) (>= fail_i 17)) (return 0))
+      (let* ((p32 i64 (bit-and pending 4294967295))
+             (rem i64 (bit-and p32 (bit-and (shl -1 fail_i) 4294967295)))
+             (rem_after i64 (if (< (+ fail_i 1) 17)
+                              (bit-and p32 (bit-and (shl -1 (+ fail_i 1)) 4294967295)) 0))
+             (have i64 (bit-and (load-u32 fam 56) (bit-not rem)))
+             (warmed i64 (bit-and (load-u32 fam 64) (bit-not rem)))
+             (tried i64 (bit-and (load-u32 fam 60) (bit-not rem_after))))
+        (put-u32! fam 56 (bit-and have 4294967295))
+        (put-u32! fam 60 (bit-and tried 4294967295))
+        (put-u32! fam 64 (bit-and warmed 4294967295))
+        (return 1)))
+
+    ;; Symbolic / no-stall-cache routing decision for rt_lt_sym_route.
+    ;; flags: bit0=prepare, bit1=no_stall_cache, bit2=deterministic, bit3=has_hit, bit4=hit_has_det,
+    ;;        bit5=silu_plan, bit6=capturing, bit7=has_lt, bit8=pre_lookup.
+    ;; mode: 0=RT_SYM_MODE_OFF, 1=RT_SYM_MODE_ON, 2=RT_SYM_MODE_AUTO.
+    ;; Returns: 0=run_lt, 1=init_lt_or_lookup, 2=try_bucket_then_sym(if sym_ok), 3=run_sym_direct;
+    ;; writes sym_flags | (sym_ok << 8) to out[0..8).
+    (def w8a_lt_sym_route_policy ((flags i64) (mode i64) (silu_state i64) (key (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len key) 48) (< (len out) 8)) (return 0))
+      (let* ((ep i64 (field-get W8aBLtKey ep key 0))
+             (tf32 i64 (field-get W8aBLtKey tf32 key 0))
+             (acc i64 (field-get W8aBLtKey acc key 0))
+             (fwd i64 (if (or (= ep 1) (= ep 4) (= ep 2) (= ep 6)
+                              (= ep 32) (= ep 36) (= ep 65537) (= ep 65540)) 1 0))
+             (so i64 (if (and (= tf32 0) (or (= ep 1) (= ep 4) (= ep 2) (= ep 6)
+                                             (= ep 65537) (= ep 65540))) 1 0))
+             (sf i64 (if (= ep 4) 1 (if (= ep 2) 2 (if (= ep 6) 3
+                       (if (= ep 65537) 4 (if (= ep 65540) 5 0))))))
+             (sym_ok i64 (if (and (= acc 0) (!= mode 0) (!= so 0)) 1 0))
+             (bucket i64 (if (and (!= (bit-and flags 2) 0) (!= fwd 0)) 1 0)))
+        (put-u64! out 0 (bit-or sf (shl sym_ok 8)))
+        (if (and (= sym_ok 0) (= bucket 0)) (return 0))
+        (if (= (bit-and flags 128) 0)
+          (return (if (!= (bit-and flags 64) 0) 0 1)))
+        (if (and (!= sym_ok 0) (= mode 1)) (return 3))
+        (let ((prep i64 (bit-and flags 1)))
+          (if (!= prep 0) (return 0))
+          (if (!= (bit-and flags 256) 0) (return 1))
+          (let ((det i64 (bit-and (shr flags 2) 1))
+                (hhit i64 (bit-and (shr flags 3) 1))
+                (hdet i64 (bit-and (shr flags 4) 1))
+                (silu i64 (bit-and (shr flags 5) 1)))
+            (if (or (and (!= hhit 0) (or (= det 0) (!= hdet 0)))
+                    (and (= det 0) (!= silu 0)
+                         (or (= silu_state 1) (and (= sym_ok 0) (= silu_state 0)))))
+              (return 0))
+            (if (!= bucket 0) (return 2))
+            (return (if (!= sym_ok 0) 3 0))))))))
+
+;; Launch/transpose planning and LT_* verb classification + strict integer token parsing (2 exports).
+(def xa-w8a-b-verb-src ()
+  '(
+    ;; Computes deterministic vs tuned algo, workspace bytes, classic fallback, capture check, and BGRADB transpose bytes.
+    ;; flags: bit0=has_c_in, bit1=deterministic, bit2=cublas_loaded, bit3=is_mock, bit4=is_capturing, bit5=has_classic_gws.
+    (def w8a_lt_exec_launch_plan ((hit (slice u8)) (key (slice u8)) (flags i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len hit) 320) (< (len key) 48) (< (len out) 40)) (return 0))
+      (let* ((has_c i64 (bit-and flags 1))
+             (det i64 (bit-and (shr flags 1) 1))
+             (cb_ld i64 (bit-and (shr flags 2) 1))
+             (mock i64 (bit-and (shr flags 3) 1))
+             (cap i64 (bit-and (shr flags 4) 1))
+             (cgws i64 (bit-and (shr flags 5) 1))
+             (hdet i64 (at hit 305))
+             (use_det i64 (if (and (!= det 0) (!= hdet 0)) 1 0))
+             (run_ws i64 (load-u64 hit (if (!= use_det 0) 296 288)))
+             (ep i64 (field-get W8aBLtKey ep key 0))
+             (tf32 i64 (field-get W8aBLtKey tf32 key 0))
+             (tb i64 (field-get W8aBLtKey tb key 0))
+             (dt i64 (field-get W8aBLtKey dtype key 0))
+             (use_cl i64 (if (and (= has_c 0) (= det 0) (!= (at hit 306) 0) (= ep 1) (= tf32 0)
+                                  (!= cb_ld 0) (= mock 0) (or (= cap 0) (!= cgws 0))) 1 0))
+             (need_cap i64 (if (and (!= cap 0) (!= run_ws 0) (= (at hit 304) 0)) 1 0))
+             (tr_b i64 0))
+        (if (and (= ep 256) (!= tb 0))
+          (let ((k i64 (sar (shl (field-get W8aBLtKey k key 0) 32) 32))
+                (n i64 (sar (shl (field-get W8aBLtKey n key 0) 32) 32))
+                (esz i64 (if (= dt 0) 4 (if (or (= dt 7) (= dt 8)) 2 0))))
+            (if (or (<= k 0) (<= n 0) (= esz 0) (!= (umulh k n) 0))
+              (set! tr_b -1)
+              (let ((kn i64 (* k n)))
+                (if (!= (umulh kn esz) 0) (set! tr_b -1) (set! tr_b (* kn esz)))))))
+        (field-put! W8aLaunchPlan use_det out 0 use_det)
+        (field-put! W8aLaunchPlan run_ws out 0 run_ws)
+        (field-put! W8aLaunchPlan use_classic out 0 use_cl)
+        (field-put! W8aLaunchPlan need_cap_ws out 0 need_cap)
+        (field-put! W8aLaunchPlan tr_bytes out 0 tr_b)
+        (return 1)))
+
+    ;; Helper: parses strict unsigned decimal u64 from buf[off..off+slen) matching rt_parse_u64.
+    (def- w8a_b_parse_u64 ((buf (slice u8)) (off i64) (slen i64) (out (slice u8 mut)) (ooff i64)) -> i64
+      (if (or (< off 0) (<= slen 0) (> slen (len buf)) (> off (- (len buf) slen))) (return 0))
+      (let ((i i64 0) (v i64 0))
+        (while (< i slen)
+          (let ((d i64 (- (at buf (+ off i)) 48)))
+            (if (or (< d 0) (> d 9)) (return 0))
+            (if (or (u> v 1844674407370955161) (and (= v 1844674407370955161) (> d 5))) (return 0))
+            (set! v (+ (* v 10) d)))
+          (set! i (+ i 1)))
+        (put-u64! out ooff v)
+        (return 1)))
+
+    ;; Helper: parses strict signed decimal i32 from buf[off..off+slen) matching rt_parse_int.
+    (def- w8a_b_parse_i32 ((buf (slice u8)) (off i64) (slen i64) (out (slice u8 mut)) (ooff i64)) -> i64
+      (if (or (< off 0) (<= slen 0) (> slen (len buf)) (> off (- (len buf) slen))) (return 0))
+      (let ((neg i64 (if (= (at buf off) 45) 1 0)))
+        (if (= slen neg) (return 0))
+        (if (= (call-leaf w8a_b_parse_u64 buf (+ off neg) (- slen neg) out ooff) 0) (return 0))
+        (let ((v i64 (load-u64 out ooff))
+              (lim i64 (+ 2147483647 neg)))
+          (if (u> v lim) (return 0))
+          (if (!= neg 0) (put-u64! out ooff (- 0 v)))
+          (return 1))))
+
+    ;; Helper: classifies LT_* verb string into 1=SYM_PREPARE, 2=SYM_STATS, 3=GEMM_ACC, 4=GEMM_ACC_PREPARE, 5=GEMM, 6=GEMM_PREPARE, 0=unknown.
+    (def- w8a_b_match_verb ((s (slice u8))) -> i64
+      (let ((n i64 (len s)))
+        (if (and (= n 7) (= (load-u32 s 0) 1197429836) (= (load-u16 s 4) 19781) (= (at s 6) 77)) (return 5))
+        (if (and (= n 11) (= (load-u64 s 0) 6867229966755386444) (= (load-u16 s 8) 17217) (= (at s 10) 67)) (return 3))
+        (if (and (= n 12) (= (load-u64 s 0) 6007605473981715532) (= (load-u32 s 8) 1398030676)) (return 2))
+        (if (and (= n 14) (= (load-u64 s 0) 5791432691867931724) (= (load-u32 s 8) 1095779666) (= (load-u16 s 12) 17746)) (return 1))
+        (if (and (= n 15) (= (load-u64 s 0) 6867229966755386444) (= (load-u32 s 8) 1346720336) (= (load-u16 s 12) 21057) (= (at s 14) 69)) (return 6))
+        (if (and (= n 19) (= (load-u64 s 0) 6867229966755386444) (= (load-u64 s 8) 5784119801576375105) (= (load-u16 s 16) 21057) (= (at s 18) 69)) (return 4))
+        (return 0)))
+
+    ;; Classifies LT_* verb and parses integer tokens from spans[0..count):
+    ;; vid 2 (LT_SYM_STATS): spans[0] (u64 handle) and optional spans[1] (i32 reset 0|1).
+    ;; vid 3..6 (LT_GEMM[_ACC][_PREPARE]): spans[0..4] (i32 M, N, K, ta, tb).
+    ;; Returns 1..6 ok, -1..-6 bad ntoks/parse, 0 unknown verb.
+    (def w8a_lt_verb_parse ((verb (slice u8)) (ntoks i64) (tok_buf (slice u8))
+                            (spans (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len verb) 0) (< (len tok_buf) 0) (< (len spans) 0) (< (len out) 64)) (return 0))
+      (let ((vid i64 (call-leaf w8a_b_match_verb verb)))
+        (field-put! W8aVerbOut vid out 0 vid)
+        (field-put! W8aVerbOut is_prep out 0 (if (or (= vid 4) (= vid 6)) 1 0))
+        (field-put! W8aVerbOut is_acc out 0 (if (or (= vid 3) (= vid 4)) 1 0))
+        (if (= vid 0) (return 0))
+        (if (= vid 1) (return (if (= ntoks 3) 1 -1)))
+        (if (= vid 2)
+          (progn
+            (if (or (and (!= ntoks 4) (!= ntoks 5)) (< (len spans) 8)) (return -2))
+            (let ((o0 i64 (field-get W8aTokSpan off spans 0))
+                  (l0 i64 (field-get W8aTokSpan slen spans 0)))
+              (if (= (call-leaf w8a_b_parse_u64 tok_buf o0 l0 out 8) 0) (return -2)))
+            (field-put! W8aVerbOut v1 out 0 0)
+            (if (= ntoks 5)
+              (progn
+                (if (< (len spans) 16) (return -2))
+                (let ((o1 i64 (field-get W8aTokSpan off spans 8))
+                      (l1 i64 (field-get W8aTokSpan slen spans 8)))
+                  (if (= (call-leaf w8a_b_parse_i32 tok_buf o1 l1 out 16) 0) (return -2))
+                  (let ((rv i64 (field-get W8aVerbOut v1 out 0)))
+                    (if (and (!= rv 0) (!= rv 1)) (return -2))))))
+            (return 2)))
+        (if (or (!= ntoks 14) (< (len spans) 40)) (return (- 0 vid)))
+        (let ((i i64 0))
+          (while (< i 5)
+            (let* ((si i64 (shl i 3))
+                   (oo i64 (field-get W8aTokSpan off spans si))
+                   (ll i64 (field-get W8aTokSpan slen spans si)))
+              (if (= (call-leaf w8a_b_parse_i32 tok_buf oo ll out (+ 8 (shl i 3))) 0)
+                (return (- 0 vid))))
+            (set! i (+ i 1))))
+        (return vid)))))

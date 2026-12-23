@@ -12,6 +12,7 @@
 (import sh :as sh)
 (import sjson :as j)
 (import fs_safe :as fs)
+(import script_cli_helpers :as script)
 
 ;; The three Apple slices packaged into the XCFramework, with their minos option key.
 (def xcf-slices () -> (list (list str))
@@ -40,28 +41,21 @@
         ((and (fx= c 46) (fx> digits 0) (fx< dots 2)) (minos-loop version (fx+ i 1) (fx+ dots 1) 0 0))
         (t nil)))))
 
-;; Parse argv into an options map, or return (err . message) on invalid options.
-(def parse-args (args opts)
-  (cond
-    ((null args) opts)
-    ((equal (car args) "-O2") (parse-args (cdr args) (put opts "o2" t)))
-    ((equal (car args) "--acr") (parse-args (cdr args) (put opts "acr" t)))
-    ((equal (car args) "--plan-only") (parse-args (cdr args) (put opts "plan-only" t)))
-    ((equal (car args) "--dry-run") (parse-args (cdr args) (put opts "dry-run" t)))
-    ((or (equal (car args) "-h") (equal (car args) "--help")) (put opts "help" t))
-    ((s/starts-with (car args) "--")
-     (let ((k (sub (car args) 2 (len (car args)))))
-       (cond
-         ((not (or (equal k "file") (equal k "name") (equal k "out") (equal k "lib-prefix") (equal k "minos-macos")
-                   (equal k "minos-ios") (equal k "alien") (equal k "lib-dir")
-                   (equal k "emit-swift-package") (equal k "emit-swift-pkg") (equal k "swift-module")
-                   (equal k "gc-size") (equal k "slices")))
-          (cons 'err (cat "unknown option: " (car args))))
-         ((or (null (cdr args)) (s/starts-with (cadr args) "--")) (cons 'err (cat "missing value for " (car args))))
-         ((and (or (equal k "minos-macos") (equal k "minos-ios")) (not (minos-loop (cadr args) 0 0 0 0)))
-          (cons 'err (cat (car args) " must be a version: major.minor[.patch] (Mach-O field limits)")))
-         (t (parse-args (cdr (cdr args)) (put opts (if (equal k "emit-swift-pkg") "emit-swift-package" k) (cadr args)))))))
-    (t (cons 'err (cat "unexpected argument: " (car args))))))
+;; Reject invalid deployment versions as soon as the corresponding flag is parsed.
+(def- validate-option ((flag str) (value str)) -> (? str)
+  (if (and (or (equal flag "--minos-macos") (equal flag "--minos-ios")) (not (minos-loop value 0 0 0 0)))
+    (cat flag " must be a version: major.minor[.patch] (Mach-O field limits)")
+    nil))
+
+;; Apple accepts single-dash values and supports the --emit-swift-pkg alias.
+(def- parse-args ((args (list str))) -> any
+  (script/parse-packager-args args (map)
+    (map "-O2" "o2" "--acr" "acr" "--plan-only" "plan-only" "--dry-run" "dry-run")
+    (map "--file" "file" "--name" "name" "--out" "out" "--lib-prefix" "lib-prefix"
+         "--minos-macos" "minos-macos" "--minos-ios" "minos-ios" "--alien" "alien" "--lib-dir" "lib-dir"
+         "--emit-swift-package" "emit-swift-package" "--emit-swift-pkg" "emit-swift-package"
+         "--swift-module" "swift-module" "--gc-size" "gc-size" "--slices" "slices")
+    "--" "missing value for " validate-option))
 
 ;; Return t when s is a valid Clang/Swift module identifier ([A-Za-z_][A-Za-z0-9_]*).
 (def ident-p (s)
@@ -104,32 +98,13 @@
     ((member (nth 1 (car slices)) ids) (cons (car slices) (select-slices ids (cdr slices))))
     (t (select-slices ids (cdr slices)))))
 
-;; Locate the alien CLI: --alien, $ALIEN, <repo>/build/alien (this script lives in <repo>/tools/scripts/), then PATH.
-(def find-alien (opts) (!fs-ro !exec)
-  (let* ((sp (sh/getenv "ALIEN_SCRIPT_PATH"))
-         (repo (if (stringp sp) (sh/dirname (sh/dirname (sh/dirname (let ((r (sh/realpath sp))) (if (null r) sp r))))) nil))
-         (cands (list (get opts "alien") (sh/getenv "ALIEN") (if (null repo) nil (sh/path-join repo "build/alien")) (sh/which "alien"))))
-    (first-exec cands)))
-
-;; Return the first executable candidate path, or nil.
-(def first-exec (cands) !fs-ro
-  (cond
-    ((null cands) nil)
-    ((and (stringp (car cands)) (fx> (len (car cands)) 0) (sh/exec-p (car cands))) (car cands))
-    (t (first-exec (cdr cands)))))
-
 ;; Pick a deterministic static archiver: Darwin libtool, then llvm-ar (BSD/darwin format, D mode).
 (def find-archiver () (!fs-ro !exec)
-  (let ((lt (if (host-darwin-p) (sh/which "libtool") nil)))
+  (let ((lt (if (script/darwin-host-p) (sh/which "libtool") nil)))
     (if (not (null lt))
       (cons "libtool" lt)
-      (let ((la (first-exec (list (sh/getenv "LLVM_AR") (sh/which "llvm-ar") "/opt/llvm/bin/llvm-ar"))))
+      (let ((la (script/first-exec (list (sh/getenv "LLVM_AR") (sh/which "llvm-ar") "/opt/llvm/bin/llvm-ar"))))
         (if (null la) nil (cons "llvm-ar" la))))))
-
-;; Report whether the host is macOS (uname -s == Darwin).
-(def host-darwin-p () !exec
-  (let ((r (sh/exec-cmd (list "uname" "-s") "")))
-    (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "Darwin"))))
 
 ;; Build the alien-cli argv for one slice: object + header + modulemap in the slice directory.
 (def slice-compile-argv ((alien str) (opts (map str any)) (tgt str) (minos-key str) (obj str) (hdr str) (mm str) (acr bool)) -> (list str)
@@ -192,14 +167,6 @@
 (def js (x)
   (cat "\"" (j/json-escape x) "\""))
 
-;; Render a JSON array of strings.
-(def js-arr (xs)
-  (cat "[" (string-join (js-arr-loop xs nil) ",") "]"))
-
-;; Quote every string of xs as a JSON literal in order.
-(def js-arr-loop (xs acc)
-  (if (null xs) (reverse acc) (js-arr-loop (cdr xs) (cons (js (car xs)) acc))))
-
 ;; Build, archive and hash one slice; returns (ok-p json-entry xcodebuild-args error-or-nil).
 (def build-slice (alien arch opts out slice darwin) (!io !fs !exec !try)
   (let* ((tgt (nth 0 slice))
@@ -230,8 +197,8 @@
                      ",\"library\":" (js (rel-to out lib)) ",\"library_sha256\":" (js (if (and arch (not plan-only)) (file-sha256 lib) ""))
                      ",\"headers\":" (js (rel-to out hdir)) ",\"header_sha256\":" (js (if plan-only "" (file-sha256 hdr)))
                      ",\"modulemap_sha256\":" (js (if plan-only "" (file-sha256 mm)))
-                     ",\"compile\":" (js-arr (cons "alien" (map-rel out (cdr cargv) nil)))
-                     (if acr (cat ",\"headers_compile\":" (js-arr (cons "alien" (map-rel out (cdr hargv) nil)))) "")
+                     ",\"compile\":" (script/json-strings (cons "alien" (map-rel out (cdr cargv) nil)))
+                     (if acr (cat ",\"headers_compile\":" (script/json-strings (cons "alien" (map-rel out (cdr hargv) nil)))) "")
                      "}")))
     (if ok
       (progn (if plan-only nil (print (cat "[OK] " tgt ": " (rel-to out (if arch lib obj)) " + Headers/" name ".h + Headers/module.modulemap")))
@@ -254,12 +221,6 @@
                     (if (nth 0 r) (append xargs (nth 2 r)) xargs)
                     (if (or err (nth 0 r)) err (nth 3 r)) darwin))))
 
-;; Return t when p is a non-empty, NUL-free path without '..' traversal segments.
-(def- path-safe-p ((p any)) -> bool
-  (and (stringp p) (fx> (len p) 0) (fx< (bytes-find-byte p 0 0) 0)
-       (not (equal p "..")) (not (s/starts-with p "../"))
-       (not (s/ends-with p "/..")) (not (s/contains p "/../"))))
-
 ;; Atomically write body to p after refusing symlinks at p or any ancestor; raises on symlink or write failure.
 (def- safe-write-file ((p str) (body str) (darwin bool)) -> bool (!fs !fs-ro !try)
   (cond
@@ -273,7 +234,7 @@
          (body (cat "{\"schema\":\"alien-xcframework-plan/1\",\"name\":" (js name)
                     ",\"output\":" (js (rel-to out xcf))
                     ",\"slices\":[" (string-join entries ",") "]"
-                    ",\"xcodebuild\":" (js-arr (map-rel out xc-argv nil)) "}\n")))
+                    ",\"xcodebuild\":" (script/json-strings (map-rel out xc-argv nil)) "}\n")))
     (safe-write-file p body darwin)
     p))
 
@@ -412,7 +373,7 @@
          (_mk (if out-bad nil (sh/mkdir-p out0)))
          (out (let ((r (sh/realpath out0))) (if (null r) out0 r)))
          (plan-only (get opts "plan-only"))
-         (alien (if plan-only "alien" (find-alien opts)))
+         (alien (if plan-only "alien" (script/find-packager-alien (get opts "alien") nil)))
          (arch (if plan-only nil (find-archiver)))
          (dry (get opts "dry-run"))
          (pkg (get opts "emit-swift-package")))
@@ -473,21 +434,6 @@
       (equal low "os") (equal low "uikit") (equal low "appkit") (equal low "combine") (equal low "coregraphics")
       (equal low "security") (equal low "network")))
 
-;; Guarded sh/file-p failing closed on ELOOP/EACCES instead of trapping.
-(def- try-file-p ((p str)) -> bool (!fs-ro !try)
-  (let ((r (xa-try (lambda () -> bool (sh/file-p p)))))
-    (and (eq (at r 0) 'ok) (eq (at r 1) t))))
-
-;; Guarded sh/symlink-p failing closed on EACCES instead of trapping.
-(def- try-symlink-p ((p str)) -> bool (!fs-ro !try)
-  (let ((r (xa-try (lambda () -> bool (sh/symlink-p p)))))
-    (and (eq (at r 0) 'ok) (eq (at r 1) t))))
-
-;; True when running on a Darwin host (`uname -s` is "Darwin").
-(def- darwin-host-p () -> bool !exec
-  (let ((r (sh/exec-cmd (list "uname" "-s") "")))
-    (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "Darwin"))))
-
 ;; Explain invalid package options, including binary names reserved by Swift or Apple SDKs and names that collide
 ;; case-insensitively with the generated wrapper and test targets.
 (def- swift-option-error ((opts (map str any)) (darwin bool)) -> (? str) (!fs-ro !try)
@@ -497,7 +443,7 @@
          (low (string-downcase name)))
     (cond
       ((null pkg) (if (has opts "swift-module") "--swift-module requires --emit-swift-package <dir>" nil))
-      ((not (path-safe-p pkg)) "--emit-swift-package must be a safe non-empty path without '..' traversal")
+      ((not (script/path-safe-p pkg)) "--emit-swift-package must be a safe non-empty path without '..' traversal")
       ((fs/symlink-ancestor-p pkg darwin) "--emit-swift-package must not be a symlink or traverse a symlinked directory")
       ((not (ident-p module-name)) "--swift-module must be a Swift module identifier")
       ((or (swift-reserved-p low)
@@ -512,10 +458,10 @@
          (name (get opts "name"))
          (eff-out (if (null out) (if (stringp name) (cat "build/xcframework/" name) "") out)))
     (cond
-      ((or (null (get opts "file")) (not (path-safe-p (get opts "file"))) (not (try-file-p (get opts "file"))))
+      ((or (null (get opts "file")) (not (script/path-safe-p (get opts "file"))) (not (script/try-file-p (get opts "file"))))
        "--file <src.aln> is required, must be a safe path, and must exist")
       ((not (ident-p name)) "--name must be a C/Swift module identifier")
-      ((and (not (null out)) (not (path-safe-p out))) "--out must be a safe non-empty path without '..' traversal")
+      ((and (not (null out)) (not (script/path-safe-p out))) "--out must be a safe non-empty path without '..' traversal")
       ((and (fx> (len eff-out) 0) (fs/symlink-ancestor-p eff-out darwin))
        "--out must not be a symlink or traverse a symlinked directory")
       ((and (fx> (len pfx) 0) (not (ident-p pfx))) "--lib-prefix must be a valid ASCII C identifier")
@@ -527,7 +473,7 @@
 
 ;; Select slices and normalize the GC size using the live alien-cli argument grammar.
 (def- xcf-dispatch ((opts (map str any))) -> i64 (!io !fs !exec !try)
-  (let* ((darwin (darwin-host-p))
+  (let* ((darwin (script/darwin-host-p))
          (csv (get opts "slices"))
          (ids (if csv (s/split-char csv ",") nil))
          (slices (if csv (select-slices ids (xcf-slices)) (xcf-slices)))
@@ -539,7 +485,7 @@
 
 ;; Entry point: validate the CLI before compiling any slices or writing the package.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
-  (let ((opts (parse-args (cdr (sys-argv)) (map))))
+  (let ((opts (parse-args (cdr (sys-argv)))))
     (cond
       ((and (pairp opts) (eq (car opts) 'err)) (progn (print-err (cat "error: " (cdr opts))) (usage)))
       ((get opts "help") (progn (usage) 0))

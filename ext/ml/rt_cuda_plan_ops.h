@@ -68,6 +68,7 @@ static bool rt_cuda_ensure_plan_ops_mod(RtState *st, char *errcode, char *errbuf
         { &st->cu.fn_plan_argsort,     "alien_plan_argsort_i64_rank" },
         { &st->cu.fn_plan_unique_cons, "alien_plan_unique_consecutive_i64" }
     };
+    memset(st->fn_plan_muon, 0, sizeof(st->fn_plan_muon));
     CUmodule mod = NULL;
     CUresult r = st->cu.cuModuleLoadDataEx(&mod, RT_CUDA_PLAN_OPS_PTX, 0, NULL, NULL);
     return rt_po_bind_mod(st, mod, r, &st->cu.plan_ops_mod, tab, 9, "plan_ops", errcode, errbuf, errsz);
@@ -261,15 +262,10 @@ extern int64_t w7_po_topk_check(const uint8_t *sl, int64_t slen, int64_t is_cuda
                                 uint8_t *out, int64_t olen);
 extern int64_t w7_po_topk_row(const uint8_t *x, int64_t xlen, int64_t n, int64_t k,
                               uint8_t *heap, int64_t hlen, uint8_t *vals, int64_t vlen, uint8_t *idx, int64_t ilen);
-extern int64_t w7_po_emb_multi_build_blk(const uint8_t *descs, int64_t dlen, int64_t k, int64_t is_bwd,
-                                         uint8_t *blk, int64_t blen, uint8_t *out, int64_t olen);
 extern int64_t w7_po_rwad_multi_build_blk(const uint8_t *descs, int64_t dlen, int64_t k,
                                           uint8_t *blk, int64_t blen, uint8_t *out, int64_t olen);
-extern int64_t w7_po_philox4x32_u32(int64_t c0, int64_t c1, int64_t c2, int64_t c3, int64_t k0, int64_t k1);
-extern int64_t w7_po_f32_to_f16_sr(int64_t f_bits, int64_t rnd_in);
 extern int64_t w7_po_bcopy_step(const uint8_t *copies, int64_t clen, int64_t n, int64_t batch_ok,
                                 uint8_t *tab, int64_t tlen, uint8_t *st, int64_t slen);
-extern int64_t w7_po_rwad_sr_step(const uint8_t *state, int64_t slen);
 
 static inline RtPoSlotMeta rt_po_meta(const RtSlot *s) {
     if (!s) return (RtPoSlotMeta){ 0, 0, 0, 0, 0, 0 };
@@ -310,7 +306,6 @@ static bool rt_cuda_plan_fill_f32(RtState *st, CUdeviceptr dst, int64_t n, float
     return true;
 }
 
-static inline unsigned int rt_cuda_plan_emb_bx(int64_t D) { return D <= 1024 ? (unsigned int)D : 256u; }
 
 static bool rt_pr_launch(RtState *st, CUfunction fn, unsigned int gx, unsigned int gy, unsigned int gz,
                          unsigned int bx, unsigned int by, unsigned int smem, void **params,
@@ -997,8 +992,11 @@ static int rt_pr_lt_gemm_epi(RtState *st, RtGemmEpiAct act, const RtSlot *a, con
     struct RtCublasLt *lt = st->cublaslt;
     if (lt && lt->reap_pending) rt_cublaslt_reap_retired(st);
     key = rt_lt_packed_defaults(key);
-    int sym = rt_lt_sym_route(st, key, false, (RtSlot *)a, (RtSlot *)b, out, (RtSlot *)bias, NULL, CP_E);
-    if (sym != 0) return sym;
+    RtSymMode sm = rt_sym_gemm_mode(); bool ns = rt_sym_gemm_no_stall_cache(st);
+    if (__builtin_expect(sm != RT_SYM_MODE_OFF || ns, 0)) {
+        int sym = rt_lt_sym_route(st, sm, ns, key, false, (RtSlot *)a, (RtSlot *)b, out, (RtSlot *)bias, NULL, CP_E);
+        if (sym != 0) return sym;
+    }
     char bufs_eb[256] = { 0 };
     RtLtStreamBufs *bufs = rt_lt_stream_bufs(st, bufs_eb, sizeof(bufs_eb));
     if (!bufs) return 0;
@@ -1690,21 +1688,20 @@ static bool rt_cuda_copy_many(RtState *st, const RtCudaCopy *c, int n, bool allo
 extern int64_t w5a_cp_emb_atom_mode(const uint8_t *d, int64_t dl, int64_t k, int64_t det);
 extern int64_t w5a_cp_emb_blk(const uint8_t *d, int64_t dl, int64_t k, int64_t mode, uint8_t *b, int64_t bl);
 
-/* Load both backward modes before graph capture, without adding single-table cold-start lookups. */
+/* Resolves the 4 multi-table and 4 Muon RT_CUDA_PLAN_OPS_PTX entries once (lazy-loading the module before capture). */
 static inline bool rt_cuda_plan_ops_ready(RtState *st, char *ec, char *eb, size_t esz) {
+    static const char *const nm[8] = { "alien_plan_emb_bag_multi_f32", "alien_plan_emb_bag_bwd_multi_f32",
+        "alien_plan_emb_bag_bwd_atom_f32", "alien_plan_rwad_multi_f32", "alien_plan_muon_pre_sum_bf16",
+        "alien_plan_muon_pre_norm_bf16", "alien_plan_muon_gns_gemm_bf16", "alien_plan_muon_post_bf16" };
+    CUfunction *mu = st->fn_plan_muon, *fn[8] = { &st->cu.fn_plan_emb_bag_multi, &st->cu.fn_plan_emb_bag_bwd_multi,
+        &st->cu.fn_plan_emb_bag_bwd_atom, &st->cu.fn_plan_rwad_multi, mu, mu + 1, mu + 2, mu + 3 };
     if (!rt_cuda_ensure_plan_ops_mod(st, ec, eb, esz)) return false;
-    if (st->cu.fn_plan_rwad_multi) return true;
-    CUmodule mod = st->cu.plan_ops_mod; CUfunction ready;
-    if (st->cu.cuModuleGetFunction(&st->cu.fn_plan_emb_bag_multi, mod, "alien_plan_emb_bag_multi_f32") != CUDA_SUCCESS ||
-        st->cu.cuModuleGetFunction(&st->cu.fn_plan_emb_bag_bwd_multi, mod, "alien_plan_emb_bag_bwd_multi_f32") != CUDA_SUCCESS ||
-        st->cu.cuModuleGetFunction(&st->cu.fn_plan_emb_bag_bwd_atom, mod, "alien_plan_emb_bag_bwd_atom_f32") != CUDA_SUCCESS ||
-        st->cu.cuModuleGetFunction(&ready, mod, "alien_plan_rwad_multi_f32") != CUDA_SUCCESS)
-        return rt_cuda_plan_err(ec, eb, esz, "ERR_CUDA", "cuModuleGetFunction(plan multi) failed");
-    st->cu.fn_plan_rwad_multi = ready;
+    for (int i = 0; i < 8; ++i)
+        if (!*fn[i] && st->cu.cuModuleGetFunction(fn[i], st->cu.plan_ops_mod, nm[i]) != CUDA_SUCCESS)
+            return rt_cuda_plan_err(ec, eb, esz, "ERR_CUDA", "cuModuleGetFunction(plan multi-op) failed");
     return true;
 }
 
-static inline int rt_plan_emb_dt_code(RtDtype dt) { return dt == DT_F32 ? 0 : dt == DT_F16 ? 1 : dt == DT_BF16 ? 2 : -1; }
 /* Takes the one-shot CUDA Graph arena binding when (dt, nbytes) match; any allocation clears it. */
 static inline bool rt_cuda_arena_take(RtState *st, RtDtype dt, size_t nb, CUdeviceptr *p) {
     bool hit = st->cuda_arena_bind_ptr && nb && dt == st->cuda_arena_bind_dtype && nb == st->cuda_arena_bind_nbytes;
@@ -1747,142 +1744,20 @@ static bool rt_cuda_launch_rwad_multi_dev(RtState *st, CUfunction fn, CUdevicept
     return rt_pr_launch(st, fn, nblk, 1u, 1u, 128u, 1u, 0u, params, "rwad_multi", ec, eb, esz);
 }
 
-static inline uint32_t rt_plan_philox4x32_u32(uint32_t c0, uint32_t c1, uint32_t c2, uint32_t c3,
-                                              uint32_t k0, uint32_t k1) {
-    return (uint32_t)w7_po_philox4x32_u32(c0, c1, c2, c3, k0, k1);
-}
-
-static inline uint16_t rt_plan_f32_to_f16_sr(float f, uint32_t rnd) {
-    return (uint16_t)w7_po_f32_to_f16_sr(rt_po_f32b(f), rnd);
-}
-
-static inline int64_t rt_po_rd_idx(uint64_t ptr, int64_t i, bool is64) {
-    return is64 ? ((const int64_t *)(uintptr_t)ptr)[i] : (int64_t)((const int32_t *)(uintptr_t)ptr)[i];
-}
-
-static inline float rt_plan_emb_ld_fp(uint64_t ptr, int64_t idx, uint64_t dt_code) {
-    if (dt_code == 1ULL) return rt_f16_to_f32(((const uint16_t *)(uintptr_t)ptr)[idx]);
-    if (dt_code == 2ULL) return rt_bf16_to_f32(((const uint16_t *)(uintptr_t)ptr)[idx]);
-    return ((const float *)(uintptr_t)ptr)[idx];
-}
-
-static inline void rt_plan_emb_st_fp(uint64_t ptr, int64_t idx, float v, uint64_t dt_code) {
-    if (dt_code == 1ULL) ((uint16_t *)(uintptr_t)ptr)[idx] = rt_f32_to_f16(v);
-    else if (dt_code == 2ULL) ((uint16_t *)(uintptr_t)ptr)[idx] = rt_f32_to_bf16(v);
-    else ((float *)(uintptr_t)ptr)[idx] = v;
-}
-
-__attribute__((unused))
-static void rt_cpu_emb_bag_multi_f32(const RtPlanEmbMultiDesc *d, int K) {
-    for (int ti = 0; ti < K; ++ti) {
-        const RtPlanEmbMultiDesc *t = &d[ti];
-        if (t->B <= 0 || t->D <= 0) continue;
-        bool mean = (t->flags & RT_PLAN_EMB_F_MEAN) != 0, hw = (t->flags & RT_PLAN_EMB_F_HAS_W) != 0;
-        bool i64 = (t->flags & RT_PLAN_EMB_F_IDX_I64) != 0, o64 = (t->flags & RT_PLAN_EMB_F_OFF_I64) != 0;
-        uint64_t p0_dt = (t->flags >> 4) & 3ULL, out_dt = (t->flags >> 6) & 3ULL, w_dt = (t->flags >> 8) & 3ULL;
-        for (int64_t b = 0; b < t->B; ++b) {
-            int64_t s = rt_po_rd_idx(t->p_offs, b, o64), e = rt_po_rd_idx(t->p_offs, b + 1, o64);
-            for (int64_t c = 0; c < t->D; ++c) {
-                float acc = 0.0f;
-                if (s >= 0 && e <= t->L && s < e) {
-                    for (int64_t p = s; p < e; ++p) {
-                        int64_t ix = rt_po_rd_idx(t->p_vals, p, i64);
-                        if (ix >= 0 && ix < t->V) {
-                            float v = rt_plan_emb_ld_fp(t->p0, ix * t->D + c, p0_dt);
-                            if (hw) v *= rt_plan_emb_ld_fp(t->p_w, p, w_dt);
-                            acc += v;
-                        }
-                    }
-                    if (mean && (e - s) > 1) acc *= (1.0f / (float)(e - s));
-                }
-                rt_plan_emb_st_fp(t->p_out, b * t->D + c, acc, out_dt);
-            }
-        }
+extern int64_t pml_emb_cpu(const void *d, int64_t dn, const void *p0, int64_t n0, const void *v, int64_t nv,
+                           const void *o, int64_t no, const void *w, int64_t nw, void *out, int64_t nout, int64_t bwd)
+    __attribute__((visibility("hidden")));
+/* CPU EMB_BAG_MULTI / EMB_BAG_BWD_MULTI reference: the bit-exact Alien-S leaf (rt_plan_multi_leaves.aln) per table,
+ * bounded by the p0 / vals / offs / w / out slot byte sizes the validation loop records in rsv[0..4]. */
+static inline bool rt_cpu_emb_multi(const RtPlanEmbMultiDesc *d, int k, bool bwd) {
+    for (int t = 0; t < k; ++t, ++d) {
+        const int64_t *n = (const int64_t *)d->rsv;
+        if (pml_emb_cpu(d, (int64_t)sizeof(*d), (const void *)(uintptr_t)d->p0, n[0],
+                        (const void *)(uintptr_t)d->p_vals, n[1], (const void *)(uintptr_t)d->p_offs, n[2],
+                        (const void *)(uintptr_t)d->p_w, n[3], (void *)(uintptr_t)d->p_out, n[4], bwd) != 1)
+            return false;
     }
-}
-
-__attribute__((unused))
-static void rt_cpu_emb_bag_bwd_multi_f32(const RtPlanEmbMultiDesc *d, int K) {
-    for (int ti = 0; ti < K; ++ti) {
-        const RtPlanEmbMultiDesc *t = &d[ti];
-        bool mean = (t->flags & RT_PLAN_EMB_F_MEAN) != 0, hw = (t->flags & RT_PLAN_EMB_F_HAS_W) != 0;
-        bool i64 = (t->flags & RT_PLAN_EMB_F_IDX_I64) != 0, o64 = (t->flags & RT_PLAN_EMB_F_OFF_I64) != 0;
-        uint64_t p0_dt = (t->flags >> 4) & 3ULL, w_dt = (t->flags >> 8) & 3ULL;
-        float *dtbl = (float *)(uintptr_t)t->p_out; /* exact f32 accumulators */
-        if (t->V > 0 && t->D > 0) memset(dtbl, 0, (size_t)t->V * (size_t)t->D * sizeof(float));
-        if (t->V <= 0 || t->D <= 0 || t->L <= 0 || t->B <= 0) continue;
-        for (int64_t b = 0; b < t->B; ++b) {
-            int64_t s = rt_po_rd_idx(t->p_offs, b, o64), e = rt_po_rd_idx(t->p_offs, b + 1, o64);
-            if (s < 0 || e > t->L || s >= e) continue;
-            float inv = (mean && (e - s) > 1) ? (1.0f / (float)(e - s)) : 1.0f;
-            for (int64_t p = s; p < e; ++p) {
-                int64_t ix = rt_po_rd_idx(t->p_vals, p, i64);
-                if (ix < 0 || ix >= t->V) continue;
-                float pw = hw ? rt_plan_emb_ld_fp(t->p_w, p, w_dt) : 1.0f;
-                for (int64_t c = 0; c < t->D; ++c) {
-                    float g = rt_plan_emb_ld_fp(t->p0, b * t->D + c, p0_dt);
-                    if (mean && (e - s) > 1) g *= inv;
-                    if (hw) g *= pw;
-                    dtbl[ix * t->D + c] += g;
-                }
-            }
-        }
-    }
-}
-
-__attribute__((unused))
-static void rt_cpu_rwad_multi_f32(const RtPlanRwadMultiDesc *d, int K, const uint8_t *state_buf,
-                                  float lr, float eps, float wd) {
-    bool has_wd = (wd != 0.0f);
-    for (int ti = 0; ti < K; ++ti) {
-        const RtPlanRwadMultiDesc *t = &d[ti];
-        if (t->V <= 0 || t->D <= 0) continue;
-        bool is_f16 = (t->flags & RT_PLAN_RWAD_F_F16_SR) != 0;
-        float lr_eff = lr;
-        if (state_buf && (t->flags & RT_PLAN_RWAD_F_LR_STATE)) {
-            double l64 = 0.0;
-            memcpy(&l64, state_buf + 88, 8);
-            lr_eff = (float)l64;
-        }
-        uint32_t sr_step = (state_buf && is_f16) ? (uint32_t)w7_po_rwad_sr_step(state_buf, 256) : 0u;
-        const float *g = (const float *)(uintptr_t)t->p_g;
-        float *acc = (float *)(uintptr_t)t->p_acc;
-        float *wf32 = (float *)(uintptr_t)t->p_w;
-        uint16_t *wf16 = (uint16_t *)(uintptr_t)t->p_w;
-        uint32_t k0 = (uint32_t)t->sr_seed, k1 = (uint32_t)(t->sr_seed >> 32) ^ UINT32_C(0x52574144);
-        for (int64_t r = 0; r < t->V; ++r) {
-            float ls[32] = { 0 };
-            bool any_nz = false;
-            int64_t base = r * t->D;
-            for (int64_t c = 0; c < t->D; ++c) {
-                float gv = g[base + c];
-                if (gv != 0.0f) any_nz = true;
-                float ge = has_wd ? (gv + wd * (is_f16 ? rt_f16_to_f32(wf16[base + c]) : wf32[base + c])) : gv;
-                ls[c & 31] += ge * ge;
-            }
-            for (int s = 16; s >= 1; s >>= 1)
-                for (int l = 0; l < 32; ++l)
-                    if (l < (l ^ s)) ls[l] = ls[l ^ s] = ls[l] + ls[l ^ s];
-            float sum_sq = ls[0];
-            if (!has_wd && !any_nz) continue;
-            float av = acc[r];
-            if (sum_sq != 0.0f) {
-                av += sum_sq / (float)t->D;
-                acc[r] = av;
-            }
-            float dn = sqrtf(av) + eps, sc = lr_eff / dn;
-            bool fast_sc = isfinite(sc) && (lr_eff == 0.0f || sc != 0.0f);
-            for (int64_t c = 0; c < t->D; ++c) {
-                float gv = g[base + c], wv = is_f16 ? rt_f16_to_f32(wf16[base + c]) : wf32[base + c];
-                float ge = has_wd ? (gv + wd * wv) : gv;
-                float wn = wv - (fast_sc ? (ge * sc) : (lr_eff * (ge / dn)));
-                if (is_f16)
-                    wf16[base + c] = rt_plan_f32_to_f16_sr(wn, rt_plan_philox4x32_u32((uint32_t)c, (uint32_t)r,
-                                                           (uint32_t)((uint64_t)r >> 32), sr_step, k0, k1));
-                else wf32[base + c] = wn;
-            }
-        }
-    }
+    return true;
 }
 
 #endif /* !RT_CUDA_PLAN_OPS_PTX_ONLY */

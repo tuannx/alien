@@ -253,14 +253,16 @@
                     (not (null (xa-cmod-xcmdbg new-cmod))))))
         (list opt (xa-par-reset-code new-cmod) (car vdr) (cdr vdr))))))
 
-;; Stream checked non-top user definitions sequentially, retaining max frame claim + `-g` debug marker metadata.
-(def- xa-acr-c-compile-user-fns-seq (funcs fn-lbl-map data-map cmod o2-p preempt-p target sst mf dbg-drops dbg-refs)
+;; Compile checked non-top user defs sequentially: streams onto `sst` when non-nil, else collects IR lists in `irs`.
+(def- xa-acr-c-compile-user-fns-seq (funcs fn-lbl-map data-map cmod o2-p preempt-p target sst irs mf dbg-drops dbg-refs)
   (if (null funcs)
-    (list cmod sst mf dbg-drops dbg-refs)
+    (list cmod (if (null sst) (reverse irs) sst) mf dbg-drops dbg-refs)
     (let* ((r (xa-acr-c-compile-one (car funcs) fn-lbl-map data-map cmod o2-p preempt-p target))
            (ir (nth 0 r)))
       (xa-acr-c-compile-user-fns-seq (cdr funcs) fn-lbl-map data-map (nth 1 r) o2-p preempt-p target
-        (xa-stream-add-fn-ir-user ir 4194304 sst) (xa-acr-c-max-frame mf ir)
+        (if (null sst) nil (xa-stream-add-fn-ir-user ir 4194304 sst))
+        (if (null sst) (cons ir irs) nil)
+        (xa-acr-c-max-frame mf ir)
         (if (null (nth 2 r)) dbg-drops (xa-rev-prepend (nth 2 r) dbg-drops))
         (if (null (nth 3 r)) dbg-refs (xa-rev-prepend (nth 3 r) dbg-refs))))))
 
@@ -343,6 +345,8 @@
         (if (null crfs) refs (xa-rev-prepend crfs refs))))))
 
 ;; Compile and post-RA verify non-top user functions using parallel pmap-vec workers when >= 16 functions exist.
+;; Streams/merges onto `sst` when non-nil (`(list cmod sst mf drops refs)`); when `sst` is nil, returns precompiled
+;; `(list kind payload cmod-next mf drops refs pa-mask)` for exact `_pa` trampoline discovery before Stage 2.
 (def- xa-acr-c-compile-user-fns (funcs mod-data fn-lbl-map data-map cmod o2-p preempt-p sst mf)
   (let ((cmod (xa-pgo-cmod-with-noguard cmod funcs)) (n-fns (xa-list-len funcs)))
     (if (and (>= n-fns 16) (null (xa-cmod-sandbox-p cmod)))
@@ -352,19 +356,18 @@
              (id0 (xa-cmod-xcmid cmodp))
              (tasks (xa-pgo-split-chunks-or-rr funcs nworkers id0 10000000 cmodw fn-lbl-map data-map o2-p preempt-p (xa-cmod-pgo cmodp)))
              (res-vec (pmap-vec xa-acr-c-par-compile-user-chunk tasks))
-             (meta (xa-acr-c-fold-chunk-meta res-vec 0 (vec-len res-vec) mf nil nil))
-             (pos0 (car sst))
-             (pad0 (if o2-p (xa-align64-pad pos0) (xa-align32-pad pos0)))
-             (pos0a (fx+ pos0 pad0))
-             (acc0a (xa-push-nops pad0 (nth 2 sst)))
-             (merged (xa-par-merge-chunks-opts res-vec 0 cmodp 4194304 pos0a (nth 1 sst) acc0a
-                       (xa-cmod-xcmcold cmodp) (xa-cmod-xcmsyms cmodp) (xa-cmod-xcmsymord cmodp)
-                       (xa-cmod-xcmstrs cmodp) (xa-cmod-xcmstrord cmodp)
-                       (xa-cmod-xcmbigs cmodp) (xa-cmod-xcmbigord cmodp)
-                       (xa-cmod-xcmquos cmodp) (xa-cmod-xcmdata cmodp) t)))
-        (list (car merged) (cdr merged) (nth 0 meta) (nth 1 meta) (nth 2 meta)))
-      (xa-acr-c-compile-user-fns-seq funcs fn-lbl-map data-map cmod o2-p preempt-p
-        (xa-air-ra-target-x64) sst mf nil nil))))
+             (meta (xa-acr-c-fold-chunk-meta res-vec 0 (vec-len res-vec) mf nil nil)))
+        (if (null sst)
+          (list 'par res-vec (xa-cmod-upd cmodp :id (+ id0 (* (+ nworkers 1) 10000000)))
+            (nth 0 meta) (nth 1 meta) (nth 2 meta) (xa-m4b-chunks-fpx-pa-mask res-vec nil))
+          (let ((merged (xa-air-par-merge-chunks res-vec cmodp sst o2-p)))
+            (list (car merged) (cdr merged) (nth 0 meta) (nth 1 meta) (nth 2 meta)))))
+      (let ((sr (xa-acr-c-compile-user-fns-seq funcs fn-lbl-map data-map cmod o2-p preempt-p
+                  (xa-air-ra-target-x64) sst nil mf nil nil)))
+        (if (null sst)
+          (list 'seq (nth 1 sr) (xa-cmod-upd (nth 0 sr) :code nil) (nth 2 sr) (nth 3 sr) (nth 4 sr)
+            (xa-be-x64-irs-fpx-pa-mask (nth 1 sr) 0))
+          sr)))))
 
 ;; Compile shaken optional ACR runtime routines in parallel via pmap-vec when >= 16 routines survive.
 (def- xa-acr-c-compile-opt-fns (opt-fns opt-data merged-lbls opt-dm cmod0d sst2)
@@ -687,11 +690,11 @@
 ;; ACR front half honoring `--caps` (caps-str, "all" when unrestricted), `--check-contracts` and `-g` (dbg: the module's
 ;; `:dbg` value). Default options take `xa-acr-front` unchanged (byte-identical builds); otherwise the module is
 ;; prepared with the static capability check and contract flags, flagged `:dbg`, and runs the canonical front half.
-;; ACR front options with optional inline opt-notes (`on-p`) and fail-closed PGO loading.
-(def xa-acr-front-opts-on (forms o2-p preempt-p jit-msg caps-str contracts dbg on-p) (!jit !io !fs !try)
+;; ACR front options with explicit AIR target attr `tattr`, optional inline opt-notes (`on-p`), and fail-closed PGO.
+(def xa-acr-front-opts-tgt-on (forms o2-p preempt-p jit-msg caps-str contracts dbg on-p tattr) (!jit !io !fs !try)
   (let ((pgo (xa-cli-pgo-load-checked (eq o2-p t) preempt-p 'no-verify)))
     (if (and (equal caps-str "all") (null contracts) (null dbg))
-      (xa-acr-front-pgo-on forms o2-p preempt-p jit-msg on-p pgo)
+      (xa-acr-front-pgo-tgt-on forms o2-p preempt-p jit-msg on-p pgo tattr)
       (let* ((shk (not (xa-cli-no-shake-p)))
              (cmod00 (xa-air-prep-cmod-opts-pgo forms caps-str shk nil t o2-p contracts nil t pgo))
              (cmod01 (if (null dbg) cmod00 (xa-cmod-upd cmod00 :dbg dbg)))
@@ -701,7 +704,7 @@
              (n-f0 (fx+ (xa-list-len (xa-cmod-xcmfunord cmod0)) (xa-list-len (xa-cmod-xcmtops cmod0))))
              (par-p (and (null (xa-cmod-sandbox-p cmod0)) (null (xa-cmod-caps cmod0)) (fx>= n-f0 160)
                          (null (xa-air-wproof-module-proposals-p cmod0)) (not (xa-pgo-active-p (xa-cmod-pgo cmod0)))))
-             (lw (xa-acr-c-front-lower cmod0 top-fn (xa-air-build-fn-lbl-map cmod0 top-fn) par-p))
+             (lw (xa-acr-c-front-lower cmod0 top-fn (xa-air-build-fn-lbl-map cmod0 top-fn) par-p tattr))
              (cmod0b (nth 1 lw))
              (lmod (nth 3 lw)))
         (if (xa-air-rt-mod-uses-jit-p lmod)
@@ -709,12 +712,16 @@
           (let ((pr (xa-acr-audit-and-rewrite-mod lmod cmod0b (xa-air-rt-collect-bclo-refs lmod cmod0b) preempt-p)))
             (list top-fn (nth 0 lw) cmod0b (nth 2 lw) (nth 0 pr) (nth 1 pr) (nth 2 pr))))))))
 
+;; Backward-compatible x86-64 wrapper over `xa-acr-front-opts-tgt-on`.
+(def xa-acr-front-opts-on (forms o2-p preempt-p jit-msg caps-str contracts dbg on-p) (!jit !io !fs !try)
+  (xa-acr-front-opts-tgt-on forms o2-p preempt-p jit-msg caps-str contracts dbg on-p "tgt-x64-sysv"))
+
 ;; Wrapper over `xa-acr-front-opts-on` with opt-notes disabled.
 (def xa-acr-front-opts (forms o2-p preempt-p jit-msg caps-str contracts dbg) (!jit !io !fs !try)
   (xa-acr-front-opts-on forms o2-p preempt-p jit-msg caps-str contracts dbg nil))
 
-;; Lowering step of the canonical ACR front half.
-(def- xa-acr-c-front-lower (cmod0 top-fn fn-lbl-map0 par-p)
+;; Lowering step of the canonical ACR front half (stamping `tattr` onto AIR functions before H/L opt).
+(def- xa-acr-c-front-lower (cmod0 top-fn fn-lbl-map0 par-p tattr)
   (if par-p
     (let ((sr (xa-air-l-scan-cmod cmod0 top-fn nil)))
       (if (xa-air-err-p sr)
@@ -723,7 +730,7 @@
                (defs (nth 1 (cdr sr)))
                (n-defs (xa-list-len defs))
                (tasks (xa-air-split-chunks-loop defs 0 8 (/ n-defs 8) (mod n-defs 8) 0 1000000 (nth 0 (cdr sr)) top-fn
-                        (xa-air-l-cmod-pure-clo-p cmod0 t) on-p nil nil))
+                        (xa-air-l-cmod-pure-clo-p cmod0 t) on-p tattr nil))
                (mpr (xa-air-merge-lower-chunks-on (pmap-vec xa-air-m4b-par-vhl-chunk tasks) 0 nil nil on-p nil))
                (lfuncs (if on-p (nth 0 mpr) (car mpr)))
                (mdata (if on-p (nth 1 mpr) (cdr mpr)))
@@ -736,8 +743,9 @@
                 (xa-air-mk-mod "module" mdata lfuncs (list "target-independent"))))))
     (let* ((on-p (xa-on-cmod-on-p cmod0))
            (lr (xa-air-l-lower-mod-cmod-opts cmod0 top-fn (list "module" t nil)))
-           (hmod (xa-air-hmod-apply-no-shake (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)) cmod0))
-           (rlmod (xa-air-opt-compile-hmod-cw-on-pgo nil hmod nil nil on-p (xa-cmod-pgo cmod0)))
+           (hmod0 (xa-air-hmod-apply-no-shake (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)) cmod0))
+           (hmod (if (stringp tattr) (xa-obj-add-fn-attr-mod hmod0 tattr) hmod0))
+           (rlmod (xa-air-opt-compile-hmod-cw-on-pgo-prof nil hmod nil nil on-p (xa-cmod-pgo cmod0) (xa-cmod-rmv-opt-prof cmod0)))
            (lmod (xa-on-v rlmod on-p))
            (lfuncs (xa-air-mod-funcs lmod))
            (cmod0s (xa-air-filter-shaken-funord cmod0 (xa-air-mod-funcs hmod) lfuncs))
@@ -769,7 +777,7 @@
 ;; Link the shaken stock runtime for an x86-64 ACR ELF, routing rt_gc_entry to ACR's pooled rt_acr_gc_run.
 ;; ACR rejects JIT and sandbox modes at compile time (`TC[320]` is always 0), so `'nonjit` strips unreachable
 ;; JIT evacuation (`rt_w2s_jev_*`), sandbox slow paths, and the full sandbox trampoline with zero-stub aliases.
-(def- xa-acr-c-stage2-rt (u-refs cmod0b bclo-refs0)
+(def- xa-acr-c-stage2-rt (u-refs cmod0b bclo-refs0 pa-mask)
   (let* ((bclo-tbl (xa-air-rt-bclo-table))
          (index (xa-comp-tmpl-index (xa-air-m4b-tmpl-texts)))
          (raw (xa-air-m4b-select-rt-raw-prep u-refs cmod0b nil bclo-refs0 nil bclo-tbl index nil 'nonjit))
@@ -781,7 +789,9 @@
          ;; and `fxand -17` explicitly clears bit 16 (`full-sb-jit`).
          (tramp (xa-acr-c-gc-run-gate-x64
                   (xa-air-m4b-trampoline-ir-mask
-                    (fxand (fxor (xa-air-m4b-tramp-mask-from-kept cli-main-p (nth 4 raw) u-refs bclo-refs0) 143370) -17))
+                    (fxand (fxor (xa-air-m4b-tramp-mask-from-kept cli-main-p (nth 4 raw) u-refs bclo-refs0)
+                                 (fxor 143370 pa-mask))
+                           -17))
                   t nil nil nil))
          (sst1a (xa-stream-add-ir tramp 4194304 (xa-stream-new (xa-elf-code-off) nil)))
          (stubs (xa-air-m4b-nonjit-stubs-ir (nth 4 raw)))
@@ -860,7 +870,19 @@
                   (u-refs1 (xa-acr-drop-stash-refs (xa-air-rt-shake-scan-mod-fns opt-fns u-refs0) nil))
                   (asm-refs (xa-acr-rt-stock-asm-refs))
                   (u-refs (if (null asm-refs) u-refs1 (xa-append-fast asm-refs u-refs1)))
-                  (s2 (xa-acr-c-stage2-rt u-refs cmod0b bclo-refs1))
+                  ;; Precompile user + top functions ONLY when `-O2` non-`-Os` has scalar soft-FMA refs; else stream directly.
+                  (f-sp0 (xa-air-split-top-fn user-lfuncs top-fn (xa-cmod-xcmfuns cmod0b) nil nil))
+                  (f-sp (cons (xa-pgo-order-air-fns (car f-sp0) (xa-cmod-pgo cmod0b) nil) (cdr f-sp0)))
+                  (need-pa (and (xa-be-x64-need-pa-precompile-p cmod0b nil nil) (xa-be-x64-refs-have-soft-fma-p u-refs)))
+                  (tpr-pre (if need-pa
+                             (xa-acr-c-compile-top-fns (cdr f-sp) fn-lbl-map data-map cmod0b o2-p preempt-p (xa-air-ra-target-x64) nil 0 nil nil)
+                             nil))
+                  (upre (if need-pa
+                          (xa-acr-c-compile-user-fns (car f-sp) (xa-air-mod-data lmod1) fn-lbl-map data-map
+                            (xa-cmod-upd (nth 0 tpr-pre) :code nil) o2-p preempt-p nil (nth 2 tpr-pre))
+                          nil))
+                  (pa-mask (if need-pa (fxor (xa-be-x64-irs-fpx-pa-mask (nth 1 tpr-pre) 0) (nth 6 upre)) 0))
+                  (s2 (xa-acr-c-stage2-rt u-refs (if need-pa (nth 2 upre) cmod0b) bclo-refs1 pa-mask))
                   (cmod0d (nth 0 s2))
                   (sst2 (nth 1 s2))
                   (bclo-refs (nth 2 s2))
@@ -873,28 +895,32 @@
                   (st-ir (if has-st-take (xa-append-fast st-ir0 (xa-norm-insts '(("label" "rt_b_recv_stash_take") ("jmp" "rt_acr_recv_stash_take")))) st-ir0))
                   (asm-live (xa-append-fast st-ir (xa-acr-shake-asm asm-norm 0 shaken)))
                   (sst-opt (if (null asm-live) sst-opt0 (xa-stream-add-ir asm-live 4194304 sst-opt0)))
-                  ;; Stage 3: compile user functions (split top-init, parallel workers), verify post-RA CFG, emit init & ELF.
-                  (f-sp0 (xa-air-split-top-fn user-lfuncs top-fn (xa-cmod-xcmfuns cmod-opt) nil nil))
-                  (f-sp (cons (xa-pgo-order-air-fns (car f-sp0) (xa-cmod-pgo cmod-opt) nil) (cdr f-sp0)))
-                  (fpr (xa-acr-c-compile-user-fns (car f-sp) (xa-air-mod-data lmod1) fn-lbl-map data-map cmod-opt o2-p preempt-p sst-opt 0))
-                  (cmod1 (xa-cmod-upd (nth 0 fpr) :code nil))
-                  (sst3 (nth 1 fpr))
-                  (tpr (xa-acr-c-compile-top-fns (cdr f-sp) fn-lbl-map data-map cmod1 o2-p preempt-p (xa-air-ra-target-x64) nil (nth 2 fpr) nil nil))
-                  (ipr (xa-air-m4b-compile-init-program (nth 0 tpr) top-fn sst3))
-                  (modf (car ipr))
-                  (sstf (xa-air-stream-irs (nth 1 tpr) (cdr ipr)))
+                  ;; Stage 3: merge precompiled FMA user code OR stream directly (0 buffering when `_pa` is disabled/unused).
+                  (s3 (if need-pa
+                        (let* ((u-mer (if (eq (nth 0 upre) 'par)
+                                        (xa-air-par-merge-chunks (nth 1 upre) cmod-opt sst-opt o2-p)
+                                        (cons cmod-opt (xa-air-stream-irs (nth 1 upre) sst-opt))))
+                               (ipr (xa-air-m4b-compile-init-program (xa-cmod-upd (car u-mer) :code nil) top-fn (cdr u-mer))))
+                          (list (car ipr) (xa-air-stream-irs (nth 1 tpr-pre) (cdr ipr)) (nth 3 upre)
+                            (xa-append-fast (nth 4 upre) (nth 3 tpr-pre)) (xa-append-fast (nth 5 upre) (nth 4 tpr-pre))))
+                        (let* ((flm-s (put fn-lbl-map 'xa-no-pa-fpx t))
+                               (fpr (xa-acr-c-compile-user-fns (car f-sp) (xa-air-mod-data lmod1) flm-s data-map cmod-opt o2-p preempt-p sst-opt 0))
+                               (tpr (xa-acr-c-compile-top-fns (cdr f-sp) flm-s data-map (xa-cmod-upd (nth 0 fpr) :code nil)
+                                      o2-p preempt-p (xa-air-ra-target-x64) nil (nth 2 fpr) nil nil))
+                               (ipr (xa-air-m4b-compile-init-program (nth 0 tpr) top-fn (nth 1 fpr))))
+                          (list (car ipr) (xa-air-stream-irs (nth 1 tpr) (cdr ipr)) (nth 2 tpr)
+                            (xa-append-fast (nth 3 fpr) (nth 3 tpr)) (xa-append-fast (nth 4 fpr) (nth 4 tpr))))))
+                  (modf (nth 0 s3))
+                  (sstf (nth 1 s3))
                   (bclo-refs-f (xa-air-m4b-merge-bclos bclo-refs (xa-air-rt-collect-bclo-refs nil modf)))
                   (rtdata0 (xa-air-m4b-rt-data-opts-otel bclo-refs-f nil (xa-cmod-otel-p cmod0b)))
                   ;; The green-stack guard margin covers the largest compiled user frame (top-init included).
-                  (mf (nth 2 tpr))
+                  (mf (nth 2 s3))
                   (data-split (xa-acr-uring-split-data data-norm))
                   (rtdata (xa-append-fast rtdata0
                             (cons (list (xa-op-id "align8")) (xa-acr-c-patch-max-frame (car data-split) mf nil))))
                   (udata (xa-append-fast (xa-build-user-data modf) (cdr data-split)))
-                  (_dbg-ok (xa-acr-c-check-elf-scope-dbg
-                             (xa-append-fast (nth 3 fpr) (nth 3 tpr))
-                             (xa-append-fast (nth 4 fpr) (nth 4 tpr))
-                             (nth 1 sst-opt) sstf rtdata udata)))
+                  (_dbg-ok (xa-acr-c-check-elf-scope-dbg (nth 3 s3) (nth 4 s3) (nth 1 sst-opt) sstf rtdata udata)))
              (xa-dwarf-finish-elf modf sstf rtdata udata nil))))))))
 
 ;;; ============================================================================
@@ -1338,7 +1364,11 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
                   (modf (car ipr))
                   (init-ir (cdr ipr))
                   (bclo-refs (xa-air-m4b-merge-bclos bclo-refs3 (xa-air-rt-collect-bclo-refs nil modf)))
-                  (t0 (xa-air-m4b-tramp-clo-ir-opts nil t))
+                  (t0a (xa-air-m4b-tramp-clo-ir-opts nil t))
+                  (pa-mask (if (and (xa-be-x64-need-pa-precompile-p cmod0b nil nil) (xa-be-x64-refs-have-soft-fma-p u-refs))
+                             (xa-be-x64-irs-fpx-pa-mask u-irs (xa-be-x64-irs-fpx-pa-mask opt-irs 0))
+                             0))
+                  (t0 (xa-air-m4b-tramp-fpx-pa-onto t0a pa-mask))
                   (t1a (xa-air-m4b-tramp-try-unwind-ir-td-ext t0 t (or lib-p has-ffi) otel-p))
                   (t1 (if (xa-sb-has-p "rt_b_unwind_protect" rt-vis)
                         (xa-air-m4b-tramp-up-ir-td-ext t1a t (or lib-p has-ffi) otel-p)

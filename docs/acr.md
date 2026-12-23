@@ -375,7 +375,7 @@ Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/
 - **AArch64 ([QEMU runner](../tests/acr/run-acr-a64-tests.aln)):** Dedicated QEMU user-mode matrix covering core, library, reactor, UDP-multishot/`SEND_ZC`, TCP hazard-pin, and grouped hook-rejection checks.
 - **Reload, codec & slab-churn regressions ([`t_hunt_acr_w3`](../tests/acr/t_hunt_acr_w3.aln), both runners):** covers [`lib/acr_reload.aln`](../lib/acr_reload.aln) closures, bounded `grpc-format-timeout`, XAO/codec fuzzing, QoS/transfer edge cases, and slab TC churn under `--gc-size 65536`, `ALIEN_ACR_TC_CACHE=2`, `ALIEN_ACR_SIM_SEED`, and `ALIEN_ACR_SIM_TC_OOM=1` ([`SlabDetachment.lean`](../bench/verify/acr/SlabDetachment.lean)).
 - **Lean 4 formal verification (`make verify-acr`, wired into `make verify`):**
-  - **19** proof files under [`bench/verify/acr/`](../bench/verify/acr/) prove **1,774 public (1,949 total) machine-checked theorems**:
+  - **19** proof files under [`bench/verify/acr/`](../bench/verify/acr/) prove **1,774 public (2,053 total) machine-checked theorems**:
     - Core & scheduling: `A64PreemptSafe.lean`, `ChaseLevDequeSafety.lean`, `PreemptSafe.lean`, `DirectHandoff.lean`, `SlabDetachment.lean`, `GcSemiSpaceSafety.lean`, `DirtyIoOffloadSafety.lean`, `LifecycleWave2Safety.lean`.
     - Protocols & networking: `AcrProtocols.lean`, `CrdtSec.lean`, `QuicH2Safety.lean`, `RaftSafety.lean`, `RaftWalMembershipSafety.lean`, `SessionSafety.lean`, `UringPbufSafety.lean`, `UringSendZcSafety.lean`.
     - Pruning, pools & HTTP/3: `TemplateDeltaLaneSafety.lean`, `TreeShakePoolSafety.lean`, `AdaptiveNurseryEpollH3Safety.lean`.

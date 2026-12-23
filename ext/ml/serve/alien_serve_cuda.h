@@ -158,7 +158,7 @@ AsEngine* as_engine_create(
     const char* model_dir,
     float       gpu_mem_util,     /* e.g. 0.90 */
     int32_t     max_kv_blocks,    /* 0 = auto from gpu_mem_util */
-    int32_t     enable_graphs,    /* 1 = decode CUDA graphs (legacy only; pure lib rejects != 0) */
+    int32_t     enable_graphs,    /* must be 0: != 0 is rejected (NULL) until graph-capture certification */
     AsModelInfo* out_info
 );
 void as_engine_destroy(AsEngine* eng);
@@ -240,7 +240,7 @@ int64_t as_ffi_spec_get_accepted_tok(int64_t handle, int64_t slot, int64_t idx);
 typedef struct {
     uint32_t struct_size;          /* Must equal sizeof(AsTpConfig) */
     uint32_t abi_version;          /* Must equal AS_TP_ABI_VERSION (1) */
-    int32_t  tp_size;              /* v1 admits strictly {1, 2} */
+    int32_t  tp_size;              /* Pure-Alien engine: strictly 1 */
     int32_t  transport_mode;       /* AS_TP_TRANSPORT_{AUTO,P2P,HOST,DMA} */
     int32_t  enable_mb_overlap;    /* Tri-state: -1=auto, 0=disabled, 1=enabled */
     int32_t  num_device_ids;       /* 0 = auto [0..tp_size-1], else must equal tp_size */
@@ -337,7 +337,7 @@ int32_t as_engine_test_sample_rows(
 /* Clear a retired/preempted/aborted seq_slot from host block-table mirror & decrement phys_ref */
 int32_t as_engine_clear_seq_slot(AsEngine* eng, int32_t seq_slot);
 
-/* Flat-int64 FFI helpers for Pure-Alien (.aln) TP=2 control plane */
+/* Flat-int64 FFI helpers for the Pure-Alien (.aln) TP control plane (tp_size 1) */
 int64_t as_ffi_create_tp(
     const char* model_dir,
     int64_t     mem_util_milli,

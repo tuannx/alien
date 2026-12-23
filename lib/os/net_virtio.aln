@@ -1,0 +1,1513 @@
+;;; lib/os/net_virtio.aln -- AlienNet virtio/HAL frame driver, K12 completion protocol, teardown & T1 service loop.
+;;;
+;;; Effectful frame-driver module for native and native-vmm backends; imports ONLY os.sys, os.net_abi,
+;;; os.access, os.net_l2l3, os.net_core_state, os.net_core, os.net_core_ifc, os.net_core_t1,
+;;; os.fs_store, os.fs_core, and result (ZERO crypto*, ZERO dns, ZERO http*, ZERO os.net_flow, ZERO acr_*).
+;;; Specification: docs/ALIEN-OS-NETWORKING-DESIGN.md Sections 2.3, 2.4, 6.6, 7.1-7.5, 13.1, Appendix A.3.3, A.6.
+
+(module os.net_virtio
+  (export
+    ;; Static frame-driver, aperture, and platform constants (Sections 7.1, 7.3, Appendix A.6)
+    VIRTIO-RX-PREFIX VIRTIO-RX-SPAN VIRTIO-TX-PREFIX
+    HAL-RX-PREFIX HAL-RX-SPAN HAL-TX-PREFIX
+    DMA-BUF-CAP DMA-PAGE-SIZE
+    NATIVE-VMM-APERTURE-BASE NATIVE-VMM-APERTURE-SIZE
+    NATIVE-VMM-RING-ENTRIES NATIVE-VMM-RX-BUFS NATIVE-VMM-TX-BUFS
+    T1-RX-BUFS T1-TX-BUFS
+    VIRTIO-DRIVER-ID-MIN VIRTIO-DRIVER-ID-MAX
+    VIRTIO-NET-HDR-FLAGS-NONE VIRTIO-NET-HDR-GSO-NONE
+    VIRTIO-STATUS-RESET VIRTIO-STOP-TIMEOUT-MS VIRTIO-WATCHDOG-MS
+    QUEUE-KIND-RX QUEUE-KIND-TX
+    DRIVER-ROW-RING3 DRIVER-ROW-T1-KERNEL
+    BACKEND-KIND-VIRTIO BACKEND-KIND-HAL
+    ;; Structs
+    DmaBufEntry make-dmabufentry dmabufentry-p
+    dmabufentry-buf-id dmabufentry-queue-kind dmabufentry-gen dmabufentry-state
+    dmabufentry-iova dmabufentry-posted-len dmabufentry-device-backed
+    dmabufentry-fenced dmabufentry-lost dmabufentry-tlb-shootdown-acked
+    dmabufentry-backing-bytes dmabufentry-owner-ep-idx dmabufentry-is-arp
+    VirtioDesc make-virtiodesc virtiodesc-p
+    virtiodesc-ifc-epoch virtiodesc-queue-kind virtiodesc-buf-id virtiodesc-gen
+    virtiodesc-iova virtiodesc-len virtiodesc-bytes
+    VirtioDriverState make-virtiodriverstate virtiodriverstate-p
+    virtiodriverstate-ifc-id virtiodriverstate-ifc-epoch virtiodriverstate-backend-kind
+    virtiodriverstate-rx-prefix virtiodriverstate-rx-span virtiodriverstate-tx-prefix
+    virtiodriverstate-non-coherent virtiodriverstate-dma-sync-present
+    virtiodriverstate-dma-sync-cpu-calls virtiodriverstate-dma-sync-dev-calls
+    virtiodriverstate-rx-bufs virtiodriverstate-tx-bufs
+    virtiodriverstate-rx-order virtiodriverstate-tx-order
+    virtiodriverstate-tx-free-credits virtiodriverstate-tx-max-credits
+    virtiodriverstate-queue-live virtiodriverstate-retiring
+    virtiodriverstate-ring-faulted virtiodriverstate-fault-reason
+    virtiodriverstate-private-rx-copy virtiodriverstate-posted-descs
+    VirtioPostResult make-virtiopostresult virtiopostresult-p
+    virtiopostresult-ok virtiopostresult-code virtiopostresult-drv virtiopostresult-desc
+    VirtioRxCompResult make-virtiorxcompresult virtiorxcompresult-p
+    virtiorxcompresult-kind virtiorxcompresult-code virtiorxcompresult-drv
+    virtiorxcompresult-event virtiorxcompresult-repost-desc virtiorxcompresult-ring-fault
+    VirtioTxCompResult make-virtiotxcompresult virtiotxcompresult-p
+    virtiotxcompresult-kind virtiotxcompresult-code virtiotxcompresult-drv
+    virtiotxcompresult-event virtiotxcompresult-owner-ep-idx
+    virtiotxcompresult-is-arp virtiotxcompresult-ring-fault
+    ApertureRegion make-apertureregion apertureregion-p
+    apertureregion-name apertureregion-base apertureregion-size apertureregion-broker-other
+    PlatformConfig make-platformconfig platformconfig-p
+    platformconfig-driver-row platformconfig-profile platformconfig-backend
+    platformconfig-virtio-access-platform platformconfig-iommu-enabled
+    platformconfig-irq-remapping platformconfig-driver-id
+    platformconfig-pcie-passthrough platformconfig-ats-disabled platformconfig-acs-enabled
+    platformconfig-kernel-linked platformconfig-pool-only platformconfig-board-qualified
+    platformconfig-non-coherent platformconfig-dma-sync-present
+    platformconfig-pre-dma-oversize-drop platformconfig-tx-comp-or-drain-bound
+    platformconfig-hal-nonwait-credit platformconfig-is-hal-backend
+    TeardownAck make-teardownack teardownack-p
+    teardownack-irq-drained teardownack-driver-stopped teardownack-tlb-shootdown-acked
+    teardownack-device-status-zero teardownack-flr-ok teardownack-iotlb-invalidated
+    teardownack-hw-hal-present teardownack-fenced-rx-ids teardownack-lost-rx-ids
+    teardownack-fenced-tx-ids teardownack-lost-tx-ids teardownack-is-t1 teardownack-is-native-vmm
+    TeardownResult make-teardownresult teardownresult-p
+    teardownresult-ok teardownresult-code teardownresult-broker teardownresult-ifc
+    teardownresult-tuple-tbl teardownresult-drv teardownresult-can-reinit
+    teardownresult-fs-quar-latched teardownresult-fs
+    T1ServiceState make-t1servicestate t1servicestate-p
+    t1servicestate-broker t1servicestate-t1 t1servicestate-ifc
+    t1servicestate-tuple-tbl t1servicestate-drv t1servicestate-last-tx-desc
+    t1servicestate-fs
+    T1ServiceRxResult make-t1servicerxresult t1servicerxresult-p
+    t1servicerxresult-kind t1servicerxresult-code t1servicerxresult-svc
+    t1servicerxresult-reply-desc
+    T1ServiceTxResult make-t1servicetxresult t1servicetxresult-p
+    t1servicetxresult-kind t1servicetxresult-code t1servicetxresult-svc
+    ;; Constructors and buffer helpers
+    virtio-state-new virtio-state-new-vmm virtio-state-new-vmm-cfg virtio-state-new-t1 hal-state-new
+    virtio-buf-reusable-p
+    ;; K12 Completion Protocol (Section 7.1)
+    virtio-find-free-tx-buf virtio-post-tx virtio-post-rx virtio-repost-rx
+    virtio-post-all-rx virtio-complete-rx virtio-complete-tx
+    ;; Aperture & Platform Qualification Checks (Sections 7.1, 7.3, 7.4)
+    virtio-build-vmm-regions virtio-check-vmm-aperture virtio-vmm-regions-match-canonical-p
+    virtio-check-platform-row
+    ;; Teardown & Lent-Buffer Disposition (Section 7.2, 13.1 item 6)
+    virtio-fault-teardown virtio-reclaim-fenced-buf
+    ;; Shared AlienFS Monotone Provenance Sync (Sections 0, 4.5, A.1)
+    virtio-sync-dom-prov-in virtio-sync-all-dom-prov-in virtio-sync-dom-prov-out
+    ;; T1 Synchronous Native UDP Service Loop (Sections 6.6, 7.1, 7.5, Appendix A.6)
+    virtio-t1-new virtio-t1-with-fs virtio-t1-open virtio-t1-send virtio-t1-on-tx-complete
+    virtio-t1-on-rx-complete virtio-t1-recv virtio-t1-poll virtio-t1-close virtio-t1-quiesce)
+
+  (import os.sys :as sys)
+  (import os.net_abi :as abi)
+  (import os.access :as acc-fs)
+  (import os.net_l2l3 :as l2)
+  (import os.net_core_state :as cs)
+  (import os.net_core :as core)
+  (import os.net_core_ifc :as ifc)
+  (import os.net_core_t1 :as t1)
+  (import os.fs_store :as fss)
+  (import os.fs_core :as fsc)
+  (import result :as res)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Static Frame-Driver, Aperture & Platform Constants (Sections 7.1, 7.3)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Virtio-net RX header prefix length in bytes (Section 7.1).
+  (def VIRTIO-RX-PREFIX () -> i64 12)
+  ;; Virtio-net posted RX descriptor span in bytes (12 + 1514, Section 7.1).
+  (def VIRTIO-RX-SPAN () -> i64 1526)
+  ;; Virtio-net TX zero header prefix length in bytes (Section 7.1).
+  (def VIRTIO-TX-PREFIX () -> i64 12)
+  ;; HW-HAL LinkBackend RX header prefix length in bytes (Section 7.1).
+  (def HAL-RX-PREFIX () -> i64 0)
+  ;; HW-HAL LinkBackend posted RX descriptor span in bytes (Section 7.1).
+  (def HAL-RX-SPAN () -> i64 1514)
+  ;; HW-HAL LinkBackend TX header prefix length in bytes (Section 7.1).
+  (def HAL-TX-PREFIX () -> i64 0)
+  ;; Backing DMA buffer capacity in bytes (2 buffers per 4 KiB page, Section 7.1, 7.3).
+  (def DMA-BUF-CAP () -> i64 1536)
+  ;; Hardware DMA page size in bytes (4 KiB).
+  (def DMA-PAGE-SIZE () -> i64 4096)
+  ;; Reference VMM DMA aperture base offset (G_NET + 0x1000, Section 7.3).
+  (def NATIVE-VMM-APERTURE-BASE () -> i64 4096)
+  ;; Reference VMM DMA aperture size in bytes (0x42000 = 66 pages, Section 7.3).
+  (def NATIVE-VMM-APERTURE-SIZE () -> i64 270336)
+  ;; Reference VMM split virtqueue entry count (Section 7.3).
+  (def NATIVE-VMM-RING-ENTRIES () -> i64 64)
+  ;; Reference VMM RX buffer count (32 pages at 2/page, Section 7.3).
+  (def NATIVE-VMM-RX-BUFS () -> i64 64)
+  ;; Reference VMM TX buffer count (32 pages at 2/page, Section 7.3).
+  (def NATIVE-VMM-TX-BUFS () -> i64 64)
+  ;; T1 static RX buffer count (Appendix A.6).
+  (def T1-RX-BUFS () -> i64 3)
+  ;; T1 static TX buffer count (Appendix A.6).
+  (def T1-TX-BUFS () -> i64 3)
+  ;; Minimum Ring-3 driver ID in the certified driver range (Sections 2.5, 7.1).
+  (def VIRTIO-DRIVER-ID-MIN () -> i64 32)
+  ;; Maximum Ring-3 driver ID in the certified driver range (Sections 2.5, 7.1).
+  (def VIRTIO-DRIVER-ID-MAX () -> i64 47)
+  ;; Virtio-net header flags value: no checksum offload (Section 7.1).
+  (def VIRTIO-NET-HDR-FLAGS-NONE () -> i64 0)
+  ;; Virtio-net header gso_type value: VIRTIO_NET_HDR_GSO_NONE (Section 7.1).
+  (def VIRTIO-NET-HDR-GSO-NONE () -> i64 0)
+  ;; Virtio device status reset value (VIRTIO_STATUS = 0, Section 7.2 step 3).
+  (def VIRTIO-STATUS-RESET () -> i64 0)
+  ;; Device stop / FLR polling timeout in milliseconds (Section 7.2 step 3).
+  (def VIRTIO-STOP-TIMEOUT-MS () -> i64 100)
+  ;; Driver watchdog interval in milliseconds (Section 7.2).
+  (def VIRTIO-WATCHDOG-MS () -> i64 500)
+  ;; Queue kind constant: RX queue.
+  (def QUEUE-KIND-RX () -> i64 0)
+  ;; Queue kind constant: TX queue.
+  (def QUEUE-KIND-TX () -> i64 1)
+  ;; Platform requirement row (a): Ring-3 hardware driver nic_drv (Section 7.1).
+  (def DRIVER-ROW-RING3 () -> i64 0)
+  ;; Platform requirement row (b): kernel-linked T1 frame driver (Sections 7.1, 7.4).
+  (def DRIVER-ROW-T1-KERNEL () -> i64 1)
+  ;; Frame-driver backend kind: virtio-net (rx-prefix = 12, rx-span = 1526).
+  (def BACKEND-KIND-VIRTIO () -> i64 0)
+  ;; Frame-driver backend kind: HW-HAL LinkBackend (rx-prefix = 0, rx-span = 1514).
+  (def BACKEND-KIND-HAL () -> i64 1)
+
+  ;; Profile ID for T1 (matches os.net_profiles PROFILE-T1 without importing it).
+  (def- PROFILE-T1-ID () -> i64 1)
+  ;; Backend ID for native (matches os.net_profiles BACKEND-NATIVE).
+  (def- BACKEND-NATIVE-ID () -> i64 1)
+  ;; Backend ID for native-vmm (matches os.net_profiles BACKEND-NATIVE-VMM).
+  (def- BACKEND-NATIVE-VMM-ID () -> i64 4)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Core Data Structures (Sections 7.1-7.5, Appendix A.6)
+  ;; ---------------------------------------------------------------------------
+
+  ;; One DMA buffer table entry tracking K12 generation, state, backing bytes, and teardown disposition.
+  (struct DmaBufEntry
+    (buf-id i64) (queue-kind i64) (gen i64) (state i64) (iova i64) (posted-len i64)
+    (device-backed bool) (fenced bool) (lost bool) (tlb-shootdown-acked bool)
+    (backing-bytes str) (owner-ep-idx i64) (is-arp bool))
+
+  ;; One posted virtio or HAL descriptor carrying exact posted length and wire bytes (Section 7.1).
+  (struct VirtioDesc
+    (ifc-epoch i64) (queue-kind i64) (buf-id i64) (gen i64) (iova i64) (len i64) (bytes str))
+
+  ;; Broker-side state of the static virtio or HW-HAL frame driver (Sections 7.1, 7.2).
+  (struct VirtioDriverState
+    (ifc-id i64) (ifc-epoch i64) (backend-kind i64)
+    (rx-prefix i64) (rx-span i64) (tx-prefix i64)
+    (non-coherent bool) (dma-sync-present bool)
+    (dma-sync-cpu-calls i64) (dma-sync-dev-calls i64)
+    (rx-bufs (map i64 DmaBufEntry)) (tx-bufs (map i64 DmaBufEntry))
+    (rx-order (list i64)) (tx-order (list i64))
+    (tx-free-credits i64) (tx-max-credits i64)
+    (queue-live bool) (retiring bool) (ring-faulted bool) (fault-reason str)
+    (private-rx-copy str) (posted-descs (list VirtioDesc)))
+
+  ;; Result of posting a TX or RX descriptor (Section 7.1).
+  (struct VirtioPostResult
+    (ok bool) (code str) (drv VirtioDriverState) (desc (? VirtioDesc)))
+
+  ;; Result of processing one RX completion at the frame-driver boundary (Section 7.1 K12).
+  (struct VirtioRxCompResult
+    (kind str) (code str) (drv VirtioDriverState)
+    (event (? abi/FrameEvent)) (repost-desc (? VirtioDesc)) (ring-fault bool))
+
+  ;; Result of processing one TX completion at the frame-driver boundary (Section 7.1 K12).
+  (struct VirtioTxCompResult
+    (kind str) (code str) (drv VirtioDriverState)
+    (event (? abi/FrameEvent)) (owner-ep-idx i64) (is-arp bool) (ring-fault bool))
+
+  ;; One address range audited by virtio-check-vmm-aperture (Section 7.3).
+  (struct ApertureRegion
+    (name str) (base i64) (size i64) (broker-other bool))
+
+  ;; Platform and frame-driver qualification configuration (Sections 7.1, 7.3, 7.4).
+  (struct PlatformConfig
+    (driver-row i64) (profile i64) (backend i64)
+    (virtio-access-platform bool) (iommu-enabled bool) (irq-remapping bool) (driver-id i64)
+    (pcie-passthrough bool) (ats-disabled bool) (acs-enabled bool)
+    (kernel-linked bool) (pool-only bool) (board-qualified bool)
+    (non-coherent bool) (dma-sync-present bool)
+    (pre-dma-oversize-drop bool) (tx-comp-or-drain-bound bool)
+    (hal-nonwait-credit bool) (is-hal-backend bool))
+
+  ;; Hardware and HAL acknowledgments collected during Section 7.2 teardown steps 2..6.
+  (struct TeardownAck
+    (irq-drained bool) (driver-stopped bool) (tlb-shootdown-acked bool)
+    (device-status-zero bool) (flr-ok bool) (iotlb-invalidated bool)
+    (hw-hal-present bool)
+    (fenced-rx-ids (list i64)) (lost-rx-ids (list i64))
+    (fenced-tx-ids (list i64)) (lost-tx-ids (list i64))
+    (is-t1 bool) (is-native-vmm bool))
+
+  ;; Result of running Section 7.2 fault or planned teardown.
+  (struct TeardownResult
+    (ok bool) (code str) (broker cs/NetBrokerState) (ifc ifc/IfcLifecycle)
+    (tuple-tbl ifc/TupleTable) (drv VirtioDriverState)
+    (can-reinit bool) (fs-quar-latched bool) (fs (? fss/FsStore)))
+
+  ;; Combined state of the T1 synchronous native UDP service loop (Sections 6.6, 7.1, Appendix A.6).
+  (struct T1ServiceState
+    (broker cs/NetBrokerState) (t1 t1/T1State) (ifc ifc/IfcLifecycle)
+    (tuple-tbl ifc/TupleTable) (drv VirtioDriverState) (last-tx-desc (? VirtioDesc))
+    (fs (? fss/FsStore)))
+
+  ;; Result of delivering one RX completion into the T1 service loop.
+  (struct T1ServiceRxResult
+    (kind str) (code str) (svc T1ServiceState) (reply-desc (? VirtioDesc)))
+
+  ;; Result of delivering one TX completion into the T1 service loop.
+  (struct T1ServiceTxResult
+    (kind str) (code str) (svc T1ServiceState))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Buffer Backing & Driver Constructors (Sections 7.1, 7.3, Appendix A.6)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Append n zero bytes to an affine strbuf.
+  (def- push-zero-bytes ((sb !strbuf) (n i64)) -> !strbuf
+    (if (fx<= n 0) sb (push-zero-bytes (strbuf-push-byte! sb 0) (fx- n 1))))
+
+  ;; Construct an all-zero byte string of length n.
+  (def- zero-bytes ((n i64)) -> str
+    (strbuf-to-str (push-zero-bytes (strbuf-new n) n)))
+
+  ;; Populate count DMA buffers packed two per 4 KiB page (+0x000 and +0x600) starting at base-iova.
+  (def- init-dma-bufs-loop ((i i64) (count i64) (qkind i64) (base-iova i64) (zeros str)
+                            (m (map i64 DmaBufEntry)) (ord (list i64)))
+    -> (pair (map i64 DmaBufEntry) (list i64))
+    (if (fx>= i count)
+      (cons m (reverse ord))
+      (let* ((pg (fxshr i 1))
+             (off (if (fx= (fxand i 1) 0) 0 1536))
+             (iova (fx+ base-iova (fx+ (fx* pg (DMA-PAGE-SIZE)) off)))
+             (ent (make-dmabufentry i qkind 1 (l2/BUF-STATE-FREE) iova 0 t nil nil nil zeros -1 nil)))
+        (init-dma-bufs-loop (fx+ i 1) count qkind base-iova zeros (put m i ent) (cons i ord)))))
+
+  ;; Construct a VirtioDriverState with rx-count RX and tx-count TX buffers starting at rx-base/tx-base.
+  (def virtio-state-new ((ifc-id i64) (ifc-epoch i64) (rx-count i64) (tx-count i64)
+                         (rx-base-iova i64) (tx-base-iova i64)
+                         (non-coherent bool) (dma-sync-present bool)) -> VirtioDriverState
+    (let* ((rc (cond ((fx< rx-count 0) 0) ((fx> rx-count 4096) 4096) (t rx-count)))
+           (tc (cond ((fx< tx-count 0) 0) ((fx> tx-count 4096) 4096) (t tx-count)))
+           (z (zero-bytes (DMA-BUF-CAP)))
+           (rxp (init-dma-bufs-loop 0 rc (QUEUE-KIND-RX) rx-base-iova z (map) nil))
+           (txp (init-dma-bufs-loop 0 tc (QUEUE-KIND-TX) tx-base-iova z (map) nil)))
+      (make-virtiodriverstate
+        ifc-id ifc-epoch (BACKEND-KIND-VIRTIO)
+        (VIRTIO-RX-PREFIX) (VIRTIO-RX-SPAN) (VIRTIO-TX-PREFIX)
+        non-coherent dma-sync-present 0 0
+        (car rxp) (car txp) (cdr rxp) (cdr txp)
+        tc tc t nil nil "" "" nil)))
+
+  ;; Construct a VirtioDriverState matching the exact 66-page native-vmm aperture layout with explicit
+  ;; platform coherency settings (Section 7.3).
+  (def virtio-state-new-vmm-cfg ((ifc-id i64) (ifc-epoch i64) (ap-base i64)
+                                 (non-coherent bool) (dma-sync-present bool)) -> VirtioDriverState
+    (let ((rx-base (fx+ ap-base (fx* 2 (DMA-PAGE-SIZE))))
+          (tx-base (fx+ ap-base (fx* 34 (DMA-PAGE-SIZE)))))
+      (virtio-state-new ifc-id ifc-epoch (NATIVE-VMM-RX-BUFS) (NATIVE-VMM-TX-BUFS)
+                        rx-base tx-base non-coherent dma-sync-present)))
+
+  ;; Construct a coherent VirtioDriverState matching the exact 66-page native-vmm aperture layout (Section 7.3).
+  (def virtio-state-new-vmm ((ifc-id i64) (ifc-epoch i64) (ap-base i64)) -> VirtioDriverState
+    (virtio-state-new-vmm-cfg ifc-id ifc-epoch ap-base nil t))
+
+  ;; Construct a VirtioDriverState matching Appendix A.6 T1 static layout (3 RX, 3 TX buffers).
+  (def virtio-state-new-t1 ((ifc-id i64) (ifc-epoch i64) (dma-base i64)
+                            (non-coherent bool) (dma-sync-present bool)) -> VirtioDriverState
+    (let* ((z (zero-bytes (DMA-BUF-CAP)))
+           (r0 (make-dmabufentry 0 (QUEUE-KIND-RX) 1 (l2/BUF-STATE-FREE) dma-base 0 t nil nil nil z -1 nil))
+           (r1 (make-dmabufentry 1 (QUEUE-KIND-RX) 1 (l2/BUF-STATE-FREE) (fx+ dma-base 1536) 0 t nil nil nil z -1 nil))
+           (r2 (make-dmabufentry 2 (QUEUE-KIND-RX) 1 (l2/BUF-STATE-FREE) (fx+ dma-base 4096) 0 t nil nil nil z -1 nil))
+           (t0 (make-dmabufentry 0 (QUEUE-KIND-TX) 1 (l2/BUF-STATE-FREE) (fx+ dma-base 5632) 0 t nil nil nil z -1 nil))
+           (t1e (make-dmabufentry 1 (QUEUE-KIND-TX) 1 (l2/BUF-STATE-FREE) (fx+ dma-base 8192) 0 t nil nil nil z -1 nil))
+           (t2 (make-dmabufentry 2 (QUEUE-KIND-TX) 1 (l2/BUF-STATE-FREE) (fx+ dma-base 9728) 0 t nil nil nil z -1 nil))
+           (rxm (put (put (put (map) 0 r0) 1 r1) 2 r2))
+           (txm (put (put (put (map) 0 t0) 1 t1e) 2 t2)))
+      (make-virtiodriverstate
+        ifc-id ifc-epoch (BACKEND-KIND-VIRTIO)
+        (VIRTIO-RX-PREFIX) (VIRTIO-RX-SPAN) (VIRTIO-TX-PREFIX)
+        non-coherent dma-sync-present 0 0
+        rxm txm (list 0 1 2) (list 0 1 2)
+        (T1-TX-BUFS) (T1-TX-BUFS) t nil nil "" "" nil)))
+
+  ;; Construct a HW-HAL LinkBackend driver state (rx-prefix = 0, rx-span = 1514, tx-prefix = 0, Section 7.1).
+  (def hal-state-new ((ifc-id i64) (ifc-epoch i64) (rx-count i64) (tx-count i64)
+                      (rx-base-iova i64) (tx-base-iova i64)
+                      (non-coherent bool) (dma-sync-present bool)) -> VirtioDriverState
+    (let* ((rc (cond ((fx< rx-count 0) 0) ((fx> rx-count 4096) 4096) (t rx-count)))
+           (tc (cond ((fx< tx-count 0) 0) ((fx> tx-count 4096) 4096) (t tx-count)))
+           (z (zero-bytes (DMA-BUF-CAP)))
+           (rxp (init-dma-bufs-loop 0 rc (QUEUE-KIND-RX) rx-base-iova z (map) nil))
+           (txp (init-dma-bufs-loop 0 tc (QUEUE-KIND-TX) tx-base-iova z (map) nil)))
+      (make-virtiodriverstate
+        ifc-id ifc-epoch (BACKEND-KIND-HAL)
+        (HAL-RX-PREFIX) (HAL-RX-SPAN) (HAL-TX-PREFIX)
+        non-coherent dma-sync-present 0 0
+        (car rxp) (car txp) (cdr rxp) (cdr txp)
+        tc tc t nil nil "" "" nil)))
+
+  ;; True iff a torn-down DMA buffer is cleared of device-backed designation and eligible for reuse (Section 7.2).
+  (def virtio-buf-reusable-p ((buf DmaBufEntry)) -> bool
+    (and (not (dmabufentry-lost buf))
+         (not (dmabufentry-device-backed buf))
+         (dmabufentry-fenced buf)
+         (dmabufentry-tlb-shootdown-acked buf)
+         (fx>= (dmabufentry-gen buf) 1)
+         (fx< (dmabufentry-gen buf) (cs/NET-MAX-ID))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. K12 Completion Protocol: TX/RX Post, Repost & Completions (Section 7.1)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff interface ifc-id exists in broker state and is up at expected-epoch (fails closed if absent).
+  (def- ifc-live-at-epoch-p ((st cs/NetBrokerState) (ifc-id i64) (expected-epoch i64)) -> bool
+    (let ((ifcs (cs/netbrokerstate-ifcs st)))
+      (if (not (has ifcs ifc-id))
+        nil
+        (let ((is (get ifcs ifc-id)))
+          (and (cs/netinterfacestate-ifc-up is)
+               (fx= (cs/netinterfacestate-ifc-epoch is) expected-epoch))))))
+
+  ;; Remove the completed descriptor matching (qkind, buf-id, gen) so posted-descs stays strictly bounded.
+  (def- remove-posted-desc-loop ((ds (list VirtioDesc)) (qkind i64) (buf-id i64)
+                                 (gen i64) (acc (list VirtioDesc))) -> (list VirtioDesc)
+    (if (null ds)
+      (reverse acc)
+      (let ((d (car ds)))
+        (if (and (fx= (virtiodesc-queue-kind d) qkind)
+                 (fx= (virtiodesc-buf-id d) buf-id)
+                 (fx= (virtiodesc-gen d) gen))
+          (append (reverse acc) (cdr ds))
+          (remove-posted-desc-loop (cdr ds) qkind buf-id gen (cons d acc))))))
+
+  ;; Remove one completed descriptor from posted-descs (bounds queue storage to static buffer count).
+  (def- remove-posted-desc ((ds (list VirtioDesc)) (qkind i64) (buf-id i64) (gen i64)) -> (list VirtioDesc)
+    (remove-posted-desc-loop ds qkind buf-id gen nil))
+
+  ;; Overwrite reused TX DMA buffer backing with tx-prefix zero header, logical-frame, and explicit
+  ;; zero-padding for bytes [logical_len .. 60) so no stale byte from an earlier long frame leaves (Section 7.1).
+  (def- write-tx-into-backing ((prev-backing str) (tx-prefix i64) (logical-frame str)) -> (pair str i64)
+    (let* ((flen (len logical-frame))
+           (padded-len (if (fx< flen (l2/ETH-MIN-TX-LEN)) (l2/ETH-MIN-TX-LEN) flen))
+           (pad-zeros (fx- padded-len flen))
+           (desc-len (fx+ tx-prefix padded-len))
+           (cap (len prev-backing))
+           ((sb !strbuf) (strbuf-new (if (fx> cap desc-len) cap desc-len)))
+           ((sb !strbuf) (push-zero-bytes sb tx-prefix))
+           ((sb !strbuf) (strbuf-push-str! sb logical-frame))
+           ((sb !strbuf) (push-zero-bytes sb pad-zeros))
+           ((sb !strbuf) (if (fx> cap desc-len)
+                           (strbuf-push-str! sb (sub prev-backing desc-len cap))
+                           sb)))
+      (cons (strbuf-to-str sb) desc-len)))
+
+  ;; Build a copy of VirtioDriverState with updated RX/TX maps, sync counts, credits, private copy, and descs.
+  (def- drv-with-queues ((drv VirtioDriverState) (rxm (map i64 DmaBufEntry)) (txm (map i64 DmaBufEntry))
+                         (cpu-syncs i64) (dev-syncs i64) (tx-credits i64)
+                         (priv-rx str) (descs (list VirtioDesc))) -> VirtioDriverState
+    (make-virtiodriverstate
+      (virtiodriverstate-ifc-id drv) (virtiodriverstate-ifc-epoch drv)
+      (virtiodriverstate-backend-kind drv)
+      (virtiodriverstate-rx-prefix drv) (virtiodriverstate-rx-span drv)
+      (virtiodriverstate-tx-prefix drv)
+      (virtiodriverstate-non-coherent drv) (virtiodriverstate-dma-sync-present drv)
+      cpu-syncs dev-syncs rxm txm
+      (virtiodriverstate-rx-order drv) (virtiodriverstate-tx-order drv)
+      tx-credits (virtiodriverstate-tx-max-credits drv)
+      (virtiodriverstate-queue-live drv) (virtiodriverstate-retiring drv)
+      (virtiodriverstate-ring-faulted drv) (virtiodriverstate-fault-reason drv)
+      priv-rx descs))
+
+  ;; Mark a VirtioDriverState ring-faulted and stop its queue immediately (Section 7.1 K12).
+  (def- drv-mark-ring-fault ((drv VirtioDriverState) (reason str)) -> VirtioDriverState
+    (make-virtiodriverstate
+      (virtiodriverstate-ifc-id drv) (virtiodriverstate-ifc-epoch drv)
+      (virtiodriverstate-backend-kind drv)
+      (virtiodriverstate-rx-prefix drv) (virtiodriverstate-rx-span drv)
+      (virtiodriverstate-tx-prefix drv)
+      (virtiodriverstate-non-coherent drv) (virtiodriverstate-dma-sync-present drv)
+      (virtiodriverstate-dma-sync-cpu-calls drv) (virtiodriverstate-dma-sync-dev-calls drv)
+      (virtiodriverstate-rx-bufs drv) (virtiodriverstate-tx-bufs drv)
+      (virtiodriverstate-rx-order drv) (virtiodriverstate-tx-order drv)
+      (virtiodriverstate-tx-free-credits drv) (virtiodriverstate-tx-max-credits drv)
+      nil (virtiodriverstate-retiring drv) t reason
+      (virtiodriverstate-private-rx-copy drv) (virtiodriverstate-posted-descs drv)))
+
+  ;; Find the first FREE, non-lost, non-saturated TX buffer ID in tx-order, or -1 if none.
+  (def- find-free-tx-loop ((ids (list i64)) (txm (map i64 DmaBufEntry))) -> i64
+    (if (null ids)
+      -1
+      (let ((bid (car ids)))
+        (if (not (has txm bid))
+          (find-free-tx-loop (cdr ids) txm)
+          (let ((ent (get txm bid)))
+            (if (and (fx= (dmabufentry-state ent) (l2/BUF-STATE-FREE))
+                     (dmabufentry-device-backed ent)
+                     (not (dmabufentry-lost ent))
+                     (fx>= (dmabufentry-gen ent) 1)
+                     (fx< (dmabufentry-gen ent) (cs/NET-MAX-ID)))
+              bid
+              (find-free-tx-loop (cdr ids) txm)))))))
+
+  ;; Return the first usable FREE TX buffer ID, or -1 when all TX buffers are busy or retired.
+  (def virtio-find-free-tx-buf ((drv VirtioDriverState)) -> i64
+    (find-free-tx-loop (virtiodriverstate-tx-order drv) (virtiodriverstate-tx-bufs drv)))
+
+  ;; Post a TX frame into buf-id: enforces quarantine/epoch/credits, writes all-zero virtio-net header
+  ;; (flags = 0, gso_type = 0) + zero-padded Ethernet frame (>= 60 B) into reused backing, returns desc.
+  (def virtio-post-tx ((st cs/NetBrokerState) (drv VirtioDriverState) (expected-epoch i64)
+                       (buf-id i64) (logical-frame str) (owner-ep-idx i64) (is-arp bool))
+    -> VirtioPostResult
+    (let ((flen (len logical-frame))
+          (txm (virtiodriverstate-tx-bufs drv)))
+      (cond
+        ((and (virtiodriverstate-non-coherent drv) (not (virtiodriverstate-dma-sync-present drv)))
+         (make-virtiopostresult nil "ERR_STATE" drv nil))
+        ((or (core/net-quarantined-p st)
+             (not (virtiodriverstate-queue-live drv))
+             (virtiodriverstate-retiring drv)
+             (virtiodriverstate-ring-faulted drv))
+         (make-virtiopostresult nil "ERR_NET_RESET" drv nil))
+        ((or (not (fx= expected-epoch (virtiodriverstate-ifc-epoch drv)))
+             (not (ifc-live-at-epoch-p st (virtiodriverstate-ifc-id drv) expected-epoch)))
+         (make-virtiopostresult nil "ERR_STALE" drv nil))
+        ((fx<= (virtiodriverstate-tx-free-credits drv) 0)
+         (make-virtiopostresult nil "ERR_LIMIT" drv nil))
+        ((or (fx< flen (l2/ETH-MIN-RX-LEN)) (fx> flen (l2/ETH-MAX-FRAME-LEN)))
+         (make-virtiopostresult nil "ERR_ARG" drv nil))
+        ((or (fx< (virtiodriverstate-tx-prefix drv) 0)
+             (fx> (virtiodriverstate-tx-prefix drv) (fx- (DMA-BUF-CAP) (l2/ETH-MAX-FRAME-LEN))))
+         (make-virtiopostresult nil "ERR_STATE" drv nil))
+        ((not (has txm buf-id))
+         (make-virtiopostresult nil "ERR_ARG" drv nil))
+        (t
+         (let ((ent (get txm buf-id)))
+           (cond
+             ((or (not (fx= (dmabufentry-state ent) (l2/BUF-STATE-FREE)))
+                  (not (dmabufentry-device-backed ent))
+                  (dmabufentry-lost ent)
+                  (fx>= (dmabufentry-gen ent) (cs/NET-MAX-ID)))
+              (make-virtiopostresult nil "ERR_STATE" drv nil))
+             (t
+              (let* ((wr (write-tx-into-backing (dmabufentry-backing-bytes ent)
+                                                (virtiodriverstate-tx-prefix drv)
+                                                logical-frame))
+                     (new-backing (car wr))
+                     (desc-len (cdr wr))
+                     (desc-bytes (sub new-backing 0 desc-len))
+                     (ent2 (make-dmabufentry
+                             buf-id (QUEUE-KIND-TX) (dmabufentry-gen ent) (l2/BUF-STATE-POSTED)
+                             (dmabufentry-iova ent) desc-len (dmabufentry-device-backed ent)
+                             (dmabufentry-fenced ent) (dmabufentry-lost ent)
+                             (dmabufentry-tlb-shootdown-acked ent) new-backing owner-ep-idx is-arp))
+                     (desc (make-virtiodesc expected-epoch (QUEUE-KIND-TX) buf-id
+                                            (dmabufentry-gen ent) (dmabufentry-iova ent)
+                                            desc-len desc-bytes))
+                     (dev-syncs (if (virtiodriverstate-non-coherent drv)
+                                  (fx+ (virtiodriverstate-dma-sync-dev-calls drv) 1)
+                                  (virtiodriverstate-dma-sync-dev-calls drv)))
+                     (drv2 (drv-with-queues
+                             drv (virtiodriverstate-rx-bufs drv) (put txm buf-id ent2)
+                             (virtiodriverstate-dma-sync-cpu-calls drv) dev-syncs
+                             (fx- (virtiodriverstate-tx-free-credits drv) 1)
+                             (virtiodriverstate-private-rx-copy drv)
+                             (cons desc (virtiodriverstate-posted-descs drv)))))
+                (make-virtiopostresult t "" drv2 desc)))))))))
+
+  ;; Post one FREE RX buffer with exact len = rx-span (1526 virtio, 1514 HAL); logical admission checks
+  ;; quarantine PENDING/LATCHED and live ifc-epoch under IfcQueueLock (Section 7.1).
+  (def virtio-post-rx ((st cs/NetBrokerState) (drv VirtioDriverState) (expected-epoch i64)
+                       (buf-id i64)) -> VirtioPostResult
+    (let ((rxm (virtiodriverstate-rx-bufs drv)))
+      (cond
+        ((and (virtiodriverstate-non-coherent drv) (not (virtiodriverstate-dma-sync-present drv)))
+         (make-virtiopostresult nil "ERR_STATE" drv nil))
+        ((or (core/net-quarantined-p st)
+             (not (virtiodriverstate-queue-live drv))
+             (virtiodriverstate-retiring drv)
+             (virtiodriverstate-ring-faulted drv))
+         (make-virtiopostresult nil "ERR_NET_RESET" drv nil))
+        ((or (not (fx= expected-epoch (virtiodriverstate-ifc-epoch drv)))
+             (not (ifc-live-at-epoch-p st (virtiodriverstate-ifc-id drv) expected-epoch)))
+         (make-virtiopostresult nil "ERR_STALE" drv nil))
+        ((or (fx< (virtiodriverstate-rx-span drv) (l2/ETH-MIN-RX-LEN))
+             (fx> (virtiodriverstate-rx-span drv) (DMA-BUF-CAP)))
+         (make-virtiopostresult nil "ERR_STATE" drv nil))
+        ((not (has rxm buf-id))
+         (make-virtiopostresult nil "ERR_ARG" drv nil))
+        (t
+         (let ((ent (get rxm buf-id)))
+           (cond
+             ((or (not (fx= (dmabufentry-state ent) (l2/BUF-STATE-FREE)))
+                  (not (dmabufentry-device-backed ent))
+                  (dmabufentry-lost ent)
+                  (fx>= (dmabufentry-gen ent) (cs/NET-MAX-ID)))
+              (make-virtiopostresult nil "ERR_STATE" drv nil))
+             (t
+              (let* ((span (virtiodriverstate-rx-span drv))
+                     (ent2 (make-dmabufentry
+                             buf-id (QUEUE-KIND-RX) (dmabufentry-gen ent) (l2/BUF-STATE-POSTED)
+                             (dmabufentry-iova ent) span (dmabufentry-device-backed ent)
+                             (dmabufentry-fenced ent) (dmabufentry-lost ent)
+                             (dmabufentry-tlb-shootdown-acked ent) (dmabufentry-backing-bytes ent)
+                             -1 nil))
+                     (desc (make-virtiodesc expected-epoch (QUEUE-KIND-RX) buf-id
+                                            (dmabufentry-gen ent) (dmabufentry-iova ent) span ""))
+                     (dev-syncs (if (virtiodriverstate-non-coherent drv)
+                                  (fx+ (virtiodriverstate-dma-sync-dev-calls drv) 1)
+                                  (virtiodriverstate-dma-sync-dev-calls drv)))
+                     (drv2 (drv-with-queues
+                             drv (put rxm buf-id ent2) (virtiodriverstate-tx-bufs drv)
+                             (virtiodriverstate-dma-sync-cpu-calls drv) dev-syncs
+                             (virtiodriverstate-tx-free-credits drv)
+                             (virtiodriverstate-private-rx-copy drv)
+                             (cons desc (virtiodriverstate-posted-descs drv)))))
+                (make-virtiopostresult t "" drv2 desc)))))))))
+
+  ;; Guarded RX repost primitive used for every recycled RX buffer including runts (Section 7.1).
+  (def virtio-repost-rx ((st cs/NetBrokerState) (drv VirtioDriverState) (expected-epoch i64)
+                         (buf-id i64)) -> VirtioPostResult
+    (virtio-post-rx st drv expected-epoch buf-id))
+
+  ;; Post every FREE RX buffer in rx-order at interface bring-up.
+  (def- post-all-rx-loop ((st cs/NetBrokerState) (drv VirtioDriverState) (ep i64)
+                          (ids (list i64))) -> VirtioDriverState
+    (if (null ids)
+      drv
+      (let ((pr (virtio-post-rx st drv ep (car ids))))
+        (post-all-rx-loop st (virtiopostresult-drv pr) ep (cdr ids)))))
+
+  ;; Post all initial RX descriptors for drv at its current ifc-epoch with exact len = rx-span.
+  (def virtio-post-all-rx ((st cs/NetBrokerState) (drv VirtioDriverState)) -> VirtioDriverState
+    (post-all-rx-loop st drv (virtiodriverstate-ifc-epoch drv) (virtiodriverstate-rx-order drv)))
+
+  ;; Extract normalized Ethernet frame bytes from an abi/FrameEvent.
+  (def- rx-event-frame ((ev abi/FrameEvent)) -> str
+    (match ev
+      ((abi/FrameRxDone _ _ _ fr) fr)
+      ((abi/FrameTxDone _ _ _) "")))
+
+  ;; Update RX buffer entry to FREE with scrubbed zero backing and next-gen after completion.
+  (def- rx-buf-mark-free ((ent DmaBufEntry) (next-gen i64)) -> DmaBufEntry
+    (make-dmabufentry
+      (dmabufentry-buf-id ent) (QUEUE-KIND-RX) next-gen (l2/BUF-STATE-FREE)
+      (dmabufentry-iova ent) 0 (dmabufentry-device-backed ent)
+      (dmabufentry-fenced ent) (dmabufentry-lost ent)
+      (dmabufentry-tlb-shootdown-acked ent) (zero-bytes (DMA-BUF-CAP)) -1 nil))
+
+  ;; Complete one RX descriptor via os.net_l2l3 K12 normalization: fails closed when non-coherent lacks
+  ;; dma-sync, drains without delivery or repost whenever ring-faulted or queue-live is nil, copies
+  ;; accepted frames into broker-private memory, scrubs DMA backing, recycles via virtio-repost-rx,
+  ;; bounds posted-descs, and raises a ring fault on oversize/duplicate/bad completions (Section 7.1).
+  (def virtio-complete-rx ((st cs/NetBrokerState) (drv VirtioDriverState) (facts l2/LinkFacts)
+                           (comp-epoch i64) (comp-buf-id i64) (comp-gen i64) (comp-len i64)
+                           (raw-dma-bytes str)) -> VirtioRxCompResult
+    (let ((rxm (virtiodriverstate-rx-bufs drv))
+          (live-ep (l2/linkfacts-ifc-epoch facts))
+          (faulted-or-down (or (virtiodriverstate-ring-faulted drv)
+                               (not (virtiodriverstate-queue-live drv)))))
+      (cond
+        ((and (virtiodriverstate-non-coherent drv) (not (virtiodriverstate-dma-sync-present drv)))
+         (make-virtiorxcompresult "ring_violation" "platform_non_coherent_no_dma_sync"
+                                  (drv-mark-ring-fault drv "platform_non_coherent_no_dma_sync") nil nil t))
+        ((not (has rxm comp-buf-id))
+         (if (and (fx>= comp-epoch 0) (fx< comp-epoch live-ep))
+           (make-virtiorxcompresult "stale_drop" "rx_stale_epoch" drv nil nil nil)
+           (make-virtiorxcompresult "ring_violation" "rx_unknown_buf"
+                                    (drv-mark-ring-fault drv "rx_unknown_buf") nil nil t)))
+        (t
+         (let* ((ent (get rxm comp-buf-id))
+                (cpu-syncs (if (virtiodriverstate-non-coherent drv)
+                             (fx+ (virtiodriverstate-dma-sync-cpu-calls drv) 1)
+                             (virtiodriverstate-dma-sync-cpu-calls drv)))
+                (rec (l2/make-bufrecord comp-buf-id (dmabufentry-gen ent) (dmabufentry-state ent)))
+                (descs1 (remove-posted-desc (virtiodriverstate-posted-descs drv)
+                                            (QUEUE-KIND-RX) comp-buf-id comp-gen))
+                (nr (l2/l2l3-rx-normalize facts rec comp-epoch comp-gen comp-len raw-dma-bytes
+                                          (or (core/net-quarantined-p st) faulted-or-down)
+                                          (or (virtiodriverstate-retiring drv) faulted-or-down))))
+           (match nr
+             ((l2/RxNormFrame ev next-rec repost-opt)
+              (let* ((priv-fr (rx-event-frame ev))
+                     (ent-free (rx-buf-mark-free ent (l2/bufrecord-gen next-rec)))
+                     (drv-free (drv-with-queues
+                                 drv (put rxm comp-buf-id ent-free)
+                                 (virtiodriverstate-tx-bufs drv) cpu-syncs
+                                 (virtiodriverstate-dma-sync-dev-calls drv)
+                                 (virtiodriverstate-tx-free-credits drv)
+                                 priv-fr descs1)))
+                (match repost-opt
+                  ((res/Some _)
+                   (let ((rp (virtio-repost-rx st drv-free live-ep comp-buf-id)))
+                     (make-virtiorxcompresult "frame" "" (virtiopostresult-drv rp)
+                                              ev (virtiopostresult-desc rp) nil)))
+                  ((res/None)
+                   (make-virtiorxcompresult "frame" "gen_retired" drv-free ev nil nil)))))
+             ((l2/RxNormRuntDrop next-rec repost-opt)
+              (let* ((ent-free (rx-buf-mark-free ent (l2/bufrecord-gen next-rec)))
+                     (drv-free (drv-with-queues
+                                 drv (put rxm comp-buf-id ent-free)
+                                 (virtiodriverstate-tx-bufs drv) cpu-syncs
+                                 (virtiodriverstate-dma-sync-dev-calls drv)
+                                 (virtiodriverstate-tx-free-credits drv)
+                                 "" descs1)))
+                (match repost-opt
+                  ((res/Some _)
+                   (let ((rp (virtio-repost-rx st drv-free live-ep comp-buf-id)))
+                     (make-virtiorxcompresult "runt_drop" "rx_runt" (virtiopostresult-drv rp)
+                                              nil (virtiopostresult-desc rp) nil)))
+                  ((res/None)
+                   (make-virtiorxcompresult "runt_drop" "rx_runt_retired" drv-free nil nil nil)))))
+             ((l2/RxNormDrained next-rec)
+              (let* ((ent-free (rx-buf-mark-free ent (l2/bufrecord-gen next-rec)))
+                     (drv-free (drv-with-queues
+                                 drv (put rxm comp-buf-id ent-free)
+                                 (virtiodriverstate-tx-bufs drv) cpu-syncs
+                                 (virtiodriverstate-dma-sync-dev-calls drv)
+                                 (virtiodriverstate-tx-free-credits drv)
+                                 "" descs1)))
+                (make-virtiorxcompresult "drained" "quarantined_or_down" drv-free nil nil nil)))
+             ((l2/RxNormStaleDrop)
+              (make-virtiorxcompresult "stale_drop" "rx_stale" drv nil nil nil))
+             ((l2/RxNormRingViolation reason)
+              (make-virtiorxcompresult "ring_violation" reason
+                                       (drv-mark-ring-fault drv reason) nil nil t))))))))
+
+  ;; Complete one TX descriptor via os.net_l2l3 K12 validation: fails closed when non-coherent lacks
+  ;; dma-sync, drains without credit delivery when ring-faulted or queue-live is nil, accepts used-len
+  ;; 0 (VMM) or posted-len, marks buffer FREE with saturating gen++, bounds posted-descs, and faults ring.
+  (def virtio-complete-tx ((drv VirtioDriverState) (facts l2/LinkFacts)
+                           (comp-epoch i64) (comp-buf-id i64) (comp-gen i64) (used-len i64)) -> VirtioTxCompResult
+    (let ((txm (virtiodriverstate-tx-bufs drv))
+          (live-ep (l2/linkfacts-ifc-epoch facts))
+          (faulted-or-down (or (virtiodriverstate-ring-faulted drv)
+                               (not (virtiodriverstate-queue-live drv)))))
+      (cond
+        ((and (virtiodriverstate-non-coherent drv) (not (virtiodriverstate-dma-sync-present drv)))
+         (make-virtiotxcompresult "ring_violation" "platform_non_coherent_no_dma_sync"
+                                  (drv-mark-ring-fault drv "platform_non_coherent_no_dma_sync") nil -1 nil t))
+        ((not (has txm comp-buf-id))
+         (if (and (fx>= comp-epoch 0) (fx< comp-epoch live-ep))
+           (make-virtiotxcompresult "stale_drop" "tx_stale_epoch" drv nil -1 nil nil)
+           (make-virtiotxcompresult "ring_violation" "tx_unknown_buf"
+                                    (drv-mark-ring-fault drv "tx_unknown_buf") nil -1 nil t)))
+        (t
+         (let* ((ent (get txm comp-buf-id))
+                (rec (l2/make-bufrecord comp-buf-id (dmabufentry-gen ent) (dmabufentry-state ent)))
+                (tr (l2/l2l3-tx-validate-completion
+                      facts rec comp-epoch comp-gen used-len (dmabufentry-posted-len ent)
+                      (or (virtiodriverstate-retiring drv) faulted-or-down))))
+           (match tr
+             ((l2/TxCompOk ev next-rec)
+               (let* ((ent-free (make-dmabufentry
+                                  comp-buf-id (QUEUE-KIND-TX) (l2/bufrecord-gen next-rec)
+                                  (l2/BUF-STATE-FREE) (dmabufentry-iova ent) 0
+                                  (dmabufentry-device-backed ent) (dmabufentry-fenced ent)
+                                  (dmabufentry-lost ent) (dmabufentry-tlb-shootdown-acked ent)
+                                  (dmabufentry-backing-bytes ent) -1 nil))
+                      (c-cur (virtiodriverstate-tx-free-credits drv))
+                      (c-max (virtiodriverstate-tx-max-credits drv))
+                      (c-nxt
+                        (cond
+                          (faulted-or-down c-cur)
+                          ((fx< c-cur c-max) (fx+ c-cur 1))
+                          (t c-max)))
+                      (descs1 (remove-posted-desc (virtiodriverstate-posted-descs drv)
+                                                  (QUEUE-KIND-TX) comp-buf-id comp-gen))
+                      (drv2 (drv-with-queues
+                              drv (virtiodriverstate-rx-bufs drv) (put txm comp-buf-id ent-free)
+                              (virtiodriverstate-dma-sync-cpu-calls drv)
+                              (virtiodriverstate-dma-sync-dev-calls drv) c-nxt
+                              (virtiodriverstate-private-rx-copy drv) descs1)))
+                 (if faulted-or-down
+                   (make-virtiotxcompresult "drained" "ring_faulted" drv2 nil -1 nil nil)
+                   (make-virtiotxcompresult "ok" "" drv2 ev (dmabufentry-owner-ep-idx ent)
+                                            (dmabufentry-is-arp ent) nil))))
+             ((l2/TxCompStaleDrop)
+              (make-virtiotxcompresult "stale_drop" "tx_stale" drv nil -1 nil nil))
+             ((l2/TxCompRingViolation reason)
+              (make-virtiotxcompresult "ring_violation" reason
+                                       (drv-mark-ring-fault drv reason) nil -1 nil t))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Aperture & Platform Qualification Checks (Sections 7.1, 7.3, 7.4)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff half-open intervals [a0, a0 + sa) and [b0, b0 + sb) overlap (overflow-safe for non-negative bases).
+  (def- ranges-overlap-p ((a0 i64) (sa i64) (b0 i64) (sb i64)) -> bool
+    (and (fx> sa 0) (fx> sb 0)
+         (if (fx>= a0 b0) (fx< (fx- a0 b0) sb) (fx< (fx- b0 a0) sa))))
+
+  ;; True iff a region of size <= 4096 B crosses a 4 KiB page boundary (Section 7.1 placement).
+  (def- crosses-page-p ((base i64) (sz i64)) -> bool
+    (if (or (fx<= sz 0) (fx> sz (DMA-PAGE-SIZE)))
+      t
+      (not (fx= (fxshr base 12) (fxshr (fx+ base (fx- sz 1)) 12)))))
+
+  ;; Append count 1,536 B buffer regions packed two per 4 KiB page starting at base-addr.
+  (def- build-vmm-buf-regions-loop ((i i64) (count i64) (prefix str) (base-addr i64)
+                                    (acc (list ApertureRegion))) -> (list ApertureRegion)
+    (if (fx>= i count)
+      acc
+      (let* ((pg (fxshr i 1))
+             (off (if (fx= (fxand i 1) 0) 0 1536))
+             (addr (fx+ base-addr (fx+ (fx* pg (DMA-PAGE-SIZE)) off)))
+             (reg (make-apertureregion (cat prefix (str i)) addr (DMA-BUF-CAP) nil)))
+        (build-vmm-buf-regions-loop (fx+ i 1) count prefix base-addr (cons reg acc)))))
+
+  ;; Build the canonical 66-page native-vmm aperture region list (2 split queues + 64 RX + 64 TX, Section 7.3).
+  (def virtio-build-vmm-regions ((ap-base i64)) -> (list ApertureRegion)
+    (let* ((q0 (make-apertureregion "rx_vq" ap-base (DMA-PAGE-SIZE) nil))
+           (q1 (make-apertureregion "tx_vq" (fx+ ap-base (DMA-PAGE-SIZE)) (DMA-PAGE-SIZE) nil))
+           (rx-base (fx+ ap-base (fx* 2 (DMA-PAGE-SIZE))))
+           (tx-base (fx+ ap-base (fx* 34 (DMA-PAGE-SIZE))))
+           (r1 (build-vmm-buf-regions-loop 0 (NATIVE-VMM-RX-BUFS) "rx_buf_" rx-base (list q1 q0)))
+           (r2 (build-vmm-buf-regions-loop 0 (NATIVE-VMM-TX-BUFS) "tx_buf_" tx-base r1)))
+      (reverse r2)))
+
+  ;; Check whether region r overlaps any DMA region in others.
+  (def- dma-overlaps-any-p ((r ApertureRegion) (others (list ApertureRegion))) -> bool
+    (if (null others)
+      nil
+      (let ((o (car others)))
+        (if (and (not (apertureregion-broker-other o))
+                 (ranges-overlap-p (apertureregion-base r) (apertureregion-size r)
+                                   (apertureregion-base o) (apertureregion-size o)))
+          t
+          (dma-overlaps-any-p r (cdr others))))))
+
+  ;; Validate every region in rs against [ap-base, ap-end) and pairwise DMA disjointness.
+  (def- check-aperture-regions-loop ((rs (list ApertureRegion)) (ap-base i64) (ap-end i64))
+    -> (res/Result bool str)
+    (if (null rs)
+      (res/Ok t)
+      (let* ((r (car rs))
+             (rb (apertureregion-base r))
+             (rsz (apertureregion-size r)))
+        (cond
+          ((or (fx< rb 0) (fx<= rsz 0) (fx> rb (cs/NET-MAX-ID)) (fx> rsz (fx- (cs/NET-MAX-ID) rb)))
+           (res/Err "aperture_bad_region"))
+          ((apertureregion-broker-other r)
+           (if (ranges-overlap-p rb rsz ap-base (fx- ap-end ap-base))
+             (res/Err (cat "aperture_broker_overlap:" (apertureregion-name r)))
+             (check-aperture-regions-loop (cdr rs) ap-base ap-end)))
+          ((or (fx< rb ap-base) (fx> (fx+ rb rsz) ap-end))
+           (res/Err (cat "aperture_oob:" (apertureregion-name r))))
+          ((crosses-page-p rb rsz)
+           (res/Err (cat "aperture_page_cross:" (apertureregion-name r))))
+          ((dma-overlaps-any-p r (cdr rs))
+           (res/Err (cat "aperture_dma_overlap:" (apertureregion-name r))))
+          (t (check-aperture-regions-loop (cdr rs) ap-base ap-end))))))
+
+  ;; Verify the 66-page (0x42000 B) native-vmm aperture invariant: exact size, page alignment, every ring
+  ;; and buffer inside [ap-base, ap-base + 0x42000) without page-crossing or overlap, and zero overlap
+  ;; with any other broker-owned region (Section 7.3).
+  (def virtio-check-vmm-aperture ((ap-base i64) (ap-size i64) (regions (list ApertureRegion)))
+    -> (res/Result bool str)
+    (cond
+      ((or (fx< ap-base (NATIVE-VMM-APERTURE-BASE))
+           (fx> ap-base (fx- (cs/NET-MAX-ID) (NATIVE-VMM-APERTURE-SIZE)))
+           (not (fx= (fxand ap-base 4095) 0)))
+       (res/Err "aperture_base_unaligned"))
+      ((not (fx= ap-size (NATIVE-VMM-APERTURE-SIZE)))
+       (res/Err "aperture_size_mismatch"))
+      ((null regions) (res/Err "aperture_empty"))
+      (t (check-aperture-regions-loop regions ap-base (fx+ ap-base ap-size)))))
+
+  ;; True iff a non-broker-other region with exact (base, size) exists in rs.
+  (def- region-exact-present-p ((base i64) (sz i64) (rs (list ApertureRegion))) -> bool
+    (cond
+      ((null rs) nil)
+      ((and (not (apertureregion-broker-other (car rs)))
+            (fx= (apertureregion-base (car rs)) base)
+            (fx= (apertureregion-size (car rs)) sz))
+       t)
+      (t (region-exact-present-p base sz (cdr rs)))))
+
+  ;; True iff every canonical region in canon appears with exact (base, size) in actual.
+  (def- all-canon-regions-present-p ((canon (list ApertureRegion)) (actual (list ApertureRegion))) -> bool
+    (cond
+      ((null canon) t)
+      ((not (region-exact-present-p (apertureregion-base (car canon))
+                                    (apertureregion-size (car canon)) actual))
+       nil)
+      (t (all-canon-regions-present-p (cdr canon) actual))))
+
+  ;; True iff regions covers every one of the 130 canonical VMM rings and RX/TX buffer IOVAs (Section 7.3).
+  (def virtio-vmm-regions-match-canonical-p ((ap-base i64) (regions (list ApertureRegion))) -> bool
+    (all-canon-regions-present-p (virtio-build-vmm-regions ap-base) regions))
+
+  ;; Enforce Section 7.1 & 7.4 platform requirements in two disjoint rows plus frame-driver qualifications:
+  ;; Row (a) Ring-3 nic_drv: VIRTIO_F_ACCESS_PLATFORM + IOMMU + interrupt remapping + driver-id in 32..47
+  ;;         + ATS disabled + ACS enabled (unless native-vmm, where VMM aperture replaces IOMMU/IR).
+  ;; Row (b) Kernel-linked T1 driver: waives Ring-3 driver-id & IR ONLY when kernel-linked + pool-only +
+  ;;         board-qualified + T1 profile.
+  ;; Both rows: non-coherent platforms require dma-sync-for-cpu/device; all drivers require pre-DMA
+  ;; oversize drop and completion-after-emission or certified drain bound (and non-waiting credit for HAL).
+  (def virtio-check-platform-row ((cfg PlatformConfig)) -> (res/Result bool str)
+    (cond
+      ((not (platformconfig-pre-dma-oversize-drop cfg)) (res/Err "qual_pre_dma_oversize"))
+      ((not (platformconfig-tx-comp-or-drain-bound cfg)) (res/Err "qual_tx_comp_or_drain"))
+      ((and (platformconfig-is-hal-backend cfg) (not (platformconfig-hal-nonwait-credit cfg)))
+       (res/Err "qual_hal_nonwait_credit"))
+      ((and (fx= (platformconfig-backend cfg) (BACKEND-NATIVE-VMM-ID))
+            (platformconfig-is-hal-backend cfg))
+       (res/Err "row_a_vmm_requires_virtio"))
+      ((and (platformconfig-non-coherent cfg) (not (platformconfig-dma-sync-present cfg)))
+       (res/Err "platform_non_coherent_no_dma_sync"))
+      ((fx= (platformconfig-driver-row cfg) (DRIVER-ROW-RING3))
+       (cond
+         ((platformconfig-kernel-linked cfg) (res/Err "row_a_kernel_linked_conflict"))
+         ((or (fx< (platformconfig-driver-id cfg) (VIRTIO-DRIVER-ID-MIN))
+              (fx> (platformconfig-driver-id cfg) (VIRTIO-DRIVER-ID-MAX)))
+          (res/Err "row_a_driver_id_range"))
+         ((fx= (platformconfig-backend cfg) (BACKEND-NATIVE-VMM-ID)) (res/Ok t))
+         ((not (platformconfig-virtio-access-platform cfg)) (res/Err "row_a_no_access_platform"))
+         ((not (platformconfig-iommu-enabled cfg)) (res/Err "row_a_no_iommu"))
+         ((not (platformconfig-irq-remapping cfg)) (res/Err "row_a_no_irq_remapping"))
+         ((not (platformconfig-ats-disabled cfg)) (res/Err "row_a_ats_enabled"))
+         ((not (platformconfig-acs-enabled cfg)) (res/Err "row_a_acs_disabled"))
+         (t (res/Ok t))))
+      ((fx= (platformconfig-driver-row cfg) (DRIVER-ROW-T1-KERNEL))
+       (cond
+         ((not (fx= (platformconfig-profile cfg) (PROFILE-T1-ID))) (res/Err "row_b_requires_t1"))
+         ((not (platformconfig-kernel-linked cfg)) (res/Err "row_b_not_kernel_linked"))
+         ((not (platformconfig-pool-only cfg)) (res/Err "row_b_not_pool_only"))
+         ((not (platformconfig-board-qualified cfg)) (res/Err "row_b_not_board_qualified"))
+         (t (res/Ok t))))
+      (t (res/Err "platform_unknown_row"))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Teardown & Lent-Buffer Disposition (Sections 7.2, 7.3, 7.4, 13.1 item 6)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff id appears in xs.
+  (def- id-in-list-p ((id i64) (xs (list i64))) -> bool
+    (cond
+      ((null xs) nil)
+      ((fx= id (car xs)) t)
+      (t (id-in-list-p id (cdr xs)))))
+
+  ;; Apply Section 7.2 step 6 disposition to one queue's buffer map.
+  ;; CRITICAL: device-backed is NEVER cleared unless confirmed AND tlb-shootdown-acked AND hw-hal-present
+  ;; AND fenced (and NOT lost, NOT T1, NOT native-vmm). Returns (updated-map . all-fenced-bool).
+  (def- dispose-bufs-loop ((ids (list i64)) (m (map i64 DmaBufEntry))
+                           (fenced-ids (list i64)) (lost-ids (list i64))
+                           (confirmed bool) (tlb-ok bool) (hw-hal bool)
+                           (terminal-plat bool) (all-fenced bool))
+    -> (pair (map i64 DmaBufEntry) bool)
+    (if (null ids)
+      (cons m all-fenced)
+      (let ((bid (car ids)))
+        (if (not (has m bid))
+          (dispose-bufs-loop (cdr ids) m fenced-ids lost-ids confirmed tlb-ok hw-hal terminal-plat nil)
+          (let* ((ent (get m bid))
+                 (is-lost (or (dmabufentry-lost ent) (id-in-list-p bid lost-ids)))
+                 (can-fence (and confirmed (not is-lost) tlb-ok hw-hal (not terminal-plat)
+                                 (id-in-list-p bid fenced-ids)))
+                 (dev-backed (not can-fence))
+                 (backing2 (if can-fence (zero-bytes (DMA-BUF-CAP)) (dmabufentry-backing-bytes ent)))
+                 (ent2 (make-dmabufentry
+                         bid (dmabufentry-queue-kind ent) (dmabufentry-gen ent)
+                         (l2/BUF-STATE-FREE) (dmabufentry-iova ent) 0
+                         dev-backed can-fence is-lost tlb-ok backing2 -1 nil)))
+            (dispose-bufs-loop (cdr ids) (put m bid ent2) fenced-ids lost-ids
+                               confirmed tlb-ok hw-hal terminal-plat (and all-fenced can-fence)))))))
+
+  ;; Execute Section 7.2 steps 1..6 (fence, driver stop + TLB shootdown, device stop/FLR, IOTLB
+  ;; invalidation, outcome delivery, lent-buffer disposition). Enforces that device-backed is NEVER
+  ;; cleared without confirmed teardown + TLB shootdown + immutable HW-HAL fenced status, and returns
+  ;; the updated (quarantine-latched on DEAD) FsStore inside TeardownResult.
+  (def virtio-fault-teardown ((st cs/NetBrokerState) (ifc-st ifc/IfcLifecycle) (tbl ifc/TupleTable)
+                              (drv VirtioDriverState) (ack TeardownAck) (planned bool)
+                              (fs-opt (? fss/FsStore))) -> TeardownResult
+    (if (or (fx= (ifc/ifclifecycle-fsm-state ifc-st) (ifc/IFC-FSM-DEAD))
+            (equal (virtiodriverstate-fault-reason drv) "device_dead"))
+      (let* ((fs2 (if (not (null fs-opt)) (fss/os-fs-quarantine-latch fs-opt) fs-opt))
+             (fs-latched (and (not (null fs2)) (fss/fsstore-quarantined fs2))))
+        (make-teardownresult nil "device_dead" st ifc-st tbl drv nil fs-latched fs2))
+      (let* (;; Step 1: Fence via os.net_core_ifc (if not already FENCING from planned net-quiesce).
+           (f1 (if (and planned (fx= (ifc/ifclifecycle-fsm-state ifc-st) (ifc/IFC-FSM-FENCING)))
+                 (ifc/make-ifcfsmresult t "already_fencing" st ifc-st tbl
+                                        (cs/net-outcome-ok "already_fencing" 1 0 0 0 "" 0 0
+                                                           (core/net-quarantined-p st))
+                                        nil)
+                 (ifc/net-ifc-on-fault st ifc-st tbl)))
+           (st1 (ifc/ifcfsmresult-broker f1))
+           (ifc1 (ifc/ifcfsmresult-ifc f1))
+           (tbl1 (ifc/ifcfsmresult-tuple-tbl f1))
+           (tkt (ifc/ifclifecycle-ticket ifc1))
+           (new-ep (ifc/ifclifecycle-ticket-epoch ifc1))
+           ;; Steps 2..4 confirmation checks (Sections 7.2, 7.3, 7.4).
+           (is-vmm (teardownack-is-native-vmm ack))
+           (is-t1 (teardownack-is-t1 ack))
+           (terminal-plat (or is-t1 is-vmm))
+           (step2-ok (and (or is-vmm (teardownack-irq-drained ack))
+                          (teardownack-driver-stopped ack)
+                          (teardownack-tlb-shootdown-acked ack)))
+           (step3-ok (or (teardownack-device-status-zero ack) (teardownack-flr-ok ack)))
+           (step4-ok (or terminal-plat (teardownack-iotlb-invalidated ack)))
+           (confirmed (and step2-ok step3-ok step4-ok))
+           ;; Step 5: Complete fence (FENCING -> DOWN or DEAD + quarantine).
+           (f2 (if (fx= (ifc/ifclifecycle-fsm-state ifc1) (ifc/IFC-FSM-FENCING))
+                 (ifc/net-ifc-complete-fence st1 ifc1 tbl1 tkt confirmed)
+                 f1))
+           (st2 (ifc/ifcfsmresult-broker f2))
+           (ifc2-raw (ifc/ifcfsmresult-ifc f2))
+           (tbl2 (ifc/ifcfsmresult-tuple-tbl f2))
+           (fs2 (if (and (not confirmed) (not (null fs-opt)))
+                  (fss/os-fs-quarantine-latch fs-opt)
+                  fs-opt))
+           (fs-latched (and (not confirmed) (not (null fs2)) (fss/fsstore-quarantined fs2)))
+           ;; Step 6: Lent-buffer disposition (device-backed cleared ONLY if confirmed & tlb-ok & hw-hal & fenced).
+           (tlb-ok (teardownack-tlb-shootdown-acked ack))
+           (hw-hal (and (teardownack-hw-hal-present ack)
+                        (ifc/ifclifecycle-hw-hal-present ifc2-raw)
+                        (not terminal-plat)))
+           (rx-disp (dispose-bufs-loop
+                      (virtiodriverstate-rx-order drv) (virtiodriverstate-rx-bufs drv)
+                      (teardownack-fenced-rx-ids ack) (teardownack-lost-rx-ids ack)
+                      confirmed tlb-ok hw-hal terminal-plat t))
+           (tx-disp (dispose-bufs-loop
+                      (virtiodriverstate-tx-order drv) (virtiodriverstate-tx-bufs drv)
+                      (teardownack-fenced-tx-ids ack) (teardownack-lost-tx-ids ack)
+                      confirmed tlb-ok hw-hal terminal-plat t))
+           (all-fenced (and (cdr rx-disp) (cdr tx-disp)))
+           (can-reinit (and confirmed hw-hal tlb-ok (not terminal-plat) all-fenced
+                            (not (core/net-quarantined-p st2))
+                            (fx< new-ep (cs/NET-MAX-ID))))
+           ;; Sync IfcLifecycle hw-hal-present & lent-fenced with verified disposition (preserving v2 fields).
+           (ifc2 (ifc/net-ifc-with-hal-disposition ifc2-raw hw-hal all-fenced))
+           (drv2 (make-virtiodriverstate
+                   (virtiodriverstate-ifc-id drv) new-ep (virtiodriverstate-backend-kind drv)
+                   (virtiodriverstate-rx-prefix drv) (virtiodriverstate-rx-span drv)
+                   (virtiodriverstate-tx-prefix drv)
+                   (virtiodriverstate-non-coherent drv) (virtiodriverstate-dma-sync-present drv)
+                   (virtiodriverstate-dma-sync-cpu-calls drv)
+                   (virtiodriverstate-dma-sync-dev-calls drv)
+                   (car rx-disp) (car tx-disp)
+                   (virtiodriverstate-rx-order drv) (virtiodriverstate-tx-order drv)
+                   (virtiodriverstate-tx-max-credits drv) (virtiodriverstate-tx-max-credits drv)
+                   nil t (if confirmed (virtiodriverstate-ring-faulted drv) t)
+                   (if confirmed (virtiodriverstate-fault-reason drv) "device_dead")
+                   "" nil)))
+      (make-teardownresult confirmed (if confirmed "down" "device_dead")
+                           st2 ifc2 tbl2 drv2 can-reinit fs-latched fs2))))
+
+  ;; Reclaim one fenced, non-lost, TLB-shootdown-confirmed buffer for re-initialization after scrubbing
+  ;; its backing bytes to zeros and incrementing gen (refuses dead drivers, lost or unconfirmed buffers, Section 7.2).
+  (def virtio-reclaim-fenced-buf ((drv VirtioDriverState) (qkind i64) (buf-id i64))
+    -> (res/Result VirtioDriverState str)
+    (cond
+      ((equal (virtiodriverstate-fault-reason drv) "device_dead") (res/Err "ERR_STATE"))
+      ((and (not (fx= qkind (QUEUE-KIND-RX))) (not (fx= qkind (QUEUE-KIND-TX)))) (res/Err "ERR_ARG"))
+      (t
+       (let ((m (if (fx= qkind (QUEUE-KIND-RX))
+                  (virtiodriverstate-rx-bufs drv)
+                  (virtiodriverstate-tx-bufs drv))))
+         (if (not (has m buf-id))
+           (res/Err "ERR_ARG")
+           (let ((ent (get m buf-id)))
+             (if (not (virtio-buf-reusable-p ent))
+               (res/Err "ERR_STATE")
+               (let* ((next-gen (fx+ (dmabufentry-gen ent) 1))
+                      (ent2 (make-dmabufentry
+                              buf-id qkind next-gen (l2/BUF-STATE-FREE)
+                              (dmabufentry-iova ent) 0 t t nil t (zero-bytes (DMA-BUF-CAP)) -1 nil))
+                      (rxm2 (if (fx= qkind (QUEUE-KIND-RX)) (put m buf-id ent2) (virtiodriverstate-rx-bufs drv)))
+                      (txm2 (if (fx= qkind (QUEUE-KIND-TX)) (put m buf-id ent2) (virtiodriverstate-tx-bufs drv))))
+                 (res/Ok (drv-with-queues
+                           drv rxm2 txm2
+                           (virtiodriverstate-dma-sync-cpu-calls drv)
+                           (virtiodriverstate-dma-sync-dev-calls drv)
+                           (virtiodriverstate-tx-free-credits drv)
+                           (virtiodriverstate-private-rx-copy drv)
+                           (virtiodriverstate-posted-descs drv)))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. T1 Synchronous Native UDP Service Loop (Sections 6.6, 7.1, 7.5, A.6)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build a T1State with link marked down at new-epoch and RX hold cleared after fault or quiesce.
+  (def- t1-state-mark-down ((t1s t1/T1State) (new-epoch i64)) -> t1/T1State
+    (let* ((lk (t1/t1state-link t1s))
+           (lk2 (l2/make-linkfacts
+                  (l2/linkfacts-ifc-id lk) new-epoch nil (l2/linkfacts-mac lk)
+                  (l2/linkfacts-ipv4 lk) (l2/linkfacts-prefix-len lk)
+                  (l2/linkfacts-mtu lk) (l2/linkfacts-rx-prefix lk)
+                  (l2/linkfacts-rx-span lk))))
+      (t1/make-t1state
+        (t1/t1state-ifc-id t1s) lk2 (t1/t1state-clock t1s)
+        (l2/l2l3-arp-cache-invalidate-epoch (t1/t1state-arp t1s) new-epoch)
+        (t1/t1state-icmp-rate t1s) (t1/t1state-tx-free-credits t1s)
+        (t1/t1state-endpoints t1s) (t1/make-t1rxhold nil -1 0 "" 0)
+        (t1/t1state-next-ip-id t1s))))
+
+  ;; Find T1 endpoint index owning (handle, handle-gen), or -1 if absent.
+  (def- t1-svc-find-ep-by-handle ((i i64) (eps (map i64 t1/T1EndpointSlot))
+                                  (h i64) (hgen i64)) -> i64
+    (if (fx>= i (t1/T1-MAX-ENDPOINTS))
+      -1
+      (let ((e (get eps i)))
+        (if (and (t1/t1endpointslot-in-use e)
+                 (fx= (t1/t1endpointslot-handle e) h)
+                 (fx= (t1/t1endpointslot-handle-gen e) hgen))
+          i
+          (t1-svc-find-ep-by-handle (fx+ i 1) eps h hgen)))))
+
+  ;; Find T1 endpoint index whose live connected 6-tuple matches inbound UDP datagram, or -1 if none.
+  (def- t1-svc-match-udp-ep ((i i64) (st cs/NetBrokerState) (t1s t1/T1State)
+                             (dgram l2/UdpDatagram)) -> i64
+    (if (fx>= i (t1/T1-MAX-ENDPOINTS))
+      -1
+      (let ((e (get (t1/t1state-endpoints t1s) i)))
+        (if (not (t1/t1endpointslot-in-use e))
+          (t1-svc-match-udp-ep (fx+ i 1) st t1s dgram)
+          (let ((cid (t1/t1endpointslot-conn-id e)))
+            (if (not (has (cs/netbrokerstate-conns st) cid))
+              (t1-svc-match-udp-ep (fx+ i 1) st t1s dgram)
+              (let* ((c (get (cs/netbrokerstate-conns st) cid))
+                     (lk (t1/t1state-link t1s))
+                     (tup (l2/make-udpendpointtuple
+                            (t1/t1state-ifc-id t1s) (l2/linkfacts-ifc-epoch lk)
+                            (l2/linkfacts-ipv4 lk) (t1/t1endpointslot-local-port e)
+                            (cs/connrecord-peer-literal c) (cs/connrecord-peer-port c)
+                            (not (fx= (cs/connrecord-state c) (cs/CONN-STATE-CLOSING))))))
+                (if (l2/l2l3-udp-matches-endpoint-p dgram (t1/t1state-ifc-id t1s)
+                                                    (l2/linkfacts-ifc-epoch lk) tup)
+                  i
+                  (t1-svc-match-udp-ep (fx+ i 1) st t1s dgram)))))))))
+
+  ;; True iff an Ethernet II frame carries EtherType ARP (0x0806).
+  (def- eth-frame-arp-p ((frame str)) -> bool
+    (and (fx>= (len frame) 14)
+         (fx= (byte frame 12) 8)
+         (fx= (byte frame 13) 6)))
+
+  ;; Monotonically join AlienFS DomainState provenance into broker NetPrincipal for dom-id
+  ;; (Section 0, A.1): hwm=max, fhwm=max, sinks=AND, freeze latched monotonically. Fails closed
+  ;; with ERR_STALE whenever AlienFS domain-gen differs from broker principal domain-gen.
+  (def virtio-sync-dom-prov-in ((st cs/NetBrokerState) (fs-opt (? fss/FsStore)) (dom-id i64))
+    -> (res/Result cs/NetBrokerState str)
+    (if (or (null fs-opt) (not (has (cs/netbrokerstate-principals st) dom-id)))
+      (res/Ok st)
+      (let ((d-opt (fss/os-fs-get-domain fs-opt dom-id)))
+        (if (null d-opt)
+          (res/Ok st)
+          (let ((p (get (cs/netbrokerstate-principals st) dom-id)))
+            (if (not (fx= (acc-fs/domainstate-gen d-opt) (cs/netprincipal-domain-gen p)))
+              (res/Err "ERR_STALE")
+              (let* ((fs-hwm (acc-fs/domainstate-hwm-cls d-opt))
+                     (fs-fhwm (acc-fs/domainstate-foreign-hwm d-opt))
+                     (fs-sinks (acc-fs/domainstate-sinks-ceil d-opt))
+                     (hwm (if (fx> fs-hwm (cs/netprincipal-hwm-cls p)) fs-hwm (cs/netprincipal-hwm-cls p)))
+                     (fhwm (if (fx> fs-fhwm (cs/netprincipal-foreign-hwm p)) fs-fhwm (cs/netprincipal-foreign-hwm p)))
+                     (sinks (fxand fs-sinks (cs/netprincipal-sinks-ceil p)))
+                     (freeze (or (cs/netprincipal-ramfs-frozen p) (fx>= hwm 2) (not (fx= sinks 63))))
+                     (p2 (cs/make-netprincipal
+                           (cs/netprincipal-boot-id p) (cs/netprincipal-dom-id p)
+                           (cs/netprincipal-domain-gen p) (cs/netprincipal-live p)
+                           (cs/netprincipal-untrusted p) (cs/netprincipal-net-recv-ok p)
+                           (cs/netprincipal-has-dma p) (cs/netprincipal-has-shared-alias p)
+                           hwm fhwm sinks freeze
+                           (or (cs/netprincipal-freeze-gates-set p) freeze))))
+                (res/Ok (cs/net-broker-with-principals
+                          st (put (cs/netbrokerstate-principals st) dom-id p2)
+                          (cs/netbrokerstate-next-gen st))))))))))
+
+  ;; Synchronize all broker principals from AlienFS DomainState monotonically, failing closed
+  ;; with ERR_STALE on any domain generation mismatch.
+  (def virtio-sync-all-dom-prov-in ((ks (list i64)) (st cs/NetBrokerState) (fs-opt (? fss/FsStore)))
+    -> (res/Result cs/NetBrokerState str)
+    (if (null ks)
+      (res/Ok st)
+      (match (virtio-sync-dom-prov-in st fs-opt (car ks))
+        ((res/Err e) (res/Err e))
+        ((res/Ok st1) (virtio-sync-all-dom-prov-in (cdr ks) st1 fs-opt)))))
+
+  ;; Monotonically join broker NetPrincipal provenance back into AlienFS DomainState (NEVER lowers
+  ;; hwm/fhwm or restores stripped sinks, and NEVER writes back on generation mismatch, Section 0, 4.5).
+  (def virtio-sync-dom-prov-out ((fs-opt (? fss/FsStore)) (st cs/NetBrokerState) (dom-id i64))
+    -> (? fss/FsStore)
+    (if (or (null fs-opt) (not (has (cs/netbrokerstate-principals st) dom-id)))
+      fs-opt
+      (let ((d-opt (fss/os-fs-get-domain fs-opt dom-id)))
+        (if (null d-opt)
+          fs-opt
+          (let ((p (get (cs/netbrokerstate-principals st) dom-id)))
+            (if (not (fx= (acc-fs/domainstate-gen d-opt) (cs/netprincipal-domain-gen p)))
+              fs-opt
+              (let* ((fs-hwm (acc-fs/domainstate-hwm-cls d-opt))
+                     (fs-fhwm (acc-fs/domainstate-foreign-hwm d-opt))
+                     (fs-sinks (acc-fs/domainstate-sinks-ceil d-opt))
+                     (hwm (if (fx> fs-hwm (cs/netprincipal-hwm-cls p)) fs-hwm (cs/netprincipal-hwm-cls p)))
+                     (fhwm (if (fx> fs-fhwm (cs/netprincipal-foreign-hwm p)) fs-fhwm (cs/netprincipal-foreign-hwm p)))
+                     (sinks (fxand fs-sinks (cs/netprincipal-sinks-ceil p)))
+                     (d2 (acc-fs/make-domainstate
+                           (acc-fs/domainstate-dom-id d-opt) (acc-fs/domainstate-name d-opt)
+                           (acc-fs/domainstate-gen d-opt) (acc-fs/domainstate-untrusted d-opt)
+                           hwm fhwm sinks (acc-fs/domainstate-slot-count d-opt))))
+                (fss/os-fs-set-domain fs-opt d2))))))))
+
+  ;; Construct a T1ServiceState and post all 3 initial RX descriptors with len = rx-span (Appendix A.6).
+  (def virtio-t1-new ((st cs/NetBrokerState) (facts l2/LinkFacts) (now-ms i64)
+                      (drain-bound-ms i64) (dma-base i64) (backend-kind i64)
+                      (non-coherent bool) (dma-sync-present bool)) -> T1ServiceState
+    (let* ((iid (l2/linkfacts-ifc-id facts))
+           (iep (l2/linkfacts-ifc-epoch facts))
+           (t1s (t1/net-t1-state-new iid facts now-ms drain-bound-ms))
+           (ifc-st (ifc/net-ifc-lifecycle-new iid iep nil))
+           (tbl (ifc/net-tuple-table-new iid))
+           (drv0 (if (fx= backend-kind (BACKEND-KIND-HAL))
+                   (hal-state-new iid iep (T1-RX-BUFS) (T1-TX-BUFS) dma-base (fx+ dma-base 8192)
+                                  non-coherent dma-sync-present)
+                   (virtio-state-new-t1 iid iep dma-base non-coherent dma-sync-present)))
+           (drv1 (virtio-post-all-rx st drv0)))
+      (make-t1servicestate st t1s ifc-st tbl drv1 nil nil)))
+
+  ;; Bind an AlienFS FsStore to T1ServiceState and monotonically join all matching domain provenance;
+  ;; any domain with a mismatched generation will fail closed on every subsequent T1 operation.
+  (def virtio-t1-with-fs ((svc T1ServiceState) (fs-opt (? fss/FsStore))) -> T1ServiceState
+    (let* ((st0 (t1servicestate-broker svc))
+           (st1 (match (virtio-sync-all-dom-prov-in (map-keys (cs/netbrokerstate-principals st0)) st0 fs-opt)
+                  ((res/Ok s) s)
+                  ((res/Err _) st0))))
+      (make-t1servicestate st1 (t1servicestate-t1 svc) (t1servicestate-ifc svc)
+                           (t1servicestate-tuple-tbl svc) (t1servicestate-drv svc)
+                           (t1servicestate-last-tx-desc svc) fs-opt)))
+
+  ;; Open a T1 UDP endpoint through the service loop with monotone AlienFS provenance sync (Section 6.6).
+  (def virtio-t1-open ((svc T1ServiceState) (caller cs/NetCaller) (slot-id i64) (url-str str))
+    -> (pair T1ServiceState abi/NetOutcome)
+    (let* ((fs0 (t1servicestate-fs svc))
+           (st0 (t1servicestate-broker svc)))
+      (match (virtio-sync-dom-prov-in st0 fs0 (cs/netcaller-dom-id caller))
+        ((res/Err ec)
+         (cons svc (cs/net-outcome-clean ec (core/net-quarantined-p st0))))
+        ((res/Ok st-in)
+         (let* ((cr (t1/net-t1-open st-in (t1servicestate-t1 svc) caller slot-id url-str))
+                (st2 (t1/t1callresult-broker cr))
+                (fs1 (virtio-sync-dom-prov-out fs0 st2 (cs/netcaller-dom-id caller)))
+                (svc2 (make-t1servicestate
+                        st2 (t1/t1callresult-t1 cr)
+                        (t1servicestate-ifc svc) (t1servicestate-tuple-tbl svc)
+                        (t1servicestate-drv svc) (t1servicestate-last-tx-desc svc) fs1)))
+           (cons svc2 (t1/t1callresult-outcome cr)))))))
+
+  ;; Send a UDP datagram through the T1 service loop: syncs AlienFS provenance monotonically, checks
+  ;; free TX buffer and virtio-post-tx success before committing NetOk (rolling back on post failure).
+  (def virtio-t1-send ((svc T1ServiceState) (caller cs/NetCaller) (handle i64) (handle-gen i64)
+                       (payload str) (input-private-frozen bool))
+    -> (pair T1ServiceState abi/NetOutcome)
+    (let* ((fs0 (t1servicestate-fs svc))
+           (st0 (t1servicestate-broker svc)))
+      (match (virtio-sync-dom-prov-in st0 fs0 (cs/netcaller-dom-id caller))
+        ((res/Err ec)
+         (cons svc (cs/net-outcome-clean ec (core/net-quarantined-p st0))))
+        ((res/Ok st-in)
+         (let* ((t1s0 (t1servicestate-t1 svc))
+                (drv0 (t1servicestate-drv svc))
+                (cr (t1/net-t1-send st-in t1s0 caller handle handle-gen payload input-private-frozen))
+                (st2 (t1/t1callresult-broker cr))
+                (t1s2 (t1/t1callresult-t1 cr))
+                (cmd (t1/t1callresult-posted-frame cr)))
+           (if (null cmd)
+             (let ((fs1 (virtio-sync-dom-prov-out fs0 st2 (cs/netcaller-dom-id caller))))
+               (cons (make-t1servicestate st2 t1s2 (t1servicestate-ifc svc)
+                                          (t1servicestate-tuple-tbl svc) drv0 nil fs1)
+                     (t1/t1callresult-outcome cr)))
+             (match cmd
+               ((abi/FramePostTx ep _ _ frame)
+                (let* ((bid (virtio-find-free-tx-buf drv0))
+                       (is-arp (eth-frame-arp-p frame))
+                       (ep-idx (if is-arp
+                                 -1
+                                 (t1-svc-find-ep-by-handle 0 (t1/t1state-endpoints t1s2) handle handle-gen)))
+                       (pr (if (fx< bid 0)
+                             (make-virtiopostresult nil "ERR_LIMIT" drv0 nil)
+                             (virtio-post-tx st2 drv0 ep bid frame ep-idx is-arp))))
+                  (if (not (virtiopostresult-ok pr))
+                    (let* ((ec (virtiopostresult-code pr))
+                           (res-k (if (equal ec "ERR_NET_RESET") (abi/NetErrReset) (abi/NetErrCall)))
+                           (out-fail (abi/make-netoutcome res-k ec 1 0 0 0 "" 0 0
+                                                          (core/net-quarantined-p st-in))))
+                      (cons (make-t1servicestate st-in t1s0 (t1servicestate-ifc svc)
+                                                 (t1servicestate-tuple-tbl svc) drv0 nil fs0)
+                            out-fail))
+                    (let ((fs1 (virtio-sync-dom-prov-out fs0 st2 (cs/netcaller-dom-id caller))))
+                      (cons (make-t1servicestate st2 t1s2 (t1servicestate-ifc svc)
+                                                 (t1servicestate-tuple-tbl svc)
+                                                 (virtiopostresult-drv pr) (virtiopostresult-desc pr) fs1)
+                            (t1/t1callresult-outcome cr))))))
+               ((abi/FrameRepostRx _ _ _)
+                (let ((fs1 (virtio-sync-dom-prov-out fs0 st2 (cs/netcaller-dom-id caller))))
+                  (cons (make-t1servicestate st2 t1s2 (t1servicestate-ifc svc)
+                                             (t1servicestate-tuple-tbl svc) drv0 nil fs1)
+                        (t1/t1callresult-outcome cr)))))))))))
+
+  ;; Run terminal T1 fault teardown on a ring-invariant violation: NEVER fabricates hardware acks;
+  ;; fails closed to DEAD, latches both network and AlienFS quarantine, and preserves device-backed.
+  (def- t1-svc-terminal-fault ((svc T1ServiceState)) -> T1ServiceState
+    (let* ((ack (make-teardownack nil nil nil nil nil nil nil nil nil nil nil t nil))
+           (td (virtio-fault-teardown
+                 (t1servicestate-broker svc) (t1servicestate-ifc svc)
+                 (t1servicestate-tuple-tbl svc) (t1servicestate-drv svc)
+                 ack nil (t1servicestate-fs svc)))
+           (new-ep (ifc/ifclifecycle-ticket-epoch (teardownresult-ifc td)))
+           (t1-down (t1-state-mark-down (t1servicestate-t1 svc) new-ep)))
+      (make-t1servicestate (teardownresult-broker td) t1-down (teardownresult-ifc td)
+                           (teardownresult-tuple-tbl td) (teardownresult-drv td)
+                           nil (teardownresult-fs td))))
+
+  ;; Process one TX completion in the T1 service loop; returns credit or triggers terminal T1 fault.
+  (def virtio-t1-on-tx-complete ((svc T1ServiceState) (comp-epoch i64) (comp-buf-id i64)
+                                 (comp-gen i64) (used-len i64)) -> T1ServiceTxResult
+    (let* ((st (t1servicestate-broker svc))
+           (t1s (t1servicestate-t1 svc))
+           (tr (virtio-complete-tx (t1servicestate-drv svc) (t1/t1state-link t1s)
+                                   comp-epoch comp-buf-id comp-gen used-len)))
+      (cond
+        ((virtiotxcompresult-ring-fault tr)
+         (let ((svc-f (t1-svc-terminal-fault
+                        (make-t1servicestate st t1s (t1servicestate-ifc svc)
+                                             (t1servicestate-tuple-tbl svc)
+                                             (virtiotxcompresult-drv tr) nil
+                                             (t1servicestate-fs svc)))))
+           (make-t1servicetxresult "ring_fault" (virtiotxcompresult-code tr) svc-f)))
+        ((equal (virtiotxcompresult-kind tr) "ok")
+         (let* ((res-p (t1/net-t1-tx-complete-broker st t1s (virtiotxcompresult-owner-ep-idx tr)
+                                                     (virtiotxcompresult-is-arp tr)
+                                                     (cs/netbrokerstate-now-ms st)))
+                (st2 (car res-p))
+                (t1s2 (cdr res-p))
+                (svc2 (make-t1servicestate st2 t1s2 (t1servicestate-ifc svc)
+                                           (t1servicestate-tuple-tbl svc)
+                                           (virtiotxcompresult-drv tr)
+                                           (t1servicestate-last-tx-desc svc)
+                                           (t1servicestate-fs svc))))
+           (make-t1servicetxresult "ok" "" svc2)))
+        (t
+         (make-t1servicetxresult (virtiotxcompresult-kind tr) (virtiotxcompresult-code tr)
+                                 (make-t1servicestate st t1s (t1servicestate-ifc svc)
+                                                      (t1servicestate-tuple-tbl svc)
+                                                      (virtiotxcompresult-drv tr)
+                                                      (t1servicestate-last-tx-desc svc)
+                                                      (t1servicestate-fs svc)))))))
+
+  ;; Post a kernel control reply (ARP reply or ICMP echo reply) from the T1 RX handler, charging the
+  ;; shared T1State TX credit ledger so driver buffers and T1 credits remain in 1:1 lockstep.
+  (def- t1-svc-post-ctrl-reply ((st cs/NetBrokerState) (t1s t1/T1State) (drv VirtioDriverState)
+                                (ep i64) (reply-frame str))
+    -> (pair t1/T1State (pair VirtioDriverState (? VirtioDesc)))
+    (let ((bid (virtio-find-free-tx-buf drv))
+          (t1-cred (t1/t1state-tx-free-credits t1s)))
+      (if (or (fx< bid 0) (fx<= t1-cred 0))
+        (cons t1s (cons drv nil))
+        (let ((pr (virtio-post-tx st drv ep bid reply-frame -1 t)))
+          (if (not (virtiopostresult-ok pr))
+            (cons t1s (cons drv nil))
+            (let ((t1s2 (t1/make-t1state
+                          (t1/t1state-ifc-id t1s) (t1/t1state-link t1s) (t1/t1state-clock t1s)
+                          (t1/t1state-arp t1s) (t1/t1state-icmp-rate t1s) (fx- t1-cred 1)
+                          (t1/t1state-endpoints t1s) (t1/t1state-rx-hold t1s)
+                          (t1/t1state-next-ip-id t1s))))
+              (cons t1s2 (cons (virtiopostresult-drv pr) (virtiopostresult-desc pr)))))))))
+
+  ;; Process one RX completion in the T1 service loop: respects single RX hold, normalizes via K12,
+  ;; dispatches ARP/ICMP/UDP via os.net_l2l3, and delivers matched UDP payloads with provenance sync.
+  (def virtio-t1-on-rx-complete ((svc T1ServiceState) (comp-epoch i64) (comp-buf-id i64)
+                                 (comp-gen i64) (comp-len i64) (raw-dma-bytes str))
+    -> T1ServiceRxResult
+    (let* ((st (t1servicestate-broker svc))
+           (fs0 (t1servicestate-fs svc))
+           (now-ms (cs/netbrokerstate-now-ms st))
+           (t1a (t1/net-t1-check-clock (t1servicestate-t1 svc) now-ms))
+           (rxh (t1/t1state-rx-hold t1a))
+           (hold-busy (and (t1/t1rxhold-present rxh)
+                           (fx< (fx- now-ms (t1/t1rxhold-arrived-ms rxh)) (t1/T1-RX-HOLD-MS)))))
+      (if hold-busy
+        (make-t1servicerxresult "rx_hold_busy" "hold_occupied" svc nil)
+        (let* ((lk (t1/t1state-link t1a))
+               (rr (virtio-complete-rx st (t1servicestate-drv svc) lk
+                                       comp-epoch comp-buf-id comp-gen comp-len raw-dma-bytes)))
+          (cond
+            ((virtiorxcompresult-ring-fault rr)
+             (let ((svc-f (t1-svc-terminal-fault
+                            (make-t1servicestate st t1a (t1servicestate-ifc svc)
+                                                 (t1servicestate-tuple-tbl svc)
+                                                 (virtiorxcompresult-drv rr) nil fs0))))
+               (make-t1servicerxresult "ring_fault" (virtiorxcompresult-code rr) svc-f nil)))
+            ((or (not (equal (virtiorxcompresult-kind rr) "frame"))
+                 (null (virtiorxcompresult-event rr)))
+             (make-t1servicerxresult (virtiorxcompresult-kind rr) (virtiorxcompresult-code rr)
+                                     (make-t1servicestate st t1a (t1servicestate-ifc svc)
+                                                          (t1servicestate-tuple-tbl svc)
+                                                          (virtiorxcompresult-drv rr)
+                                                          (t1servicestate-last-tx-desc svc) fs0)
+                                     nil))
+            (t
+             (let ((ev (virtiorxcompresult-event rr)))
+               (if (null ev)
+                 (make-t1servicerxresult "drop" "no_event"
+                                         (make-t1servicestate st t1a (t1servicestate-ifc svc)
+                                                              (t1servicestate-tuple-tbl svc)
+                                                              (virtiorxcompresult-drv rr)
+                                                              (t1servicestate-last-tx-desc svc) fs0)
+                                         nil)
+                 (let* ((drv1 (virtiorxcompresult-drv rr))
+                        (out (l2/l2l3-dispatch-rx-event ev lk (t1/t1state-arp t1a)
+                                                        (t1/t1state-icmp-rate t1a) now-ms
+                                                        (t1/t1state-next-ip-id t1a))))
+                   (match out
+                     ((l2/L2L3ArpReply next-arp)
+                      (let ((t1b (t1/make-t1state
+                                   (t1/t1state-ifc-id t1a) lk (t1/t1state-clock t1a) next-arp
+                                   (t1/t1state-icmp-rate t1a) (t1/t1state-tx-free-credits t1a)
+                                   (t1/t1state-endpoints t1a) (t1/t1state-rx-hold t1a)
+                                   (t1/t1state-next-ip-id t1a))))
+                        (make-t1servicerxresult "arp_reply" ""
+                                                (make-t1servicestate st t1b (t1servicestate-ifc svc)
+                                                                     (t1servicestate-tuple-tbl svc) drv1
+                                                                     (t1servicestate-last-tx-desc svc) fs0)
+                                                nil)))
+                     ((l2/L2L3ArpRequestReply reply-fr)
+                      (let* ((rp (t1-svc-post-ctrl-reply st t1a drv1 (l2/linkfacts-ifc-epoch lk) reply-fr))
+                             (t1b (car rp))
+                             (dp (cdr rp)))
+                        (make-t1servicerxresult "arp_req_reply" ""
+                                                (make-t1servicestate st t1b (t1servicestate-ifc svc)
+                                                                     (t1servicestate-tuple-tbl svc) (car dp)
+                                                                     (cdr dp) fs0)
+                                                (cdr dp))))
+                     ((l2/L2L3IcmpEchoReply next-rate reply-fr)
+                      (let* ((t1-r (t1/make-t1state
+                                     (t1/t1state-ifc-id t1a) lk (t1/t1state-clock t1a)
+                                     (t1/t1state-arp t1a) next-rate (t1/t1state-tx-free-credits t1a)
+                                     (t1/t1state-endpoints t1a) (t1/t1state-rx-hold t1a)
+                                     (fxand (fx+ (t1/t1state-next-ip-id t1a) 1) 65535)))
+                             (rp (t1-svc-post-ctrl-reply st t1-r drv1 (l2/linkfacts-ifc-epoch lk) reply-fr))
+                             (t1b (car rp))
+                             (dp (cdr rp)))
+                        (make-t1servicerxresult "icmp_echo_reply" ""
+                                                (make-t1servicestate st t1b (t1servicestate-ifc svc)
+                                                                     (t1servicestate-tuple-tbl svc) (car dp)
+                                                                     (cdr dp) fs0)
+                                                (cdr dp))))
+                     ((l2/L2L3UdpDeliver dgram)
+                      (let ((ep-idx (t1-svc-match-udp-ep 0 st t1a dgram)))
+                        (if (fx< ep-idx 0)
+                          (make-t1servicerxresult "udp_drop" "no_matching_ep"
+                                                  (make-t1servicestate st t1a (t1servicestate-ifc svc)
+                                                                       (t1servicestate-tuple-tbl svc) drv1
+                                                                       (t1servicestate-last-tx-desc svc) fs0)
+                                                  nil)
+                          (let* ((ep (get (t1/t1state-endpoints t1a) ep-idx))
+                                 (cid (t1/t1endpointslot-conn-id ep))
+                                 (dom (if (has (cs/netbrokerstate-conns st) cid)
+                                        (cs/connrecord-owner-dom (get (cs/netbrokerstate-conns st) cid))
+                                        -1))
+                                 (sync-r (if (fx>= dom 0) (virtio-sync-dom-prov-in st fs0 dom) (res/Ok st))))
+                            (match sync-r
+                              ((res/Err ec)
+                               (make-t1servicerxresult "udp_drop" ec
+                                                       (make-t1servicestate st t1a (t1servicestate-ifc svc)
+                                                                            (t1servicestate-tuple-tbl svc) drv1
+                                                                            (t1servicestate-last-tx-desc svc) fs0)
+                                                       nil))
+                              ((res/Ok st-in)
+                               (let* ((dp (t1/net-t1-rx-deliver st-in t1a ep-idx (l2/udpdatagram-payload dgram)))
+                                      (fs1 (if (fx>= dom 0) (virtio-sync-dom-prov-out fs0 (car dp) dom) fs0)))
+                                 (make-t1servicerxresult "udp_delivered" ""
+                                                         (make-t1servicestate (car dp) (cdr dp)
+                                                                              (t1servicestate-ifc svc)
+                                                                              (t1servicestate-tuple-tbl svc) drv1
+                                                                              (t1servicestate-last-tx-desc svc) fs1)
+                                                         nil))))))))
+                     ((l2/L2L3Drop reason)
+                      (make-t1servicerxresult "drop" reason
+                                              (make-t1servicestate st t1a (t1servicestate-ifc svc)
+                                                                   (t1servicestate-tuple-tbl svc) drv1
+                                                                   (t1servicestate-last-tx-desc svc) fs0)
+                                              nil))))))))))))
+
+  ;; Receive from a T1 UDP endpoint through the service loop with monotone provenance sync (Section 6.6).
+  (def virtio-t1-recv ((svc T1ServiceState) (caller cs/NetCaller) (handle i64) (handle-gen i64)
+                       (max-bytes i64)) -> (pair T1ServiceState (pair abi/NetOutcome str))
+    (let* ((fs0 (t1servicestate-fs svc))
+           (st0 (t1servicestate-broker svc)))
+      (match (virtio-sync-dom-prov-in st0 fs0 (cs/netcaller-dom-id caller))
+        ((res/Err ec)
+         (cons svc (cons (cs/net-outcome-clean ec (core/net-quarantined-p st0)) "")))
+        ((res/Ok st-in)
+         (let* ((cr (t1/net-t1-recv st-in (t1servicestate-t1 svc) caller handle handle-gen max-bytes))
+                (st2 (t1/t1callresult-broker cr))
+                (fs1 (virtio-sync-dom-prov-out fs0 st2 (cs/netcaller-dom-id caller)))
+                (svc2 (make-t1servicestate
+                        st2 (t1/t1callresult-t1 cr)
+                        (t1servicestate-ifc svc) (t1servicestate-tuple-tbl svc)
+                        (t1servicestate-drv svc) (t1servicestate-last-tx-desc svc) fs1)))
+           (cons svc2 (cons (t1/t1callresult-outcome cr) (t1/t1callresult-bytes cr))))))))
+
+  ;; Poll a T1 UDP endpoint through the service loop (Section 6.6).
+  (def virtio-t1-poll ((svc T1ServiceState) (caller cs/NetCaller) (handle i64) (handle-gen i64))
+    -> (pair T1ServiceState abi/NetOutcome)
+    (let* ((cr (t1/net-t1-poll (t1servicestate-broker svc) (t1servicestate-t1 svc)
+                               caller handle handle-gen))
+           (svc2 (make-t1servicestate
+                   (t1/t1callresult-broker cr) (t1/t1callresult-t1 cr)
+                   (t1servicestate-ifc svc) (t1servicestate-tuple-tbl svc)
+                   (t1servicestate-drv svc) (t1servicestate-last-tx-desc svc)
+                   (t1servicestate-fs svc))))
+      (cons svc2 (t1/t1callresult-outcome cr))))
+
+  ;; Close a T1 UDP endpoint through the service loop with monotone provenance sync (Section 6.6).
+  (def virtio-t1-close ((svc T1ServiceState) (caller cs/NetCaller) (handle i64) (handle-gen i64))
+    -> (pair T1ServiceState abi/NetOutcome)
+    (let* ((fs0 (t1servicestate-fs svc))
+           (st0 (t1servicestate-broker svc)))
+      (match (virtio-sync-dom-prov-in st0 fs0 (cs/netcaller-dom-id caller))
+        ((res/Err ec)
+         (cons svc (cs/net-outcome-clean ec (core/net-quarantined-p st0))))
+        ((res/Ok st-in)
+         (let* ((cr (t1/net-t1-close st-in (t1servicestate-t1 svc) caller handle handle-gen))
+                (st2 (t1/t1callresult-broker cr))
+                (fs1 (virtio-sync-dom-prov-out fs0 st2 (cs/netcaller-dom-id caller)))
+                (svc2 (make-t1servicestate
+                        st2 (t1/t1callresult-t1 cr)
+                        (t1servicestate-ifc svc) (t1servicestate-tuple-tbl svc)
+                        (t1servicestate-drv svc) (t1servicestate-last-tx-desc svc) fs1)))
+           (cons svc2 (t1/t1callresult-outcome cr)))))))
+
+  ;; Synchronous supervisor net-admin(quiesce) on T1 (Section 7.5): ignores caller spoofing by forcing
+  ;; is-t1=t and hw-hal-present=nil, runs Section 7.2 steps 1..6, persists latched FsStore, drops RX hold.
+  ;; Preserves T1ServiceState.fs when non-nil so a stale caller fs-opt cannot overwrite latched state.
+  (def virtio-t1-quiesce ((svc T1ServiceState) (caller cs/NetCaller) (admin-slot-id i64)
+                          (ack TeardownAck) (fs-opt (? fss/FsStore)))
+    -> (pair T1ServiceState abi/NetOutcome)
+    (let ((qr (ifc/net-ifc-on-quiesce
+                (t1servicestate-broker svc) (t1servicestate-ifc svc)
+                (t1servicestate-tuple-tbl svc) caller admin-slot-id 0 0 0)))
+      (if (not (ifc/ifcfsmresult-ok qr))
+        (cons svc (ifc/ifcfsmresult-outcome qr))
+        (let* ((safe-ack (make-teardownack
+                           (teardownack-irq-drained ack) (teardownack-driver-stopped ack)
+                           (teardownack-tlb-shootdown-acked ack) (teardownack-device-status-zero ack)
+                           (teardownack-flr-ok ack) (teardownack-iotlb-invalidated ack)
+                           nil
+                           (teardownack-fenced-rx-ids ack) (teardownack-lost-rx-ids ack)
+                           (teardownack-fenced-tx-ids ack) (teardownack-lost-tx-ids ack)
+                           t nil))
+               (fs-use (if (not (null (t1servicestate-fs svc))) (t1servicestate-fs svc) fs-opt))
+               (td (virtio-fault-teardown
+                     (ifc/ifcfsmresult-broker qr) (ifc/ifcfsmresult-ifc qr)
+                     (ifc/ifcfsmresult-tuple-tbl qr) (t1servicestate-drv svc) safe-ack t fs-use))
+               (new-ep (ifc/ifclifecycle-ticket-epoch (teardownresult-ifc td)))
+               (t1-down (t1-state-mark-down (t1servicestate-t1 svc) new-ep))
+               (svc2 (make-t1servicestate (teardownresult-broker td) t1-down
+                                          (teardownresult-ifc td) (teardownresult-tuple-tbl td)
+                                          (teardownresult-drv td) nil (teardownresult-fs td)))
+               (out (if (teardownresult-ok td)
+                      (cs/net-outcome-ok "" 1 0 0 0 "" 0 0
+                                         (core/net-quarantined-p (teardownresult-broker td)))
+                      (abi/make-netoutcome (abi/NetErrReset) "device_dead" 1 0 0 0 "" 0 0 t))))
+          (cons svc2 out))))))

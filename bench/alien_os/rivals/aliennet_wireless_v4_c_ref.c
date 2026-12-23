@@ -88,7 +88,7 @@ static int ble_v4_acl_rx_slot(BleV4Pool *p, int si, uint16_t hh, uint16_t ep, in
   return -1;
 }
 
-/* --- 2. WL4-R5 Scalar Failover Route Decision Root (exact match to lib/os_net_wl_v4_access.aln:112) --- */
+/* --- 2. WL4-R5 Scalar Failover Route Decision Root (exact match to lib/os/net_wl_v4_access.aln:112) --- */
 __attribute__((noinline, noipa))
 static int os_wl_v4_failover_route_ok(int64_t failover_enabled, int64_t unauth_backup,
                                       int64_t allow_failover_to_unauth, int64_t eff_zone,

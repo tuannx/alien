@@ -1,15 +1,13 @@
-;;; Wave-T22 library porting: drives the ported rope, num.rational, num.autodiff_rev, timeseries_core, audio, stats_sample
-;;; and robo_spatial entry points through the newtype, par-let and vec-* builtin paths.
+;;; Wave-T22 library porting: drives the ported text.rope, num.rational, num.autodiff_rev, audio, stats.sample
+;;; and local vec-sub / length-typed slice entry points through the newtype, par-let and vec-* builtin paths.
 (import result :as res)
 (import text.rope :as rp)
 (import num.rational :as q)
 (import num.autodiff :as ad)
 (import num.autodiff_rev :as rev)
-(import series.timeseries_core :as tc)
 (import audio_pcm :as pcm)
 (import audio :as au)
 (import stats.sample :as st)
-(import robo_spatial :as rs)
 
 ;; Raises with the failing check name so a broken port names itself.
 (def- check ((name str) (ok bool)) -> bool
@@ -56,18 +54,24 @@
                        (check "grad x1" (f64= (f64-vec-ref v 1) (f64* 10001.0 1.5)))))
       ((res/Err e) (check (cat "grad " e) nil)))))
 
-;; Window is one vec-sub; undiff integrates in place over seed ++ differences and inverts ts-diff.
+;; Local O(n) lag-d differencing / undifferencing exercising vec-sub + vec-append + FBIP !f64-vec.
+(def- diff-loop ((xs f64-vec) (d i64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out
+    (diff-loop xs d (fx+ i 1) n (f64-vec-set out (fx- i d) (f64- (f64-vec-ref xs i) (f64-vec-ref xs (fx- i d)))))))
+
+(def- undiff-loop ((d i64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out
+    (undiff-loop d (fx+ i 1) n (f64-vec-set out i (f64+ (f64-vec-ref out i) (f64-vec-ref out (fx- i d)))))))
+
+;; Window is one vec-sub; undiff integrates in place over seed ++ differences and inverts diff-loop.
 (def- timeseries-checks () -> bool
-  (let* ((lim (tc/ts-default-limits))
-         (xs (fill (f64-vec-make 1000 0.0) 0 5))
-         (w (tc/window xs 10 3))
-         (d (tc/ts-diff xs 3 lim)))
+  (let* ((xs (fill (f64-vec-make 1000 0.0) 0 5))
+         (w (vec-sub xs 10 13))
+         (dv (diff-loop xs 3 3 1000 (f64-vec-make 997 0.0)))
+         (seed (vec-sub xs 0 3))
+         (u (undiff-loop 3 3 1000 (vec-append seed dv))))
     (and (check "window" (equal w (f64-vec-from-list (list (f64-vec-ref xs 10) (f64-vec-ref xs 11) (f64-vec-ref xs 12)))))
-         (match d
-           ((res/Ok dv) (match (tc/ts-undiff dv (tc/window xs 0 3) lim)
-                          ((res/Ok u) (check "undiff inverts diff" (equal u xs)))
-                          (_ (check "undiff" nil))))
-           (_ (check "diff" nil))))))
+         (check "undiff inverts diff" (equal u xs)))))
 
 ;; Mono mixdown, split and single-channel merge copy the samples with vec-take.
 (def- audio-checks () -> bool
@@ -95,15 +99,29 @@
          (check "spearman par" (f64= (ok-f (st/spearman a2 b2)) 0.04479185872136788))
          (check "spearman monotone" (f64= (ok-f (st/spearman a2 (f64-vec-scale a2 3.0))) 0.9999999999999999)))))
 
-;; Link pose and inertia lanes come out of a 25-lane descriptor as length-typed vec-sub slices.
+;; Length-typed slice extractors over a 25-lane rigid-body descriptor:
+;; lanes 0..11 = 12-lane SE(3) pose, lanes 12..15 = (mass, cx, cy, cz), lanes 16..24 = 9-lane inertia tensor.
+(def- body-pose-slice ((b (f64-vec 25))) -> (f64-vec 12) (vec-sub b 0 12))
+(def- body-mass-slice ((b (f64-vec 25))) -> (f64-vec 4) (vec-sub b 12 16))
+(def- body-mass-lane ((b (f64-vec 25))) -> f64 (f64-vec-ref b 12))
+(def- body-inertia-slice ((b (f64-vec 25))) -> (f64-vec 9) (vec-sub b 16 25))
+
+;; Strictly distinct non-symmetric lane values verify every pose, mass-block, and inertia lane independently
+;; (rejecting transpositions and cross-block/offset permutations).
 (def- robo-checks () -> bool
-  (let* (((id (f64-vec 12)) (rs/robo-identity))
-         (b (vec-append id (vec-append (f64-vec-make 4 0.5) (f64-vec-make 9 0.25))))
-         (pose (rs/body-pose b))
-         (ic (rs/body-inertia b)))
-    (and (check "body pose" (equal pose (rs/robo-identity)))
-         (check "body inertia lanes" (fx= (f64-vec-len ic) 36))
-         (check "body mass" (f64= (rs/body-mass b) 0.5)))))
+  (let* ((pose-want (f64-vec-from-list (list 1.0 0.2 -0.3 0.1 1.1 0.4 -0.2 0.3 0.9 10.5 -4.25 7.75)))
+         (mass-blk (f64-vec-from-list (list 2.75 0.125 -0.25 0.375)))
+         (inert-want (f64-vec-from-list (list 3.1 0.13 -0.07 0.29 4.2 0.37 -0.19 0.43 5.3)))
+         ((b (f64-vec 25)) (vec-append pose-want (vec-append mass-blk inert-want)))
+         ((pose (f64-vec 12)) (body-pose-slice b))
+         ((mb (f64-vec 4)) (body-mass-slice b))
+         ((ic (f64-vec 9)) (body-inertia-slice b)))
+    (and (check "body pose exact lanes" (equal pose pose-want))
+         (check "body mass slice len" (fx= (f64-vec-len mb) 4))
+         (check "body mass exact slice" (equal mb mass-blk))
+         (check "body mass lane 12" (f64= (body-mass-lane b) 2.75))
+         (check "body inertia len" (fx= (f64-vec-len ic) 9))
+         (check "body inertia exact lanes" (equal ic inert-want)))))
 
 ;; Runs every porting check and reports one summary line.
 (def main () -> str

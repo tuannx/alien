@@ -1,7 +1,7 @@
 -- @alien-proof: extracted
 -- Mechanically extracted constant and behavioral refinement proofs connecting
--- OsNetWlV4SmExtracted (from lib/os_net_wl_abi_v4.aln, lib/os_net_ble_v4.aln,
--- and lib/os_net_wl_failover.aln) to the protocol model definitions in OsNetWlV4SmSafety.lean.
+-- OsNetWlV4SmExtracted (from lib/os/net_wl_abi_v4.aln, lib/os/net_ble_v4.aln,
+-- and lib/os/net_wl_failover.aln) to the protocol model definitions in OsNetWlV4SmSafety.lean.
 import AlienPrelude
 import OsNetWlV4SmExtracted
 import OsNetWlV4SmSafety
@@ -22,8 +22,7 @@ private theorem aIsFix_true {x : Int} (hlo : -1152921504606846976 <= x)
 
 private theorem aIn61_true {x : Int} (hlo : -1152921504606846976 <= x)
     (hhi : x <= 1152921504606846975) : aIn61 (AVal.int x) = true := by
-  simp only [aIn61, decide_eq_true_eq]
-  omega
+  simp_all
 
 private theorem aRet61_eq {x : Int} (hlo : -1152921504606846976 <= x)
     (hhi : x <= 1152921504606846975) : aRet61 (AVal.int x) = AVal.int x := by
@@ -77,10 +76,9 @@ theorem WSM4E1_extracted_constants_exact :
     fo_ifc_down_int = 2 ∧
     fo_ifc_starting_int = 3 ∧
     fo_ifc_dead_int = 4 := by
-  refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
-          rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  decide
 
-/-- WSM4E2: Extracted `valid_transition_p_typed` from `lib/os_net_wl_failover.aln`
+/-- WSM4E2: Extracted `valid_transition_p_typed` from `lib/os/net_wl_failover.aln`
     matches `specIfcTransition` identically across all 25 `(oldSt, newSt)` pairs of
     `OsNetWlV4SmSafety.IfcLifecycle` (in particular, `dead` is absorbing and `up` cannot
     bypass `fencing` to `down`). -/
@@ -89,7 +87,7 @@ theorem WSM4E2_extracted_valid_transition_complete (oldSt newSt : IfcLifecycle) 
       specIfcTransition oldSt newSt := by
   cases oldSt <;> cases newSt <;> rfl
 
-/-- WSM4E3: Extracted `compute_active_id` from `lib/os_net_wl_failover.aln` universally
+/-- WSM4E3: Extracted `compute_active_id` from `lib/os/net_wl_failover.aln` universally
     refines `OsNetWlV4SmSafety.computeActiveIfc` for every `FailoverBroker` within 61-bit range. -/
 theorem WSM4E3_extracted_compute_active_id_refines_model [AValModel]
     (b : FailoverBroker)
@@ -144,7 +142,7 @@ theorem WSM4E3_extracted_compute_active_id_refines_model [AValModel]
       fo_ifc_starting_int, fo_ifc_dead_int, aFxEq, aIsFix, aFxHalf, aBool, aTruth,
       aRet61, aIn61, hpIdHi', hbIdHi']
 
-/-- WSM4E4: Extracted `ctx_is_unauth_p` from `lib/os_net_wl_failover.aln` characterizes
+/-- WSM4E4: Extracted `ctx_is_unauth_p` from `lib/os/net_wl_failover.aln` characterizes
     unauthenticated interfaces iff `link_kind == 2` (WWAN) or `owe_unauth_ap == true`. -/
 theorem WSM4E4_extracted_ctx_is_unauth_exact [AValModel]
     (ifcId ifcEp st lk pfx rx dr : Int)

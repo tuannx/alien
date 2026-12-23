@@ -1191,6 +1191,14 @@
 ;; Reorder `names` with hot JIT/CLI host entrypoints first while preserving the relative order of all other exports.
 (def- xa-order-exports-hot (names) (xa-order-exports-hot-loop names names nil nil))
 
+;; Emit `xa_exports_table`, preceded by `xa_exports_count` with stably C-string-sorted entries for `--compiler-host`.
+(def xa-emit-exports-table-for (exps mod acc)
+  (if (xa-comp-rt-host-crp-enabled-p mod)
+    (let ((ord (xa-comp-sort-exports-cstr (xa-order-exports-hot exps))))
+      (xa-emit-data-exports-body ord mod
+        (xa-asm acc (align8) (label "xa_exports_count") (quad-data (xa-list-len ord)) (label "xa_exports_table"))))
+    (xa-emit-data-exports-body (xa-order-exports-hot exps) mod (xa-asm acc (label "xa_exports_table")))))
+
 ;; Emit `(name-ptr, closure-ptr, arity)` triples for `xa_exports_table` without a trailing terminator.
 (def xa-emit-data-exports-body (names mod acc)
   (if (null names)
@@ -1534,7 +1542,7 @@
          (d8b (xa-emit-user-data-prefix mod pool-p))
          (d9a (xa-emit-data-fnclos-sel (xa-cmod-xcmfunord mod) mod exp-m live-m d8b))
          (d9 (xa-emit-data-lam-owner-xens (xa-cmod-xcmfunord mod) mod nil d9a))
-         (d11 (xa-emit-data-exports-body (xa-order-exports-hot exps) mod (xa-asm d9 (label "xa_exports_table"))))
+         (d11 (xa-emit-exports-table-for exps mod d9))
          (d12 (cond ((eq btbl-p 'btbl3) (xa-emit-data-btbl3 mod d11))
                     (btbl-p (xa-emit-data-btbl mod d11))
                     (t (xa-emit-exports-term-onto d11)))))
@@ -1667,7 +1675,7 @@
                      (xa-emit-data-fnclos-sel kept-ord mod2 (xa-str-list-to-sb kept-exps (map)) live-m d8b)
                      (xa-emit-data-fnclos-live kept-ord mod2 live-m d8b)))
               (d9 (xa-emit-data-lam-owner-xens (if keep-bt (xa-cmod-xcmfunord mod2) kept-ord) mod2 (if keep-bt nil live-m) d9a))
-              (d11 (xa-emit-data-exports-body (xa-order-exports-hot kept-exps) mod2 (xa-asm d9 (label "xa_exports_table"))))
+              (d11 (xa-emit-exports-table-for kept-exps mod2 d9))
               (d12 (if keep-bt
                      (->> d11 xa-emit-exports-btbl2-term-onto (xa-emit-data-btbl2-body kept-ord mod2)
                        (xa-emit-data-lam-btbl2-fwd (reverse xdat) mod2 xen-set) xa-emit-btbl2-end-onto)
@@ -2022,7 +2030,7 @@
         (let* ((body (cdr ent))
                (bvars (xa-air-m4b-collect-bvars (xa-air-m4b-push-all body nil) (xa-air-m4b-add-bvars (car ent) (map))))
                (tcs (xa-air-m4b-tail-callees (if (pairp body) (list (xa-air-m4b-last-expr body)) nil) (map)))
-               (ks (map-keys tcs)))
+               (ks (map-fold (lambda (a k _v) (cons k a)) nil tcs)))
           (if (or (has tcs '__indirect__) (not (xa-air-m4b-tcs-known-p ks bmap rt-m bvars)))
             nil
             (let ((r (xa-air-m4b-tail-bfs-add ks bmap excl rem)))
@@ -2049,20 +2057,23 @@
       (t
        (let* ((m1 (xa-air-m4b-seed-mv-callers top-defs m0 (xa-air-m4b-seed-mv-callers defs m0 m0)))
               (bmap (xa-air-m4b-def-body-map top-defs (xa-air-m4b-def-body-map defs (map))))
-              (closed (xa-air-m4b-tail-bfs (map-keys m1) bmap rt-m m1)))
+              (closed (xa-air-m4b-tail-bfs (map-fold (lambda (a k _v) (cons k a)) nil m1) bmap rt-m m1)))
          (if (null closed) nil (cons closed rt-m)))))))
 
 ;; Scan instructions of one AIR block for MV producers, escaped symbol refs, multi-dst calls, and direct calls.
 (def- xa-air-m4b-hfn-scan-insts (insts (i i64) (n i64) mv-p md-p esc-m calls)
   (if (fx>= i n) (list mv-p md-p esc-m calls)
-    (let* ((ins (vec-ref insts i)) (op0 (xa-air-inst-op ins)) (op (if (stringp op0) op0 (str op0)))
+    (let* ((ins (vec-ref insts i)) (op0 (xa-air-inst-op ins))
            (args (xa-air-inst-args ins)) (ds (xa-air-inst-dsts ins))
-           (is-call (or (equal op "call") (equal op "call.u"))) (is-rt (equal op "call.rt"))
-           (md1 (or md-p (and (pairp ds) (pairp (cdr ds)) (not (xa-air-svnm-nonmv-2dst-p op))
+           (is-call (or (eq op0 'call) (eq op0 'call.u) (and (stringp op0) (or (equal op0 "call") (equal op0 "call.u")))))
+           (is-rt (and (not is-call) (or (eq op0 'call.rt) (and (stringp op0) (equal op0 "call.rt")))))
+           (md1 (or md-p (and (pairp ds) (pairp (cdr ds))
+                              (not (xa-air-svnm-nonmv-2dst-p (if (stringp op0) op0 (str op0))))
                               (not (and is-call (xa-air-int-call-raw-mv-p ins))))))
-           (c0 (if (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)) (str (xa-air-v-op-arg1 (car args))) nil))
+           (c0 (if (and (or is-call is-rt) (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
+                 (str (xa-air-v-op-arg1 (car args))) nil))
            (mv1 (or mv-p (and is-rt (equal c0 "rt_ffi_f64_dot_norm_ptr"))))
-           (esc1 (xa-air-ipa-svnm-esc-ops (if (and (or is-call is-rt) (not (null c0))) (cdr args) args) esc-m)))
+           (esc1 (xa-air-ipa-svnm-esc-ops (if (not (null c0)) (cdr args) args) esc-m)))
       (xa-air-m4b-hfn-scan-insts insts (fx+ i 1) n mv1 md1 esc1 (if (and is-call (not (null c0))) (cons c0 calls) calls)))))
 
 ;; Scan blocks of one AIR function returning `(list mv-p md-p esc-m calls tcs bad-p)`
@@ -2071,21 +2082,26 @@
   (if (fx>= b nb) (list mv-p md-p esc-m calls tcs bad-p)
     (let* ((blk (vec-ref blks b)) (ins (xa-air-blk-insts blk))
            (ir (xa-air-m4b-hfn-scan-insts ins 0 (vec-len ins) mv-p md-p esc-m calls))
-           (tm (xa-air-blk-term blk)) (top (if (null tm) "" (str (xa-air-term-op tm))))
+           (tm (xa-air-blk-term blk)) (top0 (if (null tm) nil (xa-air-term-op tm)))
            (targs (if (null tm) nil (xa-air-term-args tm)))
-           (is-tc (or (equal top "tailcall") (equal top "tailcall.u"))) (is-tcrt (equal top "tailcall.rt"))
-           (tc-nm (if (and (pairp targs) (eq (xa-air-v-op-tag (car targs)) 'imm-sym)) (str (xa-air-v-op-arg1 (car targs))) nil))
-           (esc2 (xa-air-ipa-svnm-esc-ops (if (and (or is-tc is-tcrt) (not (null tc-nm))) (cdr targs) targs) (nth 2 ir)))
+           (is-tc (or (eq top0 'tailcall) (eq top0 'tailcall.u) (and (stringp top0) (or (equal top0 "tailcall") (equal top0 "tailcall.u")))))
+           (is-tcrt (and (not is-tc) (or (eq top0 'tailcall.rt) (and (stringp top0) (equal top0 "tailcall.rt")))))
+           (is-ret (and (not is-tc) (not is-tcrt)
+                        (or (eq top0 'ret) (eq top0 'h.catch-ret) (and (stringp top0) (or (equal top0 "ret") (equal top0 "h.catch-ret"))))))
+           (tc-nm (if (and (or is-tc is-tcrt) (pairp targs) (eq (xa-air-v-op-tag (car targs)) 'imm-sym))
+                    (str (xa-air-v-op-arg1 (car targs))) nil))
+           (esc2 (xa-air-ipa-svnm-esc-ops (if (not (null tc-nm)) (cdr targs) targs) (nth 2 ir)))
            (mv1 (or (nth 0 ir) (and is-tcrt (equal tc-nm "rt_ffi_f64_dot_norm_ptr"))
-                    (and (not raw-mv-p) (or (equal top "ret") (equal top "h.catch-ret")) (fx> (xa-list-len targs) 1))))
+                    (and (not raw-mv-p) is-ret (pairp targs) (pairp (cdr targs)))))
            (md1 (or (nth 1 ir) (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler")))
            (tcs1 (if (and is-tc (not (null tc-nm))) (cons tc-nm tcs) tcs))
            (bad1 (or bad-p
                      (cond (is-tc (null tc-nm))
                            (is-tcrt (or (null tc-nm) (not (xa-air-ipa-svnm-x64-rt-ok-p tc-nm rt-m))))
-                           ((or (null tm) (equal top "ret") (equal top "jump") (equal top "br")
-                                (equal top "switch") (equal top "trap") (equal top "unreachable")
-                                (equal top "h.catch-ret")) nil)
+                           ((or (null tm) is-ret (eq top0 'jump) (eq top0 'br) (eq top0 'switch)
+                                (eq top0 'trap) (eq top0 'unreachable)
+                                (and (stringp top0) (or (equal top0 "jump") (equal top0 "br") (equal top0 "switch")
+                                                        (equal top0 "trap") (equal top0 "unreachable")))) nil)
                            (t t)))))
       (xa-air-m4b-hfn-scan-blks blks (fx+ b 1) nb rt-m raw-mv-p mv1 md1 esc2 (nth 3 ir) tcs1 bad1))))
 
@@ -2324,7 +2340,7 @@
                    (str (xa-air-v-op-arg1 (car args))) nil))
            (ok (cond
                  ((xa-set-has op
-                    " h.const h.refine h.check h.is h.null? h.f64.unbox h.f64.box h.fx.add h.fx.sub h.fx.mul h.fx.div h.fx.mod h.fx.and h.fx.or h.fx.xor h.fx.shl h.fx.shr h.fx.eq h.fx.lt h.fx.le h.fx.gt h.fx.ge h.num.eq h.lt h.le h.gt h.ge h.eq h.ne l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.neg l.not l.sdiv l.srem l.udiv l.urem l.mulh l.umulh l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select l.copy l.fix.word l.bitcast l.zext l.sext l.trunc l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.ffloor l.fceil l.ftrunc l.fma l.fmsub l.fmin l.fmax l.fcmp l.cvt.f64.i64 l.cvt.i64.f64 l.cvt.f32.f64 l.cvt.f64.f32 l.fneg l.fabs ")
+                    " h.const h.refine h.check h.is h.null? h.f64.unbox h.f64.box h.fx.add h.fx.sub h.fx.mul h.fx.div h.fx.mod h.fx.and h.fx.or h.fx.xor h.fx.shl h.fx.shr h.fx.eq h.fx.lt h.fx.le h.fx.gt h.fx.ge h.num.eq h.lt h.le h.gt h.ge h.eq h.ne l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.neg l.not l.sdiv l.srem l.udiv l.urem l.mulh l.umulh l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select l.copy l.fix.word l.bitcast l.zext l.sext l.trunc l.f16.widen l.f16.narrow l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.ffloor l.fceil l.ftrunc l.fma l.fmsub l.fmin l.fmax l.fcmp l.cvt.f64.i64 l.cvt.i64.f64 l.cvt.f32.f64 l.cvt.f64.f32 l.fneg l.fabs ")
                   t)
                  ((and (equal op "call.rt") (not (null sym0)))
                   (or (xa-air-pcall-val-rt-p sym0) (equal sym0 "rt_b_f64_i64") (equal sym0 "rt_f64_box")))

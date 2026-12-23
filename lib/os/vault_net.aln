@@ -1,0 +1,307 @@
+;;; lib/os/vault_net.aln -- Path 2 Pure HTTP/1.1 Blind Credential Header Injection Serializer.
+;;;
+;;; Validates zero-% path & segment-boundary prefix, enforces AOSVP1 GET-only query policy,
+;;; delegates case-insensitive caller framing/hop-by-hop rejection AND TCB-owned request framing
+;;; construction to lib/os/net_http1_codec.aln, rejects/strips caller Host/Forwarded/X-Forwarded-*/
+;;; X-Original-URL/X-Rewrite-URL/Authorization/X-API-Key/Cookie case-insensitively, enforces the
+;;; 65,536 B single-write cap (os-net-tx-chunk-ok), and fails closed ERR_NOSYS on T3-Wasm.
+;;; Specification: docs/ALIEN-OS-VAULT-DESIGN.md Sections 3.2, 5.2, 6.2, 9 (Wave av-2).
+
+(module os.vault_net
+  (import result :as res)
+  (import crypto :as cr)
+  (import os.net_url :as url)
+  (import os.net_http1_codec :as h1)
+  (import os.vault_access :as va)
+  (import os.vault_ui_abi :as ui)
+  (import os.vault_abi :as abi)
+  (import os.vault_store :as vs)
+  (import os.vault_lease :as vl)
+  (import os.vault_broker :as vb)
+
+  (export
+    VLT-NET-MAX-WIRE-BYTES
+    BACKEND-NATIVE-HOST BACKEND-BROWSER-LIVE
+    VaultNetReq make-vaultnetreq
+    vaultnetreq-method vaultnetreq-origin-str vaultnetreq-path vaultnetreq-query
+    vaultnetreq-caller-headers vaultnetreq-body vaultnetreq-max-redirects
+    VaultNetBlindOut make-vaultnetblindout
+    vaultnetblindout-status vaultnetblindout-remaining-uses vaultnetblindout-wire-len
+    vaultnetblindout-response-code vaultnetblindout-response-body
+    vlt-net-method-bit
+    vlt-net-caller-headers-safe-p
+    vlt-net-build-blind-wire
+    vlt-net-blind-request)
+
+  ;; Hard single-TLS-write cap matching os-net-tx-chunk-ok (Section 5.2).
+  (def VLT-NET-MAX-WIRE-BYTES () -> i64 65536)
+
+  ;; Backend mode tags: 1 = native host broker (allowed), 0 = T3-Wasm browser fetch (ERR_NOSYS).
+  (def BACKEND-NATIVE-HOST () -> i64 1)
+  (def BACKEND-BROWSER-LIVE () -> i64 0)
+
+  ;; Agent-supplied blind HTTPS request descriptor (taken into TCB custody before dial!).
+  (struct VaultNetReq
+    (method str)
+    (origin-str str)
+    (path str)
+    (query str)
+    (caller-headers (list (pair str str)))
+    (body str)
+    (max-redirects i64))
+
+  ;; Redacted agent-visible blind HTTP result (zero injected credential bytes!).
+  (struct VaultNetBlindOut
+    (status str)
+    (remaining-uses i64)
+    (wire-len i64)
+    (response-code i64)
+    (response-body str))
+
+  ;; Map HTTP method token to Vault method_mask bit (1 GET, 2 POST, 4 PUT, 8 PATCH, 16 DELETE).
+  (def vlt-net-method-bit ((m str)) -> i64
+    (cond
+      ((equal m "GET") 1)
+      ((equal m "POST") 2)
+      ((equal m "PUT") 4)
+      ((equal m "PATCH") 8)
+      ((equal m "DELETE") 16)
+      (t 0)))
+
+  ;; Lowercase ASCII helper for case-insensitive header auditing.
+  (def- ascii-lower-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n) (bytes-concat (reverse acc))
+      (let* ((c (byte s i))
+             (lc (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c)))
+        (ascii-lower-loop s (fx+ i 1) n (cons (bytes-byte lc) acc)))))
+
+  (def- ascii-lower ((s str)) -> str (ascii-lower-loop s 0 (len s) nil))
+
+  (def- starts-with-p ((s str) (pfx str)) -> bool
+    (and (fx>= (len s) (len pfx)) (equal (sub s 0 (len pfx)) pfx)))
+
+  ;; Forbidden caller header names (case-insensitive) on blind vault requests (Section 5.2).
+  (def- forbidden-vault-hdr-p ((name-lc str)) -> bool
+    (or (equal name-lc "host")
+        (equal name-lc "forwarded")
+        (starts-with-p name-lc "x-forwarded-")
+        (equal name-lc "x-original-url")
+        (equal name-lc "x-rewrite-url")
+        (equal name-lc "authorization")
+        (equal name-lc "x-api-key")
+        (equal name-lc "cookie")
+        (equal name-lc "proxy-authorization")
+        (equal name-lc "content-length")
+        (equal name-lc "transfer-encoding")
+        (equal name-lc "connection")
+        (equal name-lc "te")
+        (equal name-lc "upgrade")
+        (equal name-lc "keep-alive")
+        (equal name-lc "proxy-connection")))
+
+  ;; Validate caller headers via BOTH os.net_http1_codec AND vault shadow-header ban.
+  (def- check-vault-hdrs-loop ((hs (list (pair str str)))) -> bool
+    (if (null hs) t
+      (let ((k (ascii-lower (car (car hs)))))
+        (if (forbidden-vault-hdr-p k) nil
+          (check-vault-hdrs-loop (cdr hs))))))
+
+  (def vlt-net-caller-headers-safe-p ((hs (list (pair str str)))) -> bool
+    (and (equal (h1/os-net-http1-codec-caller-headers-check hs) "")
+         (check-vault-hdrs-loop hs)))
+
+  ;; Build exact vault-injected authentication header pair from entry header_kind + secret.
+  (def- vault-auth-header-pair ((hkind i64) (secret str)) -> (res/Result (pair str str) str)
+    (cond
+      ((not (abi/vlt-text-ascii-p secret 4096)) (res/Err "ERR_FORMAT: non-ASCII credential secret"))
+      ((fx= hkind (abi/VLT-HDR-AUTH-BEARER)) (res/Ok (cons "Authorization" (cat "Bearer " secret))))
+      ((fx= hkind (abi/VLT-HDR-AUTH-BASIC)) (res/Ok (cons "Authorization" (cat "Basic " secret))))
+      ((fx= hkind (abi/VLT-HDR-X-API-KEY)) (res/Ok (cons "X-API-Key" secret)))
+      ((fx= hkind (abi/VLT-HDR-COOKIE)) (res/Ok (cons "Cookie" secret)))
+      (t (res/Err "ERR_FORMAT: unsupported header_kind"))))
+
+  ;; Construct final TCB-owned HTTP/1.1 wire bytes using lib/os/net_http1_codec.aln!
+  ;; Enforces zero-% path, segment-boundary prefix, query policy, header ban, and <= 65,536 B cap.
+  (def vlt-net-build-blind-wire ((req VaultNetReq) (ent abi/VaultPlainEntry)
+                                 (pol abi/VaultPolicy) (secret str))
+      -> (res/Result h1/Http1CodecRequest str)
+    (let* ((pf (abi/vaultpolicy-flags pol))
+           (dev-lb (not (fx= (fxand pf (abi/AOSVP1-FLAG-DEV-LOOPBACK)) 0)))
+           (allow-q (not (fx= (fxand pf (abi/AOSVP1-FLAG-ALLOW-GET-QUERY)) 0)))
+           (mbit (vlt-net-method-bit (vaultnetreq-method req)))
+           (po (abi/vlt-origin-parse (vaultnetreq-origin-str req) dev-lb))
+           (pe (abi/vlt-origin-parse (abi/vaultplainentry-target ent) dev-lb))
+           (path (vaultnetreq-path req))
+           (q (vaultnetreq-query req)))
+      (cond
+        ((fx= mbit 0) (res/Err "ERR_ARG: unsupported HTTP method"))
+        ((fx= (fxand (abi/vaultplainentry-method-mask ent) mbit) 0)
+         (res/Err "ERR_PERM: HTTP method outside enrolled method_mask"))
+        ((not (fx= (vaultnetreq-max-redirects req) 0))
+         (res/Err "ERR_PERM: blind HTTP injection forbids redirects (max_redirects != 0)"))
+        ((or (res/err-p po) (res/err-p pe)
+             (not (abi/vlt-origin-equal-p (res/ok-val po) (res/ok-val pe))))
+         (res/Err "ERR_PERM: request origin mismatch"))
+        ((not (and (abi/vlt-path-valid-p path 96)
+                   (abi/vlt-path-prefix-match-p path (abi/vaultplainentry-path ent))))
+         (res/Err "ERR_PERM: request path outside enrolled segment prefix or contains %/.."))
+        ((not (abi/vlt-query-valid-p q allow-q mbit))
+         (res/Err "ERR_PERM: query disallowed by AOSVP1 policy"))
+        ((not (vlt-net-caller-headers-safe-p (vaultnetreq-caller-headers req)))
+         (res/Err "ERR_PERM: forbidden caller framing or shadowed auth/host header"))
+        (t
+         (let* ((full-url (cat (abi/vlt-origin-display (res/ok-val pe)) path
+                               (if (fx> (len q) 0) (cat "?" q) ""))))
+           (match (url/os-net-url-parse full-url)
+             ((res/Err e) (res/Err (cat "ERR_ARG: url parse: " e)))
+             ((res/Ok pu)
+              (match (vault-auth-header-pair (abi/vaultplainentry-header-kind ent) secret)
+                ((res/Err e) (res/Err e))
+                ((res/Ok ahdr)
+                 (match (h1/os-net-http1-codec-build-request
+                          (vaultnetreq-method req) pu
+                          (append (vaultnetreq-caller-headers req) (list ahdr))
+                          (vaultnetreq-body req) (VLT-NET-MAX-WIRE-BYTES))
+                   ((res/Err e) (res/Err (cat "ERR_LIMIT: http1 codec: " e)))
+                   ((res/Ok hreq)
+                    (if (fx> (len (h1/http1codecrequest-raw hreq)) (VLT-NET-MAX-WIRE-BYTES))
+                      (res/Err "ERR_LIMIT: finalized wire request exceeds 65,536 B cap")
+                      (res/Ok hreq)))))))))))))
+
+  ;; Full 3-phase blind HTTPS/API injection over injected VaultTlsPort:
+  ;; tx-chunk-fn: live Phase-3 callback (fn (vb/VaultBroker i64) bool) evaluated with exact (len final-wire)!
+  ;; tls-send-fn: (fn (str) (res/Result (pair i64 str) abi/VaultCommittedErr))
+  (def vlt-net-blind-request ((b vb/VaultBroker) (lease-id i64) (caller-dom i64)
+                              (req VaultNetReq) (backend-kind i64) (tls-mode i64)
+                              (sni-ok i64) (dial-ok i64) (sess-ok i64) (redir-hop i64)
+                              (sink-ep i64) (live-sink-ep i64) (now-ms i64)
+                              (tx-chunk-fn (fn (vb/VaultBroker i64) bool))
+                              (mid-b-fn (fn (vb/VaultBroker) vb/VaultBroker))
+                              (tls-send-fn (fn (str) (res/Result (pair i64 str) abi/VaultCommittedErr)))
+                              (rng (fn (i64 str) (res/Result str str))))
+      -> (res/Result (pair vb/VaultBroker VaultNetBlindOut) (pair vb/VaultBroker abi/VaultCommittedErr))
+    (let* ((k0 (vb/vaultbroker-kernel b))
+           (sess (vb/vaultbroker-session b))
+           (l (vl/vlt-k-find-lease k0 lease-id)))
+      (cond
+        ((not (fx= backend-kind (BACKEND-NATIVE-HOST)))
+         (res/Err (cons b (abi/make-vaultcommittederr "ERR_NOSYS"
+                            "blind HTTP header injection unsupported on T3-Wasm BACKEND-BROWSER-LIVE" nil))))
+        ((or (null sess) (null l))
+         (res/Err (cons b (abi/make-vaultcommittederr "ERR_PERM" "vault locked or unknown lease" nil))))
+        (t
+         (match (vs/vlt-store-open-entry sess (vl/vaultauthlease-entry-id l))
+           ((res/Err e) (res/Err (cons b (abi/make-vaultcommittederr "ERR_NOENT" e nil))))
+           ((res/Ok re)
+            (net-run-phases b l (car re) (cdr re) caller-dom req tls-mode sni-ok dial-ok
+                            sess-ok redir-hop sink-ep live-sink-ep now-ms tx-chunk-fn
+                            mid-b-fn tls-send-fn rng)))))))
+
+  ;; Phase 1 (Root 13) -> Phase 2 (vaultd + http1_codec) -> Phase 3 (live os-net-tx-chunk-ok + Root 17 -> TLS write).
+  (def- net-run-phases ((b vb/VaultBroker) (l vl/VaultAuthLease)
+                        (rec abi/VaultWireRecord) (ent abi/VaultPlainEntry)
+                        (caller-dom i64) (req VaultNetReq) (tls-mode i64)
+                        (sni-ok i64) (dial-ok i64) (sess-ok i64) (redir-hop i64)
+                        (sink-ep i64) (live-sink-ep i64) (now-ms i64)
+                        (tx-chunk-fn (fn (vb/VaultBroker i64) bool))
+                        (mid-b-fn (fn (vb/VaultBroker) vb/VaultBroker))
+                        (tls-send-fn (fn (str) (res/Result (pair i64 str) abi/VaultCommittedErr)))
+                        (rng (fn (i64 str) (res/Result str str))))
+      -> (res/Result (pair vb/VaultBroker VaultNetBlindOut) (pair vb/VaultBroker abi/VaultCommittedErr))
+    (let* ((k0 (vb/vaultbroker-kernel b))
+           (pol (vl/vaultkernel-policy k0))
+           (pf (abi/vaultpolicy-flags pol))
+           (dev-lb (not (fx= (fxand pf (abi/AOSVP1-FLAG-DEV-LOOPBACK)) 0)))
+           (allow-q (not (fx= (fxand pf (abi/AOSVP1-FLAG-ALLOW-GET-QUERY)) 0)))
+           (mbit (vlt-net-method-bit (vaultnetreq-method req)))
+           (po (abi/vlt-origin-parse (vaultnetreq-origin-str req) dev-lb))
+           (pe (abi/vlt-origin-parse (abi/vaultplainentry-target ent) dev-lb))
+           (org-ok (if (and (res/ok-p po) (res/ok-p pe)
+                            (abi/vlt-origin-equal-p (res/ok-val po) (res/ok-val pe))) 1 0))
+           (path-ok (if (and (abi/vlt-path-valid-p (vaultnetreq-path req) 96)
+                             (abi/vlt-path-prefix-match-p (vaultnetreq-path req) (abi/vaultplainentry-path ent)))
+                      1 0))
+           (meth-ok (if (and (fx> mbit 0) (not (fx= (fxand (vl/vaultauthlease-method-mask l) mbit) 0))) 1 0))
+           (hdrs-ok (if (vlt-net-caller-headers-safe-p (vaultnetreq-caller-headers req)) 1 0)))
+      ;; Pre-validate query & framing shape BEFORE Phase-1 debit so bad agent requests don't burn uses or leak tokens!
+      (if (not (abi/vlt-query-valid-p (vaultnetreq-query req) allow-q mbit))
+        (res/Err (cons b (abi/make-vaultcommittederr "ERR_PERM" "query disallowed by AOSVP1 policy" nil)))
+        ;; Phase 1: Root 13 reserve & burn 1 use
+        (match (vl/vlt-k-phase1-reserve-net
+                 k0 (vl/vaultauthlease-lease-id l) caller-dom
+                 (abi/vaultwirerecord-entry-id rec) (abi/vaultwirerecord-policy-ver rec)
+                 now-ms sink-ep tls-mode sni-ok dial-ok sess-ok redir-hop
+                 (vaultnetreq-max-redirects req) org-ok path-ok meth-ok hdrs-ok 1)
+          ((res/Err e) (res/Err (cons b (abi/make-vaultcommittederr "ERR_PERM" e nil))))
+          ((res/Ok kp)
+           (let* ((k1 (car kp)) (pt (cdr kp))
+                  (pub-id (vl/vaultpublishtoken-pub-id pt))
+                  (b1 (vb/make-vaultbroker k1 (vb/vaultbroker-backend b) (vb/vaultbroker-session b)
+                                           (vb/vaultbroker-store-busy b) (vb/vaultbroker-last-wipe-acked b)))
+                  (cancel-b (lambda ((bx vb/VaultBroker) (code str) (msg str))
+                              (let ((kc (vl/vlt-k-cancel-pub (vb/vaultbroker-kernel bx) pub-id now-ms)))
+                                (res/Err (cons (vb/make-vaultbroker kc (vb/vaultbroker-backend bx)
+                                                                    (vb/vaultbroker-session bx)
+                                                                    (vb/vaultbroker-store-busy bx)
+                                                                    (vb/vaultbroker-last-wipe-acked bx))
+                                               (abi/make-vaultcommittederr code msg nil)))))))
+             ;; Phase 2: decrypt secret in dom = 18 & serialize finalized HTTP/1.1 wire unit!
+             (match (vb/vlt-b-phase2-stage b1 pt 0 0 "" "" "" "" nil rng)
+               ((res/Err be-err) (cancel-b (car be-err) "ERR_STATE" (cdr be-err)))
+               ((res/Ok bs)
+                (let ((b2 (mid-b-fn (car bs)))
+                      (staged-sec (cdr bs)))
+                  (match (vlt-net-build-blind-wire req ent pol (vl/vaultstagedpayload-bytes staged-sec))
+                    ((res/Err e) (cancel-b b2 "ERR_PERM" e))
+                    ((res/Ok hreq)
+                     (let* ((wire (h1/http1codecrequest-raw hreq))
+                            (wlen (len wire)))
+                       ;; Phase 3 live tx-chunk-ok check against EXACT (len final-wire) AFTER mid-b-fn!
+                       (if (not (tx-chunk-fn b2 wlen))
+                         (cancel-b b2 "ERR_REVOKED" "Phase-3 os-net-tx-chunk-ok revoked or quota exceeded before TLS write")
+                         (let ((wsha (cr/sha256 wire)))
+                           (match (vl/vlt-k-rebind-net-custody
+                                    (vb/vaultbroker-kernel b2) pub-id
+                                    (vl/vaultstagedpayload-payload-sha256 staged-sec) wsha)
+                             ((res/Err e) (cancel-b b2 "ERR_STATE" e))
+                             ((res/Ok k2c)
+                              (let* ((wire-staged (vl/make-vaultstagedpayload
+                                                    pub-id (abi/vaultwirerecord-entry-id rec)
+                                                    (abi/vaultwirerecord-policy-ver rec)
+                                                    (ui/VLT-AUTH-HTTP-HEADER) wsha wire))
+                                     (live-pver (let ((s2 (vb/vaultbroker-session b2)))
+                                                  (if (null s2) 0
+                                                    (match (vs/vlt-store-open-entry s2 (abi/vaultwirerecord-entry-id rec))
+                                                      ((res/Err _e) 0)
+                                                      ((res/Ok r2) (abi/vaultwirerecord-policy-ver (car r2))))))))
+                                ;; Phase 3: Root 17 cut immediately before single TLS plaintext write!
+                                (match (vl/vlt-k-phase3-publish-commit
+                                         k2c pub-id caller-dom wire-staged now-ms
+                                         (abi/vaultwirerecord-entry-id rec) live-pver
+                                         (ui/VLT-DOM-KERNEL) 1 live-sink-ep 0 (ui/VLT-AUTH-HTTP-HEADER))
+                                  ((res/Err ke)
+                                   (res/Err (cons (vb/make-vaultbroker (car ke) (vb/vaultbroker-backend b2)
+                                                                       (vb/vaultbroker-session b2)
+                                                                       (vb/vaultbroker-store-busy b2)
+                                                                       (vb/vaultbroker-last-wipe-acked b2)) (cdr ke))))
+                                  ((res/Ok kb)
+                                   (let ((k3 (car kb)) (final-wire (cdr kb)))
+                                     (match (tls-send-fn final-wire)
+                                       ((res/Err cerr)
+                                        (res/Err (cons (vb/make-vaultbroker k3 (vb/vaultbroker-backend b2)
+                                                                            (vb/vaultbroker-session b2)
+                                                                            (vb/vaultbroker-store-busy b2)
+                                                                            (vb/vaultbroker-last-wipe-acked b2)) cerr)))
+                                       ((res/Ok resp)
+                                        (let* ((l-after (vl/vlt-k-find-lease k3 (vl/vaultauthlease-lease-id l)))
+                                               (rem (if (null l-after) 0
+                                                      (fx- (vl/vaultauthlease-max-uses l-after)
+                                                           (vl/vaultauthlease-used-count l-after))))
+                                               (out (make-vaultnetblindout "INJECTED_BLIND" rem (len final-wire)
+                                                                           (car resp) (cdr resp))))
+                                          (res/Ok (cons (vb/make-vaultbroker k3 (vb/vaultbroker-backend b2)
+                                                                             (vb/vaultbroker-session b2)
+                                                                             (vb/vaultbroker-store-busy b2)
+                                                                             (vb/vaultbroker-last-wipe-acked b2))
+                                                        out)))))))))))))))))))))))))
+)

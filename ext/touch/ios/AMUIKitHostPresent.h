@@ -1,20 +1,16 @@
 /* AMUIKitHostPresent.h -- Presentation stack, LazyList windowing, scroll & text measurement ops.
  * Internal implementation fragment included only by AMUIKitHost.m. */
 
-static AMUIKitDismissControl *dismissControl(AMUIKitViewController *vc,
-                                             const AmIosPresentation *entry,
-                                             uint32_t depth,
-                                             NSString *title, uint32_t ep) {
-  AMUIKitDismissControl *button =
-      [[AMUIKitDismissControl alloc] initWithFrame:CGRectZero];
+/* Dismiss / Back / backdrop control of entry `depth`: dismissPresentation: checks the live slot (screen id, overlay
+ * ancestry) and sends the committed view epoch. */
+static AMUIKitDismissControl *dismissControl(AMUIKitViewController *vc, const AmIosPresentation *entry, uint32_t depth,
+                                             NSString *title) {
+  AMUIKitDismissControl *button = [[AMUIKitDismissControl alloc] initWithFrame:CGRectZero];
   [button setTitleColor:vc.view.tintColor forState:UIControlStateNormal];
   button.screenId = entry->screen_id;
   button.resultingDepth = depth;
-  button.viewEpoch = ep;
   [button setTitle:title forState:UIControlStateNormal];
-  [button addTarget:vc
-                action:@selector(dismissPresentation:)
-      forControlEvents:UIControlEventTouchUpInside];
+  [button addTarget:vc action:@selector(dismissPresentation:) forControlEvents:UIControlEventTouchUpInside];
   return button;
 }
 
@@ -24,8 +20,7 @@ static UIScrollView *attachPresentedBody(AMUIKitViewController *vc, AMUIKitNode 
   UIScrollView *body = [[UIScrollView alloc] initWithFrame:frame];
   body.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
   body.scrollsToTop = NO;
-  body.autoresizingMask = UIViewAutoresizingFlexibleWidth |
-                          UIViewAutoresizingFlexibleHeight;
+  body.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
   body.clipsToBounds = YES;
   [card addSubview:body];
   n.presentationContent = body;
@@ -34,8 +29,8 @@ static UIScrollView *attachPresentedBody(AMUIKitViewController *vc, AMUIKitNode 
   return body;
 }
 
+/* chrome:nav on a nav root n (never nil) or one of its children, which replaces the default nav bar. */
 static BOOL nodeHasChromeNav(AMUIKitNode *n) {
-  if (!n) return NO;
   if (CHROME_ID(n) == AMC_NAV) return YES;
   for (AMUIKitNode *c in n.children) {
     if (CHROME_ID(c) == AMC_NAV) return YES;
@@ -96,14 +91,14 @@ static void animateNav(UIView *host, UIView *v, UIView *underlay, uint8_t tx, CG
  * (backdrop, title, Dismiss and the presented body of n beneath them), all framed by the Typed Alien-S
  * am_uikit_s_pres_layout spec L of the overlay; added to overlay and returned. */
 static UIView *addPresChrome(AMUIKitViewController *vc, UIView *overlay, AMUIKitNode *n, const AmIosPresentation *e,
-                             uint32_t i, uint32_t ep, double L[12]) {
+                             uint32_t i, double L[12]) {
   int64_t kind = n ? e->pres_kind : 1;
   L[0] = overlay.bounds.size.width;
   L[1] = overlay.bounds.size.height;
   int64_t masks = am_uikit_s_pres_layout(kind, L);
   if (n) {
     overlay.backgroundColor = [UIColor colorWithWhite:0 alpha:L[4]];
-    AMUIKitDismissControl *backdrop = dismissControl(vc, e, i, @"", ep);
+    AMUIKitDismissControl *backdrop = dismissControl(vc, e, i, @"");
     backdrop.frame = overlay.bounds;
     backdrop.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [overlay addSubview:backdrop];
@@ -118,7 +113,7 @@ static UIView *addPresChrome(AMUIKitViewController *vc, UIView *overlay, AMUIKit
   label.autoresizingMask = (UIViewAutoresizing)((masks >> 8) & 255);
   if (masks >> 24) label.textAlignment = NSTextAlignmentCenter;
   label.text = S(e->title_utf8, e->title_len);
-  AMUIKitDismissControl *dismiss = dismissControl(vc, e, i, n ? @"Dismiss" : @"Back", ep);
+  AMUIKitDismissControl *dismiss = dismissControl(vc, e, i, n ? @"Dismiss" : @"Back");
   dismiss.frame = CGRectMake(K[4], K[5], K[6], K[7]);
   dismiss.autoresizingMask = (UIViewAutoresizing)((masks >> 16) & 255);
   if (n) attachPresentedBody(vc, n, card, CGRectMake(K[8], K[9], K[10], K[11]));
@@ -128,44 +123,38 @@ static UIView *addPresChrome(AMUIKitViewController *vc, UIView *overlay, AMUIKit
   return card;
 }
 
-/* Push one AM_PRES_NAV overlay; shared by the append-only fast path and the full rebuild. */
-static int pushNavOverlay(AMUIKitViewController *vc, const AmIosPresentation *e, uint32_t i, uint8_t depth,
-                          uint32_t ep, BOOL animate) {
-  AMUIKitNode *n = N(vc, e->root_node_id);
-  if (!n) return AM_ERR_INVALID;
-  id underObj = vc.modalViews.count > 0 ? vc.modalViews.lastObject : nil;
+/* Push one AM_PRES_NAV overlay for root n (a default title + Back bar unless n carries chrome:nav). */
+static void pushNavOverlay(AMUIKitViewController *vc, AMUIKitNode *n, const AmIosPresentation *e, uint32_t i,
+                           BOOL animate) {
+  id underObj = vc.modalViews.lastObject;
   UIView *underlay = [underObj isKindOfClass:UIView.class] ? (UIView *)underObj : vc.rootNodeView;
   UIView *overlay = [[UIView alloc] initWithFrame:vc.view.bounds];
   overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-  overlay.accessibilityViewIsModal = (i + 1U == depth);
   overlay.backgroundColor = UIColor.systemBackgroundColor;
   uint8_t tx = (uint8_t)PS_VAL(n, AM_PROP_NAV_TRANSITION); /* Typed Alien-S prop state: unset = 2, push slide */
   overlay.tag = tx;
   [overlay addSubview:n.view];
   applyFrame(vc, n);
-  if (!nodeHasChromeNav(n)) (void)addPresChrome(vc, overlay, nil, e, i, ep, (double[12]){0}); /* default nav bar */
+  if (!nodeHasChromeNav(n))
+    (void)addPresChrome(vc, overlay, nil, e, i, (double[12]){0}); /* default nav bar */
   [vc.view addSubview:overlay];
   [vc.modalViews addObject:overlay];
-  [vc.modalScreenIds addObject:@(e->screen_id)];
   if (animate) {
     [overlay layoutIfNeeded];
     animateNav(nil, overlay, underlay, tx, vc.view.bounds.size.width, 0);
   }
-  return AM_OK;
 }
 
 /* Overlay sheet (pre-iOS-16 / detached AM_PRES_SHEET) or alert card: frames, masks, backdrop alpha, radius and the
  * entry spring all come from the Typed Alien-S am_uikit_s_pres_layout spec for e->pres_kind. */
 static void pushCardOverlay(AMUIKitViewController *vc, AMUIKitNode *n, const AmIosPresentation *e, uint32_t i,
-                            uint8_t depth, uint32_t ep, BOOL animate) {
+                            BOOL animate) {
   UIView *overlay = [[UIView alloc] initWithFrame:vc.view.bounds];
   overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-  overlay.accessibilityViewIsModal = i + 1U == depth;
   double L[12] = {0}; /* am_uikit_s_pres_layout card spec: frame, backdrop alpha, radius, entry spring */
-  UIView *card = addPresChrome(vc, overlay, n, e, i, ep, L);
+  UIView *card = addPresChrome(vc, overlay, n, e, i, L);
   [vc.view addSubview:overlay];
   [vc.modalViews addObject:overlay];
-  [vc.modalScreenIds addObject:@(e->screen_id)];
   if (animate) {
     [overlay layoutIfNeeded];
     overlay.alpha = 0.0;
@@ -181,127 +170,90 @@ static void pushCardOverlay(AMUIKitViewController *vc, AMUIKitNode *n, const AmI
   }
 }
 
-static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth,
-                      uint32_t ep) {
-  AMUIKitViewController *vc = VC(c);
-  BOOL hostAllowsAnim = !vc.suppressAnimations && !am_ios_host_is_bulk_update(vc.alienHost) &&
-                        !am_ios_host_is_full_reset(vc.alienHost);
-  NSUInteger oldNavCount = vc.modalViews.count;
-  id lastModal = oldNavCount > 0 ? vc.modalViews.lastObject : nil;
-  UIView *prevTop = [lastModal isKindOfClass:UIView.class] ? (UIView *)lastModal : nil;
-  uint8_t prevTopTx = prevTop ? (uint8_t)prevTop.tag : 0;
-  uint32_t oldIds[AM_IOS_MAX_PRESENT_DEPTH] = {0};
-  NSUInteger oldIdCount = MIN(vc.modalScreenIds.count, (NSUInteger)AM_IOS_MAX_PRESENT_DEPTH);
-  for (NSUInteger i = 0; i < oldIdCount; i++) oldIds[i] = vc.modalScreenIds[i].unsignedIntValue;
-  /* Typed Alien-S stack diff: 1 = append-only AM_PRES_NAV push, 2 = strict AM_PRES_NAV prefix pop. */
-  int64_t navPlan = am_uikit_s_nav_plan((const uint32_t *)(const void *)es, depth, oldIds, (int64_t)oldNavCount,
-                                        (int64_t)oldIdCount, (int64_t)vc.presentedSheets.count);
-  /* Fast path: identical AM_PRES_NAV stack prefix preserves existing overlays in place
-   * so likes/comments/scroll never flash, and animates only newly pushed nav screens. */
-  if (navPlan == 1) {
-    for (uint32_t i = 0; i < (uint32_t)oldNavCount; i++) {
-      AMUIKitNode *rn = N(vc, es[i].root_node_id);
-      id mv = vc.modalViews[i];
-      if (rn && [mv isKindOfClass:UIView.class]) {
-        ((UIView *)mv).tag = (uint8_t)PS_VAL(rn, AM_PROP_NAV_TRANSITION);
-      }
+/* iOS 16+ native UISheetPresentationController (custom large detent + dismiss guard) for an AM_PRES_SHEET entry; NO
+ * before iOS 16, where the caller falls back to the overlay card. */
+static BOOL presentNativeSheet(AMUIKitViewController *vc, AMUIKitNode *n, uint32_t i, uint32_t ep) {
+  if (@available(iOS 16.0, *)) {
+    AMUIKitSheetController *sc = [[AMUIKitSheetController alloc] init];
+    sc.hostVC = vc;
+    sc.viewEpoch = ep;
+    sc.resultingDepth = i;
+    sc.modalPresentationStyle = UIModalPresentationPageSheet;
+    sc.modalInPresentation = YES;
+    sc.view.backgroundColor = UIColor.systemBackgroundColor;
+    attachPresentedBody(vc, n, sc.view, sc.view.bounds).scrollsToTop = YES; /* unlike overlay cards' bodies */
+    UISheetPresentationController *sp = sc.sheetPresentationController;
+    if (sp) {
+      sp.delegate = sc;
+      CGFloat largeH = MAX(120.0, n.layoutFrame.size.height);
+      UISheetPresentationControllerDetent *largeDetent = [UISheetPresentationControllerDetent
+          customDetentWithIdentifier:@"alien.sheet.large"
+                            resolver:^CGFloat(id<UISheetPresentationControllerDetentResolutionContext> ctx) {
+                              return MIN(largeH, ctx.maximumDetentValue);
+                            }];
+      UISheetPresentationControllerDetent *medDetent = [UISheetPresentationControllerDetent mediumDetent];
+      int64_t dm = am_uikit_s_ui_enum(6, PS_VAL(n, AM_PROP_SHEET_DETENT)); /* 1 medium | 2 large | 4 select medium */
+      sp.detents = dm == 1 ? @[medDetent] : dm == 2 ? @[largeDetent] : @[medDetent, largeDetent];
+      if (dm & 4)
+        sp.selectedDetentIdentifier = UISheetPresentationControllerDetentIdentifierMedium;
+      sp.prefersGrabberVisible = YES;
     }
-    for (uint32_t i = (uint32_t)oldNavCount; i < depth; i++) {
-      int rc = pushNavOverlay(vc, &es[i], i, depth, ep, hostAllowsAnim);
-      if (rc != AM_OK) return rc;
-    }
-    for (NSUInteger i = 0; i < vc.modalViews.count; i++) {
-      id mv = vc.modalViews[i];
-      if ([mv isKindOfClass:UIView.class]) {
-        ((UIView *)mv).accessibilityViewIsModal = (i + 1U == vc.modalViews.count);
-      }
-    }
-    return AM_OK;
+    UIViewController *presenter = vc;
+    while (presenter.presentedViewController)
+      presenter = presenter.presentedViewController;
+    [presenter presentViewController:sc animated:YES completion:nil];
+    [vc.presentedSheets addObject:sc];
+    [vc.modalViews addObject:[NSNull null]];
+    return YES;
   }
-  /* Pop path: strict prefix pop of AM_PRES_NAV stack -> snapshot & slide departing screen out! */
-  if (navPlan == 2 && prevTop) {
-    id popUnderObj = depth > 0 ? vc.modalViews[depth - 1] : nil;
-    UIView *underlay = [popUnderObj isKindOfClass:UIView.class] ? (UIView *)popUnderObj : vc.rootNodeView;
-    animateNav(vc.view, prevTop, underlay, prevTopTx, vc.view.bounds.size.width, hostAllowsAnim ? 1 : 3);
-    while (vc.modalViews.count > depth) {
-      id topObj = vc.modalViews.lastObject;
-      if ([topObj isKindOfClass:UIView.class]) [(UIView *)topObj removeFromSuperview];
-      [vc.modalViews removeLastObject];
-      [vc.modalScreenIds removeLastObject];
-    }
-    if (vc.modalViews.count > 0 && [vc.modalViews.lastObject isKindOfClass:UIView.class]) {
-      ((UIView *)vc.modalViews.lastObject).accessibilityViewIsModal = YES;
-    }
-    return AM_OK;
-  }
+  return NO;
+}
 
-  for (AMUIKitSheetController *sc in vc.presentedSheets) {
-    if (sc.presentingViewController) [sc dismissViewControllerAnimated:NO completion:nil];
+/* Typed Alien-S am_uikit_s_pres_plan: an append-only AM_PRES_NAV push keeps (and retags) every entry, a strict prefix
+ * pop slides the departing top out over the kept ones, anything else drops every entry and resets the root first;
+ * route[keep..depth) then pushes in order (only the full stack's top stays accessibility-modal). */
+static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth, uint32_t ep) {
+  AMUIKitViewController *vc = VC(c);
+  BOOL anim = !vc.suppressAnimations && !am_ios_host_is_bulk_update(vc.alienHost) &&
+              !am_ios_host_is_full_reset(vc.alienHost);
+  id last = vc.modalViews.lastObject;
+  UIView *top = [last isKindOfClass:UIView.class] ? (UIView *)last : nil;
+  uint8_t route[AM_IOS_MAX_PRESENT_DEPTH];
+  int64_t f = (anim ? 1 : 0) | (vc.uiProfile == AM_PROFILE_UI_V1 && vc.viewIfLoaded.window ? 2 : 0) |
+              (vc.presentedSheets.count ? 4 : 0); /* 1 animate, 2 native sheets eligible, 4 native sheets shown */
+  int64_t pl = am_uikit_s_pres_plan((const uint32_t *)(const void *)es, depth, vc->_presIds,
+                                    (int64_t)vc.modalViews.count, f, route);
+  if (pl < 0)
+    return AM_ERR_INVALID;
+  NSUInteger keep = (NSUInteger)(pl & 255);
+  if (pl & 0x200) {
+    id under = keep ? vc.modalViews[keep - 1] : nil;
+    animateNav(vc.view, top, [under isKindOfClass:UIView.class] ? (UIView *)under : vc.rootNodeView, (uint8_t)top.tag,
+               vc.view.bounds.size.width, anim ? 1 : 3);
   }
-  [vc.presentedSheets removeAllObjects];
-  uint32_t prevDepth = (uint32_t)vc.modalViews.count;
-  for (id v in vc.modalViews) {
-    if ([v isKindOfClass:UIView.class]) [(UIView *)v removeFromSuperview];
+  dropModals(vc, keep);
+  if (pl & 0x400)
+    vc.rootNodeView.transform = CGAffineTransformIdentity;
+  for (NSUInteger i = 0; (pl & 0x100) && i < keep; i++) {
+    AMUIKitNode *rn = N(vc, es[i].root_node_id);
+    if (rn && [vc.modalViews[i] isKindOfClass:UIView.class])
+      ((UIView *)vc.modalViews[i]).tag = (uint8_t)PS_VAL(rn, AM_PROP_NAV_TRANSITION);
   }
-  [vc.modalViews removeAllObjects];
-  [vc.modalScreenIds removeAllObjects];
-  if (vc.rootNodeView) vc.rootNodeView.transform = CGAffineTransformIdentity;
-  for (uint32_t i = 0; i < depth; i++) {
+  for (uint32_t i = (uint32_t)keep; i < depth; i++) {
     AMUIKitNode *n = N(vc, es[i].root_node_id);
-    if (!n)
+    int64_t r = route[i] & 3; /* 1 nav, 2 native sheet (else card), 3 card, 0 invalid kind; route[i] & 4 animates */
+    if (!n || r == 0)
       return AM_ERR_INVALID;
-    BOOL animate = hostAllowsAnim && (i + 1U == depth) && (depth > prevDepth);
-    if (es[i].pres_kind == AM_PRES_NAV) {
-      int rc = pushNavOverlay(vc, &es[i], i, depth, ep, animate);
-      if (rc != AM_OK) return rc;
-      continue;
-    }
-    /* On iOS 16+ with an attached window under AM_PROFILE_UI_V1, present a
-     * native UISheetPresentationController (custom detent + dismiss guard).
-     * Pre-iOS-16 or pre-window-attachment frames fall through to the overlay
-     * sheet container below so presentation state stays deterministic. */
-    if (es[i].pres_kind == AM_PRES_SHEET && vc.uiProfile == AM_PROFILE_UI_V1 && vc.viewIfLoaded.window != nil) {
-      if (@available(iOS 16.0, *)) {
-        AMUIKitSheetController *sc = [[AMUIKitSheetController alloc] init];
-        sc.hostVC = vc;
-        sc.screenId = es[i].screen_id;
-        sc.viewEpoch = ep;
-        sc.resultingDepth = i;
-        sc.modalPresentationStyle = UIModalPresentationPageSheet;
-        sc.modalInPresentation = YES;
-        sc.view.backgroundColor = UIColor.systemBackgroundColor;
-        sc.bodyScroll = attachPresentedBody(vc, n, sc.view, sc.view.bounds);
-        sc.bodyScroll.scrollsToTop = YES; /* unlike overlay cards, the native sheet body keeps scroll-to-top */
-        UISheetPresentationController *sp = sc.sheetPresentationController;
-        if (sp) {
-          sp.delegate = sc;
-          CGFloat largeH = MAX(120.0, n.layoutFrame.size.height);
-          UISheetPresentationControllerDetent *largeDetent =
-              [UISheetPresentationControllerDetent
-                  customDetentWithIdentifier:@"alien.sheet.large"
-                                    resolver:^CGFloat(id<UISheetPresentationControllerDetentResolutionContext> ctx) {
-                                      return MIN(largeH, ctx.maximumDetentValue);
-                                    }];
-          UISheetPresentationControllerDetent *medDetent =
-              [UISheetPresentationControllerDetent mediumDetent];
-          /* Typed Alien-S: 1 medium | 2 large | 4 select medium */
-          int64_t dm = am_uikit_s_ui_enum(6, PS_VAL(n, AM_PROP_SHEET_DETENT));
-          sp.detents = dm == 1 ? @[medDetent] : dm == 2 ? @[largeDetent] : @[medDetent, largeDetent];
-          if (dm & 4) sp.selectedDetentIdentifier = UISheetPresentationControllerDetentIdentifierMedium;
-          sp.prefersGrabberVisible = YES;
-        }
-        UIViewController *presenter = vc;
-        while (presenter.presentedViewController) presenter = presenter.presentedViewController;
-        [presenter presentViewController:sc animated:YES completion:nil];
-        [vc.presentedSheets addObject:sc];
-        [vc.modalViews addObject:(UIView *)[NSNull null]];
-        [vc.modalScreenIds addObject:@(es[i].screen_id)];
-        continue;
-      }
-    }
-    if (es[i].pres_kind != AM_PRES_SHEET && es[i].pres_kind != AM_PRES_ALERT)
-      return AM_ERR_INVALID;
-    pushCardOverlay(vc, n, &es[i], i, depth, ep, animate && !UIAccessibilityIsReduceMotionEnabled());
+    vc->_presIds[i] = es[i].screen_id;
+    if (r == 1)
+      pushNavOverlay(vc, n, &es[i], i, (route[i] & 4) != 0);
+    else if (r == 3 || !presentNativeSheet(vc, n, i, ep))
+      pushCardOverlay(vc, n, &es[i], i, (route[i] & 4) && !UIAccessibilityIsReduceMotionEnabled());
+  }
+  for (NSUInteger i = 0; i < vc.modalViews.count; i++) {
+    id mv = vc.modalViews[i];
+    if ([mv isKindOfClass:UIView.class])
+      ((UIView *)mv).accessibilityViewIsModal = i + 1U == vc.modalViews.count;
   }
   return AM_OK;
 }
@@ -406,24 +358,20 @@ static void applyTextFieldFormProp(AMUIKitNode *n, uint16_t p, int32_t x) {
   }
 }
 
-static int ui_measure(void *c, uint16_t fid, uint16_t fw, int32_t fs,
-                      int32_t mw, uint16_t ml, const uint8_t *s, uint16_t z,
-                      int32_t *ow, int32_t *oh) {
+static int ui_measure(void *c, uint16_t fid, uint16_t fw, int32_t fs, int32_t mw, uint16_t ml, const uint8_t *s,
+                      uint16_t z, int32_t *ow, int32_t *oh) {
   AMUIKitViewController *vc = VC(c);
   NSString *x = S(s, z);
   NSString *skey = (z <= 160U) ? [NSString stringWithFormat:@"%u:%u:%d:%d:%u:%@", fid, fw, fs, mw, ml, x] : nil;
   NSNumber *cached = skey ? [vc.measureSizeCache objectForKey:skey] : nil;
   uint64_t packed = cached.unsignedLongLongValue;
   if (!cached) {
-    NSDictionary<NSAttributedStringKey, id> *attrs =
-        measureAttrsFor(vc, fid, fw, fs);
+    NSDictionary<NSAttributedStringKey, id> *attrs = measureAttrsFor(vc, fid, fw, fs);
     UIFont *font = attrs[NSFontAttributeName];
-    CGRect r =
-        [x boundingRectWithSize:CGSizeMake(MAX(1, pt(mw)), CGFLOAT_MAX)
-                        options:NSStringDrawingUsesLineFragmentOrigin |
-                                NSStringDrawingUsesFontLeading
-                     attributes:attrs
-                        context:nil];
+    CGRect r = [x boundingRectWithSize:CGSizeMake(MAX(1, pt(mw)), CGFLOAT_MAX)
+                               options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading
+                            attributes:attrs
+                               context:nil];
     /* Typed Alien-S: maxLines clamp + ceil + saturating Q4, packed as (u32 w << 32) | u32 h. */
     packed = (uint64_t)am_uikit_s_measure_pack(r.size.width, r.size.height, font.lineHeight, ml, mw);
     if (skey) [vc.measureSizeCache setObject:@(packed) forKey:skey];

@@ -1,0 +1,507 @@
+;;; lib/os/ui_access.aln -- Proven Desktop: the pure decision kernel of the AlienOS desktop
+;;;
+;;; 100% pure (--caps none --strict-types), zero imports, zero heap allocation in the decision roots. The 18
+;;; roots below use only fx* comparisons, fxand masks and fixed arithmetic, so build/alien-lean extracts them
+;;; byte-for-byte into bench/verify/os/OsUiAccessExtracted.lean, where OsUiAccessSafety.lean proves U0..U16
+;;; directly over the executable code. Stateful wrappers (os.display, os.input, os.consent, os.media) unpack
+;;; authoritative desktop and ledger state into these roots and act only on their answers.
+;;; Specification: docs/ALIEN-OS-DESKTOP-SHELL-DESIGN.md (sections 4.1 to 4.4, Appendix D).
+
+(module os.ui_access
+  (export
+    ;; Exact bounds and closed encodings (section 4.1)
+    UI-MAX-ID UI-MAX-DERIVE-DEPTH UI-MAX-DOM-SLOTS UI-MAX-INPUT-LAG-MS UI-MAX-PRESS-MS
+    HOLDER-DISPLAY HOLDER-MEDIA HOLDER-APP HOLDER-UNTRUSTED
+    KIND-WINDOW KIND-SUB KIND-MEDIA-PROTECTED KIND-SECURE-OVERLAY KIND-TCB-CHROME
+    LAYER-BACKGROUND LAYER-APP LAYER-LAUNCHER LAYER-SECURE LAYER-STRIP
+    CAP-DESKTOP-ROOT CAP-SURFACE CAP-INPUT CAP-CAMERA CAP-MIC CAP-SPEAKER
+    ROUTE-DROP ROUTE-DISPLAY ROUTE-OWNER
+    ;; The 18 mechanically extracted roots (section 4.3)
+    os-ui-valid-id-p os-ui-valid-ts-p os-ui-lease-ok os-ui-lifecycle-ok os-ui-layer-allowed-core
+    os-ui-commit-allowed-core os-ui-ptr-route-core os-ui-key-route-core os-ui-focus-allowed-core
+    os-ui-gesture-ok-core os-ui-activation-ok-core os-ui-consent-admit-core os-ui-consent-complete-ok-core
+    os-ui-media-deliver-ok-core os-ui-sensor-power-ok-core os-ui-indicator-on-core os-ui-derive-sub-ok-core
+    os-ui-sys-decide-ok-core)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Exact bounds and closed encodings (section 4.1)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Largest positive id, epoch, generation, sequence number and timestamp: 2^52 - 1 (os-ctr-max).
+  (def UI-MAX-ID () -> i64 4503599627370495)
+  ;; Maximum sub-surface derivation depth.
+  (def UI-MAX-DERIVE-DEPTH () -> i64 2)
+  ;; Maximum live desktop slots one domain may hold.
+  (def UI-MAX-DOM-SLOTS () -> i64 128)
+  ;; Maximum dispatch lag of an event that may route to an owner or activate a TCB control.
+  (def UI-MAX-INPUT-LAG-MS () -> i64 100)
+  ;; Maximum time between the press and the release of a pointer activation.
+  (def UI-MAX-PRESS-MS () -> i64 2000)
+
+  ;; Holder classes; 1 is the retired SHELL class and is never valid.
+  (def HOLDER-DISPLAY () -> i64 0)
+  ;; The media broker (dom 16).
+  (def HOLDER-MEDIA () -> i64 2)
+  ;; A trusted application.
+  (def HOLDER-APP () -> i64 3)
+  ;; An untrusted principal (the decoder, browser tabs).
+  (def HOLDER-UNTRUSTED () -> i64 4)
+
+  ;; Surface kinds; 2 is retired.
+  (def KIND-WINDOW () -> i64 0)
+  ;; A sub-surface inside its parent's content.
+  (def KIND-SUB () -> i64 1)
+  ;; The media broker's protected camera preview.
+  (def KIND-MEDIA-PROTECTED () -> i64 3)
+  ;; A TCB consent or system overlay.
+  (def KIND-SECURE-OVERLAY () -> i64 4)
+  ;; The TCB launcher, dock and wallpaper.
+  (def KIND-TCB-CHROME () -> i64 5)
+
+  ;; Layers, bottom to top; layer 4 (the strip) holds no surface.
+  (def LAYER-BACKGROUND () -> i64 0)
+  ;; Application windows and their children.
+  (def LAYER-APP () -> i64 1)
+  ;; The TCB launcher and dock.
+  (def LAYER-LAUNCHER () -> i64 2)
+  ;; TCB secure overlays.
+  (def LAYER-SECURE () -> i64 3)
+  ;; The trusted strip, drawn from TCB state only.
+  (def LAYER-STRIP () -> i64 4)
+
+  ;; Desktop cap kinds (UiCapRecord.cap_kind).
+  (def CAP-DESKTOP-ROOT () -> i64 0)
+  ;; SurfaceCap.
+  (def CAP-SURFACE () -> i64 1)
+  ;; InputCap (rights = in_mask).
+  (def CAP-INPUT () -> i64 2)
+  ;; CameraCap.
+  (def CAP-CAMERA () -> i64 3)
+  ;; MicCap.
+  (def CAP-MIC () -> i64 4)
+  ;; SpeakerCap.
+  (def CAP-SPEAKER () -> i64 5)
+
+  ;; Route results of Roots 7 and 8.
+  (def ROUTE-DROP () -> i64 0)
+  ;; Consumed by the TCB.
+  (def ROUTE-DISPLAY () -> i64 1)
+  ;; Delivered to the routing target's InputCap holder.
+  (def ROUTE-OWNER () -> i64 2)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Domain helpers (inlined by every root's validation)
+  ;; ---------------------------------------------------------------------------
+
+  ;; A flag: exactly 0 or 1.
+  (def- os-ui-flag-p ((x i64)) -> bool
+    (or (fx= x 0) (fx= x 1)))
+
+  ;; x lies in [lo, hi].
+  (def- os-ui-in-p ((x i64) (lo i64) (hi i64)) -> bool
+    (and (fx>= x lo) (fx<= x hi)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Roots 1-5: ids, timestamps, leases, lifecycle and the layer table
+  ;; ---------------------------------------------------------------------------
+
+  ;; Root 1: positive id, epoch, generation or sequence number in [1, 2^52 - 1].
+  (def os-ui-valid-id-p ((id i64)) -> bool
+    (and (fx>= id 1) (fx<= id 4503599627370495)))
+
+  ;; Root 2: timestamp, watermark or sentinel in [0, 2^52 - 1].
+  (def os-ui-valid-ts-p ((ts i64)) -> bool
+    (and (fx>= ts 0) (fx<= ts 4503599627370495)))
+
+  ;; Root 3: lease 0 is boot-long; any other lease admits 1 <= now <= lease.
+  (def os-ui-lease-ok ((now-ms i64) (lease-exp i64)) -> bool
+    (and (os-ui-valid-ts-p now-ms) (os-ui-valid-ts-p lease-exp)
+         (or (fx= lease-exp 0)
+             (and (fx>= now-ms 1) (fx<= now-ms lease-exp)))))
+
+  ;; Root 4: cap lifecycle, identical in arity, order and meaning to AlienFS Root 8 (tgt-dead = obj-erased).
+  (def os-ui-lifecycle-ok ((cap-active i64) (tgt-dead i64) (anc-alive i64)
+                           (cap-boot i64) (live-boot i64)
+                           (cap-owner i64) (caller-dom i64)
+                           (cap-gen i64) (caller-gen i64)
+                           (cap-tgt-ep i64) (live-tgt-ep i64)
+                           (cap-slot-ep i64) (live-slot-ep i64)) -> bool
+    (and (fx= cap-active 1) (fx= tgt-dead 0) (fx= anc-alive 1)
+         (fx>= cap-boot 1) (fx<= cap-boot 4503599627370495) (fx= cap-boot live-boot)
+         (fx>= cap-owner 1) (fx<= cap-owner 4503599627370495) (fx= cap-owner caller-dom)
+         (fx>= cap-gen 1) (fx<= cap-gen 4503599627370495) (fx= cap-gen caller-gen)
+         (fx>= cap-tgt-ep 1) (fx<= cap-tgt-ep 4503599627370495) (fx= cap-tgt-ep live-tgt-ep)
+         (fx>= cap-slot-ep 1) (fx<= cap-slot-ep 4503599627370495) (fx= cap-slot-ep live-slot-ep)))
+
+  ;; The layer table of section 4.1, without the quarantine rule.
+  (def- os-ui-layer-table-p ((kind i64) (layer i64) (holder i64)) -> bool
+    (or (and (fx= kind 0) (fx= layer 1) (fx= holder 3))
+        (and (fx= kind 1) (fx= layer 1) (or (fx= holder 3) (fx= holder 4)))
+        (and (fx= kind 3) (fx= layer 1) (fx= holder 2))
+        (and (fx= kind 4) (fx= layer 3) (fx= holder 0))
+        (and (fx= kind 5) (or (fx= layer 0) (fx= layer 2)) (fx= holder 0))))
+
+  ;; Root 5: may holder create a surface of kind in layer; during quarantine only DISPLAY may.
+  (def os-ui-layer-allowed-core ((kind i64) (layer i64) (holder i64) (quarantined i64)) -> bool
+    (and (os-ui-in-p kind 0 5) (os-ui-in-p layer 0 4) (os-ui-in-p holder 0 4) (os-ui-flag-p quarantined)
+         (os-ui-layer-table-p kind layer holder)
+         (or (fx= quarantined 0) (fx= holder 0))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Root 6: frame commit admission (implies AlienFS UI egress, U2b)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Root 6: a frame commit through a SURFACE cap with COMMIT, on a live surface, gated as UI egress.
+  (def os-ui-commit-allowed-core ((cap-active i64) (tgt-dead i64) (anc-alive i64)
+                                  (cap-boot i64) (live-boot i64) (cap-owner i64) (caller-dom i64)
+                                  (cap-gen i64) (caller-gen i64) (cap-tgt-ep i64) (live-tgt-ep i64)
+                                  (cap-slot-ep i64) (live-slot-ep i64)
+                                  (cap-kind i64) (rights i64) (kind i64) (layer i64) (holder i64)
+                                  (frame-seq i64) (last-seq i64) (frame-bytes i64) (max-frame-bytes i64)
+                                  (cap-sinks i64) (dom-hwm i64) (dom-fhwm i64) (dom-sinks-ceil i64)
+                                  (quarantined i64) (now-ms i64) (lease-exp i64)) -> bool
+    (and (fx= quarantined 0)
+         (fx= (fxand cap-sinks -62) 2)
+         (fx= (fxor (fxor (fxor (fxxor (fxand dom-sinks-ceil -62) 2) (fxxor (fxand rights -15) 1))
+                          (fxor (fxor (fxxor cap-active 1) tgt-dead) (fxor (fxxor anc-alive 1) (fxxor cap-kind 1))))
+                    (fxor (fxor (fxor (fxxor cap-boot live-boot) (fxxor cap-owner caller-dom))
+                                (fxor (fxxor cap-gen caller-gen) (fxor (fxxor cap-tgt-ep live-tgt-ep) (fxxor cap-slot-ep live-slot-ep))))
+                          (fxor (fxor (fxand (fxor dom-hwm dom-fhwm) -8) (fxand (fxor frame-bytes max-frame-bytes) -67108864))
+                                (fxand (fxor (fxor (fxor cap-boot cap-owner) (fxor cap-gen cap-tgt-ep))
+                                             (fxor (fxor cap-slot-ep frame-seq) (fxor last-seq (fxor now-ms lease-exp))))
+                                       -4503599627370496))))
+              0)
+         (fx>= (fxor (fxor (fxor (fx- cap-boot 1) (fx- cap-owner 1))
+                           (fxor (fx- cap-gen 1) (fxor (fx- cap-tgt-ep 1) (fx- cap-slot-ep 1))))
+                     (fxor (fxor (fx- 4 dom-hwm) (fx- 4 dom-fhwm))
+                           (fxor (fxor (fx- (fx- frame-seq last-seq) 1) (fx- frame-bytes 1))
+                                 (fxor (fx- max-frame-bytes frame-bytes) (fx- 33177600 max-frame-bytes)))))
+               0)
+         (or (fx= lease-exp 0)
+             (fx>= (fxor (fx- now-ms 1) (fx- lease-exp now-ms)) 0))
+         (if (fx= layer 1)
+           (or (and (fx= holder 3) (fx= (fxand kind -2) 0))
+               (and (fx= kind 1) (fx= holder 4))
+               (and (fx= kind 3) (fx= holder 2)))
+           (and (fx= holder 0)
+                (or (and (fx= kind 4) (fx= layer 3))
+                    (and (fx= kind 5) (or (fx= layer 0) (fx= layer 2))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Roots 7-11: routing, focus, gestures and activation
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when every argument of Root 7 is a flag.
+  (def- os-ui-ptr-flags-p ((dev-auth i64) (in-strip i64) (secure-mode i64) (in-decor i64)
+                          (grab-match i64) (grab-live i64) (hit-found i64) (hit-input-ok i64)
+                          (hit-stable i64) (hit-is-tcb i64)) -> bool
+    (and (os-ui-flag-p dev-auth) (os-ui-flag-p in-strip) (os-ui-flag-p secure-mode) (os-ui-flag-p in-decor)
+         (os-ui-flag-p grab-match) (os-ui-flag-p grab-live) (os-ui-flag-p hit-found)
+         (os-ui-flag-p hit-input-ok) (os-ui-flag-p hit-stable) (os-ui-flag-p hit-is-tcb)))
+
+  ;; Root 7: route one pointer event (first match): 0 DROP, 1 DISPLAY, 2 OWNER.
+  (def os-ui-ptr-route-core ((dev-auth i64) (in-strip i64) (secure-mode i64) (in-decor i64)
+                             (grab-match i64) (grab-live i64) (hit-found i64) (hit-input-ok i64)
+                             (hit-stable i64) (hit-is-tcb i64)) -> i64
+    (cond
+      ((not (os-ui-ptr-flags-p dev-auth in-strip secure-mode in-decor grab-match grab-live hit-found
+                               hit-input-ok hit-stable hit-is-tcb)) 0)
+      ((fx= dev-auth 0) 0)
+      ((fx= in-strip 1) 1)
+      ((fx= secure-mode 1) 1)
+      ((fx= grab-match 1) (if (fx= grab-live 1) 2 0))
+      ((fx= in-decor 1) 1)
+      ((and (fx= hit-found 1) (fx= hit-is-tcb 1)) 1)
+      ((and (fx= hit-found 1) (fx= hit-input-ok 1) (fx= hit-stable 1)) 2)
+      (t 0)))
+
+  ;; Root 8: route one key or text event (first match): 0 DROP, 1 DISPLAY, 2 OWNER. An unauthorized device's key
+  ;; reaches the TCB only on the lock-bootstrap path (LOCKED, no authorized keyboard, not the SAK).
+  (def os-ui-key-route-core ((dev-auth i64) (lock-bootstrap i64) (is-sak i64) (secure-mode i64)
+                             (focus-live i64) (focus-key-ok i64) (focus-shown i64) (label-ok i64)
+                             (ev-lag-us i64)) -> i64
+    (cond
+      ((not (and (os-ui-flag-p dev-auth) (os-ui-flag-p lock-bootstrap) (os-ui-flag-p is-sak)
+                 (os-ui-flag-p secure-mode) (os-ui-flag-p focus-live) (os-ui-flag-p focus-key-ok)
+                 (os-ui-flag-p focus-shown) (os-ui-flag-p label-ok) (os-ui-valid-ts-p ev-lag-us))) 0)
+      ((fx= dev-auth 0) (if (and (fx= lock-bootstrap 1) (fx= is-sak 0) (fx= secure-mode 1)) 1 0))
+      ((fx= is-sak 1) 1)
+      ((fx= secure-mode 1) 1)
+      ((and (fx= focus-live 1) (fx= focus-key-ok 1) (fx= focus-shown 1) (fx= label-ok 1)
+            (fx<= ev-lag-us 100000)) 2)
+      (t 0)))
+
+  ;; Root 9: may focus move to tgt-owner's surface for this origin (0 pointer, 1 display, 2 launch, 3 self).
+  (def os-ui-focus-allowed-core ((origin i64) (secure-mode i64) (tgt-live i64) (tgt-visible i64)
+                                 (tgt-owner i64) (requester i64) (req-has-focus i64)
+                                 (gesture-ok i64) (gesture-latest i64) (grant-ok i64)) -> bool
+    (and (os-ui-in-p origin 0 3) (os-ui-flag-p secure-mode) (os-ui-flag-p tgt-live) (os-ui-flag-p tgt-visible)
+         (os-ui-valid-id-p tgt-owner) (os-ui-valid-ts-p requester) (os-ui-flag-p req-has-focus)
+         (os-ui-flag-p gesture-ok) (os-ui-flag-p gesture-latest) (os-ui-flag-p grant-ok)
+         (fx= tgt-live 1) (fx= tgt-visible 1)
+         (or (fx= secure-mode 0) (fx= origin 1))
+         (cond
+           ((fx<= origin 1) t)
+           ((fx= origin 2) (and (fx= grant-ok 1) (fx= gesture-latest 1) (fx>= requester 1)
+                                (fx= tgt-owner requester)))
+           (t (and (fx>= requester 1) (fx= tgt-owner requester) (fx= req-has-focus 1)
+                   (fx= gesture-ok 1))))))
+
+  ;; Root 10: a gesture token is fresh, unconsumed and bound to the caller's live instance and epochs.
+  (def os-ui-gesture-ok-core ((tok-boot i64) (live-boot i64) (tok-dom i64) (caller-dom i64)
+                              (tok-gen i64) (caller-gen i64) (tok-fep i64) (live-fep i64)
+                              (tok-dep i64) (live-dep i64) (tok-ms i64) (now-ms i64)
+                              (ttl-ms i64) (consumed i64)) -> bool
+    (and (os-ui-valid-id-p tok-boot) (os-ui-valid-id-p live-boot) (os-ui-valid-id-p tok-dom)
+         (os-ui-valid-id-p caller-dom) (os-ui-valid-id-p tok-gen) (os-ui-valid-id-p caller-gen)
+         (os-ui-valid-id-p tok-fep) (os-ui-valid-id-p live-fep) (os-ui-valid-id-p tok-dep)
+         (os-ui-valid-id-p live-dep) (os-ui-valid-ts-p tok-ms) (os-ui-valid-ts-p now-ms)
+         (os-ui-in-p ttl-ms 1 5000) (os-ui-flag-p consumed)
+         (fx= tok-boot live-boot) (fx= tok-dom caller-dom) (fx= tok-gen caller-gen)
+         (fx= tok-fep live-fep) (fx= tok-dep live-dep) (fx= consumed 0)
+         (fx<= tok-ms now-ms) (fx<= (fx- now-ms tok-ms) ttl-ms)))
+
+  ;; Domain of Root 11 (section 4.3), including the per-event-kind sentinels.
+  (def- os-ui-activation-domain-p ((presented i64) (presented-us i64) (presented-input-seq i64)
+                                  (delay-us i64) (geom-ep i64) (live-geom-ep i64) (content-ep i64)
+                                  (live-content-ep i64) (visible i64) (evidence-ok i64) (ev-kind i64)
+                                  (ev-us i64) (ev-seq i64) (ev-lag-us i64) (press-us i64)
+                                  (press-seq i64) (entered-us i64) (entered-seq i64) (same-target i64)
+                                  (quiet-ok i64) (need-auth-dev i64) (ev-dev-auth i64)) -> bool
+    (and (os-ui-flag-p presented) (os-ui-flag-p visible) (os-ui-flag-p evidence-ok)
+         (os-ui-flag-p same-target) (os-ui-flag-p quiet-ok) (os-ui-flag-p need-auth-dev)
+         (os-ui-flag-p ev-dev-auth)
+         (os-ui-in-p presented-us 0 4503599623370495) (os-ui-valid-ts-p presented-input-seq)
+         (os-ui-in-p delay-us 400000 2000000)
+         (os-ui-valid-id-p geom-ep) (os-ui-valid-id-p live-geom-ep)
+         (os-ui-valid-id-p content-ep) (os-ui-valid-id-p live-content-ep)
+         (or (fx= ev-kind 3) (fx= ev-kind 6))
+         (os-ui-valid-ts-p ev-us) (os-ui-valid-id-p ev-seq) (os-ui-valid-ts-p ev-lag-us)
+         (if (fx= ev-kind 3)
+           (and (os-ui-valid-ts-p press-us) (os-ui-valid-ts-p entered-us)
+                (os-ui-valid-id-p press-seq) (os-ui-valid-id-p entered-seq)
+                (fx= need-auth-dev 0))
+           (and (fx= press-us 0) (fx= press-seq 0) (fx= entered-us 0) (fx= entered-seq 0)
+                (fx= same-target 0)))))
+
+  ;; Root 11: a pointer release (3) or key press (6) activates a TCB control only after the enable point.
+  (def os-ui-activation-ok-core ((presented i64) (presented-us i64) (presented-input-seq i64)
+                                 (delay-us i64) (geom-ep i64) (live-geom-ep i64) (content-ep i64)
+                                 (live-content-ep i64) (visible i64) (evidence-ok i64) (ev-kind i64)
+                                 (ev-us i64) (ev-seq i64) (ev-lag-us i64) (press-us i64)
+                                 (press-seq i64) (entered-us i64) (entered-seq i64) (same-target i64)
+                                 (quiet-ok i64) (need-auth-dev i64) (ev-dev-auth i64)) -> bool
+    (and (os-ui-activation-domain-p presented presented-us presented-input-seq delay-us geom-ep live-geom-ep
+                                    content-ep live-content-ep visible evidence-ok ev-kind ev-us ev-seq
+                                    ev-lag-us press-us press-seq entered-us entered-seq same-target
+                                    quiet-ok need-auth-dev ev-dev-auth)
+         (fx= presented 1) (fx= visible 1) (fx= evidence-ok 1)
+         (fx= geom-ep live-geom-ep) (fx= content-ep live-content-ep)
+         (fx<= ev-lag-us 100000) (fx> ev-seq presented-input-seq)
+         (fx>= ev-us (fx+ presented-us delay-us)) (fx= quiet-ok 1)
+         (or (fx= need-auth-dev 0) (fx= ev-dev-auth 1))
+         (if (fx= ev-kind 3)
+           (and (fx<= (fx+ presented-us delay-us) entered-us) (fx<= entered-us press-us)
+                (fx<= press-us ev-us) (fx<= ev-us (fx+ press-us 2000000))
+                (fx< presented-input-seq entered-seq) (fx<= entered-seq press-seq) (fx< press-seq ev-seq)
+                (fx= same-target 1))
+           t)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Roots 12-13: consent admission and completion
+  ;; ---------------------------------------------------------------------------
+
+  ;; Root 12: may a consent of kind be admitted for this requester class.
+  (def os-ui-consent-admit-core ((req-class i64) (req-live i64) (req-holder i64)
+                                 (req-untrusted i64) (req-focused i64) (gesture-ok i64) (kind i64)
+                                 (consent-mask i64) (owner-role-ok i64) (pending i64) (global-recent i64)
+                                 (global-max i64) (cooldown-until i64) (now-ms i64) (framed-ro i64)
+                                 (page-visible i64) (quarantined i64)) -> bool
+    (and (os-ui-in-p req-class 0 1) (os-ui-flag-p req-live) (os-ui-in-p req-holder 0 4)
+         (os-ui-flag-p req-untrusted) (os-ui-flag-p req-focused) (os-ui-flag-p gesture-ok)
+         (or (fx= kind 1) (fx= kind 2) (fx= kind 4) (fx= kind 8) (fx= kind 16))
+         (os-ui-in-p consent-mask 0 31) (os-ui-flag-p owner-role-ok) (os-ui-flag-p pending)
+         (os-ui-valid-ts-p global-recent) (os-ui-in-p global-max 1 60)
+         (os-ui-valid-ts-p cooldown-until) (os-ui-valid-ts-p now-ms)
+         (os-ui-flag-p framed-ro) (os-ui-flag-p page-visible) (os-ui-flag-p quarantined)
+         (fx= owner-role-ok 1) (fx= pending 0) (fx= framed-ro 0) (fx= page-visible 1) (fx= quarantined 0)
+         (if (fx= req-class 0)
+           (and (fx= req-live 1) (fx= req-holder 3) (fx= req-untrusted 0) (fx= req-focused 1)
+                (fx= gesture-ok 1) (or (fx= kind 1) (fx= kind 2) (fx= kind 4))
+                (fx= (fxand consent-mask kind) kind)
+                (fx< global-recent global-max) (fx>= now-ms cooldown-until))
+           (or (fx= kind 8) (fx= kind 16)))))
+
+  ;; Domain of Root 13 (section 4.3).
+  (def- os-ui-complete-domain-p ((caller-dom i64) (owner-dom i64) (req-dom i64) (kind i64)
+                                (state i64) (decision i64) (req-live i64) (req-gen i64)
+                                (live-req-gen i64) (req-boot i64) (live-boot i64)
+                                (owner-gen i64) (live-owner-gen i64) (req-win-live i64)
+                                (obj-id i64) (bound-match i64) (eligible i64) (now-ms i64)
+                                (deadline-ms i64) (confirm-ms i64) (owner-limit-ms i64)
+                                (page-visible i64) (framed-ro i64) (quarantined i64)) -> bool
+    (and (os-ui-valid-id-p caller-dom) (os-ui-valid-id-p owner-dom) (os-ui-valid-id-p req-dom)
+         (or (fx= kind 1) (fx= kind 2) (fx= kind 4)) (os-ui-in-p state 0 4) (os-ui-in-p decision 1 2)
+         (os-ui-flag-p req-live) (os-ui-valid-id-p req-gen) (os-ui-valid-id-p live-req-gen)
+         (os-ui-valid-id-p req-boot) (os-ui-valid-id-p live-boot)
+         (os-ui-valid-id-p owner-gen) (os-ui-valid-id-p live-owner-gen) (os-ui-flag-p req-win-live)
+         (os-ui-valid-ts-p obj-id) (or (fx= kind 1) (fx= obj-id 0))
+         (os-ui-flag-p bound-match) (os-ui-flag-p eligible)
+         (os-ui-valid-ts-p now-ms) (os-ui-valid-ts-p deadline-ms) (os-ui-valid-ts-p confirm-ms)
+         (os-ui-in-p owner-limit-ms 1 60000)
+         (os-ui-flag-p page-visible) (os-ui-flag-p framed-ro) (os-ui-flag-p quarantined)))
+
+  ;; Root 13: an owner's completion: 1 mint (or grant), 2 close NOT-GRANTED, 0 reject cleanly.
+  (def os-ui-consent-complete-ok-core ((caller-dom i64) (owner-dom i64) (req-dom i64) (kind i64)
+                                       (state i64) (decision i64) (req-live i64) (req-gen i64)
+                                       (live-req-gen i64) (req-boot i64) (live-boot i64)
+                                       (owner-gen i64) (live-owner-gen i64) (req-win-live i64)
+                                       (obj-id i64) (bound-match i64) (eligible i64) (now-ms i64)
+                                       (deadline-ms i64) (confirm-ms i64) (owner-limit-ms i64)
+                                       (page-visible i64) (framed-ro i64) (quarantined i64)) -> i64
+    (cond
+      ((not (and (os-ui-complete-domain-p caller-dom owner-dom req-dom kind state decision req-live req-gen
+                                          live-req-gen req-boot live-boot owner-gen live-owner-gen
+                                          req-win-live obj-id bound-match eligible now-ms deadline-ms
+                                          confirm-ms owner-limit-ms page-visible framed-ro quarantined)
+                 (fx= caller-dom owner-dom) (not (fx= caller-dom req-dom))))
+       0)
+      ((and (fx= decision 1) (fx= state 3) (fx= req-live 1) (fx= req-gen live-req-gen)
+            (fx= req-boot live-boot) (fx= owner-gen live-owner-gen) (fx= req-win-live 1)
+            (or (not (fx= kind 1)) (and (fx>= obj-id 1) (fx= bound-match 1) (fx= eligible 1)))
+            (fx<= now-ms deadline-ms) (fx<= confirm-ms now-ms) (fx<= now-ms (fx+ confirm-ms owner-limit-ms))
+            (fx= page-visible 1) (fx= framed-ro 0) (fx= quarantined 0))
+       1)
+      ((and (fx>= state 1) (fx<= state 3)) 2)
+      (t 0)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. Roots 14-16: media delivery, sensor power and the indicator
+  ;; ---------------------------------------------------------------------------
+
+  ;; Shared core of Roots 14 and 15: a live, indicated, presenting, shown and unquarantined session.
+  (def- os-ui-media-live-p ((sess-state i64) (latest-ind i64) (ind-seq i64) (presented-frame-seq i64)
+                           (ind-ep i64) (sess-ep i64) (last-present-ms i64) (now-ms i64)
+                           (stall-ms i64) (win-shown i64) (page-visible i64) (evidence-ok i64)
+                           (quarantined i64)) -> bool
+    (and (os-ui-in-p sess-state 0 3) (os-ui-flag-p latest-ind) (os-ui-valid-ts-p ind-seq)
+         (os-ui-valid-ts-p presented-frame-seq) (os-ui-valid-id-p ind-ep) (os-ui-valid-id-p sess-ep)
+         (os-ui-valid-ts-p last-present-ms) (os-ui-valid-ts-p now-ms) (os-ui-in-p stall-ms 100 1000)
+         (os-ui-flag-p win-shown) (os-ui-flag-p page-visible) (os-ui-flag-p evidence-ok)
+         (os-ui-flag-p quarantined)
+         (fx= sess-state 2) (fx= latest-ind 1) (fx>= ind-seq 1) (fx<= ind-seq presented-frame-seq)
+         (fx= ind-ep sess-ep) (fx<= last-present-ms now-ms) (fx<= now-ms (fx+ last-present-ms stall-ms))
+         (fx= win-shown 1) (fx= page-visible 1) (fx= evidence-ok 1) (fx= quarantined 0)))
+
+  ;; Root 14: may one sample be delivered to the session owner under a current capture permit.
+  (def os-ui-media-deliver-ok-core ((cap-active i64) (tgt-dead i64) (anc-alive i64)
+                                    (cap-boot i64) (live-boot i64) (cap-owner i64) (caller-dom i64)
+                                    (cap-gen i64) (caller-gen i64) (cap-tgt-ep i64) (live-tgt-ep i64)
+                                    (cap-slot-ep i64) (live-slot-ep i64)
+                                    (cap-kind i64) (rights i64) (sess-state i64)
+                                    (latest-ind i64) (ind-seq i64) (presented-frame-seq i64)
+                                    (ind-ep i64) (sess-ep i64) (last-present-ms i64) (now-ms i64)
+                                    (stall-ms i64) (win-shown i64) (page-visible i64)
+                                    (evidence-ok i64) (permit-ok i64) (items-left i64)
+                                    (quarantined i64) (lease-exp i64)) -> bool
+    (and (os-ui-in-p cap-kind 0 5) (os-ui-in-p rights 0 3) (os-ui-flag-p permit-ok) (os-ui-valid-ts-p items-left)
+         (os-ui-lifecycle-ok cap-active tgt-dead anc-alive cap-boot live-boot cap-owner caller-dom
+                             cap-gen caller-gen cap-tgt-ep live-tgt-ep cap-slot-ep live-slot-ep)
+         (os-ui-lease-ok now-ms lease-exp)
+         (or (and (fx= cap-kind 3) (fx= (fxand rights 2) 2))
+             (and (fx= cap-kind 4) (fx= (fxand rights 1) 1)))
+         (os-ui-media-live-p sess-state latest-ind ind-seq presented-frame-seq ind-ep sess-ep last-present-ms
+                             now-ms stall-ms win-shown page-visible evidence-ok quarantined)
+         (fx= permit-ok 1) (fx>= items-left 1)))
+
+  ;; Root 15: may the sensor of a camera or microphone session be powered.
+  (def os-ui-sensor-power-ok-core ((cap-active i64) (tgt-dead i64) (anc-alive i64)
+                                   (cap-boot i64) (live-boot i64) (cap-owner i64) (caller-dom i64)
+                                   (cap-gen i64) (caller-gen i64) (cap-tgt-ep i64) (live-tgt-ep i64)
+                                   (cap-slot-ep i64) (live-slot-ep i64)
+                                   (cap-kind i64) (sess-state i64) (latest-ind i64)
+                                   (ind-seq i64) (presented-frame-seq i64) (ind-ep i64) (sess-ep i64)
+                                   (last-present-ms i64) (now-ms i64) (stall-ms i64) (win-shown i64)
+                                   (page-visible i64) (evidence-ok i64) (quarantined i64)
+                                   (lease-exp i64)) -> bool
+    (and (or (fx= cap-kind 3) (fx= cap-kind 4))
+         (os-ui-lifecycle-ok cap-active tgt-dead anc-alive cap-boot live-boot cap-owner caller-dom
+                             cap-gen caller-gen cap-tgt-ep live-tgt-ep cap-slot-ep live-slot-ep)
+         (os-ui-lease-ok now-ms lease-exp)
+         (os-ui-media-live-p sess-state latest-ind ind-seq presented-frame-seq ind-ep sess-ep last-present-ms
+                             now-ms stall-ms win-shown page-visible evidence-ok quarantined)))
+
+  ;; Root 16: must the indicator be shown; any malformed input fails safe to true.
+  (def os-ui-indicator-on-core ((sensor-state i64) (sess-state i64) (now-ms i64)
+                                (last-capture-ms i64) (off-ack-ms i64) (linger-ms i64)) -> bool
+    (if (not (and (os-ui-in-p sensor-state 0 3) (os-ui-in-p sess-state 0 3)
+                  (os-ui-valid-ts-p now-ms) (os-ui-valid-ts-p last-capture-ms) (os-ui-valid-ts-p off-ack-ms)
+                  (fx<= last-capture-ms now-ms) (fx<= off-ack-ms now-ms)
+                  (fx<= now-ms 4503599627340495) (os-ui-in-p linger-ms 3000 30000)))
+      t
+      (or (not (fx= sensor-state 0))
+          (fx= sess-state 1) (fx= sess-state 2)
+          (fx< now-ms (fx+ (if (fx>= last-capture-ms off-ack-ms) last-capture-ms off-ack-ms) linger-ms)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. Roots 17-18: sub-surface derivation and system decisions
+  ;; ---------------------------------------------------------------------------
+
+  ;; Domain and monotonicity part of Root 17 (everything except lifecycle and leases).
+  (def- os-ui-derive-shape-ok-p ((p-cap-kind i64) (p-kind i64) (p-rights i64)
+                                (p-in-mask i64) (p-depth i64) (p-flags i64) (p-lease i64)
+                                (c-rights i64) (c-in-mask i64) (c-depth i64) (c-flags i64)
+                                (c-lease i64) (tgt-holder i64) (tgt-untrusted i64) (tgt-live i64)
+                                (tgt-allowed i64) (dom-slots i64) (quarantined i64)) -> bool
+    (and (os-ui-in-p p-cap-kind 0 5) (os-ui-in-p p-kind 0 5)
+         (os-ui-in-p p-rights 0 15) (os-ui-in-p c-rights 0 15)
+         (os-ui-in-p p-in-mask 0 31) (os-ui-in-p c-in-mask 0 31)
+         (os-ui-in-p p-depth 0 2) (os-ui-in-p c-depth 0 2)
+         (os-ui-in-p p-flags 0 7) (os-ui-in-p c-flags 0 7)
+         (os-ui-valid-ts-p p-lease) (os-ui-valid-ts-p c-lease)
+         (os-ui-in-p tgt-holder 0 4) (os-ui-flag-p tgt-untrusted) (os-ui-flag-p tgt-live)
+         (os-ui-flag-p tgt-allowed) (os-ui-valid-ts-p dom-slots) (os-ui-flag-p quarantined)
+         (fx= p-cap-kind 1) (or (fx= p-kind 0) (fx= p-kind 1)) (fx= (fxand p-rights 2) 2) (fx= p-flags 0)
+         (fx= (fxand c-rights p-rights) c-rights) (fx= (fxand c-in-mask p-in-mask) c-in-mask)
+         (fx<= p-depth 1) (fx= c-depth (fx+ p-depth 1))
+         (or (fx= p-lease 0) (and (fx>= c-lease 1) (fx<= c-lease p-lease)))
+         (or (fx= tgt-holder 3) (fx= tgt-holder 4))
+         (if (fx= tgt-untrusted 1) (fx= tgt-holder 4) (not (fx= tgt-holder 4)))
+         (fx= tgt-live 1) (fx= tgt-allowed 1) (fx< dom-slots 128) (fx= quarantined 0)
+         (fx= (fxand c-flags 3) 0)
+         (if (fx= tgt-untrusted 1)
+           (and (fx= (fxand c-rights 14) 0) (fx= c-in-mask 0) (fx= (fxand c-flags 4) 4))
+           (fx= c-flags 0))))
+
+  ;; Root 17: may a SURFACE cap derive a sub-surface into another domain (untrusted targets: commit-only).
+  (def os-ui-derive-sub-ok-core ((cap-active i64) (tgt-dead i64) (anc-alive i64)
+                                 (cap-boot i64) (live-boot i64) (cap-owner i64) (caller-dom i64)
+                                 (cap-gen i64) (caller-gen i64) (cap-tgt-ep i64) (live-tgt-ep i64)
+                                 (cap-slot-ep i64) (live-slot-ep i64)
+                                 (p-cap-kind i64) (p-kind i64) (p-rights i64)
+                                 (p-in-mask i64) (p-depth i64) (p-flags i64) (p-lease i64)
+                                 (c-rights i64) (c-in-mask i64) (c-depth i64) (c-flags i64)
+                                 (c-lease i64) (tgt-holder i64) (tgt-untrusted i64) (tgt-live i64)
+                                 (tgt-allowed i64) (dom-slots i64) (now-ms i64) (quarantined i64)) -> bool
+    (and (os-ui-valid-ts-p now-ms)
+         (os-ui-derive-shape-ok-p p-cap-kind p-kind p-rights p-in-mask p-depth p-flags p-lease
+                                  c-rights c-in-mask c-depth c-flags c-lease tgt-holder tgt-untrusted
+                                  tgt-live tgt-allowed dom-slots quarantined)
+         (os-ui-lifecycle-ok cap-active tgt-dead anc-alive cap-boot live-boot cap-owner caller-dom
+                             cap-gen caller-gen cap-tgt-ep live-tgt-ep cap-slot-ep live-slot-ep)
+         (os-ui-lease-ok now-ms p-lease) (os-ui-lease-ok now-ms c-lease)))
+
+  ;; Root 18: may a confirmed INSTALL (8) or SYSTEM-ACTION (16) record publish its one receipt.
+  (def os-ui-sys-decide-ok-core ((kind i64) (state i64) (source-ok i64) (args-match i64)
+                                 (presented-match i64) (target-ok i64) (consumer-ok i64)
+                                 (now-ms i64) (deadline-ms i64) (framed-ro i64) (page-visible i64)
+                                 (quarantined i64)) -> bool
+    (and (or (fx= kind 8) (fx= kind 16)) (os-ui-in-p state 0 4)
+         (os-ui-flag-p source-ok) (os-ui-flag-p args-match) (os-ui-flag-p presented-match)
+         (os-ui-flag-p target-ok) (os-ui-flag-p consumer-ok)
+         (os-ui-valid-ts-p now-ms) (os-ui-valid-ts-p deadline-ms)
+         (os-ui-flag-p framed-ro) (os-ui-flag-p page-visible) (os-ui-flag-p quarantined)
+         (fx= state 3) (fx= source-ok 1) (fx= args-match 1) (fx= presented-match 1)
+         (fx= target-ok 1) (fx= consumer-ok 1) (fx<= now-ms deadline-ms)
+         (fx= framed-ro 0) (fx= page-visible 1) (fx= quarantined 0)))
+)

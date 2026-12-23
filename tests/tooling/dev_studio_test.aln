@@ -1,0 +1,1394 @@
+#!/usr/bin/env alien-run
+;;; tests/tooling/dev_studio_test.aln -- Comprehensive unit, regression, Big-O scale, pixel-oracle,
+;;; security, and isolated production-binary daemon integration suite for alien-dev (Touch, Game, Browser).
+
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import sjson :as j)
+(import png :as png)
+(import image :as img)
+(import dev_studio_lint :as lint)
+(import dev_studio_render :as ru)
+(import dev_studio_session :as ds)
+
+;; Assert boolean condition with descriptive failure message.
+(def- assert-true ((cond-v bool) (msg str)) -> i64
+  (if cond-v 0 (error (cat "FAIL: " msg))))
+
+;; Unwrap Result or fail test loudly.
+(def- (unwrap-ok a) ((r (res/Result a str)) (ctx str)) -> a
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat "FAIL [" ctx "]: " e)))))
+
+;; Check whether a LintWarn list contains a specific diagnostic code.
+(def- has-warn? ((ws (list lint/LintWarn)) (code str)) -> bool
+  (cond
+    ((null ws) nil)
+    ((equal (lint/lintwarn-code (car ws)) code) t)
+    (t (has-warn? (cdr ws) code))))
+
+;; Look up named StateField value in InspectPayload.
+(def- state-of ((ip lint/InspectPayload) (nm str)) -> str
+  (state-of-loop (lint/inspectpayload-state-fields ip) nm))
+
+;; Helper scanning StateField list.
+(def- state-of-loop ((fs (list lint/StateField)) (nm str)) -> str
+  (cond
+    ((null fs) "")
+    ((equal (lint/statefield-name (car fs)) nm) (lint/statefield-val (car fs)))
+    (t (state-of-loop (cdr fs) nm))))
+
+;; Convert u8-vec to str for byte comparison in pixel oracles.
+(def- u8-vec-to-str ((v u8-vec)) -> str
+  (u8-vec-to-str-go v 0 (u8-vec-len v) (strbuf-new (u8-vec-len v))))
+
+;; Loop pushing bytes into !strbuf.
+(def- u8-vec-to-str-go ((v u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (u8-vec-to-str-go v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+;; ---------------------------------------------------------------------------
+;; Fixtures
+;; ---------------------------------------------------------------------------
+
+;; Touch UI v1 fixture with nested struct, tail-rec >64, freeze, 59-bit mob-shr-log, and button.
+(def- touch-app-v1 () -> str
+  (cat "(struct Inner (v i64))\n"
+       "(struct State (count i64) (label str) (box Inner))\n"
+       "(def init () -> State (make-State 0 \"ready\" (make-Inner 10)))\n"
+       "(def sum-n ((n i64) (acc i64)) -> i64 (if (<= n 0) acc (sum-n (- n 1) (+ acc n))))\n"
+       "(def update ((s State) (ev Event))\n"
+       "  (if (= (ev-kind ev) 2)\n"
+       "    (cons (freeze (make-State (+ (State-count s) 1) (State-label s) (State-box s))) nil)\n"
+       "    (cons s nil)))\n"
+       "(def view ((s State))\n"
+       "  (v-vstack 1 (make-style 6240 13504 0 6240 0 13504 128 128 128 128 128 0 0 0 0 0 0)\n"
+       "    (vec (v-button 2 (make-style 3200 768 0 3200 768 768 0 0 0 0 0 0 0 0 0 0 0)\n"
+       "           (str-cat \"Sum=\" (int->str (sum-n 100 0)) \" Sh=\" (int->str (mob-shr-log -1 1))\n"
+       "                    \" C=\" (int->str (State-count s))) 1))))\n"))
+
+;; Touch UI v2 fixture (fast incremental body edit: only view changes, state preserved).
+(def- touch-app-v2-fast () -> str
+  (s/replace-all (touch-app-v1) "\"Sum=\"" "\"HotSum=\""))
+
+;; Touch UI v3 fixture (schema change: Pad shifts State type-idx, Inner changes fields, label->step).
+(def- touch-app-v3-schema () -> str
+  (cat "(struct Pad (x i64))\n"
+       "(struct Inner (v i64) (extra str))\n"
+       "(struct State (count i64) (step i64) (box Inner))\n"
+       "(def init () -> State (make-State 0 5 (make-Inner 99 \"new\")))\n"
+       "(def update ((s State) (ev Event))\n"
+       "  (cons (make-State (+ (State-count s) (State-step s)) (State-step s) (State-box s)) nil))\n"
+       "(def view ((s State))\n"
+       "  (v-vstack 1 (make-style 6240 13504 0 6240 0 13504 128 128 128 128 128 0 0 0 0 0 0)\n"
+       "    (vec (v-button 2 (make-style 3200 768 0 3200 768 768 0 0 0 0 0 0 0 0 0 0 0)\n"
+       "           (str-cat \"V3:\" (int->str (State-count s))) 1))))\n"))
+
+;; Touch recursive self-referential ADT fixture (verifies coinductive mirtype-eq? & full-reload/restore).
+(def- touch-rec-adt-v1 () -> str
+  (cat "(data L (LNil) (LCons (h i64) (tl L)))\n"
+       "(struct State (count i64) (items L))\n"
+       "(def list-len ((xs L) (acc i64)) -> i64\n"
+       "  (match xs ((LNil) acc) ((LCons _ tl) (list-len tl (+ acc 1)))))\n"
+       "(def init () -> State (make-State 0 (LNil)))\n"
+       "(def update ((s State) (ev Event))\n"
+       "  (if (= (ev-kind ev) 2)\n"
+       "    (cons (make-State (+ (State-count s) 1) (LCons (+ (State-count s) 1) (State-items s))) nil)\n"
+       "    (cons s nil)))\n"
+       "(def view ((s State))\n"
+       "  (v-vstack 1 (make-style 6240 13504 0 6240 0 13504 128 128 128 128 128 0 0 0 0 0 0)\n"
+       "    (vec (v-button 2 (make-style 3200 768 0 3200 768 768 0 0 0 0 0 0 0 0 0 0 0)\n"
+       "           (str-cat \"LEN=\" (int->str (list-len (State-items s) 0))) 1))))\n"))
+
+;; Recursive ADT v2 adding a helper function (triggers full-mir reload with identical schema!).
+(def- touch-rec-adt-v2-helper () -> str
+  (cat "(data L (LNil) (LCons (h i64) (tl L)))\n"
+       "(struct State (count i64) (items L))\n"
+       "(def helper-id ((x i64)) -> i64 x)\n"
+       "(def list-len ((xs L) (acc i64)) -> i64\n"
+       "  (match xs ((LNil) acc) ((LCons _ tl) (list-len tl (+ acc 1)))))\n"
+       "(def init () -> State (make-State 0 (LNil)))\n"
+       "(def update ((s State) (ev Event))\n"
+       "  (if (= (ev-kind ev) 2)\n"
+       "    (cons (make-State (+ (State-count s) 1) (LCons (helper-id (+ (State-count s) 1)) (State-items s))) nil)\n"
+       "    (cons s nil)))\n"
+       "(def view ((s State))\n"
+       "  (v-vstack 1 (make-style 6240 13504 0 6240 0 13504 128 128 128 128 128 0 0 0 0 0 0)\n"
+       "    (vec (v-button 2 (make-style 3200 768 0 3200 768 768 0 0 0 0 0 0 0 0 0 0 0)\n"
+       "           (str-cat \"LEN2=\" (int->str (list-len (State-items s) 0))) 1))))\n"))
+
+;; Touch modal fall-through isolation fixture (active sheet/alert overlay MUST block taps to base button).
+(def- touch-modal-app () -> str
+  (cat "(struct State (base-hits i64))\n"
+       "(def init () -> State (make-State 0))\n"
+       "(def update ((s State) (ev Event))\n"
+       "  (if (= (ev-kind ev) 2) (cons (make-State (+ (State-base-hits s) 1)) nil) (cons s nil)))\n"
+       "(def view ((s State))\n"
+       "  (view-tree\n"
+       "    (v-vstack 1 (make-style 6240 13504 0 6240 0 13504 0 0 0 0 0 0 0 0 0 0 0)\n"
+       "      (vec (v-button 2 (make-style 3200 960 0 3200 960 960 0 0 0 0 0 0 0 0 0 0 0) \"BASE\" 1)))\n"
+       "    (make-present 1 3 \"Alert\"\n"
+       "      (v-box 9 (make-style 6240 13504 0 6240 0 13504 0 0 0 0 0 0 0 0 0 0 0) (vec)))))\n"))
+
+;; Touch UTF-8 truncation fixture (long multibyte string >128 bytes must emit valid parseable JSON!).
+(def- touch-utf8-app () -> str
+  (cat "(struct State (msg str))\n"
+       "(def init () -> State (make-State \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\"))\n"
+       "(def update ((s State) (ev Event)) (cons s nil))\n"
+       "(def view ((s State))\n"
+       "  (v-box 1 (make-style 3200 800 0 3200 800 800 0 0 0 0 0 0 0 0 0 0 0) (vec)))\n"))
+
+;; Game fixture verifying coin ID preservation, spec viewport default (640x360), and no goal overlap warning.
+(def- game-app-v1 () -> str
+  (cat "(game \"TestRunner\"\n"
+       "  (viewport 640 360 :bg 236000767)\n"
+       "  (params (gravity 980.0) (jump-vel -420.0) (move-speed 240.0) (particle-burst 12.0))\n"
+       "  (player :x 40.0 :y 220.0 :w 24.0 :h 32.0)\n"
+       "  (goal :x 130.0 :y 212.0 :w 36.0 :h 48.0)\n"
+       "  (platforms (plat ground 0.0 260.0 640.0 40.0))\n"
+       "  (coins (coin alpha 75.0 240.0 10.0) (coin beta 110.0 240.0 10.0))\n"
+       "  (hud (box score :x 16 :y 16 :w 180 :h 44 :bg 307200255 :fg 4294967295 :text \"SCORE 0\")))\n"))
+
+;; Game fixture v2 inserting a new coin BEFORE alpha so positional tracking would fail but ID tracking succeeds.
+(def- game-app-v2-coin-insert () -> str
+  (s/replace-all (game-app-v1)
+                 "(coins (coin alpha 75.0 240.0 10.0)"
+                 "(coins (coin inserted 300.0 240.0 10.0) (coin alpha 75.0 240.0 10.0)"))
+
+;; Animated Browser/Canvas fixture testing partial :hit-y keeping :anim-x live, equal-z occlusion, and painter's order.
+(def- browser-canvas-v1 () -> str
+  (cat "(browser-app \"CanvasTest\"\n"
+       "  (viewport 480 300 :bg 236000767)\n"
+       "  (state (clicks \"0\"))\n"
+       "  (layers\n"
+       "    (layer mover :kind rect :x 20 :y 20 :w 100 :h 48 :z 1 :bg 307200255 :fg 4294967295\n"
+       "           :text \"MOVE\" :interactive true :action \"inc:clicks\" :anim-x (0 20 200 220 0) :hit-y 20)\n"
+       "    (layer btn :kind rect :x 20 :y 100 :w 160 :h 48 :z 2 :bg 307200255 :fg 4294967295\n"
+       "           :text \"CLICK\" :interactive true :action \"inc:clicks\" :hit-y 180)\n"
+       "    (layer eq-blocker :kind rect :x 10 :y 90 :w 200 :h 160 :z 2 :bg 370877183)))\n"))
+
+;; Build 160-layer 1280x720 Canvas app verifying O(W*H + sum layer areas) single-buffer capture speed.
+(def- build-160-canvas-go ((i i64) (sb !strbuf)) -> str
+  (if (fx>= i 160)
+    (strbuf-to-str (strbuf-push-str! sb "))\n"))
+    (build-160-canvas-go (fx+ i 1)
+      (strbuf-push-str! sb
+        (cat "    (layer l" (str i) " :kind rect :x " (str (fx* (mod i 16) 72))
+             " :y " (str (fx* (fx/ i 16) 64)) " :w 60 :h 48 :z " (str (mod i 4))
+             " :bg 307200255 :fg 4294967295 :text \"OK\")\n")))))
+
+;; Construct a 160-layer 1280x720 Canvas app verifying O(W*H + sum layer areas) single-buffer capture speed.
+(def- browser-canvas-160 () -> str
+  (build-160-canvas-go 0
+    (strbuf-push-str! (strbuf-new 8192)
+      "(browser-app \"Scale160\" (viewport 1280 720 :bg 236000767) (layers\n")))
+
+;; Reactive AML v1 & v2 (swapped field order + new field) for schema-migration regression test.
+(def- aml-doc-v1 () -> str
+  (cat "(aml 1\n"
+       "  (head (title \"AmlMig\") (caps none)\n"
+       "    (theme\n"
+       "      (style root (bg #0f172a) (fg #ffffff) (pad 12px))\n"
+       "      (style btn (bg #124e00) (fg #ffffff) (pad 12px))))\n"
+       "  (state (a i64 10) (b str \"hello\"))\n"
+       "  (update (on (Inc) (set a (+ a 7))))\n"
+       "  (view (page :style root (btn :style btn :on-tap (Inc) \"Inc\"))))\n"))
+
+;; AML v2 fixture with swapped field order and added defaulted field 'c'.
+(def- aml-doc-v2 () -> str
+  (cat "(aml 1\n"
+       "  (head (title \"AmlMig\") (caps none)\n"
+       "    (theme\n"
+       "      (style root (bg #0f172a) (fg #ffffff) (pad 12px))\n"
+       "      (style btn (bg #124e00) (fg #ffffff) (pad 12px))))\n"
+       "  (state (b str \"def\") (c i64 42) (a i64 0))\n"
+       "  (update (on (Inc) (set a (+ a 1))))\n"
+       "  (view (page :style root (btn :style btn :on-tap (Inc) \"Inc\"))))\n"))
+
+;; ---------------------------------------------------------------------------
+;; Test 1: O(N log N) AVL sweep-line scale gate (N=16000), exact WCAG 21.00:1,
+;;         exact Porter-Duff straight-alpha, clip-outside oracle, bounded circle
+;; ---------------------------------------------------------------------------
+
+;; Build N vertical stack rows for sweep-line performance verification.
+(def- mk-vert-rows ((i i64) (n i64) (acc (list lint/StudioBox))) -> (list lint/StudioBox)
+  (if (fx>= i n)
+    acc
+    (mk-vert-rows (fx+ i 1) n
+      (cons (lint/make-studiobox-basic i "BOX" (cat "r" (str i)) "" 16 (fx* i 50) 358 44 1 nil 0 1 14
+                                       3874354175 0 0 0 -1 -1 i t) acc))))
+
+;; Verify O(N log N) AVL sweep, exact WCAG 21.00:1, Porter-Duff alpha, clip isolation, disjoint strokes, bounded circle.
+(def- test-lint-and-render-oracles () -> i64 (!io !try)
+  ;; 1a. N=16000 vertical stack must finish well under 300 ms (catches any O(N^2) regression, which takes >10s!).
+  (let* ((rows (mk-vert-rows 0 16000 nil))
+         (t0 (sys-time-ns))
+         (ws (lint/lint-boxes rows 390 1000000 100 8333))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (assert-true (fx= (len ws) 0) "vertical stack should have 0 overlaps")
+    (assert-true (fx< ms 300) (cat "O(N log N) sweep N=16000 took too long: " (str ms) "ms")))
+  ;; 1b. Exact WCAG 2.1 contrast ratio: white on black MUST equal 2100 (21.00:1)!
+  (assert-true (fx= (lint/contrast-ratio-x100 4294967295 255) 2100)
+               (cat "white on black contrast must be 2100, got " (str (lint/contrast-ratio-x100 4294967295 255))))
+  ;; 1c. Exact Porter-Duff straight-alpha source-over: half-red (255,0,0,128) over (0,0,0,0) -> (255,0,0,128)!
+  (let* (((p0 !u8-vec) (ru/rgba-new 4 4))
+         ((p1 !u8-vec) (ru/rgba-put-px! p0 4 4 1 1 4278190208))
+         (off (fx* (fx+ (fx* 1 4) 1) 4)))
+    (assert-true (and (fx= (u8-vec-ref p1 off) 255)
+                      (fx= (u8-vec-ref p1 (fx+ off 1)) 0)
+                      (fx= (u8-vec-ref p1 (fx+ off 2)) 0)
+                      (fx= (u8-vec-ref p1 (fx+ off 3)) 128))
+                 "half-red over transparent must stay (255,0,0,128) in straight alpha"))
+  ;; 1d. Disjoint stroke corners: translucent stroke (alpha=128) at corner (2,2) must have alpha=128 (no double blend!).
+  (let* (((s0 !u8-vec) (ru/rgba-new 16 16))
+         ((s1 !u8-vec) (ru/rgba-stroke-rect! s0 16 16 2 2 10 10 2 4278190208))
+         (c-off (fx* (fx+ (fx* 2 16) 2) 4)))
+    (assert-true (fx= (u8-vec-ref s1 (fx+ c-off 3)) 128) "stroke corner double-blended!"))
+  ;; 1e. Clipped box pixel oracle: ZERO pixels painted outside clip rect [4,4,8x8]; 0x0 empty clip paints ZERO pixels!
+  (let* ((cbox (lint/make-studiobox-basic 1 "BOX" "c" "CLIPPEDTEXT" 2 2 24 24 0 nil 0 0 14 -1 4278190335 4 4 8 8 1 nil))
+         (im-c (ru/rgba-draw-boxes! 32 32 255 (list cbox)))
+         (ebox (lint/make-studiobox-basic 2 "BOX" "e" "HIDDEN" 2 2 24 24 0 nil 0 0 14 -1 4278190335 4 4 0 0 2 nil))
+         (im-e (ru/rgba-draw-boxes! 32 32 255 (list ebox)))
+         (out-off (fx* (fx+ (fx* 2 32) 2) 4))
+         (in-off (fx* (fx+ (fx* 6 32) 6) 4)))
+    (assert-true (fx= (u8-vec-ref im-c out-off) 0) "clipped box painted outside clip rect at (2,2)!")
+    (assert-true (fx= (u8-vec-ref im-c in-off) 255) "clipped box failed to paint inside clip rect at (6,6)")
+    (assert-true (fx= (u8-vec-ref im-e in-off) 0) "empty 0x0 clip painted pixels!"))
+  ;; 1f. Distinct glyphs ('D' != 'B' and fallback '~' != 'O') + exact Bresenham endpoints + fast giant offscreen circle.
+  (let* ((box-d (lint/make-studiobox-basic 1 "BOX" "d" "D" 4 4 20 20 0 nil 0 0 14 -1 255 0 0 -1 -1 1 nil))
+         (box-b (lint/make-studiobox-basic 2 "BOX" "b" "B" 4 4 20 20 0 nil 0 0 14 -1 255 0 0 -1 -1 2 nil))
+         (box-o (lint/make-studiobox-basic 3 "BOX" "o" "O" 4 4 20 20 0 nil 0 0 14 -1 255 0 0 -1 -1 3 nil))
+         (box-u (lint/make-studiobox-basic 4 "BOX" "u" "~" 4 4 20 20 0 nil 0 0 14 -1 255 0 0 -1 -1 4 nil))
+         (im-d (ru/rgba-draw-boxes! 32 32 255 (list box-d)))
+         (im-b (ru/rgba-draw-boxes! 32 32 255 (list box-b)))
+         (im-o (ru/rgba-draw-boxes! 32 32 255 (list box-o)))
+         (im-u (ru/rgba-draw-boxes! 32 32 255 (list box-u)))
+         ((b0 !u8-vec) (ru/rgba-new 32 32))
+         ((b1 !u8-vec) (ru/rgba-draw-line! b0 32 32 2 2 12 12 -1))
+         (tc0 (sys-time-ns))
+         ((_c !u8-vec) (ru/rgba-fill-circle! b1 32 32 -99999 -99999 50000 -1))
+         (tc-ms (fx/ (fx- (sys-time-ns) tc0) 1000000)))
+    (assert-true (not (equal (u8-vec-to-str im-d) (u8-vec-to-str im-b))) "'D' and 'B' glyphs must differ")
+    (assert-true (not (equal (u8-vec-to-str im-o) (u8-vec-to-str im-u))) "fallback glyph '~' must differ from 'O'")
+    (assert-true (fx= (u8-vec-ref _c (fx* (fx+ (fx* 12 32) 12) 4)) 255) "diagonal endpoint (12,12) not drawn")
+    (assert-true (fx= (u8-vec-ref _c (fx* (fx+ (fx* 13 32) 13) 4)) 0) "diagonal line overshot to (13,13)!")
+    (assert-true (fx< tc-ms 5) (cat "offscreen huge circle took too long: " (str tc-ms) "ms")))
+  0)
+
+;; ---------------------------------------------------------------------------
+;; Test 2: Touch UI (freeze, 59-bit mob-shr-log, recursive ADT restore & full reload,
+;;         UTF-8 truncation valid JSON, modal hit-isolation, cross-schema export exec)
+;; ---------------------------------------------------------------------------
+
+;; Verify ALL Touch runtime fixes end-to-end.
+(def- test-touch-mode-regressions () -> i64 (!io !fs !fs-ro !exec !try)
+  ;; 2a. freeze + 59-bit mob-shr-log (-1 >> 1 == 288230376151711743) + tail-rec sum-n 100 + incremental-mir + cross-schema!
+  (let* ((s0 (unwrap-ok (ds/session-start "counter.aln" "touch" (touch-app-v1) 390 844) "touch start"))
+         (ip0 (ds/session-inspect s0))
+         (txt0 (lint/studiobox-text (cadr (lint/inspectpayload-boxes ip0))))
+         (_ (assert-true (s/contains txt0 "Sum=5050") (cat "tail-rec sum-n 100 failed: " txt0)))
+         (_ (assert-true (s/contains txt0 "Sh=288230376151711743") (cat "59-bit mob-shr-log failed: " txt0)))
+         (s1 (unwrap-ok (ds/session-input-tap s0 40 30) "touch tap1 (freeze)"))
+         (s2 (unwrap-ok (ds/session-input-tap s1 40 30) "touch tap2 (freeze)"))
+         (_ (assert-true (equal (state-of (ds/session-inspect s2) "count") "2") "ev-kind tap/freeze failed"))
+         (s3 (unwrap-ok (ds/session-snapshot-save s2 "pre_schema") "snap save"))
+         (s4 (unwrap-ok (ds/session-reload s3 (touch-app-v2-fast) 250) "fast reload"))
+         (_ (assert-true (equal (lint/inspectpayload-reload-mode (ds/session-inspect s4)) "incremental-mir")
+                         "expected incremental-mir"))
+         (s5 (unwrap-ok (ds/session-reload s4 (touch-app-v3-schema) 500) "schema reload"))
+         (s6 (unwrap-ok (ds/session-input-tap s5 40 30) "post-schema tap"))
+         (_ (assert-true (equal (state-of (ds/session-inspect s6) "count") "7") "2 + step(5) should equal 7"))
+         (s7 (unwrap-ok (ds/session-snapshot-restore s6 "pre_schema") "cross-schema restore"))
+         (s8 (unwrap-ok (ds/session-input-tap s7 40 30) "tap after cross-schema restore"))
+         (_ (assert-true (equal (state-of (ds/session-inspect s8) "count") "7") "post-restore tap failed"))
+         ;; Actually EXECUTE the cross-schema exported regression test via build/alien-run!
+         (exp-code (unwrap-ok (ds/session-export-test s8) "cross-schema export")))
+    (sh/with-temp-dir "alien-dev-exp-touch"
+      (lambda ((td str)) -> i64
+        (let* ((ef (cat td "/cross_schema_exp.aln"))
+               (_w (sh/write-atomic ef exp-code 420))
+               (rr (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" ef) "")))
+          (assert-true (fx= (at rr 0) 0) (cat "cross-schema exported test failed: " (at rr 1) (at rr 2))))))
+    ;; 2b. Recursive self-referential ADT: snapshot restore AND full-path add-helper reload MUST preserve list!
+    (let* ((r0 (unwrap-ok (ds/session-start "rec.aln" "touch" (touch-rec-adt-v1) 390 844) "rec start"))
+           (r1 (unwrap-ok (ds/session-input-tap r0 40 30) "rec tap1"))
+           (r2 (unwrap-ok (ds/session-input-tap r1 40 30) "rec tap2"))
+           (r3 (unwrap-ok (ds/session-snapshot-save r2 "two") "rec snap"))
+           (r4 (unwrap-ok (ds/session-input-tap r3 40 30) "rec tap3"))
+           ;; Add helper function (full-mir path): items MUST stay length 3!
+           (r5 (unwrap-ok (ds/session-reload r4 (touch-rec-adt-v2-helper) 200) "rec helper reload"))
+           (t5 (lint/studiobox-text (cadr (lint/inspectpayload-boxes (ds/session-inspect r5)))))
+           (_ (assert-true (s/contains t5 "LEN2=3") (cat "full-mir reload wiped recursive ADT list: " t5)))
+           ;; Restore snapshot "two" into v2: items MUST come back as length 2!
+           (r6 (unwrap-ok (ds/session-snapshot-restore r5 "two") "rec restore"))
+           (t6 (lint/studiobox-text (cadr (lint/inspectpayload-boxes (ds/session-inspect r6))))))
+      (assert-true (s/contains t6 "LEN2=2") (cat "snapshot restore wiped recursive ADT list: " t6)))
+    ;; 2c. Modal screen-id isolation: even a base button with authored z=200 MUST NOT receive taps through modal!
+    (let* ((hi-z-modal (s/replace-all (touch-modal-app)
+                                      "(v-button 2 (make-style 3200 960 0 3200 960 960 0 0 0 0 0 0 0 0 0 0 0) \"BASE\" 1)"
+                                      "(v-node 5 2 (vec (make-prop 100 \"BASE\") (make-prop 5 200)) (vec (make-bind 2 1)) (vec) (make-style 3200 960 0 3200 960 960 0 0 0 0 0 0 0 0 0 0 0) nil)"))
+           (m0 (unwrap-ok (ds/session-start "modal.aln" "touch" hi-z-modal 390 844) "modal start"))
+           (m1 (unwrap-ok (ds/session-input-tap m0 40 30) "modal tap")))
+      (assert-true (equal (state-of (ds/session-inspect m1) "base-hits") "0")
+                   "tap fell through active modal overlay to high-z base button!"))
+    ;; 2c2. Canonical whole-view admission: 9-screen presentation stack MUST be rejected!
+    (let ((nine-src (cat "(struct State (x i64))\n(def init () -> State (make-State 0))\n"
+                         "(def update ((s State) (ev Event)) (cons s nil))\n"
+                         "(def view ((s State)) (let ((b (v-box 1 (default-style) (vec))))\n"
+                         "  (view-tree b (make-present 1 3 \"A\" b) (make-present 2 3 \"B\" b) (make-present 3 3 \"C\" b)\n"
+                         "    (make-present 4 3 \"D\" b) (make-present 5 3 \"E\" b) (make-present 6 3 \"F\" b)\n"
+                         "    (make-present 7 3 \"G\" b) (make-present 8 3 \"H\" b) (make-present 9 3 \"I\" b))))\n")))
+      (assert-true (match (ds/session-start "nine.aln" "touch" nine-src 390 844) ((res/Err _) t) ((res/Ok _) nil))
+                   "9-screen presentation stack must be rejected by canonical admission!"))
+    ;; 2d. Multibyte UTF-8 truncation >128 bytes MUST emit valid decodable JSON!
+    (let* ((u0 (unwrap-ok (ds/session-start "utf8.aln" "touch" (touch-utf8-app) 390 844) "utf8 start"))
+           (uj (ds/session-inspect-json u0))
+           (ud (j/decode uj)))
+      (assert-true (and (eq (car ud) 'ok) (mapp (cdr ud))) "UTF-8 truncated inspect JSON failed to parse!"))
+    ;; 2e. Canonical Event ABI on repo fixture tests/touch/r15_textfield.aln!
+    (let ((tf-src (sh/read-file-or "tests/touch/r15_textfield.aln" "")))
+      (if (fx> (len tf-src) 0)
+        (let* ((ts0 (unwrap-ok (ds/session-start "r15_textfield.aln" "touch" tf-src 390 844) "r15 start"))
+               (ts1 (unwrap-ok (ds/session-input-text ts0 0 "hello") "r15 text input")))
+          (assert-true (s/contains (ds/session-inspect-json ts1) "hello") "r15_textfield did not accept text"))
+        0))))
+
+;; ---------------------------------------------------------------------------
+;; Test 3: Game mode (exact additive 17+17+17=51ms clock, duplicate coin rejection,
+;;         bounded radius, key release at quota=32 & preserved tap pulse)
+;; ---------------------------------------------------------------------------
+
+;; Press 32 distinct keys to reach MAX-KEYS quota.
+(def- fill-32-keys ((s ds/DevSession) (i i64)) -> ds/DevSession
+  (if (fx>= i 32)
+    s
+    (fill-32-keys (unwrap-ok (ds/session-input-key s (cat "k" (str i))) "fill key") (fx+ i 1))))
+
+;; Verify AlienGame 2D regressions end-to-end.
+(def- test-game-mode-regressions () -> i64
+  ;; 3a. Exact additive 60Hz timebase: 3x17ms == 51ms AND mixed 10ms + 1 frame == 26ms!
+  (let* ((g0 (unwrap-ok (ds/session-start "g.aln" "game" (game-app-v1) 0 0) "game start"))
+         (_ (assert-true (and (fx= (ds/devsession-vw g0) 640) (fx= (ds/devsession-vh g0) 360)) "spec viewport"))
+         (ga1 (unwrap-ok (ds/session-step g0 17 t) "17ms #1"))
+         (ga2 (unwrap-ok (ds/session-step ga1 17 t) "17ms #2"))
+         (ga3 (unwrap-ok (ds/session-step ga2 17 t) "17ms #3"))
+         (gb1 (unwrap-ok (ds/session-step g0 51 t) "51ms #1"))
+         (gm1 (unwrap-ok (ds/session-step g0 10 t) "10ms"))
+         (gm2 (unwrap-ok (ds/session-step gm1 1 nil) "10ms + 1 frame")))
+    (assert-true (fx= (ds/devsession-clock-ms ga3) 51) (cat "3x17ms clock drifted: " (str (ds/devsession-clock-ms ga3))))
+    (assert-true (fx= (ds/devsession-clock-ms gb1) 51) "1x51ms clock != 51")
+    (assert-true (fx= (ds/devsession-clock-ms gm2) 26) (cat "10ms+1frame dropped remainder: " (str (ds/devsession-clock-ms gm2)))))
+  ;; 3a2. High-speed flat floor walk (1200 px/s) MUST stay grounded across substeps & jump cleanly!
+  (let* ((fast-g (s/replace-all (game-app-v1) "(move-speed 240.0)" "(move-speed 1200.0) (ground-accel 24000.0)"))
+         (f0 (unwrap-ok (ds/session-start "fast.aln" "game" fast-g 0 0) "fast start"))
+         (f1 (unwrap-ok (ds/session-step f0 15 nil) "land on floor"))
+         (f2 (unwrap-ok (ds/session-input-key f1 "right") "walk right fast"))
+         (f3 (unwrap-ok (ds/session-step f2 10 nil) "walk 10 frames at 1200 px/s"))
+         (_ (assert-true (equal (state-of (ds/session-inspect f3) "grounded") "true")
+                         "fast flat-floor walk lost grounded support across substeps!"))
+         (f4 (unwrap-ok (ds/session-input-key f3 "jump") "press jump"))
+         (f5 (unwrap-ok (ds/session-step f4 1 nil) "jump tick")))
+    (assert-true (s/starts-with (state-of (ds/session-inspect f5) "vy") "-")
+                 (cat "jump after fast walk failed: vy=" (state-of (ds/session-inspect f5) "vy"))))
+  ;; 3b. Duplicate explicit coin ID & huge coin radius (>4096) rejected at parse time!
+  (let ((dup-src (s/replace-all (game-app-v1) "(coin beta 110.0 240.0 10.0)" "(coin alpha 110.0 240.0 10.0)"))
+        (big-src (s/replace-all (game-app-v1) "(coin alpha 75.0 240.0 10.0)" "(coin alpha 75.0 240.0 100000.0)")))
+    (assert-true (match (ds/session-start "d.aln" "game" dup-src 0 0) ((res/Err _) t) ((res/Ok _) nil))
+                 "duplicate coin id must be rejected")
+    (assert-true (match (ds/session-start "b.aln" "game" big-src 0 0) ((res/Err _) t) ((res/Ok _) nil))
+                 "coin radius > 4096 must be rejected"))
+  ;; 3c. Key release MUST succeed at quota=32, free a slot, AND preserve pending tap pulse!
+  (let* ((k0 (unwrap-ok (ds/session-start "k.aln" "game" (game-app-v1) 0 0) "key start"))
+         (k1 (fill-32-keys k0 0))
+         (k2 (unwrap-ok (ds/session-input-tap k1 100 50) "tap jump pulse"))
+         (k3 (unwrap-ok (ds/session-input-key k2 "release:k0") "release at quota=32"))
+         (k4 (unwrap-ok (ds/session-input-key k3 "k32") "new key after release freed slot"))
+         (k5 (unwrap-ok (ds/session-step k4 1 nil) "step consuming preserved jump pulse")))
+    (assert-true (not (equal (state-of (ds/session-inspect k5) "vy") "0"))
+                 "tap jump pulse was clobbered by unrelated key release/press!"))
+  ;; 3d. Goal zero-overlap, coin-insert ID stability, PNG & GIF playback_ms metadata!
+  (let* ((s0 (unwrap-ok (ds/session-start "game.aln" "game" (game-app-v1) 0 0) "game start"))
+         (s1 (unwrap-ok (ds/session-input-key s0 "right") "key right"))
+         (s2 (unwrap-ok (ds/session-step s1 35 nil) "step 35"))
+         (ip2 (ds/session-inspect s2))
+         (_ (assert-true (equal (state-of ip2 "goal_reached") "true") "player should reach goal"))
+         (_ (assert-true (not (has-warn? (lint/inspectpayload-warnings ip2) "OVERLAP_SIBLING")) "no false goal overlap"))
+         (s3 (unwrap-ok (ds/session-reload s2 (game-app-v2-coin-insert) 120) "coin insert reload"))
+         (s4 (unwrap-ok (ds/session-step s3 2 nil) "step after reload"))
+         (_ (assert-true (equal (state-of (ds/session-inspect s4) "score") (state-of ip2 "score")) "coin id shifted!"))
+         (png-b (unwrap-ok (ds/session-capture-png s4) "game png"))
+         (im (unwrap-ok (png/png-decode-image png-b) "decode png"))
+         (_ (assert-true (and (fx= (img/image-width im) 640) (fx= (img/image-height im) 360)) "png dims"))
+         (gif-t (unwrap-ok (ds/session-capture-gif s4 4 25) "game gif")))
+    (assert-true (and (fx> (len (at gif-t 1)) 32) (fx= (at gif-t 2) 4)
+                      (fx= (at gif-t 3) 25) (fx= (at gif-t 4) 30))
+                 "gif step_ms=25 / playback_ms=30 metadata mismatch"))
+  0)
+
+;; ---------------------------------------------------------------------------
+;; Test 4: Browser mode (single-buffer 160-layer PNG, 2048x2048 PNG, partial :hit-y,
+;;         equal-z occlusion, AML migration, HTML <script> reload & real resize box diff,
+;;         fail-closed replay type check)
+;; ---------------------------------------------------------------------------
+
+;; Verify Browser Canvas, AML, HTML, and fail-closed replay regressions.
+(def- test-browser-and-validation-regressions () -> i64 (!io !fs-ro !try)
+  ;; 4a. Canvas: partial :hit-y keeps :anim-x live at t=200ms! Equal-z later layer occludes btn!
+  (let* ((s0 (unwrap-ok (ds/session-start "c.aln" "browser" (browser-canvas-v1) 0 0) "canvas start"))
+         (ws0 (lint/inspectpayload-warnings (ds/session-inspect s0)))
+         (_ (assert-true (has-warn? ws0 "HIT_TARGET_MISALIGNED") "partial :hit-y not detected"))
+         (_ (assert-true (has-warn? ws0 "HIT_TARGET_OCCLUDED") "equal-z occlusion not detected"))
+         (s1 (unwrap-ok (ds/session-step s0 200 t) "step 200ms"))
+         ;; At t=200ms mover animated from x=20 to x=220; tapping (260,40) MUST hit mover!
+         (s2 (unwrap-ok (ds/session-input-tap s1 260 40) "tap animated mover"))
+         (_ (assert-true (equal (state-of (ds/session-inspect s2) "clicks") "1")
+                         "partial :hit-y froze animated :anim-x!"))
+         ;; 4b. Single-buffer 160-layer 1280x720 Canvas PNG speed & 2048x2048 capture!
+         (sc0 (unwrap-ok (ds/session-start "s160.aln" "browser" (browser-canvas-160) 0 0) "160 start"))
+         (ts0 (sys-time-ns))
+         (spng (unwrap-ok (ds/session-capture-png sc0) "160 png"))
+         (sms (fx/ (fx- (sys-time-ns) ts0) 1000000))
+         (_ (assert-true (and (fx> (len spng) 200) (fx< sms 800)) (cat "160-layer PNG slow: " (str sms) "ms")))
+         (s2k (unwrap-ok (ds/session-start "big.aln" "browser" (browser-canvas-v1) 2048 2048) "2048 start"))
+         (p2k (unwrap-ok (ds/session-capture-png s2k) "2048 png"))
+         (_ (assert-true (fx> (len p2k) 200) "2048x2048 canvas PNG capture failed")))
+    ;; 4c. AML schema-changing reload (swapped field order + new field) preserves 'a' by name!
+    (let* ((a0 (unwrap-ok (ds/session-start "app.aml" "browser" (aml-doc-v1) 400 300) "aml start"))
+           (ab (car (cdr (lint/inspectpayload-boxes (ds/session-inspect a0)))))
+           (ax (fx+ (lint/studiobox-x ab) (fxshr (lint/studiobox-w ab) 1)))
+           (ay (fx+ (lint/studiobox-y ab) (fxshr (lint/studiobox-h ab) 1)))
+           (a1 (unwrap-ok (ds/session-input-tap a0 ax ay) "aml tap"))
+           (_ (assert-true (equal (state-of (ds/session-inspect a1) "a") "17") "aml inc 10+7=17"))
+           (a2 (unwrap-ok (ds/session-reload a1 (aml-doc-v2) 50) "aml schema reload"))
+           (ipa2 (ds/session-inspect a2)))
+      (assert-true (equal (state-of ipa2 "a") "17") "aml reload lost 'a'")
+      (assert-true (equal (state-of ipa2 "b") "hello") "aml reload lost 'b'")
+      (assert-true (equal (state-of ipa2 "c") "42") "aml reload did not default 'c'"))
+    ;; 4d. HTML: <script> reload updates displayed text, resize changes actual wrapped box geometry, <200px rejected!
+    (let* ((h-v1 "<html><body><p id='msg'>init</p><p>Responsive paragraph text that wraps cleanly across multiple lines when the viewport narrows from 800px to 240px.</p><script>document.getElementById('msg').textContent='VER_ONE';</script></body></html>")
+           (h-v2 "<html><body><p id='msg'>init</p><p>Responsive paragraph text that wraps cleanly across multiple lines when the viewport narrows from 800px to 240px.</p><script>document.getElementById('msg').textContent='VER_TWO';</script></body></html>")
+           (h0 (unwrap-ok (ds/session-start "page.html" "browser" h-v1 800 600) "html start"))
+           (_ (assert-true (s/contains (ds/session-inspect-json h0) "VER_ONE") "initial HTML script did not run"))
+           (h1 (unwrap-ok (ds/session-reload h0 h-v2 100) "html script reload"))
+           (_ (assert-true (s/contains (ds/session-inspect-json h1) "VER_TWO") "HTML script edit did not hot-reload!"))
+           (n0 (len (lint/inspectpayload-boxes (ds/session-inspect h1))))
+           (h2 (unwrap-ok (ds/session-input-resize h1 240 400) "html resize 240"))
+           (n1 (len (lint/inspectpayload-boxes (ds/session-inspect h2)))))
+      (assert-true (fx> n1 n0) (cat "HTML resize did not reflow paragraph wrapping: boxes " (str n0) " -> " (str n1)))
+      (assert-true (match (ds/session-start "narrow.html" "browser" h-v1 64 200) ((res/Err _) t) ((res/Ok _) nil))
+                   "HTML viewport < 200px width must be rejected"))
+    ;; 4d2. HTML text input -> key edit -> snapshot save -> mutate -> restore recovers "saved"!
+    (let* ((hf-src "<html><body><input id='inp' type='text' value='initial'/></body></html>")
+           (hf0 (unwrap-ok (ds/session-start "form.html" "browser" hf-src 400 300) "form start"))
+           (hf1 (unwrap-ok (ds/session-input-text hf0 0 "saved") "form text"))
+           (hf2 (unwrap-ok (ds/session-input-key hf1 "!") "form key after text (focus kept!)"))
+           (_ (assert-true (s/contains (ds/session-inspect-json hf2) "saved!") "HTML text lost focus before key edit!"))
+           (hf3 (unwrap-ok (ds/session-snapshot-save hf2 "f1") "form snap save"))
+           (hf4 (unwrap-ok (ds/session-input-text hf3 0 "mutated") "form mutate"))
+           (hf5 (unwrap-ok (ds/session-snapshot-restore hf4 "f1") "form snap restore")))
+      (assert-true (s/contains (ds/session-inspect-json hf5) "saved!") "HTML snapshot restore lost saved form value!"))
+    ;; 4e. Fail-closed checks: oversized viewport, malformed replay, huge int, AND HTML preflight w=100 / empty label!
+    (assert-true (match (ds/session-start "x.aln" "touch" (touch-app-v1) 99999 99999)
+                   ((res/Err _) t) ((res/Ok _) nil))
+                 "oversized viewport must be rejected")
+    (assert-true (match (ds/session-replay-json s0 "[{\"op\":\"text\",\"text\":\"hi\",\"node_id\":\"bad\"}]")
+                   ((res/Err _) t) ((res/Ok _) nil))
+                 "malformed replay string node_id must be rejected")
+    (assert-true (match (ds/session-replay-json s0 "[{\"op\":\"tap\",\"x\":999999999999999999999,\"y\":0}]")
+                   ((res/Err _) t) ((res/Ok _) nil))
+                 "out-of-range huge replay coordinate must return Err cleanly")
+    ;; 4f. Round 5 Browser/HTML oracles: negative :hit-w rejected, password redaction + export refusal,
+    ;;     ordinary <input> control hit target + overflow:hidden clip omission, HTML preflight before turn 0!
+    (let ((neg-hit "(browser-app \"neg\" (viewport 400 300 :bg 236000767) (layers (layer \"b\" :kind rect :x 10 :y 10 :w 80 :h 60 :z 1 :bg 307200255 :interactive t :hit-w -10 :hit-h 60)))"))
+      (assert-true (match (ds/session-start "neg.aln" "browser" neg-hit 400 300) ((res/Err _) t) ((res/Ok _) nil))
+                   "negative :hit-w must be rejected at parse time"))
+    (let* ((hp-src "<html><body><input type='text' value='abc'/><input type='password' value=''/><div style='width:100px;height:20px;overflow:hidden'><div style='margin-top:100px'><button id='clipped_btn'>Hid</button></div></div></body></html>")
+           (hp0 (unwrap-ok (ds/session-start "pwd.html" "browser" hp-src 400 300) "pwd html start"))
+           (hp-clean (unwrap-ok (ds/session-snapshot-save hp0 "pre_secret") "save clean pre-secret snap"))
+           (hj0 (ds/session-inspect-json hp-clean))
+           (_ (assert-true (fx> (len (lint/inspectpayload-boxes (ds/session-inspect hp-clean))) 0) "html boxes non-empty"))
+           (_ (assert-true (not (s/contains hj0 "clipped_btn")) "overflow:hidden clipped button must be omitted!"))
+           (_ (assert-true (s/contains hj0 "\"hit_targets\":[{") "ordinary <input> without DOM id must appear in hit_targets!"))
+           (hp1 (unwrap-ok (ds/session-input-key hp-clean "Tab") "tab to pwd"))
+           (hp2 (unwrap-ok (ds/session-input-key hp1 "Tab") "tab onto pwd input"))
+           (hp-k (unwrap-ok (ds/session-input-key hp2 "Z") "type printable key into pwd"))
+           (hjk (ds/session-inspect-json hp-k))
+           (_ (assert-true (not (s/contains hjk "key:Z")) "password keystroke leaked into telemetry.last_hit!"))
+           (_ (assert-true (s/contains hjk "key:[REDACTED]") "password keystroke must report key:[REDACTED]!"))
+           (hp3 (unwrap-ok (ds/session-input-text hp-k 0 "s3cr3t_pw_99") "type secret into pwd"))
+           (hj3 (ds/session-inspect-json hp3))
+           (_ (assert-true (not (s/contains hj3 "s3cr3t_pw_99")) "HTML inspect leaked plaintext password!"))
+           (_ (assert-true (s/contains hj3 "[REDACTED]") "HTML inspect did not mark password [REDACTED]!"))
+           (_ (assert-true (match (ds/session-export-test hp3) ((res/Err _) t) ((res/Ok _) nil))
+                           "export-test must refuse sessions containing password secrets!"))
+           ;; Clearing password OR restoring earlier clean snapshot MUST STILL refuse export-test (sticky taint)!
+           (hp-clr (unwrap-ok (ds/session-input-text hp3 0 "") "clear pwd"))
+           (_ (assert-true (match (ds/session-export-test hp-clr) ((res/Err _) t) ((res/Ok _) nil))
+                           "export-test must remain refused after clearing password field!"))
+           (hp-pre (unwrap-ok (ds/session-snapshot-restore hp-clr "pre_secret") "restore clean pre-secret snap"))
+           (_ (assert-true (match (ds/session-export-test hp-pre) ((res/Err _) t) ((res/Ok _) nil))
+                           "export-test must remain refused after restoring pre-password clean snapshot!"))
+           (hp-snap (unwrap-ok (ds/session-snapshot-save hp3 "pw1") "save pwd snap"))
+           (hp-rest (unwrap-ok (ds/session-snapshot-restore hp-snap "pw1") "restore pwd snap"))
+           (_ (assert-true (not (s/contains (ds/session-inspect-json hp-rest) "s3cr3t_pw_99"))
+                           "restored HTML inspect leaked plaintext password!")))
+      ;; Partially clipped HTML button: inspect must publish clipped clickable center (NEVER unclickable full center)!
+      (let* ((pc-src "<html><body style='margin:0'><div style='width:20px;height:22px;overflow:hidden'><button id='pbtn' style='margin:8px;width:48px;height:34px' onclick='document.getElementById(\"out\").textContent=\"clicked\"'>Go</button></div><div id='out'>idle</div></body></html>")
+             (pc0 (unwrap-ok (ds/session-start "pclip.html" "browser" pc-src 320 200) "pclip start"))
+             (pcj (ds/session-inspect-json pc0))
+             (dec (j/decode pcj))
+             (hts (if (and (eq (car dec) 'ok) (mapp (cdr dec))) (j/jget-vec (cdr dec) "hit_targets" (vec)) (vec)))
+             (btn-ht (if (fx> (len hts) 0) (at hts 0) (map)))
+             (ctr (if (mapp btn-ht) (j/jget-vec btn-ht "center" (vec)) (vec)))
+             (cx (if (fx>= (len ctr) 2) (int (at ctr 0)) 999))
+             (cy (if (fx>= (len ctr) 2) (int (at ctr 1)) 999))
+             (_ (assert-true (and (fx>= cx 8) (fx< cx 20) (fx>= cy 8) (fx< cy 22))
+                             (cat "partially clipped HTML button published unclickable center: " (str cx) "," (str cy))))
+             (pc1 (unwrap-ok (ds/session-input-tap pc0 cx cy) "tap clipped center")))
+        (assert-true (s/contains (ds/session-inspect-json pc1) "pbtn")
+                     "tapping published clipped center must hit the partially clipped button!"))
+      ;; HTML replay preflight: turn 1 w=100 resize or empty label MUST fail BEFORE turn 0 missing-snap error!
+      (assert-true (match (ds/session-replay-json hp0 "[{\"op\":\"snapshot_restore\",\"label\":\"missing\"},{\"op\":\"resize\",\"w\":100,\"h\":300}]")
+                     ((res/Err e) (s/contains e "turn 1:"))
+                     ((res/Ok _) nil))
+                   "HTML replay preflight must reject turn 1 w=100 BEFORE turn 0 executes")
+      (assert-true (match (ds/session-replay-json hp0 "[{\"op\":\"snapshot_restore\",\"label\":\"missing\"},{\"op\":\"snapshot_save\",\"label\":\"\"}]")
+                     ((res/Err e) (s/contains e "turn 1:"))
+                     ((res/Ok _) nil))
+                   "replay preflight must reject turn 1 empty snapshot label BEFORE turn 0 executes"))
+    ;; 4g. Translucent painted overlay over white panel must NOT emit false LOW_CONTRAST against global black!
+    (let* ((tr-b (list (lint/make-studiobox-basic 1 "RECT" "panel" "" 0 0 200 100 0 nil 0 0 14 4294967295 4294967295 0 0 200 100 1 nil)
+                       (lint/make-studiobox-basic 2 "TEXT" "lbl" "Hello" 10 10 120 30 1 nil 0 1 14 255 16 0 0 200 100 2 nil)))
+           (tr-ws (lint/lint-boxes tr-b 200 100 500 8333)))
+      (assert-true (not (has-warn? tr-ws "LOW_CONTRAST"))
+                   "translucent overlay over white panel must not false-alarm LOW_CONTRAST!"))
+    0))
+
+;; Build heavy LazyList Touch app whose render-row burns ~16,000 steps per row across 24 rows (> 250,000 total!).
+(def- touch-lazy-heavy-app () -> str
+  (cat "(struct State (n i64))\n"
+       "(def init () -> State (make-State 0))\n"
+       "(def update ((s State) (ev Event)) (cons s nil))\n"
+       "(def spin ((k i64) (acc i64)) -> i64 (if (<= k 0) acc (spin (- k 1) (+ acc 1))))\n"
+       "(def render-row ((s State) (list-id i64) (idx i64))\n"
+       "  (v-text (+ 1000 idx) (default-style) (int->str (spin 4000 idx))))\n"
+       "(def view ((s State))\n"
+       "  (v-lazy-list 1 (default-style) 42 200 640 2 4 0 0 10))\n"))
+
+;; Build moving-platform Game spec where a horizontal solid approaches a stationary player cleanly.
+(def- game-moving-push-spec () -> str
+  (cat "(game \"push_test\"\n"
+       "  (viewport 640 360 :bg 236000767)\n"
+       "  (params (gravity 0.0) (move-speed 200.0) (jump-vel -300.0))\n"
+       "  (player :x 200.0 :y 200.0 :w 24.0 :h 32.0 :rgba 1487339519)\n"
+       "  (goal :x 560.0 :y 160.0 :w 40.0 :h 40.0 :rgba 595998463)\n"
+       "  (platforms\n"
+       "    (plat \"floor\" 0.0 232.0 640.0 40.0 :rgba 600159231)\n"
+       "    (plat \"pusher\" 230.0 190.0 30.0 40.0 :move-x -80.0 :speed 6.0 :phase 0.0 :rgba 600159231)))\n"))
+
+;; Unwrap fail-closed session-state-hash Result in tests.
+(def- unwrap-hash ((r (res/Result i64 str)) (ctx str)) -> i64
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat "FAIL(" ctx "): " e)))))
+
+;; Build Opus R5-M1 repro: LazyList with large base_overscan=60 jumped to mid-list (121 materialized rows x heavy spin).
+(def- touch-lazy-overscan-app () -> str
+  (cat "(struct State (n i64))\n"
+       "(def init () -> State (make-State 0))\n"
+       "(def update ((s State) (ev Event)) (cons s nil))\n"
+       "(def spin ((k i64) (acc i64)) -> i64 (if (<= k 0) acc (spin (- k 1) (+ acc 1))))\n"
+       "(def render-row ((s State) (list-id i64) (idx i64))\n"
+       "  (v-text (+ 1000 idx) (default-style) (int->str (spin 7000 idx))))\n"
+       "(def view ((s State))\n"
+       "  (v-lazy-list 1 (default-style) 42 200 13504 60 0 1350400 1 10))\n"))
+
+;; Build Sol R5-H2 repro: 240x64 viewport with three 3,200px fixed-height LazyLists (480 laid-out rows > 128 cap!).
+(def- touch-lazy-3lists-app () -> str
+  (cat "(struct State (n i64))\n"
+       "(def init () -> State (make-State 0))\n"
+       "(def update ((s State) (ev Event)) (cons s nil))\n"
+       "(def render-row ((s State) (list-id i64) (idx i64))\n"
+       "  (v-text (+ 1000 idx) (default-style) \"r\"))\n"
+       "(def view ((s State))\n"
+       "  (let ((st (make-style 3840 51200 0 536870911 0 536870911 0 0 0 0 0 0 0 -1 3 0 255)))\n"
+       "    (v-vstack 1 (default-style)\n"
+       "      (list (v-lazy-list 2 st 10 200 320 0 0 0 0 1)\n"
+       "            (v-lazy-list 3 st 11 200 320 0 0 0 0 1)\n"
+       "            (v-lazy-list 4 st 12 200 320 0 0 0 0 1)))))\n"))
+
+;; Build Sol R5-M3 repro: 0.1px-wide player starting at x=100 crossing a valid 0.1px-wide hazard at x=100.5 on tick 1!
+(def- game-thin-hazard-spec ((spawn-x str)) -> str
+  (cat "(game \"thin_haz\"\n"
+       "  (viewport 320 200 :bg 236000767)\n"
+       "  (params (gravity 0.0) (move-speed 400.0) (ground-accel 24000.0) (air-accel 24000.0))\n"
+       "  (player :x " spawn-x " :y 100.0 :w 0.1 :h 10.0 :rgba 1487339519)\n"
+       "  (goal :x 280.0 :y 100.0 :w 20.0 :h 20.0 :rgba 595998463)\n"
+       "  (platforms (plat \"fl\" 0.0 110.0 320.0 20.0 :rgba 600159231))\n"
+       "  (hazards (hazard \"needle\" 100.5 100.0 0.1 10.0 :rgba 4278190335)))\n"))
+
+;; Scan JSON hit_targets array for matching key `want` (or first target when want=="").
+(def- find-hit-center-go ((hts (vec any)) (i i64) (n i64) (want str)) -> (res/Option (pair i64 i64))
+  (if (fx>= i n)
+    (res/None)
+    (let ((it (at hts i)))
+      (if (and (mapp it)
+               (or (fx= (len want) 0) (equal (j/jget-str it "key" "") want)))
+        (let ((ctr (j/jget-vec it "center" (vec))))
+          (if (fx>= (len ctr) 2)
+            (res/Some (cons (int (at ctr 0)) (int (at ctr 1))))
+            (find-hit-center-go hts (fx+ i 1) n want)))
+        (find-hit-center-go hts (fx+ i 1) n want)))))
+
+;; Extract published JSON hit_targets center [x, y] for key `want` (or first target when want=="").
+(def- find-hit-center ((ip lint/InspectPayload) (want str)) -> (res/Option (pair i64 i64))
+  (let ((dec (j/decode (lint/format-inspect-json ip))))
+    (if (not (and (eq (car dec) 'ok) (mapp (cdr dec))))
+      (res/None)
+      (let ((hts (j/jget-vec (cdr dec) "hit_targets" (vec))))
+        (find-hit-center-go hts 0 (len hts) want)))))
+
+;; Verify Round 5 + Round 6 regressions (LazyList overscan + 3x oversized lists, thin hazard sweep, exact float/AML hashes)!
+(def- test-round5-regressions () -> i64 (!io !fs-ro !try)
+  ;; 5a. LazyList +20px scroll from 400px MUST move forward to 420px (NOT backward to 100px)!
+  (let ((pf-src (sh/read-file-or "examples/touch/pulse_feed.aln" "")))
+    (if (fx> (len pf-src) 0)
+      (let* ((p0 (unwrap-ok (ds/session-start "pulse_feed.aln" "touch" pf-src 390 844) "pulse start"))
+             (p1 (unwrap-ok (ds/session-input-scroll p0 400) "pulse scroll 400"))
+             (p2 (unwrap-ok (ds/session-input-scroll p1 20) "pulse scroll +20"))
+             (sy2 (state-of (ds/session-inspect p2) "_scroll_y_px")))
+        (assert-true (equal sy2 "420") (cat "LazyList +20px scroll regressed: expected 420, got " sy2)))
+      0))
+  ;; 5b. Aggregate lazy-row fuel & row quotas reject: (i) 24-row spin, (ii) base_ov=60 overscan, (iii) 3x 3200px lists (480 rows)!
+  (assert-true (match (ds/session-start "heavy_lazy.aln" "touch" (touch-lazy-heavy-app) 390 844)
+                 ((res/Err e) (s/contains e "quota"))
+                 ((res/Ok _) nil))
+               "LazyList exceeding aggregate studio fuel quota must fail cleanly!")
+  (assert-true (match (ds/session-start "ov_lazy.aln" "touch" (touch-lazy-overscan-app) 390 844)
+                 ((res/Err e) (s/contains e "quota"))
+                 ((res/Ok _) nil))
+               "LazyList with base_overscan=60 exceeding aggregate fuel quota must fail cleanly!")
+  (assert-true (match (ds/session-start "three_lazy.aln" "touch" (touch-lazy-3lists-app) 240 64)
+                 ((res/Err e) (s/contains e "128"))
+                 ((res/Ok _) nil))
+               "Three oversized 3200px LazyLists (480 laid-out rows > 128) must be rejected before row callbacks!")
+  ;; 5c. Game horizontally moving solid pushes a stationary player instead of passing through!
+  (let* ((gp0 (unwrap-ok (ds/session-start "push.aln" "game" (game-moving-push-spec) 640 360) "push start"))
+         (gp1 (unwrap-ok (ds/session-step gp0 20 nil) "step 20 ticks"))
+         (px1 (s/parse-int-strict (state-of (ds/session-inspect gp1) "px"))))
+    (assert-true (and (not (null px1)) (fx< (int px1) 195))
+                 (cat "moving platform failed to push stationary player! px=" (state-of (ds/session-inspect gp1) "px"))))
+  ;; 5d. Game 0.1px-wide player MUST NOT tunnel through 0.1px-wide hazard on tick 1 (continuous swept trigger test)!
+  (let* ((th0 (unwrap-ok (ds/session-start "thin.aln" "game" (game-thin-hazard-spec "100.0") 320 200) "thin start"))
+         (th1 (unwrap-ok (ds/session-input-key th0 "right") "thin right"))
+         (th2 (unwrap-ok (ds/session-step th1 1 nil) "thin step 1"))
+         (deaths (state-of (ds/session-inspect th2) "deaths")))
+    (assert-true (equal deaths "1") (cat "0.1px player tunneled through 0.1px hazard! deaths=" deaths)))
+  ;; 5e. Exact bit-level state hashes: (i) Touch 148B suffix, (ii) Game 100.00001 vs 100.00002, (iii) AML list contents!
+  (let* ((p120 "012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789")
+         (mk-long (lambda ((suf str)) -> str
+                    (cat "(struct State (msg str))\n(def init () -> State (make-State \"" p120 suf "\"))\n"
+                         "(def update ((s State) (ev Event)) (cons s nil))\n"
+                         "(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n")))
+         (ls1 (unwrap-ok (ds/session-start "l1.aln" "touch" (mk-long "AAAA_SUFFIX_ONE_123456789012") 390 844) "long1"))
+         (ls2 (unwrap-ok (ds/session-start "l2.aln" "touch" (mk-long "BBBB_SUFFIX_TWO_987654321098") 390 844) "long2")))
+    (assert-true (not (fx= (unwrap-hash (ds/session-state-hash ls1) "ls1")
+                           (unwrap-hash (ds/session-state-hash ls2) "ls2")))
+                 "session-state-hash must distinguish suffixes past 80-byte display truncation!"))
+  (let* ((gf1 (unwrap-ok (ds/session-start "gf1.aln" "game" (game-thin-hazard-spec "100.00001") 320 200) "gf1"))
+         (gf2 (unwrap-ok (ds/session-start "gf2.aln" "game" (game-thin-hazard-spec "100.00002") 320 200) "gf2")))
+    (assert-true (not (fx= (unwrap-hash (ds/session-state-hash gf1) "gf1")
+                           (unwrap-hash (ds/session-state-hash gf2) "gf2")))
+                 "Game state-hash must distinguish exact IEEE-754 floats 100.00001 vs 100.00002!"))
+  (let* ((p120 "012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789")
+         (mk-aml (lambda ((suf str)) -> str
+                   (cat "(aml 1 (head (title \"StateHash\") (caps none))\n"
+                        "  (state (tag str \"" p120 suf "\"))\n"
+                        "  (view (page (text \"ok\"))))\n")))
+         (am1 (unwrap-ok (ds/session-start "a1.aml" "browser" (mk-aml "ONE") 320 200) "am1"))
+         (am2 (unwrap-ok (ds/session-start "a2.aml" "browser" (mk-aml "TWO") 320 200) "am2")))
+    (assert-true (not (fx= (unwrap-hash (ds/session-state-hash am1) "am1")
+                           (unwrap-hash (ds/session-state-hash am2) "am2")))
+                 "AML state-hash must distinguish exact VmVal state invisible to geometry!"))
+  ;; 5f. Touch multi-field shared incompatible record migration resets changed fields cleanly using negative memo!
+  (let* ((mk-chain (lambda ((leaf-ty str) (leaf-init str)) -> str
+                     (cat "(struct Leaf (v " leaf-ty "))\n"
+                          "(struct Box1 (x Leaf))\n(struct Box2 (x Box1))\n(struct Box3 (x Box2))\n"
+                          "(struct State (keep i64) (f0 Box3) (f1 Box3) (f2 Box3) (f3 Box3) (f4 Box3) (f5 Box3) (f6 Box3) (f7 Box3))\n"
+                          "(def mk3 () -> Box3 (make-Box3 (make-Box2 (make-Box1 (make-Leaf " leaf-init ")))))\n"
+                          "(def init () -> State (make-State 7 (mk3) (mk3) (mk3) (mk3) (mk3) (mk3) (mk3) (mk3)))\n"
+                          "(def update ((s State) (ev Event)) (cons s nil))\n"
+                          "(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n")))
+         (c0 (unwrap-ok (ds/session-start "chain.aln" "touch" (mk-chain "i64" "1") 320 200) "chain v1"))
+         (c1 (unwrap-ok (ds/session-reload c0 (mk-chain "str" "\"x\"") 100) "chain v2")))
+    (assert-true (equal (state-of (ds/session-inspect c1) "keep") "7")
+                 "multi-field incompatible chain migration must preserve unchanged sibling field 'keep'!"))
+  0)
+
+;; Verify Round 6 regressions (HTML password default, partial occlusion hit point, game first-contact order, AML fuel hash).
+(def- test-round6-regressions () -> i64 (!io !fs-ro !try)
+  ;; 6a. R6-H2: Populated HTML password default MUST taint start AND reload and refuse export-test!
+  (let* ((h-def "<html><body><input id=\"p\" type=\"password\" value=\"S3cr3tDefault\"></body></html>")
+         (h-cln "<html><body><input id=\"p\" type=\"password\"></body></html>")
+         (s-def (unwrap-ok (ds/session-start "pdef.html" "browser" h-def 320 200) "pdef start"))
+         (s-cln (unwrap-ok (ds/session-start "pcln.html" "browser" h-cln 320 200) "pcln start"))
+         (s-rel (unwrap-ok (ds/session-reload s-cln h-def 10) "pdef reload")))
+    (assert-true (match (ds/session-export-test s-def) ((res/Err _) t) ((res/Ok _) nil))
+                 "HTML password default on start must refuse export-test!")
+    (assert-true (match (ds/session-export-test s-rel) ((res/Err _) t) ((res/Ok _) nil))
+                 "HTML password default arriving via reload must refuse export-test!"))
+  ;; 6b. R6-M2: HTML button partly occluded at center publishes an engine-verified clickable hit point; fully occluded omitted!
+  (let* ((h-occ (cat "<html><body style=\"margin:0;padding:0\">"
+                     "<div style=\"position:relative;width:160px;height:60px\">"
+                     "<button id=\"b\" style=\"position:absolute;left:0;top:0;width:120px;height:40px\" "
+                     "onclick=\"document.getElementById('out').innerText='CLICKED'\">ClickButtonNow</button>"
+                     "<div style=\"position:absolute;left:45px;top:0;width:80px;height:40px;background:#222\">X</div>"
+                     "</div><div id=\"out\">idle</div></body></html>"))
+         (h-full (cat "<html><body style=\"margin:0;padding:0\">"
+                      "<div style=\"position:relative;width:120px;height:60px\">"
+                      "<button id=\"b\" style=\"position:absolute;left:0;top:0;width:80px;height:40px\" "
+                      "onclick=\"document.getElementById('out').innerText='CLICKED'\">Go</button>"
+                      "<div style=\"position:absolute;left:25px;top:0;width:60px;height:40px;background:#222\">X</div>"
+                      "</div><div id=\"out\">idle</div></body></html>"))
+         (so0 (unwrap-ok (ds/session-start "occ.html" "browser" h-occ 320 200) "occ start"))
+         (sf0 (unwrap-ok (ds/session-start "full.html" "browser" h-full 320 200) "full occ start")))
+    (assert-true (match (find-hit-center (ds/session-inspect sf0) "b") ((res/None) t) ((res/Some _) nil))
+                 "fully occluded HTML button must be omitted from hit_targets!")
+    (match (find-hit-center (ds/session-inspect so0) "b")
+      ((res/None) (assert-true nil "partially occluded HTML button must still publish an unoccluded hit point!"))
+      ((res/Some pt)
+       (let* ((so1 (unwrap-ok (ds/session-input-tap so0 (car pt) (cdr pt)) "tap verified pt"))
+              (txt (lint/format-inspect-json (ds/session-inspect so1))))
+         (assert-true (s/contains txt "CLICKED")
+                      (cat "tapping published HTML hit center did not click button! pt=" (str (car pt)) "," (str (cdr pt))))))))
+  ;; 6c. R6-M4: Game coin & goal strictly behind lethal hazard in same substep MUST NOT be awarded; bottom-out on tick 1!
+  (let* ((gh-src (cat "(game \"HazOrder\"\n"
+                      "  (viewport 320 200 :bg 236000767)\n"
+                      "  (params (gravity 0.0) (move-speed 400.0) (ground-accel 24000.0) (air-accel 24000.0))\n"
+                      "  (player :x 100.0 :y 100.0 :w 1.0 :h 10.0 :rgba 1487339519)\n"
+                      "  (goal :x 103.5 :y 100.0 :w 10.0 :h 10.0 :rgba 595998463)\n"
+                      "  (platforms (plat \"fl\" 0.0 110.0 320.0 20.0 :rgba 600159231))\n"
+                      "  (hazards (hazard \"h1\" 101.5 100.0 0.2 10.0 :rgba 4278190335))\n"
+                      "  (coins (coin \"c1\" 102.5 105.0 0.4 :rgba 4292593407)))\n"))
+         (g0 (unwrap-ok (ds/session-start "hazord.aln" "game" gh-src 320 200) "hazord start"))
+         (g1 (unwrap-ok (ds/session-input-key g0 "right") "hazord right"))
+         (g2 (unwrap-ok (ds/session-step g1 1 nil) "hazord step 1"))
+         (ip (ds/session-inspect g2)))
+    (assert-true (equal (state-of ip "deaths") "1") "hazard must kill on tick 1")
+    (assert-true (equal (state-of ip "score") "0") "coin strictly behind hazard must not be awarded!")
+    (assert-true (equal (state-of ip "goal_reached") "false") "goal strictly behind hazard must not be awarded!"))
+  (let* ((gb-src (cat "(game \"BotTick1\"\n"
+                      "  (viewport 320 200 :bg 236000767)\n"
+                      "  (params (gravity 4000.0) (max-fall 640.0))\n"
+                      "  (player :x 40.0 :y 259.0 :w 10.0 :h 10.0 :rgba 1487339519)\n"
+                      "  (goal :x 280.0 :y 100.0 :w 10.0 :h 10.0 :rgba 595998463)\n"
+                      "  (platforms (plat \"fl\" 0.0 180.0 30.0 10.0 :rgba 600159231)))\n"))
+         (b0 (unwrap-ok (ds/session-start "bot1.aln" "game" gb-src 320 200) "bot1 start"))
+         (b1 (unwrap-ok (ds/session-step b0 1 nil) "bot1 step 1")))
+    (assert-true (equal (state-of (ds/session-inspect b1) "deaths") "1")
+                 "falling past world-bottom (y=259 -> >260) must die on tick 1!"))
+  ;; 6d. R6-M5: AML state-hash MUST distinguish cumulative VM fuel between two handlers producing the same field value!
+  (let* ((mk-aml-f (lambda ((body str)) -> str
+                     (cat "(aml 1 (head (title \"FuelHash\") (caps none))\n"
+                          "  (state (n i64 0))\n"
+                          "  (update (on (Go) " body "))\n"
+                          "  (view (page (btn :on-tap (Go) \"Run\"))))\n")))
+         (af1 (unwrap-ok (ds/session-start "f1.aml" "browser" (mk-aml-f "(set n 1)") 320 200) "af1"))
+         (af2 (unwrap-ok (ds/session-start "f2.aml" "browser" (mk-aml-f "(set n 2) (set n 1)") 320 200) "af2"))
+         (pt1 (match (find-hit-center (ds/session-inspect af1) "")
+                ((res/Some p) p)
+                ((res/None) (cons 10 10))))
+         (af1b (unwrap-ok (ds/session-input-tap af1 (car pt1) (cdr pt1)) "tap af1"))
+         (af2b (unwrap-ok (ds/session-input-tap af2 (car pt1) (cdr pt1)) "tap af2")))
+    (assert-true (not (fx= (unwrap-hash (ds/session-state-hash af1b) "af1b")
+                           (unwrap-hash (ds/session-state-hash af2b) "af2b")))
+                 "AML state-hash must include cumulative VM fuel!"))
+  0)
+
+;; Build HTML body containing `n` visible links for O(B log H log B) hit-target scaling regression.
+(def- build-links-html ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str (strbuf-push-str! sb "</body></html>"))
+    (build-links-html (fx+ i 1) n (strbuf-push-str! sb (cat "<a href=\"/x" (str i) "\">i</a> ")))))
+
+;; Build depth-d recursive ADT Touch schema with 2 references per level cycling back to State (R7-M3).
+(def- build-rec-adt-defs ((k i64) (d i64) (sb !strbuf)) -> str
+  (if (fx>= k d)
+    (strbuf-to-str sb)
+    (let ((nxt (if (fx< (fx+ k 1) d) (cat "L" (str (fx+ k 1))) "State")))
+      (build-rec-adt-defs (fx+ k 1) d
+        (strbuf-push-str! sb (cat "(data L" (str k) " (Nil" (str k) ") (Node" (str k)
+                                  " (a " nxt ") (b " nxt ")))\n"))))))
+
+;; Verify Round 7 regressions: hidden password defaults, JS password redaction, strict hit identity + 5px gap,
+;; O(B log H log B) HTML inspect scaling, and O(E) pending-SCC Touch schema migration!
+(def- test-round7-regressions () -> i64 (!io !fs-ro !try)
+  ;; 7a. R7-H2 + Opus M2: display:none, closed <details>, and <template> password defaults refuse export on start AND reload!
+  (let* ((h-dn "<html><body><input id=\"p\" type=\"password\" value=\"S3cr3tHidden\" style=\"display:none\"><p>ok</p></body></html>")
+         (h-det "<html><body><details><summary>m</summary><input id=\"p\" type=\"password\" value=\"S3cr3tDet\"></details></body></html>")
+         (h-tpl "<html><body><template><input id=\"p\" type=\"password\" value=\"S3cr3tTpl\"></template><p>ok</p></body></html>")
+         (h-cln "<html><body><p>clean</p></body></html>")
+         (sdn (unwrap-ok (ds/session-start "dn.html" "browser" h-dn 320 200) "dn start"))
+         (sdet (unwrap-ok (ds/session-start "det.html" "browser" h-det 320 200) "det start"))
+         (stpl (unwrap-ok (ds/session-start "tpl.html" "browser" h-tpl 320 200) "tpl start"))
+         (scln (unwrap-ok (ds/session-start "cln.html" "browser" h-cln 320 200) "cln start"))
+         (srel (unwrap-ok (ds/session-reload scln h-dn 10) "dn reload")))
+    (assert-true (match (ds/session-export-test sdn) ((res/Err _) t) ((res/Ok _) nil)) "display:none pwd default must refuse export!")
+    (assert-true (match (ds/session-export-test sdet) ((res/Err _) t) ((res/Ok _) nil)) "closed <details> pwd default must refuse export!")
+    (assert-true (match (ds/session-export-test stpl) ((res/Err _) t) ((res/Ok _) nil)) "<template> pwd default must refuse export!")
+    (assert-true (match (ds/session-export-test srel) ((res/Err _) t) ((res/Ok _) nil)) "reloaded hidden pwd default must refuse export!"))
+  ;; 7b. Opus M3: JS-assigned password (.value='S3cr3tJs') MUST be redacted in inspect JSON AND refuse export-test!
+  (let* ((h-js "<html><body><input id=\"p\" type=\"password\"><script>document.getElementById('p').value='S3cr3tJs';</script></body></html>")
+         (sjs (unwrap-ok (ds/session-start "jspwd.html" "browser" h-js 320 200) "js pwd start"))
+         (jtxt (lint/format-inspect-json (ds/session-inspect sjs))))
+    (assert-true (not (s/contains jtxt "S3cr3tJs")) "inspect JSON must never leak JS-assigned password value!")
+    (assert-true (s/contains jtxt "[REDACTED]") "inspect JSON must redact JS-assigned password field!")
+    (assert-true (match (ds/session-export-test sjs) ((res/Err _) t) ((res/Ok _) nil)) "JS-assigned password must refuse export-test!"))
+  ;; 7c. R7-M1: Stacked same-href links omit lower occluded link; 5px slit button publishes working clickable center!
+  (let* ((h-stk (cat "<html><body style=\"margin:0;padding:0;position:relative\">"
+                     "<a id=\"lower\" href=\"/same\" onclick=\"document.getElementById('o').innerText='L'\" "
+                     "style=\"position:absolute;left:0;top:0;width:80px;height:30px;display:block\">Low</a>"
+                     "<a id=\"upper\" href=\"/same\" onclick=\"document.getElementById('o').innerText='U'\" "
+                     "style=\"position:absolute;left:0;top:0;width:80px;height:30px;display:block\">Top</a>"
+                     "<div id=\"o\" style=\"position:absolute;left:0;top:40px\">init</div></body></html>"))
+         (sstk (unwrap-ok (ds/session-start "stk.html" "browser" h-stk 320 200) "stk start"))
+         (ip-stk (ds/session-inspect sstk)))
+    (assert-true (match (find-hit-center ip-stk "upper") ((res/Some _) t) ((res/None) nil)) "upper stacked link must publish!")
+    (assert-true (match (find-hit-center ip-stk "lower") ((res/None) t) ((res/Some _) nil)) "occluded lower same-href link must NOT publish!"))
+  (let* ((h-gap (cat "<html><body style=\"margin:0;padding:0\"><div style=\"position:relative;width:200px;height:120px\">"
+                     "<button id=\"btn\" onclick=\"document.getElementById('out').innerText='FIRED'\" "
+                     "style=\"position:absolute;left:0px;top:0px;width:100px;height:30px\">ClickButton</button>"
+                     "<div style=\"position:absolute;left:0px;top:0px;width:60px;height:80px;background:#111111;z-index:5\"></div>"
+                     "<div style=\"position:absolute;left:65px;top:0px;width:100px;height:80px;background:#111111;z-index:5\"></div>"
+                     "<div id=\"out\" style=\"position:absolute;left:0px;top:90px\">init</div></div></body></html>"))
+         (sgap (unwrap-ok (ds/session-start "gap.html" "browser" h-gap 400 300) "gap start")))
+    (match (find-hit-center (ds/session-inspect sgap) "btn")
+      ((res/None) (assert-true nil "button visible through 5px gap must publish a hit target!"))
+      ((res/Some pt)
+       (assert-true (and (fx>= (car pt) 60) (fx< (car pt) 65)) (cat "expected hit x in [60,65), got " (str (car pt))))
+       (let* ((sg1 (unwrap-ok (ds/session-input-tap sgap (car pt) (cdr pt)) "tap 5px gap"))
+              (txt (lint/format-inspect-json (ds/session-inspect sg1))))
+         (assert-true (s/contains txt "FIRED") "tapping 5px gap published center must fire button handler!")))))
+  ;; 7d. R7-M2 + Opus M4: 2,000 visible links inspect executes via O(B log H log B) sweep (non-quadratic!).
+  (let* ((h2k (build-links-html 0 2000 (strbuf-push-str! (strbuf-new 60000) "<html><body style=\"font-size:10px;line-height:10px\">")))
+         (s2k (unwrap-ok (ds/session-start "l2k.html" "browser" h2k 1600 2000) "2k links start"))
+         (t0 (sys-time-ns))
+         (ip2k (ds/session-inspect s2k))
+         (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (assert-true (fx>= (len (lint/inspectpayload-boxes ip2k)) 2000) "2k links inspect must preserve all 2000 visible links")
+    (assert-true (fx< dt-ms 1000) (cat "2k links HTML inspect too slow (quadratic regression?): " (str dt-ms) " ms")))
+  ;; 7e. R7-M3: 12-level recursive ADT schema (2 refs/level cycling to State) reloads preserving live state cleanly!
+  (let* ((defs (build-rec-adt-defs 0 12 (strbuf-new 1024)))
+         (mk-rec (lambda ((bump str)) -> str
+                   (cat defs "(struct State (root L0) (keep i64) (v" bump " i64))\n"
+                        "(def init () -> State (make-State (Nil0) 42 0))\n"
+                        "(def update ((s State) (ev Event)) (cons s nil))\n"
+                        "(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n")))
+         (sr0 (unwrap-ok (ds/session-start "rec12.aln" "touch" (mk-rec "0") 390 844) "rec12 start"))
+         (sr1 (unwrap-ok (ds/session-reload sr0 (mk-rec "1") 100) "rec12 reload")))
+    (assert-true (equal (state-of (ds/session-inspect sr1) "keep") "42")
+                 "12-level recursive ADT schema reload must preserve unchanged field 'keep'!"))
+  0)
+
+;; Build 63 redundant solid blocker divs outside a 5px slit [60..65) to verify slit target preservation.
+(def- build-63-slit-blks ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((off (fxmod i 5)))
+      (build-63-slit-blks (fx+ i 1) n
+        (strbuf-push-str! sb
+          (cat "<div style=\"position:absolute;left:" (str off) "px;top:0px;width:" (str (fx- 60 off))
+               "px;height:80px;background:#111111;z-index:5\"></div>"))))))
+
+;; Build 1,100 300x300 solid links cascaded by 1px to verify zero silent hit-target truncation.
+(def- build-cascade-html ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str (strbuf-push-str! sb "</body></html>"))
+    (build-cascade-html (fx+ i 1) n
+      (strbuf-push-str! sb
+        (cat "<a id=\"c" (str i) "\" href=\"/c" (str i)
+             "\" style=\"position:absolute;left:" (str i) "px;top:" (str i)
+             "px;width:300px;height:300px;display:block;background:#333333\">x</a>")))))
+
+;; Count interactive StudioBoxes in list.
+(def- count-interactive-boxes ((bs (list lint/StudioBox)) (acc i64)) -> i64
+  (if (null bs) acc
+    (count-interactive-boxes (cdr bs) (if (lint/studiobox-interactive (car bs)) (fx+ acc 1) acc))))
+
+;; Verify Round 8 regressions: unclosed comment EOF, generated `__n<nid>` + whitespace ID + textContent + inline onclick
+;; secret redaction/refusal, transparent gradient + 63-blocker slit + 1,100-link cascade, and 25-level cyclic ADT reload!
+(def- test-round8-regressions () -> i64 (!io !fs-ro !try)
+  ;; 8a. Gemini H1: Unclosed HTML comment ending in "--" must never OOB-trap!
+  (let* ((sc2 (unwrap-ok (ds/session-start "c2.html" "browser" "<html><body><!--foo--" 320 200) "comment EOF start"))
+         (ip2 (ds/session-inspect sc2)))
+    (assert-true (fx>= (len (lint/inspectpayload-boxes ip2)) 0) "unclosed comment EOF must inspect cleanly"))
+  ;; 8b. GPT H1 + Opus M2 + Gemini L1: Unnamed display:none, whitespace id, textContent, & inline onclick secrets!
+  (let* ((h-cln "<html><body><p>clean</p></body></html>")
+         (check-sec
+           (lambda ((nm str) (html str) (sec str)) -> i64
+             (let* ((s0 (unwrap-ok (ds/session-start nm "browser" html 320 200) (cat nm " start")))
+                    (j0 (lint/format-inspect-json (ds/session-inspect s0)))
+                    (s1 (unwrap-ok (ds/session-reload s0 h-cln 10) (cat nm " reload")))
+                    (j1 (lint/format-inspect-json (ds/session-inspect s1))))
+               (assert-true (not (s/contains j0 sec)) (cat nm " leaked secret in inspect!"))
+               (assert-true (s/contains j0 "[REDACTED]") (cat nm " did not redact secret in inspect!"))
+               (assert-true (not (s/contains j1 sec)) (cat nm " leaked secret in reload DROPPED diff!"))
+               (assert-true (match (ds/session-export-test s1) ((res/Err _) t) ((res/Ok _) nil))
+                            (cat nm " must refuse export-test!"))
+               0))))
+    (check-sec "unn.html" "<html><body><input class=\"p\" type=\"password\" style=\"display:none\"><script>document.querySelector('.p').value='S3cr3tUnn';</script></body></html>" "S3cr3tUnn")
+    (check-sec "wsid.html" "<html><body><input id=\" p \" type=\"password\"><script>document.getElementById('p').value='S3cr3tWS';</script></body></html>" "S3cr3tWS")
+    (check-sec "txtc.html" "<html><body><input id=\"p\" type=\"password\"><script>document.getElementById('p').textContent='S3cr3tTxt';</script></body></html>" "S3cr3tTxt")
+    (check-sec "oncl.html" "<html><body><input class=\"p\" type=\"password\"><button onclick=\"document.querySelector('.p').value='S3cr3tClk'\">Go</button></body></html>" "S3cr3tClk"))
+  ;; 8c. GPT M2 + Opus L1: Transparent gradient over 2,000 links, 5px slit + 63 blockers, and 1,100-link 1px cascade!
+  (let* ((grad "<div style=\"position:fixed;left:0;top:0;width:1600px;height:2000px;background:linear-gradient(rgba(0,0,0,0),rgba(0,0,0,0));z-index:10\"></div>")
+         (hg (cat (build-links-html 0 2000 (strbuf-push-str! (strbuf-new 64000) "<html><body style=\"font-size:10px;line-height:10px\">")) grad))
+         (sg (unwrap-ok (ds/session-start "tgrad.html" "browser" hg 1600 2000) "tgrad start"))
+         (ipg (ds/session-inspect sg)))
+    (assert-true (fx>= (count-interactive-boxes (lint/inspectpayload-boxes ipg) 0) 2000)
+                 "transparent gradient must not drop any of 2000 clickable links!"))
+  (let* ((h-sl63 (cat "<html><body style=\"margin:0;padding:0\"><div style=\"position:relative;width:200px;height:120px\">"
+                      "<button id=\"btn\" onclick=\"document.getElementById('out').innerText='FIRED'\" "
+                      "style=\"position:absolute;left:0px;top:0px;width:100px;height:30px\">Go</button>"
+                      (build-63-slit-blks 0 63 (strbuf-new 4096))
+                      "<div style=\"position:absolute;left:65px;top:0px;width:100px;height:80px;background:#111111;z-index:5\"></div>"
+                      "<div id=\"out\" style=\"position:absolute;left:0px;top:90px\">init</div></div></body></html>"))
+         (ss63 (unwrap-ok (ds/session-start "sl63.html" "browser" h-sl63 400 300) "slit 63 start")))
+    (match (find-hit-center (ds/session-inspect ss63) "btn")
+      ((res/None) (assert-true nil "5px slit button with 63 blockers outside slit must still publish!"))
+      ((res/Some pt)
+       (let* ((s2 (unwrap-ok (ds/session-input-tap ss63 (car pt) (cdr pt)) "tap slit 63"))
+              (j2 (lint/format-inspect-json (ds/session-inspect s2))))
+         (assert-true (s/contains j2 "FIRED") "tapping 5px slit with 63 blockers must fire onclick!")))))
+  (let* ((hc (build-cascade-html 0 1100 (strbuf-push-str! (strbuf-new 120000) "<html><body style=\"margin:0;padding:0\">")))
+         (sc (unwrap-ok (ds/session-start "casc.html" "browser" hc 1600 1600) "cascade start"))
+         (ipc (ds/session-inspect sc)))
+    (assert-true (fx= (count-interactive-boxes (lint/inspectpayload-boxes ipc) 0) 1100)
+                 "1,100-link 1px cascade must publish all 1,100 targets without silent truncation!"))
+  ;; 8d. GPT M3: 25-level 2-ref/level cyclic ADT Touch schema reloads in O(V+E) linear time preserving state!
+  (let* ((defs (build-rec-adt-defs 0 25 (strbuf-new 2048)))
+         (mk25 (lambda ((bump str)) -> str
+                 (cat defs "(struct State (root L0) (keep i64) (v" bump " i64))\n"
+                      "(def init () -> State (make-State (Nil0) 77 0))\n"
+                      "(def update ((s State) (ev Event)) (cons s nil))\n"
+                      "(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n")))
+         (sr0 (unwrap-ok (ds/session-start "rec25.aln" "touch" (mk25 "0") 390 844) "rec25 start"))
+         (t0 (sys-time-ns))
+         (sr1 (unwrap-ok (ds/session-reload sr0 (mk25 "1") 100) "rec25 reload"))
+         (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (assert-true (equal (state-of (ds/session-inspect sr1) "keep") "77")
+                 "25-level 2-ref/level cyclic ADT reload must preserve unchanged field 'keep'!")
+    (assert-true (fx< dt-ms 250) (cat "25-level cyclic ADT reload too slow (non-linear regression?): " (str dt-ms) " ms")))
+  0)
+
+;; Build `n` wrapper ADTs W1..Wn chaining into `tail-ty`.
+(def- build-wrap-adts ((i i64) (n i64) (tail-ty str) (sb !strbuf)) -> str
+  (if (fx> i n)
+    (strbuf-to-str sb)
+    (let ((nxt (if (fx= i n) tail-ty (cat "W" (str (fx+ i 1))))))
+      (build-wrap-adts (fx+ i 1) n tail-ty
+        (strbuf-push-str! sb (cat "(data W" (str i) " (WN" (str i) ") (WC" (str i) " (a " nxt ")))\n"))))))
+
+;; Build `n` nested `(list ... base ...)` type expression string.
+(def- build-list-nest ((n i64) (base str) (pre !strbuf) (suf !strbuf)) -> str
+  (if (fx<= n 0)
+    (cat (strbuf-to-str pre) base (strbuf-to-str suf))
+    (build-list-nest (fx- n 1) base (strbuf-push-str! pre "(list ") (strbuf-push-str! suf ")"))))
+
+;; Append `n` distinct 400x400 solid decoy divs in x=[120..570) overlapping cell 0 of 256px and 1024px grids.
+(def- build-samecell-decoys-divs ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str (strbuf-push-str! sb "</body></html>"))
+    (build-samecell-decoys-divs (fx+ i 1) n
+      (strbuf-push-str! sb
+        (cat "<div style=\"position:absolute;left:" (str (fx+ 120 (fxmod i 50)))
+             "px;top:" (str (fxmod (fx* i 7) 2500))
+             "px;width:400px;height:400px;background:#222222;z-index:5\"></div>")))))
+
+;; Build 1,000 partially occluded 1px-slit links + 1,000 distinct 400x400 decoys in the same 256px/1024px cell column.
+(def- build-samecell-decoys-html ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (build-samecell-decoys-divs 0 n
+      (strbuf-push-str! sb
+        (cat "<div style=\"position:absolute;left:0px;top:0px;width:3px;height:3000px;background:#111111;z-index:5\"></div>"
+             "<div style=\"position:absolute;left:4px;top:0px;width:21px;height:3000px;background:#111111;z-index:5\"></div>")))
+    (build-samecell-decoys-html (fx+ i 1) n
+      (strbuf-push-str! sb
+        (cat "<a id=\"k" (str i) "\" href=\"/k" (str i)
+             "\" style=\"position:absolute;left:0px;top:" (str (fx* i 3))
+             "px;width:20px;height:2px;display:block\">xxxx</a>")))))
+
+;; True iff any LintWarn in `ws` carries warning code `want`.
+(def- has-warn-code? ((ws (list lint/LintWarn)) (want str)) -> bool
+  (cond
+    ((null ws) nil)
+    ((equal (lint/lintwarn-code (car ws)) want) t)
+    (t (has-warn-code? (cdr ws) want))))
+
+;; Verify Round 9 regressions: JS variable/WebStorage redaction on password pages, exact context-sensitive Touch depth-64
+;; validation (both field orders & 60-list mutual cycles), 24px mixed-alpha gradient open-band detection + fail-closed
+;; truncation warning, and SAH 2D BVH pruning of 1,000 same-cell disjoint 400x400 decoys!
+(def- test-round9-regressions () -> i64 (!io !fs-ro !try)
+  ;; 9a. GPT H1 + Opus L1: JS variable holding secret assigned to password input MUST redact in inspect + reload DROPPED diff!
+  (let* ((h-var "<html><body><input class=\"p\" type=\"password\" style=\"display:none\"><script>var pin='S3cr3tPin99';document.querySelector('.p').value=pin;</script></body></html>")
+         (s0 (unwrap-ok (ds/session-start "varp.html" "browser" h-var 320 200) "varp start"))
+         (j0 (lint/format-inspect-json (ds/session-inspect s0)))
+         (s1 (unwrap-ok (ds/session-reload s0 "<html><body><p>clean</p></body></html>" 10) "varp reload"))
+         (j1 (lint/format-inspect-json (ds/session-inspect s1))))
+    (assert-true (not (s/contains j0 "S3cr3tPin99")) "v:pin leaked secret in inspect JSON!")
+    (assert-true (s/contains j0 "[REDACTED]") "v:pin was not marked [REDACTED] in inspect JSON!")
+    (assert-true (not (s/contains j1 "S3cr3tPin99")) "v:pin leaked secret in reload DROPPED diff!")
+    (assert-true (match (ds/session-export-test s1) ((res/Err _) t) ((res/Ok _) nil))
+                 "session with v:pin on password page must refuse export-test!"))
+  ;; 9b. Opus M1 + GPT M1: Touch schema depth-64 validation exactness across cyclic graphs & field orders!
+  (let* ((s-d64 (cat (build-wrap-adts 1 59 "P" (strbuf-new 2048))
+                     "(struct P (a T1) (b T2))\n(data T1 (Nil1) (Node1 (a T2)))\n(data T2 (Nil2) (Node2 (a T1)))\n"
+                     "(struct State (root W1) (keep i64))\n(def init () -> State (make-State (WN1) 1))\n"
+                     "(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n"))
+         (s-d65 (cat (build-wrap-adts 1 58 "S" (strbuf-new 2048))
+                     "(struct S (a T2))\n(data T1 (N1) (C1a (a T3)) (C1b (a T2)))\n"
+                     "(data T2 (N2) (C2a (a T3)) (C2b (a T4)))\n(data T3 (N3) (C3a (a T1)))\n"
+                     "(data T4 (N4) (C4a (a T2)) (C4b (a T1)))\n"
+                     "(struct State (root W1) (keep i64))\n(def init () -> State (make-State (WN1) 1))\n"
+                     "(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n"))
+         (l61 (build-list-nest 61 "i64" (strbuf-new 512) (strbuf-new 128)))
+         (mk-ab (lambda ((flds str) (ini str)) -> str
+                  (cat "(data A (NA) (AX (x X)) (AL (l " l61 ")))\n(data B (NB) (BX (x X)))\n"
+                       "(data X (NX) (XA (a A)) (XS (s State)))\n(struct State " flds ")\n"
+                       "(def init () -> State " ini ")\n(def update ((s State) (ev Event)) (cons s nil))\n"
+                       "(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n")))
+         (l60a (build-list-nest 60 "A" (strbuf-new 512) (strbuf-new 128)))
+         (l60b (build-list-nest 60 "B" (strbuf-new 512) (strbuf-new 128)))
+         (s-l60 (cat "(data A (NA) (AB (b B)))\n(data B (NB) (BA (a A)))\n"
+                     "(struct State (a " l60a ") (b " l60b "))\n(def init () -> State (make-State nil nil))\n"
+                     "(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n")))
+    (assert-true (match (ds/session-start "d64.aln" "touch" s-d64 390 844) ((res/Ok _) t) ((res/Err _) nil))
+                 "exact depth-64 59-wrapper + 2-cycle schema MUST be accepted!")
+    (assert-true (match (ds/session-start "d65.aln" "touch" s-d65 390 844) ((res/Err m) (s/contains m "depth exceeds 64")) ((res/Ok _) nil))
+                 "exact depth-65 58-wrapper + 4-node cycle schema MUST be rejected!")
+    (assert-true (match (ds/session-start "ab.aln" "touch" (mk-ab "(a A) (b B)" "(make-State (NA) (NB))") 390 844)
+                   ((res/Err m) (s/contains m "depth exceeds 64")) ((res/Ok _) nil))
+                 "depth-66 cycle schema MUST be rejected in (A, B) field order!")
+    (assert-true (match (ds/session-start "ba.aln" "touch" (mk-ab "(b B) (a A)" "(make-State (NB) (NA))") 390 844)
+                   ((res/Err m) (s/contains m "depth exceeds 64")) ((res/Ok _) nil))
+                 "depth-66 cycle schema MUST be rejected in (B, A) field order!")
+    (assert-true (match (ds/session-start "l60.aln" "touch" s-l60 390 844) ((res/Ok _) t) ((res/Err _) nil))
+                 "exact depth-64 60-list mutual A<->B cycle MUST be accepted!"))
+  ;; 9c. GPT M2: 24px mixed-alpha gradient open band MUST be found & fire onclick; unprobed 300x300 thin band MUST warn!
+  (let* ((h-mg (cat "<html><body style=\"margin:0;padding:0\">"
+                    "<a id=\"lnk\" href=\"/ok\" onclick=\"document.getElementById('o').innerText='HIT_BAND'\" "
+                    "style=\"position:absolute;left:0px;top:0px;width:40px;height:24px;display:block\">Go</a>"
+                    "<div style=\"position:absolute;left:0px;top:0px;width:200px;height:24px;z-index:5;"
+                    "background:linear-gradient(180deg, rgba(0,0,0,1) 0%, rgba(0,0,0,0) 25%, rgba(0,0,0,1) 50%, rgba(0,0,0,1) 100%)\"></div>"
+                    "<div id=\"o\" style=\"position:absolute;left:0px;top:40px\">init</div></body></html>"))
+         (sm (unwrap-ok (ds/session-start "mg.html" "browser" h-mg 200 120) "mg start")))
+    (match (find-hit-center (ds/session-inspect sm) "lnk")
+      ((res/None) (assert-true nil "24px mixed-alpha gradient must not silently hide clickable target!"))
+      ((res/Some pt)
+       (let* ((sm2 (unwrap-ok (ds/session-input-tap sm (car pt) (cdr pt)) "tap mg band"))
+              (jm2 (lint/format-inspect-json (ds/session-inspect sm2))))
+         (assert-true (s/contains jm2 "HIT_BAND") "tapping 24px mixed-alpha gradient band must fire onclick!")))))
+  (let* ((h-mg2 (cat "<html><body style=\"margin:0;padding:0\">"
+                     "<a id=\"big\" href=\"/b\" style=\"position:absolute;left:0px;top:0px;width:300px;height:300px;display:block\">Go</a>"
+                     "<div style=\"position:absolute;left:0px;top:0px;width:300px;height:300px;z-index:5;"
+                     "background:linear-gradient(180deg, rgba(0,0,0,1) 0%, rgba(0,0,0,1) 48%, rgba(0,0,0,0) 49%, rgba(0,0,0,1) 50%, rgba(0,0,0,1) 100%)\"></div>"
+                     "</body></html>"))
+         (sm3 (unwrap-ok (ds/session-start "mg2.html" "browser" h-mg2 400 400) "mg2 start"))
+         (ip3 (ds/session-inspect sm3)))
+    (assert-true (or (res/some-p (find-hit-center ip3 "big"))
+                     (has-warn-code? (lint/inspectpayload-warnings ip3) "HTML_HIT_TRUNCATED"))
+                 "300x300 thin mixed-alpha gradient band must either publish target or emit HTML_HIT_TRUNCATED!"))
+  ;; 9d. GPT M3: 1,000 partially occluded 1px-slit links + 1,000 distinct 400x400 decoys in same coarse cell -> 1,000/1,000 & 0 truncation!
+  (let* ((h-sc (build-samecell-decoys-html 0 1000 (strbuf-push-str! (strbuf-new 200000) "<html><body style=\"margin:0;padding:0;font-size:2px;line-height:2px\">")))
+         (ssc (unwrap-ok (ds/session-start "sc1k.html" "browser" h-sc 1000 3000) "samecell 1k start"))
+         (ipsc (ds/session-inspect ssc)))
+    (assert-true (fx= (count-interactive-boxes (lint/inspectpayload-boxes ipsc) 0) 1000)
+                 "1,000 same-cell disjoint 400x400 decoys must not drop any of 1,000 1px-slit links!")
+    (assert-true (not (has-warn-code? (lint/inspectpayload-warnings ipsc) "HTML_HIT_TRUNCATED"))
+                 "1,000 same-cell disjoint decoys must not exhaust BVH budget!"))
+  0)
+
+;; Build `n`-level 2-types-per-level cyclic diamond (`A0/B0 -> (A1,B1) -> ... -> A(n-1)/B(n-1) -> State`).
+(def- build-cyclic-diamond ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((si (str i))
+           (nx (fx+ i 1))
+           (body (if (fx< nx n)
+                   (cat "(a A" (str nx) ") (b B" (str nx) ")")
+                   "(s State)")))
+      (build-cyclic-diamond nx n
+        (strbuf-push-str! sb
+          (cat "(data A" si " (NA" si ") (CA" si " " body "))\n"
+               "(data B" si " (NB" si ") (CB" si " " body "))\n"))))))
+
+;; Verify Round 10 regressions: snapshot restore password provenance across clean reload, WebStorage key-name redaction,
+;; and O(V + E) Touch sound upper-bound fast path on 15- and 20-level cyclic diamonds!
+(def- test-round10-regressions () -> i64 (!io !fs-ro !try)
+  ;; 10a + 10b. GPT R10 H1 & M1: Snapshot restore onto clean password-free page MUST keep JS vars & WebStorage values
+  ;; AND WebStorage key names redacted across inspect AND subsequent reload DROPPED diffs!
+  (let* ((h-pw (cat "<html><body><input id=\"p\" type=\"password\">"
+                    "<script>var pin='S3cr3tSnapPin';localStorage.setItem('S3cr3tKeyName','S3cr3tWsVal');</script>"
+                    "</body></html>"))
+         (h-cln "<html><body><p>clean</p></body></html>")
+         (s0 (unwrap-ok (ds/session-start "snappw.html" "browser" h-pw 320 200) "snappw start"))
+         (j0 (lint/format-inspect-json (ds/session-inspect s0)))
+         (s1 (unwrap-ok (ds/session-snapshot-save s0 "pw") "snappw save"))
+         (s2 (unwrap-ok (ds/session-reload s1 h-cln 10) "snappw reload clean"))
+         (j2 (lint/format-inspect-json (ds/session-inspect s2)))
+         (s3 (unwrap-ok (ds/session-snapshot-restore s2 "pw") "snappw restore onto clean"))
+         (j3 (lint/format-inspect-json (ds/session-inspect s3)))
+         (s4 (unwrap-ok (ds/session-reload s3 h-cln 10) "snappw reload after restore"))
+         (j4 (lint/format-inspect-json (ds/session-inspect s4))))
+    (assert-true (not (s/contains j0 "S3cr3tKeyName")) "WebStorage key name leaked in initial inspect!")
+    (assert-true (not (s/contains j2 "S3cr3tKeyName")) "WebStorage key name leaked in reload DROPPED diff!")
+    (assert-true (s/contains j0 "ws:[REDACTED:#") "WebStorage key was not replaced with opaque ws:[REDACTED:#...]!")
+    (assert-true (not (s/contains j3 "S3cr3tSnapPin")) "snapshot restore leaked JS variable onto clean page!")
+    (assert-true (not (s/contains j3 "S3cr3tWsVal")) "snapshot restore leaked WebStorage value onto clean page!")
+    (assert-true (not (s/contains j3 "S3cr3tKeyName")) "snapshot restore leaked WebStorage key name onto clean page!")
+    (assert-true (not (s/contains j4 "S3cr3tSnapPin")) "post-restore reload DROPPED diff leaked JS variable!")
+    (assert-true (not (s/contains j4 "S3cr3tWsVal")) "post-restore reload DROPPED diff leaked WebStorage value!")
+    (assert-true (not (s/contains j4 "S3cr3tKeyName")) "post-restore reload DROPPED diff leaked WebStorage key!")
+    (assert-true (match (ds/session-export-test s4) ((res/Err _) t) ((res/Ok _) nil))
+                 "post-restore password session must keep refusing export-test!"))
+  ;; 10c. GPT R10 M2: 15-level (31 types) and 20-level (41 types) cyclic diamonds MUST compile & reload in O(V + E)!
+  (let* ((mk-dia
+           (lambda ((d i64) (bump str)) -> str
+             (cat (build-cyclic-diamond 0 d (strbuf-new 2048))
+                  "(struct State (a A0) (b B0) (keep i64) (v" bump " i64))\n"
+                  "(def init () -> State (make-State (NA0) (NB0) 55 0))\n"
+                  "(def update ((s State) (ev Event)) (cons s nil))\n"
+                  "(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n")))
+         (sd15 (unwrap-ok (ds/session-start "dia15.aln" "touch" (mk-dia 15 "0") 390 844) "15-level cyclic diamond start"))
+         (sd15b (unwrap-ok (ds/session-reload sd15 (mk-dia 15 "1") 10) "15-level cyclic diamond reload"))
+         (sd20 (unwrap-ok (ds/session-start "dia20.aln" "touch" (mk-dia 20 "0") 390 844) "20-level cyclic diamond start")))
+    (assert-true (equal (state-of (ds/session-inspect sd15b) "keep") "55")
+                 "15-level cyclic diamond reload must preserve unchanged field 'keep'!")
+    (assert-true (equal (state-of (ds/session-inspect sd20) "keep") "55")
+                 "20-level cyclic diamond must compile cleanly via O(V+E) sound UB fast path!"))
+  ;; 10d. GPT R11 H1: Empty-value WebStorage entry on a password page MUST refuse export-test (start AND after save->clean->restore)!
+  (let* ((h-ew "<html><body><input id=\"p\" type=\"password\"><script>localStorage.setItem('S3cr3tEmptyValKey','');</script></body></html>")
+         (h-cln "<html><body><p>clean</p></body></html>")
+         (se0 (unwrap-ok (ds/session-start "emptyws.html" "browser" h-ew 320 200) "emptyws start"))
+         (je0 (lint/format-inspect-json (ds/session-inspect se0)))
+         (se1 (unwrap-ok (ds/session-snapshot-save se0 "ew") "emptyws save"))
+         (se2 (unwrap-ok (ds/session-reload se1 h-cln 10) "emptyws reload clean"))
+         (se3 (unwrap-ok (ds/session-snapshot-restore se2 "ew") "emptyws restore")))
+    (assert-true (not (s/contains je0 "S3cr3tEmptyValKey")) "empty-value WebStorage key leaked in inspect!")
+    (assert-true (match (ds/session-export-test se0) ((res/Err _) t) ((res/Ok _) nil))
+                 "empty-value WebStorage key on password page must refuse export-test on start!")
+    (assert-true (match (ds/session-export-test se3) ((res/Err _) t) ((res/Ok _) nil))
+                 "empty-value WebStorage key on password page must refuse export-test after restore!"))
+  0)
+
+;; Return mtime-us of path via zero-fork fd-fstatat (divided by 1000 to fit cleanly in 61-bit i64), or 0 if absent.
+(def- file-mtime-ns ((p str)) -> i64 (!fs-ro !try)
+  (let ((st (xa-try (lambda () (fd-fstatat -100 p 0)))))
+    (if (and (eq (at st 0) 'ok) (vecp (at st 1))) (int (/ (at (at st 1) 5) 1000)) 0)))
+
+;; Return newest mtime-us across all .aln files in directory `dir` (zero subprocess forks!).
+(def- max-dir-mtime-go ((dir str) (es (list str)) (best i64)) -> i64 (!fs-ro !try)
+  (if (null es)
+    best
+    (let* ((nm (car es))
+           (n (len nm))
+           (m (if (and (fx>= n 4) (equal (sub nm (fx- n 4) n) ".aln"))
+                (file-mtime-ns (cat dir "/" nm))
+                0)))
+      (max-dir-mtime-go dir (cdr es) (if (fx> m best) m best)))))
+
+;; Compute newest mtime-us of all .aln sources inside directory `dir`.
+(def- max-dir-mtime ((dir str)) -> i64 (!fs-ro !try)
+  (let ((r (xa-try (lambda () (sys-readdir dir)))))
+    (if (and (eq (at r 0) 'ok) (pairp (at r 1)))
+      (max-dir-mtime-go dir (at r 1) 0)
+      0)))
+
+;; True iff prebuilt ./build/alien-dev exists and is strictly newer than compiler, CLI, AND ALL transitive lib/**/*.aln!
+(def- prebuilt-fresh? () -> bool (!fs-ro !try)
+  (let ((bm (file-mtime-ns "./build/alien-dev")))
+    (and (fx> bm 0)
+         (fx>= bm (file-mtime-ns "./build/alien"))
+         (fx>= bm (file-mtime-ns "./build/alien-compiler"))
+         (fx>= bm (file-mtime-ns "tools/alien_dev.aln"))
+         (fx>= bm (max-dir-mtime "lib"))
+         (fx>= bm (max-dir-mtime "lib/touch"))
+         (fx>= bm (max-dir-mtime "lib/game"))
+         (fx>= bm (max-dir-mtime "lib/browser"))
+         (fx>= bm (max-dir-mtime "lib/db_mobile"))
+         (fx>= bm (max-dir-mtime "lib/ml")))))
+
+;; Confirm BOTH daemon socket disappearance AND kernel `<session>.daemon.lock` release (fail-closed boolean!).
+(def- await-daemon-gone ((sock str) (dlock str) (attempts i64)) -> bool (!fs !fs-ro !exec !try)
+  (if (fx<= attempts 0)
+    nil
+    (let* ((st (xa-try (lambda () (fd-fstatat -100 sock 1))))
+           (sock-gone (not (and (eq (at st 0) 'ok) (vecp (at st 1)))))
+           (lfd (fd-open dlock 70 384))
+           (lock-free (if (fx>= lfd 0)
+                        (let ((rc (fd-flock lfd 6)))
+                          (if (fx= rc 0) (fd-flock lfd 8) 0)
+                          (fd-close lfd)
+                          (fx= rc 0))
+                        nil)))
+      (if (and sock-gone lock-free)
+        t
+        (progn (sh/exec-cmd (list "/bin/sleep" "0.02") "")
+               (await-daemon-gone sock dlock (fx- attempts 1)))))))
+
+;; ---------------------------------------------------------------------------
+;; Test 5: Isolated Production -O2 Daemon Integration + Security (freshness guard,
+;;         symlink-with-slash rejected, awaited teardown, export geometry-shift fail!)
+;; ---------------------------------------------------------------------------
+
+;; Build a ~2.2 MB JSON replay tape packed with '<' characters to verify zero 6x HTML escaping on resident RPC wire.
+(def- build-lt-tape-go ((i i64) (n i64) (turn str) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str (strbuf-push-str! sb "]"))
+    (let (((s1 !strbuf) (if (fx> i 0) (strbuf-push-byte! sb 44) sb)))
+      (build-lt-tape-go (fx+ i 1) n turn (strbuf-push-str! s1 turn)))))
+
+;; Run isolated end-to-end daemon CLI integration (using fresh ./build/alien-dev or building -O2 into td).
+(def- test-cli-daemon-isolated () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "alien-dev-test"
+    (lambda ((td str)) -> i64
+      (let* ((bin (if (prebuilt-fresh?)
+                    "./build/alien-dev"
+                    (let* ((tb (cat td "/alien-dev-o2"))
+                           (b (sh/exec-cmd (list "./build/alien" "--acr" "-O2" "--lib-dir" "lib"
+                                                 "--file" "tools/alien_dev.aln" "--out-elf" tb) "")))
+                      (assert-true (fx= (at b 0) 0) (cat "fresh --acr -O2 alien-dev build failed: " (at b 2)))
+                      tb)))
+             (rdir (cat td "/rt"))
+             (real-d (cat td "/real_dir"))
+             (sym-d (cat td "/sym_rt"))
+             (app (cat td "/app.aln"))
+             (png-out (cat td "/shot.png"))
+             (exp-out (cat td "/exported_test.aln"))
+             (_w (sh/write-atomic app (touch-app-v1) 420))
+             ;; Security test 1: trailing-slash symlink --runtime-dir MUST be rejected!
+             (_mk (fd-mkdirat -100 real-d 448))
+             (_ln (sh/exec-cmd (list "/bin/ln" "-s" real-d sym-d) ""))
+             (bad-sym (sh/exec-cmd (list bin "start" "--app" app "--mode" "touch"
+                                         "--runtime-dir" (cat sym-d "/") "--session" "sym1") ""))
+             (_ (assert-true (not (fx= (at bad-sym 0) 0)) "symlink runtime-dir with trailing '/' must be rejected!"))
+             ;; Security test 2: invalid/traversal session name rejected with zero orphan daemon!
+             (bad-s (sh/exec-cmd (list bin "start" "--app" app "--mode" "touch"
+                                       "--runtime-dir" rdir "--session" "bad/name/traversal") ""))
+             (_ (assert-true (not (fx= (at bad-s 0) 0)) "invalid session name must be rejected"))
+             ;; Start production --acr -O2 daemon inside an isolated launcher PGID with DEFAULT SIGHUP!
+             ;; Prefix with `env --default-signal=HUP` so the test stays non-vacuous AND passes even under `nohup` (Opus M1)!
+             (setsid-bin (cond ((sys-eaccess-x "/usr/bin/setsid") "/usr/bin/setsid")
+                               ((sys-eaccess-x "/bin/setsid") "/bin/setsid")
+                               (t "")))
+             (env-bin (cond ((sys-eaccess-x "/usr/bin/env") "/usr/bin/env")
+                            ((sys-eaccess-x "/bin/env") "/bin/env")
+                            (t "")))
+             (_ (assert-true (and (fx> (len setsid-bin) 0) (fx> (len env-bin) 0)) "setsid/env binary missing on host"))
+             (sighup-sh
+               (cat "\"$@\" || exit $?; "
+                    "dpid=$(pgrep -fn \"_daemon --session iso1 --runtime-dir " rdir "\"); "
+                    "test -n \"$dpid\" || exit 21; "
+                    "read _ _ pg sid _ < <(sed 's/^.*) //' /proc/$dpid/stat); "
+                    "test \"$dpid\" = \"$pg\" && test \"$dpid\" = \"$sid\" && test \"$pg\" != \"$$\" || exit 22; "
+                    "ign=$(awk '/^SigIgn:/{print $2}' /proc/$dpid/status); "
+                    "test $(( 0x$ign & 1 )) -eq 0 || exit 23; "
+                    "trap '' HUP; kill -HUP -- -$$ 2>/dev/null || true"))
+             ;; Wrap start + body in xa-try so `stop` + socket-gone await ALWAYS runs even if start/SIGHUP check throws (Opus L1)!
+             (body-res
+               (xa-try
+                 (lambda () -> i64
+                   (let* ((r-st (sh/exec-cmd (list env-bin "--default-signal=HUP" setsid-bin "--" "/bin/bash" "-c" sighup-sh "_"
+                                                   bin "start" "--app" app "--mode" "touch"
+                                                   "--viewport" "390x844" "--runtime-dir" rdir
+                                                   "--session" "iso1" "--mirror") ""))
+                          (_ (assert-true (fx= (at r-st 0) 0)
+                                          (cat "daemon start + non-vacuous SIGHUP test failed (rc="
+                                               (str (at r-st 0)) "): " (at r-st 2))))
+                          (st (fd-fstatat -100 rdir 1))
+                          (_ (assert-true (and (vecp st) (fx= (fxand (int (at st 3)) 4095) 448))
+                                          "runtime dir must be mode 0700"))
+                          (mst (fd-fstatat -100 (cat rdir "/iso1.mirror/frame.png") 1))
+                          (_ (assert-true (and (vecp mst) (fx= (fxand (int (at mst 3)) 4095) 384))
+                                          "mirror file must be mode 0600"))
+                          (r-tap (sh/exec-cmd (list bin "input" "tap" "40" "30" "--runtime-dir" rdir "--session" "iso1") ""))
+                          (_ (assert-true (fx= (at r-tap 0) 0) (cat "tap failed: " (at r-tap 2))))
+                          (_w2 (sh/write-atomic app (touch-app-v2-fast) 420))
+                          (r-rel (sh/exec-cmd (list bin "reload" "--runtime-dir" rdir "--session" "iso1") ""))
+                          (_ (assert-true (and (fx= (at r-rel 0) 0) (s/contains (at r-rel 1) "incremental-mir"))
+                                          (cat "reload failed: " (at r-rel 1) (at r-rel 2))))
+                          (r-png (sh/exec-cmd (list bin "capture" "--png" png-out "--runtime-dir" rdir "--session" "iso1") ""))
+                          (_ (assert-true (and (fx= (at r-png 0) 0) (sh/file-p png-out)) (cat "png failed: " (at r-png 2))))
+                          (r-exp (sh/exec-cmd (list bin "export-test" "--out" exp-out "--runtime-dir" rdir "--session" "iso1") ""))
+                          (_ (assert-true (and (fx= (at r-exp 0) 0) (sh/file-p exp-out)) (cat "export failed: " (at r-exp 2))))
+                          (r-run (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" exp-out) ""))
+                          (_ (assert-true (fx= (at r-run 0) 0) (cat "exported test failed: " (at r-run 1) (at r-run 2))))
+                          ;; Verify 2.2 MB '<'-heavy replay tape passes resident CLI replay cleanly (no 6x HTML escaping!).
+                          (lt-unit "<div class='x'><a>0123456789</a><b>0123456789</b></div>")
+                          (lt-blob (let* ((s1 (cat lt-unit lt-unit lt-unit lt-unit))
+                                          (s2 (cat s1 s1 s1 s1))
+                                          (s3 (cat s2 s2 s2 s2)))
+                                     (sub s3 0 3800)))
+                          (lt-turn (cat "{\"op\":\"text\",\"text\":\"" lt-blob "\"}"))
+                          (lt-file (cat td "/big_lt_tape.json"))
+                          (_wlt (sh/write-atomic lt-file
+                                  (build-lt-tape-go 0 580 lt-turn (strbuf-push-str! (strbuf-new 2300000) "["))
+                                  420))
+                          (r-rep (sh/exec-cmd (list bin "replay" lt-file "--runtime-dir" rdir "--session" "iso1") ""))
+                          (_ (assert-true (fx= (at r-rep 0) 0) (cat "2.2 MB '<'-heavy resident replay failed: " (at r-rep 2))))
+                          ;; Verify geometry-hash sensitivity: mutating button width by 16q4 MUST fail exported test!
+                          (mut-exp (cat td "/mut_exp.aln"))
+                          (_wm (sh/write-atomic mut-exp (s/replace-all (sh/read-file-or exp-out "") "3200 768" "3280 768") 420))
+                          (r-mut (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" mut-exp) ""))
+                          (_ (assert-true (not (fx= (at r-mut 0) 0)) "mutated geometry in exported test must fail!"))
+                          ;; 7f. R7-H1 + R8-M1 + Opus L2: Pre-PID stalled start (3.2s AND 4.5s strace execve delay) MUST fail
+                          ;; non-vacuously with "did not report READY before deadline", confirm kernel wait4 reap, AND leave 0 stale sockets!
+                          (strace-bin (cond ((sys-eaccess-x "/usr/bin/strace") "/usr/bin/strace")
+                                            ((sys-eaccess-x "/bin/strace") "/bin/strace")
+                                            (t ""))))
+                     (if (fx> (len strace-bin) 0)
+                       (let* ((check-h1
+                                (lambda ((sname str) (delay-us str)) -> i64
+                                  (let* ((h1-rdir (cat td "/rt_" sname))
+                                         (r-h1 (sh/exec-cmd (list strace-bin "-f" "-e" "trace=execve"
+                                                                  "-e" (cat "inject=execve:delay_enter=" delay-us ":when=2")
+                                                                  bin "start" "--app" app "--mode" "touch"
+                                                                  "--runtime-dir" h1-rdir "--session" sname) ""))
+                                         (e1 (at r-h1 2))
+                                         (sock-st (xa-try (lambda () (fd-fstatat -100 (cat h1-rdir "/" sname ".sock") 1))))
+                                         (r-h1-ins (sh/exec-cmd (list bin "inspect" "--runtime-dir" h1-rdir "--session" sname) "")))
+                                    (assert-true (not (fx= (at r-h1 0) 0)) "delayed pre-PID start must fail before deadline!")
+                                    (assert-true (s/contains e1 "did not report READY before deadline")
+                                                 (cat "7f strace delay must not pass vacuously; got: " e1))
+                                    (assert-true (not (s/contains e1 "cannot confirm"))
+                                                 (cat "pre-PID cleanup must identify child via ACR rt_proc_tab: " e1))
+                                    (assert-true (not (s/contains e1 "timed out awaiting kernel wait4"))
+                                                 (cat "pre-PID cleanup must confirm kernel wait4 reap: " e1))
+                                    (assert-true (not (and (eq (at sock-st 0) 'ok) (vecp (at sock-st 1))))
+                                                 "timed-out pre-PID start must not leave a stale .sock path on disk!")
+                                    (assert-true (not (fx= (at r-h1-ins 0) 0)) "timed-out pre-PID start must leave 0 live daemon!")
+                                    0))))
+                         (check-h1 "h1a" "3200000")
+                         (check-h1 "h1b" "4500000"))
+                       0)))))
+             (r-stop (sh/exec-cmd (list bin "stop" "--runtime-dir" rdir "--session" "iso1") ""))
+             (gone? (await-daemon-gone (cat rdir "/iso1.sock") (cat rdir "/iso1.daemon.lock") 50)))
+        (if (eq (at body-res 0) 'ok)
+          (progn
+            (assert-true (fx= (at r-stop 0) 0) "daemon stop failed")
+            (assert-true gone? "daemon did not unlink socket and release kernel daemon.lock before cleanup!")
+            0)
+          (error (str (at body-res 1))))))))
+
+;; Main test suite runner.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (test-lint-and-render-oracles)
+  (test-touch-mode-regressions)
+  (test-game-mode-regressions)
+  (test-browser-and-validation-regressions)
+  (test-round5-regressions)
+  (test-round6-regressions)
+  (test-round7-regressions)
+  (test-round8-regressions)
+  (test-round9-regressions)
+  (test-round10-regressions)
+  (test-cli-daemon-isolated)
+  (print "[PASS] dev_studio_test: all Round 10 oracles, Touch/Game/Browser regressions, security & production daemon tests passed!")
+  0)

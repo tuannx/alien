@@ -11,7 +11,7 @@
 ;;;     --src <file.aln> --quoted-def <def> --out <out.o> \
 ;;;     [--alien <path>] [--verifier <path>] [--target <x86-64-none|aarch64-none>] \
 ;;;     [--format <auto|elf64|macho64>] [--visibility <default|hidden>] \
-;;;     [--platform <macos|ios|iossim>] [--minos <major[.minor[.patch]]>]
+;;;     [--platform <macos|ios|iossim>] [--minos <major[.minor[.patch]]>] [--allow-fp-simd]
 
 (import sh :as sh)
 (import str :as s)
@@ -544,7 +544,7 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Parses CLI flags (--src, --quoted-def, --out, --prelude, --stamp-key, --batch, --batch-w2, --w5a-all, --out-dir, --repo-root/--repo, --archive,
-;; --alien, --compiler, --verifier, --target/--fs-target, --format, --visibility, --platform, --minos, --cache, --no-cache).
+;; --alien, --compiler, --verifier, --target/--fs-target, --format, --visibility, --platform, --minos, --allow-fp-simd, --cache, --no-cache).
 (def- parse-args ((av (list str)) (opts (map str str))) -> (map str str)
   (if (null av)
     opts
@@ -552,6 +552,7 @@
       (cond
         ((or (equal k "--") (equal k "--cache")) (parse-args (cdr av) opts))
         ((equal k "--no-cache") (parse-args (cdr av) (put opts "--no-cache" "1")))
+        ((equal k "--allow-fp-simd") (parse-args (cdr av) (put opts "--allow-fp-simd" "1")))
         ((equal k "--w5a-all") (parse-args (cdr av) (put opts "--batch-w2" "w5a")))
         ((null (cdr av))
          (error (cat "build_fs_leaf_obj: missing value for option " k)))
@@ -685,9 +686,10 @@
          (if (fx> (len src-p) 0) (file-sha256 src-p) "nosrc"))))
 
 ;; Computes the cryptographic input key for a single leaf build (source, optional prelude, tools, target, format, visibility, ABI).
-(def- leaf-input-hash ((src str) (qdef str) (prelude str) (hidden bool) (meta-key str)) -> str (!fs-ro)
+(def- leaf-input-hash ((src str) (qdef str) (prelude str) (hidden bool) (allow-fp-simd bool) (meta-key str)) -> str (!fs-ro)
   (let ((ph (if (fx> (len prelude) 0) (file-sha256 prelude) "")))
-    (s/bytes-to-hex (sha256 (cat meta-key "\n" (if hidden "h" "d") "\n" qdef "\n" ph "\n" (file-sha256 src))))))
+    (s/bytes-to-hex (sha256 (cat meta-key "\n" (if hidden "h" "d") "\n" (if allow-fp-simd "fp-simd" "int")
+                                 "\n" qdef "\n" ph "\n" (file-sha256 src))))))
 
 ;; Refuses symlink or directory target paths via sys-lstat.
 (def- refuse-bad-dst! ((path str) (label str)) -> i64 !fs-ro
@@ -713,9 +715,19 @@
 (def- unlock-out! ((lfd i64)) -> i64 !fs
   (if (fx>= lfd 0) (progn (fd-flock lfd 8) (fd-close lfd) 0) 0))
 
+;; Formats the .sha256 sidecar payload: strict-int stays "<key>:<sha256>:<minos>" (or "<key>:<sha256>" when
+;; minos-opt is empty under --stamp-key), while --allow-fp-simd appends a trailing ":fp-simd" mode field.
+;; Because minos is validated numeric M[.m[.p]] and obj-sha is 64 lowercase hex digits (neither ending in ":fp-simd"),
+;; strict-int and fp-simd sidecars are mathematically disjoint for ALL --stamp-key values.
+(def- sidecar-value ((key str) (obj-sha str) (minos-opt str) (allow-fp-simd bool)) -> str
+  (let ((base (if (fx> (len minos-opt) 0)
+                (cat key ":" obj-sha ":" minos-opt)
+                (cat key ":" obj-sha))))
+    (if allow-fp-simd (cat base ":fp-simd") base)))
+
 ;; Hashes verified private tmp-obj BEFORE publish, then atomically publishes out.sha256 + out
 ;; serialized under out.lock so concurrent builds never pair build A's key with build B's bytes.
-(def- publish-pair-locked! ((tmp-obj str) (verified-bytes str) (out str) (key str) (minos-opt str)) -> i64 (!fs !fs-ro !try)
+(def- publish-pair-locked! ((tmp-obj str) (verified-bytes str) (out str) (key str) (minos-opt str) (allow-fp-simd bool)) -> i64 (!fs !fs-ro !try)
   (let* ((side (cat out ".sha256"))
          (obj-sha (file-sha256 tmp-obj))
          (exp-sha (s/bytes-to-hex (sha256 verified-bytes))))
@@ -724,7 +736,7 @@
              (error (cat "build_fs_leaf_obj: private temp digest mismatch before publish: " tmp-obj)))
       (let* ((tok (s/bytes-to-hex (sys-random-bytes 8)))
              (tmp-side (cat side ".tmp." tok)))
-        (if (not (write-file tmp-side (cat key ":" obj-sha ":" minos-opt "\n")))
+        (if (not (write-file tmp-side (cat (sidecar-value key obj-sha minos-opt allow-fp-simd) "\n")))
           (progn (sys-unlink tmp-obj) (sys-unlink tmp-side)
                  (error (cat "build_fs_leaf_obj: sidecar write failed: " tmp-side)))
           (let ((tr-lk (xa-try (lambda () -> i64 (lock-out! out 2)))))
@@ -745,9 +757,9 @@
                   0
                   (progn (sys-unlink tmp-side) (sys-unlink tmp-obj) (error (str (at tr-pub 1)))))))))))))
 
-;; Returns t iff regular non-symlink out and out.sha256 exist and match key + actual SHA-256 of out + minos-opt.
+;; Returns t iff regular non-symlink out and out.sha256 exist and match key + actual SHA-256 of out + minos-opt + mode.
 ;; Holds LOCK_SH on out.lock while verifying and refreshing timestamps so concurrent publishes cannot tear.
-(def- cache-hit-and-touch! ((out str) (key str) (minos-opt str)) -> bool (!fs !fs-ro !exec !try)
+(def- cache-hit-and-touch! ((out str) (key str) (minos-opt str) (allow-fp-simd bool)) -> bool (!fs !fs-ro !exec !try)
   (let* ((side (cat out ".sha256"))
          (lfd (lock-out! out 1))
          (tr (xa-try
@@ -755,7 +767,12 @@
                  (if (or (not (regular-file-p out)) (not (regular-file-p side)))
                    nil
                    (let ((mr (xa-try (lambda () -> bool
-                                       (equal (s/trim (read-file side)) (cat key ":" (file-sha256 out) ":" minos-opt))))))
+                                       (let* ((got (s/trim (read-file side)))
+                                              (want (sidecar-value key (file-sha256 out) minos-opt allow-fp-simd)))
+                                         (and (equal got want)
+                                              (if allow-fp-simd
+                                                (s/ends-with got ":fp-simd")
+                                                (not (s/ends-with got ":fp-simd")))))))))
                      (if (and (eq (at mr 0) 'ok) (at mr 1))
                        (let ((r (sh/exec-cmd (list "touch" "-c" "-h" "--" side out) "")))
                          (if (and (fx= (at r 0) 0) (regular-file-p out) (regular-file-p side))
@@ -800,19 +817,22 @@
 ;; Compiles eff-src, --strict-unpriv verifies, audits ELF64/Mach-O, and atomically publishes out + sidecar.
 (def- compile-verify-publish! ((eff-src str) (qdef str) (out str) (sc-path str) (in-hash str) (minos-opt str)
                                (alien str) (comp str) (verifier str) (tgt str) (fmt str) (hidden bool)
-                               (plat-id i64) (minos-u32 i64) (tok str)) -> i64 (!fs !fs-ro !exec !try)
+                               (allow-fp-simd bool) (plat-id i64) (minos-u32 i64) (tok str)) -> i64 (!fs !fs-ro !exec !try)
   (let* ((tmp-elf (cat out ".tmp." tok ".elf.o"))
          (tmp-mir (cat out ".tmp." tok ".mir"))
          (tmp-out (cat out ".tmp." tok ".out.o"))
-         (r1 (sh/exec-cmd (list alien "--compiler" comp "--target" tgt "-O2" "--file" eff-src
-                                "--quoted-def" qdef "--trap-mode" "inline"
-                                "--out-obj" tmp-elf "--emit-mir" tmp-mir
-                                "--verify-ir" "--ir-verify-bin" verifier) "")))
+         (fp-flags (if allow-fp-simd (list "--allow-fp-simd") nil))
+         (r1 (sh/exec-cmd (append (list alien "--compiler" comp "--target" tgt "-O2")
+                                  (append fp-flags
+                                          (list "--file" eff-src "--quoted-def" qdef "--trap-mode" "inline"
+                                                "--out-obj" tmp-elf "--emit-mir" tmp-mir
+                                                "--verify-ir" "--ir-verify-bin" verifier))) "")))
     (if (not (fx= (at r1 0) 0))
       (progn
         (sys-unlink tmp-elf) (sys-unlink tmp-mir)
         (error (cat "build_fs_leaf_obj: compile failed:\n" (at r1 1) (at r1 2))))
-      (let ((r2 (sh/exec-cmd (list verifier "--target" tgt "--strict-unpriv" "--air-file" tmp-mir) "")))
+      (let ((r2 (sh/exec-cmd (append (list verifier "--target" tgt "--strict-unpriv")
+                                     (append fp-flags (list "--air-file" tmp-mir))) "")))
         (sys-unlink tmp-mir)
         (if (not (fx= (at r2 0) 0))
           (progn
@@ -828,14 +848,14 @@
                   ((not (eq (at tr-out 0) 'ok))
                    (progn (sys-unlink tmp-elf) (error (str (at tr-out 1)))))
                   ((and (equal fmt "elf64") (not hidden))
-                   (publish-pair-locked! tmp-elf elf-data out in-hash minos-opt))
+                   (publish-pair-locked! tmp-elf elf-data out in-hash minos-opt allow-fp-simd))
                   (t
                    (let* ((_u1 (sys-unlink tmp-elf))
                           (out-bytes (at tr-out 1))
                           (tr-w (xa-try (lambda () -> bool (write-file tmp-out out-bytes)))))
                      (if (or (not (eq (at tr-w 0) 'ok)) (not (at tr-w 1)))
                        (progn (sys-unlink tmp-out) (error (cat "build_fs_leaf_obj: write failed: " tmp-out)))
-                       (publish-pair-locked! tmp-out out-bytes out in-hash minos-opt)))))))))))))
+                       (publish-pair-locked! tmp-out out-bytes out in-hash minos-opt allow-fp-simd)))))))))))))
 
 ;; Collects top-level `(def xa-*-src ...)` symbol names from parsed forms in source order.
 (def- collect-xa-src-defs ((forms (list any)) (acc (list str))) -> (list str)
@@ -863,8 +883,8 @@
 ;; Reuses an existing regular out file ONLY when its sidecar cryptographically matches inputs, output bytes, and minos.
 (def- build-one-leaf! ((src str) (qdef-raw str) (out str) (prelude str) (stamp-key str)
                        (alien str) (comp str) (verifier str) (tgt str)
-                       (fmt str) (hidden bool) (plat-id i64) (minos-opt str) (minos-u32 i64) (meta-key str)
-                       (no-cache bool)) -> i64 (!fs !fs-ro !exec !try)
+                       (fmt str) (hidden bool) (allow-fp-simd bool) (plat-id i64) (minos-opt str) (minos-u32 i64)
+                       (meta-key str) (no-cache bool)) -> i64 (!fs !fs-ro !exec !try)
   (if (not (reg-stat-p (sys-lstat src)))
     (error (cat "build_fs_leaf_obj: missing or symlinked freestanding leaf source refused: " src)))
   (if (and (fx> (len prelude) 0) (not (reg-stat-p (sys-lstat prelude))))
@@ -879,8 +899,11 @@
                 ((or (unsafe-dst-stat-p out-st) (unsafe-dst-stat-p sc-st))
                  (error (cat "build_fs_leaf_obj: refused symlink or directory output/sidecar: " out)))
                 (t t)))
-         (in-hash (if (fx> (len stamp-key) 0) stamp-key (leaf-input-hash src qdef prelude hidden meta-key))))
-    (if (and (not no-cache) (cache-hit-and-touch! out in-hash minos-opt))
+         (in-hash (if (fx> (len stamp-key) 0)
+                    stamp-key
+                    (leaf-input-hash src qdef prelude hidden allow-fp-simd meta-key)))
+         (sc-minos (if (fx> (len stamp-key) 0) "" minos-opt)))
+    (if (and (not no-cache) (cache-hit-and-touch! out in-hash sc-minos allow-fp-simd))
       0
       (let* ((tok (s/bytes-to-hex (sys-random-bytes 8)))
              (has-pre (fx> (len prelude) 0))
@@ -896,8 +919,9 @@
                         src))
              (eff-qdef (if has-pre (cat "xa-w3-common-src," qdef) qdef))
              (tr (xa-try (lambda () -> i64
-                           (compile-verify-publish! eff-src eff-qdef out sc-path in-hash minos-opt
-                                                    alien comp verifier tgt fmt hidden plat-id minos-u32 tok)))))
+                           (compile-verify-publish! eff-src eff-qdef out sc-path in-hash sc-minos
+                                                    alien comp verifier tgt fmt hidden allow-fp-simd
+                                                    plat-id minos-u32 tok)))))
         (if need-tmp (sys-unlink tmp-src) nil)
         (if (eq (at tr 0) 'ok) (at tr 1) (error (str (at tr 1))))))))
 
@@ -1107,10 +1131,34 @@
     (list (list "ext/ml/kernels/rt_cuda_kv_leaves.aln" "auto" "rt_cuda_kv_leaves.o"))
     nil))
 
+;; Returns true iff batch selector sel includes Wave 9A (CPU BF16 + FFI) freestanding Typed Alien-S leaves.
+(def- w9a-selected-p ((sel str)) -> bool
+  (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w2+w4")
+      (equal sel "w9a") (equal sel "cpu-bf16") (equal sel "fs-leaves")))
+
+;; Returns Wave 9A (ext/ml/rt_cpu_bf16.h) freestanding Typed Alien-S leaf specs matching sel (zero prelude).
+(def- w9a-leaf-specs ((sel str)) -> (list (list str))
+  (if (w9a-selected-p sel)
+    (list (list "ext/ml/kernels/rt_cpu_bf16_ffi_leaves.aln" "auto" "rt_cpu_bf16_ffi_leaves.o"))
+    nil))
+
 ;; Returns true iff batch selector sel includes Wave W6-Plan freestanding Typed Alien-S leaves.
 (def- w6-plan-selected-p ((sel str)) -> bool
   (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w2+w4")
       (equal sel "w6-plan") (equal sel "fs-leaves")))
+
+;; Returns true iff batch selector sel includes Wave 8F freestanding Typed Alien-S leaves.
+(def- w8f-selected-p ((sel str)) -> bool
+  (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w2+w4")
+      (equal sel "w8f") (equal sel "fs-leaves")))
+
+;; Returns Wave 8F (Shampoo/SwishLN/Skinny-GEMM/Pretrain/AWQ-GPTQ) freestanding Typed Alien-S leaf specs.
+(def- w8f-leaf-specs ((sel str)) -> (list (list str))
+  (if (w8f-selected-p sel)
+    (list (list "ext/ml/kernels/rt_w8f_shampoo_pretrain_leaves_a.aln" "auto" "rt_w8f_shampoo_pretrain_leaves_a.o")
+          (list "ext/ml/kernels/rt_w8f_shampoo_pretrain_leaves_b.aln" "auto" "rt_w8f_shampoo_pretrain_leaves_b.o")
+          (list "ext/ml/kernels/rt_w8f_shampoo_pretrain_leaves_c.aln" "auto" "rt_w8f_shampoo_pretrain_leaves_c.o"))
+    nil))
 
 ;; Returns Wave W6-Plan (ext/ml/rt_plan.h) freestanding Typed Alien-S leaf specs matching sel.
 (def- w6-plan-leaf-specs ((sel str)) -> (list (list str))
@@ -1126,7 +1174,9 @@
                 "rt_plan_leaves_valid.o")
           (list "ext/ml/kernels/rt_plan_leaves_exec.aln"
                 "xa-w6e-layout-src,xa-w6e-exec-src,xa-w6e-ops-src,xa-w6e-plan-src"
-                "rt_plan_leaves_exec.o"))
+                "rt_plan_leaves_exec.o")
+          (list "ext/ml/kernels/rt_plan_multi_leaves.aln" "xa-pml-muon-src,xa-pml-port-src"
+                "rt_plan_multi_leaves.o" "" "fp-simd"))
     nil))
 
 ;; Returns true iff batch selector sel includes Wave 7-CPU-Fused freestanding Typed Alien-S leaves.
@@ -1184,7 +1234,83 @@
           (list "ext/ml/kernels/rt_w7_ann_leaves_b.aln" "auto" "rt_w7_ann_leaves_b.o"))
     nil))
 
-;; Returns all selected Wave 1B + Wave 2 + Wave 5A + Wave 3 + Wave 4 + Wave 7A + Wave 7C + Wave W6-Plan + Wave 7-CPU-Fused + Wave 7-PostPTX-CUDA + Wave 7-RT + Wave 7-TBE-ANN freestanding Typed Alien-S leaf specs.
+;; Returns true iff batch selector sel includes Wave 9C CUDA RecSys/HSTU/TBE/Top-K fast leaves.
+(def- w9c-selected-p ((sel str)) -> bool
+  (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w2+w4")
+      (equal sel "w9c") (equal sel "cuda-recsys-fast") (equal sel "fs-leaves")))
+
+;; Returns Wave 9C (rt_cuda_{hstu_fast,tbe_fast,recsys,topk_fast}.h) leaf specs matching sel.
+(def- w9c-leaf-specs ((sel str)) -> (list (list str))
+  (if (w9c-selected-p sel)
+    (list (list "ext/ml/kernels/rt_cuda_recsys_fast_leaves.aln" "auto" "rt_cuda_recsys_fast_leaves.o"))
+    nil))
+
+;; Returns true iff batch selector sel includes Wave 8B (CUDA Core) freestanding Typed Alien-S leaves.
+(def- w8b-cuda-core-selected-p ((sel str)) -> bool
+  (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w2+w4")
+      (equal sel "w8b-cuda-core") (equal sel "fs-leaves")))
+
+;; Returns Wave 8B (rt_cuda_kernels.h / rt_cuda_streams.h / rt_cuda_graph.h) freestanding leaf specs matching sel.
+(def- w8b-cuda-core-leaf-specs ((sel str)) -> (list (list str))
+  (if (w8b-cuda-core-selected-p sel)
+    (list (list "ext/ml/kernels/rt_w8b_cuda_core_leaves_a.aln"
+                "xa-w8b-ck-layout-src,xa-w8b-ck-prim-src,xa-w8b-ck-hwcaps-src,xa-w8b-ck-path-a-src,xa-w8b-ck-path-b-src,xa-w8b-ck-dir-a-src,xa-w8b-ck-dir-b-src,xa-w8b-ck-life-src,xa-w8b-ck-life-b-src,xa-w8b-ck-pool-a-src,xa-w8b-ck-pool-b-src,xa-w8b-ck-cache-src,xa-w8b-ck-kslot-a-src,xa-w8b-ck-kslot-b-src,xa-w8b-ck-launch-a-src,xa-w8b-ck-launch-b-src"
+                "rt_w8b_cuda_core_leaves_a.o")
+          (list "ext/ml/kernels/rt_w8b_cuda_core_leaves_b.aln"
+                "xa-w8b-stm-layout-src,xa-w8b-stm-prim-src,xa-w8b-stm-pool-src,xa-w8b-stm-shut-src,xa-w8b-stm-coll-src,xa-w8b-stm-disp-src"
+                "rt_w8b_cuda_core_leaves_b.o")
+          (list "ext/ml/kernels/rt_w8b_cuda_core_leaves_c.aln"
+                "xa-w8b-cg-layout-src,xa-w8b-cg-table-src,xa-w8b-cg-life-src"
+                "rt_w8b_cuda_core_leaves_c.o"))
+    nil))
+
+;; Returns true iff batch selector sel includes Wave 8A cuBLAS/cuBLASLt/FP8/FP4 freestanding Typed Alien-S leaves.
+(def- w8a-cublas-selected-p ((sel str)) -> bool
+  (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w2+w4")
+      (equal sel "w8a-cublas") (equal sel "fs-leaves")))
+
+;; Returns Wave 8A (rt_cublas*.h) freestanding Typed Alien-S leaf specs matching sel.
+(def- w8a-cublas-leaf-specs ((sel str)) -> (list (list str))
+  (if (w8a-cublas-selected-p sel)
+    (list (list "ext/ml/kernels/rt_w8a_cublas_leaves_a.aln"
+                "xa-w8a-a-layout-src,xa-w8a-a-cb-src,xa-w8a-a-lease-util-src,xa-w8a-a-lease-reap-src,xa-w8a-a-lease-claim-src,xa-w8a-a-lease-misc-src"
+                "rt_w8a_cublas_leaves_a.o")
+          (list "ext/ml/kernels/rt_w8a_cublas_leaves_b.aln"
+                "xa-w8a-b-layout-src,xa-w8a-b-heur-a-src,xa-w8a-b-heur-b-src,xa-w8a-b-heur-c-src,xa-w8a-b-fam-src,xa-w8a-b-verb-src"
+                "rt_w8a_cublas_leaves_b.o")
+          (list "ext/ml/kernels/rt_w8a_cublas_leaves_c.aln"
+                "xa-w8a-c-layout-src,xa-w8a-c-fp8-util-src,xa-w8a-c-fp8-pool-src,xa-w8a-c-fp8-ws-src,xa-w8a-c-fp8-desc-a-src,xa-w8a-c-fp8-desc-b-src,xa-w8a-c-fp4-a-src,xa-w8a-c-fp4-b-src"
+                "rt_w8a_cublas_leaves_c.o"))
+    nil))
+
+;; Returns true iff batch selector sel includes Wave 8C distributed-suite freestanding Typed Alien-S leaves.
+(def- w8c-dist-selected-p ((sel str)) -> bool
+  (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w2+w4")
+      (equal sel "w8c-dist") (equal sel "fs-leaves")))
+
+;; Returns Wave 8C (rt_dist_shm_dma/rt_dist/rt_dist_oneshot/rt_dist_graph/rt_dist_hostred) leaf specs matching sel.
+(def- w8c-dist-leaf-specs ((sel str)) -> (list (list str))
+  (let ((p "ext/ml/kernels/rt_w3_common_leaves.aln"))
+    (if (w8c-dist-selected-p sel)
+      (list (list "ext/ml/kernels/rt_w8c_dist_leaves_a.aln" "auto" "rt_w8c_dist_leaves_a.o" p)
+            (list "ext/ml/kernels/rt_w8c_dist_leaves_b.aln" "auto" "rt_w8c_dist_leaves_b.o" p)
+            (list "ext/ml/kernels/rt_w8c_dist_leaves_c.aln" "auto" "rt_w8c_dist_leaves_c.o" p))
+      nil)))
+
+
+;; Returns true iff batch selector sel includes Wave 9D (dist-llm) freestanding Typed Alien-S leaves.
+(def- dist-llm-selected-p ((sel str)) -> bool
+  (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w2+w4")
+      (equal sel "dist-llm") (equal sel "fs-leaves")))
+
+;; Returns Wave 9D (rt_dist_fast + rt_nccl_opt + rt_cuda_grammar + rt_cuda_llama3_pp) leaf specs matching sel.
+(def- dist-llm-leaf-specs ((sel str)) -> (list (list str))
+  (if (dist-llm-selected-p sel)
+    (list (list "ext/ml/kernels/rt_dist_llm_leaves.aln" "auto" "rt_dist_llm_leaves.o"))
+    nil))
+
+
+;; Returns all selected Wave 1B..9D + Wave 8A/8B/8C freestanding Typed Alien-S leaf specs.
 (def- w2-leaf-specs ((sel str)) -> (list (list str))
   (let* ((want-b2 (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w2b2")))
          (want-w5a (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w5a")))
@@ -1211,7 +1337,7 @@
                                 "rt_w2g_awq_leaves.o"))
                     nil))
          (w5a-specs (if want-w5a (w5a-leaf-specs) nil)))
-    (append (w1b-leaf-specs sel) (append d-specs (append g-specs (append (w2-b1-specs sel) (append w5a-specs (append (w3-leaf-specs sel) (append (w4-leaf-specs sel) (append (w7a-leaf-specs sel) (append (w7c-leaf-specs sel) (append (w9b-leaf-specs sel) (append (w6-plan-leaf-specs sel) (append (w7-cpufused-leaf-specs sel) (append (w7-cuda-ops-leaf-specs sel) (append (w7rt-leaf-specs sel) (w7-tbe-ann-leaf-specs sel)))))))))))))))))
+    (append (w1b-leaf-specs sel) (append d-specs (append g-specs (append (w2-b1-specs sel) (append w5a-specs (append (w3-leaf-specs sel) (append (w4-leaf-specs sel) (append (w7a-leaf-specs sel) (append (w7c-leaf-specs sel) (append (w9b-leaf-specs sel) (append (w9a-leaf-specs sel) (append (w6-plan-leaf-specs sel) (append (w7-cpufused-leaf-specs sel) (append (w7-cuda-ops-leaf-specs sel) (append (w7rt-leaf-specs sel) (append (w7-tbe-ann-leaf-specs sel) (append (w9c-leaf-specs sel) (append (w8b-cuda-core-leaf-specs sel) (append (w8a-cublas-leaf-specs sel) (append (w8c-dist-leaf-specs sel) (append (dist-llm-leaf-specs sel) (w8f-leaf-specs sel))))))))))))))))))))))))
 
 ;; Returns Wave 4 Batch 1 freestanding Typed Alien-S leaf specs (rel-src qdefs out-name) matching sel.
 (def- w4-b1-leaf-specs ((sel str)) -> (list (list str))
@@ -1276,24 +1402,33 @@
       (if (w7a-selected-p sel) (list "-DALIEN_ML_HAVE_W7A_LEAVES") nil)
       (if (w7c-selected-p sel) (list "-DALIEN_ML_HAVE_W7C_LEAVES") nil)
       (if (w9b-selected-p sel) (list "-DALIEN_ML_HAVE_CUDA_KV_LEAVES") nil)
+      (if (w9a-selected-p sel) (list "-DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES") nil)
       (if (w6-plan-selected-p sel) (list "-DALIEN_ML_HAVE_W6_PLAN_LEAVES") nil)
       (if (w7-cpufused-selected-p sel) (list "-DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES") nil)
       (if (w7-cuda-ops-selected-p sel) (list "-DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES") nil)
       (if (w7rt-selected-p sel) (list "-DALIEN_ML_HAVE_W7_RT_LEAVES") nil)
-      (if (w7-tbe-ann-selected-p sel) (list "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES") nil))))
+      (if (w7-tbe-ann-selected-p sel) (list "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES") nil)
+      (if (w9c-selected-p sel) (list "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES") nil)
+      (if (w8b-cuda-core-selected-p sel) (list "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES") nil)
+      (if (w8a-cublas-selected-p sel) (list "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES") nil)
+      (if (w8c-dist-selected-p sel) (list "-DALIEN_ML_HAVE_W8C_DIST_LEAVES") nil)
+      (if (dist-llm-selected-p sel) (list "-DALIEN_ML_HAVE_DIST_LLM_LEAVES") nil)
+      (if (w8f-selected-p sel) (list "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES") nil))))
 
 ;; Tail-recursively builds each leaf in specs and collects its output object path.
 (def- run-batch-loop ((rem (list (list str))) (repo str) (out-dir str) (alien str) (comp str) (verifier str)
-                      (tgt str) (fmt str) (hidden bool) (plat-id i64) (minos-opt str) (minos-u32 i64) (meta-key str)
-                      (no-cache bool) (acc (list str))) -> (list str) (!fs !fs-ro !exec !try)
+                      (tgt str) (fmt str) (hidden bool) (allow-fp-simd bool) (plat-id i64) (minos-opt str)
+                      (minos-u32 i64) (meta-key str) (no-cache bool) (acc (list str))) -> (list str) (!fs !fs-ro !exec !try)
   (if (null rem)
     (reverse acc)
     (let* ((sp (car rem))
            (src (sh/path-join repo (nth 0 sp)))
            (out (sh/path-join out-dir (nth 2 sp)))
-           (pre (if (fx>= (length sp) 4) (sh/path-join repo (nth 3 sp)) "")))
-      (build-one-leaf! src (nth 1 sp) out pre "" alien comp verifier tgt fmt hidden plat-id minos-opt minos-u32 meta-key no-cache)
-      (run-batch-loop (cdr rem) repo out-dir alien comp verifier tgt fmt hidden plat-id minos-opt minos-u32 meta-key no-cache (cons out acc)))))
+           (pre-rel (if (fx>= (length sp) 4) (nth 3 sp) ""))
+           (pre (if (fx> (len pre-rel) 0) (sh/path-join repo pre-rel) ""))
+           (sp-fp (or allow-fp-simd (and (fx>= (length sp) 5) (equal (nth 4 sp) "fp-simd")))))
+      (build-one-leaf! src (nth 1 sp) out pre "" alien comp verifier tgt fmt hidden sp-fp plat-id minos-opt minos-u32 meta-key no-cache)
+      (run-batch-loop (cdr rem) repo out-dir alien comp verifier tgt fmt hidden allow-fp-simd plat-id minos-opt minos-u32 meta-key no-cache (cons out acc)))))
 
 ;; Walks up directory ancestors from dir looking for the repository root containing ext/ml/kernels/build_fs_leaf_obj.aln.
 (def- find-repo-root-up ((dir str) (depth i64)) -> str (!fs-ro)
@@ -1362,15 +1497,15 @@
 
 ;; Builds all selected W2/W5A/W3/W4/W7A/W7C/W6-Plan leaves into out-dir, optionally archives them, and prints flags + .o paths.
 (def- run-batch! ((sel str) (repo str) (out-dir str) (arch-out str) (alien str) (comp str) (verifier str) (tgt str)
-                  (fmt str) (hidden bool) (plat-id i64) (minos-opt str) (minos-u32 i64) (meta-key str)
-                  (no-cache bool)) -> i64 (!io !fs !fs-ro !exec !try)
+                  (fmt str) (hidden bool) (allow-fp-simd bool) (plat-id i64) (minos-opt str) (minos-u32 i64)
+                  (meta-key str) (no-cache bool)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((_sk1 (refuse-symlink-kernel-tree! repo))
          (_ac0 (if (fx> (len arch-out) 0) (refuse-unsafe-archive! arch-out) 0))
          (w2-s (if (equal sel "w2+w4") (w2-leaf-specs "w2") (w2-leaf-specs sel)))
          (specs (append w2-s (w4-b1-leaf-specs sel))))
     (if (null specs)
       (error (cat "build_fs_leaf_obj: unknown batch selector: " sel))
-      (let ((objs (run-batch-loop specs repo out-dir alien comp verifier tgt fmt hidden plat-id minos-opt minos-u32 meta-key no-cache nil)))
+      (let ((objs (run-batch-loop specs repo out-dir alien comp verifier tgt fmt hidden allow-fp-simd plat-id minos-opt minos-u32 meta-key no-cache nil)))
         (if (fx> (len arch-out) 0)
           (let* ((_ac (refuse-unsafe-archive! arch-out))
                  (tok (s/bytes-to-hex (sys-random-bytes 8)))
@@ -1396,6 +1531,7 @@
                  0))
          (arch-out (map-get-or opts "--archive" ""))
          (no-cache (equal (map-get-or opts "--no-cache" "") "1"))
+         (allow-fp-simd (equal (map-get-or opts "--allow-fp-simd" "") "1"))
          (alien-raw (resolve-tool (map-get-or opts "--alien" "") (sh/path-join repo "build/alien") "alien"))
          (alien (if (fx> (len alien-raw) 0) (resolve-real-file alien-raw) ""))
          (_achk (if (not (user-exec-p alien))
@@ -1449,7 +1585,7 @@
         (if (fx= (len raw-out-dir) 0)
           (error "usage: build_fs_leaf_obj.aln --batch <sel> --out-dir <dir> [--repo-root <repo>]"))
         (let ((out-dir (resolve-target-out-dir raw-out-dir)))
-          (run-batch! batch repo out-dir arch-out alien comp verifier tgt fmt hidden plat-id minos-opt minos-u32 meta-key no-cache)))
+          (run-batch! batch repo out-dir arch-out alien comp verifier tgt fmt hidden allow-fp-simd plat-id minos-opt minos-u32 meta-key no-cache)))
       (let ((src (map-get-or opts "--src" ""))
             (qdef (map-get-or opts "--quoted-def" ""))
             (out (map-get-or opts "--out" ""))
@@ -1460,4 +1596,4 @@
         (refuse-symlink-kernel-tree! repo)
         (refuse-symlink-ancestors! src 256)
         (if (fx> (len prelude) 0) (refuse-symlink-ancestors! prelude 256) 0)
-        (build-one-leaf! src qdef out prelude stamp-key alien comp verifier tgt fmt hidden plat-id minos-opt minos-u32 meta-key no-cache)))))
+        (build-one-leaf! src qdef out prelude stamp-key alien comp verifier tgt fmt hidden allow-fp-simd plat-id minos-opt minos-u32 meta-key no-cache)))))

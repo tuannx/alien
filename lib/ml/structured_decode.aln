@@ -328,23 +328,23 @@
 
   ;; Builds equivalence-class partition over 0..255 from the list of byte sets: (k b2c-i64vec rep-i64vec).
   (def- build-classes ((bss (list any))) -> (list any)
-    (let (((b2c !i64-vec) (i64-vec-make 256 0))) (build-cls-bytes bss 0 b2c (map) nil)))
+    (build-cls-bytes bss 0 (length bss) (map) 0 nil nil))
 
-  ;; Assigns equivalence class ids for bytes b..255.
-  (def- build-cls-bytes ((bss (list any)) (b i64) (b2c !i64-vec) (sigmap any) (reps (list i64))) -> (list any)
+  ;; Assigns equivalence class ids for bytes b..255 without holding an affine vec across byte-sig.
+  (def- build-cls-bytes ((bss (list any)) (b i64) (nb i64) (sigmap any) (nc i64)
+                         (cids (list i64)) (reps (list i64))) -> (list any)
     (if (fx>= b 256)
-      (list (length reps) b2c (list->i64v (reverse reps)))
-      (let* ((sig (byte-sig bss b nil))
+      (list nc (list->i64v (reverse cids)) (list->i64v (reverse reps)))
+      (let* ((sig (byte-sig bss b (strbuf-new nb)))
              (ex (map-get-or sigmap sig -1)))
         (if (fx>= ex 0)
-          (build-cls-bytes bss (fx+ b 1) (put b2c b ex) sigmap reps)
-          (let ((cid (length reps)))
-            (build-cls-bytes bss (fx+ b 1) (put b2c b cid) (put sigmap sig cid) (cons b reps)))))))
+          (build-cls-bytes bss (fx+ b 1) nb sigmap nc (cons ex cids) reps)
+          (build-cls-bytes bss (fx+ b 1) nb (put sigmap sig nc) (fx+ nc 1) (cons nc cids) (cons b reps))))))
 
-  ;; Signature string encoding which byte sets contain byte b.
-  (def- byte-sig ((bss (list any)) (b i64) (acc (list str))) -> str
-    (if (null bss) (bytes-concat (reverse acc))
-      (byte-sig (cdr bss) b (cons (if (bs-has (car bss) b) "1" "0") acc))))
+  ;; Signature string encoding which byte sets contain byte b via a single pre-sized !strbuf.
+  (def- byte-sig ((bss (list any)) (b i64) (sb !strbuf)) -> str
+    (if (null bss) (strbuf-to-str sb)
+      (byte-sig (cdr bss) b (strbuf-push-byte! sb (if (bs-has (car bss) b) 49 48)))))
 
   ;; Converts an integer list into an i64-vec.
   (def- list->i64v ((xs (list i64))) -> i64-vec
@@ -548,77 +548,94 @@
                                    (cons (cons nstates ns) qb) (pvec-push acc-pv (if (mem-i end-s ns) 1 0))
                                    (fx+ nstates 1) (add-run runs c nstates) rem2))))))))))
 
-  ;; Computes live-state vector (1 = reaches accept, 0 = dead) via reverse BFS over RLE runs under budget rem.
-  (def- live-states ((n i64) (tr-pv any) (acc-pv any) (rem i64)) -> (list any)
-    (let* (((rev0 !vec) (vec-make n nil))
-           (rv (if (fx<= n 0) (list 'ok rev0 rem) (build-rev-adj n tr-pv 0 (pvec-ref tr-pv 0) rev0 (fx- rem 1)))))
-      (if (eq (car rv) 'err) rv (rev-bfs (nth 1 rv) (acc-list acc-pv 0 n nil) (i64-vec-make n 0) (nth 2 rv)))))
+  ;; Converts a pvec of length n into a flat (vec any) for O(1) inline indexed access.
+  (def- pvec->vec-go ((pv any) (i i64) (n i64) (out !vec)) -> vec
+    (if (fx>= i n) out (pvec->vec-go pv (fx+ i 1) n (put out i (pvec-ref pv i)))))
 
-  ;; Collects accepting state ids in 0..n-1.
-  (def- acc-list ((acc-pv any) (i i64) (n i64) (acc (list i64))) -> (list i64)
-    (if (fx>= i n) acc (acc-list acc-pv (fx+ i 1) n (if (fx= (pvec-ref acc-pv i) 1) (cons i acc) acc))))
+  ;; Converts an i64 pvec of length n into a flat i64-vec.
+  (def- pvec->i64v-go ((pv any) (i i64) (n i64) (out !i64-vec)) -> i64-vec
+    (if (fx>= i n) out (pvec->i64v-go pv (fx+ i 1) n (put out i (pvec-ref pv i)))))
+
+  ;; Seeds seen vector and affine BFS work-stack from accepting states acc-v[0..n), charging 1 budget unit per seed.
+  (def- rev-bfs-seed ((acc-v i64-vec) (i i64) (n i64) (seen !i64-vec) (stk !i64-vec) (sp i64) (rev any) (rem i64)) -> (list any)
+    (cond ((fx< rem 0) (list 'err "DFA construction budget exceeded"))
+          ((fx>= i n) (rev-bfs rev stk sp nil seen rem))
+          ((fx= (i64-vec-ref acc-v i) 1)
+           (rev-bfs-seed acc-v (fx+ i 1) n (put seen i 1) (put stk sp i) (fx+ sp 1) rev (fx- rem 1)))
+          (t (rev-bfs-seed acc-v (fx+ i 1) n seen stk sp rev rem))))
+
+  ;; Computes live-state vector (1 = reaches accept, 0 = dead) via reverse BFS over RLE runs under budget rem.
+  (def- live-states ((n i64) (tr-v vec) (acc-v i64-vec) (rem i64)) -> (list any)
+    (let* (((rev0 !vec) (vec-make n nil))
+           (rv (if (fx<= n 0) (list 'ok rev0 rem) (build-rev-adj n tr-v 0 (at tr-v 0) rev0 (fx- rem 1)))))
+      (if (eq (car rv) 'err) rv (rev-bfs-seed acc-v 0 n (i64-vec-make n 0) (i64-vec-make n 0) 0 (nth 1 rv) (nth 2 rv)))))
 
   ;; Builds reverse adjacency vector rev[tgt] -> list of src states from RLE runs under budget rem.
-  (def- build-rev-adj ((n i64) (tr-pv any) (s i64) (rs (list any)) (adj !vec) (rem i64)) -> (list any)
+  (def- build-rev-adj ((n i64) (tr-v vec) (s i64) (rs (list any)) (adj !vec) (rem i64)) -> (list any)
     (cond ((fx< rem 0) (list 'err "DFA construction budget exceeded"))
           ((not (null rs))
            (let* ((t0 (cdr (car rs))) (prev (at adj t0)))
-             (build-rev-adj n tr-pv s (cdr rs) (if (and (pairp prev) (fx= (car prev) s)) adj (put adj t0 (cons s prev))) (fx- rem 1))))
+             (build-rev-adj n tr-v s (cdr rs) (if (and (pairp prev) (fx= (car prev) s)) adj (put adj t0 (cons s prev))) (fx- rem 1))))
           ((fx>= (fx+ s 1) n) (list 'ok adj rem))
-          (t (build-rev-adj n tr-pv (fx+ s 1) (pvec-ref tr-pv (fx+ s 1)) adj (fx- rem 1)))))
+          (t (build-rev-adj n tr-v (fx+ s 1) (at tr-v (fx+ s 1)) adj (fx- rem 1)))))
 
-  ;; Reverse BFS marking all states reachable backwards from accepting states under budget rem.
-  (def- rev-bfs ((rev any) (q (list i64)) (seen !i64-vec) (rem i64)) -> (list any)
+  ;; @opt-hot
+  ;; Reverse BFS marking all states reachable backwards from accepting states (exact parent budget: 1/seed + 1/edge).
+  (def- rev-bfs ((rev vec) (stk !i64-vec) (sp i64) (es (list i64)) (seen !i64-vec) (rem i64)) -> (list any)
     (cond ((fx< rem 0) (list 'err "DFA construction budget exceeded"))
-          ((null q) (list 'ok seen rem))
-          ((fx= (i64-vec-ref seen (car q)) 1) (rev-bfs rev (cdr q) seen (fx- rem 1)))
-          (t (let ((u (car q))) (rev-bfs rev (append (at rev u) (cdr q)) (put seen u 1) (fx- rem 1))))))
+          ((pairp es)
+           (let ((v (car es)))
+             (if (fx= (i64-vec-ref seen v) 0)
+               (rev-bfs rev (put stk sp v) (fx+ sp 1) (cdr es) (put seen v 1) (fx- rem 1))
+               (rev-bfs rev stk sp (cdr es) seen (fx- rem 1)))))
+          ((fx> sp 0) (let* ((sp1 (fx- sp 1)) (u (i64-vec-ref stk sp1))) (rev-bfs rev stk sp1 (at rev u) seen rem)))
+          (t (list 'ok seen rem))))
 
   ;; Minimizes live states via Moore partition refinement over RLE runs under budget rem, remapping start 0 to 0.
-  (def- minimize-dfa ((n i64) (k i64) (tr-pv any) (acc-pv any) (live i64-vec) (rem i64)) -> (list any)
-    (let* ((ip (init-part 0 n live acc-pv (i64-vec-make n -1) nil 0 0))
-           (live-ids (nth 1 ip))
-           (rf (refine-part n live-ids tr-pv (nth 0 ip) (nth 2 ip) (nth 3 ip) rem)))
+  (def- minimize-dfa ((n i64) (k i64) (tr-v vec) (acc-v i64-vec) (live i64-vec) (rem i64)) -> (list any)
+    (let* ((ip (init-part 0 n live acc-v (i64-vec-make n -1) nil 0 0)) (live-ids (nth 1 ip))
+           (rf (refine-part n live-ids tr-v (nth 0 ip) (nth 2 ip) (nth 3 ip) rem)))
       (if (eq (car rf) 'err) rf
-        (let* ((fin-grp (nth 1 rf))
-               (remap (order-groups live-ids fin-grp (put (map) (i64-vec-ref fin-grp 0) 0) 1))
-               (m (nth 0 remap)) (g2id (nth 1 remap)) (reps (group-reps live-ids fin-grp g2id (map))))
-          (list 'ok m (build-min-tr m k tr-pv fin-grp g2id reps 0 (pvec-empty))
-                (build-min-acc m acc-pv reps 0 (i64-vec-make m 0)))))))
+        (let* ((fin-grp (nth 1 rf)) (g0 (i64-vec-ref fin-grp 0))
+               (remap (order-groups live-ids fin-grp (put (i64-vec-make (_cu/imax n 2) -1) g0 0) 1))
+               (m (nth 0 remap)) (g2id (nth 1 remap))
+               (reps-v (group-reps-v live-ids fin-grp g2id (i64-vec-make m -1))))
+          (list 'ok m (build-min-tr m k tr-v fin-grp g2id reps-v 0 (pvec-empty))
+                (build-min-acc m acc-v reps-v 0 (i64-vec-make m 0)))))))
 
   ;; Builds initial partition vector (-1 = dead, 0/1 = accept), ascending live-ids, multi-group flags, and group count.
-  (def- init-part ((i i64) (n i64) (live i64-vec) (acc-pv any) (grp !i64-vec) (ids (list i64)) (c0 i64) (c1 i64)) -> (list any)
+  (def- init-part ((i i64) (n i64) (live i64-vec) (acc-v i64-vec) (grp !i64-vec) (ids (list i64)) (c0 i64) (c1 i64)) -> (list any)
     (cond ((fx>= i n)
            (let (((m0 !i64-vec) (put (put (i64-vec-make (_cu/imax n 2) 0) 0 (if (fx> c0 1) 1 0)) 1 (if (fx> c1 1) 1 0))))
              (list grp (reverse ids) m0 (fx+ (if (fx> c0 0) 1 0) (if (fx> c1 0) 1 0)))))
-          ((fx= (i64-vec-ref live i) 0) (init-part (fx+ i 1) n live acc-pv grp ids c0 c1))
-          (t (let ((a (pvec-ref acc-pv i)))
-               (init-part (fx+ i 1) n live acc-pv (put grp i a) (cons i ids)
+          ((fx= (i64-vec-ref live i) 0) (init-part (fx+ i 1) n live acc-v grp ids c0 c1))
+          (t (let ((a (i64-vec-ref acc-v i)))
+               (init-part (fx+ i 1) n live acc-v (put grp i a) (cons i ids)
                           (if (fx= a 0) (fx+ c0 1) c0) (if (fx= a 1) (fx+ c1 1) c1))))))
 
   ;; Refines partition until group count stabilizes under exact RLE work budget rem.
-  (def- refine-part ((n i64) (ids (list i64)) (tr-pv any) (grp i64-vec) (multi i64-vec) (prev-nc i64) (rem i64)) -> (list any)
+  (def- refine-part ((n i64) (ids (list i64)) (tr-v vec) (grp i64-vec) (multi i64-vec) (prev-nc i64) (rem i64)) -> (list any)
     (let ((rem0 (fx- rem (fx+ 1 (fxshr n 4)))))
       (if (fx< rem0 0) (list 'err "DFA construction budget exceeded")
-        (let ((res (split-step ids tr-pv grp multi (map) (i64-vec-make n -1) (i64-vec-make n 0) 0 rem0)))
+        (let ((res (split-step ids tr-v grp multi (map) (i64-vec-make n -1) (i64-vec-make n 0) 0 rem0)))
           (cond ((eq (car res) 'err) res)
                 ((fx= (nth 3 res) prev-nc) (list 'ok grp))
-                (t (refine-part n ids tr-pv (nth 1 res) (nth 2 res) (nth 3 res) (nth 4 res))))))))
+                (t (refine-part n ids tr-v (nth 1 res) (nth 2 res) (nth 3 res) (nth 4 res))))))))
 
   ;; One Moore refinement pass assigning new group ids by coalesced RLE signature under exact work budget rem.
-  (def- split-step ((ids (list i64)) (tr-pv any) (grp i64-vec) (multi i64-vec) (sig2g !map)
+  (def- split-step ((ids (list i64)) (tr-v vec) (grp i64-vec) (multi i64-vec) (sig2g !map)
                     (ngrp !i64-vec) (nmulti !i64-vec) (nc i64) (rem i64)) -> (list any)
     (cond ((fx< rem 0) (list 'err "DFA construction budget exceeded"))
           ((null ids) (list 'ok ngrp nmulti nc rem))
           (t (let* ((s (car ids)) (g (i64-vec-ref grp s)))
                (if (fx= (i64-vec-ref multi g) 0)
-                 (split-step (cdr ids) tr-pv grp multi sig2g (put ngrp s nc) nmulti (fx+ nc 1) (fx- rem 1))
-                 (let* ((rs (pvec-ref tr-pv s)) (rem1 (fx- rem (fx+ 1 (length rs)))))
+                 (split-step (cdr ids) tr-v grp multi sig2g (put ngrp s nc) nmulti (fx+ nc 1) (fx- rem 1))
+                 (let* ((rs (at tr-v s)) (rem1 (fx- rem (fx+ 1 (length rs)))))
                    (if (fx< rem1 0) (list 'err "DFA construction budget exceeded")
                      (let* ((sig (cat (str g) "|" (state-sig-go rs grp -1 -1 -1 nil))) (ex (map-get-or sig2g sig -1)))
                        (if (fx>= ex 0)
-                         (split-step (cdr ids) tr-pv grp multi sig2g (put ngrp s ex) (put nmulti ex 1) nc rem1)
-                         (split-step (cdr ids) tr-pv grp multi (put sig2g sig nc) (put ngrp s nc) nmulti (fx+ nc 1) rem1))))))))))
+                         (split-step (cdr ids) tr-v grp multi sig2g (put ngrp s ex) (put nmulti ex 1) nc rem1)
+                         (split-step (cdr ids) tr-v grp multi (put sig2g sig nc) (put ngrp s nc) nmulti (fx+ nc 1) rem1))))))))))
 
   ;; Builds canonical coalesced live-run signature from descending RLE runs rs under partition vector grp (-1 = dead).
   (def- state-sig-go ((rs (list any)) (grp i64-vec) (plo i64) (phi i64) (pg i64) (acc (list str))) -> str
@@ -631,38 +648,41 @@
                   ((and (fx= g pg) (fx= (fx+ hi 1) plo)) (state-sig-go (cdr rs) grp lo phi pg acc))
                   (t (state-sig-go (cdr rs) grp lo hi g (cons (cat (str plo) "-" (str phi) ":" (str pg)) acc)))))))))
 
-  ;; Assigns contiguous new ids 0..m-1 with start group fixed to 0.
-  (def- order-groups ((ids (list i64)) (grp i64-vec) (g2id any) (nxt i64)) -> (list any)
+  ;; @opt-hot
+  ;; Assigns contiguous new ids 0..m-1 into flat i64-vec g2id with start group fixed to 0.
+  (def- order-groups ((ids (list i64)) (grp i64-vec) (g2id !i64-vec) (nxt i64)) -> (list any)
     (if (null ids) (list nxt g2id)
       (let ((g (i64-vec-ref grp (car ids))))
-        (if (not (null (get g2id g))) (order-groups (cdr ids) grp g2id nxt)
+        (if (fx>= (i64-vec-ref g2id g) 0) (order-groups (cdr ids) grp g2id nxt)
           (order-groups (cdr ids) grp (put g2id g nxt) (fx+ nxt 1))))))
 
-  ;; Picks one representative old state for each new state id.
-  (def- group-reps ((ids (list i64)) (grp i64-vec) (g2id any) (reps any)) -> any
+  ;; @opt-hot
+  ;; Picks one representative old state for each new state id into a flat i64-vec (0 PWF fallbacks).
+  (def- group-reps-v ((ids (list i64)) (grp i64-vec) (g2id i64-vec) (reps !i64-vec)) -> i64-vec
     (if (null ids) reps
-      (let ((nid (get g2id (i64-vec-ref grp (car ids)))))
-        (group-reps (cdr ids) grp g2id (if (null (get reps nid)) (put reps nid (car ids)) reps)))))
+      (let ((nid (i64-vec-ref g2id (i64-vec-ref grp (car ids)))))
+        (group-reps-v (cdr ids) grp g2id (if (fx< (i64-vec-ref reps nid) 0) (put reps nid (car ids)) reps)))))
 
   ;; Builds minimized class transition rows for states 0..m-1.
-  (def- build-min-tr ((m i64) (k i64) (tr-pv any) (grp i64-vec) (g2id any) (reps any) (i i64) (acc any)) -> any
+  (def- build-min-tr ((m i64) (k i64) (tr-v vec) (grp i64-vec) (g2id i64-vec) (reps i64-vec) (i i64) (acc any)) -> any
     (if (fx>= i m) acc
-      (build-min-tr m k tr-pv grp g2id reps (fx+ i 1)
-                    (pvec-push acc (remap-tr-runs (pvec-ref tr-pv (get reps i)) (i64-vec-make k -1) grp g2id)))))
+      (build-min-tr m k tr-v grp g2id reps (fx+ i 1)
+                    (pvec-push acc (remap-tr-runs (at tr-v (i64-vec-ref reps i)) (i64-vec-make k -1) grp g2id)))))
 
   ;; Remaps one state's RLE runs into minimized class transition row nrow.
-  (def- remap-tr-runs ((rs (list any)) (nrow !i64-vec) (grp i64-vec) (g2id any)) -> !i64-vec
+  (def- remap-tr-runs ((rs (list any)) (nrow !i64-vec) (grp i64-vec) (g2id i64-vec)) -> !i64-vec
     (if (null rs) nrow
       (let* ((r (car rs)) (g (i64-vec-ref grp (cdr r))))
-        (remap-tr-runs (cdr rs) (if (fx< g 0) nrow (fill-run-i64 nrow (car (car r)) (cdr (car r)) (get g2id g))) grp g2id))))
+        (remap-tr-runs (cdr rs) (if (fx< g 0) nrow (fill-run-i64 nrow (car (car r)) (cdr (car r)) (i64-vec-ref g2id g))) grp g2id))))
 
   ;; Fills nrow[c] = v for c in lo..hi inclusive.
   (def- fill-run-i64 ((nrow !i64-vec) (c i64) (hi i64) (v i64)) -> !i64-vec
     (if (fx> c hi) nrow (fill-run-i64 (put nrow c v) (fx+ c 1) hi v)))
 
-  ;; Builds minimized accept i64-vec (0/1).
-  (def- build-min-acc ((m i64) (acc-pv any) (reps any) (i i64) (out !i64-vec)) -> !i64-vec
-    (if (fx>= i m) out (build-min-acc m acc-pv reps (fx+ i 1) (put out i (pvec-ref acc-pv (get reps i))))))
+  ;; @opt-hot
+  ;; Builds minimized accept i64-vec (0/1) directly from flat acc-v and reps-v (0 PWF fallbacks).
+  (def- build-min-acc ((m i64) (acc-v i64-vec) (reps i64-vec) (i i64) (out !i64-vec)) -> !i64-vec
+    (if (fx>= i m) out (build-min-acc m acc-v reps (fx+ i 1) (put out i (i64-vec-ref acc-v (i64-vec-ref reps i))))))
 
   ;; Expands class transition table into flat byte transition table trans[s * 256 + b].
   (def- expand-byte-trans ((m i64) (tr-pv any) (b2c i64-vec)) -> i64-vec
@@ -710,10 +730,13 @@
              (nf (ast->nfa ast (list 0 (pvec-empty) (pvec-empty))))
              (raw (nfa->raw-dfa (nth 0 nf) (nth 1 nf) (nth 2 nf) k reps)))
         (if (eq (car raw) 'err) (cons 'err (nth 1 raw))
-          (let ((lr (live-states (nth 1 raw) (nth 2 raw) (nth 3 raw) 500000)))
+          (let* ((nr (nth 1 raw))
+                 (tr-v (pvec->vec-go (nth 2 raw) 0 nr (vec-make nr nil)))
+                 (acc-v (pvec->i64v-go (nth 3 raw) 0 nr (i64-vec-make nr 0)))
+                 (lr (live-states nr tr-v acc-v 500000)))
             (cond ((eq (car lr) 'err) (cons 'err (nth 1 lr)))
                   ((fx= (i64-vec-ref (nth 1 lr) 0) 0) (cons 'err "regex matches empty language (no accepting path)"))
-                  (t (let ((mn (minimize-dfa (nth 1 raw) k (nth 2 raw) (nth 3 raw) (nth 1 lr) (nth 2 lr))))
+                  (t (let ((mn (minimize-dfa nr k tr-v acc-v (nth 1 lr) (nth 2 lr))))
                        (if (eq (car mn) 'err) (cons 'err (nth 1 mn))
                          (let ((m (nth 1 mn)))
                            (cons 'ok (map 'num-states m 'start 0 'accept (nth 3 mn)
@@ -1253,56 +1276,77 @@
               (scan-added-tokens txt base (_cu/imax mx id) (if is-eos (cons id eos) eos))))))))
 
   ;; Returns t iff every byte of raw is printable ASCII excluding '"' (34) and '\' (92).
-  (def- pure-json-str-p ((raw str)) -> bool
-    (let ((n (len raw)))
-      (and (fx> n 0) (pure-jstr-go raw 0 n))))
+  (def- pure-json-str-p ((raw str)) -> bool (let ((n (len raw))) (and (fx> n 0) (pure-jstr-go raw 0 n))))
 
   ;; Byte check loop for pure-json-str-p.
   (def- pure-jstr-go ((raw str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
+    (if (fx>= i n) t
       (let ((c (byte raw i)))
-        (if (and (fx>= c 32) (fx<= c 126) (not (fx= c 34)) (not (fx= c 92)))
-          (pure-jstr-go raw (fx+ i 1) n)
-          nil))))
+        (and (fx>= c 32) (fx<= c 126) (not (fx= c 34)) (not (fx= c 92)) (pure-jstr-go raw (fx+ i 1) n)))))
 
   ;; Sets bits in affine bitmask abm for every pure ASCII string token id.
   (def- build-ascii-bm ((atoks i64-vec) (i i64) (n i64) (abm !i64-vec)) -> !i64-vec
-    (if (fx>= i n)
-      abm
+    (if (fx>= i n) abm
       (let* ((tid (i64-vec-ref atoks i)) (w (fxshr tid 5)) (bit (fxshl 1 (fxand tid 31))))
         (build-ascii-bm atoks (fx+ i 1) n (put abm w (fxor (i64-vec-ref abm w) bit))))))
 
-  ;; Builds indexed vocab structure (tok-bytes, first-byte buckets, ascii-str fast cache, tok-map, eos-ids).
+  ;; Packs token strings [0..v) into a flat byte blob + offset i64-vec (len v+1) for zero-pvec indexing.
+  (def- pack-tok-blob ((tpv any) (i i64) (v i64) (cur i64) (sb !strbuf) (offs !i64-vec)) -> (pair str i64-vec)
+    (if (fx>= i v) (cons (strbuf-to-str sb) (put offs v cur))
+      (let ((raw (pvec-ref tpv i)))
+        (pack-tok-blob tpv (fx+ i 1) v (fx+ cur (len raw)) (strbuf-push-str! sb raw) (put offs i cur)))))
+
+  ;; Packs bucket token ids into flat 3-stride i64-vec [tid, off+1, end, ...] for zero-extra-array indexing.
+  (def- pack-bucket-spans ((xs (list i64)) (offs i64-vec) (i i64) (out !i64-vec)) -> i64-vec
+    (if (null xs) out
+      (let ((tid (car xs)))
+        (pack-bucket-spans (cdr xs) offs (fx+ i 3)
+                           (put (put (put out i tid) (fx+ i 1) (fx+ (at offs tid) 1)) (fx+ i 2) (at offs (fx+ tid 1)))))))
+
+  ;; Converts a byte->(list i64) bucket map into a flat 256-entry vector of span i64-vecs (when offs != nil) or id i64-vecs.
+  (def- pack-buckets-v ((bks any) (offs any) (b i64) (out !vec)) -> vec
+    (if (fx>= b 256) out
+      (let ((xs (map-get-or bks b nil)))
+        (pack-buckets-v bks offs (fx+ b 1)
+                        (cond ((null xs) out)
+                              ((null offs) (put out b (list->i64v xs)))
+                              (t (put out b (pack-bucket-spans xs offs 0 (i64-vec-make (fx* (length xs) 3) 0)))))))))
+
+  ;; Builds indexed vocab structure (tok-bytes, flat blob+spans when <= 128 MiB else direct id buckets, ascii cache, tok-map, eos).
   (def- finalize-vocab ((v i64) (rmap any) (eos (list i64))) -> any
     (let* ((words (fx/ (fx+ v 31) 32))
-           (r (fin-vocab-go 0 v rmap (pvec-empty) (map) (map) (map) nil (map)))
+           (r (fin-vocab-go 0 v rmap (pvec-empty) (map) (map) (map) nil (map) 0))
+           (tpv (nth 0 r)) (bks (nth 1 r)) (nabks (nth 2 r)) (tot-bytes (nth 5 r))
            (atoks (list->i64v (reverse (nth 3 r))))
-           ((abm0 !i64-vec) (i64-vec-make words 0))
-           (abm (build-ascii-bm atoks 0 (i64-vec-len atoks) abm0)))
-      (map 'v v 'words words 'eos eos 'toks (nth 0 r) 'buckets (nth 1 r) 'non-ascii-buckets (nth 2 r)
+           (abm (build-ascii-bm atoks 0 (len atoks) (i64-vec-make words 0)))
+           (bo (if (fx<= tot-bytes 134217728)
+                 (pack-tok-blob tpv 0 v 0 (strbuf-new (if (fx> tot-bytes 64) tot-bytes 64)) (i64-vec-make (fx+ v 1) 0))
+                 (cons nil nil)))
+           (offs (cdr bo)))
+      (map 'v v 'words words 'eos eos 'toks tpv 'tok-blob (car bo)
+           'buckets-v (pack-buckets-v bks offs 0 (vec-make 256 nil))
+           'non-ascii-buckets-v (pack-buckets-v nabks offs 0 (vec-make 256 nil))
            'ascii-bm abm 'ascii-toks atoks 'tok-map (nth 4 r))))
 
-  ;; Single pass populating tok-bytes, buckets, non-ascii buckets, ascii-str token list, and tok-map.
+  ;; Single pass populating tok-bytes, buckets, non-ascii buckets, ascii-str token list, tok-map, and total bytes.
   (def- fin-vocab-go ((i i64) (v i64) (rmap any) (tpv any) (bks any) (nabks any) (tmap any)
-                      (atoks (list i64)) (seen-t any)) -> (list any)
+                      (atoks (list i64)) (seen-t any) (tot i64)) -> (list any)
     (if (fx>= i v)
-      (list tpv bks nabks atoks tmap)
-      (let ((raw (map-get-or rmap i "")))
-        (if (fx= (len raw) 0)
-          (fin-vocab-go (fx+ i 1) v rmap (pvec-push tpv "") bks nabks tmap atoks seen-t)
+      (list tpv bks nabks atoks tmap tot)
+      (let* ((raw (map-get-or rmap i "")) (rn (len raw)))
+        (if (fx= rn 0)
+          (fin-vocab-go (fx+ i 1) v rmap (pvec-push tpv "") bks nabks tmap atoks seen-t tot)
           (let* ((b0 (byte raw 0))
                  (bks1 (put bks b0 (cons i (map-get-or bks b0 nil))))
                  (pa (pure-json-str-p raw))
                  (nabks1 (if pa nabks (put nabks b0 (cons i (map-get-or nabks b0 nil)))))
                  (at1 (if pa (cons i atoks) atoks))
                  (tm1 (if (null (get seen-t raw)) (put tmap raw i) tmap)))
-            (fin-vocab-go (fx+ i 1) v rmap (pvec-push tpv raw) bks1 nabks1 tm1 at1 (put seen-t raw t)))))))
+            (fin-vocab-go (fx+ i 1) v rmap (pvec-push tpv raw) bks1 nabks1 tm1 at1 (put seen-t raw t) (fx+ tot rn)))))))
 
   ;; Builds a vocabulary object from a list of token byte strings and EOS token ids (for tests/synthetic vocabs).
   (def sd-make-vocab ((tok-list (list str)) (eos-ids (list i64))) -> any
-    (let ((r (make-v-map tok-list 0 (map))))
-      (finalize-vocab (length tok-list) r eos-ids)))
+    (finalize-vocab (length tok-list) (make-v-map tok-list 0 (map)) eos-ids))
 
   ;; Populates id -> raw map from a list of token strings.
   (def- make-v-map ((xs (list str)) (i i64) (m any)) -> any
@@ -1311,24 +1355,20 @@
   ;; Extracts the raw JSON slice of the "added_tokens": [ ... ] array, or "" if absent or non-array.
   (def- extract-added-slice ((txt str) (n i64)) -> str
     (let ((ap (string-find txt "\"added_tokens\":" 0)))
-      (if (fx< ap 0)
-        ""
+      (if (fx< ap 0) ""
         (let ((lb (jskip txt (fx+ ap 15) n)))
-          (if (or (fx>= lb n) (not (fx= (byte txt lb) 91)))
-            ""
+          (if (or (fx>= lb n) (not (fx= (byte txt lb) 91))) ""
             (sub txt lb (_iu/find-json-arr-end txt (fx+ lb 1) n 1 nil nil)))))))
 
   ;; Loads a HuggingFace Llama-3.1 tokenizer.json into an indexed vocab object in pure Alien.
   (def sd-load-vocab-hf ((path str)) -> (pair sym any) !fs-ro
     (let* ((txt (read-file path)) (n (len txt)) (vp (string-find txt "\"vocab\":" 0)))
-      (if (fx< vp 0)
-        (cons 'err "sd-load-vocab-hf: missing \"vocab\" section in tokenizer.json")
+      (if (fx< vp 0) (cons 'err "sd-load-vocab-hf: missing \"vocab\" section in tokenizer.json")
         (let ((br (jskip txt (fx+ vp 8) n)))
           (if (or (fx>= br n) (not (fx= (byte txt br) 123)))
             (cons 'err "sd-load-vocab-hf: malformed \"vocab\" object in tokenizer.json")
             (let* ((vr (scan-hf-vocab txt (fx+ br 1) n (build-u2b) (map) 0)) (rmap (nth 0 vr)) (mx0 (nth 1 vr)))
-              (if (fx< mx0 0)
-                (cons 'err "sd-load-vocab-hf: invalid or out-of-range token id")
+              (if (fx< mx0 0) (cons 'err "sd-load-vocab-hf: invalid or out-of-range token id")
                 (let* ((aslice (extract-added-slice txt n))
                        (ar (if (fx> (len aslice) 0) (scan-added-tokens aslice 0 mx0 nil) (list mx0 nil)))
                        (mx1 (nth 0 ar)))
@@ -1338,13 +1378,11 @@
                                               (if (null (nth 1 ar)) (list 128009 128001) (nth 1 ar)))))))))))))
 
   ;; Decodes a list of token ids back into a UTF-8 string using vocab.
-  (def sd-decode-tokens ((vocab any) (ids (list i64))) -> str
-    (decode-go (get vocab 'toks) (get vocab 'v) ids nil))
+  (def sd-decode-tokens ((vocab any) (ids (list i64))) -> str (decode-go (get vocab 'toks) (get vocab 'v) ids nil))
 
   ;; Tail accumulator for sd-decode-tokens.
   (def- decode-go ((toks any) (v i64) (ids (list i64)) (acc (list str))) -> str
-    (if (null ids)
-      (bytes-concat (reverse acc))
+    (if (null ids) (bytes-concat (reverse acc))
       (let ((id (car ids)))
         (decode-go toks v (cdr ids) (if (and (fx>= id 0) (fx< id v)) (cons (pvec-ref toks id) acc) acc)))))
 
@@ -1376,152 +1414,157 @@
             ((fx= (ascii-uniform-tgt trans u) u) u)
             (t -1))))
 
+  ;; @opt-hot
   ;; Copies precomputed ascii-str bitmask into row s of bm.
   (def- copy-bm-row ((bm !i64-vec) (src i64-vec) (dst-base i64) (w i64) (words i64)) -> !i64-vec
     (if (fx>= w words) bm (copy-bm-row (put bm (fx+ dst-base w) (i64-vec-ref src w)) src dst-base (fx+ w 1) words)))
 
+  ;; @opt-hot
   ;; Sets next_state[s * V + t] = s for every pure ASCII string token t.
   (def- fill-ascii-ns ((ns !i32-vec) (atoks i64-vec) (base i64) (s i64) (i i64) (n i64)) -> !i32-vec
     (if (fx>= i n) ns (fill-ascii-ns (put ns (fx+ base (i64-vec-ref atoks i)) s) atoks base s (fx+ i 1) n)))
 
-  ;; Walks one token's bytes from state s1 (after first byte): returns target state or -1.
-  (def- walk-tail ((trans i64-vec) (raw str) (s i64) (i i64) (n i64)) -> i64
-    (cond ((fx< s 0) -1)
-          ((fx>= i n) s)
-          (t (walk-tail trans raw (i64-vec-ref trans (fx+ (fx* s 256) (byte raw i))) (fx+ i 1) n))))
+  ;; Fused 1-trip bucket walk over 3-stride spans [tid, p0, end] setting valid token bits in affine bm (0 PWF kills).
+  (def- index-bucket-bm ((trans i64-vec) (blob str) (spans i64-vec) (bi i64)
+                         (cur-s i64) (p i64) (end i64) (s1 i64) (bm-base i64) (bm !i64-vec)) -> !i64-vec
+    (cond
+      ((or (fx< cur-s 0) (fx>= p end))
+       (let* (((bm1 !i64-vec) (if (fx< cur-s 0) bm
+                                (let* ((tid (at spans bi)) (w (fx+ bm-base (fxshr tid 5))))
+                                  (put bm w (fxor (at bm w) (fxshl 1 (fxand tid 31)))))))
+              (nbi (fx- bi 3)))
+         (if (fx< nbi 0) bm1
+           (index-bucket-bm trans blob spans nbi s1 (at spans (fx+ nbi 1)) (at spans (fx+ nbi 2)) s1 bm-base bm1))))
+      (t (index-bucket-bm trans blob spans bi (at trans (fx+ (fxshl cur-s 8) (byte blob p))) (fx+ p 1) end s1 bm-base bm))))
 
-  ;; Indexes one first-byte bucket into affine bitmask bm.
-  (def- index-bucket-bm ((trans i64-vec) (toks any) (tids (list i64)) (s1 i64) (bm-base i64) (bm !i64-vec)) -> !i64-vec
-    (if (null tids)
-      bm
-      (let* ((tid (car tids)) (raw (pvec-ref toks tid))
-             (tgt (walk-tail trans raw s1 1 (len raw))))
-        (if (fx< tgt 0)
-          (index-bucket-bm trans toks (cdr tids) s1 bm-base bm)
-          (let ((w (fx+ bm-base (fxshr tid 5))) (bit (fxshl 1 (fxand tid 31))))
-            (index-bucket-bm trans toks (cdr tids) s1 bm-base (put bm w (fxor (i64-vec-ref bm w) bit))))))))
-
-  ;; Indexes all valid first-byte buckets b = 0..255 into affine bitmask bm.
-  (def- index-bytes-bm ((trans i64-vec) (toks any) (bks any) (s-base i64) (bm-base i64) (b i64) (bm !i64-vec)) -> !i64-vec
-    (if (fx>= b 256)
-      bm
-      (let ((s1 (i64-vec-ref trans (fx+ s-base b))))
-        (if (fx< s1 0)
-          (index-bytes-bm trans toks bks s-base bm-base (fx+ b 1) bm)
-          (let ((tids (map-get-or bks b nil)))
-            (if (null tids)
-              (index-bytes-bm trans toks bks s-base bm-base (fx+ b 1) bm)
-              (index-bytes-bm trans toks bks s-base bm-base (fx+ b 1) (index-bucket-bm trans toks tids s1 bm-base bm))))))))
+  ;; Indexes all valid first-byte buckets b = 0..255 into affine bitmask bm via flat O(1) span vector.
+  (def- index-bytes-bm ((trans i64-vec) (blob str) (bks-v vec) (s-base i64) (bm-base i64) (b i64) (bm !i64-vec)) -> !i64-vec
+    (if (fx>= b 256) bm
+      (let ((s1 (at trans (fx+ s-base b))) (spans (at bks-v b)))
+        (if (or (fx< s1 0) (null spans)) (index-bytes-bm trans blob bks-v s-base bm-base (fx+ b 1) bm)
+          (let ((bi (fx- (len spans) 3)))
+            (index-bytes-bm trans blob bks-v s-base bm-base (fx+ b 1)
+                            (index-bucket-bm trans blob spans bi s1 (at spans (fx+ bi 1)) (at spans (fx+ bi 2)) s1 bm-base bm)))))))
 
   ;; Marks EOS token ids in affine bitmask bm.
   (def- mark-eos-bm ((eos (list i64)) (v i64) (bm-base i64) (bm !i64-vec)) -> !i64-vec
-    (if (null eos)
-      bm
+    (if (null eos) bm
       (let ((e (car eos)))
-        (if (and (fx>= e 0) (fx< e v))
-          (let ((w (fx+ bm-base (fxshr e 5))) (bit (fxshl 1 (fxand e 31))))
-            (mark-eos-bm (cdr eos) v bm-base (put bm w (fxor (i64-vec-ref bm w) bit))))
-          (mark-eos-bm (cdr eos) v bm-base bm)))))
+        (mark-eos-bm (cdr eos) v bm-base
+                     (if (and (fx>= e 0) (fx< e v))
+                       (let ((w (fx+ bm-base (fxshr e 5)))) (put bm w (fxor (at bm w) (fxshl 1 (fxand e 31)))))
+                       bm)))))
+
+  ;; Fallback per-token bucket walk for > 128 MiB aggregate vocabs (i < 0 advances bucket b; avoids > 256 MiB strbuf).
+  (def- index-bytes-bm-toks ((trans i64-vec) (toks any) (bks-v vec) (s-base i64) (bm-base i64)
+                             (b i64) (s1 i64) (ids any) (i i64) (bm !i64-vec)) -> !i64-vec
+    (cond
+      ((fx>= b 256) bm)
+      ((fx< i 0)
+       (let ((ns1 (at trans (fx+ s-base b))) (nids (at bks-v b)))
+         (if (or (fx< ns1 0) (null nids)) (index-bytes-bm-toks trans toks bks-v s-base bm-base (fx+ b 1) -1 nil -1 bm)
+           (index-bytes-bm-toks trans toks bks-v s-base bm-base b ns1 nids (fx- (len nids) 1) bm))))
+      (t
+       (let* ((tid (at ids i)) (raw (pvec-ref toks tid)) (fin (dfa-step-go trans s1 raw 1 (len raw))))
+         (index-bytes-bm-toks trans toks bks-v s-base bm-base (if (fx= i 0) (fx+ b 1) b) s1 ids (fx- i 1)
+                              (if (fx>= fin 0)
+                                (let ((w (fx+ bm-base (fxshr tid 5)))) (put bm w (fxor (at bm w) (fxshl 1 (fxand tid 31)))))
+                                bm))))))
 
   ;; Populates bitmask bm for all DFA states 0..m-1 plus terminal DONE state m.
   (def- index-states-bm ((dfa any) (vocab any) (s i64) (m i64) (bm !i64-vec)) -> !i64-vec
     (let* ((v (get vocab 'v)) (words (get vocab 'words)) (eos (get vocab 'eos)) (bm-base (fx* s words)))
-      (if (fx>= s m)
-        (mark-eos-bm eos v bm-base bm)
-        (let* ((trans (get dfa 'trans)) (acc (get dfa 'accept))
-               (ftgt (ascii-fast-tgt trans s))
-               (fast-p (fx>= ftgt 0))
+      (if (fx>= s m) (mark-eos-bm eos v bm-base bm)
+        (let* ((trans (get dfa 'trans)) (acc (get dfa 'accept)) (fast-p (fx>= (ascii-fast-tgt trans s) 0))
+               (blob (get vocab 'tok-blob)) (bks-v (if fast-p (get vocab 'non-ascii-buckets-v) (get vocab 'buckets-v)))
                ((bm1 !i64-vec) (if fast-p (copy-bm-row bm (get vocab 'ascii-bm) bm-base 0 words) bm))
-               (bks (if fast-p (get vocab 'non-ascii-buckets) (get vocab 'buckets)))
-               ((bm2 !i64-vec) (index-bytes-bm trans (get vocab 'toks) bks (fx* s 256) bm-base 0 bm1))
-               ((bm3 !i64-vec) (if (fx= (i64-vec-ref acc s) 1) (mark-eos-bm eos v bm-base bm2) bm2)))
-          (index-states-bm dfa vocab (fx+ s 1) m bm3)))))
+               ((bm2 !i64-vec) (if (null blob)
+                                 (index-bytes-bm-toks trans (get vocab 'toks) bks-v (fxshl s 8) bm-base 0 -1 nil -1 bm1)
+                                 (index-bytes-bm trans blob bks-v (fxshl s 8) bm-base 0 bm1))))
+          (index-states-bm dfa vocab (fx+ s 1) m (if (fx= (at acc s) 1) (mark-eos-bm eos v bm-base bm2) bm2))))))
 
-  ;; Indexes one first-byte bucket into affine next_state table ns.
-  (def- index-bucket-ns ((trans i64-vec) (toks any) (tids (list i64)) (s1 i64) (ns-base i64) (ns !i32-vec)) -> !i32-vec
-    (if (null tids)
-      ns
-      (let* ((tid (car tids)) (raw (pvec-ref toks tid))
-             (tgt (walk-tail trans raw s1 1 (len raw))))
-        (if (fx< tgt 0)
-          (index-bucket-ns trans toks (cdr tids) s1 ns-base ns)
-          (index-bucket-ns trans toks (cdr tids) s1 ns-base (put ns (fx+ ns-base tid) tgt))))))
+  ;; Fused 1-trip bucket walk over 3-stride spans [tid, p0, end] populating affine next_state table ns (0 PWF kills).
+  (def- index-bucket-ns ((trans i64-vec) (blob str) (spans i64-vec) (bi i64)
+                         (cur-s i64) (p i64) (end i64) (s1 i64) (ns-base i64) (ns !i32-vec)) -> !i32-vec
+    (cond
+      ((or (fx< cur-s 0) (fx>= p end))
+       (let* (((ns1 !i32-vec) (if (fx< cur-s 0) ns (put ns (fx+ ns-base (at spans bi)) cur-s))) (nbi (fx- bi 3)))
+         (if (fx< nbi 0) ns1
+           (index-bucket-ns trans blob spans nbi s1 (at spans (fx+ nbi 1)) (at spans (fx+ nbi 2)) s1 ns-base ns1))))
+      (t (index-bucket-ns trans blob spans bi (at trans (fx+ (fxshl cur-s 8) (byte blob p))) (fx+ p 1) end s1 ns-base ns))))
 
-  ;; Indexes all valid first-byte buckets b = 0..255 into affine next_state table ns.
-  (def- index-bytes-ns ((trans i64-vec) (toks any) (bks any) (s-base i64) (ns-base i64) (b i64) (ns !i32-vec)) -> !i32-vec
-    (if (fx>= b 256)
-      ns
-      (let ((s1 (i64-vec-ref trans (fx+ s-base b))))
-        (if (fx< s1 0)
-          (index-bytes-ns trans toks bks s-base ns-base (fx+ b 1) ns)
-          (let ((tids (map-get-or bks b nil)))
-            (if (null tids)
-              (index-bytes-ns trans toks bks s-base ns-base (fx+ b 1) ns)
-              (index-bytes-ns trans toks bks s-base ns-base (fx+ b 1) (index-bucket-ns trans toks tids s1 ns-base ns))))))))
+  ;; Indexes all valid first-byte buckets b = 0..255 into affine next_state table ns via flat O(1) span vector.
+  (def- index-bytes-ns ((trans i64-vec) (blob str) (bks-v vec) (s-base i64) (ns-base i64) (b i64) (ns !i32-vec)) -> !i32-vec
+    (if (fx>= b 256) ns
+      (let ((s1 (at trans (fx+ s-base b))) (spans (at bks-v b)))
+        (if (or (fx< s1 0) (null spans)) (index-bytes-ns trans blob bks-v s-base ns-base (fx+ b 1) ns)
+          (let ((bi (fx- (len spans) 3)))
+            (index-bytes-ns trans blob bks-v s-base ns-base (fx+ b 1)
+                            (index-bucket-ns trans blob spans bi s1 (at spans (fx+ bi 1)) (at spans (fx+ bi 2)) s1 ns-base ns)))))))
 
   ;; Marks EOS token ids -> done-s in affine next_state table ns.
   (def- mark-eos-ns ((eos (list i64)) (v i64) (done-s i64) (ns-base i64) (ns !i32-vec)) -> !i32-vec
-    (if (null eos)
-      ns
+    (if (null eos) ns
       (let ((e (car eos)))
-        (if (and (fx>= e 0) (fx< e v))
-          (mark-eos-ns (cdr eos) v done-s ns-base (put ns (fx+ ns-base e) done-s))
-          (mark-eos-ns (cdr eos) v done-s ns-base ns)))))
+        (mark-eos-ns (cdr eos) v done-s ns-base (if (and (fx>= e 0) (fx< e v)) (put ns (fx+ ns-base e) done-s) ns)))))
+
+  ;; Fallback per-token bucket walk for > 128 MiB aggregate vocabs populating next_state table ns (i < 0 advances b).
+  (def- index-bytes-ns-toks ((trans i64-vec) (toks any) (bks-v vec) (s-base i64) (ns-base i64)
+                             (b i64) (s1 i64) (ids any) (i i64) (ns !i32-vec)) -> !i32-vec
+    (cond
+      ((fx>= b 256) ns)
+      ((fx< i 0)
+       (let ((ns1 (at trans (fx+ s-base b))) (nids (at bks-v b)))
+         (if (or (fx< ns1 0) (null nids)) (index-bytes-ns-toks trans toks bks-v s-base ns-base (fx+ b 1) -1 nil -1 ns)
+           (index-bytes-ns-toks trans toks bks-v s-base ns-base b ns1 nids (fx- (len nids) 1) ns))))
+      (t
+       (let* ((tid (at ids i)) (raw (pvec-ref toks tid)) (fin (dfa-step-go trans s1 raw 1 (len raw))))
+         (index-bytes-ns-toks trans toks bks-v s-base ns-base (if (fx= i 0) (fx+ b 1) b) s1 ids (fx- i 1)
+                              (if (fx>= fin 0) (put ns (fx+ ns-base tid) fin) ns))))))
 
   ;; Populates next_state table ns for all DFA states 0..m-1 plus terminal DONE state m.
   (def- index-states-ns ((dfa any) (vocab any) (s i64) (m i64) (ns !i32-vec)) -> !i32-vec
     (let* ((v (get vocab 'v)) (eos (get vocab 'eos)) (ns-base (fx* s v)))
-      (if (fx>= s m)
-        (mark-eos-ns eos v m ns-base ns)
-        (let* ((trans (get dfa 'trans)) (acc (get dfa 'accept))
-               (ftgt (ascii-fast-tgt trans s))
-               (fast-p (fx>= ftgt 0))
-               ((ns1 !i32-vec) (if fast-p (fill-ascii-ns ns (get vocab 'ascii-toks) ns-base ftgt 0 (i64-vec-len (get vocab 'ascii-toks))) ns))
-               (bks (if fast-p (get vocab 'non-ascii-buckets) (get vocab 'buckets)))
-               ((ns2 !i32-vec) (index-bytes-ns trans (get vocab 'toks) bks (fx* s 256) ns-base 0 ns1))
-               ((ns3 !i32-vec) (if (fx= (i64-vec-ref acc s) 1) (mark-eos-ns eos v m ns-base ns2) ns2)))
-          (index-states-ns dfa vocab (fx+ s 1) m ns3)))))
+      (if (fx>= s m) (mark-eos-ns eos v m ns-base ns)
+        (let* ((trans (get dfa 'trans)) (acc (get dfa 'accept)) (ftgt (ascii-fast-tgt trans s)) (fast-p (fx>= ftgt 0))
+               (blob (get vocab 'tok-blob)) (bks-v (if fast-p (get vocab 'non-ascii-buckets-v) (get vocab 'buckets-v)))
+               ((ns1 !i32-vec) (if fast-p (fill-ascii-ns ns (get vocab 'ascii-toks) ns-base ftgt 0 (len (get vocab 'ascii-toks))) ns))
+               ((ns2 !i32-vec) (if (null blob)
+                                 (index-bytes-ns-toks trans (get vocab 'toks) bks-v (fxshl s 8) ns-base 0 -1 nil -1 ns1)
+                                 (index-bytes-ns trans blob bks-v (fxshl s 8) ns-base 0 ns1))))
+          (index-states-ns dfa vocab (fx+ s 1) m (if (fx= (at acc s) 1) (mark-eos-ns eos v m ns-base ns2) ns2))))))
 
   ;; Finds the unique outgoing byte of DFA state s, or -1 if out-degree != 1.
   (def- unique-byte ((trans i64-vec) (s-base i64) (b i64) (found i64)) -> i64
-    (cond
-      ((fx>= b 256) found)
-      ((fx>= (i64-vec-ref trans (fx+ s-base b)) 0)
-       (if (fx>= found 0) -1 (unique-byte trans s-base (fx+ b 1) b)))
-      (t (unique-byte trans s-base (fx+ b 1) found))))
+    (cond ((fx>= b 256) found)
+          ((fx>= (i64-vec-ref trans (fx+ s-base b)) 0) (if (fx>= found 0) -1 (unique-byte trans s-base (fx+ b 1) b)))
+          (t (unique-byte trans s-base (fx+ b 1) found))))
 
   ;; Follows forced single-byte chain from state s: returns (literal-bytes . target-state).
   (def- forced-chain ((trans i64-vec) (acc i64-vec) (s i64) (seen any) (chunks (list str)) (steps i64)) -> (pair str i64)
     (if (or (fx>= steps 128) (fx= (i64-vec-ref acc s) 1) (not (null (get seen s))))
       (cons (bytes-concat (reverse chunks)) s)
       (let ((ub (unique-byte trans (fx* s 256) 0 -1)))
-        (if (fx< ub 0)
-          (cons (bytes-concat (reverse chunks)) s)
+        (if (fx< ub 0) (cons (bytes-concat (reverse chunks)) s)
           (forced-chain trans acc (i64-vec-ref trans (fx+ (fx* s 256) ub))
                         (put seen s t) (cons (bytes-byte ub) chunks) (fx+ steps 1))))))
 
   ;; Greedy longest-prefix match tokenizer over vocab's tok-map for Jump-Forward literals.
   (def- greedy-tok ((lit str) (tmap any) (i i64) (n i64) (acc (list i64))) -> (list i64)
-    (if (fx>= i n)
-      (reverse acc)
+    (if (fx>= i n) (reverse acc)
       (let ((r (longest-match lit tmap i (_cu/imin n (fx+ i 24)))))
-        (if (fx< (car r) 0)
-          nil
-          (greedy-tok lit tmap (cdr r) n (cons (car r) acc))))))
+        (if (fx< (car r) 0) nil (greedy-tok lit tmap (cdr r) n (cons (car r) acc))))))
 
   ;; Finds longest vocabulary match starting at i down from hi: (tok-id . end-idx) or (-1 . i).
   (def- longest-match ((lit str) (tmap any) (i i64) (hi i64)) -> (pair i64 i64)
-    (if (fx<= hi i)
-      (cons -1 i)
+    (if (fx<= hi i) (cons -1 i)
       (let ((id (map-get-or tmap (sub lit i hi) -1)))
         (if (fx>= id 0) (cons id hi) (longest-match lit tmap i (fx- hi 1))))))
 
   ;; Builds Jump-Forward map state -> (forced-tok-list . target-state) for states with >= 2 forced bytes.
   (def- build-jumps ((dfa any) (tmap any) (s i64) (m i64) (jmap any)) -> any
-    (if (fx>= s m)
-      jmap
-      (let* ((fc (forced-chain (get dfa 'trans) (get dfa 'accept) s (map) nil 0))
-             (lit (car fc)) (tgt (cdr fc)))
+    (if (fx>= s m) jmap
+      (let* ((fc (forced-chain (get dfa 'trans) (get dfa 'accept) s (map) nil 0)) (lit (car fc)) (tgt (cdr fc)))
         (if (fx>= (len lit) 2)
           (let ((ts (greedy-tok lit tmap 0 (len lit) nil)))
             (build-jumps dfa tmap (fx+ s 1) m (if (null ts) jmap (put jmap s (cons ts tgt)))))
@@ -1532,31 +1575,29 @@
     (let* ((m (get dfa 'num-states)) (total (fx+ m 1)) (v (get vocab 'v)) (words (get vocab 'words)))
       (if (or (fx<= total 0) (fx<= v 0) (fx<= words 0) (> (* total words) 33554432) (> (* total v) 134217724))
         (error "sd-index-dfa: state * vocab table exceeds packed vector limit")
-        (let* (((bm0 !i64-vec) (i64-vec-make (fx* total words) 0)) (bm (index-states-bm dfa vocab 0 m bm0))
-               ((ns0 !i32-vec) (i32-vec-make (fx* total v) -1)) (ns (index-states-ns dfa vocab 0 m ns0))
-               (jumps (build-jumps dfa (get vocab 'tok-map) 0 m (map))))
-          (map 'num-states total 'dfa-states m 'done-state m 'start 0 'v v 'words words
-               'bitmask bm 'next ns 'jumps jumps 'offsets (list 0))))))
+        (map 'num-states total 'dfa-states m 'done-state m 'start 0 'v v 'words words
+             'bitmask (index-states-bm dfa vocab 0 m (i64-vec-make (fx* total words) 0))
+             'next (index-states-ns dfa vocab 0 m (i32-vec-make (fx* total v) -1))
+             'jumps (build-jumps dfa (get vocab 'tok-map) 0 m (map)) 'offsets (list 0)))))
 
   ;; Returns (forced-toks . target-state) if state has a Jump-Forward prefix, else nil.
-  (def sd-jump-at ((idx any) (state i64)) -> any
-    (map-get-or (get idx 'jumps) state nil))
+  (def sd-jump-at ((idx any) (state i64)) -> any (map-get-or (get idx 'jumps) state nil))
 
   ;; Reads a field of a compiled/packed index.
   (def sd-idx-get ((idx any) (k sym)) -> any (get idx k))
 
   ;; Packs one or more compiled schema indices into a single unified GPU state space for mixed-schema batching.
   (def sd-pack-indices ((indices (list any))) -> any
-    (if (null indices)
-      (error "sd-pack-indices: expected at least one index")
+    (if (null indices) (error "sd-pack-indices: expected at least one index")
       (let* ((first (car indices)) (v (get first 'v)) (words (get first 'words))
              (info (pack-offsets indices v words 0 nil)) (tot (nth 0 info)) (offs (nth 1 info)))
         (if (or (fx<= v 0) (fx<= words 0) (> (* tot words) 33554432) (> (* tot v) 134217724))
           (error "sd-pack-indices: packed state * vocab table exceeds limit")
-          (let* (((bm0 !i64-vec) (i64-vec-make (fx* tot words) 0)) (bm (pack-copy-bm indices offs words bm0))
-                 ((ns0 !i32-vec) (i32-vec-make (fx* tot v) -1)) (ns (pack-copy-ns indices offs v ns0)))
-            (map 'num-states tot 'v v 'words words 'bitmask bm 'next ns 'jumps (pack-copy-jumps indices offs (map))
-                 'offsets offs 'done-states (pack-done-states indices offs nil)))))))
+          (map 'num-states tot 'v v 'words words
+               'bitmask (pack-copy-bm indices offs words (i64-vec-make (fx* tot words) 0))
+               'next (pack-copy-ns indices offs v (i32-vec-make (fx* tot v) -1))
+               'jumps (pack-copy-jumps indices offs (map))
+               'offsets offs 'done-states (pack-done-states indices offs nil))))))
 
   ;; Validates shared vocab geometry (v, words) and computes total state count and per-schema base state offsets.
   (def- pack-offsets ((idxs (list any)) (v i64) (words i64) (cur i64) (acc (list i64))) -> (list any)
@@ -1575,21 +1616,19 @@
   (def- pack-copy-bm ((idxs (list any)) (offs (list i64)) (words i64) (bm !i64-vec)) -> !i64-vec
     (if (null idxs) bm
       (let* ((idx (car idxs)) (off (car offs)) (ms (get idx 'num-states)))
-        (pack-copy-bm (cdr idxs) (cdr offs) words
-                      (copy-i64-slice (get idx 'bitmask) bm 0 (fx* off words) (fx* ms words))))))
+        (pack-copy-bm (cdr idxs) (cdr offs) words (copy-i64-slice (get idx 'bitmask) bm 0 (fx* off words) (fx* ms words))))))
 
   ;; Copies every schema's shifted next_state table into unified affine ns.
   (def- pack-copy-ns ((idxs (list any)) (offs (list i64)) (v i64) (ns !i32-vec)) -> !i32-vec
     (if (null idxs) ns
       (let* ((idx (car idxs)) (off (car offs)) (ms (get idx 'num-states)))
-        (pack-copy-ns (cdr idxs) (cdr offs) v
-                      (copy-i32-shifted (get idx 'next) ns 0 (fx* off v) (fx* ms v) off)))))
+        (pack-copy-ns (cdr idxs) (cdr offs) v (copy-i32-shifted (get idx 'next) ns 0 (fx* off v) (fx* ms v) off)))))
 
   ;; Merges every schema's shifted Jump-Forward entries into one map.
   (def- pack-copy-jumps ((idxs (list any)) (offs (list i64)) (jmap any)) -> any
     (if (null idxs) jmap
-      (let* ((idx (car idxs)) (off (car offs)))
-        (pack-copy-jumps (cdr idxs) (cdr offs) (shift-jumps (get idx 'jumps) (map-keys (get idx 'jumps)) off jmap)))))
+      (let ((j (get (car idxs) 'jumps)))
+        (pack-copy-jumps (cdr idxs) (cdr offs) (shift-jumps j (map-keys j) (car offs) jmap)))))
 
   ;; Copies n elements from src into affine dst starting at dst-off.
   (def- copy-i64-slice ((src i64-vec) (dst !i64-vec) (i i64) (dst-off i64) (n i64)) -> !i64-vec
@@ -1611,72 +1650,57 @@
   ;; Fast Sparse-Aware Binary Serialization & GPU Upload / RPC Wrappers
   ;; ---------------------------------------------------------------------------
 
-  ;; Outer chunk loop (4096 words per chunk) packing an i64-vec of u32 bitmask words into a binary string.
-  (def- pack-u32-chunks ((v i64-vec) (i i64) (n i64) (acc (list str))) -> str
-    (if (fx>= i n) (bytes-concat (reverse acc))
-      (let ((hi (_cu/imin n (fx+ i 4096)))) (pack-u32-chunks v hi n (cons (_cu/pack-u32-span v i hi nil) acc)))))
+  ;; @opt-hot
+  ;; Packs an i64-vec of u32 bitmask words directly into a single pre-sized !strbuf (0 intermediate strings).
+  (def- pack-u32-sb ((v i64-vec) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb) (pack-u32-sb v (fx+ i 1) n (strbuf-push-u32! sb (i64-vec-ref v i)))))
 
-  ;; Packs states [s0, s1) of next_state using bitmask sparsity to emit shared -1 blocks.
+  ;; Packs states [s0, s1) of next_state using bitmask sparsity into a single pre-sized !strbuf.
   (def- pack-next-span ((ns i32-vec) (bm i64-vec) (s0 i64) (s1 i64) (v i64) (words i64)) -> str
     (let* ((w4 (bytes-u32 4294967295)) (w16 (cat w4 w4 w4 w4)) (w64 (cat w16 w16 w16 w16)))
-      (pack-ns-states ns bm (cat w64 w64) s0 s1 v words nil)))
+      (strbuf-to-str (pack-ns-states ns bm (cat w64 w64) s0 s1 v words (strbuf-new (fx* (fx* (fx- s1 s0) v) 4))))))
 
   ;; Per-state loop for pack-next-span over [s, s1).
-  (def- pack-ns-states ((ns i32-vec) (bm i64-vec) (z32 str) (s i64) (s1 i64) (v i64) (words i64) (acc (list str))) -> str
-    (if (fx>= s s1) (bytes-concat (reverse acc))
-      (pack-ns-states ns bm z32 (fx+ s 1) s1 v words
-                      (cons (pack-ns-row ns bm z32 (fx* s v) (fx* s words) 0 words v nil) acc))))
+  (def- pack-ns-states ((ns i32-vec) (bm i64-vec) (z32 str) (s i64) (s1 i64) (v i64) (words i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= s s1) sb
+      (pack-ns-states ns bm z32 (fx+ s 1) s1 v words (pack-ns-row ns bm z32 (fx* s v) (fx* s words) 0 words v sb))))
 
   ;; Per-word (32-token) loop emitting shared 128B -1 block whenever bitmask word == 0.
   (def- pack-ns-row ((ns i32-vec) (bm i64-vec) (z32 str) (ns-base i64) (bm-base i64)
-                     (w i64) (words i64) (v i64) (acc (list str))) -> str
-    (if (fx>= w words) (bytes-concat (reverse acc))
-      (let* ((t0 (fx* w 32)) (t1 (_cu/imin v (fx+ t0 32))) (mw (i64-vec-ref bm (fx+ bm-base w))))
+                     (w i64) (words i64) (v i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= w words) sb
+      (let* ((t0 (fxshl w 5)) (t1 (_cu/imin v (fx+ t0 32))) (mw (i64-vec-ref bm (fx+ bm-base w))))
         (if (and (fx= mw 0) (fx= (fx- t1 t0) 32))
-          (pack-ns-row ns bm z32 ns-base bm-base (fx+ w 1) words v (cons z32 acc))
-          (pack-ns-row ns bm z32 ns-base bm-base (fx+ w 1) words v
-                       (cons (pack-ns-word ns (fx+ ns-base t0) (fx+ ns-base t1) nil) acc))))))
+          (pack-ns-row ns bm z32 ns-base bm-base (fx+ w 1) words v (strbuf-push-str! sb z32))
+          (pack-ns-row ns bm z32 ns-base bm-base (fx+ w 1) words v (pack-ns-word ns (fx+ ns-base t0) (fx+ ns-base t1) sb))))))
 
-  ;; Encodes one non-zero 32-token slice of next_state.
-  (def- pack-ns-word ((ns i32-vec) (i i64) (hi i64) (acc (list str))) -> str
-    (if (fx>= i hi) (bytes-concat (reverse acc))
-      (let* ((val (i32-vec-ref ns i)) (u (if (fx< val 0) (fx+ val 4294967296) val)))
-        (pack-ns-word ns (fx+ i 1) hi (cons (bytes-u32 u) acc)))))
+  ;; @opt-hot
+  ;; Encodes one non-zero 32-token slice of next_state directly into !strbuf with zero string allocations.
+  (def- pack-ns-word ((ns i32-vec) (i i64) (hi i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i hi) sb (pack-ns-word ns (fx+ i 1) hi (strbuf-push-u32! sb (fxand (i32-vec-ref ns i) 4294967295)))))
 
   ;; Uploads next_state[num-s, v] in <= 32 MiB chunks so arbitrarily large multi-schema packs stay below string caps.
   (def- upload-ns-chunked! ((sess rt/RtSession) (ns i32-vec) (bm i64-vec) (dst-h i64)
                             (s0 i64) (num-s i64) (v i64) (words i64) (chunk-s i64)) -> (pair sym any) (!io !fs !net !try)
-    (if (fx>= s0 num-s)
-      (cons 'ok dst-h)
-      (let* ((s1 (_cu/imin num-s (fx+ s0 chunk-s)))
-             (cnt (fx- s1 s0))
-             (nelem (fx* cnt v))
-             (raw (pack-next-span ns bm s0 s1 v words))
-             (rtmp (rt/rt-upload-bytes sess "i32" nelem raw)))
-        (if (eq (car rtmp) 'err)
-          rtmp
-          (let* ((th (cdr rtmp))
-                 (_cp (l3/l3-call! sess (jn (list "SV_COPY" (hoff dst-h (fx* s0 v)) th nelem))))
-                 (_sy (l3/l3-call! sess "SYNC"))
-                 (_fr (rt/rt-free sess th)))
+    (if (fx>= s0 num-s) (cons 'ok dst-h)
+      (let* ((s1 (_cu/imin num-s (fx+ s0 chunk-s))) (nelem (fx* (fx- s1 s0) v))
+             (rtmp (rt/rt-upload-bytes sess "i32" nelem (pack-next-span ns bm s0 s1 v words))))
+        (if (eq (car rtmp) 'err) rtmp
+          (let* ((th (cdr rtmp)) (_cp (l3/l3-call! sess (jn (list "SV_COPY" (hoff dst-h (fx* s0 v)) th nelem))))
+                 (_sy (l3/l3-call! sess "SYNC")) (_fr (rt/rt-free sess th)))
             (upload-ns-chunked! sess ns bm dst-h s1 num-s v words chunk-s))))))
 
   ;; Uploads a compiled or packed grammar index onto GPU (bitmask u32 + next_state i32 + err_out i32).
   (def sd-upload! ((sess rt/RtSession) (idx any)) -> (pair sym any) (!io !fs !net !try)
-    (let* ((num-s (get idx 'num-states)) (v (get idx 'v)) (words (get idx 'words))
-           (bm-vec (get idx 'bitmask))
-           (bm-raw (pack-u32-chunks bm-vec 0 (i64-vec-len bm-vec) nil))
+    (let* ((num-s (get idx 'num-states)) (v (get idx 'v)) (words (get idx 'words)) (bm-vec (get idx 'bitmask))
+           (bm-raw (pack-u32-sb bm-vec 0 (i64-vec-len bm-vec) (strbuf-new (fxshl (i64-vec-len bm-vec) 2))))
            (_p (l3/l3-call! sess "GRAMMAR_PREPARE"))
            (rb (rt/rt-upload-bytes sess "u32" (fx* num-s words) bm-raw)))
-      (if (eq (car rb) 'err)
-        rb
+      (if (eq (car rb) 'err) rb
         (let* ((nh (l3/l3-alloc! sess "i32" (fx* num-s v)))
-               (chunk-s (_cu/imax 1 (fx/ 8388608 (_cu/imax 1 v))))
-               (rn (upload-ns-chunked! sess (get idx 'next) (get idx 'bitmask) nh 0 num-s v words chunk-s)))
-          (if (eq (car rn) 'err)
-            (progn (rt/rt-free sess (cdr rb)) (rt/rt-free sess nh) rn)
-            (let* ((eh (l3/l3-alloc! sess "i32" 1))
-                   (_z (l3/l3-call! sess (jn (list "SV_ZERO" eh 1)))))
+               (rn (upload-ns-chunked! sess (get idx 'next) bm-vec nh 0 num-s v words (_cu/imax 1 (fx/ 8388608 (_cu/imax 1 v))))))
+          (if (eq (car rn) 'err) (progn (rt/rt-free sess (cdr rb)) (rt/rt-free sess nh) rn)
+            (let* ((eh (l3/l3-alloc! sess "i32" 1)) (_z (l3/l3-call! sess (jn (list "SV_ZERO" eh 1)))))
               (cons 'ok (map 'bitmask (cdr rb) 'next nh 'err eh 'num-states num-s 'v v 'words words
                              'offsets (get idx 'offsets) 'done-states (map-get-or idx 'done-states (list (get idx 'done-state)))
                              'jumps (get idx 'jumps) 'handles (list (cdr rb) nh eh)))))))))
@@ -1844,24 +1868,18 @@
   ;; Fuses any forced start-state literal prefix into each prompt before prefill: (prompts1 states1 init-outs jcount).
   (def- apply-start-jumps ((ps (list any)) (ss (list i64)) (idx any) (max-new i64)
                            (pacc (list any)) (sacc (list i64)) (oacc (list any)) (jc i64)) -> (list any)
-    (if (null ps)
-      (list (reverse pacc) (reverse sacc) (reverse oacc) jc)
+    (if (null ps) (list (reverse pacc) (reverse sacc) (reverse oacc) jc)
       (let* ((pr (car ps)) (st (car ss)) (jp (sd-jump-at idx st))
              (jtoks (if (and (not (null jp)) (fx< (length (car jp)) max-new)) (car jp) nil))
              (st2 (if (null jtoks) st (cdr jp))))
-        (apply-start-jumps (cdr ps) (cdr ss) idx max-new
-                           (cons (append pr jtoks) pacc)
-                           (cons st2 sacc)
-                           (cons (reverse jtoks) oacc)
-                           (fx+ jc (length jtoks))))))
+        (apply-start-jumps (cdr ps) (cdr ss) idx max-new (cons (append pr jtoks) pacc)
+                           (cons st2 sacc) (cons (reverse jtoks) oacc) (fx+ jc (length jtoks))))))
 
   ;; Builds initial per-sequence records after prefill for sd-generate-jump!.
   (def- init-jump-recs ((ps (list any)) (fs (list i64)) (ss (list i64)) (iouts (list any)) (ns-tab i32-vec) (v i64)
                         (eos (list i64)) (dset any) (row i64) (acc (list any))) -> (list any)
-    (if (null ps)
-      (reverse acc)
-      (let* ((tk (car fs)) (st0 (car ss))
-             (st1 (i32-vec-ref ns-tab (fx+ (fx* st0 v) tk)))
+    (if (null ps) (reverse acc)
+      (let* ((tk (car fs)) (st0 (car ss)) (st1 (i32-vec-ref ns-tab (fx+ (fx* st0 v) tk)))
              (done (or (_cu/in-list-i tk eos) (not (null (get dset st1))))))
         (init-jump-recs (cdr ps) (cdr fs) (cdr ss) (cdr iouts) ns-tab v eos dset (fx+ row 1)
                         (cons (map 'row row 'pos (length (car ps)) 'pending (list tk)
@@ -1877,37 +1895,25 @@
   (def- jump-loop! ((sess rt/RtSession) (e any) (gr any) (ggram any) (idx any) (ns-tab i32-vec) (v i64)
                     (eos (list i64)) (dset any) (recs (list any)) (max-new i64) (steps i64) (jumped i64)) -> (list any)
     (!io !net !try)
-    (if (not (any-active-p recs max-new))
-      (list (extract-outs recs nil) steps jumped)
+    (if (not (any-active-p recs max-new)) (list (extract-outs recs nil) steps jumped)
       (let* ((prep (apply-jumps recs idx max-new nil nil 0))
              (recs1 (nth 0 prep)) (segs (nth 1 prep)) (jadd (nth 2 prep))
-             (cur-st (collect-states recs1 nil))
-             (_us (sd-set-states! sess (get gr 'states) cur-st (get ggram 'num-states)))
-             (sampled (sv/sv-step! sess e segs))
-             (recs2 (absorb-jump-step recs1 sampled ns-tab v eos dset max-new nil)))
+             (_us (sd-set-states! sess (get gr 'states) (collect-states recs1 nil) (get ggram 'num-states)))
+             (recs2 (absorb-jump-step recs1 (sv/sv-step! sess e segs) ns-tab v eos dset max-new nil)))
         (jump-loop! sess e gr ggram idx ns-tab v eos dset recs2 max-new (fx+ steps 1) (fx+ jumped jadd)))))
 
   ;; Injects deterministic Jump-Forward tokens for every active sequence whose state has a forced literal prefix.
   (def- apply-jumps ((recs (list any)) (idx any) (max-new i64) (racc (list any)) (sacc (list any)) (jadd i64)) -> (list any)
-    (if (null recs)
-      (list (reverse racc) (reverse sacc) jadd)
+    (if (null recs) (list (reverse racc) (reverse sacc) jadd)
       (let ((rc (car recs)))
         (if (or (get rc 'done) (fx>= (length (get rc 'out)) max-new))
           (apply-jumps (cdr recs) idx max-new (cons rc racc) sacc jadd)
-          (let* ((st (get rc 'state))
-                 (jp (sd-jump-at idx st))
-                 (rem (fx- max-new (length (get rc 'out))))
+          (let* ((st (get rc 'state)) (jp (sd-jump-at idx st)) (rem (fx- max-new (length (get rc 'out))))
                  (jtoks (if (and (not (null jp)) (fx< (length (car jp)) rem)) (car jp) nil))
-                 (st2 (if (null jtoks) st (cdr jp)))
-                 (pend (append (get rc 'pending) jtoks))
-                 (out2 (rev-onto jtoks (get rc 'out)))
-                 (rc2 (put (put (put rc 'state st2) 'pending pend) 'out out2))
-                 (seg (list (get rc 'row) (get rc 'pos) pend t)))
-            (apply-jumps (cdr recs) idx max-new (cons rc2 racc) (cons seg sacc) (fx+ jadd (length jtoks))))))))
-
-  ;; Reverses xs onto acc.
-  (def- rev-onto ((xs (list any)) (acc (list any))) -> (list any)
-    (if (null xs) acc (rev-onto (cdr xs) (cons (car xs) acc))))
+                 (st2 (if (null jtoks) st (cdr jp))) (pend (append (get rc 'pending) jtoks))
+                 (rc2 (put (put (put rc 'state st2) 'pending pend) 'out (_cu/rev-onto jtoks (get rc 'out)))))
+            (apply-jumps (cdr recs) idx max-new (cons rc2 racc)
+                         (cons (list (get rc 'row) (get rc 'pos) pend t) sacc) (fx+ jadd (length jtoks))))))))
 
   ;; Collects current FSM state of every sequence in order.
   (def- collect-states ((recs (list any)) (acc (list i64))) -> (list i64)
@@ -1916,19 +1922,14 @@
   ;; Absorbs sampled tokens back into Jump-Forward sequence records.
   (def- absorb-jump-step ((recs (list any)) (toks (list i64)) (ns-tab i32-vec) (v i64)
                           (eos (list i64)) (dset any) (max-new i64) (acc (list any))) -> (list any)
-    (if (null recs)
-      (reverse acc)
+    (if (null recs) (reverse acc)
       (let ((rc (car recs)))
         (if (or (get rc 'done) (fx>= (length (get rc 'out)) max-new))
           (absorb-jump-step (cdr recs) toks ns-tab v eos dset max-new (cons rc acc))
-          (let* ((tk (car toks)) (st (get rc 'state))
-                 (st1 (i32-vec-ref ns-tab (fx+ (fx* st v) tk)))
+          (let* ((tk (car toks)) (st1 (i32-vec-ref ns-tab (fx+ (fx* (get rc 'state) v) tk)))
                  (done (or (_cu/in-list-i tk eos) (not (null (get dset st1)))))
-                 (rc2 (put (put (put (put (put rc 'pos (fx+ (get rc 'pos) (length (get rc 'pending))))
-                                          'pending (list tk))
-                                     'state st1)
-                                'out (cons tk (get rc 'out)))
-                           'done done)))
+                 (rc2 (put (put (put (put (put rc 'pos (fx+ (get rc 'pos) (length (get rc 'pending)))) 'pending (list tk))
+                                     'state st1) 'out (cons tk (get rc 'out))) 'done done)))
             (absorb-jump-step (cdr recs) (cdr toks) ns-tab v eos dset max-new (cons rc2 acc)))))))
 
   ;; Extracts final token lists (in generation order) from jump records.

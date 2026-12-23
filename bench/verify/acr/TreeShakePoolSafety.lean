@@ -108,20 +108,15 @@ theorem upd_same {α β : Type} [DecidableEq α] (f : α → β) (a : α) (b : �
 
 /-- Reading any distinct point returns the old value. -/
 theorem upd_other {α β : Type} [DecidableEq α] (f : α → β) {a x : α} (b : β) (h : x ≠ a) :
-    upd f a b x = f x := by
-  simp [upd, h]
+    upd f a b x = f x := by simp_all [upd]
 
 /-- Updating the same key twice overwrites the first update. -/
 theorem upd_upd {α β : Type} [DecidableEq α] (f : α → β) (a : α) (b c : β) :
-    upd (upd f a b) a c = upd f a c := by
-  funext x
-  by_cases h : x = a <;> simp [upd, h]
+    upd (upd f a b) a c = upd f a c := by grind [upd]
 
 /-- Updating a key to its current value is a no-op. -/
 theorem upd_self {α β : Type} [DecidableEq α] (f : α → β) (a : α) :
-    upd f a (f a) = f := by
-  funext x
-  by_cases h : x = a <;> simp [upd, h]
+    upd f a (f a) = f := by grind [upd]
 
 /-! ============================================================================
     Section 1: Pillar 1 - Wave 13B Compile-Time Subsystem Pruning Soundness
@@ -236,52 +231,39 @@ theorem initialFeature_valid (tk : TargetKind) (stockNodeRef : Bool) :
 
 /-- When both features are enabled, `featureTarget` leaves the ISA/PAL chain unchanged. -/
 theorem featureTarget_full_unchanged (tk : TargetKind) :
-    featureTarget tk FeatureState.top = tk.baseChain := by
-  simp [featureTarget, FeatureState.top]
+    featureTarget tk FeatureState.top = tk.baseChain := by rfl
 
 /-- Actor-only `featureTarget` prepends `"acr-no-node"` and `"acr-no-reactor"` ahead of `baseChain`. -/
 theorem featureTarget_actor_only (tk : TargetKind) :
-    featureTarget tk FeatureState.bot = "acr-no-node" :: "acr-no-reactor" :: tk.baseChain := by
-  simp [featureTarget, FeatureState.bot]
+    featureTarget tk FeatureState.bot = "acr-no-node" :: "acr-no-reactor" :: tk.baseChain := by rfl
 
 /-- Reactor-only `featureTarget` prepends only `"acr-no-node"` ahead of `baseChain`. -/
 theorem featureTarget_reactor_only (tk : TargetKind) :
-    featureTarget tk FeatureState.reactorOnly = "acr-no-node" :: tk.baseChain := by
-  simp [featureTarget, FeatureState.reactorOnly]
+    featureTarget tk FeatureState.reactorOnly = "acr-no-node" :: tk.baseChain := by rfl
 
 /-- `"acr-no-reactor"` is in `featureTarget tk f` whenever `f.hasReactor = false`. -/
 theorem featureTarget_no_reactor_mem (tk : TargetKind) (f : FeatureState)
     (hr : f.hasReactor = false) : "acr-no-reactor" ∈ featureTarget tk f := by
-  cases f with
-  | mk r n =>
-    cases hr
-    cases n <;> simp [featureTarget]
+  grind [featureTarget]
 
 /-- `"acr-no-node"` is in `featureTarget tk f` whenever `f.hasNode = false`. -/
 theorem featureTarget_no_node_mem (tk : TargetKind) (f : FeatureState)
     (hn : f.hasNode = false) : "acr-no-node" ∈ featureTarget tk f := by
-  cases f with
-  | mk r n =>
-    cases hn
-    cases r <;> simp [featureTarget]
+  simp_all [featureTarget]
 
 /-- Every ISA/PAL entry in `tk.baseChain` is preserved in `featureTarget tk f`. -/
 theorem featureTarget_preserves_base (tk : TargetKind) (f : FeatureState) (x : String)
     (hx : x ∈ tk.baseChain) : x ∈ featureTarget tk f := by
-  cases f with
-  | mk r n =>
-    cases r <;> cases n <;> simp [featureTarget, hx]
+  grind [featureTarget]
 
 /-- Open-world descriptor targets (`--acr --lib`, Apple, Android) start with both features enabled. -/
 theorem descriptor_initial_top (ch : List String) (stockNodeRef : Bool) :
-    initialFeature (.descriptor ch) stockNodeRef = FeatureState.top := by
-  simp [initialFeature, TargetKind.isDescriptor, FeatureState.top]
+    initialFeature (.descriptor ch) stockNodeRef = FeatureState.top := by rfl
 
 /-- Stock node builtin roots (`rt_b_node_listen`, `rt_b_node_connect`, and their closure records)
     immediately start at `top`. -/
 theorem stockNodeRef_initial_top (tk : TargetKind) :
-    initialFeature tk true = FeatureState.top := by
-  simp [initialFeature, FeatureState.top]
+    initialFeature tk true = FeatureState.top := by simp [FeatureState.top, initialFeature]
 
 /-! ### 1.2 Monotone Call-Graph Reachability & `xa-acr-feature-reach` Fixed Point -/
 
@@ -319,22 +301,16 @@ def featureReach (isReactor isNode : SymId → Bool) (reach : FeatureState → L
 theorem reachStep_extensive (isR isN : SymId → Bool) (reach : FeatureState → List SymId)
     (f : FeatureState) : FeatureState.le f (reachStep isR isN reach f) := by
   refine ⟨?_, ?_⟩
-  · intro h; simp [reachStep, h]
-  · intro h; simp [reachStep, h]
+  all_goals simp_all [reachStep]
 
 /-- `reachStep` always produces a valid feature state (`hasNode -> hasReactor`). -/
 theorem reachStep_valid (isR isN : SymId → Bool) (reach : FeatureState → List SymId)
-    (f : FeatureState) : ValidFeature (reachStep isR isN reach f) := by
-  intro hn
-  simp only [reachStep] at hn ⊢
-  simp [hn]
+    (f : FeatureState) : ValidFeature (reachStep isR isN reach f) := by intro hn <;> simp_all [reachStep]
 
 /-- Helper: if `seen1 ⊆ seen2` and `seen1.any p = true`, then `seen2.any p = true`. -/
 private theorem list_any_mono {p : SymId → Bool} {xs ys : List SymId}
     (hsub : ∀ x, x ∈ xs → x ∈ ys) (h : xs.any p = true) : ys.any p = true := by
-  rw [List.any_eq_true] at h ⊢
-  obtain ⟨x, hmem, hp⟩ := h
-  exact ⟨x, hsub x hmem, hp⟩
+  grind
 
 /-- `reachStep` is monotone with respect to `FeatureState.le` whenever `reach` is monotone. -/
 theorem reachStep_monotone (isR isN : SymId → Bool) (reach : FeatureState → List SymId)
@@ -356,8 +332,7 @@ theorem reachStep_monotone (isR isN : SymId → Bool) (reach : FeatureState → 
 
 /-- `reachStep` preserves `top`: once both features are enabled, no further change occurs. -/
 theorem reachStep_top (isR isN : SymId → Bool) (reach : FeatureState → List SymId) :
-    reachStep isR isN reach FeatureState.top = FeatureState.top := by
-  simp [reachStep, FeatureState.top]
+    reachStep isR isN reach FeatureState.top = FeatureState.top := by rfl
 
 /-- Termination in at most 2 rescans: starting from any `ValidFeature f0`, two iterations
     reach a fixed point (`reachStep (reachStep (reachStep f0)) = reachStep (reachStep f0)`). -/
@@ -366,23 +341,16 @@ theorem reachStep_terminates_in_2_rescans (isR isN : SymId → Bool)
     let f1 := reachStep isR isN reach f0
     let f2 := reachStep isR isN reach f1
     reachStep isR isN reach f2 = f2 := by
-  intro f1 f2
-  have hv1 : ValidFeature f1 := reachStep_valid isR isN reach f0
+  intro f1 f2; have hv1 : ValidFeature f1 := reachStep_valid isR isN reach f0
   have hv2 : ValidFeature f2 := reachStep_valid isR isN reach f1
   have h01 : FeatureState.le f0 f1 := reachStep_extensive isR isN reach f0
   have h12 : FeatureState.le f1 f2 := reachStep_extensive isR isN reach f1
   rcases valid_feature_trichotomy f0 hv with rfl | rfl | rfl
   · rcases valid_feature_trichotomy f1 hv1 with hf1 | hf1 | hf1
-    · have hf2 : f2 = FeatureState.bot := by
-        change reachStep isR isN reach f1 = FeatureState.bot
-        rw [hf1]; exact hf1
-      rw [hf2]; exact hf1
+    . grind
     · rcases valid_feature_trichotomy f2 hv2 with hf2 | hf2 | hf2
       · exfalso; rw [hf1, hf2] at h12; exact Bool.false_ne_true (h12.1 rfl)
-      · rw [hf2]; change reachStep isR isN reach FeatureState.reactorOnly = FeatureState.reactorOnly
-        rw [← hf1]
-        change f2 = f1
-        rw [hf1, hf2]
+      . grind
       · rw [hf2]; exact reachStep_top isR isN reach
     · have hf2 : f2 = FeatureState.top := by
         change reachStep isR isN reach f1 = FeatureState.top
@@ -390,19 +358,12 @@ theorem reachStep_terminates_in_2_rescans (isR isN : SymId → Bool)
       rw [hf2]; exact reachStep_top isR isN reach
   · rcases valid_feature_trichotomy f1 hv1 with hf1 | hf1 | hf1
     · exfalso; rw [hf1] at h01; exact Bool.false_ne_true (h01.1 rfl)
-    · have hf2 : f2 = FeatureState.reactorOnly := by
-        change reachStep isR isN reach f1 = FeatureState.reactorOnly
-        rw [hf1]; exact hf1
-      rw [hf2]; exact hf1
+    . grind
     · have hf2 : f2 = FeatureState.top := by
         change reachStep isR isN reach f1 = FeatureState.top
         rw [hf1]; exact reachStep_top isR isN reach
       rw [hf2]; exact reachStep_top isR isN reach
-  · have hf1 : f1 = FeatureState.top := reachStep_top isR isN reach
-    have hf2 : f2 = FeatureState.top := by
-      change reachStep isR isN reach f1 = FeatureState.top
-      rw [hf1]; exact reachStep_top isR isN reach
-    rw [hf2]; exact reachStep_top isR isN reach
+  . rfl
 
 /-- `featureReachFuel` is extensive for any fuel bound. -/
 theorem featureReachFuel_extensive (isR isN : SymId → Bool) (reach : FeatureState → List SymId) :
@@ -424,23 +385,12 @@ theorem featureReach_extensive (isR isN : SymId → Bool) (reach : FeatureState 
 theorem featureReach_is_fixedpoint (isR isN : SymId → Bool) (reach : FeatureState → List SymId)
     (f0 : FeatureState) (hv : ValidFeature f0) :
     reachStep isR isN reach (featureReach isR isN reach f0) = featureReach isR isN reach f0 := by
-  simp only [featureReach, featureReachFuel]
-  split
-  · next h1 => exact h1
-  · split
-    · next h2 => exact h2
-    · split
-      · next h3 => exact h3
-      · next _ _ h3 =>
-        exfalso
-        exact h3 (reachStep_terminates_in_2_rescans isR isN reach f0 hv)
+  grind [featureReach, featureReachFuel, reachStep_terminates_in_2_rescans]
 
 /-- `featureReach` always maintains `hasNode -> hasReactor`. -/
 theorem featureReach_valid (isR isN : SymId → Bool) (reach : FeatureState → List SymId)
     (f0 : FeatureState) (hv : ValidFeature f0) :
-    ValidFeature (featureReach isR isN reach f0) := by
-  rw [← featureReach_is_fixedpoint isR isN reach f0 hv]
-  exact reachStep_valid isR isN reach _
+    ValidFeature (featureReach isR isN reach f0) := by grind [featureReach_is_fixedpoint, reachStep_valid]
 
 /-- Fixed-point soundness for reactor: if any symbol reachable at the fixed point is a reactor
     trigger, then `hasReactor = true`. -/
@@ -449,12 +399,10 @@ theorem featureReach_closed_reactor (isR isN : SymId → Bool) (reach : FeatureS
     (hmem : s ∈ reach (featureReach isR isN reach f0)) (hR : isR s = true) :
     (featureReach isR isN reach f0).hasReactor = true := by
   have hfp := featureReach_is_fixedpoint isR isN reach f0 hv
-  have h1 := congrArg FeatureState.hasReactor hfp
-  simp only [reachStep] at h1
+  have h1 := congrArg FeatureState.hasReactor hfp; simp only [reachStep] at h1
   have hany : (reach (featureReach isR isN reach f0)).any isR = true :=
     List.any_eq_true.mpr ⟨s, hmem, hR⟩
-  rw [← h1, hany]
-  simp
+  simp_all
 
 /-- Fixed-point soundness for node: if any symbol reachable at the fixed point is a node trigger
     (`rt_acr_node_*`, `rt_acr_rmon_add`, or `rt_acr_rwatch_attach`), then `hasNode = true`
@@ -465,12 +413,8 @@ theorem featureReach_closed_node (isR isN : SymId → Bool) (reach : FeatureStat
     (featureReach isR isN reach f0).hasNode = true ∧
     (featureReach isR isN reach f0).hasReactor = true := by
   have hfp := featureReach_is_fixedpoint isR isN reach f0 hv
-  have h1 := congrArg FeatureState.hasNode hfp
-  simp only [reachStep] at h1
-  have hany : (reach (featureReach isR isN reach f0)).any isN = true :=
-    List.any_eq_true.mpr ⟨s, hmem, hN⟩
-  have hnode : (featureReach isR isN reach f0).hasNode = true := by
-    rw [← h1, hany]; simp
+  have h1 := congrArg FeatureState.hasNode hfp; simp only [reachStep] at h1
+  have hnode : (featureReach isR isN reach f0).hasNode = true := by grind
   exact ⟨hnode, featureReach_valid isR isN reach f0 hv hnode⟩
 
 /-- Helper: every bounded step stays below any pre-fixed point `g >= f0`. -/
@@ -500,20 +444,13 @@ theorem descriptor_featureReach_always_top (isR isN : SymId → Bool)
     (reach : FeatureState → List SymId) (ch : List String) (stockNodeRef : Bool) :
     featureReach isR isN reach (initialFeature (.descriptor ch) stockNodeRef) = FeatureState.top ∧
     featureTarget (.descriptor ch)
-      (featureReach isR isN reach (initialFeature (.descriptor ch) stockNodeRef)) = ch := by
-  have hinit : initialFeature (.descriptor ch) stockNodeRef = FeatureState.top :=
-    descriptor_initial_top ch stockNodeRef
-  have hfp : featureReach isR isN reach FeatureState.top = FeatureState.top := by
-    simp [featureReach, featureReachFuel, reachStep_top]
-  rw [hinit, hfp]
-  exact ⟨rfl, featureTarget_full_unchanged (.descriptor ch)⟩
+      (featureReach isR isN reach (initialFeature (.descriptor ch) stockNodeRef)) = ch := by trivial
 
 /-- Stock node builtin roots always converge immediately to `top`. -/
 theorem stockNodeRef_featureReach_top (isR isN : SymId → Bool)
     (reach : FeatureState → List SymId) (tk : TargetKind) :
     featureReach isR isN reach (initialFeature tk true) = FeatureState.top := by
-  rw [stockNodeRef_initial_top]
-  simp [featureReach, featureReachFuel, reachStep_top]
+  simp_all [featureReach, featureReachFuel, reachStep_top, stockNodeRef_initial_top]
 
 /-- Pure-actor closed image: if no symbol reached at `bot` triggers reactor or node,
     `featureReach` stays at `bot` (both `acr-no-reactor` and `acr-no-node` active). -/
@@ -522,11 +459,7 @@ theorem featureReach_no_triggers_stays_bot (isR isN : SymId → Bool)
     (hnoR : (reach FeatureState.bot).any isR = false)
     (hnoN : (reach FeatureState.bot).any isN = false) :
     featureReach isR isN reach FeatureState.bot = FeatureState.bot := by
-  have hstep : reachStep isR isN reach FeatureState.bot = FeatureState.bot := by
-    dsimp only [reachStep]
-    rw [hnoR, hnoN]
-    rfl
-  simp [featureReach, featureReachFuel, hstep]
+  simp_all [FeatureState.bot, featureReach, featureReachFuel, reachStep]
 
 /-! ### 1.3 Concrete Executable Call-Graph Worklist (Discharging `MonoReach`) -/
 
@@ -604,9 +537,7 @@ theorem concreteReach_featureReach_optimal (G : CallGraph) (roots : List SymId) 
     reachStep isR isN (concreteReach G roots steps) fp = fp ∧
     (∀ g, FeatureState.le f0 g →
       reachStep isR isN (concreteReach G roots steps) g = g → FeatureState.le fp g) :=
-  ⟨featureReach_valid isR isN _ f0 hv,
-   featureReach_is_fixedpoint isR isN _ f0 hv,
-   fun g h0g hg => featureReach_least_fixedpoint isR isN _ (concreteReach_mono G roots steps) f0 g h0g hg⟩
+  by simp_all [concreteReach_mono, featureReach_is_fixedpoint, featureReach_least_fixedpoint, featureReach_valid]
 
 /-! ### 1.4 ASM Syscall Leaf Pruning (`xa-acr-prune-asm-leaves`, `src/xa_acr_driver.aln:702`) -/
 
@@ -643,11 +574,7 @@ theorem pruneAsm_drops_unvisited_leaf (leaves visited : List String) (keep : Boo
     (hne : nm ≠ "rt_acr_signal_return_failed")
     (hleaf : leaves.contains nm = true) (hvis : visited.contains nm = false) :
     pruneAsmLeaves leaves visited keep (.lbl nm :: .inst op :: rest) =
-      pruneAsmLeaves leaves visited false rest := by
-  rw [pruneAsmLeaves]
-  simp only [hne, ↓reduceIte, hleaf, hvis]
-  rw [pruneAsmLeaves]
-  rfl
+      pruneAsmLeaves leaves visited false rest := by simp_all [pruneAsmLeaves]
 
 /-- Visited optional syscall leaves and their instructions are retained. -/
 theorem pruneAsm_keeps_visited_leaf (leaves visited : List String) (keep : Bool)
@@ -655,11 +582,7 @@ theorem pruneAsm_keeps_visited_leaf (leaves visited : List String) (keep : Bool)
     (hne : nm ≠ "rt_acr_signal_return_failed")
     (hleaf : leaves.contains nm = true) (hvis : visited.contains nm = true) :
     pruneAsmLeaves leaves visited keep (.lbl nm :: .inst op :: rest) =
-      .lbl nm :: .inst op :: pruneAsmLeaves leaves visited true rest := by
-  rw [pruneAsmLeaves]
-  simp only [hne, ↓reduceIte, hleaf, hvis]
-  rw [pruneAsmLeaves]
-  rfl
+      .lbl nm :: .inst op :: pruneAsmLeaves leaves visited true rest := by simp_all [pruneAsmLeaves]
 
 /-- Core non-leaf labels (such as `rt_acr_ctx_switch`) are always retained, even if a preceding
     unvisited leaf turned `keep = false`. -/
@@ -667,11 +590,7 @@ theorem pruneAsm_keeps_nonleaf (leaves visited : List String) (keep : Bool)
     (nm op : String) (rest : List AsmItem)
     (hne : nm ≠ "rt_acr_signal_return_failed") (hleaf : leaves.contains nm = false) :
     pruneAsmLeaves leaves visited keep (.lbl nm :: .inst op :: rest) =
-      .lbl nm :: .inst op :: pruneAsmLeaves leaves visited true rest := by
-  rw [pruneAsmLeaves]
-  simp only [hne, ↓reduceIte, hleaf]
-  rw [pruneAsmLeaves]
-  rfl
+      .lbl nm :: .inst op :: pruneAsmLeaves leaves visited true rest := by simp_all [pruneAsmLeaves]
 
 /-- The local label `"rt_acr_signal_return_failed"` inherits the enclosing stub's `keep` flag
     (dropped inside an unvisited `rt_acr_sys_rt_sigreturn`, kept inside a visited one). -/
@@ -679,8 +598,7 @@ theorem pruneAsm_sigreturn_local_inherits_keep (leaves visited : List String) (k
     (rest : List AsmItem) :
     pruneAsmLeaves leaves visited keep (.lbl "rt_acr_signal_return_failed" :: rest) =
       if keep then .lbl "rt_acr_signal_return_failed" :: pruneAsmLeaves leaves visited keep rest
-      else pruneAsmLeaves leaves visited keep rest := by
-  cases keep <;> simp [pruneAsmLeaves]
+      else pruneAsmLeaves leaves visited keep rest := by simp [pruneAsmLeaves]
 
 /-- No unvisited optional syscall leaf label ever appears in the pruned ASM output. -/
 theorem pruneAsm_unvisited_leaf_absent (leaves visited : List String) (nm : String)
@@ -843,8 +761,7 @@ def derefsSlots (mode : SpecMode) (f : FeatureState) (a : RtAct) : Bool :=
     `derefsSlots` returns `false` across every action (matching the audited `acr-no-reactor` gates
     at `src/xa_acr_runtime_sched.aln:839, 862, 900, 1080, 2838` for `:1120` `oa_i = pdl_i = 0`). -/
 theorem noReactor_never_derefs_null_slots (f : FeatureState) (hr : f.hasReactor = false)
-    (a : RtAct) : derefsSlots .specialized f a = false := by
-  simp [derefsSlots, hr]
+    (a : RtAct) : derefsSlots .specialized f a = false := by simp_all [derefsSlots]
 
 /-- Feature-indexed reachability predicate on `RtAct` (connected to `xa-acr-feature-reach` via
     `featureReach_actInSeen_implies_actReachable` under `ManifestComplete`). -/
@@ -1054,7 +971,6 @@ theorem obsEq_refl (s : RtState) : RtState.obsEq s s := rfl
 private theorem obsEq_featureRtInv {f : FeatureState} {s1 s2 : RtState}
     (heq : RtState.obsEq s1 s2) (hinv : FeatureRtInv f s1) : FeatureRtInv f s2 := by
   cases s1; cases s2
-  simp only [RtState.obsEq, RtState.mk.injEq] at heq
   obtain ⟨rfl, rfl, rfl, rfl, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩ := heq
   exact hinv
 
@@ -1145,12 +1061,10 @@ theorem noReactor_slots_unallocated_reachable (f : FeatureState) (hr : f.hasReac
   induction hreach with
   | init => rfl
   | @step s0 s1 a obs _ hstep ih =>
-    unfold stepRt at hstep
-    split at hstep
+    unfold stepRt at hstep; split at hstep
     · cases hstep
     · simp only [Option.some.injEq] at hstep
-      have h1 : (stepRtRaw .specialized f s0 a).1 = s1 := congrArg Prod.fst hstep
-      rw [← h1]
+      have h1 : (stepRtRaw .specialized f s0 a).1 = s1 := congrArg Prod.fst hstep; rw [<- h1]
       cases a <;> simp only [stepRtRaw, hr, Bool.not_false, Bool.not_true,
         beq_self_eq_true, Bool.true_and, Bool.true_or, ↓reduceIte] <;>
         repeat (first | split | rfl | exact ih)
@@ -1195,8 +1109,7 @@ private theorem bisim_step_same (f : FeatureState) (s : RtState) (a : RtAct)
     · obtain ⟨hrm, hrw, hpc⟩ := hinv.2 hn
       cases a <;> simp [stepRtRaw, RtState.obsEq, hr, hn, hrm, hrw, hpc]
     · cases a <;> simp [stepRtRaw, RtState.obsEq, hr, hn]
-  · have haf := Bool.eq_false_iff.mpr ha
-    simp [stepRt, haf, StepObsEq]
+  . have haf := Bool.eq_false_iff.mpr ha; simp [stepRt, haf, StepObsEq]
 
 /-- Exact single-step observational bisimulation across all 14 `acr-no-reactor` and 4 `acr-no-node`
     sites: whenever `RtState.obsEq s1 s2` and `FeatureRtInv f s1`, `.specialized` and `.portable`
@@ -1214,13 +1127,10 @@ theorem bisim_step (f : FeatureState) (s1 s2 : RtState) (a : RtAct)
         (stepRtRaw .portable f { s1 with slotsAlloc := false } a).1 ∧
       (stepRtRaw .portable f s2 a).2 =
         (stepRtRaw .portable f { s1 with slotsAlloc := false } a).2 := by
-      rw [RtState.obsEq] at heq
-      rw [heq]
-      exact h2
+      rw [heq] <;> omega
     exact ⟨Eq.trans h1.1 (Eq.trans hsame.1 h2'.1.symm),
            Eq.trans h1.2 (Eq.trans hsame.2 h2'.2.symm)⟩
-  · have haf := Bool.eq_false_iff.mpr ha
-    simp [stepRt, haf, StepObsEq]
+  . have haf := Bool.eq_false_iff.mpr ha; simp [stepRt, haf, StepObsEq]
 
 /-- Multi-step bisimulation from any `obsEq` pair satisfying `FeatureRtInv f`. -/
 theorem bisim_run_from (f : FeatureState) (hv : ValidFeature f) :
@@ -1266,8 +1176,7 @@ theorem bisim_trace (f : FeatureState) (hv : ValidFeature f) (tr : List RtAct) :
 /-- Exact observation-log equality corollary for `bisim_trace`. -/
 theorem bisim_trace_obs_eq (f : FeatureState) (hv : ValidFeature f) (tr : List RtAct) :
     runRtObs .specialized f RtState.init tr = runRtObs .portable f RtState.init tr := by
-  have h := bisim_trace f hv tr
-  unfold runRtObs
+  have h := bisim_trace f hv tr; unfold runRtObs
   cases hr1 : runRt .specialized f RtState.init tr with
   | none =>
     cases hr2 : runRt .portable f RtState.init tr with
@@ -1277,8 +1186,7 @@ theorem bisim_trace_obs_eq (f : FeatureState) (hv : ValidFeature f) (tr : List R
     cases hr2 : runRt .portable f RtState.init tr with
     | none => rw [hr1, hr2] at h; exact h.elim
     | some q2 =>
-      rw [hr1, hr2] at h
-      simp [h.2]
+      rw [hr1, hr2] at h; simp [h.2]
 
 /-- Specialized corollary for closed actor-only images (`acr-no-reactor` + `acr-no-node`). -/
 theorem bisim_actor_only_trace (tr : List RtAct) :
@@ -1294,8 +1202,7 @@ theorem bisim_reactor_only_trace (tr : List RtAct) :
 
 /-- Unconditional exact identity when both features are enabled (`FeatureState.top`). -/
 theorem bisim_full_unconditional (s : RtState) (a : RtAct) :
-    stepRt .specialized FeatureState.top s a = stepRt .portable FeatureState.top s a := by
-  cases a <;> simp [stepRt, stepRtRaw, actReachable, FeatureState.top]
+    stepRt .specialized FeatureState.top s a = stepRt .portable FeatureState.top s a := by rfl
 
 /-- In an `acr-no-node` image, remote `rt_acr_send` produces the exact portable catchable error
     (`fatalNoPeer`), leaving state unchanged. -/
@@ -1369,9 +1276,7 @@ theorem noReactor_claimWake_never_2 (f : FeatureState) (hr : f.hasReactor = fals
   · intro s' k hk
     simp only [stepRt, stepRtRaw, actReachable, hr, hne2, Bool.not_true, Bool.false_eq_true,
       Bool.and_false, ↓reduceIte] at hk
-    split at hk <;> simp only [Option.some.injEq, Prod.mk.injEq, RtObs.wakeClaimed.injEq] at hk
-    · obtain ⟨_, rfl⟩ := hk; decide
-    · obtain ⟨_, rfl⟩ := hk; decide
+    split at hk <;> simp only [Option.some.injEq, Prod.mk.injEq, RtObs.wakeClaimed.injEq] at hk <;> omega
 
 /-- In an `acr-no-reactor` image, `rt_acr_signal_worker` never invokes `rt_acr_reactor_kick_worker`. -/
 theorem noReactor_signalWorker_never_kicks_reactor (f : FeatureState) (hr : f.hasReactor = false)
@@ -1383,8 +1288,7 @@ theorem noReactor_signalWorker_never_kicks_reactor (f : FeatureState) (hr : f.ha
   · simp [stepRt, stepRtRaw, actReachable, hr, hinv.1]
   · intro s' obs hk
     simp only [stepRt, stepRtRaw, actReachable, hr, hinv.1, Bool.not_true, Bool.false_eq_true,
-      Bool.and_false, ↓reduceIte] at hk
-    split at hk <;> simp only [Option.some.injEq, Prod.mk.injEq] at hk <;> obtain ⟨rfl, _⟩ := hk <;> rfl
+      Bool.and_false, reduceIte] at hk <;> grind
 
 /-- In an `acr-no-reactor` image, idle slab/cap reclamation always sees `epfd = -1` and never
     yields early for epoll events. -/
@@ -1528,24 +1432,19 @@ private theorem runRtGraph_bisim_from
     ∀ (tr : List RtAct) (s1 s2 : RtState), RtState.obsEq s1 s2 → FeatureRtInv fp s1 →
       RunObsEq (runRtGraph tm seen .specialized fp s1 tr)
                (runRtGraph tm seen .portable fp s2 tr) := by
-  intro fp seen tr
-  have hvfp : ValidFeature fp := featureReach_valid isR isN reach f0 hv
+  intro fp seen tr; have hvfp : ValidFeature fp := featureReach_valid isR isN reach f0 hv
   induction tr with
   | nil =>
-    intro s1 s2 heq _
-    exact ⟨heq, rfl⟩
+    intro s1 s2 heq _ <;> trivial
   | cons a rest ih =>
-    intro s1 s2 heq hinv
-    simp only [runRtGraph]
-    by_cases hseen : actInSeen tm seen a = true
+    intro s1 s2 heq hinv; simp only [runRtGraph]; by_cases hseen : actInSeen tm seen a = true
     · have hact : actReachable fp a = true :=
         featureReach_actInSeen_implies_actReachable tm isR isN reach f0 hv hmc a hseen
       have hstSpec : stepRtGraph tm seen .specialized fp s1 a = stepRt .specialized fp s1 a := by
         simp [stepRtGraph, stepRt, hseen, hact]
       have hstPort : stepRtGraph tm seen .portable fp s2 a = stepRt .portable fp s2 a := by
         simp [stepRtGraph, stepRt, hseen, hact]
-      rw [hstSpec, hstPort]
-      have hst := bisim_step fp s1 s2 a heq hinv
+      rw [hstSpec, hstPort]; have hst := bisim_step fp s1 s2 a heq hinv
       cases hs1 : stepRt .specialized fp s1 a with
       | none =>
         cases hs2 : stepRt .portable fp s2 a with
@@ -1558,8 +1457,7 @@ private theorem runRtGraph_bisim_from
           rw [hs1, hs2] at hst
           obtain ⟨heq1, hobs1⟩ := hst
           have hinv1 := step_preserves_featureRtInv .specialized fp hvfp hinv hs1
-          have hrec := ih p1.1 p2.1 heq1 hinv1
-          dsimp only
+          have hrec := ih p1.1 p2.1 heq1 hinv1; dsimp only
           cases hr1 : runRtGraph tm seen .specialized fp p1.1 rest with
           | none =>
             cases hr2 : runRtGraph tm seen .portable fp p2.1 rest with
@@ -1603,8 +1501,7 @@ theorem featureReach_sound_bisim_trace
     cases hr2 : runRtGraph tm seen .portable fp RtState.init tr with
     | none => rw [hr1, hr2] at hrun; exact hrun.elim
     | some q2 =>
-      rw [hr1, hr2] at hrun
-      simp [hrun.2]
+      rw [hr1, hr2] at hrun; simp [hrun.2]
 
 /-- End-to-end soundness instantiated on any concrete finite `CallGraph` and compilation target:
     combines `initialFeature_valid`, `concreteReach_featureReach_optimal`, and
@@ -1743,8 +1640,7 @@ theorem mut2_model_control_omit_nonprefix_node_trigger_leaks_on_exit :
     runRtGraph mutTriggerSyms (reach fpBad) .portable fpBad RtState.init tr =
       some ({ RtState.init with rmonHead := 0, purgedRmon := 1 }, [.silent, .silent]) ∧
     runRtGraph mutTriggerSyms (reach fpGood) .specialized fpGood RtState.init tr =
-      runRtGraph mutTriggerSyms (reach fpGood) .portable fpGood RtState.init tr := by
-  decide
+      runRtGraph mutTriggerSyms (reach fpGood) .portable fpGood RtState.init tr := by decide +kernel
 
 end TreeShakeSafety
 
@@ -1836,8 +1732,7 @@ private theorem encBytes_lt : ∀ (bs : Bytes), encBytes bs < 4294967296 ^ bs.le
       Nat.mul_le_mul_left 4294967296 hcs
     have hpow : 4294967296 ^ (cs.length + 1) = 4294967296 * 4294967296 ^ cs.length := by
       rw [Nat.pow_succ, Nat.mul_comm]
-    simp only [encBytes, List.length_cons, hpow]
-    omega
+    simp only [encBytes, List.length_cons, hpow] <;> omega
 
 /-- Helper: `encBytes` is injective on equal-length `Bytes` lists. -/
 private theorem encBytes_inj : ∀ {xs ys : Bytes},
@@ -1862,16 +1757,11 @@ theorem every_fixedHash_collides (H : FixedHash) : HashCollision H.digest := by
   let N : Nat := 4294967296 ^ 32
   let f : Nat → Nat := fun i => encBytes (H.digest (List.replicate i 'a'))
   have hf : ∀ i, i < N + 1 → f i < N := by
-    intro i _
-    have hlt := encBytes_lt (H.digest (List.replicate i 'a'))
-    rw [H.fixedLen] at hlt
-    exact hlt
+    intro i _; have hlt := encBytes_lt (H.digest (List.replicate i 'a'))
+    rw [H.fixedLen] at hlt <;> omega
   obtain ⟨i, j, _, _, hij, hfeq⟩ := php_nat N f hf
   refine ⟨List.replicate i 'a', List.replicate j 'a', ?_, ?_⟩
-  · intro heq
-    have hlen := congrArg List.length heq
-    simp at hlen
-    exact hij hlen
+  . simp_all
   · exact encBytes_inj (by rw [H.fixedLen, H.fixedLen]) hfeq
 
 /-- Regression guard corollary: global `¬ HashCollision H.digest` is provably uninhabited for
@@ -2013,16 +1903,14 @@ private theorem digit_char_inj {a b : Nat} (ha : a < 10) (hb : b < 10)
 
 /-- Helper: `natDecRev` is never empty. -/
 private theorem natDecRev_ne_nil (n : Nat) : natDecRev n ≠ [] := by
-  unfold natDecRev
-  split <;> simp
+  grind [natDecRev]
 
 /-- `natDecRev` is injective on `Nat`. -/
 theorem natDecRev_inj : ∀ n m : Nat, natDecRev n = natDecRev m → n = m := by
   intro n
   induction n using Nat.strongRecOn with
   | ind n ih =>
-    intro m heq
-    rw [natDecRev.eq_def n, natDecRev.eq_def m] at heq
+    intro m heq; rw [natDecRev.eq_def n, natDecRev.eq_def m] at heq
     by_cases hn : n < 10 <;> by_cases hm : m < 10
     · simp only [hn, hm, ↓reduceDIte, List.cons.injEq, and_true] at heq
       exact digit_char_inj hn hm heq
@@ -2079,9 +1967,7 @@ theorem lookupOpt_delOpt_same (m : OptMap) (k : String) :
     | mk k' v' =>
       by_cases h : k' = k
       · subst h; simp only [delOpt, List.filter_cons, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]; exact ih
-      · have hb : (k' != k) = true := bne_iff_ne.mpr h
-        simp only [delOpt, List.filter_cons, hb, ↓reduceIte, lookupOpt, h]
-        exact ih
+      . simp_all [delOpt, lookupOpt]
 
 /-- Looking up `k2 ≠ k1` after `delOpt m k1` is unchanged. -/
 theorem lookupOpt_delOpt_other (m : OptMap) {k1 k2 : String} (hne : k2 ≠ k1) :
@@ -2095,43 +1981,26 @@ theorem lookupOpt_delOpt_other (m : OptMap) {k1 k2 : String} (hne : k2 ≠ k1) :
       · subst h1
         have h12 : k' ≠ k2 := Ne.symm hne
         simp only [delOpt, List.filter_cons, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte,
-          lookupOpt, h12]
-        exact ih
-      · have hb : (k' != k1) = true := bne_iff_ne.mpr h1
-        by_cases h2 : k' = k2
+          lookupOpt, h12] <;> trivial
+      . have hb : (k' != k1) = true := bne_iff_ne.mpr h1; by_cases h2 : k' = k2
         · subst h2; simp only [delOpt, List.filter_cons, hb, ↓reduceIte, lookupOpt]
-        · simp only [delOpt, List.filter_cons, hb, ↓reduceIte, lookupOpt, h2]
-          exact ih
+        . simp only [delOpt, List.filter_cons, hb, reduceIte, lookupOpt, h2]; exact ih
 
 /-- Looking up `k` after `putOpt m k v` returns `some v`. -/
 theorem lookupOpt_putOpt_same (m : OptMap) (k v : String) :
-    lookupOpt (putOpt m k v) k = some v := by
-  simp [putOpt, lookupOpt]
+    lookupOpt (putOpt m k v) k = some v := by simp [lookupOpt, putOpt]
 
 /-- Looking up `k2 ≠ k1` after `putOpt m k1 v` returns `lookupOpt m k2`. -/
 theorem lookupOpt_putOpt_other (m : OptMap) {k1 k2 : String} (v : String) (hne : k2 ≠ k1) :
-    lookupOpt (putOpt m k1 v) k2 = lookupOpt m k2 := by
-  simp [putOpt, lookupOpt, Ne.symm hne, lookupOpt_delOpt_other m hne]
+    lookupOpt (putOpt m k1 v) k2 = lookupOpt m k2 := by grind [lookupOpt, putOpt, lookupOpt_delOpt_other]
 
 /-- Deleting the same key twice is idempotent. -/
 theorem delOpt_idem (m : OptMap) (k : String) :
-    delOpt (delOpt m k) k = delOpt m k := by
-  induction m with
-  | nil => rfl
-  | cons kv rest ih =>
-    cases kv with
-    | mk k' v' =>
-      by_cases h : k' = k
-      · subst h; simp only [delOpt, List.filter_cons, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]; exact ih
-      · have hb : (k' != k) = true := bne_iff_ne.mpr h
-        simp only [delOpt, List.filter_cons, hb, ↓reduceIte]
-        exact congrArg (List.cons (k', v')) ih
+    delOpt (delOpt m k) k = delOpt m k := by simp [delOpt]
 
 /-- Deleting `k` after `putOpt m k v` equals `delOpt m k`. -/
 theorem delOpt_putOpt_same (m : OptMap) (k v : String) :
-    delOpt (putOpt m k v) k = delOpt m k := by
-  simp only [putOpt, delOpt, List.filter_cons, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
-  exact delOpt_idem m k
+    delOpt (putOpt m k v) k = delOpt m k := by simp [delOpt, putOpt]
 
 /-- Deleting two distinct keys commutes. -/
 theorem delOpt_comm (m : OptMap) (k1 k2 : String) :
@@ -2142,16 +2011,11 @@ theorem delOpt_comm (m : OptMap) (k1 k2 : String) :
     cases kv with
     | mk k' v' =>
       by_cases h1 : k' = k1 <;> by_cases h2 : k' = k2
-      · subst h1; subst h2
-        rfl
-      · subst h1
-        have hb2 : (k' != k2) = true := bne_iff_ne.mpr h2
-        simp only [delOpt, List.filter_cons, bne_self_eq_false, hb2, Bool.false_eq_true, ↓reduceIte]
-        exact ih
-      · subst h2
-        have hb1 : (k' != k1) = true := bne_iff_ne.mpr h1
-        simp only [delOpt, List.filter_cons, bne_self_eq_false, hb1, Bool.false_eq_true, ↓reduceIte]
-        exact ih
+      . simp_all
+      . subst h1; have hb2 : (k' != k2) = true := bne_iff_ne.mpr h2
+        simp only [delOpt, List.filter_cons, bne_self_eq_false, hb2, Bool.false_eq_true, reduceIte] <;> trivial
+      . subst h2; have hb1 : (k' != k1) = true := bne_iff_ne.mpr h1
+        simp only [delOpt, List.filter_cons, bne_self_eq_false, hb1, Bool.false_eq_true, reduceIte] <;> trivial
       · have hb1 : (k' != k1) = true := bne_iff_ne.mpr h1
         have hb2 : (k' != k2) = true := bne_iff_ne.mpr h2
         simp only [delOpt, List.filter_cons, hb1, hb2, ↓reduceIte]
@@ -2271,8 +2135,7 @@ theorem tlsScopeDigest_inj (H : FixedHash) {s1 s2 h1 h2 a1 a2 : String} {p1 p2 :
       (tlsScopeHashInputs H s1 h1 p1 t1 a1)
       (tlsScopeHashInputs H s2 h2 p2 t2 a2) := by
   rcases hash_eq_or_local_collision H heq with hin | hcol
-  · dsimp only [tlsScopeDigestBody] at hin
-    simp only [List.append_assoc] at hin
+  . dsimp only [tlsScopeDigestBody] at hin; simp only [List.append_assoc] at hin
     have hdom : ("alien-http-pool-tls-scope-v1".toList).length =
         ("alien-http-pool-tls-scope-v1".toList).length := rfl
     have ⟨_, r1⟩ := fixed_append_inj hdom hin
@@ -2308,18 +2171,18 @@ theorem tlsScopeDigest_inj (H : FixedHash) {s1 s2 h1 h2 a1 a2 : String} {p1 p2 :
 theorem normalizeTls_lookup_sni (host : String) (topts : OptMap) (alpn : String) :
     lookupOpt (normalizeTlsScopeOpts host topts alpn) "sni" =
       some (lookupOptOr topts "sni" host) := by
-  simp [normalizeTlsScopeOpts, lookupOpt_canonize, lookupOpt_putOpt_other, lookupOpt_putOpt_same]
+  simp_all [normalizeTlsScopeOpts, lookupOpt_canonize, lookupOpt_putOpt_other, lookupOpt_putOpt_same]
 
 /-- Looking up `"alpn"` in `normalizeTlsScopeOpts` returns `some alpn`. -/
 theorem normalizeTls_lookup_alpn (host : String) (topts : OptMap) (alpn : String) :
     lookupOpt (normalizeTlsScopeOpts host topts alpn) "alpn" = some alpn := by
-  simp [normalizeTlsScopeOpts, lookupOpt_canonize, lookupOpt_putOpt_other, lookupOpt_putOpt_same]
+  simp_all [normalizeTlsScopeOpts, lookupOpt_canonize, lookupOpt_putOpt_other, lookupOpt_putOpt_same]
 
 /-- Looking up `"insecure-skip-verify"` in `normalizeTlsScopeOpts` returns the canonical boolean. -/
 theorem normalizeTls_lookup_insec (host : String) (topts : OptMap) (alpn : String) :
     lookupOpt (normalizeTlsScopeOpts host topts alpn) "insecure-skip-verify" =
       some (if lookupOptOr topts "insecure-skip-verify" "false" == "true" then "true" else "false") := by
-  simp [normalizeTlsScopeOpts, lookupOpt_canonize, lookupOpt_putOpt_same]
+  simp_all [normalizeTlsScopeOpts, lookupOpt_canonize, lookupOpt_putOpt_same]
 
 /-- Looking up any security option `k ∉ {"session-ticket", "timeout-ms", "sni", "alpn",
     "insecure-skip-verify"}` (such as `"pin"`, `"ca-pem"`, `"client-cert-pem"`, `"client-key-pem"`)
@@ -2328,9 +2191,7 @@ theorem normalizeTls_lookup_security_opt (host : String) (topts : OptMap) (alpn 
     (h1 : k ≠ "session-ticket") (h2 : k ≠ "timeout-ms") (h3 : k ≠ "sni")
     (h4 : k ≠ "alpn") (h5 : k ≠ "insecure-skip-verify") :
     lookupOpt (normalizeTlsScopeOpts host topts alpn) k = lookupOpt topts k := by
-  simp [normalizeTlsScopeOpts, lookupOpt_canonize,
-    lookupOpt_putOpt_other _ _ h5, lookupOpt_putOpt_other _ _ h4, lookupOpt_putOpt_other _ _ h3,
-    lookupOpt_delOpt_other _ h2, lookupOpt_delOpt_other _ h1]
+  simp_all [normalizeTlsScopeOpts, lookupOpt_canonize, lookupOpt_delOpt_other, lookupOpt_putOpt_other]
 
 /-- Unconditional invariance (zero collision-resistance assumption): `tlsScopeDigest` is
     unchanged by inserting or modifying `'session-ticket`. -/
@@ -2375,8 +2236,7 @@ theorem tlsScopeDigest_alpn_isolated (H : FixedHash) (scheme host : String) (por
   intro heq
   rcases tlsScopeDigest_inj H heq with ⟨_, _, _, hnorm⟩ | hcol
   · have hl := congrArg (fun m => lookupOpt m "alpn") hnorm
-    rw [normalizeTls_lookup_alpn, normalizeTls_lookup_alpn] at hl
-    exact hne (Option.some.inj hl)
+    rw [normalizeTls_lookup_alpn, normalizeTls_lookup_alpn] at hl <;> simp_all
   · exact hcr hcol
 
 /-- Localized collision-extraction isolation for `'sni`: differing effective SNI values produce
@@ -2392,8 +2252,7 @@ theorem tlsScopeDigest_sni_isolated (H : FixedHash) (scheme host : String) (port
   intro heq
   rcases tlsScopeDigest_inj H heq with ⟨_, _, _, hnorm⟩ | hcol
   · have hl := congrArg (fun m => lookupOpt m "sni") hnorm
-    rw [normalizeTls_lookup_sni, normalizeTls_lookup_sni] at hl
-    exact hne (Option.some.inj hl)
+    rw [normalizeTls_lookup_sni, normalizeTls_lookup_sni] at hl <;> simp_all
   · exact hcr hcol
 
 /-- Localized collision-extraction isolation for `'pin`: differing pin policies produce distinct
@@ -2515,14 +2374,10 @@ theorem dial_disjoint_from_legacy (H : FixedHash) (s1 ip1 : String) (p1 : Nat)
     dialOriginKey H s1 ip1 p1 auth part t1 cap ≠ legacyOriginKey H s2 host2 p2 t2 := by
   intro heq
   rcases hs2 with rfl | rfl | rfl | rfl
-  · have hhd := congrArg List.head? heq
-    simp [dialOriginKey, legacyOriginKey] at hhd
-  · have hhd := congrArg List.head? heq
-    simp [dialOriginKey, legacyOriginKey] at hhd
-  · have hhd := congrArg List.head? heq
-    simp [dialOriginKey, legacyOriginKey] at hhd
-  · have hhd := congrArg List.head? heq
-    simp [dialOriginKey, legacyOriginKey] at hhd
+  . simp_all [dialOriginKey, legacyOriginKey]
+  . simp_all [dialOriginKey, legacyOriginKey]
+  . simp_all [dialOriginKey, legacyOriginKey]
+  . simp_all [dialOriginKey, legacyOriginKey]
 
 /-- Full 7-component localized collision-extraction reduction for `dialOriginKey`: equal pinned
     pool keys imply either ALL 7 components `(scheme, dial-ip, port, authority, partition-key,
@@ -2537,14 +2392,12 @@ theorem dialOriginKey_inj (H : FixedHash)
     CollisionIn H.digest
       (dialHashInputs H s1 ip1 p1 a1 pk1 t1 c1)
       (dialHashInputs H s2 ip2 p2 a2 pk2 t2 c2) := by
-  dsimp only [dialOriginKey] at heq
   have hlen : (H.digest (dialOriginKeyBody H s1 ip1 p1 a1 pk1 t1 c1)).length =
     (H.digest (dialOriginKeyBody H s2 ip2 p2 a2 pk2 t2 c2)).length := by
     rw [H.fixedLen, H.fixedLen]
   have ⟨_, hinner⟩ := fixed_append_inj_right hlen heq
   rcases hash_eq_or_local_collision H hinner with hin | hcol
-  · dsimp only [dialOriginKeyBody] at hin
-    simp only [List.append_assoc] at hin
+  . dsimp only [dialOriginKeyBody] at hin; simp only [List.append_assoc] at hin
     have ⟨_, r1⟩ := fixed_append_inj (rfl : ("alien-http-pool-dial-v1".toList).length = _) hin
     have ⟨r2, hs⟩ := hash_append_inj H r1
     rcases hs with hs | hcol
@@ -2604,9 +2457,7 @@ theorem dial_diff_partition_disjoint (H : FixedHash)
     (hne : pk1 ≠ pk2) :
     dialOriginKey H s1 ip1 p1 a1 pk1 t1 c1 ≠ dialOriginKey H s2 ip2 p2 a2 pk2 t2 c2 := by
   intro heq
-  rcases dialOriginKey_inj H heq with h | hcol
-  · exact hne h.2.2.2.2.1
-  · exact hcr hcol
+  rcases dialOriginKey_inj H heq with h | hcol <;> simp_all
 
 /-- Zero cross-vhost coalescing (localized collision-extraction form): differing `authority`
     produces distinct pool keys unless `H.digest` collides on their finite `dialHashInputs`. -/
@@ -2618,9 +2469,7 @@ theorem dial_diff_authority_disjoint (H : FixedHash)
     (hne : a1 ≠ a2) :
     dialOriginKey H s1 ip1 p1 a1 pk1 t1 c1 ≠ dialOriginKey H s2 ip2 p2 a2 pk2 t2 c2 := by
   intro heq
-  rcases dialOriginKey_inj H heq with h | hcol
-  · exact hne h.2.2.2.1
-  · exact hcr hcol
+  rcases dialOriginKey_inj H heq with h | hcol <;> simp_all
 
 /-- Zero cross-IP coalescing (localized collision-extraction form): differing `dial-ip` produces
     distinct pool keys unless `H.digest` collides on their finite `dialHashInputs`. -/
@@ -2632,9 +2481,7 @@ theorem dial_diff_ip_disjoint (H : FixedHash)
     (hne : ip1 ≠ ip2) :
     dialOriginKey H s1 ip1 p1 a1 pk1 t1 c1 ≠ dialOriginKey H s2 ip2 p2 a2 pk2 t2 c2 := by
   intro heq
-  rcases dialOriginKey_inj H heq with h | hcol
-  · exact hne h.2.1
-  · exact hcr hcol
+  rcases dialOriginKey_inj H heq with h | hcol <;> simp_all
 
 /-- Zero cross-port coalescing (localized collision-extraction form): differing `port` produces
     distinct pool keys unless `H.digest` collides on their finite `dialHashInputs`. -/
@@ -2646,9 +2493,7 @@ theorem dial_diff_port_disjoint (H : FixedHash)
     (hne : p1 ≠ p2) :
     dialOriginKey H s1 ip1 p1 a1 pk1 t1 c1 ≠ dialOriginKey H s2 ip2 p2 a2 pk2 t2 c2 := by
   intro heq
-  rcases dialOriginKey_inj H heq with h | hcol
-  · exact hne h.2.2.1
-  · exact hcr hcol
+  rcases dialOriginKey_inj H heq with h | hcol <;> simp_all
 
 /-- Zero cross-scheme coalescing (localized collision-extraction form): differing `scheme` produces
     distinct pool keys unless `H.digest` collides on their finite `dialHashInputs`. -/
@@ -2660,9 +2505,7 @@ theorem dial_diff_scheme_disjoint (H : FixedHash)
     (hne : s1 ≠ s2) :
     dialOriginKey H s1 ip1 p1 a1 pk1 t1 c1 ≠ dialOriginKey H s2 ip2 p2 a2 pk2 t2 c2 := by
   intro heq
-  rcases dialOriginKey_inj H heq with h | hcol
-  · exact hne h.1
-  · exact hcr hcol
+  rcases dialOriginKey_inj H heq with h | hcol <;> simp_all
 
 /-- Zero cross-cap coalescing (localized collision-extraction form): differing `max-response-bytes`
     cap produces distinct pool keys unless `H.digest` collides on their finite `dialHashInputs`. -/
@@ -2674,9 +2517,7 @@ theorem dial_diff_cap_disjoint (H : FixedHash)
     (hne : c1 ≠ c2) :
     dialOriginKey H s1 ip1 p1 a1 pk1 t1 c1 ≠ dialOriginKey H s2 ip2 p2 a2 pk2 t2 c2 := by
   intro heq
-  rcases dialOriginKey_inj H heq with h | hcol
-  · exact hne h.2.2.2.2.2.2
-  · exact hcr hcol
+  rcases dialOriginKey_inj H heq with h | hcol <;> simp_all
 
 /-- Helper: localized collision-freeness over `dialHashInputs` implies localized
     collision-freeness over the nested `tlsScopeHashInputs` for `"https"` and `"h2"`. -/
@@ -2804,15 +2645,7 @@ def pinnedEffectiveTlsOpts (stripTicket : Bool) (poolBase dialOpts : OptMap)
 theorem pinned_strips_pool_and_dial_ticket (poolBase dialOpts : OptMap)
     (authHost alpn : String) :
     lookupOpt (pinnedEffectiveTlsOpts true poolBase dialOpts authHost none alpn)
-      "session-ticket" = none := by
-  unfold pinnedEffectiveTlsOpts
-  simp only [↓reduceIte]
-  split
-  · rw [lookupOpt_putOpt_other _ _ (by decide : "session-ticket" ≠ "alpn"),
-        lookupOpt_putOpt_other _ _ (by decide : "session-ticket" ≠ "sni"),
-        lookupOpt_delOpt_same]
-  · rw [lookupOpt_putOpt_other _ _ (by decide : "session-ticket" ≠ "sni"),
-        lookupOpt_delOpt_same]
+      "session-ticket" = none := by grind [pinnedEffectiveTlsOpts, lookupOpt_delOpt_same, lookupOpt_putOpt_other]
 
 /-- Ticket provenance invariant: in faithful `http-pool-request-pinned`, the `'session-ticket`
     offered on the wire is ALWAYS equal to `cachedOriginTicket` (the per-origin-key slot), never
@@ -2834,15 +2667,10 @@ theorem pinned_sets_sni_to_authority_host (poolBase dialOpts : OptMap)
   cases cachedOriginTicket with
   | none =>
     dsimp only
-    split
-    · rw [lookupOpt_putOpt_other _ _ (by decide : "sni" ≠ "alpn"), lookupOpt_putOpt_same]
-    · rw [lookupOpt_putOpt_same]
+    split <;> trivial
   | some t =>
-    dsimp only
     rw [lookupOpt_putOpt_other _ _ (by decide : "sni" ≠ "session-ticket")]
-    split
-    · rw [lookupOpt_putOpt_other _ _ (by decide : "sni" ≠ "alpn"), lookupOpt_putOpt_same]
-    · rw [lookupOpt_putOpt_same]
+    split <;> trivial
 
 /-- ASCII lowercase on one character. -/
 def asciiLowerChar (c : Char) : Char :=
@@ -2872,21 +2700,14 @@ def pinnedH1Headers (hdrs : OptMap) (auth : String) : OptMap :=
 /-- `stripHostHeaders` removes every caller header whose OWS-trimmed lowercase name is `"host"`. -/
 theorem stripHostHeaders_no_host (hdrs : OptMap) (k v : String)
     (hmem : (k, v) ∈ stripHostHeaders hdrs) : isHostHeaderName k = false := by
-  simp only [stripHostHeaders, List.mem_filter, Bool.not_eq_true'] at hmem
-  exact hmem.2
+  simp_all [stripHostHeaders]
 
 /-- In `pinnedH1Headers hdrs auth`, every header normalizing to `"host"` has exact name `"Host"`
     and exact value `auth` (no duplicate or spoofed `Host` header can survive). -/
 theorem pinnedH1Headers_unique_host (hdrs : OptMap) (auth k v : String)
     (hmem : (k, v) ∈ pinnedH1Headers hdrs auth) (hhost : isHostHeaderName k = true) :
     k = "Host" ∧ v = auth := by
-  simp only [pinnedH1Headers, List.mem_cons, Prod.mk.injEq] at hmem
-  rcases hmem with ⟨rfl, rfl⟩ | hrest
-  · exact ⟨rfl, rfl⟩
-  · exfalso
-    have hf := stripHostHeaders_no_host hdrs k v hrest
-    rw [hf] at hhost
-    cases hhost
+  grind [pinnedH1Headers, stripHostHeaders_no_host]
 
 /-! ### 2.5 Fail-Closed Input Validation (`http-ipv4-literal-p`, `http-authority-split`,
     `http-pool-dial-error`, `https-fetch-dial-impl`) -/
@@ -3065,7 +2886,7 @@ def httpsFetchDialValid (requireNonEmptySni : Bool) (dialIp : String) (port : In
 
 /-- Key fact behind pre-`MEDIUM-1`: `httpAuthoritySplit ""` returns `("", 0)`, which equals
     `(sni, 0)` when `sni = ""`! -/
-theorem authoritySplit_empty : httpAuthoritySplit "" = ("", 0) := by decide
+theorem authoritySplit_empty : httpAuthoritySplit "" = ("", 0) := by decide +kernel
 
 /-- Helper: decompose `httpPoolDialError = ""` top-down into the 6 common preconditions plus
     the remaining clear/TLS tail. -/
@@ -3080,7 +2901,6 @@ private theorem dialError_ok_common (poolTls : OptMap) (scheme : String) (d : Ht
     (d.partitionKey.toList.length ≤ 2048 && visibleP d.partitionKey) = true ∧
     ¬(d.maxResponseBytes < 0) := by
   unfold httpPoolDialError at hok
-  dsimp only at hok
   by_cases h1 : (scheme == "http" || scheme == "https" || scheme == "h2c" || scheme == "h2") = true
   · simp only [h1, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hok
     by_cases h2 : (decide (port > 0) && decide (port ≤ 65535)) = true
@@ -3101,34 +2921,23 @@ private theorem dialError_ok_common (poolTls : OptMap) (scheme : String) (d : Ht
             by_cases h6 : d.maxResponseBytes < 0
             · simp only [h6, ↓reduceIte] at hok; exact absurd hok (by decide)
             · exact ⟨h1, h2, h3, h4f, h5, h6⟩
-          · have h5f := Bool.eq_false_iff.mpr h5
-            simp only [h5f, Bool.not_false, ↓reduceIte] at hok; exact absurd hok (by decide)
-      · have h3f := Bool.eq_false_iff.mpr h3
-        simp only [h3f, Bool.not_false, ↓reduceIte] at hok; exact absurd hok (by decide)
-    · have h2f := Bool.eq_false_iff.mpr h2
-      simp only [h2f, Bool.not_false, ↓reduceIte] at hok; exact absurd hok (by decide)
-  · have h1f := Bool.eq_false_iff.mpr h1
-    simp only [h1f, Bool.not_false, ↓reduceIte] at hok; exact absurd hok (by decide)
+          . simp_all
+      . simp_all
+    . simp_all
+  . simp_all
 
 /-- Valid pinned dial implies `scheme` is one of `"http"`, `"https"`, `"h2c"`, `"h2"`. -/
 theorem dialError_ok_scheme (poolTls : OptMap) (scheme : String) (d : HttpPoolDial) (port : Int)
     (hok : httpPoolDialError poolTls scheme d port = "") :
     scheme = "http" ∨ scheme = "https" ∨ scheme = "h2c" ∨ scheme = "h2" := by
   have h1 := (dialError_ok_common poolTls scheme d port hok).1
-  simp only [Bool.or_eq_true, beq_iff_eq] at h1
-  rcases h1 with ((h | h) | h) | h
-  · exact Or.inl h
-  · exact Or.inr (Or.inl h)
-  · exact Or.inr (Or.inr (Or.inl h))
-  · exact Or.inr (Or.inr (Or.inr h))
+  simp only [Bool.or_eq_true, beq_iff_eq] at h1 <;> grind
 
 /-- Valid pinned dial implies `0 < port <= 65535`. -/
 theorem dialError_ok_port (poolTls : OptMap) (scheme : String) (d : HttpPoolDial) (port : Int)
     (hok : httpPoolDialError poolTls scheme d port = "") :
     port > 0 ∧ port ≤ 65535 := by
-  have h2 := (dialError_ok_common poolTls scheme d port hok).2.1
-  simp only [Bool.and_eq_true, decide_eq_true_eq] at h2
-  exact h2
+  have h2 := (dialError_ok_common poolTls scheme d port hok).2.1; simp_all
 
 /-- Valid pinned dial implies `dialIp` is a canonical IPv4 dotted quad. -/
 theorem dialError_ok_ipv4 (poolTls : OptMap) (scheme : String) (d : HttpPoolDial) (port : Int)
@@ -3144,23 +2953,19 @@ theorem dialError_ok_authority (poolTls : OptMap) (scheme : String) (d : HttpPoo
      Int.ofNat (httpAuthoritySplit d.authority).2 = port) := by
   have h4 := (dialError_ok_common poolTls scheme d port hok).2.2.2.1
   simp only [Bool.or_eq_false_iff, Bool.not_eq_false', beq_eq_false_iff_ne, Bool.or_eq_true,
-    beq_iff_eq] at h4
-  exact h4
+    beq_iff_eq] at h4 <;> omega
 
 /-- Valid pinned dial implies `partitionKey` is visible and at most 2,048 bytes. -/
 theorem dialError_ok_partition (poolTls : OptMap) (scheme : String) (d : HttpPoolDial) (port : Int)
     (hok : httpPoolDialError poolTls scheme d port = "") :
     d.partitionKey.toList.length ≤ 2048 ∧ visibleP d.partitionKey = true := by
-  have h5 := (dialError_ok_common poolTls scheme d port hok).2.2.2.2.1
-  simp only [Bool.and_eq_true, decide_eq_true_eq] at h5
-  exact h5
+  have h5 := (dialError_ok_common poolTls scheme d port hok).2.2.2.2.1; simp_all
 
 /-- Valid pinned dial implies non-negative `maxResponseBytes`. -/
 theorem dialError_ok_limit (poolTls : OptMap) (scheme : String) (d : HttpPoolDial) (port : Int)
     (hok : httpPoolDialError poolTls scheme d port = "") :
     d.maxResponseBytes ≥ 0 := by
-  have h6 := (dialError_ok_common poolTls scheme d port hok).2.2.2.2.2
-  omega
+  have h6 := (dialError_ok_common poolTls scheme d port hok).2.2.2.2.2; omega
 
 /-- TLS pinned dials (`"https"` or `"h2"`) reject bracketed IPv6 SNI authorities, require SNI to
     match the authority host, reject `'insecure-skip-verify != "false"`, and require explicit
@@ -3212,25 +3017,20 @@ theorem dialError_tls_rejects_bad_pin_even_with_ca (poolTls : OptMap) (scheme : 
     (hne : lookupOptOr (mergeOpts poolTls d.tlsOpts) "pin" "" ≠ "")
     (hlen : (lookupOptOr (mergeOpts poolTls d.tlsOpts) "pin" "").toList.length ≠ 32) :
     httpPoolDialError poolTls scheme d port ≠ "" := by
-  intro hok
-  have htr := (dialError_tls_security_invariants poolTls scheme d port hsch hok).2.2.2
-  rcases htr with h32 | ⟨h0, _⟩
-  · exact hlen h32
-  · exact hne h0
+  intro hok; have htr := (dialError_tls_security_invariants poolTls scheme d port hsch hok).2.2.2
+  simp_all
 
 /-- Faithful `https-fetch-dial-impl` ALWAYS rejects `sni = ""` before opening any socket. -/
 theorem httpsFetchDial_rejects_empty_sni (dialIp method path : String) (port : Int)
     (tlsOpts : OptMap) :
-    httpsFetchDialValid true dialIp port "" method path tlsOpts = false := by
-  simp [httpsFetchDialValid]
+    httpsFetchDialValid true dialIp port "" method path tlsOpts = false := by simp [httpsFetchDialValid]
 
 /-- Faithful `https-fetch-dial-impl` rejects any invalid HTTP request method or target
     (`request-target-ok-p`, `lib/acr_http_client.aln:347`). -/
 theorem httpsFetchDial_rejects_bad_request_target (dialIp sni method path : String) (port : Int)
     (tlsOpts : OptMap)
     (hbad : requestTargetOkP method (if path.toList.length > 0 then path else "/") = false) :
-    httpsFetchDialValid true dialIp port sni method path tlsOpts = false := by
-  simp [httpsFetchDialValid, hbad]
+    httpsFetchDialValid true dialIp port sni method path tlsOpts = false := by simp_all [httpsFetchDialValid]
 
 /-- Faithful `https-fetch-dial-impl` acceptance implies valid `request-target-ok-p`, canonical
     IPv4, valid port, non-empty DNS SNI without port/brackets, `'insecure-skip-verify = "false"`,
@@ -3251,9 +3051,7 @@ theorem httpsFetchDial_ok_invariants (dialIp : String) (port : Int) (sni method 
     decide_eq_true_eq, beq_iff_eq] at hok
   obtain ⟨⟨⟨⟨⟨⟨hrt, hip⟩, hport⟩, hlen⟩, hsp⟩, hinsec⟩, htrust⟩ := hok
   refine ⟨hrt, hip, hport, ?_, hsp, hinsec, htrust⟩
-  intro hempty
-  subst hempty
-  simp at hlen
+  intro hempty <;> simp_all
 
 /-! ### 2.6 Interleaved Coordinator Lease Machine & Fail-Closed Zero-Leak Recovery -/
 
@@ -3312,7 +3110,7 @@ def evalTlsConnect (wm : TlsWrapMode) (out : ConnectOutcome) : ConnectResult :=
 /-- `tls-connect-safe` NEVER unwinds: every failure outcome yields `failedNil`. -/
 theorem tlsConnectSafe_never_unwinds (out : ConnectOutcome) :
     evalTlsConnect .safe out ≠ .unwoundThrow := by
-  cases out <;> simp [evalTlsConnect]
+  unfold evalTlsConnect; split <;> simp_all
 
 /-- `tls-connect-safe` maps every failure outcome (`out.isFail = true`) cleanly to `failedNil tkt`
     (with `tkt = none` for every non-`splitNil` failure). -/
@@ -3386,32 +3184,12 @@ private theorem count_erase_self_of_mem {α : Type} [DecidableEq α] {l : List �
     (h : a ∈ l) : (l.erase a).count a = l.count a - 1 := by
   induction l with
   | nil => cases h
-  | cons x xs ih =>
-    by_cases hxa : x = a
-    · subst hxa
-      simp [List.erase_cons_head, List.count_cons_self]
-    · have hmem : a ∈ xs := by
-        simp only [List.mem_cons] at h
-        rcases h with rfl | hxs
-        · exact absurd rfl hxa
-        · exact hxs
-      have hne : (x == a) = false := beq_false_of_ne hxa
-      simp only [List.erase_cons, hne, Bool.false_eq_true, ↓reduceIte, List.count_cons, Nat.add_zero]
-      exact ih hmem
+  | cons x xs ih => simp
 
 /-- Helper: erasing `a` leaves the count of any distinct element `b ≠ a` unchanged. -/
 private theorem count_erase_other {α : Type} [DecidableEq α] (l : List α) {a b : α}
     (hne : b ≠ a) : (l.erase a).count b = l.count b := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih =>
-    by_cases hxa : x = a
-    · subst hxa
-      have hne' : (x == b) = false := beq_false_of_ne (Ne.symm hne)
-      simp [List.erase_cons_head, List.count_cons, hne']
-    · have hne1 : (x == a) = false := beq_false_of_ne hxa
-      simp only [List.erase_cons, hne1, Bool.false_eq_true, ↓reduceIte, List.count_cons]
-      rw [ih]
+  simp_all
 
 /-- Coordinator lease conservation invariant: every origin's `active`, `h2Connecting`, and
     `h2Slots` counters match the exact multiset of tracked holder leases. -/
@@ -3437,15 +3215,10 @@ def effectiveBodyCap (cap0 : Int) : Nat :=
 /-- `effectiveBodyCap` is always strictly positive and bounded above by `16 MiB`. -/
 theorem effectiveBodyCap_bounds (cap0 : Int) :
     1 ≤ effectiveBodyCap cap0 ∧ effectiveBodyCap cap0 ≤ 16777216 := by
-  unfold effectiveBodyCap
-  split
-  · next h =>
-    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
-    omega
-  · decide
+  grind [effectiveBodyCap]
 
 /-- `max-response-bytes = 0` keeps the default 16 MiB reader bound (`HttpPoolDial` contract). -/
-theorem effectiveBodyCap_zero_default : effectiveBodyCap 0 = 16777216 := by decide
+theorem effectiveBodyCap_zero_default : effectiveBodyCap 0 = 16777216 := by decide +kernel
 
 /-- Coordinator `coord-checkout-h1` (`lib/acr_http_pool.aln:536-565`): denies checkouts when
     `closing = true`, reuses an idle connection (`idle - 1`, `active + 1`) when `idle > 0`, or
@@ -3473,19 +3246,15 @@ def coordCheckoutH1Fresh (st : PoolCoordSt) (k : Bytes) : PoolCoordSt :=
     fresh checkout. -/
 theorem coordCheckoutH1_preserves_inv (st : PoolCoordSt) (k : Bytes)
     (hinv : LeaseConservationInv st) : LeaseConservationInv (coordCheckoutH1 st k) := by
-  unfold coordCheckoutH1
-  split
+  unfold coordCheckoutH1; split
   · exact hinv
-  · intro k'
-    by_cases h : k' = k
-    · subst h
-      simp [upd_same, countLeaseH1, countLeaseH2Conn, countLeaseH2Stream, hinv k']
+  . intro k'; by_cases h : k' = k
+    . subst h; simp [upd_same, countLeaseH1, countLeaseH2Conn, countLeaseH2Stream, hinv k']
     · simp [upd_other _ _ h, countLeaseH1, countLeaseH2Conn, countLeaseH2Stream, Ne.symm h, hinv k']
 
 /-- `coordCheckoutH1` denies new H1 checkouts when `st.closing = true`. -/
 theorem coordCheckoutH1_closing_denied (st : PoolCoordSt) (k : Bytes) (hc : st.closing = true) :
-    coordCheckoutH1 st k = st := by
-  simp [coordCheckoutH1, hc]
+    coordCheckoutH1 st k = st := by simp_all [coordCheckoutH1]
 
 /-- Cache a new session ticket only when non-empty (matching `(fx> (len ticket) 0)` at
     `lib/acr_http_pool.aln:683, 711`). -/
@@ -3518,10 +3287,7 @@ def coordReleaseH1 (st : PoolCoordSt) (k : Bytes) (keepAlive : Bool) (newTicket 
 /-- Spurious/duplicate `coordReleaseH1` with `had-lease = false` is an exact no-op. -/
 theorem coordReleaseH1_no_lease_noop (st : PoolCoordSt) (k : Bytes) (ka : Bool)
     (tkt : Option String) (hno : st.leases.contains (.leaseH1 k) = false) :
-    coordReleaseH1 st k ka tkt = st := by
-  unfold coordReleaseH1
-  rw [hno]
-  rfl
+    coordReleaseH1 st k ka tkt = st := by simp_all [coordReleaseH1]
 
 /-- Full H1 fresh HTTPS request cycle (`coordCheckoutH1Fresh` -> `run-fresh-https` ->
     `coordReleaseH1`). Denies immediately when `st.closing = true`. If
@@ -3560,20 +3326,16 @@ def coordCheckoutH2Mux (st : PoolCoordSt) (k : Bytes) : PoolCoordSt :=
 /-- `coordCheckoutH2Connect` preserves `LeaseConservationInv` while the H2 connect is in-flight. -/
 theorem coordCheckoutH2Connect_preserves_inv (st : PoolCoordSt) (k : Bytes)
     (hinv : LeaseConservationInv st) : LeaseConservationInv (coordCheckoutH2Connect st k) := by
-  unfold coordCheckoutH2Connect
-  split
+  unfold coordCheckoutH2Connect; split
   · exact hinv
-  · intro k'
-    by_cases h : k' = k
-    · subst h
-      simp [upd_same, countLeaseH1, countLeaseH2Conn, countLeaseH2Stream, hinv k']
+  . intro k'; by_cases h : k' = k
+    . subst h; simp [upd_same, countLeaseH1, countLeaseH2Conn, countLeaseH2Stream, hinv k']
     · simp [upd_other _ _ h, countLeaseH1, countLeaseH2Conn, countLeaseH2Stream, Ne.symm h, hinv k']
 
 /-- `coordCheckoutH2Connect` denies new H2 checkouts when `st.closing = true`. -/
 theorem coordCheckoutH2Connect_closing_denied (st : PoolCoordSt) (k : Bytes)
     (hc : st.closing = true) :
-    coordCheckoutH2Connect st k = st := by
-  simp [coordCheckoutH2Connect, hc]
+    coordCheckoutH2Connect st k = st := by simp_all [coordCheckoutH2Connect]
 
 /-- Coordinator `coord-h2-register` failure path (`lib/acr_http_pool.aln:694-716`, `client = nil`)
     with faithful `had-lease` (`:700-704`), `closing` (`:700-708`), and non-empty ticket (`:711`)
@@ -3623,10 +3385,7 @@ def coordH2Done (st : PoolCoordSt) (k : Bytes) : PoolCoordSt :=
 /-- Spurious/duplicate `coordH2Done` with `had-lease = false` is an exact no-op. -/
 theorem coordH2Done_no_lease_noop (st : PoolCoordSt) (k : Bytes)
     (hno : st.leases.contains (.leaseH2Stream k) = false) :
-    coordH2Done st k = st := by
-  unfold coordH2Done
-  rw [hno]
-  rfl
+    coordH2Done st k = st := by simp_all [coordH2Done]
 
 /-- Coordinator graceful close initiation (`begin-close-origins`, `lib/acr_http_pool.aln:449-462`):
     sets `closing = true` and evicts idle connections while leaving in-flight leases untouched. -/
@@ -3671,14 +3430,10 @@ inductive CoordReachable : PoolCoordSt → Prop where
 private theorem coordReleaseH1_preserves_inv (st : PoolCoordSt) (k : Bytes) (ka : Bool)
     (tkt : Option String) (hinv : LeaseConservationInv st) :
     LeaseConservationInv (coordReleaseH1 st k ka tkt) := by
-  unfold coordReleaseH1
-  by_cases hhas : st.leases.contains (.leaseH1 k) = true
+  unfold coordReleaseH1; by_cases hhas : st.leases.contains (.leaseH1 k) = true
   · have hmem : PoolLease.leaseH1 k ∈ st.leases := by simpa [List.contains_eq_mem] using hhas
-    simp only [hhas, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-    intro k'
-    by_cases h : k' = k
-    · subst h
-      simp only [upd_same, countLeaseH1, countLeaseH2Conn, countLeaseH2Stream]
+    simp only [hhas, Bool.not_true, Bool.false_eq_true, reduceIte]; intro k'; by_cases h : k' = k
+    . subst h; simp only [upd_same, countLeaseH1, countLeaseH2Conn, countLeaseH2Stream]
       refine ⟨?_, ?_, ?_⟩
       · rw [(hinv k').1, countLeaseH1, count_erase_self_of_mem hmem]
       · rw [(hinv k').2.1, countLeaseH2Conn, count_erase_other _ (by intro heq; cases heq)]
@@ -3690,22 +3445,16 @@ private theorem coordReleaseH1_preserves_inv (st : PoolCoordSt) (k : Bytes) (ka 
       · rw [(hinv k').1, countLeaseH1, count_erase_other _ hne1]
       · rw [(hinv k').2.1, countLeaseH2Conn, count_erase_other _ (by intro heq; cases heq)]
       · rw [(hinv k').2.2, countLeaseH2Stream, count_erase_other _ (by intro heq; cases heq)]
-  · have hf := Bool.eq_false_iff.mpr hhas
-    simp only [hf, Bool.not_false, ↓reduceIte]
-    exact hinv
+  . simp_all
 
 /-- Helper: `coordH2RegisterFail` preserves `LeaseConservationInv` from ANY state. -/
 private theorem coordH2RegisterFail_preserves_inv (st : PoolCoordSt) (k : Bytes)
     (tkt : Option String) (hinv : LeaseConservationInv st) :
     LeaseConservationInv (coordH2RegisterFail st k tkt) := by
-  unfold coordH2RegisterFail
-  by_cases hhas : st.leases.contains (.leaseH2Conn k) = true
+  unfold coordH2RegisterFail; by_cases hhas : st.leases.contains (.leaseH2Conn k) = true
   · have hmem : PoolLease.leaseH2Conn k ∈ st.leases := by simpa [List.contains_eq_mem] using hhas
-    simp only [hhas, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-    intro k'
-    by_cases h : k' = k
-    · subst h
-      simp only [upd_same, countLeaseH1, countLeaseH2Conn, countLeaseH2Stream]
+    simp only [hhas, Bool.not_true, Bool.false_eq_true, reduceIte]; intro k'; by_cases h : k' = k
+    . subst h; simp only [upd_same, countLeaseH1, countLeaseH2Conn, countLeaseH2Stream]
       refine ⟨?_, ?_, ?_⟩
       · rw [(hinv k').1, countLeaseH1, count_erase_other _ (by intro heq; cases heq)]
       · rw [(hinv k').2.1, countLeaseH2Conn, count_erase_self_of_mem hmem]
@@ -3717,24 +3466,18 @@ private theorem coordH2RegisterFail_preserves_inv (st : PoolCoordSt) (k : Bytes)
       · rw [(hinv k').1, countLeaseH1, count_erase_other _ (by intro heq; cases heq)]
       · rw [(hinv k').2.1, countLeaseH2Conn, count_erase_other _ hne2]
       · rw [(hinv k').2.2, countLeaseH2Stream, count_erase_other _ (by intro heq; cases heq)]
-  · have hf := Bool.eq_false_iff.mpr hhas
-    simp only [hf, Bool.not_false, ↓reduceIte]
-    exact hinv
+  . simp_all
 
 /-- Standalone `coordH2RegisterOpen` preserves `LeaseConservationInv` from ANY state (across
     `had-lease = false`, `closing = true`, and normal open). -/
 theorem coordH2RegisterOpen_preserves_inv (st : PoolCoordSt) (k : Bytes)
     (newTicket : Option String) (hinv : LeaseConservationInv st) :
     LeaseConservationInv (coordH2RegisterOpen st k newTicket) := by
-  unfold coordH2RegisterOpen
-  by_cases hhas : st.leases.contains (.leaseH2Conn k) = true
+  unfold coordH2RegisterOpen; by_cases hhas : st.leases.contains (.leaseH2Conn k) = true
   · have hmem : PoolLease.leaseH2Conn k ∈ st.leases := by simpa [List.contains_eq_mem] using hhas
-    simp only [hhas, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-    split
-    · intro k'
-      by_cases h : k' = k
-      · subst h
-        simp only [upd_same, countLeaseH1, countLeaseH2Conn, countLeaseH2Stream]
+    simp only [hhas, Bool.not_true, Bool.false_eq_true, reduceIte]; split
+    . intro k'; by_cases h : k' = k
+      . subst h; simp only [upd_same, countLeaseH1, countLeaseH2Conn, countLeaseH2Stream]
         refine ⟨?_, ?_, ?_⟩
         · rw [(hinv k').1, countLeaseH1, count_erase_other _ (by intro heq; cases heq)]
         · rw [(hinv k').2.1, countLeaseH2Conn, count_erase_self_of_mem hmem]
@@ -3746,8 +3489,7 @@ theorem coordH2RegisterOpen_preserves_inv (st : PoolCoordSt) (k : Bytes)
         · rw [(hinv k').1, countLeaseH1, count_erase_other _ (by intro heq; cases heq)]
         · rw [(hinv k').2.1, countLeaseH2Conn, count_erase_other _ hne2]
         · rw [(hinv k').2.2, countLeaseH2Stream, count_erase_other _ (by intro heq; cases heq)]
-    · intro k'
-      by_cases h : k' = k
+    . intro k'; by_cases h : k' = k
       · subst h
         simp only [upd_same, countLeaseH1, countLeaseH2Conn, countLeaseH2Stream, List.count_cons]
         have h1 : (PoolLease.leaseH2Stream k' == PoolLease.leaseH1 k') = false :=
@@ -3775,21 +3517,15 @@ theorem coordH2RegisterOpen_preserves_inv (st : PoolCoordSt) (k : Bytes)
         · rw [(hinv k').1, countLeaseH1, count_erase_other _ (by intro heq; cases heq)]
         · rw [(hinv k').2.1, countLeaseH2Conn, count_erase_other _ hne2]
         · rw [(hinv k').2.2, countLeaseH2Stream, count_erase_other _ (by intro heq; cases heq)]
-  · have hf := Bool.eq_false_iff.mpr hhas
-    simp only [hf, Bool.not_false, ↓reduceIte]
-    exact hinv
+  . simp_all
 
 /-- Helper: `coordH2Done` preserves `LeaseConservationInv` from ANY state. -/
 private theorem coordH2Done_preserves_inv (st : PoolCoordSt) (k : Bytes)
     (hinv : LeaseConservationInv st) : LeaseConservationInv (coordH2Done st k) := by
-  unfold coordH2Done
-  by_cases hhas : st.leases.contains (.leaseH2Stream k) = true
+  unfold coordH2Done; by_cases hhas : st.leases.contains (.leaseH2Stream k) = true
   · have hmem : PoolLease.leaseH2Stream k ∈ st.leases := by simpa [List.contains_eq_mem] using hhas
-    simp only [hhas, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-    intro k'
-    by_cases h : k' = k
-    · subst h
-      simp only [upd_same, countLeaseH1, countLeaseH2Conn, countLeaseH2Stream]
+    simp only [hhas, Bool.not_true, Bool.false_eq_true, reduceIte]; intro k'; by_cases h : k' = k
+    . subst h; simp only [upd_same, countLeaseH1, countLeaseH2Conn, countLeaseH2Stream]
       refine ⟨?_, ?_, ?_⟩
       · rw [(hinv k').1, countLeaseH1, count_erase_other _ (by intro heq; cases heq)]
       · rw [(hinv k').2.1, countLeaseH2Conn, count_erase_other _ (by intro heq; cases heq)]
@@ -3801,9 +3537,7 @@ private theorem coordH2Done_preserves_inv (st : PoolCoordSt) (k : Bytes)
       · rw [(hinv k').1, countLeaseH1, count_erase_other _ (by intro heq; cases heq)]
       · rw [(hinv k').2.1, countLeaseH2Conn, count_erase_other _ (by intro heq; cases heq)]
       · rw [(hinv k').2.2, countLeaseH2Stream, count_erase_other _ hne3]
-  · have hf := Bool.eq_false_iff.mpr hhas
-    simp only [hf, Bool.not_false, ↓reduceIte]
-    exact hinv
+  . simp_all
 
 /-- Inductive step theorem: EVERY interleaved coordinator action (`CoordAct`) preserves
     `LeaseConservationInv`, including `closing` denial, idle H1 reuse, H2 multiplexing,
@@ -3815,14 +3549,10 @@ theorem stepCoord_preserves_leaseConservation (st : PoolCoordSt) (a : CoordAct)
   | releaseH1 k ka tkt => exact coordReleaseH1_preserves_inv st k ka tkt hinv
   | checkoutH2Connect k => exact coordCheckoutH2Connect_preserves_inv st k hinv
   | checkoutH2Mux k =>
-    simp only [stepCoord]
-    unfold coordCheckoutH2Mux
-    split
+    simp only [stepCoord]; unfold coordCheckoutH2Mux; split
     · exact hinv
-    · intro k'
-      by_cases h : k' = k
-      · subst h
-        simp [upd_same, countLeaseH1, countLeaseH2Conn, countLeaseH2Stream, hinv k']
+    . intro k'; by_cases h : k' = k
+      . subst h; simp [upd_same, countLeaseH1, countLeaseH2Conn, countLeaseH2Stream, hinv k']
       · simp [upd_other _ _ h, countLeaseH1, countLeaseH2Conn, countLeaseH2Stream, Ne.symm h, hinv k']
   | h2RegisterFail k tkt => exact coordH2RegisterFail_preserves_inv st k tkt hinv
   | h2RegisterOpen k tkt => exact coordH2RegisterOpen_preserves_inv st k tkt hinv
@@ -3877,7 +3607,7 @@ def h2StreamFailurePolicy (detail : String) : String × Bool :=
 /-- Streaming response-cap exceedance resets only the offending H2 stream (`'ok`, no retry),
     preserving the shared multiplexed H2 connection for sibling streams. -/
 theorem h2_max_body_keeps_conn_healthy :
-    h2StreamFailurePolicy "response body exceeds max-body" = ("ok", false) := by decide
+    h2StreamFailurePolicy "response body exceeds max-body" = ("ok", false) := by decide +kernel
 
 /-- Zero lease leak on ANY failed H1 pinned HTTPS connect under `tls-connect-safe`:
     `active`, `h2Connecting`, `h2Slots`, `idle`, `ticket`, and `leases` are ALL restored to
@@ -3886,18 +3616,15 @@ theorem h1_safe_fail_zero_leak (st : PoolCoordSt) (k : Bytes) (out : ConnectOutc
     (keepAlive : Bool) (hf : out.isFail = true) :
     runPinnedH1Cycle .safe st k out keepAlive = st := by
   obtain ⟨tkt, hnil⟩ := tlsConnectSafe_fail_is_nil out hf
-  unfold runPinnedH1Cycle
-  cases hcl : st.closing
+  unfold runPinnedH1Cycle; cases hcl : st.closing
   · simp only [Bool.false_eq_true, ↓reduceIte, hnil]
     cases st with
     | mk origins leases closing =>
-      simp only at hcl
       subst hcl
       simp only [coordCheckoutH1Fresh, coordReleaseH1, Bool.false_eq_true, ↓reduceIte,
         List.contains_cons, beq_self_eq_true, Bool.true_or, Bool.not_true,
         upd_same, upd_upd, Nat.add_sub_cancel, Bool.false_and, List.erase_cons_head]
-      congr 1
-      exact upd_self origins k
+      congr 1; exact upd_self origins k
   · simp
 
 /-- Zero lease leak on ANY failed H2 pinned connect (including `throwBadCa`, `throwBadClientCert`,
@@ -3917,18 +3644,14 @@ theorem h2_safe_fail_zero_leak (st : PoolCoordSt) (k : Bytes) (out : ConnectOutc
     (st'.origins k).h2Connecting = (st.origins k).h2Connecting ∧
     (st'.origins k).h2Slots = (st.origins k).h2Slots := by
   obtain ⟨tkt, hnil⟩ := tlsConnectSafe_fail_is_nil out hf
-  dsimp only
-  unfold runPinnedH2Cycle
-  cases hcl : st.closing
+  unfold runPinnedH2Cycle; cases hcl : st.closing
   · simp only [Bool.false_eq_true, ↓reduceIte, hnil]
     cases st with
     | mk origins leases closing =>
-      simp only at hcl
       subst hcl
       simp [coordCheckoutH2Connect, coordH2RegisterFail, upd_same, upd_upd,
         List.erase_cons_head]
-      intro k' hne
-      rw [upd_other _ _ hne]
+      intro k' hne; rw [upd_other _ _ hne]
   · simp [hcl]
 
 /-- Exact state restoration when an H2 failure yields no ticket (`evalTlsConnect .safe out = .failedNil none`,
@@ -3937,18 +3660,15 @@ theorem h2_safe_fail_zero_leak (st : PoolCoordSt) (k : Bytes) (out : ConnectOutc
 theorem h2_safe_fail_no_ticket_exact (st : PoolCoordSt) (k : Bytes) (out : ConnectOutcome)
     (hnil : evalTlsConnect .safe out = .failedNil none) :
     runPinnedH2Cycle .safe st k out = st := by
-  unfold runPinnedH2Cycle
-  cases hcl : st.closing
+  unfold runPinnedH2Cycle; cases hcl : st.closing
   · simp only [Bool.false_eq_true, ↓reduceIte, hnil]
     cases st with
     | mk origins leases closing =>
-      simp only at hcl
       subst hcl
       simp only [coordCheckoutH2Connect, coordH2RegisterFail, Bool.false_eq_true, ↓reduceIte,
         List.contains_cons, beq_self_eq_true, Bool.true_or, Bool.not_true,
         upd_same, upd_upd, Nat.add_sub_cancel, List.erase_cons_head]
-      congr 1
-      exact upd_self origins k
+      congr 1; exact upd_self origins k
   · simp
 
 /-- Faithful `splitNil (some t)` behavior (`lib/acr_http_pool.aln:711-713, 1159-1160`): when
@@ -3961,11 +3681,8 @@ theorem h2_safe_splitNil_caches_own_ticket_zero_leak (st : PoolCoordSt) (k : Byt
     st'.leases = st.leases ∧
     (st'.origins k).h2Connecting = (st.origins k).h2Connecting ∧
     (∀ k', k' ≠ k → st'.origins k' = st.origins k') := by
-  dsimp only
-  simp [runPinnedH2Cycle, hopen, evalTlsConnect, coordCheckoutH2Connect, coordH2RegisterFail,
-    cacheNonEmptyTicket, ht, upd_same, upd_upd, List.erase_cons_head]
-  intro k' hne
-  rw [upd_other _ _ hne]
+  simp_all [cacheNonEmptyTicket, coordCheckoutH2Connect, coordH2RegisterFail, evalTlsConnect, runPinnedH2Cycle,
+      upd_other, upd_same, upd_upd]
 
 /-- Under `tls-connect-safe`, ANY H1 pinned cycle (success or failure) preserves `LeaseConservationInv`. -/
 theorem h1_safe_preserves_leaseConservation (st : PoolCoordSt) (k : Bytes) (out : ConnectOutcome)
@@ -3973,12 +3690,9 @@ theorem h1_safe_preserves_leaseConservation (st : PoolCoordSt) (k : Bytes) (out 
     LeaseConservationInv (runPinnedH1Cycle .safe st k out keepAlive) := by
   cases out with
   | ok r tkt =>
-    unfold runPinnedH1Cycle
-    cases hcl : st.closing
-    · simp only [Bool.false_eq_true, ↓reduceIte, evalTlsConnect]
-      apply coordReleaseH1_preserves_inv
-      intro k'
-      by_cases h : k' = k
+    unfold runPinnedH1Cycle; cases hcl : st.closing
+    . simp only [Bool.false_eq_true, reduceIte, evalTlsConnect]; apply coordReleaseH1_preserves_inv
+      intro k'; by_cases h : k' = k
       · subst h
         simp [coordCheckoutH1Fresh, hcl, upd_same, countLeaseH1, countLeaseH2Conn,
           countLeaseH2Stream, hinv k']
@@ -3997,8 +3711,7 @@ theorem h1_safe_preserves_leaseConservation (st : PoolCoordSt) (k : Bytes) (out 
 theorem h2_safe_preserves_leaseConservation (st : PoolCoordSt) (k : Bytes) (out : ConnectOutcome)
     (hinv : LeaseConservationInv st) :
     LeaseConservationInv (runPinnedH2Cycle .safe st k out) := by
-  unfold runPinnedH2Cycle
-  cases hcl : st.closing
+  unfold runPinnedH2Cycle; cases hcl : st.closing
   · simp only [Bool.false_eq_true, ↓reduceIte]
     have h1 := coordCheckoutH2Connect_preserves_inv st k hinv
     cases hres : evalTlsConnect .safe out with
@@ -4015,8 +3728,7 @@ theorem h1_safe_preserves_originsDrainedP (st : PoolCoordSt) (k : Bytes) (out : 
     originsDrainedP (runPinnedH1Cycle .safe st k out keepAlive) := by
   cases out with
   | ok r tkt =>
-    unfold runPinnedH1Cycle
-    cases hcl : st.closing
+    unfold runPinnedH1Cycle; cases hcl : st.closing
     · intro k'
       simp only [Bool.false_eq_true, ↓reduceIte, evalTlsConnect, coordCheckoutH1Fresh, hcl,
         coordReleaseH1, List.contains_cons, beq_self_eq_true, Bool.true_or, Bool.not_true,
@@ -4039,8 +3751,7 @@ theorem h2_safe_preserves_originsDrainedP (st : PoolCoordSt) (k : Bytes) (out : 
     originsDrainedP (runPinnedH2Cycle .safe st k out) := by
   cases out with
   | ok r tkt =>
-    unfold runPinnedH2Cycle
-    cases hcl : st.closing
+    unfold runPinnedH2Cycle; cases hcl : st.closing
     · intro k'
       simp only [Bool.false_eq_true, ↓reduceIte, evalTlsConnect, coordCheckoutH2Connect, hcl,
         coordH2RegisterAndFinish, coordH2RegisterOpen, coordH2Done, List.contains_cons,
@@ -4050,33 +3761,27 @@ theorem h2_safe_preserves_originsDrainedP (st : PoolCoordSt) (k : Bytes) (out : 
       · simp [upd_other _ _ heq]; exact hdr k'
     · simp [hdr]
   | alpnMismatch =>
-    have h := h2_safe_fail_zero_leak st k .alpnMismatch rfl
-    intro k'; by_cases heq : k' = k
+    have h := h2_safe_fail_zero_leak st k .alpnMismatch rfl; intro k'; by_cases heq : k' = k
     · subst heq; exact ⟨h.2.2.2.2.1 ▸ (hdr k').1, h.2.2.2.2.2.1 ▸ (hdr k').2.1, h.2.2.2.2.2.2 ▸ (hdr k').2.2⟩
     · rw [h.2.2.1 k' heq]; exact hdr k'
   | splitNil tkt =>
-    have h := h2_safe_fail_zero_leak st k (.splitNil tkt) rfl
-    intro k'; by_cases heq : k' = k
+    have h := h2_safe_fail_zero_leak st k (.splitNil tkt) rfl; intro k'; by_cases heq : k' = k
     · subst heq; exact ⟨h.2.2.2.2.1 ▸ (hdr k').1, h.2.2.2.2.2.1 ▸ (hdr k').2.1, h.2.2.2.2.2.2 ▸ (hdr k').2.2⟩
     · rw [h.2.2.1 k' heq]; exact hdr k'
   | connectNil =>
-    have h := h2_safe_fail_zero_leak st k .connectNil rfl
-    intro k'; by_cases heq : k' = k
+    have h := h2_safe_fail_zero_leak st k .connectNil rfl; intro k'; by_cases heq : k' = k
     · subst heq; exact ⟨h.2.2.2.2.1 ▸ (hdr k').1, h.2.2.2.2.2.1 ▸ (hdr k').2.1, h.2.2.2.2.2.2 ▸ (hdr k').2.2⟩
     · rw [h.2.2.1 k' heq]; exact hdr k'
   | throwBadCa =>
-    have h := h2_safe_fail_zero_leak st k .throwBadCa rfl
-    intro k'; by_cases heq : k' = k
+    have h := h2_safe_fail_zero_leak st k .throwBadCa rfl; intro k'; by_cases heq : k' = k
     · subst heq; exact ⟨h.2.2.2.2.1 ▸ (hdr k').1, h.2.2.2.2.2.1 ▸ (hdr k').2.1, h.2.2.2.2.2.2 ▸ (hdr k').2.2⟩
     · rw [h.2.2.1 k' heq]; exact hdr k'
   | throwBadClientCert =>
-    have h := h2_safe_fail_zero_leak st k .throwBadClientCert rfl
-    intro k'; by_cases heq : k' = k
+    have h := h2_safe_fail_zero_leak st k .throwBadClientCert rfl; intro k'; by_cases heq : k' = k
     · subst heq; exact ⟨h.2.2.2.2.1 ▸ (hdr k').1, h.2.2.2.2.2.1 ▸ (hdr k').2.1, h.2.2.2.2.2.2 ▸ (hdr k').2.2⟩
     · rw [h.2.2.1 k' heq]; exact hdr k'
   | throwWrongPin =>
-    have h := h2_safe_fail_zero_leak st k .throwWrongPin rfl
-    intro k'; by_cases heq : k' = k
+    have h := h2_safe_fail_zero_leak st k .throwWrongPin rfl; intro k'; by_cases heq : k' = k
     · subst heq; exact ⟨h.2.2.2.2.1 ▸ (hdr k').1, h.2.2.2.2.2.1 ▸ (hdr k').2.1, h.2.2.2.2.2.2 ▸ (hdr k').2.2⟩
     · rw [h.2.2.1 k' heq]; exact hdr k'
 
@@ -4087,8 +3792,7 @@ theorem h1_safe_updates_only_own_origin (st : PoolCoordSt) {keyA keyB : Bytes}
     (runPinnedH1Cycle .safe st keyA out keepAlive).origins keyB = st.origins keyB := by
   cases out with
   | ok r tkt =>
-    unfold runPinnedH1Cycle
-    cases hcl : st.closing
+    unfold runPinnedH1Cycle; cases hcl : st.closing
     · simp only [Bool.false_eq_true, ↓reduceIte, evalTlsConnect, coordCheckoutH1Fresh, hcl,
         coordReleaseH1, List.contains_cons, beq_self_eq_true, Bool.true_or, Bool.not_true,
         upd_upd, upd_other _ _ hne]
@@ -4107,8 +3811,7 @@ theorem h2_safe_updates_only_own_origin (st : PoolCoordSt) {keyA keyB : Bytes}
     (runPinnedH2Cycle .safe st keyA out).origins keyB = st.origins keyB := by
   cases out with
   | ok r tkt =>
-    unfold runPinnedH2Cycle
-    cases hcl : st.closing
+    unfold runPinnedH2Cycle; cases hcl : st.closing
     · simp only [Bool.false_eq_true, ↓reduceIte, evalTlsConnect, coordCheckoutH2Connect, hcl,
         coordH2RegisterAndFinish, coordH2RegisterOpen, coordH2Done, List.contains_cons,
         beq_self_eq_true, Bool.true_or, Bool.not_true, upd_upd, upd_other _ _ hne]
@@ -4148,14 +3851,12 @@ theorem cross_site_psk_never_shared (H : FixedHash)
     dial_diff_partition_disjoint H scheme scheme ip ip auth auth port port cap cap topts topts hcr hne
   have hB : (st1.origins keyB).ticket = none := by
     have h := h1_safe_updates_only_own_origin PoolCoordSt.init (Ne.symm hk) (.ok false (some tktA)) true
-    change ((runPinnedH1Cycle .safe PoolCoordSt.init keyA (.ok false (some tktA)) true).origins keyB).ticket = none
     rw [h]; rfl
   have hA : (st1.origins keyA).ticket = some tktA := by
     simp [st1, runPinnedH1Cycle, evalTlsConnect, coordCheckoutH1Fresh, coordReleaseH1,
       cacheNonEmptyTicket, htkt, PoolCoordSt.init, upd_same]
   refine ⟨hk, hA, hB, ?_⟩
-  rw [hB]
-  exact pinned_strips_pool_and_dial_ticket poolBase dialOpts authHost alpn
+  rw [hB]; exact pinned_strips_pool_and_dial_ticket poolBase dialOpts authHost alpn
 
 /-! ### 2.7 Pillar 2 Mutation Counterexamples (Matching Review Live PoCs) -/
 
@@ -4170,12 +3871,10 @@ theorem mut1_unguarded_tls_leaks_h1_lease (k : Bytes) :
   refine ⟨?_, ?_, ?_, ?_⟩
   · simp [runPinnedH1Cycle, evalTlsConnect, coordCheckoutH1Fresh, upd_same, PoolCoordSt.init,
       OriginPoolSt.empty]
-  · intro hdr
-    have h0 := (hdr k).1
+  . intro hdr; have h0 := (hdr k).1
     simp [runPinnedH1Cycle, evalTlsConnect, coordCheckoutH1Fresh, upd_same, PoolCoordSt.init,
       OriginPoolSt.empty] at h0
-  · rw [h1_safe_fail_zero_leak PoolCoordSt.init k .throwBadCa false rfl]
-    rfl
+  . rw [h1_safe_fail_zero_leak PoolCoordSt.init k .throwBadCa false rfl]; rfl
   · exact h1_safe_preserves_originsDrainedP PoolCoordSt.init k .throwBadCa false init_originsDrainedP
 
 /-- Mutation 1 for H2 (pre-`HIGH-1`): unguarded `acr-tls-connect-opts` throws on bad `'ca-pem` in
@@ -4189,12 +3888,10 @@ theorem mut1_unguarded_tls_leaks_h2_lease (k : Bytes) :
   refine ⟨?_, ?_, ?_, ?_⟩
   · simp [runPinnedH2Cycle, evalTlsConnect, coordCheckoutH2Connect, upd_same, PoolCoordSt.init,
       OriginPoolSt.empty]
-  · intro hdr
-    have h0 := (hdr k).2.1
+  . intro hdr; have h0 := (hdr k).2.1
     simp [runPinnedH2Cycle, evalTlsConnect, coordCheckoutH2Connect, upd_same, PoolCoordSt.init,
       OriginPoolSt.empty] at h0
-  · rw [h2_safe_fail_no_ticket_exact PoolCoordSt.init k .throwBadCa rfl]
-    rfl
+  . rw [h2_safe_fail_no_ticket_exact PoolCoordSt.init k .throwBadCa rfl]; rfl
   · exact h2_safe_preserves_originsDrainedP PoolCoordSt.init k .throwBadCa init_originsDrainedP
 
 /-- Mutation 2 (pre-`MEDIUM-1`): omitting `(fx> (len sni) 0)` in `https-fetch-dial-impl` ACCEPTS
@@ -4202,7 +3899,7 @@ theorem mut1_unguarded_tls_leaks_h2_lease (k : Bytes) :
 theorem mut2_omit_nonempty_sni_accepts_empty :
     httpsFetchDialValid false "127.0.0.1" 8443 "" "GET" "/" [("ca-pem", "CERT-DATA")] = true ∧
     httpsFetchDialValid true "127.0.0.1" 8443 "" "GET" "/" [("ca-pem", "CERT-DATA")] = false := by
-  decide
+  decide +kernel
 
 /-- Mutation 3 (pre-`LOW-1`): omitting `(del to 'session-ticket)` in `http-pool-request-pinned`
     offers a pool-default `'session-ticket` ("TKT-SITE-A") across distinct `partition-key`s even
@@ -4213,8 +3910,7 @@ theorem mut3_omit_del_ticket_leaks_cross_site :
     lookupOpt (pinnedEffectiveTlsOpts false poolBase [] "cdn.example" none "http/1.1")
       "session-ticket" = some "TKT-SITE-A" ∧
     lookupOpt (pinnedEffectiveTlsOpts true poolBase [] "cdn.example" none "http/1.1")
-      "session-ticket" = none := by
-  decide
+      "session-ticket" = none := by decide +kernel
 
 end HttpPoolIsolationSafety
 
@@ -4259,8 +3955,7 @@ theorem wit_actor_only_specialization :
     let fp := featureReach testIsReactor testIsNode (concreteReach G [symMain] 4)
       (initialFeature tk false)
     fp = FeatureState.bot ∧
-    featureTarget tk fp = ["acr-no-node", "acr-no-reactor", "x86-64", "portable"] := by
-  decide
+    featureTarget tk fp = ["acr-no-node", "acr-no-reactor", "x86-64", "portable"] := by decide +kernel
 
 /-- Witness 2: TCP closed ELF graph (`main -> tcp_connect`) converges to
     `FeatureState.reactorOnly = ⟨true, false⟩`, keeping `"acr-no-node"` while enabling reactor. -/
@@ -4275,7 +3970,7 @@ theorem wit_tcp_reactor_specialization :
       (initialFeature tk false)
     fp = FeatureState.reactorOnly ∧
     featureTarget tk fp = ["acr-no-node", "x86-64", "portable"] := by
-  decide
+  decide +kernel
 
 /-- Witness 3: Distributed node closed ELF graph (`main -> node_connect`) converges to
     `FeatureState.top = ⟨true, true⟩` (automatically enabling `hasReactor = true`), leaving
@@ -4288,8 +3983,7 @@ theorem wit_node_full_specialization :
     let fp := featureReach testIsReactor testIsNode (concreteReach G [symMain] 4)
       (initialFeature tk false)
     fp = FeatureState.top ∧
-    featureTarget tk fp = ["aarch64", "portable"] := by
-  decide
+    featureTarget tk fp = ["aarch64", "portable"] := by decide +kernel
 
 /-- Witness 4: Two-rescan worst-case chain (`⟨false, false⟩ -> ⟨true, false⟩ -> ⟨true, true⟩`):
     probe 0 reaches a reactor trigger, probe 1 exposes a reactor-gated edge to a node trigger,
@@ -4305,8 +3999,7 @@ theorem wit_two_rescan_convergence :
     f1 = FeatureState.reactorOnly ∧
     f2 = FeatureState.top ∧
     f3 = f2 ∧
-    featureReach testIsReactor testIsNode r FeatureState.bot = FeatureState.top := by
-  decide
+    featureReach testIsReactor testIsNode r FeatureState.bot = FeatureState.top := by decide +kernel
 
 /-- Witness 5: Open-world descriptor targets (`--acr --lib`, Apple Mach-O, Android) NEVER
     specialize away reactor or node hooks, even on a pure actor-only call graph. -/
@@ -4316,8 +4009,7 @@ theorem wit_open_world_descriptor_never_prunes :
     let fp := featureReach testIsReactor testIsNode (concreteReach G [symMain] 4)
       (initialFeature tk false)
     fp = FeatureState.top ∧
-    featureTarget tk fp = ["acr-lib", "apple", "aarch64", "portable"] := by
-  decide
+    featureTarget tk fp = ["acr-lib", "apple", "aarch64", "portable"] := by decide +kernel
 
 /-- Witness 6: Concrete ASM leaf pruning drops unvisited `rt_acr_sys_eventfd2` and
     `rt_acr_sys_epoll_pwait` (plus local `rt_acr_signal_return_failed` inside unvisited
@@ -4334,8 +4026,7 @@ theorem wit_asm_leaf_pruning_actor_only :
        .lbl "rt_acr_worker_tramp", .inst "jmp"]
     pruneAsmLeaves leaves visited true ir =
       [.lbl "rt_acr_ctx_switch", .inst "ret",
-       .lbl "rt_acr_worker_tramp", .inst "jmp"] := by
-  decide
+       .lbl "rt_acr_worker_tramp", .inst "jmp"] := by rfl
 
 /-- Witness 7: End-to-end actor-only runtime trace exercising all passive polls, `oa_i`/`pdl_i`
     slot alloc (`:1120`), `pdl_i` fold into `min_dl` (`:862`), futex sleep/wake, idle reclaim,
@@ -4353,7 +4044,7 @@ theorem wit_actor_only_runtime_trace_bisim :
       runRtObs .portable FeatureState.bot RtState.init tr ∧
     (runRt .specialized FeatureState.bot RtState.init tr).map (fun p => { p.1 with slotsAlloc := false }) =
       (runRt .portable FeatureState.bot RtState.init tr).map (fun p => { p.1 with slotsAlloc := false }) := by
-  decide
+  decide +kernel
 
 /-- Witness 8: End-to-end reactor-only runtime trace with active epoll shard waiters (`smode = 2`,
     reactor kick `kind = 2`) plus remote `monitor`/`demonitor`: exact `.specialized == .portable`. -/
@@ -4363,8 +4054,7 @@ theorem wit_reactor_only_runtime_trace_bisim :
        .claimWake, .signalWorker 2, .reclaimIdleEpfd, .reclaimYield,
        .remoteSend, .remoteMonitor, .demonitor true, .reapActorCleanup]
     runRt .specialized FeatureState.reactorOnly RtState.init tr =
-      runRt .portable FeatureState.reactorOnly RtState.init tr := by
-  decide
+      runRt .portable FeatureState.reactorOnly RtState.init tr := by rfl
 
 /-- Witness 9: Canonical IPv4 literal validation (`http-ipv4-literal-p`) accepts canonical quads
     and rejects leading zeros, >255 octets, 3-octet, 5-octet, DNS names, and IPv6 literals. -/
@@ -4377,8 +4067,7 @@ theorem wit_ipv4_literal_validation :
     httpIpv4LiteralP "127.0.1" = false ∧
     httpIpv4LiteralP "1.2.3.4.5" = false ∧
     httpIpv4LiteralP "example.com" = false ∧
-    httpIpv4LiteralP "[::1]" = false := by
-  decide
+    httpIpv4LiteralP "[::1]" = false := by decide +kernel
 
 /-- Witness 10: Authority splitting (`http-authority-split`) handles host, host:port, bracketed
     IPv6, empty input, port 0, port 65536, leading-zero port, and CTL/space injection. -/
@@ -4391,7 +4080,7 @@ theorem wit_authority_split_cases :
     httpAuthoritySplit "cdn.example:65536" = ("", 0) ∧
     httpAuthoritySplit "cdn.example:080" = ("", 0) ∧
     httpAuthoritySplit "bad host:443" = ("", 0) := by
-  decide
+  decide +kernel
 
 /-- Witness 11: `httpPoolDialError` returns all 9 `ERR_POOL_*` codes fail-closed and `""` on
     valid HTTP, H2C, HTTPS (pin and CA), and H2 pinned dials. -/
@@ -4413,7 +4102,7 @@ theorem wit_dial_error_matrix :
     httpPoolDialError [] "h2c" { dOk with tlsOpts := [] } 8443 = "" ∧
     httpPoolDialError [] "https" dOk 8443 = "" ∧
     httpPoolDialError [] "h2" { dOk with tlsOpts := [("ca-pem", "CERT")] } 8443 = "" := by
-  decide
+  decide +kernel
 
 /-- Witness 12: `stripHostHeaders` and `pinnedH1Headers` drop caller-supplied `"Host"`, `"host"`,
     and `" HOST "` headers and install only the pinned authority. -/
@@ -4421,24 +4110,21 @@ theorem wit_strip_host_headers :
     let hdrs : OptMap :=
       [("Host", "evil.test"), ("X-Trace", "1"), (" host ", "spoof.test"), ("HOST", "dup.test")]
     stripHostHeaders hdrs = [("X-Trace", "1")] ∧
-    pinnedH1Headers hdrs "cdn.example:8443" = [("Host", "cdn.example:8443"), ("X-Trace", "1")] := by
-  decide
+    pinnedH1Headers hdrs "cdn.example:8443" = [("Host", "cdn.example:8443"), ("X-Trace", "1")] := by decide +kernel
 
 private theorem natDec_8443 : natDec 8443 = ['8', '4', '4', '3'] := by
   unfold natDec
   rw [natDecRev.eq_def 8443]; simp only [show ¬(8443 < 10) by decide, ↓reduceDIte]
   rw [natDecRev.eq_def 844]; simp only [show ¬(844 < 10) by decide, ↓reduceDIte]
   rw [natDecRev.eq_def 84]; simp only [show ¬(84 < 10) by decide, ↓reduceDIte]
-  rw [natDecRev.eq_def 8]; simp only [show (8 < 10) by decide, ↓reduceDIte]
-  decide
+  rw [natDecRev.eq_def 8]; simp only [show (8 < 10) by decide, reduceDIte] <;> rfl
 
 private theorem natDec_4096 : natDec 4096 = ['4', '0', '9', '6'] := by
   unfold natDec
   rw [natDecRev.eq_def 4096]; simp only [show ¬(4096 < 10) by decide, ↓reduceDIte]
   rw [natDecRev.eq_def 409]; simp only [show ¬(409 < 10) by decide, ↓reduceDIte]
   rw [natDecRev.eq_def 40]; simp only [show ¬(40 < 10) by decide, ↓reduceDIte]
-  rw [natDecRev.eq_def 4]; simp only [show (4 < 10) by decide, ↓reduceDIte]
-  decide
+  rw [natDecRev.eq_def 4]; simp only [show (4 < 10) by decide, reduceDIte] <;> rfl
 
 /-- Witness 13: Concrete browser Site-A vs Site-B PSK non-sharing trace computed with ACTUAL
     `dialOriginKey concreteHash32` outputs (real `FixedHash` instance, zero hand-written mock
@@ -4465,10 +4151,7 @@ theorem wit_site_a_vs_site_b_psk_isolation :
     offeredToB = none ∧
     offeredToA = some "ACT1-SITE-A" ∧
     (st1.origins keyA).active = 0 ∧
-    (st1.origins keyB).active = 0 := by
-  dsimp only [dialOriginKey, dialOriginKeyBody, dialTlsDigest, tlsScopeDigest, tlsScopeDigestBody]
-  rw [natDec_8443, natDec_4096]
-  decide +kernel
+    (st1.origins keyB).active = 0 := by decide +kernel
 
 /-- Witness 13b (machine-checked non-vacuity of `¬ CollisionIn`): proves directly by kernel
     reduction that `concreteHash32.digest` has ZERO collision across the concrete finite
@@ -4482,7 +4165,6 @@ theorem wit_site_a_vs_site_b_no_local_collision :
         "https://site-b.test" topts 4096) := by
   dsimp only [CollisionIn, dialHashInputs, dialOriginKeyBody, dialTlsHashInputs, dialTlsDigest,
     tlsScopeHashInputs, tlsScopeDigest, tlsScopeDigestBody]
-  rw [natDec_8443, natDec_4096]
   decide +kernel
 
 /-- Witness 13c (direct non-vacuous application of `cross_site_psk_never_shared`): applies the
@@ -4522,7 +4204,7 @@ theorem wit_bad_ca_fail_closed_recovery :
     (sH1Bad.origins k).active = 1 ∧ sH1Bad.leases = [.leaseH1 k] ∧
     (sH2Safe.origins k).h2Connecting = 0 ∧ sH2Safe.leases = [] ∧
     (sH2Bad.origins k).h2Connecting = 1 ∧ sH2Bad.leases = [.leaseH2Conn k] := by
-  decide
+  decide +kernel
 
 /-- Witness 15: Sequential H2 failure storm (`throwBadCa`, `throwBadClientCert`, `throwWrongPin`,
     `alpnMismatch`, `splitNil (some "TKT-SPLIT")`, `connectNil`) under `tls-connect-safe` leaves
@@ -4537,8 +4219,7 @@ theorem wit_h2_failure_storm_zero_leak :
     (stFinal.origins k).h2Connecting = 0 ∧
     (stFinal.origins k).h2Slots = 0 ∧
     (stFinal.origins k).ticket = some "TKT-SPLIT" ∧
-    stFinal.leases = [] := by
-  decide
+    stFinal.leases = [] := by decide +kernel
 
 /-- Witness 16: Interleaved coordinator trace exercising H1 checkout + keep-alive release + idle
     reuse, spurious duplicate release (`had-lease = false`), H2 connect + open + mux + done,
@@ -4557,8 +4238,7 @@ theorem wit_interleaved_coord_lease_conservation :
     (stFinal.origins k).h2Slots = 0 ∧
     (stFinal.origins k).ticket = some "TKT-2" ∧
     stFinal.closing = true ∧
-    stFinal.leases = [] := by
-  decide
+    stFinal.leases = [] := by decide +kernel
 
 end TreeShakePoolWitnesses
 

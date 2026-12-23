@@ -310,9 +310,7 @@ private theorem fmod_eq_emod_pos (a b : Int) (hb : 0 ≤ b) : Int.fmod a b = a %
 private theorem span_ok_iff (n pos k : Int) :
     xaoa_chk_span_ok_typed n pos k = true ↔
       0 ≤ n ∧ 0 ≤ pos ∧ pos ≤ n ∧ 0 ≤ k ∧ k ≤ n - pos := by
-  unfold xaoa_chk_span_ok_typed
-  simp only [Bool.and_eq_true, decide_eq_true_eq]
-  constructor <;> intro h <;> omega
+  grind [xaoa_chk_span_ok_typed]
 
 private theorem not_bang_eq_true {b : Bool} (h : ¬ (!b) = true) : b = true := by
   cases b with | true => rfl | false => exact False.elim (h rfl)
@@ -337,12 +335,7 @@ private theorem u32le_nonneg (buf : List Int) (pos : Int) : 0 ≤ xaoa_chk_u32le
 theorem xaoa_header_rejects_truncated_or_bad_magic (hdr : List Int) (total_len : Int)
     (h : total_len < 124 ∨ xaoa_chk_magic_p_typed hdr = false) :
     xaoa_chk_header_rc_typed hdr total_len = -1 := by
-  unfold xaoa_chk_header_rc_typed
-  rcases h with hlt | hmag
-  · simp only [hlt, ↓reduceDIte]
-  · split
-    · rfl
-    · simp only [hmag, Bool.not_false, ↓reduceDIte]
+  grind [xaoa_chk_header_rc_typed, xaoa_chk_magic_p_typed]
 
 /-- 2. Header validator rejects reserved flag bits 10..31 (`flags < 0` or `flags > 1023`; bits 6..9 carry the per-unit
     runtime-variant facts) with exact code `-2`. -/
@@ -364,13 +357,7 @@ theorem xaoa_header_rejects_nonzero_legacy_slots_11_12 (hdr : List Int) (total_l
     (hfl : xaoa_chk_flags_ok_p_typed (xaoa_chk_u32le_typed hdr 4) = true)
     (hrel : xaoa_chk_u32le_typed hdr 48 ≠ 0 ∨ xaoa_chk_u32le_typed hdr 52 ≠ 0) :
     xaoa_chk_header_rc_typed hdr total_len = -3 := by
-  unfold xaoa_chk_header_rc_typed
-  have h1 : ¬ (total_len < 124) := by omega
-  have h3 : ((!(decide (xaoa_chk_u32le_typed hdr 48 = 0))) ||
-             (!(decide (xaoa_chk_u32le_typed hdr 52 = 0)))) = true := by
-    simp only [Bool.or_eq_true, Bool.not_eq_true', decide_eq_false_iff_not]
-    exact hrel
-  simp only [h1, hmag, Bool.not_true, Bool.false_eq_true, ↓reduceDIte, hfl, h3]
+  grind [xaoa_chk_flags_ok_p_typed, xaoa_chk_header_rc_typed, xaoa_chk_magic_p_typed, xaoa_chk_u32le_typed]
 
 /-- 4. Header acceptance guarantees magic `"XAOA"`, flags `0..1023`, zeroed legacy slots 11 & 12,
     non-empty `obj_id`, 25B `dspan` / 16B `xrel2` framing, and exact payload length sum. -/
@@ -503,10 +490,7 @@ theorem xaoa_xrel2_rejects_local_eff_outside_half_open
     (hloc : 2147483648 ≤ tid)
     (hout : (tid % 536870912) + addend < aoff ∨ aoff + alen ≤ (tid % 536870912) + addend) :
     xaoa_chk_xrel2_rec_rc_typed psec pkind flags poff tid addend psec_len is_a64 nsyms tsec_len aoff alen ≠ 0 := by
-  intro h0
-  obtain ⟨_, _, _, _, h5, h6, _⟩ :=
-    (xaoa_xrel2_ok_implies_invariants psec pkind flags poff tid addend psec_len nsyms tsec_len aoff alen is_a64 h0).2.2.2.2.2.2 hloc
-  omega
+  grind [xaoa_chk_xrel2_rec_rc_typed]
 
 /-- 9. Corollary: `eff == atom_end` (`raw_off + addend == atom_off + atom_len`) is unconditionally rejected. -/
 theorem xaoa_xrel2_rejects_local_eff_eq_atom_end
@@ -523,10 +507,7 @@ theorem xaoa_xrel2_rejects_exec_non_text
     (hloc : 2147483648 ≤ tid) (hexec : pkind = 0 ∨ pkind = 3 ∨ pkind = 4)
     (htsec : Int.fmod (Int.fdiv tid 536870912) 4 ≠ 0) :
     xaoa_chk_xrel2_rec_rc_typed psec pkind flags poff tid addend psec_len is_a64 nsyms tsec_len aoff alen ≠ 0 := by
-  intro h0
-  obtain ⟨_, _, _, _, _, _, hx⟩ :=
-    (xaoa_xrel2_ok_implies_invariants psec pkind flags poff tid addend psec_len nsyms tsec_len aoff alen is_a64 h0).2.2.2.2.2.2 hloc
-  exact htsec (hx hexec)
+  grind [xaoa_chk_xrel2_rec_rc_typed]
 
 /-- 10. Symbolic end-marker sentinels (`is_end_sentinel = true`) are permitted ONLY on address-taking
     relocations `{1=RIP_REL32, 2=ABS64, 5=A64_ADRP_ADD21}` with `addend = 0`, NEVER on executable call/jump
@@ -550,14 +531,10 @@ theorem xaoa_sym_target_end_sentinel_address_only (pkind addend atom_len : Int) 
         · exact ⟨ha, Or.inr (Or.inr h5)⟩
       · omega
     · rintro ⟨rfl, rfl | rfl | rfl⟩ <;> rfl
-  · rintro (rfl | rfl | rfl | hne)
-    · split; · (rename_i hc; simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hc; omega)
-      · rfl
-    · split; · (rename_i hc; simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hc; omega)
-      · rfl
-    · split; · (rename_i hc; simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hc; omega)
-      · rfl
-    · simp only [hne, decide_false, Bool.false_and, Bool.false_eq_true, ↓reduceDIte]
+  . rintro (rfl | rfl | rfl | hne)
+    all_goals split <;> first
+      | rfl
+      | (rename_i hc; simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hc; omega)
 
 /-- 11. Ordinary / executable / dereference symbolic targets enforce strictly half-open `0 <= addend < atom_len`
     and explicitly reject `addend = atom_len` with `-49`. -/
@@ -565,22 +542,7 @@ theorem xaoa_sym_target_ordinary_strict_half_open (pkind addend atom_len : Int) 
     (xaoa_chk_sym_target_rc_typed pkind addend atom_len false = 0 ↔
       0 < atom_len ∧ 0 ≤ addend ∧ addend < atom_len) ∧
     (addend = atom_len → xaoa_chk_sym_target_rc_typed pkind addend atom_len false = -49) := by
-  unfold xaoa_chk_sym_target_rc_typed
-  simp only [Bool.false_eq_true, ↓reduceDIte]
-  constructor
-  · constructor
-    · intro h
-      split at h
-      · rename_i hc; simp only [Bool.and_eq_true, decide_eq_true_eq] at hc; omega
-      · omega
-    · rintro ⟨h1, h2, h3⟩
-      have hc : (((decide (atom_len > 0)) && (decide (addend ≥ 0))) && (decide (addend < atom_len))) = true := by
-        simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
-      simp only [hc, ↓reduceDIte]
-  · intro heq; subst heq
-    split
-    · rename_i hc; simp only [Bool.and_eq_true, decide_eq_true_eq] at hc; omega
-    · rfl
+  grind [xaoa_chk_sym_target_rc_typed]
 
 /-- 12. Span-owned XREL2 site validation guarantees the patched byte window lies strictly inside its owning span. -/
 theorem xaoa_span_xrel2_site_inbounds (psec pkind poff span_sec span_off span_len : Int)
@@ -589,10 +551,7 @@ theorem xaoa_span_xrel2_site_inbounds (psec pkind poff span_sec span_off span_le
     0 < xaoa_chk_patch_site_size_typed pkind ∧
     span_off ≤ poff ∧
     poff + xaoa_chk_patch_site_size_typed pkind ≤ span_off + span_len := by
-  unfold xaoa_chk_span_xrel2_site_ok_typed at hok
-  dsimp only at hok
-  simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
-  omega
+  grind [xaoa_chk_patch_site_size_typed, xaoa_chk_span_xrel2_site_ok_typed]
 
 /-- 13. Section 25 `fspan` empty-buffer boundary: accepts iff `text_len = 0` and rejects `text_len > 0` with `-11`. -/
 theorem xaoa_fspan_empty_exact (text_len n_xrel2 : Int) (is_a64 : Bool) (hn : 0 ≤ n_xrel2) :
@@ -644,15 +603,8 @@ theorem xaoa_dspan_empty_exact (clen glen mlen n_xrel2 : Int)
     have hgap : xaoa_chk_dsec_gaps_empty_p_typed 0 4 clen glen mlen = false := by
       unfold xaoa_chk_dsec_gaps_empty_p_typed
       have hne_c : ¬ (clen = 0 ∧ glen = 0 ∧ mlen = 0) := by omega
-      cases hcl : decide (clen = 0) <;> cases hgl : decide (glen = 0) <;> cases hml : decide (mlen = 0)
-      · rfl
-      · rfl
-      · rfl
-      · rfl
-      · rfl
-      · rfl
-      · rfl
-      · simp only [decide_eq_true_eq] at hcl hgl hml; exact False.elim (hne_c ⟨hcl, hgl, hml⟩)
+      cases hcl : decide (clen = 0) <;> cases hgl : decide (glen = 0) <;> cases hml : decide (mlen = 0) <;> try rfl
+      simp only [decide_eq_true_eq] at hcl hgl hml; exact False.elim (hne_c (.intro hcl (.intro hgl hml)))
     simp only [↓reduceDIte, hgap, Bool.and_false, Bool.false_eq_true]
 
 /-- 15. `xaoa_chk_dspan_flags_ok_p` permits ONLY bits 4 (`is_always_keep = 16`) and 5 (`is_gc_scanned_range = 32`), or
@@ -792,20 +744,7 @@ theorem xaoa_xis_use_one_ok_framing (buf : List Int) (pos n : Int)
     0 < mlen ∧ 0 < slen ∧
     xaoa_chk_xis_use_one_typed buf pos n = pos + (4 + mlen) + (4 + (slen + 60)) ∧
     pos + (4 + mlen) + (4 + (slen + 60)) ≤ n := by
-  revert hok
-  unfold xaoa_chk_xis_use_one_typed
-  dsimp only
-  split; · intro h; omega
-  split; · intro h; omega
-  split; · intro h; omega
-  split; · intro h; omega
-  split; · intro h; omega
-  split; · intro h; omega
-  split; · intro h; omega
-  rename_i hs
-  intro _
-  have hsb := (span_ok_iff _ _ _).1 (not_bang_eq_true hs)
-  exact ⟨by omega, by omega, rfl, by omega⟩
+  grind [xaoa_chk_span_ok_typed, xaoa_chk_u32le_typed, xaoa_chk_u8_typed, xaoa_chk_xis_use_one_typed]
 
 /-- 20. Inductive Section 27 cover step: an accepted `xis_use_step` either sits exactly at the end of the section, or
     its first record is well-framed, strictly advances, and the remaining records are accepted from its end. -/

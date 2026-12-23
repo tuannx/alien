@@ -42,7 +42,7 @@ static int cmp_double(const void *a, const void *b) {
   return (da < db) ? -1 : (da > db);
 }
 
-/* --- 1. IPv4 zone classifier (matches lib/os_net_access.aln os-net-zone-v4) --- */
+/* --- 1. IPv4 zone classifier (matches lib/os/net_access.aln os-net-zone-v4) --- */
 __attribute__((noinline))
 int64_t os_net_zone_v4(int64_t a, int64_t b, int64_t c, int64_t d) {
   if (((uint64_t)(a | b | c | d)) >> 8) return 0;
@@ -67,7 +67,7 @@ int64_t os_net_zone_v4(int64_t a, int64_t b, int64_t c, int64_t d) {
   return 3;
 }
 
-/* --- 2. IPv6 zone classifier (matches lib/os_net_access.aln os-net-zone-v6) --- */
+/* --- 2. IPv6 zone classifier (matches lib/os/net_access.aln os-net-zone-v6) --- */
 __attribute__((noinline))
 int64_t os_net_zone_v6_words(uint64_t w0, uint64_t w1) {
   uint64_t h0 = w0 & 0xffffULL;
@@ -95,7 +95,7 @@ int64_t os_net_zone_v6_words(uint64_t w0, uint64_t w1) {
   return 0;
 }
 
-/* --- 3. TX chunk admission (matches lib/os_net_access.aln os-net-tx-chunk-ok, 216 B tuple) --- */
+/* --- 3. TX chunk admission (matches lib/os/net_access.aln os-net-tx-chunk-ok, 216 B tuple) --- */
 static inline int valid_id(int64_t v) { return v >= 1 && v <= MAX_ID; }
 static inline int lease_ok(int64_t now, int64_t exp) {
   return now >= 0 && now <= MAX_ID && exp >= 0 && exp <= MAX_ID && (exp == 0 || (now >= 1 && now <= exp));
@@ -125,7 +125,7 @@ int64_t os_net_tx_chunk_ok_buf(const uint64_t *f, size_t nbytes) {
   return 1;
 }
 
-/* --- 4. Dial admission core (matches lib/os_net_access.aln os-net-dial-allowed-core, 288 B tuple) --- */
+/* --- 4. Dial admission core (matches lib/os/net_access.aln os-net-dial-allowed-core, 288 B tuple) --- */
 __attribute__((noinline))
 int64_t os_net_dial_allowed_buf(const uint64_t *f, size_t nbytes) {
   if (nbytes < 288) return 0;
@@ -190,7 +190,7 @@ static int64_t os_net_resolve_allowed_core(
   return 1;
 }
 
-/* --- 5. RFC 3986 URL parser (matches lib/os_net_url.aln os-net-url-parse) --- */
+/* --- 5. RFC 3986 URL parser (matches lib/os/net_url.aln os-net-url-parse) --- */
 typedef struct {
   int scheme_bit, host_ip, port;
   char *scheme, *host, *path, *query, *target, *canon;
@@ -515,7 +515,7 @@ int64_t l2l3_eth_build_pad_c(const uint8_t *in_buf, size_t in_len, size_t plen, 
   return (int64_t)olen;
 }
 
-/* --- 8. HTTP/1.1 response feed (matches lib/os_net_http1.aln os-net-http1-resp-feed) --- */
+/* --- 8. HTTP/1.1 response feed (matches lib/os/net_http1.aln os-net-http1-resp-feed) --- */
 static inline int is_tchar(unsigned char c) {
   if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) return 1;
   switch (c) {

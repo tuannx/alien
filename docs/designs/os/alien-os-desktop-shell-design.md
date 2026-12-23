@@ -1,13 +1,13 @@
 # AlienOS Desktop: Proven Compositor, Trusted Input, Consent Overlays, Media Brokers & AlienShell
 
 - **Status:** Shipped / Archived Historical Design Record (v1.72 approved and landed on `main`; extended by [AlienOS Desktop Shell V2](alien-os-desktop-v2-design.md); live docs: [`docs/os-desktop.md`](../../os-desktop.md)).
-- **Scope:** Interactive `T3` tier across `T3-Wasm` (zero-server browser-tab desktop) and `T3-HW` (native graphical hardware): capability-addressed compositor (`os_display`, `SurfaceCap`), single-source input router (`os_input`, `InputCap`), kernel-ledger consent overlays & OS Photo Picker (`os_consent`), `CameraCap`/`AudioCap` media brokers (`os_media`), TCB AlienShell & WM (`os_shell`, `os_wm`), 18-root extracted Lean 4 kernel (`lib/os_ui_access.aln`), boot-pinned `AOSD1` policy digest.
+- **Scope:** Interactive `T3` tier across `T3-Wasm` (zero-server browser-tab desktop) and `T3-HW` (native graphical hardware): capability-addressed compositor (`os.display`, `SurfaceCap`), single-source input router (`os.input`, `InputCap`), kernel-ledger consent overlays & OS Photo Picker (`os.consent`), `CameraCap`/`AudioCap` media brokers (`os.media`), TCB AlienShell & WM (`os.shell`, `os.wm`), 18-root extracted Lean 4 kernel (`lib/os/ui_access.aln`), boot-pinned `AOSD1` policy digest.
 - **Builds On:** [`alien-fs-proven-access-design.md`](alien-fs-proven-access-design.md), [`alien-os-design.md`](alien-os-design.md), [`docs/os.md`](../../os.md), [`alien-browser-design.md`](../web/alien-browser-design.md), [`alien-os-playground-design.md`](alien-os-playground-design.md), `lib/{raster,png_enc,audio_pcm}.aln`.
 - **Hard Boundaries:** `CRYPTO_HITS = 0` (builtin `(sha256 s)` only), zero edits to AlienFS/AlienNet/boot/HAL/core files, Wave R0 caps (`<= 2,000` LOC/file, `<= 150` LOC/fn, 0 waivers), `0 B` desktop/UI/raster/font/browser/audio code in `T0`/`T1`/`T2`, pure ASCII, zero tables.
 
 ## 0. Shared Spine & Cross-Spec Contract
 
-- **0.1 Reused Spine (Normative):** reuses AlienFS and `lib/os_sys.aln` verbatim: zero new error codes, `UiOutcome` state-preserving envelope over `os-trap`, 52-bit saturating counters `0..ACC_MAX_ID = 2^52 - 1`, one boot-local monotonic clock, linear buffer transfer (`ERR_MOVED`), shared `DomainState` provenance (`os-acc-egress-allowed-core` / `os-acc-hwm-recv`), one-shot burn-before-side-effect, boot-pinned `AOSD1` digest.
+- **0.1 Reused Spine (Normative):** reuses AlienFS and `lib/os/sys.aln` verbatim: zero new error codes, `UiOutcome` state-preserving envelope over `os-trap`, 52-bit saturating counters `0..ACC_MAX_ID = 2^52 - 1`, one boot-local monotonic clock, linear buffer transfer (`ERR_MOVED`), shared `DomainState` provenance (`os-acc-egress-allowed-core` / `os-acc-hwm-recv`), one-shot burn-before-side-effect, boot-pinned `AOSD1` digest.
   - Closed 6-bit sink mask: `SINK-LOCAL=1`, `SINK-UI-RENDER=2`, `SINK-IPC-LOCAL=4`, `SINK-NET-LOOPBACK=8`, `SINK-NET-EXTERNAL=16`, `SINK-AI-AGENT=32`. Domain registry `1..13`, `14=display`, `16=media`, `17=ui-decode`, `15` retired.
 - **0.2 Spine Reconciliations (Landing Preconditions, Not for Review):** aligned domain IDs (`14=display`, `16=media`, `17=ui-decode`), sink bits (`1..32`), `AOSD1` / `AOSCP1` magic separation, and "trusted shell" routing (`dom=14` owns overlays/input/strip; `dom=1` owns kernel ledger and lock fence).
 - **0.3 Integration Surface & Companion Prerequisites:** consumes AlienFS, AlienNet, kernel `crash_domain` / linear IPC, boot-pkg `INSTALL` & lock/unlock channels, and HW-HAL `inputd` / `powerd` / `timed` / sensor `AOSCP1` permits via nine prerequisites (`P1..P9`):
@@ -27,9 +27,9 @@
 
 ## 2. Strict Tier Modularity & Module Inventory
 
-- **2.1 Profiles & Import Boundaries:** `T0`, `T1`, `T1-Enc`, `T2` link `0 B` of desktop/UI/raster/image/font/browser/touch/audio modules (`tests/run_os_desktop_test.aln` group `MOD`). `T3-Wasm` links the desktop closure minus `os_ui_hw`; `T3-HW` excludes `os_keystore_fixture` outside test profiles. The TCB consumes only validators from `mvc.display` and `browser.paint`, never untrusted parsers.
-- **2.2 Module Inventory & Wave R0 Caps:** 19 pure `--caps none --strict-types` (except `os_ui_hw`) modules, `<= 2,000` LOC each, acyclic DAG:
-  - `os_ui_access` (zero imports), `os_ui_profiles`, `os_ui_cert`, `os_ui_caps`, `os_ui_font` (zero-import 8x16 ASCII bitmap font), `os_display`, `os_display_paint`, `os_input`, `os_wm`, `os_shell`, `os_consent`, `os_media`, `os_ui_svc`, `os_ui_service`, `os_ui_sys` (`OS-PROFILE-DESKTOP = 128`), `os_ui_decode`, `os_ui_hw`, `os_inspector`, `os_keystore_fixture`.
+- **2.1 Profiles & Import Boundaries:** `T0`, `T1`, `T1-Enc`, `T2` link `0 B` of desktop/UI/raster/image/font/browser/touch/audio modules (`tests/run_os_desktop_test.aln` group `MOD`). `T3-Wasm` links the desktop closure minus `os.ui_hw`; `T3-HW` excludes `os.keystore_fixture` outside test profiles. The TCB consumes only validators from `mvc.display` and `browser.paint`, never untrusted parsers.
+- **2.2 Module Inventory & Wave R0 Caps:** 19 pure `--caps none --strict-types` (except `os.ui_hw`) modules, `<= 2,000` LOC each, acyclic DAG:
+  - `os.ui_access` (zero imports), `os.ui_profiles`, `os.ui_cert`, `os.ui_caps`, `os.ui_font` (zero-import 8x16 ASCII bitmap font), `os.display`, `os.display_paint`, `os.input`, `os.wm`, `os.shell`, `os.consent`, `os.media`, `os.ui_svc`, `os.ui_service`, `os.ui_sys` (`OS-PROFILE-DESKTOP = 128`), `os.ui_decode`, `os.ui_hw`, `os.inspector`, `os.keystore_fixture`.
 
 ## 3. Domain Topology, Authority & the Desktop Service
 
@@ -38,7 +38,7 @@
 
 ### 3.3 The Composite Driver, the UI Egress Gate & the Terminal Sink
 
-`os_ui_svc` wraps the kernel reference driver with `OS-PROFILE-DESKTOP = 128`, moves pixel/tile/audio payloads only by linear transfer (never ordinary IPC send authority), checks `os-acc-egress-allowed-core` (`SINK-UI-RENDER = 2`) at custody admission, and treats `dom=14`/`dom=16` as a closed terminal sink with zero readback.
+`os.ui_svc` wraps the kernel reference driver with `OS-PROFILE-DESKTOP = 128`, moves pixel/tile/audio payloads only by linear transfer (never ordinary IPC send authority), checks `os-acc-egress-allowed-core` (`SINK-UI-RENDER = 2`) at custody admission, and treats `dom=14`/`dom=16` as a closed terminal sink with zero readback.
 
 ### 3.4 Outcome Model (`UiOutcome`) & Response Publication
 
@@ -46,9 +46,10 @@ State-mutating desktop calls return trap success carrying structured `UiOutcome`
 
 ### 3.5 Desktop Service Calls
 
-Typed Tier-2 `svc-ui-*` wrappers (`lib/os_ui_sys.aln`) over `os_ui_service.aln` (`ui_version = 1`): surface create/commit/geometry, sub-surface derivation, input/focus/gesture queries, consent admission/completion/system confirmations, media session/shutter/audio control, read-only inspector projections (schema: Appendix C).
+Typed Tier-2 `svc-ui-*` wrappers (`lib/os/ui_sys.aln`) over `os/ui_service.aln` (`ui_version = 1`): surface create/commit/geometry, sub-surface derivation, input/focus/gesture queries, consent admission/completion/system confirmations, media session/shutter/audio control, read-only inspector projections (schema: Appendix C).
 
-## 4. Proven Desktop: Extracted Decision Kernel (`lib/os_ui_access.aln`)
+<a id="4-proven-desktop-extracted-decision-kernel-libos_ui_accessaln"></a>
+## 4. Proven Desktop: Extracted Decision Kernel (`lib/os/ui_access.aln`)
 
 - **4.1 Encodings & Constants:** scalar `inFix61` encodings (`M = 2^52 - 1`): holder classes (`0, 2, 3, 4`; `1` retired), surface kinds (`0 WINDOW`, `1 SUB`, `3 MEDIA-PROTECTED`, `4 SECURE-OVERLAY`, `5 TCB-CHROME`; `2` retired), layers (`0..3`, strip drawn outside surfaces), cap kinds (`0..5`), input events (`1..11`), focus origins (`0..3`), consent kinds (`1, 2, 4, 8, 16`), evidence classes (`1 EV-R`, `2 EV-L`, `3 EV-M`; `EV-F` never satisfies `evidence_ok`).
   - `UI-ENABLE-DELAY-MS = 400`, `GESTURE-TTL-MS = 5000`, `UI-MAX-DERIVE-DEPTH = 2`, `UI-MAX-DOM-SLOTS = 128`, `UI-MAX-SURFACES = 64` (8 reserved for `dom=14`), itemized 4K `UI-TCB-RESERVE-BYTES`.
@@ -58,23 +59,25 @@ Typed Tier-2 `svc-ui-*` wrappers (`lib/os_ui_sys.aln`) over `os_ui_service.aln` 
 - **Desktop lock chain:** `ConsentLedgerLock -> DisplayCoordinator -> FocusLock -> SurfaceBarrier[surface_id] -> MediaSessionLock[sess_id] -> (DomainProvLock[dom_id] | ScanoutLock | InputRingLock | FocusRecLock) -> PermitLock` (leaf). Never inverted with AlienFS (`StoreCoordinator` chain), AlienNet (`NetCoordinator` chain), or HW-HAL (`DmaMapLock -> IommuLock`).
 - **Single-owner display quarantine (`enter-display-quarantine`):** kernel-word `qstate` election powers down all sensors, cancels all consents, freezes app surfaces, and scrubs uncommitted buffers (triggered by strip self-check mismatch or `> 8` presentation faults/s).
 
-- **4.3 The 18 Extracted Roots:** zero-import total scalar functions in `lib/os_ui_access.aln`:
+- **4.3 The 18 Extracted Roots:** zero-import total scalar functions in `lib/os/ui_access.aln`:
   - 1-4: `os-ui-valid-id-p`, `os-ui-valid-ts-p`, `os-ui-lease-ok`, `os-ui-lifecycle-ok` (pointwise equivalent to AlienFS Root 8). 5-6: `os-ui-layer-allowed-core`, `os-ui-commit-allowed-core` (29 args, implies AlienFS `os-acc-egress-allowed-core`).
   - 7-11: `os-ui-ptr-route-core`, `os-ui-key-route-core`, `os-ui-focus-allowed-core`, `os-ui-gesture-ok-core`, `os-ui-activation-ok-core` (integer microseconds, 400 ms delay, geometry/content epochs, quiet interval).
   - 12-13: `os-ui-consent-admit-core`, `os-ui-consent-complete-ok-core` (24 args). 14-16: `os-ui-media-deliver-ok-core`, `os-ui-sensor-power-ok-core`, `os-ui-indicator-on-core` (linger `3..30 s`). 17-18: `os-ui-derive-sub-ok-core` (32 args), `os-ui-sys-decide-ok-core`.
 - **4.4 Lean 4 Safety Theorems (`bench/verify/os/OsUiAccessSafety.lean` + `OsUiAccessObligations.lean`):** proves `U0..U16` (incl. cross-module `U0_lifecycle_equiv_alienfs` and `U2b_commit_implies_alienfs_egress` importing `OsAccessExtracted`) plus witnesses `UW1..UW11`, extended by stateful wrapper/protocol/media/compositor/session/V2/end-to-end proofs (**573 public / 750 total** `0 sorry` theorems under `make verify-os-ui`).
 - **4.5 Wrapper Obligations, `AOSD1` Certificate & `make verify-os-ui`:** root proofs paired with wrapper obligations `WO1..WO12`, trace witnesses `TW1..TW6`, generated `AlienOsDesktopCert.lean`, semantic mutant kills, and `make verify-os-ui` (wired into `make verify`).
 
-## 5. Compositor (`os_display`): Surfaces, Trusted Strip, Exposure, Presentation & Object Tiles
+<a id="5-compositor-os_display-surfaces-trusted-strip-exposure-presentation--object-tiles"></a>
+## 5. Compositor (`os.display`): Surfaces, Trusted Strip, Exposure, Presentation & Object Tiles
 
 - **5.1 Surfaces, `SurfaceCap` & `InputCap`:** typed surface caps (`COMMIT`, `DERIVE-SUB`, `GEOMETRY-REQ`, `HOST-MEDIA`), sub-surface derivation depth `<= 2` (sticky `UNTRUSTED` flag), strict per-domain surface/frame byte budgets.
 - **5.2 Trusted Strip, Decorations, Geometry & Exposure:** the compositor draws the top 40 px trusted strip (pure function of TCB state, self-checked every frame) and window identity badges; mapped/moved surfaces track `geom_ep` and `content_ep` for exposure-delayed hit testing.
 - **5.3 Frame Commit Protocol:** validates display lists (`mvc.display` / `browser.paint`), enforces monotonic `frame_seq`, checks Root 6 (`os-ui-commit-allowed-core`), swaps buffers atomically without exposing uncommitted pixels.
 - **5.4 Composition, Presentation Evidence & No Readback:** opaque back-to-front tile composition (zero alpha bleed from untrusted windows); presentation evidence `EV-R` on `T3-Wasm`, `EV-L` on `T3-HW`, `EV-M` on headless test profiles; zero pixel-readback syscalls.
 - **5.5 Crash, Restart & Drain:** app crash unmaps surfaces, cancels grabs/consents, drains pending frames synchronously; `dom=14` restart (`T3-HW` `init` only) bumps `display_epoch` and invalidates prior gestures/permits.
-- **5.6 Object Tiles: View Without Decoding:** `user_photos` thumbnails in TCB pickers via three-phase AlienFS export -> isolated zero-cap `ui-decode` (`dom=17`) -> `os_display` tile blit, so apps never read raw photo bytes before consent.
+- **5.6 Object Tiles: View Without Decoding:** `user_photos` thumbnails in TCB pickers via three-phase AlienFS export -> isolated zero-cap `ui-decode` (`dom=17`) -> `os.display` tile blit, so apps never read raw photo bytes before consent.
 
-## 6. Input Router (`os_input`)
+<a id="6-input-router-os_input"></a>
+## 6. Input Router (`os.input`)
 
 - **6.1 Single Ingress, Device Authorization & Dispatch Order:** one ordered event stream interleaved with presentation reports; on `T3-HW` only `P7`-authorized devices are routed (`dev_auth = 0` drops events except lock-bootstrap when enabled).
 - **6.2 Physical Input Lifetimes:** pressed pointer buttons and key-down bitmaps are tracked across focus changes so key-up/button-up and IME completions never leak across domains.
@@ -84,7 +87,8 @@ Typed Tier-2 `svc-ui-*` wrappers (`lib/os_ui_sys.aln`) over `os_ui_service.aln` 
 - **6.6 Secure Attention Key & System Menu:** SAK (`is_sak = 1`) routes unconditionally to the `dom=14` TCB system menu/lock screen, never to any app domain (`U4`).
 - **6.7 Input Privacy:** unfocused domains get zero pointer/keyboard events, zero grab/overlay visibility oracle signals, zero raw device IDs.
 
-## 7. Trusted Consent (`os_consent`): Ledger, Tickets, Overlays, Picker, System Confirmations & Inspector
+<a id="7-trusted-consent-os_consent-ledger-tickets-overlays-picker-system-confirmations--inspector"></a>
+## 7. Trusted Consent (`os.consent`): Ledger, Tickets, Overlays, Picker, System Confirmations & Inspector
 
 - **7.1 The Consent Ledger & Publication Tickets:** kernel-owned ledger (`ConsentLedgerLock`, `UI-MAX-PENDING-CONSENTS = 1`) issuing one-use publication tickets (`ARMED -> PUBLISHED | CANCELLED`) bound to immutable object/disclosure snapshots.
 - **7.2 Admission:** Root 12 admits app consent only from a focused, trusted requester presenting a fresh gesture within rate/cooldown bounds while unlocked and non-`framed_ro`.
@@ -95,11 +99,12 @@ Typed Tier-2 `svc-ui-*` wrappers (`lib/os_ui_sys.aln`) over `os_ui_service.aln` 
 
 ### 7.7 System Confirmations, the Lock Fence & the Lock Screen
 
-Handles `INSTALL` and `SYSTEM-ACTION` (`powerd`/`timed`/`inputd`/Inspector revocations) via Root 18 + `P8` `PermitLock` `ONESHOT` receipts; the lock screen (`NEVER-UNLOCKED` / `LOCKED` / `UNLOCKED`) enforces the lock fence across all non-exempt ops (`os_keystore_fixture` on `T3-Wasm` / test profiles only).
+Handles `INSTALL` and `SYSTEM-ACTION` (`powerd`/`timed`/`inputd`/Inspector revocations) via Root 18 + `P8` `PermitLock` `ONESHOT` receipts; the lock screen (`NEVER-UNLOCKED` / `LOCKED` / `UNLOCKED`) enforces the lock fence across all non-exempt ops (`os.keystore_fixture` on `T3-Wasm` / test profiles only).
 
 - **7.8 Live Provenance & Access Inspector (`dom=11`):** read-only zero-network TCB-assisted inspector of live domain provenance (`hwm_cls`, `foreign_hwm`, `sinks_ceil`), active grants, and consent history; triggers TCB-confirmed revocations via Root 18.
 
-## 8. Media Brokers (`os_media`): `CameraCap` & `AudioCap`
+<a id="8-media-brokers-os_media-cameracap--audiocap"></a>
+## 8. Media Brokers (`os.media`): `CameraCap` & `AudioCap`
 
 - **8.1 Device Ownership, HAL Contract & Capture Permits:** `dom=16` (`media`) mediates camera, microphone, and speaker; `T3-HW` sensor drivers enforce kernel-written `AOSCP1` capture permits (`P6`) renewed only from fresh indicator presentations.
 - **8.2 Session & Sensor State Machines:** session `CLOSED -> PENDING-INDICATOR -> ACTIVE -> LINGER` paired with sensor `OFF`, `ON-REQUESTED`, `ON`, `OFF-REQUESTED`, preventing power-on before indicator presentation.
@@ -109,16 +114,16 @@ Handles `INSTALL` and `SYSTEM-ACTION` (`powerd`/`timed`/`inputd`/Inspector revoc
 
 ## 9. AlienShell, the Window Manager & Flagship Apps
 
-- **9.1 AlienShell Is Part of the TCB:** `os_shell` and `os_wm` run inside `dom=14` (`DISPLAY`) with zero app code linked into the TCB.
+- **9.1 AlienShell Is Part of the TCB:** `os.shell` and `os.wm` run inside `dom=14` (`DISPLAY`) with zero app code linked into the TCB.
 - **9.2 Launcher, Dock, Wallpaper & Launch Grants:** pinned icon assets on `TCB-CHROME` layers; one-shot `LAUNCH` focus grants on verified user clicks.
-- **9.3 Window Manager (`os_wm`, TCB):** deterministic placement, title-bar drag/resize, minimize/maximize/restore, close requests, window cycling, never trusting app coordinates.
-- **9.4 Flagship Apps:** unprivileged `AlienPic` (`dom=6`), `AlienFiles` (`dom=3`), `AlienBrowser` (`dom=5`), `Security Inspector` (`dom=11`), communicating solely through `os_ui_sys` traps.
+- **9.3 Window Manager (`os.wm`, TCB):** deterministic placement, title-bar drag/resize, minimize/maximize/restore, close requests, window cycling, never trusting app coordinates.
+- **9.4 Flagship Apps:** unprivileged `AlienPic` (`dom=6`), `AlienFiles` (`dom=3`), `AlienBrowser` (`dom=5`), `Security Inspector` (`dom=11`), communicating solely through `os.ui_sys` traps.
 
 ## 10. Zero-Server `T3-Wasm` Desktop & `T3-HW` Wiring
 
 - **10.1 `T3-Wasm` Process Model & Host-Shim Obligations:** single zero-import Wasm32 kernel (`desktop_wasm.aln`) + thin `desktop_host.mjs` enforcing `framed_ro` latch, Profile B CSP, CSPRNG boot nonce, Web Worker app isolation, `EV-R` presentation reporting.
 - **10.2 Zero-Server Build & Deployment:** static browser assets (`examples/alien_os/desktop/`) running fully offline with zero backend.
-- **10.3 `T3-HW` Wiring:** `os_ui_hw` connects to native scanout, `inputd`, and sensor HAL adapters (bare-metal KVM/AArch64 compositor in [Desktop V2](alien-os-desktop-v2-design.md)).
+- **10.3 `T3-HW` Wiring:** `os.ui_hw` connects to native scanout, `inputd`, and sensor HAL adapters (bare-metal KVM/AArch64 compositor in [Desktop V2](alien-os-desktop-v2-design.md)).
 - **10.4 Scripted Flagship Demo (Both Tiers):** scripted photo-pick, edit, provenance-gated upload, verified on `T3-Wasm` and `T3-HW` test tiers.
 
 ## 11. Performance Targets, Verification Matrix & Track Roadmap
@@ -131,20 +136,20 @@ Handles `INSTALL` and `SYSTEM-ACTION` (`powerd`/`timed`/`inputd`/Inspector revoc
 
 Normative structs live in the desktop modules:
 
-- `UiCapRecord` (`lib/os_ui_caps.aln`); `Surface` (`lib/os_display_scene.aln` / `lib/os_display.aln`); `UiGesture`, `UiLaunchGrant` (`lib/os_input.aln` / `lib/os_shell.aln`).
-- `ConsentRecord`, `ConsentTicket`, `UiOutcomeEntry` (`lib/os_consent_state.aln` / `lib/os_consent.aln`); `MediaSession`, `CapturePermit` (`lib/os_media_state.aln` / `lib/os_media.aln`); `UiOutcome`, `PublishedFrameDescriptor`, `SurfacePublication` (`lib/os_ui_svc_state.aln` / `lib/os_ui_svc.aln`).
+- `UiCapRecord` (`lib/os/ui_caps.aln`); `Surface` (`lib/os/display_scene.aln` / `lib/os/display.aln`); `UiGesture`, `UiLaunchGrant` (`lib/os/input.aln` / `lib/os/shell.aln`).
+- `ConsentRecord`, `ConsentTicket`, `UiOutcomeEntry` (`lib/os/consent_state.aln` / `lib/os/consent.aln`); `MediaSession`, `CapturePermit` (`lib/os/media_state.aln` / `lib/os/media.aln`); `UiOutcome`, `PublishedFrameDescriptor`, `SurfacePublication` (`lib/os/ui_svc_state.aln` / `lib/os/ui_svc.aln`).
 
 ## Appendix B: `AOSD1` Desktop Policy Fingerprint
 
 - **B.1 Canonical Wire Layout & Installed-App Rows (Installed Apps Post-v1):** canonical little-endian binary `"AOSD1"` header, `DesktopParams`, `UiPlatform`, sorted `DesktopDomainSpec` rows, trust-class ceilings (`TC-SYSTEM`, `TC-STORE`, `TC-OWNER`, `TC-UNTRUSTED`).
-- **B.2 Validation (Fail Closed With `ERR_CORRUPT`):** strict bounds on geometry, delays (`UI-ENABLE-DELAY-MS = 400`), rate caps, sorted unique domain IDs, reserved `dom=15` rejection, `AOSP1`/`AOSN1` cross-checks in `lib/os_ui_profiles.aln`.
+- **B.2 Validation (Fail Closed With `ERR_CORRUPT`):** strict bounds on geometry, delays (`UI-ENABLE-DELAY-MS = 400`), rate caps, sorted unique domain IDs, reserved `dom=15` rejection, `AOSP1`/`AOSN1` cross-checks in `lib/os/ui_profiles.aln`.
 - **B.3 Canonical Demo Table:** `T3-Wasm` / `T3-HW` demo domains (`1, 2, 3, 5, 6, 11, 14, 16, 17`) with certified masks and digest pins.
 - **B.4 Golden Vector (Mandatory in `tests/run_os_ui_access_test.aln`):** pinned canonical `AOSD1` SHA-256 digest checked in `bench/verify/os/AlienOsDesktopCert.lean` and `tests/run_os_ui_access_test.aln`.
 - **B.5 `T3-HW` Profile:** `UiPlatform.tier = 1`, `EV-L` scanout evidence, `P6`/`P7` hardware prerequisites.
 
 ## Appendix C: Call Schema, Sentinels & Error Precedence
 
-Canonical `os_ui_service.aln` JSON/trap call schemas, `0` sentinel rules, and per-domain `1..M` handles are verified in `lib/os_ui_service.aln` and `tests/os/run_os_desktop_svc_test.aln`. Normative error precedence (first failing check reported; every desktop call debits request credit at step 2, so every failure after step 2 is a committed denial):
+Canonical `os/ui_service.aln` JSON/trap call schemas, `0` sentinel rules, and per-domain `1..M` handles are verified in `lib/os/ui_service.aln` and `tests/os/run_os_desktop_svc_test.aln`. Normative error precedence (first failing check reported; every desktop call debits request credit at step 2, so every failure after step 2 is a committed denial):
 
 1. `ERR_PRINCIPAL`
 2. `ERR_LIMIT` (per-domain request credit at envelope admission, Section 3.4)

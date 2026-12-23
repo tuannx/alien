@@ -1,0 +1,539 @@
+;;; lib/os/net_entropy_hal.aln -- Native HW-HAL / virtio-rng entropy boundary for AlienNet.
+;;;
+;;; Effectful boundary for T2 and T3-HW native profiles; imports ONLY os.sys and result
+;;; (ZERO crypto* imports, ZERO clock/PRNG fallbacks). Fails closed with ERR_STATE whenever
+;;; no hardware entropy source is bound, unhealthy, or exhausted. Test injection is accepted
+;;; solely via explicit caller-owned HalEntropyState (never global mutable state).
+;;; Specification: docs/ALIEN-OS-NETWORKING-DESIGN.md Sections 2.3, 2.4, 6.6, 6.7.
+
+(module os.net_entropy_hal
+  (export
+    ENTROPY-MODE-DISABLED ENTROPY-MODE-HW-HAL ENTROPY-MODE-TEST-INJECT ENTROPY-MAX-DRAW
+    HalEntropyState make-halentropystate halentropystate-p
+    halentropystate-mode halentropystate-hw-available halentropystate-health-ok
+    halentropystate-fault-injected halentropystate-injected-bytes
+    halentropystate-cursor halentropystate-draws
+    hal-entropy-disabled hal-entropy-hw-new hal-entropy-hw-pool-new hal-entropy-hw-refill
+    hal-entropy-test-new
+    hal-entropy-available-p hal-entropy-inject-fault
+    hal-entropy-draw-bytes hal-entropy-draw-with-hw
+    hal-entropy-draw-u16 hal-entropy-draw-ephemeral-port hal-entropy-draw-candidate-ports
+    hal-entropy-draw-u16-with-hw hal-entropy-draw-ephemeral-port-with-hw
+    hal-entropy-draw-candidate-ports-with-hw
+    ;; v2 qualified single-owner entropy (HW-HAL Section 5.3 verbatim, 128-bit restore identity)
+    ENTROPY-SRC-NONE ENTROPY-SRC-CPU-SEED ENTROPY-SRC-CPU-RAND
+    ENTROPY-SRC-VIRTIO-RNG ENTROPY-SRC-MMIO-TRNG ENTROPY-SRC-RESTORE-SEED
+    ENTROPY-SRC-TEST-INJECT MAX-SEQLOCK-RETRIES
+    HalEntropySnap make-halentropysnap halentropysnap-p
+    halentropysnap-seq-before halentropysnap-seq-after
+    halentropysnap-restore-id-lo halentropysnap-restore-id-hi
+    halentropysnap-reseed-epoch halentropysnap-health-ok
+    halentropysnap-post-restore-reseeded
+    EntropyDep make-entropydep entropydep-p
+    entropydep-restore-id-lo entropydep-restore-id-hi entropydep-reseed-epoch
+    EntropyDrawTicket make-entropydrawticket entropydrawticket-p
+    entropydrawticket-bytes entropydrawticket-dep entropydrawticket-draw-seq
+    HalEntropyDrawOut make-halentropydrawout halentropydrawout-p
+    halentropydrawout-ok halentropydrawout-code halentropydrawout-state halentropydrawout-ticket
+    HalEntropyStateV2 make-halentropystatev2 halentropystatev2-p
+    halentropystatev2-qualified halentropystatev2-source-kind
+    halentropystatev2-hw-available halentropystatev2-health-ok
+    halentropystatev2-fault-injected halentropystatev2-restore-id-lo
+    halentropystatev2-restore-id-hi halentropystatev2-reseed-epoch
+    halentropystatev2-post-restore-reseeded halentropystatev2-pool-bytes
+    halentropystatev2-cursor halentropystatev2-draws
+    hal-entropy-prod-source-p hal-entropy-init-v2 hal-entropy-hw-certified-new
+    hal-entropy-v2-test-new hal-entropy-v2-scrub-pool hal-entropy-v2-inject-fault
+    hal-entropy-v2-available-p hal-entropy-seqlock-read
+    hal-entropy-v2-recheck hal-entropy-dep-recheck
+    hal-entropy-draw-bytes-v2 hal-entropy-draw-bytes-v2-checked hal-entropy-draw-u32-v2)
+
+  (import os.sys :as sys)
+  (import result :as res)
+
+  ;; Entropy mode: disabled / unbound hardware source (fails closed with ERR_STATE).
+  (def ENTROPY-MODE-DISABLED () -> i64 0)
+  ;; Entropy mode: live HW-HAL / virtio-rng hardware entropy source.
+  (def ENTROPY-MODE-HW-HAL () -> i64 1)
+  ;; Entropy mode: explicit deterministic test injector (caller-owned state only).
+  (def ENTROPY-MODE-TEST-INJECT () -> i64 2)
+  ;; Maximum single entropy draw size in bytes.
+  (def ENTROPY-MAX-DRAW () -> i64 4096)
+
+  ;; Explicit state of the native entropy boundary (never global mutable state).
+  (struct HalEntropyState
+    (mode i64) (hw-available bool) (health-ok bool) (fault-injected bool)
+    (injected-bytes str) (cursor i64) (draws i64))
+
+  ;; Construct a fail-closed disabled entropy state (no hardware entropy source bound).
+  (def hal-entropy-disabled () -> HalEntropyState
+    (make-halentropystate (ENTROPY-MODE-DISABLED) nil nil nil "" 0 0))
+
+  ;; Construct a HW-HAL / virtio-rng entropy state; unhealthy or absent hardware fails closed.
+  (def hal-entropy-hw-new ((hw-available bool) (health-ok bool)) -> HalEntropyState
+    (if (and hw-available health-ok)
+      (make-halentropystate (ENTROPY-MODE-HW-HAL) t t nil "" 0 0)
+      (make-halentropystate (ENTROPY-MODE-HW-HAL) hw-available health-ok nil "" 0 0)))
+
+  ;; Construct a HW-HAL entropy state with a pre-filled pool drawn by the effectful shell outside locks (K5).
+  (def hal-entropy-hw-pool-new ((hw-available bool) (health-ok bool) (pool-bytes str)) -> HalEntropyState
+    (if (and hw-available health-ok)
+      (make-halentropystate (ENTROPY-MODE-HW-HAL) t t nil pool-bytes 0 0)
+      (make-halentropystate (ENTROPY-MODE-HW-HAL) hw-available health-ok nil "" 0 0)))
+
+  ;; Refill a HW-HAL entropy state's pool by invoking hw-read outside all broker locks (K5).
+  (def hal-entropy-hw-refill ((st HalEntropyState) (n i64)
+                              (hw-read (fn (i64) (res/Result str str))))
+    -> (res/Result HalEntropyState str)
+    (cond
+      ((or (fx< n 1) (fx> n (ENTROPY-MAX-DRAW))) (res/Err "ERR_ARG"))
+      ((not (hal-entropy-available-p st)) (res/Err "ERR_STATE"))
+      ((not (fx= (halentropystate-mode st) (ENTROPY-MODE-HW-HAL))) (res/Err "ERR_STATE"))
+      (t
+       (match (hw-read n)
+         ((res/Err _) (res/Err "ERR_STATE"))
+         ((res/Ok bs)
+          (if (not (fx= (len bs) n))
+            (res/Err "ERR_STATE")
+            (let* ((buf (halentropystate-injected-bytes st))
+                   (cur (halentropystate-cursor st))
+                   (rem (if (and (fx>= cur 0) (fx< cur (len buf))) (sub buf cur (len buf)) ""))
+                   (joined (cat rem bs)))
+              (res/Ok (make-halentropystate
+                        (ENTROPY-MODE-HW-HAL) t t nil joined 0
+                        (halentropystate-draws st))))))))))
+
+  ;; Construct an explicit deterministic test-injector state from caller-supplied bytes only.
+  (def hal-entropy-test-new ((seed-bytes str)) -> HalEntropyState
+    (make-halentropystate (ENTROPY-MODE-TEST-INJECT) t t nil seed-bytes 0 0))
+
+  ;; True iff the entropy boundary is bound, healthy, and not fault-injected.
+  (def hal-entropy-available-p ((st HalEntropyState)) -> bool
+    (and (not (fx= (halentropystate-mode st) (ENTROPY-MODE-DISABLED)))
+         (halentropystate-hw-available st)
+         (halentropystate-health-ok st)
+         (not (halentropystate-fault-injected st))))
+
+  ;; Latch a hardware/CSPRNG fault on the entropy state so subsequent draws fail closed.
+  (def hal-entropy-inject-fault ((st HalEntropyState)) -> HalEntropyState
+    (make-halentropystate
+      (halentropystate-mode st) (halentropystate-hw-available st) nil t
+      (halentropystate-injected-bytes st) (halentropystate-cursor st)
+      (halentropystate-draws st)))
+
+  ;; Advance the saturating 52-bit draw counter using os.sys.
+  (def- entropy-next-draws ((st HalEntropyState)) -> (res/Result i64 str)
+    (let ((nxt (sys/os-ctr-next (halentropystate-draws st))))
+      (if (fx< nxt 0) (res/Err "ERR_LIMIT") (res/Ok nxt))))
+
+  ;; Draw n bytes from a test-injector state, failing closed with ERR_STATE when exhausted.
+  (def- entropy-draw-test ((st HalEntropyState) (n i64)) -> (res/Result (pair HalEntropyState str) str)
+    (let* ((buf (halentropystate-injected-bytes st))
+           (cur (halentropystate-cursor st))
+           (end (fx+ cur n)))
+      (if (or (fx< cur 0) (fx> end (len buf)))
+        (res/Err "ERR_STATE")
+        (match (entropy-next-draws st)
+          ((res/Err e) (res/Err e))
+          ((res/Ok nd)
+           (let ((st2 (make-halentropystate
+                        (halentropystate-mode st) (halentropystate-hw-available st)
+                        (halentropystate-health-ok st) (halentropystate-fault-injected st)
+                        buf end nd)))
+             (res/Ok (cons st2 (sub buf cur end)))))))))
+
+  ;; Draw n entropy bytes without a live HW-HAL reader; draws from pre-filled HW pool in HW-HAL mode
+  ;; or test buffer in TEST-INJECT mode, and fails closed with ERR_STATE when disabled or exhausted.
+  (def hal-entropy-draw-bytes ((st HalEntropyState) (n i64)) -> (res/Result (pair HalEntropyState str) str)
+    (cond
+      ((or (fx< n 1) (fx> n (ENTROPY-MAX-DRAW))) (res/Err "ERR_ARG"))
+      ((not (hal-entropy-available-p st)) (res/Err "ERR_STATE"))
+      ((fx= (halentropystate-mode st) (ENTROPY-MODE-TEST-INJECT))
+       (entropy-draw-test st n))
+      ((and (fx= (halentropystate-mode st) (ENTROPY-MODE-HW-HAL))
+            (fx> (len (halentropystate-injected-bytes st)) 0))
+       (entropy-draw-test st n))
+      (t (res/Err "ERR_STATE"))))
+
+  ;; Draw n entropy bytes via an explicit HW-HAL / virtio-rng reader function (outside all locks, K5).
+  (def hal-entropy-draw-with-hw ((st HalEntropyState) (n i64)
+                                 (hw-read (fn (i64) (res/Result str str))))
+    -> (res/Result (pair HalEntropyState str) str)
+    (cond
+      ((or (fx< n 1) (fx> n (ENTROPY-MAX-DRAW))) (res/Err "ERR_ARG"))
+      ((not (hal-entropy-available-p st)) (res/Err "ERR_STATE"))
+      ((fx= (halentropystate-mode st) (ENTROPY-MODE-TEST-INJECT))
+       (entropy-draw-test st n))
+      ((not (fx= (halentropystate-mode st) (ENTROPY-MODE-HW-HAL)))
+       (res/Err "ERR_STATE"))
+      (t
+       (match (entropy-next-draws st)
+         ((res/Err e) (res/Err e))
+         ((res/Ok nd)
+          (match (hw-read n)
+            ((res/Err _) (res/Err "ERR_STATE"))
+            ((res/Ok bs)
+             (if (not (fx= (len bs) n))
+               (res/Err "ERR_STATE")
+               (let ((st2 (make-halentropystate
+                            (halentropystate-mode st) (halentropystate-hw-available st)
+                            (halentropystate-health-ok st) (halentropystate-fault-injected st)
+                            (halentropystate-injected-bytes st) (halentropystate-cursor st) nd)))
+                 (res/Ok (cons st2 bs)))))))))))
+
+  ;; Draw an unsigned 16-bit integer (0..65535) from two entropy bytes.
+  (def hal-entropy-draw-u16 ((st HalEntropyState)) -> (res/Result (pair HalEntropyState i64) str)
+    (match (hal-entropy-draw-bytes st 2)
+      ((res/Err e) (res/Err e))
+      ((res/Ok p)
+       (let* ((bs (cdr p))
+              (v (fxor (fxshl (byte bs 0) 8) (byte bs 1))))
+         (res/Ok (cons (car p) v))))))
+
+  ;; Draw one ephemeral UDP port in 49152..65535 (Section 6.7).
+  (def hal-entropy-draw-ephemeral-port ((st HalEntropyState)) -> (res/Result (pair HalEntropyState i64) str)
+    (match (hal-entropy-draw-u16 st)
+      ((res/Err e) (res/Err e))
+      ((res/Ok p)
+       (res/Ok (cons (car p) (fx+ 49152 (fxand (cdr p) 16383)))))))
+
+  ;; Collect count candidate ephemeral ports in 49152..65535 (Section 6.7).
+  (def- draw-ports-loop ((st HalEntropyState) (rem i64) (acc (list i64)))
+    -> (res/Result (pair HalEntropyState (list i64)) str)
+    (if (fx<= rem 0)
+      (res/Ok (cons st (reverse acc)))
+      (match (hal-entropy-draw-ephemeral-port st)
+        ((res/Err e) (res/Err e))
+        ((res/Ok p)
+         (draw-ports-loop (car p) (fx- rem 1) (cons (cdr p) acc))))))
+
+  ;; Draw count (1..16) candidate ephemeral UDP ports in 49152..65535 for tuple reservation.
+  (def hal-entropy-draw-candidate-ports ((st HalEntropyState) (count i64))
+    -> (res/Result (pair HalEntropyState (list i64)) str)
+    (if (or (fx< count 1) (fx> count 16))
+      (res/Err "ERR_ARG")
+      (draw-ports-loop st count nil)))
+
+  ;; Draw an unsigned 16-bit integer (0..65535) via an explicit HW-HAL reader outside locks (K5).
+  (def hal-entropy-draw-u16-with-hw ((st HalEntropyState)
+                                     (hw-read (fn (i64) (res/Result str str))))
+    -> (res/Result (pair HalEntropyState i64) str)
+    (match (hal-entropy-draw-with-hw st 2 hw-read)
+      ((res/Err e) (res/Err e))
+      ((res/Ok p)
+       (let* ((bs (cdr p))
+              (v (fxor (fxshl (byte bs 0) 8) (byte bs 1))))
+         (res/Ok (cons (car p) v))))))
+
+  ;; Draw one ephemeral UDP port in 49152..65535 via an explicit HW-HAL reader outside locks (K5).
+  (def hal-entropy-draw-ephemeral-port-with-hw ((st HalEntropyState)
+                                                (hw-read (fn (i64) (res/Result str str))))
+    -> (res/Result (pair HalEntropyState i64) str)
+    (match (hal-entropy-draw-u16-with-hw st hw-read)
+      ((res/Err e) (res/Err e))
+      ((res/Ok p)
+       (res/Ok (cons (car p) (fx+ 49152 (fxand (cdr p) 16383)))))))
+
+  ;; Collect count candidate ephemeral ports via an explicit HW-HAL reader outside locks (K5).
+  (def- draw-ports-hw-loop ((st HalEntropyState) (rem i64)
+                            (hw-read (fn (i64) (res/Result str str))) (acc (list i64)))
+    -> (res/Result (pair HalEntropyState (list i64)) str)
+    (if (fx<= rem 0)
+      (res/Ok (cons st (reverse acc)))
+      (match (hal-entropy-draw-ephemeral-port-with-hw st hw-read)
+        ((res/Err e) (res/Err e))
+        ((res/Ok p)
+         (draw-ports-hw-loop (car p) (fx- rem 1) hw-read (cons (cdr p) acc))))))
+
+  ;; Draw count (1..16) candidate ephemeral UDP ports in 49152..65535 via an explicit HW-HAL reader (K5).
+  (def hal-entropy-draw-candidate-ports-with-hw ((st HalEntropyState) (count i64)
+                                                 (hw-read (fn (i64) (res/Result str str))))
+    -> (res/Result (pair HalEntropyState (list i64)) str)
+    (if (or (fx< count 1) (fx> count 16))
+      (res/Err "ERR_ARG")
+      (draw-ports-hw-loop st count hw-read nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; v2 Qualified Native Entropy (HW-HAL Section 5.3 Verbatim, 128-Bit Restore ID)
+  ;; ---------------------------------------------------------------------------
+
+  ;; HW-HAL Section 5.3 entropy source kind 0: none / unbound.
+  (def ENTROPY-SRC-NONE () -> i64 0)
+  ;; HW-HAL Section 5.3 entropy source kind 1: CPU hardware seed (RDSEED / RNDRRS).
+  (def ENTROPY-SRC-CPU-SEED () -> i64 1)
+  ;; HW-HAL Section 5.3 entropy source kind 2: CPU hardware RNG (RDRAND / RNDR).
+  (def ENTROPY-SRC-CPU-RAND () -> i64 2)
+  ;; HW-HAL Section 5.3 entropy source kind 3: virtio-rng device.
+  (def ENTROPY-SRC-VIRTIO-RNG () -> i64 3)
+  ;; HW-HAL Section 5.3 entropy source kind 4: platform MMIO TRNG.
+  (def ENTROPY-SRC-MMIO-TRNG () -> i64 4)
+  ;; HW-HAL Section 5.3 entropy source kind 9: post-restore host seed channel.
+  (def ENTROPY-SRC-RESTORE-SEED () -> i64 9)
+  ;; Test-only entropy source kind 99: rejected unconditionally by production boot builders.
+  (def ENTROPY-SRC-TEST-INJECT () -> i64 99)
+  ;; Maximum bounded lock-free seqlock double-read attempts before failing closed ERR_STATE.
+  (def MAX-SEQLOCK-RETRIES () -> i64 8)
+
+  ;; One lock-free HAL seqlock double-read sample carrying the full 128-bit restore identity.
+  (type HalEntropySnap (pair (pair (pair i64 i64) (pair i64 i64)) (pair i64 (pair bool bool))))
+  ;; Construct a HalEntropySnap value.
+  (def make-halentropysnap ((seq-before i64) (seq-after i64) (restore-id-lo i64) (restore-id-hi i64)
+                            (reseed-epoch i64) (health-ok bool) (post-restore-reseeded bool)) -> HalEntropySnap
+    (cons (cons (cons seq-before seq-after) (cons restore-id-lo restore-id-hi))
+          (cons reseed-epoch (cons health-ok post-restore-reseeded))))
+  ;; True iff x has HalEntropySnap shape.
+  (def (halentropysnap-p a) ((x a)) -> bool (and (pairp x) (pairp (car x)) (pairp (cdr x))))
+  ;; Return seq-before of HalEntropySnap.
+  (def halentropysnap-seq-before ((s HalEntropySnap)) -> i64 (car (car (car s))))
+  ;; Return seq-after of HalEntropySnap.
+  (def halentropysnap-seq-after ((s HalEntropySnap)) -> i64 (cdr (car (car s))))
+  ;; Return restore-id-lo of HalEntropySnap.
+  (def halentropysnap-restore-id-lo ((s HalEntropySnap)) -> i64 (car (cdr (car s))))
+  ;; Return restore-id-hi of HalEntropySnap.
+  (def halentropysnap-restore-id-hi ((s HalEntropySnap)) -> i64 (cdr (cdr (car s))))
+  ;; Return reseed-epoch of HalEntropySnap.
+  (def halentropysnap-reseed-epoch ((s HalEntropySnap)) -> i64 (car (cdr s)))
+  ;; Return health-ok of HalEntropySnap.
+  (def halentropysnap-health-ok ((s HalEntropySnap)) -> bool (car (cdr (cdr s))))
+  ;; Return post-restore-reseeded of HalEntropySnap.
+  (def halentropysnap-post-restore-reseeded ((s HalEntropySnap)) -> bool (cdr (cdr (cdr s))))
+
+  ;; Immutable derived-state dependency stored on TcpConn, ResolveRecord, and TlsHandshakeState.
+  (type EntropyDep (pair i64 (pair i64 i64)))
+  ;; Construct an EntropyDep value.
+  (def make-entropydep ((restore-id-lo i64) (restore-id-hi i64) (reseed-epoch i64)) -> EntropyDep
+    (cons restore-id-lo (cons restore-id-hi reseed-epoch)))
+  ;; True iff x has EntropyDep shape.
+  (def (entropydep-p a) ((x a)) -> bool (and (pairp x) (pairp (cdr x))))
+  ;; Return restore-id-lo of EntropyDep.
+  (def entropydep-restore-id-lo ((d EntropyDep)) -> i64 (car d))
+  ;; Return restore-id-hi of EntropyDep.
+  (def entropydep-restore-id-hi ((d EntropyDep)) -> i64 (car (cdr d)))
+  ;; Return reseed-epoch of EntropyDep.
+  (def entropydep-reseed-epoch ((d EntropyDep)) -> i64 (cdr (cdr d)))
+
+  ;; One-use draw ticket returned by hal-entropy-draw-bytes-v2.
+  (type EntropyDrawTicket (pair str (pair EntropyDep i64)))
+  ;; Construct an EntropyDrawTicket value.
+  (def make-entropydrawticket ((bytes str) (dep EntropyDep) (draw-seq i64)) -> EntropyDrawTicket
+    (cons bytes (cons dep draw-seq)))
+  ;; True iff x has EntropyDrawTicket shape.
+  (def (entropydrawticket-p a) ((x a)) -> bool (and (pairp x) (pairp (cdr x))))
+  ;; Return bytes of EntropyDrawTicket.
+  (def entropydrawticket-bytes ((tkt EntropyDrawTicket)) -> str (car tkt))
+  ;; Return dep of EntropyDrawTicket.
+  (def entropydrawticket-dep ((tkt EntropyDrawTicket)) -> EntropyDep (car (cdr tkt)))
+  ;; Return draw-seq of EntropyDrawTicket.
+  (def entropydrawticket-draw-seq ((tkt EntropyDrawTicket)) -> i64 (cdr (cdr tkt)))
+
+  ;; Result bundle for hal-entropy-draw-bytes-v2-checked carrying scrubbed state even on error (L5).
+  (struct HalEntropyDrawOut
+    (ok bool) (code str) (state HalEntropyStateV2) (ticket (? EntropyDrawTicket)))
+
+  ;; Companion v2 single-owner entropy state (v1 HalEntropyState remains untouched for v1 callers).
+  (type HalEntropyStateV2
+    (pair (pair (pair bool i64) (pair bool (pair bool bool)))
+          (pair (pair (pair i64 i64) (pair i64 bool)) (pair str (pair i64 i64)))))
+  ;; Construct a HalEntropyStateV2 value.
+  (def make-halentropystatev2 ((qualified bool) (source-kind i64) (hw-available bool) (health-ok bool)
+                               (fault-injected bool) (restore-id-lo i64) (restore-id-hi i64)
+                               (reseed-epoch i64) (post-restore-reseeded bool)
+                               (pool-bytes str) (cursor i64) (draws i64)) -> HalEntropyStateV2
+    (cons (cons (cons qualified source-kind) (cons hw-available (cons health-ok fault-injected)))
+          (cons (cons (cons restore-id-lo restore-id-hi) (cons reseed-epoch post-restore-reseeded))
+                (cons pool-bytes (cons cursor draws)))))
+  ;; True iff x has HalEntropyStateV2 shape.
+  (def (halentropystatev2-p a) ((x a)) -> bool (and (pairp x) (pairp (car x)) (pairp (cdr x))))
+  ;; Return qualified of HalEntropyStateV2.
+  (def halentropystatev2-qualified ((s HalEntropyStateV2)) -> bool (car (car (car s))))
+  ;; Return source-kind of HalEntropyStateV2.
+  (def halentropystatev2-source-kind ((s HalEntropyStateV2)) -> i64 (cdr (car (car s))))
+  ;; Return hw-available of HalEntropyStateV2.
+  (def halentropystatev2-hw-available ((s HalEntropyStateV2)) -> bool (car (cdr (car s))))
+  ;; Return health-ok of HalEntropyStateV2.
+  (def halentropystatev2-health-ok ((s HalEntropyStateV2)) -> bool (car (cdr (cdr (car s)))))
+  ;; Return fault-injected of HalEntropyStateV2.
+  (def halentropystatev2-fault-injected ((s HalEntropyStateV2)) -> bool (cdr (cdr (cdr (car s)))))
+  ;; Return restore-id-lo of HalEntropyStateV2.
+  (def halentropystatev2-restore-id-lo ((s HalEntropyStateV2)) -> i64 (car (car (car (cdr s)))))
+  ;; Return restore-id-hi of HalEntropyStateV2.
+  (def halentropystatev2-restore-id-hi ((s HalEntropyStateV2)) -> i64 (cdr (car (car (cdr s)))))
+  ;; Return reseed-epoch of HalEntropyStateV2.
+  (def halentropystatev2-reseed-epoch ((s HalEntropyStateV2)) -> i64 (car (cdr (car (cdr s)))))
+  ;; Return post-restore-reseeded of HalEntropyStateV2.
+  (def halentropystatev2-post-restore-reseeded ((s HalEntropyStateV2)) -> bool (cdr (cdr (car (cdr s)))))
+  ;; Return pool-bytes of HalEntropyStateV2.
+  (def halentropystatev2-pool-bytes ((s HalEntropyStateV2)) -> str (car (cdr (cdr s))))
+  ;; Return cursor of HalEntropyStateV2.
+  (def halentropystatev2-cursor ((s HalEntropyStateV2)) -> i64 (car (cdr (cdr (cdr s)))))
+  ;; Return draws of HalEntropyStateV2.
+  (def halentropystatev2-draws ((s HalEntropyStateV2)) -> i64 (cdr (cdr (cdr (cdr s)))))
+
+  ;; True iff src-kind is a qualified HW-HAL Section 5.3 production source (rejects 0 and 99).
+  (def hal-entropy-prod-source-p ((src-kind i64)) -> bool
+    (or (fx= src-kind (ENTROPY-SRC-CPU-SEED))
+        (fx= src-kind (ENTROPY-SRC-CPU-RAND))
+        (fx= src-kind (ENTROPY-SRC-VIRTIO-RNG))
+        (fx= src-kind (ENTROPY-SRC-MMIO-TRNG))
+        (fx= src-kind (ENTROPY-SRC-RESTORE-SEED))))
+
+  ;; Production v2 certified boot initializer: rejects source-kind == 99 and unqualified platforms ERR_NOSYS.
+  (def hal-entropy-init-v2 ((qualified bool) (source-kind i64) (hw-available bool) (health-ok bool)
+                            (restore-id-lo i64) (restore-id-hi i64) (reseed-epoch i64)
+                            (post-restore-reseeded bool) (pool-bytes str))
+    -> (res/Result HalEntropyStateV2 str)
+    (cond
+      ((or (not qualified) (not (hal-entropy-prod-source-p source-kind)))
+       (res/Err "ERR_NOSYS"))
+      ((or (not hw-available) (not health-ok) (not post-restore-reseeded) (fx< reseed-epoch 1))
+       (res/Err "ERR_STATE"))
+      (t
+       (res/Ok (make-halentropystatev2
+                 t source-kind t t nil restore-id-lo restore-id-hi reseed-epoch t pool-bytes 0 0)))))
+
+  ;; Certified boot attachment builder (alias for hal-entropy-init-v2).
+  (def hal-entropy-hw-certified-new ((source-kind i64) (restore-id-lo i64) (restore-id-hi i64)
+                                     (reseed-epoch i64) (pool-bytes str))
+    -> (res/Result HalEntropyStateV2 str)
+    (hal-entropy-init-v2 t source-kind t t restore-id-lo restore-id-hi reseed-epoch t pool-bytes))
+
+  ;; Isolated test-only v2 injector (source-kind = 99; never accepted by production boot builders).
+  (def hal-entropy-v2-test-new ((restore-id-lo i64) (restore-id-hi i64)
+                                (reseed-epoch i64) (seed-bytes str)) -> HalEntropyStateV2
+    (make-halentropystatev2 t (ENTROPY-SRC-TEST-INJECT) t t nil
+                            restore-id-lo restore-id-hi reseed-epoch t seed-bytes 0 0))
+
+  ;; Immediately discard and zero-scrub all unread buffered pool bytes in st.
+  (def hal-entropy-v2-scrub-pool ((st HalEntropyStateV2)) -> HalEntropyStateV2
+    (make-halentropystatev2
+      (halentropystatev2-qualified st) (halentropystatev2-source-kind st)
+      (halentropystatev2-hw-available st) (halentropystatev2-health-ok st)
+      (halentropystatev2-fault-injected st)
+      (halentropystatev2-restore-id-lo st) (halentropystatev2-restore-id-hi st)
+      (halentropystatev2-reseed-epoch st) (halentropystatev2-post-restore-reseeded st)
+      "" 0 (halentropystatev2-draws st)))
+
+  ;; Latch a hardware fault on HalEntropyStateV2 and scrub unread buffered bytes.
+  (def hal-entropy-v2-inject-fault ((st HalEntropyStateV2)) -> HalEntropyStateV2
+    (make-halentropystatev2
+      (halentropystatev2-qualified st) (halentropystatev2-source-kind st)
+      (halentropystatev2-hw-available st) nil t
+      (halentropystatev2-restore-id-lo st) (halentropystatev2-restore-id-hi st)
+      (halentropystatev2-reseed-epoch st) (halentropystatev2-post-restore-reseeded st)
+      "" 0 (halentropystatev2-draws st)))
+
+  ;; True iff v2 entropy state is qualified, bound, healthy, reseeded, and not faulted.
+  (def hal-entropy-v2-available-p ((st HalEntropyStateV2)) -> bool
+    (and (halentropystatev2-qualified st)
+         (halentropystatev2-hw-available st)
+         (halentropystatev2-health-ok st)
+         (not (halentropystatev2-fault-injected st))
+         (halentropystatev2-post-restore-reseeded st)
+         (or (hal-entropy-prod-source-p (halentropystatev2-source-kind st))
+             (fx= (halentropystatev2-source-kind st) (ENTROPY-SRC-TEST-INJECT)))))
+
+  ;; Bounded lock-free seqlock double-read loop (at most MAX-SEQLOCK-RETRIES = 8 attempts).
+  (def- seqlock-read-loop ((reader (fn (i64) HalEntropySnap)) (attempt i64))
+    -> (res/Result HalEntropySnap str)
+    (if (fx>= attempt (MAX-SEQLOCK-RETRIES))
+      (res/Err "ERR_STATE")
+      (let* ((snap (reader attempt))
+             (s0 (halentropysnap-seq-before snap))
+             (s1 (halentropysnap-seq-after snap)))
+        (if (and (fx>= s0 0) (fx= (fxand s0 1) 0) (fx= s0 s1))
+          (res/Ok snap)
+          (seqlock-read-loop reader (fx+ attempt 1))))))
+
+  ;; Perform a bounded lock-free seqlock double-read (fails closed ERR_STATE if torn > 8 times).
+  (def hal-entropy-seqlock-read ((reader (fn (i64) HalEntropySnap))) -> (res/Result HalEntropySnap str)
+    (seqlock-read-loop reader 0))
+
+  ;; Recheck live HAL 128-bit restore identity, reseed epoch, and health against st.
+  (def hal-entropy-v2-recheck ((st HalEntropyStateV2) (reader (fn (i64) HalEntropySnap)))
+    -> (res/Result (pair HalEntropyStateV2 HalEntropySnap) str)
+    (cond
+      ((not (halentropystatev2-qualified st)) (res/Err "ERR_NOSYS"))
+      ((not (hal-entropy-v2-available-p st)) (res/Err "ERR_STATE"))
+      (t
+       (match (hal-entropy-seqlock-read reader)
+         ((res/Err e) (res/Err e))
+         ((res/Ok snap)
+          (if (and (halentropysnap-health-ok snap)
+                   (halentropysnap-post-restore-reseeded snap)
+                   (fx= (halentropysnap-restore-id-lo snap) (halentropystatev2-restore-id-lo st))
+                   (fx= (halentropysnap-restore-id-hi snap) (halentropystatev2-restore-id-hi st))
+                   (fx= (halentropysnap-reseed-epoch snap) (halentropystatev2-reseed-epoch st)))
+            (res/Ok (cons st snap))
+            (res/Err "ERR_STATE")))))))
+
+  ;; Lock-free seqlock double-read recheck of an immutable EntropyDep at IfcQueueLock TX post cut (K5).
+  (def hal-entropy-dep-recheck ((dep EntropyDep) (reader (fn (i64) HalEntropySnap)))
+    -> (res/Result bool str)
+    (match (hal-entropy-seqlock-read reader)
+      ((res/Err e) (res/Err e))
+      ((res/Ok snap)
+       (if (and (halentropysnap-health-ok snap)
+                (halentropysnap-post-restore-reseeded snap)
+                (fx= (halentropysnap-restore-id-lo snap) (entropydep-restore-id-lo dep))
+                (fx= (halentropysnap-restore-id-hi snap) (entropydep-restore-id-hi dep))
+                (fx= (halentropysnap-reseed-epoch snap) (entropydep-reseed-epoch dep)))
+         (res/Ok t)
+         (res/Err "ERR_STATE")))))
+
+  ;; Consume n bytes ONCE from HalEntropyStateV2 after seqlock recheck, discarding consumed bytes
+  ;; and returning (new-state . EntropyDrawTicket) preserving (state . value) pair ordering.
+  (def hal-entropy-draw-bytes-v2 ((st HalEntropyStateV2) (n i64)
+                                  (reader (fn (i64) HalEntropySnap)))
+    -> (res/Result (pair HalEntropyStateV2 EntropyDrawTicket) str)
+    (cond
+      ((or (fx< n 1) (fx> n (ENTROPY-MAX-DRAW))) (res/Err "ERR_ARG"))
+      ((not (halentropystatev2-qualified st)) (res/Err "ERR_NOSYS"))
+      (t
+       (match (hal-entropy-v2-recheck st reader)
+         ((res/Err e) (res/Err e))
+         ((res/Ok _)
+          (let* ((buf (halentropystatev2-pool-bytes st))
+                 (cur (halentropystatev2-cursor st))
+                 (end (fx+ cur n)))
+            (if (or (fx< cur 0) (fx> end (len buf)))
+              (res/Err "ERR_STATE")
+              (let ((nxt (sys/os-ctr-next (halentropystatev2-draws st))))
+                (if (fx< nxt 0)
+                  (res/Err "ERR_LIMIT")
+                  (let* ((out (sub buf cur end))
+                         (rem (sub buf end (len buf)))
+                         (dep (make-entropydep (halentropystatev2-restore-id-lo st)
+                                               (halentropystatev2-restore-id-hi st)
+                                               (halentropystatev2-reseed-epoch st)))
+                         (st2 (make-halentropystatev2
+                                (halentropystatev2-qualified st)
+                                (halentropystatev2-source-kind st)
+                                (halentropystatev2-hw-available st)
+                                (halentropystatev2-health-ok st)
+                                (halentropystatev2-fault-injected st)
+                                (halentropystatev2-restore-id-lo st)
+                                (halentropystatev2-restore-id-hi st)
+                                (halentropystatev2-reseed-epoch st)
+                                (halentropystatev2-post-restore-reseeded st)
+                                rem 0 nxt)))
+                    (res/Ok (cons st2 (make-entropydrawticket out dep nxt)))))))))))))
+
+  ;; Consume n bytes ONCE from HalEntropyStateV2 after seqlock recheck, immediately returning
+  ;; scrubbed state (empty pool) alongside any error on restore-id/epoch/health mismatch (L5).
+  (def hal-entropy-draw-bytes-v2-checked ((st HalEntropyStateV2) (n i64)
+                                          (reader (fn (i64) HalEntropySnap))) -> HalEntropyDrawOut
+    (match (hal-entropy-draw-bytes-v2 st n reader)
+      ((res/Ok p) (make-halentropydrawout t "" (car p) (cdr p)))
+      ((res/Err e) (make-halentropydrawout nil e (hal-entropy-v2-scrub-pool st) nil))))
+
+  ;; Draw a 32-bit TCP ISN plus immutable EntropyDep from HalEntropyStateV2.
+  (def hal-entropy-draw-u32-v2 ((st HalEntropyStateV2) (reader (fn (i64) HalEntropySnap)))
+    -> (res/Result (pair HalEntropyStateV2 (pair i64 EntropyDep)) str)
+    (match (hal-entropy-draw-bytes-v2 st 4 reader)
+      ((res/Err e) (res/Err e))
+      ((res/Ok p)
+       (let* ((tkt (cdr p))
+              (bs (entropydrawticket-bytes tkt))
+              (v (fxor (fxor (fxshl (byte bs 0) 24) (fxshl (byte bs 1) 16))
+                       (fxor (fxshl (byte bs 2) 8) (byte bs 3)))))
+         (res/Ok (cons (car p) (cons v (entropydrawticket-dep tkt)))))))))

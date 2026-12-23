@@ -80,8 +80,7 @@ theorem int8_pack4_unpack_exact (b0 b1 b2 b3 : Int)
   have hdiv1 : (i8ToU8 b0 + 256 * (i8ToU8 b1 + 256 * (i8ToU8 b2 + 256 * i8ToU8 b3))) / 2 ^ (8 * 1) % 256 = i8ToU8 b1 := by omega
   have hdiv2 : (i8ToU8 b0 + 256 * (i8ToU8 b1 + 256 * (i8ToU8 b2 + 256 * i8ToU8 b3))) / 2 ^ (8 * 2) % 256 = i8ToU8 b2 := by omega
   have hdiv3 : (i8ToU8 b0 + 256 * (i8ToU8 b1 + 256 * (i8ToU8 b2 + 256 * i8ToU8 b3))) / 2 ^ (8 * 3) % 256 = i8ToU8 b3 := by omega
-  rw [hdiv0, hdiv1, hdiv2, hdiv3]
-  exact ⟨r0, r1, r2, r3⟩
+  rw [hdiv0, hdiv1, hdiv2, hdiv3]; exact .intro r0 (.intro r1 (.intro r2 r3))
 
 /-- Floor binary log2 for positive naturals (`<= 128`), giving the unbiased IEEE-754 exponent
     shift of `|w|`. -/
@@ -101,23 +100,20 @@ def natLog2 (n : Nat) : Nat :=
 theorem int8_scale_256_exact_dyadic (w : Int) (hlo : -128 ≤ w) (hhi : w ≤ 127) (hne : w ≠ 0) :
     1 ≤ w.natAbs ∧ w.natAbs ≤ 128 ∧ w.natAbs < 16777216 ∧
     (-126 : Int) ≤ (natLog2 w.natAbs : Int) - 8 ∧ (natLog2 w.natAbs : Int) - 8 ≤ -1 := by
-  have hm1 : 1 ≤ w.natAbs := by omega
-  have hm2 : w.natAbs ≤ 128 := by omega
+  have hm1 : 1 <= w.natAbs := by omega
+  have hm2 : w.natAbs <= 128 := by omega
   have hlog : natLog2 w.natAbs ≤ 7 := by
-    unfold natLog2
-    split
-    · decide
+    unfold natLog2; split; . decide
     · split
-      · decide
+      . decide
       · split
-        · decide
+        . decide
         · split
-          · decide
+          . decide
           · split
-            · decide
+            . decide
             · split
-              · decide
-              · split <;> decide
+              (. decide); . split <;> decide
   omega
 
 /-- Theorem 3: Concrete `480`-pt complex DIT FFT (`4 * 4 * 2 * 3 * 5`, strides `q = 1, 4, 16, 32, 96`)
@@ -131,7 +127,7 @@ theorem rnnoise_fft960_stage_bounds (s b r j k : Nat) :
     (s = 3 → b < 5 → r < 3 → j < 32 → b * 96 + r * 32 + j < 480) ∧
     (s = 4 → b < 1 → r < 5 → j < 96 → b * 480 + r * 96 + j < 480) ∧
     (k ≤ 480 → 480 - k ≤ 480 ∧ k < 481) := by
-  refine ⟨rfl, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> intros <;> omega
+  refine .intro rfl (.intro ?_ (.intro ?_ (.intro ?_ (.intro ?_ (.intro ?_ ?_))))) <;> intros <;> omega
 
 /-- Frozen RNNoise 22-band Opus/ERB edge table at 48 kHz / 960-pt FFT (`eband5ms * 4`). -/
 def rnnoiseEband48k : List Nat :=
@@ -152,7 +148,7 @@ theorem rnnoise_erb22_bin_accumulation_bounds (k : Nat) :
     rnnoiseEband48k.getD 0 999 = 0 ∧
     rnnoiseEband48k.getD 21 0 = 400 ∧
     (401 ≤ k ∧ k ≤ 480 → k < 481 ∧ (21 : Nat) < 22) := by
-  refine ⟨rfl, rfl, rfl, rfl, fun hk => by omega⟩
+  refine .intro rfl (.intro rfl (.intro rfl (.intro rfl (fun hk => by omega))))
 
 /-- Concrete `(offset, word_count)` slices for all 12 RNNoise v0.1.1 tensors packed into `21,877`
     `EI32` `KConst` words (`86,952` weights + `551` biases = `87,503` `int8` parameters). -/
@@ -197,12 +193,10 @@ theorem opus_toc_packet_and_duration_ceiling
     frames * frame_bytes ≤ 61200 ∧
     frames * frame_bytes + overhead ≤ 61440 ∧
     frames * (frame_dur_half_ms * 24) ≤ 5760 := by
-  have hpay : frames * frame_bytes ≤ 48 * 1275 := Nat.mul_le_mul hf2 hfb
+  have hpay : frames * frame_bytes <= 48 * 1275 := Nat.mul_le_mul hf2 hfb
   have hsamp : frames * (frame_dur_half_ms * 24) = (frames * frame_dur_half_ms) * 24 :=
     (Nat.mul_assoc frames frame_dur_half_ms 24).symm
-  have hsamp2 : (frames * frame_dur_half_ms) * 24 ≤ 240 * 24 :=
-    Nat.mul_le_mul_right 24 hdur
-  omega
+  have hsamp2 : (frames * frame_dur_half_ms) * 24 <= 240 * 24 := Nat.mul_le_mul_right 24 hdur; omega
 
 /-- Concrete single-step range-coder normalization (`rng <<= 8` while `rng <= 2^23`, capped at 3 steps). -/
 def rcRenormStep (rng : Nat) : Nat :=
@@ -217,15 +211,10 @@ def rcRenorm3 (rng : Nat) : Nat :=
 theorem opus_rc_renorm_terminates_and_restores_rng (rng : Nat)
     (hpos : 1 ≤ rng) (hle : rng ≤ 8388608) :
     8388608 < rcRenorm3 rng ∧ rcRenorm3 rng < 4294967296 := by
-  unfold rcRenorm3 rcRenormStep
-  by_cases h1 : rng * 256 ≤ 8388608
+  unfold rcRenorm3 rcRenormStep; by_cases h1 : rng * 256 <= 8388608
   · by_cases h2 : rng * 256 * 256 ≤ 8388608
-    · simp only [hle, h1, h2, ↓reduceIte]
-      omega
-    · simp only [hle, h1, h2, ↓reduceIte]
-      omega
-  · simp only [hle, h1, ↓reduceIte]
-    omega
+    (. simp only [hle, h1, h2, reduceIte]; omega); . simp only [hle, h1, h2, reduceIte]; omega
+  . simp only [hle, h1, reduceIte]; omega
 
 /-- Theorem 8: Concrete `EcEnc` `libopus` write-path and `ec_enc_done` safety:
     (a) under `offs + end_offs < storage`, front write at `offs` stays strictly below tail `[storage - end_offs ..)`
@@ -242,7 +231,7 @@ theorem opus_rc_enc_write_and_done_safety
       storage - 1 - end_offs < storage ∧
       offs + (end_offs + 1) ≤ storage) ∧
     (avail ≤ 8 → raw_win % (2 ^ avail) < 2 ^ avail) := by
-  refine ⟨fun h => by omega, fun _ => Nat.mod_lt raw_win (Nat.two_pow_pos avail)⟩
+  refine .intro (fun h => by omega) (fun _ => Nat.mod_lt raw_win (Nat.two_pow_pos avail))
 
 /-- Frozen RFC 6716 Table 55 CELT 48 kHz 22 critical-band edges (`eBands[0..21]`). -/
 def opusCeltEBands : List Nat :=
@@ -263,10 +252,9 @@ theorem opus_celt_ebands22_bounds (lm : Nat) (hlm : lm ≤ 3) :
     | 2 => decide
     | 3 => decide
     | n + 4 => omega
-  refine ⟨rfl, rfl, ?_, ?_⟩
-  · rw [h21]
-    exact Nat.mul_le_mul_right (2 ^ lm) (by decide : 100 ≤ 120)
-  · exact Nat.le_trans (Nat.mul_le_mul_left 120 hpow) (by decide : 120 * 8 ≤ 960)
+  refine .intro rfl (.intro rfl (.intro ?_ ?_))
+  . rw [h21]; exact Nat.mul_le_mul_right (2 ^ lm) (by decide : 100 <= 120)
+  . exact Nat.le_trans (Nat.mul_le_mul_left 120 hpow) (by decide : 120 * 8 <= 960)
 
 /-- Theorem 10: RFC 7845 Ogg page ceiling (`27 + n_segs + sum_laces <= 65307`), streaming continuation
     cap (`pending + seg_len <= 61440` preserved across arbitrary pages), and granule `-1` sentinel
@@ -279,8 +267,8 @@ theorem opus_ogg_page_and_continuation_cap
     27 + n_segs + sum_laces ≤ 65307 ∧
     pending + seg_len ≤ 61440 ∧
     (completed_packets > 0 → granule ≠ -1) := by
-  have hmax : n_segs * 255 ≤ 255 * 255 := Nat.mul_le_mul_right 255 hs
-  refine ⟨by omega, hcont, fun hc hg => by have := hgran hg; omega⟩
+  have hmax : n_segs * 255 <= 255 * 255 := Nat.mul_le_mul_right 255 hs
+  refine .intro (by omega) (.intro hcont (fun hc hg => by have := hgran hg; omega))
 
 -- ============================================================================
 -- Part 3: Track A3 Win64 COFF & CLAP/AUv3 Plugin Shims (Theorems 11-14)
@@ -298,7 +286,7 @@ theorem win64_frame_layout_disjoint_and_below_guard_page
     224 ≤ loc_base ∧
     (∀ a b, a < 224 → 224 ≤ b → a ≠ b) ∧
     frame_sz + 16 ≤ 4096 := by
-  refine ⟨by omega, fun a b ha hb => by omega, by omega⟩
+  refine .intro (by omega) (.intro (fun a b ha hb => by omega) (by omega))
 
 /-- Theorem 12: Win64 prologue encoded byte lengths under `x64_enc.aln` (`1` push rbp + `7` sub rsp +
     `4 + 6*5 = 34` 7x GPR saves + `4*6 + 6*9 = 78` 10x 2B-VEX `vmovdqa` = `120 B <= 255 B`; conservative
@@ -332,19 +320,15 @@ theorem clap_chunk_partition_and_pending_note_off_drain
     (drainPendingStep rem E true < rem) ∧
     (drainPendingStep (drainPendingStep (drainPendingStep (drainPendingStep voice_count 16 true) 16 true) 16 true) 16 true = 0) := by
   have h1 : 1 ≤ Nat.min rem max_frames ∧ Nat.min rem max_frames ≤ max_frames ∧
-            Nat.min rem max_frames + (rem - Nat.min rem max_frames) = rem := by
-    simp only [Nat.min_def]
-    split <;> omega
+            Nat.min rem max_frames + (rem - Nat.min rem max_frames) = rem := by simp only [Nat.min_def]; split <;> omega
   have h2 : Nat.min in_count 256 ≤ 256 ∧ Nat.min in_count 2048 ≤ 2048 := by
     constructor <;> (simp only [Nat.min_def]; split <;> omega)
   have h3 : drainPendingStep rem E false = rem := rfl
   have h4 : drainPendingStep rem E true < rem := by
-    simp only [drainPendingStep, ↓reduceIte, Nat.min_def]
-    split <;> omega
+    simp only [drainPendingStep, reduceIte, Nat.min_def]; split <;> omega
   have h5 : drainPendingStep (drainPendingStep (drainPendingStep (drainPendingStep voice_count 16 true) 16 true) 16 true) 16 true = 0 := by
-    simp only [drainPendingStep, ↓reduceIte, Nat.min_def]
-    repeat (first | split | omega)
-  exact ⟨h1, h2, h3, h4, h5⟩
+    simp only [drainPendingStep, reduceIte, Nat.min_def]; repeat (first | split | omega)
+  exact .intro h1 (.intro h2 (.intro h3 (.intro h4 h5)))
 
 /-- Signed-overflow-free AUv3 chunk-relative timestamp clamp matching `adsp_auv3_clamp_event_time`. -/
 def auv3ClampEventTime (ev_t chunk_start chunk : Int) : Int :=
@@ -363,12 +347,8 @@ theorem shadow_slot_mask_64_and_checked_timestamp_bounds
     (2 ^ slot_idx < 2 ^ 64) ∧
     (0 ≤ auv3ClampEventTime ev_t chunk_start chunk ∧ auv3ClampEventTime ev_t chunk_start chunk < chunk) := by
   have h64 : slot_idx < 64 := by omega
-  have hpow : 2 ^ slot_idx < 2 ^ 64 := Nat.pow_lt_pow_right (by decide : 1 < 2) h64
-  refine ⟨h64, hpow, ?_⟩
-  unfold auv3ClampEventTime
-  split
-  · omega
-  · split <;> omega
+  have hpow : 2 ^ slot_idx < 2 ^ 64 := Nat.pow_lt_pow_right (by decide : 1 < 2) h64; refine .intro h64 (.intro hpow ?_)
+  unfold auv3ClampEventTime; split; (. omega); . split <;> omega
 
 -- ============================================================================
 -- Part 4: Track D Modular Synth/FX & MIDI 2.0/MPE (Theorems 15-20)
@@ -383,7 +363,7 @@ theorem wt_and_granular_wrap_bounds (frame p d : Nat) (hf : frame < 8) :
     ((p + d) % 16384) < 16384 := by
   have h1 : (p + d) % 256 < 256 := Nat.mod_lt _ (by decide : 0 < 256)
   have h2 : (p + d) % 16384 < 16384 := Nat.mod_lt _ (by decide : 0 < 16384)
-  have h3 : (frame + 1) * 256 ≤ 2048 := by omega
+  have h3 : (frame + 1) * 256 <= 2048 := by omega
   omega
 
 /-- Clamp integer-scaled value to `[lo, hi]`. -/
@@ -410,31 +390,23 @@ theorem zdf_ladder_inductive_box_and_newton_denom_ge_one
     (-1600 ≤ s0 + s1 + s2 + s3 ∧ s0 + s1 + s2 + s3 ≤ 1600) ∧
     (-400 ≤ clampInt next_raw (-400) 400 ∧ clampInt next_raw (-400) 400 ≤ 400) := by
   have sq_nn : ∀ x : Int, 0 ≤ x * x := fun x => by
-    by_cases hx : 0 ≤ x
-    · exact Int.mul_nonneg hx hx
-    · exact Int.mul_nonneg_of_nonpos_of_nonpos (by omega) (by omega)
-  have hz2_nonneg : 0 ≤ z * z := sq_nn z
-  have hden_pos : 0 < 270000 + 9 * (z * z) := by omega
-  have hmid_pos : 0 ≤ 270000 + z * z := by omega
-  have hhi_fac : 0 ≤ (300 - z) * (270000 + z * z) := Int.mul_nonneg (by omega) hmid_pos
+    by_cases hx : 0 <= x; . exact Int.mul_nonneg hx hx
+    . exact Int.mul_nonneg_of_nonpos_of_nonpos (by omega) (by omega)
+  have hz2_nonneg : 0 <= z * z := sq_nn z; have hden_pos : 0 < 270000 + 9 * (z * z) := by omega
+  have hmid_pos : 0 <= 270000 + z * z := by omega
+  have hhi_fac : 0 <= (300 - z) * (270000 + z * z) := Int.mul_nonneg (by omega) hmid_pos
   have hhi_id : 300 * (270000 + 9 * (z * z)) - z * (270000 + z * z) =
-                (300 - z) * (270000 + z * z) + 2400 * (z * z) := by
-    rw [Int.sub_mul, Int.mul_add, Int.mul_add]; omega
-  have hlo_fac : 0 ≤ (300 + z) * (270000 + z * z) := Int.mul_nonneg (by omega) hmid_pos
+                (300 - z) * (270000 + z * z) + 2400 * (z * z) := by rw [Int.sub_mul, Int.mul_add, Int.mul_add]; omega
+  have hlo_fac : 0 <= (300 + z) * (270000 + z * z) := Int.mul_nonneg (by omega) hmid_pos
   have hlo_id : z * (270000 + z * z) + 300 * (270000 + 9 * (z * z)) =
-                (300 + z) * (270000 + z * z) + 2400 * (z * z) := by
-    rw [Int.add_mul, Int.mul_add, Int.mul_add]; omega
+                (300 + z) * (270000 + z * z) + 2400 * (z * z) := by rw [Int.add_mul, Int.mul_add, Int.mul_add]; omega
   have hdnum_nn : 0 ≤ 9 * (90000 - z * z) * (90000 - z * z) := by
-    have hsq : 0 ≤ (90000 - z * z) * (90000 - z * z) := sq_nn (90000 - z * z)
-    rw [Int.mul_assoc]
-    exact Int.mul_nonneg (by decide : (0 : Int) ≤ 9) hsq
-  have hkg : 0 ≤ k * g4 := Int.mul_nonneg hk hg4
-  have hterm : 0 ≤ k * g4 * (9 * (90000 - z * z) * (90000 - z * z)) := Int.mul_nonneg hkg hdnum_nn
+    have hsq : 0 <= (90000 - z * z) * (90000 - z * z) := sq_nn (90000 - z * z); rw [Int.mul_assoc]
+    exact Int.mul_nonneg (by decide : (0 : Int) <= 9) hsq
+  have hkg : 0 <= k * g4 := Int.mul_nonneg hk hg4
+  have hterm : 0 <= k * g4 * (9 * (90000 - z * z) * (90000 - z * z)) := Int.mul_nonneg hkg hdnum_nn
   refine ⟨⟨hden_pos, by omega, by omega⟩, ⟨hdnum_nn, by omega⟩, by omega, ?_⟩
-  unfold clampInt
-  split
-  · omega
-  · split <;> omega
+  unfold clampInt; split; (. omega); . split <;> omega
 
 /-- Frozen 31-tap Kaiser (`beta = 6.5`) half-band FIR taps scaled by `10^8` (exact integer mirror of
     `nodes_fx_p3.aln/tape-sat-hb31-coeffs`: symmetric, 7 even zero pairs, center tap `50000000`). -/
@@ -458,8 +430,7 @@ theorem tape_sat_hb31_symmetry_delay_and_dc_pole :
     sumInts tapeSatHb31Scaled = 100000000 ∧
     2 * sumInts tapeSatHb31Scaled = 200000000 ∧
     ((31 - 1) / 2 + (31 - 1) / 2) / 2 = 15 ∧
-    (995 : Nat) < 1000 := by
-  decide
+    (995 : Nat) < 1000 := by decide
 
 /-- Theorem 18: Shimmer dual-tap Hann convex combination (`w0 >= 0, w1 >= 0, w0 + w1 = S`) stays
     strictly within `[-P, P]` whenever both taps lie in `[-P, P]`, and feedback scalar
@@ -472,18 +443,16 @@ theorem shimmer_hann_dual_tap_and_per_sample_fb_bound
     (hg : 0 ≤ g ∧ g ≤ 92) (hfb : -100 ≤ fb ∧ fb ≤ 100) :
     (-S * P ≤ w0 * x0 + w1 * x1 ∧ w0 * x0 + w1 * x1 ≤ S * P) ∧
     (-9200 ≤ g * fb ∧ g * fb ≤ 9200) := by
-  have ha1 : w0 * (-P) ≤ w0 * x0 := Int.mul_le_mul_of_nonneg_left hx0.1 hw0
-  have ha2 : w0 * x0 ≤ w0 * P := Int.mul_le_mul_of_nonneg_left hx0.2 hw0
-  have hb1 : w1 * (-P) ≤ w1 * x1 := Int.mul_le_mul_of_nonneg_left hx1.1 hw1
-  have hb2 : w1 * x1 ≤ w1 * P := Int.mul_le_mul_of_nonneg_left hx1.2 hw1
+  have ha1 : w0 * (-P) <= w0 * x0 := Int.mul_le_mul_of_nonneg_left hx0.1 hw0
+  have ha2 : w0 * x0 <= w0 * P := Int.mul_le_mul_of_nonneg_left hx0.2 hw0
+  have hb1 : w1 * (-P) <= w1 * x1 := Int.mul_le_mul_of_nonneg_left hx1.1 hw1
+  have hb2 : w1 * x1 <= w1 * P := Int.mul_le_mul_of_nonneg_left hx1.2 hw1
   have hs1 : (w0 + w1) * (-P) = w0 * (-P) + w1 * (-P) := Int.add_mul w0 w1 (-P)
   have hs2 : (w0 + w1) * P = w0 * P + w1 * P := Int.add_mul w0 w1 P
-  have hneg : S * (-P) = -S * P := by
-    rw [Int.mul_neg, Int.neg_mul]
-  have hfb1 : g * (-100) ≤ g * fb := Int.mul_le_mul_of_nonneg_left hfb.1 hg.1
-  have hfb2 : g * fb ≤ g * 100 := Int.mul_le_mul_of_nonneg_left hfb.2 hg.1
-  rw [← hsum] at hneg ⊢
-  refine ⟨⟨by omega, by omega⟩, ⟨by omega, by omega⟩⟩
+  have hneg : S * (-P) = -S * P := by rw [Int.mul_neg, Int.neg_mul]
+  have hfb1 : g * (-100) <= g * fb := Int.mul_le_mul_of_nonneg_left hfb.1 hg.1
+  have hfb2 : g * fb <= g * 100 := Int.mul_le_mul_of_nonneg_left hfb.2 hg.1; rw [<- hsum] at hneg |-
+  refine .intro (.intro (by omega) (by omega)) (.intro (by omega) (by omega))
 
 /-- Theorem 19: MIDI 2.0 16-bit velocity (`v in [0, 65535] -> 0 <= v <= 65535`) and exact piecewise
     32-bit pitch-bend normalization around `2^31 = 2147483648` (`u = 0 -> -1`, `0 < u < 2^31 -> (-1, 0)`,
@@ -525,7 +494,7 @@ theorem mpe_stamped_release_generation_safety (sl : MpeSlot) (newKey : Nat)
   have hne : (sl.gen == sl.gen + 1) = false := by
     simp
   simp only [hne, Bool.false_eq_true, ↓reduceIte]
-  exact ⟨by omega, by omega, trivial, trivial⟩
+  exact .intro (by omega) (.intro (by omega) (.intro trivial trivial))
 
 -- ============================================================================
 -- Part 5: M2 GEMV Emitter Safety & Equivalence (Theorems 21-24)
@@ -556,11 +525,8 @@ theorem gemv_non_aliasing_preserves_input_vec
   | cons hd tl ih =>
     cases hd with
     | mk anm val =>
-      unfold gemvNonAliasing at hnoalias
-      unfold gemvStepAll
-      rw [ih (gemvUpdateEnv env anm val) hnoalias.2]
-      unfold gemvUpdateEnv
-      have hne : xnm ≠ anm := fun h => hnoalias.1 h.symm
+      unfold gemvNonAliasing at hnoalias; unfold gemvStepAll; rw [ih (gemvUpdateEnv env anm val) hnoalias.2]
+      unfold gemvUpdateEnv; have hne : Not (xnm = anm) := fun h => hnoalias.1 h.symm
       simp [hne]
 
 /-- Fast-path eligibility predicate matching the call-site guard in `lib/audio_rt/emit_x64_expr.aln`
@@ -582,9 +548,8 @@ theorem gemv_crossfade_remap_guard_preserves_inst_b
     rn ≠ remap rn ∧
     (2 ≤ n → gemvFastPathEligible true false n = true) := by
   have hlt : rn < remap rn := Nat.lt_of_lt_of_le hrn (hdisj rn hrn)
-  refine ⟨rfl, ?_, Nat.ne_of_lt hlt, fun hn => ?_⟩
-  · unfold gemvFastPathEligible; cases regRemapEmpty <;> rfl
-  · unfold gemvFastPathEligible; simp [hn]
+  refine .intro rfl (.intro ?_ (.intro (Nat.ne_of_lt hlt) (fun hn => ?_)))
+  (. unfold gemvFastPathEligible; cases regRemapEmpty <;> rfl); . unfold gemvFastPathEligible; simp [hn]
 
 /-- Theorem 23: Even-trip `unroll2` (`2 * (n / 2) = n` when `n % 2 = 0`, disjoint slots `2 * j` and
     `2 * j + 1`), 4-phase xcorr4x4 indexing (`4 * p + l < 4 * k`), and paired 2-accumulator (8-lane
@@ -627,17 +592,11 @@ theorem gemv_sxtw_index_widening_and_stride_bounds
     (baseOff : Int) ≤ (baseOff : Int) + (sxtw32 inv + (stride * vn : Nat) + (coff : Int)) * 4 ∧
     (baseOff : Int) + (sxtw32 inv + (stride * vn : Nat) + (coff : Int)) * 4 + (width * 4 : Nat) ≤ (slabBytes : Int) := by
   have hmod : inv % 4294967296 = inv := Nat.mod_eq_of_lt (by omega)
-  have hzx : zext32 inv = (inv : Int) := by
-    unfold zext32
-    rw [hmod]
+  have hzx : zext32 inv = (inv : Int) := by unfold zext32; rw [hmod]
   have hsx : sxtw32 inv = (inv : Int) := by
-    unfold sxtw32
-    rw [hmod]
-    have hlt : inv < 2147483648 := hinv
-    simp only [hlt, ↓reduceIte]
-  have hmul : stride * vn ≤ stride * n := Nat.mul_le_mul_left stride (Nat.le_of_lt hvn)
-  rw [hzx, hsx]
-  refine ⟨rfl, rfl, rfl, by omega, by omega⟩
+    unfold sxtw32; rw [hmod]; have hlt : inv < 2147483648 := hinv; simp only [hlt, reduceIte]
+  have hmul : stride * vn <= stride * n := Nat.mul_le_mul_left stride (Nat.le_of_lt hvn); rw [hzx, hsx]
+  refine .intro rfl (.intro rfl (.intro rfl (.intro (by omega) (by omega))))
 
 -- ============================================================================
 -- Part 6: M3 Win64 COFF Auditor Security Invariants (Theorems 25-28)
@@ -702,47 +661,29 @@ theorem coff_nonproc_slab_provenance_and_store_safety
     (auditNonProcSlabSafe mb false isRbx hasIdx prov d w slabSz = true →
       (isRbx = true ∧ hasIdx = false ∧ 264 ≤ d ∧ d + w ≤ slabSz) ∨
       ∃ off, prov mb = some off ∧ 264 ≤ off + d ∧ off + d + w ≤ slabSz) := by
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
-  · intro h1 h2; unfold stepNonProcProv; simp [h1, h2]
-  · intro hne; unfold stepNonProcProv; simp [hne]
-  · unfold stepNonProcProv; simp
-  · intro hnone
-    unfold joinNonProcProv
-    rw [hnone]
-    cases prov r <;> rfl
-  · intro hnone
-    unfold auditNonProcSlabSafe
-    rw [hnone]
-    rfl
+  refine .intro ?_ (.intro ?_ (.intro ?_ (.intro ?_ (.intro ?_ ?_))))
+  (. intro h1 h2; unfold stepNonProcProv; simp [h1, h2]); . intro hne; unfold stepNonProcProv; simp [hne]
+  (. unfold stepNonProcProv; simp); . intro hnone; unfold joinNonProcProv; rw [hnone]; cases prov r <;> rfl
+  . intro hnone; unfold auditNonProcSlabSafe; rw [hnone]; rfl
   · intro hok
-    unfold auditNonProcSlabSafe at hok
-    cases hpm : prov mb with
+    unfold auditNonProcSlabSafe at hok; cases hpm : prov mb with
     | none =>
-      rw [hpm] at hok
-      cases isRbx with
+      rw [hpm] at hok; cases isRbx with
       | false => simp at hok
       | true =>
         cases hasIdx with
         | true => simp at hok
-        | false =>
-          simp at hok
-          exact Or.inl ⟨rfl, rfl, hok.1, hok.2⟩
+        | false => simp at hok; exact Or.inl (.intro rfl (.intro rfl (.intro hok.1 hok.2)))
     | some off =>
-      rw [hpm] at hok
-      cases hrbx : isRbx with
-      | false =>
-        simp [hrbx] at hok
-        exact Or.inr ⟨off, rfl, hok.1, hok.2⟩
+      rw [hpm] at hok; cases hrbx : isRbx with
+      | false => simp [hrbx] at hok; exact Or.inr (.intro off (.intro rfl (.intro hok.1 hok.2)))
       | true =>
         cases hidx : hasIdx with
-        | true =>
-          simp [hrbx, hidx] at hok
-          exact Or.inr ⟨off, rfl, hok.1, hok.2⟩
+        | true => simp [hrbx, hidx] at hok; exact Or.inr (.intro off (.intro rfl (.intro hok.1 hok.2)))
         | false =>
-          simp [hrbx, hidx] at hok
-          cases hok with
-          | inl h => exact Or.inl ⟨rfl, rfl, h.1, h.2⟩
-          | inr h => exact Or.inr ⟨off, rfl, h.1, h.2⟩
+          simp [hrbx, hidx] at hok; cases hok with
+          | inl h => exact Or.inl (.intro rfl (.intro rfl (.intro h.1 h.2)))
+          | inr h => exact Or.inr (.intro off (.intro rfl (.intro h.1 h.2)))
 
 /-- Abstract instruction class for backward EFLAGS provenance scanning (`check-vucomi-eflags` in
     `lib/audio_rt/x64_audit_coff.aln`), including CFG branch targets that could bypass `vucomis*`. -/
@@ -779,15 +720,13 @@ theorem coff_vucomis_eflags_provenance_sound
     checkVucomiEflags (pre ++ EflagsOp.clobber :: post) = false ∧
     checkVucomiEflags (pre ++ EflagsOp.branchTarget :: post) = false := by
   induction pre with
-  | nil => exact ⟨rfl, rfl, rfl⟩
+  | nil => exact .intro rfl (.intro rfl rfl)
   | cons hd tl ih =>
     cases hd with
     | vucomi => exact False.elim hpre
     | clobber => exact False.elim hpre
     | branchTarget => exact False.elim hpre
-    | preserve =>
-      unfold allPreserveEflags at hpre
-      exact ih hpre
+    | preserve => unfold allPreserveEflags at hpre; exact ih hpre
 
 /-- Structural dominance check for `div`/`idiv` zero-guard branch target and no mid-sequence entry. -/
 def divGuardDominates (jzTgt divEnd : Nat) (midBranchTgt : Bool) : Bool :=
@@ -812,21 +751,14 @@ theorem coff_div_idiv_dominating_guard_no_de
     (divGuardDominates jzTgt divEnd midBranchTgt = true → divEnd ≤ jzTgt ∧ midBranchTgt = false) ∧
     (divGuardPasses d = true → 0 < d) ∧
     (idivGuardPasses num den = true → den ≠ 0 ∧ ¬ (num = -2147483648 ∧ den = -1)) := by
-  refine ⟨?_, ?_, ?_⟩
+  refine .intro ?_ (.intro ?_ ?_)
   · intro h
-    unfold divGuardDominates at h
-    cases midBranchTgt with
+    unfold divGuardDominates at h; cases midBranchTgt with
     | true => simp at h
-    | false =>
-      simp at h
-      exact ⟨h, rfl⟩
+    | false => simp at h; exact .intro h rfl
+  . intro h; unfold divGuardPasses at h; simp at h; omega
   · intro h
-    unfold divGuardPasses at h
-    simp at h
-    omega
-  · intro h
-    unfold idivGuardPasses at h
-    simp at h
+    unfold idivGuardPasses at h; simp at h
     exact ⟨h.1, fun ⟨h1, h2⟩ => h.2.elim (fun hn => hn h1) (fun hd => hd h2)⟩
 
 /-- Theorem 28: `.pdata` `IMAGE_REL_AMD64_ADDR32NB` (`relType = 3`, `symVal = 0`) RVA soundness
@@ -843,7 +775,7 @@ theorem coff_pdata_addr32nb_and_prolog_non_reentry
     (symVal + fnStart = fnStart ∧ symVal + fnEnd = fnEnd) ∧
     (symVal + fnStart < textSize ∧ symVal + fnEnd ≤ textSize) ∧
     (∀ proIdx, proIdx < (if isFp then 25 else 9) → targetIdx ≠ proIdx) := by
-  refine ⟨⟨by omega, by omega⟩, ⟨by omega, by omega⟩, fun proIdx hpro => by omega⟩
+  refine .intro (.intro (by omega) (by omega)) (.intro (.intro (by omega) (by omega)) (fun proIdx hpro => by omega))
 
 -- ============================================================================
 -- Part 7: M3 AudioWorklet SAB Mirroring & CLAP Batch Atomicity (Theorems 29-31)
@@ -914,21 +846,17 @@ theorem worklet_mirror_cursor_monotonic_no_drop_no_dup
   have hpush : st.cursorA ≤ (mirrorStep st (MirrorAction.pushMapped unitLen outCnt capFreeB)).cursorA ∧
       (mirrorStep st (MirrorAction.pushMapped unitLen outCnt capFreeB)).pushedB ≤
         (mirrorStep st (MirrorAction.pushMapped unitLen outCnt capFreeB)).cursorA - base := by
-    simp only [mirrorStep]
-    split
-    · dsimp; omega
+    simp only [mirrorStep]; split
+    . dsimp; omega
     · exact ⟨Nat.le_refl _, hinv⟩
   have hiff : (mirrorStep st (MirrorAction.pushMapped unitLen outCnt capFreeB)).cursorA = st.cursorA + unitLen ↔ outCnt ≤ capFreeB := by
-    simp only [mirrorStep]
-    split
-    · dsimp; constructor <;> intro _ <;> omega
-    · constructor <;> intro _ <;> omega
-  have hnot1 : ¬ (outCnt ≤ capFreeB1) := by omega
+    simp only [mirrorStep]; split
+    . dsimp; constructor <;> intro _ <;> omega
+    . constructor <;> intro _ <;> omega
+  have hnot1 : Not (outCnt <= capFreeB1) := by omega
   have hretry : mirrorStep (mirrorStep st (MirrorAction.pushMapped unitLen outCnt capFreeB1))
       (MirrorAction.pushMapped unitLen outCnt capFreeB2) =
-      { cursorA := st.cursorA + unitLen, pushedB := st.pushedB + outCnt } := by
-    unfold mirrorStep
-    simp [hnot1, hopen]
+      { cursorA := st.cursorA + unitLen, pushedB := st.pushedB + outCnt } := by unfold mirrorStep; simp [hnot1, hopen]
   have hlag : (mirrorStep st (MirrorAction.lagReset consA)).cursorA = consA ∧
       (mirrorStep st (MirrorAction.lagReset consA)).pushedB = st.pushedB := ⟨rfl, rfl⟩
   rw [hretry]
@@ -955,21 +883,17 @@ theorem worklet_classify_event_unit_bounded_framing
       1 ≤ classifyEventUnitLen pos endPos groupCap reqLen isHead ∧
       pos + (classifyEventUnitLen pos endPos groupCap reqLen isHead).toNat ≤ endPos ∧
       (j < (classifyEventUnitLen pos endPos groupCap reqLen isHead).toNat → pos + j < endPos)) := by
-  refine ⟨fun h => by unfold classifyEventUnitLen; simp [h], ?_⟩
-  intro hnn
-  unfold classifyEventUnitLen at hnn ⊢
-  by_cases hlt : endPos ≤ pos
-  · simp only [hlt, ↓reduceIte] at hnn; omega
+  refine .intro (fun h => by unfold classifyEventUnitLen; simp [h]) ?_; intro hnn; unfold classifyEventUnitLen at hnn |-
+  by_cases hlt : endPos <= pos; . simp only [hlt, reduceIte] at hnn; omega
   · cases isHead with
-    | false =>
-      simp only [hlt, Bool.not_false, ↓reduceIte]
-      refine ⟨by omega, by omega, fun hj => by omega⟩
+    | false => simp only [hlt, Bool.not_false,
+        reduceIte]; refine .intro (by omega) (.intro (by omega) (fun hj => by omega))
     | true =>
-      by_cases hreq : 1 ≤ reqLen ∧ reqLen ≤ groupCap ∧ reqLen ≤ endPos - pos
+      by_cases hreq : 1 <= reqLen /\ reqLen <= groupCap /\ reqLen <= endPos - pos
       · simp [hlt, hreq]
         have ⟨hr1, _, hr3⟩ := hreq
-        refine ⟨by omega, by omega, fun hj => by omega⟩
-      · simp [hlt, hreq] at hnn
+        refine .intro (by omega) (.intro (by omega) (fun hj => by omega))
+      . simp [hlt, hreq] at hnn
 
 /-- 32-bit unsigned modular addition `(a + b) mod 2^32`. -/
 def u32Add (a b : Nat) : Nat :=
@@ -1017,29 +941,22 @@ theorem clap_note_batch_ring_push_n_atomic
   have hM : 0 < 4294967296 := by omega
   have h4 : (u32Sub (ringPushN r 4).1.prod r.prod = 4 ∧ (ringPushN r 4).2 = true) ∨
             (u32Sub (ringPushN r 4).1.prod r.prod = 0 ∧ (ringPushN r 4).2 = false) := by
-    by_cases h : ringOcc r ≤ r.cap ∧ 4 ≤ r.cap - ringOcc r
+    by_cases h : ringOcc r <= r.cap /\ 4 <= r.cap - ringOcc r
     · simp only [ringPushN, h, and_self, ↓reduceIte]
-      refine Or.inl ⟨?_, trivial⟩
-      dsimp only [u32Sub, u32Add]
-      rw [Nat.mod_mod, Nat.add_mod]
-      have ha : r.prod % 4294967296 < 4294967296 := Nat.mod_lt _ hM
-      generalize r.prod % 4294967296 = a at ha ⊢
+      refine Or.inl (.intro ?_ trivial); dsimp only [u32Sub, u32Add]; rw [Nat.mod_mod, Nat.add_mod]
+      have ha : r.prod % 4294967296 < 4294967296 := Nat.mod_lt _ hM; generalize r.prod % 4294967296 = a at ha |-
       have h4lt : 4 < 4294967296 := by omega
-      rw [Nat.mod_eq_of_lt h4lt]
-      by_cases hlt : a + 4 < 4294967296
+      rw [Nat.mod_eq_of_lt h4lt]; by_cases hlt : a + 4 < 4294967296
       · rw [Nat.mod_eq_of_lt hlt]
         have heq : a + 4 + 4294967296 - a = 4294967296 + 4 := by omega
         rw [heq, Nat.add_mod_left, Nat.mod_eq_of_lt h4lt]
       · have hge : (a + 4) % 4294967296 = a + 4 - 4294967296 := by
           have heq1 : a + 4 = (a + 4 - 4294967296) + 4294967296 := by omega
           rw [heq1, Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]; omega
-        rw [hge]
-        have heq : a + 4 - 4294967296 + 4294967296 - a = 4 := by omega
+        rw [hge]; have heq : a + 4 - 4294967296 + 4294967296 - a = 4 := by omega
         rw [heq, Nat.mod_eq_of_lt h4lt]
     · simp only [ringPushN, h, ↓reduceIte]
-      refine Or.inr ⟨?_, trivial⟩
-      dsimp only [u32Sub]
-      generalize r.prod % 4294967296 = a
+      refine Or.inr (.intro ?_ trivial); dsimp only [u32Sub]; generalize r.prod % 4294967296 = a
       have heq : a + 4294967296 - a = 4294967296 := by omega
       rw [heq, Nat.mod_self]
   have hnt : u32Sub (ringPushN r 4).1.prod r.prod ≠ 1 ∧
@@ -1049,41 +966,32 @@ theorem clap_note_batch_ring_push_n_atomic
     | inl h => rw [h.1]; omega
     | inr h => rw [h.1]; omega
   have hinv : ringOcc (ringPushN r cnt).1 ≤ (ringPushN r cnt).1.cap := by
-    by_cases hcond : ringOcc r ≤ r.cap ∧ cnt ≤ r.cap - ringOcc r
+    by_cases hcond : ringOcc r <= r.cap /\ cnt <= r.cap - ringOcc r
     · simp only [ringPushN, hcond, and_self, ↓reduceIte]
       have hcnt : cnt < 4294967296 := Nat.lt_of_le_of_lt (Nat.le_trans hcond.2 (Nat.sub_le _ _)) hcap
-      dsimp only [ringOcc, u32Sub, u32Add] at hcond ⊢
-      rw [Nat.mod_mod, Nat.add_mod, Nat.mod_eq_of_lt hcnt]
+      dsimp only [ringOcc, u32Sub, u32Add] at hcond |-; rw [Nat.mod_mod, Nat.add_mod, Nat.mod_eq_of_lt hcnt]
       have ha : r.prod % 4294967296 < 4294967296 := Nat.mod_lt _ hM
-      have hb : r.cons % 4294967296 < 4294967296 := Nat.mod_lt _ hM
-      clear hocc h4 hnt
-      generalize r.prod % 4294967296 = a at ha hcond ⊢
-      generalize r.cons % 4294967296 = b at hb hcond ⊢
+      have hb : r.cons % 4294967296 < 4294967296 := Nat.mod_lt _ hM; clear hocc h4 hnt
+      generalize r.prod % 4294967296 = a at ha hcond |-; generalize r.cons % 4294967296 = b at hb hcond |-
       have hocc_eq : (a + 4294967296 - b) % 4294967296 =
           if b ≤ a then a - b else a + 4294967296 - b := by
         split
         · have heq : a + 4294967296 - b = (a - b) + 4294967296 := by omega
           rw [heq, Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]
-        · exact Nat.mod_eq_of_lt (by omega)
-      rw [hocc_eq] at hcond
-      by_cases hwrap : a + cnt < 4294967296
+        . exact Nat.mod_eq_of_lt (by omega)
+      rw [hocc_eq] at hcond; by_cases hwrap : a + cnt < 4294967296
       · rw [Nat.mod_eq_of_lt hwrap]
         split at hcond
         · have heq : a + cnt + 4294967296 - b = (a + cnt - b) + 4294967296 := by omega
           rw [heq, Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]; omega
         · by_cases hge : b ≤ a + cnt
-          · exfalso; omega
-          · rw [Nat.mod_eq_of_lt (by omega)]; omega
+          (. exfalso; omega); . rw [Nat.mod_eq_of_lt (by omega)]; omega
       · have hmod : (a + cnt) % 4294967296 = a + cnt - 4294967296 := by
           have heq1 : a + cnt = (a + cnt - 4294967296) + 4294967296 := by omega
           rw [heq1, Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]; omega
-        rw [hmod]
-        split at hcond
-        · rw [Nat.mod_eq_of_lt (by omega)]; omega
-        · exfalso; omega
-    · simp only [ringPushN, hcond, ↓reduceIte]
-      exact hocc
-  exact ⟨h4, hnt, hinv⟩
+        rw [hmod]; split at hcond; (. rw [Nat.mod_eq_of_lt (by omega)]; omega); . exfalso; omega
+    . simp only [ringPushN, hcond, reduceIte]; exact hocc
+  exact .intro h4 (.intro hnt hinv)
 
 end AdspPhase3
 

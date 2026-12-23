@@ -1,0 +1,954 @@
+(module os.net_h2_huff
+  (export huff-encode huff-decode-range huff-bits
+          val-smuggle-and-bits name-check-and-bits
+          push-huff-loop! huff-encode-req-fast huff-decode-block-fast
+          has-ctl-smuggle-loop pseudo-bad-p
+          h2-chunk-acc-push h2-chunk-acc-join
+          H2RxBuf h2-rx-empty h2-rx-push h2-rx-ready-p h2-rx-flatten h2-rx-from-rem)
+
+  ;; Chunked incremental HTTP/2 RX buffer with need-bytes gating (eliminates O(N^2) prefix copying).
+  (struct H2RxBuf (chunks (list str)) (total i64) (need i64))
+
+  ;; Return an empty H2RxBuf awaiting at least the 9-byte HTTP/2 frame header.
+  (def h2-rx-empty () -> H2RxBuf (make-h2rxbuf nil 0 9))
+
+  ;; Append chunk to H2RxBuf in O(1) without copying buffered bytes.
+  (def h2-rx-push ((rb H2RxBuf) (chunk str)) -> H2RxBuf
+    (let ((n (len chunk)))
+      (if (fx= n 0) rb
+        (make-h2rxbuf (cons chunk (h2rxbuf-chunks rb)) (fx+ (h2rxbuf-total rb) n) (h2rxbuf-need rb)))))
+
+  ;; True iff rb holds at least need bytes to decode the next HTTP/2 frame header or payload.
+  (def h2-rx-ready-p ((rb H2RxBuf)) -> bool (fx>= (h2rxbuf-total rb) (h2rxbuf-need rb)))
+
+  ;; Materialize all buffered chunks of rb into a single byte string in O(N) (zero-copy on 0/1 chunk).
+  (def h2-rx-flatten ((rb H2RxBuf)) -> str
+    (h2-chunk-acc-join "" (h2rxbuf-total rb) (h2rxbuf-chunks rb)))
+
+  ;; Build an H2RxBuf from an unconsumed frame tail, computing the exact next need-bytes threshold.
+  (def h2-rx-from-rem ((rem str)) -> H2RxBuf
+    (let ((n (len rem)))
+      (cond
+        ((fx= n 0) (make-h2rxbuf nil 0 9))
+        ((fx< n 9) (make-h2rxbuf (list rem) n 9))
+        (t
+         (let ((flen (fxor (fxshl (byte rem 0) 16) (fxor (fxshl (byte rem 1) 8) (byte rem 2)))))
+           (make-h2rxbuf (list rem) n (fx+ 9 flen)))))))
+
+  ;; Append chunk to per-stream (total-bytes . rev-chunks) map entry in O(1) without string copying.
+  (def h2-chunk-acc-push ((acc (map i64 (pair i64 (list str)))) (sid i64)
+                          (chunk str)) -> (map i64 (pair i64 (list str)))
+    (let ((n (len chunk)))
+      (cond
+        ((fx= n 0) acc)
+        ((has acc sid)
+         (let ((e (get acc sid)))
+           (put acc sid (cons (fx+ (car e) n) (cons chunk (cdr e))))))
+        (t (put acc sid (cons n (list chunk)))))))
+
+  ;; Sum exact byte lengths of a chunk list so forged tot can never trigger OOM pre-allocation.
+  (def- sum-acc-chunks-len ((xs (list str)) (acc i64)) -> i64
+    (if (null xs) acc (sum-acc-chunks-len (cdr xs) (fx+ acc (len (car xs))))))
+
+  ;; Push ordered chunks into !strbuf in one linear pass.
+  (def- push-acc-chunks ((xs (list str)) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb) (push-acc-chunks (cdr xs) (strbuf-push-str! sb (car xs)))))
+
+  ;; Join existing body prefix old with reversed chunk list rcs in O(N) using exact summed capacity.
+  (def h2-chunk-acc-join ((old str) (tot i64) (rcs (list str))) -> str
+    (let ((olen (len old)))
+      (cond
+        ((or (fx<= tot 0) (null rcs)) old)
+        ((and (fx= olen 0) (null (cdr rcs))) (car rcs))
+        (t
+         (let ((actual (sum-acc-chunks-len rcs 0)))
+           (if (fx<= actual 0)
+             old
+             (let* (((sb !strbuf) (strbuf-new (fx+ olen actual)))
+                    ((sb !strbuf) (if (fx= olen 0) sb (strbuf-push-str! sb old))))
+               (push-acc-chunks (reverse rcs) sb))))))))
+
+  ;; Inner loop over validated [i, n) checking for forbidden RFC 9110/9113 control bytes.
+  (def- has-ctl-smuggle-inner ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((b (byte s i)))
+        (if (or (and (fx< b 32) (not (fx= b 9))) (fx= b 127))
+          t
+          (has-ctl-smuggle-inner s (fx+ i 1) n)))))
+
+  ;; True iff s[i..n) contains any RFC 9110/9113 forbidden control byte (0x00..0x08, 0x0A..0x1F, or DEL 0x7F).
+  (def has-ctl-smuggle-loop ((s str) (i i64) (n i64)) -> bool
+    (let* ((sl (len s))
+           (lo (if (fx< i 0) 0 i))
+           (hi (if (fx> n sl) sl n)))
+      (has-ctl-smuggle-inner s lo hi)))
+
+  ;; Inner loop over validated [i, n) checking for forbidden request pseudo-header bytes.
+  (def- pseudo-bad-inner ((s str) (i i64) (n i64) (forbid-at bool)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((b (byte s i)))
+        (if (or (fx<= b 32) (fx>= b 127) (and forbid-at (fx= b 64)))
+          t
+          (pseudo-bad-inner s (fx+ i 1) n forbid-at)))))
+
+  ;; True iff request pseudo-header (:authority or :path) contains SP/HTAB, CTL, DEL/non-ASCII, or '@' when forbid-at.
+  (def pseudo-bad-p ((s str) (i i64) (n i64) (forbid-at bool)) -> bool
+    (let* ((sl (len s))
+           (lo (if (fx< i 0) 0 i))
+           (hi (if (fx> n sl) sl n)))
+      (pseudo-bad-inner s lo hi forbid-at)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. RFC 7541 Appendix B Canonical Huffman Decoder (Strict Padding & EOS)
+  ;; ---------------------------------------------------------------------------
+
+  ;; RFC 7541 Appendix B codes packed as (code << 5) | bit-length for symbols 0..255.
+  (def- h2-huff-codes () -> (vec i64 256)
+    #(261901 268434199 8589933660 8589933692 8589933724 8589933756 8589933788 8589933820 8589933852 536870232 34359738270 8589933884 8589933916 34359738302 8589933948 8589933980
+      8589934012 8589934044 8589934076 8589934108 8589934140 8589934172 34359738334 8589934204 8589934236 8589934268 8589934300 8589934332 8589934364 8589934396 8589934428 8589934460
+      646 32522 32554 130892 261933 678 7944 65355 32586 32618 7976 65387 8008 710 742 774
+      5 37 69 806 838 870 902 934 966 998 2951 8040 1048463 1030 130924 32650
+      261965 1062 2983 3015 3047 3079 3111 3143 3175 3207 3239 3271 3303 3335 3367 3399
+      3431 3463 3495 3527 3559 3591 3623 3655 8072 3687 8104 261997 16776723 262029 524174 1094
+      1048495 101 1126 133 1158 165 1190 1222 1254 197 3719 3751 1286 1318 1350 229
+      1382 3783 1414 261 293 1446 3815 3847 3879 3911 3943 1048527 65419 524206 262061 8589934492
+      33553620 134216278 33553652 33553684 134216310 134216342 134216374 268434231 134216406 268434263 268434295 268434327 268434359 268434391 536870264 268434423
+      536870296 536870328 134216438 268434455 536870360 268434487 268434519 268434551 268434583 67107733 134216470 268434615 134216502 268434647 268434679 536870392
+      134216534 67107765 33553716 134216566 134216598 268434711 268434743 67107797 268434775 134216630 134216662 536870424 67107829 134216694 268434807 268434839
+      67107861 67107893 134216726 67107925 268434871 134216758 268434903 268434935 33553748 134216790 134216822 134216854 268434967 134216886 134216918 268434999
+      2147482650 2147482682 33553780 16776755 134216950 268435031 134216982 1073741209 2147482714 2147482746 2147482778 4294966235 4294966267 2147482810 536870456 1073741241
+      16776787 67107957 2147482842 4294966299 4294966331 2147482874 4294966363 536870488 67107989 67108021 2147482906 2147482938 8589934524 4294966395 4294966427 4294966459
+      33553812 536870520 33553844 67108053 134217014 67108085 67108117 268435063 134217046 134217078 1073741273 1073741305 536870552 536870584 2147482970 268435095
+      2147483002 4294966491 2147483034 2147483066 4294966523 4294966555 4294966587 4294966619 4294966651 8589934556 4294966683 4294966715 4294966747 4294966779 4294966811 2147483098))
+
+  ;; Canonical RFC 7541 Huffman minimum code per bit length 0..30 (O(1) decode).
+  (def- h2-huff-min-codes () -> (vec i64)
+    #(0 0 0 0 0 0 20 92 248 0 1016 2042 4090 8184 16380 32764 0 0 0 524272 1048550 2097116 4194258 8388568 16777194 33554412 67108832 134217694 268435426 0 1073741820))
+
+  ;; Canonical RFC 7541 Huffman symbol count per bit length 0..30.
+  (def- h2-huff-counts () -> (vec i64)
+    #(0 0 0 0 0 10 26 32 6 0 5 3 2 6 2 3 0 0 0 3 8 13 26 29 12 4 15 19 29 0 3))
+
+  ;; Canonical RFC 7541 Huffman table offset per bit length 0..30 into h2-huff-syms.
+  (def- h2-huff-offsets () -> (vec i64)
+    #(0 0 0 0 0 0 10 36 68 0 74 79 82 84 90 92 0 0 0 95 98 106 119 145 174 186 190 205 224 0 253))
+
+  ;; Canonical RFC 7541 Huffman 256 symbols ordered by (bit-length, code) for O(1) lookup.
+  (def- h2-huff-syms () -> (vec i64)
+    #(48 49 50 97 99 101 105 111 115 116 32 37 45 46 47 51 52 53 54 55 56 57 61 65 95 98 100 102 103 104 108 109
+      110 112 114 117 58 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 89 106 107 113 118
+      119 120 121 122 38 42 44 59 88 90 33 34 40 41 63 39 43 124 35 62 0 36 64 91 93 126 94 125 60 96 123 92
+      195 208 128 130 131 162 184 194 224 226 153 161 167 172 176 177 179 209 216 217 227 229 230 129 132 133 134 136 146 154 156 160
+      163 164 169 170 173 178 181 185 186 187 189 190 196 198 228 232 233 1 135 137 138 139 140 141 143 147 149 150 151 152 155 157
+      158 165 166 168 174 175 180 182 183 188 191 197 231 239 9 142 144 145 148 159 171 206 215 225 236 237 199 207 234 235 192 193
+      200 201 202 205 210 213 218 219 238 240 242 243 255 203 204 211 212 214 221 222 223 241 244 245 246 247 248 250 251 252 253 254
+      2 3 4 5 6 7 8 11 12 14 15 16 17 18 19 20 21 23 24 25 26 27 28 29 30 31 127 220 249 10 13 22))
+
+  ;; 16384-byte pure ASCII 12-bit 2-symbol RFC 7541 Huffman decode LUT (4096 x 4B: s0, s1, meta, valid).
+  ;; Bit 24 (16777216)=valid (bl<=12), bit 21 (2097152)=2 symbols, (u>>16)&15=total bits (0 if invalid).
+  (def- h2-huff-fast12-str () -> str
+    "00jA00jA00jA00jA01jA01jA01jA01jA02jA02jA02jA02jA0ajA0ajA0ajA0ajA0cjA0cjA0cjA0cjA0ejA0ejA0ejA0ejA0ijA0ijA0ijA0ijA0ojA0ojA0ojA0ojA0sjA0sjA0sjA0sjA0tjA0tjA0tjA0tjA0 kA0 kA0%kA0%kA0-kA0-kA0.kA0.kA0/kA0/kA03kA03kA04kA04kA05kA05kA06kA06kA07kA07kA08kA08kA09kA09kA0=kA0=kA0AkA0AkA0_kA0_kA0bkA0bkA0dkA0dkA0fkA0fkA0gkA0gkA0hkA0hkA0lkA0lkA0mkA0mkA0nkA0nkA0pkA0pkA0rkA0rkA0ukA0ukA0:lA0BlA0ClA0DlA0ElA0FlA0GlA0HlA0IlA0JlA0KlA0LlA0MlA0NlA0OlA0PlA0QlA0RlA0SlA0TlA0UlA0VlA0WlA0YlA0jlA0klA0qlA0vlA0wlA0xlA0ylA0zlA0 EA0 EA0 EA0 EA10jA10jA10jA10jA11jA11jA11jA11jA12jA12jA12jA12jA1ajA1ajA1ajA1ajA1cjA1cjA1cjA1cjA1ejA1ejA1ejA1ejA1ijA1ijA1ijA1ijA1ojA1ojA1ojA1ojA1sjA1sjA1sjA1sjA1tjA1tjA1tjA1tjA1 kA1 kA1%kA1%kA1-kA1-kA1.kA1.kA1/kA1/kA13kA13kA14kA14kA15kA15kA16kA16kA17kA17kA18kA18kA19kA19kA1=kA1=kA1AkA1AkA1_kA1_kA1bkA1bkA1dkA1dkA1fkA1fkA1gkA1gkA1hkA1hkA1lkA1lkA1mkA1mkA1nkA1nkA1pkA1pkA1rkA1rkA1ukA1ukA1:lA1BlA1ClA1DlA1ElA1FlA1GlA1HlA1IlA1JlA1KlA1LlA1MlA1NlA1OlA1PlA1QlA1RlA1SlA1TlA1UlA1VlA1WlA1YlA1jlA1klA1qlA1vlA1wlA1xlA1ylA1zlA1 EA1 EA1 EA1 EA20jA20jA20jA20jA21jA21jA21jA21jA22jA22jA22jA22jA2ajA2ajA2ajA2ajA2cjA2cjA2cjA2cjA2ejA2ejA2ejA2ejA2ijA2ijA2ijA2ijA2ojA2ojA2ojA2ojA2sjA2sjA2sjA2sjA2tjA2tjA2tjA2tjA2 kA2 kA2%kA2%kA2-kA2-kA2.kA2.kA2/kA2/kA23kA23kA24kA24kA25kA25kA26kA26kA27kA27kA28kA28kA29kA29kA2=kA2=kA2AkA2AkA2_kA2_kA2bkA2bkA2dkA2dkA2fkA2fkA2gkA2gkA2hkA2hkA2lkA2lkA2mkA2mkA2nkA2nkA2pkA2pkA2rkA2rkA2ukA2ukA2:lA2BlA2ClA2DlA2ElA2FlA2GlA2HlA2IlA2JlA2KlA2LlA2MlA2NlA2OlA2PlA2QlA2RlA2SlA2TlA2UlA2VlA2WlA2YlA2jlA2klA2qlA2vlA2wlA2xlA2ylA2zlA2 EA2 EA2 EA2 EAa0jAa0jAa0jAa0jAa1jAa1jAa1jAa1jAa2jAa2jAa2jAa2jAaajAaajAaajAaajAacjAacjAacjAacjAaejAaejAaejAaejAaijAaijAaijAaijAaojAaojAaojAaojAasjAasjAasjAasjAatjAatjAatjAatjAa kAa kAa%kAa%kAa-kAa-kAa.kAa.kAa/kAa/kAa3kAa3kAa4kAa4kAa5kAa5kAa6kAa6kAa7kAa7kAa8kAa8kAa9kAa9kAa=kAa=kAaAkAaAkAa_kAa_kAabkAabkAadkAadkAafkAafkAagkAagkAahkAahkAalkAalkAamkAamkAankAankAapkAapkAarkAarkAaukAaukAa:lAaBlAaClAaDlAaElAaFlAaGlAaHlAaIlAaJlAaKlAaLlAaMlAaNlAaOlAaPlAaQlAaRlAaSlAaTlAaUlAaVlAaWlAaYlAajlAaklAaqlAavlAawlAaxlAaylAazlAa EAa EAa EAa EAc0jAc0jAc0jAc0jAc1jAc1jAc1jAc1jAc2jAc2jAc2jAc2jAcajAcajAcajAcajAccjAccjAccjAccjAcejAcejAcejAcejAcijAcijAcijAcijAcojAcojAcojAcojAcsjAcsjAcsjAcsjActjActjActjActjAc kAc kAc%kAc%kAc-kAc-kAc.kAc.kAc/kAc/kAc3kAc3kAc4kAc4kAc5kAc5kAc6kAc6kAc7kAc7kAc8kAc8kAc9kAc9kAc=kAc=kAcAkAcAkAc_kAc_kAcbkAcbkAcdkAcdkAcfkAcfkAcgkAcgkAchkAchkAclkAclkAcmkAcmkAcnkAcnkAcpkAcpkAcrkAcrkAcukAcukAc:lAcBlAcClAcDlAcElAcFlAcGlAcHlAcIlAcJlAcKlAcLlAcMlAcNlAcOlAcPlAcQlAcRlAcSlAcTlAcUlAcVlAcWlAcYlAcjlAcklAcqlAcvlAcwlAcxlAcylAczlAc EAc EAc EAc EAe0jAe0jAe0jAe0jAe1jAe1jAe1jAe1jAe2jAe2jAe2jAe2jAeajAeajAeajAeajAecjAecjAecjAecjAeejAeejAeejAeejAeijAeijAeijAeijAeojAeojAeojAeojAesjAesjAesjAesjAetjAetjAetjAetjAe kAe kAe%kAe%kAe-kAe-kAe.kAe.kAe/kAe/kAe3kAe3kAe4kAe4kAe5kAe5kAe6kAe6kAe7kAe7kAe8kAe8kAe9kAe9kAe=kAe=kAeAkAeAkAe_kAe_kAebkAebkAedkAedkAefkAefkAegkAegkAehkAehkAelkAelkAemkAemkAenkAenkAepkAepkAerkAerkAeukAeukAe:lAeBlAeClAeDlAeElAeFlAeGlAeHlAeIlAeJlAeKlAeLlAeMlAeNlAeOlAePlAeQlAeRlAeSlAeTlAeUlAeVlAeWlAeYlAejlAeklAeqlAevlAewlAexlAeylAezlAe EAe EAe EAe EAi0jAi0jAi0jAi0jAi1jAi1jAi1jAi1jAi2jAi2jAi2jAi2jAiajAiajAiajAiajAicjAicjAicjAicjAiejAiejAiejAiejAiijAiijAiijAiijAiojAiojAiojAiojAisjAisjAisjAisjAitjAitjAitjAitjAi kAi kAi%kAi%kAi-kAi-kAi.kAi.kAi/kAi/kAi3kAi3kAi4kAi4kAi5kAi5kAi6kAi6kAi7kAi7kAi8kAi8kAi9kAi9kAi=kAi=kAiAkAiAkAi_kAi_kAibkAibkAidkAidkAifkAifkAigkAigkAihkAihkAilkAilkAimkAimkAinkAinkAipkAipkAirkAirkAiukAiukAi:lAiBlAiClAiDlAiElAiFlAiGlAiHlAiIlAiJlAiKlAiLlAiMlAiNlAiOlAiPlAiQlAiRlAiSlAiTlAiUlAiVlAiWlAiYlAijlAiklAiqlAivlAiwlAixlAiylAizlAi EAi EAi EAi EAo0jAo0jAo0jAo0jAo1jAo1jAo1jAo1jAo2jAo2jAo2jAo2jAoajAoajAoajAoajAocjAocjAocjAocjAoejAoejAoejAoejAoijAoijAoijAoijAoojAoojAoojAoojAosjAosjAosjAosjAotjAotjAotjAotjAo kAo kAo%kAo%kAo-kAo-kAo.kAo.kAo/kAo/kAo3kAo3kAo4kAo4kAo5kAo5kAo6kAo6kAo7kAo7kAo8kAo8kAo9kAo9kAo=kAo=kAoAkAoAkAo_kAo_kAobkAobkAodkAodkAofkAofkAogkAogkAohkAohkAolkAolkAomkAomkAonkAonkAopkAopkAorkAorkAoukAoukAo:lAoBlAoClAoDlAoElAoFlAoGlAoHlAoIlAoJlAoKlAoLlAoMlAoNlAoOlAoPlAoQlAoRlAoSlAoTlAoUlAoVlAoWlAoYlAojlAoklAoqlAovlAowlAoxlAoylAozlAo EAo EAo EAo EAs0jAs0jAs0jAs0jAs1jAs1jAs1jAs1jAs2jAs2jAs2jAs2jAsajAsajAsajAsajAscjAscjAscjAscjAsejAsejAsejAsejAsijAsijAsijAsijAsojAsojAsojAsojAssjAssjAssjAssjAstjAstjAstjAstjAs kAs kAs%kAs%kAs-kAs-kAs.kAs.kAs/kAs/kAs3kAs3kAs4kAs4kAs5kAs5kAs6kAs6kAs7kAs7kAs8kAs8kAs9kAs9kAs=kAs=kAsAkAsAkAs_kAs_kAsbkAsbkAsdkAsdkAsfkAsfkAsgkAsgkAshkAshkAslkAslkAsmkAsmkAsnkAsnkAspkAspkAsrkAsrkAsukAsukAs:lAsBlAsClAsDlAsElAsFlAsGlAsHlAsIlAsJlAsKlAsLlAsMlAsNlAsOlAsPlAsQlAsRlAsSlAsTlAsUlAsVlAsWlAsYlAsjlAsklAsqlAsvlAswlAsxlAsylAszlAs EAs EAs EAs EAt0jAt0jAt0jAt0jAt1jAt1jAt1jAt1jAt2jAt2jAt2jAt2jAtajAtajAtajAtajAtcjAtcjAtcjAtcjAtejAtejAtejAtejAtijAtijAtijAtijAtojAtojAtojAtojAtsjAtsjAtsjAtsjAttjAttjAttjAttjAt kAt kAt%kAt%kAt-kAt-kAt.kAt.kAt/kAt/kAt3kAt3kAt4kAt4kAt5kAt5kAt6kAt6kAt7kAt7kAt8kAt8kAt9kAt9kAt=kAt=kAtAkAtAkAt_kAt_kAtbkAtbkAtdkAtdkAtfkAtfkAtgkAtgkAthkAthkAtlkAtlkAtmkAtmkAtnkAtnkAtpkAtpkAtrkAtrkAtukAtukAt:lAtBlAtClAtDlAtElAtFlAtGlAtHlAtIlAtJlAtKlAtLlAtMlAtNlAtOlAtPlAtQlAtRlAtSlAtTlAtUlAtVlAtWlAtYlAtjlAtklAtqlAtvlAtwlAtxlAtylAtzlAt EAt EAt EAt EA 0kA 0kA 1kA 1kA 2kA 2kA akA akA ckA ckA ekA ekA ikA ikA okA okA skA skA tkA tkA  lA %lA -lA .lA /lA 3lA 4lA 5lA 6lA 7lA 8lA 9lA =lA AlA _lA blA dlA flA glA hlA llA mlA nlA plA rlA ulA  FA  FA  FA  FA  FA  FA  FA  FA  FA  FA  FA  FA  FA  FA  FA  FA  FA  FA%0kA%0kA%1kA%1kA%2kA%2kA%akA%akA%ckA%ckA%ekA%ekA%ikA%ikA%okA%okA%skA%skA%tkA%tkA% lA%%lA%-lA%.lA%/lA%3lA%4lA%5lA%6lA%7lA%8lA%9lA%=lA%AlA%_lA%blA%dlA%flA%glA%hlA%llA%mlA%nlA%plA%rlA%ulA% FA% FA% FA% FA% FA% FA% FA% FA% FA% FA% FA% FA% FA% FA% FA% FA% FA% FA-0kA-0kA-1kA-1kA-2kA-2kA-akA-akA-ckA-ckA-ekA-ekA-ikA-ikA-okA-okA-skA-skA-tkA-tkA- lA-%lA--lA-.lA-/lA-3lA-4lA-5lA-6lA-7lA-8lA-9lA-=lA-AlA-_lA-blA-dlA-flA-glA-hlA-llA-mlA-nlA-plA-rlA-ulA- FA- FA- FA- FA- FA- FA- FA- FA- FA- FA- FA- FA- FA- FA- FA- FA- FA- FA.0kA.0kA.1kA.1kA.2kA.2kA.akA.akA.ckA.ckA.ekA.ekA.ikA.ikA.okA.okA.skA.skA.tkA.tkA. lA.%lA.-lA..lA./lA.3lA.4lA.5lA.6lA.7lA.8lA.9lA.=lA.AlA._lA.blA.dlA.flA.glA.hlA.llA.mlA.nlA.plA.rlA.ulA. FA. FA. FA. FA. FA. FA. FA. FA. FA. FA. FA. FA. FA. FA. FA. FA. FA. FA/0kA/0kA/1kA/1kA/2kA/2kA/akA/akA/ckA/ckA/ekA/ekA/ikA/ikA/okA/okA/skA/skA/tkA/tkA/ lA/%lA/-lA/.lA//lA/3lA/4lA/5lA/6lA/7lA/8lA/9lA/=lA/AlA/_lA/blA/dlA/flA/glA/hlA/llA/mlA/nlA/plA/rlA/ulA/ FA/ FA/ FA/ FA/ FA/ FA/ FA/ FA/ FA/ FA/ FA/ FA/ FA/ FA/ FA/ FA/ FA/ FA30kA30kA31kA31kA32kA32kA3akA3akA3ckA3ckA3ekA3ekA3ikA3ikA3okA3okA3skA3skA3tkA3tkA3 lA3%lA3-lA3.lA3/lA33lA34lA35lA36lA37lA38lA39lA3=lA3AlA3_lA3blA3dlA3flA3glA3hlA3llA3mlA3nlA3plA3rlA3ulA3 FA3 FA3 FA3 FA3 FA3 FA3 FA3 FA3 FA3 FA3 FA3 FA3 FA3 FA3 FA3 FA3 FA3 FA40kA40kA41kA41kA42kA42kA4akA4akA4ckA4ckA4ekA4ekA4ikA4ikA4okA4okA4skA4skA4tkA4tkA4 lA4%lA4-lA4.lA4/lA43lA44lA45lA46lA47lA48lA49lA4=lA4AlA4_lA4blA4dlA4flA4glA4hlA4llA4mlA4nlA4plA4rlA4ulA4 FA4 FA4 FA4 FA4 FA4 FA4 FA4 FA4 FA4 FA4 FA4 FA4 FA4 FA4 FA4 FA4 FA4 FA50kA50kA51kA51kA52kA52kA5akA5akA5ckA5ckA5ekA5ekA5ikA5ikA5okA5okA5skA5skA5tkA5tkA5 lA5%lA5-lA5.lA5/lA53lA54lA55lA56lA57lA58lA59lA5=lA5AlA5_lA5blA5dlA5flA5glA5hlA5llA5mlA5nlA5plA5rlA5ulA5 FA5 FA5 FA5 FA5 FA5 FA5 FA5 FA5 FA5 FA5 FA5 FA5 FA5 FA5 FA5 FA5 FA5 FA60kA60kA61kA61kA62kA62kA6akA6akA6ckA6ckA6ekA6ekA6ikA6ikA6okA6okA6skA6skA6tkA6tkA6 lA6%lA6-lA6.lA6/lA63lA64lA65lA66lA67lA68lA69lA6=lA6AlA6_lA6blA6dlA6flA6glA6hlA6llA6mlA6nlA6plA6rlA6ulA6 FA6 FA6 FA6 FA6 FA6 FA6 FA6 FA6 FA6 FA6 FA6 FA6 FA6 FA6 FA6 FA6 FA6 FA70kA70kA71kA71kA72kA72kA7akA7akA7ckA7ckA7ekA7ekA7ikA7ikA7okA7okA7skA7skA7tkA7tkA7 lA7%lA7-lA7.lA7/lA73lA74lA75lA76lA77lA78lA79lA7=lA7AlA7_lA7blA7dlA7flA7glA7hlA7llA7mlA7nlA7plA7rlA7ulA7 FA7 FA7 FA7 FA7 FA7 FA7 FA7 FA7 FA7 FA7 FA7 FA7 FA7 FA7 FA7 FA7 FA7 FA80kA80kA81kA81kA82kA82kA8akA8akA8ckA8ckA8ekA8ekA8ikA8ikA8okA8okA8skA8skA8tkA8tkA8 lA8%lA8-lA8.lA8/lA83lA84lA85lA86lA87lA88lA89lA8=lA8AlA8_lA8blA8dlA8flA8glA8hlA8llA8mlA8nlA8plA8rlA8ulA8 FA8 FA8 FA8 FA8 FA8 FA8 FA8 FA8 FA8 FA8 FA8 FA8 FA8 FA8 FA8 FA8 FA8 FA90kA90kA91kA91kA92kA92kA9akA9akA9ckA9ckA9ekA9ekA9ikA9ikA9okA9okA9skA9skA9tkA9tkA9 lA9%lA9-lA9.lA9/lA93lA94lA95lA96lA97lA98lA99lA9=lA9AlA9_lA9blA9dlA9flA9glA9hlA9llA9mlA9nlA9plA9rlA9ulA9 FA9 FA9 FA9 FA9 FA9 FA9 FA9 FA9 FA9 FA9 FA9 FA9 FA9 FA9 FA9 FA9 FA9 FA=0kA=0kA=1kA=1kA=2kA=2kA=akA=akA=ckA=ckA=ekA=ekA=ikA=ikA=okA=okA=skA=skA=tkA=tkA= lA=%lA=-lA=.lA=/lA=3lA=4lA=5lA=6lA=7lA=8lA=9lA==lA=AlA=_lA=blA=dlA=flA=glA=hlA=llA=mlA=nlA=plA=rlA=ulA= FA= FA= FA= FA= FA= FA= FA= FA= FA= FA= FA= FA= FA= FA= FA= FA= FA= FAA0kAA0kAA1kAA1kAA2kAA2kAAakAAakAAckAAckAAekAAekAAikAAikAAokAAokAAskAAskAAtkAAtkAA lAA%lAA-lAA.lAA/lAA3lAA4lAA5lAA6lAA7lAA8lAA9lAA=lAAAlAA_lAAblAAdlAAflAAglAAhlAAllAAmlAAnlAAplAArlAAulAA FAA FAA FAA FAA FAA FAA FAA FAA FAA FAA FAA FAA FAA FAA FAA FAA FAA FA_0kA_0kA_1kA_1kA_2kA_2kA_akA_akA_ckA_ckA_ekA_ekA_ikA_ikA_okA_okA_skA_skA_tkA_tkA_ lA_%lA_-lA_.lA_/lA_3lA_4lA_5lA_6lA_7lA_8lA_9lA_=lA_AlA__lA_blA_dlA_flA_glA_hlA_llA_mlA_nlA_plA_rlA_ulA_ FA_ FA_ FA_ FA_ FA_ FA_ FA_ FA_ FA_ FA_ FA_ FA_ FA_ FA_ FA_ FA_ FA_ FAb0kAb0kAb1kAb1kAb2kAb2kAbakAbakAbckAbckAbekAbekAbikAbikAbokAbokAbskAbskAbtkAbtkAb lAb%lAb-lAb.lAb/lAb3lAb4lAb5lAb6lAb7lAb8lAb9lAb=lAbAlAb_lAbblAbdlAbflAbglAbhlAbllAbmlAbnlAbplAbrlAbulAb FAb FAb FAb FAb FAb FAb FAb FAb FAb FAb FAb FAb FAb FAb FAb FAb FAb FAd0kAd0kAd1kAd1kAd2kAd2kAdakAdakAdckAdckAdekAdekAdikAdikAdokAdokAdskAdskAdtkAdtkAd lAd%lAd-lAd.lAd/lAd3lAd4lAd5lAd6lAd7lAd8lAd9lAd=lAdAlAd_lAdblAddlAdflAdglAdhlAdllAdmlAdnlAdplAdrlAdulAd FAd FAd FAd FAd FAd FAd FAd FAd FAd FAd FAd FAd FAd FAd FAd FAd FAd FAf0kAf0kAf1kAf1kAf2kAf2kAfakAfakAfckAfckAfekAfekAfikAfikAfokAfokAfskAfskAftkAftkAf lAf%lAf-lAf.lAf/lAf3lAf4lAf5lAf6lAf7lAf8lAf9lAf=lAfAlAf_lAfblAfdlAfflAfglAfhlAfllAfmlAfnlAfplAfrlAfulAf FAf FAf FAf FAf FAf FAf FAf FAf FAf FAf FAf FAf FAf FAf FAf FAf FAf FAg0kAg0kAg1kAg1kAg2kAg2kAgakAgakAgckAgckAgekAgekAgikAgikAgokAgokAgskAgskAgtkAgtkAg lAg%lAg-lAg.lAg/lAg3lAg4lAg5lAg6lAg7lAg8lAg9lAg=lAgAlAg_lAgblAgdlAgflAgglAghlAgllAgmlAgnlAgplAgrlAgulAg FAg FAg FAg FAg FAg FAg FAg FAg FAg FAg FAg FAg FAg FAg FAg FAg FAg FAh0kAh0kAh1kAh1kAh2kAh2kAhakAhakAhckAhckAhekAhekAhikAhikAhokAhokAhskAhskAhtkAhtkAh lAh%lAh-lAh.lAh/lAh3lAh4lAh5lAh6lAh7lAh8lAh9lAh=lAhAlAh_lAhblAhdlAhflAhglAhhlAhllAhmlAhnlAhplAhrlAhulAh FAh FAh FAh FAh FAh FAh FAh FAh FAh FAh FAh FAh FAh FAh FAh FAh FAh FAl0kAl0kAl1kAl1kAl2kAl2kAlakAlakAlckAlckAlekAlekAlikAlikAlokAlokAlskAlskAltkAltkAl lAl%lAl-lAl.lAl/lAl3lAl4lAl5lAl6lAl7lAl8lAl9lAl=lAlAlAl_lAlblAldlAlflAlglAlhlAlllAlmlAlnlAlplAlrlAlulAl FAl FAl FAl FAl FAl FAl FAl FAl FAl FAl FAl FAl FAl FAl FAl FAl FAl FAm0kAm0kAm1kAm1kAm2kAm2kAmakAmakAmckAmckAmekAmekAmikAmikAmokAmokAmskAmskAmtkAmtkAm lAm%lAm-lAm.lAm/lAm3lAm4lAm5lAm6lAm7lAm8lAm9lAm=lAmAlAm_lAmblAmdlAmflAmglAmhlAmllAmmlAmnlAmplAmrlAmulAm FAm FAm FAm FAm FAm FAm FAm FAm FAm FAm FAm FAm FAm FAm FAm FAm FAm FAn0kAn0kAn1kAn1kAn2kAn2kAnakAnakAnckAnckAnekAnekAnikAnikAnokAnokAnskAnskAntkAntkAn lAn%lAn-lAn.lAn/lAn3lAn4lAn5lAn6lAn7lAn8lAn9lAn=lAnAlAn_lAnblAndlAnflAnglAnhlAnllAnmlAnnlAnplAnrlAnulAn FAn FAn FAn FAn FAn FAn FAn FAn FAn FAn FAn FAn FAn FAn FAn FAn FAn FAp0kAp0kAp1kAp1kAp2kAp2kApakApakApckApckApekApekApikApikApokApokApskApskAptkAptkAp lAp%lAp-lAp.lAp/lAp3lAp4lAp5lAp6lAp7lAp8lAp9lAp=lApAlAp_lApblApdlApflApglAphlApllApmlApnlApplAprlApulAp FAp FAp FAp FAp FAp FAp FAp FAp FAp FAp FAp FAp FAp FAp FAp FAp FAp FAr0kAr0kAr1kAr1kAr2kAr2kArakArakArckArckArekArekArikArikArokArokArskArskArtkArtkAr lAr%lAr-lAr.lAr/lAr3lAr4lAr5lAr6lAr7lAr8lAr9lAr=lArAlAr_lArblArdlArflArglArhlArllArmlArnlArplArrlArulAr FAr FAr FAr FAr FAr FAr FAr FAr FAr FAr FAr FAr FAr FAr FAr FAr FAr FAu0kAu0kAu1kAu1kAu2kAu2kAuakAuakAuckAuckAuekAuekAuikAuikAuokAuokAuskAuskAutkAutkAu lAu%lAu-lAu.lAu/lAu3lAu4lAu5lAu6lAu7lAu8lAu9lAu=lAuAlAu_lAublAudlAuflAuglAuhlAullAumlAunlAuplAurlAuulAu FAu FAu FAu FAu FAu FAu FAu FAu FAu FAu FAu FAu FAu FAu FAu FAu FAu FA:0lA:1lA:2lA:alA:clA:elA:ilA:olA:slA:tlA: GA: GA: GA: GA: GA: GA: GA: GA: GA: GA: GA: GA: GA: GA: GA: GA: GA: GA: GA: GA: GA: GAB0lAB1lAB2lABalABclABelABilABolABslABtlAB GAB GAB GAB GAB GAB GAB GAB GAB GAB GAB GAB GAB GAB GAB GAB GAB GAB GAB GAB GAB GAB GAC0lAC1lAC2lACalACclACelACilAColACslACtlAC GAC GAC GAC GAC GAC GAC GAC GAC GAC GAC GAC GAC GAC GAC GAC GAC GAC GAC GAC GAC GAC GAD0lAD1lAD2lADalADclADelADilADolADslADtlAD GAD GAD GAD GAD GAD GAD GAD GAD GAD GAD GAD GAD GAD GAD GAD GAD GAD GAD GAD GAD GAD GAE0lAE1lAE2lAEalAEclAEelAEilAEolAEslAEtlAE GAE GAE GAE GAE GAE GAE GAE GAE GAE GAE GAE GAE GAE GAE GAE GAE GAE GAE GAE GAE GAE GAF0lAF1lAF2lAFalAFclAFelAFilAFolAFslAFtlAF GAF GAF GAF GAF GAF GAF GAF GAF GAF GAF GAF GAF GAF GAF GAF GAF GAF GAF GAF GAF GAF GAG0lAG1lAG2lAGalAGclAGelAGilAGolAGslAGtlAG GAG GAG GAG GAG GAG GAG GAG GAG GAG GAG GAG GAG GAG GAG GAG GAG GAG GAG GAG GAG GAG GAH0lAH1lAH2lAHalAHclAHelAHilAHolAHslAHtlAH GAH GAH GAH GAH GAH GAH GAH GAH GAH GAH GAH GAH GAH GAH GAH GAH GAH GAH GAH GAH GAH GAI0lAI1lAI2lAIalAIclAIelAIilAIolAIslAItlAI GAI GAI GAI GAI GAI GAI GAI GAI GAI GAI GAI GAI GAI GAI GAI GAI GAI GAI GAI GAI GAI GAJ0lAJ1lAJ2lAJalAJclAJelAJilAJolAJslAJtlAJ GAJ GAJ GAJ GAJ GAJ GAJ GAJ GAJ GAJ GAJ GAJ GAJ GAJ GAJ GAJ GAJ GAJ GAJ GAJ GAJ GAJ GAK0lAK1lAK2lAKalAKclAKelAKilAKolAKslAKtlAK GAK GAK GAK GAK GAK GAK GAK GAK GAK GAK GAK GAK GAK GAK GAK GAK GAK GAK GAK GAK GAK GAL0lAL1lAL2lALalALclALelALilALolALslALtlAL GAL GAL GAL GAL GAL GAL GAL GAL GAL GAL GAL GAL GAL GAL GAL GAL GAL GAL GAL GAL GAL GAM0lAM1lAM2lAMalAMclAMelAMilAMolAMslAMtlAM GAM GAM GAM GAM GAM GAM GAM GAM GAM GAM GAM GAM GAM GAM GAM GAM GAM GAM GAM GAM GAM GAN0lAN1lAN2lANalANclANelANilANolANslANtlAN GAN GAN GAN GAN GAN GAN GAN GAN GAN GAN GAN GAN GAN GAN GAN GAN GAN GAN GAN GAN GAN GAO0lAO1lAO2lAOalAOclAOelAOilAOolAOslAOtlAO GAO GAO GAO GAO GAO GAO GAO GAO GAO GAO GAO GAO GAO GAO GAO GAO GAO GAO GAO GAO GAO GAP0lAP1lAP2lAPalAPclAPelAPilAPolAPslAPtlAP GAP GAP GAP GAP GAP GAP GAP GAP GAP GAP GAP GAP GAP GAP GAP GAP GAP GAP GAP GAP GAP GAQ0lAQ1lAQ2lAQalAQclAQelAQilAQolAQslAQtlAQ GAQ GAQ GAQ GAQ GAQ GAQ GAQ GAQ GAQ GAQ GAQ GAQ GAQ GAQ GAQ GAQ GAQ GAQ GAQ GAQ GAQ GAR0lAR1lAR2lARalARclARelARilARolARslARtlAR GAR GAR GAR GAR GAR GAR GAR GAR GAR GAR GAR GAR GAR GAR GAR GAR GAR GAR GAR GAR GAR GAS0lAS1lAS2lASalASclASelASilASolASslAStlAS GAS GAS GAS GAS GAS GAS GAS GAS GAS GAS GAS GAS GAS GAS GAS GAS GAS GAS GAS GAS GAS GAT0lAT1lAT2lATalATclATelATilATolATslATtlAT GAT GAT GAT GAT GAT GAT GAT GAT GAT GAT GAT GAT GAT GAT GAT GAT GAT GAT GAT GAT GAT GAU0lAU1lAU2lAUalAUclAUelAUilAUolAUslAUtlAU GAU GAU GAU GAU GAU GAU GAU GAU GAU GAU GAU GAU GAU GAU GAU GAU GAU GAU GAU GAU GAU GAV0lAV1lAV2lAValAVclAVelAVilAVolAVslAVtlAV GAV GAV GAV GAV GAV GAV GAV GAV GAV GAV GAV GAV GAV GAV GAV GAV GAV GAV GAV GAV GAV GAW0lAW1lAW2lAWalAWclAWelAWilAWolAWslAWtlAW GAW GAW GAW GAW GAW GAW GAW GAW GAW GAW GAW GAW GAW GAW GAW GAW GAW GAW GAW GAW GAW GAY0lAY1lAY2lAYalAYclAYelAYilAYolAYslAYtlAY GAY GAY GAY GAY GAY GAY GAY GAY GAY GAY GAY GAY GAY GAY GAY GAY GAY GAY GAY GAY GAY GAj0lAj1lAj2lAjalAjclAjelAjilAjolAjslAjtlAj GAj GAj GAj GAj GAj GAj GAj GAj GAj GAj GAj GAj GAj GAj GAj GAj GAj GAj GAj GAj GAj GAk0lAk1lAk2lAkalAkclAkelAkilAkolAkslAktlAk GAk GAk GAk GAk GAk GAk GAk GAk GAk GAk GAk GAk GAk GAk GAk GAk GAk GAk GAk GAk GAk GAq0lAq1lAq2lAqalAqclAqelAqilAqolAqslAqtlAq GAq GAq GAq GAq GAq GAq GAq GAq GAq GAq GAq GAq GAq GAq GAq GAq GAq GAq GAq GAq GAq GAv0lAv1lAv2lAvalAvclAvelAvilAvolAvslAvtlAv GAv GAv GAv GAv GAv GAv GAv GAv GAv GAv GAv GAv GAv GAv GAv GAv GAv GAv GAv GAv GAv GAw0lAw1lAw2lAwalAwclAwelAwilAwolAwslAwtlAw GAw GAw GAw GAw GAw GAw GAw GAw GAw GAw GAw GAw GAw GAw GAw GAw GAw GAw GAw GAw GAw GAx0lAx1lAx2lAxalAxclAxelAxilAxolAxslAxtlAx GAx GAx GAx GAx GAx GAx GAx GAx GAx GAx GAx GAx GAx GAx GAx GAx GAx GAx GAx GAx GAx GAy0lAy1lAy2lAyalAyclAyelAyilAyolAyslAytlAy GAy GAy GAy GAy GAy GAy GAy GAy GAy GAy GAy GAy GAy GAy GAy GAy GAy GAy GAy GAy GAy GAz0lAz1lAz2lAzalAzclAzelAzilAzolAzslAztlAz GAz GAz GAz GAz GAz GAz GAz GAz GAz GAz GAz GAz GAz GAz GAz GAz GAz GAz GAz GAz GAz GA& HA& HA& HA& HA& HA& HA& HA& HA& HA& HA& HA& HA& HA& HA& HA& HA* HA* HA* HA* HA* HA* HA* HA* HA* HA* HA* HA* HA* HA* HA* HA* HA, HA, HA, HA, HA, HA, HA, HA, HA, HA, HA, HA, HA, HA, HA, HA, HA; HA; HA; HA; HA; HA; HA; HA; HA; HA; HA; HA; HA; HA; HA; HA; HAX HAX HAX HAX HAX HAX HAX HAX HAX HAX HAX HAX HAX HAX HAX HAX HAZ HAZ HAZ HAZ HAZ HAZ HAZ HAZ HAZ HAZ HAZ HAZ HAZ HAZ HAZ HAZ HA! JA! JA! JA! JA\" JA\" JA\" JA\" JA( JA( JA( JA( JA) JA) JA) JA) JA? JA? JA? JA? JA' KA' KA+ KA+ KA| KA| KA# LA> LA  @@  @@  @@  @@")
+
+  ;; 512-byte pure ASCII 8-bit prefix LUT for 5..8-bit RFC 7541 Huffman codes: pair(sym, 80+bl), "@@" for 0xFE/0xFF.
+  (def- h2-huff-fast8-str () -> str
+    "0U0U0U0U0U0U0U0U1U1U1U1U1U1U1U1U2U2U2U2U2U2U2U2UaUaUaUaUaUaUaUaUcUcUcUcUcUcUcUcUeUeUeUeUeUeUeUeUiUiUiUiUiUiUiUiUoUoUoUoUoUoUoUoUsUsUsUsUsUsUsUsUtUtUtUtUtUtUtUtU V V V V%V%V%V%V-V-V-V-V.V.V.V.V/V/V/V/V3V3V3V3V4V4V4V4V5V5V5V5V6V6V6V6V7V7V7V7V8V8V8V8V9V9V9V9V=V=V=V=VAVAVAVAV_V_V_V_VbVbVbVbVdVdVdVdVfVfVfVfVgVgVgVgVhVhVhVhVlVlVlVlVmVmVmVmVnVnVnVnVpVpVpVpVrVrVrVrVuVuVuVuV:W:WBWBWCWCWDWDWEWEWFWFWGWGWHWHWIWIWJWJWKWKWLWLWMWMWNWNWOWOWPWPWQWQWRWRWSWSWTWTWUWUWVWVWWWWWYWYWjWjWkWkWqWqWvWvWwWwWxWxWyWyWzWzW&X*X,X;XXXZX@@@@")
+
+  ;; Compile-time macro expanding an ASCII 2-byte-per-entry Huffman encoder LUT into a raw 512-byte u16 LUT:
+  ;; fast (bl<=8): u16 = (bl << 8) | code (bit 15 = 0); slow/invalid: u16 = 0x8000 (bit 15 = 1).
+  ;; Cuts 28 unpack instructions per 4-byte step with 100% ASCII source and zero runtime init.
+  (defmacro h2-enc-raw-lut (src-str)
+    (let ((build (lambda (self src i sb)
+                   (if (fx>= i 256)
+                     (strbuf-to-str sb)
+                     (let* ((b0 (byte src (fxshl i 1)))
+                            (b1 (byte src (fx+ (fxshl i 1) 1)))
+                            (u (fxor b0 (fxshl b1 8))))
+                       (if (not (fx= (fxand u 16384) 0))
+                         (let* ((bl (fxand (fxshr u 10) 15))
+                                (code (fxor (fxand (fx- u 35) 63) (fxand (fxshr u 2) 192)))
+                                (sb1 (strbuf-push-byte! sb code))
+                                (sb2 (strbuf-push-byte! sb1 bl)))
+                           (self self src (fx+ i 1) sb2))
+                         (let* ((sb1 (strbuf-push-byte! sb 0))
+                                (sb2 (strbuf-push-byte! sb1 128)))
+                           (self self src (fx+ i 1) sb2))))))))
+      (build build src-str 0 (strbuf-new 512))))
+
+  ;; Raw 512-byte u16 encoder LUT for lowercase RFC 9110 tchar with 5..8-bit Huffman codes (bit15=0 fast, 0x8000 slow).
+  (def- h2-huff-enc-tchar-raw () -> str
+    (h2-enc-raw-lut
+      "# # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # 8X[c# # # \\c# # 9X:X# #T$T%T<X=X>X?X@XAXBX# # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # EX# &TFX'TGX(THXIXJX)TW]X]KXLXMX*TNXY]OX+T,TPXZ][]\\]]]^]# # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # "))
+
+  ;; Raw 512-byte u16 encoder LUT for 5..8-bit RFC 7541 Huffman codes (bit15=0 fast, 0x8000 slow).
+  (def- h2-huff-enc-fast-raw () -> str
+    (h2-enc-raw-lut
+      "# # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # 7X# # # # 8X[c# # # \\c# ]c9X:X;X#T$T%T<X=X>X?X@XAXBX?]^c# CX# # # DX@]A]B]C]D]E]F]G]H]I]J]K]L]M]N]O]P]Q]R]S]T]U]_cV]`c# # # # EX# &TFX'TGX(THXIXJX)TW]X]KXLXMX*TNXY]OX+T,TPXZ][]\\]]]^]# # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # "))
+
+  ;; Branchless pure-fx flush of remaining 0..31 bits into uv[p..) via one u32 write, then patch uv[p0] or copy raw s.
+  (def- u8-huff-finish! ((uv !u8-vec) (p0 i64) (p i64) (s str) (acc i64) (nb i64)) -> !u8-vec
+    (let ((n (len s)))
+      (cond
+        ((fx> p (fx+ p0 n))
+         (u8-vec-copy-str (u8-vec-set uv p0 n) (fx+ p0 1) s))
+        ((fx= nb 0)
+         (let ((hlen (fx- (fx- p p0) 1)))
+           (if (fx< hlen n)
+             (u8-vec-set uv p0 (fxor 128 hlen))
+             (u8-vec-copy-str (u8-vec-set uv p0 n) (fx+ p0 1) s))))
+        (t
+         (let* ((p3 (fx+ p (fxshr (fx+ nb 7) 3)))
+                (hlen (fx- (fx- p3 p0) 1)))
+           (if (and (fx< hlen n) (fx<= (fx+ p 4) (len uv)))
+             (let* ((pad (fx- 32 nb))
+                    (w32 (fxor (fxshl acc pad) (fx- (fxshl 1 pad) 1)))
+                    (bw (fxor (fxor (fxshl (fxand w32 255) 24) (fxshl (fxand (fxshr w32 8) 255) 16))
+                              (fxor (fxshl (fxand (fxshr w32 16) 255) 8) (fxand (fxshr w32 24) 255))))
+                    ((u1 !u8-vec) (u8-vec-set-u32 uv p bw)))
+               (u8-vec-set u1 p0 (fxor 128 hlen)))
+             (u8-vec-copy-str (u8-vec-set uv p0 n) (fx+ p0 1) s)))))))
+
+  ;; Cold 1-byte checked Huffman encoder into !u8-vec for >8-bit codes; rejects CTL/DEL (uv[p0]=255) and stays self-tail-recursive.
+  (def- u8-huff-val-slow! ((uv !u8-vec) (ppi i64) (s str) (acc i64) (nb i64)) -> !u8-vec
+    (let ((p (fxand ppi 65535))
+          (p0 (fxand (fxshr ppi 16) 65535))
+          (i (fxshr ppi 32))
+          (n (len s)))
+      (cond
+        ((fx> p (fx+ p0 n))
+         (if (has-ctl-smuggle-loop s i n)
+           (u8-vec-set uv p0 255)
+           (u8-vec-copy-str (u8-vec-set uv p0 n) (fx+ p0 1) s)))
+        ((fx>= i n) (u8-huff-finish! uv p0 p s acc nb))
+        (t
+         (let ((b0 (byte s i)))
+           (if (or (and (fx< b0 32) (not (fx= b0 9))) (fx= b0 127))
+             (u8-vec-set uv p0 255)
+             (let* ((e0 (at (h2-huff-codes) b0))
+                    (bl0 (fxand e0 31))
+                    (a1 (fxor (fxshl acc bl0) (fxshr e0 5)))
+                    (nb1 (fx+ nb bl0)))
+               (cond
+                 ((fx>= nb1 32)
+                  (let* ((sh (fx- nb1 32))
+                         (w (fxshr a1 sh))
+                         (bw (fxor (fxor (fxshl (fxand w 255) 24) (fxshl (fxand (fxshr w 8) 255) 16))
+                                   (fxor (fxshl (fxand (fxshr w 16) 255) 8) (fxand (fxshr w 24) 255))))
+                         ((u1 !u8-vec) (u8-vec-set-u32 uv p bw))
+                         (p2 (fx+ p 4)))
+                    (if (fx> p2 (fx+ p0 n))
+                      (if (has-ctl-smuggle-loop s (fx+ i 1) n)
+                        (u8-vec-set u1 p0 255)
+                        (u8-vec-copy-str (u8-vec-set u1 p0 n) (fx+ p0 1) s))
+                      (u8-huff-val-slow! u1 (fxor p2 (fxor (fxshl p0 16) (fxshl (fx+ i 1) 32))) s
+                                         (fxand a1 (fx- (fxshl 1 sh) 1)) sh))))
+                 ((fx>= nb1 28)
+                  (let* ((sh (fx- nb1 16))
+                         (w16 (fxshr a1 sh))
+                         ((u1 !u8-vec) (u8-vec-set-u16 uv p (fxor (fxand (fxshr w16 8) 255) (fxshl (fxand w16 255) 8))))
+                         (p2 (fx+ p 2)))
+                    (if (fx> p2 (fx+ p0 n))
+                      (if (has-ctl-smuggle-loop s (fx+ i 1) n)
+                        (u8-vec-set u1 p0 255)
+                        (u8-vec-copy-str (u8-vec-set u1 p0 n) (fx+ p0 1) s))
+                      (u8-huff-val-slow! u1 (fxor p2 (fxor (fxshl p0 16) (fxshl (fx+ i 1) 32))) s
+                                         (fxand a1 (fx- (fxshl 1 sh) 1)) sh))))
+                 (t (u8-huff-val-slow! uv (fx+ ppi 4294967296) s a1 nb1))))))))))
+
+  ;; Closed-world 6-arg pure-fx fast value encoder into !u8-vec using raw u16 LUT (zero u64 boxing, 1-insn bl/code unpack).
+  (def- u8-huff-val-fast! ((uv !u8-vec) (ppi i64) (s str) (n i64) (acc i64) (nb i64)) -> !u8-vec
+    (let ((i (fxshr ppi 32))
+          (enc (h2-huff-enc-fast-raw)))
+      (cond
+        ((fx<= (fx+ i 4) n)
+         (let* ((w (bytes-u32-at s i))
+                (u0 (bytes-u16-at enc (fxshl (fxand w 255) 1)))
+                (u1 (bytes-u16-at enc (fxshl (fxand (fxshr w 8) 255) 1)))
+                (u2 (bytes-u16-at enc (fxshl (fxand (fxshr w 16) 255) 1)))
+                (u3 (bytes-u16-at enc (fxshl (fxand (fxshr w 24) 255) 1))))
+           (if (fx= (fxand (fxor (fxor u0 u1) (fxor u2 u3)) 32768) 0)
+             (let* ((bl0 (fxshr u0 8)) (bl1 (fxshr u1 8))
+                    (p01 (fxor (fxshl (fxand u0 255) bl1) (fxand u1 255))) (l01 (fx+ bl0 bl1))
+                    (bl2 (fxshr u2 8)) (bl3 (fxshr u3 8))
+                    (p23 (fxor (fxshl (fxand u2 255) bl3) (fxand u3 255))) (l23 (fx+ bl2 bl3))
+                    (lt (fx+ l01 l23))
+                    (a4 (fxor (fxshl acc lt) (fxor (fxshl p01 l23) p23)))
+                    (nb4 (fx+ nb lt)))
+               (cond
+                 ((fx>= nb4 32)
+                  (let* ((sh (fx- nb4 32)) (ww (fxshr a4 sh))
+                         (bw (fxor (fxor (fxshl (fxand ww 255) 24) (fxshl (fxand (fxshr ww 8) 255) 16))
+                                   (fxor (fxshl (fxand (fxshr ww 16) 255) 8) (fxand (fxshr ww 24) 255))))
+                         ((u1 !u8-vec) (u8-vec-set-u32 uv (fxand ppi 65535) bw)))
+                    (u8-huff-val-fast! u1 (fx+ ppi 17179869188) s n (fxand a4 (fx- (fxshl 1 sh) 1)) sh)))
+                 ((fx>= nb4 28)
+                  (let* ((sh (fx- nb4 16)) (w16 (fxshr a4 sh))
+                         ((u1 !u8-vec) (u8-vec-set-u16 uv (fxand ppi 65535)
+                                                        (fxor (fxand (fxshr w16 8) 255) (fxshl (fxand w16 255) 8)))))
+                    (u8-huff-val-fast! u1 (fx+ ppi 17179869186) s n (fxand a4 (fx- (fxshl 1 sh) 1)) sh)))
+                 (t (u8-huff-val-fast! uv (fx+ ppi 17179869184) s n a4 nb4))))
+             (u8-huff-val-slow! uv ppi s acc nb))))
+        ((fx< i n)
+         (let ((u0 (bytes-u16-at enc (fxshl (byte s i) 1))))
+           (if (fx= (fxand u0 32768) 0)
+             (let* ((bl0 (fxshr u0 8)) (a1 (fxor (fxshl acc bl0) (fxand u0 255))) (nb1 (fx+ nb bl0)))
+               (if (fx>= nb1 32)
+                 (let* ((sh (fx- nb1 32)) (ww (fxshr a1 sh))
+                        (bw (fxor (fxor (fxshl (fxand ww 255) 24) (fxshl (fxand (fxshr ww 8) 255) 16))
+                                  (fxor (fxshl (fxand (fxshr ww 16) 255) 8) (fxand (fxshr ww 24) 255))))
+                        ((u1 !u8-vec) (u8-vec-set-u32 uv (fxand ppi 65535) bw)))
+                   (u8-huff-val-fast! u1 (fx+ ppi 4294967300) s n (fxand a1 (fx- (fxshl 1 sh) 1)) sh))
+                 (u8-huff-val-fast! uv (fx+ ppi 4294967296) s n a1 nb1)))
+             (u8-huff-val-slow! uv ppi s acc nb))))
+        (t (u8-huff-finish! uv (fxand (fxshr ppi 16) 65535) (fxand ppi 65535) s acc nb)))))
+
+  ;; Closed-world 6-arg pure-fx lowercase-tchar validate + 4B Huffman encode into !u8-vec using raw u16 LUT.
+  (def- u8-huff-name-fast! ((uv !u8-vec) (ppi i64) (s str) (n i64) (acc i64) (nb i64)) -> !u8-vec
+    (let ((i (fxshr ppi 32))
+          (enc (h2-huff-enc-tchar-raw)))
+      (cond
+        ((fx<= (fx+ i 4) n)
+         (let* ((w (bytes-u32-at s i))
+                (u0 (bytes-u16-at enc (fxshl (fxand w 255) 1)))
+                (u1 (bytes-u16-at enc (fxshl (fxand (fxshr w 8) 255) 1)))
+                (u2 (bytes-u16-at enc (fxshl (fxand (fxshr w 16) 255) 1)))
+                (u3 (bytes-u16-at enc (fxshl (fxand (fxshr w 24) 255) 1))))
+           (if (fx= (fxand (fxor (fxor u0 u1) (fxor u2 u3)) 32768) 0)
+             (let* ((bl0 (fxshr u0 8)) (bl1 (fxshr u1 8))
+                    (p01 (fxor (fxshl (fxand u0 255) bl1) (fxand u1 255))) (l01 (fx+ bl0 bl1))
+                    (bl2 (fxshr u2 8)) (bl3 (fxshr u3 8))
+                    (p23 (fxor (fxshl (fxand u2 255) bl3) (fxand u3 255))) (l23 (fx+ bl2 bl3))
+                    (lt (fx+ l01 l23))
+                    (a4 (fxor (fxshl acc lt) (fxor (fxshl p01 l23) p23)))
+                    (nb4 (fx+ nb lt)))
+               (cond
+                 ((fx>= nb4 32)
+                  (let* ((sh (fx- nb4 32)) (ww (fxshr a4 sh))
+                         (bw (fxor (fxor (fxshl (fxand ww 255) 24) (fxshl (fxand (fxshr ww 8) 255) 16))
+                                   (fxor (fxshl (fxand (fxshr ww 16) 255) 8) (fxand (fxshr ww 24) 255))))
+                         ((u1 !u8-vec) (u8-vec-set-u32 uv (fxand ppi 65535) bw)))
+                    (u8-huff-name-fast! u1 (fx+ ppi 17179869188) s n (fxand a4 (fx- (fxshl 1 sh) 1)) sh)))
+                 ((fx>= nb4 28)
+                  (let* ((sh (fx- nb4 16)) (w16 (fxshr a4 sh))
+                         ((u1 !u8-vec) (u8-vec-set-u16 uv (fxand ppi 65535)
+                                                        (fxor (fxand (fxshr w16 8) 255) (fxshl (fxand w16 255) 8)))))
+                    (u8-huff-name-fast! u1 (fx+ ppi 17179869186) s n (fxand a4 (fx- (fxshl 1 sh) 1)) sh)))
+                 (t (u8-huff-name-fast! uv (fx+ ppi 17179869184) s n a4 nb4))))
+             (u8-vec-set uv (fxand (fxshr ppi 16) 65535) 255))))
+        ((fx< i n)
+         (let ((u0 (bytes-u16-at enc (fxshl (byte s i) 1))))
+           (if (fx= (fxand u0 32768) 0)
+             (let* ((bl0 (fxshr u0 8)) (a1 (fxor (fxshl acc bl0) (fxand u0 255))) (nb1 (fx+ nb bl0)))
+               (if (fx>= nb1 32)
+                 (let* ((sh (fx- nb1 32)) (ww (fxshr a1 sh))
+                        (bw (fxor (fxor (fxshl (fxand ww 255) 24) (fxshl (fxand (fxshr ww 8) 255) 16))
+                                  (fxor (fxshl (fxand (fxshr ww 16) 255) 8) (fxand (fxshr ww 24) 255))))
+                        ((u1 !u8-vec) (u8-vec-set-u32 uv (fxand ppi 65535) bw)))
+                   (u8-huff-name-fast! u1 (fx+ ppi 4294967300) s n (fxand a1 (fx- (fxshl 1 sh) 1)) sh))
+                 (u8-huff-name-fast! uv (fx+ ppi 4294967296) s n a1 nb1)))
+             (u8-vec-set uv (fxand (fxshr ppi 16) 65535) 255))))
+        (t (u8-huff-finish! uv (fxand (fxshr ppi 16) 65535) (fxand ppi 65535) s acc nb)))))
+
+  ;; Return packed 2-byte HPACK literal-without-indexing static-name prefix (u16 LE) for common lowercase names, else 0.
+  (def- fast-static-prefix-u16 ((name str)) -> i64
+    (if (fx= (len name) 0)
+      0
+      (case (byte name 0)
+        (97
+          (cond
+            ((equal name "accept") 1039)
+            ((equal name "accept-encoding") 271)
+            ((equal name "accept-language") 527)
+            ((equal name "authorization") 2063)
+            (t 0)))
+        (99
+          (cond
+            ((equal name "cache-control") 2319)
+            ((equal name "content-length") 3343)
+            ((equal name "content-type") 4111)
+            ((equal name "cookie") 4367)
+            (t 0)))
+        (105 (if (equal name "if-none-match") 6671 0))
+        (114 (if (equal name "referer") 9231 0))
+        (117 (if (equal name "user-agent") 11023 0))
+        (t 0))))
+
+  ;; True iff s equals "trailers" ASCII case-insensitively (for RFC 9113 Section 8.2.2 TE validation).
+  (def- eq-trailers-ci-p ((s str)) -> bool
+    (and (fx= (len s) 8)
+         (fx= (fxor (byte s 0) 32) 116) (fx= (fxor (byte s 1) 32) 114)
+         (fx= (fxor (byte s 2) 32) 97)  (fx= (fxor (byte s 3) 32) 105)
+         (fx= (fxor (byte s 4) 32) 108) (fx= (fxor (byte s 5) 32) 101)
+         (fx= (fxor (byte s 6) 32) 114) (fx= (fxor (byte s 7) 32) 115)))
+
+  ;; True iff lowercase header name is forbidden in HTTP/2 requests (RFC 9113 Section 8.2.2).
+  (def- fast-forbidden-hdr-p ((lname str) (val str)) -> bool
+    (case (byte lname 0)
+      (58 t)
+      (99 (equal lname "connection"))
+      (104 (equal lname "host"))
+      (107 (equal lname "keep-alive"))
+      (112 (equal lname "proxy-connection"))
+      (116 (or (equal lname "transfer-encoding") (and (equal lname "te") (not (eq-trailers-ci-p val)))))
+      (117 (equal lname "upgrade"))
+      (t nil)))
+
+  ;; Closed-world single-pass header loop into 512B !u8-vec; returns encoded str (len>=4), ""=ERR_ARG, "L"=ERR_LIMIT, "F"=FALLBACK.
+  (def- u8-encode-hdrs-inner ((hdrs (list (pair str str))) (used i64) (cnt i64) (pos i64) (uv !u8-vec)) -> str
+    (if (null hdrs)
+      (bytes-from-tvec uv 0 pos)
+      (let* ((h (car hdrs))
+             (raw-nm (car h))
+             (val (cdr h))
+             (nlen (len raw-nm))
+             (vlen (len val)))
+        (cond
+          ((fx= nlen 0) "")
+          ((or (fx>= nlen 127) (fx>= vlen 127) (fx> (fx+ (fx+ pos nlen) (fx+ vlen 16)) 512)) "F")
+          (t
+           (let* ((used2 (fx+ used (fx+ (fx+ nlen vlen) 32)))
+                  (ows (and (fx> vlen 0)
+                            (let ((vb0 (byte val 0)) (vbn (byte val (fx- vlen 1))))
+                              (or (fx= vb0 32) (fx= vb0 9) (fx= vbn 32) (fx= vbn 9))))))
+             (cond
+               (ows "")
+               ((or (fx>= cnt 128) (fx> used2 16384)) "F")
+               (t
+                (let ((spfx (fast-static-prefix-u16 raw-nm)))
+                  (if (fx> spfx 0)
+                    (let* ((vp0 (fx+ pos 2))
+                           ((u1 !u8-vec) (u8-vec-set-u16 uv pos spfx))
+                           ((u2 !u8-vec)
+                            (if (fx= vlen 0)
+                              (u8-vec-set u1 vp0 0)
+                              (u8-huff-val-fast! u1 (fxor (fx+ vp0 1) (fxshl vp0 16)) val vlen 0 0)))
+                           (vtag (u8-vec-ref u2 vp0)))
+                      (if (fx= vtag 255)
+                        ""
+                        (u8-encode-hdrs-inner (cdr hdrs) used2 (fx+ cnt 1) (fx+ (fx+ vp0 1) (fxand vtag 127)) u2)))
+                    (let* ((fb0 (byte raw-nm 0))
+                           (forb (if (and (fx<= fb0 117)
+                                          (or (fx= fb0 58) (fx= fb0 99) (fx= fb0 104) (fx= fb0 107)
+                                              (fx= fb0 112) (fx= fb0 116) (fx= fb0 117)))
+                                   (fast-forbidden-hdr-p raw-nm val)
+                                   nil)))
+                      (if forb
+                        ""
+                        (let* ((np0 (fx+ pos 1))
+                               ((u1 !u8-vec) (u8-vec-set uv pos 0))
+                               ((u2 !u8-vec) (u8-huff-name-fast! u1 (fxor (fx+ np0 1) (fxshl np0 16)) raw-nm nlen 0 0))
+                               (ntag (u8-vec-ref u2 np0)))
+                          (if (fx= ntag 255)
+                            "F"
+                            (let* ((vp0 (fx+ (fx+ np0 1) (fxand ntag 127)))
+                                   ((u3 !u8-vec)
+                                    (if (fx= vlen 0)
+                                      (u8-vec-set u2 vp0 0)
+                                      (u8-huff-val-fast! u2 (fxor (fx+ vp0 1) (fxshl vp0 16)) val vlen 0 0)))
+                                   (vtag (u8-vec-ref u3 vp0)))
+                              (if (fx= vtag 255)
+                                ""
+                                (u8-encode-hdrs-inner (cdr hdrs) used2 (fx+ cnt 1)
+                                                      (fx+ (fx+ vp0 1) (fxand vtag 127)) u3)))))))))))))))))
+
+  ;; Single-entry closed-world fast HTTP/2 request header-block encoder (""=ERR_ARG, "L"=ERR_LIMIT, "F"=FALLBACK, else >=4B wire).
+  (def huff-encode-req-fast ((method str) (authority str) (path str) (headers (list (pair str str)))) -> str
+    (let* ((al (len authority))
+           (pl (len path))
+           (mcode (cond ((equal method "GET") 130) ((equal method "POST") 131) (t 0))))
+      (cond
+        ((or (pseudo-bad-p authority 0 al t) (pseudo-bad-p path 0 pl nil)) "")
+        ((and (fx> mcode 0) (fx> al 0) (fx< al 127) (fx> pl 0) (fx< pl 127))
+         (let* ((base-used (fx+ (fx+ (len method) al) (fx+ pl 162)))
+                ((u0 !u8-vec) (u8-vec-make 512 0))
+                ((u1 !u8-vec) (u8-vec-set-u16 u0 0 (fxor mcode 34560)))
+                ((u2 !u8-vec) (u8-vec-set u1 2 1))
+                ((u3 !u8-vec) (u8-huff-val-fast! u2 196612 authority al 0 0))
+                (atag (u8-vec-ref u3 3)))
+           (if (fx= atag 255)
+             ""
+             (let ((ppos (fx+ 4 (fxand atag 127))))
+               (if (equal path "/")
+                 (u8-encode-hdrs-inner headers base-used 4 (fx+ ppos 1) (u8-vec-set u3 ppos 132))
+                 (let* (((u4 !u8-vec) (u8-vec-set u3 ppos 4))
+                        (pp0 (fx+ ppos 1))
+                        ((u5 !u8-vec) (u8-huff-val-fast! u4 (fxor (fx+ pp0 1) (fxshl pp0 16)) path pl 0 0))
+                        (ptag (u8-vec-ref u5 pp0)))
+                   (if (fx= ptag 255)
+                     ""
+                     (u8-encode-hdrs-inner headers base-used 4 (fx+ (fx+ pp0 1) (fxand ptag 127)) u5))))))))
+        (t "F"))))
+
+  ;; 256-byte pure ASCII LUT: '!' (33)=CTL/DEL (0x00..0x08, 0x0A..0x1F, 0x7F), 65..75=lower tchar (bl+60), 80..82=upper tchar (bl+74), 97..121=non-tchar (bl+91).
+  (def- h2-huff-lens-str () -> str
+    "!!!!!!!!!s!!!!!!!!!!!!!!!!!!!!!!aFeHIBDGeeDGcBBaAAABBBBBBBbcjagehPQQQQQQQQQQQQQQQQQQQQQQRQRhnhJBKABABABBBACCBBBABCBAABCCCCCjGiI!oqooqqqrqrrrrrsrssqrsrrrrpqrqrrsqpoqqrrprqqspqrrppqprqrroqqqrqqruuonqrqtuuuvvustnpuvvuvsppuuwvvvosopqpprqqttssuruvuuvvvvvwvvvvvu")
+
+  ;; Decode bit length from a non-smuggle h2-huff-lens-str byte.
+  (def- lens-byte-bits ((c i64)) -> i64
+    (cond ((fx< c 80) (fx- c 60)) ((fx< c 96) (fx- c 74)) (t (fx- c 91))))
+
+  ;; Sum exact RFC 7541 Huffman bit length of s[i..n).
+  (def- huff-bits-loop ((codes (vec i64 256)) (s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc (huff-bits-loop codes s (fx+ i 1) n (fx+ acc (fxand (at codes (byte s i)) 31)))))
+
+  ;; Single-pass 4x-unrolled header value check (constant lens BCE + 1 u32 load/4B): return -1 on CR/LF/NUL, else Huffman bit length.
+  (def val-smuggle-and-bits ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (let ((lens (h2-huff-lens-str)))
+      (cond
+        ((fx<= (fx+ i 4) n)
+         (let* ((w (bytes-u32-at s i))
+                (c0 (byte lens (fxand w 255)))
+                (c1 (byte lens (fxand (fxshr w 8) 255)))
+                (c2 (byte lens (fxand (fxshr w 16) 255)))
+                (c3 (byte lens (fxand (fxshr w 24) 255)))
+                (and4 (fxand (fxand c0 c1) (fxand c2 c3))))
+           (cond
+             ((fx= (fxand and4 64) 0) -1)
+             ((fx= (fxand (fxor (fxor c0 c1) (fxor c2 c3)) 48) 0)
+              (val-smuggle-and-bits s (fx+ i 4) n
+                                    (fx- (fx+ acc (fx+ (fx+ c0 c1) (fx+ c2 c3))) 240)))
+             (t
+              (val-smuggle-and-bits s (fx+ i 4) n
+                                    (fx+ acc (fx+ (fx+ (lens-byte-bits c0) (lens-byte-bits c1))
+                                                  (fx+ (lens-byte-bits c2) (lens-byte-bits c3)))))))))
+        ((fx< i n)
+         (let ((c0 (byte lens (byte s i))))
+           (if (fx= (fxand c0 64) 0)
+             -1
+             (val-smuggle-and-bits s (fx+ i 1) n (fx+ acc (lens-byte-bits c0))))))
+        (t acc))))
+
+  ;; Single-pass 4x-unrolled header name check (constant lens BCE + 1 u32 load/4B): -2 non-tchar/smuggle, -1 uppercase A..Z, else Huffman bits.
+  (def name-check-and-bits ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (let ((lens (h2-huff-lens-str)))
+      (cond
+        ((fx<= (fx+ i 4) n)
+         (let* ((w (bytes-u32-at s i))
+                (c0 (byte lens (fxand w 255)))
+                (c1 (byte lens (fxand (fxshr w 8) 255)))
+                (c2 (byte lens (fxand (fxshr w 16) 255)))
+                (c3 (byte lens (fxand (fxshr w 24) 255)))
+                (and4 (fxand (fxand c0 c1) (fxand c2 c3)))
+                (or4 (fxor (fxor c0 c1) (fxor c2 c3))))
+           (cond
+             ((and (not (fx= (fxand and4 64) 0)) (fx= (fxand or4 48) 0))
+              (name-check-and-bits s (fx+ i 4) n
+                                   (fx- (fx+ acc (fx+ (fx+ c0 c1) (fx+ c2 c3))) 240)))
+             ((or (fx= (fxand and4 64) 0) (not (fx= (fxand or4 32) 0))) -2)
+             (t -1))))
+        ((fx< i n)
+         (let ((c0 (byte lens (byte s i))))
+           (cond
+             ((and (not (fx= (fxand c0 64) 0)) (fx= (fxand c0 48) 0))
+              (name-check-and-bits s (fx+ i 1) n (fx+ acc (fx- c0 60))))
+             ((or (fx= (fxand c0 64) 0) (not (fx= (fxand c0 32) 0))) -2)
+             (t -1))))
+        (t acc))))
+
+  ;; Straight-line flush of remaining 0..31 buffered Huffman bits with RFC 7541 Appendix B EOS-prefix 1-bit padding.
+  (def- push-huff-flush! ((acc i64) (nb i64) (sb !strbuf)) -> !strbuf
+    (let* ((f16 (fx>= nb 16))
+           (nb1 (if f16 (fx- nb 16) nb))
+           ((sb1 !strbuf)
+            (if f16
+              (let ((w (fxshr acc nb1)))
+                (strbuf-push-u16! sb (fxor (fxand (fxshr w 8) 255) (fxshl (fxand w 255) 8))))
+              sb))
+           (f8 (fx>= nb1 8))
+           (nb2 (if f8 (fx- nb1 8) nb1))
+           ((sb2 !strbuf)
+            (if f8 (strbuf-push-byte! sb1 (fxand (fxshr acc nb2) 255)) sb1)))
+      (if (fx> nb2 0)
+        (let ((pad (fx- 8 nb2)))
+          (strbuf-push-byte! sb2 (fxor (fxshl (fxand acc (fx- (fxshl 1 nb2) 1)) pad) (fx- (fxshl 1 pad) 1))))
+        sb2)))
+
+  ;; Private worker for push-huff-loop! (keeps 1 copy instead of 4 specializations at -O2).
+  (def- push-huff-loop-impl! ((s str) (i i64) (acc i64) (nb i64) (sb !strbuf)) -> !strbuf
+    (let ((n (len s))
+          (enc (h2-huff-enc-fast-raw)))
+      (if (fx>= i n)
+        (push-huff-flush! acc nb sb)
+        (let* ((w4 (if (fx<= (fx+ i 4) n) (bytes-u32-at s i) 0))
+               (u0 (bytes-u16-at enc (fxshl (if (fx<= (fx+ i 4) n) (fxand w4 255) (byte s i)) 1)))
+               (u1 (if (fx<= (fx+ i 4) n) (bytes-u16-at enc (fxshl (fxand (fxshr w4 8) 255) 1)) 0))
+               (u2 (if (fx<= (fx+ i 4) n) (bytes-u16-at enc (fxshl (fxand (fxshr w4 16) 255) 1)) 0))
+               (u3 (if (fx<= (fx+ i 4) n) (bytes-u16-at enc (fxshl (fxand (fxshr w4 24) 255) 1)) 0))
+               (ok4 (and (fx<= (fx+ i 4) n) (fx= (fxand (fxor (fxor u0 u1) (fxor u2 u3)) 32768) 0))))
+          (cond
+            (ok4
+             (let* ((bl0 (fxshr u0 8)) (bl1 (fxshr u1 8))
+                    (p01 (fxor (fxshl (fxand u0 255) bl1) (fxand u1 255))) (l01 (fx+ bl0 bl1))
+                    (bl2 (fxshr u2 8)) (bl3 (fxshr u3 8))
+                    (p23 (fxor (fxshl (fxand u2 255) bl3) (fxand u3 255))) (l23 (fx+ bl2 bl3))
+                    (lt (fx+ l01 l23))
+                    (a4 (fxor (fxshl acc lt) (fxor (fxshl p01 l23) p23)))
+                    (nb4 (fx+ nb lt)))
+               (cond
+                 ((fx>= nb4 32)
+                  (let* ((sh (fx- nb4 32)) (ww (fxshr a4 sh))
+                         (bw (fxor (fxor (fxshl (fxand ww 255) 24) (fxshl (fxand (fxshr ww 8) 255) 16))
+                                   (fxor (fxshl (fxand (fxshr ww 16) 255) 8) (fxand (fxshr ww 24) 255))))
+                         ((sb2 !strbuf) (strbuf-push-u32! sb bw)))
+                    (push-huff-loop-impl! s (fx+ i 4) (fxand a4 (fx- (fxshl 1 sh) 1)) sh sb2)))
+                 ((fx>= nb4 28)
+                  (let* ((sh (fx- nb4 16)) (w16 (fxshr a4 sh))
+                         ((sb2 !strbuf) (strbuf-push-u16! sb (fxor (fxand (fxshr w16 8) 255) (fxshl (fxand w16 255) 8)))))
+                    (push-huff-loop-impl! s (fx+ i 4) (fxand a4 (fx- (fxshl 1 sh) 1)) sh sb2)))
+                 (t (push-huff-loop-impl! s (fx+ i 4) a4 nb4 sb)))))
+            ((fx= (fxand u0 32768) 0)
+             (let* ((bl0 (fxshr u0 8)) (a1 (fxor (fxshl acc bl0) (fxand u0 255))) (nb1 (fx+ nb bl0)))
+               (cond
+                 ((fx>= nb1 32)
+                  (let* ((sh (fx- nb1 32)) (ww (fxshr a1 sh))
+                         (bw (fxor (fxor (fxshl (fxand ww 255) 24) (fxshl (fxand (fxshr ww 8) 255) 16))
+                                   (fxor (fxshl (fxand (fxshr ww 16) 255) 8) (fxand (fxshr ww 24) 255))))
+                         ((sb2 !strbuf) (strbuf-push-u32! sb bw)))
+                    (push-huff-loop-impl! s (fx+ i 1) (fxand a1 (fx- (fxshl 1 sh) 1)) sh sb2)))
+                 ((fx>= nb1 28)
+                  (let* ((sh (fx- nb1 16)) (w16 (fxshr a1 sh))
+                         ((sb2 !strbuf) (strbuf-push-u16! sb (fxor (fxand (fxshr w16 8) 255) (fxshl (fxand w16 255) 8)))))
+                    (push-huff-loop-impl! s (fx+ i 1) (fxand a1 (fx- (fxshl 1 sh) 1)) sh sb2)))
+                 (t (push-huff-loop-impl! s (fx+ i 1) a1 nb1 sb)))))
+            (t
+             (let* ((e0 (at (h2-huff-codes) (byte s i))) (bl0 (fxand e0 31))
+                    (a1 (fxor (fxshl acc bl0) (fxshr e0 5))) (nb1 (fx+ nb bl0)))
+               (cond
+                 ((fx>= nb1 32)
+                  (let* ((sh (fx- nb1 32)) (w (fxshr a1 sh))
+                         (bw (fxor (fxor (fxshl (fxand w 255) 24) (fxshl (fxand (fxshr w 8) 255) 16))
+                                   (fxor (fxshl (fxand (fxshr w 16) 255) 8) (fxand (fxshr w 24) 255))))
+                         ((sb2 !strbuf) (strbuf-push-u32! sb bw)))
+                    (push-huff-loop-impl! s (fx+ i 1) (fxand a1 (fx- (fxshl 1 sh) 1)) sh sb2)))
+                 ((fx>= nb1 28)
+                  (let* ((sh (fx- nb1 16)) (w16 (fxshr a1 sh))
+                         ((sb2 !strbuf) (strbuf-push-u16! sb (fxor (fxand (fxshr w16 8) 255) (fxshl (fxand w16 255) 8)))))
+                    (push-huff-loop-impl! s (fx+ i 1) (fxand a1 (fx- (fxshl 1 sh) 1)) sh sb2)))
+                 (t (push-huff-loop-impl! s (fx+ i 1) a1 nb1 sb))))))))))
+
+  ;; Tight 5-arg tree-reduced 4-byte RFC 7541 Huffman encoder with inline 1-byte slow path.
+  (def push-huff-loop! ((s str) (i i64) (acc i64) (nb i64) (sb !strbuf)) -> !strbuf
+    (push-huff-loop-impl! s i acc nb sb))
+
+  ;; Encode s using RFC 7541 Appendix B canonical Huffman coding with EOS-prefix 1-bit padding.
+  (def huff-encode ((s str)) -> str
+    (let* ((hlen (fxshr (fx+ (huff-bits-loop (h2-huff-codes) s 0 (len s) 0) 7) 3))
+           ((sb !strbuf) (strbuf-new hlen)))
+      (strbuf-to-str (push-huff-loop-impl! s 0 0 0 sb))))
+
+  ;; Canonical slow-path lookup for 10..30 bit Huffman codes, returning (sym << 5) | bit-length or -1.
+  (def- huff-match-long ((mins (vec i64)) (cnts (vec i64)) (offs (vec i64)) (syms (vec i64))
+                         (buf i64) (nb i64) (l i64) (max-l i64)) -> i64
+    (if (fx> l max-l)
+      -1
+      (let ((cnt (at cnts l)))
+        (if (fx> cnt 0)
+          (let* ((code (fxand (fxshr buf (fx- nb l)) (fx- (fxshl 1 l) 1)))
+                 (d (fx- code (at mins l))))
+            (if (and (fx>= d 0) (fx< d cnt))
+              (fxor (fxshl (at syms (fx+ (at offs l) d)) 5) l)
+              (huff-match-long mins cnts offs syms buf nb (fx+ l 1) max-l)))
+          (huff-match-long mins cnts offs syms buf nb (fx+ l 1) max-l)))))
+
+  ;; Refill bit buffer up to >= 30 bits (or end of slice) for 10..30 bit canonical Huffman symbols.
+  (def- huff-refill-long ((s str) (pos i64) (end i64) (buf i64) (nb i64)) -> (pair i64 (pair i64 i64))
+    (if (or (fx>= nb 30) (fx>= pos end))
+      (cons pos (cons buf nb))
+      (let ((buf2 (fxor (fxshl (fxand buf (fx- (fxshl 1 nb) 1)) 8) (byte s pos))))
+        (huff-refill-long s (fx+ pos 1) end buf2 (fx+ nb 8)))))
+
+  ;; Non-recursive terminal padding/5..7-bit finalizer for left-aligned 48-bit !strbuf Huffman decode (0 <= nb <= 7).
+  (def- huff-dec-finish ((buf i64) (nr i64) (sb !strbuf)) -> !strbuf
+    (let ((nb (fxand nr 127)))
+      (if (fx= nb 0)
+        sb
+        (let* ((top8 (fxshr buf 40))
+               (mask (fx- (fxshl 1 nb) 1))
+               (rem (fxshr buf (fx- 48 nb))))
+          (cond
+            ((fx>= nb 5)
+             (let* ((ent (bytes-u16-at (h2-huff-fast8-str) (fxshl top8 1)))
+                    (bl (fxand (fxshr ent 8) 15)))
+               (cond
+                 ((and (not (fx= (fxand ent 4096) 0)) (fx<= bl nb))
+                  (if (fx< nr 128)
+                    (strbuf-clear! sb)
+                    (let* ((nb2 (fx- nb bl))
+                           ((sb2 !strbuf) (strbuf-push-byte! sb (fxand ent 255))))
+                      (if (fx= nb2 0)
+                        sb2
+                        (let ((m2 (fx- (fxshl 1 nb2) 1)))
+                          (if (fx= (fxshr (fxand (fxshl buf bl) 281474976710655) (fx- 48 nb2)) m2)
+                            sb2
+                            (strbuf-clear! sb2)))))))
+                 ((fx= rem mask) sb)
+                 (t (strbuf-clear! sb)))))
+            ((fx= rem mask) sb)
+            (t (strbuf-clear! sb)))))))
+
+  ;; Self-tail-recursive 6-arg left-aligned 48-bit pure-fx RFC 7541 Huffman decoder into !strbuf (zero u64 boxing,
+  ;; constant shr-36 LUT lookups, zero refill masking, 32-bit + 16-bit refill keeping nb>=33 on the hot burst).
+  (def- huff-dec-burst ((s str) (lut12 str) (pe i64) (buf i64) (nr i64) (sb !strbuf)) -> !strbuf
+    (let ((nb (fxand nr 127)))
+      (if (and (fx>= nb 24) (fx>= nr 512))
+        (let* ((e0 (bytes-u32-at lut12 (fxshl (fxshr buf 36) 2)))
+               (bl0 (fxand (fxshr e0 16) 15))
+               (b1 (fxand (fxshl buf bl0) 281474976710655))
+               (e1 (bytes-u32-at lut12 (fxshl (fxshr b1 36) 2)))
+               (both (fxand e0 e1)))
+          (cond
+            ((not (fx= (fxand both 2097152) 0))
+             (let* ((bl1 (fxand (fxshr e1 16) 15))
+                    (tot (fx+ bl0 bl1))
+                    (nb2 (fx- nb tot))
+                    (b2 (fxand (fxshl b1 bl1) 281474976710655))
+                    (nr2 (fx- nr (fx+ 512 tot)))
+                    (w4 (fxor (fxand e0 65535) (fxshl (fxand e1 65535) 16)))
+                    ((sb2 !strbuf) (strbuf-push-u32! sb w4))
+                    (pos (fxand pe 268435455))
+                    (end (fxshr pe 28)))
+               (cond
+                 ((and (fx<= nb2 16) (fx<= (fx+ pos 4) end))
+                  (huff-dec-burst s lut12 (fx+ pe 4) (fxor b2 (fxshl (bytes-u32be-at s pos) (fx- 16 nb2))) (fx+ nr2 32) sb2))
+                 ((and (fx<= nb2 32) (fx<= (fx+ pos 2) end))
+                  (huff-dec-burst s lut12 (fx+ pe 2) (fxor b2 (fxshl (bytes-u16be-at s pos) (fx- 32 nb2))) (fx+ nr2 16) sb2))
+                 (t (huff-dec-burst s lut12 pe b2 nr2 sb2)))))
+            ((not (fx= (fxand both 16777216) 0))
+             (let* ((bl1 (fxand (fxshr e1 16) 15))
+                    (tot (fx+ bl0 bl1))
+                    (nb2 (fx- nb tot))
+                    (b2 (fxand (fxshl b1 bl1) 281474976710655))
+                    (t0 (not (fx= (fxand e0 2097152) 0)))
+                    (t1 (not (fx= (fxand e1 2097152) 0)))
+                    (nr2 (fx- nr (fx+ (if (or t0 t1) 384 256) tot)))
+                    ((sb2 !strbuf)
+                     (cond
+                       (t0 (strbuf-push-byte! (strbuf-push-u16! sb (fxand e0 65535)) (fxand e1 255)))
+                       (t1 (strbuf-push-u16! (strbuf-push-byte! sb (fxand e0 255)) (fxand e1 65535)))
+                       (t (strbuf-push-u16! sb (fxor (fxand e0 255) (fxshl (fxand e1 255) 8))))))
+                    (pos (fxand pe 268435455))
+                    (end (fxshr pe 28)))
+               (cond
+                 ((and (fx<= nb2 16) (fx<= (fx+ pos 4) end))
+                  (huff-dec-burst s lut12 (fx+ pe 4) (fxor b2 (fxshl (bytes-u32be-at s pos) (fx- 16 nb2))) (fx+ nr2 32) sb2))
+                 ((and (fx<= nb2 32) (fx<= (fx+ pos 2) end))
+                  (huff-dec-burst s lut12 (fx+ pe 2) (fxor b2 (fxshl (bytes-u16be-at s pos) (fx- 32 nb2))) (fx+ nr2 16) sb2))
+                 (t (huff-dec-burst s lut12 pe b2 nr2 sb2)))))
+            ((not (fx= (fxand e0 16777216) 0))
+             (let* ((t0 (not (fx= (fxand e0 2097152) 0)))
+                    ((sb2 !strbuf) (if t0 (strbuf-push-u16! sb (fxand e0 65535)) (strbuf-push-byte! sb (fxand e0 255)))))
+               (huff-dec-burst s lut12 pe b1 (fx- nr (fx+ (if t0 256 128) bl0)) sb2)))
+            (t
+             (let* ((pos (fxand pe 268435455)) (end (fxshr pe 28))
+                    (rbuf (fxshr buf (fx- 48 nb)))
+                    (rf (huff-refill-long s pos end rbuf nb))
+                    (pos2 (car rf)) (buf2 (car (cdr rf))) (nb2 (cdr (cdr rf)))
+                    (m (huff-match-long (h2-huff-min-codes) (h2-huff-counts)
+                                        (h2-huff-offsets) (h2-huff-syms) buf2 nb2 10 (if (fx< nb2 30) nb2 30))))
+               (if (fx< m 0)
+                 (strbuf-clear! sb)
+                 (let* ((nb3 (fx- nb2 (fxand m 31)))
+                        (lbuf (if (fx= nb3 0) 0 (fxshl (fxand buf2 (fx- (fxshl 1 nb3) 1)) (fx- 48 nb3)))))
+                   (huff-dec-burst s lut12 (fxor pos2 (fxshl end 28)) lbuf
+                                   (fxor nb3 (fx- (fxand nr -128) 128))
+                                   (strbuf-push-byte! sb (fxshr m 5)))))))))
+        (let ((pos (fxand pe 268435455)) (end (fxshr pe 28)))
+          (cond
+            ((and (fx<= nb 16) (fx<= (fx+ pos 4) end))
+             (huff-dec-burst s lut12 (fx+ pe 4) (fxor buf (fxshl (bytes-u32be-at s pos) (fx- 16 nb))) (fx+ nr 32) sb))
+            ((and (fx<= nb 32) (fx<= (fx+ pos 2) end))
+             (huff-dec-burst s lut12 (fx+ pe 2) (fxor buf (fxshl (bytes-u16be-at s pos) (fx- 32 nb))) (fx+ nr 16) sb))
+            ((and (fx<= nb 40) (fx< pos end))
+             (huff-dec-burst s lut12 (fx+ pe 1) (fxor buf (fxshl (byte s pos) (fx- 40 nb))) (fx+ nr 8) sb))
+            ((and (fx>= nb 12) (fx>= nr 256))
+             (let ((te0 (bytes-u32-at lut12 (fxshl (fxshr buf 36) 2))))
+               (cond
+                 ((not (fx= (fxand te0 2097152) 0))
+                  (let ((bl0 (fxand (fxshr te0 16) 15)))
+                    (huff-dec-burst s lut12 pe (fxand (fxshl buf bl0) 281474976710655)
+                                    (fx- nr (fx+ 256 bl0)) (strbuf-push-u16! sb (fxand te0 65535)))))
+                 ((not (fx= (fxand te0 16777216) 0))
+                  (let ((bl0 (fxand (fxshr te0 16) 15)))
+                    (huff-dec-burst s lut12 pe (fxand (fxshl buf bl0) 281474976710655)
+                                    (fx- nr (fx+ 128 bl0)) (strbuf-push-byte! sb (fxand te0 255)))))
+                 (t
+                  (let* ((rbuf (fxshr buf (fx- 48 nb)))
+                         (rf (huff-refill-long s pos end rbuf nb))
+                         (pos2 (car rf)) (buf2 (car (cdr rf))) (nb2 (cdr (cdr rf)))
+                         (m (huff-match-long (h2-huff-min-codes) (h2-huff-counts)
+                                             (h2-huff-offsets) (h2-huff-syms) buf2 nb2 10 (if (fx< nb2 30) nb2 30))))
+                    (if (fx< m 0)
+                      (strbuf-clear! sb)
+                      (let* ((nb3 (fx- nb2 (fxand m 31)))
+                             (lbuf (if (fx= nb3 0) 0 (fxshl (fxand buf2 (fx- (fxshl 1 nb3) 1)) (fx- 48 nb3)))))
+                        (huff-dec-burst s lut12 (fxor pos2 (fxshl end 28)) lbuf
+                                        (fxor nb3 (fx- (fxand nr -128) 128))
+                                        (strbuf-push-byte! sb (fxshr m 5))))))))))
+            ((fx>= nb 8)
+             (let ((ent (bytes-u16-at (h2-huff-fast8-str) (fxshl (fxshr buf 40) 1))))
+               (if (not (fx= (fxand ent 4096) 0))
+                 (if (fx< nr 128)
+                   (strbuf-clear! sb)
+                   (let ((bl0 (fxand (fxshr ent 8) 15)))
+                     (huff-dec-burst s lut12 pe (fxand (fxshl buf bl0) 281474976710655)
+                                     (fx- nr (fx+ 128 bl0)) (strbuf-push-byte! sb (fxand ent 255)))))
+                 (let* ((rbuf (fxshr buf (fx- 48 nb)))
+                        (rf (huff-refill-long s pos end rbuf nb))
+                        (pos2 (car rf)) (buf2 (car (cdr rf))) (nb2 (cdr (cdr rf)))
+                        (m (huff-match-long (h2-huff-min-codes) (h2-huff-counts)
+                                            (h2-huff-offsets) (h2-huff-syms) buf2 nb2 10 (if (fx< nb2 30) nb2 30))))
+                   (if (or (fx< m 0) (fx< nr 128))
+                     (strbuf-clear! sb)
+                     (let* ((nb3 (fx- nb2 (fxand m 31)))
+                            (lbuf (if (fx= nb3 0) 0 (fxshl (fxand buf2 (fx- (fxshl 1 nb3) 1)) (fx- 48 nb3)))))
+                       (huff-dec-burst s lut12 (fxor pos2 (fxshl end 28)) lbuf
+                                       (fxor nb3 (fx- (fxand nr -128) 128))
+                                       (strbuf-push-byte! sb (fxshr m 5)))))))))
+            (t (huff-dec-finish buf nr sb)))))))
+
+  ;; Pre-load up to 6 bytes (48 bits, left-aligned in bits 47..0) and dispatch into self-tail-recursive huff-dec-burst.
+  (def- huff-decode-dispatch ((s str) (start i64) (end i64) (in-len i64) (rem-hi i64) (sb !strbuf)) -> !strbuf
+    (let ((end-hi (fxshl end 28))
+          (lut12 (h2-huff-fast12-str)))
+      (cond
+        ((fx>= in-len 6)
+         (let ((w4 (bytes-u32be-at s start))
+               (w2 (bytes-u16be-at s (fx+ start 4))))
+           (huff-dec-burst s lut12 (fxor (fx+ start 6) end-hi) (fxor (fxshl w4 16) w2) (fxor 48 rem-hi) sb)))
+        ((fx>= in-len 4)
+         (let ((w4 (bytes-u32be-at s start)))
+           (if (fx= in-len 5)
+             (huff-dec-burst s lut12 (fxor end end-hi) (fxor (fxshl w4 16) (fxshl (byte s (fx+ start 4)) 8)) (fxor 40 rem-hi) sb)
+             (huff-dec-burst s lut12 (fxor end end-hi) (fxshl w4 16) (fxor 32 rem-hi) sb))))
+        ((fx= in-len 3)
+         (let ((w3 (fxor (fxshl (bytes-u16be-at s start) 8) (byte s (fx+ start 2)))))
+           (huff-dec-burst s lut12 (fxor end end-hi) (fxshl w3 24) (fxor 24 rem-hi) sb)))
+        (t (huff-dec-burst s lut12 (fxor start end-hi) 0 rem-hi sb)))))
+
+  ;; Closed-world RFC 7541 Huffman range decoder (clamps max-out to 2*in-len+8 so rem<<7 never wraps 61-bit fixnum).
+  (def- huff-decode-range-inner ((s str) (start i64) (end i64) (max-out i64)) -> (? str)
+    (cond
+      ((or (fx< max-out 0) (fx>= end 268435456)) nil)
+      ((fx= start end) "")
+      (t
+       (let* ((in-len (fx- end start))
+              (max-poss (fx+ (fxshl in-len 1) 8))
+              (eff-max (if (fx> max-out max-poss) max-poss max-out))
+              (est (fx+ (fx+ in-len (fxshr in-len 1)) 4))
+              (cap (cond ((fx> est eff-max) eff-max) ((fx< est 16) 16) (t est)))
+              ((sb-out !strbuf) (huff-decode-dispatch s start end in-len (fxshl eff-max 7) (strbuf-new cap))))
+         (if (fx= (strbuf-len sb-out) 0) nil (strbuf-to-str sb-out))))))
+
+  ;; Decode an RFC 7541 Huffman-encoded slice s[start..end) bounded by max-out bytes, returning nil on OOB or error.
+  (def huff-decode-range ((s str) (start i64) (end i64) (max-out i64)) -> (? str)
+    (if (or (fx< start 0) (fx< end start) (fx> end (len s)))
+      nil
+      (huff-decode-range-inner s start end max-out)))
+
+  ;; O(1) RFC 7541 Appendix A static table name lookup (1..61) for closed-world fast block decode.
+  (def- fast-static-name ((idx i64)) -> str
+    (case idx
+      (1 ":authority") (2 ":method") (3 ":method") (4 ":path") (5 ":path") (6 ":scheme") (7 ":scheme")
+      (8 ":status") (9 ":status") (10 ":status") (11 ":status") (12 ":status") (13 ":status") (14 ":status")
+      (15 "accept-charset") (16 "accept-encoding") (17 "accept-language") (18 "accept-ranges") (19 "accept")
+      (20 "access-control-allow-origin") (21 "age") (22 "allow") (23 "authorization") (24 "cache-control")
+      (25 "content-disposition") (26 "content-encoding") (27 "content-language") (28 "content-length")
+      (29 "content-location") (30 "content-range") (31 "content-type") (32 "cookie") (33 "date") (34 "etag")
+      (35 "expect") (36 "expires") (37 "from") (38 "host") (39 "if-match") (40 "if-modified-since")
+      (41 "if-none-match") (42 "if-range") (43 "if-unmodified-since") (44 "last-modified") (45 "link")
+      (46 "location") (47 "max-forwards") (48 "proxy-authenticate") (49 "proxy-authorization") (50 "range")
+      (51 "referer") (52 "refresh") (53 "retry-after") (54 "server") (55 "set-cookie")
+      (56 "strict-transport-security") (57 "transfer-encoding") (58 "user-agent") (59 "vary") (60 "via")
+      (61 "www-authenticate") (t "")))
+
+  ;; O(1) RFC 7541 Appendix A static table value lookup (1..61) for closed-world fast block decode.
+  (def- fast-static-val ((idx i64)) -> str
+    (case idx
+      (2 "GET") (3 "POST") (4 "/") (5 "/index.html") (6 "http") (7 "https")
+      (8 "200") (9 "204") (10 "206") (11 "304") (12 "400") (13 "404") (14 "500")
+      (16 "gzip, deflate") (t "")))
+
+  ;; Decode literal-without-indexing value for known name nm at pos, returning (values next-pos next-uc val)
+  ;; with next-pos < 0 on fallback/error so fast-dec-loop stays strictly self-tail-recursive (O(1) stack).
+  (def- fast-dec-lit-val ((block str) (pos i64) (n i64) (uc i64) (nm str)) -> (values i64 i64 str)
+    (if (fx>= pos n)
+      (values -1 0 "")
+      (let* ((b0 (byte block pos))
+             (v0 (fxand b0 127))
+             (p1 (fx+ pos 1))
+             (p2 (fx+ p1 v0))
+             (used (fxand uc 65535))
+             (cnt (fxshr uc 16))
+             (vbud (fx- (fx- 16352 used) (len nm))))
+        (if (or (fx>= v0 127) (fx> p2 n) (fx< vbud 0))
+          (values -1 0 "")
+          (let ((vl (if (fx= (fxand b0 128) 0)
+                      (if (fx> v0 vbud) nil (sub block p1 p2))
+                      (huff-decode-range-inner block p1 p2 vbud))))
+            (if (null vl)
+              (values -1 0 "")
+              (let ((used2 (fx+ used (fx+ (fx+ (len nm) (len vl)) 32))))
+                (if (fx> used2 16384)
+                  (values -1 0 "")
+                  (values p2 (fxor used2 (fxshl (fx+ cnt 1) 16)) vl)))))))))
+
+  ;; Closed-world static-only + literal-without-indexing HPACK block decoder (strictly self-tail-recursive O(1) stack).
+  (def- fast-dec-loop ((block str) (pos i64) (n i64) (uc i64) (acc (list (pair str str)))) -> (? (list (pair str str)))
+    (if (fx>= pos n)
+      (reverse acc)
+      (let ((b (byte block pos))
+            (used (fxand uc 65535))
+            (cnt (fxshr uc 16)))
+        (cond
+          ((fx>= cnt 128) nil)
+          ((not (fx= (fxand b 128) 0))
+           (let ((idx0 (fxand b 127)))
+             (if (and (fx>= idx0 1) (fx<= idx0 61))
+               (let* ((nm (fast-static-name idx0))
+                      (vl (fast-static-val idx0))
+                      (used2 (fx+ used (fx+ (fx+ (len nm) (len vl)) 32))))
+                 (if (fx> used2 16384)
+                   nil
+                   (fast-dec-loop block (fx+ pos 1) n (fxor used2 (fxshl (fx+ cnt 1) 16)) (cons (cons nm vl) acc))))
+               nil)))
+          ((fx= (fxand b 240) 0)
+           (let ((ni0 (fxand b 15)))
+             (cond
+               ((fx= ni0 0)
+                (let ((p1 (fx+ pos 1)))
+                  (if (fx>= p1 n)
+                    nil
+                    (let* ((b1 (byte block p1))
+                           (nl (fxand b1 127))
+                           (p2 (fx+ p1 1))
+                           (p3 (fx+ p2 nl))
+                           (nbud (fx- 16352 used)))
+                      (if (or (fx>= nl 127) (fx> p3 n) (fx< nbud 0))
+                        nil
+                        (let ((nm (if (fx= (fxand b1 128) 0)
+                                    (if (fx> nl nbud) nil (sub block p2 p3))
+                                    (huff-decode-range-inner block p2 p3 nbud))))
+                          (if (null nm)
+                            nil
+                            (bind ((np i64) (nuc i64) (vl str)) (fast-dec-lit-val block p3 n uc nm)
+                              (if (fx< np 0) nil (fast-dec-loop block np n nuc (cons (cons nm vl) acc)))))))))))
+               ((fx< ni0 15)
+                (let ((nm (fast-static-name ni0)))
+                  (bind ((np i64) (nuc i64) (vl str)) (fast-dec-lit-val block (fx+ pos 1) n uc nm)
+                    (if (fx< np 0) nil (fast-dec-loop block np n nuc (cons (cons nm vl) acc))))))
+               ((and (fx< (fx+ pos 1) n) (fx< (byte block (fx+ pos 1)) 47))
+                (let ((nm (fast-static-name (fx+ 15 (byte block (fx+ pos 1))))))
+                  (bind ((np i64) (nuc i64) (vl str)) (fast-dec-lit-val block (fx+ pos 2) n uc nm)
+                    (if (fx< np 0) nil (fast-dec-loop block np n nuc (cons (cons nm vl) acc))))))
+               (t nil))))
+          (t nil)))))
+
+  ;; Single-entry closed-world fast HPACK block decoder for static + literal-without-indexing blocks (returns nil on fallback/error).
+  (def huff-decode-block-fast ((block str)) -> (? (list (pair str str)))
+    (let ((n (len block)))
+      (if (fx= n 0) nil (fast-dec-loop block 0 n 0 nil))))
+
+  ;; Compute exact RFC 7541 Appendix B Huffman bit length of s.
+  (def huff-bits ((s str)) -> i64
+    (huff-bits-loop (h2-huff-codes) s 0 (len s) 0)))

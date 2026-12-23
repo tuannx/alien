@@ -1,0 +1,150 @@
+;;; SQLite 3 write-ahead log (-wal) reader for sqlite: validates the 32-byte WAL header and each
+;;; 24-byte frame header (salts, nonzero page number, cumulative Fletcher-style checksums in big- or
+;;; little-endian words), stops at the last valid committed transaction and maps each page to its
+;;; newest committed frame, exactly as SQLite's WAL recovery does. Pure (--caps none --strict-types).
+(module store.sqlite_wal
+  (export WalInfo make-walinfo walinfo-p walinfo-valid walinfo-page-size walinfo-checkpoint-seq walinfo-salt1
+          walinfo-salt2 walinfo-big-endian walinfo-frames walinfo-valid-frames walinfo-committed-frames
+          walinfo-db-pages empty-wal-info wal-scan wal-overlay frame-offset
+          WalMap make-walmap walmap-p walmap-frames walmap-xmap walmap-xoffs empty-wal-map)
+  (import result :as res)
+  (import store.sqlite_hdr :as h)
+
+  ;; Outcome of WAL recovery: whether the header is usable, its page size, checkpoint sequence and salts,
+  ;; the checksum byte order, the number of complete frames present, of frames that validate in sequence,
+  ;; of frames up to and including the last commit, and the database size in pages after that commit.
+  (struct WalInfo
+    (valid bool) (page-size i64) (checkpoint-seq i64) (salt1 i64) (salt2 i64) (big-endian bool)
+    (frames i64) (valid-frames i64) (committed-frames i64) (db-pages i64))
+
+  ;; Recovery result of an absent, empty or ignored WAL.
+  (def empty-wal-info () -> WalInfo
+    (make-walinfo nil 0 0 0 0 nil 0 0 0 0))
+
+  ;; Byte offset of frame i (0-based) in a WAL of the given page size.
+  (def frame-offset ((page-size i64) (i i64)) -> i64
+    (fx+ 32 (fx* i (fx+ 24 page-size))))
+
+  ;; Reducing modulo 2^32 commutes with each addition. Four pairs fit in a fixnum without reduction.
+  ;; Specialize by byte order outside the loop so every word load can lower directly.
+  (defmacro checksum-run (s p end s0 s1 word loop)
+    `(cond ((fx>= ,p ,end) (values ,s0 ,s1))
+           ((fx<= (fx+ ,p 32) ,end)
+            (let* ((a# (fx+ (fx+ ,s0 ,s1) (,word ,s ,p)))
+                   (b# (fx+ (fx+ ,s1 a#) (,word ,s (fx+ ,p 4))))
+                   (c# (fx+ (fx+ a# b#) (,word ,s (fx+ ,p 8))))
+                   (d# (fx+ (fx+ b# c#) (,word ,s (fx+ ,p 12))))
+                   (e# (fx+ (fx+ c# d#) (,word ,s (fx+ ,p 16))))
+                   (f# (fx+ (fx+ d# e#) (,word ,s (fx+ ,p 20))))
+                   (g# (fx+ (fx+ e# f#) (,word ,s (fx+ ,p 24))))
+                   (h# (fx+ (fx+ f# g#) (,word ,s (fx+ ,p 28)))))
+              (,loop ,s (fx+ ,p 32) ,end (fxand g# 4294967295) (fxand h# 4294967295))))
+           (t (let* ((a# (fx+ (fx+ ,s0 ,s1) (,word ,s ,p)))
+                     (b# (fx+ (fx+ ,s1 a#) (,word ,s (fx+ ,p 4)))))
+                (,loop ,s (fx+ ,p 8) ,end (fxand a# 4294967295) (fxand b# 4294967295))))))
+
+  ;; Native little-endian checksum words.
+  (def- checksum-le ((s str) (p i64) (end i64) (s0 i64) (s1 i64)) -> (values i64 i64)
+    (checksum-run s p end s0 s1 bytes-u32-at checksum-le))
+
+  ;; Byte-swapped big-endian checksum words.
+  (def- checksum-be ((s str) (p i64) (end i64) (s0 i64) (s1 i64)) -> (values i64 i64)
+    (checksum-run s p end s0 s1 bytes-u32be-at checksum-be))
+
+  ;; Continues SQLite's walChecksumBytes over [p, end) (a multiple of 8 bytes) from (s0, s1).
+  (def- checksum ((s str) (p i64) (end i64) (big bool) (s0 i64) (s1 i64)) -> (values i64 i64)
+    (if big (checksum-be s p end s0 s1) (checksum-le s p end s0 s1)))
+
+  ;; Walks frames from index i with the running checksum (s0, s1); last is the index after the newest
+  ;; commit frame and pages the database size it recorded. Stops at the first frame that is truncated,
+  ;; has page number 0, foreign salts or a checksum mismatch, or at the frame limit.
+  (def- frames-loop ((s str) (ps i64) (salt1 i64) (salt2 i64) (big bool) (i i64) (maxf i64)
+                     (s0 i64) (s1 i64) (last i64) (pages i64) (total i64)) -> WalInfo
+    (let* ((o (frame-offset ps i)) (data (fx+ o 24)) (end (fx+ data ps)))
+      (if (or (fx>= i maxf) (fx> end (len s)) (fx= (h/be32 s o) 0)
+              (not (fx= (h/be32 s (fx+ o 8)) salt1)) (not (fx= (h/be32 s (fx+ o 12)) salt2)))
+        (make-walinfo t ps 0 salt1 salt2 big total i last pages)
+        (bind ((a i64) (b i64)) (checksum s o (fx+ o 8) big s0 s1)
+          (bind ((c i64) (d i64)) (checksum s data end big a b)
+            (if (or (not (fx= c (h/be32 s (fx+ o 16)))) (not (fx= d (h/be32 s (fx+ o 20)))))
+              (make-walinfo t ps 0 salt1 salt2 big total i last pages)
+              (let ((commit (h/be32 s (fx+ o 4))))
+                (frames-loop s ps salt1 salt2 big (fx+ i 1) maxf c d
+                             (if (fx> commit 0) (fx+ i 1) last) (if (fx> commit 0) commit pages) total))))))))
+
+  ;; Recovers the WAL: an unusable header (short file, bad magic, page size or header checksum) yields an
+  ;; empty, ignored log as in SQLite; an unknown format version is an error.
+  (def wal-scan ((s str) (limits h/SqliteLimits)) -> (res/Result WalInfo str)
+    (if (fx< (len s) 32) (res/Ok (empty-wal-info))
+      (let* ((magic (h/be32 s 0)) (ps (h/be32 s 8)) (big (fx= (fxand magic 1) 1)))
+        (if (or (not (fx= (fxand magic 4294967294) 931071618)) (fx< ps 512) (fx> ps 65536)
+                (not (fx= (fxand ps (fx- ps 1)) 0)))
+          (res/Ok (empty-wal-info))
+          (bind ((s0 i64) (s1 i64)) (checksum s 0 24 big 0 0)
+            (cond ((or (not (fx= s0 (h/be32 s 24))) (not (fx= s1 (h/be32 s 28)))) (res/Ok (empty-wal-info)))
+                  ((not (fx= (h/be32 s 4) 3007000)) (res/Err "sqlite: unsupported WAL format version"))
+                  (t (let* ((total (fx/ (fx- (len s) 32) (fx+ ps 24)))
+                            (maxf (h/sqlitelimits-max-wal-frames limits))
+                            (info (frames-loop s ps (h/be32 s 16) (h/be32 s 20) big 0 maxf s0 s1 0 0 total)))
+                       (if (and (fx>= (walinfo-valid-frames info) maxf) (fx> total maxf))
+                         (res/Err "sqlite: WAL frame limit exceeded")
+                         (res/Ok (make-walinfo t ps (h/be32 s 12) (walinfo-salt1 info) (walinfo-salt2 info) big total
+                                               (walinfo-valid-frames info) (walinfo-committed-frames info)
+                                               (walinfo-db-pages info))))))))))))
+
+  ;; Committed page map: dense WAL offsets for pages up to (len frames) - 1, and committed pages above that
+  ;; range as a map from page number to slot with the newest offset of each slot.
+  (struct WalMap (frames i64-vec) (xmap (map i64 i64)) (xoffs i64-vec))
+
+  ;; Page map of a database without a WAL.
+  (def empty-wal-map () -> WalMap
+    (make-walmap (i64-vec-make 0 0) (map) (i64-vec-make 0 0)))
+
+  ;; Records frames i..n-1 at or below dense into the dense map (later frames win); pages beyond npages are
+  ;; ignored.
+  (def- dense-loop ((s str) (ps i64) (i i64) (n i64) (npages i64) (dense i64) (fr !i64-vec)) -> i64-vec
+    (if (fx>= i n) fr
+      (let* ((o (frame-offset ps i)) (pgno (h/be32 s o)))
+        (if (or (fx> pgno npages) (fx> pgno dense)) (dense-loop s ps (fx+ i 1) n npages dense fr)
+          (dense-loop s ps (fx+ i 1) n npages dense (i64-vec-set fr pgno (fx+ o 24)))))))
+
+  ;; Records frames i..n-1 above dense (and at most npages) as slots: a page's first frame takes the next
+  ;; slot, later frames overwrite its offset.
+  (def- sparse-loop ((s str) (ps i64) (i i64) (n i64) (npages i64) (dense i64) (m (!map i64 i64)) (offs !i64-vec) (k i64))
+      -> WalMap
+    (if (fx>= i n) (make-walmap (i64-vec-make 0 0) m offs)
+      (let* ((o (frame-offset ps i)) (pgno (h/be32 s o)))
+        (cond ((or (fx> pgno npages) (fx<= pgno dense)) (sparse-loop s ps (fx+ i 1) n npages dense m offs k))
+              ((has m pgno) (let ((slot (get-or m pgno 0))) (sparse-loop s ps (fx+ i 1) n npages dense m (i64-vec-set offs slot (fx+ o 24)) k)))
+              (t (sparse-loop s ps (fx+ i 1) n npages dense (put m pgno k) (i64-vec-set offs k (fx+ o 24)) (fx+ k 1)))))))
+
+  ;; Largest page number among frames 0..n-1 that is at most npages.
+  (def- max-page ((s str) (ps i64) (i i64) (n i64) (npages i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let ((pgno (h/be32 s (frame-offset ps i))))
+        (max-page s ps (fx+ i 1) n npages (if (and (fx> pgno acc) (fx<= pgno npages)) pgno acc)))))
+
+  ;; Page map of the committed frames for a database of npages pages whose main file has main-pages pages.
+  ;; The dense map reaches the largest committed page when that is within max(main-pages, 4 * frames + 64);
+  ;; otherwise it stops at the main file and higher pages go to the sparse map, so memory stays
+  ;; proportional to the input however large the page numbers the frames claim.
+  (def wal-overlay ((s str) (info WalInfo) (npages i64) (main-pages i64)) -> WalMap
+    (let* ((ps (walinfo-page-size info))
+           (n (walinfo-committed-frames info))
+           (slen (len s)))
+      (if (or (not (walinfo-valid info)) (fx< ps 512) (fx> ps 65536) (not (fx= (fxand ps (fx- ps 1)) 0))
+              (fx<= n 0) (fx<= npages 0) (fx< slen 32) (fx> n (fx/ (fx- slen 32) (fx+ ps 24))))
+        (empty-wal-map)
+        (let* ((mp (cond ((fx< main-pages 0) 0) ((fx> main-pages 4194304) 4194304) (t main-pages)))
+               (top (max-page s ps 0 n npages 0))
+               (cap0 (fx+ (fx* 4 n) 64))
+               (cap (if (fx> mp cap0) mp cap0))
+               (dense
+                 (cond
+                   ((fx<= top cap) top)
+                   ((fx< mp top) mp)
+                   (t top)))
+               (fr (dense-loop s ps 0 n npages dense (i64-vec-make (fx+ dense 1) -1))))
+          (if (fx<= top dense) (make-walmap fr (map) (i64-vec-make 0 0))
+            (let ((sp (sparse-loop s ps 0 n npages dense (map) (i64-vec-make n -1) 0)))
+              (make-walmap fr (walmap-xmap sp) (walmap-xoffs sp)))))))))

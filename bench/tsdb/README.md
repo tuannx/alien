@@ -1,6 +1,6 @@
 # TSDB Gorilla Time-Series Benchmark (`bench/tsdb/`)
 
-Pinned, rotated, interleaved six-language benchmark comparing Alien (`lib/tsdb*.aln`, `-O2`) against C11 (`-O3`, verified clean under ASan + UBSan + LSan), Rust (`-O`), Go, Node.js, and Python across three workloads with full canonical SHA-256 parity:
+Pinned, rotated, interleaved six-language benchmark comparing Alien (`lib/store/tsdb*.aln`, `-O2`) against C11 (`-O3`, verified clean under ASan + UBSan + LSan), Rust (`-O`), Go, Node.js, and Python across three workloads with full canonical SHA-256 parity:
 
 - **`compress`:** Gorilla delta-of-delta timestamp and XOR float64 compression of 1,000,000 telemetry samples (6.12x ratio, 2.61 B/sample).
 - **`decompress`:** Full decompression of 1,000,000 samples plus range aggregate.

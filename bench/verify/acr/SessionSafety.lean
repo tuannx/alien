@@ -139,53 +139,16 @@ theorem graphOutput_compat {n : Nat} {m : Nat} {i : Fin n} {j : Fin m} {f : Fram
     ∃ j', GraphInput gB j f j' ∧ R i' j' := by
   rcases hR i j hij with ⟨ha, _⟩ | ⟨k, ia, jb, ha, hb, hr⟩ | ⟨k, ia, jb, ha, _, _⟩ |
     ⟨lA, rA, lB, rB, ha, _, _, _⟩ | ⟨lA, rA, lB, rB, ha, hb, hl, hr⟩
-  · cases ho with
-    | data h => rw [ha] at h; cases h
-    | left h => rw [ha] at h; cases h
-    | right h => rw [ha] at h; cases h
-  · cases ho with
-    | data h =>
-      rw [ha] at h; injection h with hk hi; subst hk; subst hi
-      exact ⟨jb, .data hb, hr⟩
-    | left h => rw [ha] at h; cases h
-    | right h => rw [ha] at h; cases h
-  · cases ho with
-    | data h => rw [ha] at h; cases h
-    | left h => rw [ha] at h; cases h
-    | right h => rw [ha] at h; cases h
-  · cases ho with
-    | data h => rw [ha] at h; cases h
-    | left h => rw [ha] at h; cases h
-    | right h => rw [ha] at h; cases h
-  · cases ho with
-    | data h => rw [ha] at h; cases h
-    | left h =>
-      rw [ha] at h; injection h with hl' hr'; subst hl'
-      exact ⟨lB, .left hb, hl⟩
-    | right h =>
-      rw [ha] at h; injection h with hl' hr'; subst hr'
-      exact ⟨rB, .right hb, hr⟩
+  all_goals cases ho <;> rename_i h <;> rw [ha] at h <;> try cases h
+  . exact Exists.intro jb (And.intro (.data hb) hr)
+  . exact Exists.intro lB (And.intro (.left hb) hl)
+  . exact Exists.intro rB (And.intro (.right hb) hr)
 
 theorem graphInput_det {n : Nat} {i : Fin n} {f : Frame} {j : Fin n} {k : Fin n} {g : ProtoGraph n} (h : GraphInput g i f j) (h' : GraphInput g i f k) : j = k := by
-  cases h with
-  | data ha => cases h' with | data hb => rw [ha] at hb; injection hb
-  | left ha => cases h' with | left hb => rw [ha] at hb; injection hb
-  | right ha => cases h' with | right hb => rw [ha] at hb; injection hb
+  cases h <;> rename_i ha <;> cases h' <;> rename_i hb <;> rw [ha] at hb <;> injection hb
 
 theorem graphOutput_input_disjoint {n : Nat} {i : Fin n} {f : Frame} {j : Fin n} {g' : Frame} {k : Fin n} {g : ProtoGraph n} (ho : GraphOutput g i f j) (hi : GraphInput g i g' k) : False := by
-  cases ho with
-  | data ha => cases hi with
-    | data hb => rw [ha] at hb; cases hb
-    | left hb => rw [ha] at hb; cases hb
-    | right hb => rw [ha] at hb; cases hb
-  | left ha => cases hi with
-    | data hb => rw [ha] at hb; cases hb
-    | left hb => rw [ha] at hb; cases hb
-    | right hb => rw [ha] at hb; cases hb
-  | right ha => cases hi with
-    | data hb => rw [ha] at hb; cases hb
-    | left hb => rw [ha] at hb; cases hb
-    | right hb => rw [ha] at hb; cases hb
+  cases ho <;> rename_i ha <;> cases hi <;> rename_i hb <;> rw [ha] at hb <;> cases hb
 
 /-- Multi-step FIFO consumption of queued frames on a finite-state graph. -/
 inductive GraphConsume {n : Nat} (g : ProtoGraph n) : Fin n → List Frame → Fin n → Prop where
@@ -210,11 +173,7 @@ theorem graphConsume_cons {n : Nat} {i : Fin n} {f : Frame} {fs : List Frame} {k
 theorem graphConsume_end_empty {n : Nat} {i : Fin n} {fs : List Frame} {j : Fin n} {g : ProtoGraph n} (hend : g i = .sEnd) (h : GraphConsume g i fs j) : fs = [] := by
   cases h with
   | nil => rfl
-  | cons hi _ =>
-    cases hi with
-    | data h => rw [hend] at h; cases h
-    | left h => rw [hend] at h; cases h
-    | right h => rw [hend] at h; cases h
+  | cons hi _ => cases hi <;> rename_i h <;> rw [hend] at h <;> cases h
 
 /-- Spare capacity not yet granted is tracked separately from sender credits.
     Receiving releases a slot; granting moves that slot into the credit bank. -/
@@ -351,29 +310,23 @@ theorem graphLeft_preservation {n : Nat} {m : Nat} {c : GraphConfig n m} {d : Gr
     refine ⟨hph, Lane.push_balanced hlr hcred, hrl, Or.inl ?_⟩
     cases hdu with
     | inl h =>
-      obtain ⟨hrl_nil, j', hcon, hr⟩ := h
-      obtain ⟨j'', hin, hr'⟩ := graphOutput_compat hR hr hout
-      exact ⟨hrl_nil, j'', graphConsume_append hcon hin, hr'⟩
+      exact h.2.elim fun _ hc => (graphOutput_compat hR hc.2 hout).elim fun j h' =>
+        And.intro h.1 (Exists.intro j (And.intro (graphConsume_append hc.1 h'.1) h'.2))
     | inr h =>
       obtain ⟨hlr_nil, i', hcon, hr⟩ := h
       cases hq : c.rl.queue with
       | nil =>
         rw [hq] at hcon
-        have hi : c.left = i' := graphConsume_nil hcon
-        subst hi
-        obtain ⟨j'', hin, hr'⟩ := graphOutput_compat hR hr hout
-        refine ⟨rfl, j'', ?_, hr'⟩
-        simpa [Lane.push, hlr_nil] using (GraphConsume.cons hin .nil)
+        cases graphConsume_nil hcon
+        exact (graphOutput_compat hR hr hout).elim fun j h => And.intro rfl
+          (Exists.intro j (And.intro (by simpa [Lane.push, hlr_nil] using GraphConsume.cons h.1 .nil) h.2))
       | cons f fs =>
         rw [hq] at hcon
-        obtain ⟨_, hi, _⟩ := graphConsume_cons hcon
-        exact (graphOutput_input_disjoint hout hi).elim
+        exact (graphConsume_cons hcon).elim fun _ h => (graphOutput_input_disjoint hout h.1).elim
   | recv _ hin hq =>
     refine ⟨hph, hlr, Lane.pop_balanced hrl hq, Or.inr ?_⟩
     cases hdu with
-    | inl h =>
-      have bad := h.1.symm.trans hq
-      cases bad
+    | inl h => cases h.1.symm.trans hq
     | inr h =>
       obtain ⟨hlr_nil, i', hcon, hr⟩ := h
       rw [hq] at hcon
@@ -382,51 +335,41 @@ theorem graphLeft_preservation {n : Nat} {m : Nat} {c : GraphConfig n m} {d : Gr
       exact ⟨hlr_nil, i', hs, hr⟩
   | grant _ hp => exact ⟨hph, hlr, Lane.grant_balanced hrl hp, hdu⟩
 
+private theorem safe_eq {n m cap : Nat} {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n -> Fin m -> Prop}
+    {c : GraphConfig n m} (hph : c.phase = .active) : c.Safe gA gB R cap = c.ActiveCompatible gA gB R cap := by
+  unfold GraphConfig.Safe; rw [hph]
+
+private theorem safe_bnd {n m cap : Nat} {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n -> Fin m -> Prop}
+    {c : GraphConfig n m} (h : c.Safe gA gB R cap) : c.lr.Bounded cap /\ c.rl.Bounded cap := by
+  unfold GraphConfig.Safe at h
+  split at h
+  . exact And.intro (Lane.balanced_bounded h.2.1) (Lane.balanced_bounded h.2.2.1)
+  all_goals first | exact h | exact h.2.2
+
+private theorem flip_act {n m : Nat} {c : GraphConfig n m} : c.flip.phase = .active <-> c.phase = .active := by
+  cases hc : c.phase <;> simp [GraphConfig.flip, hc]
+
 /-- Every transition (normal, close, crash, or cleanup) preserves `GraphConfig.Safe`. -/
 theorem graph_preservation {n : Nat} {m : Nat} {c : GraphConfig n m} {d : GraphConfig n m} {cap : Nat} {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n → Fin m → Prop}
     (hR : DualCompatible gA gB R) (h : c.Safe gA gB R cap) (step : GraphStep gA gB c d) :
     d.Safe gA gB R cap := by
   cases step with
   | left hs =>
-    have hph : c.phase = .active := by cases hs <;> assumption
-    have ha : c.ActiveCompatible gA gB R cap := by simpa [GraphConfig.Safe, hph] using h
-    have hd := graphLeft_preservation hR ha hs
-    simpa [GraphConfig.Safe, hd.1] using hd
+    have hd := graphLeft_preservation hR (Eq.mp (safe_eq (by cases hs <;> assumption)) h) hs
+    exact Eq.mpr (safe_eq hd.1) hd
   | right hs =>
-    have hphf : c.flip.phase = .active := by cases hs <;> assumption
-    have hph : c.phase = .active := by
-      cases hc : c.phase <;> simp [GraphConfig.flip, hc] at hphf
-      rfl
-    have ha : c.ActiveCompatible gA gB R cap := by simpa [GraphConfig.Safe, hph] using h
-    have hd := graphLeft_preservation hR.symm (GraphConfig.activeCompatible_flip ha) hs
-    have hd' := GraphConfig.activeCompatible_flip hd
-    simpa [GraphConfig.Safe, hd'.1] using hd'
-  | closeNormal _ _ _ =>
-    exact ⟨rfl, rfl, Lane.empty_bounded, Lane.empty_bounded⟩
-  | crashLeft hph _ =>
-    have ha : c.ActiveCompatible gA gB R cap := by simpa [GraphConfig.Safe, hph] using h
-    exact ⟨Lane.balanced_bounded ha.2.1, Lane.balanced_bounded ha.2.2.1⟩
-  | crashRight hph _ =>
-    have ha : c.ActiveCompatible gA gB R cap := by simpa [GraphConfig.Safe, hph] using h
-    exact ⟨Lane.balanced_bounded ha.2.1, Lane.balanced_bounded ha.2.2.1⟩
-  | cleanupRight _ =>
-    exact ⟨rfl, rfl, Lane.empty_bounded, Lane.empty_bounded⟩
-  | cleanupLeft _ =>
-    exact ⟨rfl, rfl, Lane.empty_bounded, Lane.empty_bounded⟩
+    have ha := Eq.mp (safe_eq (flip_act.1 (by cases hs <;> assumption))) h
+    have hd := GraphConfig.activeCompatible_flip
+      (graphLeft_preservation hR.symm (GraphConfig.activeCompatible_flip ha) hs)
+    exact Eq.mpr (safe_eq hd.1) hd
+  | crashLeft _ _ | crashRight _ _ => exact (safe_bnd h :)
+  | closeNormal _ _ _ | cleanupRight _ | cleanupLeft _ =>
+    exact And.intro rfl (And.intro rfl (And.intro Lane.empty_bounded Lane.empty_bounded))
 
 /-- Every safe configuration (active, crashing, or closed) respects the credit bound. -/
 theorem graph_credit_bound {n : Nat} {m : Nat} {cap : Nat} {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n → Fin m → Prop}
     {c : GraphConfig n m} (h : c.Safe gA gB R cap) : c.lr.Bounded cap ∧ c.rl.Bounded cap := by
-  cases hph : c.phase with
-  | active =>
-    have ha : c.ActiveCompatible gA gB R cap := by simpa [GraphConfig.Safe, hph] using h
-    exact ⟨Lane.balanced_bounded ha.2.1, Lane.balanced_bounded ha.2.2.1⟩
-  | leftDown r => simpa [GraphConfig.Safe, hph] using h
-  | rightDown r => simpa [GraphConfig.Safe, hph] using h
-  | bothClosed =>
-    have hc : c.lr.queue = [] ∧ c.rl.queue = [] ∧ c.lr.Bounded cap ∧ c.rl.Bounded cap := by
-      simpa [GraphConfig.Safe, hph] using h
-    exact hc.2.2
+  exact safe_bnd h
 
 theorem graph_progress_send {n : Nat} {m : Nat} {cap : Nat} {f : Frame} {t : Fin n} {gA : ProtoGraph n} {gB : ProtoGraph m} {c : GraphConfig n m}
     (hph : c.phase = .active) (h : c.lr.Balanced cap) (hq : c.lr.queue = []) (pos : 0 < cap)
@@ -436,29 +379,26 @@ theorem graph_progress_send {n : Nat} {m : Nat} {cap : Nat} {f : Frame} {t : Fin
   · have hp : 0 < c.lr.pending := by
       simp [Lane.Balanced, hq] at h
       omega
-    have hphf : c.flip.phase = .active := by simp [GraphConfig.flip, hph]
-    exact ⟨_, .right (.grant hphf hp), by simp [GraphConfig.flip, hph]⟩
+    exact Exists.intro _ (And.intro (.right (.grant (flip_act.2 hph) hp)) (flip_act.2 (flip_act.2 hph)))
 
 theorem graphStep_flip {n : Nat} {m : Nat} {gA : ProtoGraph n} {gB : ProtoGraph m} {c d : GraphConfig n m}
     (h : GraphStep gA gB c d) : GraphStep gB gA c.flip d.flip := by
   cases h with
-  | left h =>
-    have h' : GraphLeftStep gA c.flip.flip d := by simpa [GraphConfig.flip_flip] using h
-    exact .right h'
-  | right h =>
-    simpa [GraphConfig.flip_flip] using (GraphStep.left (gB := gA) h)
-  | closeNormal hph ha hb =>
-    exact .closeNormal (by simp [GraphConfig.flip, hph]) hb ha
-  | crashLeft hph r =>
-    exact .crashRight (by simp [GraphConfig.flip, hph]) r
-  | crashRight hph r =>
-    exact .crashLeft (by simp [GraphConfig.flip, hph]) r
-  | @cleanupRight _ r hph =>
-    have hf : c.flip.phase = .rightDown r := by simp [GraphConfig.flip, hph]
-    exact .cleanupLeft hf
-  | @cleanupLeft _ r hph =>
-    have hf : c.flip.phase = .leftDown r := by simp [GraphConfig.flip, hph]
-    exact .cleanupRight hf
+  | left h => exact .right (by rw [GraphConfig.flip_flip]; exact h)
+  | right h => rw [GraphConfig.flip_flip]; exact .left h
+  | closeNormal hph ha hb => exact .closeNormal (flip_act.2 hph) hb ha
+  | crashLeft hph r => exact .crashRight (flip_act.2 hph) r
+  | crashRight hph r => exact .crashLeft (flip_act.2 hph) r
+  | @cleanupRight _ r hph => exact .cleanupLeft (reason := r) (by simp [GraphConfig.flip, hph])
+  | @cleanupLeft _ r hph => exact .cleanupRight (reason := r) (by simp [GraphConfig.flip, hph])
+
+private theorem prog_unflip {n m : Nat} {gA : ProtoGraph n} {gB : ProtoGraph m} {c : GraphConfig n m}
+    (h : exists d, GraphStep gB gA c.flip d /\ d.phase = .active) :
+    exists d, GraphStep gA gB c d /\ d.phase = .active := by
+  cases h with
+  | intro d h =>
+    exact Exists.intro d.flip
+      (And.intro (by simpa [GraphConfig.flip_flip] using graphStep_flip h.1) (flip_act.2 h.2))
 
 theorem graph_progress_empty {n : Nat} {m : Nat} {cap : Nat} {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n → Fin m → Prop}
     {c : GraphConfig n m} (hR : DualCompatible gA gB R)
@@ -470,12 +410,8 @@ theorem graph_progress_empty {n : Nat} {m : Nat} {cap : Nat} {gA : ProtoGraph n}
     ⟨_, _, lB, _, _, hb, _, _⟩ | ⟨lA, _, _, _, ha, _, _, _⟩
   · exact (live (Or.inr ⟨hph, ha, hb⟩)).elim
   · exact graph_progress_send hph bl hlr pos (.data ha)
-  · have hphf : c.flip.phase = .active := by simp [GraphConfig.flip, hph]
-    obtain ⟨d, step, hdph⟩ := graph_progress_send (gA := gB) (gB := gA) (c := c.flip) hphf br hrl pos (.data hb)
-    exact ⟨d.flip, by simpa [GraphConfig.flip_flip] using graphStep_flip step, by simp [GraphConfig.flip, hdph]⟩
-  · have hphf : c.flip.phase = .active := by simp [GraphConfig.flip, hph]
-    obtain ⟨d, step, hdph⟩ := graph_progress_send (gA := gB) (gB := gA) (c := c.flip) hphf br hrl pos (.left hb)
-    exact ⟨d.flip, by simpa [GraphConfig.flip_flip] using graphStep_flip step, by simp [GraphConfig.flip, hdph]⟩
+  . exact prog_unflip (graph_progress_send (flip_act.2 hph) br hrl pos (.data hb))
+  . exact prog_unflip (graph_progress_send (flip_act.2 hph) br hrl pos (.left hb))
   · exact graph_progress_send hph bl hlr pos (.left ha)
 
 /-- Non-vacuous active protocol progress: every non-terminated active safe
@@ -492,21 +428,18 @@ theorem graph_progress_active {n : Nat} {m : Nat} {cap : Nat} {gA : ProtoGraph n
     cases hq : c.lr.queue with
     | nil =>
       rw [hq] at hcon
-      have hj : c.right = j' := graphConsume_nil hcon
-      subst hj
+      cases graphConsume_nil hcon
       exact graph_progress_empty hR hph hq hrl hr bl br pos live
     | cons f fs =>
       rw [hq] at hcon
       obtain ⟨_, hin, _⟩ := graphConsume_cons hcon
-      have hphf : c.flip.phase = .active := by simp [GraphConfig.flip, hph]
-      exact ⟨_, .right (.recv hphf hin hq), by simp [GraphConfig.flip, hph]⟩
+      exact Exists.intro _ (And.intro (.right (.recv (flip_act.2 hph) hin hq)) (flip_act.2 (flip_act.2 hph)))
   | inr h =>
     obtain ⟨hlr, i', hcon, hr⟩ := h
     cases hq : c.rl.queue with
     | nil =>
       rw [hq] at hcon
-      have hi : c.left = i' := graphConsume_nil hcon
-      subst hi
+      cases graphConsume_nil hcon
       exact graph_progress_empty hR hph hlr hq hr bl br pos live
     | cons f fs =>
       rw [hq] at hcon
@@ -530,9 +463,8 @@ theorem graph_progress_or_cleanup {n : Nat} {m : Nat} {cap : Nat} {gA : ProtoGra
   | rightDown r =>
     exact ⟨_, .cleanupLeft hph, Or.inr ⟨rfl, rfl, rfl⟩⟩
   | active =>
-    have ha : c.ActiveCompatible gA gB R cap := by simpa [GraphConfig.Safe, hph] using h
-    obtain ⟨d, step, hdph⟩ := graph_progress_active hR ha pos live
-    exact ⟨d, step, Or.inl ⟨rfl, hdph⟩⟩
+    exact (graph_progress_active hR (Eq.mp (safe_eq hph) h) pos live).imp
+      fun _ hd => And.intro hd.1 (Or.inl (And.intro rfl hd.2))
 
 /-- Active completion at `(.sEnd, .sEnd)` leaves both lanes empty. -/
 theorem graph_terminated_empty {n : Nat} {m : Nat} {cap : Nat} {gA : ProtoGraph n} {gB : ProtoGraph m} {R : Fin n → Fin m → Prop}
@@ -540,12 +472,8 @@ theorem graph_terminated_empty {n : Nat} {m : Nat} {cap : Nat} {gA : ProtoGraph 
     (ha : gA c.left = .sEnd) (hb : gB c.right = .sEnd) :
     c.lr.queue = [] ∧ c.rl.queue = [] := by
   cases h.2.2.2 with
-  | inl h =>
-    obtain ⟨hrl, _, hcon, _⟩ := h
-    exact ⟨graphConsume_end_empty hb hcon, hrl⟩
-  | inr h =>
-    obtain ⟨hlr, _, hcon, _⟩ := h
-    exact ⟨hlr, graphConsume_end_empty ha hcon⟩
+  | inl h => exact h.2.elim fun _ hc => And.intro (graphConsume_end_empty hb hc.1) h.1
+  | inr h => exact h.2.elim fun _ hc => And.intro h.1 (graphConsume_end_empty ha hc.1)
 
 /-! ### Capacity-Batched `SessionPeer` Mailbox Bound (`batch = cap`) -/
 
@@ -579,56 +507,30 @@ inductive BatchedLaneStep (cap : Nat) : BatchedLane → BatchedLane → Prop whe
 
 theorem batchedLane_preservation {cap : Nat} {l : BatchedLane} {l' : BatchedLane} (pos : 0 < cap) (hb : l.Balanced cap)
     (step : BatchedLaneStep cap l l') : l'.Balanced cap := by
-  obtain ⟨hsum, hlt⟩ := hb
   cases step with
-  | send f hc =>
-    simp [BatchedLane.Balanced] at *
-    omega
-  | recvLocal hq hp =>
-    simp [BatchedLane.Balanced, hq] at *
-    omega
-  | recvFlush hq hp =>
-    simp [BatchedLane.Balanced, hq] at *
-    have hmul : (l.inFlightAcks + 1) * cap = l.inFlightAcks * cap + cap := by
-      rw [Nat.add_mul, Nat.one_mul]
-    omega
+  | send _ _ => simp only [BatchedLane.Balanced, List.length_append, List.length_singleton] at hb |-; omega
+  | recvLocal hq _ | recvFlush hq _ =>
+    simp only [BatchedLane.Balanced, hq, List.length_cons, Nat.add_mul, Nat.one_mul] at hb |-; omega
   | deliverAck ha =>
-    simp [BatchedLane.Balanced] at *
-    have hmul : (l.inFlightAcks - 1) * cap + cap = l.inFlightAcks * cap := by
-      rw [← Nat.add_one_mul, Nat.sub_add_cancel ha]
-    omega
+    have := Nat.le_mul_of_pos_left cap ha
+    simp only [BatchedLane.Balanced, Nat.sub_one_mul] at hb |-; omega
 
 /-- At most one `SessionAck` message is ever in flight on a capacity-batched lane,
     and it is mutually exclusive with any local positive credit remainder. -/
 theorem batchedLane_ack_mbox_bound {cap : Nat} {l : BatchedLane} (pos : 0 < cap) (hb : l.Balanced cap) :
     l.inFlightAcks ≤ 1 ∧ (if 0 < l.credits then 1 else 0) + l.inFlightAcks ≤ 1 := by
-  obtain ⟨hsum, _⟩ := hb
-  have hle1 : l.inFlightAcks ≤ 1 := by
-    by_cases h1 : l.inFlightAcks ≤ 1
-    · exact h1
-    · have h2 : 2 ≤ l.inFlightAcks := by omega
-      have hmul : 2 * cap ≤ l.inFlightAcks * cap := Nat.mul_le_mul_right cap h2
-      omega
-  refine ⟨hle1, ?_⟩
-  by_cases hc : 0 < l.credits
-  · have ha0 : l.inFlightAcks = 0 := by
-      by_cases h0 : l.inFlightAcks = 0
-      · exact h0
-      · have h1 : 1 ≤ l.inFlightAcks := by omega
-        have hmul : cap ≤ l.inFlightAcks * cap := by
-          simpa using Nat.mul_le_mul_right cap h1
-        omega
-    simp [hc, ha0]
-  · simp [hc, hle1]
+  have hsum := hb.1
+  match ha : l.inFlightAcks with
+  | 0 => exact And.intro (by omega) (by split <;> omega)
+  | 1 => rw [ha, Nat.one_mul] at hsum; exact And.intro (by omega) (by split <;> omega)
+  | k + 2 => rw [ha, Nat.succ_mul, Nat.succ_mul] at hsum; exfalso; omega
 
 /-- Receive-side mailbox slots occupied by incoming data plus local pending counter
     never exceed `cap`. -/
 theorem batchedLane_rx_mbox_bound {cap : Nat} {l : BatchedLane} (hb : l.Balanced cap) :
     l.queue.length + (if 0 < l.pending then 1 else 0) ≤ cap := by
-  obtain ⟨hsum, _⟩ := hb
-  by_cases hp : 0 < l.pending
-  · simp [hp]; omega
-  · simp [hp]; omega
+  have hsum := hb.1
+  split <;> omega
 
 /-- Exact endpoint mailbox occupancy bound for a bidirectional `SessionPeer`
     (incoming data + optional local `SessionPending` + local/in-flight `SessionAck`
@@ -862,239 +764,29 @@ inductive ChanStep (cap : Nat) : ChanState → ChanState → Prop where
   | ownerExitClosing {s : ChanState} {d : Bool} (hph : s.phase = .closing true d) :
       ChanStep cap s { s with items := 0, inFlightCreditMsgs := 0, phase := .terminated }
 
+private theorem msgs_split (x b c : Nat) (h3 : c < 3 * b) : c < x * b + b \/ x <= 1 := by
+  match x with
+  | 0 => exact Or.inr (Nat.zero_le 1)
+  | 1 => exact Or.inr (Nat.le_refl 1)
+  | x + 2 => rw [Nat.add_mul]; omega
+
 theorem chan_preservation {cap : Nat} {s : ChanState} {t : ChanState} (pos : 0 < cap) (hv : s.Valid cap) (step : ChanStep cap s t) :
     t.Valid cap := by
   have hbnd := batch_credit_msgs_bound cap pos
+  have hfl := msgs_split s.inFlightCreditMsgs (creditBatch cap) cap hbnd.2.2
   cases step with
-  | send hph hc =>
-    have h : s.items + s.credits + s.consumerPending + s.inFlightCredits = cap ∧
-             s.inFlightCredits = s.inFlightCreditMsgs * creditBatch cap ∧
-             s.inFlightCreditMsgs ≤ 2 ∧
-             s.consumerPending < creditBatch cap := by simpa [ChanState.Valid, hph] using hv
-    simpa [ChanState.Valid, hph] using (⟨by omega, h.2.1, h.2.2.1, h.2.2.2⟩ :
-      (s.items + 1) + (s.credits - 1) + s.consumerPending + s.inFlightCredits = cap ∧
-      s.inFlightCredits = s.inFlightCreditMsgs * creditBatch cap ∧
-      s.inFlightCreditMsgs ≤ 2 ∧
-      s.consumerPending < creditBatch cap)
-  | recvLocal hph hi hb =>
-    have h : s.items + s.credits + s.consumerPending + s.inFlightCredits = cap ∧
-             s.inFlightCredits = s.inFlightCreditMsgs * creditBatch cap ∧
-             s.inFlightCreditMsgs ≤ 2 ∧
-             s.consumerPending < creditBatch cap := by simpa [ChanState.Valid, hph] using hv
-    simpa [ChanState.Valid, hph] using (⟨by omega, h.2.1, h.2.2.1, hb⟩ :
-      (s.items - 1) + s.credits + (s.consumerPending + 1) + s.inFlightCredits = cap ∧
-      s.inFlightCredits = s.inFlightCreditMsgs * creditBatch cap ∧
-      s.inFlightCreditMsgs ≤ 2 ∧
-      s.consumerPending + 1 < creditBatch cap)
-  | recvFlush hph hi hb =>
-    have h : s.items + s.credits + s.consumerPending + s.inFlightCredits = cap ∧
-             s.inFlightCredits = s.inFlightCreditMsgs * creditBatch cap ∧
-             s.inFlightCreditMsgs ≤ 2 ∧
-             s.consumerPending < creditBatch cap := by simpa [ChanState.Valid, hph] using hv
-    have hsum : s.items - 1 + s.credits + 0 + (s.inFlightCredits + creditBatch cap) = cap := by omega
-    have hmul : s.inFlightCredits + creditBatch cap = (s.inFlightCreditMsgs + 1) * creditBatch cap := by
-      rw [h.2.1, Nat.add_mul, Nat.one_mul]
-    have hle2 : s.inFlightCreditMsgs + 1 ≤ 2 := by
-      by_cases hle : s.inFlightCreditMsgs + 1 ≤ 2
-      · exact hle
-      · have hge3 : 3 ≤ s.inFlightCreditMsgs + 1 := by omega
-        have h3b : 3 * creditBatch cap ≤ (s.inFlightCreditMsgs + 1) * creditBatch cap :=
-          Nat.mul_le_mul_right (creditBatch cap) hge3
-        omega
-    simpa [ChanState.Valid, hph] using (⟨hsum, hmul, hle2, hbnd.1⟩ :
-      (s.items - 1) + s.credits + 0 + (s.inFlightCredits + creditBatch cap) = cap ∧
-      s.inFlightCredits + creditBatch cap = (s.inFlightCreditMsgs + 1) * creditBatch cap ∧
-      s.inFlightCreditMsgs + 1 ≤ 2 ∧
-      0 < creditBatch cap)
-  | deliverCredits hph hm hc =>
-    have h : s.items + s.credits + s.consumerPending + s.inFlightCredits = cap ∧
-             s.inFlightCredits = s.inFlightCreditMsgs * creditBatch cap ∧
-             s.inFlightCreditMsgs ≤ 2 ∧
-             s.consumerPending < creditBatch cap := by simpa [ChanState.Valid, hph] using hv
-    have hmul : s.inFlightCredits - creditBatch cap = (s.inFlightCreditMsgs - 1) * creditBatch cap := by
-      have hsub : (s.inFlightCreditMsgs - 1) * creditBatch cap + creditBatch cap =
-                  s.inFlightCreditMsgs * creditBatch cap := by
-        rw [← Nat.add_one_mul, Nat.sub_add_cancel hm]
-      omega
-    simpa [ChanState.Valid, hph] using (⟨by omega, hmul, by omega, h.2.2.2⟩ :
-      s.items + (s.credits + creditBatch cap) + s.consumerPending + (s.inFlightCredits - creditBatch cap) = cap ∧
-      s.inFlightCredits - creditBatch cap = (s.inFlightCreditMsgs - 1) * creditBatch cap ∧
-      s.inFlightCreditMsgs - 1 ≤ 2 ∧
-      s.consumerPending < creditBatch cap)
-  | sendEof hph hc =>
-    have h : s.items + s.credits + s.consumerPending + s.inFlightCredits = cap ∧
-             s.inFlightCredits = s.inFlightCreditMsgs * creditBatch cap ∧
-             s.inFlightCreditMsgs ≤ 2 ∧
-             s.consumerPending < creditBatch cap := by simpa [ChanState.Valid, hph] using hv
-    simp [ChanState.Valid]
-    exact ⟨by omega, h.2.1, h.2.2.1, h.2.2.2⟩
-  | recvLocalClosing hph hi hb =>
-    have h : s.items + s.credits + s.consumerPending + s.inFlightCredits ≤ cap ∧
-             s.inFlightCredits = s.inFlightCreditMsgs * creditBatch cap ∧
-             s.inFlightCreditMsgs ≤ 2 ∧
-             s.consumerPending < creditBatch cap := by simpa [ChanState.Valid, hph] using hv
-    simpa [ChanState.Valid, hph] using (⟨by omega, h.2.1, h.2.2.1, hb⟩ :
-      (s.items - 1) + s.credits + (s.consumerPending + 1) + s.inFlightCredits ≤ cap ∧
-      s.inFlightCredits = s.inFlightCreditMsgs * creditBatch cap ∧
-      s.inFlightCreditMsgs ≤ 2 ∧
-      s.consumerPending + 1 < creditBatch cap)
-  | recvFlushClosing hph hi hb =>
-    have h : s.items + s.credits + s.consumerPending + s.inFlightCredits ≤ cap ∧
-             s.inFlightCredits = s.inFlightCreditMsgs * creditBatch cap ∧
-             s.inFlightCreditMsgs ≤ 2 ∧
-             s.consumerPending < creditBatch cap := by simpa [ChanState.Valid, hph] using hv
-    have hsum : s.items - 1 + s.credits + 0 + (s.inFlightCredits + creditBatch cap) ≤ cap := by omega
-    have hmul : s.inFlightCredits + creditBatch cap = (s.inFlightCreditMsgs + 1) * creditBatch cap := by
-      rw [h.2.1, Nat.add_mul, Nat.one_mul]
-    have hle2 : s.inFlightCreditMsgs + 1 ≤ 2 := by
-      by_cases hle : s.inFlightCreditMsgs + 1 ≤ 2
-      · exact hle
-      · have hge3 : 3 ≤ s.inFlightCreditMsgs + 1 := by omega
-        have h3b : 3 * creditBatch cap ≤ (s.inFlightCreditMsgs + 1) * creditBatch cap :=
-          Nat.mul_le_mul_right (creditBatch cap) hge3
-        omega
-    simpa [ChanState.Valid, hph] using (⟨hsum, hmul, hle2, hbnd.1⟩ :
-      (s.items - 1) + s.credits + 0 + (s.inFlightCredits + creditBatch cap) ≤ cap ∧
-      s.inFlightCredits + creditBatch cap = (s.inFlightCreditMsgs + 1) * creditBatch cap ∧
-      s.inFlightCreditMsgs + 1 ≤ 2 ∧
-      0 < creditBatch cap)
-  | discardCreditsClosing hph hm hc =>
-    have h : s.items + s.credits + s.consumerPending + s.inFlightCredits ≤ cap ∧
-             s.inFlightCredits = s.inFlightCreditMsgs * creditBatch cap ∧
-             s.inFlightCreditMsgs ≤ 2 ∧
-             s.consumerPending < creditBatch cap := by simpa [ChanState.Valid, hph] using hv
-    have hmul : s.inFlightCredits - creditBatch cap = (s.inFlightCreditMsgs - 1) * creditBatch cap := by
-      have hsub : (s.inFlightCreditMsgs - 1) * creditBatch cap + creditBatch cap =
-                  s.inFlightCreditMsgs * creditBatch cap := by
-        rw [← Nat.add_one_mul, Nat.sub_add_cancel hm]
-      omega
-    simpa [ChanState.Valid, hph] using (⟨by omega, hmul, by omega, h.2.2.2⟩ :
-      s.items + s.credits + s.consumerPending + (s.inFlightCredits - creditBatch cap) ≤ cap ∧
-      s.inFlightCredits - creditBatch cap = (s.inFlightCreditMsgs - 1) * creditBatch cap ∧
-      s.inFlightCreditMsgs - 1 ≤ 2 ∧
-      s.consumerPending < creditBatch cap)
-  | recvEof hph _ =>
-    have h : s.items + s.credits + s.consumerPending + s.inFlightCredits ≤ cap ∧
-             s.inFlightCredits = s.inFlightCreditMsgs * creditBatch cap ∧
-             s.inFlightCreditMsgs ≤ 2 ∧
-             s.consumerPending < creditBatch cap := by simpa [ChanState.Valid, hph] using hv
-    simp [ChanState.Valid]
-    exact ⟨by omega, h.2.1, h.2.2.1, hbnd.1⟩
-  | joinNormal _ hi => exact ⟨hi, rfl⟩
-  | consumerCrashOpen hph _ =>
-    have h : s.items + s.credits + s.consumerPending + s.inFlightCredits = cap ∧
-             s.inFlightCredits = s.inFlightCreditMsgs * creditBatch cap ∧
-             s.inFlightCreditMsgs ≤ 2 ∧
-             s.consumerPending < creditBatch cap := by simpa [ChanState.Valid, hph] using hv
-    exact h.2.2.1
-  | consumerCrashClosing hph _ =>
-    have h : s.items + s.credits + s.consumerPending + s.inFlightCredits ≤ cap ∧
-             s.inFlightCredits = s.inFlightCreditMsgs * creditBatch cap ∧
-             s.inFlightCreditMsgs ≤ 2 ∧
-             s.consumerPending < creditBatch cap := by simpa [ChanState.Valid, hph] using hv
-    exact h.2.2.1
-  | producerCrashOpen hph _ =>
-    have h : s.items + s.credits + s.consumerPending + s.inFlightCredits = cap ∧
-             s.inFlightCredits = s.inFlightCreditMsgs * creditBatch cap ∧
-             s.inFlightCreditMsgs ≤ 2 ∧
-             s.consumerPending < creditBatch cap := by simpa [ChanState.Valid, hph] using hv
-    by_cases hc : 0 < s.credits
-    · simp [ChanState.Valid, hc]
-      exact ⟨by omega, h.2.1, h.2.2.1, h.2.2.2⟩
-    · simp [ChanState.Valid, hc]
-      exact ⟨⟨by omega, by omega⟩, h.2.1, h.2.2.1, h.2.2.2⟩
-  | @recvLocalOwnerDead reason abortSent hph hi hb =>
-    cases abortSent with
-    | true =>
-      have h : s.items + s.credits + s.consumerPending + s.inFlightCredits ≤ cap ∧
-               s.inFlightCredits = s.inFlightCreditMsgs * creditBatch cap ∧
-               s.inFlightCreditMsgs ≤ 2 ∧
-               s.consumerPending < creditBatch cap := by simpa [ChanState.Valid, hph] using hv
-      simpa [ChanState.Valid, hph] using (⟨by omega, h.2.1, h.2.2.1, hb⟩ :
-        (s.items - 1) + s.credits + (s.consumerPending + 1) + s.inFlightCredits ≤ cap ∧
-        s.inFlightCredits = s.inFlightCreditMsgs * creditBatch cap ∧
-        s.inFlightCreditMsgs ≤ 2 ∧
-        s.consumerPending + 1 < creditBatch cap)
-    | false =>
-      have h : (s.credits = 0 ∧ s.items + s.consumerPending + s.inFlightCredits = cap) ∧
-               s.inFlightCredits = s.inFlightCreditMsgs * creditBatch cap ∧
-               s.inFlightCreditMsgs ≤ 2 ∧
-               s.consumerPending < creditBatch cap := by simpa [ChanState.Valid, hph] using hv
-      simpa [ChanState.Valid, hph] using (⟨⟨h.1.1, by omega⟩, h.2.1, h.2.2.1, hb⟩ :
-        (s.credits = 0 ∧ (s.items - 1) + (s.consumerPending + 1) + s.inFlightCredits = cap) ∧
-        s.inFlightCredits = s.inFlightCreditMsgs * creditBatch cap ∧
-        s.inFlightCreditMsgs ≤ 2 ∧
-        s.consumerPending + 1 < creditBatch cap)
-  | @recvFlushOwnerDead reason abortSent hph hi hb =>
-    cases abortSent with
-    | true =>
-      have h : s.items + s.credits + s.consumerPending + s.inFlightCredits ≤ cap ∧
-               s.inFlightCredits = s.inFlightCreditMsgs * creditBatch cap ∧
-               s.inFlightCreditMsgs ≤ 2 ∧
-               s.consumerPending < creditBatch cap := by simpa [ChanState.Valid, hph] using hv
-      have hsum : s.items - 1 + s.credits + 0 + (s.inFlightCredits + creditBatch cap) ≤ cap := by omega
-      have hmul : s.inFlightCredits + creditBatch cap = (s.inFlightCreditMsgs + 1) * creditBatch cap := by
-        rw [h.2.1, Nat.add_mul, Nat.one_mul]
-      have hle2 : s.inFlightCreditMsgs + 1 ≤ 2 := by
-        by_cases hle : s.inFlightCreditMsgs + 1 ≤ 2
-        · exact hle
-        · have hge3 : 3 ≤ s.inFlightCreditMsgs + 1 := by omega
-          have h3b : 3 * creditBatch cap ≤ (s.inFlightCreditMsgs + 1) * creditBatch cap :=
-            Nat.mul_le_mul_right (creditBatch cap) hge3
-          omega
-      simpa [ChanState.Valid, hph] using (⟨hsum, hmul, hle2, hbnd.1⟩ :
-        (s.items - 1) + s.credits + 0 + (s.inFlightCredits + creditBatch cap) ≤ cap ∧
-        s.inFlightCredits + creditBatch cap = (s.inFlightCreditMsgs + 1) * creditBatch cap ∧
-        s.inFlightCreditMsgs + 1 ≤ 2 ∧
-        0 < creditBatch cap)
-    | false =>
-      have h : (s.credits = 0 ∧ s.items + s.consumerPending + s.inFlightCredits = cap) ∧
-               s.inFlightCredits = s.inFlightCreditMsgs * creditBatch cap ∧
-               s.inFlightCreditMsgs ≤ 2 ∧
-               s.consumerPending < creditBatch cap := by simpa [ChanState.Valid, hph] using hv
-      have hsum : s.items - 1 + 0 + (s.inFlightCredits + creditBatch cap) = cap := by omega
-      have hmul : s.inFlightCredits + creditBatch cap = (s.inFlightCreditMsgs + 1) * creditBatch cap := by
-        rw [h.2.1, Nat.add_mul, Nat.one_mul]
-      have hle2 : s.inFlightCreditMsgs + 1 ≤ 2 := by
-        by_cases hle : s.inFlightCreditMsgs + 1 ≤ 2
-        · exact hle
-        · have hge3 : 3 ≤ s.inFlightCreditMsgs + 1 := by omega
-          have h3b : 3 * creditBatch cap ≤ (s.inFlightCreditMsgs + 1) * creditBatch cap :=
-            Nat.mul_le_mul_right (creditBatch cap) hge3
-          omega
-      simpa [ChanState.Valid, hph] using (⟨⟨h.1.1, hsum⟩, hmul, hle2, hbnd.1⟩ :
-        (s.credits = 0 ∧ (s.items - 1) + 0 + (s.inFlightCredits + creditBatch cap) = cap) ∧
-        s.inFlightCredits + creditBatch cap = (s.inFlightCreditMsgs + 1) * creditBatch cap ∧
-        s.inFlightCreditMsgs + 1 ≤ 2 ∧
-        0 < creditBatch cap)
-  | @deliverCreditOwnerDead reason abortSent hph hm hc =>
-    have hsum_all : s.items + s.credits + s.consumerPending + s.inFlightCredits ≤ cap ∧
-                    s.inFlightCredits = s.inFlightCreditMsgs * creditBatch cap ∧
-                    s.inFlightCreditMsgs ≤ 2 ∧
-                    s.consumerPending < creditBatch cap := by
-      cases abortSent with
-      | true => simpa [ChanState.Valid, hph] using hv
-      | false =>
-        have h : (s.credits = 0 ∧ s.items + s.consumerPending + s.inFlightCredits = cap) ∧
-                 s.inFlightCredits = s.inFlightCreditMsgs * creditBatch cap ∧
-                 s.inFlightCreditMsgs ≤ 2 ∧
-                 s.consumerPending < creditBatch cap := by simpa [ChanState.Valid, hph] using hv
-        exact ⟨by omega, h.2.1, h.2.2.1, h.2.2.2⟩
-    have hmul : s.inFlightCredits - creditBatch cap = (s.inFlightCreditMsgs - 1) * creditBatch cap := by
-      have hsub : (s.inFlightCreditMsgs - 1) * creditBatch cap + creditBatch cap =
-                  s.inFlightCreditMsgs * creditBatch cap := by
-        rw [← Nat.add_one_mul, Nat.sub_add_cancel hm]
-      omega
-    simp [ChanState.Valid]
-    exact ⟨by omega, hmul, by omega, hsum_all.2.2.2⟩
-  | consumerAbort _ _ => rfl
-  | sendAfterCrash _ => exact hv
-  | closeAfterCrash _ => rfl
-  | sendAfterClose _ => exact hv
-  | closeAfterClose _ => exact hv
-  | ownerExitClosed _ => exact ⟨rfl, rfl⟩
-  | ownerExitDead _ => exact ⟨rfl, rfl⟩
-  | ownerExitClosing _ => exact ⟨rfl, rfl⟩
+  | send hph _ | recvLocal hph _ _ | recvFlush hph _ _ | deliverCredits hph _ _ | sendEof hph _
+  | recvLocalClosing hph _ _ | recvFlushClosing hph _ _ | discardCreditsClosing hph _ _ | recvEof hph _
+  | consumerCrashOpen hph _ | consumerCrashClosing hph _ | producerCrashOpen hph _ =>
+    simp only [ChanState.Valid, hph, Nat.add_mul, Nat.one_mul, Nat.sub_one_mul, decide_eq_true_eq] at hv |-
+    (try split) <;> omega
+  | @recvLocalOwnerDead _ a hph _ _ | @recvFlushOwnerDead _ a hph _ _ | @deliverCreditOwnerDead _ a hph _ _ =>
+    cases a <;> simp only [ChanState.Valid, hph, Nat.add_mul, Nat.one_mul, Nat.sub_one_mul, reduceIte,
+      Bool.false_eq_true] at hv |- <;> omega
+  | joinNormal _ hi => exact And.intro hi rfl
+  | consumerAbort _ _ | closeAfterCrash _ => rfl
+  | sendAfterCrash _ | sendAfterClose _ | closeAfterClose _ => exact hv
+  | ownerExitClosed _ | ownerExitDead _ | ownerExitClosing _ => exact And.intro rfl rfl
 
 /-- Post-crash `send` and `close` are always immediately enabled (non-blocking),
     and `close` reaches `closedError reason` with zero remaining credit messages. -/
@@ -1118,29 +810,29 @@ inductive ChanPostCloseOp (cap : Nat) : ChanState → ChanOp → ChanState → C
   | closeAfterCloseError {s : ChanState} {reason : DownReason} (hph : s.phase = .closedError reason) :
       ChanPostCloseOp cap s .close s (.closed .closed)
 
+private theorem closed_facts {cap : Nat} {s : ChanState} (hcl : s.phase.isClosed) :
+    s.phase.closedReason = some .closed /\ s.phase.ctrlAlive = false /\
+      forall op, ChanPostCloseOp cap s op s (.closed .closed) := by
+  match hph : s.phase with
+  | .open | .closing _ _ | .dead _ | .ownerDead _ _ | .terminated =>
+    simp [ChanPhase.isClosed, hph] at hcl
+  | .closedClean =>
+    exact And.intro rfl (And.intro rfl fun op => by
+      cases op; exact .sendAfterCloseClean hph; exact .closeAfterCloseClean hph)
+  | .closedError _ =>
+    exact And.intro rfl (And.intro rfl fun op => by
+      cases op; exact .sendAfterCloseError hph; exact .closeAfterCloseError hph)
+
 /-- Every post-close producer operation induces a valid `ChanStep`, leaves the
     channel state unchanged, needs no live coordinator, and returns `SessionClosed`
     with the phase's closure reason (`closed`). -/
 theorem chan_post_close_step {cap : Nat} {s : ChanState} {op : ChanOp} {t : ChanState} {res : ChanOpResult} (hop : ChanPostCloseOp cap s op t res) :
     ChanStep cap s t ∧ t = s ∧ s.phase.ctrlAlive = false ∧
       ∃ r, s.phase.closedReason = some r ∧ res = .closed r := by
-  cases hop with
-  | sendAfterCloseClean hph =>
-    have hcl : s.phase.isClosed := by simp [ChanPhase.isClosed, hph]
-    exact ⟨.sendAfterClose hcl, rfl, by simp [ChanPhase.ctrlAlive, hph], .closed,
-           by simp [ChanPhase.closedReason, hph], rfl⟩
-  | closeAfterCloseClean hph =>
-    have hcl : s.phase.isClosed := by simp [ChanPhase.isClosed, hph]
-    exact ⟨.closeAfterClose hcl, rfl, by simp [ChanPhase.ctrlAlive, hph], .closed,
-           by simp [ChanPhase.closedReason, hph], rfl⟩
-  | sendAfterCloseError hph =>
-    have hcl : s.phase.isClosed := by simp [ChanPhase.isClosed, hph]
-    exact ⟨.sendAfterClose hcl, rfl, by simp [ChanPhase.ctrlAlive, hph], .closed,
-           by simp [ChanPhase.closedReason, hph], rfl⟩
-  | closeAfterCloseError hph =>
-    have hcl : s.phase.isClosed := by simp [ChanPhase.isClosed, hph]
-    exact ⟨.closeAfterClose hcl, rfl, by simp [ChanPhase.ctrlAlive, hph], .closed,
-           by simp [ChanPhase.closedReason, hph], rfl⟩
+  have hcl : s.phase.isClosed := by cases hop <;> (rename_i hph; rw [hph]; trivial)
+  have h := closed_facts (cap := cap) hcl
+  cases hop <;>
+    exact And.intro (.sendAfterClose hcl) (And.intro rfl (And.intro h.2.1 (Exists.intro _ (And.intro h.1 rfl))))
 
 /-- After a finished clean close (`closedClean`) the coordinator has already exited
     (`ctrlAlive = false`, whatever the producer's lifetime), and both `send` and
@@ -1186,17 +878,9 @@ theorem chan_closed_error_nonblocking {cap : Nat} {s : ChanState} {reason : Down
 theorem chan_after_close_nonblocking {cap : Nat} {s : ChanState} (hv : s.Valid cap) (hcl : s.phase.isClosed) (op : ChanOp) :
     ∃ t r, ChanPostCloseOp cap s op t (.closed r) ∧ ChanStep cap s t ∧
       s.phase.closedReason = some r ∧ s.phase.ctrlAlive = false ∧ t.phase = s.phase ∧ t.Valid cap := by
-  match hph : s.phase with
-  | .open | .closing _ _ | .dead _ | .ownerDead _ _ | .terminated =>
-    simp [ChanPhase.isClosed, hph] at hcl
-  | .closedClean =>
-    cases op with
-    | send => exact ⟨s, .closed, .sendAfterCloseClean hph, .sendAfterClose hcl, rfl, rfl, hph, hv⟩
-    | close => exact ⟨s, .closed, .closeAfterCloseClean hph, .closeAfterClose hcl, rfl, rfl, hph, hv⟩
-  | .closedError reason =>
-    cases op with
-    | send => exact ⟨s, .closed, .sendAfterCloseError hph, .sendAfterClose hcl, rfl, rfl, hph, hv⟩
-    | close => exact ⟨s, .closed, .closeAfterCloseError hph, .closeAfterClose hcl, rfl, rfl, hph, hv⟩
+  have h := closed_facts (cap := cap) hcl
+  exact Exists.intro s (Exists.intro .closed
+    (And.intro (h.2.2 op) (And.intro (.sendAfterClose hcl) (And.intro h.1 (And.intro h.2.1 (And.intro rfl hv))))))
 
 /-- Multi-step execution of a sequence of post-close `send`/`close` operations. -/
 inductive ChanPostCloseTrace (cap : Nat) : ChanState → List ChanOp → ChanState → List ChanOpResult → Prop where
@@ -1218,41 +902,14 @@ theorem chan_repeated_after_close_nonblocking {cap : Nat} {s : ChanState} (hv : 
       ress.length = ops.length ∧
       (∀ res, res ∈ ress → res = .closed r) ∧
       t.phase.ctrlAlive = false := by
-  have hr : ∃ r, s.phase.closedReason = some r ∧
-      ∀ op, ChanPostCloseOp cap s op s (.closed r) := by
-    match hph : s.phase with
-    | .open | .closing _ _ | .dead _ | .ownerDead _ _ | .terminated =>
-      simp [ChanPhase.isClosed, hph] at hcl
-    | .closedClean =>
-      refine ⟨.closed, rfl, fun op => ?_⟩
-      cases op with
-      | send => exact .sendAfterCloseClean hph
-      | close => exact .closeAfterCloseClean hph
-    | .closedError reason =>
-      refine ⟨.closed, rfl, fun op => ?_⟩
-      cases op with
-      | send => exact .sendAfterCloseError hph
-      | close => exact .closeAfterCloseError hph
-  obtain ⟨r, hcr, hop⟩ := hr
-  have htr : ∃ ress, ChanPostCloseTrace cap s ops s ress ∧
-      ress.length = ops.length ∧ ∀ res, res ∈ ress → res = .closed r := by
+  have h := closed_facts (cap := cap) hcl
+  have htr : ChanPostCloseTrace cap s ops s (List.replicate ops.length (.closed .closed)) := by
     induction ops with
-    | nil => exact ⟨[], .nil, rfl, fun _ h => by cases h⟩
-    | cons op rest ih =>
-      obtain ⟨ress, hrest, hlen, hall⟩ := ih
-      refine ⟨(.closed r) :: ress, .cons (hop op) hrest, by simp [hlen], ?_⟩
-      intro res hmem
-      cases hmem with
-      | head => rfl
-      | tail _ ht => exact hall res ht
-  obtain ⟨ress, htrace, hlen, hall⟩ := htr
-  have hdead : s.phase.ctrlAlive = false := by
-    match hph : s.phase with
-    | .open | .closing _ _ | .dead _ | .ownerDead _ _ | .terminated =>
-      simp [ChanPhase.isClosed, hph] at hcl
-    | .closedClean => rfl
-    | .closedError _ => rfl
-  exact ⟨r, s, ress, hcr, htrace, rfl, hv, hlen, hall, hdead⟩
+    | nil => exact .nil
+    | cons op _ ih => exact .cons (h.2.2 op) ih
+  exact Exists.intro .closed (Exists.intro s (Exists.intro _ (And.intro h.1 (And.intro htr
+    (And.intro rfl (And.intro hv (And.intro (List.length_replicate ..)
+      (And.intro (fun _ hm => List.eq_of_mem_replicate hm) h.2.1))))))))
 
 /-- When the owner exits after close (`closedClean`/`closedError`, whose coordinator is
     already gone), after consumer crash (`dead`), or after `BoundedEnd` has already been
@@ -1285,11 +942,7 @@ theorem chan_finished_channels_hold_no_coordinator (chans : List ChanState)
   | cons c cs ih =>
     have hc : c.phase.ctrlAlive = false := by
       rcases h c (.head cs) with hcl | ht
-      · match hph : c.phase with
-        | .open | .closing _ _ | .dead _ | .ownerDead _ _ | .terminated =>
-          simp [ChanPhase.isClosed, hph] at hcl
-        | .closedClean => rfl
-        | .closedError _ => rfl
+      . exact (closed_facts (cap := 0) hcl).2.1
       · simp [ChanPhase.ctrlAlive, ht]
     have hrest : liveCoordinators cs = 0 := ih (fun c' hm => h c' (.tail c hm))
     simp [liveCoordinators, hc, hrest]
@@ -1353,21 +1006,7 @@ theorem chan_start_no_orphan {s : ChanStart} (hr : ChanStartReachable s) :
     (s.ready = true → s.ctrlAlive = true ∧ s.consumerAlive = true) := by
   induction hr with
   | init => simp
-  | step _ hs ih =>
-    obtain ⟨h1, h2, h3, h4⟩ := ih
-    cases hs with
-    | spawnConsumer hc hn =>
-      refine ⟨fun _ => ⟨hc, rfl⟩, fun _ => rfl, fun h => by simp_all, fun h => ?_⟩
-      have := h4 h
-      simp_all
-    | spawnFails hc hn =>
-      refine ⟨fun h => by simp_all, fun h => by simp_all, fun _ => hn, fun h => ?_⟩
-      have := h4 h
-      simp_all
-    | reportReady hc hw =>
-      exact ⟨fun h => h1 h, fun h => h2 h, fun h => by simp_all, fun _ => ⟨hc, h2 hw⟩⟩
-    | ownerCrash _ =>
-      exact ⟨fun h => h1 h, fun h => h2 h, fun h => h3 h, fun h => h4 h⟩
+  | step _ hs ih => cases hs <;> simp_all
 
 /-- `bounded-chan-new` returns a handle only after the ready report, so every returned
     channel starts with a live coordinator monitoring a live consumer, and a start whose
@@ -1376,15 +1015,8 @@ theorem chan_start_ready_handle {s : ChanStart} (hr : ChanStartReachable s) :
     (s.ready = true → s.ctrlAlive = true ∧ s.consumerAlive = true ∧ s.watched = true) ∧
     (s.ctrlAlive = false → s.consumerAlive = false ∧ s.ready = false) := by
   obtain ⟨h1, _, h3, h4⟩ := chan_start_no_orphan hr
-  constructor
-  · intro h
-    obtain ⟨hc, hcons⟩ := h4 h
-    exact ⟨hc, hcons, (h1 hcons).2⟩
-  · intro hd
-    refine ⟨h3 hd, ?_⟩
-    cases hready : s.ready with
-    | false => rfl
-    | true => simp_all
+  exact And.intro (fun h => And.intro (h4 h).1 (And.intro (h4 h).2 (h1 (h4 h).2).2))
+    fun hd => And.intro (h3 hd) (by cases hready : s.ready <;> simp_all)
 
 /-- Whenever the coordinator holds at least one unspent credit (`0 < s.credits`)
     in an `.open`, `.closing`, or `.ownerDead` phase, the consumer mailbox
@@ -1395,32 +1027,8 @@ theorem chan_abort_slot_when_credit_pos {cap : Nat} {s : ChanState} (hv : s.Vali
     s.items + (if 0 < s.consumerPending then 1 else 0) + 1 ≤ cap := by
   have hsum : s.items + s.credits + s.consumerPending + s.inFlightCredits ≤ cap := by
     rcases hph with h | ⟨eof, d, h⟩ | ⟨r, a, h⟩
-    · have ho : s.items + s.credits + s.consumerPending + s.inFlightCredits = cap ∧
-                s.inFlightCredits = s.inFlightCreditMsgs * creditBatch cap ∧
-                s.inFlightCreditMsgs ≤ 2 ∧
-                s.consumerPending < creditBatch cap := by simpa [ChanState.Valid, h] using hv
-      omega
-    · have hcl : s.items + s.credits + s.consumerPending + s.inFlightCredits ≤ cap ∧
-                 s.inFlightCredits = s.inFlightCreditMsgs * creditBatch cap ∧
-                 s.inFlightCreditMsgs ≤ 2 ∧
-                 s.consumerPending < creditBatch cap := by simpa [ChanState.Valid, h] using hv
-      exact hcl.1
-    · cases a with
-      | true =>
-        have hod : s.items + s.credits + s.consumerPending + s.inFlightCredits ≤ cap ∧
-                   s.inFlightCredits = s.inFlightCreditMsgs * creditBatch cap ∧
-                   s.inFlightCreditMsgs ≤ 2 ∧
-                   s.consumerPending < creditBatch cap := by simpa [ChanState.Valid, h] using hv
-        exact hod.1
-      | false =>
-        have hod : (s.credits = 0 ∧ s.items + s.consumerPending + s.inFlightCredits = cap) ∧
-                   s.inFlightCredits = s.inFlightCreditMsgs * creditBatch cap ∧
-                   s.inFlightCreditMsgs ≤ 2 ∧
-                   s.consumerPending < creditBatch cap := by simpa [ChanState.Valid, h] using hv
-        omega
-  by_cases hp : 0 < s.consumerPending
-  · simp [hp]; omega
-  · simp [hp]; omega
+    all_goals (try cases a) <;> simp only [ChanState.Valid, h, reduceIte, Bool.false_eq_true] at hv <;> omega
+  split <;> omega
 
 /-- When the coordinator receives a `ChanCredit` batch in `.ownerDead` (with `abortSent = false`),
     `inFlightCredits ≥ creditBatch cap ≥ 1`, so sending `BoundedAbort` fits strictly within
@@ -1429,16 +1037,9 @@ theorem chan_abort_slot_when_credit_delivered {cap : Nat} {reason : DownReason} 
     (hph : s.phase = .ownerDead reason false) (hm : 0 < s.inFlightCreditMsgs) :
     s.items + (if 0 < s.consumerPending then 1 else 0) + 1 ≤ cap := by
   have hb := (batch_credit_msgs_bound cap pos).1
-  have h : (s.credits = 0 ∧ s.items + s.consumerPending + s.inFlightCredits = cap) ∧
-           s.inFlightCredits = s.inFlightCreditMsgs * creditBatch cap ∧
-           s.inFlightCreditMsgs ≤ 2 ∧
-           s.consumerPending < creditBatch cap := by simpa [ChanState.Valid, hph] using hv
-  have hinf : creditBatch cap ≤ s.inFlightCredits := by
-    rw [h.2.1]
-    simpa using Nat.mul_le_mul_right (creditBatch cap) hm
-  by_cases hp : 0 < s.consumerPending
-  · simp [hp]; omega
-  · simp [hp]; omega
+  simp only [ChanState.Valid, hph, reduceIte, Bool.false_eq_true] at hv
+  have hinf : creditBatch cap <= s.inFlightCredits := by rw [hv.2.1]; exact Nat.le_mul_of_pos_left _ hm
+  split <;> omega
 
 /-- Non-vacuous producer-crash progress for every `0 < cap` (including `cap = 1`):
     in any valid `.ownerDead reason abortSent` state, either the consumer drains a queued item
@@ -1452,25 +1053,12 @@ theorem chan_producer_crash_progress {cap : Nat} {reason : DownReason} {abortSen
     (s.items = 0 ∧ abortSent = true ∧ ∃ t, ChanStep cap s t ∧ t.phase = .closedError reason) := by
   have hb := (batch_credit_msgs_bound cap pos).1
   have hlt : s.consumerPending < creditBatch cap := by
-    cases abortSent with
-    | true =>
-      have h : s.items + s.credits + s.consumerPending + s.inFlightCredits ≤ cap ∧
-               s.inFlightCredits = s.inFlightCreditMsgs * creditBatch cap ∧
-               s.inFlightCreditMsgs ≤ 2 ∧
-               s.consumerPending < creditBatch cap := by simpa [ChanState.Valid, hph] using hv
-      exact h.2.2.2
-    | false =>
-      have h : (s.credits = 0 ∧ s.items + s.consumerPending + s.inFlightCredits = cap) ∧
-               s.inFlightCredits = s.inFlightCreditMsgs * creditBatch cap ∧
-               s.inFlightCreditMsgs ≤ 2 ∧
-               s.consumerPending < creditBatch cap := by simpa [ChanState.Valid, hph] using hv
-      exact h.2.2.2
+    cases abortSent <;> simp only [ChanState.Valid, hph, reduceIte, Bool.false_eq_true] at hv <;> exact hv.2.2.2
   by_cases hi : 0 < s.items
   · left
     by_cases hstep : s.consumerPending + 1 < creditBatch cap
     · exact ⟨hi, _, .recvLocalOwnerDead hph hi hstep, by simp; omega⟩
-    · have heq : s.consumerPending + 1 = creditBatch cap := by omega
-      exact ⟨hi, _, .recvFlushOwnerDead hph hi heq, by simp; omega⟩
+    . exact And.intro hi (Exists.intro _ (And.intro (.recvFlushOwnerDead hph hi (by omega)) (by simp; omega)))
   · have hi0 : s.items = 0 := by omega
     cases abortSent with
     | true =>
@@ -1478,19 +1066,10 @@ theorem chan_producer_crash_progress {cap : Nat} {reason : DownReason} {abortSen
       exact ⟨hi0, rfl, _, .consumerAbort hph hi0, rfl⟩
     | false =>
       right; left
-      have h : (s.credits = 0 ∧ s.items + s.consumerPending + s.inFlightCredits = cap) ∧
-               s.inFlightCredits = s.inFlightCreditMsgs * creditBatch cap ∧
-               s.inFlightCreditMsgs ≤ 2 ∧
-               s.consumerPending < creditBatch cap := by simpa [ChanState.Valid, hph] using hv
+      simp only [ChanState.Valid, hph, reduceIte, Bool.false_eq_true] at hv
       have hbc : creditBatch cap ≤ cap := by unfold creditBatch; omega
-      have hinfpos : 0 < s.inFlightCredits := by omega
-      have hmpos : 0 < s.inFlightCreditMsgs := by
-        by_cases hm0 : s.inFlightCreditMsgs = 0
-        · rw [hm0, Nat.zero_mul] at h; omega
-        · omega
-      have hcle : creditBatch cap ≤ s.inFlightCredits := by
-        rw [h.2.1]
-        simpa using Nat.mul_le_mul_right (creditBatch cap) hmpos
+      have hmpos : 0 < s.inFlightCreditMsgs := Nat.pos_of_ne_zero fun h0 => by rw [h0, Nat.zero_mul] at hv; omega
+      have hcle : creditBatch cap <= s.inFlightCredits := by rw [hv.2.1]; exact Nat.le_mul_of_pos_left _ hmpos
       exact ⟨hi0, rfl, _, .deliverCreditOwnerDead hph hmpos hcle, rfl⟩
 
 /-- Closing-phase progress: once the coordinator has atomically delivered `BoundedEnd`,
@@ -1499,16 +1078,12 @@ theorem chan_closing_progress {cap : Nat} {s : ChanState} (hv : s.Valid cap)
     (hph : s.phase = .closing true false) :
     (0 < s.items ∧ ∃ t, ChanStep cap s t ∧ t.items < s.items) ∨
     (s.items = 0 ∧ ∃ t, ChanStep cap s t ∧ t.phase = .closing true true) := by
-  have h : s.items + s.credits + s.consumerPending + s.inFlightCredits ≤ cap ∧
-           s.inFlightCredits = s.inFlightCreditMsgs * creditBatch cap ∧
-           s.inFlightCreditMsgs ≤ 2 ∧
-           s.consumerPending < creditBatch cap := by simpa [ChanState.Valid, hph] using hv
+  simp only [ChanState.Valid, hph] at hv
   by_cases hi : 0 < s.items
   · left
     by_cases hstep : s.consumerPending + 1 < creditBatch cap
     · exact ⟨hi, _, .recvLocalClosing hph hi hstep, by simp; omega⟩
-    · have heq : s.consumerPending + 1 = creditBatch cap := by omega
-      exact ⟨hi, _, .recvFlushClosing hph hi heq, by simp; omega⟩
+    . exact And.intro hi (Exists.intro _ (And.intro (.recvFlushClosing hph hi (by omega)) (by simp; omega)))
   · right
     have hi0 : s.items = 0 := by omega
     exact ⟨hi0, _, .recvEof hph hi0, rfl⟩
@@ -1564,29 +1139,13 @@ theorem orphan_freedom {α : Type} {before : CallState α} {reason : Nat} {after
     (next : CallState α → CallState α)
     (scheduled : ∀ s, (∃ d, CallerStep s d) → CallerStep s (next s)) :
     (next after).Terminal ∨ (next (next after)).Terminal := by
+  have e : forall {s d}, CallerStep s d -> next s = d :=
+    fun h => (scheduled _ (Exists.intro _ h)).deterministic h
   cases exited with
-  | early =>
-    have hm := (scheduled .alreadyDead ⟨_, .monitorDead⟩).deterministic .monitorDead
-    have hc := (scheduled (.downPending .noproc) ⟨_, .close⟩).deterministic .close
-    right
-    rw [hm, hc]
-    trivial
-  | unanswered =>
-    have hc := (scheduled (.downPending (.exited reason)) ⟨_, .close⟩).deterministic .close
-    left
-    rw [hc]
-    trivial
-  | @answered value =>
-    have ha := (scheduled (.answerThenDown value (.exited reason)) ⟨_, .readDeadAnswer⟩).deterministic .readDeadAnswer
-    have hf := (scheduled (.joinDown value (.exited reason)) ⟨_, .flush⟩).deterministic .flush
-    right
-    rw [ha, hf]
-    trivial
-  | @joining value =>
-    have hf := (scheduled (.joinDown value (.exited reason)) ⟨_, .flush⟩).deterministic .flush
-    left
-    rw [hf]
-    trivial
+  | early => exact Or.inr (by rw [e .monitorDead, e .close]; trivial)
+  | unanswered => exact Or.inl (by rw [e .close]; trivial)
+  | answered => exact Or.inr (by rw [e .readDeadAnswer, e .flush]; trivial)
+  | joining => exact Or.inl (by rw [e .flush]; trivial)
 
 /-- A monitored crash/drop without a reply preserves the exact exit reason
     and closes on the first caller step. -/

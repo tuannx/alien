@@ -1,0 +1,272 @@
+;;; lib/devtools/prof_xml.aln -- Internal zero-dependency XML well-formedness scanner of prof (SVG self-check)
+;;;
+;;; Macro-free, 100% pure helper module imported only by lib/devtools/prof.aln, which keeps the public xml-check entry.
+
+(module devtools.prof_xml
+  (import result :as r)
+  (import devtools.prof_text)
+  (export xml-chars-ok xc-loop)
+
+  ;; True for a code point allowed by the XML 1.0 Char production.
+  (def- xml-code-p ((v i64)) -> bool
+    (or (fx= v 9) (fx= v 10) (fx= v 13) (and (fx>= v 32) (fx<= v 55295)) (and (fx>= v 57344) (fx<= v 65533))
+        (and (fx>= v 65536) (fx<= v 1114111))))
+
+  ;; Advances i past ASCII 32..127 bytes 8 bytes at a time via fixnum SWAR + ctz.
+  (def- skip-xml-ascii ((s str) (i i64) (n i64)) -> i64
+    (if (fx<= (fx+ i 8) n)
+      (let* ((w0 (bytes-u32-at s i))
+             (m0 (fxand (fxor w0 (fx- w0 538976288)) 2155905152)))
+        (if (not (fx= m0 0))
+          (fx+ i (fxshr (i64-ctz m0) 3))
+          (let* ((w1 (bytes-u32-at s (fx+ i 4)))
+                 (m1 (fxand (fxor w1 (fx- w1 538976288)) 2155905152)))
+            (if (fx= m1 0) (skip-xml-ascii s (fx+ i 8) n) (fx+ (fx+ i 4) (fxshr (i64-ctz m1) 3))))))
+      i))
+
+  ;; True when every byte of s[i..n) forms valid UTF-8 XML characters, using 8-byte fixnum SWAR for ASCII.
+  (def xml-chars-ok ((s str) (i0 i64) (n i64)) -> bool
+    (let ((i (skip-xml-ascii s i0 n)))
+      (if (fx>= i n)
+        t
+        (let ((b (byte s i)))
+          (cond
+            ((fx< b 32) (and (or (fx= b 9) (fx= b 10) (fx= b 13)) (xml-chars-ok s (fx+ i 1) n)))
+            ((fx< b 128) (xml-chars-ok s (fx+ i 1) n))
+            (t
+             (let ((k (utf8-len s i n)))
+               (and (fx> k 0) (not (and (fx= k 3) (nonchar-p s i))) (xml-chars-ok s (fx+ i k) n)))))))))
+
+  ;; Validates the entity reference at s[i] ('&'), returning the index after its ';' or -1.
+  (def- xc-entity ((s str) (i i64) (n i64)) -> i64
+    (let ((j (if (fx< (fx+ i 1) n) (bytes-find-byte s (fx+ i 1) 59) -1)))
+      (if (or (fx< j 0) (fx> (fx- j i) 12))
+        -1
+        (let ((nm (sub s (fx+ i 1) j)))
+          (cond
+            ((or (equal nm "amp") (equal nm "lt") (equal nm "gt") (equal nm "quot") (equal nm "apos")) (fx+ j 1))
+            ((and (fx> (len nm) 2) (fx<= (len nm) 8) (string-eq-at nm 0 "#x"))
+             (if (xml-code-p (hex-loop nm 2 (len nm) 0)) (fx+ j 1) -1))
+            ((and (fx> (len nm) 1) (string-eq-at nm 0 "#")) (if (xml-code-p (dec-uint (sub nm 1 (len nm)))) (fx+ j 1) -1))
+            (t -1))))))
+
+  ;; Advances i past 4-byte runs containing neither pat1 nor pat2 (broadcast 32-bit patterns) via SWAR + ctz.
+  (def- skip-not2-u32 ((s str) (i i64) (e i64) (pat1 i64) (pat2 i64)) -> i64
+    (if (fx<= (fx+ i 4) e)
+      (let* ((w (bytes-u32-at s i))
+             (x1 (fxxor w pat1))
+             (x2 (fxxor w pat2))
+             (m (fxand (fxor (fxand (fx- x1 16843009) (fxxor x1 -1))
+                             (fxand (fx- x2 16843009) (fxxor x2 -1)))
+                       2155905152)))
+        (if (fx= m 0) (skip-not2-u32 s (fx+ i 4) e pat1 pat2) (fx+ i (fxshr (i64-ctz m) 3))))
+      i))
+
+  ;; True when s[i..e) is valid attribute or text content (no '<', only valid entity references), with 4-byte SWAR.
+  (def- xc-content-ok ((s str) (i0 i64) (e i64) (n i64)) -> bool
+    (let ((i (skip-not2-u32 s i0 e 1010580540 640034342)))
+      (cond
+        ((fx>= i e) t)
+        ((fx= (byte s i) 60) nil)
+        ((fx= (byte s i) 38) (let ((j (xc-entity s i n))) (and (fx> j 0) (fx<= j e) (xc-content-ok s j e n))))
+        (t (xc-content-ok s (fx+ i 1) e n)))))
+
+  ;; True for a byte that may appear in an XML name.
+  (def- xc-name-byte-p ((b i64)) -> bool
+    (or (fx>= b 128) (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (digit-p b) (fx= b 95) (fx= b 58)
+        (fx= b 45) (fx= b 46)))
+
+  ;; End of the XML name starting at i.
+  (def- xc-name-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (xc-name-byte-p (byte s i))) (xc-name-end s (fx+ i 1) n) i))
+
+  ;; Local part of a possibly prefixed XML name ("svg:script" -> "script").
+  (def- local-name ((nm str)) -> str
+    (let ((j (last-byte nm 58 (len nm))))
+      (if (fx< j 0) nm (sub nm (fx+ j 1) (len nm)))))
+
+  ;; True when s[i..e) is a well-formed XML name (non-empty, not starting with a digit, '-' or '.').
+  (def- xc-name-ok ((s str) (i i64) (e i64)) -> bool
+    (and (fx> e i) (let ((b (byte s i))) (not (or (digit-p b) (fx= b 45) (fx= b 46))))))
+
+  ;; Text of the validated attribute value s[i..e) with its entity references decoded, collected as reversed chunks.
+  (def- xc-decode-loop ((s str) (i i64) (e i64) (seg i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= i e) (cons (sub s seg e) acc))
+      ((fx= (byte s i) 38)
+       (let ((j (xc-entity s i e)))
+         (if (fx< j 0)
+           (xc-decode-loop s (fx+ i 1) e seg acc)
+           (let* ((nm (sub s (fx+ i 1) (fx- j 1)))
+                  (rep (cond
+                         ((equal nm "amp") "&")
+                         ((equal nm "lt") "<")
+                         ((equal nm "gt") ">")
+                         ((equal nm "quot") "\"")
+                         ((equal nm "apos") "'")
+                         ((string-eq-at nm 0 "#x") (utf8-enc (hex-loop nm 2 (len nm) 0)))
+                         (t (utf8-enc (dec-uint (sub nm 1 (len nm))))))))
+             (xc-decode-loop s j e j (cons rep (cons (sub s seg i) acc)))))))
+      (t (xc-decode-loop s (fx+ i 1) e seg acc))))
+
+  ;; True when lowercased URL v contains an executable script scheme (javascript:, vbscript:, or active data: MIME).
+  (def- active-url-scheme-p ((v str)) -> bool
+    (or (has-p v "javascript:") (has-p v "vbscript:")
+        (has-p v "data:text/html") (has-p v "data:image/svg") (has-p v "data:text/javascript")
+        (has-p v "data:text/ecmascript") (has-p v "data:application/javascript")
+        (has-p v "data:application/ecmascript") (has-p v "data:application/xhtml")
+        (has-p v "data:text/xml") (has-p v "data:text/xsl")))
+
+  ;; True when the value s[a..e) of attribute ln holds a javascript:, vbscript:, or active data: URL once entities are
+  ;; decoded and the tab/LF/CR bytes browsers drop from URLs are removed.
+  (def- script-url-p ((ln str) (s str) (a i64) (e i64)) -> bool
+    (and (or (equal ln "href") (equal ln "to") (equal ln "from") (equal ln "values")
+             (equal ln "src") (equal ln "action") (equal ln "formaction"))
+         (let* ((v0 (string-join (reverse (xc-decode-loop s a e a nil)) ""))
+                (v (string-downcase (string-join (split-byte (string-join (split-byte (string-join (split-byte v0 9) "") 10) "") 13) ""))))
+           (active-url-scheme-p v))))
+
+  ;; True when s[i..) holds only ASCII letters.
+  (def- alpha-from-p ((s str) (i i64)) -> bool
+    (or (fx>= i (len s)) (and (let ((b (byte s i))) (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90))))
+                              (alpha-from-p s (fx+ i 1)))))
+
+  ;; True for an attribute that can run script: an event handler named on<letters> (onload, onclick, ...) or a
+  ;; script URL.
+  (def- script-attr-p ((nm str) (s str) (a i64) (e i64)) -> bool
+    (let ((ln (string-downcase (local-name nm))))
+      (or (and (fx> (len ln) 2) (starts-p ln "on") (alpha-from-p ln 2)) (script-url-p ln s a e))))
+
+  ;; (index after the start tag, self-closing, script-carrying attributes) of a finished start tag.
+  (def- xc-tag-end ((k i64) (self-closing bool) (acts i64)) -> (tuple i64 bool i64)
+    (vec k self-closing acts))
+
+  ;; Parses the attributes of a start tag from i, returning (index after '>', self-closing, script-carrying attributes)
+  ;; or an error; seen holds the names already used in the tag (a map, so thousands of attributes stay linear).
+  (def- xc-attrs ((s str) (i i64) (n i64) (seen (map str bool)) (acts i64)) -> (r/Result (tuple i64 bool i64) str)
+    (let ((j (skip-ws s i n)))
+      (cond
+        ((fx>= j n) (r/Err "unterminated start tag"))
+        ((string-eq-at s j "/>") (r/Ok (xc-tag-end (fx+ j 2) t acts)))
+        ((fx= (byte s j) 62) (r/Ok (xc-tag-end (fx+ j 1) nil acts)))
+        ((fx= j i) (r/Err (cat "missing whitespace before an attribute at byte " (str j))))
+        (t
+         (let* ((ne (xc-name-end s j n))
+                (nm (sub s j ne))
+                (q0 (skip-ws s ne n))
+                (q1 (if (and (fx< q0 n) (fx= (byte s q0) 61)) (skip-ws s (fx+ q0 1) n) -1))
+                (qc (if (and (fx>= q1 0) (fx< q1 n)) (byte s q1) 0))
+                (close (if (or (fx= qc 34) (fx= qc 39)) (bytes-find-byte s (fx+ q1 1) qc) -1)))
+           (cond
+             ((not (xc-name-ok s j ne)) (r/Err (cat "invalid attribute name at byte " (str j))))
+             ((has seen nm) (r/Err (cat "duplicate attribute " nm " at byte " (str j))))
+             ((fx< close 0) (r/Err (cat "attribute " nm " needs a quoted value at byte " (str j))))
+             ((not (xc-content-ok s (fx+ q1 1) close n)) (r/Err (cat "invalid character or entity in attribute " nm)))
+             (t (xc-attrs s (fx+ close 1) n (put seen nm t) (if (script-attr-p nm s (fx+ q1 1) close) (fx+ acts 1) acts)))))))))
+
+  ;; Validates a processing instruction or XML declaration starting at i ("<?"), returning the index after "?>".
+  ;; Only a lowercase <?xml declaration at byte 0 followed by whitespace is permitted; other targets must be valid
+  ;; XML names not equal to "xml" (case-insensitively) followed by immediate "?>" or XML whitespace.
+  (def- xc-pi ((s str) (i i64) (n i64)) -> (r/Result i64 str)
+    (let* ((ts (fx+ i 2))
+           (te (xc-name-end s ts n)))
+      (if (not (xc-name-ok s ts te))
+        (r/Err (cat "invalid processing instruction target at byte " (str i)))
+        (let* ((tgt (sub s ts te))
+               (ltgt (string-downcase tgt))
+               (xml-decl (equal ltgt "xml"))
+               (sep-ok (or (string-eq-at s te "?>") (and (fx< te n) (ws-p (byte s te))))))
+          (cond
+            ((and xml-decl (not (and (fx= i 0) (equal tgt "xml") (fx< te n) (ws-p (byte s te)))))
+             (r/Err (cat "misplaced or reserved XML declaration at byte " (str i))))
+            ((not sep-ok) (r/Err (cat "malformed processing instruction at byte " (str i))))
+            (t (let ((j (string-find s "?>" te)))
+                 (if (fx< j 0) (r/Err "unterminated processing instruction") (r/Ok (fx+ j 2))))))))))
+
+  ;; True when lowercased local element name carries active script/HTML content in SVG/XML.
+  (def- script-elem-p ((ln str)) -> bool
+    (or (equal ln "script") (equal ln "foreignobject") (equal ln "handler")))
+
+  ;; Scans markup and text from i with bounded open-element stack (depth <= 512); returns (elements . script carriers).
+  (def- xc-loop-d ((s str) (i i64) (n i64) (stack (list str)) (depth i64) (elems i64) (scripts i64))
+      -> (r/Result (pair i64 i64) str)
+    (cond
+      ((fx>= i n)
+       (cond
+         ((not (null stack)) (r/Err (cat "unclosed element <" (car stack) ">")))
+         ((fx= elems 0) (r/Err "no root element"))
+         (t (r/Ok (cons elems scripts)))))
+      ((fx= (byte s i) 60)
+       (cond
+         ((string-eq-at s i "<!--")
+          (let* ((j (string-find s "-->" (fx+ i 4)))
+                 (dd (if (fx< j 0) -1 (string-find s "--" (fx+ i 4)))))
+            (cond
+              ((fx< j 0) (r/Err "unterminated comment"))
+              ((fx< dd j) (r/Err (cat "'--' inside a comment at byte " (str dd))))
+              (t (xc-loop-d s (fx+ j 3) n stack depth elems scripts)))))
+         ((string-eq-at s i "<![CDATA[")
+          (let ((j (string-find s "]]>" (fx+ i 9))))
+            (cond
+              ((null stack) (r/Err "CDATA section outside the root element"))
+              ((fx< j 0) (r/Err "unterminated CDATA section"))
+              (t (xc-loop-d s (fx+ j 3) n stack depth elems scripts)))))
+         ((string-eq-at s i "<?")
+          (match (xc-pi s i n)
+            ((r/Err e) (r/Err e))
+            ((r/Ok nxt) (xc-loop-d s nxt n stack depth elems scripts))))
+         ((string-eq-at s i "<!DOCTYPE") (r/Err "DOCTYPE declarations are disallowed"))
+         ((string-eq-at s i "<!ENTITY") (r/Err "ENTITY declarations are disallowed"))
+         ((string-eq-at s i "<!") (r/Err (cat "invalid XML declaration at byte " (str i))))
+         ((string-eq-at s i "</")
+          (let* ((j (bytes-find-byte s (fx+ i 2) 62))
+                 (ne (xc-name-end s (fx+ i 2) n))
+                 (nm (if (fx< j 0) "" (sub s (fx+ i 2) ne))))
+            (cond
+              ((fx< j 0) (r/Err "unterminated end tag"))
+              ((or (not (xc-name-ok s (fx+ i 2) ne)) (not (fx= (skip-ws s ne j) j)))
+               (r/Err (cat "malformed end tag at byte " (str i))))
+              ((or (null stack) (not (equal nm (car stack))))
+               (r/Err (cat "mismatched end tag </" nm "> at byte " (str i))))
+              (t (xc-loop-d s (fx+ j 1) n (cdr stack) (fx- depth 1) elems scripts)))))
+         (t
+          (let* ((ne (xc-name-end s (fx+ i 1) n))
+                 (nm (sub s (fx+ i 1) ne)))
+            (cond
+              ((and (null stack) (fx> elems 0)) (r/Err (cat "content after the root element at byte " (str i))))
+              ((not (xc-name-ok s (fx+ i 1) ne)) (r/Err (cat "invalid element name at byte " (str i))))
+              (t
+               (match (let (((none (map str bool)) (map))) (xc-attrs s ne n none 0))
+                 ((r/Err e) (r/Err (cat e " (in <" nm ">)")))
+                 ((r/Ok p)
+                  (let ((sc (fx+ (at p 2) (if (script-elem-p (string-downcase (local-name nm))) (fx+ scripts 1) scripts))))
+                    (cond
+                      ((at p 1) (xc-loop-d s (at p 0) n stack depth (fx+ elems 1) sc))
+                      ((fx>= depth 512) (r/Err "XML element nesting depth exceeds 512"))
+                      (t (xc-loop-d s (at p 0) n (cons nm stack) (fx+ depth 1) (fx+ elems 1) sc))))))))))))
+      ((null stack)
+       (if (ws-p (byte s i)) (xc-loop-d s (fx+ i 1) n stack depth elems scripts) (r/Err (cat "text outside the root element at byte " (str i)))))
+      ((fx= (byte s i) 38)
+       (let ((j (xc-entity s i n)))
+         (if (fx< j 0) (r/Err (cat "invalid entity reference at byte " (str i))) (xc-loop-d s j n stack depth elems scripts))))
+      ((string-eq-at s i "]]>") (r/Err (cat "']]>' in text at byte " (str i))))
+      (t
+       (let* ((j (bytes-find-byte s i 60))
+              (e (if (fx< j 0) n j))
+              (err (xc-text-err s i e n)))
+         (if (null err) (xc-loop-d s e n stack depth elems scripts) (r/Err err))))))
+
+  ;; Scans markup and text from i with the open-element stack (bounded <= 512 deep); returns (elements . script carriers).
+  (def xc-loop ((s str) (i i64) (n i64) (stack (list str)) (elems i64) (scripts i64)) -> (r/Result (pair i64 i64) str)
+    (xc-loop-d s i n stack (length stack) elems scripts))
+
+  ;; Validates a text run s[i..e) (entities and ']]>' checks) using shared 4-byte SWAR skip.
+  (def- xc-text-err ((s str) (i0 i64) (e i64) (n i64)) -> (? str)
+    (let ((i (skip-not2-u32 s i0 e 640034342 1566399837)))
+      (cond
+        ((fx>= i e) nil)
+        ((fx= (byte s i) 38)
+         (let ((j (xc-entity s i n)))
+           (if (or (fx< j 0) (fx> j e)) (cat "invalid entity reference at byte " (str i)) (xc-text-err s j e n))))
+        ((string-eq-at s i "]]>") (cat "']]>' in text at byte " (str i)))
+        (t (xc-text-err s (fx+ i 1) e n))))))

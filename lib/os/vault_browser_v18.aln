@@ -1,0 +1,282 @@
+;;; lib/os/vault_browser_v18.aln -- AlienBrowser V18 (`webauthn_v18`) Truthful-UV Passkey Seam.
+;;;
+;;; Composes read-only with `lib/os/vault_store.aln` (v1 UP=1 flags=0x01) AND
+;;; `lib/os/vault_hw_uv.aln` (v2 COSE-verified UV=1 flags=0x05 + VaultUvRegistry).
+;;; Enforces:
+;;;   - WebAuthn RP-ID effective-domain suffix matching over exact https:// origin
+;;;   - Strictly monotonic single-use `ceremony_id` anti-replay state
+;;;   - Truthful UV: `uv-required == t` WITHOUT verified hardware `VaultUvEvidence` fails closed
+;;;     `ERR_NOSYS` (never silently downgrades to flags=0x01!); with verified COSE hardware UV,
+;;;     dispatches split-cut `V2-6`/`V2-7` emitting truthful `flags=0x05` (`UP=1|UV=1`).
+;;;
+;;; Pure (--caps none --strict-types), CRYPTO_HITS = 0, 0 B cold delta on Browser-Cold/Stage-1.
+
+(module os.vault_browser_v18
+  (import result :as res)
+  (import crypto :as cr)
+  (import os.vault_abi :as abi)
+  (import os.vault_store :as vs)
+  (import os.vault_hw_uv :as vhw)
+
+  (export
+    VaultV18CeremonyState
+    vaultv18ceremonystate-last-ceremony-id vaultv18ceremonystate-uv-registry
+    VaultV18PasskeyOut make-vaultv18passkeyout
+    vaultv18passkeyout-assertion vaultv18passkeyout-flags
+    vaultv18passkeyout-ceremony-state vaultv18passkeyout-backend vaultv18passkeyout-session
+    VaultV18CreateOut make-vaultv18createout
+    vaultv18createout-created vaultv18createout-client-data-json vaultv18createout-flags
+    vaultv18createout-ceremony-state vaultv18createout-backend vaultv18createout-session
+    vlt-v18-ceremony-state-init
+    vlt-v18-rp-id-matches-origin-p
+    vlt-v18-webauthn-create
+    vlt-v18-webauthn-get
+    vlt-v18-webauthn-get-ed25519)
+
+  (struct VaultV18CeremonyState
+    (last-ceremony-id i64)
+    (uv-registry vhw/VaultUvRegistry))
+
+  (struct VaultV18PasskeyOut
+    (assertion vs/VaultWebAuthnAssertResult)
+    (flags i64)
+    (ceremony-state VaultV18CeremonyState)
+    (backend vs/VaultSlotBackend)
+    (session vs/VaultUnlockedSession))
+
+  (struct VaultV18CreateOut
+    (created vs/VaultWebAuthnCreateResult)
+    (client-data-json str)
+    (flags i64)
+    (ceremony-state VaultV18CeremonyState)
+    (backend vs/VaultSlotBackend)
+    (session vs/VaultUnlockedSession))
+
+  (def vlt-v18-ceremony-state-init ((reg vhw/VaultUvRegistry)) -> VaultV18CeremonyState
+    (make-vaultv18ceremonystate 0 reg))
+
+  ;; WebAuthn effective-domain suffix check: origin MUST be canonical https://<host>[:port],
+  ;; rp_id MUST contain a dot (rejects bare public TLD), and host == rp_id OR host ends with "." + rp_id!
+  (def- host-of-https-origin ((origin str)) -> (res/Result str str)
+    (if (or (fx< (len origin) 9) (not (equal (sub origin 0 8) "https://")))
+      (res/Err "ERR_PERM: WebAuthn V18 requires https:// origin")
+      (match (abi/vlt-origin-parse origin nil)
+        ((res/Err e) (res/Err e))
+        ((res/Ok o) (res/Ok (abi/vaultorigin-host o))))))
+
+  ;; Reject all-numeric-and-dot IPv4 literals and multi-label public suffixes (WebAuthn effective-domain safety).
+  (def- ipv4-literal-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) (fx> n 0)
+      (let ((c (byte s i)))
+        (if (or (and (fx>= c 48) (fx<= c 57)) (fx= c 46))
+          (ipv4-literal-p s (fx+ i 1) n)
+          nil))))
+
+  ;; Expanded ICANN + shared-hosting private public suffix table (Neon L17 / Sol M6 / Opus M3).
+  (def- multi-label-public-suffix-p ((rp str)) -> bool
+    (or (equal rp "co.uk") (equal rp "org.uk") (equal rp "ac.uk") (equal rp "gov.uk") (equal rp "me.uk")
+        (equal rp "com.au") (equal rp "net.au") (equal rp "org.au") (equal rp "edu.au")
+        (equal rp "co.jp") (equal rp "ne.jp") (equal rp "or.jp") (equal rp "go.jp")
+        (equal rp "com.br") (equal rp "com.cn") (equal rp "co.in") (equal rp "co.nz") (equal rp "org.nz")
+        (equal rp "com.sg") (equal rp "co.za") (equal rp "com.mx") (equal rp "co.kr") (equal rp "co.id")
+        (equal rp "com.hk") (equal rp "com.tw") (equal rp "com.tr") (equal rp "com.pl") (equal rp "co.il")
+        (equal rp "com.ar") (equal rp "com.co") (equal rp "com.my") (equal rp "com.ph") (equal rp "co.th")
+        (equal rp "github.io") (equal rp "gitlab.io") (equal rp "pages.dev") (equal rp "workers.dev")
+        (equal rp "vercel.app") (equal rp "netlify.app") (equal rp "web.app") (equal rp "firebaseapp.com")
+        (equal rp "appspot.com") (equal rp "herokuapp.com") (equal rp "cloudfront.net")
+        (equal rp "s3.amazonaws.com") (equal rp "amazonaws.com") (equal rp "azurewebsites.net")
+        (equal rp "blogspot.com") (equal rp "fly.dev") (equal rp "onrender.com") (equal rp "railway.app")))
+
+  (def vlt-v18-rp-id-matches-origin-p ((rp-id str) (origin str)) -> bool
+    (let ((rp (bytes-ascii-downcase rp-id)))
+      (if (or (fx< (len rp) 3) (fx> (len rp) 253) (fx< (string-find rp "." 1) 1)
+              (fx= (byte rp 0) 46) (fx= (byte rp (fx- (len rp) 1)) 46)
+              (ipv4-literal-p rp 0 (len rp)) (multi-label-public-suffix-p rp))
+        nil
+        (match (host-of-https-origin origin)
+          ((res/Err _e) nil)
+          ((res/Ok host)
+           (if (ipv4-literal-p host 0 (len host)) nil
+             (let ((hl (len host)) (rl (len rp)))
+               (cond
+                 ((equal host rp) t)
+                 ((and (fx> hl (fx+ rl 1))
+                       (fx= (byte host (fx- hl (fx+ rl 1))) 46)
+                       (equal (sub host (fx- hl rl) hl) rp)) t)
+                 (t nil)))))))))
+
+  (def- u32-be ((v i64)) -> str
+    (cat (bytes-byte (fxand (fxshr v 24) 255)) (bytes-byte (fxand (fxshr v 16) 255))
+         (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+  (def- cbor-bstr-hdr ((n i64)) -> str
+    (cond
+      ((fx< n 24) (bytes-byte (fxor 64 n)))
+      ((fx< n 256) (cat (bytes-byte 88) (bytes-byte n)))
+      ((fx< n 65536) (cat (bytes-byte 89) (bytes-byte (fxand (fxshr n 8) 255)) (bytes-byte (fxand n 255))))
+      (t (cat (bytes-byte 90) (u32-be n)))))
+
+  (def- build-att-obj-none ((auth-data str)) -> str
+    ;; Canonical CBOR map(3): {"fmt":"none", "attStmt":{}, "authData":bstr}
+    (cat (bytes-byte 163)
+         (bytes-byte 99) "fmt" (bytes-byte 100) "none"
+         (bytes-byte 103) "attStmt" (bytes-byte 160)
+         (bytes-byte 104) "authData" (cbor-bstr-hdr (len auth-data)) auth-data))
+
+  ;; AlienBrowser V18 unified WebAuthn `create()` (navigator.credentials.create()) backend:
+  ;; Generates Ed25519 COSE -8 Passkey, persists atomically to VaultSlotBackend, builds canonical
+  ;; `{"type":"webauthn.create",...}` clientDataJSON (using canonical RFC 6454 origin display & crossOrigin:false)
+  ;; & CBOR `"none"` attestationObject with truthful flags=0x41 (UP|AT, Path A) or flags=0x45 (UP|UV|AT, Path B).
+  (def vlt-v18-webauthn-create ((be vs/VaultSlotBackend) (sess vs/VaultUnlockedSession)
+                                (cst VaultV18CeremonyState) (ceremony-id i64)
+                                (caller-dom i64) (caller-untrusted bool) (is-agent bool)
+                                (label str) (username str) (rp-id str) (origin str)
+                                (challenge32 str) (user-handle str) (delegable bool)
+                                (chrome-cdj-built bool) (uv-required bool)
+                                (uv-ev (? vhw/VaultUvEvidence)) (rcpt (? vhw/VaultActionRcptV2))
+                                (live-boot i64) (live-lock-ep i64) (now-mono-ms i64)
+                                (post-live-lock-ep i64) (post-now-mono-ms i64)
+                                (rng (fn (i64 str) (res/Result str str)))) -> (res/Result VaultV18CreateOut str)
+    (let ((rp (bytes-ascii-downcase rp-id))
+          (dom-ok (if uv-required (fx= caller-dom 19) (or (fx= caller-dom 5) (fx= caller-dom 19)))))
+      (cond
+        ((not chrome-cdj-built) (res/Err "ERR_PERM: V18 WebAuthn create requires chrome-built clientDataJSON"))
+        ((or (not dom-ok) caller-untrusted is-agent)
+         (res/Err "ERR_PERM: V18 WebAuthn create requires trusted caller (dom=19 for UV=1, dom=5/19 for UP=1, non-agent)"))
+        ((fx<= ceremony-id (vaultv18ceremonystate-last-ceremony-id cst))
+         (res/Err "ERR_REPLAY: V18 WebAuthn ceremony_id must strictly advance"))
+        ((not (vlt-v18-rp-id-matches-origin-p rp origin))
+         (res/Err "ERR_PERM: V18 WebAuthn create rp_id does not match origin effective-domain suffix"))
+        ((or (fx< (len challenge32) 16) (fx> (len challenge32) 128))
+         (res/Err "ERR_ARG: V18 WebAuthn create challenge must be 16..128 B"))
+        ((or (fx< (len user-handle) 1) (fx> (len user-handle) 64)
+             (fx< (len label) 1) (fx> (len label) 128) (fx> (len username) 128))
+         (res/Err "ERR_ARG: V18 WebAuthn create label/username/user_handle out of range"))
+        ((and uv-required (or (null uv-ev) (null rcpt)))
+         (res/Err "ERR_NOSYS: UV=1 create required but no verified COSE hardware VaultUvEvidence supplied"))
+        (t
+         (match (abi/vlt-origin-parse origin nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok parsed-org)
+             (let ((canon-org (abi/vlt-origin-display parsed-org))
+                   (reg-r
+                     (cond
+                       ((not uv-required)
+                        (res/Ok (vaultv18ceremonystate-uv-registry cst)))
+                       ((or (null uv-ev) (null rcpt))
+                        (res/Err "ERR_NOSYS: UV=1 create required but no verified COSE hardware VaultUvEvidence supplied"))
+                       (t
+                        (match (vhw/vlt-hw-consume-rp-uv (vaultv18ceremonystate-uv-registry cst)
+                                 caller-dom caller-untrusted is-agent rp t uv-ev rcpt
+                                 live-boot live-lock-ep now-mono-ms post-live-lock-ep post-now-mono-ms)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok burned) (res/Ok (cdr burned))))))))
+               (match reg-r
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok reg1)
+                  (match (vs/vlt-passkey-create-ed25519 be sess label username canon-org rp user-handle delegable now-mono-ms rng)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok pr)
+                     (let* ((cr0 (car (car pr))) (be1 (cdr (car pr))) (s1 (cdr pr))
+                            (fl (if uv-required 69 65))
+                            (att-cred (vs/vaultwebauthncreateresult-attested-cred-data cr0))
+                            (ad (cat (cr/sha256 rp) (bytes-byte fl) (u32-be 0) att-cred))
+                            (att-obj (build-att-obj-none ad))
+                            (cr1 (vs/make-vaultwebauthncreateresult
+                                   (vs/vaultwebauthncreateresult-entry-id cr0)
+                                   (vs/vaultwebauthncreateresult-cred-id cr0)
+                                   (vs/vaultwebauthncreateresult-pub-key-raw cr0)
+                                   (vs/vaultwebauthncreateresult-cose-pub-key cr0)
+                                   att-cred att-obj))
+                            (cdj (cat "{\"type\":\"webauthn.create\",\"challenge\":\""
+                                      (vs/vlt-b64url-encode challenge32)
+                                      "\",\"origin\":\"" canon-org "\",\"crossOrigin\":false}"))
+                            (cst1 (make-vaultv18ceremonystate ceremony-id reg1)))
+                       (res/Ok (make-vaultv18createout cr1 cdj fl cst1 be1 s1))))))))))))))
+
+  ;; AlienBrowser V18 unified WebAuthn `get` entrypoint with truthful UV=0/1, caller gate on BOTH branches,
+  ;; canonicalized lowercase rp_id, & strictly monotonic single-use ceremony_id!
+  (def vlt-v18-webauthn-get ((be vs/VaultSlotBackend) (sess vs/VaultUnlockedSession)
+                             (cst VaultV18CeremonyState) (ceremony-id i64)
+                             (entry-id i64) (caller-dom i64) (caller-untrusted bool) (is-agent bool)
+                             (rp-id str) (origin str) (challenge32 str) (cred-id str)
+                             (chrome-cdj-built bool) (uv-required bool)
+                             (uv-ev (? vhw/VaultUvEvidence)) (rcpt (? vhw/VaultActionRcptV2))
+                             (live-boot i64) (live-lock-ep i64) (now-mono-ms i64)
+                             (post-live-lock-ep i64) (post-now-mono-ms i64)
+                             (rng (fn (i64 str) (res/Result str str))))
+      -> (res/Result VaultV18PasskeyOut str)
+    (let ((rp (bytes-ascii-downcase rp-id))
+          (dom-ok (if uv-required (fx= caller-dom 19) (or (fx= caller-dom 5) (fx= caller-dom 19)))))
+      (cond
+        ((not chrome-cdj-built) (res/Err "ERR_PERM: V18 WebAuthn requires chrome-built clientDataJSON"))
+        ((or (not dom-ok) caller-untrusted is-agent)
+         (res/Err "ERR_PERM: V18 WebAuthn requires trusted caller (dom=19 for UV=1, dom=5/19 for UP=1, non-agent)"))
+        ((fx<= ceremony-id (vaultv18ceremonystate-last-ceremony-id cst))
+         (res/Err "ERR_REPLAY: V18 WebAuthn ceremony_id must strictly advance"))
+        ((not (vlt-v18-rp-id-matches-origin-p rp origin))
+         (res/Err "ERR_PERM: V18 WebAuthn rp_id does not match origin effective-domain suffix"))
+        (uv-required
+         ;; Truthful UV: NEVER silently downgrade uv_required=t to flags=0x01!
+         (if (or (null uv-ev) (null rcpt))
+           (res/Err "ERR_NOSYS: UV=1 required but no verified COSE hardware VaultUvEvidence supplied")
+           (match (vhw/vlt-hw-passkey-assert-uv1 be sess (vaultv18ceremonystate-uv-registry cst)
+                    entry-id caller-dom caller-untrusted is-agent rp origin challenge32 cred-id
+                    t uv-ev rcpt live-boot live-lock-ep now-mono-ms post-live-lock-ep post-now-mono-ms rng)
+             ((res/Err e) (res/Err e))
+             ((res/Ok out)
+              (let* ((ar (vhw/vaultuv1assertout-assertion out))
+                     (fl (byte (vs/vaultwebauthnassertresult-authenticator-data ar) 32))
+                     (cst1 (make-vaultv18ceremonystate ceremony-id (vhw/vaultuv1assertout-registry out))))
+                (if (not (fx= fl 5))
+                  (res/Err "ERR_STATE: UV=1 assertion failed truthful flags=0x05 invariant")
+                  (res/Ok (make-vaultv18passkeyout ar fl cst1
+                            (vhw/vaultuv1assertout-backend out) (vhw/vaultuv1assertout-session out)))))))))
+        (t
+         (match (vs/vlt-passkey-assert be sess entry-id rp origin challenge32 cred-id nil rng)
+           ((res/Err e) (res/Err e))
+           ((res/Ok pr)
+            (let* ((ar (car (car pr))) (be1 (cdr (car pr))) (s1 (cdr pr))
+                   (fl (byte (vs/vaultwebauthnassertresult-authenticator-data ar) 32))
+                   (cst1 (make-vaultv18ceremonystate ceremony-id (vaultv18ceremonystate-uv-registry cst))))
+              (res/Ok (make-vaultv18passkeyout ar fl cst1 be1 s1)))))))))
+
+  ;; Slim Ed25519-only V18 WebAuthn `get` (avoids pulling P-256 comb table into T3-Wasm vaultd_v2.wasm!).
+  (def vlt-v18-webauthn-get-ed25519 ((be vs/VaultSlotBackend) (sess vs/VaultUnlockedSession)
+                                     (cst VaultV18CeremonyState) (ceremony-id i64)
+                                     (entry-id i64) (caller-dom i64) (caller-untrusted bool) (is-agent bool)
+                                     (rp-id str) (origin str) (challenge32 str) (cred-id str)
+                                     (chrome-cdj-built bool) (uv-required bool)
+                                     (uv-ev (? vhw/VaultUvEvidence)) (rcpt (? vhw/VaultActionRcptV2))
+                                     (live-boot i64) (live-lock-ep i64) (now-mono-ms i64)
+                                     (post-live-lock-ep i64) (post-now-mono-ms i64)
+                                     (rng (fn (i64 str) (res/Result str str))))
+      -> (res/Result VaultV18PasskeyOut str)
+    (let ((rp (bytes-ascii-downcase rp-id))
+          (dom-ok (if uv-required (fx= caller-dom 19) (or (fx= caller-dom 5) (fx= caller-dom 19)))))
+      (cond
+        ((not chrome-cdj-built) (res/Err "ERR_PERM: V18 WebAuthn requires chrome-built clientDataJSON"))
+        ((or (not dom-ok) caller-untrusted is-agent) (res/Err "ERR_PERM: V18 WebAuthn requires trusted caller"))
+        ((fx<= ceremony-id (vaultv18ceremonystate-last-ceremony-id cst)) (res/Err "ERR_REPLAY: ceremony_id must advance"))
+        ((not (vlt-v18-rp-id-matches-origin-p rp origin)) (res/Err "ERR_PERM: rp_id mismatch"))
+        (uv-required
+         (if (or (null uv-ev) (null rcpt)) (res/Err "ERR_NOSYS: UV=1 evidence required")
+           (match (vhw/vlt-hw-passkey-assert-uv1-ed25519 be sess (vaultv18ceremonystate-uv-registry cst)
+                    entry-id caller-dom caller-untrusted is-agent rp origin challenge32 cred-id
+                    t uv-ev rcpt live-boot live-lock-ep now-mono-ms post-live-lock-ep post-now-mono-ms rng)
+             ((res/Err e) (res/Err e))
+             ((res/Ok out)
+              (let* ((ar (vhw/vaultuv1assertout-assertion out))
+                     (fl (byte (vs/vaultwebauthnassertresult-authenticator-data ar) 32))
+                     (cst1 (make-vaultv18ceremonystate ceremony-id (vhw/vaultuv1assertout-registry out))))
+                (if (not (fx= fl 5)) (res/Err "ERR_STATE: UV=1 flags!=0x05")
+                  (res/Ok (make-vaultv18passkeyout ar fl cst1
+                            (vhw/vaultuv1assertout-backend out) (vhw/vaultuv1assertout-session out)))))))))
+        (t
+         (match (vs/vlt-passkey-assert-ed25519 be sess entry-id rp origin challenge32 cred-id nil rng)
+           ((res/Err e) (res/Err e))
+           ((res/Ok pr)
+            (let* ((ar (car (car pr))) (be1 (cdr (car pr))) (s1 (cdr pr))
+                   (fl (byte (vs/vaultwebauthnassertresult-authenticator-data ar) 32))
+                   (cst1 (make-vaultv18ceremonystate ceremony-id (vaultv18ceremonystate-uv-registry cst))))
+              (res/Ok (make-vaultv18passkeyout ar fl cst1 be1 s1))))))))))

@@ -1,0 +1,90 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/w4i_pwf_fbox_prefix_test.aln -- Regression & parity gate for Wave-4I Commit 1 (Fix C):
+;;; generalized cold fbox prefix & dead-fail reachability across bw-coalesced read-only/writable packed vectors.
+;;; Usage: [ALIEN=...] [EVAL=...] [IRV=...] ./tests/multi_target/w4i_pwf_fbox_prefix_test.aln [work-dir]
+
+(import sh :as sh)
+(import w4i_harness :as h)
+
+;; Corpus:
+;; 1. Positive: `copy-bw-f32!` loops over read-only `&f32-vec` `src` writing 4-wide bw-coalesced elements into `!f32-vec` `dst`
+;;    (sinking `l.fix.word` into cold `fbox` blocks); `driver-bw!` calls it twice in sequence, requiring `__pwf` propagation.
+;; 2. Negative: `alloc-cold-f32!` allocates a fresh `f64-vec` in a cold path before writing `dst`, so PTW must NOT promote it.
+(def- corpus () -> str
+  (cat
+    ";; @opt-hot\n"
+    "(def copy-bw-f32! ((src &f32-vec) (dst !f32-vec) (base i64) (cnt i64) (scale f64)) -> !f32-vec\n"
+    "  (if (fx<= cnt 0) dst\n"
+    "    (let* ((k (fx* base 4))\n"
+    "           (a (f64* (f32-vec-ref src k) scale))\n"
+    "           (b (f64* (f32-vec-ref src (fx+ k 1)) scale))\n"
+    "           (c (f64* (f32-vec-ref src (fx+ k 2)) scale))\n"
+    "           (d (f64* (f32-vec-ref src (fx+ k 3)) scale))\n"
+    "           ((dst1 !f32-vec) (f32-vec-set dst k a))\n"
+    "           ((dst2 !f32-vec) (f32-vec-set dst1 (fx+ k 1) b))\n"
+    "           ((dst3 !f32-vec) (f32-vec-set dst2 (fx+ k 2) c))\n"
+    "           ((dst4 !f32-vec) (f32-vec-set dst3 (fx+ k 3) d)))\n"
+    "      (copy-bw-f32! src dst4 (fx+ base 1) (fx- cnt 1) scale))))\n"
+    ";; @opt-hot\n"
+    "(def driver-bw! ((src &f32-vec) (dst !f32-vec) (n i64) (reps i64)) -> !f32-vec\n"
+    "  (if (fx<= reps 0) dst\n"
+    "    (let (((d1 !f32-vec) (copy-bw-f32! src dst 0 n 1.5)))\n"
+    "      (driver-bw! src d1 n (fx- reps 1)))))\n"
+    "(def alloc-cold-f32! ((src &f32-vec) (dst !f32-vec) (i i64) (flag i64)) -> !f32-vec\n"
+    "  (if (fx= flag 0)\n"
+    "    (f32-vec-set dst i (f32-vec-ref src i))\n"
+    "    (let ((tmp (f64-vec-make 8 (f32-vec-ref src i))))\n"
+    "      (f32-vec-set dst i (f64+ (f64-vec-ref tmp 0) 1.0)))))\n"
+    "(def- fill-src ((v !f32-vec) (i i64) (n i64)) -> !f32-vec\n"
+    "  (if (fx>= i n) v (fill-src (f32-vec-set v i (f64* (f64 (fx+ i 1)) 0.25)) (fx+ i 1) n)))\n"
+    "(def- sum-bits ((v &f32-vec) (i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (sum-bits v (fx+ i 1) n (fx+ acc (f64->f32-bits (f32-vec-ref v i))))))\n"
+    "(def run-main () -> i64 !io\n"
+    "  (let* ((src (fill-src (f32-vec-make 64 0.0) 0 64))\n"
+    "         (dst (driver-bw! src (f32-vec-make 64 0.0) 16 2))\n"
+    "         ((d2 !f32-vec) (alloc-cold-f32! src (f32-vec-make 64 0.0) 3 1))\n"
+    "         (d3 (alloc-cold-f32! src d2 5 0)))\n"
+    "    (print (cat (str (sum-bits dst 0 64 0)) (cat \":\" (str (sum-bits d3 0 64 0)))))\n"
+    "    0))\n"
+    "(run-main)\n"))
+
+;; CLI entrypoint for the Wave-4I Commit 1 PWF cold-fbox prefix end-to-end verification gate.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((args (sys-argv))
+         (alien (h/env-or "ALIEN" "build/alien"))
+         (eval-bin (h/env-or "EVAL" "build/alien-eval"))
+         (irv (h/env-or "IRV" "build/alien-ir-verify"))
+         (td (if (and (pairp args) (pairp (cdr args))) (nth 1 args) "build/w4i_pwf_fbox_prefix_test"))
+         (_mk (sh/exec-cmd (list "mkdir" "-p" td) ""))
+         (src (h/join-path td "prog.aln"))
+         (air (h/join-path td "prog.air"))
+         (bin (h/join-path td "prog_o2"))
+         (_w (write-file src (corpus)))
+         (r-air (h/run-cmd (list alien "--lib-dir" "lib" "--file" src "-O2" "--emit-air-l" "--out" air)))
+         (air-txt (if (car r-air) (read-file air) ""))
+         (f0 (h/ck (car r-air) "emit-air-l-o2" (cdr r-air)))
+         (f1 (h/ck (fx>= (string-find air-txt "(func copy-bw-f32!__pwf " 0) 0)
+                   "pos-copy-bw-f32-gets-pwf-twin" "missing copy-bw-f32!__pwf in AIR-L"))
+         (f2 (h/ck (fx>= (string-find air-txt "(func driver-bw!__pwf " 0) 0)
+                   "pos-driver-bw-gets-pwf-twin" "missing driver-bw!__pwf in AIR-L"))
+         (f3 (h/ck (fx< (string-find air-txt "(func alloc-cold-f32!__pwf " 0) 0)
+                   "neg-alloc-cold-f32-no-pwf-twin" "unexpected alloc-cold-f32!__pwf emitted"))
+         (r-notes (h/run-cmd-both (list alien "--lib-dir" "lib" "--file" src "-O2" "--check-only"
+                                        "--opt-notes" "--fail-on-opt-fallback"
+                                        "--opt-notes-fn" "copy-bw-f32!" "--opt-notes-fn" "driver-bw!")))
+         (f4 (h/ck (and (car r-notes) (fx< (string-find (cdr r-notes) "[fallback] [pwf]" 0) 0))
+                   "pos-opt-notes-zero-pwf-fallback" (cdr r-notes)))
+         (r-bld (h/run-cmd (list alien "--lib-dir" "lib" "--file" src "-O2" "--bin" bin)))
+         (f5 (h/ck (car r-bld) "compile-o2-x64" (cdr r-bld)))
+         (r-run (if (car r-bld) (h/run-cmd (list bin)) (cons nil "skipped")))
+         (r-ev (h/run-cmd (list eval-bin "--eval-file" src "--call" "run-main")))
+         (ev-out (h/eval-first-line (cdr r-ev)))
+         (f6 (h/ck (and (car r-run) (car r-ev) (equal (cdr r-run) ev-out))
+                   "runtime-parity-vs-eval" (cat "o2=" (cat (cdr r-run) (cat " eval=" ev-out)))))
+         (r-irv (h/run-cmd (list irv "--file" src)))
+         (f7 (h/ck (car r-irv) "alien-ir-verify-file" (cdr r-irv)))
+         (tot (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 f7)))))))))
+    (if (fx= tot 0)
+      (progn (print "w4i_pwf_fbox_prefix_test: PASS") 0)
+      (progn (print (cat "w4i_pwf_fbox_prefix_test: FAIL (" (cat (str tot) " check(s))"))) 1))))

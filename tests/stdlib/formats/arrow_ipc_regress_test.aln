@@ -17,38 +17,21 @@
 (import lz4 :as lz4)
 (import data.flatbuffers :as fb)
 (import result :as r)
-
-;; A nullable field.
-(def- fld ((name str) (ty m/DType) (kids (list m/Field))) -> m/Field (m/make-field name t ty nil (apply vec kids) nil))
-
-;; Raw 16-byte structs of exact integer pairs.
-(def- raw-pairs ((xs (list (pair int int))) (acc (list str))) -> str
-  (if (null xs) (bytes-concat (reverse acc)) (raw-pairs (cdr xs) (cons (cat (bytes-u64 (car (car xs))) (bytes-u64 (cdr (car xs)))) acc))))
-
-;; A RecordBatch table with arbitrary nodes and buffers (codec -1: uncompressed).
-(def- rb-fb ((rows int) (nodes (list (pair int int))) (bufs (list (pair int int))) (codec i64)) -> fb/Fb
-  (fb/table-obj (append (list (fb/i64-slot 0 rows) (fb/ref-slot 1 (fb/vec-raw 16 8 (len nodes) (raw-pairs nodes nil)))
-                              (fb/ref-slot 2 (fb/vec-raw 16 8 (len bufs) (raw-pairs bufs nil))))
-                        (if (fx< codec 0) nil (list (fb/ref-slot 3 (fb/table-obj (list (fb/u8-slot 0 codec)))))))))
+(import formats_test_helpers :as th)
 
 ;; An encapsulated V5 message with header kind and declared body length, followed by its body.
 (def- frame ((kind i64) (hdr fb/Fb) (body str)) -> str
-  (match (fb/finish (fb/table-obj (append (cons (fb/i16-slot 0 4) (fb/union-slots 1 kind hdr)) (list (fb/i64-slot 3 (len body))))))
-    ((r/Ok b) (cat (bytes-u32 4294967295) (bytes-u32 (len b)) b body))
-    (_ "")))
+  (th/frame-body (m/message-fb kind hdr (len body) nil) body))
 
 ;; A record batch frame.
 (def- rb-frame ((rows int) (nodes (list (pair int int))) (bufs (list (pair int int))) (codec i64) (body str)) -> str
-  (frame 3 (rb-fb rows nodes bufs codec) body))
+  (frame 3 (th/raw-record-batch rows nodes bufs codec) body))
 
 ;; A schema frame.
 (def- schema-frame ((fs (list m/Field))) -> str (frame 1 (m/schema-fb (m/make-schema (apply vec fs) nil)) ""))
 
-;; The end-of-stream marker.
-(def- eos () -> str (cat (bytes-u32 4294967295) (bytes-u32 0)))
-
 ;; A stream of a schema and frames.
-(def- stream ((fs (list m/Field)) (frames (list str))) -> str (bytes-concat (cons (schema-frame fs) (append frames (list (eos))))))
+(def- stream ((fs (list m/Field)) (frames (list str))) -> str (bytes-concat (cons (schema-frame fs) (append frames (list (th/arrow-eos))))))
 
 ;; True when reading s fails.
 (def- refused? ((s str)) -> bool (r/err-p (a/read-ipc s)))
@@ -56,10 +39,6 @@
 ;; The Ok payload of an array result, or an invalid marker array that every writer refuses.
 (def- arr ((x (r/Result m/Array str))) -> m/Array
   (match x ((r/Ok v) v) (_ (m/make-array (m/TNull) -1 0 (m/empty-buf) (m/empty-buf) (m/empty-buf) (vec) nil))))
-
-;; Repeats s n times.
-(def- rep ((s str) (n i64)) -> str
-  (cond ((fx<= n 0) "") ((fx= n 1) s) (t (let ((h (rep s (fxshr n 1)))) (if (fx= (fxand n 1) 0) (cat h h) (cat h h s))))))
 
 ;; True when a table written in the stream format (and, when file? holds, the file format) reads back, in Alien,
 ;; exactly as the table itself dumps.
@@ -152,13 +131,13 @@
 
 ;; A one-row utf8 batch (empty string) whose offsets are stored raw and whose data buffer is the given bytes.
 (def- zero-data-frame ((codec i64) (data str)) -> str
-  (let ((padded (cat data (rep (bytes-byte 0) (fxand (fx- 0 (len data)) 7)))))
+  (let ((padded (cat data (th/rep (bytes-byte 0) (fxand (fx- 0 (len data)) 7)))))
     (rb-frame 1 (list (cons 1 0)) (list (cons 0 0) (cons 0 16) (cons 16 (len data))) codec
               (cat (bytes-u64 18446744073709551615) (bytes-u64 0) padded))))
 
 ;; H4: a compressed buffer declaring 0 bytes must still hold one valid empty frame.
 (def- zero-length? () -> bool
-  (let* ((fs (list (fld "s" (m/TUtf8) nil))) (z100 (match (z4/frame (rep "Z" 100)) ((r/Ok x) x) (_ "")))
+  (let* ((fs (list (th/nullable-field "s" (m/TUtf8) nil))) (z100 (match (z4/frame (th/rep "Z" 100)) ((r/Ok x) x) (_ "")))
          (empty (match (z4/frame "") ((r/Ok x) x) (_ ""))))
     (and (refused? (stream fs (list (zero-data-frame 0 (cat (bytes-u64 0) "DEADBEEF_GARBAGE")))))
          (refused? (stream fs (list (zero-data-frame 1 (cat (bytes-u64 0) "DEADBEEF_GARBAGE")))))
@@ -169,7 +148,7 @@
 
 ;; H5: 32-bit list offsets of 2^31 and more are refused even when the child is long enough.
 (def- signed-offsets? () -> bool
-  (let* ((fs (list (fld "l" (m/TList) (list (fld "n" (m/TNull) nil)))))
+  (let* ((fs (list (th/nullable-field "l" (m/TList) (list (th/nullable-field "n" (m/TNull) nil)))))
          (s (stream fs (list (rb-frame 1 (list (cons 1 0) (cons 3000000000 3000000000)) (list (cons 0 0) (cons 0 8)) -1
                                        (cat (bytes-u32 0) (bytes-u32 2147483648)))))))
     (r/err-p (a/read-ipc-limited s (a/make-limits 1000 100 64 4000000000 1073741824 16777216)))))
@@ -184,7 +163,7 @@
 
 ;; H6: builder inputs that used to raise or build corrupt arrays now return clean errors.
 (def- builder-raises? () -> bool !try
-  (let ((c0 (arr (w/binary-array (m/TUtf8) (list "a") nil))) (s40 (rep "a" 41943040)))
+  (let ((c0 (arr (w/binary-array (m/TUtf8) (list "a") nil))) (s40 (th/rep "a" 41943040)))
     (and (clean-err? (lambda () (w/dict-array 0 (m/TInt 0 t) (list 0) nil (list c0))))
          (clean-err? (lambda () (w/dict-array 0 (m/TInt 128 t) (list 0) nil (list c0))))
          (clean-err? (lambda () (w/int-array (m/TInt 128 t) (list 0) nil)))
@@ -192,7 +171,7 @@
          (clean-err? (lambda () (w/int-array-vec (m/TInt 128 t) (i64-vec-make 1 0) nil)))
          (clean-err? (lambda () (w/int-array (m/TTime 0 64) (list 0) nil)))
          (clean-err? (lambda () (w/int-array (m/TTime 3 32) (list 0) nil)))
-         (fb-err? (lambda () (fb/finish-limit (fb/table-obj (list (fb/ref-slot 0 (fb/string-obj (rep "a" 67108864))))) 1000)))
+         (fb-err? (lambda () (fb/finish-limit (fb/table-obj (list (fb/ref-slot 0 (fb/string-obj (th/rep "a" 67108864))))) 1000)))
          (fb-err? (lambda () (fb/finish-limit (fb/table-obj (list (fb/ref-slot 0 (fb/string-obj s40)) (fb/ref-slot 1 (fb/string-obj s40)))) 100000000))))))
 
 ;; H7: vectors with alignment outside 1, 2, 4 and 8, negative widths or counts, and over-aligned struct slots are
@@ -205,7 +184,7 @@
 
 ;; M1: a Null column whose FieldNode null count differs from its length is refused.
 (def- null-count? () -> bool
-  (refused? (stream (list (fld "n" (m/TNull) nil)) (list (rb-frame 10 (list (cons 10 0)) nil -1 "")))))
+  (refused? (stream (list (th/nullable-field "n" (m/TNull) nil)) (list (rb-frame 10 (list (cons 10 0)) nil -1 "")))))
 
 ;; M2: decimal precision is bounded by the bit width in the builder and in the reader.
 (def- decimal-precision? () -> bool !try
@@ -213,9 +192,9 @@
        (clean-err? (lambda () (w/decimal-array 19 0 64 (list 1) nil)))
        (clean-err? (lambda () (w/decimal-array 39 0 128 (list 1) nil)))
        (r/ok-p (w/decimal-array 9 0 32 (list 999999999) nil))
-       (refused? (stream (list (fld "d" (m/TDecimal 10 0 32) nil)) nil))
-       (refused? (stream (list (fld "d" (m/TDecimal 39 0 128) nil)) nil))
-       (not (refused? (stream (list (fld "d" (m/TDecimal 38 0 128) nil)) nil)))))
+       (refused? (stream (list (th/nullable-field "d" (m/TDecimal 10 0 32) nil)) nil))
+       (refused? (stream (list (th/nullable-field "d" (m/TDecimal 39 0 128) nil)) nil))
+       (not (refused? (stream (list (th/nullable-field "d" (m/TDecimal 38 0 128) nil)) nil)))))
 
 ;; M3: negative list offsets are refused instead of wrapping.
 (def- list-offsets? () -> bool !try
@@ -227,14 +206,14 @@
 ;; A file of a schema, record batch frames and a footer listing the given blocks.
 (def- file-with-blocks ((fs (list m/Field)) (frames (list str)) (blocks (list m/Block))) -> str
   (let ((footer (match (fb/finish (m/footer-fb (m/make-schema (apply vec fs) nil) nil blocks nil)) ((r/Ok x) x) (_ ""))))
-    (bytes-concat (append (list "ARROW1" (sub (bytes-u64 0) 0 2) (schema-frame fs)) (append frames (list (eos) footer (bytes-u32 (len footer)) "ARROW1"))))))
+    (bytes-concat (append (list "ARROW1" (sub (bytes-u64 0) 0 2) (schema-frame fs)) (append frames (list (th/arrow-eos) footer (bytes-u32 (len footer)) "ARROW1"))))))
 
 ;; The block of a frame placed at pos.
 (def- block-of ((f str) (pos i64)) -> m/Block (let ((ml (fx+ 8 (bytes-u32-at f 4)))) (m/make-block pos ml (fx- (len f) ml))))
 
 ;; M4: footer blocks that repeat, overlap or go backwards are refused; ordered disjoint blocks still open.
 (def- footer-blocks? () -> bool
-  (let* ((fs (list (fld "x" (m/TInt 8 t) nil))) (f1 (rb-frame 8 (list (cons 8 0)) (list (cons 0 0) (cons 0 8)) -1 (rep (bytes-byte 1) 8)))
+  (let* ((fs (list (th/nullable-field "x" (m/TInt 8 t) nil))) (f1 (rb-frame 8 (list (cons 8 0)) (list (cons 0 0) (cons 0 8)) -1 (th/rep (bytes-byte 1) 8)))
          (start (fx+ 8 (len (schema-frame fs)))) (b1 (block-of f1 start)) (b2 (block-of f1 (fx+ start (len f1)))))
     (and (r/ok-p (a/open-file (file-with-blocks fs (list f1 f1) (list b1 b2))))
          (r/err-p (a/open-file (file-with-blocks fs (list f1 f1) (list b1 b1 b1))))
@@ -268,9 +247,9 @@
 ;; LZ4 match finder keeps reference ratio: period-65535 data (base and liblz4: 69,656 B) and a 256 KiB random prefix
 ;; followed by repeated log text (base: 270,270 B) must stay compressed; exponential skipping stored them raw or +20%.
 (def- lz4-ratio-parity-check? () -> bool
-  (let* ((per (rep-str-loop (pseudo-incomp 0 65535 1 (strbuf-new 65535)) 16 (strbuf-new 1048560)))
-         (log (sub (rep-str-loop "ts=2026-12-14 level=info msg=\"request handled\" status=200 " 80 (strbuf-new 6000)) 0 4000))
-         (pre (cat (pseudo-incomp 0 262144 3 (strbuf-new 262144)) (rep-str-loop log 196 (strbuf-new 784000))))
+  (let* ((per (th/rep-strbuf (pseudo-incomp 0 65535 1 (strbuf-new 65535)) 16 (strbuf-new 1048560)))
+         (log (sub (th/rep-strbuf "ts=2026-12-14 level=info msg=\"request handled\" status=200 " 80 (strbuf-new 6000)) 0 4000))
+         (pre (cat (pseudo-incomp 0 262144 3 (strbuf-new 262144)) (th/rep-strbuf log 196 (strbuf-new 784000))))
          (z1 (z4/fast-block per)) (z2 (z4/fast-block pre)))
     (and (fx< (len z1) 131072) (fx< (len z2) 290000)
          (match (lz4/block-decompress-limit z1 (len per)) ((r/Ok o) (equal o per)) (_ nil))
@@ -289,10 +268,10 @@
 ;; misaligned tables/scalars/vectors/strings, non-positive vector width and non-table finish roots.
 (def- r55-fb-hardening? () -> bool
   (let* ((root-ov (cat (bytes-u32 3) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255)
-                       (rep (bytes-byte 0) 252) (u16-le 4) (u16-le 4)))
+                       (th/rep (bytes-byte 0) 252) (u16-le 4) (u16-le 4)))
          (vt-ov (cat (bytes-u32 4) (bytes-u32 4294967292) (u16-le 4) (u16-le 8)))
          (fol-short (cat (bytes-u32 12) (u16-le 6) (u16-le 8) (u16-le 4) (u16-le 0) (bytes-u32 8) (bytes-u32 2) (bytes-u32 0)))
-         (bad-align (cat (bytes-u32 12) (u16-le 6) (u16-le 10) (u16-le 5) (u16-le 0) (bytes-u32 8) (rep (bytes-byte 0) 8)))
+         (bad-align (cat (bytes-u32 12) (u16-le 6) (u16-le 10) (u16-le 5) (u16-le 0) (bytes-u32 8) (th/rep (bytes-byte 0) 8)))
          (good (cat (bytes-u32 12) (u16-le 6) (u16-le 8) (u16-le 4) (u16-le 0) (bytes-u32 8) (bytes-u32 4) (bytes-u32 0))))
     (and (r/err-p (fb/root root-ov 0 (len root-ov)))
          (r/err-p (fb/root vt-ov 0 (len vt-ov)))
@@ -309,21 +288,21 @@
 (def- r55-arrow-read-hardening? () -> bool
   (let* ((dn (m/make-field "dn" t (m/TNull) (m/make-dictenc 0 (m/TInt 8 t) nil) (vec) nil))
          (sf-dn (schema-frame (list dn)))
-         (df-dn (frame 2 (m/dictionary-batch-fb 0 (rb-fb 1 (list (cons 1 1)) nil -1) nil) ""))
+         (df-dn (frame 2 (m/dictionary-batch-fb 0 (th/raw-record-batch 1 (list (cons 1 1)) nil -1) nil) ""))
          (rb-crash (rb-frame 8 (list (cons 8 4)) (list (cons 8 0) (cons 0 8)) -1 (bytes-u64 0)))
          (rb-ok (rb-frame 2 (list (cons 2 0)) (list (cons 0 0) (cons 0 8)) -1 (bytes-u64 0)))
-         (fi (list (fld "x" (m/TInt 64 t) nil)))
+         (fi (list (th/nullable-field "x" (m/TInt 64 t) nil)))
          (sf-bad-body (frame 1 (m/schema-fb (m/make-schema (apply vec fi) nil)) "JUNKJUNK"))
          (rb-oob-val (rb-frame 1 (list (cons 1 0)) (list (cons 999999 999999) (cons 0 8)) -1 (bytes-u64 42)))
          (rb-unal-val (rb-frame 1 (list (cons 1 0)) (list (cons 3 1) (cons 0 8)) -1 (bytes-u64 42)))
          (rb-neg-val (rb-frame 1 (list (cons 1 0)) (list (cons -5 8) (cons 0 8)) -1 (bytes-u64 42))))
     (and (refused? (cat sf-dn df-dn rb-crash))
-         (match (a/read-ipc (cat sf-dn df-dn rb-ok (eos)))
+         (match (a/read-ipc (cat sf-dn df-dn rb-ok (th/arrow-eos)))
            ((r/Ok tb)
             (let ((col (at (m/batch-columns (car (a/table-batches tb))) 0)))
               (and (a/valid? col 0) (fx= (a/dict-index col 0) 0))))
            (_ nil))
-         (refused? (cat sf-bad-body (eos)))
+         (refused? (cat sf-bad-body (th/arrow-eos)))
          (refused? (stream fi (list rb-oob-val)))
          (refused? (stream fi (list rb-unal-val)))
          (refused? (stream fi (list rb-neg-val))))))
@@ -365,8 +344,8 @@
     (and (lz4-rt? "") (lz4-rt? "a") (lz4-rt? (lz4-prng 12 7 (strbuf-new 12)))
          (lz4-rt? (lz4-prng 13 9 (strbuf-new 13))) (lz4-rt? (lz4-prng 64 11 (strbuf-new 64)))
          (lz4-rt? (lz4-prng 65536 99991 (strbuf-new 65536)))
-         (lz4-rt? (rep (bytes-byte 0) 65536))
-         (lz4-rt? (cat (rep "A" 40) tail))
+         (lz4-rt? (th/rep (bytes-byte 0) 65536))
+         (lz4-rt? (cat (th/rep "A" 40) tail))
          (lz4-rt? off65535) (lz4-rt? off65536))))
 
 ;; Hardening for BigInt i64-vec lanes in int-array-vec (widths 1/2/4) and direct read-frame/block-frame/validate-array bounds.
@@ -433,7 +412,7 @@
          (bad-bool (m/make-array (m/TBool) n60 0 e e e (vec) nil))
          (bad-i32 (m/make-array (m/TInt 32 t) n60 1 e e e (vec) nil))
          (bad-struct (m/make-array (m/TStruct) n60 1 e e e (vec) nil))
-         (bf (list (fld "b" (m/TBool) nil)))
+         (bf (list (th/nullable-field "b" (m/TBool) nil)))
          (rb (rb-frame n60 (list (cons n60 0)) (list (cons 0 0) (cons 0 0)) -1 ""))
          (lim (a/make-limits 100 100 64 n60 1048576 1048576)))
     (and (r/err-p (rd/validate-array bad-bool))
@@ -488,10 +467,6 @@
                     (fx= (len dv) (fx+ (fx* 63 2) 2))
                     (fx= (len dl) (fx+ (fx* 62 2) 2))))))))))))
 
-;; Repeats string s count times into a strbuf in O(count * len(s)) time and O(1) stack.
-(def- rep-str-loop ((s str) (k i64) (sb !strbuf)) -> str
-  (if (fx<= k 0) (strbuf-to-str sb) (rep-str-loop s (fx- k 1) (strbuf-push-str! sb s))))
-
 ;; Single-byte string for byte b.
 (def- byte1 ((b i64)) -> str (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) b)))
 
@@ -520,9 +495,9 @@
                      ((r/Ok s) (fx= (len s) 0))
                      (_ nil)))
          ;; Slice-direct decompression on padded slice with long matches (>= 19 & >= 280), short dist (< 4), and flags 0x60/0x68.
-         (payload (cat (rep-str-loop "alpha1234567" 200 (strbuf-new 2400))
-                       (rep-str-loop "ab" 40 (strbuf-new 80))
-                       (rep-str-loop "Z" 320 (strbuf-new 320))
+         (payload (cat (th/rep-strbuf "alpha1234567" 200 (strbuf-new 2400))
+                       (th/rep-strbuf "ab" 40 (strbuf-new 80))
+                       (th/rep-strbuf "Z" 320 (strbuf-new 320))
                        "tail_end_99"))
          (ok-range
           (match (z4/frame payload)
@@ -544,7 +519,7 @@
          (n 4096)
          (i64-bytes (pseudo-incomp 0 (fx* n 8) 99 (strbuf-new (fx* n 8))))
          (c-i64 (m/make-array (m/TInt 64 t) n 0 (m/empty-buf) (m/make-buf i64-bytes 0 (len i64-bytes)) (m/empty-buf) (vec) nil))
-         (s-data (rep-str-loop "alpha1234567" n (strbuf-new (fx* n 12))))
+         (s-data (th/rep-strbuf "alpha1234567" n (strbuf-new (fx* n 12))))
          (s-offs-s (make-offs12 0 n (strbuf-new (fx* (fx+ n 1) 4))))
          (c-str (m/make-array (m/TUtf8) n 0 (m/empty-buf) (m/make-buf s-offs-s 0 (len s-offs-s))
                   (m/make-buf s-data 0 (len s-data)) (vec) nil))
@@ -585,9 +560,9 @@
 
 ;; Verifies dec-fast inline long-match mstate (19..273B at dist==4, 16, >32K) and 32-bucket EncSpec/DecSpec O(1) stack.
 (def- lz4-long-match-and-32-buckets-check? () -> bool
-  (let* ((d4-run (rep-str-loop "ABCD" 50 (strbuf-new 200)))
-         (d16-run (rep-str-loop "0123456789abcdef" 15 (strbuf-new 240)))
-         (far-blk (rep-str-loop "far_match_payload_32_bytes_here!" 4 (strbuf-new 128)))
+  (let* ((d4-run (th/rep-strbuf "ABCD" 50 (strbuf-new 200)))
+         (d16-run (th/rep-strbuf "0123456789abcdef" 15 (strbuf-new 240)))
+         (far-blk (th/rep-strbuf "far_match_payload_32_bytes_here!" 4 (strbuf-new 128)))
          (gap (pseudo-incomp 0 40000 73 (strbuf-new 40000)))
          (mix (cat "HEAD" d4-run "MID1" d16-run far-blk gap far-blk "TAIL_OK!"))
          (ok-long
@@ -601,7 +576,7 @@
          (n 2048)
          (i64-bytes (pseudo-incomp 0 (fx* n 8) 31 (strbuf-new (fx* n 8))))
          (c-i64 (m/make-array (m/TInt 64 t) n 0 (m/empty-buf) (m/make-buf i64-bytes 0 (len i64-bytes)) (m/empty-buf) (vec) nil))
-         (s-data (rep-str-loop "beta98765432" n (strbuf-new (fx* n 12))))
+         (s-data (th/rep-strbuf "beta98765432" n (strbuf-new (fx* n 12))))
          (s-offs-s (make-offs12 0 n (strbuf-new (fx* (fx+ n 1) 4))))
          (c-str (m/make-array (m/TUtf8) n 0 (m/empty-buf) (m/make-buf s-offs-s 0 (len s-offs-s))
                   (m/make-buf s-data 0 (len s-data)) (vec) nil))
@@ -714,12 +689,12 @@
          (dec64 (m/make-array (m/TLargeUtf8) 9 0 eb (m/make-buf (mk-offs64 9 4 4 0 (strbuf-new 80)) 0 80) db (vec) nil))
          (hi64 (m/make-array (m/TLargeUtf8) 9 0 eb (m/make-buf (mk-offs64 9 3 1152921504606846976 0 (strbuf-new 80)) 0 80) db (vec) nil))
          ;; Mixed [raw, LZ4, raw] Arrow IPC file exercising file-table-direct -> plan-all handoff and exact budget cap:
-         (mfs (list (fld "x" (m/TInt 8 t) nil)))
-         (raw-body (rep (bytes-byte 7) 16))
+         (mfs (list (th/nullable-field "x" (m/TInt 8 t) nil)))
+         (raw-body (th/rep (bytes-byte 7) 16))
          (cb-raw (match (lz4/block-compress raw-body) ((r/Ok x) x) (_ "")))
          (lz4-body (cat (bytes-u64 16) (mk-lz4-frame 104 16 (list (cat (bytes-u32 (len cb-raw)) cb-raw)))))
          (pad-len (fxand (fx- 8 (fxand (len lz4-body) 7)) 7))
-         (lz4-padded (cat lz4-body (rep (bytes-byte 0) pad-len)))
+         (lz4-padded (cat lz4-body (th/rep (bytes-byte 0) pad-len)))
          (mf1 (rb-frame 16 (list (cons 16 0)) (list (cons 0 0) (cons 0 16)) -1 raw-body))
          (mf2 (rb-frame 16 (list (cons 16 0)) (list (cons 0 0) (cons 0 (len lz4-body))) 0 lz4-padded))
          (mstart (fx+ 8 (len (schema-frame mfs))))
@@ -924,7 +899,7 @@
                      (r/err-p (cc/concat-chunks (vec huge1 huge1 nul5)))))
          ;; Pad the FlatBuffer window with 32 zero bytes on BOTH sides so only node-at/buffer-at bounds reject i=-1/count.
          (z32 (cat (bytes-u64 0) (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))
-         (rb-ok-bytes (match (fb/finish (rb-fb 1 (list (cons 1 0)) (list (cons 0 0) (cons 0 8)) -1)) ((r/Ok x) x) (_ "")))
+         (rb-ok-bytes (match (fb/finish (th/raw-record-batch 1 (list (cons 1 0)) (list (cons 0 0) (cons 0 8)) -1)) ((r/Ok x) x) (_ "")))
          (rb-padded (cat z32 rb-ok-bytes z32))
          (nb-oob-ok
           (match (fb/root rb-padded 32 (fx+ 32 (len rb-ok-bytes)))
@@ -1070,16 +1045,8 @@
 
 ;; Builds a 2-row Utf8 array from explicit offsets and raw data bytes (with optional validity bitmap & null count).
 (def- raw-utf8-arr ((n i64) (nulls i64) (vbuf m/Buf) (offs (list i64)) (data str)) -> m/Array
-  (let* ((ob (pack-explicit-u32 offs (strbuf-new (fxshl (len offs) 2)))))
+  (let* ((ob (th/pack-u32s offs (strbuf-new (fxshl (len offs) 2)))))
     (m/make-array (m/TUtf8) n nulls vbuf (m/make-buf ob 0 (len ob)) (m/make-buf data 0 (len data)) (vec) nil)))
-
-;; Packs explicit 32-bit integers little-endian into sb.
-(def- pack-explicit-u32 ((xs (list i64)) (sb !strbuf)) -> str
-  (if (null xs) (strbuf-to-str sb) (pack-explicit-u32 (cdr xs) (strbuf-push-u32! sb (car xs)))))
-
-;; Repeats a Batch b k times into a list.
-(def- rep-batch ((b m/Batch) (k i64) (acc (list m/Batch))) -> (list m/Batch)
-  (if (fx<= k 0) acc (rep-batch b (fx- k 1) (cons b acc))))
 
 ;; Verifies nested dictionary chunk validation in writer, O(1) dict-chunk dedup & schema/length checks in
 ;; validate-table, list-span child bounds, whole-string zero-copy preservation across the 8 MiB parallel emit
@@ -1090,13 +1057,13 @@
          (st-f (w/dict-field "ds" (m/TStruct) (m/TInt 32 t) 1 nil (list (w/field "u" (m/TUtf8) nil nil))))
          (st-sc (w/schema (list st-f) nil))
          (bad-st-chunk (m/make-array (m/TStruct) 2 0 (m/empty-buf) (m/empty-buf) (m/empty-buf) (vec bad-u) nil))
-         (idx2 (pack-explicit-u32 (list 0 1) (strbuf-new 8)))
+         (idx2 (th/pack-u32s (list 0 1) (strbuf-new 8)))
          (bad-ds-arr (m/make-array (m/TStruct) 2 0 (m/empty-buf) (m/make-buf idx2 0 8) (m/empty-buf) (vec)
                                    (m/make-dict 1 (m/TInt 32 t) (vec bad-st-chunk) 2)))
          (bad-ds-b (w/batch 2 (list bad-ds-arr)))
          (li-f (w/dict-field "dl" (m/TList) (m/TInt 32 t) 2 nil (list (w/field "item" (m/TUtf8) nil nil))))
          (li-sc (w/schema (list li-f) nil))
-         (lo2 (pack-explicit-u32 (list 0 1 2) (strbuf-new 12)))
+         (lo2 (th/pack-u32s (list 0 1 2) (strbuf-new 12)))
          (bad-li-chunk (m/make-array (m/TList) 2 0 (m/empty-buf) (m/make-buf lo2 0 12) (m/empty-buf) (vec bad-u) nil))
          (bad-dl-arr (m/make-array (m/TList) 2 0 (m/empty-buf) (m/make-buf idx2 0 8) (m/empty-buf) (vec)
                                    (m/make-dict 2 (m/TInt 32 t) (vec bad-li-chunk) 2)))
@@ -1108,7 +1075,7 @@
                      (r/err-p (w/write-stream li-sc (list bad-dl-b) (w/default-options)))))
          ;; 2. list-span child length bounds checks on TList, TLargeList, TMap, TFixedList.
          (child2 (arr (w/int-array (m/TInt 32 t) (list 10 20) nil)))
-         (oob-lo32 (pack-explicit-u32 (list 0 10) (strbuf-new 8)))
+         (oob-lo32 (th/pack-u32s (list 0 10) (strbuf-new 8)))
          (oob-lo64 (strbuf-to-str (strbuf-push-u64! (strbuf-push-u64! (strbuf-new 16) 0) 10)))
          (oob-list (m/make-array (m/TList) 1 0 (m/empty-buf) (m/make-buf oob-lo32 0 8) (m/empty-buf) (vec child2) nil))
          (oob-llist (m/make-array (m/TLargeList) 1 0 (m/empty-buf) (m/make-buf oob-lo64 0 16) (m/empty-buf) (vec child2) nil))
@@ -1130,13 +1097,13 @@
          (good-u (arr (w/binary-array (m/TUtf8) (list "alpha" "beta") nil)))
          (d-sc (w/schema (list (w/dict-field "d" (m/TUtf8) (m/TInt 32 t) 9 nil nil)) nil))
          (d-arr (arr (w/dict-array 9 (m/TInt 32 t) (list 0 1) nil (list good-u))))
-         (dedup-ok (r/ok-p (a/validate-table-full (a/make-table d-sc (rep-batch (w/batch 2 (list d-arr)) 200 nil) nil))))
+         (dedup-ok (r/ok-p (a/validate-table-full (a/make-table d-sc (th/rep-list (w/batch 2 (list d-arr)) 200 nil) nil))))
          ;; 4. Whole-string zero-copy preservation across the >= 8 MiB parallel to-parts emit threshold.
          (big-whole (bytes-from-tvec (u8-vec-make 1572864 65) 0 1572864))
          (sub-src (bytes-from-tvec (u8-vec-make 2359312 66) 0 2359312))
          (a-sub (m/make-array (m/TInt 64 t) 294912 0 (m/empty-buf) (m/make-buf sub-src 8 2359296) (m/empty-buf) (vec) nil))
          (a-wh (m/make-array (m/TInt 64 t) 196608 0 (m/empty-buf) (m/make-buf big-whole 0 1572864) (m/empty-buf) (vec) nil))
-         (bs-sub (rep-batch (w/batch 294912 (list a-sub)) 4 nil))
+         (bs-sub (th/rep-list (w/batch 294912 (list a-sub)) 4 nil))
          (sc-m4 (w/schema (list (w/field "x" (m/TInt 64 t) nil nil)) nil))
          (m4-ok (match (w/write-file-parts sc-m4 (cons (w/batch 196608 (list a-wh)) bs-sub) (w/make-options -1 8 nil 67108864))
                   ((r/Ok ps)
@@ -1190,8 +1157,8 @@
   (let* ((good-u (arr (w/binary-array (m/TUtf8) (list "alpha" "beta") nil)))
          (d-sc (w/schema (list (w/dict-field "d" (m/TUtf8) (m/TInt 32 t) 9 nil nil)) nil))
          (v-cs (vec good-u))
-         (idx-ok (pack-explicit-u32 (list 0 1) (strbuf-new 8)))
-         (idx-bad (pack-explicit-u32 (list 0 50) (strbuf-new 8)))
+         (idx-ok (th/pack-u32s (list 0 1) (strbuf-new 8)))
+         (idx-bad (th/pack-u32s (list 0 50) (strbuf-new 8)))
          (da-ok (m/make-array (m/TUtf8) 2 0 (m/empty-buf) (m/make-buf idx-ok 0 8) (m/empty-buf) (vec)
                               (m/make-dict 9 (m/TInt 32 t) v-cs 2)))
          (da-poison (m/make-array (m/TUtf8) 2 0 (m/empty-buf) (m/make-buf idx-bad 0 8) (m/empty-buf) (vec)
@@ -1257,7 +1224,7 @@
          (null-mid (raw-utf8-arr 3 1 (m/make-buf (bytes-of (list 6) (strbuf-new 1)) 0 1)
                                  (list 0 2 5 7) (bytes-of (list 255 255 97 98 99 195 169) (strbuf-new 7))))
          (big-2m (bytes-from-tvec (u8-vec-make 2097152 65) 0 2097152))
-         (o-one (pack-explicit-u32 (list 0 4) (strbuf-new 8)))
+         (o-one (th/pack-u32s (list 0 4) (strbuf-new 8)))
          (shared-tb (a/make-table sc-u (build-shared-slice-batches 0 1000 big-2m o-one nil) nil))
          (utf8-ok (and (r/ok-p (a/validate-table-full (a/make-table sc-u (list (w/batch (fx+ n-rows 1) (list a-good))) nil)))
                        (r/err-p (a/validate-table-full (a/make-table sc-u (list (w/batch (fx+ n-rows 1) (list a-bad))) nil)))
@@ -1267,15 +1234,6 @@
          (align-ok (and (r/err-p (rd/block-frame "0123456789abcdef" (m/make-block 1 1 0) 16 (m/default-limits)))
                         (r/err-p (rd/block-frame "0123456789abcdef" (m/make-block 1 9 0) 16 (m/default-limits))))))
     (and cache-ok schema-ok utf8-ok align-ok)))
-
-;; Wraps field f inside k nested Struct fields (resulting leaf depth = k + 1).
-(def- wrap-struct-field ((f m/Field) (k i64)) -> m/Field
-  (if (fx<= k 0) f (wrap-struct-field (m/make-field "s" t (m/TStruct) nil (vec f) nil) (fx- k 1))))
-
-;; Wraps array a inside k nested Struct arrays of length n.
-(def- wrap-struct-arr ((a m/Array) (n i64) (k i64)) -> m/Array
-  (if (fx<= k 0) a
-    (wrap-struct-arr (m/make-array (m/TStruct) n 0 (m/empty-buf) (m/empty-buf) (m/empty-buf) (vec a) nil) n (fx- k 1))))
 
 ;; Verifies depth-64 dictionary parity in validate-table, validate-table-full, and validate-dict-chunks
 ;; (accepts schema depth 64 leaf and depth 63 Dict<Struct>, rejects depth > 64).
@@ -1291,21 +1249,15 @@
          (f-du (w/dict-field "d" (m/TUtf8) (m/TInt 32 t) 1 t nil))
          (f-dst (w/dict-field "ds" (m/TStruct) (m/TInt 32 t) 1 t (list (w/field "v" (m/TInt 64 t) t nil))))
          ;; Level 64 Dict<Utf8> (63 Structs + leaf) and Level 63 Dict<Struct<Int64>> (62 Structs + Dict + child).
-         (tb64-leaf (a/make-table (w/schema (list (wrap-struct-field f-du 63)) nil)
-                                  (list (m/make-batch 2 (vec (wrap-struct-arr d-u 2 63)) (vec 0))) nil))
-         (tb63-ds (a/make-table (w/schema (list (wrap-struct-field f-dst 62)) nil)
-                                (list (m/make-batch 2 (vec (wrap-struct-arr d-st 2 62)) (vec 0))) nil))
+         (tb64-leaf (nested-table f-du d-u 2 63))
+         (tb63-ds (nested-table f-dst d-st 2 62))
          ;; Level 65 Dict<Utf8> and Level 64 Dict<Struct<Int64>> (child at level 65) must both be rejected.
-         (tb65-leaf (a/make-table (w/schema (list (wrap-struct-field f-du 64)) nil)
-                                  (list (m/make-batch 2 (vec (wrap-struct-arr d-u 2 64)) (vec 0))) nil))
-         (tb64-ds (a/make-table (w/schema (list (wrap-struct-field f-dst 63)) nil)
-                                (list (m/make-batch 2 (vec (wrap-struct-arr d-st 2 63)) (vec 0))) nil))
+         (tb65-leaf (nested-table f-du d-u 2 64))
+         (tb64-ds (nested-table f-dst d-st 2 63))
          ;; Plain trees (depth 64 accepted, depth 65 rejected) and nested Dict<Struct<Dict<Utf8>>> at depth 64 / 65.
          (f-i64 (w/field "v" (m/TInt 64 t) t nil))
-         (tb64-p (a/make-table (w/schema (list (wrap-struct-field f-i64 63)) nil)
-                               (list (m/make-batch 2 (vec (wrap-struct-arr i64a 2 63)) (vec 0))) nil))
-         (tb65-p (a/make-table (w/schema (list (wrap-struct-field f-i64 64)) nil)
-                               (list (m/make-batch 2 (vec (wrap-struct-arr i64a 2 64)) (vec 0))) nil))
+         (tb64-p (nested-table f-i64 i64a 2 63))
+         (tb65-p (nested-table f-i64 i64a 2 64))
          (f-d2 (w/dict-field "dsd" (m/TStruct) (m/TInt 32 t) 1 t
                              (list (w/dict-field "in" (m/TUtf8) (m/TInt 32 t) 2 t nil))))
          (d-in2 (m/make-array (m/TUtf8) 2 0 (m/empty-buf) (m/make-buf ix2 0 8) (m/empty-buf) (vec)
@@ -1313,10 +1265,8 @@
          (st-d2 (m/make-array (m/TStruct) 2 0 (m/empty-buf) (m/empty-buf) (m/empty-buf) (vec d-in2) nil))
          (d-out2 (m/make-array (m/TStruct) 2 0 (m/empty-buf) (m/make-buf ix2 0 8) (m/empty-buf) (vec)
                                (m/make-dict 1 (m/TInt 32 t) (vec st-d2) 2)))
-         (tb64-d2 (a/make-table (w/schema (list (wrap-struct-field f-d2 62)) nil)
-                                (list (m/make-batch 2 (vec (wrap-struct-arr d-out2 2 62)) (vec 0))) nil))
-         (tb65-d2 (a/make-table (w/schema (list (wrap-struct-field f-d2 63)) nil)
-                                (list (m/make-batch 2 (vec (wrap-struct-arr d-out2 2 63)) (vec 0))) nil))
+         (tb64-d2 (nested-table f-d2 d-out2 2 62))
+         (tb65-d2 (nested-table f-d2 d-out2 2 63))
          ;; Direct validate-dict-chunks at depth 62 verifies tbl-check-one's (fx- nd 1) from both sides.
          (vf-s-du (m/make-field "o" t (m/TStruct) nil (vec f-du) nil))
          (vf-s-dst (m/make-field "o" t (m/TStruct) nil (vec f-dst) nil))
@@ -1561,45 +1511,58 @@
   (let ((offs (m/make-buf (cat (bytes-u32 0) (bytes-u32 (m/array-length c))) 0 8)))
     (m/make-array (m/TList) 1 0 (m/empty-buf) offs (m/empty-buf) (vec c) nil)))
 
+;; A fresh non-null UTF-8 array, with the original fixture-specific error label.
+(def- utf8-fixture ((values (list str)) (label str)) -> m/Array
+  (th/ok-or-fail (w/binary-array (m/TUtf8) values nil) label))
+
+;; A fresh dictionary array with signed 32-bit indices and no validity bitmap.
+(def- dict32-fixture ((id int) (indices (list int)) (chunks (list m/Array)) (label str)) -> m/Array
+  (th/ok-or-fail (w/dict-array id (m/TInt 32 t) indices nil chunks) label))
+
+;; Build a single-column table with the same struct depth in schema and batch.
+(def- nested-table ((f m/Field) (a m/Array) (rows i64) (depth i64)) -> a/Table
+  (a/make-table (w/schema (list (th/wrap-struct-field f depth)) nil)
+    (list (m/make-batch rows (vec (th/wrap-struct-array a rows depth)) (vec 0))) nil))
+
 ;; Verifies same-array?, same-prefix?, dict-extends?, and concat-chunks incompatible dictionary rejection.
 (def- concat-dict-extends-check? () -> bool
-  (let* ((u-ab (match (w/binary-array (m/TUtf8) (list "a" "b") nil) ((r/Ok x) x) (_ (error "u-ab"))))
-         (u-ab2 (match (w/binary-array (m/TUtf8) (list "a" "b") nil) ((r/Ok x) x) (_ (error "u-ab2"))))
-         (u-cd (match (w/binary-array (m/TUtf8) (list "c" "d") nil) ((r/Ok x) x) (_ (error "u-cd"))))
-         (u-xy (match (w/binary-array (m/TUtf8) (list "x" "y") nil) ((r/Ok x) x) (_ (error "u-xy"))))
-         (u-a (match (w/binary-array (m/TUtf8) (list "a") nil) ((r/Ok x) x) (_ (error "u-a"))))
-         (u-b (match (w/binary-array (m/TUtf8) (list "b") nil) ((r/Ok x) x) (_ (error "u-b"))))
-         (u-xyz (match (w/binary-array (m/TUtf8) (list "x" "y" "z") nil) ((r/Ok x) x) (_ (error "u-xyz"))))
-         (u-abcd (match (w/binary-array (m/TUtf8) (list "a" "b" "c" "d") nil) ((r/Ok x) x) (_ (error "u-abcd"))))
-         (u-long1 (match (w/binary-array (m/TUtf8) (list "12345") nil) ((r/Ok x) x) (_ (error "u-l1"))))
-         (u-long2 (match (w/binary-array (m/TUtf8) (list "12345") nil) ((r/Ok x) x) (_ (error "u-l2"))))
-         (u-long3 (match (w/binary-array (m/TUtf8) (list "12349") nil) ((r/Ok x) x) (_ (error "u-l3"))))
-         (u-long4 (match (w/binary-array (m/TUtf8) (list "99995") nil) ((r/Ok x) x) (_ (error "u-l4"))))
-         (u-null (match (w/binary-array (m/TUtf8) (list "a" "b") (list t nil)) ((r/Ok x) x) (_ (error "u-n"))))
-         (i32-2 (match (w/int-array (m/TInt 32 t) (list 1 2) nil) ((r/Ok x) x) (_ (error "i32"))))
+  (let* ((u-ab (utf8-fixture (list "a" "b") "u-ab"))
+         (u-ab2 (utf8-fixture (list "a" "b") "u-ab2"))
+         (u-cd (utf8-fixture (list "c" "d") "u-cd"))
+         (u-xy (utf8-fixture (list "x" "y") "u-xy"))
+         (u-a (utf8-fixture (list "a") "u-a"))
+         (u-b (utf8-fixture (list "b") "u-b"))
+         (u-xyz (utf8-fixture (list "x" "y" "z") "u-xyz"))
+         (u-abcd (utf8-fixture (list "a" "b" "c" "d") "u-abcd"))
+         (u-long1 (utf8-fixture (list "12345") "u-l1"))
+         (u-long2 (utf8-fixture (list "12345") "u-l2"))
+         (u-long3 (utf8-fixture (list "12349") "u-l3"))
+         (u-long4 (utf8-fixture (list "99995") "u-l4"))
+         (u-null (th/ok-or-fail (w/binary-array (m/TUtf8) (list "a" "b") (list t nil)) "u-n"))
+         (i32-2 (th/ok-or-fail (w/int-array (m/TInt 32 t) (list 1 2) nil) "i32"))
          (shared "abab")
          (b-off0 (m/make-array (m/TInt 8 t) 2 0 (m/empty-buf) (m/make-buf shared 0 2) (m/empty-buf) (vec) nil))
          (b-off2 (m/make-array (m/TInt 8 t) 2 0 (m/empty-buf) (m/make-buf shared 2 2) (m/empty-buf) (vec) nil))
          (shared2 "abcd")
          (b-d0 (m/make-array (m/TInt 8 t) 2 0 (m/empty-buf) (m/make-buf shared2 0 2) (m/empty-buf) (vec) nil))
          (b-d2 (m/make-array (m/TInt 8 t) 2 0 (m/empty-buf) (m/make-buf shared2 2 2) (m/empty-buf) (vec) nil))
-         (d-ab (match (w/dict-array 1 (m/TInt 32 t) (list 0 1) nil (list u-ab)) ((r/Ok x) x) (_ (error "dab"))))
-         (d-ab2 (match (w/dict-array 1 (m/TInt 32 t) (list 0 1) nil (list u-ab2)) ((r/Ok x) x) (_ (error "dab2"))))
-         (d-ext (match (w/dict-array 1 (m/TInt 32 t) (list 2 3) nil (list u-ab2 u-cd)) ((r/Ok x) x) (_ (error "dext"))))
-         (d-xy (match (w/dict-array 1 (m/TInt 32 t) (list 0 1) nil (list u-xy)) ((r/Ok x) x) (_ (error "dxy"))))
-         (d-2c (match (w/dict-array 1 (m/TInt 32 t) (list 0 1) nil (list u-a u-b)) ((r/Ok x) x) (_ (error "d2c"))))
-         (d-1c3 (match (w/dict-array 1 (m/TInt 32 t) (list 0 1) nil (list u-xyz)) ((r/Ok x) x) (_ (error "d1c3"))))
-         (d-1c4 (match (w/dict-array 1 (m/TInt 32 t) (list 2 3) nil (list u-abcd)) ((r/Ok x) x) (_ (error "d1c4"))))
-         (d-id2 (match (w/dict-array 2 (m/TInt 32 t) (list 0 1) nil (list u-ab)) ((r/Ok x) x) (_ (error "did2"))))
-         (d-i16 (match (w/dict-array 1 (m/TInt 16 t) (list 0 1) nil (list u-ab)) ((r/Ok x) x) (_ (error "di16"))))
+         (d-ab (dict32-fixture 1 (list 0 1) (list u-ab) "dab"))
+         (d-ab2 (dict32-fixture 1 (list 0 1) (list u-ab2) "dab2"))
+         (d-ext (dict32-fixture 1 (list 2 3) (list u-ab2 u-cd) "dext"))
+         (d-xy (dict32-fixture 1 (list 0 1) (list u-xy) "dxy"))
+         (d-2c (dict32-fixture 1 (list 0 1) (list u-a u-b) "d2c"))
+         (d-1c3 (dict32-fixture 1 (list 0 1) (list u-xyz) "d1c3"))
+         (d-1c4 (dict32-fixture 1 (list 2 3) (list u-abcd) "d1c4"))
+         (d-id2 (dict32-fixture 2 (list 0 1) (list u-ab) "did2"))
+         (d-i16 (th/ok-or-fail (w/dict-array 1 (m/TInt 16 t) (list 0 1) nil (list u-ab)) "di16"))
          (d-emp (m/make-dict 1 (m/TInt 32 t) (vec) 0))
          (a-demp (m/make-array (m/TUtf8) 2 0 (m/empty-buf) (m/array-b1 d-ab) (m/empty-buf) (vec) d-emp))
-         (s-ab (match (w/struct-array (list d-ab) 2 nil) ((r/Ok x) x) (_ (error "sab"))))
-         (s-ext (match (w/struct-array (list d-ext) 2 nil) ((r/Ok x) x) (_ (error "sext"))))
-         (s-xy (match (w/struct-array (list d-xy) 2 nil) ((r/Ok x) x) (_ (error "sxy"))))
-         (s-2k (match (w/struct-array (list d-ab i32-2) 2 nil) ((r/Ok x) x) (_ (error "s2k"))))
-         (d-ab-ext-same (match (w/dict-array 1 (m/TInt 32 t) (list 0 1) nil (list u-ab2 u-cd)) ((r/Ok x) x) (_ (error "dabs"))))
-         (d-ab-bad-same (match (w/dict-array 1 (m/TInt 32 t) (list 0 1) nil (list u-xy u-cd)) ((r/Ok x) x) (_ (error "dabb"))))
+         (s-ab (th/ok-or-fail (w/struct-array (list d-ab) 2 nil) "sab"))
+         (s-ext (th/ok-or-fail (w/struct-array (list d-ext) 2 nil) "sext"))
+         (s-xy (th/ok-or-fail (w/struct-array (list d-xy) 2 nil) "sxy"))
+         (s-2k (th/ok-or-fail (w/struct-array (list d-ab i32-2) 2 nil) "s2k"))
+         (d-ab-ext-same (dict32-fixture 1 (list 0 1) (list u-ab2 u-cd) "dabs"))
+         (d-ab-bad-same (dict32-fixture 1 (list 0 1) (list u-xy u-cd) "dabb"))
          (dc-ab (req-dict d-ab)) (dc-ab2 (req-dict d-ab2)) (dc-ext (req-dict d-ext))
          (dc-xy (req-dict d-xy)) (dc-id2 (req-dict d-id2)) (dc-i16 (req-dict d-i16))
          (same-ok (and (cc/same-array? u-ab u-ab) (cc/same-array? u-ab u-ab2)
@@ -1637,21 +1600,21 @@
 
 ;; Verifies same-array-schema?, dict-chunks-schema-ok?, array-schema-field, validate-tree, and dict-array schema checks.
 (def- dict-schema-validation-check? () -> bool
-  (let* ((u1 (match (w/binary-array (m/TUtf8) (list "a" "b") nil) ((r/Ok x) x) (_ (error "u1"))))
-         (u2 (match (w/binary-array (m/TUtf8) (list "x" "y") nil) ((r/Ok x) x) (_ (error "u2"))))
-         (i1 (match (w/int-array (m/TInt 32 t) (list 1 2) nil) ((r/Ok x) x) (_ (error "i1"))))
-         (i64 (match (w/int-array (m/TInt 64 t) (list 1 2) nil) ((r/Ok x) x) (_ (error "i64"))))
+  (let* ((u1 (utf8-fixture (list "a" "b") "u1"))
+         (u2 (utf8-fixture (list "x" "y") "u2"))
+         (i1 (th/ok-or-fail (w/int-array (m/TInt 32 t) (list 1 2) nil) "i1"))
+         (i64 (th/ok-or-fail (w/int-array (m/TInt 64 t) (list 1 2) nil) "i64"))
          (li1 (mk-list1 i1)) (li2 (mk-list1 i1)) (lu1 (mk-list1 u1))
-         (st-i1 (match (w/struct-array (list i1) 2 nil) ((r/Ok x) x) (_ (error "sti1"))))
-         (st-i2 (match (w/struct-array (list i1 i64) 2 nil) ((r/Ok x) x) (_ (error "sti2"))))
-         (st-u1 (match (w/struct-array (list u1) 2 nil) ((r/Ok x) x) (_ (error "stu1"))))
-         (du1 (match (w/dict-array 1 (m/TInt 32 t) (list 0 1) nil (list u1)) ((r/Ok x) x) (_ (error "du1"))))
-         (du2 (match (w/dict-array 1 (m/TInt 32 t) (list 0 1) nil (list u2)) ((r/Ok x) x) (_ (error "du2"))))
-         (du-id2 (match (w/dict-array 2 (m/TInt 32 t) (list 0 1) nil (list u1)) ((r/Ok x) x) (_ (error "duid2"))))
-         (du-i16 (match (w/dict-array 1 (m/TInt 16 t) (list 0 1) nil (list u1)) ((r/Ok x) x) (_ (error "dui16"))))
-         (ds-i1 (match (w/dict-array 3 (m/TInt 32 t) (list 0 1) nil (list st-i1)) ((r/Ok x) x) (_ (error "dsi1"))))
-         (ds-i1b (match (w/dict-array 3 (m/TInt 32 t) (list 0 1) nil (list st-i1)) ((r/Ok x) x) (_ (error "dsi1b"))))
-         (ds-u1 (match (w/dict-array 3 (m/TInt 32 t) (list 0 1) nil (list st-u1)) ((r/Ok x) x) (_ (error "dsu1"))))
+         (st-i1 (th/ok-or-fail (w/struct-array (list i1) 2 nil) "sti1"))
+         (st-i2 (th/ok-or-fail (w/struct-array (list i1 i64) 2 nil) "sti2"))
+         (st-u1 (th/ok-or-fail (w/struct-array (list u1) 2 nil) "stu1"))
+         (du1 (dict32-fixture 1 (list 0 1) (list u1) "du1"))
+         (du2 (dict32-fixture 1 (list 0 1) (list u2) "du2"))
+         (du-id2 (dict32-fixture 2 (list 0 1) (list u1) "duid2"))
+         (du-i16 (th/ok-or-fail (w/dict-array 1 (m/TInt 16 t) (list 0 1) nil (list u1)) "dui16"))
+         (ds-i1 (dict32-fixture 3 (list 0 1) (list st-i1) "dsi1"))
+         (ds-i1b (dict32-fixture 3 (list 0 1) (list st-i1) "dsi1b"))
+         (ds-u1 (dict32-fixture 3 (list 0 1) (list st-u1) "dsu1"))
          (ix1 (m/make-buf (bytes-u32 0) 0 4)) (e (m/empty-buf))
          ;; Forged dict arrays: wrong chunk root type, heterogeneous nested chunks, dict-of-dict chunk, dict with children.
          (bad-root (m/make-array (m/TUtf8) 1 0 e ix1 e (vec) (m/make-dict 1 (m/TInt 32 t) (vec i1) 2)))
@@ -1696,10 +1659,6 @@
                         (_ nil)))))
     (and sch-ok dcs-ok val-ok)))
 
-;; Helper: unwraps an Ok Array Result or raises.
-(def- ok-arr-r ((res (r/Result m/Array str))) -> m/Array
-  (match res ((r/Ok x) x) ((r/Err e) (error e))))
-
 ;; Helper: builds an n-level alternating Dict(Struct(...)) chain around a 1-row leaf with distinct ids.
 (def- mk-hop-chain ((n i64) (id i64) (leaf m/Array)) -> m/Array
   (if (fx<= n 0) leaf
@@ -1713,22 +1672,22 @@
 ;; conjunct (type, length, nulls, validity bitmap, plain vs dict, index signedness), and iterative walker continuation.
 (def- concat-same-array-deep-check? () -> bool
   (let* ((e (m/empty-buf))
-         (u-a (ok-arr-r (w/binary-array (m/TUtf8) (list "a") nil)))
-         (u-a2 (ok-arr-r (w/binary-array (m/TUtf8) (list "a") nil)))
-         (u-b (ok-arr-r (w/binary-array (m/TUtf8) (list "b") nil)))
-         (u-b2 (ok-arr-r (w/binary-array (m/TUtf8) (list "b") nil)))
-         (u-c (ok-arr-r (w/binary-array (m/TUtf8) (list "c") nil)))
-         (u-c2 (ok-arr-r (w/binary-array (m/TUtf8) (list "c") nil)))
-         (u-d (ok-arr-r (w/binary-array (m/TUtf8) (list "d") nil)))
-         (d-a1 (ok-arr-r (w/dict-array 1 (m/TInt 32 t) (list 0 0) nil (list u-a))))
-         (d-ab2 (ok-arr-r (w/dict-array 1 (m/TInt 32 t) (list 0 1) nil (list u-a u-b))))
-         (d-ac2 (ok-arr-r (w/dict-array 1 (m/TInt 32 t) (list 0 1) nil (list u-a2 u-c))))
-         (d-acd3 (ok-arr-r (w/dict-array 1 (m/TInt 32 t) (list 0 2) nil (list u-a2 u-c u-d))))
-         (d-acd3-same (ok-arr-r (w/dict-array 1 (m/TInt 32 t) (list 0 1) nil (list u-a2 u-c u-d))))
-         (d-abc3 (ok-arr-r (w/dict-array 1 (m/TInt 32 t) (list 0 2) nil (list u-a2 u-b2 u-c))))
-         (d-abc3-same (ok-arr-r (w/dict-array 1 (m/TInt 32 t) (list 0 1) nil (list u-a2 u-b2 u-c))))
-         (d-abd3 (ok-arr-r (w/dict-array 1 (m/TInt 32 t) (list 0 2) nil (list u-a2 u-b2 u-d))))
-         (d-db2 (ok-arr-r (w/dict-array 1 (m/TInt 32 t) (list 0 1) nil (list u-d u-b2))))
+         (u-a (th/ok-or-raise (w/binary-array (m/TUtf8) (list "a") nil)))
+         (u-a2 (th/ok-or-raise (w/binary-array (m/TUtf8) (list "a") nil)))
+         (u-b (th/ok-or-raise (w/binary-array (m/TUtf8) (list "b") nil)))
+         (u-b2 (th/ok-or-raise (w/binary-array (m/TUtf8) (list "b") nil)))
+         (u-c (th/ok-or-raise (w/binary-array (m/TUtf8) (list "c") nil)))
+         (u-c2 (th/ok-or-raise (w/binary-array (m/TUtf8) (list "c") nil)))
+         (u-d (th/ok-or-raise (w/binary-array (m/TUtf8) (list "d") nil)))
+         (d-a1 (th/ok-or-raise (w/dict-array 1 (m/TInt 32 t) (list 0 0) nil (list u-a))))
+         (d-ab2 (th/ok-or-raise (w/dict-array 1 (m/TInt 32 t) (list 0 1) nil (list u-a u-b))))
+         (d-ac2 (th/ok-or-raise (w/dict-array 1 (m/TInt 32 t) (list 0 1) nil (list u-a2 u-c))))
+         (d-acd3 (th/ok-or-raise (w/dict-array 1 (m/TInt 32 t) (list 0 2) nil (list u-a2 u-c u-d))))
+         (d-acd3-same (th/ok-or-raise (w/dict-array 1 (m/TInt 32 t) (list 0 1) nil (list u-a2 u-c u-d))))
+         (d-abc3 (th/ok-or-raise (w/dict-array 1 (m/TInt 32 t) (list 0 2) nil (list u-a2 u-b2 u-c))))
+         (d-abc3-same (th/ok-or-raise (w/dict-array 1 (m/TInt 32 t) (list 0 1) nil (list u-a2 u-b2 u-c))))
+         (d-abd3 (th/ok-or-raise (w/dict-array 1 (m/TInt 32 t) (list 0 2) nil (list u-a2 u-b2 u-d))))
+         (d-db2 (th/ok-or-raise (w/dict-array 1 (m/TInt 32 t) (list 0 1) nil (list u-d u-b2))))
          (d-emp (m/make-dict 1 (m/TInt 32 t) (vec) 0))
          ;; Multi-chunk prefix, dict-extends?, and concat-chunks divergence at chunks 0, 1, and 2.
          (pfx-ok (and (not (cc/same-prefix? (vec u-a u-b) (vec u-a2 u-c) 0 2))
@@ -1762,17 +1721,17 @@
                                          (if (null od) nil (fx= (len (m/dict-chunks od)) 3)))))
                         (_ nil))))
          ;; span-eq? tail bytes (len 2, 3, 6, 8) and same-bytes? buf-len mismatch.
-         (s-ab (ok-arr-r (w/binary-array (m/TUtf8) (list "ab") nil)))
-         (s-ac (ok-arr-r (w/binary-array (m/TUtf8) (list "ac") nil)))
-         (s-aa (ok-arr-r (w/binary-array (m/TUtf8) (list "aa") nil)))
-         (s-abc (ok-arr-r (w/binary-array (m/TUtf8) (list "abc") nil)))
-         (s-abd (ok-arr-r (w/binary-array (m/TUtf8) (list "abd") nil)))
-         (s-w1 (ok-arr-r (w/binary-array (m/TUtf8) (list "12345678") nil)))
-         (s-w2 (ok-arr-r (w/binary-array (m/TUtf8) (list "12345679") nil)))
-         (s-w3 (ok-arr-r (w/binary-array (m/TUtf8) (list "123456") nil)))
-         (s-w4 (ok-arr-r (w/binary-array (m/TUtf8) (list "123457") nil)))
-         (d-sab (ok-arr-r (w/dict-array 1 (m/TInt 32 t) (list 0) nil (list s-ab))))
-         (d-sac (ok-arr-r (w/dict-array 1 (m/TInt 32 t) (list 0) nil (list s-ac))))
+         (s-ab (th/ok-or-raise (w/binary-array (m/TUtf8) (list "ab") nil)))
+         (s-ac (th/ok-or-raise (w/binary-array (m/TUtf8) (list "ac") nil)))
+         (s-aa (th/ok-or-raise (w/binary-array (m/TUtf8) (list "aa") nil)))
+         (s-abc (th/ok-or-raise (w/binary-array (m/TUtf8) (list "abc") nil)))
+         (s-abd (th/ok-or-raise (w/binary-array (m/TUtf8) (list "abd") nil)))
+         (s-w1 (th/ok-or-raise (w/binary-array (m/TUtf8) (list "12345678") nil)))
+         (s-w2 (th/ok-or-raise (w/binary-array (m/TUtf8) (list "12345679") nil)))
+         (s-w3 (th/ok-or-raise (w/binary-array (m/TUtf8) (list "123456") nil)))
+         (s-w4 (th/ok-or-raise (w/binary-array (m/TUtf8) (list "123457") nil)))
+         (d-sab (th/ok-or-raise (w/dict-array 1 (m/TInt 32 t) (list 0) nil (list s-ab))))
+         (d-sac (th/ok-or-raise (w/dict-array 1 (m/TInt 32 t) (list 0) nil (list s-ac))))
          (bl1 (m/make-array (m/TInt 8 t) 1 0 e (m/make-buf "ab" 0 1) e (vec) nil))
          (bl2 (m/make-array (m/TInt 8 t) 1 0 e (m/make-buf "ab" 0 2) e (vec) nil))
          (span-ok (and (not (cc/same-array? s-ab s-ac)) (not (cc/same-array? s-ab s-aa))
@@ -1782,7 +1741,7 @@
                        (not (cc/dict-extends? (req-dict d-sab) (req-dict d-sac)))
                        (r/err-p (cc/concat-chunks (vec d-sab d-sac)))))
          ;; Isolated same-array? conjuncts: type, length, null count, validity bitmap, plain vs dict, index sign.
-         (t-bin (ok-arr-r (w/binary-array (m/TBinary) (list "ab") nil)))
+         (t-bin (th/ok-or-raise (w/binary-array (m/TBinary) (list "ab") nil)))
          (b8 (m/make-buf (cat (bytes-u32 1) (bytes-u32 2)) 0 8))
          (bm1 (m/make-buf (bytes-byte 1) 0 1))
          (bm2 (m/make-buf (bytes-byte 2) 0 1))
@@ -1791,12 +1750,12 @@
          (nc0 (m/make-array (m/TInt 32 t) 2 0 bm1 b8 e (vec) nil))
          (nc1 (m/make-array (m/TInt 32 t) 2 1 bm1 b8 e (vec) nil))
          (vb2 (m/make-array (m/TInt 32 t) 2 1 bm2 b8 e (vec) nil))
-         (i-v (ok-arr-r (w/int-array (m/TInt 32 t) (list 10 20) nil)))
-         (d-i32 (ok-arr-r (w/dict-array 1 (m/TInt 32 t) (list 0 1) nil (list i-v))))
+         (i-v (th/ok-or-raise (w/int-array (m/TInt 32 t) (list 10 20) nil)))
+         (d-i32 (th/ok-or-raise (w/dict-array 1 (m/TInt 32 t) (list 0 1) nil (list i-v))))
          (p-i32 (m/make-array (m/TInt 32 t) 2 0 e (m/array-b1 d-i32) e (vec) nil))
-         (d-s32 (ok-arr-r (w/dict-array 1 (m/TInt 32 t) (list 0 1) nil (list u-a u-b))))
-         (d-s32b (ok-arr-r (w/dict-array 1 (m/TInt 32 t) (list 0 1) nil (list u-a2 u-b2))))
-         (d-u32 (ok-arr-r (w/dict-array 1 (m/TInt 32 nil) (list 0 1) nil (list u-a u-b))))
+         (d-s32 (th/ok-or-raise (w/dict-array 1 (m/TInt 32 t) (list 0 1) nil (list u-a u-b))))
+         (d-s32b (th/ok-or-raise (w/dict-array 1 (m/TInt 32 t) (list 0 1) nil (list u-a2 u-b2))))
+         (d-u32 (th/ok-or-raise (w/dict-array 1 (m/TInt 32 nil) (list 0 1) nil (list u-a u-b))))
          (conj-ok (and (not (cc/same-array? s-ab t-bin))
                        (not (cc/same-array? len1 len2))
                        (not (cc/same-array? nc0 nc1))
@@ -1806,26 +1765,26 @@
                        (not (cc/same-array? d-s32 d-u32))
                        (not (cc/dict-extends? (req-dict d-s32) (req-dict d-u32)))))
          ;; Walker continuation (eq x y, eq dx dy, plain, distinct dict, nested) and push-arr-pairs stride.
-         (ix (ok-arr-r (w/int-array (m/TInt 32 t) (list 1 2) nil)))
-         (ix2 (ok-arr-r (w/int-array (m/TInt 32 t) (list 1 2) nil)))
-         (iy (ok-arr-r (w/int-array (m/TInt 32 t) (list 3 4) nil)))
+         (ix (th/ok-or-raise (w/int-array (m/TInt 32 t) (list 1 2) nil)))
+         (ix2 (th/ok-or-raise (w/int-array (m/TInt 32 t) (list 1 2) nil)))
+         (iy (th/ok-or-raise (w/int-array (m/TInt 32 t) (list 3 4) nil)))
          (sh-dc (req-dict d-i32))
          (da-sh1 (m/make-array (m/TInt 32 t) 2 0 e (m/array-b1 d-i32) e (vec) sh-dc))
          (da-sh2 (m/make-array (m/TInt 32 t) 2 0 e (m/array-b1 d-i32) e (vec) sh-dc))
-         (st-sub1 (ok-arr-r (w/struct-array (list ix) 2 nil)))
-         (st-sub2 (ok-arr-r (w/struct-array (list ix2) 2 nil)))
-         (walk-ok (and (not (cc/same-array? (ok-arr-r (w/struct-array (list ix iy) 2 nil))
-                                            (ok-arr-r (w/struct-array (list iy iy) 2 nil))))
-                       (not (cc/same-array? (ok-arr-r (w/struct-array (list ix ix) 2 nil))
-                                            (ok-arr-r (w/struct-array (list ix iy) 2 nil))))
-                       (not (cc/same-array? (ok-arr-r (w/struct-array (list ix ix) 2 nil))
-                                            (ok-arr-r (w/struct-array (list ix2 iy) 2 nil))))
-                       (not (cc/same-array? (ok-arr-r (w/struct-array (list da-sh1 ix) 2 nil))
-                                            (ok-arr-r (w/struct-array (list da-sh2 iy) 2 nil))))
-                       (not (cc/same-array? (ok-arr-r (w/struct-array (list d-s32 ix) 2 nil))
-                                            (ok-arr-r (w/struct-array (list d-s32b iy) 2 nil))))
-                       (not (cc/same-array? (ok-arr-r (w/struct-array (list st-sub1 ix) 2 nil))
-                                            (ok-arr-r (w/struct-array (list st-sub2 iy) 2 nil)))))))
+         (st-sub1 (th/ok-or-raise (w/struct-array (list ix) 2 nil)))
+         (st-sub2 (th/ok-or-raise (w/struct-array (list ix2) 2 nil)))
+         (walk-ok (and (not (cc/same-array? (th/ok-or-raise (w/struct-array (list ix iy) 2 nil))
+                                            (th/ok-or-raise (w/struct-array (list iy iy) 2 nil))))
+                       (not (cc/same-array? (th/ok-or-raise (w/struct-array (list ix ix) 2 nil))
+                                            (th/ok-or-raise (w/struct-array (list ix iy) 2 nil))))
+                       (not (cc/same-array? (th/ok-or-raise (w/struct-array (list ix ix) 2 nil))
+                                            (th/ok-or-raise (w/struct-array (list ix2 iy) 2 nil))))
+                       (not (cc/same-array? (th/ok-or-raise (w/struct-array (list da-sh1 ix) 2 nil))
+                                            (th/ok-or-raise (w/struct-array (list da-sh2 iy) 2 nil))))
+                       (not (cc/same-array? (th/ok-or-raise (w/struct-array (list d-s32 ix) 2 nil))
+                                            (th/ok-or-raise (w/struct-array (list d-s32b iy) 2 nil))))
+                       (not (cc/same-array? (th/ok-or-raise (w/struct-array (list st-sub1 ix) 2 nil))
+                                            (th/ok-or-raise (w/struct-array (list st-sub2 iy) 2 nil)))))))
     (and pfx-ok span-ok conj-ok walk-ok)))
 
 ;; Verifies 3-chunk schema checks, same-array-schema? walker/hop-depth/empty-second-side safety,
@@ -1834,18 +1793,18 @@
   (let* ((e (m/empty-buf))
          (ix1 (m/make-buf (bytes-u32 0) 0 4))
          (ix2 (m/make-buf (cat (bytes-u32 0) (bytes-u32 1)) 0 8))
-         (u1 (ok-arr-r (w/binary-array (m/TUtf8) (list "a" "b") nil)))
-         (u2 (ok-arr-r (w/binary-array (m/TUtf8) (list "x" "y") nil)))
-         (i1 (ok-arr-r (w/int-array (m/TInt 32 t) (list 1 2) nil)))
-         (i1b (ok-arr-r (w/int-array (m/TInt 32 t) (list 3 4) nil)))
-         (i64 (ok-arr-r (w/int-array (m/TInt 64 t) (list 1 2) nil)))
-         (i1-1a (ok-arr-r (w/int-array (m/TInt 32 t) (list 7) nil)))
-         (i1-1b (ok-arr-r (w/int-array (m/TInt 32 t) (list 8) nil)))
+         (u1 (th/ok-or-raise (w/binary-array (m/TUtf8) (list "a" "b") nil)))
+         (u2 (th/ok-or-raise (w/binary-array (m/TUtf8) (list "x" "y") nil)))
+         (i1 (th/ok-or-raise (w/int-array (m/TInt 32 t) (list 1 2) nil)))
+         (i1b (th/ok-or-raise (w/int-array (m/TInt 32 t) (list 3 4) nil)))
+         (i64 (th/ok-or-raise (w/int-array (m/TInt 64 t) (list 1 2) nil)))
+         (i1-1a (th/ok-or-raise (w/int-array (m/TInt 32 t) (list 7) nil)))
+         (i1-1b (th/ok-or-raise (w/int-array (m/TInt 32 t) (list 8) nil)))
          (li1 (mk-list1 i1)) (li2 (mk-list1 i1)) (lu1 (mk-list1 u1))
-         (du1 (ok-arr-r (w/dict-array 1 (m/TInt 32 t) (list 0 1) nil (list u1))))
-         (du2 (ok-arr-r (w/dict-array 1 (m/TInt 32 t) (list 0 1) nil (list u2))))
-         (du-u32 (ok-arr-r (w/dict-array 1 (m/TInt 32 nil) (list 0 1) nil (list u1))))
-         (du1-1 (ok-arr-r (w/dict-array 1 (m/TInt 32 t) (list 0) nil (list u1))))
+         (du1 (th/ok-or-raise (w/dict-array 1 (m/TInt 32 t) (list 0 1) nil (list u1))))
+         (du2 (th/ok-or-raise (w/dict-array 1 (m/TInt 32 t) (list 0 1) nil (list u2))))
+         (du-u32 (th/ok-or-raise (w/dict-array 1 (m/TInt 32 nil) (list 0 1) nil (list u1))))
+         (du1-1 (th/ok-or-raise (w/dict-array 1 (m/TInt 32 t) (list 0) nil (list u1))))
          ;; 1. 3-chunk heterogeneous dict (chunk 1 matches, chunk 2 mismatches) & start clamping/honoring.
          (bad-het3 (m/make-array (m/TList) 1 0 e ix1 e (vec) (m/make-dict 1 (m/TInt 32 t) (vec li1 li2 lu1) 3)))
          (c3-ok (and (not (rd/dict-chunks-schema-ok? (vec li1 li2 lu1) (m/TList) 0))
@@ -1865,14 +1824,14 @@
          (ds63b (m/make-array (m/TStruct) 1 0 e ix1 e (vec) (m/make-dict 50 (m/TInt 32 t) (vec (dump-struct-arr 63 i1-1b)) 1)))
          (ds65a (dump-struct-arr 32 (m/make-array (m/TStruct) 1 0 e ix1 e (vec) (m/make-dict 51 (m/TInt 32 t) (vec (dump-struct-arr 32 i1-1a)) 1))))
          (ds65b (dump-struct-arr 32 (m/make-array (m/TStruct) 1 0 e ix1 e (vec) (m/make-dict 51 (m/TInt 32 t) (vec (dump-struct-arr 32 i1-1b)) 1))))
-         (sch-ok (and (not (rd/same-array-schema? (ok-arr-r (w/struct-array (list i1 u1) 2 nil))
-                                                  (ok-arr-r (w/struct-array (list i64 u1) 2 nil))))
-                      (not (rd/same-array-schema? (ok-arr-r (w/struct-array (list u1 i1) 2 nil))
-                                                  (ok-arr-r (w/struct-array (list u1 i64) 2 nil))))
-                      (not (rd/same-array-schema? (ok-arr-r (w/struct-array (list (ok-arr-r (w/struct-array (list i1) 2 nil)) i1) 2 nil))
-                                                  (ok-arr-r (w/struct-array (list (ok-arr-r (w/struct-array (list i1b) 2 nil)) i64) 2 nil))))
-                      (not (rd/same-array-schema? (ok-arr-r (w/struct-array (list du1 i1) 2 nil))
-                                                  (ok-arr-r (w/struct-array (list du2 i64) 2 nil))))
+         (sch-ok (and (not (rd/same-array-schema? (th/ok-or-raise (w/struct-array (list i1 u1) 2 nil))
+                                                  (th/ok-or-raise (w/struct-array (list i64 u1) 2 nil))))
+                      (not (rd/same-array-schema? (th/ok-or-raise (w/struct-array (list u1 i1) 2 nil))
+                                                  (th/ok-or-raise (w/struct-array (list u1 i64) 2 nil))))
+                      (not (rd/same-array-schema? (th/ok-or-raise (w/struct-array (list (th/ok-or-raise (w/struct-array (list i1) 2 nil)) i1) 2 nil))
+                                                  (th/ok-or-raise (w/struct-array (list (th/ok-or-raise (w/struct-array (list i1b) 2 nil)) i64) 2 nil))))
+                      (not (rd/same-array-schema? (th/ok-or-raise (w/struct-array (list du1 i1) 2 nil))
+                                                  (th/ok-or-raise (w/struct-array (list du2 i64) 2 nil))))
                       (not (rd/same-array-schema? du1 du-u32))
                       (not (rd/same-array-schema? du1 bad-emp))
                       (r/err-p (rd/validate-tree d-nemp 0))
@@ -1901,20 +1860,20 @@
                       (r/ok-p (rd/validate-tree (dump-struct-arr 64 i1-1a) 0))
                       (r/err-p (rd/validate-tree (dump-struct-arr 65 i1-1a) 0))))
          ;; 4. Writer collect-dicts-loop ([p,q] then [p], [p] then [p,q], [p,q] then [p,r]) & dict-plan multi-chunk file.
-         (up (ok-arr-r (w/binary-array (m/TUtf8) (list "p") nil)))
-         (uq (ok-arr-r (w/binary-array (m/TUtf8) (list "q") nil)))
-         (ur (ok-arr-r (w/binary-array (m/TUtf8) (list "r") nil)))
-         (in-pq (ok-arr-r (w/dict-array 10 (m/TInt 32 t) (list 0 1) nil (list up uq))))
-         (in-p (ok-arr-r (w/dict-array 10 (m/TInt 32 t) (list 0 0) nil (list up))))
-         (in-pr (ok-arr-r (w/dict-array 10 (m/TInt 32 t) (list 0 1) nil (list up ur))))
-         (in-pqr (ok-arr-r (w/dict-array 10 (m/TInt 32 t) (list 0 2) nil (list up uq ur))))
-         (in-prq (ok-arr-r (w/dict-array 10 (m/TInt 32 t) (list 0 2) nil (list up ur uq))))
-         (oc-pq (ok-arr-r (w/struct-array (list in-pq) 2 nil)))
-         (oc-p (ok-arr-r (w/struct-array (list in-p) 2 nil)))
-         (oc-pr (ok-arr-r (w/struct-array (list in-pr) 2 nil)))
-         (out-qp (ok-arr-r (w/dict-array 20 (m/TInt 32 t) (list 0 1 2 3) nil (list oc-pq oc-p))))
-         (out-pq (ok-arr-r (w/dict-array 20 (m/TInt 32 t) (list 0 1 2 3) nil (list oc-p oc-pq))))
-         (out-bad (ok-arr-r (w/dict-array 20 (m/TInt 32 t) (list 0 1 2 3) nil (list oc-pq oc-pr))))
+         (up (th/ok-or-raise (w/binary-array (m/TUtf8) (list "p") nil)))
+         (uq (th/ok-or-raise (w/binary-array (m/TUtf8) (list "q") nil)))
+         (ur (th/ok-or-raise (w/binary-array (m/TUtf8) (list "r") nil)))
+         (in-pq (th/ok-or-raise (w/dict-array 10 (m/TInt 32 t) (list 0 1) nil (list up uq))))
+         (in-p (th/ok-or-raise (w/dict-array 10 (m/TInt 32 t) (list 0 0) nil (list up))))
+         (in-pr (th/ok-or-raise (w/dict-array 10 (m/TInt 32 t) (list 0 1) nil (list up ur))))
+         (in-pqr (th/ok-or-raise (w/dict-array 10 (m/TInt 32 t) (list 0 2) nil (list up uq ur))))
+         (in-prq (th/ok-or-raise (w/dict-array 10 (m/TInt 32 t) (list 0 2) nil (list up ur uq))))
+         (oc-pq (th/ok-or-raise (w/struct-array (list in-pq) 2 nil)))
+         (oc-p (th/ok-or-raise (w/struct-array (list in-p) 2 nil)))
+         (oc-pr (th/ok-or-raise (w/struct-array (list in-pr) 2 nil)))
+         (out-qp (th/ok-or-raise (w/dict-array 20 (m/TInt 32 t) (list 0 1 2 3) nil (list oc-pq oc-p))))
+         (out-pq (th/ok-or-raise (w/dict-array 20 (m/TInt 32 t) (list 0 1 2 3) nil (list oc-p oc-pq))))
+         (out-bad (th/ok-or-raise (w/dict-array 20 (m/TInt 32 t) (list 0 1 2 3) nil (list oc-pq oc-pr))))
          (in-fld (m/make-field "k" t (m/TUtf8) (m/make-dictenc 10 (m/TInt 32 t) nil) (vec) nil))
          (out-fld (m/make-field "o" t (m/TStruct) (m/make-dictenc 20 (m/TInt 32 t) nil) (vec in-fld) nil))
          (sc-out (m/make-schema (vec out-fld) nil))
@@ -1929,10 +1888,6 @@
                      (r/err-p (w/write-file sc-in (list (m/make-batch 2 (vec in-pq) (vec 0)) (m/make-batch 2 (vec in-pr) (vec 0))) (w/default-options)))
                      (r/err-p (w/write-file sc-in (list (m/make-batch 2 (vec in-pq) (vec 0)) (m/make-batch 2 (vec in-prq) (vec 0))) (w/default-options))))))
     (and c3-ok sch-ok val-ok wr-ok)))
-
-;; Helper: builds a list containing n copies of array a.
-(def- repeat-arr ((n i64) (a m/Array) (acc (list m/Array))) -> (list m/Array)
-  (if (fx<= n 0) acc (repeat-arr (fx- n 1) a (cons a acc))))
 
 ;; Helper: compares dumped text of every batch in two lists in lockstep.
 (def- batches-dump-eq? ((xs (list m/Batch)) (ys (list m/Batch))) -> bool
@@ -1955,22 +1910,22 @@
 ;; rejection when concat-chunks is bypassed (already-written outer dict and 2-column shared dict id).
 (def- dict-plan-and-shared-walker-check? () -> bool
   (let* ((e (m/empty-buf))
-         (u-a (ok-arr-r (w/binary-array (m/TUtf8) (list "a") nil)))
-         (u-a2 (ok-arr-r (w/binary-array (m/TUtf8) (list "a") nil)))
-         (u-b (ok-arr-r (w/binary-array (m/TUtf8) (list "b") nil)))
-         (u-c (ok-arr-r (w/binary-array (m/TUtf8) (list "c") nil)))
-         (u-d (ok-arr-r (w/binary-array (m/TUtf8) (list "d") nil)))
+         (u-a (th/ok-or-raise (w/binary-array (m/TUtf8) (list "a") nil)))
+         (u-a2 (th/ok-or-raise (w/binary-array (m/TUtf8) (list "a") nil)))
+         (u-b (th/ok-or-raise (w/binary-array (m/TUtf8) (list "b") nil)))
+         (u-c (th/ok-or-raise (w/binary-array (m/TUtf8) (list "c") nil)))
+         (u-d (th/ok-or-raise (w/binary-array (m/TUtf8) (list "d") nil)))
          ;; 1. Shared-Dict positive continuation in same-array-work and concat-chunks over rebuilt outer chunks.
-         (in-ab (ok-arr-r (w/dict-array 10 (m/TInt 32 t) (list 0 1) nil (list u-a u-b))))
+         (in-ab (th/ok-or-raise (w/dict-array 10 (m/TInt 32 t) (list 0 1) nil (list u-a u-b))))
          (sh-in (req-dict in-ab))
          (da1 (m/make-array (m/TUtf8) 2 0 e (m/array-b1 in-ab) e (vec) sh-in))
          (da2 (m/make-array (m/TUtf8) 2 0 e (m/array-b1 in-ab) e (vec) sh-in))
          (da3 (m/make-array (m/TUtf8) 1 0 e (m/make-buf (bytes-u32 0) 0 4) e (vec) sh-in))
-         (st1 (ok-arr-r (w/struct-array (list da1) 2 nil)))
-         (st2 (ok-arr-r (w/struct-array (list da2) 2 nil)))
-         (st3 (ok-arr-r (w/struct-array (list da3) 1 nil)))
-         (out1 (ok-arr-r (w/dict-array 20 (m/TInt 32 t) (list 1) nil (list st1))))
-         (out2 (ok-arr-r (w/dict-array 20 (m/TInt 32 t) (list 2 1) nil (list st2 st3))))
+         (st1 (th/ok-or-raise (w/struct-array (list da1) 2 nil)))
+         (st2 (th/ok-or-raise (w/struct-array (list da2) 2 nil)))
+         (st3 (th/ok-or-raise (w/struct-array (list da3) 1 nil)))
+         (out1 (th/ok-or-raise (w/dict-array 20 (m/TInt 32 t) (list 1) nil (list st1))))
+         (out2 (th/ok-or-raise (w/dict-array 20 (m/TInt 32 t) (list 2 1) nil (list st2 st3))))
          (sh-ok (and (cc/same-array? da1 da2)
                      (cc/same-array? st1 st2)
                      (match (cc/concat-chunks (vec out1 out2))
@@ -1982,11 +1937,11 @@
                        (_ nil))))
          ;; 2. Valid 70-field wide struct passes validate-tree, validate-tree-full, and w/dict-array;
          ;;    also pin dict-chunks-schema-ok? negative-start clamp (< -len) and validate-dict-chunks bounds/tree checks.
-         (i1 (ok-arr-r (w/int-array (m/TInt 32 t) (list 1 2) nil)))
-         (i1b (ok-arr-r (w/int-array (m/TInt 32 t) (list 3 4) nil)))
+         (i1 (th/ok-or-raise (w/int-array (m/TInt 32 t) (list 1 2) nil)))
+         (i1b (th/ok-or-raise (w/int-array (m/TInt 32 t) (list 3 4) nil)))
          (li1 (mk-list1 i1)) (li2 (mk-list1 i1))
-         (s70a (ok-arr-r (w/struct-array (repeat-arr 70 i1 nil) 2 nil)))
-         (s70b (ok-arr-r (w/struct-array (repeat-arr 70 i1b nil) 2 nil)))
+         (s70a (th/ok-or-raise (w/struct-array (th/rep-list i1 70 nil) 2 nil)))
+         (s70b (th/ok-or-raise (w/struct-array (th/rep-list i1b 70 nil) 2 nil)))
          (n15 (m/make-array (m/TNull) 1500000000 1500000000 e e e (vec) nil))
          (u-rev (m/make-array (m/TUtf8) 1 0 e (m/make-buf (cat (bytes-u32 2) (bytes-u32 0)) 0 8)
                               (m/make-buf "ab" 0 2) (vec) nil))
@@ -2000,14 +1955,14 @@
          ;; 3. Stream dict-plan replacement round-trips (divergence at chunk 1 and chunk 0, equal and longer len)
          ;;    plus delta-only size bound confirming extending stream dictionaries emit deltas rather than full copies.
          (sc-d (w/schema (list (w/dict-field "v" (m/TUtf8) (m/TInt 32 t) 1 t nil)) nil))
-         (d-ab (ok-arr-r (w/dict-array 1 (m/TInt 32 t) (list 0 1) nil (list u-a u-b))))
-         (d-ac (ok-arr-r (w/dict-array 1 (m/TInt 32 t) (list 0 1) nil (list u-a2 u-c))))
-         (d-acd (ok-arr-r (w/dict-array 1 (m/TInt 32 t) (list 1 2) nil (list u-a2 u-c u-d))))
-         (d-cb (ok-arr-r (w/dict-array 1 (m/TInt 32 t) (list 0 1) nil (list u-c u-b))))
-         (d-cbd (ok-arr-r (w/dict-array 1 (m/TInt 32 t) (list 0 2) nil (list u-c u-b u-d))))
-         (big-u (ok-arr-r (w/binary-array (m/TUtf8) (list (rep "x" 2048)) nil)))
-         (d-b0 (ok-arr-r (w/dict-array 1 (m/TInt 32 t) (list 0) nil (list big-u))))
-         (d-b1 (ok-arr-r (w/dict-array 1 (m/TInt 32 t) (list 0 1) nil (list big-u u-c))))
+         (d-ab (th/ok-or-raise (w/dict-array 1 (m/TInt 32 t) (list 0 1) nil (list u-a u-b))))
+         (d-ac (th/ok-or-raise (w/dict-array 1 (m/TInt 32 t) (list 0 1) nil (list u-a2 u-c))))
+         (d-acd (th/ok-or-raise (w/dict-array 1 (m/TInt 32 t) (list 1 2) nil (list u-a2 u-c u-d))))
+         (d-cb (th/ok-or-raise (w/dict-array 1 (m/TInt 32 t) (list 0 1) nil (list u-c u-b))))
+         (d-cbd (th/ok-or-raise (w/dict-array 1 (m/TInt 32 t) (list 0 2) nil (list u-c u-b u-d))))
+         (big-u (th/ok-or-raise (w/binary-array (m/TUtf8) (list (th/rep "x" 2048)) nil)))
+         (d-b0 (th/ok-or-raise (w/dict-array 1 (m/TInt 32 t) (list 0) nil (list big-u))))
+         (d-b1 (th/ok-or-raise (w/dict-array 1 (m/TInt 32 t) (list 0 1) nil (list big-u u-c))))
          (b-ab (m/make-batch 2 (vec d-ab) (vec 0)))
          (b-ac (m/make-batch 2 (vec d-ac) (vec 0)))
          (b-acd (m/make-batch 2 (vec d-acd) (vec 0)))
@@ -2026,17 +1981,17 @@
                           (_ nil)))
                        (_ nil))))
          ;; 4. collect-dicts arm 2 rejection unmasked from concat-chunks (already-written outer dict & 2-col batch).
-         (up (ok-arr-r (w/binary-array (m/TUtf8) (list "p") nil)))
-         (uq (ok-arr-r (w/binary-array (m/TUtf8) (list "q") nil)))
-         (ur (ok-arr-r (w/binary-array (m/TUtf8) (list "r") nil)))
-         (in-p (ok-arr-r (w/dict-array 11 (m/TInt 32 t) (list 0) nil (list up))))
-         (in-pq (ok-arr-r (w/dict-array 11 (m/TInt 32 t) (list 0) nil (list up uq))))
-         (in-pr (ok-arr-r (w/dict-array 11 (m/TInt 32 t) (list 0) nil (list up ur))))
-         (oc-p (ok-arr-r (w/struct-array (list in-p) 1 nil)))
-         (oc-pq (ok-arr-r (w/struct-array (list in-pq) 1 nil)))
-         (oc-pr (ok-arr-r (w/struct-array (list in-pr) 1 nil)))
-         (ow-b1 (ok-arr-r (w/dict-array 21 (m/TInt 32 t) (list 0 1) nil (list oc-pq oc-p))))
-         (ow-b2 (ok-arr-r (w/dict-array 21 (m/TInt 32 t) (list 0 1) nil (list oc-pq oc-pr))))
+         (up (th/ok-or-raise (w/binary-array (m/TUtf8) (list "p") nil)))
+         (uq (th/ok-or-raise (w/binary-array (m/TUtf8) (list "q") nil)))
+         (ur (th/ok-or-raise (w/binary-array (m/TUtf8) (list "r") nil)))
+         (in-p (th/ok-or-raise (w/dict-array 11 (m/TInt 32 t) (list 0) nil (list up))))
+         (in-pq (th/ok-or-raise (w/dict-array 11 (m/TInt 32 t) (list 0) nil (list up uq))))
+         (in-pr (th/ok-or-raise (w/dict-array 11 (m/TInt 32 t) (list 0) nil (list up ur))))
+         (oc-p (th/ok-or-raise (w/struct-array (list in-p) 1 nil)))
+         (oc-pq (th/ok-or-raise (w/struct-array (list in-pq) 1 nil)))
+         (oc-pr (th/ok-or-raise (w/struct-array (list in-pr) 1 nil)))
+         (ow-b1 (th/ok-or-raise (w/dict-array 21 (m/TInt 32 t) (list 0 1) nil (list oc-pq oc-p))))
+         (ow-b2 (th/ok-or-raise (w/dict-array 21 (m/TInt 32 t) (list 0 1) nil (list oc-pq oc-pr))))
          (sc-ow (w/schema (list (w/dict-field "o" (m/TStruct) (m/TInt 32 t) 21 t
                                               (list (w/dict-field "k" (m/TUtf8) (m/TInt 32 t) 11 t nil))))
                           nil))

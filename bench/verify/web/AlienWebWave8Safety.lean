@@ -27,12 +27,10 @@ private theorem hasPrefix_iff (pre s : List Char) : hasPrefix pre s = true ↔ p
   | cons x xs ih =>
     cases s with
     | nil =>
-      constructor
-      · intro h; cases h
+      constructor; (. intro h; cases h)
       · rintro ⟨t, ht⟩; cases ht
     | cons y ys =>
-      simp only [hasPrefix, Bool.and_eq_true, beq_iff_eq]
-      constructor
+      simp only [hasPrefix, Bool.and_eq_true, beq_iff_eq]; constructor
       · rintro ⟨rfl, h⟩; rcases (ih ys).mp h with ⟨t, ht⟩; exact ⟨t, by simp [ht]⟩
       · rintro ⟨t, ht⟩; cases ht; exact ⟨rfl, (ih _).mpr ⟨t, rfl⟩⟩
 def schemeAllowed (u : List Char) : Bool := (hasPrefix "/".toList u && !hasPrefix "//".toList u) || hasPrefix "https://".toList u || hasPrefix "http://".toList u
@@ -122,17 +120,13 @@ theorem diff_ops_wellformed (n : ModelTree) (s : Snapshot) : treeOk n → snapOk
     intro r hr; unfold treeOk treeOkB at hn; simp only [Bool.and_eq_true, List.all_eq_true] at hn; have hro := hn.2 r hr; unfold regionOkB at hro; simp only [Bool.and_eq_true] at hro; exact ⟨hro.1.1.1.1, hro.1.1.2⟩
   have hallB : n.regions.all (fun r => liveTags.contains r.tag && r.attrs.all (attrOkB defaultSchema r.tag)) = true := by
     rw [List.all_eq_true]; intro r hr; simp only [Bool.and_eq_true]; exact hall r hr
-  unfold diff; split
-  · intro op hop; simp only [Patch.ops, List.mem_singleton] at hop; subst hop; exact hallB
+  unfold diff; split; (. intro op hop; simp only [Patch.ops, List.mem_singleton] at hop; subst hop; exact hallB)
   · split
     · intro op hop; simp [Patch.ops] at hop
     · split
       · intro op hop; simp only [Patch.ops, List.mem_filterMap] at hop
         rcases hop with ⟨⟨ro, rn⟩, hmem, hsome⟩
-        have hrn := (List.of_mem_zip hmem).2
-        have hok := hall rn hrn
-        split at hsome
-        · cases hsome
+        have hrn := (List.of_mem_zip hmem).2; have hok := hall rn hrn; split at hsome; (. cases hsome)
         · split at hsome <;> cases hsome
           · exact ⟨List.contains_iff_mem.mp hok.1, hok.2⟩
           · exact ⟨List.contains_iff_mem.mp hok.1, hok.2⟩
@@ -144,30 +138,23 @@ theorem frag_tags_closed (f : Frag) : fragOk f → ∀ t ∈ tags f, t ∈ liveT
 theorem attr_no_event_handler (sch : Schema) (tag : Tag) (a : Attr) : attrOk sch tag a → ¬ ("on".toList <+: lower (attrName a)) := by
   intro ha hp; unfold attrOk attrOkB at ha; dsimp only at ha; rw [(hasPrefix_iff _ _).mpr hp] at ha; cases ha
 theorem attr_url_sink_ok (sch : Schema) (tag : Tag) (n u : List Char) : attrOk sch tag (.url n u) → (n, tag) ∈ urlSinks ∧ schemeAllowed u = true := by
-  intro ha; unfold attrOk attrOkB at ha; dsimp only at ha
-  split at ha
-  · cases ha
+  intro ha; unfold attrOk attrOkB at ha; dsimp only at ha; split at ha; (. cases ha)
   · simp only [Bool.and_eq_true] at ha; exact ⟨List.contains_iff_mem.mp ha.1.1.1, ha.1.1.2⟩
 theorem attr_never_reserved (sch : Schema) (tag : Tag) (a : Attr) : attrOk sch tag a → ¬ (isFramework a = true) → lower (attrName a) ∉ reservedAttrs ∧ ¬ ("data-lv-".toList <+: lower (attrName a)) := by
-  intro ha hnf; unfold attrOk attrOkB at ha; dsimp only at ha
-  split at ha
-  · cases ha
+  intro ha hnf; unfold attrOk attrOkB at ha; dsimp only at ha; split at ha; (. cases ha)
   · cases a with
     | plain _ _ => simp only [Bool.and_eq_true, Bool.not_eq_true'] at ha; exact ⟨fun hm => by rw [List.contains_iff_mem.mpr hm] at ha; exact Bool.false_ne_true ha.1.symm, fun hp => by have h := (hasPrefix_iff _ _).mpr hp; rw [ha.2] at h; cases h⟩
     | url _ _ => simp only [Bool.and_eq_true, Bool.not_eq_true'] at ha; exact ⟨fun hm => by rw [List.contains_iff_mem.mpr hm] at ha; exact Bool.false_ne_true ha.1.2.symm, fun hp => by have h := (hasPrefix_iff _ _).mpr hp; rw [ha.2] at h; cases h⟩
     | fw _ _ => simp [isFramework] at hnf
 theorem framework_attr_in_schema (sch : Schema) (tag : Tag) (a : Attr) : attrOk sch tag a → isFramework a = true → inSchema sch a ∧ isWrapper tag = true := by
-  intro ha hfw; unfold attrOk attrOkB at ha; dsimp only at ha
-  split at ha
-  · cases ha
+  intro ha hfw; unfold attrOk attrOkB at ha; dsimp only at ha; split at ha; (. cases ha)
   · cases a with
     | plain _ _ | url _ _ => simp [isFramework] at hfw
     | fw _ _ => simp only [Bool.and_eq_true] at ha; exact ⟨List.contains_iff_mem.mp ha.1, ha.2⟩
 theorem structural_ids_exact (n : ModelTree) : treeOk n → ∀ e ∈ elems (render n), hasFrameworkId e ↔ structural n e := by
   intro _ e he
   have hiff : e.hasFwId = e.isStruct := by
-    unfold elems render at he; simp only [List.mem_cons, List.mem_flatMap] at he
-    cases he with
+    unfold elems render at he; simp only [List.mem_cons, List.mem_flatMap] at he; cases he with
     | inl h => subst h; rfl
     | inr h =>
       rcases h with ⟨⟨r, i⟩, _, hr⟩
@@ -186,8 +173,7 @@ theorem children_canonical (n : ModelTree) : treeOk n → ∀ p c, parentOf (ren
   intro hn p c hp; unfold treeOk treeOkB at hn; simp only [Bool.and_eq_true, List.all_eq_true] at hn; unfold parentOf at hp
   split at hp
   · rename_i hc
-    unfold render at hc; simp only [List.mem_cons, List.mem_flatMap] at hc
-    cases hc with
+    unfold render at hc; simp only [List.mem_cons, List.mem_flatMap] at hc; cases hc with
     | inl hroot => subst hroot; simp at hp
     | inr hreg =>
       rcases hreg with ⟨⟨r, i⟩, hri, hmem⟩
@@ -201,16 +187,12 @@ theorem children_canonical (n : ModelTree) : treeOk n → ∀ p c, parentOf (ren
         | inl hse => subst hse; simp at hp; subst hp; exact hso.1.1.1.2
         | inr hst =>
           rcases List.mem_map.mp hst with ⟨⟨nd, k⟩, hndk, rfl⟩
-          have hndm := mem_of_zipIdx s.frag.nodes 1 nd k hndk
-          simp at hp; subst hp; exact hso.2 nd hndm
+          have hndm := mem_of_zipIdx s.frag.nodes 1 nd k hndk; simp at hp; subst hp; exact hso.2 nd hndm
   · cases hp
 theorem patch_bounded (n : ModelTree) (s : Snapshot) (p : Patch) : treeOk n → snapOk s → budgetPatch s n = p → p = .resync ∨ (p.ops.length ≤ maxOps ∧ framedBytes p ≤ maxPatchBytes) := by
-  intro _ _ hp; subst hp; unfold budgetPatch
-  split
+  intro _ _ hp; subst hp; unfold budgetPatch; split
   · rename_i h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h; exact Or.inr h
-  · split
-    · rename_i h2; exact Or.inr ⟨by simp [Patch.ops, maxOps], h2⟩
-    · exact Or.inl rfl
+  . split; (. rename_i h2; exact Or.inr (.intro (by simp [Patch.ops, maxOps]) h2)); (. exact Or.inl rfl)
 private theorem list_map_if_false {α : Type} (xs : List α) (p : α → Bool) (f : α → α) (hp : ∀ x ∈ xs, p x = false) : xs.map (fun x => if p x then f x else x) = xs := by
   induction xs with
   | nil => rfl
@@ -273,29 +255,20 @@ private theorem applyOps_region_list (d : Dom) (os ns : List Region) (hk : os.ma
 private theorem applyModel_diff_eq (o n : ModelTree) (ho : treeOk o) : applyModel (diff (snapOf o) n) (domOf o) = some (domOf n) := by
   have hnd : noDupNats (o.regions.map Region.key) = true := by
     unfold treeOk treeOkB at ho; simp only [Bool.and_eq_true] at ho; exact ho.1.2
-  unfold diff snapOf
-  split
-  · simp [applyModel, applyOps, applyOneOp, domOf]
+  unfold diff snapOf; split; (. simp [applyModel, applyOps, applyOneOp, domOf])
   · split
     · rename_i heq; have hre : o.regions = n.regions := beq_iff_eq.mp heq; simp [applyModel, applyOps, domOf, hre]
     · split
       · rename_i hk; unfold applyModel; exact applyOps_region_list (domOf o) o.regions n.regions (beq_iff_eq.mp hk) hnd rfl
       · simp [applyModel, applyOps, applyOneOp, domOf]
 private theorem applyModel_budget_eq (o n : ModelTree) (ho : treeOk o) (hres : budgetPatch (snapOf o) n ≠ .resync) : applyModel (budgetPatch (snapOf o) n) (domOf o) = some (domOf n) := by
-  unfold budgetPatch at hres ⊢
-  split
-  · exact applyModel_diff_eq o n ho
+  unfold budgetPatch at hres |-; split; (. exact applyModel_diff_eq o n ho)
   · rename_i h1
-    rw [ite_eq_right_iff.mpr (fun h => absurd h h1)] at hres
-    split
-    · simp [applyModel, applyOps, applyOneOp, domOf]
-    · rename_i h2
-      rw [ite_eq_right_iff.mpr (fun h => absurd h h2)] at hres; exact absurd rfl hres
+    rw [ite_eq_right_iff.mpr (fun h => absurd h h1)] at hres; split; (. simp [applyModel, applyOps, applyOneOp, domOf])
+    . rename_i h2; rw [ite_eq_right_iff.mpr (fun h => absurd h h2)] at hres; exact absurd rfl hres
 theorem diff_applies (o n : ModelTree) : treeOk o → treeOk n → budgetPatch (snapOf o) n ≠ .resync → ∃ d, applyModel (budgetPatch (snapOf o) n) (domOf o) = some d := fun ho _ hres => ⟨domOf n, applyModel_budget_eq o n ho hres⟩
 theorem diff_dom_equiv (o n : ModelTree) (d : Dom) : treeOk o → treeOk n → applyModel (budgetPatch (snapOf o) n) (domOf o) = some d → domEquiv d (domOf n) := by
-  intro ho _ hmap
-  by_cases hres : budgetPatch (snapOf o) n = .resync
-  · rw [hres] at hmap; simp [applyModel] at hmap
+  intro ho _ hmap; by_cases hres : budgetPatch (snapOf o) n = .resync; (. rw [hres] at hmap; simp [applyModel] at hmap)
   · rw [applyModel_budget_eq o n ho hres] at hmap; cases hmap; rfl
 theorem cross_region_move_full_update (o n : ModelTree) : treeOk n → movedAcrossRegions (snapOf o) n → ∃ f, (diff (snapOf o) n).ops = [.region n.topKey f] := by intro _ hm; unfold movedAcrossRegions at hm; unfold diff; rw [hm]; exact ⟨n.regions, rfl⟩
 structure LiveCfg where (maxSessions : Nat) (maxAnon : Nat) (maxAnonBytes : Nat) (maxTotal : Nat) (maxPerTenant : Nat) (maxPerPrincipal : Nat) (maxInflight : Nat) (maxWaiters : Nat) (liveSubQueueFrames : Nat) (liveMaxSubs : Nat) (liveMaxRecords : Nat) (laneWindow : Nat) (liveAttachWindow : Nat) (liveRevokeWindow : Nat) deriving DecidableEq
@@ -376,8 +349,7 @@ private theorem find_updateEntry_same (es : List RegEntry) (k : Nat) (f : RegEnt
   induction es with
   | nil => rfl
   | cons e es ih =>
-    unfold updateEntry; simp only [List.map_cons, List.find?_cons]
-    by_cases h : (e.key == k) = true
+    unfold updateEntry; simp only [List.map_cons, List.find?_cons]; by_cases h : (e.key == k) = true
     · simp only [h, ↓reduceIte, hk e, Option.map_some]
     · simp only [Bool.eq_false_iff.mpr h, Bool.false_eq_true, ↓reduceIte]; exact ih
 private theorem joinWaiter_props (cfg : LiveCfg) (rg : RegState) (k w : Nat) : (joinWaiter cfg rg k w).target k = rg.target k ∧ (joinWaiter cfg rg k w).reply ∈ [.joined, .timeout, .expired, .refused] ∧ ((joinWaiter cfg rg k w).reply = .refused → cfg.maxWaiters ≤ (waiters rg k).length ∨ rg.draining = true) := by
@@ -388,9 +360,7 @@ private theorem joinWaiter_props (cfg : LiveCfg) (rg : RegState) (k w : Nat) : (
     unfold RegState.target RegState.entry; rw [find_updateEntry_same _ _ _ (fun e => by split <;> rfl)]
     cases rg.entries.find? (fun e => e.key == k) with | none => rfl | some e => simp only [Option.map_some, Option.getD_some]; split <;> rfl
 theorem fence_timeout_not_retired (cfg : LiveCfg) (rg rg' : RegState) (k d : Nat) : regStep cfg rg (.fence k d) = rg' → rg'.reply = .fenced → sessionQuiesced rg' k ∧ writersQuiesced rg' k := by
-  intro hs hr; subst hs; dsimp only [regStep, regStepCore] at hr ⊢
-  split at hr
-  · cases hr
+  intro hs hr; subst hs; dsimp only [regStep, regStepCore] at hr |-; split at hr; (. cases hr)
   · split at hr
     · unfold joinWaiter at hr; split at hr <;> cases hr
     · split at hr
@@ -413,32 +383,17 @@ theorem fence_joins_retirement (cfg : LiveCfg) (rg : RegState) (k : Nat) (m : Re
 theorem no_replacement_while_retiring (cfg : LiveCfg) (rg : RegState) (k : Nat) (req : ReserveReq) : retiring rg k → req.key = k → (regStep cfg rg (.reserve req)).reply ≠ .reserved := by
   intro hret hk; subst hk; dsimp only [regStep, regStepCore]
   have hret1 : ((regTick rg).entry req.key).retiring = true := by unfold RegState.entry; rw [(regTick_fields rg).1]; exact hret
-  rw [hret1]; simp only [↓reduceIte]
-  split
-  · simp
-  · unfold joinWaiter; split <;> simp
+  rw [hret1]; simp only [reduceIte]; split; (. simp); (. unfold joinWaiter; split <;> simp)
 private theorem updateEntry_regInv (cfg : LiveCfg) (rg : RegState) (k : Nat) (f : RegEntry → RegEntry) (hinv : regInv cfg rg) (hcore : ∀ e, (f e).anon = e.anon ∧ (f e).bytes = e.bytes ∧ (f e).tenant = e.tenant ∧ (f e).principal = e.principal) (hret_f : ∀ e ∈ rg.entries, e.anon = true → (f e).retiring = false) (hi : ∀ e ∈ rg.entries, (f e).inflight ≤ cfg.maxInflight) (hw : ∀ e ∈ rg.entries, (f e).waiters.length ≤ cfg.maxWaiters) : regInv cfg { rg with entries := updateEntry rg.entries k f } := by
   have hpres : ∀ es : List RegEntry, (anonEntries (updateEntry es k f)).length = (anonEntries es).length ∧ sumBytes (anonEntries (updateEntry es k f)) = sumBytes (anonEntries es) ∧ sumBytes (updateEntry es k f) = sumBytes es ∧ (∀ t, ((updateEntry es k f).filter (fun e => !e.anon && e.tenant == t)).length = (es.filter (fun e => !e.anon && e.tenant == t)).length) ∧ (∀ pr, ((updateEntry es k f).filter (fun e => !e.anon && e.principal == pr)).length = (es.filter (fun e => !e.anon && e.principal == pr)).length) := by
     intro es; induction es with
     | nil => simp [updateEntry, anonEntries, sumBytes]
     | cons e es ih =>
       rcases hcore e with ⟨ha, hb, ht, hp⟩
-      have hia : (if e.key == k then f e else e).anon = e.anon := by
-        split
-        · exact ha
-        · rfl
-      have hib : (if e.key == k then f e else e).bytes = e.bytes := by
-        split
-        · exact hb
-        · rfl
-      have hit : (if e.key == k then f e else e).tenant = e.tenant := by
-        split
-        · exact ht
-        · rfl
-      have hip : (if e.key == k then f e else e).principal = e.principal := by
-        split
-        · exact hp
-        · rfl
+      have hia : (if e.key == k then f e else e).anon = e.anon := by split; (. exact ha); (. rfl)
+      have hib : (if e.key == k then f e else e).bytes = e.bytes := by split; (. exact hb); (. rfl)
+      have hit : (if e.key == k then f e else e).tenant = e.tenant := by split; (. exact ht); (. rfl)
+      have hip : (if e.key == k then f e else e).principal = e.principal := by split; (. exact hp); (. rfl)
       refine ⟨?_, ?_, ?_, ?_, ?_⟩
       · unfold anonEntries updateEntry at ih ⊢; simp only [List.map_cons, List.filter_cons, hia]
         cases e.anon with | false => exact ih.1 | true => simp only [↓reduceIte, List.length_cons, ih.1]
@@ -453,36 +408,23 @@ private theorem updateEntry_regInv (cfg : LiveCfg) (rg : RegState) (k : Nat) (f 
   have hpr := hpres rg.entries
   refine ⟨by simp [updateEntry, h1], by rw [hpr.1]; exact h2, by rw [hpr.2.1]; exact h3, by rw [hpr.2.2.1]; exact h4, fun t => by rw [hpr.2.2.2.1 t]; exact h5 t, fun pr => by rw [hpr.2.2.2.2 pr]; exact h6 pr, ?_, ?_, ?_, h9⟩
   · intro e he; rcases List.mem_map.mp he with ⟨x, hx, rfl⟩
-    split
-    · exact hi x hx
-    · exact h7 x hx
+    split; (. exact hi x hx); (. exact h7 x hx)
   · intro e he; rcases List.mem_map.mp he with ⟨x, hx, rfl⟩
-    split
-    · exact hw x hx
-    · exact h8 x hx
+    split; (. exact hw x hx); (. exact h8 x hx)
   · intro e he hae; rcases List.mem_map.mp he with ⟨x, hx, rfl⟩
     by_cases hkx : (x.key == k) = true
-    · simp only [hkx, ↓reduceIte] at hae ⊢
-      rw [(hcore x).1] at hae; exact hret_f x hx hae
-    · simp only [Bool.eq_false_iff.mpr hkx, Bool.false_eq_true, ↓reduceIte] at hae ⊢
-      exact hret x hx hae
+    . simp only [hkx, reduceIte] at hae |-; rw [(hcore x).1] at hae; exact hret_f x hx hae
+    . simp only [Bool.eq_false_iff.mpr hkx, Bool.false_eq_true, reduceIte] at hae |-; exact hret x hx hae
 private theorem joinWaiter_inv (cfg : LiveCfg) (rg : RegState) (k w : Nat) (h : regInv cfg rg) : regInv cfg (joinWaiter cfg rg k w) := by
-  unfold joinWaiter; split
-  · exact h
+  unfold joinWaiter; split; (. exact h)
   · refine updateEntry_regInv cfg rg k (fun e => if e.waiters.length < cfg.maxWaiters then { e with waiters := e.waiters ++ [w] } else e) h
       (fun e => by split <;> exact ⟨rfl, rfl, rfl, rfl⟩)
       (fun e he ha => by split <;> exact h.2.2.2.2.2.2.2.2.1 e he ha)
       (fun e he => by split <;> exact h.2.2.2.2.2.2.1 e he) ?_
-    intro e he
-    split
-    · rename_i hlt; simp; omega
-    · exact h.2.2.2.2.2.2.2.1 e he
+    intro e he; split; (. rename_i hlt; simp; omega); (. exact h.2.2.2.2.2.2.2.1 e he)
 theorem registry_inv_preserved (cfg : LiveCfg) (rg : RegState) (m : RegMsg) : regInv cfg rg → regInv cfg (regStep cfg rg m) := by
-  intro hinv
-  have ht : regInv cfg (regTick rg) := by unfold regTick; split <;> exact hinv
-  dsimp only [regStep, regStepCore]
-  split
-  · exact ht
+  intro hinv; have ht : regInv cfg (regTick rg) := by unfold regTick; split <;> exact hinv
+  dsimp only [regStep, regStepCore]; split; (. exact ht)
   · cases m with
     | tick => exact ht
     | quiesceSess k =>
@@ -494,8 +436,7 @@ theorem registry_inv_preserved (cfg : LiveCfg) (rg : RegState) (m : RegMsg) : re
         (fun _ => ⟨rfl, rfl, rfl, rfl⟩) (fun e he ha => ht.2.2.2.2.2.2.2.2.1 e he ha)
         (fun e he => ht.2.2.2.2.2.2.1 e he) (fun e he => ht.2.2.2.2.2.2.2.1 e he)
     | fence k d =>
-      dsimp only; split
-      · exact joinWaiter_inv cfg (regTick rg) k k ht
+      dsimp only; split; (. exact joinWaiter_inv cfg (regTick rg) k k ht)
       · split
         · exact updateEntry_regInv cfg (regTick rg) k (fun e => { e with retiring := !e.anon }) ht
             (fun _ => ⟨rfl, rfl, rfl, rfl⟩) (fun _ _ ha => by simp [ha])
@@ -504,8 +445,7 @@ theorem registry_inv_preserved (cfg : LiveCfg) (rg : RegState) (m : RegMsg) : re
             (fun _ => ⟨rfl, rfl, rfl, rfl⟩) (fun _ _ ha => by simp [ha])
             (fun e he => ht.2.2.2.2.2.2.1 e he) (fun e he => ht.2.2.2.2.2.2.2.1 e he)
     | reserve req =>
-      dsimp only; split
-      · exact joinWaiter_inv cfg (regTick rg) req.key req.key ht
+      dsimp only; split; (. exact joinWaiter_inv cfg (regTick rg) req.key req.key ht)
       · split
         · exact ht
         · split
@@ -524,23 +464,20 @@ theorem registry_inv_preserved (cfg : LiveCfg) (rg : RegState) (m : RegMsg) : re
               | true => simp; exact h5 t
               | false =>
                 rw [hr] at hten; simp only [Bool.false_eq_true, false_or] at hten; simp only [List.filter_cons, Bool.not_false, Bool.true_and]
-                by_cases hte : (req.tenant == t) = true
-                · rw [beq_iff_eq.mp hte] at hten ⊢; simp; omega
+                by_cases hte : (req.tenant == t) = true; (. rw [beq_iff_eq.mp hte] at hten |-; simp; omega)
                 · simp [Bool.eq_false_iff.mpr hte]; exact h5 t
             · intro pr; cases hr : req.anon with
               | true => simp; exact h6 pr
               | false =>
                 rw [hr] at hpri; simp only [Bool.false_eq_true, false_or] at hpri; simp only [List.filter_cons, Bool.not_false, Bool.true_and]
-                by_cases hpe : (req.principal == pr) = true
-                · rw [beq_iff_eq.mp hpe] at hpri ⊢; simp; omega
+                by_cases hpe : (req.principal == pr) = true; (. rw [beq_iff_eq.mp hpe] at hpri |-; simp; omega)
                 · simp [Bool.eq_false_iff.mpr hpe]; exact h6 pr
             · intro e he; cases List.mem_cons.mp he with | inl h => subst h; exact Nat.zero_le _ | inr h => exact h7 e h
             · intro e he; cases List.mem_cons.mp he with | inl h => subst h; exact Nat.zero_le _ | inr h => exact h8 e h
             · intro e he hae; cases List.mem_cons.mp he with | inl h => subst h; rfl | inr h => exact hret e h hae
           · exact ht
     | call k c =>
-      dsimp only; split
-      · exact joinWaiter_inv cfg (regTick rg) k c.ref ht
+      dsimp only; split; (. exact joinWaiter_inv cfg (regTick rg) k c.ref ht)
       · split
         · exact updateEntry_regInv cfg (regTick rg) k (fun e => { e with outstanding := e.outstanding.filter (fun y => y != c.ref) }) ht
             (fun _ => ⟨rfl, rfl, rfl, rfl⟩) (fun e he ha => ht.2.2.2.2.2.2.2.2.1 e he ha)
@@ -550,14 +487,10 @@ theorem registry_inv_preserved (cfg : LiveCfg) (rg : RegState) (m : RegMsg) : re
               (fun e => by split <;> exact ⟨rfl, rfl, rfl, rfl⟩)
               (fun e he ha => by split <;> exact ht.2.2.2.2.2.2.2.2.1 e he ha) ?_
               (fun e he => by split <;> exact ht.2.2.2.2.2.2.2.1 e he)
-            intro e he
-            split
-            · rename_i hlt; simp; omega
-            · exact ht.2.2.2.2.2.2.1 e he
+            intro e he; split; (. rename_i hlt; simp; omega); (. exact ht.2.2.2.2.2.2.1 e he)
           · exact ht
     | done k g r =>
-      dsimp only; split
-      · exact ht
+      dsimp only; split; (. exact ht)
       · exact updateEntry_regInv cfg (regTick rg) k (fun x => { x with inflight := x.inflight - 1, outstanding := x.outstanding.filter (fun y => y != r) }) ht
           (fun _ => ⟨rfl, rfl, rfl, rfl⟩) (fun e he ha => ht.2.2.2.2.2.2.2.2.1 e he ha)
           (fun e he => by have := ht.2.2.2.2.2.2.1 e he; simp; omega) (fun e he => ht.2.2.2.2.2.2.2.1 e he)
@@ -575,21 +508,18 @@ theorem anon_never_blocks_auth (cfg : LiveCfg) (rg : RegState) (req : ReserveReq
   have ha_eq := anonEntries_all_anon rg.entries hall; have hfilt := filter_nonanon_nil rg.entries hall
   have hnr : (rg.entry req.key).retiring = false := by
     unfold RegState.entry; cases hf : rg.entries.find? (fun e => e.key == req.key) with
-    | none => rfl
-    | some e => have hm := List.mem_of_find?_eq_some hf; exact hret e hm (hall e hm)
+    | none => rfl | some e => have hm := List.mem_of_find?_eq_some hf; exact hret e hm (hall e hm)
   rcases regTick_fields rg with ⟨hen, hdr, hnw⟩; dsimp only [regStep, regStepCore]
   have hdlf : ¬ ((RegMsg.reserve req).deadline < (regTick rg).now) := by dsimp [RegMsg.deadline]; rw [hnw]; omega
   rw [ite_eq_right_iff.mpr (fun h => absurd h hdlf)]
   have hnr1 : ((regTick rg).entry req.key).retiring = false := by unfold RegState.entry; rw [hen]; exact hnr
-  rw [hnr1, hdr, Bool.eq_false_iff.mpr hnd]
-  have hbne : (req.bytes == 0) = false := by simp; omega
+  rw [hnr1, hdr, Bool.eq_false_iff.mpr hnd]; have hbne : (req.bytes == 0) = false := by simp; omega
   have hok : reserveOk cfg (regTick rg) req = true := by
     unfold reserveOk; rw [hen, hfilt, hfilt, hna]; simp only [Bool.and_eq_true, Bool.not_false, Bool.true_or, Bool.false_or, decide_eq_true_eq, List.length_nil]; rw [← ha_eq]; exact ⟨⟨⟨⟨by omega, by omega⟩, trivial⟩, hten⟩, hpri⟩
   simp [hbne, hok]
 theorem forward_fail_rolls_back (cfg : LiveCfg) (rg rg' : RegState) (k : Nat) (c : CallReq) : regStep cfg rg (.call k c) = rg' → forwardFailed rg' c → (rg'.entry k).inflight = (rg.entry k).inflight ∧ c.ref ∉ outstanding rg' k := by
   intro hs hff; subst hs; dsimp only [regStep, regStepCore, forwardFailed] at hff ⊢; have hent := (regTick_fields rg).1
-  split at hff
-  · cases hff
+  split at hff; (. cases hff)
   · split at hff
     · unfold joinWaiter at hff; split at hff <;> cases hff
     · split at hff
@@ -604,12 +534,10 @@ theorem forward_fail_rolls_back (cfg : LiveCfg) (rg rg' : RegState) (k : Nat) (c
           cases rg.entries.find? (fun e => e.key == k) with | none => simp [defaultEntry] | some e => simp only [Option.map_some, Option.getD_some, List.mem_filter, bne_iff_ne]; intro h; exact h.2 rfl
       · split at hff <;> cases hff
 theorem stale_done_ignored (cfg : LiveCfg) (rg : RegState) (k g r : Nat) : (g ≠ genOf rg k ∨ r ∉ outstanding rg k) → (regStep cfg rg (.done k g r)).entry k = rg.entry k := by
-  intro hst; dsimp only [regStep, regStepCore]; have hent := (regTick_fields rg).1
-  split
+  intro hst; dsimp only [regStep, regStepCore]; have hent := (regTick_fields rg).1; split
   · unfold RegState.entry; rw [hent]
   · have hcond : (g != ((regTick rg).entry k).gen || !(((regTick rg).entry k).outstanding.contains r)) = true := by
-      unfold RegState.entry; rw [hent]; simp only [Bool.or_eq_true, bne_iff_ne, Bool.not_eq_true']
-      cases hst with
+      unfold RegState.entry; rw [hent]; simp only [Bool.or_eq_true, bne_iff_ne, Bool.not_eq_true']; cases hst with
       | inl h => exact Or.inl h
       | inr h => right; cases hc : ((rg.entries.find? (fun e => e.key == k)).getD (defaultEntry k)).outstanding.contains r with
         | false => rfl | true => exact absurd (List.contains_iff_mem.mp hc) h
@@ -621,29 +549,14 @@ theorem expired_call_no_effect (cfg : LiveCfg) (rg : RegState) (m : RegMsg) : rg
 theorem tick_not_starved (cfg : LiveCfg) (rg : RegState) (m : RegMsg) : regInv cfg rg → rg.now ≥ rg.nextTick → (regStep cfg rg m).nextTick > rg.now := by
   intro _ hge; dsimp only [regStep, regStepCore]
   have hnt : (regTick rg).nextTick > rg.now := by unfold regTick; rw [ite_eq_left_iff.mpr (fun h => absurd hge h)]; simp
-  split
-  · exact hnt
+  split; (. exact hnt)
   · cases m with
     | tick | quiesceSess _ | quiesceWriters _ => exact hnt
-    | fence _ _ =>
-      dsimp only
-      split
-      · unfold joinWaiter; split <;> exact hnt
-      · split <;> exact hnt
+    | fence _ _ => dsimp only; split; (. unfold joinWaiter; split <;> exact hnt); (. split <;> exact hnt)
     | reserve _ =>
-      dsimp only
-      split
-      · unfold joinWaiter; split <;> exact hnt
-      · split
-        · exact hnt
-        · split <;> exact hnt
+      dsimp only; split; (. unfold joinWaiter; split <;> exact hnt); (. split; (. exact hnt); (. split <;> exact hnt))
     | call _ _ =>
-      dsimp only
-      split
-      · unfold joinWaiter; split <;> exact hnt
-      · split
-        · exact hnt
-        · split <;> exact hnt
+      dsimp only; split; (. unfold joinWaiter; split <;> exact hnt); (. split; (. exact hnt); (. split <;> exact hnt))
     | done _ _ _ => dsimp only; split <;> exact hnt
 inductive AttachCase where | fresh | replay | resync deriving DecidableEq
 structure AttachReq where (sub : LiveSub) (case : AttachCase) deriving DecidableEq
@@ -815,10 +728,8 @@ private theorem updateEntry_inflight_ge (es : List RegEntry) (k k' : Nat) (f : R
   induction es with
   | nil => exact Nat.le_refl _
   | cons e es ih =>
-    unfold updateEntry; simp only [List.map_cons, List.find?_cons]
-    by_cases h1 : (e.key == k) = true
-    · simp only [h1, ↓reduceIte, hk e]
-      cases (e.key == k') with | false => exact ih | true => exact hi e
+    unfold updateEntry; simp only [List.map_cons, List.find?_cons]; by_cases h1 : (e.key == k) = true
+    . simp only [h1, reduceIte, hk e]; cases (e.key == k') with | false => exact ih | true => exact hi e
     · simp only [Bool.eq_false_iff.mpr h1, Bool.false_eq_true, ↓reduceIte]
       cases (e.key == k') with | false => exact ih | true => exact Nat.le_refl _
 private theorem map_preserves_uniq_id (xs : List LiveSub) (f : LiveSub → LiveSub) (hid : ∀ s, (f s).itemId = s.itemId) (huniq : ∀ s₁ ∈ xs, ∀ s₂ ∈ xs, s₁.itemId = s₂.itemId → s₁ = s₂) : ∀ s₁ ∈ xs.map f, ∀ s₂ ∈ xs.map f, s₁.itemId = s₂.itemId → s₁ = s₂ := by
@@ -900,8 +811,7 @@ private theorem sysStep_preserves_inv (cfg : LiveCfg) (sys : Sys) (m : SysMsg) (
       rcases hdel op sub hm.1 with ⟨r0, hl, hrst, hpub, hgr⟩; exact ⟨r0, by rw [lookup_tomb_ne _ _ _ hm.2]; exact hl, hrst, hpub, hgr⟩
     · simp only [List.mem_filter, bne_iff_ne] at hm
       cases List.mem_cons.mp hc' with
-      | inl h => subst h; exact hm.2
-      | inr h => exact hret c' h op sub hm.1
+      | inl h => subst h; exact hm.2 | inr h => exact hret c' h op sub hm.1
     · rcases List.mem_filter.mp hs with ⟨hsm, hne⟩; rcases hsub s hsm with ⟨hok, r0, hl⟩
       exact ⟨hok, r0, by rw [lookup_tomb_ne _ _ _ (bne_iff_ne.mp hne)]; exact hl⟩
   | streamRevoke q =>
@@ -923,18 +833,12 @@ private theorem sysStep_preserves_inv (cfg : LiveCfg) (sys : Sys) (m : SysMsg) (
   | laneAck c seq _ =>
     dsimp only [sysStep]; refine ⟨hdel, hret, hsub, huniq, hcore, hlane, hq, fun s hs => ?_⟩
     rcases List.mem_map.mp hs with ⟨x, hx, rfl⟩
-    split
-    · cases x.outstanding with
-      | none => exact hsess x hx
-      | some lc =>
-        dsimp only
-        split <;> exact hsess x hx
+    split; (. cases x.outstanding with | none => exact hsess x hx | some lc => dsimp only; split <;> exact hsess x hx)
     · exact hsess x hx
   | queueCall k ref =>
     dsimp only [sysStep]; split
     · rename_i hlt; refine ⟨hdel, hret, hsub, huniq, hcore, hlane, fun k' => ?_, hsess⟩
-      unfold queuedCalls at hlt ⊢; simp only [List.lookup_cons]
-      by_cases hk : (k' == k) = true
+      unfold queuedCalls at hlt |-; simp only [List.lookup_cons]; by_cases hk : (k' == k) = true
       · rw [beq_iff_eq.mp hk]; simp only [beq_self_eq_true, Option.getD_some, List.length_cons]; omega
       · simp [Bool.eq_false_iff.mpr hk]; exact hq k'
     · exact ⟨hdel, hret, hsub, huniq, hcore, hlane, hq, hsess⟩
@@ -970,8 +874,7 @@ private theorem sysStep_preserves_inv (cfg : LiveCfg) (sys : Sys) (m : SysMsg) (
   | sessMsg sid msg =>
     dsimp only [sysStep]; refine ⟨hdel, hret, hsub, huniq, hcore, hlane, hq, fun s hs => ?_⟩
     rcases List.mem_map.mp hs with ⟨x, hx, rfl⟩; split
-    · rename_i h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h; simp; omega
-    · exact hsess x hx
+    (. rename_i h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h; simp; omega); (. exact hsess x hx)
   | addSess s =>
     dsimp only [sysStep]; split
     · rename_i hlt; simp only [Bool.and_eq_true, decide_eq_true_eq] at hlt
@@ -999,8 +902,7 @@ private theorem sysStep_preserves_inv (cfg : LiveCfg) (sys : Sys) (m : SysMsg) (
         · exact ⟨hdel, hret, hsub, huniq, hcore, hlane, hq, hsess⟩
     · exact ⟨hdel, hret, hsub, huniq, hcore, hlane, hq, hsess⟩
   | regOp rm =>
-    dsimp only [sysStep]
-    cases rm with
+    dsimp only [sysStep]; cases rm with
     | tick | fence _ _ | done _ _ _ | quiesceSess _ | quiesceWriters _ => exact ⟨hdel, hret, hsub, huniq, hcore, hlane, hq, hsess⟩
     | call k c =>
       dsimp only
@@ -1017,11 +919,8 @@ private theorem sysStep_preserves_inv (cfg : LiveCfg) (sys : Sys) (m : SysMsg) (
             exact updateEntry_inflight_ge _ _ _ _ (fun _ => rfl) (fun _ => Nat.le_refl _)
           · split
             · unfold RegState.entry; rw [hent]
-              refine updateEntry_inflight_ge _ _ _ _ (fun e => by split <;> rfl) ?_
-              intro e
-              split
-              · exact Nat.le_succ _
-              · exact Nat.le_refl _
+              (refine updateEntry_inflight_ge _ _ _ _ (fun e => by split <;> rfl) ?_); intro e; split
+              (. exact Nat.le_succ _); (. exact Nat.le_refl _)
             · unfold RegState.entry; rw [hent]; exact Nat.le_refl _
     | reserve req =>
       dsimp only; split
@@ -1047,10 +946,7 @@ private theorem reachable_inv (cfg : LiveCfg) (sys : Sys) (hr : Reachable cfg sy
   induction hr with
   | init =>
     refine ⟨?_, ?_, ?_, ?_, ⟨Nat.zero_le _, Nat.zero_le _⟩, ⟨Nat.zero_le _, Nat.zero_le _, Nat.zero_le _, Nat.zero_le _⟩, fun _ => Nat.zero_le _, ?_⟩
-    · intro _ _ h; cases h
-    · intro _ h; cases h
-    · intro _ h; cases h
-    · intro _ h; cases h
+    (. intro _ _ h; cases h); (. intro _ h; cases h); (. intro _ h; cases h); (. intro _ h; cases h)
     · intro _ h; cases h
   | step sys m _ ih => exact sysStep_preserves_inv cfg sys m ih
 private theorem retired_monotone (cfg : LiveCfg) (sys sys' : Sys) (c : Chan) (hs : Steps cfg sys sys') (hc : c ∈ sys.retiredChans) : c ∈ sys'.retiredChans := by
@@ -1058,41 +954,33 @@ private theorem retired_monotone (cfg : LiveCfg) (sys sys' : Sys) (c : Chan) (hs
   | refl => exact hc
   | step s₂ m _ ih =>
     cases m with
-    | tombstone c' => exact List.mem_cons_of_mem _ ih
-    | register r => dsimp only [sysStep]; split <;> exact ih
+    | tombstone c' => exact List.mem_cons_of_mem _ ih | register r => dsimp only [sysStep]; split <;> exact ih
     | subscribe sub =>
       dsimp only [sysStep]; split
       · cases s₂.records.lookup sub.grant.chan with
-        | none => exact ih
-        | some _ => dsimp only; split <;> exact ih
+        | none => exact ih | some _ => dsimp only; split <;> exact ih
       · exact ih
     | publish op =>
       dsimp only [sysStep]; cases s₂.records.lookup op.chan with
-      | none => exact ih
-      | some _ => dsimp only; split <;> exact ih
+      | none => exact ih | some _ => dsimp only; split <;> exact ih
     | deliver op sub =>
       dsimp only [sysStep]; split
       · cases s₂.records.lookup op.chan with
-        | none => exact ih
-        | some _ => dsimp only; split <;> exact ih
+        | none => exact ih | some _ => dsimp only; split <;> exact ih
       · exact ih
     | streamRevoke q => dsimp only [sysStep]; split <;> exact ih
     | forwardAttach q => dsimp only [sysStep]; split <;> exact ih
-    | laneApply _ _ => dsimp only [sysStep]; split <;> exact ih
-    | laneAck _ _ _ => exact ih
+    | laneApply _ _ => dsimp only [sysStep]; split <;> exact ih | laneAck _ _ _ => exact ih
     | queueCall _ _ => dsimp only [sysStep]; split <;> exact ih
     | enqueueCoreLane => dsimp only [sysStep]; split <;> exact ih
     | enqueueCoreSess => dsimp only [sysStep]; split <;> exact ih
     | enqueueLaneCtrl => dsimp only [sysStep]; split <;> exact ih
-    | enqueueLaneFrame => dsimp only [sysStep]; split <;> exact ih
-    | pushControl _ _ => exact ih
-    | sessMsg _ _ => exact ih
-    | addSess _ => dsimp only [sysStep]; split <;> exact ih
+    | enqueueLaneFrame => dsimp only [sysStep]; split <;> exact ih | pushControl _ _ => exact ih
+    | sessMsg _ _ => exact ih | addSess _ => dsimp only [sysStep]; split <;> exact ih
     | attach a =>
       dsimp only [sysStep]; split
       · cases s₂.records.lookup a.sub.grant.chan with
-        | none => exact ih
-        | some _ => dsimp only; split <;> exact ih
+        | none => exact ih | some _ => dsimp only; split <;> exact ih
       · exact ih
     | regOp rm => dsimp only [sysStep]; cases rm <;> first | exact ih | (dsimp only; split <;> exact ih)
 private theorem steps_reachable (cfg : LiveCfg) (sys sys' : Sys) (hr : Reachable cfg sys) (hs : Steps cfg sys sys') : Reachable cfg sys' := by
@@ -1105,19 +993,15 @@ theorem retired_never_delivers (cfg : LiveCfg) (sys sys' : Sys) (c : Chan) : Rea
 theorem writer_scan_bounded (cfg : LiveCfg) (sys : Sys) : Reachable cfg sys → ∀ sub ∈ liveSubs sys, (framesQueued sys sub).length ≤ cfg.liveSubQueueFrames ∧ (controlQueued sys sub).length ≤ 4 := by
   intro hr sub hs
   rcases ((reachable_inv cfg sys hr).2.2.1 sub hs).1 with ⟨h1, h2, h3, h4⟩
-  refine ⟨h1, ?_⟩
-  unfold controlQueued; simp; omega
+  refine (.intro h1 ?_); unfold controlQueued; simp; omega
 theorem control_coalesced (cfg : LiveCfg) (sys : Sys) : Reachable cfg sys → ∀ sub ∈ liveSubs sys, (resyncQueued sys sub).length ≤ 1 ∧ (revokedQueued sys sub).length ≤ 1 ∧ (stopQueued sys sub).length ≤ 2 := by
   intro hr sub hs; have ho := ((reachable_inv cfg sys hr).2.2.1 sub hs).1; exact ⟨ho.2.1, ho.2.2.1, ho.2.2.2⟩
 theorem batch_fits_keeping_up (cfg : LiveCfg) (sys : Sys) (sub : LiveSub) (b : LiveOp) : Reachable cfg sys → cfgValid cfg → sub ∈ liveSubs sys → keepsUp sys sub → b.ops.length ≤ maxOps → b.bytes ≤ maxPatchBytes → laneCreditsAdmit sys b → (publishStep cfg sys b).gapped sub = false ∧ (framesQueued (publishStep cfg sys b) sub).length ≤ cfg.liveSubQueueFrames := by
   intro hr hcfg hsub hku _ _ hcred
   rcases hcred with ⟨r, hlk, hact, _, _⟩
-  have hinv := reachable_inv cfg sys hr
-  have hsubOk := (hinv.2.2.1 sub hsub).1
+  have hinv := reachable_inv cfg sys hr; have hsubOk := (hinv.2.2.1 sub hsub).1
   have huniq : ∀ s ∈ sys.subs, s.itemId = sub.itemId → s = sub := fun s hs heq => hinv.2.2.2.1 s hs sub hsub heq
-  refine ⟨?_, hsubOk.1⟩
-  dsimp only [publishStep, sysStep, Sys.gapped]; rw [hlk]; dsimp only
-  split
+  refine (.intro ?_ hsubOk.1); dsimp only [publishStep, sysStep, Sys.gapped]; rw [hlk]; dsimp only; split
   · have hfg : ∀ xs : List LiveSub, (∀ s ∈ xs, s.itemId = sub.itemId → s = sub) →
         (((xs.map (fun (s : LiveSub) => if s.grant.chan == b.chan then
           if s.frames.length < cfg.liveSubQueueFrames then { s with frames := s.frames ++ [b] } else { s with gapped := true }
@@ -1131,11 +1015,9 @@ theorem batch_fits_keeping_up (cfg : LiveCfg) (sys : Sys) (sub : LiveSub) (b : L
           split
           · split <;> rfl
           · rfl
-        rw [hidi]
-        by_cases hid : (x.itemId == sub.itemId) = true
+        rw [hidi]; by_cases hid : (x.itemId == sub.itemId) = true
         · have hx : x = sub := hxs x (List.mem_cons_self ..) (beq_iff_eq.mp hid)
-          subst hx; simp only [hid, Option.map_some, Option.getD_some]
-          split
+          subst hx; simp only [hid, Option.map_some, Option.getD_some]; split
           · have hlt : x.frames.length < cfg.liveSubQueueFrames := by rw [hku.1]; have := hcfg.1; omega
             simp [hlt, hku.2]
           · exact hku.2
@@ -1146,28 +1028,24 @@ theorem batch_fits_keeping_up (cfg : LiveCfg) (sys : Sys) (sub : LiveSub) (b : L
       intro xs hxs; induction xs with
       | nil => rfl
       | cons x xs ih =>
-        simp only [List.find?_cons]
-        by_cases hid : (x.itemId == sub.itemId) = true
+        simp only [List.find?_cons]; by_cases hid : (x.itemId == sub.itemId) = true
         · have hx := hxs x (List.mem_cons_self ..) (beq_iff_eq.mp hid); subst hx; simp [hku.2]
         · simp only [Bool.eq_false_iff.mpr hid]; exact ih (fun s hs => hxs s (List.mem_cons_of_mem _ hs))
     exact hfg sys.subs huniq
 theorem stream_revoke_quiesces (cfg : LiveCfg) (sys sys' : Sys) (q : Nat) : Reachable cfg sys → sysStep cfg sys (.streamRevoke q) = sys' → ∀ sub ∈ liveSubs sys, sub ∉ liveSubs sys' → writerAlive sys' sub → ¬ (sub.acked = true) → sub ∈ quiesceSet sys' (recordOf sys sub) := by
   intro hr hstep sub hsub hnot hal hnack
   rcases ((reachable_inv cfg sys hr).2.2.1 sub hsub).2 with ⟨r, hlk⟩
-  subst hstep; dsimp only [sysStep] at hnot ⊢
-  split at hnot
+  subst hstep; dsimp only [sysStep] at hnot |-; split at hnot
   · rename_i hlt
     rw [ite_eq_left_iff.mpr (fun h => absurd hlt h)]
     have hqeq : sub.itemId = q := by
       cases h : (sub.itemId == q) with
       | true => exact beq_iff_eq.mp h
       | false =>
-        exfalso; apply hnot; unfold liveSubs; simp only [List.mem_filter]
-        exact ⟨hsub, by simp [bne, h]⟩
+        exfalso; apply hnot; unfold liveSubs; simp only [List.mem_filter]; exact (.intro hsub (by simp [bne, h]))
     unfold quiesceSet recordOf; dsimp only
     rw [lookup_map_quiesce sys.records sub.grant.chan (fun c r => (sys.subs.filter (fun s => s.itemId == q) |>.filter (fun s => s.grant.chan == c && s.alive && !s.acked)) ++ r.quiesce), hlk]
-    simp only [Option.map_some]
-    apply List.mem_append_left
+    simp only [Option.map_some]; apply List.mem_append_left
     simp only [List.mem_filter, Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true']
     exact ⟨⟨hsub, hqeq⟩, ⟨⟨trivial, hal⟩, Bool.eq_false_iff.mpr hnack⟩⟩
   · exact absurd hsub hnot
@@ -1178,8 +1056,7 @@ theorem lane_mailbox_bounded (cfg : LiveCfg) (sys : Sys) : Reachable cfg sys →
   intro hr _; rcases (reachable_inv cfg sys hr).2.2.2.2.2.1 with ⟨h1, h2, h3, h4⟩
   unfold liveLaneMbox; simp only [List.length_append]; omega
 theorem revoke_window_separate (cfg : LiveCfg) (sys : Sys) (q : Nat) : Reachable cfg sys → (fwdAttaches sys).length = cfg.liveAttachWindow → (fwdRevokes sys).length < cfg.liveRevokeWindow → ∃ sys', sysStep cfg sys (.streamRevoke q) = sys' ∧ forwarded sys' q := by
-  intro _ _ hlt
-  refine ⟨sysStep cfg sys (.streamRevoke q), rfl, ?_⟩
+  intro _ _ hlt; refine (.intro (sysStep cfg sys (.streamRevoke q)) (.intro rfl ?_))
   dsimp only [sysStep, forwarded, fwdRevokes] at hlt ⊢; rw [ite_eq_left_iff.mpr (fun h => absurd hlt h)]; exact List.mem_cons_self ..
 theorem lane_ack_recovers (cfg : LiveCfg) (sys sys' : Sys) (s : LiveSess) (c : LaneCall) : Reachable cfg sys → outstandingSess sys s = some c → c.callSeq ≤ laneDequeued sys (chanOf s) → sysStep cfg sys (.laneAck (chanOf s) (laneDequeued sys (chanOf s)) (laneStatus sys (chanOf s))) = sys' → outstandingSess sys' s = none ∧ appliedCount sys' (chanOf s) = appliedCount sys (chanOf s) := by
   intro _ hout hle hstep; subst hstep; refine ⟨?_, rfl⟩; dsimp only [outstandingSess, sysStep] at hout ⊢
@@ -1241,8 +1118,7 @@ theorem mint_live_anchors (st st' : AttachState) (g : Grant) (ten s : Nat) : min
   intro hm hle _ _; unfold mintLive at hm; split at hm
   · cases hm; unfold attach brokerSeq
     have hmem : (g.chan :: st.activeChans).contains g.chan = true := List.contains_iff_mem.mpr (List.mem_cons_self ..)
-    have hle' : ¬ (s > max s ((st.seqs.lookup g.chan).getD 0)) := by omega
-    simp [hle']
+    (have hle' : Not (s > max s ((st.seqs.lookup g.chan).getD 0)) := by omega); simp [hle']
   · cases hm
 /-- Spawned unbound child exits by `t₀ + bindTimeout` via explicit bind-timeout step machine. -/
 def bindTimeout : Nat := 5000
@@ -1261,8 +1137,7 @@ def sessRun (rg : RegState) (c t₀ t : Nat) : ChildRun :=
   let ca2 := childStep ca1 (.timeoutTick t)
   if ca2.running then ⟨[c]⟩ else ⟨[]⟩
 theorem unbound_child_exits (rg : RegState) (c t₀ : Nat) : spawnedAt c t₀ → ¬ boundBy rg c (t₀ + bindTimeout) → c ∉ (sessRun rg c t₀ (t₀ + bindTimeout)).alive := by
-  intro _ hnb; unfold sessRun childStep
-  by_cases hgen : (rg.entry c).gen > 0
+  intro _ hnb; unfold sessRun childStep; by_cases hgen : (rg.entry c).gen > 0
   · have hgt : ¬ (rg.now ≤ t₀ + bindTimeout) := fun hle => hnb ⟨hgen, hle⟩
     simp [hgen, hgt]
   · simp [hgen]
@@ -1324,8 +1199,7 @@ private theorem clientReachable_inv (cl : ClientState) (hr : ClientReachable cl)
         · exact ⟨fun x hx y hy => hp x (List.mem_filter.mp hx).1 y (List.mem_filter.mp hy).1, fun x hx m hm => ho x (List.mem_filter.mp hx).1 m (List.mem_filter.mp hm).1⟩
         · exact ⟨hp, ho⟩
     | resend a =>
-      dsimp only [clientStep]
-      cases hf : cl.pending.find? (fun x => x.aid == a.aid) with
+      dsimp only [clientStep]; cases hf : cl.pending.find? (fun x => x.aid == a.aid) with
       | none => exact ⟨hp, ho⟩
       | some pa =>
         have hpam := List.mem_of_find?_eq_some hf
@@ -1339,20 +1213,15 @@ theorem unknown_body_frozen (cl cl' : ClientState) (a : Action) (ev : ClientEv) 
   intro hreach ha _ hs m hm haid
   rcases clientReachable_inv cl hreach with ⟨hp, ho⟩
   subst hs; cases ev with
-  | enqueue a' =>
-    dsimp only [clientStep] at hm; split at hm
-    · exact ho a ha m hm haid
-    · exact ho a ha m hm haid
+  | enqueue a' => dsimp only [clientStep] at hm; split at hm; (. exact ho a ha m hm haid); (. exact ho a ha m hm haid)
   | reply a' k =>
     cases k with
     | ok => exact ho a ha m hm haid
     | conflict =>
-      dsimp only [clientStep] at hm; split at hm
-      · exact ho a ha m (List.mem_filter.mp hm).1 haid
+      dsimp only [clientStep] at hm; split at hm; (. exact ho a ha m (List.mem_filter.mp hm).1 haid)
       · exact ho a ha m hm haid
   | resend a' =>
-    dsimp only [clientStep] at hm
-    cases hf : cl.pending.find? (fun x => x.aid == a'.aid) with
+    dsimp only [clientStep] at hm; cases hf : cl.pending.find? (fun x => x.aid == a'.aid) with
     | none => rw [hf] at hm; exact ho a ha m hm haid
     | some pa =>
       rw [hf] at hm; simp only [List.mem_cons, List.mem_filter] at hm
@@ -1374,62 +1243,42 @@ def stepEvent (_ : LiveCfg) (ss : SessState) (e : LiveEvent) : EventOutcome × S
         let r := ss.state + e.delta
         (.ok r, { ss with state := r, seq := ss.seq + 1, ev := e.seq, snap := r, effects := ss.effects + 1, cache := (e.aid, r) :: ss.cache })
 theorem failed_commit_no_change (cfg : LiveCfg) (ss ss' : SessState) (e : LiveEvent) (r : RejectInfo) : stepEvent cfg ss e = (.reject r, ss') → r.stage = .preCommit → ss'.state = ss.state ∧ ss'.seq = ss.seq ∧ ss'.ev = ss.ev ∧ ss'.snap = ss.snap ∧ ss'.effects = ss.effects := by
-  intro hs hst; unfold stepEvent at hs
-  split at hs
-  · cases hs
+  intro hs hst; unfold stepEvent at hs; split at hs; (. cases hs)
   · cases hl : ss.cache.lookup e.aid with
     | some _ => rw [hl] at hs; cases hs
     | none =>
-      rw [hl] at hs; dsimp only at hs
-      split at hs
+      rw [hl] at hs; dsimp only at hs; split at hs
       · cases hs; exact ⟨rfl, rfl, rfl, rfl, rfl⟩
-      · split at hs
-        · cases hs; cases hst
-        · cases hs
+      . split at hs; (. cases hs; cases hst); (. cases hs)
 theorem commit_err_keeps_session (cfg : LiveCfg) (ss ss' : SessState) (e : LiveEvent) (r : RejectInfo) : stepEvent cfg ss e = (.reject r, ss') → r.stage = .commit → ss'.state = ss.state ∧ ss'.seq = ss.seq ∧ ss'.ev = ss.ev ∧ ss'.snap = ss.snap := by
-  intro hs hst; unfold stepEvent at hs
-  split at hs
-  · cases hs
+  intro hs hst; unfold stepEvent at hs; split at hs; (. cases hs)
   · cases hl : ss.cache.lookup e.aid with
     | some _ => rw [hl] at hs; cases hs
     | none =>
-      rw [hl] at hs; dsimp only at hs
-      split at hs
-      · cases hs; cases hst
+      rw [hl] at hs; dsimp only at hs; split at hs; (. cases hs; cases hst)
       · split at hs
         · cases hs; exact ⟨rfl, rfl, rfl, rfl⟩
         · cases hs
 theorem wrong_inst_no_effect (cfg : LiveCfg) (ss : SessState) (e : LiveEvent) : e.inst ≠ ss.inst → stepEvent cfg ss e = (.notFound, ss) := by intro hne; unfold stepEvent; simp [bne_iff_ne, hne]
 theorem ev_seq_exact (cfg : LiveCfg) (ss ss' : SessState) (e : LiveEvent) (r : Nat) : stepEvent cfg ss e = (.ok r, ss') → e.seq = ss.ev + 1 ∧ ss'.ev = e.seq := by
-  intro hs; unfold stepEvent at hs
-  split at hs
-  · cases hs
+  intro hs; unfold stepEvent at hs; split at hs; (. cases hs)
   · cases hl : ss.cache.lookup e.aid with
     | some _ => rw [hl] at hs; cases hs
     | none =>
-      rw [hl] at hs; dsimp only at hs
-      split at hs
-      · cases hs
+      rw [hl] at hs; dsimp only at hs; split at hs; (. cases hs)
       · split at hs
         · cases hs
         · rename_i hne _
           simp only [Bool.or_eq_true, bne_iff_ne, not_or] at hne
           cases hs; exact ⟨Classical.byContradiction hne.1, rfl⟩
 theorem aid_idempotent (cfg : LiveCfg) (ss ss' : SessState) (e : LiveEvent) (r : Nat) : stepEvent cfg ss e = (.ok r, ss') → ∀ q, stepEvent cfg ss' { e with seq := q } = (.cached r, ss') := by
-  intro hs q; unfold stepEvent at hs ⊢
-  split at hs
-  · cases hs
+  intro hs q; unfold stepEvent at hs |-; split at hs; (. cases hs)
   · rename_i hins
-    have heq : e.inst = ss.inst := by simpa [bne_iff_ne] using hins
-    cases hl : ss.cache.lookup e.aid with
+    (have heq : e.inst = ss.inst := by simpa [bne_iff_ne] using hins); cases hl : ss.cache.lookup e.aid with
     | some _ => rw [hl] at hs; cases hs
     | none =>
-      rw [hl] at hs; dsimp only at hs
-      split at hs
-      · cases hs
-      · split at hs
-        · cases hs
-        · cases hs; simp [heq]
+      rw [hl] at hs; dsimp only at hs; split at hs; (. cases hs)
+      . split at hs; (. cases hs); (. cases hs; simp [heq])
 def sessInv (ss : SessState) : Prop := ss.brokerSeq ≤ ss.seq
 structure SweepEnv where (stepSize : Nat) deriving DecidableEq
 def fairSweep (env : SweepEnv) : Prop := env.stepSize ≥ 1
@@ -1466,8 +1315,7 @@ private theorem mkBigRegs_props (k : Nat) : (mkBigRegs k).length = k ∧ noDupNa
       have hrc : (List.range (n + 1)).map (fun i => m + i) = m :: (List.range n).map (fun i => (m + 1) + i) := by
         rw [List.range_succ_eq_map, List.map_cons, List.map_map]
         congr 1; apply List.map_congr_left; intro x _; dsimp; omega
-      rw [hrc]; simp only [noDupNats, Bool.and_eq_true, Bool.not_eq_true']
-      refine ⟨?_, ih (m + 1)⟩
+      rw [hrc]; simp only [noDupNats, Bool.and_eq_true, Bool.not_eq_true']; refine (.intro ?_ (ih (m + 1)))
       cases hc : ((List.range n).map (fun i => (m + 1) + i)).contains m with | false => rfl | true => rcases List.mem_map.mp (List.contains_iff_mem.mp hc) with ⟨x, _, hx⟩; omega
   refine ⟨by simp [mkBigRegs], ?_, ?_, ?_⟩
   · have hm : (mkBigRegs k).map Region.key = (List.range k).map (fun i => 0 + i) := by
@@ -1516,14 +1364,12 @@ theorem live_witness_retire : ∃ sys c op sub, Reachable cfg₀ sys ∧ retired
 private def repeatSys (cfg : LiveCfg) (m : SysMsg) : Nat → Sys → Sys | 0, s => s | k + 1, s => repeatSys cfg m k (sysStep cfg s m)
 private theorem repeatSys_reachable (cfg : LiveCfg) (m : SysMsg) (k : Nat) (s : Sys) (hr : Reachable cfg s) : Reachable cfg (repeatSys cfg m k s) := by
   induction k generalizing s with
-  | zero => exact hr
-  | succ k ih => exact ih (sysStep cfg s m) (.step s m hr)
+  | zero => exact hr | succ k ih => exact ih (sysStep cfg s m) (.step s m hr)
 private theorem repeatSys_laneCoreQ (cfg : LiveCfg) (k : Nat) (s : Sys) (hle : s.laneCoreQ.length + k ≤ 2 * cfg.laneWindow) : (repeatSys cfg .enqueueCoreLane k s).laneCoreQ.length = s.laneCoreQ.length + k ∧ (repeatSys cfg .enqueueCoreLane k s).sessCoreQ = s.sessCoreQ := by
   induction k generalizing s with
   | zero => simp [repeatSys]
   | succ k ih =>
-    simp only [repeatSys, sysStep]
-    have hlt : s.laneCoreQ.length < 2 * cfg.laneWindow := by omega
+    simp only [repeatSys, sysStep]; have hlt : s.laneCoreQ.length < 2 * cfg.laneWindow := by omega
     rw [ite_eq_left_iff.mpr (fun h => absurd hlt h)]
     have h := ih { s with laneCoreQ := 1 :: s.laneCoreQ } (by simp; omega)
     simp only [List.length_cons] at h; exact ⟨by omega, h.2⟩
@@ -1531,8 +1377,7 @@ private theorem repeatSys_fwdAttaches (cfg : LiveCfg) (k : Nat) (s : Sys) (hle :
   induction k generalizing s with
   | zero => simp [repeatSys]
   | succ k ih =>
-    simp only [repeatSys, sysStep]
-    have hlt : s.fwdAttaches.length < cfg.liveAttachWindow := by omega
+    simp only [repeatSys, sysStep]; have hlt : s.fwdAttaches.length < cfg.liveAttachWindow := by omega
     rw [ite_eq_left_iff.mpr (fun h => absurd hlt h)]
     have h := ih { s with fwdAttaches := 1 :: s.fwdAttaches } (by simp; omega)
     simp only [List.length_cons] at h; exact ⟨by omega, h.2⟩
@@ -1578,16 +1423,13 @@ theorem live_witness_attach : (∃ st c a, liveNs st ∧ active st c ∧ a > bro
   ⟨⟨st, wChan, 6, rfl, List.mem_cons_self .., by decide⟩, ⟨st2, wChan, rfl, fun h => by cases h⟩, ⟨st, wGrant, rfl, by unfold isLive; decide⟩, ⟨st, wGrant, 1, 5, { st with activeChans := wChan :: st.activeChans, seqs := (wChan, 5) :: st.seqs }, by decide, by decide, by decide, by unfold capsAdmit; decide⟩, ⟨1, 1, 2, 1, 1, by decide, by decide⟩⟩
 private theorem emptyReg_inv (now nt : Nat) : regInv cfg₀ ⟨[], false, now, nt, .none, none, [], []⟩ := by
   refine ⟨by simp [cfg₀], by simp [anonEntries, cfg₀], by simp [anonEntries, sumBytes, cfg₀], by simp [sumBytes, cfg₀], fun _ => by simp [cfg₀], fun _ => by simp [cfg₀], ?_, ?_, ?_, by decide⟩
-  · intro _ h; cases h
-  · intro _ h; cases h
-  · intro _ h; cases h
+  (. intro _ h; cases h); (. intro _ h; cases h); (. intro _ h; cases h)
 theorem live_witness_registry : ∃ rg m, regInv cfg₀ rg ∧ (regStep cfg₀ rg m).sessions.length = rg.sessions.length + 1 := ⟨⟨[], false, 0, 10, .none, none, [], []⟩, .reserve ⟨1, false, 1, 1, 100, 100⟩, emptyReg_inv 0 10, rfl⟩
 theorem live_witness_anon : ∃ (rg : RegState) (req : ReserveReq), regInv cfg₀ rg ∧ rg.entries ≠ [] ∧ (∀ e ∈ rg.entries, e.anon = true) ∧ req.anon = false ∧ ¬ (rg.draining = true) ∧ rg.now ≤ req.deadline ∧ 0 < req.bytes ∧ req.bytes ≤ cfg₀.maxTotal - cfg₀.maxAnonBytes ∧ 1 ≤ cfg₀.maxPerTenant ∧ 1 ≤ cfg₀.maxPerPrincipal := by
   let ae : RegEntry := ⟨1, true, 0, 0, 500, 1, 0, false, 0, [], [], false, false⟩; let rg : RegState := ⟨[ae], false, 0, 10, .none, none, [], []⟩
   refine ⟨rg, ⟨2, false, 1, 1, 500, 100⟩, ?_, by decide, fun e h => by cases List.mem_singleton.mp h; rfl, rfl, by decide, by decide, by decide, by decide, by decide, by decide⟩
   refine ⟨by decide, by decide, by decide, by decide, fun _ => by simp [rg, ae, cfg₀], fun _ => by simp [rg, ae, cfg₀], ?_, ?_, ?_, by decide⟩
-  · intro e h; cases List.mem_singleton.mp h; decide
-  · intro e h; cases List.mem_singleton.mp h; decide
+  (. intro e h; cases List.mem_singleton.mp h; decide); (. intro e h; cases List.mem_singleton.mp h; decide)
   · intro e h _; cases List.mem_singleton.mp h; rfl
 theorem live_witness_credits : (∃ sys k, Reachable cfg₀ sys ∧ queuedCalls sys k ≠ []) ∧ (∃ rg k c rg', regStep cfg₀ rg (.call k c) = rg' ∧ forwardFailed rg' c) ∧ (∃ sys s, Reachable cfg₀ sys ∧ s ∈ sys.sessions ∧ s.mbox.length > 0) := by
   let s1 := sysStep cfg₀ (initSys cfg₀) (.regOp (.reserve ⟨1, false, 1, 1, 100, 100⟩))
@@ -1649,8 +1491,7 @@ private theorem lookup_delKey_same (xs : List (Nat × ChalRow)) (pk : Nat) (hnd 
   | nil => rfl
   | cons p xs ih =>
     rcases p with ⟨k, r⟩; rcases hnd with ⟨hnone, hnd'⟩; simp only [delKey]
-    by_cases hk : (k == pk) = true
-    · simp only [hk, ↓reduceIte]; rw [← beq_iff_eq.mp hk]; exact hnone
+    by_cases hk : (k == pk) = true; (. simp only [hk, reduceIte]; rw [<- beq_iff_eq.mp hk]; exact hnone)
     · simp only [Bool.eq_false_iff.mpr hk, Bool.false_eq_true, ↓reduceIte, List.lookup_cons]
       rw [beq_false_of_ne (fun h => hk (beq_iff_eq.mpr h.symm))]; exact ih hnd'
 private theorem lookup_delKey_ne (xs : List (Nat × ChalRow)) (pk k' : Nat) (hne : k' ≠ pk) : (delKey xs pk).lookup k' = xs.lookup k' := by
@@ -1667,8 +1508,7 @@ private theorem noDupKeys_delKey (xs : List (Nat × ChalRow)) (pk : Nat) (hnd : 
   | nil => trivial
   | cons p xs ih =>
     rcases p with ⟨k, r⟩; rcases hnd with ⟨hnone, hnd'⟩; simp only [delKey]
-    by_cases hk : (k == pk) = true
-    · simp only [hk, ↓reduceIte]; exact hnd'
+    by_cases hk : (k == pk) = true; (. simp only [hk, reduceIte]; exact hnd')
     · simp only [Bool.eq_false_iff.mpr hk, Bool.false_eq_true, ↓reduceIte, noDupKeys]
       exact ⟨by rw [lookup_delKey_ne _ _ _ (fun h => hk (beq_iff_eq.mpr h))]; exact hnone, ih hnd'⟩
 private theorem mem_of_mem_delKey {xs : List (Nat × ChalRow)} {pk : Nat} {p : Nat × ChalRow} (h : p ∈ delKey xs pk) : p ∈ xs := by
@@ -1676,8 +1516,7 @@ private theorem mem_of_mem_delKey {xs : List (Nat × ChalRow)} {pk : Nat} {p : N
   | nil => cases h
   | cons x xs ih =>
     rcases x with ⟨k, r⟩; simp only [delKey] at h
-    split at h
-    · exact List.mem_cons_of_mem _ h
+    split at h; (. exact List.mem_cons_of_mem _ h)
     · cases List.mem_cons.mp h with | inl he => exact he ▸ List.mem_cons_self .. | inr he => exact List.mem_cons_of_mem _ (ih he)
 private theorem mem_of_lookup_some {xs : List (Nat × ChalRow)} {k : Nat} {r : ChalRow} (h : xs.lookup k = some r) : (k, r) ∈ xs := by
   induction xs with
@@ -1690,8 +1529,7 @@ private theorem length_delKey_of_some (xs : List (Nat × ChalRow)) (pk : Nat) (r
   | nil => cases h
   | cons p xs ih =>
     rcases p with ⟨k, r0⟩; simp only [List.lookup_cons] at h; simp only [delKey]
-    by_cases hk : (pk == k) = true
-    · have heq := beq_iff_eq.mp hk; subst heq; simp
+    by_cases hk : (pk == k) = true; (. have heq := beq_iff_eq.mp hk; subst heq; simp)
     · rw [Bool.eq_false_iff.mpr hk] at h
       simp only [beq_false_of_ne (fun he => hk (beq_iff_eq.mpr he.symm)), Bool.false_eq_true, ↓reduceIte, List.length_cons]; have := ih h; omega
 private theorem listSum_decFirstPos (xs : List Nat) (hpos : 0 < listSum xs) : listSum (decFirstPos xs) + 1 = listSum xs := by
@@ -1704,23 +1542,12 @@ private theorem listSum_decFirstPos (xs : List Nat) (hpos : 0 < listSum xs) : li
 private theorem storeStep_nextRv_ge (cfg : AuthCfg) (st : StoreState) (op : StoreOp) : st.nextRv ≤ (storeStep cfg st op).nextRv := by
   cases op with
   | begin pk own sid p ex =>
-    dsimp only [storeStep]
-    cases readRow st pk with
-    | some _ =>
-      dsimp only
-      split
-      · exact Nat.le_refl _
-      · exact Nat.le_succ _
-    | none =>
-      dsimp only
-      split
-      · exact Nat.le_succ _
-      · exact Nat.le_refl _
+    dsimp only [storeStep]; cases readRow st pk with
+    | some _ => dsimp only; split; (. exact Nat.le_refl _); (. exact Nat.le_succ _)
+    | none => dsimp only; split; (. exact Nat.le_succ _); (. exact Nat.le_refl _)
   | delPinned pk rv tag =>
-    dsimp only [storeStep, delPinned]
-    cases readRow st pk with
-    | none => exact Nat.le_refl _
-    | some _ => dsimp only; split <;> exact Nat.le_refl _
+    dsimp only [storeStep, delPinned]; cases readRow st pk with
+    | none => exact Nat.le_refl _ | some _ => dsimp only; split <;> exact Nat.le_refl _
   | addSess _ | addAnonRevoke _ => dsimp only [storeStep]; split <;> exact Nat.le_refl _
 theorem store_inv_preserved (cfg : AuthCfg) (st : StoreState) (op : StoreOp) : StoreInv st → StoreInv (storeStep cfg st op) := by
   rintro ⟨hnd, hfr⟩
@@ -1728,12 +1555,10 @@ theorem store_inv_preserved (cfg : AuthCfg) (st : StoreState) (op : StoreOp) : S
   | begin pk own sid purpose expires =>
     dsimp only [storeStep]; cases hr : readRow st pk with
     | some r =>
-      dsimp only; split
-      · exact ⟨hnd, hfr⟩
+      dsimp only; split; (. exact (.intro hnd hfr))
       · refine ⟨⟨lookup_delKey_same st.rows pk hnd, noDupKeys_delKey st.rows pk hnd⟩, fun k r' hm => ?_⟩
         cases List.mem_cons.mp hm with
-        | inl h => cases h; simp
-        | inr h => have := hfr k r' (mem_of_mem_delKey h); dsimp only; omega
+        | inl h => cases h; simp | inr h => have := hfr k r' (mem_of_mem_delKey h); dsimp only; omega
     | none =>
       dsimp only; split
       · refine ⟨⟨hr, hnd⟩, fun k r' hm => ?_⟩
@@ -1753,8 +1578,7 @@ theorem chal_count_exact (cfg : AuthCfg) (st : StoreState) (op : StoreOp) : Chal
   | begin pk own sid purpose expires =>
     dsimp only [storeStep]; cases hr : readRow st pk with
     | some r =>
-      dsimp only; split
-      · exact ⟨h1, h2, h3, h4, h5, h6⟩
+      dsimp only; split; (. exact (.intro h1 (.intro h2 (.intro h3 (.intro h4 (.intro h5 h6))))))
       · have hdl := length_delKey_of_some st.rows pk r hr
         exact ⟨by simp only [List.length_cons]; omega, by simp only [List.length_cons]; omega, h3, h4, h5, h6⟩
     | none =>
@@ -1796,22 +1620,18 @@ private theorem no_reappear_rv (cfg : AuthCfg) (st₁ st₂ : StoreState) (ops :
   | step s₁ s₂ s₃ op c rest hs hc htr' ih =>
     have hinv2 : StoreInv s₂ := hs ▸ store_inv_preserved cfg s₁ op hinv; have hnext : s₁.nextRv ≤ s₂.nextRv := hs ▸ storeStep_nextRv_ge cfg s₁ op
     have habs2 : ∀ r, readRow s₂ pk = some r → r.rv ≠ rv := by
-      intro r hr; rw [hs] at hr
-      cases op with
+      intro r hr; rw [hs] at hr; cases op with
       | begin pk' own' sid' p' ex' =>
         dsimp only [storeStep] at hr; cases hr0 : readRow s₁ pk' with
         | some r0 =>
-          rw [hr0] at hr; dsimp only at hr; split at hr
-          · exact habs r hr
+          rw [hr0] at hr; dsimp only at hr; split at hr; (. exact habs r hr)
           · unfold readRow at hr; simp only [List.lookup_cons] at hr
-            by_cases hpk : (pk == pk') = true
-            · simp only [hpk] at hr; cases hr; dsimp only; omega
+            by_cases hpk : (pk == pk') = true; (. simp only [hpk] at hr; cases hr; dsimp only; omega)
             · rw [Bool.eq_false_iff.mpr hpk, lookup_delKey_ne _ _ _ (fun h => hpk (beq_iff_eq.mpr h))] at hr; exact habs r hr
         | none =>
           rw [hr0] at hr; dsimp only at hr; split at hr
           · unfold readRow at hr; simp only [List.lookup_cons] at hr
-            by_cases hpk : (pk == pk') = true
-            · simp only [hpk] at hr; cases hr; dsimp only; omega
+            by_cases hpk : (pk == pk') = true; (. simp only [hpk] at hr; cases hr; dsimp only; omega)
             · rw [Bool.eq_false_iff.mpr hpk] at hr; exact habs r hr
           · exact habs r hr
       | delPinned pk' rv' tag' =>
@@ -1834,12 +1654,10 @@ private theorem no_reappear_rv (cfg : AuthCfg) (st₁ st₂ : StoreState) (ops :
         | none => rw [hr1] at hd; cases hd
         | some r1 =>
           rw [hr1] at hd; dsimp only at hd; split at hd
-          · rename_i hb; simp only [Bool.and_eq_true, beq_iff_eq] at hb; exact absurd hb.1 (habs r1 hr1)
-          · cases hd
+          (. rename_i hb; simp only [Bool.and_eq_true, beq_iff_eq] at hb; exact absurd hb.1 (habs r1 hr1)); (. cases hd)
     simp only [List.filter_cons, hhead, Bool.false_eq_true, ↓reduceIte]; exact ih hinv2 habs2 (Nat.lt_of_lt_of_le hlt hnext)
 theorem pinned_delete_once (cfg : AuthCfg) (st st' : StoreState) (pk : Nat) (r : ChalRow) (ops : List TraceEntry) : StoreInv st → readRow st pk = some r → StoreTrace cfg st ops st' → (ops.filter (fun o => o.op == .delPinned pk r.rv r.tag && o.committed)).length ≤ 1 := by
-  intro hinv hr htr; have hlt : r.rv < st.nextRv := hinv.2 pk r (mem_of_lookup_some hr)
-  induction htr with
+  intro hinv hr htr; have hlt : r.rv < st.nextRv := hinv.2 pk r (mem_of_lookup_some hr); induction htr with
   | nil _ => simp
   | step s₁ s₂ s₃ op c rest hs hc htr' ih =>
     have hinv2 : StoreInv s₂ := hs ▸ store_inv_preserved cfg s₁ op hinv; have hnext : s₁.nextRv ≤ s₂.nextRv := hs ▸ storeStep_nextRv_ge cfg s₁ op; simp only [List.filter_cons]
@@ -1859,18 +1677,15 @@ theorem pinned_delete_once (cfg : AuthCfg) (st st' : StoreState) (pk : Nat) (r :
             | begin pk' _ _ _ _ =>
               dsimp only [storeStep] at hr2; cases hr0 : readRow s₁ pk' with
               | some _ =>
-                rw [hr0] at hr2; dsimp only at hr2; split at hr2
-                · rw [hr] at hr2; cases hr2; rfl
+                rw [hr0] at hr2; dsimp only at hr2; split at hr2; (. rw [hr] at hr2; cases hr2; rfl)
                 · unfold readRow at hr2; simp only [List.lookup_cons] at hr2
-                  by_cases hpk : (pk == pk') = true
-                  · simp only [hpk] at hr2; cases hr2; dsimp only at heq; omega
+                  by_cases hpk : (pk == pk') = true; (. simp only [hpk] at hr2; cases hr2; dsimp only at heq; omega)
                   · rw [Bool.eq_false_iff.mpr hpk, lookup_delKey_ne _ _ _ (fun h => hpk (beq_iff_eq.mpr h))] at hr2
                     unfold readRow at hr; rw [hr] at hr2; cases hr2; rfl
               | none =>
                 rw [hr0] at hr2; dsimp only at hr2; split at hr2
                 · unfold readRow at hr2; simp only [List.lookup_cons] at hr2
-                  by_cases hpk : (pk == pk') = true
-                  · simp only [hpk] at hr2; cases hr2; dsimp only at heq; omega
+                  by_cases hpk : (pk == pk') = true; (. simp only [hpk] at hr2; cases hr2; dsimp only at heq; omega)
                   · rw [Bool.eq_false_iff.mpr hpk] at hr2; unfold readRow at hr; rw [hr] at hr2; cases hr2; rfl
                 · rw [hr] at hr2; cases hr2; rfl
             | delPinned pk' _ _ =>
@@ -1899,8 +1714,7 @@ def finishConsume (cfg : AuthCfg) (st : StoreState) (sid p pk : Nat) : Except Na
     else .error 401
 def finish (_cfg : AuthCfg) (st : StoreState) (now pk ch : Nat) : Except Nat Nat := match readRow st pk with | none => .error 401 | some r => if now ≤ r.expires && r.nonce == ch then .ok r.owner else .error 401
 theorem consume_binds_session (cfg : AuthCfg) (st st' : StoreState) (sid p pk : Nat) (r : ChalRow) : StoreInv st → finishConsume cfg st sid p pk = .ok (r, st') → readRow st pk = some r ∧ r.tag = bindTag cfg.kBind p sid r.nonce r.rv ∧ readRow st' pk = none := by
-  intro hinv hf; unfold finishConsume at hf
-  cases hr : readRow st pk with
+  intro hinv hf; unfold finishConsume at hf; cases hr : readRow st pk with
   | none => rw [hr] at hf; cases hf
   | some r0 =>
     rw [hr] at hf; dsimp only at hf; split at hf
@@ -1910,8 +1724,7 @@ theorem consume_binds_session (cfg : AuthCfg) (st st' : StoreState) (sid p pk : 
       | some s2 => rw [hd] at hf; cases hf; unfold delPinned at hd; rw [hr] at hd; simp at hd; subst hd; exact ⟨rfl, beq_iff_eq.mp htag, lookup_delKey_same st.rows pk hinv.1⟩
     · cases hf
 theorem expired_rejected (cfg : AuthCfg) (st : StoreState) (now pk ch v : Nat) : finish cfg st now pk ch = .ok v → ∃ r, readRow st pk = some r ∧ now ≤ r.expires := by
-  intro hf; unfold finish at hf
-  cases hr : readRow st pk with
+  intro hf; unfold finish at hf; cases hr : readRow st pk with
   | none => rw [hr] at hf; cases hf
   | some r =>
     rw [hr] at hf; dsimp only at hf; split at hf
@@ -1926,12 +1739,10 @@ def params₀ : GcraParams := ⟨10, 30⟩
 def totpAccept (u : UserRow) (s code : Nat) : Option UserRow := if u.totpEnabled && s > u.lastStep && code == s * 13 + 7 then some { u with lastStep := s } else none
 theorem totp_step_strictly_increases (u u' : UserRow) (s code : Nat) : totpAccept u s code = some u' → u'.lastStep > u.lastStep := by
   intro h; unfold totpAccept at h; split at h
-  · rename_i hc; cases h; simp only [Bool.and_eq_true, decide_eq_true_eq] at hc; exact hc.1.2
-  · cases h
+  (. rename_i hc; cases h; simp only [Bool.and_eq_true, decide_eq_true_eq] at hc; exact hc.1.2); (. cases h)
 theorem totp_no_replay (u u' : UserRow) (s code : Nat) : totpAccept u s code = some u' → totpAccept u' s code = none := by
   intro h; have hlt := totp_step_strictly_increases u u' s code h; unfold totpAccept at h ⊢; split at h
-  · cases h; simp
-  · cases h
+  (. cases h; simp); (. cases h)
 def userStep (u : UserRow) (ch : UserChange) : UserRow :=
   match ch with
   | .totpConfirm => { u with totpGen := u.totpGen + 1, totpEnabled := true, factorGen := u.factorGen + 1, factorCount := u.factorCount + 1 }
@@ -1971,13 +1782,9 @@ def mfaTraceAux (tat pos : Nat) : List MfaReq → MfaTrace
 def mfaTrace (_u : UserRow) (reqs : List MfaReq) : MfaTrace := mfaTraceAux 0 0 reqs
 private theorem mfaTraceAux_props (tat pos : Nat) (reqs : List MfaReq) : (∀ e ∈ (mfaTraceAux tat pos reqs).evals, ∃ c ∈ (mfaTraceAux tat pos reqs).charges, c.req = e.req ∧ c.pos < e.pos) ∧ (mfaTraceAux tat pos reqs).evals.length ≤ gcraAdmittedAux params₀ tat (mfaTraceAux tat pos reqs).chargeTimes := by
   induction reqs generalizing tat pos with
-  | nil =>
-    constructor
-    · intro _ h; cases h
-    · exact Nat.le_refl 0
+  | nil => constructor; (. intro _ h; cases h); (. exact Nat.le_refl 0)
   | cons r rest ih =>
-    dsimp only [mfaTraceAux]
-    split
+    dsimp only [mfaTraceAux]; split
     · rename_i hlt
       rcases ih tat (pos + 2) with ⟨hch, hlen⟩
       refine ⟨fun e he => ?_, ?_⟩
@@ -2021,8 +1828,7 @@ def rcConsume (st : RcState) (uid c : Nat) : Option RcState :=
   if cs.contains c then some ⟨(uid, cs.filter (fun x => x != c)) :: st.codes⟩ else none
 def rcStep (st : RcState) (m : RcOp) : RcState := match m with | .consume uid c => (rcConsume st uid c).getD st | .regen uid cs => ⟨(uid, cs.take 10) :: st.codes⟩
 theorem recovery_single_use (st st' : RcState) (uid c : Nat) : RcInv st → rcConsume st uid c = some st' → rcConsume st' uid c = none := by
-  intro _ hc; unfold rcConsume at hc ⊢; dsimp only at hc ⊢
-  split at hc
+  intro _ hc; unfold rcConsume at hc |-; dsimp only at hc |-; split at hc
   · cases hc
     have hvc : validCodes ⟨(uid, (validCodes st uid).filter (fun x => x != c)) :: st.codes⟩ uid =
                (validCodes st uid).filter (fun x => x != c) := by
@@ -2044,8 +1850,7 @@ theorem recovery_at_most_ten (st : RcState) (m : RcOp) (uid : Nat) : RcInv st �
         · rw [Bool.eq_false_iff.mpr hu]; exact hinv u
       · exact hinv u
     | regen u0 cs =>
-      dsimp only [rcStep]; unfold validCodes; simp only [List.lookup_cons]
-      by_cases hu : (u == u0) = true
+      dsimp only [rcStep]; unfold validCodes; simp only [List.lookup_cons]; by_cases hu : (u == u0) = true
       · rw [hu]; simp only [Option.getD_some, List.length_take]; omega
       · rw [Bool.eq_false_iff.mpr hu]; exact hinv u
   exact ⟨h1, h1 uid⟩
@@ -2077,8 +1882,7 @@ theorem counter_regression_flagged (H : Nat → Nat) (cfg : AuthCfg) (c : Cred) 
   · split at h
     · cases h
     · split at h
-      · cases h
-      · rename_i hngt hnz; simp only [Bool.and_eq_true, beq_iff_eq] at hnz; exact ⟨hngt, hnz⟩
+      (. cases h); (. rename_i hngt hnz; simp only [Bool.and_eq_true, beq_iff_eq] at hnz; exact (.intro hngt hnz))
   · cases h
 theorem registration_binds_raw_id (cfg : AuthCfg) (o : RegObj) (cr : Cred) : verifyReg cfg o = .ok cr → cr.credId = o.rawId ∧ cr.count = o.authData.count := by intro h; unfold verifyReg at h; split at h <;> cases h; exact ⟨rfl, rfl⟩
 structure Pending where (uid : Nat) (epoch : Nat) (first : FactorRec) (assurance : Nat) deriving DecidableEq
@@ -2101,18 +1905,11 @@ theorem a1_excludes_regressed (cfg : AuthCfg) (f : FactorRec) : f.regressed = tr
 theorem table_two_needs_pair (cfg : AuthCfg) (acct : AcctInfo) (s s' : AuthSt) (ev : AuthEv) : authTransition cfg acct s ev = (s', 2) → (∃ f, ev = .first f ∧ a1 cfg f = 2) ∨ (∃ p f₂, s = .pending p ∧ ev = .second f₂ ∧ pairOk p.first f₂ = true) ∨ (∃ rec f, s = .authed rec ∧ ev = .stepup f ∧ f.regressed = false ∧ (a1 cfg f = 2 ∨ pairOk rec.first f = true)) := by
   intro h; cases s <;> cases ev <;> dsimp only [authTransition] at h
   · rename_i f
-    split at h
+    split at h; (. have h2 : a1 cfg f = 2 := congrArg Prod.snd h; left; exact (.intro f (.intro rfl h2)))
     · have h2 : a1 cfg f = 2 := congrArg Prod.snd h; left; exact ⟨f, rfl, h2⟩
-    · have h2 : a1 cfg f = 2 := congrArg Prod.snd h; left; exact ⟨f, rfl, h2⟩
-  · cases h
-  · cases h
-  · cases h
-  · split at h
-    · rename_i hp; right; left; exact ⟨_, _, rfl, rfl, hp⟩
-    · cases h
-  · cases h
-  · cases h
-  · cases h
+  (. cases h); (. cases h); (. cases h)
+  . split at h; (. rename_i hp; right; left; exact (.intro _ (.intro _ (.intro rfl (.intro rfl hp))))); (. cases h)
+  (. cases h); (. cases h); (. cases h)
   · split at h
     · rename_i hc; simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', beq_iff_eq] at hc
       right; right; exact ⟨_, _, rfl, rfl, hc.1, hc.2⟩
@@ -2189,11 +1986,9 @@ def mfaAttempt (st : AuthSys) (sid code : Nat) : MfaRes × AuthSys :=
       (.wrong, { st with users := (p.uid, u') :: st.users })
     | none => (.wrong, st)
 theorem pending_survives_wrong_code (st st' : AuthSys) (sid code : Nat) : mfaAttempt st sid code = (.wrong, st') → pendingOf st' sid = pendingOf st sid := by
-  intro h; unfold mfaAttempt at h; split at h
-  · cases h
+  intro h; unfold mfaAttempt at h; split at h; (. cases h)
   · cases hp : pendingOf st sid with
-    | none => rw [hp] at h; cases h; exact hp
-    | some p => rw [hp] at h; cases h; exact hp
+    | none => rw [hp] at h; cases h; exact hp | some p => rw [hp] at h; cases h; exact hp
 /-- OIDC callback, store consumption, and link commit. -/
 def issMatch (iss : Option Nat) (p : Nat) : Bool := match iss with | some i => i == issuerOf p | none => true
 def callback (st : AuthSys) (sid : Nat) (q : OidcQuery) : CallbackRes := if st.now > (flowRow st sid).expires then .expired else if q.state == (flowRow st sid).state && q.provider == (flowRow st sid).provider && issMatch q.iss (flowRow st sid).provider && ((flowRow st sid).intent != .link || ((sessOf st sid).uid == (flowRow st sid).uid && (sessOf st sid).epoch == (flowRow st sid).epoch)) then .exchange ⟨(flowRow st sid).verifier, (flowRow st sid).provider⟩ else .badRequest
@@ -2203,8 +1998,7 @@ def consumed (st : AuthSys) (sid : Nat) : Prop := sid ∈ st.consumedFlows
 theorem oidc_bad_callback_no_consume (st : AuthSys) (sid : Nat) (q : OidcQuery) : callback st sid q = .badRequest → storeOf (callbackStore st sid q) = storeOf st := by intro h; unfold callbackStore; rw [h]
 theorem oidc_expired_no_exchange (st : AuthSys) (sid : Nat) (q : OidcQuery) : st.now > (flowRow st sid).expires → ∀ req, callback st sid q ≠ .exchange req := by intro h req; unfold callback; rw [ite_eq_left_iff.mpr (fun hn => absurd h hn)]; simp
 theorem oidc_binds_before_exchange (st : AuthSys) (sid : Nat) (q : OidcQuery) (req : ExchangeReq) : callback st sid q = .exchange req → q.state = (flow st sid).state ∧ req.verifier = (flow st sid).verifier ∧ req.provider = (flow st sid).provider ∧ (∀ i, q.iss = some i → i = issuerOf req.provider) ∧ consumed (callbackStore st sid q) sid ∧ st.now ≤ (flowRow st sid).expires := by
-  intro h; have hcb := h; unfold callback at h; split at h
-  · cases h
+  intro h; have hcb := h; unfold callback at h; split at h; (. cases h)
   · rename_i hne; split at h
     · rename_i hc; cases h
       simp only [Bool.and_eq_true, beq_iff_eq] at hc
@@ -2213,8 +2007,7 @@ theorem oidc_binds_before_exchange (st : AuthSys) (sid : Nat) (q : OidcQuery) (r
       · unfold consumed callbackStore; rw [hcb]; exact List.mem_cons_self ..
     · cases h
 theorem oidc_intent_bound (st : AuthSys) (sid : Nat) (q : OidcQuery) (req : ExchangeReq) : callback st sid q = .exchange req → (flow st sid).intent = .link → (sessOf st sid).uid = (flow st sid).uid ∧ (sessOf st sid).epoch = (flow st sid).epoch := by
-  intro h hi; unfold callback at h; split at h
-  · cases h
+  intro h hi; unfold callback at h; split at h; (. cases h)
   · split at h
     · rename_i hc; simp only [Bool.and_eq_true, Bool.or_eq_true, bne_iff_ne, beq_iff_eq] at hc
       cases hc.2 with | inl hneq => exact absurd hi hneq | inr hp => exact hp
@@ -2235,10 +2028,8 @@ def stepupFinish (cfg : AuthCfg) (st : AuthSys) (uid prevSid : Nat) (f : FactorR
     .ok ⟨uid, prevSid, lvl, f.cls⟩
 theorem stepup_never_oidc (cfg : AuthCfg) (st : AuthSys) (uid prevSid : Nat) (f : FactorRec) (m : StepupOut) : stepupFinish cfg st uid prevSid f = .ok m → f.cls ≠ .oidc := by intro h heq; unfold stepupFinish at h; rw [heq] at h; simp at h
 theorem password_stepup_is_level_one (cfg : AuthCfg) (st : AuthSys) (uid prevSid : Nat) (f : FactorRec) (m : StepupOut) : stepupFinish cfg st uid prevSid f = .ok m → f.cls = .password → m.assurance = 1 := by
-  intro h hp; unfold stepupFinish at h; split at h
-  · cases h
-  · cases h; cases f with | mk cls cred uv reg =>
-    simp only at hp; subst hp; simp [authTransition, a1, pairOk, isSecond]
+  intro h hp; unfold stepupFinish at h; split at h; (. cases h)
+  . cases h; cases f with | mk cls cred uv reg => simp only at hp; subst hp; simp [authTransition, a1, pairOk, isSecond]
 def accountCreated (cfg : AuthCfg) (st : AuthSys) (uid : Nat) : Except Nat AuthSys :=
   let u := userOf st uid
   .ok { st with users := (uid, { u with enrollOnly := cfg.requireMfa }) :: st.users }
@@ -2252,12 +2043,9 @@ def complete (_cfg : AuthCfg) (st : AuthSys) (pc : PendingCtx) (f₂ : FactorRec
 theorem paths_use_table (cfg : AuthCfg) (st : AuthSys) (pc : PendingCtx) (f₂ : FactorRec) (s' : AuthResult) (uid prevSid : Nat) (f : FactorRec) (m : StepupOut) : (complete cfg st pc f₂ = .auth s' → authTransition cfg (acctOf st pc.p.uid) (.pending pc.p) (.second f₂) = (.authed s'.loginRec, 2)) ∧ (stepupFinish cfg st uid prevSid f = .ok m → (authTransition cfg (acctOf st m.uid) (.authed (recOf st m.prevSid)) (.stepup f)).2 = m.assurance) := by
   constructor
   · intro h; unfold complete at h; split at h
-    · rename_i hc; cases h; simp only [Bool.and_eq_true, beq_iff_eq] at hc
-      dsimp only [authTransition]; rw [hc.2]; rfl
+    . rename_i hc; cases h; simp only [Bool.and_eq_true, beq_iff_eq] at hc; dsimp only [authTransition]; rw [hc.2]; rfl
     · cases h
-  · intro h; unfold stepupFinish at h; split at h
-    · cases h
-    · cases h; rfl
+  . intro h; unfold stepupFinish at h; split at h; (. cases h); (. cases h; rfl)
 theorem second_factor_independent (cfg : AuthCfg) (st : AuthSys) (pc : PendingCtx) (f₂ : FactorRec) (s : AuthResult) : complete cfg st pc f₂ = .auth s → f₂.regressed = false ∧ (pc.p.first.cls ≠ f₂.cls ∨ (f₂.cls = .passkey ∧ pc.p.first.regressed = false ∧ f₂.uv = true ∧ f₂.cred ≠ pc.p.first.cred)) := by
   intro h; unfold complete at h; split at h
   · rename_i hc; simp only [Bool.and_eq_true, beq_iff_eq] at hc
@@ -2274,8 +2062,7 @@ theorem completion_pins_verified_epoch (cfg : AuthCfg) (st : AuthSys) (pc : Pend
   · rename_i hc; cases h; simp only [Bool.and_eq_true, beq_iff_eq] at hc; exact ⟨hc.1, rfl⟩
   · cases h
 theorem same_credential_never_completes (cfg : AuthCfg) (st : AuthSys) (pc : PendingCtx) (cr : Nat) (uv₁ reg₁ uv₂ reg₂ : Bool) : pc.p.first = ⟨.passkey, cr, uv₁, reg₁⟩ → ∀ s, complete cfg st pc ⟨.passkey, cr, uv₂, reg₂⟩ ≠ .auth s := by
-  intro hf s hc; unfold complete at hc; split at hc
-  · rename_i h; rw [hf] at h; simp [pairOk, isSecond] at h
+  intro hf s hc; unfold complete at hc; split at hc; (. rename_i h; rw [hf] at h; simp [pairOk, isSecond] at h)
   · cases hc
 theorem login_completion_rotates (cfg : AuthCfg) (st : AuthSys) (pc : PendingCtx) (f₂ : FactorRec) (s' : AuthResult) : complete cfg st pc f₂ = .auth s' → s'.sid ≠ pc.sid ∧ s'.uid = pc.p.uid ∧ pc.sid ∈ s'.revoked ∧ ∀ g ∈ s'.graceRows, g.sid = s'.sid := by
   intro h; unfold complete at h; split at h
@@ -2288,12 +2075,8 @@ def oidcLogin (st : AuthSys) (sid : Nat) (res : OidcResult) : Except Nat AuthSys
   else .ok st
 theorem anon_oidc_no_early_uid (st st' : AuthSys) (sid : Nat) (res : OidcResult) : oidcLogin st sid res = .ok st' → (sessOf st sid).uid = 0 → hasSecondFactor st' res.uid → (sessOf st' sid).uid = 0 ∧ ∃ f₁ a₁, pendingOf st' sid = some ⟨res.uid, epochOf st' res.uid, f₁, a₁⟩ ∧ f₁.cls = .oidc := by
   intro h hu hs; unfold oidcLogin at h
-  have hfc : (userOf st res.uid).factorCount > 0 := by
-    split at h <;> cases h
-    · exact hs
-    · exact hs
-  have hcond : ((sessOf st sid).uid == 0 && decide ((userOf st res.uid).factorCount > 0)) = true := by
-    simp [hu, hfc]
+  have hfc : (userOf st res.uid).factorCount > 0 := by split at h <;> cases h; (. exact hs); (. exact hs)
+  have hcond : ((sessOf st sid).uid == 0 && decide ((userOf st res.uid).factorCount > 0)) = true := by simp [hu, hfc]
   rw [hcond] at h; cases h; exact ⟨hu, ⟨.oidc, res.uid, false, false⟩, 1, by simp [pendingOf, epochOf], rfl⟩
 /-- Step-up freshness, sensitive batch, Writer expiry & revocation, rotation batch, sid fence. -/
 def stepFresh (st : AuthSys) (ctx : AuthCtx) (need : Nat) : Bool := st.markers.any (fun m => m.uid == ctx.uid && m.sid == ctx.sid && m.epoch == ctx.epoch && need ≤ m.assurance && ctx.now ≤ m.expires)
@@ -2307,8 +2090,7 @@ theorem commit_pins_authority (st : AuthSys) (ctx : AuthCtx) (act : SensitiveAct
 inductive WriterRes where | commit (st' : AuthSys) | rejected deriving DecidableEq
 def writerApply (st : AuthSys) (b : AuthBatch) : WriterRes := if b.fenced && sessRevokedB st b.sid then .rejected else if !(b.pre.all (preHoldsB st)) then .rejected else if b.notExpired.all (fun r => expiresOf st r ≤ 2 ^ 50 && clockAtOp st b r ≤ 1000 * expiresOf st r) then .commit { st with writerCommits := st.writerCommits + 1 } else .rejected
 theorem writer_rejects_expired (st st' : AuthSys) (b : AuthBatch) : writerApply st b = .commit st' → ∀ r ∈ b.notExpired, expiresOf st r ≤ 2 ^ 50 ∧ clockAtOp st b r ≤ 1000 * expiresOf st r := by
-  intro h r hr; unfold writerApply at h; split at h
-  · cases h
+  intro h r hr; unfold writerApply at h; split at h; (. cases h)
   · split at h
     · cases h
     · split at h
@@ -2320,14 +2102,12 @@ theorem revoke_atomic (st st' : AuthSys) (sid : Nat) : revokeSid st sid = .ok st
   refine ⟨by simp [writerCommits], ?_, ?_, List.mem_cons_self .., Or.inl (List.mem_cons_self ..)⟩
   · unfold markersOf; dsimp only
     induction st.markers with
-    | nil => rfl
-    | cons m ms ih => simp only [List.filter_cons]; by_cases h1 : (m.sid != sid) = true <;> simp_all
+    | nil => rfl | cons m ms ih => simp only [List.filter_cons]; by_cases h1 : (m.sid != sid) = true <;> simp_all
   · unfold pendingOf; dsimp only
     induction st.pendings with
     | nil => rfl
     | cons p ps ih =>
-      simp only [List.filter_cons]
-      by_cases h1 : (p.1 != sid) = true
+      simp only [List.filter_cons]; by_cases h1 : (p.1 != sid) = true
       · rcases p with ⟨k, v⟩
         simp only [h1, ↓reduceIte, List.lookup_cons]; have hne : (sid == k) = false := beq_false_of_ne (fun h => (bne_iff_ne.mp h1) h.symm); rw [hne]; exact ih
       · simp only [Bool.eq_false_iff.mpr h1, Bool.false_eq_true, ↓reduceIte]; exact ih
@@ -2353,23 +2133,15 @@ theorem one_rotation_per_request (st st' : AuthSys) (req : ReqAction) : handle s
   intro h; subst h; cases req with
   | readOnly => simp [handle, rotations]
   | loginRot rq | stepupRot rq | privRot rq =>
-    dsimp only [handle]
-    cases hr : rotateBatch st rq with
+    dsimp only [handle]; cases hr : rotateBatch st rq with
     | status _ => simp [rotations]
     | commit s2 =>
-      unfold rotateBatch at hr; split at hr
-      · cases hr
-      · split at hr
-        · cases hr
-        · split at hr
-          · cases hr
-          · cases hr; simp [rotations]
+      unfold rotateBatch at hr; split at hr; (. cases hr)
+      . split at hr; (. cases hr); (. split at hr; (. cases hr); (. cases hr; simp [rotations]))
 private theorem sessRevoked_iff_B (st : AuthSys) (sid : Nat) : sessRevokedB st sid = true ↔ sessRevoked st sid := by
-  unfold sessRevokedB sessRevoked
-  cases hs : slotOf st sid with | none => simp | some sl => simp
+  unfold sessRevokedB sessRevoked; cases hs : slotOf st sid with | none => simp | some sl => simp
 theorem rotation_requires_unrevoked (st st' : AuthSys) (rq : RotReq) : rotateBatch st rq = .commit st' → ¬ sessRevoked st rq.oldSid ∧ sessRevoked st' rq.oldSid ∧ rq.oldSid ∈ st'.revoked ∧ ¬ sessRevoked st' rq.newSid ∧ markersOf st' rq.oldSid = [] ∧ (rq.kind ∈ [.stepup, .privChange] → epochOf st rq.uid = rq.epoch) ∧ (rq.kind = .stepup → ∃ m ∈ markersOf st' rq.newSid, m.uid = rq.uid ∧ m.epoch = rq.epoch) ∧ (writerCommits st st').length = 1 := by
-  intro h; unfold rotateBatch at h; split at h
-  · cases h
+  intro h; unfold rotateBatch at h; split at h; (. cases h)
   · rename_i hnr; split at h
     · cases h
     · rename_i hep; split at h
@@ -2381,17 +2153,14 @@ theorem rotation_requires_unrevoked (st st' : AuthSys) (rq : RotReq) : rotateBat
         refine ⟨hnrev, Or.inl (List.mem_cons_self ..), List.mem_cons_self .., ?_, ?_, ?_, ?_, by simp [writerCommits]⟩
         · unfold sessRevoked; rintro (hmem | ⟨sl, hsl, hrev⟩)
           · cases List.mem_cons.mp hmem with
-            | inl he => exact hne' he.symm
-            | inr hf => have h2 := (List.mem_filter.mp hf).2; simp at h2
+            | inl he => exact hne' he.symm | inr hf => have h2 := (List.mem_filter.mp hf).2; simp at h2
           · unfold slotOf at hsl; simp only [List.lookup_cons, beq_false_of_ne hne'.symm, beq_self_eq_true] at hsl
             cases hsl; cases hrev
-        · unfold markersOf; dsimp only
-          cases hk : rq.kind <;> simp [hfilt, hne'.symm]
+        . unfold markersOf; dsimp only; cases hk : rq.kind <;> simp [hfilt, hne'.symm]
         · intro hk; cases h : (epochOf st rq.uid == rq.epoch) with
           | true => exact beq_iff_eq.mp h
           | false =>
-            exfalso; apply hep; simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, bne_iff_ne]
-            constructor
+            exfalso; apply hep; simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, bne_iff_ne]; constructor
             · simp only [List.mem_cons, List.not_mem_nil, or_false] at hk; exact hk
             · intro he; rw [he] at h; simp at h
         · intro hk; rw [hk]; refine ⟨⟨rq.newSid, rq.uid, rq.newSid, rq.epoch, .totp, 2, st.now + 300⟩, ?_, rfl, rfl⟩
@@ -2426,29 +2195,16 @@ inductive AuthSteps : AuthSys → AuthSys → Prop where
 def AuthReachable (st : AuthSys) : Prop := AuthSteps initAuthSys st
 private theorem authSteps_epoch_mono (s₁ s₂ : AuthSys) (u : Nat) (hs : AuthSteps s₁ s₂) : epochOf s₁ u ≤ epochOf s₂ u := by
   induction hs with
-  | refl _ => exact Nat.le_refl _
-  | login _ _ _ _ => exact Nat.le_refl _
+  | refl _ => exact Nat.le_refl _ | login _ _ _ _ => exact Nat.le_refl _
   | stepup a b rq hr =>
-    unfold rotateBatch at hr
-    split at hr
-    · cases hr
-    · split at hr
-      · cases hr
-      · split at hr
-        · cases hr
-        · cases hr; exact Nat.le_refl _
+    unfold rotateBatch at hr; split at hr; (. cases hr)
+    . split at hr; (. cases hr); (. split at hr; (. cases hr); (. cases hr; exact Nat.le_refl _))
   | factorChange a b uid e' hp =>
-    unfold privChange at hp; cases hp
-    unfold epochOf; simp only [List.lookup_cons]
-    by_cases hu : (u == uid) = true
-    · rw [beq_iff_eq.mp hu]; simp
-    · rw [Bool.eq_false_iff.mpr hu]; exact Nat.le_refl _
-  | revoke _ _ _ hr => unfold revokeSid at hr; cases hr; exact Nat.le_refl _
-  | setRoleD _ _ _ => exact Nat.le_refl _
+    unfold privChange at hp; cases hp; unfold epochOf; simp only [List.lookup_cons]; by_cases hu : (u == uid) = true
+    (. rw [beq_iff_eq.mp hu]; simp); (. rw [Bool.eq_false_iff.mpr hu]; exact Nat.le_refl _)
+  | revoke _ _ _ hr => unfold revokeSid at hr; cases hr; exact Nat.le_refl _ | setRoleD _ _ _ => exact Nat.le_refl _
   | repair a uid _ =>
-    unfold epochOf; simp only [List.lookup_cons]
-    by_cases hu : (u == uid) = true
-    · rw [beq_iff_eq.mp hu]; simp
+    unfold epochOf; simp only [List.lookup_cons]; by_cases hu : (u == uid) = true; (. rw [beq_iff_eq.mp hu]; simp)
     · rw [Bool.eq_false_iff.mpr hu]; exact Nat.le_refl _
   | trans _ _ _ _ _ ih1 ih2 => exact Nat.le_trans ih1 ih2
 private theorem authSteps_preserves_sessEpoch (s₁ s₂ : AuthSys) (hs : AuthSteps s₁ s₂) (hinv : ∀ p ∈ s₁.sessions, p.2.epoch ≤ epochOf s₁ p.2.uid) : ∀ p ∈ s₂.sessions, p.2.epoch ≤ epochOf s₂ p.2.uid := by
@@ -2456,25 +2212,15 @@ private theorem authSteps_preserves_sessEpoch (s₁ s₂ : AuthSys) (hs : AuthSt
   | refl _ => exact hinv
   | login st sid uid f =>
     intro p hp; cases List.mem_cons.mp hp with
-    | inl he => subst he; exact Nat.le_refl _
-    | inr hr => exact hinv p hr
+    | inl he => subst he; exact Nat.le_refl _ | inr hr => exact hinv p hr
   | stepup a b rq hr =>
-    unfold rotateBatch at hr
-    split at hr
-    · cases hr
-    · split at hr
-      · cases hr
-      · split at hr
-        · cases hr
-        · cases hr; exact hinv
+    unfold rotateBatch at hr; split at hr; (. cases hr)
+    . split at hr; (. cases hr); (. split at hr; (. cases hr); (. cases hr; exact hinv))
   | factorChange a b uid e' hp =>
-    have hmo := authSteps_epoch_mono a b
-    unfold privChange at hp; cases hp
+    have hmo := authSteps_epoch_mono a b; unfold privChange at hp; cases hp
     intro p hp2; exact Nat.le_trans (hinv p hp2) (hmo p.2.uid (.factorChange a _ uid _ rfl))
-  | revoke a b sid hr => unfold revokeSid at hr; cases hr; exact hinv
-  | setRoleD a tgt nr => exact hinv
-  | repair a uid hd =>
-    intro p hp; exact Nat.le_trans (hinv p hp) (authSteps_epoch_mono a _ p.2.uid (.repair a uid hd))
+  | revoke a b sid hr => unfold revokeSid at hr; cases hr; exact hinv | setRoleD a tgt nr => exact hinv
+  | repair a uid hd => intro p hp; exact Nat.le_trans (hinv p hp) (authSteps_epoch_mono a _ p.2.uid (.repair a uid hd))
   | trans _ _ _ _ _ ih1 ih2 => exact ih2 (ih1 hinv)
 private theorem authReachable_sess_epoch_le (st : AuthSys) (hr : AuthReachable st) (uid : Nat) : ∀ s ∈ sessionsOf st uid, s.epoch ≤ epochOf st uid := by
   have hall := authSteps_preserves_sessEpoch initAuthSys st hr (fun _ h => by cases h)
@@ -2493,8 +2239,7 @@ theorem sensitive_needs_assurance_two (st : AuthSys) (ctx : AuthCtx) (act : Sens
   | inl h1 => cases h1 with | inl hne => exact absurd hu hne | inr ht => exact Or.inl ht
   | inr hr => exact Or.inr hr
 theorem priv_change_epoch_and_cookie (st st' : AuthSys) (uid e' : Nat) : AuthReachable st → privChange st uid = .ok (st', e') → epochOf st' uid = e' ∧ e' > epochOf st uid ∧ st'.cookie.epoch = e' ∧ st'.cookie.sid ∉ st'.revoked ∧ ∀ s ∈ sessionsOf st uid, ¬ accepts st' s := by
-  intro hreach hp; have hse := authReachable_sess_epoch_le st hreach uid
-  unfold privChange at hp; cases hp
+  intro hreach hp; have hse := authReachable_sess_epoch_le st hreach uid; unfold privChange at hp; cases hp
   refine ⟨by simp [epochOf], by omega, rfl, ?_, fun s hs hacc => ?_⟩
   · simp only [List.mem_filter, bne_iff_ne]; intro h; exact h.2 rfl
   · have hle := hse s hs
@@ -2566,8 +2311,7 @@ theorem dirty_repaired_by_maintenance (st : AuthSys) (uid g : Nat) (env : MaintE
   intro hdg hg _ hhl
   have hl : ∃ u, st.users.lookup uid = some u := by
     unfold userOf at hdg; cases h : st.users.lookup uid with
-    | none => rw [h] at hdg; simp [defaultUser] at hdg; omega
-    | some u => exact ⟨u, rfl⟩
+    | none => rw [h] at hdg; simp [defaultUser] at hdg; omega | some u => exact (.intro u rfl)
   rcases hl with ⟨u, hu⟩
   rcases find_in_users_idx st.users uid u hu with ⟨i, hi, hget⟩
   refine ⟨i + 1, by unfold passLength; omega, ?_⟩
@@ -2584,8 +2328,7 @@ theorem dirty_repaired_by_maintenance (st : AuthSys) (uid g : Nat) (env : MaintE
       | succ m ihm =>
         intro hz; dsimp only [maintN] at hz ⊢; split at hz
         · rename_i hm
-          rw [ite_eq_left_iff.mpr (fun hn => absurd hm hn)]
-          cases hgm : st.users[m]? with
+          rw [ite_eq_left_iff.mpr (fun hn => absurd hm hn)]; cases hgm : st.users[m]? with
           | none => rw [hgm] at hz; exact ihm hz
           | some p =>
             rcases p with ⟨u0, u'⟩; rw [hgm] at hz; dsimp only at hz ⊢
@@ -2605,8 +2348,7 @@ theorem cursor_fair (st : AuthSys) (uid : Nat) (env : MaintEnv) : fairCursor env
   intro _ hdg
   have hl : ∃ u, st.users.lookup uid = some u := by
     unfold userOf at hdg; cases h : st.users.lookup uid with
-    | none => rw [h] at hdg; simp [defaultUser] at hdg
-    | some u => exact ⟨u, rfl⟩
+    | none => rw [h] at hdg; simp [defaultUser] at hdg | some u => exact (.intro u rfl)
   rcases hl with ⟨u, hu⟩
   rcases find_in_users_idx st.users uid u hu with ⟨i, hi, hget⟩
   refine ⟨i + 1, by unfold passLength; omega, ?_⟩
@@ -2649,9 +2391,7 @@ private theorem authSteps_role_or_dirty (st st' : AuthSys) (target : Nat) (hs : 
   | refl _ => exact Or.inl ⟨rfl, fun h => Or.inl h, Nat.le_refl _⟩
   | login _ _ _ _ => exact Or.inl ⟨rfl, fun h => Or.inl h, Nat.le_refl _⟩
   | stepup a b rq hr =>
-    unfold rotateBatch at hr
-    split at hr
-    · cases hr
+    unfold rotateBatch at hr; split at hr; (. cases hr)
     · split at hr
       · cases hr
       · split at hr
@@ -2662,13 +2402,11 @@ private theorem authSteps_role_or_dirty (st st' : AuthSys) (target : Nat) (hs : 
     exact Or.inl ⟨rfl, fun h => Or.inl h, authSteps_epoch_mono a _ target (.factorChange a _ uid _ rfl)⟩
   | revoke s₁ s₂ sid hr => unfold revokeSid at hr; cases hr; exact Or.inl ⟨rfl, fun h => Or.inl h, Nat.le_refl _⟩
   | setRoleD s₁ tgt nr =>
-    by_cases ht : target = tgt
-    · subst ht; right; left; simp [userOf]
+    by_cases ht : target = tgt; (. subst ht; right; left; simp [userOf])
     · left; have hne := beq_false_of_ne ht
       exact ⟨by unfold roleOfSys; simp only [List.lookup_cons, hne], fun h => Or.inl (by unfold userOf at h ⊢; simp only [List.lookup_cons, hne]; exact h), Nat.le_refl _⟩
   | repair s₁ uid hd =>
-    by_cases ht : target = uid
-    · subst ht; right; right; simp [epochOf]
+    by_cases ht : target = uid; (. subst ht; right; right; simp [epochOf])
     · left; have hne := beq_false_of_ne ht
       exact ⟨rfl, fun h => Or.inl (by unfold userOf at h ⊢; simp only [List.lookup_cons, hne]; exact h), by unfold epochOf; simp only [List.lookup_cons, hne]; exact Nat.le_refl _⟩
   | trans s₁ s₂ s₃ h12 h23 ih1 ih2 =>
@@ -2682,29 +2420,24 @@ private theorem authSteps_role_or_dirty (st st' : AuthSys) (target : Nat) (hs : 
         cases h1.2.1 hd with
         | inl hd2 =>
           cases h2.2.1 hd2 with
-          | inl hd3 => exact Or.inl hd3
-          | inr he3 => exact Or.inr (Nat.lt_of_le_of_lt h1.2.2 he3)
+          | inl hd3 => exact Or.inl hd3 | inr he3 => exact Or.inr (Nat.lt_of_le_of_lt h1.2.2 he3)
         | inr he2 => exact Or.inr (Nat.lt_of_lt_of_le he2 h2.2.2)
       | inr h2 =>
         right; cases h2 with
-        | inl hd => exact Or.inl hd
-        | inr he => exact Or.inr (Nat.lt_of_le_of_lt h1.2.2 he)
+        | inl hd => exact Or.inl hd | inr he => exact Or.inr (Nat.lt_of_le_of_lt h1.2.2 he)
     | inr h1 =>
       cases ih2 with
       | inl h2 =>
         right; cases h1 with
         | inl hd =>
           cases h2.2.1 hd with
-          | inl hd3 => exact Or.inl hd3
-          | inr he3 => exact Or.inr (Nat.lt_of_le_of_lt hmo12 he3)
+          | inl hd3 => exact Or.inl hd3 | inr he3 => exact Or.inr (Nat.lt_of_le_of_lt hmo12 he3)
         | inr he => exact Or.inr (Nat.lt_of_lt_of_le he h2.2.2)
       | inr h2 =>
         right; cases h2 with
-        | inl hd => exact Or.inl hd
-        | inr he => exact Or.inr (Nat.lt_of_le_of_lt hmo12 he)
+        | inl hd => exact Or.inl hd | inr he => exact Or.inr (Nat.lt_of_le_of_lt hmo12 he)
 theorem set_role_obligation_durable (st st' : AuthSys) (target : Nat) : AuthSteps st st' → roleOfSys st' target ≠ roleOfSys st target → byTrackD st st' target → (userOf st' target).dirtyGen > 0 ∨ epochOf st' target > epochOf st target := by
-  intro hs hne _
-  cases authSteps_role_or_dirty st st' target hs with | inl h => exact absurd h.1 hne | inr h => exact h
+  intro hs hne _; cases authSteps_role_or_dirty st st' target hs with | inl h => exact absurd h.1 hne | inr h => exact h
 private def sampleRow : ChalRow := ⟨0, 1, bindTag cfg₀.kBind 1 1 1 0, 10, 100, 1, 1⟩
 private def sampleStore : StoreState := ⟨[(1, sampleRow)], 1, [1], [], [], [], []⟩
 private theorem sampleStore_inv : StoreInv sampleStore := ⟨⟨rfl, trivial⟩, fun k r h => by cases List.mem_singleton.mp h; decide⟩
@@ -2926,37 +2659,31 @@ private theorem applyFields_other (vals : List (Nat × Val)) (fields : List Fiel
   | nil => rfl
   | cons f fs ih =>
     dsimp only [applyFields]; rw [ih _ (fun g hg => hni g (List.mem_cons_of_mem _ hg))]
-    by_cases hfw : frameworkFields.contains f.name = true
-    · rw [hfw]; rfl
+    by_cases hfw : frameworkFields.contains f.name = true; (. rw [hfw]; rfl)
     · rw [Bool.eq_false_iff.mpr hfw]; simp only [Bool.false_eq_true, ↓reduceIte, List.lookup_cons]
       have hne : f.name ≠ c := by
         cases hni f (List.mem_cons_self ..) with | inl h => exact h | inr hm => exact absurd (List.contains_iff_mem.mpr hm) hfw
-      rw [beq_false_of_ne hne.symm]
-      induction vals with
+      rw [beq_false_of_ne hne.symm]; induction vals with
       | nil => rfl
       | cons p ps ihv =>
         rcases p with ⟨k, v⟩; simp only [List.filter_cons]
         by_cases hkf : (k != f.name) = true
-        · simp only [hkf, ↓reduceIte, List.lookup_cons]
-          cases (c == k) with | false => exact ihv | true => rfl
+        . simp only [hkf, reduceIte, List.lookup_cons]; cases (c == k) with | false => exact ihv | true => rfl
         · have hk : k = f.name := by simpa [bne_iff_ne] using hkf
           subst hk; simp only [bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, List.lookup_cons, beq_false_of_ne hne.symm]; exact ihv
 theorem edit_touches_only_edit_cols (reg : Registry) (t : Nat) (old : Row) (fields : List Field) (nv : List (Nat × Val)) : regValid reg t → editPlan reg t old fields = .ok nv → ∀ c, c ∉ reg.edit t → (editRow old nv).getCol c = old.getCol c := by
-  intro _ hep c hc; unfold editPlan at hep; split at hep
-  · cases hep
+  intro _ hep c hc; unfold editPlan at hep; split at hep; (. cases hep)
   · rename_i hna; cases hep; unfold editRow Row.getCol; dsimp only
     apply applyFields_other; intro f hf
     by_cases hfw : f.name ∈ frameworkFields
     · exact Or.inr hfw
     · left; intro heq; subst heq; apply hna
-      refine List.any_eq_true.mpr ⟨f, hf, ?_⟩
-      simp only [Bool.and_eq_true, Bool.not_eq_true']
+      refine List.any_eq_true.mpr (.intro f (.intro hf ?_)); simp only [Bool.and_eq_true, Bool.not_eq_true']
       exact ⟨by cases h : (reg.edit t).contains f.name with | false => rfl | true => exact absurd (List.contains_iff_mem.mp h) hc, by cases h : frameworkFields.contains f.name with | false => rfl | true => exact absurd (List.contains_iff_mem.mp h) hfw⟩
 theorem foreign_fields_rejected (reg : Registry) (t : Nat) (old : Row) (fields : List Field) : regValid reg t → (∃ f ∈ fields, f.name ∉ reg.edit t ∧ f.name ∉ frameworkFields) → editPlan reg t old fields = .bad400 := by
   intro _ ⟨f, hf, hne, hnf⟩; unfold editPlan
   have hany : fields.any (fun f => !(reg.edit t).contains f.name && !frameworkFields.contains f.name) = true := by
-    refine List.any_eq_true.mpr ⟨f, hf, ?_⟩
-    simp only [Bool.and_eq_true, Bool.not_eq_true']
+    refine List.any_eq_true.mpr (.intro f (.intro hf ?_)); simp only [Bool.and_eq_true, Bool.not_eq_true']
     exact ⟨by cases h : (reg.edit t).contains f.name with | false => rfl | true => exact absurd (List.contains_iff_mem.mp h) hne, by cases h : frameworkFields.contains f.name with | false => rfl | true => exact absurd (List.contains_iff_mem.mp h) hnf⟩
   rw [hany]; rfl
 theorem framework_fields_exempt (reg : Registry) (t : Nat) (old : Row) (fields fw : List Field) : (∀ f ∈ fw, f.name ∈ frameworkFields) → editPlan reg t old (fields ++ fw) = editPlan reg t old fields := by
@@ -2978,19 +2705,15 @@ theorem framework_fields_exempt (reg : Registry) (t : Nat) (old : Row) (fields f
   unfold editPlan; rw [hany, hap]
 private theorem inScope_iff_B (st : AdminState) (ctx : AdminCtx) (req : AdminReq) : inScopeB st ctx req = true ↔ inScope st ctx req := by unfold inScopeB inScope; cases ctx.scope <;> simp
 private theorem mutate_write_full (st : AdminState) (ctx : AdminCtx) (req : AdminReq) (b : AdminBatch) (hm : mutate st ctx req = .write b) : inScope st ctx req ∧ b.pre = operatorPins ctx ++ stepupPins st ctx ∧ b.pins = [⟨req.table, req.pk, curVer st req.table req.pk, (st.reg.tenantCol req.table).getD 0, .int (rowTenantAt st req.table req.pk)⟩] ∧ ∃ nr, b.ops = [.assertNotExpired ctx.stepupRef, .writeRow req.table req.pk nr, .writeAudit (opForCtx ctx)] := by
-  unfold mutate at hm
-  split at hm
-  · cases hm
+  unfold mutate at hm; split at hm; (. cases hm)
   · split at hm
     · cases hm
     · rename_i _ hsc
       have hsc' : inScope st ctx req := (inScope_iff_B st ctx req).mp (by cases h : inScopeB st ctx req <;> simp_all)
       cases him : effIfMatch req with
-      | absent => rw [him] at hm; cases hm
-      | star => rw [him] at hm; cases hm
+      | absent => rw [him] at hm; cases hm | star => rw [him] at hm; cases hm
       | tag v =>
-        rw [him] at hm; dsimp only at hm; split at hm
-        · cases hm
+        rw [him] at hm; dsimp only at hm; split at hm; (. cases hm)
         · split at hm
           · cases hm
           · cases hkind : req.kind with
@@ -2998,9 +2721,7 @@ private theorem mutate_write_full (st : AdminState) (ctx : AdminCtx) (req : Admi
               rw [hkind] at hm; dsimp only at hm
               cases hv : validateEdit st.reg req.table (rowOf st req.table req.pk) req.fields <;>
               cases he : editPlan st.reg req.table (rowOf st req.table req.pk) req.fields <;>
-              rw [hv, he] at hm <;> try cases hm
-              dsimp only at hm; split at hm
-              · cases hm
+              (rw [hv, he] at hm <;> try cases hm); dsimp only at hm; split at hm; (. cases hm)
               · cases hm; exact ⟨hsc', rfl, rfl, _, rfl⟩
             | view | del => rw [hkind] at hm; cases hm; exact ⟨hsc', rfl, rfl, _, rfl⟩
 theorem write_pins_version_and_tenant (st : AdminState) (t k : Nat) (ctx : AdminCtx) (req : AdminReq) (b : AdminBatch) : regValid st.reg t → req.table = t → st.reg.tenantCol t = some k → mutate st ctx req = .write b → ⟨t, req.pk, curVer st t req.pk, k, .int (rowTenantAt st t req.pk)⟩ ∈ b.pins ∧ (∀ p ∈ b.pins, p.table = t ∧ p.pk = req.pk) ∧ inScope st ctx req ∧ b.pre = operatorPins ctx ++ stepupPins st ctx := by
@@ -3008,9 +2729,7 @@ theorem write_pins_version_and_tenant (st : AdminState) (t k : Nat) (ctx : Admin
   rcases mutate_write_full st ctx req b hm with ⟨hsc, hpre, hpins, _⟩; rw [htc] at hpins; simp only [Option.getD_some] at hpins; exact ⟨by rw [hpins]; exact List.mem_cons_self .., fun p hp => by rw [hpins] at hp; cases List.mem_singleton.mp hp; exact ⟨rfl, rfl⟩, hsc, hpre⟩
 theorem mutations_seq_pk_only (reg : Registry) (t : Nat) : regValid reg t → mutable reg t → reg.identity t = .seqPk := fun hv hm => hv.2.2.2.2 hm
 private theorem writerApply_props (st st' : AdminState) (b : AdminBatch) (h : writerApply st b = .commit st') : st'.nextPk = st.nextPk ∧ st'.committed = b.op :: st.committed ∧ st'.log = st.log ++ [auditOf b.op] := by
-  unfold writerApply at h
-  split at h
-  · cases h
+  unfold writerApply at h; split at h; (. cases h)
   · split at h
     · cases h
     · split at h
@@ -3029,8 +2748,7 @@ private theorem adminSteps_nextPk_mono (s₁ s₂ : AdminState) (hs : AdminSteps
       | write b =>
         dsimp only; split
         · cases hw : writerApply a b with
-          | status _ => exact Nat.le_refl _
-          | commit st' => rw [(writerApply_props a st' b hw).1]; exact Nat.le_refl _
+          | status _ => exact Nat.le_refl _ | commit st' => rw [(writerApply_props a st' b hw).1]; exact Nat.le_refl _
         · exact Nat.le_refl _
       | status _ | noop => exact Nat.le_refl _
   | trans _ _ _ _ _ ih1 ih2 => exact Nat.le_trans ih1 ih2
@@ -3049,17 +2767,14 @@ theorem stale_version_412 (st st' : AdminState) (t : Nat) (ctx : AdminCtx) (req 
 theorem asserts_first (st : AdminState) (ctx : AdminCtx) (req : AdminReq) (b : AdminBatch) : mutate st ctx req = .write b → ∀ (i j : Nat), isAssert (b.ops[i]?) → isWrite (b.ops[j]?) → i < j := by
   intro hm i j hi hj
   rcases (mutate_write_full st ctx req b hm).2.2.2 with ⟨nr, hops⟩
-  rw [hops] at hi hj
-  cases i with
+  rw [hops] at hi hj; cases i with
   | zero =>
     cases j with
-    | zero => simp [isWrite] at hj
-    | succ j => exact Nat.zero_lt_succ j
+    | zero => simp [isWrite] at hj | succ j => exact Nat.zero_lt_succ j
   | succ i =>
     cases i with
     | zero => simp [isAssert] at hi
-    | succ i =>
-      cases i with | zero => simp [isAssert] at hi | succ i => simp [isAssert] at hi
+    | succ i => cases i with | zero => simp [isAssert] at hi | succ i => simp [isAssert] at hi
 theorem expired_marker_403 (st st' : AdminState) (ctx : AdminCtx) (req : AdminReq) (b : AdminBatch) : mutate st ctx req = .write b → allHold st' b.pre → pinsHold st' b.pins → ¬ assertsHold st' b.ops → writerApply st' b = .status 403 := by
   intro _ hpre hpin hna; unfold writerApply; unfold allHold at hpre; unfold pinsHold at hpin; unfold assertsHold at hna; rw [hpre, hpin, Bool.eq_false_iff.mpr hna]; rfl
 theorem error_mapping_exact (m : List Char) : adminStatus (.precondFailed m) = 412 ∧ adminStatus (.notFound m) = 403 ∧ (isPrefixChars uniquePrefix m = true → adminStatus (.conflict m) = 409) ∧ (¬ isPrefixChars uniquePrefix m = true → adminStatus (.conflict m) = 403) := ⟨rfl, rfl, fun h => by simp [adminStatus, h], fun h => by simp [adminStatus, Bool.eq_false_iff.mpr h]⟩
@@ -3207,8 +2922,7 @@ def redirect (_cfg : ClientCfg) (u u' : Url) (_st : Nat) : SimpleRedirRes := if 
 theorem unsafe_cross_origin_refused (cfg : ClientCfg) (r : Req) (st : Nat) (u' : Url) (res : RedirRes) : redirectStep cfg r st u' = res → st ∈ [301, 302, 307, 308] → r.hops < cfg.maxRedirects → urlValid cfg u' → ¬ (r.url.scheme = .https ∧ u'.scheme = .http) → crossOrigin r.url u' → (r.method ∈ [.put, .patch, .delete] ∨ (r.method = .post ∧ st ∈ [307, 308])) → res = .refuse .unsafeResend := by
   intro h hst hhop hv hnd hco hm; subst h; unfold redirectStep
   have hst' : st ∈ [301, 302, 303, 307, 308] := by
-    simp only [List.mem_cons, List.not_mem_nil, or_false] at hst ⊢
-    rcases hst with rfl | rfl | rfl | rfl <;> simp
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at hst |-; rcases hst with rfl | rfl | rfl | rfl <;> simp
   have hnd' : (r.url.scheme == .https && u'.scheme == .http) = false := by
     cases h : (r.url.scheme == .https && u'.scheme == .http) with
     | false => rfl | true => simp only [Bool.and_eq_true, beq_iff_eq] at h; exact absurd h hnd
@@ -3220,8 +2934,7 @@ theorem unsafe_cross_origin_refused (cfg : ClientCfg) (r : Req) (st : Nat) (u' :
   have hhopB : (!decide (r.hops < cfg.maxRedirects)) = false := by simp [hhop]
   rw [hstB, hhopB, hv, Bool.not_true, hnd', hco', hm']; rfl
 theorem dropped_body_drops_body_headers (cfg : ClientCfg) (r r' : Req) (u u' : Url) (st : Nat) : hopReq cfg r u u' st = .ok r' → r'.body = none → ∀ h ∈ bodyHeaders, h ∉ names r'.headers := by
-  intro hh hb h hbh hmem; unfold hopReq at hh
-  cases hs : redirectStep cfg { r with url := u } st u' with
+  intro hh hb h hbh hmem; unfold hopReq at hh; cases hs : redirectStep cfg { r with url := u } st u' with
   | refuse _ => rw [hs] at hh; cases hh
   | follow r1 =>
     rw [hs] at hh; cases hh
@@ -3281,8 +2994,7 @@ def run (cfg : ClientCfg) (env : List OracleStep) (req : Req) : RunOut := runLoo
 private def runInv (cfg : ClientCfg) (evs : List TraceEv) (htr : List HopRec) (hop att : Nat) : Prop := att ≤ 1 + cfg.maxRedirects + cfg.maxRetries ∧ hop ≤ cfg.maxRedirects ∧ (∀ e ∈ evs, match e with | .received h _ | .retried h => h.attempt < att | _ => True) ∧ (∀ i h, evs[i]? = some (.sent h) → h.crossOrigin = true → h.body = none ∧ h.method ∈ [.mGet, .head, .options] ∧ (∀ n ∈ names h.headers, (n ∈ forwardAllowlist ∧ n ∉ stripList cfg) ∨ n ∈ clientOwned) ∧ (∀ n ∈ names h.headers, n ∈ clientOwned ∨ n ∈ names (prevSanitized evs i).headers) ∧ h.partition = uncredPartition) ∧ (∀ (i : Nat) (d : DialEv), evs[i]? = some (TraceEv.dialed d) → (∃ j < i, evs[j]? = some (TraceEv.validated d.hop d.answers) ∧ (∀ a ∈ d.answers, ipAllowed cfg (normalize a)) ∧ d.ip ∈ d.answers.map normalize) ∧ (∃ j < i, evs[j]? = some (TraceEv.admitted d.hop d.attempt (physKey d) d.lease) ∧ ∀ (k : Nat), j < k → k < i → evs[k]? ≠ some (TraceEv.released d.lease d.hop d.attempt))) ∧ (∀ h, .retried h ∈ evs → h.method ∈ idempotentMethods) ∧ (∀ h, .received h .tlsOrConnect ∈ evs → .retried h ∉ evs) ∧ (∀ h, .received h .tooLarge ∈ evs → .retried h ∉ evs) ∧ (∀ h ∈ htr, ∀ a ∈ h.attemptTrace, (a.connectOnly = true → a.wireSends = 0) ∧ ((h.method ∉ poolIdempotent ∨ h.noReuse = true) → a.wireSends ≤ 1) ∧ a.wireSends ≤ 2)
 private theorem getElem?_append_left_of_lt {α : Type} (xs ys : List α) (i : Nat) (hi : i < xs.length) : (xs ++ ys)[i]? = xs[i]? := by simp [List.getElem?_append_left hi]
 private theorem take_append_prefix {α : Type} (xs ys : List α) (i : Nat) (hi : i ≤ xs.length) : (xs ++ ys).take i = xs.take i := by
-  rw [List.take_append]; have h0 : i - xs.length = 0 := by omega
-  rw [h0]; simp
+  (rw [List.take_append]; have h0 : i - xs.length = 0 := by omega); rw [h0]; simp
 private theorem lastSent_append_no_sent (xs ys : List TraceEv) (hno : ∀ e ∈ ys, match e with | .sent _ => False | _ => True) : lastSent (xs ++ ys) = lastSent xs := by
   unfold lastSent; rw [List.reverse_append]
   have hnone : (ys.reverse.find? (fun e => match e with | .sent _ => true | _ => false)) = none := by
@@ -3291,8 +3003,7 @@ private theorem lastSent_append_no_sent (xs ys : List TraceEv) (hno : ∀ e ∈ 
     | some e =>
       have hm := List.mem_reverse.mp (List.mem_of_find?_eq_some h)
       have hs := List.find?_some (p := fun (e : TraceEv) => match e with | .sent _ => true | _ => false) h
-      have hbad := hno e hm
-      cases e <;> simp at hs hbad
+      have hbad := hno e hm; cases e <;> simp at hs hbad
   rw [List.find?_append, hnone]; rfl
 private theorem runLoop_inv (cfg : ClientCfg) (env : List OracleStep) (r : Req) (hop att retries : Nat) (evs : List TraceEv) (htr : List HopRec) (hinv : runInv cfg evs htr hop att) : let out := runLoop cfg env r hop att retries evs htr
     runInv cfg out.events out.hopTrace out.hops out.attempts := by
@@ -3560,24 +3271,13 @@ theorem breaker_inv_preserved (cfg : ClientCfg) (b : Breaker) (ev : BrEv) : brIn
   intro hi; cases b with
   | closed g f =>
     cases ev with
-    | ok =>
-      dsimp only [brStep]; split
-      · assumption
-      · trivial
-    | fail =>
-      dsimp only [brStep]; split
-      · assumption
-      · trivial
-    | addProbe _ => exact hi
-    | openNow _ => trivial
+    | ok => dsimp only [brStep]; split; (. assumption); (. trivial)
+    | fail => dsimp only [brStep]; split; (. assumption); (. trivial) | addProbe _ => exact hi | openNow _ => trivial
   | openSt g u => cases ev <;> trivial
   | halfOpen g ps =>
     cases ev with
     | ok | fail => exact hi
-    | addProbe p =>
-      dsimp only [brStep]; split
-      · rename_i h; dsimp only [brInv]; simp; omega
-      · exact hi
+    | addProbe p => dsimp only [brStep]; split; (. rename_i h; dsimp only [brInv]; simp; omega); (. exact hi)
     | openNow _ => trivial
 theorem stale_outcome_ignored (cfg : ClientCfg) (b : Breaker) (g r : Nat) (ev : BrEv) : g ≠ genOf b → brRecord cfg b g r ev = b := by intro hne; unfold brRecord; simp [bne_iff_ne, hne]
 theorem probe_released_on_expiry (cfg : ClientCfg) (b : Breaker) (g now : Nat) (ps : List Probe) (p : Probe) : brInv cfg b → b = .halfOpen g ps → p ∈ ps → now ≥ p.expires → p ∉ probesOf (brTick cfg b now) := by
@@ -3660,26 +3360,20 @@ private theorem lookup_filter_self_none {β : Type} (xs : List (Nat × β)) (w :
   | cons p ps ih =>
     rcases p with ⟨k, v⟩; simp only [List.filter_cons]
     by_cases h : (k != w) = true
-    · simp only [h, ↓reduceIte, List.lookup_cons]
-      rw [beq_false_of_ne (fun he => (bne_iff_ne.mp h) he.symm)]; exact ih
+    . simp only [h, reduceIte, List.lookup_cons]; rw [beq_false_of_ne (fun he => (bne_iff_ne.mp h) he.symm)]; exact ih
     · simp only [Bool.eq_false_iff.mpr h, Bool.false_eq_true, ↓reduceIte]; exact ih
 theorem stale_lease_ignored (gs : GateState) (l : Lease) (n q o : Nat) : gateInv gs → some l ≠ currentLease gs l.worker → l ∉ wedgedLeases gs → acct (gateStep gs (.free l.worker l q)) = acct gs ∧ acct (gateStep gs (.hopDone l n q o)) = acct gs := by
   intro hinv hne hnw
   have hall : ∀ w', some l ≠ currentLease gs w' := fun w' heq => by
-    have hwk := (hinv.2.2.2.2.2.2.1 w' l heq.symm).2
-    rw [hwk] at hne; exact hne heq
+    have hwk := (hinv.2.2.2.2.2.2.1 w' l heq.symm).2; rw [hwk] at hne; exact hne heq
   constructor
   · dsimp only [gateStep]
     have hwl : (wedgedLease gs l.worker == some l) = false := by
       cases h : wedgedLease gs l.worker with
       | none => rfl
       | some l0 => have hmem : l0 ∈ wedgedLeases gs := List.mem_map.mpr ⟨(l.worker, l0), mem_of_lookup_eq_some h, rfl⟩; exact beq_false_of_ne (fun he => hnw (by cases he; exact hmem))
-    have hcl : (currentLease gs l.worker == some l) = false := beq_false_of_ne (fun h => hne h.symm)
-    split
-    · rfl
-    · split
-      · rfl
-      · rw [hwl, hcl]; rfl
+    have hcl : (currentLease gs l.worker == some l) = false := beq_false_of_ne (fun h => hne h.symm); split; (. rfl)
+    . split; (. rfl); (. rw [hwl, hcl]; rfl)
   · dsimp only [gateStep]
     have h1 : gs.acct.leases.any (fun p => currentLease gs p.1 == some l) = false := by
       cases h : gs.acct.leases.any (fun p => currentLease gs p.1 == some l) with | false => rfl | true => rcases List.any_eq_true.mp h with ⟨p, _, heq⟩; exact absurd (beq_iff_eq.mp heq).symm (hall p.1)
@@ -3687,9 +3381,7 @@ theorem stale_lease_ignored (gs : GateState) (l : Lease) (n q o : Nat) : gateInv
       cases h : gs.wedgedLeases.any (fun p => p.2 == l) with | false => rfl | true => rcases List.any_eq_true.mp h with ⟨p, hp, heq⟩; exact absurd (List.mem_map.mpr ⟨p, hp, beq_iff_eq.mp heq⟩) hnw
     rw [h1, h2]; rfl
 theorem op_applied_once (gs : GateState) (l : Lease) (q x : Nat) : appliedOps (gateStep gs (.op l q x)) l = appliedOps gs l ∨ (q ∉ appliedOps gs l ∧ appliedOps (gateStep gs (.op l q x)) l = q :: appliedOps gs l) := by
-  dsimp only [gateStep]
-  by_cases hc : (appliedOps gs l).contains q = true
-  · rw [hc]; left; rfl
+  dsimp only [gateStep]; by_cases hc : (appliedOps gs l).contains q = true; (. rw [hc]; left; rfl)
   · rw [Bool.eq_false_iff.mpr hc]; right
     exact ⟨fun hm => hc (List.contains_iff_mem.mpr hm), by unfold appliedOps; simp⟩
 theorem scope_cap_holds (gs : GateState) (m : GateMsg) : gateInv gs → gateInv (gateStep gs m) ∧ ∀ sc, (scopeKeys (gateStep gs m) sc).length ≤ gs.maxOriginsPerScope := by
@@ -3706,16 +3398,14 @@ theorem scope_cap_holds (gs : GateState) (m : GateMsg) : gateInv gs → gateInv 
       · rename_i hnr
         refine ⟨hsk, hwc, hcr, hrr, hwl, hwuniq, hclnw, fun x hx hm => ?_⟩
         cases List.mem_cons.mp hx with
-        | inl he => subst he; exact hnr (List.contains_iff_mem.mpr hm)
-        | inr ho => exact hdisj x ho hm
+        | inl he => subst he; exact hnr (List.contains_iff_mem.mpr hm) | inr ho => exact hdisj x ho hm
     | reserve r _ _ =>
       dsimp only [gateStep]; split
       · exact ⟨hsk, hwc, hcr, hrr, hwl, hwuniq, hclnw, hdisj⟩
       · rename_i hnt
         refine ⟨hsk, hwc, hcr, hrr, hwl, hwuniq, hclnw, fun x hx hm => ?_⟩
         cases List.mem_cons.mp hm with
-        | inl he => subst he; exact hnt (List.contains_iff_mem.mpr hx)
-        | inr ho => exact hdisj x hx ho
+        | inl he => subst he; exact hnt (List.contains_iff_mem.mpr hx) | inr ho => exact hdisj x hx ho
     | callDequeue r =>
       dsimp only [gateStep]
       exact ⟨hsk, hwc, hcr, hrr, hwl, hwuniq, hclnw, fun x hx hm => hdisj x hx (List.mem_filter.mp hm).1⟩
@@ -3723,8 +3413,7 @@ theorem scope_cap_holds (gs : GateState) (m : GateMsg) : gateInv gs → gateInv 
       dsimp only [gateStep]; split
       · rename_i hlt
         refine ⟨fun sc' => ?_, hwc, hcr, hrr, hwl, hwuniq, hclnw, hdisj⟩
-        unfold scopeKeys at hlt ⊢; dsimp only; simp only [List.lookup_cons]
-        by_cases he : (sc' == sc) = true
+        unfold scopeKeys at hlt |-; dsimp only; simp only [List.lookup_cons]; by_cases he : (sc' == sc) = true
         · rw [he]; simp only [Option.getD_some, List.length_cons]; omega
         · rw [Bool.eq_false_iff.mpr he]; exact hsk sc'
       · exact ⟨hsk, hwc, hcr, hrr, hwl, hwuniq, hclnw, hdisj⟩
@@ -3807,8 +3496,7 @@ theorem scope_cap_holds (gs : GateState) (m : GateMsg) : gateInv gs → gateInv 
                 · rw [hw']; exact ⟨(hwl w' l' hm).1, rfl⟩
                 · rw [Bool.eq_false_iff.mpr hw']; exact hwl w' l' hm
               · intro w' l' hl'; rw [hcl_upd] at hl'; by_cases hw' : (w' == w) = true
-                · rw [hw'] at hl'; cases hl'
-                · rw [Bool.eq_false_iff.mpr hw'] at hl'; exact hclnw w' l' hl'
+                (. rw [hw'] at hl'; cases hl'); (. rw [Bool.eq_false_iff.mpr hw'] at hl'; exact hclnw w' l' hl')
             · exact ⟨hsk, hwc, hcr, hrr, hwl, hwuniq, hclnw, hdisj⟩
   have hmax : (gateStep gs m).maxOriginsPerScope = gs.maxOriginsPerScope := by
     cases m <;> dsimp only [gateStep] <;> repeat (first | rfl | split)
@@ -3821,20 +3509,15 @@ theorem wedged_permits_kept (gs : GateState) (w : Nat) (m : GateMsg) : gateInv g
   have hwl_mem : (w, wl) ∈ gs.wedgedLeases := mem_of_lookup_eq_some hwl; have hcur_none : currentLease gs w = none := (hinv.2.2.2.2.1 w wl hwl_mem).2
   cases m with
   | tick _ | op _ _ _ | cancel _ | reserve _ _ _ | callDequeue _ | addScopeKey _ _ | workerExit _ =>
-    dsimp only [gateStep]
-    first | exact List.Subset.refl _ | (split <;> exact List.Subset.refl _)
+    dsimp only [gateStep]; first | exact List.Subset.refl _ | (split <;> exact List.Subset.refl _)
   | free w' l q =>
-    dsimp only [gateStep]
-    by_cases hww : w' = w
+    dsimp only [gateStep]; by_cases hww : w' = w
     · subst hww
       have hne_l : l ≠ wl := fun he => by subst he; exact hnf q (by rw [hlw])
       have hwlf : (wedgedLease gs w' == some l) = false := by
         rw [hwl]; exact beq_false_of_ne (fun h => hne_l (Option.some.inj h).symm)
-      split
-      · exact List.Subset.refl _
-      · split
-        · exact List.Subset.refl _
-        · rw [hwlf, hcur_none]; exact List.Subset.refl _
+      split; (. exact List.Subset.refl _)
+      . split; (. exact List.Subset.refl _); (. rw [hwlf, hcur_none]; exact List.Subset.refl _)
     · split
       · exact List.Subset.refl _
       · split
@@ -3875,24 +3558,12 @@ theorem reserve_handoff (gs : GateState) (r : Nat) (m : GateMsg) : gateInv gs �
   intro _ hr _ hnd; cases m with
   | tick _ | op _ _ _ | addScopeKey _ _ | workerExit _ => dsimp only [gateStep]; first | exact hr | (split <;> exact hr)
   | free _ _ _ =>
-    dsimp only [gateStep]
-    split
-    · exact hr
-    · split
-      · exact hr
-      · split
-        · exact hr
-        · split <;> exact hr
+    dsimp only [gateStep]; split; (. exact hr); (. split; (. exact hr); (. split; (. exact hr); (. split <;> exact hr)))
   | hopDone _ _ _ _ => dsimp only [gateStep]; split <;> exact hr
-  | reserve r' _ _ =>
-    dsimp only [gateStep]
-    split
-    · exact hr
-    · exact List.mem_cons_of_mem _ hr
+  | reserve r' _ _ => dsimp only [gateStep]; split; (. exact hr); (. exact List.mem_cons_of_mem _ hr)
   | cancel r' =>
     have hne : r' ≠ r := fun h => hnd (Or.inr (by subst h; rfl)); dsimp only [gateStep]; split
-    · unfold reserved; dsimp only; exact List.mem_filter.mpr ⟨hr, bne_iff_ne.mpr hne.symm⟩
-    · exact hr
+    (. unfold reserved; dsimp only; exact List.mem_filter.mpr (.intro hr (bne_iff_ne.mpr hne.symm))); (. exact hr)
   | callDequeue r' => have hne : r' ≠ r := fun h => hnd (Or.inl (by subst h; rfl)); dsimp only [gateStep]; unfold reserved; dsimp only; exact List.mem_filter.mpr ⟨hr, bne_iff_ne.mpr hne.symm⟩
 theorem cancel_acked (gs : GateState) (r : Nat) : gateInv gs → newAcks gs (gateStep gs (.cancel r)) = [.cancelAck r] := by intro _; dsimp only [gateStep, newAcks]; split <;> rfl
 theorem free_dup_reacked (gs : GateState) (w : Nat) (l : Lease) (q : Nat) : gateInv gs → (l, q) ∈ completedRing gs w → (l, q) ∉ retiredRing gs w → newAcks gs (gateStep gs (.free w l q)) = [.ack l q] ∧ acct (gateStep gs (.free w l q)) = acct gs := by
@@ -3908,9 +3579,7 @@ theorem wedged_free_retires (gs : GateState) (w : Nat) (l : Lease) (q : Nat) : g
     cases h : (completedRing gs w).contains (l, q) with | false => rfl | true => exact absurd (List.contains_iff_mem.mp h) hnc
   dsimp only [gateStep]; rw [hnr, hnc', hwl]; simp only [Bool.false_eq_true, ↓reduceIte, beq_self_eq_true]
   refine ⟨by unfold permitsOf; simp, rfl, by unfold retiredRing; simp, by unfold wedgedLease; exact lookup_filter_self_none _ w, ?_⟩
-  unfold wedgedCounted; dsimp only
-  split
-  · rename_i hc; exact List.contains_iff_mem.mp hc
+  unfold wedgedCounted; dsimp only; split; (. rename_i hc; exact List.contains_iff_mem.mp hc)
   · exact List.mem_cons_self ..
 theorem retire_replayed (gs : GateState) (w : Nat) (l : Lease) (q : Nat) : gateInv gs → (l, q) ∈ retiredRing gs w → newAcks gs (gateStep gs (.free w l q)) = [.ackRetire l q] ∧ acct (gateStep gs (.free w l q)) = acct gs := by intro _ hr; dsimp only [gateStep, newAcks, acct]; rw [List.contains_iff_mem.mpr hr]; exact ⟨rfl, rfl⟩
 theorem wedged_counted_until_exit (gs : GateState) (w : Nat) (m : GateMsg) : gateInv gs → w ∈ wedgedCounted gs → alive gs w → w ∈ wedgedCounted (gateStep gs m) ∧ (wedgedCounted (gateStep gs m)).length ≤ gs.workers ∧ retiredRing gs w ⊆ retiredRing (gateStep gs m) w := by
@@ -3921,34 +3590,25 @@ theorem wedged_counted_until_exit (gs : GateState) (w : Nat) (m : GateMsg) : gat
   · cases m with
     | tick _ | op _ _ _ | cancel _ | reserve _ _ _ | callDequeue _ | addScopeKey _ _ | hopDone _ _ _ _ => dsimp only [gateStep]; first | exact hwc | (split <;> exact hwc)
     | free w' l q =>
-      dsimp only [gateStep]
-      split
-      · exact hwc
+      dsimp only [gateStep]; split; (. exact hwc)
       · split
         · exact hwc
         · split
-          · unfold wedgedCounted; dsimp only
-            split
-            · exact hwc
-            · exact List.mem_cons_of_mem _ hwc
+          . unfold wedgedCounted; dsimp only; split; (. exact hwc); (. exact List.mem_cons_of_mem _ hwc)
           · split <;> exact hwc
     | workerExit w' =>
-      dsimp only [gateStep]; split
-      · exact hwc
+      dsimp only [gateStep]; split; (. exact hwc)
       · rename_i hna; unfold wedgedCounted; dsimp only
         have hne : w ≠ w' := fun h => hna (by subst h; exact List.contains_iff_mem.mpr hal); exact List.mem_filter.mpr ⟨hwc, bne_iff_ne.mpr hne⟩
   · cases m with
     | tick _ | op _ _ _ | cancel _ | reserve _ _ _ | callDequeue _ | addScopeKey _ _ | hopDone _ _ _ _ | workerExit _ => dsimp only [gateStep]; first | exact List.Subset.refl _ | (split <;> exact List.Subset.refl _)
     | free w' l q =>
-      dsimp only [gateStep]
-      split
-      · exact List.Subset.refl _
+      dsimp only [gateStep]; split; (. exact List.Subset.refl _)
       · split
         · exact List.Subset.refl _
         · split
           · unfold retiredRing; dsimp only; simp only [List.lookup_cons]
-            by_cases hw : (w == w') = true
-            · rw [hw, beq_iff_eq.mp hw]; intro x hx; exact List.mem_cons_of_mem _ hx
+            by_cases hw : (w == w') = true; (. rw [hw, beq_iff_eq.mp hw]; intro x hx; exact List.mem_cons_of_mem _ hx)
             · rw [Bool.eq_false_iff.mpr hw]; exact List.Subset.refl _
           · split <;> exact List.Subset.refl _
 /-- Caller cancel handoff & Worker free-ack wait submodels. -/
@@ -3969,21 +3629,17 @@ private theorem retryCancelLoop_hands_off (r : Nat) (sched : List Bool) : ∀ (c
   induction sched with
   | nil =>
     intro c _; dsimp only [retryCancelLoop]; cases hc : c.gateAlive with
-    | true => left; simp [cancelEnqueued]
-    | false => right; simp [gateGone]
+    | true => left; simp [cancelEnqueued] | false => right; simp [gateGone]
   | cons b rest ih =>
     intro c hret; cases b with
     | false =>
       dsimp only [retryCancelLoop] at hret ⊢; cases hc : c.gateAlive with
-      | true => left; simp [cancelEnqueued]
-      | false => right; simp [gateGone]
+      | true => left; simp [cancelEnqueued] | false => right; simp [gateGone]
     | true =>
       dsimp only [retryCancelLoop] at hret ⊢; cases hc : c.gateAlive with
-      | true => rw [hc] at hret; exact ih _ hret
-      | false => right; simp [gateGone]
+      | true => rw [hc] at hret; exact ih _ hret | false => right; simp [gateGone]
 theorem caller_hands_off (c c' : CallerState) (r : Nat) : (callerRun c (.reserveTimeout r) = c' ∨ callerRun c (.callSendRefused r) = c') → c'.returned = true → cancelEnqueued c' r ∨ gateGone c' := by
-  intro h hret
-  cases h with
+  intro h hret; cases h with
   | inl h1 => subst h1; exact retryCancelLoop_hands_off r c.refuseSchedule c hret
   | inr h2 => subst h2; exact retryCancelLoop_hands_off r c.refuseSchedule c hret
 structure WorkerState where (awaitingAck : Option Nat) (running : Nat) (mailbox : List Nat) deriving DecidableEq
@@ -4052,8 +3708,7 @@ def ringAfter (bs : List MetaBlock) : DistRing := ringAfter' initRing bs
 theorem distance_ring_stream_wide (b₁ b₂ : List MetaBlock) : ringAfter (b₁ ++ b₂) = ringAfter' (ringAfter b₁) b₂ := by
   have hgen : ∀ (r : DistRing) (xs ys : List MetaBlock), ringAfter' r (xs ++ ys) = ringAfter' (ringAfter' r xs) ys := by
     intro r xs; induction xs generalizing r with
-    | nil => intro _; rfl
-    | cons b bs ih => intro ys; cases b <;> exact ih _ ys
+    | nil => intro _; rfl | cons b bs ih => intro ys; cases b <;> exact ih _ ys
   exact hgen initRing b₁ b₂
 structure DecCfg where (stream : BrotliStream) (remBlocks : List MetaBlock) (remCmds : List Cmd) (out : List UInt8) (work : Nat) (budget : Nat) (auxEntries : Nat) (scratchEntries : Nat) (emptyCount : Nat) (done : Option DecodeOutcome) (checkedHeader : Bool) deriving DecidableEq
 def initCfg (lim : Limits) (s : BrotliStream) : DecCfg := ⟨s, s.blocks, [], [], 0, workCap lim s - 1, 0, 0, 0, none, false⟩
@@ -4151,18 +3806,15 @@ inductive StepRelN (lim : Limits) : Nat → DecCfg → DecCfg → Prop where
   | succ (n : Nat) (c₁ c₂ c₃ : DecCfg) : StepRel lim c₁ c₂ → StepRelN lim n c₂ c₃ → StepRelN lim (n + 1) c₁ c₃
 private theorem stepRelStar_trans (lim : Limits) (a b c : DecCfg) (h1 : StepRelStar lim a b) (h2 : StepRelStar lim b c) : StepRelStar lim a c := by
   induction h1 with
-  | refl _ => exact h2
-  | step x y _ hs _ ih => exact .step x y c hs (ih h2)
+  | refl _ => exact h2 | step x y _ hs _ ih => exact .step x y c hs (ih h2)
 private theorem stepRelN_to_star (lim : Limits) (n : Nat) (a b : DecCfg) (h : StepRelN lim n a b) : StepRelStar lim a b := by
   induction h with
-  | zero _ => exact .refl _
-  | succ _ x y _ hs _ ih => exact .step x y _ hs ih
+  | zero _ => exact .refl _ | succ _ x y _ hs _ ih => exact .step x y _ hs ih
 def allocates (c c' : DecCfg) (n : Nat) : Prop := c.done = none ∧ c.checkedHeader = true ∧ c.remCmds.head? = some (.allocAux n) ∧ c'.done = none
 private theorem stepRel_done_none (lim : Limits) (c c' : DecCfg) (h : StepRel lim c c') : c.done = none := by
   cases h <;> assumption
 theorem step_progress (lim : Limits) (c c' : DecCfg) : StepRel lim c c' → cfgMeasure c' < cfgMeasure c := by
-  intro hrel; have hd := stepRel_done_none lim c c' hrel
-  cases hrel <;> simp only [cfgMeasure, finalCfg, hd] <;> omega
+  intro hrel; have hd := stepRel_done_none lim c c' hrel; cases hrel <;> simp only [cfgMeasure, finalCfg, hd] <;> omega
 private theorem stepRelN_le_measure (lim : Limits) (n : Nat) (c c' : DecCfg) (h : StepRelN lim n c c') : n + cfgMeasure c' ≤ cfgMeasure c := by
   induction h with
   | zero _ => exact Nat.zero_add _ ▸ Nat.le_refl _
@@ -4171,32 +3823,49 @@ private theorem stepRel_preserves_aux (lim : Limits) (c c' : DecCfg) (haux : c.a
   cases hrel <;> first | exact Nat.zero_le _ | exact haux | (dsimp only; omega)
 private theorem stepRelStar_aux_inv (lim : Limits) (c₁ c₂ : DecCfg) (haux : c₁.auxEntries + c₁.scratchEntries ≤ lim.maxAux) (hstar : StepRelStar lim c₁ c₂) : c₂.auxEntries + c₂.scratchEntries ≤ lim.maxAux := by
   induction hstar with
-  | refl _ => exact haux
-  | step a b _ hs _ ih => exact ih (stepRel_preserves_aux lim a b haux hs)
+  | refl _ => exact haux | step a b _ hs _ ih => exact ih (stepRel_preserves_aux lim a b haux hs)
 theorem aux_bounded (lim : Limits) (s : BrotliStream) (c c' : DecCfg) : StepRelStar lim (initCfg lim s) c → StepRel lim c c' → c'.auxEntries + c'.scratchEntries ≤ lim.maxAux :=
   fun hstar hrel => stepRel_preserves_aux lim c c' (stepRelStar_aux_inv lim (initCfg lim s) c (Nat.zero_le _) hstar) hrel
 theorem aux_checked_before_alloc (lim : Limits) (c c' : DecCfg) (n : Nat) : StepRel lim c c' → allocates c c' n → c.auxEntries + c.scratchEntries + n ≤ lim.maxAux := by
   intro hrel ⟨_, hch, hhead, hd'⟩
   cases hrel <;> simp_all [finalCfg]
+private def stepCmd (lim : Limits) (c : DecCfg) : DecCfg :=
+  match c.remCmds, c.remBlocks with
+  | .lit b :: cs, _ => if Not (c.out.length + 1 > lim.maxOut) then
+      { c with remCmds := cs, out := c.out ++ [b], work := c.work + 1 } else finalCfg lim c.stream .outputLimit
+  | .allocAux n :: cs, _ => if Not (c.auxEntries + c.scratchEntries + n > lim.maxAux) then
+      { c with remCmds := cs, auxEntries := c.auxEntries + n, work := c.work + 1 }
+      else finalCfg lim c.stream (.unsupported .auxTables)
+  | .bad :: _, _ => finalCfg lim c.stream .corrupt
+  | .workUnit :: cs, _ | .copyDist _ :: cs, _ => { c with remCmds := cs, work := c.work + 1 }
+  | [], .empty :: blks => if Not (c.emptyCount + 1 > lim.maxEmpty) then
+      { c with remBlocks := blks, emptyCount := c.emptyCount + 1, work := c.work + 1 }
+      else finalCfg lim c.stream .workBudget
+  | [], .metadata _ :: blks => { c with remBlocks := blks, work := c.work + 1 }
+  | [], .uncompressed bs :: blks => if Not (c.out.length + bs.length > lim.maxOut) then
+      { c with remBlocks := blks, out := c.out ++ bs, work := c.work + 1 } else finalCfg lim c.stream .outputLimit
+  | [], .data cs :: blks => { c with remBlocks := blks, remCmds := cs, work := c.work + 1 }
+  | [], [] => if c.stream.endPadZero = false then finalCfg lim c.stream .corrupt
+      else if Not (c.stream.consumedEnd < c.stream.length) then finalCfg lim c.stream (.ok c.out)
+      else finalCfg lim c.stream .trailing
+/-- Functional reading of `StepRel` (each constructor's side conditions select exactly one branch). -/
+private def stepOut (lim : Limits) (c : DecCfg) : DecCfg :=
+  if c.checkedHeader = false then
+    if limitsValidB lim c.stream = false then finalCfg lim c.stream (.unsupported .limits)
+    else if c.stream.headerValid = false then finalCfg lim c.stream .corrupt
+    else if Not (c.stream.window <= lim.maxWindow) then finalCfg lim c.stream .windowLimit
+    else if Not (c.work >= c.budget) then { c with checkedHeader := true, work := c.work + 1 }
+    else finalCfg lim c.stream .workBudget
+  else if Not (c.work >= c.budget) then stepCmd lim c else finalCfg lim c.stream .workBudget
+private theorem stepRel_out {lim : Limits} {c c' : DecCfg} (h : StepRel lim c c') : c' = stepOut lim c := by
+  cases h <;> simp_all [stepOut, stepCmd]
 private theorem stepRel_det (lim : Limits) (c c₁ c₂ : DecCfg) (h1 : StepRel lim c c₁) (h2 : StepRel lim c c₂) : c₁ = c₂ := by
-  cases hch : c.checkedHeader with
-  | false =>
-    cases h1 <;> simp_all <;> cases h2 <;> simp_all <;> omega
-  | true =>
-    cases hrc : c.remCmds with
-    | cons cmd cs =>
-      cases cmd <;> cases h1 <;> simp_all <;> cases h2 <;> simp_all <;> omega
-    | nil =>
-      cases hrb : c.remBlocks with
-      | nil => cases h1 <;> simp_all <;> cases h2 <;> simp_all <;> omega
-      | cons blk blks =>
-        cases blk <;> cases h1 <;> simp_all <;> cases h2 <;> simp_all <;> omega
+  exact (stepRel_out h1).trans (stepRel_out h2).symm
 private theorem stepRelStar_det (lim : Limits) (c f₁ f₂ : DecCfg) (h1 : StepRelStar lim c f₁) (h2 : StepRelStar lim c f₂) (hd1 : f₁.done.isSome = true) (hd2 : f₂.done.isSome = true) : f₁ = f₂ := by
   induction h1 with
   | refl c =>
     cases h2 with
-    | refl _ => rfl
-    | step _ _ _ hrel _ => have hn := stepRel_done_none lim _ _ hrel; rw [hn] at hd1; cases hd1
+    | refl _ => rfl | step _ _ _ hrel _ => have hn := stepRel_done_none lim _ _ hrel; rw [hn] at hd1; cases hd1
   | step c₁ c₂ c₃ hr1 _ ih =>
     cases h2 with
     | refl _ => have hn := stepRel_done_none lim _ _ hr1; rw [hn] at hd2; cases hd2
@@ -4410,17 +4079,14 @@ theorem output_cap (lim : Limits) (s : BrotliStream) (out : List UInt8) : decode
 theorem decode_matches_relation (lim : Limits) (s : BrotliStream) (r : DecodeOutcome) : decode lim s = r ↔ StepRelStar lim (initCfg lim s) (finalCfg lim s r) := by
   have h := decodeLoop_matches_stepRelN lim s (workCap lim s - 1) (workCap lim s + 1) false s.blocks [] [] 0 0 0 0 (Nat.zero_le _) (by unfold workCap; omega)
   have hstar0 : StepRelStar lim (initCfg lim s) (finalCfg lim s (decode lim s)) := stepRelN_to_star lim _ _ _ h.2.2
-  constructor
-  · intro heq; subst heq; exact hstar0
+  constructor; (. intro heq; subst heq; exact hstar0)
   · intro hstar
     have heq := stepRelStar_det lim (initCfg lim s) (finalCfg lim s (decode lim s)) (finalCfg lim s r) hstar0 hstar rfl rfl
     unfold finalCfg at heq; cases heq; rfl
 theorem work_bounded (lim : Limits) (s : BrotliStream) : stepsOf lim s ≤ 8 * s.length + 4 * lim.maxOut + 65536 := by
   have h := decodeLoop_matches_stepRelN lim s (workCap lim s - 1) (2 * workCap lim s + 100) false s.blocks [] [] 0 0 0 0 (Nat.zero_le _) (by unfold workCap; omega)
-  have hle := stepRelN_le_measure lim _ _ _ h.2.2
-  have hpos := workCap_pos lim s
-  simp only [cfgMeasure, finalCfg] at hle
-  unfold stepsOf; unfold workCap at hle hpos ⊢; omega
+  have hle := stepRelN_le_measure lim _ _ _ h.2.2; have hpos := workCap_pos lim s
+  simp only [cfgMeasure, finalCfg] at hle; unfold stepsOf; unfold workCap at hle hpos |-; omega
 theorem limits_first (lim : Limits) (s : BrotliStream) : ¬ limitsValid lim s → decode lim s = .unsupported .limits := by
   intro hnl; unfold limitsValid at hnl; have hf : limitsValidB lim s = false := Bool.eq_false_iff.mpr hnl
   exact (decode_matches_relation lim s (.unsupported .limits)).mpr (.step _ _ _ (.headerLimitsFail _ rfl rfl hf) (.refl _))
@@ -4483,8 +4149,7 @@ private theorem scanCmdList_rel (lim : Limits) (s : BrotliStream) (bud : Nat) (b
   | cons cmd cs ih =>
     intro out work aux scratch emp pos
     let c : DecCfg := ⟨s, blks, cmd :: cs, out, work, bud, aux, scratch, emp, none, true⟩
-    dsimp only [scanCmdList]
-    by_cases hwk : work ≥ bud
+    dsimp only [scanCmdList]; by_cases hwk : work >= bud
     · simp only [hwk, ↓reduceIte]; exact .step _ _ _ (.workExhausted c rfl rfl hwk) (.refl _)
     · simp only [hwk, ↓reduceIte]
       cases cmd with
@@ -4493,8 +4158,7 @@ private theorem scanCmdList_rel (lim : Limits) (s : BrotliStream) (bud : Nat) (b
         · simp only [ho, ↓reduceIte]; exact .step _ _ _ (.litOverflow c b cs rfl rfl (by dsimp [c]; omega) rfl ho) (.refl _)
         · simp only [ho, ↓reduceIte]
           have hsub := ih (out ++ [b]) (work + 1) aux scratch emp (pos + 1)
-          have hlen : (out ++ [b]).length = out.length + 1 := by simp
-          rw [hlen] at hsub
+          (have hlen : (out ++ [b]).length = out.length + 1 := by simp); rw [hlen] at hsub
           have hstep : StepRel lim c ⟨s, blks, cs, out ++ [b], work + 1, bud, aux, scratch, emp, none, true⟩ :=
             .litOk c b cs rfl rfl (by dsimp [c]; omega) rfl (by dsimp [c]; omega)
           cases hsc : scanCmdList lim bud cs (out.length + 1) (work + 1) aux scratch emp (pos + 1) with
@@ -4537,8 +4201,7 @@ private theorem scanBlockList_rel (lim : Limits) (s : BrotliStream) (bud : Nat) 
   | cons blk rest ih =>
     intro out work aux scratch emp pos
     let c : DecCfg := ⟨s, blk :: rest, [], out, work, bud, aux, scratch, emp, none, true⟩
-    dsimp only [scanBlockList]
-    by_cases hwk : work ≥ bud
+    dsimp only [scanBlockList]; by_cases hwk : work >= bud
     · simp only [hwk, ↓reduceIte]; exact .step _ _ _ (.workExhausted c rfl rfl hwk) (.refl _)
     · simp only [hwk, ↓reduceIte]
       cases blk with
@@ -4564,16 +4227,14 @@ private theorem scanBlockList_rel (lim : Limits) (s : BrotliStream) (bud : Nat) 
         · simp only [ho, ↓reduceIte]; exact .step _ _ _ (.uncompOverflow c bs rest rfl rfl (by dsimp [c]; omega) rfl rfl ho) (.refl _)
         · simp only [ho, ↓reduceIte]
           have hsub := ih (out ++ bs) (work + 1) aux scratch emp (pos + 1)
-          have hlen : (out ++ bs).length = out.length + bs.length := by simp
-          rw [hlen] at hsub
+          (have hlen : (out ++ bs).length = out.length + bs.length := by simp); rw [hlen] at hsub
           have hstep : StepRel lim c ⟨s, rest, [], out ++ bs, work + 1, bud, aux, scratch, emp, none, true⟩ :=
             .uncompOk c bs rest rfl rfl (by dsimp [c]; omega) rfl rfl (by dsimp [c]; omega)
           cases hsc : scanBlockList lim bud rest (out.length + bs.length) (work + 1) aux scratch emp (pos + 1) with
           | fault f => rw [hsc] at hsub; exact .step _ _ _ hstep hsub
           | ok o' w' a' sc' e' p' => rw [hsc] at hsub; rcases hsub with ⟨out', ho', hs'⟩; exact ⟨out', ho', .step _ _ _ hstep hs'⟩
       | data cs =>
-        dsimp only
-        have hcmd := scanCmdList_rel lim s bud rest cs out (work + 1) aux scratch emp (pos + 1)
+        dsimp only; have hcmd := scanCmdList_rel lim s bud rest cs out (work + 1) aux scratch emp (pos + 1)
         have hstep : StepRel lim c ⟨s, rest, cs, out, work + 1, bud, aux, scratch, emp, none, true⟩ :=
           .dataBlock c cs rest rfl rfl (by dsimp [c]; omega) rfl rfl
         cases hsc1 : scanCmdList lim bud cs out.length (work + 1) aux scratch emp (pos + 1) with
@@ -4595,12 +4256,10 @@ theorem first_fault_wins (lim : Limits) (s : BrotliStream) (f : Fault) : limitsV
   simp only [hlv, hho, hng, hbud, Bool.not_true, Bool.false_or, decide_false, Bool.false_eq_true, ↓reduceIte] at hff
   have hhdr : StepRel lim (initCfg lim s) ⟨s, s.blocks, [], [], 1, workCap lim s - 1, 0, 0, 0, none, true⟩ :=
     .headerOkStep _ rfl rfl hlv hho hle (by dsimp only [initCfg]; unfold workCap; omega)
-  have hblk := scanBlockList_rel lim s (workCap lim s - 1) s.blocks [] 1 0 0 0 1
-  simp only [List.length_nil] at hblk
+  have hblk := scanBlockList_rel lim s (workCap lim s - 1) s.blocks [] 1 0 0 0 1; simp only [List.length_nil] at hblk
   cases hsc : scanBlockList lim (workCap lim s - 1) s.blocks 0 1 0 0 0 1 with
   | fault f0 =>
-    rw [hsc] at hff hblk; cases hff
-    exact (decode_matches_relation lim s (outcomeOf f)).mpr (.step _ _ _ hhdr hblk)
+    rw [hsc] at hff hblk; cases hff; exact (decode_matches_relation lim s (outcomeOf f)).mpr (.step _ _ _ hhdr hblk)
   | ok o' w' a' sc' e' p' =>
     rw [hsc] at hff hblk; rcases hblk with ⟨out', _, hs1⟩
     by_cases hwk : w' ≥ workCap lim s - 1
@@ -4639,11 +4298,8 @@ theorem stream_requires_public_and_floor (pol : RoutePol) (req : SReq) (resp : S
   · rename_i hc; simp only [Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true'] at hc
     refine ⟨hc.1.1, fun hfb => ?_⟩
     have hb : floorBlockedB req resp = true := by
-      unfold floorBlockedB; simp only [Bool.or_eq_true]
-      rcases hfb with h1 | h2 | h3 | h4
-      · exact Or.inl (Or.inl (Or.inl h1))
-      · exact Or.inl (Or.inl (Or.inr h2))
-      · exact Or.inl (Or.inr h3)
+      unfold floorBlockedB; simp only [Bool.or_eq_true]; rcases hfb with h1 | h2 | h3 | h4
+      (. exact Or.inl (Or.inl (Or.inl h1))); (. exact Or.inl (Or.inl (Or.inr h2))); (. exact Or.inl (Or.inr h3))
       · exact Or.inr h4
     rw [hb] at hc; cases hc.2
   · cases h
@@ -4655,9 +4311,7 @@ def cfinish (s : StreamSt) : Except ChunkErr (List UInt8 × StreamSt) := if s.fi
 theorem empty_push_noop (s : StreamSt) : cpush s [] = .ok (s, []) := by unfold cpush; rfl
 theorem oversize_push_refused (s : StreamSt) (cs : List UInt8) : cs.length > 65535 → cpush s cs = .error .tooLarge := by intro hgt; unfold cpush; simp [hgt]
 theorem finish_once (s s' : StreamSt) (b : List UInt8) : cfinish s = .ok (b, s') → cfinish s' = .error .finished := by
-  intro h; unfold cfinish at h ⊢; split at h
-  · cases h
-  · cases h; rfl
+  intro h; unfold cfinish at h |-; split at h; (. cases h); (. cases h; rfl)
 /-- Bounded-chunk streaming wire framing (`streamRun`, `inflate`, `validDeflate`, `emptyBlocks`). -/
 def headerBytes : List UInt8 := List.replicate 10 31
 def trailerBytes : List UInt8 := List.replicate 8 0
@@ -4693,11 +4347,9 @@ def emptyBlocks (bytes : List UInt8) : Nat :=
   let rest := bytes.drop 10; let body := rest.take (rest.length - 8)
   if body == [3, 0] then 1 else 0
 private theorem u16_roundtrip (n : Nat) (h : n ≤ 65535) : (u16Lo n).toNat + 256 * (u16Hi n).toNat = n := by
-  unfold u16Lo u16Hi; have h1 : n % 256 < 256 := Nat.mod_lt n (by decide)
-  have h2 : n / 256 < 256 := by omega
+  (unfold u16Lo u16Hi; have h1 : n % 256 < 256 := Nat.mod_lt n (by decide)); have h2 : n / 256 < 256 := by omega
   have ha : (UInt8.ofNat (n % 256)).toNat = n % 256 := by simp [Nat.mod_eq_of_lt h1]
-  have hb : (UInt8.ofNat ((n / 256) % 256)).toNat = n / 256 := by
-    rw [Nat.mod_eq_of_lt h2]; simp [Nat.mod_eq_of_lt h2]
+  have hb : (UInt8.ofNat ((n / 256) % 256)).toNat = n / 256 := by rw [Nat.mod_eq_of_lt h2]; simp [Nat.mod_eq_of_lt h2]
   rw [ha, hb]; omega
 private theorem decodeBlocks_encode (ne : List (List UInt8)) (hne : ∀ c ∈ ne, 0 < c.length ∧ c.length ≤ 65535) : ∀ fuel, (ne.flatMap encodeBlock).length ≤ fuel → decodeBlocksAux fuel (ne.flatMap encodeBlock) = some ne.flatten := by
   induction ne with
@@ -4716,13 +4368,9 @@ private theorem decodeBlocks_encode (ne : List (List UInt8)) (hne : ∀ c ∈ ne
       rw [ih (fun x hx => hne x (List.mem_cons_of_mem _ hx)) f hf2]; rfl
 private theorem flatten_filter_nonempty (cs : List (List UInt8)) : (cs.filter (fun c => !c.isEmpty)).flatten = cs.flatten := by
   induction cs with
-  | nil => rfl
-  | cons c cs ih =>
-    simp only [List.filter_cons]
-    cases c with | nil => simp [ih] | cons x xs => simp [ih]
+  | nil => rfl | cons c cs ih => simp only [List.filter_cons]; cases c with | nil => simp [ih] | cons x xs => simp [ih]
 theorem chunk_protocol_valid (cs : List (List UInt8)) (bytes : List UInt8) : streamRun cs = .ok bytes → validDeflate bytes ∧ inflate bytes = some cs.flatten ∧ emptyBlocks bytes ≤ 1 := by
-  intro h; unfold streamRun at h; split at h
-  · cases h
+  intro h; unfold streamRun at h; split at h; (. cases h)
   · rename_i hok; cases h
     have hle : ∀ c ∈ cs, c.length ≤ 65535 := by
       intro c hc
@@ -4790,8 +4438,7 @@ private theorem splitChunkAux_fuel_irrel (k : Nat) (hk : k > 0) (f₁ f₂ : Nat
       cases f₂ with
       | zero => simp at h2
       | succ f₂ =>
-        simp only [splitChunkAux]
-        congr 1
+        simp only [splitChunkAux]; congr 1
         exact ih f₂ ((x :: xs).drop k) (by simp only [List.length_drop, List.length_cons] at h1 ⊢; omega) (by simp only [List.length_drop, List.length_cons] at h2 ⊢; omega)
 private theorem drainFull_spec (k : Nat) (hk : k > 0) (f : Nat) :
     ∀ (buf : List UInt8), buf.length ≤ f →
@@ -4800,20 +4447,16 @@ private theorem drainFull_spec (k : Nat) (hk : k > 0) (f : Nat) :
         splitChunkAux k hk (buf ++ tl).length (buf ++ tl) := by
   induction f with
   | zero =>
-    intro buf hle
-    have hnil : buf = [] := by cases buf with | nil => rfl | cons _ _ => simp at hle
+    intro buf hle; have hnil : buf = [] := by cases buf with | nil => rfl | cons _ _ => simp at hle
     subst hnil; exact ⟨hk, fun tl => by simp [drainFull]⟩
   | succ f ih =>
-    intro buf hle
-    dsimp only [drainFull]
-    by_cases hlt : buf.length < k
+    intro buf hle; dsimp only [drainFull]; by_cases hlt : buf.length < k
     · simp only [hlt, ↓reduceIte]; exact ⟨trivial, fun _ => rfl⟩
     · simp only [hlt, ↓reduceIte]
       have hdrop_le : (buf.drop k).length ≤ f := by simp only [List.length_drop]; omega
       rcases ih (buf.drop k) hdrop_le with ⟨hrem_lt, hrec⟩
       refine ⟨hrem_lt, fun tl => ?_⟩
-      simp only [List.cons_append]
-      rw [hrec tl]
+      simp only [List.cons_append]; rw [hrec tl]
       have hne : buf ++ tl ≠ [] := by intro h; have hl := congrArg List.length h; rw [List.length_append, List.length_nil] at hl; omega
       cases hbt : buf ++ tl with
       | nil => exact absurd hbt hne
@@ -4822,15 +4465,13 @@ private theorem drainFull_spec (k : Nat) (hk : k > 0) (f : Nat) :
         have htake : (x :: xs).take k = buf.take k := by rw [← hbt, List.take_append_of_le_length (by omega)]
         have hdrop : (x :: xs).drop k = buf.drop k ++ tl := by rw [← hbt, List.drop_append_of_le_length (by omega)]
         have hlen_eq : (x :: xs).length = xs.length + 1 := rfl
-        rw [hlen_eq]; dsimp only [splitChunkAux]; rw [htake, hdrop]
-        congr 1
+        rw [hlen_eq]; dsimp only [splitChunkAux]; rw [htake, hdrop]; congr 1
         exact splitChunkAux_fuel_irrel k hk (buf.drop k ++ tl).length xs.length (buf.drop k ++ tl) (Nat.le_refl _) (by rw [← hdrop]; simp only [List.length_drop, List.length_cons]; omega)
 private theorem reassembleAux_eq (rs : List (List UInt8)) :
     ∀ (buf : List UInt8), buf.length < 65536 → reassembleAux buf rs = chunks65536 (buf ++ rs.flatten) := by
   induction rs with
   | nil =>
-    intro buf hlt; simp only [reassembleAux, List.flatten_nil, List.append_nil, chunks65536]
-    cases buf with
+    intro buf hlt; simp only [reassembleAux, List.flatten_nil, List.append_nil, chunks65536]; cases buf with
     | nil => rfl
     | cons x xs =>
       simp only [List.isEmpty_cons, Bool.false_eq_true, ↓reduceIte, List.length_cons, splitChunkAux]
@@ -4838,11 +4479,9 @@ private theorem reassembleAux_eq (rs : List (List UInt8)) :
       have hdrop : (x :: xs).drop 65536 = [] := List.drop_eq_nil_of_le (by simp at hlt ⊢; omega)
       rw [htake, hdrop]; cases xs.length <;> rfl
   | cons r rs ih =>
-    intro buf _
-    simp only [reassembleAux, List.flatten_cons, chunks65536]
+    intro buf _; simp only [reassembleAux, List.flatten_cons, chunks65536]
     rcases drainFull_spec 65536 (by decide) (buf ++ r).length (buf ++ r) (Nat.le_refl _) with ⟨hrem_lt, hrec⟩
-    rw [ih _ hrem_lt]; unfold chunks65536
-    simpa [List.append_assoc] using hrec rs.flatten
+    rw [ih _ hrem_lt]; unfold chunks65536; simpa [List.append_assoc] using hrec rs.flatten
 theorem chained_digest_chunking (rs cs : List (List UInt8)) (bs : List UInt8) : reassemble rs = cs → rs.flatten = bs → chained cs = chained (chunks65536 bs) := by
   intro hr hf; subst hr hf
   have heq : reassemble rs = chunks65536 rs.flatten := by
@@ -4852,8 +4491,7 @@ private theorem splitChunkAux_props (k : Nat) (hk : k > 0) (f : Nat) (bs : List 
   induction f generalizing bs with
   | zero =>
     cases bs with
-    | nil => simp [splitChunkAux]
-    | cons _ _ => simp at hf
+    | nil => simp [splitChunkAux] | cons _ _ => simp at hf
   | succ f ih =>
     cases bs with
     | nil => simp [splitChunkAux]
@@ -4863,41 +4501,32 @@ private theorem splitChunkAux_props (k : Nat) (hk : k > 0) (f : Nat) (bs : List 
       rcases ih ((x :: xs).drop k) hdrop_len with ⟨hl, hm, hfl⟩
       refine ⟨?_, ?_, by rw [hfl]; exact List.take_append_drop k (x :: xs)⟩
       · have hle : ((x :: xs).drop k).length = (x :: xs).length - k := List.length_drop
-        rw [hle] at hl; simp only [List.length_cons] at hl ⊢
-        by_cases hlt : xs.length + 1 ≤ k
+        rw [hle] at hl; simp only [List.length_cons] at hl |-; by_cases hlt : xs.length + 1 <= k
         · have hz : xs.length + 1 - k = 0 := by omega
           have h1 : (xs.length + 1 + k - 1) / k ≥ 1 := by
-            have : k ≤ xs.length + 1 + k - 1 := by omega
-            exact Nat.div_pos this hk
+            (have : k <= xs.length + 1 + k - 1 := by omega); exact Nat.div_pos this hk
           have hdn : ((x :: xs).drop k) = [] := List.drop_eq_nil_of_le (by simp; omega)
-          have hsl : (splitChunkAux k hk f ((x :: xs).drop k)).length = 0 := by rw [hdn]; cases f <;> rfl
-          omega
+          (have hsl : (splitChunkAux k hk f ((x :: xs).drop k)).length = 0 := by rw [hdn]; cases f <;> rfl); omega
         · have hdiv : ((xs.length + 1 - k) + k - 1) / k + 1 = (xs.length + 1 + k - 1) / k := by
             have heq : (xs.length + 1 - k) + k - 1 + k = xs.length + 1 + k - 1 := by omega
             rw [← heq, Nat.add_div_right _ hk]
           omega
-      · intro c hc; cases hc with
-        | inl he => subst he; simp only [List.length_take]; omega
-        | inr hr => exact hm c hr
+      . intro c hc; cases hc with | inl he => subst he; simp only [List.length_take]; omega | inr hr => exact hm c hr
 private theorem flatMap_encodeBlock_len (ne : List (List UInt8)) : (ne.flatMap encodeBlock).length = 5 * ne.length + ne.flatten.length := by
   induction ne with
   | nil => rfl
   | cons c cs ih => simp only [List.flatMap_cons, List.length_append, encodeBlock, List.length_cons, List.length_nil, List.flatten_cons, ih]; omega
 theorem sidecar_size_bound (bs out : List UInt8) : streamRun (pieces65535 bs) = .ok out → out.length ≤ bs.length + 6 * ((bs.length + 65534) / 65535) + 18 + 64 := by
-  intro h; unfold streamRun at h; split at h
-  · cases h
+  intro h; unfold streamRun at h; split at h; (. cases h)
   · cases h
     rcases splitChunkAux_props 65535 (by decide) bs.length bs (Nat.le_refl _) with ⟨hlen, _, hflat⟩
-    have hadd : bs.length + 65535 - 1 = bs.length + 65534 := by omega
-    rw [hadd] at hlen
+    (have hadd : bs.length + 65535 - 1 = bs.length + 65534 := by omega); rw [hadd] at hlen
     have hne_len : ((pieces65535 bs).filter (fun c => !c.isEmpty)).length ≤ (bs.length + 65534) / 65535 :=
       Nat.le_trans (List.length_filter_le _ _) hlen
     have hne_flat : ((pieces65535 bs).filter (fun c => !c.isEmpty)).flatten = bs := by
       rw [flatten_filter_nonempty]; exact hflat
     have hbody_le : (encodeBlocks (pieces65535 bs)).length ≤ bs.length + 5 * ((bs.length + 65534) / 65535) + 2 := by
-      unfold encodeBlocks; dsimp only; split
-      · simp
-      · rw [flatMap_encodeBlock_len, hne_flat]; omega
+      unfold encodeBlocks; dsimp only; split; (. simp); (. rw [flatMap_encodeBlock_len, hne_flat]; omega)
     have h10 : headerBytes.length = 10 := rfl; have h8 : trailerBytes.length = 8 := rfl; simp only [List.length_append, h10, h8]; omega
 /-- Sidecar generation, admission, variant serving & policy headers. -/
 structure Sidecar where (bytes : List UInt8) (identityDigest : Nat) deriving DecidableEq
@@ -4947,8 +4576,7 @@ def genRun (fs : AssetFs) (path : Nat) : Except ChunkErr (AssetFs × Sidecar) :=
     let sc : Sidecar := ⟨out, digest (fs.read path)⟩
     .ok ({ fs with finished := sc :: fs.finished, publishedSc := sc :: fs.publishedSc }, sc)
 theorem generation_complete (fs fs' : AssetFs) (path : Nat) (sc : Sidecar) : genRun fs path = .ok (fs', sc) → (∃ out, streamRun (pieces65535 (fs.read path)) = .ok out ∧ sc.bytes = out) ∧ (published fs' sc → finishWritten fs' sc) := by
-  intro h; unfold genRun at h
-  cases hs : streamRun (pieces65535 (fs.read path)) with
+  intro h; unfold genRun at h; cases hs : streamRun (pieces65535 (fs.read path)) with
   | error _ => rw [hs] at h; cases h
   | ok out => rw [hs] at h; cases h; exact ⟨⟨out, rfl, rfl⟩, fun _ => List.mem_cons_self ..⟩
 def policyHeaders (r : AssetResp) : List Nat := r.policyHdrs

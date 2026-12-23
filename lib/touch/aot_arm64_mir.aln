@@ -403,40 +403,26 @@
                 ((em/LowErr c m) (em/LowErr c m))
                 ((em/LowOk s6) (em/LowOk (em/bind-lbl s6 end-lbl)))))))))))
 
-  (def- lower-and ((es (list fe/MirExpr)) (env (list (pair str em/VarLoc))) (st em/FnEmit)) -> em/LowRes
+  ;; Lower MEAnd (is-and) or MEOr as a short-circuit branch chain. Empty `(and)` is AM_TRUE (17) and
+  ;; empty `(or)` is AM_NIL (1), matching bytecode LOAD_NIL, aot_c11, and aot_wasm32.
+  (def- lower-sc ((es (list fe/MirExpr)) (env (list (pair str em/VarLoc))) (st em/FnEmit) (is-and bool)) -> em/LowRes
     (cond
-      ((null es) (em/LowOk (em/emit-w st (enc/ins-movz 0 17 0))))
+      ((null es) (em/LowOk (em/emit-w st (enc/ins-movz 0 (if is-and 17 1) 0))))
       ((null (cdr es)) (lower-expr (car es) env st nil))
       (t
        (let ((r1 (em/alloc-lbl st)))
-         (lower-and-loop es env (car r1) (cdr r1))))))
+         (lower-sc-loop es env (car r1) (cdr r1) is-and)))))
 
-  (def- lower-and-loop ((es (list fe/MirExpr)) (env (list (pair str em/VarLoc)))
-                        (st em/FnEmit) (done-lbl i64)) -> em/LowRes
+  ;; Branch to done-lbl on the first falsy (and) or truthy (or) operand; the last operand falls through.
+  (def- lower-sc-loop ((es (list fe/MirExpr)) (env (list (pair str em/VarLoc)))
+                       (st em/FnEmit) (done-lbl i64) (is-and bool)) -> em/LowRes
     (match (lower-expr (car es) env st nil)
       ((em/LowErr c m) (em/LowErr c m))
       ((em/LowOk s1)
        (if (null (cdr es))
          (em/LowOk (em/bind-lbl s1 done-lbl))
-         (lower-and-loop (cdr es) env (em/emit-br-falsy s1 done-lbl) done-lbl)))))
-
-  ;; Empty `(or)` evaluates to AM_NIL (1), matching bytecode LOAD_NIL, aot_c11, and aot_wasm32.
-  (def- lower-or ((es (list fe/MirExpr)) (env (list (pair str em/VarLoc))) (st em/FnEmit)) -> em/LowRes
-    (cond
-      ((null es) (em/LowOk (em/emit-w st (enc/ins-movz 0 1 0))))
-      ((null (cdr es)) (lower-expr (car es) env st nil))
-      (t
-       (let ((r1 (em/alloc-lbl st)))
-         (lower-or-loop es env (car r1) (cdr r1))))))
-
-  (def- lower-or-loop ((es (list fe/MirExpr)) (env (list (pair str em/VarLoc)))
-                       (st em/FnEmit) (done-lbl i64)) -> em/LowRes
-    (match (lower-expr (car es) env st nil)
-      ((em/LowErr c m) (em/LowErr c m))
-      ((em/LowOk s1)
-       (if (null (cdr es))
-         (em/LowOk (em/bind-lbl s1 done-lbl))
-         (lower-or-loop (cdr es) env (em/emit-br-truthy s1 done-lbl) done-lbl)))))
+         (lower-sc-loop (cdr es) env (if is-and (em/emit-br-falsy s1 done-lbl) (em/emit-br-truthy s1 done-lbl))
+                        done-lbl is-and)))))
 
   ;; Branchless 6-insn MENot via CCMP + CSET + bool box.
   (def- lower-not ((arg fe/MirExpr) (env (list (pair str em/VarLoc))) (st em/FnEmit)) -> em/LowRes
@@ -1059,23 +1045,15 @@
   ;; Struct, VNode, String-literal & Call Lowering
   ;; ---------------------------------------------------------------------------
 
-  ;; Load leaf atom list directly into consecutive regs [rd..rd+n-1].
+  ;; Load leaf atoms into regs rd, rd+step, ...: step 1 fills [rd..rd+n-1]; step -1 loads
+  ;; args[0] -> x(rd), args[1] -> x(rd-1), ..., last -> x0.
   (def- emit-load-leaf-regs ((xs (list fe/MirExpr)) (env (list (pair str em/VarLoc)))
-                             (st em/FnEmit) (rd i64)) -> em/LowRes
+                             (st em/FnEmit) (rd i64) (step i64)) -> em/LowRes
     (if (null xs)
       (em/LowOk st)
       (match (lower-atom-to-reg (car xs) rd env st)
         ((em/LowErr c m) (em/LowErr c m))
-        ((em/LowOk s1) (emit-load-leaf-regs (cdr xs) env s1 (+ rd 1))))))
-
-  ;; Load leaf atoms in reverse register order: args[0] -> x(rd), args[1] -> x(rd-1), ..., last -> x0.
-  (def- emit-load-leaf-regs-rev ((xs (list fe/MirExpr)) (env (list (pair str em/VarLoc)))
-                                 (st em/FnEmit) (rd i64)) -> em/LowRes
-    (if (null xs)
-      (em/LowOk st)
-      (match (lower-atom-to-reg (car xs) rd env st)
-        ((em/LowErr c m) (em/LowErr c m))
-        ((em/LowOk s1) (emit-load-leaf-regs-rev (cdr xs) env s1 (- rd 1))))))
+        ((em/LowOk s1) (emit-load-leaf-regs (cdr xs) env s1 (+ rd step) step)))))
 
   ;; Load stack slots [base..base+cnt-1] into registers [rd, rd-1, ..., rd-cnt+1] using LDP pairs.
   (def- emit-load-slots-rev ((st em/FnEmit) (base i64) (rd i64) (cnt i64)) -> em/FnEmit
@@ -1097,7 +1075,7 @@
                              (st em/FnEmit)) -> em/LowRes
     (let ((n (len args)))
       (if (opt/all-leaf-atoms? args)
-        (emit-load-leaf-regs-rev args env st (- n 1))
+        (emit-load-leaf-regs args env st (- n 1) -1)
         (let* ((sp (split-init-last args nil))
                (init-xs (car sp))
                (last-x (cdr sp))
@@ -1191,7 +1169,7 @@
                   ((em/LowOk s1)
                    (em/LowOk (em/emit-b (em/emit-store-loc s1 0 (param-home-loc (car p0))) 0))))))
              ((and (<= m 5) (opt/all-leaf-atoms? (extract-tail-exprs changed nil)))
-              (match (emit-load-leaf-regs (extract-tail-exprs changed nil) env st 9)
+              (match (emit-load-leaf-regs (extract-tail-exprs changed nil) env st 9 1)
                 ((em/LowErr c m2) (em/LowErr c m2))
                 ((em/LowOk t1)
                  (em/LowOk (em/emit-b (emit-mov-regs-to-tail t1 9 changed) 0)))))
@@ -1227,7 +1205,7 @@
                           (t2 (em/emit-b t1 0)))
                      (em/LowOk (em/set-slot t2 saved))))))))))
         ((and (<= n 5) (opt/all-leaf-atoms? args))
-         (match (emit-load-leaf-regs args env st 1)
+         (match (emit-load-leaf-regs args env st 1 1)
            ((em/LowErr c m) (em/LowErr c m))
            ((em/LowOk t1)
             (em/LowOk (em/emit-err-w1 (em/emit-call-fn t1 fn-idx))))))
@@ -1310,8 +1288,8 @@
       ((fe/MEIf c t-e e-e) (lower-if c t-e e-e env st in-tail))
       ((fe/MECase sc arms def-e) (lower-case sc arms def-e env st in-tail))
       ((fe/MEMatch sc arms) (lower-match sc arms env st in-tail))
-      ((fe/MEAnd es) (lower-and es env st))
-      ((fe/MEOr es) (lower-or es env st))
+      ((fe/MEAnd es) (lower-sc es env st t))
+      ((fe/MEOr es) (lower-sc es env st nil))
       ((fe/MENot a) (lower-not a env st))
       ((fe/MEProgn es) (lower-progn es env st in-tail))
       ((fe/MEBinOp op l r) (lower-binop op l r env st))

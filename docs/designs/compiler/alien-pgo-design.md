@@ -8,7 +8,7 @@
 
 ## 1. Executive Summary, v1 Scope Boundary & Architectural Invariants
 
-Builds on Alien's existing `--profile`/`--profile-json` (`rdtsc` / `CNTVCT_EL0`), `BTBL`, [`lib/prof.aln`](../../../lib/prof.aln), and [`tools/scripts/alien-flamegraph.aln`](../../../tools/scripts/alien-flamegraph.aln):
+Builds on Alien's existing `--profile`/`--profile-json` (`rdtsc` / `CNTVCT_EL0`), `BTBL`, [`lib/devtools/prof.aln`](../../../lib/devtools/prof.aln), and [`tools/scripts/alien-flamegraph.aln`](../../../tools/scripts/alien-flamegraph.aln):
 
 - **v1 producers vs forward schema:** Real v1 producers (`alien --profile-json`, `--profile`, `--trace`, folded stacks, `perf record -g` / `perf script` via `tools/scripts/alien-pgo-profile.aln`) emit flat function (`f`) and call-edge (`c`) records with zero runtime template changes. `ALNPGO1` cleanly decouples flat `f` heat from anchor-gated block (`b`) and branch-edge (`e`) records emitted by `--pgo-emit-marks`.
 - **Hard invariants (`I1..I5`):**

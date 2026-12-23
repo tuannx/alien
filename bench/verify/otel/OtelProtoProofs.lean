@@ -86,9 +86,7 @@ theorem flagsValid_rejects_reserved_hi1 (fl : Nat) (h : (fl / 2097152) % 8 ≠ 0
 
 theorem flagsValid_rejects_reserved_hi2 (fl : Nat) (h : (fl / 134217728) % 32 ≠ 0) :
     flagsValid fl = false := by
-  unfold flagsValid
-  have h1 : ((fl / 134217728) % 32 == 0) = false := beq_false_of_ne h
-  simp [h1]
+  grind [flagsValid]
 
 theorem flagsValid_rejects_bad_span_kind (fl : Nat) (h : (fl / 65536) % 8 ≥ 6) :
     flagsValid fl = false := by
@@ -163,10 +161,7 @@ theorem headerValid_accepts_zero_parent_span_id (h : RawHeader) :
 theorem headerValid_rejects_length_mismatch (h : RawHeader)
     (hne : RAW_HDR_LEN + h.nameLen + h.inlineTlvLen + h.dynTlvLen ≠ h.totalBytes) :
     headerValid h = false := by
-  unfold headerValid
-  have h1 : (RAW_HDR_LEN + h.nameLen + h.inlineTlvLen + h.dynTlvLen == h.totalBytes) = false :=
-    beq_false_of_ne hne
-  simp [h1]
+  grind [RAW_HDR_LEN, headerValid]
 
 theorem headerValid_total_size_bound (h : RawHeader) (hv : headerValid h = true) :
     h.totalBytes ≤ 19536 := by
@@ -213,31 +208,13 @@ theorem stepDynTlv_preserves_caps (st st' : DynState) (tag : Nat)
     (h : stepDynTlv st tag = some st') :
     st'.attrCnt ≤ RAW_MAX_ATTRS ∧ st'.evCnt ≤ RAW_MAX_EVENTS ∧ st'.lkCnt ≤ RAW_MAX_LINKS := by
   match tag with
-  | 2 =>
+  | 2 | 3 | 4 | 5 | 6 =>
     simp only [stepDynTlv] at h
     split at h
-    · contradiction
-    · injection h with hs; subst hs; exact ⟨ha, he, hl⟩
-  | 3 =>
-    simp only [stepDynTlv] at h
-    split at h
-    · contradiction
-    · injection h with hs; subst hs; exact ⟨ha, he, hl⟩
-  | 4 =>
-    simp only [stepDynTlv] at h
-    split at h
-    · contradiction
-    · injection h with hs; subst hs; simp only; exact ⟨by omega, he, hl⟩
-  | 5 =>
-    simp only [stepDynTlv] at h
-    split at h
-    · contradiction
-    · injection h with hs; subst hs; simp only; exact ⟨ha, by omega, hl⟩
-  | 6 =>
-    simp only [stepDynTlv] at h
-    split at h
-    · contradiction
-    · injection h with hs; subst hs; simp only; exact ⟨ha, he, by omega⟩
+    . contradiction
+    . injection h with hs
+      subst hs
+      refine .intro ?_ (.intro ?_ ?_) <;> (try simp only) <;> omega
   | 0 | 1 | _ + 7 =>
     simp [stepDynTlv] at h
 
@@ -315,9 +292,7 @@ def bareAttrsValid (attrCount : Nat) (attrLens : List Nat) (payloadBytes : Nat) 
 theorem bareAttrsValid_enforces_cap_and_exact_end (cnt : Nat) (lens : List Nat) (nbytes : Nat)
     (h : bareAttrsValid cnt lens nbytes = true) :
     cnt ≤ RAW_MAX_ATTRS ∧ lens.length = cnt ∧ lens.foldl (· + ·) 0 = nbytes := by
-  unfold bareAttrsValid at h
-  simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
-  exact ⟨h.1.1, h.1.2, h.2⟩
+  grind [RAW_MAX_ATTRS, bareAttrsValid]
 
 /-- Recursive `val_tag` attribute tree enforcing `depth <= 8`, `nodes <= 256`, and `encoded <= 4096 B`. -/
 inductive ValTree where
@@ -401,17 +376,8 @@ theorem decodeVarint_rejects_11_bytes (b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 : Nat) (tai
     (h5 : b5 ≥ 128) (h6 : b6 ≥ 128) (h7 : b7 ≥ 128) (h8 : b8 ≥ 128) (h9 : b9 ≥ 128) :
     decodeVarint (b0 :: b1 :: b2 :: b3 :: b4 :: b5 :: b6 :: b7 :: b8 :: b9 :: tail) = none := by
   unfold decodeVarint
-  have g0 : ¬ (b0 < 128) := by omega
-  have g1 : ¬ (b1 < 128) := by omega
-  have g2 : ¬ (b2 < 128) := by omega
-  have g3 : ¬ (b3 < 128) := by omega
-  have g4 : ¬ (b4 < 128) := by omega
-  have g5 : ¬ (b5 < 128) := by omega
-  have g6 : ¬ (b6 < 128) := by omega
-  have g7 : ¬ (b7 < 128) := by omega
-  have g8 : ¬ (b8 < 128) := by omega
-  have g9 : ¬ (b9 ≤ 1) := by omega
-  simp [decodeVarintAux, g0, g1, g2, g3, g4, g5, g6, g7, g8, g9]
+  simp [decodeVarintAux, Nat.not_lt.mpr h0, Nat.not_lt.mpr h1, Nat.not_lt.mpr h2, Nat.not_lt.mpr h3, Nat.not_lt.mpr h4,
+    Nat.not_lt.mpr h5, Nat.not_lt.mpr h6, Nat.not_lt.mpr h7, Nat.not_lt.mpr h8, Nat.not_le.mpr (by omega : 1 < b9)]
 
 private theorem decodeVarintAux_encodeVarint (n step shift acc : Nat) (tail : List Nat)
     (hbound : step < 10 ∧ (step = 9 → n ≤ 1) ∧ (step < 9 → n < 2 ^ (64 - 7 * step))) :
@@ -454,14 +420,9 @@ private theorem decodeVarintAux_encodeVarint (n step shift acc : Nat) (tail : Li
             exact Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; exact hnb)
         rw [ih (n / 128) hsub (step + 1) (shift * 128) (acc + (n % 128) * shift) hnext]
         congr 2
-        have hdm : n = 128 * (n / 128) + n % 128 := (Nat.div_add_mod n 128).symm
-        calc
-          acc + n % 128 * shift + n / 128 * (shift * 128)
-              = acc + (n % 128 * shift + (128 * (n / 128)) * shift) := by
-                rw [Nat.add_assoc]; congr 1
-                rw [Nat.mul_comm shift 128, ← Nat.mul_assoc, Nat.mul_comm (n / 128) 128]
-          _ = acc + (n % 128 + 128 * (n / 128)) * shift := by rw [← Nat.add_mul]
-          _ = acc + n * shift := by rw [Nat.add_comm (n % 128), ← hdm]
+        conv => rhs; rw [<- Nat.div_add_mod n 128]
+        simp only [Nat.mul_add, Nat.mul_comm, Nat.mul_left_comm]
+        omega
 
 /-- Exact 64-bit Protobuf varint decode-after-encode round-trip for ALL `n < 2^64` with arbitrary trailing bytes. -/
 theorem decodeVarint_encodeVarint (n : Nat) (tail : List Nat) (hn : n < POW2_64) :

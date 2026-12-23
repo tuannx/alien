@@ -22,33 +22,16 @@ def inRange (off sz p : Nat) : Prop :=
 def rangesDisjoint (o1 s1 o2 s2 : Nat) : Prop :=
   s1 = 0 \/ s2 = 0 \/ o1 + s1 <= o2 \/ o2 + s2 <= o1
 
+private theorem mla {a n b m : Nat} (ha : a < n) (hb : b < m) : a * m + b < n * m := by
+  have := Nat.mul_le_mul_right m ha; rw [Nat.succ_mul] at this; omega
+
 /-- B21 [M] W1: `rangesDisjoint` is symmetric and holds iff the two half-open byte ranges
     share no byte. -/
 theorem range_disjoint_correct (o1 s1 o2 s2 : Nat) :
     (rangesDisjoint o1 s1 o2 s2 <-> rangesDisjoint o2 s2 o1 s1) /\
     (rangesDisjoint o1 s1 o2 s2 <-> forall p, Not (inRange o1 s1 p /\ inRange o2 s2 p)) := by
-  constructor
-  · constructor <;> intro h <;> unfold rangesDisjoint at * <;> omega
-  · constructor
-    · intro h p ⟨h1, h2⟩
-      unfold rangesDisjoint at h
-      unfold inRange at h1 h2
-      omega
-    · intro h
-      unfold rangesDisjoint
-      by_cases hs1 : s1 = 0
-      · exact Or.inl hs1
-      · by_cases hs2 : s2 = 0
-        · exact Or.inr (Or.inl hs2)
-        · by_cases h12 : o1 + s1 <= o2
-          · exact Or.inr (Or.inr (Or.inl h12))
-          · by_cases h21 : o2 + s2 <= o1
-            · exact Or.inr (Or.inr (Or.inr h21))
-            · exfalso
-              have hmax := h (max o1 o2)
-              apply hmax
-              unfold inRange
-              omega
+  unfold rangesDisjoint inRange
+  exact .intro (by omega) (.intro (fun h p hp => by omega) fun h => by have := h (max o1 o2); omega)
 
 -- =============================================================================
 -- B22 [M] W1: Derived live interval of a buffer (non-persistent and persistent)
@@ -75,75 +58,20 @@ def derivedInterval (persistent : Bool) (numOps : Nat) (refs : List Nat) : Nat �
 def inInterval (lo hi op : Nat) : Prop :=
   lo <= op /\ op <= hi
 
-private theorem minRef_le_mem (refs : List Nat) (x : Nat) (hx : x ∈ refs) :
-    minRef refs <= x := by
-  induction refs with
-  | nil => cases hx
-  | cons a tl ih =>
-    cases tl with
-    | nil =>
-      cases hx with
-      | head => simp [minRef]
-      | tail _ h => cases h
-    | cons b tl' =>
-      cases hx with
-      | head => simp [minRef]; omega
-      | tail _ h =>
-        have htl := ih h
-        simp [minRef]
-        omega
-
-private theorem mem_le_maxRef (refs : List Nat) (x : Nat) (hx : x ∈ refs) :
-    x <= maxRef refs := by
-  induction refs with
-  | nil => cases hx
-  | cons a tl ih =>
-    cases tl with
-    | nil =>
-      cases hx with
-      | head => simp [maxRef]
-      | tail _ h => cases h
-    | cons b tl' =>
-      cases hx with
-      | head => simp [maxRef]; omega
-      | tail _ h =>
-        have htl := ih h
-        simp [maxRef]
-        omega
-
-private theorem minRef_mem (refs : List Nat) (hne : refs ≠ []) :
-    minRef refs ∈ refs := by
-  induction refs with
-  | nil => exact False.elim (hne rfl)
-  | cons a tl ih =>
-    cases tl with
-    | nil => simp [minRef]
-    | cons b tl' =>
-      have hne' : b :: tl' ≠ [] := by intro h; cases h
-      have htl := ih hne'
-      simp only [minRef]
-      by_cases hle : a <= minRef (b :: tl')
-      · have hmin : min a (minRef (b :: tl')) = a := by omega
-        rw [hmin]; exact List.Mem.head _
-      · have hmin : min a (minRef (b :: tl')) = minRef (b :: tl') := by omega
-        rw [hmin]; exact List.Mem.tail _ htl
-
-private theorem maxRef_mem (refs : List Nat) (hne : refs ≠ []) :
-    maxRef refs ∈ refs := by
-  induction refs with
-  | nil => exact False.elim (hne rfl)
-  | cons a tl ih =>
-    cases tl with
-    | nil => simp [maxRef]
-    | cons b tl' =>
-      have hne' : b :: tl' ≠ [] := by intro h; cases h
-      have htl := ih hne'
-      simp only [maxRef]
-      by_cases hle : maxRef (b :: tl') <= a
-      · have hmax : max a (maxRef (b :: tl')) = a := by omega
-        rw [hmax]; exact List.Mem.head _
-      · have hmax : max a (maxRef (b :: tl')) = maxRef (b :: tl') := by omega
-        rw [hmax]; exact List.Mem.tail _ htl
+private theorem ref_bounds (a : Nat) (tl : List Nat) :
+    List.Mem (minRef (a :: tl)) (a :: tl) /\ List.Mem (maxRef (a :: tl)) (a :: tl) /\
+      forall x, List.Mem x (a :: tl) -> minRef (a :: tl) <= x /\ x <= maxRef (a :: tl) := by
+  induction tl generalizing a with
+  | nil => exact .intro (.head _) (.intro (.head _) fun x h => by
+      cases h with | head => exact .intro (Nat.le_refl _) (Nat.le_refl _) | tail _ h => cases h)
+  | cons b tl ih =>
+    have h := ih b
+    simp only [minRef, maxRef]
+    refine .intro (by rw [Nat.min_def]; split <;> first | exact .head _ | exact .tail _ h.1)
+      (.intro (by rw [Nat.max_def]; split <;> first | exact .head _ | exact .tail _ h.2.1) fun x hx => ?_)
+    cases hx with
+    | head => omega
+    | tail _ hx => have := h.2.2 x hx; omega
 
 /-- B22 [M] W1: For a non-persistent buffer with non-empty references, `derivedInterval false`
     contains `op` iff `op` lies between some pair of references `(r1, r2)` (and covers every
@@ -159,21 +87,17 @@ theorem derived_interval_correct (persistent : Bool) (numOps : Nat) (refs : List
   cases persistent with
   | false =>
     simp only [derivedInterval]
-    constructor
-    · intro _ hne
-      constructor
-      · intro ⟨hlo, hhi⟩
-        exact ⟨minRef refs, maxRef refs, minRef_mem refs hne, maxRef_mem refs hne, hlo, hhi⟩
-      · intro ⟨r1, r2, hr1, hr2, h1, h2⟩
-        have hlo := minRef_le_mem refs r1 hr1
-        have hhi := mem_le_maxRef refs r2 hr2
-        exact ⟨Nat.le_trans hlo h1, Nat.le_trans h2 hhi⟩
-    · intro h; cases h
+    refine .intro (fun _ hne => ?_) fun h => nomatch h
+    cases refs with
+    | nil => exact absurd rfl hne
+    | cons a tl =>
+      have h := ref_bounds a tl
+      exact .intro (fun hi => .intro _ (.intro _ (.intro h.1 (.intro h.2.1 hi)))) fun hx => hx.elim fun r1 hx =>
+        hx.elim fun r2 hx => .intro (Nat.le_trans (h.2.2 r1 hx.1).1 hx.2.2.1)
+          (Nat.le_trans hx.2.2.2 (h.2.2 r2 hx.2.1).2)
   | true =>
     simp only [derivedInterval, ite_true, inInterval]
-    constructor
-    · intro h; cases h
-    · intro _; omega
+    exact .intro (fun h => nomatch h) fun _ => by omega
 
 -- =============================================================================
 -- B23 [M] W1: All-pairs live-interval / byte-range non-overlap soundness
@@ -205,12 +129,8 @@ theorem check_pairs_sound (n : Nat) (bs : Nat -> LiveBuf) (hOk : allPairsOk n bs
     (hLiveJ : inInterval (bs j).lo (bs j).hi op) :
     rangesDisjoint (bs i).off (bs i).sz (bs j).off (bs j).sz /\
     forall p, Not (inRange (bs i).off (bs i).sz p /\ inRange (bs j).off (bs j).sz p) := by
-  have hOv : intervalsOverlap (bs i) (bs j) := by
-    unfold intervalsOverlap
-    unfold inInterval at hLiveI hLiveJ
-    omega
-  have hDisj := hOk i j hi hj hne hOv
-  exact ⟨hDisj, (range_disjoint_correct (bs i).off (bs i).sz (bs j).off (bs j).sz).2.mp hDisj⟩
+  have hDisj := hOk i j hi hj hne (by unfold intervalsOverlap; unfold inInterval at hLiveI hLiveJ; omega)
+  exact .intro hDisj ((range_disjoint_correct _ _ _ _).2.mp hDisj)
 
 -- =============================================================================
 -- B24 [M] W1: Endpoint monotonicity for affine row counts
@@ -229,56 +149,11 @@ theorem affine_rows_endpoints (a1 b1 a2 b2 : Int) (P n : Nat)
     (hAtP : affineFn a2 b2 P <= affineFn a1 b1 P) :
     affineFn a2 b2 n <= affineFn a1 b1 n := by
   unfold affineFn at *
-  have hP1 : (1 : Int) <= (P : Int) := by omega
-  have hDiff : 0 <= ((P - 1 : Nat) : Int) := by omega
-  have hWeight1 : 0 <= ((P - n : Nat) : Int) := by omega
-  have hWeight2 : 0 <= ((n - 1 : Nat) : Int) := by omega
-  have hD1 : 0 <= (a1 - a2) * 1 + (b1 - b2) := by omega
-  have hSubP : (a1 - a2) * (P : Int) = a1 * (P : Int) - a2 * (P : Int) := Int.sub_mul _ _ _
-  have hDP : 0 <= (a1 - a2) * (P : Int) + (b1 - b2) := by omega
-  by_cases hEq : P = 1
-  · have hn1 : n = 1 := by omega
-    subst hn1; subst hEq; exact hAt1
-  · have hPos : (0 : Int) < (P : Int) - 1 := by omega
-    have hMul1 : 0 <= ((P : Int) - (n : Int)) * ((a1 - a2) * 1 + (b1 - b2)) :=
-      Int.mul_nonneg (by omega) hD1
-    have hMul2 : 0 <= ((n : Int) - 1) * ((a1 - a2) * (P : Int) + (b1 - b2)) :=
-      Int.mul_nonneg (by omega) hDP
-    have hSum : 0 <= ((P : Int) - (n : Int)) * ((a1 - a2) * 1 + (b1 - b2)) +
-                     ((n : Int) - 1) * ((a1 - a2) * (P : Int) + (b1 - b2)) :=
-      Int.add_nonneg hMul1 hMul2
-    have hAlg : ((P : Int) - (n : Int)) * ((a1 - a2) * 1 + (b1 - b2)) +
-                ((n : Int) - 1) * ((a1 - a2) * (P : Int) + (b1 - b2)) =
-                ((P : Int) - 1) * ((a1 - a2) * (n : Int) + (b1 - b2)) := by
-      have t1 : ((P : Int) - (n : Int)) * (a1 - a2) + ((n : Int) - 1) * ((a1 - a2) * (P : Int)) =
-                ((P : Int) - 1) * ((a1 - a2) * (n : Int)) := by
-        have l1 : ((P : Int) - (n : Int)) * (a1 - a2) = (P : Int) * (a1 - a2) - (n : Int) * (a1 - a2) :=
-          Int.sub_mul _ _ _
-        have l2 : ((n : Int) - 1) * ((a1 - a2) * (P : Int)) = (n : Int) * ((a1 - a2) * (P : Int)) - 1 * ((a1 - a2) * (P : Int)) :=
-          Int.sub_mul _ _ _
-        have l3 : ((P : Int) - 1) * ((a1 - a2) * (n : Int)) = (P : Int) * ((a1 - a2) * (n : Int)) - 1 * ((a1 - a2) * (n : Int)) :=
-          Int.sub_mul _ _ _
-        rw [l1, l2, l3, Int.one_mul, Int.one_mul]
-        have c1 : (P : Int) * (a1 - a2) = (a1 - a2) * (P : Int) := Int.mul_comm _ _
-        have c2 : (n : Int) * (a1 - a2) = (a1 - a2) * (n : Int) := Int.mul_comm _ _
-        have c3 : (n : Int) * ((a1 - a2) * (P : Int)) = (P : Int) * ((a1 - a2) * (n : Int)) := by
-          rw [<- Int.mul_assoc, Int.mul_comm (n : Int) (a1 - a2), Int.mul_assoc, Int.mul_comm (n : Int) (P : Int), <- Int.mul_assoc, Int.mul_comm (a1 - a2) (P : Int), Int.mul_assoc]
-        omega
-      have t2 : ((P : Int) - (n : Int)) * (b1 - b2) + ((n : Int) - 1) * (b1 - b2) = ((P : Int) - 1) * (b1 - b2) := by
-        rw [<- Int.add_mul]; congr 1; omega
-      rw [Int.mul_add, Int.mul_add, Int.mul_add, Int.mul_one]
-      omega
-    rw [hAlg] at hSum
-    have hNonNeg : 0 <= (a1 - a2) * (n : Int) + (b1 - b2) := by
-      by_cases hge : 0 <= (a1 - a2) * (n : Int) + (b1 - b2)
-      · exact hge
-      · exfalso
-        have hFlip : 0 < ((P : Int) - 1) * (-((a1 - a2) * (n : Int) + (b1 - b2))) :=
-          Int.mul_pos hPos (by omega)
-        rw [Int.mul_neg] at hFlip
-        omega
-    have hSub : (a1 - a2) * (n : Int) = a1 * (n : Int) - a2 * (n : Int) := Int.sub_mul _ _ _
-    omega
+  rcases Int.le_total 0 (a1 - a2) with hd | hd
+  . have := Int.mul_le_mul_of_nonneg_left (show ((1 : Nat) : Int) <= n by omega) hd
+    rw [Int.sub_mul, Int.sub_mul] at this; omega
+  . have := Int.mul_le_mul_of_nonpos_left hd (show (n : Int) <= P by omega)
+    rw [Int.sub_mul, Int.sub_mul] at this; omega
 
 -- =============================================================================
 -- B25 [M] W1: Latest-writer initialization coverage soundness
@@ -332,26 +207,10 @@ def latestWriterAccepted : List BufView -> BufView -> Nat -> Prop
   | w :: rest, r, P =>
       writeCoversRead w r P \/ (writeDisjointFromRead w r P /\ latestWriterAccepted rest r P)
 
-private theorem viewRowsAt_affine (v : BufView) :
-    exists a b, forall n, (viewRowsAt v n : Int) = affineFn a b n := by
-  by_cases h1 : v.mode = 1
-  · exact ⟨1, 0, fun n => by simp [viewRowsAt, h1, affineFn]⟩
-  · by_cases h2 : v.mode = 2
-    · exact ⟨0, 1, fun n => by simp [viewRowsAt, h2, affineFn]⟩
-    · exact ⟨0, (v.constRows : Int), fun n => by simp [viewRowsAt, h1, h2, affineFn]⟩
-
 private theorem viewRowsAt_mono (w r : BufView) (P n : Nat) (h1 : 1 <= n) (h2 : n <= P)
     (hr1 : viewRowsAt r 1 <= viewRowsAt w 1) (hrP : viewRowsAt r P <= viewRowsAt w P) :
     viewRowsAt r n <= viewRowsAt w n := by
-  obtain ⟨aw, bw, hw⟩ := viewRowsAt_affine w
-  obtain ⟨ar, br, hr⟩ := viewRowsAt_affine r
-  have hAt1 : affineFn ar br 1 <= affineFn aw bw 1 := by
-    rw [<- hw 1, <- hr 1]; omega
-  have hAtP : affineFn ar br P <= affineFn aw bw P := by
-    rw [<- hw P, <- hr P]; omega
-  have hAtN := affine_rows_endpoints aw bw ar br P n h1 h2 hAt1 hAtP
-  rw [<- hw n, <- hr n] at hAtN
-  omega
+  by_cases hw : w.mode = 1 <;> by_cases hr : r.mode = 1 <;> simp only [viewRowsAt, hw, hr, reduceIte] at * <;> omega
 
 /-- B25 [M] W1: Latest-writer initialization coverage soundness: if the latest-writer scan
     accepts `ws` (newest-first) for read `r`, then `ws` splits as `pre ++ w :: suf` where:
@@ -376,24 +235,14 @@ theorem init_coverage_sound (ws : List BufView) (r : BufView) (P : Nat)
   | cons w rest ih =>
     cases hAcc with
     | inl hCov =>
-      refine ⟨[], w, rest, rfl, ?_, hCov, ?_⟩
-      · intro _ h; cases h
-      · intro n row p hn1 hnP ⟨hrow, hp⟩
-        obtain ⟨hRep, hStr, hUnit, hOff, hEnd, hMod, hr1, hrP⟩ := hCov
-        have hRows := viewRowsAt_mono w r P n hn1 hnP hr1 hrP
-        have hInW : viewContainsRowByte w n row p := by
-          refine ⟨Nat.lt_of_lt_of_le hrow hRows, ?_⟩
-          unfold inRange at hp ⊢
-          rw [hStr]
-          omega
-        exact ⟨hInW, hRep, hStr, hUnit, hMod⟩
+      refine .intro [] (.intro w (.intro rest (.intro rfl (.intro (fun _ h => nomatch h) (.intro hCov
+        fun n row p hn1 hnP hp => ?_)))))
+      have hRows := viewRowsAt_mono w r P n hn1 hnP hCov.2.2.2.2.2.2.1 hCov.2.2.2.2.2.2.2
+      unfold writeCoversRead at hCov; unfold viewContainsRowByte inRange at *; rw [hCov.2.1]; omega
     | inr hLater =>
-      obtain ⟨pre, w', suf, hSplit, hPreDisj, hCov, hBytes⟩ := ih hLater.2
-      refine ⟨w :: pre, w', suf, by rw [hSplit]; rfl, ?_, hCov, hBytes⟩
-      intro w0 hw0
-      cases hw0 with
-      | head => exact hLater.1
-      | tail _ hMem => exact hPreDisj w0 hMem
+      cases ih hLater.2; rename_i pre h; cases h; rename_i w' h; cases h; rename_i suf h
+      exact .intro (w :: pre) (.intro w' (.intro suf (.intro (by rw [h.1]; rfl) (.intro (fun w0 hw0 => by
+        cases hw0 with | head => exact hLater.1 | tail _ hMem => exact h.2.1 w0 hMem) h.2.2))))
 
 -- =============================================================================
 -- B26 [M] W1: Buffer view and tensor view bounds (all row modes & layouts 0..3)
@@ -457,115 +306,25 @@ theorem view_in_bounds
     ((rowOff + rLocal) * nb + b) * qBlockBytes + qb < tRows * nb * qBlockBytes /\
     ((rowOff + rLocal) * nb + b) * hBlockBytes + hbByte < tRows * nb * hBlockBytes := by
   have hrAbs : rowOff + rLocal < tRows := by omega
-  have hcAbs : colOff + cLocal < tCols := by omega
-  have hBufOk : v.off + row * v.stride + byteInRow < bufSize := by
-    have hMax : viewRowsAt v n <= max (viewRowsAt v 1) (viewRowsAt v P) := by
-      rcases hBufMode with hm0 | hm1 | hm2
-      · simp [viewRowsAt, hm0]
-      · simp [viewRowsAt, hm1]; omega
-      · simp [viewRowsAt, hm2]
-    have hRowLt1P : row < viewRowsAt v 1 \/ row < viewRowsAt v P := by omega
-    rcases hRowLt1P with h1 | hP
-    · rcases hRowFit1 with hz | hf
-      · omega
-      · have hle : row <= viewRowsAt v 1 - 1 := by omega
-        have hmul : row * v.stride <= (viewRowsAt v 1 - 1) * v.stride := Nat.mul_le_mul_right v.stride hle
-        omega
-    · rcases hRowFitP with hz | hf
-      · omega
-      · have hle : row <= viewRowsAt v P - 1 := by omega
-        have hmul : row * v.stride <= (viewRowsAt v P - 1) * v.stride := Nat.mul_le_mul_right v.stride hle
-        omega
-  have hL0 : (rowOff + rLocal) * rowSize + l0Byte < tRows * rowSize := by
-    have hStep : (rowOff + rLocal + 1) * rowSize <= tRows * rowSize :=
-      Nat.mul_le_mul_right rowSize hrAbs
-    rw [Nat.add_mul, Nat.one_mul] at hStep
-    omega
   have hRpos : 0 < R := by omega
-  have hRgLt : (rowOff + rLocal) / R < rowGroupCount tRows R := by
-    unfold rowGroupCount
-    have hDiv : (rowOff + rLocal) + R <= tRows + R - 1 := by omega
-    have hMono : ((rowOff + rLocal) + R) / R <= (tRows + R - 1) / R := Nat.div_le_div_right hDiv
-    rw [Nat.add_div_right _ hRpos] at hMono
-    omega
-  have hLaneLt : (rowOff + rLocal) % R < R := Nat.mod_lt _ hRpos
-  have hNcgEq : (Bq / C) * C = Bq := by
-    have h := Nat.div_add_mod Bq C
-    rw [hCdiv, Nat.add_zero, Nat.mul_comm] at h
-    exact h
-  have hCgLt : i / C < Bq / C := by
-    have h1 : (i / C) * C <= i := by
-      rw [Nat.mul_comm]; exact Nat.mul_div_le i C
-    by_cases hlt : i / C < Bq / C
-    · exact hlt
-    · exfalso
-      have h2 : Bq / C <= i / C := by omega
-      have h3 : (Bq / C) * C <= (i / C) * C := Nat.mul_le_mul_right C h2
-      rw [hNcgEq] at h3
-      omega
-  have hCiLt : i % C < C := Nat.mod_lt _ hCpos
-  have hInterleave : layoutInterleaveByte (rowOff + rLocal) b i nb Bq R C < rowGroupCount tRows R * R * nb * Bq := by
-    unfold layoutInterleaveByte
-    dsimp only
-    let rg := (rowOff + rLocal) / R
-    let lane := (rowOff + rLocal) % R
-    let cg := i / C
-    let ci := i % C
-    let ncg := Bq / C
-    let G := rowGroupCount tRows R
-    have h1 : rg * nb + b < G * nb := by
-      have hs : (rg + 1) * nb <= G * nb := Nat.mul_le_mul_right nb hRgLt
-      rw [Nat.add_mul, Nat.one_mul] at hs; omega
-    have h2 : (rg * nb + b) * ncg + cg < G * nb * ncg := by
-      have hs : (rg * nb + b + 1) * ncg <= (G * nb) * ncg := Nat.mul_le_mul_right ncg h1
-      rw [Nat.add_mul, Nat.one_mul] at hs; omega
-    have h3 : ((rg * nb + b) * ncg + cg) * R + lane < G * nb * ncg * R := by
-      have hs : (((rg * nb + b) * ncg + cg) + 1) * R <= (G * nb * ncg) * R := Nat.mul_le_mul_right R h2
-      rw [Nat.add_mul, Nat.one_mul] at hs; omega
-    have h4 : (((rg * nb + b) * ncg + cg) * R + lane) * C + ci < G * nb * ncg * R * C := by
-      have hs : ((((rg * nb + b) * ncg + cg) * R + lane) + 1) * C <= (G * nb * ncg * R) * C := Nat.mul_le_mul_right C h3
-      rw [Nat.add_mul, Nat.one_mul] at hs; omega
-    have hRearr : G * nb * ncg * R * C = G * R * nb * Bq := by
-      calc G * nb * ncg * R * C
-          = G * nb * (ncg * R) * C := by rw [Nat.mul_assoc (G * nb) ncg R]
-        _ = G * nb * (R * ncg) * C := by rw [Nat.mul_comm ncg R]
-        _ = G * nb * R * ncg * C := by rw [<- Nat.mul_assoc (G * nb) R ncg]
-        _ = G * (nb * R) * ncg * C := by rw [Nat.mul_assoc G nb R]
-        _ = G * (R * nb) * ncg * C := by rw [Nat.mul_comm nb R]
-        _ = G * R * nb * ncg * C := by rw [<- Nat.mul_assoc G R nb]
-        _ = G * R * nb * (ncg * C) := by rw [Nat.mul_assoc (G * R * nb) ncg C]
-        _ = G * R * nb * Bq := by rw [hNcgEq]
-    rw [hRearr] at h4
-    exact h4
-  have hScale : 2 * layoutScaleIdx (rowOff + rLocal) b nb R + 2 <= 2 * (rowGroupCount tRows R * R * nb) := by
-    unfold layoutScaleIdx
-    dsimp only
-    let rg := (rowOff + rLocal) / R
-    let lane := (rowOff + rLocal) % R
-    let G := rowGroupCount tRows R
-    have h1 : rg * nb + b < G * nb := by
-      have hs : (rg + 1) * nb <= G * nb := Nat.mul_le_mul_right nb hRgLt
-      rw [Nat.add_mul, Nat.one_mul] at hs; omega
-    have h2 : (rg * nb + b) * R + lane < G * nb * R := by
-      have hs : (rg * nb + b + 1) * R <= (G * nb) * R := Nat.mul_le_mul_right R h1
-      rw [Nat.add_mul, Nat.one_mul] at hs; omega
-    have hRearr : G * nb * R = G * R * nb := by
-      rw [Nat.mul_assoc, Nat.mul_comm nb R, <- Nat.mul_assoc]
-    rw [hRearr] at h2
-    change 2 * ((rg * nb + b) * R + lane) + 2 <= 2 * (G * R * nb)
-    omega
-  have hBlkIdx : (rowOff + rLocal) * nb + b < tRows * nb := by
-    have hs : (rowOff + rLocal + 1) * nb <= tRows * nb := Nat.mul_le_mul_right nb hrAbs
-    rw [Nat.add_mul, Nat.one_mul] at hs; omega
-  have hL3Q : ((rowOff + rLocal) * nb + b) * qBlockBytes + qb < tRows * nb * qBlockBytes := by
-    have hs : (((rowOff + rLocal) * nb + b) + 1) * qBlockBytes <= (tRows * nb) * qBlockBytes :=
-      Nat.mul_le_mul_right qBlockBytes hBlkIdx
-    rw [Nat.add_mul, Nat.one_mul] at hs; omega
-  have hL3H : ((rowOff + rLocal) * nb + b) * hBlockBytes + hbByte < tRows * nb * hBlockBytes := by
-    have hs : (((rowOff + rLocal) * nb + b) + 1) * hBlockBytes <= (tRows * nb) * hBlockBytes :=
-      Nat.mul_le_mul_right hBlockBytes hBlkIdx
-    rw [Nat.add_mul, Nat.one_mul] at hs; omega
-  exact ⟨hBufOk, hrAbs, hcAbs, hL0, hInterleave, hScale, hL3Q, hL3H⟩
+  have hBuf : v.off + row * v.stride + byteInRow < bufSize := by
+    have hrow : row < viewRowsAt v 1 \/ row < viewRowsAt v P := by
+      unfold viewRowsAt at *
+      rcases hBufMode with hm | hm | hm <;> simp only [hm, Nat.reduceEqDiff, reduceIte] at * <;> omega
+    rcases hrow with h | h <;> have := Nat.mul_le_mul_right v.stride (Nat.le_sub_one_of_lt h) <;> omega
+  have hRg := Nat.div_le_div_right (c := R) (show rowOff + rLocal + R <= tRows + R - 1 by omega)
+  rw [Nat.add_div_right _ hRpos] at hRg
+  have hRb := mla hRg hb; have hLane := Nat.mod_lt (rowOff + rLocal) hRpos; have hBlk := mla hrAbs hb
+  have hS := mla hRb hLane; rw [Nat.mul_right_comm] at hS
+  have hdm := Nat.div_add_mod Bq C
+  have hCg : i / C < Bq / C := Nat.lt_of_not_le fun hk => by
+    have := Nat.mul_le_mul_left C hk; have := Nat.mul_div_le i C; omega
+  have hI := mla (mla (mla hRb hCg) hLane) (Nat.mod_lt i hCpos)
+  refine .intro hBuf (.intro hrAbs (.intro (by omega) (.intro (mla hrAbs hl0) (.intro ?_
+    (.intro (by simp only [layoutScaleIdx, rowGroupCount]; omega) (.intro (mla hBlk hqb) (mla hBlk hhb)))))))
+  simp only [layoutInterleaveByte, rowGroupCount] at hI |-
+  generalize Bq / C = q at *; rw [hCdiv, Nat.add_zero] at hdm; subst hdm
+  simp only [Nat.mul_comm, Nat.mul_assoc, Nat.mul_left_comm] at hI |-; exact hI
 
 -- =============================================================================
 -- B30 [M] W1: Attention tile cover (exact bijection with [0, L), ascending)
@@ -590,21 +349,9 @@ theorem tile_cover (L : Nat) :
     (forall t k, t < tileCount L -> k < tileLen L t -> 64 * t + k < L) /\
     (forall t1 k1 t2 k2, k1 < 64 -> k2 < 64 ->
       (t1 < t2 \/ (t1 = t2 /\ k1 < k2)) -> 64 * t1 + k1 < 64 * t2 + k2) := by
-  refine ⟨?_, ?_, ?_⟩
-  · intro j hj
-    refine ⟨j / 64, j % 64, ?_, ?_, ?_, ?_⟩
-    · unfold tileCount; omega
-    · unfold tileLen; omega
-    · omega
-    · intro t' k' _ hk' heq
-      unfold tileLen at hk'
-      omega
-  · intro t k ht hk
-    unfold tileCount at ht
-    unfold tileLen at hk
-    omega
-  · intro t1 k1 t2 k2 hk1 hk2 hlt
-    omega
+  unfold tileCount tileLen
+  exact .intro (fun j _ => .intro (j / 64) (.intro (j % 64) (.intro (by omega) (.intro (by omega)
+    (.intro (by omega) fun _ _ _ _ _ => by omega))))) (.intro (fun _ _ _ _ => by omega) fun _ _ _ _ _ _ _ => by omega)
 
 -- =============================================================================
 -- B32 [M] W1: Role writes completeness (1D spans, 2D strided cover, and publication)
@@ -631,21 +378,14 @@ private theorem spansCoverFrom_sound (sps : List ByteSpan) (reach target : Nat)
     forall p, reach <= p -> p < target ->
       exists sp, sp ∈ sps /\ sp.lo <= p /\ p < sp.hi := by
   induction sps generalizing reach with
-  | nil =>
-    intro p hp1 hp2
-    simp only [spansCoverFrom] at h
-    omega
+  | nil => intro p hp1 hp2; simp only [spansCoverFrom] at h; omega
   | cons sp rest ih =>
     intro p hp1 hp2
-    simp only [spansCoverFrom] at h
-    have hnot : Not (target <= reach) := by omega
-    rw [ite_eq_right (fun hc => False.elim (hnot hc))] at h
-    obtain ⟨hLo, hRest⟩ := h
+    simp only [spansCoverFrom, show Not (target <= reach) by omega, reduceIte] at h
     by_cases hpHi : p < sp.hi
-    · exact ⟨sp, List.Mem.head _, Nat.le_trans hLo hp1, hpHi⟩
-    · have hge : max reach sp.hi <= p := by omega
-      obtain ⟨sp', hMem, h1, h2⟩ := ih (max reach sp.hi) hRest p hge hp2
-      exact ⟨sp', List.Mem.tail _ hMem, h1, h2⟩
+    . exact .intro sp (.intro (.head _) (.intro (Nat.le_trans h.1 hp1) hpHi))
+    . cases ih _ h.2 p (by omega) hp2; rename_i sp' h'
+      exact .intro sp' (.intro (.tail _ h'.1) h'.2)
 
 /-- A 2D strided role write slice covering rows `[rowLo, rowHi)` and row bytes `[colLo, colHi)`. -/
 structure StridedSpan where
@@ -664,26 +404,11 @@ def stridedCoverAll (totalRows rowBytes : Nat) (ws : List StridedSpan) : Prop :=
 private theorem mem_filterMap_strided (ws : List StridedSpan) (r : Nat) (sp : ByteSpan)
     (hMem : sp ∈ ws.filterMap (fun w => if w.rowLo <= r && r < w.rowHi then some ⟨w.colLo, w.colHi⟩ else none)) :
     exists w, w ∈ ws /\ w.rowLo <= r /\ r < w.rowHi /\ sp = ⟨w.colLo, w.colHi⟩ := by
-  induction ws with
-  | nil => cases hMem
-  | cons w tl ih =>
-    simp only [List.filterMap] at hMem
-    by_cases hc : (w.rowLo <= r && r < w.rowHi) = true
-    · rw [hc] at hMem
-      simp only [ite_true] at hMem
-      cases hMem with
-      | head =>
-        have hAnd : w.rowLo <= r /\ r < w.rowHi := by
-          simp only [Bool.and_eq_true, decide_eq_true_eq] at hc; exact hc
-        exact ⟨w, List.Mem.head _, hAnd.1, hAnd.2, rfl⟩
-      | tail _ hIn =>
-        obtain ⟨w', hIn', h1, h2, hEq⟩ := ih hIn
-        exact ⟨w', List.Mem.tail _ hIn', h1, h2, hEq⟩
-    · have hFalse : (w.rowLo <= r && r < w.rowHi) = false := by cases h : (w.rowLo <= r && r < w.rowHi) <;> simp_all
-      rw [hFalse] at hMem
-      simp only [Bool.false_eq_true, ite_false] at hMem
-      obtain ⟨w', hIn', h1, h2, hEq⟩ := ih hMem
-      exact ⟨w', List.Mem.tail _ hIn', h1, h2, hEq⟩
+  cases List.mem_filterMap.1 hMem; rename_i w h
+  have h2 := h.2; split at h2
+  . cases h2; rename_i hc; simp only [Bool.and_eq_true, decide_eq_true_eq] at hc
+    exact .intro w (.intro h.1 (.intro hc.1 (.intro hc.2 rfl)))
+  . cases h2
 
 /-- An op-indexed 1D role write event `(opIdx, span)` in a program. -/
 structure OpByteWrite where
@@ -699,50 +424,6 @@ structure OpStridedWrite where
     dependent read op index in `readOps`. -/
 def writesBeforeReads (writeOps readOps : List Nat) : Prop :=
   forall w r, w ∈ writeOps -> r ∈ readOps -> w < r
-
-private theorem mem_map_span (ws : List OpByteWrite) (sp : ByteSpan)
-    (h : sp ∈ ws.map OpByteWrite.span) :
-    exists ew, ew ∈ ws /\ ew.span = sp := by
-  induction ws with
-  | nil => cases h
-  | cons a tl ih =>
-    simp only [List.map] at h
-    cases h with
-    | head => exact ⟨a, List.Mem.head _, rfl⟩
-    | tail _ hm =>
-      obtain ⟨ew, hIn, hEq⟩ := ih hm
-      exact ⟨ew, List.Mem.tail _ hIn, hEq⟩
-
-private theorem mem_map_slice (ws : List OpStridedWrite) (sl : StridedSpan)
-    (h : sl ∈ ws.map OpStridedWrite.slice) :
-    exists ew, ew ∈ ws /\ ew.slice = sl := by
-  induction ws with
-  | nil => cases h
-  | cons a tl ih =>
-    simp only [List.map] at h
-    cases h with
-    | head => exact ⟨a, List.Mem.head _, rfl⟩
-    | tail _ hm =>
-      obtain ⟨ew, hIn, hEq⟩ := ih hm
-      exact ⟨ew, List.Mem.tail _ hIn, hEq⟩
-
-private theorem mem_map_op1 (ws : List OpByteWrite) (ew : OpByteWrite) (h : ew ∈ ws) :
-    ew.opIdx ∈ ws.map OpByteWrite.opIdx := by
-  induction ws with
-  | nil => cases h
-  | cons a tl ih =>
-    cases h with
-    | head => exact List.Mem.head _
-    | tail _ hm => exact List.Mem.tail _ (ih hm)
-
-private theorem mem_map_op2 (ws : List OpStridedWrite) (ew : OpStridedWrite) (h : ew ∈ ws) :
-    ew.opIdx ∈ ws.map OpStridedWrite.opIdx := by
-  induction ws with
-  | nil => cases h
-  | cons a tl ih =>
-    cases h with
-    | head => exact List.Mem.head _
-    | tail _ hm => exact List.Mem.tail _ (ih hm)
 
 /-- B32 [M] W1: Role writes completeness covering both 1D span cover (`spansCoverAll`) and 2D
     strided cover (`stridedCoverAll`), derived over op-indexed program write events:
@@ -768,18 +449,18 @@ theorem role_writes_complete
         ew.slice.colLo <= c /\ c < ew.slice.colHi /\
         forall rd, rd ∈ readOps2 -> ew.opIdx < rd) := by
   constructor
-  · intro p hp
-    obtain ⟨sp, hMem, h1, h2⟩ := spansCoverFrom_sound _ 0 size h1D p (Nat.zero_le p) hp
-    obtain ⟨ew, hIn, hEq⟩ := mem_map_span ws1 sp hMem
-    rw [<- hEq] at h1 h2
-    exact ⟨ew, hIn, h1, h2, fun rd hRd => hOrd1 ew.opIdx rd (mem_map_op1 ws1 ew hIn) hRd⟩
-  · intro r c hr hc
-    obtain ⟨sp, hMem, h1, h2⟩ := spansCoverFrom_sound _ 0 rowBytes (h2D r hr) c (Nat.zero_le c) hc
-    obtain ⟨sl, hSlMem, hrl, hrh, hEqSp⟩ := mem_filterMap_strided _ r sp hMem
-    subst hEqSp
-    obtain ⟨ew, hIn, hEqSl⟩ := mem_map_slice ws2 sl hSlMem
-    rw [<- hEqSl] at hrl hrh h1 h2
-    exact ⟨ew, hIn, hrl, hrh, h1, h2, fun rd hRd => hOrd2 ew.opIdx rd (mem_map_op2 ws2 ew hIn) hRd⟩
+  . intro p hp
+    cases spansCoverFrom_sound _ 0 size h1D p (Nat.zero_le p) hp; rename_i sp h
+    cases List.mem_map.1 h.1; rename_i ew he
+    have e := he.2; subst e
+    exact .intro ew (.intro he.1 (.intro h.2.1 (.intro h.2.2 fun rd hRd => hOrd1 _ rd (List.mem_map_of_mem he.1) hRd)))
+  . intro r c hr hc
+    cases spansCoverFrom_sound _ 0 rowBytes (h2D r hr) c (Nat.zero_le c) hc; rename_i sp h
+    cases mem_filterMap_strided _ r sp h.1; rename_i sl hs
+    cases List.mem_map.1 hs.1; rename_i ew he
+    have e := hs.2.2.2; subst e; have e := he.2; subst e
+    exact .intro ew (.intro he.1 (.intro hs.2.1 (.intro hs.2.2.1 (.intro h.2.1 (.intro h.2.2
+      fun rd hRd => hOrd2 _ rd (List.mem_map_of_mem he.1) hRd)))))
 
 -- =============================================================================
 -- B33 [M] W1: STEP prefill vs sequential append row equivalence (NON-VACUOUS!)
@@ -899,49 +580,31 @@ def runAppends (ops : List StepOp) (enc : EncKV) (logitsBuf : Nat)
 private theorem execOp_kv_outside (op : StepOp) (enc : EncKV) (toks : Nat -> Nat) (pos n : Nat)
     (st : StepState) (l p : Nat) (hOut : p < pos \/ pos + n <= p) :
     (execOp op enc toks pos n st).kv l p = st.kv l p := by
-  cases op with
-  | rowLocal _ _ _ => rfl
-  | causalAttn _ _ _ _ _ => rfl
-  | kvWrite layer src =>
-    simp only [execOp]
-    have hnot : Not (l = layer /\ pos <= p /\ p < pos + n) := by omega
-    exact ite_eq_right (fun hc => False.elim (hnot hc))
+  cases op <;> first | rfl | exact ite_eq_right (by omega)
 
 private theorem execOps_kv_outside (ops : List StepOp) (enc : EncKV) (toks : Nat -> Nat) (pos n : Nat)
     (st : StepState) (l p : Nat) (hOut : p < pos \/ pos + n <= p) :
     (execOps ops enc toks pos n st).kv l p = st.kv l p := by
   induction ops generalizing st with
   | nil => rfl
-  | cons op rest ih =>
-    simp only [execOps]
-    rw [ih (execOp op enc toks pos n st), execOp_kv_outside op enc toks pos n st l p hOut]
+  | cons op rest ih => exact (ih _).trans (execOp_kv_outside op enc toks pos n st l p hOut)
 
 private theorem appendsKV_outside (ops : List StepOp) (enc : EncKV) (hist : Nat -> Nat) (pos k : Nat)
     (kv0 : KVCache) (l p : Nat) (hOut : p < pos \/ pos + k <= p) :
     appendsKV ops enc hist pos k kv0 l p = kv0 l p := by
   induction k with
   | zero => rfl
-  | succ k ih =>
-    simp only [appendsKV]
-    have hOutStep : p < pos + k \/ pos + k + 1 <= p := by omega
-    rw [execOps_kv_outside ops enc _ (pos + k) 1 _ l p hOutStep]
-    exact ih (by omega)
+  | succ k ih => exact (execOps_kv_outside ops enc _ (pos + k) 1 _ l p (by omega)).trans (ih (by omega))
 
 private theorem appendsKV_stable (ops : List StepOp) (enc : EncKV) (hist : Nat -> Nat) (pos j k : Nat)
     (hjk : j <= k) (kv0 : KVCache) (l p : Nat) (hp : p < pos + j) :
     appendsKV ops enc hist pos k kv0 l p = appendsKV ops enc hist pos j kv0 l p := by
   induction k with
-  | zero =>
-    have hj0 : j = 0 := by omega
-    subst hj0; rfl
+  | zero => have := Nat.le_zero.1 hjk; subst this; rfl
   | succ m ih =>
     by_cases hjm : j = m + 1
-    · subst hjm; rfl
-    · have hle : j <= m := by omega
-      simp only [appendsKV]
-      have hOutStep : p < pos + m \/ pos + m + 1 <= p := by omega
-      rw [execOps_kv_outside ops enc _ (pos + m) 1 _ l p hOutStep]
-      exact ih hle
+    . subst hjm; rfl
+    . exact (execOps_kv_outside ops enc _ (pos + m) 1 _ l p (by omega)).trans (ih (by omega))
 
 private theorem execOps_preserves_written (ops : List StepOp) (written attnDone : Nat -> Prop)
     (hValid : opsDataflowValid written attnDone ops) (enc : EncKV) (toks : Nat -> Nat) (pos n : Nat)
@@ -951,18 +614,10 @@ private theorem execOps_preserves_written (ops : List StepOp) (written attnDone 
   | nil => rfl
   | cons op rest ih =>
     cases op with
-    | rowLocal _ _ _ =>
-      exact ih written attnDone hValid (execOp _ enc toks pos n st) hW
-    | causalAttn _ _ _ _ _ =>
-      exact ih written (fun x => _ \/ attnDone x) hValid.2.2.2 (execOp _ enc toks pos n st) hW
+    | rowLocal _ _ _ => exact ih written attnDone hValid _ hW
+    | causalAttn _ _ _ _ _ => exact ih written _ hValid.2.2.2 _ hW
     | kvWrite layer src =>
-      obtain ⟨hNotW, hRest⟩ := hValid
-      have hne : l ≠ layer := fun h => hNotW (h ▸ hW)
-      have hStep : (execOp (StepOp.kvWrite layer src) enc toks pos n st).kv l p = st.kv l p := by
-        simp only [execOp]
-        have hnot : Not (l = layer /\ pos <= p /\ p < pos + n) := fun h => hne h.1
-        exact ite_eq_right (fun hc => False.elim (hnot hc))
-      rw [execOps, ih (fun x => x = layer \/ written x) attnDone hRest _ (Or.inr hW), hStep]
+      exact (ih _ attnDone hValid.2 _ (.inr hW)).trans (ite_eq_right fun h => hValid.1 (by rw [<- h.1]; exact hW))
 
 private theorem execOps_preserves_unwritten (ops : List StepOp) (enc : EncKV) (toks : Nat -> Nat)
     (pos n : Nat) (st : StepState) (l p : Nat)
@@ -971,18 +626,9 @@ private theorem execOps_preserves_unwritten (ops : List StepOp) (enc : EncKV) (t
   induction ops generalizing st with
   | nil => rfl
   | cons op rest ih =>
-    have hRest : forall op', op' ∈ rest -> match op' with | StepOp.kvWrite ly _ => ly ≠ l | _ => True :=
-      fun op' hm => hNoW op' (List.Mem.tail _ hm)
-    cases op with
-    | rowLocal _ _ _ => exact ih (execOp _ enc toks pos n st) hRest
-    | causalAttn _ _ _ _ _ => exact ih (execOp _ enc toks pos n st) hRest
-    | kvWrite layer src =>
-      have hne : layer ≠ l := hNoW (StepOp.kvWrite layer src) (List.Mem.head _)
-      have hStep : (execOp (StepOp.kvWrite layer src) enc toks pos n st).kv l p = st.kv l p := by
-        simp only [execOp]
-        have hnot : Not (l = layer /\ pos <= p /\ p < pos + n) := fun h => hne h.1.symm
-        exact ite_eq_right (fun hc => False.elim (hnot hc))
-      rw [execOps, ih _ hRest, hStep]
+    refine (ih _ fun op' hm => hNoW op' (.tail _ hm)).trans ?_
+    have h := hNoW op (.head _)
+    cases op <;> first | rfl | exact ite_eq_right fun hc => h hc.1.symm
 
 private theorem appendsKV_unwritten (ops : List StepOp) (enc : EncKV) (hist : Nat -> Nat)
     (pos k : Nat) (kv0 : KVCache) (l p : Nat)
@@ -990,10 +636,7 @@ private theorem appendsKV_unwritten (ops : List StepOp) (enc : EncKV) (hist : Na
     appendsKV ops enc hist pos k kv0 l p = kv0 l p := by
   induction k with
   | zero => rfl
-  | succ m ih =>
-    simp only [appendsKV]
-    rw [execOps_preserves_unwritten ops enc _ (pos + m) 1 _ l p hNoW]
-    exact ih
+  | succ m ih => exact (execOps_preserves_unwritten ops enc _ (pos + m) 1 _ l p hNoW).trans ih
 
 /-- Main lockstep induction invariant comparing `prefill(n)` against `n` single-token appends
     over ALL layers `l : Nat` (both layers written by `ops` and unwritten layers). -/
@@ -1026,152 +669,61 @@ private theorem execOps_prefill_eq_appends
       (execOps ops enc (fun r => hist (pos + r)) pos n stN).kv l p = kv0 l p) := by
   induction ops generalizing written attnDone stN st1 with
   | nil =>
-    refine ⟨hBuf, ?_, hKVBase⟩
-    intro l p
-    simp only [execOps]
+    refine .intro hBuf (.intro (fun l p => ?_) hKVBase)
     by_cases hWl : written l
-    · by_cases hOut : p < pos \/ pos + n <= p
-      · rw [hKVBase l p hOut, appendsKV_outside fullOps enc hist pos n kv0 l p hOut]
-      · have hj : p - pos < n := by omega
-        have hpEq : pos + (p - pos) = p := by omega
-        rw [<- hpEq]
-        exact (hKVSync l hWl).2 (p - pos) hj
-    · rw [hKVUnw l hWl p, hUnwFull l hWl (fun _ hm => by cases hm) p]
+    . by_cases hOut : p < pos \/ pos + n <= p
+      . exact (hKVBase l p hOut).trans (appendsKV_outside fullOps enc hist pos n kv0 l p hOut).symm
+      . have h := (hKVSync l hWl).2 (p - pos) (by omega)
+        rwa [Nat.add_sub_cancel' (by omega)] at h
+    . exact (hKVUnw l hWl p).trans (hUnwFull l hWl (fun _ hm => nomatch hm) p).symm
   | cons op rest ih =>
+    have key := fun w a hv => ih w a hv (execOp op enc (fun r => hist (pos + r)) pos n stN)
+      (fun j => execOp op enc (fun r => hist (pos + j + r)) (pos + j) 1 (st1 j))
+    have hKB := fun l p hout =>
+      (execOp_kv_outside op enc (fun r => hist (pos + r)) pos n stN l p hout).trans (hKVBase l p hout)
+    have hK1 := fun j l p hj hp => (execOp_kv_outside op enc (fun r => hist (pos + j + r)) (pos + j) 1 (st1 j) l p
+      (.inl hp)).trans (hKV1Out j l p hj hp)
+    have hU : forall w' : Nat -> Prop, (forall l, Not (w' l) -> Not (written l) /\
+        match (generalizing := false) op with | StepOp.kvWrite ly _ => Ne ly l | _ => True) -> forall l, Not (w' l) ->
+        (forall op', List.Mem op' rest -> match op' with | StepOp.kvWrite ly _ => Ne ly l | _ => True) ->
+        forall p, appendsKV fullOps enc hist pos n kv0 l p = kv0 l p := fun w' hw l hnw hno =>
+      hUnwFull l (hw l hnw).1 fun op' hm => by cases hm with | head => exact (hw l hnw).2 | tail _ h => exact hno op' h
     cases op with
     | rowLocal dst band fn =>
-      simp only [execOps]
-      let stN' := execOp (StepOp.rowLocal dst band fn) enc (fun r => hist (pos + r)) pos n stN
-      let st1' := fun j => execOp (StepOp.rowLocal dst band fn) enc (fun r => hist (pos + j + r)) (pos + j) 1 (st1 j)
-      have hBuf' : forall j b, j < n -> stN'.buf b j = (st1' j).buf b 0 := by
-        intro j b hj
-        simp only [stN', st1', execOp]
-        by_cases hbd : b = dst
-        · have hfn : (fun k => stN.buf k j) = (fun k => (st1 j).buf k 0) := funext (fun k => hBuf j k hj)
-          simp [hbd, hj, hfn]
-        · simp [hbd, hBuf j b hj]
-      have hUnwRest : forall l, Not (written l) ->
-          (forall op', op' ∈ rest -> match op' with | StepOp.kvWrite ly _ => ly ≠ l | _ => True) ->
-          forall p, appendsKV fullOps enc hist pos n kv0 l p = kv0 l p := by
-        intro l hnw hno p
-        apply hUnwFull l hnw
-        intro op' hm
-        cases hm with
-        | head => trivial
-        | tail _ hIn => exact hno op' hIn
-      exact ih written attnDone hValid stN' st1' hBuf' hKVBase hKV1Out hKVSync hKVUnw hFinal hUnwRest
-    | kvWrite layer src =>
-      obtain ⟨hNotW, hRest⟩ := hValid
-      simp only [execOps]
-      let stN' := execOp (StepOp.kvWrite layer src) enc (fun r => hist (pos + r)) pos n stN
-      let st1' := fun j => execOp (StepOp.kvWrite layer src) enc (fun r => hist (pos + j + r)) (pos + j) 1 (st1 j)
-      let written' := fun l => l = layer \/ written l
-      have hBuf' : forall j b, j < n -> stN'.buf b j = (st1' j).buf b 0 := hBuf
-      have hKVBase' : forall l p, (p < pos \/ pos + n <= p) -> stN'.kv l p = kv0 l p := by
-        intro l p hout
-        rw [execOp_kv_outside (StepOp.kvWrite layer src) enc _ pos n stN l p hout]
-        exact hKVBase l p hout
-      have hKV1Out' : forall j l p, j < n -> p < pos + j -> (st1' j).kv l p = appendsKV fullOps enc hist pos j kv0 l p := by
-        intro j l p hj hp
-        rw [execOp_kv_outside (StepOp.kvWrite layer src) enc _ (pos + j) 1 (st1 j) l p (Or.inl hp)]
-        exact hKV1Out j l p hj hp
-      have hLayerVal : forall j, j < n ->
-          stN'.kv layer (pos + j) = appendsKV fullOps enc hist pos n kv0 layer (pos + j) := by
-        intro j hj
-        have h1 : stN'.kv layer (pos + j) = stN.buf src j := by
-          simp only [stN', execOp]
-          have hlt : pos + j < pos + n := by omega
-          simp [hlt]
-        have h2 : (st1' j).kv layer (pos + j) = (st1 j).buf src 0 := by
-          simp only [st1', execOp]
-          simp
-        have h3 : (execOps rest enc (fun r => hist (pos + j + r)) (pos + j) 1 (st1' j)).kv layer (pos + j) =
-                  (st1' j).kv layer (pos + j) :=
-          execOps_preserves_written rest written' attnDone hRest enc _ (pos + j) 1 (st1' j) layer (pos + j) (Or.inl rfl)
-        have h4 : (execOps rest enc (fun r => hist (pos + j + r)) (pos + j) 1 (st1' j)).kv layer (pos + j) =
-                  appendsKV fullOps enc hist pos (j + 1) kv0 layer (pos + j) := hFinal j layer hj
-        have h5 : appendsKV fullOps enc hist pos n kv0 layer (pos + j) =
-                  appendsKV fullOps enc hist pos (j + 1) kv0 layer (pos + j) :=
-          appendsKV_stable fullOps enc hist pos (j + 1) n (by omega) kv0 layer (pos + j) (by omega)
-        rw [h1, hBuf j src hj, <- h2, <- h3, h4, h5]
-      have hKVSync' : forall l, written' l ->
-          (forall j p, j < n -> p <= pos + j -> stN'.kv l p = (st1' j).kv l p) /\
-          (forall j, j < n -> stN'.kv l (pos + j) = appendsKV fullOps enc hist pos n kv0 l (pos + j)) := by
-        intro l hl
-        cases hl with
-        | inl hEq =>
-          subst hEq
-          refine ⟨?_, hLayerVal⟩
-          intro j p hj hp
-          by_cases hlt : p < pos
-          · rw [hKVBase' l p (Or.inl hlt), hKV1Out' j l p hj (by omega),
-                appendsKV_outside fullOps enc hist pos j kv0 l p (Or.inl hlt)]
-          · by_cases hpEq : p = pos + j
-            · subst hpEq
-              simp only [stN', st1', execOp]
-              have hlt' : pos + j < pos + n := by omega
-              simp [hlt', hBuf j src hj]
-            · have hpLt : p < pos + j := by omega
-              have hj' : p - pos < n := by omega
-              have hpRew : pos + (p - pos) = p := by omega
-              rw [<- hpRew, hLayerVal (p - pos) hj', hpRew, hKV1Out' j l p hj hpLt]
-              exact appendsKV_stable fullOps enc hist pos j n (by omega) kv0 l p hpLt
-        | inr hOld =>
-          have hne : l ≠ layer := fun h => hNotW (h ▸ hOld)
-          have hEqN : forall p, stN'.kv l p = stN.kv l p := by
-            intro p; simp only [stN', execOp]; simp [hne]
-          have hEq1 : forall j p, (st1' j).kv l p = (st1 j).kv l p := by
-            intro j p; simp only [st1', execOp]; simp [hne]
-          refine ⟨?_, ?_⟩
-          · intro j p hj hp
-            rw [hEqN p, hEq1 j p]
-            exact (hKVSync l hOld).1 j p hj hp
-          · intro j hj
-            rw [hEqN (pos + j)]
-            exact (hKVSync l hOld).2 j hj
-      have hKVUnw' : forall l, Not (written' l) -> forall p, stN'.kv l p = kv0 l p := by
-        intro l hNot p
-        have hne : l ≠ layer := fun h => hNot (Or.inl h)
-        have hNotOld : Not (written l) := fun h => hNot (Or.inr h)
-        simp only [stN', execOp]
-        simp [hne]
-        exact hKVUnw l hNotOld p
-      have hUnwRest : forall l, Not (written' l) ->
-          (forall op', op' ∈ rest -> match op' with | StepOp.kvWrite ly _ => ly ≠ l | _ => True) ->
-          forall p, appendsKV fullOps enc hist pos n kv0 l p = kv0 l p := by
-        intro l hnw hno p
-        have hne : layer ≠ l := fun h => hnw (Or.inl h.symm)
-        have hNotOld : Not (written l) := fun h => hnw (Or.inr h)
-        apply hUnwFull l hNotOld
-        intro op' hm
-        cases hm with
-        | head => exact hne
-        | tail _ hIn => exact hno op' hIn
-      exact ih written' attnDone hRest stN' st1' hBuf' hKVBase' hKV1Out' hKVSync' hKVUnw' hFinal hUnwRest
+      exact key written attnDone hValid (fun j b hj => by simp [execOp, fun b => hBuf j b hj, hj]) hKB hK1 hKVSync
+        hKVUnw hFinal (hU written fun _ h => .intro h trivial)
     | causalAttn layer src dst band fn =>
-      obtain ⟨hWr, _hNoDupAttn, hCaus, hRest⟩ := hValid
-      simp only [execOps]
-      let stN' := execOp (StepOp.causalAttn layer src dst band fn) enc (fun r => hist (pos + r)) pos n stN
-      let st1' := fun j => execOp (StepOp.causalAttn layer src dst band fn) enc (fun r => hist (pos + j + r)) (pos + j) 1 (st1 j)
-      have hBuf' : forall j b, j < n -> stN'.buf b j = (st1' j).buf b 0 := by
-        intro j b hj
-        simp only [stN', st1', execOp]
-        by_cases hbd : b = dst
-        · simp only [hbd, hj, Nat.zero_lt_one, and_self, ite_true, Nat.add_zero]
-          rw [hBuf j src hj]
-          exact hCaus ((st1 j).buf src 0) (fun p => stN.kv layer p) (fun p => (st1 j).kv layer p) (pos + j)
-            (fun p hp => (hKVSync layer hWr).1 j p hj hp)
-        · simp [hbd, hBuf j b hj]
-      have hUnwRest : forall l, Not (written l) ->
-          (forall op', op' ∈ rest -> match op' with | StepOp.kvWrite ly _ => ly ≠ l | _ => True) ->
-          forall p, appendsKV fullOps enc hist pos n kv0 l p = kv0 l p := by
-        intro l hnw hno p
-        apply hUnwFull l hnw
-        intro op' hm
-        cases hm with
-        | head => trivial
-        | tail _ hIn => exact hno op' hIn
-      exact ih written (fun x => x = layer \/ attnDone x) hRest stN' st1' hBuf' hKVBase hKV1Out hKVSync hKVUnw hFinal hUnwRest
+      exact key written _ hValid.2.2.2 (fun j b hj => by simp [execOp, fun b => hBuf j b hj, hj,
+        hValid.2.2.1 ((st1 j).buf src 0) (fun p => stN.kv layer p) (fun p => (st1 j).kv layer p) (pos + j)
+          fun p hp => (hKVSync layer hValid.1).1 j p hj hp]) hKB hK1 hKVSync hKVUnw hFinal
+        (hU written fun _ h => .intro h trivial)
+    | kvWrite layer src =>
+      have hne : forall l, written l -> Ne l layer := fun l hW e => hValid.1 (by rw [<- e]; exact hW)
+      have hLV : forall j, j < n -> (execOp (.kvWrite layer src) enc (fun r => hist (pos + r)) pos n stN).kv layer
+          (pos + j) = appendsKV fullOps enc hist pos n kv0 layer (pos + j) := fun j hj => by
+        rw [appendsKV_stable fullOps enc hist pos (j + 1) n hj kv0 layer (pos + j) (by omega), <- hFinal j layer hj,
+          execOps, execOps_preserves_written rest _ attnDone hValid.2 enc _ (pos + j) 1 _ layer (pos + j) (.inl rfl)]
+        simp [execOp, hj, hBuf j src hj]
+      refine key _ attnDone hValid.2 hBuf hKB hK1 (fun l hl => ?_) (fun l hl p => ?_) hFinal
+        (hU _ fun l h => .intro (fun hw => h (.inr hw)) fun e => h (.inl e.symm))
+      . cases hl with
+        | inl e =>
+          subst e
+          refine .intro (fun j p hj hp => ?_) hLV
+          by_cases hlt : p < pos
+          . exact (hKB l p (.inl hlt)).trans ((appendsKV_outside fullOps enc hist pos j kv0 l p (.inl hlt)).symm.trans
+              (hK1 j l p hj (by omega)).symm)
+          . by_cases hpEq : p = pos + j
+            . subst hpEq; simp [execOp, hj, hBuf j src hj]
+            . have h := hLV (p - pos) (by omega); rw [Nat.add_sub_cancel' (by omega)] at h
+              exact h.trans ((appendsKV_stable fullOps enc hist pos j n (by omega) kv0 l p (by omega)).trans
+                (hK1 j l p hj (by omega)).symm)
+        | inr hOld =>
+          have e := hne l hOld
+          exact .intro (fun j p hj hp => by
+            simp only [execOp, e, false_and, reduceIte]; exact (hKVSync l hOld).1 j p hj hp)
+            fun j hj => by simp only [execOp, e, false_and, reduceIte]; exact (hKVSync l hOld).2 j hj
+      . exact (ite_eq_right fun h => hl (.inl h.1)).trans (hKVUnw l (fun h => hl (.inr h)) p)
 
 /-- B33 [M] W1: STEP prefill / sequential-append row equivalence (non-vacuous over any finite
     valid `STEP` program, with NO impossible `hAllLayers` hypothesis): under Predicate 7 (each
@@ -1197,35 +749,15 @@ theorem step_row_equivalence
     mskPre = rulesFn lgApp hist' (pos + n) /\
     (forall l p, p < pos -> kvPre l p = kv0 l p) := by
   have hMain := execOps_prefill_eq_appends ops ops (fun _ => False) (fun _ => False) hValid enc hist pos n kv0
-    { buf := fun _ _ => 0, kv := kv0 }
-    (fun j => { buf := fun _ _ => 0, kv := appendsKV ops enc hist pos j kv0 })
-    (fun _ _ _ => rfl)
-    (fun _ _ _ => rfl)
-    (fun _ _ _ _ _ => rfl)
-    (fun _ h => False.elim h)
-    (fun _ _ _ => rfl)
-    (fun _ _ _ => rfl)
-    (fun l _ hNoW p => appendsKV_unwritten ops enc hist pos n kv0 l p hNoW)
+    { buf := fun _ _ => 0, kv := kv0 } (fun j => { buf := fun _ _ => 0, kv := appendsKV ops enc hist pos j kv0 })
+    (fun _ _ _ => rfl) (fun _ _ _ => rfl) (fun _ _ _ _ _ => rfl) (fun _ h => False.elim h) (fun _ _ _ => rfl)
+    (fun _ _ _ => rfl) (fun l _ hNoW p => appendsKV_unwritten ops enc hist pos n kv0 l p hNoW)
   cases n with
   | zero => omega
   | succ k =>
-    simp only [runStep, runAppends]
-    have hLastBuf : (execOps ops enc (fun i => hist (pos + i)) pos (k + 1) { buf := fun _ _ => 0, kv := kv0 }).buf logitsBuf k =
-                    (execOps ops enc (fun i => hist (pos + k + i)) (pos + k) 1
-                      { buf := fun _ _ => 0, kv := appendsKV ops enc hist pos k kv0 }).buf logitsBuf 0 :=
-      hMain.1 k logitsBuf (Nat.lt_succ_self k)
-    have hKV : forall l p,
-        (execOps ops enc (fun i => hist (pos + i)) pos (k + 1) { buf := fun _ _ => 0, kv := kv0 }).kv l p =
-        (execOps ops enc (fun i => hist (pos + k + i)) (pos + k) 1
-          { buf := fun _ _ => 0, kv := appendsKV ops enc hist pos k kv0 }).kv l p := by
-      intro l p
-      exact hMain.2.1 l p
-    have hPos : pos + k + 1 = pos + (k + 1) := by omega
-    refine ⟨hKV, ?_, ?_, ?_, ?_⟩
-    · simp only [Nat.add_sub_cancel]; rw [hLastBuf]
-    · simp only [Nat.add_sub_cancel, hPos]; rw [hLastBuf]
-    · simp only [Nat.add_sub_cancel]; rw [hLastBuf]; exact hRules _ hist hist' (pos + (k + 1)) hHistEq
-    · intro l p hp; exact hMain.2.2 l p (Or.inl hp)
+    simp only [runStep, runAppends, Nat.add_sub_cancel, hMain.1 k logitsBuf (Nat.lt_succ_self k),
+      show pos + k + 1 = pos + (k + 1) by omega, true_and]
+    exact .intro hMain.2.1 (.intro (hRules _ hist hist' (pos + (k + 1)) hHistEq) fun l p hp => hMain.2.2 l p (.inl hp))
 
 /-- Non-vacuity witness for B33 (`step_row_equivalence`): instantiates `step_row_equivalence`
     on a concrete finite 1-layer `STEP` program (`EMBED -> KV_WRITE 0 -> CAUSAL_ATTN 0`),
@@ -1240,29 +772,16 @@ private theorem step_row_equivalence_witness (hist : Nat -> Nat) (pos n : Nat) (
     let (kvPre, lgPre, mskPre) := runStep ops (fun _ => 0) 1 id rulesFn hist pos n kv0
     let (kvApp, lgApp, mskApp) := runAppends ops (fun _ => 0) 1 id rulesFn hist pos n kv0
     (forall l p, kvPre l p = kvApp l p) /\ lgPre = lgApp /\ mskPre = mskApp := by
-  have hCaus : isCausalFn (fun q kv qPos => q + kv qPos) := by
-    intro q kv1 kv2 qPos hEq
-    dsimp only
-    rw [hEq qPos (Nat.le_refl qPos)]
-  have hRules : isHistoryPrefixFn (fun lg h len => if len = 0 then lg else lg + h (len - 1)) := by
-    intro lg h1 h2 len hEq
-    dsimp only
-    by_cases h0 : len = 0
-    · simp [h0]
-    · have hlt : len - 1 < len := by omega
-      simp [h0, hEq (len - 1) hlt]
-  have hValid : opsDataflowValid (fun _ => False) (fun _ => False)
-      [ StepOp.rowLocal 0 ⟨0, 4, 4, Nat.le_refl 4⟩ (fun _ tok p _ => tok + p),
-        StepOp.kvWrite 0 0,
-        StepOp.causalAttn 0 0 1 ⟨0, 4, 4, Nat.le_refl 4⟩ (fun q kv qPos => q + kv qPos) ] := by
-    simp only [opsDataflowValid]
-    exact ⟨id, Or.inl trivial, id, hCaus, trivial⟩
   have h := step_row_equivalence
-    [ StepOp.rowLocal 0 ⟨0, 4, 4, Nat.le_refl 4⟩ (fun _ tok p _ => tok + p),
+    [ StepOp.rowLocal 0 (RowBand.mk 0 4 4 (Nat.le_refl 4)) (fun _ tok p _ => tok + p),
       StepOp.kvWrite 0 0,
-      StepOp.causalAttn 0 0 1 ⟨0, 4, 4, Nat.le_refl 4⟩ (fun q kv qPos => q + kv qPos) ]
-    (fun _ => 0) 1 id (fun lg h len => if len = 0 then lg else lg + h (len - 1)) hRules pos n hn hist hist (fun _ _ => rfl) kv0 hValid
-  exact ⟨h.1, h.2.1, h.2.2.1⟩
+      StepOp.causalAttn 0 0 1 (RowBand.mk 0 4 4 (Nat.le_refl 4)) (fun q kv qPos => q + kv qPos) ]
+    (fun _ => 0) 1 id (fun lg h len => if len = 0 then lg else lg + h (len - 1))
+    (fun _ _ _ len hEq => by dsimp only; split; rfl; rw [hEq _ (by omega)]) pos n hn hist hist (fun _ _ => rfl) kv0
+    (by simp only [opsDataflowValid]
+        exact .intro id (.intro (.inl trivial) (.intro id (.intro (fun q _ _ qPos hEq => congrArg (fun x => q + x)
+          (hEq qPos (Nat.le_refl qPos))) trivial))))
+  exact .intro h.1 (.intro h.2.1 h.2.2.1)
 
 /-- CONV1D channel-cap lift (`cIn, cOut <= 2048`, `kw <= 1024`, supporting Whisper large-v3-turbo
     `n_audio_state = 1280`): proves `cIn * kw` and scratch demand `4 * cIn * kw` stay strictly
@@ -1275,10 +794,7 @@ theorem conv1d_2048_scratch_no_overflow
     cIn * kw <= 2097152 /\ cOut <= 2048 /\ 4 * (cIn * kw) <= 8388608 /\ 4 * (cIn * kw) < 4294967296 /\
     (kw = 3 -> 4 * (cIn * kw) <= 12 * max emb melBins) := by
   have h1 : cIn * kw <= 2048 * 1024 := Nat.mul_le_mul hIn.2 hKw.2
-  refine ⟨by omega, hOut.2, by omega, by omega, ?_⟩
-  intro h3
-  subst h3
-  omega
+  exact .intro (by omega) (.intro hOut.2 (.intro (by omega) (.intro (by omega) fun h3 => by subst h3; omega)))
 
 /-- Exact static work-range partition `slice_for` of `ext/ml_mobile/ampk_pool.c`. -/
 def poolSliceBegin (tid nt total : Nat) : Nat :=
@@ -1298,43 +814,14 @@ theorem pool_slice_partition_disjoint_complete (nt total : Nat) (hNt : 1 <= nt) 
       poolSliceEnd tid nt total <= total) /\
     (forall tid, tid + 1 < nt ->
       poolSliceEnd tid nt total = poolSliceBegin (tid + 1) nt total) := by
-  have hDivMod : nt * (total / nt) + total % nt = total := by
-    have h := Nat.div_add_mod total nt
-    simpa [Nat.mul_comm] using h
-  have hModLt : total % nt < nt := Nat.mod_lt total (by omega)
-  have hBeg0 : poolSliceBegin 0 nt total = 0 := by
-    unfold poolSliceBegin
-    by_cases h : 0 < total % nt <;> simp [h] <;> omega
-  have hEndLast : poolSliceEnd (nt - 1) nt total = total := by
-    unfold poolSliceEnd poolSliceBegin
-    have hNotLt : ¬ (nt - 1 < total % nt) := by omega
-    simp only [hNotLt, ↓reduceIte, Nat.add_zero]
-    have hMul : (nt - 1) * (total / nt) + (total / nt) = nt * (total / nt) := by
-      have : (nt - 1 + 1) * (total / nt) = nt * (total / nt) := by congr 1; omega
-      rw [Nat.add_mul, Nat.one_mul] at this
-      exact this
-    omega
-  have hContig : forall tid, tid + 1 < nt ->
-      poolSliceEnd tid nt total = poolSliceBegin (tid + 1) nt total := by
-    intro tid hT
-    unfold poolSliceEnd poolSliceBegin
-    have hMul : (tid + 1) * (total / nt) = tid * (total / nt) + (total / nt) := by
-      rw [Nat.add_mul, Nat.one_mul]
-    rw [hMul]
-    by_cases h1 : tid < total % nt <;> by_cases h2 : tid + 1 < total % nt <;> simp [h1, h2] <;> omega
-  have hBounds : forall tid, tid < nt ->
-      poolSliceBegin tid nt total <= poolSliceEnd tid nt total /\
-      poolSliceEnd tid nt total <= total := by
-    intro tid hT
-    constructor
-    · unfold poolSliceEnd
-      exact Nat.le_trans (Nat.le_add_right _ _) (Nat.le_add_right _ _)
-    · unfold poolSliceEnd poolSliceBegin
-      have hMulLe : (tid + 1) * (total / nt) <= nt * (total / nt) := Nat.mul_le_mul_right _ (by omega)
-      have hMul : (tid + 1) * (total / nt) = tid * (total / nt) + (total / nt) := by
-        rw [Nat.add_mul, Nat.one_mul]
-      by_cases h1 : tid < total % nt <;> simp [h1] <;> omega
-  exact ⟨hBeg0, hEndLast, hBounds, hContig⟩
+  have := Nat.div_add_mod total nt; have := Nat.mod_lt total (show 0 < nt by omega)
+  have hM := Nat.add_one_mul (nt - 1) (total / nt); rw [Nat.sub_add_cancel hNt] at hM
+  unfold poolSliceEnd poolSliceBegin
+  refine .intro (by split <;> omega) (.intro (by split <;> omega) (.intro (fun tid hT => ?_) fun tid _ => ?_))
+  . have := Nat.mul_le_mul_right (total / nt) (show tid + 1 <= nt from hT); rw [Nat.add_one_mul] at this
+    generalize total / nt = q at *
+    exact .intro (by split <;> omega) (by split <;> omega)
+  . rw [Nat.add_one_mul]; split <;> split <;> omega
 
 /-- 4-token multi-token prefill tiling (`dot_q4_k_mt`, `dot_q6_k_mt`, `dot_q8_0_l1_mt`, `ampk_dot_f16_f32_mt`):
     every tile access `t0 + tk` stays strictly in-bounds `< m` with `1 <= mt <= 4`. -/
@@ -1386,7 +873,7 @@ def i8mmEdgeOk : I8mmTier -> I8mmTier -> Prop
 
 private theorem i8mmEdgeOk_rank_lt {u v : I8mmTier} (h : i8mmEdgeOk u v) :
     i8mmTierRank v < i8mmTierRank u := by
-  cases u <;> cases v <;> simp [i8mmEdgeOk, i8mmTierRank] at h ⊢
+  cases u <;> cases v <;> first | decide | exact False.elim h
 
 /-- A valid call path `p` where every adjacent pair `(u, v)` satisfies `i8mmEdgeOk`. -/
 def i8mmValidPath : List I8mmTier -> Prop
@@ -1409,15 +896,12 @@ private theorem i8mm_path_head_gt_all (u : I8mmTier) (rest : List I8mmTier)
     (hv : i8mmValidPath (u :: rest)) :
     forall w, w ∈ rest -> i8mmTierRank w < i8mmTierRank u := by
   induction rest generalizing u with
-  | nil => intro w hw; cases hw
+  | nil => exact fun w hw => nomatch hw
   | cons v rs ih =>
     intro w hw
-    have hedge : i8mmTierRank v < i8mmTierRank u := i8mmEdgeOk_rank_lt hv.1
     cases hw with
-    | head => exact hedge
-    | tail _ hmem =>
-      have hlt := ih v hv.2 w hmem
-      omega
+    | head => exact i8mmEdgeOk_rank_lt hv.1
+    | tail _ hmem => exact Nat.lt_trans (ih v hv.2 w hmem) (i8mmEdgeOk_rank_lt hv.1)
 
 /-- R1-P1 [M]: Strict acyclicity of the I8MM call DAG (including external DotProd fallbacks):
     every valid call edge strictly decreases rank, so no function can reach itself or repeat a
@@ -1425,17 +909,10 @@ private theorem i8mm_path_head_gt_all (u : I8mmTier) (rest : List I8mmTier)
 theorem i8mm_dag_acyclic_no_self_or_cycle (u : I8mmTier) (rest : List I8mmTier)
     (hv : i8mmValidPath (u :: rest)) :
     ¬ (u ∈ rest) /\ rest.length <= i8mmTierRank u := by
-  constructor
-  · intro hmem
-    have hlt := i8mm_path_head_gt_all u rest hv u hmem
-    omega
-  · induction rest generalizing u with
-    | nil => simp
-    | cons v rs ih =>
-      have h1 : i8mmTierRank v < i8mmTierRank u := i8mmEdgeOk_rank_lt hv.1
-      have h2 := ih v hv.2
-      simp only [List.length_cons]
-      omega
+  refine .intro (fun hmem => Nat.lt_irrefl _ (i8mm_path_head_gt_all u rest hv u hmem)) ?_
+  induction rest generalizing u with
+  | nil => exact Nat.zero_le _
+  | cons v rs ih => exact Nat.succ_le_of_lt (Nat.lt_of_le_of_lt (ih v hv.2) (i8mmEdgeOk_rank_lt hv.1))
 
 /-- R1-P2 [M]: Core-frame mutual exclusion in the I8MM call DAG: every valid call path activates
     at most ONE `core` frame (`i8mmCountCores p <= 1`), proving the 6.7 KiB batched `*_core`
@@ -1443,48 +920,28 @@ theorem i8mm_dag_acyclic_no_self_or_cycle (u : I8mmTier) (rest : List I8mmTier)
 theorem i8mm_dag_at_most_one_core (p : List I8mmTier) (hv : i8mmValidPath p) :
     i8mmCountCores p <= 1 := by
   induction p with
-  | nil => simp [i8mmCountCores]
+  | nil => exact Nat.zero_le _
   | cons u rest ih =>
     cases u with
     | core =>
-      have hno : ∀ w, w ∈ rest -> w ≠ .core := by
-        intro w hw heq
-        subst heq
-        have hlt := i8mm_path_head_gt_all .core rest hv .core hw
-        simp [i8mmTierRank] at hlt
-      have hzero : i8mmCountCores rest = 0 := by
-        clear ih hv
-        induction rest with
-        | nil => rfl
-        | cons x xs ihx =>
-          have hx : x ≠ .core := hno x (List.Mem.head xs)
-          have hxs : i8mmCountCores xs = 0 := ihx (fun w hw => hno w (List.Mem.tail x hw))
-          cases x <;> simp [i8mmCountCores, hxs] at hx ⊢
-      simp [i8mmCountCores, hzero]
-    | wrapper | single | dotprod | helper | leaf =>
-      cases rest with
-      | nil => simp [i8mmCountCores]
-      | cons v rs =>
-        have h1 := ih hv.2
-        simp [i8mmCountCores, h1]
+      have hz : forall l : List I8mmTier, (forall w, List.Mem w l -> i8mmTierRank w < 3) -> i8mmCountCores l = 0 := by
+        intro l; induction l with
+        | nil => exact fun _ => rfl
+        | cons x xs ihx => intro h; cases x <;> first
+          | exact absurd (h _ (.head _)) (by decide) | exact ihx fun w hw => h w (.tail _ hw)
+      have := hz rest fun w hw => i8mm_path_head_gt_all .core rest hv w hw
+      rw [i8mmCountCores.eq_def]; dsimp only; omega
+    | _ => cases rest with | nil => exact Nat.zero_le _ | cons v rs => exact ih hv.2
 
 private theorem i8mm_core_no_dotprod (rest : List I8mmTier) (hv : i8mmValidPath (.core :: rest)) :
     ¬ (.dotprod ∈ rest) := by
   cases rest with
-  | nil => intro h; cases h
+  | nil => exact fun h => nomatch h
   | cons v rs =>
-    have he : i8mmEdgeOk .core v := hv.1
-    cases v <;> simp [i8mmEdgeOk] at he
-    · intro hm
-      cases hm with
-      | tail _ h2 =>
-        have hlt := i8mm_path_head_gt_all .helper rs hv.2 .dotprod h2
-        simp [i8mmTierRank] at hlt
-    · intro hm
-      cases hm with
-      | tail _ h2 =>
-        have hlt := i8mm_path_head_gt_all .leaf rs hv.2 .dotprod h2
-        simp [i8mmTierRank] at hlt
+    have hr : i8mmTierRank v <= 1 := by cases v <;> first | decide | exact False.elim hv.1
+    intro hm; cases hm with
+    | head => exact absurd hr (by decide)
+    | tail _ h2 => exact absurd (Nat.lt_of_lt_of_le (i8mm_path_head_gt_all v rs hv.2 .dotprod h2) hr) (by decide)
 
 /-- R1-P4 [M]: Mutual exclusion between batched I8MM `core` frames and external `dotprod` fallback
     frames: NO valid call path in the I8MM DAG can simultaneously activate both `.core` and
@@ -1493,113 +950,33 @@ private theorem i8mm_core_no_dotprod (rest : List I8mmTier) (hv : i8mmValidPath 
 theorem i8mm_dag_core_and_dotprod_exclusive (p : List I8mmTier) (hv : i8mmValidPath p) :
     ¬ (.core ∈ p /\ .dotprod ∈ p) := by
   induction p with
-  | nil => intro ⟨hc, _⟩; cases hc
+  | nil => exact fun h => nomatch h.1
   | cons u rest ih =>
-    intro ⟨hc, hd⟩
-    cases hc with
-    | head =>
-      cases hd with
-      | tail _ h2 => exact i8mm_core_no_dotprod rest hv h2
+    intro h; have hd := h.2
+    cases h.1 with
+    | head => cases hd with | tail _ h2 => exact i8mm_core_no_dotprod rest hv h2
     | tail _ hc2 =>
       cases hd with
-      | head =>
-        have hlt := i8mm_path_head_gt_all .dotprod rest hv .core hc2
-        simp [i8mmTierRank] at hlt
-      | tail _ hd2 =>
-        cases rest with
-        | nil => cases hc2
-        | cons v rs => exact ih hv.2 ⟨hc2, hd2⟩
+      | head => exact absurd (i8mm_path_head_gt_all .dotprod rest hv .core hc2) (by decide)
+      | tail _ hd2 => cases rest with | nil => cases hc2 | cons v rs => exact ih hv.2 (.intro hc2 hd2)
 
 private theorem i8mm_path_stack_bound_core_or_dp (frame : I8mmTier -> Nat) (p : List I8mmTier)
     (hv : i8mmValidPath p) (hleaf : frame .leaf = 0) :
     i8mmPathStack frame p <=
       frame .wrapper + frame .single + max (frame .core + frame .helper) (frame .dotprod) := by
+  let B : I8mmTier -> Nat := fun u => match u with
+    | .leaf => 0 | .helper => frame .helper | .dotprod => frame .dotprod | .core => frame .core + frame .helper
+    | .single => frame .single + max (frame .core + frame .helper) (frame .dotprod)
+    | .wrapper => frame .wrapper + frame .single + max (frame .core + frame .helper) (frame .dotprod)
+  have key : forall u rest, i8mmValidPath (u :: rest) -> i8mmPathStack frame (u :: rest) <= B u := by
+    intro u rest; induction rest generalizing u with
+    | nil => intro _; cases u <;> simp only [i8mmPathStack, B] <;> omega
+    | cons v rs ih =>
+      intro h; have := ih v h.2
+      cases u <;> cases v <;> first | exact False.elim h.1 | (simp only [i8mmPathStack, B] at this |-; omega)
   cases p with
-  | nil => simp [i8mmPathStack]
-  | cons u0 r0 =>
-    have hfrom_leaf : forall rs, i8mmValidPath (.leaf :: rs) -> i8mmPathStack frame (.leaf :: rs) = 0 := by
-      intro rs hv0
-      cases rs with
-      | nil => simp [i8mmPathStack, hleaf]
-      | cons y _ => have := i8mmEdgeOk_rank_lt hv0.1; simp [i8mmTierRank] at this
-    have hfrom_helper : forall rs, i8mmValidPath (.helper :: rs) ->
-        i8mmPathStack frame (.helper :: rs) <= frame .helper := by
-      intro rs hv0
-      cases rs with
-      | nil => simp [i8mmPathStack]
-      | cons y ys =>
-        have he := hv0.1; cases y <;> simp [i8mmEdgeOk] at he
-        have h0 := hfrom_leaf ys hv0.2
-        change frame .helper + i8mmPathStack frame (.leaf :: ys) <= frame .helper
-        omega
-    have hfrom_dp : forall rs, i8mmValidPath (.dotprod :: rs) ->
-        i8mmPathStack frame (.dotprod :: rs) <= frame .dotprod := by
-      intro rs hv0
-      cases rs with
-      | nil => simp [i8mmPathStack]
-      | cons y ys =>
-        have he := hv0.1; cases y <;> simp [i8mmEdgeOk] at he
-        have h0 := hfrom_leaf ys hv0.2
-        change frame .dotprod + i8mmPathStack frame (.leaf :: ys) <= frame .dotprod
-        omega
-    have hfrom_core : forall rs, i8mmValidPath (.core :: rs) ->
-        i8mmPathStack frame (.core :: rs) <= frame .core + frame .helper := by
-      intro rs hv0
-      cases rs with
-      | nil => simp [i8mmPathStack]
-      | cons y ys =>
-        have he := hv0.1; cases y <;> simp [i8mmEdgeOk] at he
-        · have h0 := hfrom_helper ys hv0.2
-          change frame .core + i8mmPathStack frame (.helper :: ys) <= frame .core + frame .helper
-          omega
-        · have h0 := hfrom_leaf ys hv0.2
-          change frame .core + i8mmPathStack frame (.leaf :: ys) <= frame .core + frame .helper
-          omega
-    have hfrom_single : forall rs, i8mmValidPath (.single :: rs) ->
-        i8mmPathStack frame (.single :: rs) <= frame .single + max (frame .core + frame .helper) (frame .dotprod) := by
-      intro rs hv0
-      cases rs with
-      | nil => simp [i8mmPathStack]
-      | cons y ys =>
-        have he := hv0.1; cases y <;> simp [i8mmEdgeOk] at he
-        · have h0 := hfrom_core ys hv0.2
-          change frame .single + i8mmPathStack frame (.core :: ys) <= _
-          omega
-        · have h0 := hfrom_dp ys hv0.2
-          change frame .single + i8mmPathStack frame (.dotprod :: ys) <= _
-          omega
-        · have h0 := hfrom_helper ys hv0.2
-          change frame .single + i8mmPathStack frame (.helper :: ys) <= _
-          omega
-        · have h0 := hfrom_leaf ys hv0.2
-          change frame .single + i8mmPathStack frame (.leaf :: ys) <= _
-          omega
-    cases u0 with
-    | leaf => have := hfrom_leaf r0 hv; omega
-    | helper => have := hfrom_helper r0 hv; omega
-    | dotprod => have := hfrom_dp r0 hv; omega
-    | core => have := hfrom_core r0 hv; omega
-    | single => have := hfrom_single r0 hv; omega
-    | wrapper =>
-      cases r0 with
-      | nil => simp [i8mmPathStack]; omega
-      | cons y ys =>
-        have he := hv.1; cases y <;> simp [i8mmEdgeOk] at he
-        · have h0 := hfrom_single ys hv.2
-          change frame .wrapper + i8mmPathStack frame (.single :: ys) <= _
-          omega
-        · have h0 := hfrom_core ys hv.2
-          change frame .wrapper + i8mmPathStack frame (.core :: ys) <= _
-          omega
-        · have h0 := hfrom_dp ys hv.2
-          change frame .wrapper + i8mmPathStack frame (.dotprod :: ys) <= _
-          omega
-        · have h0 := hfrom_helper ys hv.2
-          change frame .wrapper + i8mmPathStack frame (.helper :: ys) <= _
-          omega
-        · have h0 := hfrom_leaf ys hv.2
-          change frame .wrapper + i8mmPathStack frame (.leaf :: ys) <= _
-          omega
+  | nil => exact Nat.zero_le _
+  | cons u rest => have := key u rest hv; cases u <;> simp only [B] at this <;> omega
 
 /-- R1-P3 [M]: Complete call-chain stack ceiling theorem matching `check-su-file` + `count-asm-stack-bad`
     in `tests/ml_mobile/test_kernel_builds.aln` across BOTH I8MM core paths AND external DotProd
@@ -1613,8 +990,7 @@ theorem i8mm_dag_call_chain_stack_bound (frame : I8mmTier -> Nat) (maxCore : Nat
     (hdpChain : frame .dotprod + frame .wrapper + frame .single <= 8192)
     (p : List I8mmTier) (hv : i8mmValidPath p) :
     i8mmPathStack frame p <= 8192 := by
-  have hle := i8mm_path_stack_bound_core_or_dp frame p hv hleaf
-  omega
+  have := i8mm_path_stack_bound_core_or_dp frame p hv hleaf; omega
 
 /-- Saturating stack-probe subtraction matching `matmul_probe_sp` in `ext/ml_mobile/ampk_ops_text.c`. -/
 def matmulProbeSp (sp reserve : Nat) : Nat :=
@@ -1655,6 +1031,10 @@ termination_by n - i
 def maskedArgmax (logits : Nat -> Int) (allow : Nat -> Bool) (n : Nat) : Option Nat :=
   maskedArgmaxLoop logits allow n 0 none
 
+private theorem upto_succ {P : Nat -> Prop} {i : Nat} (h1 : forall j, j < i -> P j) (h2 : P i) :
+    forall j, j < i + 1 -> P j := fun j hj =>
+  (Nat.lt_or_eq_of_le (Nat.le_of_lt_succ hj)).elim (h1 j) fun e => by subst e; exact h2
+
 private theorem maskedArgmaxLoop_spec (logits : Nat -> Int) (allow : Nat -> Bool) (n i : Nat)
     (best : Option Nat) (hi : i <= n)
     (hinv : match best with
@@ -1668,77 +1048,31 @@ private theorem maskedArgmaxLoop_spec (logits : Nat -> Int) (allow : Nat -> Bool
         (forall j, j < n -> allow j = true -> logits j <= logits r) /\
         (forall j, j < n -> allow j = true -> logits j = logits r -> r <= j) := by
   by_cases hge : i >= n
-  · have hin : i = n := by omega
-    subst hin
-    unfold maskedArgmaxLoop
-    simp only [hge, ↓reduceIte]
-    exact hinv
-  · have hlt : i < n := by omega
-    rw [maskedArgmaxLoop.eq_def]
-    simp only [hge, ↓reduceIte]
+  . have hin : i = n := by omega
+    subst hin; rw [maskedArgmaxLoop.eq_def]; simp only [hge, reduceIte]; exact hinv
+  . rw [maskedArgmaxLoop.eq_def]; simp only [hge, reduceIte]
     apply maskedArgmaxLoop_spec logits allow n (i + 1) _ (by omega)
-    by_cases hal : allow i = true
-    · simp only [hal, ↓reduceIte]
+    cases hal : allow i
+    . simp only [Bool.false_eq_true, reduceIte]
+      cases best with
+      | none => exact upto_succ hinv hal
+      | some b =>
+        exact .intro (by have := hinv.1; omega) (.intro hinv.2.1 (.intro (upto_succ hinv.2.2.1 fun haj => by
+          rw [hal] at haj; cases haj) (upto_succ hinv.2.2.2 fun haj => by rw [hal] at haj; cases haj)))
+    . simp only [reduceIte]
       cases best with
       | none =>
-        refine ⟨by omega, hal, ?_, ?_⟩
-        · intro j hj haj
-          by_cases hji : j < i
-          · have hfalse := hinv j hji; rw [hfalse] at haj; cases haj
-          · have hje : j = i := by omega
-            rw [hje]; exact Int.le_refl _
-        · intro j hj haj _
-          by_cases hji : j < i
-          · have hfalse := hinv j hji; rw [hfalse] at haj; cases haj
-          · omega
+        exact .intro (by omega) (.intro hal (.intro (upto_succ (fun j h haj => by rw [hinv j h] at haj; cases haj)
+          fun _ => Int.le_refl _) (upto_succ (fun j h haj => by rw [hinv j h] at haj; cases haj)
+          fun _ _ => Nat.le_refl _)))
       | some b =>
-        rcases hinv with ⟨hbi, hab, hopt, htie⟩
         unfold pickBest
-        by_cases hgt : logits b < logits i
-        · simp only [hgt, ↓reduceIte]
-          refine ⟨by omega, hal, ?_, ?_⟩
-          · intro j hj haj
-            by_cases hji : j < i
-            · have := hopt j hji haj; omega
-            · have hje : j = i := by omega
-              rw [hje]; exact Int.le_refl _
-          · intro j hj haj heq
-            by_cases hji : j < i
-            · have := hopt j hji haj; omega
-            · omega
-        · simp only [hgt, ↓reduceIte]
-          refine ⟨by omega, hab, ?_, ?_⟩
-          · intro j hj haj
-            by_cases hji : j < i
-            · exact hopt j hji haj
-            · have hje : j = i := by omega
-              rw [hje]; omega
-          · intro j hj haj heq
-            by_cases hji : j < i
-            · exact htie j hji haj heq
-            · omega
-    · have hfalse : allow i = false := by cases h : allow i <;> simp_all
-      simp only [hfalse, Bool.false_eq_true, ↓reduceIte]
-      cases best with
-      | none =>
-        intro j hj
-        by_cases hji : j < i
-        · exact hinv j hji
-        · have hje : j = i := by omega
-          rw [hje]; exact hfalse
-      | some b =>
-        rcases hinv with ⟨hbi, hab, hopt, htie⟩
-        refine ⟨by omega, hab, ?_, ?_⟩
-        · intro j hj haj
-          by_cases hji : j < i
-          · exact hopt j hji haj
-          · have hje : j = i := by omega
-            rw [hje] at haj; rw [hfalse] at haj; cases haj
-        · intro j hj haj heq
-          by_cases hji : j < i
-          · exact htie j hji haj heq
-          · have hje : j = i := by omega
-            rw [hje] at haj; rw [hfalse] at haj; cases haj
+        by_cases hgt : logits b < logits i <;> simp only [hgt, reduceIte]
+        . exact .intro (by omega) (.intro hal (.intro (upto_succ (fun j h haj => by have := hinv.2.2.1 j h haj; omega)
+            fun _ => Int.le_refl _) (upto_succ (fun j h haj _ => by have := hinv.2.2.1 j h haj; omega)
+            fun _ _ => Nat.le_refl _)))
+        . exact .intro (by have := hinv.1; omega) (.intro hinv.2.1 (.intro (upto_succ hinv.2.2.1 fun _ => by omega)
+            (upto_succ hinv.2.2.2 fun _ _ => by have := hinv.1; omega)))
 termination_by n - i
 
 /-- R1-P6 [M]: Masked single-pass `sample_greedy` optimality and earliest-index
@@ -1753,16 +1087,12 @@ theorem greedy_masked_argmax_optimal_and_tiebreak (logits : Nat -> Int) (allow :
       r < n /\ allow r = true /\
       (forall j, j < n -> allow j = true -> logits j <= logits r) /\
       (forall j, j < n -> allow j = true -> logits j = logits r -> r <= j) := by
+
   have hspec := maskedArgmaxLoop_spec logits allow n 0 none (by omega) (fun j hj => by omega)
   unfold maskedArgmax
-  cases hm : maskedArgmaxLoop logits allow n 0 none with
-  | none =>
-    rw [hm] at hspec
-    have hfk := hspec k hk
-    rw [hfk] at hak; cases hak
-  | some r =>
-    rw [hm] at hspec
-    exact ⟨r, rfl, hspec⟩
+  cases hm : maskedArgmaxLoop logits allow n 0 none <;> rw [hm] at hspec
+  . rw [hspec k hk] at hak; cases hak
+  . exact .intro _ (.intro rfl hspec)
 
 /-- Unmasked 4-wide block + scalar tail argmax model matching the NEON 4-wide `vmaxvq_f32` fast
     path structure in `ext/ml_mobile/ampk_sample.c:49-75` (used when `!mask && rp == 1.0` on finite
@@ -1785,30 +1115,19 @@ def greedyChunk4 (logits : Nat -> Int) (n : Nat) : Nat :=
 private theorem pickBest_assoc (logits : Nat -> Int) (a b c : Nat) :
     pickBest logits (pickBest logits a b) c = pickBest logits a (pickBest logits b c) := by
   unfold pickBest
-  by_cases h1 : logits a < logits b
-  · by_cases h2 : logits b < logits c
-    · have h3 : logits a < logits c := by omega
-      simp only [h1, h2, h3, ↓reduceIte]
-    · simp only [h1, h2, ↓reduceIte]
-  · by_cases h2 : logits b < logits c
-    · by_cases h3 : logits a < logits c
-      · simp only [h1, h2, h3, ↓reduceIte]
-      · simp only [h1, h2, h3, ↓reduceIte]
-    · have h3 : ¬ (logits a < logits c) := by omega
-      simp only [h1, h2, h3, ↓reduceIte]
+  by_cases h1 : logits a < logits b <;> by_cases h2 : logits b < logits c <;> by_cases h3 : logits a < logits c <;>
+    simp only [h1, h2, h3, reduceIte] <;> omega
 
 private theorem maskedLoop_all_step (logits : Nat -> Int) (n i best : Nat) (hlt : i < n) :
     maskedArgmaxLoop logits (fun _ => true) n i (some best) =
       maskedArgmaxLoop logits (fun _ => true) n (i + 1) (some (pickBest logits best i)) := by
-  rw [maskedArgmaxLoop]
-  have hge : ¬ (i >= n) := by omega
-  simp only [hge, ↓reduceIte]
+  rw [maskedArgmaxLoop]; simp only [show Not (i >= n) by omega, reduceIte]
 
 private theorem maskedLoop_all_isSome (logits : Nat -> Int) (n i best : Nat) :
     exists r, maskedArgmaxLoop logits (fun _ => true) n i (some best) = some r := by
   by_cases hge : i >= n
-  · rw [maskedArgmaxLoop]; simp only [hge, ↓reduceIte]; exact ⟨best, rfl⟩
-  · rw [maskedLoop_all_step logits n i best (by omega)]
+  . rw [maskedArgmaxLoop]; simp only [hge, reduceIte]; exact .intro best rfl
+  . rw [maskedLoop_all_step logits n i best (by omega)]
     exact maskedLoop_all_isSome logits n (i + 1) (pickBest logits best i)
 termination_by n - i
 
@@ -1816,23 +1135,13 @@ private theorem greedyChunk4Blocks_eq_scalar (logits : Nat -> Int) (n i best : N
     some (greedyChunk4Blocks logits n i best) =
       maskedArgmaxLoop logits (fun _ => true) n i (some best) := by
   by_cases h4 : i + 4 <= n
-  · rw [greedyChunk4Blocks]; simp only [h4, ↓reduceIte]
-    have ih := greedyChunk4Blocks_eq_scalar logits n (i + 4) (pickBest logits best (block4Best logits i))
-    rw [ih]
-    rw [maskedLoop_all_step logits n i best (by omega),
-        maskedLoop_all_step logits n (i + 1) _ (by omega),
-        maskedLoop_all_step logits n (i + 2) _ (by omega),
-        maskedLoop_all_step logits n (i + 3) _ (by omega)]
-    have hidx : i + 1 + 1 + 1 + 1 = i + 4 := by omega
-    have h2 : i + 1 + 1 = i + 2 := by omega
-    have h3 : i + 1 + 1 + 1 = i + 3 := by omega
-    rw [hidx, h2, h3]
-    unfold block4Best
-    simp only [pickBest_assoc]
-  · rw [greedyChunk4Blocks]; simp only [h4, ↓reduceIte]
-    obtain ⟨r, hr⟩ := maskedLoop_all_isSome logits n i best
-    rw [hr]
-    rfl
+  . rw [greedyChunk4Blocks]; simp only [h4, reduceIte]
+    rw [greedyChunk4Blocks_eq_scalar logits n (i + 4) _, maskedLoop_all_step logits n i best (by omega),
+      maskedLoop_all_step logits n (i + 1) _ (by omega), maskedLoop_all_step logits n (i + 1 + 1) _ (by omega),
+      maskedLoop_all_step logits n (i + 1 + 1 + 1) _ (by omega)]
+    simp only [block4Best, pickBest_assoc, Nat.add_assoc, Nat.reduceAdd]
+  . rw [greedyChunk4Blocks]; simp only [h4, reduceIte]
+    cases maskedLoop_all_isSome logits n i best; rename_i r hr; rw [hr]; rfl
 termination_by n - i
 
 /-- R1-P7 [M]: Structural equivalence between 4-wide block + scalar tail argmax (`greedyChunk4`,
@@ -1844,19 +1153,12 @@ theorem greedy_chunk4_equiv_scalar (logits : Nat -> Int) (n : Nat) (hn : 1 <= n)
     some (greedyChunk4 logits n) = maskedArgmax logits (fun _ => true) n := by
   unfold greedyChunk4 maskedArgmax
   by_cases h1 : n <= 1
-  · have hn1 : n = 1 := by omega
-    subst hn1
-    simp only [h1, ↓reduceIte]
-    rw [maskedArgmaxLoop]; simp only [show ¬ (0 >= 1) by decide, ↓reduceIte]
-    rw [maskedArgmaxLoop]; simp
-  · simp only [h1, ↓reduceIte]
-    rw [greedyChunk4Blocks_eq_scalar]
-    rw [maskedLoop_all_step logits n 0 0 (by omega)]
-    have h0 : pickBest logits 0 0 = 0 := by unfold pickBest; simp
-    rw [h0]
-    rw [maskedArgmaxLoop]
-    have hge : ¬ (0 >= n) := by omega
-    simp only [hge, ↓reduceIte]
+  . have hn1 : n = 1 := by omega
+    subst hn1; rw [maskedArgmaxLoop]; simp only [show Not (0 >= 1) by decide, reduceIte]; rw [maskedArgmaxLoop]; simp
+  . simp only [h1, reduceIte]
+    rw [greedyChunk4Blocks_eq_scalar, maskedLoop_all_step logits n 0 0 (by omega),
+      show pickBest logits 0 0 = 0 by simp only [pickBest, ite_self], maskedArgmaxLoop]
+    simp only [show Not (0 >= n) by omega, reduceIte]
 
 /-- Model of masked finiteness scanning (`ampk_sample.c:87-90`): skips disallowed tokens (`allow k = false`)
     and requires every allowed token (`allow k = true`) to be finite (`finite k = true`). -/
@@ -1870,23 +1172,11 @@ def allAllowedFinite (allow finite : Nat -> Bool) : Nat -> Bool
 theorem greedy_masked_nan_rejects (allow finite : Nat -> Bool) (n : Nat) :
     allAllowedFinite allow finite n = true <-> (forall i, i < n -> allow i = true -> finite i = true) := by
   induction n with
-  | zero =>
-    simp [allAllowedFinite]
+  | zero => exact .intro (fun _ i h => absurd h (Nat.not_lt_zero i)) fun _ => rfl
   | succ k ih =>
     simp only [allAllowedFinite, Bool.and_eq_true, ih]
-    constructor
-    · intro ⟨hk, hlast⟩ i hi hai
-      by_cases hlt : i < k
-      · exact hk i hlt hai
-      · have heq : i = k := by omega
-        subst heq
-        simp only [hai, ↓reduceIte] at hlast
-        exact hlast
-    · intro hall
-      refine ⟨fun i hi hai => hall i (by omega) hai, ?_⟩
-      by_cases hak : allow k = true
-      · simp only [hak, ↓reduceIte]
-        exact hall k (by omega) hak
-      · simp [hak]
+    refine .intro (fun h => upto_succ h.1 fun hai => by simp only [hai, reduceIte] at h; exact h.2)
+      fun h => .intro (fun i hi hai => h i (by omega) hai) ?_
+    cases hak : allow k <;> simp only [Bool.false_eq_true, reduceIte]; exact h k (by omega) hak
 
 end MlMobilePlanProofs

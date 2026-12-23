@@ -8,20 +8,15 @@
 ;;; within a per-input bound, and keep the peak RSS bounded.
 ;;; Usage: build/alien -O2 --strict-types --caps io,fs-ro,try --lib-dir lib --file tests/stdlib/data/tsdb_hostile_test.aln
 ;;;        --run main [iterations [seed [bound-ms [max-rss-mib]]]]   (default 150,000 mutants, 50 ms, 768 MiB)
-(import tsdb :as db)
-(import tsdb_gorilla :as g)
-(import tsdb_bits :as tb)
-(import tsdb_index :as ix)
+(import store.tsdb :as db)
+(import store.tsdb_gorilla :as g)
+(import store.tsdb_bits :as tb)
+(import store.tsdb_index :as ix)
 (import archive_crc :as crc)
 (import result :as r)
+(import data_test_helpers :as th)
 
-;; ---------------------------------------------------------------------------
 ;; Helpers
-;; ---------------------------------------------------------------------------
-
-;; The next state of the 48-bit linear congruential generator.
-(def- next-rand ((s i64)) -> i64
-  (fxand (fx+ (fx* s 25214903917) 11) 281474976710655))
 
 ;; A draw in [0, n) from state s (0 when n <= 0).
 (def- pick ((s i64) (n i64)) -> i64
@@ -67,9 +62,7 @@
 (def- bs ((xs (list i64)) (sb !strbuf)) -> str
   (if (null xs) (strbuf-to-str sb) (bs (cdr xs) (strbuf-push-byte! sb (car xs)))))
 
-;; ---------------------------------------------------------------------------
 ;; Seeds
-;; ---------------------------------------------------------------------------
 
 ;; Timestamps and value bits of seed series k (n samples).
 (def- seed-series ((k i64) (n i64)) -> (pair i64-vec str)
@@ -87,7 +80,7 @@
 ;; Builds seed samples: kind 0 steady, 1 jittery noise, 2 special values, 3 wide jumps, 4 BigInt timestamps.
 (def- seed-loop ((k i64) (i i64) (n i64) (tv int) (s i64) (acc (list int)) (sb !strbuf)) -> (pair i64-vec str)
   (if (fx>= i n) (cons (i64-vec-from-list (reverse acc)) (strbuf-to-str sb))
-    (let* ((s2 (next-rand s)) (u (fxshr s2 16))
+    (let* ((s2 (th/lcg48 s)) (u (fxshr s2 16))
            (gap (cond ((fx= k 1) (fx+ 9990 (fxand u 31))) ((fx= k 3) (if (fx= (fxand u 3) 0) 36028797018963968 7)) (t 10000)))
            (bits (cond ((fx= k 0) (if (fx< (fxand u 15) 2) (+ 4636737291354636288 (* (fxand u 7) 70368744177664)) 4636737291354636288))
                        ((fx= k 2) (nth (fxand u 7) (list 0 9223372036854775808 1 9218868437227405312 18442240474082181120 9221120237041090561 9218868437227405313 4503599627370495)))
@@ -127,9 +120,7 @@
 (def- int-seeds ((xs (list (list int))) (acc (list str))) -> (list str)
   (if (null xs) acc (int-seeds (cdr xs) (match (g/int-encode (i64-vec-from-list (car xs)) (lim)) ((r/Ok s) (cons s acc)) (_ acc)))))
 
-;; ---------------------------------------------------------------------------
 ;; Crafted cases
-;; ---------------------------------------------------------------------------
 
 ;; Huge and inconsistent sample counts are refused before allocation.
 (def- huge-counts? () -> bool
@@ -244,7 +235,7 @@
          (snap-err-has? (craft-snapshot ps 1099511627776 (list good) 1 2) "malformed series")
          (snap-err-has? (craft-snapshot ps 65 (list good) 1 2) "malformed series")
          (snap-err-has? (craft-snapshot (list (cons "__name__" "x") (cons "a-b" "c")) 2 (list good) 1 2) "invalid label name")
-         (snap-err-has? (craft-snapshot (list (cons "__name__" "x") (cons "a" (strbuf-to-str (rep-str (strbuf-new 5000) "v" 4097)))) 2 (list good) 1 2) "")
+         (snap-err-has? (craft-snapshot (list (cons "__name__" "x") (cons "a" (th/rep-str "v" 4097 (strbuf-new 5000)))) 2 (list good) 1 2) "")
          (snap-err-has? (craft-snapshot (list (cons "__name__" "x") (cons "__name__" "y")) 2 (list good) 1 2) "duplicate label")
          (match (db/tsdb-decode (craft-snapshot (list (cons "__name__" (cat (sub (bytes-u64 0) 0 1) "x\xff")) (cons "a" "b")) 2 (list good) 1 2) (opts))
            ((r/Ok d) (fx= (db/tsdb-series-count d) 1)) (_ nil))
@@ -290,23 +281,19 @@
 
 ;; Hostile selectors are refused quickly: too long, too many matchers, bad quoting, bad regexes.
 (def- selectors? () -> bool
-  (let ((big (strbuf-to-str (rep-str (strbuf-new 70000) "a" 70000))) (many (cat "x{" (strbuf-to-str (rep-str (strbuf-new 9000) "a=\"1\"," 1000)) "}")))
+  (let ((big (th/rep-str "a" 70000 (strbuf-new 70000))) (many (cat "x{" (th/rep-str "a=\"1\"," 1000 (strbuf-new 9000)) "}")))
     (and (sel-err? big) (sel-err? many) (sel-err? "x{a=\"") (sel-err? "x{a=\"\\") (sel-err? "x{a=~\"((((\"}") (sel-err? "x{a=~\"a**\"}")
-         (sel-err? "x{{a=\"b\"}}") (sel-err? "x{a=\"b\"}}") (sel-err? (cat "x{a=\"" (strbuf-to-str (rep-str (strbuf-new 5000) "b" 5000)) "\"}"))
+         (sel-err? "x{{a=\"b\"}}") (sel-err? "x{a=\"b\"}}") (sel-err? (cat "x{a=\"" (th/rep-str "b" 5000 (strbuf-new 5000)) "\"}"))
          (not (sel-err? "x{a=~\"(a|b)*c\"}")))))
 
 ;; True when parsing s fails.
 (def- sel-err? ((s str)) -> bool
   (match (ix/parse-selector s) ((r/Err _) t) (_ nil)))
 
-;; k copies of s appended to sb.
-(def- rep-str ((sb !strbuf) (s str) (k i64)) -> !strbuf
-  (if (fx<= k 0) sb (rep-str (strbuf-push-str! sb s) s (fx- k 1))))
-
 ;; A bomb: 1M samples of zero bits (a valid 2-bit-per-sample stream) decode within the limits; one more sample
 ;; than max-samples is refused before allocation; negative TsdbLimits fail closed without raising.
 (def- bomb? () -> bool !io
-  (let* ((zeros (strbuf-to-str (rep-str (strbuf-new 262144) (bytes-u64 0) 32768))) (ok (chunk-of 1048576 7 0 (sub zeros 0 262144)))
+  (let* ((zeros (th/rep-str (bytes-u64 0) 32768 (strbuf-new 262144))) (ok (chunk-of 1048576 7 0 (sub zeros 0 262144)))
          (t0 (sys-time-ns)) (r1 (match (g/gorilla-decode ok (lim)) ((r/Ok sm) (fx= (i64-vec-len (g/samples-ts sm)) 1048576)) (_ nil)))
          (t1 (sys-time-ns)) (r2 (chunk-err-has? (chunk-of 1048577 7 0 zeros) "exceeds limit")) (t2 (sys-time-ns))
          (neg-lim (g/make-tsdblimits -1 -1 -1 -1 -1 -1 -1))
@@ -317,14 +304,12 @@
     (print (cat "TSDB_BOMB decode_1M_ms=" (str (fx/ (fx- t1 t0) 1000000)) " refuse_us=" (str (fx/ (fx- t2 t1) 1000))))
     (and r1 r2 neg-ok (fx< (fx- t2 t1) 5000000))))
 
-;; ---------------------------------------------------------------------------
 ;; Mutation harness
-;; ---------------------------------------------------------------------------
 
 ;; One mutation of s by kind: bit flip, random byte, truncation, deletion, insertion, 0xFF run, an interesting u32,
 ;; a duplicated block, or a varint bomb (a run of continuation bytes).
 (def- mutate ((s str) (x i64) (kind i64)) -> str
-  (let* ((n (len s)) (y (next-rand x)) (z (next-rand y)) (pos (pick y n)))
+  (let* ((n (len s)) (y (th/lcg48 x)) (z (th/lcg48 y)) (pos (pick y n)))
     (case (if (fx< n 8) 4 kind)
       ((0) (set-byte s pos (fxxor (byte s (if (fx< pos n) pos 0)) (fxshl 1 (pick z 8)))))
       ((1) (set-byte s pos (pick z 256)))
@@ -334,14 +319,14 @@
       ((5) (set-byte (set-byte (set-byte s pos 255) (fx+ pos 1) 255) (fx+ pos 2) 127))
       ((6) (patch32 s (fxand pos -4) (nth (pick z 8) (list 0 1 4294967295 2147483648 2147483647 1048577 65536 255))))
       ((7) (let ((e (if (fx< (fx+ pos 16) n) (fx+ pos 16) n))) (cat (sub s 0 e) (sub s pos e) (sub s e n))))
-      (else (cat (sub s 0 pos) (strbuf-to-str (rep-str (strbuf-new 16) (bytes-byte 255) 11)) (sub s pos n))))))
+      (else (cat (sub s 0 pos) (th/rep-str (bytes-byte 255) 11 (strbuf-new 16)) (sub s pos n))))))
 
 ;; One to three stacked mutations of s.
 (def- mutant ((s str) (x i64)) -> str
-  (let* ((k (fx+ 1 (pick x 3))) (y (next-rand x)) (m1 (mutate s y (pick y 9))))
+  (let* ((k (fx+ 1 (pick x 3))) (y (th/lcg48 x)) (m1 (mutate s y (pick y 9))))
     (if (fx= k 1) m1
-      (let* ((y2 (next-rand (next-rand y))) (m2 (mutate m1 y2 (pick y2 9))))
-        (if (fx= k 2) m2 (let ((y3 (next-rand (next-rand y2)))) (mutate m2 y3 (pick y3 9))))))))
+      (let* ((y2 (th/lcg48 (th/lcg48 y))) (m2 (mutate m1 y2 (pick y2 9))))
+        (if (fx= k 2) m2 (let ((y3 (th/lcg48 (th/lcg48 y2)))) (mutate m2 y3 (pick y3 9))))))))
 
 ;; Decodes a mutant of seed kind (0 chunk, 1 snapshot, 2 integer chunk); a decoded snapshot is also queried so
 ;; stores built from hostile input are exercised. Returns 1 for Ok, 0 for Err.
@@ -359,14 +344,14 @@
 ;; Runs mutants i..n-1 over the seeds (chunks, snapshots and integer chunks interleaved 6:3:1).
 (def- fuzz ((chunks (vec str)) (snaps (vec str)) (ints (vec str)) (i i64) (n i64) (x i64) (st Stats) (bound i64)) -> Stats (!io !try)
   (if (fx= i n) st
-    (let* ((y (next-rand x)) (sel (fxmod i 10)) (kind (cond ((fx< sel 6) 0) ((fx< sel 9) 1) (t 2)))
+    (let* ((y (th/lcg48 x)) (sel (fxmod i 10)) (kind (cond ((fx< sel 6) 0) ((fx< sel 9) 1) (t 2)))
            (pool (cond ((fx= kind 0) chunks) ((fx= kind 1) snaps) (t ints)))
-           (m0 (mutant (vec-ref pool (pick y (len pool))) (next-rand y)))
+           (m0 (mutant (vec-ref pool (pick y (len pool))) (th/lcg48 y)))
            (m (if (and (fx= kind 1) (fx= (fxand i 1) 0)) (fix-crc m0) m0))
            (t0 (sys-time-ns)) (res (xa-try (lambda () (decode-any m kind)))) (dt (fx- (sys-time-ns) t0))
            (raised (equal (at res 0) 'err)) (okv (and (not raised) (not (equal (at res 1) 0)))))
       (if raised (print (cat "RAISE iteration " (str i) " kind " (str kind) ": " (format-sexp (at res 1)))) nil)
-      (fuzz chunks snaps ints (fx+ i 1) n (next-rand y)
+      (fuzz chunks snaps ints (fx+ i 1) n (th/lcg48 y)
             (make-stats (fx+ (stats-n st) 1) (if okv (fx+ (stats-ok st) 1) (stats-ok st)) (if (or okv raised) (stats-err st) (fx+ (stats-err st) 1))
                         (if raised (fx+ (stats-raised st) 1) (stats-raised st)) (if (fx> dt (stats-max-ns st)) dt (stats-max-ns st))
                         (fx+ (stats-total-ns st) dt) (if (fx> dt bound) (fx+ (stats-slow st) 1) (stats-slow st)))

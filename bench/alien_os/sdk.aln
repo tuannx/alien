@@ -11,19 +11,27 @@
 (import str :as s)
 (export xa-cli-main)
 
-;; Run a bounded external command and return trimmed stdout, aborting on failure.
-(def- run ((secs i64) (argv (list str))) -> str (!fs-ro !exec)
+;; Run a bounded external command and return its raw stdout, aborting on failure.
+(def- run-raw ((secs i64) (argv (list str))) -> str (!fs-ro !exec)
   (let ((res (sh/exec-timeout secs nil argv nil)))
-    (if (fx= (at res 0) 0) (s/trim (at res 1))
+    (if (fx= (at res 0) 0) (at res 1)
       (error (cat "command failed (" (str (at res 0)) "): " (str argv) "\n" (at res 1) (at res 2))))))
 
-;; Kernel modules that differ between arms; the shared support modules always come from the candidate tree.
+;; Run a bounded external command and return trimmed stdout (never for NUL-delimited path lists).
+(def- run ((secs i64) (argv (list str))) -> str (!fs-ro !exec)
+  (s/trim (run-raw secs argv)))
+
+;; Kernel module stems (`os.<stem>`) that differ between arms; the shared support modules always come from the candidate tree.
 (def- os-modules () -> (list str)
-  '("os_sys.aln" "os_ref.aln" "os_ref_index.aln" "os_ref_ipc.aln" "os_ref_life.aln"))
+  '("sys" "ref" "ref_index" "ref_ipc" "ref_life"))
 
 ;; Unchanged transitive dependencies of the workload.
 (def- support-modules () -> (list str)
-  '("str.aln" "json.aln" "json_scan.aln" "os_vfs.aln"))
+  '("str.aln" "json.aln" "json_scan.aln" "result.aln" "os/vfs.aln" "os/access.aln"))
+
+;; File names `<stem>.aln` of kernel module stems.
+(def- os-module-files ((stems (list str)) (acc (list str))) -> (list str)
+  (if (null stems) (reverse acc) (os-module-files (cdr stems) (cons (cat (car stems) ".aln") acc))))
 
 ;; Copy `names` from `src-dir` into `dst-dir` with plain reads and writes (never symlinks).
 (def- copy-names ((src-dir str) (dst-dir str) (names (list str))) -> nil (!fs-ro !fs)
@@ -33,56 +41,92 @@
 
 ;; Locate the historical kernel directory without assuming a historical repository layout.
 (def- unique-ref-dir ((paths (list str)) (found (? str))) -> str
-  (cond ((null paths) (if (not (null found)) found (error "baseline has no os_ref.aln")))
+  (cond ((null paths) (if (not (null found)) found (error "baseline has neither os/ref.aln nor os_ref.aln")))
         ((not (equal (sh/basename (car paths)) "os_ref.aln")) (unique-ref-dir (cdr paths) found))
         ((not (null found)) (error "ambiguous baseline: multiple os_ref.aln files"))
         (t (unique-ref-dir (cdr paths) (sh/dirname (car paths))))))
 
-;; Prefer modules at the flat library root; otherwise require one unambiguous historical tree.
-(def- baseline-dir ((rev str) (lib str)) -> str (!fs-ro !exec)
-  (cond
-    ((equal lib "")
-     (let ((paths (s/split-lines (run 30 (list "git" "ls-tree" "-r" "--name-only" rev "--" "lib")))))
-       (if (member "lib/os_ref.aln" paths) "lib" (unique-ref-dir paths nil))))
-    ((sh/file-p (cat lib "/os_ref.aln")) lib)
-    (t
-     (unique-ref-dir (s/split-lines (run 30 (list "find" lib "-maxdepth" "2" "-type" "f" "-name" "os_ref.aln"))) nil))))
+;; Split NUL-delimited command output (`-z` / `-print0`) into its non-empty raw records in O(N).
+(def- split-nul ((s0 str) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (len s0)) (reverse acc)
+    (let ((j (bytes-find-byte s0 i 0)))
+      (if (fx< j 0) (reverse (cons (sub s0 i (len s0)) acc))
+        (split-nul s0 (fx+ j 1) (if (fx> j i) (cons (sub s0 i j) acc) acc))))))
 
-;; Load one baseline module from git or a local directory.
-(def- load-base-src ((rev str) (src-lib str) (from-git bool) (name str)) -> str (!fs-ro !exec)
-  (let ((path (sh/path-join src-lib name)))
+;; True when one `git ls-tree -z` record `<mode> <type> <oid>\t<path>` is a regular-file blob at `path`
+;; (directories, symlinks and submodules never count).
+(def- tree-file-rec-p ((rec str) (path str)) -> bool
+  (let ((tab (s/index-of rec "\t")))
+    (and (fx> tab 0) (equal (sub rec (fx+ tab 1) (len rec)) path)
+         (let ((hdr (s/split-ws (sub rec 0 tab))))
+           (and (fx= (length hdr) 3) (member (car hdr) '("100644" "100755")) (equal (cadr hdr) "blob"))))))
+
+;; True when any `git ls-tree -z` record names a regular-file blob at `path`.
+(def- tree-file-p ((recs (list str)) (path str)) -> bool
+  (cond ((null recs) nil) ((tree-file-rec-p (car recs) path) t) (t (tree-file-p (cdr recs) path))))
+
+;; Kernel path prefix by strict file-existence XOR, never by directory name: `<root>/os/` when only
+;; `<root>/os/ref.aln` exists, `<root>/os_` when only `<root>/os_ref.aln` exists, "" when neither does.
+(def- layout-prefix ((root str) (nested bool) (flat bool)) -> str
+  (cond ((and nested flat)
+         (error (cat "ambiguous baseline layout: both " root "/os/ref.aln and " root "/os_ref.aln exist")))
+        (nested (cat root "/os/"))
+        (flat (cat root "/os_"))
+        (t "")))
+
+;; Resolve the baseline kernel path prefix: probe only the two canonical root paths (O(1)) and decide
+;; by XOR; only when neither exists, scan for one unambiguous historical flat `os_ref.aln` tree, else fail closed.
+(def- baseline-prefix ((rev str) (lib str)) -> str (!fs-ro !exec)
+  (if (equal lib "")
+    (let* ((recs (split-nul (run-raw 30 (list "git" "ls-tree" "-z" rev "--" "lib/os/ref.aln" "lib/os_ref.aln")) 0 nil))
+           (pre (layout-prefix "lib" (tree-file-p recs "lib/os/ref.aln") (tree-file-p recs "lib/os_ref.aln"))))
+      (if (equal pre "")
+        (cat (unique-ref-dir (split-nul (run-raw 30 (list "git" "ls-tree" "-r" "-z" "--name-only" rev "--" "lib")) 0 nil) nil) "/os_")
+        pre))
+    (let ((pre (layout-prefix lib (sh/file-p (cat lib "/os/ref.aln")) (sh/file-p (cat lib "/os_ref.aln")))))
+      (if (equal pre "")
+        (cat (unique-ref-dir (split-nul (run-raw 30 (list "find" lib "-maxdepth" "2" "-type" "f" "-name" "os_ref.aln" "-print0")) 0 nil)
+                             nil)
+             "/os_")
+        pre))))
+
+;; Load baseline module `<stem>` from git or a local directory.
+(def- load-base-src ((rev str) (prefix str) (from-git bool) (stem str)) -> str (!fs-ro !exec)
+  (let ((path (cat prefix stem ".aln")))
     (if from-git (cat (run 30 (list "git" "show" (cat rev ":" path))) "\n") (read-file path))))
 
 ;; Derive any historical qualifier from the module declaration, not from its directory name.
 (def- base-module-prefix ((src str)) -> str
   (let* ((decl (car (parse-lisp src))) (name (if (eq (car decl) 'module) (str (cadr decl)) "")))
-    (cond ((equal name "os_ref") "")
+    (cond ((or (equal name "os_ref") (equal name "os.ref")) "")
           ((s/ends-with name ".os_ref") (sub name 0 (fx- (len name) 6)))
           (t (error "baseline os_ref.aln has an unexpected module declaration")))))
 
-;; Stage each baseline kernel module into flat `dst-dir`, stripping any historical module prefix.
-(def- stage-base-modules ((rev str) (src-lib str) (from-git bool) (dst-dir str) (prefix str)
+;; Stage each baseline kernel module into `dst-dir/os/`, stripping any historical module prefix and
+;; normalizing flat `os_` declarations and imports to canonical dotted `os.` names.
+(def- stage-base-modules ((rev str) (src-pre str) (from-git bool) (dst-dir str) (prefix str)
                           (names (list str))) -> nil (!fs-ro !fs !exec)
   (if (null names) nil
     (let* ((name (car names))
-           (raw (load-base-src rev src-lib from-git name))
+           (raw (load-base-src rev src-pre from-git name))
            (norm (if (equal prefix "") raw
                    (s/replace-all (s/replace-all raw (cat "(module " prefix) "(module ")
-                                  (cat "(import " prefix) "(import "))))
-      (write-file (cat dst-dir "/" name) norm)
-      (stage-base-modules rev src-lib from-git dst-dir prefix (cdr names)))))
+                                  (cat "(import " prefix) "(import ")))
+           (dotted (s/replace-all (s/replace-all norm "(module os_" "(module os.") "(import os_" "(import os.")))
+      (write-file (cat dst-dir "/os/" name ".aln") dotted)
+      (stage-base-modules rev src-pre from-git dst-dir prefix (cdr names)))))
 
 ;; Stage and build one arm: `#(native-elf wasm-module)`, the wasm module only when `node` is available.
 (def- build-arm ((dir str) (base bool) (opts (map str any)) (node (? str))) -> (vec any) (!fs-ro !fs !exec !io)
   (let* ((lib (cat dir "/lib")) (cand-lib (get opts "cand_lib")) (base-lib (get opts "base_lib")))
-    (if (not (sh/mkdir-p lib)) (error (cat "failed to create " lib)))
+    (if (not (sh/mkdir-p (cat lib "/os"))) (error (cat "failed to create " lib "/os")))
     (copy-names cand-lib lib (support-modules))
     (if (not base)
-      (copy-names cand-lib lib (os-modules))
+      (copy-names (cat cand-lib "/os") (cat lib "/os") (os-module-files (os-modules) nil))
       (let* ((rev (get opts "base_rev")) (from-git (equal base-lib ""))
-             (src-lib (baseline-dir rev base-lib))
-             (prefix (base-module-prefix (load-base-src rev src-lib from-git "os_ref.aln"))))
-        (stage-base-modules rev src-lib from-git lib prefix (os-modules))))
+             (src-pre (baseline-prefix rev base-lib))
+             (prefix (base-module-prefix (load-base-src rev src-pre from-git "ref"))))
+        (stage-base-modules rev src-pre from-git lib prefix (os-modules))))
     (copy-names "bench/alien_os" dir '("ref_workload.aln" "reference.aln" "reference_wasm.aln"))
     (let* ((elf (cat dir "/sdk")) (wasm (cat dir "/sdk.wasm"))
            (l1 (run 300 (list "./build/alien" "-O2" "--lib-dir" lib "--file" (cat dir "/reference.aln") "--out-elf" elf)))

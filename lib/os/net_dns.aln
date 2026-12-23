@@ -1,0 +1,1153 @@
+;;; lib/os/net_dns.aln -- Pure AlienNet DNS resolver query builder, response validator and classifier.
+;;;
+;;; Pure (--caps none --strict-types), importing only dns, dns_checked, os.net_abi, os.net_access,
+;;; os.net_core_state, os.net_core_route, and result.
+;;; Specification: docs/ALIEN-OS-NETWORKING-DESIGN.md sections 2.3, 5.3, 5.4, 11 and Appendix A.3.
+
+(module os.net_dns
+  (export
+    ;; Validated answer types and native interface prefix facts (sections 5.3, 5.4)
+    DnsAddrV4 make-dnsaddrv4 dnsaddrv4-p dnsaddrv4-bytes dnsaddrv4-a dnsaddrv4-b dnsaddrv4-c
+    dnsaddrv4-d dnsaddrv4-zone
+    DnsValidated make-dnsvalidated dnsvalidated-p dnsvalidated-final-name dnsvalidated-addrs
+    dnsvalidated-ttl dnsvalidated-cache-ttl dnsvalidated-cname-hops
+    DnsIfcPrefix make-dnsifcprefix dnsifcprefix-p dnsifcprefix-own-ip dnsifcprefix-prefix-len
+    ;; Protocol limits and decoder options (section 5.3)
+    os-net-dns-doh-max-bytes os-net-dns-udp-base-max-bytes os-net-dns-udp-max-bytes
+    os-net-dns-max-cnames os-net-dns-max-cache-ttl os-net-dns-doh-content-type
+    os-net-dns-decode-opts
+    ;; Query construction (section 5.3, Appendix A.3)
+    os-net-dns-build-udp-query os-net-dns-build-doh-query
+    ;; TTL normalization (section 5.3, RFC 2181 section 8)
+    os-net-dns-normalize-ttl os-net-dns-cache-ttl
+    ;; Strict response validation (section 5.3 K11)
+    os-net-dns-validate-response os-net-dns-validate-udp os-net-dns-validate-doh
+    ;; Answer classification and strict all-answers enforcement (section 5.4)
+    os-net-dns-classify-v4 os-net-dns-effective-zone-v4 os-net-dns-all-same-zone-p
+    os-net-dns-check-answers-effective os-net-dns-check-answers-cap
+    os-net-dns-resolve-udp os-net-dns-resolve-doh
+    ;; v2 AAAA & dual-stack joint A+AAAA verdict (v2 Section 4.2)
+    DnsQueryOutcome DnsAnsPositive DnsAnsNoData DnsAnsNxDomain
+    DnsDualValidated make-dnsdualvalidated dnsdualvalidated-p
+    dnsdualvalidated-final-name dnsdualvalidated-addrs dnsdualvalidated-eff-zone
+    dnsdualvalidated-ttl dnsdualvalidated-cache-ttl dnsdualvalidated-cname-hops
+    os-net-dns-build-udp-query-aaaa os-net-dns-build-doh-query-aaaa
+    os-net-dns-validate-outcome os-net-dns-validate-udp-a-outcome os-net-dns-validate-doh-a-outcome
+    os-net-dns-validate-udp-aaaa os-net-dns-validate-doh-aaaa
+    os-net-dns-validate-outcome-v3 os-net-dns-validate-udp-aaaa-v3 os-net-dns-validate-doh-aaaa-v3
+    os-net-dns-joint-verdict os-net-dns-joint-verdict-v3
+    os-net-dns-resolve-dual-doh os-net-dns-resolve-dual-doh-v3
+    os-net-dns-resolve-dual-udp os-net-dns-resolve-dual-udp-v3
+    os-net-dns-resolver-allowed-p
+    ;; v3 per-RR TTL evidence & RFC 8484 Section 5.1 HTTP Age accounting (v3 Section 6.3)
+    DnsChainTtlEvidence make-dnschainttlevidence dnschainttlevidence-p
+    dnschainttlevidence-has-literal-zero dnschainttlevidence-has-topbit-norm-zero
+    dnschainttlevidence-min-pos-ttl-s dnschainttlevidence-all-rr-pos-ttls
+    DnsAgeVerdict make-dnsageverdict dnsageverdict-p
+    dnsageverdict-ok dnsageverdict-code dnsageverdict-capped-ttl-s dnsageverdict-eligible-zero-claim
+    os-net-dns-ttl-evidence-empty os-net-dns-ttl-evidence-record
+    os-net-dns-apply-http-age os-net-dns-validate-outcome-with-ev-v3
+    os-net-dns-validate-doh-with-ev)
+
+  (import dns :as dns)
+  (import dns_checked :as dnsc)
+  (import os.net_abi :as abi)
+  (import os.net_access :as n)
+  (import os.net_core_state :as cs)
+  (import os.net_core_route :as route)
+  (import result :as res)
+
+  ;; One accepted IPv4 A-record address paired with its kernel zone classification (sections 5.3, 5.4).
+  (struct DnsAddrV4 (bytes str) (a i64) (b i64) (c i64) (d i64) (zone i64))
+
+  ;; Validated DNS A-record resolution output with normalized effective and cache TTLs (section 5.3).
+  (struct DnsValidated
+    (final-name str) (addrs (list DnsAddrV4)) (ttl i64) (cache-ttl i64) (cname-hops i64))
+
+  ;; Certified native interface IPv4 address (4 raw bytes) and prefix length for Section 5.4 effective zones.
+  (struct DnsIfcPrefix (own-ip str) (prefix-len i64))
+
+  ;; Internal partition of answer RRs owned by one name on the resolution chain.
+  (struct OwnerRRs (cnames (list dns/DnsRR)) (as (list dns/DnsRR)) (has-other bool))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Protocol limits and decoder options (Section 5.3)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Maximum accepted DoH response body length in bytes (Section 5.3).
+  (def os-net-dns-doh-max-bytes () -> i64 4096)
+
+  ;; Base UDP DNS response size ceiling in bytes before MTU adjustment (Section 5.3).
+  (def os-net-dns-udp-base-max-bytes () -> i64 1232)
+
+  ;; Computes the UDP DNS response ceiling min(1232, MTU - 28), clamped at 0 for tiny/negative MTUs (Section 5.3).
+  (def os-net-dns-udp-max-bytes ((mtu i64)) -> i64
+    (if (fx<= mtu 28)
+      0
+      (let ((by-mtu (fx- mtu 28)))
+        (if (fx< by-mtu 1232) by-mtu 1232))))
+
+  ;; Maximum CNAME hops permitted in one answer chain (Section 5.3).
+  (def os-net-dns-max-cnames () -> i64 8)
+
+  ;; Maximum DNS cache retention time in seconds (Section 5.3).
+  (def os-net-dns-max-cache-ttl () -> i64 300)
+
+  ;; Required RFC 8484 Content-Type for DoH requests and responses (Section 5.3).
+  (def os-net-dns-doh-content-type () -> str (dns/dns-doh-content-type))
+
+  ;; Returns the exact hardened DnsOpts tuple mandated by Section 5.3 K11.
+  (def os-net-dns-decode-opts () -> dns/DnsOpts
+    (dns/dns-opts 4096 1 64 16 8192 nil nil t))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Query construction (Section 5.3, Appendix A.3)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parses a non-root DNS query name, rejecting malformed names and the empty root name ".".
+  (def- parse-nonroot-qname ((qname str)) -> (res/Result dns/DnsName str)
+    (match (dns/dns-name-parse qname)
+      ((res/Err _e) (res/Err "ERR_ARG"))
+      ((res/Ok dn)
+       (if (null (dns/dns-name-labels dn))
+         (res/Err "ERR_ARG")
+         (res/Ok dn)))))
+
+  ;; Builds a compressed DNS-over-UDP A/IN query with RD=1 and no EDNS OPT record (Section 5.3, A.3.2).
+  (def os-net-dns-build-udp-query ((id i64) (qname str)) -> (res/Result str str)
+    (if (or (fx< id 0) (fx> id 65535))
+      (res/Err "ERR_ARG")
+      (match (parse-nonroot-qname qname)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _dn)
+         (match (dns/dns-make-query id qname (dns/dns-type-a) (dns/dns-class-in))
+           ((res/Err _e) (res/Err "ERR_ARG"))
+           ((res/Ok msg)
+            (match (dns/dns-encode-compressed msg)
+              ((res/Err _e) (res/Err "ERR_ARG"))
+              ((res/Ok wire) (res/Ok wire)))))))))
+
+  ;; Builds a compressed RFC 8484 DoH A/IN request body with ID=0, RD=1 and no EDNS OPT (Section 5.3, A.3.2).
+  (def os-net-dns-build-doh-query ((qname str)) -> (res/Result str str)
+    (match (parse-nonroot-qname qname)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _dn)
+       (match (dns/dns-make-doh-query qname (dns/dns-type-a) (dns/dns-class-in))
+         ((res/Err _e) (res/Err "ERR_ARG"))
+         ((res/Ok msg)
+          (match (dns/dns-encode-compressed msg)
+            ((res/Err _e) (res/Err "ERR_ARG"))
+            ((res/Ok wire) (res/Ok wire))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. TTL normalization and IPv4 classification helpers (Sections 5.3, 5.4)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Normalizes a 32-bit DNS TTL, treating negative values or top-bit-set values as 0 (RFC 2181 section 8).
+  (def os-net-dns-normalize-ttl ((ttl i64)) -> i64
+    (if (or (fx< ttl 0) (fx>= ttl 2147483648)) 0 ttl))
+
+  ;; Computes the cacheable TTL in seconds: 0 means do not cache, otherwise min(normalized, 300) (Section 5.3).
+  (def os-net-dns-cache-ttl ((ttl i64)) -> i64
+    (let ((norm (os-net-dns-normalize-ttl ttl)))
+      (if (fx> norm 300) 300 norm)))
+
+  ;; Updates running minimum TTL across used chain records (-1 sentinel means uninitialized).
+  (def- min-ttl-step ((cur i64) (rr-ttl i64)) -> i64
+    (let ((t-norm (os-net-dns-normalize-ttl rr-ttl)))
+      (if (or (fx< cur 0) (fx< t-norm cur)) t-norm cur)))
+
+  ;; Classifies a 4-byte IPv4 address via the proven kernel root os-net-zone-v4 (Section 5.4).
+  (def os-net-dns-classify-v4 ((addr-bytes str)) -> i64
+    (if (not (fx= (len addr-bytes) 4))
+      0
+      (n/os-net-zone-v4 (byte addr-bytes 0) (byte addr-bytes 1)
+                        (byte addr-bytes 2) (byte addr-bytes 3))))
+
+  ;; Builds a classified DnsAddrV4 from a 4-byte IPv4 wire string.
+  (def- make-classified-v4 ((addr-bytes str)) -> DnsAddrV4
+    (let* ((a (byte addr-bytes 0))
+           (b (byte addr-bytes 1))
+           (c (byte addr-bytes 2))
+           (d (byte addr-bytes 3))
+           (z (n/os-net-zone-v4 a b c d)))
+      (make-dnsaddrv4 addr-bytes a b c d z)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Strict response validation (Section 5.3 K11)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff any RR in rrs is an EDNS0 OPT pseudo-RR (rtype 41).
+  (def- list-has-opt-p ((rrs (list dns/DnsRR))) -> bool
+    (cond
+      ((null rrs) nil)
+      ((fx= (dns/dnsrr-rtype (car rrs)) (dns/dns-type-opt)) t)
+      (t (list-has-opt-p (cdr rrs)))))
+
+  ;; True iff msg contains any OPT pseudo-RR in any section (Section 5.3).
+  (def- msg-has-opt-p ((msg dns/DnsMessage)) -> bool
+    (or (match (dns/dns-find-opt msg)
+          ((res/Some _) t)
+          ((res/None) nil))
+        (list-has-opt-p (dns/dnsmessage-answers msg))
+        (list-has-opt-p (dns/dnsmessage-authorities msg))
+        (list-has-opt-p (dns/dnsmessage-additionals msg))))
+
+  ;; Validates header invariants: QR=1, opcode=0, TC=0, RCODE in {NOERROR, NXDOMAIN}, and UDP ID match.
+  (def- header-ok-p ((hdr dns/DnsHeader) (check-id bool) (expected-id i64)) -> bool
+    (let ((rc (dns/dnsheader-rcode hdr)))
+      (and (dns/dnsheader-qr hdr)
+           (fx= (dns/dnsheader-opcode hdr) (dns/dns-opcode-query))
+           (not (dns/dnsheader-tc hdr))
+           (or (fx= rc (dns/dns-rcode-noerror)) (fx= rc (dns/dns-rcode-nxdomain)))
+           (or (not check-id)
+               (and (fx>= expected-id 0) (fx<= expected-id 65535)
+                    (fx= (dns/dnsheader-id hdr) expected-id))))))
+
+  ;; Validates that the question section has exactly one A/IN question matching qname case-insensitively.
+  (def- question-ok-p ((qs (list dns/DnsQuestion)) (qname dns/DnsName)) -> bool
+    (if (or (null qs) (not (null (cdr qs))))
+      nil
+      (let ((q (car qs)))
+        (and (dns/dns-name-equal? (dns/dnsquestion-name q) qname)
+             (fx= (dns/dnsquestion-qtype q) (dns/dns-type-a))
+             (fx= (dns/dnsquestion-qclass q) (dns/dns-class-in))))))
+
+  ;; True iff target matches any name in visited under case-insensitive DNS name equality.
+  (def- name-in-list-p ((target dns/DnsName) (visited (list dns/DnsName))) -> bool
+    (cond
+      ((null visited) nil)
+      ((dns/dns-name-equal? target (car visited)) t)
+      (t (name-in-list-p target (cdr visited)))))
+
+  ;; Partitions answer records owned by owner into IN/CNAME, IN/A, and any other record.
+  (def- collect-owner-rrs ((rrs (list dns/DnsRR)) (owner dns/DnsName)
+                           (cnames (list dns/DnsRR)) (as (list dns/DnsRR))
+                           (has-other bool)) -> OwnerRRs
+    (if (null rrs)
+      (make-ownerrrs (reverse cnames) (reverse as) has-other)
+      (let ((rr (car rrs)))
+        (if (not (dns/dns-name-equal? (dns/dnsrr-name rr) owner))
+          (collect-owner-rrs (cdr rrs) owner cnames as has-other)
+          (let ((rc (dns/dnsrr-rclass rr))
+                (rt (dns/dnsrr-rtype rr)))
+            (cond
+              ((and (fx= rc (dns/dns-class-in)) (fx= rt (dns/dns-type-cname)))
+               (collect-owner-rrs (cdr rrs) owner (cons rr cnames) as has-other))
+              ((and (fx= rc (dns/dns-class-in)) (fx= rt (dns/dns-type-a)))
+               (collect-owner-rrs (cdr rrs) owner cnames (cons rr as) has-other))
+              (t (collect-owner-rrs (cdr rrs) owner cnames as t))))))))
+
+  ;; Extracts classified IPv4 addresses and minimum TTL from validated IN/A records, preserving wire order.
+  (def- extract-a-records ((rrs (list dns/DnsRR)) (min-ttl i64) (acc (list DnsAddrV4)))
+    -> (res/Result (pair (list DnsAddrV4) i64) str)
+    (if (null rrs)
+      (res/Ok (cons (reverse acc) (if (fx< min-ttl 0) 0 min-ttl)))
+      (let ((rr (car rrs)))
+        (match (dns/dnsrr-rdata rr)
+          ((dns/DnsA addr)
+           (if (not (fx= (len addr) 4))
+             (res/Err (abi/net-err-proto))
+             (extract-a-records (cdr rrs) (min-ttl-step min-ttl (dns/dnsrr-ttl rr))
+                                (cons (make-classified-v4 addr) acc))))
+          (_ (res/Err (abi/net-err-proto)))))))
+
+  ;; Follows the per-owner CNAME/A chain from cur, enforcing loop freedom, <=8 CNAMEs, and strict owner rules.
+  (def- walk-answer-chain ((answers (list dns/DnsRR)) (cur dns/DnsName) (visited (list dns/DnsName))
+                           (hops i64) (min-ttl i64) (is-nxdomain bool)) -> (res/Result DnsValidated str)
+    (let* ((part (collect-owner-rrs answers cur nil nil nil))
+           (cnames (ownerrrs-cnames part))
+           (as (ownerrrs-as part))
+           (has-other (ownerrrs-has-other part)))
+      (cond
+        (has-other (res/Err (abi/net-err-proto)))
+        ((and (not (null cnames)) (not (null as))) (res/Err (abi/net-err-proto)))
+        ((and (not (null cnames)) (not (null (cdr cnames)))) (res/Err (abi/net-err-proto)))
+        ((not (null cnames))
+         (if (fx>= hops (os-net-dns-max-cnames))
+           (res/Err (abi/net-err-proto))
+           (let ((crr (car cnames)))
+             (match (dns/dnsrr-rdata crr)
+               ((dns/DnsCNAME target)
+                (if (name-in-list-p target visited)
+                  (res/Err (abi/net-err-proto))
+                  (walk-answer-chain answers target (cons target visited) (fx+ hops 1)
+                                     (min-ttl-step min-ttl (dns/dnsrr-ttl crr)) is-nxdomain)))
+               (_ (res/Err (abi/net-err-proto)))))))
+        ((not (null as))
+         (if is-nxdomain
+           (res/Err (abi/net-err-proto))
+           (match (extract-a-records as min-ttl nil)
+             ((res/Err e) (res/Err e))
+             ((res/Ok pair-val)
+              (let ((eff-ttl (cdr pair-val)))
+                (res/Ok (make-dnsvalidated (dns/dns-name-format (dns/dns-name-canonical cur))
+                                           (car pair-val) eff-ttl
+                                           (os-net-dns-cache-ttl eff-ttl) hops)))))))
+        (t (res/Err "ERR_ENOENT")))))
+
+  ;; Fail-closed Lean-verified DNS wire pre-check + decode under Section 5.3 K11 budgets.
+  ;; Rejects compression-pointer loops/forward/non-boundary pointers, hop/label bombs, RDLENGTH overread,
+  ;; strict-Z violations, trailing bytes, and OPT pseudo-RRs before allocating DnsMessage/DnsRR structures.
+  ;; Intentionally enforces strict RFC 1035/3597 non-compressed auxiliary RDATA (rejecting legacy compressed
+  ;; RP/SRV in Additional/Authority while resolving A/AAAA/CNAME/NS/PTR/SOA/MX).
+  (def- checked-dns-decode ((wire str) (max-bytes i64)) -> (res/Result dns/DnsMessage str)
+    (let ((n (len wire)))
+      (if (or (fx<= max-bytes 0) (fx< n 12) (fx> n max-bytes))
+        (res/Err (abi/net-err-proto))
+        (let* ((ub (u8-vec-copy-str (u8-vec-make n 0) 0 wire))
+               (scan (dnsc/dns-validate-message ub max-bytes 1 64 16 8192 nil nil t)))
+          (if (or (not (fx= (dnsc/dnsmsgscanres-err scan) 0))
+                  (fx> (dnsc/dnsmsgscanres-opt-count scan) 0))
+            (res/Err (abi/net-err-proto))
+            (match (dns/dns-decode-opts wire (os-net-dns-decode-opts))
+              ((res/Err _e) (res/Err (abi/net-err-proto)))
+              ((res/Ok msg) (res/Ok msg))))))))
+
+  ;; Validates a raw DNS wire response against Section 5.3 K11 limits, header, OPT, question, and chain rules.
+  (def os-net-dns-validate-response ((wire str) (qname str) (check-id bool) (expected-id i64)
+                                     (max-bytes i64)) -> (res/Result DnsValidated str)
+    (match (parse-nonroot-qname qname)
+      ((res/Err e) (res/Err e))
+      ((res/Ok qname-dn)
+       (match (checked-dns-decode wire max-bytes)
+         ((res/Err e) (res/Err e))
+         ((res/Ok msg)
+          (let ((hdr (dns/dnsmessage-header msg)))
+            (cond
+              ((not (header-ok-p hdr check-id expected-id)) (res/Err (abi/net-err-proto)))
+              ((msg-has-opt-p msg) (res/Err (abi/net-err-proto)))
+              ((not (question-ok-p (dns/dnsmessage-questions msg) qname-dn))
+               (res/Err (abi/net-err-proto)))
+              (t (walk-answer-chain (dns/dnsmessage-answers msg) qname-dn (list qname-dn) 0 -1
+                                    (fx= (dns/dnsheader-rcode hdr)
+                                         (dns/dns-rcode-nxdomain)))))))))))
+
+  ;; Validates a DNS-over-UDP response enforcing the MTU cap min(1232, MTU - 28) and exact ID match (Section 5.3).
+  (def os-net-dns-validate-udp ((wire str) (qname str) (expected-id i64) (mtu i64))
+    -> (res/Result DnsValidated str)
+    (os-net-dns-validate-response wire qname t expected-id (os-net-dns-udp-max-bytes mtu)))
+
+  ;; Validates an RFC 8484 DoH response enforcing the 4,096 B body cap without a UDP ID requirement (Section 5.3).
+  (def os-net-dns-validate-doh ((wire str) (qname str)) -> (res/Result DnsValidated str)
+    (os-net-dns-validate-response wire qname nil 0 (os-net-dns-doh-max-bytes)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Strict all-answers classification (Section 5.4)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Checks that every address in addrs has a non-deny zone equal to want-zone.
+  (def- same-zone-loop ((addrs (list DnsAddrV4)) (want-zone i64)) -> bool
+    (cond
+      ((null addrs) t)
+      ((not (fx= (dnsaddrv4-zone (car addrs)) want-zone)) nil)
+      (t (same-zone-loop (cdr addrs) want-zone))))
+
+  ;; True iff addrs is non-empty, contains no ZONE-DENY address, and every address shares one zone.
+  (def os-net-dns-all-same-zone-p ((addrs (list DnsAddrV4))) -> bool
+    (if (null addrs)
+      nil
+      (let ((z (dnsaddrv4-zone (car addrs))))
+        (and (fx>= z 1) (fx<= z 3) (same-zone-loop (cdr addrs) z)))))
+
+  ;; Packs four IPv4 octets into an unsigned 32-bit integer.
+  (def- ipv4-u32 ((a i64) (b i64) (c i64) (d i64)) -> i64
+    (fxor (fxor (fxshl a 24) (fxshl b 16)) (fxor (fxshl c 8) d)))
+
+  ;; Computes the 32-bit network mask for prefix-len in 1..32.
+  (def- prefix-mask-u32 ((prefix-len i64)) -> i64
+    (if (fx= prefix-len 32)
+      4294967295
+      (fxand (fxshl (fx- (fxshl 1 prefix-len) 1) (fx- 32 prefix-len)) 4294967295)))
+
+  ;; Scans certified native interfaces for own-address, network/broadcast deny, and on-link membership.
+  ;; Fails closed (denied = t) if any interface row is malformed (non-4-byte IP or prefix outside 1..32).
+  (def- scan-ifcs-loop ((addr-u32 i64) (ifcs (list DnsIfcPrefix)) (on-link bool)) -> (pair bool bool)
+    (if (null ifcs)
+      (cons nil on-link)
+      (let* ((ifc (car ifcs))
+             (own (dnsifcprefix-own-ip ifc))
+             (plen (dnsifcprefix-prefix-len ifc)))
+        (if (or (not (fx= (len own) 4)) (fx< plen 1) (fx> plen 32))
+          (cons t on-link)
+          (let* ((own-u32 (ipv4-u32 (byte own 0) (byte own 1) (byte own 2) (byte own 3)))
+                 (mask (prefix-mask-u32 plen))
+                 (net (fxand own-u32 mask))
+                 (bcast (fxor net (fxand (fxxor mask 4294967295) 4294967295)))
+                 (same-pfx (fx= (fxand addr-u32 mask) net))
+                 (is-net-or-bcast (and (fx<= plen 30) same-pfx
+                                       (or (fx= addr-u32 net) (fx= addr-u32 bcast)))))
+            (if (or (fx= addr-u32 own-u32) is-net-or-bcast)
+              (cons t on-link)
+              (scan-ifcs-loop addr-u32 (cdr ifcs) (or on-link same-pfx))))))))
+
+  ;; Computes Section 5.4's native effective zone for an IPv4 answer against the certified interface table:
+  ;; own address or on-link network/broadcast -> ZONE-DENY (0); off-link ZONE-LAN -> ZONE-DENY (0);
+  ;; on-link ZONE-PUBLIC -> reclassified ZONE-LAN (2).
+  (def os-net-dns-effective-zone-v4 ((addr DnsAddrV4) (ifcs (list DnsIfcPrefix))) -> i64
+    (let* ((z (dnsaddrv4-zone addr))
+           (addr-u32 (ipv4-u32 (dnsaddrv4-a addr) (dnsaddrv4-b addr)
+                               (dnsaddrv4-c addr) (dnsaddrv4-d addr)))
+           (scan (scan-ifcs-loop addr-u32 ifcs nil))
+           (denied (car scan))
+           (on-link (cdr scan)))
+      (cond
+        (denied 0)
+        ((or (fx= z 0) (fx= z 1)) z)
+        (on-link 2)
+        ((fx= z 2) 0)
+        (t z))))
+
+  ;; Checks that every answer passes os-net-zone-ok and has its zone sink authorized by cap-sinks.
+  (def- answers-cap-loop ((addrs (list DnsAddrV4)) (zone-fn (fn (DnsAddrV4) i64))
+                          (cap-zones i64) (cap-sinks i64) (untrusted i64) (lo-dev i64)) -> bool
+    (if (null addrs)
+      t
+      (let* ((z (zone-fn (car addrs)))
+             (zs (n/os-net-zone-sink z)))
+        (if (and (n/os-net-zone-ok z cap-zones untrusted lo-dev)
+                 (fx> zs 0)
+                 (fx= (fxand cap-sinks zs) zs))
+          (answers-cap-loop (cdr addrs) zone-fn cap-zones cap-sinks untrusted lo-dev)
+          nil))))
+
+  ;; Enforces Section 5.4's strict all-answers rule with a caller-supplied effective-zone function
+  ;; and Section 3.4 N3 cap-sinks shape validation. Returns the first accepted answer or ERR_RIGHTS.
+  (def os-net-dns-check-answers-effective ((addrs (list DnsAddrV4)) (zone-fn (fn (DnsAddrV4) i64))
+                                           (cap-zones i64) (cap-sinks i64) (untrusted i64) (lo-dev i64))
+    -> (res/Result DnsAddrV4 str)
+    (cond
+      ((null addrs) (res/Err "ERR_ENOENT"))
+      ((not (n/os-net-sinks-shape-p cap-sinks)) (res/Err "ERR_RIGHTS"))
+      ((answers-cap-loop addrs zone-fn cap-zones cap-sinks untrusted lo-dev)
+       (res/Ok (car addrs)))
+      (t (res/Err "ERR_RIGHTS"))))
+
+  ;; Enforces Section 5.4's strict all-answers rule using raw os-net-zone-v4 (host backend literal-only;
+  ;; native backends must use os-net-dns-check-answers-effective with os-net-dns-effective-zone-v4).
+  (def os-net-dns-check-answers-cap ((addrs (list DnsAddrV4)) (cap-zones i64) (cap-sinks i64)
+                                     (untrusted i64) (lo-dev i64)) -> (res/Result DnsAddrV4 str)
+    (os-net-dns-check-answers-effective addrs dnsaddrv4-zone cap-zones cap-sinks untrusted lo-dev))
+
+  ;; Validates a native DNS-over-UDP response and enforces Section 5.4's strict all-answers rule
+  ;; through os-net-dns-effective-zone-v4 over the certified interface table ifcs.
+  (def os-net-dns-resolve-udp ((wire str) (qname str) (expected-id i64) (mtu i64)
+                               (ifcs (list DnsIfcPrefix)) (cap-zones i64) (cap-sinks i64)
+                               (untrusted i64) (lo-dev i64)) -> (res/Result DnsValidated str)
+    (match (os-net-dns-validate-udp wire qname expected-id mtu)
+      ((res/Err e) (res/Err e))
+      ((res/Ok val)
+       (match (os-net-dns-check-answers-effective
+                (dnsvalidated-addrs val)
+                (lambda ((a DnsAddrV4)) -> i64 (os-net-dns-effective-zone-v4 a ifcs))
+                cap-zones cap-sinks untrusted lo-dev)
+         ((res/Err e) (res/Err e))
+         ((res/Ok _first) (res/Ok val))))))
+
+  ;; Validates a host-backend DoH response and enforces Section 5.4's strict all-answers cap check
+  ;; (literal-only per Section 5.4).
+  (def os-net-dns-resolve-doh ((wire str) (qname str) (cap-zones i64) (cap-sinks i64)
+                               (untrusted i64) (lo-dev i64)) -> (res/Result DnsValidated str)
+    (match (os-net-dns-validate-doh wire qname)
+      ((res/Err e) (res/Err e))
+      ((res/Ok val)
+       (match (os-net-dns-check-answers-cap (dnsvalidated-addrs val) cap-zones cap-sinks untrusted lo-dev)
+         ((res/Err e) (res/Err e))
+         ((res/Ok _first) (res/Ok val))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. v2 AAAA Queries, IPv4-Mapped Normalization & Joint A + AAAA Union Verdict
+  ;; ---------------------------------------------------------------------------
+
+  ;; Per-family DNS query outcome distinguishing positive answers, NOERROR/NODATA, and NXDOMAIN.
+  (data DnsQueryOutcome
+    (DnsAnsPositive (final-name str) (addrs (list str)) (ttl i64) (cache-ttl i64) (cname-hops i64))
+    (DnsAnsNoData (final-name str))
+    (DnsAnsNxDomain))
+
+  ;; Validated dual-stack A + AAAA union bound to one uniform effective zone (v2 Section 4.2).
+  (struct DnsDualValidated
+    (final-name str) (addrs (list str)) (eff-zone i64)
+    (ttl i64) (cache-ttl i64) (cname-hops i64))
+
+  ;; Build a compressed DNS-over-UDP AAAA/IN query with RD=1 and no EDNS OPT (v2 Section 4.2).
+  (def os-net-dns-build-udp-query-aaaa ((id i64) (qname str)) -> (res/Result str str)
+    (if (or (fx< id 0) (fx> id 65535))
+      (res/Err "ERR_ARG")
+      (match (parse-nonroot-qname qname)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _dn)
+         (match (dns/dns-make-query id qname (dns/dns-type-aaaa) (dns/dns-class-in))
+           ((res/Err _e) (res/Err "ERR_ARG"))
+           ((res/Ok msg)
+            (match (dns/dns-encode-compressed msg)
+              ((res/Err _e) (res/Err "ERR_ARG"))
+              ((res/Ok wire) (res/Ok wire)))))))))
+
+  ;; Build a compressed RFC 8484 DoH AAAA/IN request body with ID=0, RD=1 and no EDNS OPT (v2 Section 4.2).
+  (def os-net-dns-build-doh-query-aaaa ((qname str)) -> (res/Result str str)
+    (match (parse-nonroot-qname qname)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _dn)
+       (match (dns/dns-make-doh-query qname (dns/dns-type-aaaa) (dns/dns-class-in))
+         ((res/Err _e) (res/Err "ERR_ARG"))
+         ((res/Ok msg)
+          (match (dns/dns-encode-compressed msg)
+            ((res/Err _e) (res/Err "ERR_ARG"))
+            ((res/Ok wire) (res/Ok wire))))))))
+
+  ;; True iff 16-byte raw IPv6 address is IPv4-mapped ::ffff:0:0/96.
+  (def- v6-mapped-v4-p ((b str)) -> bool
+    (and (fx= (len b) 16)
+         (fx= (byte b 0) 0) (fx= (byte b 1) 0) (fx= (byte b 2) 0) (fx= (byte b 3) 0)
+         (fx= (byte b 4) 0) (fx= (byte b 5) 0) (fx= (byte b 6) 0) (fx= (byte b 7) 0)
+         (fx= (byte b 8) 0) (fx= (byte b 9) 0) (fx= (byte b 10) 255) (fx= (byte b 11) 255)))
+
+  ;; Normalize a 16-byte AAAA address: maps ::ffff:a.b.c.d to canonical 4-byte IPv4.
+  (def- normalize-v6-addr ((b str)) -> str
+    (if (v6-mapped-v4-p b) (sub b 12 16) b))
+
+  ;; Validate that the question section has exactly one (qname, want-qtype, IN) question.
+  (def- question-ok-qtype-p ((qs (list dns/DnsQuestion)) (qname dns/DnsName) (want-qtype i64)) -> bool
+    (if (or (null qs) (not (null (cdr qs))))
+      nil
+      (let ((q (car qs)))
+        (and (dns/dns-name-equal? (dns/dnsquestion-name q) qname)
+             (fx= (dns/dnsquestion-qtype q) want-qtype)
+             (fx= (dns/dnsquestion-qclass q) (dns/dns-class-in))))))
+
+  ;; Partition answer RRs owned by owner into IN/CNAME, IN/want-qtype, and other.
+  (def- collect-owner-rrs-qtype ((rrs (list dns/DnsRR)) (owner dns/DnsName) (want-qtype i64)
+                                 (cnames (list dns/DnsRR)) (matched (list dns/DnsRR))
+                                 (has-other bool)) -> OwnerRRs
+    (if (null rrs)
+      (make-ownerrrs (reverse cnames) (reverse matched) has-other)
+      (let ((rr (car rrs)))
+        (if (not (dns/dns-name-equal? (dns/dnsrr-name rr) owner))
+          (collect-owner-rrs-qtype (cdr rrs) owner want-qtype cnames matched has-other)
+          (let ((rc (dns/dnsrr-rclass rr))
+                (rt (dns/dnsrr-rtype rr)))
+            (cond
+              ((and (fx= rc (dns/dns-class-in)) (fx= rt (dns/dns-type-cname)))
+               (collect-owner-rrs-qtype (cdr rrs) owner want-qtype (cons rr cnames) matched has-other))
+              ((and (fx= rc (dns/dns-class-in)) (fx= rt want-qtype))
+               (collect-owner-rrs-qtype (cdr rrs) owner want-qtype cnames (cons rr matched) has-other))
+              (t (collect-owner-rrs-qtype (cdr rrs) owner want-qtype cnames matched t))))))))
+
+  ;; Extract canonical raw address bytes (4 B for A or mapped AAAA, 16 B for native AAAA) and min TTL.
+  (def- extract-qtype-records ((rrs (list dns/DnsRR)) (want-qtype i64) (min-ttl i64)
+                               (acc (list str))) -> (res/Result (pair (list str) i64) str)
+    (if (null rrs)
+      (res/Ok (cons (reverse acc) (if (fx< min-ttl 0) 0 min-ttl)))
+      (let ((rr (car rrs)))
+        (if (fx= want-qtype (dns/dns-type-a))
+          (match (dns/dnsrr-rdata rr)
+            ((dns/DnsA addr)
+             (if (not (fx= (len addr) 4))
+               (res/Err (abi/net-err-proto))
+               (extract-qtype-records (cdr rrs) want-qtype (min-ttl-step min-ttl (dns/dnsrr-ttl rr))
+                                      (cons addr acc))))
+            (_ (res/Err (abi/net-err-proto))))
+          (match (dns/dnsrr-rdata rr)
+            ((dns/DnsAAAA addr)
+             (if (not (fx= (len addr) 16))
+               (res/Err (abi/net-err-proto))
+               (extract-qtype-records (cdr rrs) want-qtype (min-ttl-step min-ttl (dns/dnsrr-ttl rr))
+                                      (cons (normalize-v6-addr addr) acc))))
+            (_ (res/Err (abi/net-err-proto))))))))
+
+  ;; Walk CNAME chain for want-qtype, returning DnsAnsPositive, DnsAnsNoData, or DnsAnsNxDomain.
+  (def- walk-outcome-chain ((answers (list dns/DnsRR)) (cur dns/DnsName) (visited (list dns/DnsName))
+                            (want-qtype i64) (hops i64) (min-ttl i64)
+                            (is-nxdomain bool)) -> (res/Result DnsQueryOutcome str)
+    (let* ((part (collect-owner-rrs-qtype answers cur want-qtype nil nil nil))
+           (cnames (ownerrrs-cnames part))
+           (matched (ownerrrs-as part))
+           (has-other (ownerrrs-has-other part)))
+      (cond
+        (has-other (res/Err (abi/net-err-proto)))
+        ((and (not (null cnames)) (not (null matched))) (res/Err (abi/net-err-proto)))
+        ((and (not (null cnames)) (not (null (cdr cnames)))) (res/Err (abi/net-err-proto)))
+        ((not (null cnames))
+         (if (fx>= hops (os-net-dns-max-cnames))
+           (res/Err (abi/net-err-proto))
+           (let ((crr (car cnames)))
+             (match (dns/dnsrr-rdata crr)
+               ((dns/DnsCNAME target)
+                (if (name-in-list-p target visited)
+                  (res/Err (abi/net-err-proto))
+                  (walk-outcome-chain answers target (cons target visited) want-qtype (fx+ hops 1)
+                                      (min-ttl-step min-ttl (dns/dnsrr-ttl crr)) is-nxdomain)))
+               (_ (res/Err (abi/net-err-proto)))))))
+        ((not (null matched))
+         (if is-nxdomain
+           (res/Err (abi/net-err-proto))
+           (match (extract-qtype-records matched want-qtype min-ttl nil)
+             ((res/Err e) (res/Err e))
+             ((res/Ok pair-val)
+              (let ((eff-ttl (cdr pair-val)))
+                (res/Ok (DnsAnsPositive (dns/dns-name-format (dns/dns-name-canonical cur))
+                                        (car pair-val) eff-ttl
+                                        (os-net-dns-cache-ttl eff-ttl) hops)))))))
+        (is-nxdomain (res/Ok (DnsAnsNxDomain)))
+        (t (res/Ok (DnsAnsNoData (dns/dns-name-format (dns/dns-name-canonical cur))))))))
+
+  ;; Validate a raw DNS response for want-qtype (A=1 or AAAA=28 only), returning DnsQueryOutcome (K11).
+  (def os-net-dns-validate-outcome ((wire str) (qname str) (want-qtype i64) (check-id bool)
+                                    (expected-id i64) (max-bytes i64)) -> (res/Result DnsQueryOutcome str)
+    (if (and (not (fx= want-qtype 1)) (not (fx= want-qtype 28)))
+      (res/Err "ERR_ARG")
+      (match (parse-nonroot-qname qname)
+        ((res/Err e) (res/Err e))
+        ((res/Ok qname-dn)
+         (match (checked-dns-decode wire max-bytes)
+           ((res/Err e) (res/Err e))
+           ((res/Ok msg)
+            (let ((hdr (dns/dnsmessage-header msg)))
+              (cond
+                ((not (header-ok-p hdr check-id expected-id)) (res/Err (abi/net-err-proto)))
+                ((msg-has-opt-p msg) (res/Err (abi/net-err-proto)))
+                ((not (question-ok-qtype-p (dns/dnsmessage-questions msg) qname-dn want-qtype))
+                 (res/Err (abi/net-err-proto)))
+                (t (walk-outcome-chain (dns/dnsmessage-answers msg) qname-dn (list qname-dn)
+                                       want-qtype 0 -1
+                                       (fx= (dns/dnsheader-rcode hdr)
+                                            (dns/dns-rcode-nxdomain))))))))))))
+
+  ;; Validate a UDP A response as DnsQueryOutcome (distinguishing NOERROR/NODATA vs NXDOMAIN).
+  (def os-net-dns-validate-udp-a-outcome ((wire str) (qname str) (expected-id i64) (mtu i64))
+    -> (res/Result DnsQueryOutcome str)
+    (os-net-dns-validate-outcome wire qname (dns/dns-type-a) t expected-id (os-net-dns-udp-max-bytes mtu)))
+
+  ;; Validate a DoH A response as DnsQueryOutcome (distinguishing NOERROR/NODATA vs NXDOMAIN).
+  (def os-net-dns-validate-doh-a-outcome ((wire str) (qname str)) -> (res/Result DnsQueryOutcome str)
+    (os-net-dns-validate-outcome wire qname (dns/dns-type-a) nil 0 (os-net-dns-doh-max-bytes)))
+
+  ;; Normalize a 16-byte AAAA address via optional pure v6-norm-fn callback (v3 Section 3.1):
+  ;; nil -> ERR_NOSYS; 4 (::ffff:0:0/96) -> 4-byte IPv4; 6 -> 16-byte IPv6; -1 (NAT64) -> ERR_PERM.
+  (def- normalize-v6-addr-v3 ((b str) (v6-norm-fn (? (fn (str) i64)))) -> (res/Result str str)
+    (cond
+      ((null v6-norm-fn) (res/Err "ERR_NOSYS"))
+      ((not (fx= (len b) 16)) (res/Err (abi/net-err-proto)))
+      (t
+       (let ((fam (v6-norm-fn b)))
+         (cond
+           ((fx= fam 4) (res/Ok (sub b 12 16)))
+           ((fx= fam 6) (res/Ok b))
+           (t (res/Err "ERR_PERM")))))))
+
+  ;; Extract canonical raw address bytes with optional pure v6-norm-fn at first AAAA materialization.
+  (def- extract-qtype-records-v3 ((rrs (list dns/DnsRR)) (want-qtype i64) (min-ttl i64)
+                                  (acc (list str)) (v6-norm-fn (? (fn (str) i64))))
+    -> (res/Result (pair (list str) i64) str)
+    (if (null rrs)
+      (res/Ok (cons (reverse acc) (if (fx< min-ttl 0) 0 min-ttl)))
+      (let ((rr (car rrs)))
+        (if (fx= want-qtype (dns/dns-type-a))
+          (match (dns/dnsrr-rdata rr)
+            ((dns/DnsA addr)
+             (if (not (fx= (len addr) 4))
+               (res/Err (abi/net-err-proto))
+               (extract-qtype-records-v3 (cdr rrs) want-qtype (min-ttl-step min-ttl (dns/dnsrr-ttl rr))
+                                         (cons addr acc) v6-norm-fn)))
+            (_ (res/Err (abi/net-err-proto))))
+          (match (dns/dnsrr-rdata rr)
+            ((dns/DnsAAAA addr)
+             (if (not (fx= (len addr) 16))
+               (res/Err (abi/net-err-proto))
+               (match (normalize-v6-addr-v3 addr v6-norm-fn)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok norm-addr)
+                  (extract-qtype-records-v3 (cdr rrs) want-qtype (min-ttl-step min-ttl (dns/dnsrr-ttl rr))
+                                            (cons norm-addr acc) v6-norm-fn)))))
+            (_ (res/Err (abi/net-err-proto))))))))
+
+  ;; Walk CNAME chain for want-qtype with optional pure v6-norm-fn callback (v3 Section 3.1).
+  (def- walk-outcome-chain-v3 ((answers (list dns/DnsRR)) (cur dns/DnsName) (visited (list dns/DnsName))
+                               (want-qtype i64) (hops i64) (min-ttl i64) (is-nxdomain bool)
+                               (v6-norm-fn (? (fn (str) i64)))) -> (res/Result DnsQueryOutcome str)
+    (let* ((part (collect-owner-rrs-qtype answers cur want-qtype nil nil nil))
+           (cnames (ownerrrs-cnames part))
+           (matched (ownerrrs-as part))
+           (has-other (ownerrrs-has-other part)))
+      (cond
+        (has-other (res/Err (abi/net-err-proto)))
+        ((and (not (null cnames)) (not (null matched))) (res/Err (abi/net-err-proto)))
+        ((and (not (null cnames)) (not (null (cdr cnames)))) (res/Err (abi/net-err-proto)))
+        ((not (null cnames))
+         (if (fx>= hops (os-net-dns-max-cnames))
+           (res/Err (abi/net-err-proto))
+           (let ((crr (car cnames)))
+             (match (dns/dnsrr-rdata crr)
+               ((dns/DnsCNAME target)
+                (if (name-in-list-p target visited)
+                  (res/Err (abi/net-err-proto))
+                  (walk-outcome-chain-v3 answers target (cons target visited) want-qtype (fx+ hops 1)
+                                         (min-ttl-step min-ttl (dns/dnsrr-ttl crr)) is-nxdomain
+                                         v6-norm-fn)))
+               (_ (res/Err (abi/net-err-proto)))))))
+        ((not (null matched))
+         (if is-nxdomain
+           (res/Err (abi/net-err-proto))
+           (match (extract-qtype-records-v3 matched want-qtype min-ttl nil v6-norm-fn)
+             ((res/Err e) (res/Err e))
+             ((res/Ok pair-val)
+              (let ((eff-ttl (cdr pair-val)))
+                (res/Ok (DnsAnsPositive (dns/dns-name-format (dns/dns-name-canonical cur))
+                                        (car pair-val) eff-ttl
+                                        (os-net-dns-cache-ttl eff-ttl) hops)))))))
+        (is-nxdomain (res/Ok (DnsAnsNxDomain)))
+        (t (res/Ok (DnsAnsNoData (dns/dns-name-format (dns/dns-name-canonical cur))))))))
+
+  ;; Validate a raw DNS response with optional pure v6-norm-fn at first AAAA materialization (v3 Section 3.1).
+  ;; Fails closed ERR_NOSYS when want-qtype == AAAA (28) and v6-norm-fn is nil; ERR_PERM on NAT64.
+  (def os-net-dns-validate-outcome-v3 ((wire str) (qname str) (want-qtype i64) (check-id bool)
+                                       (expected-id i64) (max-bytes i64)
+                                       (v6-norm-fn (? (fn (str) i64))))
+    -> (res/Result DnsQueryOutcome str)
+    (cond
+      ((and (not (fx= want-qtype 1)) (not (fx= want-qtype 28))) (res/Err "ERR_ARG"))
+      ((and (fx= want-qtype 28) (null v6-norm-fn)) (res/Err "ERR_NOSYS"))
+      (t
+       (match (parse-nonroot-qname qname)
+         ((res/Err e) (res/Err e))
+         ((res/Ok qname-dn)
+          (match (checked-dns-decode wire max-bytes)
+            ((res/Err e) (res/Err e))
+            ((res/Ok msg)
+             (let ((hdr (dns/dnsmessage-header msg)))
+               (cond
+                 ((not (header-ok-p hdr check-id expected-id)) (res/Err (abi/net-err-proto)))
+                 ((msg-has-opt-p msg) (res/Err (abi/net-err-proto)))
+                 ((not (question-ok-qtype-p (dns/dnsmessage-questions msg) qname-dn want-qtype))
+                  (res/Err (abi/net-err-proto)))
+                 (t (walk-outcome-chain-v3 (dns/dnsmessage-answers msg) qname-dn (list qname-dn)
+                                           want-qtype 0 -1
+                                           (fx= (dns/dnsheader-rcode hdr)
+                                                (dns/dns-rcode-nxdomain))
+                                           v6-norm-fn)))))))))))
+
+  ;; Validate a UDP AAAA response with optional pure v6-norm-fn callback (nil -> ERR_NOSYS).
+  (def os-net-dns-validate-udp-aaaa-v3 ((wire str) (qname str) (expected-id i64) (mtu i64)
+                                        (v6-norm-fn (? (fn (str) i64))))
+    -> (res/Result DnsQueryOutcome str)
+    (os-net-dns-validate-outcome-v3 wire qname (dns/dns-type-aaaa) t expected-id
+                                    (os-net-dns-udp-max-bytes mtu) v6-norm-fn))
+
+  ;; Validate a DoH AAAA response with optional pure v6-norm-fn callback (nil -> ERR_NOSYS).
+  (def os-net-dns-validate-doh-aaaa-v3 ((wire str) (qname str)
+                                        (v6-norm-fn (? (fn (str) i64))))
+    -> (res/Result DnsQueryOutcome str)
+    (os-net-dns-validate-outcome-v3 wire qname (dns/dns-type-aaaa) nil 0
+                                    (os-net-dns-doh-max-bytes) v6-norm-fn))
+
+  ;; Validate a UDP AAAA response as DnsQueryOutcome (MTU cap + exact ID match).
+  (def os-net-dns-validate-udp-aaaa ((wire str) (qname str) (expected-id i64) (mtu i64))
+    -> (res/Result DnsQueryOutcome str)
+    (os-net-dns-validate-outcome wire qname (dns/dns-type-aaaa) t expected-id (os-net-dns-udp-max-bytes mtu)))
+
+  ;; Validate a DoH AAAA response as DnsQueryOutcome (4,096 B body cap).
+  (def os-net-dns-validate-doh-aaaa ((wire str) (qname str)) -> (res/Result DnsQueryOutcome str)
+    (os-net-dns-validate-outcome wire qname (dns/dns-type-aaaa) nil 0 (os-net-dns-doh-max-bytes)))
+
+  ;; Check that every address in the combined A + AAAA union shares one uniform effective zone
+  ;; and satisfies os-net-zone-ok and cap-sinks (v2 Section 4.2).
+  (def- check-union-uniform-loop ((addrs (list str)) (is-native bool) (ks (list i64))
+                                  (ifcs (map i64 cs/NetInterfaceState)) (want-zone i64)
+                                  (cap-zones i64) (cap-sinks i64) (untrusted i64) (lo-dev i64)) -> i64
+    (if (null addrs)
+      want-zone
+      (let* ((ab (car addrs))
+             (z (cond
+                  ((fx= (len ab) 4) (route/pipe-effective-zone-v4 ab is-native ks ifcs))
+                  ((fx= (len ab) 16) (route/os-net-effective-zone-v6 ab is-native ifcs))
+                  (t 0)))
+             (zs (n/os-net-zone-sink z)))
+        (if (and (fx> z 0)
+                 (or (fx< want-zone 0) (fx= z want-zone))
+                 (n/os-net-zone-ok z cap-zones untrusted lo-dev)
+                 (fx> zs 0)
+                 (fx= (fxand cap-sinks zs) zs))
+          (check-union-uniform-loop (cdr addrs) is-native ks ifcs z cap-zones cap-sinks untrusted lo-dev)
+          0))))
+
+  ;; Enforce the joint A + AAAA union verdict over two validated single-family outcomes (v2 Section 4.2):
+  ;; positive + NXDOMAIN -> ERR_NET_PROTO; both NXDOMAIN or NXDOMAIN+NODATA or both NODATA -> ERR_ENOENT;
+  ;; mixed effective zones or any denied/disallowed address -> ERR_RIGHTS.
+  (def os-net-dns-joint-verdict ((a-out DnsQueryOutcome) (aaaa-out DnsQueryOutcome) (is-native bool)
+                                 (ifcs (map i64 cs/NetInterfaceState)) (cap-zones i64)
+                                 (cap-sinks i64) (untrusted i64) (lo-dev i64))
+    -> (res/Result DnsDualValidated str)
+    (let ((ks (if is-native (map-keys ifcs) nil)))
+      (if (not (n/os-net-sinks-shape-p cap-sinks))
+        (res/Err "ERR_RIGHTS")
+        (match a-out
+          ((DnsAnsNxDomain)
+           (match aaaa-out
+             ((DnsAnsPositive _fn _as _t _ct _h) (res/Err (abi/net-err-proto)))
+             (_ (res/Err "ERR_ENOENT"))))
+          ((DnsAnsNoData fn4)
+           (match aaaa-out
+             ((DnsAnsPositive fn6 as6 t6 ct6 h6)
+              (if (not (equal fn4 fn6))
+                (res/Err (abi/net-err-proto))
+                (let ((uz (check-union-uniform-loop as6 is-native ks ifcs -1 cap-zones cap-sinks untrusted lo-dev)))
+                  (if (fx<= uz 0)
+                    (res/Err "ERR_RIGHTS")
+                    (res/Ok (make-dnsdualvalidated fn6 as6 uz t6 ct6 h6))))))
+             (_ (res/Err "ERR_ENOENT"))))
+          ((DnsAnsPositive fn4 as4 t4 ct4 h4)
+           (match aaaa-out
+             ((DnsAnsNxDomain) (res/Err (abi/net-err-proto)))
+             ((DnsAnsNoData fn6)
+              (if (not (equal fn4 fn6))
+                (res/Err (abi/net-err-proto))
+                (let ((uz (check-union-uniform-loop as4 is-native ks ifcs -1 cap-zones cap-sinks untrusted lo-dev)))
+                  (if (fx<= uz 0)
+                    (res/Err "ERR_RIGHTS")
+                    (res/Ok (make-dnsdualvalidated fn4 as4 uz t4 ct4 h4))))))
+             ((DnsAnsPositive fn6 as6 t6 _ct6 h6)
+              (if (not (equal fn4 fn6))
+                (res/Err (abi/net-err-proto))
+                (let* ((combined (append as4 as6))
+                       (eff-ttl (if (fx< t4 t6) t4 t6))
+                       (max-hops (if (fx> h4 h6) h4 h6))
+                       (uz (check-union-uniform-loop combined is-native ks ifcs -1
+                                                     cap-zones cap-sinks untrusted lo-dev)))
+                  (if (fx<= uz 0)
+                    (res/Err "ERR_RIGHTS")
+                    (res/Ok (make-dnsdualvalidated fn4 combined uz eff-ttl
+                                                   (os-net-dns-cache-ttl eff-ttl) max-hops))))))))))))
+
+  ;; Validate and enforce the joint A + AAAA DoH union verdict (host backend, v2 Section 4.2).
+  (def os-net-dns-resolve-dual-doh ((wire-a str) (wire-aaaa str) (qname str)
+                                    (ifcs (map i64 cs/NetInterfaceState)) (cap-zones i64)
+                                    (cap-sinks i64) (untrusted i64) (lo-dev i64))
+    -> (res/Result DnsDualValidated str)
+    (match (os-net-dns-validate-doh-a-outcome wire-a qname)
+      ((res/Err e) (res/Err e))
+      ((res/Ok a-out)
+       (match (os-net-dns-validate-doh-aaaa wire-aaaa qname)
+         ((res/Err e) (res/Err e))
+         ((res/Ok aaaa-out)
+          (os-net-dns-joint-verdict a-out aaaa-out nil ifcs cap-zones cap-sinks untrusted lo-dev))))))
+
+  ;; Validate and enforce the joint A + AAAA native UDP union verdict (native backend, v2 Section 4.2).
+  (def os-net-dns-resolve-dual-udp ((wire-a str) (wire-aaaa str) (qname str) (id-a i64) (id-aaaa i64)
+                                    (mtu i64) (ifcs (map i64 cs/NetInterfaceState)) (cap-zones i64)
+                                    (cap-sinks i64) (untrusted i64) (lo-dev i64))
+    -> (res/Result DnsDualValidated str)
+    (match (os-net-dns-validate-udp-a-outcome wire-a qname id-a mtu)
+      ((res/Err e) (res/Err e))
+      ((res/Ok a-out)
+       (match (os-net-dns-validate-udp-aaaa wire-aaaa qname id-aaaa mtu)
+         ((res/Err e) (res/Err e))
+         ((res/Ok aaaa-out)
+          (os-net-dns-joint-verdict a-out aaaa-out t ifcs cap-zones cap-sinks untrusted lo-dev))))))
+
+  ;; Callback-driven uniform effective-zone check over combined A + AAAA addresses (v3 Section 3.1).
+  ;; Propagates ERR_NOSYS when v6-norm-fn is nil on 16-byte addresses and ERR_PERM on NAT64.
+  (def- check-union-uniform-loop-v3 ((addrs (list str)) (is-native bool) (ks (list i64))
+                                     (ifcs (map i64 cs/NetInterfaceState)) (want-zone i64)
+                                     (cap-zones i64) (cap-sinks i64) (untrusted i64) (lo-dev i64)
+                                     (v6-norm-fn (? (fn (str) i64)))
+                                     (v6-scan-fn (? (fn (str i64 (map i64 cs/NetInterfaceState)) i64))))
+    -> (res/Result i64 str)
+    (if (null addrs)
+      (res/Ok want-zone)
+      (let ((ab (car addrs)))
+        (match (route/os-net-effective-zone-addr-v3 ab is-native ks ifcs v6-norm-fn v6-scan-fn)
+          ((res/Err e) (res/Err e))
+          ((res/Ok z)
+           (let ((zs (n/os-net-zone-sink z)))
+             (if (and (fx> z 0)
+                      (or (fx< want-zone 0) (fx= z want-zone))
+                      (n/os-net-zone-ok z cap-zones untrusted lo-dev)
+                      (fx> zs 0)
+                      (fx= (fxand cap-sinks zs) zs))
+               (check-union-uniform-loop-v3 (cdr addrs) is-native ks ifcs z cap-zones cap-sinks
+                                            untrusted lo-dev v6-norm-fn v6-scan-fn)
+               (res/Err "ERR_RIGHTS"))))))))
+
+  ;; Enforce callback-driven joint A + AAAA union verdict (v3 Section 3.1, zero os.net_ipv6* import).
+  (def os-net-dns-joint-verdict-v3 ((a-out DnsQueryOutcome) (aaaa-out DnsQueryOutcome) (is-native bool)
+                                    (ifcs (map i64 cs/NetInterfaceState)) (cap-zones i64)
+                                    (cap-sinks i64) (untrusted i64) (lo-dev i64)
+                                    (v6-norm-fn (? (fn (str) i64)))
+                                    (v6-scan-fn (? (fn (str i64 (map i64 cs/NetInterfaceState)) i64))))
+    -> (res/Result DnsDualValidated str)
+    (let ((ks (if is-native (map-keys ifcs) nil)))
+      (if (not (n/os-net-sinks-shape-p cap-sinks))
+        (res/Err "ERR_RIGHTS")
+        (match a-out
+          ((DnsAnsNxDomain)
+           (match aaaa-out
+             ((DnsAnsPositive _fn _as _t _ct _h) (res/Err (abi/net-err-proto)))
+             (_ (res/Err "ERR_ENOENT"))))
+          ((DnsAnsNoData fn4)
+           (match aaaa-out
+             ((DnsAnsPositive fn6 as6 t6 ct6 h6)
+              (if (not (equal fn4 fn6))
+                (res/Err (abi/net-err-proto))
+                (match (check-union-uniform-loop-v3 as6 is-native ks ifcs -1 cap-zones cap-sinks
+                                                    untrusted lo-dev v6-norm-fn v6-scan-fn)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok uz)
+                   (if (fx<= uz 0)
+                     (res/Err "ERR_RIGHTS")
+                     (res/Ok (make-dnsdualvalidated fn6 as6 uz t6 ct6 h6)))))))
+             (_ (res/Err "ERR_ENOENT"))))
+          ((DnsAnsPositive fn4 as4 t4 ct4 h4)
+           (match aaaa-out
+             ((DnsAnsNxDomain) (res/Err (abi/net-err-proto)))
+             ((DnsAnsNoData fn6)
+              (if (not (equal fn4 fn6))
+                (res/Err (abi/net-err-proto))
+                (match (check-union-uniform-loop-v3 as4 is-native ks ifcs -1 cap-zones cap-sinks
+                                                    untrusted lo-dev v6-norm-fn v6-scan-fn)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok uz)
+                   (if (fx<= uz 0)
+                     (res/Err "ERR_RIGHTS")
+                     (res/Ok (make-dnsdualvalidated fn4 as4 uz t4 ct4 h4)))))))
+             ((DnsAnsPositive fn6 as6 t6 _ct6 h6)
+              (if (not (equal fn4 fn6))
+                (res/Err (abi/net-err-proto))
+                (let* ((combined (append as4 as6))
+                       (eff-ttl (if (fx< t4 t6) t4 t6))
+                       (max-hops (if (fx> h4 h6) h4 h6)))
+                  (match (check-union-uniform-loop-v3 combined is-native ks ifcs -1 cap-zones
+                                                      cap-sinks untrusted lo-dev v6-norm-fn v6-scan-fn)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok uz)
+                     (if (fx<= uz 0)
+                       (res/Err "ERR_RIGHTS")
+                       (res/Ok (make-dnsdualvalidated fn4 combined uz eff-ttl
+                                                      (os-net-dns-cache-ttl eff-ttl)
+                                                      max-hops))))))))))))))
+
+  ;; Callback-driven DoH joint A + AAAA resolution (hosted backend, scan-fn is nil).
+  (def os-net-dns-resolve-dual-doh-v3 ((wire-a str) (wire-aaaa str) (qname str)
+                                       (ifcs (map i64 cs/NetInterfaceState)) (cap-zones i64)
+                                       (cap-sinks i64) (untrusted i64) (lo-dev i64)
+                                       (v6-norm-fn (? (fn (str) i64))))
+    -> (res/Result DnsDualValidated str)
+    (match (os-net-dns-validate-doh-a-outcome wire-a qname)
+      ((res/Err e) (res/Err e))
+      ((res/Ok a-out)
+       (match (os-net-dns-validate-doh-aaaa-v3 wire-aaaa qname v6-norm-fn)
+         ((res/Err e) (res/Err e))
+         ((res/Ok aaaa-out)
+          (os-net-dns-joint-verdict-v3 a-out aaaa-out nil ifcs cap-zones cap-sinks untrusted lo-dev
+                                       v6-norm-fn nil))))))
+
+  ;; Callback-driven native UDP joint A + AAAA resolution (native backend, both norm-fn and scan-fn).
+  (def os-net-dns-resolve-dual-udp-v3 ((wire-a str) (wire-aaaa str) (qname str) (id-a i64)
+                                       (id-aaaa i64) (mtu i64) (ifcs (map i64 cs/NetInterfaceState))
+                                       (cap-zones i64) (cap-sinks i64) (untrusted i64) (lo-dev i64)
+                                       (v6-norm-fn (? (fn (str) i64)))
+                                       (v6-scan-fn (? (fn (str i64 (map i64 cs/NetInterfaceState)) i64))))
+    -> (res/Result DnsDualValidated str)
+    (match (os-net-dns-validate-udp-a-outcome wire-a qname id-a mtu)
+      ((res/Err e) (res/Err e))
+      ((res/Ok a-out)
+       (match (os-net-dns-validate-udp-aaaa-v3 wire-aaaa qname id-aaaa mtu v6-norm-fn)
+         ((res/Err e) (res/Err e))
+         ((res/Ok aaaa-out)
+          (os-net-dns-joint-verdict-v3 a-out aaaa-out t ifcs cap-zones cap-sinks untrusted lo-dev
+                                       v6-norm-fn v6-scan-fn))))))
+
+  ;; True iff any certified interface in ifcs has has_v6 = t and mtu >= 1280.
+  (def- any-ifc-v6-p ((ks (list i64)) (ifcs (map i64 cs/NetInterfaceState))) -> bool
+    (if (null ks)
+      nil
+      (let ((is (get ifcs (car ks))))
+        (if (and (cs/netinterfacestate-has-v6 is) (fx>= (cs/netinterfacestate-mtu is) 1280))
+          t
+          (any-ifc-v6-p (cdr ks) ifcs)))))
+
+  ;; Backend-gated resolver family admission (v2 Section 4.2):
+  ;; host DoH rejects IPv6 resolvers while IPv6 TLS is ERR_NOSYS; native IPv6 UDP requires has_v6 = 1.
+  (def os-net-dns-resolver-allowed-p ((is-native bool) (is-doh bool) (resolver-family i64)
+                                      (ifcs (map i64 cs/NetInterfaceState))) -> bool
+    (cond
+      ((fx= resolver-family 4) t)
+      ((not (fx= resolver-family 6)) nil)
+      ((and (not is-native) is-doh) nil)
+      (is-native (any-ifc-v6-p (map-keys ifcs) ifcs))
+      (t nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. Per-RR TTL Evidence & RFC 8484 Section 5.1 HTTP Age Accounting (v3 Section 6.3)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Per-RR TTL evidence retained across the entire validated DNS/CNAME chain before reduction.
+  (struct DnsChainTtlEvidence
+    (has-literal-zero bool)
+    (has-topbit-norm-zero bool)
+    (min-pos-ttl-s i64)
+    (all-rr-pos-ttls (list i64)))
+
+  ;; Result of applying RFC 8484 Section 5.1 HTTP Age deduction across all validated chain RRs.
+  (struct DnsAgeVerdict
+    (ok bool)
+    (code str)
+    (capped-ttl-s i64)
+    (eligible-zero-claim bool))
+
+  ;; Construct an empty DnsChainTtlEvidence accumulator (min-pos-ttl-s = -1 sentinel).
+  (def os-net-dns-ttl-evidence-empty () -> DnsChainTtlEvidence
+    (make-dnschainttlevidence nil nil -1 nil))
+
+  ;; Record one raw 32-bit wire RR TTL into DnsChainTtlEvidence before any normalization reduction:
+  ;; raw_u32 == 0 -> literal zero; raw_u32 >= 2^31 or < 0 -> top-bit normalized zero (RFC 2181);
+  ;; raw_u32 in [1, 2^31 - 1] -> positive TTL tracked individually and in min-pos-ttl-s.
+  (def os-net-dns-ttl-evidence-record ((ev DnsChainTtlEvidence) (raw-ttl i64)) -> DnsChainTtlEvidence
+    (let ((hlz (dnschainttlevidence-has-literal-zero ev))
+          (htz (dnschainttlevidence-has-topbit-norm-zero ev))
+          (mp (dnschainttlevidence-min-pos-ttl-s ev))
+          (ps (dnschainttlevidence-all-rr-pos-ttls ev)))
+      (cond
+        ((fx= raw-ttl 0)
+         (make-dnschainttlevidence t htz mp ps))
+        ((or (fx< raw-ttl 0) (fx>= raw-ttl 2147483648))
+         (make-dnschainttlevidence hlz t mp ps))
+        (t
+         (let ((mp2 (if (or (fx< mp 0) (fx< raw-ttl mp)) raw-ttl mp)))
+           (make-dnschainttlevidence hlz htz mp2 (cons raw-ttl ps)))))))
+
+  ;; Return true iff any positive RR TTL in ps is invalid or exhausted by age-s (overflow-safe comparison).
+  (def- any-pos-ttl-exhausted-p ((ps (list i64)) (age-s i64)) -> bool
+    (cond
+      ((null ps) nil)
+      ((or (fx<= (car ps) 0) (fx<= (car ps) age-s)) t)
+      (t (any-pos-ttl-exhausted-p (cdr ps) age-s))))
+
+  ;; Apply RFC 8484 Section 5.1 HTTP Age deduction across EVERY validated chain RR before reduction:
+  ;; - Any top-bit-normalized zero (raw_u32 >= 2^31) in the chain -> reject fail-closed ERR_EXPIRED
+  ;;   (RFC 2181 Section 8: never cacheable and never eligible for ZeroTtlClaims).
+  ;; - Any positive-TTL RR exhausted by age-s -> reject fail-closed ERR_EXPIRED (even if terminal TTL == 0).
+  ;; - Any genuine literal wire TTL == 0 (hlz == t, htz == nil) -> capped_ttl_s = 0, eligible_zero_claim = t
+  ;;   (never cached; operation-bound ZeroTtlClaims only).
+  ;; - Otherwise returns capped_ttl_s = min(min_pos_ttl_s - age_s, 300) and eligible_zero_claim = nil.
+  (def os-net-dns-apply-http-age ((ev DnsChainTtlEvidence) (age-s i64)) -> DnsAgeVerdict
+    (let ((hlz (dnschainttlevidence-has-literal-zero ev))
+          (htz (dnschainttlevidence-has-topbit-norm-zero ev))
+          (mp (dnschainttlevidence-min-pos-ttl-s ev))
+          (ps (dnschainttlevidence-all-rr-pos-ttls ev)))
+      (cond
+        ((fx< age-s 0) (make-dnsageverdict nil "ERR_ARG" 0 nil))
+        (htz (make-dnsageverdict nil "ERR_EXPIRED" 0 nil))
+        ((any-pos-ttl-exhausted-p ps age-s) (make-dnsageverdict nil "ERR_EXPIRED" 0 nil))
+        ((and (fx> mp 0) (fx<= mp age-s)) (make-dnsageverdict nil "ERR_EXPIRED" 0 nil))
+        (hlz (make-dnsageverdict t "ok" 0 t))
+        ((fx> mp 0)
+         (let* ((rem (fx- mp age-s))
+                (capped (if (fx> rem 300) 300 rem)))
+           (make-dnsageverdict t "ok" capped nil)))
+        (t (make-dnsageverdict nil "ERR_EXPIRED" 0 nil)))))
+
+  ;; Extract canonical raw address bytes while accumulating per-RR DnsChainTtlEvidence and min TTL.
+  (def- extract-qtype-records-ev-v3 ((rrs (list dns/DnsRR)) (want-qtype i64) (min-ttl i64)
+                                     (ev DnsChainTtlEvidence) (acc (list str))
+                                     (v6-norm-fn (? (fn (str) i64))))
+    -> (res/Result (pair (pair (list str) i64) DnsChainTtlEvidence) str)
+    (if (null rrs)
+      (res/Ok (cons (cons (reverse acc) (if (fx< min-ttl 0) 0 min-ttl)) ev))
+      (let* ((rr (car rrs))
+             (rttl (dns/dnsrr-ttl rr))
+             (ev2 (os-net-dns-ttl-evidence-record ev rttl))
+             (mt2 (min-ttl-step min-ttl rttl)))
+        (if (fx= want-qtype (dns/dns-type-a))
+          (match (dns/dnsrr-rdata rr)
+            ((dns/DnsA addr)
+             (if (not (fx= (len addr) 4))
+               (res/Err (abi/net-err-proto))
+               (extract-qtype-records-ev-v3 (cdr rrs) want-qtype mt2 ev2 (cons addr acc) v6-norm-fn)))
+            (_ (res/Err (abi/net-err-proto))))
+          (match (dns/dnsrr-rdata rr)
+            ((dns/DnsAAAA addr)
+             (if (not (fx= (len addr) 16))
+               (res/Err (abi/net-err-proto))
+               (match (normalize-v6-addr-v3 addr v6-norm-fn)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok norm-addr)
+                  (extract-qtype-records-ev-v3 (cdr rrs) want-qtype mt2 ev2 (cons norm-addr acc) v6-norm-fn)))))
+            (_ (res/Err (abi/net-err-proto))))))))
+
+  ;; Walk CNAME chain for want-qtype retaining per-RR DnsChainTtlEvidence across every CNAME and terminal RR.
+  (def- walk-outcome-chain-ev-v3 ((answers (list dns/DnsRR)) (cur dns/DnsName) (visited (list dns/DnsName))
+                                  (want-qtype i64) (hops i64) (min-ttl i64) (ev DnsChainTtlEvidence)
+                                  (is-nxdomain bool) (v6-norm-fn (? (fn (str) i64))))
+    -> (res/Result (pair DnsQueryOutcome DnsChainTtlEvidence) str)
+    (let* ((part (collect-owner-rrs-qtype answers cur want-qtype nil nil nil))
+           (cnames (ownerrrs-cnames part))
+           (matched (ownerrrs-as part))
+           (has-other (ownerrrs-has-other part)))
+      (cond
+        (has-other (res/Err (abi/net-err-proto)))
+        ((and (not (null cnames)) (not (null matched))) (res/Err (abi/net-err-proto)))
+        ((and (not (null cnames)) (not (null (cdr cnames)))) (res/Err (abi/net-err-proto)))
+        ((not (null cnames))
+         (if (fx>= hops (os-net-dns-max-cnames))
+           (res/Err (abi/net-err-proto))
+           (let ((crr (car cnames)))
+             (match (dns/dnsrr-rdata crr)
+               ((dns/DnsCNAME target)
+                (if (name-in-list-p target visited)
+                  (res/Err (abi/net-err-proto))
+                  (let ((cttl (dns/dnsrr-ttl crr)))
+                    (walk-outcome-chain-ev-v3 answers target (cons target visited) want-qtype (fx+ hops 1)
+                                              (min-ttl-step min-ttl cttl)
+                                              (os-net-dns-ttl-evidence-record ev cttl)
+                                              is-nxdomain v6-norm-fn))))
+               (_ (res/Err (abi/net-err-proto)))))))
+        ((not (null matched))
+         (if is-nxdomain
+           (res/Err (abi/net-err-proto))
+           (match (extract-qtype-records-ev-v3 matched want-qtype min-ttl ev nil v6-norm-fn)
+             ((res/Err e) (res/Err e))
+             ((res/Ok res-pair)
+              (let* ((addr-ttl (car res-pair))
+                     (eff-ttl (cdr addr-ttl))
+                     (ev-final (cdr res-pair)))
+                (res/Ok (cons (DnsAnsPositive (dns/dns-name-format (dns/dns-name-canonical cur))
+                                              (car addr-ttl) eff-ttl
+                                              (os-net-dns-cache-ttl eff-ttl) hops)
+                              ev-final)))))))
+        (is-nxdomain (res/Ok (cons (DnsAnsNxDomain) ev)))
+        (t (res/Ok (cons (DnsAnsNoData (dns/dns-name-format (dns/dns-name-canonical cur))) ev))))))
+
+  ;; Validate raw DNS response for want-qtype retaining per-RR DnsChainTtlEvidence (v3 Section 6.3).
+  (def os-net-dns-validate-outcome-with-ev-v3 ((wire str) (qname str) (want-qtype i64) (check-id bool)
+                                               (expected-id i64) (max-bytes i64)
+                                               (v6-norm-fn (? (fn (str) i64))))
+    -> (res/Result (pair DnsQueryOutcome DnsChainTtlEvidence) str)
+    (cond
+      ((and (not (fx= want-qtype 1)) (not (fx= want-qtype 28))) (res/Err "ERR_ARG"))
+      ((and (fx= want-qtype 28) (null v6-norm-fn)) (res/Err "ERR_NOSYS"))
+      (t
+       (match (parse-nonroot-qname qname)
+         ((res/Err e) (res/Err e))
+         ((res/Ok qname-dn)
+          (match (checked-dns-decode wire max-bytes)
+            ((res/Err e) (res/Err e))
+            ((res/Ok msg)
+             (let ((hdr (dns/dnsmessage-header msg)))
+               (cond
+                 ((not (header-ok-p hdr check-id expected-id)) (res/Err (abi/net-err-proto)))
+                 ((msg-has-opt-p msg) (res/Err (abi/net-err-proto)))
+                 ((not (question-ok-qtype-p (dns/dnsmessage-questions msg) qname-dn want-qtype))
+                  (res/Err (abi/net-err-proto)))
+                 (t (walk-outcome-chain-ev-v3 (dns/dnsmessage-answers msg) qname-dn (list qname-dn)
+                                              want-qtype 0 -1 (os-net-dns-ttl-evidence-empty)
+                                              (fx= (dns/dnsheader-rcode hdr)
+                                                   (dns/dns-rcode-nxdomain))
+                                              v6-norm-fn)))))))))))
+
+  ;; Validate a DoH response (4,096 B cap, ID unchecked) retaining per-RR DnsChainTtlEvidence.
+  (def os-net-dns-validate-doh-with-ev ((wire str) (qname str) (want-qtype i64)
+                                        (v6-norm-fn (? (fn (str) i64))))
+    -> (res/Result (pair DnsQueryOutcome DnsChainTtlEvidence) str)
+    (os-net-dns-validate-outcome-with-ev-v3 wire qname want-qtype nil 0
+                                            (os-net-dns-doh-max-bytes) v6-norm-fn)))

@@ -298,121 +298,22 @@ theorem inv_init : Inv St.init := by
 
 /-- Every faithful step preserves `Inv`. -/
 theorem inv_step {s s' : St} {a : Act} (hi : Inv s) (h : exec .faithful s a = some s') : Inv s' := by
-  obtain ⟨i1, i2, i3, i4, i5, i6, i7, i8, i9, i10, i11, i12, i13, i14, i15, i16⟩ := hi
-  cases a with
-  | detach big =>
-    simp only [exec] at h; split at h
-    · cases h; constructor <;> simp_all [InFlight]
-    · cases h
-  | submit =>
-    simp only [exec] at h; split at h
-    · cases h; constructor <;> simp_all [InFlight]
-    · cases h
-  | consume =>
-    simp only [exec] at h; split at h
-    · cases h; constructor <;> simp_all [InFlight]
-    · cases h
-  | park =>
-    simp only [exec] at h; split at h
-    · cases h; constructor <;> simp_all [InFlight]
-    · cases h
-  | pick w =>
-    simp only [exec] at h; split at h
-    · cases h; constructor <;> simp_all [InFlight]
-    · cases h
-  | pickCancel w =>
-    simp only [exec] at h; split at h
-    · cases h; constructor <;> simp_all [InFlight]
-    · cases h
-  | defer w =>
-    simp only [exec] at h; split at h
-    · cases h; constructor <;> simp_all [InFlight]
-    · cases h
-  | pickDeferred w =>
-    simp only [exec] at h; split at h
-    · cases h; constructor <;> simp_all [InFlight]
-    · cases h
-  | pubChild w pid =>
-    simp only [exec] at h; split at h
-    · rename_i hc; obtain ⟨_, h2, _, _⟩ := hc; cases h
-      have hp1 : pid ≠ 1 := by omega
-      cases hk : s.killed
-      · constructor <;> simp_all [InFlight]
-      · constructor <;> simp_all [InFlight]
-    · cases h
-  | unpubChild w =>
-    simp only [exec] at h; split at h
-    · rename_i hc; obtain ⟨hl, hd⟩ := hc; cases h
-      have hf := i1 (by rw [hl]; trivial)
-      have hne : s.act ≠ .returned := fun e => by have := (i8 e).2.2.2; rw [hl] at this; cases this
-      refine ⟨fun _ => ⟨hf.1, by simp, hf.2.2⟩, ?_, ?_, ?_, ?_, ?_, ?_, ?_, i9, i10, i11, i12, i13, ?_, i15, i16⟩
-      · simp [hl]
-      · simp [hl]
-      · intro hu; rw [i4 hu] at hl; cases hl
-      · intro h1; simp at h1
-      · intro h1; exact i6 h1
-      · intro h1; exact i7 h1
-      · intro h1; exact absurd h1 hne
-      · intro h1; have := i14 h1; omega
-    · cases h
-  | complete w =>
-    simp only [exec] at h; split at h
-    · cases h; constructor <;> simp_all [InFlight]
-    · cases h
-  | deliver =>
-    simp only [exec] at h; split at h
-    · rename_i ho; cases h
-      have hd := i14 ho
-      have hl := i2.mpr hd
-      have hnf : ¬ InFlight s.loc := by rw [hl]; simp [InFlight]
-      by_cases hw : s.act = .waiting
-      · have hw6 := i6 hw
-        simp only [hw, ↓reduceIte]
-        refine ⟨fun h1 => absurd h1 hnf, i2, ?_, ?_, ?_, ?_, ?_, ?_, ?_, i10, i11, i12, i13, ?_, i15, ?_⟩
-        · intro h1; rw [hl] at h1; cases h1
-        · intro h1; cases h1
-        · intro h1; exact i5 h1
-        · intro h1; cases h1
-        · intro _; exact ⟨hw6.2.1, hw6.2.2, hw6.1⟩
-        · intro h1; cases h1
-        · intro h1; cases h1
-        · intro h1; cases h1
-        · intro h1; rw [hw6.2.1] at h1; cases h1
-      · simp only [hw, ↓reduceIte]
-        refine ⟨fun h1 => absurd h1 hnf, i2, ?_, i4, i5, i6, i7, i8, i9, i10, i11, i12, i13, ?_, i15, i16⟩
-        · intro h1; rw [hl] at h1; cases h1
-        · intro h1; cases h1
-    · cases h
-  | ret =>
-    simp only [exec] at h; split at h
-    · rename_i hc; obtain ⟨ha, hd⟩ := hc; cases h
-      have hl := i2.mpr hd
-      refine ⟨(fun h1 => by rw [hl] at h1; cases h1), i2, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, i12, i13, i14, i15, ?_⟩
-      · intro h1; rw [hl] at h1; cases h1
-      · intro h1; cases h1
-      · intro h1; exact i5 h1
-      · intro h1; cases h1
-      · intro h1; cases h1
-      · intro _; refine ⟨rfl, rfl, ?_, hl⟩; split <;> simp_all
-      · intro h1; cases h1
-      · intro h1; cases h1
-      · intro h1; split at h1 <;> simp_all
-      · intro _; rfl
-    · cases h
-  | forceExit =>
-    simp only [exec] at h; split at h
-    · have h' : s' = { s with
-          killed := true,
-          killLog := if s.tcSlot = true ∧ 1 < s.done then s.done :: s.killLog else s.killLog } := by
-        simp at h; exact h.symm
-      subst h'
-      refine ⟨i1, i2, i3, i4, i5, i6, i7, i8, i9, i10, i11, i12, ?_, i14, fun _ => rfl, i16⟩
-      intro p hp; split at hp
-      · rename_i hc; simp at hp; rcases hp with hp | hp
-        · subst hp; exact hc.2
-        · exact i13 p hp
-      · exact i13 p hp
-    · cases h
+  cases a
+  case consume => simp only [exec] at h; split at h <;> cases h; exact { hi with }
+  case forceExit =>
+    simp only [exec] at h; split at h <;> simp at h; subst h
+    refine { hi with kills := fun p hp => ?_, cancel := fun _ => rfl }
+    split at hp <;> rename_i hc
+    . exact (List.mem_cons.mp hp).elim (fun e => by rw [e]; exact hc.2) (hi.kills p)
+    . exact hi.kills p hp
+  case pubChild w pid =>
+    cases hi; simp only [exec] at h; split at h <;> (try cases h)
+    have : Not (pid = 1) := by omega
+    cases hk : s.killed <;> simp_all [InFlight] <;> constructor <;> simp_all [InFlight]
+  all_goals cases hi; simp only [exec] at h; split at h <;> (try cases h)
+  case deliver => cases ha : s.act <;> simp_all [InFlight] <;> constructor <;> simp_all [InFlight]
+  case ret => by_cases hb : s.buf = .mmap <;> simp_all [InFlight] <;> constructor <;> simp_all [InFlight]
+  all_goals simp_all [InFlight] <;> constructor <;> simp_all [InFlight]
 
 /-- Every reachable faithful state satisfies `Inv`. -/
 theorem reachable_inv {s : St} (h : Reachable .faithful s) : Inv s := by
@@ -425,14 +326,10 @@ theorem run_reachable {m : Mut} {s : St} (hs : Reachable m s) :
     ∀ (acts : List Act) {s' : St}, run m s acts = some s' → Reachable m s' := by
   intro acts
   induction acts generalizing s with
-  | nil => intro s' h; simp [run] at h; subst h; exact hs
+  | nil => intro s' h; cases h; exact hs
   | cons a as ih =>
-    intro s' h
-    simp only [run] at h
-    split at h
-    · rename_i s1 h1
-      exact ih (Reachable.step hs ⟨a, h1⟩) h
-    · cases h
+    intro s' h; simp only [run] at h; split at h <;>
+      first | exact ih (Reachable.step hs (Exists.intro a (by assumption))) h | cases h
 
 /-- Zero UAF: an in-flight job's frame is live in every reachable state. -/
 theorem zero_uaf {s : St} (h : Reachable .faithful s) : ZeroUafInv s :=
@@ -451,9 +348,7 @@ theorem waiting_frame_live {s : St} (h : Reachable .faithful s) (hw : s.act = .w
     its frame (the dirty job still finishes first). -/
 theorem killed_waiting_keeps_frame {s s' : St} (h : exec .faithful s .forceExit = some s')
     (hw : s.act = .waiting) : s'.act = .waiting ∧ s'.frame = s.frame ∧ s'.killed = true := by
-  simp only [exec] at h; split at h
-  · simp at h; subst h; exact ⟨hw, rfl, rfl⟩
-  · cases h
+  simp [exec, live, hw] at h; subst h; simp
 
 /-- The only way out of `ST_WAITING_IO` is the wake that follows `job+120 = 1`. -/
 theorem leave_waiting_only_deliver {s s' : St} {a : Act} (hr : Reachable .faithful s)
@@ -464,9 +359,7 @@ theorem leave_waiting_only_deliver {s s' : St} {a : Act} (hr : Reachable .faithf
 
 /-- The wrapper returns (and pops the frame) only from the caller loop with `job+120 = 1`. -/
 theorem ret_requires_done {m : Mut} {s s' : St} (h : exec m s .ret = some s') : s.done = 1 ∧ s.act = .loop := by
-  simp only [exec] at h; split at h
-  · rename_i hc; exact ⟨hc.2, hc.1⟩
-  · cases h
+  simp only [exec] at h; split at h <;> simp_all
 
 /-- After `job+120 = 1` no worker step that touches the job is enabled. -/
 theorem done_disables_worker {s : St} (hr : Reachable .faithful s) (hd : s.done = 1) (w : Nat) (pid : Int) :
@@ -483,9 +376,7 @@ theorem defer_releases_worker {m : Mut} {s s' : St} {w : Nat} (h : exec m s (.de
     (pid : Int) :
     exec m s' (.complete v) = none ∧ exec m s' (.defer v) = none ∧ exec m s' (.pubChild v pid) = none ∧
     exec m s' (.unpubChild v) = none ∧ s'.done = -1 := by
-  simp only [exec] at h; split at h
-  · rename_i hc; cases h; simp [exec, hc.2.1]
-  · cases h
+  simp only [exec] at h; split at h <;> cases h; rename_i hc; simp [exec, hc.2.1]
 
 /-- The `job+120` sentinels are pairwise disjoint: `-1` (running or requeued), `0` (queued) and `1`
     (done) never pass the `child_pid > 1` kill test, and only `1` ends the caller loop. -/
@@ -529,9 +420,7 @@ theorem returned_no_leak {s : St} (hr : Reachable .faithful s) (h : s.act = .ret
 /-- The return path unmaps a mapped detached copy (`rt_acr_dio_free_buf`) and clears the TC slot. -/
 theorem mmap_freed_on_return {m : Mut} {s s' : St} (h : exec m s .ret = some s') (hb : s.buf = .mmap) :
     s'.buf = .freed ∧ s'.tcSlot = false := by
-  simp only [exec] at h; split at h
-  · cases h; simp
-  · cases h
+  simp only [exec] at h; split at h <;> cases h; simp
 
 /-- No job argument is a per-actor heap pointer: workers only dereference detached copies. -/
 theorem no_heap_args {s : St} (hr : Reachable .faithful s) : ∀ a ∈ s.args, a ≠ .heap :=
@@ -598,47 +487,29 @@ private theorem roundPage_ge (x : Nat) : x ≤ roundPage x ∧ roundPage x % 409
 /-- A mapped path copy holds the string and its NUL terminator in whole pages. -/
 theorem detachCstr_cap {slen cap : Nat} {nul ok : Bool} (h : detachCstr slen nul ok = (.mapped, cap)) :
     slen + 1 ≤ cap ∧ cap % 4096 = 0 ∧ 4096 ≤ slen := by
-  unfold detachCstr at h
-  split at h
-  · cases h
-  · split at h
-    · cases h
-    · split at h
-      · cases h; have := roundPage_ge (slen + 1); exact ⟨this.1, this.2, by omega⟩
-      · cases h
+  unfold detachCstr at h; repeat' split at h
+  all_goals cases h
+  have := roundPage_ge (slen + 1); exact And.intro this.1 (And.intro this.2 (by omega))
 
 /-- A mapped data copy holds the payload in whole pages. -/
 theorem detachBytes_cap {dlen cap : Nat} {ok : Bool} (h : detachBytes dlen ok = (.mapped, cap)) :
     dlen ≤ cap ∧ cap % 4096 = 0 ∧ 4096 < dlen := by
-  unfold detachBytes at h
-  split at h
-  · cases h
-  · split at h
-    · cases h; have := roundPage_ge dlen; exact ⟨this.1, this.2, by omega⟩
-    · cases h
+  unfold detachBytes at h; repeat' split at h
+  all_goals cases h
+  have := roundPage_ge dlen; exact And.intro this.1 (And.intro this.2 (by omega))
 
 /-- `rt_acr_dio_free_buf` unmaps exactly the mapped copies of `rt_acr_dio_detach_cstr`: never the stack
     scratch, never a failed copy, never a mapping twice per detach. -/
 theorem free_pairs_detach (slen : Nat) (nul ok : Bool) :
     freeBuf (detachCstr slen nul ok) = true ↔ (detachCstr slen nul ok).1 = .mapped := by
-  unfold detachCstr freeBuf
-  split
-  · simp
-  · split
-    · simp
-    · split
-      · simp; have := roundPage_ge (slen + 1); omega
-      · simp
+  have := roundPage_ge (slen + 1)
+  unfold detachCstr freeBuf; (repeat' split) <;> simp <;> omega
 
 /-- The same pairing for `rt_acr_dio_detach_bytes`. -/
 theorem free_pairs_detach_bytes (dlen : Nat) (ok : Bool) :
     freeBuf (detachBytes dlen ok) = true ↔ (detachBytes dlen ok).1 = .mapped := by
-  unfold detachBytes freeBuf
-  split
-  · simp
-  · split
-    · simp; have := roundPage_ge dlen; omega
-    · simp
+  have := roundPage_ge dlen
+  unfold detachBytes freeBuf; (repeat' split) <;> simp <;> omega
 
 /-- A concrete successful `run` from `St.init` yields a reachable state with the projected observation. -/
 private theorem run_obs {α : Type} {m : Mut} (acts : List Act) (f : St → α) {a : α}
@@ -866,14 +737,8 @@ theorem offload_iff_ewouldblock (stock : Int → Int → Int) {act : Nat} {fdv o
     (h : Offloadable act opw) :
     (∃ fd op, ioFdFlock stock act fdv opw = .offload fd op) ↔ stock fdv (opw + 32) = fix EWOULDBLOCK := by
   unfold Offloadable fix LOCK_SH LOCK_EX at h
-  have : ¬ (act = 0 ∨ (opw ≠ 8 ∧ opw ≠ 16)) := by omega
-  unfold ioFdFlock
-  simp only [this, ↓reduceIte]
-  constructor
-  · rintro ⟨fd, op, h1⟩; split at h1
-    · cases h1
-    · rename_i hc; exact Classical.byContradiction (fun hn => hc hn)
-  · intro h1; exact ⟨untag fdv, untag (opw + 32), by simp [h1]⟩
+  have : Not (act = 0 \/ (Not (opw = 8) /\ Not (opw = 16))) := by omega
+  unfold ioFdFlock; by_cases hp : stock fdv (opw + 32) = fix EWOULDBLOCK <;> simp [this, hp]
 
 /-- Any other probe result (success, `-EBADF`, a capability error) is returned as the stock result. -/
 theorem probe_passthrough (stock : Int → Int → Int) {act : Nat} {fdv opw : Int} (h : Offloadable act opw)
@@ -889,17 +754,10 @@ theorem probe_passthrough (stock : Int → Int → Int) {act : Nat} {fdv opw : I
 theorem offload_args (stock : Int → Int → Int) {act : Nat} {fdv opw fd op : Int}
     (h : ioFdFlock stock act fdv opw = .offload fd op) :
     act ≠ 0 ∧ fd = untag fdv ∧ (op = LOCK_SH + LOCK_NB ∨ op = LOCK_EX + LOCK_NB) ∧ op ≠ LOCK_UN := by
-  unfold ioFdFlock at h
-  split at h
-  · cases h
-  · rename_i hc
-    simp only at h; split at h
-    · cases h
-    · cases h
-      have hact : act ≠ 0 := by omega
-      have hw : opw = 8 ∨ opw = 16 := by omega
-      refine ⟨hact, rfl, ?_⟩
-      rcases hw with rfl | rfl <;> decide
+  unfold ioFdFlock at h; split at h; cases h
+  simp only at h; split at h <;> cases h
+  rename_i hc _; have hw : opw = 8 \/ opw = 16 := by omega
+  refine And.intro (by omega) (And.intro rfl ?_); rcases hw with rfl | rfl <;> decide
 
 /-- The untagged fd re-tags to the original fixnum word. -/
 theorem fd_untag {fdv : Int} (h : fdv % 8 = 0) : fix (untag fdv) = fdv := by
@@ -963,24 +821,12 @@ theorem flockWait_calls_snapshot (lib : Bool) (dev ino : Nat) (op : Int) :
   induction envs with
   | nil => simp [flockWait]
   | cons e es ih =>
-    intro c hc
-    simp only [flockWait] at hc
-    split at hc
-    · simp at hc
-    · split at hc
-      · simp at hc
-      · split at hc
-        · simp at hc
-        · rename_i d i _
-          split at hc
-          · simp at hc
-          · rename_i hn
-            have hd : d = dev ∧ i = ino := by simp at hn; omega
-            split at hc
-            · simp at hc; rcases hc with hc | hc
-              · subst hc; exact ⟨hd.1, hd.2, rfl⟩
-              · exact ih c hc
-            · simp at hc; subst hc; exact ⟨hd.1, hd.2, rfl⟩
+    intro c hc; simp only [flockWait] at hc
+    (repeat' split at hc) <;> simp at hc <;> rename_i hn _ <;> simp at hn
+    . rcases hc with hc | hc
+      . subst hc; simp_all
+      . exact ih c hc
+    . subst hc; simp_all
 
 /-- A closed or reused fd naming another inode returns `-EBADF` without calling `flock`. -/
 theorem flockWait_reuse_ebadf (lib : Bool) {dev ino : Nat} (op : Int) {e : Env} (es : List Env)
@@ -988,15 +834,8 @@ theorem flockWait_reuse_ebadf (lib : Bool) {dev ino : Nat} (op : Int) {e : Env} 
     flockWait true lib dev ino op (e :: es) = (EBADF, []) := by
   simp only [flockWait, hc, Bool.false_eq_true, ↓reduceIte, hs]
   split
-  · rfl
-  · rename_i d i hcur'
-    have : d ≠ dev ∨ i ≠ ino := by
-      by_cases h1 : d = dev
-      · by_cases h2 : i = ino
-        · subst h1; subst h2; exact absurd hcur' hcur
-        · exact Or.inr h2
-      · exact Or.inl h1
-    simp [this]
+  . rfl
+  . rename_i d i hcur'; rw [hcur'] at hcur; by_cases h1 : d = dev <;> simp_all
 
 /-- A killed waiter stops with `-ECANCELED` and issues no call (in particular no `LOCK_UN`). -/
 theorem flockWait_cancel (check lib : Bool) (dev ino : Nat) (op : Int) {e : Env} (es : List Env)
@@ -1014,19 +853,7 @@ theorem flockWait_calls_le (check lib : Bool) (dev ino : Nat) (op : Int) :
   intro envs
   induction envs with
   | nil => simp [flockWait]
-  | cons e es ih =>
-    simp only [flockWait]
-    split
-    · simp
-    · split
-      · simp
-      · split
-        · simp
-        · split
-          · simp
-          · split
-            · simp; omega
-            · simp
+  | cons e es ih => simp only [flockWait]; (repeat' split) <;> simp [ih]
 
 /-- `-EINTR` is never returned: it only describes a loop still running, every iteration a retried call. -/
 theorem flockWait_eintr_only_fuel (check lib : Bool) (dev ino : Nat) (op : Int) :
@@ -1035,19 +862,7 @@ theorem flockWait_eintr_only_fuel (check lib : Bool) (dev ino : Nat) (op : Int) 
   intro envs
   induction envs with
   | nil => intro _; simp [flockWait]
-  | cons e es ih =>
-    simp only [flockWait]
-    split
-    · simp [ECANCELED, EINTR]
-    · split
-      · simp [ECANCELED, EINTR]
-      · split
-        · simp [EBADF, EINTR]
-        · split
-          · simp [EBADF, EINTR]
-          · split
-            · intro h; simp at h ⊢; exact ih h
-            · rename_i hr; intro h; exact absurd h hr
+  | cons e es ih => simp only [flockWait]; (repeat' split) <;> simp_all [ECANCELED, EBADF, EINTR]
 
 /-- A job is deferred iff it is a slow-lane OP 23 that returned `-EWOULDBLOCK`. -/
 theorem afterExec_defer_iff (lane op : Nat) (res : Int) :
@@ -1487,50 +1302,25 @@ theorem retryHead_none {sh lg : List (Job × Nat)} :
 theorem retryHead_some {sh lg : List (Job × Nat)} {j : Job} {dl : Nat} {t : Tier}
     (h : retryHead sh lg = some (j, dl, t)) :
     (t = .short ∧ sh.head? = some (j, dl)) ∨ (t = .long ∧ lg.head? = some (j, dl)) := by
-  cases sh <;> cases lg <;> simp [retryHead] at h
-  · rename_i b l; obtain ⟨h1, h2, h3⟩ := h; subst h3; right; simp [← h1, ← h2]
-  · rename_i a l; obtain ⟨h1, h2, h3⟩ := h; subst h3; left; simp [← h1, ← h2]
-  · rename_i a l b l'
-    split at h <;> simp at h <;> obtain ⟨h1, h2, h3⟩ := h <;> subst h3
-    · left; simp [← h1, ← h2]
-    · right; simp [← h1, ← h2]
+  cases sh <;> cases lg <;> simp only [retryHead] at h <;> (try split at h) <;> simp at h <;>
+    (rw [<- h.1, <- h.2.1, <- h.2.2]; simp)
 
 /-- Another worker never drains or arms the retry timer while worker `w` is eligible. -/
 theorem elig_no_others {n : Nat} {s : St} {w v : Nat} (hi : Inv n s) (he : elig .faithful s.owner w)
     (hv : v < n) (hvw : v ≠ w) : (s.ph v).drains = false ∧ (s.ph v).timer = false := by
-  rw [elig_f] at he
-  constructor
-  · cases hd : (s.ph v).drains
-    · rfl
-    · have := hi.drains v hv hd
-      have := tok_pos v
-      rcases he with h | h | h
-      · omega
-      · exact absurd (tok_inj (by omega)) hvw
-      · have := tok_pos w; omega
-  · cases hd : (s.ph v).timer
-    · rfl
-    · have := hi.timer v hv hd
-      have := tok_pos v
-      rcases he with h | h | h
-      · omega
-      · have := tok_pos w; omega
-      · exact absurd (tok_inj (by omega)) hvw
+  rw [elig_f] at he; unfold tok at he
+  constructor <;> refine Bool.eq_false_iff.mpr fun hd => ?_
+  . have := hi.drains v hv hd; unfold tok at this; omega
+  . have := hi.timer v hv hd; unfold tok at this; omega
 
 /-- No candidate means the worker is ineligible or nothing is deferred. -/
 private theorem firstOf_none_f {n : Nat} {s : St} {w : Nat} (hi : Inv n s)
     (h : firstOf .faithful s w = none) : ¬ elig .faithful s.owner w ∨ s.deferred = 0 := by
-  unfold firstOf at h
-  split at h
-  · rename_i hc
-    rw [retryHead_none] at h
-    have := hi.dcnt; rw [h.1, h.2] at this; simp at this; exact absurd this hc.2
-  · rename_i hc
-    by_cases he : elig .faithful s.owner w
-    · right; by_cases hd : s.deferred = 0
-      · exact hd
-      · exact absurd ⟨he, hd⟩ hc
-    · left; exact he
+  unfold firstOf at h; split at h
+  . rw [retryHead_none] at h; have := hi.dcnt; simp [h.1, h.2] at this; exact Or.inr this
+  . rename_i hc
+    exact if he : elig .faithful s.owner w then
+      Or.inr (Decidable.byContradiction fun hd => hc (And.intro he hd)) else Or.inl he
 
 /-- Faithful form of `own0`. -/
 private theorem own0_f (s : St) (w : Nat) :
@@ -1562,22 +1352,18 @@ private theorem inv_ph {n : Nat} {s : St} (ph' : Nat → Ph) (dl : List (Nat × 
       (∃ v, v < n ∧ ((ph' v).isIdle = true ∨ (ph' v).owed = true)) ∨
       (∀ w, w < n → (ph' w).waitUntimed = false)) :
     Inv n { s with ph := ph', doneLog := dl } := by
-  refine ⟨hi.qcnt, hi.dcnt, hi.sortS, hi.sortL, hi.boundS, hi.boundL, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, hB, ?_⟩
-  · intro w hw h; exact hi.drains w hw ((hok w hw).drains h)
-  · intro w hw h; exact hi.timer w hw ((hok w hw).timer h)
-  · intro h; obtain ⟨w, hw, ho, hp⟩ := hi.pos h; exact ⟨w, hw, ho, (hok w hw).posW hp⟩
-  · intro h; obtain ⟨w, hw, ho, hp⟩ := hi.neg h; exact ⟨w, hw, ho, (hok w hw).negW hp⟩
-  · intro w hw; exact (hok w hw).tmr (hi.tmr w hw)
-  · intro w hw; exact (hok w hw).seq (hi.seq w hw)
-  · intro w hw; exact (hok w hw).stp (hi.stp w hw)
-  · intro ho hd
-    rcases hi.invA ho hd with ⟨v, hv, hid⟩ | hf
-    · exact Or.inl ⟨v, hv, (hok v hv).idle hid⟩
-    · right; intro w hw
-      cases h : (ph' w).preFresh s.qft
-      · rfl
-      · have := hf w hw; rw [(hok w hw).fresh h] at this; cases this
-  · intro hall; apply hi.exitAll; intro w hw; exact (hok w hw).exit (hall w hw)
+  refine { hi with
+    drains := fun w hw h => hi.drains w hw ((hok w hw).drains h)
+    timer := fun w hw h => hi.timer w hw ((hok w hw).timer h)
+    pos := fun h => (hi.pos h).imp fun w hw => And.intro hw.1 (And.intro hw.2.1 ((hok w hw.1).posW hw.2.2))
+    neg := fun h => (hi.neg h).imp fun w hw => And.intro hw.1 (And.intro hw.2.1 ((hok w hw.1).negW hw.2.2))
+    tmr := fun w hw => (hok w hw).tmr (hi.tmr w hw)
+    seq := fun w hw => (hok w hw).seq (hi.seq w hw)
+    stp := fun w hw => (hok w hw).stp (hi.stp w hw)
+    invA := fun ho hd => (hi.invA ho hd).imp (fun e => e.imp fun v hv => And.intro hv.1 ((hok v hv.1).idle hv.2))
+      fun hf w hw => Bool.eq_false_iff.mpr fun h => by have := (hok w hw).fresh h; rw [hf w hw] at this; cases this
+    invB := hB
+    exitAll := fun hall => hi.exitAll fun w hw => (hok w hw).exit (hall w hw) }
 
 /-- The second no-stranding clause survives a phase-only step that creates in-kernel waiters only from
     fresh snapshots and keeps idle or owing workers. -/
@@ -1591,29 +1377,29 @@ private theorem invB_ph {n : Nat} {s : St} (ph' : Nat → Ph) (hi : Inv n s)
       (∃ v, v < n ∧ ((ph' v).isIdle = true ∨ (ph' v).owed = true)) ∨
       (∀ w, w < n → (ph' w).waitUntimed = false) := by
   intro ho hd
-  rcases hi.invB ho hd with ⟨v, hv, h⟩ | hB
-  · exact Or.inl ⟨v, hv, hio v hv h⟩
-  · rcases hi.invA ho hd with ⟨v, hv, h⟩ | hA
-    · exact Or.inl ⟨v, hv, Or.inl ((hok v hv).idle h)⟩
-    · right; intro w hw
-      cases h : (ph' w).waitUntimed
-      · rfl
-      · rcases hwu w hw h with h1 | h1
-        · rw [hB w hw] at h1; cases h1
-        · rw [hA w hw] at h1; cases h1
+  refine (hi.invB ho hd).elim (fun e => Or.inl (e.imp fun v hv => And.intro hv.1 (hio v hv.1 hv.2))) fun hB => ?_
+  refine (hi.invA ho hd).elim (fun e => Or.inl (e.imp fun v hv => And.intro hv.1 (Or.inl ((hok v hv.1).idle hv.2))))
+    fun hA => Or.inr fun w hw => Bool.eq_false_iff.mpr fun h => ?_
+  rcases hwu w hw h with h1 | h1
+  . rw [hB w hw] at h1; cases h1
+  . rw [hA w hw] at h1; cases h1
 
 /-- Returning a worker to its loop head meets every obligation. -/
 private theorem phok_to_idle (q : Nat) (st : Bool) (p : Ph) : PhOk q st p .idle := by
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;>
     simp [Ph.drains, Ph.timer, Ph.isIdle, Ph.preFresh, Ph.isExited, TimerOk, SeqOk, StopOk]
 
+-- A clause that holds at the updated worker and at every other worker holds after a one-worker update.
+private theorem upd_cases {n w : Nat} {ph : Nat -> Ph} {p : Ph} (P : Nat -> Ph -> Prop) (h1 : P w p)
+    (h2 : forall v, v < n -> Not (v = w) -> P v (ph v)) : forall v, v < n -> P v (upd ph w p v) := by
+  intro v hv; by_cases e : v = w
+  . subst e; rw [upd_same]; exact h1
+  . rw [upd_other _ _ e]; exact h2 v hv e
+
 /-- A single-worker update meets the obligations of every worker. -/
 private theorem phok_upd {n q : Nat} {st : Bool} {ph : Nat → Ph} {w : Nat} {p' : Ph}
     (h : PhOk q st (ph w) p') : ∀ v, v < n → PhOk q st (ph v) (upd ph w p' v) := by
-  intro v _
-  by_cases hv : v = w
-  · subst hv; rw [upd_same]; exact h
-  · rw [upd_other _ _ hv]; exact PhOk.refl _ _ _
+  exact upd_cases (fun v p => PhOk q st (ph v) p) h fun _ _ _ => PhOk.refl _ _ _
 
 /-- Updating `owed` or `blocked` of a running job meets every obligation. -/
 private theorem phok_run (q : Nat) (st : Bool) (r : Run) (r' : Run) (hd : r'.fromDef = r.fromDef)
@@ -1643,24 +1429,18 @@ private theorem io_upd {ph : Nat → Ph} {w : Nat} {p' : Ph}
 theorem inv_futexWait {n : Nat} {s : St} {w seq : Nat} {t : Timer} (hi : Inv n s)
     (hp : s.ph w = .preWait seq t) :
     Inv n { s with ph := upd s.ph w (if seq = s.qft then .waiting t else .idle) } := by
-  have hok : PhOk s.qft s.stopping (s.ph w) (if seq = s.qft then .waiting t else .idle) := by
-    rw [hp]; split
-    · refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> cases t <;>
+  split
+  . rename_i heq; subst heq
+    have hok : PhOk s.qft s.stopping (s.ph w) (.waiting t) := by
+      rw [hp]; constructor <;> cases t <;>
         simp [Ph.drains, Ph.timer, Ph.isIdle, Ph.preFresh, Ph.isExited, TimerOk, SeqOk, StopOk]
-    · exact phok_to_idle _ _ _
-  have := inv_ph (upd s.ph w (if seq = s.qft then .waiting t else .idle)) s.doneLog hi (phok_upd hok)
-    (invB_ph _ hi (phok_upd hok) ?_ ?_)
-  · exact this
-  · intro v _ h
-    by_cases hv : v = w
-    · subst hv; rw [upd_same] at h; rw [hp]
-      split at h
-      · rename_i heq; cases t <;> simp [Ph.waitUntimed, Ph.preFresh, heq] at h ⊢
-      · simp [Ph.waitUntimed] at h
-    · rw [upd_other _ _ hv] at h; exact Or.inl h
-  · intro v _ h
-    apply io_upd _ v h
-    rw [hp]; simp [Ph.isIdle, Ph.owed]
+    exact inv_ph _ s.doneLog hi (phok_upd hok) (invB_ph _ hi (phok_upd hok)
+      (upd_cases (fun v p => p.waitUntimed = true -> (s.ph v).waitUntimed = true \/ (s.ph v).preFresh s.qft = true)
+        (by rw [hp]; cases t <;> simp [Ph.waitUntimed, Ph.preFresh]) fun _ _ _ h => Or.inl h)
+      (fun v _ h => io_upd (by rw [hp]; simp [Ph.isIdle, Ph.owed]) v h))
+  . have hok := phok_upd (n := n) (ph := s.ph) (w := w) (phok_to_idle s.qft s.stopping (s.ph w))
+    exact inv_ph _ s.doneLog hi hok (invB_ph _ hi hok (fun v _ => waitU_upd s.qft (by rfl) v)
+      (fun v _ h => io_upd (fun _ => Or.inl rfl) v h))
 
 /-- Moving one worker to `idle` (timeout, completion) preserves the invariant. -/
 theorem inv_to_idle {n : Nat} {s : St} {w : Nat} (dl : List (Nat × Int)) (hi : Inv n s) :
@@ -1684,44 +1464,33 @@ private theorem wakeOne_some {n : Nat} {s s' : St} {v : Option Nat} (h : wakeOne
     (s' = s ∧ ∀ u, u < n → isWaiting (s.ph u) = false) := by
   cases v with
   | some u =>
-    simp only [wakeOne] at h; split at h
-    · rename_i hc; simp at h; exact Or.inl ⟨u, hc.1, hc.2, h.symm⟩
-    · cases h
+    simp only [wakeOne] at h; split at h <;> cases h; rename_i hc
+    exact Or.inl (Exists.intro u (And.intro hc.1 (And.intro hc.2 rfl)))
   | none =>
-    simp only [wakeOne] at h; split at h
-    · rename_i hc; simp at h
-      right; refine ⟨h.symm, ?_⟩
-      intro u hu
-      have := (List.all_eq_true.mp hc) u (List.mem_range.mpr hu)
-      simpa using this
-    · cases h
+    simp only [wakeOne] at h; split at h <;> cases h; rename_i hc
+    exact Or.inr (And.intro rfl fun u hu => by simpa using (List.all_eq_true.mp hc) u (List.mem_range.mpr hu))
+
+-- A worker that is not in a kernel wait is not in an untimed one.
+private theorem waitU_of {p : Ph} (h : isWaiting p = false) : p.waitUntimed = false := by
+  cases p <;> simp_all [isWaiting, Ph.waitUntimed]
 
 /-- `doWake`: the deferred `FUTEX_WAKE` after a handoff clears the owed flag and wakes one waiter. -/
 theorem inv_doWake {n : Nat} {s s' : St} {w : Nat} {r : Run} {v : Option Nat} (hi : Inv n s)
     (hw : w < n) (hp : s.ph w = .running r)
     (h : wakeOne n { s with ph := upd s.ph w (.running { r with owed := false }) } v = some s') :
     Inv n s' := by
-  have h0 : PhOk s.qft s.stopping (s.ph w) (.running { r with owed := false }) := by
-    rw [hp]; exact phok_run _ _ _ _ rfl rfl
-  have hok1 := phok_upd (n := n) h0
-  rcases wakeOne_some h with ⟨u, hu, huw, rfl⟩ | ⟨rfl, hall⟩
-  · have huw' : u ≠ w := by
-      intro e; subst e; simp [upd, isWaiting] at huw
-    have hok : ∀ x, x < n → PhOk s.qft s.stopping (s.ph x)
-        (upd (upd s.ph w (.running { r with owed := false })) u .idle x) := by
-      intro x hx
-      by_cases hxu : x = u
-      · subst hxu; rw [upd_same]; exact phok_to_idle _ _ _
-      · rw [upd_other _ _ hxu]; exact hok1 x hx
-    have := inv_ph (upd (upd s.ph w (.running { r with owed := false })) u .idle) s.doneLog hi hok
-      (fun _ _ => Or.inl ⟨u, hu, Or.inl (by rw [upd_same]; rfl)⟩)
-    exact this
-  · have := inv_ph (upd s.ph w (.running { r with owed := false })) s.doneLog hi hok1
-      (fun _ _ => Or.inr (fun x hx => by
-        have := hall x hx
-        cases hq : upd s.ph w (.running { r with owed := false }) x <;>
-          simp_all [Ph.waitUntimed, isWaiting]))
-    exact this
+  have _ := hw
+  have hok1 := phok_upd (n := n) (show PhOk s.qft s.stopping (s.ph w) (.running { r with owed := false }) by
+    rw [hp]; exact phok_run _ _ _ _ rfl rfl)
+  rcases wakeOne_some h with hu | hu
+  . cases hu with
+    | intro u hu =>
+      rw [hu.2.2]
+      exact inv_ph (s := s) _ s.doneLog hi
+        (upd_cases (fun v p => PhOk s.qft s.stopping (s.ph v) p) (phok_to_idle _ _ _) fun v hv _ => hok1 v hv)
+        (fun _ _ => Or.inl (Exists.intro u (And.intro hu.1 (Or.inl (by rw [upd_same]; rfl)))))
+  . rw [hu.1]
+    exact inv_ph _ s.doneLog hi hok1 (fun _ _ => Or.inr fun x hx => waitU_of (hu.2 x hx))
 
 /-- `FUTEX_WAKE(1)` preserves `Inv`. -/
 theorem inv_wakeOne {n : Nat} {s s' : St} {v : Option Nat} (hi : Inv n s) (h : wakeOne n s v = some s') :
@@ -1759,17 +1528,11 @@ theorem inv_stopping {n : Nat} {s : St} (hi : Inv n s) : Inv n { s with stopping
 
 /-- `FUTEX_WAKE(INT_MAX)` preserves `Inv`. -/
 theorem inv_wakeAll {n : Nat} {s : St} (hi : Inv n s) : Inv n (wakeAll s) := by
-  have hok : ∀ w, w < n → PhOk s.qft s.stopping (s.ph w)
-      (if isWaiting (s.ph w) = true then .idle else s.ph w) := by
-    intro w _; split
-    · exact phok_to_idle _ _ _
-    · exact PhOk.refl _ _ _
-  have := inv_ph (fun u => if isWaiting (s.ph u) = true then .idle else s.ph u) s.doneLog hi hok
-    (fun _ _ => Or.inr (fun w _ => by
-      split
-      · rfl
-      · rename_i h; cases hp : s.ph w <;> simp_all [Ph.waitUntimed, isWaiting]))
-  exact this
+  refine inv_ph _ s.doneLog hi (fun w _ => ?_) (fun _ _ => Or.inr fun w _ => ?_) <;> split
+  . exact phok_to_idle _ _ _
+  . exact PhOk.refl _ _ _
+  . rfl
+  . rename_i h; exact waitU_of (Bool.eq_false_iff.mpr h)
 
 /-- Advancing the clock preserves `Inv`. -/
 theorem inv_tick {n : Nat} {s : St} (d : Nat) (hi : Inv n s) : Inv n { s with now := s.now + d } := by
@@ -1789,43 +1552,27 @@ private theorem sorted_append {l : List (Job × Nat)} {e : Job × Nat} (hs : Sor
 /-- A deferred flock re-enters its fixed-delay FIFO in deadline order; the worker returns to its loop. -/
 theorem inv_defer {n : Nat} {s : St} {w : Nat} {r : Run} (hi : Inv n s) (hw : w < n) :
     Inv n (deferJob s w r.job) := by
-  have hok := phok_upd (n := n) (ph := s.ph) (w := w) (phok_to_idle s.qft s.stopping (s.ph w))
-  have hidle : (upd s.ph w Ph.idle w).isIdle = true := by rw [upd_same]; rfl
-  cases ht : deferTier r.job.step s.deferred
-  · simp only [deferJob, ht]
-    refine ⟨hi.qcnt, ?_, ?_, hi.sortL, ?_, hi.boundL, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-    · simp [hi.dcnt]; omega
-    · apply sorted_append hi.sortS; intro x hx; have := hi.boundS x hx; simp [delay]; omega
-    · intro e he; simp at he; rcases he with he | he
-      · exact hi.boundS e he
-      · subst he; simp [delay]
-    · intro v hv h; exact hi.drains v hv ((hok v hv).drains h)
-    · intro v hv h; exact hi.timer v hv ((hok v hv).timer h)
-    · intro h; obtain ⟨v, hv, ho, hq⟩ := hi.pos h; exact ⟨v, hv, ho, (hok v hv).posW hq⟩
-    · intro h; obtain ⟨v, hv, ho, hq⟩ := hi.neg h; exact ⟨v, hv, ho, (hok v hv).negW hq⟩
-    · intro v hv; exact (hok v hv).tmr (hi.tmr v hv)
-    · intro v hv; exact (hok v hv).seq (hi.seq v hv)
-    · intro v hv; exact (hok v hv).stp (hi.stp v hv)
-    · intro _ _; exact Or.inl ⟨w, hw, hidle⟩
-    · intro _ _; exact Or.inl ⟨w, hw, Or.inl hidle⟩
-    · intro hall; have := hall w hw; simp [upd, Ph.isExited] at this
-  · simp only [deferJob, ht]
-    refine ⟨hi.qcnt, ?_, hi.sortS, ?_, hi.boundS, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-    · simp [hi.dcnt]; omega
-    · apply sorted_append hi.sortL; intro x hx; have := hi.boundL x hx; simp [delay]; omega
-    · intro e he; simp at he; rcases he with he | he
-      · exact hi.boundL e he
-      · subst he; simp [delay]
-    · intro v hv h; exact hi.drains v hv ((hok v hv).drains h)
-    · intro v hv h; exact hi.timer v hv ((hok v hv).timer h)
-    · intro h; obtain ⟨v, hv, ho, hq⟩ := hi.pos h; exact ⟨v, hv, ho, (hok v hv).posW hq⟩
-    · intro h; obtain ⟨v, hv, ho, hq⟩ := hi.neg h; exact ⟨v, hv, ho, (hok v hv).negW hq⟩
-    · intro v hv; exact (hok v hv).tmr (hi.tmr v hv)
-    · intro v hv; exact (hok v hv).seq (hi.seq v hv)
-    · intro v hv; exact (hok v hv).stp (hi.stp v hv)
-    · intro _ _; exact Or.inl ⟨w, hw, hidle⟩
-    · intro _ _; exact Or.inl ⟨w, hw, Or.inl hidle⟩
-    · intro hall; have := hall w hw; simp [upd, Ph.isExited] at this
+  have h0 := inv_to_idle (w := w) s.doneLog hi
+  have hid : (upd s.ph w .idle w).isIdle = true := by rw [upd_same]; rfl
+  have hx : (forall v, v < n -> (upd s.ph w .idle v).isExited = true) -> False := fun hall => by
+    have := hall w hw; rw [upd_same] at this; cases this
+  cases ht : deferTier r.job.step s.deferred <;> simp only [deferJob, ht]
+  . refine { h0 with
+      dcnt := by simp [hi.dcnt]; omega
+      sortS := sorted_append hi.sortS fun x hx => by have := hi.boundS x hx; simp [delay]; omega
+      boundS := fun e he => (List.mem_append.mp he).elim (hi.boundS e) fun he => by
+        rw [List.mem_singleton.mp he]; simp [delay]
+      invA := fun _ _ => Or.inl (Exists.intro w (And.intro hw hid))
+      invB := fun _ _ => Or.inl (Exists.intro w (And.intro hw (Or.inl hid)))
+      exitAll := fun hall => (hx hall).elim }
+  . refine { h0 with
+      dcnt := by simp [hi.dcnt]; omega
+      sortL := sorted_append hi.sortL fun x hx => by have := hi.boundL x hx; simp [delay]; omega
+      boundL := fun e he => (List.mem_append.mp he).elim (hi.boundL e) fun he => by
+        rw [List.mem_singleton.mp he]; simp [delay]
+      invA := fun _ _ => Or.inl (Exists.intro w (And.intro hw hid))
+      invB := fun _ _ => Or.inl (Exists.intro w (And.intro hw (Or.inl hid)))
+      exitAll := fun hall => (hx hall).elim }
 
 /-- The loop head either keeps the owner word or clears an eligible token. -/
 private theorem own0_eq_or_zero (s : St) (w : Nat) :
@@ -1839,18 +1586,13 @@ private theorem own0_eq_or_zero (s : St) (w : Nat) :
 private theorem own0_none {n : Nat} {s : St} {w : Nat} (hi : Inv n s) (hF : firstOf .faithful s w = none) :
     (own0 .faithful s w = 0 → s.deferred = 0) ∧
     (own0 .faithful s w ≠ 0 → own0 .faithful s w = s.owner ∧ ¬ elig .faithful s.owner w) := by
-  have helig0 : s.owner = 0 → elig .faithful s.owner w := fun h => elig_f.mpr (Or.inl h)
+  rw [own0_f]
   rcases firstOf_none_f hi hF with he | hd
-  · have hne : s.owner ≠ 0 := fun h => he (helig0 h)
-    have : own0 .faithful s w = s.owner := by rw [own0_f]; simp [he]
-    rw [this]; exact ⟨fun h => absurd h hne, fun _ => ⟨rfl, he⟩⟩
-  · refine ⟨fun _ => hd, fun h => ?_⟩
-    rw [own0_f] at h ⊢
-    split at h
-    · exact absurd rfl h
-    · rename_i hc
-      refine ⟨by simp [hc], fun he => hc ⟨he, hd, ?_⟩⟩
-      intro h0; exact h h0
+  . have hne : Not (s.owner = 0) := fun h => he (elig_f.mpr (Or.inl h))
+    simp [he, hne]
+  . split
+    . exact And.intro (fun _ => hd) fun h => absurd rfl h
+    . rename_i hc; exact And.intro (fun _ => hd) fun h => And.intro rfl fun he => hc (And.intro he (And.intro hd h))
 
 /-- A candidate exists only for an eligible worker with deferred work. -/
 private theorem firstOf_some_elig {s : St} {w : Nat} {f : Job × Nat × Tier}
@@ -1878,153 +1620,136 @@ private theorem own0_frame {n : Nat} {s : St} {w v : Nat} (hi : Inv n s) (hv : v
 private theorem upd_ph_other {ph : Nat → Ph} {w v : Nat} {p : Ph} (h : v ≠ w) : upd ph w p v = ph v :=
   upd_other ph p h
 
+-- The per-worker timer, snapshot and stop clauses survive a one-worker update that meets them at `w`.
+private theorem upd_wk {n w q : Nat} {s : St} {p : Ph} (hi : Inv n s) (hq : forall v, v < n -> SeqOk q (s.ph v))
+    (h1 : TimerOk p) (h2 : SeqOk q p) (h3 : StopOk s.stopping p) :
+    (forall v, v < n -> TimerOk (upd s.ph w p v)) /\ (forall v, v < n -> SeqOk q (upd s.ph w p v)) /\
+      (forall v, v < n -> StopOk s.stopping (upd s.ph w p v)) :=
+  And.intro (upd_cases (fun _ p => TimerOk p) h1 fun v hv _ => hi.tmr v hv)
+    (And.intro (upd_cases (fun _ p => SeqOk q p) h2 fun v hv _ => hq v hv)
+      (upd_cases (fun _ p => StopOk s.stopping p) h3 fun v hv _ => hi.stp v hv))
+
+-- An exited worker is neither idle, nor draining, nor on the retry timer.
+private theorem exited_flags {p : Ph} (h : p.isExited = true) :
+    p.isIdle = false /\ p.drains = false /\ p.timer = false := by
+  cases p <;> simp [Ph.isExited, Ph.isIdle, Ph.drains, Ph.timer] at h |-
+
+-- Without a candidate, a pass that puts `w` in a phase that neither drains nor times preserves `Inv`.
+private theorem inv_release {n w : Nat} {s : St} {p : Ph} (rd : List Job) (qd : Nat) (lr : Nat -> Bool)
+    (hi : Inv n s) (hq : qd = rd.length) (hF : firstOf .faithful s w = none)
+    (hd : p.drains = false) (ht : p.timer = false) (h1 : TimerOk p) (h2 : SeqOk s.qft p)
+    (h3 : StopOk s.stopping p) :
+    Inv n { s with ready := rd, queued := qd, owner := own0 .faithful s w, lastReady := lr, ph := upd s.ph w p } := by
+  have k := upd_wk (w := w) hi hi.seq h1 h2 h3
+  have hz := (own0_none hi hF).1
+  have ne : forall v, Not (elig .faithful s.owner w) -> (s.owner = tok v \/ s.owner = -tok v) -> Not (v = w) :=
+    fun v hne ho e => hne (elig_f.mpr (Or.inr (by rw [<- e]; exact ho)))
+  have pos : 0 < own0 .faithful s w -> exists v, v < n /\ own0 .faithful s w = tok v /\
+      ((upd s.ph w p v).isIdle = true \/ (upd s.ph w p v).drains = true) := fun h => by
+    have k2 := (own0_none hi hF).2 (by omega); rw [k2.1] at h |-
+    exact (hi.pos h).imp fun v hv => And.intro hv.1 (And.intro hv.2.1
+      (by rw [upd_other _ _ (ne v k2.2 (Or.inl hv.2.1))]; exact hv.2.2))
+  have neg : own0 .faithful s w < 0 -> exists v, v < n /\ own0 .faithful s w = -tok v /\
+      ((upd s.ph w p v).isIdle = true \/ (upd s.ph w p v).timer = true) := fun h => by
+    have k2 := (own0_none hi hF).2 (by omega); rw [k2.1] at h |-
+    exact (hi.neg h).imp fun v hv => And.intro hv.1 (And.intro hv.2.1
+      (by rw [upd_other _ _ (ne v k2.2 (Or.inr hv.2.1))]; exact hv.2.2))
+  refine { hi with
+    qcnt := hq, tmr := k.1, seq := k.2.1, stp := k.2.2, pos := pos, neg := neg
+    drains := upd_cases (fun v q => q.drains = true -> own0 .faithful s w = tok v) (by rw [hd]; intro h; cases h)
+      fun v hv e h => by rw [own0_frame hi hv e (Or.inl h)]; exact hi.drains v hv h
+    timer := upd_cases (fun v q => q.timer = true -> own0 .faithful s w = -tok v) (by rw [ht]; intro h; cases h)
+      fun v hv e h => by rw [own0_frame hi hv e (Or.inr h)]; exact hi.timer v hv h
+    invA := fun h hd => by dsimp only at hd; have := hz h; omega
+    invB := fun h hd => by dsimp only at hd; have := hz h; omega
+    exitAll := fun hall => by
+      rcases Int.lt_trichotomy (own0 .faithful s w) 0 with hl | hl | hl
+      . cases neg hl with
+        | intro v hv => have := exited_flags (hall v hv.1); rcases hv.2.2 with h | h <;> simp [this] at h
+      . exact hz hl
+      . cases pos hl with
+        | intro v hv => have := exited_flags (hall v hv.1); rcases hv.2.2 with h | h <;> simp [this] at h }
+
+-- An eligible worker that takes the nonzero token `o` in a phase that carries it preserves `Inv`.
+private theorem inv_claim {n w : Nat} {s : St} {p : Ph} {o : Int} (lr : Nat -> Bool) (hi : Inv n s) (hw : w < n)
+    (he : elig .faithful s.owner w) (ho : Not (o = 0)) (hd : p.drains = true -> o = tok w)
+    (ht : p.timer = true -> o = -tok w) (hpos : 0 < o -> o = tok w /\ p.drains = true)
+    (hneg : o < 0 -> o = -tok w /\ p.timer = true) (h1 : TimerOk p) (h2 : SeqOk s.qft p)
+    (h3 : StopOk s.stopping p) (hx : p.isExited = false) :
+    Inv n { s with owner := o, lastReady := lr, ph := upd s.ph w p } := by
+  have k := upd_wk (w := w) hi hi.seq h1 h2 h3
+  have hu : upd s.ph w p w = p := upd_same _ _ _
+  refine { hi with
+    tmr := k.1, seq := k.2.1, stp := k.2.2, invA := fun h => absurd h ho, invB := fun h => absurd h ho
+    drains := upd_cases (fun v q => q.drains = true -> o = tok v) hd fun v hv e h => by
+      rw [(elig_no_others hi he hv e).1] at h; cases h
+    timer := upd_cases (fun v q => q.timer = true -> o = -tok v) ht fun v hv e h => by
+      rw [(elig_no_others hi he hv e).2] at h; cases h
+    pos := fun h => Exists.intro w (And.intro hw (And.intro (hpos h).1 (by
+      dsimp only; rw [hu]; exact Or.inr (hpos h).2)))
+    neg := fun h => Exists.intro w (And.intro hw (And.intro (hneg h).1 (by
+      dsimp only; rw [hu]; exact Or.inr (hneg h).2)))
+    exitAll := fun hall => by have := hall w hw; dsimp only at this; rw [hu, hx] at this; cases this }
+
+-- Popping the head of a deferred FIFO keeps the counter exact and both FIFOs sorted and bounded.
+private theorem inv_pop {n : Nat} {s : St} {t : Tier} {e : Prod Job Nat} (hi : Inv n s)
+    (hh : (t = .short /\ s.short.head? = some e) \/ (t = .long /\ s.long.head? = some e)) :
+    Inv n { popTier s t with deferred := s.deferred - 1 } := by
+  rcases hh with hh | hh <;> cases hh.1 <;> simp only [popTier]
+  . have : 0 < s.short.length := by cases hs : s.short <;> simp_all
+    refine { hi with
+      dcnt := by simp [hi.dcnt]; omega
+      sortS := hi.sortS.sublist (List.tail_sublist _), boundS := fun x hx => hi.boundS x (List.mem_of_mem_tail hx)
+      invA := fun h1 h2 => hi.invA h1 (by dsimp only at h2; omega)
+      invB := fun h1 h2 => hi.invB h1 (by dsimp only at h2; omega)
+      exitAll := fun h => by have := hi.exitAll h; dsimp only; omega }
+  . have : 0 < s.long.length := by cases hs : s.long <;> simp_all
+    refine { hi with
+      dcnt := by simp [hi.dcnt]; omega
+      sortL := hi.sortL.sublist (List.tail_sublist _), boundL := fun x hx => hi.boundL x (List.mem_of_mem_tail hx)
+      invA := fun h1 h2 => hi.invA h1 (by dsimp only at h2; omega)
+      invB := fun h1 h2 => hi.invB h1 (by dsimp only at h2; omega)
+      exitAll := fun h => by have := hi.exitAll h; dsimp only; omega }
+
 /-- Outcome 1 of the locked section: take a ready job, handing the retry role off with a wake. -/
 theorem inv_takeReady {n : Nat} {s : St} {w : Nat} {j : Job} (hi : Inv n s) (hw : w < n)
     (hid : s.ph w = .idle) (hj : s.ready.head? = some j) :
     Inv n (takeReady .faithful s w j (firstOf .faithful s w)) := by
-  obtain ⟨rest, hr⟩ := List.head?_eq_some_iff.mp hj
-  have hql : s.queued - 1 = s.ready.tail.length := by rw [hi.qcnt, hr]; simp
+  have _ := And.intro hid hj
   cases hF : firstOf .faithful s w with
   | none =>
-    obtain ⟨hz, hnz⟩ := own0_none hi hF
-    simp only [takeReady, Option.isSome_none, Bool.false_and]
-    refine ⟨hql, hi.dcnt, hi.sortS, hi.sortL, hi.boundS, hi.boundL, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-    · intro v hv h
-      by_cases hvw : v = w
-      · subst hvw; simp [upd, Ph.drains] at h
-      · simp only [upd_ph_other hvw] at h ⊢
-        simp only [Bool.false_eq_true, ite_false]
-        rw [own0_frame hi hv hvw (Or.inl h)]; exact hi.drains v hv h
-    · intro v hv h
-      by_cases hvw : v = w
-      · subst hvw; simp [upd, Ph.timer] at h
-      · simp only [upd_ph_other hvw] at h ⊢
-        simp only [Bool.false_eq_true, ite_false]
-        rw [own0_frame hi hv hvw (Or.inr h)]; exact hi.timer v hv h
-    · intro h
-      simp only [Bool.false_eq_true, ite_false] at h ⊢
-      obtain ⟨he, hne⟩ := hnz (by omega)
-      rw [he] at h ⊢
-      obtain ⟨v, hv, ho, hp⟩ := hi.pos h
-      have hvw : v ≠ w := by intro e; subst e; exact hne (elig_f.mpr (Or.inr (Or.inl ho)))
-      exact ⟨v, hv, ho, by simp only [upd_ph_other hvw]; exact hp⟩
-    · intro h
-      simp only [Bool.false_eq_true, ite_false] at h ⊢
-      obtain ⟨he, hne⟩ := hnz (by omega)
-      rw [he] at h ⊢
-      obtain ⟨v, hv, ho, hp⟩ := hi.neg h
-      have hvw : v ≠ w := by intro e; subst e; exact hne (elig_f.mpr (Or.inr (Or.inr ho)))
-      exact ⟨v, hv, ho, by simp only [upd_ph_other hvw]; exact hp⟩
-    · intro v hv
-      by_cases hvw : v = w
-      · subst hvw; simp [upd, TimerOk]
-      · simp only [upd_ph_other hvw]; exact hi.tmr v hv
-    · intro v hv
-      by_cases hvw : v = w
-      · subst hvw; simp [upd, SeqOk]
-      · simp only [upd_ph_other hvw, Bool.false_eq_true, ite_false]; exact hi.seq v hv
-    · intro v hv
-      by_cases hvw : v = w
-      · subst hvw; simp [upd, StopOk]
-      · simp only [upd_ph_other hvw]; exact hi.stp v hv
-    · intro h hd; dsimp only at h hd; simp only [Bool.false_eq_true, ite_false] at h; have := hz h; omega
-    · intro h hd; dsimp only at h hd; simp only [Bool.false_eq_true, ite_false] at h; have := hz h; omega
-    · intro hall; have := hall w hw; simp [upd, Ph.isExited] at this
+    exact inv_release (p := .running (Run.mk j false s.stopping false false)) s.ready.tail (s.queued - 1)
+      (upd s.lastReady w true) hi (by simp [hi.qcnt]) hF rfl rfl trivial trivial fun h => h
   | some f =>
     have he := (firstOf_some_elig hF).1
-    simp only [takeReady, Option.isSome_some, Bool.true_and]
-    refine ⟨hql, hi.dcnt, hi.sortS, hi.sortL, hi.boundS, hi.boundL, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-    · intro v hv h
-      by_cases hvw : v = w
-      · subst hvw; simp [upd, Ph.drains] at h
-      · simp only [upd_ph_other hvw] at h; rw [(elig_no_others hi he hv hvw).1] at h; cases h
-    · intro v hv h
-      by_cases hvw : v = w
-      · subst hvw; simp [upd, Ph.timer] at h
-      · simp only [upd_ph_other hvw] at h; rw [(elig_no_others hi he hv hvw).2] at h; cases h
-    · intro h; simp at h
-    · intro h; simp at h
-    · intro v hv
-      by_cases hvw : v = w
-      · subst hvw; simp [upd, TimerOk]
-      · simp only [upd_ph_other hvw]; exact hi.tmr v hv
-    · intro v hv
-      by_cases hvw : v = w
-      · subst hvw; simp [upd, SeqOk]
-      · simp only [upd_ph_other hvw]; have := hi.seq v hv; simp; exact seqOk_succ this
-    · intro v hv
-      by_cases hvw : v = w
-      · subst hvw; simp [upd, StopOk]
-      · simp only [upd_ph_other hvw]; exact hi.stp v hv
-    · intro _ _; right; intro v hv
-      by_cases hvw : v = w
-      · subst hvw; simp [upd, Ph.preFresh]
-      · simp only [upd_ph_other hvw]; simp; exact preFresh_succ (hi.seq v hv)
-    · intro _ _; left; exact ⟨w, hw, Or.inr (by simp [upd, Ph.owed])⟩
-    · intro hall; have := hall w hw; simp [upd, Ph.isExited] at this
+    have k := upd_wk (w := w) (p := .running (Run.mk j false s.stopping true false)) hi
+      (fun v hv => seqOk_succ (hi.seq v hv)) trivial trivial fun h => h
+    have hu : forall p, upd s.ph w p w = p := fun p => upd_same _ _ _
+    simp only [takeReady, Option.isSome_some, Bool.true_and, setOwner_f]
+    exact { hi with
+      qcnt := by simp [hi.qcnt], tmr := k.1, seq := k.2.1, stp := k.2.2
+      drains := upd_cases (fun v q => q.drains = true -> (0 : Int) = tok v) (fun h => by cases h)
+        fun v hv e h => by rw [(elig_no_others hi he hv e).1] at h; cases h
+      timer := upd_cases (fun v q => q.timer = true -> (0 : Int) = -tok v) (fun h => by cases h)
+        fun v hv e h => by rw [(elig_no_others hi he hv e).2] at h; cases h
+      pos := fun h => absurd h (Int.lt_irrefl 0), neg := fun h => absurd h (Int.lt_irrefl 0)
+      invA := fun _ _ => Or.inr (upd_cases (fun _ p => p.preFresh (s.qft + 1) = false) rfl
+        fun v hv _ => preFresh_succ (hi.seq v hv))
+      invB := fun _ _ => Or.inl (Exists.intro w (And.intro hw (Or.inr (by dsimp only; rw [hu]; rfl))))
+      exitAll := fun hall => by have := hall w hw; dsimp only at this; rw [hu] at this; cases this }
 
 /-- Outcome 2: the retry owner pops the earlier FIFO head and keeps the drain token `wid + 1`. -/
 theorem inv_pickDef {n : Nat} {s : St} {w : Nat} {j : Job} {dl : Nat} {t : Tier} (hi : Inv n s)
     (hw : w < n) (hF : firstOf .faithful s w = some (j, dl, t)) :
     Inv n (pickDef .faithful s w j t) := by
   have he := (firstOf_some_elig hF).1
-  have hrh := retryHead_some (firstOf_some hF)
-  have common : ∀ (s1 : St), s1.ph = upd s.ph w (.running ⟨j, true, s.stopping, false, false⟩) →
-      s1.owner = tok w → s1.qft = s.qft → s1.stopping = s.stopping →
-      (∀ v, v < n → (s1.ph v).drains = true → s1.owner = tok v) ∧
-      (∀ v, v < n → (s1.ph v).timer = true → s1.owner = -tok v) ∧
-      (0 < s1.owner → ∃ v, v < n ∧ s1.owner = tok v ∧ ((s1.ph v).isIdle = true ∨ (s1.ph v).drains = true)) ∧
-      (s1.owner < 0 → ∃ v, v < n ∧ s1.owner = -tok v ∧ ((s1.ph v).isIdle = true ∨ (s1.ph v).timer = true)) ∧
-      (∀ v, v < n → TimerOk (s1.ph v)) ∧ (∀ v, v < n → SeqOk s1.qft (s1.ph v)) ∧
-      (∀ v, v < n → StopOk s1.stopping (s1.ph v)) ∧
-      s1.owner ≠ 0 ∧
-      ((∀ v, v < n → (s1.ph v).isExited = true) → False) := by
-    intro s1 hph ho hq hs
-    rw [hph, ho, hq, hs]
-    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-    · intro v hv h
-      by_cases hvw : v = w
-      · subst hvw; rfl
-      · simp only [upd_ph_other hvw] at h; rw [(elig_no_others hi he hv hvw).1] at h; cases h
-    · intro v hv h
-      by_cases hvw : v = w
-      · subst hvw; simp [upd, Ph.timer] at h
-      · simp only [upd_ph_other hvw] at h; rw [(elig_no_others hi he hv hvw).2] at h; cases h
-    · intro _; exact ⟨w, hw, rfl, Or.inr (by simp [upd, Ph.drains])⟩
-    · intro h; have := tok_pos w; omega
-    · intro v hv
-      by_cases hvw : v = w
-      · subst hvw; simp [upd, TimerOk]
-      · simp only [upd_ph_other hvw]; exact hi.tmr v hv
-    · intro v hv
-      by_cases hvw : v = w
-      · subst hvw; simp [upd, SeqOk]
-      · simp only [upd_ph_other hvw]; exact hi.seq v hv
-    · intro v hv
-      by_cases hvw : v = w
-      · subst hvw; simp [upd, StopOk]
-      · simp only [upd_ph_other hvw]; exact hi.stp v hv
-    · have := tok_pos w; omega
-    · intro hall; have := hall w hw; simp [upd, Ph.isExited] at this
-  rcases hrh with ⟨rfl, hh⟩ | ⟨rfl, hh⟩
-  · obtain ⟨rest, hr⟩ := List.head?_eq_some_iff.mp hh
-    obtain ⟨c1, c2, c3, c4, c5, c6, c7, c8, c9⟩ := common (pickDef .faithful s w j .short) rfl rfl rfl rfl
-    refine ⟨hi.qcnt, ?_, ?_, hi.sortL, ?_, hi.boundL, c1, c2, c3, c4, c5, c6, c7, ?_, ?_, ?_⟩
-    · simp only [pickDef, popTier]; rw [hi.dcnt, hr]; simp
-    · exact hi.sortS.sublist (List.tail_sublist _)
-    · intro e he'; exact hi.boundS e (List.mem_of_mem_tail he')
-    · intro h; exact absurd h c8
-    · intro h; exact absurd h c8
-    · intro h; exact (c9 h).elim
-  · obtain ⟨rest, hr⟩ := List.head?_eq_some_iff.mp hh
-    obtain ⟨c1, c2, c3, c4, c5, c6, c7, c8, c9⟩ := common (pickDef .faithful s w j .long) rfl rfl rfl rfl
-    refine ⟨hi.qcnt, ?_, hi.sortS, ?_, hi.boundS, ?_, c1, c2, c3, c4, c5, c6, c7, ?_, ?_, ?_⟩
-    · simp only [pickDef, popTier]; rw [hi.dcnt, hr]; simp
-    · exact hi.sortL.sublist (List.tail_sublist _)
-    · intro e he'; exact hi.boundL e (List.mem_of_mem_tail he')
-    · intro h; exact absurd h c8
-    · intro h; exact absurd h c8
-    · intro h; exact (c9 h).elim
+  have hp := tok_pos w
+  have h0 := inv_claim (p := .running (Run.mk j true s.stopping false false)) (upd s.lastReady w false) hi hw he
+    (by omega) (fun _ => rfl) (fun h => by cases h) (fun _ => And.intro rfl rfl) (fun h => absurd h (by omega))
+    trivial trivial (fun h => h) rfl
+  rcases retryHead_some (firstOf_some hF) with hh | hh <;> cases hh.1
+  . exact inv_pop h0 (Or.inl hh)
+  . exact inv_pop h0 (Or.inr hh)
 
 /-- A positive `flock_ns` clamps into `(0, 5 ms]`. -/
 private theorem clampNs_ok {fns : Int} (h : 0 < fns) : 0 < clampNs fns ∧ clampNs fns ≤ 5000000 := by
@@ -2035,113 +1760,32 @@ theorem inv_armTimer {n : Nat} {s : St} {w : Nat} {f : Job × Nat × Tier} {fns 
     (hw : w < n) (hF : firstOf .faithful s w = some f) (hpos : 0 < fns) :
     Inv n (armTimer .faithful s w fns) := by
   have he := (firstOf_some_elig hF).1
+  have hp := tok_pos w
   simp only [armTimer, setOwner_f]
-  refine ⟨hi.qcnt, hi.dcnt, hi.sortS, hi.sortL, hi.boundS, hi.boundL, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-  · intro v hv h
-    by_cases hvw : v = w
-    · subst hvw; simp [upd, Ph.drains] at h
-    · simp only [upd_ph_other hvw] at h; rw [(elig_no_others hi he hv hvw).1] at h; cases h
-  · intro v hv h
-    by_cases hvw : v = w
-    · subst hvw; rfl
-    · simp only [upd_ph_other hvw] at h; rw [(elig_no_others hi he hv hvw).2] at h; cases h
-  · intro h; dsimp only at h; exfalso; have := tok_pos w; omega
-  · intro _; exact ⟨w, hw, rfl, Or.inr (by simp [upd, Ph.timer])⟩
-  · intro v hv
-    by_cases hvw : v = w
-    · subst hvw; simp only [upd_same, TimerOk]; exact clampNs_ok hpos
-    · simp only [upd_ph_other hvw]; exact hi.tmr v hv
-  · intro v hv
-    by_cases hvw : v = w
-    · subst hvw; simp [upd, SeqOk]
-    · simp only [upd_ph_other hvw]; exact hi.seq v hv
-  · intro v hv
-    by_cases hvw : v = w
-    · subst hvw; simp [upd, StopOk]
-    · simp only [upd_ph_other hvw]; exact hi.stp v hv
-  · intro h; dsimp only at h; exfalso; have := tok_pos w; omega
-  · intro h; dsimp only at h; exfalso; have := tok_pos w; omega
-  · intro hall; have := hall w hw; simp [upd, Ph.isExited] at this
+  exact inv_claim (p := .preWait s.qft (.retry (clampNs fns))) s.lastReady hi hw he (by omega)
+    (fun h => by cases h) (fun _ => rfl) (fun h => absurd h (by omega)) (fun _ => And.intro rfl rfl)
+    (clampNs_ok hpos) (Nat.le_refl _) trivial rfl
 
 /-- Outcome 4: nothing to do; sleep on the futex snapshot, or exit once `acr_lib_stopping` is set. -/
 theorem inv_idleOut {n : Nat} {s : St} {w : Nat} (hi : Inv n s) (hw : w < n)
     (hF : firstOf .faithful s w = none) : Inv n (idleOut .faithful s w) := by
-  obtain ⟨hz, hnz⟩ := own0_none hi hF
-  simp only [idleOut]
-  refine ⟨hi.qcnt, hi.dcnt, hi.sortS, hi.sortL, hi.boundS, hi.boundL, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-  · intro v hv h
-    by_cases hvw : v = w
-    · subst hvw; simp only [upd_same] at h; split at h <;> simp [Ph.drains] at h
-    · simp only [upd_ph_other hvw] at h ⊢
-      rw [own0_frame hi hv hvw (Or.inl h)]; exact hi.drains v hv h
-  · intro v hv h
-    by_cases hvw : v = w
-    · subst hvw; simp only [upd_same] at h; split at h <;> simp [Ph.timer] at h
-    · simp only [upd_ph_other hvw] at h ⊢
-      rw [own0_frame hi hv hvw (Or.inr h)]; exact hi.timer v hv h
-  · intro h
-    dsimp only at h ⊢
-    obtain ⟨he, hne⟩ := hnz (by omega)
-    rw [he] at h ⊢
-    obtain ⟨v, hv, ho, hp⟩ := hi.pos h
-    have hvw : v ≠ w := by intro e; subst e; exact hne (elig_f.mpr (Or.inr (Or.inl ho)))
-    exact ⟨v, hv, ho, by simp only [upd_ph_other hvw]; exact hp⟩
-  · intro h
-    dsimp only at h ⊢
-    obtain ⟨he, hne⟩ := hnz (by omega)
-    rw [he] at h ⊢
-    obtain ⟨v, hv, ho, hp⟩ := hi.neg h
-    have hvw : v ≠ w := by intro e; subst e; exact hne (elig_f.mpr (Or.inr (Or.inr ho)))
-    exact ⟨v, hv, ho, by simp only [upd_ph_other hvw]; exact hp⟩
-  · intro v hv
-    by_cases hvw : v = w
-    · subst hvw; simp only [upd_same]; split <;> simp [TimerOk]
-    · simp only [upd_ph_other hvw]; exact hi.tmr v hv
-  · intro v hv
-    by_cases hvw : v = w
-    · subst hvw; simp only [upd_same]; split <;> simp [SeqOk]
-    · simp only [upd_ph_other hvw]; exact hi.seq v hv
-  · intro v hv
-    by_cases hvw : v = w
-    · subst hvw; simp only [upd_same]; split <;> simp_all [StopOk]
-    · simp only [upd_ph_other hvw]; exact hi.stp v hv
-  · intro h hd; dsimp only at h hd; have := hz h; omega
-  · intro h hd; dsimp only at h hd; have := hz h; omega
-  · intro hall
-    by_cases ho : own0 .faithful s w = 0
-    · exact hz ho
-    · obtain ⟨he, hne⟩ := hnz ho
-      exfalso
-      rw [elig_f] at hne
-      have h0 : s.owner ≠ 0 := fun h => hne (Or.inl h)
-      rcases Int.lt_or_gt_of_ne h0 with hl | hl
-      · obtain ⟨v, hv, ho', hp⟩ := hi.neg hl
-        have hvw : v ≠ w := by intro e; subst e; exact hne (Or.inr (Or.inr ho'))
-        have := hall v hv; simp only [upd_ph_other hvw] at this
-        rcases hp with hp | hp <;> cases hq : s.ph v <;> simp_all [Ph.isExited, Ph.isIdle, Ph.timer]
-      · obtain ⟨v, hv, ho', hp⟩ := hi.pos hl
-        have hvw : v ≠ w := by intro e; subst e; exact hne (Or.inr (Or.inl ho'))
-        have := hall v hv; simp only [upd_ph_other hvw] at this
-        rcases hp with hp | hp <;> cases hq : s.ph v <;> simp_all [Ph.isExited, Ph.isIdle, Ph.drains]
+  have _ := hw
+  apply inv_release s.ready s.queued s.lastReady hi hi.qcnt hF <;> split <;>
+    simp_all [Ph.drains, Ph.timer, TimerOk, SeqOk, StopOk]
 
 /-- Every locked pass of an idle worker preserves `Inv`. -/
 theorem inv_iterate {n : Nat} {s : St} {w : Nat} (hi : Inv n s) (hw : w < n) (hid : s.ph w = .idle) :
     Inv n (iterate .faithful s w) := by
   unfold iterate
   split
-  · rename_i j hj
-    have : s.ready.head? = some j := by
-      unfold readyPick at hj; split at hj
-      · exact hj
-      · cases hj
-    exact inv_takeReady hi hw hid this
-  · split
-    · rename_i hF; exact inv_idleOut hi hw hF
-    · rename_i j dl t hF
-      split
-      · exact inv_pickDef hi hw hF
-      · rename_i hc
-        exact inv_armTimer hi hw hF (by omega)
+  . rename_i j hj; unfold readyPick at hj; split at hj
+    . exact inv_takeReady hi hw hid hj
+    . cases hj
+  . split
+    . rename_i hF; exact inv_idleOut hi hw hF
+    . rename_i j dl t hF; split
+      . exact inv_pickDef hi hw hF
+      . exact inv_armTimer hi hw hF (by omega)
 
 /-- Bumping the futex word alone preserves `Inv`. -/
 private theorem inv_qft {n : Nat} {s : St} (hi : Inv n s) : Inv n { s with qft := s.qft + 1 } := by
@@ -2157,64 +1801,27 @@ theorem inv_init (n : Nat) : Inv n St.init := by
 theorem inv_step {n : Nat} {s s' : St} {a : Act} (hi : Inv n s) (h : exec .faithful n s a = some s') :
     Inv n s' := by
   cases a with
-  | iter w =>
-    simp only [exec] at h; split at h
-    · rename_i hc; cases h; exact inv_iterate hi hc.1 hc.2
-    · cases h
+  | iter w => simp only [exec] at h; split at h <;> cases h; rename_i hc; exact inv_iterate hi hc.1 hc.2
   | futexWait w =>
-    simp only [exec] at h; split at h
-    · rename_i seq t hp; split at h
-      · cases h; exact inv_futexWait hi hp
-      · cases h
-    · cases h
+    simp only [exec] at h; split at h <;> (try split at h) <;> cases h; rename_i hp _; exact inv_futexWait hi hp
   | timeout w =>
-    simp only [exec] at h; split at h
-    · split at h
-      · cases h; exact inv_to_idle s.doneLog hi
-      · cases h
-    · cases h
+    simp only [exec] at h; split at h <;> (try split at h) <;> cases h; exact inv_to_idle s.doneLog hi
   | enqueue j v =>
     simp only [exec] at h; split at h
-    · exact inv_wakeOne (inv_bump [j] hi) h
-    · cases h
+    . exact inv_wakeOne (inv_bump [j] hi) h
+    . cases h
   | doWake w v =>
-    simp only [exec] at h; split at h
-    · rename_i r hp; split at h
-      · rename_i hc; exact inv_doWake hi hc.1 hp h
-      · cases h
-    · cases h
-  | block w =>
-    simp only [exec] at h; split at h
-    · rename_i r hp; split at h
-      · cases h; exact inv_run_upd hi hp rfl rfl rfl
-      · cases h
-    · cases h
-  | unblock w =>
-    simp only [exec] at h; split at h
-    · rename_i r hp; split at h
-      · cases h; exact inv_run_upd hi hp rfl rfl rfl
-      · cases h
-    · cases h
+    simp only [exec] at h; split at h <;> (try split at h) <;> (try cases h)
+    rename_i hp hc; exact inv_doWake hi hc.1 hp h
+  | block w | unblock w =>
+    simp only [exec] at h; split at h <;> (try split at h) <;> cases h; rename_i hp _
+    exact inv_run_upd hi hp rfl rfl rfl
   | finish w rc =>
-    simp only [exec] at h; split at h
-    · rename_i r hp; split at h
-      · cases h
-      · rename_i hc
-        have hw : w < n := by omega
-        split at h
-        · cases h; exact inv_to_idle _ hi
-        · split at h
-          · cases h; exact inv_defer hi hw
-          · cases h; exact inv_to_idle _ hi
-    · cases h
+    simp only [exec] at h; (repeat' split at h) <;> cases h
+    all_goals first | exact inv_to_idle _ hi | exact inv_defer hi (by omega)
   | tick d => simp only [exec] at h; cases h; exact inv_tick d hi
-  | stop =>
-    simp only [exec] at h; cases h
-    exact inv_wakeAll (inv_qft (inv_stopping hi))
-  | kick =>
-    simp only [exec] at h; split at h
-    · cases h; exact inv_wakeAll (inv_qft hi)
-    · cases h
+  | stop => simp only [exec] at h; cases h; exact inv_wakeAll (inv_qft (inv_stopping hi))
+  | kick => simp only [exec] at h; split at h <;> cases h; exact inv_wakeAll (inv_qft hi)
 
 /-- Every reachable state of the faithful slow lane satisfies `Inv`. -/
 theorem reachable_inv {n : Nat} {s : St} (h : Reachable .faithful n s) : Inv n s := by
@@ -2227,14 +1834,10 @@ theorem run_reachable {m : Mut} {n : Nat} {s : St} (hs : Reachable m n s) :
     ∀ (acts : List Act) {s' : St}, run m n s acts = some s' → Reachable m n s' := by
   intro acts
   induction acts generalizing s with
-  | nil => intro s' h; simp [run] at h; subst h; exact hs
+  | nil => intro s' h; cases h; exact hs
   | cons a as ih =>
-    intro s' h
-    simp only [run] at h
-    split at h
-    · rename_i s1 h1
-      exact ih (Reachable.step hs ⟨a, h1⟩) h
-    · cases h
+    intro s' h; simp only [run] at h; split at h <;>
+      first | exact ih (Reachable.step hs (Exists.intro a (by assumption))) h | cases h
 
 /-- Draining or holding the retry timer. -/
 def Ph.retryActive (p : Ph) : Bool := p.drains || p.timer
@@ -2244,15 +1847,9 @@ def Ph.retryActive (p : Ph) : Bool := p.drains || p.timer
 theorem retry_exclusive {n : Nat} {s : St} (h : Reachable .faithful n s) {w1 w2 : Nat} (h1 : w1 < n)
     (h2 : w2 < n) (a1 : (s.ph w1).retryActive = true) (a2 : (s.ph w2).retryActive = true) : w1 = w2 := by
   have hi := reachable_inv h
-  unfold Ph.retryActive at a1 a2
-  simp only [Bool.or_eq_true] at a1 a2
-  have p1 := tok_pos w1; have p2 := tok_pos w2
-  rcases a1 with a1 | a1 <;> rcases a2 with a2 | a2
-  · exact tok_inj ((hi.drains w1 h1 a1).symm.trans (hi.drains w2 h2 a2))
-  · have := hi.drains w1 h1 a1; have := hi.timer w2 h2 a2; omega
-  · have := hi.timer w1 h1 a1; have := hi.drains w2 h2 a2; omega
-  · have e1 := hi.timer w1 h1 a1; have e2 := hi.timer w2 h2 a2
-    exact tok_inj (by omega)
+  have k : forall v, v < n -> (s.ph v).retryActive = true -> s.owner = tok v \/ s.owner = -tok v := fun v hv a => by
+    simp only [Ph.retryActive, Bool.or_eq_true] at a; exact a.imp (hi.drains v hv) (hi.timer v hv)
+  have := k w1 h1 a1; have := k w2 h2 a2; unfold tok at *; omega
 
 /-- At most one worker executes a popped retry. -/
 theorem single_drainer {n : Nat} {s : St} (h : Reachable .faithful n s) {w1 w2 : Nat} (h1 : w1 < n)
@@ -2317,6 +1914,18 @@ def Stranded (n : Nat) (s : St) : Prop :=
 /-- `Stranded` is decidable. -/
 instance (n : Nat) (s : St) : Decidable (Stranded n s) := by unfold Stranded; exact inferInstance
 
+-- An idle or owing worker can always rescue the deferred FIFOs.
+private theorem rescue_of {q : Nat} {p : Ph} (h : p.isIdle = true \/ p.owed = true) : p.rescue q = true := by
+  cases p <;> simp_all [Ph.isIdle, Ph.owed, Ph.rescue]
+
+-- A worker that cannot rescue, holds no fresh snapshot and is not in an untimed wait is blocked or exited.
+private theorem stuck_cases {q : Nat} {p : Ph} (h1 : p.rescue q = false) (h2 : p.preFresh q = false)
+    (h3 : p.waitUntimed = false) : p.isBlocked = true \/ p.isExited = true := by
+  cases p with
+  | preWait _ t => cases t <;> simp_all [Ph.rescue, Ph.preFresh]
+  | waiting t => cases t <;> simp_all [Ph.rescue, Ph.waitUntimed]
+  | _ => simp_all [Ph.rescue, Ph.isBlocked, Ph.isExited]
+
 /-- No lost ownership: with no owner and a deferred job, some worker can rescue it, or every worker is
     blocked or exited (when `rt_acr_dio_blocked_maybe_grow` spawns one below the cap). -/
 theorem no_lost_ownership {n : Nat} {s : St} (h : Reachable .faithful n s) (ho : s.owner = 0)
@@ -2324,39 +1933,15 @@ theorem no_lost_ownership {n : Nat} {s : St} (h : Reachable .faithful n s) (ho :
     (∃ w, w < n ∧ (s.ph w).rescue s.qft = true) ∨
     (∀ w, w < n → ((s.ph w).isBlocked = true ∨ (s.ph w).isExited = true)) := by
   have hi := reachable_inv h
-  by_cases hex : ∃ w, w < n ∧ (s.ph w).rescue s.qft = true
-  · exact Or.inl hex
-  · right; intro w hw
-    have hr : (s.ph w).rescue s.qft = false := by
-      cases hq : (s.ph w).rescue s.qft
-      · rfl
-      · exact absurd ⟨w, hw, hq⟩ hex
-    have hA := hi.invA ho hd
-    have hB := hi.invB ho hd
-    have noIdle : ∀ v, v < n → (s.ph v).isIdle = false ∧ (s.ph v).owed = false := by
-      intro v hv
-      have hrv : (s.ph v).rescue s.qft = false := by
-        cases hq : (s.ph v).rescue s.qft
-        · rfl
-        · exact absurd ⟨v, hv, hq⟩ hex
-      cases hp : s.ph v <;> simp_all [Ph.rescue, Ph.isIdle, Ph.owed]
-    have hA' : ∀ v, v < n → (s.ph v).preFresh s.qft = false := by
-      rcases hA with ⟨v, hv, hid⟩ | hA
-      · exact absurd hid (by simp [(noIdle v hv).1])
-      · exact hA
-    have hB' : ∀ v, v < n → (s.ph v).waitUntimed = false := by
-      rcases hB with ⟨v, hv, hid⟩ | hB
-      · rcases hid with hid | hid
-        · exact absurd hid (by simp [(noIdle v hv).1])
-        · exact absurd hid (by simp [(noIdle v hv).2])
-      · exact hB
-    have a := hA' w hw; have b := hB' w hw
-    cases hp : s.ph w with
-    | idle => simp [hp, Ph.rescue] at hr
-    | preWait seq t => cases t <;> simp_all [Ph.rescue, Ph.preFresh]
-    | waiting t => cases t <;> simp_all [Ph.rescue, Ph.waitUntimed]
-    | running r => simp_all [Ph.rescue, Ph.isBlocked]
-    | exited => simp [Ph.isExited]
+  by_cases hex : exists w, w < n /\ (s.ph w).rescue s.qft = true
+  . exact Or.inl hex
+  . have hr : forall v, v < n -> (s.ph v).rescue s.qft = false := fun v hv =>
+      Bool.eq_false_iff.mpr fun e => hex (Exists.intro v (And.intro hv e))
+    have hA := (hi.invA ho hd).resolve_left fun e => e.elim fun v hv => by
+      have := rescue_of (q := s.qft) (Or.inl hv.2); rw [hr v hv.1] at this; cases this
+    have hB := (hi.invB ho hd).resolve_left fun e => e.elim fun v hv => by
+      have := rescue_of (q := s.qft) hv.2; rw [hr v hv.1] at this; cases this
+    exact Or.inr fun w hw => stuck_cases (hr w hw) (hA w hw) (hB w hw)
 
 /-- No reachable faithful state is `Stranded`. -/
 theorem never_stranded {n : Nat} {s : St} (h : Reachable .faithful n s) : ¬ Stranded n s := by
@@ -2396,47 +1981,21 @@ theorem deadlines_bounded {n : Nat} {s : St} (h : Reachable .faithful n s) :
     (∀ e ∈ s.short, e.2 ≤ s.now + 5000000) ∧ (∀ e ∈ s.long, e.2 ≤ s.now + 25000000) :=
   ⟨(reachable_inv h).boundS, (reachable_inv h).boundL⟩
 
+-- The head of a sorted FIFO has its earliest deadline.
+private theorem head_min {x y : Prod Job Nat} {l : List (Prod Job Nat)} (hs : SortedDl (x :: l))
+    (hy : List.Mem y (x :: l)) : x.2 <= y.2 := by
+  cases hy with
+  | head => exact Nat.le_refl _
+  | tail _ hy => exact (List.pairwise_cons.mp hs).1 y hy
+
 /-- On sorted FIFOs the candidate has the earliest deadline of every deferred job. -/
 theorem retryHead_min {sh lg : List (Job × Nat)} {j : Job} {dl : Nat} {t : Tier} (hs : SortedDl sh)
     (hl : SortedDl lg) (h : retryHead sh lg = some (j, dl, t)) :
     ∀ e, e ∈ sh ∨ e ∈ lg → dl ≤ e.2 := by
   intro e he
-  unfold SortedDl at hs hl
-  cases sh with
-  | nil =>
-    cases lg with
-    | nil => simp [retryHead] at h
-    | cons b l =>
-      simp [retryHead] at h; obtain ⟨_, h2, _⟩ := h; subst h2
-      simp at he
-      rcases he with rfl | he
-      · exact Nat.le_refl _
-      · exact (List.pairwise_cons.mp hl).1 e he
-  | cons a l =>
-    cases lg with
-    | nil =>
-      simp [retryHead] at h; obtain ⟨_, h2, _⟩ := h; subst h2
-      simp at he
-      rcases he with rfl | he
-      · exact Nat.le_refl _
-      · exact (List.pairwise_cons.mp hs).1 e he
-    | cons b l' =>
-      simp only [retryHead] at h
-      split at h
-      · rename_i hab; simp at h; obtain ⟨_, h2, _⟩ := h; subst h2
-        simp at he
-        rcases he with (rfl | he) | (rfl | he)
-        · exact Nat.le_refl _
-        · exact (List.pairwise_cons.mp hs).1 e he
-        · exact hab
-        · exact Nat.le_trans hab ((List.pairwise_cons.mp hl).1 e he)
-      · rename_i hab; simp at h; obtain ⟨_, h2, _⟩ := h; subst h2
-        simp at he
-        rcases he with (rfl | he) | (rfl | he)
-        · omega
-        · have := (List.pairwise_cons.mp hs).1 e he; omega
-        · exact Nat.le_refl _
-        · exact (List.pairwise_cons.mp hl).1 e he
+  cases sh <;> cases lg <;> simp only [retryHead] at h <;> (try split at h) <;> simp at h <;> rw [<- h.2.1] <;>
+    rcases he with he | he <;>
+    first | exact Nat.le_trans (by omega) (head_min hs he) | exact Nat.le_trans (by omega) (head_min hl he) | cases he
 
 /-- In every reachable state the retry candidate is the earliest deferred deadline. -/
 theorem retry_head_earliest {n : Nat} {s : St} (h : Reachable .faithful n s) {j : Job} {dl : Nat} {t : Tier}
@@ -2450,23 +2009,14 @@ theorem all_exited_clean {n : Nat} {s : St} (h : Reachable .faithful n s)
   have hi := reachable_inv h
   have hd := hi.exitAll hall
   have hc := hi.dcnt
-  refine ⟨hd, ?_, ?_, ?_⟩
-  · rcases owner_range h with ho | ⟨w, hw, ho | ho⟩
-    · exact ho
-    · exfalso
-      obtain ⟨v, hv, hov, hp⟩ := hi.pos (by rw [ho]; exact tok_pos w)
-      have := hall v hv
-      rcases hp with hp | hp <;> cases hq : s.ph v <;> simp_all [Ph.isExited, Ph.isIdle, Ph.drains]
-    · exfalso
-      obtain ⟨v, hv, hov, hp⟩ := hi.neg (by rw [ho]; have := tok_pos w; omega)
-      have := hall v hv
-      rcases hp with hp | hp <;> cases hq : s.ph v <;> simp_all [Ph.isExited, Ph.isIdle, Ph.timer]
-  · cases hs : s.short with
-    | nil => rfl
-    | cons _ _ => rw [hs] at hc; simp at hc; omega
-  · cases hs : s.long with
-    | nil => rfl
-    | cons _ _ => rw [hs] at hc; simp at hc; omega
+  refine And.intro hd (And.intro ?_ (And.intro (List.eq_nil_of_length_eq_zero (by omega))
+    (List.eq_nil_of_length_eq_zero (by omega))))
+  rcases Int.lt_trichotomy s.owner 0 with hl | hl | hl
+  . cases hi.neg hl with
+    | intro v hv => have := exited_flags (hall v hv.1); rcases hv.2.2 with h | h <;> simp [this] at h
+  . exact hl
+  . cases hi.pos hl with
+    | intro v hv => have := exited_flags (hall v hv.1); rcases hv.2.2 with h | h <;> simp [this] at h
 
 /-- A worker exits only under `acr_lib_stopping`. -/
 theorem exit_requires_stopping {n : Nat} {s : St} (h : Reachable .faithful n s) {w : Nat} (hw : w < n)

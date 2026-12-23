@@ -1,0 +1,455 @@
+;;; Pure-Alien headless RGBA8 framebuffer rasterizer + PNG/GIF encoder bridge for alien-dev.
+;;; Pure core (--caps none --strict-types): bounded allocations, exact straight-alpha Porter-Duff
+;;; source-over compositing, clipped O(log r) circles, Cohen-Sutherland clipped Bresenham lines,
+;;; disjoint thickness-clamped strokes, distinct 5x7 bitmap font, and empty-clip-safe painting.
+
+(module dev_studio_render
+  (export
+    rgba-new rgba-fill! rgba-put-px! rgba-fill-rect! rgba-fill-rect-clipped!
+    rgba-fill-circle! rgba-fill-circle-clipped! rgba-stroke-rect!
+    rgba-draw-line! rgba-draw-text! rgba-draw-text-clipped! rgba-draw-boxes!
+    rgba-encode-png rgba-encode-gif)
+
+  (import result :as res)
+  (import image :as img)
+  (import png :as png)
+  (import image_codec :as gc)
+  (import gif_encode :as gif)
+  (import dev_studio_lint :as lint)
+
+  ;; Extract red channel [0..255] from packed 0xRRGGBBAA.
+  (def- ch-r ((c i64)) -> i64 (fxand (fxshr c 24) 255))
+
+  ;; Extract green channel [0..255] from packed 0xRRGGBBAA.
+  (def- ch-g ((c i64)) -> i64 (fxand (fxshr c 16) 255))
+
+  ;; Extract blue channel [0..255] from packed 0xRRGGBBAA.
+  (def- ch-b ((c i64)) -> i64 (fxand (fxshr c 8) 255))
+
+  ;; Extract alpha channel [0..255] from packed 0xRRGGBBAA.
+  (def- ch-a ((c i64)) -> i64 (fxand c 255))
+
+  ;; Maximum of two integers.
+  (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Minimum of two integers.
+  (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Pack four [0..255] channels into little-endian RGBA32 u32 word.
+  (def- pack-le32 ((r i64) (g i64) (b i64) (a i64)) -> i64
+    (fxor (fxor r (fxshl g 8)) (fxor (fxshl b 16) (fxshl a 24))))
+
+  ;; Allocate a zeroed RGBA8 framebuffer bounded strictly by MAX-VIEWPORT-DIM and MAX-VIEWPORT-PIXELS.
+  (def rgba-new ((w i64) (h i64)) -> !u8-vec
+    (requires (and (fx>= w 1) (fx>= h 1)))
+    (let* ((cw
+             (cond
+               ((fx< w 1) 1)
+               ((fx> w (lint/MAX-VIEWPORT-DIM)) (lint/MAX-VIEWPORT-DIM))
+               (t w)))
+           (ch0
+             (cond
+               ((fx< h 1) 1)
+               ((fx> h (lint/MAX-VIEWPORT-DIM)) (lint/MAX-VIEWPORT-DIM))
+               (t h)))
+           (ch (if (fx> (fx* cw ch0) (lint/MAX-VIEWPORT-PIXELS))
+                 (imax 1 (fx/ (lint/MAX-VIEWPORT-PIXELS) cw))
+                 ch0)))
+      (u8-vec-make (fx* (fx* cw ch) 4) 0)))
+
+  ;; Blend one straight-alpha RGBA pixel at (x, y) using exact Porter-Duff source-over math.
+  ;; Handles transparent (da=0), opaque (da=255), and translucent (0<da<255) destinations identically.
+  (def rgba-put-px! ((buf !u8-vec) (bw i64) (bh i64) (x i64) (y i64) (rgba i64)) -> !u8-vec
+    (if (or (fx< x 0) (fx< y 0) (fx>= x bw) (fx>= y bh))
+      buf
+      (let ((sa (ch-a rgba)))
+        (if (fx<= sa 0)
+          buf
+          (let ((off (fx* (fx+ (fx* y bw) x) 4))
+                (sr (ch-r rgba)) (sg (ch-g rgba)) (sb (ch-b rgba)))
+            (if (fx>= sa 255)
+              (u8-vec-set-u32 buf off (pack-le32 sr sg sb 255))
+              (let ((da (u8-vec-ref buf (fx+ off 3))))
+                (cond
+                  ((fx<= da 0)
+                   (u8-vec-set-u32 buf off (pack-le32 sr sg sb sa)))
+                  ((fx>= da 255)
+                   (let* ((inv (fx- 255 sa))
+                          (dr (u8-vec-ref buf off))
+                          (dg (u8-vec-ref buf (fx+ off 1)))
+                          (db (u8-vec-ref buf (fx+ off 2)))
+                          (nr (fx/ (fx+ (fx+ (fx* sr sa) (fx* dr inv)) 127) 255))
+                          (ng (fx/ (fx+ (fx+ (fx* sg sa) (fx* dg inv)) 127) 255))
+                          (nb (fx/ (fx+ (fx+ (fx* sb sa) (fx* db inv)) 127) 255)))
+                     (u8-vec-set-u32 buf off (pack-le32 nr ng nb 255))))
+                  (t
+                   (let* ((inv (fx- 255 sa))
+                          (dr (u8-vec-ref buf off))
+                          (dg (u8-vec-ref buf (fx+ off 1)))
+                          (db (u8-vec-ref buf (fx+ off 2)))
+                          (sw (fx* sa 255))
+                          (dw (fx* da inv))
+                          (out-w (fx+ sw dw))
+                          (half (fxshr out-w 1))
+                          (na (imin 255 (fx/ (fx+ out-w 127) 255)))
+                          (nr (imin 255 (fx/ (fx+ (fx+ (fx* sr sw) (fx* dr dw)) half) out-w)))
+                          (ng (imin 255 (fx/ (fx+ (fx+ (fx* sg sw) (fx* dg dw)) half) out-w)))
+                          (nb (imin 255 (fx/ (fx+ (fx+ (fx* sb sw) (fx* db dw)) half) out-w))))
+                     (u8-vec-set-u32 buf off (pack-le32 nr ng nb na))))))))))))
+
+  ;; Fill one horizontal scanline span [x0, x1) on row y.
+  (def- fill-row-loop! ((buf !u8-vec) (bw i64) (bh i64) (y i64) (x i64) (x1 i64) (rgba i64)) -> !u8-vec
+    (if (fx>= x x1)
+      buf
+      (fill-row-loop! (rgba-put-px! buf bw bh x y rgba) bw bh y (fx+ x 1) x1 rgba)))
+
+  ;; Fill rows [y0, y1) across horizontal span [x0, x1).
+  (def- fill-rect-loop! ((buf !u8-vec) (bw i64) (bh i64) (x0 i64) (x1 i64) (y i64) (y1 i64) (rgba i64)) -> !u8-vec
+    (if (fx>= y y1)
+      buf
+      (fill-rect-loop! (fill-row-loop! buf bw bh y x0 x1 rgba) bw bh x0 x1 (fx+ y 1) y1 rgba)))
+
+  ;; Fill a clamped rectangle [x, x+w) x [y, y+h) with rgba.
+  (def rgba-fill-rect! ((buf !u8-vec) (bw i64) (bh i64) (x i64) (y i64) (w i64) (h i64) (rgba i64)) -> !u8-vec
+    (let* ((x0 (imax 0 x))
+           (y0 (imax 0 y))
+           (x1 (imin bw (fx+ x w)))
+           (y1 (imin bh (fx+ y h))))
+      (if (or (fx>= x0 x1) (fx>= y0 y1))
+        buf
+        (fill-rect-loop! buf bw bh x0 x1 y0 y1 rgba))))
+
+  ;; Fill a rectangle intersected with an explicit clip rect [cx0, cy0, cx1, cy1).
+  (def rgba-fill-rect-clipped! ((buf !u8-vec) (bw i64) (bh i64)
+                                (x i64) (y i64) (w i64) (h i64) (rgba i64)
+                                (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64)) -> !u8-vec
+    (let* ((x0 (imax (imax 0 cx0) x))
+           (y0 (imax (imax 0 cy0) y))
+           (x1 (imin (imin bw cx1) (fx+ x w)))
+           (y1 (imin (imin bh cy1) (fx+ y h))))
+      (if (or (fx>= x0 x1) (fx>= y0 y1))
+        buf
+        (fill-rect-loop! buf bw bh x0 x1 y0 y1 rgba))))
+
+  ;; O(log r) binary-search integer floor square root over [lo..hi] (max 12 steps for r <= 4096).
+  (def- isqrt-bin ((n i64) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi)
+      lo
+      (let ((mid (fxshr (fx+ (fx+ lo hi) 1) 1)))
+        (if (fx<= (fx* mid mid) n)
+          (isqrt-bin n mid hi)
+          (isqrt-bin n lo (fx- mid 1))))))
+
+  ;; Fill viewport-clipped scanlines [dy..dy-end] of a solid circle centered at (cx, cy) with radius r.
+  (def- fill-circle-loop! ((buf !u8-vec) (bw i64) (bh i64) (cx i64) (cy i64) (r i64) (r2 i64)
+                           (dy i64) (dy-end i64) (rgba i64)
+                           (cx0 i64) (cx1 i64)) -> !u8-vec
+    (if (fx> dy dy-end)
+      buf
+      (let* ((dx-max (isqrt-bin (fx- r2 (fx* dy dy)) 0 r))
+             (x0 (imax cx0 (fx- cx dx-max)))
+             (x1 (imin cx1 (fx+ (fx+ cx dx-max) 1)))
+             (py (fx+ cy dy))
+             ((b1 !u8-vec) (if (fx< x0 x1)
+                             (fill-row-loop! buf bw bh py x0 x1 rgba)
+                             buf)))
+        (fill-circle-loop! b1 bw bh cx cy r r2 (fx+ dy 1) dy-end rgba cx0 cx1))))
+
+  ;; Fill a solid circle centered at (cx, cy) with radius r, strictly bounded and clipped to [cx0, cy0, cx1, cy1).
+  (def rgba-fill-circle-clipped! ((buf !u8-vec) (bw i64) (bh i64) (cx i64) (cy i64) (r0 i64) (rgba i64)
+                                  (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64)) -> !u8-vec
+    (let* ((r (imin r0 (lint/MAX-VIEWPORT-DIM)))
+           (vx0 (imax 0 cx0)) (vy0 (imax 0 cy0))
+           (vx1 (imin bw cx1)) (vy1 (imin bh cy1)))
+      (if (or (fx<= r 0) (fx>= vx0 vx1) (fx>= vy0 vy1)
+              (fx< (fx+ cx r) vx0) (fx>= (fx- cx r) vx1)
+              (fx< (fx+ cy r) vy0) (fx>= (fx- cy r) vy1))
+        buf
+        (let* ((dy-start (imax (fx- 0 r) (fx- vy0 cy)))
+               (dy-end (imin r (fx- (fx- vy1 1) cy))))
+          (if (fx> dy-start dy-end)
+            buf
+            (fill-circle-loop! buf bw bh cx cy r (fx* r r) dy-start dy-end rgba vx0 vx1))))))
+
+  ;; Fill a solid circle centered at (cx, cy) with radius r, bounded and viewport-clipped.
+  (def rgba-fill-circle! ((buf !u8-vec) (bw i64) (bh i64) (cx i64) (cy i64) (r i64) (rgba i64)) -> !u8-vec
+    (rgba-fill-circle-clipped! buf bw bh cx cy r rgba 0 0 bw bh))
+
+  ;; Fill entire framebuffer with solid rgba.
+  (def rgba-fill! ((buf !u8-vec) (bw i64) (bh i64) (rgba i64)) -> !u8-vec
+    (rgba-fill-rect! buf bw bh 0 0 bw bh rgba))
+
+  ;; Stroke a rectangle outline with disjoint, thickness-clamped strips clipped to [cx0, cy0, cx1, cy1).
+  ;; Zero corner double-blending and zero spill outside thin boxes.
+  (def- rgba-stroke-rect-clipped! ((buf !u8-vec) (bw i64) (bh i64)
+                                   (x i64) (y i64) (w i64) (h i64) (tpx i64) (rgba i64)
+                                   (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64)) -> !u8-vec
+    (if (or (fx<= w 0) (fx<= h 0) (fx<= tpx 0))
+      buf
+      (let* ((t0 (imin tpx (imin w h)))
+             (bot-h (imin t0 (imax 0 (fx- h t0))))
+             (mid-y (fx+ y t0))
+             (mid-h (imax 0 (fx- (fx- h t0) bot-h)))
+             (rt-w (imin t0 (imax 0 (fx- w t0))))
+             ((b1 !u8-vec) (rgba-fill-rect-clipped! buf bw bh x y w t0 rgba cx0 cy0 cx1 cy1))
+             ((b2 !u8-vec) (if (fx> bot-h 0)
+                             (rgba-fill-rect-clipped! b1 bw bh x (fx- (fx+ y h) bot-h) w bot-h rgba cx0 cy0 cx1 cy1)
+                             b1))
+             ((b3 !u8-vec) (if (fx> mid-h 0)
+                             (rgba-fill-rect-clipped! b2 bw bh x mid-y t0 mid-h rgba cx0 cy0 cx1 cy1)
+                             b2)))
+        (if (and (fx> mid-h 0) (fx> rt-w 0))
+          (rgba-fill-rect-clipped! b3 bw bh (fx- (fx+ x w) rt-w) mid-y rt-w mid-h rgba cx0 cy0 cx1 cy1)
+          b3))))
+
+  ;; Stroke a rectangle outline of thickness tpx inside [x, x+w) x [y, y+h) without overlapping corners.
+  (def rgba-stroke-rect! ((buf !u8-vec) (bw i64) (bh i64) (x i64) (y i64) (w i64) (h i64) (tpx i64) (rgba i64)) -> !u8-vec
+    (rgba-stroke-rect-clipped! buf bw bh x y w h tpx rgba 0 0 bw bh))
+
+  ;; Integer absolute value.
+  (def- iabs ((v i64)) -> i64 (if (fx< v 0) (fx- 0 v) v))
+
+  ;; Cohen-Sutherland region outcode for (x, y) against [0, bw-1] x [0, bh-1].
+  (def- cs-code ((x i64) (y i64) (xm i64) (ym i64)) -> i64
+    (fxor (fxor (if (fx< x 0) 1 0) (if (fx> x xm) 2 0))
+          (fxor (if (fx< y 0) 4 0) (if (fx> y ym) 8 0))))
+
+  ;; Clip segment (x0,y0)-(x1,y1) to [0,xm] x [0,ym] via Cohen-Sutherland (max 8 iterations).
+  ;; Returns #(ok x0 y0 x1 y1).
+  (def- clip-line-go ((x0 i64) (y0 i64) (x1 i64) (y1 i64) (xm i64) (ym i64) (iters i64))
+      -> (tuple bool i64 i64 i64 i64)
+    (let ((c0 (cs-code x0 y0 xm ym))
+          (c1 (cs-code x1 y1 xm ym)))
+      (cond
+        ((and (fx= c0 0) (fx= c1 0)) (vec t x0 y0 x1 y1))
+        ((not (fx= (fxand c0 c1) 0)) (vec nil 0 0 0 0))
+        ((fx<= iters 0) (vec nil 0 0 0 0))
+        (t
+         (let* ((out (if (not (fx= c0 0)) c0 c1))
+                (dx (fx- x1 x0))
+                (dy (fx- y1 y0))
+                (pt (cond
+                      ((not (fx= (fxand out 8) 0))
+                       (cons (if (fx= dy 0) x0 (fx+ x0 (fx/ (fx* dx (fx- ym y0)) dy))) ym))
+                      ((not (fx= (fxand out 4) 0))
+                       (cons (if (fx= dy 0) x0 (fx+ x0 (fx/ (fx* dx (fx- 0 y0)) dy))) 0))
+                      ((not (fx= (fxand out 2) 0))
+                       (cons xm (if (fx= dx 0) y0 (fx+ y0 (fx/ (fx* dy (fx- xm x0)) dx)))))
+                      (t
+                       (cons 0 (if (fx= dx 0) y0 (fx+ y0 (fx/ (fx* dy (fx- 0 x0)) dx))))))))
+           (if (fx= out c0)
+             (clip-line-go (car pt) (cdr pt) x1 y1 xm ym (fx- iters 1))
+             (clip-line-go x0 y0 (car pt) (cdr pt) xm ym (fx- iters 1))))))))
+
+  ;; Bresenham line loop terminating strictly upon reaching (x1, y1).
+  (def- line-loop! ((buf !u8-vec) (bw i64) (bh i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64)
+                    (dx i64) (dy i64) (sx i64) (sy i64) (err i64) (rgba i64) (steps i64)) -> !u8-vec
+    (let (((b1 !u8-vec) (rgba-put-px! buf bw bh x0 y0 rgba)))
+      (if (or (fx<= steps 1) (and (fx= x0 x1) (fx= y0 y1)))
+        b1
+        (let* ((e2 (fx* 2 err))
+               (nx (if (fx>= e2 dy) (fx+ x0 sx) x0))
+               (er1 (if (fx>= e2 dy) (fx+ err dy) err))
+               (ny (if (fx<= e2 dx) (fx+ y0 sy) y0))
+               (er2 (if (fx<= e2 dx) (fx+ er1 dx) er1)))
+          (line-loop! b1 bw bh nx ny x1 y1 dx dy sx sy er2 rgba (fx- steps 1))))))
+
+  ;; Draw a viewport-clipped 1-pixel Bresenham line segment from (x0, y0) to (x1, y1) inclusive without overshoot.
+  (def rgba-draw-line! ((buf !u8-vec) (bw i64) (bh i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rgba i64)) -> !u8-vec
+    (if (or (fx<= bw 0) (fx<= bh 0))
+      buf
+      (let ((cl (clip-line-go x0 y0 x1 y1 (fx- bw 1) (fx- bh 1) 8)))
+        (if (not (at cl 0))
+          buf
+          (let* ((ax0 (at cl 1)) (ay0 (at cl 2)) (ax1 (at cl 3)) (ay1 (at cl 4))
+                 (dx (iabs (fx- ax1 ax0)))
+                 (ady (iabs (fx- ay1 ay0)))
+                 (dy (fx- 0 ady))
+                 (sx (if (fx< ax0 ax1) 1 -1))
+                 (sy (if (fx< ay0 ay1) 1 -1))
+                 (steps (fx+ (imax dx ady) 1)))
+            (line-loop! buf bw bh ax0 ay0 ax1 ay1 dx dy sx sy (fx+ dx dy) rgba steps))))))
+
+  ;; Minimal 5x7 uppercase/digit/punctuation bitmap packed as 35 bits: bit (row*5 + col), row 0..6, col 0..4.
+  ;; Unknown characters render as a distinct 5x7 checkerboard glyph (never colliding with 'O' or '0').
+  (def- glyph-bits ((ch i64)) -> i64
+    (let ((u (if (and (fx>= ch 97) (fx<= ch 122)) (fx- ch 32) ch)))
+      (cond
+        ((fx= u 32) 0)
+        ((fx= u 33) 136381444)
+        ((fx= u 43) 138509440)
+        ((fx= u 45) 1015808)
+        ((fx= u 46) 134217728)
+        ((fx= u 47) 1084556560)
+        ((fx= u 58) 4227080)
+        ;; Digits 0-9 (full 7 rows, distinct shapes)
+        ((fx= u 48) 15644732942)
+        ((fx= u 49) 33424594052)
+        ((fx= u 50) 33302226382)
+        ((fx= u 51) 15586366478)
+        ((fx= u 52) 17750213656)
+        ((fx= u 53) 15586099743)
+        ((fx= u 54) 15643667502)
+        ((fx= u 55) 4364247583)
+        ((fx= u 56) 15644733966)
+        ((fx= u 57) 15587424782)
+        ;; Letters A-Z (full 7 rows, distinct D vs B and O vs 8)
+        ((fx= u 65) 18824052238)
+        ((fx= u 66) 16686266895)
+        ((fx= u 67) 15602844174)
+        ((fx= u 68) 16686022159)
+        ((fx= u 69) 33320266783)
+        ((fx= u 70) 1108384799)
+        ((fx= u 71) 15645540878)
+        ((fx= u 72) 18824068625)
+        ((fx= u 73) 15168734222)
+        ((fx= u 74) 15644460062)
+        ((fx= u 75) 18546957841)
+        ((fx= u 76) 33320256545)
+        ((fx= u 77) 18823562929)
+        ((fx= u 78) 18832959249)
+        ((fx= u 79) 15644006926)
+        ((fx= u 80) 1108385311)
+        ((fx= u 81) 24268191246)
+        ((fx= u 82) 18546957839)
+        ((fx= u 83) 15586357774)
+        ((fx= u 84) 4433519775)
+        ((fx= u 85) 15644006929)
+        ((fx= u 86) 4641234449)
+        ((fx= u 87) 11386037777)
+        ((fx= u 88) 18610457105)
+        ((fx= u 89) 4433521169)
+        ((fx= u 90) 33302226463)
+        ;; Distinct checkerboard fallback glyph for unknown characters.
+        (t 22906492245))))
+
+  ;; Draw one 5x7 glyph at (gx, gy) with integer scale, strictly clipped to [cx0, cy0, cx1, cy1).
+  (def- draw-glyph-loop! ((buf !u8-vec) (bw i64) (bh i64) (gx i64) (gy i64) (scale i64)
+                          (bits i64) (rgba i64) (row i64) (col i64)
+                          (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64)) -> !u8-vec
+    (cond
+      ((fx>= row 7) buf)
+      ((fx>= col 5) (draw-glyph-loop! buf bw bh gx gy scale bits rgba (fx+ row 1) 0 cx0 cy0 cx1 cy1))
+      (t
+       (if (fx= (fxand (fxshr bits (fx+ (fx* row 5) col)) 1) 1)
+         (draw-glyph-loop! (rgba-fill-rect-clipped! buf bw bh (fx+ gx (fx* col scale)) (fx+ gy (fx* row scale))
+                                                    scale scale rgba cx0 cy0 cx1 cy1)
+                           bw bh gx gy scale bits rgba row (fx+ col 1) cx0 cy0 cx1 cy1)
+         (draw-glyph-loop! buf bw bh gx gy scale bits rgba row (fx+ col 1) cx0 cy0 cx1 cy1)))))
+
+  ;; Draw ASCII text string clipped per-pixel to [cx0, cy0, cx1, cy1).
+  (def- draw-text-loop! ((buf !u8-vec) (bw i64) (bh i64) (txt str) (i i64) (n i64)
+                         (x i64) (y i64) (scale i64) (rgba i64)
+                         (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64)) -> !u8-vec
+    (if (or (fx>= i n) (fx>= x cx1))
+      buf
+      (let ((adv (fx* 6 scale)))
+        (if (fx> (fx+ x adv) cx0)
+          (draw-text-loop! (draw-glyph-loop! buf bw bh x y scale (glyph-bits (byte txt i)) rgba 0 0 cx0 cy0 cx1 cy1)
+                           bw bh txt (fx+ i 1) n (fx+ x adv) y scale rgba cx0 cy0 cx1 cy1)
+          (draw-text-loop! buf bw bh txt (fx+ i 1) n (fx+ x adv) y scale rgba cx0 cy0 cx1 cy1)))))
+
+  ;; Draw ASCII text string clipped strictly to [cx0, cy0, cx1, cy1) using shared lint glyph scale.
+  (def rgba-draw-text-clipped! ((buf !u8-vec) (bw i64) (bh i64) (txt str) (x i64) (y i64)
+                                (font-px i64) (rgba i64)
+                                (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64)) -> !u8-vec
+    (let ((vx0 (imax 0 cx0)) (vy0 (imax 0 cy0))
+          (vx1 (imin bw cx1)) (vy1 (imin bh cy1)))
+      (if (or (fx<= (len txt) 0) (fx>= vx0 vx1) (fx>= vy0 vy1))
+        buf
+        (draw-text-loop! buf bw bh txt 0 (len txt) x y (lint/text-glyph-scale font-px) rgba vx0 vy0 vx1 vy1))))
+
+  ;; Draw ASCII text string at (x, y) clipped to [x, x+max-w) x [0, bh).
+  (def rgba-draw-text! ((buf !u8-vec) (bw i64) (bh i64) (txt str) (x i64) (y i64)
+                        (font-px i64) (rgba i64) (max-w i64)) -> !u8-vec
+    (let ((cx1 (imin bw (if (fx> max-w 0) (fx+ x max-w) bw))))
+      (rgba-draw-text-clipped! buf bw bh txt x y font-px rgba (imax 0 x) 0 cx1 bh)))
+
+  ;; Conditionally paint box fill, preserving !u8-vec uniqueness.
+  (def- paint-box-bg! ((buf !u8-vec) (bw i64) (bh i64) (x i64) (y i64) (w i64) (h i64) (bg i64)
+                       (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64)) -> !u8-vec
+    (if (fx> (ch-a bg) 0) (rgba-fill-rect-clipped! buf bw bh x y w h bg cx0 cy0 cx1 cy1) buf))
+
+  ;; Conditionally paint box border, preserving !u8-vec uniqueness.
+  (def- paint-box-bdr! ((buf !u8-vec) (bw i64) (bh i64) (x i64) (y i64) (w i64) (h i64) (bdr i64)
+                        (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64)) -> !u8-vec
+    (if (and (fx> w 2) (fx> h 2)) (rgba-stroke-rect-clipped! buf bw bh x y w h 1 bdr cx0 cy0 cx1 cy1) buf))
+
+  ;; Conditionally paint box label, preserving !u8-vec uniqueness.
+  (def- paint-box-txt! ((buf !u8-vec) (bw i64) (bh i64) (txt str) (tx i64) (ty i64) (scale i64) (fg i64)
+                        (tcx0 i64) (tcy0 i64) (tcx1 i64) (tcy1 i64)) -> !u8-vec
+    (if (and (fx> (len txt) 0) (fx< tcx0 tcx1) (fx< tcy0 tcy1))
+      (draw-text-loop! buf bw bh txt 0 (len txt) tx ty scale (if (fx> (ch-a fg) 0) fg -1) tcx0 tcy0 tcx1 tcy1)
+      buf))
+
+  ;; Render a list of StudioBoxes in order, honoring explicit empty clips (clip-w == 0 or clip-h == 0).
+  (def- draw-boxes-loop! ((buf !u8-vec) (bw i64) (bh i64) (bs (list lint/StudioBox))) -> !u8-vec
+    (if (null bs)
+      buf
+      (let* ((b (car bs))
+             (x (lint/studiobox-x b))
+             (y (lint/studiobox-y b))
+             (w (lint/studiobox-w b))
+             (h (lint/studiobox-h b))
+             (cw (lint/studiobox-clip-w b))
+             (ch (lint/studiobox-clip-h b))
+             (has-clip (and (fx>= cw 0) (fx>= ch 0)))
+             (cx0 (if has-clip (imax 0 (lint/studiobox-clip-x b)) 0))
+             (cy0 (if has-clip (imax 0 (lint/studiobox-clip-y b)) 0))
+             (cx1 (if has-clip (imin bw (fx+ (lint/studiobox-clip-x b) cw)) bw))
+             (cy1 (if has-clip (imin bh (fx+ (lint/studiobox-clip-y b) ch)) bh)))
+        (if (or (fx>= cx0 cx1) (fx>= cy0 cy1))
+          (draw-boxes-loop! buf bw bh (cdr bs))
+          (let* ((bdr (if (lint/studiobox-interactive b) 1315860479 808464639))
+                 (txt (lint/studiobox-text b))
+                 (scale (lint/text-glyph-scale (lint/studiobox-font-px b)))
+                 (tx (fx+ x 6))
+                 (ty (fx+ y (imax 4 (fxshr (fx- h (fx* 7 scale)) 1))))
+                 (tcx0 (imax cx0 x))
+                 (tcy0 (imax cy0 y))
+                 (tcx1 (imin cx1 (fx+ x (imax 0 (fx- w 4)))))
+                 (tcy1 (imin cy1 (fx+ y h)))
+                 ((b1 !u8-vec) (paint-box-bg! buf bw bh x y w h (lint/studiobox-bg-rgba b) cx0 cy0 cx1 cy1))
+                 ((b2 !u8-vec) (paint-box-bdr! b1 bw bh x y w h bdr cx0 cy0 cx1 cy1))
+                 ((b3 !u8-vec) (paint-box-txt! b2 bw bh txt tx ty scale (lint/studiobox-fg-rgba b) tcx0 tcy0 tcx1 tcy1)))
+            (draw-boxes-loop! b3 bw bh (cdr bs)))))))
+
+  ;; Render StudioBox list onto a fresh RGBA8 canvas with bg-rgba clear color.
+  (def rgba-draw-boxes! ((bw i64) (bh i64) (bg-rgba i64) (boxes (list lint/StudioBox))) -> !u8-vec
+    (draw-boxes-loop! (rgba-fill! (rgba-new bw bh) bw bh bg-rgba) bw bh boxes))
+
+  ;; Convert a list of RGBA8 u8-vec frames into Image list and parallel delay-cs list.
+  (def- frames-to-images ((w i64) (h i64) (fs (list u8-vec)) (delay-cs i64)
+                          (acc-im (list img/Image)) (acc-dl (list i64)))
+      -> (res/Result (pair (list img/Image) (list i64)) str)
+    (if (null fs)
+      (res/Ok (cons (reverse acc-im) (reverse acc-dl)))
+      (match (img/image-make w h 4 8 (car fs))
+        ((res/Err e) (res/Err e))
+        ((res/Ok im) (frames-to-images w h (cdr fs) delay-cs (cons im acc-im) (cons delay-cs acc-dl))))))
+
+  ;; Encode an RGBA8 framebuffer to PNG bytes via lib/png.
+  (def rgba-encode-png ((w i64) (h i64) (rgba u8-vec)) -> (res/Result str str)
+    (if (not (lint/valid-viewport? w h))
+      (res/Err "viewport dimensions out of allowed bounds [64..4096]")
+      (match (img/image-make w h 4 8 rgba)
+        ((res/Err e) (res/Err e))
+        ((res/Ok im) (png/png-encode im)))))
+
+  ;; Encode a sequence of RGBA8 framebuffers to an animated GIF89a via lib/gif_encode.
+  (def rgba-encode-gif ((w i64) (h i64) (frames (list u8-vec)) (delay-cs i64)) -> (res/Result str str)
+    (let ((nf (len frames))
+          (dcs
+            (cond
+              ((fx< delay-cs 2) 2)
+              ((fx> delay-cs 500) 500)
+              (t delay-cs))))
+      (cond
+        ((not (lint/valid-viewport? w h)) (res/Err "viewport dimensions out of allowed bounds [64..4096]"))
+        ((fx<= nf 0) (res/Err "gif requires at least 1 frame"))
+        ((fx> (fx* (fx* w h) nf) (lint/MAX-GIF-TOTAL-PIXELS))
+         (res/Err "gif capture exceeds 32M total pixel budget"))
+        (t
+         (match (frames-to-images w h frames dcs nil nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok pr) (gif/encode (car pr) (cdr pr) 0 nil (gc/codec-default-limits)))))))))

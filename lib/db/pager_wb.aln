@@ -18,13 +18,15 @@
     page-rec-p rec-row-delta rec-min-words stage-size stage-scan stage-scan-gen dir-store dir-fsync page-image
     meta-rec-ok-p state-dir open-params wal-has-valid-block-after-p)
 
-  ;; Smallest key of keys[i..n) (lo so far).
-  (def- key-min ((keys i64-vec) (i i64) (n i64) (lo i64)) -> i64
-    (if (fx>= i n) lo (let ((k (i64-vec-ref keys i))) (key-min keys (fx+ i 1) n (if (fx< k lo) k lo)))))
+  ;; Read proven-fixnum word i of i64-vec v without cold BigInt-boxing fallback.
+  (defmacro rd-fx (v i) `(fx+ (i64-vec-ref ,v ,i) 0))
 
-  ;; Largest key of keys[i..n) (hi so far).
-  (def- key-max ((keys i64-vec) (i i64) (n i64) (hi i64)) -> i64
-    (if (fx>= i n) hi (let ((k (i64-vec-ref keys i))) (key-max keys (fx+ i 1) n (if (fx> k hi) k hi)))))
+  ;; Single-pass min and max of keys[i..n) returned as (lo . hi).
+  (def- key-minmax ((keys i64-vec) (i i64) (n i64) (lo i64) (hi i64)) -> (pair i64 i64)
+    (if (fx>= i n)
+      (cons lo hi)
+      (let ((k (rd-fx keys i)))
+        (key-minmax keys (fx+ i 1) n (if (fx< k lo) k lo) (if (fx> k hi) k hi)))))
 
   ;; Number of significant bits of x >= 0 (0 for 0), counted from b.
   (def- bit-len ((x i64) (b i64)) -> i64
@@ -32,44 +34,45 @@
 
   ;; Pack element i as (keys[i] - lo) * 2^ib + i into w[i..n).
   (def- pack ((w !i64-vec) (keys i64-vec) (i i64) (n i64) (lo i64) (ib i64)) -> !i64-vec
-    (if (fx>= i n) w (pack (i64-vec-set w i (fxor (fxshl (fx- (i64-vec-ref keys i) lo) ib) i)) keys (fx+ i 1) n lo ib)))
+    (if (fx>= i n) w (pack (i64-vec-set w i (fxor (fxshl (fx- (rd-fx keys i) lo) ib) i)) keys (fx+ i 1) n lo ib)))
 
   ;; Count the 11-bit digit (w >> sh) & 2047 of src[i..n) into cnt.
-  (def- hist ((src i64-vec) (cnt !i64-vec) (i i64) (n i64) (sh i64)) -> !i64-vec
+  (def- hist ((src &i64-vec) (cnt !i64-vec) (i i64) (n i64) (sh i64)) -> !i64-vec
     (if (fx>= i n)
       cnt
-      (let* ((g (fxand (fxshr (i64-vec-ref src i) sh) 2047))
-             (c (fx+ (i64-vec-ref cnt g) 1)))
+      (let* ((g (fxand (fxshr (rd-fx src i) sh) 2047))
+             (c (fx+ (rd-fx cnt g) 1)))
         (hist src (i64-vec-set cnt g c) (fx+ i 1) n sh))))
 
   ;; Turn digit counts cnt[i..2048) into exclusive prefix sums starting at acc (each digit's first output slot).
   (def- prefix ((cnt !i64-vec) (i i64) (acc i64)) -> !i64-vec
     (if (fx>= i 2048)
       cnt
-      (let ((c (i64-vec-ref cnt i)))
+      (let ((c (rd-fx cnt i)))
         (prefix (i64-vec-set cnt i acc) (fx+ i 1) (fx+ acc c)))))
 
   ;; Stable scatter of src[i..n) into dst by digit, cnt holding each digit's next output slot.
-  (def- scatter ((src i64-vec) (cnt !i64-vec) (dst !i64-vec) (i i64) (n i64) (sh i64)) -> !i64-vec
+  (def- scatter ((src &i64-vec) (cnt !i64-vec) (dst !i64-vec) (i i64) (n i64) (sh i64)) -> !i64-vec
     (if (fx>= i n)
       dst
-      (let* ((w (i64-vec-ref src i))
+      (let* ((w (rd-fx src i))
              (g (fxand (fxshr w sh) 2047))
-             (p (i64-vec-ref cnt g)))
+             (p (rd-fx cnt g)))
         (scatter src (i64-vec-set cnt g (fx+ p 1)) (i64-vec-set dst p w) (fx+ i 1) n sh))))
 
-  ;; One stable 11-bit digit pass at shift sh, then the passes above it up to bit top.
-  (def- passes ((src i64-vec) (n i64) (sh i64) (top i64)) -> i64-vec
+  ;; Ping-pong stable 11-bit radix passes from shift sh up to top reusing src and dst (zero n-word per-pass allocations).
+  (def- passes ((src !i64-vec) (dst !i64-vec) (n i64) (sh i64) (top i64)) -> !i64-vec
     (if (fx>= sh top)
       src
       (let* (((c0 !i64-vec) (hist src (i64-vec-make 2048 0) 0 n sh))
              ((c1 !i64-vec) (prefix c0 0 0))
-             (dst (scatter src c1 (i64-vec-make n 0) 0 n sh)))
-        (passes dst n (fx+ sh 11) top))))
+             ((d1 !i64-vec) (scatter src c1 dst 0 n sh))
+             (sh1 (fx+ sh 11)))
+        (if (fx>= sh1 top) d1 (passes d1 src n sh1 top)))))
 
-  ;; Store the index bits (mask m) of the packed words src[i..n) into dst.
-  (def- unpack ((dst !i64-vec) (src i64-vec) (i i64) (n i64) (m i64)) -> !i64-vec
-    (if (fx>= i n) dst (unpack (i64-vec-set dst i (fxand (i64-vec-ref src i) m)) src (fx+ i 1) n m)))
+  ;; Store the index bits (mask m) of the packed words src[i..n) in place into src (zero extra unpack allocation).
+  (def- unpack-inplace ((src !i64-vec) (i i64) (n i64) (m i64)) -> !i64-vec
+    (if (fx>= i n) src (unpack-inplace (i64-vec-set src i (fxand (rd-fx src i) m)) (fx+ i 1) n m)))
 
   ;; Batch indices 0..n-1 in ascending key order, equal keys in index order (stable), for n = len keys >= 1 fixnum
   ;; keys (the identity, without sorting, when they already ascend). Returns an empty vector when (key - min) and the index do not fit one fixnum together (keys spread over
@@ -83,21 +86,23 @@
 
   ;; True when keys[i-1] <= keys[i] for every i in [i, n) (already in stable order).
   (def- asc-p ((keys i64-vec) (i i64) (n i64)) -> bool
-    (cond ((fx>= i n) t) ((fx> (i64-vec-ref keys (fx- i 1)) (i64-vec-ref keys i)) nil) (t (asc-p keys (fx+ i 1) n))))
+    (cond ((fx>= i n) t) ((fx> (rd-fx keys (fx- i 1)) (rd-fx keys i)) nil) (t (asc-p keys (fx+ i 1) n))))
 
   ;; True when keys[i-1 .. n) strictly ascend (no repeated key), so every sorted run of the batch can stream in as is.
   (def strict-asc-p ((keys i64-vec) (i i64) (n i64)) -> bool
-    (cond ((fx>= i n) t) ((fx>= (i64-vec-ref keys (fx- i 1)) (i64-vec-ref keys i)) nil) (t (strict-asc-p keys (fx+ i 1) n))))
+    (cond ((fx>= i n) t) ((fx>= (rd-fx keys (fx- i 1)) (rd-fx keys i)) nil) (t (strict-asc-p keys (fx+ i 1) n))))
 
   ;; v[i] = i for i in [i, n).
   (def- iota ((v !i64-vec) (i i64) (n i64)) -> !i64-vec
     (if (fx>= i n) v (iota (i64-vec-set v i i) (fx+ i 1) n)))
 
-  ;; pager-batch-order of keys that are not already ascending: the packed radix sort.
+  ;; pager-batch-order of keys that are not already ascending: the packed radix sort (ping-pong buffers + in-place unpack).
   (def- radix-order ((keys i64-vec)) -> i64-vec
     (let* ((n (i64-vec-len keys))
-           (lo (if (fx> n 0) (key-min keys 1 n (i64-vec-ref keys 0)) 0))
-           (hi (if (fx> n 0) (key-max keys 1 n (i64-vec-ref keys 0)) 0))
+           (k0 (if (fx> n 0) (rd-fx keys 0) 0))
+           (mm (if (fx> n 0) (key-minmax keys 1 n k0 k0) (cons 0 0)))
+           (lo (car mm))
+           (hi (cdr mm))
            (ib (bit-len n 0)))
       (if (or (fx= n 0) (fx< lo -288230376151711744) (fx> hi 288230376151711744))
         (i64-vec-make 0 0)
@@ -105,8 +110,8 @@
           (if (fx> (fx+ kb ib) 59)
             (i64-vec-make 0 0)
             (let* (((w0 !i64-vec) (pack (i64-vec-make n 0) keys 0 n lo ib))
-                   (ws (passes w0 n ib (fx+ ib kb))))
-              (unpack (i64-vec-make n 0) ws 0 n (fx- (fxshl 1 ib) 1))))))))
+                   ((ws !i64-vec) (passes w0 (i64-vec-make n 0) n ib (fx+ ib kb))))
+              (unpack-inplace ws 0 n (fx- (fxshl 1 ib) 1))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Pure page/meta codecs and positional I/O helpers of db.pager
@@ -161,12 +166,15 @@
       ((fixnump (bytes-i64-at s o)) (words-fix-p s (fx+ o 8) (fx- n 1)))
       (t nil)))
 
-  ;; A 4096-byte meta page image for slot pid with per-file generation gen (word 10, bytes 80..87).
+  ;; A 4096-byte meta page image for slot pid with per-file generation gen (word 10, bytes 80..87): one zeroed u8-vec
+  ;; sealed in place with CRC32C and converted zero-copy via FBIP bytes-from-tvec.
   (def meta-page-gen ((pid i64) (seq i64) (lsn i64) (root i64) (np i64) (ht i64) (rows i64) (gen i64)) -> str
-    (let ((sb (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64!
-                (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64!
-                  (strbuf-new 4104) (PG-MAGIC)) pid) lsn) root) np) ht) rows) 0) 1) seq) gen)))
-      (page-seal (cat (strbuf-to-str sb) (bytes-from-tvec (i64-vec-make 501 0) 0 501)))))
+    (let* (((u0 !u8-vec) (u8-vec-make 4096 0))
+           ((u1 !u8-vec) (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-set-u64
+                           (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-set-u64 u0
+                             0 (PG-MAGIC)) 8 pid) 16 lsn) 24 root) 32 np) 40 ht) 48 rows) 64 1) 72 seq) 80 gen))
+           (crc (crc32c-u8-vec (crc32c-u8-vec 0 u1 0 56) u1 64 4032)))
+      (bytes-from-tvec (u8-vec-set-u32 u1 56 crc) 0 4096)))
 
   ;; A 4096-byte meta page image for slot pid: checkpoint LSN, root, page count, height, row count and sequence (gen 0).
   (def meta-page ((pid i64) (seq i64) (lsn i64) (root i64) (np i64) (ht i64) (rows i64)) -> str
@@ -559,39 +567,29 @@
   ;; Sealed page images of db.pager frames
   ;; ---------------------------------------------------------------------------
 
-  ;; Copy state words b+k0 .. b+k0+n-1 into words k0.. of the scratch vector tmp as straight-line stores.
-  (defmacro copy-out (tmp st b k0 n)
-    (let ((go (lambda (self k acc)
-                (if (= k (+ k0 n))
-                  acc
-                  (self self (+ k 1) (list 'i64-vec-set acc k (list 'i64-vec-ref st (list 'fx+ b k))))))))
-      (go go k0 tmp)))
-
-  ;; Copy the 16-word chunks of the page at b that hold the header (chunk 0) or overlap the live entry words [lo, hi)
-  ;; into the zeroed scratch vector tmp (32 straight-line chunk copies, each skipped when it holds no live word).
-  (defmacro copy-live-chunks (tmp st b lo hi)
-    (let* ((nm (lambda (c) (sym (cat "pg-ck" (str c)))))
-           (binds (lambda (self c acc)
-                    (if (= c 32)
-                      (reverse acc)
-                      (let ((prev (if (= c 0) tmp (nm (- c 1))))
-                            (test (if (= c 0) t (list 'and (list 'fx< (* c 16) hi) (list 'fx> (+ (* c 16) 16) lo)))))
-                        (self self (+ c 1)
-                              (cons (list (list (nm c) '!i64-vec) (list 'if test (list 'copy-out prev st b (* c 16) 16) prev))
-                                    acc)))))))
-      (list 'let* (binds binds 0 nil) (nm 31))))
-
-  ;; Zero scratch words [i, e) (clears the stale slot words a boundary chunk copy brought along).
-  (def- tmp-zero ((tmp !i64-vec) (i i64) (e i64)) -> !i64-vec
-    (if (fx>= i e) tmp (tmp-zero (i64-vec-set tmp i 0) (fx+ i 1) e)))
+  ;; Copy live entry words [i, hi) from frame base b into pre-zeroed 512-word scratch tmp (2-arm 4-word unrolled counted
+  ;; loop keeps -O2 BCE/PWF hoisting active with zero macro code bloat).
+  (def- copy-live-loop ((tmp !i64-vec) (st &i64-vec) (b i64) (i i64) (hi i64)) -> !i64-vec
+    (cond
+      ((fx<= (fx+ i 4) hi)
+       (let ((bi (fx+ b i)))
+         (copy-live-loop
+           (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set tmp i (i64-vec-ref st bi))
+                                                 (fx+ i 1) (i64-vec-ref st (fx+ bi 1)))
+                                     (fx+ i 2) (i64-vec-ref st (fx+ bi 2)))
+                        (fx+ i 3) (i64-vec-ref st (fx+ bi 3)))
+           st b (fx+ i 4) hi)))
+      ((fx< i hi) (copy-live-loop (i64-vec-set tmp i (i64-vec-ref st (fx+ b i))) st b (fx+ i 1) hi))
+      (t tmp)))
 
   ;; Serialize the frame page whose words start at state index b as a sealed APG1 image with free slots zeroed (header
-  ;; word 3 = key count, word 4 bits 32.. = first slot). A borrow of the state.
+  ;; word 3 = key count, word 4 bits 32.. = first slot). Compact 4-word inline copy (eliminates 133 KiB I-cache bloat).
   (def page-image ((st &i64-vec) (b i64)) -> str
-    (let* ((lo (fx+ 8 (fx* (fxand (fxshr (i64-vec-ref st (fx+ b 4)) 32) 65535) 2)))
-           (hi (fx+ lo (fx* (i64-vec-ref st (fx+ b 3)) 2)))
-           ((t0 !i64-vec) (i64-vec-make 512 0)) ((t1 !i64-vec) (copy-live-chunks t0 st b lo hi))
-           ((t2 !i64-vec) (tmp-zero t1 8 (if (fx< lo 16) lo 16)))
-           ((t3 !i64-vec) (tmp-zero t2 (if (fx< (fxand lo -16) 16) 16 (fxand lo -16)) lo))
-           ((t4 !i64-vec) (tmp-zero t3 hi (fxand (fx+ hi 15) -16))))
-      (page-seal (bytes-from-tvec t4 0 512)))))
+    (let* ((lo (fx+ 8 (fxshl (fxand (fxshr (rd-fx st (fx+ b 4)) 32) 65535) 1)))
+           (hi (fx+ lo (fxshl (rd-fx st (fx+ b 3)) 1)))
+           ((t0 !i64-vec) (i64-vec-make 512 0))
+           ((t1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set t0
+                            0 (rd-fx st b)) 1 (rd-fx st (fx+ b 1))) 2 (rd-fx st (fx+ b 2))) 3 (rd-fx st (fx+ b 3)))
+                            4 (rd-fx st (fx+ b 4))) 5 (rd-fx st (fx+ b 5))) 6 (rd-fx st (fx+ b 6))))
+           ((t2 !i64-vec) (copy-live-loop t1 st b lo hi)))
+      (page-seal (bytes-from-tvec t2 0 512)))))

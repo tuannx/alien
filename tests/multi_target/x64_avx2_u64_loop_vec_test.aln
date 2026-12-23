@@ -1323,6 +1323,32 @@
             (fx= (count-lines-sub clone "\tmulx " 0) 0))))
     (t (s41-clone-dispatch-ok-p (cdr ls) s41-addr))))
 
+;; True when `ls` emits an entry `rt_has_sse41` (`s41-addr`) dispatch (`mov`/`test %rax,%rax`/`je|jne`) before the first `pshufb`.
+(def- s41-has-entry-dispatch-p ((ls (list str)) (s41-addr str)) -> bool
+  (cond
+    ((or (fx= (len s41-addr) 0) (null ls) (null (cdr ls)) (null (cdr (cdr ls)))) nil)
+    ((s/contains (car ls) "\tpshufb ") nil)
+    ((and (s/contains (car ls) "\tmov ")
+          (s/contains (car ls) "(%rip),%rax")
+          (equal (tok-after (car ls) "# ") s41-addr)
+          (s/contains (car (cdr ls)) "\ttest   %rax,%rax")
+          (or (s/contains (car (cdr (cdr ls))) "\tje ")
+              (s/contains (car (cdr (cdr ls))) "\tjne "))) t)
+    (t (s41-has-entry-dispatch-p (cdr ls) s41-addr))))
+
+;; Find the unique `s41-only-mul` hot PTW worker chunk (header `<s41-only-mul.` or `<s41-only-mul__` with `pshufb`).
+;; Returns `(count . chunk)` so callers can assert `count == 1` (fail-closed on 0 or ambiguous matches).
+(def- s41-find-worker ((fns (list str)) (cnt i64) (hit str)) -> (pair i64 str)
+  (if (null fns)
+    (cons cnt hit)
+    (let* ((c (car fns))
+           (nl (string-find c "\n" 0))
+           (hdr (if (fx< nl 0) c (sub c 0 nl))))
+      (if (and (or (s/contains hdr "<s41-only-mul.") (s/contains hdr "<s41-only-mul__"))
+               (s/contains c "\tpshufb "))
+        (s41-find-worker (cdr fns) (fx+ cnt 1) c)
+        (s41-find-worker (cdr fns) cnt hit)))))
+
 ;; Pin named `mulx-rrr` IR opcode dispatch, 128-bit carry-add canonicalization (`l.shr` hoisted before `l.add.c`),
 ;; x86-64 `mulx`+`add`+`adc` + `ALIEN_NO_BMI2=1` fallback parity, cold straight-line & SSE4.1-only clone guards,
 ;; AArch64 `adds`->`adc` pairs inside `mul128-pin`, and Wasm32 build parity.
@@ -1362,7 +1388,7 @@
                     "  (let* ((src (u8-vec-make 64 7)) ((out !u8-vec) (u8-vec-make 64 0)))\n"
                     "    (print (cat (str (mul128-pin 0 100003 (u64 1) (u64 2) (u64 0) (u64 0)))\n"
                     "                (cat \" \" (cat (str (cold-mul-noclone 1000003 29 1000))\n"
-                    "                              (cat \" \" (str (s41-only-mul out src 0 64 1000003 29))))))) 0))\n"))
+                    "                              (cat \" \" (str (s41-only-mul out src 0 64 (fx+ 1000003 (len (cli-args))) 29))))))) 0))\n"))
          (_w (write-file src code))
          (c1 (sh/exec-cmd (list alien "--compiler" comp "-O1" "--file" src "--bin" b1) ""))
          (c2 (sh/exec-cmd (list alien "--compiler" comp "-O2" "-g" "--verify-ir" "--file" src "--bin" b2) ""))
@@ -1382,13 +1408,18 @@
          (fn2 (if (null od-fns) "" (fn-chunk od-fns "mul128-pin")))
          (fn-nc (if (null od-fns) "" (fn-chunk od-fns "cold-mul-noclone")))
          (fn-s41 (if (null od-fns) "" (fn-chunk od-fns "s41-only-mul")))
+         (s41-w (if (null od-fns) (cons 0 "") (s41-find-worker od-fns 0 "")))
+         (fn-s41-w (cdr s41-w))
          (s41-addr (if (null od-fns) "" (find-sse41-addr (s/split-lines (fn-chunk od-fns "m4b_detect_sse41")))))
          (fn2-ls (s/split-lines fn2))
          (fn-s41-ls (s/split-lines fn-s41))
+         (fn-s41-w-ls (s/split-lines fn-s41-w))
          (ok-x64 (and (fx> (len fn2) 0) (x64-has-seq3-p fn2-ls "\tmulx ") (x64-has-seq3-p fn2-ls "\tshr    $0x3f")))
          (ok-nc (and (fx> (len fn-nc) 0) (s/contains fn-nc "\tmul ") (not (s/contains fn-nc "\tmulx "))))
-         (ok-s41 (and (fx> (len fn-s41) 0) (s41-clone-dispatch-ok-p fn-s41-ls s41-addr)
-                      (not (s/contains fn-s41 "\tmulx "))))
+         (ok-s41 (and (fx> (len fn-s41) 0) (not (s/contains fn-s41 "\tmulx "))
+                      (not (s41-has-entry-dispatch-p fn-s41-ls s41-addr))
+                      (fx= (car s41-w) 1) (s41-clone-dispatch-ok-p fn-s41-w-ls s41-addr)
+                      (not (s/contains fn-s41-w "\tmulx "))))
          (abin (if (fx= (at ca 0) 0) (read-file ba) ""))
          (sym-a (if (and (stringp nm) (fx> (len nm) 0) (fx= (at ca 0) 0))
                   (find-nm-sym (s/split-lines (at (sh/exec-cmd (list nm "-S" ba) "") 1)) "mul128-pin") nil))
@@ -1413,7 +1444,8 @@
                           (progn (print "[SKIP] x86-64 mul128-pin disassembly: objdump not found") 0)
                           (fx+ (ck ok-x64 "x86-64 mul128-pin disassembly emits BMI2 mulx + fused add/adc + hoisted shr $0x3f" fn2)
                                (fx+ (ck ok-nc "x86-64 cold-mul-noclone does NOT trigger BMI2 mulx cloning outside loop" fn-nc)
-                                    (ck ok-s41 "x86-64 s41-only-mul entry rt_has_sse41 dispatch splits guarded fallthrough vs unguarded SSE4.1 clone with ZERO mulx" fn-s41))))
+                                    (ck ok-s41 "x86-64 s41-only-mul hot PTW worker rt_has_sse41 dispatch splits guarded vs unguarded SSE4.1 clone with ZERO mulx (ptw-wrap uncloned)"
+                                        (cat fn-s41 (cat "\n---\n" fn-s41-w))))))
                         (if (not has-nm)
                           (progn (print "[SKIP] AArch64 mul128-pin carry-pair check: nm not found") 0)
                           (ck (fx>= a64-pairs 8)

@@ -210,7 +210,7 @@ Additive edits:
 ## 7. Lean 4 Formal Verification Obligations (`bench/verify/web/AlienWebWave7Safety.lean`)
 
 - **7.1 What Is Proven, What Is Tested, and the Boundary Between Them:**
-  - Proven (Init-only Lean 4.36.0, `make verify-wave7`, `0 sorry`, `0 custom axioms`): `W7-M1..W7-M4` in [`bench/verify/web/AlienWebWave7Safety.lean`](../../../bench/verify/web/AlienWebWave7Safety.lean) (**235 public / 381 total** theorems), with synthetic `#print axioms` audits and whole-prefix pinning (`bench/verify/rv_pins.aln`).
+  - Proven (Init-only Lean 4.36.0, `make verify-wave7`, `0 sorry`, `0 custom axioms`): `W7-M1..W7-M4` in [`bench/verify/web/AlienWebWave7Safety.lean`](../../../bench/verify/web/AlienWebWave7Safety.lean) (**235 public / 382 total** theorems), with synthetic `#print axioms` audits and whole-prefix pinning (`bench/verify/rv_pins.aln`).
   - `tests/web/w7_vectors.sexp` generates the `-- BEGIN/END GENERATED W7 VECTORS` block via `bench/verify/rv_w7_vectors.aln` (byte-checked in the proof path) and drives `tests/web/w7_conformance_test.aln`.
   - Tested, not proven: source-to-model refinement, parser completeness beyond vectors, cryptographic assumptions, real GC/RSS, persistence crash ordering.
 - **7.2 Obligations per Model:**
@@ -219,7 +219,7 @@ Additive edits:
   - `W7-M3` (`BoundedCacheEvictionSoundness`): retained-byte/entry/ghost bounds, expired and purged non-hit, no self-eviction on replace, strictly decreasing `Phi` and termination, injective HTTP key framing, `cond-write-plan` / `cond-write-error-status`.
   - `W7-M4` (`OpenApiSecretExclusionSoundness`): secret exclusion from projections, generated and audited extra schemas; private fields out of responses; request schemas rejected on response bindings; unique `operationId`s; case-insensitive collisions; auth-view rules.
 - **7.3 `run_verify.aln` Size Discipline, Honestly:** `bench/verify/run_verify.aln` is outside Phase 0 lint; Wave 7 adds under 40 lines there, with vectors in `bench/verify/rv_w7_vectors.aln` and pinning in `bench/verify/rv_pins.aln`.
-- **7.4 Model Sketches (Statement Shape):** superseded by the landed models (`make verify-wave7`, **235 public / 381 total**, `0 sorry`).
+- **7.4 Model Sketches (Statement Shape):** superseded by the landed models (`make verify-wave7`, **235 public / 382 total**, `0 sorry`).
 
 ## 8. File Map, LOC Budgets & Phased Delivery
 

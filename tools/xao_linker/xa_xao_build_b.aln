@@ -445,16 +445,24 @@
     ((fx>= (string-find mode "+no-a64-dotprod" 0) 0) "--no-a64-dotprod")
     ((fx>= (string-find mode "+a64-dotprod" 0) 0) "--a64-dotprod") (t nil)))
 
+;; Recover optional `--xao-fpx-pa-mask=<1..15>` flag from a legacy XAO runtime build mode (`+xao-pa=<N>`), or `nil`.
+(def- xal-xao-pa-dd-flag ((mode str)) -> any
+  (let ((i (string-find mode "+xao-pa=" 0)))
+    (if (fx< i 0) nil
+      (let* ((s (fx+ i 8)) (nx (string-find mode "+" s)) (e (if (fx< nx 0) (len mode) nx)))
+        (if (fx> e s) (cat "--xao-fpx-pa-mask=" (sub mode s e)) nil)))))
+
 ;; Compiler flags after `--` forwarded to user and stdlib compilation jobs (`--verify-ir` first for `xa-cli-verify-ir-p`).
 (def xal-build-dd-flags-ext ((mode str)) -> xal-StrList (let ((acr (xal-acr-mode-of mode))
-        (lse (xal-a64-lse-dd-flag mode)) (dp (xal-a64-dp-dd-flag mode))
+        (lse (xal-a64-lse-dd-flag mode)) (dp (xal-a64-dp-dd-flag mode)) (pa (xal-xao-pa-dd-flag mode))
         (otel-p (fx>= (string-find mode "+otel" 0) 0)))
     (append (if (xal-verify-ir-mode-p mode) (list "--verify-ir") nil)
             (append (if (fx>= (string-find mode "+fp-contract=fast" 0) 0) (list "--fp-contract=fast") nil)
                     (append (if otel-p (list "--otel") nil) (append (if (xal-o2-mode-p mode) (list "-O2") nil)
                                     (append (cond ((equal acr "acr") (list "--acr"))
                                               ((equal acr "acr-coop") (list "--acr-coop")) (t nil))
-                                            (append (if lse (list lse) nil) (if dp (list dp) nil)))))))))
+                                            (append (if lse (list lse) nil)
+                                              (append (if dp (list dp) nil) (if pa (list pa) nil))))))))))
 
 ;; Derive the exact compiler cache key directly from a 32-byte raw SHA-256 digest (identical to `xal-compiler-cache-key-tc`).
 (def- xal-compiler-cache-key-sha ((target str) (tc-mode str) (raw-sha str)) -> str
@@ -636,7 +644,10 @@
        (bind (gmap umap2 cmap1) (xal-sig-override-sigs (map-keys (at ictx 2)) (at ictx 2) (at ictx 4) sovr
            (xal-xif-seed-gmap (map-keys (at ictx 2)) (at ictx 2) gmap1) umap cmap))
        (cmap2 (xal-xif-seed-impl-caps (map-keys (at ictx 2)) (at ictx 2) cmap1))
-       (raws0 (let* ((m0 (if rt-raw (put (map) rt-x2 rt-raw) (map)))) (if std-raw (put m0 std-x2 std-raw) m0)))
+       (raws0 (let* ((m0 (if rt-raw (put (map) rt-x2 rt-raw) (map))))
+                (cond ((vecp std-obj) (put m0 std-x2 std-obj))
+                      (std-raw (put m0 std-x2 std-raw))
+                      (t m0))))
        ;; 3. Plan user objects (retaining authenticated hit bytes) & compile misses in parallel
        (bind (user-x2s comp-jobs uhits umisses raws-map) (xal-plan-all-objs user-paths eff-paths hashes sizes sums
            (vec compiler-bin comp-key cache-dir gmap umap2 cmap2 secret ictx (cons target tc-mode))
@@ -665,15 +676,96 @@
        compiler-bin comp-bytes comp-key compiler-label secret target is-a64
        cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode))))
 
+;; Scan packed external reloc symbol table `rbin` for references to the 4 preserve-all soft-FMA leaves (`bits 0..3`).
+(def- xal-xao2-pa-syms ((rbin str) (pos i64) (n i64) (acc i64)) -> i64
+  (if (or (fx>= pos n) (fx= acc 15)) acc
+    (bind (sym npos) (xal-read-str-at rbin pos)
+      (let ((b (cond
+                 ((equal sym "rt_fma_soft_f32_pa") 1)
+                 ((equal sym "rt_fma_soft_f64_pa") 2)
+                 ((equal sym "rt_fmsub_soft_f32_pa") 4)
+                 ((equal sym "rt_fmsub_soft_f64_pa") 8)
+                 (t 0))))
+        (xal-xao2-pa-syms rbin npos n (if (fx= b 0) acc (fxor acc b)))))))
+
+;; Compute exact 4-bit preserve-all soft-FMA mask (`0..15`) referenced by non-runtime `.xao2` files `xs`,
+;; caching decoded validated object vectors into `raws-map` so `xal-load-xao2-seq-map` never decodes them twice.
+(def- xal-xao2-fpx-pa-mask (xs raws-map (secret str) (acc i64)) (!fs-ro !try)
+  (if (or (null xs) (fx= acc 15))
+    (values acc raws-map nil)
+    (let* ((p (car xs))
+           (c0 (get raws-map p)))
+      (if (vecp c0)
+        (let ((rbin (at c0 13)))
+          (xal-xao2-fpx-pa-mask (cdr xs) raws-map secret
+            (if (stringp rbin) (xal-xao2-pa-syms rbin 0 (len rbin) acc) acc)))
+        (let* ((raw (if (stringp c0) c0 (xal-read-authentic secret p)))
+               (rm1 (if (and (null c0) (stringp raw)) (put raws-map p raw) raws-map)))
+          (if (not (stringp raw))
+            (values 0 rm1 (cat "Missing or unauthenticated XAO2 cache file: " p))
+            (bind (obj err) (xal-decode-xao2-safe raw)
+              (if (or err (null obj))
+                (values 0 rm1 (or err (cat "Invalid XAO2 cache file: " p)))
+                (let ((rbin (at obj 13)))
+                  (xal-xao2-fpx-pa-mask (cdr xs) (put rm1 p obj) secret
+                    (if (stringp rbin) (xal-xao2-pa-syms rbin 0 (len rbin) acc) acc)))))))))))
+
+;; Recompute incremental build `meta` cache hit/miss counters for the exact selected runtime's hit status.
+(def- xal-meta-with-rt-hit ((meta vec) (rt-hit bool)) -> vec
+  (let* ((inc-std (at meta 5))
+         (uhits (at meta 8)) (umisses (at meta 9)) (std-hit (at meta 11))
+         (btot (fx+ 1 (if inc-std 1 0)))
+         (bhits (fx+ (if rt-hit 1 0) (if (and inc-std std-hit) 1 0)))
+         (hits (fx+ bhits uhits))
+         (misses-tot (fx+ (fx- btot bhits) umisses)))
+    (vec (at meta 0) (at meta 1) (at meta 2) (at meta 3) (at meta 4) inc-std
+         hits misses-tot uhits umisses rt-hit std-hit (at meta 12) (at meta 13) (at meta 14))))
+
+;; For legacy x86-64 `-O2` XAO builds (`defer-rt-p`), scan non-runtime objects for exact `rt_fma_soft_*_pa` refs,
+;; select/compile ONLY the single needed runtime (`_runtime[_acr][_<paN>]_<key>.xao2`), and update `meta` cache stats.
+(def- xal-ensure-xao-pa-rt (all-x2s raws-map meta (cache-dir str) (secret str) (compiler-bin str) comp-bytes
+                            (comp-key str) (target str) (acr-p bool) (otel-p bool)
+                            (rt-entry str) rt-bmode (defer-rt-p bool)) (!io !fs !exec !try)
+  (if (not defer-rt-p)
+    (values all-x2s raws-map meta nil)
+    (bind (pa4 rm1 scan-err) (xal-xao2-fpx-pa-mask (cdr all-x2s) raws-map secret 0)
+      (if scan-err
+        (values all-x2s rm1 meta scan-err)
+        (let* ((pa-tag (if (fx= pa4 0) "" (cat "pa" (str pa4) "_")))
+               (sel-x2
+                 (cond
+                   ((fx= pa4 0) (car all-x2s))
+                   (acr-p
+                    (xal-path-join cache-dir (cat "_runtime_acr_" (if otel-p "otel_" "") pa-tag (xal-rt-acr-key target comp-key comp-bytes) ".xao2")))
+                   (t
+                    (xal-path-join cache-dir (cat "_runtime_" pa-tag comp-key ".xao2")))))
+               (sel-raw0 (xal-read-authentic secret sel-x2)))
+          (if (stringp sel-raw0)
+            (values (cons sel-x2 (cdr all-x2s)) (put rm1 sel-x2 sel-raw0) (xal-meta-with-rt-hit meta t) nil)
+            (let* ((bm (if (fx= pa4 0)
+                         rt-bmode
+                         (cat (if (stringp rt-bmode) rt-bmode "") "+xao-pa=" (str pa4))))
+                   (job (if bm
+                          (vec 'base compiler-bin rt-entry (if acr-p "_runtime_acr" "_runtime") cache-dir sel-x2 200000 secret bm)
+                          (vec 'base compiler-bin rt-entry (if acr-p "_runtime_acr" "_runtime") cache-dir sel-x2 200000 secret)))
+                   (err (xal-exec-compile-job job)))
+              (if err
+                (values all-x2s rm1 meta err)
+                (let ((sel-raw1 (xal-read-authentic secret sel-x2)))
+                  (values (cons sel-x2 (cdr all-x2s))
+                    (if (stringp sel-raw1) (put rm1 sel-x2 sel-raw1) rm1)
+                    (xal-meta-with-rt-hit meta nil) nil))))))))))
+
 ;; Execute the object pipeline with the accepted compiler and save the authenticated plan.
 (def- xal-run-miss-build-checked (user-paths fstats src-map mkey plan-path manifest-path out-elf
                                  compiler-bin comp-bytes comp-key compiler-label secret target is-a64
                                  cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode) (!io !fs !exec !actors !try)
   (let* ((acr-p (not (equal (xal-acr-mode-of tc-mode) ""))) (otel-p (fx>= (string-find tc-mode "+otel" 0) 0))
+         (defer-rt-p (and (not is-a64) (xal-o2-mode-p tc-mode)))
          (rt-x2 (if acr-p
                   (xal-path-join cache-dir (cat "_runtime_acr_" (if otel-p "otel_" "") (xal-rt-acr-key target comp-key comp-bytes) ".xao2"))
                   (xal-path-join cache-dir (cat "_runtime_" comp-key ".xao2"))))
-         (rt-raw (xal-read-authentic secret rt-x2)) (rt-hit (not (null rt-raw)))
+         (rt-raw (if defer-rt-p nil (xal-read-authentic secret rt-x2))) (rt-hit (not (null rt-raw)))
          (rt-entry (cond ((equal target "aarch64-linux") "xa-compile-rt-xao-a64")
                      (acr-p "xa-compile-rt-acr-xao-air-x64") (t "xa-compile-rt-xao-air-x64")))
          (rt-bmode0 (if is-a64 (let* ((m0 (cond ((fx>= (string-find tc-mode "+no-a64-lse" 0) 0) "+no-a64-lse")
@@ -683,7 +775,7 @@
                         m1)
                       ""))
          (rt-bmode1 (if otel-p (cat rt-bmode0 "+otel") rt-bmode0)) (rt-bmode (if (equal rt-bmode1 "") nil rt-bmode1))
-         (rt-job (if (not rt-hit) (if rt-bmode
+         (rt-job (if (and (not defer-rt-p) (not rt-hit)) (if rt-bmode
                      (vec 'base compiler-bin rt-entry (if acr-p "_runtime_acr" "_runtime") cache-dir rt-x2 200000 secret rt-bmode)
                      (vec 'base compiler-bin rt-entry (if acr-p "_runtime_acr" "_runtime") cache-dir rt-x2 200000 secret))
                    nil))
@@ -695,9 +787,14 @@
                  secret target is-a64 cache-dir nw bss-size t-scan0 tc-mode))))
          (rt-err (xal-join-rt-actor rt-pid)) (pipe-err (at pres 4)))
     (cond (pipe-err (xal-fail-staged stage-info pipe-err)) (rt-err (xal-fail-staged stage-info rt-err)) (t
-       (let* ((all-x2s (at pres 0)) (meta (at pres 1)) (scan-ns (at pres 2)) (comp-ns (fx- (sys-time-ns) (at pres 3)))
-              (raws-map (at pres 5)) (_sp (xal-save-plan secret plan-path mkey (at meta 5) all-x2s)))
-         (xal-finish-build-staged all-x2s nil raws-map meta t-tot0 scan-ns comp-ns stage-info))))))
+       (bind (all-x2s raws-map meta pa-err)
+         (xal-ensure-xao-pa-rt (at pres 0) (at pres 5) (at pres 1) cache-dir secret compiler-bin comp-bytes comp-key
+           target acr-p otel-p rt-entry rt-bmode defer-rt-p)
+         (if pa-err
+           (xal-fail-staged stage-info pa-err)
+           (let* ((scan-ns (at pres 2)) (comp-ns (fx- (sys-time-ns) (at pres 3)))
+                  (_sp (xal-save-plan secret plan-path mkey (at meta 5) all-x2s)))
+             (xal-finish-build-staged all-x2s nil raws-map meta t-tot0 scan-ns comp-ns stage-info))))))))
 
 ;; Ensure a bit-for-bit verified content-addressed compiler snapshot exists in the private 0700 cache-dir (mode 0700).
 (def xal-ensure-cached-compiler-snap (cache-dir comp-key comp-bytes) (!io !fs !try)

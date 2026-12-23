@@ -12,7 +12,7 @@
 - Playground v2 (`f63cd88aa`) runs six pure-Alien Wasm engines (`alien_touch_vm_dev.wasm`, `alien_touch_compiler.wasm`, `alienpic_backend.wasm`, `alienpic_warehouse.wasm`, `alienpic_ml.wasm`, `alienpic_llm.wasm`) glued by ad-hoc JS.
 - AlienOS (`2ef6722de`, `examples/alien_os/`) is a pure-Alien (`--caps none`) capability/actor microkernel (`alien_os.wasm`, ~283 KiB gzipped: domains, supervision trees, `ObjectTable` epochs, attenuated `CapTable` slots, `ERR_MOVED` linear IPC, gated RamFS, crash reclamation). Hosting the Playground on it yields:
 
-1. **Authoritative in-Wasm kernel** over `lib/os_service.aln` + `lib/os_ref*.aln` exporting ONLY `os_k_boot`, `os_k_exec`, `os_k_read` (Section 3.2).
+1. **Authoritative in-Wasm kernel** over `lib/os/service.aln` + `lib/os/ref*.aln` exporting ONLY `os_k_boot`, `os_k_exec`, `os_k_read` (Section 3.2).
 2. **Capability-enforced AI**: `dom:alienai` starts read-only (`ZERO WRITE`, `ZERO GRANT`, `ZERO REVOKE`, `ZERO IPC`); approved `like_post` consumes a `workbench`-derived `CAP_FLAG_ONESHOT` (`flags=1`) cap on `o_db` scoped to `/dev/db/tx` (atomic CAS `fs_write` in `alien_os.wasm`); `draft_caption` consumes a one-shot `W` cap on `o_ui` (`/dev/ui/composer`), never minting `o_db` `WRITE` (Section 4.4).
 3. **Linear IPC across Workers**: `ALNDW1` packs/deltas to `dom:aliendw` and `ALNM1` bundles to `dom:alienml` via staged reserve-post-detach-release-ack plus Transferable `ArrayBuffer` moves (`postMessage(..., [buf])`, `buf.byteLength === 0`), with per-transfer `ERR_MOVED` tombstones (Section 4.3).
 4. **Serialized crash recovery** invalidating old-generation caps and preserving operator revocations and all acknowledged committed AlienDB WAL + media (Section 4.1).
@@ -49,7 +49,7 @@
 
 ### 2.2 Authoritative ObjectTable (Section 10.4 Canonical SDK Object Kinds)
 
-Only the 7 kinds accepted by `lib/os_ref.aln` (`vfs`, `ipc-chan`, `uart`, `irq`, `sysinfo`, `dma`, `clock`); each subsystem is an independent `vfs` object with its own monotonic `epoch`, `op_revoked` flag, and strict path-prefix isolation (object: kind, name, owner, scope; purpose):
+Only the 7 kinds accepted by `lib/os/ref.aln` (`vfs`, `ipc-chan`, `uart`, `irq`, `sysinfo`, `dma`, `clock`); each subsystem is an independent `vfs` object with its own monotonic `epoch`, `op_revoked` flag, and strict path-prefix isolation (object: kind, name, owner, scope; purpose):
 
 - `o_vfs`: `vfs`, `root`, `vfs`, `/` (`/etc`, `/data/packs` immutable); VFS (`/apps/alienpic/*`).
 - `o_db` / `o_dw` / `o_ml`: `vfs`, `aliendb` / `aliendw` / `alienml` (each owned by itself), `/dev/db` (`/dev/db/status`, `/dev/db/tx`) / `/dev/dw` (`/dev/dw/status`, `/dev/dw/catalog`) / `/dev/ml` (`/dev/ml/status`, `/dev/ml/weights`); AlienDB OLTP + one-shot `like_post` gate / AlienDW query-import-delta gate / Alien-ML scoring-training-import gate.
@@ -100,7 +100,7 @@ Entry `{id, kind, name, owner, epoch, active, op_revoked}`. Operator `init` `cap
 
 ### 3.1 Clean SDK Layering (Zero Parallel Shims)
 
-- **SDK** (`docs/os.md` v4.2): `lib/os_ref.aln`, `os_ref_ipc.aln`, `os_ref_life.aln`, `os_vfs.aln`, `os_sys.aln`, `os_service.aln` provide the generation-bound kernel, `CAP_FLAG_ONESHOT` caps, `RUNNING -> QUIESCING -> RECOVERING -> RUNNING|FAILED` lifecycle, 2-phase IPC (`ipc_reserve_move` / `ipc_commit_detach` / `ipc_abort_move` / `ipc_release_frame`), CAS VFS, sticky `framed_ro`, structured effects, `< 8 KiB` paginated `snapshot`, 52-bit counters.
+- **SDK** (`docs/os.md` v4.2): `lib/os/ref.aln`, `os/ref_ipc.aln`, `os/ref_life.aln`, `os/vfs.aln`, `os/sys.aln`, `os/service.aln` provide the generation-bound kernel, `CAP_FLAG_ONESHOT` caps, `RUNNING -> QUIESCING -> RECOVERING -> RUNNING|FAILED` lifecycle, 2-phase IPC (`ipc_reserve_move` / `ipc_commit_detach` / `ipc_abort_move` / `ipc_release_frame`), CAS VFS, sticky `framed_ro`, structured effects, `< 8 KiB` paginated `snapshot`, 52-bit counters.
 - ONE stateful entrypoint `examples/alien_os/os_wasm_live.aln`.
 - **Playground**: `examples/alienpic/playground/build_playground.aln` compiles it into `alien_os.wasm`; `buildPlaygroundOsManifest` (`examples/alienpic/playground/web/playground_os_host.mjs`) boots the 10-domain, 9-object, 40-cap topology (zero Playground names in `lib/os*.aln` or `examples/alien_os/`).
 

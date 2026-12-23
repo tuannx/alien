@@ -1,0 +1,352 @@
+;;; lib/os/dev_cert.aln -- HW-HAL AOSH1 policy fingerprint & Lean 4 certificate emitter
+;;;
+;;; Canonical AOSH1 wire encoding (Appendix B.1, wire version 5), aosh1 = sha256(AOSH1_wire) with the
+;;; builtin sha256, and the mechanical emitter of bench/verify/os/AlienOsDevCert.lean: the pinned rows of
+;;; both demo profiles (Appendix C.1) as Lean data, both demo digests as named constants, and the manifest
+;;; properties of the design's Section 4.6 proved by decide over those rows.
+;;; Pure (--caps none --strict-types); imports result and os.dev_profiles only (the certificate concerns
+;;; rows, not roots, so os.dev_access is not needed).
+;;; Specification: docs/ALIEN-OS-HW-HAL-DESIGN.md (Section 4.6, Appendices B.1, C.1).
+
+(module os.dev_cert
+  (export os-dev-cert-bytes-to-hex os-dev-cert-aosh1-bytes os-dev-cert-aosh1-hex os-dev-cert-emit-lean)
+
+  (import result :as res)
+  (import os.dev_profiles :as prof)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Little-endian binary encoding & lowercase hex helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Append 1 unsigned byte.
+  (def- push-u8 ((sb !strbuf) (v i64)) -> !strbuf
+    (strbuf-push-byte! sb (fxand v 255)))
+
+  ;; Append u16 little-endian.
+  (def- push-u16-le ((sb !strbuf) (v i64)) -> !strbuf
+    (strbuf-push-byte! (strbuf-push-byte! sb (fxand v 255)) (fxand (fxshr v 8) 255)))
+
+  ;; Append u32 little-endian.
+  (def- push-u32-le ((sb !strbuf) (v i64)) -> !strbuf
+    (push-u16-le (push-u16-le sb (fxand v 65535)) (fxand (fxshr v 16) 65535)))
+
+  ;; Append u64 little-endian (non-negative 52-bit value).
+  (def- push-u64-le ((sb !strbuf) (v i64)) -> !strbuf
+    (push-u32-le (push-u32-le sb (fxand v 4294967295)) (fxand (fxshr v 32) 4294967295)))
+
+  ;; Append str(x) = u16(len) || bytes.
+  (def- push-str ((sb !strbuf) (txt str)) -> !strbuf
+    (strbuf-push-str! (push-u16-le sb (len txt)) txt))
+
+  ;; 1 for true, 0 for false.
+  (def- b01 ((b bool)) -> i64 (if b 1 0))
+
+  ;; Encode one hex nibble 0..15 to a lowercase ASCII byte.
+  (def- hex-nibble ((v i64)) -> i64
+    (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+  ;; Hex-encoding loop over raw bytes.
+  (def- hex-loop ((raw str) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i (len raw))
+      (strbuf-to-str sb)
+      (let ((b (byte raw i)))
+        (hex-loop raw (fx+ i 1)
+                  (strbuf-push-byte! (strbuf-push-byte! sb (hex-nibble (fxand (fxshr b 4) 15))) (hex-nibble (fxand b 15)))))))
+
+  ;; Raw bytes (such as a 32-byte sha256 output) as a lowercase hex string.
+  (def os-dev-cert-bytes-to-hex ((raw str)) -> str
+    (hex-loop raw 0 (strbuf-new (fx* (len raw) 2))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. AOSH1 row encoders (Appendix B.1)
+  ;; ---------------------------------------------------------------------------
+
+  ;; grant [dom_id, grant_id] (74 B + len(match_str)).
+  (def- enc-grants ((sb !strbuf) (xs (list prof/DevGrantSpec))) -> !strbuf
+    (if (null xs)
+      sb
+      (let ((g (car xs)))
+        (enc-grants
+          (push-u16-le
+            (push-u64-le (push-u64-le (push-u16-le
+              (push-u64-le (push-u64-le (push-u8
+                (push-u16-le
+                  (push-u64-le (push-u64-le (push-str (push-u8 (push-u16-le (push-u8 (push-u8
+                    (push-u32-le (push-u64-le sb (prof/devgrantspec-dom-id g)) (prof/devgrantspec-grant-id g))
+                    (b01 (prof/devgrantspec-untrusted g))) (prof/devgrantspec-cap-kind g))
+                    (prof/devgrantspec-dev-class g)) (prof/devgrantspec-match-kind g)) (prof/devgrantspec-match-str g))
+                    (prof/devgrantspec-match-a g)) (prof/devgrantspec-match-b g))
+                  (prof/devgrantspec-op-mask g))
+                (prof/devgrantspec-win-index g)) (prof/devgrantspec-win-off g)) (prof/devgrantspec-win-len g))
+              (prof/devgrantspec-irq-count g)) (prof/devgrantspec-iova-lo g)) (prof/devgrantspec-iova-hi g))
+            (prof/devgrantspec-flags g))
+          (cdr xs)))))
+
+  ;; broker [dom_id, broker] (17 B).
+  (def- enc-brokers ((sb !strbuf) (xs (list prof/BrokerGrantSpec))) -> !strbuf
+    (if (null xs)
+      sb
+      (let ((b (car xs)))
+        (enc-brokers
+          (push-u32-le (push-u16-le (push-u16-le (push-u8 (push-u64-le sb (prof/brokergrantspec-dom-id b))
+                                                          (prof/brokergrantspec-broker b))
+                                                 (prof/brokergrantspec-op-mask b))
+                                    (prof/brokergrantspec-flags b))
+                       (prof/brokergrantspec-quota b))
+          (cdr xs)))))
+
+  ;; time [src_id] (54 B + len(host)).
+  (def- enc-times ((sb !strbuf) (xs (list prof/TimeSourceSpec))) -> !strbuf
+    (if (null xs)
+      sb
+      (let ((x (car xs)))
+        (enc-times
+          (strbuf-push-str!
+            (push-u32-le (push-u16-le (push-str (push-u32-le (push-u32-le (push-u8 (push-u8
+              (push-u32-le sb (prof/timesourcespec-src-id x)) (prof/timesourcespec-kind x))
+              (prof/timesourcespec-quality-cap x)) (prof/timesourcespec-operator x)) (prof/timesourcespec-max-drift-ppm x))
+              (prof/timesourcespec-host x)) (prof/timesourcespec-port x)) (prof/timesourcespec-dialect x))
+            (prof/timesourcespec-pubkey x))
+          (cdr xs)))))
+
+  ;; rng [src_id] (14 B).
+  (def- enc-rngs ((sb !strbuf) (xs (list prof/EntropySourceSpec))) -> !strbuf
+    (if (null xs)
+      sb
+      (let ((x (car xs)))
+        (enc-rngs
+          (push-u16-le (push-u16-le (push-u16-le (push-u16-le (push-u8 (push-u8 (push-u32-le sb (prof/entropysourcespec-src-id x))
+            (prof/entropysourcespec-kind x)) (prof/entropysourcespec-indep-class x)) (prof/entropysourcespec-credit-milli x))
+            (prof/entropysourcespec-rct-cutoff x)) (prof/entropysourcespec-apt-cutoff x)) (prof/entropysourcespec-apt-window x))
+          (cdr xs)))))
+
+  ;; wdt [dom_id] (18 B).
+  (def- enc-wdts ((sb !strbuf) (xs (list prof/WdtClientSpec))) -> !strbuf
+    (if (null xs)
+      sb
+      (let ((x (car xs)))
+        (enc-wdts
+          (push-u8 (push-u8 (push-u32-le (push-u32-le (push-u64-le sb (prof/wdtclientspec-dom-id x)) (prof/wdtclientspec-period-ms x))
+                                         (prof/wdtclientspec-grace-ms x))
+                            (b01 (prof/wdtclientspec-critical x)))
+                   (prof/wdtclientspec-action x))
+          (cdr xs)))))
+
+  ;; part [part_id] (90 B).
+  (def- enc-parts ((sb !strbuf) (xs (list prof/StorePartSpec))) -> !strbuf
+    (if (null xs)
+      sb
+      (let ((x (car xs)))
+        (enc-parts
+          (push-u32-le (push-u32-le (push-u64-le (push-u64-le (push-u8 (push-u8 (push-u32-le (push-u32-le (push-u32-le
+            (push-u64-le (push-u64-le
+              (strbuf-push-str! (push-u32-le (push-u32-le (push-u64-le (push-u32-le sb (prof/storepartspec-part-id x))
+                                                                       (prof/storepartspec-dom-id x))
+                                                          (prof/storepartspec-grant-id x))
+                                             (prof/storepartspec-nsid x))
+                                (prof/storepartspec-media-id x))
+              (prof/storepartspec-offset x)) (prof/storepartspec-size x))
+            (prof/storepartspec-erase-blk x)) (prof/storepartspec-prog-unit x)) (prof/storepartspec-ppage x))
+            (prof/storepartspec-evidence x)) (prof/storepartspec-role x)) (prof/storepartspec-wp-lo x)) (prof/storepartspec-wp-hi x))
+            (prof/storepartspec-geom-a x)) (prof/storepartspec-geom-b x))
+          (cdr xs)))))
+
+  ;; const [key] (10 B).
+  (def- enc-consts ((sb !strbuf) (xs (list prof/PlatConstSpec))) -> !strbuf
+    (if (null xs)
+      sb
+      (enc-consts (push-u64-le (push-u16-le sb (prof/platconstspec-key (car xs))) (prof/platconstspec-value (car xs))) (cdr xs))))
+
+  ;; sensor [sensor_id] (19 B).
+  (def- enc-sensors ((sb !strbuf) (xs (list prof/SensorSpec))) -> !strbuf
+    (if (null xs)
+      sb
+      (let ((x (car xs)))
+        (enc-sensors
+          (push-u8 (push-u8 (push-u8 (push-u32-le (push-u64-le (push-u32-le sb (prof/sensorspec-sensor-id x)) (prof/sensorspec-dom-id x))
+                                                  (prof/sensorspec-grant-id x))
+                                     (prof/sensorspec-kind x))
+                            (prof/sensorspec-led-class x))
+                   (prof/sensorspec-flags x))
+          (cdr xs)))))
+
+  ;; The AOSH1 header: magic, wire version 5 and the eight row counts.
+  (def- enc-header ((sb !strbuf) (p prof/HalProfile)) -> !strbuf
+    (push-u16-le (push-u16-le (push-u16-le (push-u16-le (push-u16-le (push-u16-le (push-u16-le (push-u16-le (push-u16-le
+      (strbuf-push-str! sb "AOSH1") 5)
+      (len (prof/halprofile-grants p))) (len (prof/halprofile-brokers p))) (len (prof/halprofile-times p)))
+      (len (prof/halprofile-rngs p))) (len (prof/halprofile-wdts p))) (len (prof/halprofile-parts p)))
+      (len (prof/halprofile-consts p))) (len (prof/halprofile-sensors p))))
+
+  ;; Validate (V1..V12, row-level) and encode the canonical AOSH1 wire preimage.
+  (def os-dev-cert-aosh1-bytes ((p prof/HalProfile) (aosp1 (map i64 bool)) (aosp1-present bool)) -> (res/Result str str)
+    (let ((v (prof/os-dev-prof-validate p aosp1 aosp1-present)))
+      (if (res/err-p v)
+        (res/Err (res/err-err v))
+        (res/Ok
+          (strbuf-to-str
+            (enc-sensors (enc-consts (enc-parts (enc-wdts (enc-rngs (enc-times (enc-brokers (enc-grants
+              (enc-header (strbuf-new 1024) p)
+              (prof/halprofile-grants p)) (prof/halprofile-brokers p)) (prof/halprofile-times p)) (prof/halprofile-rngs p))
+              (prof/halprofile-wdts p)) (prof/halprofile-parts p)) (prof/halprofile-consts p)) (prof/halprofile-sensors p)))))))
+
+  ;; Validate and compute the 64-char lowercase hex aosh1 = sha256(AOSH1_wire).
+  (def os-dev-cert-aosh1-hex ((p prof/HalProfile) (aosp1 (map i64 bool)) (aosp1-present bool)) -> (res/Result str str)
+    (let ((b (os-dev-cert-aosh1-bytes p aosp1 aosp1-present)))
+      (if (res/err-p b) b (res/Ok (os-dev-cert-bytes-to-hex (sha256 (res/ok-val b)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Lean 4 certificate emitter (bench/verify/os/AlienOsDevCert.lean)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Lean Bool literal.
+  (def- lb ((b bool)) -> str (if b "true" "false"))
+
+  ;; One grant row as a Lean structure literal.
+  (def- lean-grant ((g prof/DevGrantSpec)) -> str
+    (cat "  { dom_id := " (str (prof/devgrantspec-dom-id g)) ", untrusted := " (lb (prof/devgrantspec-untrusted g))
+         ", cap_kind := " (str (prof/devgrantspec-cap-kind g)) ", dev_class := " (str (prof/devgrantspec-dev-class g))
+         ", op_mask := " (str (prof/devgrantspec-op-mask g)) ", flags := " (str (prof/devgrantspec-flags g)) " }"))
+
+  ;; One broker row as a Lean structure literal.
+  (def- lean-broker ((b prof/BrokerGrantSpec)) -> str
+    (cat "  { dom_id := " (str (prof/brokergrantspec-dom-id b)) ", broker := " (str (prof/brokergrantspec-broker b))
+         ", op_mask := " (str (prof/brokergrantspec-op-mask b)) ", flags := " (str (prof/brokergrantspec-flags b))
+         ", quota := " (str (prof/brokergrantspec-quota b)) " }"))
+
+  ;; True iff every byte of x is zero.
+  (def- zero-loop ((x str) (i i64)) -> bool
+    (cond ((fx>= i (len x)) t) ((fx= (byte x i) 0) (zero-loop x (fx+ i 1))) (t nil)))
+
+  ;; One partition row as a Lean structure literal.
+  (def- lean-part ((x prof/StorePartSpec)) -> str
+    (cat "  { dom_id := " (str (prof/storepartspec-dom-id x)) ", role := " (str (prof/storepartspec-role x))
+         ", media_pinned := " (lb (not (zero-loop (prof/storepartspec-media-id x) 0))) " }"))
+
+  ;; One constant row as a Lean structure literal.
+  (def- lean-const ((c prof/PlatConstSpec)) -> str
+    (cat "  { key := " (str (prof/platconstspec-key c)) ", value := " (str (prof/platconstspec-value c)) " }"))
+
+  ;; Append rendered rows joined by ",\n" into sb (O(1) stack on Wasm32).
+  (def- join-rows-into! ((xs (list str)) (first bool) (sb !strbuf)) -> !strbuf
+    (if (null xs) sb
+      (let* (((s1 !strbuf) (if first sb (strbuf-push-str! sb ",\n")))
+             ((s2 !strbuf) (strbuf-push-str! s1 (car xs))))
+        (join-rows-into! (cdr xs) nil s2))))
+
+  ;; Join rendered rows with ",\n".
+  (def- join-rows ((xs (list str))) -> str
+    (strbuf-to-str (join-rows-into! xs t (strbuf-new 256))))
+
+  ;; Lean list literal of the rendered rows.
+  (def- lean-list ((name str) (ty str) (rows (list str))) -> str
+    (if (null rows)
+      (cat "def " name " : List " ty " := []\n\n")
+      (cat "def " name " : List " ty " := [\n" (join-rows rows) "\n]\n\n")))
+
+  ;; Tail-recursive Lean literal builders for grant, broker, partition, and constant rows (O(1) stack).
+  (def- render-grants-loop ((xs (list prof/DevGrantSpec)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (render-grants-loop (cdr xs) (cons (lean-grant (car xs)) acc))))
+  ;; Render each grant row as a Lean literal.
+  (def- render-grants ((xs (list prof/DevGrantSpec))) -> (list str) (render-grants-loop xs nil))
+  ;; Tail-recursive broker row renderer.
+  (def- render-brokers-loop ((xs (list prof/BrokerGrantSpec)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (render-brokers-loop (cdr xs) (cons (lean-broker (car xs)) acc))))
+  ;; Render each broker row as a Lean literal.
+  (def- render-brokers ((xs (list prof/BrokerGrantSpec))) -> (list str) (render-brokers-loop xs nil))
+  ;; Tail-recursive partition row renderer.
+  (def- render-parts-loop ((xs (list prof/StorePartSpec)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (render-parts-loop (cdr xs) (cons (lean-part (car xs)) acc))))
+  ;; Render each partition row as a Lean literal.
+  (def- render-parts ((xs (list prof/StorePartSpec))) -> (list str) (render-parts-loop xs nil))
+  ;; Tail-recursive constant row renderer.
+  (def- render-consts-loop ((xs (list prof/PlatConstSpec)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (render-consts-loop (cdr xs) (cons (lean-const (car xs)) acc))))
+  ;; Render each constant row as a Lean literal.
+  (def- render-consts ((xs (list prof/PlatConstSpec))) -> (list str) (render-consts-loop xs nil))
+
+  ;; The certificate's row data for one profile (prefix "t3" or "t1").
+  (def- lean-profile ((pre str) (p prof/HalProfile)) -> str
+    (cat (lean-list (cat pre "Grants") "GrantRec" (render-grants (prof/halprofile-grants p)))
+         (lean-list (cat pre "Brokers") "BrokerRec" (render-brokers (prof/halprofile-brokers p)))
+         (lean-list (cat pre "Parts") "PartRec" (render-parts (prof/halprofile-parts p)))
+         (lean-list (cat pre "Consts") "ConstRec" (render-consts (prof/halprofile-consts p)))))
+
+  ;; Header, imports and the row structures.
+  (def- lean-head () -> str
+    (cat "/-\n"
+         "  AlienOsDevCert: Mechanically emitted Lean 4 policy certificate for the two HW-HAL demo\n"
+         "  profiles of docs/ALIEN-OS-HW-HAL-DESIGN.md Appendix C.1 (T3-HW and T1-Enc): their pinned AOSH1\n"
+         "  rows, both aosh1 digests and the manifest properties of Section 4.6, proved by decide.\n"
+         "  Generated by lib/os/dev_cert.aln (0 sorry, Init-only). IOMMU presence is checked at boot.\n"
+         "-/\n\n"
+         "import AlienPrelude\nimport OsDevAccessExtracted\nimport OsDevAccessSafety\n\n"
+         "namespace AlienOsDevCert\n\n"
+         "structure GrantRec where\n  dom_id : Nat\n  untrusted : Bool\n  cap_kind : Nat\n  dev_class : Nat\n"
+         "  op_mask : Nat\n  flags : Nat\n\n"
+         "structure BrokerRec where\n  dom_id : Nat\n  broker : Nat\n  op_mask : Nat\n  flags : Nat\n  quota : Nat\n\n"
+         "structure PartRec where\n  dom_id : Nat\n  role : Nat\n  media_pinned : Bool\n\n"
+         "structure ConstRec where\n  key : Nat\n  value : Nat\n\n"))
+
+  ;; The Appendix C.1 digest of aosh1_demo_t3hw, pinned independently of the live encoding.
+  (def- t3hw-c1-digest () -> str "763f8c3ec6ea57796c3d411e390c5e76771a85d34e529b4ba90fead7778ddef4")
+
+  ;; The Appendix C.1 digest of aosh1_demo_t1enc, pinned independently of the live encoding.
+  (def- t1enc-c1-digest () -> str "812f116f04ee48e5352a0d4034c87a3b99329526015591064540b8f4b653cf72")
+
+  ;; The certified properties and their decide proofs over both profiles' rows; the digest theorem binds the
+  ;; emitted (live) digests to the pinned Appendix C.1 values.
+  (def- lean-theorems () -> str
+    (cat "def driverDom (gs : List GrantRec) (d : Nat) : Bool :=\n"
+         "  gs.any (fun g => g.dom_id == d && d != 1 && (g.cap_kind == 0 || g.cap_kind == 2 || g.cap_kind == 3))\n\n"
+         "def hasConst (cs : List ConstRec) (k v : Nat) : Bool :=\n  cs.any (fun c => c.key == k && c.value == v)\n\n"
+         "theorem manifest_untrusted_drivers_flagged :\n"
+         "    (t3Grants ++ t1Grants).all (fun g => !g.untrusted || (g.flags &&& 12 == 12)) = true := by decide\n\n"
+         "theorem manifest_no_admin_to_untrusted :\n"
+         "    (t3Grants ++ t1Grants).all (fun g => !g.untrusted || (g.op_mask &&& 48 == 0 && g.cap_kind != 5)) = true := by decide\n\n"
+         "theorem manifest_driver_role_exclusive :\n"
+         "    t3Brokers.all (fun b => !driverDom t3Grants b.dom_id || (b.broker == 1 && b.op_mask == 1)) = true /\\\n"
+         "    t1Brokers.all (fun b => !driverDom t1Grants b.dom_id || (b.broker == 1 && b.op_mask == 1)) = true := by decide\n\n"
+         "theorem manifest_files_zero_device_grants :\n"
+         "    (t3Grants ++ t1Grants).all (fun g => g.dom_id != 3) = true := by decide\n\n"
+         "theorem manifest_alienpic_zero_device_grants :\n"
+         "    (t3Grants ++ t1Grants).all (fun g => g.dom_id != 6) = true := by decide\n\n"
+         "theorem manifest_browser_zero_device_grants :\n"
+         "    (t3Grants ++ t1Grants).all (fun g => g.dom_id != 5) = true := by decide\n\n"
+         "theorem manifest_dynamic_template_untrusted_coarse :\n"
+         "    (t3Brokers ++ t1Brokers).all (fun b => b.dom_id != 0 ||\n"
+         "      (b.broker == 1 && b.op_mask <= 3 && b.flags == 36) ||\n"
+         "      (b.broker == 2 && b.flags == 4 && b.quota <= 1048576)) = true := by decide\n\n"
+         "theorem manifest_power_router_oneshot :\n"
+         "    t3Brokers.all (fun b => b.broker != 4 || (b.dom_id == 14 && b.flags &&& 1 == 1)) = true /\\\n"
+         "    t1Brokers.all (fun b => b.broker != 4 || (b.dom_id == 2 && b.flags &&& 1 == 1)) = true := by decide\n\n"
+         "theorem manifest_writable_store_media_pinned :\n"
+         "    (t3Parts ++ t1Parts).all (fun p => p.role != 1 || p.media_pinned) = true := by decide\n\n"
+         "theorem manifest_dma_requires_reset_qualification :\n"
+         "    (!t3Grants.any (fun g => g.cap_kind == 3) || hasConst t3Consts 16 1) = true /\\\n"
+         "    (!t1Grants.any (fun g => g.cap_kind == 3) || hasConst t1Consts 16 1) = true := by decide\n\n"
+         "theorem manifest_aosh1_digests_pinned :\n"
+         "    aosh1_demo_t3hw = \"" (t3hw-c1-digest) "\" /\\\n"
+         "    aosh1_demo_t1enc = \"" (t1enc-c1-digest) "\" := by decide\n\n"))
+
+  ;; The audit footer: one #print axioms per theorem.
+  (def- lean-footer () -> str
+    (cat "end AlienOsDevCert\n\n"
+         "#print axioms AlienOsDevCert.manifest_untrusted_drivers_flagged\n"
+         "#print axioms AlienOsDevCert.manifest_no_admin_to_untrusted\n"
+         "#print axioms AlienOsDevCert.manifest_driver_role_exclusive\n"
+         "#print axioms AlienOsDevCert.manifest_files_zero_device_grants\n"
+         "#print axioms AlienOsDevCert.manifest_alienpic_zero_device_grants\n"
+         "#print axioms AlienOsDevCert.manifest_browser_zero_device_grants\n"
+         "#print axioms AlienOsDevCert.manifest_dynamic_template_untrusted_coarse\n"
+         "#print axioms AlienOsDevCert.manifest_power_router_oneshot\n"
+         "#print axioms AlienOsDevCert.manifest_writable_store_media_pinned\n"
+         "#print axioms AlienOsDevCert.manifest_dma_requires_reset_qualification\n"
+         "#print axioms AlienOsDevCert.manifest_aosh1_digests_pinned\n"))
+
+  ;; Emit the complete AlienOsDevCert.lean for the two demo profiles, given their aosh1 hex digests.
+  (def os-dev-cert-emit-lean ((t3 prof/HalProfile) (t3-hex str) (t1 prof/HalProfile) (t1-hex str)) -> str
+    (cat (lean-head) (lean-profile "t3" t3) (lean-profile "t1" t1)
+         "def aosh1_demo_t3hw : String :=\n  \"" t3-hex "\"\n\n"
+         "def aosh1_demo_t1enc : String :=\n  \"" t1-hex "\"\n\n"
+         (lean-theorems) (lean-footer))))

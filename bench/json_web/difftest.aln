@@ -23,23 +23,235 @@
   (let ((r (sh/exec-cmd argv "")))
     (if (= (at r 0) 0) (at r 1) (error (cat label ": " (at r 2) " " (at r 1))))))
 
-;; The case program for a library tree: a flat pre-Wave-3K tree (lib/glob.aln, no lib/text/glob.aln) gets the
-;; flat (import glob ...) spelling, so older reference trees still build instead of failing on text.glob.
-(def- cases-for-layout ((lib str) (text str)) -> str !fs-ro
-  (if (and (not (sh/file-p (cat lib "/text/glob.aln"))) (sh/file-p (cat lib "/glob.aln")))
-    (s/replace-all text "(import text.glob " "(import glob ")
-    text))
+;; The modules diff_cases.aln and jwdiff_compat.aln import that moved into a package: canonical path, flat path
+;; (both relative to a library tree), canonical import prefix and flat import prefix (pre-Wave-3K glob, pre-Wave-3M
+;; semver, pre-Wave-3T jsonl and jsonrpc).
+(def- layout-probes () -> (list (list str))
+  (list (list "text/glob.aln" "glob.aln" "(import text.glob " "(import glob ")
+        (list "devtools/semver.aln" "semver.aln" "(import devtools.semver " "(import semver ")
+        (list "jtools/jsonl.aln" "jsonl.aln" "(import jtools.jsonl " "(import jsonl ")
+        (list "jtools/jsonrpc.aln" "jsonrpc.aln" "(import jtools.jsonrpc " "(import jsonrpc ")))
 
-;; Copies the case program and the side's adapter into SCRATCH/side and builds it for every target, returning the
-;; binary paths (-O1, -O2, AArch64 -O2 or "" without qemu).
-(def- build-side ((side str) (lib str) (scratch str) (qemu str)) -> (list str) (!io !fs !exec)
+;; True when s contains any ASCII control byte (< 32, including NUL) or DEL (127).
+(def- has-bad-path-ctrl-p ((s str) (i i64)) -> bool
+  (if (fx>= i (len s))
+    nil
+    (let ((b (byte s i))) (if (or (fx< b 32) (fx= b 127)) t (has-bad-path-ctrl-p s (fx+ i 1))))))
+
+;; Splits path s on '/' in a single linear pass using bytes-find-byte.
+(def- split-slashes ((s str) (i i64) (acc (list str))) -> (list str)
+  (let ((j (bytes-find-byte s i 47)))
+    (if (fx< j 0)
+      (reverse (cons (sub s i (len s)) acc))
+      (split-slashes s (fx+ j 1) (cons (sub s i j) acc)))))
+
+;; Leading package directory component of rel ("jtools" from "jtools/jsonl.aln"), or "" when rel has no '/'.
+(def- pkg-subdir ((rel str)) -> str
+  (let ((i (bytes-find-byte rel 0 47))) (if (fx< i 0) "" (sub rel 0 i))))
+
+;; Probes path p with one sys-lstat: #('none nil) when absent, #('ok st) when present, or #('err message) on error.
+(def- lstat-probe ((p str)) -> (vec any) (!fs-ro !try)
+  (let ((tr (xa-try (lambda () -> any (sys-lstat p)))))
+    (cond
+      ((not (eq (at tr 0) 'ok)) (vec 'err (cat "cannot probe " p ": " (s/trim (str (at tr 1))))))
+      ((null (at tr 1)) (vec 'none nil))
+      (t (vec 'ok (at tr 1))))))
+
+;; Walks every component of an absolute library path from '/' via sys-lstat before '.' or '..' can hide a symlink or
+;; missing ancestor; returns #("" clean-path) or #(message "").
+(def- walk-existing-dir-segs ((segs (list str)) (stk (list str))) -> (vec any) (!fs-ro !try)
+  (if (null segs)
+    (vec "" (if (null stk) "/" (car stk)))
+    (let ((seg (car segs))
+          (rem (cdr segs)))
+      (cond
+        ((or (equal seg "") (equal seg ".")) (walk-existing-dir-segs rem stk))
+        ((equal seg "..") (walk-existing-dir-segs rem (if (null stk) nil (cdr stk))))
+        (t (let* ((next (if (null stk) (cat "/" seg) (cat (car stk) "/" seg)))
+                  (lp (lstat-probe next)))
+             (cond
+               ((eq (at lp 0) 'err) (vec (at lp 1) ""))
+               ((eq (at lp 0) 'none) (vec (cat "path component does not exist: " next) ""))
+               (t (let ((ft (fxand (nth 2 (at lp 1)) 61440)))
+                    (cond
+                      ((fx= ft 40960) (vec (cat "symlink in path: " next) ""))
+                      ((not (fx= ft 16384)) (vec (cat "path component is not a directory: " next) ""))
+                      (t (walk-existing-dir-segs rem (cons next stk)))))))))))))
+
+;; Walks every component of an absolute scratch path from '/' via sys-lstat: every existing prefix must be a plain
+;; non-symlink directory, '..' after a missing component is rejected, and returns #("" clean-path exists-bool).
+(def- walk-scratch-segs ((segs (list str)) (stk (list str)) (missing bool)) -> (vec any) (!fs-ro !try)
+  (if (null segs)
+    (vec "" (if (null stk) "/" (car stk)) (not missing))
+    (let ((seg (car segs))
+          (rem (cdr segs)))
+      (cond
+        ((or (equal seg "") (equal seg ".")) (walk-scratch-segs rem stk missing))
+        ((equal seg "..")
+         (if missing
+           (vec "scratch path contains '..' after a missing component" "" nil)
+           (walk-scratch-segs rem (if (null stk) nil (cdr stk)) nil)))
+        (t (let ((next (if (null stk) (cat "/" seg) (cat (car stk) "/" seg))))
+             (if missing
+               (walk-scratch-segs rem (cons next stk) t)
+               (let ((lp (lstat-probe next)))
+                 (cond
+                   ((eq (at lp 0) 'err) (vec (at lp 1) "" nil))
+                   ((eq (at lp 0) 'none) (walk-scratch-segs rem (cons next stk) t))
+                   (t (let ((ft (fxand (nth 2 (at lp 1)) 61440)))
+                        (cond
+                          ((fx= ft 40960) (vec (cat "symlink in scratch path: " next) "" nil))
+                          ((not (fx= ft 16384)) (vec (cat "scratch path component is not a directory: " next) "" nil))
+                          (t (walk-scratch-segs rem (cons next stk) nil))))))))))))))
+
+;; Validates raw-lib has no control bytes and no symlinked or non-directory path components (including before '.' or
+;; '..'), returning #("" clean-abs-path) or #(message "").
+(def- validate-lib-path ((raw-lib str)) -> (vec any) (!fs-ro !try)
+  (cond
+    ((or (fx= (len raw-lib) 0) (has-bad-path-ctrl-p raw-lib 0))
+     (vec (cat "invalid library path: " raw-lib) ""))
+    (t (walk-existing-dir-segs (split-slashes (absolute raw-lib) 0 nil) nil))))
+
+;; Opens p in O(1) with portable O_RDONLY | O_DIRECTORY | O_NOFOLLOW (576) without reading any directory entries,
+;; closing the fd immediately: #('dir "") when readable, #('none "") when absent and allow-absent is true, else #('err msg).
+(def- open-plain-dir ((p str) (allow-absent bool)) -> (vec any) (!fs !try)
+  (let ((tr (xa-try (lambda () -> i64 (fd-openat -100 p 576 0)))))
+    (if (not (eq (at tr 0) 'ok))
+      (vec 'err (cat "cannot open directory " p ": " (s/trim (str (at tr 1)))))
+      (let ((fd (at tr 1)))
+        (cond
+          ((fx>= fd 0) (progn (fd-close fd) (vec 'dir "")))
+          ((and allow-absent (fx= fd -2)) (vec 'none ""))
+          ((fx= fd -13) (vec 'err (cat "cannot read directory " p " (errno 13)")))
+          (t (vec 'err (cat "not a plain readable directory (errno " (str (fx- 0 fd)) "): " p))))))))
+
+;; Validates package directory pkg-dir once in O(1) (memoized in cache): absent is 'none, a readable plain non-symlink
+;; directory is 'dir, and any symlink (dangling or not), non-directory or unreadable directory returns an error.
+(def- validate-pkg-dir ((cache (map str sym)) (pkg-dir str)) -> (vec any) (!fs !try)
+  (if (has cache pkg-dir)
+    (vec "" cache)
+    (let ((po (open-plain-dir pkg-dir t)))
+      (if (eq (at po 0) 'err) (vec (at po 1) cache) (vec "" (put cache pkg-dir (at po 0)))))))
+
+;; Probes p with one sys-lstat without following a final symlink: #('none "") when absent, #('file "") for a regular
+;; file, #('bad "") for anything else (symlink, dangling or not, directory, FIFO, socket, device), or #('err message)
+;; on error (e.g. EACCES on a chmod 0400 parent directory). Strictly O(1).
+(def- probe-kind ((p str)) -> (vec any) (!fs-ro !try)
+  (let ((lp (lstat-probe p)))
+    (cond
+      ((eq (at lp 0) 'err) (vec 'err (at lp 1)))
+      ((eq (at lp 0) 'none) (vec 'none ""))
+      ((fx= (fxand (nth 2 (at lp 1)) 61440) 32768) (vec 'file ""))
+      (t (vec 'bad "")))))
+
+;; Validates every probe under verified library root lib in O(1) syscalls with memoized package-directory checks.
+(def- layout-select-loop ((lib str) (pkg-cache (map str sym)) (probes (list (list str)))
+                          (acc (list bool))) -> (vec any) (!fs !try)
+  (if (null probes)
+    (vec "" (reverse acc))
+    (let* ((p (car probes))
+           (canon-rel (nth 0 p))
+           (flat-rel (nth 1 p))
+           (sub (pkg-subdir canon-rel))
+           (pv (if (equal sub "") (vec "" pkg-cache) (validate-pkg-dir pkg-cache (cat lib "/" sub)))))
+      (if (not (equal (at pv 0) ""))
+        (vec (at pv 0) nil)
+        (let* ((cache2 (at pv 1))
+               (canon (cat lib "/" canon-rel))
+               (flat (cat lib "/" flat-rel))
+               (pc (probe-kind canon))
+               (pf (probe-kind flat))
+               (kc (at pc 0))
+               (kf (at pf 0)))
+          (cond
+            ((eq kc 'err) (vec (at pc 1) nil))
+            ((eq kf 'err) (vec (at pf 1) nil))
+            ((and (not (eq kc 'none)) (not (eq kf 'none))) (vec (cat "found both " canon " and " flat) nil))
+            ((and (eq kc 'none) (eq kf 'none)) (vec (cat "found neither " canon " nor " flat) nil))
+            ((eq kc 'bad) (vec (cat "not a regular file: " canon) nil))
+            ((eq kf 'bad) (vec (cat "not a regular file: " flat) nil))
+            (t (layout-select-loop lib cache2 (cdr probes) (cons (eq kf 'file) acc)))))))))
+
+;; Validates raw-lib and its fixed layout probes in O(1) directory work (zero directory enumeration), returning
+;; #("" selection clean-lib) or #(message nil "").
+(def- select-lib ((raw-lib str) (probes (list (list str))) (acc (list bool))) -> (vec any) (!fs !try)
+  (let ((vp (validate-lib-path raw-lib)))
+    (if (not (equal (at vp 0) ""))
+      (vec (at vp 0) nil "")
+      (let* ((lib (at vp 1))
+             (po (open-plain-dir lib nil)))
+        (if (eq (at po 0) 'err)
+          (vec (at po 1) nil "")
+          (let ((r (layout-select-loop lib (map) probes acc)))
+            (if (equal (at r 0) "") (vec "" (at r 1) lib) (vec (at r 0) nil ""))))))))
+
+;; The validated layout of library tree raw-lib: #("" selection) where selection holds, per probe in order, t when
+;; the flat entry is the one regular file and nil when the canonical entry is, or #(message nil) on any invalid path,
+;; symlinked/non-directory/unreadable root or package dir, or ambiguous/missing/non-regular module entry. Strictly O(1).
+(def- layout-select ((raw-lib str) (probes (list (list str))) (acc (list bool))) -> (vec any) (!fs !try)
+  (let ((r (select-lib raw-lib probes acc))) (vec (at r 0) (at r 1))))
+
+;; Validates raw-scratch in O(1) directory work before any build: no control bytes or symlinks along its path, and if
+;; scratch already exists it must be a plain readable directory with neither ref nor new pre-existing (preventing
+;; stale .aln files in a reused scratch from shadowing --lib-dir). Returns #("" clean-scratch) or #(message "").
+(def- validate-scratch ((raw-scratch str)) -> (vec any) (!fs !try)
+  (if (or (fx= (len raw-scratch) 0) (has-bad-path-ctrl-p raw-scratch 0))
+    (vec (cat "invalid scratch path: " raw-scratch) "")
+    (let ((ws (walk-scratch-segs (split-slashes (absolute raw-scratch) 0 nil) nil nil)))
+      (cond
+        ((not (equal (at ws 0) "")) (vec (at ws 0) ""))
+        ((not (at ws 2)) (vec "" (at ws 1)))
+        (t (let* ((sc (at ws 1))
+                  (po (open-plain-dir sc nil)))
+             (if (eq (at po 0) 'err)
+               (vec (at po 1) "")
+               (let* ((ref-p (cat sc "/ref"))
+                      (new-p (cat sc "/new"))
+                      (pr (probe-kind ref-p))
+                      (pn (probe-kind new-p)))
+                 (cond
+                   ((eq (at pr 0) 'err) (vec (at pr 1) ""))
+                   ((eq (at pn 0) 'err) (vec (at pn 1) ""))
+                   ((not (eq (at pr 0) 'none))
+                    (vec (cat "scratch subdirectory already exists (use a fresh scratch directory): " ref-p) ""))
+                   ((not (eq (at pn 0) 'none))
+                    (vec (cat "scratch subdirectory already exists (use a fresh scratch directory): " new-p) ""))
+                   (t (vec "" sc)))))))))))
+
+;; "" when the layouts of ref-lib and new-lib still match the selections validated before any build, else why not.
+(def- layout-drift ((ref-lib str) (ref-sel (list bool)) (new-lib str) (new-sel (list bool))) -> str (!fs !try)
+  (let ((r (layout-select ref-lib (layout-probes) nil))
+        (n (layout-select new-lib (layout-probes) nil)))
+    (cond
+      ((not (equal (at r 0) "")) (at r 0))
+      ((not (equal (at n 0) "")) (at n 0))
+      ((not (equal (at r 1) ref-sel)) (cat "layout of " ref-lib " changed during the run"))
+      ((not (equal (at n 1) new-sel)) (cat "layout of " new-lib " changed during the run"))
+      (t ""))))
+
+;; The case or adapter program for a validated selection (layout-select): every probe selected flat gets the flat
+;; (import ...) spelling, so older reference trees still build instead of failing on the package name. Pure.
+(def- cases-for-layout ((text str) (probes (list (list str))) (sel (list bool))) -> str
+  (if (or (null probes) (null sel))
+    text
+    (let ((p (car probes)))
+      (cases-for-layout (if (car sel) (s/replace-all text (nth 2 p) (nth 3 p)) text) (cdr probes) (cdr sel)))))
+
+;; Creates a fresh SCRATCH/side directory atomically (failing closed on EEXIST), writes the case program and the side's
+;; adapter for the validated layout, and builds it for every target, returning binary paths (-O1, -O2, AArch64 -O2 or "").
+(def- build-side ((side str) (lib str) (sel (list bool)) (scratch str) (qemu str)) -> (list str) (!io !fs !exec)
   (let* ((dir (cat scratch "/" side))
          (src (cat dir "/diff_cases.aln"))
+         (probes (layout-probes))
          (alien (cat (here) "/build/alien")))
-    (sh/mkdir-p dir)
-    (write-file src (cases-for-layout lib (read-file "bench/json_web/diff_cases.aln")))
-    (checked (list "cp" "--" (cat "bench/json_web/diffcompat/" side "/jwdiff_compat.aln") (cat dir "/jwdiff_compat.aln"))
-             "copy adapter")
+    (if (not (sh/mkdir-p scratch)) (error (cat "cannot create scratch directory: " scratch)) nil)
+    (let ((rc (fd-mkdirat -100 dir 448)))
+      (if (not (fx= rc 0))
+        (error (cat "cannot create fresh side directory (errno " (str (fx- 0 rc)) "): " dir))
+        nil))
+    (write-file src (cases-for-layout (read-file "bench/json_web/diff_cases.aln") probes sel))
+    (write-file (cat dir "/jwdiff_compat.aln")
+                (cases-for-layout (read-file (cat "bench/json_web/diffcompat/" side "/jwdiff_compat.aln")) probes sel))
     (build-targets side lib dir src alien qemu
                    (list (list "o1" "-O1") (list "o2" "-O2") (list "a64" "--target" "aarch64-linux" "-O2")))))
 
@@ -170,25 +382,49 @@
   (let ((ls (s/split-lines text))) (if (null ls) "" (nth (fx- (length ls) 1) ls))))
 
 ;; Builds both sides, runs every mode and exits non-zero on any difference.
-(def xa-cli-main () -> i64 (!io !fs !exec)
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let ((args (sys-argv)))
     (if (fx< (len args) 3)
       (progn (print "Usage: ./bench/json_web/difftest.aln REF_LIB SCRATCH [CASES_PER_FAMILY]") 2)
-      (let* ((ref-lib (absolute (at args 1)))
-             (scratch (absolute (at args 2)))
+      (let* ((raw-ref (at args 1))
+             (raw-scratch (at args 2))
              (count (if (fx> (len args) 3) (at args 3) "600")))
         (if (fx= (parse-count count) 0)
           (progn (print (cat "[FAIL] json_web differential: CASES_PER_FAMILY must be an integer in 4..1000000, got '"
                              (clip count) "'"))
                  2)
-          (run-sides ref-lib scratch (str (parse-count count))))))))
+          (run-sides raw-ref raw-scratch (str (parse-count count))))))))
 
-;; Builds both sides for a validated count, runs every mode and returns 0 only when every mode matches and every
-;; summary line is valid.
-(def- run-sides ((ref-lib str) (scratch str) (count str)) -> i64 (!io !fs !exec)
+;; Validates both library layouts and a fresh scratch path in O(1) before creating any directory or starting any build,
+;; then builds both sides for a validated count, runs every mode and returns 0 only when every mode matches and every
+;; summary line is valid (1 on an ambiguous, missing, non-regular, symlinked, unreadable or reused-scratch path).
+(def- run-sides ((raw-ref str) (raw-scratch str) (count str)) -> i64 (!io !fs !exec !try)
+  (let* ((new-lib (cat (here) "/lib"))
+         (r (select-lib raw-ref (layout-probes) nil))
+         (n (if (equal (at r 0) "") (select-lib new-lib (layout-probes) nil) (vec "" nil "")))
+         (lerr (if (equal (at r 0) "") (at n 0) (at r 0))))
+    (if (not (equal lerr ""))
+      (progn (print (cat "[FAIL] json_web differential: library layout: " lerr)) 1)
+      (let ((sc (validate-scratch raw-scratch)))
+        (if (not (equal (at sc 0) ""))
+          (progn (print (cat "[FAIL] json_web differential: scratch: " (at sc 0))) 1)
+          (build-and-compare (at r 2) (at r 1) (at n 2) (at n 1) (at sc 1) count))))))
+
+;; Builds the reference side with its validated selection, re-validates both layouts against the selections (a tree
+;; that changed during the run fails with 1 instead of switching imports), builds the candidate side, runs every mode
+;; and returns 0 only when every mode matches and every summary line is valid.
+(def- build-and-compare ((ref-lib str) (ref-sel (list bool)) (new-lib str) (new-sel (list bool)) (scratch str)
+                         (count str)) -> i64 (!io !fs !exec !try)
   (let* ((qemu (let ((q (sh/find-qemu-aarch64))) (if (null q) "" q)))
-         (ref-bins (build-side "ref" ref-lib scratch qemu))
-         (new-bins (build-side "new" (cat (here) "/lib") scratch qemu)))
+         (ref-bins (build-side "ref" ref-lib ref-sel scratch qemu))
+         (drift (layout-drift ref-lib ref-sel new-lib new-sel)))
+    (if (equal drift "")
+      (compare-sides ref-bins (build-side "new" new-lib new-sel scratch qemu) qemu count)
+      (progn (print (cat "[FAIL] json_web differential: library layout: " drift)) 1))))
+
+;; Runs every mode of both built sides and returns 0 only when every mode matches and every summary line is valid.
+(def- compare-sides ((ref-bins (list str)) (new-bins (list str)) (qemu str) (count str)) -> i64 (!io !exec)
+  (progn
     (if (equal qemu "") (print "[SKIP] json_web differential AArch64: qemu-aarch64 not found") nil)
     (let ((diffs (compare-modes (side-modes ref-bins qemu) (side-modes new-bins qemu) count "" 0)))
       (print (cat "=== json_web differential: " (str diffs) " differing lines or invalid outputs ==="))

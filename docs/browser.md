@@ -77,8 +77,8 @@ Measured on a 192-vCPU AMD EPYC Genoa host across a 200-card (~1,000-node) inter
   - **AML Text (`.aml`):** N/A
   - **Legacy (`HTML5+CSS4+JS`):** N/A
   - **AML Speedup:** **125,000 FPS live-patch streaming**
-- **W4 AlienOS `os_ref` 20-Domain Tab Recycle:**
-  - **Idle-slot `os_ref` recycle (0 queued frames):** **8 us**
+- **W4 AlienOS `os.ref` 20-Domain Tab Recycle:**
+  - **Idle-slot `os.ref` recycle (0 queued frames):** **8 us**
   - **Loaded-queue drained recycle (2 queued outbound IPC frames on `ch-tab-0-svc` and `ch-tab-0-comp`):** **74 us**
   - **Reference OS process / VM baselines:** Bun `118 us` (`vm`), C11 `120 us` (`fork`), Node `484 us` (`vm`), Rust `494 us` (`Command`) (OS process/VM teardown, not in-process reference-kernel slots; no cross-paradigm speedup ratio claimed)
 - **W5 Sandboxed Reactive Update:**
@@ -111,7 +111,7 @@ Full raw methodology and 5-engine baselines (Alien, C11 `-O3`, Rust `-O3`, Node.
   - **Formal & Runtime Guarantees:** Deterministic Q4 Flexbox/Grid + O(1) incremental subtree relayout (`1 us`), UTF-8 TrueType AA `GlyphAtlas` + Unicode 16.0.0 UAX #14/#29/#9 BiDi (`text_engine.aln`), zero-overdraw L1 `PAT64` + 2D-blit (`u8-vec-copy-str-2d`/`u8-vec-blit-2d`) band compositor (`101 us`, `#1` 2.23x C11 / 2.73x Rust) + viewport-culled DL + `TileGrid` (`7 us`, `#1` 1.57x flat C11/Rust), ARIA A11y + WCAG 2.1, Find/Reader, PNG/JPEG/GIF/WebP/SVG/PDF + decompression-bomb-safe RFC 7932 `br` (Brotli)/`zstd`/`gzip`/`deflate`
 - **Shell, Storage, Cache & Network:**
   - **Pure Modules (`--caps none --strict-types`):** [`browser_shell.aln`](../lib/browser/browser_shell.aln), [`omnibox_search.aln`](../lib/browser/omnibox_search.aln), `storage.aln`, [`storage_wal.aln`](../lib/browser/storage_wal.aln), [`storage_sync.aln`](../lib/browser/storage_sync.aln), `session.aln`, [`subresource.aln`](../lib/browser/subresource.aln), [`net.aln`](../lib/browser/net.aln), [`net_cache.aln`](../lib/browser/net_cache.aln), [`net_live.aln`](../lib/browser/net_live.aln), [`bipc.aln`](../lib/browser/bipc.aln), [`os_browser.aln`](../lib/browser/os_browser.aln)
-  - **Multi-Tab Isolation & Storage:** Pure multi-tab `BrowserShell` with chrome, BM25 Omnibox, and isolated crash `DRAIN_SLOT`, strict `(top-site, origin)`-partitioned persistent `storage.aln`, `ADML` v1 WAL + 4-peer Merkle sync, and `ALST1` CRC-32 snapshots over `os_vfs`.
+  - **Multi-Tab Isolation & Storage:** Pure multi-tab `BrowserShell` with chrome, BM25 Omnibox, and isolated crash `DRAIN_SLOT`, strict `(top-site, origin)`-partitioned persistent `storage.aln`, `ADML` v1 WAL + 4-peer Merkle sync, and `ALST1` CRC-32 snapshots over `os.vfs`.
   - **HTTP Cache & Live Transports:** Origin-partitioned HTTP Cache (`ETag`/`304`), 1P Cookie Jar, DNS-rebind IP-pinned TLS 1.3 pooled HTTPS/H2 (`acr_http_pool`), streaming-capped H3 QUIC (`acr-h3-request-cap`), SSE + WS, and 20-domain AlienOS isolation.
 
 All 103 pure browser modules in `lib/browser/` (106 modules total) compile strictly under `--caps none` with zero `!dyn` dynamic closures. Only `net_live.aln`, [`net_svc.aln`](../lib/browser/net_svc.aln), and [`net_ws_sse.aln`](../lib/browser/net_ws_sse.aln) (and the `--acr` demos) opt into live network capabilities, consuming `acr_http`, `acr_h2`, `acr_h3`, `acr_http_pool`, `acr_ws`, and `acr_tls` strictly read-only.
@@ -165,7 +165,7 @@ build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/mvc_browser_de
   - [`h2_pool_demo.aln`](../examples/alien_browser/h2_pool_demo.aln): HTTP/2 with site-partitioned connection pooling.
   - [`h3_ws_demo.aln`](../examples/alien_browser/h3_ws_demo.aln): HTTP/3 QUIC, WebSocket, and CSP3 enforcement.
   - [`amlp1_live_demo.aln`](../examples/alien_browser/amlp1_live_demo.aln): Live WebSocket `AMLP1` binary patch streaming and capability escalation denial.
-  - [`multi_tab_shell_demo.aln`](../examples/alien_browser/multi_tab_shell_demo.aln): 3-tab `BrowserShell` with AlienOS `DRAIN_SLOT` and `os_vfs` persistence.
+  - [`multi_tab_shell_demo.aln`](../examples/alien_browser/multi_tab_shell_demo.aln): 3-tab `BrowserShell` with AlienOS `DRAIN_SLOT` and `os.vfs` persistence.
   - [`https_cors_sri_demo.aln`](../examples/alien_browser/https_cors_sri_demo.aln): ACR DNS-rebind IP-pinned TLS 1.3 pool, zip-bomb defense, W3C SRI, CORS/CORP, and `ETag`/`304` revalidation.
   - [`touch_browser_demo.aln`](../examples/alien_browser/touch_browser_demo.aln): `touch.ui/VNode` bridge integration.
   - [`os_app_browser.aln`](../examples/alien_browser/os_app_browser.aln): 20-domain AlienOS Tier-1 browser application.

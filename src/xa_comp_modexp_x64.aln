@@ -1066,6 +1066,48 @@
            (nev (if (and on-p (not (null fev))) (cons (cons (car it) fev) ev) ev)))
       (xa-air-m4b-par-wave-loop kind (cdr items) ctx nacc nev on-p))))
 
+;; Emit static runtime scalar `.data` entries from a quoted list of names (`(q 0)`) or `(nm kind val)` triples.
+(def xa-air-m4b-rt-data-slist (xs acc)
+  (if (null xs)
+    acc
+    (let ((it (car xs)))
+      (xa-air-m4b-rt-data-slist (cdr xs)
+        (cond
+          ((stringp it) (xa-rt-data-q it 0 acc))
+          ((eq (nth 1 it) 'z) (xa-air-m4b-data-z (car it) (nth 2 it) acc))
+          (t (xa-rt-data-q (car it) (nth 2 it) acc)))))))
+
+;; Emit SHA-NI shuffle/round constants onto `acc` when unshaken (`live-lbls = nil`) or referenced in `live-lbls`.
+(def xa-air-m4b-rt-shani-onto (live-lbls acc)
+  (let ((a1 (if (or (null live-lbls) (has live-lbls "m4b_shani_shuf"))
+              (xa-asm acc (align16) (label "m4b_shani_shuf") (xa-rt-act-emit-u32s-onto '(66051 67438087 134810123 202182159)))
+              acc)))
+    (if (or (null live-lbls) (has live-lbls "m4b_shani_k32"))
+      (xa-asm a1 (align16) (label "m4b_shani_k32") (xa-rt-act-emit-u32s-onto (xa-rt-act-sha-k-list)))
+      a1)))
+
+;; Collect target label names from packed chunk relocation list `rels` into affine `!map` `m` (FBIP in-place).
+(def- xa-air-m4b-collect-rels-u (rels (m !map)) -> !map
+  (if (null rels)
+    m
+    (let ((lbl (car (cdr (car rels)))))
+      (xa-air-m4b-collect-rels-u (cdr rels)
+        (if (and (stringp lbl) (not (has m lbl))) (put m lbl t) m)))))
+
+;; Collect all label names referenced by streaming x86-64 `codeacc` into affine `!map` `m` (FBIP in-place).
+(def xa-air-m4b-collect-codeacc-u (codeacc (m !map)) -> !map
+  (if (null codeacc)
+    m
+    (let ((el (car codeacc)))
+      (cond
+        ((pairp el)
+         (let ((lbl (car el)))
+           (xa-air-m4b-collect-codeacc-u (cdr codeacc)
+             (if (and (stringp lbl) (not (has m lbl))) (put m lbl t) m))))
+        ((vecp el)
+         (xa-air-m4b-collect-codeacc-u (cdr codeacc) (xa-air-m4b-collect-rels-u (at el 2) m)))
+        (t (xa-air-m4b-collect-codeacc-u (cdr codeacc) m))))))
+
 ;; Fast notes-off `lpost` wave: runs tiny functions (`weight < 40`) inline on the main thread (zero `pmap-vec` transfer)
 ;; and dispatches only heavy functions to `pmap-vec` when at least 2 heavy functions exist.
 (def xa-air-m4b-par-lpost-fast (fns witems shared (max-k i64))
@@ -1082,6 +1124,109 @@
              (rv (pmap-vec xa-air-m4b-chk-wave-worker (xa-air-list-to-vec (xa-air-m4b-tag-tasks-loop ts 'lpost (fx- nt 1) nil))))
              (eds (xa-air-m4b-merge-wave-res rv 0 nt (if (null s-eds) nil (list s-eds)))))
         (if (null eds) fns (xa-air-opt-par-patch-fns fns 0 eds nil))))))
+
+;; Sequential `hl1` wave over `fns` in exact module order (matching `xa-air-m4b-par-wave-loop 'hl1` + ordinal merge).
+(def xa-air-m4b-seq-hl1-loop-on (fns dk kd1 acc ev on-p)
+  (if (null fns)
+    (list (reverse acc) nil ev)
+    (let* ((rh (xa-air-opt-h-fn-dk-on (car fns) dk on-p))
+           (rl (xa-air-m4b-opt-l-fn-pre-on (xa-air-opt-kd-apply-one (xa-air-h2l-fn-with-data (xa-on-v rh on-p) dk) kd1) on-p))
+           (fev (if on-p (xa-on-cat (xa-on-e rh on-p) (xa-on-e rl on-p)) nil)))
+      (xa-air-m4b-seq-hl1-loop-on (cdr fns) dk kd1 (cons (xa-on-v rl on-p) acc) (if on-p (xa-on-cat ev fev) nil) on-p))))
+
+;; Sequential `-Os` R2-post loop over `fns` in exact module order (zero `pmap-vec` dispatch).
+(def- xa-air-m4b-seq-r2-os-loop (fns on-p acc ev)
+  (if (null fns)
+    (xa-on-ret (reverse acc) ev on-p)
+    (let* ((f (car fns)) (r (if (xa-air-r2-os-elig-p f) (xa-air-opt-r2-post-fn-on f on-p) (xa-on-ret f nil on-p))))
+      (xa-air-m4b-seq-r2-os-loop (cdr fns) on-p (cons (xa-on-v r on-p) acc) (xa-on-cat ev (xa-on-e r on-p))))))
+
+;; Sequential `-Os` R2-post entry matching `xa-air-opt-r2-post-mod-data-cw-on` without worker-pool wakeups.
+(def xa-air-m4b-seq-r2-os-on (fns on-p)
+  (if (xa-air-r2-any-os-elig-p fns) (xa-air-m4b-seq-r2-os-loop fns on-p nil nil) (xa-on-ret fns nil on-p)))
+
+;; Merge `n` bucket `(pairs . ev-pairs)` results from `rv[0..n)` keeping `ev-pairs` indexed by ascending ordinal.
+(def- xa-air-m4b-merge-ev-pairs-raw (rv (i i64) (n i64) runs ev-runs)
+  (if (fx>= i n)
+    (cons (xa-air-opt-par-merge-runs-idx (reverse runs)) (xa-air-opt-par-merge-runs-idx (reverse ev-runs)))
+    (let* ((r (vec-ref rv i)) (ps (car r)) (es (cdr r)))
+      (xa-air-m4b-merge-ev-pairs-raw rv (fx+ i 1) n
+        (if (null ps) runs (cons ps runs))
+        (if (null es) ev-runs (cons es ev-runs))))))
+
+;; Sequential `r2post` over unbudgeted functions `fns` returning `(cons fns' ev-pairs)` with ascending `(idx . ev)`.
+(def- xa-air-m4b-seq-r2p-sub (fns0 fns (idx i64) on-p acc evp chg)
+  (if (null fns)
+    (cons (if chg (reverse acc) fns0) (reverse evp))
+    (let* ((f (car fns)) (r (xa-air-opt-r2-post-fn-on f on-p))
+           (nf (xa-on-v r on-p)) (fev (xa-on-e r on-p)))
+      (xa-air-m4b-seq-r2p-sub fns0 (cdr fns) (fx+ idx 1) on-p (cons nf acc)
+        (if (and on-p (not (null fev))) (cons (cons idx fev) evp) evp) (or chg (not (eq nf f)))))))
+
+;; Run `r2post` over unbudgeted `sub` (`'seq` or `'par` with `max-k`), returning `(list sub-out ev-pairs-by-sub-idx sub-par-p)`.
+(def- xa-air-m4b-r2p-run-sub (sub (max-k i64) seq-p on-p)
+  (if (or seq-p (fx< (xa-list-len sub) 8))
+    (let ((sr (xa-air-m4b-seq-r2p-sub sub sub 0 on-p nil nil nil))) (list (car sr) (cdr sr) nil))
+    (let* ((witems (xa-air-m4b-r2p-weight-hits sub 0 nil)) (n (xa-list-len witems)))
+      (cond
+        ((fx= n 0) (list sub nil nil))
+        ((fx< n 4)
+         (let* ((sr (xa-air-m4b-par-wave-loop 'r2post (xa-air-opt-par-strip-idx witems nil) nil nil nil on-p))
+                (eds (cond (on-p (car sr)) ((null sr) nil) (t (cdr sr)))))
+           (list (if (null eds) sub (xa-air-opt-par-patch-fns sub 0 eds nil)) (if on-p (cdr sr) nil) nil)))
+        (t
+         (let* ((k (if (fx< n max-k) n max-k))
+                (ts (xa-air-opt-par-mk-tasks (xa-air-opt-par-lpt-buckets witems k) nil nil)) (nt (vec-len ts))
+                (tag (if on-p 'r2post-on 'r2post))
+                (rv (pmap-vec xa-air-m4b-chk-wave-worker (xa-air-list-to-vec (xa-air-m4b-tag-tasks-loop ts tag (fx- nt 1) nil)))))
+           (if on-p
+             (let ((mp (xa-air-m4b-merge-ev-pairs-raw rv 0 nt nil nil)))
+               (list (if (null (car mp)) sub (xa-air-opt-par-patch-fns sub 0 (car mp) nil)) (cdr mp) t))
+             (let ((eds (xa-air-m4b-merge-wave-res rv 0 nt nil)))
+               (list (if (null eds) sub (xa-air-opt-par-patch-fns sub 0 eds nil)) nil t)))))))))
+
+;; Interleave unbudgeted `(sub-out, sub-evp)` and budgeted `rv` across `tv[0..n)` in exact ascending function index
+;; order so `--opt-notes` streams are byte-identical across `'seq` and `'par` schedules.
+(def- xa-air-m4b-r2p-weave-ord (fns0 (tv vec) (i i64) (n i64) sub-out sub-evp (si i64) (rv vec) (j i64) gw-m on-p acc ev chg)
+  (if (fx>= i n)
+    (list (if chg (reverse acc) fns0) ev gw-m)
+    (let* ((t0 (vec-ref tv i)) (bg0 (nth 1 t0)))
+      (if (null bg0)
+        (let* ((nf (car sub-out))
+               (hit (and on-p (pairp sub-evp) (fx= (car (car sub-evp)) si)))
+               (ev1 (if hit (xa-on-cat ev (cdr (car sub-evp))) ev))
+               (evp1 (if hit (cdr sub-evp) sub-evp)))
+          (xa-air-m4b-r2p-weave-ord fns0 tv (fx+ i 1) n (cdr sub-out) evp1 (fx+ si 1) rv j gw-m on-p
+            (cons nf acc) ev1 (or chg (not (eq nf (nth 0 t0))))))
+        (let* ((r (vec-ref rv j)) (f1 (nth 0 r)) (bg1 (nth 2 r)))
+          (xa-air-m4b-r2p-weave-ord fns0 tv (fx+ i 1) n sub-out sub-evp si rv (fx+ j 1)
+            (if (eq bg1 bg0) gw-m (put gw-m (xa-air-fn-name f1) (car bg1))) on-p
+            (cons f1 acc) (if on-p (xa-on-cat ev (nth 1 r)) nil) (or chg (not (eq f1 (nth 0 t0))))))))))
+
+;; Scheduled `-O2` R2/R3/R4 post-pass driver returning `(list res sub-par-p b-par-p)` where `sub-par-p` and `b-par-p`
+;; record the exact production `pmap-vec` dispatch decisions for the unbudgeted and budgeted partitions.
+(def xa-air-m4b-r2p-mod-sched-on-info (f3 mod-data cw-ctx (k-lim i64) seq-p on-p)
+  (let* ((ri (xa-air-opt-r3-inl-pwf-fns-gw-on f3 cw-ctx mod-data (map) on-p))
+         (f3i (nth 0 ri)) (evi (nth 1 ri)) (gw1 (nth 2 ri))
+         (f3a (xa-air-opt-r3-prop-len-ret-fns-data (xa-air-opt-r3-ipa-i32-pwf-fns-data f3i mod-data) mod-data))
+         (sp (xa-air-twin-r2p-split f3a gw1 on-p))
+         (sub (if (null sp) f3a (cdr sp)))
+         (sr (xa-air-m4b-r2p-run-sub sub k-lim seq-p on-p))
+         (rmb (if (null sp)
+                (list (list (nth 0 sr) (if on-p (xa-air-twin-flatten-ev-ord (nth 1 sr) nil) nil) gw1) nil)
+                (let* ((tv (car sp)) (bt (xa-air-list-to-vec (xa-air-twin-r2p-pick tv 0 (vec-len tv) t nil))) (nb (vec-len bt))
+                       (bp (and (not seq-p) (fx>= nb 8)))
+                       (rv (if bp (pmap-vec xa-air-twin-r2p-task bt) (xa-air-twin-r2p-seq-run bt 0 nb nil))))
+                  (list (xa-air-m4b-r2p-weave-ord f3a tv 0 (vec-len tv) (nth 0 sr) (nth 1 sr) 0 rv 0 gw1 on-p nil nil nil) bp))))
+         (rm (nth 0 rmb))
+         (r4p (xa-air-opt-r4-post-mod-data-gw-on (nth 0 rm) mod-data cw-ctx (nth 2 rm) on-p)))
+    (list (xa-on-ret (xa-on-v r4p on-p) (xa-on-cat (xa-on-cat evi (nth 1 rm)) (xa-on-e r4p on-p)) on-p)
+          (nth 2 sr) (nth 1 rmb))))
+
+;; Scheduled `-O2` R2/R3/R4 post-pass driver (`seq-p` avoids all `pmap-vec` calls; both schedules emit identical
+;; function-index-ordered opt-notes and identical AIR-L functions).
+(def xa-air-m4b-r2p-mod-sched-on (f3 mod-data cw-ctx (k-lim i64) seq-p on-p)
+  (car (xa-air-m4b-r2p-mod-sched-on-info f3 mod-data cw-ctx k-lim seq-p on-p)))
 
 ;;; ============================================================================
 ;;; Incremental `valtbl` & 32K-Slot DCE Helpers (relocated for <= 3000 LOC cap)
@@ -1272,6 +1417,102 @@
          (set! i (+ i 1)))
        (ret 0))))
 
+;; Compare strings `a` and `b` as unsigned-byte C-strings (stopping at first NUL byte or end), returning -1, 0, or 1.
+(def- xa-comp-cstr-cmp-at ((a str) (b str) (i i64) (la i64) (lb i64)) -> i64
+  (let ((ca (if (fx< i la) (at a i) 0))
+        (cb (if (fx< i lb) (at b i) 0)))
+    (cond
+      ((fx< ca cb) -1)
+      ((fx> ca cb) 1)
+      ((fx= ca 0) 0)
+      (t (xa-comp-cstr-cmp-at a b (fx+ i 1) la lb)))))
+
+;; Stably merge two C-string-sorted lists `a` and `b` (left `a` wins ties to preserve declaration order).
+(def- xa-comp-cstr-merge2 (a b acc)
+  (cond
+    ((null a) (xa-rev-prepend acc b))
+    ((null b) (xa-rev-prepend acc a))
+    ((fx<= (xa-comp-cstr-cmp-at (car a) (car b) 0 (len (car a)) (len (car b))) 0)
+     (xa-comp-cstr-merge2 (cdr a) b (cons (car a) acc)))
+    (t (xa-comp-cstr-merge2 a (cdr b) (cons (car b) acc)))))
+
+;; Merge adjacent pairs of sorted C-string runs in one tail-recursive pass, preserving left-to-right run order.
+(def- xa-comp-cstr-merge-pass (runs acc)
+  (cond
+    ((null runs) (reverse acc))
+    ((null (cdr runs)) (reverse (cons (car runs) acc)))
+    (t (xa-comp-cstr-merge-pass (cdr (cdr runs)) (cons (xa-comp-cstr-merge2 (car runs) (cadr runs) nil) acc)))))
+
+;; Build singleton merge-sort runs from `xs` in exact left-to-right declaration order.
+(def- xa-comp-cstr-runs (xs acc)
+  (if (null xs) (reverse acc) (xa-comp-cstr-runs (cdr xs) (cons (list (car xs)) acc))))
+
+;; Bottom-up tail-recursive O(N log N) stable merge-sort over C-string runs.
+(def- xa-comp-cstr-msort (runs)
+  (if (or (null runs) (null (cdr runs)))
+    (if (null runs) nil (car runs))
+    (xa-comp-cstr-msort (xa-comp-cstr-merge-pass runs nil))))
+
+;; Stably sort export name list `names` in ascending unsigned-byte C-string order (comparing up to NUL).
+(def xa-comp-sort-exports-cstr (names)
+  (if (or (null names) (null (cdr names))) names (xa-comp-cstr-msort (xa-comp-cstr-runs names nil))))
+
+;; Compiler-host-only `rt_find_export`: unsigned-byte lower-bound binary search when `tbl == xa_exports_table`
+;; (preserving first-declaration precedence across C-string NUL ties), with NULL-terminated linear fallback otherwise.
+(def xa-comp-rt-host-find-export-rform ()
+  '(routine "rt_find_export" ((tbl i64) (name_cstr i64)) -> (val) (attrs noguard)
+     (if (or (== tbl 0) (== name_cstr 0)) (ret (i64->val 0)))
+     (let ((name_p ptr (i64->ptr name_cstr)))
+       (if (== tbl (sym-addr "xa_exports_table"))
+         (let ((n i64 (load i64 (i64->ptr (sym-addr "xa_exports_count")) 0))
+               (lo i64 0)
+               (hi i64 0))
+           (if (<= n 0) (ret (i64->val 0)))
+           (set! hi n)
+           (while (< lo hi)
+             (let* ((mid i64 (+ lo (shr (- hi lo) 1)))
+                    (ent i64 (+ tbl (+ (shl mid 4) (shl mid 3))))
+                    (nm_p ptr (i64->ptr (load i64 (i64->ptr ent) 0)))
+                    (i i64 0)
+                    (lt i64 0))
+               (while (== 1 1)
+                 (let ((ca i64 (zext i64 (load i8 nm_p i)))
+                       (cb i64 (zext i64 (load i8 name_p i))))
+                   (if (!= ca cb)
+                     (progn (if (< ca cb) (set! lt 1)) (break))
+                     (if (== ca 0) (break)))
+                   (set! i (+ i 1))))
+               (if (!= lt 0) (set! lo (+ mid 1)) (set! hi mid))))
+           (if (>= lo n) (ret (i64->val 0)))
+           (let* ((ent i64 (+ tbl (+ (shl lo 4) (shl lo 3))))
+                  (nm_p ptr (i64->ptr (load i64 (i64->ptr ent) 0)))
+                  (i i64 0))
+             (while (== 1 1)
+               (let ((ca i64 (zext i64 (load i8 nm_p i)))
+                     (cb i64 (zext i64 (load i8 name_p i))))
+                 (if (!= ca cb) (ret (i64->val 0)))
+                 (if (== ca 0) (ret (i64->val (+ (load i64 (i64->ptr ent) 8) 4))))
+                 (set! i (+ i 1)))))
+           (ret (i64->val 0)))
+         (let ((cur ptr (i64->ptr tbl)))
+           (if (== (load i64 cur 0) 0) (ret (i64->val 0)))
+           (let ((first i64 (zext i64 (load i8 name_p 0))))
+             (while (== 1 1)
+               (let ((nm i64 (load i64 cur 0)))
+                 (if (== nm 0) (ret (i64->val 0)))
+                 (let ((nm_p ptr (i64->ptr nm)))
+                   (if (== first (zext i64 (load i8 nm_p 0)))
+                     (if (== first 0)
+                       (ret (i64->val (+ (load i64 cur 8) 4)))
+                       (let ((i i64 1))
+                         (while (== 1 1)
+                           (let ((ch i64 (zext i64 (load i8 nm_p i))))
+                             (if (!= ch (zext i64 (load i8 name_p i))) (break))
+                             (if (== ch 0) (ret (i64->val (+ (load i64 cur 8) 4))))
+                             (set! i (+ i 1))))))))
+                 (set! cur (i64->ptr (+ (ptr->i64 cur) 24))))))
+           (ret (i64->val 0)))))))
+
 ;; Filter routine named `nm` out of raw routine list `rforms`, preserving order.
 (def xa-comp-rt-drop-rform (rforms nm acc)
   (if (null rforms)
@@ -1279,6 +1520,22 @@
     (let ((f (car rforms)))
       (xa-comp-rt-drop-rform (cdr rforms) nm
         (if (equal (if (stringp f) f (xa-air-rt-routine-name f)) nm) acc (cons f acc))))))
+
+;; Drop compiler-host overridden routines (`rt_w1s_compile_run_p` when `crp-p`, `rt_find_export` when `fexp-p`).
+(def xa-comp-rt-drop-host-rforms (rforms crp-p fexp-p)
+  (let ((r1 (if crp-p (xa-comp-rt-drop-rform rforms "rt_w1s_compile_run_p" nil) rforms)))
+    (if fexp-p (xa-comp-rt-drop-rform r1 "rt_find_export" nil) r1)))
+
+;; Compile and append one compiler-host routine form onto x86-64 stream `(mf csst sdefs)` at base `vbase`.
+(def- xa-comp-rt-host-emit-one-x64 (rform sigs lbls dm mf csst sdefs (vbase i64))
+  (let* ((res (xa-air-par-rt-compile-one rform "x86-64" sigs lbls dm mf (xa-air-ra-target-x64) nil))
+         (opt (car res))
+         (mf1 (nth 1 res))
+         (csst0 (if (null (nth 1 csst)) (list (car csst) (map) (nth 2 csst)) csst))
+         (sst1 (xa-air-m4b-tmpl-align-ak csst0 (xa-air-m4b-tmpl-align-kind opt) mf1))
+         (nsst (xa-stream-add-fn-ir-fused opt vbase sst1))
+         (nsdefs (xa-par-collect-str-defs opt (nth 1 nsst) sdefs)))
+    (list mf1 nsst nsdefs)))
 
 ;; Compile and append the compiler-host-only `rt_w1s_compile_run_p` onto x86-64 stream `(mf csst sdefs)` at base `vbase`
 ;; (`0` for relocatable parallel chunk streams, `4194304` for direct ELF streams).
@@ -1299,15 +1556,19 @@
                  (xa-sb-put "rt_cli_cstr_eq_str" '(i64) (map))))
          (lbls (xa-sb-put "rt_w1s_compile_run_p" '("rt_w1s_compile_run_p")
                  (xa-sb-put "rt_cli_is_val_flag" '("rt_cli_is_val_flag")
-                   (xa-sb-put "rt_cli_cstr_eq_str" '("rt_cli_cstr_eq_str") (map)))))
-         (res (xa-air-par-rt-compile-one (xa-comp-rt-host-crp-rform) "x86-64" sigs lbls dm mf (xa-air-ra-target-x64) nil))
-         (opt (car res))
-         (mf1 (nth 1 res))
-         (csst0 (if (null (nth 1 csst)) (list (car csst) (map) (nth 2 csst)) csst))
-         (sst1 (xa-air-m4b-tmpl-align-ak csst0 (xa-air-m4b-tmpl-align-kind opt) mf1))
-         (nsst (xa-stream-add-fn-ir-fused opt vbase sst1))
-         (nsdefs (xa-par-collect-str-defs opt (nth 1 nsst) sdefs)))
-    (list mf1 nsst nsdefs)))
+                   (xa-sb-put "rt_cli_cstr_eq_str" '("rt_cli_cstr_eq_str") (map))))))
+    (xa-comp-rt-host-emit-one-x64 (xa-comp-rt-host-crp-rform) sigs lbls dm mf csst sdefs vbase)))
+
+;; Compile and append the compiler-host-only binary-search `rt_find_export` onto x86-64 stream `(mf csst sdefs)`.
+(def xa-comp-rt-host-find-export-emit-x64 (mf csst sdefs (vbase i64))
+  (xa-comp-rt-host-emit-one-x64 (xa-comp-rt-host-find-export-rform) (map)
+    (xa-sb-put "rt_find_export" '("rt_find_export") (map)) (map) mf csst sdefs vbase))
+
+;; Emit enabled compiler-host runtime overrides (`crp-p` -> `rt_w1s_compile_run_p`, `fexp-p` -> `rt_find_export`).
+(def xa-comp-rt-host-emit-x64-opts (crp-p fexp-p mf csst sdefs (vbase i64))
+  (let* ((r1 (if crp-p (xa-comp-rt-host-crp-emit-x64 mf csst sdefs vbase) (list mf csst sdefs)))
+         (r2 (if fexp-p (xa-comp-rt-host-find-export-emit-x64 (nth 0 r1) (nth 1 r1) (nth 2 r1) vbase) r1)))
+    r2))
 
 ;; Cold helper for `xa-air-opt-l-sr-rpo-loop`: drop `(lv-bce-disp ...)` when a terminator rewrite fires.
 (def xa-air-opt-l-sr-drop-disp (battrs)
@@ -1359,3 +1620,401 @@
            (xa-air-r5ca-idx-cset blks b nb iv (fx+ i 1) ni (if (null v) cs (put cs v t)))))
         ((fx>= b nb) cs)
         (t (let ((is (vec-ref (vec-ref blks b) 4))) (xa-air-r5ca-idx-cset blks (fx+ b 1) nb is 0 (vec-len is) cs)))))
+
+;; Strip `(range ...)` facts only when `ty` is raw `i64`.
+(def- xa-air-opt-i64-strip-rng (ty fs)
+  (if (xa-air-v-type-is-p ty "i64") (xa-air-opt-ll-strip-rng-fs fs nil) fs))
+
+;; Symmetric fit60 bounds survive a negating backedge without wrapping.
+(def- xa-air-opt-sf-rf60-p (rg)
+  (and (pairp rg) (>= (car rg) -288230376151711743) (<= (cdr rg) 288230376151711743)))
+
+;; Prove fit60 for a boxed word using its defining instruction, not its name.
+(def- xa-air-opt-sf-vfix60-def-p (ins blocks valtbl)
+  (and ins (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.fix.word")
+       (let ((as (xa-air-inst-args ins)))
+         (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'var)
+              (xa-air-opt-sf-w60-p (xa-air-v-op-arg1 (car as)) blocks valtbl 8)))))
+
+;; Every non-self incoming value must be range-proven or boxed from a narrow word.
+(def- xa-air-opt-sf-vfix60-eds-ok (eds q blocks valtbl)
+  (if (null eds) t
+    (let ((a (cdr (car eds))))
+      (and (eq (xa-air-v-op-tag a) 'var)
+           (let* ((v (xa-air-v-op-arg1 a)) (e (xa-air-v-val-entry v valtbl)))
+             (and v (or (equal v q) (xa-air-opt-sf-rf60-p (xa-air-opt-kb-param-rng (nth 2 e)))
+                        (xa-air-opt-sf-vfix60-def-p
+                          (xa-air-opt-licm-def-inst v valtbl blocks) blocks valtbl))
+                  (xa-air-opt-sf-vfix60-eds-ok (cdr eds) q blocks valtbl)))))))
+
+;; Index parameter names and replace each transposed edge list with its proof once.
+(def- xa-air-opt-sf-vfix60-index (ps (j i64) (pv !vec) (slots !map) blocks valtbl)
+  (if (null ps) (cons slots pv)
+    (let* ((q (xa-air-v-param-name (car ps))) (eds (vec-ref pv j))
+           (ok (and (pairp eds) (xa-air-opt-sf-vfix60-eds-ok eds q blocks valtbl))))
+      (xa-air-opt-sf-vfix60-index (cdr ps) (fx+ j 1) (vec-set pv j ok)
+        (put slots q j) blocks valtbl))))
+
+;; Transpose incoming edge list `es` (`(src-bid . arg-list)`) into a `vec` of length `np`
+;; (`slot -> ((src . arg) ...)`) in O(D*P).
+(def- xa-air-uiv2-jinc-args (as (j i64) (np i64) (src i64) (v !vec)) -> !vec
+  (if (or (null as) (fx>= j np)) v
+    (xa-air-uiv2-jinc-args (cdr as) (fx+ j 1) np src
+      (vec-set v j (cons (cons src (car as)) (vec-ref v j))))))
+(def- xa-air-uiv2-jinc-es (es (np i64) (v !vec)) -> !vec
+  (if (null es) v
+    (let ((e (car es)))
+      (xa-air-uiv2-jinc-es (cdr es) np (xa-air-uiv2-jinc-args (cdr e) 0 np (car e) v)))))
+(def xa-air-uiv2-join-inc-v (es (np i64)) -> !vec
+  (xa-air-uiv2-jinc-es es np (xa-air-mk-vec-fill np nil)))
+
+;; Transpose only on first demand. An empty index caches an ineligible block.
+(def- xa-air-opt-sf-vfix60-cache (blk blocks valtbl inst-tgts inc-m)
+  (let* ((bn (str (xa-air-blk-name blk))) (es (get inc-m bn)))
+    (if (or (null es) (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler")
+            (has inst-tgts bn))
+      (cons (map) nil)
+      (let ((ps (xa-air-blk-params blk)))
+        (xa-air-opt-sf-vfix60-index ps 0 (xa-air-uiv2-join-inc-v es (xa-list-len ps))
+          (map) blocks valtbl)))))
+
+;; Validate the table site by name in the cached slot map; entry params do not qualify.
+(def- xa-air-opt-sf-vfix60-join (q e blocks valtbl inst-tgts inc-m jc)
+  (let ((b (nth 3 e)) (i (nth 4 e)))
+    (if (and (numberp b) (>= b 1) (< b (vec-len blocks)) (numberp i) (< i 0))
+      (let* ((hit (get jc b))
+             (data (if hit hit (xa-air-opt-sf-vfix60-cache
+                                 (vec-ref blocks b) blocks valtbl inst-tgts inc-m)))
+             (slot (get (car data) q)))
+        (cons (and (numberp slot) (vec-ref (cdr data) slot))
+          (if hit jc (put jc b data))))
+      (cons nil jc))))
+
+;; Return fit60 and the updated join cache (valid only for the original blocks).
+(def- xa-air-opt-sf-vfix60-p (q blocks valtbl inst-tgts inc-m jc)
+  (let ((e (xa-air-v-val-entry q valtbl)))
+    (if (xa-air-opt-sf-rf60-p (xa-air-opt-kb-param-rng (nth 2 e))) (cons t jc)
+      (let ((ins (xa-air-opt-licm-def-inst q valtbl blocks)))
+        (if ins (cons (xa-air-opt-sf-vfix60-def-p ins blocks valtbl) jc)
+          (xa-air-opt-sf-vfix60-join q e blocks valtbl inst-tgts inc-m jc))))))
+
+;; Seed fit61/fit60 in O(P + E*P), plus one proof transpose per demanded val join.
+(def- xa-air-opt-sf-seed-bps-v
+  (bps (j i64) (np i64) es edv blocks valtbl inst-tgts inc-m f61 f60 jc)
+  (if (null bps) (cons (cons f61 f60) jc)
+    (let* ((p (car bps)) (pn (xa-air-v-param-name p)))
+      (if (not (equal (str (xa-air-v-param-type p)) "i64"))
+        (xa-air-opt-sf-seed-bps-v (cdr bps) (fx+ j 1) np es edv
+          blocks valtbl inst-tgts inc-m f61 f60 jc)
+        (let ((rg (xa-air-opt-kb-param-rng (xa-air-v-param-facts p))))
+          (if (xa-air-opt-sf-rf60-p rg)
+            (xa-air-opt-sf-seed-bps-v (cdr bps) (fx+ j 1) np es edv
+              blocks valtbl inst-tgts inc-m
+              (put f61 pn t) (if (has f60 pn) f60 (put f60 pn t)) jc)
+            (let* ((edv1 (if (null edv) (xa-air-uiv2-join-inc-v es np) edv))
+                   (eds (vec-ref edv1 j))
+                   (r60 (xa-air-opt-sf-bp-fit-p eds pn blocks valtbl inst-tgts inc-m jc 1))
+                   (r61 (if (or (car r60)
+                                (and (pairp rg) (>= (car rg) -1152921504606846976)
+                                     (<= (cdr rg) 1152921504606846975)))
+                          (cons t (cdr r60))
+                          (xa-air-opt-sf-bp-fit-p
+                            eds pn blocks valtbl inst-tgts inc-m (cdr r60) 0))))
+              (xa-air-opt-sf-seed-bps-v (cdr bps) (fx+ j 1) np es edv1
+                blocks valtbl inst-tgts inc-m
+                (if (car r61) (put f61 pn t) f61)
+                (if (and (car r60) (not (has f60 pn))) (put f60 pn t) f60)
+                (cdr r61)))))))))
+
+;; Start this block's slot walk with its raw edges and the pass-wide join cache.
+(def- xa-air-opt-sf-seed-bps (bn bps (j i64) blocks valtbl inst-tgts inc-m f61 f60 jc)
+  (xa-air-opt-sf-seed-bps-v bps j (fx+ j (xa-list-len bps)) (get inc-m bn) nil
+    blocks valtbl inst-tgts inc-m f61 f60 jc))
+
+;; Resolve one block param `p` (lockstep `edges`) to an invariant dominating `'var` or
+;; agreeing `'imm-i` (raw `i64`, ignoring `(range ...)` facts), or nil if non-trivial.
+(def xa-word-l-sc-resolve-param
+  (pname pty pfacts vfacts edges bp-set b-rpo rpo-num valtbl oblks in-m mut-m subst)
+  (let ((pf (xa-air-opt-i64-strip-rng pty pfacts))
+        (vf (xa-air-opt-i64-strip-rng pty vfacts)))
+    (if (or (xa-air-opt-l-sc-protected-fact-p pf) (xa-air-opt-l-sc-protected-fact-p vf))
+      (cons nil mut-m)
+      (let ((rep (xa-air-opt-l-sc-check-param-hd edges pname nil))
+            (i64-no-f (and (xa-air-v-type-is-p pty "i64") (null pf) (null vf))))
+        (cond
+          ((and (not (null rep)) (not (has bp-set rep)))
+           (let* ((r (xa-air-opt-subst-resolve (xa-air-vop rep) subst 0))
+                  (rn (if (and (pairp r) (eq (car r) 'var)) (cadr r) nil))
+                  (ve (if (and (not (null rn)) (not (has bp-set rn))) (get valtbl rn) nil))
+                  (dr (if (null ve) nil (xa-air-opt-rn-get rpo-num (nth 3 ve)))))
+             (cond
+               ((and (not (null ve)) (not (null dr)) (fx< dr b-rpo)
+                     (xa-air-type-eq-p pty (nth 1 ve))
+                     (xa-air-opt-l-sc-facts-compat-p pf (nth 2 ve))
+                     (xa-air-opt-l-sc-facts-compat-p vf (nth 2 ve))
+                     (not (xa-air-opt-tags-has-p (nth 2 ve) "unique"))
+                     (not (xa-air-opt-tags-has-p (nth 2 ve) "young"))
+                     (not (xa-word-l-sc-hcheck-loss-p pf vf ve)))
+                (let ((ir (xa-air-opt-l-sc-imm-ok-lazy
+                            pname rn ve valtbl oblks in-m mut-m)))
+                  (cons (if (car ir) r nil) (cdr ir))))
+               ((and i64-no-f (pairp r) (eq (car r) 'imm-i)) (cons r mut-m))
+               (t (cons nil mut-m)))))
+          (i64-no-f (cons (xa-word-l-sc-check-imm-hd edges pname nil) mut-m))
+          (t (cons nil mut-m)))))))
+
+;; Replaces selected `val (fix)` header params in `ps` with range-annotated `i64` params.
+(def- xa-air-uiv2-rw-ps (ps (j i64) sel-pos acc)
+  (if (null ps) (reverse acc)
+    (let* ((p (car ps)) (sp (get sel-pos j))
+           (np (if (null sp) p
+                 (let* ((rg (xa-air-opt-kb-param-rng (xa-air-v-param-facts p)))
+                        (ok (and (pairp rg) (>= (car rg) -1152921504606846976)
+                                 (<= (cdr rg) 1152921504606846975)))
+                        (rf (if ok (list "range" (car rg) (cdr rg))
+                              (list "range" -1152921504606846976 1152921504606846975))))
+                   (list (cdr sp) "i64" (list rf))))))
+      (xa-air-uiv2-rw-ps (cdr ps) (fx+ j 1) sel-pos (cons np acc)))))
+
+;;; ============================================================================
+;;; Spill-Promotion Multi-Slot 56-Bit CFG Dataflow Helpers (relocated from xa_be_x64_peep_b for <= 3000 LOC cap)
+;;; ============================================================================
+
+;; Strict `(cnt, -off)` tie-break comparator matching ascending-offset `map-keys` selection without sorting.
+(def xa-be-x64-sp-better-p (off cnt best-off best-cnt)
+  (or (fx> cnt best-cnt) (and (fx= cnt best-cnt) (or (null best-off) (fx< off best-off)))))
+
+;; Simultaneous 56-bit forward may-be-uninit dataflow from `i-split` for all unresolved candidates in `bit-m`:
+;; bit `k` is set in `bad` iff some store-free path from `i-split` reaches a load of candidate `k` or unsafe/unknown CF.
+(def- xa-be-x64-sp-cfg-uninit (v n lbl-m bit-m qf qb (in-m !map) bad)
+  (if (null qf)
+    (if (null qb) bad (xa-be-x64-sp-cfg-uninit v n lbl-m bit-m (reverse qb) nil in-m bad))
+    (let* ((it (car qf)) (qf1 (cdr qf)) (i (car it)) (m0 (fxand (cdr it) (fxxor -1 bad))))
+      (if (or (fx= m0 0) (fx< i 0) (fx>= i n))
+        (xa-be-x64-sp-cfg-uninit v n lbl-m bit-m qf1 qb in-m bad)
+        (let* ((old (if (has in-m i) (get in-m i) 0)) (m (fxand m0 (fxxor -1 old))))
+          (if (fx= m 0)
+            (xa-be-x64-sp-cfg-uninit v n lbl-m bit-m qf1 qb in-m bad)
+            (let* (((in1 !map) (put in-m i (fxor old m))) (ins (vec-ref v i)) (op (car ins)))
+              (cond
+                ((or (fx= op 60) (fx= op 59) (fx= op 46) (fx= op 47) (fx= op 48) (fx= op 49))
+                 (xa-be-x64-sp-cfg-uninit v n lbl-m bit-m qf1 qb in1 (fxor bad m)))
+                ((or (fx= op 21) (and (or (fx= op 7) (fx= op 8) (fx= op 9)) (xa-be-x64-noreturn-rt-p (nth 1 ins))))
+                 (xa-be-x64-sp-cfg-uninit v n lbl-m bit-m qf1 qb in1 bad))
+                ((or (fx= op 7) (fx= op 8))
+                 (if (has lbl-m (nth 1 ins))
+                   (xa-be-x64-sp-cfg-uninit v n lbl-m bit-m qf1 (cons (cons (get lbl-m (nth 1 ins)) m) qb) in1 bad)
+                   (xa-be-x64-sp-cfg-uninit v n lbl-m bit-m qf1 qb in1 (fxor bad m))))
+                ((or (fx= op 5) (fx= op 6))
+                 (let ((tgt (nth 2 ins)))
+                   (cond
+                     ((xa-be-x64-noreturn-rt-p tgt)
+                      (xa-be-x64-sp-cfg-uninit v n lbl-m bit-m qf1 (cons (cons (fx+ i 1) m) qb) in1 bad))
+                     ((has lbl-m tgt)
+                      (xa-be-x64-sp-cfg-uninit v n lbl-m bit-m qf1
+                        (cons (cons (get lbl-m tgt) m) (cons (cons (fx+ i 1) m) qb)) in1 bad))
+                     (t (xa-be-x64-sp-cfg-uninit v n lbl-m bit-m qf1 qb in1 (fxor bad m))))))
+                ((and (fx= op 2) (fx= (nth 2 ins) 5) (has bit-m (nth 3 ins)))
+                 (let* ((b (get bit-m (nth 3 ins))) (m1 (fxand m (fxxor -1 b))))
+                   (xa-be-x64-sp-cfg-uninit v n lbl-m bit-m qf1 (if (fx= m1 0) qb (cons (cons (fx+ i 1) m1) qb)) in1 (fxor bad (fxand m b)))))
+                ((and (or (fx= op 3) (fx= op 142)) (fx= (nth 1 ins) 5) (has bit-m (nth 2 ins)))
+                 (let ((m1 (fxand m (fxxor -1 (get bit-m (nth 2 ins))))))
+                   (xa-be-x64-sp-cfg-uninit v n lbl-m bit-m qf1 (if (fx= m1 0) qb (cons (cons (fx+ i 1) m1) qb)) in1 bad)))
+                (t (xa-be-x64-sp-cfg-uninit v n lbl-m bit-m qf1 (cons (cons (fx+ i 1) m) qb) in1 bad))))))))))
+
+;; Strict rank comparator `(a better than b)` on `(off . cnt)` pairs.
+(def- xa-be-x64-sp-cand-gt-p (a b)
+  (xa-be-x64-sp-better-p (car a) (cdr a) (car b) (cdr b)))
+
+;; Min-heap sift-up at index `i` in fixed 57-slot `!vec` `h` (`h[0..55]` heap with worst at `h[0]`, `h[56]` comp count).
+(def- xa-be-x64-sp-h-up ((h !vec) (i i64) x (cmps i64)) -> !vec
+  (if (fx<= i 0)
+    (vec-set (vec-set h 0 x) 56 cmps)
+    (let* ((p (fxshr (fx- i 1) 1)) (pv (vec-ref h p)))
+      (if (xa-be-x64-sp-cand-gt-p pv x)
+        (xa-be-x64-sp-h-up (vec-set h i pv) p x (fx+ cmps 1))
+        (vec-set (vec-set h i x) 56 (fx+ cmps 1))))))
+
+;; Min-heap bottom-up (Floyd) sift-down at index `i` (`sz <= 56`, `h[0]` is worst, `h[56]` stores comp count).
+(def- xa-be-x64-sp-h-down ((h !vec) (i i64) (sz i64) x (cmps i64)) -> !vec
+  (let ((l (fx+ (fxshl i 1) 1)))
+    (if (fx>= l sz)
+      (xa-be-x64-sp-h-up h i x cmps)
+      (let ((r (fx+ l 1)))
+        (if (fx< r sz)
+          (let* ((lv (vec-ref h l)) (rv (vec-ref h r))
+                 (use-r (xa-be-x64-sp-cand-gt-p lv rv))
+                 (ci (if use-r r l)) (cv (if use-r rv lv)))
+            (xa-be-x64-sp-h-down (vec-set h i cv) ci sz x (fx+ cmps 1)))
+          (xa-be-x64-sp-h-down (vec-set h i (vec-ref h l)) l sz x cmps))))))
+
+;; Linear O(K) top-56 selection over `xs` (excluding `skip-off`, beating `(bo, bc)`) using ONLY a fixed 57-slot `!vec`
+;; min-heap (O(1) scratch space: zero list/cons allocations on the 2-walk retry path). Returns `(list h sz more cmps)`.
+(def- xa-be-x64-sp-top56-scan (xs bo bc skip-off (h !vec) (sz i64) more (cmps i64))
+  (if (null xs)
+    (list h sz more cmps)
+    (let* ((it (car xs))
+           (off (car it))
+           (cnt (cdr it))
+           (ok (and (not (fx= off skip-off)) (or (null bo) (xa-be-x64-sp-better-p off cnt bo bc))))
+           (c0 (if (or (fx= off skip-off) (null bo)) cmps (fx+ cmps 1))))
+      (cond
+        ((not ok)
+         (xa-be-x64-sp-top56-scan (cdr xs) bo bc skip-off h sz more c0))
+        ((fx< sz 56)
+         (let* (((h1 !vec) (xa-be-x64-sp-h-up h sz it c0)) (c1 (vec-ref h1 56)))
+           (xa-be-x64-sp-top56-scan (cdr xs) bo bc skip-off h1 (fx+ sz 1) more c1)))
+        (t
+         (if (xa-be-x64-sp-cand-gt-p it (vec-ref h 0))
+           (let* (((h1 !vec) (xa-be-x64-sp-h-down h 0 56 it (fx+ c0 1))) (c1 (vec-ref h1 56)))
+             (xa-be-x64-sp-top56-scan (cdr xs) bo bc skip-off h1 56 t c1))
+           (xa-be-x64-sp-top56-scan (cdr xs) bo bc skip-off h 56 t (fx+ c0 1))))))))
+
+;; Count eligible candidates strictly below heap minimum `cut`, returning `(cons m comps)` (counting every comparison).
+(def- xa-be-x64-sp-below-cnt (xs bo bc cut (n i64) (cmps i64))
+  (if (null xs)
+    (cons n cmps)
+    (let* ((it (car xs)) (off (car it)) (cnt (cdr it))
+           (lt (xa-be-x64-sp-cand-gt-p cut it))
+           (c1 (fx+ cmps 1))
+           (ok (and lt (or (null bo) (xa-be-x64-sp-better-p off cnt bo bc))))
+           (c2 (if (and lt (not (null bo))) (fx+ c1 1) c1)))
+      (xa-be-x64-sp-below-cnt (cdr xs) bo bc cut (if ok (fx+ n 1) n) c2))))
+
+;; Fill flat `!vec` `mh[0..m)` with eligible candidates strictly below `cut`, storing total comparison count in `mh[m]`.
+(def- xa-be-x64-sp-below-fill (xs bo bc cut (mh !vec) (i i64) (m i64) (cmps i64)) -> !vec
+  (if (null xs)
+    (vec-set mh m cmps)
+    (let* ((it (car xs)) (off (car it)) (cnt (cdr it))
+           (lt (xa-be-x64-sp-cand-gt-p cut it))
+           (c1 (fx+ cmps 1))
+           (ok (and lt (or (null bo) (xa-be-x64-sp-better-p off cnt bo bc))))
+           (c2 (if (and lt (not (null bo))) (fx+ c1 1) c1)))
+      (if ok
+        (xa-be-x64-sp-below-fill (cdr xs) bo bc cut (vec-set mh i it) (fx+ i 1) m c2)
+        (xa-be-x64-sp-below-fill (cdr xs) bo bc cut mh i m c2)))))
+
+;; Top-down max-heap sift-down at `i` (`sz` live slots, best at `mh[0]`, `mh[ci]` stores comp count): O(m) heapify & O(log m) pop.
+(def- xa-be-x64-sp-mh-down ((mh !vec) (i i64) (sz i64) x (cmps i64) (ci i64)) -> !vec
+  (let ((l (fx+ (fxshl i 1) 1)))
+    (if (fx>= l sz)
+      (vec-set (vec-set mh i x) ci cmps)
+      (let* ((r (fx+ l 1)) (lv (vec-ref mh l)) (has-r (fx< r sz))
+             (rv (if has-r (vec-ref mh r) lv))
+             (use-r (and has-r (xa-be-x64-sp-cand-gt-p rv lv)))
+             (c0 (if has-r (fx+ cmps 1) cmps))
+             (bi (if use-r r l)) (bv (if use-r rv lv)))
+        (if (xa-be-x64-sp-cand-gt-p bv x)
+          (xa-be-x64-sp-mh-down (vec-set mh i bv) bi sz x (fx+ c0 1) ci)
+          (vec-set (vec-set mh i x) ci (fx+ c0 1)))))))
+
+;; O(m) Floyd bottom-up max-heap construction over `mh[0..m)` (<= 2m comparisons total), storing comp count in `mh[m]`.
+(def- xa-be-x64-sp-mh-heapify ((mh !vec) (i i64) (m i64) (cmps i64)) -> !vec
+  (if (fx< i 0)
+    (vec-set mh m cmps)
+    (let* ((x (vec-ref mh i))
+           ((mh1 !vec) (xa-be-x64-sp-mh-down mh i m x cmps m))
+           (c1 (vec-ref mh1 m)))
+      (xa-be-x64-sp-mh-heapify mh1 (fx- i 1) m c1))))
+
+;; Pop `left` maximums in-place from `mh[0..sz)` into freed tail slots `mh[sz-left..sz)` (O(left * log sz) comps).
+(def- xa-be-x64-sp-mh-pop-k ((mh !vec) (sz i64) (left i64) (m i64)) -> !vec
+  (if (fx<= left 0)
+    mh
+    (let* ((sz1 (fx- sz 1)) (top (vec-ref mh 0)) (last (vec-ref mh sz1)) (cmps (vec-ref mh m))
+           ((mh0 !vec) (vec-set mh sz1 top)))
+      (if (fx<= sz1 0)
+        (xa-be-x64-sp-mh-pop-k mh0 0 (fx- left 1) m)
+        (let (((mh1 !vec) (xa-be-x64-sp-mh-down mh0 0 sz1 last cmps m)))
+          (xa-be-x64-sp-mh-pop-k mh1 sz1 (fx- left 1) m))))))
+
+;; Pack top `sz <= 56` candidates from min-heap vector `h` into `(list bm grp im)` for one 56-bit CFG walk.
+(def- xa-be-x64-sp-cfg-pack-vec ((h vec) (i i64) (sz i64) (bm !map) grp (im i64))
+  (if (fx>= i sz)
+    (list bm grp im)
+    (let* ((it (vec-ref h i)) (off (car it)) (cnt (cdr it)) (b (fxshl 1 i)))
+      (xa-be-x64-sp-cfg-pack-vec h (fx+ i 1) sz (put bm off b) (cons (list off cnt b) grp) (fxor im b)))))
+
+;; Fold passing candidates `(bad & bit == 0)` from one 56-slot batch into the best `(off . cnt)` under exact tie-break.
+(def- xa-be-x64-sp-cfg-pick (grp bad bo bc)
+  (if (null grp)
+    (cons bo bc)
+    (let* ((it (car grp)) (off (nth 0 it)) (cnt (nth 1 it)) (b (nth 2 it)))
+      (if (and (fx= (fxand bad b) 0) (xa-be-x64-sp-better-p off cnt bo bc))
+        (xa-be-x64-sp-cfg-pick (cdr grp) bad off cnt)
+        (xa-be-x64-sp-cfg-pick (cdr grp) bad bo bc)))))
+
+;; Find the single global-best `(off . cnt)` in `xs` strictly beating `(bo, bc)` in one O(K) pass (or `nil`).
+(def- xa-be-x64-sp-cfg-best-cand (xs bo bc top)
+  (if (null xs)
+    top
+    (let* ((it (car xs)) (off (car it)) (cnt (cdr it)))
+      (if (xa-be-x64-sp-better-p off cnt bo bc)
+        (xa-be-x64-sp-cfg-best-cand (cdr xs) off cnt it)
+        (xa-be-x64-sp-cfg-best-cand (cdr xs) bo bc top)))))
+
+;; Borrow `mh[i..hi)` into `(bm, grp, im)`, run one 56-bit CFG walk, and stop immediately if any candidate passes.
+;; `ctx` is `(list v n lbl-m i-split bo bc m)`.
+(def- xa-be-x64-sp-mh-pack-run ((mh !vec) (i i64) (hi i64) (k i64) (bm !map) grp (im i64) (sz1 i64) (runs i64) ctx)
+  (if (fx< i hi)
+    (let* ((it (vec-ref mh i)) (off (car it)) (cnt (cdr it)) (b (fxshl 1 k)))
+      (xa-be-x64-sp-mh-pack-run mh (fx+ i 1) hi (fx+ k 1) (put bm off b) (cons (list off cnt b) grp) (fxor im b) sz1 runs ctx))
+    (let* ((bad (xa-be-x64-sp-cfg-uninit (nth 0 ctx) (nth 1 ctx) (nth 2 ctx) bm (list (cons (nth 3 ctx) im)) nil (map) 0))
+           (runs1 (fx+ runs 1)) (bo (nth 4 ctx)) (bc (nth 5 ctx)) (m (nth 6 ctx)))
+      (cond
+        ((not (fx= (fxand im (fxxor -1 bad)) 0))
+         (list (car (xa-be-x64-sp-cfg-pick grp bad bo bc)) runs1 (vec-ref mh m)))
+        ((fx<= sz1 0) (list bo runs1 (vec-ref mh m)))
+        (t (xa-be-x64-sp-mh-batches mh sz1 runs1 ctx))))))
+
+;; Lazy 56-at-a-time max-heap batch loop: extracts only 56 remaining maximums per CFG walk (zero full sort).
+(def- xa-be-x64-sp-mh-batches ((mh !vec) (sz i64) (runs i64) ctx)
+  (let* ((k (if (fx< sz 56) sz 56)) (sz1 (fx- sz k))
+         ((mh1 !vec) (xa-be-x64-sp-mh-pop-k mh sz k (nth 6 ctx))))
+    (xa-be-x64-sp-mh-pack-run mh1 sz1 sz 0 (map) nil 0 sz1 runs ctx)))
+
+;; Verify remaining unresolved CFG candidates returning `(list best-off cfg-walks rank-comps)`:
+;; (1) checks the unique global-best candidate first in 1 O(P) CFG walk (`rank-comps = 0`, immediate return when valid);
+;; (2) on failure, selects the top-56 remaining candidates in one O(K) linear pass using a fixed 57-slot `!vec` min-heap
+;;     with O(1) scratch space and verifies them in walk 2 (returning immediately if any passes);
+;; (3) ONLY if all 57 highest-ranked candidates fail, builds an O(K) Floyd max-heap over the remainder and lazily pops
+;;     56 candidates per CFG walk, stopping immediately on the first passing batch (never sorting unchecked candidates).
+(def xa-be-x64-sp-cfg-batches-stats (rem v n lbl-m i-split best-off best-cnt)
+  (let ((top (xa-be-x64-sp-cfg-best-cand rem best-off best-cnt nil)))
+    (if (null top)
+      (list best-off 0 0)
+      (let* ((toff (car top))
+             (bad0 (xa-be-x64-sp-cfg-uninit v n lbl-m (put (map) toff 1) (list (cons i-split 1)) nil (map) 0)))
+        (if (fx= bad0 0)
+          (list toff 1 0)
+          (let* ((t56 (xa-be-x64-sp-top56-scan rem best-off best-cnt toff (vec-make 57 0) 0 nil 0))
+                 (h (nth 0 t56)) (sz (nth 1 t56)) (more (nth 2 t56)) (cmps1 (nth 3 t56)))
+            (if (fx= sz 0)
+              (list best-off 1 cmps1)
+              (let* ((pk (xa-be-x64-sp-cfg-pack-vec h 0 sz (map) nil 0))
+                     (grp (nth 1 pk)) (im (nth 2 pk))
+                     (bad1 (xa-be-x64-sp-cfg-uninit v n lbl-m (nth 0 pk) (list (cons i-split im)) nil (map) 0)))
+                (cond
+                  ((not (fx= (fxand im (fxxor -1 bad1)) 0))
+                   (list (car (xa-be-x64-sp-cfg-pick grp bad1 best-off best-cnt)) 2 cmps1))
+                  ((not more) (list best-off 2 cmps1))
+                  (t
+                   (let* ((cut (vec-ref h 0))
+                          (bc-pr (xa-be-x64-sp-below-cnt rem best-off best-cnt cut 0 cmps1))
+                          (m (car bc-pr))
+                          (cmps2 (cdr bc-pr)))
+                     (if (fx<= m 0)
+                       (list best-off 2 cmps2)
+                       (let* (((mh0 !vec) (xa-be-x64-sp-below-fill rem best-off best-cnt cut (vec-make (fx+ m 1) 0) 0 m cmps2))
+                              (cmps3 (vec-ref mh0 m))
+                              ((mh1 !vec) (xa-be-x64-sp-mh-heapify mh0 (fx- (fxshr m 1) 1) m cmps3)))
+                         (xa-be-x64-sp-mh-batches mh1 m 2 (list v n lbl-m i-split best-off best-cnt m)))))))))))))))
+
+;; Verify remaining unresolved CFG candidates returning `(cons best-off cfg-walks)`.
+(def xa-be-x64-sp-cfg-batches-counted (rem v n lbl-m i-split best-off best-cnt)
+  (let ((st (xa-be-x64-sp-cfg-batches-stats rem v n lbl-m i-split best-off best-cnt)))
+    (cons (nth 0 st) (nth 1 st))))
+
+;; Verify remaining unresolved CFG candidates (global-best-first + O(K) top-56 heap + sorted remainder), returning `best-off`.
+(def xa-be-x64-sp-cfg-batches (rem v n lbl-m i-split best-off best-cnt)
+  (nth 0 (xa-be-x64-sp-cfg-batches-stats rem v n lbl-m i-split best-off best-cnt)))

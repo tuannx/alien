@@ -1,0 +1,244 @@
+;;; lib/os/vault_profiles.aln -- Canonical AOSVP1 vault policy validator (`VV1..VV10`), whole-OS tier
+;;; profile matrix (`0..11`), demo policy builders, and SHA-256 certificate digest helpers.
+;;;
+;;; Pure (--caps none --strict-types); imports ONLY result, os.vault_access, os.vault_ui_abi, os.vault_abi
+;;; (zero os.sys traps, zero crypto modules; uses runtime builtin sha256 only).
+;;; Specification: docs/ALIEN-OS-VAULT-DESIGN.md Sections 2.2, 2.3, 4.2, 6.2.
+
+(module os.vault_profiles
+  (import result :as res)
+  (import os.vault_access :as va)
+  (import os.vault_ui_abi :as ui)
+  (import os.vault_abi :as abi)
+  (export
+    ;; Whole-OS aligned profile IDs (Section 2.3)
+    VLT-PROF-T0 VLT-PROF-T1 VLT-PROF-T1-ENC VLT-PROF-T1-TLS VLT-PROF-T2
+    VLT-PROF-T3-WASM VLT-PROF-T3-HW VLT-PROF-STAGE1 VLT-PROF-BROWSER-COLD
+    VLT-PROF-T1-UDP VLT-PROF-T2-TPM VLT-PROF-T2-TESTBED
+    ;; Validators, lookup helpers & canonical digests
+    vlt-profile-has-vault-p vlt-policy-validate vlt-policy-decode-and-validate
+    vlt-policy-digest-bytes vlt-policy-digest-hex
+    vlt-policy-agent-allowed-p vlt-policy-agent-is-sink-p vlt-policy-find-app
+    ;; Canonical demo policies (pinned in AlienOsVaultCert.lean)
+    vlt-demo-policy-t0-empty vlt-demo-policy-t3-wasm vlt-demo-policy-t2-testbed
+    vlt-demo-policy-t3-hw vlt-demo-policy-t2-tpm)
+
+  ;; Whole-OS aligned profile ID constants (0..6 match whole-OS tier codes; 7..11 vault/closure tiers).
+  (def VLT-PROF-T0 () -> i64 0)
+  (def VLT-PROF-T1 () -> i64 1)
+  (def VLT-PROF-T1-ENC () -> i64 2)
+  (def VLT-PROF-T1-TLS () -> i64 3)
+  (def VLT-PROF-T2 () -> i64 4)
+  (def VLT-PROF-T3-WASM () -> i64 5)
+  (def VLT-PROF-T3-HW () -> i64 6)
+  (def VLT-PROF-STAGE1 () -> i64 7)
+  (def VLT-PROF-BROWSER-COLD () -> i64 8)
+  (def VLT-PROF-T1-UDP () -> i64 9)
+  (def VLT-PROF-T2-TPM () -> i64 10)
+  (def VLT-PROF-T2-TESTBED () -> i64 11)
+
+  ;; True iff profile ID links vault modules (profiles 4, 5, 6, 10, 11).
+  (def vlt-profile-has-vault-p ((pid i64)) -> bool
+    (or (fx= pid 4) (fx= pid 5) (fx= pid 6) (fx= pid 10) (fx= pid 11)))
+
+  ;; True iff d lies in certified non-system app/agent domain range (4..13) || (64..1048575), excluding files TCB dom=3.
+  (def- app-dom-p ((d i64)) -> bool
+    (or (and (fx>= d 4) (fx<= d 13)) (and (fx>= d 64) (fx<= d 1048575))))
+
+  ;; True iff 32-byte cid is not all zeros.
+  (def- nonzero-32-loop ((s str) (i i64)) -> bool
+    (cond ((fx>= i 32) nil) ((not (fx= (byte s i) 0)) t) (t (nonzero-32-loop s (fx+ i 1)))))
+
+  ;; True iff 32-byte module_cid is non-zero.
+  (def- cid-nonzero-p ((s str)) -> bool
+    (and (fx= (len s) 32) (nonzero-32-loop s 0)))
+
+  ;; Validate allowed_agent_doms: strictly ascending in app range, excluding dom 5, 18, 19.
+  (def- check-agents-loop ((xs (list i64)) (prev i64)) -> (res/Result bool str)
+    (if (null xs) (res/Ok t)
+      (let ((d (car xs)))
+        (cond
+          ((fx<= d prev) (res/Err "ERR_CORRUPT: VV7 allowed_agent_doms not strictly ascending"))
+          ((or (not (app-dom-p d)) (fx= d 5) (fx= d 18) (fx= d 19))
+           (res/Err "ERR_CORRUPT: VV7/VV9 disallowed agent domain ID"))
+          (t (check-agents-loop (cdr xs) d))))))
+
+  ;; True iff string x appears in list ys.
+  (def- str-member-p ((x str) (ys (list str))) -> bool
+    (cond ((null ys) nil) ((equal x (car ys)) t) (t (str-member-p x (cdr ys)))))
+
+  ;; True iff int x appears in list ys.
+  (def- int-member-p ((x i64) (ys (list i64))) -> bool
+    (cond ((null ys) nil) ((fx= x (car ys)) t) (t (int-member-p x (cdr ys)))))
+
+  ;; Validate certified_apps: strictly ascending dom_id, unique app_id, non-zero CID on sinks, disjoint from agents.
+  (def- check-apps-loop ((xs (list abi/VaultCertAppRow)) (prev i64) (seen (list str)) (agents (list i64)))
+      -> (res/Result bool str)
+    (if (null xs) (res/Ok t)
+      (let* ((a (car xs)) (d (abi/vaultcertapprow-dom-id a))
+             (u (abi/vaultcertapprow-untrusted a)) (sc (abi/vaultcertapprow-sink-certified a))
+             (cid (abi/vaultcertapprow-module-cid a)) (aid (abi/vaultcertapprow-app-id a)))
+        (cond
+          ((fx<= d prev) (res/Err "ERR_CORRUPT: VV8 certified_apps dom_id not strictly ascending"))
+          ((or (not (app-dom-p d)) (fx= d 18) (fx= d 19))
+           (res/Err "ERR_CORRUPT: VV8/VV9 certified_apps dom_id outside allowed app range"))
+          ((or (not (va/os-vlt-flag-p u)) (not (va/os-vlt-flag-p sc)))
+           (res/Err "ERR_CORRUPT: VV8 non-canonical flag in certified_apps"))
+          ((not (abi/vlt-app-id-valid-p aid)) (res/Err "ERR_CORRUPT: VV8 invalid app_id"))
+          ((str-member-p aid seen) (res/Err "ERR_CORRUPT: VV8 duplicate app_id"))
+          ((not (fx= (len cid) 32)) (res/Err "ERR_CORRUPT: VV8 module_cid must be 32 bytes"))
+          ((and (fx= sc 1) (not (cid-nonzero-p cid)))
+           (res/Err "ERR_CORRUPT: VV8 sink_certified app requires non-zero module_cid"))
+          ((and (fx= sc 1) (not (fx= u 0)))
+           (res/Err "ERR_CORRUPT: VV8 sink_certified app must have untrusted == 0"))
+          ((and (fx= sc 1) (int-member-p d agents))
+           (res/Err "ERR_CORRUPT: VV9 allowed_agent_doms overlaps sink_certified app"))
+          (t (check-apps-loop (cdr xs) d (cons aid seen) agents))))))
+
+  ;; Validate VV1..VV10 invariants on a decoded VaultPolicy (fail closed).
+  (def vlt-policy-validate ((p abi/VaultPolicy)) -> (res/Result bool str)
+    (let* ((pid (abi/vaultpolicy-profile-id p))
+           (fl (abi/vaultpolicy-flags p))
+           (has-v (if (vlt-profile-has-vault-p pid) 1 0))
+           (test-kdf (if (fx= (fxand fl (abi/AOSVP1-FLAG-TEST-KDF)) 0) 0 1))
+           (tpm-req (if (fx= (fxand fl (abi/AOSVP1-FLAG-TPM-REQ)) 0) 0 1))
+           (wasm-d (if (fx= (fxand fl (abi/AOSVP1-FLAG-WASM-DISCLOSED)) 0) 0 1))
+           (m0 (abi/vaultpolicy-kdf-mem-min p)) (m1 (abi/vaultpolicy-kdf-mem-max p))
+           (p0 (abi/vaultpolicy-kdf-passes-min p)) (p1 (abi/vaultpolicy-kdf-passes-max p))
+           (lm (abi/vaultpolicy-kdf-lanes-max p))
+           (mu (abi/vaultpolicy-max-lease-uses p)) (mms (abi/vaultpolicy-max-lease-ms p))
+           (ng (abi/vaultpolicy-vaultd-net-grants p)))
+      (cond
+        ((not (fx= (fxand fl 4294967264) 0))
+         (res/Err "ERR_CORRUPT: VV1 reserved AOSVP1 policy_flags bits non-zero"))
+        ((not (fx= ng 0))
+         (res/Err "ERR_CORRUPT: VV3 vaultd_net_grants must be 0"))
+        ((not (va/os-vlt-profile-matrix-ok pid has-v ng tpm-req wasm-d))
+         (res/Err "ERR_CORRUPT: VV2/VV5/VV10 profile matrix mismatch"))
+        ((and (fx= has-v 0)
+              (or (not (null (abi/vaultpolicy-allowed-agents p)))
+                  (not (null (abi/vaultpolicy-certified-apps p)))
+                  (not (fx= test-kdf 0))))
+         (res/Err "ERR_CORRUPT: VV10 non-vault profile must carry empty vault tables"))
+        ((and (fx= has-v 1) (fx= test-kdf 1) (not (fx= pid (VLT-PROF-T2-TESTBED))))
+         (res/Err "ERR_CORRUPT: VV4 allow_test_kdf forbidden outside T2-Testbed"))
+        ((and (fx= has-v 1) (fx= test-kdf 0)
+              (or (fx< m0 19456) (fx> m0 m1) (fx> m1 32768)
+                  (fx< p0 2) (fx> p0 p1) (fx> p1 8) (fx< lm 1) (fx> lm 4)))
+         (res/Err "ERR_CORRUPT: VV4 production KDF bounds violated"))
+        ((and (fx= has-v 1) (fx= test-kdf 1)
+              (or (fx< m0 64) (fx> m0 m1) (fx> m1 32768)
+                  (fx< p0 1) (fx> p0 p1) (fx> p1 8) (fx< lm 1) (fx> lm 4)))
+         (res/Err "ERR_CORRUPT: VV4 test KDF bounds violated"))
+        ((and (fx= pid (VLT-PROF-T3-WASM)) (not (fx= lm 1)))
+         (res/Err "ERR_CORRUPT: VV5 T3-Wasm requires kdf_lanes_max == 1"))
+        ((and (fx= has-v 1)
+              (or (fx< mu 1) (fx> mu (ui/VLT-MAX-LEASE-USES))
+                  (fx< mms 1) (fx> mms (ui/VLT-MAX-LEASE-MS))))
+         (res/Err "ERR_CORRUPT: VV6 lease ceilings out of range"))
+        (t
+         (match (check-agents-loop (abi/vaultpolicy-allowed-agents p) 0)
+           ((res/Err e) (res/Err e))
+           ((res/Ok _)
+            (check-apps-loop (abi/vaultpolicy-certified-apps p) 0 nil
+                             (abi/vaultpolicy-allowed-agents p))))))))
+
+  ;; Decode and validate canonical AOSVP1 wire bytes in one step.
+  (def vlt-policy-decode-and-validate ((raw str)) -> (res/Result abi/VaultPolicy str)
+    (match (abi/vlt-decode-policy raw)
+      ((res/Err e) (res/Err e))
+      ((res/Ok p)
+       (match (vlt-policy-validate p)
+         ((res/Err e) (res/Err e))
+         ((res/Ok _) (res/Ok p))))))
+
+  ;; Compute raw 32-byte SHA-256 digest of a validated AOSVP1 policy.
+  (def vlt-policy-digest-bytes ((p abi/VaultPolicy)) -> (res/Result str str)
+    (match (vlt-policy-validate p)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _)
+       (match (abi/vlt-encode-policy p)
+         ((res/Err e) (res/Err e))
+         ((res/Ok raw) (res/Ok (sha256 raw)))))))
+
+  ;; Compute 64-char lowercase hex SHA-256 digest of a validated AOSVP1 policy.
+  (def vlt-policy-digest-hex ((p abi/VaultPolicy)) -> (res/Result str str)
+    (match (vlt-policy-digest-bytes p)
+      ((res/Err e) (res/Err e))
+      ((res/Ok dg) (res/Ok (abi/vlt-bytes-to-hex dg)))))
+
+  ;; True iff dom-id is explicitly listed in policy's allowed_agent_doms.
+  (def vlt-policy-agent-allowed-p ((p abi/VaultPolicy) (dom-id i64)) -> bool
+    (int-member-p dom-id (abi/vaultpolicy-allowed-agents p)))
+
+  ;; True iff dom-id is a sink_certified app in policy's certified_apps (or browser dom 5).
+  (def- app-is-sink-loop ((xs (list abi/VaultCertAppRow)) (dom-id i64)) -> bool
+    (cond
+      ((null xs) nil)
+      ((and (fx= (abi/vaultcertapprow-dom-id (car xs)) dom-id)
+            (fx= (abi/vaultcertapprow-sink-certified (car xs)) 1))
+       t)
+      (t (app-is-sink-loop (cdr xs) dom-id))))
+
+  ;; True iff dom-id is a certified plaintext sink domain.
+  (def vlt-policy-agent-is-sink-p ((p abi/VaultPolicy) (dom-id i64)) -> bool
+    (or (fx= dom-id 5) (app-is-sink-loop (abi/vaultpolicy-certified-apps p) dom-id)))
+
+  ;; Lookup certified app row by dom-id.
+  (def- find-app-loop ((xs (list abi/VaultCertAppRow)) (dom-id i64)) -> (? abi/VaultCertAppRow)
+    (cond
+      ((null xs) nil)
+      ((fx= (abi/vaultcertapprow-dom-id (car xs)) dom-id) (car xs))
+      (t (find-app-loop (cdr xs) dom-id))))
+
+  ;; Return the certified app row for dom-id, or nil if absent.
+  (def vlt-policy-find-app ((p abi/VaultPolicy) (dom-id i64)) -> (? abi/VaultCertAppRow)
+    (find-app-loop (abi/vaultpolicy-certified-apps p) dom-id))
+
+  ;; Deterministic demo module CID helper matching AOSD1 convention.
+  (def- demo-cid ((app-id str)) -> str
+    (sha256 (cat "AOSVP1-DEMO-MOD-" app-id)))
+
+  ;; Canonical empty T0 policy (0 B vault modules linked on T0/T1/Stage1/Browser-Cold).
+  (def vlt-demo-policy-t0-empty () -> abi/VaultPolicy
+    (abi/make-vaultpolicy (VLT-PROF-T0) 0 0 0 0 0 0 0 0 nil nil 0))
+
+  ;; Canonical T3-Wasm desktop demo policy (dom=13 alien-ai agent; dom=6/7 certified app sinks; lanes=1).
+  (def vlt-demo-policy-t3-wasm () -> abi/VaultPolicy
+    (abi/make-vaultpolicy
+      (VLT-PROF-T3-WASM) (abi/AOSVP1-FLAG-WASM-DISCLOSED)
+      19456 32768 2 8 1 3 900000
+      (list 13)
+      (list (abi/make-vaultcertapprow 6 0 1 (demo-cid "alien-pic") "alien-pic")
+            (abi/make-vaultcertapprow 7 0 1 (demo-cid "notes-db") "notes-db"))
+      0))
+
+  ;; Canonical T2-Testbed native development/test policy (allows fast KDF in test harness).
+  (def vlt-demo-policy-t2-testbed () -> abi/VaultPolicy
+    (abi/make-vaultpolicy
+      (VLT-PROF-T2-TESTBED) (fxor (abi/AOSVP1-FLAG-TEST-KDF) (abi/AOSVP1-FLAG-DEV-LOOPBACK))
+      64 32768 1 8 4 8 900000
+      (list 13)
+      (list (abi/make-vaultcertapprow 6 0 1 (demo-cid "alien-pic") "alien-pic")
+            (abi/make-vaultcertapprow 7 0 1 (demo-cid "notes-db") "notes-db"))
+      0))
+
+  ;; Canonical T3-HW software-KDF desktop policy (production KDF bounds; gated on PREREQ-REG/SHELL).
+  (def vlt-demo-policy-t3-hw () -> abi/VaultPolicy
+    (abi/make-vaultpolicy
+      (VLT-PROF-T3-HW) 0
+      19456 32768 2 8 4 3 900000
+      (list 13)
+      (list (abi/make-vaultcertapprow 6 0 1 (demo-cid "alien-pic") "alien-pic")
+            (abi/make-vaultcertapprow 7 0 1 (demo-cid "notes-db") "notes-db"))
+      0))
+
+  ;; Canonical T2-TPM hardware-sealed policy (gated on PREREQ-KS).
+  (def vlt-demo-policy-t2-tpm () -> abi/VaultPolicy
+    (abi/make-vaultpolicy
+      (VLT-PROF-T2-TPM) (abi/AOSVP1-FLAG-TPM-REQ)
+      19456 32768 2 8 4 3 900000
+      (list 13)
+      (list (abi/make-vaultcertapprow 6 0 1 (demo-cid "alien-pic") "alien-pic")
+            (abi/make-vaultcertapprow 7 0 1 (demo-cid "notes-db") "notes-db"))
+      0)))

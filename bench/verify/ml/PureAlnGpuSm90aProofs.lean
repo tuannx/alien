@@ -108,46 +108,31 @@ theorem wgmmaFormValid_requires_sm90a
     (mode n k dTy aTy bTy target ntid : Nat)
     (h : wgmmaFormValid mode n k dTy aTy bTy target ntid = true) :
     target = 4 := by
-  unfold wgmmaFormValid at h
-  simp at h
-  exact h.1.1.1.1.1.2
+  unfold wgmmaFormValid at h; simp at h; exact h.1.1.1.1.1.2
 
 theorem wgmmaFormValid_rejects_unsuffixed_sm90
     (mode n k dTy aTy bTy ntid : Nat) :
     wgmmaFormValid mode n k dTy aTy bTy 3 ntid = false := by
-  unfold wgmmaFormValid
-  simp
+  unfold wgmmaFormValid; simp
 
 theorem wgmmaFormValid_requires_warpgroup_aligned_ntid
     (mode n k dTy aTy bTy target ntid : Nat)
     (h : wgmmaFormValid mode n k dTy aTy bTy target ntid = true) :
     0 < ntid /\ ntid <= 1024 /\ ntid % 128 = 0 /\ mode <= 1 := by
-  unfold wgmmaFormValid at h
-  simp at h
+  unfold wgmmaFormValid at h; simp at h
   exact And.intro h.1.1.1.1.2 (And.intro h.1.1.1.2 (And.intro h.1.1.2 h.1.1.1.1.1.1))
 
 theorem wgmmaFormValid_bf16_requires_f32_acc
     (mode n k dTy bTy target ntid : Nat)
     (h : wgmmaFormValid mode n k dTy 1 bTy target ntid = true) :
     k = 16 /\ bTy = 1 /\ dTy = 5 := by
-  unfold wgmmaFormValid at h
-  by_cases hk8 : k = 8
-  . subst hk8; simp at h
-  . by_cases hk16 : k = 16
-    . subst hk16
-      simp at h
-      exact And.intro rfl h.2
-    . by_cases hk32 : k = 32
-      . subst hk32; simp at h
-      . simp [hk8, hk16, hk32] at h
+  unfold wgmmaFormValid at h; simp at h; exact h.2.2
 
 theorem wgmmaFormValid_bf16_rejects_f16_acc
     (mode n k bTy target ntid : Nat) :
     wgmmaFormValid mode n k 0 1 bTy target ntid = false := by
-  cases h : wgmmaFormValid mode n k 0 1 bTy target ntid
-  . rfl
-  . have hbf := wgmmaFormValid_bf16_requires_f32_acc mode n k 0 bTy target ntid h
-    omega
+  cases h : wgmmaFormValid mode n k 0 1 bTy target ntid; rfl
+  exact absurd (wgmmaFormValid_bf16_requires_f32_acc mode n k 0 bTy target ntid h).2.2 (by decide)
 
 theorem wgmmaFormValid_fp8_requires_k32_f32_acc
     (mode n k dTy aTy bTy target ntid : Nat)
@@ -155,43 +140,8 @@ theorem wgmmaFormValid_fp8_requires_k32_f32_acc
     (h : wgmmaFormValid mode n k dTy aTy bTy target ntid = true) :
     k = 32 /\ dTy = 5 /\ (aTy = 3 \/ aTy = 4) /\ (bTy = 3 \/ bTy = 4) := by
   unfold wgmmaFormValid at h
-  rcases hfp8 with rfl | rfl | rfl | rfl
-  . by_cases hk8 : k = 8
-    . subst hk8; simp at h
-    . by_cases hk16 : k = 16
-      . subst hk16; simp at h
-      . by_cases hk32 : k = 32
-        . subst hk32
-          simp at h
-          exact And.intro rfl (And.intro h.2.2 (And.intro (Or.inl rfl) h.2.1))
-        . simp [hk8, hk16, hk32] at h
-  . by_cases hk8 : k = 8
-    . subst hk8; simp at h
-    . by_cases hk16 : k = 16
-      . subst hk16; simp at h
-      . by_cases hk32 : k = 32
-        . subst hk32
-          simp at h
-          exact And.intro rfl (And.intro h.2.2 (And.intro (Or.inr rfl) h.2.1))
-        . simp [hk8, hk16, hk32] at h
-  . by_cases hk8 : k = 8
-    . subst hk8; simp at h
-    . by_cases hk16 : k = 16
-      . subst hk16; simp at h
-      . by_cases hk32 : k = 32
-        . subst hk32
-          simp at h
-          exact And.intro rfl (And.intro h.2.2 (And.intro h.2.1 (Or.inl rfl)))
-        . simp [hk8, hk16, hk32] at h
-  . by_cases hk8 : k = 8
-    . subst hk8; simp at h
-    . by_cases hk16 : k = 16
-      . subst hk16; simp at h
-      . by_cases hk32 : k = 32
-        . subst hk32
-          simp at h
-          exact And.intro rfl (And.intro h.2.2 (And.intro h.2.1 (Or.inr rfl)))
-        . simp [hk8, hk16, hk32] at h
+  rcases hfp8 with rfl | rfl | rfl | rfl <;> simp at h <;> refine .intro h.2.2.2.1 (.intro h.2.2.2.2.2 ?_) <;>
+    first | exact .intro (by decide) h.2.2.2.2.1 | exact .intro h.2.2.2.2.1 (by decide)
 
 theorem wgmmaFormValid_tf32_requires_k8_f32_acc
     (mode n k dTy aTy bTy target ntid : Nat)
@@ -199,25 +149,8 @@ theorem wgmmaFormValid_tf32_requires_k8_f32_acc
     (h : wgmmaFormValid mode n k dTy aTy bTy target ntid = true) :
     k = 8 /\ aTy = 2 /\ bTy = 2 /\ dTy = 5 := by
   unfold wgmmaFormValid at h
-  rcases htf with rfl | rfl
-  . by_cases hk8 : k = 8
-    . subst hk8
-      simp at h
-      exact And.intro rfl (And.intro rfl h.2)
-    . by_cases hk16 : k = 16
-      . subst hk16; simp at h
-      . by_cases hk32 : k = 32
-        . subst hk32; simp at h
-        . simp [hk8, hk16, hk32] at h
-  . by_cases hk8 : k = 8
-    . subst hk8
-      simp at h
-      exact And.intro rfl (And.intro h.2.1 (And.intro rfl h.2.2))
-    . by_cases hk16 : k = 16
-      . subst hk16; simp at h
-      . by_cases hk32 : k = 32
-        . subst hk32; simp at h
-        . simp [hk8, hk16, hk32] at h
+  rcases htf with rfl | rfl <;> simp at h <;>
+    first | exact .intro h.2.1 (.intro rfl h.2.2) | exact .intro h.2.1 (.intro h.2.2.1 (.intro rfl h.2.2.2))
 
 theorem wgmmaFormValid_positive_witnesses :
     wgmmaFormValid 0 64 16 5 0 0 4 128 = true /\
@@ -231,35 +164,16 @@ theorem wgmmaAccRegCount_valid_bounds (n k dTy : Nat)
     (hs : wgmmaShapeValid n k = true) :
     (dTy = 5 -> 4 <= wgmmaAccRegCount n dTy /\ wgmmaAccRegCount n dTy <= 128) /\
     (dTy = 0 -> 2 <= wgmmaAccRegCount n dTy /\ wgmmaAccRegCount n dTy <= 64) := by
-  unfold wgmmaShapeValid at hs
-  simp at hs
-  have hlo := hs.1.1.1
-  have hhi := hs.1.1.2
-  constructor
-  . intro h5
-    subst h5
-    unfold wgmmaAccRegCount
-    simp
-    omega
-  . intro h0
-    subst h0
-    unfold wgmmaAccRegCount
-    simp
-    omega
+  unfold wgmmaShapeValid at hs; simp at hs; have hlo := hs.1.1.1; have hhi := hs.1.1.2; unfold wgmmaAccRegCount
+  exact And.intro (fun h5 => by subst h5; simp; omega) (fun h0 => by subst h0; simp; omega)
 
 theorem wgmmaDescEncodeLo_roundtrip
     (startAddr lbo sbo baseOff swizzle : Nat)
     (h : wgmmaDescValid startAddr lbo sbo baseOff swizzle = true) :
     (wgmmaDescEncodeLo startAddr lbo % 65536) * 16 = startAddr /\
     (wgmmaDescEncodeLo startAddr lbo / 65536) * 16 = lbo := by
-  unfold wgmmaDescValid at h
-  simp at h
-  have hsMod : startAddr % 16 = 0 := h.1.1.1.1.1.1.1.1.2
-  have hsLt : startAddr < 262144 := h.1.1.1.1.1.1.1.2
-  have hlMod : lbo % 16 = 0 := h.1.1.1.1.1.1.2
-  have hlLt : lbo < 262144 := h.1.1.1.1.1.2
-  unfold wgmmaDescEncodeLo
-  omega
+  unfold wgmmaDescValid at h; simp at h; have hs := h.1.1.1.1.1.1.1.1.2; have hsl := h.1.1.1.1.1.1.1.2
+  have hl := h.1.1.1.1.1.1.2; have hll := h.1.1.1.1.1.2; clear h; unfold wgmmaDescEncodeLo; omega
 
 theorem wgmmaDescEncodeHi_roundtrip
     (startAddr lbo sbo baseOff swizzle : Nat)
@@ -267,20 +181,13 @@ theorem wgmmaDescEncodeHi_roundtrip
     (wgmmaDescEncodeHi sbo baseOff swizzle % 131072) * 16 = sbo /\
     (wgmmaDescEncodeHi sbo baseOff swizzle / 131072) % 8 = baseOff /\
     wgmmaDescEncodeHi sbo baseOff swizzle / 1073741824 = swizzle := by
-  unfold wgmmaDescValid at h
-  simp at h
-  have hsw : swizzle <= 3 := h.1.1.1.1.1.1.1.1.1
-  have hsbMod : sbo % 16 = 0 := h.1.1.1.2
-  have hsbLt : sbo < 262144 := h.1.1.2
-  have hbo : baseOff <= 7 := h.1.2
-  unfold wgmmaDescEncodeHi
-  omega
+  unfold wgmmaDescValid at h; simp at h; have hsw := h.1.1.1.1.1.1.1.1.1; have hsb := h.1.1.1.2
+  have hsbl := h.1.1.2; have hbo := h.1.2; clear h; unfold wgmmaDescEncodeHi; omega
 
 theorem wgmmaDescEncode_u32_bounds (startAddr lbo sbo baseOff swizzle : Nat) :
     wgmmaDescEncodeLo startAddr lbo < 4294967296 /\
     wgmmaDescEncodeHi sbo baseOff swizzle < 4294967296 := by
-  unfold wgmmaDescEncodeLo wgmmaDescEncodeHi
-  omega
+  unfold wgmmaDescEncodeLo wgmmaDescEncodeHi; omega
 
 theorem wgmmaDescValid_swizzle_sbo_floor
     (startAddr lbo sbo baseOff swizzle : Nat)
@@ -288,33 +195,22 @@ theorem wgmmaDescValid_swizzle_sbo_floor
     (swizzle = 1 -> 128 <= sbo) /\
     (swizzle = 2 -> 64 <= sbo) /\
     (swizzle = 3 -> 32 <= sbo) := by
-  unfold wgmmaDescValid at h
-  simp at h
-  have hsw := h.2
-  constructor
-  . intro h1; subst h1; omega
-  . constructor
-    . intro h2; subst h2; omega
-    . intro h3; subst h3; omega
+  unfold wgmmaDescValid at h; simp at h; have hsw := h.2; clear h
+  refine .intro ?_ (.intro ?_ ?_) <;> intro e <;> subst e <;> simpa using hsw
 
 theorem wgmmaTransValid_fp8_rejects_transpose (mode transA transB : Nat) :
     wgmmaTransValid mode 32 1 transB = false /\
     wgmmaTransValid mode 32 transA 1 = false := by
-  unfold wgmmaTransValid
-  exact And.intro (by simp) (by simp)
+  unfold wgmmaTransValid; exact And.intro (by simp) (by simp)
 
 theorem wgmmaTransValid_tf32_rejects_transpose (mode transA transB : Nat) :
     wgmmaTransValid mode 8 1 transB = false /\
     wgmmaTransValid mode 8 transA 1 = false := by
-  unfold wgmmaTransValid
-  exact And.intro (by simp) (by simp)
+  unfold wgmmaTransValid; exact And.intro (by simp) (by simp)
 
 theorem wgmmaTransValid_rs_rejects_transA (k transB : Nat) :
     wgmmaTransValid 1 k 1 transB = false := by
-  unfold wgmmaTransValid
-  by_cases hk : k = 16
-  . subst hk; simp
-  . simp [hk]
+  unfold wgmmaTransValid; by_cases hk : k = 16 <;> simp [hk]
 
 theorem wgmmaTransValid_positive_witnesses :
     wgmmaTransValid 0 16 1 1 = true /\
@@ -410,7 +306,7 @@ def wgmmaOwnershipValid
 theorem smemProxyStateCode_injective (s1 s2 : SmemProxyState)
     (h : smemProxyStateCode s1 = smemProxyStateCode s2) :
     s1 = s2 := by
-  cases s1 <;> cases s2 <;> simp [smemProxyStateCode] at h <;> rfl
+  cases s1 <;> cases s2 <;> first | rfl | exact absurd h (by decide)
 
 theorem smemProxyStep_consumer_only_fence_rejected (st : Nat) :
     smemProxyRun st [0, 2, 1] = 4 /\
@@ -434,18 +330,8 @@ theorem smemProxyStep_second_store_reinvalidates (st : Nat) :
 
 theorem smemProxyStep_preserves_state_range (st op : Nat) (hle : st <= 4) :
     smemProxyStep st op <= 4 := by
-  unfold smemProxyStep
-  split
-  . omega
-  . split
-    . split <;> omega
-    . split
-      . split
-        . omega
-        . split <;> omega
-      . split
-        . split <;> omega
-        . omega
+  unfold smemProxyStep; repeat' split
+  all_goals first | exact hle | decide
 
 theorem proxyHandoffValid_rejects_consumer_only_fence
     (prodReleased consAcquired : Bool) :
@@ -476,9 +362,7 @@ theorem proxyHandoffValid_vacuous_without_st_or_async_read
     (st pf rel acq cpf ar : Bool) :
     proxyHandoffValid false pf rel acq cpf ar = true /\
     proxyHandoffValid st pf rel acq cpf false = true := by
-  constructor
-  . cases ar <;> rfl
-  . rfl
+  exact .intro (by cases ar <;> rfl) rfl
 
 theorem wgmmaRegFenceValid_rejects_missing_initial_fence
     (r w rs cs : Bool) :
@@ -507,20 +391,14 @@ theorem wgmmaRegFenceValid_rejects_mixed_shape_chaining
 theorem wgmmaOwnershipValid_wait0_drains_all (seq committed : Nat)
     (hle : seq <= committed) :
     wgmmaOwnershipValid seq committed 0 0 false false false = true := by
-  unfold wgmmaOwnershipValid
-  simp
-  omega
+  unfold wgmmaOwnershipValid; simp; omega
 
 theorem wgmmaOwnershipValid_rejects_uncommitted
     (seq committed waitN uncommitted : Nat)
     (sm rs acc : Bool)
     (hpos : 0 < uncommitted) :
     wgmmaOwnershipValid seq committed waitN uncommitted sm rs acc = false := by
-  unfold wgmmaOwnershipValid
-  have hne : (uncommitted == 0) = false := by
-    simp
-    omega
-  simp [hne]
+  unfold wgmmaOwnershipValid; simp [Nat.ne_of_gt hpos]
 
 theorem wgmmaOwnershipValid_rejects_hazards_before_wait
     (seq committed waitN uncommitted : Nat)
@@ -528,17 +406,14 @@ theorem wgmmaOwnershipValid_rejects_hazards_before_wait
     wgmmaOwnershipValid seq committed waitN uncommitted true rs acc = false /\
     wgmmaOwnershipValid seq committed waitN uncommitted sm true acc = false /\
     wgmmaOwnershipValid seq committed waitN uncommitted sm rs true = false := by
-  unfold wgmmaOwnershipValid
-  exact And.intro (by simp) (And.intro (by simp) (by simp))
+  unfold wgmmaOwnershipValid; exact And.intro (by simp) (And.intro (by simp) (by simp))
 
 theorem wgmmaOwnershipValid_rejects_waitN_gt_7
     (seq committed waitN uncommitted : Nat)
     (sm rs acc : Bool)
     (hgt : 7 < waitN) :
     wgmmaOwnershipValid seq committed waitN uncommitted sm rs acc = false := by
-  unfold wgmmaOwnershipValid
-  have hle : decide (waitN <= 7) = false := by simp; omega
-  simp [hle]
+  unfold wgmmaOwnershipValid; simp [Nat.not_le.mpr hgt]
 
 theorem wgmmaOwnershipValid_accepts_waitN_7_boundary :
     wgmmaOwnershipValid 0 7 7 0 false false false = true /\
@@ -551,16 +426,8 @@ theorem wgmmaOwnershipValid_implies_drained_and_bounded
     (h : wgmmaOwnershipValid seq committed waitN uncommitted sm rs acc = true) :
     waitN <= 7 /\ uncommitted = 0 /\ seq + waitN <= committed /\
     sm = false /\ rs = false /\ acc = false := by
-  unfold wgmmaOwnershipValid at h
-  simp at h
-  have h1 : waitN <= 7 := h.1.1.1.1.1.1
-  have h2 : uncommitted = 0 := h.1.1.1.1.1.2
-  have h3 : waitN <= committed := h.1.1.1.1.2
-  have h4 : seq <= committed - waitN := h.1.1.1.2
-  have h5 : sm = false := h.1.1.2
-  have h6 : rs = false := h.1.2
-  have h7 : acc = false := h.2
-  exact And.intro h1 (And.intro h2 (And.intro (by omega) (And.intro h5 (And.intro h6 h7))))
+  unfold wgmmaOwnershipValid at h; simp at h; have h3 := h.1.1.1.1.2; have h4 := h.1.1.1.2
+  exact .intro h.1.1.1.1.1.1 (.intro h.1.1.1.1.1.2 (.intro (by omega) (.intro h.1.1.2 (.intro h.1.2 h.2))))
 
 /-! ## Bucket H3: T3_sm90a Hopper 4-Subpartition Occupancy, setmaxnreg, & Non-Aligned Barriers -/
 
@@ -646,16 +513,8 @@ theorem hopperCtasPerSm_exact_witnesses :
 
 theorem hopperCtasPerSm_le_32 (rActual nThreads : Nat) :
     hopperCtasPerSm rActual nThreads <= 32 := by
-  unfold hopperCtasPerSm
-  dsimp only
-  by_cases hz : (hopperRegsPerWarp rActual == 0 || nThreads == 0 || decide (1024 < nThreads)) = true
-  . simp [hz]
-  . simp [hz]
-    have h1 := Nat.min_le_right
-      (((16384 / hopperRegsPerWarp rActual) * 4) / ((nThreads + 31) / 32))
-      (Nat.min 32 (64 / ((nThreads + 31) / 32)))
-    have h2 := Nat.min_le_left 32 (64 / ((nThreads + 31) / 32))
-    exact Nat.le_trans h1 h2
+  unfold hopperCtasPerSm; dsimp only; split
+  exact Nat.zero_le _; exact Nat.le_trans (Nat.min_le_right _ _) (Nat.min_le_left _ _)
 
 theorem hopperRegsPerWarp_mod256_and_ge_mul32 (r : Nat)
     (hpos : 0 < r) (hle : r <= 256) :
@@ -663,34 +522,16 @@ theorem hopperRegsPerWarp_mod256_and_ge_mul32 (r : Nat)
     256 <= hopperRegsPerWarp r /\
     r * 32 <= hopperRegsPerWarp r := by
   unfold hopperRegsPerWarp
-  have hguard : (r == 0 || decide (256 < r)) = false := by
-    simp
-    omega
-  simp only [hguard, Bool.false_eq_true, ite_false]
-  have hdm := Nat.div_add_mod (r * 32 + 255) 256
-  have hml := Nat.mod_lt (r * 32 + 255) (show 0 < 256 by omega)
-  split
-  . omega
-  . constructor
-    . exact Nat.mul_mod_left _ 256
-    . omega
+  have hg : (r == 0 || decide (256 < r)) = false := by simp; omega
+  simp only [hg, Bool.false_eq_true, ite_false]; split; omega; exact And.intro (Nat.mul_mod_left _ 256) (by omega)
 
 theorem hopper4SubpOccupancyValid_rejects_bad_residency
     (rMin maxDec minInc : Nat) :
     hopper4SubpOccupancyValid 129 rMin 416 1 maxDec minInc = false /\
     hopper4SubpOccupancyValid 176 rMin 320 1 maxDec minInc = false /\
     hopper4SubpOccupancyValid 112 rMin 192 3 maxDec minInc = false := by
-  constructor
-  . unfold hopper4SubpOccupancyValid
-    have h0 : hopperCtasPerSm 129 416 = 0 := rfl
-    simp [h0]
-  . constructor
-    . unfold hopper4SubpOccupancyValid
-      have h0 : hopperCtasPerSm 176 320 = 0 := rfl
-      simp [h0]
-    . unfold hopper4SubpOccupancyValid
-      have h2 : hopperCtasPerSm 112 192 = 2 := rfl
-      simp [h2]
+  have h0 : hopperCtasPerSm 129 416 = 0 := rfl; have h1 : hopperCtasPerSm 176 320 = 0 := rfl
+  have h2 : hopperCtasPerSm 112 192 = 2 := rfl; unfold hopper4SubpOccupancyValid; simp [h0, h1, h2]
 
 theorem hopper4SubpOccupancyValid_rejects_individual_violations
     (rActual rMinReq nThreads minCtas maxInitDec minInitInc : Nat) :
@@ -702,33 +543,12 @@ theorem hopper4SubpOccupancyValid_rejects_individual_violations
       hopper4SubpOccupancyValid rActual rMinReq nThreads minCtas maxInitDec minInitInc = false) /\
     (hopperCtasPerSm rActual nThreads < (if minCtas == 0 then 1 else minCtas) ->
       hopper4SubpOccupancyValid rActual rMinReq nThreads minCtas maxInitDec minInitInc = false) := by
-  constructor
-  . intro hpos hlt
-    unfold hopper4SubpOccupancyValid
-    have hz : (minInitInc == 0) = false := by simp; omega
-    have hf : decide (rActual <= minInitInc) = false := by simp; omega
-    simp [hz, hf]
-  . constructor
-    . intro hlt
-      unfold hopper4SubpOccupancyValid
-      have hz : (maxInitDec == 0) = false := by simp; omega
-      have hf : decide (maxInitDec <= rActual) = false := by simp; omega
-      simp [hz, hf]
-    . constructor
-      . intro hlt
-        unfold hopper4SubpOccupancyValid
-        have hf : decide (rMinReq <= rActual) = false := by simp; omega
-        simp [hf]
-      . intro hlt
-        unfold hopper4SubpOccupancyValid
-        dsimp only
-        have hf : decide ((if minCtas == 0 then 1 else minCtas) <= hopperCtasPerSm rActual nThreads) = false := by
-          by_cases h0 : minCtas = 0
-          . subst h0; simp at hlt |-; omega
-          . have hne : (minCtas == 0) = false := by simp [h0]
-            simp [hne] at hlt |-
-            omega
-        simp only [hf, Bool.and_false, Bool.false_and]
+  unfold hopper4SubpOccupancyValid
+  refine .intro (fun hpos hlt => ?_) (.intro (fun hlt => ?_) (.intro (fun hlt => ?_) (fun hlt => ?_)))
+  . simp [Nat.ne_of_gt hpos, Nat.not_le.mpr hlt]
+  . simp [show Not (maxInitDec = 0) by omega, Nat.not_le.mpr hlt]
+  . simp [Nat.not_le.mpr hlt]
+  . dsimp only; simp only [decide_eq_false (Nat.not_le.mpr hlt), Bool.and_false, Bool.false_and]
 
 theorem hopper4SubpOccupancyValid_accepts_zero_dec_inc_when_occupancy_holds
     (rActual rMinReq nThreads minCtas : Nat)
@@ -737,10 +557,7 @@ theorem hopper4SubpOccupancyValid_accepts_zero_dec_inc_when_occupancy_holds
     (hnPos : 0 < nThreads) (hnLe : nThreads <= 1024)
     (hocc : (if minCtas == 0 then 1 else minCtas) <= hopperCtasPerSm rActual nThreads) :
     hopper4SubpOccupancyValid rActual rMinReq nThreads minCtas 0 0 = true := by
-  unfold hopper4SubpOccupancyValid
-  dsimp only
-  simp [hrPos, hrLe, hmPos, hmLe, hnPos, hnLe]
-  simpa using hocc
+  unfold hopper4SubpOccupancyValid; dsimp only; simp [hrPos, hrLe, hmPos, hmLe, hnPos, hnLe]; simpa using hocc
 
 theorem hopper4SubpOccupancyValid_rejects_non_mult8_dec_or_inc
     (rActual rMinReq nThreads minCtas maxInitDec minInitInc : Nat) :
@@ -748,25 +565,12 @@ theorem hopper4SubpOccupancyValid_rejects_non_mult8_dec_or_inc
       hopper4SubpOccupancyValid rActual rMinReq nThreads minCtas maxInitDec minInitInc = false) /\
     (Not (minInitInc % 8 = 0) ->
       hopper4SubpOccupancyValid rActual rMinReq nThreads minCtas maxInitDec minInitInc = false) := by
-  constructor
-  . intro hnm
-    unfold hopper4SubpOccupancyValid
-    have hz : (maxInitDec == 0) = false := by
-      simp
-      intro h0
-      subst h0
-      exact hnm rfl
-    have hm : (maxInitDec % 8 == 0) = false := by simp [hnm]
-    simp [hz, hm]
-  . intro hnm
-    unfold hopper4SubpOccupancyValid
-    have hz : (minInitInc == 0) = false := by
-      simp
-      intro h0
-      subst h0
-      exact hnm rfl
-    have hm : (minInitInc % 8 == 0) = false := by simp [hnm]
-    simp [hz, hm]
+  unfold hopper4SubpOccupancyValid
+  refine .intro (fun hnm => ?_) (fun hnm => ?_)
+  . simp only [beq_false_of_ne hnm, beq_false_of_ne (show Not (maxInitDec = 0) by omega), Bool.false_or,
+      Bool.and_false, Bool.false_and]
+  . simp only [beq_false_of_ne hnm, beq_false_of_ne (show Not (minInitInc = 0) by omega), Bool.false_or,
+      Bool.and_false, Bool.false_and]
 
 theorem hopper4SubpOccupancyValid_implies_all_four_bounds
     (rActual rMinReq nThreads minCtas maxInitDec minInitInc : Nat)
@@ -778,57 +582,32 @@ theorem hopper4SubpOccupancyValid_implies_all_four_bounds
     (maxInitDec = 0 \/ (24 <= maxInitDec /\ maxInitDec <= 256 /\ maxInitDec % 8 = 0)) /\
     (minInitInc = 0 \/ (24 <= minInitInc /\ minInitInc <= 256 /\ minInitInc % 8 = 0 /\
       rActual <= minInitInc /\ maxInitDec <= minInitInc)) := by
-  unfold hopper4SubpOccupancyValid at h
-  dsimp only at h
-  simp at h
-  have hrPos : 0 < rActual := h.1.1.1.1.1.1.1.1
-  have hrLe : rActual <= 256 := h.1.1.1.1.1.1.1.2
-  have hrMin : rMinReq <= rActual := h.1.1.1.2
-  have hocc : (if minCtas = 0 then 1 else minCtas) <= hopperCtasPerSm rActual nThreads := h.1.1.2
-  have hdec := h.1.2
-  have hinc := h.2
-  have hc : 1 <= hopperCtasPerSm rActual nThreads := by
-    split at hocc <;> omega
-  have hdecLe : maxInitDec <= rActual := by
-    rcases hdec with rfl | hd
-    . omega
-    . exact hd.2
-  have hdecDisj : maxInitDec = 0 \/ (24 <= maxInitDec /\ maxInitDec <= 256 /\ maxInitDec % 8 = 0) := by
-    rcases hdec with rfl | hd
-    . exact Or.inl rfl
-    . exact Or.inr (And.intro hd.1.1.1 (And.intro hd.1.1.2 hd.1.2))
-  have hincDisj : minInitInc = 0 \/ (24 <= minInitInc /\ minInitInc <= 256 /\ minInitInc % 8 = 0 /\
-      rActual <= minInitInc /\ maxInitDec <= minInitInc) := by
-    rcases hinc with rfl | hi
-    . exact Or.inl rfl
-    . exact Or.inr (And.intro hi.1.1.1 (And.intro hi.1.1.2 (And.intro hi.1.2
-        (And.intro hi.2 (Nat.le_trans hdecLe hi.2)))))
-  exact And.intro hrPos (And.intro hrLe (And.intro hrMin
-    (And.intro hc (And.intro hdecLe (And.intro hdecDisj hincDisj)))))
+  unfold hopper4SubpOccupancyValid at h; dsimp only at h; simp at h; have hocc := h.1.1.2
+  have hdecLe : maxInitDec <= rActual := by rcases h.1.2 with e | hd; omega; exact hd.2
+  exact .intro h.1.1.1.1.1.1.1.1 (.intro h.1.1.1.1.1.1.1.2 (.intro h.1.1.1.2 (.intro (by split at hocc <;> omega)
+    (.intro hdecLe (.intro (h.1.2.imp_right fun hd => .intro hd.1.1.1 (.intro hd.1.1.2 hd.1.2))
+    (h.2.imp_right fun hi => .intro hi.1.1.1 (.intro hi.1.1.2 (.intro hi.1.2 (.intro hi.2
+      (Nat.le_trans hdecLe hi.2))))))))))
 
 theorem setmaxnregOpValid_rejects_96_thread_role
     (dir rc : Nat) (hasMax dbl sync : Bool) :
     setmaxnregOpValid dir rc 96 hasMax dbl sync = false := by
-  unfold setmaxnregOpValid
-  simp
+  unfold setmaxnregOpValid; simp
 
 theorem setmaxnregOpValid_rejects_regcount_228
     (dir rt : Nat) (hasMax dbl sync : Bool) :
     setmaxnregOpValid dir 228 rt hasMax dbl sync = false := by
-  unfold setmaxnregOpValid
-  simp
+  unfold setmaxnregOpValid; simp
 
 theorem setmaxnregOpValid_rejects_maxnreg_coexistence
     (dir rc rt : Nat) (dbl sync : Bool) :
     setmaxnregOpValid dir rc rt true dbl sync = false := by
-  unfold setmaxnregOpValid
-  simp
+  unfold setmaxnregOpValid; simp
 
 theorem setmaxnregOpValid_rejects_unsynced_double_claim
     (dir rc rt : Nat) (hasMax : Bool) :
     setmaxnregOpValid dir rc rt hasMax true false = false := by
-  unfold setmaxnregOpValid
-  simp
+  unfold setmaxnregOpValid; simp
 
 theorem setmaxnregLedgerValid_conserves_cta_and_sm_pool
     (rActual nThreads minCtas decThreads decRegs incThreads incRegs : Nat)
@@ -839,103 +618,30 @@ theorem setmaxnregLedgerValid_conserves_cta_and_sm_pool
     (if minCtas = 0 then 1 else minCtas) *
       (decThreads * decRegs + incThreads * incRegs +
         (nThreads - decThreads - incThreads) * rActual) <= 65536 := by
-  unfold setmaxnregLedgerValid at h
-  simp at h
-  have hocc := h.1.1.1.1.1.1
-  have hthrSum : decThreads + incThreads <= nThreads := h.1.1.1.2
-  have hdecCond := h.1.1.2
-  have hincCond := h.1.2
-  have hbalCond := h.2
-  unfold hopper4SubpOccupancyValid at hocc
-  dsimp only at hocc
-  simp at hocc
-  have hrPos : 0 < rActual := hocc.1.1.1.1.1.1.1
-  have hrLe : rActual <= 256 := hocc.1.1.1.1.1.1.2
-  have hnPos : 0 < nThreads := hocc.1.1.1.1.1.2
-  have hnLe : nThreads <= 1024 := hocc.1.1.1.1.2
-  have hctas : (if minCtas = 0 then 1 else minCtas) <= hopperCtasPerSm rActual nThreads := hocc.1.1.2
+  unfold setmaxnregLedgerValid at h; simp at h; have hocc := h.1.1.1.1.1.1; have hthr := h.1.1.1.2
+  unfold hopper4SubpOccupancyValid at hocc; dsimp only at hocc; simp at hocc; have hnPos := hocc.1.1.1.1.1.2
+  have hP := hopperRegsPerWarp_mod256_and_ge_mul32 rActual hocc.1.1.1.1.1.1.1 hocc.1.1.1.1.1.1.2
   have hbal : incThreads * (incRegs - rActual) <= decThreads * (rActual - decRegs) := by
-    rcases hbalCond with rfl | hb
-    . simp
-    . rw [Nat.mul_comm incThreads (incRegs - rActual), Nat.mul_comm decThreads (rActual - decRegs)]
-      exact hb
+    rcases h.2 with e | hb; simp [e]; rwa [Nat.mul_comm incThreads, Nat.mul_comm decThreads]
   have hd1 : decThreads * decRegs + decThreads * (rActual - decRegs) = decThreads * rActual := by
-    rcases hdecCond with rfl | hd
-    . simp
-    . rw [<- Nat.mul_add]
-      have : decRegs + (rActual - decRegs) = rActual := by omega
-      rw [this]
+    rw [<- Nat.mul_add]; rcases h.1.1.2 with e | hd; simp [e]; rw [Nat.add_sub_of_le hd.2]
   have hi1 : incThreads * rActual + incThreads * (incRegs - rActual) = incThreads * incRegs := by
-    rcases hincCond with rfl | hi
-    . simp
-    . rw [<- Nat.mul_add]
-      have : rActual + (incRegs - rActual) = incRegs := by omega
-      rw [this]
-  have hctaPool :
-      decThreads * decRegs + incThreads * incRegs +
-        (nThreads - decThreads - incThreads) * rActual <= nThreads * rActual := by
-    have hrem : (decThreads + incThreads) * rActual +
-        (nThreads - decThreads - incThreads) * rActual = nThreads * rActual := by
-      rw [<- Nat.add_mul]
-      have : decThreads + incThreads + (nThreads - decThreads - incThreads) = nThreads := by omega
-      rw [this]
-    have hsum : (decThreads + incThreads) * rActual =
-        decThreads * rActual + incThreads * rActual := Nat.add_mul decThreads incThreads rActual
-    omega
-  have hrpwProps := hopperRegsPerWarp_mod256_and_ge_mul32 rActual hrPos hrLe
-  have hrpwPos : 0 < hopperRegsPerWarp rActual := by omega
-  have hwPos : 0 < (nThreads + 31) / 32 := by omega
-  have hnLeW32 : nThreads <= ((nThreads + 31) / 32) * 32 := by omega
-  have hctaReg : hopperCtasPerSm rActual nThreads <=
-      ((16384 / hopperRegsPerWarp rActual) * 4) / ((nThreads + 31) / 32) := by
-    unfold hopperCtasPerSm
-    dsimp only
-    have hg : (hopperRegsPerWarp rActual == 0 || nThreads == 0 || decide (1024 < nThreads)) = false := by
-      simp
-      omega
-    simp only [hg, Bool.false_eq_true, ite_false]
-    exact Nat.min_le_left _ _
-  have hreqLeReg : (if minCtas = 0 then 1 else minCtas) <=
-      ((16384 / hopperRegsPerWarp rActual) * 4) / ((nThreads + 31) / 32) :=
-    Nat.le_trans hctas hctaReg
-  have hreqW : (if minCtas = 0 then 1 else minCtas) * ((nThreads + 31) / 32) <=
-      (16384 / hopperRegsPerWarp rActual) * 4 := by
-    have h1 := Nat.mul_le_mul_right ((nThreads + 31) / 32) hreqLeReg
-    have h2 : (((16384 / hopperRegsPerWarp rActual) * 4) / ((nThreads + 31) / 32)) *
-        ((nThreads + 31) / 32) <= (16384 / hopperRegsPerWarp rActual) * 4 := by
-      rw [Nat.mul_comm]
-      exact Nat.mul_div_le _ _
-    exact Nat.le_trans h1 h2
-  have hreqWRpw : (if minCtas = 0 then 1 else minCtas) * ((nThreads + 31) / 32) *
-      hopperRegsPerWarp rActual <= 65536 := by
-    have h1 := Nat.mul_le_mul_right (hopperRegsPerWarp rActual) hreqW
-    have h2 : (16384 / hopperRegsPerWarp rActual) * 4 * hopperRegsPerWarp rActual =
-        (hopperRegsPerWarp rActual * (16384 / hopperRegsPerWarp rActual)) * 4 := by
-      rw [Nat.mul_right_comm, Nat.mul_comm (16384 / hopperRegsPerWarp rActual)]
-    have h3 : hopperRegsPerWarp rActual * (16384 / hopperRegsPerWarp rActual) <= 16384 :=
-      Nat.mul_div_le 16384 (hopperRegsPerWarp rActual)
-    have h4 : (hopperRegsPerWarp rActual * (16384 / hopperRegsPerWarp rActual)) * 4 <= 65536 := by
-      omega
-    rw [h2] at h1
-    exact Nat.le_trans h1 h4
-  have hnrLe : nThreads * rActual <= ((nThreads + 31) / 32) * hopperRegsPerWarp rActual := by
-    have h1 := Nat.mul_le_mul_right rActual hnLeW32
-    have h2 : ((nThreads + 31) / 32) * 32 * rActual = ((nThreads + 31) / 32) * (rActual * 32) := by
-      rw [Nat.mul_assoc, Nat.mul_comm 32 rActual]
-    have h3 := Nat.mul_le_mul_left ((nThreads + 31) / 32) hrpwProps.2.2
-    rw [h2] at h1
-    exact Nat.le_trans h1 h3
-  have hsmBound : (if minCtas = 0 then 1 else minCtas) *
-      (decThreads * decRegs + incThreads * incRegs +
-        (nThreads - decThreads - incThreads) * rActual) <= 65536 := by
-    have h1 := Nat.mul_le_mul_left (if minCtas = 0 then 1 else minCtas) hctaPool
-    have h2 := Nat.mul_le_mul_left (if minCtas = 0 then 1 else minCtas) hnrLe
-    have h2' : (if minCtas = 0 then 1 else minCtas) * (nThreads * rActual) <=
-        (if minCtas = 0 then 1 else minCtas) * ((nThreads + 31) / 32) * hopperRegsPerWarp rActual := by
-      rw [Nat.mul_assoc]
-      exact h2
-    exact Nat.le_trans h1 (Nat.le_trans h2' hreqWRpw)
-  exact And.intro hbal (And.intro hctaPool hsmBound)
+    rw [<- Nat.mul_add]; rcases h.1.2 with e | hi; simp [e]; rw [Nat.add_sub_of_le hi.2]
+  have hrem := congrArg (fun x => x * rActual)
+    (show decThreads + incThreads + (nThreads - decThreads - incThreads) = nThreads by omega)
+  have hpool : decThreads * decRegs + incThreads * incRegs + (nThreads - decThreads - incThreads) * rActual <=
+      nThreads * rActual := by simp only [Nat.add_mul] at hrem; omega
+  have hreg : hopperCtasPerSm rActual nThreads <=
+      16384 / hopperRegsPerWarp rActual * 4 / ((nThreads + 31) / 32) := by
+    unfold hopperCtasPerSm; dsimp only; split; exact Nat.zero_le _; exact Nat.min_le_left _ _
+  have h1 := Nat.mul_le_mul_right (hopperRegsPerWarp rActual)
+    ((Nat.le_div_iff_mul_le (by omega)).mp (Nat.le_trans hocc.1.1.2 hreg))
+  rw [Nat.mul_right_comm (16384 / _) 4] at h1
+  have h3 : nThreads * rActual <= (nThreads + 31) / 32 * hopperRegsPerWarp rActual := by
+    have := Nat.mul_le_mul_right rActual (show nThreads <= (nThreads + 31) / 32 * 32 by omega)
+    rw [Nat.mul_assoc, Nat.mul_comm 32] at this; exact Nat.le_trans this (Nat.mul_le_mul_left _ hP.2.2)
+  refine .intro hbal (.intro hpool (Nat.le_trans (Nat.mul_le_mul_left _ (Nat.le_trans hpool h3)) ?_))
+  rw [<- Nat.mul_assoc]; exact Nat.le_trans h1 (by have := Nat.div_mul_le_self 16384 (hopperRegsPerWarp rActual); omega)
 
 theorem setmaxnregLedgerValid_fa3_witness_and_overclaim_reject :
     setmaxnregLedgerValid 168 384 1 128 40 256 232 = true /\
@@ -950,24 +656,17 @@ theorem setmaxnregLedgerValid_rejects_inc_only_without_dec_credits
     (hinc : 0 < incThreads) (hgt : rActual < incRegs) :
     setmaxnregLedgerValid rActual nThreads minCtas 0 decRegs incThreads incRegs = false /\
     setmaxnregLedgerValid 168 384 1 0 0 128 256 = false := by
-  constructor
-  . unfold setmaxnregLedgerValid
-    have hnz : (incThreads == 0) = false := by simp; omega
-    have hpos : 0 < (incRegs - rActual) * incThreads := Nat.mul_pos (by omega) hinc
-    simp [hnz]
-    intro _ _ _ _ _
-    omega
-  . rfl
+  refine .intro ?_ rfl
+  have hpos : 0 < (incRegs - rActual) * incThreads := Nat.mul_pos (by omega) hinc
+  unfold setmaxnregLedgerValid; simp [Nat.ne_of_gt hinc]; intro _ _ _ _ _; omega
 
 theorem barCtaValid_enforces_warp_multiple_and_id_bound
     (barId threads ctaThreads : Nat) (cohortConserved : Bool)
     (h : barCtaValid barId threads ctaThreads cohortConserved = true) :
     barId < 16 /\ 0 < threads /\ threads <= ctaThreads /\
     ctaThreads <= 1024 /\ threads % 32 = 0 /\ cohortConserved = true := by
-  unfold barCtaValid at h
-  simp at h
-  exact And.intro h.1.1.1.1.1 (And.intro h.1.1.1.1.2
-    (And.intro h.1.1.1.2 (And.intro h.1.1.2 (And.intro h.1.2 h.2))))
+  unfold barCtaValid at h; simp at h
+  exact .intro h.1.1.1.1.1 (.intro h.1.1.1.1.2 (.intro h.1.1.1.2 (.intro h.1.1.2 (.intro h.1.2 h.2))))
 
 theorem warpCollectiveUniformValid_rejects_divergent_or_half_warp
     (mask active : Nat) (div : Bool) :
@@ -975,14 +674,7 @@ theorem warpCollectiveUniformValid_rejects_divergent_or_half_warp
     warpCollectiveUniformValid mask active true = false /\
     warpCollectiveUniformValid 65535 16 false = false /\
     warpCollectiveUniformValid 4294967295 32 false = true := by
-  constructor
-  . intro hne
-    unfold warpCollectiveUniformValid
-    have hm : (mask == 4294967295) = false := by simp [hne]
-    simp [hm]
-  . constructor
-    . unfold warpCollectiveUniformValid; simp
-    . exact And.intro rfl rfl
+  unfold warpCollectiveUniformValid; exact .intro (fun hne => by simp [hne]) (.intro (by simp) (.intro rfl rfl))
 
 /-! ## Bucket H4: T3_sm90a TMA 1D-5D, mbarrier, & Destination-Completed Cluster DSM -/
 
@@ -1022,63 +714,48 @@ theorem tmaMbarValid_rank_bounds
     (rank : Nat) (mi fm : Bool) (et it ac ec : Nat) (w inv : Bool)
     (h : tmaMbarValid rank mi fm et it ac ec w inv = true) :
     1 <= rank /\ rank <= 5 := by
-  unfold tmaMbarValid at h
-  simp at h
-  exact h.1.1.1.1.1.1.1.1
+  unfold tmaMbarValid at h; simp at h; exact h.1.1.1.1.1.1.1.1
 
 theorem tmaMbarValid_rejects_rank_0_and_ge_6
     (rank : Nat) (mi fm : Bool) (et it ac ec : Nat) (w inv : Bool) :
     tmaMbarValid 0 mi fm et it ac ec w inv = false /\
     (6 <= rank -> tmaMbarValid rank mi fm et it ac ec w inv = false) := by
-  constructor
-  . unfold tmaMbarValid; simp
-  . intro h6
-    unfold tmaMbarValid
-    have hle : decide (rank <= 5) = false := by simp; omega
-    simp [hle]
+  unfold tmaMbarValid; exact .intro (by simp) (fun h6 => by simp [show Not (rank <= 5) by omega])
 
 theorem tmaMbarValid_rejects_zero_expectTx
     (rank : Nat) (mi fm : Bool) (it ac ec : Nat) (w inv : Bool) :
     tmaMbarValid rank mi fm 0 it ac ec w inv = false := by
-  unfold tmaMbarValid
-  simp
+  unfold tmaMbarValid; simp
 
 theorem tmaMbarValid_rejects_zero_arrivedCnt
     (rank : Nat) (mi fm : Bool) (et it ec : Nat) (w inv : Bool) :
     tmaMbarValid rank mi fm et it 0 ec w inv = false := by
-  unfold tmaMbarValid
-  simp
+  unfold tmaMbarValid; simp
 
 theorem tmaMbarValid_rejects_expectTx_mismatch
     (rank : Nat) (mi fm : Bool) (et it ac ec : Nat) (w inv : Bool)
     (hne : Not (et = it)) :
     tmaMbarValid rank mi fm et it ac ec w inv = false := by
-  unfold tmaMbarValid
-  have hm : (et == it) = false := by simp [hne]
-  simp [hm]
+  unfold tmaMbarValid; simp [beq_false_of_ne hne]
 
 theorem tmaMbarValid_rejects_missing_fenceMbarInit
     (rank : Nat) (mi : Bool) (et it ac ec : Nat) (w inv : Bool) :
     tmaMbarValid rank mi false et it ac ec w inv = false := by
-  unfold tmaMbarValid
-  simp
+  unfold tmaMbarValid; simp
 
 theorem tmaMbarValid_rejects_missing_inval_or_wait
     (rank : Nat) (mi fm : Bool) (et it ac ec : Nat) (w inv : Bool) :
     tmaMbarValid rank mi fm et it ac ec w false = false /\
     tmaMbarValid rank mi fm et it ac ec false inv = false := by
-  unfold tmaMbarValid
-  exact And.intro (by simp) (by simp)
+  unfold tmaMbarValid; exact And.intro (by simp) (by simp)
 
 theorem tmaMbarValid_implies_conservation
     (rank : Nat) (mi fm : Bool) (et it ac ec : Nat) (w inv : Bool)
     (h : tmaMbarValid rank mi fm et it ac ec w inv = true) :
     0 < et /\ et = it /\ 0 < ac /\ ac = ec /\ mi = true /\ fm = true /\ w = true /\ inv = true := by
-  unfold tmaMbarValid at h
-  simp at h
-  exact And.intro h.1.1.1.1.1.2 (And.intro h.1.1.1.1.2 (And.intro h.1.1.1.2
-    (And.intro h.1.1.2 (And.intro h.1.1.1.1.1.1.1.2
-      (And.intro h.1.1.1.1.1.1.2 (And.intro h.1.2 h.2))))))
+  unfold tmaMbarValid at h; simp at h
+  exact .intro h.1.1.1.1.1.2 (.intro h.1.1.1.1.2 (.intro h.1.1.1.2 (.intro h.1.1.2 (.intro h.1.1.1.1.1.1.1.2
+    (.intro h.1.1.1.1.1.1.2 (.intro h.1.2 h.2))))))
 
 theorem tmaStoreVisValid_waitReadOnly_insufficient_for_peer
     (hasPeerFence : Bool) :
@@ -1098,15 +775,13 @@ theorem tmaStoreVisValid_bulk_and_fence_sufficient
 theorem clusterDsmValid_rejects_missing_dest_mbar_wait
     (fm en ex bp : Bool) (r : Nat) :
     clusterDsmValid fm en false ex bp r = false := by
-  unfold clusterDsmValid
-  simp
+  unfold clusterDsmValid; simp
 
 theorem clusterDsmValid_rejects_early_return_and_missing_fence
     (fm en dm ex bp : Bool) (r : Nat) :
     clusterDsmValid fm en dm ex true r = false /\
     clusterDsmValid false en dm ex bp r = false := by
-  unfold clusterDsmValid
-  exact And.intro (by simp) (by simp)
+  unfold clusterDsmValid; exact And.intro (by simp) (by simp)
 
 theorem clusterDsmValid_rank_valid_and_rejects_invalid
     (fm en dm ex bp : Bool) (r : Nat) :
@@ -1115,18 +790,8 @@ theorem clusterDsmValid_rank_valid_and_rejects_invalid
     clusterDsmValid fm en dm ex bp 0 = false /\
     clusterDsmValid fm en dm ex bp 3 = false /\
     clusterDsmValid fm en dm ex bp 32 = false := by
-  constructor
-  . intro h
-    unfold clusterDsmValid at h
-    simp at h
-    rcases h.2 with (((rfl | rfl) | rfl) | rfl) | rfl
-    . exact Or.inl rfl
-    . exact Or.inr (Or.inl rfl)
-    . exact Or.inr (Or.inr (Or.inl rfl))
-    . exact Or.inr (Or.inr (Or.inr (Or.inl rfl)))
-    . exact Or.inr (Or.inr (Or.inr (Or.inr rfl)))
-  . unfold clusterDsmValid
-    exact And.intro (by simp) (And.intro (by simp) (by simp))
+  unfold clusterDsmValid; refine .intro (fun h => ?_) (.intro (by simp) (.intro (by simp) (by simp)))
+  simp at h; rcases h.2 with (((rfl | rfl) | rfl) | rfl) | rfl <;> decide
 
 /-! ## Bucket H5: T4_sm90a Hopper 32B/64B/128B SMEM Swizzle Bijections & Opt-In Capacity -/
 
@@ -1145,61 +810,37 @@ def hopperSmemOptinOk (bytes : Nat) : Bool :=
 
 theorem hopperSwizzleAtom_involution (swizzle row atomCol : Nat) :
     hopperSwizzleAtom swizzle row (hopperSwizzleAtom swizzle row atomCol) = atomCol := by
-  have hxor : forall (a b : Nat), (a ^^^ b) ^^^ b = a := by
-    intro a b
-    apply Nat.eq_of_testBit_eq
-    intro i
-    simp [Nat.testBit_xor]
-  unfold hopperSwizzleAtom
-  by_cases h0 : swizzle = 0
-  . subst h0; simp
-  . by_cases h1 : swizzle = 1
-    . subst h1; simp [hxor]
-    . by_cases h2 : swizzle = 2
-      . subst h2; simp [hxor]
-      . by_cases h3 : swizzle = 3
-        . subst h3; simp [hxor]
-        . simp [h0, h1, h2, h3]
+  have hxor : forall (a b : Nat), (a ^^^ b) ^^^ b = a := fun a b => by rw [Nat.xor_assoc, Nat.xor_self, Nat.xor_zero]
+  unfold hopperSwizzleAtom; rcases swizzle with _ | _ | _ | _ | s <;> simp [hxor]
 
 theorem hopperSwizzleAtom_sw128_involution_and_range (row atomCol : Nat)
     (hlt : atomCol < 8) :
     hopperSwizzleAtom 1 row (hopperSwizzleAtom 1 row atomCol) = atomCol /\
     hopperSwizzleAtom 1 row atomCol < 8 := by
-  constructor
-  . exact hopperSwizzleAtom_involution 1 row atomCol
-  . unfold hopperSwizzleAtom
-    simp only [Nat.reduceBEq, Bool.false_eq_true, ite_false, ite_true]
-    have hr : row % 8 < 8 := Nat.mod_lt row (by omega)
-    exact Nat.xor_lt_two_pow (n := 3) hlt hr
+  refine .intro (hopperSwizzleAtom_involution 1 row atomCol) ?_
+  unfold hopperSwizzleAtom; simp only [Nat.reduceBEq, Bool.false_eq_true, ite_false, ite_true]
+  exact Nat.xor_lt_two_pow (n := 3) hlt (Nat.mod_lt row (by omega))
 
 theorem hopperSwizzleAtom_sw64_involution_and_range (row atomCol : Nat)
     (hlt : atomCol < 4) :
     hopperSwizzleAtom 2 row (hopperSwizzleAtom 2 row atomCol) = atomCol /\
     hopperSwizzleAtom 2 row atomCol < 4 := by
-  constructor
-  . exact hopperSwizzleAtom_involution 2 row atomCol
-  . unfold hopperSwizzleAtom
-    simp only [Nat.reduceBEq, Bool.false_eq_true, ite_false, ite_true]
-    have hr : row % 4 < 4 := Nat.mod_lt row (by omega)
-    exact Nat.xor_lt_two_pow (n := 2) hlt hr
+  refine .intro (hopperSwizzleAtom_involution 2 row atomCol) ?_
+  unfold hopperSwizzleAtom; simp only [Nat.reduceBEq, Bool.false_eq_true, ite_false, ite_true]
+  exact Nat.xor_lt_two_pow (n := 2) hlt (Nat.mod_lt row (by omega))
 
 theorem hopperSwizzleAtom_sw32_involution_and_range (row atomCol : Nat)
     (hlt : atomCol < 2) :
     hopperSwizzleAtom 3 row (hopperSwizzleAtom 3 row atomCol) = atomCol /\
     hopperSwizzleAtom 3 row atomCol < 2 := by
-  constructor
-  . exact hopperSwizzleAtom_involution 3 row atomCol
-  . unfold hopperSwizzleAtom
-    simp only [Nat.reduceBEq, Bool.false_eq_true, ite_false, ite_true]
-    have hr : row % 2 < 2 := Nat.mod_lt row (by omega)
-    exact Nat.xor_lt_two_pow (n := 1) hlt hr
+  refine .intro (hopperSwizzleAtom_involution 3 row atomCol) ?_
+  unfold hopperSwizzleAtom; simp only [Nat.reduceBEq, Bool.false_eq_true, ite_false, ite_true]
+  exact Nat.xor_lt_two_pow (n := 1) hlt (Nat.mod_lt row (by omega))
 
 theorem hopperSwizzleAtom_injective (swizzle row c1 c2 : Nat)
     (heq : hopperSwizzleAtom swizzle row c1 = hopperSwizzleAtom swizzle row c2) :
     c1 = c2 := by
-  have h1 := hopperSwizzleAtom_involution swizzle row c1
-  have h2 := hopperSwizzleAtom_involution swizzle row c2
-  rw [<- h1, <- h2, heq]
+  rw [<- hopperSwizzleAtom_involution swizzle row c1, <- hopperSwizzleAtom_involution swizzle row c2, heq]
 
 theorem hopperSwizzleAtom_surjective (swizzle row target : Nat) :
     Exists (fun c => hopperSwizzleAtom swizzle row c = target) :=
@@ -1213,9 +854,7 @@ theorem hopperSmemOptinOk_exact_boundary :
 theorem hopperSmemOptinOk_mono (b1 b2 : Nat)
     (hle : b1 <= b2) (h : hopperSmemOptinOk b2 = true) :
     hopperSmemOptinOk b1 = true := by
-  unfold hopperSmemOptinOk at *
-  simp at *
-  omega
+  unfold hopperSmemOptinOk at *; simp at *; omega
 
 /-! ## Bucket H6: PAG-5..PAG-7 5-Tier V1 Route Precedence, Pre-Staging, DLPack Retirement, & Physical Aliasing -/
 
@@ -1301,9 +940,7 @@ theorem v1RoutePrecedenceValid_tier2_rejects_raw_bind_streak (s c : Bool) :
 theorem v1RoutePrecedenceValid_tiers_2_to_5_reject_raw_bind_streak
     (tier : Nat) (r e s c : Bool) (hge : 2 <= tier) :
     v1RoutePrecedenceValid tier r e s c true = false := by
-  unfold v1RoutePrecedenceValid
-  have hne : (tier == 1) = false := by simp; omega
-  simp [hne]
+  unfold v1RoutePrecedenceValid; simp [beq_false_of_ne (show Not (tier = 1) by omega)]
 
 theorem v1RoutePrecedenceValid_tier5_rejects_raw_bind_streak :
     v1RoutePrecedenceValid 5 false false false false true = false := rfl
@@ -1315,57 +952,30 @@ theorem prestagingOrderValid_cross_stream_requires_wait_event
     (eff last : Nat) (hne : Not (eff = last)) :
     prestagingOrderValid eff last 1 false = false /\
     prestagingOrderValid eff last 1 true = true := by
-  unfold prestagingOrderValid
-  have hbeq : (eff == last) = false := by simp [hne]
-  simp [hbeq]
+  unfold prestagingOrderValid; simp [hne]
 
 theorem prestagingOrderValid_stream0_recorded_requires_wait_event (last : Nat) :
     prestagingOrderValid 0 last 1 false = false /\
     prestagingOrderValid 0 last 1 true = true := by
-  unfold prestagingOrderValid
-  simp
+  unfold prestagingOrderValid; simp
 
 theorem prestagingOrderValid_rejects_pending_syncing_unknown
     (eff last state : Nat) (hasWait : Bool) (hge : 2 <= state) :
     prestagingOrderValid eff last state hasWait = false := by
-  unfold prestagingOrderValid
-  have h0 : (state == 0) = false := by simp; omega
-  have h1 : (state == 1) = false := by simp; omega
-  simp [h0, h1]
+  unfold prestagingOrderValid; simp [show Not (state = 0) by omega, show Not (state = 1) by omega]
 
 theorem prestagingOrderValid_same_nonzero_stream_fifo_and_completed
     (s eff last : Nat) (hasWait : Bool) :
     (0 < s -> prestagingOrderValid s s 1 false = true) /\
     prestagingOrderValid eff last 0 hasWait = true := by
-  constructor
-  . intro hpos
-    unfold prestagingOrderValid
-    have hnz : (s != 0) = true := by simp; omega
-    simp [hnz]
-  . rfl
+  refine .intro (fun hpos => ?_) rfl; unfold prestagingOrderValid; simp [Nat.ne_of_gt hpos]
 
 theorem dlpackRetireValid_exact_conditions
     (refs : Nat) (pend snap forked exiting outLock : Bool) (cb : Nat) :
     dlpackRetireValid refs pend snap forked exiting outLock cb = true <->
     (refs = 0 /\ pend = true /\ snap = true /\ forked = false /\
      exiting = false /\ outLock = true /\ cb = 1) := by
-  unfold dlpackRetireValid
-  constructor
-  . intro h
-    simp at h
-    exact And.intro h.1.1.1.1.1.1 (And.intro h.1.1.1.1.1.2
-      (And.intro h.1.1.1.1.2 (And.intro h.1.1.1.2
-        (And.intro h.1.1.2 (And.intro h.1.2 h.2)))))
-  . intro h
-    have h1 := h.1
-    have h2 := h.2.1
-    have h3 := h.2.2.1
-    have h4 := h.2.2.2.1
-    have h5 := h.2.2.2.2.1
-    have h6 := h.2.2.2.2.2.1
-    have h7 := h.2.2.2.2.2.2
-    subst h1; subst h2; subst h3; subst h4; subst h5; subst h6; subst h7
-    rfl
+  unfold dlpackRetireValid; simp [and_assoc]
 
 theorem dlpackRetireValid_rejects_fork_exit_lock_nonzero_refs_or_bad_cb
     (refs : Nat) (pend snap forked exiting outLock : Bool) (cb : Nat) :
@@ -1375,21 +985,15 @@ theorem dlpackRetireValid_rejects_fork_exit_lock_nonzero_refs_or_bad_cb
     dlpackRetireValid 0 true true false false false 1 = false /\
     dlpackRetireValid 0 true true false false true 0 = false /\
     dlpackRetireValid 0 true true false false true 2 = false := by
-  constructor
-  . intro hpos
-    unfold dlpackRetireValid
-    have hnz : (refs == 0) = false := by simp; omega
-    simp [hnz]
-  . exact And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl rfl)))
+  refine .intro (fun hpos => ?_) (.intro rfl (.intro rfl (.intro rfl (.intro rfl rfl))))
+  unfold dlpackRetireValid; simp [Nat.ne_of_gt hpos]
 
 theorem inPlacePhysAliasValid_accepts_exact_alias
     (dom id off len stride eb : Nat)
     (hdom : dom < 2) (hlen : 0 < len) (hstr : 0 < stride) (heb : 0 < eb)
     (hbnd : off + ((len - 1) * stride + 1) * eb <= 9223372036854775807) :
     inPlacePhysAliasValid dom id off len stride eb dom id off len stride eb true false = true := by
-  unfold inPlacePhysAliasValid
-  dsimp only
-  simp [hdom, hlen, hstr, heb, hbnd]
+  unfold inPlacePhysAliasValid; dsimp only; simp [hdom, hlen, hstr, heb, hbnd]
 
 theorem inPlacePhysAliasValid_rejects_shifted_overlap_and_unknown_prov
     (dom1 id1 off1 len1 s1 e1 dom2 id2 off2 len2 s2 e2 : Nat)
@@ -1399,48 +1003,9 @@ theorem inPlacePhysAliasValid_rejects_shifted_overlap_and_unknown_prov
       inPlacePhysAliasValid dom1 id1 off1 len1 s1 e1 dom2 id2 off2 len2 s2 e2 ip false = false) /\
     ((2 <= dom1 \/ 2 <= dom2) ->
       inPlacePhysAliasValid dom1 id1 off1 len1 s1 e1 dom2 id2 off2 len2 s2 e2 ip false = false) := by
-  constructor
-  . intro hdom heqd heqi hlt1 hlt2
-    subst heqd
-    subst heqi
-    unfold inPlacePhysAliasValid
-    dsimp only
-    by_cases hv :
-        (decide (dom1 < 2) && decide (dom1 < 2) &&
-         decide (0 < len1) && decide (0 < len2) &&
-         decide (0 < s1) && decide (0 < s2) &&
-         decide (0 < e1) && decide (0 < e2) &&
-         decide (off1 + ((len1 - 1) * s1 + 1) * e1 <= 9223372036854775807) &&
-         decide (off2 + ((len2 - 1) * s2 + 1) * e2 <= 9223372036854775807)) = true
-    . simp only [hv, Bool.not_true, Bool.false_eq_true, ite_false]
-      have h1 : decide (off1 + ((len1 - 1) * s1 + 1) * e1 <= off2) = false := by simp; omega
-      have h2 : decide (off2 + ((len2 - 1) * s2 + 1) * e2 <= off1) = false := by simp; omega
-      have h3 : (off1 == off2) = false := by simp; omega
-      simp [h1, h2, h3]
-    . have hvf :
-          (decide (dom1 < 2) && decide (dom1 < 2) &&
-           decide (0 < len1) && decide (0 < len2) &&
-           decide (0 < s1) && decide (0 < s2) &&
-           decide (0 < e1) && decide (0 < e2) &&
-           decide (off1 + ((len1 - 1) * s1 + 1) * e1 <= 9223372036854775807) &&
-           decide (off2 + ((len2 - 1) * s2 + 1) * e2 <= 9223372036854775807)) = false := by
-        cases h0 :
-            (decide (dom1 < 2) && decide (dom1 < 2) &&
-             decide (0 < len1) && decide (0 < len2) &&
-             decide (0 < s1) && decide (0 < s2) &&
-             decide (0 < e1) && decide (0 < e2) &&
-             decide (off1 + ((len1 - 1) * s1 + 1) * e1 <= 9223372036854775807) &&
-             decide (off2 + ((len2 - 1) * s2 + 1) * e2 <= 9223372036854775807))
-        . rfl
-        . exact False.elim (hv h0)
-      simp only [hvf, Bool.not_false, ite_true]
-  . intro hunk
-    unfold inPlacePhysAliasValid
-    dsimp only
-    rcases hunk with h1 | h2
-    . have hd1 : decide (dom1 < 2) = false := by simp; omega
-      simp [hd1]
-    . have hd2 : decide (dom2 < 2) = false := by simp; omega
-      simp [hd2]
+  refine .intro (fun hdom heqd heqi hlt1 hlt2 => ?_) (fun hunk => ?_) <;> unfold inPlacePhysAliasValid <;> dsimp only
+  . subst heqd; subst heqi; split; rfl
+    simp [Nat.not_le.mpr hlt2, Nat.not_le.mpr (Nat.lt_of_lt_of_le hlt1 (Nat.le_add_right _ _)), Nat.ne_of_lt hlt1]
+  . rcases hunk with h | h <;> simp [Nat.not_lt.mpr h]
 
 end AlienML.PureAlnGpuSm90a

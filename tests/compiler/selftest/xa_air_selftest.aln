@@ -2608,3 +2608,381 @@
          (mode (if (pairp (cdr (cdr args))) (nth 2 args) "o2")))
     (xa-obj-write-file (nth 1 args) (xa-be-wasm-f32-fmsub-fixture-bytes src mode))
     0))
+
+;; Direct AIR-H pass unit harness for `unboxed_u64_hash_test.aln`: reads AIR-H module from `in-path`, verifies pre,
+;; runs `mode` (`"fold"`, `"peel"`, or `"h2l"`), verifies post, and writes formatted AIR to `out-path`.
+(def xa-air-u64-r2-airh-run (mode in-path out-path) !fs
+  (let* ((pr (xa-air-parse-str (read-file in-path)))
+         (m0 (if (xa-air-err-p pr) (error (cat "airh-run parse: " (cdr pr))) (cdr pr)))
+         (v0 (xa-air-verify-mod m0))
+         (_v0 (if (car v0) 0 (error (cat "airh-run pre-verify: " (str (nth 1 v0))))))
+         (f0 (car (xa-air-mod-funcs m0)))
+         (f1 (cond
+               ((equal mode "fold") (xa-air-h-fold-int-guards-fn f0 (map)))
+               ((equal mode "peel") (xa-air-u64-peel-entry f0 (map)))
+               ((equal mode "h2l") (xa-air-h2l-fn-with-data f0 (map)))
+               (t (error (cat "airh-run bad mode: " mode)))))
+         (m1 (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0) (list f1) (xa-air-mod-attrs m0)))
+         (v1 (xa-air-verify-mod m1))
+         (_v1 (if (car v1) 0 (error (cat "airh-run post-verify: " (str (nth 1 v1)))))))
+    (write-file out-path (xa-air-print-mod m1))
+    "ok"))
+
+;; Compile a verified unprivileged standalone AIR-L module containing `probe` (3 args) + `probe-nested` (5 args)
+;; through the production x86-64 M4b ELF backend (`--call probe` / `--call probe-nested`) for native-vs-air-eval parity.
+(def xa-air-u64-r6-airl-elf (in-path out-path) (!jit !io !fs !try)
+  (let* ((pr (xa-air-parse-str (read-file in-path)))
+         (m0 (if (xa-air-err-p pr) (error (cat "r6-airl-elf parse: " (cdr pr))) (cdr pr)))
+         (_vu (xa-air-m4b-verify-user m0))
+         (stubs (xa-std-parse-lisp "(def probe (s i0 j0) nil) (def probe-nested (s i0 j0 i1 j1) nil) (def probe-vm (s i0 j0) nil) (def probe-nested-vm (s i0 j0 i1 j1) nil) (def main () 0)"))
+         (s1 (xa-air-m4b-stage1-user stubs "none" nil nil nil))
+         (top-fn (nth 0 s1)) (fn-lbl-map (nth 1 s1)) (cmod0b (nth 2 s1)) (data-map (nth 3 s1))
+         (lmod-s1 (nth 4 s1)) (uses-jit-p (nth 5 s1)) (bclo-refs0 (nth 6 s1))
+         (top-f (car (reverse (xa-air-mod-funcs lmod-s1))))
+         (lmod (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0)
+                 (append (xa-air-mod-funcs m0) (list top-f)) (xa-air-mod-attrs m0)))
+         (s2 (xa-air-m4b-stage2-rt-opts lmod cmod0b uses-jit-p bclo-refs0 nil))
+         (ipr (xa-air-m4b-stage3-compile (xa-air-mod-funcs lmod) fn-lbl-map data-map (nth 0 s2) top-fn (nth 1 s2)))
+         (udata (xa-build-user-data-pooled (car ipr)))
+         (rtdata (xa-air-m4b-rt-data-shaken (nth 2 s2) (nth 3 s2) nil))
+         (elf (xa-dwarf-finish-elf (car ipr) (cdr ipr) rtdata udata nil)))
+    (bytes-write-file (xa-chunks-to-bytes (cdr elf)) out-path 493)
+    "ok"))
+
+;;; ----------------------------------------------------------------------------
+;;; O2-PWF-F16-IPA-UNBOX R2-R5 Pass-Level Selftests (Tight-Effect IRV, bf64 GFP,
+;;; Profile Isolation, PTW Gates; utilities & Big-O probes live in `xa_be_misc_selftest.aln`)
+;;; ----------------------------------------------------------------------------
+
+;; Check Neon M2: standalone tight `(effects trap)` `xa-air-verify-mod` after `xa-air-ufp-run-cw` and `xa-air-m4b-o1-unbox-rmv-fns`.
+(def- xa-o2r2-check-effects ()
+  (let* ((s1 (cat "(air-module m1\n"
+                  "  (func callee_f64 ((x val ((kind f64))) (c b1)) -> (f64) (attrs (effects trap) loop-opt)\n"
+                  "    (block entry ((x val ((kind f64))) (c b1)) (br c b1 b2))\n"
+                  "    (block b1 () (= (u1 f64) (h.f64.unbox x)) (ret u1))\n"
+                  "    (block b2 () (= (u2 f64) (h.f64.unbox x)) (= (r f64) (l.fadd u2 u2)) (ret r)))\n"
+                  "  (func caller ((a val ((kind f64))) (c b1)) -> (f64) (attrs (effects trap) loop-opt)\n"
+                  "    (block entry ((a val ((kind f64))) (c b1)) (= (r f64) (call (sym callee_f64) a c)) (ret r))))\n"))
+         (f1 (xa-o2r2-verify-fns "m1" (xa-air-ufp-run-cw (xa-o2r2-add-cw (xa-air-mod-funcs (xa-o2r2-parse-ok s1 "m1")) (list "callee_f64") nil) (map) nil t)))
+         (c1 (xa-o2r2-find-fn f1 "callee_f64"))
+         (_c1 (xa-o2r2-assert (and c1 (equal (str (xa-air-v-param-type (car (xa-air-fn-params c1)))) "f64")) "m1 unbox"))
+         (s1b (cat "(air-module m1b\n"
+                   "  (func callee_f64 ((x val ((kind f64)))) -> (f64) (attrs (effects trap) loop-opt)\n"
+                   "    (block entry ((x val ((kind f64)))) (= (u f64) (h.f64.unbox x)) (= (r f64) (l.fadd u u)) (ret r)))\n"
+                   "  (func caller ((a val ((kind f64)))) -> (f64) (attrs (effects trap) loop-opt)\n"
+                   "    (block entry ((a val ((kind f64)))) (= (r f64) (call (sym callee_f64) a)) (ret r))))\n"))
+         (f1b (xa-o2r2-verify-fns "m1b" (xa-air-ufp-run-cw (xa-o2r2-add-cw (xa-air-mod-funcs (xa-o2r2-parse-ok s1b "m1b")) (list "callee_f64") nil) (map) nil t)))
+         (c1b (xa-o2r2-find-fn f1b "callee_f64"))
+         (_c1b (xa-o2r2-assert (and c1b (equal (str (xa-air-v-param-type (car (xa-air-fn-params c1b)))) "f64") (fx= (fxand (xa-air-fn-effects c1b) 28) 0)) "m1b clean no-alloc mask"))
+         (s4 (cat "(air-module m4\n"
+                  "  (func leaf_f64 ((x val ((kind f64))) (c b1)) -> (f64) (attrs (effects trap) loop-opt)\n"
+                  "    (block entry ((x val ((kind f64))) (c b1)) (br c b1 b2))\n"
+                  "    (block b1 () (= (u1 f64) (h.f64.unbox x)) (ret u1))\n"
+                  "    (block b2 () (= (u2 f64) (h.f64.unbox x)) (ret u2)))\n"
+                  "  (func mid ((a val ((kind f64))) (c b1)) -> (f64) (attrs (effects trap) loop-opt)\n"
+                  "    (block entry ((a val ((kind f64))) (c b1)) (= (r f64) (call (sym leaf_f64) a c)) (ret r)))\n"
+                  "  (func top ((a val ((kind f64))) (c b1)) -> (f64) (attrs (effects trap) loop-opt)\n"
+                  "    (block entry ((a val ((kind f64))) (c b1)) (= (r f64) (call (sym mid) a c)) (ret r))))\n"))
+         (f4 (xa-o2r2-verify-fns "m4" (xa-air-ufp-run-cw (xa-o2r2-add-cw (xa-air-mod-funcs (xa-o2r2-parse-ok s4 "m4")) (list "leaf_f64") nil) (map) nil t)))
+         (_c4 (xa-o2r2-assert (equal (str (xa-air-v-param-type (car (xa-air-fn-params (xa-o2r2-find-fn f4 "leaf_f64"))))) "f64") "m4 unbox"))
+         (s3 (cat "(air-module m3\n"
+                  "  (func w_rmv ((y val) (x val ((kind f64))) (c b1)) -> (val val) (attrs (effects trap) loop-opt)\n"
+                  "    (block entry ((y val) (x val ((kind f64))) (c b1)) (br c b1 b2))\n"
+                  "    (block b1 () (ret y x))\n"
+                  "    (block b2 () (ret y x)))\n"
+                  "  (func esc_caller ((y val) (a val ((kind f64))) (c b1)) -> (b1) (attrs (effects trap) loop-opt)\n"
+                  "    (block entry ((y val) (a val ((kind f64))) (c b1)) (= ((r0 val) (r1 val)) (call (sym w_rmv) y a c)) (= (eqv b1) (h.eq r1 a)) (ret eqv)))\n"
+                  "  (func nonesc_caller ((y val) (a val ((kind f64))) (c b1)) -> (f64) (attrs (effects trap) loop-opt)\n"
+                  "    (block entry ((y val) (a val ((kind f64))) (c b1)) (= ((r0 val) (r1 val)) (call (sym w_rmv) y a c)) (br c nb1 nb2))\n"
+                  "    (block nb1 () (= (u1 f64) (h.f64.unbox r1)) (ret u1))\n"
+                  "    (block nb2 () (= (u2 f64) (h.f64.unbox r1)) (ret u2))))\n"))
+         (f3 (xa-o2r2-verify-fns "m3" (xa-air-m4b-o1-unbox-rmv-fns (xa-o2r2-add-cw (xa-air-mod-funcs (xa-o2r2-parse-ok s3 "m3")) (list "w_rmv") nil) (map))))
+         (cl3 (xa-o2r2-find-fn f3 "w__uf64_rmv"))
+         (s5 (cat "(air-module m_inplace\n"
+                  "  (func w_rmv ((y val) (x val ((kind f64))) (c b1)) -> (val val) (attrs (effects trap) loop-opt)\n"
+                  "    (block entry ((y val) (x val ((kind f64))) (c b1)) (= (q b1) (h.eq x x)) (br c b1 b2))\n"
+                  "    (block b1 () (ret y x))\n"
+                  "    (block b2 () (ret y x)))\n"
+                  "  (func caller ((y val) (a val ((kind f64))) (c b1)) -> (f64) (attrs (effects trap) loop-opt)\n"
+                  "    (block entry ((y val) (a val ((kind f64))) (c b1)) (= ((r0 val) (r1 val)) (call (sym w_rmv) y a c)) (br c nb1 nb2))\n"
+                  "    (block nb1 () (= (u1 f64) (h.f64.unbox r1)) (ret u1))\n"
+                  "    (block nb2 () (= (u2 f64) (h.f64.unbox r1)) (ret u2))))\n"))
+         (f5 (xa-o2r2-verify-fns "m_inplace" (xa-air-m4b-o1-unbox-rmv-fns (xa-o2r2-add-cw (xa-air-mod-funcs (xa-o2r2-parse-ok s5 "m_inplace")) (list "w_rmv") nil) (map))))
+         (w5 (xa-o2r2-find-fn f5 "w_rmv")))
+    (xa-o2r2-assert (not (null cl3)) "m3 split clone missing")
+    (xa-o2r2-assert (and w5 (equal (str (nth 1 (xa-air-fn-rets w5))) "f64")) "m_inplace in-place rmv f64 unbox missing")
+    t))
+
+;; Check Opus LOW-1: `l.select` -> `l.fmin`/`l.fmax` fold fires on native `-O2` and stays OFF under `opt-size`/`wasm-compact`/`tgt-wasm`.
+(def- xa-o2r2-fmm-case (extra-at want-fmin tag)
+  (let* ((s (cat "(air-module mf (func f ((x f64) (y f64)) -> (f64) (attrs (effects) loop-opt" extra-at ")\n"
+                 "  (block entry ((x f64) (y f64)) (= (c b1) (l.fcmp olt x y)) (= (r f64) (l.select c x y)) (ret r))))\n"))
+         (fn0 (car (xa-air-mod-funcs (xa-o2r2-parse-ok s tag))))
+         (fn1 (xa-air-opt-l-alg-fold-fn-tk fn0 nil))
+         (nf (xa-o2r2-cnt-op-fn fn1 "l.fmin")))
+    (xa-o2r2-assert (if want-fmin (fx= nf 1) (fx= nf 0)) (cat tag " expected fmin=" (str (if want-fmin 1 0)) " got " (str nf)))
+    t))
+
+(def- xa-o2r2-check-fmm-gate ()
+  (xa-o2r2-fmm-case "" t "fmm-native-o2")
+  (xa-o2r2-fmm-case " opt-size" nil "fmm-opt-size")
+  (xa-o2r2-fmm-case " wasm-compact" nil "fmm-wasm-compact")
+  (xa-o2r2-fmm-case " tgt-wasm" nil "fmm-tgt-wasm"))
+
+;; Check Opus LOW-3: `bf64` GFP edge-arg proof and entry-param seeding soundness.
+(def- xa-o2r2-check-bf64-gfp ()
+  (let* ((s (cat "(air-module m_bf64\n"
+                 "  (func f ((e0 val ((kind f64))) (e1 val) (c b1)) -> (val) (attrs (effects alloc move hp trap div) loop-opt)\n"
+                 "    (block entry ((e0 val ((kind f64))) (e1 val) (c b1))\n"
+                 "      (= (z f64) (l.bitcast (type f64) (i 0))) (= (bx val) (h.f64.box z)) (= (k val) (h.const (i 42)))\n"
+                 "      (jump (hdr bx k bx k)))\n"
+                 "    (block hdr ((p0 val) (p1 val) (q0 val) (q1 val)) (br c (hdr p0 p1 q1 q0) (exit p0)))\n"
+                 "    (block exit ((r val)) (ret r))))\n"))
+         (fn (car (xa-air-mod-funcs (xa-o2r2-parse-ok s "m_bf64"))))
+         (blks (xa-air-fn-blocks fn)) (nb (vec-len blks))
+         (inc (xa-air-ipa-inc-blks blks 0 nb (map)))
+         (reach (xa-air-sroa-seed-alias (car (xa-air-opt-blks-rpo blks (xa-air-fn-blkidx fn))) (map)))
+         (bf (xa-air-rmv-bf64-build blks nb reach inc (xa-air-fn-valtbl fn) (map))))
+    (xa-o2r2-assert (has bf "e0") "bf64 missed entry kind-f64 e0")
+    (xa-o2r2-assert (not (has bf "e1")) "bf64 falsely seeded entry val e1")
+    (xa-o2r2-assert (has bf "p0") "bf64 missed proven f64 phi p0")
+    (xa-o2r2-assert (not (has bf "p1")) "bf64 failed to prune non-f64 phi p1")
+    (xa-o2r2-assert (and (not (has bf "q0")) (not (has bf "q1"))) "bf64 failed to prune 2-hop rotating q0/q1")
+    t))
+
+;; Check Sol R3/R4 M1 / Opus R3 LOW-2 / INFO-3: explicit profile propagation (`'o1`/`'os`/`'o2`) across AIR-H, PGO replay,
+;; verified `--emit-air-l` rounds, `xa-air-opt-compile-hmod-cw-on-pgo-prof`, and `xa-obj-prep-lmod-fpc-pre-on`
+;; (x86-64, AArch64, Wasm32) strictly skips `-O2`-only `_rmv`/UFP/PTW work even when fed `loop-opt` functions.
+(def- xa-o2r2-has-uf64-p (fns) -> bool
+  (cond
+    ((null fns) nil)
+    ((fx>= (string-find (xa-air-fn-name (car fns)) "__uf64_rmv" 0) 0) t)
+    (t (xa-o2r2-has-uf64-p (cdr fns)))))
+
+(def- xa-o2r2-check-obj-prof (cmod-o2 (tgt str) o2-fl want-uf64 (tag str)) (!io !fs-ro !try !jit)
+  (let* ((td (xa-tgt-lookup tgt))
+         (prep (xa-obj-prep-lmod-fpc-pre-on nil td nil "" 0 "" "all" t o2-fl nil nil nil nil cmod-o2 nil))
+         (has-u (xa-o2r2-has-uf64-p (xa-air-mod-funcs (nth 1 prep)))))
+    (xa-o2r2-assert (if want-uf64 has-u (not has-u))
+      (cat tag ": expected __uf64_rmv=" (if want-uf64 "t" "nil") " got " (if has-u "t" "nil")))
+    t))
+
+(def- xa-o2r2-check-prof-iso () (!io !fs !try !jit)
+  (let* ((s3 (cat "(air-module m3p\n"
+                  "  (func w_rmv ((y val) (x val ((kind f64))) (c b1)) -> (val val) (attrs (effects trap div) loop-opt)\n"
+                  "    (block entry ((y val) (x val ((kind f64))) (c b1)) (br c b1 b2))\n"
+                  "    (block b1 () (ret y x))\n"
+                  "    (block b2 () (tailcall (sym w_rmv) y x c)))\n"
+                  "  (func w_side ((c b1)) -> (b1) (attrs (effects trap div) loop-opt)\n"
+                  "    (block entry ((c b1)) (br c b1 b2)) (block b1 () (ret c)) (block b2 () (tailcall (sym w_side) c)))\n"
+                  "  (func w_f64 ((x val ((kind f64))) (c b1)) -> (f64) (attrs (effects trap div) loop-opt)\n"
+                  "    (block entry ((x val ((kind f64))) (c b1)) (jump hdr))\n"
+                  "    (block hdr () (= (z b1) (call (sym w_side) c)) (br z hdr exit))\n"
+                  "    (block exit () (= (u f64) (h.f64.unbox x)) (ret u)))\n"
+                  "  (func esc_caller ((y val) (a val ((kind f64))) (c b1)) -> (b1) (attrs (effects trap div) loop-opt)\n"
+                  "    (block entry ((y val) (a val ((kind f64))) (c b1)) (= ((r0 val) (r1 val)) (call (sym w_rmv) y a c)) (= (eqv b1) (h.eq r1 a)) (ret eqv)))\n"
+                  "  (func nonesc_caller ((y val) (a val ((kind f64))) (c b1)) -> (f64) (attrs (effects trap div) loop-opt)\n"
+                  "    (block entry ((y val) (a val ((kind f64))) (c b1)) (= ((r0 val) (r1 val)) (call (sym w_rmv) y a c)) (= (wf f64) (call (sym w_f64) a c)) (br c nb1 nb2))\n"
+                  "    (block nb1 () (= (u1 f64) (h.f64.unbox r1)) (= (s1 f64) (l.fadd u1 wf)) (ret s1))\n"
+                  "    (block nb2 () (= (u2 f64) (h.f64.unbox r1)) (= (s2 f64) (l.fadd u2 wf)) (ret s2))))\n"))
+         (m30 (xa-o2r2-parse-ok s3 "m3p"))
+         (f30 (xa-o2r2-add-cw (xa-air-mod-funcs m30) (list "w_rmv" "w_f64") nil))
+         (h30 (xa-air-mk-mod "m3p" (xa-air-mod-data m30) f30 (xa-air-mod-attrs m30)))
+         (s5 (cat "(air-module m5p\n"
+                  "  (func w_rmv ((y val) (x val ((kind f64))) (c b1)) -> (val val) (attrs (effects trap) loop-opt)\n"
+                  "    (block entry ((y val) (x val ((kind f64))) (c b1)) (= (q b1) (h.eq x x)) (br c b1 b2))\n"
+                  "    (block b1 () (ret y x))\n"
+                  "    (block b2 () (ret y x)))\n"
+                  "  (func caller ((y val) (a val ((kind f64))) (c b1)) -> (f64) (attrs (effects trap) loop-opt)\n"
+                  "    (block entry ((y val) (a val ((kind f64))) (c b1)) (= ((r0 val) (r1 val)) (call (sym w_rmv) y a c)) (br c nb1 nb2))\n"
+                  "    (block nb1 () (= (u1 f64) (h.f64.unbox r1)) (ret u1))\n"
+                  "    (block nb2 () (= (u2 f64) (h.f64.unbox r1)) (ret u2))))\n"))
+         (f50 (xa-o2r2-add-cw (xa-air-mod-funcs (xa-o2r2-parse-ok s5 "m5p")) (list "w_rmv") nil))
+         (f5-o1 (xa-o2r2-verify-fns "m5p_o1" (xa-air-m4b-o1-unbox-rmv-fns-opt f50 (map) nil 'o1)))
+         (f5-os (xa-o2r2-verify-fns "m5p_os" (xa-air-m4b-o1-unbox-rmv-fns-opt f50 (map) nil 'os)))
+         (f5-o2 (xa-o2r2-verify-fns "m5p_o2" (xa-air-m4b-o1-unbox-rmv-fns-opt f50 (map) nil 'o2)))
+         (pgo-r (vec t (map) (map) (map) (map) 4 0 0 0 nil nil nil nil))
+         (src (cat "(def- split-step ((x f64) (i i64) (acc f64)) -> (values i64 f64)\n"
+                   "  (cond ((not (f64> x 0.0)) (values 0 0.0))\n"
+                   "        ((fx>= i 4) (values 1 acc))\n"
+                   "        (t (split-step x (fx+ i 1) (f64+ acc (f64/ x (f64+ 1.0 (f64 i))))))))\n"
+                   "(def use-ne ((x f64)) -> f64 (bind ((s i64) (lm f64)) (split-step x 0 1.5) (f64+ lm (f64 s))))\n"
+                   "(def use-eq ((x f64)) -> i64 (bind ((s i64) (lm f64)) (split-step x 0 1.5) (fx+ s (if (eq lm 0.0) 10 0))))\n"
+                   "(def root-only ((v !u8-vec) (i i64) (n i64)) -> any\n"
+                   "  (if (fx>= i n) (list v i n) (let* (((v1 !u8-vec) (u8-vec-set v i 1)) ((v2 !u8-vec) (u8-vec-set v1 (fx+ i 1) 2))) (root-only v2 (fx+ i 2) n))))\n"
+                   "(def main () -> i64 (fx+ (len (root-only (u8-vec-make 8 0) 0 4)) (fx+ (f64->int (use-ne 2.0)) (use-eq -1.0))))\n"))
+         (forms (xa-std-parse-lisp src))
+         (tdx (xa-tgt-lookup "x86_64-linux"))
+         (mto (xa-mt-opts-mk-cli tdx t nil "" 0 "" nil))
+         (cm-o1 (xa-air-prep-cmod-mt-otel forms "all" t nil nil nil mto nil nil))
+         (cm-os (xa-air-prep-cmod-mt-otel forms "all" t 'size nil nil mto nil nil))
+         (cm-o2 (xa-air-prep-cmod-mt-otel forms "all" t t nil nil mto nil nil))
+         (em-o1 (xa-emit-air-l-text-pre nil "all" t nil cm-o2))
+         (em-os (xa-emit-air-l-text-pre nil "all" t 'size cm-o2))
+         (em-o2 (xa-emit-air-l-text-pre nil "all" t t cm-o2)))
+    (xa-o2r2-assert (equal (str (nth 1 (xa-air-fn-rets (xa-o2r2-find-fn f5-o1 "w_rmv")))) "val") "m5p 'o1 must stay val")
+    (xa-o2r2-assert (equal (str (nth 1 (xa-air-fn-rets (xa-o2r2-find-fn f5-os "w_rmv")))) "val") "m5p 'os must stay val")
+    (xa-o2r2-assert (equal (str (nth 1 (xa-air-fn-rets (xa-o2r2-find-fn f5-o2 "w_rmv")))) "f64") "m5p 'o2 control must unbox")
+    (xa-o2r2-assert (not (xa-o2r2-has-uf64-p (xa-air-mod-funcs (xa-air-opt-h-inline-mod-opts-on-prof h30 t nil nil 'o1)))) "mod-opts 'o1 skip")
+    (xa-o2r2-assert (not (xa-o2r2-has-uf64-p (xa-air-mod-funcs (xa-air-opt-h-inline-mod-opts-on-prof h30 t nil nil 'os)))) "mod-opts 'os skip")
+    (xa-o2r2-assert (xa-o2r2-has-uf64-p (xa-air-mod-funcs (xa-air-opt-h-inline-mod-opts-on-prof h30 t nil nil 'o2))) "mod-opts 'o2 control")
+    (xa-o2r2-assert (not (xa-o2r2-has-uf64-p (xa-air-opt-h-inline-m4b-fns-on-prof f30 (map) nil 'o1))) "m4b-fns 'o1 skip")
+    (xa-o2r2-assert (not (xa-o2r2-has-uf64-p (xa-air-opt-h-inline-m4b-fns-on-prof f30 (map) nil 'os))) "m4b-fns 'os skip")
+    (xa-o2r2-assert (xa-o2r2-has-uf64-p (xa-air-opt-h-inline-m4b-fns-on-prof f30 (map) nil 'o2)) "m4b-fns 'o2 control")
+    (xa-o2r2-assert (not (xa-o2r2-has-uf64-p (xa-air-mod-funcs (car (xa-air-opt-h-inline-mod-pgo-r-prof h30 t nil pgo-r 0 'o1))))) "pgo-r 'o1 skip")
+    (xa-o2r2-assert (not (xa-o2r2-has-uf64-p (xa-air-mod-funcs (car (xa-air-opt-h-inline-mod-pgo-r-prof h30 t nil pgo-r 0 'os))))) "pgo-r 'os skip")
+    (xa-o2r2-assert (xa-o2r2-has-uf64-p (xa-air-mod-funcs (car (xa-air-opt-h-inline-mod-pgo-r-prof h30 t nil pgo-r 0 'o2)))) "pgo-r 'o2 control")
+    (let* ((hm-o1 (xa-air-mod-funcs (cdr (xa-air-opt-h-mod-opts-pgo-prof h30 nil nil 'o1))))
+           (hm-os (xa-air-mod-funcs (cdr (xa-air-opt-h-mod-opts-pgo-prof h30 nil nil 'os))))
+           (hm-o2 (xa-air-mod-funcs (cdr (xa-air-opt-h-mod-opts-pgo-prof h30 nil nil 'o2))))
+           (hm-au (xa-air-mod-funcs (cdr (xa-air-opt-h-mod-opts-pgo-prof h30 nil nil 'auto))))
+           (vh-o1 (xa-air-mod-funcs (xa-air-opt-verify-hmod-opts-pgo-prof nil h30 nil nil 'o1)))
+           (vh-os (xa-air-mod-funcs (xa-air-opt-verify-hmod-opts-pgo-prof nil h30 nil nil 'os)))
+           (vh-o2 (xa-air-mod-funcs (xa-air-opt-verify-hmod-opts-pgo-prof nil h30 nil nil 'o2)))
+           (vh-au (xa-air-mod-funcs (xa-air-opt-verify-hmod-opts-pgo-prof nil h30 nil nil 'auto))))
+      (xa-o2r2-assert (and (not (xa-o2r2-has-uf64-p hm-o1)) (equal (str (xa-air-v-param-type (car (xa-air-fn-params (xa-o2r2-find-fn hm-o1 "w_f64"))))) "val")) "h-mod-prof 'o1 skip (rounds 1+2)")
+      (xa-o2r2-assert (and (not (xa-o2r2-has-uf64-p hm-os)) (equal (str (xa-air-v-param-type (car (xa-air-fn-params (xa-o2r2-find-fn hm-os "w_f64"))))) "val")) "h-mod-prof 'os skip (rounds 1+2)")
+      (xa-o2r2-assert (and (xa-o2r2-has-uf64-p hm-o2) (equal (str (xa-air-v-param-type (car (xa-air-fn-params (xa-o2r2-find-fn hm-o2 "w_f64"))))) "f64")) "h-mod-prof 'o2 control")
+      (xa-o2r2-assert (and (xa-o2r2-has-uf64-p hm-au) (equal (str (xa-air-v-param-type (car (xa-air-fn-params (xa-o2r2-find-fn hm-au "w_f64"))))) "f64")) "h-mod-prof 'auto legacy control")
+      (xa-o2r2-assert (and (not (xa-o2r2-has-uf64-p vh-o1)) (equal (str (xa-air-v-param-type (car (xa-air-fn-params (xa-o2r2-find-fn vh-o1 "w_f64"))))) "val")) "verify-hmod 'o1 skip")
+      (xa-o2r2-assert (and (not (xa-o2r2-has-uf64-p vh-os)) (equal (str (xa-air-v-param-type (car (xa-air-fn-params (xa-o2r2-find-fn vh-os "w_f64"))))) "val")) "verify-hmod 'os skip")
+      (xa-o2r2-assert (and (xa-o2r2-has-uf64-p vh-o2) (equal (str (xa-air-v-param-type (car (xa-air-fn-params (xa-o2r2-find-fn vh-o2 "w_f64"))))) "f64")) "verify-hmod 'o2 control")
+      (xa-o2r2-assert (and (xa-o2r2-has-uf64-p vh-au) (equal (str (xa-air-v-param-type (car (xa-air-fn-params (xa-o2r2-find-fn vh-au "w_f64"))))) "f64")) "verify-hmod 'auto legacy control"))
+    (xa-o2r2-assert (and (fx< (string-find em-o1 "__uf64_rmv" 0) 0) (fx< (string-find em-o1 "root-only__pwf" 0) 0)) "emit-air-l-pre 'o1 must skip _rmv split and PTW")
+    (xa-o2r2-assert (and (fx< (string-find em-os "__uf64_rmv" 0) 0) (fx< (string-find em-os "root-only__pwf" 0) 0)) "emit-air-l-pre 'os must skip _rmv split and PTW")
+    (xa-o2r2-assert (and (fx>= (string-find em-o2 "__uf64_rmv" 0) 0) (fx>= (string-find em-o2 "root-only__pwf" 0) 0)) "emit-air-l-pre 'o2 control must emit __uf64_rmv and root-only__pwf")
+    (xa-o2r2-assert (not (xa-o2r2-has-uf64-p (xa-air-mod-funcs (xa-air-opt-compile-hmod-cw-on-pgo-prof nil h30 nil nil nil nil 'o1)))) "compile-hmod 'o1 skip")
+    (xa-o2r2-assert (not (xa-o2r2-has-uf64-p (xa-air-mod-funcs (xa-air-opt-compile-hmod-cw-on-pgo-prof nil h30 nil nil nil nil 'os)))) "compile-hmod 'os skip")
+    (xa-o2r2-assert (xa-o2r2-has-uf64-p (xa-air-mod-funcs (xa-air-opt-compile-hmod-cw-on-pgo-prof nil h30 nil nil nil nil 'o2))) "compile-hmod 'o2 control")
+    (xa-o2r2-assert (and (eq (xa-cmod-rmv-opt-prof cm-o1) 'o1) (eq (xa-cmod-rmv-opt-prof cm-os) 'os) (eq (xa-cmod-rmv-opt-prof cm-o2) 'o2)) "cmod-rmv-opt-prof")
+    (xa-o2r2-check-obj-prof cm-o2 "x86_64-linux" nil nil "obj-x64-o1")
+    (xa-o2r2-check-obj-prof cm-o2 "x86_64-linux" 'size nil "obj-x64-os")
+    (xa-o2r2-check-obj-prof cm-o2 "aarch64-linux" nil nil "obj-a64-o1")
+    (xa-o2r2-check-obj-prof cm-o2 "aarch64-linux" 'size nil "obj-a64-os")
+    (xa-o2r2-check-obj-prof cm-o2 "wasm32-wasi" nil nil "obj-w32-o1")
+    (xa-o2r2-check-obj-prof cm-o2 "wasm32-wasi" 'size nil "obj-w32-os")
+    (xa-o2r2-check-obj-prof cm-o2 "x86_64-linux" t t "obj-x64-o2-ctrl")
+    t))
+
+;; Check Opus R3 LOW-1 & Opus R4 LOW-1 gates directly: `xa-air-ptw-wc-mask-f16` (WC), `xa-air-ptw-worth-p` (WP),
+;; `xa-air-ptw-filter-nonloop-ro` (RO), deferred `xa-air-ptw-mod-pass` fast exit, and `xa-air-ptw-any-root-elig-p`
+;; root-only twin emission (kills always-skip mutant D2) plus `xa-air-opt-l-mod-prof` profile isolation.
+(def- xa-o2r2-check-ptw-gates () (!io !fs-ro !try !jit)
+  (let* ((s-f16 (cat "(air-module m_wc\n"
+                     "  (func has_f16 ((x i64)) -> (f32) (attrs (effects) loop-opt)\n"
+                     "    (block entry ((x i64)) (= (w f32) (l.f16.widen x)) (ret w)))\n"
+                     "  (func no_f16 ((x f64)) -> (f64) (attrs (effects) loop-opt)\n"
+                     "    (block entry ((x f64)) (= (r f64) (l.fadd x x)) (ret r))))\n"))
+         (fwc (xa-air-ptw-wc-mask-f16 (xa-air-mod-funcs (xa-o2r2-parse-ok s-f16 "m_wc")) nil))
+         (f-h (xa-o2r2-find-fn fwc "has_f16")) (f-n (xa-o2r2-find-fn fwc "no_f16"))
+         (s-wp (cat "(air-module m_wp\n"
+                    "  (func f_o2 ((x i64)) -> (i64) (attrs (effects) loop-opt) (block entry ((x i64)) (ret x)))\n"
+                    "  (func f_os ((x i64)) -> (i64) (attrs (effects) loop-opt opt-size) (block entry ((x i64)) (ret x)))\n"
+                    "  (func f_wc ((x i64)) -> (i64) (attrs (effects) loop-opt wasm-compact) (block entry ((x i64)) (ret x)))\n"
+                    "  (func f_tw ((x i64)) -> (i64) (attrs (effects) loop-opt tgt-wasm) (block entry ((x i64)) (ret x))))\n"))
+         (fwp (xa-air-mod-funcs (xa-o2r2-parse-ok s-wp "m_wp")))
+         (r-ext (vec (car fwp) nil nil nil nil (list (list 'call "ext_other"))))
+         (pads (xa-o2r2-seq 0 260 "(= (t" " i64) (l.add xh xh)) " nil))
+         (s-ro (cat "(air-module m_ro\n"
+                    "  (func big_ro ((x i64) (c b1)) -> (i64) (attrs (effects div) loop-opt)\n"
+                    "    (block entry ((x i64) (c b1)) (jump (hdr x)))\n"
+                    "    (block hdr ((xh i64)) (attrs loop-header) " pads "(br c (hdr xh) (exit xh)))\n"
+                    "    (block exit ((xe i64)) (ret xe)))\n"
+                    "  (func small_ro ((x i64) (c b1)) -> (i64) (attrs (effects div) loop-opt)\n"
+                    "    (block entry ((x i64) (c b1)) (jump (hdr x)))\n"
+                    "    (block hdr ((xh i64)) (attrs loop-header) (= (t0 i64) (l.add xh xh)) (br c (hdr t0) (exit t0)))\n"
+                    "    (block exit ((xe i64)) (ret xe))))\n"))
+         (fro (xa-air-mod-funcs (xa-o2r2-parse-ok s-ro "m_ro")))
+         (ro1 (xa-air-ptw-filter-nonloop-ro fro (put (put (map) "big_ro" t) "small_ro" t)))
+         (rsrc (cat "(def root-only ((v !u8-vec) (i i64) (n i64)) -> any\n"
+                    "  (if (fx>= i n) (list v i n) (let* (((v1 !u8-vec) (u8-vec-set v i 1)) ((v2 !u8-vec) (u8-vec-set v1 (fx+ i 1) 2))) (root-only v2 (fx+ i 2) n))))\n"
+                    "(def main () -> i64 (len (root-only (u8-vec-make 8 0) 0 4)))\n"))
+         (rcmod (xa-air-prep-cmod-opts (xa-std-parse-lisp rsrc) "all" t nil t t nil nil t))
+         (rlr (xa-air-l-lower-mod-cmod-opts rcmod (xa-air-pick-top-fn (xa-cmod-xcmfuns rcmod) 0) (list "m_root" t nil)))
+         (rh1 (cdr (xa-air-opt-h-mod-opts-pgo-prof (cdr rlr) nil nil 'o2)))
+         (rl0 (cdr (xa-air-h2l-mod rh1)))
+         (rfn0 (xa-o2r2-find-fn (xa-air-mod-funcs rl0) "root-only"))
+         (froot (list (xa-air-opt-l-fn-pre rfn0)))
+         (lmod-root (xa-air-mk-mod "m_root" (xa-air-mod-data rl0) (list rfn0) (xa-air-mod-attrs rl0)))
+         (rpost (xa-air-ptw-mod-pass froot (xa-air-mod-data rl0)))
+         (lm-o1 (cdr (xa-air-opt-l-mod-prof lmod-root 'o1)))
+         (lm-os (cdr (xa-air-opt-l-mod-prof lmod-root 'os)))
+         (lm-o2 (cdr (xa-air-opt-l-mod-prof lmod-root 'o2)))
+         (lm-au (cdr (xa-air-opt-l-mod-prof lmod-root 'auto))))
+    (xa-o2r2-assert (xa-air-v-has-attr-p (xa-air-fn-attrs f-h) "wasm-compact") "wc-mask must tag has_f16")
+    (xa-o2r2-assert (not (xa-air-v-has-attr-p (xa-air-fn-attrs f-n) "wasm-compact")) "wc-mask must not tag no_f16")
+    (xa-o2r2-assert (not (xa-air-ptw-worth-p (xa-o2r2-find-fn fwp "f_o2") "f_o2" r-ext (map) (map) nil)) "worth-p native -O2 must require cand callee")
+    (xa-o2r2-assert (xa-air-ptw-worth-p (xa-o2r2-find-fn fwp "f_os") "f_os" r-ext (map) (map) nil) "worth-p opt-size preserves pairp cs")
+    (xa-o2r2-assert (xa-air-ptw-worth-p (xa-o2r2-find-fn fwp "f_wc") "f_wc" r-ext (map) (map) nil) "worth-p wasm-compact preserves pairp cs")
+    (xa-o2r2-assert (xa-air-ptw-worth-p (xa-o2r2-find-fn fwp "f_tw") "f_tw" r-ext (map) (map) nil) "worth-p tgt-wasm preserves pairp cs")
+    (xa-o2r2-assert (and (not (has ro1 "big_ro")) (has ro1 "small_ro")) "filter-nonloop-ro must drop >=250-inst looper and keep small_ro")
+    (xa-o2r2-assert (eq (xa-air-ptw-mod-pass fro nil) fro) "ptw-mod-pass no-cand fast exit")
+    (xa-o2r2-assert (and (not (null rfn0)) (xa-air-ptw-any-root-elig-p froot)) "root-only must satisfy xa-air-ptw-any-root-elig-p")
+    (xa-o2r2-assert (not (null (xa-o2r2-find-fn rpost "root-only__pwf"))) "root-only must emit root-only__pwf even when c0 is empty (kills D2)")
+    (xa-o2r2-assert (null (xa-o2r2-find-fn (xa-air-mod-funcs lm-o1) "root-only__pwf")) "opt-l-mod-prof 'o1 skips PTW")
+    (xa-o2r2-assert (null (xa-o2r2-find-fn (xa-air-mod-funcs lm-os) "root-only__pwf")) "opt-l-mod-prof 'os skips PTW")
+    (xa-o2r2-assert (not (null (xa-o2r2-find-fn (xa-air-mod-funcs lm-o2) "root-only__pwf"))) "opt-l-mod-prof 'o2 emits root-only__pwf")
+    (xa-o2r2-assert (not (null (xa-o2r2-find-fn (xa-air-mod-funcs lm-au) "root-only__pwf"))) "opt-l-mod-prof 'auto emits root-only__pwf")
+    t))
+
+;; Dispatch one Big-O probe by tag `tg` and size `n`.
+(def- xa-o2r2-run-probe (tg (n i64)) -> i64 !io
+  (cond
+    ((eq tg 'rot) (xa-o2r2-bench-bf64-rot n))
+    ((eq tg 'ch) (xa-o2r2-bench-bf64-chain n))
+    ((eq tg 'dm) (xa-o2r2-bench-bf64-diam n))
+    ((eq tg 'uch) (xa-o2r2-bench-ufp-chain n))
+    ((eq tg 'ucalls) (xa-o2r2-bench-ufp-calls n))
+    ((eq tg 'rret) (xa-o2r2-bench-rmv-ret n))
+    ((eq tg 'irej) (xa-o2r2-bench-ipa-rej n 0))
+    (t (xa-o2r2-bench-ipa-hub n))))
+
+;; Return minimum of 3 samples of probe `tg` at size `n` to eliminate single-sample scheduler spikes under host load.
+(def- xa-o2r2-min3 (tg (n i64)) -> i64 !io
+  (let* ((a (xa-o2r2-run-probe tg n)) (b (xa-o2r2-run-probe tg n)) (c (xa-o2r2-run-probe tg n))
+         (m (if (fx< a b) a b)))
+    (if (fx< c m) c m)))
+
+;; CLI entrypoint for R2/R3/R4 pass-level selftests and isolated Big-O probes (`-- all | bench-* <N>`).
+(def xa-o2-r2-pass-selftest-cli () (!io !fs !try !jit)
+  (let* ((args (xa-obj-cli-after-dd (sys-argv)))
+         (mode (if (pairp args) (car args) "all"))
+         (n (if (and (pairp args) (pairp (cdr args))) (int (nth 1 args)) 0)))
+    (cond
+      ((equal mode "bench-bf64-rot") (print (cat "DT_NS:" (str (xa-o2r2-bench-bf64-rot n)))) 0)
+      ((equal mode "bench-bf64-chain") (print (cat "DT_NS:" (str (xa-o2r2-bench-bf64-chain n)))) 0)
+      ((equal mode "bench-bf64-diam") (print (cat "DT_NS:" (str (xa-o2r2-bench-bf64-diam n)))) 0)
+      ((equal mode "bench-ufp-chain") (print (cat "DT_NS:" (str (xa-o2r2-bench-ufp-chain n)))) 0)
+      ((equal mode "bench-ufp-calls") (print (cat "DT_NS:" (str (xa-o2r2-bench-ufp-calls n)))) 0)
+      ((equal mode "bench-rmv-ret") (print (cat "DT_NS:" (str (xa-o2r2-bench-rmv-ret n)))) 0)
+      ((equal mode "bench-ipa-rej") (print (cat "DT_NS:" (str (xa-o2r2-bench-ipa-rej n 0)))) 0)
+      ((equal mode "bench-ipa-rej-inst") (print (cat "DT_NS:" (str (xa-o2r2-bench-ipa-rej n 500)))) 0)
+      ((equal mode "bench-ipa-hub") (print (cat "DT_NS:" (str (xa-o2r2-bench-ipa-hub n)))) 0)
+      (t
+       (let* ((_e (xa-o2r2-check-effects))
+              (_b (xa-o2r2-check-bf64-gfp))
+              (_f (xa-o2r2-check-fmm-gate))
+              (_p (xa-o2r2-check-prof-iso))
+              (_g (xa-o2r2-check-ptw-gates))
+              (r1 (xa-o2r2-min3 'rot 64)) (r4 (xa-o2r2-min3 'rot 256))
+              (c1 (xa-o2r2-min3 'ch 128)) (c4 (xa-o2r2-min3 'ch 512))
+              (d1 (xa-o2r2-min3 'dm 512)) (d4 (xa-o2r2-min3 'dm 2048))
+              (u1 (xa-o2r2-min3 'uch 128)) (u4 (xa-o2r2-min3 'uch 512))
+              (m1 (xa-o2r2-min3 'ucalls 512)) (m4 (xa-o2r2-min3 'ucalls 2048))
+              (w1 (xa-o2r2-min3 'rret 256)) (w4 (xa-o2r2-min3 'rret 1024))
+              (i1 (xa-o2r2-min3 'irej 512)) (i4 (xa-o2r2-min3 'irej 2048))
+              (h1 (xa-o2r2-min3 'ihub 256)) (h4 (xa-o2r2-min3 'ihub 2048))
+              (_i_inst (xa-o2r2-bench-ipa-rej 50 500)))
+         (xa-o2r2-assert (fx<= r4 (fx+ (fx* r1 12) 10000000)) (cat "bf64-rot superlinear: " (str r1) " -> " (str r4)))
+         (xa-o2r2-assert (fx<= c4 (fx+ (fx* c1 10) 10000000)) (cat "bf64-chain superlinear: " (str c1) " -> " (str c4)))
+         (xa-o2r2-assert (fx<= d4 (fx+ (fx* d1 10) 10000000)) (cat "bf64-diam superlinear: " (str d1) " -> " (str d4)))
+         (xa-o2r2-assert (fx<= u4 (fx+ (fx* u1 10) 10000000)) (cat "ufp-chain superlinear: " (str u1) " -> " (str u4)))
+         (xa-o2r2-assert (fx<= m4 (fx+ (fx* m1 10) 10000000)) (cat "ufp-calls superlinear: " (str m1) " -> " (str m4)))
+         (xa-o2r2-assert (fx<= w4 (fx+ (fx* w1 10) 10000000)) (cat "rmv-ret superlinear: " (str w1) " -> " (str w4)))
+         (xa-o2r2-assert (fx<= i4 (fx+ (fx* i1 10) 10000000)) (cat "ipa-rej superlinear: " (str i1) " -> " (str i4)))
+         (xa-o2r2-assert (fx<= h4 (fx+ (fx* h1 20) 10000000)) (cat "ipa-hub superlinear: " (str h1) " -> " (str h4)))
+         (print (cat "O2_R2_SELFTEST_OK: eff+bf64+fmm+profiso+ptw+bigO rot=" (str r1) "/" (str r4) " ch=" (str c1) "/" (str c4)
+                     " dm=" (str d1) "/" (str d4) " uch=" (str u1) "/" (str u4)
+                     " ucalls=" (str m1) "/" (str m4) " rret=" (str w1) "/" (str w4)
+                     " irej=" (str i1) "/" (str i4) " ihub=" (str h1) "/" (str h4)))
+         0)))))

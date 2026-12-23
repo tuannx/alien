@@ -1,0 +1,843 @@
+;;; tests/ml/test_h100_w4a16_pure_aln_cert.aln -- Pure-Alien Wave A H100 W4A16 Certifier & Tamper Suite.
+;;;
+;;; Verifies dual-arch (sm_80 / sm_90a) PTX emission, ordered ABI schemas, same-count ABI mutation
+;;; rejection, exact .reqntid line rejection, Hopper WGMMA fence.proxy.async.shared::cta gating,
+;;; single-writer cutover, canonical H100 scorecard integrity (7/7 WIN, 0 Active WIP), on-disk
+;;; bound-artifact/source/fixture SHA-256 verification, and 64 paired fail-closed negative tamper
+;;; tests (128 runs) on BOTH -Os and -O2 builds of bench/ml/bench_h100_w4a16_collect_pure_aln.aln.
+
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+
+;; ---------------------------------------------------------------------------
+;; Test Harness & Ordered PTX ABI Schema Helpers
+;; ---------------------------------------------------------------------------
+
+;; Fails the test immediately when cond-ok is false.
+(def- assert! ((cond-ok bool) (msg str)) -> bool (!try)
+  (if cond-ok t (error (cat "CERT_TEST_FAIL: " msg))))
+
+;; Extracts the PTX type token from one ".param .<type> <name>" line.
+(def- parse-param-type ((line str)) -> str
+  (let ((idx (s/index-of line ".param ")))
+    (if (fx< idx 0) ""
+      (let* ((rest (s/trim (sub line (fx+ idx 7) (len line))))
+             (sp (s/index-of rest " "))
+             (tok (if (fx< sp 0) rest (sub rest 0 sp))))
+        (if (s/starts-with tok ".") (sub tok 1 (len tok)) tok)))))
+
+;; Collects ordered PTX parameter type tokens from lines inside .visible .entry <name>(..).
+(def- collect-param-types ((ls (list str)) (acc (list str))) -> (list str)
+  (if (null ls) (reverse acc)
+    (let ((ty (parse-param-type (car ls))))
+      (collect-param-types (cdr ls) (if (fx> (len ty) 0) (cons ty acc) acc)))))
+
+;; Extracts ordered comma-separated PTX parameter types for entry name in ptx.
+(def- entry-param-types-csv ((ptx str) (name str)) -> str
+  (let* ((marker (cat ".visible .entry " name "("))
+         (idx (s/index-of ptx marker)))
+    (if (fx< idx 0) ""
+      (let* ((rest (sub ptx (fx+ idx (len marker)) (len ptx)))
+             (end (s/index-of rest ")")))
+        (if (fx< end 0) ""
+          (string-join (collect-param-types (s/split-lines (sub rest 0 end)) nil) ","))))))
+
+;; Verifies every kernel in decoded JSON schema vector matches exact ordered PTX param types.
+(def- verify-schemas-vec! ((ptx str) (v (vec any)) (i i64) (n i64)) -> i64 (!try)
+  (if (fx>= i n) n
+    (let* ((sc (at v i))
+           (nm (at sc 0))
+           (want (at sc 1))
+           (got (entry-param-types-csv ptx nm)))
+      (assert! (equal got want) (cat "PTX ordered ABI mismatch for " nm ": want [" want "] got [" got "]"))
+      (verify-schemas-vec! ptx v (fx+ i 1) n))))
+
+;; ---------------------------------------------------------------------------
+;; Part 1: Dual-Arch PTX Emission, Ordered ABI & .reqntid Mutation, & Cutover
+;; ---------------------------------------------------------------------------
+
+;; Verifies sm_80 (32 prod + 1 trap = 33) and sm_90a (35 prod + 1 trap = 36) PTX emission & mutations.
+(def- test-dual-arch-ptx! () -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((tmp (sh/mktemp-dir "wave_a_ptx"))
+         (drv (cat tmp "/drv_os"))
+         (bc (sh/exec-cmd (list "build/alien" "-Os" "--lib-dir" "lib" "--file"
+                                "bench/ml/bench_h100_w4a16_pure_aln.aln" "--bin" drv) nil)))
+    (assert! (fx= (at bc 0) 0) (cat "driver compile failed: " (at bc 2)))
+    (let ((rc (sh/exec-cmd (list drv "--call" "main" "--" "--mode" "dump-ptx" "--out-dir" tmp) nil)))
+      (assert! (fx= (at rc 0) 0) (cat "dump-ptx failed: " (at rc 2))))
+    (let* ((p80 (read-file (cat tmp "/sm80.ptx")))
+           (p90 (read-file (cat tmp "/sm90a.ptx")))
+           (s80 (cdr (sj/decode (read-file (cat tmp "/sm80_schemas.json")))))
+           (s90 (cdr (sj/decode (read-file (cat tmp "/sm90a_schemas.json"))))))
+      (assert! (s/contains p80 ".version 7.8") "sm_80 missing .version 7.8")
+      (assert! (s/contains p80 ".target sm_80") "sm_80 missing .target sm_80")
+      (assert! (not (s/contains p80 "wgmma.mma_async")) "sm_80 must not contain Hopper wgmma")
+      (assert! (s/contains p90 ".version 8.5") "sm_90a missing .version 8.5")
+      (assert! (s/contains p90 ".target sm_90a") "sm_90a missing .target sm_90a")
+      (assert! (s/contains p90 "wgmma.mma_async.sync.aligned") "sm_90a missing native Hopper wgmma")
+      (assert! (s/contains p90 "fence.proxy.async.shared::cta;") "sm_90a WGMMA missing proxy-async fence")
+      (assert! (not (s/contains p80 ".local")) "sm_80 PTX contains forbidden .local stack")
+      (assert! (not (s/contains p90 ".local")) "sm_90a PTX contains forbidden .local stack")
+      (assert! (s/contains p80 "trap;") "sm_80 PTX missing on-device trap guards")
+      (assert! (s/contains p90 "trap;") "sm_90a PTX missing on-device trap guards")
+      (let* ((ti (s/index-of p90 ".visible .entry k_cta_trap_test_bf16("))
+             (hdr (sub p90 ti (fx+ ti 280))))
+        (assert! (fx>= ti 0) "missing k_cta_trap_test_bf16")
+        (assert! (not (s/contains hdr ".reqntid")) "k_cta_trap_test_bf16 must omit .reqntid"))
+      ;; Same-count ABI mutation negative test: swap first .param .u64 -> .param .s64 in k_swiglu_bf16.
+      (let* ((ki (s/index-of p90 ".visible .entry k_swiglu_bf16("))
+             (pi (fx+ ki (s/index-of (sub p90 ki (len p90)) ".param .u64")))
+             (mut-ptx (cat (sub p90 0 pi) ".param .s64" (sub p90 (fx+ pi 11) (len p90))))
+             (mut-f (cat tmp "/sm90a_abi_mut.ptx")))
+        (write-file mut-f mut-ptx)
+        (let ((mr (sh/exec-cmd (list drv "--call" "main" "--" "--mode" "check-ptx"
+                                     "--ptx-file" mut-f "--target" "sm_90a") nil)))
+          (assert! (not (fx= (at mr 0) 0)) "same-count PTX ABI mutation was NOT rejected")))
+      ;; Exact .reqntid line mutation negative test (M1): ".reqntid 256, 1, 1" -> ".reqntid 256, 1, 10".
+      (let* ((ri (s/index-of p90 ".reqntid 256, 1, 1"))
+             (rmut (cat (sub p90 0 ri) ".reqntid 256, 1, 10" (sub p90 (fx+ ri 18) (len p90))))
+             (rf (cat tmp "/sm90a_reqntid_mut.ptx")))
+        (assert! (fx>= ri 0) "missing .reqntid 256, 1, 1")
+        (write-file rf rmut)
+        (let ((rr (sh/exec-cmd (list drv "--call" "main" "--" "--mode" "check-ptx"
+                                     "--ptx-file" rf "--target" "sm_90a") nil)))
+          (assert! (not (fx= (at rr 0) 0)) "prefix-spoofed .reqntid 256, 1, 10 was NOT rejected")))
+      ;; Duplicate .visible .entry bundle negative test (M4): duplicate entry must fail closed.
+      (let* ((ki (s/index-of p90 ".visible .entry k_swiglu_bf16("))
+             (dup-f (cat tmp "/sm90a_dup.ptx")))
+        (assert! (fx>= ki 0) "missing k_swiglu_bf16 for dup test")
+        (write-file dup-f (cat p90 "\n" (sub p90 ki (len p90))))
+        (let ((dr (sh/exec-cmd (list drv "--call" "main" "--" "--mode" "check-ptx"
+                                     "--ptx-file" dup-f "--target" "sm_90a") nil)))
+          (assert! (and (not (fx= (at dr 0) 0)) (s/contains (cat (at dr 1) (at dr 2)) "duplicate PTX entry:"))
+                   (cat "duplicate PTX entry was NOT rejected cleanly: " (at dr 2)))))
+      ;; Malformed .visible .entry header negative test (M4): missing '(' must fail closed in O(P).
+      (let ((mal-f (cat tmp "/sm90a_mal.ptx")))
+        (write-file mal-f (cat p90 "\n.visible .entry k_broken_hdr_no_paren\n.reg .u32 %r0;\n"))
+        (let ((mr (sh/exec-cmd (list drv "--call" "main" "--" "--mode" "check-ptx"
+                                     "--ptx-file" mal-f "--target" "sm_90a") nil)))
+          (assert! (and (not (fx= (at mr 0) 0)) (s/contains (cat (at mr 1) (at mr 2)) "malformed PTX entry"))
+                   (cat "malformed PTX entry was NOT rejected cleanly: " (at mr 2)))))
+      ;; Unbalanced outer brace negative test (M3): removing outer '}' of k_swiglu_bf16 (which has vector '{}') must fail.
+      (let* ((ki (s/index-of p90 ".visible .entry k_swiglu_bf16("))
+             (nxt (string-find p90 ".visible .entry " (fx+ ki 16)))
+             (end (if (fx< nxt 0) (len p90) nxt))
+             (blk (sub p90 ki end))
+             (cl-pos (s/last-index-of blk "}"))
+             (unbal-f (cat tmp "/sm90a_unbal.ptx")))
+        (assert! (and (fx>= ki 0) (fx>= cl-pos 0)) "missing k_swiglu_bf16 closing brace")
+        (write-file unbal-f (cat (sub p90 0 ki) (sub blk 0 cl-pos) (sub blk (fx+ cl-pos 1) (len blk)) (sub p90 end (len p90))))
+        (let ((ur (sh/exec-cmd (list drv "--call" "main" "--" "--mode" "check-ptx"
+                                     "--ptx-file" unbal-f "--target" "sm_90a") nil)))
+          (assert! (and (not (fx= (at ur 0) 0)) (s/contains (cat (at ur 1) (at ur 2)) "unbalanced braces"))
+                   (cat "unbalanced PTX entry was NOT rejected cleanly: " (at ur 2)))))
+      ;; Conflicting/duplicate .reqntid directive negative test (M3): two .reqntid lines in one header must fail.
+      (let* ((ri (s/index-of p90 ".reqntid 256, 1, 1"))
+             (cfl-f (cat tmp "/sm90a_reqntid_dup.ptx")))
+        (assert! (fx>= ri 0) "missing .reqntid 256, 1, 1 for conflict test")
+        (write-file cfl-f (cat (sub p90 0 ri) ".reqntid 256, 1, 1\n.reqntid 128, 1, 1" (sub p90 (fx+ ri 18) (len p90))))
+        (let ((cr (sh/exec-cmd (list drv "--call" "main" "--" "--mode" "check-ptx"
+                                     "--ptx-file" cfl-f "--target" "sm_90a") nil)))
+          (assert! (and (not (fx= (at cr 0) 0)) (s/contains (cat (at cr 1) (at cr 2)) "PTX reqntid mismatch"))
+                   (cat "conflicting .reqntid directives were NOT rejected cleanly: " (at cr 2)))))
+      ;; Multi-.param single-line injection negative test: extra .param on same line must fail closed.
+      (let* ((pi (s/index-of p90 ".param .u64 p_GU,"))
+             (ep-f (cat tmp "/sm90a_extra_param.ptx")))
+        (assert! (fx>= pi 0) "missing .param .u64 p_GU, for extra-param test")
+        (write-file ep-f (cat (sub p90 0 pi) ".param .u64 p_GU, .param .u64 p_extra," (sub p90 (fx+ pi 17) (len p90))))
+        (let ((er (sh/exec-cmd (list drv "--call" "main" "--" "--mode" "check-ptx"
+                                     "--ptx-file" ep-f "--target" "sm_90a") nil)))
+          (assert! (and (not (fx= (at er 0) 0)) (s/contains (cat (at er 1) (at er 2)) "PTX ordered ABI mismatch"))
+                   (cat "same-line extra .param was NOT rejected cleanly: " (at er 2)))))
+      ;; Block-commented .reqntid negative test: /* .reqntid 256, 1, 1 */ must fail closed.
+      (let* ((ki (s/index-of p90 ".visible .entry k_swiglu_bf16("))
+             (ri (if (fx< ki 0) -1 (string-find p90 ".reqntid 256, 1, 1" ki)))
+             (cm-f (cat tmp "/sm90a_cmt_reqntid.ptx")))
+        (assert! (fx>= ri 0) "missing k_swiglu_bf16 .reqntid for comment test")
+        (write-file cm-f (cat (sub p90 0 ri) "/*\n.reqntid 256, 1, 1\n*/" (sub p90 (fx+ ri 18) (len p90))))
+        (let ((cmr (sh/exec-cmd (list drv "--call" "main" "--" "--mode" "check-ptx"
+                                      "--ptx-file" cm-f "--target" "sm_90a") nil)))
+          (assert! (and (not (fx= (at cmr 0) 0)) (s/contains (cat (at cmr 1) (at cmr 2)) "PTX reqntid mismatch"))
+                   (cat "block-commented .reqntid was NOT rejected cleanly: " (at cmr 2)))))
+      ;; Non-scalar array parameter ABI mutation negative test: p_GU -> p_GU[2] must fail closed.
+      (let* ((pi (s/index-of p90 ".param .u64 p_GU,"))
+             (ar-f (cat tmp "/sm90a_array_param.ptx")))
+        (assert! (fx>= pi 0) "missing .param .u64 p_GU, for array-param test")
+        (write-file ar-f (cat (sub p90 0 pi) ".param .u64 p_GU[2]," (sub p90 (fx+ pi 17) (len p90))))
+        (let ((arr (sh/exec-cmd (list drv "--call" "main" "--" "--mode" "check-ptx"
+                                      "--ptx-file" ar-f "--target" "sm_90a") nil)))
+          (assert! (and (not (fx= (at arr 0) 0)) (s/contains (cat (at arr 1) (at arr 2)) "non-scalar PTX parameter name"))
+                   (cat "array parameter p_GU[2] was NOT rejected cleanly: " (at arr 2)))))
+      ;; Comment-aware delimiter positive tests: harmless comments containing ')', '{', and '.visible .entry' must pass.
+      (let* ((pi (s/index-of p90 ".param .u64 p_GU,"))
+             (p1 (cat (sub p90 0 pi) ".param /* harmless ) */ .u64 p_GU," (sub p90 (fx+ pi 17) (len p90))))
+             (ri (s/index-of p1 ".reqntid 256, 1, 1"))
+             (p2 (cat (sub p1 0 ri) ".reqntid 256, 1, 1\n/* harmless { .visible .entry fake( */\n" (sub p1 (fx+ ri 18) (len p1))))
+             (ok-f (cat tmp "/sm90a_cmt_delims_ok.ptx")))
+        (write-file ok-f p2)
+        (let ((okr (sh/exec-cmd (list drv "--call" "main" "--" "--mode" "check-ptx"
+                                      "--ptx-file" ok-f "--target" "sm_90a") nil)))
+          (assert! (and (fx= (at okr 0) 0) (s/contains (at okr 1) "CHECK_PTX_OK"))
+                   (cat "harmless comments with ), {, .visible .entry failed check-ptx: " (at okr 2)))))
+      (let ((n80 (verify-schemas-vec! p80 s80 0 (len s80)))
+            (n90 (verify-schemas-vec! p90 s90 0 (len s90))))
+        (assert! (fx= n80 33) (cat "expected 33 sm_80 entries (32 prod + 1 trap), got " (str n80)))
+        (assert! (fx= n90 36) (cat "expected 36 sm_90a entries (35 prod + 1 trap), got " (str n90)))
+        (sh/rm-rf tmp)
+        (print (cat "  [PASS] dual-arch ordered PTX ABI schemas: sm_80=" (str n80)
+                    ", sm_90a=" (str n90) " + proxy-async fence + ABI & .reqntid tamper rejected\n"))
+        t))))
+
+;; Checks every one of the 7 Wave A cells in comparisons map for WIN, min_pair > 1.00, disclosures, and parity.
+(def- check-all-7-cells! ((comps any) (cells (list str))) -> bool (!try)
+  (if (null cells) t
+    (let* ((c (car cells))
+           (cm (sj/jget-map comps c (map)))
+           (pm (sj/jget-map cm "parity" (map))))
+      (assert! (equal (sj/jget-str cm "classification" "") "win") (cat c ": classification != win"))
+      (assert! (equal (sj/jget-str cm "classification_vs_strongest" "") "win") (cat c ": strongest != win"))
+      (assert! (sj/jget-bool cm "all_rivals_win" nil) (cat c ": all_rivals_win != true"))
+      (assert! (f64> (sj/jget-f64 cm "speedup_vs_strongest" 0.0) 1.0199) (cat c ": speedup_vs_strongest < 1.02"))
+      (assert! (f64> (sj/jget-f64 cm "min_pair_vs_strongest" 0.0) 1.0) (cat c ": min_pair_vs_strongest <= 1.00"))
+      (assert! (fx> (len (sj/jget-str cm "gemm_backend" "")) 0) (cat c ": missing gemm_backend disclosure"))
+      (assert! (equal (sj/jget-str cm "residual_contract" "") "disjoint_projection_first_bf16_add")
+               (cat c ": residual_contract mismatch"))
+      (assert! (fx> (sj/jget-int cm "workspace_bytes" 0) 0) (cat c ": missing workspace_bytes"))
+      (assert! (fx= (len (sj/jget-str cm "input_sha256" "")) 64) (cat c ": invalid cell input_sha256"))
+      (assert! (f64> (sj/jget-f64 pm "cos" 0.0) 0.995) (cat c ": cos < 0.995"))
+      (assert! (f64< (sj/jget-f64 pm "rel_l2" 1.0) 0.10) (cat c ": rel_l2 > 0.10"))
+      (check-all-7-cells! comps (cdr cells)))))
+
+;; Verifies canonical scorecard JSON and single-writer cutover in bench_h100_batch2.py.
+(def- test-canonical-scorecard-and-cutover! () -> bool (!io !fs-ro !try)
+  (let* ((sc-txt (read-file "bench/ml/results_h100_w4a16_llama3_8b_oss.json"))
+         (b2-txt (read-file "bench/ml/bench_h100_batch2.py"))
+         (dec (sj/decode sc-txt)))
+    (assert! (eq (car dec) 'ok) "canonical scorecard JSON decode failed")
+    (assert! (not (s/contains sc-txt "Active WIP")) "canonical scorecard still contains Active WIP")
+    (assert! (not (s/contains sc-txt "diagnostic_only")) "canonical scorecard contains diagnostic_only")
+    (assert! (not (s/contains sc-txt "+local")) "canonical scorecard contains non-OSS +local suffix")
+    (assert! (not (s/contains sc-txt "+internal")) "canonical scorecard contains non-OSS +internal suffix")
+    (assert! (s/contains b2-txt "results_h100_w4a16_llama3_8b_oss_legacy_batch2.json")
+             "bench_h100_batch2.py missing Wave A single-writer legacy redirect")
+    (let* ((m (cdr dec))
+           (s1 (sj/jget-map m "summary_vs_pytorch_int4pack_cg" (map)))
+           (s2 (sj/jget-map m "summary_vs_pytorch_strongest_cg" (map)))
+           (sa (sj/jget-map m "summary_vs_all_rivals" (map)))
+           (prov (sj/jget-map m "provenance" (map)))
+           (comps (sj/jget-map m "comparisons" (map))))
+      (assert! (fx= (sj/jget-int m "schema_version" 0) 1) "schema_version != 1")
+      (assert! (equal (sj/jget-str m "suite" "") "h100_w4a16_llama3_8b_oss") "suite mismatch")
+      (assert! (equal (sj/jget-str m "kernel_location" "") "benchmark_local_kernels") "kernel_location mismatch")
+      (assert! (s/contains (sj/jget-str m "baselines_note" "") "pos = 0") "baselines_note missing pos = 0 disclosure")
+      (assert! (fx= (sj/jget-int s1 "win" 0) 7) "int4pack win != 7")
+      (assert! (fx= (sj/jget-int s1 "tie" -1) 0) "int4pack tie != 0")
+      (assert! (fx= (sj/jget-int s1 "loss" -1) 0) "int4pack loss != 0")
+      (assert! (fx= (sj/jget-int s2 "win" 0) 7) "strongest win != 7")
+      (assert! (fx= (sj/jget-int s2 "tie" -1) 0) "strongest tie != 0")
+      (assert! (fx= (sj/jget-int s2 "loss" -1) 0) "strongest loss != 0")
+      (assert! (fx= (sj/jget-int sa "win" 0) 7) "all_rivals win != 7")
+      (assert! (fx= (sj/jget-int sa "non_win" -1) 0) "all_rivals non_win != 0")
+      (assert! (not (sj/jget-bool prov "dirty_tree" t)) "dirty_tree must be false")
+      (assert! (sj/jget-bool prov "artifacts_disk_verified" nil) "artifacts_disk_verified must be true")
+      (assert! (sj/jget-bool prov "fixtures_disk_verified" nil) "fixtures_disk_verified must be true")
+      (assert! (fx= (len (sj/jget-str prov "code_commit" "")) 40) "code_commit must be 40-char git SHA")
+      (assert! (fx= (len (sj/jget-str prov "source_tree_sha256" "")) 64) "invalid source_tree_sha256")
+      (assert! (fx= (len (sj/jget-str prov "driver_elf_sha256" "")) 64) "invalid driver_elf_sha256")
+      (assert! (fx= (len (sj/jget-str prov "rt_elf_sha256" "")) 64) "invalid rt_elf_sha256")
+      (assert! (fx= (len (sj/jget-str prov "rival_script_sha256" "")) 64) "invalid rival_script_sha256")
+      (assert! (fx= (len (sj/jget-str prov "sm80_ptx_sha256" "")) 64) "invalid sm80_ptx_sha256")
+      (assert! (fx= (len (sj/jget-str prov "sm90a_ptx_sha256" "")) 64) "invalid sm90a_ptx_sha256")
+      (assert! (fx= (len (sj/jget-str prov "ptx_sha256" "")) 64) "invalid ptx_sha256")
+      (assert! (fx= (len (sj/jget-str prov "pinned_gpu_uuid_sha256" "")) 64) "invalid gpu uuid sha256")
+      (check-all-7-cells! comps (list "decode_b1" "decode_b4" "decode_b8" "decode_b16" "decode_b32" "prefill_s128" "prefill_s512"))
+      (print "  [PASS] canonical H100 scorecard (7/7 WIN, 0 Active WIP) + provenance + single-writer cutover\n")
+      t)))
+
+;; ---------------------------------------------------------------------------
+;; Part 2: Sparse Fixture & Bound-Artifact Builder + 50 Fail-Closed Tamper Tests
+;; ---------------------------------------------------------------------------
+
+;; Formats 2-digit zero-padded layer index.
+(def- pad2 ((i i64)) -> str (if (fx< i 10) (cat "0" (str i)) (str i)))
+
+;; Returns the exact SHA-256 hex digest of an all-zero file of byte size n.
+(def- zero-sha ((n i64)) -> str (!try)
+  (cond
+    ((fx= n 8192)     "9f1dcbc35c350d6027f98be0f5c8b43b42ca52b7604459c0c42be3aa88913d47")
+    ((fx= n 32768)    "c35020473aed1b4642cd726cad727b63fff2824ad68cedd7ffb73c7cbd890479")
+    ((fx= n 65536)    "de2f256064a0af797747c2b97505dc0b9f3df0de4f489eac731c23ae9ca9cc31")
+    ((fx= n 131072)   "fa43239bcee7b97ca62f007cc68487560a39e19f74f3dde7486db3f98df8e471")
+    ((fx= n 262144)   "8a39d2abd3999ab73c34db2476849cddf303ce389b35826850f9a700589b4a90")
+    ((fx= n 393216)   "a6619f482fee91a315f76cdcd8705d39b6ce11077c435ccc696142e130c27762")
+    ((fx= n 524288)   "07854d2fef297a06ba81685e660c332de36d5d18d546927d30daad6d7fda1541")
+    ((fx= n 917504)   "b527dab94f6bf43c3ccbea0f804d18604204064047f4efa0f7b6d859c2d706eb")
+    ((fx= n 1048576)  "30e14955ebf1352266dc2ff8067e68104607e750abb9d3b36582b8af909fcb58")
+    ((fx= n 1835008)  "c55ab05d6d767c58e086c8583da4337a08ac85278d36b82644ee1d03064318db")
+    ((fx= n 2097152)  "5647f05ec18958947d32874eeb788fa396a05d0bab7c1b71f112ceb7e9b31eee")
+    ((fx= n 4194304)  "bb9f8df61474d25e71fa00722318cd387396ca1736605e1248821cc0de3d3af8")
+    ((fx= n 8388608)  "2daeb1f36095b44b318410b3f4e8b5d989dcc7bb023d1426c492dab0a3053e74")
+    ((fx= n 12582912) "cfadd44a103cbd6d5726fa07b27d7aad2f67ed3930ff96901c486a5beaf7e723")
+    ((fx= n 29360128) "f8280c81b347b01405277bf9e8bf0685ae8be863ff104797c65b7169f8203fd2")
+    ((fx= n 58720256) "8afcb7e7189ce4d112fd245eaa60c3cfcf5a5d5e1d6bf4eb85941d73ef8cfbd5")
+    (t (error (cat "unknown zero-sha size: " (str n))))))
+
+;; Tail-recursively pushes n copies of (lo, hi) BF16 bytes into strbuf out.
+(def- make-bf16-loop ((i i64) (n i64) (lo i64) (hi i64) (out !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str out)
+    (make-bf16-loop (fx+ i 1) n lo hi (strbuf-push-byte! (strbuf-push-byte! out lo) hi))))
+
+;; Builds a constant BF16 byte string of n elements with exact 16-bit pattern (lo, hi).
+(def- make-bf16-bytes ((n i64) (lo i64) (hi i64)) -> str
+  (make-bf16-loop 0 n lo hi (strbuf-new (fx* n 2))))
+
+;; Appends canonical layer input manifest lines (using exact zero-file SHA-256) for layers [i .. 31].
+(def- mk-manifest-layers ((i i64) (m i64) (is-dec bool) (acc (list str))) -> (list str) (!try)
+  (if (fx>= i 32) (reverse acc)
+    (let* ((lp (pad2 i))
+           (kv-n (fx* (fx* (fx* (fx* m 8) 64) 128) 2))
+           (kv-b (str kv-n))
+           (a1 (cons (cat "l" lp "_dn_s.bin 917504 " (zero-sha 917504))
+                (cons (cat "l" lp "_dn_w.bin 29360128 " (zero-sha 29360128))
+                 (cons (cat "l" lp "_gu_s.bin 1835008 " (zero-sha 1835008))
+                  (cons (cat "l" lp "_gu_w.bin 58720256 " (zero-sha 58720256))
+                   (cons (cat "l" lp "_wo_s.bin 262144 " (zero-sha 262144))
+                    (cons (cat "l" lp "_wo_w.bin 8388608 " (zero-sha 8388608))
+                     (cons (cat "l" lp "_qkv_s.bin 393216 " (zero-sha 393216))
+                      (cons (cat "l" lp "_qkv_w.bin 12582912 " (zero-sha 12582912))
+                       (cons (cat "l" lp "_mn.bin 8192 " (zero-sha 8192))
+                        (cons (cat "l" lp "_an.bin 8192 " (zero-sha 8192)) acc)))))))))))
+           (a2 (if is-dec (cons (cat "vc_l" lp ".bin " kv-b " " (zero-sha kv-n))
+                           (cons (cat "kc_l" lp ".bin " kv-b " " (zero-sha kv-n)) a1)) a1)))
+      (mk-manifest-layers (fx+ i 1) m is-dec a2))))
+
+;; Builds canonical synthetic input manifest text matching exact sparse fixture digests.
+(def- mk-input-manifest ((m i64) (is-dec bool)) -> str (!try)
+  (let* ((x0-n (fx* (fx* m 4096) 2))
+         (hdr (list (cat "cos.bin 524288 " (zero-sha 524288))
+                    (cat "sin.bin 524288 " (zero-sha 524288))
+                    (cat "x0.bin " (str x0-n) " " (zero-sha x0-n))))
+         (all (append hdr (mk-manifest-layers 0 m is-dec nil))))
+    (cat (string-join all "\n") "\n")))
+
+;; Creates a zero-disk-block sparse Llama-3-8B fixture tree under fdir via POSIX truncate.
+(def- create-sparse-fixtures! ((fdir str)) -> bool (!exec !try)
+  (let* ((sh-cmd
+           (cat "set -eu; D=\"" fdir "\"; mkdir -p \"$D/weights\" "
+                "\"$D/decode_b1\" \"$D/decode_b4\" \"$D/decode_b8\" \"$D/decode_b16\" \"$D/decode_b32\" "
+                "\"$D/prefill_s128\" \"$D/prefill_s512\"; "
+                "truncate -s 524288 \"$D/cos.bin\" \"$D/sin.bin\"; "
+                "for i in $(seq -w 0 31); do "
+                "  truncate -s 8192 \"$D/weights/l${i}_an.bin\" \"$D/weights/l${i}_mn.bin\"; "
+                "  truncate -s 12582912 \"$D/weights/l${i}_qkv_w.bin\"; truncate -s 393216 \"$D/weights/l${i}_qkv_s.bin\"; "
+                "  truncate -s 8388608 \"$D/weights/l${i}_wo_w.bin\"; truncate -s 262144 \"$D/weights/l${i}_wo_s.bin\"; "
+                "  truncate -s 58720256 \"$D/weights/l${i}_gu_w.bin\"; truncate -s 1835008 \"$D/weights/l${i}_gu_s.bin\"; "
+                "  truncate -s 29360128 \"$D/weights/l${i}_dn_w.bin\"; truncate -s 917504 \"$D/weights/l${i}_dn_s.bin\"; "
+                "done; "
+                "for pair in decode_b1:1 decode_b4:4 decode_b8:8 decode_b16:16 decode_b32:32; do "
+                "  c=${pair%:*}; m=${pair#*:}; x=$((m*4096*2)); kv=$((m*8*64*128*2)); "
+                "  truncate -s $x \"$D/$c/x0.bin\"; "
+                "  for i in $(seq -w 0 31); do truncate -s $kv \"$D/$c/kc_l${i}.bin\" \"$D/$c/vc_l${i}.bin\"; done; "
+                "done; "
+                "truncate -s 1048576 \"$D/prefill_s128/x0.bin\"; truncate -s 4194304 \"$D/prefill_s512/x0.bin\""))
+         (r (sh/exec-cmd (list "/bin/sh" "-c" sh-cmd) nil)))
+    (assert! (fx= (at r 0) 0) (cat "sparse fixture setup failed: " (at r 2))) t))
+
+;; Formats one synthetic Alien raw JSON record.
+(def- mk-aln-json ((cell str) (m i64) (rep i64) (t0 i64) (t1 i64) (ms str)
+                   (in-sha str) (out-sha str) (out-bin str) (gbk str) (p90-sha str)) -> str
+  (let ((rcon "disjoint_projection_first_bf16_add"))
+    (cat "{\n"
+         "  \"cell\": \"" cell "\", \"nl\": 32, \"m\": " (str m) ", \"pos\": 0, \"repeat\": " (str rep) ",\n"
+         "  \"l2_evict_bytes\": 268435456, \"backend\": \"cuda\", \"gemm_backend\": \"" gbk "\",\n"
+         "  \"residual_contract\": \"" rcon "\", \"workspace_bytes\": 1048576,\n"
+         "  \"mock\": false, \"kernel_location\": \"benchmark_local_kernels\", \"graphed\": true,\n"
+         "  \"poisoned_replay_verified\": true, \"device_name\": \"NVIDIA_H100\", \"sm_arch\": \"sm_90\",\n"
+         "  \"ptx_target\": \"sm_90a\", \"ptx_sha256\": \"" p90-sha "\",\n"
+         "  \"pinned_gpu_uuid_sha256\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\n"
+         "  \"input_sha256\": \"" in-sha "\", \"output_sha256\": \"" out-sha "\",\n"
+         "  \"output_bin\": \"" out-bin "\", \"tf32_disabled_ack\": true, \"active_handles\": 0,\n"
+         "  \"t_start_ns\": " (str t0) ", \"t_end_ns\": " (str t1) ",\n"
+         "  \"reps_ms\": [" ms ", " ms ", " ms ", " ms ", " ms ", " ms ", " ms ", " ms "]\n"
+         "}\n")))
+
+;; Formats one synthetic PyTorch raw JSON record with verbatim public PyPI versions.
+(def- mk-pt-json ((cell str) (arm str) (m i64) (rep i64) (t0 i64) (t1 i64) (ms str)
+                  (in-sha str) (out-sha str) (out-bin str)) -> str
+  (cat "{\n"
+       "  \"cell\": \"" cell "\", \"arm\": \"" arm "\", \"nl\": 32, \"m\": " (str m) ", \"pos\": 0, \"repeat\": " (str rep) ",\n"
+       "  \"l2_evict_bytes\": 268435456, \"graphed\": true, \"poisoned_replay_verified\": true,\n"
+       "  \"device_name\": \"NVIDIA H100\", \"pytorch_version\": \"2.11.0+cu128\", \"cuda_version\": \"12.8\",\n"
+       "  \"triton_version\": \"3.6.0\",\n"
+       "  \"pinned_gpu_uuid_sha256\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\n"
+       "  \"input_sha256\": \"" in-sha "\", \"output_sha256\": \"" out-sha "\",\n"
+       "  \"output_bin\": \"" out-bin "\", \"tf32_disabled_ack\": true,\n"
+       "  \"t_start_ns\": " (str t0) ", \"t_end_ns\": " (str t1) ",\n"
+       "  \"reps_ms\": [" ms ", " ms ", " ms ", " ms ", " ms ", " ms ", " ms ", " ms "]\n"
+       "}\n"))
+
+;; Writes one pair (exact A-B / B-A / A-B schedule on both sp1 & sp2) and returns manifest pair JSON.
+(def- write-syn-pair! ((dir str) (cell str) (m i64) (rep i64) (arm2 str) (gbk str) (p90-sha str) (p i64)
+                       (in-sha str) (out-sha str) (ybin str)) -> str (!fs !try)
+  (let* ((ord (if (fx= p 1) "B-A" "A-B"))
+         (tb (fx+ 1000000000000 (fx* p 10000000000)))
+         (a1t0 (if (equal ord "A-B") tb (fx+ tb 2000000000)))
+         (p1t0 (if (equal ord "A-B") (fx+ tb 2000000000) tb))
+         (a2t0 (if (equal ord "A-B") (fx+ tb 4000000000) (fx+ tb 6000000000)))
+         (p2t0 (if (equal ord "A-B") (fx+ tb 6000000000) (fx+ tb 4000000000)))
+         (pf (cat cell "_p" (str p))))
+    (write-file (cat dir "/" pf "_sp1_aln.json")
+                (mk-aln-json cell m rep a1t0 (fx+ a1t0 1000000000) "2.500000" in-sha out-sha ybin gbk p90-sha))
+    (write-file (cat dir "/" pf "_sp1_pt.json")
+                (mk-pt-json cell "pytorch_int4pack_cg" m rep p1t0 (fx+ p1t0 1000000000) "3.500000" in-sha out-sha ybin))
+    (write-file (cat dir "/" pf "_sp2_aln.json")
+                (mk-aln-json cell m rep a2t0 (fx+ a2t0 1000000000) "2.500000" in-sha out-sha ybin gbk p90-sha))
+    (write-file (cat dir "/" pf "_sp2_pt.json")
+                (mk-pt-json cell arm2 m rep p2t0 (fx+ p2t0 1000000000) "3.000000" in-sha out-sha ybin))
+    (cat "{\"pair_index\": " (str p)
+         ", \"subpair_1\": {\"pair_order\": \"" ord "\", \"aln_json\": \"" pf "_sp1_aln.json\", \"pt_json\": \"" pf "_sp1_pt.json\"}"
+         ", \"subpair_2\": {\"pair_order\": \"" ord "\", \"aln_json\": \"" pf "_sp2_aln.json\", \"pt_json\": \"" pf "_sp2_pt.json\"}}")))
+
+;; Writes all 3 pairs, canonical input manifest, and shared BF16 output binary for one synthetic cell.
+(def- write-syn-cell! ((dir str) (p90-sha str) (spec (list any))) -> str (!fs !try)
+  (let* ((cell (nth 0 spec)) (is-dec (nth 1 spec)) (m (nth 2 spec))
+         (rep (if is-dec 2 1))
+         (arm2 (if is-dec "pytorch_int4pack_compile_cg" "pytorch_pure_dequant_mm_cg"))
+         (gbk (cond ((fx= m 1) "pure_aln_ptx_w4_bf16x2_16term_k32_to_fp32")
+                    (is-dec "pure_aln_ptx_w4")
+                    ((fx= m 128) "pure_aln_ptx_sm90a_wgmma_m128n128_plus_splitk")
+                    (t "pure_aln_ptx_w4_l2_chunked_dequant_cublaslt_bf16")))
+         (raw (make-bf16-bytes (fx* m 4096) 128 63))
+         (ybin (cat cell "_y.bin"))
+         (osha (s/bytes-to-hex (sha256 raw)))
+         (im-f (cat cell "_input_manifest.txt"))
+         (im-txt (mk-input-manifest m is-dec))
+         (isha (s/bytes-to-hex (sha256 im-txt))))
+    (write-file (cat dir "/" ybin) raw)
+    (write-file (cat dir "/" im-f) im-txt)
+    (let ((p0 (write-syn-pair! dir cell m rep arm2 gbk p90-sha 0 isha osha ybin))
+          (p1 (write-syn-pair! dir cell m rep arm2 gbk p90-sha 1 isha osha ybin))
+          (p2 (write-syn-pair! dir cell m rep arm2 gbk p90-sha 2 isha osha ybin)))
+      (cat "\"" cell "\": {\"input_manifest\": \"" im-f "\", \"pairs\": [" p0 ", " p1 ", " p2 "]}"))))
+
+;; Tail-recursively writes all synthetic cells in specs and collects manifest entries.
+(def- write-syn-cells! ((dir str) (p90-sha str) (specs (list any)) (acc (list str))) -> (list str) (!fs !try)
+  (if (null specs) (reverse acc)
+    (write-syn-cells! dir p90-sha (cdr specs) (cons (write-syn-cell! dir p90-sha (car specs)) acc))))
+
+;; Hashes required repo source files into canonical "<rel_path> <sha256>" lines.
+(def- mk-source-manifest-lines ((files (list str)) (acc (list str))) -> (list str) (!fs-ro !try)
+  (if (null files) (reverse acc)
+    (let* ((rel (car files))
+           (dig (s/bytes-to-hex (sha256 (read-file rel)))))
+      (mk-source-manifest-lines (cdr files) (cons (cat rel " " dig) acc)))))
+
+;; Writes a complete valid 7-cell synthetic dataset + real bound artifacts in dir.
+(def- write-syn-dataset! ((dir str)) -> (list str) (!fs !fs-ro !try)
+  (let* ((drv-b "SYNTHETIC_DRIVER_ELF_V3")
+         (rt-b "SYNTHETIC_RT_ELF_V3")
+         (riv-b "SYNTHETIC_RIVAL_PY_V3")
+         (p80-b "SYNTHETIC_SM80_PTX_V3")
+         (p90-b "SYNTHETIC_SM90A_PTX_V3")
+         (drv-sha (s/bytes-to-hex (sha256 drv-b)))
+         (rt-sha (s/bytes-to-hex (sha256 rt-b)))
+         (riv-sha (s/bytes-to-hex (sha256 riv-b)))
+         (p80-sha (s/bytes-to-hex (sha256 p80-b)))
+         (p90-sha (s/bytes-to-hex (sha256 p90-b)))
+         (sfiles (list "bench/ml/cuda_h100_w4a16_ptx.aln"
+                       "bench/ml/cuda_h100_w4a16_gemm_ptx.aln"
+                       "bench/ml/cuda_h100_w4a16_splitk_ptx.aln"
+                       "bench/ml/cuda_h100_w4a16_hbm3_ptx.aln"
+                       "bench/ml/cuda_h100_w4a16_wgmma_ptx.aln"
+                       "bench/ml/bench_h100_w4a16_pure_aln.aln"
+                       "bench/ml/bench_h100_w4a16_pt_ref.py"
+                       "bench/ml/bench_h100_w4a16_collect_pure_aln.aln"
+                       "tests/ml/test_h100_w4a16_pure_aln_cert.aln"))
+         (sm-txt (cat (string-join (mk-source-manifest-lines sfiles nil) "\n") "\n"))
+         (src-sha (s/bytes-to-hex (sha256 sm-txt)))
+         (specs (list (list "decode_b1" t 1) (list "decode_b4" t 4) (list "decode_b8" t 8)
+                      (list "decode_b16" t 16) (list "decode_b32" t 32)
+                      (list "prefill_s128" nil 128) (list "prefill_s512" nil 512))))
+    (write-file (cat dir "/bound_driver.elf") drv-b)
+    (write-file (cat dir "/bound_rt.elf") rt-b)
+    (write-file (cat dir "/bound_rival.py") riv-b)
+    (write-file (cat dir "/bound_sm80.ptx") p80-b)
+    (write-file (cat dir "/bound_sm90a.ptx") p90-b)
+    (write-file (cat dir "/bound_source_manifest.txt") sm-txt)
+    (let* ((cs (write-syn-cells! dir p90-sha specs nil))
+           (man (cat "{\"base_commit\": \"7452857871d77506e46b415b4d4544e4bb1a90f3\", "
+                     "\"code_commit\": \"08859a9f96bf109762174ee526802f58892f03e5\", "
+                     "\"dirty_tree\": false, "
+                     "\"source_tree_sha256\": \"" src-sha "\", "
+                     "\"driver_elf_sha256\": \"" drv-sha "\", "
+                     "\"rt_elf_sha256\": \"" rt-sha "\", "
+                     "\"rival_script_sha256\": \"" riv-sha "\", "
+                     "\"sm80_ptx_sha256\": \"" p80-sha "\", "
+                     "\"sm90a_ptx_sha256\": \"" p90-sha "\", "
+                     "\"bound_artifacts\": {"
+                     "\"driver_elf_file\": \"bound_driver.elf\", "
+                     "\"rt_elf_file\": \"bound_rt.elf\", "
+                     "\"rival_script_file\": \"bound_rival.py\", "
+                     "\"sm80_ptx_file\": \"bound_sm80.ptx\", "
+                     "\"sm90a_ptx_file\": \"bound_sm90a.ptx\", "
+                     "\"source_manifest_file\": \"bound_source_manifest.txt\"}, "
+                     "\"python_version\": \"3.14.2\", \"cells\": {" (string-join cs ", ") "}}\n")))
+      (write-file (cat dir "/manifest.json") man)
+      (list src-sha drv-sha rt-sha riv-sha p80-sha p90-sha))))
+
+;; Runs collector ELF binary on dir with repo-root and fixtures-dir and returns (rc stdout stderr).
+(def- run-col! ((bin str) (dir str) (repo str) (fdir str) (out str)) -> (vec any) (!exec)
+  (sh/exec-cmd (list bin "--call" "main" "--" "--raw-dir" dir "--repo-root" repo
+                     "--fixtures-dir" fdir "--out" out) nil))
+
+;; Copies base-dir, mutates rel, and asserts BOTH -Os and -O2 collector builds reject with COLLECT_FAIL.
+(def- assert-tamper-both! ((bin-os str) (bin-o2 str) (base-dir str) (fdir str) (tmp-root str)
+                           (name str) (rel str) (old-s str) (new-s str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((wdir (cat tmp-root "/t_" name))
+         (_cp (sh/exec-cmd (list "cp" "-r" base-dir wdir) nil))
+         (fpath (cat wdir "/" rel))
+         (orig (read-file fpath))
+         (mut (s/replace-all orig old-s new-s)))
+    (assert! (not (equal orig mut)) (cat "tamper setup no-op for " name))
+    (write-file fpath mut)
+    (let ((r1 (run-col! bin-os wdir "." fdir (cat tmp-root "/out_os_" name ".json")))
+          (r2 (run-col! bin-o2 wdir "." fdir (cat tmp-root "/out_o2_" name ".json"))))
+      (sh/rm-rf wdir)
+      (assert! (not (fx= (at r1 0) 0)) (cat "TAMPER NOT REJECTED (-Os): " name))
+      (assert! (not (fx= (at r2 0) 0)) (cat "TAMPER NOT REJECTED (-O2): " name))
+      (assert! (s/contains (cat (at r1 1) (at r1 2)) "COLLECT_FAIL") (cat "missing COLLECT_FAIL (-Os): " name))
+      (assert! (s/contains (cat (at r2 1) (at r2 2)) "COLLECT_FAIL") (cat "missing COLLECT_FAIL (-O2): " name))
+      t)))
+
+;; Runs first half (cases 02..24) of text-replacement negative tamper suite on both -Os and -O2.
+(def- run-tamper-batch-a! ((bos str) (bo2 str) (base str) (fdir str) (tmp str) (p90-sha str)) -> bool (!io !fs !fs-ro !exec !try)
+  (assert-tamper-both! bos bo2 base fdir tmp "02_missing_cell" "manifest.json" "\"decode_b1\":" "\"decode_b99\":")
+  (assert-tamper-both! bos bo2 base fdir tmp "03_extra_cell" "manifest.json" "\"cells\": {" "\"cells\": {\"extra_cell\": {}, ")
+  (assert-tamper-both! bos bo2 base fdir tmp "04_two_pairs" "manifest.json" ", {\"pair_index\": 2, \"subpair_1\": {\"pair_order\": \"A-B\", \"aln_json\": \"decode_b1_p2_sp1_aln.json\", \"pt_json\": \"decode_b1_p2_sp1_pt.json\"}, \"subpair_2\": {\"pair_order\": \"A-B\", \"aln_json\": \"decode_b1_p2_sp2_aln.json\", \"pt_json\": \"decode_b1_p2_sp2_pt.json\"}}" "")
+  (assert-tamper-both! bos bo2 base fdir tmp "05_wrong_pair1_order" "manifest.json" "\"pair_order\": \"B-A\", \"aln_json\": \"decode_b1_p1_sp1_aln.json\"" "\"pair_order\": \"A-B\", \"aln_json\": \"decode_b1_p1_sp1_aln.json\"")
+  (assert-tamper-both! bos bo2 base fdir tmp "06_reversed_sp2_order" "manifest.json" "\"pair_order\": \"A-B\", \"aln_json\": \"decode_b1_p0_sp2_aln.json\"" "\"pair_order\": \"B-A\", \"aln_json\": \"decode_b1_p0_sp2_aln.json\"")
+  (assert-tamper-both! bos bo2 base fdir tmp "07_ab_overlap" "decode_b1_p0_sp1_aln.json" "1001000000000" "1003000000000")
+  (assert-tamper-both! bos bo2 base fdir tmp "08_ba_overlap" "decode_b1_p1_sp1_pt.json" "1011000000000" "1013000000000")
+  (assert-tamper-both! bos bo2 base fdir tmp "09_outer_overlap" "decode_b1_p1_sp1_pt.json" "1010000000000" "1005000000000")
+  (assert-tamper-both! bos bo2 base fdir tmp "10_sp1_sp2_overlap" "decode_b1_p0_sp2_aln.json" "1004000000000" "1002500000000")
+  (assert-tamper-both! bos bo2 base fdir tmp "11_gap_gt_120s" "decode_b1_p0_sp1_pt.json" "1002000000000, \"t_end_ns\": 1003000000000" "1200000000000, \"t_end_ns\": 1201000000000")
+  (assert-tamper-both! bos bo2 base fdir tmp "12_bad_span" "decode_b1_p0_sp1_aln.json" "1001000000000" "1000000000000")
+  (assert-tamper-both! bos bo2 base fdir tmp "13_cross_gpu_uuid" "decode_b1_p0_sp1_pt.json" "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
+  (assert-tamper-both! bos bo2 base fdir tmp "14_bad_uuid_hex" "decode_b1_p0_sp1_aln.json" "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "not_a_valid_sha256")
+  (assert-tamper-both! bos bo2 base fdir tmp "15_non_h100" "decode_b1_p0_sp1_aln.json" "NVIDIA_H100" "NVIDIA_A100")
+  (assert-tamper-both! bos bo2 base fdir tmp "16_non_sm90" "decode_b1_p0_sp1_aln.json" "\"sm_90\"" "\"sm_80\"")
+  (assert-tamper-both! bos bo2 base fdir tmp "17_ptx_sha_drift" "decode_b1_p0_sp2_aln.json" p90-sha "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")
+  (assert-tamper-both! bos bo2 base fdir tmp "18_mock_true" "decode_b1_p0_sp1_aln.json" "\"mock\": false" "\"mock\": true")
+  (assert-tamper-both! bos bo2 base fdir tmp "19_non_cuda_backend" "decode_b1_p0_sp1_aln.json" "\"backend\": \"cuda\"" "\"backend\": \"cpu\"")
+  (assert-tamper-both! bos bo2 base fdir tmp "20_bad_kernel_loc" "decode_b1_p0_sp1_aln.json" "benchmark_local_kernels" "unknown_loc")
+  (assert-tamper-both! bos bo2 base fdir tmp "21_handle_leak" "decode_b1_p0_sp1_aln.json" "\"active_handles\": 0" "\"active_handles\": 1")
+  (assert-tamper-both! bos bo2 base fdir tmp "22_tf32_not_ack" "decode_b1_p0_sp1_aln.json" "\"tf32_disabled_ack\": true" "\"tf32_disabled_ack\": false")
+  (assert-tamper-both! bos bo2 base fdir tmp "23_bad_l2_evict" "decode_b1_p0_sp1_aln.json" "268435456" "134217728")
+  (assert-tamper-both! bos bo2 base fdir tmp "24_bad_rep_zero" "decode_b1_p0_sp1_aln.json" "2.500000, 2.500000" "0.000000, 2.500000")
+  t)
+
+;; Runs second half (cases 25..38 + 45..47: real-64-hex artifact mismatches, versions, paths) on -Os & -O2.
+(def- run-tamper-batch-b! ((bos str) (bo2 str) (base str) (fdir str) (tmp str) (shas (list str))) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((bad64 "0000000000000000000000000000000000000000000000000000000000000000")
+         (pt-m (cdr (sj/decode (read-file (cat base "/decode_b1_p0_sp1_pt.json")))))
+         (aln-m (cdr (sj/decode (read-file (cat base "/decode_b1_p0_sp1_aln.json")))))
+         (real-in64 (sj/jget-str pt-m "input_sha256" ""))
+         (real-out64 (sj/jget-str aln-m "output_sha256" "")))
+    ;; Valid-64-hex WRONG SHA-256 digests so Alien-vs-PyTorch input check & on-disk output check fire directly (L5).
+    (assert-tamper-both! bos bo2 base fdir tmp "25_input_sha_diff" "decode_b1_p0_sp1_pt.json" real-in64 bad64)
+    (assert-tamper-both! bos bo2 base fdir tmp "26_output_sha_tamper" "decode_b1_p0_sp1_aln.json" real-out64 bad64)
+    (assert-tamper-both! bos bo2 base fdir tmp "27_dirty_tree_true" "manifest.json" "\"dirty_tree\": false" "\"dirty_tree\": true")
+    (assert-tamper-both! bos bo2 base fdir tmp "28_branch_as_commit" "manifest.json" "08859a9f96bf109762174ee526802f58892f03e5" "main-branch-name")
+    ;; Valid-64-hex WRONG SHA-256 digests against real bound artifact files on disk (H1).
+    (assert-tamper-both! bos bo2 base fdir tmp "29_wrong_src_sha64" "manifest.json" (nth 0 shas) bad64)
+    (assert-tamper-both! bos bo2 base fdir tmp "30_wrong_drv_sha64" "manifest.json" (nth 1 shas) bad64)
+    (assert-tamper-both! bos bo2 base fdir tmp "31_wrong_rt_sha64" "manifest.json" (nth 2 shas) bad64)
+    (assert-tamper-both! bos bo2 base fdir tmp "32_wrong_rival_sha64" "manifest.json" (nth 3 shas) bad64)
+    (assert-tamper-both! bos bo2 base fdir tmp "33_wrong_sm80_sha64" "manifest.json" (nth 4 shas) bad64)
+    (assert-tamper-both! bos bo2 base fdir tmp "33b_wrong_sm90a_sha64" "manifest.json" (nth 5 shas) bad64)
+    (assert-tamper-both! bos bo2 base fdir tmp "34_path_traversal_json" "manifest.json" "decode_b1_p0_sp1_aln.json" "../decode_b1_p0_sp1_aln.json")
+    (assert-tamper-both! bos bo2 base fdir tmp "35_path_traversal_im" "manifest.json" "decode_b1_input_manifest.txt" "../decode_b1_input_manifest.txt")
+    (assert-tamper-both! bos bo2 base fdir tmp "36_im_size_tamper" "decode_b1_input_manifest.txt" "cos.bin 524288" "cos.bin 524280")
+    (assert-tamper-both! bos bo2 base fdir tmp "37_non_oss_torch_local" "decode_b1_p0_sp1_pt.json" "\"2.11.0+cu128\"" "\"2.11.0+local\"")
+    (assert-tamper-both! bos bo2 base fdir tmp "38_bad_residual_contract" "decode_b1_p0_sp1_aln.json" "disjoint_projection_first_bf16_add" "aliased_fp32_accum")
+    (assert-tamper-both! bos bo2 base fdir tmp "45_non_oss_triton_internal" "decode_b1_p0_sp1_pt.json" "\"3.6.0\"" "\"3.10.0+internal\"")
+    (assert-tamper-both! bos bo2 base fdir tmp "46_bad_torch_empty_cu" "decode_b1_p0_sp1_pt.json" "\"2.11.0+cu128\"" "\"2.11.0+cu\"")
+    (assert-tamper-both! bos bo2 base fdir tmp "47_non_oss_cuda_custom" "decode_b1_p0_sp1_pt.json" "\"12.8\"" "\"12.8+custom\"")
+    t))
+
+;; Runs binary parity, fixture-byte tamper, source-file tamper, diagnostic guard, & non-strongest-arm tests.
+(def- run-tamper-special! ((bos str) (bo2 str) (base str) (fdir str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
+  ;; 39. Non-finite BF16 (NaN = 0x7FC0) with matching SHA-256.
+  (let* ((w39 (cat tmp "/t_39_nan"))
+         (_cp (sh/exec-cmd (list "cp" "-r" base w39) nil))
+         (nan-raw (make-bf16-bytes 4096 192 127))
+         (nan-sha (s/bytes-to-hex (sha256 nan-raw)))
+         (jpath (cat w39 "/decode_b1_p0_sp1_aln.json"))
+         (old-sha (sj/jget-str (cdr (sj/decode (read-file jpath))) "output_sha256" "")))
+    (write-file (cat w39 "/nan_y.bin") nan-raw)
+    (write-file jpath (s/replace-all (s/replace-all (read-file jpath) old-sha nan-sha) "decode_b1_y.bin" "nan_y.bin"))
+    (assert! (not (fx= (at (run-col! bos w39 "." fdir (cat tmp "/o39a.json")) 0) 0)) "NaN BF16 not rejected (-Os)")
+    (assert! (not (fx= (at (run-col! bo2 w39 "." fdir (cat tmp "/o39b.json")) 0) 0)) "NaN BF16 not rejected (-O2)")
+    (sh/rm-rf w39))
+  ;; 40. Low parity (-1.0 = 0xBF80 -> cos=-1.0) with matching SHA-256.
+  (let* ((w40 (cat tmp "/t_40_parity"))
+         (_cp (sh/exec-cmd (list "cp" "-r" base w40) nil))
+         (neg-raw (make-bf16-bytes 4096 128 191))
+         (neg-sha (s/bytes-to-hex (sha256 neg-raw)))
+         (jpath (cat w40 "/decode_b1_p0_sp1_aln.json"))
+         (old-sha (sj/jget-str (cdr (sj/decode (read-file jpath))) "output_sha256" "")))
+    (write-file (cat w40 "/neg_y.bin") neg-raw)
+    (write-file jpath (s/replace-all (s/replace-all (read-file jpath) old-sha neg-sha) "decode_b1_y.bin" "neg_y.bin"))
+    (assert! (not (fx= (at (run-col! bos w40 "." fdir (cat tmp "/o40a.json")) 0) 0)) "low-parity not rejected (-Os)")
+    (assert! (not (fx= (at (run-col! bo2 w40 "." fdir (cat tmp "/o40b.json")) 0) 0)) "low-parity not rejected (-O2)")
+    (sh/rm-rf w40))
+  ;; 41. Single matched-pair loss (p0=1.20x, p1=0.98x, p2=1.20x -> min_pair=0.98 <= 1.00).
+  (let* ((w41 (cat tmp "/t_41_min_pair"))
+         (_cp (sh/exec-cmd (list "cp" "-r" base w41) nil))
+         (p1f (cat w41 "/decode_b1_p1_sp2_pt.json")))
+    (write-file p1f (s/replace-all (read-file p1f) "3.000000" "2.450000"))
+    (assert! (not (fx= (at (run-col! bos w41 "." fdir (cat tmp "/o41a.json")) 0) 0)) "min_pair <= 1.00 not rejected (-Os)")
+    (assert! (not (fx= (at (run-col! bo2 w41 "." fdir (cat tmp "/o41b.json")) 0) 0)) "min_pair <= 1.00 not rejected (-O2)")
+    (sh/rm-rf w41))
+  ;; 42. All-rivals WIN guard rejection (all 3 pairs of decode_b1 sp2 at 1.01x TIE).
+  (let* ((w42 (cat tmp "/t_42_win_guard"))
+         (_cp (sh/exec-cmd (list "cp" "-r" base w42) nil)))
+    (write-file (cat w42 "/decode_b1_p0_sp2_pt.json") (s/replace-all (read-file (cat w42 "/decode_b1_p0_sp2_pt.json")) "3.000000" "2.520000"))
+    (write-file (cat w42 "/decode_b1_p1_sp2_pt.json") (s/replace-all (read-file (cat w42 "/decode_b1_p1_sp2_pt.json")) "3.000000" "2.520000"))
+    (write-file (cat w42 "/decode_b1_p2_sp2_pt.json") (s/replace-all (read-file (cat w42 "/decode_b1_p2_sp2_pt.json")) "3.000000" "2.520000"))
+    (assert! (not (fx= (at (run-col! bos w42 "." fdir (cat tmp "/o42a.json")) 0) 0)) "WIN guard did not reject TIE (-Os)")
+    (assert! (not (fx= (at (run-col! bo2 w42 "." fdir (cat tmp "/o42b.json")) 0) 0)) "WIN guard did not reject TIE (-O2)")
+    (sh/rm-rf w42))
+  ;; 43. Mutated underlying fixture file byte (cos.bin) with untouched input_manifest.txt (H1).
+  (let* ((f43 (cat tmp "/fix_43_tamper"))
+         (_c43 (create-sparse-fixtures! f43))
+         (_m43 (sh/exec-cmd (list "/bin/sh" "-c" (cat "printf 'X' | dd of=\"" f43 "/cos.bin\" bs=1 count=1 conv=notrunc 2>/dev/null")) nil)))
+    (assert! (not (fx= (at (run-col! bos base "." f43 (cat tmp "/o43a.json")) 0) 0)) "mutated fixture cos.bin not rejected (-Os)")
+    (assert! (not (fx= (at (run-col! bo2 base "." f43 (cat tmp "/o43b.json")) 0) 0)) "mutated fixture cos.bin not rejected (-O2)")
+    (sh/rm-rf f43))
+  ;; 44. Mutated repo source file on disk under --repo-root (H1).
+  (let* ((r44 (cat tmp "/repo_44"))
+         (_s44 (sh/exec-cmd (list "/bin/sh" "-c"
+                                  (cat "mkdir -p \"" r44 "/bench/ml\" \"" r44 "/tests/ml\" && "
+                                       "cp bench/ml/cuda_h100_w4a16_*.aln bench/ml/bench_h100_w4a16_*.aln bench/ml/bench_h100_w4a16_pt_ref.py \"" r44 "/bench/ml/\" && "
+                                       "cp tests/ml/test_h100_w4a16_pure_aln_cert.aln \"" r44 "/tests/ml/\" && "
+                                       "printf ';;tamper\n' >> \"" r44 "/bench/ml/bench_h100_w4a16_pure_aln.aln\"")) nil)))
+    (assert! (not (fx= (at (run-col! bos base r44 fdir (cat tmp "/o44a.json")) 0) 0)) "mutated repo source not rejected (-Os)")
+    (assert! (not (fx= (at (run-col! bo2 base r44 fdir (cat tmp "/o44b.json")) 0) 0)) "mutated repo source not rejected (-O2)")
+    (sh/rm-rf r44))
+  ;; 48. --allow-non-win refused when targeting canonical results_h100_w4a16_llama3_8b_oss.json (M3).
+  (let ((r48a (sh/exec-cmd (list bos "--call" "main" "--" "--raw-dir" base "--repo-root" "." "--fixtures-dir" fdir
+                                 "--out" (cat tmp "/results_h100_w4a16_llama3_8b_oss.json") "--allow-non-win") nil))
+        (r48b (sh/exec-cmd (list bo2 "--call" "main" "--" "--raw-dir" base "--repo-root" "." "--fixtures-dir" fdir
+                                 "--out" (cat tmp "/results_h100_w4a16_llama3_8b_oss.json") "--allow-non-win") nil)))
+    (assert! (not (fx= (at r48a 0) 0)) "--allow-non-win allowed writing canonical filename (-Os)")
+    (assert! (not (fx= (at r48b 0) 0)) "--allow-non-win allowed writing canonical filename (-O2)"))
+  ;; 49. Non-strongest-arm failure (sp1=3.5ms > sp2=3.0ms, make sp1 p1 fail at 2.40ms while sp2 stays WIN) (M3).
+  (let* ((w49 (cat tmp "/t_49_non_strong_arm"))
+         (_cp (sh/exec-cmd (list "cp" "-r" base w49) nil))
+         (sp1p1 (cat w49 "/decode_b1_p1_sp1_pt.json")))
+    (write-file sp1p1 (s/replace-all (read-file sp1p1) "3.500000" "2.400000"))
+    (assert! (not (fx= (at (run-col! bos w49 "." fdir (cat tmp "/o49a.json")) 0) 0)) "non-strongest-arm fail not rejected (-Os)")
+    (assert! (not (fx= (at (run-col! bo2 w49 "." fdir (cat tmp "/o49b.json")) 0) 0)) "non-strongest-arm fail not rejected (-O2)")
+    (let ((rw (sh/exec-cmd (list bos "--call" "main" "--" "--raw-dir" w49 "--repo-root" "." "--fixtures-dir" fdir
+                                 "--out" (cat tmp "/o49_diag.json") "--allow-non-win") nil)))
+      (assert! (fx= (at rw 0) 0) (cat "allow-non-win failed on non-strongest-arm fail: " (at rw 2)))
+      (let ((wt (read-file (cat tmp "/o49_diag.json"))))
+        (assert! (s/contains wt "\"diagnostic_only\": true") "missing diagnostic_only: true")
+        (assert! (s/contains wt "\"all_rivals_win\": false") "missing all_rivals_win: false")
+        (assert! (s/contains wt "Active WIP (optimization in progress)") "non-strongest-arm fail hid Active WIP")))
+    (sh/rm-rf w49))
+  ;; 50. Missing mandatory --fixtures-dir fails closed on BOTH -Os and -O2.
+  (let ((r50a (sh/exec-cmd (list bos "--call" "main" "--" "--raw-dir" base "--repo-root" "." "--out" (cat tmp "/o50a.json")) nil))
+        (r50b (sh/exec-cmd (list bo2 "--call" "main" "--" "--raw-dir" base "--repo-root" "." "--out" (cat tmp "/o50b.json")) nil)))
+    (assert! (not (fx= (at r50a 0) 0)) "missing --fixtures-dir not rejected (-Os)")
+    (assert! (not (fx= (at r50b 0) 0)) "missing --fixtures-dir not rejected (-O2)"))
+  t)
+
+;; Asserts collector execution r failed non-zero with COLLECT_FAIL and expected substring want-sub.
+(def- assert-fail-msg! ((r (vec any)) (want-sub str) (ctx str)) -> bool (!try)
+  (let ((msg (cat (at r 1) (at r 2))))
+    (assert! (not (fx= (at r 0) 0)) (cat ctx ": expected non-zero rc"))
+    (assert! (s/contains msg "COLLECT_FAIL") (cat ctx ": missing COLLECT_FAIL in: " msg))
+    (assert! (s/contains msg want-sub) (cat ctx ": missing '" want-sub "' in: " msg))
+    t))
+
+;; Runs Round 5 hardening tamper tests (cases 51..59) with setup rc checks & exact COLLECT_FAIL guard anchors.
+(def- run-tamper-hardening! ((bos str) (bo2 str) (base str) (fdir str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
+  ;; 51. Missing fixture file on disk under --fixtures-dir.
+  (let* ((f51 (cat tmp "/fix_51_missing"))
+         (_c51 (create-sparse-fixtures! f51))
+         (rm51 (sh/exec-cmd (list "rm" "-f" (cat f51 "/cos.bin")) nil)))
+    (assert! (fx= (at rm51 0) 0) "case 51 rm setup failed")
+    (assert-fail-msg! (run-col! bos base "." f51 (cat tmp "/o51a.json")) "missing file or directory" "case 51 -Os")
+    (assert-fail-msg! (run-col! bo2 base "." f51 (cat tmp "/o51b.json")) "missing file or directory" "case 51 -O2")
+    (sh/rm-rf f51))
+  ;; 52. Conflicting SHA-256 on shared cos.bin between decode_b1 and decode_b4.
+  (let* ((w52 (cat tmp "/t_52_conflict"))
+         (cp52 (sh/exec-cmd (list "cp" "-r" base w52) nil))
+         (bad64 "1111111111111111111111111111111111111111111111111111111111111111")
+         (im-p (cat w52 "/decode_b4_input_manifest.txt"))
+         (old-im (read-file im-p))
+         (old-in (s/bytes-to-hex (sha256 old-im)))
+         (new-im (s/replace-all old-im (cat "cos.bin 524288 " (zero-sha 524288)) (cat "cos.bin 524288 " bad64)))
+         (new-in (s/bytes-to-hex (sha256 new-im)))
+         (_wi (write-file im-p new-im))
+         (up52 (sh/exec-cmd (list "/bin/sh" "-c"
+                                  (cat "for f in \"" w52 "\"/decode_b4_p*_*.json; do "
+                                       "sed -i 's/" old-in "/" new-in "/g' \"$f\"; done")) nil)))
+    (assert! (and (fx= (at cp52 0) 0) (fx= (at up52 0) 0)) "case 52 setup failed")
+    (assert-fail-msg! (run-col! bos w52 "." fdir (cat tmp "/o52a.json")) "fixture digest conflict for shared file" "case 52 -Os")
+    (assert-fail-msg! (run-col! bo2 w52 "." fdir (cat tmp "/o52b.json")) "fixture digest conflict for shared file" "case 52 -O2")
+    (sh/rm-rf w52))
+  ;; 53. Unallowlisted gemm_backend string rejected with exact guard diagnostic.
+  (let* ((w53 (cat tmp "/t_53_bad_gemm_backend"))
+         (cp53 (sh/exec-cmd (list "cp" "-r" base w53) nil))
+         (f53 (cat w53 "/decode_b1_p0_sp1_aln.json")))
+    (assert! (fx= (at cp53 0) 0) "case 53 cp setup failed")
+    (write-file f53 (s/replace-all (read-file f53)
+                                   "pure_aln_ptx_w4_bf16x2_16term_k32_to_fp32" "unverified_custom_gemm"))
+    (assert-fail-msg! (run-col! bos w53 "." fdir (cat tmp "/o53a.json")) "unallowlisted gemm_backend" "case 53 -Os")
+    (assert-fail-msg! (run-col! bo2 w53 "." fdir (cat tmp "/o53b.json")) "unallowlisted gemm_backend" "case 53 -O2")
+    (sh/rm-rf w53))
+  ;; 54. Extra unexpected source file appended to source_manifest.txt rejected.
+  (let* ((w54 (cat tmp "/t_54_extra_src"))
+         (cp54 (sh/exec-cmd (list "cp" "-r" base w54) nil))
+         (smp (cat w54 "/bound_source_manifest.txt"))
+         (old-sm (read-file smp))
+         (old-ssha (s/bytes-to-hex (sha256 old-sm)))
+         (mk-sha (s/bytes-to-hex (sha256 (read-file "Makefile"))))
+         (new-sm (cat old-sm "Makefile " mk-sha "\n"))
+         (new-ssha (s/bytes-to-hex (sha256 new-sm)))
+         (mp (cat w54 "/manifest.json")))
+    (assert! (fx= (at cp54 0) 0) "case 54 cp setup failed")
+    (write-file smp new-sm)
+    (write-file mp (s/replace-all (read-file mp) old-ssha new-ssha))
+    (assert-fail-msg! (run-col! bos w54 "." fdir (cat tmp "/o54a.json")) "unexpected extra source manifest entry" "case 54 -Os")
+    (assert-fail-msg! (run-col! bo2 w54 "." fdir (cat tmp "/o54b.json")) "unexpected extra source manifest entry" "case 54 -O2")
+    (sh/rm-rf w54))
+  ;; 55. Leaf symlink escape inside --fixtures-dir (cos.bin replaced by symlink) rejected.
+  (let* ((f55 (cat tmp "/fix_55_symlink"))
+         (ext-cos (cat tmp "/ext_cos.bin"))
+         (_c55 (create-sparse-fixtures! f55))
+         (mv55 (sh/exec-cmd (list "mv" (cat f55 "/cos.bin") ext-cos) nil))
+         (ln55 (sh/exec-cmd (list "ln" "-s" ext-cos (cat f55 "/cos.bin")) nil)))
+    (assert! (and (fx= (at mv55 0) 0) (fx= (at ln55 0) 0)) "case 55 symlink setup failed")
+    (assert-fail-msg! (run-col! bos base "." f55 (cat tmp "/o55a.json")) "symlink not permitted" "case 55 -Os")
+    (assert-fail-msg! (run-col! bo2 base "." f55 (cat tmp "/o55b.json")) "symlink not permitted" "case 55 -O2")
+    (sh/rm-rf f55))
+  ;; 56. Intermediate directory symlink inside --fixtures-dir (weights -> external dir) rejected.
+  (let* ((f56 (cat tmp "/fix_56_dirlink"))
+         (ext-w (cat tmp "/ext_weights"))
+         (_c56 (create-sparse-fixtures! f56))
+         (mv56 (sh/exec-cmd (list "mv" (cat f56 "/weights") ext-w) nil))
+         (ln56 (sh/exec-cmd (list "ln" "-s" ext-w (cat f56 "/weights")) nil)))
+    (assert! (and (fx= (at mv56 0) 0) (fx= (at ln56 0) 0)) "case 56 dirlink setup failed")
+    (assert-fail-msg! (run-col! bos base "." f56 (cat tmp "/o56a.json")) "symlink not permitted" "case 56 -Os")
+    (assert-fail-msg! (run-col! bo2 base "." f56 (cat tmp "/o56b.json")) "symlink not permitted" "case 56 -O2")
+    (sh/rm-rf f56) (sh/rm-rf ext-w))
+  ;; 57. Leaf symlink output path rejected directly by output symlink guard.
+  (let* ((canon-p (cat tmp "/results_h100_w4a16_llama3_8b_oss.json"))
+         (alias-p (cat tmp "/diag_symlink.json"))
+         (ln57 (sh/exec-cmd (list "ln" "-sf" canon-p alias-p) nil))
+         (r57a (sh/exec-cmd (list bos "--call" "main" "--" "--raw-dir" base "--repo-root" "." "--fixtures-dir" fdir
+                                  "--out" alias-p "--allow-non-win") nil))
+         (r57b (sh/exec-cmd (list bo2 "--call" "main" "--" "--raw-dir" base "--repo-root" "." "--fixtures-dir" fdir
+                                  "--out" alias-p "--allow-non-win") nil)))
+    (assert! (fx= (at ln57 0) 0) "case 57 symlink setup failed")
+    (assert-fail-msg! r57a "output path must not be a symlink" "case 57 -Os")
+    (assert-fail-msg! r57b "output path must not be a symlink" "case 57 -O2"))
+  ;; 58. Hardlink alias to canonical file rejected by --allow-non-win and original inode untouched.
+  (let* ((canon-p (cat tmp "/results_h100_w4a16_llama3_8b_oss.json"))
+         (hl-p (cat tmp "/diag_hardlink.json"))
+         (_wc (write-file canon-p "CANONICAL_SENTINEL"))
+         (hl58 (sh/exec-cmd (list "ln" canon-p hl-p) nil))
+         (r58a (sh/exec-cmd (list bos "--call" "main" "--" "--raw-dir" base "--repo-root" "." "--fixtures-dir" fdir
+                                  "--out" hl-p "--allow-non-win") nil))
+         (r58b (sh/exec-cmd (list bo2 "--call" "main" "--" "--raw-dir" base "--repo-root" "." "--fixtures-dir" fdir
+                                  "--out" hl-p "--allow-non-win") nil)))
+    (assert! (fx= (at hl58 0) 0) "case 58 hardlink setup failed")
+    (assert-fail-msg! r58a "hardlink alias" "case 58 -Os")
+    (assert-fail-msg! r58b "hardlink alias" "case 58 -O2")
+    (assert! (equal (read-file canon-p) "CANONICAL_SENTINEL") "case 58 canonical sentinel mutated")
+    (sh/rm-rf hl-p))
+  ;; 59. Diagnostic --allow-non-win targeting canonical filename ONLY via sh/realpath ancestor symlink rejected.
+  (let* ((real-canon-dir (cat tmp "/rp_root/results_h100_w4a16_llama3_8b_oss.json"))
+         (real-sub (cat real-canon-dir "/sub"))
+         (alias-dir (cat tmp "/alias_rp_dir"))
+         (out59 (cat alias-dir "/sub/diag.json"))
+         (_md (sh/mkdir-p real-sub))
+         (ln59 (sh/exec-cmd (list "ln" "-s" real-canon-dir alias-dir) nil))
+         (r59a (sh/exec-cmd (list bos "--call" "main" "--" "--raw-dir" base "--repo-root" "." "--fixtures-dir" fdir
+                                  "--out" out59 "--allow-non-win") nil))
+         (r59b (sh/exec-cmd (list bo2 "--call" "main" "--" "--raw-dir" base "--repo-root" "." "--fixtures-dir" fdir
+                                  "--out" out59 "--allow-non-win") nil)))
+    (assert! (fx= (at ln59 0) 0) "case 59 symlink setup failed")
+    (assert! (not (s/contains out59 "results_h100_w4a16_llama3_8b_oss.json")) "case 59 raw path must not contain canonical name")
+    (assert-fail-msg! r59a "cannot write or alias canonical" "case 59 -Os")
+    (assert-fail-msg! r59b "cannot write or alias canonical" "case 59 -O2")
+    (sh/rm-rf alias-dir) (sh/rm-rf (cat tmp "/rp_root")))
+  ;; 60-63. Symlinked root paths (bare, trailing '/', trailing '/.', and --raw-dir trailing '/') rejected (M1).
+  (let* ((f60 (cat tmp "/fix_60_root_link"))
+         (r63 (cat tmp "/raw_63_root_link"))
+         (ln60 (sh/exec-cmd (list "ln" "-s" fdir f60) nil))
+         (ln63 (sh/exec-cmd (list "ln" "-s" base r63) nil)))
+    (assert! (fx= (at ln60 0) 0) "case 60 symlink setup failed")
+    (assert! (fx= (at ln63 0) 0) "case 63 symlink setup failed")
+    ;; 60. Bare symlinked --fixtures-dir root.
+    (assert-fail-msg! (run-col! bos base "." f60 (cat tmp "/o60a.json")) "directory symlink not permitted" "case 60 -Os")
+    (assert-fail-msg! (run-col! bo2 base "." f60 (cat tmp "/o60b.json")) "directory symlink not permitted" "case 60 -O2")
+    ;; 61. Symlinked --fixtures-dir with trailing '/'.
+    (assert-fail-msg! (run-col! bos base "." (cat f60 "/") (cat tmp "/o61a.json")) "directory symlink not permitted" "case 61 -Os")
+    (assert-fail-msg! (run-col! bo2 base "." (cat f60 "/") (cat tmp "/o61b.json")) "directory symlink not permitted" "case 61 -O2")
+    ;; 62. Symlinked --fixtures-dir with trailing '/.'.
+    (assert-fail-msg! (run-col! bos base "." (cat f60 "/.") (cat tmp "/o62a.json")) "directory symlink not permitted" "case 62 -Os")
+    (assert-fail-msg! (run-col! bo2 base "." (cat f60 "/.") (cat tmp "/o62b.json")) "directory symlink not permitted" "case 62 -O2")
+    ;; 63. Symlinked --raw-dir with trailing '/'.
+    (assert-fail-msg! (run-col! bos (cat r63 "/") "." fdir (cat tmp "/o63a.json")) "directory symlink not permitted" "case 63 -Os")
+    (assert-fail-msg! (run-col! bo2 (cat r63 "/") "." fdir (cat tmp "/o63b.json")) "directory symlink not permitted" "case 63 -O2")
+    (sh/rm-rf f60) (sh/rm-rf r63))
+  t)
+
+;; Runs full collector test matrix (positive -Os/-O2 determinism + 64 paired negative tamper tests = 128 runs).
+(def- test-collector-matrix! () -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((tmp (sh/mktemp-dir "wave_a_cert"))
+         (base (cat tmp "/base"))
+         (fdir (cat tmp "/fix32"))
+         (bin-os (cat tmp "/col_os"))
+         (bin-o2 (cat tmp "/col_o2")))
+    (sh/mkdir-p base)
+    (let ((b1 (sh/exec-cmd (list "build/alien" "-Os" "--lib-dir" "lib" "--file"
+                                 "bench/ml/bench_h100_w4a16_collect_pure_aln.aln" "--bin" bin-os) nil))
+          (b2 (sh/exec-cmd (list "build/alien" "-O2" "--lib-dir" "lib" "--file"
+                                 "bench/ml/bench_h100_w4a16_collect_pure_aln.aln" "--bin" bin-o2) nil)))
+      (assert! (fx= (at b1 0) 0) (cat "collector -Os compile failed: " (at b1 2)))
+      (assert! (fx= (at b2 0) 0) (cat "collector -O2 compile failed: " (at b2 2))))
+    (create-sparse-fixtures! fdir)
+    (let ((shas (write-syn-dataset! base)))
+      ;; Positive test (full on-disk artifact + source + sparse 4GB fixture verification) + -Os/-O2 byte-identical.
+      (let* ((r-os (run-col! bin-os base "." fdir (cat tmp "/pos_os.json")))
+             (r-o2 (run-col! bin-o2 base "." fdir (cat tmp "/pos_o2.json"))))
+        (assert! (fx= (at r-os 0) 0) (cat "positive -Os failed: " (at r-os 2)))
+        (assert! (fx= (at r-o2 0) 0) (cat "positive -O2 failed: " (at r-o2 2)))
+        (assert! (equal (read-file (cat tmp "/pos_os.json")) (read-file (cat tmp "/pos_o2.json")))
+                 "-Os and -O2 collector outputs differ"))
+      (print "  [PASS] positive synthetic 7-cell collect (full on-disk artifact+source+fixture SHA-256) + -Os/-O2 byte-identical\n")
+      ;; 1. Missing manifest.json on both -Os and -O2.
+      (assert! (not (fx= (at (run-col! bin-os (cat tmp "/missing_dir") "." fdir (cat tmp "/om1.json")) 0) 0)) "missing manifest (-Os)")
+      (assert! (not (fx= (at (run-col! bin-o2 (cat tmp "/missing_dir") "." fdir (cat tmp "/om2.json")) 0) 0)) "missing manifest (-O2)")
+      (run-tamper-batch-a! bin-os bin-o2 base fdir tmp (nth 5 shas))
+      (run-tamper-batch-b! bin-os bin-o2 base fdir tmp shas)
+      (run-tamper-special! bin-os bin-o2 base fdir tmp)
+      (run-tamper-hardening! bin-os bin-o2 base fdir tmp)
+      (sh/rm-rf tmp)
+      (print "  [PASS] all 64 paired fail-closed collector negative tamper tests (128 runs) rejected on BOTH -Os and -O2\n")
+      t)))
+
+;; Top-level certifier entrypoint.
+(let ()
+  (test-dual-arch-ptx!)
+  (test-canonical-scorecard-and-cutover!)
+  (test-collector-matrix!)
+  (print "H100_W4A16_WAVE_A_CERT_PASS\n")
+  0)

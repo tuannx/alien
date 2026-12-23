@@ -5,7 +5,7 @@
   (UI transfer, custody & seqlock) and Section 4.2 / 7.7 (full-stack 7-lock DAG,
   STABLE/UPDATING version words & P8 receipt-burn) state machines.
   Proved directly over the mechanically extracted kernel OsUiProtoSmExtracted (generated from
-  lib/os_ui_proto_sm.aln by build/alien-lean).
+  lib/os/ui_proto_sm.aln by build/alien-lean).
   Init-only Lean 4, zero sorry, zero axiom, zero native_decide, 100% #print axioms audited.
 -/
 

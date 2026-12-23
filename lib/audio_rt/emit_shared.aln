@@ -13,11 +13,16 @@
     match-splat4-let parse-splat-head parse-xcorr-grps parse-xcorr4x4-groups
     RoChan RoChan-is-ring RoChan-ch RoChan-rn RoChan-off
     RoPlan RoPlan-idx-rn RoPlan-idx-off RoPlan-blk-sz RoPlan-mask-p RoPlan-chans
-    ro-direct-outs-p ro-try-bulk-readout)
+    ro-direct-outs-p ro-try-bulk-readout
+    match-single-frame-sfi match-single-frame-cascade
+    block-buffer-regions delay-regions delay-index build-delay-map count-frame-steps
+    align16 xf-region-remap bank-sched-base-native layout-hash-halves
+    finite-float-lit best-scored-key find-region-reset)
 
   (import audio_rt.ir :as ir)
   (import audio_rt.layout :as lay)
   (import audio_rt.sched :as sc)
+  (import audio_rt.f32_exact :as fe)
   (import audio_rt.opt_licm :as opt)
   (import audio_rt.emit_common :as ec)
 
@@ -102,6 +107,76 @@
        (and (null (sc/step-xf-bank p si))
             (opt/step-out-nonnan-p (nth si (ir/kernel-steps (sc/program-kernel p))) pt)))
       (_ nil)))
+
+  ;; Find the buffer regions assigned to block step `si`, or nil if absent.
+  (def block-buffer-regions ((bs (list (pair i64 (list str)))) (si i64)) -> (list str)
+    (cond ((null bs) nil) ((fx= (car (car bs)) si) (cdr (car bs))) (t (block-buffer-regions (cdr bs) si))))
+
+  ;; Collect delay-line region names in reverse order for state-promotion exclusion.
+  (def delay-regions ((ds (list sc/DelaySpec)) (acc (list str))) -> (list str)
+    (if (null ds) acc (delay-regions (cdr ds) (cons (sc/delayspec-region (car ds)) acc))))
+
+  ;; Find the delay-line index or return -1 when the region is absent.
+  (def delay-index ((ds (list sc/DelaySpec)) (rn str) (i i64)) -> i64
+    (cond ((null ds) -1) ((equal (sc/delayspec-region (car ds)) rn) i) (t (delay-index (cdr ds) rn (fx+ i 1)))))
+
+  ;; Index delay-line regions in scheduler order.
+  (def build-delay-map ((ds (list sc/DelaySpec)) (i i64) (acc (map str i64))) -> (map str i64)
+    (if (null ds) acc (build-delay-map (cdr ds) (fx+ i 1) (map-put acc (sc/delayspec-region (car ds)) i))))
+
+  ;; Count frame steps without materializing a filtered list.
+  (def count-frame-steps ((sts (list ir/Step)) (acc i64)) -> i64
+    (if (null sts) acc
+      (count-frame-steps (cdr sts) (if (equal (ir/step-kind (car sts)) (ir/SKFrame)) (fx+ acc 1) acc))))
+
+  ;; Round a native frame size up to a multiple of 16.
+  (def align16 ((v i64)) -> i64 (fxand (fx+ v 15) -16))
+
+  ;; Count block and control steps, which occupy periodic scheduling slots.
+  (def- count-periodic ((sts (list ir/Step)) (acc i64)) -> i64
+    (if (null sts) acc
+      (count-periodic (cdr sts)
+        (match (ir/step-kind (car sts)) ((ir/SKBlock _) (fx+ acc 1)) ((ir/SKControl _) (fx+ acc 1)) (_ acc)))))
+
+  ;; Start bank scheduling after the engine word, delay lines, and periodic steps.
+  (def bank-sched-base-native ((p sc/Program)) -> i64
+    (fx+ 1 (fx+ (len (sc/program-delays p)) (count-periodic (ir/kernel-steps (sc/program-kernel p)) 0))))
+
+  ;; Return the first reset image for the named region.
+  (def find-region-reset ((rs (list sc/ResetInit)) (rn str)) -> (? sc/ResetInit)
+    (cond ((null rs) nil) ((equal (sc/resetinit-region (car rs)) rn) (car rs)) (t (find-region-reset (cdr rs) rn))))
+
+  ;; Split the 60-bit layout hash for native word comparisons.
+  (def layout-hash-halves ((p sc/Program)) -> (pair i64 i64)
+    (let ((h (lay/layout-hash (sc/program-layout p))))
+      (cons (fxand h 4294967295) (fxshr h 32))))
+
+  ;; Keep the first highest-scoring candidate above the cutoff, excluding already chosen keys.
+  (def best-scored-key ((ks (list str)) (m (map str i64)) (excluded (list str)) (min-score i64)
+                        (best str) (score i64)) -> (pair str i64)
+    (if (null ks) (cons best score)
+      (let* ((k (car ks)) (s (or (map-get m k) 0)))
+        (if (and (null (member k excluded)) (fx>= s min-score) (fx> s score))
+          (best-scored-key (cdr ks) m excluded min-score k s)
+          (best-scored-key (cdr ks) m excluded min-score best score)))))
+
+  ;; Decode finite scalar or splat literals without accepting NaNs or infinities.
+  (def finite-float-lit ((ty ir/Ty) (e ir/Expr)) -> (? f64)
+    (match ty
+      ((ir/TF32) (match e ((ir/XF32 b) (if (not (fx= (fxand b 2139095040) 2139095040)) (fe/f32-of-bits b) nil)) (_ nil)))
+      ((ir/TF32x4)
+       (match e
+         ((ir/XSplat (ir/TF32x4) (ir/XF32 b)) (if (not (fx= (fxand b 2139095040) 2139095040)) (fe/f32-of-bits b) nil))
+         (_ nil)))
+      ((ir/TF64) (match e ((ir/XF64 v) (if (and (f64= v v) (f64= (f64- v v) 0.0)) v nil)) (_ nil)))
+      ((ir/TF64x2)
+       (match e ((ir/XSplat (ir/TF64x2) (ir/XF64 v)) (if (and (f64= v v) (f64= (f64- v v) 0.0)) v nil)) (_ nil)))
+      (_ nil)))
+
+  ;; Map the active bank and state regions to instance B's target regions.
+  (def xf-region-remap ((bk sc/BankSpec)) -> (map str str)
+    (map-put (map-put (map) (sc/bankspec-active bk) (sc/bankspec-target bk))
+             (sc/bank-xf-active-state bk) (sc/bank-xf-target-state bk)))
 
   ;; Assign dense `f32` stack slots for every `SKFrame` step's output ports and crossfade B outputs.
   (def build-out-slots ((p sc/Program) (sts (list ir/Step)) (si i64) (cur i64)
@@ -633,6 +708,57 @@
       (t (match (car ows)
            ((sc/WireOut si pt) (and (fx= si fsi) (fx= pt c) (ro-direct-outs-p (cdr ows) fsi (fx+ c 1) co)))
            (_ nil)))))
+
+  ;; True when input wires connect in order to all input channels.
+  (def- direct-inputs-p ((ws (list sc/Wire)) (ch i64) (ci i64)) -> bool
+    (cond
+      ((null ws) (fx= ch ci))
+      (t (match (car ws)
+           ((sc/WireIn c) (and (fx= c ch) (direct-inputs-p (cdr ws) (fx+ ch 1) ci)))
+           (_ nil)))))
+
+  ;; Only the candidate bank may have an active crossfade.
+  (def- other-banks-noxf-p ((bs (list sc/BankSpec)) (xf-id i64)) -> bool
+    (if (null bs) t
+      (let ((b (car bs)))
+        (and (or (fx= (sc/bankspec-id b) xf-id) (fx<= (sc/bankspec-fade-len b) 0))
+             (other-banks-noxf-p (cdr bs) xf-id)))))
+
+  ;; Match interchangeable SFor groups under the backend's LICM policy.
+  ;; A negative max-flush leaves the flush count uncapped.
+  (def match-single-frame-sfi ((p sc/Program) (budgeted bool) (max-flush i64))
+      -> (? (pair (list ir/Stmt) opt/SForInterPlan))
+    (let* ((k (sc/program-kernel p))
+           (sts (ir/kernel-steps k))
+           (ci (ir/kernel-chans-in k))
+           (co (ir/kernel-chans-out k)))
+      (if (and (fx= (len sts) 1) (fx= ci 0) (fx>= co 1)
+               (null (sc/program-delays p)) (null (sc/program-banks p))
+               (equal (ir/step-kind (car sts)) (ir/SKFrame))
+               (ro-direct-outs-p (sc/program-out-wires p) 0 0 co))
+        (let* ((sp (if budgeted (car (opt/step-split-licm-budget k (car sts) 512))
+                               (opt/step-split-licm k (car sts))))
+               (pl (opt/step-match-sfor-interchange k co (car sp) (cdr sp))))
+          (if (or (null pl) (and (fx>= max-flush 0) (fx> (len (opt/sfi-vg-flush pl)) max-flush)))
+            nil (cons (car sp) pl)))
+        nil)))
+
+  ;; Match the single-frame cascade eligible for stage interchange in all backends.
+  (def match-single-frame-cascade ((p sc/Program)) -> (? opt/CascadePlan)
+    (let* ((k (sc/program-kernel p))
+           (sts (ir/kernel-steps k))
+           (ci (ir/kernel-chans-in k))
+           (co (ir/kernel-chans-out k))
+           (xb (sc/step-xf-bank p 0))
+           (xf-id (if (null xb) -1 (sc/bankspec-id xb))))
+      (if (and (fx= (len sts) 1) (fx>= ci 1) (fx>= co 1)
+               (null (sc/program-delays p))
+               (other-banks-noxf-p (sc/program-banks p) xf-id)
+               (equal (ir/step-kind (car sts)) (ir/SKFrame))
+               (direct-inputs-p (car (sc/program-step-wires p)) 0 ci)
+               (ro-direct-outs-p (sc/program-out-wires p) 0 0 co))
+        (opt/step-match-cascade-interchange k ci co (ir/step-body (car sts)))
+        nil)))
 
   ;; True when any statement in `ss` writes `rn` at a non-const index, non-TI32 type, or out-of-`[0, bsz)` value.
   (def- ro-stmts-bad-cursor-p ((ss (list ir/Stmt)) (rn str) (idx-off i64) (bsz i64)) -> bool

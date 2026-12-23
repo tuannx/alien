@@ -1,0 +1,267 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/alien_s_a64_os_density_test.aln
+;;; Typed Alien-S `aarch64-none -Os` code density and parity:
+;;;   1. Zero-extending narrow loads: every `load-u32`/`load-u16`/`at` result that is only zero-extended lowers to a
+;;;      single `ldur w`/`ldrh`/`ldrb` (no `ldursw` + `ubfx`) at -O1/-O2/-Os, `--verify-ir` clean, and the -Os `.text`
+;;;      stays under its ratchet.
+;;;   2. Live qemu-aarch64 parity (freestanding clang + ld.lld driver, raw syscalls): 0x80000000/0xFFFFFFFF zero
+;;;      extension, unsigned compares, load before an aliasing store, dominated vs non-dominated length guards, a
+;;;      break loop, and a checked out-of-bounds load that must still reach the `--trap-mode sym` handler.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Print PASS or abort immediately with a diagnostic message.
+(def- a8-check ((label str) (ok bool)) -> bool !io
+  (if ok (progn (print (cat "[PASS] " label)) t) (error (cat "[FAIL] " label))))
+
+;; Run command expecting exit code 0, returning combined stdout+stderr.
+(def- a8-ok ((label str) (argv (list str))) -> str (!io !exec)
+  (let ((r (sys-exec argv "")))
+    (if (fx= (at r 0) 0)
+      (progn (a8-check label t) (cat (at r 1) (at r 2)))
+      (error (cat "[FAIL] " label " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))))))
+
+;; True when missing optional host tools must fail closed (--no-skip, ALIEN_NO_SKIP, ALIEN_STRICT_TESTS, or CI).
+(def- a8-no-skip-p () -> bool (!io !exec)
+  (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")) (ci (sh/getenv "CI")))
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
+        (and (stringp st) (fx> (len st) 0) (not (equal st "0")))
+        (and (stringp ci) (fx> (len ci) 0) (not (equal ci "0"))))))
+
+;; Resolve a repo-relative build binary, honoring an environment variable override.
+(def- a8-bin ((env str) (rel str)) -> str (!fs-ro !exec)
+  (let ((v (sh/getenv env)))
+    (if (and (stringp v) (fx> (len v) 0) (sh/file-p v)) v rel)))
+
+;; Probe a host binary on PATH, then the conventional LLVM prefix (`""` when absent).
+(def- a8-find-tool ((name str)) -> str (!exec !fs-ro)
+  (let ((w (sh/which name)))
+    (cond ((and (stringp w) (sh/exec-p w)) w)
+          ((sh/safe-exe-p (cat "/opt/llvm/bin/" name)) (cat "/opt/llvm/bin/" name))
+          (t ""))))
+
+;; Kernels shared with the wasm32-none Suite 7 parity set (each zero-extended narrow load is zext-only).
+(def- a8-alien-src () -> str
+  (bytes-concat (list
+    "(def k_sum4g ((b (slice u8))) -> i64\n"
+    "  (if (< (len b) 16) (return -1))\n"
+    "  (return (+ (+ (+ (load-u32 b 0) (load-u32 b 4)) (load-u32 b 8)) (load-u32 b 12))))\n"
+    "(def k_sum4 ((b (slice u8))) -> i64\n"
+    "  (return (+ (+ (+ (load-u32 b 0) (load-u32 b 4)) (load-u32 b 8)) (load-u32 b 12))))\n"
+    "(def k_ext ((b (slice u8))) -> i64\n"
+    "  (if (< (len b) 16) (return -1))\n"
+    "  (return (bit-xor (+ (load-u32 b 0) (load-u16 b 4)) (+ (at b 6) (shl (load-u32 b 8) 1)))))\n"
+    "(def k_cmpu ((b (slice u8))) -> i64\n"
+    "  (if (< (len b) 16) (return -1))\n"
+    "  (let ((a i64 (load-u32 b 0)) (c i64 (load-u32 b 8)))\n"
+    "    (return (+ (if (u< a c) 1 0) (+ (if (< a 0) 10 0) (if (> c 4294967294) 100 0))))))\n"
+    "(def k_alias ((b (slice u8 mut)) (v i64)) -> i64\n"
+    "  (if (< (len b) 16) (return -1))\n"
+    "  (let ((a i64 (load-u64 b 0)))\n"
+    "    (put-u64! b 0 v)\n"
+    "    (return (+ (* a 3) (load-u64 b 0)))))\n"
+    "(def k_dom ((b (slice u8)) (x i64)) -> i64\n"
+    "  (if (> x 0) (if (< (len b) 16) (return -1)))\n"
+    "  (return (load-u32 b 12)))\n"
+    "(def k_loop ((b (slice u8)) (n i64)) -> i64\n"
+    "  (let ((i i64 0) (s i64 0))\n"
+    "    (while (< i n)\n"
+    "      (if (= (at b i) 255) (break))\n"
+    "      (set! s (+ s (at b i)))\n"
+    "      (set! i (+ i 1)))\n"
+    "    (return s)))\n")))
+
+;; Live `mov-rr` into `x1..x17` read-liveness parity kernels (Opus R2 M2 + R3 LOW-1): exercises direct ALU reads,
+;; loop-branch reads, unconditional-branch-to-join reads (`k_br`), and call-argument reads of `mov-rr` destinations
+;; in `x1..x17` so every arm of `xa-fs-a64-dead-at-p` is load-bearing.
+(def- a8-mov-src () -> str
+  (bytes-concat (list
+    "(def- s8_mix ((a i64) (b i64) (c i64)) -> i64\n"
+    "  (return (+ (* a 3) (bit-xor (* b 5) (+ c 7)))))\n"
+    "(def k_mov_leaf ((x i64) (y i64) (z i64) (n i64)) -> i64\n"
+    "  (let ((a i64 x) (b i64 y) (c i64 z) (i i64 0))\n"
+    "    (while (< i n)\n"
+    "      (let ((nxt i64 (if (= (bit-and i 1) 0) (+ a b) (bit-xor b c))))\n"
+    "        (set! a b)\n"
+    "        (set! b c)\n"
+    "        (set! c nxt)\n"
+    "        (set! i (+ i 1))))\n"
+    "    (return (+ (* a 11) (+ (* b 13) (* c 17))))))\n"
+    "(def k_mov_live ((x i64) (y i64) (z i64) (n i64)) -> i64\n"
+    "  (let ((a i64 x) (b i64 y) (c i64 z) (i i64 0))\n"
+    "    (while (< i n)\n"
+    "      (let ((nxt i64 (if (= (bit-and i 1) 0) (+ a b) (bit-xor b c))))\n"
+    "        (set! a b)\n"
+    "        (set! b c)\n"
+    "        (set! c nxt)\n"
+    "        (set! i (+ i 1))))\n"
+    "    (return (+ (call-leaf s8_mix c a b) (+ (* a 11) (+ (* b 13) (* c 17)))))))\n"
+    "(def k_br ((x i64) (y i64) (z i64) (c i64)) -> i64\n"
+    "  (let ((a i64 x) (b i64 y) (d i64 z))\n"
+    "    (if (< c 0)\n"
+    "      (progn (set! a b) (set! b d) (set! d x))\n"
+    "      (progn (set! a (+ y 1)) (set! b (* x 3)) (set! d (bit-xor z 5))))\n"
+    "    (return (+ (* a 7) (+ (* b 11) d)))))\n")))
+
+;; Freestanding AArch64 Linux driver: raw write/exit syscalls, expected values from the x86-64-none reference.
+(def- a8-driver-src () -> str
+  (bytes-concat (list
+    "#include <stddef.h>\n"
+    "#include <stdint.h>\n"
+    "#include \"s8.h\"\n"
+    "#include \"s8m.h\"\n"
+    "static long sys3(long n, long a, long b, long c) {\n"
+    "  register long x8 __asm__(\"x8\") = n; register long x0 __asm__(\"x0\") = a;\n"
+    "  register long x1 __asm__(\"x1\") = b; register long x2 __asm__(\"x2\") = c;\n"
+    "  __asm__ volatile(\"svc #0\" : \"+r\"(x0) : \"r\"(x8), \"r\"(x1), \"r\"(x2) : \"memory\");\n"
+    "  return x0;\n"
+    "}\n"
+    "static void out_s(const char *s) { long n = 0; while (s[n] != 0) n++; (void)sys3(64, 1, (long)s, n); }\n"
+    "static void out_i(long long v) {\n"
+    "  char b[24]; int p = 23; uint64_t u = (v < 0) ? (uint64_t)0 - (uint64_t)v : (uint64_t)v; b[p] = 0;\n"
+    "  do { b[--p] = (char)('0' + (int)(u % 10u)); u /= 10u; } while (u != 0u);\n"
+    "  if (v < 0) b[--p] = '-';\n"
+    "  out_s(b + p);\n"
+    "}\n"
+    "void s8_trap(void) { out_s(\"TRAPPED\\n\"); (void)sys3(93, 0, 0, 0); for (;;) { } }\n"
+    "static uint8_t g[64];\n"
+    "static void fill(int pat) { for (int i = 0; i < 64; i++) g[i] = (uint8_t)(pat == 0 ? 0 : (i * 7 + pat)); }\n"
+    "#define CHK(nm, got, want) do { long long g_ = (long long)(got); if (g_ != (long long)(want)) { out_s(\"FAIL \" nm \" got \"); out_i(g_); out_s(\"\\n\"); return 1; } } while (0)\n"
+    "static int run(void) {\n"
+    "  fill(3); CHK(\"sum4g16\", k_sum4g(g, 16), 4444704948LL);\n"
+    "  fill(3); CHK(\"sum4g15\", k_sum4g(g, 15), -1);\n"
+    "  fill(3); CHK(\"sum4_16\", k_sum4(g, 16), 4444704948LL);\n"
+    "  fill(0); g[3] = 0x80; g[4] = 0xff; g[5] = 0xff; g[6] = 0xff; for (int i = 8; i < 12; i++) g[i] = 0xff;\n"
+    "  CHK(\"ext\", k_ext(g, 16), 10737483522LL);\n"
+    "  fill(0); g[3] = 0x80; for (int i = 8; i < 12; i++) g[i] = 0xff; CHK(\"cmpu\", k_cmpu(g, 16), 101);\n"
+    "  fill(5); CHK(\"alias\", k_alias(g, 16, 1000), -6733593499939559433LL);\n"
+    "  fill(1); CHK(\"dom8_1\", k_dom(g, 8, 1), -1);\n"
+    "  fill(1); CHK(\"dom16_0\", k_dom(g, 16, 0), 1784896597LL);\n"
+    "  fill(2); g[20] = 255; CHK(\"loop64\", k_loop(g, 64, 64), 1370);\n"
+    "  CHK(\"mleaf0\", k_mov_leaf(3, 5, 11, 0), 285); CHK(\"mleaf1\", k_mov_leaf(3, 5, 11, 1), 334);\n"
+    "  CHK(\"mleaf7\", k_mov_leaf(3, 5, 11, 7), 966); CHK(\"mleaf12\", k_mov_leaf(19, 23, 29, 12), 14112);\n"
+    "  CHK(\"mlive0\", k_mov_live(3, 5, 11, 0), 321); CHK(\"mlive1\", k_mov_live(3, 5, 11, 1), 369);\n"
+    "  CHK(\"mlive7\", k_mov_live(3, 5, 11, 7), 1179); CHK(\"mlive12\", k_mov_live(19, 23, 29, 12), 15823);\n"
+    "  CHK(\"kbr1\", k_br(3, 5, 11, -1), 159); CHK(\"kbr2\", k_br(-7, 100, 9, -5), 792);\n"
+    "  CHK(\"kbr3\", k_br(3, 5, 11, 0), 155); CHK(\"kbr4\", k_br(-7, 100, 9, 4), 488);\n"
+    "  return 0;\n"
+    "}\n"
+    "int main(void) {\n"
+    "  if (run() != 0) return 1;\n"
+    "  out_s(\"S8_A64_OK\\n\");\n"
+    "  fill(3); out_i(k_sum4(g, 12)); out_s(\" NO-TRAP\\n\");\n"
+    "  return 2;\n"
+    "}\n"
+    "void *memset(void *d, int c, size_t n) { volatile uint8_t *q = (volatile uint8_t *)d; for (size_t i = 0; i < n; i++) q[i] = (uint8_t)c; return d; }\n"
+    "void *memcpy(void *d, const void *s, size_t n) { volatile uint8_t *q = (volatile uint8_t *)d; const uint8_t *p = (const uint8_t *)s; for (size_t i = 0; i < n; i++) q[i] = p[i]; return d; }\n"
+    "__attribute__((noreturn, used)) void _start(void) { int rc = main(); (void)sys3(93, rc, 0, 0); for (;;) { } }\n")))
+
+;; Count lines of MIR dump `mir` mentioning any sign-extending narrow load or a 32-bit `ubfm` zero-extension.
+(def- a8-sext-hits ((mir str)) -> i64
+  (a8-count-lines (s/split-str mir "\n") 0))
+
+(def- a8-count-lines ((ls (list str)) (n i64)) -> i64
+  (if (null ls) n
+    (let ((l (car ls)))
+      (a8-count-lines (cdr ls)
+        (if (or (s/contains l "(ldursw-x ") (s/contains l "(ldrsw-x ") (s/contains l "(ldrsw-rx ")
+                (and (s/contains l "(ubfm ") (s/ends-with (s/trim l) " 0 31)")))
+          (fx+ n 1) n)))))
+
+;; Count lines of MIR dump `mir` containing a live `(mov-rr d ...)` with destination `d` in `x1..x17`.
+(def- a8-live-mov-hits ((mir str)) -> i64
+  (a8-mov-lines (s/split-str mir "\n") 0))
+
+(def- a8-mov-lines ((ls (list str)) (n i64)) -> i64
+  (if (null ls) n
+    (let* ((l (s/trim (car ls)))
+           (hit (and (s/starts-with l "(mov-rr ")
+                     (let* ((ps (s/split-str l " ")) (d (if (fx>= (len ps) 2) (nth 1 ps) "")))
+                       (not (null (member d '("1" "2" "3" "4" "5" "6" "7" "8" "9" "10" "11" "12" "13" "14" "15" "16" "17"))))))))
+      (a8-mov-lines (cdr ls) (if hit (fx+ n 1) n)))))
+
+;; Compile the kernels at `opt` with `--verify-ir` and require zero sign-extending loads / zero-extension `ubfm`s.
+(def- a8-compile ((alien str) (d str) (opt str)) -> str (!io !fs !exec)
+  (let* ((tag (sub opt 1 (len opt))) (obj (cat d "/s8_" tag ".o")) (mir (cat d "/s8_" tag ".mir")))
+    (a8-ok (cat "1: compile aarch64-none " opt " --verify-ir --trap-mode sym:s8_trap")
+      (list alien "--alien-s" "--target" "aarch64-none" opt "--verify-ir" "--trap-mode" "sym:s8_trap"
+            "--file" (cat d "/s8.aln") "--out-obj" obj "--emit-header" (cat d "/s8.h") "--emit-mir" mir))
+    (a8-check (cat "1: " opt " zext-only narrow loads lower to ldur w/ldrh/ldrb (0 ldursw, 0 ubfx #0, #32)")
+      (fx= (a8-sext-hits (read-file mir)) 0))
+    obj))
+
+;; Compile the live-`mov-rr` parity kernels at `opt` with `--verify-ir` and assert `x1..x17` copies stay present.
+(def- a8-compile-mov ((alien str) (d str) (opt str)) -> str (!io !fs !exec)
+  (let* ((tag (sub opt 1 (len opt))) (obj (cat d "/s8m_" tag ".o")) (mir (cat d "/s8m_" tag ".mir")))
+    (a8-ok (cat "1m: compile live-mov parity kernels " opt " --verify-ir")
+      (list alien "--alien-s" "--target" "aarch64-none" opt "--verify-ir"
+            "--file" (cat d "/s8m.aln") "--out-obj" obj "--emit-header" (cat d "/s8m.h") "--emit-mir" mir))
+    (a8-check (cat "1m: " opt " MIR keeps live (mov-rr x1..x17) copies before reads/branches/calls")
+      (fx> (a8-live-mov-hits (read-file mir)) 0))
+    obj))
+
+;; Read the ELF64 `.text` section size from object bytes `bs` (0 when absent).
+(def- a8-text-size ((bs str)) -> i64
+  (let* ((shoff (a8-u64 bs 40)) (shent (a8-u16 bs 58)) (shnum (a8-u16 bs 60)) (shstr (a8-u16 bs 62))
+         (stroff (a8-u64 bs (fx+ (fx+ shoff (fx* shstr shent)) 24))))
+    (a8-text-loop bs shoff shent shnum stroff 0)))
+
+(def- a8-text-loop ((bs str) (shoff i64) (shent i64) (n i64) (stroff i64) (i i64)) -> i64
+  (if (fx>= i n) 0
+    (let* ((h (fx+ shoff (fx* i shent))) (nm (fx+ stroff (a8-u32 bs h))))
+      (if (and (fx< (fx+ nm 6) (len bs)) (equal (sub bs nm (fx+ nm 5)) ".text") (fx= (byte bs (fx+ nm 5)) 0))
+        (a8-u64 bs (fx+ h 32))
+        (a8-text-loop bs shoff shent n stroff (fx+ i 1))))))
+
+(def- a8-u16 ((b str) (p i64)) -> i64 (fxor (byte b p) (fxshl (byte b (fx+ p 1)) 8)))
+(def- a8-u32 ((b str) (p i64)) -> i64 (fxor (a8-u16 b p) (fxshl (a8-u16 b (fx+ p 2)) 16)))
+(def- a8-u64 ((b str) (p i64)) -> i64 (+ (a8-u32 b p) (* (a8-u32 b (fx+ p 4)) 4294967296)))
+
+;; Link the -O1/-O2/-Os objects with the freestanding driver and run under qemu-aarch64.
+(def- a8-live ((d str) (opt str) (obj str) (mobj str) (clang str) (qemu str)) -> bool (!io !fs !exec)
+  (let* ((exe (cat d "/drv_" (sub opt 1 (len opt))))
+         (_b (a8-ok (cat "2: link freestanding AArch64 driver " opt)
+               (list clang "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-ffreestanding"
+                     "-fno-builtin" "-fno-stack-protector" "-nostdlib" "-static" "-fuse-ld=lld" "-Wl,-e,_start"
+                     (cat "-I" d) (cat d "/drv.c") obj mobj "-o" exe)))
+         (out (a8-ok (cat "2: run qemu-aarch64 " opt) (list qemu exe))))
+    (a8-check (cat "2: " opt " qemu parity + live mov-rr reads + checked OOB load reaches the sym trap handler")
+      (and (s/contains out "S8_A64_OK") (s/contains out "TRAPPED") (not (s/contains out "NO-TRAP"))))))
+
+(def main () -> i64 (!io !fs !exec !try)
+  (let* ((alien (a8-bin "ALIEN_BIN" "build/alien"))
+         (dir (sh/mktemp-dir "xa_a64_os_density_test"))
+         (tr (xa-try (lambda ()
+                       (progn
+                         (write-file (cat dir "/s8.aln") (a8-alien-src))
+                         (write-file (cat dir "/s8m.aln") (a8-mov-src))
+                         (write-file (cat dir "/drv.c") (a8-driver-src))
+                         (let* ((o1 (a8-compile alien dir "-O1"))
+                                (o2 (a8-compile alien dir "-O2"))
+                                (os (a8-compile alien dir "-Os"))
+                                (m1 (a8-compile-mov alien dir "-O1"))
+                                (m2 (a8-compile-mov alien dir "-O2"))
+                                (ms (a8-compile-mov alien dir "-Os"))
+                                (_r (a8-check "1: -Os .text <= 408 B (7 kernels incl. trap stubs)"
+                                      (let ((z (a8-text-size (read-file os)))) (and (fx> z 0) (fx<= z 408)))))
+                                (clang (a8-find-tool "clang"))
+                                (lld (a8-find-tool "ld.lld"))
+                                (qemu (sh/find-qemu-aarch64)))
+                           (if (or (fx= (len clang) 0) (fx= (len lld) 0) (null qemu))
+                             (if (a8-no-skip-p)
+                               (error "[FAIL] missing clang/ld.lld/qemu-aarch64 under strict mode")
+                               (progn (print "[SKIP] live qemu-aarch64 parity: clang/ld.lld/qemu-aarch64 not found") 'skipped))
+                             (progn
+                               (a8-live dir "-O1" o1 m1 clang qemu)
+                               (a8-live dir "-O2" o2 m2 clang qemu)
+                               (a8-live dir "-Os" os ms clang qemu)
+                               'ok))))))))
+    (sh/rm-rf dir)
+    (cond
+      ((not (eq (at tr 0) 'ok)) (error (str (at tr 1))))
+      ((eq (at tr 1) 'skipped) (print "=== alien_s_a64_os_density_test: PASS (live qemu SKIPPED) ===") 0)
+      (t (print "=== alien_s_a64_os_density_test: ALL PASS (0 skips) ===") 0))))
+
+(main)

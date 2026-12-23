@@ -1,0 +1,274 @@
+;;; tests/ml/llm/alien_serve_host_helpers.aln -- Shared Pure-Alien FFI bindings (the public alien_serve_cuda.h C ABI of
+;;; libalien_serve_cuda.so plus the strict mock libcuda.so.1 controls), step-descriptor / result accessors through the
+;;; public as_engine_get_desc_buf / as_engine_get_result_buf, assertion helpers, and synthetic BF16/AWQ model +
+;;; safetensors writers for the AlienServe public-ABI host test (tests/ml/llm/alien_serve_host_core.aln).
+
+(module alien_serve_host_helpers
+  (export
+    ;; Libc / POSIX
+    c-calloc c-malloc c-free c-memset c-mkdir c-exit truncate-file
+    ;; Stable alien_serve_cuda.h C-ABI
+    as-engine-create as-engine-destroy as-engine-launch-step as-engine-wait-step as-engine-get-desc as-engine-get-res
+    as-engine-copy-logits-fp32 as-engine-verify-awq-dequant
+    as-ffi-create as-ffi-destroy as-ffi-get-info as-ffi-reset-step as-ffi-set-pure-decode
+    as-ffi-add-block-delta as-ffi-add-token as-ffi-add-decode-row as-ffi-add-prefill-seq
+    as-ffi-add-logits-row as-ffi-launch as-ffi-wait as-ffi-get-sampled as-ffi-unix-time-sec
+    as-ffi-compile-fsm as-ffi-fsm-release as-ffi-fsm-start-state as-ffi-fsm-advance-host as-ffi-bind-fsm
+    ;; Strict mock libcuda.so.1 (tests/ml/llm/alien_serve_mock_libcuda.aln)
+    mock-live-dev mock-live-host mock-mem-used mock-ctx-ref mock-set-mem-total mock-inject mock-launches mock-reset-counts
+    mock-leak-free?
+    ;; Public step descriptor / result accessors (AsStepDesc / AsStepResult byte offsets, pinned by the driver)
+    desc-field-off desc-pure-decode desc-set-i32 desc-set-f32 desc-tok-id res-set-sampled
+    ;; Pure helpers
+    chk! u64-le-str write-zeros-file write-st-header-zeros write-model-ex write-model write-awq-model)
+
+  ;; Raw extern-c declarations
+  (extern-c r-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+  (extern-c r-malloc "malloc" ((sz u64)) -> c-ptr)
+  (extern-c r-free "free" ((p c-ptr)) -> void)
+  (extern-c r-memset "memset" ((p c-ptr) (v i32) (n u64)) -> c-ptr)
+  (extern-c r-mkdir "mkdir" ((p c-str) (m u32)) -> i32)
+  (extern-c r-exit "exit" ((code i32)) -> void)
+  (extern-c r-truncate "truncate" ((p c-str) (n i64)) -> i32)
+  (extern-c c-fopen "fopen" ((p c-str) (m c-str)) -> c-ptr)
+  (extern-c c-fwrite "fwrite" ((p c-ptr) (sz u64) (n u64) (f c-ptr)) -> u64)
+  (extern-c c-fclose "fclose" ((f c-ptr)) -> i32)
+
+  (extern-c r-as-engine-create "as_engine_create" ((dir c-str) (util f32) (mkb i32) (eg i32) (out c-ptr)) -> c-ptr)
+  (extern-c r-as-engine-destroy "as_engine_destroy" ((e c-ptr)) -> void)
+  (extern-c r-as-engine-get-desc "as_engine_get_desc_buf" ((e c-ptr) (sl i32)) -> c-ptr)
+  (extern-c r-as-engine-get-res "as_engine_get_result_buf" ((e c-ptr) (sl i32)) -> c-ptr)
+  (extern-c r-as-engine-launch-step "as_engine_launch_step" ((e c-ptr) (sl i32)) -> i32)
+  (extern-c r-as-engine-wait-step "as_engine_wait_step" ((e c-ptr) (sl i32)) -> i32)
+  (extern-c r-as-engine-copy-logits-fp32 "as_engine_copy_logits_fp32" ((e c-ptr) (r i32) (d c-ptr) (v i32)) -> i32)
+  (extern-c r-as-engine-verify-awq-dequant "as_engine_verify_awq_dequant" ((e c-ptr) (l i32) (ref c-ptr) (r i32) (c i32)) -> f32)
+  (extern-c r-as-ffi-create "as_ffi_create" ((dir c-str) (um i64) (mkb i64) (eg i64)) -> u64)
+  (extern-c r-as-ffi-destroy "as_ffi_destroy" ((h u64)) -> void)
+  (extern-c r-as-ffi-get-info "as_ffi_get_info" ((h u64) (fid i64)) -> i64)
+  (extern-c r-as-ffi-reset-step "as_ffi_reset_step" ((h u64) (sl i64) (pd i64)) -> void)
+  (extern-c r-as-ffi-set-pure-decode "as_ffi_set_pure_decode" ((h u64) (sl i64) (pd i64)) -> void)
+  (extern-c r-as-ffi-add-block-delta "as_ffi_add_block_delta" ((h u64) (sl i64) (ss i64) (lb i64) (pb i64)) -> i64)
+  (extern-c r-as-ffi-add-token "as_ffi_add_token" ((h u64) (sl i64) (tid i64) (pos i64) (ss i64) (po i64)) -> i64)
+  (extern-c r-as-ffi-add-decode-row "as_ffi_add_decode_row" ((h u64) (sl i64) (ss i64) (kv i64)) -> i64)
+  (extern-c r-as-ffi-add-prefill-seq "as_ffi_add_prefill_seq" ((h u64) (sl i64) (ss i64) (to i64) (tl i64) (kv i64)) -> i64)
+  (extern-c r-as-ffi-add-logits-row "as_ffi_add_logits_row" ((h u64) (sl i64) (ti i64) (tm i64) (tp i64) (tk i64) (sd i64) (ap i64)) -> i64)
+  (extern-c r-as-ffi-launch "as_ffi_launch" ((h u64) (sl i64)) -> i64)
+  (extern-c r-as-ffi-wait "as_ffi_wait" ((h u64) (sl i64)) -> i64)
+  (extern-c r-as-ffi-get-sampled "as_ffi_get_sampled" ((h u64) (sl i64) (oi i64)) -> i64)
+  (extern-c r-as-ffi-unix-time-sec "as_ffi_unix_time_sec" () -> i64)
+  (extern-c r-as-ffi-compile-fsm "as_ffi_compile_fsm" ((h u64) (sc c-str)) -> i64)
+  (extern-c r-as-ffi-fsm-release "as_ffi_fsm_release" ((h u64) (sid i64)) -> void)
+  (extern-c r-as-ffi-fsm-start-state "as_ffi_fsm_start_state" ((h u64) (sid i64)) -> i64)
+  (extern-c r-as-ffi-fsm-advance-host "as_ffi_fsm_advance_host" ((h u64) (sid i64) (st i64) (tok i64)) -> i64)
+  (extern-c r-as-ffi-bind-fsm "as_ffi_bind_fsm" ((h u64) (sl i64) (ss i64) (sid i64) (st i64)) -> i64)
+
+  (extern-c r-mock-live-dev "as_mock_live_dev" () -> i32)
+  (extern-c r-mock-live-host "as_mock_live_host" () -> i32)
+  (extern-c r-mock-mem-used "as_mock_mem_used" () -> u64)
+  (extern-c r-mock-ctx-ref "as_mock_ctx_ref" ((d i32)) -> i32)
+  (extern-c r-mock-live-streams "as_mock_live_streams" () -> i32)
+  (extern-c r-mock-live-events "as_mock_live_events" () -> i32)
+  (extern-c r-mock-set-mem-total "as_mock_set_mem_total" ((v u64)) -> void)
+  (extern-c r-mock-inject "as_mock_inject" ((k i32) (n i32)) -> void)
+  (extern-c r-mock-launches "as_mock_launches" () -> i32)
+  (extern-c r-mock-reset-counts "as_mock_reset_counts" () -> void)
+
+  ;; Exported 1-line FFI wrappers
+  (def c-calloc ((n int) (sz int)) -> int !ffi (r-calloc n sz))
+  (def c-malloc ((sz int)) -> int !ffi (r-malloc sz))
+  (def c-free ((p int)) -> i64 !ffi (r-free p) 0)
+  (def c-memset ((p int) (v i64) (n int)) -> int !ffi (r-memset p v n))
+  (def c-mkdir ((p str) (m i64)) -> i64 !ffi (r-mkdir p m))
+  (def c-exit ((code i64)) -> i64 !ffi (r-exit code) 0)
+  ;; Sets the size of file p to n bytes (a sparse extension past its end); 0 on success.
+  (def truncate-file ((p str) (n i64)) -> i64 !ffi (r-truncate p n))
+
+  (def as-engine-create ((d str) (u f64) (mkb i64) (eg i64) (o int)) -> int !ffi (r-as-engine-create d u mkb eg o))
+  (def as-engine-destroy ((e int)) -> i64 !ffi (r-as-engine-destroy e) 0)
+  (def as-engine-get-desc ((e int) (sl i64)) -> int !ffi (r-as-engine-get-desc e sl))
+  (def as-engine-get-res ((e int) (sl i64)) -> int !ffi (r-as-engine-get-res e sl))
+  (def as-engine-launch-step ((e int) (sl i64)) -> i64 !ffi (r-as-engine-launch-step e sl))
+  (def as-engine-wait-step ((e int) (sl i64)) -> i64 !ffi (r-as-engine-wait-step e sl))
+  (def as-engine-copy-logits-fp32 ((e int) (r i64) (d int) (v i64)) -> i64 !ffi (r-as-engine-copy-logits-fp32 e r d v))
+  (def as-engine-verify-awq-dequant ((e int) (l i64) (rf int) (r i64) (c i64)) -> f64 !ffi (r-as-engine-verify-awq-dequant e l rf r c))
+  (def as-ffi-create ((d str) (um i64) (mkb i64) (eg i64)) -> int !ffi (r-as-ffi-create d um mkb eg))
+  (def as-ffi-destroy ((h int)) -> i64 !ffi (r-as-ffi-destroy h) 0)
+  (def as-ffi-get-info ((h int) (fid i64)) -> i64 !ffi (r-as-ffi-get-info h fid))
+  (def as-ffi-reset-step ((h int) (sl i64) (pd i64)) -> i64 !ffi (r-as-ffi-reset-step h sl pd) 0)
+  (def as-ffi-set-pure-decode ((h int) (sl i64) (pd i64)) -> i64 !ffi (r-as-ffi-set-pure-decode h sl pd) 0)
+  (def as-ffi-add-block-delta ((h int) (sl i64) (ss i64) (lb i64) (pb i64)) -> i64 !ffi (r-as-ffi-add-block-delta h sl ss lb pb))
+  (def as-ffi-add-token ((h int) (sl i64) (tid i64) (pos i64) (ss i64) (po i64)) -> i64 !ffi (r-as-ffi-add-token h sl tid pos ss po))
+  (def as-ffi-add-decode-row ((h int) (sl i64) (ss i64) (kv i64)) -> i64 !ffi (r-as-ffi-add-decode-row h sl ss kv))
+  (def as-ffi-add-prefill-seq ((h int) (sl i64) (ss i64) (to i64) (tl i64) (kv i64)) -> i64 !ffi (r-as-ffi-add-prefill-seq h sl ss to tl kv))
+  (def as-ffi-add-logits-row ((h int) (sl i64) (ti i64) (tm i64) (tp i64) (tk i64) (sd i64) (ap i64)) -> i64 !ffi (r-as-ffi-add-logits-row h sl ti tm tp tk sd ap))
+  (def as-ffi-launch ((h int) (sl i64)) -> i64 !ffi (r-as-ffi-launch h sl))
+  (def as-ffi-wait ((h int) (sl i64)) -> i64 !ffi (r-as-ffi-wait h sl))
+  (def as-ffi-get-sampled ((h int) (sl i64) (oi i64)) -> i64 !ffi (r-as-ffi-get-sampled h sl oi))
+  (def as-ffi-unix-time-sec () -> i64 !ffi (r-as-ffi-unix-time-sec))
+  (def as-ffi-compile-fsm ((h int) (sc str)) -> i64 !ffi (r-as-ffi-compile-fsm h sc))
+  (def as-ffi-fsm-release ((h int) (sid i64)) -> i64 !ffi (r-as-ffi-fsm-release h sid) 0)
+  (def as-ffi-fsm-start-state ((h int) (sid i64)) -> i64 !ffi (r-as-ffi-fsm-start-state h sid))
+  (def as-ffi-fsm-advance-host ((h int) (sid i64) (st i64) (tok i64)) -> i64 !ffi (r-as-ffi-fsm-advance-host h sid st tok))
+  (def as-ffi-bind-fsm ((h int) (sl i64) (ss i64) (sid i64) (st i64)) -> i64 !ffi (r-as-ffi-bind-fsm h sl ss sid st))
+
+  (def mock-live-dev () -> i64 !ffi (r-mock-live-dev))
+  (def mock-live-host () -> i64 !ffi (r-mock-live-host))
+  (def mock-mem-used () -> int !ffi (r-mock-mem-used))
+  (def mock-ctx-ref ((d i64)) -> i64 !ffi (r-mock-ctx-ref d))
+  (def mock-set-mem-total ((v int)) -> i64 !ffi (r-mock-set-mem-total v) 0)
+  ;; Fails the next n driver calls of kind k (alien_serve_mock_libcuda.aln INJ_* order: 3 = async enqueue, 1 = stream sync).
+  (def mock-inject ((k i64) (n i64)) -> i64 !ffi (r-mock-inject k n) 0)
+  (def mock-launches () -> i64 !ffi (r-mock-launches))
+  (def mock-reset-counts () -> i64 !ffi (r-mock-reset-counts) 0)
+  ;; True iff the mock driver holds no device / pinned allocation, stream, event, memory or device-0 context reference.
+  (def mock-leak-free? () -> bool !ffi
+    (and (fx= (r-mock-live-dev) 0) (fx= (r-mock-live-host) 0) (= (r-mock-mem-used) 0) (fx= (r-mock-ctx-ref 0) 0)
+         (fx= (r-mock-live-streams) 0) (fx= (r-mock-live-events) 0)))
+
+  ;; Byte offset of AsStepDesc field fd (the legacy host-bridge field ids): 0 token_pos, 1 decode_kv_len, 2 decode_seq_slot,
+  ;; 3 token_seq_slot, 4 prefill_kv_len, 5 prefill_seq_slot, 6 prefill_tok_len, 7 prefill_tok_off, 8 logits_tok_idx,
+  ;; 9 spec_k, 10 num_tokens, 11 num_logits_rows, 12 num_decode_rows, 13 num_prefill_seqs, 14 token_prev_out, 15 token_ids,
+  ;; 16 spec_draft_tokens, 17 sample_top_k, 18 is_pure_decode, 20 sample_top_p, 21 sample_temp, 22 spec_draft_probs (f32).
+  ;; tests/ml/llm/alien_serve_host_test.aln pins every offset against offsetof() of the real header before the suite runs.
+  (def desc-field-off ((fd i64)) -> i64
+    (cond ((fx= fd 0) 16492) ((fx= fd 1) 66668) ((fx= fd 2) 65644) ((fx= fd 3) 32876) ((fx= fd 4) 70764)
+          ((fx= fd 5) 67692) ((fx= fd 6) 69740) ((fx= fd 7) 68716) ((fx= fd 8) 71788) ((fx= fd 9) 40)
+          ((fx= fd 10) 8) ((fx= fd 11) 20) ((fx= fd 12) 12) ((fx= fd 13) 16) ((fx= fd 14) 49260) ((fx= fd 15) 108)
+          ((fx= fd 16) 44) ((fx= fd 17) 74860) ((fx= fd 18) 4) ((fx= fd 20) 73836) ((fx= fd 21) 72812) ((fx= fd 22) 76)
+          (t -1)))
+
+  ;; is_pure_decode of the host descriptor of slot sl.
+  (def desc-pure-decode ((e int) (sl i64)) -> i64 !ffi (ffi-read-i32 (r-as-engine-get-desc e sl) (desc-field-off 18)))
+  ;; Writes i32 element i of descriptor field fd of slot sl (scalar fields ignore i).
+  (def desc-set-i32 ((e int) (sl i64) (fd i64) (i i64) (v i64)) -> i64 !ffi
+    (ffi-write-i32 (r-as-engine-get-desc e sl) (fx+ (desc-field-off fd) (fx* 4 i)) v) 0)
+  ;; Writes f32 element i of descriptor field fd (0 sample_top_p, 1 sample_temp, 2 spec_draft_probs) of slot sl.
+  (def desc-set-f32 ((e int) (sl i64) (fd i64) (i i64) (v f64)) -> i64 !ffi
+    (ffi-write-f32 (r-as-engine-get-desc e sl) (fx+ (desc-field-off (fx+ fd 20)) (fx* 4 i)) v) 0)
+  ;; token_ids[i] of the host descriptor of slot sl.
+  (def desc-tok-id ((e int) (sl i64) (i i64)) -> i64 !ffi
+    (ffi-read-i32 (r-as-engine-get-desc e sl) (fx+ (desc-field-off 15) (fx* 4 i))))
+  ;; Writes sampled_tokens[i] of the pinned result buffer of slot sl (AsStepResult.sampled_tokens at byte 4).
+  (def res-set-sampled ((e int) (sl i64) (i i64) (v i64)) -> i64 !ffi
+    (ffi-write-i32 (r-as-engine-get-res e sl) (fx+ 4 (fx* 4 i)) v) 0)
+
+  ;; Fail-closed assertion check mirroring CHECK(cond, msg).
+  (def chk! ((cond-val bool) (msg str)) -> i64 (!io !ffi)
+    (if cond-val 0 (progn (print-err (cat "[FAIL] alien_serve_host_test: " msg)) (r-exit 1) 1)))
+
+  ;; Little-endian 8-byte u64 framing helper.
+  (def u64-le-str ((v i64)) -> str
+    (cat (bytes-u32 (fxand v 4294967295)) (bytes-u32 (fxand (fxshr v 32) 4294967295))))
+
+  ;; Streams nbytes of zeroes to open FILE* f in 1 MiB chunks.
+  (def- write-zero-chunks ((f int) (zbuf int) (rem i64)) -> i64 !ffi
+    (if (fx<= rem 0) 0
+      (let ((n (if (fx> rem 1048576) 1048576 rem)))
+        (c-fwrite zbuf 1 n f)
+        (write-zero-chunks f zbuf (fx- rem n)))))
+
+  ;; Writes hdr-str prefixed by its u64 LE length followed by nbytes zero payload to path.
+  (def write-st-header-zeros ((path str) (hdr str) (nbytes i64)) -> i64 (!io !ffi)
+    (let* ((f (c-fopen path "wb"))
+           (_c (chk! (not (= f 0)) (cat "open safetensors " path)))
+           (hlen-b (r-calloc 1 8))
+           (hl (len hdr))
+           (hbuf (r-malloc (if (fx> hl 0) hl 1))))
+      (ffi-write-u64 hlen-b 0 hl)
+      (c-fwrite hlen-b 1 8 f)
+      (if (fx> hl 0) (progn (ffi-write-bytes hbuf hl hdr) (c-fwrite hbuf 1 hl f)) 0)
+      (if (fx> nbytes 0)
+        (let ((zb (r-calloc (if (fx> nbytes 1048576) 1048576 nbytes) 1)))
+          (write-zero-chunks f zb nbytes)
+          (r-free zb))
+        0)
+      (c-fclose f) (r-free hlen-b) (r-free hbuf) 0))
+
+  ;; Writes a raw string to path using C stdio.
+  (def write-zeros-file ((path str) (content str)) -> i64 (!io !ffi)
+    (let* ((f (c-fopen path "wb"))
+           (_c (chk! (not (= f 0)) (cat "open file " path)))
+           (n (len content)))
+      (if (fx> n 0)
+        (let ((b (r-malloc n)))
+          (ffi-write-bytes b n content)
+          (c-fwrite b 1 n f)
+          (r-free b))
+        0)
+      (c-fclose f) 0))
+
+  ;; Builds safetensors JSON header from list of #(name dtype d0 d1 eb), returning (hdr . total-bytes).
+  (def- build-st-hdr-loop ((ts (list any)) (off i64) (first bool) (acc (list str)))
+      -> (pair str i64)
+    (if (null ts)
+      (cons (string-join (reverse acc) "") off)
+      (let* ((t0 (car ts))
+             (nm (at t0 0)) (dt (at t0 1)) (d0 (at t0 2)) (d1 (at t0 3)) (eb (at t0 4))
+             (nb (fx* (if (fx> d1 0) (fx* d0 d1) d0) eb))
+             (shp (if (fx> d1 0) (cat "[" (str d0) "," (str d1) "]") (cat "[" (str d0) "]")))
+             (ent (cat (if first "" ",") "\"" nm "\":{\"dtype\":\"" dt "\",\"shape\":" shp
+                       ",\"data_offsets\":[" (str off) "," (str (fx+ off nb)) "]}")))
+        (build-st-hdr-loop (cdr ts) (fx+ off nb) nil (cons ent acc)))))
+
+  ;; Generates layer tensor descriptors for L layers of a BF16 model.
+  (def- bf16-layer-tensors ((l i64) (n-layers i64) (h i64) (q i64) (kv i64) (qk-norm bool)
+                            (acc (list any))) -> (list any)
+    (if (fx>= l n-layers) (reverse acc)
+      (let* ((p (cat "model.layers." (str l)))
+             (a1 (cons (vec (cat p ".input_layernorm.weight") "BF16" h 0 2)
+                       (cons (vec (cat p ".post_attention_layernorm.weight") "BF16" h 0 2) acc)))
+             (a2 (if qk-norm
+                   (cons (vec (cat p ".self_attn.q_norm.weight") "BF16" 128 0 2)
+                         (cons (vec (cat p ".self_attn.k_norm.weight") "BF16" 128 0 2) a1))
+                   a1))
+             (a3 (cons (vec (cat p ".mlp.down_proj.weight") "BF16" h h 2)
+                       (cons (vec (cat p ".mlp.up_proj.weight") "BF16" h h 2)
+                             (cons (vec (cat p ".mlp.gate_proj.weight") "BF16" h h 2)
+                                   (cons (vec (cat p ".self_attn.o_proj.weight") "BF16" h q 2)
+                                         (cons (vec (cat p ".self_attn.v_proj.weight") "BF16" kv h 2)
+                                               (cons (vec (cat p ".self_attn.k_proj.weight") "BF16" kv h 2)
+                                                     (cons (vec (cat p ".self_attn.q_proj.weight") "BF16" q h 2) a2)))))))))
+        (bf16-layer-tensors (fx+ l 1) n-layers h q kv qk-norm a3))))
+
+  ;; Writes a synthetic BF16 model directory (config.json + model.safetensors).
+  (def write-model-ex ((dir str) (cfg-json str) (n-layers i64) (n-q i64) (n-kv i64)
+                       (qk-norm bool) (vocab i64) (extra-entry (? str)) (hdr-pad str)) -> i64 (!io !ffi)
+    (r-mkdir dir 493)
+    (write-zeros-file (cat dir "/config.json") cfg-json)
+    (let* ((h (fx* n-q 128)) (q (fx* n-q 128)) (kv (fx* n-kv 128))
+           (base-ts (list (vec "model.embed_tokens.weight" "BF16" vocab h 2)
+                          (vec "model.norm.weight" "BF16" h 0 2)
+                          (vec "lm_head.weight" "BF16" vocab h 2)))
+           (all-ts (append base-ts (bf16-layer-tensors 0 n-layers h q kv qk-norm nil)))
+           (built (build-st-hdr-loop all-ts 0 t nil))
+           (hdr (cat "{" (car built) (if (stringp extra-entry) (cat "," extra-entry) "") "}" hdr-pad)))
+      (write-st-header-zeros (cat dir "/model.safetensors") hdr (cdr built))))
+
+  (def write-model ((dir str) (cfg-json str) (extra-entry (? str))) -> i64 (!io !ffi)
+    (write-model-ex dir cfg-json 1 1 1 nil 16 extra-entry ""))
+
+  (def- awq-proj-ts ((ps (list str)) (acc (list any))) -> (list any)
+    (if (null ps) (reverse acc)
+      (let ((p (car ps)))
+        (awq-proj-ts (cdr ps)
+          (cons (vec (cat p ".scales") "F32" 1 128 4)
+                (cons (vec (cat p ".qzeros") "I32" 1 16 4)
+                      (cons (vec (cat p ".qweight") "I32" 128 16 4) acc)))))))
+
+  ;; Writes a minimal valid 1-layer AWQ INT4 model directory.
+  (def write-awq-model ((dir str)) -> i64 (!io !ffi)
+    (r-mkdir dir 493)
+    (write-zeros-file (cat dir "/config.json")
+      "{\"model_type\":\"llama\",\"hidden_size\":128,\"intermediate_size\":128,\"num_hidden_layers\":1,\"num_attention_heads\":1,\"num_key_value_heads\":1,\"head_dim\":128,\"vocab_size\":16,\"max_position_embeddings\":2048,\"quantization_config\":{\"quant_method\":\"awq\",\"bits\":4,\"group_size\":128,\"version\":\"gemm\",\"zero_point\":true}}")
+    (let* ((projs (list "model.layers.0.self_attn.q_proj" "model.layers.0.self_attn.k_proj"
+                        "model.layers.0.self_attn.v_proj" "model.layers.0.self_attn.o_proj"
+                        "model.layers.0.mlp.gate_proj" "model.layers.0.mlp.up_proj" "model.layers.0.mlp.down_proj"))
+           (pts (awq-proj-ts projs nil))
+           (ts (append (list (vec "model.embed_tokens.weight" "BF16" 16 128 2)
+                             (vec "model.norm.weight" "BF16" 128 0 2)
+                             (vec "lm_head.weight" "BF16" 16 128 2)
+                             (vec "model.layers.0.input_layernorm.weight" "BF16" 128 0 2)
+                             (vec "model.layers.0.post_attention_layernorm.weight" "BF16" 128 0 2))
+                       pts))
+           (built (build-st-hdr-loop ts 0 t nil)))
+      (write-st-header-zeros (cat dir "/model.safetensors") (cat "{" (car built) "}") (cdr built)))))

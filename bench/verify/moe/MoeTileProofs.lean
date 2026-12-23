@@ -77,38 +77,30 @@ theorem paddedCount_aligned_and_bounded (TM c : Nat) (hTM : 0 < TM) :
     paddedCount TM c < c + TM ∧
     paddedCount TM 0 = 0 := by
   unfold paddedCount
-  have hmod0 : ((c + TM - 1) / TM * TM) % TM = 0 := Nat.mul_mod_left _ _
-  have hdiv : ((c + TM - 1) / TM) * TM + (c + TM - 1) % TM = c + TM - 1 := by
-    rw [Nat.mul_comm]; exact Nat.div_add_mod (c + TM - 1) TM
-  have hrem : (c + TM - 1) % TM < TM := Nat.mod_lt (c + TM - 1) hTM
-  have hz : (0 + TM - 1) / TM = 0 := Nat.div_eq_of_lt (by omega)
-  refine ⟨hmod0, by omega, by omega, by omega, ?_⟩
-  rw [hz, Nat.zero_mul]
+  have hdiv := Nat.div_add_mod (c + TM - 1) TM
+  have hrem := Nat.mod_lt (c + TM - 1) hTM
+  rw [Nat.mul_comm] at hdiv
+  refine .intro (Nat.mul_mod_left _ _) (.intro (by omega) (.intro (by omega) (.intro (by omega) ?_)))
+  rw [Nat.div_eq_of_lt (by omega : 0 + TM - 1 < TM), Nat.zero_mul]
 
 /-- Every `paddedOffsets[e]` is a multiple of `TM`. -/
 theorem paddedOffsets_aligned (TM : Nat) (hTM : 0 < TM) (counts : Nat → Nat) (e : Nat) :
     paddedOffsets TM counts e % TM = 0 := by
   induction e with
-  | zero => simp [paddedOffsets]
+  | zero => rfl
   | succ e ih =>
-    simp only [paddedOffsets]
-    have hc := (paddedCount_aligned_and_bounded TM (counts e) hTM).1
-    rw [Nat.add_mod, ih, hc]
-    simp
+    rw [paddedOffsets, Nat.add_mod, ih, (paddedCount_aligned_and_bounded TM (counts e) hTM).1, Nat.zero_mod]
 
 /-- `paddedOffsets` is monotonically non-decreasing in `e`. -/
 theorem paddedOffsets_monotone (TM : Nat) (counts : Nat → Nat) :
     ∀ e1 e2, e1 ≤ e2 → paddedOffsets TM counts e1 ≤ paddedOffsets TM counts e2 := by
   intro e1 e2 hle
   induction e2 with
-  | zero =>
-    have he0 : e1 = 0 := by omega
-    rw [he0]; exact Nat.le_refl _
+  | zero => simp [Nat.le_zero.mp hle]
   | succ e2 ih =>
-    by_cases h : e1 = e2 + 1
-    · rw [h]; exact Nat.le_refl _
-    · have := ih (by omega)
-      simp only [paddedOffsets]; omega
+    rcases Nat.lt_or_eq_of_le hle with h | h
+    . have := ih (by omega); simp only [paddedOffsets]; omega
+    . simp [h]
 
 /-- Upper bound `paddedOffsets[E] <= M + E * (TM - 1)` where `M = sumCounts counts E`. -/
 theorem paddedOffsets_upper_bound (TM : Nat) (hTM : 0 < TM)
@@ -117,24 +109,16 @@ theorem paddedOffsets_upper_bound (TM : Nat) (hTM : 0 < TM)
   induction E with
   | zero => simp [paddedOffsets, sumCounts]
   | succ E ih =>
-    simp only [paddedOffsets, sumCounts]
     have hc := (paddedCount_aligned_and_bounded TM (counts E) hTM).2.2.1
-    have hmul : (E + 1) * (TM - 1) = E * (TM - 1) + (TM - 1) := by
-      rw [Nat.add_mul, Nat.one_mul]
+    simp only [paddedOffsets, sumCounts, Nat.add_mul, Nat.one_mul]
     omega
 
 theorem tileOffsets_mul_TM (TM : Nat) (hTM : 0 < TM) (counts : Nat → Nat) (e : Nat) :
     tileOffsets TM counts e * TM = paddedOffsets TM counts e := by
-  unfold tileOffsets
-  have hmod := paddedOffsets_aligned TM hTM counts e
-  have hdiv : (paddedOffsets TM counts e / TM) * TM + paddedOffsets TM counts e % TM =
-      paddedOffsets TM counts e := by
-    rw [Nat.mul_comm]; exact Nat.div_add_mod (paddedOffsets TM counts e) TM
-  omega
+  exact Nat.div_mul_cancel (Nat.dvd_of_mod_eq_zero (paddedOffsets_aligned TM hTM counts e))
 
 theorem tileOffsets_monotone (TM : Nat) (counts : Nat → Nat) (e1 e2 : Nat) (hle : e1 ≤ e2) :
     tileOffsets TM counts e1 ≤ tileOffsets TM counts e2 := by
-  unfold tileOffsets
   exact Nat.div_le_div_right (paddedOffsets_monotone TM counts e1 e2 hle)
 
 /-- `totalTiles TM counts E <= M / TM + E` (justifying the `tile_map[M/16 + E]`
@@ -143,26 +127,17 @@ theorem totalTiles_upper_bound (TM : Nat) (hTM : 0 < TM)
     (counts : Nat → Nat) (E M : Nat) (hsum : sumCounts counts E = M) :
     totalTiles TM counts E * TM ≤ M + E * (TM - 1) ∧
     totalTiles TM counts E ≤ M / TM + E := by
-  unfold totalTiles
   have hmul := tileOffsets_mul_TM TM hTM counts E
   have hub := paddedOffsets_upper_bound TM hTM counts E
+  have hM := Nat.div_add_mod M TM
+  have hE := Nat.mul_le_mul_left E (Nat.sub_le TM 1)
+  have hr := Nat.mod_lt M hTM
   rw [hsum] at hub
-  have h1 : tileOffsets TM counts E * TM ≤ M + E * (TM - 1) := by omega
-  have h2 : tileOffsets TM counts E ≤ M / TM + E := by
-    have hM : (M / TM) * TM + M % TM = M := by
-      rw [Nat.mul_comm]; exact Nat.div_add_mod M TM
-    have hrem : M % TM < TM := Nat.mod_lt M hTM
-    have hETM : E * (TM - 1) + E = E * TM := by
-      have : TM = (TM - 1) + 1 := by omega
-      conv => rhs; rw [this]
-      rw [Nat.mul_add, Nat.mul_one]
-    have hlt : tileOffsets TM counts E * TM < (M / TM + E + 1) * TM := by
-      rw [Nat.add_mul, Nat.add_mul, Nat.one_mul]
-      omega
-    have hle : tileOffsets TM counts E < M / TM + E + 1 :=
-      Nat.lt_of_mul_lt_mul_right hlt
-    omega
-  exact ⟨h1, h2⟩
+  rw [Nat.mul_comm] at hM
+  have h1 : totalTiles TM counts E * TM <= M + E * (TM - 1) := by unfold totalTiles; omega
+  have h2 : totalTiles TM counts E * TM < (M / TM + E + 1) * TM := by
+    simp only [Nat.add_mul, Nat.one_mul]; omega
+  exact .intro h1 (Nat.le_of_lt_succ (Nat.lt_of_mul_lt_mul_right h2))
 
 /-- Exact tight launch-grid bound (`mt16 = min(M, (M + E * 15) / 16)` in
     `ext/ml/moe/amoe_launch.cuh:84-85,174-175` and `max_tiles = (M + E * 63) / 64`
@@ -174,34 +149,25 @@ theorem totalTiles_tight_grid_bound (TM : Nat) (hTM : 0 < TM)
     totalTiles TM counts E ≤ M ∧
     totalTiles TM counts E ≤ (M + E * (TM - 1)) / TM ∧
     totalTiles TM counts E ≤ min M ((M + E * (TM - 1)) / TM) := by
-  have hmul := tileOffsets_mul_TM TM hTM counts E
   have hub := (totalTiles_upper_bound TM hTM counts E M hsum).1
-  have hleDiv : totalTiles TM counts E ≤ (M + E * (TM - 1)) / TM :=
-    (Nat.le_div_iff_mul_le hTM).mpr hub
-  have hleM : totalTiles TM counts E ≤ M := by
-    have haux : ∀ n, paddedOffsets TM counts n ≤ sumCounts counts n * TM := by
-      intro n
-      induction n with
-      | zero => simp [paddedOffsets, sumCounts]
-      | succ n ih =>
-        simp only [paddedOffsets, sumCounts, Nat.add_mul]
-        have hstep : paddedCount TM (counts n) ≤ counts n * TM := by
-          cases hc : counts n with
-          | zero =>
-            rw [(paddedCount_aligned_and_bounded TM 0 hTM).2.2.2.2]
-            simp
-          | succ c' =>
-            have hb := (paddedCount_aligned_and_bounded TM (c' + 1) hTM).2.2.1
-            have hmul1 : (c' + 1) * TM = c' * TM + TM := by rw [Nat.add_mul, Nat.one_mul]
-            have hge : c' ≤ c' * TM := Nat.le_mul_of_pos_right c' hTM
-            omega
-        omega
-    have hpad := haux E
-    rw [hsum] at hpad
-    unfold totalTiles
-    rw [← hmul] at hpad
-    exact Nat.le_of_mul_le_mul_right hpad hTM
-  exact ⟨hleM, hleDiv, Nat.le_min.mpr ⟨hleM, hleDiv⟩⟩
+  have hleDiv : totalTiles TM counts E <= (M + E * (TM - 1)) / TM := (Nat.le_div_iff_mul_le hTM).mpr hub
+  have haux : forall n, paddedOffsets TM counts n <= sumCounts counts n * TM := by
+    intro n
+    induction n with
+    | zero => simp [paddedOffsets, sumCounts]
+    | succ n ih =>
+      have hstep : paddedCount TM (counts n) <= counts n * TM := by
+        cases counts n with
+        | zero => simp [(paddedCount_aligned_and_bounded TM 0 hTM).2.2.2.2]
+        | succ c =>
+          have hb := (paddedCount_aligned_and_bounded TM (c + 1) hTM).2.2.1
+          have hge := Nat.le_mul_of_pos_right c hTM
+          rw [Nat.add_mul, Nat.one_mul]; omega
+      simp only [paddedOffsets, sumCounts, Nat.add_mul]; omega
+  have hpad := haux E
+  rw [hsum, <- tileOffsets_mul_TM TM hTM counts E] at hpad
+  have hleM := Nat.le_of_mul_le_mul_right hpad hTM
+  exact .intro hleM (.intro hleDiv (Nat.le_min.mpr (.intro hleM hleDiv)))
 
 /-! ## 2. Padded slot map, binary-search tile lookup, and persistent grid -/
 
@@ -249,9 +215,9 @@ theorem paddedSlotMap_injective_disjoint_cover (TM : Nat) (hTM : 0 < TM)
       paddedOffsets TM counts (e1 + 1) ≤ paddedOffsets TM counts e2 ∨
       paddedOffsets TM counts (e2 + 1) ≤ paddedOffsets TM counts e1 := by
     intro e1 e2 hne
-    by_cases hlt : e1 < e2
-    · left; exact paddedOffsets_monotone TM counts (e1 + 1) e2 (by omega)
-    · right; exact paddedOffsets_monotone TM counts (e2 + 1) e1 (by omega)
+    rcases Nat.lt_or_gt_of_ne hne with h | h
+    . exact Or.inl (paddedOffsets_monotone TM counts (e1 + 1) e2 h)
+    . exact Or.inr (paddedOffsets_monotone TM counts (e2 + 1) e1 h)
   refine ⟨hdisj, ?_, ?_, ?_⟩
   · intro e he r hr
     have hc := (paddedCount_aligned_and_bounded TM (counts e) hTM).2.1
@@ -263,14 +229,9 @@ theorem paddedSlotMap_injective_disjoint_cover (TM : Nat) (hTM : 0 < TM)
     omega
   · intro e1 e2 r1 r2 hr1 hr2 heq
     unfold paddedSlotMap at heq
-    have hsame : e1 = e2 := by
-      by_cases h : e1 = e2
-      · exact h
-      · rcases hdisj e1 e2 h with h1 | h2
-        · simp only [paddedOffsets] at h1; omega
-        · simp only [paddedOffsets] at h2; omega
-    subst hsame
-    exact ⟨rfl, by omega⟩
+    by_cases h : e1 = e2
+    . subst h; exact .intro rfl (by omega)
+    . rcases hdisj e1 e2 h with h1 | h1 <;> simp only [paddedOffsets] at h1 <;> omega
   · intro p hp
     obtain ⟨e, he, hlo, hhi⟩ := exists_expert_for_padded_row TM counts E p hp
     simp only [paddedOffsets] at hhi
@@ -301,27 +262,19 @@ theorem bsearchStep_spec (arr : Nat → Nat) (tid : Nat) :
   induction fuel with
   | zero =>
     intro lo hi hlt hspan hlo hhi
-    have heq : hi = lo + 1 := by omega
-    subst heq
+    obtain rfl : hi = lo + 1 := by omega
     simp [bsearchStep, hlo, hhi]
   | succ fuel ih =>
     intro lo hi hlt hspan hlo hhi
     simp only [bsearchStep]
-    by_cases hbase : lo + 1 ≥ hi
-    · have heq : hi = lo + 1 := by omega
-      subst heq
-      simp only [hbase, ite_true]
-      exact ⟨Nat.le_refl _, by omega, hlo, hhi⟩
-    · simp only [hbase, ite_false]
-      have hmidLo : lo < (lo + hi) / 2 := by omega
-      have hmidHi : (lo + hi) / 2 < hi := by omega
-      by_cases hle : arr ((lo + hi) / 2) ≤ tid
-      · simp only [hle, ite_true]
-        have r := ih ((lo + hi) / 2) hi hmidHi (by omega) hle hhi
-        exact ⟨by omega, r.2.1, r.2.2.1, r.2.2.2⟩
-      · simp only [hle, ite_false]
-        have r := ih lo ((lo + hi) / 2) hmidLo (by omega) hlo (by omega)
-        exact ⟨r.1, by omega, r.2.2.1, r.2.2.2⟩
+    split
+    . obtain rfl : hi = lo + 1 := by omega
+      exact .intro (Nat.le_refl _) (.intro (by omega) (.intro hlo hhi))
+    . split
+      . have r := ih ((lo + hi) / 2) hi (by omega) (by omega) (by assumption) hhi
+        exact .intro (by omega) r.2
+      . have r := ih lo ((lo + hi) / 2) (by omega) (by omega) hlo (by omega)
+        exact .intro r.1 (.intro (by omega) r.2.2)
 
 /-- Binary search over `tileOffsets[0..E]` for `tid < totalTiles`. -/
 def tileExpertSearch (TM : Nat) (counts : Nat → Nat) (E tid : Nat) : Nat :=
@@ -338,23 +291,16 @@ theorem tile_expert_search_exact (TM : Nat) (counts : Nat → Nat) (E tid : Nat)
     tid < tileOffsets TM counts (e + 1) ∧
     (∀ e' < E, tileOffsets TM counts e' ≤ tid → tid < tileOffsets TM counts (e' + 1) → e' = e) := by
   intro e
-  have hEpos : 0 < E := by
-    cases E with
-    | zero => simp [totalTiles, tileOffsets, paddedOffsets] at htid
-    | succ _ => omega
-  have h0 : tileOffsets TM counts 0 = 0 := by simp [tileOffsets, paddedOffsets]
-  have hr := bsearchStep_spec (tileOffsets TM counts) tid E 0 E hEpos (by omega) (by omega) htid
-  have hlo : tileOffsets TM counts e ≤ tid := hr.2.2.1
+  have hEpos : 0 < E := Nat.pos_of_ne_zero fun h => by subst h; simp [totalTiles, tileOffsets, paddedOffsets] at htid
+  have hr := bsearchStep_spec (tileOffsets TM counts) tid E 0 E hEpos (by omega)
+    (by simp [tileOffsets, paddedOffsets]) htid
+  have hlo : tileOffsets TM counts e <= tid := hr.2.2.1
   have hhi : tid < tileOffsets TM counts (e + 1) := hr.2.2.2
-  refine ⟨hr.2.1, hlo, hhi, ?_⟩
-  intro e' _ hlo' hhi'
-  by_cases hlt : e' < e
-  · have hm := tileOffsets_monotone TM counts (e' + 1) e (by omega)
-    omega
-  · by_cases hgt : e < e'
-    · have hm := tileOffsets_monotone TM counts (e + 1) e' (by omega)
-      omega
-    · omega
+  refine .intro hr.2.1 (.intro hlo (.intro hhi fun e' _ hlo' hhi' => ?_))
+  rcases Nat.lt_trichotomy e' e with h | h | h
+  . have := tileOffsets_monotone TM counts (e' + 1) e h; omega
+  . exact h
+  . have := tileOffsets_monotone TM counts (e + 1) e' h; omega
 
 /-- Every row access `(tid, rowOffset)` (`tid < totalTiles`, `rowOffset < TM`)
     maps to an in-bounds padded row `< paddedOffsets[e+1] <= paddedOffsets[E] <= M + E * (TM - 1)`,
@@ -374,42 +320,34 @@ theorem tile_access_in_bounds (TM : Nat) (hTM : 0 < TM)
   intro e localRow paddedRow
   have hsearch := tile_expert_search_exact TM counts E tid htid
   have heE : e < E := hsearch.1
-  have hlo : tileOffsets TM counts e ≤ tid := hsearch.2.1
+  have hlo : tileOffsets TM counts e <= tid := hsearch.2.1
   have hhi : tid < tileOffsets TM counts (e + 1) := hsearch.2.2.1
   have hmE := tileOffsets_mul_TM TM hTM counts e
   have hmE1 := tileOffsets_mul_TM TM hTM counts (e + 1)
   have hmono := paddedOffsets_monotone TM counts (e + 1) E (by omega)
   have hub := paddedOffsets_upper_bound TM hTM counts E
+  have h1 := Nat.mul_le_mul_right TM hlo
+  have h2 := Nat.mul_le_mul_right TM (Nat.succ_le_of_lt hhi)
+  rw [Nat.succ_mul] at h2
   rw [hsum] at hub
   have hEq : paddedRow = tid * TM + rowOffset := by
-    unfold paddedRow localRow
-    rw [← hmE, Nat.sub_mul]
-    have : tileOffsets TM counts e * TM ≤ tid * TM := Nat.mul_le_mul_right TM hlo
-    omega
-  have hlt1 : paddedRow < paddedOffsets TM counts (e + 1) := by
-    rw [hEq, ← hmE1]
-    have : (tid + 1) * TM ≤ tileOffsets TM counts (e + 1) * TM :=
-      Nat.mul_le_mul_right TM (by omega)
-    rw [Nat.add_mul, Nat.one_mul] at this
-    omega
-  have hraw : ∀ n, rawOffsets counts n = sumCounts counts n := by
+    unfold paddedRow localRow; rw [Nat.sub_mul]; omega
+  have hraw : forall n, rawOffsets counts n = sumCounts counts n := by
     intro n; induction n with
     | zero => rfl
     | succ n ihn => simp [rawOffsets, sumCounts, ihn]
-  have hrawMono : ∀ a b, a ≤ b → rawOffsets counts a ≤ rawOffsets counts b := by
-    intro a b hab
+  have hrawMono : forall b, e + 1 <= b -> rawOffsets counts (e + 1) <= rawOffsets counts b := by
+    intro b hb
     induction b with
-    | zero => have ha0 : a = 0 := by omega
-              rw [ha0]; exact Nat.le_refl _
+    | zero => omega
     | succ b ihb =>
-      by_cases h : a = b + 1
-      · rw [h]; exact Nat.le_refl _
-      · have := ihb (by omega); simp only [rawOffsets]; omega
-  refine ⟨hEq, hlt1, by omega, by omega, ?_⟩
-  intro hreal
-  have hnext : rawOffsets counts (e + 1) = rawOffsets counts e + counts e := rfl
-  have hm2 := hrawMono (e + 1) E (by omega)
+      rcases Nat.lt_or_eq_of_le hb with h | h
+      . exact Nat.le_trans (ihb (by omega)) (Nat.le_add_right _ _)
+      . simp [h]
+  refine .intro hEq (.intro (by omega) (.intro (by omega) (.intro (by omega) fun hreal => ?_)))
+  have hm2 := hrawMono E (by omega)
   rw [hraw E, hsum] at hm2
+  simp only [rawOffsets] at hm2
   omega
 
 /-- Persistent grid-stride schedule `tid = cta + iter * gridSize` visits every
@@ -424,20 +362,15 @@ theorem persistent_grid_covers_all_tiles (gridSize numTiles : Nat) (hG : 0 < gri
       cta1 + iter1 * gridSize = cta2 + iter2 * gridSize →
       cta1 = cta2 ∧ iter1 = iter2) := by
   constructor
-  · intro tid _
-    have hdiv : (tid / gridSize) * gridSize + tid % gridSize = tid := by
-      rw [Nat.mul_comm]; exact Nat.div_add_mod tid gridSize
-    exact ⟨Nat.mod_lt tid hG, by omega⟩
-  · intro cta1 iter1 cta2 iter2 h1 h2 heq
-    have hmod : cta1 = cta2 := by
-      have hm1 : (cta1 + iter1 * gridSize) % gridSize = cta1 := by
-        rw [Nat.add_comm, Nat.mul_comm, Nat.mul_add_mod, Nat.mod_eq_of_lt h1]
-      have hm2 : (cta2 + iter2 * gridSize) % gridSize = cta2 := by
-        rw [Nat.add_comm, Nat.mul_comm, Nat.mul_add_mod, Nat.mod_eq_of_lt h2]
-      rw [← hm1, heq, hm2]
-    subst hmod
-    have hmul : iter1 * gridSize = iter2 * gridSize := by omega
-    exact ⟨rfl, Nat.eq_of_mul_eq_mul_right hG hmul⟩
+  . intro tid _
+    have hdiv := Nat.div_add_mod tid gridSize
+    rw [Nat.mul_comm] at hdiv
+    exact .intro (Nat.mod_lt tid hG) (by omega)
+  . intro cta1 iter1 cta2 iter2 h1 h2 heq
+    rcases Nat.lt_trichotomy iter1 iter2 with h | h | h
+    . have := Nat.mul_le_mul_right gridSize (Nat.succ_le_of_lt h); rw [Nat.succ_mul] at this; omega
+    . subst h; exact .intro (by omega) rfl
+    . have := Nat.mul_le_mul_right gridSize (Nat.succ_le_of_lt h); rw [Nat.succ_mul] at this; omega
 
 /-! ## 3. W4A16 nibble bijectivity, group-128 indexing, and Split-K partitioning -/
 
@@ -485,34 +418,16 @@ theorem w4_group128_in_bounds (E KGroups NDim : Nat)
     w4ScaleIdx KGroups NDim e g n < E * KGroups * NDim ∧
     w4tByteOffset KDim NDim e n g byteInGroup < E * NDim * (KDim / 2) := by
   intro KDim g
-  have hg : g < KGroups := (Nat.div_lt_iff_lt_mul (by omega : 0 < 128)).mpr (by rw [Nat.mul_comm]; exact hk)
-  have h1 : e * KGroups + g < E * KGroups := by
-    have : (e + 1) * KGroups ≤ E * KGroups := Nat.mul_le_mul_right KGroups (by omega)
-    rw [Nat.add_mul, Nat.one_mul] at this; omega
-  have h2 : w4ScaleIdx KGroups NDim e g n < E * KGroups * NDim := by
-    unfold w4ScaleIdx
-    have : (e * KGroups + g + 1) * NDim ≤ (E * KGroups) * NDim :=
-      Nat.mul_le_mul_right NDim (by omega)
-    rw [Nat.add_mul, Nat.one_mul] at this; omega
-  have hhalf : KDim / 2 = 64 * KGroups := by
-    unfold KDim
-    have : 128 * KGroups = 2 * (64 * KGroups) := by omega
-    rw [this, Nat.mul_div_right _ (by omega)]
-  have h3 : g * 64 + byteInGroup < KDim / 2 := by
-    rw [hhalf]
-    have : (g + 1) * 64 ≤ KGroups * 64 := Nat.mul_le_mul_right 64 (by omega)
-    rw [Nat.add_mul, Nat.one_mul] at this
-    have hcomm : KGroups * 64 = 64 * KGroups := Nat.mul_comm _ _
-    omega
-  have h4 : e * NDim + n < E * NDim := by
-    have : (e + 1) * NDim ≤ E * NDim := Nat.mul_le_mul_right NDim (by omega)
-    rw [Nat.add_mul, Nat.one_mul] at this; omega
-  have h5 : w4tByteOffset KDim NDim e n g byteInGroup < E * NDim * (KDim / 2) := by
-    unfold w4tByteOffset
-    have : (e * NDim + n + 1) * (KDim / 2) ≤ (E * NDim) * (KDim / 2) :=
-      Nat.mul_le_mul_right (KDim / 2) (by omega)
-    rw [Nat.add_mul, Nat.one_mul] at this; omega
-  exact ⟨hg, h2, h5⟩
+  have key : forall a A b B : Nat, a < A -> b < B -> a * B + b < A * B := by
+    intro a A b B ha hb
+    have := Nat.mul_le_mul_right B (Nat.succ_le_of_lt ha)
+    rw [Nat.succ_mul] at this; omega
+  have hg : g < KGroups := (Nat.div_lt_iff_lt_mul (by omega)).mpr (by rw [Nat.mul_comm]; exact hk)
+  have hhalf : KDim / 2 = 64 * KGroups := by simp only [KDim]; omega
+  have h3 : g * 64 + byteInGroup < KDim / 2 := by rw [hhalf, Nat.mul_comm 64]; exact key _ _ _ _ hg hb
+  have h5 := key _ _ _ _ (key _ _ _ _ he hn) h3
+  refine .intro hg (.intro (key _ _ _ _ (key _ _ _ _ he hg) hn) ?_)
+  unfold w4tByteOffset; omega
 
 /-- Group-major W4A16 scale index is injective on `(e, g, n)`. -/
 theorem w4_scale_index_injective (KGroups NDim : Nat) (hKG : 0 < KGroups) (hN : 0 < NDim)
@@ -522,24 +437,17 @@ theorem w4_scale_index_injective (KGroups NDim : Nat) (hKG : 0 < KGroups) (hN : 
     (heq : w4ScaleIdx KGroups NDim e1 g1 n1 = w4ScaleIdx KGroups NDim e2 g2 n2) :
     e1 = e2 ∧ g1 = g2 ∧ n1 = n2 := by
   unfold w4ScaleIdx at heq
-  have hn : n1 = n2 := by
-    have hm1 : ((e1 * KGroups + g1) * NDim + n1) % NDim = n1 := by
-      rw [Nat.mul_comm _ NDim, Nat.mul_add_mod, Nat.mod_eq_of_lt hn1]
-    have hm2 : ((e2 * KGroups + g2) * NDim + n2) % NDim = n2 := by
-      rw [Nat.mul_comm _ NDim, Nat.mul_add_mod, Nat.mod_eq_of_lt hn2]
-    rw [← hm1, heq, hm2]
-  subst hn
-  have houter : e1 * KGroups + g1 = e2 * KGroups + g2 :=
-    Nat.eq_of_mul_eq_mul_right hN (by omega)
-  have hg : g1 = g2 := by
-    have hm1 : (e1 * KGroups + g1) % KGroups = g1 := by
-      rw [Nat.mul_comm _ KGroups, Nat.mul_add_mod, Nat.mod_eq_of_lt hg1]
-    have hm2 : (e2 * KGroups + g2) % KGroups = g2 := by
-      rw [Nat.mul_comm _ KGroups, Nat.mul_add_mod, Nat.mod_eq_of_lt hg2]
-    rw [← hm1, houter, hm2]
-  subst hg
-  have he : e1 = e2 := Nat.eq_of_mul_eq_mul_right hKG (by omega)
-  exact ⟨he, rfl, rfl⟩
+  have key : forall a b x y M : Nat, x < M -> y < M -> a * M + x = b * M + y -> a = b /\ x = y := by
+    intro a b x y M hx hy h
+    rcases Nat.lt_trichotomy a b with h' | h' | h'
+    . have := Nat.mul_le_mul_right M (Nat.succ_le_of_lt h'); rw [Nat.succ_mul] at this; omega
+    . subst h'; exact .intro rfl (by omega)
+    . have := Nat.mul_le_mul_right M (Nat.succ_le_of_lt h'); rw [Nat.succ_mul] at this; omega
+  have _ := hKG
+  have _ := hN
+  have .intro h1 hn := key _ _ _ _ _ hn1 hn2 heq
+  have .intro he hg := key _ _ _ _ _ hg1 hg2 h1
+  exact .intro he (.intro hg hn)
 
 /-- Whole-group-128 Split-K start group `g_start(s) = (s * K_groups) / split_k`. -/
 def splitKGroupStart (KGroups splitK s : Nat) : Nat :=
@@ -564,45 +472,28 @@ theorem splitK_group128_partition_cover (KGroups splitK : Nat)
       g < splitKGroupStart KGroups splitK (s + 1)) ∧
     (∀ s, splitKKStart KGroups splitK s % 128 = 0) := by
   have hSpos : 0 < splitK := by omega
-  have h0 : splitKGroupStart KGroups splitK 0 = 0 := by
-    simp [splitKGroupStart]
-  have hEnd : splitKGroupStart KGroups splitK splitK = KGroups := by
-    unfold splitKGroupStart
-    exact Nat.mul_div_right KGroups hSpos
-  have hStrict : ∀ s, splitKGroupStart KGroups splitK s < splitKGroupStart KGroups splitK (s + 1) := by
+  have h0 : splitKGroupStart KGroups splitK 0 = 0 := by simp [splitKGroupStart]
+  have hEnd : splitKGroupStart KGroups splitK splitK = KGroups := Nat.mul_div_right KGroups hSpos
+  have hStrict : forall s, splitKGroupStart KGroups splitK s < splitKGroupStart KGroups splitK (s + 1) := by
     intro s
-    unfold splitKGroupStart
-    have hmul : (s + 1) * KGroups = s * KGroups + KGroups := by rw [Nat.add_mul, Nat.one_mul]
-    rw [hmul]
-    have h1 : s * KGroups + splitK ≤ s * KGroups + KGroups := by omega
-    have h2 : (s * KGroups + splitK) / splitK = s * KGroups / splitK + 1 :=
-      Nat.add_div_right (s * KGroups) hSpos
-    have h3 : (s * KGroups + splitK) / splitK ≤ (s * KGroups + KGroups) / splitK :=
-      Nat.div_le_div_right h1
-    omega
-  have hMono : ∀ a b, a ≤ b → splitKGroupStart KGroups splitK a ≤ splitKGroupStart KGroups splitK b := by
-    intro a b hab
-    unfold splitKGroupStart
-    exact Nat.div_le_div_right (Nat.mul_le_mul_right KGroups hab)
-  have hCover : ∀ n g, g < splitKGroupStart KGroups splitK n →
-      ∃ s < n, splitKGroupStart KGroups splitK s ≤ g ∧
-        g < splitKGroupStart KGroups splitK (s + 1) := by
+    have h2 := Nat.add_div_right (s * KGroups) hSpos
+    have h3 : (s * KGroups + splitK) / splitK <= (s * KGroups + KGroups) / splitK := Nat.div_le_div_right (by omega)
+    unfold splitKGroupStart; rw [Nat.add_mul, Nat.one_mul]; omega
+  have hMono : forall a b, a <= b -> splitKGroupStart KGroups splitK a <= splitKGroupStart KGroups splitK b :=
+    fun a b hab => Nat.div_le_div_right (Nat.mul_le_mul_right KGroups hab)
+  have hCover : forall n g, g < splitKGroupStart KGroups splitK n -> exists s, s < n /\
+      splitKGroupStart KGroups splitK s <= g /\ g < splitKGroupStart KGroups splitK (s + 1) := by
     intro n
     induction n with
     | zero => intro g hg; rw [h0] at hg; omega
     | succ n ih =>
       intro g hg
       by_cases hprev : g < splitKGroupStart KGroups splitK n
-      · obtain ⟨s, hs, hlo, hhi⟩ := ih g hprev
-        exact ⟨s, by omega, hlo, hhi⟩
-      · exact ⟨n, by omega, by omega, hg⟩
-  refine ⟨h0, hEnd, fun s _ => hStrict s, fun s1 s2 hlt => hMono (s1 + 1) s2 (by omega), ?_, ?_⟩
-  · intro g hg
-    rw [← hEnd] at hg
-    exact hCover splitK g hg
-  · intro s
-    unfold splitKKStart
-    exact Nat.mul_mod_right 128 _
+      . have .intro s (.intro hs h) := ih g hprev
+        exact .intro s (.intro (by omega) h)
+      . exact .intro n (.intro (by omega) (.intro (by omega) hg))
+  refine .intro h0 (.intro hEnd (.intro (fun s _ => hStrict s) (.intro (fun s1 s2 h => hMono (s1 + 1) s2 h) ?_)))
+  exact .intro (fun g hg => hCover splitK g (by rw [hEnd]; exact hg)) fun s => Nat.mul_mod_right 128 _
 
 /-! ## 4. FP8 E4M3 scale-floor safety and NaN-propagating amax reduction -/
 
@@ -621,23 +512,13 @@ theorem fp8_scale_floor_safe (sMin amax absX : Nat) (hMin : 0 < sMin) (hle : abs
     absX * 448 / fp8ScaleNum sMin amax ≤ 448 := by
   unfold fp8ScaleNum
   by_cases hz : amax = 0
-  · subst hz
-    have hx0 : absX = 0 := by omega
-    subst hx0
+  . subst hz
+    obtain rfl : absX = 0 := by omega
     simp
-  · simp only [hz, ite_false]
-    have hpos : 0 < max amax (448 * sMin) := by
-      have : 448 * sMin ≤ max amax (448 * sMin) := Nat.le_max_right _ _
-      omega
-    have hamax : amax ≤ max amax (448 * sMin) := Nat.le_max_left _ _
-    have hmul : absX * 448 ≤ 448 * max amax (448 * sMin) := by
-      rw [Nat.mul_comm absX 448]
-      exact Nat.mul_le_mul_left 448 (by omega)
-    have hdiv : absX * 448 / max amax (448 * sMin) ≤ 448 :=
-      (Nat.div_le_iff_le_mul_add_pred hpos).mpr (by
-        have h1 : 448 * max amax (448 * sMin) = max amax (448 * sMin) * 448 := Nat.mul_comm _ _
-        omega)
-    exact ⟨hpos, fun h => False.elim h, hdiv⟩
+  . simp only [hz, reduceIte]
+    have hpos : 0 < max amax (448 * sMin) := by omega
+    refine .intro hpos (.intro (fun h => h.elim) ?_)
+    exact (Nat.div_le_iff_le_mul_add_pred hpos).mpr (by omega)
 
 /-- Option-tagged NaN-propagating `amoe_amax_reduce`: `none` = NaN, `some v` = finite magnitude. -/
 def amaxReduceOp (a b : Option Nat) : Option Nat :=
@@ -657,19 +538,7 @@ theorem amax_reduce_nan_propagating (xs : List (Option Nat)) :
   induction xs with
   | nil => simp [amaxReduceList]
   | cons x xs ih =>
-    simp only [amaxReduceList, List.mem_cons]
-    cases x with
-    | none => simp [amaxReduceOp]
-    | some v =>
-      cases hxs : amaxReduceList xs with
-      | none =>
-        simp only [amaxReduceOp, true_iff]
-        exact Or.inr (ih.mp hxs)
-      | some m =>
-        simp only [amaxReduceOp, reduceCtorEq, false_iff, not_or]
-        refine ⟨by simp, fun hmem => ?_⟩
-        rw [ih.mpr hmem] at hxs
-        cases hxs
+    cases x <;> cases h : amaxReduceList xs <;> simp_all [amaxReduceList, amaxReduceOp]
 
 /-! ## 5. Prefill vs decode storage separation (`B >= 33` vs `1 <= B <= 32`) -/
 
@@ -759,44 +628,7 @@ theorem prefill_decode_storage_separation
       selectTM B K E cutoff = 16 ∧
       1 ≤ selectSplitK B numSMs estTiles nTiles numKGroups ∧
       selectSplitK B numSMs estTiles nTiles numKGroups ≤ min 16 numKGroups) := by
-  constructor
-  · intro hPre
-    have hnot : ¬(B ≤ 32) := by omega
-    have hsk : selectSplitK B numSMs estTiles nTiles numKGroups = 1 := by
-      simp [selectSplitK, hnot]
-    have hxf : touchesXFp8Tok B K E cutoff dtype = false :=
-      prefill_never_touches_x_fp8_tok B K E cutoff dtype hPre
-    have hdec : usesDecodeOnlyStorage B K E cutoff dtype numSMs estTiles nTiles numKGroups = false := by
-      unfold usesDecodeOnlyStorage
-      rw [hxf, hsk]
-      rfl
-    refine ⟨hsk, hxf, hdec, ?_, ?_, ?_⟩
-    · unfold selectTM
-      simp only [hnot, ite_false]
-      split <;> simp
-    · intro hNonDirect
-      unfold selectActSource isBf16Direct
-      have hbf : (decide (dtype = 0) && decide (selectTM B K E cutoff = 16)) ≠ true := by
-        intro hEq
-        simp only [Bool.and_eq_true, decide_eq_true_eq] at hEq
-        rcases hNonDirect with hdt | htm
-        · exact hdt hEq.1
-        · omega
-      simp [hnot, hbf]
-    · intro hDirect
-      unfold selectActSource isBf16Direct
-      simp [hDirect.1, hDirect.2]
-  · intro _ hDec hKG
-    refine ⟨by simp [selectActSource, hDec], by simp [selectTM, hDec], ?_, ?_⟩
-    · unfold selectSplitK
-      simp only [hDec, ite_true]
-      exact Nat.le_max_left 1 _
-    · unfold selectSplitK
-      simp only [hDec, ite_true]
-      have h1 : 1 ≤ min 16 numKGroups := by omega
-      have h2 : min (numSMs / max 1 (estTiles * nTiles)) (min 16 numKGroups) ≤ min 16 numKGroups :=
-        Nat.min_le_right _ _
-      exact Nat.max_le.mpr ⟨h1, h2⟩
+  grind [isBf16Direct, selectActSource, selectSplitK, selectTM, touchesXFp8Tok, usesDecodeOnlyStorage]
 
 /-! ## 6. Hopper `sm_90a` monotonic-step paired `mbarrier` ring protocol -/
 
@@ -851,38 +683,21 @@ theorem ring_step_parity_sound (stages : Nat) (hS : 0 < stages) :
       RingInv stages ⟨st.prodStep, st.consStep + 1⟩) ∧
     (∀ st : RingState stages, RingInv stages st →
       canProduce stages st ∨ canConsume stages st) := by
-  refine ⟨?_, ?_, ?_, ?_, ?_⟩
-  · intro step
-    constructor
-    · unfold ringStage; exact Nat.add_mod_right step stages
-    · unfold ringParity flipParity
-      rw [Nat.add_div_right step hS]
-      omega
-  · intro step hge
-    have hstep : step = (step - stages) + stages := by omega
-    constructor
-    · unfold ringStage
-      conv => rhs; rw [hstep]
-      exact (Nat.add_mod_right (step - stages) stages).symm
-    · unfold ringParity flipParity
-      have hd : step / stages = (step - stages) / stages + 1 := by
-        conv => lhs; rw [hstep]
-        exact Nat.add_div_right (step - stages) hS
-      rw [hd]
-      omega
-  · intro st hinv hprod
-    unfold RingInv canProduce at *
-    dsimp only
+  refine .intro ?_ (.intro ?_ ?_)
+  . intro step
+    refine .intro (Nat.add_mod_right step stages) ?_
+    unfold ringParity flipParity
+    rw [Nat.add_div_right step hS]
     omega
-  · intro st hinv hcons
-    unfold RingInv canConsume at *
-    dsimp only
+  . intro step hge
+    have hm := Nat.add_mod_right (step - stages) stages
+    have hd := Nat.add_div_right (step - stages) hS
+    rw [Nat.sub_add_cancel hge] at hm hd
+    refine .intro hm.symm ?_
+    unfold ringParity flipParity
+    rw [hd]
     omega
-  · intro st hinv
-    unfold RingInv canProduce canConsume at *
-    by_cases h : st.consStep < st.prodStep
-    · exact Or.inr h
-    · left; omega
+  all_goals refine .intro ?_ (.intro ?_ ?_) <;> intro st <;> simp only [RingInv, canProduce, canConsume] <;> omega
 
 /-- Per-stage physical ring slot tracking active occupancy, monotonic generation
     (`gen = prodStep` at issue, avoiding 1-bit parity wrap), outstanding TMA bytes,
@@ -1023,14 +838,10 @@ theorem active_steps_distinct_slots (stages a b : Nat) (_hS : 0 < stages)
   intro heq
   have h1 := Nat.div_add_mod a stages
   have h2 := Nat.div_add_mod b stages
-  have hq : a / stages < b / stages := by
-    cases Nat.lt_or_ge (a / stages) (b / stages) with
-    | inl hlt => exact hlt
-    | inr hge =>
-      have hmul : stages * (b / stages) ≤ stages * (a / stages) := Nat.mul_le_mul_left stages hge
-      omega
-  have hmul : stages * (a / stages + 1) ≤ stages * (b / stages) := Nat.mul_le_mul_left stages hq
-  rw [Nat.mul_add, Nat.mul_one] at hmul
+  have hq : a / stages < b / stages :=
+    Nat.lt_of_not_ge fun h => by have := Nat.mul_le_mul_left stages h; omega
+  have := Nat.mul_le_mul_left stages (Nat.succ_le_of_lt hq)
+  rw [Nat.mul_succ] at this
   omega
 
 /-- Per-stage soundness of the generation-tagged 2-WG Hopper TMA + WGMMA + paired
@@ -1063,145 +874,69 @@ theorem hopper_ring_2wg_tx_and_dual_arrival_sound (stages : Nat) :
       HopperRing2WGInv stages (ring2wgRelease st) ∧
       (∀ k : Nat, st.consStep + 1 ≤ k → k < st.prodStep →
         (ring2wgRelease st).slots (k % stages) = st.slots (k % stages))) := by
-  refine ⟨?_, ?_, ?_, ?_⟩
-  · intro st txBytes hinv hfree
-    rcases hinv with ⟨hS, hle, hspan, hact, hinact⟩
-    constructor
-    · unfold HopperRing2WGInv ring2wgIssue
-      dsimp only
-      refine ⟨hS, by omega, by omega, ?_, ?_⟩
-      · intro k hk1 hk2
-        by_cases hlast : k = st.prodStep
-        · subst hlast
-          simp only [updateSlot, ↓reduceIte]
-          exact ⟨trivial, trivial⟩
-        · have hne : k % stages ≠ st.prodStep % stages :=
-            active_steps_distinct_slots stages k st.prodStep hS (by omega) (by omega)
-          simp only [updateSlot, hne, ↓reduceIte]
-          exact hact k hk1 (by omega)
-      · intro s hnotact
-        have hne : s ≠ st.prodStep % stages :=
-          fun heq => hnotact st.prodStep (by omega) (by omega) heq.symm
-        have hprev : ∀ k, st.consStep ≤ k → k < st.prodStep → k % stages ≠ s :=
-          fun k hk1 hk2 => hnotact k hk1 (by omega)
-        simp only [updateSlot, hne, ↓reduceIte]
-        exact hinact s hprev
-    · intro k hk1 hk2
-      have hne : k % stages ≠ st.prodStep % stages :=
-        active_steps_distinct_slots stages k st.prodStep hS hk2 (by omega)
-      simp only [ring2wgIssue, updateSlot, hne, ↓reduceIte]
-  · intro st slot evGen bytes hinv ha hg hle_tx
-    rcases hinv with ⟨hS, hle, hspan, hact, hinact⟩
-    have hcond : (st.slots slot).active = true ∧ evGen = (st.slots slot).gen ∧
-        bytes ≤ (st.slots slot).txPending := ⟨ha, hg, hle_tx⟩
-    constructor
-    · unfold HopperRing2WGInv ring2wgTmaComplete
-      simp only [hcond, and_self, ↓reduceIte]
-      refine ⟨hS, hle, hspan, ?_, ?_⟩
-      · intro k hk1 hk2
-        have hak := hact k hk1 hk2
-        by_cases hEq : k % stages = slot
-        · rw [hEq]; simp only [updateSlot, ↓reduceIte]; exact ⟨trivial, by rw [← hEq]; exact hak.2⟩
-        · simp only [updateSlot, hEq, ↓reduceIte]; exact hak
-      · intro s hnotact
-        have hs := hinact s hnotact
-        have hne : s ≠ slot := by
-          intro hEq; rw [hEq, ha] at hs; exact Bool.noConfusion hs.1
-        simp only [updateSlot, hne, ↓reduceIte]
-        exact hs
-    · unfold ring2wgTmaComplete
-      simp only [hcond, and_self, ↓reduceIte, updateSlot]
-      omega
-  · intro st slot evGen hinv
-    rcases hinv with ⟨hS, hle, hspan, hact, hinact⟩
-    refine ⟨?_, ?_, ?_, ?_⟩
-    · unfold ring2wgWgmmaWaitWG0
-      dsimp only
-      split
-      · rename_i hc
-        refine ⟨hS, hle, hspan, ?_, ?_⟩
-        · intro k hk1 hk2
-          have hak := hact k hk1 hk2
-          by_cases hEq : k % stages = slot
-          · rw [hEq]; simp only [updateSlot, ↓reduceIte]; exact ⟨trivial, by rw [← hEq]; exact hak.2⟩
-          · simp only [updateSlot, hEq, ↓reduceIte]; exact hak
-        · intro s hnotact
-          have hs := hinact s hnotact
-          have hne : s ≠ slot := by intro hEq; rw [hEq, hc.1] at hs; exact Bool.noConfusion hs.1
-          simp only [updateSlot, hne, ↓reduceIte]; exact hs
-      · exact ⟨hS, hle, hspan, hact, hinact⟩
-    · unfold ring2wgWgmmaWaitWG1
-      dsimp only
-      split
-      · rename_i hc
-        refine ⟨hS, hle, hspan, ?_, ?_⟩
-        · intro k hk1 hk2
-          have hak := hact k hk1 hk2
-          by_cases hEq : k % stages = slot
-          · rw [hEq]; simp only [updateSlot, ↓reduceIte]; exact ⟨trivial, by rw [← hEq]; exact hak.2⟩
-          · simp only [updateSlot, hEq, ↓reduceIte]; exact hak
-        · intro s hnotact
-          have hs := hinact s hnotact
-          have hne : s ≠ slot := by intro hEq; rw [hEq, hc.1] at hs; exact Bool.noConfusion hs.1
-          simp only [updateSlot, hne, ↓reduceIte]; exact hs
-      · exact ⟨hS, hle, hspan, hact, hinact⟩
-    · unfold ring2wgArriveWG0
-      dsimp only
-      split
-      · rename_i hc
-        refine ⟨hS, hle, hspan, ?_, ?_⟩
-        · intro k hk1 hk2
-          have hak := hact k hk1 hk2
-          by_cases hEq : k % stages = slot
-          · rw [hEq]; simp only [updateSlot, ↓reduceIte]; exact ⟨trivial, by rw [← hEq]; exact hak.2⟩
-          · simp only [updateSlot, hEq, ↓reduceIte]; exact hak
-        · intro s hnotact
-          have hs := hinact s hnotact
-          have hne : s ≠ slot := by intro hEq; rw [hEq, hc.1] at hs; exact Bool.noConfusion hs.1
-          simp only [updateSlot, hne, ↓reduceIte]; exact hs
-      · exact ⟨hS, hle, hspan, hact, hinact⟩
-    · unfold ring2wgArriveWG1
-      dsimp only
-      split
-      · rename_i hc
-        refine ⟨hS, hle, hspan, ?_, ?_⟩
-        · intro k hk1 hk2
-          have hak := hact k hk1 hk2
-          by_cases hEq : k % stages = slot
-          · rw [hEq]; simp only [updateSlot, ↓reduceIte]; exact ⟨trivial, by rw [← hEq]; exact hak.2⟩
-          · simp only [updateSlot, hEq, ↓reduceIte]; exact hak
-        · intro s hnotact
-          have hs := hinact s hnotact
-          have hne : s ≠ slot := by intro hEq; rw [hEq, hc.1] at hs; exact Bool.noConfusion hs.1
-          simp only [updateSlot, hne, ↓reduceIte]; exact hs
-      · exact ⟨hS, hle, hspan, hact, hinact⟩
-  · intro st hinv hrel
-    rcases hinv with ⟨hS, hle, hspan, hact, hinact⟩
-    rcases hrel with ⟨hlt, _, _, _, _, _, _, _⟩
-    constructor
-    · unfold HopperRing2WGInv ring2wgRelease
-      dsimp only
-      refine ⟨hS, by omega, by omega, ?_, ?_⟩
-      · intro k hk1 hk2
-        have hne : k % stages ≠ st.consStep % stages :=
-          Ne.symm (active_steps_distinct_slots stages st.consStep k hS (by omega) (by omega))
-        simp only [updateSlot, hne, ↓reduceIte]
-        exact hact k (by omega) hk2
-      · intro s hnotact
-        by_cases hhead : s = st.consStep % stages
-        · subst hhead
-          simp only [updateSlot, ↓reduceIte]
-          exact ⟨trivial, trivial, trivial, trivial, trivial, trivial⟩
-        · simp only [updateSlot, hhead, ↓reduceIte]
-          apply hinact s
-          intro k hk1 hk2
-          by_cases hk0 : k = st.consStep
-          · subst hk0; exact Ne.symm hhead
-          · exact hnotact k (by omega) hk2
-    · intro k hk1 hk2
-      have hne : k % stages ≠ st.consStep % stages :=
-        Ne.symm (active_steps_distinct_slots stages st.consStep k hS (by omega) (by omega))
-      simp only [ring2wgRelease, updateSlot, hne, ↓reduceIte]
+  have hupd : forall (st : HopperRing2WG stages) (slot : Nat) (v : StageSlot),
+      HopperRing2WGInv stages st -> (st.slots slot).active = true -> v.active = true ->
+      v.gen = (st.slots slot).gen ->
+      HopperRing2WGInv stages (HopperRing2WG.mk st.prodStep st.consStep (updateSlot st.slots slot v)) := by
+    intro st slot v hinv ha hva hvg
+    have .intro hS (.intro hle (.intro hspan (.intro hact hinact))) := hinv
+    refine .intro hS (.intro hle (.intro hspan (.intro ?_ ?_)))
+    . intro k hk1 hk2
+      by_cases hEq : k % stages = slot
+      . subst hEq; simp only [updateSlot, reduceIte]; exact .intro hva (hvg.trans (hact k hk1 hk2).2)
+      . simp only [updateSlot, hEq, reduceIte]; exact hact k hk1 hk2
+    . intro s hnotact
+      have hs := hinact s hnotact
+      have hne : Not (s = slot) := by intro hEq; subst hEq; rw [ha] at hs; exact Bool.noConfusion hs.1
+      simp only [updateSlot, hne, reduceIte]; exact hs
+  refine .intro ?_ (.intro ?_ (.intro ?_ ?_))
+  . intro st txBytes hinv hfree
+    have .intro hS (.intro hle (.intro hspan (.intro hact hinact))) := hinv
+    have hne : forall k, st.consStep <= k -> k < st.prodStep -> Not (k % stages = st.prodStep % stages) :=
+      fun k _ hk2 => active_steps_distinct_slots stages k st.prodStep hS hk2 (by omega)
+    refine .intro ?_ fun k hk1 hk2 => by simp only [ring2wgIssue, updateSlot, hne k hk1 hk2, reduceIte]
+    unfold HopperRing2WGInv ring2wgIssue
+    dsimp only
+    refine .intro hS (.intro (by omega) (.intro (by omega) (.intro ?_ ?_)))
+    . intro k hk1 hk2
+      by_cases hlast : k = st.prodStep
+      . subst hlast; simp only [updateSlot, reduceIte]; exact .intro trivial trivial
+      . simp only [updateSlot, hne k hk1 (by omega), reduceIte]; exact hact k hk1 (by omega)
+    . intro s hnotact
+      have hs : Not (s = st.prodStep % stages) := fun h => hnotact st.prodStep (by omega) (by omega) h.symm
+      simp only [updateSlot, hs, reduceIte]
+      exact hinact s fun k hk1 _ => hnotact k hk1 (by omega)
+  . intro st slot evGen bytes hinv ha hg hle_tx
+    subst hg
+    simp only [ring2wgTmaComplete, ha, hle_tx, and_self, reduceIte]
+    exact .intro (hupd st slot _ hinv ha rfl rfl) (by simp only [updateSlot, reduceIte]; omega)
+  . intro st slot evGen hinv
+    refine .intro ?_ (.intro ?_ (.intro ?_ ?_)) <;>
+      simp only [ring2wgWgmmaWaitWG0, ring2wgWgmmaWaitWG1, ring2wgArriveWG0, ring2wgArriveWG1] <;> split
+    all_goals first
+      | (rename_i hc; exact hupd st slot _ hinv hc.1 rfl rfl)
+      | exact hinv
+  . intro st hinv hrel
+    have .intro hS (.intro hle (.intro hspan (.intro hact hinact))) := hinv
+    have hlt := hrel.1
+    have hne : forall k, st.consStep + 1 <= k -> k < st.prodStep -> Not (k % stages = st.consStep % stages) :=
+      fun k hk1 hk2 => Ne.symm (active_steps_distinct_slots stages st.consStep k hS (by omega) (by omega))
+    refine .intro ?_ fun k hk1 hk2 => by simp only [ring2wgRelease, updateSlot, hne k hk1 hk2, reduceIte]
+    unfold HopperRing2WGInv ring2wgRelease
+    dsimp only
+    refine .intro hS (.intro (by omega) (.intro (by omega) (.intro ?_ ?_)))
+    . intro k hk1 hk2
+      simp only [updateSlot, hne k hk1 hk2, reduceIte]
+      exact hact k (by omega) hk2
+    . intro s hnotact
+      by_cases hhead : s = st.consStep % stages
+      . subst hhead; simp only [updateSlot, reduceIte]
+        exact .intro trivial (.intro trivial (.intro trivial (.intro trivial (.intro trivial trivial))))
+      . simp only [updateSlot, hhead, reduceIte]
+        refine hinact s fun k hk1 hk2 => ?_
+        by_cases hk0 : k = st.consStep
+        . subst hk0; exact Ne.symm hhead
+        . exact hnotact k (by omega) hk2
 
 /-- Inactive-slot rejection: any TMA completion, WGMMA wait, or WG0/WG1 arrival
     targeting an inactive (empty/retired) slot is strictly a no-op. -/
@@ -1212,13 +947,8 @@ theorem hopper_ring_inactive_slot_rejected (stages : Nat) (st : HopperRing2WG st
     ring2wgWgmmaWaitWG1 st slot evGen = st ∧
     ring2wgArriveWG0 st slot evGen = st ∧
     ring2wgArriveWG1 st slot evGen = st := by
-  have hna : (st.slots slot).active ≠ true := by rw [hinact]; decide
-  refine ⟨?_, ?_, ?_, ?_, ?_⟩
-  · unfold ring2wgTmaComplete; simp only [show ¬((st.slots slot).active = true ∧ evGen = (st.slots slot).gen ∧ bytes ≤ (st.slots slot).txPending) from fun h => hna h.1, ↓reduceIte]
-  · unfold ring2wgWgmmaWaitWG0; simp only [show ¬((st.slots slot).active = true ∧ evGen = (st.slots slot).gen ∧ (st.slots slot).txPending = 0) from fun h => hna h.1, ↓reduceIte]
-  · unfold ring2wgWgmmaWaitWG1; simp only [show ¬((st.slots slot).active = true ∧ evGen = (st.slots slot).gen ∧ (st.slots slot).txPending = 0) from fun h => hna h.1, ↓reduceIte]
-  · unfold ring2wgArriveWG0; simp only [show ¬((st.slots slot).active = true ∧ evGen = (st.slots slot).gen ∧ (st.slots slot).txPending = 0 ∧ (st.slots slot).wg0WgmmaDone = true) from fun h => hna h.1, ↓reduceIte]
-  · unfold ring2wgArriveWG1; simp only [show ¬((st.slots slot).active = true ∧ evGen = (st.slots slot).gen ∧ (st.slots slot).txPending = 0 ∧ (st.slots slot).wg1WgmmaDone = true) from fun h => hna h.1, ↓reduceIte]
+  simp only [ring2wgTmaComplete, ring2wgWgmmaWaitWG0, ring2wgWgmmaWaitWG1, ring2wgArriveWG0,
+    ring2wgArriveWG1, hinact, Bool.false_eq_true, false_and, reduceIte, and_self]
 
 /-- Stale-generation rejection: ANY earlier generation tag `evGen != cur.gen`
     (including tags from 2+ prior reuses where 1-bit parity would have wrapped)
@@ -1230,12 +960,8 @@ theorem hopper_ring_stale_generation_rejected (stages : Nat) (st : HopperRing2WG
     ring2wgWgmmaWaitWG1 st slot evGen = st ∧
     ring2wgArriveWG0 st slot evGen = st ∧
     ring2wgArriveWG1 st slot evGen = st := by
-  refine ⟨?_, ?_, ?_, ?_, ?_⟩
-  · unfold ring2wgTmaComplete; simp only [show ¬((st.slots slot).active = true ∧ evGen = (st.slots slot).gen ∧ bytes ≤ (st.slots slot).txPending) from fun h => hstale h.2.1, ↓reduceIte]
-  · unfold ring2wgWgmmaWaitWG0; simp only [show ¬((st.slots slot).active = true ∧ evGen = (st.slots slot).gen ∧ (st.slots slot).txPending = 0) from fun h => hstale h.2.1, ↓reduceIte]
-  · unfold ring2wgWgmmaWaitWG1; simp only [show ¬((st.slots slot).active = true ∧ evGen = (st.slots slot).gen ∧ (st.slots slot).txPending = 0) from fun h => hstale h.2.1, ↓reduceIte]
-  · unfold ring2wgArriveWG0; simp only [show ¬((st.slots slot).active = true ∧ evGen = (st.slots slot).gen ∧ (st.slots slot).txPending = 0 ∧ (st.slots slot).wg0WgmmaDone = true) from fun h => hstale h.2.1, ↓reduceIte]
-  · unfold ring2wgArriveWG1; simp only [show ¬((st.slots slot).active = true ∧ evGen = (st.slots slot).gen ∧ (st.slots slot).txPending = 0 ∧ (st.slots slot).wg1WgmmaDone = true) from fun h => hstale h.2.1, ↓reduceIte]
+  simp only [ring2wgTmaComplete, ring2wgWgmmaWaitWG0, ring2wgWgmmaWaitWG1, ring2wgArriveWG0,
+    ring2wgArriveWG1, hstale, false_and, and_false, reduceIte, and_self]
 
 /-- Premature TMA-in-flight rejection: while `txPending > 0`, neither WG0 nor WG1
     can complete WGMMA wait or arrive on `empty_bar`, and head retirement is blocked. -/
@@ -1246,16 +972,12 @@ theorem hopper_ring_premature_wg_arrival_rejected (stages : Nat) (st : HopperRin
     ring2wgArriveWG0 st slot evGen = st ∧
     ring2wgArriveWG1 st slot evGen = st ∧
     (slot = st.consStep % stages → ¬ canRelease2WG st) := by
-  have hnz : (st.slots slot).txPending ≠ 0 := by omega
-  refine ⟨?_, ?_, ?_, ?_, ?_⟩
-  · unfold ring2wgWgmmaWaitWG0; simp only [show ¬((st.slots slot).active = true ∧ evGen = (st.slots slot).gen ∧ (st.slots slot).txPending = 0) from fun h => hnz h.2.2, ↓reduceIte]
-  · unfold ring2wgWgmmaWaitWG1; simp only [show ¬((st.slots slot).active = true ∧ evGen = (st.slots slot).gen ∧ (st.slots slot).txPending = 0) from fun h => hnz h.2.2, ↓reduceIte]
-  · unfold ring2wgArriveWG0; simp only [show ¬((st.slots slot).active = true ∧ evGen = (st.slots slot).gen ∧ (st.slots slot).txPending = 0 ∧ (st.slots slot).wg0WgmmaDone = true) from fun h => hnz h.2.2.1, ↓reduceIte]
-  · unfold ring2wgArriveWG1; simp only [show ¬((st.slots slot).active = true ∧ evGen = (st.slots slot).gen ∧ (st.slots slot).txPending = 0 ∧ (st.slots slot).wg1WgmmaDone = true) from fun h => hnz h.2.2.1, ↓reduceIte]
-  · intro hslot hrel
-    rcases hrel with ⟨_, _, _, htx0, _, _, _, _⟩
-    rw [← hslot] at htx0
-    exact hnz htx0
+  have hnz : Not ((st.slots slot).txPending = 0) := by omega
+  simp only [ring2wgWgmmaWaitWG0, ring2wgWgmmaWaitWG1, ring2wgArriveWG0, ring2wgArriveWG1, hnz,
+    false_and, and_false, reduceIte, true_and]
+  intro hslot hrel
+  subst hslot
+  exact hnz hrel.2.2.2.1
 
 /-- Unwaited-WGMMA rejection: while `wg0WgmmaDone = false` (or `wg1WgmmaDone = false`),
     the corresponding consumer arrival is strictly a no-op and head retirement is blocked. -/
@@ -1268,16 +990,16 @@ theorem hopper_ring_unwaited_wgmma_arrival_rejected (stages : Nat) (st : HopperR
       ring2wgArriveWG1 st slot evGen = st ∧
       (slot = st.consStep % stages → ¬ canRelease2WG st)) := by
   constructor
-  · intro h0
-    have hne : (st.slots slot).wg0WgmmaDone ≠ true := by rw [h0]; decide
-    refine ⟨?_, ?_⟩
-    · unfold ring2wgArriveWG0; simp only [show ¬((st.slots slot).active = true ∧ evGen = (st.slots slot).gen ∧ (st.slots slot).txPending = 0 ∧ (st.slots slot).wg0WgmmaDone = true) from fun h => hne h.2.2.2, ↓reduceIte]
-    · intro hslot hrel; rcases hrel with ⟨_, _, _, _, hw0, _, _, _⟩; rw [← hslot] at hw0; exact hne hw0
-  · intro h1
-    have hne : (st.slots slot).wg1WgmmaDone ≠ true := by rw [h1]; decide
-    refine ⟨?_, ?_⟩
-    · unfold ring2wgArriveWG1; simp only [show ¬((st.slots slot).active = true ∧ evGen = (st.slots slot).gen ∧ (st.slots slot).txPending = 0 ∧ (st.slots slot).wg1WgmmaDone = true) from fun h => hne h.2.2.2, ↓reduceIte]
-    · intro hslot hrel; rcases hrel with ⟨_, _, _, _, _, hw1, _, _⟩; rw [← hslot] at hw1; exact hne hw1
+  . intro h0
+    simp only [ring2wgArriveWG0, h0, Bool.false_eq_true, and_false, reduceIte, true_and]
+    intro hslot hrel
+    subst hslot
+    exact Bool.noConfusion (h0.symm.trans hrel.2.2.2.2.1)
+  . intro h1
+    simp only [ring2wgArriveWG1, h1, Bool.false_eq_true, and_false, reduceIte, true_and]
+    intro hslot hrel
+    subst hslot
+    exact Bool.noConfusion (h1.symm.trans hrel.2.2.2.2.2.1)
 
 /-- Direct witness refuting the pooled-counter flaw: when the head stage (slot 0,
     gen 0) has `txPending = 0`, completed WGMMA waits, and both WGs arrived,
@@ -1290,15 +1012,13 @@ theorem hopper_ring_head_retires_with_later_stage_inflight :
     let st : HopperRing2WG 4 := ⟨2, 0, slots⟩
     HopperRing2WGInv 4 st ∧ canRelease2WG st := by
   dsimp only [HopperRing2WGInv, canRelease2WG]
-  refine ⟨⟨by omega, by omega, by omega, ?_, ?_⟩,
-          ⟨by omega, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩⟩
-  · intro k hk1 hk2
-    have hcases : k = 0 ∨ k = 1 := by omega
-    rcases hcases with rfl | rfl <;> simp
-  · intro s hnotact
-    have h0 : s ≠ 0 := Ne.symm (hnotact 0 (by omega) (by omega))
-    have h1 : s ≠ 1 := Ne.symm (hnotact 1 (by omega) (by omega))
-    simp only [h0, h1, ↓reduceIte]
-    exact ⟨trivial, trivial, trivial, trivial, trivial, trivial⟩
+  refine .intro (.intro (by omega) (.intro (by omega) (.intro (by omega) (.intro ?_ ?_)))) (by decide)
+  . intro k hk1 hk2
+    rcases (by omega : k = 0 \/ k = 1) with rfl | rfl <;> simp
+  . intro s hnotact
+    have h0 : Not (s = 0) := fun h => hnotact 0 (by omega) (by omega) h.symm
+    have h1 : Not (s = 1) := fun h => hnotact 1 (by omega) (by omega) h.symm
+    simp only [h0, h1, reduceIte]
+    exact .intro trivial (.intro trivial (.intro trivial (.intro trivial (.intro trivial trivial))))
 
 end AlienMoE.Tile

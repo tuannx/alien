@@ -1,0 +1,146 @@
+;;; lib/os/boot_kdf.aln -- Stage 1 key derivation, byte-compatible with crypto_safe derive-subkey
+;;;
+;;; Stage 1 links no crypto_safe (crypto co-sign CS-1 and CS-3), so the boot key hierarchy of Section 8.3 is derived
+;;; here over the crypto module's HKDF-SHA256 with exactly the parameters crypto_safe uses for a GcmSiv256Key:
+;;; salt "alien.crypto_safe.v1", info "gcm-siv256" || 0x00 || domain, output length 32. A key whose length is not
+;;; 32 bytes or an empty domain is refused with ERR_ARG; the domain label is never logged, so an error detail
+;;; names only the failing condition (the logging half of CS-4). tests/os/run_os_bpk_codec_test.aln checks the byte
+;;; equality with crypto_safe derive-subkey on every domain the boot hierarchy uses.
+;;;
+;;; Pure word-buffer helpers (bpk-kdf-secret-from-bytes, bpk-kdf-secret-to-bytes, bpk-kdf-zero-words!,
+;;; bpk-kdf-words-zero-p) allow pure --caps none callers to pack 32-byte keys into a uniquely owned !i64-vec
+;;; and overwrite its live words with zeros. Because copying GC relocation and immutable Alien str intermediates
+;;; can leave unscrubbed copies in memory, these helpers do NOT by themselves satisfy CS-4 buffer retirement:
+;;; Stage 1 relies on SPINE-9 (m) full RAM scrub before kernel entry, and hosted native callers should use
+;;; crypto_secret SecretBuf for mmap-isolated FFI wiping.
+
+(module os.boot_kdf
+  (import result :as res)
+  (import os.sys :as sys)
+  (import crypto :as c)
+  (import os.boot_codec :as bc)
+  (export bpk-kdf-salt bpk-kdf-info bpk-kdf-derive bpk-kdf-chain
+          bpk-kdf-secret-from-bytes bpk-kdf-secret-to-bytes bpk-kdf-zero-words! bpk-kdf-words-zero-p
+          bpk-kdf-dom-cdi-auth bpk-kdf-dom-nv-auth bpk-kdf-dom-nv-rec bpk-kdf-dom-tpm-bind bpk-kdf-dom-dsk
+          bpk-kdf-dom-kek-root bpk-kdf-dom-freshness bpk-kdf-dom-app)
+
+  ;; The HKDF salt (the crypto_safe version label).
+  (def bpk-kdf-salt () -> str "alien.crypto_safe.v1")
+
+  ;; The HKDF info for a domain: the GcmSiv256Key type tag, a zero byte, then the domain (single !strbuf).
+  (def bpk-kdf-info ((domain str)) -> str
+    (let* (((sb !strbuf) (strbuf-new (fx+ 11 (len domain))))
+           ((sb !strbuf) (strbuf-push-str! sb "gcm-siv256"))
+           ((sb !strbuf) (strbuf-push-byte! sb 0))
+           ((sb !strbuf) (strbuf-push-str! sb domain)))
+      (strbuf-to-str sb)))
+
+  ;; The 32-byte subkey of a 32-byte key for a non-empty domain (strictly over crypto/hkdf-sha256 per CS-3).
+  (def bpk-kdf-derive ((key str) (domain str)) -> (res/Result str str)
+    (cond
+      ((not (fx= (len key) 32)) (res/Err (sys/os-err "ERR_ARG" "derivation key must be 32 bytes")))
+      ((fx= (len domain) 0) (res/Err (sys/os-err "ERR_ARG" "derivation domain must be non-empty")))
+      (t (match (c/hkdf-sha256 (bpk-kdf-salt) key (bpk-kdf-info domain) 32)
+           ((res/Ok k) (res/Ok k))
+           ((res/Err _) (res/Err (sys/os-err "ERR_ARG" "derivation failed")))))))
+
+  ;; Derive along a path of domains: key, then each domain in turn applied to the previous result.
+  (def bpk-kdf-chain ((key str) (domains (list str))) -> (res/Result str str)
+    (if (null domains)
+        (if (fx= (len key) 32) (res/Ok key) (res/Err (sys/os-err "ERR_ARG" "derivation key must be 32 bytes")))
+      (match (bpk-kdf-derive key (car domains))
+        ((res/Ok k) (bpk-kdf-chain k (cdr domains)))
+        ((res/Err e) (res/Err e)))))
+
+  ;; A domain of a registered tag and fixed-length fields, or "" (refused by bpk-kdf-derive) when a field has the
+  ;; wrong length.
+  (def- dom ((tag str) (fields str) (ok bool)) -> str
+    (if ok (cat tag fields) ""))
+
+  ;; "AOSHD1\x00cdi-auth" || auth_meas[32] (Section 8.3).
+  (def bpk-kdf-dom-cdi-auth ((auth-meas str)) -> str
+    (dom (cat "AOSHD1" (bytes-byte 0) "cdi-auth") auth-meas (fx= (len auth-meas) 32)))
+
+  ;; "AOSHD1\x00nv-auth" || u8(w) || lineage_id[32] for writer w 0 (W-CEREMONY) or 1 (W-VENDOR).
+  (def bpk-kdf-dom-nv-auth ((w i64) (lineage str)) -> str
+    (dom (cat "AOSHD1" (bytes-byte 0) "nv-auth") (cat (bc/bpk-u8 w) lineage)
+         (and (or (fx= w 0) (fx= w 1)) (fx= (len lineage) 32))))
+
+  ;; "AOSHD1\x00nv-rec" || lineage_id[32].
+  (def bpk-kdf-dom-nv-rec ((lineage str)) -> str
+    (dom (cat "AOSHD1" (bytes-byte 0) "nv-rec") lineage (fx= (len lineage) 32)))
+
+  ;; "AOSHD1\x00tpm-bind" || lineage_id[32].
+  (def bpk-kdf-dom-tpm-bind ((lineage str)) -> str
+    (dom (cat "AOSHD1" (bytes-byte 0) "tpm-bind") lineage (fx= (len lineage) 32)))
+
+  ;; "AOSHK1\x00dsk" || wipe_salt[32] || u32_le(wipe_epoch) for any u32 epoch (PROVISION writes epoch 0); a secret
+  ;; domain (it carries the salt).
+  (def bpk-kdf-dom-dsk ((salt str) (epoch i64)) -> str
+    (dom (cat "AOSHK1" (bytes-byte 0) "dsk") (cat salt (bc/bpk-u32 epoch))
+         (and (fx= (len salt) 32) (fx>= epoch 0) (fx<= epoch 4294967295))))
+
+  ;; "AOSHK1\x00alienfs-kek-root" || store_uuid[16].
+  (def bpk-kdf-dom-kek-root ((uuid str)) -> str
+    (dom (cat "AOSHK1" (bytes-byte 0) "alienfs-kek-root") uuid (fx= (len uuid) 16)))
+
+  ;; "AOSHK1\x00freshness" (reserved: the post-v1 AOSHF1 MAC key).
+  (def bpk-kdf-dom-freshness () -> str
+    (cat "AOSHK1" (bytes-byte 0) "freshness"))
+
+  ;; "AOSHK1\x00app" || u8(class) || u64_le(dom_id) || sha256(app_id) (reserved: post-v1 app keys).
+  (def bpk-kdf-dom-app ((class i64) (dom-id i64) (app-id str)) -> str
+    (dom (cat "AOSHK1" (bytes-byte 0) "app") (cat (bc/bpk-u8 class) (bc/bpk-u64 dom-id) (sha256 app-id))
+         (and (fx>= class 1) (fx<= class 255) (fx>= dom-id 0) (fx<= dom-id 4503599627370495) (fx>= (len app-id) 1))))
+
+  ;; Pack 32 bytes into 8 little-endian u32 words inside a wipeable linear !i64-vec (pure --caps none, CS-4/CS-7).
+  (def- pack-u32-words ((s str) (i i64) (v !i64-vec)) -> !i64-vec
+    (if (fx>= i 8) v
+      (pack-u32-words s (fx+ i 1) (put v i (bytes-u32-at s (fxshl i 2))))))
+
+  ;; Convert a 32-byte secret string into an 8-word wipeable !i64-vec (returns empty !i64-vec on wrong length).
+  (def bpk-kdf-secret-from-bytes ((s str)) -> !i64-vec
+    (if (not (fx= (len s) 32))
+        (i64-vec-make 0 0)
+      (pack-u32-words s 0 (i64-vec-make 8 0))))
+
+  ;; Emit 8 validated u32 words into a single 32-byte !strbuf.
+  (def- pack-8-u32 ((w0 i64) (w1 i64) (w2 i64) (w3 i64) (w4 i64) (w5 i64) (w6 i64) (w7 i64)) -> str
+    (let* (((sb !strbuf) (strbuf-new 32))
+           ((sb !strbuf) (strbuf-push-u32! sb w0))
+           ((sb !strbuf) (strbuf-push-u32! sb w1))
+           ((sb !strbuf) (strbuf-push-u32! sb w2))
+           ((sb !strbuf) (strbuf-push-u32! sb w3))
+           ((sb !strbuf) (strbuf-push-u32! sb w4))
+           ((sb !strbuf) (strbuf-push-u32! sb w5))
+           ((sb !strbuf) (strbuf-push-u32! sb w6))
+           ((sb !strbuf) (strbuf-push-u32! sb w7)))
+      (strbuf-to-str sb)))
+
+  ;; Convert an 8-word secret i64-vec back to a 32-byte string (ERR_ARG on wrong length or out-of-u32 word).
+  (def bpk-kdf-secret-to-bytes ((v i64-vec)) -> (res/Result str str)
+    (if (not (fx= (len v) 8))
+        (res/Err (sys/os-err "ERR_ARG" "secret word buffer must hold 8 words"))
+      (let* ((w0 (i64-vec-ref v 0)) (w1 (i64-vec-ref v 1)) (w2 (i64-vec-ref v 2)) (w3 (i64-vec-ref v 3))
+             (w4 (i64-vec-ref v 4)) (w5 (i64-vec-ref v 5)) (w6 (i64-vec-ref v 6)) (w7 (i64-vec-ref v 7))
+             (all (fxor (fxor (fxor w0 w1) (fxor w2 w3)) (fxor (fxor w4 w5) (fxor w6 w7)))))
+        (if (not (fx= (fxshr all 32) 0))
+            (res/Err (sys/os-err "ERR_ARG" "secret word out of u32 range"))
+          (res/Ok (pack-8-u32 w0 w1 w2 w3 w4 w5 w6 w7))))))
+
+  ;; Overwrite every word in linear !i64-vec with zero (avoids language-level aliasing; GC copies still need RAM scrub).
+  (def- zero-words-loop ((v !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n) v (zero-words-loop (put v i 0) (fx+ i 1) n)))
+
+  ;; Overwrite all words of a linear !i64-vec buffer with zero and return the zeroed !i64-vec.
+  (def bpk-kdf-zero-words! ((v !i64-vec)) -> !i64-vec
+    (let ((n (len v))) (zero-words-loop v 0 n)))
+
+  ;; Constant-work bitwise OR fold verifying every word of v is zero.
+  (def- words-or-loop ((v i64-vec) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc (words-or-loop v (fx+ i 1) n (fxor acc (i64-vec-ref v i)))))
+
+  ;; True iff v holds exactly 8 words (32 bytes) and every word is zero (rejects empty/wrong-length vectors).
+  (def bpk-kdf-words-zero-p ((v i64-vec)) -> bool
+    (and (fx= (len v) 8) (fx= (words-or-loop v 0 8 0) 0))))
+

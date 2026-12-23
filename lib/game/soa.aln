@@ -1,7 +1,7 @@
 ;;; lib/game/soa.aln -- Zero-GC Structure-of-Arrays (SoA) simulation kernels engineered for
 ;;; Alien -O2 Wasm32 SIMD128 SLP vectorization, hoisted FBIP writes, and zero-call hot loops.
 ;;;
-;;; Pure (--caps none --strict-types), zero I/O, zero lib/os_* imports.
+;;; Pure (--caps none --strict-types), zero I/O, zero lib/os/* imports.
 
 (module game.soa
   (import game.core :as gcore)
@@ -117,15 +117,26 @@
           (coords-need-safe-chase? ex ey (fx+ i 1) n)
           t))))
 
-  ;; Pass 2 (G1): Pure read-only fast-reject hit scan; only writes on the rare (<0.5%) hits!
-  ;; `(if (fx>= i n) -1 ...)` matches -O2 early-exit 8-wide %zmm / SIMD128 vectorization!
+  ;; Pass 2 (G1): Pure read-only 4x-unrolled fast-reject hit scan (zero XMM spills, 4-way FP ILP); only writes on rare hits!
   (def- find-next-hit ((ex &f64-vec) (ey &f64-vec) (px f64) (py f64) (hr2 f64) (i i64) (n i64)) -> i64
-    (if (fx>= i n) -1
-      (let* ((dx (f64- px (f64-vec-ref ex i)))
-             (dy (f64- py (f64-vec-ref ey i))))
-        (if (f64< (f64+ (f64* dx dx) (f64* dy dy)) hr2)
-          i
-          (find-next-hit ex ey px py hr2 (fx+ i 1) n)))))
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((dx0 (f64- px (f64-vec-ref ex i))) (dy0 (f64- py (f64-vec-ref ey i)))
+              (i1 (fx+ i 1)) (dx1 (f64- px (f64-vec-ref ex i1))) (dy1 (f64- py (f64-vec-ref ey i1)))
+              (i2 (fx+ i 2)) (dx2 (f64- px (f64-vec-ref ex i2))) (dy2 (f64- py (f64-vec-ref ey i2)))
+              (i3 (fx+ i 3)) (dx3 (f64- px (f64-vec-ref ex i3))) (dy3 (f64- py (f64-vec-ref ey i3))))
+         (cond
+           ((f64< (f64+ (f64* dx0 dx0) (f64* dy0 dy0)) hr2) i)
+           ((f64< (f64+ (f64* dx1 dx1) (f64* dy1 dy1)) hr2) i1)
+           ((f64< (f64+ (f64* dx2 dx2) (f64* dy2 dy2)) hr2) i2)
+           ((f64< (f64+ (f64* dx3 dx3) (f64* dy3 dy3)) hr2) i3)
+           (t (find-next-hit ex ey px py hr2 (fx+ i 4) n)))))
+      ((fx< i n)
+       (let* ((dx (f64- px (f64-vec-ref ex i))) (dy (f64- py (f64-vec-ref ey i))))
+         (if (f64< (f64+ (f64* dx dx) (f64* dy dy)) hr2)
+           i
+           (find-next-hit ex ey px py hr2 (fx+ i 1) n))))
+      (t -1)))
 
   ;; Overflow- and underflow-safe read-only hit scan used when hit-r^2 overflows or underflows f64.
   (def- find-next-hit-scaled ((ex &f64-vec) (ey &f64-vec) (px f64) (py f64) (hit-r f64) (i i64) (n i64)) -> i64
@@ -223,8 +234,7 @@
                     (f64-vec-set vx i fvx) (f64-vec-set vy i fvy)
                     dt gdt rad maxx (fx+ i 1) n))))
 
-  ;; Step 2: Pure READ-ONLY leaf inner scan with ONE compare inside the O(n^2) loop!
-  ;; `(if (fx>= j n) -1 ...)` triggers -O2 8-wide %zmm / SIMD128 early-exit vectorization;
+  ;; Step 2: Pure READ-ONLY leaf inner scan with 1D loop-versioned BCE (zero per-iter bounds checks);
   ;; the rare `d2 > 1e-8` coincidence guard runs in `resolve-i-pairs` only on hits (<1%).
   (def- find-next-pair ((cx &f64-vec) (cy &f64-vec) (xi f64) (yi f64) (r2 f64) (j i64) (n i64)) -> i64
     (if (fx>= j n) -1
@@ -234,20 +244,20 @@
           j
           (find-next-pair cx cy xi yi r2 (fx+ j 1) n)))))
 
-  ;; Self-tail-recursive pairwise separation loop over all i < j < n (O(1) stack on Wasm32 --wasm-no-tail-call).
-  (def- resolve-i-pairs ((cx !f64-vec) (cy !f64-vec) (vx !f64-vec) (vy !f64-vec)
+  ;; Self-tail-recursive pairwise separation loop over all i < j < n (10 params -> zero vx/vy spill, O(1) Wasm stack).
+  (def- resolve-i-pairs ((cx !f64-vec) (cy !f64-vec)
                          (i i64) (j i64) (n i64) (xi f64) (yi f64) (r2 f64) (dmin f64) (ct i64))
-      -> (tuple f64-vec f64-vec f64-vec f64-vec i64)
+      -> (tuple f64-vec f64-vec i64)
     (let ((hit (find-next-pair cx cy xi yi r2 j n)))
       (if (fx< hit 0)
         (let* (((cx1 !f64-vec) (f64-vec-set cx i xi))
                ((cy1 !f64-vec) (f64-vec-set cy i yi))
                (ni (fx+ i 1)))
           (if (fx>= ni (fx- n 1))
-            (vec cx1 cy1 vx vy ct)
+            (vec cx1 cy1 ct)
             (let ((nxi (f64-vec-ref cx1 ni))
                   (nyi (f64-vec-ref cy1 ni)))
-              (resolve-i-pairs cx1 cy1 vx vy ni (fx+ ni 1) n nxi nyi r2 dmin ct))))
+              (resolve-i-pairs cx1 cy1 ni (fx+ ni 1) n nxi nyi r2 dmin ct))))
         (let* ((xj (f64-vec-ref cx hit))
                (yj (f64-vec-ref cy hit))
                (dx (f64- xj xi))
@@ -258,18 +268,19 @@
                    (inv (f64/ (f64* 0.45 (f64- dmin dist)) dist))
                    (ox (f64* dx inv))
                    (oy (f64* dy inv))
-                   (ok (and (finite-f64? ox) (finite-f64? oy)))
-                   (nxj (if ok (f64+ xj ox) xj))
-                   (nyj (if ok (f64+ yj oy) yj))
-                   (nxi (if ok (f64- xi ox) xi))
-                   (nyi (if ok (f64- yi oy) yi)))
-              (resolve-i-pairs (f64-vec-set cx hit (if (finite-f64? nxj) nxj xj))
-                               (f64-vec-set cy hit (if (finite-f64? nyj) nyj yj))
-                               vx vy i (fx+ hit 1) n
-                               (if (finite-f64? nxi) nxi xi)
-                               (if (finite-f64? nyi) nyi yi)
-                               r2 dmin (fx+ ct 1)))
-            (resolve-i-pairs cx cy vx vy i (fx+ hit 1) n xi yi r2 dmin ct))))))
+                   (nxj (f64+ xj ox)) (nyj (f64+ yj oy))
+                   (nxi (f64- xi ox)) (nyi (f64- yi oy)))
+              (if (f64= (f64+ (f64+ (f64- nxj nxj) (f64- nyj nyj)) (f64+ (f64- nxi nxi) (f64- nyi nyi))) 0.0)
+                (resolve-i-pairs (f64-vec-set cx hit nxj) (f64-vec-set cy hit nyj)
+                                 i (fx+ hit 1) n nxi nyi r2 dmin (fx+ ct 1))
+                (let* ((ok (and (finite-f64? ox) (finite-f64? oy)))
+                       (fxj (if (and ok (finite-f64? nxj)) nxj xj))
+                       (fyj (if (and ok (finite-f64? nyj)) nyj yj))
+                       (fxi (if (and ok (finite-f64? nxi)) nxi xi))
+                       (fyi (if (and ok (finite-f64? nyi)) nyi yi)))
+                  (resolve-i-pairs (f64-vec-set cx hit fxj) (f64-vec-set cy hit fyj)
+                                   i (fx+ hit 1) n fxi fyi r2 dmin (fx+ ct 1)))))
+            (resolve-i-pairs cx cy i (fx+ hit 1) n xi yi r2 dmin ct))))))
 
   ;; Entry point launching pairwise separation at entity index i = 0.
   (def- pairs-outer ((cx !f64-vec) (cy !f64-vec) (vx !f64-vec) (vy !f64-vec)
@@ -278,8 +289,9 @@
     (if (fx>= i (fx- n 1))
       (vec cx cy vx vy ct)
       (let* ((xi (f64-vec-ref cx i))
-             (yi (f64-vec-ref cy i)))
-        (resolve-i-pairs cx cy vx vy i (fx+ i 1) n xi yi r2 dmin ct))))
+             (yi (f64-vec-ref cy i))
+             (res (resolve-i-pairs cx cy i (fx+ i 1) n xi yi r2 dmin ct)))
+        (vec (at res 0) (at res 1) vx vy (at res 2)))))
 
   ;; Integrate and separate up to n circles inside the 640-wide arena; fails closed on non-finite args or overflow.
   (def soa-collide-step! ((cx !f64-vec) (cy !f64-vec) (vx !f64-vec) (vy !f64-vec)

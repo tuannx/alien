@@ -13,7 +13,7 @@ Live showcase target URL: `https://alienlang.github.io/alien/games/`.
 - **North Star objectives:** Locked 60/120 Hz SoA (`f32-vec`/`i32-vec`/`u8-vec`) simulation + WebGL2 instanced `AGDL v1` rendering; lean cold mobile payloads (`<= 45 KiB` gzip-9 *Saucer Breaker* `.wasm` + `<= 12 KiB` gzip-9 zero-dep Web host); live mid-gameplay edit loops preserving game state (`AGMP v1` warm Worker pipeline `< 10 ms`, first-applied draw `< 16.67-25 ms`; `alien-games dev` full hot-swap `< 300 ms` cold / `< 220 ms`
   warm).
 - **Non-goals:** No AAA 3D engine, zero `src/` or `lib/crypto*` edits (`CRYPTO_HITS = 0`, read-only [`lib/crypto.aln`](../../../lib/crypto.aln)), zero mandatory AlienOS coupling (one-way adapter to [`examples/alien_os/desktop/`](../../../examples/alien_os/desktop/README.md) only), zero npm dependencies.
-- **Wave 0 scratch observations (`origin/main` `6f5af921d` ):** 5k-entity `!f32-vec` kernel `22.2 KiB` gzip-9 (`38-55 us/frame`), stateful `ffi-state-get/set` `30.1 KiB` gzip-9 (`16` pages), immutable-on-commit SoA steady `34 -> 34` pages over 1k frames, [`lib/physics2d.aln`](../../../lib/physics2d.aln) +[`lib/gjk.aln`](../../../lib/gjk.aln) `188.9 KiB` gzip-9 (strictly opt-in), `audio_rt` synth
+- **Wave 0 scratch observations (`origin/main` `6f5af921d` ):** 5k-entity `!f32-vec` kernel `22.2 KiB` gzip-9 (`38-55 us/frame`), stateful `ffi-state-get/set` `30.1 KiB` gzip-9 (`16` pages), immutable-on-commit SoA steady `34 -> 34` pages over 1k frames, [`lib/physics2d.aln`](https://github.com/alienlang/alien-sci/blob/main/lib/physics2d.aln) +[`lib/gjk.aln`](https://github.com/alienlang/alien-sci/blob/main/lib/gjk.aln) `188.9 KiB` gzip-9 (strictly opt-in), `audio_rt` synth
   [`emit_kernel.aln`](../../../examples/audio_rt/emit_kernel.aln) `~4.2 KiB` gzip-9 ([`bench/audio_rt/results.json`](../../../bench/audio_rt/results.json), [`web_worklet_test.aln`](../../../tests/audio_rt/web_worklet_test.aln) ), and float-free integer roots extracting cleanly via `alien-lean`.
 
 ---
@@ -103,7 +103,7 @@ First-order float-free roots extract via `build/alien-lean` into `bench/verify/g
 
 Follows [`AGENTS.md`](../../../AGENTS.md) and [`docs/writing-style-guide.md`](../../writing-style-guide.md):
 
-- **Core suite (`G1..G4`):** `G1` 5k-entity kernel & full-frame draw/self-verify latency (vs JS/TS, C11/Rust/Go Wasm); `G2A` 200-circle `collide.aln` & `G2B` 64-body `physics2d.aln`; `G3` cold payload bytes & fetch audit; `G4A` full hot-swap compile/restore & `G4B` in-browser `AGMP v1` warm Worker & first-applied-draw latency (`250 ms` observation window).
+- **Core suite (`G1..G4`):** `G1` 5k-entity kernel & full-frame draw/self-verify latency (vs JS/TS, C11/Rust/Go Wasm); `G2A` 200-circle `collide.aln` & `G2B` 64-body [`physics2d.aln`](https://github.com/alienlang/alien-sci/blob/main/lib/physics2d.aln) (in `alien-sci`); `G3` cold payload bytes & fetch audit; `G4A` full hot-swap compile/restore & `G4B` in-browser `AGMP v1` warm Worker & first-applied-draw latency (`250 ms` observation window).
 - **Authoritative size budgets (`tests/game/test_game_size_budgets.aln`):** Cold `.wasm` gzip-9 `<= 45 KiB` (*Saucer Breaker*), `<= 52 KiB` (*Nebula Drop*), `<= 58 KiB` (*Swarm of Gliese*), `<= 64 KiB` (*Kepler Dash*); cold Web host `<= 12 KiB` gzip-9; lazy audio `<= 9 KiB` gzip-9; lazy `AGMP v1` `<= 130 KiB` gzip-9; `0` `src/` edits & `0 B` core binary diff.
 
 ---

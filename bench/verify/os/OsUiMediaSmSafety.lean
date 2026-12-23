@@ -5,7 +5,7 @@
   Revocation-Before-Next-Frame, Trusted-Shutter Single-Shot Still, and Lock-Screen / Quarantine
   Fence state machine.
   Proved directly over the mechanically extracted kernel OsUiMediaSmExtracted (generated from
-  lib/os_media_sm.aln by build/alien-lean).
+  lib/os/media_sm.aln by build/alien-lean).
   Init-only Lean 4, zero sorry, zero axiom, zero native_decide, 100% #print axioms audited.
 -/
 

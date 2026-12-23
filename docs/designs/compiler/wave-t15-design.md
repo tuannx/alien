@@ -1,6 +1,6 @@
 # Wave-T15 Design: Multi-Parameter Traits, Associated Types and Typed Structural Records
 
-Status: **Shipped / Archived Historical Design Record** (v5 unanimously approved and fully implemented on `main`; extended by [Wave-T18](wave-t18-design.md) for record patterns, effect-polymorphic traits, and `dyn` existentials; see live language docs in [`docs/language-guide.md`](../../language-guide.md)).
+Status: **Shipped / Archived Historical Design Record** (fully implemented on `main`; extended by [Wave-T18](wave-t18-design.md) for record patterns, effect-polymorphic traits, and `dyn` existentials; see live language docs in [`docs/language-guide.md`](../../language-guide.md)).
 
 Scope: Feature A (multi-parameter traits and associated types) and Feature B (typed structural record maps), Stage-0 module plan, per-tool parity, test plan, and Wave-T16 porting targets.
 
@@ -50,7 +50,9 @@ Declares `(:type Name Bounds...)` inside traits and binds `(:type Name Type)` in
 
 ## 4. Feature B: Typed Structural Record Maps
 
-Defines `(record ...)` and `(!record ...)` over persistent HAMT `map`s (encoding `("g" " rec:<shape>" (T1 ... Tn ROW MODE))` plus `"ruv"` row variables with lacks sets), distinguishing optional keys `(:k :opt T)` from nullable keys `(:k (? T))`, enforcing rigid declared records vs growable literal records, supporting `rt_fbip_map_put` on `!record`, and emitting first-class `(rec "<canon>")` runtime entry/return guards (preserving direct self/same-descriptor tail calls and `--no-typecheck` / `--sandbox` / `-O1` / `-O2` / `GC64K` / AArch64 parity).
+Defines `(record ...)` and `(!record ...)` over persistent HAMT `map`s (encoding `("g" " rec:<shape>" (T1 ... Tn ROW MODE))` plus `"ruv"` row variables with lacks sets).
+Distinguishes optional keys `(:k :opt T)` from nullable keys `(:k (? T))`, enforces rigid declared records vs growable literal records, and supports `rt_fbip_map_put` on `!record`.
+Emits first-class `(rec "<canon>")` runtime entry/return guards (preserving direct self/same-descriptor tail calls and `--no-typecheck` / `--sandbox` / `-O1` / `-O2` / `GC64K` / AArch64 parity).
 
 ---
 
@@ -98,4 +100,4 @@ First-class `(dyn Trait)` existentials (subsequently implemented in [`wave-t18-d
 
 ## 12. Round-1 Findings Resolution Map
 
-Archived: Rounds 1 through 3 tripartite adversarial review resolutions (`### 12.1`, `### 12.2`, `### 12.3`, final v5) were folded into the shipped implementation on `main`.
+Archived: all review resolutions were folded into the shipped implementation on `main`.

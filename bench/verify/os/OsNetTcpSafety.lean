@@ -2,7 +2,7 @@
 /-
   OsNetTcpSafety: universal Lean 4 safety theorems NT1..NT8 (including NT4-Active, NT4-Tombstone,
   and NT4-Total) for the zero-import AlienNet v2 native client TCP scalar decision kernel
-  (lib/os_net_tcp_access.aln -> bench/verify/os/OsNetTcpExtracted.lean).
+  (lib/os/net_tcp_access.aln -> bench/verify/os/OsNetTcpExtracted.lean).
   Specification: docs/ALIEN-OS-NETWORKING-V2-DESIGN.md Section 2.5.
   Init-only Lean 4, zero sorry, zero axiom, zero native_decide, 100% #print axioms audited.
 -/

@@ -1,0 +1,106 @@
+;;; lib/os/vault_sm.aln -- Pure Zero-Import Extracted Stateful Transition Kernel for AlienKey Vault.
+;;;
+;;; Mechanically extracted byte-for-byte into bench/verify/vault/OsVaultSmExtracted.lean by
+;;; build/alien-lean and universally proved in bench/verify/vault/OsVaultStateSafety.lean
+;;; (S1..S6: single-use receipt burn incl. VLT5-M1 stale-base consumption, terminal publication
+;;; tokens & custody binding, burn-before-decrypt lease quota bound, single-flight OPEN->VERIFIED
+;;; unlock attempt fence, STORE-UNCERTAIN fail-closed & digest-only recovery, monotonic Passkey
+;;; sign_count, and lock-fence epoch advancement / TERMINAL saturation).
+;;; Zero imports; pure fx* scalar arithmetic (--caps none --strict-types).
+
+(module os.vault_sm
+  (export
+    os-vlt-sm-receipt-consume-allow
+    os-vlt-sm-receipt-consume-next-used
+    os-vlt-sm-pub-allow
+    os-vlt-sm-pub-next-state
+    os-vlt-sm-lease-debit-used
+    os-vlt-sm-lease-debit-active
+    os-vlt-sm-unlock-next-state
+    os-vlt-sm-unlock-install-allow
+    os-vlt-sm-store-mut-allow
+    os-vlt-sm-store-next-status
+    os-vlt-sm-passkey-next-sc
+    os-vlt-sm-lock-next-state
+    os-vlt-sm-lock-next-ep)
+
+  ;; S1: One-shot burned receipt consumption: allows iff unused(0) && unlocked(1) && base_ok(1) && recip_ok(1) && ep_ok(1).
+  (def os-vlt-sm-receipt-consume-allow ((used i64) (unlocked i64) (base-ok i64) (recip-ok i64) (ep-ok i64)) -> i64
+    (if (and (fx= used 0) (fx= unlocked 1) (fx= base-ok 1) (fx= recip-ok 1) (fx= ep-ok 1)) 1 0))
+
+  ;; S1/S3 (VLT5-M1): Any consumption attempt on a live token (used=0) latches used=1 EVEN on mismatch!
+  (def os-vlt-sm-receipt-consume-next-used ((used i64) (tok-exists i64)) -> i64
+    (cond
+      ((fx= used 1) 1)
+      ((and (fx= used 0) (fx= tok-exists 1)) 1)
+      (t used)))
+
+  ;; S2: Phase-3 publication commit allows strictly from PREPARED(1) with verified TCB custody(1) and Root 17(1).
+  (def os-vlt-sm-pub-allow ((cur-state i64) (custody-ok i64) (root17-ok i64)) -> i64
+    (if (and (fx= cur-state 1) (fx= custody-ok 1) (fx= root17-ok 1)) 1 0))
+
+  ;; S2: Publication token state transition: PREPARED(1)->PUBLISHED(2)|CANCELLED(3); 2 and 3 are strictly terminal!
+  (def os-vlt-sm-pub-next-state ((cur-state i64) (custody-ok i64) (root17-ok i64)) -> i64
+    (cond
+      ((fx= cur-state 2) 2)
+      ((fx= cur-state 3) 3)
+      ((fx= cur-state 1)
+       (if (and (fx= custody-ok 1) (fx= root17-ok 1)) 2 3))
+      (t 3)))
+
+  ;; S6a: Burn-before-decrypt lease debit: increments used iff active=1 && revoked=0 && 0 <= used < max_uses <= 8.
+  (def os-vlt-sm-lease-debit-used ((active i64) (revoked i64) (used i64) (max-uses i64)) -> i64
+    (if (and (fx= active 1) (fx= revoked 0) (fx>= used 0) (fx>= max-uses 1) (fx<= max-uses 8) (fx< used max-uses))
+      (fx+ used 1)
+      used))
+
+  ;; S6a: Deactivates active=0 on final use (used+1 == max_uses) or whenever revoked=1.
+  (def os-vlt-sm-lease-debit-active ((active i64) (revoked i64) (used i64) (max-uses i64)) -> i64
+    (cond
+      ((not (fx= revoked 0)) 0)
+      ((and (fx= active 1) (fx>= used 0) (fx>= max-uses 1) (fx<= max-uses 8) (fx< used max-uses))
+       (if (fx< (fx+ used 1) max-uses) 1 0))
+      (t 0)))
+
+  ;; S4: Single-flight unlock attempt state machine:
+  ;;   states: 0=NONE, 1=OPEN, 2=VERIFIED; events: 1=open, 2=verify-ok, 3=install-ok, 4=fail/lock/void.
+  (def os-vlt-sm-unlock-next-state ((cur-state i64) (ev i64)) -> i64
+    (cond
+      ((and (fx= cur-state 0) (fx= ev 1)) 1)
+      ((and (fx= cur-state 1) (fx= ev 2)) 2)
+      ((and (fx= cur-state 2) (fx= ev 3)) 0)
+      ((fx= ev 4) 0)
+      (t cur-state)))
+
+  ;; S4: Unlock VMK installation allowed strictly when state==VERIFIED(2) and live broker/lock epochs match.
+  (def os-vlt-sm-unlock-install-allow ((cur-state i64) (broker-eq i64) (lock-ep-eq i64) (dig-eq i64)) -> i64
+    (if (and (fx= cur-state 2) (fx= broker-eq 1) (fx= lock-ep-eq 1) (fx= dig-eq 1)) 1 0))
+
+  ;; S5: Store backend mutation/unlock admission: strictly requires STORE-READY(1) (blocks ABSENT=0, UNCERTAIN=2, CORRUPT=3).
+  (def os-vlt-sm-store-mut-allow ((status i64)) -> i64
+    (if (fx= status 1) 1 0))
+
+  ;; S5: Store backend status transition (events: 1=genesis-ok, 2=cas-ok, 3=cas-indeterminate, 4=digest-reconcile-ok, 5=corrupt).
+  (def os-vlt-sm-store-next-status ((status i64) (ev i64)) -> i64
+    (cond
+      ((and (fx= status 0) (fx= ev 1)) 1)
+      ((and (fx= status 1) (fx= ev 2)) 1)
+      ((and (fx= status 1) (fx= ev 3)) 2)
+      ((and (fx= status 2) (fx= ev 4)) 1)
+      ((fx= ev 5) 3)
+      (t status)))
+
+  ;; S6b: Monotonic Passkey sign_count transition: sc+1 when 0 <= sc < 4294967295, else fail-closed -1.
+  (def os-vlt-sm-passkey-next-sc ((sc i64)) -> i64
+    (if (and (fx>= sc 0) (fx< sc 4294967295)) (fx+ sc 1) -1))
+
+  ;; S4b: Lock-fence next vault_lock_state: TERMINAL(4) sticky or when lock_ep == VLT-MAX-ID, else LOCKING(3).
+  (def os-vlt-sm-lock-next-state ((cur-state i64) (lock-ep i64)) -> i64
+    (if (or (fx= cur-state 4) (fx>= lock-ep 4503599627370495)) 4 3))
+
+  ;; S4b: Lock-fence next lock_ep: strictly advances by +1 when < VLT-MAX-ID, saturates at VLT-MAX-ID.
+  (def os-vlt-sm-lock-next-ep ((lock-ep i64)) -> i64
+    (if (and (fx>= lock-ep 1) (fx< lock-ep 4503599627370495))
+      (fx+ lock-ep 1)
+      4503599627370495))
+)

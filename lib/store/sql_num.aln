@@ -1,0 +1,419 @@
+;;; lib/store/sql_num.aln -- Pure SQLite-compatible number parsing and exact decimal formatting helpers for sql
+;;; Internal macro-free helper module imported by sql and sql_parse; not a standalone public API.
+
+(module store.sql_num
+  (export nan-p f64-inf space-p digit-p skip-sp skip-digits skip-zeros
+          Box64 make-box64 box64-v
+          NumScan make-numscan numscan-rc numscan-st numscan-me numscan-ee numscan-digits scan-num
+          fix-num-text text-to-real IntScan make-intscan intscan-rc intscan-val text-to-int
+          real-to-int-box real-int-p real-same-as-int real-text hex-text real-text-e20 fmt-fixed
+          round-fixed-f64 shl64-box shr64-box)
+
+  ;; Signed 64-bit integer box preserving the full SQLite range past 61-bit fixnums.
+  (struct Box64 (v i64))
+
+  ;; True when the f64 is NaN.
+  (def nan-p ((x f64)) -> bool
+    (not (f64= x x)))
+
+  ;; Positive infinity.
+  (def f64-inf () -> f64
+    (f64 "inf"))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Number parsing (sqlite3AtoF / sqlite3Atoi64 rules)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True for the bytes SQLite treats as space: space, \t, \n, \v, \f, \r.
+  (def space-p ((c i64)) -> bool
+    (or (fx= c 32) (and (fx>= c 9) (fx<= c 13))))
+
+  ;; True for an ASCII digit.
+  (def digit-p ((c i64)) -> bool
+    (and (fx>= c 48) (fx<= c 57)))
+
+  ;; Offset of the first non-space byte at or after i.
+  (def skip-sp ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (space-p (byte s i))) (skip-sp s (fx+ i 1) n) i))
+
+  ;; Offset of the first non-digit byte at or after i.
+  (def skip-digits ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (digit-p (byte s i))) (skip-digits s (fx+ i 1) n) i))
+
+  ;; Offset of the first byte at or after i that is not '0'.
+  (def skip-zeros ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx= (byte s i) 48)) (skip-zeros s (fx+ i 1) n) i))
+
+  ;; Shape of a numeric prefix: SQLite's sqlite3AtoF return code (1 integer, 2+ real, 0 or -1 not a number), the
+  ;; offsets of the significand [st, me), whether digits were seen, and the offset after the parsed prefix.
+  (struct NumScan (rc i64) (st i64) (me i64) (ee i64) (digits bool))
+
+  ;; Scans s like sqlite3AtoF: leading spaces, sign, digits, fraction, exponent, trailing spaces.
+  (def scan-num ((s str)) -> NumScan
+    (let* ((n (len s))
+           (i0 (skip-sp s 0 n)))
+      (if (fx>= i0 n)
+        (make-numscan 0 i0 i0 i0 nil)
+        (let* ((c0 (byte s i0))
+               (i1 (if (or (fx= c0 45) (fx= c0 43)) (fx+ i0 1) i0))
+               (i2 (skip-digits s i1 n))
+               (int-digits (fx> i2 i1))
+               (has-dot (and (fx< i2 n) (fx= (byte s i2) 46)))
+               (i3 (if has-dot (skip-digits s (fx+ i2 1) n) i2))
+               (frac-digits (and has-dot (fx> i3 (fx+ i2 1))))
+               (any-digits (or int-digits frac-digits))
+               (has-e (and (fx< i3 n) (or (fx= (byte s i3) 101) (fx= (byte s i3) 69))))
+               (i4 (if has-e
+                     (let ((j (if (and (fx< (fx+ i3 1) n) (or (fx= (byte s (fx+ i3 1)) 45) (fx= (byte s (fx+ i3 1)) 43)))
+                                (fx+ i3 2)
+                                (fx+ i3 1))))
+                       (skip-digits s j n))
+                     i3))
+               (e-valid (or (not has-e) (and (fx> i4 0) (digit-p (byte s (fx- i4 1))))))
+               (etype (fx+ 1 (fx+ (if has-dot 1 0) (if has-e 1 0))))
+               (val-end (if (and has-e e-valid) i4 i3))
+               (i5 (skip-sp s i4 n))
+               (rc (cond
+                     ((and (fx= i5 n) any-digits e-valid) etype)
+                     ((and (fx>= etype 2) (or (fx= etype 3) e-valid) any-digits) -1)
+                     (t 0))))
+          (make-numscan rc i0 (if any-digits val-end i0) i5 any-digits)))))
+
+  ;; Real value of the numeric prefix of s (0.0 when there is none), as sqlite3AtoF computes it.
+  (def text-to-real ((s str)) -> f64
+    (let ((sc (scan-num s)))
+      (cond
+        ((numscan-digits sc)
+         (->> (sub s (numscan-st sc) (numscan-me sc))
+           fix-num-text
+           f64))
+        ((and (fx< (numscan-st sc) (len s)) (fx= (byte s (numscan-st sc)) 45))
+         (f64 "-0.0"))
+        (t 0.0))))
+
+  ;; Number text made acceptable to the f64 reader: digits around the point and after an exponent sign.
+  (def fix-num-text ((t0 str)) -> str
+    (let* ((n (len t0))
+           (dot (string-find t0 "." 0))
+           (epos (let ((a (string-find t0 "e" 0))) (if (fx>= a 0) a (string-find t0 "E" 0))))
+           (mant (if (fx>= epos 0) (sub t0 0 epos) t0))
+           (expo (if (fx>= epos 0) (sub t0 epos n) ""))
+           (m1 (if (and (fx>= dot 0) (or (fx< epos 0) (fx< dot epos))) (fix-mant mant) mant)))
+      (cat m1 expo)))
+
+  ;; Mantissa with a 0 inserted before a leading point and after a trailing point.
+  (def- fix-mant ((m str)) -> str
+    (let* ((n (len m))
+           (sgn (if (and (fx> n 0) (or (fx= (byte m 0) 45) (fx= (byte m 0) 43))) (sub m 0 1) ""))
+           (body (sub m (len sgn) n))
+           (b1 (if (and (fx> (len body) 0) (fx= (byte body 0) 46)) (cat "0" body) body))
+           (b2 (if (and (fx> (len b1) 0) (fx= (byte b1 (fx- (len b1) 1)) 46)) (cat b1 "0") b1)))
+      (cat sgn b2)))
+
+  ;; sqlite3Atoi64: the integer prefix of s, clamped to the 64-bit range, and its return code (0 exact,
+  ;; 1 trailing text, 2 overflow, 3 exactly 2^63, -1 no digits).
+  (struct IntScan (rc i64) (val Box64))
+
+  ;; Parses the integer prefix of s like sqlite3Atoi64 (runs past 19 significant digits overflow without BigInt parsing).
+  (def text-to-int ((s str)) -> IntScan
+    (let* ((n (len s))
+           (i0 (skip-sp s 0 n))
+           (neg (and (fx< i0 n) (fx= (byte s i0) 45)))
+           (i1 (if (and (fx< i0 n) (or (fx= (byte s i0) 45) (fx= (byte s i0) 43))) (fx+ i0 1) i0))
+           (iz (skip-zeros s i1 n))
+           (ie (skip-digits s iz n))
+           (nd (fx- ie iz))
+           (ovf (fx> nd 19))
+           (u (if (and (fx> nd 0) (not ovf)) (int (sub s iz ie)) 0))
+           (big (or ovf (> u 9223372036854775807)))
+           (v (cond
+                (big (if neg -9223372036854775808 9223372036854775807))
+                (neg (- u))
+                (t u)))
+           (trail (fx< (skip-sp s ie n) n))
+           (base (cond
+                   ((and (fx= nd 0) (fx= iz i1)) -1)
+                   (trail 1)
+                   (t 0)))
+           (rc (cond
+                 (ovf 2)
+                 ((< u 9223372036854775807) base)
+                 ((= u 9223372036854775808) (if neg base 3))
+                 ((= u 9223372036854775807) base)
+                 (t 2))))
+      (make-intscan rc (make-box64 (if (and (not ovf) (= u 9223372036854775808) neg) -9223372036854775808 v)))))
+
+  ;; f64 to integer as doubleToInt64: truncation toward zero, clamped to the 64-bit range.
+  (def real-to-int-box ((r f64)) -> Box64
+    (cond
+      ((nan-p r) (make-box64 0))
+      ((not (f64> r -9223372036854775808.0)) (make-box64 -9223372036854775808))
+      ((not (f64< r 9223372036854775807.0)) (make-box64 9223372036854775807))
+      (t (make-box64 (f64->int r)))))
+
+  ;; True when r is integral, within (-2^63, 2^63) and equal to its integer conversion (sqlite3VdbeIntegerAffinity).
+  (def real-int-p ((r f64)) -> bool
+    (and (f64> r -9223372036854775808.0) (f64< r 9223372036854775807.0)
+         (f64= r (f64 (f64->int r)))))
+
+  ;; sqlite3RealSameAsInt: zero, or an integral value within +-2^51.
+  (def real-same-as-int ((r f64)) -> bool
+    (or (f64= r 0.0)
+        (and (not (f64< r -2251799813685248.0)) (f64< r 2251799813685248.0) (f64= r (f64 (f64->int r))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Exact decimal expansion of doubles (for SQLite's %!.15g and round())
+  ;; ---------------------------------------------------------------------------
+
+  ;; Little-endian base 10^9 limbs of a big natural number multiplied by k (k <= 2^28).
+  (def- big-mul ((xs (list i64)) (k i64) (carry i64) (acc (list i64))) -> (list i64)
+    (cond
+      ((pairp xs)
+       (let ((p (fx+ (fx* (car xs) k) carry)))
+         (big-mul (cdr xs) k (fx/ p 1000000000) (cons (fxmod p 1000000000) acc))))
+      ((fx> carry 0) (big-mul nil k (fx/ carry 1000000000) (cons (fxmod carry 1000000000) acc)))
+      (t (reverse acc))))
+
+  ;; Limbs multiplied by 2^e.
+  (def- big-shl ((xs (list i64)) (e i64)) -> (list i64)
+    (cond
+      ((fx>= e 28) (big-shl (big-mul xs 268435456 0 nil) (fx- e 28)))
+      ((fx> e 0) (big-mul xs (fxshl 1 e) 0 nil))
+      (t xs)))
+
+  ;; Limbs multiplied by 5^e.
+  (def- big-mul5 ((xs (list i64)) (e i64)) -> (list i64)
+    (cond
+      ((fx>= e 12) (big-mul5 (big-mul xs 244140625 0 nil) (fx- e 12)))
+      ((fx> e 0) (big-mul5 (big-mul xs 5 0 nil) (fx- e 1)))
+      (t xs)))
+
+  ;; Limbs multiplied by 10^e.
+  (def- big-mul10 ((xs (list i64)) (e i64)) -> (list i64)
+    (cond
+      ((fx>= e 8) (big-mul10 (big-mul xs 100000000 0 nil) (fx- e 8)))
+      ((fx> e 0) (big-mul10 (big-mul xs 10 0 nil) (fx- e 1)))
+      (t xs)))
+
+  ;; Sum of two limb lists.
+  (def- big-add ((a (list i64)) (b (list i64)) (carry i64) (acc (list i64))) -> (list i64)
+    (if (and (null a) (null b))
+      (reverse (if (fx> carry 0) (cons carry acc) acc))
+      (let ((s (fx+ (fx+ (if (pairp a) (car a) 0) (if (pairp b) (car b) 0)) carry)))
+        (big-add (cdr a) (cdr b) (fx/ s 1000000000) (cons (fxmod s 1000000000) acc)))))
+
+  ;; Limbs of a natural number below 10^18.
+  (def- big-of ((n i64)) -> (list i64)
+    (if (fx< n 1000000000) (list n) (list (fxmod n 1000000000) (fx/ n 1000000000))))
+
+  ;; Nine-digit zero-padded text of a limb.
+  (def- pad9 ((x i64)) -> str
+    (let ((s (str x)))
+      (cat (sub "000000000" 0 (fx- 9 (len s))) s)))
+
+  ;; Decimal text of limbs (most significant limb unpadded), "0" for zero.
+  (def- big-text ((xs (list i64))) -> str
+    (let ((r (big-trim (reverse xs))))
+      (if (null r) "0" (string-join (cons (str (car r)) (big-pad (cdr r) nil)) ""))))
+
+  ;; Most-significant-first limbs without leading zero limbs.
+  (def- big-trim ((r (list i64))) -> (list i64)
+    (if (and (pairp r) (fx= (car r) 0)) (big-trim (cdr r)) r))
+
+  ;; Padded texts of the remaining limbs, in order.
+  (def- big-pad ((r (list i64)) (acc (list str))) -> (list str)
+    (if (null r) (reverse acc) (big-pad (cdr r) (cons (pad9 (car r)) acc))))
+
+  ;; Mantissa M (2^52 <= M < 2^53) and exponent E of a positive finite x = M * 2^E.
+  (struct Fparts (m i64) (e i64))
+
+  ;; Mantissa and exponent of a positive finite double.
+  (def- fparts ((x f64)) -> Fparts
+    (fsplit-exact x 0))
+
+  ;; Exact scaling by powers of two only (2^60 steps, then single steps); zero, negative, infinite and NaN
+  ;; inputs give mantissa 0 instead of looping.
+  (def- fsplit-exact ((x f64) (e i64)) -> Fparts
+    (cond
+      ((or (not (f64> x 0.0)) (f64= x (f64-inf))) (make-fparts 0 0))
+      ((not (f64< x 9007199254740992.0))
+       (if (f64< x 1.0e30) (fsplit-exact (f64* x 0.5) (fx+ e 1)) (fsplit-exact (f64* x 8.673617379884035e-19) (fx+ e 60))))
+      ((f64< x 4503599627370496.0)
+       (if (f64> x 1.0e-20) (fsplit-exact (f64* x 2.0) (fx- e 1)) (fsplit-exact (f64* x 1.152921504606847e+18) (fx- e 60))))
+      (t (make-fparts (f64->int x) e))))
+
+  ;; Exact decimal digits D (no leading zeros) and exponent X of a positive finite x = D * 10^X.
+  (struct Dec (digits str) (exp i64))
+
+  ;; Exact decimal expansion of a positive finite double.
+  (def- dec-exact ((x f64)) -> Dec
+    (let* ((p (fparts x))
+           (m (fparts-m p))
+           (e (fparts-e p)))
+      (if (fx>= e 0)
+        (make-dec (big-text (big-shl (big-of m) e)) 0)
+        (make-dec (big-text (big-mul5 (big-of m) (fx- e))) e))))
+
+  ;; Limbs of D * 10^(X - base) for a decimal at exponent X >= base.
+  (def- dec-limbs ((d Dec) (base i64)) -> (list i64)
+    (big-mul10 (digits-limbs (dec-digits d) (len (dec-digits d)) nil) (fx- (dec-exp d) base)))
+
+  ;; Limbs of a decimal digit string, from its end.
+  (def- digits-limbs ((s str) (end i64) (acc (list i64))) -> (list i64)
+    (if (fx<= end 0)
+      (reverse acc)
+      (let ((st (if (fx> end 9) (fx- end 9) 0)))
+        (digits-limbs s st (cons (int (sub s st end)) acc)))))
+
+  ;; Text with trailing '0' bytes removed.
+  (def- strip-zeros ((s str)) -> str
+    (let ((n (len s)))
+      (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 48)) (strip-zeros (sub s 0 (fx- n 1))) s)))
+
+  ;; n copies of "0".
+  (def- zeros ((n i64)) -> str
+    (if (fx<= n 0) "" (string-join (zeros-loop n nil) "")))
+
+  ;; List of n "0" strings.
+  (def- zeros-loop ((n i64) (acc (list str))) -> (list str)
+    (if (fx<= n 0) acc (zeros-loop (fx- n 1) (cons "0" acc))))
+
+  ;; Digit string rounded half-up to k digits; the result has k digits, or k + 1 after a carry out.
+  (def- round-digits ((d str) (k i64)) -> str
+    (if (fx<= (len d) k)
+      (cat d (zeros (fx- k (len d))))
+      (let ((head (sub d 0 k)))
+        (if (fx>= (byte d k) 53) (incr-digits head) head))))
+
+  ;; Decimal digit string plus one.
+  (def- incr-digits ((d str)) -> str
+    (let ((n (len d)))
+      (cond
+        ((fx= n 0) "1")
+        ((fx= (byte d (fx- n 1)) 57) (cat (incr-digits (sub d 0 (fx- n 1))) "0"))
+        (t (cat (sub d 0 (fx- n 1)) (bytes-byte (fx+ (byte d (fx- n 1)) 1)))))))
+
+  ;; Two-digit (or more) exponent suffix of SQLite's printf.
+  (def- exp-suffix ((x i64)) -> str
+    (let ((a (if (fx< x 0) (fx- x) x)))
+      (cat (if (fx< x 0) "e-" "e+") (if (fx< a 10) "0" "") (str a))))
+
+  ;; SQLite's "%!.15g" text of a double: 15 significant digits, trailing zeros trimmed but ".0" kept, exponent
+  ;; form below 1e-4 and at or above 1e15.
+  (def real-text ((r f64)) -> str
+    (cond
+      ((nan-p r) "NaN")
+      ((f64= r 0.0) "0.0")
+      ((f64< r 0.0) (cat "-" (real-text-pos (f64* r -1.0))))
+      (t (real-text-pos r))))
+
+  ;; "%!.15g" text of a positive double.
+  (def- real-text-pos ((r f64)) -> str
+    (if (f64= r (f64-inf))
+      "Inf"
+      (let* ((d (dec-exact r))
+             (ds (dec-digits d))
+             (x10 (fx+ (dec-exp d) (fx- (len ds) 1)))
+             (rd (round-digits ds 15))
+             (carry (fx> (len rd) 15))
+             (digits (if carry (sub rd 0 15) rd))
+             (ex (if carry (fx+ x10 1) x10)))
+        (cond
+          ((or (fx< ex -4) (fx> ex 14))
+           (let ((frac (strip-zeros (sub digits 1 15))))
+             (cat (sub digits 0 1) "." (if (fx= (len frac) 0) "0" frac) (exp-suffix ex))))
+          ((fx< ex 0)
+           (let ((frac (strip-zeros (cat (zeros (fx- (fx- ex) 1)) digits))))
+             (cat "0." frac)))
+          (t
+           (let ((ip (sub digits 0 (fx+ ex 1)))
+                 (frac (strip-zeros (sub digits (fx+ ex 1) 15))))
+             (cat ip "." (if (fx= (len frac) 0) "0" frac))))))))
+
+  ;; Lowercase hex of s[i .. n).
+  (def hex-text ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (string-join (reverse acc) "")
+      (let ((c (byte s i)))
+        (hex-text s (fx+ i 1) n (cons (cat (sub "0123456789abcdef" (fxshr c 4) (fx+ (fxshr c 4) 1))
+                                           (sub "0123456789abcdef" (fxand c 15) (fx+ (fxand c 15) 1)))
+                                      acc)))))
+
+  ;; "%!.20e" text of a non-zero double: 21 significant digits, trailing zeros trimmed ("NaN"/"Inf" for non-finite).
+  (def real-text-e20 ((r f64)) -> str
+    (cond
+      ((nan-p r) "NaN")
+      ((f64< r 0.0) (cat "-" (real-text-e20 (f64* r -1.0))))
+      ((not (f64< r (f64-inf))) "Inf")
+      (t
+       (let* ((d (dec-exact r))
+              (ds (dec-digits d))
+              (x10 (fx+ (dec-exp d) (fx- (len ds) 1)))
+              (rd (round-digits ds 21))
+              (carry (fx> (len rd) 21))
+              (digits (if carry (sub rd 0 21) rd))
+              (ex (if carry (fx+ x10 1) x10))
+              (frac (strip-zeros (sub digits 1 21))))
+         (cat (sub digits 0 1) "." (if (fx= (len frac) 0) "0" frac) (exp-suffix ex))))))
+
+  ;; Truncating integer division by 3 (C semantics).
+  (def- tdiv3 ((x i64)) -> i64
+    (if (fx< x 0) (fx- 0 (fx/ (fx- 0 x) 3)) (fx/ x 3)))
+
+  ;; SQLite's "%.nf" rounding of a non-negative double as decimal text: x + 0.5e-n (plus x * 3e-16 when
+  ;; n + ex/3 < 15 and that product does not underflow) truncated to n decimals and at most 16 significant digits.
+  (def fmt-fixed ((x f64) (n i64)) -> str
+    (if (f64= x 0.0)
+      "0"
+      (let* ((p (fparts x))
+             (ex (fx+ (fparts-e p) 52))
+             (xf (f64* x 3.0e-16))
+             (fudge (and (f64> xf 0.0) (fx< (fx+ n (tdiv3 (if (fx< ex -1022) -1023 ex))) 15)))
+             (dx (dec-exact x))
+             (df (if fudge (dec-exact xf) (make-dec "0" 0)))
+             (base (let ((b0 (if (fx< (dec-exp dx) (fx- -1 n)) (dec-exp dx) (fx- -1 n))))
+                     (if (and fudge (fx< (dec-exp df) b0)) (dec-exp df) b0)))
+             (sum0 (big-add (dec-limbs dx base) (big-mul10 (list 5) (fx- (fx- -1 n) base)) 0 nil))
+             (sum (if fudge (big-add sum0 (dec-limbs df base) 0 nil) sum0))
+             (digits (big-text sum))
+             (fracn (fx- 0 base))
+             (keep (fx- (len digits) (fx- fracn n)))
+             (kept (if (fx> keep 0) (sub digits 0 keep) "0"))
+             (capped (if (fx> (len kept) 16) (cat (sub kept 0 16) (zeros (fx- (len kept) 16))) kept))
+             (padded (if (fx<= (len capped) n) (cat (zeros (fx- (fx+ n 1) (len capped))) capped) capped))
+             (ip (sub padded 0 (fx- (len padded) n))))
+        (cat ip "." (sub padded (fx- (len padded) n) (len padded))))))
+
+  ;; Exact power of 10 in f64 for n in 1..6.
+  (def- pow10-f64 ((n i64)) -> f64
+    (case n
+      ((1) 10.0) ((2) 100.0) ((3) 1000.0) ((4) 10000.0) ((5) 100000.0) (else 1000000.0)))
+
+  ;; Rounds non-negative r to n decimal places (n >= 1): uses Clinger's exact IEEE-754 fast path away from the tiny
+  ;; 1e-14*s rounding boundary around fmt-fixed's x + 3e-16*x + 0.5e-n rule, falling back to fmt-fixed otherwise.
+  (def round-fixed-f64 ((r f64) (n i64)) -> f64
+    (if (and (fx>= n 1) (fx<= n 6) (f64< r 1.0e7))
+      (let* ((sc (pow10-f64 n))
+             (s (f64* r sc))
+             (k (f64->int s))
+             (d (f64- (f64- s (f64 k)) 0.5)))
+        (cond
+          ((f64> d (f64- 0.0 (f64* s 1.5e-16))) (f64/ (f64 (fx+ k 1)) sc))
+          ((f64< d (f64- 0.0 (f64+ 1.0e-12 (f64* s 1.0e-14)))) (f64/ (f64 k) sc))
+          (t (f64 (fmt-fixed r n)))))
+      (f64 (fmt-fixed r n))))
+
+  ;; Signed 64-bit integer shifted left by n bits, wrapping within 64 bits (boxed to preserve 64-bit range).
+  (def shl64-box ((x Box64) (n i64)) -> Box64
+    (if (fx<= n 0)
+      x
+      (let* ((v (* (box64-v x) 2))
+             (w (cond
+                  ((> v 9223372036854775807) (- (- (- v 9223372036854775807) 9223372036854775807) 2))
+                  ((< v -9223372036854775808) (+ (+ (+ v 9223372036854775807) 9223372036854775807) 2))
+                  (t v))))
+        (shl64-box (make-box64 w) (fx- n 1)))))
+
+  ;; Signed 64-bit integer shifted right arithmetically by n bits (boxed to preserve 64-bit range).
+  (def shr64-box ((x Box64) (n i64)) -> Box64
+    (if (fx<= n 0) x (shr64-box (make-box64 (/ (box64-v x) 2)) (fx- n 1)))))

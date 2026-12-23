@@ -1,0 +1,321 @@
+;;; lib/os/net_tls_access.aln -- Zero-import AlienNet v3 scalar native TLS 1.3 decision kernel.
+;;;
+;;; Pure (--caps none --strict-types), zero imports, fx* scalar arithmetic only, so build/alien-lean
+;;; extracts every function into bench/verify/os/OsNetTlsNativeExtracted.lean for Lean 4 proofs TL1..TL8.
+;;; Specification: docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Sections 1.1, 4.1, 4.4, 7.1.
+
+(module os.net_tls_access
+  (export
+    ;; Lifecycle state constants (0..6)
+    TLS-INIT TLS-CH-SENT TLS-FIN-QUEUED TLS-APP-READY
+    TLS-CLOSING TLS-CLOSED TLS-SCRUBBED-ABORT
+    ;; Per-suite AEAD record sequence limits & numeric bounds
+    TLS-AEAD-LIMIT-GCM TLS-AEAD-LIMIT-CHACHA TLS-MAX-ID TLS-MIN-TIME-QUALITY
+    ;; Wire record birth classes (class-homogeneous TX drain)
+    TLS-CLS-HS TLS-CLS-APP TLS-CLS-SESSION-CTL
+    ;; Close classification outcomes
+    TLS-CLOSE-NONE TLS-CLOSE-AUTH-EOF TLS-CLOSE-TRUNCATED
+    ;; Affine 3-outcome port discriminants
+    TLS-OUTCOME-PROGRESS TLS-OUTCOME-RETRYABLE TLS-OUTCOME-FATAL
+    ;; Scalar domain validators & state transitions
+    os-net-tls-flag-p os-net-tls-state-ok os-net-tls-terminal-p os-net-tls-state-step
+    ;; TL1..TL8 extracted executable roots
+    os-net-tls-ready-ok os-net-tls-ready-cut-ok os-net-tls-app-tx-ok os-net-tls-app-rx-ok
+    os-net-tls-close-classify os-net-tls-close-ok
+    os-net-tls-seq-ok os-net-tls-seq-limit-ok
+    os-net-tls-chain-time-ok os-net-tls-cert-interval-ok
+    os-net-tls-ku-order-ok
+    os-net-tls-tx-drain-ok os-net-tls-tx-homogeneous-ok
+    os-net-tls-scrub-ok os-net-tls-abort-scrub-ok
+    os-net-tls-alert-post-ok)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants (RFC 8446 / Design Sections 4.1, 4.4, 7.1)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Phase 0: initial unstarted TLS state.
+  (def TLS-INIT () -> i64 0)
+  ;; Phase 1: ClientHello sealed and queued.
+  (def TLS-CH-SENT () -> i64 1)
+  ;; Phase 2: server flight verified and Client Finished queued (conn_open still 0).
+  (def TLS-FIN-QUEUED () -> i64 2)
+  ;; Phase 3: all handshake ciphertext pre-drained; application data ready.
+  (def TLS-APP-READY () -> i64 3)
+  ;; Phase 4: orderly local close_notify staged/sent.
+  (def TLS-CLOSING () -> i64 4)
+  ;; Phase 5: terminal cleanly closed and scrubbed state.
+  (def TLS-CLOSED () -> i64 5)
+  ;; Phase 6: terminal aborted and scrubbed state (zero wire close_notify).
+  (def TLS-SCRUBBED-ABORT () -> i64 6)
+
+  ;; RFC 8446 Section 5.5 conservative AES-GCM per-key record sequence ceiling (2^23).
+  (def TLS-AEAD-LIMIT-GCM () -> i64 8388608)
+  ;; Maximum legal per-key AEAD sequence ceiling across ChaCha20-Poly1305 suites (2^48 - 1).
+  (def TLS-AEAD-LIMIT-CHACHA () -> i64 281474976710655)
+  ;; Shared 52-bit scalar ceiling (ACC_MAX_ID = 2^52 - 1).
+  (def TLS-MAX-ID () -> i64 4503599627370495)
+  ;; Minimum authenticated time quality required for CA modes 1 and 2 (TQ-AUTH = 3).
+  (def TLS-MIN-TIME-QUALITY () -> i64 3)
+
+  ;; Birth class 1: pre-Ready TLS handshake ciphertext (Permit 2).
+  (def TLS-CLS-HS () -> i64 1)
+  ;; Birth class 2: post-Ready application ciphertext (Permit 3).
+  (def TLS-CLS-APP () -> i64 2)
+  ;; Birth class 3: post-Ready session-control ciphertext (Permit 4(b)).
+  (def TLS-CLS-SESSION-CTL () -> i64 3)
+
+  ;; Close classification 0: no EOF or close_notify observed.
+  (def TLS-CLOSE-NONE () -> i64 0)
+  ;; Close classification 1: authenticated TLS close_notify EOF.
+  (def TLS-CLOSE-AUTH-EOF () -> i64 1)
+  ;; Close classification 2: unauthenticated TCP FIN truncation or pre-Ready close.
+  (def TLS-CLOSE-TRUNCATED () -> i64 2)
+
+  ;; Affine port outcome 0: linear progress with sole successor context.
+  (def TLS-OUTCOME-PROGRESS () -> i64 0)
+  ;; Affine port outcome 1: retryable error returning unchanged context and 0 output bytes.
+  (def TLS-OUTCOME-RETRYABLE () -> i64 1)
+  ;; Affine port outcome 2: fatal error with provider-confirmed wipe and zeroed output buffer.
+  (def TLS-OUTCOME-FATAL () -> i64 2)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Scalar Domain Validators & Monotonic State Machine
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff x is a canonical 0/1 scalar flag.
+  (def os-net-tls-flag-p ((x i64)) -> bool
+    (or (fx= x 0) (fx= x 1)))
+
+  ;; True iff state lies within the 7-state TLS lifecycle domain 0..6.
+  (def os-net-tls-state-ok ((state i64)) -> bool
+    (and (fx>= state (TLS-INIT)) (fx<= state (TLS-SCRUBBED-ABORT))))
+
+  ;; True iff state is a terminal scrubbed state (TLS-CLOSED = 5 or TLS-SCRUBBED-ABORT = 6).
+  (def os-net-tls-terminal-p ((state i64)) -> bool
+    (or (fx= state (TLS-CLOSED)) (fx= state (TLS-SCRUBBED-ABORT))))
+
+  ;; True iff transitioning cur-state -> next-state with scrubbed flag preserves monotonic progression,
+  ;; forbids resurrection from terminal states {5, 6}, and enforces scrubbed == 1 on any terminal state.
+  (def os-net-tls-state-step ((cur-state i64) (next-state i64) (scrubbed i64)) -> bool
+    (cond
+      ((not (and (os-net-tls-state-ok cur-state)
+                 (os-net-tls-state-ok next-state)
+                 (os-net-tls-flag-p scrubbed)))
+       nil)
+      ((os-net-tls-terminal-p cur-state)
+       (and (fx= next-state cur-state) (fx= scrubbed 1)))
+      ((and (os-net-tls-terminal-p next-state) (not (fx= scrubbed 1))) nil)
+      ((fx= cur-state (TLS-INIT))
+       (or (fx= next-state (TLS-INIT))
+           (fx= next-state (TLS-CH-SENT))
+           (fx= next-state (TLS-SCRUBBED-ABORT))))
+      ((fx= cur-state (TLS-CH-SENT))
+       (or (fx= next-state (TLS-CH-SENT))
+           (fx= next-state (TLS-FIN-QUEUED))
+           (fx= next-state (TLS-SCRUBBED-ABORT))))
+      ((fx= cur-state (TLS-FIN-QUEUED))
+       (or (fx= next-state (TLS-FIN-QUEUED))
+           (fx= next-state (TLS-APP-READY))
+           (fx= next-state (TLS-SCRUBBED-ABORT))))
+      ((fx= cur-state (TLS-APP-READY))
+       (or (fx= next-state (TLS-APP-READY))
+           (fx= next-state (TLS-CLOSING))
+           (fx= next-state (TLS-CLOSED))
+           (fx= next-state (TLS-SCRUBBED-ABORT))))
+      ((fx= cur-state (TLS-CLOSING))
+       (or (fx= next-state (TLS-CLOSING))
+           (fx= next-state (TLS-CLOSED))
+           (fx= next-state (TLS-SCRUBBED-ABORT))))
+      (t nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. TL1: Zero Plaintext Before Ready
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff session is in TLS-APP-READY (3) with verified handshake, pin/CA identity, and time gate.
+  (def os-net-tls-ready-ok ((state i64) (hs-verified i64) (pin-or-ca-ok i64) (time-ok i64)) -> bool
+    (and (fx= state (TLS-APP-READY))
+         (fx= hs-verified 1)
+         (fx= pin-or-ca-ok 1)
+         (fx= time-ok 1)))
+
+  ;; True iff pre-drain Ready cut may transition FIN-QUEUED (2) -> APP-READY (3): zero pending
+  ;; handshake ciphertext, zero auth_eof, and all handshake/identity/time checks verified.
+  (def os-net-tls-ready-cut-ok ((state i64) (hs-pending i64) (hs-verified i64)
+                                (pin-or-ca-ok i64) (time-ok i64) (auth-eof i64)) -> bool
+    (and (fx= state (TLS-FIN-QUEUED))
+         (fx= hs-pending 0)
+         (fx= hs-verified 1)
+         (fx= pin-or-ca-ok 1)
+         (fx= time-ok 1)
+         (fx= auth-eof 0)))
+
+  ;; True iff application plaintext TX is permitted: state == TLS-APP-READY (3), verified session
+  ;; and key, live authority active, and keys not scrubbed.
+  (def os-net-tls-app-tx-ok ((state i64) (session-ok i64) (key-ok i64)
+                             (live-auth-ok i64) (key-scrubbed i64)) -> bool
+    (and (fx= state (TLS-APP-READY))
+         (fx= session-ok 1)
+         (fx= key-ok 1)
+         (fx= live-auth-ok 1)
+         (fx= key-scrubbed 0)))
+
+  ;; True iff application plaintext RX is permitted: state == TLS-APP-READY (3), verified session
+  ;; and key, live authority active, and keys not scrubbed.
+  (def os-net-tls-app-rx-ok ((state i64) (session-ok i64) (key-ok i64)
+                             (live-auth-ok i64) (key-scrubbed i64)) -> bool
+    (and (fx= state (TLS-APP-READY))
+         (fx= session-ok 1)
+         (fx= key-ok 1)
+         (fx= live-auth-ok 1)
+         (fx= key-scrubbed 0)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. TL2: Authenticated close_notify vs Unauthenticated TCP FIN Truncation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Classify peer EOF / close_notify event:
+  ;;   0 (TLS-CLOSE-NONE)      when neither close_notify nor TCP FIN occurred in an active state;
+  ;;   1 (TLS-CLOSE-AUTH-EOF)  iff state in {3, 4}, auth-close-notify == 1, and rem-ct-len == 0;
+  ;;   2 (TLS-CLOSE-TRUNCATED) on any unauthenticated TCP FIN, trailing partial record, or pre-Ready close.
+  (def os-net-tls-close-classify ((state i64) (auth-close-notify i64) (tcp-fin i64)
+                                  (rem-ct-len i64)) -> i64
+    (cond
+      ((not (and (os-net-tls-state-ok state)
+                 (os-net-tls-flag-p auth-close-notify)
+                 (os-net-tls-flag-p tcp-fin)
+                 (fx>= rem-ct-len 0)))
+       (TLS-CLOSE-TRUNCATED))
+      ((and (fx= auth-close-notify 0) (fx= tcp-fin 0))
+       (TLS-CLOSE-NONE))
+      ((and (or (fx= state (TLS-APP-READY)) (fx= state (TLS-CLOSING)))
+            (fx= auth-close-notify 1)
+            (fx= rem-ct-len 0))
+       (TLS-CLOSE-AUTH-EOF))
+      (t (TLS-CLOSE-TRUNCATED))))
+
+  ;; True iff an EOF/close transition is an authenticated close_notify in APP-READY/CLOSING (never
+  ;; unauthenticated TCP FIN truncation and never pre-Ready).
+  (def os-net-tls-close-ok ((state i64) (auth-close-notify i64) (tcp-fin i64)) -> bool
+    (and (os-net-tls-flag-p auth-close-notify)
+         (os-net-tls-flag-p tcp-fin)
+         (or (fx= state (TLS-APP-READY)) (fx= state (TLS-CLOSING)))
+         (fx= auth-close-notify 1)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. TL3: Directional Per-Key AEAD Record Sequence Guard
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff directional record sequence seq is strictly below suite aead-limit (<= 2^48 - 1).
+  (def os-net-tls-seq-ok ((seq i64) (aead-limit i64)) -> bool
+    (and (fx>= seq 0)
+         (fx>= aead-limit 1)
+         (fx<= aead-limit (TLS-AEAD-LIMIT-CHACHA))
+         (fx< seq aead-limit)))
+
+  ;; Alias for os-net-tls-seq-ok enforcing per-suite directional AEAD record sequence bounds.
+  (def os-net-tls-seq-limit-ok ((seq i64) (aead-limit i64)) -> bool
+    (os-net-tls-seq-ok seq aead-limit))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. TL4: Whole-Interval Holdover-Checked Certificate Validity Gate
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff entire authenticated time interval [interval-lo-ms, interval-hi-ms] with quality == 3
+  ;; (TQ-AUTH) lies inside [cert-not-before, cert-not-after] with non-inverted non-negative bounds.
+  (def os-net-tls-chain-time-ok ((cert-not-before i64) (cert-not-after i64)
+                                 (interval-lo-ms i64) (interval-hi-ms i64)
+                                 (time-quality i64)) -> bool
+    (and (fx= time-quality (TLS-MIN-TIME-QUALITY))
+         (fx>= cert-not-before 0)
+         (fx<= cert-not-before cert-not-after)
+         (fx<= cert-not-after (TLS-MAX-ID))
+         (fx>= interval-lo-ms 0)
+         (fx<= interval-lo-ms interval-hi-ms)
+         (fx<= interval-hi-ms (TLS-MAX-ID))
+         (fx<= cert-not-before interval-lo-ms)
+         (fx<= interval-hi-ms cert-not-after)))
+
+  ;; Whole-interval certificate check requiring trust-ok == 3 and not_before <= t_lo <= t_hi <= not_after.
+  (def os-net-tls-cert-interval-ok ((cert-not-before i64) (cert-not-after i64)
+                                    (t-lo i64) (t-hi i64) (trust-ok i64)) -> bool
+    (os-net-tls-chain-time-ok cert-not-before cert-not-after t-lo t-hi trust-ok))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. TL5: Single-Record Seal-to-Commit KeyUpdate Backpressure Ordering
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff sealing a new record respects the tx_uncommitted_cipher_len == 0 commit boundary
+  ;; and orders any pending peer-requested KeyUpdate strictly ahead of staged application plaintext.
+  (def os-net-tls-ku-order-ok ((peer-ku-pending i64) (tx-uncommitted-cipher-len i64)
+                               (sealing-ku i64)) -> bool
+    (and (os-net-tls-flag-p peer-ku-pending)
+         (os-net-tls-flag-p sealing-ku)
+         (fx= tx-uncommitted-cipher-len 0)
+         (or (fx= peer-ku-pending 0) (fx= sealing-ku 1))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. TL6: Class-Homogeneous TX Drain
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff draining ciphertext of tx-class is permitted in the given conn-ready state:
+  ;; CLS-HS (1) only when conn-ready == 0; CLS-APP (2) and CLS-SESSION-CTL (3) only when conn-ready == 1.
+  (def os-net-tls-tx-drain-ok ((tx-class i64) (conn-ready i64)) -> bool
+    (and (os-net-tls-flag-p conn-ready)
+         (cond
+           ((fx= tx-class (TLS-CLS-HS)) (fx= conn-ready 0))
+           ((or (fx= tx-class (TLS-CLS-APP)) (fx= tx-class (TLS-CLS-SESSION-CTL)))
+            (fx= conn-ready 1))
+           (t nil))))
+
+  ;; True iff two ciphertext ranges share the same valid birth class (never mixing HS/APP/CTL).
+  (def os-net-tls-tx-homogeneous-ok ((cls-a i64) (cls-b i64)) -> bool
+    (and (fx>= cls-a (TLS-CLS-HS))
+         (fx<= cls-a (TLS-CLS-SESSION-CTL))
+         (fx= cls-a cls-b)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 9. TL7 & TL8: Mandatory Key Scrubbing & Final OrderlyCloseAuth Alert Post Cut
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff next-state is valid and any terminal state {TLS-CLOSED (5), TLS-SCRUBBED-ABORT (6)}
+  ;; has confirmed key scrubbing (scrubbed == 1).
+  (def os-net-tls-scrub-ok ((next-state i64) (scrubbed i64)) -> bool
+    (and (os-net-tls-state-ok next-state)
+         (os-net-tls-flag-p scrubbed)
+         (or (not (os-net-tls-terminal-p next-state)) (fx= scrubbed 1))))
+
+  ;; True iff any invalidation or fatal error transitions to TLS-SCRUBBED-ABORT (6) with
+  ;; scrubbed == 1 and 0 wire close_notify alert bytes emitted.
+  (def os-net-tls-abort-scrub-ok ((invalidated i64) (fatal-err i64)
+                                  (next-state i64) (scrubbed i64)
+                                  (wire-alert-bytes i64)) -> bool
+    (and (os-net-tls-flag-p invalidated)
+         (os-net-tls-flag-p fatal-err)
+         (os-net-tls-state-ok next-state)
+         (os-net-tls-flag-p scrubbed)
+         (fx>= wire-alert-bytes 0)
+         (if (or (fx= invalidated 1) (fx= fatal-err 1))
+           (and (fx= next-state (TLS-SCRUBBED-ABORT))
+                (fx= scrubbed 1)
+                (fx= wire-alert-bytes 0))
+           (os-net-tls-scrub-ok next-state scrubbed))))
+
+  ;; True iff emitting a staged TLS alert (close_notify / FatalAlert) at the final IfcQueueLock
+  ;; TX post cut is authorized: requires OrderlyCloseAuth == 1, live cap, valid lease, zero
+  ;; quarantine, matching interface epoch, and a queued alert.
+  (def os-net-tls-alert-post-ok ((orderly-close-auth i64) (cap-live i64) (lease-ok i64)
+                                 (quarantined i64) (ifc-epoch-match i64)
+                                 (alert-queued i64)) -> bool
+    (and (os-net-tls-flag-p orderly-close-auth)
+         (os-net-tls-flag-p cap-live)
+         (os-net-tls-flag-p lease-ok)
+         (os-net-tls-flag-p quarantined)
+         (os-net-tls-flag-p ifc-epoch-match)
+         (os-net-tls-flag-p alert-queued)
+         (fx= orderly-close-auth 1)
+         (fx= cap-live 1)
+         (fx= lease-ok 1)
+         (fx= quarantined 0)
+         (fx= ifc-epoch-match 1)
+         (fx= alert-queued 1))))

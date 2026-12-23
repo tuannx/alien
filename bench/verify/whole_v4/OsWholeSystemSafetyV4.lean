@@ -3,7 +3,7 @@
   OsWholeSystemSafetyV4: universal Lean 4.36.0 theorems W5-V4 bridges, 40-bit mask algebra (W13a),
   and W13..W16 cross-subsystem safety proofs of Whole-OS Composed Proven Access V4 (AOSW4, Approved v13.1),
   proved directly over the mechanically extracted 20-kernel / 56-root / 40-bit composition
-  OsWholeSystemV4Extracted (generated from lib/os_whole_v4_access.aln via alien --expand-macros + alien-lean;
+  OsWholeSystemV4Extracted (generated from lib/os/whole_v4_access.aln via alien --expand-macros + alien-lean;
   docs/ALIEN-OS-WHOLE-ACCESS-V4-DESIGN.md Sections 2..5).
   Init-only Lean 4.36.0, zero sorry, zero user-declared axioms, zero native_decide, 100% #print axioms audited.
 -/

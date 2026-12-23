@@ -1,0 +1,1175 @@
+;;; lib/devtools/perf_guard_tradeoff.aln -- Rational Non-Pareto Tradeoff policy, 961-ID classifier, and trailer gate.
+;;;
+;;; Pure, zero-I/O shared module imported by both tools/scripts/check_pre_push.aln and
+;;; tools/scripts/perf_guard/tradeoff_score.aln (single source of truth for docs/TRADEOFF-FRAMEWORK.md v1).
+(module devtools.perf_guard_tradeoff
+  (export f64-ok-p f64-ge f64-le f64-abs f64-max f64-min f64-ln f64-log-ratio f64-exp vec->list
+          fmt-f64-2 fmt-f64-3 fmt-f64-exact parse-nonneg-i64 parse-dec-f64 format-subject
+          policy-from-text policy-valid-p diff-tradeoff-policies policy-change-matches-p
+          classify-metric metric-rule metric-bucket metric-domain metric-in-debt-bank-p
+          metric-eps-bp policy-sticky-zero-p companion-owner-bucket companion-primary-id
+          profile-hurdle profile-cap-pct profile-borderline-cap-pct profile-gain-metric profile-tier-a-allowed-p scope-multiplier debt-bank-buckets
+          rival-entries-for-metric rival-entry-for-metric rival-entry-for-id rival-margin-for-host
+          parse-tradeoff-fields validate-tradeoff-trailer validate-commit-perf-trailers
+          validate-commit-perf-trailers-ex validate-commit-perf-trailers-bud validate-perf-exempts-cli
+          whole-binary-size-metric-p compiler-self-size-metric-p priced-raise-needs-tf-p report-row compiler-size-amendment-err
+          int-le-eps-bp-p f64-le-eps-bp-p designated-panel-bit designated-panel-p
+          parse-perf-policy-changes parse-maint-approvals parse-budget-reconciles)
+  (import str :as s)
+  (import sjson :as js)
+  ;; ===========================================================================
+  ;; Pure IEEE-754 log/exp/formatting/parsing primitives (tail-recursive, O(1) stack)
+  ;; ===========================================================================
+  ;; True when x is a finite f64 (neither NaN nor +/-infinity).
+  (def f64-ok-p ((x f64)) -> bool (and (f64= x x) (f64= (f64- x x) 0.0)))
+  ;; True when finite f64 x >= y.
+  (def f64-ge ((x f64) (y f64)) -> bool (or (f64> x y) (f64= x y)))
+  ;; True when finite f64 x <= y.
+  (def f64-le ((x f64) (y f64)) -> bool (or (f64< x y) (f64= x y)))
+  ;; Absolute value of f64 x.
+  (def f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+  ;; Maximum of two finite f64 values.
+  (def f64-max ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+  ;; Minimum of two finite f64 values.
+  (def f64-min ((a f64) (b f64)) -> f64 (if (f64< a b) a b))
+  ;; Range-reduces positive finite x into [sqrt(0.5), sqrt(2)] returning (cons mantissa k) with x = m * 2^k.
+  (def- ln-reduce ((x f64) (k i64)) -> (pair f64 i64) (cond ((or (not (f64-ok-p x)) (f64-le x 0.0) (fx> k 1200) (fx< k -1200)) (cons (f64/ 0.0 0.0) 0))
+      ((f64> x 1.4142135623730951) (ln-reduce (f64* x 0.5) (fx+ k 1))) ((f64< x 0.7071067811865476) (ln-reduce (f64* x 2.0) (fx- k 1))) (t (cons x k))))
+  ;; Evaluates 2 * sum_{j=0..10} u^(2j+1) / (2j+1) for natural log near 1.
+  (def- ln-series ((u2 f64) (term f64) (j i64) (acc f64)) -> f64 (if (fx> j 10) (f64* 2.0 acc)
+      (let ((denom (f64 (fx+ (fx* 2 j) 1)))) (ln-series u2 (f64* term u2) (fx+ j 1) (f64+ acc (f64/ term denom))))))
+  ;; Computes natural logarithm ln(x) for strictly positive finite f64 x; returns NaN for non-positive or non-finite inputs.
+  (def f64-ln ((x f64)) -> f64 (if (or (not (f64-ok-p x)) (f64-le x 0.0)) (f64/ 0.0 0.0)
+      (let* ((rk (ln-reduce x 0)) (m (car rk)) (k (cdr rk))) (if (not (f64-ok-p m)) (f64/ 0.0 0.0) (let ((u (f64/ (f64- m 1.0) (f64+ m 1.0))))
+            (f64+ (ln-series (f64* u u) u 0 0.0) (f64* (f64 k) 0.6931471805599453)))))))
+  ;; Evaluate a positive ratio, using a quotient only when the caller knows it is safe.
+  (def- log-ratio-positive ((after f64) (before f64) (safe-quotient bool)) -> f64
+    (cond
+      ((and (f64-ge after (f64* before 0.7071067811865476))
+            (f64-ge before (f64* after 0.7071067811865476)))
+       (let* ((s (f64+ after before))
+              (a (if (f64-ok-p s) after (f64* after 0.5)))
+              (b (if (f64-ok-p s) before (f64* before 0.5)))
+              (u (f64/ (f64- a b) (f64+ a b))))
+         (ln-series (f64* u u) u 0 0.0)))
+      (safe-quotient (f64-ln (f64/ after before)))
+      (t (f64- (f64-ln after) (f64-ln before)))))
+  ;; Compute ln(after / before) without near-1 cancellation or overflow/underflow.
+  (def f64-log-ratio ((after f64) (before f64)) -> f64
+    (cond
+      ((or (not (f64-ok-p after)) (not (f64-ok-p before))
+           (f64-le after 0.0) (f64-le before 0.0)) (f64/ 0.0 0.0))
+      ;; Below twice the smallest normal, scale exactly by 2^52 before testing the
+      ;; series window. The quotient is safe here, and avoids subtracting large logs.
+      ((f64< (f64-max after before) 4.450147717014403e-308)
+       (log-ratio-positive (f64* after 4503599627370496.0)
+                           (f64* before 4503599627370496.0) t))
+      (t (log-ratio-positive after before nil))))
+  ;; Multiplies x by 2^k tail-recursively.
+  (def- scale-pow2 ((x f64) (k i64)) -> f64 (cond ((fx= k 0) x) ((fx> k 0) (scale-pow2 (f64* x 2.0) (fx- k 1))) (t (scale-pow2 (f64* x 0.5) (fx+ k 1)))))
+  ;; Evaluates Taylor series sum_{j=0..22} r^j / j! for |r| <= ln(2)/2.
+  (def- exp-series ((r f64) (term f64) (j i64) (acc f64)) -> f64 (if (fx> j 22) acc
+      (let ((nt (f64/ (f64* term r) (f64 j)))) (exp-series r nt (fx+ j 1) (f64+ acc nt)))))
+  ;; Computes exp(x) for finite f64 x via ln(2) range reduction.
+  (def f64-exp ((x f64)) -> f64 (cond ((not (f64-ok-p x)) x) ((f64> x 709.0) 1.7976931348623157e308)
+      ((f64< x -745.0) 0.0) (t (let* ((kf (f64-floor (f64+ (f64/ x 0.6931471805599453) 0.5))) (k (f64->int kf))
+              (r (f64- x (f64* (f64 k) 0.6931471805599453)))) (scale-pow2 (exp-series r 1.0 1 1.0) k)))))
+  ;; Left-pads non-negative integer string s with '0' to width w.
+  (def- pad-zero ((s0 str) (w i64)) -> str (if (fx>= (len s0) w) s0 (pad-zero (cat "0" s0) w)))
+  ;; Formats finite f64 x rounded half-up to d decimal places (d in {2, 3}),
+  ;; preserving fixed fractional width across the 61-bit fixnum cutoff.
+  (def- fmt-f64-d ((x f64) (scale f64) (mult i64) (d i64)) -> str
+    (if (not (f64-ok-p x))
+      "NaN"
+      (let* ((neg (f64< x 0.0)) (ax (if neg (f64- 0.0 x) x)))
+        (if (f64-ge ax 1152921504606846976.0)
+          (cat (if neg "-" "") (fmt-f64-exact ax) "." (rep-str "0" d ""))
+          (let* ((iw (f64-floor ax))
+                 (w (f64->int iw))
+                 (fc (f64->int (f64-floor (f64+ (f64* (f64- ax iw) scale) 0.5))))
+                 (carry (fx>= fc mult))
+                 (whole (if carry (fx+ w 1) w))
+                 (frac (if carry (fx- fc mult) fc)))
+            (cat (if (and neg (or (fx> whole 0) (fx> frac 0))) "-" "")
+                 (str whole) "." (pad-zero (str frac) d)))))))
+  ;; Formats finite f64 x to exactly 2 decimal places.
+  (def fmt-f64-2 ((x f64)) -> str (fmt-f64-d x 100.0 100 2))
+  ;; Formats finite f64 x to exactly 3 decimal places.
+  (def fmt-f64-3 ((x f64)) -> str (fmt-f64-d x 1000.0 1000 3))
+  ;; Trims trailing ASCII '0' (and trailing '.') from a decimal fractional string.
+  (def- trim-frac-zeros ((s0 str)) -> str (let ((n (len s0))) (cond ((fx<= n 1) s0) ((fx= (at s0 (fx- n 1)) 48) (trim-frac-zeros (sub s0 0 (fx- n 1))))
+            ((fx= (at s0 (fx- n 1)) 46) (sub s0 0 (fx- n 1))) (t s0))))
+  ;; Repeats ASCII string `ch` `k` times tail-recursively.
+  (def- rep-str ((ch str) (k i64) (acc str)) -> str (if (fx<= k 0) acc (rep-str ch (fx- k 1) (cat acc ch))))
+  ;; Expands scientific-notation decimal string `s0` (e.g. "1.5e-07") into fixed-point decimal without `'e'`.
+  (def- expand-sci-str ((s0 str)) -> str (let* ((neg (s/starts-with s0 "-")) (body (if neg (sub s0 1 (len s0)) s0))
+           (ep0 (string-find body "e" 0)) (ep (if (fx>= ep0 0) ep0 (string-find body "E" 0)))) (if (fx< ep 0) s0
+        (let* ((mant (sub body 0 ep)) (exps (sub body (fx+ ep 1) (len body))) (eneg (s/starts-with exps "-"))
+               (es1 (if (or eneg (s/starts-with exps "+")) (sub exps 1 (len exps)) exps))
+               (evp (parse-nonneg-i64 es1)) (ev (if (car evp) (if eneg (fx- 0 (cdr evp)) (cdr evp)) 0))
+               (dp (string-find mant "." 0)) (w (if (fx>= dp 0) (sub mant 0 dp) mant))
+               (f (if (fx>= dp 0) (sub mant (fx+ dp 1) (len mant)) "")) (digs (cat w f)) (pos (fx+ (len w) ev))
+               (res (cond ((fx<= pos 0) (cat "0." (rep-str "0" (fx- 0 pos) "") digs)) ((fx>= pos (len digs)) (cat digs (rep-str "0" (fx- pos (len digs)) "")))
+                          (t (cat (sub digs 0 pos) "." (sub digs pos (len digs)))))))
+          (cat (if neg "-" "") (if (s/contains res ".") (trim-frac-zeros res) res))))))
+  ;; Formats finite f64 x losslessly in fixed-point decimal (never scientific notation) so tiny shifts like 8->8.0000004 and tiny fractional floors round-trip cleanly.
+  (def fmt-f64-exact ((x f64)) -> str (if (not (f64-ok-p x)) "NaN"
+      (let* ((s0 (str x)) (s1 (if (or (s/contains s0 "e") (s/contains s0 "E")) (expand-sci-str s0) s0))) (if (s/contains s1 ".") (trim-frac-zeros s1) s1))))
+  ;; Tail-recursive non-negative ASCII decimal integer parser capped at 61-bit signed fixnum max (2^60 - 1 = 1152921504606846975).
+  (def- parse-uint-loop ((t0 str) (i i64) (n i64) (acc i64)) -> (pair bool i64) (if (fx>= i n) (cons (fx> n 0) acc)
+      (let ((b (at t0 i))) (if (or (fx< b 48) (fx> b 57)) (cons nil 0) (let ((d (fx- b 48)))
+            (if (or (fx> acc 115292150460684697) (and (fx= acc 115292150460684697) (fx> d 5))) (cons nil 0)
+              (parse-uint-loop t0 (fx+ i 1) n (fx+ (fx* acc 10) d))))))))
+  ;; Parses a non-negative ASCII base-10 integer string into (cons ok val) within 61-bit fixnum range.
+  (def parse-nonneg-i64 ((t0 str)) -> (pair bool i64) (parse-uint-loop t0 0 (len t0) 0))
+  ;; Computes 10^(-d) as f64 for non-negative integer d.
+  (def- pow10-neg ((d i64) (acc f64)) -> f64 (if (fx<= d 0) acc (pow10-neg (fx- d 1) (f64* acc 0.1))))
+  ;; True when every byte in s0[i..n) is an ASCII decimal digit '0'..'9'.
+  (def- all-dec-digits-p ((s0 str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (at s0 i)))
+        (if (and (fx>= b 48) (fx<= b 57))
+          (all-dec-digits-p s0 (fx+ i 1) n)
+          nil))))
+  ;; Parses non-negative ASCII decimal string (up to 300 frac digits, correctly rounded
+  ;; to nearest binary64 via native Eisel-Lemire/exact conversion) into (vec ok val fd).
+  (def parse-dec-f64 ((t0 str)) -> (vec any)
+    (let ((n (len t0)))
+      (if (fx= n 0)
+        (vec nil 0.0 0)
+        (let ((dot (string-find t0 "." 0)))
+          (if (fx< dot 0)
+            (let ((wi (parse-nonneg-i64 t0)))
+              (if (car wi) (vec t (f64 (cdr wi)) 0) (vec nil 0.0 0)))
+            (let* ((wpart (sub t0 0 dot)) (fpart (sub t0 (fx+ dot 1) n))
+                   (fd (len fpart)))
+              (if (or (fx= fd 0) (fx> fd 300))
+                (vec nil 0.0 0)
+                (let ((wi (parse-nonneg-i64 wpart)))
+                  (if (and (car wi) (all-dec-digits-p fpart 0 fd))
+                    (vec t (f64 t0) fd)
+                    (vec nil 0.0 0))))))))))
+  ;; Parses optional-signed decimal string (e.g. "-1.00", "8.0") into (cons ok val_f64).
+  (def- parse-signed-f64 ((t0 str)) -> (pair bool f64) (let* ((neg (s/starts-with t0 "-")) (dp (parse-dec-f64 (if neg (sub t0 1 (len t0)) t0))))
+      (if (at dp 0) (cons t (if neg (f64- 0.0 (at dp 1)) (at dp 1))) (cons nil 0.0))))
+  ;; Splits string s by exact delimiter string delim in O(N).
+  (def- split-str-loop ((t0 str) (delim str) (i i64) (n i64) (dl i64) (acc (list str))) -> (list str) (if (fx> i n)
+      (reverse acc) (let ((p (string-find t0 delim i))) (if (fx< p 0) (reverse (cons (sub t0 i n) acc))
+          (split-str-loop t0 delim (fx+ p dl) n dl (cons (sub t0 i p) acc))))))
+  ;; Splits string s on delimiter delim (non-empty).
+  (def- split-str ((t0 str) (delim str)) -> (list str) (split-str-loop t0 delim 0 (len t0) (len delim) nil))
+  ;; True when string x is a member of string list xs.
+  (def- mem-str-p ((x str) (xs (list str))) -> bool (cond ((null xs) nil) ((equal x (car xs)) t) (t (mem-str-p x (cdr xs)))))
+  ;; Tail-recursively converts vector `v` to a list from index `i` downward.
+  (def- vec->list-loop ((v any) (i i64) (acc (list any))) -> (list any) (if (fx< i 0) acc (vec->list-loop v (fx- i 1) (cons (at v i) acc))))
+  ;; Converts vector `v` to an ordered list in O(n).
+  (def vec->list ((v any)) -> (list any) (if (vecp v) (vec->list-loop v (fx- (len v) 1) nil) nil))
+  ;; Converts a JSON array vector of strings into a map str->bool set.
+  (def- vec-to-str-set ((v any) (i i64) (n i64) (acc (map str bool))) -> (map str bool) (if (fx>= i n) acc
+      (let ((el (at v i))) (vec-to-str-set v (fx+ i 1) n (if (stringp el) (put acc el t) acc)))))
+  ;; True when s consists solely of n lowercase hex characters [0-9a-f].
+  (def- lower-hex-p ((t0 str) (i i64) (n i64)) -> bool (if (fx>= i n) t (let ((b (at t0 i)))
+        (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102))) (lower-hex-p t0 (fx+ i 1) n) nil))))
+  ;; Formats canonical ordered-parents commit subject `<p1_12>[,<p2_12>]:<tree12>`, rejecting octopus merges (> 2 parents).
+  (def format-subject ((parents (list str)) (tree-sha str)) -> (pair bool str) (let ((np (len parents))) (cond
+        ((fx> np 2) (cons nil "octopus merges (> 2 parents) are rejected fail-closed by Tradeoff Framework"))
+        ((fx< (len tree-sha) 12) (cons nil "missing 12-char commit tree SHA for subject=")) ((fx= np 0) (cons t (cat "000000000000:" (sub tree-sha 0 12))))
+        ((fx< (len (car parents)) 12) (cons nil "invalid first parent SHA for subject="))
+        ((fx= np 1) (cons t (cat (sub (car parents) 0 12) ":" (sub tree-sha 0 12))))
+        ((fx< (len (car (cdr parents))) 12) (cons nil "invalid second parent SHA for subject="))
+        (t (cons t (cat (sub (car parents) 0 12) "," (sub (car (cdr parents)) 0 12) ":" (sub tree-sha 0 12)))))))
+  ;; Prepends all elements of list xs onto acc in order.
+  (def- prepend-all ((xs (list str)) (pfx str) (acc (list str))) -> (list str) (if (null xs) acc (prepend-all (cdr xs) pfx (cons (cat pfx (car xs)) acc))))
+  ;; ===========================================================================
+  ;; Policy loader, validator, and complete protected-base tamper diff
+  ;; ===========================================================================
+  ;; True when JSON value `v` is a finite integer or floating-point number (never a string/bool/null).
+  (def- num-val-p ((v any)) -> bool (or (numberp v) (and (f64p v) (f64-ok-p v))))
+  ;; Converts a validated numeric JSON value `v` to f64.
+  (def- num-to-f64 ((v any)) -> f64 (if (f64p v) v (f64 v)))
+  ;; True when every value in JSON object `m` is a finite number (and `>= 0` when `nonneg` is true).
+  (def- all-num-map-p ((m any) (nonneg bool)) -> bool (if (not (mapp m)) nil (map-fold (lambda ((ok bool) (_k str) (v any)) -> bool
+                  (and ok (num-val-p v) (or (not nonneg) (f64-ge (num-to-f64 v) 0.0)))) t m)))
+  ;; Returns first unknown top-level key in policy map `p`, or `""` when all top-level keys are recognized.
+  (def- first-unknown-top-key ((p any)) -> str (let ((ok-keys (list "schema" "spec" "epsilon_bp" "epsilon_gain_bp" "section_transfer_max_bytes"
+                         "roi_thresholds" "debt_bank" "scopes" "profiles" "sticky_zero_metrics"
+                         "classification" "rival_roster"))) (map-fold (lambda ((bad str) (k str) (_v any)) -> str
+                  (if (fx> (len bad) 0) bad (if (mem-str-p k ok-keys) "" k))) "" p)))
+  ;; Indexes rival_roster array by mapped `metric` ID (list of entries for multi-rival shared metrics) and by `id`, returning `(vec ok by-metric by-id err)`.
+  (def- index-rivals-strict ((v any) (i i64) (n i64) (bm (map str any)) (bi (map str any))) -> (vec any) (if (fx>= i n) (vec t bm bi "") (let ((e (at v i)))
+        (if (not (mapp e)) (vec nil bm bi "tradeoff.json: rival_roster entry must be a JSON object")
+          (let* ((id (js/jget-str e "id" "")) (su (js/jget-str e "suite" "")) (m (js/jget-str e "metric" ""))
+                 (rk (if (has e "incumbent_rank") (get e "incumbent_rank") nil)) (sl (if (has e "sole_lead") (get e "sole_lead") nil))
+                 (pm (if (has e "pinned_margin_pct") (get e "pinned_margin_pct") nil))
+                 (pm-ok (cond ((mapp pm) (and (fx> (map-len pm) 0) (all-num-map-p pm nil))) ((num-val-p pm) t) (t nil))))
+            (cond ((or (fx= (len id) 0) (fx= (len su) 0)) (vec nil bm bi "tradeoff.json: rival_roster entry missing id/suite"))
+                  ((has bi id) (vec nil bm bi (cat "tradeoff.json: duplicate rival_roster id: " id)))
+                  ((or (not (numberp rk)) (fx< rk 1)) (vec nil bm bi (cat "tradeoff.json: invalid incumbent_rank on " id)))
+                  ((not (js/json-bool-p sl)) (vec nil bm bi (cat "tradeoff.json: invalid sole_lead on " id)))
+                  ((not pm-ok) (vec nil bm bi (cat "tradeoff.json: invalid pinned_margin_pct on " id)))
+                  (t (let ((prev (if (and (fx> (len m) 0) (has bm m)) (get bm m) nil)))
+                       (index-rivals-strict v (fx+ i 1) n (if (fx> (len m) 0) (put bm m (cons e prev)) bm) (put bi id e))))))))))
+  ;; True when every element of JSON array `v` is a string.
+  (def- all-str-vec-p ((v any) (i i64) (n i64)) -> bool (cond ((fx>= i n) t) ((not (stringp (at v i))) nil) (t (all-str-vec-p v (fx+ i 1) n))))
+  ;; True when JSON object `m` has every required numeric key in `ks` with non-negative numeric value.
+  (def- has-num-keys-p ((m any) (ks (list str)) (nonneg bool)) -> bool (cond ((null ks) t) ((not (and (has m (car ks)) (num-val-p (get m (car ks)))
+                     (or (not nonneg) (f64-ge (num-to-f64 (get m (car ks))) 0.0)))) nil) (t (has-num-keys-p m (cdr ks) nonneg))))
+  ;; Validates canonical profile object `pm` for profile name `pn` with strict numeric domain checks.
+  (def- valid-profile-obj-p ((pr any) (pn str)) -> bool (if (not (and (has pr pn) (mapp (get pr pn)))) nil (let ((p (get pr pn)))
+        (and (has p "gain_aggregate") (stringp (get p "gain_aggregate")) (fx> (len (get p "gain_aggregate")) 0)
+             (has p "tier_a_allowed") (js/json-bool-p (get p "tier_a_allowed")) (has p "hurdles") (all-num-map-p (get p "hurdles") nil)
+             (has p "caps_pct") (all-num-map-p (get p "caps_pct") t) (has p "borderline_caps_pct") (all-num-map-p (get p "borderline_caps_pct") t)))))
+  ;; True when JSON object `m` has only non-negative integer (`fixnump`) values.
+  (def- all-int-map-p ((m any) (nonneg bool)) -> bool (if (not (mapp m)) nil
+      (map-fold (lambda ((ok bool) (_k str) (v any)) -> bool (and ok (fixnump v) (or (not nonneg) (fx>= v 0)))) t m)))
+  ;; True when JSON object `m` has only exact non-negative safe integers (`fixnump`, `0 <= v <= 9007199254740991`), rejecting JSON floats like `4096.0`.
+  (def- all-safe-nonneg-int-map-p ((m any)) -> bool (if (not (mapp m)) nil
+      (map-fold (lambda ((ok bool) (_k str) (v any)) -> bool (and ok (fixnump v) (fx>= v 0) (fx<= v 9007199254740991))) t m)))
+  ;; True when JSON object `m` has every required key in `ks` as a non-negative integer (`fixnump`).
+  (def- has-int-keys-p ((m any) (ks (list str)) (nonneg bool)) -> bool (cond ((null ks) t)
+          ((not (and (has m (car ks)) (fixnump (get m (car ks))) (or (not nonneg) (fx>= (get m (car ks)) 0)))) nil) (t (has-int-keys-p m (cdr ks) nonneg))))
+  ;; Validates required top-level structure, unknown-key rejection, and strict integer/numeric field types of an alien-tradeoff-policy/v1 map; returns list of errors.
+  (def- validate-policy-map ((p any)) -> (list str) (let* ((uk (first-unknown-top-key p))
+           (e00 (if (fx= (len uk) 0) nil (list (cat "tradeoff.json: unknown top-level key: " uk))))
+           (e0 (if (equal (js/jget-str p "schema" "") "alien-tradeoff-policy/v1") e00 (cons "tradeoff.json: schema must be \"alien-tradeoff-policy/v1\"" e00)))
+           (eps (if (and (has p "epsilon_bp") (mapp (get p "epsilon_bp"))) (get p "epsilon_bp") nil)) (e1 (if (and (mapp eps) (all-int-map-p eps t)
+                        (has-int-keys-p eps (list "compile_insns" "runtime_insns" "size" "mem") t)
+                        (or (not (has p "epsilon_gain_bp")) (and (fixnump (get p "epsilon_gain_bp")) (fx>= (get p "epsilon_gain_bp") 0)))
+                        (or (not (has p "section_transfer_max_bytes")) (and (fixnump (get p "section_transfer_max_bytes")) (fx>= (get p "section_transfer_max_bytes") 0))))
+                 e0 (cons "tradeoff.json: missing or invalid integer epsilon_bp / epsilon_gain_bp / section_transfer_max_bytes" e0)))
+           (rt (if (and (has p "roi_thresholds") (mapp (get p "roi_thresholds"))) (get p "roi_thresholds") nil)) (e2 (if (and (mapp rt) (all-num-map-p rt t)
+                        (has-num-keys-p rt (list "pass_min" "tier_a_min" "material_runtime_geomean_pct" "flip_row_reduction_pct" "flip_max_compile_cost_pct"
+                                                 "flip_o2_compile_hurdle" "borderline_o2_compile_geomean_pct"
+                                                 "borderline_runtime_tail_mult" "rival_tie_band_pct") t) (f64> (js/jget-f64 rt "pass_min" 0.0) 0.0)
+                        (f64-ge (js/jget-f64 rt "tier_a_min" 0.0) (js/jget-f64 rt "pass_min" 0.0))) e1 (cons "tradeoff.json: invalid roi_thresholds" e1)))
+           (db (if (and (has p "debt_bank") (mapp (get p "debt_bank"))) (get p "debt_bank") nil))
+           (db-bkts (if (and (mapp db) (has db "buckets") (vecp (get db "buckets"))) (get db "buckets") nil))
+           (e3 (if (and (mapp db) (vecp db-bkts) (fx> (len db-bkts) 0) (all-str-vec-p db-bkts 0 (len db-bkts))
+                        (has-num-keys-p db (list "cap_pct" "pay_down_enter_pct" "pay_down_exit_pct" "pay_down_multiplier") t)
+                        (f64> (js/jget-f64 db "cap_pct" 0.0) (js/jget-f64 db "pay_down_enter_pct" 0.0))
+                        (f64> (js/jget-f64 db "pay_down_enter_pct" 0.0) (js/jget-f64 db "pay_down_exit_pct" 0.0))
+                        (f64> (js/jget-f64 db "pay_down_multiplier" 0.0) 1.0)) e2 (cons "tradeoff.json: invalid debt_bank thresholds or buckets" e2)))
+           (sc (if (and (has p "scopes") (mapp (get p "scopes"))) (get p "scopes") nil))
+           (e4 (if (and (mapp sc) (all-num-map-p sc t) (has-num-keys-p sc (list "general" "single-target" "narrow") t)
+                        (f64> (js/jget-f64 sc "general" 0.0) 0.0) (f64> (js/jget-f64 sc "single-target" 0.0) 0.0) (f64> (js/jget-f64 sc "narrow" 0.0) 0.0))
+                 e3 (cons "tradeoff.json: missing or invalid scopes multipliers" e3)))
+           (pr (if (and (has p "profiles") (mapp (get p "profiles"))) (get p "profiles") nil))
+           (e5 (if (and (mapp pr) (valid-profile-obj-p pr "o2") (valid-profile-obj-p pr "o2-paydown")
+                        (valid-profile-obj-p pr "fast-dev") (valid-profile-obj-p pr "footprint"))
+                 e4 (cons "tradeoff.json: missing or malformed canonical profiles" e4)))
+           (cl (if (and (has p "classification") (mapp (get p "classification"))) (get p "classification") nil))
+           (e6 (if (and (mapp cl) (has cl "rule2a_abs_limits") (all-safe-nonneg-int-map-p (get cl "rule2a_abs_limits"))
+                        (has cl "rule2b_exact") (vecp (get cl "rule2b_exact")) (all-str-vec-p (get cl "rule2b_exact") 0 (len (get cl "rule2b_exact")))
+                        (has cl "rule3_fast_dev_compile") (vecp (get cl "rule3_fast_dev_compile"))
+                        (all-str-vec-p (get cl "rule3_fast_dev_compile") 0 (len (get cl "rule3_fast_dev_compile"))))
+                 e5 (cons "tradeoff.json: missing or malformed classification tables" e5)))
+           (rv (if (and (has p "rival_roster") (vecp (get p "rival_roster"))) (get p "rival_roster") nil)) (e7 (if (and (vecp rv) (fx> (len rv) 0)) e6
+                 (cons "tradeoff.json: rival_roster must be a non-empty JSON array" e6)))) (reverse e7)))
+  ;; Decodes and strictly validates tradeoff.json text; returns parsed policy map (enriched with O(1) lookup sets) or (map "error" msg).
+  (def policy-from-text ((text str)) -> any (let ((d (js/decode text))) (cond
+        ((not (eq (car d) 'ok)) (map "error" (cat "tradeoff.json JSON parse error: " (str (cdr d)))))
+        ((not (mapp (cdr d))) (map "error" "tradeoff.json root must be a JSON object"))
+        (t (let* ((p (cdr d)) (errs (validate-policy-map p))) (if (pairp errs) (map "error" (car errs)) (let* ((rv-v (get p "rival_roster"))
+                      (rv-r (index-rivals-strict rv-v 0 (len rv-v) (make-map) (make-map))))
+                 (if (not (at rv-r 0)) (map "error" (at rv-r 3)) (let* ((cl (get p "classification"))
+                          (r2b-v (get cl "rule2b_exact")) (r3-v (get cl "rule3_fast_dev_compile")) (sz-v (js/jget-vec p "sticky_zero_metrics" (vec)))
+                          (db-v (get (get p "debt_bank") "buckets")))
+                     (put (put (put (put (put (put p "_r2b_set" (vec-to-str-set r2b-v 0 (len r2b-v) (make-map)))
+                                              "_r3_set" (vec-to-str-set r3-v 0 (len r3-v) (make-map)))
+                                         "_sticky_set" (vec-to-str-set sz-v 0 (len sz-v) (make-map))) "_db_set" (vec-to-str-set db-v 0 (len db-v) (make-map)))
+                               "_rival_by_metric" (at rv-r 1)) "_rival_by_id" (at rv-r 2)))))))))))
+  ;; True when policy map p loaded without error.
+  (def policy-valid-p ((p any)) -> bool (and (mapp p) (not (has p "error"))))
+  ;; Checks numeric field change `old -> new` preserving exact precision (`fmt-f64-exact`); higher-is-looser iff hi-loose is true.
+  (def- diff-num-field ((field str) (ov f64) (nv f64) (hi-loose bool) (acc (list any))) -> (list any) (if (f64= ov nv)
+      acc (let ((is-loose (if hi-loose (f64> nv ov) (f64< nv ov))))
+        (cons (vec (if is-loose "loosen" "promote") field (fmt-f64-exact ov) (fmt-f64-exact nv)) acc))))
+  ;; Checks hurdle field change `old -> new` where negative (< 0) is the "rejected" sentinel, preserving exact precision.
+  (def- diff-hurdle-field ((field str) (ov f64) (nv f64) (acc (list any))) -> (list any) (if (f64= ov nv) acc
+      (let ((is-loose (cond ((and (f64< ov 0.0) (f64-ge nv 0.0)) t) ((and (f64-ge ov 0.0) (f64< nv 0.0)) nil) (t (f64< nv ov)))))
+        (cons (vec (if is-loose "loosen" "promote") field (fmt-f64-exact ov) (fmt-f64-exact nv)) acc))))
+  ;; Diffs numeric map `om` vs `nm` under prefix `pfx` (`is-hurdle` handles -1 rejected sentinel).
+  (def- diff-num-map ((pfx str) (om any) (nm any) (hi-loose bool) (is-hurdle bool) (acc (list any))) -> (list any)
+    (let* ((a1 (map-fold (lambda ((cur (list any)) (k str) (_v any)) -> (list any) (let ((fk (cat pfx "." k))) (if (not (has nm k))
+                               (cons (vec "loosen" fk (fmt-f64-exact (js/jget-f64 om k 0.0)) "deleted") cur) (if is-hurdle
+                                 (diff-hurdle-field fk (js/jget-f64 om k -1.0) (js/jget-f64 nm k -1.0) cur)
+                                 (diff-num-field fk (js/jget-f64 om k 0.0) (js/jget-f64 nm k 0.0) hi-loose cur))))) acc om))
+           (a2 (map-fold (lambda ((cur (list any)) (k str) (_v any)) -> (list any) (if (has om k) cur (let ((nv (js/jget-f64 nm k 0.0)))
+                               (cons (vec (if (or hi-loose (and is-hurdle (f64-ge nv 0.0))) "loosen" "promote")
+                                          (cat pfx "." k) "absent" (fmt-f64-exact nv)) cur)))) a1 nm))) a2))
+  ;; Diffs `classification.rule2a_abs_limits` (`om` vs `nm`) against `old-p`: deletion or `nv > ov` loosens, `nv < ov` promotes, and `absent -> nv` promotes strictly when `(classify-metric old-p k)` is unmapped (`rule6`) or non-Debt-Bank `rule4` (preventing unapproved eviction of Debt-Bank/Rule 1/2b/3/5 metrics via Rule 2a precedence).
+  (def- diff-rule2a-abs-limits ((old-p any) (om any) (nm any) (acc (list any))) -> (list any)
+    (let* ((pfx "classification.rule2a_abs_limits")
+           (a1 (map-fold (lambda ((cur (list any)) (k str) (ov0 any)) -> (list any)
+                           (let ((fk (cat pfx "." k)))
+                             (if (not (has nm k))
+                               (cons (vec "loosen" fk (if (fixnump ov0) (str ov0) (fmt-f64-exact (js/jget-f64 om k 0.0))) "deleted") cur)
+                               (let ((nv0 (get nm k)))
+                                 (if (and (fixnump ov0) (fixnump nv0))
+                                   (if (fx= ov0 nv0) cur
+                                     (cons (vec (if (fx> nv0 ov0) "loosen" "promote") fk (str ov0) (str nv0)) cur))
+                                   (diff-num-field fk (js/jget-f64 om k 0.0) (js/jget-f64 nm k 0.0) t cur))))))
+                         acc om))
+           (a2 (map-fold (lambda ((cur (list any)) (k str) (nv0 any)) -> (list any)
+                           (if (has om k) cur
+                             (let* ((nvs (if (fixnump nv0) (str nv0) (fmt-f64-exact (js/jget-f64 nm k 0.0))))
+                                    (cl (classify-metric old-p k)) (r0 (at cl 0)) (db0 (at cl 3))
+                                    (can-prom (and (not db0) (or (equal r0 "rule6") (equal r0 "rule4")))))
+                               (cons (vec (if can-prom "promote" "loosen") (cat pfx "." k) "absent" nvs) cur))))
+                         a1 nm)))
+      a2))
+  ;; Diffs string-set membership (`om` vs `nm`) under `pfx` where adding elements tightens (`add-promotes` = t).
+  (def- diff-str-set ((pfx str) (om (map str bool)) (nm (map str bool)) (add-promotes bool) (acc (list any))) -> (list any)
+    (let* ((a1 (map-fold (lambda ((cur (list any)) (k str) (_v bool)) -> (list any) (if (has nm k) cur
+                             (cons (vec (if add-promotes "loosen" "promote") (cat pfx "." k) "present" "absent") cur))) acc om))
+           (a2 (map-fold (lambda ((cur (list any)) (k str) (_v bool)) -> (list any) (if (has om k) cur
+                             (cons (vec (if add-promotes "promote" "loosen") (cat pfx "." k) "absent" "present") cur))) a1 nm))) a2))
+  ;; Indexes rival_roster array by entry `id` into (map str any).
+  (def- index-rivals ((v any) (i i64) (n i64) (acc (map str any))) -> (map str any) (if (fx>= i n) acc (let* ((e (at v i)) (id (js/jget-str e "id" "")))
+        (index-rivals v (fx+ i 1) n (if (fx> (len id) 0) (put acc id e) acc)))))
+  ;; Diffs a rival_roster entry's `pinned_margin_pct` (supports both per-host object map and scalar number).
+  (def- diff-rival-margins ((fk str) (oe any) (ne any) (acc (list any))) -> (list any)
+    (let ((ov (if (has oe "pinned_margin_pct") (get oe "pinned_margin_pct") 0.0)) (nv (if (has ne "pinned_margin_pct") (get ne "pinned_margin_pct") 0.0))) (cond
+        ((and (mapp ov) (mapp nv)) (diff-num-map (cat fk ".pinned_margin_pct") ov nv t nil acc)) ((and (not (mapp ov)) (not (mapp nv)))
+         (diff-num-field (cat fk ".pinned_margin_pct") (js/jget-f64 oe "pinned_margin_pct" 0.0) (js/jget-f64 ne "pinned_margin_pct" 0.0) t acc))
+        (t (cons (vec "loosen" (cat fk ".pinned_margin_pct") "schema-changed" "schema-changed") acc)))))
+  ;; Diffs rival_roster maps `om` vs `nm` across rank, metric mapping, sole_lead, rival name, and per-host pinned margins.
+  (def- diff-rivals ((om (map str any)) (nm (map str any)) (acc (list any))) -> (list any)
+    (let* ((a1 (map-fold (lambda ((cur (list any)) (id str) (oe any)) -> (list any) (let ((fk (cat "rival_roster." id))) (if (not (has nm id))
+                               (cons (vec "loosen" fk (cat "rank" (str (js/jget-int oe "incumbent_rank" 1))) "deleted") cur) (let* ((ne (get nm id))
+                                      (or1 (js/jget-int oe "incumbent_rank" 1)) (nr1 (js/jget-int ne "incumbent_rank" 1))
+                                      (c1 (if (fx= or1 nr1) cur (cons (vec (if (fx< nr1 or1) "promote" "loosen") fk
+                                                       (cat "rank" (str or1)) (cat "rank" (str nr1))) cur)))
+                                      (omet (js/jget-str oe "metric" "")) (nmet (js/jget-str ne "metric" "")) (c2 (if (equal omet nmet) c1
+                                            (cons (vec (if (and (equal omet "") (fx> (len nmet) 0)) "promote" "loosen")
+                                                       (cat fk ".metric") (if (equal omet "") "none" omet) (if (equal nmet "") "none" nmet)) c1)))
+                                      (osl (js/jget-bool oe "sole_lead" t)) (nsl (js/jget-bool ne "sole_lead" t)) (c3 (if (eq osl nsl) c2
+                                            (cons (vec (if nsl "promote" "loosen") (cat fk ".sole_lead") (if osl "true" "false") (if nsl "true" "false")) c2)))
+                                      (oriv (js/jget-str oe "rival" "")) (nriv (js/jget-str ne "rival" "")) (c4 (if (equal oriv nriv) c3
+                                            (cons (vec "loosen" (cat fk ".rival") oriv nriv) c3)))) (diff-rival-margins fk oe ne c4))))) acc om))
+           (a2 (map-fold (lambda ((cur (list any)) (id str) (ne any)) -> (list any) (if (has om id) cur (cons (vec "promote" (cat "rival_roster." id) "absent"
+                                        (cat "rank" (str (js/jget-int ne "incumbent_rank" 1)))) cur))) a1 nm))) a2))
+  ;; Diffs profile gain_aggregate, hurdle/cap tables, and tier_a_allowed for profile `pn`.
+  (def- diff-one-profile ((pn str) (op any) (np any) (acc (list any))) -> (list any) (let* ((pfx (cat "profiles." pn))
+           (oga (js/jget-str op "gain_aggregate" "")) (nga (js/jget-str np "gain_aggregate" ""))
+           (a0 (if (equal oga nga) acc (cons (vec "loosen" (cat pfx ".gain_aggregate") oga nga) acc)))
+           (a1 (diff-num-map (cat pfx ".hurdles") (js/jget-map op "hurdles" (make-map)) (js/jget-map np "hurdles" (make-map)) nil t a0))
+           (a2 (diff-num-map (cat pfx ".caps_pct") (js/jget-map op "caps_pct" (make-map)) (js/jget-map np "caps_pct" (make-map)) t nil a1))
+           (a3 (diff-num-map (cat pfx ".borderline_caps_pct") (js/jget-map op "borderline_caps_pct" (make-map))
+                             (js/jget-map np "borderline_caps_pct" (make-map)) t nil a2))
+           (ota (js/jget-bool op "tier_a_allowed" nil)) (nta (js/jget-bool np "tier_a_allowed" nil)))
+      (if (eq ota nta) a3 (cons (vec (if nta "loosen" "promote") (cat pfx ".tier_a_allowed") (if ota "true" "false") (if nta "true" "false")) a3))))
+  ;; Diffs all profiles between `old-p` and `new-p`.
+  (def- diff-profiles-loop ((ps (list str)) (opm any) (npm any) (acc (list any))) -> (list any) (if (null ps) acc
+      (let ((pn (car ps))) (diff-profiles-loop (cdr ps) opm npm (diff-one-profile pn (js/jget-map opm pn (make-map)) (js/jget-map npm pn (make-map)) acc)))))
+  ;; Compares protected-base policy `old-p` against candidate `new-p`, returning list of `(vec dir field old new)` covering EVERY decision-bearing field in `tradeoff.json`.
+  (def diff-tradeoff-policies ((old-p any) (new-p any)) -> (list any) (let* ((a0 (diff-num-map "epsilon_bp" (js/jget-map old-p "epsilon_bp" (make-map))
+                             (js/jget-map new-p "epsilon_bp" (make-map)) t nil nil))
+           (a1 (diff-num-field "epsilon_gain_bp" (js/jget-f64 old-p "epsilon_gain_bp" 10.0) (js/jget-f64 new-p "epsilon_gain_bp" 10.0) nil a0))
+           (a2 (diff-num-field "section_transfer_max_bytes" (js/jget-f64 old-p "section_transfer_max_bytes" 256.0)
+                               (js/jget-f64 new-p "section_transfer_max_bytes" 256.0) t a1))
+           (ort (js/jget-map old-p "roi_thresholds" (make-map))) (nrt (js/jget-map new-p "roi_thresholds" (make-map)))
+           (a3 (diff-num-field "roi_thresholds.pass_min" (js/jget-f64 ort "pass_min" 1.0) (js/jget-f64 nrt "pass_min" 1.0) nil a2))
+           (a4 (diff-num-field "roi_thresholds.tier_a_min" (js/jget-f64 ort "tier_a_min" 1.5) (js/jget-f64 nrt "tier_a_min" 1.5) nil a3))
+           (a5 (diff-num-field "roi_thresholds.material_runtime_geomean_pct" (js/jget-f64 ort "material_runtime_geomean_pct" 1.0) (js/jget-f64 nrt "material_runtime_geomean_pct" 1.0) nil a4))
+           (a6 (diff-num-field "roi_thresholds.flip_row_reduction_pct" (js/jget-f64 ort "flip_row_reduction_pct" 10.0) (js/jget-f64 nrt "flip_row_reduction_pct" 10.0) nil a5))
+           (a7 (diff-num-field "roi_thresholds.flip_max_compile_cost_pct" (js/jget-f64 ort "flip_max_compile_cost_pct" 1.5) (js/jget-f64 nrt "flip_max_compile_cost_pct" 1.5) t a6))
+           (a8 (diff-num-field "roi_thresholds.flip_o2_compile_hurdle" (js/jget-f64 ort "flip_o2_compile_hurdle" 3.0) (js/jget-f64 nrt "flip_o2_compile_hurdle" 3.0) nil a7))
+           (a9 (diff-num-field "roi_thresholds.borderline_o2_compile_geomean_pct" (js/jget-f64 ort "borderline_o2_compile_geomean_pct" 15.0) (js/jget-f64 nrt "borderline_o2_compile_geomean_pct" 15.0) nil a8))
+           (a10 (diff-num-field "roi_thresholds.borderline_runtime_tail_mult" (js/jget-f64 ort "borderline_runtime_tail_mult" 3.0) (js/jget-f64 nrt "borderline_runtime_tail_mult" 3.0) nil a9))
+           (a11 (diff-num-field "roi_thresholds.rival_tie_band_pct" (js/jget-f64 ort "rival_tie_band_pct" 1.0) (js/jget-f64 nrt "rival_tie_band_pct" 1.0) nil a10))
+           (odb (js/jget-map old-p "debt_bank" (make-map))) (ndb (js/jget-map new-p "debt_bank" (make-map)))
+           (a12 (diff-num-field "debt_bank.cap_pct" (js/jget-f64 odb "cap_pct" 8.0) (js/jget-f64 ndb "cap_pct" 8.0) t a11))
+           (a13 (diff-num-field "debt_bank.pay_down_enter_pct" (js/jget-f64 odb "pay_down_enter_pct" 6.0) (js/jget-f64 ndb "pay_down_enter_pct" 6.0) t a12))
+           (a14 (diff-num-field "debt_bank.pay_down_exit_pct" (js/jget-f64 odb "pay_down_exit_pct" 2.0) (js/jget-f64 ndb "pay_down_exit_pct" 2.0) t a13))
+           (a15 (diff-num-field "debt_bank.pay_down_multiplier" (js/jget-f64 odb "pay_down_multiplier" 2.0) (js/jget-f64 ndb "pay_down_multiplier" 2.0) nil a14))
+           (a16 (diff-str-set "debt_bank.buckets" (get old-p "_db_set") (get new-p "_db_set") t a15))
+           (a17 (diff-num-map "scopes" (js/jget-map old-p "scopes" (make-map)) (js/jget-map new-p "scopes" (make-map)) t nil a16))
+           (a18 (diff-profiles-loop (list "o2" "o2-paydown" "fast-dev" "footprint")
+                                    (js/jget-map old-p "profiles" (make-map)) (js/jget-map new-p "profiles" (make-map)) a17))
+           (a19 (diff-str-set "sticky_zero_metrics" (get old-p "_sticky_set") (get new-p "_sticky_set") t a18))
+           (ocl (js/jget-map old-p "classification" (make-map))) (ncl (js/jget-map new-p "classification" (make-map)))
+           (a20 (diff-rule2a-abs-limits old-p (js/jget-map ocl "rule2a_abs_limits" (make-map))
+                                        (js/jget-map ncl "rule2a_abs_limits" (make-map)) a19))
+           (a21 (diff-str-set "classification.rule2b_exact" (get old-p "_r2b_set") (get new-p "_r2b_set") t a20))
+           (a22 (diff-str-set "classification.rule3_fast_dev_compile" (get old-p "_r3_set") (get new-p "_r3_set") t a21))
+           (orv (js/jget-vec old-p "rival_roster" (vec))) (nrv (js/jget-vec new-p "rival_roster" (vec)))
+           (a23 (diff-rivals (index-rivals orv 0 (len orv) (make-map)) (index-rivals nrv 0 (len nrv) (make-map)) a22))) (reverse a23)))
+  ;; True when two policy change value strings match identically or represent the exact same IEEE-754 f64 value (zero epsilon tolerance).
+  (def- val-str-match-p ((want str) (got str)) -> bool (if (equal want got) t
+      (let ((w (parse-signed-f64 want)) (g (parse-signed-f64 got))) (and (car w) (car g) (f64= (cdr w) (cdr g))))))
+  ;; True when a parsed `Perf-Policy-Change:` spec `(vec dir old new)` matches a `diff-tradeoff-policies` entry `(vec dir field old new)`.
+  (def policy-change-matches-p ((spec any) (de any)) -> bool (and (vecp spec) (vecp de) (equal (at spec 0) (at de 0))
+         (val-str-match-p (at de 2) (at spec 1)) (val-str-match-p (at de 3) (at spec 2))))
+  ;; ===========================================================================
+  ;; Exhaustive 961-ID Rule 1..6 Semantic Classifier
+  ;; ===========================================================================
+  ;; True when string s ends with any suffix in sfxs.
+  (def- ends-any-p ((t0 str) (sfxs (list str))) -> bool (cond ((null sfxs) nil) ((s/ends-with t0 (car sfxs)) t) (t (ends-any-p t0 (cdr sfxs)))))
+  ;; Extracts the middle component `<w>` from `<pfx>.<w>.<sfx>` (returns "" if malformed).
+  (def- metric-mid ((m str) (pfx str)) -> str (let* ((pl (len pfx)) (n (len m)) (ldot (s/last-index-of m ".")))
+      (if (or (not (s/starts-with m pfx)) (fx<= ldot pl) (fx>= ldot n)) "" (sub m pl ldot))))
+  ;; Section breakdown suffixes for Rule 4 / Rule 5 `.text` classification.
+  (def- sec-suffixes () -> (list str) (list ".text" ".rodata" ".data" ".bss" ".rela" ".dirty_pages"
+          ".custom" ".const" ".data_const" ".pdata" ".rdata" ".xdata"))
+  ;; Non-negative section suffixes that legitimately equal 0 on real binaries (e.g. hello_o0_x64.rodata/rela).
+  (def- zeroable-sec-suffixes () -> (list str) (list ".rodata" ".data" ".bss" ".rela" ".dirty_pages"
+          ".custom" ".const" ".data_const" ".pdata" ".rdata" ".xdata"))
+  ;; Whole-binary suffixes for Rule 2b target size classification.
+  (def- whole-suffixes () -> (list str) (list ".bytes" ".code" ".gz9"))
+  ;; True when middle `<w>` of a `size.<w>.{bytes,code,gz9}` metric targets mobile, Wasm32/WASI, or `-Os`.
+  (def- rule2b-whole-mid-p ((mid str)) -> bool (or (s/contains mid "_a64") (s/starts-with mid "alienpic_a64")
+        (s/contains mid "_wasm32") (s/ends-with mid "_wasi") (s/ends-with mid "_os")
+        (mem-str-p mid (list "app_alienpic_ambc" "app_alienpic_kotlin" "app_alienpic_swift" "app_alienpic_wasm"))))
+  ;; True when `size.<w>.text` is a tracked `-O2` x86-64 `.text` metric in `o2_emitted_size`.
+  (def- tracked-o2-text-p ((m str)) -> bool (if (not (and (s/starts-with m "size.") (s/ends-with m ".text"))) nil
+      (let ((mid (metric-mid m "size."))) (or (equal mid "deltablue_o2_x64") (equal mid "symbolic_lisp_o2_x64")
+            (and (s/starts-with mid "app_") (s/ends-with mid "_x64") (not (equal mid "app_media_full_x64")))))))
+  ;; Classifies canonical metric id `m` under policy `pol` via strictly ordered Rules 1..6. Returns `#(rule bucket domain in_debt_bank)`.
+  (def classify-metric ((pol any) (m str)) -> (vec any) (let* ((cl (js/jget-map pol "classification" (make-map)))
+           (r2a-m (js/jget-map cl "rule2a_abs_limits" (make-map))) (r2b-s (get pol "_r2b_set")) (r3-s (get pol "_r3_set"))) (cond
+        ((s/starts-with m "info.") (vec "rule4" "info_only" "nonneg_int_ceiling" nil))
+        ((s/starts-with m "invariant.") (vec "rule1" "invariant" "exact_zero" nil))
+        ((has r2a-m m) (vec "rule2a" "frozen_redline" (if (s/ends-with m ".loc") "nonneg_int_ceiling" "pos_num") nil)) ((and (mapp r2b-s) (has r2b-s m))
+         (vec "rule2b" "target_size_redline" (if (s/ends-with m ".loc") "nonneg_int_ceiling" "pos_num") nil))
+        ((and (s/starts-with m "size.") (ends-any-p m (whole-suffixes)) (rule2b-whole-mid-p (metric-mid m "size.")))
+         (vec "rule2b" "target_size_redline" "pos_num" nil)) ((and (mapp r3-s) (has r3-s m)) (vec "rule3" "fast_dev_compile_redline" "pos_num" nil))
+        ((equal m "size.tests.loc") (vec "rule4" "excluded" "nonneg_int_ceiling" nil))
+        ((equal m "mem.deltablue_o2_x64_par.max_rss_kb") (vec "rule4" "excluded" "pos_num" nil))
+        ((or (s/starts-with m "startup.") (s/starts-with m "tools.")) (vec "rule4" "excluded" "pos_num" nil))
+        ((and (s/starts-with m "compile.") (not (s/ends-with m ".insns")))
+         (vec "rule4" "excluded" (if (s/ends-with m ".branch_misses") "nonneg_int_ceiling" "pos_num") nil))
+        ((and (s/starts-with m "runtime.") (not (s/ends-with m ".insns"))) (vec "rule4" "excluded"
+              (if (ends-any-p m (list ".branch_misses" ".cg_d1m" ".cg_i1m")) "nonneg_int_ceiling" "pos_num") nil))
+        ((mem-str-p m (list "size.compiler.rodata" "size.compiler.data" "size.compiler.bss" "size.compiler.dirty_pages"))
+         (vec "rule4" "excluded" "nonneg_int_ceiling" nil)) ((and (s/starts-with m "size.") (ends-any-p m (sec-suffixes))) (cond
+           ((equal m "size.compiler.text") (vec "rule5" "compiler_size" "pos_num" t)) ((tracked-o2-text-p m) (vec "rule5" "o2_emitted_size" "pos_num" t))
+           ((ends-any-p m (zeroable-sec-suffixes)) (vec "rule4" "excluded" "nonneg_int_ceiling" nil)) (t (vec "rule4" "excluded" "pos_num" nil))))
+        ((and (s/starts-with m "compile.") (s/ends-with m ".insns")) (vec "rule5" "o2_compile_time" "pos_num" t))
+        ((or (equal m "size.compiler.bytes") (equal m "size.rt_templates.bytes"))
+         (vec "rule5" "compiler_size" "pos_num" t)) ((or (equal m "size.src.loc") (equal m "size.tools.loc")
+             (and (s/starts-with m "size.lib") (s/ends-with m ".loc"))) (vec "rule5" "compiler_size" "nonneg_num" nil))
+        ((and (s/starts-with m "size.") (s/ends-with m ".bytes")) (vec "rule5" "o2_emitted_size" "pos_num" t))
+        ((and (s/starts-with m "mem.") (s/ends-with m "_kb")) (vec "rule5" "peak_rss" "pos_num" t))
+        ((and (s/starts-with m "mem.") (or (s/ends-with m ".alloc_bytes") (s/ends-with m ".peak_live_bytes"))) (vec "rule5" "gc_alloc" "nonneg_num" t))
+        ((and (s/starts-with m "mem.") (s/ends-with m ".gc_count")) (vec "rule5" "gc_alloc" "nonneg_int_ceiling" nil))
+        ((equal m "runtime.leaf_cabi.insns") (vec "rule5" "runtime_tail" "nonneg_num" nil))
+        ((and (s/starts-with m "runtime.") (s/ends-with m ".insns")) (vec "rule5" "runtime_tail" "pos_num" nil)) (t (vec "rule6" "unmapped" "err" nil)))))
+  ;; Returns rule string ("rule1".."rule6") for metric id m.
+  (def metric-rule ((pol any) (m str)) -> str (at (classify-metric pol m) 0))
+  ;; Returns bucket name for metric id m.
+  (def metric-bucket ((pol any) (m str)) -> str (at (classify-metric pol m) 1))
+  ;; Returns domain type for metric id m.
+  (def metric-domain ((pol any) (m str)) -> str (at (classify-metric pol m) 2))
+  ;; True when metric id m is enrolled in the 5-bucket cumulative Debt Bank.
+  (def metric-in-debt-bank-p ((pol any) (m str)) -> bool (at (classify-metric pol m) 3))
+  ;; True when metric id m is marked sticky_zero in policy `pol`.
+  (def policy-sticky-zero-p ((pol any) (m str)) -> bool (let ((ss (get pol "_sticky_set"))) (and (mapp ss) (has ss m))))
+  ;; Returns cost-side deadband epsilon_bp for metric id m under policy `pol`.
+  (def metric-eps-bp ((pol any) (m str)) -> i64 (let ((eps (js/jget-map pol "epsilon_bp" (make-map)))) (cond
+        ((s/starts-with m "compile.") (js/jget-int eps "compile_insns" 10)) ((s/starts-with m "runtime.") (js/jget-int eps "runtime_insns" 10))
+        ((s/starts-with m "size.") (js/jget-int eps "size" 0)) ((s/starts-with m "mem.") (js/jget-int eps "mem" 50)) (t 0))))
+  ;; Returns the primary priced metric ID for a Rule 4 companion metric `m`, or `""` if none.
+  (def companion-primary-id ((pol any) (m str)) -> str (cond
+      ((and (s/starts-with m "compile.") (ends-any-p m (list ".branches" ".cycles" ".branch_misses" ".wall_us")))
+       (let* ((w (metric-mid m "compile.")) (prim (cat "compile." w ".insns")))
+         (if (equal (metric-rule pol prim) "rule5") prim ""))) ((and (s/starts-with m "runtime.")
+            (ends-any-p m (list ".branches" ".cycles" ".branch_misses" ".median_us" ".cg_ir" ".cg_d1m" ".alien_insns" ".add1_ps" ".mix_ps" ".ps_per_call")))
+       (let* ((w (metric-mid m "runtime.")) (prim (cat "runtime." w ".insns"))) (if (equal (metric-rule pol prim) "rule5") prim "")))
+      ((and (s/starts-with m "size.") (ends-any-p m (sec-suffixes)) (not (equal (metric-rule pol m) "rule5")))
+       (let* ((w (metric-mid m "size.")) (pb (cat "size." w ".bytes")) (pt (cat "size." w ".text")))
+         (cond ((equal (metric-rule pol pb) "rule5") pb) ((equal (metric-rule pol pt) "rule5") pt) (t "")))) (t "")))
+  ;; Maps a Rule 4 companion metric to the priced bucket of its primary sibling (`""` if no priced owner).
+  (def companion-owner-bucket ((pol any) (m str)) -> str (let ((p (companion-primary-id pol m))) (if (fx> (len p) 0) (metric-bucket pol p) "")))
+  ;; ===========================================================================
+  ;; Profile, scope, debt-bank, and rival_roster accessors (O(1))
+  ;; ===========================================================================
+  ;; Returns base hurdle H_B(profile) (< 0 means rejected in that profile).
+  (def profile-hurdle ((pol any) (prof str) (bkt str)) -> f64
+    (js/jget-f64 (js/jget-map (js/jget-map (js/jget-map pol "profiles" (make-map)) prof (make-map)) "hurdles" (make-map)) bkt -1.0))
+  ;; Returns normal single-commit cap percentage for `(profile, bucket)` (`0.0` means rejected).
+  (def profile-cap-pct ((pol any) (prof str) (bkt str)) -> f64
+    (js/jget-f64 (js/jget-map (js/jget-map (js/jget-map pol "profiles" (make-map)) prof (make-map)) "caps_pct" (make-map)) bkt 0.0))
+  ;; Returns borderline single-commit cap percentage for `(profile, bucket)` (`0.0` if no borderline band).
+  (def profile-borderline-cap-pct ((pol any) (prof str) (bkt str)) -> f64
+    (js/jget-f64 (js/jget-map (js/jget-map (js/jget-map pol "profiles" (make-map)) prof (make-map)) "borderline_caps_pct" (make-map)) bkt 0.0))
+  ;; Returns reserved aggregate gain metric ID for canonical profile `prof` (`""` if unknown).
+  (def profile-gain-metric ((pol any) (prof str)) -> str
+    (js/jget-str (js/jget-map (js/jget-map pol "profiles" (make-map)) prof (make-map)) "gain_aggregate" ""))
+  ;; True when profile `prof` allows Tier A auto-approval.
+  (def profile-tier-a-allowed-p ((pol any) (prof str)) -> bool
+    (js/jget-bool (js/jget-map (js/jget-map pol "profiles" (make-map)) prof (make-map)) "tier_a_allowed" nil))
+  ;; Returns generality multiplier M for scope string (`-1.0` if invalid).
+  (def scope-multiplier ((pol any) (scope str)) -> f64 (js/jget-f64 (js/jget-map pol "scopes" (make-map)) scope -1.0))
+  ;; Returns ordered list of the Debt-Bank bucket names.
+  (def debt-bank-buckets ((pol any)) -> (list str) (vec->list (js/jget-vec (js/jget-map pol "debt_bank" (make-map)) "buckets" (vec))))
+  ;; Returns list of all rival_roster entry maps for metric `m` in O(1) (for multi-rival Rule 2d intersection).
+  (def rival-entries-for-metric ((pol any) (m str)) -> (list any) (let ((idx (get pol "_rival_by_metric"))) (if (and (mapp idx) (has idx m)) (get idx m) nil)))
+  ;; Returns first rival_roster entry map for metric `m` in O(1), or `nil`.
+  (def rival-entry-for-metric ((pol any) (m str)) -> any (let ((es (rival-entries-for-metric pol m))) (if (pairp es) (car es) nil)))
+  ;; Returns rival_roster entry map for roster ID or metric ID `key` in O(1), or `nil`.
+  (def rival-entry-for-id ((pol any) (key str)) -> any (let ((bi (get pol "_rival_by_id")) (es (rival-entries-for-metric pol key)))
+      (cond ((and (mapp bi) (has bi key)) (get bi key)) ((pairp es) (car es)) (t nil))))
+  ;; Returns pinned rival margin percentage strictly for `host` (or `"default"` / scalar), NEVER borrowing another host's margin (`-1.0` when unmeasured on `host`).
+  (def rival-margin-for-host ((e any) (host str)) -> f64 (if (or (not (mapp e)) (not (has e "pinned_margin_pct"))) -1.0 (let ((pm (get e "pinned_margin_pct")))
+        (if (mapp pm) (cond ((and (fx> (len host) 0) (has pm host)) (js/jget-f64 pm host -1.0)) ((has pm "default") (js/jget-f64 pm "default" -1.0)) (t -1.0))
+          (js/jget-f64 e "pinned_margin_pct" -1.0)))))
+  ;; ===========================================================================
+  ;; Fail-closed Tradeoff: & auxiliary trailer parser and rounding-interval validator
+  ;; ===========================================================================
+  ;; Allowed lowercase keys in a `Tradeoff:` trailer.
+  (def- allowed-tradeoff-keys () -> (list str) (list "profile" "gain" "cost" "roi" "scope" "dmult" "debt" "subject" "bonus" "band" "tier" "base_tier"))
+  ;; Parses `k=v` segments of a `Tradeoff:` trailer into `(vec ok field-map err-msg)`.
+  (def- parse-tf-segs ((segs (list str)) (fm (map str str))) -> (vec any) (if (null segs) (vec t fm "")
+      (let* ((seg (car segs)) (eqp (string-find seg "=" 0))) (cond ((or (fx<= eqp 0) (not (equal seg (s/trim seg))))
+           (vec nil fm (cat "malformed Tradeoff: field (expected lowercase k=v with no extra spaces): " seg)))
+          (t (let ((k (sub seg 0 eqp)) (v (sub seg (fx+ eqp 1) (len seg)))) (cond
+               ((not (mem-str-p k (allowed-tradeoff-keys))) (vec nil fm (cat "unknown Tradeoff: key: " k)))
+               ((has fm k) (vec nil fm (cat "duplicate Tradeoff: key: " k))) ((fx= (len v) 0) (vec nil fm (cat "empty Tradeoff: value for key: " k)))
+               (t (parse-tf-segs (cdr segs) (put fm k v))))))))))
+  ;; Parses a `Tradeoff:` trailer value string into `(vec ok field-map err-msg)`.
+  (def parse-tradeoff-fields ((val str)) -> (vec any) (let ((tv (s/trim val))) (if (fx= (len tv) 0)
+        (vec nil (make-map) "empty Tradeoff: trailer") (parse-tf-segs (split-str tv " | ") (make-map)))))
+  ;; Parses a gain/cost delta token returning `(vec ok metric lo_log hi_log pct_lo pct_hi err-msg zero_base_p)`.
+  (def- parse-delta-item ((item str) (is-gain bool)) -> (vec any) (let ((cp (string-find item ":" 0))) (if (or (fx<= cp 0) (fx>= (fx+ cp 1) (len item)))
+        (vec nil "" 0.0 0.0 0.0 0.0 (cat "malformed delta item (expected metric:delta): " item) nil)
+        (let* ((m (sub item 0 cp)) (rhs (sub item (fx+ cp 1) (len item))) (ar (string-find rhs "->" 0))) (if (fx>= ar 0)
+            (let ((b0 (parse-nonneg-i64 (sub rhs 0 ar))) (a0 (parse-nonneg-i64 (sub rhs (fx+ ar 2) (len rhs)))))
+              (cond ((or (not (car b0)) (not (car a0)) (fx<= (cdr a0) 0)) (vec nil m 0.0 0.0 0.0 0.0 (cat "invalid integer ratio in " item) nil))
+                    ((and (not is-gain) (fx= (cdr b0) 0) (fx> (cdr a0) 0))
+                     ;; Allowed strictly for waived Rule 2b/3 ceiling-only 0 -> positive transitions!
+                     (vec t m 0.0 0.0 0.0 0.0 "" t)) ((fx<= (cdr b0) 0) (vec nil m 0.0 0.0 0.0 0.0 (cat "invalid zero baseline in " item) nil))
+                    ((and is-gain (fx>= (cdr a0) (cdr b0))) (vec nil m 0.0 0.0 0.0 0.0 (cat "gain ratio must strictly decrease (after < before): " item) nil))
+                    ((and (not is-gain) (fx<= (cdr a0) (cdr b0)))
+                     (vec nil m 0.0 0.0 0.0 0.0 (cat "cost ratio must strictly increase (after > before): " item) nil))
+                    (t (let* ((bf (f64 (cdr b0))) (af (f64 (cdr a0))) (lg (if is-gain (f64- 0.0 (f64-log-ratio af bf)) (f64-log-ratio af bf)))
+                              (pct (if is-gain (f64* 100.0 (f64- 1.0 (f64/ af bf))) (f64* 100.0 (f64- (f64/ af bf) 1.0)))))
+                         (vec t m lg lg pct pct "" nil))))) (let ((want-sgn (if is-gain "-" "+")))
+              (if (or (not (s/starts-with rhs want-sgn)) (not (s/ends-with rhs "%")))
+                (vec nil m 0.0 0.0 0.0 0.0 (cat "expected signed percentage or before->after ratio in " item) nil)
+                (let* ((num (sub rhs 1 (fx- (len rhs) 1))) (dp (parse-dec-f64 num))) (cond ((or (not (at dp 0)) (fx< (at dp 2) 2))
+                     (vec nil m 0.0 0.0 0.0 0.0 (cat "percentage requires >= 2 decimal places in " item) nil)) ((f64-le (at dp 1) 0.0)
+                     (vec nil m 0.0 0.0 0.0 0.0 (cat "percentage magnitude must be > 0 in " item) nil)) ((and is-gain (f64-ge (at dp 1) 100.0))
+                     (vec nil m 0.0 0.0 0.0 0.0 (cat "gain percentage must be < 100% in " item) nil))
+                    (t (let* ((v (at dp 1)) (hulp (f64* 0.5 (pow10-neg (at dp 2) 1.0))) (vlo (f64-max 0.000000000001 (f64- v hulp)))
+                              (vhi (if is-gain (f64-min 99.999999999999 (f64+ v hulp)) (f64+ v hulp)))
+                              (llo (if is-gain (f64- 0.0 (f64-ln (f64- 1.0 (f64/ vlo 100.0)))) (f64-ln (f64+ 1.0 (f64/ vlo 100.0)))))
+                              (lhi (if is-gain (f64- 0.0 (f64-ln (f64- 1.0 (f64/ vhi 100.0)))) (f64-ln (f64+ 1.0 (f64/ vhi 100.0))))))
+                         (vec t m llo lhi vlo vhi "" nil))))))))))))
+  ;; Parses `dmult=<b1>:<1|2>[,<b2>:<1|2>]` into `(vec ok map err-msg)`.
+  (def- parse-dmult-loop ((items (list str)) (dm (map str i64))) -> (vec any) (if (null items) (vec t dm "")
+      (let* ((it (car items)) (cp (string-find it ":" 0))) (if (fx<= cp 0) (vec nil dm (cat "malformed dmult entry: " it))
+          (let ((bkt (sub it 0 cp)) (mv (sub it (fx+ cp 1) (len it)))) (cond ((not (mem-str-p bkt (list "o2_compile_time" "compiler_size" "o2_emitted_size"
+                                         "peak_rss" "gc_alloc" "runtime_tail"))) (vec nil dm (cat "unknown bucket in dmult: " bkt)))
+              ((has dm bkt) (vec nil dm (cat "duplicate bucket in dmult: " bkt))) ((equal mv "1") (parse-dmult-loop (cdr items) (put dm bkt 1)))
+              ((equal mv "2") (parse-dmult-loop (cdr items) (put dm bkt 2))) (t (vec nil dm (cat "dmult value must be 1 or 2: " it)))))))))
+  ;; Parses a debt magnitude (`<P.PPP>%` with 3 decimals OR exact `<proj>/<best>` integer/decimal ratio).
+  (def- parse-debt-val ((t0 str)) -> (vec any) (let ((sl (string-find t0 "/" 0))) (cond ((fx>= sl 0)
+         (let ((num (parse-dec-f64 (sub t0 0 sl))) (den (parse-dec-f64 (sub t0 (fx+ sl 1) (len t0))))) (if (and (at num 0) (at den 0) (f64> (at den 1) 0.0))
+             (vec t (f64* 100.0 (f64- (f64/ (at num 1) (at den 1)) 1.0)) t "")
+             (vec nil 0.0 nil (cat "invalid rational debt value: " t0))))) ((not (s/ends-with t0 "%"))
+         (vec nil 0.0 nil (cat "debt value must end with % or be num/den: " t0)))
+        (t (let ((dp (parse-dec-f64 (sub t0 0 (fx- (len t0) 1))))) (if (and (at dp 0) (fx= (at dp 2) 3)) (vec t (at dp 1) nil "")
+             (vec nil 0.0 nil (cat "percentage debt value must have exactly 3 decimals: " t0))))))))
+  ;; True when pct sits within 0.01% of policy-configured Debt-Bank thresholds (`pay_down_exit_pct`, `pay_down_enter_pct`, or `cap_pct`).
+  (def- near-debt-boundary-p ((pol any) (pct f64)) -> bool (let* ((db (js/jget-map pol "debt_bank" (make-map))) (ex (js/jget-f64 db "pay_down_exit_pct" 2.0))
+           (ent (js/jget-f64 db "pay_down_enter_pct" 6.0)) (cap (js/jget-f64 db "cap_pct" 8.0))) (or (f64-le (f64-abs (f64- pct ex)) 0.01)
+          (f64-le (f64-abs (f64- pct ent)) 0.01) (f64-le (f64-abs (f64- pct cap)) 0.01))))
+  ;; Parses `debt=<bkt>:<reg>[;worst=<w>][:pd][:down],...` into `(vec ok debt-map err-msg)` using policy-configured Debt-Bank boundaries.
+  (def- parse-debt-loop ((pol any) (items (list str)) (db-set (map str bool)) (acc (map str any))) -> (vec any)
+    (if (null items) (vec t acc "") (let* ((it (car items)) (cp (string-find it ":" 0))) (if (fx<= cp 0) (vec nil acc (cat "malformed debt entry: " it))
+          (let ((bkt (sub it 0 cp)) (rest (sub it (fx+ cp 1) (len it)))) (cond
+              ((not (and (mapp db-set) (has db-set bkt))) (vec nil acc (cat "non-debt-bank bucket in debt=: " bkt)))
+              ((has acc bkt) (vec nil acc (cat "duplicate bucket in debt=: " bkt)))
+              (t (let* ((down-p (s/ends-with rest ":down")) (r1 (if down-p (sub rest 0 (fx- (len rest) 5)) rest))
+                        (pd-p (s/ends-with r1 ":pd")) (r2 (if pd-p (sub r1 0 (fx- (len r1) 3)) r1))
+                        (wp (string-find r2 ";worst=" 0)) (reg-s (if (fx>= wp 0) (sub r2 0 wp) r2))
+                        (wst-s (if (fx>= wp 0) (sub r2 (fx+ wp 7) (len r2)) "")) (rv (parse-debt-val reg-s))) (cond
+                     ((not (at rv 0)) (vec nil acc (at rv 3))) ((and (not (at rv 2)) (near-debt-boundary-p pol (at rv 1)))
+                      (vec nil acc (cat "debt value within 0.01% of policy exit/enter/cap boundary must use exact projected/eff_best ratio: " it)))
+                     ((fx< wp 0) (parse-debt-loop pol (cdr items) db-set (put acc bkt (vec (at rv 1) (at rv 1) pd-p down-p))))
+                     (t (let ((wv (parse-debt-val wst-s))) (cond ((not (at wv 0)) (vec nil acc (at wv 3)))
+                          ((and (not (at wv 2)) (near-debt-boundary-p pol (at wv 1)))
+                           (vec nil acc (cat "debt ;worst= within 0.01% of policy exit/enter/cap boundary must use exact ratio: " it)))
+                          ((f64< (at wv 1) (at rv 1)) (vec nil acc (cat "debt ;worst= cannot be less than regressed drift: " it)))
+                          (t (parse-debt-loop pol (cdr items) db-set (put acc bkt (vec (at rv 1) (at wv 1) pd-p down-p))))))))))))))))
+  ;; Verifies `subject=<p1_12>[,<p2_12>]:<tree12>` against actual commit parents & tree SHA using `format-subject`.
+  (def- verify-subject ((subj str) (parents (list str)) (tree-sha str)) -> str
+    (let ((fs (format-subject parents tree-sha))) (cond ((not (car fs)) (cdr fs)) ((equal subj (cdr fs)) "")
+        (t (cat "subject= mismatch: got " subj ", expected " (cdr fs))))))
+  ;; Collapses parsed cost items into per-bucket worst `(blo, bhi, bpct_lo, bpct_hi)`
+  ;; plus Debt-Bank-enrolled bucket set `blo-db`. Rejects unregistered IDs when non-empty.
+  (def- collect-cost-buckets ((pol any) (items (list str)) (waived (map str bool))
+                              (valid-ids (map str bool)) (blo (map str f64))
+                              (bhi (map str f64)) (bplo (map str f64))
+                              (bphi (map str f64)) (blo-db (map str bool))
+                              (saw-w bool)) -> (vec any)
+    (if (null items)
+      (vec t blo bhi bplo bphi saw-w "" blo-db)
+      (let ((dp (parse-delta-item (car items) nil)))
+        (if (not (at dp 0))
+          (vec nil blo bhi bplo bphi saw-w (at dp 6) blo-db)
+          (let* ((m (at dp 1)) (cl (classify-metric pol m))
+                 (rule (at cl 0)) (bkt (at cl 1)))
+            (cond
+              ((and (mapp valid-ids) (fx> (map-len valid-ids) 0)
+                    (not (has valid-ids m)))
+               (vec nil blo bhi bplo bphi saw-w
+                    (cat "unregistered metric ID in Tradeoff: cost=: " m) blo-db))
+              ((or (equal rule "rule1") (equal rule "rule2a") (equal rule "rule6"))
+               (vec nil blo bhi bplo bphi saw-w
+                    (cat "non-waivable or unmapped metric in Tradeoff: cost=: "
+                         m " (" rule ")") blo-db))
+              ((or (equal rule "rule2b") (equal rule "rule3"))
+               (if (has waived m)
+                 (collect-cost-buckets pol (cdr items) waived valid-ids
+                                       blo bhi bplo bphi blo-db t)
+                 (vec nil blo bhi bplo bphi saw-w
+                      (cat "waivable Red-Line metric in cost= requires scoped"
+                           " Maintainer-Approval: " m) blo-db)))
+              ((at dp 7)
+               (vec nil blo bhi bplo bphi saw-w
+                    (cat "zero-baseline integer cost ratio allowed only on"
+                         " waived Rule 2b/3 metrics: " m) blo-db))
+              ((equal rule "rule4")
+               (vec nil blo bhi bplo bphi saw-w
+                    (cat "Rule 4 excluded metric cannot appear as priced cost=: " m)
+                    blo-db))
+              ((and (equal rule "rule5") (equal (at cl 2) "nonneg_int_ceiling"))
+               (vec nil blo bhi bplo bphi saw-w
+                    (cat "ceiling-only metric cannot be log-priced in cost=: " m)
+                    blo-db))
+              (t
+               (let ((nlo (if (has blo bkt) (f64-max (get blo bkt) (at dp 2)) (at dp 2)))
+                     (nhi (if (has bhi bkt) (f64-max (get bhi bkt) (at dp 3)) (at dp 3)))
+                     (npl (if (has bplo bkt) (f64-max (get bplo bkt) (at dp 4)) (at dp 4)))
+                     (nph (if (has bphi bkt) (f64-max (get bphi bkt) (at dp 5)) (at dp 5)))
+                     (ndb (if (at cl 3) (put blo-db bkt t) blo-db)))
+                 (collect-cost-buckets pol (cdr items) waived valid-ids
+                                       (put blo bkt nlo) (put bhi bkt nhi)
+                                       (put bplo bkt npl) (put bphi bkt nph)
+                                       ndb saw-w)))))))))
+  ;; Verifies that `dmult=` contains no extraneous entries for zero-cost buckets.
+  (def- check-no-extra-dmult ((dm (map str i64)) (blo (map str f64))) -> str (map-fold (lambda ((err str) (bkt str) (_v i64)) -> str (if (fx> (len err) 0) err
+                  (if (has blo bkt) "" (cat "extraneous dmult= entry for zero-cost bucket: " bkt)))) "" dm))
+  ;; Verifies every positive-cost Debt-Bank bucket (`blo-db`) has a `debt=` entry
+  ;; (never `:down`), and every positive-cost bucket (`blo`) honors Pay-Down rules.
+  (def- check-debt-dmult-consistency ((pol any) (blo (map str f64))
+                                      (blo-db (map str bool)) (dm (map str i64))
+                                      (debt-m (map str any)) (tier str)) -> str
+    (let* ((ent-pct (js/jget-f64 (js/jget-map pol "debt_bank" (make-map))
+                                 "pay_down_enter_pct" 6.0))
+           (db-set (get pol "_db_set"))
+           (e0 (check-no-extra-dmult dm blo))
+           (e1 (if (fx> (len e0) 0)
+                 e0
+                 (map-fold
+                   (lambda ((err str) (bkt str) (_v bool)) -> str
+                     (if (fx> (len err) 0)
+                       err
+                       (if (and (mapp db-set) (has db-set bkt)
+                                (not (has debt-m bkt)))
+                         (cat "missing required debt= entry for touched"
+                              " Debt-Bank bucket: " bkt)
+                         "")))
+                   "" blo-db))))
+      (if (fx> (len e1) 0)
+        e1
+        (map-fold
+          (lambda ((err str) (bkt str) (dv any)) -> str
+            (if (fx> (len err) 0)
+              err
+              (let ((worst (at dv 1)) (pd-p (at dv 2)) (down-p (at dv 3))
+                    (has-cost (has blo bkt)) (has-db-cost (has blo-db bkt))
+                    (dval (if (has dm bkt) (get dm bkt) 0)))
+                (cond
+                  ((and has-cost (or pd-p (f64-ge worst ent-pct)) (not (fx= dval 2)))
+                   (cat "bucket " bkt " in/entering pay-down mode with positive cost"
+                        " requires dmult=" bkt ":2"))
+                  ((and has-cost (fx= dval 2) (equal tier "A"))
+                   (cat "tier=A forbidden when positive-cost bucket " bkt
+                        " has dmult=2"))
+                  ((and down-p has-db-cost)
+                   (cat "debt bucket " bkt " marked :down cannot also carry"
+                        " positive cost"))
+                  (t "")))))
+          "" debt-m))))
+  ;; Computes `[U_cost_lo, U_cost_hi]` across priced buckets for profile `prof`, verifying dmult, exact caps, and borderline band prerequisites.
+  ;; Applies `H=3.0` flip hurdle bonus iff `has-flip`, `scope == "general"`, and `plo <= flip-cap` (otherwise `bonus=flip:` acts strictly as verified flip qualification for borderline/floor at standard `H=4.0`!).
+  (def- eval-cost-interval ((pol any) (prof str) (scope str) (mult f64) (ghi f64) (gpct-hi f64) (blo (map str f64)) (bhi (map str f64)) (bplo (map str f64))
+                            (dm (map str i64)) (has-flip bool) (bands (list str)) (tier str)) -> (vec any)
+    (let* ((rt (js/jget-map pol "roi_thresholds" (make-map))) (flip-h (js/jget-f64 rt "flip_o2_compile_hurdle" 3.0))
+           (flip-cap (js/jget-f64 rt "flip_max_compile_cost_pct" 1.5)) (bl-o2-g (js/jget-f64 rt "borderline_o2_compile_geomean_pct" 15.0))
+           (bl-rt-m (js/jget-f64 rt "borderline_runtime_tail_mult" 3.0))) (map-fold
+        (lambda ((st (vec any)) (bkt str) (clo f64)) -> (vec any) (if (not (at st 0)) st (let* ((chi (get bhi bkt)) (plo (get bplo bkt))
+                   (use-flip-h (and has-flip (equal prof "o2") (equal scope "general") (equal bkt "o2_compile_time") (f64-le plo flip-cap)))
+                   (h0 (if use-flip-h flip-h (profile-hurdle pol prof bkt))) (cap (profile-cap-pct pol prof bkt))
+                   (bcap (profile-borderline-cap-pct pol prof bkt)) (in-band (mem-str-p bkt bands)) (dval (if (has dm bkt) (get dm bkt) 0))) (cond
+                ((f64< h0 0.0) (vec nil 0.0 0.0 nil (cat "bucket " bkt " is rejected under profile=" prof)))
+                ((fx= dval 0) (vec nil 0.0 0.0 nil (cat "missing dmult= entry for priced cost bucket: " bkt)))
+                ((and (f64> plo cap) (not (and in-band (f64> bcap 0.0) (f64-le plo bcap))))
+                 (vec nil 0.0 0.0 nil (cat "cost bucket " bkt " exceeds profile=" prof " cap (" (fmt-f64-2 plo) "%)"))) ((and in-band (equal tier "A"))
+                 (vec nil 0.0 0.0 nil (cat "borderline band=" bkt " is forbidden for tier=A")))
+                ((and in-band (equal bkt "o2_compile_time") (not has-flip) (f64< gpct-hi bl-o2-g))
+                 (vec nil 0.0 0.0 nil (cat "band=o2_compile_time requires runtime.o2_geomean.insns >= " (fmt-f64-2 bl-o2-g) "% or bonus=flip:")))
+                ((and in-band (equal bkt "runtime_tail") (f64< (f64* mult ghi) (f64* bl-rt-m clo)))
+                 (vec nil 0.0 0.0 nil (cat "band=runtime_tail requires M*g >= " (fmt-f64-2 bl-rt-m) "*c_worst"))) (t (let ((heff (f64* h0 (f64 dval))))
+                     (vec t (f64+ (at st 1) (f64* heff clo)) (f64+ (at st 2) (f64* heff chi))
+                          (or (at st 3) (fx= dval 2)) ""))))))) (vec t 0.0 0.0 nil "") blo)))
+  ;; True when claimed flip reduction `pct` strictly crosses #1 against at least one negative pinned margin in `pm`.
+  (def- flip-crosses-margin-p ((pm any) (pct f64)) -> bool
+    (cond ((num-val-p pm) (let ((m (num-to-f64 pm))) (and (f64< m 0.0) (f64< (f64* (f64- 100.0 pct) (f64- 100.0 m)) 10000.0))))
+          ((mapp pm) (map-fold (lambda ((ok bool) (_h str) (v any)) -> bool (if ok t (and (num-val-p v) (let ((m (num-to-f64 v)))
+                                                               (and (f64< m 0.0) (f64< (f64* (f64- 100.0 pct) (f64- 100.0 m)) 10000.0)))))) nil pm)) (t nil)))
+  ;; Parses optional `bonus=flip:<row>:-<X.XX>%`, validating `<row>` exists in `rival_roster`, is NOT already incumbent rank #1, has `min_red <= X < 100.0`, and actually crosses #1 against a pinned trailing margin.
+  (def- parse-bonus-field ((pol any) (fm (map str str)) (prof str) (scope str) (tier str)) -> (vec any)
+    (if (not (has fm "bonus")) (vec t nil "") (let ((bv (get fm "bonus"))) (if (not (s/starts-with bv "flip:"))
+          (vec nil nil (cat "unknown bonus= format (expected flip:<row>:-<X.XX>%): " bv)) (let* ((rest (sub bv 5 (len bv))) (cp (string-find rest ":" 0)))
+            (if (or (fx<= cp 0) (not (s/starts-with (sub rest (fx+ cp 1) (len rest)) "-")) (not (s/ends-with rest "%")))
+              (vec nil nil (cat "malformed bonus=flip: value: " bv)) (let* ((row (sub rest 0 cp))
+                     (re (rival-entry-for-id pol row)) (rk (if (mapp re) (js/jget-int re "incumbent_rank" 1) 0))
+                     (pm (if (and (mapp re) (has re "pinned_margin_pct")) (get re "pinned_margin_pct") nil))
+                     (num (sub rest (fx+ cp 2) (fx- (len rest) 1))) (dp (parse-dec-f64 num))
+                     (min-red (js/jget-f64 (js/jget-map pol "roi_thresholds" (make-map)) "flip_row_reduction_pct" 10.0)))
+                (cond ((not (equal prof "o2")) (vec nil nil "bonus=flip: allowed only on profile=o2"))
+                      ((equal tier "A") (vec nil nil "bonus=flip: requires tier=B or tier=C (never tier=A)"))
+                      ((null re) (vec nil nil (cat "bonus=flip: row not registered in rival_roster: " row)))
+                      ((fx<= rk 1) (vec nil nil (cat "bonus=flip: row is already incumbent rank #1: " row)))
+                      ((or (not (at dp 0)) (fx< (at dp 2) 2) (f64< (at dp 1) min-red) (f64-ge (at dp 1) 100.0))
+                       (vec nil nil (cat "bonus=flip: requires " (fmt-f64-2 min-red) "% <= reduction < 100%: " bv))) ((not (flip-crosses-margin-p pm (at dp 1)))
+                       (vec nil nil (cat "bonus=flip: reduction " (fmt-f64-2 (at dp 1)) "% does not cross #1 for " row))) (t (vec t t ""))))))))))
+  ;; Parses optional `band=<b1>[,<b2>]` (allowed values: `o2_compile_time`, `runtime_tail`).
+  (def- parse-band-loop ((bs (list str)) (prof str) (acc (list str))) -> (vec any) (if (null bs) (vec t (reverse acc) "") (let ((b (car bs))) (cond
+          ((not (equal prof "o2")) (vec nil nil "band= borderline bands exist only on profile=o2"))
+          ((not (mem-str-p b (list "o2_compile_time" "runtime_tail"))) (vec nil nil (cat "invalid band= bucket: " b)))
+          ((mem-str-p b acc) (vec nil nil (cat "duplicate band= bucket: " b))) (t (parse-band-loop (cdr bs) prof (cons b acc)))))))
+  ;; True when ASCII byte `b` is alphanumeric, `_`, `-`, or `.`.
+  (def- ident-byte-p ((b i64)) -> bool (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 97) (fx<= b 122)) (fx= b 95) (fx= b 45) (fx= b 46)))
+  ;; True when `s0[i..n)` consists strictly of identifier bytes (no spaces/punctuation like `?`).
+  (def- ident-chars-p ((s0 str) (i i64) (n i64)) -> bool (cond ((fx>= i n) t) ((ident-byte-p (at s0 i)) (ident-chars-p s0 (fx+ i 1) n)) (t nil)))
+  ;; True when ASCII byte `b` is alphanumeric (`[A-Za-z0-9]`).
+  (def- alnum-byte-p ((b i64)) -> bool (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+  ;; True when hostname label `lbl[i..n)` consists strictly of `[A-Za-z0-9-]`.
+  (def- host-label-chars-p ((lbl str) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) t) ((or (alnum-byte-p (at lbl i)) (fx= (at lbl i) 45)) (host-label-chars-p lbl (fx+ i 1) n)) (t nil)))
+  ;; True when every dot-separated hostname label in `ls` is non-empty, starts/ends alphanumeric, and has valid chars.
+  (def- valid-host-labels-p ((ls (list str))) -> bool (if (null ls) t (let* ((lb (car ls)) (n (len lb)))
+        (if (and (fx>= n 1) (alnum-byte-p (at lb 0)) (alnum-byte-p (at lb (fx- n 1))) (host-label-chars-p lb 0 n)) (valid-host-labels-p (cdr ls)) nil))))
+  ;; True when `ref` value has valid structured reference syntax (real `http(s)://<rfc-host>/...` or `#<digits>`/`D<digits>`/`T<digits>`).
+  (def- valid-ref-p ((rf str)) -> bool (cond ((or (s/starts-with rf "https://") (s/starts-with rf "http://"))
+       (let* ((pfx-len (if (s/starts-with rf "https://") 8 7)) (rest (sub rf pfx-len (len rf)))
+              (sl (string-find rest "/" 0)) (host (if (fx>= sl 0) (sub rest 0 sl) rest)) (lbls (split-str host ".")))
+         (and (fx>= (len host) 3) (not (s/contains rf " ")) (fx>= (len lbls) 2) (valid-host-labels-p lbls))))
+      ((or (s/starts-with rf "#") (s/starts-with rf "D") (s/starts-with rf "T")) (car (parse-nonneg-i64 (sub rf 1 (len rf))))) (t nil)))
+  ;; True when `h` is a valid `@handle` (`@` plus >= 2 ASCII `[A-Za-z0-9_.-]` chars, rejecting `@??`).
+  (def- valid-handle-p ((h str)) -> bool (and (s/starts-with h "@") (fx>= (len h) 3) (ident-chars-p h 1 (len h))
+         (let ((b1 (at h 1))) (or (and (fx>= b1 65) (fx<= b1 90)) (and (fx>= b1 97) (fx<= b1 122)) (and (fx>= b1 48) (fx<= b1 57))))))
+  ;; True when `rule` matches the metric's actual classified rule (`rule2b`, `rule3`, `debt_cap`, `redline`, or `rule2a`).
+  (def- valid-waiver-rule-p ((pol any) (m str) (r str)) -> bool (let ((actual (if (policy-valid-p pol) (metric-rule pol m) "")))
+      (cond ((equal r "debt_cap") (and (policy-valid-p pol) (metric-in-debt-bank-p pol m)))
+            ((equal actual "") (mem-str-p r (list "rule2a" "rule2b" "rule3" "redline"))) ((equal actual "rule6") nil) (t (equal r actual)))))
+  ;; Parses `Maintainer-Approval: <handle> scope=<...> subject=<...> ref=<...>` lines (strict 4-token syntax, validated handle/rule/ref, separate commit vs integration waivers). Returns `(vec ok waived-metrics policy-fields err-msg)`.
+  (def parse-maint-approvals ((pol any) (lines (list str)) (parents (list str)) (tree-sha str) (waived (map str bool)) (pfields (map str bool))) -> (vec any)
+    (if (null lines) (vec t waived pfields "") (let* ((ln (s/trim (car lines))) (toks (split-str ln " "))) (if (not (fx= (len toks) 4))
+          (vec nil waived pfields (cat "malformed Maintainer-Approval: (expected exactly 4 tokens <@handle> scope=<...> subject=<...> ref=<...>): " ln))
+          (let* ((handle (car toks)) (sc-tok (nth 1 toks)) (su-tok (nth 2 toks)) (rf-tok (nth 3 toks))
+                 (rf-val (if (s/starts-with rf-tok "ref=") (sub rf-tok 4 (len rf-tok)) ""))) (cond ((not (valid-handle-p handle))
+               (vec nil waived pfields (cat "Maintainer-Approval: handle must be @<id>: " ln)))
+              ((or (not (s/starts-with sc-tok "scope=")) (not (s/starts-with su-tok "subject=")) (not (s/starts-with rf-tok "ref=")))
+               (vec nil waived pfields (cat "malformed Maintainer-Approval: tokens: " ln))) ((not (valid-ref-p rf-val))
+               (vec nil waived pfields (cat "Maintainer-Approval: ref= must be URL (https://...) or #<id>/D<id>/T<id>: " ln)))
+              (t (let ((serr (verify-subject (sub su-tok 8 (len su-tok)) parents tree-sha))) (if (fx> (len serr) 0)
+                   (vec nil waived pfields (cat "Maintainer-Approval: " serr)) (let ((sc (sub sc-tok 6 (len sc-tok)))) (cond ((s/starts-with sc "policy:")
+                        (let ((pf (sub sc 7 (len sc)))) (if (fx= (len pf) 0) (vec nil waived pfields (cat "empty policy field in Maintainer-Approval: " sc))
+                            (parse-maint-approvals pol (cdr lines) parents tree-sha waived (put pfields pf t))))) ((s/starts-with sc "integration:")
+                        (let* ((rem (sub sc 12 (len sc))) (cp (string-find rem ":" 0))) (if (or (fx<= cp 0) (fx>= (fx+ cp 1) (len rem)))
+                            (vec nil waived pfields (cat "malformed integration scope in Maintainer-Approval: " sc))
+                            (let ((m (sub rem 0 cp)) (rl (sub rem (fx+ cp 1) (len rem)))) (if (not (valid-waiver-rule-p pol m rl))
+                                (vec nil waived pfields (cat "Maintainer-Approval: invalid/mismatched integration rule " rl " for " m))
+                                (parse-maint-approvals pol (cdr lines) parents tree-sha waived (put pfields (cat "integration:" m) t)))))))
+                       (t (let ((cp (string-find sc ":" 0))) (if (or (fx<= cp 0) (fx>= (fx+ cp 1) (len sc)))
+                            (vec nil waived pfields (cat "malformed metric:rule scope in Maintainer-Approval: " sc))
+                            (let ((m (sub sc 0 cp)) (rl (sub sc (fx+ cp 1) (len sc)))) (if (not (valid-waiver-rule-p pol m rl))
+                                (vec nil waived pfields (cat "Maintainer-Approval: invalid/mismatched rule " rl " for metric " m))
+                                (parse-maint-approvals pol (cdr lines) parents tree-sha (put waived m t) pfields)))))))))))))))))
+  ;; Parses `Perf-Policy-Change: <promote|loosen> <field> <old>-><new> <reason>` into `(vec ok map(field->(vec dir old new)) err-msg)`.
+  (def parse-perf-policy-changes ((lines (list str)) (acc (map str any))) -> (vec any) (if (null lines) (vec t acc "")
+      (let* ((ln (s/trim (car lines))) (toks (split-str ln " "))) (if (fx< (len toks) 4)
+          (vec nil acc (cat "malformed Perf-Policy-Change: (expected <promote|loosen> <field> <old>-><new> <reason>): " ln))
+          (let* ((dir (car toks)) (fld (nth 1 toks)) (chg (nth 2 toks)) (ar (string-find chg "->" 0))) (cond
+              ((not (or (equal dir "promote") (equal dir "loosen"))) (vec nil acc (cat "Perf-Policy-Change: direction must be promote or loosen: " ln)))
+              ((or (fx< ar 1) (fx>= (fx+ ar 2) (len chg))) (vec nil acc (cat "Perf-Policy-Change: change must have <old>-><new> with no spaces: " ln)))
+              (t (let ((os (sub chg 0 ar)) (ns (sub chg (fx+ ar 2) (len chg)))) (parse-perf-policy-changes (cdr lines) (put acc fld (vec dir os ns)))))))))))
+  ;; Parses `Perf-Budget-Reconcile: <metric> <lo>/<hi>-><merged> [host=<h>] <reason>` into `(vec ok map(key->(vec lo hi merged)) err-msg)`, rejecting duplicate keys.
+  (def parse-budget-reconciles ((pol any) (lines (list str)) (parents (list str)) (acc (map str any))) -> (vec any)
+    (if (null lines) (vec t acc "") (let* ((ln (s/trim (car lines))) (toks (split-str ln " "))) (if (or (not (fx= (len parents) 2)) (fx< (len toks) 3))
+          (vec nil acc (cat "Perf-Budget-Reconcile: valid only on 2-parent merge commits with <metric> <lo>/<hi>-><m> [host=<h>] <reason>: " ln))
+          (let* ((m (car toks)) (spec (nth 1 toks)) (sl (string-find spec "/" 0)) (ar (string-find spec "->" 0)) (rule (metric-rule pol m)) (t2 (nth 2 toks))
+                 (key (if (and (s/starts-with t2 "host=") (fx>= (len toks) 4)) (cat (sub t2 5 (len t2)) "|" m) m))) (if (or (fx<= sl 0) (fx<= ar (fx+ sl 1)))
+              (vec nil acc (cat "malformed Perf-Budget-Reconcile: range (expected <lo>/<hi>-><merged>): " ln))
+              (let ((lo (parse-nonneg-i64 (sub spec 0 sl))) (hi (parse-nonneg-i64 (sub spec (fx+ sl 1) ar)))
+                    (mg (parse-nonneg-i64 (sub spec (fx+ ar 2) (len spec))))) (cond ((has acc key)
+                       (vec nil acc (cat "duplicate Perf-Budget-Reconcile: claim for " key))) ((mem-str-p rule (list "rule1" "rule2a" "rule2b" "rule3" "rule6"))
+                       (vec nil acc (cat "Perf-Budget-Reconcile: forbidden on protected/unmapped metric " m " (" rule ")")))
+                      ((or (not (car lo)) (not (car hi)) (not (car mg)) (fx<= (cdr mg) (cdr lo)) (fx> (cdr mg) (cdr hi)))
+                       (vec nil acc (cat "Perf-Budget-Reconcile: requires lo < merged <= hi: " ln)))
+                      (t (parse-budget-reconciles pol (cdr lines) parents (put acc key (vec (cdr lo) (cdr hi) (cdr mg)))))))))))))
+  ;; Validates a single `Tradeoff:` trailer against protected-`<base>` policy `pol`. Returns list of all violation messages.
+  (def validate-tradeoff-trailer ((pol any) (val str) (parents (list str)) (tree-sha str)
+                                  (waived (map str bool)) (has-3llm bool) (rationales (list str))) -> (list str)
+    (validate-tradeoff-trailer-ex pol val parents tree-sha waived (make-map) has-3llm rationales nil))
+  ;; Extended `validate-tradeoff-trailer` taking optional `valid-ids` exact catalog/budget metric registry and `has-bud-raise` (true when commit raises any budget in `budgets.json` or carries `Perf-Budget-Raise:`).
+  (def- validate-tradeoff-trailer-ex ((pol any) (val str) (parents (list str)) (tree-sha str) (waived (map str bool)) (valid-ids (map str bool))
+                                      (has-3llm bool) (rationales (list str)) (has-bud-raise bool)) -> (list str)
+    (let ((pf (parse-tradeoff-fields val))) (if (not (at pf 0)) (list (at pf 2)) (let* ((fm (at pf 1))
+               (prof (if (has fm "profile") (get fm "profile") "")) (gain-s (if (has fm "gain") (get fm "gain") ""))
+               (cost-s (if (has fm "cost") (get fm "cost") "")) (roi-s (if (has fm "roi") (get fm "roi") ""))
+               (scope (if (has fm "scope") (get fm "scope") "")) (subj (if (has fm "subject") (get fm "subject") ""))
+               (tier (if (has fm "tier") (get fm "tier") "A"))) (cond ((not (mem-str-p prof (list "o2" "o2-paydown" "fast-dev" "footprint" "override")))
+                 (list (cat "Tradeoff: invalid profile=" prof))) ((not (mem-str-p tier (list "A" "B" "C"))) (list (cat "Tradeoff: invalid tier=" tier)))
+                ((and has-bud-raise (equal tier "A"))
+                 (list "Tradeoff: budget-raising commit cannot use tier=A (requires tier=B or tier=C with Tier B obligations)"))
+                ((or (fx= (len gain-s) 0) (fx= (len cost-s) 0) (fx= (len roi-s) 0) (fx= (len scope) 0) (fx= (len subj) 0))
+                 (list "Tradeoff: missing required field(s) (profile, gain, cost, roi, scope, subject)"))
+                ((f64< (scope-multiplier pol scope) 0.0) (list (cat "Tradeoff: invalid scope=" scope)))
+                (t (let ((serr (verify-subject subj parents tree-sha))) (if (fx> (len serr) 0) (list (cat "Tradeoff: " serr))
+                     (let ((gp (parse-delta-item gain-s t))) (if (not (at gp 0)) (list (cat "Tradeoff: gain= " (at gp 6)))
+                         (let* ((gm (at gp 1)) (glo (at gp 2)) (ghi (at gp 3)) (gpct-hi (at gp 5))
+                                (want-gm (if (equal prof "override") "" (profile-gain-metric pol prof)))
+                                (valid-ov-gm (mem-str-p gm (list "runtime.o2_geomean.insns" "compile.o2_geomean.insns"
+                                                                 "compile.o1_geomean.insns" "size.os_geomean.bytes"))))
+                           (cond ((and (not (equal prof "override")) (not (equal gm want-gm)))
+                                  (list (cat "Tradeoff: profile=" prof " requires gain metric " want-gm ", got " gm)))
+                                 ((and (equal prof "override") (not valid-ov-gm))
+                                  (list (cat "Tradeoff: profile=override requires a canonical profile gain aggregate, got " gm)))
+                                 ((and (equal prof "override") (not (and (equal tier "C") (equal roi-s "override"))))
+                                  (list "Tradeoff: profile=override requires roi=override and tier=C"))
+                                 ((and (equal roi-s "override") (not (equal prof "override")))
+                                  (list "Tradeoff: roi=override is allowed only with profile=override")) ((and (equal prof "o2-paydown") (equal tier "A"))
+                                  (list "Tradeoff: profile=o2-paydown is always Tier B or C (never tier=A)"))
+                                 (t (validate-tf-body pol fm prof gm scope tier subj glo ghi gpct-hi cost-s roi-s
+                                                      waived valid-ids has-3llm rationales has-bud-raise))))))))))))))
+  ;; Second half of `validate-tradeoff-trailer`: validates dmult, debt, bonus, band, rounding-interval ROI, and tier gates (preserving Tier B on ALL budget-raising commits and `o2-paydown` overrides!).
+  (def- validate-tf-body ((pol any) (fm (map str str)) (prof str) (gm str) (scope str) (tier str) (subj str)
+                          (glo f64) (ghi f64) (gpct-hi f64) (cost-s str) (roi-s str) (waived (map str bool)) (valid-ids (map str bool))
+                          (has-3llm bool) (rationales (list str)) (has-bud-raise bool)) -> (list str) (let* ((eg-bp (js/jget-int pol "epsilon_gain_bp" 10))
+           (eg-log (if (fx> eg-bp 0) (f64- 0.0 (f64-ln (f64- 1.0 (f64/ (f64 eg-bp) 10000.0)))) 0.0))
+           (dmult-r (if (has fm "dmult") (parse-dmult-loop (split-str (get fm "dmult") ",") (make-map)) (vec t (make-map) ""))) (debt-r (if (has fm "debt")
+                     (parse-debt-loop pol (split-str (get fm "debt") ",") (get pol "_db_set") (make-map))
+                     (vec t (make-map) ""))) (bon-r (parse-bonus-field pol fm prof scope tier))
+           (bnd-r (if (has fm "band") (parse-band-loop (split-str (get fm "band") ",") prof nil) (vec t nil "")))) (cond ((f64-le ghi eg-log)
+             (list (cat "Tradeoff: gain upper bound does not clear policy epsilon_gain_bp (" (str eg-bp) " bp)")))
+            ((not (at dmult-r 0)) (list (cat "Tradeoff: " (at dmult-r 2)))) ((not (at debt-r 0)) (list (cat "Tradeoff: " (at debt-r 2))))
+            ((not (at bon-r 0)) (list (cat "Tradeoff: " (at bon-r 2)))) ((not (at bnd-r 0)) (list (cat "Tradeoff: " (at bnd-r 2)))) ((equal cost-s "none")
+             (let ((ex-dm (check-no-extra-dmult (at dmult-r 1) (make-map)))) (cond ((not (equal roi-s "inf")) (list "Tradeoff: cost=none requires roi=inf"))
+                     ((fx> (len ex-dm) 0) (list (cat "Tradeoff: " ex-dm)))
+                     ((or (at bon-r 1) (pairp (at bnd-r 1))) (list "Tradeoff: cost=none cannot carry bonus= or band="))
+                     (t (check-tf-tier-obligations tier subj has-3llm rationales nil nil has-bud-raise nil prof)))))
+            (t (let ((cr (collect-cost-buckets pol (split-str cost-s ",") waived valid-ids
+                                               (make-map) (make-map) (make-map)
+                                               (make-map) (make-map) nil)))
+                 (if (not (at cr 0))
+                   (list (cat "Tradeoff: " (at cr 6)))
+                   (let ((blo (at cr 1)) (bhi (at cr 2)) (bplo (at cr 3))
+                         (saw-w (at cr 5)) (blo-db (at cr 7)))
+                     (cond ((and (equal prof "override") (not (and (fx= (map-len blo) 0) saw-w)))
+                            (list "Tradeoff: profile=override requires waived Red-Line cost(s) and zero unwaived priced costs"))
+                           ((and (not (equal prof "override")) (fx= (map-len blo) 0))
+                            (list "Tradeoff: zero unwaived priced costs must use profile=override (if waived) or cost=none | roi=inf"))
+                           ((equal prof "override") (let* ((ex-dm (check-no-extra-dmult (at dmult-r 1) (make-map)))
+                                   (bt (if (has fm "base_tier") (get fm "base_tier") ""))
+                                   (need-b (or has-bud-raise (equal gm "compile.o2_geomean.insns") (equal bt "B"))))
+                              (cond ((and (fx> (len bt) 0) (not (or (equal bt "A") (equal bt "B"))))
+                                     (list (cat "Tradeoff: invalid base_tier=" bt " (expected A or B)"))) ((fx> (len ex-dm) 0) (list (cat "Tradeoff: " ex-dm)))
+                                    (t (check-tf-tier-obligations tier subj has-3llm rationales nil nil need-b t prof)))))
+                           (t (let ((derr (check-debt-dmult-consistency pol blo blo-db
+                                            (at dmult-r 1) (at debt-r 1) tier)))
+                                (if (fx> (len derr) 0) (list (cat "Tradeoff: " derr)) (let* ((mult (scope-multiplier pol scope))
+                                         (ev (eval-cost-interval pol prof scope mult ghi gpct-hi blo bhi bplo (at dmult-r 1) (at bon-r 1) (at bnd-r 1) tier)))
+                                    (if (not (at ev 0)) (list (cat "Tradeoff: " (at ev 4)))
+                                      (verify-roi-and-tier pol prof scope tier subj glo ghi gpct-hi blo (at ev 1) (at ev 2)
+                                                           (at ev 3) roi-s saw-w has-3llm rationales (at bon-r 1) (at bnd-r 1) has-bud-raise))))))))))))))
+  ;; Checks exact variable-precision rounding-interval ROI `[ROI_min - 0.01, ROI_max + 0.01]`, o2 material runtime floor (no +0.01 fudge), and conservative additive Tier B/C attestations (preserving Tier B on ALL budget-raising commits!).
+  (def- verify-roi-and-tier ((pol any) (prof str) (scope str) (tier str) (subj str) (glo f64) (ghi f64) (gpct-hi f64) (blo (map str f64)) (ulo f64) (uhi f64)
+                             (any-d2 bool) (roi-s str) (saw-w bool) (has-3llm bool) (rationales (list str))
+                             (has-flip bool) (bands (list str)) (has-bud-raise bool)) -> (list str)
+    (let* ((rt (js/jget-map pol "roi_thresholds" (make-map))) (pass-min (js/jget-f64 rt "pass_min" 1.0))
+           (ta-min (js/jget-f64 rt "tier_a_min" 1.5)) (mat-pct (js/jget-f64 rt "material_runtime_geomean_pct" 1.0)) (mult (scope-multiplier pol scope)))
+      (cond ((not (s/ends-with roi-s "n")) (list (cat "Tradeoff: roi= must be <R.RR>n for priced costs: " roi-s)))
+            ((and (equal prof "o2") (has blo "o2_compile_time") (not has-flip) (f64< gpct-hi mat-pct))
+             (list (cat "Tradeoff: spending o2_compile_time requires runtime.o2_geomean.insns >= " (fmt-f64-2 mat-pct) "% or bonus=flip:")))
+            (t (let ((rp (parse-dec-f64 (sub roi-s 0 (fx- (len roi-s) 1))))) (if (or (not (at rp 0)) (not (fx= (at rp 2) 2)))
+                   (list (cat "Tradeoff: roi= must have 2 decimal places (<R.RR>n): " roi-s))
+                   (let* ((r-cl (at rp 1)) (r-lo (f64/ (f64* mult glo) uhi)) (r-hi (f64/ (f64* mult ghi) ulo))) (cond
+                       ((or (f64< r-cl (f64- r-lo 0.01)) (f64> r-cl (f64+ r-hi 0.01)))
+                        (list (cat "Tradeoff: claimed roi=" roi-s " outside verified rounding interval ["
+                                   (fmt-f64-2 r-lo) "n, " (fmt-f64-2 r-hi) "n]"))) ((f64< r-cl pass-min)
+                        (list (cat "Tradeoff: roi=" roi-s " below pass threshold " (fmt-f64-2 pass-min) "n")))
+                       ((and (equal tier "A") (or (f64< r-cl ta-min) any-d2 saw-w has-bud-raise))
+                        (list (cat "Tradeoff: tier=A requires roi >= " (fmt-f64-2 ta-min) "n, dmult=1, no budget raises, and no waivers")))
+                       ((and saw-w (not (equal tier "C"))) (list "Tradeoff: waived Red-Line metric requires tier=C"))
+                       (t (let ((need-b (or has-bud-raise (equal tier "B") (f64< r-cl ta-min) (and saw-w (f64< r-lo ta-min))
+                                            any-d2 has-flip (pairp bands) (equal prof "o2-paydown"))))
+                            (check-tf-tier-obligations tier subj has-3llm rationales has-flip bands need-b saw-w prof)))))))))))
+  ;; True when any `Tradeoff-Rationale:` line references `subj`.
+  (def- rationale-matches-p ((rs (list str)) (subj str)) -> bool (cond ((null rs) nil) ((s/contains (car rs) subj) t) (t (rationale-matches-p (cdr rs) subj))))
+  ;; Enforces additive Tier B (`Reviewed-By:` 3-LLM + `Tradeoff-Rationale:` referencing `subject=`) and Tier C (`Maintainer-Approval:`) obligations.
+  (def- check-tf-tier-obligations ((tier str) (subj str) (has-3llm bool) (rationales (list str))
+                                   (has-flip bool) (bands (list str)) (need-b bool) (saw-w bool) (prof str)) -> (list str)
+    (let* ((e0 (if (and (equal tier "C") (not saw-w)) (list "Tradeoff: tier=C requires a matching scoped Maintainer-Approval: trailer") nil))
+           (req-b (or need-b (equal tier "B") has-flip (pairp bands) (equal prof "o2-paydown"))) (e1 (if (and req-b (not has-3llm))
+                 (cons "Tradeoff: Tier B obligation requires unanimous 3-LLM Reviewed-By: (0C/0H/0M)" e0) e0))
+           (e2 (if (and req-b (not (rationale-matches-p rationales subj)))
+                 (cons (cat "Tradeoff: Tier B obligation requires Tradeoff-Rationale: referencing subject=" subj) e1) e1))) (reverse e2)))
+  ;; Lowercases ASCII uppercase bytes in `s0` in O(N).
+  (def- ascii-lower-tf ((s0 str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (at s0 i)))
+        (ascii-lower-tf s0 (fx+ i 1) n
+          (strbuf-push-byte! sb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
+  ;; Canonicalizes allowlisted frontier reviewer ID `r` (parity with check_pre_push.aln
+  ;; reviewer-token-bits, resolving neon/opus/sol), returning "" if unknown.
+  (def- canonical-reviewer-id ((r str)) -> str
+    (let* ((tr (s/trim r))
+           (tk (ascii-lower-tf tr 0 (len tr) (strbuf-new (len tr)))))
+      (cond
+        ((mem-str-p tk (list "gemini-4-neon" "neon")) "gemini-4-neon")
+        ((mem-str-p tk (list "claude-opus-5-5" "opus")) "claude-opus-5-5")
+        ((mem-str-p tk (list "gpt-6.2-sol" "sol")) "gpt-6.2-sol")
+        ((mem-str-p tk (list "gemini-4-carbon" "gemini-4-argon" "gemini-3.8-flash"
+                             "claude-opus-5" "claude-opus-4-8" "claude-opus-4-7"
+                             "claude-sonnet-5-5" "claude-sonnet-5" "gpt-6.3-astra"
+                             "gpt-6-luna" "gpt-6.1-sol" "gpt-5.6-sol")) tk)
+        (t ""))))
+  ;; Maps canonical reviewer ID `c` to its designated 3-LLM panel family through
+  ;; the shared `designated-panel-bit` seat rule, or "" when it fills no seat.
+  (def- panel-reviewer-family ((c str)) -> str
+    (let ((b (designated-panel-bit c)))
+      (cond ((fx= b 1) "gemini") ((fx= b 2) "claude") ((fx= b 4) "gpt") (t ""))))
+  ;; Validates comma-separated distinct reviewer list in Perf-Exempt-Confirmed:,
+  ;; returning (vec ok count panel-fam-count canon-rev-list err).
+  (def- validate-confirm-reviewers ((rs (list str)) (seen (map str bool))
+                                    (pfams (map str bool)) (acc (list str))) -> (vec any)
+    (if (null rs)
+      (vec (fx> (map-len seen) 0) (map-len seen) (map-len pfams) (reverse acc) "")
+      (let* ((raw (s/trim (car rs)))
+             (cid (canonical-reviewer-id raw))
+             (pf (panel-reviewer-family cid)))
+        (cond
+          ((fx= (len cid) 0) (vec nil 0 0 nil (cat "unknown reviewer ID: " raw)))
+          ((has seen cid) (vec nil 0 0 nil (cat "duplicate reviewer ID: " raw)))
+          (t (validate-confirm-reviewers (cdr rs) (put seen cid t)
+               (if (fx> (len pf) 0) (put pfams pf t) pfams) (cons cid acc)))))))
+  ;; True when every confirming reviewer in `revs` appears in `rb-set`
+  ;; (fail-closed whenever `has-rb-lines` is true).
+  (def- all-revs-in-rb-p ((revs (list str)) (rb-set (map str bool))
+                          (has-rb-lines bool)) -> bool
+    (cond ((null revs) t)
+          ((not has-rb-lines) t)
+          ((not (has rb-set (car revs))) nil)
+          (t (all-revs-in-rb-p (cdr revs) rb-set has-rb-lines))))
+  ;; Indexes `Perf-Exempt-Confirmed: <target> <reviewers>` lines in O(n), rejecting
+  ;; duplicates and unknown/duplicate reviewer IDs.
+  (def- index-confirms ((cf-lines (list str)) (acc (map str any))) -> (vec any) (if (null cf-lines) (vec t acc "")
+      (let* ((ln (s/trim (car cf-lines))) (sp (string-find ln " " 0))) (if (or (fx<= sp 0) (fx= (len (s/trim (sub ln (fx+ sp 1) (len ln)))) 0))
+          (vec nil acc (cat "malformed Perf-Exempt-Confirmed: (expected <metric|bucket> <reviewers>): " ln))
+          (let* ((tgt (sub ln 0 sp)) (rev (s/trim (sub ln (fx+ sp 1) (len ln))))
+                 (rv (validate-confirm-reviewers (split-str rev ",") (make-map) (make-map) nil)))
+            (cond ((has acc tgt) (vec nil acc (cat "duplicate Perf-Exempt-Confirmed: target: " tgt)))
+                  ((not (at rv 0)) (vec nil acc (cat "Perf-Exempt-Confirmed: " (at rv 4) " in: " ln)))
+                  (t (index-confirms (cdr cf-lines) (put acc tgt (vec (at rv 1) (at rv 2) (at rv 3)))))))))))
+  ;; Checks that every `Perf-Exempt-Confirmed:` target was actually consumed by a `Perf-Exempt:` line on this commit (zero orphan confirmations!).
+  (def- check-orphan-confirms ((cf-map (map str any)) (used (map str bool)) (errs (list str))) -> (list str)
+    (map-fold (lambda ((cur (list str)) (tgt str) (_v any)) -> (list str)
+                (if (has used tgt) cur (cons (cat "orphan Perf-Exempt-Confirmed: for non-exempt target: " tgt) cur))) errs cf-map))
+  ;; Designated 3-LLM panel bit of reviewer token `r`, the AGENTS.md rule shared with `check_pre_push.aln` (case-insensitive): `gemini-4-neon`/`neon` 1,
+  ;; `claude-opus-5-5`/`opus` 2, `gpt-6.2-sol`/`sol` or OpenAI sibling fallback `gpt-6.3-astra`/`gpt-6-luna`/`gpt-6.1-sol` 4, else 0 (`claude-sonnet-5-5`).
+  (def designated-panel-bit ((r str)) -> i64 (let ((tk (string-downcase (s/trim r))))
+      (cond ((mem-str-p tk (list "gemini-4-neon" "neon")) 1) ((mem-str-p tk (list "claude-opus-5-5" "opus")) 2)
+            ((mem-str-p tk (list "gpt-6.2-sol" "sol" "gpt-6.3-astra" "gpt-6-luna" "gpt-6.1-sol")) 4) (t 0))))
+  ;; True when reviewer set `rs` names all three designated panel seats (panel mask 7); a same-family substitute fills no seat.
+  (def designated-panel-p ((rs (map str bool))) -> bool
+    (fx= (map-fold (lambda ((m i64) (r str) (_v bool)) -> i64 (fxor m (designated-panel-bit r))) 0 rs) 7))
+  ;; Tail-recursively adds canonicalized allowlisted reviewer IDs into `acc`.
+  (def- add-rb-tokens ((toks (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null toks)
+      acc
+      (let ((cid (canonical-reviewer-id (car toks))))
+        (add-rb-tokens (cdr toks) (if (fx> (len cid) 0) (put acc cid t) acc)))))
+  ;; Extracts distinct canonicalized allowlisted reviewer IDs from Reviewed-By: lines.
+  (def- extract-rb-reviewers-loop ((rbs (list str)) (acc (map str bool))) -> (map str bool) (if (null rbs) acc
+      (let* ((ln (s/trim (car rbs))) (lp (string-find ln "(" 0)) (lhs (if (fx>= lp 0) (s/trim (sub ln 0 lp)) ln)))
+        (extract-rb-reviewers-loop (cdr rbs) (add-rb-tokens (split-str lhs ",") acc)))))
+  ;; Validates Perf-Exempt: and matching Perf-Exempt-Confirmed: lines, enforcing
+  ;; designated 3-LLM panel families, Reviewed-By membership, and zero orphans.
+  (def- validate-perf-exempts ((pol any) (ex-lines (list str)) (cf-map (map str any))
+                               (rb-set (map str bool)) (has-rb-lines bool)
+                               (valid-ids (map str bool)) (has-3llm bool)
+                               (has-review bool) (need-3 bool) (used (map str bool))
+                               (errs (list str))) -> (list str)
+    (if (null ex-lines) (check-orphan-confirms cf-map used errs) (let* ((ln (s/trim (car ex-lines))) (cp (string-find ln ":" 0))) (if (fx<= cp 0)
+          (validate-perf-exempts pol (cdr ex-lines) cf-map rb-set has-rb-lines valid-ids
+            has-3llm has-review need-3 used
+            (cons (cat "malformed Perf-Exempt: (expected <metric|bucket> <cat>: <detail>): "
+                       ln) errs))
+          (let* ((lhs (s/trim (sub ln 0 cp))) (det (s/trim (sub ln (fx+ cp 1) (len ln)))) (toks (split-str lhs " ")))
+            (if (or (not (fx= (len toks) 2)) (fx= (len det) 0))
+              (validate-perf-exempts pol (cdr ex-lines) cf-map rb-set has-rb-lines
+                valid-ids has-3llm has-review need-3 used
+                (cons (cat "malformed Perf-Exempt: target/category/detail: " ln) errs))
+              (let* ((tgt (car toks)) (catg (nth 1 toks))
+                     (is-bkt (mem-str-p tgt (list "o2_compile_time" "compiler_size"
+                                                  "o2_emitted_size" "peak_rss"
+                                                  "gc_alloc" "runtime_tail")))
+                     (ok-cat (mem-str-p catg (list "section-transfer" "redefinition"
+                                                   "feature" "correctness" "baseline-sync")))
+                     (rule (if is-bkt "" (metric-rule pol tgt)))
+                     (cf-e (if (has cf-map tgt) (get cf-map tgt) nil))
+                     (cf-cnt (if (vecp cf-e) (at cf-e 0) 0))
+                     (cf-pfams (if (vecp cf-e) (at cf-e 1) 0))
+                     (cf-revs (if (vecp cf-e) (at cf-e 2) nil))
+                     (req-3 (or need-3 (equal catg "redefinition")))
+                     (e1 (cond ((not ok-cat) (cons (cat "invalid Perf-Exempt: category: " catg) errs))
+                               ((and is-bkt (not (or (equal catg "feature") (equal catg "correctness"))))
+                                (cons (cat "bucket-level Perf-Exempt: allows only feature|correctness: " ln) errs))
+                               ((and (equal catg "section-transfer") (not (whole-binary-size-metric-p pol tgt)))
+                                (cons (cat "Perf-Exempt: section-transfer is valid only on Rule 2b whole-binary .bytes metrics, not " tgt) errs))
+                               ((and (not is-bkt) (mapp valid-ids) (fx> (map-len valid-ids) 0) (not (has valid-ids tgt)))
+                                (cons (cat "unregistered metric in Perf-Exempt: " tgt) errs)) ((and (not is-bkt) (equal rule "rule6"))
+                                (cons (cat "unknown metric in Perf-Exempt: " tgt) errs)) ((and (not is-bkt) (or (equal rule "rule1") (equal rule "rule2a")))
+                                (cons (cat "non-exemptible Layer 2 Red Line (" rule ") in Perf-Exempt: " tgt) errs)) ((and req-3 (not has-3llm))
+                                (cons (cat "Perf-Exempt: requires unanimous 3-LLM Reviewed-By: " ln) errs)) ((not has-review)
+                                (cons (cat "Perf-Exempt: requires valid Reviewed-By: trailer: " ln) errs)) ((fx= cf-cnt 0)
+                                (cons (cat "Perf-Exempt: requires matching Perf-Exempt-Confirmed: " tgt " <reviewers>") errs))
+                               ((not (all-revs-in-rb-p cf-revs rb-set has-rb-lines))
+                                (cons (cat "Perf-Exempt-Confirmed: reviewer not present in"
+                                           " Reviewed-By: for " tgt) errs))
+                               ((and req-3 (or (fx< cf-cnt 3) (fx< cf-pfams 3)))
+                                (cons (cat "Perf-Exempt: 3-LLM scope requires 3 distinct"
+                                           " designated panel reviewer families in"
+                                           " Perf-Exempt-Confirmed: " tgt) errs))
+                               (t errs))))
+                (validate-perf-exempts pol (cdr ex-lines) cf-map rb-set has-rb-lines
+                  valid-ids has-3llm has-review need-3 (put used tgt t) e1))))))))
+  ;; True when metric `k` is a Rule 2b whole-binary `.bytes` metric eligible for format-verified `section-transfer` alignment padding.
+  (def whole-binary-size-metric-p ((pol any) (k str)) -> bool (and (equal (metric-rule pol k) "rule2b") (s/ends-with k ".bytes")))
+  ;; True when metric `k` is eligible for standalone compiler self-size re-baselining under the 2026-12-20 Maintainer Policy Amendment (`compiler-size-policy:` marker required).
+  (def compiler-self-size-metric-p ((k str)) -> bool (or (equal k "size.src.loc") (equal k "size.compiler.text") (equal k "size.compiler.bytes")))
+  ;; True when f64 `x` is an exact non-negative integer `<= 2^53 - 1`, the range where every integer is exactly representable.
+  (def- exact-count-f64-p ((x f64)) -> bool (and (f64-ok-p x) (f64-ge x 0.0) (f64-le x 9007199254740991.0) (f64= (f64-floor x) x)))
+  ;; Exact inclusive `av <= bv x (1 + eps-bp / 10000)` on non-negative integer counts, evaluated as `(av - bv) x 10000 <= bv x eps-bp`.
+  ;; Generic `*` and `<=` promote to BigInt, so there is no IEEE-754 rounding and no fixnum overflow at any count (`1000 -> 1001` holds at 10 bp).
+  (def int-le-eps-bp-p ((bv i64) (av i64) (eps-bp i64)) -> bool (or (fx<= av bv) (<= (* (- av bv) 10000) (* bv eps-bp))))
+  ;; `int-le-eps-bp-p` over f64 values: exact when both are integral counts `<= 2^53 - 1`, else `av x 10000 <= bv x (10000 + eps-bp)`.
+  (def f64-le-eps-bp-p ((bv f64) (av f64) (eps-bp i64)) -> bool
+    (if (and (exact-count-f64-p bv) (exact-count-f64-p av)) (int-le-eps-bp-p (f64->int bv) (f64->int av) eps-bp)
+      (f64-le (f64* av 10000.0) (f64* bv (f64 (fx+ 10000 eps-bp))))))
+  ;; Strict tagged report lookup: `(vec "ok" n)` only for a fixnum count `0 <= n <= 2^53 - 1` (a JSON integer token), else `(vec "missing" 0)`
+  ;; or `(vec "malformed" 0)`. Every f64 is malformed: Perf-Guard writes counts as JSON integers, and a fraction or exponent token
+  ;; (`1e-400`, `1000.00000000000001`, `1.0`, `-0.0`) decodes to an f64 that may have rounded onto an integer. No sentinel encodes absence.
+  (def report-row ((m any) (k str)) -> (vec any) (if (not (and (mapp m) (has m k))) (vec "missing" 0)
+      (let ((v (get m k))) (if (and (fixnump v) (fx>= v 0) (fx<= v 9007199254740991)) (vec "ok" v) (vec "malformed" 0)))))
+  ;; Amendment row kind of `k`: `insns` (`runtime.*.insns`), `rule3`, `o2` (Rule 5 `o2_compile_time`), or `""` when not compared.
+  (def- csa-row-kind ((pol any) (k str)) -> str (let* ((cl (classify-metric pol k)) (rule (at cl 0)))
+      (cond ((and (s/starts-with k "runtime.") (s/ends-with k ".insns")) "insns") ((equal rule "rule3") "rule3")
+            ((and (equal rule "rule5") (equal (at cl 1) "o2_compile_time")) "o2") (t ""))))
+  ;; Category bit of amendment row kind `kind`: `insns` 1, `rule3` 2, `o2` 4, else 0.
+  (def- csa-kind-bit ((kind str)) -> i64 (cond ((equal kind "insns") 1) ((equal kind "rule3") 2) ((equal kind "o2") 4) (t 0)))
+  ;; Names the required row categories whose bits are clear in `mask`.
+  (def- csa-missing-cats ((mask i64)) -> str
+    (string-join (append (if (fx= (fxand mask 1) 0) (list "runtime.*.insns") nil)
+                         (append (if (fx= (fxand mask 2) 0) (list "Rule 3 -O0/-O1 compile") nil) (if (fx= (fxand mask 4) 0) (list "-O2 compile") nil))) ", "))
+  ;; Checks one comparable row `k`: a required row must be `ok` in both reports, an optional row may be absent but never malformed,
+  ;; and every valid pair (zeros included) must satisfy exact `after <= before` (`o2`: `int-le-eps-bp-p`). Returns `""` or a diagnostic.
+  (def- csa-key-err ((pol any) (k str) (req bool) (before any) (after any)) -> str (let ((kind (csa-row-kind pol k)))
+      (if (fx= (len kind) 0) "" (let* ((b (report-row before k)) (a (report-row after k)) (bs (at b 0)) (hs (at a 0)) (bv (at b 1)) (av (at a 1)))
+          (cond ((and (not (equal bs "ok")) (or req (equal bs "malformed"))) (cat "row " k " is " bs " in base report"))
+                ((and (not (equal hs "ok")) (or req (equal hs "malformed"))) (cat "row " k " is " hs " in head report"))
+                ((or (not (equal bs "ok")) (not (equal hs "ok"))) "")
+                ((if (equal kind "o2") (int-le-eps-bp-p bv av (metric-eps-bp pol k)) (fx<= av bv)) "")
+                (t (cat "row " k " regressed " (str bv) " -> " (str av))))))))
+  ;; First `csa-key-err` diagnostic over every key of map `m` (`req` marks protected-profile rows), or `""`.
+  (def- csa-sweep-err ((pol any) (m any) (req bool) (before any) (after any)) -> str
+    (map-fold (lambda ((e str) (k str) (_v any)) -> str (if (fx> (len e) 0) e (csa-key-err pol k req before after))) "" m))
+  ;; Compiler-size amendment gate: protected host profile `prof` must carry all 3 row categories (category mask 7), each of its runtime,
+  ;; Rule 3, and `o2_compile_time` rows is required in both reports, and every comparable row of either report is compared, zeros included.
+  (def compiler-size-amendment-err ((pol any) (prof any) (before any) (after any)) -> str
+    (let ((mask (if (mapp prof) (map-fold (lambda ((acc i64) (k str) (_v any)) -> i64 (fxor acc (csa-kind-bit (csa-row-kind pol k)))) 0 prof) 0)))
+      (cond ((not (and (mapp before) (mapp after))) "base and head reports must be metric maps")
+            ((not (fx= mask 7)) (cat "protected host profile lacks required amendment rows: " (csa-missing-cats mask)))
+            (t (let* ((e1 (csa-sweep-err pol prof t before after)) (e2 (if (fx> (len e1) 0) e1 (csa-sweep-err pol before nil before after))))
+                 (if (fx> (len e2) 0) e2 (csa-sweep-err pol after nil before after)))))))
+  ;; Single shared priced-raise evidence rule across `check_pre_push.aln` and `check_perf_guard.aln`: true when raising Rule 5 metric `k` (`ov -> nv`, reason `rsn`) requires a `Tradeoff:` trailer or qualifying `Perf-Exempt:` (honors `compiler-size-policy:` on compiler self-size, `o2_compile_time <= +0.10%` noise band, and Layer 3 `o2` normal cap on the other 5 priced buckets!).
+  (def priced-raise-needs-tf-p ((pol any) (k str) (ov i64) (nv i64) (rsn str) (has-tf bool) (ex-idx (map str bool))) -> bool
+    (if (or (not (policy-valid-p pol)) has-tf) nil (let* ((cl (classify-metric pol k)) (rule (at cl 0)) (bkt (at cl 1)))
+        (cond ((not (equal rule "rule5")) nil) ((or (has ex-idx k) (and (fx> (len bkt) 0) (has ex-idx bkt))) nil)
+              ((and (compiler-self-size-metric-p k) (s/contains rsn "compiler-size-policy:")) nil)
+              ((and (equal bkt "o2_compile_time") (fx> ov 0) (int-le-eps-bp-p ov nv 10)) nil)
+              ((and (not (equal bkt "o2_compile_time")) (fx> ov 0)
+                    (let ((cap (profile-cap-pct pol "o2" bkt)))
+                      (and (f64> cap 0.0) (f64-le (f64 nv) (f64* (f64 ov) (f64+ (f64+ 1.0 (f64/ cap 100.0)) 1e-12)))))) nil)
+              (t t)))))
+  ;; Looks up trailer key in `tmap` checking both exact key and lowercase key.
+  (def- get-tmap ((tmap (map str (list str))) (k str) (lk str)) -> (list str) (cond ((has tmap lk) (get tmap lk)) ((has tmap k) (get tmap k)) (t nil)))
+  ;; True when `Reviewed-By:` verdict suffix `rhs` is exact clean `(0C/0H/0M)` or `(0C/0H/0M/<nonneg>L)` (zero C/H/M).
+  (def- clean-rb-verdict-p ((rhs str)) -> bool (let ((s0 (s/trim rhs))) (cond ((equal s0 "(0C/0H/0M)") t)
+            ((and (s/starts-with s0 "(0C/0H/0M/") (s/ends-with s0 "L)")) (car (parse-nonneg-i64 (sub s0 10 (fx- (len s0) 2))))) (t nil))))
+  ;; Strictly extracts reviewers from `Reviewed-By:` lines, failing closed on any line missing a clean `(0C/0H/0M[/NL])` verdict.
+  (def- extract-clean-rb-loop ((rbs (list str)) (acc (map str bool))) -> (pair bool any) (if (null rbs) (cons t acc)
+      (let* ((ln (s/trim (car rbs))) (lp (string-find ln "(" 0))) (if (or (fx<= lp 0) (not (clean-rb-verdict-p (sub ln lp (len ln)))))
+          (cons nil (cat "Reviewed-By: requires clean (0C/0H/0M[/NL]) verdict: " ln)) (let ((lhs (s/trim (sub ln 0 lp))))
+            (extract-clean-rb-loop (cdr rbs) (add-rb-tokens (split-str lhs ",") acc)))))))
+  ;; CLI helper: validates `--perf-exempt`, `--perf-exempt-confirmed`, and clean `(0C/0H/0M[/NL])` `--reviewed-by` lines for `--score-tradeoff` non-advisory mode, rejecting `redefinition`/`section-transfer` as matched-workload Gate 1 bypasses; returns `(vec ok g1-map bkt-map err-msg reb-elig-map has-3llm)`.
+  (def validate-perf-exempts-cli ((pol any) (ex-lines (list str)) (cf-lines (list str)) (rb-lines (list str)) (valid-ids (map str bool))) -> (vec any)
+    (let* ((cf-r (index-confirms cf-lines (make-map))) (rb-r (extract-clean-rb-loop rb-lines (make-map))))
+      (cond ((not (at cf-r 0)) (vec nil (make-map) (make-map) (at cf-r 2) (make-map) nil))
+            ((not (car rb-r)) (vec nil (make-map) (make-map) (cdr rb-r) (make-map) nil)) (t (let* ((rb-set (cdr rb-r)) (has-rev (fx> (map-len rb-set) 0))
+                      (has-3llm (designated-panel-p rb-set))
+                      (errs (validate-perf-exempts pol ex-lines (at cf-r 1) rb-set
+                              (pairp rb-lines) valid-ids has-3llm has-rev nil
+                              (make-map) nil)))
+                 (if (pairp errs) (vec nil (make-map) (make-map) (car errs) (make-map) has-3llm)
+                   (collect-cli-exempt-maps pol ex-lines (make-map) (make-map) (make-map) has-3llm)))))))
+  ;; Splits validated `Perf-Exempt:` lines into `(vec ok g1-map bkt-map err-msg reb-elig-map has-3llm)`, rejecting `redefinition` and `section-transfer` as matched-workload Gate 1 exemptions and marking ONLY metric-scoped non-migration `feature`/`correctness` Rule 5 entries as Debt-Bank rebase eligible.
+  (def- collect-cli-exempt-maps ((pol any) (ls (list str)) (g1 (map str bool)) (bkt (map str bool)) (reb (map str bool)) (has-3llm bool)) -> (vec any)
+    (if (null ls) (vec t g1 bkt "" reb has-3llm) (let* ((ln (s/trim (car ls))) (cp (string-find ln ":" 0))
+             (toks (split-str (s/trim (sub ln 0 cp)) " ")) (tgt (car toks)) (catg (nth 1 toks)))
+        (cond ((or (equal catg "redefinition") (equal catg "section-transfer"))
+               (vec nil g1 bkt (cat "Perf-Exempt: category " catg " cannot waive a matched-workload Gate 1 regression on " tgt) reb has-3llm))
+              ((mem-str-p tgt (list "o2_compile_time" "compiler_size" "o2_emitted_size" "peak_rss" "gc_alloc" "runtime_tail"))
+               (collect-cli-exempt-maps pol (cdr ls) g1 (put bkt tgt t) reb has-3llm)) (t (let* ((rule (metric-rule pol tgt))
+                        (ok-reb (and (equal rule "rule5") (or (equal catg "feature") (equal catg "correctness")))))
+                   (collect-cli-exempt-maps pol (cdr ls) (put g1 tgt t) bkt (if ok-reb (put reb tgt t) reb) has-3llm)))))))
+  ;; Validates all tradeoff & auxiliary performance trailers on one commit (legacy 7-arg wrapper).
+  (def validate-commit-perf-trailers ((pol any) (sha str) (parents (list str)) (tree-sha str)
+                                      (tmap (map str (list str))) (has-3llm bool) (has-review bool)) -> (list str)
+    (validate-commit-perf-trailers-bud pol sha parents tree-sha tmap has-3llm has-review nil (make-map) nil))
+  ;; 9-arg wrapper forwarding to `validate-commit-perf-trailers-bud` with `bud-raised = nil`.
+  (def validate-commit-perf-trailers-ex ((pol any) (sha str) (parents (list str)) (tree-sha str) (tmap (map str (list str))) (has-3llm bool) (has-review bool)
+                                         (need-3 bool) (valid-ids (map str bool))) -> (list str)
+    (validate-commit-perf-trailers-bud pol sha parents tree-sha tmap has-3llm has-review need-3 valid-ids nil))
+  ;; Full per-commit trailer gate: rejects octopus merges (> 2 parents), enforces exact catalog IDs, validates all auxiliary trailers, and enforces additive Tier B obligations on EVERY budget-raising commit (whether `Perf-Budget-Raise:` or replay-detected `bud-raised`).
+  (def validate-commit-perf-trailers-bud ((pol any) (sha str) (parents (list str)) (tree-sha str) (tmap (map str (list str))) (has-3llm bool) (has-review bool)
+                                          (need-3 bool) (valid-ids (map str bool)) (bud-raised bool)) -> (list str) (if (fx> (len parents) 2)
+      (list (cat "commit " sha ": octopus merges (> 2 parents) are rejected fail-closed by Tradeoff Framework"))
+      (let* ((tfs (get-tmap tmap "Tradeoff" "tradeoff")) (rats (get-tmap tmap "Tradeoff-Rationale" "tradeoff-rationale"))
+             (exs (get-tmap tmap "Perf-Exempt" "perf-exempt")) (cfs (get-tmap tmap "Perf-Exempt-Confirmed" "perf-exempt-confirmed"))
+             (pcs (get-tmap tmap "Perf-Policy-Change" "perf-policy-change")) (brs (get-tmap tmap "Perf-Budget-Reconcile" "perf-budget-reconcile"))
+             (pbrs (get-tmap tmap "Perf-Budget-Raise" "perf-budget-raise")) (has-bud-raise (or bud-raised (pairp pbrs)))
+             (rbs (get-tmap tmap "Reviewed-By" "reviewed-by")) (rb-set (extract-rb-reviewers-loop rbs (make-map)))
+             (mas (get-tmap tmap "Maintainer-Approval" "maintainer-approval")) (ma-r (parse-maint-approvals pol mas parents tree-sha (make-map) (make-map)))
+             (e0 (if (not (at ma-r 0)) (list (cat "commit " sha ": " (at ma-r 3))) nil)) (pc-r (parse-perf-policy-changes pcs (make-map)))
+             (e1 (if (not (at pc-r 0)) (cons (cat "commit " sha ": " (at pc-r 2)) e0) e0)) (cf-r (index-confirms cfs (make-map)))
+             (e1b (if (not (at cf-r 0)) (cons (cat "commit " sha ": " (at cf-r 2)) e1) e1)) (e1c (if (and (pairp cfs) (null exs))
+                    (cons (cat "commit " sha ": orphan Perf-Exempt-Confirmed: without matching Perf-Exempt:") e1b) e1b)) (e1d (if (and (pairp rats) (null tfs))
+                    (cons (cat "commit " sha ": orphan Tradeoff-Rationale: without Tradeoff: trailer") e1c) e1c))
+             (e2 (validate-perf-exempts pol exs (at cf-r 1) rb-set (pairp rbs)
+                   valid-ids has-3llm has-review need-3 (make-map) e1d))
+             (br-r (parse-budget-reconciles pol brs parents (make-map)))
+             (e3 (if (not (at br-r 0)) (cons (cat "commit " sha ": " (at br-r 2)) e2) e2)) (e4 (cond ((null tfs) e3) ((pairp (cdr tfs))
+                        (cons (cat "commit " sha ": duplicate Tradeoff: trailers forbidden (at most one per commit)") e3))
+                       (t (let ((terrs (validate-tradeoff-trailer-ex pol (car tfs) parents tree-sha (at ma-r 1) valid-ids has-3llm rats has-bud-raise)))
+                            (prepend-all terrs (cat "commit " sha ": ") e3)))))) (reverse e4)))))

@@ -610,12 +610,10 @@ theorem run_reachable {m : Mut} {s : St} (hs : Reachable m s) :
   induction acts generalizing s with
   | nil => intro s' h; simp [run] at h; subst h; exact hs
   | cons a as ih =>
-    intro s' h
-    simp only [run] at h
+    intro s' h; simp only [run] at h
     split at h
-    · rename_i s1 h1
-      exact ih (Reachable.step hs ⟨a, h1⟩) h
-    · cases h
+    . rename_i s1 h1; exact ih (Reachable.step hs (.intro a h1)) h
+    . cases h
 
 
 /-- Zero UAF: a slab the kernel may still read is ring-owned or quarantined. -/
@@ -674,89 +672,58 @@ theorem inv_stage {s s' : St} {sl : Nat} (hi : Inv s)
     (h : exec .faithful s (.stage sl) = some s') : Inv s' := by
   simp only [exec] at h
   split at h
-  · rename_i hsrc
+  . rename_i hsrc
     cases h
-    have hk : (s.kern sl).live = false := by
-      cases hk : (s.kern sl).live
-      · rfl
-      · rcases hi.uaf sl hk with ⟨t, r, c, hr⟩ | hq <;> rcases hsrc with hs | hs <;> simp_all
     have hfr := hi.fresh s.nextTok (Nat.le_refl _)
-    have hne : ∀ sl' t, s.loc sl' = .actor t → sl' ≠ sl := by
-      intro sl' t h1 h2; subst h2; rcases hsrc with hs | hs <;> simp_all
-    have hner : ∀ sl' t r c, s.loc sl' = .ring t r c → sl' ≠ sl := by
-      intro sl' t r c h1 h2; subst h2; rcases hsrc with hs | hs <;> simp_all
-    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-    · intro x hx
-      by_cases hxs : x = sl
-      · subst hxs; simp_all
-      · simp only [upd, hxs, ite_false]; exact hi.uaf x hx
-    · intro x t r c hx
-      by_cases hxs : x = sl
-      · subst hxs; simp [upd] at hx
-      · simp only [upd, hxs, ite_false] at hx
-        obtain ⟨h1, h2, h3, h4, h5⟩ := hi.ring x t r c hx
-        have htn : t ≠ s.nextTok := by omega
-        simp only [upd, htn, ite_false]
-        exact ⟨h1, h2, by omega, h4, h5⟩
-    · intro x t hx
-      by_cases hxs : x = sl
-      · subst hxs; simp [upd] at hx; subst hx; simp [upd, hfr.2, Att.init]
-      · simp only [upd, hxs, ite_false] at hx
-        obtain ⟨h1, h2, h3, h4⟩ := hi.actor x t hx
-        have htn : t ≠ s.nextTok := by omega
-        simp only [upd, htn, ite_false]
-        exact ⟨h1, h2, by omega, h4⟩
-    · intro t ht
-      by_cases htn : t = s.nextTok
-      · subst htn; simp [upd, Att.init]
-      · simp only [upd, htn, ite_false] at ht ⊢
-        obtain ⟨h1, h2, h3⟩ := hi.unpub t ht
-        refine ⟨h1, h2, fun hl => ?_⟩
-        have ha := h3 hl
-        have : (s.att t).slab ≠ sl := hne _ t ha
-        simp only [this, ite_false]; exact ha
-    · intro t ht
-      by_cases htn : t = s.nextTok
-      · subst htn; simp [upd, Att.init]
-      · simp only [upd, htn, ite_false] at ht ⊢; exact hi.queued t ht
-    · intro t ht
-      dsimp only at ht ⊢
-      have htn : t ≠ s.nextTok := by omega
-      simp only [upd, htn, ite_false]
-      exact hi.fresh t (by omega)
-    · intro t ht
-      by_cases htn : t = s.nextTok
-      · subst htn; simp [upd] at ht
-      · simp only [upd, htn, ite_false] at ht ⊢; exact hi.wPosted t ht
-    · intro t ha hp
-      by_cases htn : t = s.nextTok
-      · subst htn; simp [upd, Att.init] at ha
-      · simp only [upd, htn, ite_false] at ha hp ⊢
-        rcases hi.acqNode t ha hp with ⟨r, c, hr⟩ | ⟨hd, hq⟩
-        · left; refine ⟨r, c, ?_⟩
-          have : (s.att t).slab ≠ sl := hner _ t r c hr
-          simp only [this, ite_false]; exact hr
-        · right; refine ⟨hd, ?_⟩
-          have : (s.att t).slab ≠ sl := by
-            intro he; rw [he] at hq; rcases hsrc with hs | hs <;> simp_all
-          simp only [this, ite_false]; exact hq
-    · intro t v hw hv
-      by_cases htn : t = s.nextTok
-      · subst htn; simp [upd] at hw
-      · simp only [upd, htn, ite_false] at hw ⊢
-        rcases hi.retry t v hw hv with h1 | ⟨h1, h2, h3⟩
-        · exact Or.inl h1
-        · refine Or.inr ⟨h1, h2, fun r c => ?_⟩
-          by_cases he : (s.att t).slab = sl
-          · simp [he]
-          · simp only [he, ite_false]; exact h3 r c
-    · intro t v hw
-      by_cases htn : t = s.nextTok
-      · subst htn; simp [upd] at hw
-      · simp only [upd, htn, ite_false] at hw; exact hi.range t v hw
-    · exact hi.nodup
-    · intro t ht; dsimp only at ht ⊢; have := hi.logged t ht; omega
-  · cases h
+    have hne : forall y t r c, (s.loc y = .ring t r c \/ s.loc y = .actor t \/ s.loc y = .quarantine) ->
+        Not (y = sl) := by
+      intro y t r c h e; subst e; rcases hsrc with h' | h' <;> rw [h'] at h <;> simp at h
+    refine Inv.mk ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ hi.nodup ?_ <;> try dsimp only
+    . intro x hx; dsimp only at hx |-; by_cases e : x = sl
+      . subst e; exfalso; rcases hi.uaf x hx with h | h <;> rcases hsrc with h' | h' <;> simp [h'] at h
+      . rw [upd_other _ _ e]; exact hi.uaf x hx
+    . intro x t r c hx; by_cases e : x = sl
+      . subst e; rw [upd_same] at hx; cases hx
+      . rw [upd_other _ _ e] at hx; have h := hi.ring x t r c hx
+        rw [upd_other _ _ (Nat.ne_of_lt h.2.2.1)]
+        exact And.intro h.1 (And.intro h.2.1 (And.intro (Nat.lt_succ_of_lt h.2.2.1) h.2.2.2))
+    . intro x t hx; by_cases e : x = sl
+      . subst e; rw [upd_same] at hx; cases hx; simp [upd, hfr.2, Att.init]
+      . rw [upd_other _ _ e] at hx; have h := hi.actor x t hx
+        rw [upd_other _ _ (Nat.ne_of_lt h.2.2.1)]
+        exact And.intro h.1 (And.intro h.2.1 (And.intro (Nat.lt_succ_of_lt h.2.2.1) h.2.2.2))
+    . intro t ht; by_cases e : t = s.nextTok
+      . subst e; simp [upd, Att.init]
+      . rw [upd_other _ _ e] at ht |-; have h := hi.unpub t ht
+        refine And.intro h.1 (And.intro h.2.1 fun hl => ?_)
+        have ha := h.2.2 hl
+        rw [upd_other _ _ (hne _ t 0 0 (Or.inr (Or.inl ha)))]; exact ha
+    . intro t ht; by_cases e : t = s.nextTok
+      . subst e; simp [upd, Att.init]
+      . rw [upd_other _ _ e] at ht |-; exact hi.queued t ht
+    . intro t ht
+      rw [upd_other _ _ (by omega)]; exact hi.fresh t (by omega)
+    . intro t ht; by_cases e : t = s.nextTok
+      . subst e; simp [upd] at ht
+      . rw [upd_other _ _ e] at ht |-; exact hi.wPosted t ht
+    . intro t ha hp; by_cases e : t = s.nextTok
+      . subst e; simp [upd, Att.init] at ha
+      . rw [upd_other _ _ e] at ha hp |-
+        by_cases e2 : (s.att t).slab = sl
+        . have h := hi.acqNode t ha hp; rw [e2] at h; rcases hsrc with h' | h' <;> simp [h'] at h
+        . rw [upd_other _ _ e2]; exact hi.acqNode t ha hp
+    . intro t v hw hv; by_cases e : t = s.nextTok
+      . subst e; simp [upd] at hw
+      . rw [upd_other _ _ e] at hw |-
+        refine (hi.retry t v hw hv).imp id fun h => And.intro h.1 (And.intro h.2.1 fun r c => ?_)
+        by_cases he : (s.att t).slab = sl
+        . rw [he, upd_same]; nofun
+        . rw [upd_other _ _ he]; exact h.2.2 r c
+    . intro t v hw; by_cases e : t = s.nextTok
+      . subst e; simp [upd] at hw
+      . rw [upd_other _ _ e] at hw; exact hi.range t v hw
+    . intro t ht; have := hi.logged t ht; omega
+  . cases h
 
 theorem tok_lt {s : St} {t : Nat} (hi : Inv s) (h : (s.att t).w ≠ .idle) : t < s.nextTok := by
   apply Nat.lt_of_not_le; intro hle
@@ -776,83 +743,36 @@ theorem inv_setW {s : St} {t : Nat} {w' : W} (hi : Inv s) (ht : t < s.nextTok)
           ∀ r c, s.loc (s.att t).slab ≠ .ring t r c))
     (hrange : ∀ v, w' = .done v → -4095 ≤ v ∧ v ≤ 65504) :
     Inv (setW s t w') := by
-  have hsame : ∀ x, ((setW s t w').att x).slab = (s.att x).slab ∧
-      ((setW s t w').att x).pub = (s.att x).pub ∧ ((setW s t w').att x).acq = (s.att x).acq ∧
-      ((setW s t w').att x).posted = (s.att x).posted := by
-    intro x; rw [setW_att]; by_cases hx : x = t
-    · subst hx; simp
-    · simp [hx]
-  have hnode : ∀ k r x, NodeOk k r ((setW s t w').att x) ↔ NodeOk k r (s.att x) := by
-    intro k r x
-    obtain ⟨_, _, h3, h4⟩ := hsame x
-    cases k <;> simp only [NodeOk, h3, h4]
-  have hloc : (setW s t w').loc = s.loc := rfl
-  have hkern : (setW s t w').kern = s.kern := rfl
-  have hfl : (setW s t w').freeLog = s.freeLog := rfl
-  have hnt : (setW s t w').nextTok = s.nextTok := rfl
-  have hdisp : (setW s t w').disposed = s.disposed := rfl
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-  · intro x hx; rw [hloc]; rw [hkern] at hx; exact hi.uaf x hx
-  · intro x t' r c hx
-    rw [hloc] at hx
-    obtain ⟨h1, h2, h3, h4, h5⟩ := hi.ring x t' r c hx
-    obtain ⟨g1, g2, _, _⟩ := hsame t'
-    rw [g1, g2, hnt, hfl, hkern, hnode]
-    exact ⟨h1, h2, h3, h4, h5⟩
-  · intro x t' hx
-    rw [hloc] at hx
-    obtain ⟨h1, h2, h3, h4⟩ := hi.actor x t' hx
-    obtain ⟨g1, g2, _, _⟩ := hsame t'
-    rw [g1, g2, hnt, hfl]
-    exact ⟨h1, h2, h3, h4⟩
-  · intro x hx
-    obtain ⟨g1, g2, g3, g4⟩ := hsame x
-    rw [g2] at hx
-    obtain ⟨h1, h2, h3⟩ := hi.unpub x hx
-    rw [g1, g3, g4, hloc]
-    refine ⟨h1, h2, fun hl => h3 ?_⟩
-    rw [setW_att] at hl
-    by_cases hxt : x = t
-    · subst hxt; simp at hl; exact hlive hx hl
-    · simp [hxt] at hl; exact hl
-  · intro x hx
-    obtain ⟨_, g2, _, _⟩ := hsame x
-    rw [g2]
-    rw [setW_att] at hx
-    by_cases hxt : x = t
-    · subst hxt; simp at hx; exact hq hx
-    · simp [hxt] at hx; exact hi.queued x hx
-  · intro x hx
-    rw [hnt] at hx
-    have hxt : x ≠ t := by omega
-    rw [setW_att, hfl]; simp only [hxt, ite_false]
-    exact hi.fresh x hx
-  · intro x hx
-    obtain ⟨_, _, _, g4⟩ := hsame x
-    rw [g4]
-    rw [setW_att] at hx
-    by_cases hxt : x = t
-    · subst hxt; simp at hx; exact hwp hx
-    · simp [hxt] at hx; exact hi.wPosted x hx
-  · intro x ha hp
-    obtain ⟨g1, _, g3, g4⟩ := hsame x
-    rw [g3] at ha; rw [g4] at hp
-    rw [g1, hloc, hdisp]
-    exact hi.acqNode x ha hp
-  · intro x v hx hv
-    obtain ⟨g1, _, g3, g4⟩ := hsame x
-    rw [g1, g3, g4, hloc]
-    rw [setW_att] at hx
-    by_cases hxt : x = t
-    · subst hxt; simp at hx; exact hretry v hx hv
-    · simp [hxt] at hx; exact hi.retry x v hx hv
-  · intro x v hx
-    rw [setW_att] at hx
-    by_cases hxt : x = t
-    · subst hxt; simp at hx; exact hrange v hx
-    · simp [hxt] at hx; exact hi.range x v hx
-  · rw [hfl]; exact hi.nodup
-  · intro x hx; rw [hfl] at hx; rw [hnt]; exact hi.logged x hx
+  have hA : forall x, Not (x = t) -> (setW s t w').att x = s.att x := fun x e => by rw [setW_att]; simp [e]
+  have hT : (setW s t w').att t = { s.att t with w := w' } := by rw [setW_att]; simp
+  refine Inv.mk hi.uaf ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ hi.nodup hi.logged
+  . intro x t' r c hx; by_cases e : t' = t
+    . subst e; rw [hT]; exact hi.ring x t' r c hx
+    . rw [hA t' e]; exact hi.ring x t' r c hx
+  . intro x t' hx; by_cases e : t' = t
+    . subst e; rw [hT]; exact hi.actor x t' hx
+    . rw [hA t' e]; exact hi.actor x t' hx
+  . intro x hx; by_cases e : x = t
+    . subst e; rw [hT] at hx |-; have h := hi.unpub x hx
+      exact And.intro h.1 (And.intro h.2.1 fun hl => h.2.2 (hlive hx hl))
+    . rw [hA x e] at hx |-; exact hi.unpub x hx
+  . intro x hx; by_cases e : x = t
+    . subst e; rw [hT] at hx |-; exact hq hx
+    . rw [hA x e] at hx |-; exact hi.queued x hx
+  . intro x hx
+    rw [hA x fun e => by subst e; exact Nat.lt_irrefl _ (Nat.lt_of_lt_of_le ht hx)]; exact hi.fresh x hx
+  . intro x hx; by_cases e : x = t
+    . subst e; rw [hT] at hx |-; exact hwp hx
+    . rw [hA x e] at hx |-; exact hi.wPosted x hx
+  . intro x ha hp; by_cases e : x = t
+    . subst e; rw [hT] at ha hp |-; exact hi.acqNode x ha hp
+    . rw [hA x e] at ha hp |-; exact hi.acqNode x ha hp
+  . intro x v hx hv; by_cases e : x = t
+    . subst e; rw [hT] at hx |-; exact hretry v hx hv
+    . rw [hA x e] at hx |-; exact hi.retry x v hx hv
+  . intro x v hx; by_cases e : x = t
+    . subst e; rw [hT] at hx; exact hrange v hx
+    . rw [hA x e] at hx; exact hi.range x v hx
 
 theorem live_queued : Live .queued := Or.inl rfl
 theorem live_linked : Live .linked := Or.inr (Or.inl rfl)
@@ -860,44 +780,31 @@ theorem live_linked : Live .linked := Or.inr (Or.inl rfl)
 theorem inv_park {s s' : St} {t : Nat} (hi : Inv s)
     (h : exec .faithful s (.park t) = some s') : Inv s' := by
   simp only [exec] at h
-  split at h
-  · rename_i hc
-    cases h
-    have hq := hi.queued t hc.1
-    exact inv_setW hi (tok_lt hi (by rw [hc.1]; decide)) (by intro h; cases h)
-      (fun _ _ => by rw [hc.1]; exact live_queued)
-      (fun _ => (hi.unpub t hq).2.1) (by intro v h; cases h) (by intro v h; cases h)
-  · cases h
+  split at h <;> cases h
+  rename_i hc
+  exact inv_setW hi (tok_lt hi (by rw [hc.1]; decide)) nofun (fun _ _ => by rw [hc.1]; exact live_queued)
+    (fun _ => (hi.unpub t (hi.queued t hc.1)).2.1) (fun v h => nomatch h) (fun v h => nomatch h)
 
 theorem inv_cancel {s s' : St} {t : Nat} (hi : Inv s)
     (h : exec .faithful s (.cancel t) = some s') : Inv s' := by
   simp only [exec] at h
-  split at h
-  · rename_i hc
-    cases h
-    exact inv_setW hi (tok_lt hi (by rw [hc]; decide)) (by intro h; cases h)
-      (fun _ _ => by rw [hc]; exact live_linked)
-      (fun _ => hi.wPosted t (Or.inl hc)) (by intro v h; cases h) (by intro v h; cases h)
-  · cases h
+  split at h <;> cases h
+  rename_i hc
+  exact inv_setW hi (tok_lt hi (by rw [hc]; decide)) nofun (fun _ _ => by rw [hc]; exact live_linked)
+    (fun _ => hi.wPosted t (Or.inl hc)) (fun v h => nomatch h) (fun v h => nomatch h)
 
 theorem inv_parkFail {s s' : St} {t : Nat} {v : Int} (hi : Inv s)
     (h : exec .faithful s (.parkFail t v) = some s') : Inv s' := by
   simp only [exec] at h
-  split at h
-  · rename_i hc
-    cases h
-    have hq := hi.queued t hc.1
-    obtain ⟨u1, u2, u3⟩ := hi.unpub t hq
-    have hact := u3 (by rw [hc.1]; exact live_queued)
-    refine inv_setW hi (tok_lt hi (by rw [hc.1]; decide)) (by intro h; cases h)
-      (fun _ _ => by rw [hc.1]; exact live_queued) (by intro h; rcases h with h | h <;> cases h)
-      ?_ ?_
-    · intro v' hv _
-      cases hv
-      exact Or.inr ⟨u1, u2, fun r c he => by rw [hact] at he; cases he⟩
-    · intro v' hv; cases hv
-      rcases hc.2 with h | h | h | h <;> subst h <;> decide
-  · cases h
+  split at h <;> cases h
+  rename_i hc
+  have u := hi.unpub t (hi.queued t hc.1)
+  have hact := u.2.2 (by rw [hc.1]; exact live_queued)
+  refine inv_setW hi (tok_lt hi (by rw [hc.1]; decide)) nofun (fun _ _ => by rw [hc.1]; exact live_queued)
+    (fun h => by rcases h with h | h <;> cases h)
+    (fun v' hv _ => by
+      cases hv; exact Or.inr (And.intro u.1 (And.intro u.2.1 fun r c he => by rw [hact] at he; cases he)))
+    (fun v' hv => by cases hv; rcases hc.2 with h | h | h | h <;> subst h <;> decide)
 
 theorem ownedP_of_ring {s : St} {t r c : Nat} (h : s.loc (s.att t).slab = .ring t r c)
     (hr : r = 1 ∨ r = 5) : ownedP s t = true := by
@@ -907,55 +814,44 @@ theorem inv_sweep {s s' : St} {t : Nat} (hi : Inv s)
     (h : exec .faithful s (.sweep t) = some s') : Inv s' := by
   simp only [exec] at h
   split at h
-  · rename_i hc
+  . rename_i hc
     split at h
-    · rename_i hl
+    . rename_i hl
       cases h
-      refine inv_setW hi (tok_lt hi (by rw [hl]; decide)) (by intro h; cases h)
-        (fun _ _ => by rw [hl]; exact live_linked) (by intro h; rcases h with h | h <;> cases h) ?_ ?_
-      · intro v hv hr
-        cases hv
-        have hp := hi.wPosted t (Or.inl hl)
-        cases ho : ownedP s t
-        · right
-          have hacq : (s.att t).acq = false := by
-            cases ha : (s.att t).acq
-            · rfl
-            · exfalso
-              rcases hi.acqNode t ha hp with ⟨r, c, hr'⟩ | ⟨hd, _⟩
-              · obtain ⟨_, _, _, _, hn⟩ := hi.ring _ t r c hr'
-                revert hn
-                cases hk : s.kern (s.att t).slab with
-                | none => simp [NodeOk]
-                | raw => intro hn; rw [ownedP_of_ring hr' (Or.inl hn.1)] at ho; cases ho
-                | acq more ro no =>
-                  intro hn
-                  obtain ⟨_, hro, hrefs⟩ := hn
-                  have hro' : ro = true := hro.2 hp
-                  rcases hrefs with ⟨h1, _⟩ | ⟨_, h2⟩ | ⟨h1, _⟩
-                  · rw [ownedP_of_ring hr' (Or.inl h1)] at ho; cases ho
-                  · rw [hro'] at h2; cases h2
-                  · rw [ownedP_of_ring hr' (Or.inr h1)] at ho; cases ho
-              · rw [hc.2] at hd; cases hd
-          refine ⟨hacq, hp, fun r c hr' => ?_⟩
-          obtain ⟨_, _, _, _, hn⟩ := hi.ring _ t r c hr'
+      refine inv_setW hi (tok_lt hi (by rw [hl]; decide)) nofun (fun _ _ => by rw [hl]; exact live_linked)
+        (fun h => by rcases h with h | h <;> cases h) ?_ (fun v hv => by cases hv; split <;> decide)
+      intro v hv hr
+      cases hv
+      have hp := hi.wPosted t (Or.inl hl)
+      cases ho : ownedP s t
+      . have hnr : forall r c, Not (s.loc (s.att t).slab = .ring t r c) := by
+          intro r c hr'
+          have hn := (hi.ring _ t r c hr').2.2.2.2
           revert hn
           cases hk : s.kern (s.att t).slab with
-          | none => simp [NodeOk]
+          | none => nofun
           | raw => intro hn; rw [ownedP_of_ring hr' (Or.inl hn.1)] at ho; cases ho
-          | acq more ro no => intro hn; rw [hn.1] at hacq; cases hacq
-        · simp [ho, IsRetry] at hr
-      · intro v hv; cases hv; split <;> decide
-    · split at h
-      · rename_i _ hcn
-        cases h
-        refine inv_setW hi (tok_lt hi (by rw [hcn]; decide)) (by intro h; cases h)
-          (fun _ _ => by rw [hcn]; exact Or.inr (Or.inr (Or.inl rfl)))
-          (by intro h; rcases h with h | h <;> cases h) ?_ ?_
-        · intro v hv hr; cases hv; simp [IsRetry] at hr
-        · intro v hv; cases hv; decide
-      · cases h
-  · cases h
+          | acq more ro no =>
+            intro hn
+            rcases hn.2.2 with h1 | h1 | h1
+            . rw [ownedP_of_ring hr' (Or.inl h1.1)] at ho; cases ho
+            . exact nomatch (hn.2.1.mpr hp).symm.trans h1.2
+            . rw [ownedP_of_ring hr' (Or.inr h1.1)] at ho; cases ho
+        have hacq : (s.att t).acq = false := by
+          cases ha : (s.att t).acq
+          . rfl
+          . rcases hi.acqNode t ha hp with h1 | h1
+            . exact h1.elim fun r h => h.elim fun c h => (hnr r c h).elim
+            . exact nomatch hc.2.symm.trans h1.1
+        exact Or.inr (And.intro hacq (And.intro hp hnr))
+      . simp [ho, IsRetry] at hr
+    . split at h <;> cases h
+      rename_i _ hcn
+      refine inv_setW hi (tok_lt hi (by rw [hcn]; decide)) nofun
+        (fun _ _ => by rw [hcn]; exact Or.inr (Or.inr (Or.inl rfl)))
+        (fun h => by rcases h with h | h <;> cases h) (fun v hv hr => by cases hv; simp [IsRetry] at hr)
+        (fun v hv => by cases hv; decide)
+  . cases h
 
 theorem inv_flags {s : St} (hi : Inv s) (p r : Bool) :
     Inv { s with poisoned := p, retiring := r } :=
@@ -964,6 +860,95 @@ theorem inv_flags {s : St} (hi : Inv s) (p r : Bool) :
 
 theorem relLoc_cases (tp : Bool) : relLoc tp = .pool ∨ relLoc tp = .unmapped := by
   cases tp <;> simp [relLoc]
+
+private theorem inv_own {s : St} {sl t r0 c0 : Nat} (hi : Inv s)
+    (ho : s.loc sl = .ring t r0 c0 \/ s.loc sl = .actor t)
+    {Lc : Nat -> Loc} {K : Nat -> Kern} {A : Nat -> Att} {fl : List Nat} {L : Loc} {k : Kern} {a' : Att}
+    (hLs : Lc sl = L) (hKs : K sl = k) (hAs : A t = a')
+    (hLo : forall y, Not (y = sl) -> Lc y = s.loc y) (hKo : forall y, Not (y = sl) -> K y = s.kern y)
+    (hAo : forall x, Not (x = t) -> A x = s.att x)
+    (hslab : a'.slab = sl) (hfl : fl = s.freeLog \/ fl = t :: s.freeLog)
+    (hna : forall x, Not (L = .actor x))
+    (huaf : k.live = true -> (exists t' r c, L = .ring t' r c) \/ L = .quarantine)
+    (hring : forall t' r c, L = .ring t' r c -> t' = t /\ a'.pub = true /\ fl = s.freeLog /\ NodeOk k r a')
+    (hunpub : a'.pub = false -> a'.acq = false /\ a'.posted = none /\ Not (Live a'.w))
+    (hq : a'.w = .queued -> a'.pub = false)
+    (hwp : (a'.w = .linked \/ a'.w = .cancelled) -> a'.posted = none)
+    (hacq : a'.acq = true -> a'.posted = none -> exists r c, L = .ring t r c)
+    (hretry : forall v, a'.w = .done v -> IsRetry v ->
+      (exists res, a'.posted = some res /\ res < 0) \/
+        (a'.acq = false /\ a'.posted = none /\ forall r c, Not (L = .ring t r c)))
+    (hrange : forall v, a'.w = .done v -> -4095 <= v /\ v <= 65504) :
+    Inv { s with loc := Lc, kern := K, att := A, freeLog := fl } := by
+  have o : (s.att t).slab = sl /\ t < s.nextTok := by
+    rcases ho with h | h
+    . exact And.intro (hi.ring sl t r0 c0 h).1 (hi.ring sl t r0 c0 h).2.2.1
+    . exact And.intro (hi.actor sl t h).1 (hi.actor sl t h).2.2.1
+  have o4 : Not (Membership.mem s.freeLog t) := by
+    rcases ho with h | h
+    . exact (hi.ring sl t r0 c0 h).2.2.2.1
+    . exact (hi.actor sl t h).2.2.2
+  have hflx : forall x, Not (x = t) -> Not (Membership.mem s.freeLog x) -> Not (Membership.mem fl x) := by
+    intro x e h; rcases hfl with hf | hf <;> rw [hf] <;> simp [e, h]
+  refine Inv.mk ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ <;> try dsimp only
+  . intro y hy; dsimp only at hy |-; by_cases e : y = sl
+    . subst e; rw [hKs] at hy; rw [hLs]; exact huaf hy
+    . rw [hKo y e] at hy; rw [hLo y e]; exact hi.uaf y hy
+  . intro y t' r c hy; by_cases e : y = sl
+    . subst e; rw [hLs] at hy; have h := hring t' r c hy; rw [h.1] at hy |-
+      rw [hAs, hKs, h.2.2.1]; exact And.intro hslab (And.intro h.2.1 (And.intro o.2 (And.intro o4 h.2.2.2)))
+    . rw [hLo y e] at hy; have h := hi.ring y t' r c hy
+      have ht : Not (t' = t) := fun ee => by subst ee; exact e (h.1.symm.trans o.1)
+      rw [hAo t' ht, hKo y e]
+      exact And.intro h.1 (And.intro h.2.1 (And.intro h.2.2.1 (And.intro (hflx t' ht h.2.2.2.1) h.2.2.2.2)))
+  . intro y t' hy; by_cases e : y = sl
+    . subst e; rw [hLs] at hy; exact absurd hy (hna t')
+    . rw [hLo y e] at hy; have h := hi.actor y t' hy
+      have ht : Not (t' = t) := fun ee => by subst ee; exact e (h.1.symm.trans o.1)
+      rw [hAo t' ht]; exact And.intro h.1 (And.intro h.2.1 (And.intro h.2.2.1 (hflx t' ht h.2.2.2)))
+  . intro x hx; by_cases e : x = t
+    . subst e; rw [hAs] at hx |-; have h := hunpub hx
+      exact And.intro h.1 (And.intro h.2.1 fun hl => absurd hl h.2.2)
+    . rw [hAo x e] at hx |-; have h := hi.unpub x hx
+      refine And.intro h.1 (And.intro h.2.1 fun hl => ?_)
+      have ha := h.2.2 hl
+      by_cases e2 : (s.att x).slab = sl
+      . rw [e2] at ha; rcases ho with h' | h' <;> simp [h', Ne.symm e] at ha
+      . rw [hLo _ e2]; exact ha
+  . intro x hx; by_cases e : x = t
+    . subst e; rw [hAs] at hx |-; exact hq hx
+    . rw [hAo x e] at hx |-; exact hi.queued x hx
+  . intro x hx
+    have e : Not (x = t) := fun ee => by subst ee; exact Nat.lt_irrefl _ (Nat.lt_of_lt_of_le o.2 hx)
+    rw [hAo x e]; exact And.intro (hi.fresh x hx).1 (hflx x e (hi.fresh x hx).2)
+  . intro x hx; by_cases e : x = t
+    . subst e; rw [hAs] at hx |-; exact hwp hx
+    . rw [hAo x e] at hx |-; exact hi.wPosted x hx
+  . intro x ha hp; by_cases e : x = t
+    . subst e; rw [hAs] at ha hp |-; rw [hslab, hLs]; exact Or.inl (hacq ha hp)
+    . rw [hAo x e] at ha hp |-
+      by_cases e2 : (s.att x).slab = sl
+      . have h := hi.acqNode x ha hp; rw [e2] at h; rcases ho with h' | h' <;> simp [h', Ne.symm e] at h
+      . rw [hLo _ e2]; exact hi.acqNode x ha hp
+  . intro x v hx hv; by_cases e : x = t
+    . subst e; rw [hAs] at hx |-; rw [hslab, hLs]; exact hretry v hx hv
+    . rw [hAo x e] at hx |-
+      refine (hi.retry x v hx hv).imp id fun h => And.intro h.1 (And.intro h.2.1 fun r c => ?_)
+      by_cases e2 : (s.att x).slab = sl
+      . rw [e2, hLs]; exact fun hr => e (hring x r c hr).1
+      . rw [hLo _ e2]; exact h.2.2 r c
+  . intro x v hx; by_cases e : x = t
+    . subst e; rw [hAs] at hx; exact hrange v hx
+    . rw [hAo x e] at hx; exact hi.range x v hx
+  . rcases hfl with hf | hf <;> rw [hf]
+    . exact hi.nodup
+    . exact List.nodup_cons.mpr (And.intro o4 hi.nodup)
+  . intro x hx; rcases hfl with hf | hf <;> rw [hf] at hx
+    . exact hi.logged x hx
+    . rcases List.mem_cons.mp hx with h | h
+      . rw [h]; exact o.2
+      . exact hi.logged x h
+
 
 theorem inv_ringUpd {s : St} {sl t r c : Nat} (hi : Inv s) (hl : s.loc sl = .ring t r c)
     (a' : Att) (L : Loc) (k : Kern) (fl : List Nat)
@@ -979,122 +964,23 @@ theorem inv_ringUpd {s : St} {sl t r c : Nat} (hi : Inv s) (hl : s.loc sl = .rin
     (hrange : ∀ v, a'.w = .done v → -4095 ≤ v ∧ v ≤ 65504) :
     Inv { s with loc := upd s.loc sl L, kern := upd s.kern sl k, att := upd s.att t a',
                  freeLog := fl } := by
-  obtain ⟨o1, o2, o3, o4, _⟩ := hi.ring sl t r c hl
-  have hflsub : ∀ x, x ≠ t → (x ∈ fl ↔ x ∈ s.freeLog) := by
-    intro x hx
-    rcases hL with ⟨_, _, _, _, hfl⟩ | ⟨_, _, hfl, _⟩ <;> subst hfl <;> simp [hx]
-  have hLnot : ∀ t', L ≠ .actor t' ∧ L ≠ .quarantine := by
-    intro t'
-    rcases hL with ⟨r', c', hL', _, _⟩ | ⟨hL', _, _, _⟩
-    · subst hL'; exact ⟨by simp, by simp⟩
-    · rcases hL' with h | h <;> subst h <;> exact ⟨by simp, by simp⟩
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-  · intro x hx
-    simp only at hx ⊢
-    by_cases hxs : x = sl
-    · subst hxs
-      rw [upd_same] at hx ⊢
-      rcases hL with ⟨r', c', hL', _, _⟩ | ⟨_, hk, _, _⟩
-      · exact Or.inl ⟨t, r', c', hL'⟩
-      · rw [hk] at hx; cases hx
-    · rw [upd_other _ _ hxs] at hx ⊢; exact hi.uaf x hx
-  · intro x t' r'' c'' hx
-    simp only at hx ⊢
-    by_cases hxs : x = sl
-    · subst hxs
-      rw [upd_same] at hx
-      rcases hL with ⟨r', c', hL', hn, hfl⟩ | ⟨hL', _, _, _⟩
-      · rw [hL'] at hx; cases hx
-        rw [upd_same, upd_same, hfl]
-        exact ⟨hslab, hpub, o3, o4, hn⟩
-      · rcases hL' with h | h <;> rw [h] at hx <;> cases hx
-    · rw [upd_other _ _ hxs] at hx
-      obtain ⟨h1, h2, h3, h4, h5⟩ := hi.ring x t' r'' c'' hx
-      have ht' : t' ≠ t := by intro he; subst he; exact hxs (h1.symm.trans o1)
-      rw [upd_other _ _ ht', upd_other _ _ hxs, hflsub t' ht']
-      exact ⟨h1, h2, h3, h4, h5⟩
-  · intro x t' hx
-    simp only at hx ⊢
-    by_cases hxs : x = sl
-    · subst hxs; rw [upd_same] at hx; exact absurd hx (hLnot t').1
-    · rw [upd_other _ _ hxs] at hx
-      obtain ⟨h1, h2, h3, h4⟩ := hi.actor x t' hx
-      have ht' : t' ≠ t := by intro he; subst he; rw [o2] at h2; cases h2
-      rw [upd_other _ _ ht', hflsub t' ht']
-      exact ⟨h1, h2, h3, h4⟩
-  · intro x hx
-    simp only at hx ⊢
-    by_cases hxt : x = t
-    · subst hxt; rw [upd_same] at hx; rw [hpub] at hx; cases hx
-    · rw [upd_other _ _ hxt] at hx ⊢
-      obtain ⟨h1, h2, h3⟩ := hi.unpub x hx
-      refine ⟨h1, h2, fun hlv => ?_⟩
-      have ha := h3 hlv
-      have hne : (s.att x).slab ≠ sl := by intro he; rw [he, hl] at ha; cases ha
-      rw [upd_other _ _ hne]; exact ha
-  · intro x hx
-    simp only at hx ⊢
-    by_cases hxt : x = t
-    · subst hxt; rw [upd_same] at hx; exact absurd hx hq
-    · rw [upd_other _ _ hxt] at hx ⊢; exact hi.queued x hx
-  · intro x hx
-    simp only at hx ⊢
-    have hxt : x ≠ t := by omega
-    rw [upd_other _ _ hxt, hflsub x hxt]
-    exact hi.fresh x hx
-  · intro x hx
-    simp only at hx ⊢
-    by_cases hxt : x = t
-    · subst hxt; rw [upd_same] at hx ⊢; exact hwp hx
-    · rw [upd_other _ _ hxt] at hx ⊢; exact hi.wPosted x hx
-  · intro x ha hp
-    simp only at ha hp ⊢
-    by_cases hxt : x = t
-    · subst hxt
-      rw [upd_same] at ha hp ⊢
-      rcases hL with ⟨r', c', hL', _, _⟩ | ⟨_, _, _, hn⟩
-      · left; refine ⟨r', c', ?_⟩; rw [hslab, upd_same, hL']
-      · exact absurd ⟨ha, hp⟩ hn
-    · rw [upd_other _ _ hxt] at ha hp ⊢
-      rcases hi.acqNode x ha hp with ⟨r2, c2, hr2⟩ | ⟨hd, hq2⟩
-      · have hne : (s.att x).slab ≠ sl := by
-          intro he; rw [he, hl] at hr2; cases hr2; exact hxt rfl
-        left; exact ⟨r2, c2, by rw [upd_other _ _ hne]; exact hr2⟩
-      · have hne : (s.att x).slab ≠ sl := by intro he; rw [he, hl] at hq2; cases hq2
-        right; exact ⟨hd, by rw [upd_other _ _ hne]; exact hq2⟩
-  · intro x v hx hv
-    simp only at hx ⊢
-    by_cases hxt : x = t
-    · subst hxt
-      rw [upd_same] at hx ⊢
-      rw [hslab, upd_same]
-      exact hretry v hx hv
-    · rw [upd_other _ _ hxt] at hx ⊢
-      rcases hi.retry x v hx hv with h1 | ⟨h1, h2, h3⟩
-      · exact Or.inl h1
-      · refine Or.inr ⟨h1, h2, fun r2 c2 => ?_⟩
-        by_cases hne : (s.att x).slab = sl
-        · rw [hne, upd_same]
-          rcases hL with ⟨r', c', hL', _, _⟩ | ⟨hL', _, _, _⟩
-          · rw [hL']; intro he; cases he; exact hxt rfl
-          · rcases hL' with h | h <;> rw [h] <;> simp
-        · rw [upd_other _ _ hne]; exact h3 r2 c2
-  · intro x v hx
-    simp only at hx
-    by_cases hxt : x = t
-    · subst hxt; rw [upd_same] at hx; exact hrange v hx
-    · rw [upd_other _ _ hxt] at hx; exact hi.range x v hx
-  · simp only
-    rcases hL with ⟨_, _, _, _, hfl⟩ | ⟨_, _, hfl, _⟩ <;> subst hfl
-    · exact hi.nodup
-    · exact List.nodup_cons.mpr ⟨o4, hi.nodup⟩
-  · intro x hx
-    simp only at hx ⊢
-    rcases hL with ⟨_, _, _, _, hfl⟩ | ⟨_, _, hfl, _⟩ <;> subst hfl
-    · exact hi.logged x hx
-    · rcases List.mem_cons.mp hx with h | h
-      · subst h; exact o3
-      · exact hi.logged x h
+  have own := inv_own (Lc := upd s.loc sl L) (K := upd s.kern sl k) (A := upd s.att t a') (fl := fl) hi
+    (Or.inl hl) (upd_same _ _ _) (upd_same _ _ _) (upd_same _ _ _)
+    (fun _ e => upd_other _ _ e) (fun _ e => upd_other _ _ e) (fun _ e => upd_other _ _ e) hslab
+    (hunpub := fun hp => nomatch hpub.symm.trans hp) (hq := fun h => absurd h hq) (hwp := hwp)
+    (hretry := hretry) (hrange := hrange)
+  rcases hL with h | h
+  . cases h with
+    | intro r' h => cases h with
+      | intro c' h =>
+        have e := h.1; subst e
+        exact own (Or.inl h.2.2) (fun _ => nofun) (fun _ => Or.inl (.intro t (.intro r' (.intro c' rfl))))
+          (fun _ _ _ he => by cases he; exact And.intro rfl (And.intro hpub (And.intro h.2.2 h.2.1)))
+          (fun _ _ => .intro r' (.intro c' rfl))
+  . have hr : forall x r c, Not (L = .actor x) /\ Not (L = .ring x r c) := fun _ _ _ =>
+      by rcases h.1 with e | e <;> rw [e] <;> exact And.intro nofun nofun
+    exact own (Or.inr h.2.2.1) (fun x => (hr x 0 0).1) (fun hk => nomatch h.2.1.symm.trans hk)
+      (fun _ _ _ he => absurd he (hr _ _ _).2) (fun ha hp => absurd (And.intro ha hp) h.2.2.2)
 
 theorem upd_self {α β : Type} [DecidableEq α] (f : α → β) (a : α) : upd f a (f a) = f := by
   funext x; by_cases h : x = a
@@ -1136,66 +1022,6 @@ theorem same_conds {s : St} {sl t r c : Nat} (hi : Inv s) (hl : s.loc sl = .ring
     · exact Or.inl h1
     · exact absurd (by rw [o1]; exact hl) (h3 r c)
 
-theorem inv_notif {s s' : St} {sl : Nat} {res : Int} {tp : Bool} (hi : Inv s)
-    (h : exec .faithful s (.notif sl res tp) = some s') : Inv s' := by
-  unfold exec at h
-  cases hl : s.loc sl with
-  | ring t r c =>
-    cases hk : s.kern sl with
-    | acq more ro no =>
-      cases no with
-      | true =>
-        simp only [hl, hk] at h
-        split at h
-        · cases h
-          obtain ⟨o1, o2, _, _, hn⟩ := hi.ring sl t r c hl
-          rw [hk] at hn
-          obtain ⟨ha, hro, hrefs⟩ := hn
-          have hrefs' : (r = 1 ∧ ro = true ∧ more = true) ∨ (r = 2 ∧ ro = false) := by
-            rcases hrefs with ⟨h1, h2, h3⟩ | ⟨h1, h2⟩ | ⟨_, _, h3⟩
-            · exact Or.inl ⟨h1, h2, h3 rfl⟩
-            · exact Or.inr ⟨h1, h2⟩
-            · cases h3
-          by_cases hh : s.retiring = true ∧ s.hide = true
-          · rw [zc_notif_hidden hh]
-            obtain ⟨c1, c2, c3, c4⟩ := same_conds hi hl (.ring t r c)
-            have e : setNode .faithful s sl t c ⟨none, res⟩ (.acq more ro false) tp =
-                { s with loc := upd s.loc sl (.ring t r c), kern := upd s.kern sl (.acq more ro false),
-                         att := upd s.att t (s.att t), freeLog := s.freeLog } := by
-              simp only [setNode, upd_self]; rw [← hl, upd_self]
-            rw [e]
-            refine inv_ringUpd hi hl (s.att t) _ _ _ o1 o2 (Or.inl ⟨r, c, rfl, ?_, rfl⟩) c1 c2 c3 c4
-            refine ⟨ha, hro, ?_⟩
-            rcases hrefs' with ⟨h1, h2, h3⟩ | ⟨h1, h2⟩
-            · exact Or.inl ⟨h1, h2, fun _ => h3⟩
-            · exact Or.inr (Or.inl ⟨h1, h2⟩)
-          · rw [zc_notif_vis hh]
-            rcases hrefs' with ⟨h1, h2, h3⟩ | ⟨h1, h2⟩
-            · subst h1
-              obtain ⟨c1, c2, c3, c4⟩ := same_conds hi hl (.ring t 5 c)
-              have e : setNode .faithful s sl t c ⟨some ((1 &&& 1) ||| 4), res⟩ (.acq more ro false) tp =
-                  { s with loc := upd s.loc sl (.ring t 5 c), kern := upd s.kern sl (.acq more ro false),
-                           att := upd s.att t (s.att t), freeLog := s.freeLog } := by
-                simp [setNode, keeps, upd_self]
-              rw [e]
-              refine inv_ringUpd hi hl (s.att t) _ _ _ o1 o2 (Or.inl ⟨5, c, rfl, ?_, rfl⟩) c1 c2 c3 c4
-              exact ⟨ha, hro, Or.inr (Or.inr ⟨rfl, h2, rfl⟩)⟩
-            · subst h1
-              obtain ⟨c1, c2, c3, c4⟩ := same_conds hi hl (relLoc tp)
-              have e : setNode .faithful s sl t c ⟨some ((2 &&& 1) ||| 4), res⟩ (.acq more ro false) tp =
-                  { s with loc := upd s.loc sl (relLoc tp), kern := upd s.kern sl (.acq more ro false),
-                           att := upd s.att t (s.att t), freeLog := t :: s.freeLog } := by
-                simp [setNode, keeps, upd_self]
-              rw [e]
-              refine inv_ringUpd hi hl (s.att t) _ _ _ o1 o2
-                (Or.inr ⟨relLoc_cases tp, by simp [Kern.live, h2], rfl, ?_⟩) c1 c2 c3 c4
-              intro ⟨_, hp⟩; have := hro.mpr hp; rw [h2] at this; cases this
-        · cases h
-      | false => simp [hl, hk] at h
-    | none => simp [hl, hk] at h
-    | raw => simp [hl, hk] at h
-  | _ => simp [hl] at h
-
 theorem setNode_release {m : Mut} {s : St} {sl t c r' : Nat} {o : ZcOut} {k : Kern} {tp : Bool}
     (ho : o.refs = some r') (hk : keeps m r' = false) :
     setNode m s sl t c o k tp =
@@ -1210,76 +1036,97 @@ theorem setNode_keep {m : Mut} {s : St} {sl t c r' : Nat} {o : ZcOut} {k : Kern}
                att := upd s.att t (s.att t), freeLog := s.freeLog } := by
   simp [setNode, ho, hk, upd_self]
 
+theorem inv_notif {s s' : St} {sl : Nat} {res : Int} {tp : Bool} (hi : Inv s)
+    (h : exec .faithful s (.notif sl res tp) = some s') : Inv s' := by
+  simp only [exec] at h
+  split at h
+  . rename_i t r c more ro hl hk
+    split at h <;> cases h
+    have o := hi.ring sl t r c hl
+    have hn := o.2.2.2.2; rw [hk] at hn
+    have hrefs : (r = 1 /\ ro = true /\ more = true) \/ (r = 2 /\ ro = false) := by
+      rcases hn.2.2 with h1 | h1 | h1
+      . exact Or.inl (And.intro h1.1 (And.intro h1.2.1 (h1.2.2 rfl)))
+      . exact Or.inr h1
+      . exact nomatch h1.2.2
+    by_cases hh : s.retiring = true /\ s.hide = true
+    . rw [zc_notif_hidden hh]
+      have q := same_conds hi hl (.ring t r c)
+      have e : setNode .faithful s sl t c (ZcOut.mk none res) (.acq more ro false) tp =
+          { s with loc := upd s.loc sl (.ring t r c), kern := upd s.kern sl (.acq more ro false),
+                   att := upd s.att t (s.att t), freeLog := s.freeLog } := by
+        simp only [setNode, upd_self]; rw [<- hl, upd_self]
+      rw [e]
+      refine inv_ringUpd hi hl (s.att t) _ _ _ o.1 o.2.1 (Or.inl (.intro r (.intro c (And.intro rfl
+        (And.intro (And.intro hn.1 (And.intro hn.2.1 ?_)) rfl))))) q.1 q.2.1 q.2.2.1 q.2.2.2
+      rcases hrefs with h1 | h1
+      . exact Or.inl (And.intro h1.1 (And.intro h1.2.1 fun _ => h1.2.2))
+      . exact Or.inr (Or.inl h1)
+    . rw [zc_notif_vis hh]
+      rcases hrefs with h1 | h1 <;> rw [h1.1]
+      . have q := same_conds hi hl (.ring t 5 c)
+        rw [setNode_keep (r' := 5) rfl rfl]
+        exact inv_ringUpd hi hl (s.att t) _ _ _ o.1 o.2.1 (Or.inl (.intro 5 (.intro c (And.intro rfl
+          (And.intro (And.intro hn.1 (And.intro hn.2.1 (Or.inr (Or.inr (And.intro rfl (And.intro h1.2.1 rfl))))))
+            rfl))))) q.1 q.2.1 q.2.2.1 q.2.2.2
+      . have q := same_conds hi hl (relLoc tp)
+        rw [setNode_release (r' := 4) rfl rfl]
+        exact inv_ringUpd hi hl (s.att t) _ _ _ o.1 o.2.1 (Or.inr (And.intro (relLoc_cases tp)
+          (And.intro (by simp [Kern.live, h1.2]) (And.intro rfl fun hh =>
+            nomatch h1.2.symm.trans (hn.2.1.mpr hh.2))))) q.1 q.2.1 q.2.2.1 q.2.2.2
+  . cases h
+
 theorem inv_discard {s s' : St} {sl : Nat} {tp : Bool} (hi : Inv s)
     (h : exec .faithful s (.discardSq sl tp) = some s') : Inv s' := by
-  unfold exec at h
-  cases hl : s.loc sl with
-  | ring t r c =>
-    cases hk : s.kern sl with
-    | raw =>
-      simp only [hl, hk] at h
-      split at h
-      · cases h
-        obtain ⟨o1, o2, _, _, hn⟩ := hi.ring sl t r c hl
-        rw [hk] at hn
-        obtain ⟨_, ha, _⟩ := hn
-        rw [setNode_release (zc_discard _ _ _ _ _) (by decide)]
-        obtain ⟨c1, c2, c3, c4⟩ := same_conds hi hl (relLoc tp)
-        refine inv_ringUpd hi hl (s.att t) _ _ _ o1 o2
-          (Or.inr ⟨relLoc_cases tp, rfl, rfl, ?_⟩) c1 c2 c3 c4
-        intro ⟨ha', _⟩; rw [ha] at ha'; cases ha'
-      · cases h
-    | none => simp [hl, hk] at h
-    | acq _ _ _ => simp [hl, hk] at h
-  | _ => simp [hl] at h
+  simp only [exec] at h
+  split at h
+  . rename_i t r c hl hk
+    split at h <;> cases h
+    have o := hi.ring sl t r c hl
+    have hn := o.2.2.2.2; rw [hk] at hn
+    rw [setNode_release (zc_discard _ _ _ _ _) (by decide)]
+    have q := same_conds hi hl (relLoc tp)
+    exact inv_ringUpd hi hl (s.att t) _ _ _ o.1 o.2.1 (Or.inr (And.intro (relLoc_cases tp) (And.intro rfl
+      (And.intro rfl fun hh => nomatch hn.2.1.symm.trans hh.1)))) q.1 q.2.1 q.2.2.1 q.2.2.2
+  . cases h
 
 theorem inv_cancelWrite {s s' : St} {sl : Nat} (hi : Inv s)
     (h : exec .faithful s (.cancelWrite sl) = some s') : Inv s' := by
-  unfold exec at h
-  cases hl : s.loc sl with
-  | ring t r c =>
-    simp only [hl] at h
-    split at h
-    · cases h
-      obtain ⟨o1, o2, _, _, hn⟩ := hi.ring sl t r c hl
-      obtain ⟨c1, c2, c3, c4⟩ := same_conds hi hl (.ring t r 1)
-      have e : ({ s with loc := upd s.loc sl (.ring t r 1) } : St) =
-          { s with loc := upd s.loc sl (.ring t r 1), kern := upd s.kern sl (s.kern sl),
-                   att := upd s.att t (s.att t), freeLog := s.freeLog } := by
-        simp only [upd_self]
-      rw [e]
-      exact inv_ringUpd hi hl (s.att t) _ _ _ o1 o2 (Or.inl ⟨r, 1, rfl, hn, rfl⟩) c1 c2 c3 c4
-    · cases h
-  | _ => simp [hl] at h
+  simp only [exec] at h
+  split at h
+  . rename_i t r c hl
+    split at h <;> cases h
+    have o := hi.ring sl t r c hl
+    have q := same_conds hi hl (.ring t r 1)
+    have e : ({ s with loc := upd s.loc sl (.ring t r 1) } : St) =
+        { s with loc := upd s.loc sl (.ring t r 1), kern := upd s.kern sl (s.kern sl),
+                 att := upd s.att t (s.att t), freeLog := s.freeLog } := by
+      simp only [upd_self]
+    rw [e]
+    exact inv_ringUpd hi hl (s.att t) _ _ _ o.1 o.2.1
+      (Or.inl (.intro r (.intro 1 (And.intro rfl (And.intro o.2.2.2.2 rfl))))) q.1 q.2.1 q.2.2.1 q.2.2.2
+  . cases h
 
 theorem inv_acquire {s s' : St} {sl : Nat} {more : Bool} (hi : Inv s)
     (h : exec .faithful s (.acquire sl more) = some s') : Inv s' := by
-  unfold exec at h
-  cases hl : s.loc sl with
-  | ring t r c =>
-    cases hk : s.kern sl with
-    | raw =>
-      simp only [hl, hk] at h
-      cases h
-      obtain ⟨o1, o2, _, _, hn⟩ := hi.ring sl t r c hl
-      rw [hk] at hn
-      obtain ⟨hr1, _, hp⟩ := hn
-      obtain ⟨c1, c2, c3, c4⟩ := same_conds hi hl (.ring t r c)
-      have e : ({ s with kern := upd s.kern sl (.acq more true more),
-                         att := upd s.att t { s.att t with acq := true } } : St) =
-          { s with loc := upd s.loc sl (.ring t r c), kern := upd s.kern sl (.acq more true more),
-                   att := upd s.att t { s.att t with acq := true }, freeLog := s.freeLog } := by
-        rw [← hl, upd_self]
-      rw [e]
-      refine inv_ringUpd hi hl { s.att t with acq := true } _ _ _ o1 o2
-        (Or.inl ⟨r, c, rfl, ⟨rfl, by simp [hp], Or.inl ⟨hr1, rfl, id⟩⟩, rfl⟩) c1 c2 ?_ c4
-      intro v hv hrr
-      rcases c3 v hv hrr with h1 | ⟨_, _, h3⟩
-      · exact Or.inl h1
-      · exact absurd rfl (h3 r c)
-    | none => simp [hl, hk] at h
-    | acq _ _ _ => simp [hl, hk] at h
-  | _ => simp [hl] at h
+  simp only [exec] at h
+  split at h
+  . rename_i t r c hl hk
+    cases h
+    have o := hi.ring sl t r c hl
+    have hn := o.2.2.2.2; rw [hk] at hn
+    have q := same_conds hi hl (.ring t r c)
+    have e : ({ s with kern := upd s.kern sl (.acq more true more),
+                       att := upd s.att t { s.att t with acq := true } } : St) =
+        { s with loc := upd s.loc sl (.ring t r c), kern := upd s.kern sl (.acq more true more),
+                 att := upd s.att t { s.att t with acq := true }, freeLog := s.freeLog } := by
+      rw [<- hl, upd_self]
+    rw [e]
+    exact inv_ringUpd hi hl { s.att t with acq := true } _ _ _ o.1 o.2.1
+      (Or.inl (.intro r (.intro c (And.intro rfl (And.intro (And.intro rfl (And.intro (by simp [hn.2.2])
+        (Or.inl (And.intro hn.1 (And.intro rfl id))))) rfl))))) q.1 q.2.1
+      (fun v hv hrr => (q.2.2.1 v hv hrr).elim Or.inl fun h3 => absurd rfl (h3.2.2 r c)) q.2.2.2
+  . cases h
 
 theorem deliver_done {w : W} {rc v : Int} (h : deliver w rc = .done v) :
     (w = .linked ∧ v = rc) ∨ (w = .cancelled ∧ v = (if rc ≤ 0 then -125 else rc)) ∨ w = .done v := by
@@ -1291,96 +1138,63 @@ theorem deliver_ne {w : W} {rc : Int} (hq : w ≠ .queued) :
 
 theorem inv_result {s s' : St} {sl : Nat} {res : Int} {tp : Bool} (hi : Inv s)
     (h : exec .faithful s (.result sl res tp) = some s') : Inv s' := by
-  unfold exec at h
-  cases hl : s.loc sl with
-  | ring t r c =>
-    cases hk : s.kern sl with
-    | acq more ro no =>
-      cases ro with
-      | true =>
-        simp only [hl, hk] at h
-        split at h
-        · rename_i hcond
-          cases h
-          obtain ⟨o1, o2, _, _, hn⟩ := hi.ring sl t r c hl
-          rw [hk] at hn
-          obtain ⟨ha, hro, hrefs⟩ := hn
-          have hp : (s.att t).posted = none := hro.mp rfl
-          have hrefs' : (r = 1 ∧ (no = true → more = true)) ∨ (r = 5 ∧ no = false) := by
-            rcases hrefs with ⟨h1, _, h3⟩ | ⟨_, h2⟩ | ⟨h1, _, h3⟩
-            · exact Or.inl ⟨h1, h3⟩
-            · cases h2
-            · exact Or.inr ⟨h1, h3⟩
-          obtain ⟨c1, c2, c3, c4⟩ := same_conds hi hl (.ring t r c)
-          rw [zc_result_faithful]
-          generalize hrc : (if s.retiring = true ∧ res = -125 ∧ c = 1 then -1000 else res) = rc
-          have hrc' : rc = -1000 ∨ rc = res := by
-            rw [← hrc]; split
-            · exact Or.inl rfl
-            · exact Or.inr rfl
-          have hrcneg : rc = -1000 → res < 0 ∨ res = -1000 := by
-            intro h1; rw [← hrc] at h1; split at h1
-            · rename_i hh; exact Or.inl (by rw [hh.2.1]; decide)
-            · exact Or.inr h1
-          let a' : Att := { s.att t with posted := some res, w := deliver (s.att t).w rc }
-          obtain ⟨d1, d2, d3⟩ := deliver_ne (rc := rc) c1
-          have hwp' : (a'.w = .linked ∨ a'.w = .cancelled) → a'.posted = none := by
-            intro hh; rcases hh with hh | hh
-            · exact absurd hh d2
-            · exact absurd hh d3
-          have hretry' : ∀ L : Loc, ∀ v, a'.w = .done v → IsRetry v →
-              (∃ res', a'.posted = some res' ∧ res' < 0) ∨
-                (a'.acq = false ∧ a'.posted = none ∧ ∀ r c, L ≠ .ring t r c) := by
-            intro L v hv hr
-            left
-            refine ⟨res, rfl, ?_⟩
-            rcases deliver_done hv with ⟨_, hv'⟩ | ⟨_, hv'⟩ | hv'
-            · subst hv'
-              rcases hrc' with h1 | h1
-              · rcases hrcneg h1 with h2 | h2
-                · exact h2
-                · rw [h2]; decide
-              · subst h1; unfold IsRetry at hr; omega
-            · subst hv'
-              split at hr
-              · unfold IsRetry at hr; omega
-              · unfold IsRetry at hr; omega
-            · rcases hi.retry t v hv' hr with ⟨r0, hr0, _⟩ | ⟨ha0, _, _⟩
-              · rw [hp] at hr0; cases hr0
-              · rw [ha] at ha0; cases ha0
-          have hrange' : ∀ v, a'.w = .done v → -4095 ≤ v ∧ v ≤ 65504 := by
-            intro v hv
-            rcases deliver_done hv with ⟨_, hv'⟩ | ⟨_, hv'⟩ | hv'
-            · subst hv'; rcases hrc' with h1 | h1 <;> subst h1 <;> omega
-            · subst hv'; split
-              · decide
-              · rcases hrc' with h1 | h1 <;> subst h1 <;> omega
-            · exact hi.range t v hv'
-          rcases hrefs' with ⟨h1, h2⟩ | ⟨h1, h2⟩
-          · subst h1
-            cases hm : more
-            · rw [setNode_release (r' := 0) (by simp) (by decide), upd_self]
-              have hno : no = false := by
-                cases no
-                · rfl
-                · rw [h2 rfl] at hm; cases hm
-              exact inv_ringUpd hi hl a' _ _ _ o1 o2
-                (Or.inr ⟨relLoc_cases tp, by simp [Kern.live, hno], rfl, by simp [a']⟩)
-                (by exact d1) hwp' (hretry' _) hrange'
-            · rw [setNode_keep (r' := 2) (by simp) (by decide), upd_self]
-              exact inv_ringUpd hi hl a' _ _ _ o1 o2
-                (Or.inl ⟨2, c, rfl, ⟨ha, by simp [a'], Or.inr (Or.inl ⟨rfl, rfl⟩)⟩, rfl⟩)
-                (by exact d1) hwp' (hretry' _) hrange'
-          · subst h1
-            rw [setNode_release (r' := 0) (by simp) (by decide), upd_self]
-            exact inv_ringUpd hi hl a' _ _ _ o1 o2
-              (Or.inr ⟨relLoc_cases tp, by simp [Kern.live, h2], rfl, by simp [a']⟩)
-              (by exact d1) hwp' (hretry' _) hrange'
-        · cases h
-      | false => simp [hl, hk] at h
-    | none => simp [hl, hk] at h
-    | raw => simp [hl, hk] at h
-  | _ => simp [hl] at h
+  simp only [exec] at h
+  split at h
+  . rename_i t r c more no hl hk
+    split at h <;> cases h
+    rename_i hcond
+    have o := hi.ring sl t r c hl
+    have hn := o.2.2.2.2; rw [hk] at hn
+    have hp : (s.att t).posted = none := hn.2.1.mp rfl
+    have hrefs : (r = 1 /\ (no = true -> more = true)) \/ (r = 5 /\ no = false) := by
+      rcases hn.2.2 with h1 | h1 | h1
+      . exact Or.inl (And.intro h1.1 h1.2.2)
+      . exact nomatch h1.2
+      . exact Or.inr (And.intro h1.1 h1.2.2)
+    have q := same_conds hi hl (.ring t r c)
+    rw [zc_result_faithful]
+    generalize hrc : (if s.retiring = true /\ res = -125 /\ c = 1 then -1000 else res) = rc
+    have hres : rc = res \/ (rc = -1000 /\ res < 0) := by
+      rw [<- hrc]; split
+      . rename_i hh; exact Or.inr (And.intro rfl (by rw [hh.2.1]; decide))
+      . exact Or.inl rfl
+    have hb := hcond.2
+    let a' : Att := { s.att t with posted := some res, w := deliver (s.att t).w rc }
+    have d := deliver_ne (rc := rc) q.1
+    have hwp' : (a'.w = .linked \/ a'.w = .cancelled) -> a'.posted = none := fun hh =>
+      hh.elim (fun e => absurd e d.2.1) fun e => absurd e d.2.2
+    have hretry' : forall L : Loc, forall v, a'.w = .done v -> IsRetry v ->
+        (exists res', a'.posted = some res' /\ res' < 0) \/
+          (a'.acq = false /\ a'.posted = none /\ forall r c, Not (L = .ring t r c)) := by
+      intro L v hv hr; refine Or.inl (.intro res (And.intro rfl ?_)); unfold IsRetry at hr
+      rcases deliver_done hv with h1 | h1 | h1
+      . rw [h1.2] at hr; omega
+      . rw [h1.2] at hr; split at hr <;> omega
+      . exact False.elim ((hi.retry t v h1 hr).elim (fun h2 => h2.elim fun _ h3 => nomatch hp.symm.trans h3.1)
+          fun h2 => nomatch hn.1.symm.trans h2.1)
+    have hrange' : forall v, a'.w = .done v -> -4095 <= v /\ v <= 65504 := by
+      intro v hv
+      rcases deliver_done hv with h1 | h1 | h1
+      . rw [h1.2]; omega
+      . rw [h1.2]; split <;> omega
+      . exact hi.range t v h1
+    have hrel : no = false -> Inv (setNode .faithful { s with att := upd s.att t a' } sl t c
+        (ZcOut.mk (some 0) rc) (.acq more false no) tp) := fun hno => by
+      rw [setNode_release (r' := 0) rfl (by decide), upd_self]
+      exact inv_ringUpd hi hl a' _ _ _ o.1 o.2.1
+        (Or.inr (And.intro (relLoc_cases tp) (And.intro (by simp [Kern.live, hno]) (And.intro rfl (by simp [a'])))))
+        d.1 hwp' (hretry' _) hrange'
+    rcases hrefs with h1 | h1 <;> rw [h1.1]
+    . cases hm : more
+      . subst hm; rw [show (if false = true /\ 1 &&& 4 = 0 then 2 else 0) = 0 by decide]
+        exact hrel (by cases hh : no; rfl; exact nomatch (h1.2 hh).symm)
+      . rw [setNode_keep (r' := 2) (by simp) (by decide), upd_self]
+        exact inv_ringUpd hi hl a' _ _ _ o.1 o.2.1
+          (Or.inl (.intro 2 (.intro c (And.intro rfl (And.intro (And.intro hn.1 (And.intro (by simp [a'])
+            (Or.inr (Or.inl (And.intro rfl rfl))))) rfl))))) d.1 hwp' (hretry' _) hrange'
+    . have e : (if more = true /\ 5 &&& 4 = 0 then 2 else 0) = 0 := by simp
+      rw [e]; exact hrel h1.2
+  . cases h
 
 theorem inv_dispose {s : St} (hi : Inv s) :
     Inv { s with disposed := true, loc := fun sl => disposeLoc (s.loc sl) } := by
@@ -1388,25 +1202,18 @@ theorem inv_dispose {s : St} (hi : Inv s) :
     intro x t; cases s.loc x <;> simp [disposeLoc]
   have hnr : ∀ x t r c, disposeLoc (s.loc x) ≠ .ring t r c := by
     intro x t r c; cases s.loc x <;> simp [disposeLoc]
-  refine ⟨?_, ?_, ?_, ?_, hi.queued, hi.fresh, hi.wPosted, ?_, ?_, hi.range, hi.nodup, hi.logged⟩
-  · intro x hx
-    right
-    simp only
-    rcases hi.uaf x hx with ⟨t, r, c, h⟩ | h <;> rw [h] <;> rfl
-  · intro x t r c hx; exact absurd hx (hnr x t r c)
-  · intro x t hx; exact hi.actor x t ((hact x t).mp hx)
-  · intro t ht
-    obtain ⟨h1, h2, h3⟩ := hi.unpub t ht
-    exact ⟨h1, h2, fun hl => (hact _ t).mpr (h3 hl)⟩
-  · intro t ha hp
-    right
-    refine ⟨rfl, ?_⟩
-    simp only
-    rcases hi.acqNode t ha hp with ⟨r, c, h⟩ | ⟨_, h⟩ <;> rw [h] <;> rfl
-  · intro t v hw hr
-    rcases hi.retry t v hw hr with h1 | ⟨h1, h2, _⟩
-    · exact Or.inl h1
-    · exact Or.inr ⟨h1, h2, fun r c => hnr _ t r c⟩
+  have hq : forall x, ((exists t r c, s.loc x = .ring t r c) \/ s.loc x = .quarantine) ->
+      disposeLoc (s.loc x) = .quarantine := by
+    intro x h; rcases h with h | h
+    . exact h.elim fun t h => h.elim fun r h => h.elim fun c h => by rw [h]; rfl
+    . rw [h]; rfl
+  refine Inv.mk (fun x hx => Or.inr (hq x (hi.uaf x hx))) (fun x t r c hx => absurd hx (hnr x t r c))
+    (fun x t hx => hi.actor x t ((hact x t).mp hx)) (fun t ht => ?_) hi.queued hi.fresh hi.wPosted
+    (fun t ha hp => Or.inr (And.intro rfl (hq _ ((hi.acqNode t ha hp).imp (.intro t) And.right)))) ?_
+    hi.range hi.nodup hi.logged
+  . have h := hi.unpub t ht; exact And.intro h.1 (And.intro h.2.1 fun hl => (hact _ t).mpr (h.2.2 hl))
+  . intro t v hw hr
+    exact (hi.retry t v hw hr).imp id fun h => And.intro h.1 (And.intro h.2.1 fun r c => hnr _ t r c)
 
 /-- Shared shape of `abandon` and the unpublished `finish`: the actor's own `stg_put`. -/
 theorem inv_actor_put {s : St} {t : Nat} {tp : Bool} (hi : Inv s)
@@ -1414,233 +1221,53 @@ theorem inv_actor_put {s : St} {t : Nat} {tp : Bool} (hi : Inv s)
     Inv { s with loc := upd s.loc (s.att t).slab (relLoc tp),
                  att := upd s.att t { s.att t with w := .finished },
                  freeLog := t :: s.freeLog } := by
-  obtain ⟨u1, u2, u3⟩ := hi.unpub t hpub
-  have hact := u3 hlive
-  obtain ⟨_, _, a3, a4⟩ := hi.actor _ t hact
-  have hrel : ∀ t' r c, relLoc tp ≠ .ring t' r c ∧ relLoc tp ≠ .actor t' ∧ relLoc tp ≠ .quarantine := by
-    intro t' r c; cases tp <;> simp [relLoc]
-  have hslab : ∀ x, x ≠ t → (∃ t' r c, s.loc (s.att x).slab = .ring t' r c ∨
-      s.loc (s.att x).slab = .actor x ∨ s.loc (s.att x).slab = .quarantine) →
-      (s.att x).slab ≠ (s.att t).slab := by
-    intro x hx ⟨t', r, c, hh⟩ he
-    rw [he, hact] at hh
-    rcases hh with hh | hh | hh <;> cases hh
-    exact hx rfl
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-  · intro x hx
-    simp only at hx ⊢
-    by_cases hxs : x = (s.att t).slab
-    · subst hxs
-      exfalso
-      rcases hi.uaf _ hx with ⟨_, _, _, h⟩ | h <;> rw [hact] at h <;> cases h
-    · rw [upd_other _ _ hxs]; exact hi.uaf x hx
-  · intro x t' r c hx
-    simp only at hx ⊢
-    by_cases hxs : x = (s.att t).slab
-    · subst hxs; rw [upd_same] at hx; exact absurd hx (hrel t' r c).1
-    · rw [upd_other _ _ hxs] at hx
-      obtain ⟨h1, h2, h3, h4, h5⟩ := hi.ring x t' r c hx
-      have ht' : t' ≠ t := by intro he; subst he; rw [hpub] at h2; cases h2
-      rw [upd_other _ _ ht']
-      exact ⟨h1, h2, h3, by simp [ht', h4], h5⟩
-  · intro x t' hx
-    simp only at hx ⊢
-    by_cases hxs : x = (s.att t).slab
-    · subst hxs; rw [upd_same] at hx; exact absurd hx (hrel t' 0 0).2.1
-    · rw [upd_other _ _ hxs] at hx
-      obtain ⟨h1, h2, h3, h4⟩ := hi.actor x t' hx
-      have ht' : t' ≠ t := by intro he; subst he; exact hxs h1.symm
-      rw [upd_other _ _ ht']
-      exact ⟨h1, h2, h3, by simp [ht', h4]⟩
-  · intro x hx
-    simp only at hx ⊢
-    by_cases hxt : x = t
-    · subst hxt; rw [upd_same] at hx ⊢
-      refine ⟨u1, u2, fun hl => ?_⟩
-      rcases hl with h | h | h | ⟨v, h⟩ <;> cases h
-    · rw [upd_other _ _ hxt] at hx ⊢
-      obtain ⟨h1, h2, h3⟩ := hi.unpub x hx
-      refine ⟨h1, h2, fun hl => ?_⟩
-      have ha := h3 hl
-      rw [upd_other _ _ (hslab x hxt ⟨0, 0, 0, Or.inr (Or.inl ha)⟩)]; exact ha
-  · intro x hx
-    simp only at hx ⊢
-    by_cases hxt : x = t
-    · subst hxt; rw [upd_same] at hx; cases hx
-    · rw [upd_other _ _ hxt] at hx ⊢; exact hi.queued x hx
-  · intro x hx
-    simp only at hx ⊢
-    have hxt : x ≠ t := by omega
-    rw [upd_other _ _ hxt]
-    exact ⟨(hi.fresh x hx).1, by simp [hxt, (hi.fresh x hx).2]⟩
-  · intro x hx
-    simp only at hx ⊢
-    by_cases hxt : x = t
-    · subst hxt; rw [upd_same] at hx; rcases hx with hx | hx <;> cases hx
-    · rw [upd_other _ _ hxt] at hx ⊢; exact hi.wPosted x hx
-  · intro x ha hp
-    simp only at ha hp ⊢
-    by_cases hxt : x = t
-    · subst hxt; rw [upd_same] at ha; rw [u1] at ha; cases ha
-    · rw [upd_other _ _ hxt] at ha hp ⊢
-      rcases hi.acqNode x ha hp with ⟨r2, c2, hr2⟩ | ⟨hd, hq2⟩
-      · left; refine ⟨r2, c2, ?_⟩
-        rw [upd_other _ _ (hslab x hxt ⟨x, r2, c2, Or.inl hr2⟩)]; exact hr2
-      · right; refine ⟨hd, ?_⟩
-        rw [upd_other _ _ (hslab x hxt ⟨0, 0, 0, Or.inr (Or.inr hq2)⟩)]; exact hq2
-  · intro x v hx hv
-    simp only at hx ⊢
-    by_cases hxt : x = t
-    · subst hxt; rw [upd_same] at hx; cases hx
-    · rw [upd_other _ _ hxt] at hx ⊢
-      rcases hi.retry x v hx hv with h1 | ⟨h1, h2, h3⟩
-      · exact Or.inl h1
-      · refine Or.inr ⟨h1, h2, fun r2 c2 => ?_⟩
-        by_cases hne : (s.att x).slab = (s.att t).slab
-        · rw [hne, upd_same]; exact (hrel x r2 c2).1
-        · rw [upd_other _ _ hne]; exact h3 r2 c2
-  · intro x v hx
-    simp only at hx
-    by_cases hxt : x = t
-    · subst hxt; rw [upd_same] at hx; cases hx
-    · rw [upd_other _ _ hxt] at hx; exact hi.range x v hx
-  · exact List.nodup_cons.mpr ⟨a4, hi.nodup⟩
-  · intro x hx
-    simp only at hx ⊢
-    rcases List.mem_cons.mp hx with h | h
-    · subst h; exact a3
-    · exact hi.logged x h
+  have u := hi.unpub t hpub
+  have hact := u.2.2 hlive
+  have hrel : forall t' r c, Not (relLoc tp = .ring t' r c) /\ Not (relLoc tp = .actor t') := by
+    intro t' r c; cases tp <;> exact And.intro nofun nofun
+  exact inv_own (r0 := 0) (c0 := 0) hi (Or.inr hact) (upd_same _ _ _) rfl (upd_same _ _ _)
+    (fun _ e => upd_other _ _ e) (fun _ _ => rfl) (fun _ e => upd_other _ _ e) rfl (Or.inr rfl)
+    (fun x => (hrel x 0 0).2) (fun hk => by rcases hi.uaf _ hk with h | h <;> simp [hact] at h)
+    (fun _ _ _ h => absurd h (hrel _ _ _).1) (fun _ => And.intro u.1 (And.intro u.2.1 (by simp [Live])))
+    nofun (fun h => by rcases h with h | h <;> cases h) (fun ha => nomatch u.1.symm.trans ha) nofun nofun
 
 theorem inv_abandon {s s' : St} {t : Nat} {tp : Bool} (hi : Inv s)
     (h : exec .faithful s (.abandon t tp) = some s') : Inv s' := by
   simp only [exec] at h
-  split at h
-  · rename_i hq
-    cases h
-    exact inv_actor_put hi (hi.queued t hq) (by rw [hq]; exact live_queued)
-  · cases h
+  split at h <;> cases h
+  rename_i hq; exact inv_actor_put hi (hi.queued t hq) (by rw [hq]; exact live_queued)
 
 theorem inv_finish {s s' : St} {t : Nat} {tp : Bool} (hi : Inv s)
     (h : exec .faithful s (.finish t tp) = some s') : Inv s' := by
-  unfold exec at h
-  cases hw : (s.att t).w with
-  | done v =>
-    simp only [hw] at h
-    split at h
-    · cases h
-      exact inv_setW hi (tok_lt hi (by rw [hw]; simp)) (by intro h; cases h)
-        (by intro hp; rename_i hpt; rw [hpt] at hp; cases hp)
-        (by intro h; rcases h with h | h <;> cases h) (by intro v h; cases h) (by intro v h; cases h)
-    · rename_i hp
-      cases h
-      have hp' : (s.att t).pub = false := by
-        cases hh : (s.att t).pub
-        · rfl
-        · exact absurd hh hp
-      exact inv_actor_put hi hp' (by rw [hw]; exact Or.inr (Or.inr (Or.inr ⟨v, rfl⟩)))
-  | _ => simp [hw] at h
+  simp only [exec] at h
+  split at h
+  . rename_i v hw
+    split at h <;> cases h
+    . exact inv_setW hi (tok_lt hi (by rw [hw]; simp)) nofun (by intro hp; rename_i hpt; rw [hpt] at hp; cases hp)
+        (fun h => by rcases h with h | h <;> cases h) (fun v h => nomatch h) (fun v h => nomatch h)
+    . rename_i hp
+      exact inv_actor_put hi (by simpa using hp) (by rw [hw]; exact Or.inr (Or.inr (Or.inr (.intro v rfl))))
+  . cases h
 
 theorem inv_publish {s s' : St} {t : Nat} (hi : Inv s)
     (h : exec .faithful s (.publish t) = some s') : Inv s' := by
   simp only [exec] at h
   split at h
-  · rename_i hc
+  . rename_i hc
     cases h
-    obtain ⟨hwl, hpub, _, _, _⟩ := hc
-    obtain ⟨u1, u2, u3⟩ := hi.unpub t hpub
-    have hlive : Live (s.att t).w := by
-      rcases hwl with h | h <;> rw [h]
-      · exact live_linked
-      · exact Or.inr (Or.inr (Or.inl rfl))
-    have hact := u3 hlive
-    obtain ⟨_, _, a3, a4⟩ := hi.actor _ t hact
-    have hslab : ∀ x, x ≠ t → (∃ t' r c, s.loc (s.att x).slab = .ring t' r c ∨
-        s.loc (s.att x).slab = .actor x ∨ s.loc (s.att x).slab = .quarantine) →
-        (s.att x).slab ≠ (s.att t).slab := by
-      intro x hx ⟨t', r, c, hh⟩ he
-      rw [he, hact] at hh
-      rcases hh with hh | hh | hh <;> cases hh
-      exact hx rfl
-    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, hi.nodup, hi.logged⟩
-    · intro x hx
-      simp only at hx ⊢
-      by_cases hxs : x = (s.att t).slab
-      · subst hxs; rw [upd_same]; exact Or.inl ⟨t, 1, 0, rfl⟩
-      · rw [upd_other _ _ hxs] at hx ⊢; exact hi.uaf x hx
-    · intro x t' r c hx
-      simp only at hx ⊢
-      by_cases hxs : x = (s.att t).slab
-      · subst hxs; rw [upd_same] at hx; cases hx
-        rw [upd_same, upd_same]
-        exact ⟨rfl, rfl, a3, a4, rfl, u1, u2⟩
-      · rw [upd_other _ _ hxs] at hx ⊢
-        obtain ⟨h1, h2, h3, h4, h5⟩ := hi.ring x t' r c hx
-        have ht' : t' ≠ t := by intro he; subst he; rw [hpub] at h2; cases h2
-        rw [upd_other _ _ ht']
-        exact ⟨h1, h2, h3, h4, h5⟩
-    · intro x t' hx
-      simp only at hx ⊢
-      by_cases hxs : x = (s.att t).slab
-      · subst hxs; rw [upd_same] at hx; cases hx
-      · rw [upd_other _ _ hxs] at hx
-        obtain ⟨h1, h2, h3, h4⟩ := hi.actor x t' hx
-        have ht' : t' ≠ t := by intro he; subst he; exact hxs h1.symm
-        rw [upd_other _ _ ht']
-        exact ⟨h1, h2, h3, h4⟩
-    · intro x hx
-      simp only at hx ⊢
-      by_cases hxt : x = t
-      · subst hxt; rw [upd_same] at hx; cases hx
-      · rw [upd_other _ _ hxt] at hx ⊢
-        obtain ⟨h1, h2, h3⟩ := hi.unpub x hx
-        refine ⟨h1, h2, fun hl => ?_⟩
-        have ha := h3 hl
-        rw [upd_other _ _ (hslab x hxt ⟨0, 0, 0, Or.inr (Or.inl ha)⟩)]; exact ha
-    · intro x hx
-      simp only at hx ⊢
-      by_cases hxt : x = t
-      · subst hxt; rw [upd_same] at hx
-        rcases hwl with h | h <;> rw [h] at hx <;> cases hx
-      · rw [upd_other _ _ hxt] at hx ⊢; exact hi.queued x hx
-    · intro x hx
-      simp only at hx ⊢
-      have hxt : x ≠ t := by omega
-      rw [upd_other _ _ hxt]
-      exact hi.fresh x hx
-    · intro x hx
-      simp only at hx ⊢
-      by_cases hxt : x = t
-      · subst hxt; rw [upd_same]; exact u2
-      · rw [upd_other _ _ hxt] at hx ⊢; exact hi.wPosted x hx
-    · intro x ha hp
-      simp only at ha hp ⊢
-      by_cases hxt : x = t
-      · subst hxt; rw [upd_same] at ha; rw [u1] at ha; cases ha
-      · rw [upd_other _ _ hxt] at ha hp ⊢
-        rcases hi.acqNode x ha hp with ⟨r2, c2, hr2⟩ | ⟨hd, hq2⟩
-        · left; refine ⟨r2, c2, ?_⟩
-          rw [upd_other _ _ (hslab x hxt ⟨x, r2, c2, Or.inl hr2⟩)]; exact hr2
-        · right; refine ⟨hd, ?_⟩
-          rw [upd_other _ _ (hslab x hxt ⟨0, 0, 0, Or.inr (Or.inr hq2)⟩)]; exact hq2
-    · intro x v hx hv
-      simp only at hx ⊢
-      by_cases hxt : x = t
-      · subst hxt; rw [upd_same] at hx
-        rcases hwl with h | h <;> rw [h] at hx <;> cases hx
-      · rw [upd_other _ _ hxt] at hx ⊢
-        rcases hi.retry x v hx hv with h1 | ⟨h1, h2, h3⟩
-        · exact Or.inl h1
-        · refine Or.inr ⟨h1, h2, fun r2 c2 => ?_⟩
-          by_cases hne : (s.att x).slab = (s.att t).slab
-          · rw [hne, upd_same]; intro he; cases he; exact hxt rfl
-          · rw [upd_other _ _ hne]; exact h3 r2 c2
-    · intro x v hx
-      simp only at hx
-      by_cases hxt : x = t
-      · subst hxt; rw [upd_same] at hx
-        rcases hwl with h | h <;> rw [h] at hx <;> cases hx
-      · rw [upd_other _ _ hxt] at hx; exact hi.range x v hx
-  · cases h
+    have hwl := hc.1
+    have u := hi.unpub t hc.2.1
+    have hact := u.2.2 (by rcases hwl with h | h <;> rw [h]; exact live_linked; exact Or.inr (Or.inr (Or.inl rfl)))
+    have hnq : forall w, (s.att t).w = w -> Not (w = .queued) /\ forall v, Not (w = .done v) := by
+      intro w hw; rw [<- hw]; rcases hwl with h | h <;> rw [h] <;> exact And.intro nofun fun _ => nofun
+    exact inv_own (r0 := 0) (c0 := 0) hi (Or.inr hact) (upd_same _ _ _) (upd_same _ _ _) (upd_same _ _ _)
+      (fun _ e => upd_other _ _ e) (fun _ e => upd_other _ _ e) (fun _ e => upd_other _ _ e) rfl (Or.inl rfl)
+      (fun _ => nofun) (fun _ => Or.inl (.intro t (.intro 1 (.intro 0 rfl))))
+      (fun _ _ _ he => by cases he; exact And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl
+        (And.intro u.1 u.2.1))))) nofun (fun h => absurd h (hnq _ rfl).1) (fun _ => u.2.1)
+      (fun ha => nomatch u.1.symm.trans ha) (fun v h => absurd h ((hnq _ rfl).2 v))
+      (fun v h => absurd h ((hnq _ rfl).2 v))
+  . cases h
 
 /-- Every faithful step preserves the invariant. -/
 theorem step_inv {s s' : St} (hi : Inv s) (h : Step .faithful s s') : Inv s' := by
@@ -1657,10 +1284,7 @@ theorem step_inv {s s' : St} (hi : Inv s) (h : Step .faithful s s') : Inv s' := 
   | notif sl res tp => exact inv_notif hi h
   | discardSq sl tp => exact inv_discard hi h
   | poison => simp only [exec] at h; cases h; exact inv_flags hi true s.retiring
-  | retire =>
-    simp only [exec] at h; split at h
-    · cases h; exact inv_flags hi s.poisoned true
-    · cases h
+  | retire => simp only [exec] at h; split at h <;> cases h; exact inv_flags hi s.poisoned true
   | cancelWrite sl => exact inv_cancelWrite hi h
   | sweep t => exact inv_sweep hi h
   | dispose => simp only [exec] at h; cases h; exact inv_dispose hi
@@ -1685,11 +1309,9 @@ theorem free_slab_kernel_idle {s : St} (h : Reachable .faithful s) {sl : Nat}
     (hl : s.loc sl = .pool ∨ s.loc sl = .unmapped ∨ s.loc sl = .fresh ∨ ∃ t, s.loc sl = .actor t) :
     (s.kern sl).live = false := by
   cases hk : (s.kern sl).live
-  · rfl
-  · exfalso
-    rcases zero_uaf h sl hk with ⟨t, r, c, hr⟩ | hq
-    · rcases hl with h1 | h1 | h1 | ⟨t', h1⟩ <;> rw [h1] at hr <;> cases hr
-    · rcases hl with h1 | h1 | h1 | ⟨t', h1⟩ <;> rw [h1] at hq <;> cases hq
+  . rfl
+  . rcases zero_uaf h sl hk with hr | hr <;> rcases hl with h1 | h1 | h1 | h1 <;>
+      first | simp [h1] at hr | exact h1.elim fun _ h1 => by simp [h1] at hr
 
 /-- Step form: every transition that moves a ring-owned slab to the pool or unmaps it leaves no
     result and no NOTIF owed by the kernel (the runtime only frees at `refs &&& 3 = 0`). -/
@@ -1716,25 +1338,13 @@ theorem published_slab_owned_by_ring {s : St} (h : Reachable .faithful s) {sl t 
 /-- NOTIF isolation (step form, every variant): a NOTIF CQE never touches any waiter or attempt. -/
 theorem notif_leaves_waiters {m : Mut} {s s' : St} {sl : Nat} {res : Int} {tp : Bool}
     (h : exec m s (.notif sl res tp) = some s') : s'.att = s.att := by
-  unfold exec at h
-  cases hl : s.loc sl with
-  | ring t r c =>
-    cases hk : s.kern sl with
-    | acq more ro no =>
-      cases no with
-      | true =>
-        simp only [hl, hk] at h
-        split at h
-        · cases h
-          unfold setNode
-          split
-          · rfl
-          · split <;> rfl
-        · cases h
-      | false => simp [hl, hk] at h
-    | none => simp [hl, hk] at h
-    | raw => simp [hl, hk] at h
-  | _ => simp [hl] at h
+  simp only [exec] at h
+  split at h
+  . split at h <;> cases h
+    unfold setNode; split
+    . rfl
+    . split <;> rfl
+  . cases h
 
 /-- NOTIF isolation (reachable form): a waiter result is a byte count `<= 65504` or an errno, so
     the `IORING_NOTIF_USAGE_ZC_COPIED` usage word (bit 31, `>= 2^31`) can never be reported. -/
@@ -1799,114 +1409,37 @@ theorem quarantine_final {s s' : St} (h : Reachable .faithful s) (hs : Step .fai
   have hi := reachable_inv h
   have hne : ∀ x (L : Loc), s.loc x ≠ .quarantine → upd s.loc x L sl = s.loc sl := by
     intro x L hx; apply upd_other; intro he; subst he; exact hx hq
+  have hown : forall t, (s.att t).pub = false -> Live (s.att t).w -> s.loc (s.att t).slab = .quarantine -> False :=
+    fun t hp hl e => by rw [(hi.unpub t hp).2.2 hl] at e; cases e
+  have hr : forall x t r c (L : Loc), s.loc x = .ring t r c -> upd s.loc x L sl = s.loc sl :=
+    fun x t r c L h => hne x L (by rw [h]; nofun)
   obtain ⟨a, he⟩ := hs
   cases a with
   | stage sl0 =>
-    simp only [exec] at he; split at he
-    · rename_i hsrc; cases he; simp only
-      rw [hne]; exact hq
-      rcases hsrc with h1 | h1 <;> rw [h1] <;> simp
-    · cases he
+    simp only [exec] at he; split at he <;> cases he
+    rename_i hsrc; simp only; rw [hne]; exact hq; rcases hsrc with h1 | h1 <;> rw [h1] <;> simp
   | abandon t tp =>
-    simp only [exec] at he; split at he
-    · rename_i hw; cases he; simp only
-      have := (hi.unpub t (hi.queued t hw)).2.2 (by rw [hw]; exact live_queued)
-      rw [hne]; exact hq; rw [this]; simp
-    · cases he
+    simp only [exec] at he; split at he <;> cases he
+    rename_i hw; simp only; rw [hne]; exact hq
+    exact hown t (hi.queued t hw) (by rw [hw]; exact live_queued)
   | publish t =>
-    simp only [exec] at he; split at he
-    · rename_i hc; cases he; simp only
-      have := (hi.unpub t hc.2.1).2.2 (by
-        rcases hc.1 with h1 | h1 <;> rw [h1]
-        · exact live_linked
-        · exact Or.inr (Or.inr (Or.inl rfl)))
-      rw [hne]; exact hq; rw [this]; simp
-    · cases he
+    simp only [exec] at he; split at he <;> cases he
+    rename_i hc; simp only; rw [hne]; exact hq
+    exact hown t hc.2.1 (by rcases hc.1 with h1 | h1 <;> rw [h1]; exact live_linked; exact Or.inr (Or.inr (Or.inl rfl)))
   | finish t tp =>
-    unfold exec at he
-    cases hw : (s.att t).w with
-    | done v =>
-      simp only [hw] at he; split at he
-      · cases he; exact hq
-      · rename_i hp; cases he; simp only
-        have hp' : (s.att t).pub = false := by cases hh : (s.att t).pub; rfl; exact absurd hh hp
-        have := (hi.unpub t hp').2.2 (by rw [hw]; exact Or.inr (Or.inr (Or.inr ⟨v, rfl⟩)))
-        rw [hne]; exact hq; rw [this]; simp
-    | _ => simp [hw] at he
+    simp only [exec] at he; split at he <;> (try split at he) <;> cases he
+    . exact hq
+    . rename_i v hw hp; simp only; rw [hne]; exact hq
+      exact hown t (by simpa using hp) (by rw [hw]; exact Or.inr (Or.inr (Or.inr (.intro v rfl))))
   | dispose => simp only [exec] at he; cases he; simp only; rw [hq]; rfl
-  | park t => simp only [exec] at he; split at he <;> cases he; exact hq
-  | parkFail t v => simp only [exec] at he; split at he <;> cases he; exact hq
-  | cancel t => simp only [exec] at he; split at he <;> cases he; exact hq
-  | poison => simp only [exec] at he; cases he; exact hq
-  | retire => simp only [exec] at he; split at he <;> cases he; exact hq
-  | sweep t =>
+  | _ =>
     simp only [exec] at he
-    split at he
-    · split at he
-      · cases he; exact hq
-      · split at he <;> cases he; exact hq
-    · cases he
-  | acquire sl0 more =>
-    unfold exec at he
-    cases hl : s.loc sl0 with
-    | ring t r c =>
-      cases hk : s.kern sl0 with
-      | raw => simp only [hl, hk] at he; cases he; exact hq
-      | _ => simp [hl, hk] at he
-    | _ => simp [hl] at he
-  | result sl0 res tp =>
-    unfold exec at he
-    cases hl : s.loc sl0 with
-    | ring t r c =>
-      cases hk : s.kern sl0 with
-      | acq more ro no =>
-        cases ro with
-        | true =>
-          simp only [hl, hk] at he; split at he
-          · cases he; unfold setNode; split
-            · exact hq
-            · split <;> (simp only; rw [hne]; exact hq; rw [hl]; simp)
-          · cases he
-        | false => simp [hl, hk] at he
-      | _ => simp [hl, hk] at he
-    | _ => simp [hl] at he
-  | notif sl0 res tp =>
-    unfold exec at he
-    cases hl : s.loc sl0 with
-    | ring t r c =>
-      cases hk : s.kern sl0 with
-      | acq more ro no =>
-        cases no with
-        | true =>
-          simp only [hl, hk] at he; split at he
-          · cases he; unfold setNode; split
-            · exact hq
-            · split <;> (simp only; rw [hne]; exact hq; rw [hl]; simp)
-          · cases he
-        | false => simp [hl, hk] at he
-      | _ => simp [hl, hk] at he
-    | _ => simp [hl] at he
-  | discardSq sl0 tp =>
-    unfold exec at he
-    cases hl : s.loc sl0 with
-    | ring t r c =>
-      cases hk : s.kern sl0 with
-      | raw =>
-        simp only [hl, hk] at he; split at he
-        · cases he; unfold setNode; split
-          · exact hq
-          · split <;> (simp only; rw [hne]; exact hq; rw [hl]; simp)
-        · cases he
-      | _ => simp [hl, hk] at he
-    | _ => simp [hl] at he
-  | cancelWrite sl0 =>
-    unfold exec at he
-    cases hl : s.loc sl0 with
-    | ring t r c =>
-      simp only [hl] at he; split at he
-      · cases he; simp only; rw [hne]; exact hq; rw [hl]; simp
-      · cases he
-    | _ => simp [hl] at he
+    repeat' split at he
+    all_goals cases he
+    all_goals first
+      | exact hq
+      | (unfold setNode; split; exact hq; split <;> (simp only; rw [hr _ _ _ _ _ (by assumption)]; exact hq))
+      | (simp only; rw [hr _ _ _ _ _ (by assumption)]; exact hq)
 
 /-! ### `rt_acr_zc_write` cursor: no byte is sent twice -/
 
@@ -1954,15 +1487,9 @@ theorem zcLoop_mono (total : Nat) (rcs : List Int) : ∀ off, off ≤ (zcLoop to
   induction rcs with
   | nil => intro off; simp [zcLoop]
   | cons rc rest ih =>
-    intro off
-    unfold zcLoop
-    split
-    · exact Nat.le_refl _
-    · split
-      · exact Nat.le_refl _
-      · split
-        · exact Nat.le_refl _
-        · exact Nat.le_trans (Nat.le_add_right _ _) (ih _)
+    intro off; unfold zcLoop
+    repeat' split
+    all_goals first | exact Nat.le_refl _ | exact Nat.le_trans (Nat.le_add_right _ _) (ih _)
 
 /-- No double send, no gap: whenever the loop completes the buffer or falls back to
     `rt_acr_zc_sync` from its offset `off'`, the kernel sent exactly `data[off, off')` across all
@@ -2122,29 +1649,24 @@ theorem wit_discard_then_retry :
     result has arrived while its NOTIF is still owed. -/
 def mutTrace : List Act := pre ++ [.result 0 65504 true]
 
+private theorem mut_breaks {m : Mut}
+    (h : (run m (St.init false) mutTrace).map (fun s => (s.loc 0, s.kern 0)) = some (.pool, .acq true false true)) :
+    exists s, Reachable m s /\ Not (ZeroUafInv s) := by
+  refine (run_obs false mutTrace (fun s => (s.loc 0, s.kern 0)) h).elim fun s hs => .intro s (And.intro hs.1 ?_)
+  intro hz; simp only [Prod.mk.injEq] at hs
+  have := hz 0 (by rw [hs.2.2]; rfl)
+  rw [hs.2.1] at this
+  exact this.elim (fun he => he.elim fun _ h => h.elim fun _ h => h.elim fun _ h => nomatch h) nofun
+
 /-- Negative counterexample 1 (`freeOnMore`): freeing the slab on an `F_MORE` result returns it to the
     send pool while the kernel still owes the NOTIF, so a reachable state violates `ZeroUafInv`. -/
 theorem freeOnMore_breaks_zero_uaf : ∃ s, Reachable .freeOnMore s ∧ ¬ ZeroUafInv s := by
-  obtain ⟨s, hr, hobs⟩ := run_obs (m := .freeOnMore) false mutTrace (fun s => (s.loc 0, s.kern 0))
-    (a := (.pool, .acq true false true)) (by decide)
-  refine ⟨s, hr, fun h => ?_⟩
-  simp only [Prod.mk.injEq] at hobs
-  obtain ⟨hl, hk⟩ := hobs
-  have := h 0 (by rw [hk]; rfl)
-  rw [hl] at this
-  rcases this with ⟨t, r, c, he⟩ | he <;> cases he
+  exact mut_breaks (by decide)
 
 /-- Negative counterexample 2 (`noNotifBit`): testing only bit 0 (`refs & 1`) instead of
     `refs & 3` releases the slab with `refs = 2`, again reaching a `ZeroUafInv` violation. -/
 theorem noNotifBit_breaks_zero_uaf : ∃ s, Reachable .noNotifBit s ∧ ¬ ZeroUafInv s := by
-  obtain ⟨s, hr, hobs⟩ := run_obs (m := .noNotifBit) false mutTrace (fun s => (s.loc 0, s.kern 0))
-    (a := (.pool, .acq true false true)) (by decide)
-  refine ⟨s, hr, fun h => ?_⟩
-  simp only [Prod.mk.injEq] at hobs
-  obtain ⟨hl, hk⟩ := hobs
-  have := h 0 (by rw [hk]; rfl)
-  rw [hl] at this
-  rcases this with ⟨t, r, c, he⟩ | he <;> cases he
+  exact mut_breaks (by decide)
 
 /-- The faithful handler on the very same trace keeps the slab ring-owned (control for the two
     counterexamples above). -/
@@ -2270,29 +1792,19 @@ theorem stash_inv {f : Fifo} (hi : FifoInv f) {bytes : Nat} (hb : bytes ≤ SLOT
     FifoInv (stash f bytes) := by
   unfold stash
   split
-  · exact hi
-  · rename_i hroom
-    have hroom' : f.tail - f.head < NSLOT := by omega
-    have hno := stash_no_overwrite hi hroom'
+  . exact hi
+  . rename_i hroom
+    have hno := stash_no_overwrite hi (by omega)
     have h64 := Nat.mod_lt f.tail (show 0 < 64 by decide)
-    refine ⟨by have := hi.order; simp only; omega, by simp only; omega, ?_, ?_⟩
-    · simp only
-      have := hi.hwBound
-      unfold NSLOT SLOT at *
-      omega
-    · intro i h1 h2
-      simp only at h1 h2 ⊢
-      by_cases hit : i = f.tail
-      · subst hit
-        simp only [upd, ite_true]
-        constructor
-        · omega
-        · exact hb
-      · have hlt : i < f.tail := by omega
-        have hne := hno i h1 hlt
-        simp only [upd, hne, ite_false]
-        obtain ⟨l1, l2⟩ := hi.live i h1 hlt
-        exact ⟨by omega, l2⟩
+    have ho := hi.order; have hw := hi.hwBound; unfold NSLOT SLOT at *
+    refine FifoInv.mk (by simp only; omega) (by simp only [NSLOT]; omega) (by simp only [NSLOT, SLOT]; omega)
+      fun i h1 h2 => ?_
+    simp only at h1 h2 |-
+    by_cases hit : i = f.tail
+    . subst hit; simp only [upd, ite_true, SLOT]; exact And.intro (by omega) hb
+    . have hlt : i < f.tail := by omega
+      simp only [upd, hno i h1 hlt, ite_false]
+      exact And.intro (by have := (hi.live i h1 hlt).1; omega) (hi.live i h1 hlt).2
 
 /-- A pop preserves the FIFO invariant. -/
 theorem pop_inv (a pg : Nat) {f : Fifo} (hi : FifoInv f) (cnt : Nat) (ok : Bool) :
@@ -2478,11 +1990,10 @@ theorem inv_unstaged {r : Rec} (hk : r.kq = .none) (hs : r.staged = false) : Rec
 theorem inv_release {r : Rec} (hi : RecInv r) :
     RecInv (if r.token = false then { r with msg := releaseMsg r } else r) := by
   split
-  · rename_i htk
-    refine ⟨fun hk => hi.kq_staged hk, fun hs => ?_, fun hs => ?_⟩
-    · have := hi.staged_token hs; rw [htk] at this; cases this
-    · have := hi.staged_token hs; rw [htk] at this; cases this
-  · exact hi
+  . rename_i htk
+    exact RecInv.mk hi.kq_staged (fun hs => nomatch htk.symm.trans (hi.staged_token hs))
+      fun hs => nomatch htk.symm.trans (hi.staged_token hs)
+  . exact hi
 
 /-- `rt_acr_udp_cancel` on a live token: pin (staged) or invalidate (logical arm). -/
 theorem inv_cancel_arm {r : Rec} (hi : RecInv r) (ht : r.token = true) :
@@ -2491,10 +2002,8 @@ theorem inv_cancel_arm {r : Rec} (hi : RecInv r) (ht : r.token = true) :
   · exact ⟨hi.kq_staged, fun _ => ht, hi.staged_mapped⟩
   · rename_i hs
     have hs' : r.staged = false := by simpa using hs
-    refine ⟨fun hk => ?_, fun h => ?_, fun h => ?_⟩
-    · have := hi.kq_staged hk; rw [hs'] at this; cases this
-    · exact absurd (hs'.symm.trans h) (by decide)
-    · exact absurd (hs'.symm.trans h) (by decide)
+    exact RecInv.mk (fun hk => nomatch hs'.symm.trans (hi.kq_staged hk)) (fun h => nomatch hs'.symm.trans h)
+      fun h => nomatch hs'.symm.trans h
 
 /-- The close-time cancel step of `rt_acr_udp_forget`. -/
 theorem inv_forget_mid {r : Rec} (hi : RecInv r) :
@@ -2507,28 +2016,22 @@ theorem inv_forget_mid {r : Rec} (hi : RecInv r) :
 /-- Every `RecStep` preserves the pinning invariant. -/
 theorem rec_step_inv {r r' : Rec} (hi : RecInv r) (h : RecStep r r') : RecInv r' := by
   cases h with
-  | arm _ _ => exact ⟨hi.kq_staged, fun _ => rfl, hi.staged_mapped⟩
-  | stage ht _ hm _ => exact ⟨fun _ => rfl, fun _ => ht, fun _ => by simp [hm]⟩
+  | arm _ _ => exact RecInv.mk hi.kq_staged (fun _ => rfl) hi.staged_mapped
+  | stage ht _ hm _ => exact RecInv.mk (fun _ => rfl) (fun _ => ht) fun _ => by simp [hm]
   | acquire hk =>
-    exact ⟨fun _ => hi.kq_staged (by rw [hk]; decide), hi.staged_token, hi.staged_mapped⟩
+    exact RecInv.mk (fun _ => hi.kq_staged (by rw [hk]; decide)) hi.staged_token hi.staged_mapped
   | more => exact hi
-  | terminal _ =>
-    simp only
-    split
-    · exact inv_unstaged rfl rfl
-    · exact inv_unstaged rfl rfl
+  | terminal _ => simp only; split <;> exact inv_unstaged rfl rfl
   | discardSq _ => exact inv_unstaged rfl rfl
   | cancel ht _ => exact inv_cancel_arm hi ht
   | forget =>
     exact inv_release (inv_forget_mid (r := { r with closed := true })
-      ⟨hi.kq_staged, hi.staged_token, hi.staged_mapped⟩)
-  | retire => exact ⟨hi.kq_staged, hi.staged_token, hi.staged_mapped⟩
+      (RecInv.mk hi.kq_staged hi.staged_token hi.staged_mapped))
+  | retire => exact RecInv.mk hi.kq_staged hi.staged_token hi.staged_mapped
   | teardown _ =>
-    refine ⟨hi.kq_staged, hi.staged_token, fun hs => ?_⟩
+    refine RecInv.mk hi.kq_staged hi.staged_token fun hs => ?_
     have hs' : r.staged = true := hs
-    have := hi.staged_mapped hs'
-    simp only [releaseMsg, hs', ite_true]
-    simp [this]
+    simp [releaseMsg, hs', hi.staged_mapped hs']
 
 /-- The pinning invariant holds in every reachable record. -/
 theorem rec_reachable_inv {r : Rec} (h : RecReach r) : RecInv r := by
@@ -2631,40 +2134,30 @@ theorem flags_bid (bid : Nat) :
 theorem buf_step_inv {b b' : Bufs} (hi : BufInv b) (h : BufStep b b') : BufInv b' := by
   cases h with
   | post bid v res o hbid hin hres =>
-    have hnot : bid ∉ b.cq.map Prod.fst := (hi.part bid hbid).mp hin
-    refine ⟨?_, ?_, ?_⟩
-    · intro x hx
-      simp only [upd, List.map_append, List.map_cons, List.map_nil, List.mem_append, List.mem_singleton]
-      by_cases hxb : x = bid
-      · subst hxb; simp
-      · simp only [hxb, ite_false, or_false]; exact hi.part x hx
-    · intro e he
-      simp only [List.mem_append, List.mem_singleton] at he
-      rcases he with he | he
-      · exact hi.valid e he
-      · subst he; exact ⟨hbid, hres⟩
-    · simp only [List.map_append, List.map_cons, List.map_nil]
-      exact List.nodup_append.mpr ⟨hi.nodup, List.nodup_cons.mpr ⟨by simp, List.nodup_nil⟩, by
-        intro x hx y hy he; simp at hy; subst hy; subst he; exact hnot hx⟩
+    have hnot := (hi.part bid hbid).mp hin
+    refine BufInv.mk (fun x hx => ?_) (fun e he => ?_) ?_
+    . by_cases hxb : x = bid
+      . subst hxb; simp [upd, hnot]
+      . simp [upd, hxb, hi.part x hx]
+    . simp only [List.mem_append, List.mem_singleton] at he
+      exact he.elim (hi.valid e) fun he => by subst he; exact And.intro hbid hres
+    . simp only [List.map_append, List.map_cons, List.map_nil]
+      exact List.nodup_append.mpr (And.intro hi.nodup (And.intro (List.nodup_cons.mpr (And.intro (by simp)
+        List.nodup_nil)) fun x hx y hy he => by simp at hy; subst hy; subst he; exact hnot hx))
   | harvest bid v res o rest hcq rb hrec =>
     have hv := hi.valid (bid, v, res, o) (by rw [hcq]; exact List.mem_cons_self)
-    obtain ⟨hf1, hf2⟩ := flags_bid bid
+    have hf := flags_bid bid
     have hrb : rb = bid := by
-      rw [udp_recycle_every_path v o hf1 (by rw [hf2]; exact hv.1) hv.2, hf2] at hrec
+      rw [udp_recycle_every_path v o hf.1 (by rw [hf.2]; exact hv.1) hv.2, hf.2] at hrec
       cases hrec; rfl
     subst hrb
     have hnd := hi.nodup
     rw [hcq] at hnd
     simp only [List.map_cons, List.nodup_cons] at hnd
-    refine ⟨?_, ?_, hnd.2⟩
-    · intro x hx
-      simp only [upd]
-      by_cases hxb : x = rb
-      · subst hxb; simp only [ite_true, true_iff]; exact hnd.1
-      · simp only [hxb, ite_false]
-        rw [hi.part x hx, hcq]
-        simp [hxb]
-    · intro e he; exact hi.valid e (by rw [hcq]; exact List.mem_cons_of_mem _ he)
+    refine BufInv.mk (fun x hx => ?_) (fun e he => hi.valid e (by rw [hcq]; exact List.mem_cons_of_mem _ he)) hnd.2
+    by_cases hxb : x = rb
+    . subst hxb; simp [upd, hnd.1]
+    . simp only [upd, hxb, ite_false]; rw [hi.part x hx, hcq]; simp [hxb]
 
 /-- Exclusive ownership holds in every reachable buffer state. -/
 theorem buf_reachable_inv {b : Bufs} (h : BufReach b) : BufInv b := by

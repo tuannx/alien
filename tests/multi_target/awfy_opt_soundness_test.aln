@@ -1092,9 +1092,10 @@
          (ok-vlin (aos-check-vlin-fbip tmp (sh/which "objdump") q nd))
          (ok-ch (aos-check-cd-havlak-invariants tmp))
          (ok-crp (aos-check-acr-crp-scope tmp))
+         (ok-w6 (aos-check-w6-host-fexp-and-opt-notes tmp q))
          (ok-w154 (aos-check-w154-cold-sink tmp q nd)))
     (and ok-o1 ok-o2 ok-gc ok-noavx ok-a64 ok-wasm ok-ir ok-im1 ok-im2 ok-im3 ok-cg ok-avx
-         ok-p3 ok-rt ok-wbt ok-w132 ok-qv2b ok-ss ok-rgp ok-cd4 ok-vlin ok-ch ok-crp
+         ok-p3 ok-rt ok-wbt ok-w132 ok-qv2b ok-ss ok-rgp ok-cd4 ok-vlin ok-ch ok-crp ok-w6
          ok-w154)))
 
 ;; Helper extracting the leading `GC_COLLECTIONS=<N>` token from `--gc-stats` stderr.
@@ -1213,6 +1214,145 @@
                         (not (equal g4a "GC_COLLECTIONS=0"))
                         (equal g4a g4b)))))
     (and ok-acr ok-dmn ok-hst ok-pos)))
+
+;; Verify `--call <missing>` fails cleanly with exit status `1`, empty stdout, and the exact single-line target diagnostic.
+(def- aos-check-fexp-miss-p (r (want-msg str)) -> bool
+  (and (= (at r 0) 1)
+       (equal (at r 1) "")
+       (equal (at r 2) (cat want-msg "\n"))))
+
+;; Run all binary-search `rt_find_export` assertions (hot-partition & ordinary C-string NUL ties, first/prefix/middle/last/missing) via `pfx`.
+(def- aos-check-w6-fexp-runs ((pfx (list str)) (miss-msg str)) -> bool (!io !fs !exec !try)
+  (let* ((r-hot (sh/exec-cmd (append pfx (list "--call" "xa-jit-compile")) ""))
+         (r-dup (sh/exec-cmd (append pfx (list "--call" "dup-a")) ""))
+         (r-fst (sh/exec-cmd (append pfx (list "--call" "aaa-first")) ""))
+         (r-pfx (sh/exec-cmd (append pfx (list "--call" "dup-")) ""))
+         (r-mid (sh/exec-cmd (append pfx (list "--call" "mmm-mid")) ""))
+         (r-lst (sh/exec-cmd (append pfx (list "--call" "zzz-last")) ""))
+         (r-mis (sh/exec-cmd (append pfx (list "--call" "missing-export-xyz")) "")))
+    (and (= (at r-hot 0) 0) (equal (aos-line1 (at r-hot 1)) "88")
+         (= (at r-dup 0) 0) (equal (aos-line1 (at r-dup 1)) "10")
+         (= (at r-fst 0) 0) (equal (aos-line1 (at r-fst 1)) "1")
+         (= (at r-pfx 0) 0) (equal (aos-line1 (at r-pfx 1)) "5")
+         (= (at r-mid 0) 0) (equal (aos-line1 (at r-mid 1)) "42")
+         (= (at r-lst 0) 0) (equal (aos-line1 (at r-lst 1)) "99")
+         (aos-check-fexp-miss-p r-mis miss-msg))))
+
+;; Build and execute lower-level production counted-table (`xa-emit-exports-table-for`) + binary-search
+;; (`xa-comp-rt-host-find-export-rform`) standalone ELFs for `N=0`, `N=1`, and `N=16` on `arch` (`"x64"` or `"a64"`).
+(def- aos-check-w6-fexp-ll-sizes ((tmp str) (arch str) (q (? str))) -> bool (!io !fs !exec !try)
+  (let* ((b0 (cat tmp "/w6_ll_fexp_n0_" arch))
+         (b1 (cat tmp "/w6_ll_fexp_n1_" arch))
+         (b16 (cat tmp "/w6_ll_fexp_n16_" arch))
+         (c0 (sh/exec-cmd (list "./build/alien-compiler-selftest" "--call" "xa-air-rt-w6-ll-fexp-elf" "--out-elf" b0 "--" arch "0") ""))
+         (c1 (sh/exec-cmd (list "./build/alien-compiler-selftest" "--call" "xa-air-rt-w6-ll-fexp-elf" "--out-elf" b1 "--" arch "1") ""))
+         (c16 (sh/exec-cmd (list "./build/alien-compiler-selftest" "--call" "xa-air-rt-w6-ll-fexp-elf" "--out-elf" b16 "--" arch "16") ""))
+         (_ (if (= (at c0 0) 0) (sh/exec-cmd (list "chmod" "+x" b0) "") (list 1 "" "")))
+         (_ (if (= (at c1 0) 0) (sh/exec-cmd (list "chmod" "+x" b1) "") (list 1 "" "")))
+         (_ (if (= (at c16 0) 0) (sh/exec-cmd (list "chmod" "+x" b16) "") (list 1 "" "")))
+         (r0 (sh/exec-cmd (if (null q) (list b0) (list q b0)) ""))
+         (r1 (sh/exec-cmd (if (null q) (list b1) (list q b1)) ""))
+         (r16 (sh/exec-cmd (if (null q) (list b16) (list q b16)) "")))
+    (and (= (at c0 0) 0) (= (at c1 0) 0) (= (at c16 0) 0)
+         (= (at r0 0) 0) (= (at r1 0) 0) (= (at r16 0) 0))))
+
+;; Compile and verify end-to-end `--compiler-host` counted-table binary-search ELFs (with daemon exports enabling
+;; `xa-comp-rt-host-crp-enabled-p`) for `N=2` (minimal host-gated table) and `N=16` (`2^4`, 14 exports + 2 daemon
+;; exports), plus lower-level production `N=0`, `N=1`, and `N=16` emitter+lookup ELFs on x86-64 and AArch64.
+(def- aos-check-w6-fexp-sizes ((tmp str) (call-fn str) (tag str) (q (? str))) -> bool (!io !fs !exec !try)
+  (let* ((s2 (cat tmp "/w6_fexp_n2.aln")) (b2 (cat tmp "/w6_fexp_n2_" tag))
+         (s16 (cat tmp "/w6_fexp_n16.aln")) (b16 (cat tmp "/w6_fexp_n16_" tag))
+         (_ (write-file s2 "(def xa-daemon-prefix () \"u\")\n(def xa-daemon-compile (x) x)\n"))
+         (_ (write-file s16
+              (cat "(def xa-daemon-prefix () \"u\")\n(def xa-daemon-compile (x) x)\n"
+                   "(def f00 () -> i64 100)\n(def f01 () -> i64 101)\n(def f02 () -> i64 102)\n(def f03 () -> i64 103)\n"
+                   "(def f04 () -> i64 104)\n(def f05 () -> i64 105)\n(def f06 () -> i64 106)\n(def f07 () -> i64 107)\n"
+                   "(def f08 () -> i64 108)\n(def f09 () -> i64 109)\n(def f10 () -> i64 110)\n(def f11 () -> i64 111)\n"
+                   "(def f12 () -> i64 112)\n(def f13 () -> i64 113)\n")))
+         (c2 (sh/exec-cmd (list "./build/alien-compiler" "--call" call-fn "--aln-file-arg" s2 "--out-elf" b2 "--" "--compiler-host") ""))
+         (c16 (sh/exec-cmd (list "./build/alien-compiler" "--call" call-fn "--aln-file-arg" s16 "--out-elf" b16 "--" "--compiler-host") ""))
+         (_ (if (= (at c2 0) 0) (sh/exec-cmd (list "chmod" "+x" b2) "") (list 1 "" "")))
+         (_ (if (= (at c16 0) 0) (sh/exec-cmd (list "chmod" "+x" b16) "") (list 1 "" "")))
+         (p2 (if (null q) (list b2) (list q b2)))
+         (p16 (if (null q) (list b16) (list q b16)))
+         (r2h (sh/exec-cmd (append p2 (list "--call" "xa-daemon-prefix")) ""))
+         (r2a (sh/exec-cmd (append p2 (list "--call" "aaa")) ""))
+         (r2z (sh/exec-cmd (append p2 (list "--call" "zzz")) ""))
+         (r16f (sh/exec-cmd (append p16 (list "--call" "f00")) ""))
+         (r16m1 (sh/exec-cmd (append p16 (list "--call" "f07")) ""))
+         (r16m2 (sh/exec-cmd (append p16 (list "--call" "f08")) ""))
+         (r16l (sh/exec-cmd (append p16 (list "--call" "f13")) ""))
+         (r16d (sh/exec-cmd (append p16 (list "--call" "xa-daemon-prefix")) ""))
+         (r16ma (sh/exec-cmd (append p16 (list "--call" "f")) ""))
+         (r16mm (sh/exec-cmd (append p16 (list "--call" "f07a")) ""))
+         (r16mz (sh/exec-cmd (append p16 (list "--call" "zzz")) ""))
+         (mmsg (if (equal tag "x64") "LispError: Unknown exported function" "Unknown --call function")))
+    (and (= (at c2 0) 0) (= (at c16 0) 0)
+         (= (at r2h 0) 0) (equal (aos-line1 (at r2h 1)) "\"u\"")
+         (aos-check-fexp-miss-p r2a mmsg) (aos-check-fexp-miss-p r2z mmsg)
+         (= (at r16f 0) 0) (equal (aos-line1 (at r16f 1)) "100")
+         (= (at r16m1 0) 0) (equal (aos-line1 (at r16m1 1)) "107")
+         (= (at r16m2 0) 0) (equal (aos-line1 (at r16m2 1)) "108")
+         (= (at r16l 0) 0) (equal (aos-line1 (at r16l 1)) "113")
+         (= (at r16d 0) 0) (equal (aos-line1 (at r16d 1)) "\"u\"")
+         (aos-check-fexp-miss-p r16ma mmsg) (aos-check-fexp-miss-p r16mm mmsg) (aos-check-fexp-miss-p r16mz mmsg)
+         (aos-check-w6-fexp-ll-sizes tmp tag q))))
+
+;; Regression for W6: (1) compiler-host binary-search `rt_find_export` hot-partition NUL tie (`xa-jit-compile` -> 88
+;; ahead of `xa-jit-compile\0x` -> 77), ordinary NUL tie (`dup-a\0x` -> 10 ahead of `dup-a` -> 20 and `dup-a\0y` -> 30),
+;; first/prefix/middle/last/missing (strict exit 1 + diagnostic), host-gated `N=2`/`N=16` ELFs, and lower-level
+;; production counted-table + binary-search ELFs for `N=0`, `N=1`, and `N=16` on x86-64 and AArch64;
+;; (2) end-to-end deterministic `--opt-notes --json` CLI output across repeated `-O2 --check-only` runs.
+(def- aos-check-w6-host-fexp-and-opt-notes ((tmp str) (q (? str))) -> bool (!io !fs !exec !try)
+  (let* ((nul (strbuf-to-str (strbuf-push-byte! (strbuf-new 4) 0)))
+         (fsrc (cat tmp "/w6_fexp.aln"))
+         (bx (cat tmp "/w6_fexp_x64"))
+         (ba (cat tmp "/w6_fexp_a64"))
+         (_ (write-file fsrc
+              (cat "(def xa-daemon-prefix () \"u\")\n"
+                   "(def xa-daemon-compile (x) x)\n"
+                   "(def zzz-last () -> i64 99)\n"
+                   "(def |xa-jit-compile" nul "x| () -> i64 77)\n"
+                   "(def xa-jit-compile () -> i64 88)\n"
+                   "(def |dup-a" nul "x| () -> i64 10)\n"
+                   "(def dup-a () -> i64 20)\n"
+                   "(def |dup-a" nul "y| () -> i64 30)\n"
+                   "(def dup- () -> i64 5)\n"
+                   "(def mmm-mid () -> i64 42)\n"
+                   "(def aaa-first () -> i64 1)\n")))
+         (cx (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" fsrc "--out-elf" bx "--" "--compiler-host") ""))
+         (_ (if (= (at cx 0) 0) (sh/exec-cmd (list "chmod" "+x" bx) "") (list 1 "" "")))
+         (ok-x64 (aos-check "W6 compiler-host x86-64 binary-search rt_find_export C-string NUL tie & bounds"
+                   (and (= (at cx 0) 0) (aos-check-w6-fexp-runs (list bx) "LispError: Unknown exported function")
+                        (aos-check-w6-fexp-sizes tmp "xa-compile-air-m4b-elf-packed" "x64" nil))))
+         (ca (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-be-a64-compile-elf-packed" "--aln-file-arg" fsrc "--out-elf" ba "--" "--compiler-host") ""))
+         (_ (if (= (at ca 0) 0) (sh/exec-cmd (list "chmod" "+x" ba) "") (list 1 "" "")))
+         (ok-a64 (if (null q)
+                   (aos-skip "W6 compiler-host AArch64 binary-search rt_find_export" "qemu-aarch64")
+                   (aos-check "W6 compiler-host AArch64 binary-search rt_find_export C-string NUL tie & bounds"
+                     (and (= (at ca 0) 0) (aos-check-w6-fexp-runs (list q ba) "Unknown --call function")
+                          (aos-check-w6-fexp-sizes tmp "xa-be-a64-compile-elf-packed" "a64" q)))))
+         (on-src (cat tmp "/w6_opt_notes.aln"))
+         (_ (write-file on-src
+              (cat "(def- lp-a ((v vec) (n i64) (i i64) (s i64)) -> i64 (if (fx>= i n) s (lp-a v n (fx+ i 1) (fx+ s (int (vec-ref v i))))))\n"
+                   "(def- lp-b ((v vec) (n i64) (i i64) (s i64)) -> i64 (if (fx>= i n) s (lp-b v n (fx+ i 1) (fx+ s (int (vec-ref v i))))))\n"
+                   "(def- lp-c ((v vec) (n i64) (i i64) (s i64)) -> i64 (if (fx>= i n) s (lp-c v n (fx+ i 1) (fx+ s (int (vec-ref v i))))))\n"
+                   "(def- lp-d ((v vec) (n i64) (i i64) (s i64)) -> i64 (if (fx>= i n) s (lp-d v n (fx+ i 1) (fx+ s (int (vec-ref v i))))))\n"
+                   "(def main () -> i64 (let ((v (vec 1 2 3 4))) (fx+ (fx+ (lp-a v 4 0 0) (lp-b v 4 0 0)) (fx+ (lp-c v 4 0 0) (lp-d v 4 0 0)))))\n")))
+         (on1 (sh/exec-cmd (list "env" "ALIEN_POOL_MAX_WORKERS=1" "ALIEN_PAR_WORKERS=1" "./build/alien" "--lib-dir" "lib" "--file" on-src "-O2" "--check-only" "--opt-notes" "--json") ""))
+         (on2 (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--file" on-src "-O2" "--check-only" "--opt-notes" "--json") ""))
+         (s1 (at on1 1)) (s2 (at on2 1))
+         (m1 (string-find s1 ",\"ms\":" 0)) (m2 (string-find s2 ",\"ms\":" 0))
+         (p1 (if (fx> m1 0) (sub s1 0 m1) s1)) (p2 (if (fx> m2 0) (sub s2 0 m2) s2))
+         (ok-on (aos-check "W6 end-to-end --opt-notes --json deterministic non-empty CLI output"
+                  (and (= (at on1 0) 0) (= (at on2 0) 0)
+                       (fx> m1 20) (fx> m2 20)
+                       (fx>= (string-find p1 "\"ok\":true" 0) 0)
+                       (fx>= (string-find p1 "\"notes\":[{" 0) 0)
+                       (fx>= (string-find p1 "\"lp-a\"" 0) 0)
+                       (fx>= (string-find p1 "\"lp-d\"" 0) 0)
+                       (equal p1 p2)))))
+    (and ok-x64 ok-a64 ok-on)))
 
 ;; Entry point running all soundness lanes in an isolated temp directory.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)

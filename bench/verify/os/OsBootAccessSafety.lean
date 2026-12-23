@@ -3,7 +3,7 @@
   OsBootAccessSafety: Lean 4 safety theorems B0..B22 of the AlienOS boot, package and keystore design
   (docs/ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md Section 3.3), every Appendix D witness tuple, and the root 6
   branch witness set, proved directly over the mechanically extracted decision roots OsBootAccessExtracted
-  (generated from lib/os_boot_access.aln by build/alien-lean).
+  (generated from lib/os/boot_access.aln by build/alien-lean).
   Init-only Lean 4, zero sorry, zero axiom, zero native_decide, 100% #print axioms audited.
 -/
 

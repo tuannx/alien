@@ -2,14 +2,14 @@
 /-
   OsNetWlV4CompSafety: Init-only Lean 4.36.0 proofs for Wave M3 AlienOS Wireless v4
   OS composition modules:
-    1. All 6 AOSW3 whole-OS v4 roots extracted from lib/os_whole_wl_v4_access.aln
+    1. All 6 AOSW3 whole-OS v4 roots extracted from lib/os/whole_wl_v4_access.aln
        into OsNetWlV4CompExtracted (universal soundness, negative refusal theorems,
        and executable accept/reject witnesses).
-    2. lib/os_vault_ble_bridge.aln stateful model & safety proofs: monotonic
+    2. lib/os/vault_ble_bridge.aln stateful model & safety proofs: monotonic
        WlVaultGateLock transitions, sticky VLT-LOCK-TERMINAL latch, VLT-MAX-ID
        exhaustion -> terminal, VLT-KIND-OS-BLE-BOND = 12 non-reveal/non-export/
        non-delegation, distinct LTK/IRK slots, and revocation slot-clearing.
-    3. lib/os_boot_wl_v4_policy.aln joint AOSWL1 v2 + AOSN1POL v7 boot policy
+    3. lib/os/boot_wl_v4_policy.aln joint AOSWL1 v2 + AOSN1POL v7 boot policy
        invariants: tier bounds 0..9, non-zero domain/radio/interface IDs,
        bidirectional IPv4 OWE parity & IPv6 OWE mutual exclusion, pinned unicast
        gateway MAC requirement, and AOSH1 radio backing.
@@ -754,7 +754,7 @@ theorem WL4_COMP_W6_owe_v4_accept :
       43 262144 8 1 1 0 1 1 1 0 3 1 1 0 0 0 0 = true := by decide
 
 -- ===========================================================================
--- 3. Formal State-Machine Model & Proofs for lib/os_vault_ble_bridge.aln
+-- 3. Formal State-Machine Model & Proofs for lib/os/vault_ble_bridge.aln
 -- ===========================================================================
 
 def VLT_LOCK_UNLOCKED : Nat := 1
@@ -980,7 +980,7 @@ theorem VLT_BLE_revoke_clears_key_slots (h h' : BondHandle)
     exact ⟨rfl, rfl, rfl, rfl, rfl⟩
 
 -- ===========================================================================
--- 4. Formal Model & Proofs for lib/os_boot_wl_v4_policy.aln (AOSWL1 v2 + AOSN1POL v7)
+-- 4. Formal Model & Proofs for lib/os/boot_wl_v4_policy.aln (AOSWL1 v2 + AOSN1POL v7)
 -- ===========================================================================
 
 structure BootRadioRow where

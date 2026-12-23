@@ -1,0 +1,514 @@
+;;; lib/os/consent_admit.aln -- Consent ledger initialization, app/system/inspector admission,
+;;; overlay presentation/arming, Photo Picker tile export/selection, confirmation and completion.
+;;;
+;;; 100% pure (--caps none --strict-types).
+
+(module os.consent_admit
+  (export
+    os-consent-ledger-new os-consent-admit-app os-consent-admit-sys os-consent-bind-owner-handle
+    os-consent-mark-unavailable os-consent-present os-consent-disarm os-consent-rearm-ready
+    os-consent-picker-export-tile os-consent-picker-select-tile os-consent-confirm
+    os-consent-complete os-consent-admit-inspector-revoke os-consent-admit-vault)
+
+  (import os.consent_state :as st)
+  (import os.consent_ops :as op)
+  (import result :as res)
+  (import os.access :as acc)
+  (import os.ui_access :as ui)
+  (import os.ui_caps :as caps)
+  (import os.input :as inp)
+
+  ;; Create a fresh kernel consent ledger at boot with AOSD1 cooldown-base-ms (default 3000).
+  (def os-consent-ledger-new ((boot-id i64) (display-epoch i64)) -> (res/Result st/UiConsentLedger str)
+    (if (or (not (ui/os-ui-valid-id-p boot-id)) (not (ui/os-ui-valid-id-p display-epoch)))
+      (res/Err "ERR_ARG: invalid boot_id or display_epoch")
+      (res/Ok (st/make-uiconsentledger boot-id display-epoch 3000 1 1 1 1 (map)
+                                    nil (map) nil (map) (map) (map) nil
+                                    (map) (map) nil (map) (map) (st/os-consent-scanout-new)))))
+
+  ;; Two-stage app consent admission (Section 7.2, Root 12).
+  ;; Allocates dense per-endpoint req-handle (never reveals peer consent activity; Codex #20).
+  (def os-consent-admit-app ((lg st/UiConsentLedger) (req-dom i64) (req-gen i64) (req-holder i64)
+                             (req-untrusted i64) (req-focused bool) (req-surf-id i64) (req-surf-ep i64)
+                             (kind i64) (consent-mask i64) (owner-dom i64) (owner-role-ok bool)
+                             (sink i64) (max-count i64) (duration-ms i64) (stills i64)
+                             (egress-epoch i64) (live-egress-epoch i64) (disclosure-ok bool)
+                             (egress-representable bool) (takeover-qualified bool) (non-expand-ok bool)
+                             (gesture-ok bool) (page-visible bool) (now-ms i64)
+                             (consent-timeout-ms i64) (global-max i64))
+      -> (res/Result st/UiAdmitOut str)
+    (let* ((sa (st/uiconsentledger-scanout lg))
+           (cd (if (has (st/uiconsentledger-cooldowns lg) req-dom) (get (st/uiconsentledger-cooldowns lg) req-dom) 0))
+           (pool-used (st/count-outcomes-loop (map-keys (st/uiconsentledger-outcomes lg))
+                                           (st/uiconsentledger-outcomes lg) req-dom req-gen 0)))
+      (cond
+        ((or (st/os-consent-quarantined-p sa) (st/scanoutauthority-framed-ro sa) (st/os-consent-locked-p sa))
+         (res/Err "ERR_STATE: desktop fenced or locked"))
+        ((or (not (ui/os-ui-valid-id-p req-dom)) (not (ui/os-ui-valid-id-p req-gen))
+             (not (ui/os-ui-valid-id-p req-surf-id)) (not (ui/os-ui-valid-id-p req-surf-ep))
+             (not (ui/os-ui-valid-id-p owner-dom)) (not (ui/os-ui-valid-id-p egress-epoch))
+             (not (ui/os-ui-valid-ts-p now-ms)) (not (st/app-params-ok-p kind sink max-count duration-ms stills)))
+         (res/Err "ERR_ARG: invalid consent request parameters"))
+        ((fx< now-ms cd) (res/Err "ERR_LIMIT: requester cooldown active"))
+        ((fx>= pool-used (st/UI-OUTCOME-POOL)) (res/Err "ERR_LIMIT: outcome pool full"))
+        ((not disclosure-ok) (res/Err "ERR_LIMIT: disclosure does not fit"))
+        ((or (not egress-representable) (not (fx= egress-epoch live-egress-epoch)) (not non-expand-ok)
+             (and (or (fx= kind (st/CONSENT-CAMERA)) (fx= kind (st/CONSENT-MIC))) (not takeover-qualified)))
+         (res/Err "ERR_STATE: egress projection or takeover qualification failed"))
+        ((or (not (fx= req-holder (ui/HOLDER-APP))) (not (fx= req-untrusted 0))
+             (not req-focused) (not gesture-ok) (not page-visible)
+             (not (fx= (fxand consent-mask kind) kind)))
+         (res/Err "ERR_RIGHTS: requester-local consent preconditions failed"))
+        (t
+         (let* ((recent (st/prune-recent (st/uiconsentledger-recent-admits lg) now-ms nil))
+                (pending (if (null (st/uiconsentledger-active lg)) 0 1))
+                (tk-all (st/count-tickets-loop (map-keys (st/uiconsentledger-tickets lg)) (st/uiconsentledger-tickets lg) 0 0))
+                (tk-dom (st/count-tickets-loop (map-keys (st/uiconsentledger-tickets lg)) (st/uiconsentledger-tickets lg) req-dom 0))
+                (tk-ok (or (not (fx= kind (st/CONSENT-PHOTO-PICK)))
+                           (and (fx< tk-all (st/UI-TICKET-LIVE)) (fx< tk-dom (st/UI-TICKET-PER-DOM)))))
+                (admit-ok (and tk-ok
+                               (ui/os-ui-consent-admit-core
+                                 (st/REQ-CLASS-APP) 1 req-holder req-untrusted 1 1 kind consent-mask
+                                 (if owner-role-ok 1 0) pending (len recent) global-max
+                                 cd now-ms 0 1 0))))
+           (if (not admit-ok)
+             (res/Ok (st/make-uiadmitout lg nil 0 0 0))
+             (let* ((cid (st/uiconsentledger-next-consent-id lg))
+                    (ek (st/ep-key req-dom req-gen))
+                    (rh (if (has (st/uiconsentledger-next-ep-handles lg) ek)
+                          (get (st/uiconsentledger-next-ep-handles lg) ek) 1))
+                    (rk (st/req-hkey req-dom req-gen rh))
+                    (oh (st/uiconsentledger-next-owner-handle lg))
+                    (dl (st/add-ts now-ms consent-timeout-ms))
+                    (rec (st/make-consentrecord
+                           cid kind (st/REQ-CLASS-APP) (st/LEDGER-PENDING) (st/uiconsentledger-display-epoch lg)
+                           (st/uiconsentledger-boot-id lg) req-dom req-gen req-surf-id req-surf-ep
+                           owner-dom 0 egress-epoch (st/ARM-DISARMED)
+                           sink max-count duration-ms stills now-ms dl 0 0 0 1 1 ""
+                           0 0 0 0 "" 0 0 0 0 0 0 "" 0 ""
+                           0 0 0 "" (vec) 0 0 "" nil 0 0 0 0 "" 0 0 0 0
+                           0 0 nil nil oh rh))
+                    (out-entry (st/make-uioutcomeentry rh cid req-dom req-gen 0 0 0 0 0 nil nil))
+                    (o-map (put (st/uiconsentledger-owner-handles lg) oh (vec cid owner-dom 0)))
+                    (r-map (put (st/uiconsentledger-req-handles lg) rk cid))
+                    (lg1 (st/make-uiconsentledger
+                           (st/uiconsentledger-boot-id lg) (st/uiconsentledger-display-epoch lg)
+                           (st/uiconsentledger-cooldown-base-ms lg) (fx+ cid 1)
+                           (st/uiconsentledger-next-ticket-id lg) (st/uiconsentledger-next-receipt-id lg)
+                           (fx+ oh 1) (put (st/uiconsentledger-next-ep-handles lg) ek (fx+ rh 1))
+                           rec (map) nil (st/uiconsentledger-tickets lg)
+                           (put (st/uiconsentledger-outcomes lg) rk out-entry)
+                           (st/uiconsentledger-receipts lg) (st/uiconsentledger-history lg)
+                           (st/uiconsentledger-cooldowns lg) (st/uiconsentledger-streaks lg)
+                           (cons now-ms recent) o-map r-map sa)))
+               (res/Ok (st/make-uiadmitout lg1 t rh oh cid)))))))))
+
+  ;; Admit a SYSTEM-ACTION(16) or INSTALL(8) confirmation record binding consumer-dom (Opus M9/Neon #9).
+  (def os-consent-admit-sys ((lg st/UiConsentLedger) (kind i64) (owner-dom i64) (sys-req-id i64)
+                             (action-digest str) (tgt-kind i64) (tgt-a i64) (tgt-b i64) (tgt-c i64)
+                             (tgt-digest str) (consumer-dom i64) (consumer-epoch i64) (receipt-slot i64)
+                             (page-visible bool) (now-ms i64) (timeout-ms i64))
+      -> (res/Result st/UiAdmitOut str)
+    (let ((sa (st/uiconsentledger-scanout lg)))
+      (cond
+        ((or (st/os-consent-quarantined-p sa) (st/scanoutauthority-framed-ro sa) (st/os-consent-locked-p sa))
+         (res/Err "ERR_STATE: desktop fenced or locked"))
+        ((or (and (not (fx= kind (st/CONSENT-INSTALL))) (not (fx= kind (st/CONSENT-SYSTEM-ACTION))))
+             (not (ui/os-ui-valid-id-p owner-dom)) (not (ui/os-ui-valid-id-p sys-req-id))
+             (fx<= (len action-digest) 0)
+             (fx< tgt-kind (st/SYSTGT-STAGING)) (fx> tgt-kind (st/SYSTGT-CLIPBOARD))
+             (and (fx= kind (st/CONSENT-INSTALL)) (not (fx= tgt-kind (st/SYSTGT-STAGING))))
+             (and (fx= tgt-kind (st/SYSTGT-CLIPBOARD)) (not (fx= kind (st/CONSENT-SYSTEM-ACTION))))
+             (not (ui/os-ui-valid-id-p consumer-dom))
+             (not (ui/os-ui-valid-id-p consumer-epoch)) (not (ui/os-ui-valid-id-p receipt-slot))
+             (not (ui/os-ui-valid-ts-p now-ms)))
+         (res/Err "ERR_ARG: invalid system confirmation parameters"))
+        ((not (null (st/uiconsentledger-active lg))) (res/Err "ERR_STATE: another consent record is pending"))
+        ((not (ui/os-ui-consent-admit-core (st/REQ-CLASS-SYSTEM) 1 (ui/HOLDER-DISPLAY) 0 1 1 kind 0
+                                           1 0 0 1 0 now-ms 0 (if page-visible 1 0) 0))
+         (res/Err "ERR_RIGHTS: system confirmation denied by Root 12"))
+        (t
+         (let* ((cid (st/uiconsentledger-next-consent-id lg))
+                (dl (st/add-ts now-ms timeout-ms))
+                (rec (st/make-consentrecord
+                       cid kind (st/REQ-CLASS-SYSTEM) (st/LEDGER-PENDING) (st/uiconsentledger-display-epoch lg)
+                       (st/uiconsentledger-boot-id lg) owner-dom 1 1 1 owner-dom 1 1 (st/ARM-DISARMED)
+                       0 0 0 0 now-ms dl 0 0 0 1 1 ""
+                       0 0 0 0 "" 0 0 0 0 0 0 "" 0 ""
+                       0 0 sys-req-id action-digest (vec) 0 0 "" nil
+                       tgt-kind tgt-a tgt-b tgt-c tgt-digest consumer-dom consumer-epoch receipt-slot
+                       (st/uiconsentledger-display-epoch lg) 0 0 nil nil 0 0))
+                (lg1 (st/lg-set (st/lg-set (st/lg-set (st/lg-set lg 9 (fx+ cid 1)) 0 rec) 6 (map)) 7 nil)))
+           (res/Ok (st/make-uiadmitout lg1 t 0 0 cid)))))))
+
+  ;; Bind the active record's owner-local handle to the live owner endpoint incarnation at PickRequested
+  ;; or media notice delivery (refuses gen <= 0; Codex #13).
+  (def os-consent-bind-owner-handle ((lg st/UiConsentLedger) (owner-handle i64) (owner-dom i64) (owner-gen i64))
+      -> (res/Result st/UiConsentLedger str)
+    (let ((rec (st/uiconsentledger-active lg)))
+      (cond
+        ((or (null rec) (not (fx= (st/consentrecord-owner-handle rec) owner-handle))
+             (not (fx= (st/consentrecord-owner-dom rec) owner-dom)))
+         (res/Err "ERR_PERM: owner handle does not match active record"))
+        ((not (ui/os-ui-valid-id-p owner-gen)) (res/Err "ERR_ARG: invalid owner generation"))
+        ((and (fx> (st/consentrecord-owner-gen rec) 0) (not (fx= (st/consentrecord-owner-gen rec) owner-gen)))
+         (res/Err "ERR_STALE: owner handle already bound to another incarnation"))
+        (t
+         (let* ((r1 (st/rec-set-f (st/rec-set-f (st/rec-set-f rec 3 owner-dom) 4 owner-gen) 19 owner-handle))
+                (om (put (st/uiconsentledger-owner-handles lg) owner-handle
+                         (vec (st/consentrecord-consent-id rec) owner-dom owner-gen))))
+           (res/Ok (st/lg-set (st/lg-set lg 0 r1) 12 om)))))))
+
+  ;; Mark an admitted PENDING/PRESENTED overlay unavailable (busy sensor or restarting owner).
+  (def os-consent-mark-unavailable ((lg st/UiConsentLedger)) -> (res/Result st/UiConsentLedger str)
+    (let ((rec (st/uiconsentledger-active lg)))
+      (cond
+        ((null rec) (res/Err "ERR_STATE: no active consent"))
+        ((and (not (fx= (st/consentrecord-state rec) (st/LEDGER-PENDING)))
+              (not (fx= (st/consentrecord-state rec) (st/LEDGER-PRESENTED))))
+         (res/Err "ERR_STATE: record already confirmed or closing"))
+        (t (res/Ok (st/lg-with-active lg
+                     (st/rec-upd-overlay rec (st/consentrecord-state rec) (st/ARM-DISARMED)
+                                      (st/consentrecord-presented-us rec) (st/consentrecord-presented-input-seq rec)
+                                      (st/consentrecord-presented-frame-seq rec) (st/consentrecord-geom-ep rec)
+                                      (fx+ (st/consentrecord-content-ep rec) 1) "" t)))))))
+
+  ;; Record complete overlay presentation (PENDING -> PRESENTED, or superseding PRESENTED -> PRESENTED)
+  ;; sealing presented-content-digest (Neon #9/Codex #14). Arms iff baseline-clean and not unavailable.
+  (def os-consent-present ((lg st/UiConsentLedger) (presented-us i64) (presented-in-seq i64)
+                           (presented-fseq i64) (geom-ep i64) (content-ep i64)
+                           (content-digest str) (baseline-clean bool)) -> (res/Result st/UiConsentLedger str)
+    (let ((rec (st/uiconsentledger-active lg)))
+      (cond
+        ((null rec) (res/Err "ERR_STATE: no active consent"))
+        ((and (not (fx= (st/consentrecord-state rec) (st/LEDGER-PENDING)))
+              (not (fx= (st/consentrecord-state rec) (st/LEDGER-PRESENTED))))
+         (res/Err "ERR_STATE: confirmed or minting record is frozen"))
+        ((or (not (ui/os-ui-valid-ts-p presented-us)) (not (ui/os-ui-valid-ts-p presented-in-seq))
+             (not (ui/os-ui-valid-id-p presented-fseq)) (not (ui/os-ui-valid-id-p geom-ep))
+             (not (ui/os-ui-valid-id-p content-ep)) (fx<= (len content-digest) 0))
+         (res/Err "ERR_ARG: invalid presentation stamps"))
+        ((or (fx< geom-ep (st/consentrecord-geom-ep rec)) (fx< content-ep (st/consentrecord-content-ep rec)))
+         (res/Err "ERR_STALE: presentation older than current overlay epochs"))
+        (t
+         (let ((arm (if (and baseline-clean (not (st/consentrecord-unavailable rec))) (st/ARM-ARMED) (st/ARM-DISARMED))))
+           (res/Ok (st/lg-with-active lg
+                     (st/rec-upd-overlay rec (st/LEDGER-PRESENTED) arm presented-us presented-in-seq
+                                      presented-fseq geom-ep content-ep content-digest
+                                      (st/consentrecord-unavailable rec)))))))))
+
+  ;; Disarm the active overlay (held or unknown key/contact at presentation; Section 7.3).
+  (def os-consent-disarm ((lg st/UiConsentLedger)) -> st/UiConsentLedger
+    (let ((rec (st/uiconsentledger-active lg)))
+      (if (or (null rec) (not (fx= (st/consentrecord-state rec) (st/LEDGER-PRESENTED)))) lg
+        (st/lg-with-active lg
+          (st/rec-upd-overlay rec (st/consentrecord-state rec) (st/ARM-DISARMED)
+                           (st/consentrecord-presented-us rec) (st/consentrecord-presented-input-seq rec)
+                           (st/consentrecord-presented-frame-seq rec) (st/consentrecord-geom-ep rec)
+                           (st/consentrecord-content-ep rec) (st/consentrecord-presented-content-digest rec)
+                           (st/consentrecord-unavailable rec))))))
+
+  ;; Transition DISARMED -> REARM-PENDING bumping content_ep so a fresh qualifying presentation arms it.
+  (def os-consent-rearm-ready ((lg st/UiConsentLedger)) -> st/UiConsentLedger
+    (let ((rec (st/uiconsentledger-active lg)))
+      (if (or (null rec) (not (fx= (st/consentrecord-state rec) (st/LEDGER-PRESENTED)))
+              (not (fx= (st/consentrecord-arm-state rec) (st/ARM-DISARMED))) (st/consentrecord-unavailable rec))
+        lg
+        (st/lg-with-active lg
+          (st/rec-upd-overlay rec (st/consentrecord-state rec) (st/ARM-REARM-PENDING)
+                           (st/consentrecord-presented-us rec) (st/consentrecord-presented-input-seq rec)
+                           (st/consentrecord-presented-frame-seq rec) (st/consentrecord-geom-ep rec)
+                           (fx+ (st/consentrecord-content-ep rec) 1) "" (st/consentrecord-unavailable rec))))))
+
+  ;; Export one candidate tile into the active PHOTO-PICK record (Section 7.4).
+  ;; When PRESENTED, bumps content_ep AND sets ARM-REARM-PENDING so Share requires a fresh PRESENT (Opus M3).
+  (def os-consent-picker-export-tile ((lg st/UiConsentLedger) (owner-handle i64) (owner-dom i64) (owner-gen i64)
+                                      (owner-hwm i64) (owner-fhwm i64) (owner-sinks-ceil i64)
+                                      (tile-idx i64) (parent-slot i64) (parent-slot-ep i64)
+                                      (space-id i64) (obj-id i64) (cid str) (policy-epoch i64)
+                                      (type-bit i64) (conf-cls i64) (allowed-sinks i64)
+                                      (origin-foreign i64) (obj-owner-dom i64) (raw-label str)
+                                      (meta-rev i64) (decode-ok bool) (ready-us i64))
+      -> (res/Result st/UiConsentLedger str)
+    (let ((oh-st (st/check-owner-handle lg owner-handle owner-dom owner-gen))
+          (rec (st/uiconsentledger-active lg)))
+      (cond
+        ((fx= oh-st 0) (res/Err "ERR_PERM: unknown, unbound or foreign owner consent handle"))
+        ((or (fx= oh-st 2) (null rec)) (res/Err "ERR_STATE: consent record already closed"))
+        ((or (not (fx= (st/consentrecord-kind rec) (st/CONSENT-PHOTO-PICK)))
+             (and (not (fx= (st/consentrecord-state rec) (st/LEDGER-PENDING)))
+                  (not (fx= (st/consentrecord-state rec) (st/LEDGER-PRESENTED))))
+             (st/consentrecord-unavailable rec))
+         (res/Err "ERR_STATE: record cannot accept tile exports"))
+        ((or (fx< tile-idx 0) (fx>= tile-idx 64)
+             (not (ui/os-ui-valid-id-p parent-slot)) (not (ui/os-ui-valid-id-p parent-slot-ep))
+             (not (ui/os-ui-valid-ts-p ready-us)))
+         (res/Err "ERR_ARG: invalid tile export parameters"))
+        ((or (fx> owner-hwm 1) (not (fx= owner-fhwm 0))
+             (not (fx= (fxand owner-sinks-ceil (acc/SINK-NET-EXTERNAL)) (acc/SINK-NET-EXTERNAL))))
+         (res/Err "ERR_RIGHTS: owner provenance does not admit sink 16"))
+        ((and (fx> (st/consentrecord-parent-space-slot rec) 0)
+              (or (not (fx= (st/consentrecord-parent-space-slot rec) parent-slot))
+                  (not (fx= (st/consentrecord-parent-slot-epoch rec) parent-slot-ep))))
+         (res/Err "ERR_RIGHTS: tile export must use bound parent space_slot"))
+        (t
+         (let* ((elig (and decode-ok (ui/os-ui-valid-id-p obj-id)
+                           (st/picker-obj-eligible-p type-bit conf-cls allowed-sinks origin-foreign)))
+                (prev (if (has (st/uiconsentledger-tiles lg) tile-idx) (get (st/uiconsentledger-tiles lg) tile-idx) nil))
+                (tgen (if (null prev) 1 (fx+ (st/uipickertile-tile-gen prev) 1)))
+                (bgen (if elig (if (null prev) 1 (fx+ (st/uipickertile-bmp-gen prev) 1)) 0))
+                (tile (st/make-uipickertile tile-idx tgen bgen space-id obj-id cid policy-epoch
+                                         type-bit conf-cls allowed-sinks origin-foreign obj-owner-dom
+                                         raw-label meta-rev (not elig) ready-us))
+                (sel0 (st/uiconsentledger-selected-tile lg))
+                (sel1 (if (and (not (null sel0)) (fx= (st/uipickertile-tile-idx sel0) tile-idx)) nil sel0))
+                (is-pres (fx= (st/consentrecord-state rec) (st/LEDGER-PRESENTED)))
+                (cep (if is-pres (fx+ (st/consentrecord-content-ep rec) 1) (st/consentrecord-content-ep rec)))
+                (arm (if is-pres (st/ARM-REARM-PENDING) (st/consentrecord-arm-state rec)))
+                (pslot (if (fx> (st/consentrecord-parent-space-slot rec) 0) (st/consentrecord-parent-space-slot rec) parent-slot))
+                (psep (if (fx> (st/consentrecord-parent-slot-epoch rec) 0) (st/consentrecord-parent-slot-epoch rec) parent-slot-ep))
+                (r1 (st/rec-set-f (st/rec-set-f (st/rec-set-f (st/rec-set-f (st/rec-set-f (st/rec-set-f rec 4 owner-gen) 5 arm) 6 cep)
+                                                              7 (if is-pres "" (st/consentrecord-presented-content-digest rec))) 8 pslot) 9 psep)))
+           (res/Ok (st/lg-set (st/lg-set (st/lg-set lg 0 r1) 6 (put (st/uiconsentledger-tiles lg) tile-idx tile)) 7 sel1)))))))
+
+  ;; Select a decoded non-placeholder picker tile (Section 7.4 item 5).
+  ;; Bumps content_ep AND sets ARM-REARM-PENDING so Share requires a fresh PRESENT restarting the 400ms clock (Opus M3).
+  (def os-consent-picker-select-tile ((lg st/UiConsentLedger) (tile-idx i64) (click-us i64) (delay-us i64)
+                                      (owner-name str) (disclosure-digest str))
+      -> (res/Result st/UiConsentLedger str)
+    (let ((rec (st/uiconsentledger-active lg)))
+      (cond
+        ((null rec) (res/Err "ERR_STATE: no active consent"))
+        ((or (not (fx= (st/consentrecord-kind rec) (st/CONSENT-PHOTO-PICK)))
+             (not (fx= (st/consentrecord-state rec) (st/LEDGER-PRESENTED)))
+             (st/consentrecord-unavailable rec))
+         (res/Err "ERR_STATE: picker not ready for selection"))
+        ((not (has (st/uiconsentledger-tiles lg) tile-idx)) (res/Err "ERR_ARG: unknown tile index"))
+        (t
+         (let ((tl (get (st/uiconsentledger-tiles lg) tile-idx)))
+           (cond
+             ((st/uipickertile-placeholder tl) (res/Err "ERR_STATE: placeholder tile is not selectable"))
+             ((fx< click-us (st/add-ts (st/uipickertile-ready-us tl) delay-us))
+              (res/Err "ERR_STATE: tile changed within enable delay"))
+             (t
+              (let* ((slabel (st/os-consent-sanitize-label (st/uipickertile-label tl)))
+                     (rdig (sha256 (cat "AOSD-REV1|Unverified preview|(app-provided):" slabel
+                                        "|Owned by " owner-name "|" disclosure-digest
+                                        "|" (str (st/uipickertile-tile-idx tl))
+                                        "|" (str (st/uipickertile-tile-gen tl))
+                                        "|" (str (st/uipickertile-bmp-gen tl)))))
+                     (r1 (st/make-consentrecord
+                           (st/consentrecord-consent-id rec) (st/consentrecord-kind rec) (st/consentrecord-req-class rec)
+                           (st/consentrecord-state rec) (st/consentrecord-display-epoch rec) (st/consentrecord-req-boot rec)
+                           (st/consentrecord-req-dom rec) (st/consentrecord-req-gen rec) (st/consentrecord-req-surface-id rec)
+                           (st/consentrecord-req-surf-epoch rec) (st/consentrecord-owner-dom rec) (st/consentrecord-owner-gen rec)
+                           (st/consentrecord-egress-epoch rec) (st/ARM-REARM-PENDING) (st/consentrecord-sink rec)
+                           (st/consentrecord-max-count rec) (st/consentrecord-duration-ms rec) (st/consentrecord-stills rec)
+                           (st/consentrecord-admitted-ms rec) (st/consentrecord-deadline-ms rec)
+                           (st/consentrecord-presented-us rec) (st/consentrecord-presented-input-seq rec)
+                           (st/consentrecord-presented-frame-seq rec) (st/consentrecord-geom-ep rec)
+                           (fx+ (st/consentrecord-content-ep rec) 1) ""
+                           (st/consentrecord-parent-space-slot rec) (st/consentrecord-parent-slot-epoch rec)
+                           (st/uipickertile-space-id tl) (st/uipickertile-obj-id tl) (st/uipickertile-cid tl)
+                           (st/uipickertile-policy-epoch tl) (st/uipickertile-type-bit tl)
+                           (st/uipickertile-conf-cls tl) (st/uipickertile-allowed-sinks tl)
+                           (st/uipickertile-origin-foreign tl) (st/uipickertile-owner-dom tl)
+                           (st/uipickertile-label tl) (st/uipickertile-meta-rev tl) rdig
+                           (st/consentrecord-confirm-ms rec) (st/consentrecord-ticket-id rec)
+                           (st/consentrecord-sys-request-id rec) (st/consentrecord-sys-action-digest rec)
+                           (st/consentrecord-sys-row-decisions rec) (st/consentrecord-confirm-control-version rec)
+                           (st/consentrecord-confirm-evidence-id rec) (st/consentrecord-confirm-content-digest rec)
+                           (st/consentrecord-confirm-used rec) (st/consentrecord-sys-target-kind rec)
+                           (st/consentrecord-sys-target-a rec) (st/consentrecord-sys-target-b rec)
+                           (st/consentrecord-sys-target-c rec) (st/consentrecord-sys-target-digest rec)
+                           (st/consentrecord-sys-consumer-dom rec) (st/consentrecord-sys-consumer-epoch rec)
+                           (st/consentrecord-sys-receipt-slot rec) (st/consentrecord-sys-issuing-display-epoch rec)
+                           (st/consentrecord-outcome rec) (st/consentrecord-minted-slot rec)
+                           (st/consentrecord-notify-reserved rec) (st/consentrecord-unavailable rec)
+                           (st/consentrecord-owner-handle rec) (st/consentrecord-req-handle rec))))
+                (res/Ok (st/lg-set (st/lg-set lg 0 r1) 7 tl))))))))))
+
+  ;; Record Root 11-accepted user CONFIRM comparing content-digest against presented-content-digest.
+  (def os-consent-confirm ((lg st/UiConsentLedger) (delay-us i64) (live-geom-ep i64) (live-content-ep i64)
+                           (visible bool) (evidence-ok bool) (ev inp/UiEvent) (ev-seq i64) (ev-lag-us i64)
+                           (quiet inp/UiQuiet) (entry inp/UiEntry) (need-auth-dev bool) (ev-dev-auth bool)
+                           (control-version i64) (evidence-id i64) (content-digest str)
+                           (row-decisions (vec i64)) (notify-slot-avail bool) (now-ms i64))
+      -> (res/Result st/UiConsentLedger str)
+    (let ((rec (st/uiconsentledger-active lg))
+          (sa (st/uiconsentledger-scanout lg)))
+      (cond
+        ((or (st/os-consent-quarantined-p sa) (st/scanoutauthority-framed-ro sa) (st/os-consent-locked-p sa))
+         (res/Err "ERR_STATE: desktop fenced or locked"))
+        ((null rec) (res/Err "ERR_STATE: no active consent"))
+        ((not (fx= (st/consentrecord-state rec) (st/LEDGER-PRESENTED))) (res/Err "ERR_STATE: overlay is not PRESENTED"))
+        ((or (st/consentrecord-unavailable rec) (not (fx= (st/consentrecord-arm-state rec) (st/ARM-ARMED))))
+         (res/Err "ERR_STATE: overlay is unavailable or not ARMED"))
+        ((fx> now-ms (st/consentrecord-deadline-ms rec)) (res/Err "ERR_STATE: consent deadline expired"))
+        ((and (fx= (st/consentrecord-kind rec) (st/CONSENT-PHOTO-PICK)) (null (st/uiconsentledger-selected-tile lg)))
+         (res/Err "ERR_STATE: no picker tile selected"))
+        ((or (fx<= (len content-digest) 0)
+             (not (equal content-digest (st/consentrecord-presented-content-digest rec))))
+         (res/Err "ERR_STALE: confirm content digest differs from presented overlay"))
+        ((or (fx< ev-lag-us 0)
+             (not (inp/os-input-activation-ok t (st/consentrecord-presented-us rec)
+                                              (st/consentrecord-presented-input-seq rec) delay-us
+                                              (st/consentrecord-geom-ep rec) live-geom-ep
+                                              (st/consentrecord-content-ep rec) live-content-ep
+                                              visible evidence-ok ev ev-seq
+                                              (st/add-ts (inp/uievent-t-us ev) ev-lag-us) quiet entry
+                                              need-auth-dev (if ev-dev-auth 1 0))))
+         (res/Err "ERR_RIGHTS: activation rejected by Root 11"))
+        ((not notify-slot-avail)
+         (res/Ok (op/os-consent-cancel lg now-ms (st/uiconsentledger-cooldown-base-ms lg))))
+        (t
+         (let ((r1 (st/rec-set-f (st/rec-set-f (st/rec-set-f (st/rec-set-f (st/rec-set-f (st/rec-set-f (st/rec-set-f (st/rec-set-f (st/rec-set-f (st/rec-set-f rec 0 (st/LEDGER-CONFIRMED)) 5 (st/ARM-DISARMED)) 10 now-ms) 12 row-decisions) 13 control-version) 14 evidence-id) 15 content-digest) 16 nil) 17 t) 18 nil)))
+           (res/Ok (st/lg-with-active lg r1)))))))
+
+  ;; Owner completion (Root 13): enforces owner-handle binding on ALL app consent kinds (Neon #8).
+  (def os-consent-complete ((lg st/UiConsentLedger) (owner-handle i64) (caller-dom i64) (caller-gen i64)
+                            (decision i64) (req-live bool) (live-req-gen i64) (req-win-live bool)
+                            (live-egress-epoch i64) (page-visible bool) (now-ms i64)
+                            (cooldown-base-ms i64) (minted-media-slot i64))
+      -> (res/Result st/UiCompleteOut str)
+    (let ((sa (st/uiconsentledger-scanout lg))
+          (rec (st/uiconsentledger-active lg))
+          (oh-st (st/check-owner-handle lg owner-handle caller-dom caller-gen)))
+      (cond
+        ((or (st/os-consent-quarantined-p sa) (st/scanoutauthority-framed-ro sa) (st/os-consent-locked-p sa))
+         (res/Err "ERR_STATE: desktop fenced or locked"))
+        ((and (not (fx= decision (st/DECISION-ALLOW))) (not (fx= decision (st/DECISION-DENY))))
+         (res/Err "ERR_ARG: invalid decision"))
+        ((fx= oh-st 0) (res/Err "ERR_PERM: unknown, unbound or foreign owner handle"))
+        ((or (null rec) (fx= oh-st 2)) (res/Err "ERR_STATE: consent record already closed"))
+        (t
+         (let* ((kind (st/consentrecord-kind rec))
+                (is-media (or (fx= kind (st/CONSENT-CAMERA)) (fx= kind (st/CONSENT-MIC))))
+                (obj-id (if (fx= kind (st/CONSENT-PHOTO-PICK)) (st/consentrecord-bound-obj-id rec) 0))
+                (bound-ok (if (and (fx= kind (st/CONSENT-PHOTO-PICK))
+                                   (fx> (len (st/consentrecord-review-digest rec)) 0)
+                                   (fx> (st/consentrecord-bound-obj-id rec) 0)) 1 0))
+                (elig (if (fx= kind (st/CONSENT-PHOTO-PICK))
+                        (if (st/picker-obj-eligible-p (st/consentrecord-bound-type-bit rec)
+                                                   (st/consentrecord-bound-conf-cls rec)
+                                                   (st/consentrecord-bound-allowed-sinks rec)
+                                                   (st/consentrecord-bound-origin-foreign rec)) 1 0) 1))
+                (rc (ui/os-ui-consent-complete-ok-core
+                      caller-dom (st/consentrecord-owner-dom rec) (st/consentrecord-req-dom rec) kind
+                      (st/consentrecord-state rec) decision (if req-live 1 0)
+                      (st/consentrecord-req-gen rec) live-req-gen (st/consentrecord-req-boot rec)
+                      (st/uiconsentledger-boot-id lg) (st/consentrecord-owner-gen rec) caller-gen
+                      (if req-win-live 1 0) obj-id bound-ok elig now-ms (st/consentrecord-deadline-ms rec)
+                      (st/consentrecord-confirm-ms rec) (st/UI-CONSENT-OWNER-MS) (if page-visible 1 0) 0 0)))
+           (cond
+             ((fx= rc 0) (res/Err "ERR_RIGHTS: Root 13 rejected completion"))
+             ((fx= rc 2)
+              (let ((lg1 (st/close-active lg rec (st/OUTCOME-NOT-GRANTED) 0 now-ms cooldown-base-ms nil)))
+                (res/Ok (st/make-uicompleteout lg1 2 0 (st/OUTCOME-NOT-GRANTED)))))
+             (is-media
+              (if (not (fx= live-egress-epoch (st/consentrecord-egress-epoch rec)))
+                (let ((lg1 (st/close-active lg rec (st/OUTCOME-NOT-GRANTED) 0 now-ms cooldown-base-ms nil)))
+                  (res/Ok (st/make-uicompleteout lg1 2 0 (st/OUTCOME-NOT-GRANTED))))
+                (let ((lg1 (st/close-active lg rec (st/OUTCOME-GRANTED) minted-media-slot now-ms cooldown-base-ms nil)))
+                  (res/Ok (st/make-uicompleteout lg1 1 0 (st/OUTCOME-GRANTED))))))
+             (t
+              (let* ((tid (st/uiconsentledger-next-ticket-id lg))
+                     (texp (st/min2 (st/consentrecord-deadline-ms rec)
+                                 (st/add-ts (st/consentrecord-confirm-ms rec) (st/UI-CONSENT-OWNER-MS))))
+                     (ddig (st/os-consent-descriptor-digest
+                             (st/consentrecord-bound-space-id rec) (st/consentrecord-bound-obj-id rec)
+                             (st/consentrecord-bound-cid rec) (st/consentrecord-bound-policy-epoch rec)
+                             (st/consentrecord-bound-type-bit rec) (st/consentrecord-bound-conf-cls rec)
+                             (st/consentrecord-bound-allowed-sinks rec) (st/consentrecord-bound-origin-foreign rec)
+                             (st/consentrecord-bound-owner-dom rec) (st/consentrecord-bound-label rec)
+                             (st/consentrecord-bound-meta-rev rec)))
+                     (clease (st/add-ts now-ms (st/UI-PICKER-LEASE-MS)))
+                     (tk (st/make-consentticket tid (st/uiconsentledger-boot-id lg) (st/consentrecord-consent-id rec)
+                                             (st/TICKET-ARMED) texp (st/consentrecord-req-dom rec)
+                                             (st/consentrecord-req-gen rec) (st/consentrecord-owner-dom rec) caller-gen
+                                             (st/consentrecord-parent-space-slot rec) (st/consentrecord-parent-slot-epoch rec)
+                                             ddig (st/consentrecord-egress-epoch rec) (st/scanoutauthority-fence-gen sa)
+                                             0 clease))
+                     (r1 (st/rec-set-f (st/rec-set-f (st/rec-set-f (st/rec-set-f (st/rec-set-f rec 0 (st/LEDGER-MINTING)) 4 caller-gen) 5 (st/ARM-DISARMED)) 11 tid) 18 nil))
+                     (lg1 (st/lg-set (st/lg-set (st/lg-set lg 10 (fx+ tid 1)) 0 r1) 1 (put (st/uiconsentledger-tickets lg) tid tk))))
+                (res/Ok (st/make-uicompleteout lg1 1 tid 0))))))))))
+
+  ;; Admit an Inspector single-target revocation confirmation enforcing dom=11 cooldown,
+  ;; streak and global rate limit per Section 7.8 (Opus M-D).
+  (def os-consent-admit-inspector-revoke ((lg st/UiConsentLedger) (sys-req-id i64) (action-digest str)
+                                          (tgt-a i64) (tgt-b i64) (tgt-c i64) (consumer-dom i64)
+                                          (consumer-epoch i64) (page-visible bool) (now-ms i64)
+                                          (timeout-ms i64) (global-max i64)) -> (res/Result st/UiAdmitOut str)
+    (let* ((cd (if (has (st/uiconsentledger-cooldowns lg) 11) (get (st/uiconsentledger-cooldowns lg) 11) 0))
+           (recent (st/prune-recent (st/uiconsentledger-recent-admits lg) now-ms nil)))
+      (cond
+        ((fx< now-ms cd) (res/Err "ERR_LIMIT: inspector revocation cooldown active"))
+        ((fx>= (len recent) global-max) (res/Ok (st/make-uiadmitout lg nil 0 0 0)))
+        (t
+         (let ((ra (os-consent-admit-sys lg (st/CONSENT-SYSTEM-ACTION) 14 sys-req-id action-digest
+                                         (st/SYSTGT-GRANT-OR-SESSION) tgt-a tgt-b tgt-c ""
+                                         consumer-dom consumer-epoch 1 page-visible now-ms timeout-ms)))
+           (if (res/err-p ra) ra
+             (let* ((ao (res/ok-val ra)) (lg1 (st/uiadmitout-ledger ao))
+                    (rec (st/uiconsentledger-active lg1))
+                    (r1 (if (null rec) nil (st/rec-set-f (st/rec-set-f rec 1 11) 2 1)))
+                    (lg2 (st/lg-set (st/lg-set lg1 0 r1) 11 (cons now-ms recent))))
+               (res/Ok (st/make-uiadmitout lg2 t 0 0 (st/uiadmitout-consent-id ao))))))))))
+  ;; Admit a vault SYSTEM-ACTION(16) confirmation for SYSTGT-VAULT-LEASE(6) or SYSTGT-VAULT-ACTION(7).
+  ;; Enforces per-requester cooldown (10s..60s on deny), <= 3/min vault sub-budget within global-max (6/min),
+  ;; and binds consumer-dom = 18 (vaultd) while preserving full live presentation/arming evidence (PREREQ-SHELL).
+  (def os-consent-admit-vault ((lg st/UiConsentLedger) (req-dom i64) (req-gen i64) (sys-req-id i64)
+                               (action-digest str) (tgt-kind i64) (tgt-a i64) (tgt-b i64) (tgt-c i64)
+                               (tgt-digest str) (consumer-epoch i64) (receipt-slot i64)
+                               (page-visible bool) (now-ms i64) (timeout-ms i64)
+                               (vault-recent-count i64) (global-max i64))
+      -> (res/Result st/UiAdmitOut str)
+    (let* ((sa (st/uiconsentledger-scanout lg))
+           (recent (st/prune-recent (st/uiconsentledger-recent-admits lg) now-ms nil))
+           (cd (if (has (st/uiconsentledger-cooldowns lg) req-dom)
+                 (get (st/uiconsentledger-cooldowns lg) req-dom) 0)))
+      (cond
+        ((or (st/os-consent-quarantined-p sa) (st/scanoutauthority-framed-ro sa) (st/os-consent-locked-p sa))
+         (res/Err "ERR_STATE: desktop fenced or locked"))
+        ((and (not (fx= tgt-kind (st/SYSTGT-VAULT-LEASE)))
+              (not (fx= tgt-kind (st/SYSTGT-VAULT-ACTION))))
+         (res/Err "ERR_ARG: tgt-kind must be SYSTGT-VAULT-LEASE(6) or SYSTGT-VAULT-ACTION(7)"))
+        ((or (not (ui/os-ui-valid-id-p req-dom)) (not (ui/os-ui-valid-id-p req-gen))
+             (not (ui/os-ui-valid-id-p sys-req-id)) (fx<= (len action-digest) 0)
+             (not (ui/os-ui-valid-id-p consumer-epoch)) (not (ui/os-ui-valid-id-p receipt-slot))
+             (not (ui/os-ui-valid-ts-p now-ms)))
+         (res/Err "ERR_ARG: invalid vault confirmation parameters"))
+        ((not (null (st/uiconsentledger-active lg)))
+         (res/Err "ERR_STATE: another consent record is pending"))
+        ((fx< now-ms cd)
+         (res/Err "ERR_BUSY: requester under vault consent cooldown"))
+        ((or (fx>= vault-recent-count 3) (fx>= (len recent) global-max))
+         (res/Err "ERR_BUSY: vault consent rate budget exceeded"))
+        ((not (ui/os-ui-consent-admit-core (st/REQ-CLASS-SYSTEM) 1 (ui/HOLDER-DISPLAY) 0 1 1
+                                           (st/CONSENT-SYSTEM-ACTION) 0 1 0 0 1 0 now-ms 0
+                                           (if page-visible 1 0) 0))
+         (res/Err "ERR_RIGHTS: vault confirmation denied by Root 12"))
+        (t
+         (let* ((cid (st/uiconsentledger-next-consent-id lg))
+                (dl (st/add-ts now-ms timeout-ms))
+                (rec (st/make-consentrecord
+                       cid (st/CONSENT-SYSTEM-ACTION) (st/REQ-CLASS-SYSTEM) (st/LEDGER-PENDING)
+                       (st/uiconsentledger-display-epoch lg) (st/uiconsentledger-boot-id lg)
+                       req-dom req-gen 1 1 14 1 1 (st/ARM-DISARMED)
+                       0 0 0 0 now-ms dl 0 0 0 1 1 ""
+                       0 0 0 0 "" 0 0 0 0 0 0 "" 0 ""
+                       0 0 sys-req-id action-digest (vec) 0 0 "" nil
+                       tgt-kind tgt-a tgt-b tgt-c tgt-digest 18 consumer-epoch receipt-slot
+                       (st/uiconsentledger-display-epoch lg) 0 0 nil nil 0 0))
+                (lg1 (st/make-uiconsentledger
+                       (st/uiconsentledger-boot-id lg) (st/uiconsentledger-display-epoch lg)
+                       (st/uiconsentledger-cooldown-base-ms lg) (fx+ cid 1)
+                       (st/uiconsentledger-next-ticket-id lg) (st/uiconsentledger-next-receipt-id lg)
+                       (st/uiconsentledger-next-owner-handle lg) (st/uiconsentledger-next-ep-handles lg)
+                       rec (map) nil (st/uiconsentledger-tickets lg) (st/uiconsentledger-outcomes lg)
+                       (st/uiconsentledger-receipts lg) (st/uiconsentledger-history lg)
+                       (st/uiconsentledger-cooldowns lg) (st/uiconsentledger-streaks lg)
+                       (cons now-ms recent) (st/uiconsentledger-owner-handles lg)
+                       (st/uiconsentledger-req-handles lg) sa)))
+           (res/Ok (st/make-uiadmitout lg1 t 0 0 cid)))))))
+)

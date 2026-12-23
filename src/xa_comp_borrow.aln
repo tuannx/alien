@@ -985,17 +985,17 @@
 ;; cold blocks (up to 16 splits/block), returning `(head-blk . extra-blks)` or nil when no expansion applies.
 (def- xa-air-ptw-split-cold-blk (blk (b i64) b-st uses valtbl pfx (step i64))
   (xa-air-ptw-split-cold-loop blk b b-st uses valtbl pfx step nil))
-;; Expand all proven cold FBIP blocks across `blocks[b..nb)` using `xa-air-ptw-split-cold-blk`.
+;; Expand all proven cold FBIP blocks across `blocks[b..nb)` using `xa-air-ptw-split-cold-blk` in O(N + K).
 (def xa-air-ptw-inline-cold-blks-ex (blocks (b i64) (nb i64) name-st uses valtbl pfx acc extra)
   (if (fx>= b nb)
-    (xa-air-list-to-vec (xa-append-fast (reverse acc) extra))
+    (xa-air-list-to-vec (xa-append-fast (reverse acc) (reverse extra)))
     (let* ((blk (vec-ref blocks b))
            (b-st (get name-st (xa-air-blk-name blk)))
            (er (xa-air-ptw-split-cold-blk blk b b-st uses valtbl pfx 0)))
       (if (null er)
         (xa-air-ptw-inline-cold-blks-ex blocks (fx+ b 1) nb name-st uses valtbl pfx (cons blk acc) extra)
         (xa-air-ptw-inline-cold-blks-ex blocks (fx+ b 1) nb name-st uses valtbl pfx
-          (cons (car er) acc) (xa-append-fast extra (cdr er)))))))
+          (cons (car er) acc) (xa-rev-prepend (cdr er) extra))))))
 ;; Compute block-name -> entry-state map from converged `exits`, `preds`, `est`, and `deadf`.
 (def xa-air-ptw-name-entries (blocks (i i64) (nb i64) preds exits est deadf acc)
   (cond
@@ -2610,3 +2610,45 @@
   (if (fx< (xa-list-len fns) 256)
     (xa-air-mslf-mod-loop fns nil)
     (xa-be-x64-vec-to-list (pmap-vec xa-air-opt-mod-slf-fn (xa-air-list-to-vec fns)))))
+
+;; True when every block id in `bs` (`(w . guards)`) is non-entry, non-irregular, and non-handler, so `h -> jump p` kills `bs`.
+(def xa-air-ptw-skip-dead-p (blocks bs irr) -> bool
+  (cond
+    ((null bs) t)
+    ((or (fx= (car bs) 0) (has irr (car bs))
+         (xa-air-v-has-attr-p (xa-air-blk-attrs (vec-ref blocks (car bs))) "handler"))
+     nil)
+    (t (xa-air-ptw-skip-dead-p blocks (cdr bs) irr))))
+
+;; Strict allowlist of pure, total, non-allocating, non-trapping, non-mutating, non-escaping AIR-L ops permitted in the
+;; 0..16-instruction prefix before a trailing cold `fbox` sequence: derived from `xa-air-pwf-ro-op-p` minus loads,
+;; trapping div/rem ops, multi-result overflow-checked ALU ops (`l.*.ovf`), thread-context/CPUID ops, raw pointer/tag
+;; ops, and `v.zeroupper`.
+(def- xa-air-ptw-fbox-prefix-op-p (op) -> bool
+  (and (stringp op) (xa-air-pwf-ro-op-p op)
+       (not (xa-set-has op
+              " l.add.ovf l.sub.ovf l.mul.ovf l.sdiv l.srem l.udiv l.urem l.load l.load.imm l.loadx l.tc.load l.cpu.has l.i64.to.ptr l.ptr.add l.ptr.to.i64 l.tag l.untag v.load v.zeroupper "))))
+
+;; True when `insts[i..k)` are strictly pure, non-allocating, non-trapping, non-side-effecting prefix ops (e.g. cold-sunk `l.fix.word`).
+(def- xa-air-ptw-fbox-prefix-ok-p (insts (i i64) (k i64)) -> bool
+  (cond
+    ((fx>= i k) t)
+    ((xa-air-ptw-fbox-prefix-op-p (xa-air-pwf-op (xa-air-v-inst-at insts i)))
+     (xa-air-ptw-fbox-prefix-ok-p insts (fx+ i 1) k))
+    (t nil)))
+
+;; True when paramless cold non-handler jump block `blk` has 0..16 pure prefix ops followed by a trailing 2-inst u64 or 4-inst f32/f64 `fbox`.
+(def xa-air-ptw-fbox-blk-ok-p (blk uses) -> bool
+  (let* ((at (xa-air-blk-attrs blk)) (insts (xa-air-blk-insts blk)) (ni (xa-air-v-ninsts insts))
+         (term (xa-air-blk-term blk)) (targs (if (null term) nil (xa-air-term-args term))))
+    (if (not (and (fx>= ni 2) (fx<= ni 20) (xa-air-v-has-attr-p at "cold") (not (xa-air-v-has-attr-p at "handler"))
+                  (null (xa-air-blk-params blk)) (not (null term)) (equal (str (xa-air-term-op term)) "jump")
+                  (pairp targs) (null (cdr targs)) (eq (xa-air-v-op-tag (car targs)) 'blk-ref)))
+      nil
+      (let* ((k4 (fx- ni 4))
+             (m4 (if (and (fx>= k4 0) (fx<= k4 16)) (xa-air-ptw-match-fbox-at insts k4 ni uses) nil)))
+        (if (and (not (null m4)) (fx= (nth 5 m4) 4) (xa-air-ptw-fbox-prefix-ok-p insts 0 k4))
+          t
+          (let* ((k2 (fx- ni 2))
+                 (m2 (if (and (fx>= k2 0) (fx<= k2 16)) (xa-air-ptw-match-fbox-at insts k2 ni uses) nil)))
+            (and (not (null m2)) (fx= (nth 5 m2) 2) (xa-air-ptw-fbox-prefix-ok-p insts 0 k2))))))))

@@ -26,7 +26,7 @@
 (type xai-int-pair (pair i64 i64))
 (type xai-int-pair-list (list xai-int-pair))
 (type xai-rslots-map any)
-(type xai-rslots-ov (map i64 any))
+(type xai-rslots-ov any)
 (type xai-blk-vec (vec xai-int-pair))
 (type xai-inst-map (map i64 list))
 (type xai-inst-vec (vec any))
@@ -441,7 +441,7 @@
 ;; `0..7`, or `-1` for any other tag (such as legacy `'alloc`, which routes to the overflow HAMT map losslessly).
 ;; `'clob` (code 6) marks a frame spill of a call-clobbered dead register (top of the join lattice); `'adr` (code 7)
 ;; marks an R2-03 address spill right below `'clob`.
-(def- xav-rs-enc (v) -> i64
+(def xav-rs-enc (v) -> i64
   (cond
     ((null v) 0)
     ((eq v 'fx) 1)
@@ -475,24 +475,20 @@
             (cond
               ((not (fx= c 0)) (xav-rs-dec c))
               ((numberp rs) nil)
-              (t (let ((ov (cdr (cdr rs)))) (if (fx= (map-len ov) 0) nil (get ov off)))))))
+              (t (let ((ov (cdr (cdr rs)))) (if (xav-rs-ov-has-packed-p ov) (xav-rs-ov-get ov off) nil))))))
          ((numberp rs) nil)
          ((fx< slot 38)
           (let ((c (fxand (fxshr (car (cdr rs)) (fx* (fx- slot 19) 3)) 7)))
             (if (not (fx= c 0))
               (xav-rs-dec c)
-              (let ((ov (cdr (cdr rs)))) (if (fx= (map-len ov) 0) nil (get ov off))))))
-         (t
-          (let ((ov (cdr (cdr rs))))
-            (if (fx= (map-len ov) 0) nil (get ov off)))))))
-    ((numberp rs) nil)
-    (t
-     (let ((ov (cdr (cdr rs))))
-       (if (fx= (map-len ov) 0) nil (get ov off))))))
+              (let ((ov (cdr (cdr rs)))) (if (xav-rs-ov-has-packed-p ov) (xav-rs-ov-get ov off) nil)))))
+         (t (xav-rs-ov-get (cdr (cdr rs)) off)))))
+    ((or (numberp rs) (fx= off 1)) nil)
+    (t (xav-rs-ov-get (cdr (cdr rs)) off))))
 
 ;; Update slot tag at rbp-relative offset `off` in compact bit-packed `rs`, preserving eq when unchanged,
 ;; keeping slots `0..18` (`-16..-160`) as an unboxed 57-bit fixnum, slots `19..37` (`-168..-312`) in `w1`,
-;; and routing deeper slots or unknown tags to the overflow HAMT map `ov`.
+;; and routing deeper slots or unknown tags to the persistent overflow AVL store `ov`.
 (def xav-rs-put ((rs xai-rslots-map) (off i64) val) -> xai-rslots-map
   (let ((c (xav-rs-enc val)))
     (cond
@@ -505,37 +501,38 @@
            (t
             (let* ((w1 (car (cdr rs)))
                    (ov (cdr (cdr rs)))
-                   (nov (if (and (fx> (map-len ov) 0) (has ov off)) (del ov off) ov)))
+                   (nov (xav-rs-ov-del-shallow ov off)))
               (cond
                 ((and (fx= nw0 w0) (eq nov ov)) rs)
-                ((and (fx= w1 0) (fx= (map-len nov) 0)) nw0)
+                ((and (fx= w1 0) (null nov)) nw0)
                 (t (cons nw0 (cons w1 nov)))))))))
       ((and (fx>= c 0) (fx= (fxand off 7) 0) (fx<= off -168) (fx>= off -312))
        (let* ((slot (fx- (fxshr (fx- -16 off) 3) 19))
               (w0 (if (numberp rs) rs (car rs)))
               (w1 (if (numberp rs) 0 (car (cdr rs))))
-              (ov (if (numberp rs) (map) (cdr (cdr rs))))
+              (ov (if (numberp rs) nil (cdr (cdr rs))))
               (nw1 (xav-rs-set-lane w1 slot c))
-              (nov (if (and (fx> (map-len ov) 0) (has ov off)) (del ov off) ov)))
+              (nov (xav-rs-ov-del-shallow ov off)))
          (cond
            ((and (fx= nw1 w1) (eq nov ov)) rs)
-           ((and (fx= nw1 0) (fx= (map-len nov) 0)) w0)
+           ((and (fx= nw1 0) (null nov)) w0)
            (t (cons w0 (cons nw1 nov))))))
+      ((fx= off 1) rs)
       (t
        (let* ((w0a (if (numberp rs) rs (car rs)))
               (w1a (if (numberp rs) 0 (car (cdr rs))))
-              (ov (if (numberp rs) (map) (cdr (cdr rs))))
+              (ov (if (numberp rs) nil (cdr (cdr rs))))
               (w0 (if (and (fx= (fxand off 7) 0) (fx<= off -16) (fx>= off -160))
                     (xav-rs-set-lane w0a (fxshr (fx- -16 off) 3) 0)
                     w0a))
               (w1 (if (and (fx= (fxand off 7) 0) (fx<= off -168) (fx>= off -312))
                     (xav-rs-set-lane w1a (fx- (fxshr (fx- -16 off) 3) 19) 0)
                     w1a))
-              (oldv (if (fx= (map-len ov) 0) nil (get ov off))))
+              (oldv (xav-rs-ov-get ov off)))
          (if (and (fx= w0 w0a) (fx= w1 w1a) (eq oldv val))
            rs
-           (let ((nov (if (null val) (del ov off) (put ov off val))))
-             (if (and (fx= w1 0) (fx= (map-len nov) 0)) w0 (cons w0 (cons w1 nov))))))))))
+           (let ((nov (xav-rs-ov-put-clob ov off oldv val)))
+             (if (and (fx= w1 0) (null nov)) w0 (cons w0 (cons w1 nov))))))))))
 
 ;; Delete slot tag at rbp-relative offset `off` from compact bit-packed `rs`.
 (def xav-rs-del ((rs xai-rslots-map) (off i64)) -> xai-rslots-map
@@ -580,90 +577,62 @@
     ((and (eq va 'fx) (eq vb 'fx)) 'fx)
     (t nil)))
 
-;; Update only left-hand overflow slots whose taint changes in the join.
-(def xav-rslots-merge-left ((ks xai-int-list) (a xai-rslots-ov) (b xai-rslots-ov)) -> xai-rslots-ov
-  (if (null ks)
-    a
-    (let* ((k (car ks))
-           (old (get a k))
-           (v (xav-rslots-merge-val old (get b k))))
-      (xav-rslots-merge-left (cdr ks) (cond ((eq v old) a) ((null v) (del a k)) (t (put a k v))) b))))
-
-;; Add right-only overflow slots not in `orig-a`, demoting allocation pointers that lack left-hand proof.
-(def xav-rslots-merge-right ((ks xai-int-list) (orig-a xai-rslots-ov) (acc xai-rslots-ov) (b xai-rslots-ov)) -> xai-rslots-ov
-  (if (null ks)
-    acc
-    (let* ((k (car ks))
-           (v (if (has orig-a k) nil (xav-rslots-merge-val nil (get b k)))))
-      (xav-rslots-merge-right (cdr ks) orig-a (if (null v) acc (put acc k v)) b))))
-
-;; Fast pointer-first equality for overflow HAMT rslots maps (zero `map-keys` sort).
-(def- xav-rslots-ov-eq-p ((a xai-rslots-ov) (b xai-rslots-ov)) -> bool
+;; Fast O(1) equality for compact bit-packed `rslots` (1 instruction for <= 19-slot frames; `eq`-short-circuited AVL for overflow),
+;; returning `(values equal-p visits)`.
+(def xav-rslots-eq-p-counted ((a xai-rslots-map) (b xai-rslots-map)) -> (values bool i64)
   (cond
-    ((eq a b) t)
-    ((not (fx= (map-len a) (map-len b))) nil)
-    ((fx= (map-len a) 0) t)
-    (t (map-fold (lambda ((ok bool) (k i64) va) -> bool (and ok (has b k) (eq va (get b k)))) t a))))
+    ((eq a b) (values t 0))
+    ((or (numberp a) (numberp b)) (values nil 1))
+    ((or (not (fx= (car a) (car b))) (not (fx= (car (cdr a)) (car (cdr b)))))
+     (values nil 1))
+    (t (xav-rs-ov-eq-s (cdr (cdr a)) (cdr (cdr b))))))
 
-;; Fast O(1) equality for compact bit-packed `rslots` (1 instruction for <= 19-slot frames).
+;; Fast O(1) equality for compact bit-packed `rslots`, delegating to `xav-rslots-eq-p-counted`.
 (def xav-rslots-eq-p ((a xai-rslots-map) (b xai-rslots-map)) -> bool
-  (cond
-    ((eq a b) t)
-    ((or (numberp a) (numberp b)) nil)
-    (t (and (fx= (car a) (car b))
-            (fx= (car (cdr a)) (car (cdr b)))
-            (xav-rslots-ov-eq-p (cdr (cdr a)) (cdr (cdr b)))))))
+  (bind (ok _s) (xav-rslots-eq-p-counted a b) ok))
 
-;; Fold overflow keys `ks` into `acc` using full `(xav-rs-get a k)` / `(xav-rs-get b k)` so mixed packed+overflow slots stay canonical.
-(def- xav-rslots-merge-ov-keys ((ks xai-int-list) (a xai-rslots-map) (b xai-rslots-map) (acc xai-rslots-map)) -> xai-rslots-map
-  (if (null ks)
-    acc
-    (let* ((k (car ks))
-           (v (xav-rslots-merge-val (xav-rs-get a k) (xav-rs-get b k))))
-      (xav-rslots-merge-ov-keys (cdr ks) a b (xav-rs-put acc k v)))))
-
-;; True when any overflow key in `ks` falls in the 38-slot packed range (`-312..-16`, 8-aligned; only synthetic legacy `'alloc` slots).
-(def- xav-rs-ov-has-packed-p ((ks xai-int-list)) -> bool
+;; Merge two compact bit-packed `rslots` values in O(d log M) (zero allocation for <= 19-slot frames, `eq`-short-circuited
+;; persistent AVL merge for overflow slots and deep `'clob` chunks, zero key sorting), returning `(values merged steps)`.
+(def xav-rslots-merge-counted ((a xai-rslots-map) (b xai-rslots-map)) -> (values xai-rslots-map i64)
   (cond
-    ((null ks) nil)
-    ((let ((k (car ks))) (and (fx<= k -16) (fx>= k -312) (fx= (fxand k 7) 0))) t)
-    (t (xav-rs-ov-has-packed-p (cdr ks)))))
-
-;; Merge two compact bit-packed `rslots` values with zero allocation for <= 19-slot frames and shared-HAMT fast paths.
-(def xav-rslots-merge ((a xai-rslots-map) (b xai-rslots-map)) -> xai-rslots-map
-  (cond
-    ((eq a b) a)
+    ((eq a b) (values a 0))
     ((and (numberp a) (numberp b))
-     (xav-rs-merge-word a b (fxxor a b) 0))
+     (values (xav-rs-merge-word a b (fxxor a b) 0) 0))
     (t
      (let* ((w0a (if (numberp a) a (car a)))
             (w1a (if (numberp a) 0 (car (cdr a))))
-            (ova (if (numberp a) (map) (cdr (cdr a))))
+            (ova (if (numberp a) nil (cdr (cdr a))))
             (w0b (if (numberp b) b (car b)))
             (w1b (if (numberp b) 0 (car (cdr b))))
-            (ovb (if (numberp b) (map) (cdr (cdr b))))
+            (ovb (if (numberp b) nil (cdr (cdr b))))
             (nw0 (if (fx= w0a w0b) w0a (xav-rs-merge-word w0a w0b (fxxor w0a w0b) 0)))
             (nw1 (if (fx= w1a w1b) w1a (xav-rs-merge-word w1a w1b (fxxor w1a w1b) 0))))
        (cond
-         ((or (eq ova ovb) (and (fx= (map-len ova) 0) (fx= (map-len ovb) 0)))
-          (cond
-            ((and (fx= nw1 0) (fx= (map-len ova) 0)) nw0)
-            ((and (not (numberp a)) (fx= nw0 w0a) (fx= nw1 w1a)) a)
-            (t (cons nw0 (cons nw1 ova)))))
+         ((or (and (null ova) (null ovb))
+              (and (eq ova ovb) (not (xav-rs-ov-has-packed-p ova))))
+          (values
+            (cond
+              ((and (fx= nw1 0) (null ova)) nw0)
+              ((and (not (numberp a)) (fx= nw0 w0a) (fx= nw1 w1a)) a)
+              (t (cons nw0 (cons nw1 ova))))
+            0))
+         ((or (xav-rs-ov-has-packed-p ova) (xav-rs-ov-has-packed-p ovb))
+          (let* ((base (if (fx= nw1 0) nw0 (cons nw0 (cons nw1 nil))))
+                 (r1 (if (null ova) base (xav-rs-oavl-fold-merge (car ova) a b base)))
+                 (r2 (if (null ovb) r1 (xav-rs-oavl-fold-merge (car ovb) a b r1))))
+            (values (if (xav-rslots-eq-p a r2) a r2) 1)))
          (t
-          (let* ((ka (if (fx= (map-len ova) 0) nil (map-keys ova)))
-                 (kb (if (fx= (map-len ovb) 0) nil (map-keys ovb))))
-            (if (or (xav-rs-ov-has-packed-p ka) (xav-rs-ov-has-packed-p kb))
-              (let* ((base (if (fx= nw1 0) nw0 (cons nw0 (cons nw1 (map)))))
-                     (r1 (if (null ka) base (xav-rslots-merge-ov-keys ka a b base)))
-                     (r2 (if (null kb) r1 (xav-rslots-merge-ov-keys kb a b r1))))
-                (if (xav-rslots-eq-p a r2) a r2))
-              (let* ((nov0 (if (null ka) ova (xav-rslots-merge-left ka ova ovb)))
-                     (nov (if (null kb) nov0 (xav-rslots-merge-right kb ova nov0 ovb))))
-                (cond
-                  ((and (fx= nw1 0) (fx= (map-len nov) 0)) nw0)
-                  ((and (not (numberp a)) (fx= nw0 w0a) (fx= nw1 w1a) (eq nov ova)) a)
-                  (t (cons nw0 (cons nw1 nov)))))))))))))
+          (bind (nov steps) (xav-rs-ov-merge-s ova ovb 0)
+            (values
+              (cond
+                ((and (fx= nw1 0) (null nov)) nw0)
+                ((and (not (numberp a)) (fx= nw0 w0a) (fx= nw1 w1a) (eq nov ova)) a)
+                (t (cons nw0 (cons nw1 nov))))
+              steps))))))))
+
+;; Merge two compact bit-packed `rslots` values with zero allocation for <= 19-slot frames and O(d log M) persistent AVL join.
+(def xav-rslots-merge ((a xai-rslots-map) (b xai-rslots-map)) -> xai-rslots-map
+  (bind (res _s) (xav-rslots-merge-counted a b) res))
 
 ;; True when any slot in 57-bit word `w` (starting at `slot`, bounded to `rem` lanes) is raw (`5/6/7`) below `hi` or `'uninit` (`4`) below `lo`.
 (def xav-rs-word-bad-p ((w i64) (slot i64) (rem i64) (lo i64) (hi i64)) -> bool
@@ -794,7 +763,7 @@
       (equal tgt "rt_b_f64_vec_sum_u") (equal tgt "rt_b_f64_vec_dot_u")
       (equal tgt "rt_ext_bytes_f32_dot_at_u") (equal tgt "rt_ext_bytes_f32_l2_at_u")
       (equal tgt "rt_fma_soft_f64") (equal tgt "rt_fma_soft_f32")
-      (equal tgt "rt_fmsub_soft_f64") (equal tgt "rt_fmsub_soft_f32")
+      (equal tgt "rt_fmsub_soft_f64") (equal tgt "rt_fmsub_soft_f32") (xav-rt-fpx-pa-p tgt)
       (equal tgt "rt_soft_f64_floor") (equal tgt "rt_soft_f64_ceil")
       (equal tgt "rt_soft_f64_trunc") (equal tgt "rt_soft_f64_round")
       (equal tgt "rt_rem_slot") (equal tgt "rt_arena_enter") (equal tgt "rt_arena_unwind_to")
@@ -879,7 +848,7 @@
       "rt_fma_soft_v2f64" "rt_fma_soft_v4f32" "rt_f16_to_f32" "rt_f32_to_f16"
       "rt_f16_widen_v" "rt_f16_narrow_v"
       "rt_soft_f64_floor" "rt_soft_f64_ceil" "rt_soft_f64_trunc" "rt_soft_f64_round")
-    (map)))
+    (xav-rt-fpx-pa-put-set (xav-rt-fpx-pa-pairs) (map))))
 
 ;; Decode an uncounted no-heap-regs `[rbp - 8]` tag `0x5A5A5A00 | (q12 << 4) | q13` into its 8-bit `(q12<<4)|q13`
 ;; payload (with `q12`/`q13` in `{0, 2..6}`, at least one non-zero and distinct), or `0` for any other immediate.
@@ -1012,12 +981,6 @@
     (let ((m (xav-rt-tbl rt-tbls 24 nil)))
       (if (and (not (null m)) (has m fn-name)) (get m fn-name) 0))))
 
-;; Return true if `fn-name` is in `mir-ipra` (O(1) cached slot 21 on per-fn vec `rt-tbls`).
-(def xav-rt-in-ipra-p (rt-tbls (fn-name str)) -> bool
-  (if (and (vecp rt-tbls) (fx>= (vec-len rt-tbls) 22))
-    (at rt-tbls 21)
-    (let ((mp (xav-rt-tbl rt-tbls 13 nil))) (and (not (null mp)) (has mp fn-name)))))
-
 ;; Convert a register index 0..15 into its single-bit 16-bit mask.
 (def xav-bit ((r i64)) -> i64 (fxshl 1 r))
 
@@ -1069,9 +1032,8 @@
        ;; Tail-apply staging: returns rax (0/1) with the callee closure left in r10 (bit 10 stays defined) and the
        ;; call's argument registers loaded; every other caller-saved GPR and all xmm are clobbered.
        (values 3014 1025 65535 0))
-      ((equal lbl "rt_x64_wr_slow")
-       ;; Out-of-line slow half of `rt_w1d_vec_writable`: takes `r10`, returns 0/1 in `r10`, clobbers only `r11` + RFLAGS.
-       (values 2048 1024 0 0))
+      ((equal lbl "rt_x64_wr_slow") (values 2048 1024 0 0)) ;; `rt_x64_wr_slow`: r10->0|1, clobbers r11 + RFLAGS.
+      ((xav-rt-fpx-pa-p lbl) (values 0 0 6 1)) ;; Preserve-all soft-FMA leaf: preserves all GPRs + xmm3..15, xmm0 ret, clobbers xmm1..2.
       ((has rax-only lbl)
        (values 0 1 0 0))
       ((has cca-set lbl)
@@ -2672,43 +2634,6 @@
                 acc))
     0 tm))
 
-;; Fail-closed NZCV flag-clobber check: returns `nil` ONLY on explicitly verified non-flag-writing AArch64 opcodes;
-;; every flag-setting op (`adds-*`, `subs-*`, `adcs`, `cmn-*`, `cmp-*`, `tst-*`, `ccmp-*`, `fcmp-*`), call, label,
-;; and unknown op returns `t` (invalidating `tmap[200]` and `tmap[203]`).
-(def xav-a64-csp-clob-flags-p (op) -> bool
-  (case op
-    ((movz movk movn mov-rr mvn-r mvn-w neg-r clz rbit rev rev32
-      add-r sub-r add-ext sub-ext and-r bic-r orr-r eor-r orn-r mul smulh umulh sdiv udiv udiv32
-      lslv lsrv asrv rorv rorv32 crc32cb crc32ch crc32cw crc32cx
-      add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr
-      and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr
-      msub madd add-i add-i12 sub-i sub-i12 ror-i32 ror-i64
-      and-bm orr-bm eor-bm and-bm0 orr-bm0 eor-bm0 ubfm sbfm csel csinc csinv csneg fcsel-d cset
-      ldur-x stur-x ldur-w stur-w ldursw-x ldur-h stur-h ldursh-x ldur-b stur-b ldursb-x
-      ldur-d stur-d ldur-s stur-s ldur-q stur-q
-      ldr-x str-x ldr-w str-w ldrsw-x ldr-h str-h ldrsh-x ldr-b str-b ldrsb-x
-      ldr-d str-d ldr-s str-s ldr-q str-q
-      ldr-rx str-rx ldr-rw str-rw ldrsw-rx ldr-rh str-rh ldrsh-rx ldr-rb str-rb ldrsb-rx
-      ldr-rd str-rd ldr-rs str-rs ldr-rq str-rq
-      stp-pre stp-off stp-d-off stp-q-off ldp-post ldp-off ldp-d-off ldp-q-off
-      ldar-x stlr-x ldar-w stlr-w ldar-h stlr-h ldar-b stlr-b
-      ldaxr-x ldaxr-w ldaxr-h ldaxr-b stlxr-x stlxr-w stlxr-h stlxr-b
-      casal-x casal-w casal-h casal-b ldaddal-x ldaddal-w ldaddal-h ldaddal-b
-      swpal-x swpal-w swpal-h swpal-b ldsetal-x ldsetal-w ldclral-x ldclral-w
-      adr-lbl adr-lbl-add adr-ldr-x adr-str-x b bcond cbz cbnz tbz tbnz ret nop align32
-      dmb-ish dmb-ishld dmb-oshld dmb-osh dsb-ish dsb-ishst dsb-sy isb yield clrex
-      fadd-d fsub-d fmul-d fdiv-d fsqrt-d frintm-d frintp-d frintz-d fmadd-d fmsub-d
-      fmov-dd fmov-dx fmov-xd fmov-di scvtf-dx fcvtzs-xd
-      fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fmov-ss fmov-sx fmov-xs fcvt-ds fcvt-sd fcvt-sh fcvt-hs
-      cnt-8b addv-8b v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha256h v-sha256h2 v-sha256su1
-      v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-sdot-s4 v-zip1-d v-tbl1-16b
-      v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fdiv v-fmla v-fmls
-      v-fcmeq v-fcmgt v-orr v-and v-bsl v-eor
-      v-mov v-fcvtl v-fcvtl2 v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8 v-sxtl v-addp-d v-faddp-d v-rev32
-      v-sha1h v-sha1su1 v-sha256su0 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-addv v-sminv v-smaxv v-dup-gpr v-fsqrt
-      v-ushr v-usra v-sshr v-shl v-dup-elt v-dup-s v-dup-d v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s v-movi0 v-movi-b16) nil)
-    (else t)))
-
 ;; Propagate `tmap[100..130]` tag-0 GPR masks across `(csel rd r1 r2 cc)` when both `r1` and `r2` are `tag0` or in `tm0[k]`.
 (def- xav-a64-csp-tmap-csel ((st vec) (tm0 map) (tm1 map) (rd i64) (r1 i64) (r2 i64) (gcs map)) -> map
   (let ((t1 (xav-a64-csp-tag0-p (xav-a64-csp-gtok st r1 nil) gcs))
@@ -2939,62 +2864,3 @@
                          (xav-a64-csp-tmap-set-fresh tm1a j d))))
              (xav-a64-csp-tmap-csel st tm0 tm2 d r1 r2 gcs)))
           (t (xav-a64-csp-tmap-fresh-wm tm1a wm j 0)))))))
-
-;; Upgrade one token `cur` to a proven tag-000 word (`(f0 . ns)` when named, `'tag0` otherwise), leaving pointer/frame/stale unchanged.
-(def- xav-a64-csp-tok-to-f0 (cur (gcs map)) -> (or sym pair)
-  (cond
-    ((xav-a64-csp-no-tag0-tok-p cur) cur)
-    ((pairp (xav-a64-csp-tnames cur)) (if (eq (car cur) 'f0) cur (cons 'f0 (cdr cur))))
-    ((xav-a64-csp-tag0-p cur gcs) cur)
-    (t 'tag0)))
-
-;; Refine ONLY GPR `r` in `st` to a proven tag-000 word (never broadcasting to unrelated registers by SSA name).
-(def xav-a64-csp-refine-reg-one ((st vec) (r i64) (gcs map)) -> vec
-  (if (or (fx< r 0) (fx>= r 31))
-    st
-    (let* ((cur (at st r)) (nw (xav-a64-csp-tok-to-f0 cur gcs)))
-      (if (eq nw cur) st (put st r nw)))))
-
-;; Refine every GPR `r` (`[r, 31)`) whose bit is set in `gm` via `xav-a64-csp-refine-reg-one`.
-(def- xav-a64-csp-refine-gmask ((st vec) (gm i64) (r i64) (gcs map)) -> vec
-  (cond
-    ((or (fx>= r 31) (fx= gm 0)) st)
-    ((not (fx= (fxand gm (xav-bit r)) 0))
-     (xav-a64-csp-refine-gmask (xav-a64-csp-refine-reg-one st r gcs) gm (fx+ r 1) gcs))
-    (t (xav-a64-csp-refine-gmask st gm (fx+ r 1) gcs))))
-
-;; Upgrade ONLY GPRs (`300..330`) and frame slots (`< 0`) in `st` whose MIR copy-ID in `tmap` equals `vid`.
-(def xav-a64-csp-refine-vid ((st vec) (vid i64) (gcs map)) -> vec
-  (if (fx< vid 0)
-    st
-    (let* ((tm (at st 67))
-           (s1 (map-fold (lambda ((s vec) (k i64) (v i64)) -> vec
-                           (if (and (fx>= k 300) (fx< k 331) (fx= v vid))
-                             (xav-a64-csp-refine-reg-one s (fx- k 300) gcs)
-                             s))
-                 st tm))
-           (m0 (at s1 64))
-           (m1 (map-fold (lambda ((m map) (k i64) (v i64)) -> map
-                           (if (and (fx< k 0) (fx= v vid) (has m k))
-                             (let* ((cur (get m k)) (nw (xav-a64-csp-tok-to-f0 cur gcs)))
-                               (if (eq nw cur) m (put m k nw)))
-                             m))
-                 m0 tm)))
-      (if (eq m1 m0) s1 (put s1 64 m1)))))
-
-;; On a proven `r == 0` edge, upgrade ONLY MIR-verified copies of `r`'s `(and-bm r src 0 2)` source (`tmap[r]` and `tmap[100+r]`).
-(def xav-a64-csp-refine-tmap-zero ((st vec) (r i64) (gcs map)) -> vec
-  (if (or (fx< r 0) (fx>= r 31))
-    st
-    (let* ((tm (at st 67))
-           (vid (get-or tm r -1))
-           (s1 (if (fx>= vid 0) (xav-a64-csp-refine-vid st vid gcs) st))
-           (gm (get-or tm (fx+ 100 r) 0)))
-      (if (fx> gm 0) (xav-a64-csp-refine-gmask s1 gm 0 gcs) s1))))
-
-;; On a proven `r != 0` edge, upgrade ONLY MIR-verified GPRs in `tmap[150+r]` (set by `(cset r "eq")` after `tmap[200]`).
-(def xav-a64-csp-refine-tmap-nz ((st vec) (r i64) (gcs map)) -> vec
-  (if (or (fx< r 0) (fx>= r 31))
-    st
-    (let ((gm (get-or (at st 67) (fx+ 150 r) 0)))
-      (if (fx> gm 0) (xav-a64-csp-refine-gmask st gm 0 gcs) st))))

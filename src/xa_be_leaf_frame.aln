@@ -694,7 +694,7 @@
       ((211)
        (if (and (not ro-only) (xa-be-x64-leaf-idx-ok-p (nth 2 ins)) (xa-be-x64-leaf-i32-p (nth 4 ins))
                 (numberp (nth 5 ins)) (not (f64p (nth 5 ins))) (>= (nth 5 ins) 0) (<= (nth 5 ins) 3)
-                (numberp (nth 6 ins)) (not (f64p (nth 6 ins))) (>= (nth 6 ins) 0) (<= (nth 6 ins) 8)
+                (numberp (nth 6 ins)) (not (f64p (nth 6 ins))) (>= (nth 6 ins) 0) (<= (nth 6 ins) 10)
                 (xa-be-x64-leaf-xmms-ok-p ins '(3) win64-p))
          (xa-be-x64-leaf-rbits ins '(1 2) rmask 0) -1))
       (else -1))))
@@ -1218,7 +1218,7 @@
     ((2 3 142 44 45 187 188 95 96 196 342 388) 8)
     ((127 128) 32)
     ((339 340) 64)
-    ((210 211) (let ((k (nth 6 ins))) (cond ((or (not (numberp k)) (f64p k) (< k 0) (> k 8)) 0) ((fx= k 8) 16) ((fx>= k 4) 64) ((fx>= k 2) 32) (t 16))))
+    ((210 211) (let ((k (nth 6 ins))) (cond ((or (not (numberp k)) (f64p k) (< k 0) (> k (if (fx= op 211) 10 8))) 0) ((fx= k 9) 8) ((fx= k 10) 4) ((fx= k 8) 16) ((fx>= k 4) 64) ((fx>= k 2) 32) (t 16))))
     (else 0)))
 (def- xa-be-leaf-x64-sib-sc (ins op)
   (case op
@@ -1396,7 +1396,7 @@
       (case op
         ((339 340 342 343 372) 2)
         ((105 113 127 128 129 164 165 166 174 250 252 259 273 274 275 387) 1)
-        ((210 211) (let ((k (nth 6 ins))) (cond ((or (not (numberp k)) (f64p k) (< k 0) (> k 8)) 0) ((fx= k 8) 1) ((fx>= k 4) 2) ((fx>= k 2) 1) (t 0))))
+        ((210 211) (let ((k (nth 6 ins))) (cond ((or (not (numberp k)) (f64p k) (< k 0) (> k (if (fx= op 211) 10 8))) 0) ((fx>= k 9) 0) ((fx= k 8) 1) ((fx>= k 4) 2) ((fx>= k 2) 1) (t 0))))
         (else 0)))))
 ;; True when x86-64 MIR instruction `ins` requires an AVX2 or AVX-512 feature guard.
 (def- xa-be-x64-leaf-avx2-ins-p (ins) (fx> (xa-be-x64-leaf-simd-tier ins) 0))
@@ -2792,6 +2792,165 @@
           (xa-air-mk-fn (xa-air-fn-name fn1) (xa-air-fn-params fn1) (xa-air-fn-rets fn1)
             (fxor (xa-air-fn-effects fn1) 128) (xa-air-fn-caps fn1) (xa-air-fn-blocks fn1)
             (xa-air-fn-valtbl fn1) (xa-air-fn-valord fn1) (xa-air-fn-blkidx fn1) (xa-air-fn-attrs fn1)))))))
+;; True when any operand in `args` is a variable present in frame-pointer set `fpm`.
+(def- xa-be-remat-arg-fp-p (args fpm)
+  (cond
+    ((null args) nil)
+    ((and (eq (xa-air-v-op-tag (car args)) 'var) (has fpm (str (xa-air-v-op-arg1 (car args))))) t)
+    (t (xa-be-remat-arg-fp-p (cdr args) fpm))))
+
+;; Propagate zero-offset `l.alloca` bindings (`am`), frame-derived pointers (`fpm`), bounded unsigned index defs
+;; (`ubm`: `l.and`/`l.urem`/`l.lshr`/`l.zext`), and call-argument frame-pointer GPRs (`cfgprs`) in one block in O(I).
+(def- xa-be-remat-alias-insts (insts i n valtbl am fpm ubm cfgprs)
+  (if (fx>= i n)
+    (vec am fpm ubm cfgprs)
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (op (str (xa-air-inst-op ins)))
+           (dsts (xa-air-inst-dsts ins))
+           (args (xa-air-inst-args ins))
+           (one-d (and (pairp dsts) (null (cdr dsts))))
+           (am1
+             (if (and one-d (or (equal op "l.ptr.to.i64") (equal op "l.i64.to.ptr") (equal op "l.copy"))
+                      (pairp args) (null (cdr args)) (eq (xa-air-v-op-tag (car args)) 'var))
+               (let ((sn (str (xa-air-v-op-arg1 (car args)))))
+                 (if (has am sn) (put am (str (xa-air-v-dst-name (car dsts))) (get am sn)) am))
+               am))
+           (fpm1
+             (if (and one-d
+                      (or (equal op "l.ptr.to.i64") (equal op "l.i64.to.ptr") (equal op "l.copy")
+                          (equal op "l.add") (equal op "l.sub") (equal op "l.select"))
+                      (xa-be-remat-arg-fp-p args fpm))
+               (put fpm (str (xa-air-v-dst-name (car dsts))) t)
+               fpm))
+           (ubm1
+             (if (and one-d (or (equal op "l.and") (equal op "l.urem") (equal op "l.lshr") (equal op "l.zext")))
+               (put ubm (str (xa-air-v-dst-name (car dsts))) t)
+               ubm))
+           (cargs
+             (cond
+               ((or (equal op "call.rt") (equal op "call") (equal op "call.u") (equal op "call.clo") (equal op "h.mv.call"))
+                (if (pairp args) (cdr args) nil))
+               ((or (equal op "call.ext") (equal op "call.ext.raw"))
+                (if (and (pairp args) (pairp (cdr args))) (cdr (cdr args)) nil))
+               ((equal op "call.ext.ind")
+                (if (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args)))) (cdr (cdr (cdr args))) nil))
+               (t nil)))
+           (cfg1 (if (null cargs) cfgprs (xa-be-remat-call-fp-gprs cargs valtbl fpm1 0 cfgprs))))
+      (xa-be-remat-alias-insts insts (fx+ i 1) n valtbl am1 fpm1 ubm1 cfg1))))
+
+;; Walk `blocks` in RPO `ord` once in O(I + E), returning `(vec am fpm ubm cfgprs)`.
+(def- xa-be-remat-alias-blks (blocks mblks vregs nv valtbl ord am fpm ubm cfgprs)
+  (if (null ord)
+    (vec am fpm ubm cfgprs)
+    (let* ((bid (car ord))
+           (insts (xa-air-blk-insts (xa-air-v-blk-at blocks bid)))
+           (r (xa-be-remat-alias-insts insts 0 (xa-air-v-ninsts insts) valtbl am fpm ubm cfgprs))
+           (fpm1 (if (and (vecp mblks) (fx< bid (vec-len mblks)) (fx> nv 0))
+                   (xa-be-remat-fpm-ecs (vec-ref (vec-ref mblks bid) 6) vregs nv (at r 1))
+                   (at r 1))))
+      (xa-be-remat-alias-blks blocks mblks vregs nv valtbl (cdr ord) (at r 0) fpm1 (at r 2) (at r 3)))))
+
+;; Extend frame-derived `fp-vids` set across block-parameter edge copies `(dst-vid . src-vid)` in `mfn` in O(E).
+(def- xa-be-remat-fp-pairs (pairs fp-vids)
+  (if (null pairs)
+    fp-vids
+    (let ((p (car pairs)))
+      (xa-be-remat-fp-pairs (cdr pairs) (if (has fp-vids (cdr p)) (put fp-vids (car p) t) fp-vids)))))
+
+(def- xa-be-remat-fp-ecs (ecs fp-vids)
+  (if (null ecs) fp-vids (xa-be-remat-fp-ecs (cdr ecs) (xa-be-remat-fp-pairs (nth 1 (car ecs)) fp-vids))))
+
+(def- xa-be-remat-fp-ord (ord blks fp-vids)
+  (if (null ord)
+    fp-vids
+    (xa-be-remat-fp-ord (cdr ord) blks (xa-be-remat-fp-ecs (vec-ref (vec-ref blks (car ord)) 6) fp-vids))))
+
+;; Collect x86-64 GPR IDs allocated in `lm` to any frame-derived vreg in `fp-vids` (always including `r11`).
+(def- xa-be-remat-agprs (fp-vids lm)
+  (map-fold
+    (lambda (gs vid _v)
+      (let ((loc (get lm vid)))
+        (if (stringp loc)
+          (let ((gid (xa-be-x64-gpr-id loc)))
+            (if (and (fx>= gid 0) (not (xa-be-x64-in-list-p gid gs))) (cons gid gs) gs))
+          gs)))
+    '(11) fp-vids))
+
+;; Rebuild vector `v` in ONE single O(V) pass replacing every index present in `repl` with `(cons 'alloca off)`
+;; (when `pair-p`) or `(list 'alloca off)` (otherwise); avoids O(A * V) repeated persistent `vec-set` copies.
+(def- xa-be-remat-patch-vec (v i repl pair-p acc)
+  (if (fx< i 0)
+    (xa-air-list-to-vec acc)
+    (let ((off (get repl i)))
+      (xa-be-remat-patch-vec v
+        (fx- i 1)
+        repl
+        pair-p
+        (cons
+          (cond
+            ((null off) (vec-ref v i))
+            (pair-p (cons 'alloca off))
+            (t (list 'alloca off)))
+          acc)))))
+
+;; Shared x86-64/AArch64 linear-time (`O(I + A log A + V + E)`) spilled `l.alloca` + `l.ptr.to.i64`/`l.i64.to.ptr`/`l.copy`
+;; alias rematerialization: converts spilled `(raw-slot k)` frame pointers into `(alloca eff-off)` and records live
+;; frame-derived GPRs in `fr[22]['xa-al-gprs]` (even when zero allocas spilled) so temp saves never spill frame addresses.
+(def xa-be-remat-spilled-allocas (ra-res fr air-l-fn mfn vmap target a-base a-map use-lv-p)
+  (let ((lm (xa-air-ra-res-loc-map ra-res))
+        (lv (xa-air-ra-res-loc-vec ra-res))
+        (fnm (vec-ref mfn 1)))
+    (if (or (null a-map) (fx= (map-len a-map) 0)
+            (and (stringp fnm) (fx>= (len fnm) 3) (string-eq-at fnm 0 "rt_")))
+      (vec ra-res (if use-lv-p (or lv lm) lm) fr)
+      (let* ((ord (xa-air-ra-res-order ra-res))
+             (mblks (xa-air-ra-mfn-blks mfn))
+             (vregs (xa-air-ra-mfn-vregs mfn))
+             (nv (if (vecp vregs) (vec-len vregs) 0))
+             (af (if (null air-l-fn) (vec a-map a-map (map) nil)
+                   (xa-be-remat-alias-blks (xa-air-fn-blocks air-l-fn) mblks vregs nv (xa-air-fn-valtbl air-l-fn) ord a-map a-map (map) nil)))
+             (am (at af 0))
+             (fpm (at af 1))
+             (ubm (at af 2))
+             (cfgprs (if use-lv-p nil (at af 3)))
+             (xm0 (vec-ref fr 25))
+             (xm-map-p (mapp xm0))
+             (st0 (map-fold
+                    (lambda (acc dn aoff)
+                      (let* ((vid (xa-air-ra-vmap-get vmap dn))
+                             (loc (if (null vid) nil (get lm vid))))
+                        (if (xa-air-ra-raw-slot-p loc)
+                          (let* ((off (fx+ a-base aoff))
+                                 (r1 (put (at acc 0) vid off))
+                                 (l1 (put (at acc 1) vid (list 'alloca off)))
+                                 (x1 (if xm-map-p (put (at acc 2) dn (cons 'alloca off)) (at acc 2))))
+                            (vec r1 l1 x1))
+                          acc)))
+                    (vec (map) lm xm0) am))
+             (repl (at st0 0))
+             (lm1 (at st0 1))
+             (agprs (if use-lv-p
+                      nil
+                      (let* ((fpv0 (map-fold (lambda (m dn _v) (let ((vid (xa-air-ra-vmap-get vmap dn))) (if (null vid) m (put m vid t)))) (map) fpm))
+                             (fpv1 (xa-be-remat-fp-ord ord mblks fpv0)))
+                        (xa-be-remat-agprs fpv1 lm1))))
+             (ugprs (if (or use-lv-p (fx= (map-len ubm) 0))
+                      nil
+                      (let ((uv0 (map-fold (lambda (m dn _v) (let ((vid (xa-air-ra-vmap-get vmap dn))) (if (null vid) m (put m vid t)))) (map) ubm)))
+                        (xa-be-remat-agprs uv0 lm1))))
+             (am1 (if (and (not use-lv-p) (pairp agprs) (pairp (cdr agprs))) (put a-map 'xa-al-gprs agprs) a-map))
+             (am2 (if (and (not use-lv-p) (pairp cfgprs)) (put am1 'xa-cfp-gprs cfgprs) am1))
+             (am3 (if (and (not use-lv-p) (pairp ugprs) (pairp (cdr ugprs))) (put am2 'xa-ub-gprs ugprs) am2))
+             (fr-ag (if (eq am3 a-map) fr (vec-set fr 22 am3))))
+        (if (fx= (map-len repl) 0)
+          (vec ra-res (if use-lv-p (or lv lm) lm) fr-ag)
+          (let* ((lv1 (if (vecp lv) (xa-be-remat-patch-vec lv (fx- (vec-len lv) 1) repl nil nil) lv))
+                 (xm1 (if (vecp xm0) (xa-be-remat-patch-vec xm0 (fx- (vec-len xm0) 1) repl t nil) (at st0 2)))
+                 (pcs1 (xa-air-ra-retarget-parcopies ra-res mfn lm1 repl target))
+                 (ra1 (vec-set (vec-set (vec-set ra-res 3 lm1) 4 lv1) 13 pcs1))
+                 (fr1 (vec-set fr-ag 25 xm1)))
+            (vec ra1 (if use-lv-p (or lv1 lm1) lm1) fr1)))))))
+
 ;; Vectorize eligible foreign-pointer (`l.i64.to.ptr`) `i32` elementwise loops in verified x86-64 leaf clone `lfn`
 ;; (8-wide AVX2 + scalar tail), honoring the `no-loop-vec` function opt-out attribute.
 (def xa-be-leaf-vec-i32-fn (lfn)

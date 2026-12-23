@@ -38,11 +38,11 @@ Apache-2.0:
 Files adapted from or incorporating third-party tables or algorithms retain
 their original permissive licenses and attribution notices, including:
 
-- [`lib/GEODESY-LICENSE.txt`](lib/GEODESY-LICENSE.txt) (GeographicLib, MIT)
-- [`lib/ASTRO-NOTICES.md`](lib/ASTRO-NOTICES.md) (ERFA BSD-3-Clause, Meeus MIT)
-- [`lib/color_spectral.NOTICE`](lib/color_spectral.NOTICE) (Colour, BSD-3-Clause)
+- [`lib/GEODESY-LICENSE.txt`](https://github.com/alienlang/alien-sci/blob/main/lib/GEODESY-LICENSE.txt) (GeographicLib, MIT)
+- [`lib/ASTRO-NOTICES.md`](https://github.com/alienlang/alien-sci/blob/main/lib/ASTRO-NOTICES.md) (ERFA BSD-3-Clause, Meeus MIT)
+- [`lib/color_spectral.NOTICE`](https://github.com/alienlang/alien-sci/blob/main/lib/color_spectral.NOTICE) (Colour, BSD-3-Clause)
 - [`lib/audio_rt/THIRD_PARTY_NOTICES.md`](lib/audio_rt/THIRD_PARTY_NOTICES.md) (WebRTC, RNNoise, PFFFT/FFTPACK, Opus)
-- [`lib/sketch_bias.aln`](lib/sketch_bias.aln) (Google ZetaSketch, Apache-2.0)
+- [`lib/query/sketch_bias.aln`](lib/query/sketch_bias.aln) (Google ZetaSketch, Apache-2.0)
 - [`lib/brotli_dict.aln`](lib/brotli_dict.aln) and [`lib/brotli_xform.aln`](lib/brotli_xform.aln) (RFC 7932 / Brotli, MIT)
 - [`lib/pdf_afm.aln`](lib/pdf_afm.aln) (Adobe Core 14 AFM glyph metrics, Adobe Systems, Inc. permissive AFM ReadMe notice)
 - [`lib/FDLIBM-NOTICE.txt`](lib/FDLIBM-NOTICE.txt) (FDLIBM argument reductions and minimax coefficients across 73 `lib/` math/science modules plus `lib/math_tabs.aln` importers, Sun Microsystems, Inc. 1993 permissive notice)

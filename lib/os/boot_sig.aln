@@ -1,0 +1,124 @@
+;;; lib/os/boot_sig.aln -- SIG-HYBRID-1 threshold verification (Ed25519 AND ML-DSA-65)
+;;;
+;;; Every signature signs one 40-byte statement "AOSTS1\x00" || u8(kind) || sha256(document) (Section 4.1). A
+;;; SigBlock entry counts only when strict RFC 8032 Ed25519 verification AND FIPS 204 pure ML-DSA-65 verification
+;;; with ctx "AOSTS1" both succeed over the statement. Verification (Section 4.4): malformed framing is ERR_CORRUPT
+;;; before any signature check; entries whose key id is unknown or does not hold the required role are skipped and
+;;; never counted; a known key of the role whose Ed25519 OR ML-DSA-65 signature fails rejects the whole block with
+;;; ERR_SIG; otherwise the result is n_valid, which the caller compares with the threshold through the decision
+;;; roots. Anchor keys are validated once (an Ed25519 key whose point status is not valid or an ML-DSA-65 key that
+;;; mldsa-expand-pk rejects fails ERR_CORRUPT), but only the raw keys are kept: each ML-DSA-65 verification expands
+;;; its key and releases it, so at most one expanded key is live at a time (Section 6.5 Stage 1 working memory).
+;;; This module imports the crypto and crypto_mldsa primitives directly and read-only; it never logs statement
+;;; contents.
+
+(module os.boot_sig
+  (import result :as res)
+  (import crypto :as c)
+  (import crypto_mldsa :as md)
+  (import os.boot_codec :as bc)
+  (export SigKey sigkey-id sigkey-role sigkey-ed sigkey-ml
+          BPK-ROLE-PLATFORM BPK-ROLE-RELEASE BPK-ROLE-STORE BPK-ROLE-RECOVERY
+          BPK-KIND-ROTATION BPK-KIND-RELEASE BPK-KIND-RECOVERY BPK-KIND-STORE-APP
+          bpk-sig-ctx bpk-sig-kind-role bpk-sig-prepare bpk-sig-count bpk-sig-count-doc
+          bpk-sig-count-store-doc bpk-sig-meets)
+
+  ;; ROLE-PLATFORM.
+  (def BPK-ROLE-PLATFORM () -> i64 1)
+  ;; ROLE-RELEASE.
+  (def BPK-ROLE-RELEASE () -> i64 2)
+  ;; ROLE-STORE (authorizes nothing in v1).
+  (def BPK-ROLE-STORE () -> i64 4)
+  ;; ROLE-RECOVERY.
+  (def BPK-ROLE-RECOVERY () -> i64 8)
+  ;; Statement kind 1 TRUST-ROTATION (AOSTR1).
+  (def BPK-KIND-ROTATION () -> i64 1)
+  ;; Statement kind 2 RELEASE (AOSU1).
+  (def BPK-KIND-RELEASE () -> i64 2)
+  ;; Statement kind 3 RECOVERY-RELEASE (AOSU1).
+  (def BPK-KIND-RECOVERY () -> i64 3)
+  ;; Statement kind 4 APP-STORE (V2 store package: AOSA1_wire || wasm_sha256).
+  (def BPK-KIND-STORE-APP () -> i64 4)
+
+  ;; The ML-DSA-65 context string of every statement.
+  (def bpk-sig-ctx () -> str "AOSTS1")
+
+  ;; The role a v1 statement kind requires, or -1 for a kind no v1 path verifies (4, 5, 10 post-v1; 6..9, 11
+  ;; reserved).
+  (def bpk-sig-kind-role ((kind i64)) -> i64
+    (cond
+      ((fx= kind 1) (BPK-ROLE-PLATFORM))
+      ((fx= kind 2) (BPK-ROLE-RELEASE))
+      ((fx= kind 3) (BPK-ROLE-RECOVERY))
+      (t -1)))
+
+  ;; One validated anchor key: key id, role, and the raw Ed25519 and ML-DSA-65 public keys.
+  (struct SigKey (id str) (role i64) (ed str) (ml str))
+
+  ;; Validate and expand every anchor of a decoded set.
+  (def bpk-sig-prepare ((set bc/TrustAnchorSet)) -> (res/Result (list SigKey) str)
+    (prepare-keys (bc/trustanchorset-anchors set) nil))
+
+  ;; Validate keys in order: the Ed25519 point status, and an ML-DSA-65 expansion that is discarded at once.
+  (def- prepare-keys ((ks (list bc/TrustKey)) (acc (list SigKey))) -> (res/Result (list SigKey) str)
+    (if (null ks)
+        (res/Ok (reverse acc))
+      (let ((k (car ks)))
+        (cond
+          ((not (eq (c/ed25519-point-status (bc/trustkey-ed-pk k)) 'valid)) (bc/bpk-corrupt "anchor Ed25519 key is not a valid point"))
+          ((res/err-p (md/mldsa-expand-pk 65 (bc/trustkey-mldsa-pk k))) (bc/bpk-corrupt "anchor ML-DSA-65 key rejected"))
+          (t (prepare-keys (cdr ks)
+                           (cons (make-sigkey (bc/trustkey-key-id k) (bc/trustkey-role k) (bc/trustkey-ed-pk k) (bc/trustkey-mldsa-pk k)) acc)))))))
+
+  ;; The key with this id and role, if any.
+  (def- find-key ((keys (list SigKey)) (id str) (role i64)) -> (? SigKey)
+    (cond
+      ((null keys) nil)
+      ((and (equal (sigkey-id (car keys)) id) (fx= (sigkey-role (car keys)) role)) (car keys))
+      (t (find-key (cdr keys) id role))))
+
+  ;; True when both component signatures of an entry verify over stmt under key k (the ML-DSA-65 key is expanded
+  ;; for this one verification only).
+  (def- entry-valid-p ((k SigKey) (stmt str) (e bc/SigEntry)) -> bool
+    (and (c/ed25519-verify (sigkey-ed k) stmt (bc/sigentry-ed-sig e))
+         (let ((vk (md/mldsa-expand-pk 65 (sigkey-ml k))))
+           (and (res/ok-p vk) (md/mldsa-verify-expanded (res/ok-val vk) stmt (bpk-sig-ctx) (bc/sigentry-mldsa-sig e))))))
+
+  ;; Count the valid entries of decoded entries es for role over stmt (ERR_SIG on a failing known key).
+  (def- count-entries ((keys (list SigKey)) (role i64) (stmt str) (es (list bc/SigEntry)) (n i64)) -> (res/Result i64 str)
+    (if (null es)
+        (res/Ok n)
+      (let ((k (find-key keys (bc/sigentry-key-id (car es)) role)))
+        (cond
+          ((null k) (count-entries keys role stmt (cdr es) n))
+          ((entry-valid-p k stmt (car es)) (count-entries keys role stmt (cdr es) (fx+ n 1)))
+          (t (bc/bpk-err "ERR_SIG" "a SigBlock entry of a known key failed hybrid verification"))))))
+
+  ;; n_valid of SigBlock bytes block over the 40-byte statement stmt: the statement must carry the "AOSTS1\x00" prefix and
+  ;; a v1 kind, whose role (Section 4.4) selects the keys; a caller cannot choose another role.
+  (def bpk-sig-count ((keys (list SigKey)) (stmt str) (block str)) -> (res/Result i64 str)
+    (cond
+      ((not (fx= (len stmt) 40)) (bc/bpk-corrupt "statement length"))
+      ((not (and (fx= (bytes-u32-at stmt 0) 1414745921) (fx= (bytes-u16-at stmt 4) 12627) (fx= (byte stmt 6) 0))) (bc/bpk-corrupt "statement prefix"))
+      ((fx< (bpk-sig-kind-role (byte stmt 7)) 1) (bc/bpk-corrupt "no role verifies this statement kind"))
+      (t (match (bc/bpk-sigblock-decode block)
+           ((res/Ok es) (count-entries keys (bpk-sig-kind-role (byte stmt 7)) stmt es 0))
+           ((res/Err e) (res/Err e))))))
+
+  ;; n_valid of block over the statement of kind for document doc.
+  (def bpk-sig-count-doc ((keys (list SigKey)) (kind i64) (doc str) (block str)) -> (res/Result i64 str)
+    (if (fx< (bpk-sig-kind-role kind) 1)
+        (bc/bpk-corrupt "no role verifies this statement kind")
+      (bpk-sig-count keys (bc/bpk-stmt kind (sha256 doc)) block)))
+
+  ;; Opt-in V2 kind-4 APP-STORE signature count: verifies "AOSTS1\x00" || u8(4) || sha256(doc) strictly under
+  ;; BPK-ROLE-STORE (4) hybrid Ed25519 + ML-DSA-65 keys, leaving v1 kinds 1..3 untouched.
+  (def bpk-sig-count-store-doc ((keys (list SigKey)) (doc str) (block str)) -> (res/Result i64 str)
+    (let ((stmt (bc/bpk-stmt (BPK-KIND-STORE-APP) (sha256 doc))))
+      (match (bc/bpk-sigblock-decode block)
+        ((res/Ok es) (count-entries keys (BPK-ROLE-STORE) stmt es 0))
+        ((res/Err e) (res/Err e)))))
+
+  ;; True when n_valid meets a threshold; a threshold of 0 disables its role, so it is never met.
+  (def bpk-sig-meets ((n-valid i64) (threshold i64)) -> bool
+    (and (fx>= threshold 1) (fx>= n-valid threshold))))

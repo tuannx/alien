@@ -1,0 +1,1299 @@
+;;; lib/os/init_pkg.aln -- System-bundle verified launch gate, companion publication cut & resource broker (T1+)
+;;; Pure (--caps none) kernel integration (Sec 5.2, 5.3, 6.4, 9.1..9.7, X19-M13, X19-M7/Z19-M3); zero crypto/net/fs/keystore.
+(module os.init_pkg
+  (import result :as res) (import os.sys :as sys) (import os.boot_access :as ba) (import os.boot_codec :as bc)
+  (import os.boot_blob :as bb) (import os.boot_policy :as bp) (import os.boot_commit :as cm) (import os.init :as ini)
+  (export PKG-SRC-RAM PKG-SRC-MEDIA PKG-PREP-ACTIVE PKG-DOM-EMPTY PKG-DOM-NONRUN PKG-DOM-RUNNABLE PKG-DOM-RETIRED PKG-DOM-FAILED PKG-RES-MAX-BYTES PKG-DEFAULT-RESTART-BUDGET
+          PolicyBundle make-policybundle policybundle-aosp1-wire policybundle-aosbs1-wire policybundle-aosbs1-pin policybundle-aosn1-wire policybundle-aosi1-wire policybundle-aosd1-wire policybundle-aosh1-wire policybundle-ui-plat
+          BoundPolicy make-boundpolicy boundpolicy-rel boundpolicy-aosi1 boundpolicy-aosp boundpolicy-aosn boundpolicy-aosh boundpolicy-aosd boundpolicy-ui-plat boundpolicy-boot-drivers
+          BundleSource make-bundlesource bundlesource-kind bundlesource-base-off bundlesource-region-len bundlesource-read-slice SipVerdict make-sipverdict sipverdict-layer2-ready sipverdict-verified-cids sipverdict-verifier-ver
+          SlotVerifyProof make-slotverifyproof slotverifyproof-boot-id slotverifyproof-choice slotverifyproof-aosu1 slotverifyproof-n-bundles slotverifyproof-slot-write-gen
+          DomCapSet make-domcapset domcapset-dom-id domcapset-inst-id domcapset-gen domcapset-fs-rows domcapset-net-rows domcapset-ui-row domcapset-hal-dom domcapset-ipc-peers domcapset-has-startup-chan domcapset-sinks-ceil
+          DomSlot make-domslot domslot-dom-id domslot-inst-id domslot-gen domslot-state domslot-runnable domslot-aosa1 domslot-manifest domslot-caps domslot-entry-cid domslot-entry-size domslot-verified-bytes domslot-res-busy domslot-res-req-id domslot-claimed domslot-clean-stop
+          PrepSlot make-prepslot prepslot-status prepslot-dom-id prepslot-inst-id prepslot-gen prepslot-claimed ClaimResv make-claimresv claimresv-kind claimresv-dom-id claimresv-inst-id claimresv-gen
+          ResTicket make-resticket resticket-req-id resticket-dom-id resticket-inst-id resticket-gen resticket-label resticket-off resticket-rlen
+          PrepCert make-prepcert prepcert-dom-id prepcert-inst-id prepcert-gen prepcert-aosa1 prepcert-manifest prepcert-caps prepcert-entry-cid prepcert-entry-size
+          CompanionPort make-companionport companionport-map-entry companionport-publish-fs companionport-publish-net companionport-publish-ui companionport-publish-hal companionport-teardown PermitPort make-permitport permitport-burn-receipt
+          KernelPkgMgr make-kernelpkgmgr kernelpkgmgr-boot-id kernelpkgmgr-boot-nonce kernelpkgmgr-choice kernelpkgmgr-mode kernelpkgmgr-os-svn kernelpkgmgr-arch-bit kernelpkgmgr-handoff-ms kernelpkgmgr-bound kernelpkgmgr-next-inst kernelpkgmgr-next-gen kernelpkgmgr-init-inst kernelpkgmgr-init-gen kernelpkgmgr-slots kernelpkgmgr-budgets kernelpkgmgr-retired-ids kernelpkgmgr-inflight-preps kernelpkgmgr-claim-resvs kernelpkgmgr-slot-proof kernelpkgmgr-wdt-acks kernelpkgmgr-next-res-id
+          pkg-source-ram pkg-source-ram-at pkg-source-media pkg-plan-from-aosi1 pkg-check-policy-digests pkg-admit-decoder-job-v1 pkg-mgr-new pkg-mgr-ack-wdt pkg-mgr-ack-ready pkg-on-ready pkg-cancel-claim-on-shutdown pkg-mgr-retire-init-gen pkg-mgr-slot-of pkg-mgr-budget-of pkg-mgr-prep-of pkg-mgr-resv-of pkg-mark-domain-quarantined pkg-abort-claimed-launch
+          pkg-verify-all-slot-bundles pkg-launch-prepare pkg-prepare-for-init pkg-hydrate-and-publish-meas pkg-hydrate-abort pkg-retire-domain pkg-clean-stop-for-init pkg-refuse-unverified-spawn pkg-refuse-root-remint pkg-burn-and-claim-action
+          pkg-res-begin-read pkg-res-finish-read pkg-res-read pkg-try-health-issue pkg-commit-step-c6-only)
+  ;; 1. Closed constants & structs
+  ;; BundleSource backed by Stage 1's DMA-free RAM copy (T2/T3-HW runtime launch, T3-Wasm cache).
+  (def PKG-SRC-RAM () -> i64 1)
+  ;; BundleSource backed by the in-kernel read-only slot reader (T0/T1 runtime & media slot verification).
+  (def PKG-SRC-MEDIA () -> i64 2)
+  ;; Active in-flight preparation status in inflight-preps.
+  (def PKG-PREP-ACTIVE () -> i64 1)
+  ;; Domain table slot states.
+  (def PKG-DOM-EMPTY () -> i64 0)
+  ;; Created non-runnable pending companion publication.
+  (def PKG-DOM-NONRUN () -> i64 1)
+  ;; All companions committed; domain is runnable.
+  (def PKG-DOM-RUNNABLE () -> i64 2)
+  ;; Domain generation retired (exited/aborted; slot reclaimable while id stays retired).
+  (def PKG-DOM-RETIRED () -> i64 3)
+  ;; Domain failed (budget exhausted or quarantined).
+  (def PKG-DOM-FAILED () -> i64 4)
+  ;; v1 maximum resource size (1 MiB, Section 5.3 step 4).
+  (def PKG-RES-MAX-BYTES () -> i64 1048576)
+  ;; Default kernel per-boot lifetime restart_budget (Section 9.3).
+  (def PKG-DEFAULT-RESTART-BUDGET () -> i64 8)
+  ;; Raw companion policy wire bundle + authenticated anchor aosbs1_pin presented at boot for digest binding (Section 6.4).
+  (struct PolicyBundle
+    (aosp1-wire str) (aosbs1-wire str) (aosbs1-pin str) (aosn1-wire str) (aosi1-wire str)
+    (aosd1-wire str) (aosh1-wire str) (ui-plat (? bp/UiPlatSpec)))
+  ;; Authenticated boot-bound policies after digest + schema + cross-policy validation.
+  (struct BoundPolicy
+    (rel bc/ReleaseManifest) (aosi1 bc/InitPolicy) (aosp (? bp/AospCert)) (aosn (? bp/AosnCert))
+    (aosh (? bp/AoshCert)) (aosd (? bp/AosdCert)) (ui-plat (? bp/UiPlatSpec)) (boot-drivers (list i64)))
+  ;; Unified bounded bundle reader over DMA-free RAM copy (kind=1, explicit payload base-off) or kernel media slot reader (kind=2).
+  (struct BundleSource
+    (kind i64) (base-off i64) (region-len i64) (read-slice (fn (i64 i64) (res/Result str str))))
+  ;; RAM-only SIP verification cache for ISO-SIP-REQUIRED (ENT-MIR-*) entries (Section 5.2).
+  (struct SipVerdict
+    (layer2-ready bool) (verified-cids (list (pair str i64))) (verifier-ver i64))
+  ;; Authenticated running-slot full-verification proof bound to (boot-id, choice, aosu1, slot-write-gen).
+  (struct SlotVerifyProof (boot-id i64) (choice i64) (aosu1 str) (n-bundles i64) (slot-write-gen i64))
+  ;; Certified authority installed in one atomic hydration step (Sections 5.2, 5.3, 9.2).
+  (struct DomCapSet
+    (dom-id i64) (inst-id i64) (gen i64) (fs-rows (list bp/AospGrant)) (net-rows (list bp/AosnGrant))
+    (ui-row (? bp/UiCertRow)) (hal-dom bool) (ipc-peers (list (pair i64 i64)))
+    (has-startup-chan bool) (sinks-ceil i64))
+  ;; Kernel domain table entry (retains verified entry bytes, active res req-id, claimed & clean-stop flags).
+  (struct DomSlot
+    (dom-id i64) (inst-id i64) (gen i64) (state i64) (runnable bool) (aosa1 str)
+    (manifest (? bc/AppManifest)) (caps (? DomCapSet)) (entry-cid str) (entry-size i64)
+    (verified-bytes str) (res-busy bool) (res-req-id i64) (claimed bool) (clean-stop bool))
+  ;; Per-domain in-flight prepare record bound to exact (dom-id, inst-id, gen, claimed) for abort & quarantine cleanup.
+  (struct PrepSlot (status i64) (dom-id i64) (inst-id i64) (gen i64) (claimed bool))
+  ;; Kernel-owned reservation created at RELEASE/RESTART claim binding the exact fresh (inst, gen) tuple (Section 9.5).
+  (struct ClaimResv (kind i64) (dom-id i64) (inst-id i64) (gen i64))
+  ;; Unique request-id & generation-bound resource-broker read ticket enforcing one outstanding read per domain.
+  (struct ResTicket (req-id i64) (dom-id i64) (inst-id i64) (gen i64) (label str) (off i64) (rlen i64))
+  ;; Verified launch preparation certificate consumed by pkg-hydrate-and-publish.
+  (struct PrepCert
+    (dom-id i64) (inst-id i64) (gen i64) (aosa1 str) (manifest bc/AppManifest)
+    (caps DomCapSet) (entry-cid str) (entry-size i64))
+  ;; Companion publication, entry-frame mapping & teardown port enforcing X19-M13 joint lifecycle publication cut.
+  (struct CompanionPort
+    (map-entry (fn (any i64 i64 i64 str str) (pair any (res/Result bool str))))
+    (publish-fs (fn (any i64 i64 i64 (list bp/AospGrant) i64) (pair any (res/Result bool str))))
+    (publish-net (fn (any i64 i64 i64 (list bp/AosnGrant)) (pair any (res/Result bool str))))
+    (publish-ui (fn (any i64 i64 i64 (? bp/UiCertRow)) (pair any (res/Result bool str))))
+    (publish-hal (fn (any i64 i64 i64 bool) (pair any (res/Result bool str))))
+    (teardown (fn (any i64 i64 i64) any)))
+  ;; Desktop Shell PermitLock receipt-burn port (called with NO LifecycleLock held, Section 9.5).
+  (struct PermitPort
+    (burn-receipt (fn (any i64 i64 i64 i64 i64 str i64 i64) (pair any (res/Result bool str)))))
+  ;; Kernel package, lifecycle & resource broker state (captures boot-id, boot-nonce, handoff-ms, wdt-acks, req-ids).
+  (struct KernelPkgMgr
+    (boot-id i64) (boot-nonce str) (choice i64) (mode i64) (os-svn i64) (arch-bit i64) (handoff-ms i64)
+    (bound BoundPolicy) (next-inst i64) (next-gen i64) (init-inst i64) (init-gen i64)
+    (slots (map i64 DomSlot)) (budgets (map i64 i64)) (retired-ids (list i64))
+    (inflight-preps (map i64 PrepSlot)) (claim-resvs (map i64 ClaimResv))
+    (slot-proof (? SlotVerifyProof)) (wdt-acks (map i64 (pair i64 i64))) (next-res-id i64))
+  ;; 2. Helpers, BundleSource constructors & InitPlan conversion
+  ;; True when d is in ds.
+  (def- mem-i ((d i64) (ds (list i64))) -> bool (and (not (null ds)) (or (fx= d (car ds)) (mem-i d (cdr ds)))))
+  ;; True ONLY when a boolean authority callback returns Ok(t) (never treats Ok(nil) as success!).
+  (def- cb-ok-p ((r (res/Result bool str))) -> bool (and (res/ok-p r) (eq (res/ok-val r) t)))
+  ;; Error message for a failed or Ok(nil) authority callback.
+  (def- cb-err-msg ((r (res/Result bool str)) (fallback str)) -> str (if (res/err-p r) (res/err-err r) (sys/os-err "ERR_PERM" fallback)))
+  ;; Construct a DMA-free RAM-copy BundleSource anchored at payload offset base-off (negative base-off fails closed in src-read).
+  (def pkg-source-ram-at ((base-off i64) (buf str)) -> BundleSource
+    (let ((n (len buf)))
+      (make-bundlesource 1 base-off n
+                         (lambda ((off i64) (rlen i64)) -> (res/Result str str)
+                           (if (or (fx< off 0) (fx< rlen 0) (fx> off n) (fx> rlen (fx- n off)))
+                               (res/Err (sys/os-err "ERR_CORRUPT" "RAM BundleSource read out of region bounds"))
+                             (res/Ok (sub buf off (fx+ off rlen))))))))
+  ;; Construct a DMA-free RAM-copy BundleSource anchored at payload offset 0.
+  (def pkg-source-ram ((buf str)) -> BundleSource (pkg-source-ram-at 0 buf))
+  ;; Construct an in-kernel media slot-reader BundleSource over a bounded slice reader anchored at payload offset 0.
+  (def pkg-source-media ((region-len i64) (reader (fn (i64 i64) (res/Result str str)))) -> BundleSource (make-bundlesource 2 0 region-len reader))
+  ;; Read exact payload slice [off, off+rlen) from BundleSource src translating by base-off >= 0 with pre-read bounds verification.
+  (def- src-read ((src BundleSource) (off i64) (rlen i64)) -> (res/Result str str)
+    (let* ((bo (bundlesource-base-off src)) (ro (fx- off bo)) (rl (bundlesource-region-len src)))
+      (if (or (fx< bo 0) (fx< off bo) (fx< ro 0) (fx< rlen 0) (fx> ro rl) (fx> rlen (fx- rl ro)))
+          (res/Err (sys/os-err "ERR_CORRUPT" "BundleSource slice out of bounds"))
+        (let ((r (funcall (bundlesource-read-slice src) ro rlen)))
+          (cond
+            ((res/err-p r) r)
+            ((not (fx= (len (res/ok-val r)) rlen)) (res/Err (sys/os-err "ERR_CORRUPT" "BundleSource short or over-long read")))
+            (t r))))))
+  ;; Stream a blob of size sz through os.boot_blob while retaining ONLY the requested slice [keep-lo, keep-hi).
+  (def- stream-verify-slice ((src BundleSource) (off i64) (sz i64) (cid str) (chunk i64)
+                             (keep-lo i64) (keep-hi i64)) -> (res/Result str str)
+    (if (fx= sz 0)
+        (let ((f (bb/bpk-blob-finish (bb/bpk-blob-new cid chunk 0))))
+          (if (res/err-p f) (res/Err (res/err-err f)) (res/Ok "")))
+      (let ((klen (if (fx> keep-hi keep-lo) (fx- keep-hi keep-lo) 0)))
+        (stream-slice-loop src off sz 0 chunk (bb/bpk-blob-new cid chunk sz) keep-lo keep-hi (strbuf-new klen)))))
+  ;; Chunked streaming verification loop copying ONLY overlapping bytes into sb (zero full-blob buffer on T0/T1).
+  (def- stream-slice-loop ((src BundleSource) (off i64) (sz i64) (pos i64) (chunk i64) (st bb/BlobState)
+                           (klo i64) (khi i64) (sb !strbuf)) -> (res/Result str str)
+    (if (fx>= pos sz)
+        (let ((f (bb/bpk-blob-finish st)))
+          (if (res/err-p f) (res/Err (res/err-err f)) (res/Ok (strbuf-to-str sb))))
+      (let* ((rem (fx- sz pos)) (take (if (fx< rem chunk) rem chunk)) (rd (src-read src (fx+ off pos) take)))
+        (if (res/err-p rd) (res/Err (res/err-err rd))
+          (let* ((blk (res/ok-val rd)) (fd (bb/bpk-blob-feed st blk)))
+            (if (res/err-p fd) (res/Err (res/err-err fd))
+              (let* ((ov-lo (if (fx> klo pos) klo pos)) (end (fx+ pos take))
+                     (ov-hi (if (fx< khi end) khi end)))
+                (stream-slice-loop src off sz end chunk (res/ok-val fd) klo khi
+                                   (if (fx< ov-lo ov-hi) (strbuf-push-slice! sb blk (fx- ov-lo pos) (fx- ov-hi pos)) sb)))))))))
+  ;; Read ONLY the 4-byte length prefix & bounded <= 65,536-byte AOSA1 manifest of a SysBundle (never reads entry/resource blobs).
+  (def- read-bundle-aosa1 ((src BundleSource) (off i64) (blen i64)) -> (res/Result (pair str i64) str)
+    (if (fx< blen 5) (res/Err (sys/os-err "ERR_CORRUPT" "SysBundle too short for AOSA1 prefix"))
+      (let ((hdr (src-read src off 4)))
+        (if (res/err-p hdr) (res/Err (res/err-err hdr))
+          (let ((awlen (bc/bpk-rd-u32 (res/ok-val hdr) 0)))
+            (if (or (fx< awlen 1) (fx> awlen 65536) (fx> (fx+ 4 awlen) blen))
+                (res/Err (sys/os-err "ERR_CORRUPT" "SysBundle AOSA1 length invalid or exceeds bundle_len"))
+              (let ((aw (src-read src (fx+ off 4) awlen)))
+                (if (res/err-p aw) (res/Err (res/err-err aw)) (res/Ok (cons (res/ok-val aw) (fx+ 4 awlen)))))))))))
+  ;; Stream a full blob of size sz through os.boot_blob against cid (retains full bytes when needed for ELF/entry load).
+  (def- stream-verify-blob ((src BundleSource) (off i64) (sz i64) (cid str) (chunk i64)) -> (res/Result str str) (stream-verify-slice src off sz cid chunk 0 sz))
+  ;; Convert bc/ServiceSpec list to ini/InitSvc list.
+  (def- to-init-svcs ((vs (list bc/ServiceSpec)) (acc (list ini/InitSvc))) -> (list ini/InitSvc)
+    (if (null vs) (reverse acc)
+      (let ((v (car vs)))
+        (to-init-svcs (cdr vs)
+                      (cons (ini/make-initsvc (bc/servicespec-dom-id v) (bc/servicespec-name v) (bc/servicespec-app-id v) (bc/servicespec-policy v)
+                                              (bc/servicespec-crit v) (bc/servicespec-isolation v) (bc/servicespec-max-restarts v) (bc/servicespec-window-ms v)
+                                              (bc/servicespec-backoff-base-ms v) (bc/servicespec-backoff-max-ms v) (bc/servicespec-ready-deadline-ms v)
+                                              (bc/servicespec-watchdog-ms v) (bc/servicespec-sinks-cap v) (bc/servicespec-max-frames v)
+                                              (bc/servicespec-max-caps v) (bc/servicespec-requires v))
+                            acc)))))
+  ;; Convert validated AOSI1 InitPolicy into an os.init InitPlan for the given profile flags.
+  (def pkg-plan-from-aosi1 ((pol bc/InitPolicy) (trial-deadline-ms i64) (has-ab bool) (has-store bool) (has-tpm bool) (has-net bool)) -> ini/InitPlan
+    (ini/make-initplan (to-init-svcs (bc/initpolicy-services pol) nil) (bc/initpolicy-trial-settle-ms pol) trial-deadline-ms has-ab has-store has-tpm has-net (bc/initpolicy-update-grant-id pol)))
+  ;; Find SysBundleRef by app_id in AOSU1.apps, or nil.
+  (def- find-app-ref ((apps (list bc/SysBundleRef)) (aid str)) -> (? bc/SysBundleRef) (cond ((null apps) nil) ((equal (bc/sysbundleref-app-id (car apps)) aid) (car apps)) (t (find-app-ref (cdr apps) aid))))
+  ;; Collect app_id list from AOSU1.apps.
+  (def- rel-app-ids ((apps (list bc/SysBundleRef)) (acc (list str))) -> (list str) (if (null apps) (reverse acc) (rel-app-ids (cdr apps) (cons (bc/sysbundleref-app-id (car apps)) acc))))
+  ;; Find ServiceSpec by dom_id in AOSI1, or nil.
+  (def- svc-by-dom ((vs (list bc/ServiceSpec)) (d i64)) -> (? bc/ServiceSpec) (cond ((null vs) nil) ((fx= (bc/servicespec-dom-id (car vs)) d) (car vs)) (t (svc-by-dom (cdr vs) d))))
+  ;; Find ServiceSpec by name in AOSI1, or nil.
+  (def- svc-by-name ((vs (list bc/ServiceSpec)) (n str)) -> (? bc/ServiceSpec) (cond ((null vs) nil) ((equal (bc/servicespec-name (car vs)) n) (car vs)) (t (svc-by-name (cdr vs) n))))
+  ;; True when wire matches digest: empty wire iff all-zero digest, else sha256(wire) == digest.
+  (def- digest-wire-ok-p ((wire str) (dig str)) -> bool (if (bc/bpk-zero32-p dig) (equal wire "") (and (fx> (len wire) 0) (equal (sha256 wire) dig))))
+  ;; True when tier is in the closed v1 set {0 T0, 1 T1, 4 T2, 5 T3-Wasm, 6 T3-HW}.
+  (def- v1-tier-ok-p ((tier i64)) -> bool (or (fx= tier 0) (fx= tier 1) (fx= tier 4) (fx= tier 5) (fx= tier 6)))
+  ;; Sum declared sizes of AppEntry list.
+  (def- entries-size-sum ((es (list bc/AppEntry)) (acc i64)) -> i64 (if (null es) acc (entries-size-sum (cdr es) (fx+ acc (bc/appentry-size (car es))))))
+  ;; Sum declared sizes of AppResource list.
+  (def- resources-size-sum ((rs (list bc/AppResource)) (acc i64)) -> i64
+    (if (null rs) acc (resources-size-sum (cdr rs) (fx+ acc (bc/appresource-size (car rs))))))
+  ;; Validate dom=17 (ui-decode) AOSD1 descriptor against AOSU1 bundle during policy binding (X19-M7/Z19-M3).
+  ;; Requires: not in AOSI1 services/requires, dotted app_id, bundle in AOSU1, passes manifest-only check,
+  ;; zero grants/requests, dom_sinks_cap == 0, and verified entry blob sha256 == mod_cid.
+  (def- check-dom17-binding ((rel bc/ReleaseManifest) (aosi1 bc/InitPolicy) (aosd bp/AosdCert) (src BundleSource))
+    -> (res/Result bool str)
+    (let ((row (bp/bpk-aosd1-row-of aosd 17)))
+      (cond
+        ((null row) (res/Err (sys/os-err "ERR_CORRUPT" "AOSD1 missing mandatory dom=17 decoder row")))
+        ((not (null (svc-by-dom (bc/initpolicy-services aosi1) 17)))
+         (res/Err (sys/os-err "ERR_ARG" "dom=17 ui-decode cannot appear in AOSI1 services")))
+        ((not (null (svc-by-app (bc/initpolicy-services aosi1) (bp/uicertrow-app-id row))))
+         (res/Err (sys/os-err "ERR_ARG" "AOSD1 dom=17 decoder app_id cannot be entered in AOSI1 service graph")))
+        ((not (bc/bpk-app-id-p (bp/uicertrow-app-id row)))
+         (res/Err (sys/os-err "ERR_ARG" "AOSD1 dom=17 app_id must satisfy Section 5.2 dotted grammar")))
+        ((or (not (fx= (len (bp/uicertrow-mod-cid row)) 32)) (bc/bpk-zero32-p (bp/uicertrow-mod-cid row)))
+         (res/Err (sys/os-err "ERR_ARG" "AOSD1 dom=17 requires non-zero 32-byte module_cid")))
+        (t (let ((aref (find-app-ref (bc/releasemanifest-apps rel) (bp/uicertrow-app-id row))))
+             (if (null aref)
+                 (res/Err (sys/os-err "ERR_ARG" "AOSD1 dom=17 app_id not listed in AOSU1.apps"))
+               (verify-dom17-bundle rel aref (bp/uicertrow-mod-cid row) src)))))))
+  ;; Read and verify the dom=17 SysBundle manifest + entry raw sha256 == mod_cid.
+  (def- verify-dom17-bundle ((rel bc/ReleaseManifest) (aref bc/SysBundleRef) (mod-cid str) (src BundleSource))
+    -> (res/Result bool str)
+    (let* ((sp (read-bundle-aosa1 src (bc/sysbundleref-offset aref) (bc/sysbundleref-len aref)))
+           (aw (if (res/ok-p sp) (car (res/ok-val sp)) ""))
+           (boff (if (res/ok-p sp) (cdr (res/ok-val sp)) 0))
+           (dm (if (res/ok-p sp) (bc/bpk-aosa1-decode aw) (res/Err "bad sysbundle")))
+           (v1 (if (res/ok-p dm) (bc/bpk-aosa1-v1-check (res/ok-val dm)) dm)))
+      (cond
+        ((res/err-p sp) (res/Err (res/err-err sp)))
+        ((not (equal (sha256 aw) (bc/sysbundleref-aosa1 aref)))
+         (res/Err (sys/os-err "ERR_CORRUPT" "dom=17 AOSA1 digest mismatch")))
+        ((res/err-p v1) (res/Err (res/err-err v1)))
+        (t (let* ((m (res/ok-val dm))
+                  (tot (fx+ boff (fx+ (entries-size-sum (bc/appmanifest-entries m) 0)
+                                      (resources-size-sum (bc/appmanifest-resources m) 0)))))
+             (cond
+               ((not (equal (bc/appmanifest-app-id m) (bc/sysbundleref-app-id aref)))
+                (res/Err (sys/os-err "ERR_CORRUPT" "dom=17 manifest app_id mismatch")))
+               ((not (fx= tot (bc/sysbundleref-len aref)))
+                (res/Err (sys/os-err "ERR_CORRUPT" "dom=17 SysBundle blob sizes do not fill bundle_len")))
+               ((not (fx= (bc/appmanifest-chunk-size m) (bc/releasemanifest-chunk-size rel)))
+                (res/Err (sys/os-err "ERR_CORRUPT" "dom=17 manifest chunk_size mismatches release")))
+               ((fx= (fxand (bc/appmanifest-tier-mask m) (ba/os-ba-tier-bit (bc/releasemanifest-tier rel))) 0)
+                (res/Err (sys/os-err "ERR_ARG" "dom=17 manifest tier_mask excludes release tier")))
+               ((or (not (fx= (bc/appmanifest-dom-sinks-cap m) 0))
+                    (not (null (bc/appmanifest-fs m))) (not (null (bc/appmanifest-net m)))
+                    (not (null (bc/appmanifest-ipc m))) (not (null (bc/appmanifest-ks m)))
+                    (not (null (bc/appmanifest-ui m))))
+                (res/Err (sys/os-err "ERR_ARG" "dom=17 decoder bundle must hold zero grants and sinks_cap=0")))
+               ((null (bc/appmanifest-entries m))
+                (res/Err (sys/os-err "ERR_ARG" "dom=17 decoder bundle has no entry")))
+               (t (check-dom17-entries src (fx+ (bc/sysbundleref-offset aref) boff)
+                                       (bc/appmanifest-entries m) (bc/releasemanifest-chunk-size rel) mod-cid))))))))
+  ;; Verify dom=17 entries through os.boot_blob and require at least one entry's raw sha256 == mod_cid.
+  (def- check-dom17-entries ((src BundleSource) (off i64) (es (list bc/AppEntry)) (chunk i64) (mod-cid str))
+    -> (res/Result bool str)
+    (if (null es) (res/Err (sys/os-err "ERR_CORRUPT" "dom=17 entry sha256 never matched AOSD1 module_cid"))
+      (let* ((e (car es)) (vr (stream-verify-blob src off (bc/appentry-size e) (bc/appentry-cid e) chunk)))
+        (cond
+          ((res/err-p vr) (res/Err (res/err-err vr)))
+          ((equal (sha256 (res/ok-val vr)) mod-cid) (res/Ok t))
+          (t (check-dom17-entries src (fx+ off (bc/appentry-size e)) (cdr es) chunk mod-cid))))))
+  ;; Policy-Digest Binding at boot (Section 6.4): closed tier set, exact sha256 binding, authoritative companion
+  ;; decode, T3 AOSD1/dom=14/ui-plat binding, dom=17 decoder check, and cross-policy validation.
+  (def pkg-check-policy-digests ((rel bc/ReleaseManifest) (pb PolicyBundle) (src BundleSource)
+                                 (ab bool) (board-f-ms i64)) -> (res/Result BoundPolicy str)
+    (let ((tier (bc/releasemanifest-tier rel)) (kind (bc/releasemanifest-kind rel))
+          (has-d (not (bc/bpk-zero32-p (bc/releasemanifest-aosd1 rel))))
+          (up (policybundle-ui-plat pb)))
+      (cond
+        ((not (v1-tier-ok-p tier)) (res/Err (sys/os-err "ERR_ARG" "release tier outside closed v1 set {0,1,4,5,6}")))
+        ((not (and (digest-wire-ok-p (policybundle-aosp1-wire pb) (bc/releasemanifest-aosp1 rel))
+                   (digest-wire-ok-p (policybundle-aosbs1-wire pb) (bc/releasemanifest-aosbs1 rel))
+                   (digest-wire-ok-p (policybundle-aosn1-wire pb) (bc/releasemanifest-aosn1 rel))
+                   (digest-wire-ok-p (policybundle-aosi1-wire pb) (bc/releasemanifest-aosi1 rel))
+                   (digest-wire-ok-p (policybundle-aosd1-wire pb) (bc/releasemanifest-aosd1 rel))
+                   (digest-wire-ok-p (policybundle-aosh1-wire pb) (bc/releasemanifest-aosh1 rel))))
+         (res/Err (sys/os-err "ERR_CORRUPT" "policy wire sha256 disagrees with Stage-1-verified AOSU1 digest")))
+        ((bc/bpk-zero32-p (bc/releasemanifest-aosi1 rel))
+         (res/Err (sys/os-err "ERR_ARG" "release must pin a non-zero AOSI1 policy digest")))
+        ((not (eq (bc/bpk-zero32-p (bc/releasemanifest-aosp1 rel)) (bc/bpk-zero32-p (bc/releasemanifest-aosbs1 rel))))
+         (res/Err (sys/os-err "ERR_ARG" "AOSP1 and AOSBS1 must be either both present or both all-zero (Section 6.4)")))
+        ((let ((bs-z (bc/bpk-zero32-p (bc/releasemanifest-aosbs1 rel))) (pin (policybundle-aosbs1-pin pb)))
+           (if bs-z (not (or (equal pin "") (fx= (len pin) 32)))
+             (not (equal pin (bc/releasemanifest-aosbs1 rel)))))
+         (res/Err (sys/os-err "ERR_CORRUPT" "AOSBS1 release digest disagrees with authenticated anchor aosbs1_pin")))
+        ((and (fx= tier 0)
+              (not (and (bc/bpk-zero32-p (bc/releasemanifest-aosp1 rel)) (bc/bpk-zero32-p (bc/releasemanifest-aosbs1 rel))
+                        (bc/bpk-zero32-p (bc/releasemanifest-aosn1 rel)) (not has-d))))
+         (res/Err (sys/os-err "ERR_ARG" "T0 release forbids AOSP1, AOSBS1, AOSN1 and AOSD1")))
+        ((and (fx> tier 1) (bc/bpk-zero32-p (bc/releasemanifest-aosh1 rel)))
+         (res/Err (sys/os-err "ERR_ARG" "all-zero AOSH1 refused on T2/T3")))
+        ((and (fx= kind 2) (or (not (bc/bpk-zero32-p (bc/releasemanifest-aosp1 rel)))
+                               (not (bc/bpk-zero32-p (bc/releasemanifest-aosbs1 rel)))))
+         (res/Err (sys/os-err "ERR_ARG" "recovery release forbids AOSP1 and AOSBS1")))
+        ((and has-d (not (or (fx= tier 5) (fx= tier 6))))
+         (res/Err (sys/os-err "ERR_ARG" "AOSD1 desktop policy restricted strictly to T3 tiers {5, 6}")))
+        ((and has-d (null up))
+         (res/Err (sys/os-err "ERR_ARG" "AOSD1 policy requires a UiPlatSpec platform descriptor")))
+        ((and has-d (not (null up)) (not (fx= (bp/uiplatspec-tier up) (if (fx= tier 5) 0 1))))
+         (res/Err (sys/os-err "ERR_ARG" "UiPlatSpec tier mismatches release T3 tier (0 for T3-Wasm, 1 for T3-HW)")))
+        (t (decode-and-bind-companions rel pb src ab board-f-ms)))))
+  ;; Section 6.4 pre-hydration read of the dom=14 desktop bundle's unique public "aosd1" resource:
+  ;; verifies the dom=14 SysBundle manifest, locates public (conf_cls=0) resource "aosd1", streams it through
+  ;; os.boot_blob against its manifest CID, and requires exact byte equality with aosd1-wire (so sha256 == AOSU1.aosd1).
+  (def- check-dom14-aosd1-res ((rel bc/ReleaseManifest) (aosi1 bc/InitPolicy) (aosd1-wire str) (src BundleSource))
+    -> (res/Result bool str)
+    (let ((sv14 (svc-by-dom (bc/initpolicy-services aosi1) 14)))
+      (if (null sv14) (res/Err (sys/os-err "ERR_ARG" "AOSD1 release requires dom=14 display service in AOSI1"))
+        (let ((aref (find-app-ref (bc/releasemanifest-apps rel) (bc/servicespec-app-id sv14))))
+          (if (null aref) (res/Err (sys/os-err "ERR_ENOENT" "dom=14 display bundle missing from AOSU1.apps"))
+            (let* ((sp (read-bundle-aosa1 src (bc/sysbundleref-offset aref) (bc/sysbundleref-len aref)))
+                   (aw (if (res/ok-p sp) (car (res/ok-val sp)) ""))
+                   (boff (if (res/ok-p sp) (cdr (res/ok-val sp)) 0))
+                   (dm (if (res/ok-p sp) (bc/bpk-aosa1-decode aw) (res/Err "bad display bundle")))
+                   (v1 (if (res/ok-p dm) (bc/bpk-aosa1-v1-check (res/ok-val dm)) dm)))
+              (cond
+                ((res/err-p sp) (res/Err (res/err-err sp)))
+                ((not (equal (sha256 aw) (bc/sysbundleref-aosa1 aref)))
+                 (res/Err (sys/os-err "ERR_CORRUPT" "dom=14 display AOSA1 digest mismatch")))
+                ((res/err-p v1) (res/Err (res/err-err v1)))
+                (t (let* ((m (res/ok-val dm))
+                          (tot (fx+ boff (fx+ (entries-size-sum (bc/appmanifest-entries m) 0)
+                                              (resources-size-sum (bc/appmanifest-resources m) 0))))
+                          (rh (find-res-off (bc/appmanifest-resources m) "aosd1" 0)))
+                     (cond
+                       ((not (equal (bc/appmanifest-app-id m) (bc/sysbundleref-app-id aref)))
+                        (res/Err (sys/os-err "ERR_CORRUPT" "dom=14 display app_id disagrees with AOSU1")))
+                       ((not (fx= tot (bc/sysbundleref-len aref)))
+                        (res/Err (sys/os-err "ERR_CORRUPT" "dom=14 SysBundle blob sizes do not fill bundle_len")))
+                       ((not (fx= (bc/appmanifest-chunk-size m) (bc/releasemanifest-chunk-size rel)))
+                        (res/Err (sys/os-err "ERR_CORRUPT" "dom=14 chunk_size mismatches release")))
+                       ((null rh) (res/Err (sys/os-err "ERR_ENOENT" "dom=14 display bundle missing public aosd1 resource (Section 6.4)")))
+                       ((not (fx= (bc/appresource-conf-cls (car rh)) 0))
+                        (res/Err (sys/os-err "ERR_PERM" "dom=14 aosd1 resource must be CLS-PUBLIC (conf_cls=0)")))
+                       (t (let* ((ar (car rh)) (sz (bc/appresource-size ar))
+                                 (base (fx+ (fx+ (bc/sysbundleref-offset aref) boff)
+                                            (fx+ (entries-size-sum (bc/appmanifest-entries m) 0) (cdr rh))))
+                                 (bend (fx+ (bc/sysbundleref-offset aref) (bc/sysbundleref-len aref))))
+                            (if (or (fx> base bend) (fx> sz (fx- bend base)))
+                                (res/Err (sys/os-err "ERR_CORRUPT" "dom=14 aosd1 resource exceeds SysBundle bounds"))
+                              (let ((vr (stream-verify-blob src base sz (bc/appresource-cid ar)
+                                                            (bc/releasemanifest-chunk-size rel))))
+                                (cond
+                                  ((res/err-p vr) (res/Err (res/err-err vr)))
+                                  ((not (equal (res/ok-val vr) aosd1-wire))
+                                   (res/Err (sys/os-err "ERR_CORRUPT" "dom=14 aosd1 resource bytes differ from AOSD1 policy")))
+                                  (t (res/Ok t)))))))))))))))))
+  ;; Decode every present companion policy and run cross-policy + T3/dom14-resource/dom17 checks.
+  (def- decode-and-bind-companions ((rel bc/ReleaseManifest) (pb PolicyBundle) (src BundleSource)
+                                    (ab bool) (board-f-ms i64)) -> (res/Result BoundPolicy str)
+    (let* ((di (bc/bpk-aosi1-decode (policybundle-aosi1-wire pb)))
+           (dp (if (equal (policybundle-aosp1-wire pb) "") (res/Ok nil) (bp/bpk-decode-aosp1-wire (policybundle-aosp1-wire pb))))
+           (dn (if (equal (policybundle-aosn1-wire pb) "") (res/Ok nil) (bp/bpk-decode-aosn1-wire (policybundle-aosn1-wire pb))))
+           (dh (if (equal (policybundle-aosh1-wire pb) "") (res/Ok nil) (bp/bpk-decode-aosh1-wire (policybundle-aosh1-wire pb))))
+           (dd (if (equal (policybundle-aosd1-wire pb) "") (res/Ok nil) (bp/bpk-decode-aosd1-wire (policybundle-aosd1-wire pb))))
+           (up (policybundle-ui-plat pb)))
+      (cond
+        ((res/err-p di) (res/Err (res/err-err di)))
+        ((res/err-p dp) (res/Err (res/err-err dp)))
+        ((res/err-p dn) (res/Err (res/err-err dn)))
+        ((res/err-p dh) (res/Err (res/err-err dh)))
+        ((res/err-p dd) (res/Err (res/err-err dd)))
+        (t (let* ((aosi1 (res/ok-val di)) (aosp (res/ok-val dp)) (aosn (res/ok-val dn))
+                  (aosh (res/ok-val dh)) (aosd (res/ok-val dd)) (tier (bc/releasemanifest-tier rel))
+                  (env (bp/make-policyenv (rel-app-ids (bc/releasemanifest-apps rel) nil) ab
+                                          (bc/releasemanifest-trial-deadline-ms rel) board-f-ms))
+                  (has-14 (not (null (svc-by-dom (bc/initpolicy-services aosi1) 14)))))
+             (cond
+               ((and has-14 (or (not (or (fx= tier 5) (fx= tier 6))) (null aosd)))
+                (res/Err (sys/os-err "ERR_ARG" "dom=14 display service requires T3 tier {5,6} and AOSD1")))
+               ((and (not (null aosn)) (not (equal (bp/aosncert-aosp1-digest aosn) (bc/releasemanifest-aosp1 rel))))
+                (res/Err (sys/os-err "ERR_ARG" "AOSN1 aosp1_digest differs from AOSU1.aosp1")))
+               ((and (not (null aosd)) (or (null up) (not (bp/bpk-aosd1-budget-ok-p aosd up))))
+                (res/Err (sys/os-err "ERR_CORRUPT" "AOSD1 fails Appendix B.2 platform or resident budget")))
+               (t (let ((cv (bp/bpk-policy-validate-companions aosi1 env tier aosp aosn aosh aosd)))
+                    (if (res/err-p cv) (res/Err (res/err-err cv))
+                      (let* ((d14 (if (null aosd) (res/Ok t) (check-dom14-aosd1-res rel aosi1 (policybundle-aosd1-wire pb) src)))
+                             (d17 (if (or (res/err-p d14) (null aosd)) d14 (check-dom17-binding rel aosi1 aosd src))))
+                        (if (res/err-p d17) (res/Err (res/err-err d17))
+                          (let ((bdr (if (null aosh) nil
+                                       (bp/bpk-premount-closure aosi1 (boot-driver-seeds aosi1 aosh)))))
+                            (res/Ok (make-boundpolicy rel aosi1 aosp aosn aosh aosd (policybundle-ui-plat pb) bdr))))))))))))))
+  ;; Extract boot-driver dom seeds from AOSH1/AOSI1 (34, 35, 37, 40).
+  (def- boot-driver-seeds ((p bc/InitPolicy) (h bp/AoshCert)) -> (list i64)
+    (let* ((vs (bc/initpolicy-services p)) (ds (bp/aoshcert-dev-doms h))
+           (s0 (if (mem-i 40 ds) (list 40) nil)) (s1 (if (mem-i 37 ds) (cons 37 s0) s0))
+           (s2 (if (or (bp/aoshcert-has-tpm h) (not (null (svc-by-dom vs 35)))) (cons 35 s1) s1)))
+      (if (or (bp/aoshcert-has-tpm h) (not (null (svc-by-dom vs 34)))) (cons 34 s2) s2)))
+  ;; Signed v1 boot-pkg profiles launch zero decoder jobs (Option B rescope; X19-M7/Z19-M3).
+  (def pkg-admit-decoder-job-v1 ((mgr KernelPkgMgr) (caller-dom i64) (app-id str)) -> (res/Result any str)
+    (res/Err (sys/os-err "ERR_NOSYS"
+                         (cat "decoder jobs gated off on signed v1 boot-pkg profiles (caller="
+                              (str caller-dom) " app=" app-id ")"))))
+  ;; ---------------------------------------------------------------------------
+  ;; 4. KernelPkgMgr state accessors & full slot verification
+  ;; ---------------------------------------------------------------------------
+  ;; Construct a fresh KernelPkgMgr for a boot from boot-id, boot-nonce (0 or 16 B), handoff-ms and BoundPolicy.
+  (def pkg-mgr-new ((boot-id i64) (boot-nonce str) (choice i64) (mode i64) (os-svn i64) (arch-bit i64)
+                    (handoff-ms i64) (bound BoundPolicy)) -> (res/Result KernelPkgMgr str)
+    (let ((nl (len boot-nonce)))
+      (if (or (fx< boot-id 1) (fx> boot-id 4503599627370495) (not (or (fx= nl 16) (fx= nl 0)))
+              (fx< choice 0) (fx> choice 3) (not (or (fx= mode 1) (fx= mode 3) (fx= mode 4)))
+              (fx< os-svn 1) (fx> os-svn 4294967295) (fx< handoff-ms 1) (fx> handoff-ms 4503599627370495)
+              (if (fx= (bc/releasemanifest-tier (boundpolicy-rel bound)) 5) (not (fx= arch-bit 4))
+                (not (or (fx= arch-bit 1) (fx= arch-bit 2) (fx= arch-bit 8) (fx= arch-bit 16)))))
+          (res/Err (sys/os-err "ERR_ARG" "invalid KernelPkgMgr boot parameters or tier/arch mismatch"))
+        (let* ((vs (bc/initpolicy-services (boundpolicy-aosi1 bound)))
+               (bs (if (null vs) (map) (let ((m1 (put (map) (bc/servicespec-dom-id (car vs)) 8)) (tl (cdr vs))) (if (null tl) m1 (init-budgets tl m1))))))
+          (res/Ok (make-kernelpkgmgr boot-id boot-nonce choice mode os-svn arch-bit handoff-ms bound 1 1 1 1 (map) bs nil (map) (map) nil (map) 1))))))
+  ;; Seed default per-boot lifetime restart_budget (8) per service dom_id.
+  (def- init-budgets ((vs (list bc/ServiceSpec)) (acc (map i64 i64))) -> (map i64 i64)
+    (if (null vs) acc (let ((m1 (put acc (bc/servicespec-dom-id (car vs)) 8)) (tl (cdr vs))) (if (null tl) m1 (init-budgets tl m1)))))
+  ;; Update KernelPkgMgr fields cleanly.
+  (def- mgr-with ((m KernelPkgMgr) (ni i64) (ng i64) (ii i64) (ig i64) (sl (map i64 DomSlot)) (bg (map i64 i64))
+                  (ret (list i64)) (pr (map i64 PrepSlot)) (rv (map i64 ClaimResv)) (sp (? SlotVerifyProof))
+                  (wa (map i64 (pair i64 i64))) (nr i64)) -> KernelPkgMgr
+    (make-kernelpkgmgr (kernelpkgmgr-boot-id m) (kernelpkgmgr-boot-nonce m) (kernelpkgmgr-choice m)
+                       (kernelpkgmgr-mode m) (kernelpkgmgr-os-svn m) (kernelpkgmgr-arch-bit m)
+                       (kernelpkgmgr-handoff-ms m) (kernelpkgmgr-bound m) ni ng ii ig sl bg ret pr rv sp wa nr))
+  ;; Store per-incarnation watchdog ack for dom leaving all other KernelPkgMgr fields unchanged.
+  (def- mgr-put-wdt ((m KernelPkgMgr) (dom i64) (inst i64) (gen i64)) -> KernelPkgMgr
+    (mgr-with m (kernelpkgmgr-next-inst m) (kernelpkgmgr-next-gen m) (kernelpkgmgr-init-inst m) (kernelpkgmgr-init-gen m)
+              (kernelpkgmgr-slots m) (kernelpkgmgr-budgets m) (kernelpkgmgr-retired-ids m) (kernelpkgmgr-inflight-preps m)
+              (kernelpkgmgr-claim-resvs m) (kernelpkgmgr-slot-proof m) (put (kernelpkgmgr-wdt-acks m) dom (cons inst gen))
+              (kernelpkgmgr-next-res-id m)))
+  ;; Record a per-incarnation HW-HAL watchdog challenge acknowledgment for dom at exact live (inst, gen) (incl. dom=2).
+  (def pkg-mgr-ack-wdt ((m KernelPkgMgr) (dom i64) (inst i64) (gen i64)) -> (res/Result KernelPkgMgr str)
+    (cond
+      ((fx= dom 2)
+       (if (and (fx= inst (kernelpkgmgr-init-inst m)) (fx= gen (kernelpkgmgr-init-gen m)))
+           (res/Ok (mgr-put-wdt m 2 inst gen))
+         (res/Err (sys/os-err "ERR_STALE" "os_init watchdog ack mismatches live incarnation"))))
+      (t (let ((ds (pkg-mgr-slot-of m dom)))
+           (if (and (not (null ds)) (domslot-runnable ds) (fx= (domslot-inst-id ds) inst) (fx= (domslot-gen ds) gen))
+               (res/Ok (mgr-put-wdt m dom inst gen))
+             (res/Err (sys/os-err "ERR_STALE" "watchdog ack mismatches live runnable DomSlot")))))))
+  ;; True when supervisor sup matches KernelPkgMgr m with precomputed aosu1 digest (avoids redundant AOSU1 re-encode).
+  (def- sup-boot-match-dig-p ((m KernelPkgMgr) (sup ini/InitSup) (aosu1 str)) -> bool
+    (and (fx= (ini/initsup-boot-index sup) (kernelpkgmgr-boot-id m)) (equal (ini/initsup-boot-nonce sup) (kernelpkgmgr-boot-nonce m))
+         (fx= (ini/initsup-choice sup) (kernelpkgmgr-choice m)) (fx= (ini/initsup-handoff-ms sup) (kernelpkgmgr-handoff-ms m))
+         (equal (ini/initsup-aosu1 sup) aosu1)))
+  ;; True when supervisor sup is bound to the exact same boot as KernelPkgMgr m (boot-id, boot-nonce, choice, handoff-ms, aosu1).
+  (def- sup-boot-match-p ((m KernelPkgMgr) (sup ini/InitSup)) -> bool
+    (sup-boot-match-dig-p m sup (sha256 (bc/bpk-aosu1-encode (boundpolicy-rel (kernelpkgmgr-bound m))))))
+  ;; Replace slots[dom] = ds and next-res-id = nrid leaving all other KernelPkgMgr fields unchanged.
+  (def- mgr-put-slot-rid ((m KernelPkgMgr) (dom i64) (ds DomSlot) (nrid i64)) -> KernelPkgMgr
+    (mgr-with m (kernelpkgmgr-next-inst m) (kernelpkgmgr-next-gen m) (kernelpkgmgr-init-inst m) (kernelpkgmgr-init-gen m)
+              (put (kernelpkgmgr-slots m) dom ds) (kernelpkgmgr-budgets m) (kernelpkgmgr-retired-ids m)
+              (kernelpkgmgr-inflight-preps m) (kernelpkgmgr-claim-resvs m) (kernelpkgmgr-slot-proof m)
+              (kernelpkgmgr-wdt-acks m) nrid))
+  ;; Replace slots[dom] = ds leaving all other KernelPkgMgr fields unchanged.
+  (def- mgr-put-slot ((m KernelPkgMgr) (dom i64) (ds DomSlot)) -> KernelPkgMgr
+    (mgr-put-slot-rid m dom ds (kernelpkgmgr-next-res-id m)))
+  ;; Clear claimed-pre-READY flag on live RUNNABLE DomSlot ONLY when boot-bound sup confirms READY for (inst, gen).
+  (def pkg-mgr-ack-ready ((m KernelPkgMgr) (sup ini/InitSup) (dom i64) (inst i64) (gen i64)) -> (res/Result KernelPkgMgr str)
+    (let ((ds (pkg-mgr-slot-of m dom)) (rt (ini/init-rt-of sup dom)))
+      (if (or (not (sup-boot-match-p m sup)) (null ds) (not (domslot-runnable ds))
+              (not (fx= (domslot-inst-id ds) inst)) (not (fx= (domslot-gen ds) gen))
+              (null rt) (not (fx= (ini/svcrt-inst-id rt) inst)) (not (fx= (ini/svcrt-gen rt) gen))
+              (not (fx= (ini/svcrt-state rt) 2)) (fx<= (ini/svcrt-ready-at-ms rt) 0))
+          (res/Err (sys/os-err "ERR_STALE" "READY ack mismatches boot identity, live runnable DomSlot, or accepted os_init READY"))
+        (res/Ok (mgr-put-slot m dom (make-domslot dom inst gen (domslot-state ds) t (domslot-aosa1 ds) (domslot-manifest ds)
+                                                  (domslot-caps ds) (domslot-entry-cid ds) (domslot-entry-size ds)
+                                                  (domslot-verified-bytes ds) (domslot-res-busy ds) (domslot-res-req-id ds) nil nil))))))
+  ;; Combined READY handler: applies init-on-ready & clears DomSlot.claimed ONLY when newly accepted (Ok(t)=accepted, Ok(nil)=dropped).
+  (def pkg-on-ready ((m KernelPkgMgr) (sup ini/InitSup) (dom i64) (inst i64) (gen i64) (ready-ver i64) (now-ms i64))
+    -> (pair (pair KernelPkgMgr ini/InitSup) (res/Result bool str))
+    (if (not (sup-boot-match-p m sup))
+        (cons (cons m sup) (res/Err (sys/os-err "ERR_STALE" "supervisor boot identity mismatches KernelPkgMgr")))
+      (let* ((rt0 (ini/init-rt-of sup dom))
+             (was-rdy (and (not (null rt0)) (fx= (ini/svcrt-inst-id rt0) inst) (fx= (ini/svcrt-gen rt0) gen)
+                           (fx= (ini/svcrt-state rt0) 2) (fx> (ini/svcrt-ready-at-ms rt0) 0)))
+             (sr (ini/init-on-ready sup dom inst gen ready-ver now-ms)))
+        (if (res/err-p sr) (cons (cons m sup) (res/Err (res/err-err sr)))
+          (let* ((s1 (res/ok-val sr)) (rt1 (ini/init-rt-of s1 dom))
+                 (acc (and (not was-rdy) (not (null rt1)) (fx= (ini/svcrt-inst-id rt1) inst) (fx= (ini/svcrt-gen rt1) gen)
+                           (fx= (ini/svcrt-state rt1) 2) (fx> (ini/svcrt-ready-at-ms rt1) 0))))
+            (if (not acc) (cons (cons m s1) (res/Ok nil))
+              (let ((mr (pkg-mgr-ack-ready m s1 dom inst gen)))
+                (if (res/err-p mr) (cons (cons m sup) (res/Err (res/err-err mr)))
+                  (cons (cons (res/ok-val mr) s1) (res/Ok t))))))))))
+  ;; Cancel an unprepared ClaimResv during orderly shutdown so stop waves do not wait on an unstarted domain.
+  (def pkg-cancel-claim-on-shutdown ((m KernelPkgMgr) (sup ini/InitSup) (dom i64) (now-ms i64))
+    -> (pair (pair KernelPkgMgr ini/InitSup) (res/Result bool str))
+    (let ((rv (pkg-mgr-resv-of m dom)) (ds (pkg-mgr-slot-of m dom)))
+      (cond
+        ((not (sup-boot-match-p m sup)) (cons (cons m sup) (res/Err (sys/os-err "ERR_STALE" "supervisor boot identity mismatch"))))
+        ((not (ini/initsup-stopping sup)) (cons (cons m sup) (res/Err (sys/os-err "ERR_STATE" "supervisor not stopping"))))
+        ((null rv) (cons (cons m sup) (res/Err (sys/os-err "ERR_ENOENT" "no pre-prepare ClaimResv for dom_id"))))
+        ((and (not (null ds)) (fx= (domslot-inst-id ds) (claimresv-inst-id rv)) (fx= (domslot-gen ds) (claimresv-gen rv)))
+         (cons (cons m sup) (res/Err (sys/os-err "ERR_STATE" "reservation already materialized into a DomSlot"))))
+        (t (let ((sr (ini/init-cancel-reserved-stop sup dom (claimresv-inst-id rv) (claimresv-gen rv) now-ms)))
+             (if (res/err-p sr) (cons (cons m sup) (res/Err (res/err-err sr)))
+               (let ((m1 (mgr-with m (kernelpkgmgr-next-inst m) (kernelpkgmgr-next-gen m) (kernelpkgmgr-init-inst m)
+                                   (kernelpkgmgr-init-gen m) (kernelpkgmgr-slots m) (kernelpkgmgr-budgets m)
+                                   (kernelpkgmgr-retired-ids m) (kernelpkgmgr-inflight-preps m)
+                                   (del (kernelpkgmgr-claim-resvs m) dom) (kernelpkgmgr-slot-proof m)
+                                   (kernelpkgmgr-wdt-acks m) (kernelpkgmgr-next-res-id m))))
+                 (cons (cons m1 (res/ok-val sr)) (res/Ok t)))))))))
+  ;; Advance os.init's authoritative kernel generation (invalidating os.init's prior watchdog ack).
+  (def pkg-mgr-retire-init-gen ((m KernelPkgMgr)) -> KernelPkgMgr
+    (mgr-with m (kernelpkgmgr-next-inst m) (kernelpkgmgr-next-gen m) (fx+ (kernelpkgmgr-init-inst m) 1)
+              (fx+ (kernelpkgmgr-init-gen m) 1) (kernelpkgmgr-slots m) (kernelpkgmgr-budgets m)
+              (kernelpkgmgr-retired-ids m) (kernelpkgmgr-inflight-preps m) (kernelpkgmgr-claim-resvs m)
+              (kernelpkgmgr-slot-proof m) (del (kernelpkgmgr-wdt-acks m) 2) (kernelpkgmgr-next-res-id m)))
+  ;; Inspect DomSlot for dom, or nil.
+  (def pkg-mgr-slot-of ((m KernelPkgMgr) (dom i64)) -> (? DomSlot) (if (has (kernelpkgmgr-slots m) dom) (get (kernelpkgmgr-slots m) dom) nil))
+  ;; Inspect remaining per-boot restart_budget for dom (-1 if unknown).
+  (def pkg-mgr-budget-of ((m KernelPkgMgr) (dom i64)) -> i64 (get-or (kernelpkgmgr-budgets m) dom -1))
+  ;; Inspect active PrepSlot for dom, or nil.
+  (def pkg-mgr-prep-of ((m KernelPkgMgr) (dom i64)) -> (? PrepSlot) (if (has (kernelpkgmgr-inflight-preps m) dom) (get (kernelpkgmgr-inflight-preps m) dom) nil))
+  ;; Inspect active ClaimResv for dom, or nil.
+  (def pkg-mgr-resv-of ((m KernelPkgMgr) (dom i64)) -> (? ClaimResv) (if (has (kernelpkgmgr-claim-resvs m) dom) (get (kernelpkgmgr-claim-resvs m) dom) nil))
+  ;; Shared helper installing retained PKG-DOM-FAILED(4) at (inst, new-gen); clears ONLY prep/resv owned by (inst, teardown-gen).
+  (def- install-quarantined-slot ((mgr KernelPkgMgr) (cp CompanionPort) (cst any) (dom i64) (inst i64)
+                                   (teardown-gen i64) (new-gen i64)) -> (pair KernelPkgMgr any)
+    (let* ((c1 (funcall (companionport-teardown cp) cst dom inst teardown-gen))
+           (ds1 (make-domslot dom inst new-gen 4 nil "" nil nil "" 0 "" nil 0 nil nil))
+           (ng1 (if (fx>= new-gen (kernelpkgmgr-next-gen mgr)) (fx+ new-gen 1) (kernelpkgmgr-next-gen mgr)))
+           (ps (pkg-mgr-prep-of mgr dom)) (rv (pkg-mgr-resv-of mgr dom))
+           (pr1 (if (and (not (null ps)) (fx= (prepslot-inst-id ps) inst) (fx= (prepslot-gen ps) teardown-gen))
+                    (del (kernelpkgmgr-inflight-preps mgr) dom) (kernelpkgmgr-inflight-preps mgr)))
+           (rv1 (if (and (not (null rv)) (fx= (claimresv-inst-id rv) inst) (fx= (claimresv-gen rv) teardown-gen))
+                    (del (kernelpkgmgr-claim-resvs mgr) dom) (kernelpkgmgr-claim-resvs mgr)))
+           (m1 (mgr-with mgr (kernelpkgmgr-next-inst mgr) ng1 (kernelpkgmgr-init-inst mgr) (kernelpkgmgr-init-gen mgr)
+                         (put (kernelpkgmgr-slots mgr) dom ds1) (kernelpkgmgr-budgets mgr)
+                         (cons dom (kernelpkgmgr-retired-ids mgr)) pr1 rv1 (kernelpkgmgr-slot-proof mgr)
+                         (del (kernelpkgmgr-wdt-acks mgr) dom) (kernelpkgmgr-next-res-id mgr))))
+      (cons m1 c1)))
+  ;; Transition a domain to retained FAILED quarantine state in KernelPkgMgr (new-gen > old-gen); refuses if a
+  ;; replacement ClaimResv for another incarnation is already active on dom.
+  (def pkg-mark-domain-quarantined ((mgr KernelPkgMgr) (cp CompanionPort) (cst any) (dom i64) (inst i64)
+                                    (old-gen i64) (new-gen i64)) -> (pair (pair KernelPkgMgr any) (res/Result bool str))
+    (let ((ds (pkg-mgr-slot-of mgr dom)) (rv (pkg-mgr-resv-of mgr dom)))
+      (cond
+        ((fx<= new-gen old-gen)
+         (cons (cons mgr cst) (res/Err (sys/os-err "ERR_ARG" "quarantine new-gen must strictly exceed old-gen"))))
+        ((and (not (null rv)) (or (not (fx= (claimresv-inst-id rv) inst)) (not (fx= (claimresv-gen rv) old-gen))))
+         (cons (cons mgr cst) (res/Err (sys/os-err "ERR_STATE" "replacement ClaimResv active for another incarnation"))))
+        ((and (not (null rv)) (fx= (claimresv-inst-id rv) inst) (fx= (claimresv-gen rv) old-gen))
+         (cons (install-quarantined-slot mgr cp cst dom inst old-gen new-gen) (res/Ok t)))
+        ((and (not (null ds)) (fx= (domslot-inst-id ds) inst) (fx= (domslot-gen ds) old-gen))
+         (cons (install-quarantined-slot mgr cp cst dom inst old-gen new-gen) (res/Ok t)))
+        (t (cons (cons mgr cst) (res/Err (sys/os-err "ERR_STALE" "domain generation mismatch on quarantine")))))))
+  ;; Abort a claimed launch when pkg-launch-prepare fails before PrepSlot creation (Section 9.5): consumes the matching
+  ;; ClaimResv(dom, inst, old-gen), allocates a fresh new-gen > old-gen, installs retained FAILED DomSlot(inst, new-gen),
+  ;; and returns Ok(new-gen) so caller feeds exact (old-gen, new-gen) into ini/init-on-kfailed(KF-VERIFY).
+  (def pkg-abort-claimed-launch ((mgr KernelPkgMgr) (cp CompanionPort) (cst any) (dom i64) (inst i64) (old-gen i64))
+    -> (pair (pair KernelPkgMgr any) (res/Result i64 str))
+    (let ((rv (pkg-mgr-resv-of mgr dom)))
+      (if (or (null rv) (not (fx= (claimresv-dom-id rv) dom))
+              (not (fx= (claimresv-inst-id rv) inst)) (not (fx= (claimresv-gen rv) old-gen)))
+          (cons (cons mgr cst) (res/Err (sys/os-err "ERR_STALE" "no matching active ClaimResv for failed prepare")))
+        (let ((ng (if (fx> (kernelpkgmgr-next-gen mgr) old-gen) (kernelpkgmgr-next-gen mgr) (fx+ old-gen 1))))
+          (cons (install-quarantined-slot mgr cp cst dom inst old-gen ng) (res/Ok ng))))))
+  ;; Full running-slot verification (Section 5.3 & 9.6): requires SRC-MEDIA (refuses Stage 1 bundle-only RAM copy as
+  ;; media proof), verifies kernel+init BlobRefs AND directly enforces bpk-elf64-admit on kernel AND init on native
+  ;; tiers (tier != 5) BEFORE env-ok and BEFORE minting SlotVerifyProof, plus every system bundle's AOSA1, v1 rules,
+  ;; policy-join, and entry/resource BlobRefs.
+  (def pkg-verify-all-slot-bundles ((mgr KernelPkgMgr) (rel bc/ReleaseManifest) (src BundleSource)
+                                    (slot-choice i64) (arch-abi i64) (slot-write-gen i64) (rams (list bc/RamSpan))
+                                    (env-ok (fn (bc/ReleaseManifest) (res/Result bool str))))
+    -> (res/Result (pair KernelPkgMgr SlotVerifyProof) str)
+    (let ((chunk (bc/releasemanifest-chunk-size rel)) (ks (bc/releasemanifest-kernel-size rel))
+          (is (bc/releasemanifest-init-size rel)) (tier (bc/releasemanifest-tier rel)))
+      (cond
+        ((not (fx= (bundlesource-kind src) 2))
+         (res/Err (sys/os-err "ERR_STATE" "full slot verification requires SRC-MEDIA readback, not Stage 1 RAM copy")))
+        ((fx< slot-write-gen 0) (res/Err (sys/os-err "ERR_ARG" "invalid running slot write generation")))
+        ((not (fx= slot-choice (kernelpkgmgr-choice mgr)))
+         (res/Err (sys/os-err "ERR_ARG" "slot_choice differs from running boot choice")))
+        ((not (equal (bc/bpk-aosu1-encode rel) (bc/bpk-aosu1-encode (boundpolicy-rel (kernelpkgmgr-bound mgr)))))
+         (res/Err (sys/os-err "ERR_ARG" "release differs from boot-bound AOSU1")))
+        ((and (not (fx= tier 5))
+              (not (or (and (fx= arch-abi 1) (or (fx= (kernelpkgmgr-arch-bit mgr) 1) (fx= (kernelpkgmgr-arch-bit mgr) 8)))
+                       (and (fx= arch-abi 2) (or (fx= (kernelpkgmgr-arch-bit mgr) 2) (fx= (kernelpkgmgr-arch-bit mgr) 16))))))
+         (res/Err (sys/os-err "ERR_ARG" "arch_abi disagrees with KernelPkgMgr arch_bit")))
+        ((not (fx= (bundlesource-region-len src) (bc/bpk-region-len rel)))
+         (res/Err (sys/os-err "ERR_CORRUPT" "media payload region length differs from AOSU1")))
+        (t (let* ((kr (stream-verify-blob src 0 ks (bc/releasemanifest-kernel-cid rel) chunk))
+                  (ir (if (res/err-p kr) kr (stream-verify-blob src ks is (bc/releasemanifest-init-cid rel) chunk))))
+             (cond
+               ((res/err-p kr) (res/Err (cat "kernel: " (res/err-err kr))))
+               ((res/err-p ir) (res/Err (cat "init: " (res/err-err ir))))
+               ((and (not (fx= tier 5)) (res/err-p (bc/bpk-elf64-admit (res/ok-val kr) arch-abi rams nil)))
+                (res/Err (cat "kernel ELF64 admission failed: "
+                              (res/err-err (bc/bpk-elf64-admit (res/ok-val kr) arch-abi rams nil)))))
+               ((and (not (fx= tier 5))
+                     (res/err-p (bc/bpk-elf64-admit-user (res/ok-val ir) arch-abi 4096 (ba/BA-MAX-ID))))
+                (res/Err (cat "init ELF64 admission failed: "
+                              (res/err-err (bc/bpk-elf64-admit-user (res/ok-val ir) arch-abi 4096 (ba/BA-MAX-ID))))))
+               (t (let ((br (verify-all-bundles-loop (boundpolicy-aosi1 (kernelpkgmgr-bound mgr))
+                                                     (boundpolicy-aosd (kernelpkgmgr-bound mgr))
+                                                     (bc/releasemanifest-apps rel) src chunk tier)))
+                    (if (res/err-p br) (res/Err (res/err-err br))
+                      (let ((ev (funcall env-ok rel)))
+                        (if (not (cb-ok-p ev)) (res/Err (cb-err-msg ev "env-ok returned false"))
+                          (let* ((aosu1 (sha256 (bc/bpk-aosu1-encode rel)))
+                                 (pf (make-slotverifyproof (kernelpkgmgr-boot-id mgr) slot-choice aosu1
+                                                           (len (bc/releasemanifest-apps rel)) slot-write-gen))
+                                 (m1 (mgr-with mgr (kernelpkgmgr-next-inst mgr) (kernelpkgmgr-next-gen mgr)
+                                               (kernelpkgmgr-init-inst mgr) (kernelpkgmgr-init-gen mgr)
+                                               (kernelpkgmgr-slots mgr) (kernelpkgmgr-budgets mgr)
+                                               (kernelpkgmgr-retired-ids mgr) (kernelpkgmgr-inflight-preps mgr)
+                                               (kernelpkgmgr-claim-resvs mgr) pf (kernelpkgmgr-wdt-acks mgr)
+                                               (kernelpkgmgr-next-res-id mgr))))
+                            (res/Ok (cons m1 pf))))))))))))))
+  ;; Verify every SysBundle in AOSU1.apps: aosa1 digest, manifest-only v1 rules, policy join, and every blob CID.
+  (def- verify-all-bundles-loop ((aosi1 bc/InitPolicy) (aosd (? bp/AosdCert)) (apps (list bc/SysBundleRef))
+                                 (src BundleSource) (chunk i64) (tier i64)) -> (res/Result bool str)
+    (if (null apps) (res/Ok t)
+      (let* ((ref (car apps)) (off (bc/sysbundleref-offset ref)) (blen (bc/sysbundleref-len ref))
+             (sp (read-bundle-aosa1 src off blen))
+             (aw (if (res/ok-p sp) (car (res/ok-val sp)) ""))
+             (boff (if (res/ok-p sp) (cdr (res/ok-val sp)) 0))
+             (dm (if (res/ok-p sp) (bc/bpk-aosa1-decode aw) (res/Err "bad sysbundle")))
+             (v1 (if (res/ok-p dm) (bc/bpk-aosa1-v1-check (res/ok-val dm)) dm)))
+        (cond
+          ((res/err-p sp) (res/Err (res/err-err sp)))
+          ((not (equal (sha256 aw) (bc/sysbundleref-aosa1 ref)))
+           (res/Err (sys/os-err "ERR_CORRUPT" "SysBundle AOSA1 digest mismatch")))
+          ((res/err-p v1) (res/Err (res/err-err v1)))
+          (t (let* ((m (res/ok-val dm)) (sv (svc-by-app (bc/initpolicy-services aosi1) (bc/appmanifest-app-id m)))
+                    (jn (if (null sv) (res/Ok m) (bp/bpk-policy-join aosi1 m)))
+                    (tot (fx+ boff (fx+ (entries-size-sum (bc/appmanifest-entries m) 0)
+                                        (resources-size-sum (bc/appmanifest-resources m) 0)))))
+               (cond
+                 ((not (equal (bc/appmanifest-app-id m) (bc/sysbundleref-app-id ref)))
+                  (res/Err (sys/os-err "ERR_CORRUPT" "SysBundle app_id disagrees with AOSU1")))
+                 ((not (fx= tot blen))
+                  (res/Err (sys/os-err "ERR_CORRUPT" "SysBundle blob sizes do not fill bundle_len")))
+                 ((not (fx= (bc/appmanifest-chunk-size m) chunk))
+                  (res/Err (sys/os-err "ERR_CORRUPT" "SysBundle chunk_size disagrees with release")))
+                 ((fx= (fxand (bc/appmanifest-tier-mask m) (ba/os-ba-tier-bit tier)) 0)
+                  (res/Err (sys/os-err "ERR_ARG" "SysBundle tier_mask excludes release tier")))
+                 ((res/err-p jn) (res/Err (res/err-err jn)))
+                 (t (let* ((ec (verify-entries-blobs src (fx+ off boff) (bc/appmanifest-entries m) chunk))
+                           (rc (if (res/err-p ec) ec
+                                 (verify-res-blobs src (fx+ (fx+ off boff) (entries-size-sum (bc/appmanifest-entries m) 0))
+                                                   (bc/appmanifest-resources m) chunk))))
+                      (if (res/err-p rc) rc (verify-all-bundles-loop aosi1 aosd (cdr apps) src chunk tier)))))))))))
+  ;; Find ServiceSpec running app_id aid, or nil.
+  (def- svc-by-app ((vs (list bc/ServiceSpec)) (aid str)) -> (? bc/ServiceSpec)
+    (cond ((null vs) nil) ((equal (bc/servicespec-app-id (car vs)) aid) (car vs)) (t (svc-by-app (cdr vs) aid))))
+  ;; Stream-verify all entries of a bundle (0-byte retention buffer).
+  (def- verify-entries-blobs ((src BundleSource) (off i64) (es (list bc/AppEntry)) (chunk i64)) -> (res/Result bool str)
+    (if (null es) (res/Ok t)
+      (let* ((e (car es)) (r (stream-verify-slice src off (bc/appentry-size e) (bc/appentry-cid e) chunk 0 0)))
+        (if (res/err-p r) (res/Err (res/err-err r))
+          (verify-entries-blobs src (fx+ off (bc/appentry-size e)) (cdr es) chunk)))))
+  ;; Stream-verify all resources of a bundle (0-byte retention buffer).
+  (def- verify-res-blobs ((src BundleSource) (off i64) (rs (list bc/AppResource)) (chunk i64)) -> (res/Result bool str)
+    (if (null rs) (res/Ok t)
+      (let* ((x (car rs)) (r (stream-verify-slice src off (bc/appresource-size x) (bc/appresource-cid x) chunk 0 0)))
+        (if (res/err-p r) (res/Err (res/err-err r))
+          (verify-res-blobs src (fx+ off (bc/appresource-size x)) (cdr rs) chunk)))))
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Verify-Before-Map Launch Gate, X19-M13 Companion Cut & PrepSlot Cleanup
+  ;; ---------------------------------------------------------------------------
+  ;; Compute bitmask of entry kinds present in manifest entries.
+  (def- entry-kind-mask ((es (list bc/AppEntry)) (m i64)) -> i64
+    (if (null es) m (entry-kind-mask (cdr es) (fxor m (bc/appentry-kind (car es))))))
+  ;; Find entry matching arch-bit and its offset relative to the start of entries, or nil.
+  (def- find-entry-off ((es (list bc/AppEntry)) (arch i64) (off i64)) -> (? (pair bc/AppEntry i64))
+    (cond
+      ((null es) nil)
+      ((fx= (bc/appentry-kind (car es)) arch) (cons (car es) off))
+      (t (find-entry-off (cdr es) arch (fx+ off (bc/appentry-size (car es)))))))
+  ;; True when (cid, verifier-ver) is cached in SipVerdict.
+  (def- sip-cached-p ((sv SipVerdict) (cid str)) -> bool
+    (and (sipverdict-layer2-ready sv) (sip-pair-in-p (sipverdict-verified-cids sv) cid (sipverdict-verifier-ver sv))))
+  ;; Search verified-cids list.
+  (def- sip-pair-in-p ((xs (list (pair str i64))) (cid str) (ver i64)) -> bool
+    (and (not (null xs)) (or (and (equal (car (car xs)) cid) (fx= (cdr (car xs)) ver)) (sip-pair-in-p (cdr xs) cid ver))))
+  ;; Filter AospGrants for dom.
+  (def- fs-rows-for ((aosp (? bp/AospCert)) (dom i64)) -> (list bp/AospGrant)
+    (if (null aosp) nil (fs-rows-loop (bp/aospcert-grants aosp) dom nil)))
+  ;; Filter loop for AospGrants.
+  (def- fs-rows-loop ((gs (list bp/AospGrant)) (dom i64) (acc (list bp/AospGrant))) -> (list bp/AospGrant)
+    (if (null gs) (reverse acc)
+      (fs-rows-loop (cdr gs) dom (if (fx= (bp/aospgrant-dom-id (car gs)) dom) (cons (car gs) acc) acc))))
+  ;; Filter AosnGrants for dom.
+  (def- net-rows-for ((aosn (? bp/AosnCert)) (dom i64)) -> (list bp/AosnGrant)
+    (if (null aosn) nil (net-rows-loop (bp/aosncert-grants aosn) dom nil)))
+  ;; Filter loop for AosnGrants.
+  (def- net-rows-loop ((gs (list bp/AosnGrant)) (dom i64) (acc (list bp/AosnGrant))) -> (list bp/AosnGrant)
+    (if (null gs) (reverse acc)
+      (net-rows-loop (cdr gs) dom (if (fx= (bp/aosngrant-dom-id (car gs)) dom) (cons (car gs) acc) acc))))
+  ;; True when every peer in ps respects HW-HAL V4b (drivers peer ONLY with HAL brokers 33..36).
+  (def- peers-v4b-ok-p ((dom i64) (drvs (list i64)) (ps (list (pair i64 i64)))) -> bool
+    (or (null ps)
+        (let ((tdom (car (car ps))))
+          (and (or (not (mem-i dom drvs)) (and (fx>= tdom 33) (fx<= tdom 36)))
+               (or (and (fx>= dom 33) (fx<= dom 36)) (not (mem-i tdom drvs)))
+               (peers-v4b-ok-p dom drvs (cdr ps))))))
+  ;; Build certified (target dom . ops) IPC peer list from AOSA1 requests limited to AOSI1 requires edges.
+  (def- build-ipc-peers ((vs (list bc/ServiceSpec)) (reqs (list i64)) (ipcs (list bc/IpcRequest))
+                         (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null ipcs) (reverse acc)
+      (let* ((ir (car ipcs)) (tgt (svc-by-name vs (bc/ipcrequest-service ir))))
+        (if (and (not (null tgt)) (mem-i (bc/servicespec-dom-id tgt) reqs))
+            (build-ipc-peers vs reqs (cdr ipcs) (cons (cons (bc/servicespec-dom-id tgt) (bc/ipcrequest-ops ir)) acc))
+          (build-ipc-peers vs reqs (cdr ipcs) acc)))))
+  ;; Internal launch prepare core shared by unclaimed pkg-launch-prepare and supervisor-coupled pkg-prepare-for-init.
+  (def- launch-prepare-core ((mgr KernelPkgMgr) (dom i64) (src BundleSource) (sv SipVerdict)
+                             (quarantined i64) (allow-claim bool))
+    -> (res/Result (pair KernelPkgMgr PrepCert) str)
+    (let* ((b (kernelpkgmgr-bound mgr)) (rel (boundpolicy-rel b)) (aosi1 (boundpolicy-aosi1 b))
+           (tier (bc/releasemanifest-tier rel)) (svc (svc-by-dom (bc/initpolicy-services aosi1) dom))
+           (bud (pkg-mgr-budget-of mgr dom)) (want-src (if (fx<= tier 1) 2 1))
+           (resv (pkg-mgr-resv-of mgr dom)) (cur (pkg-mgr-slot-of mgr dom))
+           (need-debit (and (null resv) (not (null cur)) (not (domslot-clean-stop cur)))))
+      (cond
+        ((null svc) (res/Err (sys/os-err "ERR_ENOENT" "dom_id is not a supervised AOSI1 service")))
+        ((and (not allow-claim) (not (null resv)))
+         (res/Err (sys/os-err "ERR_STATE" "claimed ClaimResv must be prepared via pkg-prepare-for-init")))
+        ((not (fx= (bundlesource-kind src) want-src))
+         (res/Err (sys/os-err "ERR_STATE" "BundleSource kind violates tier rule (T0/T1 media, T2/T3 RAM)")))
+        ((has (kernelpkgmgr-inflight-preps mgr) dom)
+         (res/Err (sys/os-err "ERR_STATE" "in-flight launch preparation already active for dom_id")))
+        ((and (not (null cur)) (or (fx= (domslot-state cur) 1) (fx= (domslot-state cur) 2)))
+         (res/Err (sys/os-err "ERR_STATE" "prior generation must be retired before reusing dom_id")))
+        ((and (null resv) (not (null cur)) (fx= (domslot-state cur) 4))
+         (res/Err (sys/os-err "ERR_STATE" "FAILED/quarantined domain requires a RELEASE claim reservation")))
+        ((and need-debit (fx<= bud 0))
+         (res/Err (sys/os-err "ERR_QUOTA" "per-boot lifetime restart_budget exhausted")))
+        (t (let ((aref (find-app-ref (bc/releasemanifest-apps rel) (bc/servicespec-app-id svc))))
+             (if (null aref) (res/Err (sys/os-err "ERR_ENOENT" "service app_id missing from AOSU1.apps"))
+               (prepare-verified-bundle mgr svc aref src sv quarantined resv need-debit)))))))
+  ;; Verify-before-map launch preparation for unclaimed launches (refuses ClaimResv; use pkg-prepare-for-init for claims).
+  (def pkg-launch-prepare ((mgr KernelPkgMgr) (dom i64) (src BundleSource) (sv SipVerdict) (quarantined i64))
+    -> (res/Result (pair KernelPkgMgr PrepCert) str)
+    (launch-prepare-core mgr dom src sv quarantined nil))
+  ;; Joint supervisor-coupled launch prepare: verifies supervisor boot identity (boot-index, boot-nonce, choice,
+  ;; handoff-ms, aosu1) and active state (not stopping/failed); checks lifetime restart_budget directly BEFORE
+  ;; reading storage (so a storage ERR_QUOTA never falsely triggers KF-BUDGET!), atomically running KF-BUDGET ->
+  ;; SVC-FAILED BEFORE committing install-quarantined-slot.
+  (def pkg-prepare-for-init ((mgr KernelPkgMgr) (sup ini/InitSup) (cp CompanionPort) (cst any) (dom i64)
+                             (src BundleSource) (sv SipVerdict) (quarantined i64) (now-ms i64))
+    -> (pair (pair (pair KernelPkgMgr ini/InitSup) any) (res/Result PrepCert str))
+    (let* ((resv (pkg-mgr-resv-of mgr dom)) (ds (pkg-mgr-slot-of mgr dom)) (rt (ini/init-rt-of sup dom))
+           (budget-exhausted (and (null resv) (not (null ds)) (fx= (domslot-state ds) 3) (not (domslot-clean-stop ds))
+                                  (not (has (kernelpkgmgr-inflight-preps mgr) dom))
+                                  (fx<= (pkg-mgr-budget-of mgr dom) 0))))
+      (cond
+        ((not (sup-boot-match-p mgr sup))
+         (cons (cons (cons mgr sup) cst)
+               (res/Err (sys/os-err "ERR_STALE" "supervisor snapshot mismatches KernelPkgMgr boot/release"))))
+        ((or (ini/initsup-stopping sup) (ini/initsup-failed-system sup))
+         (cons (cons (cons mgr sup) cst)
+               (res/Err (sys/os-err "ERR_STATE" "launch preparation refused while supervisor stopping or failed"))))
+        (budget-exhausted
+         (if (or (null ds) (null rt) (not (fx= (domslot-inst-id ds) (ini/svcrt-inst-id rt)))
+                 (not (fx= (domslot-gen ds) (ini/svcrt-gen rt))))
+             (cons (cons (cons mgr sup) cst)
+                   (res/Err (sys/os-err "ERR_STALE" "supervisor SvcRt incarnation disagrees with kernel DomSlot on budget exhaustion")))
+           (let* ((ti (domslot-inst-id ds)) (tg (domslot-gen ds))
+                  (ng (if (fx> (kernelpkgmgr-next-gen mgr) tg) (kernelpkgmgr-next-gen mgr) (fx+ tg 1)))
+                  (s1 (ini/init-on-kfailed sup dom ti tg ng 1 now-ms)))
+             (if (res/err-p s1)
+                 (cons (cons (cons mgr sup) cst) (res/Err (res/err-err s1)))
+               (let ((rt1 (ini/init-rt-of (res/ok-val s1) dom)))
+                 (if (or (null rt1) (not (fx= (ini/svcrt-state rt1) 5)))
+                     (cons (cons (cons mgr sup) cst)
+                           (res/Err (sys/os-err "ERR_STALE" "supervisor did not enter SVC-FAILED on KF-BUDGET")))
+                   (let ((q (install-quarantined-slot mgr cp cst dom ti tg ng)))
+                     (cons (cons (cons (car q) (res/ok-val s1)) (cdr q))
+                           (res/Err (sys/os-err "ERR_QUOTA" "per-boot lifetime restart_budget exhausted"))))))))))
+        (t (let ((r (launch-prepare-core mgr dom src sv quarantined t)))
+             (if (res/err-p r)
+                 (cons (cons (cons mgr sup) cst) (res/Err (res/err-err r)))
+               (let* ((m1 (car (res/ok-val r))) (pc (cdr (res/ok-val r)))
+                      (s1 (if (null resv) (res/Ok sup)
+                            (ini/init-mark-claim-prepared sup dom (prepcert-inst-id pc) (prepcert-gen pc)))))
+                 (if (res/err-p s1)
+                     (cons (cons (cons mgr sup) cst) (res/Err (res/err-err s1)))
+                   (cons (cons (cons m1 (res/ok-val s1)) cst) (res/Ok pc))))))))))
+  ;; Stream-verify bundle, check manifest-only + chunk/len bounds + policy-join + Root 14, and reserve DomSlot + PrepSlot.
+  (def- prepare-verified-bundle ((mgr KernelPkgMgr) (svc bc/ServiceSpec) (aref bc/SysBundleRef) (src BundleSource)
+                                 (sv SipVerdict) (quarantined i64) (resv (? ClaimResv)) (need-debit bool))
+    -> (res/Result (pair KernelPkgMgr PrepCert) str)
+    (let* ((b (kernelpkgmgr-bound mgr)) (rel (boundpolicy-rel b)) (aosi1 (boundpolicy-aosi1 b))
+           (sp (read-bundle-aosa1 src (bc/sysbundleref-offset aref) (bc/sysbundleref-len aref)))
+           (aw (if (res/ok-p sp) (car (res/ok-val sp)) ""))
+           (boff (if (res/ok-p sp) (cdr (res/ok-val sp)) 0))
+           (dm (if (res/ok-p sp) (bc/bpk-aosa1-decode aw) (res/Err "bad bundle")))
+           (v1 (if (res/ok-p dm) (bc/bpk-aosa1-v1-check (res/ok-val dm)) dm)))
+      (cond
+        ((res/err-p sp) (res/Err (res/err-err sp)))
+        ((not (equal (sha256 aw) (bc/sysbundleref-aosa1 aref)))
+         (res/Err (sys/os-err "ERR_CORRUPT" "launch AOSA1 digest mismatch")))
+        ((res/err-p v1) (res/Err (res/err-err v1)))
+        (t (let* ((m (res/ok-val dm)) (jn (bp/bpk-policy-join aosi1 m))
+                  (tot (fx+ boff (fx+ (entries-size-sum (bc/appmanifest-entries m) 0)
+                                      (resources-size-sum (bc/appmanifest-resources m) 0))))
+                  (iso (if (fx> (bc/servicespec-isolation svc) (bc/appmanifest-isolation m))
+                           (bc/servicespec-isolation svc) (bc/appmanifest-isolation m)))
+                  (ab0 (kernelpkgmgr-arch-bit mgr))
+                  (eff-arch (if (fx= iso 2) (cond ((fx= ab0 1) 8) ((fx= ab0 2) 16) (t ab0)) ab0))
+                  (e-hit (find-entry-off (bc/appmanifest-entries m) eff-arch 0)))
+             (cond
+               ((not (equal (bc/appmanifest-app-id m) (bc/sysbundleref-app-id aref)))
+                (res/Err (sys/os-err "ERR_CORRUPT" "manifest app_id disagrees with AOSU1")))
+               ((not (fx= tot (bc/sysbundleref-len aref)))
+                (res/Err (sys/os-err "ERR_CORRUPT" "SysBundle blob sizes do not fill bundle_len")))
+               ((not (fx= (bc/appmanifest-chunk-size m) (bc/releasemanifest-chunk-size rel)))
+                (res/Err (sys/os-err "ERR_CORRUPT" "manifest chunk_size disagrees with release")))
+               ((res/err-p jn) (res/Err (res/err-err jn)))
+               ((null e-hit)
+                (if (fx= iso 2)
+                    (res/Err (sys/os-err "ERR_PERM" "ISO-SIP-REQUIRED refuses bundle without target MIR entry"))
+                  (res/Err (sys/os-err "ERR_ARG" "bundle lacks entry for target architecture"))))
+               (t (finish-launch-prepare mgr svc aref m (car e-hit) eff-arch
+                                         (fx+ (fx+ (bc/sysbundleref-offset aref) boff) (cdr e-hit))
+                                         src sv quarantined resv need-debit))))))))
+  ;; Verify entry CID, enforce ISO-SIP-REQUIRED MIR-only + Root 14, build certified DomCapSet, and install DomSlot + PrepSlot.
+  (def- finish-launch-prepare ((mgr KernelPkgMgr) (svc bc/ServiceSpec) (aref bc/SysBundleRef) (m bc/AppManifest)
+                               (ent bc/AppEntry) (eff-arch i64) (eoff i64) (src BundleSource) (sv SipVerdict) (quarantined i64)
+                               (resv (? ClaimResv)) (need-debit bool)) -> (res/Result (pair KernelPkgMgr PrepCert) str)
+    (let* ((b (kernelpkgmgr-bound mgr)) (rel (boundpolicy-rel b)) (aosi1 (boundpolicy-aosi1 b))
+           (dom (bc/servicespec-dom-id svc)) (chunk (bc/releasemanifest-chunk-size rel))
+           (iso (if (fx> (bc/servicespec-isolation svc) (bc/appmanifest-isolation m))
+                    (bc/servicespec-isolation svc) (bc/appmanifest-isolation m)))
+           (ek (bc/appentry-kind ent)))
+      (if (and (fx= iso 2) (not (or (fx= ek 8) (fx= ek 16))))
+          (res/Err (sys/os-err "ERR_PERM" "ISO-SIP-REQUIRED refuses non-MIR entry (ENT-ELF/ENT-WASM)"))
+        (let ((vr (stream-verify-blob src eoff (bc/appentry-size ent) (bc/appentry-cid ent) chunk)))
+          (if (res/err-p vr) (res/Err (res/err-err vr))
+            (let* ((sip-ok (if (sip-cached-p sv (bc/appentry-cid ent)) 1 0))
+                   (emask (entry-kind-mask (bc/appmanifest-entries m) 0))
+                   (r14 (ba/os-ba-launch-ok 1 1 1 2 (bc/appmanifest-app-svn m) 0 (bc/appmanifest-min-os-svn m)
+                                            (kernelpkgmgr-os-svn mgr) eff-arch emask iso sip-ok
+                                            quarantined 0 0 (bc/releasemanifest-tier rel) (bc/appmanifest-tier-mask m) 1 0)))
+              (if (not r14) (res/Err (sys/os-err "ERR_PERM" "launch refused by Root 14 (SIP, quarantine, tier, or svn)"))
+                (let* ((inst (if (null resv) (kernelpkgmgr-next-inst mgr) (claimresv-inst-id resv)))
+                       (gen (if (null resv) (kernelpkgmgr-next-gen mgr) (claimresv-gen resv)))
+                       (ni1 (if (null resv) (fx+ inst 1) (kernelpkgmgr-next-inst mgr)))
+                       (ng1 (if (null resv) (fx+ gen 1) (kernelpkgmgr-next-gen mgr)))
+                       (aosd (boundpolicy-aosd b)) (aosh (boundpolicy-aosh b))
+                       (is-11-desk (and (not (null aosd)) (fx= dom 11)))
+                       (is-36-desk (and (not (null aosd)) (or (fx= dom 3) (fx= dom 6))))
+                       (fs-rs (fs-rows-for (boundpolicy-aosp b) dom))
+                       (net-rs (net-rows-for (boundpolicy-aosn b) dom))
+                       (hal-d (and (not (null aosh)) (mem-i dom (bp/aoshcert-dev-doms aosh))))
+                       (hal-b (and (not (null aosh)) (mem-i dom (bp/aoshcert-broker-doms aosh))))
+                       (drvs (if (null aosh) nil (bp/aoshcert-drv-doms aosh)))
+                       (peers (if is-11-desk nil
+                                (build-ipc-peers (bc/initpolicy-services aosi1) (bc/servicespec-requires svc)
+                                                 (bc/appmanifest-ipc m) nil))))
+                  (if (or (and is-11-desk (or (not (null fs-rs)) (not (null net-rs)) hal-d hal-b))
+                          (and is-36-desk (or hal-d hal-b (not (null (bc/servicespec-requires svc))) (not (null (bc/appmanifest-ipc m)))))
+                          (not (peers-v4b-ok-p dom drvs peers)))
+                      (res/Err (sys/os-err "ERR_PERM" "Desktop Shell Section 3.2 or HW-HAL V4b forbids FS/Net/HAL/peer-IPC"))
+                    (let* ((caps (make-domcapset dom inst gen fs-rs net-rs
+                                                 (if (null aosd) nil (bp/bpk-aosd1-row-of aosd dom))
+                                                 hal-d peers (not is-11-desk) (bc/servicespec-sinks-cap svc)))
+                           (ds (make-domslot dom inst gen 1 nil (bc/sysbundleref-aosa1 aref) m caps
+                                             (bc/appentry-cid ent) (bc/appentry-size ent) (res/ok-val vr) nil 0 (not (null resv)) nil))
+                           (ps (make-prepslot 1 dom inst gen (not (null resv))))
+                           (pc (make-prepcert dom inst gen (bc/sysbundleref-aosa1 aref) m caps
+                                              (bc/appentry-cid ent) (bc/appentry-size ent)))
+                           (b1 (if need-debit (put (kernelpkgmgr-budgets mgr) dom (fx- (pkg-mgr-budget-of mgr dom) 1))
+                                 (kernelpkgmgr-budgets mgr)))
+                           (rv1 (if (null resv) (kernelpkgmgr-claim-resvs mgr) (del (kernelpkgmgr-claim-resvs mgr) dom)))
+                           (m1 (mgr-with mgr ni1 ng1 (kernelpkgmgr-init-inst mgr) (kernelpkgmgr-init-gen mgr)
+                                         (put (kernelpkgmgr-slots mgr) dom ds) b1 (kernelpkgmgr-retired-ids mgr)
+                                         (put (kernelpkgmgr-inflight-preps mgr) dom ps) rv1
+                                         (kernelpkgmgr-slot-proof mgr) (del (kernelpkgmgr-wdt-acks mgr) dom)
+                                         (kernelpkgmgr-next-res-id mgr))))
+                      (res/Ok (cons m1 pc))))))))))))
+  ;; Internal X19-M13 joint companion publication & verify-before-map cut; called ONLY through pkg-hydrate-and-publish-meas.
+  ;; On failure allocates fresh ng > gen (next-gen = ng + 1) and returns (m1 . c1) with DomSlot FAILED(4) or RETIRED(3).
+  (def- hydrate-and-publish ((mgr KernelPkgMgr) (cp CompanionPort) (cst any) (dom i64) (inst i64) (gen i64)
+                              (pc PrepCert)) -> (pair (pair KernelPkgMgr any) (res/Result DomSlot str))
+    (let* ((ps (pkg-mgr-prep-of mgr dom)) (ds (pkg-mgr-slot-of mgr dom))
+           (dc (if (null ds) nil (domslot-caps ds))))
+      (cond
+        ((or (null ps) (null ds) (null dc) (not (fx= (prepslot-status ps) 1))
+             (not (fx= (prepslot-inst-id ps) inst)) (not (fx= (prepslot-gen ps) gen))
+             (not (fx= (domslot-inst-id ds) inst)) (not (fx= (domslot-gen ds) gen))
+             (not (fx= (domslot-state ds) 1))
+             (not (fx= (len (domslot-verified-bytes ds)) (domslot-entry-size ds)))
+             (not (fx= (prepcert-dom-id pc) dom)) (not (fx= (prepcert-inst-id pc) inst)) (not (fx= (prepcert-gen pc) gen))
+             (not (equal (prepcert-aosa1 pc) (domslot-aosa1 ds)))
+             (not (equal (prepcert-entry-cid pc) (domslot-entry-cid ds)))
+             (not (fx= (prepcert-entry-size pc) (domslot-entry-size ds)))
+             (not (equal (prepcert-caps pc) dc)))
+         (cons (cons mgr cst) (res/Err (sys/os-err "ERR_STALE" "hydrate-and-publish target or forged PrepCert mismatch"))))
+        (t (let* ((c0 (funcall (companionport-teardown cp) cst dom inst gen))
+                  (r0 (funcall (companionport-map-entry cp) c0 dom inst gen (domslot-entry-cid ds) (domslot-verified-bytes ds)))
+                  (cm0 (car r0))
+                  (r1 (if (not (cb-ok-p (cdr r0))) (cons cm0 (res/Err (cb-err-msg (cdr r0) "map-entry refused")))
+                        (funcall (companionport-publish-fs cp) cm0 dom inst gen (domcapset-fs-rows dc) (domcapset-sinks-ceil dc))))
+                  (c1 (car r1))
+                  (r2 (if (not (cb-ok-p (cdr r1))) (cons c1 (res/Err (cb-err-msg (cdr r1) "publish-fs refused")))
+                        (funcall (companionport-publish-net cp) c1 dom inst gen (domcapset-net-rows dc))))
+                  (c2 (car r2))
+                  (r3 (if (not (cb-ok-p (cdr r2))) (cons c2 (res/Err (cb-err-msg (cdr r2) "publish-net refused")))
+                        (funcall (companionport-publish-ui cp) c2 dom inst gen (domcapset-ui-row dc))))
+                  (c3 (car r3))
+                  (r4 (if (not (cb-ok-p (cdr r3))) (cons c3 (res/Err (cb-err-msg (cdr r3) "publish-ui refused")))
+                        (funcall (companionport-publish-hal cp) c3 dom inst gen (domcapset-hal-dom dc))))
+                  (c4 (car r4)))
+             (if (not (cb-ok-p (cdr r4)))
+                 (let ((emsg (cb-err-msg (cdr r4) "publish-hal refused"))
+                       (ng (if (fx> (kernelpkgmgr-next-gen mgr) gen) (kernelpkgmgr-next-gen mgr) (fx+ gen 1))))
+                   (if (prepslot-claimed ps)
+                       (cons (install-quarantined-slot mgr cp c4 dom inst gen ng) (res/Err emsg))
+                     (cons (car (retire-slot-to mgr cp c4 dom inst gen 3 nil)) (res/Err emsg))))
+               (let* ((ds-run (make-domslot dom inst gen 2 t (domslot-aosa1 ds) (domslot-manifest ds)
+                                            dc (domslot-entry-cid ds) (domslot-entry-size ds) "" nil 0 (prepslot-claimed ps) nil))
+                      (m1 (mgr-with mgr (kernelpkgmgr-next-inst mgr) (kernelpkgmgr-next-gen mgr)
+                                    (kernelpkgmgr-init-inst mgr) (kernelpkgmgr-init-gen mgr)
+                                    (put (kernelpkgmgr-slots mgr) dom ds-run) (kernelpkgmgr-budgets mgr)
+                                    (kernelpkgmgr-retired-ids mgr) (del (kernelpkgmgr-inflight-preps mgr) dom)
+                                    (kernelpkgmgr-claim-resvs mgr)
+                                    (kernelpkgmgr-slot-proof mgr) (del (kernelpkgmgr-wdt-acks mgr) dom)
+                                    (kernelpkgmgr-next-res-id mgr))))
+                 (cons (cons m1 c4) (res/Ok ds-run)))))))))
+  ;; True when every signed dependency is BOTH READY in sup AND backed by a matching live RUNNABLE DomSlot in mgr.
+  (def- deps-ready-pkg-p ((mgr KernelPkgMgr) (sup ini/InitSup) (deps (list i64))) -> bool
+    (or (null deps)
+        (let* ((d (car deps)) (rt (ini/init-rt-of sup d)) (ds (pkg-mgr-slot-of mgr d)))
+          (and (not (null rt)) (fx= (ini/svcrt-state rt) 2) (fx> (ini/svcrt-ready-at-ms rt) 0)
+               (not (null ds)) (fx= (domslot-state ds) 2) (domslot-runnable ds)
+               (fx= (domslot-inst-id ds) (ini/svcrt-inst-id rt)) (fx= (domslot-gen ds) (ini/svcrt-gen rt))
+               (deps-ready-pkg-p mgr sup (cdr deps))))))
+  ;; Single authoritative hydration & publication cut (X19-M13 + Sec 5.3 step 5): enforces boot identity, STARTING tuple,
+  ;; live RUNNABLE+READY signed deps, extends APP-LAUNCH(16) on success, and atomically advances sup on failure at fresh ng.
+  (def pkg-hydrate-and-publish-meas ((mgr KernelPkgMgr) (sup ini/InitSup) (cp CompanionPort) (cst any)
+                                     (dom i64) (inst i64) (gen i64) (pc PrepCert) (now-ms i64)) -> (pair (pair (pair KernelPkgMgr ini/InitSup) any) (res/Result DomSlot str))
+    (let ((rt (ini/init-rt-of sup dom))
+          (ps (pkg-mgr-prep-of mgr dom))
+          (svc (svc-by-dom (bc/initpolicy-services (boundpolicy-aosi1 (kernelpkgmgr-bound mgr))) dom)))
+      (cond
+        ((not (sup-boot-match-p mgr sup))
+         (cons (cons (cons mgr sup) cst) (res/Err (sys/os-err "ERR_STALE" "supervisor boot identity mismatches KernelPkgMgr"))))
+        ((not (ba/os-ba-valid-id-p now-ms))
+         (cons (cons (cons mgr sup) cst) (res/Err (sys/os-err "ERR_ARG" "invalid hydration timestamp"))))
+        ((or (ini/initsup-stopping sup) (ini/initsup-failed-system sup))
+         (cons (cons (cons mgr sup) cst) (res/Err (sys/os-err "ERR_STATE" "hydration refused while supervisor stopping or failed"))))
+        ((or (null svc) (null rt) (not (fx= (ini/svcrt-state rt) 1)) (not (fx= (ini/svcrt-inst-id rt) inst)) (not (fx= (ini/svcrt-gen rt) gen)))
+         (cons (cons (cons mgr sup) cst) (res/Err (sys/os-err "ERR_STATE" "supervisor is not STARTING matching (dom, inst, gen)"))))
+        ((or (fx< now-ms (ini/svcrt-start-ms rt)) (fx< now-ms (ini/svcrt-last-hb-ms rt)) (fx< now-ms (ini/svcrt-win-start-ms rt)))
+         (cons (cons (cons mgr sup) cst) (res/Err (sys/os-err "ERR_ARG" "non-monotonic hydration timestamp"))))
+        ((not (deps-ready-pkg-p mgr sup (bc/servicespec-requires svc)))
+         (cons (cons (cons mgr sup) cst) (res/Err (sys/os-err "ERR_STATE" "signed service dependencies are not live RUNNABLE+READY"))))
+        ((not (fx= (len (prepcert-aosa1 pc)) 32))
+         (cons (cons (cons mgr sup) cst) (res/Err (sys/os-err "ERR_ARG" "invalid aosa1 digest length"))))
+        (t (let* ((h (hydrate-and-publish mgr cp cst dom inst gen pc)) (m1 (car (car h))) (c1 (cdr (car h))) (r (cdr h)))
+             (if (res/err-p r)
+                 (let* ((ds1 (pkg-mgr-slot-of m1 dom))
+                        (claimed (and (not (null ps)) (prepslot-claimed ps)))
+                        (ng1 (if (null ds1) 0 (domslot-gen ds1)))
+                        (consumed (and (not (null ps)) (not (null ds1)) (fx= (domslot-inst-id ds1) inst) (fx> ng1 gen)))
+                        (s1 (cond ((not consumed) (res/Ok sup))
+                                  (claimed (ini/init-on-kfailed sup dom inst gen ng1 4 now-ms))
+                                  (t (ini/init-on-exit sup dom inst gen ng1 1 now-ms))))
+                        (sup1 (if (res/ok-p s1) (res/ok-val s1) sup))
+                        (rt1 (ini/init-rt-of sup1 dom))
+                        (need-fail (and consumed (not claimed) (res/ok-p s1) (not (null rt1))
+                                        (or (fx= (ini/svcrt-state rt1) 4) (fx= (ini/svcrt-state rt1) 5))))
+                        (m2 (if (not need-fail) m1
+                              (mgr-put-slot m1 dom (make-domslot dom inst ng1 4 nil "" nil nil "" 0 "" nil 0 nil nil)))))
+                   (cons (cons (cons m2 sup1) c1) r))
+               (let ((ms (ini/init-extend-meas sup 16 (domslot-aosa1 (res/ok-val r)))))
+                 (if (res/err-p ms) (cons (cons (cons m1 sup) c1) (res/Err (res/err-err ms)))
+                   (cons (cons (cons m1 (res/ok-val ms)) c1) r)))))))))
+  ;; One-shot abort cleanup of ACTIVE PrepSlot matching exact (dom, inst, gen) even if domain retired mid-prepare;
+  ;; NEVER touches a replacement generation. For claimed PrepSlot installs retained FAILED DomSlot at fresh new-gen > gen
+  ;; (or returns already-advanced gen if retired mid-prepare); for unclaimed PrepSlot retires to state 3.
+  (def pkg-hydrate-abort ((mgr KernelPkgMgr) (cp CompanionPort) (cst any) (dom i64) (inst i64) (gen i64)) -> (pair (pair KernelPkgMgr any) (res/Result i64 str))
+    (let ((ps (get-or (kernelpkgmgr-inflight-preps mgr) dom nil)))
+      (if (or (null ps) (not (fx= (prepslot-status ps) 1)) (not (fx= (prepslot-dom-id ps) dom))
+              (not (fx= (prepslot-inst-id ps) inst)) (not (fx= (prepslot-gen ps) gen)))
+          (cons (cons mgr cst) (res/Err (sys/os-err "ERR_STALE" "no matching active PrepSlot for retired/replacement gen")))
+        (let ((ds (get-or (kernelpkgmgr-slots mgr) dom nil)))
+          (if (prepslot-claimed ps)
+              (let ((ng (cond ((and (not (null ds)) (fx= (domslot-inst-id ds) inst) (fx> (domslot-gen ds) gen)) (domslot-gen ds))
+                              ((fx> (kernelpkgmgr-next-gen mgr) gen) (kernelpkgmgr-next-gen mgr))
+                              (t (fx+ gen 1)))))
+                (cons (install-quarantined-slot mgr cp cst dom inst gen ng) (res/Ok ng)))
+            (let* ((c1 (funcall (companionport-teardown cp) cst dom inst gen)) (ng0 (kernelpkgmgr-next-gen mgr))
+                   (m-cur (and (not (null ds)) (fx= (domslot-inst-id ds) inst) (fx= (domslot-gen ds) gen) (fx= (domslot-state ds) 1)))
+                   (ng (cond (m-cur (if (fx> ng0 gen) ng0 (fx+ gen 1)))
+                             ((and (not (null ds)) (fx= (domslot-inst-id ds) inst) (fx> (domslot-gen ds) gen)) (domslot-gen ds))
+                             (t gen)))
+                   (sl1 (if m-cur (put (kernelpkgmgr-slots mgr) dom (make-domslot dom inst ng 3 nil "" nil nil "" 0 "" nil 0 nil nil))
+                          (kernelpkgmgr-slots mgr)))
+                   (wa (kernelpkgmgr-wdt-acks mgr)) (wa1 (if (fx= (len wa) 0) wa (del wa dom)))
+                   (m1 (mgr-with mgr (kernelpkgmgr-next-inst mgr) (if m-cur (fx+ ng 1) ng0)
+                                 (kernelpkgmgr-init-inst mgr) (kernelpkgmgr-init-gen mgr) sl1 (kernelpkgmgr-budgets mgr)
+                                 (if m-cur (cons dom (kernelpkgmgr-retired-ids mgr)) (kernelpkgmgr-retired-ids mgr))
+                                 (del (kernelpkgmgr-inflight-preps mgr) dom) (kernelpkgmgr-claim-resvs mgr)
+                                 (kernelpkgmgr-slot-proof mgr) wa1 (kernelpkgmgr-next-res-id mgr))))
+              (cons (cons m1 c1) (res/Ok ng))))))))
+  ;; Shared retirement tail installing RETIRED/FAILED DomSlot at fresh ng > gen & tearing down companions.
+  (def- retire-slot-to ((mgr KernelPkgMgr) (cp CompanionPort) (cst any) (dom i64) (inst i64) (gen i64)
+                        (st i64) (clean bool)) -> (pair (pair KernelPkgMgr any) (res/Result i64 str))
+    (let* ((c1 (funcall (companionport-teardown cp) cst dom inst gen))
+           (ng (if (fx> (kernelpkgmgr-next-gen mgr) gen) (kernelpkgmgr-next-gen mgr) (fx+ gen 1)))
+           (ds1 (make-domslot dom inst ng st nil "" nil nil "" 0 "" nil 0 nil clean))
+           (m1 (mgr-with mgr (kernelpkgmgr-next-inst mgr) (fx+ ng 1) (kernelpkgmgr-init-inst mgr) (kernelpkgmgr-init-gen mgr)
+                         (put (kernelpkgmgr-slots mgr) dom ds1) (kernelpkgmgr-budgets mgr) (cons dom (kernelpkgmgr-retired-ids mgr))
+                         (del (kernelpkgmgr-inflight-preps mgr) dom) (kernelpkgmgr-claim-resvs mgr)
+                         (kernelpkgmgr-slot-proof mgr) (del (kernelpkgmgr-wdt-acks mgr) dom) (kernelpkgmgr-next-res-id mgr))))
+      (cons (cons m1 c1) (res/Ok ng))))
+  ;; Retire a live or non-runnable domain generation (state 1 or 2 only; refuses state 4 FAILED/quarantined).
+  ;; Claimed slots/PrepSlots/ClaimResvs always transition to retained FAILED(4) at fresh new-gen > gen.
+  (def pkg-retire-domain ((mgr KernelPkgMgr) (cp CompanionPort) (cst any) (dom i64) (inst i64) (gen i64) (failed bool))
+    -> (pair (pair KernelPkgMgr any) (res/Result i64 str))
+    (let ((ds (pkg-mgr-slot-of mgr dom)) (ps (pkg-mgr-prep-of mgr dom)) (rv (pkg-mgr-resv-of mgr dom)))
+      (cond
+        ((or (null ds) (not (fx= (domslot-inst-id ds) inst)) (not (fx= (domslot-gen ds) gen)))
+         (cons (cons mgr cst) (res/Err (sys/os-err "ERR_STALE" "domain generation mismatch on retire"))))
+        ((not (or (fx= (domslot-state ds) 1) (fx= (domslot-state ds) 2)))
+         (cons (cons mgr cst) (res/Err (sys/os-err "ERR_STATE" "pkg-retire-domain applies only to NONRUN(1) or RUNNABLE(2) slots"))))
+        ((or (domslot-claimed ds)
+             (and (not (null ps)) (prepslot-claimed ps) (fx= (prepslot-inst-id ps) inst) (fx= (prepslot-gen ps) gen))
+             (and (not (null rv)) (fx= (claimresv-inst-id rv) inst) (fx= (claimresv-gen rv) gen)))
+         (let ((ng (if (fx> (kernelpkgmgr-next-gen mgr) gen) (kernelpkgmgr-next-gen mgr) (fx+ gen 1))))
+           (cons (install-quarantined-slot mgr cp cst dom inst gen ng) (res/Ok ng))))
+        (t (retire-slot-to mgr cp cst dom inst gen (if failed 4 3) nil)))))
+  ;; Supervisor-coupled kernel-authorized clean stop (update/orderly restart): verifies boot identity, unclaimed
+  ;; live RUNNABLE(2) + READY(2) matching (inst, gen), atomically moves os.init to STOPPED(start-eligible=t) and
+  ;; retires DomSlot with clean-stop=t so the next unreserved fresh start needs zero restart_budget (even at 0).
+  (def pkg-clean-stop-for-init ((mgr KernelPkgMgr) (sup ini/InitSup) (cp CompanionPort) (cst any)
+                                (dom i64) (inst i64) (gen i64) (now-ms i64))
+    -> (pair (pair (pair KernelPkgMgr ini/InitSup) any) (res/Result i64 str))
+    (let ((ds (pkg-mgr-slot-of mgr dom)))
+      (cond
+        ((not (sup-boot-match-p mgr sup))
+         (cons (cons (cons mgr sup) cst) (res/Err (sys/os-err "ERR_STALE" "supervisor boot identity mismatch"))))
+        ((or (null ds) (not (fx= (domslot-inst-id ds) inst)) (not (fx= (domslot-gen ds) gen)))
+         (cons (cons (cons mgr sup) cst) (res/Err (sys/os-err "ERR_STALE" "domain generation mismatch on clean stop"))))
+        ((or (not (fx= (domslot-state ds) 2)) (domslot-claimed ds) (has (kernelpkgmgr-inflight-preps mgr) dom)
+             (has (kernelpkgmgr-claim-resvs mgr) dom))
+         (cons (cons (cons mgr sup) cst) (res/Err (sys/os-err "ERR_STATE" "clean stop requires unclaimed live RUNNABLE(2) slot"))))
+        (t (let* ((ng (if (fx> (kernelpkgmgr-next-gen mgr) gen) (kernelpkgmgr-next-gen mgr) (fx+ gen 1)))
+                  (sr (ini/init-on-clean-stop sup dom inst gen ng now-ms)))
+             (if (res/err-p sr) (cons (cons (cons mgr sup) cst) (res/Err (res/err-err sr)))
+               (let ((r (retire-slot-to mgr cp cst dom inst gen 3 t)))
+                 (cons (cons (cons (car (car r)) (res/ok-val sr)) (cdr (car r))) (cdr r)))))))))
+  ;; Refuse legacy/alternate spawn routes (domain_spawn, domain_spawn_elf, domain_begin_recovery, debug shell)
+  ;; for every packaged domain (Section 9.3, SPINE-6).
+  (def pkg-refuse-unverified-spawn ((mgr KernelPkgMgr) (dom i64) (route str)) -> (res/Result any str)
+    (if (not (null (svc-by-dom (bc/initpolicy-services (boundpolicy-aosi1 (kernelpkgmgr-bound mgr))) dom)))
+        (res/Err (sys/os-err "ERR_PERM" (cat "packaged domain " (str dom) " refused on unverified route: " route)))
+      (res/Err (sys/os-err "ERR_PERM" (cat "unverified spawn route disabled on signed packaged profile: " route)))))
+  ;; Refuse plaintext storage-directed root re-mint for EVERY v1 principal including os.init (dom=2) (SPINE-5 (m)).
+  (def pkg-refuse-root-remint ((mgr KernelPkgMgr) (dom i64)) -> (res/Result any str)
+    (res/Err (sys/os-err "ERR_PERM" (cat "storage-directed root re-mint forbidden on signed profile for dom " (str dom)))))
+  ;; Section 9.5 + X19-M13 two-phase receipt burn (no LifecycleLock) followed by generation-conditional claim
+  ;; under LifecycleLock: validates target DomSlot + os.init consumer incarnation, atomically retires old DomSlot
+  ;; and tears down companions on RESTART, debits restart_budget once on RELEASE, and records ClaimResv(ni, ng).
+  (def pkg-burn-and-claim-action ((mgr KernelPkgMgr) (sup ini/InitSup) (cp CompanionPort) (cst any)
+                                  (pp PermitPort) (pst any) (req ini/ConfirmReq) (now-ms i64)
+                                  (race-hook (fn (KernelPkgMgr ini/InitSup any) (pair (pair KernelPkgMgr ini/InitSup) any))))
+    -> (pair (pair (pair KernelPkgMgr ini/InitSup) (pair any any)) (res/Result (pair i64 i64) str))
+    (let* ((dom (ini/confirmreq-dom-id req)) (ti (ini/confirmreq-inst-id req)) (tg (ini/confirmreq-gen req))
+           (kind (ini/confirmreq-kind req)) (cid (ini/confirmreq-conf-id req))
+           (aosu1-d (sha256 (bc/bpk-aosu1-encode (boundpolicy-rel (kernelpkgmgr-bound mgr))))))
+      (cond
+        ((or (not (sup-boot-match-dig-p mgr sup aosu1-d)) (not (fx= (ini/confirmreq-boot-index req) (kernelpkgmgr-boot-id mgr))))
+         (cons (cons (cons mgr sup) (cons cst pst)) (res/Err (sys/os-err "ERR_STALE" "supervisor or confirmation boot_index mismatches live boot"))))
+        ((or (not (or (fx= kind 1) (fx= kind 2)))
+             (not (equal (ini/confirmreq-digest req) (ini/init-confirm-digest (kernelpkgmgr-boot-id mgr) dom ti tg kind cid))))
+         (cons (cons (cons mgr sup) (cons cst pst)) (res/Err (sys/os-err "ERR_ARG" "confirmation kind or AOSCONF1 digest invalid"))))
+        (t (let* ((ii0 (kernelpkgmgr-init-inst mgr)) (ig0 (kernelpkgmgr-init-gen mgr))
+                  (br (funcall (permitport-burn-receipt pp) pst cid kind dom ti tg (ini/confirmreq-digest req) ii0 ig0))
+                  (pst1 (car br)))
+             (if (not (cb-ok-p (cdr br)))
+                 (cons (cons (cons mgr sup) (cons cst pst1)) (res/Err (cb-err-msg (cdr br) "burn-receipt refused")))
+               (let* ((after (funcall race-hook mgr sup cst)) (m1 (car (car after))) (s1 (cdr (car after))) (cst0 (cdr after))
+                      (ds (pkg-mgr-slot-of m1 dom)) (ni (kernelpkgmgr-next-inst m1)) (ng (kernelpkgmgr-next-gen m1))
+                      (bm-ok (if (eq (kernelpkgmgr-bound m1) (kernelpkgmgr-bound mgr)) (sup-boot-match-dig-p m1 s1 aosu1-d) (sup-boot-match-p m1 s1))))
+                 (cond
+                   ((or (not bm-ok) (not (fx= (kernelpkgmgr-boot-id m1) (ini/confirmreq-boot-index req))))
+                    (cons (cons (cons m1 s1) (cons cst0 pst1))
+                          (res/Err (sys/os-err "ERR_STALE" "supervisor boot identity changed before claim (receipt spent)"))))
+                ((or (not (fx= (kernelpkgmgr-init-inst m1) ii0)) (not (fx= (kernelpkgmgr-init-gen m1) ig0)))
+                 (cons (cons (cons m1 s1) (cons cst0 pst1))
+                       (res/Err (sys/os-err "ERR_STALE" "os_init incarnation changed between burn and claim (receipt spent)"))))
+                ((or (null ds) (not (fx= (domslot-inst-id ds) ti)) (not (fx= (domslot-gen ds) tg)))
+                 (cons (cons (cons m1 s1) (cons cst0 pst1))
+                       (res/Err (sys/os-err "ERR_STALE" "kernel DomSlot incarnation changed before claim (receipt spent)"))))
+                ((and (fx= kind 1) (not (fx= (domslot-state ds) 4)))
+                 (cons (cons (cons m1 s1) (cons cst0 pst1))
+                       (res/Err (sys/os-err "ERR_STATE" "RELEASE requires kernel DomSlot in retained FAILED state"))))
+                ((and (fx= kind 2) (not (or (fx= (domslot-state ds) 1) (fx= (domslot-state ds) 2) (fx= (domslot-state ds) 3))))
+                 (cons (cons (cons m1 s1) (cons cst0 pst1))
+                       (res/Err (sys/os-err "ERR_STATE" "RESTART requires non-FAILED kernel DomSlot"))))
+                ((has (kernelpkgmgr-claim-resvs m1) dom)
+                 (cons (cons (cons m1 s1) (cons cst0 pst1))
+                       (res/Err (sys/os-err "ERR_STATE" "claim reservation already active for dom_id"))))
+                ((and (fx= kind 1) (fx<= (pkg-mgr-budget-of m1 dom) 0))
+                 (let ((rt (ini/init-rt-of s1 dom)))
+                   (if (or (ini/initsup-stopping s1) (ini/initsup-failed-system s1) (null rt)
+                           (not (fx= (ini/svcrt-state rt) 4)) (not (fx= (ini/svcrt-q-inst rt) ti))
+                           (not (fx= (ini/svcrt-q-gen rt) tg)) (not (fx= (ini/svcrt-pending-kind rt) 1))
+                           (not (fx= (ini/svcrt-pending-conf-id rt) cid)) (ini/svcrt-action-claimed rt))
+                       (cons (cons (cons m1 s1) (cons cst0 pst1))
+                             (res/Err (sys/os-err "ERR_STALE" "supervisor state mismatches exhausted RELEASE target")))
+                     (let* ((fng (if (fx> ng tg) ng (fx+ tg 1))) (sf (ini/init-on-kfailed s1 dom ti tg fng 1 now-ms))
+                            (rt1 (if (res/ok-p sf) (ini/init-rt-of (res/ok-val sf) dom) nil)))
+                       (if (or (res/err-p sf) (null rt1) (not (fx= (ini/svcrt-state rt1) 5)))
+                           (cons (cons (cons m1 s1) (cons cst0 pst1))
+                                 (res/Err (sys/os-err "ERR_STALE" "supervisor failed to transition to SVC-FAILED")))
+                         (let ((q (install-quarantined-slot m1 cp cst0 dom ti tg fng)))
+                           (cons (cons (cons (car q) (res/ok-val sf)) (cons (cdr q) pst1))
+                                 (res/Err (sys/os-err "ERR_QUOTA" "restart_budget exhausted on RELEASE claim (terminal FAILED)")))))))))
+                (t (let ((cr (if (fx= kind 1)
+                                 (ini/init-claim-release s1 dom ti tg cid ni ng now-ms)
+                               (ini/init-claim-restart s1 dom ti tg cid ni ng now-ms))))
+                     (if (res/err-p cr)
+                         (cons (cons (cons m1 s1) (cons cst0 pst1)) (res/Err (res/err-err cr)))
+                       (let* ((sl2 (if (fx= kind 2)
+                                       (put (kernelpkgmgr-slots m1) dom (make-domslot dom ti tg 3 nil "" nil nil "" 0 "" nil 0 nil nil))
+                                     (kernelpkgmgr-slots m1)))
+                              (b2 (if (fx= kind 1) (put (kernelpkgmgr-budgets m1) dom (fx- (pkg-mgr-budget-of m1 dom) 1))
+                                    (kernelpkgmgr-budgets m1)))
+                              (rv2 (put (kernelpkgmgr-claim-resvs m1) dom (make-claimresv kind dom ni ng)))
+                              (m2 (mgr-with m1 (fx+ ni 1) (fx+ ng 1) (kernelpkgmgr-init-inst m1) (kernelpkgmgr-init-gen m1)
+                                            sl2 b2 (cons dom (kernelpkgmgr-retired-ids m1))
+                                            (del (kernelpkgmgr-inflight-preps m1) dom) rv2
+                                            (kernelpkgmgr-slot-proof m1) (del (kernelpkgmgr-wdt-acks m1) dom)
+                                            (kernelpkgmgr-next-res-id m1)))
+                              (cst1 (if (fx= kind 2) (funcall (companionport-teardown cp) cst0 dom ti tg) cst0)))
+                         (cons (cons (cons m2 (res/ok-val cr)) (cons cst1 pst1)) (res/Ok (cons ni ng)))))))))))))))
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Authenticated Resource Broker (Section 5.3 step 4) & BootCommitSvc bridge
+  ;; ---------------------------------------------------------------------------
+  ;; Find AppResource by label and its offset relative to the start of resources, or nil.
+  (def- find-res-off ((rs (list bc/AppResource)) (lbl str) (off i64)) -> (? (pair bc/AppResource i64))
+    (cond
+      ((null rs) nil)
+      ((equal (bc/appresource-label (car rs)) lbl) (cons (car rs) off))
+      (t (find-res-off (cdr rs) lbl (fx+ off (bc/appresource-size (car rs)))))))
+  ;; Internal helper updating one-outstanding-request busy flag and unique req-id on a live DomSlot.
+  (def- res-set-busy ((mgr KernelPkgMgr) (dom i64) (busy bool) (req-id i64) (next-rid i64)) -> (res/Result KernelPkgMgr str)
+    (let ((ds (pkg-mgr-slot-of mgr dom)))
+      (if (or (null ds) (not (domslot-runnable ds))) (res/Err (sys/os-err "ERR_STATE" "domain not runnable"))
+        (res/Ok (mgr-put-slot-rid mgr dom
+                  (make-domslot dom (domslot-inst-id ds) (domslot-gen ds) (domslot-state ds) t (domslot-aosa1 ds)
+                                (domslot-manifest ds) (domslot-caps ds) (domslot-entry-cid ds)
+                                (domslot-entry-size ds) (domslot-verified-bytes ds) busy req-id (domslot-claimed ds) nil)
+                  next-rid)))))
+  ;; Phase 1 of resource broker: atomically validate caller/bounds/CLS-PUBLIC & mint a unique req-id ResTicket.
+  (def pkg-res-begin-read ((mgr KernelPkgMgr) (dom i64) (inst i64) (gen i64) (label str) (off i64) (rlen i64))
+    -> (res/Result (pair KernelPkgMgr ResTicket) str)
+    (let ((ds (pkg-mgr-slot-of mgr dom)))
+      (cond
+        ((or (null ds) (not (domslot-runnable ds)) (not (fx= (domslot-inst-id ds) inst))
+             (not (fx= (domslot-gen ds) gen)) (null (domslot-manifest ds)))
+         (res/Err (sys/os-err "ERR_STALE" "resource read caller generation not live")))
+        ((domslot-res-busy ds)
+         (res/Err (sys/os-err "ERR_BUSY" "one outstanding resource read per domain exceeded")))
+        (t (let ((m (domslot-manifest ds)))
+             (if (null m) (res/Err (sys/os-err "ERR_STALE" "domain manifest absent"))
+               (let ((rh (find-res-off (bc/appmanifest-resources m) label 0)))
+                 (if (null rh) (res/Err (sys/os-err "ERR_ENOENT" "resource label not in pinned manifest"))
+                   (let* ((ar (car rh)) (sz (bc/appresource-size ar)) (rid (kernelpkgmgr-next-res-id mgr)))
+                     (cond
+                       ((not (fx= (bc/appresource-conf-cls ar) 0))
+                        (res/Err (sys/os-err "ERR_PERM" "v1 resource broker serves only CLS-PUBLIC (conf_cls=0)")))
+                       ((or (fx< sz 0) (fx> sz (PKG-RES-MAX-BYTES)))
+                        (res/Err (sys/os-err "ERR_SIZE" "v1 resource exceeds 1 MiB cap")))
+                       ((or (fx< off 0) (fx> off sz) (fx< rlen 0) (fx> rlen (fx- sz off)))
+                        (res/Err (sys/os-err "ERR_ARG" "resource read offset/len out of bounds")))
+                       (t (let ((mb (res-set-busy mgr dom t rid (fx+ rid 1))))
+                            (if (res/err-p mb) (res/Err (res/err-err mb))
+                              (res/Ok (cons (res/ok-val mb) (make-resticket rid dom inst gen label off rlen))))))))))))))))
+  ;; Phase 2 of resource broker: FIRST verify unique (req-id, dom, inst, gen) ownership (returning mgr UNCHANGED on
+  ;; stale or replayed ticket so a previous read's completion NEVER clears a later read's busy state!), re-verify
+  ;; conf_cls/cap/bounds, stream whole resource through os.boot_blob, recheck liveness, and release busy on owner.
+  (def pkg-res-finish-read ((mgr KernelPkgMgr) (tk ResTicket) (src BundleSource)
+                            (live-check (fn (KernelPkgMgr i64 i64 i64) bool))) -> (pair KernelPkgMgr (res/Result str str))
+    (let* ((rid (resticket-req-id tk)) (dom (resticket-dom-id tk)) (inst (resticket-inst-id tk)) (gen (resticket-gen tk))
+           (off (resticket-off tk)) (rlen (resticket-rlen tk))
+           (ds (pkg-mgr-slot-of mgr dom)) (rel (boundpolicy-rel (kernelpkgmgr-bound mgr)))
+           (want-src (if (fx<= (bc/releasemanifest-tier rel) 1) 2 1)))
+      (if (or (null ds) (not (domslot-runnable ds)) (not (domslot-res-busy ds))
+              (not (fx= (domslot-res-req-id ds) rid)) (fx<= rid 0)
+              (not (fx= (domslot-inst-id ds) inst)) (not (fx= (domslot-gen ds) gen)) (null (domslot-manifest ds)))
+          (cons mgr (res/Err (sys/os-err "ERR_STALE" "resource read ticket req-id or generation does not match live busy slot")))
+        (let ((m-rel (let ((r (res-set-busy mgr dom nil 0 (kernelpkgmgr-next-res-id mgr)))) (if (res/ok-p r) (res/ok-val r) mgr)))
+              (m (domslot-manifest ds)))
+          (cond
+            ((not (fx= (bundlesource-kind src) want-src))
+             (cons m-rel (res/Err (sys/os-err "ERR_STATE" "resource BundleSource kind violates tier rule (T0/T1 media, T2/T3 RAM)"))))
+            ((null m) (cons m-rel (res/Err (sys/os-err "ERR_STALE" "domain manifest absent"))))
+            (t (let* ((rh (find-res-off (bc/appmanifest-resources m) (resticket-label tk) 0))
+                      (aref (find-app-ref (bc/releasemanifest-apps rel) (bc/appmanifest-app-id m))))
+                 (if (or (null rh) (null aref))
+                     (cons m-rel (res/Err (sys/os-err "ERR_ENOENT" "resource label missing")))
+                   (let* ((ar (car rh)) (sz (bc/appresource-size ar)))
+                     (cond
+                       ((not (fx= (bc/appresource-conf-cls ar) 0))
+                        (cons m-rel (res/Err (sys/os-err "ERR_PERM" "v1 resource broker serves only CLS-PUBLIC (conf_cls=0)"))))
+                       ((or (fx< sz 0) (fx> sz (PKG-RES-MAX-BYTES)))
+                        (cons m-rel (res/Err (sys/os-err "ERR_SIZE" "v1 resource exceeds 1 MiB cap"))))
+                       ((or (fx< off 0) (fx> off sz) (fx< rlen 0) (fx> rlen (fx- sz off)))
+                        (cons m-rel (res/Err (sys/os-err "ERR_ARG" "resource read offset/len out of bounds"))))
+                       (t (let ((hdr (src-read src (bc/sysbundleref-offset aref) 4)))
+                            (if (res/err-p hdr) (cons m-rel (res/Err (res/err-err hdr)))
+                              (let* ((awlen (bc/bpk-rd-u32 (res/ok-val hdr) 0))
+                                     (base (fx+ (fx+ (bc/sysbundleref-offset aref) (fx+ 4 awlen))
+                                                (fx+ (entries-size-sum (bc/appmanifest-entries m) 0) (cdr rh))))
+                                     (bend (fx+ (bc/sysbundleref-offset aref) (bc/sysbundleref-len aref))))
+                                (if (or (fx< awlen 1) (fx> awlen 65536) (fx> base bend) (fx> sz (fx- bend base)))
+                                    (cons m-rel (res/Err (sys/os-err "ERR_CORRUPT" "resource span exceeds SysBundle bounds")))
+                                  (let ((vr (stream-verify-slice src base sz (bc/appresource-cid ar)
+                                                                 (bc/releasemanifest-chunk-size rel) off (fx+ off rlen))))
+                                    (cond
+                                      ((res/err-p vr) (cons m-rel (res/Err (res/err-err vr))))
+                                      ((not (funcall live-check mgr dom inst gen))
+                                       (cons m-rel (res/Err (sys/os-err "ERR_STALE" "requesting generation retired before resource publish"))))
+                                      (t (cons m-rel (res/Ok (res/ok-val vr)))))))))))))))))))))
+  ;; One-shot authenticated resource read: acquires per-domain busy ticket, streams & verifies whole resource, releases ticket.
+  (def pkg-res-read ((mgr KernelPkgMgr) (dom i64) (inst i64) (gen i64) (label str) (off i64) (rlen i64)
+                     (src BundleSource) (live-check (fn (KernelPkgMgr i64 i64 i64) bool)))
+    -> (pair KernelPkgMgr (res/Result str str))
+    (let ((b (pkg-res-begin-read mgr dom inst gen label off rlen)))
+      (if (res/err-p b) (cons mgr (res/Err (res/err-err b)))
+        (pkg-res-finish-read (car (res/ok-val b)) (cdr (res/ok-val b)) src live-check))))
+  ;; True when every health-set member's supervisor READY tuple matches a live RUNNABLE kernel DomSlot.
+  (def- health-slots-live-p ((mgr KernelPkgMgr) (sup ini/InitSup) (hs (list i64))) -> bool
+    (or (null hs)
+        (let* ((d (car hs)) (rt (ini/init-rt-of sup d)) (ds (pkg-mgr-slot-of mgr d)))
+          (and (not (null rt)) (not (null ds)) (domslot-runnable ds) (fx= (domslot-state ds) 2)
+               (fx= (domslot-inst-id ds) (ini/svcrt-inst-id rt)) (fx= (domslot-gen ds) (ini/svcrt-gen rt))
+               (health-slots-live-p mgr sup (cdr hs))))))
+  ;; True when os.init (dom=2) and every HW-HAL trial-critical watchdog client (from bound AOSH1) have answered
+  ;; their watchdog challenge for their CURRENT live incarnation (Section 9.6).
+  (def- wdt-acks-live-p ((mgr KernelPkgMgr) (aosh (? bp/AoshCert))) -> bool
+    (let ((acks (kernelpkgmgr-wdt-acks mgr))
+          (crits (if (null aosh) nil (bp/aoshcert-crit-wdt-doms aosh))))
+      (and (has acks 2)
+           (let ((a2 (get acks 2))) (and (fx= (car a2) (kernelpkgmgr-init-inst mgr)) (fx= (cdr a2) (kernelpkgmgr-init-gen mgr))))
+           (wdt-crits-acked-p mgr acks crits))))
+  ;; Verify every HW-HAL critical client dom in crits has an ack in acks matching its live RUNNABLE DomSlot (inst, gen).
+  (def- wdt-crits-acked-p ((mgr KernelPkgMgr) (acks (map i64 (pair i64 i64))) (crits (list i64))) -> bool
+    (or (null crits)
+        (let* ((d (car crits)) (ds (pkg-mgr-slot-of mgr d)))
+          (and (not (null ds)) (domslot-runnable ds) (has acks d)
+               (let ((ak (get acks d))) (and (fx= (car ak) (domslot-inst-id ds)) (fx= (cdr ak) (domslot-gen ds))))
+               (wdt-crits-acked-p mgr acks (cdr crits))))))
+  ;; True when any expired timeout pair (dom . kind) belongs to health-set hs.
+  (def- any-timeout-in-hs-p ((ts (list (pair i64 i64))) (hs (list i64))) -> bool (and (not (null ts)) (or (mem-i (car (car ts)) hs) (any-timeout-in-hs-p (cdr ts) hs))))
+  ;; Bridge os.init + KernelPkgMgr to BootCommitSvc health-token issuance (Section 9.6):
+  ;; binds BootHandoff, BootCommitSvc, KernelPkgMgr, SlotVerifyProof and InitSup to one boot (matching
+  ;; bootcommitsvc-boot-nonce for hosted/non-TPM T2 as well as TPM handoff nonce), checks health-set timeouts only,
+  ;; live runnable DomSlots, per-incarnation HW-HAL watchdog acks (dom=2 + AOSH1 critical clients), and Root 8.
+  (def pkg-try-health-issue ((mgr KernelPkgMgr) (sup ini/InitSup) (csvc cm/BootCommitSvc) (sw cm/StoreStatusWord)
+                             (cur-write-gen i64) (mount-ok bool) (phase2-done bool) (now-ms i64) (first-issuance bool))
+    -> (res/Result cm/BootCommitSvc str)
+    (let* ((pf (kernelpkgmgr-slot-proof mgr)) (b (kernelpkgmgr-bound mgr))
+           (aosi1 (boundpolicy-aosi1 b)) (auth-svcs (to-init-svcs (bc/initpolicy-services aosi1) nil))
+           (auth-hs (ini/init-health-set auth-svcs))
+           (nc (len auth-hs)) (nr (count-hs-ready-pkg sup auth-hs 0))
+           (ho (cm/bootcommitsvc-ho csvc)) (st-run (bc/boothandoff-running-state ho))
+           (eff-bn (cm/bootcommitsvc-boot-nonce csvc)) (ho-bn (bc/boothandoff-boot-nonce ho))
+           (bound-wire (bc/bpk-aosu1-encode (boundpolicy-rel b))))
+      (cond
+        ((null pf) (res/Err (sys/os-err "ERR_STATE" "running slot bundles not yet verified (no SlotVerifyProof)")))
+        ((or (fx< cur-write-gen 0) (not (fx= (slotverifyproof-slot-write-gen pf) cur-write-gen)))
+         (res/Err (sys/os-err "ERR_STALE" "running slot write generation changed since SlotVerifyProof")))
+        ((or (not (fx= (slotverifyproof-boot-id pf) (kernelpkgmgr-boot-id mgr)))
+             (not (fx= (slotverifyproof-choice pf) (kernelpkgmgr-choice mgr)))
+             (not (equal (slotverifyproof-aosu1 pf) (ini/initsup-aosu1 sup)))
+             (not (fx= (bc/boothandoff-boot-index ho) (kernelpkgmgr-boot-id mgr)))
+             (not (equal (kernelpkgmgr-boot-nonce mgr) eff-bn))
+             (and (not (equal ho-bn "")) (not (equal ho-bn eff-bn)))
+             (not (fx= (bc/boothandoff-choice ho) (kernelpkgmgr-choice mgr))) (not (fx= (bc/boothandoff-mode ho) (kernelpkgmgr-mode mgr)))
+             (not (fx= (ini/initsup-choice sup) (kernelpkgmgr-choice mgr))) (not (fx= (ini/initsup-boot-index sup) (kernelpkgmgr-boot-id mgr)))
+             (not (equal (ini/initsup-boot-nonce sup) eff-bn)) (not (fx= (ini/initsup-trial sup) (if (fx= st-run 1) 1 0)))
+             (not (equal (bc/boothandoff-aosu1-wire ho) bound-wire))
+             (not (equal (sha256 (bc/boothandoff-aosu1-wire ho)) (ini/initsup-aosu1 sup))))
+         (res/Err (sys/os-err "ERR_STATE" "boot identity, SlotVerifyProof, BootHandoff, BoundPolicy, or supervisor mismatch")))
+        ((or (not (equal (ini/initplan-svcs (ini/initsup-plan sup)) auth-svcs))
+             (not (equal (ini/initsup-health-set sup) auth-hs))
+             (not (fx= (ini/initsup-handoff-ms sup) (kernelpkgmgr-handoff-ms mgr)))
+             (not (fx= (ini/initplan-trial-settle-ms (ini/initsup-plan sup)) (bc/initpolicy-trial-settle-ms aosi1)))
+             (not (fx= (ini/initplan-trial-deadline-ms (ini/initsup-plan sup)) (bc/boothandoff-trial-deadline-ms ho))))
+         (res/Err (sys/os-err "ERR_STATE" "supervisor service plan, health set, handoff_ms, or timing differs from signed AOSI1")))
+        ((any-timeout-in-hs-p (ini/init-check-timeouts sup now-ms) auth-hs)
+         (res/Err (sys/os-err "ERR_STATE" "health-set member has expired watchdog or readiness deadline")))
+        ((not (health-slots-live-p mgr sup auth-hs))
+         (res/Err (sys/os-err "ERR_STATE" "health-set supervisor READY tuples do not match live runnable kernel DomSlots")))
+        ((not (wdt-acks-live-p mgr (boundpolicy-aosh b)))
+         (res/Err (sys/os-err "ERR_STATE" "current os_init or HW-HAL critical watchdog client incarnation lacks watchdog ack")))
+        ((not (ini/init-health-ok-p sup st-run now-ms first-issuance))
+         (res/Err (sys/os-err "ERR_STATE" "health set does not satisfy Root 8 or trial deadline")))
+        (t (let* ((c6-empty (and (fx= nc 0) (fx= (ini/initsup-trial sup) 0) (pkg-commit-step-c6-only csvc)))
+                  (cr (cm/bpk-commit-issue-token csvc sw mount-ok (if c6-empty 1 nr) (if c6-empty 1 nc)
+                                                 (if c6-empty 0 (ini/initsup-exits-since sup)) now-ms
+                                                 (if c6-empty (kernelpkgmgr-handoff-ms mgr) (ini/initsup-ready-since sup))
+                                                 (bc/initpolicy-trial-settle-ms aosi1) (kernelpkgmgr-handoff-ms mgr)
+                                                 (ini/init-health-set-digest sup) (ini/init-health-gen-digest sup) t t phase2-done t)))
+             (if (fx= (cm/commitres-status cr) 0)
+                 (res/Ok (cm/commitres-svc cr))
+               (res/Err (cm/commitres-err cr))))))))
+  ;; Count READY members of health-set hs in sup.
+  (def- count-hs-ready-pkg ((sup ini/InitSup) (hs (list i64)) (n i64)) -> i64
+    (if (null hs) n (let ((rt (ini/init-rt-of sup (car hs)))) (count-hs-ready-pkg sup (cdr hs) (if (and (not (null rt)) (fx= (ini/svcrt-state rt) 2) (fx> (ini/svcrt-ready-at-ms rt) 0)) (fx+ n 1) n)))))
+  ;; True when profile runs C6-only in v1 (T0, T1, or read-only media, Section 9.6).
+  (def pkg-commit-step-c6-only ((csvc cm/BootCommitSvc)) -> bool
+    (let ((p (cm/bootcommitsvc-profile csvc))) (or (fx= p (cm/BPK-PROF-T0)) (fx= p (cm/BPK-PROF-T1)) (cm/bootcommitsvc-ro-media csvc)))))

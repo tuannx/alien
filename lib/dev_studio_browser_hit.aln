@@ -1,0 +1,969 @@
+;;; lib/dev_studio_browser_hit.aln -- Pure-Alien O(B log H log B) HTML & Canvas occlusion sweep + exact BVH hit solver.
+;;; Split from lib/dev_studio_browser.aln to keep every pure module well below 2,000 LOC with full docblocks.
+;;; Implements:
+;;;   - Persistent AVL rank-set + 4096-leaf segment tree + X-sweep (`RAvl`, `OccEv`, `sort-occevs`)
+;;;   - 4-tier Appendix E painter ranking matching `browser.web_engine_core` bit-for-bit
+;;;   - Exact gradient stop-alpha classification (transparent gradients never occlude; opaque gradients are solid)
+;;;   - Lazy 4-corner X-sweep + SAH 2D BVH (`BvhNode`) with exact solid-rect deduplication & O(1) disjoint-bounds / max-rank pruning
+;;;   - On-the-fly residual-strip subtraction + exact BVH point hit oracle (`local-hit-ok?`) + non-solid centerline/diagonal/grid/exhaustive search
+;;;   - Explicit fail-closed `HTML_HIT_TRUNCATED` lint warning if frame budget is reached or non-solid interior sampling is incomplete
+;;; 100% pure (--caps none --strict-types), zero !dyn.
+
+(module dev_studio_browser_hit
+  (import result :as res)
+  (import raster_scan :as r)
+  (import browser.web_paint_v11 :as wp)
+  (import browser.web_v12 :as w12)
+  (import browser.web_v13 :as w13)
+  (import browser.web_v15f :as w15)
+  (import browser.web_v18_rrect :as p18)
+  (import browser.web_engine :as we)
+  (import browser.web_engine_core :as wec)
+  (import dev_studio_lint :as lint)
+  (export RAvl REmpty RNode seg-upd seg-query
+          OccEv make-occev occev-x occev-kind occev-y0 occev-y1 occev-rank occev-id occev-key occev-z
+          sort-occevs extract-html-boxes-and-warns)
+
+  ;; Maximum examined BVH nodes/entries across one HTML inspect frame (~20 ms worst-case ceiling).
+  (def- HTML-HIT-WORK-BUDGET () -> i64 1048576)
+
+  ;; Return maximum of two integers.
+  (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Return minimum of two integers.
+  (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Persistent AVL rank-set for O(log N) insert/delete/max per segment-tree node.
+  (data RAvl
+    (REmpty)
+    (RNode (k i64) (h i64) (l RAvl) (r RAvl)))
+
+  ;; Return height of persistent AVL node.
+  (def- ravl-h ((t RAvl)) -> i64
+    (match t ((REmpty) 0) ((RNode _ h _ _) h)))
+
+  ;; Construct balanced-height RNode from key and subtrees.
+  (def- ravl-mk ((k i64) (l RAvl) (r RAvl)) -> RAvl
+    (RNode k (fx+ 1 (imax (ravl-h l) (ravl-h r))) l r))
+
+  ;; Return balance factor of AVL node.
+  (def- ravl-bf ((t RAvl)) -> i64
+    (match t ((REmpty) 0) ((RNode _ _ l r) (fx- (ravl-h l) (ravl-h r)))))
+
+  ;; Single right AVL rotation.
+  (def- ravl-rot-r ((t RAvl)) -> RAvl
+    (match t
+      ((RNode k _ (RNode lk _ ll lr) r) (ravl-mk lk ll (ravl-mk k lr r)))
+      (_ t)))
+
+  ;; Single left AVL rotation.
+  (def- ravl-rot-l ((t RAvl)) -> RAvl
+    (match t
+      ((RNode k _ l (RNode rk _ rl rr)) (ravl-mk rk (ravl-mk k l rl) rr))
+      (_ t)))
+
+  ;; Rebalance AVL node after insert or delete.
+  (def- ravl-bal ((k i64) (l RAvl) (r RAvl)) -> RAvl
+    (let ((bf (fx- (ravl-h l) (ravl-h r))))
+      (cond
+        ((fx> bf 1)
+         (if (fx< (ravl-bf l) 0)
+           (ravl-rot-r (ravl-mk k (ravl-rot-l l) r))
+           (ravl-rot-r (ravl-mk k l r))))
+        ((fx< bf -1)
+         (if (fx> (ravl-bf r) 0)
+           (ravl-rot-l (ravl-mk k l (ravl-rot-r r)))
+           (ravl-rot-l (ravl-mk k l r))))
+        (t (ravl-mk k l r)))))
+
+  ;; Insert rank k into persistent AVL set in O(log N).
+  (def- ravl-ins ((t RAvl) (k i64)) -> RAvl
+    (match t
+      ((REmpty) (RNode k 1 (REmpty) (REmpty)))
+      ((RNode tk _ l r)
+       (cond
+         ((fx< k tk) (ravl-bal tk (ravl-ins l k) r))
+         ((fx> k tk) (ravl-bal tk l (ravl-ins r k)))
+         (t t)))))
+
+  ;; Extract minimum key and remaining subtree from non-empty AVL tree.
+  (def- ravl-pop-min ((t RAvl)) -> (pair i64 RAvl)
+    (match t
+      ((RNode tk _ (REmpty) r) (cons tk r))
+      ((RNode tk _ l r)
+       (let ((p (ravl-pop-min l)))
+         (cons (car p) (ravl-bal tk (cdr p) r))))
+      (_ (cons -1 (REmpty)))))
+
+  ;; Delete rank k from persistent AVL set in O(log N).
+  (def- ravl-del ((t RAvl) (k i64)) -> RAvl
+    (match t
+      ((REmpty) (REmpty))
+      ((RNode tk _ l r)
+       (cond
+         ((fx< k tk) (ravl-bal tk (ravl-del l k) r))
+         ((fx> k tk) (ravl-bal tk l (ravl-del r k)))
+         (t
+          (match r
+            ((REmpty) l)
+            (_ (let ((p (ravl-pop-min r)))
+                 (ravl-bal (car p) l (cdr p))))))))))
+
+  ;; Return maximum rank in persistent AVL set in O(log N), or -1 if empty.
+  (def- ravl-max ((t RAvl)) -> i64
+    (match t
+      ((REmpty) -1)
+      ((RNode tk _ _ (REmpty)) tk)
+      ((RNode _ _ _ r) (ravl-max r))))
+
+  ;; Update interval [ql, qr) in sparse 4096-leaf segment tree (O(log H log N) per open/close event).
+  (def seg-upd ((seg (map i64 RAvl)) (idx i64) (lo i64) (hi i64) (ql i64) (qr i64)
+                (rk i64) (add-p bool)) -> (map i64 RAvl)
+    (cond
+      ((or (fx<= qr lo) (fx>= ql hi)) seg)
+      ((and (fx<= ql lo) (fx>= qr hi))
+       (let* ((old (get-or seg idx (REmpty)))
+              (nxt (if add-p (ravl-ins old rk) (ravl-del old rk))))
+         (match nxt ((REmpty) (del seg idx)) (_ (put seg idx nxt)))))
+      (t
+       (let* ((mid (fxshr (fx+ lo hi) 1))
+              (s1 (seg-upd seg (fxshl idx 1) lo mid ql qr rk add-p)))
+         (seg-upd s1 (fx+ (fxshl idx 1) 1) mid hi ql qr rk add-p)))))
+
+  ;; Query maximum active blocker rank covering coordinate py across root-to-leaf path (12 steps -> O(log H log N)).
+  (def seg-query ((seg (map i64 RAvl)) (idx i64) (lo i64) (hi i64) (py i64) (best i64)) -> i64
+    (let* ((mx (if (has seg idx) (ravl-max (get seg idx)) -1))
+           (b1 (if (fx> mx best) mx best)))
+      (if (fx<= (fx- hi lo) 1)
+        b1
+        (let ((mid (fxshr (fx+ lo hi) 1)))
+          (if (fx< py mid)
+            (seg-query seg (fxshl idx 1) lo mid py b1)
+            (seg-query seg (fx+ (fxshl idx 1) 1) mid hi py b1))))))
+
+  ;; Sweep event along X: kind 0 = CLOSE blocker, 1 = OPEN blocker, 2 = QUERY interactive probe.
+  (struct OccEv
+    (x i64)
+    (kind i64)
+    (y0 i64)
+    (y1 i64)
+    (rank i64)
+    (id i64)
+    (key str)
+    (z i64))
+
+  ;; Event ordering: ascending x, then CLOSE(0) < OPEN(1) < QUERY(2), then rank.
+  (def- occev-le? ((a OccEv) (b OccEv)) -> bool
+    (let ((xa (occev-x a)) (xb (occev-x b)))
+      (cond
+        ((fx< xa xb) t)
+        ((fx> xa xb) nil)
+        ((fx< (occev-kind a) (occev-kind b)) t)
+        ((fx> (occev-kind a) (occev-kind b)) nil)
+        (t (fx<= (occev-rank a) (occev-rank b))))))
+
+  ;; Merge sorted OccEv lists.
+  (def- merge-occevs ((a (list OccEv)) (b (list OccEv)) (acc (list OccEv))) -> (list OccEv)
+    (cond
+      ((null a) (append (reverse acc) b))
+      ((null b) (append (reverse acc) a))
+      ((occev-le? (car a) (car b)) (merge-occevs (cdr a) b (cons (car a) acc)))
+      (t (merge-occevs a (cdr b) (cons (car b) acc)))))
+
+  ;; Split OccEv list for mergesort.
+  (def- split-occevs ((xs (list OccEv)) (a (list OccEv)) (b (list OccEv))) -> (pair (list OccEv) (list OccEv))
+    (if (null xs) (cons a b) (split-occevs (cdr xs) b (cons (car xs) a))))
+
+  ;; Deterministic O((N+K) log (N+K)) mergesort for OccEv.
+  (def sort-occevs ((xs (list OccEv))) -> (list OccEv)
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((sp (split-occevs xs nil nil)))
+        (merge-occevs (sort-occevs (car sp)) (sort-occevs (cdr sp)) nil))))
+
+  ;; Axis-aligned integer rectangle [x0, x1) x [y0, y1) used for exact visible residual-strip calculation.
+  (struct IRect (x0 i64) (y0 i64) (x1 i64) (y1 i64))
+
+  ;; Blocker record carrying exact painter rank, clipped viewport bounds, clip-chain args, and cached gradient.
+  (struct HtmlBlk
+    (idx i64) (rk i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64)
+    (did str) (cid str) (solid bool) (wb-inter bool)
+    (se i64) (fb0 i64) (fb1 i64) (fod i64) (cab0 i64) (cab1 i64) (ces (list i64))
+    (grad (? w15/CssGradient)))
+
+  ;; Pre-collected HTML visible box candidate emitted in Pass 1 before single-pass O(B log H log B) sweep.
+  (struct HtmlCand
+    (idx i64) (rk i64) (wb we/WebBox)
+    (vx0 i64) (vy0 i64) (vx1 i64) (vy1 i64)
+    (clx0 i64) (cly0 i64) (clx1 i64) (cly1 i64)
+    (fidx i64) (vy i64) (did str) (cid str)
+    (inter0 bool) (wb-inter bool)
+    (se i64) (fb0 i64) (fb1 i64) (fod i64) (cab0 i64) (cab1 i64) (ces (list i64)))
+
+  ;; Static SAH 2D BVH over blockers: `flags` bit 0 = has-solid, bit 1 = has-nonsolid.
+  ;; Guarantees O(1) subtree pruning on disjoint bounds, max-rank <= target-rank, and solid/non-solid presence.
+  (data BvhNode
+    (BvhEmpty)
+    (BvhLeaf (x0 i64) (y0 i64) (x1 i64) (y1 i64) (max-rk i64) (flags i64) (items (list HtmlBlk)))
+    (BvhBranch (x0 i64) (y0 i64) (x1 i64) (y1 i64) (max-rk i64) (flags i64) (l BvhNode) (r BvhNode)))
+
+  ;; Index HTML WebControls by their rendered box-idx for O(log C) lookup during box extraction.
+  (def- html-ctl-by-box ((cs (vec wec/WebControl)) (i i64) (n i64) (m (map i64 wec/WebControl)))
+      -> (map i64 wec/WebControl)
+    (if (fx>= i n)
+      m
+      (let ((c (at cs i)))
+        (html-ctl-by-box cs (fx+ i 1) n (put m (wec/webcontrol-box-idx c) c)))))
+
+  ;; Compute exact O(1) 4-tier Appendix E painter rank matching `wec/hit-tiers` reverse scan order (-1 if skipped).
+  (def- html-box-rank ((i i64) (abs-ao i64-vec) (abs-all (vec w13/AbsLayer))
+                       (fixeds (vec wp/PaintFixed)) (nf i64)) -> i64
+    (let ((ak (if (and (fx> (len abs-ao) i) (fx> (len abs-all) 0)) (i64-vec-ref abs-ao i) -1)))
+      (cond
+        ((fx>= ak 0)
+         (let* ((z (w13/abslayer-z (w13/at-al abs-all ak)))
+                (tier (cond ((fx< z 0) 0) ((fx= z 0) 2) (t 3))))
+           (fx+ (fxshl tier 40) (fx+ (fxshl ak 20) i))))
+        ((and (fx> nf 0) (wp/in-fixed? fixeds 0 nf i)) -1)
+        (t (fx+ (fxshl 1 40) i)))))
+
+  ;; Scan gradient stop alphas returning `(min-alpha . max-alpha)` in O(stops).
+  (def- grad-stop-minmax ((st (vec w15/CssGradStop)) (i i64) (n i64) (lo i64) (hi i64)) -> (pair i64 i64)
+    (if (fx>= i n)
+      (cons lo hi)
+      (let ((a (fxand (w15/cssgradstop-rgba (at st i)) 255)))
+        (grad-stop-minmax st (fx+ i 1) n (imin lo a) (imax hi a)))))
+
+  ;; Classify gradient occlusion: 0 = never occludes anywhere, 1 = mixed alpha, 2 = opaque everywhere.
+  ;; Returns `(class . parsed-grad)` so Pass 1 parses each gradient string at most once.
+  (def- grad-occ-class ((wb we/WebBox) (op i64)) -> (pair i64 (? w15/CssGradient))
+    (let* ((ba0 (fxand (we/webbox-bg-rgba wb) 255))
+           (g (w15/v15-parse-gradient (we/webbox-text wb)))
+           (st (if (null g) (vec) (w15/cssgradient-stops g)))
+           (mm (if (fx> (len st) 0) (grad-stop-minmax st 0 (len st) 255 0) (cons 0 0)))
+           (lo (car mm)) (hi (cdr mm))
+           (ca-hi (fx- (fx+ ba0 hi) (w15/v15-div255-exact (fx* ba0 hi))))
+           (ca-lo (fx- (fx+ ba0 lo) (w15/v15-div255-exact (fx* ba0 lo)))))
+      (cond
+        ((fx<= (w15/v15-div255-exact (fx* ca-hi op)) 204) (cons 0 g))
+        ((fx> (w15/v15-div255-exact (fx* ca-lo op)) 204) (cons 2 g))
+        (t (cons 1 g)))))
+
+  ;; Exact `wec/inside?` check at document coordinates `(x, hy)` including Q16 circular border-radius SDF.
+  (def- box-inside-pt? ((wb we/WebBox) (x i64) (hy i64)) -> bool
+    (let ((bx (we/webbox-x wb)) (by (we/webbox-y wb)) (bw (we/webbox-w wb)) (bh (we/webbox-h wb))
+          (rad (we/webbox-rad-px wb)))
+      (and (fx>= x bx) (fx< x (fx+ bx bw)) (fx>= hy by) (fx< hy (fx+ by bh))
+           (or (fx<= rad 1) (fx= (we/webbox-kind wb) 3)
+               (p18/v18-point-in-rrect-p-q16? (p18/v18-norm-radii-p bx by bw bh rad rad rad rad)
+                                              (fx+ (fxshl x 16) 32768) (fx+ (fxshl hy 16) 32768))))))
+
+  ;; True iff HTML blocker `blk` belongs to the exact same interactive element identity as target box (i, did, cid).
+  (def- html-blk-same? ((blk HtmlBlk) (i i64) (did str) (cid str)) -> bool
+    (or (fx= (htmlblk-idx blk) i)
+        (and (fx> (len cid) 0) (equal (htmlblk-cid blk) cid))
+        (and (fx> (len did) 0) (equal (htmlblk-did blk) did))))
+
+  ;; Exact point-hit predicate for one blocker `blk` at viewport `(x, y)` matching `wec/hit-cand` + `w12/clip-pt-vis?`.
+  (def- blk-hits-pt? ((blk HtmlBlk) (bs (vec we/WebBox)) (clips (vec w12/PaintClip)) (nc i64)
+                      (x i64) (y i64)) -> bool
+    (cond
+      ((or (fx< x (htmlblk-x0 blk)) (fx>= x (htmlblk-x1 blk))
+           (fx< y (htmlblk-y0 blk)) (fx>= y (htmlblk-y1 blk)))
+       nil)
+      ((and (htmlblk-solid blk) (fx= nc 0)) t)
+      (t
+       (let* ((bi (htmlblk-idx blk))
+              (wb (at bs bi))
+              (hy (fx+ y (htmlblk-se blk))))
+         (cond
+           ((not (box-inside-pt? wb x hy)) nil)
+           ((and (fx> nc 0)
+                 (not (w12/clip-pt-vis? clips bi (htmlblk-fb0 blk) (htmlblk-fb1 blk) (htmlblk-fod blk)
+                                        (htmlblk-cab0 blk) (htmlblk-cab1 blk) (htmlblk-ces blk) x hy)))
+            nil)
+           ((or (htmlblk-wb-inter blk) (not (fx= (we/webbox-kind wb) 9))) t)
+           (t
+            (let* ((g (htmlblk-grad blk))
+                   (ga0 (if (null g) 0
+                          (w15/v15-gradient-alpha-at g 255 (we/webbox-w wb) (we/webbox-h wb)
+                                                     (fx- x (we/webbox-x wb)) (fx- hy (we/webbox-y wb)))))
+                   (ba0 (fxand (we/webbox-bg-rgba wb) 255))
+                   (ca (fx- (fx+ ba0 ga0) (w15/v15-div255-exact (fx* ba0 ga0)))))
+              (fx> (w15/v15-div255-exact (fx* ca (wec/webbox-opacity wb))) 204))))))))
+
+  ;; Exact point-hit predicate for candidate `c` itself (box SDF + ancestor clip chain + interactive flag).
+  (def- cand-hits-pt? ((c HtmlCand) (clips (vec w12/PaintClip)) (nc i64) (x i64) (y i64)) -> bool
+    (if (not (htmlcand-wb-inter c))
+      nil
+      (let ((hy (fx+ y (htmlcand-se c))))
+        (and (box-inside-pt? (htmlcand-wb c) x hy)
+             (or (fx= nc 0)
+                 (w12/clip-pt-vis? clips (htmlcand-idx c) (htmlcand-fb0 c) (htmlcand-fb1 c) (htmlcand-fod c)
+                                   (htmlcand-cab0 c) (htmlcand-cab1 c) (htmlcand-ces c) x hy))))))
+
+  ;; Pack exact viewport rectangle `[x0,y0,x1,y1)` into a unique 60-bit i64 key for solid-blocker deduplication.
+  (def- rect-key-i64 ((x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> i64
+    (fx+ (fxshl (fxand x0 8191) 39)
+         (fx+ (fxshl (fxand y0 8191) 26)
+              (fx+ (fxshl (fxand x1 8191) 13) (fxand y1 8191)))))
+
+  ;; Compute `(x0 y0 x1 y1 max-rk flags min-cx max-cx min-cy max-cy count)` over blocker list in one O(k) pass.
+  (def- bvh-stats ((xs (list HtmlBlk)) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (mrk i64) (fl i64)
+                   (mcx0 i64) (mcx1 i64) (mcy0 i64) (mcy1 i64) (cnt i64))
+      -> (tuple i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64)
+    (if (null xs)
+      (vec x0 y0 x1 y1 mrk fl mcx0 mcx1 mcy0 mcy1 cnt)
+      (let* ((b (car xs))
+             (bx0 (htmlblk-x0 b)) (by0 (htmlblk-y0 b)) (bx1 (htmlblk-x1 b)) (by1 (htmlblk-y1 b))
+             (cx (fx+ bx0 bx1)) (cy (fx+ by0 by1))
+             (bf (if (htmlblk-solid b) 1 2)))
+        (bvh-stats (cdr xs) (imin x0 bx0) (imin y0 by0) (imax x1 bx1) (imax y1 by1)
+                   (imax mrk (htmlblk-rk b)) (fxor fl bf)
+                   (imin mcx0 cx) (imax mcx1 cx) (imin mcy0 cy) (imax mcy1 cy) (fx+ cnt 1)))))
+
+  ;; Compute SAH half-perimeter cost for splitting `xs` on axis (`axis-x=t` -> `x0+x1 <= mid`, else `y0+y1 <= mid`).
+  ;; Returns `(countL . cost)` where `cost = -1` if degenerate (one side empty).
+  (def- bvh-eval-split ((xs (list HtmlBlk)) (axis-x bool) (mid i64)
+                        (lx0 i64) (ly0 i64) (lx1 i64) (ly1 i64) (lc i64)
+                        (rx0 i64) (ry0 i64) (rx1 i64) (ry1 i64) (rc i64)) -> (pair i64 i64)
+    (if (null xs)
+      (if (or (fx= lc 0) (fx= rc 0))
+        (cons 0 -1)
+        (cons lc (fx+ (fx* lc (fx+ (fx- lx1 lx0) (fx- ly1 ly0)))
+                      (fx* rc (fx+ (fx- rx1 rx0) (fx- ry1 ry0))))))
+      (let* ((b (car xs))
+             (bx0 (htmlblk-x0 b)) (by0 (htmlblk-y0 b)) (bx1 (htmlblk-x1 b)) (by1 (htmlblk-y1 b))
+             (c (if axis-x (fx+ bx0 bx1) (fx+ by0 by1))))
+        (if (fx<= c mid)
+          (bvh-eval-split (cdr xs) axis-x mid (imin lx0 bx0) (imin ly0 by0) (imax lx1 bx1) (imax ly1 by1)
+                          (fx+ lc 1) rx0 ry0 rx1 ry1 rc)
+          (bvh-eval-split (cdr xs) axis-x mid lx0 ly0 lx1 ly1 lc
+                          (imin rx0 bx0) (imin ry0 by0) (imax rx1 bx1) (imax ry1 by1) (fx+ rc 1))))))
+
+  ;; Partition `xs` into `(left . right)` by centroid midpoint on selected axis.
+  (def- bvh-part-axis ((xs (list HtmlBlk)) (axis-x bool) (mid i64)
+                       (ls (list HtmlBlk)) (rs (list HtmlBlk))) -> (pair (list HtmlBlk) (list HtmlBlk))
+    (if (null xs)
+      (cons ls rs)
+      (let* ((b (car xs))
+             (c (if axis-x (fx+ (htmlblk-x0 b) (htmlblk-x1 b)) (fx+ (htmlblk-y0 b) (htmlblk-y1 b)))))
+        (if (fx<= c mid)
+          (bvh-part-axis (cdr xs) axis-x mid (cons b ls) rs)
+          (bvh-part-axis (cdr xs) axis-x mid ls (cons b rs))))))
+
+  ;; Split `xs` cleanly in half when all centroids are identical (guarantees O(log M) tree depth).
+  (def- bvh-split-half ((xs (list HtmlBlk)) (ls (list HtmlBlk)) (rs (list HtmlBlk)))
+      -> (pair (list HtmlBlk) (list HtmlBlk))
+    (if (null xs) (cons ls rs) (bvh-split-half (cdr xs) rs (cons (car xs) ls))))
+
+  ;; Return `max-rk` of a BVH node (-1 for empty).
+  (def- bvh-max-rk ((n BvhNode)) -> i64
+    (match n
+      ((BvhEmpty) -1)
+      ((BvhLeaf _ _ _ _ mrk _ _) mrk)
+      ((BvhBranch _ _ _ _ mrk _ _ _) mrk)))
+
+  ;; Build balanced SAH 2D BVH over blocker list in O(M log M) (lazy: only constructed if fallback is needed).
+  (def- bvh-build ((xs (list HtmlBlk)) (depth i64)) -> BvhNode
+    (if (null xs)
+      (BvhEmpty)
+      (let* ((st (bvh-stats xs 1000000 1000000 -1000000 -1000000 -1 0 1000000 -1000000 1000000 -1000000 0))
+             (x0 (at st 0)) (y0 (at st 1)) (x1 (at st 2)) (y1 (at st 3))
+             (mrk (at st 4)) (fl (at st 5)) (cnt (at st 10)))
+        (if (or (fx<= cnt 4) (fx>= depth 32))
+          (BvhLeaf x0 y0 x1 y1 mrk fl xs)
+          (let* ((mx (fxshr (fx+ (at st 6) (at st 7)) 1))
+                 (my (fxshr (fx+ (at st 8) (at st 9)) 1))
+                 (sx (bvh-eval-split xs t mx 1000000 1000000 -1000000 -1000000 0 1000000 1000000 -1000000 -1000000 0))
+                 (sy (bvh-eval-split xs nil my 1000000 1000000 -1000000 -1000000 0 1000000 1000000 -1000000 -1000000 0))
+                 (cx (cdr sx)) (cy (cdr sy))
+                 (pr (cond
+                       ((and (fx>= cx 0) (or (fx< cy 0) (fx<= cx cy))) (bvh-part-axis xs t mx nil nil))
+                       ((fx>= cy 0) (bvh-part-axis xs nil my nil nil))
+                       (t (bvh-split-half xs nil nil))))
+                 (ls (car pr)) (rs (cdr pr)))
+            (if (or (null ls) (null rs))
+              (BvhLeaf x0 y0 x1 y1 mrk fl xs)
+              (BvhBranch x0 y0 x1 y1 mrk fl (bvh-build ls (fx+ depth 1)) (bvh-build rs (fx+ depth 1)))))))))
+
+  ;; Subtract blocking rect [bx0,by0,bx1,by1) from one residual IRect producing up to 4 disjoint residual strips.
+  (def- subtract-one-rect ((rc IRect) (bx0 i64) (by0 i64) (bx1 i64) (by1 i64) (acc (list IRect))) -> (list IRect)
+    (let ((rx0 (irect-x0 rc)) (ry0 (irect-y0 rc)) (rx1 (irect-x1 rc)) (ry1 (irect-y1 rc)))
+      (if (or (fx<= bx1 rx0) (fx>= bx0 rx1) (fx<= by1 ry0) (fx>= by0 ry1))
+        (cons rc acc)
+        (let* ((iy0 (imax ry0 by0)) (iy1 (imin ry1 by1))
+               (a1 (if (fx> by0 ry0) (cons (make-irect rx0 ry0 rx1 by0) acc) acc))
+               (a2 (if (fx< by1 ry1) (cons (make-irect rx0 by1 rx1 ry1) a1) a1))
+               (a3 (if (fx> bx0 rx0) (cons (make-irect rx0 iy0 bx0 iy1) a2) a2)))
+          (if (fx< bx1 rx1) (cons (make-irect bx1 iy0 rx1 iy1) a3) a3)))))
+
+  ;; Subtract one blocker rect from residual IRect list (capped at 64 strips per target).
+  (def- subtract-blk-list ((rs (list IRect)) (bx0 i64) (by0 i64) (bx1 i64) (by1 i64)
+                           (acc (list IRect)) (cap i64)) -> (list IRect)
+    (if (or (null rs) (fx<= cap 0))
+      acc
+      (subtract-blk-list (cdr rs) bx0 by0 bx1 by1
+                         (subtract-one-rect (car rs) bx0 by0 bx1 by1 acc) (fx- cap 1))))
+
+  ;; Compute tight bounding box `(x0 y0 x1 y1)` across non-empty residual IRect list.
+  (def- strips-bbox ((rs (list IRect)) (x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> (tuple i64 i64 i64 i64)
+    (if (null rs)
+      (vec x0 y0 x1 y1)
+      (let ((rc (car rs)))
+        (strips-bbox (cdr rs) (imin x0 (irect-x0 rc)) (imin y0 (irect-y0 rc))
+                     (imax x1 (irect-x1 rc)) (imax y1 (irect-y1 rc))))))
+
+  ;; Subtract overlapping higher solid blockers in one BVH leaf list, charging work per entry.
+  (def- sub-leaf-blks ((xs (list HtmlBlk)) (rk i64) (ti i64) (did str) (cid str)
+                       (sx0 i64) (sy0 i64) (sx1 i64) (sy1 i64) (strips (list IRect)) (work i64))
+      -> (pair (list IRect) i64)
+    (if (or (null xs) (null strips) (fx<= work 0))
+      (cons strips work)
+      (let* ((b (car xs)) (w1 (fx- work 1)))
+        (if (or (fx<= (htmlblk-rk b) rk) (not (htmlblk-solid b)) (html-blk-same? b ti did cid)
+                (fx<= (htmlblk-x1 b) sx0) (fx>= (htmlblk-x0 b) sx1)
+                (fx<= (htmlblk-y1 b) sy0) (fx>= (htmlblk-y0 b) sy1))
+          (sub-leaf-blks (cdr xs) rk ti did cid sx0 sy0 sx1 sy1 strips w1)
+          (let ((st1 (subtract-blk-list strips (htmlblk-x0 b) (htmlblk-y0 b) (htmlblk-x1 b) (htmlblk-y1 b) nil 64)))
+            (sub-leaf-blks (cdr xs) rk ti did cid sx0 sy0 sx1 sy1 st1 w1))))))
+
+  ;; Subtract overlapping higher solid blockers via 2D BVH with O(1) disjoint-bounds / max-rank / solid pruning.
+  (def- subtract-bvh ((node BvhNode) (rk i64) (ti i64) (did str) (cid str)
+                      (sx0 i64) (sy0 i64) (sx1 i64) (sy1 i64) (strips (list IRect)) (work i64))
+      -> (pair (list IRect) i64)
+    (if (or (null strips) (fx<= work 0))
+      (cons strips work)
+      (match node
+        ((BvhEmpty) (cons strips work))
+        ((BvhLeaf bx0 by0 bx1 by1 mrk fl items)
+         (let ((w1 (fx- work 1)))
+           (if (or (fx= (fxand fl 1) 0) (fx<= mrk rk)
+                   (fx<= bx1 sx0) (fx>= bx0 sx1) (fx<= by1 sy0) (fx>= by0 sy1))
+             (cons strips w1)
+             (sub-leaf-blks items rk ti did cid sx0 sy0 sx1 sy1 strips w1))))
+        ((BvhBranch bx0 by0 bx1 by1 mrk fl l r)
+         (let ((w1 (fx- work 1)))
+           (if (or (fx= (fxand fl 1) 0) (fx<= mrk rk)
+                   (fx<= bx1 sx0) (fx>= bx0 sx1) (fx<= by1 sy0) (fx>= by0 sy1))
+             (cons strips w1)
+             (let* ((first (if (fx>= (bvh-max-rk l) (bvh-max-rk r)) l r))
+                    (second (if (fx>= (bvh-max-rk l) (bvh-max-rk r)) r l))
+                    (r1 (subtract-bvh first rk ti did cid sx0 sy0 sx1 sy1 strips w1))
+                    (st1 (car r1)) (w2 (cdr r1)))
+               (if (or (null st1) (fx<= w2 0))
+                 (cons st1 w2)
+                 (let ((bb (strips-bbox st1 1000000 1000000 -1000000 -1000000)))
+                   (subtract-bvh second rk ti did cid (at bb 0) (at bb 1) (at bb 2) (at bb 3) st1 w2))))))))))
+
+  ;; Check whether any higher non-solid blocker in leaf list overlaps `(sx0..sx1) x (sy0..sy1)`.
+  (def- leaf-has-nonsolid? ((xs (list HtmlBlk)) (rk i64) (ti i64) (did str) (cid str)
+                            (sx0 i64) (sy0 i64) (sx1 i64) (sy1 i64)) -> bool
+    (if (null xs)
+      nil
+      (let ((b (car xs)))
+        (if (and (not (htmlblk-solid b)) (fx> (htmlblk-rk b) rk) (not (html-blk-same? b ti did cid))
+                 (fx> (htmlblk-x1 b) sx0) (fx< (htmlblk-x0 b) sx1)
+                 (fx> (htmlblk-y1 b) sy0) (fx< (htmlblk-y0 b) sy1))
+          t
+          (leaf-has-nonsolid? (cdr xs) rk ti did cid sx0 sy0 sx1 sy1)))))
+
+  ;; O(1)-pruned BVH query checking if any higher non-solid blocker overlaps `(sx0..sx1) x (sy0..sy1)`.
+  (def- bvh-has-nonsolid? ((node BvhNode) (rk i64) (ti i64) (did str) (cid str)
+                           (sx0 i64) (sy0 i64) (sx1 i64) (sy1 i64)) -> bool
+    (match node
+      ((BvhEmpty) nil)
+      ((BvhLeaf bx0 by0 bx1 by1 mrk fl items)
+       (and (not (fx= (fxand fl 2) 0)) (fx> mrk rk)
+            (fx> bx1 sx0) (fx< bx0 sx1) (fx> by1 sy0) (fx< by0 sy1)
+            (leaf-has-nonsolid? items rk ti did cid sx0 sy0 sx1 sy1)))
+      ((BvhBranch bx0 by0 bx1 by1 mrk fl l r)
+       (and (not (fx= (fxand fl 2) 0)) (fx> mrk rk)
+            (fx> bx1 sx0) (fx< bx0 sx1) (fx> by1 sy0) (fx< by0 sy1)
+            (let ((first (if (fx>= (bvh-max-rk l) (bvh-max-rk r)) l r))
+                  (second (if (fx>= (bvh-max-rk l) (bvh-max-rk r)) r l)))
+              (or (bvh-has-nonsolid? first rk ti did cid sx0 sy0 sx1 sy1)
+                  (bvh-has-nonsolid? second rk ti did cid sx0 sy0 sx1 sy1)))))))
+
+  ;; Scan one BVH leaf list at point `(x, y)` tracking highest-ranked hitting blocker above `rk`.
+  (def- leaf-top-hit ((xs (list HtmlBlk)) (bs (vec we/WebBox)) (clips (vec w12/PaintClip)) (nc i64)
+                      (rk i64) (ti i64) (did str) (cid str) (x i64) (y i64)
+                      (best-rk i64) (best-same bool) (work i64)) -> (tuple i64 bool i64)
+    (if (or (null xs) (fx<= work 0))
+      (vec best-rk best-same work)
+      (let* ((b (car xs)) (brk (htmlblk-rk b)) (w1 (fx- work 1)))
+        (cond
+          ((or (fx<= brk rk) (fx<= brk best-rk))
+           (leaf-top-hit (cdr xs) bs clips nc rk ti did cid x y best-rk best-same w1))
+          ((blk-hits-pt? b bs clips nc x y)
+           (leaf-top-hit (cdr xs) bs clips nc rk ti did cid x y brk
+                         (and (htmlblk-wb-inter b) (html-blk-same? b ti did cid)) w1))
+          (t
+           (leaf-top-hit (cdr xs) bs clips nc rk ti did cid x y best-rk best-same w1))))))
+
+  ;; Traverse 2D BVH at point `(x, y)` visiting higher-`max-rk` child first and pruning disjoint / lower subtrees in O(1).
+  (def- bvh-top-hit ((node BvhNode) (bs (vec we/WebBox)) (clips (vec w12/PaintClip)) (nc i64)
+                     (rk i64) (ti i64) (did str) (cid str) (x i64) (y i64)
+                     (best-rk i64) (best-same bool) (work i64)) -> (tuple i64 bool i64)
+    (if (fx<= work 0)
+      (vec best-rk best-same 0)
+      (match node
+        ((BvhEmpty) (vec best-rk best-same work))
+        ((BvhLeaf bx0 by0 bx1 by1 mrk _ items)
+         (let ((w1 (fx- work 1)))
+           (if (or (fx<= mrk rk) (fx<= mrk best-rk)
+                   (fx< x bx0) (fx>= x bx1) (fx< y by0) (fx>= y by1))
+             (vec best-rk best-same w1)
+             (leaf-top-hit items bs clips nc rk ti did cid x y best-rk best-same w1))))
+        ((BvhBranch bx0 by0 bx1 by1 mrk _ l r)
+         (let ((w1 (fx- work 1)))
+           (if (or (fx<= mrk rk) (fx<= mrk best-rk)
+                   (fx< x bx0) (fx>= x bx1) (fx< y by0) (fx>= y by1))
+             (vec best-rk best-same w1)
+             (let* ((first (if (fx>= (bvh-max-rk l) (bvh-max-rk r)) l r))
+                    (second (if (fx>= (bvh-max-rk l) (bvh-max-rk r)) r l))
+                    (r1 (bvh-top-hit first bs clips nc rk ti did cid x y best-rk best-same w1)))
+               (if (fx<= (at r1 2) 0)
+                 r1
+                 (bvh-top-hit second bs clips nc rk ti did cid x y (at r1 0) (at r1 1) (at r1 2))))))))))
+
+  ;; Exact O(log M) BVH point hit oracle verifying whether `(x, y)` hits target `c` (bit-for-bit equivalent to `wec/hit-viewport`).
+  ;; Returns `(hit? . remaining-work)`.
+  (def- local-hit-ok? ((bs (vec we/WebBox)) (clips (vec w12/PaintClip)) (nc i64)
+                       (bvh BvhNode) (c HtmlCand) (x i64) (y i64) (work i64)) -> (pair bool i64)
+    (if (or (fx<= work 0) (not (cand-hits-pt? c clips nc x y)))
+      (cons nil work)
+      (let* ((r (bvh-top-hit bvh bs clips nc (htmlcand-rk c) (htmlcand-idx c)
+                             (htmlcand-did c) (htmlcand-cid c) x y -1 nil work))
+             (top-rk (at r 0)) (top-same (at r 1)) (w1 (at r 2)))
+        (if (fx<= w1 0)
+          (cons nil 0)
+          (cons (or (fx< top-rk 0) top-same) w1)))))
+
+  ;; Pick the largest-area residual rectangle from `rs` (plus the remaining list) for priority verification.
+  (def- pick-best-rect ((rs (list IRect)) (best (? IRect)) (best-a i64) (rest (list IRect)))
+      -> (pair (? IRect) (list IRect))
+    (if (null rs)
+      (cons best rest)
+      (let* ((rc (car rs))
+             (a (fx* (fx- (irect-x1 rc) (irect-x0 rc)) (fx- (irect-y1 rc) (irect-y0 rc)))))
+        (if (fx> a best-a)
+          (pick-best-rect (cdr rs) rc a (if (null best) rest (cons best rest)))
+          (pick-best-rect (cdr rs) best best-a (cons rc rest))))))
+
+  ;; Exhaustively scan every integer pixel in a small strip `w * h <= 256` (proves exact hit or exact non-existence).
+  (def- probe-strip-exact ((bs (vec we/WebBox)) (clips (vec w12/PaintClip)) (nc i64)
+                            (bvh BvhNode) (c HtmlCand) (x i64) (x0 i64) (x1 i64) (y i64) (y1 i64) (work i64))
+      -> (pair (res/Option (pair i64 i64)) i64)
+    (cond
+      ((or (fx>= y y1) (fx<= work 0)) (cons (res/None) work))
+      ((fx>= x x1) (probe-strip-exact bs clips nc bvh c x0 x0 x1 (fx+ y 1) y1 work))
+      (t
+       (let ((h (local-hit-ok? bs clips nc bvh c x y work)))
+         (if (car h)
+           (cons (res/Some (cons x y)) (cdr h))
+           (probe-strip-exact bs clips nc bvh c (fx+ x 1) x0 x1 y y1 (cdr h)))))))
+
+  ;; Sample `steps` points along a line segment from `(ax, ay)` to `(bx, by)` (catches vertical, horizontal, & diagonal gradient bands).
+  (def- probe-line ((bs (vec we/WebBox)) (clips (vec w12/PaintClip)) (nc i64)
+                    (bvh BvhNode) (c HtmlCand) (ax i64) (ay i64) (bx i64) (by i64)
+                    (i i64) (steps i64) (work i64)) -> (pair (res/Option (pair i64 i64)) i64)
+    (if (or (fx>= i steps) (fx<= work 0))
+      (cons (res/None) work)
+      (let* ((den (if (fx> steps 1) (fx- steps 1) 1))
+             (px (fx+ ax (fx/ (fx* (fx- bx ax) i) den)))
+             (py (fx+ ay (fx/ (fx* (fx- by ay) i) den)))
+             (h (local-hit-ok? bs clips nc bvh c px py work)))
+        (if (car h)
+          (cons (res/Some (cons px py)) (cdr h))
+          (probe-line bs clips nc bvh c ax ay bx by (fx+ i 1) steps (cdr h))))))
+
+  ;; Sample an 8x8 interior grid across `[x0..x1-1] x [y0..y1-1]` for 2D non-solid/rounded residual strips.
+  (def- probe-grid8 ((bs (vec we/WebBox)) (clips (vec w12/PaintClip)) (nc i64)
+                     (bvh BvhNode) (c HtmlCand) (x0 i64) (y0 i64) (x1 i64) (y1 i64)
+                     (gx i64) (gy i64) (work i64)) -> (pair (res/Option (pair i64 i64)) i64)
+    (cond
+      ((or (fx>= gy 8) (fx<= work 0)) (cons (res/None) work))
+      ((fx>= gx 8) (probe-grid8 bs clips nc bvh c x0 y0 x1 y1 0 (fx+ gy 1) work))
+      (t
+       (let* ((px (fx+ x0 (fx/ (fx* (fx- x1 x0) (fx+ (fxshl gx 1) 1)) 16)))
+              (py (fx+ y0 (fx/ (fx* (fx- y1 y0) (fx+ (fxshl gy 1) 1)) 16)))
+              (h (local-hit-ok? bs clips nc bvh c px py work)))
+         (if (car h)
+           (cons (res/Some (cons px py)) (cdr h))
+           (probe-grid8 bs clips nc bvh c x0 y0 x1 y1 (fx+ gx 1) gy (cdr h)))))))
+
+  ;; Thoroughly probe one residual strip under non-solid overlays (corners -> vertical/horizontal/diagonal lines -> 8x8 grid / exact scan).
+  ;; Returns `(vec opt-pt rem-work incomplete?)`, setting `incomplete? = t` iff unprobed pixels remain without finding a hit.
+  (def- probe-nonsolid-strip ((bs (vec we/WebBox)) (clips (vec w12/PaintClip)) (nc i64)
+                              (bvh BvhNode) (c HtmlCand) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (work i64))
+      -> (tuple (res/Option (pair i64 i64)) i64 bool)
+    (let* ((w (fx- x1 x0)) (h (fx- y1 y0))
+           (cx (fxshr (fx+ x0 x1) 1)) (cy (fxshr (fx+ y0 y1) 1)))
+      (if (fx<= (fx* w h) 256)
+        (let ((ex (probe-strip-exact bs clips nc bvh c x0 x0 x1 y0 y1 work)))
+          (vec (car ex) (cdr ex) (fx<= (cdr ex) 0)))
+        (let* ((vsteps (imin h 33))
+               (r1 (probe-line bs clips nc bvh c cx y0 cx (fx- y1 1) 0 vsteps work)))
+          (if (res/some-p (car r1))
+            (vec (car r1) (cdr r1) nil)
+            (let* ((hsteps (imin w 33))
+                   (r2 (probe-line bs clips nc bvh c x0 cy (fx- x1 1) cy 0 hsteps (cdr r1))))
+              (if (res/some-p (car r2))
+                (vec (car r2) (cdr r2) nil)
+                (let ((r3 (probe-line bs clips nc bvh c x0 y0 (fx- x1 1) (fx- y1 1) 0 17 (cdr r2))))
+                  (if (res/some-p (car r3))
+                    (vec (car r3) (cdr r3) nil)
+                    (let ((r4 (probe-line bs clips nc bvh c (fx- x1 1) y0 x0 (fx- y1 1) 0 17 (cdr r3))))
+                      (if (res/some-p (car r4))
+                        (vec (car r4) (cdr r4) nil)
+                        (let ((r5 (probe-grid8 bs clips nc bvh c x0 y0 x1 y1 0 0 (cdr r4))))
+                          (if (res/some-p (car r5))
+                            (vec (car r5) (cdr r5) nil)
+                            (vec (res/None) (cdr r5) t))))))))))))))
+
+  ;; Verify exact candidate points via O(log M) `local-hit-ok?`, returning `(vec opt-pt rem-work incomplete?)`.
+  (def- probe-residual-rects ((bs (vec we/WebBox)) (clips (vec w12/PaintClip)) (nc i64)
+                              (bvh BvhNode) (c HtmlCand) (rs (list IRect))
+                              (try-nonsolid bool) (rem-tries i64) (work i64) (incomp bool))
+      -> (tuple (res/Option (pair i64 i64)) i64 bool)
+    (cond
+      ((null rs) (vec (res/None) work incomp))
+      ((or (fx<= rem-tries 0) (fx<= work 0)) (vec (res/None) work t))
+      (t
+       (let* ((pk (pick-best-rect rs nil -1 nil))
+              (rc (car pk)) (rest (cdr pk)))
+         (if (null rc)
+           (vec (res/None) work incomp)
+           (let* ((x0 (irect-x0 rc)) (y0 (irect-y0 rc))
+                  (x1 (irect-x1 rc)) (y1 (irect-y1 rc))
+                  (cx (fxshr (fx+ x0 x1) 1)) (cy (fxshr (fx+ y0 y1) 1))
+                  (h0 (local-hit-ok? bs clips nc bvh c cx cy work))
+                  (w1 (cdr h0)))
+             (cond
+               ((car h0) (vec (res/Some (cons cx cy)) w1 nil))
+               ((and try-nonsolid (fx> w1 0))
+                (let ((ns (probe-nonsolid-strip bs clips nc bvh c x0 y0 x1 y1 w1)))
+                  (if (res/some-p (at ns 0))
+                    (vec (at ns 0) (at ns 1) nil)
+                    (probe-residual-rects bs clips nc bvh c rest t (fx- rem-tries 1) (at ns 1) (or incomp (at ns 2))))))
+               (t (probe-residual-rects bs clips nc bvh c rest try-nonsolid (fx- rem-tries 1) w1 incomp)))))))))
+
+  ;; Execute single O(B log H log B) HTML X-sweep mapping each interactive box index `i` -> max active blocker rank at probe.
+  (def- run-html-occ-sweep ((evs (list OccEv)) (seg (map i64 RAvl)) (tops (map i64 i64))) -> (map i64 i64)
+    (if (null evs)
+      tops
+      (let* ((ev (car evs)) (k (occev-kind ev)))
+        (cond
+          ((fx= k 1)
+           (run-html-occ-sweep (cdr evs) (seg-upd seg 1 0 4096 (occev-y0 ev) (occev-y1 ev) (occev-rank ev) t) tops))
+          ((fx= k 0)
+           (run-html-occ-sweep (cdr evs) (seg-upd seg 1 0 4096 (occev-y0 ev) (occev-y1 ev) (occev-rank ev) nil) tops))
+          (t
+           (let ((top-r (seg-query seg 1 0 4096 (occev-y0 ev) -1)))
+             (run-html-occ-sweep (cdr evs) seg (put tops (occev-id ev) top-r))))))))
+
+  ;; Flush deduplicated non-interactive solid blockers (max rank per exact viewport rect) into sweep, map, and blocker list.
+  (def- flush-solid-rects ((ks (list i64)) (m (map i64 HtmlBlk)) (evs (list OccEv))
+                           (blk-by-rk (map i64 HtmlBlk)) (blks (list HtmlBlk)))
+      -> (tuple (list OccEv) (map i64 HtmlBlk) (list HtmlBlk))
+    (if (null ks)
+      (vec evs blk-by-rk blks)
+      (let* ((blk (get m (car ks))) (rk (htmlblk-rk blk))
+             (evs1 (cons (make-occev (htmlblk-x0 blk) 1 (htmlblk-y0 blk) (htmlblk-y1 blk) rk (htmlblk-idx blk) "" 0)
+                         (cons (make-occev (htmlblk-x1 blk) 0 (htmlblk-y0 blk) (htmlblk-y1 blk) rk (htmlblk-idx blk) "" 0)
+                               evs))))
+        (flush-solid-rects (cdr ks) m evs1 (put blk-by-rk rk blk) (cons blk blks)))))
+
+  ;; Pass 1 (O(B)): collect visible HTML boxes, 4-tier Appendix E ranks, sweep events, exact gradient classification,
+  ;; and deduplicated blocker list for lazy SAH 2D BVH construction.
+  (def- html-collect-pass ((bs (vec we/WebBox)) (i i64) (n i64)
+                           (clips (vec w12/PaintClip)) (nc i64) (cpar i64-vec) (bclip i64-vec)
+                           (abs-ao i64-vec) (abs-all (vec w13/AbsLayer))
+                           (fixeds (vec wp/PaintFixed)) (nf i64)
+                           (stickies (vec wec/WebSticky)) (ns i64) (ch i64)
+                           (ctl-by-box (map i64 wec/WebControl)) (js-st (map str str))
+                           (scroll-y i64) (base-clip r/ClipRect)
+                           (cands (list HtmlCand)) (evs (list OccEv))
+                           (blk-by-rk (map i64 HtmlBlk)) (blks (list HtmlBlk))
+                           (solid-by-rect (map i64 HtmlBlk)))
+      -> (tuple (list HtmlCand) (list OccEv) (map i64 HtmlBlk) (list HtmlBlk))
+    (if (fx>= i n)
+      (let ((fl (flush-solid-rects (map-keys solid-by-rect) solid-by-rect evs blk-by-rk blks)))
+        (vec (reverse cands) (at fl 0) (at fl 1) (at fl 2)))
+      (let* ((wb (at bs i)) (op (wec/webbox-opacity wb)))
+        (if (fx< op 51)
+          (html-collect-pass bs (fx+ i 1) n clips nc cpar bclip abs-ao abs-all fixeds nf stickies ns ch
+                             ctl-by-box js-st scroll-y base-clip cands evs blk-by-rk blks solid-by-rect)
+          (let* ((bx (we/webbox-x wb)) (by (we/webbox-y wb)) (bw (we/webbox-w wb)) (bh (we/webbox-h wb))
+                 (ak (if (and (fx> (len abs-ao) i) (fx> (len abs-all) 0)) (i64-vec-ref abs-ao i) -1))
+                 (fidx (if (and (fx> nf 0) (fx>= ak 0)) (wp/box-fixed-idx fixeds 0 nf i -1) -1))
+                 (se (cond ((fx>= fidx 0) (wp/fixed-sy (wp/at-f fixeds fidx)))
+                           ((and (fx> ns 0) (fx>= ak 0)) (wec/web-sticky-box-sy stickies ns i scroll-y ch))
+                           (t scroll-y)))
+                 (vy (fx- by se))
+                 (fb0 (if (fx>= fidx 0) (wp/paintfixed-b0 (wp/at-f fixeds fidx)) -1))
+                 (fb1 (if (fx>= fidx 0) (wp/paintfixed-b1 (wp/at-f fixeds fidx)) 0))
+                 (fod (if (fx>= fidx 0) (wp/paintfixed-own-depth (wp/at-f fixeds fidx)) 0))
+                 (ab0 (if (fx>= ak 0) (w13/abslayer-box-start (w13/at-al abs-all ak)) -1))
+                 (ab1 (if (fx>= ak 0) (w13/abslayer-box-end (w13/at-al abs-all ak)) 0))
+                 (es (if (fx>= ak 0) (w13/abslayer-esc-depths (w13/at-al abs-all ak)) nil))
+                 (ab-vis (and (fx>= ak 0)
+                              (or (fx< fidx 0) (and (fx>= ab0 fb0) (fx<= ab1 fb1) (not (null es))))))
+                 (cab0 (if ab-vis ab0 -1)) (cab1 (if ab-vis ab1 0)) (ces (if ab-vis es nil))
+                 (cl (if (fx> nc 0)
+                       (w12/clip-for-chain clips cpar (i64-vec-ref bclip i) fb0 fb1 fod ab0 ab1 es 16 se base-clip)
+                       base-clip))
+                 (clx0 (r/cliprect-x0 cl)) (cly0 (r/cliprect-y0 cl))
+                 (clx1 (r/cliprect-x1 cl)) (cly1 (r/cliprect-y1 cl))
+                 (vx0 (imax bx clx0)) (vy0 (imax vy cly0))
+                 (vx1 (imin (fx+ bx bw) clx1)) (vy1 (imin (fx+ vy bh) cly1)))
+            (if (or (fx<= vx1 vx0) (fx<= vy1 vy0))
+              (html-collect-pass bs (fx+ i 1) n clips nc cpar bclip abs-ao abs-all fixeds nf stickies ns ch
+                                 ctl-by-box js-st scroll-y base-clip cands evs blk-by-rk blks solid-by-rect)
+              (let* ((did (we/webbox-dom-id wb)) (href (we/webbox-href wb))
+                     (wk (we/webbox-kind wb)) (bg (we/webbox-bg-rgba wb))
+                     (has-ctl (has ctl-by-box i))
+                     (cid (if has-ctl (wec/webcontrol-id (get ctl-by-box i)) ""))
+                     (wb-inter (or (fx> (len href) 0) (fx> (len did) 0) (fx= wk 3) (fx= wk 4)))
+                     (gcls (if (and (fx= wk 9) (fx>= op 205)) (grad-occ-class wb op) (cons 0 nil)))
+                     (wb-occ (and (fx>= op 205) (not (fx= wk 10))
+                                  (cond
+                                    ((fx= wk 7) t)
+                                    ((fx= wk 9) (fx> (car gcls) 0))
+                                    (t (fx> (w15/v15-div255-exact (fx* (fxand bg 255) op)) 204)))))
+                     (rk (html-box-rank i abs-ao abs-all fixeds nf))
+                     (blocks (and (fx>= rk 0) (or wb-inter wb-occ)))
+                     (solid (and blocks (fx<= (we/webbox-rad-px wb) 1)
+                                 (or (not (fx= wk 9)) (fx= (car gcls) 2))))
+                     (inter0 (and (fx>= rk 0)
+                                  (or has-ctl (fx> (len href) 0)
+                                      (and (fx> (len did) 0) (has js-st (cat "c:" did))))))
+                     (dedup? (and blocks solid (not wb-inter) (fx= nc 0)))
+                     (rkey (rect-key-i64 vx0 vy0 vx1 vy1))
+                     (b-tup (if blocks
+                              (let ((blk (make-htmlblk i rk vx0 vy0 vx1 vy1 did cid solid wb-inter
+                                                       se fb0 fb1 fod cab0 cab1 ces (cdr gcls))))
+                                (if dedup?
+                                  (vec evs blk-by-rk blks
+                                       (if (and (has solid-by-rect rkey) (fx>= (htmlblk-rk (get solid-by-rect rkey)) rk))
+                                         solid-by-rect
+                                         (put solid-by-rect rkey blk)))
+                                  (vec (cons (make-occev vx0 1 vy0 vy1 rk i "" 0)
+                                             (cons (make-occev vx1 0 vy0 vy1 rk i "" 0) evs))
+                                       (put blk-by-rk rk blk)
+                                       (cons blk blks)
+                                       solid-by-rect)))
+                              (vec evs blk-by-rk blks solid-by-rect)))
+                     (evs1 (at b-tup 0))
+                     (evs2 (if inter0
+                             (cons (make-occev (fxshr (fx+ vx0 vx1) 1) 2 (fxshr (fx+ vy0 vy1) 1)
+                                               (fxshr (fx+ vy0 vy1) 1) rk i "" 0)
+                                   evs1)
+                             evs1))
+                     (cand (make-htmlcand i rk wb vx0 vy0 vx1 vy1 clx0 cly0 clx1 cly1 fidx vy did cid
+                                          inter0 wb-inter se fb0 fb1 fod cab0 cab1 ces)))
+                (html-collect-pass bs (fx+ i 1) n clips nc cpar bclip abs-ao abs-all fixeds nf stickies ns ch
+                                   ctl-by-box js-st scroll-y base-clip (cons cand cands) evs2
+                                   (at b-tup 1) (at b-tup 2) (at b-tup 3)))))))))
+
+  ;; Check whether corner point `(px, py)` with sweep result `top-r` is proven clickable in O(1) without BVH scans.
+  (def- corner-sweep-ok? ((c HtmlCand) (clips (vec w12/PaintClip)) (nc i64) (blk-by-rk (map i64 HtmlBlk))
+                          (px i64) (py i64) (top-r i64)) -> bool
+    (let* ((i (htmlcand-idx c)) (rk (htmlcand-rk c)) (wb (htmlcand-wb c))
+           (did (htmlcand-did c)) (cid (htmlcand-cid c))
+           (rad-ok (or (fx<= (we/webbox-rad-px wb) 1) (fx= (we/webbox-kind wb) 3)))
+           (clip-ok (or (fx= nc 0) (cand-hits-pt? c clips nc px py))))
+      (and (htmlcand-wb-inter c) rad-ok clip-ok
+           (or (fx<= top-r rk)
+               (and (has blk-by-rk top-r)
+                    (let ((bt (get blk-by-rk top-r)))
+                      (and (htmlblk-solid bt) (htmlblk-wb-inter bt) (html-blk-same? bt i did cid))))))))
+
+  ;; Check if candidate `c` can be resolved immediately in O(1) from the center sweep alone (hit or full solid reject).
+  (def- center-resolved-fast? ((c HtmlCand) (clips (vec w12/PaintClip)) (nc i64)
+                               (tops (map i64 i64)) (blk-by-rk (map i64 HtmlBlk))) -> bool
+    (let* ((i (htmlcand-idx c)) (rk (htmlcand-rk c)) (wb (htmlcand-wb c))
+           (vx0 (htmlcand-vx0 c)) (vy0 (htmlcand-vy0 c)) (vx1 (htmlcand-vx1 c)) (vy1 (htmlcand-vy1 c))
+           (cx (fxshr (fx+ vx0 vx1) 1)) (cy (fxshr (fx+ vy0 vy1) 1))
+           (did (htmlcand-did c)) (cid (htmlcand-cid c))
+           (top-r (get-or tops i -1))
+           (rad-ok (or (fx<= (we/webbox-rad-px wb) 1) (fx= (we/webbox-kind wb) 3)))
+           (clip-ok (or (fx= nc 0) (cand-hits-pt? c clips nc cx cy))))
+      (cond
+        ((not (htmlcand-inter0 c)) t)
+        ((and (fx<= top-r rk) (htmlcand-wb-inter c) rad-ok clip-ok) t)
+        ((and (fx> top-r rk) (has blk-by-rk top-r)
+              (let ((bt (get blk-by-rk top-r)))
+                (and (htmlblk-solid bt) (htmlblk-wb-inter bt) (html-blk-same? bt i did cid) rad-ok clip-ok))) t)
+        ((and (fx> top-r rk) (has blk-by-rk top-r)
+              (let ((bt (get blk-by-rk top-r)))
+                (and (htmlblk-solid bt) (not (html-blk-same? bt i did cid)) (fx= nc 0)
+                     (fx<= (htmlblk-x0 bt) vx0) (fx<= (htmlblk-y0 bt) vy0)
+                     (fx>= (htmlblk-x1 bt) vx1) (fx>= (htmlblk-y1 bt) vy1)))) t)
+        (t nil))))
+
+  ;; Collect 4 corner probe events ONLY for candidates unresolved after the center sweep (zero cost on disjoint pages).
+  (def- build-corner-evs ((cands (list HtmlCand)) (clips (vec w12/PaintClip)) (nc i64)
+                          (tops (map i64 i64)) (blk-by-rk (map i64 HtmlBlk)) (acc (list OccEv))) -> (list OccEv)
+    (if (null cands)
+      acc
+      (let ((c (car cands)))
+        (if (center-resolved-fast? c clips nc tops blk-by-rk)
+          (build-corner-evs (cdr cands) clips nc tops blk-by-rk acc)
+          (let* ((i (htmlcand-idx c)) (rk (htmlcand-rk c))
+                 (vx0 (htmlcand-vx0 c)) (vy0 (htmlcand-vy0 c))
+                 (vx1 (fx- (htmlcand-vx1 c) 1)) (vy1 (fx- (htmlcand-vy1 c) 1))
+                 (b (fxshl i 2)))
+            (build-corner-evs (cdr cands) clips nc tops blk-by-rk
+              (cons (make-occev vx0 2 vy0 vy0 rk b "" 0)
+                    (cons (make-occev vx1 2 vy0 vy0 rk (fx+ b 1) "" 0)
+                          (cons (make-occev vx0 2 vy1 vy1 rk (fx+ b 2) "" 0)
+                                (cons (make-occev vx1 2 vy1 vy1 rk (fx+ b 3) "" 0) acc))))))))))
+
+  ;; Try O(1) lazy-sweep corner lookup `(TL, TR, BL, BR)` before invoking BVH residual-strip subtraction.
+  (def- try-corners-from-sweep ((c HtmlCand) (clips (vec w12/PaintClip)) (nc i64)
+                                (ctops (map i64 i64)) (blk-by-rk (map i64 HtmlBlk))) -> (res/Option (pair i64 i64))
+    (let* ((b (fxshl (htmlcand-idx c) 2))
+           (vx0 (htmlcand-vx0 c)) (vy0 (htmlcand-vy0 c))
+           (vx1 (fx- (htmlcand-vx1 c) 1)) (vy1 (fx- (htmlcand-vy1 c) 1)))
+      (cond
+        ((and (has ctops b) (corner-sweep-ok? c clips nc blk-by-rk vx0 vy0 (get ctops b)))
+         (res/Some (cons vx0 vy0)))
+        ((and (has ctops (fx+ b 1)) (corner-sweep-ok? c clips nc blk-by-rk vx1 vy0 (get ctops (fx+ b 1))))
+         (res/Some (cons vx1 vy0)))
+        ((and (has ctops (fx+ b 2)) (corner-sweep-ok? c clips nc blk-by-rk vx0 vy1 (get ctops (fx+ b 2))))
+         (res/Some (cons vx0 vy1)))
+        ((and (has ctops (fx+ b 3)) (corner-sweep-ok? c clips nc blk-by-rk vx1 vy1 (get ctops (fx+ b 3))))
+         (res/Some (cons vx1 vy1)))
+        (t (res/None)))))
+
+  ;; Check whether any candidate requires BVH fallback after center and 4-corner sweeps (lazy BVH trigger).
+  (def- any-needs-bvh? ((cands (list HtmlCand)) (clips (vec w12/PaintClip)) (nc i64)
+                        (tops (map i64 i64)) (ctops (map i64 i64)) (blk-by-rk (map i64 HtmlBlk))) -> bool
+    (if (null cands)
+      nil
+      (let ((c (car cands)))
+        (if (or (center-resolved-fast? c clips nc tops blk-by-rk)
+                (res/some-p (try-corners-from-sweep c clips nc ctops blk-by-rk)))
+          (any-needs-bvh? (cdr cands) clips nc tops ctops blk-by-rk)
+          t))))
+
+  ;; Resolve clickable hit point for one interactive HTML box using O(1) center sweep -> O(1) corner sweep -> SAH BVH residual strips + oracle.
+  ;; Returns `(vec opt-pt rem-work truncated?)`.
+  (def- resolve-one-html-hit ((bs (vec we/WebBox)) (clips (vec w12/PaintClip)) (nc i64)
+                              (c HtmlCand) (tops (map i64 i64)) (ctops (map i64 i64))
+                              (blk-by-rk (map i64 HtmlBlk)) (bvh BvhNode) (work i64))
+      -> (tuple (res/Option (pair i64 i64)) i64 bool)
+    (let* ((i (htmlcand-idx c)) (rk (htmlcand-rk c)) (wb (htmlcand-wb c))
+           (vx0 (htmlcand-vx0 c)) (vy0 (htmlcand-vy0 c)) (vx1 (htmlcand-vx1 c)) (vy1 (htmlcand-vy1 c))
+           (cx (fxshr (fx+ vx0 vx1) 1)) (cy (fxshr (fx+ vy0 vy1) 1))
+           (did (htmlcand-did c)) (cid (htmlcand-cid c))
+           (top-r (get-or tops i -1))
+           (rad-ok (or (fx<= (we/webbox-rad-px wb) 1) (fx= (we/webbox-kind wb) 3)))
+           (clip-ok (or (fx= nc 0) (cand-hits-pt? c clips nc cx cy))))
+      (cond
+        ((and (fx<= top-r rk) (htmlcand-wb-inter c) rad-ok clip-ok)
+         (vec (res/Some (cons -1 -1)) work nil))
+        ((and (fx> top-r rk) (has blk-by-rk top-r)
+              (let ((bt (get blk-by-rk top-r)))
+                (and (htmlblk-solid bt) (htmlblk-wb-inter bt) (html-blk-same? bt i did cid) rad-ok clip-ok)))
+         (vec (res/Some (cons -1 -1)) work nil))
+        ((and (fx> top-r rk) (has blk-by-rk top-r)
+              (let ((bt (get blk-by-rk top-r)))
+                (and (htmlblk-solid bt) (not (html-blk-same? bt i did cid)) (fx= nc 0)
+                     (fx<= (htmlblk-x0 bt) vx0) (fx<= (htmlblk-y0 bt) vy0)
+                     (fx>= (htmlblk-x1 bt) vx1) (fx>= (htmlblk-y1 bt) vy1))))
+         (vec (res/None) work nil))
+        (t
+         (match (try-corners-from-sweep c clips nc ctops blk-by-rk)
+           ((res/Some pt) (vec (res/Some pt) work nil))
+           ((res/None)
+            (if (fx<= work 0)
+              (vec (res/None) 0 t)
+              (let* ((base-st (list (make-irect vx0 vy0 vx1 vy1)))
+                     (st0 (if (and (fx> top-r rk) (has blk-by-rk top-r))
+                            (let ((bt (get blk-by-rk top-r)))
+                              (if (and (htmlblk-solid bt) (not (html-blk-same? bt i did cid)) (fx= nc 0))
+                                (subtract-blk-list base-st (htmlblk-x0 bt) (htmlblk-y0 bt) (htmlblk-x1 bt) (htmlblk-y1 bt) nil 64)
+                                base-st))
+                            base-st))
+                     (bb0 (if (null st0) (vec 0 0 0 0) (strips-bbox st0 1000000 1000000 -1000000 -1000000)))
+                     (sub-r (if (null st0)
+                              (cons nil work)
+                              (subtract-bvh bvh rk i did cid (at bb0 0) (at bb0 1) (at bb0 2) (at bb0 3) st0 work)))
+                     (strips (car sub-r)) (w1 (cdr sub-r)))
+                (cond
+                  ((fx<= w1 0) (vec (res/None) 0 t))
+                  ((null strips) (vec (res/None) w1 nil))
+                  (t
+                   (let* ((bb1 (strips-bbox strips 1000000 1000000 -1000000 -1000000))
+                          (need-ns (or (not rad-ok) (fx> nc 0)
+                                       (bvh-has-nonsolid? bvh rk i did cid (at bb1 0) (at bb1 1) (at bb1 2) (at bb1 3))))
+                          (pr (probe-residual-rects bs clips nc bvh c strips need-ns 16 w1 nil)))
+                     (vec (at pr 0) (at pr 1) (or (at pr 2) (fx<= (at pr 1) 0))))))))))))))
+
+  ;; Pass 2 (O(B)): emit StudioBox list and truncation count from collected HtmlCands and sweep/BVH results.
+  (def- html-emit-cands ((bs (vec we/WebBox)) (clips (vec w12/PaintClip)) (nc i64)
+                         (cands (list HtmlCand)) (tops (map i64 i64)) (ctops (map i64 i64))
+                         (blk-by-rk (map i64 HtmlBlk)) (bvh BvhNode)
+                         (work i64) (trunc-cnt i64) (acc (list lint/StudioBox)))
+      -> (pair (list lint/StudioBox) i64)
+    (if (null cands)
+      (cons (reverse acc) trunc-cnt)
+      (let* ((c (car cands)) (wb (htmlcand-wb c))
+             (hr (if (htmlcand-inter0 c)
+                   (resolve-one-html-hit bs clips nc c tops ctops blk-by-rk bvh work)
+                   (vec (res/None) work nil)))
+             (hpt (at hr 0)) (w1 (at hr 1)) (tr1 (if (at hr 2) (fx+ trunc-cnt 1) trunc-cnt))
+             (inter (res/some-p hpt))
+             (hcx (match hpt ((res/Some p) (car p)) ((res/None) -1)))
+             (hcy (match hpt ((res/Some p) (cdr p)) ((res/None) -1)))
+             (did (htmlcand-did c)) (cid (htmlcand-cid c))
+             (k (cond ((fx> (len cid) 0) cid) ((fx> (len did) 0) did) (t (cat "web_" (str (we/webbox-id wb))))))
+             (bx (we/webbox-x wb)) (bw (we/webbox-w wb)) (bh (we/webbox-h wb))
+             (clx0 (htmlcand-clx0 c)) (cly0 (htmlcand-cly0 c))
+             (clx1 (htmlcand-clx1 c)) (cly1 (htmlcand-cly1 c))
+             (sb (lint/make-studiobox-hit-pt (we/webbox-id wb) (if inter "WEB_LINK" "WEB_BOX") k
+                   (we/webbox-text wb) bx (htmlcand-vy c) bw bh (if (fx>= (htmlcand-fidx c) 0) 10 0)
+                   inter (if inter (we/webbox-id wb) 0) 1
+                   (we/webbox-font-px wb) (we/webbox-fg-rgba wb) (we/webbox-bg-rgba wb)
+                   clx0 cly0 (fx- clx1 clx0) (fx- cly1 cly0) (we/webbox-id wb) nil hcx hcy)))
+        (html-emit-cands bs clips nc (cdr cands) tops ctops blk-by-rk bvh w1 tr1 (cons sb acc)))))
+
+  ;; Filter blocker OPEN/CLOSE events (`kind != 2`) for optional lazy 4-corner sweep.
+  (def- keep-blk-evs ((evs (list OccEv)) (acc (list OccEv))) -> (list OccEv)
+    (if (null evs)
+      acc
+      (let ((e (car evs)))
+        (keep-blk-evs (cdr evs) (if (fx= (occev-kind e) 2) acc (cons e acc))))))
+
+  ;; Extract visible HTML StudioBoxes plus any explicit `HTML_HIT_TRUNCATED` lint warning if frame budget or non-solid search was incomplete.
+  (def extract-html-boxes-and-warns ((pg we/WebPage) (vw i64) (vh i64) (sy i64))
+      -> (pair (list lint/StudioBox) (list lint/LintWarn))
+    (let* ((bs (we/webpage-boxes pg)) (nb (len bs))
+           (clips (wec/webpage-clips pg)) (nc (len clips))
+           (cpar (if (fx> nc 0) (w12/v12-build-clip-parents clips) (i64-vec-make 0 -1)))
+           (bclip (if (fx> nc 0) (w12/v12-build-box-clips clips cpar nb) (i64-vec-make 0 -1)))
+           (fs (wec/webpage-fixeds pg))
+           (ss (wec/webpage-stickies pg))
+           (cs (wec/webpage-controls pg))
+           (cbox (html-ctl-by-box cs 0 (len cs) (map)))
+           (p1 (html-collect-pass bs 0 nb clips nc cpar bclip (wec/webpage-abs-ao pg) (wec/webpage-abs-all pg)
+                                  fs (len fs) ss (len ss) (wec/webpage-content-h pg)
+                                  cbox (we/webpage-js-state pg) sy (r/clip-full vw vh)
+                                  nil nil (map) nil (map)))
+           (cands (at p1 0)) (evs (at p1 1)) (blk-by-rk (at p1 2)) (blks (at p1 3))
+           (tops (run-html-occ-sweep (sort-occevs evs) (map) (map)))
+           (cevs (build-corner-evs cands clips nc tops blk-by-rk nil))
+           (ctops (if (null cevs)
+                    (map)
+                    (run-html-occ-sweep (sort-occevs (append (keep-blk-evs evs nil) cevs)) (map) (map))))
+           (bvh (if (any-needs-bvh? cands clips nc tops ctops blk-by-rk) (bvh-build blks 0) (BvhEmpty)))
+           (em (html-emit-cands bs clips nc cands tops ctops blk-by-rk bvh (HTML-HIT-WORK-BUDGET) 0 nil))
+           (ws (if (fx> (cdr em) 0)
+                 (list (lint/make-lintwarn "HTML_HIT_TRUNCATED" "warn" -1 "html_hit"
+                         (cat "HTML hit-target solver incomplete on " (str (cdr em))
+                              " candidate(s) (budget or non-solid overlay sampling limit)")))
+                 nil)))
+      (cons (car em) ws))))

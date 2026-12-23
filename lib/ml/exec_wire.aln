@@ -288,19 +288,19 @@
   ;; Host buffer marshalling for uploads and downloads
   ;; ---------------------------------------------------------------------------
 
-  ;; Packs f32 lanes directly into byte strings, limiting the number of live per-lane objects.
-  (def- pack-f32-list-bytes ((xs (list any)) (n i64) (words (list str)) (chunks (list str))) -> str
-    (cond
-      ((null xs) (bytes-concat (reverse (cons (bytes-concat (reverse words)) chunks))))
-      ((fx= n 256) (pack-f32-list-bytes xs 0 nil (cons (bytes-concat (reverse words)) chunks)))
-      (t (pack-f32-list-bytes (cdr xs) (fx+ n 1)
-           (cons (bytes-u32 (bc/f32-to-bits (to-f64 (car xs)))) words) chunks))))
+  ;; Packs f32 lanes directly from a list into one pre-sized !strbuf with zero per-lane string/cons allocation.
+  (def- pack-f32-list-sb ((xs (list any)) (sb !strbuf)) -> !strbuf
+    (if (null xs) sb
+      (pack-f32-list-sb (cdr xs) (strbuf-push-u32! sb (bc/f32-to-bits (to-f64 (car xs)))))))
 
-  ;; Converts a list of numeric/bool values to a list of f64.
-  (def- list->f64-list-loop ((xs (list any)) (acc (list f64))) -> (list f64)
-    (if (null xs)
-      (reverse acc)
-      (list->f64-list-loop (cdr xs) (cons (to-f64 (car xs)) acc))))
+  ;; Packs f32 lanes from xs into a single little-endian byte string.
+  (def- pack-f32-list-bytes ((xs (list any)) (n i64)) -> str
+    (strbuf-to-str (pack-f32-list-sb xs (strbuf-new (fxshl n 2)))))
+
+  ;; Copies a list of numeric/bool values directly into an affine !f64-vec.
+  (def- list->f64-vec-loop ((xs (list any)) (v !f64-vec) (i i64)) -> !f64-vec
+    (if (null xs) v
+      (list->f64-vec-loop (cdr xs) (f64-vec-set v i (to-f64 (car xs))) (fx+ i 1))))
 
   ;; Copies a list of i64 into an affine !i32-vec.
   (def- list->i32-vec-loop ((xs (list any)) (v !i32-vec) (i i64)) -> !i32-vec
@@ -366,18 +366,23 @@
       acc
       (bytes->bool-list-loop raw (fx- i 1) (cons (if (fx= (byte raw i) 0) nil t) acc))))
 
-  ;; Packs f32 lanes directly from a contiguous pure-buf pvec into byte strings without intermediate cons lists.
-  ;; Lanes round to nearest even like the list path, so unrounded make-tensor storage uploads exactly.
-  (def- pack-f32-pvec-bytes ((pv any) (i i64) (end i64) (n i64) (words (list str)) (chunks (list str))) -> str
-    (cond
-      ((fx>= i end) (bytes-concat (reverse (cons (bytes-concat (reverse words)) chunks))))
-      ((fx= n 256) (pack-f32-pvec-bytes pv i end 0 nil (cons (bytes-concat (reverse words)) chunks)))
-      (t (pack-f32-pvec-bytes pv (fx+ i 1) end (fx+ n 1)
-           (cons (bytes-u32 (bc/f32-to-bits (pvec-ref pv i))) words) chunks))))
+  ;; Packs f32 lanes directly from a contiguous pure-buf pvec into one pre-sized !strbuf (zero per-lane alloc).
+  (def- pack-f32-pvec-sb ((pv any) (i i64) (end i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i end) sb
+      (let* ((raw (pvec-ref pv i))
+             (x (if (f64p raw) raw (to-f64 raw))))
+        (pack-f32-pvec-sb pv (fx+ i 1) end (strbuf-push-u32! sb (bc/f32-to-bits x))))))
 
-  ;; Builds an f64 list directly from a pure-buf pvec in one reverse pass without to-f64 dispatch.
-  (def- pvec->f64-list-rev ((pv any) (i i64) (acc (list f64))) -> (list f64)
-    (if (fx< i 0) acc (pvec->f64-list-rev pv (fx- i 1) (cons (pvec-ref pv i) acc))))
+  ;; Packs f32 lanes from contiguous pure-buf pvec into a single little-endian byte string.
+  (def- pack-f32-pvec-bytes ((pv any) (end i64)) -> str
+    (strbuf-to-str (pack-f32-pvec-sb pv 0 end (strbuf-new (fxshl end 2)))))
+
+  ;; Copies f64 lanes from a contiguous pure-buf pvec directly into an affine !f64-vec (zero cons list).
+  (def- pvec->f64-vec-loop ((pv any) (i i64) (end i64) (v !f64-vec)) -> !f64-vec
+    (if (fx>= i end) v
+      (let* ((raw (pvec-ref pv i))
+             (x (if (f64p raw) raw (to-f64 raw))))
+        (pvec->f64-vec-loop pv (fx+ i 1) end (f64-vec-set v i x)))))
 
   ;; Copies i32 lanes from a contiguous pure-buf pvec into an affine !i32-vec without intermediate lists.
   (def- pvec->i32-vec-loop ((pv any) (i i64) (end i64) (v !i32-vec)) -> !i32-vec
@@ -397,13 +402,15 @@
       (cadr (ten/tensor-storage tn))
       nil))
 
+  ;; Packs f16 or bf16 values directly into one pre-sized !strbuf with zero per-lane string allocation.
+  (def- pack-half-list-sb ((xs (list any)) (is-bf16 bool) (sb !strbuf)) -> !strbuf
+    (if (null xs) sb
+      (let ((u (if is-bf16 (bc/bf16-to-bits (to-f64 (car xs))) (bc/f16-to-bits (to-f64 (car xs))))))
+        (pack-half-list-sb (cdr xs) is-bf16 (strbuf-push-u16! sb u)))))
+
   ;; Packs f16 or bf16 values into little-endian raw bytes for transport-agnostic upload.
-  (def- pack-half-list-bytes ((xs (list any)) (is-bf16 bool) (acc (list str))) -> str
-    (if (null xs)
-      (bytes-concat (reverse acc))
-      (let* ((u (if is-bf16 (bc/bf16-to-bits (to-f64 (car xs))) (bc/f16-to-bits (to-f64 (car xs)))))
-             (b (cat (bytes-byte (fxand u 255)) (bytes-byte (fxand (fxshr u 8) 255)))))
-        (pack-half-list-bytes (cdr xs) is-bf16 (cons b acc)))))
+  (def- pack-half-list-bytes ((xs (list any)) (n i64) (is-bf16 bool)) -> str
+    (strbuf-to-str (pack-half-list-sb xs is-bf16 (strbuf-new (fxshl n 1)))))
 
   ;; Iterates one dimension of a strided view, accumulating elements in reverse order.
   (def- gather-strided-dim ((v vec)
@@ -481,9 +488,10 @@
              (rh
                (cond
                  ((eq dt 'f32)
-                  (up-bytes 'f32 n (if (null pv) (pack-f32-list-bytes vals 0 nil nil) (pack-f32-pvec-bytes pv 0 n 0 nil nil))))
+                  (up-bytes 'f32 n (if (null pv) (pack-f32-list-bytes vals n) (pack-f32-pvec-bytes pv n))))
                  ((eq dt 'f64)
-                  (up-f64 (f64-vec-from-list (if (null pv) (list->f64-list-loop vals nil) (pvec->f64-list-rev pv (fx- n 1) nil)))))
+                  (let (((v !f64-vec) (f64-vec-make n 0.0)))
+                    (up-f64 (if (null pv) (list->f64-vec-loop vals v 0) (pvec->f64-vec-loop pv 0 n v)))))
                  ((eq dt 'i32)
                   (let (((v !i32-vec) (i32-vec-make n 0)))
                     (up-i32 (if (null pv) (list->i32-vec-loop vals v 0) (pvec->i32-vec-loop pv 0 n v)))))
@@ -496,8 +504,8 @@
                  ((eq dt 'bool)
                   (let (((v !u8-vec) (u8-vec-make n 0)))
                     (up-bytes "bool" n (bool-list->u8-vec-loop vals v 0))))
-                 ((eq dt 'f16) (up-bytes "f16" n (pack-half-list-bytes vals nil nil)))
-                 ((eq dt 'bf16) (up-bytes "bf16" n (pack-half-list-bytes vals t nil)))
+                 ((eq dt 'f16) (up-bytes "f16" n (pack-half-list-bytes vals n nil)))
+                 ((eq dt 'bf16) (up-bytes "bf16" n (pack-half-list-bytes vals n t)))
                  (t (cons 'err (cat ctx ": unsupported dtype: " (dtype-token-str dt)))))))
         (if (eq (car rh) 'err)
           rh

@@ -50,6 +50,10 @@
 
 #include <stddef.h>
 
+#ifndef ALIEN_ML_HAVE_DIST_LLM_LEAVES
+#error "rt_dist_fast.h requires -DALIEN_ML_HAVE_DIST_LLM_LEAVES and rt_dist_llm_leaves.o"
+#endif
+
 #define RT_FX_MAGIC 0x31584641u /* "AFX1" */
 #define RT_FX_HDR 128u
 #define RT_FX_INLINE_DEFAULT 32768u
@@ -95,10 +99,64 @@ typedef struct {
 } RtFxHdr;
 
 _Static_assert(sizeof(DistPreflight) == 32, "DistPreflight wire size");
-_Static_assert(sizeof(RtFxHdr) == RT_FX_HDR && offsetof(RtFxHdr, check) == RT_FX_HDR - 8 &&
+_Static_assert(sizeof(RtFxHdr) == RT_FX_HDR && offsetof(RtFxHdr, magic) == 0 && offsetof(RtFxHdr, rank) == 4 &&
+               offsetof(RtFxHdr, block_cap) == 8 && offsetof(RtFxHdr, flags) == 12 && offsetof(RtFxHdr, pf) == 16 &&
+               offsetof(RtFxHdr, trust_hash) == 48 && offsetof(RtFxHdr, trust_n) == 56 &&
+               offsetof(RtFxHdr, inline_req) == 60 && offsetof(RtFxHdr, trust_req) == 64 &&
                offsetof(RtFxHdr, audit_n) == 68 && offsetof(RtFxHdr, audit_hash) == 72 &&
-               offsetof(RtFxHdr, audit_req) == 80 && offsetof(RtFxHdr, os_bytes) == 88 &&
-               offsetof(RtFxHdr, os_host) == 96 && offsetof(RtFxHdr, os_two) == 104, "RtFxHdr wire layout (the PTX gate / audit kernels hard-code it)");
+               offsetof(RtFxHdr, audit_req) == 80 && offsetof(RtFxHdr, graph_req) == 84 &&
+               offsetof(RtFxHdr, os_bytes) == 88 && offsetof(RtFxHdr, os_tmask) == 92 &&
+               offsetof(RtFxHdr, os_host) == 96 && offsetof(RtFxHdr, os_two) == 104 &&
+               offsetof(RtFxHdr, os_two_pad) == 108 && offsetof(RtFxHdr, pad) == 112 &&
+               offsetof(RtFxHdr, check) == RT_FX_HDR - 8, "RtFxHdr wire layout (PTX & DllmFxHdr)");
+_Static_assert(RT_FX_MAGIC == 0x31584641u && RT_FX_HDR == 128u && RT_FX_INLINE_LIMIT == (1u << 20) &&
+               RT_FX_AUDIT_EVERY == 64u && RT_FX_INLINE_BUDGET == ((size_t)128u << 10) && RT_FX_MIN_BLOCKS == 9 &&
+               RT_FX_FLAG_INLINE == 1u && RT_FX_LANE_AUDIT_LIMIT == (1u << 20) && RT_DIST_MAX_WORLD == 256,
+               "rt_dist_fast constants pinned for DllmFx leaves");
+
+typedef struct {
+    int64_t rank, block_cap, flags, trust_hash, trust_n, inline_req, trust_req, audit_n, audit_hash, audit_req,
+        graph_req, os_bytes_mask, os_host, os_two;
+} DllmFxHdrCfg;
+typedef struct {
+    int64_t w, local_inline_env, check_meta1, has_inl, cur_mode_cap, cur_negotiated, cur_lane_every;
+} DllmFxVerifyCtx;
+typedef struct {
+    int64_t bad_rank, inl_max, tr_max, au_every, gr_ok, os_bytes, os_tmask, os_two, next_mode_cap, reset_lane_cnt,
+        rode, clamped_cap;
+} DllmFxVerifyRes;
+typedef struct {
+    int64_t kind, dt, nbytes, numel, w, rank, root, stride, has_pick, has_hdst;
+} DllmFxPostReq;
+typedef struct {
+    int64_t fn_idx, blocks_x, rows, in_off, cb;
+} DllmFxPostPlan;
+#define FX_F(T, f, o) (offsetof(T, f) == (o))
+_Static_assert(sizeof(DllmFxHdrCfg) == 112 && FX_F(DllmFxHdrCfg, rank, 0) && FX_F(DllmFxHdrCfg, os_two, 104) &&
+               sizeof(DllmFxVerifyCtx) == 56 && FX_F(DllmFxVerifyCtx, w, 0) && FX_F(DllmFxVerifyCtx, cur_lane_every, 48) &&
+               sizeof(DllmFxVerifyRes) == 96 && FX_F(DllmFxVerifyRes, bad_rank, 0) && FX_F(DllmFxVerifyRes, inl_max, 8) &&
+               FX_F(DllmFxVerifyRes, tr_max, 16) && FX_F(DllmFxVerifyRes, au_every, 24) && FX_F(DllmFxVerifyRes, gr_ok, 32) &&
+               FX_F(DllmFxVerifyRes, os_bytes, 40) && FX_F(DllmFxVerifyRes, os_tmask, 48) && FX_F(DllmFxVerifyRes, os_two, 56) &&
+               FX_F(DllmFxVerifyRes, next_mode_cap, 64) && FX_F(DllmFxVerifyRes, reset_lane_cnt, 72) &&
+               FX_F(DllmFxVerifyRes, rode, 80) && FX_F(DllmFxVerifyRes, clamped_cap, 88) &&
+               sizeof(DllmFxPostReq) == 80 && FX_F(DllmFxPostReq, kind, 0) && FX_F(DllmFxPostReq, has_hdst, 72) &&
+               sizeof(DllmFxPostPlan) == 40 && FX_F(DllmFxPostPlan, fn_idx, 0) && FX_F(DllmFxPostPlan, blocks_x, 8) &&
+               FX_F(DllmFxPostPlan, rows, 16) && FX_F(DllmFxPostPlan, in_off, 24) && FX_F(DllmFxPostPlan, cb, 32),
+               "DllmFx ABI pin");
+#undef FX_F
+
+extern int64_t dllm_as_fx_fnv(const uint8_t *buf, int64_t len, int64_t seed);
+extern int64_t dllm_as_fx_parse_env_u32(const uint8_t *s, int64_t len, int64_t dflt, int64_t maxv);
+extern int64_t dllm_as_fx_inline_eligible(const uint8_t *pf, int64_t len, int64_t w, int64_t inline_max);
+extern int64_t dllm_as_fx_trusted_ok(const uint8_t *pf, int64_t len, int64_t w, int64_t trust_cap, int64_t trust_n,
+                                     int64_t force_ver);
+extern int64_t dllm_as_fx_buf_need(int64_t w, int64_t inline_env);
+extern int64_t dllm_as_fx_build_hdr(uint8_t *dst, int64_t dlen, const uint8_t *pf, int64_t plen, const uint8_t *cfg,
+                                    int64_t clen);
+extern int64_t dllm_as_fx_post_plan(const uint8_t *req, int64_t rlen, uint8_t *out, int64_t olen);
+extern int64_t dllm_as_fx_verify_exchange(const uint8_t *all, int64_t alen, const uint8_t *loc, int64_t llen,
+                                          const uint8_t *ctx, int64_t clen, uint8_t *out_numels, int64_t onlen,
+                                          uint8_t *out, int64_t olen);
 
 /* Driver CUDA_MEMCPY2D (cuda.h layout; CUmemorytype is a 4-byte enum). */
 typedef struct {
@@ -125,6 +183,8 @@ typedef struct {
 #define RT_FX_KIND_ALLTOALL 2  /* chunk pick: chunk `rank` of every block, in rank order */
 #define RT_FX_KIND_ALLGATHER 3 /* chunk pick: every block's whole payload, in rank order (equal counts) */
 #define RT_FX_KIND_BROADCAST 4 /* chunk pick: the root block's payload (only the root stages one) */
+_Static_assert(RT_FX_KIND_ALLREDUCE == 1 && RT_FX_KIND_ALLTOALL == 2 && RT_FX_KIND_ALLGATHER == 3 &&
+               RT_FX_KIND_BROADCAST == 4, "RT_FX_KIND constants pinned");
 typedef struct {
     int kind;              /* RT_FX_KIND_* */
     CUdeviceptr src;       /* payload source (copied into this rank's send block; unused off-root for broadcast) */
@@ -221,31 +281,12 @@ static int64_t rt_fx_now_ns(void) {
 
 static uint32_t rt_fx_env_u32(const char *name, uint32_t dflt, uint32_t maxv) {
     const char *v = getenv(name);
-    if (!v || !*v || v[0] == '-' || v[0] == '+') return dflt;
-    char *end = NULL;
-    unsigned long long x = strtoull(v, &end, 10);
-    if (!end || *end != '\0') return dflt;
-    return x > maxv ? maxv : (uint32_t)x;
-}
-
-/* W5 two-shot negotiation over the gathered headers: off unless every rank asks for it and the host transport is
- * common to all, else the largest minimum (identical on every rank: the same records). */
-static uint32_t rt_fx_fold_two(const RtFxHdr *all, int W, uint32_t os_min, uint32_t os_mask) {
-    uint32_t two = 0;
-    for (int j = 0; j < W; ++j) {
-        if (all[j].os_two == 0) return 0u;
-        if (all[j].os_two > two) two = all[j].os_two;
-    }
-    return (os_min && (os_mask & 1u /* RT_OS_T_HOST */)) ? two : 0u;
+    if (!v || !*v) return dflt;
+    return (uint32_t)dllm_as_fx_parse_env_u32((const uint8_t *)v, (int64_t)strlen(v), (int64_t)dflt, (int64_t)maxv);
 }
 
 static uint64_t rt_fx_fnv(const void *p, size_t n, uint64_t h) {
-    const uint8_t *b = (const uint8_t *)p;
-    for (size_t i = 0; i < n; ++i) {
-        h ^= b[i];
-        h *= 1099511628211ULL;
-    }
-    return h;
+    return (uint64_t)dllm_as_fx_fnv((const uint8_t *)p, (int64_t)n, (int64_t)h);
 }
 
 /* -------------------------------------------------------------------------
@@ -357,8 +398,9 @@ static bool rt_fx_ensure_buffers(RtState *st, int W, char *errcode, char *errbuf
         if (!p) return rt_dist_errf(errcode, errbuf, errsz, "ERR_OOM", "schedule exchange header staging allocation failed");
         g_fx.hbuf = (uint8_t *)p;
     }
-    int blocks = (W + 1 > RT_FX_MIN_BLOCKS) ? W + 1 : RT_FX_MIN_BLOCKS;
-    size_t need = (size_t)blocks * (RT_FX_HDR + (size_t)g_fx.inline_env);
+    int64_t need_i = dllm_as_fx_buf_need((int64_t)W, (int64_t)g_fx.inline_env);
+    if (need_i < 0) return rt_dist_errf(errcode, errbuf, errsz, "ERR_OOM", "invalid schedule exchange buffer geometry");
+    size_t need = (size_t)need_i;
     if (g_fx.dbuf && g_fx.dbuf_bytes >= need) return true;
     if (g_fx.dbuf) {
         /* cuMemFree implicitly synchronizes the device and could block behind an async comm kernel a
@@ -445,168 +487,85 @@ static void rt_fx_shutdown(RtState *st) {
     g_fx.mod_tried = false;
 }
 
-/* -------------------------------------------------------------------------
- * Agreed group policy (pure functions of verified records and agreed state)
- * ------------------------------------------------------------------------- */
-
-/* Payload bytes described by a schedule record (saturating; 0 for poisoned records). */
-static size_t rt_fx_pf_bytes(const DistPreflight *p) {
-    if (p->op_code < 0 || p->meta1 <= 0 || p->meta2 < 0) return 0;
-    size_t es = rt_dtype_size((RtDtype)p->meta2);
-    size_t b = 0;
-    if (__builtin_mul_overflow((size_t)p->meta1, es, &b)) return SIZE_MAX;
-    return b;
-}
-
-/* True iff the collective described by p can carry its payload inside an exchange block of at most
- * inline_max bytes (W ranks). The payload of one block is pf_bytes(p) for every inline op: the all-reduce /
- * all-to-all input, this rank's all-gather input (meta1 is per rank), or the broadcast tensor (it rides in
- * the root's block only, but every rank's record carries the same count). */
+/* Agreed group policy delegated to freestanding Typed Alien-S leaves (rt_dist_llm_leaves.aln). */
 static bool rt_fx_inline_eligible(const DistPreflight *p, int W, uint32_t inline_max) {
-    /* An agreed limit of 0 means no inline at all, even for 0-byte payloads: a rank advertising 0
-     * (ALIEN_ML_DIST_INLINE_BYTES=0, or no module) never loads the kernels the inline paths need, so a
-     * 0-byte "inline" decision would depend on rank-local module state (review-1 LOW-1). With a limit > 0
-     * every rank advertised a loaded module (rt_fx_inline_req), which stays loaded until teardown. */
-    if (inline_max == 0) return false;
-    if (p->op_code < 0 || p->meta1 < 0 || rt_fx_pf_bytes(p) > (size_t)inline_max) return false;
-    ncclDataType_t ndt;
-    if (p->op_code == 1) {
-        RtDtype dt = (RtDtype)p->meta2;
-        bool dt_ok = dt == DT_F32 || dt == DT_F64 || dt == DT_F16 || dt == DT_BF16 || dt == DT_I32 || dt == DT_I64;
-        return dt_ok && p->meta3 >= 0 && p->meta3 <= 2;
-    }
-    if (p->op_code == 7) {
-        return W > 0 && (p->meta1 % W) == 0 && rt_dtype_to_nccl((RtDtype)p->meta2, &ndt);
-    }
-    if (p->op_code == 2) return rt_dtype_to_nccl((RtDtype)p->meta2, &ndt);
-    if (p->op_code == 4) return p->meta3 >= 0 && p->meta3 < W && rt_dtype_to_nccl((RtDtype)p->meta2, &ndt);
-    return false;
+    return dllm_as_fx_inline_eligible((const uint8_t *)p, (int64_t)sizeof(*p), (int64_t)W, (int64_t)inline_max) == 1;
 }
 
-static uint32_t rt_fx_round_cap(size_t b, uint32_t limit) {
-    size_t r = (b + 255u) & ~(size_t)255u;
-    return r > limit ? limit : (uint32_t)r;
-}
-
-/* Trusted path admission for a locally known schedule record. */
-/* C5 (review L2): set by a verb that relies on reject-together across several collectives inside one RPC
- * (MOE_EP_FORWARD): its collectives never take the opt-in trusted path, so a rank that failed locally can always
- * join their exchange poisoned. Identical on every rank (the verb sets it for its whole run), so the trusted vs
- * verified decision stays agreed. */
+/* C5 (review L2): set by verbs requiring reject-together across multiple collectives in one RPC
+ * (MOE_EP_FORWARD) so every rank skips the trusted path and can join the exchange poisoned. */
 static bool g_fx_force_verified;
 
 static bool rt_fx_trusted_ok(const RtDistGroup *pg, const DistPreflight *p) {
-    if (g_fx_force_verified) return false;
-    if (pg->fx_trust_cap == 0 || pg->fx_trust_n >= RT_FX_AUDIT_EVERY || pg->world_size <= 1) return false;
-    if (p->op_code != 1 && p->op_code != 7) return false;
-    if (p->op_code == 7 && (p->meta1 % pg->world_size) != 0) return false;
-    return rt_fx_pf_bytes(p) <= (size_t)pg->fx_trust_cap;
+    return dllm_as_fx_trusted_ok((const uint8_t *)p, (int64_t)sizeof(*p), (int64_t)pg->world_size,
+                                 (int64_t)pg->fx_trust_cap, (int64_t)pg->fx_trust_n,
+                                 g_fx_force_verified ? 1 : 0) == 1;
 }
 
-/* Folds a trusted collective's record into the group's running audit hash. */
+/* Folds a trusted collective's schedule record into the group's running audit hash. */
 static void rt_fx_trust_note(RtDistGroup *pg, const DistPreflight *p) {
     uint64_t h = pg->fx_trust_hash ? pg->fx_trust_hash : 1469598103934665603ULL;
     pg->fx_trust_hash = rt_fx_fnv(p, sizeof(*p), h);
     pg->fx_trust_n++;
 }
 
-/* -------------------------------------------------------------------------
- * The exchange
- * ------------------------------------------------------------------------- */
-
 static void rt_fx_fail(RtDistGroup *pg, bool abort_group, char *errcode, const char *code) {
     if (abort_group) rt_dist_abort_group(pg);
     strcpy(errcode, code);
 }
 
-/* Enqueues the post-op reading the gathered blocks: the inline reduce kernel or chunk pick, and/or the
- * header write-back into mapped host memory (hdst != 0). With inl == NULL only the headers are copied.
- * Falls back to driver copies when the kernels are unavailable (hdst is then 0). */
+/* Enqueues the post-op consuming gathered blocks (inline reduce/pick kernel, header write-back, or driver-copy fallback). */
 static bool rt_fx_post_op(RtState *st, const RtFxInline *inl, CUdeviceptr recv, size_t stride, int W, int rank,
                           CUdeviceptr hdst, CUstream stream) {
+    DllmFxPostReq req = { inl ? inl->kind : 0, inl ? (int64_t)inl->dt : 0, inl ? (int64_t)inl->nbytes : 0,
+                          inl ? inl->numel : 0, W, rank, inl ? inl->root : 0, (int64_t)stride,
+                          g_fx.fn_pick ? 1 : 0, hdst != 0 ? 1 : 0 };
+    DllmFxPostPlan pl = {0};
+    if (dllm_as_fx_post_plan((const uint8_t *)&req, (int64_t)sizeof(req), (uint8_t *)&pl, (int64_t)sizeof(pl)) != 0)
+        return false;
+    if (pl.fn_idx == 7) return true;
     uint64_t stride64 = (uint64_t)stride;
     uint32_t w = (uint32_t)W, rank32 = (uint32_t)rank;
-    CUdeviceptr hsrc = recv;
-    if (inl && inl->kind == 1) {
-        CUfunction fn = NULL;
-        uint32_t flag = 0;
-        switch (inl->dt) {
-            case DT_F32: fn = g_fx.fn_f32; break;
-            case DT_F64: fn = g_fx.fn_f64; break;
-            case DT_F16: fn = g_fx.fn_half; break;
-            case DT_BF16: fn = g_fx.fn_half; flag = 1; break;
-            case DT_I32: fn = g_fx.fn_i32; break;
-            case DT_I64: fn = g_fx.fn_i64; break;
-            default: return false;
-        }
+    CUdeviceptr hsrc = recv, in = recv + (CUdeviceptr)pl.in_off, out = inl ? inl->dst : 0;
+    if (pl.fn_idx >= 0 && pl.fn_idx <= 5) {
+        CUfunction fns[6] = { g_fx.fn_f32, g_fx.fn_f64, g_fx.fn_half, g_fx.fn_half, g_fx.fn_i32, g_fx.fn_i64 };
+        CUfunction fn = fns[pl.fn_idx];
         if (!fn) return false;
-        if (inl->numel <= 0 && hdst == 0) return true;
-        CUdeviceptr out = inl->dst, in = recv + RT_FX_HDR;
+        if (pl.blocks_x == 0) return true;
         uint64_t n = inl->numel > 0 ? (uint64_t)inl->numel : 0;
-        uint32_t op = (uint32_t)inl->red_op;
+        uint32_t op = (uint32_t)inl->red_op, flag = pl.fn_idx == 3 ? 1u : 0u;
         double scale = 1.0 / (double)W;
         void *params[11] = { &out, &in, &stride64, &w, &n, &op, &flag, &scale, &hsrc, &hdst, &rank32 };
-        uint64_t blocks = (n + 255u) / 256u;
-        if (blocks < 1u) blocks = 1u;
-        if (blocks > 1024u) blocks = 1024u;
-        if (st->cu.cuLaunchKernel(fn, (unsigned int)blocks, 1u, 1u, 256u, 1u, 1u, 0, stream, params, NULL) != CUDA_SUCCESS) {
+        if (st->cu.cuLaunchKernel(fn, (unsigned int)pl.blocks_x, 1u, 1u, 256u, 1u, 1u, 0, stream, params, NULL) != CUDA_SUCCESS)
             return false;
-        }
         st->cuda_launches++;
         return true;
     }
-    /* Chunk pick (alien_fx_pick: block (x, j) copies cb bytes of gathered block j, read at `in` + j * stride,
-     * to out + j * cb, behind the device verdict gate). All-to-all: chunk `rank` of every block, in rank
-     * order. All-gather: every block's whole payload, in rank order. Broadcast: one row, the root block's
-     * payload. Header-only: cb 0. */
-    uint64_t cb = 0;
-    CUdeviceptr in = recv + RT_FX_HDR;
-    unsigned int rows = (unsigned int)W;
-    if (inl && inl->kind == RT_FX_KIND_ALLTOALL) {
-        cb = (uint64_t)(inl->nbytes / (size_t)W);
-        in += (CUdeviceptr)(cb * (uint64_t)rank);
-    } else if (inl && inl->kind == RT_FX_KIND_ALLGATHER) {
-        cb = (uint64_t)inl->nbytes;
-    } else if (inl && inl->kind == RT_FX_KIND_BROADCAST) {
-        cb = (uint64_t)inl->nbytes;
-        in += (CUdeviceptr)((uint64_t)stride * (uint64_t)inl->root);
-        rows = 1u;
-    }
-    if (g_fx.fn_pick && (cb > 0 || hdst != 0)) {
-        CUdeviceptr out = inl ? inl->dst : 0;
+    uint64_t cb = (uint64_t)pl.cb;
+    if (pl.fn_idx == 6) {
         void *params[8] = { &out, &in, &stride64, &w, &cb, &hsrc, &hdst, &rank32 };
-        uint64_t bx = (cb + 1023u) / 1024u;
-        if (bx < 1u) bx = 1u;
-        if (bx > 64u) bx = 64u;
-        if (st->cu.cuLaunchKernel(g_fx.fn_pick, (unsigned int)bx, rows, 1u, 256u, 1u, 1u, 0, stream, params,
-                                  NULL) != CUDA_SUCCESS) {
-            return false;
-        }
+        if (st->cu.cuLaunchKernel(g_fx.fn_pick, (unsigned int)pl.blocks_x, (unsigned int)pl.rows, 1u, 256u, 1u, 1u, 0,
+                                  stream, params, NULL) != CUDA_SUCCESS) return false;
         st->cuda_launches++;
         return true;
     }
-    if (cb == 0) return true;
-    /* Driver-copy fallback (no verdict gate): only the all-to-all may get here, and only without the module,
-     * in which case every rank advertises a zero inline limit (rt_fx_inline_req) and nothing rides inline. */
-    if (inl->kind != RT_FX_KIND_ALLTOALL) return false;
+    /* Driver-copy fallback (no verdict gate): only all-to-all without module reaches here,
+     * where every rank advertises a zero inline limit (rt_fx_inline_req) and nothing rides inline. */
     if (g_fx.cuMemcpy2DAsync) {
-        RtFxMemcpy2D c;
-        memset(&c, 0, sizeof(c));
+        RtFxMemcpy2D c = {0};
         c.srcMemoryType = RT_FX_MEM_DEVICE;
-        c.srcDevice = recv + RT_FX_HDR + (CUdeviceptr)(cb * (uint64_t)rank);
+        c.srcDevice = in;
         c.srcPitch = stride;
         c.dstMemoryType = RT_FX_MEM_DEVICE;
-        c.dstDevice = inl->dst;
+        c.dstDevice = out;
         c.dstPitch = (size_t)cb;
         c.WidthInBytes = (size_t)cb;
         c.Height = (size_t)W;
         return g_fx.cuMemcpy2DAsync(&c, stream) == CUDA_SUCCESS;
     }
-    for (int j = 0; j < W; ++j) {
-        if (st->cu.cuMemcpyDtoDAsync_v2(inl->dst + (CUdeviceptr)(cb * (uint64_t)j),
-                                        recv + stride * (size_t)j + RT_FX_HDR + (CUdeviceptr)(cb * (uint64_t)rank),
-                                        (size_t)cb, stream) != CUDA_SUCCESS) return false;
-    }
+    for (int j = 0; j < W; ++j)
+        if (st->cu.cuMemcpyDtoDAsync_v2(out + (CUdeviceptr)(cb * (uint64_t)j), in + stride * (size_t)j, (size_t)cb,
+                                        stream) != CUDA_SUCCESS) return false;
     return true;
 }
 
@@ -649,25 +608,17 @@ static bool rt_fx_exchange(RtState *st, RtDistGroup *pg, const DistPreflight *lo
     CUdeviceptr dsend = g_fx.dbuf, drecv = g_fx.dbuf + stride;
     RtFxHdr *hs = (RtFxHdr *)g_fx.hbuf;
     uint8_t *hr = g_fx.hbuf + RT_FX_HDR;
-    memset(hs, 0, sizeof(*hs));
-    hs->magic = RT_FX_MAGIC;
-    hs->rank = pg->rank;
-    hs->block_cap = cap;
-    hs->flags = inl ? RT_FX_FLAG_INLINE : 0u;
-    hs->pf = *local;
-    hs->trust_hash = pg->fx_trust_hash;
-    hs->trust_n = pg->fx_trust_n;
-    hs->inline_req = rt_fx_inline_req(st);
-    hs->trust_req = g_fx.trust_env;
-    hs->audit_n = pg->fx_audit_n;
-    hs->audit_hash = pg->fx_audit_hash;
-    hs->audit_req = g_fx.audit_env;
-    hs->graph_req = rt_dist_graph_req(st, pg);
-    hs->os_bytes = rt_os_req_bytes(st, pg);
-    hs->os_tmask = rt_os_req_mask(st, pg);
-    hs->os_host = rt_os_host(st);
-    hs->os_two = rt_os_req_two(st, pg);
-    hs->check = rt_fx_fnv(hs, offsetof(RtFxHdr, check), 1469598103934665603ULL);
+    DllmFxHdrCfg hcfg = { pg->rank, cap, inl ? RT_FX_FLAG_INLINE : 0u, (int64_t)pg->fx_trust_hash, pg->fx_trust_n,
+                          rt_fx_inline_req(st), g_fx.trust_env, pg->fx_audit_n, (int64_t)pg->fx_audit_hash,
+                          g_fx.audit_env, rt_dist_graph_req(st, pg),
+                          (int64_t)((uint64_t)rt_os_req_bytes(st, pg) | ((uint64_t)rt_os_req_mask(st, pg) << 32)),
+                          (int64_t)rt_os_host(st), rt_os_req_two(st, pg) };
+    if (dllm_as_fx_build_hdr((uint8_t *)hs, (int64_t)sizeof(*hs), (const uint8_t *)local, (int64_t)sizeof(*local),
+                             (const uint8_t *)&hcfg, (int64_t)sizeof(hcfg)) != 0) {
+        rt_fx_fail(pg, true, errcode, "ERR_INTERNAL");
+        snprintf(errbuf, errsz, "schedule exchange header build failed");
+        return false;
+    }
 
     /* Kernel path (3 stream ops: stage, all-gather, post with header write-back into mapped memory)
      * when the module and a mapped staging buffer exist; driver copies otherwise (5 ops). */
@@ -740,109 +691,63 @@ static bool rt_fx_exchange(RtState *st, RtDistGroup *pg, const DistPreflight *lo
     if (inl) g_fx.n_inline++;
     else g_fx.n_hdr++;
 
-    /* Verify: 1) every block is a well-formed header from rank j issued with the agreed capacity. */
     const RtFxHdr *all = (const RtFxHdr *)hr;
-    for (int j = 0; j < W; ++j) {
-        const RtFxHdr *h = &all[j];
-        if (h->magic != RT_FX_MAGIC || h->rank != j || h->block_cap != cap ||
-            h->check != rt_fx_fnv(h, offsetof(RtFxHdr, check), 1469598103934665603ULL)) {
-            rt_dist_abort_group_consistent(pg);
-            strcpy(errcode, "ERR_DIST_SCHEDULE_MISMATCH");
-            snprintf(errbuf, errsz, "schedule exchange block from rank %d is malformed (magic %#x, rank %d, block %u vs %u); "
-                     "mixed daemon versions or ALIEN_ML_DIST_FAST_EXCHANGE differs across ranks", j, h->magic, h->rank,
-                     h->block_cap, cap);
-            return false;
-        }
+    DllmFxVerifyCtx vctx = { W, g_fx.inline_env, check_meta1 ? 1 : 0, inl != NULL ? 1 : 0, pg->fx_mode_cap,
+                             pg->fx_negotiated ? 1 : 0, pg->fx_lane_every };
+    DllmFxVerifyRes vres = {0};
+    int64_t vrc = dllm_as_fx_verify_exchange(hr, (int64_t)((size_t)W * RT_FX_HDR), (const uint8_t *)hs,
+                                             (int64_t)sizeof(*hs), (const uint8_t *)&vctx, (int64_t)sizeof(vctx),
+                                             (uint8_t *)out_numels, out_numels ? (int64_t)((size_t)W * sizeof(int64_t)) : 0,
+                                             (uint8_t *)&vres, (int64_t)sizeof(vres));
+    if (vrc < 0 || vrc == 1 || vrc == 2 || vrc == 3) {
+        rt_dist_abort_group_consistent(pg);
+        if (vrc < 0)
+            return rt_dist_errf(errcode, errbuf, errsz, "ERR_INTERNAL", "schedule exchange verification failed");
+        int j = (int)vres.bad_rank;
+        if (vrc == 1) return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_SCHEDULE_MISMATCH",
+            "schedule exchange block from rank %d is malformed (magic %#x, rank %d, block %u vs %u); mixed daemon versions or ALIEN_ML_DIST_FAST_EXCHANGE differs across ranks",
+            j, all[j].magic, all[j].rank, all[j].block_cap, cap);
+        if (vrc == 2) return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_SCHEDULE_MISMATCH",
+            "trusted fast-path schedule diverged: rank %d ran %u trusted collectives (hash %016" PRIx64 ") vs %u (%016" PRIx64 ") here since the last verified exchange",
+            j, all[j].trust_n, all[j].trust_hash, pg->fx_trust_n, pg->fx_trust_hash);
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_SCHEDULE_MISMATCH",
+            "async collective schedule diverged: rank %d enqueued %u async collectives (hash %016" PRIx64 ") vs %u (%016" PRIx64 ") here since the last verified exchange on group %d",
+            j, all[j].audit_n, all[j].audit_hash, pg->fx_audit_n, pg->fx_audit_hash, pg->pg_id);
     }
-    /* 2) the trusted collectives and (C3) the async collectives since the last exchange were identical
-     * everywhere: both are folded in per-rank program order, so equal schedules give equal records. */
-    for (int j = 0; j < W; ++j) {
-        if (all[j].trust_n != pg->fx_trust_n || all[j].trust_hash != pg->fx_trust_hash) {
-            rt_dist_abort_group_consistent(pg);
-            return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_SCHEDULE_MISMATCH", "trusted fast-path schedule diverged: rank %d ran %u trusted collectives (hash %016" PRIx64 ") vs %u (%016" PRIx64 ") here since the last verified exchange", j, all[j].trust_n, all[j].trust_hash, pg->fx_trust_n, pg->fx_trust_hash);
-        }
-    }
-    for (int j = 0; j < W; ++j) {
-        if (all[j].audit_n != pg->fx_audit_n || all[j].audit_hash != pg->fx_audit_hash) {
-            rt_dist_abort_group_consistent(pg);
-            return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_SCHEDULE_MISMATCH", "async collective schedule diverged: rank %d enqueued %u async collectives (hash %016" PRIx64 ") vs %u (%016" PRIx64 ") here since the last verified exchange on group %d", j, all[j].audit_n, all[j].audit_hash, pg->fx_audit_n, pg->fx_audit_hash, pg->pg_id);
-        }
-    }
-    /* Negotiated limits (identical on every rank: same records). */
-    uint32_t inl_max = UINT32_MAX, tr_max = UINT32_MAX, au_every = UINT32_MAX, gr_min = UINT32_MAX;
-    for (int j = 0; j < W; ++j) {
-        if (all[j].inline_req < inl_max) inl_max = all[j].inline_req;
-        if (all[j].trust_req < tr_max) tr_max = all[j].trust_req;
-        if (all[j].audit_req < au_every) au_every = all[j].audit_req;
-        if (all[j].graph_req < gr_min) gr_min = all[j].graph_req;
-    }
-    pg->fx_graph_ok = gr_min ? 1u : 0u;
-    /* C4 one-shot: minimum threshold, transport intersection, and every rank on one host (else off). */
-    uint32_t os_min = UINT32_MAX, os_mask = UINT32_MAX;
-    for (int j = 0; j < W; ++j) {
-        if (all[j].os_bytes < os_min) os_min = all[j].os_bytes;
-        os_mask &= all[j].os_tmask;
-        if (all[j].os_host == 0 || all[j].os_host != all[0].os_host) os_min = 0;
-    }
-    pg->fx_os_bytes = os_min;
-    pg->fx_os_tmask = os_min ? os_mask : 0u; /* 0 = no common transport (the channel needs both non-zero) */
-    pg->fx_os_two = rt_fx_fold_two(all, W, os_min, os_mask);
-    if (inl_max > g_fx.inline_env) inl_max = g_fx.inline_env; /* defensive: never above local capacity */
-    /* Inline traffic is W x payload: cap it at RT_FX_INLINE_BUDGET / W (32 KiB at W = 4), and keep the
-     * block stride 256-aligned whatever a peer advertised (review L4 / L6). */
-    if ((size_t)inl_max > RT_FX_INLINE_BUDGET / (size_t)W) inl_max = (uint32_t)(RT_FX_INLINE_BUDGET / (size_t)W);
-    inl_max &= ~255u;
-    pg->fx_inline_max = inl_max;
-    pg->fx_trust_cap = tr_max;
+    pg->fx_graph_ok = (uint32_t)vres.gr_ok;
+    pg->fx_os_bytes = (uint32_t)vres.os_bytes;
+    pg->fx_os_tmask = (uint32_t)vres.os_tmask;
+    pg->fx_os_two = (uint32_t)vres.os_two;
+    pg->fx_inline_max = (uint32_t)vres.inl_max;
+    pg->fx_trust_cap = (uint32_t)vres.tr_max;
     pg->fx_trust_n = 0;
     pg->fx_trust_hash = 0;
     pg->fx_audit_n = 0;
     pg->fx_audit_hash = 0;
-    if (au_every > RT_FX_LANE_AUDIT_LIMIT) au_every = RT_FX_LANE_AUDIT_LIMIT;
-    if (!pg->fx_negotiated || pg->fx_lane_every != au_every) {
-        pg->fx_lane_every = au_every;
-        pg->fx_lane_cnt = 0; /* restart the lane-audit countdown at the same program point everywhere */
+    if (vres.reset_lane_cnt) {
+        pg->fx_lane_every = (uint32_t)vres.au_every;
+        pg->fx_lane_cnt = 0;
     }
     pg->fx_negotiated = true;
-    if (pg->fx_mode_cap > inl_max) pg->fx_mode_cap = inl_max;
-    /* 3) a rank that rejected locally joined with a poisoned record: fail together, group healthy. */
-    for (int j = 0; j < W; ++j) {
-        if (all[j].pf.op_code < 0) {
-            strcpy(errcode, "ERR_DIST_PEER_REJECTED");
-            snprintf(errbuf, errsz, "rank %d rejected collective seq=%" PRId64 " locally (bad argument or "
-                     "local failure); group stays healthy", j, all[j].pf.seq_num);
-            return false;
-        }
+    pg->fx_mode_cap = (uint32_t)vres.clamped_cap;
+    if (vrc == 4) {
+        int j = (int)vres.bad_rank;
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_PEER_REJECTED",
+            "rank %d rejected collective seq=%" PRId64 " locally (bad argument or local failure); group stays healthy",
+            j, all[j].pf.seq_num);
     }
-    /* 4) identical schedules (C1 rules) and identical inline decisions. An all-gather may legitimately
-     * have per-rank counts (check_meta1 false) and hence per-rank inline decisions: its result rode only
-     * when every rank rode with the same count, a pure function of the gathered headers (see *rode). */
-    const bool per_rank_counts = local->op_code == 2;
-    size_t max_b = 0;
-    bool all_elig = true, all_rode = true;
-    for (int j = 0; j < W; ++j) {
+    if (vrc == 5) {
+        int j = (int)vres.bad_rank;
         const DistPreflight *p = &all[j].pf;
-        if (p->pg_id != local->pg_id || p->seq_num != local->seq_num || p->op_code != local->op_code ||
-            p->meta2 != local->meta2 || p->meta3 != local->meta3 || p->meta1 < 0 ||
-            (check_meta1 && p->meta1 != local->meta1) || (!per_rank_counts && all[j].flags != hs->flags)) {
-            rt_dist_abort_group_consistent(pg);
-            return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_SCHEDULE_MISMATCH", "collective schedule mismatch with rank %d (seq=%" PRId64 " vs %" PRId64 ", op=%d vs %d, numel=%" PRId64 " vs %" PRId64 ", dtype=%d vs %d, arg=%d vs %d)", j, local->seq_num, p->seq_num, local->op_code, p->op_code, local->meta1, p->meta1, local->meta2, p->meta2, local->meta3, p->meta3);
-        }
-        size_t b = rt_fx_pf_bytes(p);
-        if (b > max_b) max_b = b;
-        if (!rt_fx_inline_eligible(p, W, inl_max)) all_elig = false;
-        if (all[j].flags != RT_FX_FLAG_INLINE || p->meta1 != local->meta1) all_rode = false;
-        if (out_numels) out_numels[j] = p->meta1;
+        rt_dist_abort_group_consistent(pg);
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_SCHEDULE_MISMATCH",
+            "collective schedule mismatch with rank %d (seq=%" PRId64 " vs %" PRId64 ", op=%d vs %d, numel=%" PRId64 " vs %" PRId64 ", dtype=%d vs %d, arg=%d vs %d)",
+            j, local->seq_num, p->seq_num, local->op_code, p->op_code, local->meta1, p->meta1, local->meta2, p->meta2, local->meta3, p->meta3);
     }
-    if (rode) *rode = inl != NULL && (!per_rank_counts || all_rode);
-    /* Next block capacity (agreed: a function of the verified records only, never of this rank's own record,
-     * which for an all-gather may differ from its peers'): the largest payload of this collective when every
-     * record could ride inline, header-only after one too large to ever ride inline, unchanged otherwise
-     * (barriers, reduce-scatters). */
-    if (all_elig) pg->fx_mode_cap = rt_fx_round_cap(max_b, inl_max);
-    else if (max_b > (size_t)inl_max) pg->fx_mode_cap = 0;
-    /* C4: first verified exchange that allows the one-shot channel sets it up on every rank (agreed trigger). A setup
-     * whose all-gather failed aborted the communicator: report it here rather than let the caller use it. */
+    if (rode) *rode = vres.rode != 0;
+    pg->fx_mode_cap = (uint32_t)vres.next_mode_cap;
+    /* C4: first verified exchange allowing one-shot sets it up on every rank (agreed trigger);
+     * a failed setup already aborted the communicator, so propagate the error here. */
     return rt_os_after_exchange(st, pg, local->op_code, errcode, errbuf, errsz);
 }
 
@@ -1030,16 +935,14 @@ static bool rt_fx_lane_audit(RtState *st, RtDistGroup *pg, CUstream lane, char *
         pg->fx_lane_gen = g_fx.lane_gen;
     }
     RtFxHdr h;
-    memset(&h, 0, sizeof(h));
-    h.magic = RT_FX_MAGIC;
-    h.rank = pg->rank;
-    h.flags = RT_FX_FLAG_LANE_AUDIT;
-    h.pf.pg_id = pg->pg_id;
-    h.pf.op_code = RT_FX_OP_LANE_AUDIT;
-    h.pf.seq_num = (int64_t)pg->fx_lane_k;
-    h.audit_n = pg->fx_audit_n;
-    h.audit_hash = pg->fx_audit_hash;
-    h.check = rt_fx_fnv(&h, offsetof(RtFxHdr, check), 1469598103934665603ULL);
+    DistPreflight lpf = { pg->pg_id, RT_FX_OP_LANE_AUDIT, (int64_t)pg->fx_lane_k, 0, 0, 0 };
+    DllmFxHdrCfg hcfg = { pg->rank, 0, RT_FX_FLAG_LANE_AUDIT, 0, 0, 0, 0, pg->fx_audit_n,
+                          (int64_t)pg->fx_audit_hash, 0, 0, 0, 0, 0 };
+    if (dllm_as_fx_build_hdr((uint8_t *)&h, (int64_t)sizeof(h), (const uint8_t *)&lpf, (int64_t)sizeof(lpf),
+                             (const uint8_t *)&hcfg, (int64_t)sizeof(hcfg)) != 0) {
+        rt_dist_abort_group(pg);
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_INTERNAL", "lane audit header build failed on group %d", pg->pg_id);
+    }
     uint64_t hw[16];
     memcpy(hw, &h, sizeof(hw));
     CUdeviceptr dsend = g_fx.adbuf + (CUdeviceptr)((size_t)li * (RT_DIST_MAX_WORLD + 1) * RT_FX_HDR);

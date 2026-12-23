@@ -132,7 +132,7 @@ function main() {
     }
     return h.digest();
   };
-  // Independent golden Alien BlobRef CID for 256 KiB of 0x41 (64 KiB chunks, from os_boot_blob/bpk-blob-cid).
+  // Independent golden Alien BlobRef CID for 256 KiB of 0x41 (64 KiB chunks, from os.boot_blob/bpk-blob-cid).
   const expCid = Buffer.from('3969be51955ee0a87df8fd263a77e3dc53372e2239059d6bac108b650ec3e803', 'hex');
   const ncBlobNs = [];
   for (let w = 0; w < 5; w++) {

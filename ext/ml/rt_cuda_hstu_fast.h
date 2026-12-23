@@ -76,6 +76,15 @@
 #if defined(ALIEN_ML_RT_COMMON_H) && !defined(RT_CUDA_HSTU_FAST_BIND_DONE)
 #define RT_CUDA_HSTU_FAST_BIND_DONE 1
 
+#ifndef ALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES
+#error "ext/ml/rt_cuda_hstu_fast.h requires -DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES + rt_cuda_recsys_fast_leaves.o"
+#endif
+extern int64_t rcf_as_parse_mode(const uint8_t *s, int64_t n);
+extern int64_t rcf_as_hstu_smem(int64_t kind, int64_t v, int64_t nbl);
+extern int64_t rcf_as_hstu_shape_plan(const uint8_t *req, int64_t req_n, uint8_t *out, int64_t out_n);
+extern int64_t rcf_as_hstu_pick(const uint8_t *req, int64_t req_n, const uint8_t *plan, int64_t plan_n,
+                                const uint8_t *fn, int64_t fn_n, uint8_t *out, int64_t out_n);
+
 /* Column variants: r2 (D <= 32), r4 (D <= 64), r8 (D <= 128). */
 #define RT_HSTU_FAST_NV 3
 
@@ -90,10 +99,8 @@ typedef struct RtHstuFastFns {
     int sms, smem_sm; /* SM count and shared memory per SM (bytes); 0 when the driver cannot say */
 } RtHstuFastFns;
 
-/* Per-session function cache, same contract as g_rt_tbe_fast: rt_hstu_fast_bind refreshes a session's
- * entry on every load of the plan_recsys module, rt_hstu_fast_unbind drops it on rt_cuda_shutdown, and
- * an entry matches only while (st, context, module) is that live triple. An evicted or stale entry is
- * rebound on demand by rt_hstu_fast_select, so the 16-slot capacity bounds memory, never availability. */
+/* Per-session function cache keyed by live (st, CUcontext, CUmodule); evicted/stale entries rebind on demand,
+ * so the 16-slot table bounds memory rather than availability and rt_hstu_fast_unbind drops st on shutdown. */
 typedef struct RtHstuFastEnt {
     const RtState *st;
     CUcontext ctx;
@@ -102,67 +109,37 @@ typedef struct RtHstuFastEnt {
 } RtHstuFastEnt;
 
 #define RT_HSTU_FAST_ENTS 16
+#define RT_HSTU_FAST_MAX_NBL 4095u
+_Static_assert(RT_HSTU_FAST_NV == 3 && RT_HSTU_TC_NV == 2 && RT_HSTU_FAST_MAX_NBL == 4095u, "HSTU const ABI");
 static RtHstuFastEnt g_rt_hstu_fast[RT_HSTU_FAST_ENTS];
 static unsigned g_rt_hstu_fast_next;
 static pthread_mutex_t g_rt_hstu_fast_mu = PTHREAD_MUTEX_INITIALIZER;
 
-/* Tile row stride (bytes) and the largest dynamic shared memory each kernel of variant v can use
- * (the dQ pass adds the rel-bias diagonal array, at most 2 * 2048 - 1 floats). */
-static inline unsigned rt_hstu_fast_tile(int v) { return 64u * 16u * (4u * (2u << v) + 1u); }
-static inline unsigned rt_hstu_fast_vreg(int v) { return rt_hstu_fast_tile(v) > 17408u ? rt_hstu_fast_tile(v) : 17408u; }
-static inline unsigned rt_hstu_fast_smem_fwd(int v) { return 3u * rt_hstu_fast_tile(v) + 17408u; }
-static inline unsigned rt_hstu_fast_smem_dq(int v, unsigned nbl) {
-    return 3u * rt_hstu_fast_tile(v) + rt_hstu_fast_vreg(v) + ((nbl * 4u + 15u) & ~15u);
-}
-static inline unsigned rt_hstu_fast_smem_dkv(int v) { return 3u * rt_hstu_fast_tile(v) + 18432u; }
-#define RT_HSTU_FAST_MAX_NBL 4095u
-
-/* Tensor-Core tiles (64 rows of 2 DP + 16 bytes) and the dynamic shared memory of each kernel: forward Q + two K / V
- * buffers; dQ Q, dO, K, V plus, for a rel bias, the 64 x 68 dS_raw staging tile and the diagonal array; dK / dV K,
- * V, Q, dO. */
-static inline unsigned rt_hstu_tc_tile(int t) { return 64u * (t ? 144u : 80u); }
-static inline unsigned rt_hstu_tc_smem_fwd(int t) { return 5u * rt_hstu_tc_tile(t); }
-static inline unsigned rt_hstu_tc_smem_dq(int t, unsigned nbl) {
-    return 4u * rt_hstu_tc_tile(t) + (nbl ? 17408u + ((nbl * 4u + 15u) & ~15u) : 0u);
-}
-static inline unsigned rt_hstu_tc_smem_dkv(int t) { return 4u * rt_hstu_tc_tile(t); }
-
-/* ALIEN_ML_HSTU_TC: 0 = never the Tensor-Core kernels, 1 (default) = for every eligible bf16 call, 2 = like 1 but an
- * eligible call fails when they are unavailable. Applies only when the fast path itself runs (ALIEN_ML_HSTU_FAST). */
-__attribute__((unused)) static int rt_hstu_tc_mode(void) {
-    const char *e = getenv("ALIEN_ML_HSTU_TC");
-    if (!e || !e[0]) return 1;
-    if (e[0] == '0' && !e[1]) return 0;
-    if (e[0] == '2' && !e[1]) return 2;
-    return 1;
+__attribute__((unused)) static int rt_hstu_env_mode(const char *key) {
+    const char *e = getenv(key);
+    if (!e) return 1;
+    int64_t n = !e[0] ? 0 : !e[1] ? 1 : !e[2] ? 2 : 3;
+    int64_t m = rcf_as_parse_mode((const uint8_t *)e, n);
+    return m < 0 ? 0 : (int)m;
 }
 
-/* ALIEN_ML_HSTU_FAST: 0 = alien_pr_hstu_* kernels only, 1 (default) = fast kernels when eligible and
- * rt_hstu_fast_prefer expects them to win, 2 = fast kernels for every eligible call (an eligible call
- * fails instead of silently using the alien_pr_hstu_* kernels). */
-__attribute__((unused)) static int rt_hstu_fast_mode(void) {
-    const char *e = getenv("ALIEN_ML_HSTU_FAST");
-    if (!e || !e[0]) return 1;
-    if (e[0] == '0' && !e[1]) return 0;
-    if (e[0] == '2' && !e[1]) return 2;
-    return 1;
-}
+__attribute__((unused)) static int rt_hstu_tc_mode(void) { return rt_hstu_env_mode("ALIEN_ML_HSTU_TC"); }
+__attribute__((unused)) static int rt_hstu_fast_mode(void) { return rt_hstu_env_mode("ALIEN_ML_HSTU_FAST"); }
 
-/* Opts the three kernels of variant v into their shared-memory sizes; false when the device (or a
- * driver without cuFuncSetAttribute) cannot give a block that much. */
+/* Opts the three kernels of variant v into their shared-memory sizes via rcf_as_hstu_smem. */
 __attribute__((unused)) static bool rt_hstu_fast_optin(RtState *st, const RtHstuFastFns *fn, int v) {
     CUresult (*set_attr)(CUfunction, int, int) = NULL;
     void *sym = st->cu.dl_handle ? dlsym(st->cu.dl_handle, "cuFuncSetAttribute") : NULL;
     memcpy(&set_attr, &sym, sizeof(set_attr));
-    if (!set_attr) return false;
-    /* 8 == CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES. */
-    return set_attr(fn->fwd[v], 8, (int)rt_hstu_fast_smem_fwd(v)) == CUDA_SUCCESS &&
-           set_attr(fn->dq[v], 8, (int)rt_hstu_fast_smem_dq(v, RT_HSTU_FAST_MAX_NBL)) == CUDA_SUCCESS &&
-           set_attr(fn->dkv[v], 8, (int)rt_hstu_fast_smem_dkv(v)) == CUDA_SUCCESS;
+    int64_t sf = rcf_as_hstu_smem(0, v, 0), sq = rcf_as_hstu_smem(1, v, RT_HSTU_FAST_MAX_NBL),
+            sk = rcf_as_hstu_smem(2, v, 0);
+    if (!set_attr || sf < 0 || sq < 0 || sk < 0) return false;
+    return set_attr(fn->fwd[v], 8, (int)sf) == CUDA_SUCCESS &&
+           set_attr(fn->dq[v], 8, (int)sq) == CUDA_SUCCESS &&
+           set_attr(fn->dkv[v], 8, (int)sk) == CUDA_SUCCESS;
 }
 
-/* Resolves Tensor-Core variant t (optional entries: a module without them keeps the CR6 kernels) and opts it into its
- * largest shared memory (dQ with the largest rel-bias diagonal array). */
+/* Resolves Tensor-Core variant t and opts it into its largest dynamic shared memory. */
 __attribute__((unused)) static bool rt_hstu_tc_resolve(RtState *st, RtHstuFastFns *fn, CUmodule mod, int t) {
     static const char *const tn[RT_HSTU_TC_NV] = { "t2", "t4" };
     char name[64];
@@ -175,10 +152,12 @@ __attribute__((unused)) static bool rt_hstu_tc_resolve(RtState *st, RtHstuFastFn
     CUresult (*set_attr)(CUfunction, int, int) = NULL;
     void *sym = ok && st->cu.dl_handle ? dlsym(st->cu.dl_handle, "cuFuncSetAttribute") : NULL;
     memcpy(&set_attr, &sym, sizeof(set_attr));
-    /* 8 == CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES. */
-    return ok && set_attr && set_attr(fn->tfwd[t], 8, (int)rt_hstu_tc_smem_fwd(t)) == CUDA_SUCCESS &&
-           set_attr(fn->tdq[t], 8, (int)rt_hstu_tc_smem_dq(t, RT_HSTU_FAST_MAX_NBL)) == CUDA_SUCCESS &&
-           set_attr(fn->tdkv[t], 8, (int)rt_hstu_tc_smem_dkv(t)) == CUDA_SUCCESS;
+    int64_t sf = rcf_as_hstu_smem(3, t, 0), sq = rcf_as_hstu_smem(4, t, RT_HSTU_FAST_MAX_NBL),
+            sk = rcf_as_hstu_smem(5, t, 0);
+    return ok && set_attr && sf >= 0 && sq >= 0 && sk >= 0 &&
+           set_attr(fn->tfwd[t], 8, (int)sf) == CUDA_SUCCESS &&
+           set_attr(fn->tdq[t], 8, (int)sq) == CUDA_SUCCESS &&
+           set_attr(fn->tdkv[t], 8, (int)sk) == CUDA_SUCCESS;
 }
 
 /* Resolves the fast entries of a freshly loaded plan_recsys module for st (called by
@@ -260,9 +239,6 @@ __attribute__((unused)) static bool rt_hstu_fast_lookup(const RtState *st, RtHst
 #if defined(RT_HSTU_FAST_HOST) && defined(RT_CUDA_HSTU_FAST_BIND_DONE) && !defined(RT_CUDA_HSTU_FAST_HOST_DONE)
 #define RT_CUDA_HSTU_FAST_HOST_DONE 1
 
-/* Upper bound of the bias-gradient workspace carried behind the packed [dQ | dK | dV | d_bias] output. */
-#define RT_HSTU_FAST_MAX_SCRATCH ((int64_t)256 * 1024 * 1024)
-
 /* Inputs of one fast HSTU call (already validated by rt_pr_hstu_check). */
 typedef struct RtHstuFastArgs {
     const RtSlot *dO, *Q, *K, *V, *offs, *bias;
@@ -272,56 +248,67 @@ typedef struct RtHstuFastArgs {
     int64_t norm_mode, causal;
 } RtHstuFastArgs;
 
-/* Launch plan: variant, grid, partial / scratch sizes (floats) and the 23 kernel parameters' storage. */
+typedef struct RcfHstuReq {
+    int64_t is_mock, bwd, q_dtype, has_do, bmode, dBb, dHb, causal;
+    int64_t nb, total_l, nh, nd, max_s, n_qkv, bias_numel, total_out;
+    uint64_t pq, pk, pv, pdo;
+} RcfHstuReq;
+typedef struct RcfHstuPlan {
+    int64_t v, gx, gq, nbl, vec, scratch, tail_off, alloc_numel, nblk, prep_n32, prep_gx, nbytes, tc_var;
+} RcfHstuPlan;
+typedef struct RcfHstuFnInfo {
+    int64_t fast_mode, tc_mode, sms, smem_sm, tmask;
+} RcfHstuFnInfo;
+typedef struct RcfHstuPickOut {
+    int64_t tv, threads, smem_a, smem_b;
+} RcfHstuPickOut;
+_Static_assert(DT_F32 == 0 && DT_BF16 == 8, "HSTU dtype ABI");
+_Static_assert(sizeof(RcfHstuReq) == 160 && offsetof(RcfHstuReq, is_mock) == 0 && offsetof(RcfHstuReq, bwd) == 8 &&
+               offsetof(RcfHstuReq, q_dtype) == 16 && offsetof(RcfHstuReq, has_do) == 24 &&
+               offsetof(RcfHstuReq, bmode) == 32 && offsetof(RcfHstuReq, dBb) == 40 &&
+               offsetof(RcfHstuReq, dHb) == 48 && offsetof(RcfHstuReq, causal) == 56 &&
+               offsetof(RcfHstuReq, nb) == 64 && offsetof(RcfHstuReq, total_l) == 72 && offsetof(RcfHstuReq, nh) == 80 &&
+               offsetof(RcfHstuReq, nd) == 88 && offsetof(RcfHstuReq, max_s) == 96 &&
+               offsetof(RcfHstuReq, n_qkv) == 104 && offsetof(RcfHstuReq, bias_numel) == 112 &&
+               offsetof(RcfHstuReq, total_out) == 120 && offsetof(RcfHstuReq, pq) == 128 &&
+               offsetof(RcfHstuReq, pk) == 136 && offsetof(RcfHstuReq, pv) == 144 && offsetof(RcfHstuReq, pdo) == 152,
+               "RcfHstuReq ABI");
+_Static_assert(sizeof(RcfHstuPlan) == 104 && offsetof(RcfHstuPlan, v) == 0 && offsetof(RcfHstuPlan, gx) == 8 &&
+               offsetof(RcfHstuPlan, gq) == 16 && offsetof(RcfHstuPlan, nbl) == 24 && offsetof(RcfHstuPlan, vec) == 32 &&
+               offsetof(RcfHstuPlan, scratch) == 40 && offsetof(RcfHstuPlan, tail_off) == 48 &&
+               offsetof(RcfHstuPlan, alloc_numel) == 56 && offsetof(RcfHstuPlan, nblk) == 64 &&
+               offsetof(RcfHstuPlan, prep_n32) == 72 && offsetof(RcfHstuPlan, prep_gx) == 80 &&
+               offsetof(RcfHstuPlan, nbytes) == 88 && offsetof(RcfHstuPlan, tc_var) == 96, "RcfHstuPlan ABI");
+_Static_assert(sizeof(RcfHstuFnInfo) == 40 && offsetof(RcfHstuFnInfo, fast_mode) == 0 &&
+               offsetof(RcfHstuFnInfo, tc_mode) == 8 && offsetof(RcfHstuFnInfo, sms) == 16 &&
+               offsetof(RcfHstuFnInfo, smem_sm) == 24 && offsetof(RcfHstuFnInfo, tmask) == 32, "RcfHstuFnInfo ABI");
+_Static_assert(sizeof(RcfHstuPickOut) == 32 && offsetof(RcfHstuPickOut, tv) == 0 &&
+               offsetof(RcfHstuPickOut, threads) == 8 && offsetof(RcfHstuPickOut, smem_a) == 16 &&
+               offsetof(RcfHstuPickOut, smem_b) == 24, "RcfHstuPickOut ABI");
+
+/* Legacy dispatch-rule compat view delegating directly to rcf_as_hstu_pick. */
 typedef struct RtHstuFastPlan {
     int v;
+    int32_t bm;
     unsigned gx, nbl;
-    int64_t ntiles, scratch, gq;
-    CUdeviceptr pq, pk, pv, po, pb, pout, pdo, paux;
-    int32_t totL, Hi, Di, mS, bm, bH, dBb, dHb, nm, ca, bf, o64, vec, gqi, Bi;
-    float fs;
-    void *params[23];
 } RtHstuFastPlan;
 
-static inline bool rt_hstu_fast_al(CUdeviceptr p, unsigned a) { return (p & (CUdeviceptr)(a - 1u)) == 0; }
-
-/* Shape gate shared by both directions: a real driver, 1 <= D <= 128, B >= 1, total_L <= 2^30 (32-bit row
- * math in the kernels) and, for a rel bias, max_S <= 2048 (the dQ pass keeps the diagonal array in
- * shared memory). Fills the plan's variant, grid and dims. */
-static bool rt_hstu_fast_shape(const RtState *st, const RtHstuFastArgs *a, RtHstuFastPlan *p) {
-    memset(p, 0, sizeof(*p));
-    if (st->cu.is_mock || a->D < 1 || a->D > 128 || a->B < 1 || a->total_L < 1 || a->total_L > ((int64_t)1 << 30) ||
-        a->g->n_qkv == 0 || (a->g->bmode == 1 && a->max_S > 2048))
-        return false;
-    p->v = a->D <= 32 ? 0 : a->D <= 64 ? 1 : 2;
-    int64_t lcap = a->max_S > 0 ? (a->max_S < a->total_L ? a->max_S : a->total_L) : a->total_L;
-    int64_t tiles = (lcap + 63) / 64;
-    p->gx = (unsigned)(tiles < 1 ? 1 : tiles > 65535 ? 65535 : tiles);
-    p->gq = (a->max_S + 63) / 64;
-    p->nbl = a->g->bmode == 1 ? (unsigned)(2 * a->max_S - 1) : 0u;
-    unsigned al = a->Q->dtype == DT_BF16 ? 8u : 16u;
-    bool vec = (a->D & 3) == 0 && rt_hstu_fast_al(a->Q->dev_ptr, al) && rt_hstu_fast_al(a->K->dev_ptr, al) &&
-               rt_hstu_fast_al(a->V->dev_ptr, al) && (!a->dO || rt_hstu_fast_al(a->dO->dev_ptr, al));
-    p->totL = (int32_t)a->total_L; p->Hi = (int32_t)a->H; p->Di = (int32_t)a->D; p->mS = (int32_t)a->max_S;
-    p->bm = a->g->bmode; p->bH = a->g->biasH; p->dBb = a->g->dBb; p->dHb = a->g->dHb;
-    p->nm = (int32_t)a->norm_mode; p->ca = (int32_t)a->causal; p->bf = a->Q->dtype == DT_BF16;
-    p->o64 = a->offs->dtype == DT_I64; p->vec = vec; p->gqi = (int32_t)p->gq; p->fs = (float)a->scale;
-    p->pq = a->Q->dev_ptr; p->pk = a->K->dev_ptr; p->pv = a->V->dev_ptr; p->po = a->offs->dev_ptr;
-    p->pb = a->bias ? a->bias->dev_ptr : (CUdeviceptr)0; p->pdo = a->dO ? a->dO->dev_ptr : (CUdeviceptr)0;
-    void *pp[23] = { &p->pq, &p->pk, &p->pv, &p->po, &p->pb, &p->pout, &p->pdo, &p->paux, &p->totL, &p->Hi, &p->Di,
-                     &p->mS, &p->bm, &p->bH, &p->dBb, &p->dHb, &p->nm, &p->ca, &p->bf, &p->o64, &p->vec, &p->gqi, &p->fs };
-    memcpy(p->params, pp, sizeof(pp));
-    return true;
+__attribute__((unused)) static inline bool rt_hstu_fast_prefer(const RtHstuFastArgs *a, const RtHstuFastPlan *p,
+                                                               const RtHstuFastFns *fn, bool bwd) {
+    RcfHstuReq req = { 0, bwd ? 1 : 0, 0, 0, p->bm, 0, 0, 0, a->B, a->total_L, a->H, a->D, a->max_S, 0, 0, 0, 0, 0, 0, 0 };
+    RcfHstuPlan pl = { p->v, (int64_t)p->gx, 0, (int64_t)p->nbl, 0, 0, 0, 0, 0, 0, 0, 0, -1 };
+    RcfHstuFnInfo fi = { 1, 0, fn->sms, fn->smem_sm, 0 };
+    RcfHstuPickOut out;
+    return rcf_as_hstu_pick((const uint8_t *)&req, (int64_t)sizeof(req), (const uint8_t *)&pl, (int64_t)sizeof(pl),
+                            (const uint8_t *)&fi, (int64_t)sizeof(fi), (uint8_t *)&out, (int64_t)sizeof(out)) == 1;
 }
 
-/* Resolves the fast functions for an eligible call. Returns 1 (use them), 0 (alien_pr_hstu_* path) or -1
- * (strict mode: eligible but unavailable, error set). */
+/* Resolves fast functions for an eligible call: 1 (use fast), 0 (fallback), -1 (strict mode error). */
 static int rt_hstu_fast_select(RtState *st, bool eligible, int v, RtHstuFastFns *fn,
                                char *errcode, char *errbuf, size_t errsz) {
     int mode = rt_hstu_fast_mode();
     if (mode == 0 || !eligible) return 0;
     bool have = rt_hstu_fast_lookup(st, fn);
-    /* Miss with a resident module (evicted or stale entry): resolve again, like rt_tbe_fast_select. */
     if (!have && st->cu.plan_recsys_mod) have = rt_hstu_fast_bind(st, st->cu.plan_recsys_mod, fn);
     if (have && (fn->vmask & (1u << v))) return 1;
     if (mode == 2) {
@@ -331,202 +318,134 @@ static int rt_hstu_fast_select(RtState *st, bool eligible, int v, RtHstuFastFns 
     return 0;
 }
 
-/* CR7-W3 auto dispatch (ALIEN_ML_HSTU_FAST=1), from an A100 grid of 70+ shapes (bench_cr7_zerocopy_dl.aln).
- * The fast kernels give every (64-query tile, h, b) one block and win from 1.1x on tiny shapes to 2.8x on
- * large ones, with two measured exceptions, both on sparse tiles (longest sequence well under 64 rows):
- *  A. the r8 variant (D > 64) keeps one block per SM resident; with more blocks than SMs and sequences of
- *     at most 24 rows its extra waves cost more than they save (0.66x..0.92x forward and backward);
- *  B. a backward with a bias gradient adds one launch (the fixed-order reduction or the slice memset):
- *     with sequences of at most 20 rows and fewer than 128 (b, h) pairs to amortize it, 0.62x..0.96x.
- * The longest sequence is estimated host-side (offsets stay on the device) as twice the mean length,
- * capped by max_S and total_L. */
-#define RT_HSTU_AUTO_WAVE_SEQ 24
-#define RT_HSTU_AUTO_BIAS_SEQ 20
-#define RT_HSTU_AUTO_BIAS_BH 128
+/* Parameter storage for the 23-parameter HSTU fast kernels. */
+typedef struct RtHstuFastParams {
+    CUdeviceptr pq, pk, pv, po, pb, pout, pdo, paux;
+    int32_t totL, Hi, Di, mS, bm, bH, dBb, dHb, nm, ca, bf, o64, vec, gqi, Bi;
+    float fs;
+    void *params[23];
+} RtHstuFastParams;
 
-/* Estimated longest sequence: min(max_S, total_L, 2 * ceil(total_L / B)); B >= 1 and total_L >= 1. */
-static int64_t rt_hstu_fast_seq_est(const RtHstuFastArgs *a) {
-    int64_t s = a->max_S > 0 && a->max_S < a->total_L ? a->max_S : a->total_L;
-    int64_t m = 2 * ((a->total_L - 1) / a->B + 1);
-    return m < s ? m : s;
+static void rt_hstu_fast_build_req(const RtState *st, const RtHstuFastArgs *a, bool bwd, int64_t total_out,
+                                   RcfHstuReq *r) {
+    *r = (RcfHstuReq){ st->cu.is_mock ? 1 : 0, bwd ? 1 : 0, (int64_t)a->Q->dtype, a->dO ? 1 : 0, a->g->bmode,
+                       a->g->dBb, a->g->dHb, a->causal, a->B, a->total_L, a->H, a->D, a->max_S, a->g->n_qkv,
+                       a->g->bias_numel, total_out, (uint64_t)a->Q->dev_ptr, (uint64_t)a->K->dev_ptr,
+                       (uint64_t)a->V->dev_ptr, a->dO ? (uint64_t)a->dO->dev_ptr : 0u };
 }
 
-/* True when the fast kernels are expected to beat the alien_pr_hstu_* kernels for this call (rules A, B
- * above). Pure: depends only on the shape, the plan's variant and grid, and the device's SM resources. */
-static bool rt_hstu_fast_prefer(const RtHstuFastArgs *a, const RtHstuFastPlan *p, const RtHstuFastFns *fn, bool bwd) {
-    int64_t seq = rt_hstu_fast_seq_est(a), bh = 0, blocks = 0;
-    bool big = __builtin_mul_overflow(a->B, a->H, &bh) || __builtin_mul_overflow(bh, (int64_t)p->gx, &blocks);
-    if (p->v == 2 && seq <= RT_HSTU_AUTO_WAVE_SEQ && fn->sms > 0 && fn->smem_sm > 0) {
-        unsigned dq = rt_hstu_fast_smem_dq(p->v, p->nbl), dkv = rt_hstu_fast_smem_dkv(p->v);
-        unsigned smem = (bwd ? (dq > dkv ? dq : dkv) : rt_hstu_fast_smem_fwd(p->v)) + 1024u; /* + per-block reserve */
-        if ((unsigned)fn->smem_sm / smem <= 1u && (big || blocks > fn->sms)) return false;
-    }
-    return !(bwd && p->bm != 0 && seq <= RT_HSTU_AUTO_BIAS_SEQ && !big && bh < RT_HSTU_AUTO_BIAS_BH);
+static void rt_hstu_fast_bind_params(const RtHstuFastArgs *a, const RcfHstuPlan *pl, CUdeviceptr out,
+                                     CUdeviceptr aux, RtHstuFastParams *p) {
+    memset(p, 0, sizeof(*p));
+    p->pq = a->Q->dev_ptr; p->pk = a->K->dev_ptr; p->pv = a->V->dev_ptr; p->po = a->offs->dev_ptr;
+    p->pb = a->bias ? a->bias->dev_ptr : (CUdeviceptr)0; p->pout = out;
+    p->pdo = a->dO ? a->dO->dev_ptr : (CUdeviceptr)0; p->paux = aux;
+    p->totL = (int32_t)a->total_L; p->Hi = (int32_t)a->H; p->Di = (int32_t)a->D; p->mS = (int32_t)a->max_S;
+    p->bm = a->g->bmode; p->bH = a->g->biasH; p->dBb = a->g->dBb; p->dHb = a->g->dHb;
+    p->nm = (int32_t)a->norm_mode; p->ca = (int32_t)a->causal; p->bf = a->Q->dtype == DT_BF16;
+    p->o64 = a->offs->dtype == DT_I64; p->vec = (int32_t)pl->vec; p->gqi = (int32_t)pl->gq;
+    p->Bi = (int32_t)a->B; p->fs = (float)a->scale;
+    void *pp[23] = { &p->pq, &p->pk, &p->pv, &p->po, &p->pb, &p->pout, &p->pdo, &p->paux, &p->totL, &p->Hi, &p->Di,
+                     &p->mS, &p->bm, &p->bH, &p->dBb, &p->dHb, &p->nm, &p->ca, &p->bf, &p->o64, &p->vec, &p->gqi, &p->fs };
+    memcpy(p->params, pp, sizeof(pp));
 }
 
-/* CR8-W3: Tensor-Core variant of an eligible call (bf16, D % 8 == 0, D <= 64, no dense bias, 16-byte aligned Q / K /
- * V / dO), or -1. */
-static int rt_hstu_tc_variant(const RtHstuFastArgs *a) {
-    if (a->Q->dtype != DT_BF16 || (a->D & 7) != 0 || a->D > 64 || a->g->bmode == 2 ||
-        !rt_hstu_fast_al(a->Q->dev_ptr, 16u) || !rt_hstu_fast_al(a->K->dev_ptr, 16u) ||
-        !rt_hstu_fast_al(a->V->dev_ptr, 16u) || (a->dO && !rt_hstu_fast_al(a->dO->dev_ptr, 16u)))
-        return -1;
-    return a->D <= 32 ? 0 : 1;
-}
-
-/* Decides the Tensor-Core path after a successful rt_hstu_fast_select: 1 = use variant *tv, 0 = the CR6 kernels,
- * -1 = ALIEN_ML_HSTU_TC=2 and an eligible call cannot get them (error set). */
-static int rt_hstu_tc_pick(const RtHstuFastArgs *a, const RtHstuFastFns *fn, int *tv,
-                           char *errcode, char *errbuf, size_t errsz) {
-    int mode = rt_hstu_tc_mode();
-    *tv = mode ? rt_hstu_tc_variant(a) : -1;
-    if (*tv < 0) return 0;
-    if (fn->tmask & (1u << *tv)) return 1;
-    if (mode == 2) {
+/* Plans, selects, and picks TC (2), FF fast (1), fallback (0), or error (-1) via rcf_as_hstu_{shape_plan,pick}. */
+static int rt_hstu_fast_prepare(RtState *st, const RtHstuFastArgs *a, bool bwd, int64_t total_out,
+                                RcfHstuPlan *pl, RtHstuFastFns *fn, RcfHstuPickOut *pk,
+                                char *errcode, char *errbuf, size_t errsz) {
+    RcfHstuReq req;
+    rt_hstu_fast_build_req(st, a, bwd, total_out, &req);
+    int64_t sr = rcf_as_hstu_shape_plan((const uint8_t *)&req, (int64_t)sizeof(req), (uint8_t *)pl, (int64_t)sizeof(*pl));
+    if (sr < 0) { rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "HSTU fast shape plan failed"); return -1; }
+    int sel = rt_hstu_fast_select(st, sr > 0, sr > 0 ? (int)pl->v : 0, fn, errcode, errbuf, errsz);
+    if (sel <= 0) return sel;
+    RcfHstuFnInfo fi = { rt_hstu_fast_mode(), rt_hstu_tc_mode(), fn->sms, fn->smem_sm, (int64_t)fn->tmask };
+    int64_t pr = rcf_as_hstu_pick((const uint8_t *)&req, (int64_t)sizeof(req), (const uint8_t *)pl, (int64_t)sizeof(*pl),
+                                  (const uint8_t *)&fi, (int64_t)sizeof(fi), (uint8_t *)pk, (int64_t)sizeof(*pk));
+    if (pr == -2) {
         rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_CUDA", "ALIEN_ML_HSTU_TC=2: Tensor-Core HSTU kernels unavailable");
         return -1;
     }
-    return 0;
+    if (pr < 0) { rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "HSTU fast pick failed"); return -1; }
+    return (int)pr;
 }
 
 /* Zeroes n32 words at out unless the offsets are well formed (then the fast kernels write every row). */
-static bool rt_hstu_fast_prep(RtState *st, const RtHstuFastFns *fn, RtHstuFastPlan *p, CUdeviceptr out, uint64_t n32,
-                              char *errcode, char *errbuf, size_t errsz) {
+static bool rt_hstu_fast_prep(RtState *st, const RtHstuFastFns *fn, RtHstuFastParams *p, CUdeviceptr out,
+                              uint64_t n32, unsigned gx, char *errcode, char *errbuf, size_t errsz) {
     CUdeviceptr pout = out;
     uint64_t n = n32;
     int32_t lim = p->bm != 0;
     void *pp[8] = { &p->po, &pout, &n, &p->totL, &p->Bi, &p->mS, &lim, &p->o64 };
-    uint64_t want = (n32 + 255u) / 256u;
-    unsigned gx = (unsigned)(want < 1u ? 1u : want > 128u ? 128u : want);
     return rt_pr_launch(st, fn->prep, gx, 1u, 1u, 256u, 1u, 0u, pp, "HSTU fast prep", errcode, errbuf, errsz);
 }
 
-/* Fast HSTU_ATTN_FWD into the zero-or-written output out (Q's dtype). Returns 1 when launched, 0 when
- * the alien_pr_hstu_fwd kernel must run, -1 on error. */
+/* Fast HSTU_ATTN_FWD into out (Q's dtype). Returns 1 when launched, 0 for fallback, -1 on error. */
 static int rt_hstu_fast_fwd(RtState *st, const RtHstuFastArgs *a, CUdeviceptr out, char *errcode, char *errbuf, size_t errsz) {
-    RtHstuFastPlan p;
-    bool eligible = rt_hstu_fast_shape(st, a, &p);
+    RcfHstuPlan pl;
     RtHstuFastFns fn;
-    int sel = rt_hstu_fast_select(st, eligible, p.v, &fn, errcode, errbuf, errsz);
-    if (sel <= 0) return sel;
-    int tv = -1, tc = rt_hstu_tc_pick(a, &fn, &tv, errcode, errbuf, errsz); /* CR8-W3 */
-    if (tc < 0) return -1;
-    if (!tc && rt_hstu_fast_mode() == 1 && !rt_hstu_fast_prefer(a, &p, &fn, false)) return 0; /* CR7-W3 */
-    p.Bi = (int32_t)a->B;
-    p.pout = out;
-    /* An odd bf16 element count ends mid-word: zero it with the byte-exact memset instead of the prep kernel. */
-    uint64_t nbytes = (uint64_t)a->g->n_qkv * (a->Q->dtype == DT_BF16 ? 2u : 4u);
-    bool zeroed = (nbytes & 3u) == 0 ? rt_hstu_fast_prep(st, &fn, &p, out, nbytes / 4u, errcode, errbuf, errsz)
-                                     : rt_pr_zero_bytes(st, out, (size_t)nbytes, errcode, errbuf, errsz);
-    CUfunction f = tc ? fn.tfwd[tv] : fn.fwd[p.v];
-    unsigned threads = tc ? 128u : 256u, smem = tc ? rt_hstu_tc_smem_fwd(tv) : rt_hstu_fast_smem_fwd(p.v);
-    if (!zeroed || !rt_pr_launch(st, f, p.gx, (unsigned int)a->H, (unsigned int)a->B, threads, 1u, smem, p.params,
-                                 tc ? "HSTU_ATTN_FWD tensor-core" : "HSTU_ATTN_FWD fast", errcode, errbuf, errsz))
+    RcfHstuPickOut pk;
+    int pick = rt_hstu_fast_prepare(st, a, false, 0, &pl, &fn, &pk, errcode, errbuf, errsz);
+    if (pick <= 0) return pick;
+    RtHstuFastParams p;
+    rt_hstu_fast_bind_params(a, &pl, out, (CUdeviceptr)0, &p);
+    bool zeroed = (pl.nbytes & 3) == 0
+                      ? rt_hstu_fast_prep(st, &fn, &p, out, (uint64_t)pl.prep_n32, (unsigned)pl.prep_gx, errcode, errbuf, errsz)
+                      : rt_pr_zero_bytes(st, out, (size_t)pl.nbytes, errcode, errbuf, errsz);
+    bool tc = pick == 2;
+    CUfunction f = tc ? fn.tfwd[pk.tv] : fn.fwd[pl.v];
+    if (!zeroed || !rt_pr_launch(st, f, (unsigned)pl.gx, (unsigned)a->H, (unsigned)a->B, (unsigned)pk.threads, 1u,
+                                 (unsigned)pk.smem_a, p.params, tc ? "HSTU_ATTN_FWD tensor-core" : "HSTU_ATTN_FWD fast",
+                                 errcode, errbuf, errsz))
         return -1;
     return 1;
 }
 
-/* Bias-gradient workspace (floats) of the dQ pass: rel partial rows [H * B * gx][2 max_S - 1] (gx lowered
- * to fit the cap), dense broadcast tile partials [B * H][ntiles][64 * 64], none for a dense per-(b, h)
- * slice. False when it cannot fit RT_HSTU_FAST_MAX_SCRATCH. */
-static bool rt_hstu_fast_scratch(const RtHstuFastArgs *a, RtHstuFastPlan *p) {
-    int64_t bh = a->B * a->H, cap = RT_HSTU_FAST_MAX_SCRATCH / 4;
-    p->ntiles = a->causal ? p->gq * (p->gq + 1) / 2 : p->gq * p->gq;
-    p->scratch = 0;
-    if (p->bm == 1) {
-        int64_t row = bh * (int64_t)p->nbl, gmax = row > 0 ? cap / row : 0;
-        if (gmax < 1) return false;
-        if ((int64_t)p->gx > gmax) p->gx = (unsigned)gmax;
-        p->scratch = row * (int64_t)p->gx;
-    } else if (p->bm == 2 && !(p->dBb && p->dHb)) {
-        if (p->ntiles > cap / 4096 || bh > cap / 4096 / p->ntiles) return false;
-        p->scratch = bh * p->ntiles * 4096;
-    }
-    return true;
-}
-
-/* Allocates the packed f32 [dQ | dK | dV | d_bias] output with the workspace as a private tail: numel /
- * nbytes describe only the gradients, alloc_bytes the whole block, so freeing, pooling and plan capture
- * move the workspace with the tensor it belongs to (its lifetime covers every launch that uses it). */
-static int rt_hstu_fast_alloc_out(RtState *st, int64_t total, int64_t scratch, uint64_t *out_h, int64_t *tail_off,
-                                  char *errcode, char *errbuf, size_t errsz) {
-    int64_t off = (total + 3) & ~(int64_t)3, all = off + scratch;
-    int slot = rt_alloc_slot_ex(st, DT_F32, scratch > 0 ? all : total, false, out_h, errbuf, errsz);
-    if (slot < 0) {
-        rt_cuda_plan_err(errcode, NULL, 0, "ALLOC_FAIL", "");
-        return -1;
-    }
+/* Fast HSTU_ATTN_BWD: allocates and fills the packed f32 [dQ | dK | dV | d_bias] output.
+ * Returns 1 when handled, 0 for fallback (nothing allocated), -1 on error (nothing left allocated). */
+static int rt_hstu_fast_bwd(RtState *st, const RtHstuFastArgs *a, int64_t total, uint64_t *out_h,
+                            char *errcode, char *errbuf, size_t errsz) {
+    RcfHstuPlan pl;
+    RtHstuFastFns fn;
+    RcfHstuPickOut pk;
+    int pick = rt_hstu_fast_prepare(st, a, true, total, &pl, &fn, &pk, errcode, errbuf, errsz);
+    if (pick <= 0) return pick;
+    int slot = rt_alloc_slot_ex(st, DT_F32, pl.alloc_numel, false, out_h, errbuf, errsz);
+    if (slot < 0) { rt_cuda_plan_err(errcode, NULL, 0, "ALLOC_FAIL", ""); return -1; }
     RtSlot *s = &st->slots[slot];
-    if (scratch > 0) {
+    if (pl.scratch > 0) {
         size_t keep = (size_t)total * 4u;
         if (st->active_bytes >= s->nbytes - keep) st->active_bytes -= s->nbytes - keep;
         s->numel = total;
         s->nbytes = keep;
     }
-    *tail_off = off;
-    return slot;
-}
-
-/* The two backward passes and the bias-gradient reduction (stream-ordered, capture-safe). */
-static bool rt_hstu_fast_bwd_launch(RtState *st, const RtHstuFastFns *fn, RtHstuFastPlan *p, const RtHstuFastArgs *a,
-                                    int tv, CUdeviceptr base, int64_t tail_off, char *errcode, char *errbuf, size_t errsz) {
-    int64_t n = a->g->n_qkv;
-    CUdeviceptr dbias = base + (CUdeviceptr)((size_t)n * 12u), tail = base + (CUdeviceptr)((size_t)tail_off * 4u);
-    p->pout = base;
-    p->paux = p->bm == 1 || p->scratch > 0 ? tail : p->bm == 2 ? dbias : (CUdeviceptr)0;
-    unsigned gy = (unsigned)a->H, gz = (unsigned)a->B;
-    if (!rt_hstu_fast_prep(st, fn, p, base, (uint64_t)n * 3u, errcode, errbuf, errsz)) return false;
-    /* A per-(b, h) dense slice is written only inside each sequence: zero the rest first. */
-    if (p->bm == 2 && p->scratch == 0 &&
-        !rt_pr_zero_bytes(st, dbias, (size_t)a->g->bias_numel * 4u, errcode, errbuf, errsz))
-        return false;
-    /* tv >= 0: the CR8-W3 Tensor-Core passes (128 threads), same parameters and bias-gradient workspace. */
-    bool tc = tv >= 0;
-    CUfunction fq = tc ? fn->tdq[tv] : fn->dq[p->v], fk = tc ? fn->tdkv[tv] : fn->dkv[p->v];
-    unsigned threads = tc ? 128u : 256u;
-    unsigned sq = tc ? rt_hstu_tc_smem_dq(tv, p->nbl) : rt_hstu_fast_smem_dq(p->v, p->nbl);
-    unsigned sk = tc ? rt_hstu_tc_smem_dkv(tv) : rt_hstu_fast_smem_dkv(p->v);
-    if (!rt_pr_launch(st, fq, p->gx, gy, gz, threads, 1u, sq, p->params, "HSTU_ATTN_BWD fast dq", errcode, errbuf, errsz) ||
-        !rt_pr_launch(st, fk, p->gx, gy, gz, threads, 1u, sk, p->params, "HSTU_ATTN_BWD fast dkv", errcode, errbuf, errsz))
-        return false;
-    int32_t Bi = p->Bi, gxi = (int32_t)p->gx, nbi = (int32_t)p->nbl, nel = (int32_t)a->g->bias_numel;
-    unsigned nblk = (unsigned)((a->g->bias_numel + 31) / 32);
-    if (p->bm == 1) {
-        void *pr[7] = { &tail, &dbias, &Bi, &p->Hi, &gxi, &nbi, &p->bH };
-        return rt_pr_launch(st, fn->dbrel, nblk, 1u, 1u, 256u, 1u, 1024u, pr, "HSTU_ATTN_BWD fast d_rel_bias",
-                            errcode, errbuf, errsz);
+    CUdeviceptr base = s->dev_ptr, dbias = base + (CUdeviceptr)((size_t)a->g->n_qkv * 12u),
+                tail = base + (CUdeviceptr)((size_t)pl.tail_off * 4u);
+    CUdeviceptr aux = (a->g->bmode == 1 || pl.scratch > 0) ? tail : a->g->bmode == 2 ? dbias : (CUdeviceptr)0;
+    RtHstuFastParams p;
+    rt_hstu_fast_bind_params(a, &pl, base, aux, &p);
+    bool tc = pick == 2;
+    CUfunction fq = tc ? fn.tdq[pk.tv] : fn.dq[pl.v], fk = tc ? fn.tdkv[pk.tv] : fn.dkv[pl.v];
+    bool ok = rt_hstu_fast_prep(st, &fn, &p, base, (uint64_t)pl.prep_n32, (unsigned)pl.prep_gx, errcode, errbuf, errsz) &&
+              !(p.bm == 2 && pl.scratch == 0 &&
+                !rt_pr_zero_bytes(st, dbias, (size_t)a->g->bias_numel * 4u, errcode, errbuf, errsz)) &&
+              rt_pr_launch(st, fq, (unsigned)pl.gx, (unsigned)a->H, (unsigned)a->B, (unsigned)pk.threads, 1u,
+                           (unsigned)pk.smem_a, p.params, "HSTU_ATTN_BWD fast dq", errcode, errbuf, errsz) &&
+              rt_pr_launch(st, fk, (unsigned)pl.gx, (unsigned)a->H, (unsigned)a->B, (unsigned)pk.threads, 1u,
+                           (unsigned)pk.smem_b, p.params, "HSTU_ATTN_BWD fast dkv", errcode, errbuf, errsz);
+    if (ok && p.bm == 1) {
+        int32_t Bi = p.Bi, gxi = (int32_t)pl.gx, nbi = (int32_t)pl.nbl;
+        void *pr[7] = { &tail, &dbias, &Bi, &p.Hi, &gxi, &nbi, &p.bH };
+        ok = rt_pr_launch(st, fn.dbrel, (unsigned)pl.nblk, 1u, 1u, 256u, 1u, 1024u, pr,
+                          "HSTU_ATTN_BWD fast d_rel_bias", errcode, errbuf, errsz);
+    } else if (ok && p.bm == 2 && pl.scratch > 0) {
+        int32_t Bi = p.Bi, nel = (int32_t)a->g->bias_numel;
+        void *pd[13] = { &tail, &dbias, &p.po, &p.totL, &Bi, &p.Hi, &p.mS, &p.dBb, &p.dHb, &p.ca, &p.o64, &p.gqi, &nel };
+        ok = rt_pr_launch(st, fn.dbdense, (unsigned)pl.nblk, 1u, 1u, 256u, 1u, 2048u, pd,
+                          "HSTU_ATTN_BWD fast d_bias", errcode, errbuf, errsz);
     }
-    if (p->bm == 2 && p->scratch > 0) {
-        void *pd[13] = { &tail, &dbias, &p->po, &p->totL, &Bi, &p->Hi, &p->mS, &p->dBb, &p->dHb, &p->ca, &p->o64,
-                         &p->gqi, &nel };
-        return rt_pr_launch(st, fn->dbdense, nblk, 1u, 1u, 256u, 1u, 2048u, pd, "HSTU_ATTN_BWD fast d_bias",
-                            errcode, errbuf, errsz);
-    }
-    return true;
-}
-
-/* Fast HSTU_ATTN_BWD: allocates and fills the packed f32 output. Returns 1 when handled, 0 when the
- * alien_pr_hstu_* kernels must run (nothing allocated), -1 on error (nothing left allocated). */
-static int rt_hstu_fast_bwd(RtState *st, const RtHstuFastArgs *a, int64_t total, uint64_t *out_h,
-                            char *errcode, char *errbuf, size_t errsz) {
-    RtHstuFastPlan p;
-    bool eligible = rt_hstu_fast_shape(st, a, &p) && rt_hstu_fast_scratch(a, &p) && a->g->bias_numel < INT32_MAX;
-    RtHstuFastFns fn;
-    int sel = rt_hstu_fast_select(st, eligible, p.v, &fn, errcode, errbuf, errsz);
-    if (sel <= 0) return sel;
-    int tv = -1, tc = rt_hstu_tc_pick(a, &fn, &tv, errcode, errbuf, errsz); /* CR8-W3 */
-    if (tc < 0) return -1;
-    if (!tc) tv = -1;
-    if (!tc && rt_hstu_fast_mode() == 1 && !rt_hstu_fast_prefer(a, &p, &fn, true)) return 0; /* CR7-W3 */
-    p.Bi = (int32_t)a->B;
-    int64_t tail_off = 0;
-    int slot = rt_hstu_fast_alloc_out(st, total, p.scratch, out_h, &tail_off, errcode, errbuf, errsz);
-    if (slot < 0) return -1;
-    if (!rt_hstu_fast_bwd_launch(st, &fn, &p, a, tv, st->slots[slot].dev_ptr, tail_off, errcode, errbuf, errsz)) {
-        rt_free_slot_idx(st, slot);
-        *out_h = 0;
-        return -1;
-    }
+    if (!ok) { rt_free_slot_idx(st, slot); *out_h = 0; return -1; }
     return 1;
 }
 

@@ -895,7 +895,6 @@ typedef struct {
     CUfunction fn_pr_topk;
     CUfunction fn_pr_bcopy;
     int8_t bcopy_probe_state; /* 0 = unprobed, 1 = verified OK, -1 = unsupported */
-    /* CR2-W3 end */
     /* Built-in PTX 7.0 fused Transformer kernel pack (rt_cuda_xform_ops.h) */
     CUmodule xform_mod;
     CUfunction xform_fn[RT_XFORM_MAX_FNS];
@@ -1304,9 +1303,7 @@ typedef struct {
     bool is_cuda;
     bool is_kv_pool;
     bool is_vocab;
-    /* CR1-W3 begin */
     bool arena_owned;
-    /* CR1-W3 end */
     bool is_mmap;
     bool mmap_writable;
     bool is_readonly;      /* explicit read-only flag independent of is_external (DLPack imports stay writable) */
@@ -1553,9 +1550,7 @@ typedef struct {
     /* Generation counter tagging plan ids, so a stale or double-freed id never
      * names a plan created later in the same table slot. */
     uint32_t plan_seq;
-    /* CR1-W2 begin */
     void *tbe_scratch;
-    /* CR1-W2 end */
     void *qgemm_scratch;
     void *qd_scratch;      /* rt_qdecode.h activation scratch, freed in rt_cleanup_all */
     size_t qd_scratch_cap;
@@ -1568,14 +1563,12 @@ typedef struct {
     void *bf16_ws;
     size_t bf16_ws_cap;
     _Atomic int bf16_ws_busy;
-    /* CR1-W3 begin */
     void *arena_bind_ptr;
     size_t arena_bind_nbytes;
     int arena_live_slots;
     uint64_t host_allocs;
     uint64_t arena_slot_reuses;
     size_t arena_total_bytes;
-    /* CR1-W3 end */
     /* CUDA Graph capture interval-packing scratch arena binding (256B-aligned). */
     CUdeviceptr cuda_arena_bind_ptr;
     size_t cuda_arena_bind_nbytes;
@@ -1663,6 +1656,7 @@ typedef struct {
     /* Monotonic generation counters for O(1) per-slot deduplication (wraparound resets all slots). */
     uint32_t dlp_ref_gen;
     uint32_t reuse_gen;
+    CUfunction fn_plan_muon[4];
 } RtState;
 
 /* Advances RtState.dlp_ref_gen for O(1) per-slot REF_HANDLE deduplication (wraparound-safe). */
@@ -1791,7 +1785,6 @@ extern int64_t cmn_as_sha256_update(uint8_t *ctx, int64_t ctx_n, const uint8_t *
 extern int64_t cmn_as_sha256_hex(uint8_t *ctx, int64_t ctx_n, uint8_t *out, int64_t out_n, uint8_t *w, int64_t wn);
 extern int64_t cmn_as_emb_hist_find(uint8_t *arr, int64_t arr_n, int64_t hist_h, int64_t create);
 extern int64_t cmn_as_emb_hist_reset(uint8_t *arr, int64_t arr_n, int64_t h, int64_t remove);
-extern int64_t cmn_as_has_cpu_ctrl(const uint8_t *s, int64_t n);
 extern int64_t cmn_as_cgroup_limit(int64_t quota, int64_t period, int64_t cur_n);
 extern int64_t cmn_as_spin_iters(int64_t best_ns, int64_t spin_us);
 extern int64_t cmn_as_cgraph_note_use(uint8_t *uses, int64_t uses_n, int64_t seq);
@@ -1883,11 +1876,6 @@ static inline int rt_cu_pool_limit(const RtState *st) {
 }
 
 static inline size_t rt_dtype_size(RtDtype dt) { return (size_t)cmn_as_dtype_size((int64_t)dt); }
-
-static inline const char *rt_dtype_name(RtDtype dt) {
-    static const char *const nm[10] = {"f32","f64","i32","u32","i64","u64","bool","f16","bf16","u8"};
-    return ((unsigned)dt < 10u) ? nm[dt] : "unknown";
-}
 
 static inline bool rt_parse_dtype(const char *s, RtDtype *out) {
     if (!s) return false;
@@ -2278,10 +2266,6 @@ static int rt_pool_limit_cgroup(const char *root, const char *member, bool v2, i
     return n;
 }
 
-static inline bool rt_pool_has_cpu_controller(const char *s) {
-    return s && cmn_as_has_cpu_ctrl((const uint8_t *)s, (int64_t)strlen(s)) != 0;
-}
-
 static int rt_pool_cpu_budget(RtPool *p) {
     if (p->cpu_budget) return p->cpu_budget;
     long allowed = rt_pool_affinity_count();
@@ -2337,7 +2321,6 @@ static int rt_pool_default_threads(RtPool *p) {
 #define RT_HAS_TSAN 1
 #endif
 
-/* CR1-W3 begin */
 #if defined(RT_HAS_ASAN)
 /* A sanitizing toolchain need not ship <sanitizer/asan_interface.h> (a plain clang without the compiler-rt
  * headers fails the whole build on it), and the two entry points this file uses are exported by the ASan
@@ -2360,7 +2343,6 @@ void __asan_unpoison_memory_region(void const volatile *addr, size_t size);
 #define RT_ASAN_UNPOISON(addr, size) ((void)(addr), (void)(size))
 #define RT_ARENA_REDZONE ((size_t)0u)
 #endif
-/* CR1-W3 end */
 
 #define RT_POOL_DEFAULT_SPIN_US 220u
 #define RT_POOL_TSAN_DEFAULT_SPIN_US 20u

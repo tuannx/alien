@@ -21,153 +21,132 @@
   (import common_util :as _cu)
   (import http1_lex :as h1x)
 
-  ;; True for an RFC 9110 tchar that is not an uppercase letter.
+  ;; True for an RFC 9110 tchar that is not an uppercase letter, via two compact bitmasks (33..63 and 94..126).
   (def- name-byte-ok ((b i64)) -> bool
     (cond
-      ((and (fx>= b 97) (fx<= b 122)) t)
-      ((and (fx>= b 48) (fx<= b 57)) t)
-      ((fx= b 45) t)
-      ((or (fx= b 33) (fx= b 35) (fx= b 36) (fx= b 37) (fx= b 38) (fx= b 39) (fx= b 42) (fx= b 43) (fx= b 46)) t)
-      ((or (fx= b 94) (fx= b 95) (fx= b 96) (fx= b 124) (fx= b 126)) t)
+      ((and (fx>= b 94) (fx<= b 126)) (not (fx= (fxand 5905580031 (fxshl 1 (fx- b 94))) 0)))
+      ((and (fx>= b 33) (fx<= b 63)) (not (fx= (fxand 33535613 (fxshl 1 (fx- b 33))) 0)))
       (t nil)))
 
-  ;; True when s[i..n) are all lowercase token octets.
+  ;; True when s[i..n) are all lowercase token octets, accelerating 4-byte lowercase a..z runs via u32 SWAR.
   (def- name-loop ((s str) (i i64) (n i64)) -> bool
     (cond
+      ((fx<= (fx+ i 4) n)
+       (let ((w (bytes-u32-at s i)))
+         (cond
+           ((fx= (fxand (fxor (fxor w (fx- w 1633771873)) (fx+ w 84215045)) 2155905152) 0)
+            (name-loop s (fx+ i 4) n))
+           ((and (name-byte-ok (fxand w 255))
+                 (name-byte-ok (fxand (fxshr w 8) 255))
+                 (name-byte-ok (fxand (fxshr w 16) 255))
+                 (name-byte-ok (fxshr w 24)))
+            (name-loop s (fx+ i 4) n))
+           (t nil))))
       ((fx>= i n) t)
       ((name-byte-ok (byte s i)) (name-loop s (fx+ i 1) n))
       (t nil)))
 
   ;; True for a non-empty lowercase RFC 9110 token, the only legal HTTP/2 regular field name.
   (def h2-field-name-valid ((s str)) -> bool
-    (and (fx> (len s) 0) (name-loop s 0 (len s))))
+    (let ((n (len s)))
+      (and (fx> n 0) (name-loop s 0 n))))
 
-  ;; True when s[i..n) has no control octet other than HTAB (0x7f included).
+  ;; True when octet b is a legal RFC 9110 field-value byte (not CTL except HTAB, and not 0x7f).
+  (def- val-byte-ok ((b i64)) -> bool
+    (and (not (fx= b 127)) (or (fx>= b 32) (fx= b 9))))
+
+  ;; True when s[i..n) has no control octet other than HTAB (0x7f included), scanning 4 printable ASCII bytes per step.
   (def- value-loop ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
-      (let ((b (byte s i)))
-        (if (or (and (fx< b 32) (not (fx= b 9))) (fx= b 127))
-          nil
-          (value-loop s (fx+ i 1) n)))))
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let ((w (bytes-u32-at s i)))
+         (cond
+           ((fx= (fxand (fxor (fxor w (fx- w 538976288)) (fx+ w 16843009)) 2155905152) 0)
+            (value-loop s (fx+ i 4) n))
+           ((and (val-byte-ok (fxand w 255))
+                 (val-byte-ok (fxand (fxshr w 8) 255))
+                 (val-byte-ok (fxand (fxshr w 16) 255))
+                 (val-byte-ok (fxshr w 24)))
+            (value-loop s (fx+ i 4) n))
+           (t nil))))
+      ((fx>= i n) t)
+      ((val-byte-ok (byte s i)) (value-loop s (fx+ i 1) n))
+      (t nil)))
 
   ;; True for a legal field value: no NUL, CR, LF or other control octet, and no leading or trailing SP or HTAB.
   (def h2-field-value-valid ((s str)) -> bool
     (let ((n (len s)))
-      (or (fx= n 0)
-          (and (not (fx= (byte s 0) 32)) (not (fx= (byte s 0) 9))
-               (not (fx= (byte s (fx- n 1)) 32)) (not (fx= (byte s (fx- n 1)) 9))
-               (value-loop s 0 n)))))
+      (if (fx= n 0)
+        t
+        (let ((b0 (byte s 0)) (b1 (byte s (fx- n 1))))
+          (and (not (fx= b0 32)) (not (fx= b0 9)) (not (fx= b1 32)) (not (fx= b1 9))
+               (value-loop s 0 n))))))
+
+  ;; True when s[i..n) has no CTL/DEL and no SP or HTAB (fused field-value + no-blank validation via 4-byte VCHAR SWAR).
+  (def- vchar-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let ((w (bytes-u32-at s i)))
+         (if (fx= (fxand (fxor (fxor w (fx- w 555819297)) (fx+ w 16843009)) 2155905152) 0)
+           (vchar-loop s (fx+ i 4) n)
+           (let ((b0 (fxand w 255)) (b1 (fxand (fxshr w 8) 255)) (b2 (fxand (fxshr w 16) 255)) (b3 (fxshr w 24)))
+             (if (and (fx> b0 32) (not (fx= b0 127)) (fx> b1 32) (not (fx= b1 127))
+                      (fx> b2 32) (not (fx= b2 127)) (fx> b3 32) (not (fx= b3 127)))
+               (vchar-loop s (fx+ i 4) n)
+               nil)))))
+      ((fx>= i n) t)
+      (t (let ((b (byte s i)))
+           (if (and (fx> b 32) (not (fx= b 127))) (vchar-loop s (fx+ i 1) n) nil)))))
+
+  ;; True when s has no SP or HTAB.
+  (def- no-blank ((s str)) -> bool
+    (and (fx< (bytes-find-byte s 0 32) 0) (fx< (bytes-find-byte s 0 9) 0)))
 
   ;; Bit of a pseudo-header name: :method 1, :scheme 2, :authority 4, :path 8, :protocol 16, :status 32, else 0.
   (def- pseudo-bit ((nm str)) -> i64
-    (cond
-      ((equal nm ":method") 1)
-      ((equal nm ":scheme") 2)
-      ((equal nm ":authority") 4)
-      ((equal nm ":path") 8)
-      ((equal nm ":protocol") 16)
-      ((equal nm ":status") 32)
-      (t 0)))
-
-  ;; True for a connection-specific field name that HTTP/2 forbids.
-  (def- connection-specific ((nm str)) -> bool
-    (or (equal nm "connection") (equal nm "proxy-connection") (equal nm "keep-alive") (equal nm "transfer-encoding")
-        (equal nm "upgrade")))
+    (case (len nm)
+      ((5) (if (equal nm ":path") 8 0))
+      ((7)
+       (cond
+         ((equal nm ":method") 1)
+         ((equal nm ":scheme") 2)
+         ((equal nm ":status") 32)
+         (t 0)))
+      ((9) (if (equal nm ":protocol") 16 0))
+      ((10) (if (equal nm ":authority") 4 0))
+      (else 0)))
 
   ;; Decimal value of an all-digit string of at most 15 digits, or -1.
   (def- digits-value ((s str) (i i64) (acc i64)) -> i64
     (let ((n (len s)))
       (if (or (fx= n 0) (fx> n 15)) -1 (_cu/digits-loop s i n acc))))
 
-  ;; Accumulated scan state of a field list (has-host tells an empty Host field from an absent one).
-  (struct Scan
-    (mask i64)
-    (regular bool)
-    (method str)
-    (scheme str)
-    (authority str)
-    (path str)
-    (status str)
-    (protocol str)
-    (host str)
-    (has-host bool)
-    (clen i64))
+  ;; Zero-allocation ASCII case-insensitive equality of two strings of equal length.
+  (def- ascii-ci-eq-loop ((a str) (b str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fx= (_cu/lower (byte a i)) (_cu/lower (byte b i))) (ascii-ci-eq-loop a b (fx+ i 1) n))
+      (t nil)))
 
-  ;; True when s has no SP or HTAB: :scheme, :authority, :path and :protocol become an HTTP/1.1 request line when
-  ;; forwarded, so embedded whitespace would let a request smuggle another.
-  (def- no-blank ((s str)) -> bool
-    (and (fx< (string-find s " " 0) 0) (fx< (string-find s "\t" 0) 0)))
+  ;; True when strings a and b are equal ASCII case-insensitively (zero allocation).
+  (def- ascii-ci-eq? ((a str) (b str)) -> bool
+    (or (equal a b) (and (fx= (len a) (len b)) (ascii-ci-eq-loop a b 0 (len a)))))
 
-  ;; Records a pseudo-header field; allowed is the bit mask legal in this message kind.
-  (def- scan-pseudo ((sc Scan) (nm str) (v str) (allowed i64)) -> (values str Scan)
-    (let ((bit (pseudo-bit nm)))
-      (cond
-        ((scan-regular sc) (values "pseudo-header field after a regular field" sc))
-        ((fx= (fxand bit allowed) 0) (values (cat "pseudo-header field " nm " not allowed here") sc))
-        ((not (fx= (fxand (scan-mask sc) bit) 0)) (values (cat "duplicate pseudo-header field " nm) sc))
-        ((not (h2-field-value-valid v)) (values (cat "invalid value for " nm) sc))
-        ((and (not (fx= (fxand bit 30) 0)) (not (no-blank v))) (values (cat "whitespace in " nm) sc))
-        (t (let ((s2 (scan-with-mask sc (fxor (scan-mask sc) bit))))
-             (values ""
-                     (case bit
-                       ((1) (scan-with-method s2 v))
-                       ((2) (scan-with-scheme s2 v))
-                       ((4) (scan-with-authority s2 v))
-                       ((8) (scan-with-path s2 v))
-                       ((16) (scan-with-protocol s2 v))
-                       ((32) (scan-with-status s2 v))
-                       (else s2))))))))
+  ;; True for an RFC 9110 token octet (tchar, any letter case), zero allocation.
+  (def- token-byte-ok ((b i64)) -> bool
+    (if (and (fx>= b 65) (fx<= b 90)) t (name-byte-ok b)))
 
-  ;; Records a regular field; trailers forbids framing/routing fields (content-length, host, te), and allow-te
-  ;; restricts RFC 9113 Section 8.2.2's single `te: trailers` exception to HTTP/2 requests.
-  (def- scan-regular-field ((sc Scan) (nm str) (v str) (trailers bool) (allow-te bool)) -> (values str Scan)
-    (let ((s2 (if (scan-regular sc) sc (scan-with-regular sc t))))
-      (cond
-        ((not (h2-field-name-valid nm)) (values (cat "invalid field name " nm) sc))
-        ((not (h2-field-value-valid v)) (values (cat "invalid value for field " nm) sc))
-        ((connection-specific nm) (values (cat "connection-specific field " nm) sc))
-        ((and trailers (_cu/gs-forbidden-trailer-p nm)) (values (cat "forbidden trailer field " nm) sc))
-        ((equal nm "te")
-         (cond
-           ((not allow-te) (values "te field is only allowed in HTTP/2 requests" sc))
-           ((not (equal v "trailers")) (values "te field other than \"trailers\"" sc))
-           ((not (fx= (fxand (scan-mask s2) 64) 0)) (values "duplicate te field" sc))
-           (t (values "" (scan-with-mask s2 (fxor (scan-mask s2) 64))))))
-        ((equal nm "content-length")
-         (let ((n (digits-value v 0 0)))
-           (cond
-             ((fx< n 0) (values "invalid content-length" sc))
-             ((and (fx>= (scan-clen s2) 0) (not (fx= n (scan-clen s2)))) (values "conflicting content-length values" sc))
-             (t (values "" (scan-with-clen s2 n))))))
-        ((equal nm "host")
-         (cond
-           ((scan-has-host s2) (values "duplicate host field" sc))
-           ((not (no-blank v)) (values "whitespace in host" sc))
-           ((not (fx< (string-find v "@" 0) 0)) (values "host with userinfo" sc))
-           ((not (h1x/valid-host-value? v)) (values "invalid host field" sc))
-           (t (values "" (scan-with-has-host (scan-with-host s2 v) t)))))
-        (t (values "" s2)))))
+  ;; True when s[i..n) are all RFC 9110 token octets (any letter case).
+  (def- token-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((token-byte-ok (byte s i)) (token-loop s (fx+ i 1) n))
+      (t nil)))
 
-  ;; Scans every field in order; allowed is the legal pseudo-header mask, trailers enables trailer field bans.
-  (def- scan-loop ((fs (list hp/HpackField)) (sc Scan) (allowed i64) (trailers bool) (allow-te bool)) -> (values str Scan)
-    (if (null fs)
-      (values "" sc)
-      (let* ((f (car fs))
-             (nm (hp/hpackfield-name f)))
-        (bind ((err str) (s2 Scan))
-              (if (and (fx> (len nm) 0) (fx= (byte nm 0) 58))
-                (scan-pseudo sc nm (hp/hpackfield-value f) allowed)
-                (scan-regular-field sc nm (hp/hpackfield-value f) trailers allow-te))
-          (if (equal err "") (scan-loop (cdr fs) s2 allowed trailers allow-te) (values err s2))))))
-
-  ;; Fresh scan state.
-  (def- scan0 () -> Scan
-    (make-scan 0 nil "" "" "" "" "" "" "" nil -1))
-
-  ;; True for an RFC 9110 token (tchar octets, any letter case).
+  ;; True for an RFC 9110 token (tchar octets, any letter case), zero allocation.
   (def- token-valid ((s str)) -> bool
-    (h2-field-name-valid (string-downcase s)))
+    (let ((n (len s)))
+      (and (fx> n 0) (token-loop s 0 n))))
 
   ;; True when s[i..n) are letters, digits, "+", "-" or ".".
   (def- scheme-loop ((s str) (i i64) (n i64)) -> bool
@@ -181,11 +160,9 @@
   (def- scheme-valid ((s str)) -> bool
     (and (fx> (len s) 0) (_cu/ascii-alpha? (byte s 0)) (scheme-loop s 1 (len s))))
 
-  ;; Host and :authority agreement (RFC 9113 Section 8.3.1): when both are present they must name the same authority,
-  ;; so an empty Host never stands in for an absent one.
-  (def- host-shape ((sc Scan)) -> str
-    (if (and (scan-has-host sc) (not (fx= (fxand (scan-mask sc) 4) 0))
-             (not (equal (string-downcase (scan-host sc)) (string-downcase (scan-authority sc)))))
+  ;; Host and :authority agreement (RFC 9113 Section 8.3.1): zero-allocation case-insensitive comparison.
+  (def- host-shape ((mask i64) (has-host bool) (host str) (auth str)) -> str
+    (if (and has-host (not (fx= (fxand mask 4) 0)) (not (ascii-ci-eq? host auth)))
       "host field differs from :authority"
       ""))
 
@@ -200,83 +177,189 @@
         (t (fx>= (bytes-find-byte s 0 58) 0)))))
 
   ;; A plain CONNECT (RFC 9113 Section 8.5): no :scheme or :path and a valid host:port :authority.
-  (def- connect-shape ((sc Scan)) -> str
-    (let ((auth (scan-authority sc)))
-      (cond
-        ((not (fx= (fxand (scan-mask sc) 10) 0)) "CONNECT request with :scheme or :path")
-        ((or (fx= (fxand (scan-mask sc) 4) 0) (equal auth "")) "CONNECT request without a non-empty :authority")
-        ((not (fx< (string-find auth "@" 0) 0)) ":authority with userinfo")
-        ((or (not (h1x/valid-host-value? auth)) (not (has-port? auth))) "invalid CONNECT :authority")
-        ((and (scan-has-host sc) (equal (scan-host sc) "")) "empty host field")
-        (t (host-shape sc)))))
+  (def- connect-shape ((mask i64) (auth str) (has-host bool) (host str)) -> str
+    (cond
+      ((not (fx= (fxand mask 10) 0)) "CONNECT request with :scheme or :path")
+      ((or (fx= (fxand mask 4) 0) (fx= (len auth) 0)) "CONNECT request without a non-empty :authority")
+      ((fx>= (bytes-find-byte auth 0 64) 0) ":authority with userinfo")
+      ((or (not (h1x/valid-host-value? auth)) (not (has-port? auth))) "invalid CONNECT :authority")
+      ((and has-host (fx= (len host) 0)) "empty host field")
+      (t (host-shape mask has-host host auth))))
 
-  ;; Requests with a target (extended CONNECT included): a valid :scheme compared case-insensitively with http and
-  ;; https, a non-empty :path, a valid host[:port] authority for http(s) and extended CONNECT, no userinfo.
-  (def- target-shape ((sc Scan) (method str)) -> str
-    (let* ((m (scan-mask sc))
-           (path (scan-path sc))
-           (scheme (string-downcase (scan-scheme sc)))
-           (web (or (equal scheme "http") (equal scheme "https")))
-           (ext (not (fx= (fxand m 16) 0)))
-           (auth (not (fx= (fxand m 4) 0)))
-           (av (scan-authority sc)))
+  ;; Requests with a target (extended CONNECT included): zero-allocation :scheme check for http/https, valid authority/Host.
+  (def- target-shape ((mask i64) (method str) (raw-scheme str) (av str) (path str) (has-host bool) (host str)) -> str
+    (let* ((web (or (equal raw-scheme "https") (equal raw-scheme "http")
+                    (ascii-ci-eq? raw-scheme "https") (ascii-ci-eq? raw-scheme "http")))
+           (ext (not (fx= (fxand mask 16) 0)))
+           (auth (not (fx= (fxand mask 4) 0))))
       (cond
-        ((not (fx= (fxand m 10) 10)) "missing :scheme or :path")
-        ((not (scheme-valid scheme)) "invalid :scheme")
-        ((equal path "") "empty :path")
+        ((not (fx= (fxand mask 10) 10)) "missing :scheme or :path")
+        ((and (not web) (not (scheme-valid raw-scheme))) "invalid :scheme")
+        ((fx= (len path) 0) "empty :path")
         ((and web (not (fx= (byte path 0) 47)) (not (and (equal path "*") (equal method "OPTIONS"))))
          ":path must start with / (or be * for OPTIONS)")
-        ((and ext (or (not auth) (equal av ""))) "extended CONNECT without a non-empty :authority")
-        ((and web (not auth) (not (scan-has-host sc))) "missing :authority and host")
-        ((and web auth (equal av "")) "empty :authority")
-        ((and web (scan-has-host sc) (equal (scan-host sc) "")) "empty host field")
-        ((and (or web ext) auth (not (fx< (string-find av "@" 0) 0))) ":authority with userinfo")
+        ((and ext (or (not auth) (fx= (len av) 0))) "extended CONNECT without a non-empty :authority")
+        ((and web (not auth) (not has-host)) "missing :authority and host")
+        ((and web auth (fx= (len av) 0)) "empty :authority")
+        ((and web has-host (fx= (len host) 0)) "empty host field")
+        ((and (or web ext) auth (fx>= (bytes-find-byte av 0 64) 0)) ":authority with userinfo")
         ((and (or web ext) auth (not (h1x/valid-host-value? av))) "invalid :authority")
-        (t (host-shape sc)))))
+        (t (host-shape mask has-host host av)))))
 
-  ;; Checks the request-specific rules on a completed scan.
-  (def- request-shape ((sc Scan) (protocol bool)) -> str
-    (let* ((m (scan-mask sc))
-           (method (scan-method sc))
-           (ext (not (fx= (fxand m 16) 0))))
+  ;; Checks the request-specific rules on completed zero-alloc scan registers.
+  (def- request-shape ((mask i64) (method str) (scheme str) (auth str) (path str) (proto str)
+                       (has-host bool) (host str) (allow-proto bool)) -> str
+    (let ((ext (not (fx= (fxand mask 16) 0))))
       (cond
-        ((fx= (fxand m 1) 0) "missing :method")
+        ((fx= (fxand mask 1) 0) "missing :method")
         ((not (token-valid method)) "invalid :method")
-        ((and ext (not protocol)) ":protocol without SETTINGS_ENABLE_CONNECT_PROTOCOL")
+        ((and ext (not allow-proto)) ":protocol without SETTINGS_ENABLE_CONNECT_PROTOCOL")
         ((and ext (not (equal method "CONNECT"))) ":protocol on a non-CONNECT request")
-        ((and ext (not (token-valid (scan-protocol sc)))) "empty or invalid :protocol")
-        ((and (equal method "CONNECT") (not ext)) (connect-shape sc))
-        (t (target-shape sc method)))))
+        ((and ext (not (token-valid proto))) "empty or invalid :protocol")
+        ((and (equal method "CONNECT") (not ext)) (connect-shape mask auth has-host host))
+        (t (target-shape mask method scheme auth path has-host host)))))
+
+  ;; Phase-2 zero-alloc tail-recursive loop over regular fields (rejects any later pseudo-header, length-dispatched).
+  (def- scan-reg-loop ((fs (list hp/HpackField)) (trailers bool) (allow-te bool) (has-te bool) (has-host bool) (host str) (clen i64))
+      -> (values str bool str i64)
+    (if (null fs)
+      (values "" has-host host clen)
+      (let* ((f (car fs))
+             (nm (hp/hpackfield-name f))
+             (v (hp/hpackfield-value f))
+             (nlen (len nm)))
+        (cond
+          ((fx= nlen 0) (values (cat "invalid field name " nm) has-host host clen))
+          ((fx= (byte nm 0) 58) (values "pseudo-header field after a regular field" has-host host clen))
+          ((not (name-loop nm 0 nlen)) (values (cat "invalid field name " nm) has-host host clen))
+          ((not (h2-field-value-valid v)) (values (cat "invalid value for field " nm) has-host host clen))
+          (t (case nlen
+               ((2)
+                (if (equal nm "te")
+                  (cond
+                    (trailers (values (cat "forbidden trailer field " nm) has-host host clen))
+                    ((not allow-te) (values "te field is only allowed in HTTP/2 requests" has-host host clen))
+                    ((not (equal v "trailers")) (values "te field other than \"trailers\"" has-host host clen))
+                    (has-te (values "duplicate te field" has-host host clen))
+                    (t (scan-reg-loop (cdr fs) trailers allow-te t has-host host clen)))
+                  (scan-reg-loop (cdr fs) trailers allow-te has-te has-host host clen)))
+               ((4)
+                (if (equal nm "host")
+                  (cond
+                    (trailers (values (cat "forbidden trailer field " nm) has-host host clen))
+                    (has-host (values "duplicate host field" has-host host clen))
+                    ((not (no-blank v)) (values "whitespace in host" has-host host clen))
+                    ((fx>= (bytes-find-byte v 0 64) 0) (values "host with userinfo" has-host host clen))
+                    ((not (h1x/valid-host-value? v)) (values "invalid host field" has-host host clen))
+                    (t (scan-reg-loop (cdr fs) trailers allow-te has-te t v clen)))
+                  (scan-reg-loop (cdr fs) trailers allow-te has-te has-host host clen)))
+               ((7)
+                (if (equal nm "upgrade")
+                  (values (cat "connection-specific field " nm) has-host host clen)
+                  (scan-reg-loop (cdr fs) trailers allow-te has-te has-host host clen)))
+               ((10)
+                (if (or (equal nm "connection") (equal nm "keep-alive"))
+                  (values (cat "connection-specific field " nm) has-host host clen)
+                  (scan-reg-loop (cdr fs) trailers allow-te has-te has-host host clen)))
+               ((14)
+                (if (equal nm "content-length")
+                  (if trailers
+                    (values (cat "forbidden trailer field " nm) has-host host clen)
+                    (let ((n (digits-value v 0 0)))
+                      (cond
+                        ((fx< n 0) (values "invalid content-length" has-host host clen))
+                        ((and (fx>= clen 0) (not (fx= n clen))) (values "conflicting content-length values" has-host host clen))
+                        (t (scan-reg-loop (cdr fs) trailers allow-te has-te has-host host n)))))
+                  (scan-reg-loop (cdr fs) trailers allow-te has-te has-host host clen)))
+               ((16)
+                (if (equal nm "proxy-connection")
+                  (values (cat "connection-specific field " nm) has-host host clen)
+                  (scan-reg-loop (cdr fs) trailers allow-te has-te has-host host clen)))
+               ((17)
+                (if (equal nm "transfer-encoding")
+                  (values (cat "connection-specific field " nm) has-host host clen)
+                  (scan-reg-loop (cdr fs) trailers allow-te has-te has-host host clen)))
+               (else (scan-reg-loop (cdr fs) trailers allow-te has-te has-host host clen))))))))
+
+  ;; Phase-1 zero-alloc request pseudo-header loop, transitioning directly to scan-reg-loop on the first regular field.
+  (def- scan-req-pseudo ((fs (list hp/HpackField)) (mask i64) (meth str) (sch str) (auth str) (path str) (proto str)
+                         (allow-proto bool)) -> (values str str i64)
+    (if (null fs)
+      (values (request-shape mask meth sch auth path proto nil "" allow-proto) meth -1)
+      (let* ((f (car fs))
+             (nm (hp/hpackfield-name f))
+             (v (hp/hpackfield-value f)))
+        (if (and (fx> (len nm) 0) (fx= (byte nm 0) 58))
+          (let ((bit (pseudo-bit nm)))
+            (cond
+              ((fx= (fxand bit 31) 0) (values (cat "pseudo-header field " nm " not allowed here") "" -1))
+              ((not (fx= (fxand mask bit) 0)) (values (cat "duplicate pseudo-header field " nm) "" -1))
+              ((fx= bit 1)
+               (if (not (h2-field-value-valid v))
+                 (values (cat "invalid value for " nm) "" -1)
+                 (scan-req-pseudo (cdr fs) (fxor mask 1) v sch auth path proto allow-proto)))
+              ((not (vchar-loop v 0 (len v)))
+               (if (not (h2-field-value-valid v))
+                 (values (cat "invalid value for " nm) "" -1)
+                 (values (cat "whitespace in " nm) "" -1)))
+              (t (let ((m2 (fxor mask bit)))
+                   (case bit
+                     ((2) (scan-req-pseudo (cdr fs) m2 meth v auth path proto allow-proto))
+                     ((4) (scan-req-pseudo (cdr fs) m2 meth sch v path proto allow-proto))
+                     ((8) (scan-req-pseudo (cdr fs) m2 meth sch auth v proto allow-proto))
+                     (else (scan-req-pseudo (cdr fs) m2 meth sch auth path v allow-proto)))))))
+          (bind ((err str) (hh bool) (h str) (cl i64)) (scan-reg-loop fs nil t nil nil "" -1)
+            (if (fx= (len err) 0)
+              (values (request-shape mask meth sch auth path proto hh h allow-proto) meth cl)
+              (values err "" -1)))))))
+
+  ;; Phase-1 zero-alloc response pseudo-header loop (:status only), transitioning directly to scan-reg-loop.
+  (def- scan-resp-pseudo ((fs (list hp/HpackField)) (has-st bool) (st str)) -> (values str str i64)
+    (if (null fs)
+      (values "" st -1)
+      (let* ((f (car fs))
+             (nm (hp/hpackfield-name f))
+             (v (hp/hpackfield-value f)))
+        (if (and (fx> (len nm) 0) (fx= (byte nm 0) 58))
+          (cond
+            ((not (equal nm ":status")) (values (cat "pseudo-header field " nm " not allowed here") "" -1))
+            (has-st (values (cat "duplicate pseudo-header field " nm) "" -1))
+            ((not (h2-field-value-valid v)) (values (cat "invalid value for " nm) "" -1))
+            (t (scan-resp-pseudo (cdr fs) t v)))
+          (bind ((err str) (_hh bool) (_h str) (cl i64)) (scan-reg-loop fs nil nil nil nil "" -1)
+            (values err st cl))))))
 
   ;; Validates a request header list; returns (values error method content-length) with error "" when valid and
   ;; content-length -1 when absent. protocol enables RFC 8441 :protocol.
   (def h2-validate-request ((fs (list hp/HpackField)) (protocol bool)) -> (values str str i64)
-    (bind ((err str) (sc Scan)) (scan-loop fs (scan0) 31 nil t)
-      (if (equal err "")
-        (values (request-shape sc protocol) (scan-method sc) (scan-clen sc))
-        (values err "" -1))))
+    (scan-req-pseudo fs 0 "" "" "" "" "" protocol))
 
   ;; Validates a response header list; returns (values error status content-length).
   (def h2-validate-response ((fs (list hp/HpackField))) -> (values str i64 i64)
-    (bind ((err str) (sc Scan)) (scan-loop fs (scan0) 32 nil nil)
-      (let ((st (scan-status sc)))
-        (cond
-          ((not (equal err "")) (values err 0 -1))
-          ((not (fx= (len st) 3)) (values "missing or malformed :status" 0 -1))
-          (t (let ((code (digits-value st 0 0)))
-               (cond
-                 ((or (fx< code 100) (fx> code 599)) (values "invalid :status" 0 -1))
-                 ((fx= code 101) (values ":status 101 is not allowed in HTTP/2" 0 -1))
-                 ((and (fx>= (scan-clen sc) 0) (or (fx< code 200) (fx= code 204)))
-                  (values "content-length is not allowed in 1xx or 204 responses" 0 -1))
-                 (t (values "" code (scan-clen sc))))))))))
+    (bind ((err str) (st str) (cl i64)) (scan-resp-pseudo fs nil "")
+      (cond
+        ((fx> (len err) 0) (values err 0 -1))
+        ((not (fx= (len st) 3)) (values "missing or malformed :status" 0 -1))
+        (t (let ((d0 (fx- (byte st 0) 48)) (d1 (fx- (byte st 1) 48)) (d2 (fx- (byte st 2) 48)))
+             (if (or (fx< d0 1) (fx> d0 5) (fx< d1 0) (fx> d1 9) (fx< d2 0) (fx> d2 9))
+               (values "invalid :status" 0 -1)
+               (let ((code (fx+ (fx* d0 100) (fx+ (fx* d1 10) d2))))
+                 (cond
+                   ((fx= code 101) (values ":status 101 is not allowed in HTTP/2" 0 -1))
+                   ((and (fx>= cl 0) (or (fx< code 200) (fx= code 204)))
+                    (values "content-length is not allowed in 1xx or 204 responses" 0 -1))
+                   (t (values "" code cl))))))))))
 
   ;; Validates a trailer section: regular fields only, forbidding framing and routing fields.
   (def h2-validate-trailers ((fs (list hp/HpackField))) -> str
-    (bind ((err str) (_sc Scan)) (scan-loop fs (scan0) 0 t nil)
-      err))
+    (if (and (pairp fs) (let ((nm (hp/hpackfield-name (car fs)))) (and (fx> (len nm) 0) (fx= (byte nm 0) 58))))
+      (cat "pseudo-header field " (hp/hpackfield-name (car fs)) " not allowed here")
+      (bind ((err str) (_hh bool) (_h str) (_cl i64)) (scan-reg-loop fs t nil nil nil "" -1)
+        err)))
 
   ;; Validates regular fields only (for hand-built header lists; allows host, content-length and te: trailers).
   (def h2-validate-fields ((fs (list hp/HpackField))) -> str
-    (bind ((err str) (_sc Scan)) (scan-loop fs (scan0) 0 nil t)
-      err)))
+    (if (and (pairp fs) (let ((nm (hp/hpackfield-name (car fs)))) (and (fx> (len nm) 0) (fx= (byte nm 0) 58))))
+      (cat "pseudo-header field " (hp/hpackfield-name (car fs)) " not allowed here")
+      (bind ((err str) (_hh bool) (_h str) (_cl i64)) (scan-reg-loop fs nil t nil nil "" -1)
+        err))))

@@ -4852,7 +4852,7 @@ int main(int argc, char **argv) {
     st_check(alien_ml_ffi_abi_version() == RT_FFI_ABI_VERSION, "ABI version");
     st_check(alien_ml_ffi_create("tpu", 0) == NULL && strstr(alien_ml_ffi_last_error(), "invalid backend") != NULL,
              "unknown backend");
-    st_check(rt_ffi_shampoo_selftest() == 0, "optimizer FFI selftest");
+    /* Optimizer FFI selftest retired to Pure-Alien C-ABI (tests/ml/ffi/m14_shampoo_ffi_test.aln, Wave 8F). */
     /* The cuBLASLt graph-scan telemetry counter is read by tests/ml/m20_rt_cpu_ws_cabi_test.aln through the whitebox shim. */
     (void)g_st_ws_graph_scans;
     st_sigbus();

@@ -1313,18 +1313,11 @@
   (def score-accum-touched-docs ((acc &ScoreAccum)) -> i64
     (i32-vec-ref (scoreaccum-val acc) 2))
 
-  ;; 4x-unrolled bulk i32-vec slice copy dst[doff+i..doff+n) <- src[soff+i..soff+n).
-  ;; @opt-hot
+  ;; Bulk i32-vec slice copy dst[doff+i..doff+n) <- src[soff+i..soff+n).
   (def- copy-i32-4x! ((dst !i32-vec) (doff i64) (src &i32-vec) (soff i64) (i i64) (n i64)) -> !i32-vec
-    (cond
-      ((fx<= (fx+ i 4) n)
-       (let* ((dp (fx+ doff i)) (sp (fx+ soff i))
-              ((d1 !i32-vec) (i32-vec-set dst dp (i32-vec-ref src sp)))
-              ((d2 !i32-vec) (i32-vec-set d1 (fx+ dp 1) (i32-vec-ref src (fx+ sp 1))))
-              ((d3 !i32-vec) (i32-vec-set d2 (fx+ dp 2) (i32-vec-ref src (fx+ sp 2)))))
-         (copy-i32-4x! (i32-vec-set d3 (fx+ dp 3) (i32-vec-ref src (fx+ sp 3))) doff src soff (fx+ i 4) n)))
-      ((fx< i n) (copy-i32-4x! (i32-vec-set dst (fx+ doff i) (i32-vec-ref src (fx+ soff i))) doff src soff (fx+ i 1) n))
-      (t dst)))
+    (if (fx>= i n)
+      dst
+      (copy-i32-4x! (i32-vec-set dst (fx+ doff i) (i32-vec-ref src (fx+ soff i))) doff src soff (fx+ i 1) n)))
 
   ;; Pure ro-fns open-addressed linear probe: returns dense slot >= 0 on hit, or (-1 - bucket) on empty slot.
   ;; @opt-hot
@@ -1353,6 +1346,23 @@
              (b0 (sa-hash-cid cid dmask)))
         (sa-rehash-dense! (sa-dir-ins! dst (fx+ cid 1) s b0 dmask) pbase (fx+ s 1) nc dmask))))
 
+  ;; Shared ScoreAccum arena reallocator: grows directory to ndcap and/or chunk pool to nccap in one copy.
+  (def- sa-grow-to! ((v !i32-vec) (nc i64) (pbase i64) (ndcap i64) (nccap i64) (grow-d bool)) -> !i32-vec
+    (let* ((npbase (fx+ 8 (fxshl ndcap 1)))
+           (ntot (fx+ npbase (fx* nccap (sa-chunk-lanes))))
+           ((dst0 !i32-vec) (i32-vec-make ntot 0))
+           (planes (fx* nc (sa-chunk-lanes))))
+      (if (not grow-d)
+        (let (((dst1 !i32-vec) (copy-i32-4x! dst0 0 v 0 0 (fx+ pbase planes))))
+          (i32-vec-set dst1 5 nccap))
+        (let* (((dst1 !i32-vec) (copy-i32-4x! dst0 0 v 0 0 8))
+               ((dst2 !i32-vec) (if (fx> planes 0) (copy-i32-4x! dst1 npbase v pbase 0 planes) dst1))
+               ((dst3 !i32-vec) (i32-vec-set dst2 3 ndcap))
+               ((dst4 !i32-vec) (i32-vec-set dst3 4 (fx- ndcap 1)))
+               ((dst5 !i32-vec) (i32-vec-set dst4 5 nccap))
+               ((dst6 !i32-vec) (i32-vec-set dst5 7 npbase)))
+          (sa-rehash-dense! dst6 npbase 0 nc (fx- ndcap 1))))))
+
   ;; Grow directory and/or chunk pool (up to 674,084 distinct chunks = 43.1M docs in 512 MiB i32-vec).
   (def- sa-ensure-cap! ((v !i32-vec) (nc i64) (dcap i64) (ccap i64) (pbase i64)) -> !i32-vec
     (let* ((grow-d (and (fx< dcap (sa-max-dcap)) (fx>= (fxshl (fx+ nc 1) 2) (fx* dcap 3))))
@@ -1367,20 +1377,8 @@
                     0))
                (nccap (if grow-p
                         (imin max-ccap (imax (fx+ nc 1) (if (fx< ccap 64) (fxshl ccap 2) (fxshl ccap 1))))
-                        (imin max-ccap ccap)))
-               (ntot (fx+ npbase (fx* nccap (sa-chunk-lanes))))
-               ((dst0 !i32-vec) (i32-vec-make ntot 0))
-               (planes (fx* nc (sa-chunk-lanes))))
-          (if (not grow-d)
-            (let (((dst1 !i32-vec) (copy-i32-4x! dst0 0 v 0 0 (fx+ pbase planes))))
-              (i32-vec-set dst1 5 nccap))
-            (let* (((dst1 !i32-vec) (copy-i32-4x! dst0 0 v 0 0 8))
-                   ((dst2 !i32-vec) (if (fx> planes 0) (copy-i32-4x! dst1 npbase v pbase 0 planes) dst1))
-                   ((dst3 !i32-vec) (i32-vec-set dst2 3 ndcap))
-                   ((dst4 !i32-vec) (i32-vec-set dst3 4 (fx- ndcap 1)))
-                   ((dst5 !i32-vec) (i32-vec-set dst4 5 nccap))
-                   ((dst6 !i32-vec) (i32-vec-set dst5 7 npbase)))
-              (sa-rehash-dense! dst6 npbase 0 nc (fx- ndcap 1))))))))
+                        (imin max-ccap ccap))))
+          (sa-grow-to! v nc pbase ndcap nccap grow-d)))))
 
   ;; Borrowed lookup for score-accum-doc-score.
   (def- doc-score-buf ((v &i32-vec) (doc i64)) -> f64
@@ -1418,27 +1416,6 @@
   (def score-accum-doc-hits ((acc &ScoreAccum) (doc i64)) -> i64
     (doc-hits-buf (scoreaccum-val acc) doc))
 
-  ;; Insert a brand-new chunk for doc into arena v on directory miss (normalizes -0.0 via f64+ 0.0 delta).
-  (def- sa-add-miss! ((v !i32-vec) (cid i64) (off i64) (delta f64)) -> !i32-vec
-    (let* ((nc (i32-vec-ref v 1)) (act (i32-vec-ref v 2))
-           (dcap (i32-vec-ref v 3)) (ccap (i32-vec-ref v 5)) (pbase (i32-vec-ref v 7))
-           ((v0 !i32-vec) (sa-ensure-cap! v nc dcap ccap pbase))
-           (dmask1 (i32-vec-ref v0 4)) (pbase1 (i32-vec-ref v0 7))
-           (cid1 (fx+ cid 1))
-           (bkt (fx- -1 (sa-probe v0 cid1 (sa-hash-cid cid dmask1) dmask1)))
-           (doff (fx+ 8 (fxshl bkt 1)))
-           (cbase (fx+ pbase1 (fx* nc (sa-chunk-lanes))))
-           (moff (fx+ cbase (if (fx< off 32) 1 2)))
-           (bit (fxshl 1 (fxand off 31)))
-           ((v1 !i32-vec) (i32-vec-set v0 doff cid1))
-           ((v2 !i32-vec) (i32-vec-set v1 (fx+ doff 1) nc))
-           ((v3 !i32-vec) (i32-vec-set v2 cbase cid))
-           ((v4 !i32-vec) (sa-write-u32! v3 moff bit))
-           ((v5 !i32-vec) (sa-write-f64! v4 (fx+ (fx+ cbase 4) (fxshl off 1)) (f64+ 0.0 delta)))
-           ((v6 !i32-vec) (i32-vec-set v5 (fx+ (fx+ cbase 132) off) 1))
-           ((v7 !i32-vec) (i32-vec-set v6 1 (fx+ nc 1))))
-      (i32-vec-set v7 2 (fx+ act 1))))
-
   ;; Add delta score and +1 hit to doc in place with ZERO heap allocation on hit (no-op if out of bounds).
   ;; @opt-hot
   (def score-accum-add! ((acc ScoreAccum) (doc i64) (delta f64)) -> ScoreAccum
@@ -1458,7 +1435,8 @@
                        ((fx= k0 0) (fx- -1 b0))
                        (t (sa-probe v cid1 (fxand (fx+ b0 1) dmask) dmask)))))
           (if (fx< slot 0)
-            (make-scoreaccum (sa-add-miss! v cid off delta))
+            (let ((bit (fxshl 1 (fxand off 31))))
+              (make-scoreaccum (sa-add-chunk-mask! v cid (if (fx< off 32) bit 0) (if (fx< off 32) 0 bit) delta)))
             (let* ((pbase (i32-vec-ref v 7))
                    (cbase (fx+ pbase (fx* slot (sa-chunk-lanes))))
                    (soff (fx+ (fx+ cbase 4) (fxshl off 1)))
@@ -1489,23 +1467,49 @@
              ((v2 !i32-vec) (i32-vec-set v1 hoff nh)))
         (sa-mask32-apply! v2 cbase base-off (fxand m (fx- m 1)) delta))))
 
-  ;; Ensure chunk-id has an allocated slot in arena v and return updated v (cold-alloc on miss).
-  (def- sa-ensure-chunk! ((v !i32-vec) (cid i64)) -> !i32-vec
-    (let* ((dmask (i32-vec-ref v 4)) (cid1 (fx+ cid 1))
-           (slot (sa-probe v cid1 (sa-hash-cid cid dmask) dmask)))
-      (if (fx>= slot 0)
+  ;; Allocate a brand-new chunk slot for absent cid in arena v, returning updated v (new slot == old nc).
+  (def- sa-alloc-chunk! ((v !i32-vec) (cid i64)) -> !i32-vec
+    (let* ((nc (i32-vec-ref v 1)) (dcap (i32-vec-ref v 3))
+           (ccap (i32-vec-ref v 5)) (pbase (i32-vec-ref v 7))
+           ((v0 !i32-vec) (sa-ensure-cap! v nc dcap ccap pbase))
+           (dmask1 (i32-vec-ref v0 4)) (pbase1 (i32-vec-ref v0 7))
+           (cid1 (fx+ cid 1))
+           (bkt (fx- -1 (sa-probe v0 cid1 (sa-hash-cid cid dmask1) dmask1)))
+           (doff (fx+ 8 (fxshl bkt 1)))
+           (cbase (fx+ pbase1 (fx* nc (sa-chunk-lanes))))
+           ((v1 !i32-vec) (i32-vec-set v0 doff cid1))
+           ((v2 !i32-vec) (i32-vec-set v1 (fx+ doff 1) nc))
+           ((v3 !i32-vec) (i32-vec-set v2 cbase cid)))
+      (i32-vec-set v3 1 (fx+ nc 1))))
+
+  ;; Pre-reserve capacity for at least want-chunks total chunks in a single growth (zero wasted intermediate copies).
+  (def- sa-reserve-chunks! ((v !i32-vec) (want-chunks i64)) -> !i32-vec
+    (let* ((nc (i32-vec-ref v 1)) (dcap (i32-vec-ref v 3)) (ccap (i32-vec-ref v 5))
+           (pbase (i32-vec-ref v 7)) (want (imin want-chunks (fxshr (fx+ (i32-vec-ref v 0) 63) 6))))
+      (if (fx<= want ccap)
         v
-        (let* ((nc (i32-vec-ref v 1)) (dcap (i32-vec-ref v 3))
-               (ccap (i32-vec-ref v 5)) (pbase (i32-vec-ref v 7))
-               ((v0 !i32-vec) (sa-ensure-cap! v nc dcap ccap pbase))
-               (dmask1 (i32-vec-ref v0 4)) (pbase1 (i32-vec-ref v0 7))
-               (bkt (fx- -1 (sa-probe v0 cid1 (sa-hash-cid cid dmask1) dmask1)))
-               (doff (fx+ 8 (fxshl bkt 1)))
-               (cbase (fx+ pbase1 (fx* nc (sa-chunk-lanes))))
-               ((v1 !i32-vec) (i32-vec-set v0 doff cid1))
-               ((v2 !i32-vec) (i32-vec-set v1 (fx+ doff 1) nc))
-               ((v3 !i32-vec) (i32-vec-set v2 cbase cid)))
-          (i32-vec-set v3 1 (fx+ nc 1))))))
+        (let* ((ndcap (imin (next-pow2-sa (imax dcap (fx+ (fx+ want (fxshr want 1)) 2)) 16) (sa-max-dcap)))
+               (max-ccap (fx/ (fx- (sa-max-lanes) (fx+ 8 (fxshl ndcap 1))) (sa-chunk-lanes)))
+               (nccap (imin want max-ccap)))
+          (if (and (fx<= nccap ccap) (fx<= ndcap dcap)) v (sa-grow-to! v nc pbase ndcap nccap (fx> ndcap dcap)))))))
+
+  ;; Apply non-empty 64-bit mask (mlo, mhi) to chunk cid in place with a single directory lookup on hit.
+  ;; @opt-hot
+  (def- sa-add-chunk-mask! ((v !i32-vec) (cid i64) (mlo i64) (mhi i64) (delta f64)) -> !i32-vec
+    (let* ((dmask (i32-vec-ref v 4))
+           (slot0 (sa-probe v (fx+ cid 1) (sa-hash-cid cid dmask) dmask))
+           (miss (fx< slot0 0))
+           (slot (if miss (i32-vec-ref v 1) slot0))
+           ((v0 !i32-vec) (if miss (sa-alloc-chunk! v cid) v))
+           (cbase (fx+ (i32-vec-ref v0 7) (fx* slot (sa-chunk-lanes))))
+           (olo (if miss 0 (sa-read-u32 v0 (fx+ cbase 1))))
+           (ohi (if miss 0 (sa-read-u32 v0 (fx+ cbase 2))))
+           (add-lo (i64-popcnt (fxand mlo (fxxor 4294967295 olo))))
+           (add-hi (i64-popcnt (fxand mhi (fxxor 4294967295 ohi))))
+           ((v1 !i32-vec) (sa-mask32-apply! (sa-mask32-apply! v0 cbase 0 mlo delta) cbase 32 mhi delta))
+           ((v2 !i32-vec) (sa-write-u32! v1 (fx+ cbase 1) (fxor olo mlo)))
+           ((v3 !i32-vec) (sa-write-u32! v2 (fx+ cbase 2) (fxor ohi mhi))))
+      (i32-vec-set v3 2 (fx+ (i32-vec-ref v3 2) (fx+ add-lo add-hi)))))
 
   ;; Add uniform delta and +1 hit to all docs selected by 64-bit mask (mask-lo32, mask-hi32) in chunk-id.
   ;; Validates chunk-id against max-chunks BEFORE shifting and skips empty effective masks cleanly.
@@ -1523,19 +1527,7 @@
                (mhi (fxand mask-hi32 hi-lim)))
           (if (and (fx= mlo 0) (fx= mhi 0))
             (make-scoreaccum v)
-            (let* (((v0 !i32-vec) (sa-ensure-chunk! v chunk-id))
-                   (dmask (i32-vec-ref v0 4))
-                   (slot (sa-probe v0 (fx+ chunk-id 1) (sa-hash-cid chunk-id dmask) dmask))
-                   (cbase (fx+ (i32-vec-ref v0 7) (fx* slot (sa-chunk-lanes))))
-                   (olo (sa-read-u32 v0 (fx+ cbase 1)))
-                   (ohi (sa-read-u32 v0 (fx+ cbase 2)))
-                   (add-lo (i64-popcnt (fxand mlo (fxxor 4294967295 olo))))
-                   (add-hi (i64-popcnt (fxand mhi (fxxor 4294967295 ohi))))
-                   ((v1 !i32-vec) (sa-mask32-apply! (sa-mask32-apply! v0 cbase 0 mlo delta) cbase 32 mhi delta))
-                   ((v2 !i32-vec) (sa-write-u32! v1 (fx+ cbase 1) (fxor olo mlo)))
-                   ((v3 !i32-vec) (sa-write-u32! v2 (fx+ cbase 2) (fxor ohi mhi)))
-                   (nact (fx+ (i32-vec-ref v3 2) (fx+ add-lo add-hi))))
-              (make-scoreaccum (i32-vec-set v3 2 nact))))))))
+            (make-scoreaccum (sa-add-chunk-mask! v chunk-id mlo mhi delta)))))))
 
   ;; Find first index in [i, hi) with valid in-bounds chunk offset in [0, max-off), or hi if none.
   (def- find-valid-off ((offs i32-vec) (i i64) (hi i64) (max-off i64)) -> i64
@@ -1591,21 +1583,33 @@
                (first-i (find-valid-off offs lo1 hi1 max-off)))
           (if (fx>= first-i hi1)
             (make-scoreaccum v)
-            (let* (((v0 !i32-vec) (sa-ensure-chunk! v chunk-id))
-                   (dmask (i32-vec-ref v0 4))
-                   (slot (sa-probe v0 (fx+ chunk-id 1) (sa-hash-cid chunk-id dmask) dmask))
+            (let* ((dmask (i32-vec-ref v 4))
+                   (slot0 (sa-probe v (fx+ chunk-id 1) (sa-hash-cid chunk-id dmask) dmask))
+                   (miss (fx< slot0 0))
+                   (slot (if miss (i32-vec-ref v 1) slot0))
+                   ((v0 !i32-vec) (if miss (sa-alloc-chunk! v chunk-id) v))
                    (cbase (fx+ (i32-vec-ref v0 7) (fx* slot (sa-chunk-lanes))))
                    ((v1 !i32-vec) (sa-deltas-scores! v0 (fx+ cbase 4) max-off offs deltas first-i hi1)))
               (make-scoreaccum (sa-deltas-hits! v1 cbase max-off offs first-i hi1))))))))
 
-  ;; Stream set bits of 60-bit word w at doc base into ScoreAccum, stopping early once base + bit >= nd.
-  (def- sa-add-wp60-word! ((acc ScoreAccum) (base i64) (nd i64) (w i64) (wgt f64)) -> ScoreAccum
-    (if (fx= w 0)
-      acc
-      (let ((d (fx+ base (i64-ctz w))))
-        (if (fx>= d nd)
-          acc
-          (sa-add-wp60-word! (score-accum-add! acc d wgt) base nd (fxand w (fx- w 1)) wgt)))))
+  ;; Batch-apply all set bits of 60-bit WP60 word w at doc base into <= 2 ScoreAccum 64-doc chunks (pure fixnum).
+  ;; Masks w to <=60 bits so even a forged negative/high-bit word can never leak bits or shift negatively.
+  ;; @opt-hot
+  (def- sa-add-wp60-word! ((v !i32-vec) (base i64) (nd i64) (w i64) (wgt f64)) -> !i32-vec
+    (let* ((rem (fx- nd base))
+           (wc (fxand w (if (fx< rem 60) (fx- (fxshl 1 rem) 1) 1152921504606846975))))
+      (if (fx= wc 0)
+        v
+        (let* ((c0 (fxshr base 6)) (off0 (fxand base 63)) (lo-half (fx< off0 32))
+               (s (if lo-half off0 (fx- off0 32)))
+               (sh-part (fxshl (fxand wc (fx- (fxshl 1 (fx- 32 s)) 1)) s))
+               (lo0 (if lo-half sh-part 0))
+               (hi0 (if lo-half (fxand (fxshr wc (fx- 32 s)) 4294967295) sh-part))
+               ((v1 !i32-vec) (if (and (fx= lo0 0) (fx= hi0 0)) v (sa-add-chunk-mask! v c0 lo0 hi0 wgt))))
+          (if (fx<= off0 4)
+            v1
+            (let ((m1 (fxshr wc (fx- 64 off0))))
+              (if (fx= m1 0) v1 (sa-add-chunk-mask! v1 (fx+ c0 1) (fxand m1 4294967295) (fxshr m1 32) wgt))))))))
 
   ;; Stream PsTiny docs[i..n) into ScoreAccum, terminating immediately once docs[i] >= nd.
   (def- sa-add-tiny-loop! ((acc ScoreAccum) (docs i32-vec) (i i64) (n i64) (nd i64) (wgt f64)) -> ScoreAccum
@@ -1614,23 +1618,45 @@
       (let ((d (i32-vec-ref docs i)))
         (if (fx>= d nd) acc (sa-add-tiny-loop! (score-accum-add! acc d wgt) docs (fx+ i 1) n nd wgt)))))
 
-  ;; Stream PsWp60 (cs, ws)[i..nc) into ScoreAccum, terminating immediately once chunk * 60 >= nd.
-  (def- sa-add-wp60-loop! ((acc ScoreAccum) (cs i32-vec) (ws i64-vec) (i i64) (nc i64) (nd i64) (wgt f64)) -> ScoreAccum
+  ;; Stream PsWp60 (cs, ws)[i..nc) directly into affine !i32-vec ScoreAccum arena via 64-doc chunk masks.
+  ;; Skips any negative chunk index (forged non-canonical PsWp60) and stops at first chunk with base >= nd.
+  (def- sa-add-wp60-loop! ((v !i32-vec) (cs i32-vec) (ws i64-vec) (i i64) (nc i64) (nd i64) (wgt f64)) -> !i32-vec
     (if (fx>= i nc)
-      acc
-      (let ((base (fx* (i32-vec-ref cs i) 60)))
-        (if (fx>= base nd)
-          acc
-          (sa-add-wp60-loop! (sa-add-wp60-word! acc base nd (i64-vec-ref ws i) wgt) cs ws (fx+ i 1) nc nd wgt)))))
+      v
+      (let ((c (i32-vec-ref cs i)))
+        (cond
+          ((fx< c 0) (sa-add-wp60-loop! v cs ws (fx+ i 1) nc nd wgt))
+          ((fx>= (fx* c 60) nd) v)
+          (t
+           (let ((w (i64-vec-ref ws i)))
+             (if (fx= w 0)
+               (sa-add-wp60-loop! v cs ws (fx+ i 1) nc nd wgt)
+               (sa-add-wp60-loop! (sa-add-wp60-word! v (fx* c 60) nd w wgt) cs ws (fx+ i 1) nc nd wgt))))))))
 
-  ;; Stream PsDense ws[i..lim) into ScoreAccum (lim already clipped to universe words).
-  (def- sa-add-dense-loop! ((acc ScoreAccum) (ws i64-vec) (i i64) (lim i64) (nd i64) (wgt f64)) -> ScoreAccum
+  ;; Stream PsDense ws[i..lim) directly into affine !i32-vec ScoreAccum arena via 64-doc chunk masks.
+  (def- sa-add-dense-loop! ((v !i32-vec) (ws i64-vec) (i i64) (lim i64) (nd i64) (wgt f64)) -> !i32-vec
     (if (fx>= i lim)
-      acc
+      v
       (let ((w (i64-vec-ref ws i)))
         (if (fx= w 0)
-          (sa-add-dense-loop! acc ws (fx+ i 1) lim nd wgt)
-          (sa-add-dense-loop! (sa-add-wp60-word! acc (fx* i 60) nd w wgt) ws (fx+ i 1) lim nd wgt)))))
+          (sa-add-dense-loop! v ws (fx+ i 1) lim nd wgt)
+          (sa-add-dense-loop! (sa-add-wp60-word! v (fx* i 60) nd w wgt) ws (fx+ i 1) lim nd wgt)))))
+
+  ;; Count non-zero in-universe PsWp60 chunks (0 <= cs[i] <= max-c60, ws[i] != 0); stops at first chunk > max-c60.
+  (def- sa-count-wp60-in ((cs i32-vec) (ws i64-vec) (i i64) (nc i64) (max-c60 i64) (acc i64)) -> i64
+    (if (fx>= i nc)
+      acc
+      (let ((c (i32-vec-ref cs i)))
+        (cond
+          ((fx< c 0) (sa-count-wp60-in cs ws (fx+ i 1) nc max-c60 acc))
+          ((fx> c max-c60) acc)
+          (t (sa-count-wp60-in cs ws (fx+ i 1) nc max-c60 (if (fx= (i64-vec-ref ws i) 0) acc (fx+ acc 1))))))))
+
+  ;; Count non-zero words in PsDense ws[0..lim) so sparse or forged zero-filled dense sets never over-reserve.
+  (def- sa-count-dense-nz ((ws i64-vec) (i i64) (lim i64) (acc i64)) -> i64
+    (if (fx>= i lim)
+      acc
+      (sa-count-dense-nz ws (fx+ i 1) lim (if (fx= (i64-vec-ref ws i) 0) acc (fx+ acc 1)))))
 
   ;; Stream an entire PostingSet into ScoreAccum adding uniform weight and +1 hit per in-universe doc.
   (def score-accum-add-posting! ((acc ScoreAccum) (s ps/PostingSet) (weight f64)) -> ScoreAccum
@@ -1640,10 +1666,20 @@
         (match s
           ((ps/PsEmpty) acc)
           ((ps/PsTiny docs) (sa-add-tiny-loop! acc docs 0 (i32-vec-len docs) nd weight))
-          ((ps/PsWp60 cs ws _) (sa-add-wp60-loop! acc cs ws 0 (i32-vec-len cs) nd weight))
+          ((ps/PsWp60 cs ws _)
+           (let* ((nc (i32-vec-len cs))
+                  (max-c60 (ps/wp60-div60 (fx- nd 1)))
+                  (in-nz (sa-count-wp60-in cs ws 0 nc max-c60 0))
+                  ((v0 !i32-vec) (scoreaccum-val acc))
+                  ((v1 !i32-vec) (if (fx> in-nz 0) (sa-reserve-chunks! v0 in-nz) v0)))
+             (make-scoreaccum (sa-add-wp60-loop! v1 cs ws 0 nc nd weight))))
           ((ps/PsDense ws _)
-           (let ((lim (imin (i64-vec-len ws) (fx+ (ps/wp60-div60 (fx- nd 1)) 1))))
-             (sa-add-dense-loop! acc ws 0 lim nd weight)))))))
+           (let* ((lim (imin (i64-vec-len ws) (fx+ (ps/wp60-div60 (fx- nd 1)) 1)))
+                  (nz (sa-count-dense-nz ws 0 lim 0))
+                  (cap-est (imin nz (fxshr (fx+ (fx* lim 60) 63) 6)))
+                  ((v0 !i32-vec) (scoreaccum-val acc))
+                  ((v1 !i32-vec) (if (fx> cap-est 0) (sa-reserve-chunks! v0 cap-est) v0)))
+             (make-scoreaccum (sa-add-dense-loop! v1 ws 0 lim nd weight))))))))
 
   ;; Strict total order (score desc, doc-id asc), NaN-safe (finite/inf always beat NaN).
   (defmacro hit-better? (sa da sb db)

@@ -114,41 +114,24 @@ theorem le32_inj {a b : Nat} (ha : a < 4294967296) (hb : b < 4294967296)
     immediate is `1`. -/
 theorem encGs_accept_iff {disp imm : Nat} (hd : disp < 4294967296) :
     encGs disp imm = decGs ↔ disp = REDS_OFF ∧ imm = 1 := by
-  constructor
-  · intro h
-    simp only [decGs, encGs, le32, REDS_OFF, List.cons_append, List.nil_append,
-      List.cons.injEq] at h
-    obtain ⟨_, _, _, _, _, h1, h2, h3, h4, h5, _⟩ := h
-    refine ⟨?_, h5⟩
-    unfold REDS_OFF
-    omega
-  · rintro ⟨rfl, rfl⟩
-    rfl
+  refine Iff.intro (fun h => ?_) (fun h => by rw [h.1, h.2]; rfl)
+  simp only [decGs, encGs, le32, REDS_OFF, List.cons_append, List.nil_append, List.cons.injEq] at h
+  unfold REDS_OFF
+  exact And.intro (by omega) (by omega)
 
 /-- A tc-r15 `sub` is the accepted decrement iff its displacement is `0x1e000` and its
     immediate is `1`. -/
 theorem encR15_accept_iff {disp imm : Nat} (hd : disp < 4294967296) :
     encR15 disp imm = decR15 ↔ disp = REDS_OFF ∧ imm = 1 := by
-  constructor
-  · intro h
-    simp only [decR15, encR15, le32, REDS_OFF, List.cons_append, List.nil_append,
-      List.cons.injEq] at h
-    obtain ⟨_, _, _, h1, h2, h3, h4, h5, _⟩ := h
-    refine ⟨?_, h5⟩
-    unfold REDS_OFF
-    omega
-  · rintro ⟨rfl, rfl⟩
-    rfl
+  refine Iff.intro (fun h => ?_) (fun h => by rw [h.1, h.2]; rfl)
+  simp only [decR15, encR15, le32, REDS_OFF, List.cons_append, List.nil_append, List.cons.injEq] at h
+  unfold REDS_OFF
+  exact And.intro (by omega) (by omega)
 
 /-- A GS-mode byte string is never the tc-r15 decrement (and vice versa): lengths differ. -/
 theorem gs_never_r15 (disp imm : Nat) : encGs disp imm ≠ decR15 ∧ encR15 disp imm ≠ decGs := by
-  constructor
-  · intro h
-    have := congrArg List.length h
-    simp [encGs, decR15, encR15, le32] at this
-  · intro h
-    have := congrArg List.length h
-    simp [encR15, decGs, encGs, le32] at this
+  constructor <;> intro h <;> have := congrArg List.length h <;>
+    simp [encGs, decR15, encR15, decGs, le32] at this
 
 /-- The sole accepted decrement for a compile's TC-addressing mode (`r15 = false`: GS-mode
     ELF, `r15 = true`: tc-r15 Android object), as selected by `xa-acr-verify-post-ra-cfg-norm`. -/
@@ -167,44 +150,24 @@ theorem cross_mode_never_dec : isDec false decR15 = false ∧ isDec true decGs =
 theorem isDec_cases {r15 : Bool} {bs : List Nat} (h : isDec r15 bs = true) :
     bs = decGs ∨ bs = decR15 := by
   have := (isDec_iff r15 bs).1 h
-  cases r15 with
-  | false => exact Or.inl this
-  | true => exact Or.inr this
+  cases r15 <;> simp [decOf] at this <;> simp [this]
+
+private theorem isDec_false {r15 : Bool} {bs : List Nat} (h1 : bs = decGs -> False)
+    (h2 : bs = decR15 -> False) : isDec r15 bs = false := by
+  cases r15 <;> simp [isDec, decOf] <;> assumption
 
 /-- A wrong `TC` offset (any `disp ≠ 0x1e000`) is never an accepted decrement in either mode. -/
 theorem wrong_offset_never_dec (r15 : Bool) {disp imm : Nat} (hd : disp < 4294967296)
     (hne : disp ≠ REDS_OFF) :
     isDec r15 (encGs disp imm) = false ∧ isDec r15 (encR15 disp imm) = false := by
-  constructor
-  · cases h : isDec r15 (encGs disp imm) with
-    | false => rfl
-    | true =>
-      rcases isDec_cases h with h1 | h1
-      · exact absurd ((encGs_accept_iff hd).1 h1).1 hne
-      · exact absurd h1 (gs_never_r15 disp imm).1
-  · cases h : isDec r15 (encR15 disp imm) with
-    | false => rfl
-    | true =>
-      rcases isDec_cases h with h1 | h1
-      · exact absurd h1 (gs_never_r15 disp imm).2
-      · exact absurd ((encR15_accept_iff hd).1 h1).1 hne
+  exact And.intro (isDec_false (fun h => hne ((encGs_accept_iff hd).1 h).1) (gs_never_r15 _ _).1)
+    (isDec_false (gs_never_r15 _ _).2 fun h => hne ((encR15_accept_iff hd).1 h).1)
 
 /-- A wrong immediate (any `imm ≠ 1`, e.g. `sub ..., 0`) is never an accepted decrement. -/
 theorem wrong_imm_never_dec (r15 : Bool) {disp imm : Nat} (hd : disp < 4294967296) (hne : imm ≠ 1) :
     isDec r15 (encGs disp imm) = false ∧ isDec r15 (encR15 disp imm) = false := by
-  constructor
-  · cases h : isDec r15 (encGs disp imm) with
-    | false => rfl
-    | true =>
-      rcases isDec_cases h with h1 | h1
-      · exact absurd ((encGs_accept_iff hd).1 h1).2 hne
-      · exact absurd h1 (gs_never_r15 disp imm).1
-  · cases h : isDec r15 (encR15 disp imm) with
-    | false => rfl
-    | true =>
-      rcases isDec_cases h with h1 | h1
-      · exact absurd h1 (gs_never_r15 disp imm).2
-      · exact absurd ((encR15_accept_iff hd).1 h1).2 hne
+  exact And.intro (isDec_false (fun h => hne ((encGs_accept_iff hd).1 h).2) (gs_never_r15 _ _).1)
+    (isDec_false (gs_never_r15 _ _).2 fun h => hne ((encR15_accept_iff hd).1 h).2)
 
 /-- AArch64 `add-i12 16 28 30` (`add x16, x28, #30, lsl #12`) addresses `TC + 0x1e000`. -/
 theorem a64_offset_eq : 30 * 4096 = REDS_OFF := rfl
@@ -231,10 +194,8 @@ theorem x86_gs_dec_effect (m : X64) :
     (execGs m).1.mem (m.gsBase + REDS_OFF) = m.mem (m.gsBase + REDS_OFF) - 1 ∧
     (execGs m).2 = m.mem (m.gsBase + REDS_OFF) - 1 ∧
     (∀ a, a ≠ m.gsBase + REDS_OFF → (execGs m).1.mem a = m.mem a) := by
-  refine ⟨rfl, rfl, ?_, rfl, ?_⟩
-  · simp [execGs, upd]
-  · intro a ha
-    simp [execGs, upd, ha]
+  refine .intro rfl (.intro rfl (.intro (by simp [execGs, upd]) (.intro rfl fun a ha => ?_)))
+  simp [execGs, upd, ha]
 
 /-- The tc-r15 decrement clobbers no register and changes only the budget slot. -/
 theorem x86_r15_dec_effect (m : X64) :
@@ -242,10 +203,8 @@ theorem x86_r15_dec_effect (m : X64) :
     (execR15 m).1.mem (m.regs 15 + REDS_OFF) = m.mem (m.regs 15 + REDS_OFF) - 1 ∧
     (execR15 m).2 = m.mem (m.regs 15 + REDS_OFF) - 1 ∧
     (∀ a, a ≠ m.regs 15 + REDS_OFF → (execR15 m).1.mem a = m.mem a) := by
-  refine ⟨rfl, ?_, rfl, ?_⟩
-  · simp [execR15, upd]
-  · intro a ha
-    simp [execR15, upd, ha]
+  refine .intro rfl (.intro (by simp [execR15, upd]) (.intro rfl fun a ha => ?_))
+  simp [execR15, upd, ha]
 
 /-- When `r15` pins the same TC as `%gs`, both modes update the same budget slot identically. -/
 theorem gs_r15_same_slot (m : X64) (h : m.regs 15 = m.gsBase) :
@@ -282,15 +241,10 @@ theorem a64_seq_effect (s : A64) (f : Int) :
     r.1.mem a = s.mem a - 1 ∧ r.2 = s.mem a - 1 ∧
     (∀ b, b ≠ a → r.1.mem b = s.mem b) ∧
     (∀ i, i ≠ 16 → i ≠ 17 → r.1.x i = s.x i) := by
-  simp only [inlineA64, List.foldl, aexec]
-  refine ⟨?_, ?_, ?_, ?_⟩
-  · simp [upd, REDS_OFF]
-  · simp [upd, REDS_OFF]
-  · intro b hb
-    have hb' : b ≠ s.x 28 + 122880 := by simpa [REDS_OFF] using hb
-    simp [upd, hb']
-  · intro i h16 h17
-    simp [upd, h16, h17]
+  simp only [inlineA64, List.foldl, aexec, REDS_OFF]
+  refine .intro (by simp [upd]) (.intro (by simp [upd]) (.intro (fun b hb => ?_) fun i h16 h17 => ?_))
+  . simp_all [upd]
+  . simp [upd, h16, h17]
 
 /-- Branch conditions the verifier could see after the `sub`/`subs` (no signed overflow). -/
 inductive Cond where
@@ -309,17 +263,8 @@ def Cond.taken : Cond → Int → Bool
     budget is `<= 0`; every mutation (`l`, `g`, `ge`, `e`, `ne`) disagrees on some budget. -/
 theorem le_unique_slow_cond (c : Cond) :
     (∀ r : Int, c.taken r = decide (r ≤ 0)) ↔ c = .le := by
-  constructor
-  · intro h
-    cases c with
-    | le => rfl
-    | l => have := h 0; simp [Cond.taken] at this
-    | g => have := h 1; simp [Cond.taken] at this
-    | ge => have := h 1; simp [Cond.taken] at this
-    | e => have := h (-1); simp [Cond.taken] at this
-    | ne => have := h 1; simp [Cond.taken] at this
-  · rintro rfl r
-    rfl
+  refine Iff.intro (fun h => ?_) (fun h r => by subst h; rfl)
+  cases c <;> first | rfl | exact absurd (And.intro (h 0) (And.intro (h 1) (h (-1)))) (by decide)
 
 /-- A mutated `jg`/`jge`/`jne` takes the "slow" branch on a healthy positive budget and skips
     it on an exhausted one, so the actor could run without ever yielding. -/
@@ -404,44 +349,27 @@ structure Inv (s : PS) : Prop where
 theorem init_inv : Inv initActor ∧ Inv initMain := by
   constructor <;> constructor <;> simp [initActor, initMain]
 
+private theorem inv_main {s : PS} (hm : s.isMain = true) (hr : s.running = true) (hy : s.yields = 0) :
+    Inv s := by
+  constructor <;> intros <;> simp_all
+
+private theorem inv_parked {s : PS} (hm : s.isMain = false) (hr : s.running = false) : Inv s := by
+  constructor <;> intros <;> simp_all
+
 theorem step_inv {s t : PS} (hi : Inv s) (hs : PStep s t) : Inv t := by
   cases hs with
-  | fast hr hb =>
-    refine ⟨hi.mainRunning, hi.mainNoYield, ?_, hi.sliceGe1, ?_, ?_⟩
-    · intro hm hr'
-      have := hi.conserve hm hr'
-      simp only at this ⊢
-      omega
-    · intro _ _ _; simp only; omega
-    · intro hm hr' hd
-      have := hi.deferredNonpos hm hr' hd
-      omega
-  | slowMain hr hm _ =>
-    refine ⟨fun _ => hr, hi.mainNoYield, ?_, ?_, ?_, ?_⟩ <;> intro h <;> simp [hm] at h
-  | slowDefer hr hm _ hb =>
-    refine ⟨hi.mainRunning, hi.mainNoYield, ?_, hi.sliceGe1, ?_, ?_⟩
-    · intro hm' hr'
-      have := hi.conserve hm' hr'
-      simp only at this ⊢
-      omega
-    · intro _ _ hd; simp at hd
-    · intro _ _ _; simp only; omega
-  | slowYield hr hm _ _ =>
-    refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩ <;> intro h <;> simp_all
-  | dispatch sl hr hm hsl =>
-    refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
-    · intro h; simp [hm] at h
-    · intro h; simp [hm] at h
-    · intro _ _; simp
-    · intro _ _; exact hsl
-    · intro _ _ _; exact hsl
-    · intro _ _ hd; simp at hd
-  | suppIn =>
-    exact ⟨hi.mainRunning, hi.mainNoYield, hi.conserve, hi.sliceGe1, hi.undeferredPos,
-      hi.deferredNonpos⟩
-  | suppOut _ =>
-    exact ⟨hi.mainRunning, hi.mainNoYield, hi.conserve, hi.sliceGe1, hi.undeferredPos,
-      hi.deferredNonpos⟩
+  | fast _ hb =>
+    exact { hi with conserve := fun a b => by have := hi.3 a b; simp only at this |-; omega
+                    undeferredPos := fun _ _ _ => by simp only; omega
+                    deferredNonpos := fun a b c => by have := hi.6 a b c; simp only; omega }
+  | slowMain hr hm _ => exact inv_main hm hr (hi.2 hm)
+  | slowDefer _ _ _ hb =>
+    exact { hi with conserve := fun a b => by have := hi.3 a b; simp only at this |-; omega
+                    undeferredPos := fun _ _ h => nomatch h
+                    deferredNonpos := fun _ _ _ => by simp only; omega }
+  | slowYield _ hm _ _ => exact inv_parked hm rfl
+  | dispatch sl _ hm hsl => constructor <;> intros <;> simp_all
+  | suppIn | suppOut _ => exact { hi with }
 
 theorem reachable_inv {s : PS} (h : Reachable s) : Inv s := by
   induction h with
@@ -452,23 +380,15 @@ theorem reachable_inv {s : PS} (h : Reachable s) : Inv s := by
 /-- Between two dispatches, an undeferred actor has taken fewer polls than its slice. -/
 theorem fast_polls_lt_slice {s : PS} (h : Reachable s) (hm : s.isMain = false)
     (hr : s.running = true) (hd : s.deferred = false) : (s.polls : Int) < s.slice := by
-  have hi := reachable_inv h
-  have h1 := hi.conserve hm hr
-  have h2 := hi.undeferredPos hm hr hd
+  have h1 := (reachable_inv h).conserve hm hr
+  have h2 := (reachable_inv h).undeferredPos hm hr hd
   omega
 
 /-- An exhausted, unsuppressed green actor has exactly one enabled poll outcome: yield. -/
 theorem unsuppressed_exhausted_must_yield {s t : PS} (hm : s.isMain = false)
     (hsup : s.suppress = 0) (hb : s.budget - 1 ≤ 0) (hs : PStep s t)
     (hpoll : t.polls = s.polls + 1) : t.running = false ∧ t.yields = s.yields + 1 := by
-  cases hs with
-  | fast _ hb' => omega
-  | slowMain _ hm' _ => simp [hm] at hm'
-  | slowDefer _ _ hs' _ => omega
-  | slowYield _ _ _ _ => exact ⟨rfl, rfl⟩
-  | dispatch _ _ _ _ => simp at hpoll
-  | suppIn => simp at hpoll
-  | suppOut _ => simp at hpoll
+  cases hs <;> simp_all <;> omega
 
 /-- A deferred preemption keeps the budget non-positive, so the next poll that runs with
     `TC+122904 = 0` yields. -/
@@ -483,17 +403,9 @@ theorem deferred_then_unsuppressed_yields {s : PS} (h : Reachable s) (hm : s.isM
 /-- The native main thread is never preempted: no step stops it or counts a yield. -/
 theorem main_never_preempted {s t : PS} (h : Reachable s) (hm : s.isMain = true)
     (hs : PStep s t) : t.running = true ∧ t.isMain = true ∧ t.yields = 0 := by
-  have hi := reachable_inv h
-  have hr := hi.mainRunning hm
-  have hy := hi.mainNoYield hm
-  cases hs with
-  | fast _ _ => exact ⟨hr, hm, hy⟩
-  | slowMain _ _ _ => exact ⟨hr, hm, hy⟩
-  | slowDefer _ hm' _ _ => simp [hm] at hm'
-  | slowYield _ hm' _ _ => simp [hm] at hm'
-  | dispatch _ hr' _ _ => simp [hr] at hr'
-  | suppIn => exact ⟨hr, hm, hy⟩
-  | suppOut _ => exact ⟨hr, hm, hy⟩
+  have hr := (reachable_inv h).mainRunning hm
+  have hy := (reachable_inv h).mainNoYield hm
+  cases hs <;> simp_all
 
 /-- Deterministic poll outcome for a running thread (fast path, then `rt_acr_poll_slow`). -/
 def pollStep (s : PS) : PS :=
@@ -505,24 +417,16 @@ def pollStep (s : PS) : PS :=
 
 theorem pollStep_is_step (s : PS) (hr : s.running = true) : PStep s (pollStep s) := by
   unfold pollStep
-  split
-  · exact PStep.fast s hr (by assumption)
-  · split
-    · exact PStep.slowMain s hr (by assumption) (by omega)
-    · split
-      · exact PStep.slowDefer s hr (by simpa using (by assumption : ¬s.isMain = true))
-          (by assumption) (by omega)
-      · exact PStep.slowYield s hr (by simpa using (by assumption : ¬s.isMain = true))
-          (by omega) (by omega)
+  repeat' split
+  . exact PStep.fast s hr (by assumption)
+  . exact PStep.slowMain s hr (by assumption) (by omega)
+  . exact PStep.slowDefer s hr (by simp_all) (by assumption) (by omega)
+  . exact PStep.slowYield s hr (by simp_all) (by omega) (by omega)
 
 /-- The main-thread slow path refills `2^50`, leaving `2^50 - 1` fast polls before the next. -/
 theorem main_reload_positive (s : PS) (hm : s.isMain = true) (hb : s.budget - 1 ≤ 0) :
     pollStep s = { s with budget := MAIN_BUDGET } ∧ MAIN_BUDGET - 1 > 0 := by
-  refine ⟨?_, by decide⟩
-  unfold pollStep
-  split
-  · omega
-  · rfl
+  exact And.intro (by unfold pollStep; split; omega; rfl) (by decide)
 
 def iter (f : PS → PS) : Nat → PS → PS
   | 0, s => s
@@ -542,27 +446,14 @@ theorem yield_after_exactly_budget_polls (k : Nat) (s : PS) (hr : s.running = tr
       simp [pollStep, hm, hsup, hb]
   | succ n ih =>
     have hfast : pollStep s = { s with budget := s.budget - 1, polls := s.polls + 1 } := by
-      unfold pollStep
-      split
-      · rfl
-      · omega
-    have := ih (pollStep s) (by rw [hfast]; exact hr) (by rw [hfast]; exact hm)
-      (by rw [hfast]; exact hsup) (by rw [hfast]; simp only; omega)
-    simp only [iter] at this ⊢
-    rw [hfast] at this ⊢
-    exact this
+      unfold pollStep; split; rfl; omega
+    have := ih { s with budget := s.budget - 1, polls := s.polls + 1 } hr hm hsup (by simp only; omega)
+    simpa only [iter, hfast] using this
 
 /-- Dispatch always installs a positive budget equal to the ghost slice. -/
 theorem dispatch_reload_positive {s t : PS} (hs : PStep s t) (hr : s.running = false)
     (ht : t.running = true) : 1 ≤ t.budget ∧ t.budget = t.slice ∧ t.polls = 0 ∧ t.deferred = false := by
-  cases hs with
-  | fast hr' _ => simp [hr] at hr'
-  | slowMain hr' _ _ => simp [hr] at hr'
-  | slowDefer hr' _ _ _ => simp [hr] at hr'
-  | slowYield hr' _ _ _ => simp [hr] at hr'
-  | dispatch _ _ _ hsl => exact ⟨hsl, rfl, rfl, rfl⟩
-  | suppIn => simp [hr] at ht
-  | suppOut _ => simp [hr] at ht
+  cases hs <;> simp_all
 
 /-! Instruction-level latency: every poll-free segment of an execution is bounded by the
     verifier's per-function bound `M`, so a run of `p` polls executes at most `M * (p + 1)`
@@ -594,17 +485,9 @@ theorem instrs_le_of_segOK (M : Nat) (t : List Ev) (c : Nat) (hc : c ≤ M) (h :
   induction t generalizing c with
   | nil => simp [instrs, polls]; omega
   | cons e t ih =>
-    cases e with
-    | instr =>
-      simp only [segOK] at h
-      have := ih (c + 1) h.1 h.2
-      simp only [instrs, polls]
-      omega
-    | poll =>
-      simp only [segOK] at h
-      have := ih 0 (Nat.zero_le _) h
-      simp only [instrs, polls, Nat.mul_succ] at this ⊢
-      omega
+    cases e <;> simp only [segOK, instrs, polls] at h |-
+    . have := ih (c + 1) h.1 h.2; omega
+    . have := ih 0 (Nat.zero_le _) h; simp only [Nat.mul_succ] at this |-; omega
 
 /-- Preemption latency: an unsuppressed actor that yields after at most `slice` polls runs at
     most `M * (slice + 1)` non-poll instructions between dispatch and yield. -/
@@ -672,15 +555,15 @@ theorem coldEntry_ok {refs : Nat → Bool} {m : Nat → Option ColdSt} {l r : Na
     (h : coldEntry refs m l rest = .ok r) :
     refs l = false ∧ ∃ suf, rest = .call .pollSlow :: .jmp r :: suf := by
   unfold coldEntry at h
-  split at h
-  · cases h
-  · split at h
-    · rename_i r' suf
-      split at h
-      · cases h
-      · cases h
-        exact ⟨by simpa using (by assumption : ¬refs l = true), suf, rfl⟩
-    · cases h
+  repeat' split at h
+  all_goals try cases h
+  rename_i suf hr
+  exact And.intro (by simpa using hr) (Exists.intro suf rfl)
+
+private theorem stub_cons {refs : Nat -> Bool} {l r : Nat} {rest : List Ins} (i : Ins)
+    (h : refs l = false /\ exists (pre suf : List Ins), rest = pre ++ .lbl l :: .call .pollSlow :: .jmp r :: suf) :
+    refs l = false /\ exists (pre suf : List Ins), i :: rest = pre ++ .lbl l :: .call .pollSlow :: .jmp r :: suf :=
+  And.intro h.1 (h.2.elim fun pre e => e.elim fun suf e => Exists.intro (i :: pre) (Exists.intro suf (by rw [e]; rfl)))
 
 /-- A cold-map `ok res` entry is only ever produced by a real, non-address-taken
     `lbl cold; call rt_acr_poll_slow; jmp res` stub in the function body. -/
@@ -691,55 +574,23 @@ theorem cold_stub_sound (refs : Nat → Bool) (p : List Ins) (m : Nat → Option
   induction p generalizing m with
   | nil => exact Or.inl h
   | cons i rest ih =>
-    cases i with
-    | lbl l' =>
+    cases i
+    case lbl l' =>
       simp only [scanCold] at h
-      rcases ih _ h with h1 | ⟨hr, pre, suf, hp⟩
-      · by_cases hl : l = l'
-        · subst hl
-          rw [upd_same] at h1
-          have he : coldEntry refs m l rest = .ok r := by injection h1
-          obtain ⟨hr, suf, hs⟩ := coldEntry_ok he
-          exact Or.inr ⟨hr, [], suf, by rw [hs]; rfl⟩
-        · rw [upd_other _ _ _ _ hl] at h1
-          exact Or.inl h1
-      · exact Or.inr ⟨hr, .lbl l' :: pre, suf, by rw [hp]; rfl⟩
-    | raw bs =>
-      rcases ih _ h with h1 | ⟨hr, pre, suf, hp⟩
-      · exact Or.inl h1
-      · exact Or.inr ⟨hr, .raw bs :: pre, suf, by rw [hp]; rfl⟩
-    | jcc c l' =>
-      rcases ih _ h with h1 | ⟨hr, pre, suf, hp⟩
-      · exact Or.inl h1
-      · exact Or.inr ⟨hr, .jcc c l' :: pre, suf, by rw [hp]; rfl⟩
-    | jmp l' =>
-      rcases ih _ h with h1 | ⟨hr, pre, suf, hp⟩
-      · exact Or.inl h1
-      · exact Or.inr ⟨hr, .jmp l' :: pre, suf, by rw [hp]; rfl⟩
-    | call t =>
-      rcases ih _ h with h1 | ⟨hr, pre, suf, hp⟩
-      · exact Or.inl h1
-      · exact Or.inr ⟨hr, .call t :: pre, suf, by rw [hp]; rfl⟩
-    | lea l' =>
-      rcases ih _ h with h1 | ⟨hr, pre, suf, hp⟩
-      · exact Or.inl h1
-      · exact Or.inr ⟨hr, .lea l' :: pre, suf, by rw [hp]; rfl⟩
-    | ret =>
-      rcases ih _ h with h1 | ⟨hr, pre, suf, hp⟩
-      · exact Or.inl h1
-      · exact Or.inr ⟨hr, .ret :: pre, suf, by rw [hp]; rfl⟩
-    | op =>
-      rcases ih _ h with h1 | ⟨hr, pre, suf, hp⟩
-      · exact Or.inl h1
-      · exact Or.inr ⟨hr, .op :: pre, suf, by rw [hp]; rfl⟩
+      refine (ih _ h).elim (fun h1 => ?_) (fun h1 => Or.inr (stub_cons _ h1))
+      by_cases hl : l = l'
+      . subst hl
+        have he : coldEntry refs m l rest = .ok r := by rw [upd_same] at h1; injection h1
+        have := coldEntry_ok he
+        exact Or.inr (And.intro this.1 (this.2.elim fun suf hs => Exists.intro [] (Exists.intro suf (by rw [hs]; rfl))))
+      . exact Or.inl (by rwa [upd_other _ _ _ _ hl] at h1)
+    all_goals exact (ih _ h).imp_right (stub_cons _)
 
 /-- With the verifier's empty initial map, every `ok res` cold-map entry is a real stub. -/
 theorem cold_stub_sound_init (refs : Nat → Bool) (p : List Ins) (l r : Nat)
     (h : scanCold refs p (fun _ => none) l = some (.ok r)) :
     refs l = false ∧ ∃ pre suf, p = pre ++ .lbl l :: .call .pollSlow :: .jmp r :: suf := by
-  rcases cold_stub_sound refs p _ l r h with h1 | h1
-  · cases h1
-  · exact h1
+  exact (cold_stub_sound refs p _ l r h).resolve_left fun h1 => by cases h1
 
 /-- `xa-acr-cfg-match-inline-poll`: exact decrement, `jle cold`, `resume:` label, and a
     verified cold stub returning to exactly that resume label. -/
@@ -759,16 +610,11 @@ theorem matchInline_sound {r15 : Bool} {cm : Nat → Option ColdSt} {p rest : Li
     ∃ bs cold, p = .raw bs :: .jcc .le cold :: .lbl res :: rest ∧
       bs = decOf r15 ∧ cm cold = some (.ok res) := by
   unfold matchInline at h
-  split at h
-  · rename_i bs c cold res' rest'
-    split at h
-    · rename_i hc
-      obtain ⟨h1, h2, h3⟩ := hc
-      cases h
-      subst h2
-      exact ⟨bs, cold, rfl, (isDec_iff r15 bs).1 h1, h3⟩
-    · cases h
-  · cases h
+  repeat' split at h
+  all_goals try cases h
+  rename_i bs c cold hc
+  rw [hc.2.1]
+  exact Exists.intro bs (Exists.intro cold (And.intro rfl (And.intro ((isDec_iff r15 bs).1 hc.1) hc.2.2)))
 
 /-- Mutated condition (`jl`, `jg`, `jge`, `je`, `jne` instead of `jle`) is never an inline poll. -/
 theorem matchInline_rejects_cc (r15 : Bool) (cm : Nat → Option ColdSt) (bs : List Nat) (c : Cond)
@@ -925,15 +771,9 @@ def CertOK (g : List Blk) (h : Nat → Nat) : Prop :=
 
 theorem certB_sound {g : List Blk} {h : Nat → Nat} (hc : certB g h = true) : CertOK g h := by
   intro i hi
-  unfold certB at hc
-  rw [List.all_eq_true] at hc
-  have := hc i (List.mem_range.2 hi)
+  have := List.all_eq_true.1 hc i (List.mem_range.2 hi)
   simp only [Bool.and_eq_true, decide_eq_true_eq, Bool.or_eq_true, List.all_eq_true] at this
-  refine ⟨this.1, ?_⟩
-  intro hp s hs
-  rcases this.2 with h1 | h1
-  · simp [hp] at h1
-  · exact h1 s hs
+  exact And.intro this.1 fun hp => this.2.resolve_left (by simp [hp])
 
 /-- A poll-free walk: every block but the last is a non-poll block with an edge to the next. -/
 inductive PFWalk (g : List Blk) : Nat → List Nat → Prop where
@@ -955,15 +795,11 @@ def lastOf : Nat → List Nat → Nat
 
 theorem PFWalk.start_lt {g : List Blk} {b : Nat} {rest : List Nat} (w : PFWalk g b rest) :
     b < g.length := by
-  cases w with
-  | single _ h => exact h
-  | cons _ _ _ h _ _ _ => exact h
+  cases w <;> assumption
 
 theorem PFWalk.last_lt {g : List Blk} {b : Nat} {rest : List Nat} (w : PFWalk g b rest) :
     lastOf b rest < g.length := by
-  induction w with
-  | single _ h => exact h
-  | cons _ _ _ _ _ _ _ ih => exact ih
+  induction w <;> assumption
 
 /-- Heights bound every poll-free walk: cost so far plus the height of the last block. -/
 theorem cert_walk_bound {g : List Blk} {h : Nat → Nat} (hc : CertOK g h) {b : Nat}
@@ -999,11 +835,9 @@ theorem cert_no_pollfree_cycle {g : List Blk} {h : Nat → Nat} (hc : CertOK g h
   intro heq
   have h1 := cert_walk_bound hc w
   rw [heq] at h1
-  cases rest with
-  | nil => exact hne rfl
-  | cons s r =>
-    simp only [walkCost, wt] at h1
-    omega
+  cases rest
+  . exact hne rfl
+  . simp only [walkCost, wt] at h1; omega
 
 /-- Soundness of acceptance: an accepted function has no poll-free cycle and every poll-free
     walk runs at most `MAX_PATH` instructions (bounded preemption latency, no starvation). -/
@@ -1014,31 +848,22 @@ theorem verify_sound {r15 : Bool} {p : List Ins} (hv : verifyFn r15 p = true) :
         (rest ≠ [] → lastOf b rest ≠ b) := by
   unfold verifyFn at hv
   split at hv
-  · rename_i g hg
-    refine ⟨g, hg, ?_⟩
-    intro b rest w
-    unfold verifyGraph at hv
-    simp only [Bool.and_eq_true] at hv
-    obtain ⟨⟨_, hc⟩, hb⟩ := hv
-    have hc' := certB_sound hc
-    rw [List.all_eq_true] at hb
-    have hbb := hb b (List.mem_range.2 w.start_lt)
-    simp only [decide_eq_true_eq] at hbb
-    have := cert_walk_instr_bound hc' w
-    exact ⟨by omega, by omega, cert_no_pollfree_cycle hc' w⟩
-  · cases hv
+  . rename_i g hg
+    refine Exists.intro g (And.intro hg fun b rest w => ?_)
+    simp only [verifyGraph, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at hv
+    have hc := certB_sound hv.1.2
+    have := cert_walk_instr_bound hc w
+    have := hv.2 b (List.mem_range.2 w.start_lt)
+    exact And.intro (by omega) (And.intro (by omega) (cert_no_pollfree_cycle hc w))
+  . cases hv
 
 /-- Fail closed: a function whose graph contains a poll-free cycle is always rejected. -/
 theorem cycle_rejected {r15 : Bool} {p : List Ins} {g : List Blk} (hg : buildGraph r15 p = some g) {b : Nat}
     {rest : List Nat} (w : PFWalk g b rest) (hne : rest ≠ []) (hcyc : lastOf b rest = b) :
     verifyFn r15 p = false := by
-  cases hv : verifyFn r15 p with
-  | false => rfl
-  | true =>
-    obtain ⟨g', hg', hall⟩ := verify_sound hv
-    rw [hg] at hg'
-    cases hg'
-    exact absurd hcyc ((hall b rest w).2.2 hne)
+  refine Bool.eq_false_iff.2 fun hv => (verify_sound hv).elim fun g' h' => ?_
+  cases hg.symm.trans h'.1
+  exact (h'.2 b rest w).2.2 hne hcyc
 
 /-! The inline rewriter (`xa-acr-inline-poll-x64-loop`). -/
 
@@ -1069,12 +894,8 @@ theorem rewriteAux_spec (dec : List Nat) (tag : Nat) (p : List Ins) (idx : Nat) 
   | nil => simp [rewriteAux, pollCount]
   | cons i rest ih =>
     by_cases hi : i = .call .poll
-    · subst hi
-      have := ih (idx + 1)
-      simp [rewriteAux, pollCount, this.1, this.2.1, this.2.2]
-      omega
-    · have := ih idx
-      simp [rewriteAux, pollCount, hi, this.1, this.2.1, this.2.2, Ne.symm hi]
+    . subst hi; simp [rewriteAux, pollCount, ih (idx + 1)]; omega
+    . simp [rewriteAux, pollCount, hi, ih idx, Ne.symm hi]
 
 theorem pollCount_pos (q : List Ins) (h : Ins.call .poll ∈ q) : 0 < pollCount q := by
   induction q with
@@ -1082,8 +903,8 @@ theorem pollCount_pos (q : List Ins) (h : Ins.call .poll ∈ q) : 0 < pollCount 
   | cons j q ihq =>
     simp only [pollCount]
     rcases List.mem_cons.1 h with h | h
-    · rw [← h]; simp only [↓reduceIte]; omega
-    · have := ihq h; omega
+    . subst h; simp; omega
+    . have := ihq h; omega
 
 /-- Every `call rt_acr_poll` is inlined: none remains in the rewritten function. -/
 theorem rewrite_no_poll_left (dec : List Nat) (tag : Nat) (p : List Ins) :
@@ -1091,16 +912,12 @@ theorem rewrite_no_poll_left (dec : List Nat) (tag : Nat) (p : List Ins) :
   have hs := rewriteAux_spec dec tag p 0
   simp only [rewriteX64]
   split
-  · rename_i h
+  . rename_i h
     rw [h] at hs
-    have h0 : pollCount p = 0 := by simp at hs; omega
     intro hm
     have := pollCount_pos p hm
-    omega
-  · intro hm
-    rcases List.mem_append.1 hm with h | h
-    · exact hs.1 h
-    · exact hs.2.1 h
+    simp at hs; omega
+  . exact fun hm => (List.mem_append.1 hm).elim hs.1 hs.2.1
 
 /-- One cold stub (three instructions) per poll site. -/
 theorem rewrite_stub_count (dec : List Nat) (tag : Nat) (p : List Ins) :
@@ -1151,13 +968,7 @@ theorem skipped_poll_loop_rejected (r15 : Bool) : verifyFn r15 skippedPollLoop =
 /-- `inline-loop-bad-cc`: every mutated condition makes the loop poll-free and is rejected. -/
 theorem mutated_cc_loop_rejected (r15 : Bool) (c : Cond) (hc : c ≠ .le) :
     verifyFn r15 (inlineLoop (decOf r15) c goodStub) = false := by
-  cases c with
-  | le => exact absurd rfl hc
-  | l => cases r15 <;> decide
-  | g => cases r15 <;> decide
-  | ge => cases r15 <;> decide
-  | e => cases r15 <;> decide
-  | ne => cases r15 <;> decide
+  cases c <;> first | exact absurd rfl hc | cases r15 <;> decide
 
 /-- `inline-wrong-off`: `gs:[122888]` / `[r15 + 122888]` instead of `0x1e000`. -/
 theorem wrong_offset_loop_rejected :
@@ -1256,9 +1067,7 @@ theorem guarded_frame_stays_above_guard (base sp f extra mf page : Nat)
     base + page ≤ sp - f - extra := by
   have h1 := guard_x64_covers mf
   have h2 := guard_a64_covers mf
-  rcases hpg with rfl | rfl
-  · simp at hsp; omega
-  · simp at hsp; omega
+  rcases hpg with rfl | rfl <;> simp at hsp <;> omega
 
 /-- The first touch in a descending probe sequence that leaves `[base + page, ∞)` lands in
     the guard page. -/
@@ -1277,8 +1086,7 @@ theorem first_touch_below_guard_is_guard (base page : Nat) (ts : List Nat) (a : 
   induction ts generalizing a with
   | nil => cases hf
   | cons x xs ih =>
-    simp only [Probes] at hp
-    simp only [firstBelow] at hf
+    simp only [Probes, firstBelow] at hp hf
     split at hf
     · cases hf; omega
     · exact ih x (by omega) hp.2.2 hf

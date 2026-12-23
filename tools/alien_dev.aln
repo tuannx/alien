@@ -1,0 +1,1407 @@
+#!/usr/bin/env alien-run
+;;; tools/alien_dev.aln -- Pure-Alien Interactive Hot-Reload Dev Studio CLI & Resident Daemon.
+;;; Unifies Touch UI (AMBC/AMDP + incremental MIR lowering), AlienGame 2D (AGDL + 30-snap ring),
+;;; and AlienBrowser (AML/HTML/Canvas2D) behind 7 agent-friendly JSON/human verbs:
+;;;   1. start --app <file> --mode touch|game|browser [--viewport WxH] [--session NAME] [--mirror] [--runtime-dir DIR]
+;;;   2. reload [--session NAME] [--runtime-dir DIR]
+;;;   3. input <tap|drag|scroll|key|text|resize> ... | step <N|Nms> [--session NAME]
+;;;   4. inspect [--session NAME] [--human]
+;;;   5. capture --png <path> | capture --gif <path> --frames N [--step-ms 20] [--session NAME]
+;;;   6. snapshot save <label> | snapshot restore <label> | snapshot list | replay <tape.json>
+;;;   7. export-test --out <test.aln> [--session NAME]
+;;; Also supports: stop [--session NAME], serve-stdio --app <file> --mode ... [--viewport WxH].
+
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import sjson :as j)
+(import base64 :as b64)
+(import acr_supervisor :as sup)
+(import touch.devtools :as dt)
+(import dev_studio_lint :as lint)
+(import dev_studio_session :as ds)
+
+;; Maximum source or replay tape file size read by CLI/daemon (4 MiB).
+(def- MAX-FILE-BYTES () -> i64 4194304)
+;; Maximum JSON-RPC request line accepted by daemon & serve-stdio (12 MiB: covers JSON-escaped multi-MiB tapes).
+(def- MAX-RPC-REQ-BYTES () -> i64 12582912)
+;; Maximum JSON-RPC response payload returned by daemon & read by client (16 MiB: runtime unix-read-line-bounded cap).
+(def- MAX-RPC-RESP-BYTES () -> i64 16777216)
+;; Maximum AF_UNIX sun_path byte length on Linux (107 bytes + NUL).
+(def- MAX-UNIX-SOCK-PATH () -> i64 107)
+
+;; ---------------------------------------------------------------------------
+;; Pure-Alien zero-fork syscall security checks (FD-anchored, no-follow, flock)
+;; ---------------------------------------------------------------------------
+
+;; Validate session name strictly against ^[A-Za-z0-9._-]{1,48}$ (rejects aliasing or traversal).
+(def- valid-session-name-loop ((s0 str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((b (byte s0 i)))
+      (if (or (and (fx>= b 48) (fx<= b 57))
+              (and (fx>= b 65) (fx<= b 90))
+              (and (fx>= b 97) (fx<= b 122))
+              (fx= b 45) (fx= b 95) (fx= b 46))
+        (valid-session-name-loop s0 (fx+ i 1) n)
+        nil))))
+
+;; Check that session name is non-empty, <= 48 ASCII [A-Za-z0-9._-] chars, and not "."/"..".
+(def- validate-session-name ((name str)) -> (res/Result str str)
+  (let ((n (len name)))
+    (cond
+      ((or (fx= n 0) (fx> n 48))
+       (res/Err "invalid --session name: length must be 1..48"))
+      ((or (equal name ".") (equal name ".."))
+       (res/Err "invalid --session name: '.' and '..' are forbidden"))
+      ((not (valid-session-name-loop name 0 n))
+       (res/Err "invalid --session name: allowed characters are [A-Za-z0-9._-]"))
+      (t (res/Ok name)))))
+
+;; True iff path contains ASCII control bytes (< 32 or 127).
+(def- has-ctrl-bytes? ((p str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((let ((b (byte p i))) (or (fx< b 32) (fx= b 127))) t)
+    (t (has-ctrl-bytes? p (fx+ i 1) n))))
+
+;; Strip trailing '/' bytes without mutating root "/" so symlinked paths with trailing '/' fail O_NOFOLLOW!
+(def- strip-trail-slashes ((p str)) -> str
+  (let ((n (len p)))
+    (if (and (fx> n 1) (fx= (byte p (fx- n 1)) 47))
+      (strip-trail-slashes (sub p 0 (fx- n 1)))
+      p)))
+
+;; Reject any ".." or empty middle path component so runtime-dir paths are strictly canonicalized before open.
+(def- has-dotdot? ((p str)) -> bool
+  (or (equal p "..")
+      (s/starts-with p "../")
+      (s/ends-with p "/..")
+      (s/contains p "/../")))
+
+;; Read effective UID of current process via single zero-fork syscall `fd-fstatat -100 "/proc/self" 0`.
+(def- self-euid () -> i64 (!fs-ro !try)
+  (let ((tr (xa-try (lambda () (fd-fstatat -100 "/proc/self" 0)))))
+    (if (and (eq (at tr 0) 'ok) (vecp (at tr 1)))
+      (int (at (at tr 1) 2))
+      -1)))
+
+;; Safe wrapper around fd-fstat returning #(dev ino uid mode size mtime-us) (safe across 61-bit fixnums).
+(def- safe-fstat ((fd i64)) -> (res/Option (vec i64)) (!fs-ro !try)
+  (if (fx< fd 0)
+    (res/None)
+    (let ((tr (xa-try (lambda () (fd-fstat fd)))))
+      (if (and (eq (at tr 0) 'ok) (vecp (at tr 1)))
+        (let ((v (at tr 1)))
+          (res/Some (vec (int (at v 0)) (int (at v 1)) (int (at v 2))
+                         (int (at v 3)) (int (at v 4)) (int (/ (at v 5) 1000)))))
+        (res/None)))))
+
+;; Safe wrapper around fd-fstatat (flags=1 for AT_SYMLINK_NOFOLLOW) returning #(dev ino uid mode size mtime-us).
+(def- safe-fstatat ((dfd i64) (name str) (flags i64)) -> (res/Option (vec i64)) (!fs-ro !try)
+  (let ((tr (xa-try (lambda () (fd-fstatat dfd name flags)))))
+    (if (and (eq (at tr 0) 'ok) (vecp (at tr 1)))
+      (let ((v (at tr 1)))
+        (res/Some (vec (int (at v 0)) (int (at v 1)) (int (at v 2))
+                       (int (at v 3)) (int (at v 4)) (int (/ (at v 5) 1000)))))
+      (res/None))))
+
+;; Format "dev:ino" identity string from stat vector.
+(def- stat-dev-ino ((st (vec i64))) -> str
+  (cat (str (at st 0)) ":" (str (at st 1))))
+
+;; Split absolute path `p` (starting with "/") into non-empty path segments.
+(def- split-path-segs ((p str) (pos i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= pos n)
+    (reverse acc)
+    (let ((sl (bytes-find-byte p pos 47)))
+      (cond
+        ((fx< sl 0)
+         (let ((seg (sub p pos n)))
+           (reverse (if (fx> (len seg) 0) (cons seg acc) acc))))
+        ((fx= sl pos) (split-path-segs p (fx+ pos 1) n acc))
+        (t (split-path-segs p (fx+ sl 1) n (cons (sub p pos sl) acc)))))))
+
+;; Verify one opened ancestor directory descriptor is a trusted directory (owned by EUID or root, not world/group-writable unless sticky).
+(def- anc-stat-ok? ((st (vec i64)) (me i64)) -> bool
+  (let ((mode (at st 3)) (uid (at st 2)))
+    (and (fx= (fxand mode 61440) 16384)
+         (or (fx= uid me) (fx= uid 0))
+         (or (fx= (fxand mode 18) 0) (not (fx= (fxand mode 512) 0))))))
+
+;; Walk path segments component-by-component from opened parent `pfd` using `fd-openat(..., O_DIRECTORY|O_NOFOLLOW)`:
+;; validates EVERY ancestor BEFORE reaching the leaf, and mutates ONLY via `fd-mkdirat` on the verified parent descriptor!
+(def- walk-open-rdir ((pfd i64) (segs (list str)) (me i64) (create-p bool))
+    -> (res/Result i64 str) (!fs !fs-ro !try)
+  (cond
+    ((null segs) (progn (fd-close pfd) (res/Err "invalid empty runtime directory path")))
+    ((null (cdr segs))
+     ;; Leaf segment: parent `pfd` is already verified non-symlink & trusted!
+     (let* ((leaf (car segs))
+            (exists-st (safe-fstatat pfd leaf 1)))
+       (match exists-st
+         ((res/None)
+          (if (not create-p)
+            (progn (fd-close pfd) (res/Err "no active alien-dev session (runtime directory does not exist; run 'alien-dev start ...')"))
+            (let ((mrc (fd-mkdirat pfd leaf 448)))
+              (if (and (not (fx= mrc 0)) (not (fx= mrc -17)))
+                (progn (fd-close pfd) (res/Err "failed to create private 0700 runtime directory"))
+                (let ((dfd (fd-openat pfd leaf 576 0)))
+                  (fd-close pfd)
+                  (if (fx< dfd 0)
+                    (res/Err "untrusted or inaccessible private 0700 runtime directory")
+                    (match (safe-fstat dfd)
+                      ((res/None) (progn (fd-close dfd) (res/Err "fstat failed on runtime directory")))
+                      ((res/Some ds)
+                       (if (and (fx= (fxand (at ds 3) 61440) 16384)
+                                (fx= (at ds 2) me)
+                                (fx= (fxand (at ds 3) 4095) 448))
+                         (res/Ok dfd)
+                         (progn (fd-close dfd)
+                                (res/Err "runtime directory must be EUID-owned mode 0700")))))))))))
+         ((res/Some _)
+          (let ((dfd (fd-openat pfd leaf 576 0)))
+            (fd-close pfd)
+            (if (fx< dfd 0)
+              (res/Err "untrusted runtime directory: symlink or non-directory")
+              (match (safe-fstat dfd)
+                ((res/None) (progn (fd-close dfd) (res/Err "fstat failed on runtime directory")))
+                ((res/Some ds)
+                 (if (and (fx= (fxand (at ds 3) 61440) 16384)
+                          (fx= (at ds 2) me)
+                          (fx= (fxand (at ds 3) 4095) 448))
+                   (res/Ok dfd)
+                   (progn (fd-close dfd)
+                          (res/Err "runtime directory must be a non-symlink EUID-owned mode-0700 directory")))))))))))
+    (t
+     ;; Intermediate ancestor segment: open strictly with O_DIRECTORY|O_NOFOLLOW and verify ownership/permissions BEFORE descending!
+     (let* ((seg (car segs))
+            (nfd (fd-openat pfd seg 576 0)))
+       (fd-close pfd)
+       (if (fx< nfd 0)
+         (res/Err "untrusted runtime directory: missing or symlink ancestor component")
+         (match (safe-fstat nfd)
+           ((res/None) (progn (fd-close nfd) (res/Err "fstat failed on runtime directory ancestor")))
+           ((res/Some st)
+            (if (anc-stat-ok? st me)
+              (walk-open-rdir nfd (cdr segs) me create-p)
+              (progn (fd-close nfd)
+                     (res/Err "untrusted runtime directory: insecure ancestor ownership or permissions"))))))))))
+
+;; Scan NUL-delimited /proc/self/environ bytes for "KEY=" without spawning any subprocess.
+(def- find-env-in-raw ((raw str) (pfx str) (pos i64) (n i64)) -> str
+  (if (fx>= pos n)
+    ""
+    (let* ((z (bytes-find-byte raw pos 0))
+           (end (if (fx< z 0) n z))
+           (pl (len pfx)))
+      (cond
+        ((and (fx>= (fx- end pos) pl) (equal (sub raw pos (fx+ pos pl)) pfx))
+         (sub raw (fx+ pos pl) end))
+        ((fx< z 0) "")
+        (t (find-env-in-raw raw pfx (fx+ z 1) n))))))
+
+;; Read environment variable cleanly from /proc/self/environ with zero subprocess forks.
+(def- proc-getenv ((name str)) -> str (!io !fs !fs-ro !try)
+  (let ((fd (fd-open "/proc/self/environ" 0 0)))
+    (if (fx< fd 0)
+      ""
+      (let* ((res0 (read-fd-bounded-loop fd 262144 0 (strbuf-new 4096)))
+             (_c (fd-close fd)))
+        (match res0
+          ((res/Ok raw) (find-env-in-raw raw (cat name "=") 0 (len raw)))
+          ((res/Err _) ""))))))
+
+;; Resolve default runtime directory path ($XDG_RUNTIME_DIR/alien-dev-<uid> or /tmp/alien-dev-<uid>) with zero forks.
+(def- default-rdir-path ((me i64)) -> str (!io !fs !fs-ro !try)
+  (let ((xdg (proc-getenv "XDG_RUNTIME_DIR")))
+    (if (and (fx> (len xdg) 0) (not (has-ctrl-bytes? xdg 0 (len xdg))) (s/starts-with xdg "/"))
+      (let ((xc (strip-trail-slashes xdg)))
+        (match (safe-fstatat -100 xc 1)
+          ((res/Some st)
+           (if (and (fx= (fxand (at st 3) 61440) 16384) (fx= (at st 2) me))
+             (cat xc "/alien-dev-" (str me))
+             (cat "/tmp/alien-dev-" (str me))))
+          ((res/None) (cat "/tmp/alien-dev-" (str me)))))
+      (cat "/tmp/alien-dev-" (str me)))))
+
+;; Open and verify a private 0700 EUID-owned, component-by-component no-follow, ancestor-verified runtime directory.
+;; Never chmods an existing directory and never mutates before validating every ancestor!
+(def- open-trusted-rdir ((explicit-dir str) (create-p bool))
+    -> (res/Result (tuple str i64 i64) str) (!io !fs !fs-ro !try)
+  (let ((me (self-euid)))
+    (cond
+      ((fx< me 0) (res/Err "cannot determine effective UID from /proc/self"))
+      ((and (fx> (len explicit-dir) 0) (has-ctrl-bytes? explicit-dir 0 (len explicit-dir)))
+       (res/Err "invalid --runtime-dir: contains control characters"))
+      (t
+       (let* ((raw (if (fx> (len explicit-dir) 0) explicit-dir (default-rdir-path me)))
+              (abs0 (if (s/starts-with raw "/") raw (cat (sys-getcwd) "/" raw)))
+              (dir (strip-trail-slashes abs0)))
+         (if (or (fx= (len dir) 0) (equal dir "/") (has-dotdot? dir))
+           (res/Err "invalid --runtime-dir path")
+           (let ((rfd (fd-open "/" 576 0)))
+             (if (fx< rfd 0)
+               (res/Err "cannot open root directory")
+               (match (walk-open-rdir rfd (split-path-segs dir 1 (len dir) nil) me create-p)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok dfd) (res/Ok (vec dir dfd me))))))))))))
+
+;; Classify socket entry `sname.sock` relative to anchored verified `dfd` via zero-fork `fd-fstatat`.
+;; Returns "ok", "missing", or "untrusted".
+(def- check-sock-trust-at ((dfd i64) (sock-name str) (me i64)) -> str (!fs-ro !try)
+  (match (safe-fstatat dfd sock-name 1)
+    ((res/None) "missing")
+    ((res/Some st)
+     (if (and (fx= (fxand (at st 3) 61440) 49152) (fx= (at st 2) me))
+       "ok"
+       "untrusted"))))
+
+;; Return "dev:ino" of socket entry relative to anchored `dfd` via zero-fork `fd-fstatat`, or "".
+(def- sock-dev-ino-at ((dfd i64) (sock-name str) (me i64)) -> str (!fs-ro !try)
+  (match (safe-fstatat dfd sock-name 1)
+    ((res/None) "")
+    ((res/Some st)
+     (if (and (fx= (fxand (at st 3) 61440) 49152) (fx= (at st 2) me))
+       (stat-dev-ino st)
+       ""))))
+
+;; Unlink socket entry ONLY if `fd-fstatat` relative to `dfd` still matches recorded dev:ino and EUID!
+(def- unlink-owned-sock-at ((dfd i64) (sock-name str) (me i64) (expected-id str)) -> bool (!fs !fs-ro !try)
+  (if (and (fx> (len expected-id) 0)
+           (equal (sock-dev-ino-at dfd sock-name me) expected-id))
+    (fx= (fd-unlinkat dfd sock-name 0) 0)
+    nil))
+
+;; Build kernel FD-anchored socket address `/proc/self/fd/<dfd>/<sock-name>` so bind/connect never re-traverse ancestors!
+(def- fd-sock-addr ((dfd i64) (sock-name str)) -> str
+  (cat "/proc/self/fd/" (str dfd) "/" sock-name))
+
+;; Resolve & open anchored endpoint returning (Ok #(dir dfd me sock-name sock-path)).
+(def- open-endpoint ((sess-name str) (explicit-rdir str) (create-p bool))
+    -> (res/Result (tuple str i64 i64 str str) str) (!io !fs !fs-ro !try)
+  (match (validate-session-name sess-name)
+    ((res/Err e) (res/Err e))
+    ((res/Ok sname)
+     (match (open-trusted-rdir explicit-rdir create-p)
+       ((res/Err e) (res/Err e))
+       ((res/Ok rd)
+        (let* ((dir (at rd 0)) (dfd (at rd 1)) (me (at rd 2))
+               (sock-name (cat sname ".sock"))
+               (sock-path (cat dir "/" sock-name)))
+          (if (fx> (len sock-path) (MAX-UNIX-SOCK-PATH))
+            (progn (fd-close dfd)
+                   (res/Err (cat "socket path exceeds 107-byte AF_UNIX limit (" (str (len sock-path)) " bytes)")))
+            (res/Ok (vec dir dfd me sock-name sock-path)))))))))
+
+;; Read up to (max-bytes + 1) bytes from an already-opened regular fd via sys-fd-read-bytes (zero TOCTOU).
+(def- read-fd-bounded-loop ((fd i64) (max-bytes i64) (tot i64) (sb !strbuf)) -> (res/Result str str) (!io !fs-ro !try)
+  (let* ((rem (fx- (fx+ max-bytes 1) tot))
+         (want (if (fx< rem 65536) rem 65536))
+         (bv (sys-fd-read-bytes fd want))
+         (n (if (u8-vecp bv) (u8-vec-len bv) -1)))
+    (cond
+      ((fx< n 0) (res/Err "read error on opened file descriptor"))
+      ((fx= n 0) (res/Ok (strbuf-to-str sb)))
+      ((fx> (fx+ tot n) max-bytes) (res/Err "file exceeds 4 MiB limit"))
+      (t (read-fd-bounded-loop fd max-bytes (fx+ tot n) (push-u8-bytes! sb bv 0 n))))))
+
+;; Append u8-vec slice [i..n) into !strbuf.
+(def- push-u8-bytes! ((sb !strbuf) (bv u8-vec) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n) sb (push-u8-bytes! (strbuf-push-byte! sb (u8-vec-ref bv i)) bv (fx+ i 1) n)))
+
+;; Single-FD bounded read of a regular file (O_RDONLY|O_NONBLOCK|O_REGONLY = 384, fstat check, <= 4 MiB).
+;; Eliminates TOCTOU and subprocess forks completely!
+(def- read-bounded-file ((path str)) -> (res/Result str str) (!io !fs !fs-ro !try)
+  (cond
+    ((or (fx= (len path) 0) (has-ctrl-bytes? path 0 (len path)))
+     (res/Err "invalid file path"))
+    (t
+     (let ((fd (fd-open path 384 0)))
+       (if (fx< fd 0)
+         (res/Err (cat "cannot open regular file: " path))
+         (match (safe-fstat fd)
+           ((res/None) (progn (fd-close fd) (res/Err (cat "fstat failed: " path))))
+           ((res/Some st)
+            (let* ((mode (at st 3)) (sz (at st 4))
+                   (res0 (cond
+                           ((not (fx= (fxand mode 61440) 32768)) (res/Err (cat "not a regular file: " path)))
+                           ((fx> sz (MAX-FILE-BYTES)) (res/Err (cat "file exceeds 4 MiB limit: " path)))
+                           (t (read-fd-bounded-loop fd (MAX-FILE-BYTES) 0 (strbuf-new (if (fx> sz 0) sz 256))))))
+                   (_c (fd-close fd)))
+              (match res0
+                ((res/Err e) (res/Err e))
+                ((res/Ok raw)
+                 (if (fx= (len raw) 0)
+                   (res/Err (cat "empty file: " path))
+                   (res/Ok raw))))))))))))
+
+;; Write bytes atomically inside anchored verified directory `dfd` using O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW (77) + renameat2.
+(def- write-atomic-at ((dfd i64) (name str) (bytes str) (mode i64)) -> bool (!io !fs !try)
+  (let* ((tmp (cat ".tmp_" (str (sys-time-ns)) "_" name))
+         (fd (fd-openat dfd tmp 77 mode)))
+    (if (fx< fd 0)
+      nil
+      (let* ((n (len bytes))
+             (wr (if (fx= n 0) 0 (fd-pwrite fd bytes 0)))
+             (_c (fd-close fd)))
+        (if (and (fx= wr n) (fx= (fd-renameat2 dfd tmp dfd name 0) 0))
+          t
+          (progn (xa-try (lambda () (fd-unlinkat dfd tmp 0))) nil))))))
+
+;; ---------------------------------------------------------------------------
+;; Typed CLI option parsing & strict numeric / viewport validation
+;; ---------------------------------------------------------------------------
+
+;; Parse strict signed integer returning Option i64 (rejecting non-numeric text).
+(def- parse-i64-opt ((txt str)) -> (res/Option i64)
+  (let ((v (s/parse-int-strict txt)))
+    (if (and (not (null v)) (fixnump v)) (res/Some (int v)) (res/None))))
+
+;; Safe fixnum narrow from xa-try result vector (returns -1 when non-fixnum or < 4096).
+(def- (try-fd a) ((r (vec a))) -> i64
+  (if (and (eq (at r 0) 'ok) (fixnump (at r 1)))
+    (let ((v (int (at r 1))))
+      (if (fx>= v 4096) v -1))
+    -1))
+
+;; Extract optional flag value `--flag VAL` stopping at `--`.
+(def- arg-val ((args (list str)) (flag str) (dflt str)) -> str
+  (cond
+    ((null args) dflt)
+    ((equal (car args) "--") dflt)
+    ((and (equal (car args) flag) (not (null (cdr args)))) (cadr args))
+    (t (arg-val (cdr args) flag dflt))))
+
+;; True iff boolean flag appears before `--` in argv list.
+(def- arg-has? ((args (list str)) (flag str)) -> bool
+  (cond
+    ((null args) nil)
+    ((equal (car args) "--") nil)
+    ((equal (car args) flag) t)
+    (t (arg-has? (cdr args) flag))))
+
+;; Collect positional arguments skipping known value/boolean flags before `--`; everything after `--` is literal.
+(def- positional-args ((args (list str)) (after-dd bool) (acc (list str))) -> (list str)
+  (if (null args)
+    (reverse acc)
+    (let ((a (car args)))
+      (cond
+        (after-dd (positional-args (cdr args) t (cons a acc)))
+        ((equal a "--") (positional-args (cdr args) t acc))
+        ((or (equal a "--session") (equal a "--runtime-dir") (equal a "--app") (equal a "--mode")
+             (equal a "--viewport") (equal a "--png") (equal a "--gif") (equal a "--frames")
+             (equal a "--step-ms") (equal a "--out") (equal a "--sock") (equal a "--token"))
+         (positional-args (if (null (cdr args)) nil (cddr args)) nil acc))
+        ((or (equal a "--human") (equal a "--json") (equal a "--mirror"))
+         (positional-args (cdr args) nil acc))
+        (t (positional-args (cdr args) nil (cons a acc)))))))
+
+;; Strictly validate optional `--viewport WxH` (empty -> (0 . 0) to honor mode/spec defaults!).
+(def- parse-viewport-opt ((spec str)) -> (res/Result (pair i64 i64) str)
+  (if (fx= (len spec) 0)
+    (res/Ok (cons 0 0))
+    (let ((xp (bytes-find-byte spec 0 120)))
+      (if (or (fx<= xp 0) (fx>= (fx+ xp 1) (len spec)))
+        (res/Err (cat "invalid --viewport (expected WxH): " spec))
+        (match (parse-i64-opt (sub spec 0 xp))
+          ((res/None) (res/Err (cat "invalid viewport width: " spec)))
+          ((res/Some w)
+           (match (parse-i64-opt (sub spec (fx+ xp 1) (len spec)))
+             ((res/None) (res/Err (cat "invalid viewport height: " spec)))
+             ((res/Some h)
+              (if (lint/valid-viewport? w h)
+                (res/Ok (cons w h))
+                (res/Err (cat "viewport out of allowed bounds [64..4096]: " spec)))))))))))
+
+;; RFC-8259 wire JSON string escaper (NO HTML `<` 6x expansion, so any admitted <= 4 MiB tape stays <= 8 MiB on wire!).
+(def- wire-hex ((n i64)) -> str
+  (sub "0123456789abcdef" n (fx+ n 1)))
+
+;; Append RFC-8259 JSON-escaped bytes of s[i..n) into sb in O(N).
+(def- jq-wire-go ((s0 str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str (strbuf-push-byte! sb 34))
+    (let ((b (byte s0 i)))
+      (cond
+        ((fx= b 34) (jq-wire-go s0 (fx+ i 1) n (strbuf-push-str! sb "\\\"")))
+        ((fx= b 92) (jq-wire-go s0 (fx+ i 1) n (strbuf-push-str! sb "\\\\")))
+        ((fx= b 10) (jq-wire-go s0 (fx+ i 1) n (strbuf-push-str! sb "\\n")))
+        ((fx= b 13) (jq-wire-go s0 (fx+ i 1) n (strbuf-push-str! sb "\\r")))
+        ((fx= b 9) (jq-wire-go s0 (fx+ i 1) n (strbuf-push-str! sb "\\t")))
+        ((fx= b 8) (jq-wire-go s0 (fx+ i 1) n (strbuf-push-str! sb "\\b")))
+        ((fx= b 12) (jq-wire-go s0 (fx+ i 1) n (strbuf-push-str! sb "\\f")))
+        ((fx< b 32)
+         (jq-wire-go s0 (fx+ i 1) n
+                     (strbuf-push-str! sb (cat "\\u00" (wire-hex (fxshr b 4)) (wire-hex (fxand b 15))))))
+        (t (jq-wire-go s0 (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+;; Format standard RFC-8259 JSON-quoted string literal (bounded <= 2x for normal text, <= 6x only for raw control bytes).
+(def- jq ((s0 str)) -> str
+  (jq-wire-go s0 0 (len s0) (strbuf-push-byte! (strbuf-new (fx+ (len s0) 16)) 34)))
+
+;; Open or create private 0700 mirror subdirectory strictly anchored under verified runtime `dfd`.
+(def- open-mirror-dir-at ((dfd i64) (mname str) (me i64)) -> i64 (!fs !fs-ro !try)
+  (if (fx= (len mname) 0)
+    -1
+    (progn
+      (xa-try (lambda () (fd-mkdirat dfd mname 448)))
+      (let ((mfd (fd-openat dfd mname 576 0)))
+        (if (fx< mfd 0)
+          -1
+          (match (safe-fstat mfd)
+            ((res/None) (progn (fd-close mfd) -1))
+            ((res/Some st)
+             (if (and (fx= (fxand (at st 3) 61440) 16384)
+                      (fx= (at st 2) me)
+                      (fx= (fxand (at st 3) 4095) 448))
+               mfd
+               (progn (fd-close mfd) -1)))))))))
+
+;; Write private 0600 live mirror artifacts atomically inside anchored 0700 `mfd` (zero pathname follow!).
+(def- refresh-live-mirror ((sess ds/DevSession) (mfd i64)) -> bool (!io !fs !try)
+  (if (fx< mfd 0)
+    t
+    (let* ((jtxt (ds/session-inspect-json sess))
+           (html (cat "<!doctype html><html><head><meta charset='utf-8'><meta http-equiv='refresh' content='1'>"
+                      "<title>alien-dev live mirror</title>"
+                      "<style>body{background:#0e1116;color:#e6edf3;font-family:monospace;padding:16px}"
+                      ".row{display:flex;gap:16px;align-items:flex-start}pre{max-width:760px;overflow:auto;"
+                      "background:#161b22;padding:12px;border-radius:8px}</style></head><body>"
+                      "<h2>alien-dev Live Mirror (" (ds/devsession-mode sess) " seq=" (str (ds/devsession-seq sess))
+                      ")</h2><div class='row'><img src='frame.png?seq=" (str (ds/devsession-seq sess))
+                      "' style='border:1px solid #30363d;border-radius:8px'/><pre>"
+                      (s/replace-all (s/replace-all jtxt "&" "&amp;") "<" "&lt;") "</pre></div></body></html>"))
+           (ok0 (write-atomic-at mfd "index.html" html 384))
+           (ok1 (write-atomic-at mfd "inspect.json" jtxt 384))
+           (ok2 (match (ds/session-capture-png sess)
+                  ((res/Ok png) (write-atomic-at mfd "frame.png" png 384))
+                  ((res/Err _) nil))))
+      (and ok0 ok1 ok2))))
+
+;; ---------------------------------------------------------------------------
+;; Daemon JSON-RPC command dispatcher (ZERO daemon-side arbitrary pathname I/O!)
+;; ---------------------------------------------------------------------------
+
+;; Refresh live mirror after mutation and fail closed with explicit error JSON if an active mirror write fails!
+(def- with-mirror-reply ((sess ds/DevSession) (mfd i64) (verb str) (ok-json str))
+    -> (pair ds/DevSession (pair str bool)) (!io !fs !try)
+  (if (refresh-live-mirror sess mfd)
+    (cons sess (cons ok-json nil))
+    (cons sess (cons (ds/session-error-json verb "session mutation applied, but live mirror write failed; mirror output out of sync") nil))))
+
+;; Preflight response length against MAX-RPC-RESP-BYTES so oversized captures return a clean JSON error.
+(def- check-resp-cap ((verb str) (resp str)) -> str
+  (if (fx> (len resp) (MAX-RPC-RESP-BYTES))
+    (ds/session-error-json verb "encoded response exceeds 16 MiB RPC payload ceiling")
+    resp))
+
+;; Dispatch inline-only capture, snapshot, inline replay, and inline export-test RPC commands.
+(def- (daemon-dispatch-io a) ((sess ds/DevSession) (cmd str) (req a) (mfd i64))
+    -> (pair ds/DevSession (pair str bool)) (!io !fs !fs-ro !try)
+  (cond
+    ((equal cmd "capture_png")
+     (match (ds/session-capture-png sess)
+       ((res/Err e) (cons sess (cons (ds/session-error-json "capture" e) nil)))
+       ((res/Ok png)
+        (if (fx> (fx* (len png) 4) (fx* (MAX-RPC-RESP-BYTES) 3))
+          (cons sess (cons (ds/session-error-json "capture" "encoded PNG exceeds 16 MiB RPC ceiling") nil))
+          (cons sess (cons (check-resp-cap "capture"
+                             (cat "{\"ok\":true,\"verb\":\"capture\",\"format\":\"png\",\"bytes\":"
+                                  (str (len png)) ",\"viewport\":[" (str (ds/devsession-vw sess)) ","
+                                  (str (ds/devsession-vh sess)) "],\"data_b64\":"
+                                  (jq (b64/base64-encode png)) "}"))
+                           nil))))))
+    ((equal cmd "capture_gif")
+     (let ((frames (j/jget-int req "frames" 8))
+           (step-ms (j/jget-int req "step_ms" 20)))
+       (match (ds/session-capture-gif sess frames step-ms)
+         ((res/Err e) (cons sess (cons (ds/session-error-json "capture" e) nil)))
+         ((res/Ok tup)
+          (let ((s1 (at tup 0)) (gif (at tup 1)) (af (at tup 2))
+                (ams (at tup 3)) (pms (at tup 4)))
+            (if (fx> (fx* (len gif) 4) (fx* (MAX-RPC-RESP-BYTES) 3))
+              (cons s1 (cons (ds/session-error-json "capture" "encoded GIF exceeds 16 MiB RPC ceiling") nil))
+              (cons s1 (cons (check-resp-cap "capture"
+                               (cat "{\"ok\":true,\"verb\":\"capture\",\"format\":\"gif\",\"frames\":"
+                                    (str af) ",\"step_ms\":" (str ams) ",\"playback_ms\":" (str pms)
+                                    ",\"bytes\":" (str (len gif)) ",\"data_b64\":"
+                                    (jq (b64/base64-encode gif)) "}"))
+                             nil))))))))
+    ((equal cmd "snapshot_save")
+     (let ((lbl (j/jget-str req "label" "")))
+       (match (ds/session-snapshot-save sess lbl)
+         ((res/Err e) (cons sess (cons (ds/session-error-json "snapshot" e) nil)))
+         ((res/Ok s1)
+          (cons s1 (cons (ds/session-status-json s1 "snapshot_save" (cat "\"label\":" (jq lbl))) nil))))))
+    ((equal cmd "snapshot_restore")
+     (let ((lbl (j/jget-str req "label" "")))
+       (match (ds/session-snapshot-restore sess lbl)
+         ((res/Err e) (cons sess (cons (ds/session-error-json "snapshot" e) nil)))
+         ((res/Ok s1)
+          (with-mirror-reply s1 mfd "snapshot"
+            (ds/session-status-json s1 "snapshot_restore" (cat "\"label\":" (jq lbl))))))))
+    ((equal cmd "snapshot_list")
+     (let ((ls (ds/session-snapshot-list sess)))
+       (cons sess (cons (cat "{\"ok\":true,\"verb\":\"snapshot_list\",\"labels\":"
+                             (j/encode (apply vec ls)) "}")
+                        nil))))
+    ((equal cmd "replay")
+     (let ((raw-inline (j/jget-str req "tape_json" "")))
+       (if (fx= (len raw-inline) 0)
+         (cons sess (cons (ds/session-error-json "replay" "missing inline tape_json payload") nil))
+         (let* ((t0 (sys-time-ns))
+                (rr (ds/session-replay-json sess raw-inline))
+                (us (let ((dt0 (fx/ (fx- (sys-time-ns) t0) 1000))) (if (fx< dt0 1) 1 dt0))))
+           (match rr
+             ((res/Err e) (cons sess (cons (ds/session-error-json "replay" e) nil)))
+             ((res/Ok s1)
+              (let ((sf (ds/session-with-measured-us s1 us nil)))
+                (with-mirror-reply sf mfd "replay"
+                  (ds/session-status-json sf "replay" (cat "\"op_us\":" (str us)))))))))))
+    ((equal cmd "export_test")
+     (match (ds/session-export-test sess)
+       ((res/Err e) (cons sess (cons (ds/session-error-json "export-test" e) nil)))
+       ((res/Ok code)
+        (if (fx> (len code) 8388608)
+          (cons sess (cons (ds/session-error-json "export-test" "exported test exceeds pre-serialization ceiling") nil))
+          (cons sess (cons (check-resp-cap "export-test"
+                             (cat "{\"ok\":true,\"verb\":\"export_test\",\"bytes\":" (str (len code))
+                                  ",\"turns\":" (str (ds/devsession-tape-len sess))
+                                  ",\"code\":" (jq code) "}"))
+                           nil))))))
+    (t (cons sess (cons (ds/session-error-json cmd (cat "unknown command: " cmd)) nil)))))
+
+;; Execute one decoded JSON command map inside the resident daemon, returning (next-sess . (resp-json . stop?)).
+(def- (daemon-dispatch a) ((sess ds/DevSession) (req a) (mfd i64) (inst-tok str))
+    -> (pair ds/DevSession (pair str bool)) (!io !fs !fs-ro !try)
+  (let ((cmd (j/jget-str req "cmd" "")))
+    (cond
+      ((equal cmd "ping")
+       (cons sess (cons (ds/session-status-json sess "ping" (cat "\"instance_token\":" (jq inst-tok))) nil)))
+      ((equal cmd "stop")
+       (cons sess (cons "{\"ok\":true,\"verb\":\"stop\"}" t)))
+      ((equal cmd "reload")
+       (match (read-bounded-file (ds/devsession-app sess))
+         ((res/Err e) (cons sess (cons (ds/session-error-json "reload" e) nil)))
+         ((res/Ok src)
+          (let* ((t0 (sys-time-ns))
+                 (r (ds/session-reload sess src 0))
+                 (us (let ((dt0 (fx/ (fx- (sys-time-ns) t0) 1000))) (if (fx< dt0 1) 1 dt0))))
+            (match r
+              ((res/Err e) (cons sess (cons (ds/session-error-json "reload" e) nil)))
+              ((res/Ok s1)
+               (let ((sf (ds/session-with-measured-us s1 us t)))
+                 (with-mirror-reply sf mfd "reload" (ds/session-reload-json sf)))))))))
+      ((equal cmd "inspect")
+       (let ((human (j/jget-bool req "human" nil)))
+         (cons sess (cons (if human
+                            (cat "{\"ok\":true,\"verb\":\"inspect\",\"human\":"
+                                 (jq (ds/session-inspect-human sess)) "}")
+                            (ds/session-inspect-json sess))
+                          nil))))
+      ((equal cmd "input")
+       (let* ((kind (j/jget-str req "kind" ""))
+              (t0 (sys-time-ns))
+              (r (cond
+                   ((equal kind "tap") (ds/session-input-tap sess (j/jget-int req "x" 0) (j/jget-int req "y" 0)))
+                   ((equal kind "drag")
+                    (ds/session-input-drag sess (j/jget-int req "x0" 0) (j/jget-int req "y0" 0)
+                                           (j/jget-int req "x1" 0) (j/jget-int req "y1" 0)))
+                   ((equal kind "scroll") (ds/session-input-scroll sess (j/jget-int req "dy" 0)))
+                   ((equal kind "key") (ds/session-input-key sess (j/jget-str req "key" "")))
+                   ((equal kind "text") (ds/session-input-text sess (j/jget-int req "node_id" 0) (j/jget-str req "text" "")))
+                   ((equal kind "resize") (ds/session-input-resize sess (j/jget-int req "w" 0) (j/jget-int req "h" 0)))
+                   (t (res/Err (cat "unknown input kind: " kind)))))
+              (us (let ((dt0 (fx/ (fx- (sys-time-ns) t0) 1000))) (if (fx< dt0 1) 1 dt0))))
+         (match r
+           ((res/Err e) (cons sess (cons (ds/session-error-json "input" e) nil)))
+           ((res/Ok s1)
+            (let ((sf (ds/session-with-measured-us s1 us nil)))
+              (with-mirror-reply sf mfd "input"
+                (ds/session-status-json sf "input" (cat "\"kind\":" (jq kind) ",\"op_us\":" (str us)))))))))
+      ((equal cmd "step")
+       (let* ((amt (j/jget-int req "amount" 1))
+              (is-ms (j/jget-bool req "is_ms" nil))
+              (t0 (sys-time-ns))
+              (r (ds/session-step sess amt is-ms))
+              (us (let ((dt0 (fx/ (fx- (sys-time-ns) t0) 1000))) (if (fx< dt0 1) 1 dt0))))
+         (match r
+           ((res/Err e) (cons sess (cons (ds/session-error-json "step" e) nil)))
+           ((res/Ok s1)
+            (let ((sf (ds/session-with-measured-us s1 us nil)))
+              (with-mirror-reply sf mfd "step"
+                (ds/session-status-json sf "step" (cat "\"amount\":" (str amt) ",\"op_us\":" (str us)))))))))
+      (t (daemon-dispatch-io sess cmd req mfd)))))
+
+;; Truncate UTF-8 string s to at most max-b bytes without splitting a multi-byte codepoint or dropping a complete one.
+(def- utf8-trunc-back ((s str) (k i64)) -> i64
+  (if (or (fx<= k 0) (not (fx= (fxand (byte s k) 192) 128)))
+    k
+    (utf8-trunc-back s (fx- k 1))))
+
+;; Return UTF-8 valid prefix of s with byte length <= max-b.
+(def- utf8-truncate ((s str) (max-b i64)) -> str
+  (if (fx<= (len s) max-b) s (sub s 0 (utf8-trunc-back s max-b))))
+
+;; Handle one JSON request line with xa-try fault containment, UTF-8 safe truncation & 16 MiB response cap!
+(def- handle-json-line ((sess ds/DevSession) (line str) (mfd i64) (inst-tok str))
+    -> (pair ds/DevSession (pair str bool)) (!io !fs !fs-ro !try)
+  (let ((tr (xa-try (lambda ()
+                      (let ((dec (j/decode line)))
+                        (if (and (eq (car dec) 'ok) (mapp (cdr dec)))
+                          (daemon-dispatch sess (cdr dec) mfd inst-tok)
+                          (cons sess (cons (ds/session-error-json "rpc" "invalid JSON request") nil))))))))
+    (if (eq (at tr 0) 'ok)
+      (let* ((res1 (at tr 1))
+             (s1 (car res1))
+             (resp (check-resp-cap "rpc" (car (cdr res1))))
+             (stop? (cdr (cdr res1))))
+        (cons s1 (cons resp stop?)))
+      (let* ((raw-err (str (at tr 1)))
+             (short-err (utf8-truncate raw-err 512)))
+        (cons sess (cons (check-resp-cap "rpc" (ds/session-error-json "rpc" (cat "internal error: " short-err))) nil))))))
+
+;; Resident Unix-domain socket accept loop strictly validating unix-accept handle (12 MiB request cap).
+(def- daemon-sock-loop ((lfd i64) (sess ds/DevSession) (mfd i64) (inst-tok str))
+    -> i64 (!io !fs !fs-ro !net !try)
+  (let* ((acc (xa-try (lambda () (unix-accept lfd))))
+         (cfd (try-fd acc)))
+    (if (fx< cfd 0)
+      0
+      (let ((rd (xa-try (lambda () (unix-read-line-bounded cfd (MAX-RPC-REQ-BYTES) 15000)))))
+        (if (or (not (eq (at rd 0) 'ok)) (null (at rd 1)))
+          (progn (xa-try (lambda () (unix-close cfd))) (daemon-sock-loop lfd sess mfd inst-tok))
+          (let* ((res1 (handle-json-line sess (str (at rd 1)) mfd inst-tok))
+                 (s1 (car res1))
+                 (resp (car (cdr res1)))
+                 (stop? (cdr (cdr res1))))
+            (xa-try (lambda () (unix-write-bounded cfd (cat resp "\n") 15000)))
+            (xa-try (lambda () (unix-close cfd)))
+            (if stop? 0 (daemon-sock-loop lfd s1 mfd inst-tok))))))))
+
+;; Scan newly-read u8-vec chunk [i..n) for LF (10), returning index or -1 in O(n).
+(def- find-lf-u8 ((bv u8-vec) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((fx= (u8-vec-ref bv i) 10) i)
+    (t (find-lf-u8 bv (fx+ i 1) n))))
+
+;; Linear-time O(N) bounded stdio framer using !strbuf (excludes LF delimiter from cap & preserves all subsequent frames!).
+(def- stdio-process-chunk ((sess ds/DevSession) (bv u8-vec) (i i64) (n i64) (sb !strbuf) (over bool))
+    -> i64 (!io !fs !fs-ro !try)
+  (if (fx>= i n)
+    (stdio-read-loop sess sb over)
+    (let ((lf (find-lf-u8 bv i n)))
+      (if (fx>= lf 0)
+        (let* ((seg-len (fx- lf i))
+               (too-big (or over (fx> (fx+ (strbuf-len sb) seg-len) (MAX-RPC-REQ-BYTES)))))
+          (if too-big
+            (progn
+              (print (ds/session-error-json "rpc" "stdio request line exceeds 12 MiB limit"))
+              (stdio-process-chunk sess bv (fx+ lf 1) n (strbuf-new 256) nil))
+            (let* ((line (s/trim (strbuf-to-str (push-u8-bytes! sb bv i lf)))))
+              (if (fx= (len line) 0)
+                (stdio-process-chunk sess bv (fx+ lf 1) n (strbuf-new 256) nil)
+                (let* ((res1 (handle-json-line sess line -1 "stdio"))
+                       (s1 (car res1))
+                       (resp (car (cdr res1)))
+                       (stop? (cdr (cdr res1))))
+                  (print resp)
+                  (if stop? 0 (stdio-process-chunk s1 bv (fx+ lf 1) n (strbuf-new 256) nil)))))))
+        (let ((rem-len (fx- n i)))
+          (if (or over (fx> (fx+ (strbuf-len sb) rem-len) (MAX-RPC-REQ-BYTES)))
+            (stdio-read-loop sess (strbuf-new 64) t)
+            (stdio-read-loop sess (push-u8-bytes! sb bv i n) nil)))))))
+
+;; Read next 64 KiB chunk from fd 0 into linear-time !strbuf framer.
+(def- stdio-read-loop ((sess ds/DevSession) (sb !strbuf) (over bool)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((bv (sys-fd-read-bytes 0 65536))
+         (n (if (u8-vecp bv) (u8-vec-len bv) -1)))
+    (if (fx<= n 0)
+      (if over
+        (progn (print (ds/session-error-json "rpc" "stdio request line exceeds 12 MiB limit")) 0)
+        (let ((tail (s/trim (strbuf-to-str sb))))
+          (if (fx= (len tail) 0)
+            0
+            (let ((res1 (handle-json-line sess tail -1 "stdio")))
+              (print (car (cdr res1)))
+              0))))
+      (stdio-process-chunk sess bv 0 n sb over))))
+
+;; Kernel-authoritative daemon liveness check via non-blocking shared flock (`LOCK_SH | LOCK_NB` = 5).
+;; Returns "dead" iff kernel proves no daemon holds exclusive lock, "alive" if daemon holds it, "err" on I/O error.
+(def- probe-daemon-lock ((dfd i64) (sname str)) -> str (!fs !fs-ro !try)
+  (let ((dlfd (fd-openat dfd (cat sname ".daemon.lock") 70 384)))
+    (if (fx< dlfd 0)
+      "err"
+      (let ((rc (fd-flock dlfd 5)))
+        (if (fx= rc 0)
+          (progn (fd-flock dlfd 8) (fd-close dlfd) "dead")
+          (progn (fd-close dlfd) "alive"))))))
+
+;; Record daemon startup error atomically inside verified `dfd` (`<sname>.log`, 0600) and emit ERR line to parent pipe.
+(def- daemon-fail-at ((dfd i64) (sname str) (msg str)) -> i64 (!io !fs !try)
+  (let ((ej (ds/session-error-json "start" msg)))
+    (write-atomic-at dfd (cat sname ".log") ej 384)
+    (print (cat "ERR:" ej))
+    1))
+
+;; Compute remaining milliseconds until monotonic deadline-ns (0 if expired).
+(def- rem-deadline-ms ((deadline-ns i64)) -> i64 !io
+  (let ((diff (fx- deadline-ns (sys-time-ns))))
+    (if (fx<= diff 0) 0 (fx/ diff 1000000))))
+
+;; Wait for tagged mailbox message `(tag . payload)` strictly before monotonic `deadline-ns`.
+;; Unwraps ACR `recv-timeout` contract: `nil` on timeout vs `(ok . msg)` on arrival.
+(def- recv-tagged-until ((tag i64) (deadline-ns i64)) (!io !actors)
+  (let ((rem (rem-deadline-ms deadline-ns)))
+    (if (fx<= rem 0)
+      nil
+      (let ((raw (recv-timeout rem)))
+        (if (not (and (pairp raw) (eq (car raw) 'ok)))
+          nil
+          (let ((msg (cdr raw)))
+            (if (and (pairp msg) (numberp (car msg)) (fx= (int (car msg)) tag))
+              (cdr msg)
+              (recv-tagged-until tag deadline-ns))))))))
+
+;; Dedicated green-actor sleeper avoiding any `/bin/sleep` fork and isolated from caller mailbox traffic.
+(def- sleep-worker ((me pid) (tag i64) (ms i64)) -> i64 !actors
+  (recv-timeout ms)
+  (send me (cons tag 0))
+  0)
+
+;; Non-forking green-actor sleep for `ms` milliseconds.
+(def- sleep-ms ((ms i64)) -> i64 (!io !actors)
+  (if (fx<= ms 0)
+    0
+    (let ((tag (sys-time-ns)))
+      (spawn sleep-worker (list (self) tag ms))
+      (recv-tagged-until tag (fx+ (sys-time-ns) (fx* (fx+ ms 250) 1000000)))
+      0)))
+
+;; Acquire exclusive daemon lock with short 150ms retry to tolerate transient shared liveness probes cleanly.
+(def- acquire-daemon-lock-brief ((dlfd i64) (deadline-ns i64)) -> bool (!io !fs !try !actors)
+  (let ((rc (fd-flock dlfd 6)))
+    (cond
+      ((fx= rc 0) t)
+      ((fx<= (rem-deadline-ms deadline-ns) 0) nil)
+      (t (sleep-ms 5) (acquire-daemon-lock-brief dlfd deadline-ns)))))
+
+;; Run internal resident daemon holding an exclusive kernel `fd-flock` on `<sname>.daemon.lock` for its ENTIRE lifetime!
+;; Emits `PID:<pid>` then `READY` (or `ERR:<json>`) to parent pipe, closes stdio FDs 0/1, and serves detached.
+(def- run-daemon ((args (list str))) -> i64 (!io !fs !fs-ro !net !exec !try !actors)
+  (let* ((pid-rl (xa-try (lambda () (sys-readlink "/proc/self"))))
+         (my-pid (if (and (eq (at pid-rl 0) 'ok) (stringp (at pid-rl 1))) (str (at pid-rl 1)) ""))
+         (_p0 (print (cat "PID:" my-pid)))
+         (sname (arg-val args "--session" "default"))
+         (rdir-arg (arg-val args "--runtime-dir" ""))
+         (app (arg-val args "--app" ""))
+         (mode (arg-val args "--mode" "touch"))
+         (vp-s (arg-val args "--viewport" ""))
+         (want-mirror (arg-has? args "--mirror"))
+         (inst-tok (arg-val args "--token" "")))
+    (match (open-endpoint sname rdir-arg t)
+      ((res/Err e) (let ((ej (ds/session-error-json "start" e))) (print (cat "ERR:" ej)) (print-err ej) 1))
+      ((res/Ok ep)
+       (let* ((dfd (at ep 1)) (me (at ep 2)) (sock-name (at ep 3))
+              (fd-addr (fd-sock-addr dfd sock-name))
+              (dlfd (fd-openat dfd (cat sname ".daemon.lock") 70 384))
+              (dl-ok (and (fx>= dlfd 0) (acquire-daemon-lock-brief dlfd (fx+ (sys-time-ns) 150000000))))
+              (rc
+                (if (not dl-ok)
+                  (daemon-fail-at dfd sname "socket already served by live daemon")
+                  (match (parse-viewport-opt vp-s)
+                    ((res/Err e) (daemon-fail-at dfd sname e))
+                    ((res/Ok vp)
+                     (match (read-bounded-file app)
+                       ((res/Err e) (daemon-fail-at dfd sname e))
+                       ((res/Ok src)
+                        (match (ds/session-start app mode src (car vp) (cdr vp))
+                          ((res/Err e) (daemon-fail-at dfd sname e))
+                          ((res/Ok sess)
+                           (let ((tr (check-sock-trust-at dfd sock-name me)))
+                             (if (equal tr "untrusted")
+                               (daemon-fail-at dfd sname "refusing untrusted socket endpoint")
+                               (progn
+                                 ;; Because we hold `<sname>.daemon.lock`, any existing trusted socket is kernel-proven stale!
+                                 (if (equal tr "ok") (fd-unlinkat dfd sock-name 0) 0)
+                                 (let* ((mfd (if want-mirror (open-mirror-dir-at dfd (cat sname ".mirror") me) -1))
+                                        (m-ok (if want-mirror (and (fx>= mfd 0) (refresh-live-mirror sess mfd)) t)))
+                                   (if (not m-ok)
+                                     (progn (if (fx>= mfd 0) (fd-close mfd) 0)
+                                            (daemon-fail-at dfd sname "failed to initialize private 0700/0600 mirror directory"))
+                                     (let* ((lres (xa-try (lambda () (unix-listen fd-addr))))
+                                            (lfd (try-fd lres)))
+                                       (if (fx< lfd 0)
+                                         (progn (if (fx>= mfd 0) (fd-close mfd) 0)
+                                                (daemon-fail-at dfd sname (cat "unix-listen failed: " sock-name)))
+                                         (let* ((my-id (sock-dev-ino-at dfd sock-name me))
+                                                (_pr (print "READY"))
+                                                (_c0 (xa-try (lambda () (fd-close 0))))
+                                                (_c1 (xa-try (lambda () (fd-close 1))))
+                                                (_c2 (xa-try (lambda () (fd-close 2))))
+                                                (_n0 (xa-try (lambda () (fd-open "/dev/null" 0 0))))
+                                                (_n1 (xa-try (lambda () (fd-open "/dev/null" 1 0))))
+                                                (_n2 (xa-try (lambda () (fd-open "/dev/null" 1 0))))
+                                                (lrc (daemon-sock-loop lfd sess mfd inst-tok)))
+                                           (xa-try (lambda () (unix-close lfd)))
+                                           (unlink-owned-sock-at dfd sock-name me my-id)
+                                           (if (fx>= mfd 0) (fd-close mfd) 0)
+                                           lrc)))))))))))))))))
+         (if (fx>= dlfd 0) (progn (if dl-ok (fd-flock dlfd 8) 0) (fd-close dlfd)) 0)
+         (fd-close dfd)
+         rc)))))
+
+;; Green-actor non-blocking `unix-connect` worker that closes any late socket arriving after `deadline-ns`.
+(def- connect-worker ((me pid) (tag i64) (fd-addr str) (deadline-ns i64)) -> i64 (!io !net !try !actors)
+  (let* ((cr (xa-try (lambda () (unix-connect fd-addr))))
+         (fd (try-fd cr)))
+    (if (and (fx>= fd 0) (fx>= (sys-time-ns) deadline-ns))
+      (progn (xa-try (lambda () (unix-close fd))) (send me (cons tag -1)) 0)
+      (progn (send me (cons tag fd)) 0))))
+
+;; Non-blocking `unix-connect` strictly bounded by monotonic `deadline-ns` (prevents full listen-backlog stalls!).
+(def- connect-deadline ((fd-addr str) (deadline-ns i64)) -> i64 (!io !net !try !actors)
+  (if (fx<= (rem-deadline-ms deadline-ns) 0)
+    -1
+    (let ((tag (sys-time-ns)))
+      (spawn connect-worker (list (self) tag fd-addr deadline-ns))
+      (let ((got (recv-tagged-until tag deadline-ns)))
+        (if (numberp got) (int got) -1)))))
+
+;; Send one JSON request line over FD-anchored socket sharing ONE strict monotonic deadline across connect, write & read!
+(def- rpc-call-deadline ((dfd i64) (sock-name str) (sock-path str) (me i64) (payload str) (deadline-ns i64))
+    -> (res/Result str str) (!io !fs-ro !net !try !actors)
+  (let ((trust (check-sock-trust-at dfd sock-name me))
+        (fd-addr (fd-sock-addr dfd sock-name))
+        (rem0 (rem-deadline-ms deadline-ns)))
+    (cond
+      ((fx<= rem0 0) (res/Err "RPC deadline expired before connect"))
+      ((equal trust "missing")
+       (res/Err (cat "cannot connect to alien-dev session at " sock-path " (run 'alien-dev start ...' first)")))
+      ((not (equal trust "ok"))
+       (res/Err (cat "Security error: refusing untrusted socket endpoint at " sock-path)))
+      ((fx> (len payload) (MAX-RPC-REQ-BYTES))
+       (res/Err "request payload exceeds 12 MiB RPC ceiling"))
+      (t
+       (let ((fd (connect-deadline fd-addr deadline-ns)))
+         (if (fx< fd 0)
+           (if (fx<= (rem-deadline-ms deadline-ns) 0)
+             (res/Err (cat "connect deadline expired at " sock-path))
+             (res/Err (cat "cannot connect to alien-dev session at " sock-path)))
+           (let* ((rem1 (rem-deadline-ms deadline-ns))
+                  (wr (if (fx> rem1 0)
+                        (xa-try (lambda () (unix-write-bounded fd (cat payload "\n") rem1)))
+                        (vec 'err "deadline expired before write")))
+                  (w-ok (and (eq (at wr 0) 'ok) (not (null (at wr 1)))))
+                  (rem2 (rem-deadline-ms deadline-ns))
+                  (rd (cond
+                        ((not w-ok) (vec 'err "write failed"))
+                        ((fx<= rem2 0) (vec 'err "deadline expired before read"))
+                        (t (xa-try (lambda () (unix-read-line-bounded fd (MAX-RPC-RESP-BYTES) rem2)))))))
+             (xa-try (lambda () (unix-close fd)))
+             (if (and (eq (at rd 0) 'ok) (not (null (at rd 1))))
+               (res/Ok (str (at rd 1)))
+               (res/Err "daemon closed connection or deadline expired before response")))))))))
+
+;; Standard 15s client RPC call over FD-anchored socket using one monotonic deadline.
+(def- rpc-call-at ((dfd i64) (sock-name str) (sock-path str) (me i64) (payload str))
+    -> (res/Result str str) (!io !fs-ro !net !try !actors)
+  (rpc-call-deadline dfd sock-name sock-path me payload (fx+ (sys-time-ns) 15000000000)))
+
+;; Acquire non-blocking exclusive flock (`LOCK_EX | LOCK_NB` = 6) retrying cleanly until deadline-ns (zero fork!).
+(def- acquire-flock-deadline ((lfd i64) (deadline-ns i64)) -> bool (!io !fs !try !actors)
+  (let ((rc (fd-flock lfd 6)))
+    (cond
+      ((fx= rc 0) t)
+      ((fx<= (rem-deadline-ms deadline-ns) 0) nil)
+      (t (sleep-ms 15) (acquire-flock-deadline lfd deadline-ns)))))
+
+;; Poll until prior daemon releases its kernel `<sname>.daemon.lock` (confirmed exited!) strictly within deadline-ns.
+(def- wait-daemon-down ((dfd i64) (sname str) (sock-name str) (me i64) (deadline-ns i64))
+    -> bool (!io !fs !fs-ro !try !actors)
+  (let ((tr (check-sock-trust-at dfd sock-name me)))
+    (cond
+      ((equal tr "untrusted") nil)
+      ((equal (probe-daemon-lock dfd sname) "dead") t)
+      ((fx<= (rem-deadline-ms deadline-ns) 0) nil)
+      (t (sleep-ms 15) (wait-daemon-down dfd sname sock-name me deadline-ns)))))
+
+;; Green-actor stdout reader forwarding daemon bootstrap handshake lines (`PID:...`, `READY`, `ERR:...`) to parent.
+(def- daemon-boot-reader ((me pid) (tag i64) (h i64)) -> i64 (!exec !try !actors)
+  (let ((r1 (xa-try (lambda () (proc-read-line h)))))
+    (if (and (eq (at r1 0) 'ok) (stringp (at r1 1)))
+      (let ((l1 (str (at r1 1))))
+        (send me (cons tag (cons 'line l1)))
+        (if (or (equal l1 "READY") (s/starts-with l1 "ERR:"))
+          0
+          (let ((r2 (xa-try (lambda () (proc-read-line h)))))
+            (if (and (eq (at r2 0) 'ok) (stringp (at r2 1)))
+              (send me (cons tag (cons 'line (str (at r2 1)))))
+              (send me (cons tag (cons 'eof ""))))
+            0)))
+      (progn (send me (cons tag (cons 'eof ""))) 0))))
+
+;; Green-actor child reaper running kernel `wait4` via retained generation-tagged `proc-wait` handle `h`.
+(def- proc-wait-status-worker ((me pid) (tag i64) (h i64)) -> i64 (!exec !try !actors)
+  (let ((r (xa-try (lambda () (proc-wait h)))))
+    (send me (cons tag r))
+    0))
+
+;; Await `'down` monitor notification for actor `wp` strictly within `deadline-ns`.
+(def- wait-actor-down-until ((wp pid) (deadline-ns i64)) -> bool (!io !actors)
+  (let ((rem (rem-deadline-ms deadline-ns)))
+    (if (fx<= rem 0)
+      nil
+      (let ((msg (recv-timeout rem)))
+        (cond
+          ((not (pairp msg)) nil)
+          ((and (eq (car msg) 'ok) (pairp (cdr msg)) (eq (car (cdr msg)) 'down) (equal (nth 1 (cdr msg)) wp)) t)
+          (t (wait-actor-down-until wp deadline-ns)))))))
+
+;; Cancel and positively reap `proc-spawn` handle `h` using ACR's retained kernel child PID in `rt_proc_tab`.
+;; Uses `(sup/exit-actor wp 'kill)` for direct in-process `sys_kill(child_pid, SIGKILL)` + `wait4(child_pid)`
+;; without depending on stdout PID handshakes, `/bin/kill` forks, or optional `/proc/*/task/*/children`!
+(def- kill-reap-handle ((h i64) (need-kill bool) (reap-dl i64) (tries i64)) -> (res/Result bool str) (!io !exec !try !actors)
+  (if (or (fx<= tries 0) (fx<= (rem-deadline-ms reap-dl) 0))
+    (res/Err "daemon cleanup timed out awaiting kernel wait4")
+    (let* ((tag (sys-time-ns))
+           (wp (spawn proc-wait-status-worker (list (self) tag h)))
+           (_mr (monitor wp))
+           (probe-dl (if need-kill
+                       (let ((short (fx+ (sys-time-ns) 25000000)))
+                         (if (fx< short reap-dl) short reap-dl))
+                       reap-dl))
+           (got (recv-tagged-until tag probe-dl)))
+      (cond
+        ((vecp got)
+         (cond
+           ((eq (at got 0) 'ok) (res/Ok t))
+           ((s/contains (str (at got 1)) "invalid or closed handle") (res/Ok t))
+           (t (res/Err (cat "daemon cleanup proc-wait failed: " (str (at got 1)))))))
+        ((not need-kill)
+         (progn
+           (sup/exit-actor wp 'kill)
+           (wait-actor-down-until wp reap-dl)
+           (res/Err "daemon cleanup timed out awaiting kernel wait4")))
+        (t
+         (progn
+           (sup/exit-actor wp 'kill)
+           (if (not (wait-actor-down-until wp reap-dl))
+             (res/Err "daemon cleanup timed out awaiting kernel wait4")
+             (kill-reap-handle h t reap-dl (fx- tries 1)))))))))
+
+;; Terminate and positively reap our direct child handle `h` (cancelling `brpid` first so `proc-read-line`
+;; immediately invokes ACR's in-process `sys_kill(child_pid, SIGKILL)` + `wait4` via `rt_acr_dio_cancel_proc`).
+(def- reap-direct-child ((h i64) (brpid pid) (need-kill bool) (reap-dl i64)) -> (res/Result bool str) (!io !exec !try !actors)
+  (if need-kill
+    (progn
+      (monitor brpid)
+      (sup/exit-actor brpid 'kill)
+      (if (not (wait-actor-down-until brpid reap-dl))
+        (res/Err "daemon cleanup timed out awaiting kernel wait4")
+        (kill-reap-handle h t reap-dl 8)))
+    (kill-reap-handle h nil reap-dl 4)))
+
+;; Await `PID:<pid>` + `READY` (or `ERR:<json>` / EOF / timeout) from direct child pipe before `deadline-ns`.
+;; Returns `(status pid-str detail)`: status is `"ready"`, `"exited"`, or `"timeout"`.
+(def- await-daemon-boot ((tag i64) (deadline-ns i64) (pid-s str)) -> (tuple str str str) (!io !actors)
+  (let ((ev (recv-tagged-until tag deadline-ns)))
+    (if (not (pairp ev))
+      (vec "timeout" pid-s "daemon did not report READY before deadline")
+      (let ((k (car ev)) (v (str (cdr ev))))
+        (cond
+          ((eq k 'eof) (vec "exited" pid-s "daemon exited during startup"))
+          ((s/starts-with v "PID:")
+           (await-daemon-boot tag deadline-ns (s/trim (sub v 4 (len v)))))
+          ((equal v "READY") (vec "ready" pid-s ""))
+          ((s/starts-with v "ERR:") (vec "exited" pid-s (sub v 4 (len v))))
+          (t (await-daemon-boot tag deadline-ns pid-s)))))))
+
+;; Read bounded regular file strictly anchored under directory FD `dfd` (zero pathname re-resolution!).
+(def- read-bounded-at ((dfd i64) (name str)) -> str (!io !fs !fs-ro !try)
+  (let ((fd (fd-openat dfd name 384 0)))
+    (if (fx< fd 0)
+      ""
+      (let ((res
+              (match (safe-fstat fd)
+                ((res/None) "")
+                ((res/Some st)
+                 (if (fx= (fxand (at st 3) 61440) 32768)
+                   (match (read-fd-bounded-loop fd (MAX-FILE-BYTES) 0 (strbuf-new 256))
+                     ((res/Ok s0) s0)
+                     ((res/Err _) ""))
+                   "")))))
+        (fd-close fd)
+        res))))
+
+;; Resolve absolute path to `setsid` for true session/process-group isolation (in-place exec when child_pid != pgid!).
+(def- resolve-setsid-bin () -> str (!io !fs-ro !try)
+  (cond
+    ((sys-eaccess-x "/usr/bin/setsid") "/usr/bin/setsid")
+    ((sys-eaccess-x "/bin/setsid") "/bin/setsid")
+    (t "")))
+
+;; Resolve our own executable path for direct `proc-spawn` of `_daemon` (ZERO `/bin/sh` fork!).
+(def- self-bin-path () -> str (!io !fs-ro !try)
+  (let ((rl (xa-try (lambda () (sys-readlink "/proc/self/exe")))))
+    (if (and (eq (at rl 0) 'ok) (stringp (at rl 1)) (fx> (len (str (at rl 1))) 0))
+      (str (at rl 1))
+      (car (sys-argv)))))
+
+;; Launch detached `_daemon` via `setsid -- <self> _daemon` under FAIL-CLOSED flock + ONE 3.5s monotonic deadline!
+(def- cmd-start ((args (list str)) (sname str) (rdir-arg str)) -> i64 (!io !fs !fs-ro !net !exec !try !actors)
+  (let* ((app (arg-val args "--app" ""))
+         (mode (arg-val args "--mode" "touch"))
+         (vp-s (arg-val args "--viewport" ""))
+         (want-mirror (arg-has? args "--mirror")))
+    (if (fx= (len app) 0)
+      (progn (print-err (ds/session-error-json "start" "missing required --app <file>")) 2)
+      (match (parse-viewport-opt vp-s)
+        ((res/Err e) (progn (print-err (ds/session-error-json "start" e)) 2))
+        ((res/Ok _)
+         (match (open-endpoint sname rdir-arg t)
+           ((res/Err e) (progn (print-err (ds/session-error-json "start" e)) 1))
+           ((res/Ok ep)
+            (let* ((ddir (at ep 0)) (dfd (at ep 1)) (me (at ep 2))
+                   (sock-name (at ep 3)) (sock-path (at ep 4))
+                   (t0 (sys-time-ns))
+                   (deadline (fx+ t0 3500000000))
+                   (lfd (fd-openat dfd (cat sname ".lock") 70 384))
+                   (lk-ok (and (fx>= lfd 0) (acquire-flock-deadline lfd deadline)))
+                   (rc (if (not lk-ok)
+                         (progn (print-err (ds/session-error-json "start" "failed to acquire exclusive session lock before deadline")) 1)
+                         (cmd-start-locked ddir dfd me sname sock-name sock-path app mode vp-s want-mirror t0 deadline))))
+              (if (fx>= lfd 0) (progn (if lk-ok (fd-flock lfd 8) 0) (fd-close lfd)) 0)
+              (fd-close dfd)
+              rc))))))))
+
+;; Locked body of `cmd-start`: bounded predecessor stop (<=1.5s), remaining-deadline check, `setsid --` session isolation!
+(def- cmd-start-locked ((ddir str) (dfd i64) (me i64) (sname str) (sock-name str) (sock-path str)
+                        (app str) (mode str) (vp-s str) (want-mirror bool) (t0 i64) (deadline i64))
+    -> i64 (!io !fs !fs-ro !net !exec !try !actors)
+  (let ((tr0 (check-sock-trust-at dfd sock-name me)))
+    (if (equal tr0 "untrusted")
+      (progn (print-err (ds/session-error-json "start" "refusing untrusted socket endpoint")) 1)
+      (let* ((t-locked (sys-time-ns))
+             (stop-dl (let ((half (fx+ t-locked 1500000000))) (if (fx< half deadline) half deadline)))
+             (_st (if (equal tr0 "ok")
+                    (rpc-call-deadline dfd sock-name sock-path me "{\"cmd\":\"stop\"}" stop-dl)
+                    (res/Ok "")))
+             (down? (wait-daemon-down dfd sname sock-name me stop-dl))
+             (boot-dl (fx- deadline 600000000))
+             (setsid-bin (resolve-setsid-bin)))
+        (cond
+          ((not down?)
+           (progn (print-err (ds/session-error-json "start" "existing daemon did not release lock cleanly; refusing to orphan")) 1))
+          ((fx<= (rem-deadline-ms boot-dl) 200)
+           (progn (print-err (ds/session-error-json "start" "insufficient start deadline remaining to launch replacement daemon")) 1))
+          ((fx= (len setsid-bin) 0)
+           (progn (print-err (ds/session-error-json "start" "missing setsid binary for daemon session isolation")) 1))
+          (t
+           (let* ((abs-app (sh/abs-path app))
+                  (log-name (cat sname ".log"))
+                  (_ul (xa-try (lambda () (fd-unlinkat dfd log-name 0))))
+                  (inst-tok (cat (str (sys-time-ns)) "-" sname))
+                  (self-bin (self-bin-path))
+                  (argv (append (list setsid-bin "--" self-bin "_daemon" "--session" sname "--runtime-dir" ddir
+                                      "--app" abs-app "--mode" mode "--token" inst-tok)
+                                (append (if (fx> (len vp-s) 0) (list "--viewport" vp-s) nil)
+                                        (if want-mirror (list "--mirror") nil))))
+                  (spr (xa-try (lambda () (proc-spawn argv))))
+                  (sp-ok (and (eq (at spr 0) 'ok) (numberp (at spr 1)) (fx>= (int (at spr 1)) 0))))
+             (if (not sp-ok)
+               (progn (print-err (ds/session-error-json "start" "failed to spawn background daemon process")) 1)
+               (let* ((h (int (at spr 1)))
+                      (btag (sys-time-ns))
+                      (brpid (spawn daemon-boot-reader (list (self) btag h)))
+                      (boot (await-daemon-boot btag boot-dl ""))
+                      (bst (at boot 0)) (bdet (at boot 2))
+                      (ping-r
+                        (if (not (equal bst "ready"))
+                          (res/Err bdet)
+                          (match (rpc-call-deadline dfd sock-name sock-path me "{\"cmd\":\"ping\"}" boot-dl)
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok resp)
+                             (let ((dec (j/decode resp)))
+                               (if (and (eq (car dec) 'ok) (mapp (cdr dec))
+                                        (j/jget-bool (cdr dec) "ok" nil)
+                                        (equal (j/jget-str (cdr dec) "instance_token" "") inst-tok))
+                                 (res/Ok resp)
+                                 (res/Err "daemon instance token mismatch")))))))
+                      (cold-us (fx/ (fx- (sys-time-ns) t0) 1000)))
+                 (match ping-r
+                   ((res/Err e)
+                    (let* ((need-k (not (equal bst "exited")))
+                           (reap-dl (fx+ (sys-time-ns) 6000000000))
+                           (rr (reap-direct-child h brpid need-k reap-dl))
+                           (lg (read-bounded-at dfd log-name))
+                           (msg (match rr
+                                  ((res/Err ce) (ds/session-error-json "start" (cat e " (" ce ")")))
+                                  ((res/Ok _)
+                                   (progn
+                                     (if (equal (check-sock-trust-at dfd sock-name me) "ok")
+                                       (fd-unlinkat dfd sock-name 0)
+                                       0)
+                                     (cond
+                                       ((fx> (len lg) 0) lg)
+                                       ((and (equal bst "exited") (s/starts-with bdet "{")) bdet)
+                                       (t (ds/session-error-json "start" e))))))))
+                      (print-err msg)
+                      1))
+                   ((res/Ok ping-resp)
+                    (let ((pdec (j/decode ping-resp)))
+                      (print (cat "{\"ok\":true,\"verb\":\"start\",\"mode\":" (jq mode)
+                                  ",\"app\":" (jq abs-app)
+                                  ",\"viewport\":" (if (and (eq (car pdec) 'ok) (mapp (cdr pdec)))
+                                                     (j/encode (j/jget-vec (cdr pdec) "viewport" (vec)))
+                                                     (jq vp-s))
+                                  ",\"sock\":" (jq sock-path) ",\"cold_start_us\":" (str cold-us)
+                                  (if want-mirror (cat ",\"mirror_dir\":" (jq (cat ddir "/" sname ".mirror"))) "")
+                                  "}"))
+                      0))))))))))))
+
+;; Build strictly-validated JSON RPC payload for `input <kind> ...` CLI arguments.
+(def- build-input-json ((pos (list str))) -> (res/Result str str)
+  (if (null pos)
+    (res/Err "usage: alien-dev input <tap|drag|scroll|key|text|resize> ...")
+    (let ((kind (car pos)) (rest (cdr pos)))
+      (cond
+        ((and (equal kind "tap") (fx>= (len rest) 2))
+         (match (parse-i64-opt (nth 0 rest))
+           ((res/None) (res/Err "tap x must be an integer"))
+           ((res/Some x)
+            (match (parse-i64-opt (nth 1 rest))
+              ((res/None) (res/Err "tap y must be an integer"))
+              ((res/Some y) (res/Ok (cat "{\"cmd\":\"input\",\"kind\":\"tap\",\"x\":" (str x) ",\"y\":" (str y) "}")))))))
+        ((and (equal kind "drag") (fx>= (len rest) 4))
+         (match (parse-i64-opt (nth 0 rest))
+           ((res/None) (res/Err "drag x0 must be an integer"))
+           ((res/Some x0)
+            (match (parse-i64-opt (nth 1 rest))
+              ((res/None) (res/Err "drag y0 must be an integer"))
+              ((res/Some y0)
+               (match (parse-i64-opt (nth 2 rest))
+                 ((res/None) (res/Err "drag x1 must be an integer"))
+                 ((res/Some x1)
+                  (match (parse-i64-opt (nth 3 rest))
+                    ((res/None) (res/Err "drag y1 must be an integer"))
+                    ((res/Some y1)
+                     (res/Ok (cat "{\"cmd\":\"input\",\"kind\":\"drag\",\"x0\":" (str x0) ",\"y0\":" (str y0)
+                                  ",\"x1\":" (str x1) ",\"y1\":" (str y1) "}")))))))))))
+        ((and (equal kind "scroll") (fx>= (len rest) 1))
+         (match (parse-i64-opt (nth 0 rest))
+           ((res/None) (res/Err "scroll dy must be an integer"))
+           ((res/Some dy) (res/Ok (cat "{\"cmd\":\"input\",\"kind\":\"scroll\",\"dy\":" (str dy) "}")))))
+        ((and (equal kind "key") (fx>= (len rest) 1))
+         (res/Ok (cat "{\"cmd\":\"input\",\"kind\":\"key\",\"key\":" (jq (nth 0 rest)) "}")))
+        ((and (equal kind "text") (fx>= (len rest) 1))
+         (if (fx>= (len rest) 2)
+           (match (parse-i64-opt (nth 0 rest))
+             ((res/Some nid) (res/Ok (cat "{\"cmd\":\"input\",\"kind\":\"text\",\"node_id\":" (str nid)
+                                          ",\"text\":" (jq (nth 1 rest)) "}")))
+             ((res/None) (res/Err "text node_id must be an integer")))
+           (res/Ok (cat "{\"cmd\":\"input\",\"kind\":\"text\",\"node_id\":0,\"text\":" (jq (nth 0 rest)) "}"))))
+        ((and (equal kind "resize") (fx>= (len rest) 2))
+         (match (parse-i64-opt (nth 0 rest))
+           ((res/None) (res/Err "resize width must be an integer"))
+           ((res/Some w)
+            (match (parse-i64-opt (nth 1 rest))
+              ((res/None) (res/Err "resize height must be an integer"))
+              ((res/Some h)
+               (if (lint/valid-viewport? w h)
+                 (res/Ok (cat "{\"cmd\":\"input\",\"kind\":\"resize\",\"w\":" (str w) ",\"h\":" (str h) "}"))
+                 (res/Err "resize viewport out of allowed bounds [64..4096]")))))))
+        (t (res/Err (cat "invalid arguments for input " kind)))))))
+
+;; Parse step argument ("10" -> frames, "160ms" -> milliseconds) strictly rejecting malformed values.
+(def- build-step-json ((raw str)) -> (res/Result str str)
+  (let ((n (len raw)))
+    (if (and (fx> n 2) (equal (sub raw (fx- n 2) n) "ms"))
+      (match (parse-i64-opt (sub raw 0 (fx- n 2)))
+        ((res/None) (res/Err (cat "invalid step ms value: " raw)))
+        ((res/Some ms) (res/Ok (cat "{\"cmd\":\"step\",\"amount\":" (str ms) ",\"is_ms\":true}"))))
+      (match (parse-i64-opt raw)
+        ((res/None) (res/Err (cat "invalid step frame count: " raw)))
+        ((res/Some nf) (res/Ok (cat "{\"cmd\":\"step\",\"amount\":" (str nf) ",\"is_ms\":false}")))))))
+
+;; Send RPC payload over anchored endpoint and print response using parsed boolean "ok" field for exit status.
+(def- send-and-print ((dfd i64) (sock-name str) (sock-path str) (me i64) (payload str))
+    -> i64 (!io !fs-ro !net !try !actors)
+  (match (rpc-call-at dfd sock-name sock-path me payload)
+    ((res/Err e) (progn (print-err (ds/session-error-json "rpc" e)) 1))
+    ((res/Ok resp)
+     (let ((dec (j/decode resp)))
+       (if (and (eq (car dec) 'ok) (mapp (cdr dec)))
+         (let ((ok? (j/jget-bool (cdr dec) "ok" nil))
+               (hum (j/jget-str (cdr dec) "human" "")))
+           (if (fx> (len hum) 0)
+             (print (s/trim hum))
+             (print resp))
+           (if ok? 0 1))
+         (progn (print-err (ds/session-error-json "rpc" "malformed JSON from daemon")) 1))))))
+
+;; Client-side capture handler: receives inline base64 PNG/GIF over RPC and writes atomically in client process.
+(def- cmd-capture ((dfd i64) (sock-name str) (sock-path str) (me i64) (rest (list str)))
+    -> i64 (!io !fs !fs-ro !net !try !actors)
+  (let ((png-out (arg-val rest "--png" ""))
+        (gif-out (arg-val rest "--gif" "")))
+    (cond
+      ((fx> (len png-out) 0)
+       (match (rpc-call-at dfd sock-name sock-path me "{\"cmd\":\"capture_png\"}")
+         ((res/Err e) (progn (print-err (ds/session-error-json "capture" e)) 1))
+         ((res/Ok resp)
+          (let ((dec (j/decode resp)))
+            (if (or (not (eq (car dec) 'ok)) (not (mapp (cdr dec))) (not (j/jget-bool (cdr dec) "ok" nil)))
+              (progn (print resp) 1)
+              (match (b64/base64-decode (j/jget-str (cdr dec) "data_b64" ""))
+                ((res/Err e) (progn (print-err (ds/session-error-json "capture" e)) 1))
+                ((res/Ok bytes)
+                 (if (sh/write-atomic png-out bytes 420)
+                   (progn
+                     (print (cat "{\"ok\":true,\"verb\":\"capture\",\"format\":\"png\",\"path\":"
+                                 (jq png-out) ",\"bytes\":" (str (len bytes)) ",\"viewport\":"
+                                 (j/encode (j/jget-vec (cdr dec) "viewport" (vec))) "}"))
+                     0)
+                   (progn (print-err (ds/session-error-json "capture" (cat "failed to write PNG: " png-out))) 1)))))))))
+      ((fx> (len gif-out) 0)
+       (match (parse-i64-opt (arg-val rest "--frames" "8"))
+         ((res/None) (progn (print-err (ds/session-error-json "capture" "invalid --frames integer")) 2))
+         ((res/Some nf)
+          (match (parse-i64-opt (arg-val rest "--step-ms" "20"))
+            ((res/None) (progn (print-err (ds/session-error-json "capture" "invalid --step-ms integer")) 2))
+            ((res/Some sms)
+             (match (rpc-call-at dfd sock-name sock-path me
+                                 (cat "{\"cmd\":\"capture_gif\",\"frames\":" (str nf)
+                                      ",\"step_ms\":" (str sms) "}"))
+               ((res/Err e) (progn (print-err (ds/session-error-json "capture" e)) 1))
+               ((res/Ok resp)
+                (let ((dec (j/decode resp)))
+                  (if (or (not (eq (car dec) 'ok)) (not (mapp (cdr dec))) (not (j/jget-bool (cdr dec) "ok" nil)))
+                    (progn (print resp) 1)
+                    (match (b64/base64-decode (j/jget-str (cdr dec) "data_b64" ""))
+                      ((res/Err e) (progn (print-err (ds/session-error-json "capture" e)) 1))
+                      ((res/Ok bytes)
+                       (if (sh/write-atomic gif-out bytes 420)
+                         (progn
+                           (print (cat "{\"ok\":true,\"verb\":\"capture\",\"format\":\"gif\",\"path\":"
+                                       (jq gif-out) ",\"frames\":" (str (j/jget-int (cdr dec) "frames" nf))
+                                       ",\"step_ms\":" (str (j/jget-int (cdr dec) "step_ms" sms))
+                                       ",\"playback_ms\":" (str (j/jget-int (cdr dec) "playback_ms" sms))
+                                       ",\"bytes\":" (str (len bytes)) "}"))
+                           0)
+                         (progn (print-err (ds/session-error-json "capture" (cat "failed to write GIF: " gif-out))) 1)))))))))))))
+      (t (progn (print-err (ds/session-error-json "capture" "specify --png PATH or --gif PATH")) 2)))))
+
+;; Client-side export-test handler: receives inline code over RPC and writes atomically in client process.
+(def- cmd-export-test ((dfd i64) (sock-name str) (sock-path str) (me i64) (out str))
+    -> i64 (!io !fs !fs-ro !net !try !actors)
+  (if (fx= (len out) 0)
+    (progn (print-err (ds/session-error-json "export-test" "missing --out path")) 2)
+    (match (rpc-call-at dfd sock-name sock-path me "{\"cmd\":\"export_test\"}")
+      ((res/Err e) (progn (print-err (ds/session-error-json "export-test" e)) 1))
+      ((res/Ok resp)
+       (let ((dec (j/decode resp)))
+         (if (or (not (eq (car dec) 'ok)) (not (mapp (cdr dec))) (not (j/jget-bool (cdr dec) "ok" nil)))
+           (progn (print resp) 1)
+           (let ((code (j/jget-str (cdr dec) "code" "")))
+             (if (sh/write-atomic out code 420)
+               (progn
+                 (print (cat "{\"ok\":true,\"verb\":\"export_test\",\"out\":" (jq out)
+                             ",\"bytes\":" (str (len code)) ",\"turns\":"
+                             (str (j/jget-int (cdr dec) "turns" 0)) "}"))
+                 0)
+               (progn (print-err (ds/session-error-json "export-test" (cat "failed to write test: " out))) 1)))))))))
+
+;; Print concise CLI usage help.
+(def- print-usage () -> i64 !io
+  (print "alien-dev -- Pure-Alien Interactive Hot-Reload Dev Studio")
+  (print "  start --app FILE --mode touch|game|browser [--viewport WxH] [--session NAME] [--mirror] [--runtime-dir DIR]")
+  (print "  reload [--session NAME] [--runtime-dir DIR]")
+  (print "  input <tap X Y | drag X0 Y0 X1 Y1 | scroll DY | key K | text [ID] STR | resize W H> [--session NAME]")
+  (print "  step <N | Nms> [--session NAME]")
+  (print "  inspect [--human] [--session NAME]")
+  (print "  capture --png OUT.png | --gif OUT.gif --frames N [--step-ms 20] [--session NAME]")
+  (print "  snapshot <save LABEL | restore LABEL | list> [--session NAME]")
+  (print "  replay TAPE.json [--session NAME]")
+  (print "  export-test --out TEST.aln [--session NAME]")
+  (print "  serve-stdio --app FILE --mode touch|game|browser [--viewport WxH]")
+  (print "  stop [--session NAME]")
+  0)
+
+;; Dispatch client verbs against an already-opened verified runtime endpoint, closing `dfd` on exit.
+(def- dispatch-client-verb ((cmd str) (rest (list str)) (dfd i64) (sock-name str) (sock-path str) (me i64))
+    -> i64 (!io !fs !fs-ro !net !try !actors)
+  (cond
+    ((equal cmd "stop") (send-and-print dfd sock-name sock-path me "{\"cmd\":\"stop\"}"))
+    ((equal cmd "reload") (send-and-print dfd sock-name sock-path me "{\"cmd\":\"reload\"}"))
+    ((equal cmd "inspect")
+     (send-and-print dfd sock-name sock-path me
+                     (cat "{\"cmd\":\"inspect\",\"human\":"
+                          (if (arg-has? rest "--human") "true" "false") "}")))
+    ((equal cmd "input")
+     (match (build-input-json (positional-args rest nil nil))
+       ((res/Err e) (progn (print-err (ds/session-error-json "input" e)) 2))
+       ((res/Ok pay) (send-and-print dfd sock-name sock-path me pay))))
+    ((equal cmd "step")
+     (let ((pos (positional-args rest nil nil)))
+       (match (build-step-json (if (null pos) "1" (car pos)))
+         ((res/Err e) (progn (print-err (ds/session-error-json "step" e)) 2))
+         ((res/Ok pay) (send-and-print dfd sock-name sock-path me pay)))))
+    ((equal cmd "capture") (cmd-capture dfd sock-name sock-path me rest))
+    ((equal cmd "snapshot")
+     (let ((pos (positional-args rest nil nil)))
+       (cond
+         ((and (fx>= (len pos) 2) (equal (car pos) "save"))
+          (send-and-print dfd sock-name sock-path me (cat "{\"cmd\":\"snapshot_save\",\"label\":" (jq (cadr pos)) "}")))
+         ((and (fx>= (len pos) 2) (equal (car pos) "restore"))
+          (send-and-print dfd sock-name sock-path me (cat "{\"cmd\":\"snapshot_restore\",\"label\":" (jq (cadr pos)) "}")))
+         ((and (fx>= (len pos) 1) (equal (car pos) "list"))
+          (send-and-print dfd sock-name sock-path me "{\"cmd\":\"snapshot_list\"}"))
+         (t (progn (print-err (ds/session-error-json "snapshot" "usage: snapshot <save|restore|list> [label]")) 2)))))
+    ((equal cmd "replay")
+     (let ((pos (positional-args rest nil nil)))
+       (if (null pos)
+         (progn (print-err (ds/session-error-json "replay" "missing tape.json path")) 2)
+         (match (read-bounded-file (car pos))
+           ((res/Err e) (progn (print-err (ds/session-error-json "replay" e)) 1))
+           ((res/Ok raw)
+            (send-and-print dfd sock-name sock-path me (cat "{\"cmd\":\"replay\",\"tape_json\":" (jq raw) "}")))))))
+    ((equal cmd "export-test") (cmd-export-test dfd sock-name sock-path me (arg-val rest "--out" "")))
+    (t (progn (print-err (ds/session-error-json cmd (cat "unknown verb: " cmd))) 2))))
+
+;; Main CLI dispatcher for alien-dev.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try !actors)
+  (let* ((cargs (cli-args))
+         (args (if (not (null cargs)) cargs (cdr (sys-argv))))
+         (cmd (if (null args) "--help" (car args)))
+         (rest (if (null args) nil (cdr args)))
+         (sname (arg-val rest "--session" "default"))
+         (rdir-arg (arg-val rest "--runtime-dir" "")))
+    (cond
+      ((or (equal cmd "--help") (equal cmd "-h") (equal cmd "help")) (print-usage))
+      ((equal cmd "_daemon") (run-daemon rest))
+      ((equal cmd "serve-stdio")
+       (let ((app (arg-val rest "--app" ""))
+             (mode (arg-val rest "--mode" "touch"))
+             (vp-s (arg-val rest "--viewport" "")))
+         (match (parse-viewport-opt vp-s)
+           ((res/Err e) (progn (print-err (ds/session-error-json "serve-stdio" e)) 2))
+           ((res/Ok vp)
+            (match (read-bounded-file app)
+              ((res/Err e) (progn (print-err (ds/session-error-json "serve-stdio" e)) 1))
+              ((res/Ok src)
+               (match (ds/session-start app mode src (car vp) (cdr vp))
+                 ((res/Err e) (progn (print-err (ds/session-error-json "serve-stdio" e)) 1))
+                 ((res/Ok sess) (print (ds/session-status-json sess "start" "")) (stdio-read-loop sess (strbuf-new 256) nil)))))))))
+      ((equal cmd "start") (cmd-start rest sname rdir-arg))
+      (t
+       (match (open-endpoint sname rdir-arg nil)
+         ((res/Err e) (progn (print-err (ds/session-error-json cmd e)) 2))
+         ((res/Ok ep)
+          (let* ((dfd (at ep 1)) (me (at ep 2)) (sock-name (at ep 3)) (sock-path (at ep 4))
+                 (rc (dispatch-client-verb cmd rest dfd sock-name sock-path me)))
+            (fd-close dfd)
+            rc)))))))

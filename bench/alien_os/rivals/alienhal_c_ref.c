@@ -109,7 +109,7 @@ static inline uint32_t mix_gas(uint32_t h, uint8_t sp, uint8_t bw, uint8_t bo, u
 }
 
 /* -------------------------------------------------------------------------
- * 1. Policy Roots (exact scalar mirrors of lib/os_dev_access.aln)
+ * 1. Policy Roots (exact scalar mirrors of lib/os/dev_access.aln)
  * ------------------------------------------------------------------------- */
 
 static inline bool in_p(int64_t x, int64_t lo, int64_t hi) { return x >= lo && x <= hi; }
@@ -134,7 +134,7 @@ static inline bool os_dev_lifecycle_ok(
          dev_quarantined == 0;
 }
 
-/* Exact mirror of lib/os_dev_access.aln dma-frame-ok:
+/* Exact mirror of lib/os/dev_access.aln dma-frame-ok:
  *   frame_holder == caller_dom && in_p(owner_hwm, 0, 4) && in_p(owner_sinks, 0, 63) &&
  *   bit_p(owner_frozen) && ((frame_kind == 0 && frame_owner == caller_dom &&
  *   owner_hwm <= 1 && owner_sinks == 63 && owner_frozen == 0) ||

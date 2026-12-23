@@ -1,0 +1,1818 @@
+;;; lib/os/net_bled.aln -- AlienOS Trusted BLE 5.x HCI/GATT/LESC Broker (dom = 45).
+;;;
+;;; Effectful (!io !ffi !fs-ro), --strict-types, ZERO any types, ZERO crypto primitive definitions
+;;; (CRYPTO_HITS = 0). Enforces MAX_BLE_CONNS = 1, monotonic radio/broker state (state-rev,
+;;; gate-dead, term-commit-word, containment-failed, handle/TX fence & epochs, conn-gen, boot-db-gen,
+;;; quarantined), REQUAL-INIT allowlist, pre-encryption Lane A SMP-only TX, explicit LESC & GATT
+;;; broker-owned transitions, 0x59 promotion with BleBulkDrainProof verification, AttSealedOp
+;;; per-fragment SHA-256 WlTxTicket sealing, partial-ACL abort fencing, in-order SDU consumption
+;;; with 0x12 DB Out of Sync / Service Changed fencing, subscribed-handle gating, and two-phase
+;;; one-way terminal RFKILL.
+;;; Direct imports: os.sys, os.access, os.dev_access, os.net_wl_abi, os.net_wl_access,
+;;; os.net_wl_profiles, os.net_wl_crypto_port, os.net_ble_hci, os.net_ble_lesc, os.net_ble_gatt,
+;;; os.net_entropy_hal, os.hal_types, os.hal_core, result.
+;;; Specification: docs/ALIEN-OS-WIRELESS-DESIGN.md Sections 2.1, 4.1, 4.2.
+
+(module os.net_bled
+  (export
+    ;; Constants
+    MAX-BLE-CONNS BLED-TERM-PENDING BLED-TERM-CONFIRMED-RETIRED BLED-TERM-FAILED-CONTAINMENT
+    ;; Structs (raw constructor make-bledradiostate is private)
+    BledRadioState bledradiostate-p
+    bledradiostate-boot-id bledradiostate-radio-id bledradiostate-att-gen
+    bledradiostate-qual-flags bledradiostate-reset-inc bledradiostate-rf-power-epoch
+    bledradiostate-fw-qualified bledradiostate-pub-word bledradiostate-gate bledradiostate-g-ack
+    bledradiostate-term-commit-word bledradiostate-term-teardown-sched
+    bledradiostate-containment-failed bledradiostate-state-rev
+    bledradiostate-boot-db-gen bledradiostate-last-drain-epoch
+    bledradiostate-hci bledradiostate-lesc bledradiostate-gatt
+    bledradiostate-next-expected-sdu-seq bledradiostate-next-op-id
+    bledradiostate-active-op-id bledradiostate-next-frag-idx
+    bledradiostate-active-op-total-frags bledradiostate-active-op-cap-slot-id
+    bledradiostate-active-op-cap-slot-epoch bledradiostate-active-op-frag-digests
+    bledradiostate-sealed-bytes-used
+    bledradiostate-used-tx-tickets bledradiostate-subscribed-handles
+    bledradiostate-cap-slot-epochs bledradiostate-hw-tx-log
+    BledBroker make-bledbroker bledbroker-p
+    bledbroker-boot-id bledbroker-wl-global-term-latch bledbroker-radios bledbroker-crypto-port
+    ;; Constructors & broker registry
+    bled-radio-new bled-radio-state bled-broker-new bled-broker-register-radio
+    bled-broker-get-radio bled-broker-put-radio bled-boot-production
+    bled-exec-crypto-ops! bled-wipe-session-keys! bled-entropy-ready-p bled-hal-outcome-ok-p
+    ;; Radio cap-slot, HCI arming & connection retirement
+    bled-register-cap-slot bled-submit-enable-encryption bled-uart-latch-evt-byte0
+    bled-arm-att-request bled-on-disconn-complete bled-on-hci-reset-done
+    ;; Broker-owned LESC transition wrappers
+    bled-lesc-start bled-lesc-on-pairing-rsp bled-lesc-on-public-key
+    bled-lesc-on-confirm bled-lesc-on-random bled-lesc-bind-crypto-f4-g2
+    bled-lesc-verify-confirm-and-consent bled-lesc-bind-crypto-f6 bled-lesc-on-dhkey-check
+    ;; Broker-owned GATT Robust-Caching & subscription wrappers
+    bled-gatt-rc-step1 bled-gatt-rc-step2 bled-gatt-rc-step3
+    bled-gatt-rc-step4 bled-gatt-rc-step5 bled-gatt-rc-step6 bled-gatt-subscribe-handle
+    ;; Core BLE broker operations
+    bled-requal-init-cmd bled-finish-requal-open bled-open-connection
+    bled-submit-lane-a-smp bled-promote-encryption
+    bled-seal-att-op bled-post-att-fragment bled-consume-sdu
+    bled-rfkill-terminal bled-finalize-terminal)
+
+  (import os.sys :as sys)
+  (import os.access :as acc)
+  (import os.dev_access :as dacc)
+  (import os.net_wl_abi :as abi)
+  (import os.net_wl_access :as wla)
+  (import os.net_wl_profiles :as wlp)
+  (import os.net_wl_crypto_port :as wlc)
+  (import os.net_ble_hci :as hci)
+  (import os.net_ble_lesc :as lesc)
+  (import os.net_ble_gatt :as gatt)
+  (import os.net_entropy_hal :as ent)
+  (import os.hal_types :as ht)
+  (import os.hal_core :as hc)
+  (import result :as res)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants & Core State Structs
+  ;; ---------------------------------------------------------------------------
+
+  ;; Maximum simultaneous BLE connections per radio enforced in v3.
+  (def MAX-BLE-CONNS () -> i64 1)
+
+  ;; Terminal completion state 0: pending (not yet committed).
+  (def BLED-TERM-PENDING () -> i64 0)
+
+  ;; Terminal completion state 1: confirmed retired cleanly.
+  (def BLED-TERM-CONFIRMED-RETIRED () -> i64 1)
+
+  ;; Terminal completion state 2: failed containment or forced abort.
+  (def BLED-TERM-FAILED-CONTAINMENT () -> i64 2)
+
+  ;; Per-radio BLE control plane state owned by the trusted BLE broker (dom = 45).
+  (struct BledRadioState
+    (boot-id i64)
+    (radio-id i64)
+    (att-gen i64)
+    (qual-flags i64)
+    (reset-inc i64)
+    (rf-power-epoch i64)
+    (fw-qualified bool)
+    (pub-word abi/ScanPubCommit)
+    (gate abi/RadioGateWord)
+    (g-ack i64)
+    (term-commit-word i64)
+    (term-teardown-sched bool)
+    (containment-failed bool)
+    (state-rev i64)
+    (boot-db-gen i64)
+    (last-drain-epoch i64)
+    (hci hci/BleHciState)
+    (lesc (? lesc/BleLescSession))
+    (gatt (? gatt/GattClientState))
+    (next-expected-sdu-seq i64)
+    (next-op-id i64)
+    (active-op-id i64)
+    (next-frag-idx i64)
+    (active-op-total-frags i64)
+    (active-op-cap-slot-id i64)
+    (active-op-cap-slot-epoch i64)
+    (active-op-frag-digests (list str))
+    (sealed-bytes-used i64)
+    (used-tx-tickets (map str bool))
+    (subscribed-handles (list i64))
+    (cap-slot-epochs (map i64 i64))
+    (hw-tx-log (list str)))
+
+  ;; Multi-radio trusted BLE broker holding boot ID, global latch, radio table, and locked crypto port.
+  (struct BledBroker
+    (boot-id i64)
+    (wl-global-term-latch bool)
+    (radios (map i64 BledRadioState))
+    (crypto-port wlc/WlCryptoPort))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Internal State Cloning & Helper Functions
+  ;; ---------------------------------------------------------------------------
+
+  ;; Append a chronological audit entry to hw-tx-log.
+  (def- log-append ((xs (list str)) (entry str)) -> (list str)
+    (append xs (list entry)))
+
+  ;; Clone BledRadioState incrementing state-rev and updating connection/protocol fields.
+  (def- with-conn-fields ((r BledRadioState) (db-gen i64) (drain-ep i64)
+                          (h hci/BleHciState) (ls (? lesc/BleLescSession))
+                          (gt (? gatt/GattClientState)) (sdu-seq i64) (op-id i64)
+                          (act-op i64) (nxt-frag i64) (tot-frags i64)
+                          (cap-sid i64) (cap-sep i64) (s-bytes i64)
+                          (used-tkts (map str bool)) (subs (list i64))
+                          (tx-log (list str))) -> BledRadioState
+    (make-bledradiostate
+      (bledradiostate-boot-id r) (bledradiostate-radio-id r) (bledradiostate-att-gen r)
+      (bledradiostate-qual-flags r) (bledradiostate-reset-inc r)
+      (bledradiostate-rf-power-epoch r) (bledradiostate-fw-qualified r)
+      (bledradiostate-pub-word r) (bledradiostate-gate r) (bledradiostate-g-ack r)
+      (bledradiostate-term-commit-word r) (bledradiostate-term-teardown-sched r)
+      (bledradiostate-containment-failed r)
+      (fx+ (bledradiostate-state-rev r) 1) db-gen drain-ep
+      h ls gt sdu-seq op-id act-op nxt-frag tot-frags cap-sid cap-sep
+      (if (fx> act-op 0) (bledradiostate-active-op-frag-digests r) nil)
+      s-bytes used-tkts subs (bledradiostate-cap-slot-epochs r) tx-log))
+
+  ;; Replace active-op-frag-digests on a freshly cloned BledRadioState without double-bumping state-rev.
+  (def- with-active-op-digests ((r BledRadioState) (digs (list str))) -> BledRadioState
+    (make-bledradiostate
+      (bledradiostate-boot-id r) (bledradiostate-radio-id r) (bledradiostate-att-gen r)
+      (bledradiostate-qual-flags r) (bledradiostate-reset-inc r)
+      (bledradiostate-rf-power-epoch r) (bledradiostate-fw-qualified r)
+      (bledradiostate-pub-word r) (bledradiostate-gate r) (bledradiostate-g-ack r)
+      (bledradiostate-term-commit-word r) (bledradiostate-term-teardown-sched r)
+      (bledradiostate-containment-failed r) (bledradiostate-state-rev r)
+      (bledradiostate-boot-db-gen r) (bledradiostate-last-drain-epoch r)
+      (bledradiostate-hci r) (bledradiostate-lesc r) (bledradiostate-gatt r)
+      (bledradiostate-next-expected-sdu-seq r) (bledradiostate-next-op-id r)
+      (bledradiostate-active-op-id r) (bledradiostate-next-frag-idx r)
+      (bledradiostate-active-op-total-frags r)
+      (bledradiostate-active-op-cap-slot-id r)
+      (bledradiostate-active-op-cap-slot-epoch r) digs
+      (bledradiostate-sealed-bytes-used r)
+      (bledradiostate-used-tx-tickets r) (bledradiostate-subscribed-handles r)
+      (bledradiostate-cap-slot-epochs r) (bledradiostate-hw-tx-log r)))
+
+  ;; Clone BledRadioState updating only hci and hw-tx-log (auto-bumping state-rev).
+  (def- with-hci-log ((r BledRadioState) (h hci/BleHciState) (entry str)) -> BledRadioState
+    (with-conn-fields r (bledradiostate-boot-db-gen r) (bledradiostate-last-drain-epoch r)
+                      h (bledradiostate-lesc r) (bledradiostate-gatt r)
+                      (bledradiostate-next-expected-sdu-seq r) (bledradiostate-next-op-id r)
+                      (bledradiostate-active-op-id r) (bledradiostate-next-frag-idx r)
+                      (bledradiostate-active-op-total-frags r)
+                      (bledradiostate-active-op-cap-slot-id r)
+                      (bledradiostate-active-op-cap-slot-epoch r)
+                      (bledradiostate-sealed-bytes-used r)
+                      (bledradiostate-used-tx-tickets r)
+                      (bledradiostate-subscribed-handles r)
+                      (log-append (bledradiostate-hw-tx-log r) entry)))
+
+  ;; Clone BledRadioState updating only lesc and hw-tx-log (auto-bumping state-rev).
+  (def- with-lesc-log ((r BledRadioState) (ls (? lesc/BleLescSession)) (entry str))
+      -> BledRadioState
+    (with-conn-fields r (bledradiostate-boot-db-gen r) (bledradiostate-last-drain-epoch r)
+                      (bledradiostate-hci r) ls (bledradiostate-gatt r)
+                      (bledradiostate-next-expected-sdu-seq r) (bledradiostate-next-op-id r)
+                      (bledradiostate-active-op-id r) (bledradiostate-next-frag-idx r)
+                      (bledradiostate-active-op-total-frags r)
+                      (bledradiostate-active-op-cap-slot-id r)
+                      (bledradiostate-active-op-cap-slot-epoch r)
+                      (bledradiostate-sealed-bytes-used r)
+                      (bledradiostate-used-tx-tickets r)
+                      (bledradiostate-subscribed-handles r)
+                      (log-append (bledradiostate-hw-tx-log r) entry)))
+
+  ;; Clone BledRadioState updating only gatt, boot-db-gen, and hw-tx-log (auto-bumping state-rev).
+  (def- with-gatt-log ((r BledRadioState) (gt (? gatt/GattClientState)) (entry str))
+      -> BledRadioState
+    (let* ((cur-db (bledradiostate-boot-db-gen r))
+           (new-db (if (and (not (null gt)) (fx> (gatt/gattclientstate-db-gen gt) cur-db))
+                     (gatt/gattclientstate-db-gen gt)
+                     cur-db)))
+      (with-conn-fields r new-db (bledradiostate-last-drain-epoch r)
+                        (bledradiostate-hci r) (bledradiostate-lesc r) gt
+                        (bledradiostate-next-expected-sdu-seq r) (bledradiostate-next-op-id r)
+                        (bledradiostate-active-op-id r) (bledradiostate-next-frag-idx r)
+                        (bledradiostate-active-op-total-frags r)
+                        (bledradiostate-active-op-cap-slot-id r)
+                        (bledradiostate-active-op-cap-slot-epoch r)
+                        (bledradiostate-sealed-bytes-used r)
+                        (bledradiostate-used-tx-tickets r)
+                        (bledradiostate-subscribed-handles r)
+                        (log-append (bledradiostate-hw-tx-log r) entry))))
+
+  ;; Clone BledRadioState updating only cap-slot-epochs (auto-bumping state-rev).
+  (def- with-cap-epochs ((r BledRadioState) (epochs (map i64 i64))) -> BledRadioState
+    (make-bledradiostate
+      (bledradiostate-boot-id r) (bledradiostate-radio-id r) (bledradiostate-att-gen r)
+      (bledradiostate-qual-flags r) (bledradiostate-reset-inc r)
+      (bledradiostate-rf-power-epoch r) (bledradiostate-fw-qualified r)
+      (bledradiostate-pub-word r) (bledradiostate-gate r) (bledradiostate-g-ack r)
+      (bledradiostate-term-commit-word r) (bledradiostate-term-teardown-sched r)
+      (bledradiostate-containment-failed r)
+      (fx+ (bledradiostate-state-rev r) 1)
+      (bledradiostate-boot-db-gen r) (bledradiostate-last-drain-epoch r)
+      (bledradiostate-hci r) (bledradiostate-lesc r) (bledradiostate-gatt r)
+      (bledradiostate-next-expected-sdu-seq r) (bledradiostate-next-op-id r)
+      (bledradiostate-active-op-id r) (bledradiostate-next-frag-idx r)
+      (bledradiostate-active-op-total-frags r)
+      (bledradiostate-active-op-cap-slot-id r)
+      (bledradiostate-active-op-cap-slot-epoch r)
+      (bledradiostate-active-op-frag-digests r)
+      (bledradiostate-sealed-bytes-used r)
+      (bledradiostate-used-tx-tickets r) (bledradiostate-subscribed-handles r)
+      epochs (bledradiostate-hw-tx-log r)))
+
+  ;; Atomically fence HCI handle + TX gate, fence GATT, and clear LESC, active op & subscriptions.
+  (def- fence-radio-conn ((r BledRadioState) (h-in hci/BleHciState) (gt-in (? gatt/GattClientState))
+                          (sdu-seq i64) (entry str)) -> BledRadioState
+    (let* ((h-f (hci/ble-hci-fence-handle h-in))
+           (gt-f (if (null gt-in) nil (gatt/gatt-on-timeout gt-in)))
+           (cur-db (bledradiostate-boot-db-gen r))
+           (new-db (if (and (not (null gt-f)) (fx> (gatt/gattclientstate-db-gen gt-f) cur-db))
+                     (gatt/gattclientstate-db-gen gt-f)
+                     cur-db)))
+      (with-conn-fields r new-db (bledradiostate-last-drain-epoch r)
+                        h-f nil gt-f
+                        sdu-seq (bledradiostate-next-op-id r)
+                        0 0 0 0 0 (bledradiostate-sealed-bytes-used r)
+                        (bledradiostate-used-tx-tickets r) nil
+                        (log-append (bledradiostate-hw-tx-log r) entry))))
+
+  ;; True iff radio is in ACTIVE (0), fw-qualified, non-quarantined, and not terminally latched.
+  (def- radio-active-ok-p ((r BledRadioState)) -> bool
+    (let ((pw (bledradiostate-pub-word r))
+          (rs (bled-radio-state r)))
+      (and (bledradiostate-fw-qualified r)
+           (wla/os-wl-rfkill-clear-p
+             0 rs
+             (if (abi/scanpubcommit-quarantined pw) 1 0)
+             (if (abi/scanpubcommit-term-latch pw) 1 0)))))
+
+  ;; Read an unsigned 16-bit little-endian integer at byte offset off in s.
+  (def- read-u16-le ((s str) (off i64)) -> i64
+    (fx+ (byte s off) (fxshl (byte s (fx+ off 1)) 8)))
+
+  ;; True iff handle h appears in integer list hs.
+  (def- handle-in-list-p ((hs (list i64)) (h i64)) -> bool
+    (cond
+      ((null hs) nil)
+      ((fx= (car hs) h) t)
+      (t (handle-in-list-p (cdr hs) h))))
+
+  ;; True iff handle h lies inside any discovered GATT service range.
+  (def- handle-in-svcs-p ((svcs (list gatt/GattDiscoveredSvc)) (h i64)) -> bool
+    (if (null svcs)
+      nil
+      (let ((s (car svcs)))
+        (if (and (fx>= h (gatt/gattdiscoveredsvc-start-h s))
+                 (fx<= h (gatt/gattdiscoveredsvc-end-h s)))
+          t
+          (handle-in-svcs-p (cdr svcs) h)))))
+
+  ;; True iff handle h matches any discovered GATT characteristic value or CCCD handle.
+  (def- handle-in-chars-p ((chars (list gatt/GattDiscoveredChar)) (h i64)) -> bool
+    (if (null chars)
+      nil
+      (let ((ch (car chars)))
+        (if (or (fx= h (gatt/gattdiscoveredchar-val-h ch))
+                (and (fx> (gatt/gattdiscoveredchar-cccd-h ch) 0)
+                     (fx= h (gatt/gattdiscoveredchar-cccd-h ch))))
+          t
+          (handle-in-chars-p (cdr chars) h)))))
+
+  ;; True iff handle h is backed by a verified discovered GATT service or characteristic.
+  (def- handle-discovered-p ((gt gatt/GattClientState) (h i64)) -> bool
+    (or (handle-in-svcs-p (gatt/gattclientstate-services gt) h)
+        (handle-in-chars-p (gatt/gattclientstate-chars gt) h)))
+
+  ;; True iff handle h targets a broker-owned 0x1801 Generic Attribute control handle or range.
+  (def- ctrl-handle-protected-p ((gt gatt/GattClientState) (h i64)) -> bool
+    (let ((lo (gatt/gattclientstate-gatt-svc-start-h gt))
+          (hi (gatt/gattclientstate-gatt-svc-end-h gt))
+          (sc (gatt/gattclientstate-svc-changed-val-h gt)))
+      (or (fx= h (gatt/gattclientstate-grant-svc-changed-cccd-h gt))
+          (fx= h (gatt/gattclientstate-grant-csf-h gt))
+          (and (fx> sc 0) (fx= h sc))
+          (and (fx> lo 0) (fx>= h lo) (fx<= h hi)))))
+
+  ;; True iff every byte in s[i..n) is zero.
+  (def- bytes-zero-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (fx= (byte s i) 0)) nil)
+      (t (bytes-zero-loop s (fx+ i 1) n))))
+
+  ;; True iff byte string s consists entirely of zero bytes.
+  (def- bytes-all-zero-p ((s str)) -> bool
+    (bytes-zero-loop s 0 (len s)))
+
+  ;; True iff LESC session ls is bound to radio r's live (boot-id, radio-id, conn-gen).
+  (def- lesc-bound-to-radio-p ((r BledRadioState) (ls lesc/BleLescSession)) -> bool
+    (let ((cg (hci/bleconnctrl-conn-gen (hci/blehcistate-ctrl (bledradiostate-hci r)))))
+      (and (fx= (lesc/blelescsession-boot-id ls) (bledradiostate-boot-id r))
+           (fx= (lesc/blelescsession-radio-id ls) (bledradiostate-radio-id r))
+           (fx= (lesc/blelescsession-conn-gen ls) cg))))
+
+  ;; Saturating boot-db-gen increment capped strictly at WL-ACC-MAX-ID.
+  (def- next-boot-db-gen ((cur-db i64) (gt-f (? gatt/GattClientState))) -> i64
+    (cond
+      ((and (not (null gt-f)) (fx> (gatt/gattclientstate-db-gen gt-f) cur-db))
+       (gatt/gattclientstate-db-gen gt-f))
+      ((fx< cur-db (abi/WL-ACC-MAX-ID)) (fx+ cur-db 1))
+      (t (abi/WL-ACC-MAX-ID))))
+
+  ;; True iff op is a client-expected ATT response opcode (including ATT_ERROR_RSP 0x01 and 0x0F/0x21).
+  (def- att-rsp-op-p ((op i64)) -> bool
+    (or (fx= op (hci/ATT-OP-ERROR-RSP))
+        (fx= op (hci/ATT-OP-EXCHANGE-MTU-RSP))
+        (fx= op (hci/ATT-OP-FIND-INFO-RSP))
+        (fx= op (hci/ATT-OP-FIND-BY-TYPE-VALUE-RSP))
+        (fx= op (hci/ATT-OP-READ-BY-TYPE-RSP))
+        (fx= op (hci/ATT-OP-READ-RSP))
+        (fx= op (hci/ATT-OP-READ-BLOB-RSP))
+        (fx= op 15)
+        (fx= op (hci/ATT-OP-READ-BY-GROUP-TYPE-RSP))
+        (fx= op (hci/ATT-OP-WRITE-RSP))
+        (fx= op (hci/ATT-OP-PREPARE-WRITE-RSP))
+        (fx= op (hci/ATT-OP-EXECUTE-WRITE-RSP))
+        (fx= op 33)))
+
+  ;; True iff payload is a 5-byte ATT_ERROR_RSP carrying error code 0x12 (Database Out Of Sync).
+  (def- att-db-out-of-sync-p ((pdu str)) -> bool
+    (and (fx= (len pdu) 5)
+         (fx= (byte pdu 0) (hci/ATT-OP-ERROR-RSP))
+         (fx= (byte pdu 4) (gatt/ATT-ERR-DB-OUT-OF-SYNC))))
+
+  ;; True iff op is an allowlisted confirmed Lane B-App ATT request (0x0A, 0x0C, 0x12 only).
+  (def- lane-b-app-op-allowed-p ((op i64)) -> bool
+    (or (fx= op (hci/ATT-OP-READ-REQ))
+        (fx= op (hci/ATT-OP-READ-BLOB-REQ))
+        (fx= op (hci/ATT-OP-WRITE-REQ))))
+
+  ;; Map an allowlisted Lane B-App ATT opcode to its Root 16 op-bit (1=read, 2=write, 0=denied).
+  (def- att-pdu-op-bit ((pdu str)) -> i64
+    (if (fx< (len pdu) 1)
+      0
+      (let ((op (byte pdu 0)))
+        (cond
+          ((or (fx= op (hci/ATT-OP-READ-REQ)) (fx= op (hci/ATT-OP-READ-BLOB-REQ))) 1)
+          ((fx= op (hci/ATT-OP-WRITE-REQ)) 2)
+          (t 0)))))
+
+  ;; True iff an ATT Handle Value Indication (0x1D) targets the peer's Service Changed characteristic.
+  (def- service-changed-ind-p ((gt (? gatt/GattClientState)) (pdu str)) -> bool
+    (if (or (null gt) (fx< (len pdu) 3) (not (fx= (byte pdu 0) (hci/ATT-OP-HANDLE-VALUE-IND))))
+      nil
+      (let ((h (read-u16-le pdu 1))
+            (val-h (gatt/gattclientstate-svc-changed-val-h gt))
+            (svc-lo (gatt/gattclientstate-gatt-svc-start-h gt))
+            (svc-hi (gatt/gattclientstate-gatt-svc-end-h gt))
+            (cccd-h (gatt/gattclientstate-grant-svc-changed-cccd-h gt)))
+        (or (and (fx> val-h 0) (fx= h val-h))
+            (and (fx> svc-lo 0) (fx>= h svc-lo) (fx<= h svc-hi))
+            (and (fx> cccd-h 1) (fx= h (fx- cccd-h 1)))))))
+
+  ;; Clear att-req-pending and pending-att-opcode inside BleHciState after a correlated ATT response.
+  (def- hci-clear-att-pending ((h hci/BleHciState)) -> hci/BleHciState
+    (let* ((c (hci/blehcistate-ctrl h))
+           (new-c (hci/make-bleconnctrl
+                    (hci/bleconnctrl-hci-handle c) (hci/bleconnctrl-conn-gen c)
+                    (hci/bleconnctrl-live-enc-attempt-pending c)
+                    (hci/bleconnctrl-odd-enc-armed-once c)
+                    (hci/bleconnctrl-expected-odd-epoch c)
+                    (hci/bleconnctrl-partial-evt-enc-pending c)
+                    (hci/bleconnctrl-partial-evt-odd-epoch c)
+                    nil (hci/bleconnctrl-live-att-req-gen c) 0
+                    (hci/bleconnctrl-partial-frame-req-gen c)
+                    (hci/bleconnctrl-next-sdu-seq-att c)
+                    (hci/bleconnctrl-next-sdu-seq-sig c)
+                    (hci/bleconnctrl-next-sdu-seq-smp c)
+                    (hci/bleconnctrl-acl-credits c) (hci/bleconnctrl-max-acl-credits c)
+                    (hci/bleconnctrl-qual-handle-drain c) (hci/bleconnctrl-uart-h4-mode c)
+                    (hci/bleconnctrl-disconnected c) (hci/bleconnctrl-retired c))))
+      (hci/make-blehcistate
+        (hci/blehcistate-hw h) (hci/blehcistate-tx-gate h) new-c (hci/blehcistate-reasm h)
+        (hci/blehcistate-rpa-last-rot-ms h) (hci/blehcistate-rpa-rot-interval-ms h)
+        (hci/blehcistate-rpa-addr h) (hci/blehcistate-bulk-in-refill-paused h)
+        (hci/blehcistate-pending-pre-enc-urbs h) (hci/blehcistate-needs-hci-reset h))))
+
+  ;; Admit and complete a broker TX on lane/cid/sec-gen, preserving credit balance.
+  (def- hci-admit-and-complete ((h hci/BleHciState) (lane i64) (cid i64) (sec-gen i64))
+      -> (res/Result hci/BleHciState str)
+    (match (hci/ble-hci-tx-lane-admit h lane cid sec-gen)
+      ((res/Err e) (res/Err e))
+      ((res/Ok h1) (hci/ble-hci-tx-complete h1))))
+
+  ;; Build a one-use ticket key "op-id:frag-idx" for used-tx-tickets tracking.
+  (def- ticket-key ((op-id i64) (frag-idx i64)) -> str
+    (cat (str op-id) ":" (str frag-idx)))
+
+  ;; True iff every key in ks is present in nxt.
+  (def- ticket-keys-subset-loop ((ks (list str)) (nxt (map str bool))) -> bool
+    (cond
+      ((null ks) t)
+      ((not (res/some-p (res/map-get-opt nxt (car ks)))) nil)
+      (t (ticket-keys-subset-loop (cdr ks) nxt))))
+
+  ;; True iff nxt retains every one-use TX ticket previously consumed in old.
+  (def- used-tickets-subset-p ((old (map str bool)) (nxt (map str bool))) -> bool
+    (ticket-keys-subset-loop (map-keys old) nxt))
+
+  ;; True iff every cap-slot key in ks stays present in nxt with non-decreasing epoch.
+  (def- cap-epochs-mono-loop ((ks (list i64)) (old (map i64 i64)) (nxt (map i64 i64))) -> bool
+    (if (null ks)
+      t
+      (let* ((k (car ks))
+             (o (res/map-get-opt old k))
+             (n (res/map-get-opt nxt k)))
+        (if (and (res/some-p o) (res/some-p n) (fx>= (res/some-val n) (res/some-val o)))
+          (cap-epochs-mono-loop (cdr ks) old nxt)
+          nil))))
+
+  ;; True iff nxt preserves all BlePeerCap slot epochs from old without rollback.
+  (def- cap-epochs-monotonic-p ((old (map i64 i64)) (nxt (map i64 i64))) -> bool
+    (cap-epochs-mono-loop (map-keys old) old nxt))
+
+  ;; True iff gatt db-gen did not roll back between old and nxt.
+  (def- gatt-db-gen-monotonic-p ((old (? gatt/GattClientState))
+                                 (nxt (? gatt/GattClientState))) -> bool
+    (if (or (null old) (null nxt))
+      t
+      (fx>= (gatt/gattclientstate-db-gen nxt) (gatt/gattclientstate-db-gen old))))
+
+  ;; True iff same-connection GATT bytes-used and fenced flag did not roll back.
+  (def- gatt-same-conn-mono-p ((old (? gatt/GattClientState))
+                               (nxt (? gatt/GattClientState))) -> bool
+    (if (or (null old) (null nxt))
+      t
+      (and (fx>= (gatt/gattclientstate-bytes-used nxt) (gatt/gattclientstate-bytes-used old))
+           (or (not (gatt/gattclientstate-fenced old)) (gatt/gattclientstate-fenced nxt)))))
+
+  ;; True iff updating a radio entry from old to nxt preserves every monotonic security invariant.
+  (def- radio-update-monotonic-p ((old BledRadioState) (nxt BledRadioState)) -> bool
+    (let* ((og (bledradiostate-gate old))
+           (ng (bledradiostate-gate nxt))
+           (opw (bledradiostate-pub-word old))
+           (npw (bledradiostate-pub-word nxt))
+           (otw (bledradiostate-term-commit-word old))
+           (ntw (bledradiostate-term-commit-word nxt))
+           (oh (bledradiostate-hci old))
+           (nh (bledradiostate-hci nxt))
+           (ohw (hci/blehcistate-hw oh))
+           (nhw (hci/blehcistate-hw nh))
+           (otg (hci/blehcistate-tx-gate oh))
+           (ntg (hci/blehcistate-tx-gate nh))
+           (oc (hci/blehcistate-ctrl oh))
+           (nc (hci/blehcistate-ctrl nh))
+           (oep (abi/blehandleword-handle-epoch ohw))
+           (nep (abi/blehandleword-handle-epoch nhw))
+           (otgep (abi/bletxgateword-tx-gate-epoch otg))
+           (ntgep (abi/bletxgateword-tx-gate-epoch ntg))
+           (ocg (hci/bleconnctrl-conn-gen oc))
+           (ncg (hci/bleconnctrl-conn-gen nc)))
+      (and (fx= (bledradiostate-boot-id nxt) (bledradiostate-boot-id old))
+           (fx= (bledradiostate-radio-id nxt) (bledradiostate-radio-id old))
+           (fx= (bledradiostate-att-gen nxt) (bledradiostate-att-gen old))
+           (fx>= (bledradiostate-state-rev nxt) (bledradiostate-state-rev old))
+           (or (not (abi/radiogateword-gate-dead og)) (abi/radiogateword-gate-dead ng))
+           (or (fx= otw 0) (fx= ntw otw))
+           (fx>= ntw otw)
+           (or (not (bledradiostate-containment-failed old))
+               (bledradiostate-containment-failed nxt))
+           (or (not (bledradiostate-term-teardown-sched old))
+               (bledradiostate-term-teardown-sched nxt))
+           (or (not (abi/scanpubcommit-quarantined opw))
+               (abi/scanpubcommit-quarantined npw))
+           (or (not (abi/scanpubcommit-seq-exhausted opw))
+               (abi/scanpubcommit-seq-exhausted npw))
+           (or (not (abi/scanpubcommit-term-latch opw))
+               (abi/scanpubcommit-term-latch npw))
+           (or (not (abi/blehandleword-seq-exhausted ohw))
+               (abi/blehandleword-seq-exhausted nhw))
+           (or (not (abi/bletxgateword-tx-exhausted otg))
+               (abi/bletxgateword-tx-exhausted ntg))
+           (or (not (fx= oep nep))
+               (not (hci/bleconnctrl-odd-enc-armed-once oc))
+               (hci/bleconnctrl-odd-enc-armed-once nc))
+           (or (not (fx= oep nep))
+               (not (abi/blehandleword-fencing ohw))
+               (abi/blehandleword-fencing nhw))
+           (or (not (fx= otgep ntgep))
+               (not (abi/bletxgateword-tx-fenced otg))
+               (abi/bletxgateword-tx-fenced ntg))
+           (fx>= nep oep)
+           (fx>= ntgep otgep)
+           (fx>= ncg ocg)
+           (fx>= (hci/bleconnctrl-live-att-req-gen nc) (hci/bleconnctrl-live-att-req-gen oc))
+           (fx>= (bledradiostate-boot-db-gen nxt) (bledradiostate-boot-db-gen old))
+           (gatt-db-gen-monotonic-p (bledradiostate-gatt old) (bledradiostate-gatt nxt))
+           (used-tickets-subset-p (bledradiostate-used-tx-tickets old)
+                                  (bledradiostate-used-tx-tickets nxt))
+           (cap-epochs-monotonic-p (bledradiostate-cap-slot-epochs old)
+                                   (bledradiostate-cap-slot-epochs nxt))
+           (or (fx> ncg ocg)
+               (and (fx>= (bledradiostate-next-expected-sdu-seq nxt)
+                          (bledradiostate-next-expected-sdu-seq old))
+                    (fx>= (bledradiostate-sealed-bytes-used nxt)
+                          (bledradiostate-sealed-bytes-used old))
+                    (fx>= (hci/bleconnctrl-next-sdu-seq-att nc)
+                          (hci/bleconnctrl-next-sdu-seq-att oc))
+                    (fx>= (hci/bleconnctrl-next-sdu-seq-sig nc)
+                          (hci/bleconnctrl-next-sdu-seq-sig oc))
+                    (fx>= (hci/bleconnctrl-next-sdu-seq-smp nc)
+                          (hci/bleconnctrl-next-sdu-seq-smp oc))
+                    (gatt-same-conn-mono-p (bledradiostate-gatt old) (bledradiostate-gatt nxt))))
+           (fx>= (bledradiostate-last-drain-epoch nxt) (bledradiostate-last-drain-epoch old))
+           (fx>= (abi/radiogateword-gate-epoch ng) (abi/radiogateword-gate-epoch og))
+           (fx>= (bledradiostate-reset-inc nxt) (bledradiostate-reset-inc old))
+           (fx>= (bledradiostate-rf-power-epoch nxt) (bledradiostate-rf-power-epoch old))
+           (fx>= (abi/scanpubcommit-pub-seq npw) (abi/scanpubcommit-pub-seq opw))
+           (fx>= (bledradiostate-next-op-id nxt) (bledradiostate-next-op-id old)))))
+
+  ;; Build per-fragment one-use WlTxTicket list with real 32-byte SHA-256 fragment digests.
+  (def- build-att-tickets ((r BledRadioState) (op-id i64) (conn-gen i64) (sec-gen i64)
+                           (frags (list gatt/GattAclFrag)) (acc (list abi/WlTxTicket)))
+      -> (list abi/WlTxTicket)
+    (if (null frags)
+      (reverse acc)
+      (let* ((f (car frags))
+             (dig (wlp/os-wl-policy-digest-bytes (gatt/gattaclfrag-payload f)))
+             (tkt (abi/make-wltxticket
+                    (bledradiostate-boot-id r) (bledradiostate-radio-id r)
+                    (bledradiostate-att-gen r) (bledradiostate-rf-power-epoch r)
+                    conn-gen (bledradiostate-reset-inc r)
+                    (hci/BLE-LANE-B-APP-ATT) 0 0 (hci/BLE-CID-ATT) 1
+                    op-id (gatt/gattaclfrag-frag-idx f) (gatt/gattaclfrag-total-frags f)
+                    sec-gen 0 0 0 nil dig)))
+        (build-att-tickets r op-id conn-gen sec-gen (cdr frags) (cons tkt acc)))))
+
+  ;; Extract ordered per-fragment 32-byte SHA-256 digests from sealed WlTxTickets.
+  (def- ticket-digests ((tkts (list abi/WlTxTicket)) (acc (list str))) -> (list str)
+    (if (null tkts)
+      (reverse acc)
+      (ticket-digests (cdr tkts) (cons (abi/wltxticket-bytes-sha256 (car tkts)) acc))))
+
+  ;; Construct a Root 15 BlePairProof directly from live LESC session and radio state.
+  (def- build-pair-proof ((r BledRadioState) (ls lesc/BleLescSession)) -> hci/BlePairProof
+    (let* ((ltk-ok (and (lesc-bound-to-radio-p r ls)
+                        (fx= (lesc/blelescsession-phase ls) (lesc/BLE-LESC-PHASE-LTK-READY))
+                        (lesc/blelescsession-ltk-ready ls)))
+           (pub-ok (if (and (fx= (len (lesc/blelescsession-peer-pub-x ls)) 32)
+                            (fx= (len (lesc/blelescsession-peer-pub-y ls)) 32))
+                     1 0))
+           (x-diff (if (not (equal (lesc/blelescsession-peer-pub-x ls)
+                                   (lesc/blelescsession-own-pub-x ls)))
+                     1 0))
+           (dhk-nz (if (and (fx= (len (lesc/blelescsession-port-expected-cb ls)) 16)
+                            (fx= (len (lesc/blelescsession-port-expected-eb ls)) 16))
+                     1 0))
+           (cons-ok (if (and (lesc/blelescsession-consent-confirmed ls)
+                             (fx= (len (lesc/blelescsession-consent-digest ls)) 32))
+                      1 0))
+           (eb-ok (if (lesc/blelescsession-dhkey-eb-verified ls) 1 0))
+           (rfk (if (fx= (bled-radio-state r) (abi/WL-RADIO-ACTIVE)) 0 1))
+           (q (if (abi/scanpubcommit-quarantined (bledradiostate-pub-word r)) 1 0)))
+      (hci/make-blepairproof
+        (if ltk-ok 1 0) (if ltk-ok 1 0) 0 (if ltk-ok 16 0)
+        pub-ok x-diff dhk-nz cons-ok eb-ok rfk q (if ltk-ok 1 0))))
+
+  ;; Reserve an allowlisted Lane B-App ATT op on GattClientState, debiting write bytes-used.
+  (def- reserve-gatt-att-op ((gt gatt/GattClientState) (att-pdu str))
+      -> (res/Result (pair gatt/GattClientState i64) str)
+    (let ((plen (len att-pdu))
+          (op (byte att-pdu 0)))
+      (cond
+        ((fx= op (hci/ATT-OP-READ-REQ))
+         (if (not (fx= plen 3))
+           (res/Err (sys/os-err "ERR_SIZE" "ATT_READ_REQ must be 3 bytes"))
+           (let ((h (read-u16-le att-pdu 1)))
+             (match (gatt/gatt-build-read-req gt h)
+               ((res/Err e) (res/Err e))
+               ((res/Ok pr) (res/Ok (cons (car pr) h)))))))
+        ((fx= op (hci/ATT-OP-READ-BLOB-REQ))
+         (if (not (fx= plen 5))
+           (res/Err (sys/os-err "ERR_SIZE" "ATT_READ_BLOB_REQ must be 5 bytes"))
+           (let ((h (read-u16-le att-pdu 1))
+                 (off (read-u16-le att-pdu 3)))
+             (match (gatt/gatt-build-read-blob-req gt h off)
+               ((res/Err e) (res/Err e))
+               ((res/Ok pr) (res/Ok (cons (car pr) h)))))))
+        ((fx= op (hci/ATT-OP-WRITE-REQ))
+         (if (fx< plen 3)
+           (res/Err (sys/os-err "ERR_SIZE" "ATT_WRITE_REQ must be >= 3 bytes"))
+           (let ((h (read-u16-le att-pdu 1))
+                 (val (sub att-pdu 3 plen)))
+             (match (gatt/gatt-build-write-req gt h val)
+               ((res/Err e) (res/Err e))
+               ((res/Ok pr) (res/Ok (cons (car pr) h)))))))
+        (t
+         (res/Err (sys/os-err "ERR_RIGHTS" "ATT opcode not allowed on Lane B-App"))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Constructors, Broker Registry & Bridges
+  ;; ---------------------------------------------------------------------------
+
+  ;; Construct a per-radio BLE control plane starting in REQUALIFYING (2) with gate-closed = t.
+  (def bled-radio-new ((boot-id i64) (radio-id i64) (att-gen i64) (qual-flags i64)
+                       (max-acl-credits i64) (uart-h4 bool)) -> BledRadioState
+    (let* ((pw (abi/make-scanpubcommit nil nil t t nil 0))
+           (g (abi/make-radiogateword t 0 nil 1 0))
+           (q-drain (not (fx= (fxand qual-flags (wlp/WL-QUAL-HCI-HANDLE-DRAIN)) 0)))
+           (h (hci/ble-hci-state-new max-acl-credits q-drain uart-h4)))
+      (make-bledradiostate
+        boot-id radio-id att-gen qual-flags 1 1 nil pw g 1
+        (BLED-TERM-PENDING) nil nil 1 1 0 h nil nil 0 1 0 0 0 0 0 nil 0 (map) nil (map) nil)))
+
+  ;; Pure read-only projection of radio_state (0=ACTIVE, 2=REQUALIFYING, 3=DEAD) from pub-word & gate.
+  (def bled-radio-state ((r BledRadioState)) -> i64
+    (abi/wl-radio-state-project (bledradiostate-pub-word r) (bledradiostate-gate r)))
+
+  ;; Construct a multi-radio trusted BLE broker with an empty radio table and locked crypto port.
+  (def bled-broker-new ((boot-id i64) (max-slots i64)) -> BledBroker
+    (make-bledbroker boot-id nil (map) (wlc/wl-crypto-port-new boot-id max-slots)))
+
+  ;; Register a new BLE radio control plane in the broker table; enforces boot-id, valid IDs, and uniqueness.
+  (def bled-broker-register-radio ((b BledBroker) (r BledRadioState))
+      -> (res/Result BledBroker str)
+    (let ((rid (bledradiostate-radio-id r)))
+      (cond
+        ((bledbroker-wl-global-term-latch b)
+         (res/Err (sys/os-err "ERR_STATE" "broker_globally_terminated")))
+        ((or (not (wla/os-wl-valid-id-p rid))
+             (not (wla/os-wl-valid-id-p (bledradiostate-boot-id r)))
+             (not (wla/os-wl-valid-id-p (bledradiostate-att-gen r))))
+         (res/Err (sys/os-err "ERR_ARG" "invalid_radio_identity")))
+        ((not (fx= (bledradiostate-boot-id r) (bledbroker-boot-id b)))
+         (res/Err (sys/os-err "ERR_PERM" "radio_boot_id_mismatch")))
+        ((res/some-p (res/map-get-opt (bledbroker-radios b) rid))
+         (res/Err "ERR_STATE: radio_already_registered"))
+        (t
+         (res/Ok (make-bledbroker
+                   (bledbroker-boot-id b)
+                   (bledbroker-wl-global-term-latch b)
+                   (put (bledbroker-radios b) rid r)
+                   (bledbroker-crypto-port b)))))))
+
+  ;; Look up a registered BLE radio control plane state by radio-id.
+  (def bled-broker-get-radio ((b BledBroker) (radio-id i64)) -> (res/Option BledRadioState)
+    (res/map-get-opt (bledbroker-radios b) radio-id))
+
+  ;; Store an updated BLE radio state enforcing strict monotonicity against the prior entry.
+  (def bled-broker-put-radio ((b BledBroker) (r BledRadioState))
+      -> (res/Result BledBroker str)
+    (let ((rid (bledradiostate-radio-id r)))
+      (match (res/map-get-opt (bledbroker-radios b) rid)
+        ((res/None) (res/Err (sys/os-err "ERR_ENOENT" "radio_not_registered")))
+        ((res/Some old)
+         (if (not (radio-update-monotonic-p old r))
+           (res/Err (sys/os-err "ERR_STATE" "non-monotonic BLE radio state update refused"))
+           (res/Ok (make-bledbroker
+                     (bledbroker-boot-id b)
+                     (bledbroker-wl-global-term-latch b)
+                     (put (bledbroker-radios b) rid r)
+                     (bledbroker-crypto-port b))))))))
+
+  ;; Fail-closed production boot gate: returns ERR_NOSYS until C-WL1/2/5 + AOSH1 v6 land.
+  (def bled-boot-production ((b BledBroker) (pol wlp/WlPolicy))
+      -> (res/Result BledBroker str) (!io !ffi !fs-ro)
+    (if (and (fx>= (bledbroker-boot-id b) 1) (fx<= (bledbroker-boot-id b) (dacc/os-dev-max))
+             (fx>= (wlp/wlpolicy-wl-flags pol) 0))
+      (res/Err "ERR_NOSYS")
+      (res/Err "ERR_ARG")))
+
+  ;; Execute a batch of WlCryptoOps, always preserving the updated WlCryptoPort in BledBroker.
+  (def bled-exec-crypto-ops! ((b BledBroker) (ops (list abi/WlCryptoOp)))
+      -> (pair BledBroker (res/Result (list str) str)) (!io !ffi !fs-ro)
+    (let* ((pr (wlc/wl-crypto-exec-batch! (bledbroker-crypto-port b) ops))
+           (b2 (make-bledbroker
+                 (bledbroker-boot-id b)
+                 (bledbroker-wl-global-term-latch b)
+                 (bledbroker-radios b)
+                 (car pr))))
+      (cons b2 (cdr pr))))
+
+  ;; Wipe and free all locked key slots owned by owner-sess in the broker's WlCryptoPort.
+  (def bled-wipe-session-keys! ((b BledBroker) (owner-sess i64)) -> BledBroker (!io !ffi)
+    (make-bledbroker
+      (bledbroker-boot-id b)
+      (bledbroker-wl-global-term-latch b)
+      (bledbroker-radios b)
+      (wlc/wl-crypto-slot-wipe-session! (bledbroker-crypto-port b) owner-sess)))
+
+  ;; True iff a v2 HAL entropy source is qualified and available for BLE LESC/RPA operations.
+  (def bled-entropy-ready-p ((e ent/HalEntropyStateV2)) -> bool
+    (ent/hal-entropy-v2-available-p e))
+
+  ;; Verify a HAL outcome carrying the BLE broker domain ID is well-formed.
+  (def bled-hal-outcome-ok-p () -> bool
+    (hc/hal-outcome-valid-p (hc/hal-ok (ht/DvInt (abi/DOM-BLED)) 0)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Cap Slots, HCI Encryption/ATT Arming & Connection Retirement
+  ;; ---------------------------------------------------------------------------
+
+  ;; Register or monotonically advance a BlePeerCap slot epoch for cap-slot-id.
+  (def bled-register-cap-slot ((r BledRadioState) (cap-slot-id i64) (cap-slot-epoch i64))
+      -> (res/Result BledRadioState str)
+    (cond
+      ((or (not (wla/os-wl-valid-id-p cap-slot-id))
+           (not (wla/os-wl-valid-id-p cap-slot-epoch)))
+       (res/Err (sys/os-err "ERR_ARG" "invalid cap-slot-id or cap-slot-epoch")))
+      (t
+       (let ((prev (res/map-get-opt (bledradiostate-cap-slot-epochs r) cap-slot-id)))
+         (match prev
+           ((res/Some old-ep)
+            (if (fx<= cap-slot-epoch old-ep)
+              (res/Err (sys/os-err "ERR_STALE" "cap-slot-epoch must strictly advance"))
+              (res/Ok (with-cap-epochs r (put (bledradiostate-cap-slot-epochs r)
+                                              cap-slot-id cap-slot-epoch)))))
+           ((res/None)
+            (res/Ok (with-cap-epochs r (put (bledradiostate-cap-slot-epochs r)
+                                            cap-slot-id cap-slot-epoch)))))))))
+
+  ;; Explicitly submit LE_Enable_Encryption once on the live odd handle_epoch (requires bound LESC LTK).
+  (def bled-submit-enable-encryption ((r BledRadioState)) -> (res/Result BledRadioState str)
+    (let ((ls (bledradiostate-lesc r)))
+      (cond
+        ((not (radio-active-ok-p r))
+         (res/Err (sys/os-err "ERR_STATE" "radio not ACTIVE")))
+        ((or (null ls)
+             (not (lesc-bound-to-radio-p r ls))
+             (not (lesc/blelescsession-ltk-ready ls)))
+         (res/Err (sys/os-err "ERR_STATE" "LESC LTK not ready for LE_Enable_Encryption")))
+        (t
+         (match (hci/ble-hci-arm-enable-encryption (bledradiostate-hci r))
+           ((res/Err e) (res/Err e))
+           ((res/Ok h2) (res/Ok (with-hci-log r h2 "SUBMIT-ENABLE-ENC"))))))))
+
+  ;; Latch UART H4 byte-0 event state on the broker's HCI state when pkt-ind == 0x04.
+  (def bled-uart-latch-evt-byte0 ((r BledRadioState) (pkt-ind i64)) -> BledRadioState
+    (with-hci-log r (hci/ble-hci-uart-latch-evt-byte0 (bledradiostate-hci r) pkt-ind)
+                  "UART-H4-LATCH-EVT"))
+
+  ;; Arm single-outstanding encrypted ATT request correlation on the live connection.
+  (def bled-arm-att-request ((r BledRadioState) (req-opcode i64)) -> (res/Result BledRadioState str)
+    (if (not (radio-active-ok-p r))
+      (res/Err (sys/os-err "ERR_STATE" "radio not ACTIVE"))
+      (match (hci/ble-hci-arm-att-request (bledradiostate-hci r) req-opcode)
+        ((res/Err e) (res/Err e))
+        ((res/Ok h2) (res/Ok (with-hci-log r h2 "ARM-ATT-REQ"))))))
+
+  ;; Process HCI Disconnection Complete (0x05), fencing handle/GATT and retiring when TX drained.
+  (def bled-on-disconn-complete ((r BledRadioState) (status i64) (handle i64)) -> BledRadioState
+    (let* ((h2 (hci/ble-hci-on-disconn-complete (bledradiostate-hci r) status handle))
+           (gt (bledradiostate-gatt r))
+           (gt2 (if (null gt) nil (gatt/gatt-on-timeout gt))))
+      (with-conn-fields r (bledradiostate-boot-db-gen r) (bledradiostate-last-drain-epoch r)
+                        h2 nil gt2
+                        (bledradiostate-next-expected-sdu-seq r) (bledradiostate-next-op-id r)
+                        0 0 0 0 0 (bledradiostate-sealed-bytes-used r)
+                        (bledradiostate-used-tx-tickets r) nil
+                        (log-append (bledradiostate-hw-tx-log r) "DISCONN-COMPLETE"))))
+
+  ;; Process completed HCI_Reset to retire a fenced handle when active TX submits == 0.
+  (def bled-on-hci-reset-done ((r BledRadioState)) -> BledRadioState
+    (with-hci-log r (hci/ble-hci-on-hci-reset-done (bledradiostate-hci r)) "HCI-RESET-DONE"))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Broker-Owned LESC Transition Wrappers (No Forged Session Injection)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff radio is ACTIVE, connected, unfenced, and in pre-encryption phase (sec-gen == 0).
+  (def- pre-enc-conn-ok-p ((r BledRadioState)) -> bool
+    (let* ((h (bledradiostate-hci r))
+           (hw (hci/blehcistate-hw h))
+           (tg (hci/blehcistate-tx-gate h))
+           (c (hci/blehcistate-ctrl h)))
+      (and (radio-active-ok-p r)
+           (not (hci/bleconnctrl-disconnected c))
+           (not (abi/blehandleword-fencing hw))
+           (not (abi/blehandleword-seq-exhausted hw))
+           (not (abi/bletxgateword-tx-fenced tg))
+           (not (abi/bletxgateword-tx-exhausted tg))
+           (fx> (abi/blehandleword-handle-epoch hw) 0)
+           (fx= (abi/wl-ble-live-sec-gen hw) 0))))
+
+  ;; Initialize and start a broker-bound BLE LESC Numeric Comparison pairing session (phase 0 -> 1).
+  (def bled-lesc-start ((r BledRadioState) (own-at i64) (own-a str) (peer-at i64) (peer-a str)
+                        (slots lesc/BleLescSlots) (entropy-ok i64))
+      -> (res/Result (pair BledRadioState str) str)
+    (cond
+      ((not (pre-enc-conn-ok-p r))
+       (res/Err (sys/os-err "ERR_STATE" "LESC start requires ACTIVE pre-encryption connection")))
+      ((not (null (bledradiostate-lesc r)))
+       (res/Err (sys/os-err "ERR_STATE" "LESC session already active on connection")))
+      (t
+       (let ((cg (hci/bleconnctrl-conn-gen (hci/blehcistate-ctrl (bledradiostate-hci r)))))
+         (match (lesc/ble-lesc-session-new (bledradiostate-boot-id r) (bledradiostate-radio-id r)
+                                           cg own-at own-a peer-at peer-a slots)
+           ((res/Err e) (res/Err e))
+           ((res/Ok s0)
+            (match (lesc/ble-lesc-start-pairing s0 entropy-ok)
+              ((res/Err e) (res/Err e))
+              ((res/Ok pr)
+               (res/Ok (cons (with-lesc-log r (car pr) "LESC-START") (cdr pr)))))))))))
+
+  ;; Advance broker LESC session on inbound SMP Pairing Response (phase 1 -> 2).
+  (def bled-lesc-on-pairing-rsp ((r BledRadioState) (pdu str) (entropy-ok i64))
+      -> (res/Result BledRadioState str)
+    (let ((ls (bledradiostate-lesc r)))
+      (cond
+        ((not (pre-enc-conn-ok-p r))
+         (res/Err (sys/os-err "ERR_STATE" "LESC requires ACTIVE pre-encryption connection")))
+        ((null ls) (res/Err (sys/os-err "ERR_STATE" "no active LESC session")))
+        (t
+         (match (lesc/ble-lesc-on-pairing-rsp ls pdu entropy-ok)
+           ((res/Err e) (res/Err e))
+           ((res/Ok s2) (res/Ok (with-lesc-log r s2 "LESC-PAIR-RSP"))))))))
+
+  ;; Advance broker LESC session on SMP Public Key exchange (phase 2 -> 3), emitting ECDH op.
+  (def bled-lesc-on-public-key ((r BledRadioState) (own-x str) (own-y str) (peer-pdu str))
+      -> (res/Result (pair BledRadioState (list abi/WlCryptoOp)) str)
+    (let ((ls (bledradiostate-lesc r)))
+      (cond
+        ((not (pre-enc-conn-ok-p r))
+         (res/Err (sys/os-err "ERR_STATE" "LESC requires ACTIVE pre-encryption connection")))
+        ((null ls) (res/Err (sys/os-err "ERR_STATE" "no active LESC session")))
+        (t
+         (match (lesc/ble-lesc-on-public-key ls own-x own-y peer-pdu)
+           ((res/Err e) (res/Err e))
+           ((res/Ok pr)
+            (res/Ok (cons (with-lesc-log r (car pr) "LESC-PUBKEY") (cdr pr)))))))))
+
+  ;; Advance broker LESC session on inbound SMP Pairing Confirm Cb (phase 3 -> 4).
+  (def bled-lesc-on-confirm ((r BledRadioState) (pdu str)) -> (res/Result BledRadioState str)
+    (let ((ls (bledradiostate-lesc r)))
+      (cond
+        ((not (pre-enc-conn-ok-p r))
+         (res/Err (sys/os-err "ERR_STATE" "LESC requires ACTIVE pre-encryption connection")))
+        ((null ls) (res/Err (sys/os-err "ERR_STATE" "no active LESC session")))
+        (t
+         (match (lesc/ble-lesc-on-confirm ls pdu)
+           ((res/Err e) (res/Err e))
+           ((res/Ok s2) (res/Ok (with-lesc-log r s2 "LESC-CONFIRM"))))))))
+
+  ;; Advance broker LESC session on inbound SMP Pairing Random Nb (phase 4 -> 5), emitting f4/g2/f5 ops.
+  (def bled-lesc-on-random ((r BledRadioState) (own-rand str) (pdu str))
+      -> (res/Result (pair BledRadioState (list abi/WlCryptoOp)) str)
+    (let ((ls (bledradiostate-lesc r)))
+      (cond
+        ((not (pre-enc-conn-ok-p r))
+         (res/Err (sys/os-err "ERR_STATE" "LESC requires ACTIVE pre-encryption connection")))
+        ((null ls) (res/Err (sys/os-err "ERR_STATE" "no active LESC session")))
+        (t
+         (match (lesc/ble-lesc-on-random ls own-rand pdu)
+           ((res/Err e) (res/Err e))
+           ((res/Ok pr)
+            (res/Ok (cons (with-lesc-log r (car pr) "LESC-RANDOM") (cdr pr)))))))))
+
+  ;; Bind WlCryptoPort f4 expected confirm Cb and g2 code into the broker's LESC session at phase 5.
+  (def bled-lesc-bind-crypto-f4-g2 ((r BledRadioState) (cb16 str) (g2-code i64))
+      -> (res/Result BledRadioState str)
+    (let ((ls (bledradiostate-lesc r)))
+      (cond
+        ((not (pre-enc-conn-ok-p r))
+         (res/Err (sys/os-err "ERR_STATE" "LESC requires ACTIVE pre-encryption connection")))
+        ((null ls) (res/Err (sys/os-err "ERR_STATE" "no active LESC session")))
+        (t
+         (match (lesc/ble-lesc-bind-crypto-f4-g2 ls cb16 g2-code)
+           ((res/Err e) (res/Err e))
+           ((res/Ok s2) (res/Ok (with-lesc-log r s2 "LESC-BIND-F4-G2"))))))))
+
+  ;; Verify Cb and kernel WlConsentReservation (bound to att-gen and rf-power-epoch) on broker LESC session.
+  (def bled-lesc-verify-confirm-and-consent ((r BledRadioState)
+                                             (consent abi/WlConsentReservation)
+                                             (now-ms i64))
+      -> (res/Result (pair BledRadioState (list abi/WlCryptoOp)) str)
+    (let ((ls (bledradiostate-lesc r)))
+      (cond
+        ((not (pre-enc-conn-ok-p r))
+         (res/Err (sys/os-err "ERR_STATE" "LESC requires ACTIVE pre-encryption connection")))
+        ((null ls) (res/Err (sys/os-err "ERR_STATE" "no active LESC session")))
+        ((or (not (fx= (abi/wlconsentreservation-attach-gen consent) (bledradiostate-att-gen r)))
+             (not (fx= (abi/wlconsentreservation-rf-power-epoch consent)
+                       (bledradiostate-rf-power-epoch r))))
+         (res/Err (sys/os-err "ERR_PERM" "consent reservation attach-gen or rf-power-epoch mismatch")))
+        (t
+         (match (lesc/ble-lesc-verify-confirm-and-consent ls consent now-ms)
+           ((res/Err e) (res/Err e))
+           ((res/Ok pr)
+            (res/Ok (cons (with-lesc-log r (car pr) "LESC-CONSENT") (cdr pr)))))))))
+
+  ;; Bind WlCryptoPort f6 expected peer DHKey Check Eb into the broker's LESC session at phase 6.
+  (def bled-lesc-bind-crypto-f6 ((r BledRadioState) (eb16 str)) -> (res/Result BledRadioState str)
+    (let ((ls (bledradiostate-lesc r)))
+      (cond
+        ((not (pre-enc-conn-ok-p r))
+         (res/Err (sys/os-err "ERR_STATE" "LESC requires ACTIVE pre-encryption connection")))
+        ((null ls) (res/Err (sys/os-err "ERR_STATE" "no active LESC session")))
+        (t
+         (match (lesc/ble-lesc-bind-crypto-f6 ls eb16)
+           ((res/Err e) (res/Err e))
+           ((res/Ok s2) (res/Ok (with-lesc-log r s2 "LESC-BIND-F6"))))))))
+
+  ;; Verify inbound SMP DHKey Check Eb on the broker's LESC session (phase 6 -> 7, ltk-ready = t).
+  (def bled-lesc-on-dhkey-check ((r BledRadioState) (pdu str)) -> (res/Result BledRadioState str)
+    (let ((ls (bledradiostate-lesc r)))
+      (cond
+        ((not (pre-enc-conn-ok-p r))
+         (res/Err (sys/os-err "ERR_STATE" "LESC requires ACTIVE pre-encryption connection")))
+        ((null ls) (res/Err (sys/os-err "ERR_STATE" "no active LESC session")))
+        (t
+         (match (lesc/ble-lesc-on-dhkey-check ls pdu)
+           ((res/Err e) (res/Err e))
+           ((res/Ok s2) (res/Ok (with-lesc-log r s2 "LESC-LTK-READY"))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Broker-Owned GATT Robust-Caching & Subscription Wrappers
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff radio is ACTIVE, connected, encrypted (live-sec > 0), unfenced, and has a live GATT state.
+  (def- enc-gatt-ok-p ((r BledRadioState)) -> bool
+    (let* ((h (bledradiostate-hci r))
+           (tg (hci/blehcistate-tx-gate h))
+           (c (hci/blehcistate-ctrl h))
+           (gt (bledradiostate-gatt r)))
+      (and (radio-active-ok-p r)
+           (not (hci/bleconnctrl-disconnected c))
+           (not (abi/bletxgateword-tx-fenced tg))
+           (not (abi/bletxgateword-tx-exhausted tg))
+           (fx> (abi/wl-ble-live-sec-gen (hci/blehcistate-hw h)) 0)
+           (not (null gt))
+           (not (gatt/gattclientstate-fenced gt))
+           (not (gatt/gattclientstate-disconnect-required gt)))))
+
+  ;; GATT Robust-Caching Step 1: record pre-control 16-byte Database Hash on encrypted link.
+  (def bled-gatt-rc-step1 ((r BledRadioState) (hash16 str)) -> (res/Result BledRadioState str)
+    (let ((gt (bledradiostate-gatt r)))
+      (if (or (not (enc-gatt-ok-p r)) (null gt))
+        (res/Err (sys/os-err "ERR_STATE" "GATT RC step 1 requires encrypted active link"))
+        (match (gatt/gatt-rc-step1-pre-hash gt hash16)
+          ((res/Err e) (res/Err e))
+          ((res/Ok g2) (res/Ok (with-gatt-log r g2 "GATT-RC-STEP1")))))))
+
+  ;; GATT Robust-Caching Step 2: verify 0x1801 control handles and emit CSF + CCCD write PDUs.
+  (def bled-gatt-rc-step2 ((r BledRadioState) (svc-start i64) (svc-end i64)
+                           (disc-svc-changed-val-h i64) (disc-cccd-h i64) (disc-csf-h i64))
+      -> (res/Result (pair BledRadioState (list str)) str)
+    (let ((gt (bledradiostate-gatt r)))
+      (if (or (not (enc-gatt-ok-p r)) (null gt))
+        (res/Err (sys/os-err "ERR_STATE" "GATT RC step 2 requires encrypted active link"))
+        (match (gatt/gatt-rc-step2-verify-ctrl-handles
+                 gt svc-start svc-end disc-svc-changed-val-h disc-cccd-h disc-csf-h)
+          ((res/Err e) (res/Err e))
+          ((res/Ok pr)
+           (res/Ok (cons (with-gatt-log r (car pr) "GATT-RC-STEP2") (cdr pr))))))))
+
+  ;; GATT Robust-Caching Step 3: record confirmation of CSF and Service Changed CCCD writes.
+  (def bled-gatt-rc-step3 ((r BledRadioState)) -> (res/Result BledRadioState str)
+    (let ((gt (bledradiostate-gatt r)))
+      (if (or (not (enc-gatt-ok-p r)) (null gt))
+        (res/Err (sys/os-err "ERR_STATE" "GATT RC step 3 requires encrypted active link"))
+        (match (gatt/gatt-rc-step3-ctrl-written gt)
+          ((res/Err e) (res/Err e))
+          ((res/Ok g2) (res/Ok (with-gatt-log r g2 "GATT-RC-STEP3")))))))
+
+  ;; GATT Robust-Caching Step 4: verify post-control hash, CSF bit 0 = 1, and CCCD = 0x0002.
+  (def bled-gatt-rc-step4 ((r BledRadioState) (post-hash16 str) (csf-val i64) (cccd-val i64))
+      -> (res/Result BledRadioState str)
+    (let ((gt (bledradiostate-gatt r)))
+      (if (or (not (enc-gatt-ok-p r)) (null gt))
+        (res/Err (sys/os-err "ERR_STATE" "GATT RC step 4 requires encrypted active link"))
+        (match (gatt/gatt-rc-step4-verify-post-ctrl gt post-hash16 csf-val cccd-val)
+          ((res/Err e) (res/Err e))
+          ((res/Ok g2) (res/Ok (with-gatt-log r g2 "GATT-RC-STEP4")))))))
+
+  ;; GATT Robust-Caching Step 5: record bounded discovered services and characteristics.
+  (def bled-gatt-rc-step5 ((r BledRadioState) (svcs (list gatt/GattDiscoveredSvc))
+                           (chars (list gatt/GattDiscoveredChar)))
+      -> (res/Result BledRadioState str)
+    (let ((gt (bledradiostate-gatt r)))
+      (if (or (not (enc-gatt-ok-p r)) (null gt))
+        (res/Err (sys/os-err "ERR_STATE" "GATT RC step 5 requires encrypted active link"))
+        (match (gatt/gatt-rc-step5-record-discovery gt svcs chars)
+          ((res/Err e) (res/Err e))
+          ((res/Ok g2) (res/Ok (with-gatt-log r g2 "GATT-RC-STEP5")))))))
+
+  ;; GATT Robust-Caching Step 6: verify final Database Hash and unlock db-verified = t.
+  (def bled-gatt-rc-step6 ((r BledRadioState) (final-hash16 str))
+      -> (res/Result BledRadioState str)
+    (let ((gt (bledradiostate-gatt r)))
+      (if (or (not (enc-gatt-ok-p r)) (null gt))
+        (res/Err (sys/os-err "ERR_STATE" "GATT RC step 6 requires encrypted active link"))
+        (match (gatt/gatt-rc-step6-verify-final-hash gt final-hash16)
+          ((res/Err e) (res/Err e))
+          ((res/Ok g2) (res/Ok (with-gatt-log r g2 "GATT-RC-STEP6-VERIFIED")))))))
+
+  ;; Subscribe a discovered value handle for 0x1B/0x1D delivery only after db-verified == t.
+  (def bled-gatt-subscribe-handle ((r BledRadioState) (handle i64))
+      -> (res/Result BledRadioState str)
+    (let ((gt (bledradiostate-gatt r)))
+      (cond
+        ((or (not (enc-gatt-ok-p r)) (null gt))
+         (res/Err (sys/os-err "ERR_STATE" "subscribe requires encrypted active link")))
+        ((not (gatt/gattclientstate-db-verified gt))
+         (res/Err (sys/os-err "ERR_STATE" "cannot subscribe before db-verified")))
+        ((or (fx< handle 1) (fx> handle 65535))
+         (res/Err (sys/os-err "ERR_ARG" "invalid ATT handle")))
+        ((ctrl-handle-protected-p gt handle)
+         (res/Err (sys/os-err "ERR_RIGHTS" "cannot subscribe to broker-owned 0x1801 control handle")))
+        ((not (handle-discovered-p gt handle))
+         (res/Err (sys/os-err "ERR_RIGHTS" "handle not in discovered GATT database")))
+        (t
+         (let* ((subs (bledradiostate-subscribed-handles r))
+                (subs2 (if (handle-in-list-p subs handle) subs (cons handle subs))))
+           (res/Ok (with-conn-fields r (bledradiostate-boot-db-gen r)
+                                     (bledradiostate-last-drain-epoch r)
+                                     (bledradiostate-hci r) (bledradiostate-lesc r) gt
+                                     (bledradiostate-next-expected-sdu-seq r)
+                                     (bledradiostate-next-op-id r)
+                                     (bledradiostate-active-op-id r)
+                                     (bledradiostate-next-frag-idx r)
+                                     (bledradiostate-active-op-total-frags r)
+                                     (bledradiostate-active-op-cap-slot-id r)
+                                     (bledradiostate-active-op-cap-slot-epoch r)
+                                     (bledradiostate-sealed-bytes-used r)
+                                     (bledradiostate-used-tx-tickets r) subs2
+                                     (log-append (bledradiostate-hw-tx-log r)
+                                                 "GATT-SUBSCRIBE"))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. REQUAL-INIT, ACTIVE Open & Single-Connection Admission (MAX_BLE_CONNS = 1)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Admit a strictly allowlisted REQUAL-INIT HCI command during REQUALIFYING (rejects LE scan enable).
+  (def bled-requal-init-cmd ((r BledRadioState) (opcode i64) (reset-inc i64))
+      -> (res/Result BledRadioState str)
+    (let ((pw (bledradiostate-pub-word r))
+          (g (bledradiostate-gate r)))
+      (cond
+        ((or (abi/scanpubcommit-term-latch pw) (abi/radiogateword-gate-dead g))
+         (res/Err (sys/os-err "ERR_STATE" "radio is terminally latched or DEAD")))
+        ((abi/scanpubcommit-quarantined pw)
+         (res/Err (sys/os-err "ERR_STATE" "radio is quarantined")))
+        ((bledradiostate-fw-qualified r)
+         (res/Err (sys/os-err "ERR_STATE" "radio already fw-qualified")))
+        ((not (fx= (bled-radio-state r) (abi/WL-RADIO-REQUALIFYING)))
+         (res/Err (sys/os-err "ERR_STATE" "radio not in REQUALIFYING state")))
+        ((not (fx= reset-inc (bledradiostate-reset-inc r)))
+         (res/Err (sys/os-err "ERR_STALE" "REQUAL-INIT reset-inc mismatch")))
+        ((not (hci/ble-requal-init-opcode-allowed-p opcode))
+         (res/Err "ERR_RIGHTS: ble_requal_init_opcode_forbidden"))
+        (t
+         (res/Ok (with-hci-log r (bledradiostate-hci r) "REQUAL-INIT-CMD"))))))
+
+  ;; Complete BLE REQUAL-INIT: set fw-qualified = t, open ACTIVE (0), and bump rf-power-epoch + 1.
+  (def bled-finish-requal-open ((r BledRadioState)) -> (res/Result BledRadioState str)
+    (let* ((pw (bledradiostate-pub-word r))
+           (g (bledradiostate-gate r))
+           (gep (abi/radiogateword-gate-epoch g))
+           (rfep (bledradiostate-rf-power-epoch r)))
+      (cond
+        ((or (abi/scanpubcommit-term-latch pw) (abi/radiogateword-gate-dead g))
+         (res/Err (sys/os-err "ERR_STATE" "radio is terminally latched or DEAD")))
+        ((abi/scanpubcommit-quarantined pw)
+         (res/Err (sys/os-err "ERR_STATE" "radio is quarantined")))
+        ((bledradiostate-fw-qualified r)
+         (res/Err (sys/os-err "ERR_STATE" "radio already fw-qualified")))
+        ((not (fx= (bled-radio-state r) (abi/WL-RADIO-REQUALIFYING)))
+         (res/Err (sys/os-err "ERR_STATE" "radio not in REQUALIFYING state")))
+        ((or (fx>= gep (abi/WL-GATE-EPOCH-MAX)) (fx>= rfep (abi/WL-ACC-MAX-ID)))
+         (res/Err (sys/os-err "ERR_LIMIT" "BLE radio epoch exhausted")))
+        (t
+         (let ((pw2 (abi/make-scanpubcommit
+                      nil nil nil nil (abi/scanpubcommit-seq-exhausted pw)
+                      (abi/scanpubcommit-pub-seq pw)))
+               (g2 (abi/make-radiogateword nil 0 nil (fx+ gep 1) 0)))
+           (res/Ok (make-bledradiostate
+                     (bledradiostate-boot-id r) (bledradiostate-radio-id r)
+                     (bledradiostate-att-gen r) (bledradiostate-qual-flags r)
+                     (bledradiostate-reset-inc r) (fx+ rfep 1) t pw2 g2 (fx+ gep 1)
+                     (bledradiostate-term-commit-word r) (bledradiostate-term-teardown-sched r)
+                     (bledradiostate-containment-failed r)
+                     (fx+ (bledradiostate-state-rev r) 1)
+                     (bledradiostate-boot-db-gen r) (bledradiostate-last-drain-epoch r)
+                     (bledradiostate-hci r) (bledradiostate-lesc r) (bledradiostate-gatt r)
+                     (bledradiostate-next-expected-sdu-seq r) (bledradiostate-next-op-id r)
+                     (bledradiostate-active-op-id r) (bledradiostate-next-frag-idx r)
+                     (bledradiostate-active-op-total-frags r)
+                     (bledradiostate-active-op-cap-slot-id r)
+                     (bledradiostate-active-op-cap-slot-epoch r)
+                     (bledradiostate-active-op-frag-digests r)
+                     (bledradiostate-sealed-bytes-used r)
+                     (bledradiostate-used-tx-tickets r) (bledradiostate-subscribed-handles r)
+                     (bledradiostate-cap-slot-epochs r)
+                     (log-append (bledradiostate-hw-tx-log r) "REQUAL-OPEN-ACTIVE"))))))))
+
+  ;; Open the sole BLE connection (MAX_BLE_CONNS = 1), keeping boot-db-gen strictly monotonic across conns.
+  (def bled-open-connection ((r BledRadioState) (hci-handle i64) (grant-cccd-h i64)
+                             (grant-csf-h i64) (max-mtu i64) (byte-quota i64))
+      -> (res/Result BledRadioState str)
+    (let ((c (hci/blehcistate-ctrl (bledradiostate-hci r))))
+      (cond
+        ((not (radio-active-ok-p r))
+         (res/Err (sys/os-err "ERR_STATE" "radio not ACTIVE")))
+        ((not (hci/bleconnctrl-disconnected c))
+         (res/Err "ERR_LIMIT: max_ble_conns_exceeded"))
+        (t
+         (let ((rearm-pr (hci/ble-hci-rearm-handle (bledradiostate-hci r) hci-handle)))
+           (match (cdr rearm-pr)
+             ((res/Err e) (res/Err e))
+             ((res/Ok _)
+              (let* ((h2 (car rearm-pr))
+                     (cg (hci/bleconnctrl-conn-gen (hci/blehcistate-ctrl h2)))
+                     (cur-db (bledradiostate-boot-db-gen r))
+                     (next-db (if (fx> cg 1) (fx+ cur-db 1) cur-db)))
+                (if (fx> next-db (abi/WL-ACC-MAX-ID))
+                  (res/Err (sys/os-err "ERR_LIMIT" "boot-db-gen exhausted"))
+                  (match (gatt/gatt-state-new cg next-db max-mtu grant-cccd-h grant-csf-h byte-quota)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok gst)
+                     (res/Ok (with-conn-fields
+                               r next-db (bledradiostate-last-drain-epoch r)
+                               h2 nil gst 0 (bledradiostate-next-op-id r)
+                               0 0 0 0 0 0 (bledradiostate-used-tx-tickets r) nil
+                               (log-append (bledradiostate-hw-tx-log r) "CONN-OPEN"))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. Pre-Encryption Lane A SMP TX & 0x59 Encryption Promotion
+  ;; ---------------------------------------------------------------------------
+
+  ;; Submit a broker-only pre-encryption CID 0x0006 SMP PDU on Lane A at sec-gen == 0.
+  (def bled-submit-lane-a-smp ((r BledRadioState) (pdu str))
+      -> (res/Result (pair BledRadioState abi/WlTxTicket) str)
+    (let* ((h (bledradiostate-hci r))
+           (hw (hci/blehcistate-hw h))
+           (c (hci/blehcistate-ctrl h))
+           (live-sec (abi/wl-ble-live-sec-gen hw))
+           (op-id (bledradiostate-next-op-id r)))
+      (cond
+        ((not (radio-active-ok-p r))
+         (res/Err (sys/os-err "ERR_STATE" "radio not ACTIVE")))
+        ((hci/bleconnctrl-disconnected c)
+         (res/Err (sys/os-err "ERR_STATE" "no active BLE connection")))
+        ((not (fx= live-sec 0))
+         (res/Err (sys/os-err "ERR_STATE" "Lane A SMP TX requires sec-gen == 0")))
+        ((or (fx< (len pdu) 1) (fx> (len pdu) 65))
+         (res/Err (sys/os-err "ERR_SIZE" "SMP PDU length must be in 1..65 bytes")))
+        ((fx>= op-id (abi/WL-ACC-MAX-ID))
+         (res/Err (sys/os-err "ERR_LIMIT" "BLE op-id exhausted")))
+        (t
+         (match (hci-admit-and-complete h (hci/BLE-LANE-A-PRE-ENC) (hci/BLE-CID-SMP) 0)
+           ((res/Err e) (res/Err e))
+           ((res/Ok h2)
+            (let ((tkt (abi/make-wltxticket
+                         (bledradiostate-boot-id r) (bledradiostate-radio-id r)
+                         (bledradiostate-att-gen r) (bledradiostate-rf-power-epoch r)
+                         (hci/bleconnctrl-conn-gen c) (bledradiostate-reset-inc r)
+                         (hci/BLE-LANE-A-PRE-ENC) 0 0 (hci/BLE-CID-SMP) 0
+                         op-id 0 1 0 0 0 0 nil (wlp/os-wl-policy-digest-bytes pdu)))
+                  (r2 (with-conn-fields
+                        r (bledradiostate-boot-db-gen r) (bledradiostate-last-drain-epoch r)
+                        h2 (bledradiostate-lesc r) (bledradiostate-gatt r)
+                        (bledradiostate-next-expected-sdu-seq r) (fx+ op-id 1)
+                        (bledradiostate-active-op-id r) (bledradiostate-next-frag-idx r)
+                        (bledradiostate-active-op-total-frags r)
+                        (bledradiostate-active-op-cap-slot-id r)
+                        (bledradiostate-active-op-cap-slot-epoch r)
+                        (bledradiostate-sealed-bytes-used r)
+                        (bledradiostate-used-tx-tickets r)
+                        (bledradiostate-subscribed-handles r)
+                        (log-append (bledradiostate-hw-tx-log r) "LANE-A-SMP-TX"))))
+              (res/Ok (cons r2 tkt)))))))))
+
+  ;; Verify explicit enable-enc arming, LESC LTK, and BleBulkDrainProof; commit fenced HCI on ANY error.
+  (def bled-promote-encryption ((r BledRadioState) (evt-raw str)
+                                (drain-epoch i64) (drain-paused bool) (drain-pending-urbs i64))
+      -> (pair BledRadioState (res/Result bool str))
+    (let* ((q-drain (not (fx= (fxand (bledradiostate-qual-flags r)
+                                     (wlp/WL-QUAL-HCI-HANDLE-DRAIN))
+                              0)))
+           (ls (bledradiostate-lesc r))
+           (h (bledradiostate-hci r))
+           (gt (bledradiostate-gatt r))
+           (sdu-seq (bledradiostate-next-expected-sdu-seq r))
+           (drain-ok (and drain-paused
+                          (fx= drain-pending-urbs 0)
+                          (fx> drain-epoch (bledradiostate-last-drain-epoch r))
+                          (fx<= drain-epoch (abi/WL-ACC-MAX-ID)))))
+      (cond
+        ((not (radio-active-ok-p r))
+         (cons r (res/Err (sys/os-err "ERR_STATE" "radio not ACTIVE"))))
+        ((not q-drain)
+         (cons (fence-radio-conn r h gt sdu-seq "ENC-PROMOTE-NO-QUAL-FENCED")
+               (res/Err "ERR_NOSYS: qual_handle_drain_required")))
+        ((not drain-ok)
+         (cons (fence-radio-conn r h gt sdu-seq "ENC-PROMOTE-DRAIN-PROOF-FENCED")
+               (res/Err "ERR_NOSYS: bulk_in_drain_proof_invalid")))
+        ((or (null ls)
+             (not (lesc-bound-to-radio-p r ls))
+             (not (lesc/blelescsession-ltk-ready ls)))
+         (cons (fence-radio-conn r h gt sdu-seq "ENC-PROMOTE-NO-LTK-FENCED")
+               (res/Err (sys/os-err "ERR_STATE" "LESC LTK not ready"))))
+        (t
+         (match (hci/ble-hci-parse-enc-change-v2 evt-raw)
+           ((res/Err e)
+            (cons (fence-radio-conn r h gt sdu-seq "ENC-PROMOTE-PARSE-FENCED") (res/Err e)))
+           ((res/Ok evt)
+            (let* ((proof (build-pair-proof r ls))
+                   (pr (hci/ble-hci-promote-enc-v2 h evt t proof))
+                   (h-out (car pr)))
+              (match (cdr pr)
+                ((res/Err e)
+                 (cons (fence-radio-conn r h-out gt sdu-seq "ENC-PROMOTE-0x59-FENCED")
+                       (res/Err e)))
+                ((res/Ok _)
+                 (let ((r2 (with-conn-fields
+                             r (bledradiostate-boot-db-gen r) drain-epoch
+                             h-out ls gt sdu-seq (bledradiostate-next-op-id r)
+                             (bledradiostate-active-op-id r) (bledradiostate-next-frag-idx r)
+                             (bledradiostate-active-op-total-frags r)
+                             (bledradiostate-active-op-cap-slot-id r)
+                             (bledradiostate-active-op-cap-slot-epoch r)
+                             (bledradiostate-sealed-bytes-used r)
+                             (bledradiostate-used-tx-tickets r)
+                             (bledradiostate-subscribed-handles r)
+                             (log-append (bledradiostate-hw-tx-log r) "ENC-PROMOTE-0x59"))))
+                   (cons r2 (res/Ok t))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 9. AttSealedOp Sealing, Fragment Posting & Partial-ACL Abort Fencing
+  ;; ---------------------------------------------------------------------------
+
+  ;; Check Root 16 os-wl-ble-att-ok using real live radio, LESC, GATT, and capability state.
+  (def- check-root16-att ((r BledRadioState) (gt gatt/GattClientState)
+                          (cap-slot-id i64) (cap-slot-epoch i64) (cap-lease-exp-ms i64)
+                          (now-ms i64) (owner-dom i64) (owner-gen i64)
+                          (att-pdu str) (target-h i64) (eff-used i64)) -> bool
+    (let* ((h (bledradiostate-hci r))
+           (c (hci/blehcistate-ctrl h))
+           (ls (bledradiostate-lesc r))
+           (live-sec (abi/wl-ble-live-sec-gen (hci/blehcistate-hw h)))
+           (slot-opt (res/map-get-opt (bledradiostate-cap-slot-epochs r) cap-slot-id))
+           (cap-act (if (res/some-p slot-opt) 1 0))
+           (slot-eq (if (and (res/some-p slot-opt) (fx= (res/some-val slot-opt) cap-slot-epoch)) 1 0))
+           (anc-ok (if (and (radio-active-ok-p r) (not (hci/bleconnctrl-disconnected c))) 1 0))
+           (boot-ok (if (wla/os-wl-valid-id-p (bledradiostate-boot-id r)) 1 0))
+           (att-ok (if (wla/os-wl-valid-id-p (bledradiostate-att-gen r)) 1 0))
+           (conn-eq (if (fx= (gatt/gattclientstate-conn-gen gt) (hci/bleconnctrl-conn-gen c)) 1 0))
+           (sec-ok (if (fx> live-sec 0) 1 0))
+           (db-eq (if (and (gatt/gattclientstate-db-verified gt)
+                           (fx= (gatt/gattclientstate-db-gen gt) (bledradiostate-boot-db-gen r)))
+                    1 0))
+           (own-ok (if (wla/os-wl-valid-id-p owner-dom) 1 0))
+           (gen-ok (if (wla/os-wl-valid-id-p owner-gen) 1 0))
+           (ltk-ok (if (null ls) nil (lesc/blelescsession-ltk-ready ls)))
+           (enc-lnk (if (and (fx> live-sec 0) ltk-ok) 1 0))
+           (enc-ks (if ltk-ok 16 0))
+           (lnk-sec
+             (cond
+               ((null ls) 0)
+               ((and (lesc/blelescsession-ltk-ready ls)
+                     (lesc/blelescsession-consent-confirmed ls))
+                4)
+               (t 0)))
+           (svc-ok (if (handle-discovered-p gt target-h) 1 0))
+           (rfk (if (fx= (bled-radio-state r) (abi/WL-RADIO-ACTIVE)) 0 1))
+           (q (if (abi/scanpubcommit-quarantined (bledradiostate-pub-word r)) 1 0)))
+      (wla/os-wl-ble-att-ok
+        1 cap-act anc-ok boot-ok att-ok conn-eq sec-ok db-eq own-ok gen-ok slot-eq
+        (if (lane-b-app-op-allowed-p (byte att-pdu 0)) 1 0)
+        now-ms cap-lease-exp-ms enc-lnk enc-ks lnk-sec 4
+        (att-pdu-op-bit att-pdu) 3 svc-ok
+        (gatt/gattclientstate-mtu gt) (gatt/GATT-MTU-MAX)
+        eff-used (len att-pdu) (gatt/gattclientstate-byte-quota gt)
+        (acc/CLS-PUBLIC) (acc/CLS-PUBLIC) (acc/SINK-NET-EXTERNAL) rfk q)))
+
+  ;; Seal an allowlisted Lane B-App ATT op (0x0A/0x0C/0x12) via Root 16 with per-fragment SHA-256 tickets.
+  (def bled-seal-att-op ((r BledRadioState) (cap-slot-id i64) (cap-slot-epoch i64)
+                         (cap-lease-exp-ms i64) (now-ms i64) (owner-dom i64) (owner-gen i64)
+                         (att-pdu str) (acl-mps i64))
+      -> (res/Result (pair BledRadioState (pair abi/AttSealedOp (list abi/WlTxTicket))) str)
+    (let* ((h (bledradiostate-hci r))
+           (c (hci/blehcistate-ctrl h))
+           (gt (bledradiostate-gatt r))
+           (live-sec (abi/wl-ble-live-sec-gen (hci/blehcistate-hw h)))
+           (op-id (bledradiostate-next-op-id r))
+           (slot-ep-opt (res/map-get-opt (bledradiostate-cap-slot-epochs r) cap-slot-id)))
+      (cond
+        ((not (radio-active-ok-p r))
+         (res/Err (sys/os-err "ERR_STATE" "radio not ACTIVE")))
+        ((fx> (bledradiostate-active-op-id r) 0)
+         (res/Err (sys/os-err "ERR_STATE" "another sealed ATT op is already in progress")))
+        ((fx<= live-sec 0)
+         (res/Err (sys/os-err "ERR_RIGHTS" "ATT operation denied at sec-gen == 0")))
+        ((or (abi/bletxgateword-tx-fenced (hci/blehcistate-tx-gate h))
+             (abi/bletxgateword-tx-exhausted (hci/blehcistate-tx-gate h)))
+         (res/Err (sys/os-err "ERR_STATE" "BLE TX gate fenced or exhausted")))
+        ((or (null gt)
+             (gatt/gattclientstate-fenced gt)
+             (gatt/gattclientstate-disconnect-required gt)
+             (not (gatt/gattclientstate-db-verified gt)))
+         (res/Err (sys/os-err "ERR_STATE" "GATT database not Robust-Caching verified")))
+        ((or (not (wla/os-wl-valid-ts-p now-ms))
+             (not (wla/os-wl-valid-ts-p cap-lease-exp-ms))
+             (fx< now-ms 1) (not (fx< now-ms cap-lease-exp-ms)))
+         (res/Err (sys/os-err "ERR_STALE" "BlePeerCap lease expired or invalid")))
+        ((or (not (res/some-p slot-ep-opt))
+             (not (fx= (res/some-val slot-ep-opt) cap-slot-epoch)))
+         (res/Err (sys/os-err "ERR_STALE" "BlePeerCap slot epoch mismatch")))
+        ((or (not (wla/os-wl-valid-id-p owner-dom)) (not (wla/os-wl-valid-id-p owner-gen)))
+         (res/Err (sys/os-err "ERR_ARG" "invalid owner-dom or owner-gen")))
+        ((fx>= op-id (abi/WL-ACC-MAX-ID))
+         (res/Err (sys/os-err "ERR_LIMIT" "BLE op-id exhausted")))
+        ((or (fx< (len att-pdu) 1) (fx> (len att-pdu) (gatt/gattclientstate-mtu gt)))
+         (res/Err (sys/os-err "ERR_SIZE" "ATT PDU length out of negotiated MTU range")))
+        ((not (lane-b-app-op-allowed-p (byte att-pdu 0)))
+         (res/Err (sys/os-err "ERR_RIGHTS" "ATT opcode forbidden on Lane B-App")))
+        (t
+         (let* ((g-used (gatt/gattclientstate-bytes-used gt))
+                (s-used (bledradiostate-sealed-bytes-used r))
+                (eff-used (if (fx> s-used g-used) s-used g-used)))
+           (match (reserve-gatt-att-op gt att-pdu)
+             ((res/Err e) (res/Err e))
+             ((res/Ok g-pr)
+              (let ((gt2 (car g-pr))
+                    (target-h (cdr g-pr)))
+                (cond
+                  ((ctrl-handle-protected-p gt target-h)
+                   (res/Err (sys/os-err "ERR_RIGHTS" "Lane B-App cannot target 0x1801 control handle")))
+                  ((not (check-root16-att r gt cap-slot-id cap-slot-epoch cap-lease-exp-ms
+                                          now-ms owner-dom owner-gen att-pdu target-h eff-used))
+                   (res/Err (sys/os-err "ERR_RIGHTS" "Root 16 os-wl-ble-att-ok denied ATT op")))
+                  (t
+                   (match (gatt/gatt-fragment-l2cap (gatt/L2CAP-CID-ATT) att-pdu acl-mps)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok frags)
+                      (let* ((conn-gen (hci/bleconnctrl-conn-gen c))
+                             (total-frags (length frags))
+                             (sealed (abi/make-attsealedop
+                                       op-id (bledradiostate-boot-id r) (bledradiostate-radio-id r)
+                                       (bledradiostate-att-gen r) (bledradiostate-rf-power-epoch r)
+                                       conn-gen live-sec cap-slot-id cap-slot-epoch cap-lease-exp-ms
+                                       (gatt/gattclientstate-db-gen gt2) owner-dom owner-gen
+                                       (len att-pdu) total-frags))
+                             (tickets (build-att-tickets r op-id conn-gen live-sec frags nil))
+                             (r2 (with-active-op-digests
+                                   (with-conn-fields
+                                     r (bledradiostate-boot-db-gen r) (bledradiostate-last-drain-epoch r)
+                                     h (bledradiostate-lesc r) gt2
+                                     (bledradiostate-next-expected-sdu-seq r) (fx+ op-id 1)
+                                     op-id 0 total-frags cap-slot-id cap-slot-epoch
+                                     (fx+ eff-used (len att-pdu))
+                                     (bledradiostate-used-tx-tickets r)
+                                     (bledradiostate-subscribed-handles r)
+                                     (log-append (bledradiostate-hw-tx-log r) "ATT-SEAL-OP"))
+                                   (ticket-digests tickets nil))))
+                        (res/Ok (cons r2 (cons sealed tickets))))))))))))))))
+
+  ;; Post one sealed ATT fragment in strict one-use (op-id, frag-idx) order; fence on ANY frag>=1 failure.
+  (def bled-post-att-fragment ((r BledRadioState) (ticket abi/WlTxTicket) (fail-mid-acl bool))
+      -> (pair BledRadioState (res/Result bool str))
+    (let* ((h (bledradiostate-hci r))
+           (c (hci/blehcistate-ctrl h))
+           (gt (bledradiostate-gatt r))
+           (live-sec (abi/wl-ble-live-sec-gen (hci/blehcistate-hw h)))
+           (op-id (abi/wltxticket-op-id ticket))
+           (f-idx (abi/wltxticket-frag-idx ticket))
+           (t-frags (abi/wltxticket-total-frags ticket))
+           (tkey (ticket-key op-id f-idx))
+           (cap-sid (bledradiostate-active-op-cap-slot-id r))
+           (cap-sep (bledradiostate-active-op-cap-slot-epoch r))
+           (live-sep-opt (res/map-get-opt (bledradiostate-cap-slot-epochs r) cap-sid))
+           (exp-digs (bledradiostate-active-op-frag-digests r))
+           (sdu-seq (bledradiostate-next-expected-sdu-seq r)))
+      (cond
+        ((not (radio-active-ok-p r))
+         (cons r (res/Err (sys/os-err "ERR_STATE" "radio not ACTIVE"))))
+        ((or (not (fx= (abi/wltxticket-boot-id ticket) (bledradiostate-boot-id r)))
+             (not (fx= (abi/wltxticket-radio-id ticket) (bledradiostate-radio-id r)))
+             (not (fx= (abi/wltxticket-att-gen ticket) (bledradiostate-att-gen r)))
+             (not (fx= (abi/wltxticket-rf-ep ticket) (bledradiostate-rf-power-epoch r)))
+             (not (fx= (abi/wltxticket-reset-inc ticket) (bledradiostate-reset-inc r)))
+             (not (fx= (abi/wltxticket-link-gen ticket) (hci/bleconnctrl-conn-gen c)))
+             (not (fx= (abi/wltxticket-tx-phase ticket) (hci/BLE-LANE-B-APP-ATT)))
+             (not (fx= (abi/wltxticket-ep-or-q ticket) (hci/BLE-CID-ATT)))
+             (not (fx= (abi/wltxticket-op-kind ticket) 1))
+             (not (fx= (abi/wltxticket-sec-gen ticket) live-sec))
+             (not (fx= (len (abi/wltxticket-bytes-sha256 ticket)) 32))
+             (bytes-all-zero-p (abi/wltxticket-bytes-sha256 ticket)))
+         (cons r (res/Err (sys/os-err "ERR_STALE" "ATT WlTxTicket binding or digest mismatch"))))
+        ((res/some-p (res/map-get-opt (bledradiostate-used-tx-tickets r) tkey))
+         (cons r (res/Err (sys/os-err "ERR_ONESHOT" "ATT WlTxTicket already used"))))
+        ((or (fx<= (bledradiostate-active-op-id r) 0)
+             (not (fx= op-id (bledradiostate-active-op-id r)))
+             (not (fx= f-idx (bledradiostate-next-frag-idx r)))
+             (not (fx= t-frags (bledradiostate-active-op-total-frags r))))
+         (cons r (res/Err (sys/os-err "ERR_STALE" "ATT fragment order or op-id mismatch"))))
+        ((or (null exp-digs)
+             (not (equal (abi/wltxticket-bytes-sha256 ticket) (car exp-digs))))
+         (cons r (res/Err (sys/os-err "ERR_STALE" "ATT WlTxTicket digest does not match sealed fragment"))))
+        ((or (not (res/some-p live-sep-opt))
+             (not (fx= (res/some-val live-sep-opt) cap-sep)))
+         (let ((r-out (if (fx>= f-idx 1)
+                        (fence-radio-conn r h gt sdu-seq "ATT-FRAG-CAP-STALE-FENCED")
+                        r)))
+           (cons r-out (res/Err (sys/os-err "ERR_STALE" "BlePeerCap slot epoch changed before post")))))
+        (t
+         (match (hci/ble-hci-tx-lane-admit h (hci/BLE-LANE-B-APP-ATT)
+                                           (hci/BLE-CID-ATT) live-sec)
+           ((res/Err e)
+            (let ((r-out (if (fx>= f-idx 1)
+                           (fence-radio-conn r h gt sdu-seq "ATT-FRAG-MID-FAIL-FENCED")
+                           r)))
+              (cons r-out (res/Err e))))
+           ((res/Ok h-admitted)
+            (let ((used2 (put (bledradiostate-used-tx-tickets r) tkey t)))
+              (if fail-mid-acl
+                (let* ((h-f (hci/ble-hci-fence-handle h-admitted))
+                       (h-done (match (hci/ble-hci-tx-complete h-f)
+                                 ((res/Ok hx) hx)
+                                 ((res/Err _) h-f)))
+                       (gt2 (if (null gt) nil (gatt/gatt-on-timeout gt)))
+                       (r2 (with-conn-fields
+                             r (bledradiostate-boot-db-gen r) (bledradiostate-last-drain-epoch r)
+                             h-done nil gt2 sdu-seq
+                             (bledradiostate-next-op-id r) 0 0 0 0 0
+                             (bledradiostate-sealed-bytes-used r) used2 nil
+                             (log-append (bledradiostate-hw-tx-log r)
+                                         "ATT-FRAG-PARTIAL-ABORT-FENCED"))))
+                  (cons r2 (res/Err "ERR_IO: att_partial_acl_abort_fenced")))
+                (match (hci/ble-hci-tx-complete h-admitted)
+                  ((res/Err e)
+                   (let ((r-out (if (fx>= f-idx 1)
+                                  (fence-radio-conn r h-admitted gt sdu-seq "ATT-FRAG-COMPLETE-FENCED")
+                                  r)))
+                     (cons r-out (res/Err e))))
+                  ((res/Ok h-done)
+                   (let* ((next-f (fx+ f-idx 1))
+                          (done-p (fx>= next-f t-frags))
+                          (r2 (with-active-op-digests
+                                (with-conn-fields
+                                  r (bledradiostate-boot-db-gen r) (bledradiostate-last-drain-epoch r)
+                                  h-done (bledradiostate-lesc r) gt sdu-seq
+                                  (bledradiostate-next-op-id r)
+                                  (if done-p 0 op-id) (if done-p 0 next-f)
+                                  (if done-p 0 t-frags) (if done-p 0 cap-sid) (if done-p 0 cap-sep)
+                                  (bledradiostate-sealed-bytes-used r) used2
+                                  (bledradiostate-subscribed-handles r)
+                                  (log-append (bledradiostate-hw-tx-log r) "ATT-FRAG-POSTED"))
+                                (if done-p nil (cdr exp-digs)))))
+                     (cons r2 (res/Ok t)))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 10. In-Order SDU Consumption, 0x12 DB Out of Sync, Service Changed & Lane C
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff a broker-level ATT response PDU matches pending-att-opcode and negotiated MTU.
+  (def- att-rsp-matches-pending-p ((gt (? gatt/GattClientState)) (pend-op i64) (payload str)) -> bool
+    (let* ((plen (len payload))
+           (op (byte payload 0))
+           (exp-rsp (hci/ble-hci-expected-att-rsp-opcode pend-op))
+           (mtu-ok (if (null gt) (fx<= plen (gatt/GATT-MTU-MAX))
+                       (fx<= plen (gatt/gattclientstate-mtu gt)))))
+      (and mtu-ok
+           (if (fx= op (hci/ATT-OP-ERROR-RSP))
+             (and (fx= plen 5) (fx= (byte payload 1) pend-op))
+             (and (fx> exp-rsp 0) (fx= op exp-rsp))))))
+
+  ;; Handle an inbound ATT response SDU, checking 0x12 DB Out of Sync and pending opcode on every response.
+  (def- consume-att-rsp ((r BledRadioState) (comp abi/WlRxCompletion) (payload str))
+      -> (pair BledRadioState (res/Result str str))
+    (let* ((h (bledradiostate-hci r))
+           (c (hci/blehcistate-ctrl h))
+           (gt (bledradiostate-gatt r))
+           (cur-seq (bledradiostate-next-expected-sdu-seq r))
+           (next-seq (fx+ cur-seq 1)))
+      (cond
+        ((not (hci/bleconnctrl-att-req-pending c))
+         (cons (fence-radio-conn r h gt cur-seq "ATT-RSP-UNSOLICITED-FENCED")
+               (res/Err (sys/os-err "ERR_STALE" "unsolicited ATT response with no request pending"))))
+        ((not (fx= (abi/wlrxcompletion-att-req-gen comp) (hci/bleconnctrl-live-att-req-gen c)))
+         (cons (fence-radio-conn r h gt cur-seq "ATT-RSP-REQ-GEN-FENCED")
+               (res/Err (sys/os-err "ERR_STALE" "ATT response att-req-gen mismatch"))))
+        (t
+         (let ((h2 (hci-clear-att-pending h)))
+           (cond
+             ((att-db-out-of-sync-p payload)
+              (let* ((gt-f (if (null gt) nil (car (gatt/gatt-on-att-response gt payload))))
+                     (new-db (next-boot-db-gen (bledradiostate-boot-db-gen r) gt-f))
+                     (r-f (with-conn-fields
+                            r new-db (bledradiostate-last-drain-epoch r)
+                            (hci/ble-hci-fence-handle h2) nil gt-f
+                            next-seq (bledradiostate-next-op-id r)
+                            0 0 0 0 0 (bledradiostate-sealed-bytes-used r)
+                            (bledradiostate-used-tx-tickets r) nil
+                            (log-append (bledradiostate-hw-tx-log r) "ATT-DB-OUT-OF-SYNC-FENCED"))))
+                (cons r-f (res/Err "ERR_STALE: att_db_out_of_sync_fenced"))))
+             ((and (not (null gt)) (gatt/gattclientstate-op-pending gt))
+              (let* ((pr (gatt/gatt-on-att-response gt payload))
+                     (gt2 (car pr)))
+                (match (cdr pr)
+                  ((res/Err e)
+                   (cons (fence-radio-conn r h2 gt2 next-seq "ATT-RSP-ERR-FENCED") (res/Err e)))
+                  ((res/Ok val)
+                   (let ((r2 (with-conn-fields
+                               r (bledradiostate-boot-db-gen r) (bledradiostate-last-drain-epoch r)
+                               h2 (bledradiostate-lesc r) gt2 next-seq (bledradiostate-next-op-id r)
+                               (bledradiostate-active-op-id r) (bledradiostate-next-frag-idx r)
+                               (bledradiostate-active-op-total-frags r)
+                               (bledradiostate-active-op-cap-slot-id r)
+                               (bledradiostate-active-op-cap-slot-epoch r)
+                               (bledradiostate-sealed-bytes-used r)
+                               (bledradiostate-used-tx-tickets r)
+                               (bledradiostate-subscribed-handles r)
+                               (log-append (bledradiostate-hw-tx-log r) "ATT-RSP-OK"))))
+                     (cons r2 (res/Ok val)))))))
+             ((not (att-rsp-matches-pending-p gt (hci/bleconnctrl-pending-att-opcode c) payload))
+              (cons (fence-radio-conn r h2 gt next-seq "ATT-RSP-MISMATCH-FENCED")
+                    (res/Err "ERR_NET_PROTO: att_rsp_opcode_or_mtu_mismatch_fenced")))
+             (t
+              (let ((r2 (with-conn-fields
+                          r (bledradiostate-boot-db-gen r) (bledradiostate-last-drain-epoch r)
+                          h2 (bledradiostate-lesc r) gt next-seq (bledradiostate-next-op-id r)
+                          (bledradiostate-active-op-id r) (bledradiostate-next-frag-idx r)
+                          (bledradiostate-active-op-total-frags r)
+                          (bledradiostate-active-op-cap-slot-id r)
+                          (bledradiostate-active-op-cap-slot-epoch r)
+                          (bledradiostate-sealed-bytes-used r)
+                          (bledradiostate-used-tx-tickets r)
+                          (bledradiostate-subscribed-handles r)
+                          (log-append (bledradiostate-hw-tx-log r) "ATT-RSP-OK"))))
+                (cons r2 (res/Ok payload))))))))))
+
+  ;; Handle an inbound ATT SDU: responses, Service Changed, subscribed 0x1B/0x1D, or Lane C replies.
+  (def- consume-att-sdu ((r BledRadioState) (comp abi/WlRxCompletion) (live-sec i64))
+      -> (pair BledRadioState (res/Result str str))
+    (let* ((payload (abi/wlrxcompletion-payload comp))
+           (h (bledradiostate-hci r))
+           (gt (bledradiostate-gatt r))
+           (next-seq (fx+ (bledradiostate-next-expected-sdu-seq r) 1)))
+      (if (fx< (len payload) 1)
+        (cons r (res/Err (sys/os-err "ERR_SIZE" "empty ATT SDU payload")))
+        (let ((op (byte payload 0)))
+          (cond
+            ((att-rsp-op-p op)
+             (consume-att-rsp r comp payload))
+            ((service-changed-ind-p gt payload)
+             (let* ((gt-f (if (null gt) nil (gatt/gatt-on-service-changed-ind gt payload)))
+                    (new-db (next-boot-db-gen (bledradiostate-boot-db-gen r) gt-f))
+                    (r-f (with-conn-fields
+                           r new-db (bledradiostate-last-drain-epoch r)
+                           (hci/ble-hci-fence-handle h) nil gt-f
+                           next-seq (bledradiostate-next-op-id r)
+                           0 0 0 0 0 (bledradiostate-sealed-bytes-used r)
+                           (bledradiostate-used-tx-tickets r) nil
+                           (log-append (bledradiostate-hw-tx-log r) "SVC-CHANGED-DISCONNECT-FENCED"))))
+               (cons r-f (res/Ok "DISCONNECT:service_changed"))))
+            ((fx= op (hci/ATT-OP-HANDLE-VALUE-NTF))
+             (if (or (fx< (len payload) 3) (null gt)
+                     (not (gatt/gattclientstate-db-verified gt))
+                     (not (handle-in-list-p (bledradiostate-subscribed-handles r)
+                                            (read-u16-le payload 1))))
+               (cons r (res/Err (sys/os-err "ERR_RIGHTS" "unsubscribed or unverified ATT notification")))
+               (let ((r2 (with-conn-fields
+                           r (bledradiostate-boot-db-gen r) (bledradiostate-last-drain-epoch r)
+                           h (bledradiostate-lesc r) gt next-seq (bledradiostate-next-op-id r)
+                           (bledradiostate-active-op-id r) (bledradiostate-next-frag-idx r)
+                           (bledradiostate-active-op-total-frags r)
+                           (bledradiostate-active-op-cap-slot-id r)
+                           (bledradiostate-active-op-cap-slot-epoch r)
+                           (bledradiostate-sealed-bytes-used r)
+                           (bledradiostate-used-tx-tickets r)
+                           (bledradiostate-subscribed-handles r)
+                           (log-append (bledradiostate-hw-tx-log r) "ATT-NTF-RX"))))
+                 (cons r2 (res/Ok payload)))))
+            ((fx= op (hci/ATT-OP-HANDLE-VALUE-IND))
+             (if (or (fx< (len payload) 3) (null gt)
+                     (not (gatt/gattclientstate-db-verified gt))
+                     (not (handle-in-list-p (bledradiostate-subscribed-handles r)
+                                            (read-u16-le payload 1))))
+               (cons r (res/Err (sys/os-err "ERR_RIGHTS" "unclassified or unsubscribed ATT indication")))
+               (match (gatt/gatt-lane-c-on-peer-att gt payload)
+                 ((res/Err e) (cons r (res/Err e)))
+                 ((res/Ok reply)
+                  (match (hci-admit-and-complete h (hci/BLE-LANE-C-CTRL-REPLY)
+                                                 (hci/BLE-CID-ATT) live-sec)
+                    ((res/Err e) (cons r (res/Err e)))
+                    ((res/Ok h2)
+                     (let ((r2 (with-conn-fields
+                                 r (bledradiostate-boot-db-gen r) (bledradiostate-last-drain-epoch r)
+                                 h2 (bledradiostate-lesc r) gt next-seq (bledradiostate-next-op-id r)
+                                 (bledradiostate-active-op-id r) (bledradiostate-next-frag-idx r)
+                                 (bledradiostate-active-op-total-frags r)
+                                 (bledradiostate-active-op-cap-slot-id r)
+                                 (bledradiostate-active-op-cap-slot-epoch r)
+                                 (bledradiostate-sealed-bytes-used r)
+                                 (bledradiostate-used-tx-tickets r)
+                                 (bledradiostate-subscribed-handles r)
+                                 (log-append (bledradiostate-hw-tx-log r) "LANE-C-IND-CFM"))))
+                       (cons r2 (res/Ok reply)))))))))
+            ((null gt)
+             (cons r (res/Err (sys/os-err "ERR_STATE" "no GATT client state for peer ATT PDU"))))
+            (t
+             (match (gatt/gatt-lane-c-on-peer-att gt payload)
+               ((res/Err e) (cons r (res/Err e)))
+               ((res/Ok reply)
+                (match (hci-admit-and-complete h (hci/BLE-LANE-C-CTRL-REPLY)
+                                               (hci/BLE-CID-ATT) live-sec)
+                  ((res/Err e) (cons r (res/Err e)))
+                  ((res/Ok h2)
+                   (let ((r2 (with-conn-fields
+                               r (bledradiostate-boot-db-gen r) (bledradiostate-last-drain-epoch r)
+                               h2 (bledradiostate-lesc r) gt next-seq (bledradiostate-next-op-id r)
+                               (bledradiostate-active-op-id r) (bledradiostate-next-frag-idx r)
+                               (bledradiostate-active-op-total-frags r)
+                               (bledradiostate-active-op-cap-slot-id r)
+                               (bledradiostate-active-op-cap-slot-epoch r)
+                               (bledradiostate-sealed-bytes-used r)
+                               (bledradiostate-used-tx-tickets r)
+                               (bledradiostate-subscribed-handles r)
+                               (log-append (bledradiostate-hw-tx-log r) "LANE-C-ATT-REPLY"))))
+                     (cons r2 (res/Ok reply)))))))))))))
+
+  ;; Handle an inbound CID 5 LE Signaling SDU via Lane C (or Lane A pre-enc) without touching att-req-pending.
+  (def- consume-sig-sdu ((r BledRadioState) (payload str) (live-sec i64))
+      -> (pair BledRadioState (res/Result str str))
+    (let* ((h (bledradiostate-hci r))
+           (next-seq (fx+ (bledradiostate-next-expected-sdu-seq r) 1))
+           (lane (if (fx> live-sec 0) (hci/BLE-LANE-C-CTRL-REPLY) (hci/BLE-LANE-A-PRE-ENC))))
+      (match (gatt/gatt-lane-c-on-l2cap-sig payload)
+        ((res/Err e) (cons r (res/Err e)))
+        ((res/Ok reply)
+         (match (hci-admit-and-complete h lane (hci/BLE-CID-SIGNALING) live-sec)
+           ((res/Err e) (cons r (res/Err e)))
+           ((res/Ok h2)
+            (let ((r2 (with-conn-fields
+                        r (bledradiostate-boot-db-gen r) (bledradiostate-last-drain-epoch r)
+                        h2 (bledradiostate-lesc r) (bledradiostate-gatt r)
+                        next-seq (bledradiostate-next-op-id r)
+                        (bledradiostate-active-op-id r) (bledradiostate-next-frag-idx r)
+                        (bledradiostate-active-op-total-frags r)
+                        (bledradiostate-active-op-cap-slot-id r)
+                        (bledradiostate-active-op-cap-slot-epoch r)
+                        (bledradiostate-sealed-bytes-used r)
+                        (bledradiostate-used-tx-tickets r)
+                        (bledradiostate-subscribed-handles r)
+                        (log-append (bledradiostate-hw-tx-log r) "LANE-C-SIG-REPLY"))))
+              (cons r2 (res/Ok reply)))))))))
+
+  ;; Consume one complete SDU in strict sdu-seq order, ALWAYS returning committed (possibly fenced) state.
+  (def bled-consume-sdu ((r BledRadioState) (drv-comp abi/WlRxCompletion))
+      -> (pair BledRadioState (res/Result str str))
+    (let* ((h (bledradiostate-hci r))
+           (hw (hci/blehcistate-hw h))
+           (c (hci/blehcistate-ctrl h))
+           (live-sec (abi/wl-ble-live-sec-gen hw))
+           (cid (abi/wlrxcompletion-cid drv-comp))
+           (expected-seq (bledradiostate-next-expected-sdu-seq r)))
+      (cond
+        ((not (radio-active-ok-p r))
+         (cons r (res/Err (sys/os-err "ERR_STATE" "radio not ACTIVE"))))
+        ((or (abi/blehandleword-fencing hw)
+             (abi/blehandleword-seq-exhausted hw)
+             (hci/bleconnctrl-disconnected c)
+             (fx<= (hci/bleconnctrl-conn-gen c) 0))
+         (cons r (res/Err (sys/os-err "ERR_STATE" "BLE connection fenced or disconnected"))))
+        ((or (not (fx= (abi/wlrxcompletion-boot-id drv-comp) (bledradiostate-boot-id r)))
+             (not (fx= (abi/wlrxcompletion-radio-id drv-comp) (bledradiostate-radio-id r)))
+             (not (fx= (abi/wlrxcompletion-att-gen drv-comp) (bledradiostate-att-gen r)))
+             (not (fx= (abi/wlrxcompletion-rf-ep drv-comp) (bledradiostate-rf-power-epoch r))))
+         (cons r (res/Err (sys/os-err "ERR_STALE" "SDU radio identity or rf-power-epoch mismatch"))))
+        ((or (not (fx= (abi/wlrxcompletion-conn-gen drv-comp) (hci/bleconnctrl-conn-gen c)))
+             (not (fx= (abi/wlrxcompletion-sec-gen drv-comp) live-sec)))
+         (cons r (res/Err (sys/os-err "ERR_STALE" "SDU conn-gen or sec-gen mismatch"))))
+        ((not (fx= (abi/wlrxcompletion-sdu-seq drv-comp) expected-seq))
+         (cons (fence-radio-conn r h (bledradiostate-gatt r) expected-seq "SDU-SEQ-GAP-FENCED")
+               (res/Err "ERR_STALE: sdu_seq_out_of_order_fenced")))
+        ((fx= cid (hci/BLE-CID-ATT))
+         (if (fx<= live-sec 0)
+           (cons (fence-radio-conn r h (bledradiostate-gatt r) expected-seq "PRE-ENC-ATT-FENCED")
+                 (res/Err (sys/os-err "ERR_RIGHTS" "pre-encryption ATT SDU dropped")))
+           (consume-att-sdu r drv-comp live-sec)))
+        ((fx= cid (hci/BLE-CID-SIGNALING))
+         (consume-sig-sdu r (abi/wlrxcompletion-payload drv-comp) live-sec))
+        ((fx= cid (hci/BLE-CID-SMP))
+         (let ((plen (len (abi/wlrxcompletion-payload drv-comp))))
+           (if (or (fx< plen 1) (fx> plen 65))
+             (cons (fence-radio-conn r h (bledradiostate-gatt r) expected-seq "SMP-SDU-LEN-FENCED")
+                   (res/Err (sys/os-err "ERR_SIZE" "SMP SDU payload length must be in 1..65 bytes")))
+             (let ((r2 (with-conn-fields
+                         r (bledradiostate-boot-db-gen r) (bledradiostate-last-drain-epoch r)
+                         h (bledradiostate-lesc r) (bledradiostate-gatt r)
+                         (fx+ expected-seq 1) (bledradiostate-next-op-id r)
+                         (bledradiostate-active-op-id r) (bledradiostate-next-frag-idx r)
+                         (bledradiostate-active-op-total-frags r)
+                         (bledradiostate-active-op-cap-slot-id r)
+                         (bledradiostate-active-op-cap-slot-epoch r)
+                         (bledradiostate-sealed-bytes-used r)
+                         (bledradiostate-used-tx-tickets r)
+                         (bledradiostate-subscribed-handles r)
+                         (log-append (bledradiostate-hw-tx-log r) "SMP-SDU-RX"))))
+               (cons r2 (res/Ok (abi/wlrxcompletion-payload drv-comp)))))))
+        (t
+         (cons r (res/Err (sys/os-err "ERR_NET_PROTO" "disallowed BLE L2CAP CID")))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 11. Two-Phase One-Way Terminal RFKILL
+  ;; ---------------------------------------------------------------------------
+
+  ;; Phase 1 terminal RFKILL: GATE_CLOSED | GATE_DEAD, teardown scheduled, HCI/TX fenced, commit PENDING (0).
+  (def bled-rfkill-terminal ((r BledRadioState)) -> BledRadioState
+    (let* ((pw (bledradiostate-pub-word r))
+           (g (bledradiostate-gate r))
+           (pw2 (abi/make-scanpubcommit
+                  (abi/scanpubcommit-quarantined pw) t t t
+                  (abi/scanpubcommit-seq-exhausted pw)
+                  (abi/scanpubcommit-pub-seq pw)))
+           (g2 (abi/make-radiogateword
+                 t (abi/radiogateword-pending-closes g) t
+                 (abi/WL-GATE-EPOCH-MAX) (abi/radiogateword-active-cuts g)))
+           (h2 (hci/ble-hci-fence-handle (bledradiostate-hci r)))
+           (gt (bledradiostate-gatt r))
+           (gt2 (if (null gt) nil (gatt/gatt-on-timeout gt))))
+      (make-bledradiostate
+        (bledradiostate-boot-id r) (bledradiostate-radio-id r) (bledradiostate-att-gen r)
+        (bledradiostate-qual-flags r) (bledradiostate-reset-inc r)
+        (bledradiostate-rf-power-epoch r) nil pw2 g2 (bledradiostate-g-ack r)
+        (bledradiostate-term-commit-word r) t (bledradiostate-containment-failed r)
+        (fx+ (bledradiostate-state-rev r) 1)
+        (bledradiostate-boot-db-gen r) (bledradiostate-last-drain-epoch r)
+        h2 nil gt2
+        (bledradiostate-next-expected-sdu-seq r) (bledradiostate-next-op-id r)
+        0 0 0 0 0 nil (bledradiostate-sealed-bytes-used r)
+        (bledradiostate-used-tx-tickets r) nil
+        (bledradiostate-cap-slot-epochs r)
+        (log-append (bledradiostate-hw-tx-log r) "RFKILL-TERMINAL-PENDING"))))
+
+  ;; Phase 2 terminal finalize: commit 1 (CONFIRMED_RETIRED) iff active-tx-submits == 0 && drain-ok, else 2.
+  (def bled-finalize-terminal ((r BledRadioState) (drain-ok bool)) -> BledRadioState
+    (if (not (fx= (bledradiostate-term-commit-word r) (BLED-TERM-PENDING)))
+      r
+      (let* ((h (bledradiostate-hci r))
+             (submits (abi/bletxgateword-active-tx-submits (hci/blehcistate-tx-gate h)))
+             (clean-p (and (abi/radiogateword-gate-dead (bledradiostate-gate r))
+                           (bledradiostate-term-teardown-sched r)
+                           (fx= submits 0)
+                           drain-ok))
+             (tw2 (if clean-p (BLED-TERM-CONFIRMED-RETIRED) (BLED-TERM-FAILED-CONTAINMENT)))
+             (cf2 (if clean-p (bledradiostate-containment-failed r) t))
+             (pw (bledradiostate-pub-word r))
+             (g (bledradiostate-gate r))
+             (pw2 (if clean-p
+                    pw
+                    (abi/make-scanpubcommit
+                      (abi/scanpubcommit-quarantined pw) t t t
+                      (abi/scanpubcommit-seq-exhausted pw)
+                      (abi/scanpubcommit-pub-seq pw))))
+             (g2 (if clean-p
+                   g
+                   (abi/make-radiogateword
+                     t (abi/radiogateword-pending-closes g) t
+                     (abi/WL-GATE-EPOCH-MAX) (abi/radiogateword-active-cuts g))))
+             (h2 (if clean-p h (hci/ble-hci-fence-handle h)))
+             (gt (bledradiostate-gatt r))
+             (gt2
+               (cond
+                 ((null gt) nil)
+                 ((gatt/gattclientstate-fenced gt) gt)
+                 (t (gatt/gatt-on-timeout gt))))
+             (tag (if clean-p "RFKILL-TERMINAL-CONFIRMED-RETIRED"
+                              "RFKILL-TERMINAL-FAILED-CONTAINMENT")))
+        (make-bledradiostate
+          (bledradiostate-boot-id r) (bledradiostate-radio-id r) (bledradiostate-att-gen r)
+          (bledradiostate-qual-flags r) (bledradiostate-reset-inc r)
+          (bledradiostate-rf-power-epoch r) nil pw2 g2 (bledradiostate-g-ack r)
+          tw2 t cf2
+          (fx+ (bledradiostate-state-rev r) 1)
+          (bledradiostate-boot-db-gen r) (bledradiostate-last-drain-epoch r)
+          h2 nil gt2
+          (bledradiostate-next-expected-sdu-seq r) (bledradiostate-next-op-id r)
+          0 0 0 0 0 nil (bledradiostate-sealed-bytes-used r)
+          (bledradiostate-used-tx-tickets r) nil
+          (bledradiostate-cap-slot-epochs r)
+          (log-append (bledradiostate-hw-tx-log r) tag))))))

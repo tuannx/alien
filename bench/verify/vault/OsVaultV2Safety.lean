@@ -1,7 +1,7 @@
 -- @alien-proof: extracted
 /-
   OsVaultV2Safety: universal Lean 4.36.0 safety theorems (V2_1..V2_17) of the AlienKey v2
-  decision kernel (lib/os_vault_v2_access.aln), proved directly over the `_typed` companions
+  decision kernel (lib/os/vault_v2_access.aln), proved directly over the `_typed` companions
   of the mechanically extracted OsVaultV2Extracted:
     - V2_1  : Confined import rejects non-dom19, locked, ineligible kinds, delegable=1, capacity/quota overflow, or bad receipt.
     - V2_2  : Backup export forbids plaintext, non-exportable inclusion, non-TCB key entry, or missing op=256 receipt.

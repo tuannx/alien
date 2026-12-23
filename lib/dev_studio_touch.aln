@@ -1,0 +1,1845 @@
+;;; lib/dev_studio_touch.aln -- Pure-Alien Touch UI interactive hot-reload runtime.
+;;; Combines touch.inc_compile (incremental AMBC + AMDP + single-def MIR lowering),
+;;; touch.fe MIR-Mob evaluation (pvec-backed, tail-call safe, canonical Event ABI),
+;;; touch.layout integer flexbox/scroll/virtual-list layout, touch.anim 120Hz springs,
+;;; recursive schema-provenant DevStateDiff migration, clipped hit-testing, and RGBA capture.
+;;; 100% pure (--caps none --strict-types), zero !dyn.
+
+(module dev_studio_touch
+  (import result :as res)
+  (import touch.proto_ids :as p)
+  (import touch.ui :as ui)
+  (import touch.layout :as lay)
+  (import touch.anim :as anim)
+  (import touch.fe :as fe)
+  (import touch.inc_compile :as ic)
+  (import touch.devtools :as dt)
+  (import dev_studio_lint :as lint)
+  (import dev_studio_render :as ru)
+  (import dev_studio_touch_mig :as tmig)
+  (export TVal TVNil TVBool TVInt TVStr TVPair TVVec TVStruct TVVNode TVEffect
+          TouchRt touchrt-p touchrt-vw touchrt-vh touchrt-clock-ms touchrt-seq
+          touchrt-reload-mode touchrt-recompiled-fns touchrt-ambc-bytes touchrt-amdp-bytes
+          touchrt-diffs touchrt-boxes touchrt-step-us touchrt-schema-hash
+          TouchSnap touch-rt-init touch-rt-reload touch-rt-tap touch-rt-scroll
+          touch-rt-drag touch-rt-text touch-rt-key touch-rt-resize touch-rt-step
+          touch-rt-snapshot touch-rt-restore touch-rt-with-measured-us
+          touch-rt-state-hash touch-rt-inspect touch-rt-render-rgba)
+
+  ;; Maximum MIR evaluation fuel per hook invocation.
+  (def- EVAL-FUEL () -> i64 250000)
+  ;; Maximum MIR call/expression recursion depth.
+  (def- EVAL-DEPTH () -> i64 64)
+  ;; Maximum runtime string length allocated by Touch evaluator (256 KiB).
+  (def- MAX-STR-BYTES () -> i64 262144)
+  ;; Maximum runtime vector length allocated by Touch evaluator.
+  (def- MAX-VEC-LEN () -> i64 16384)
+  ;; Maximum state nodes remapped across a single hot-reload schema migration.
+  (def- MAX-MIG-NODES () -> i64 65536)
+  ;; Default Touch canvas background color (dark slate RGBA 0x0E1117FF).
+  (def- TOUCH-BG-RGBA () -> i64 236000767)
+
+  ;; Runtime value domain for Pure-Alien MIR-Mob evaluation (pvec-backed vectors for O(1) push/set).
+  (data TVal
+    (TVNil) (TVBool (v bool)) (TVInt (v i64)) (TVStr (v str))
+    (TVPair (a TVal) (b TVal)) (TVVec (xs (pvec TVal)))
+    (TVStruct (tidx i64) (cid i64) (fields (pvec TVal)))
+    (TVVNode (vn ui/VNode)) (TVEffect (ef ui/Effect)))
+  ;; MIR-Mob expression evaluation outcome carrying remaining fuel or error text.
+  (data EvRes (EvOk (val TVal) (fuel i64)) (EvErr (msg str)))
+  ;; Versioned Touch runtime snapshot capturing compiled MIR, state, scroll offsets, spring, clock, and viewport.
+  (struct TouchSnap
+    (mir fe/MirMod) (state TVal) (scroll-map (map i64 i64))
+    (spring anim/SpringState) (clock-ms i64) (vw i64) (vh i64))
+  ;; Live Touch dev-studio runtime state across hot reloads, inputs, layout, and inspection.
+  (struct TouchRt
+    (app str) (inc ic/IncSession) (fe-env fe/FeEnv) (raw-forms (pvec str))
+    (mir fe/MirMod) (fn-vec (pvec fe/MirFn)) (state TVal)
+    (scroll-map (map i64 i64)) (scroll-keys (list (tuple i64 i64 i64 i64 i64)))
+    (active-screen i64) (spring anim/SpringState)
+    (vw i64) (vh i64) (clock-ms i64) (seq i64)
+    (reload-mode str) (recompiled-fns i64) (ambc-bytes i64) (amdp-bytes i64)
+    (step-us i64) (diffs (list dt/DevStateDiff)) (boxes (list lint/StudioBox))
+    (binds-map (map i64 (list ui/EventBind))) (last-hit str))
+
+  ;; Return schema hash hex for current Touch MirMod.
+  (def touchrt-schema-hash ((rt TouchRt)) -> str (fe/fe-schema-hash-hex (touchrt-mir rt)))
+
+  ;; Return maximum of two integers.
+  (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Return minimum of two integers.
+  (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Convert a TVal list into a persistent vector in O(N).
+  (def- list->pvec ((xs (list TVal)) (acc (pvec TVal))) -> (pvec TVal)
+    (if (null xs) acc (list->pvec (cdr xs) (pvec-push acc (car xs)))))
+
+  ;; Convert a MirFn list into a persistent vector for O(1) call dispatch.
+  (def- fns->pvec ((xs (list fe/MirFn)) (acc (pvec fe/MirFn))) -> (pvec fe/MirFn)
+    (if (null xs) acc (fns->pvec (cdr xs) (pvec-push acc (car xs)))))
+
+  ;; Back up byte index cut to a valid UTF-8 character boundary so truncation never emits invalid UTF-8/JSON.
+  (def- utf8-floor-boundary ((s str) (cut i64)) -> i64
+    (if (or (fx<= cut 0) (not (fx= (fxand (byte s cut) 192) 128)))
+      cut
+      (utf8-floor-boundary s (fx- cut 1))))
+
+  ;; Convert TVal to concise bounded UTF-8-safe printable string for inspection and DevStateDiff.
+  (def- tval->str-go ((v TVal) (depth i64)) -> str
+    (if (fx<= depth 0)
+      "..."
+      (match v
+        ((TVNil) "nil")
+        ((TVBool b) (if b "true" "false"))
+        ((TVInt n) (str n))
+        ((TVStr s)
+         (if (fx> (len s) 128)
+           (cat (sub s 0 (utf8-floor-boundary s 125)) "...")
+           s))
+        ((TVPair a b) (cat "(" (tval->str-go a (fx- depth 1)) " . " (tval->str-go b (fx- depth 1)) ")"))
+        ((TVVec xs) (cat "#vec[" (str (pvec-len xs)) "]"))
+        ((TVStruct tidx cid fs) (cat "#struct(" (str tidx) ":" (str cid) "/" (str (pvec-len fs)) ")"))
+        ((TVVNode _) "#vnode")
+        ((TVEffect _) "#effect"))))
+
+  ;; Format TVal with depth bound 4.
+  (def- tval->str ((v TVal)) -> str (tval->str-go v 4))
+
+  ;; Push pairwise elements of two pvecs onto an iterative equality worklist.
+  (def- push-pvec-pairs ((a (pvec TVal)) (b (pvec TVal)) (i i64) (n i64)
+                         (stk (list (pair TVal TVal)))) -> (list (pair TVal TVal))
+    (if (fx>= i n) stk (push-pvec-pairs a b (fx+ i 1) n (cons (cons (pvec-ref a i) (pvec-ref b i)) stk))))
+
+  ;; Iterative worklist structural equality over TVal (zero depth cutoff; fails explicitly on fuel exhaustion!).
+  (def- tval-eq-wl ((stk (list (pair TVal TVal))) (fuel i64)) -> (res/Result (pair bool i64) str)
+    (cond
+      ((null stk) (res/Ok (cons t fuel)))
+      ((fx<= fuel 0) (res/Err "MIR eval fuel exhausted"))
+      (t
+       (let ((a (car (car stk))) (b (cdr (car stk))) (rest (cdr stk)) (f1 (fx- fuel 1)))
+         (match a
+           ((TVNil) (match b ((TVNil) (tval-eq-wl rest f1)) (_ (res/Ok (cons nil f1)))))
+           ((TVBool x) (match b ((TVBool y) (if (eq x y) (tval-eq-wl rest f1) (res/Ok (cons nil f1)))) (_ (res/Ok (cons nil f1)))))
+           ((TVInt x) (match b ((TVInt y) (if (fx= x y) (tval-eq-wl rest f1) (res/Ok (cons nil f1)))) (_ (res/Ok (cons nil f1)))))
+           ((TVStr x)
+            (match b
+              ((TVStr y)
+               (let ((cost (fx+ 1 (fxshr (imin (len x) (len y)) 4))))
+                 (cond ((fx> cost f1) (res/Err "MIR eval fuel exhausted"))
+                       ((equal x y) (tval-eq-wl rest (fx- f1 cost)))
+                       (t (res/Ok (cons nil (fx- f1 cost)))))))
+              (_ (res/Ok (cons nil f1)))))
+           ((TVPair a1 a2)
+            (match b ((TVPair b1 b2) (tval-eq-wl (cons (cons a1 b1) (cons (cons a2 b2) rest)) f1)) (_ (res/Ok (cons nil f1)))))
+           ((TVVec xa)
+            (match b
+              ((TVVec xb)
+               (let ((na (pvec-len xa)))
+                 (cond ((not (fx= na (pvec-len xb))) (res/Ok (cons nil f1)))
+                       ((fx> na f1) (res/Err "MIR eval fuel exhausted"))
+                       (t (tval-eq-wl (push-pvec-pairs xa xb 0 na rest) (fx- f1 na))))))
+              (_ (res/Ok (cons nil f1)))))
+           ((TVStruct ta ca fa)
+            (match b
+              ((TVStruct tb cb fb)
+               (let ((na (pvec-len fa)))
+                 (cond ((or (not (fx= ta tb)) (not (fx= ca cb)) (not (fx= na (pvec-len fb)))) (res/Ok (cons nil f1)))
+                       ((fx> na f1) (res/Err "MIR eval fuel exhausted"))
+                       (t (tval-eq-wl (push-pvec-pairs fa fb 0 na rest) (fx- f1 na))))))
+              (_ (res/Ok (cons nil f1)))))
+           (_ (res/Ok (cons nil f1))))))))
+
+  ;; Entry point for fuel-bounded iterative structural equality.
+  (def- tval-eq-fuel ((a TVal) (b TVal) (fuel i64)) -> (res/Result (pair bool i64) str)
+    (tval-eq-wl (list (cons a b)) fuel))
+
+  ;; Truthiness under Touch Pure Profile (nil and false are falsy; everything else truthy).
+  (def- tval-truthy? ((v TVal)) -> bool
+    (match v ((TVNil) nil) ((TVBool b) b) (_ t)))
+
+  ;; Extract fixnum from TVInt or return none.
+  (def- as-int ((v TVal)) -> (res/Option i64)
+    (match v ((TVInt n) (res/Some n)) (_ (res/None))))
+
+  ;; Look up lexical variable in environment map.
+  (def- env-get ((env (map str TVal)) (nm str)) -> (res/Option TVal)
+    (if (has env nm) (res/Some (get env nm)) (res/None)))
+
+  ;; Bind function parameter names to evaluated argument values in an O(log N) map.
+  (def- bind-params ((ps (list fe/MirParam)) (vs (list TVal)) (acc (map str TVal))) -> (map str TVal)
+    (if (or (null ps) (null vs))
+      acc
+      (bind-params (cdr ps) (cdr vs) (put acc (fe/mirparam-name (car ps)) (car vs)))))
+
+  ;; Decode 17- or 18-element Touch Pure Profile make-style vector into (ui/Style . opt-layout-flags).
+  (def- decode-style ((v TVal)) -> (res/Result (pair ui/Style i64) str)
+    (match v
+      ((TVNil) (res/Ok (cons (ui/default-style) 0)))
+      ((TVVec xs)
+       (let ((n (pvec-len xs)))
+         (if (and (not (fx= n 17)) (not (fx= n 18)))
+           (res/Err "make-style expects 17 or 18 integers")
+           (let ((gi (lambda ((idx i64)) -> i64
+                       (match (pvec-ref xs idx) ((TVInt k) k) (_ 0)))))
+             (let ((w (funcall gi 0)) (h (funcall gi 1))
+                   (mnw (funcall gi 2)) (mxw (funcall gi 3))
+                   (mnh (funcall gi 4)) (mxh (funcall gi 5))
+                   (pt (funcall gi 6)) (pr (funcall gi 7))
+                   (pb (funcall gi 8)) (pl (funcall gi 9))
+                   (gap (funcall gi 10)) (fg (funcall gi 11))
+                   (fs (funcall gi 12)) (fb (funcall gi 13))
+                   (ai (funcall gi 14)) (jc (funcall gi 15))
+                   (as (funcall gi 16))
+                   (lflags (if (fx= n 18) (funcall gi 17) 0)))
+               (if (not (ui/layout-flags-valid? lflags))
+                 (res/Err "invalid make-style layout-flags")
+                 (res/Ok (cons (ui/make-Style w h mnw mnh
+                                 (if (fx< mxw mnw) mnw mxw) (if (fx< mxh mnh) mnh mxh)
+                                 fg fs fb gap pt pr pb pl ai jc as)
+                               lflags))))))))
+      (_ (res/Err "invalid style value"))))
+
+  ;; Decode pvec of (prop-id . val) pairs into separate PropI32 and PropStr lists.
+  (def- decode-props-loop ((xs (pvec TVal)) (i i64) (n i64)
+                           (pi (list ui/PropI32)) (ps (list ui/PropStr)))
+      -> (pair (list ui/PropI32) (list ui/PropStr))
+    (if (fx>= i n)
+      (cons (reverse pi) (reverse ps))
+      (match (pvec-ref xs i)
+        ((TVPair k v)
+         (match k
+           ((TVInt pid)
+            (match v
+              ((TVInt iv) (decode-props-loop xs (fx+ i 1) n (cons (ui/make-propi32 pid iv) pi) ps))
+              ((TVBool bv) (decode-props-loop xs (fx+ i 1) n (cons (ui/make-propi32 pid (if bv 1 0)) pi) ps))
+              ((TVStr sv) (decode-props-loop xs (fx+ i 1) n pi (cons (ui/make-propstr pid sv) ps)))
+              (_ (decode-props-loop xs (fx+ i 1) n pi ps))))
+           (_ (decode-props-loop xs (fx+ i 1) n pi ps))))
+        (_ (decode-props-loop xs (fx+ i 1) n pi ps)))))
+
+  ;; Decode pvec of (ev-kind . handler-id) pairs into EventBind list.
+  (def- decode-binds-loop ((xs (pvec TVal)) (i i64) (n i64) (acc (list ui/EventBind))) -> (list ui/EventBind)
+    (if (fx>= i n)
+      (reverse acc)
+      (match (pvec-ref xs i)
+        ((TVPair k h)
+         (match k
+           ((TVInt ek)
+            (match h
+              ((TVInt hid) (decode-binds-loop xs (fx+ i 1) n (cons (ui/make-eventbind ek hid) acc)))
+              (_ (decode-binds-loop xs (fx+ i 1) n acc))))
+           (_ (decode-binds-loop xs (fx+ i 1) n acc))))
+        (_ (decode-binds-loop xs (fx+ i 1) n acc)))))
+
+  ;; Flatten TVVec of VNodes into (list ui/VNode).
+  (def- decode-children-vec ((xs (pvec TVal)) (i i64) (n i64) (acc (list ui/VNode))) -> (list ui/VNode)
+    (if (fx>= i n)
+      (reverse acc)
+      (match (pvec-ref xs i)
+        ((TVVNode vn) (decode-children-vec xs (fx+ i 1) n (cons vn acc)))
+        (_ (decode-children-vec xs (fx+ i 1) n acc)))))
+
+  ;; Flatten linked TVPair list of VNodes into (list ui/VNode).
+  (def- decode-children-list ((v TVal) (acc (list ui/VNode))) -> (list ui/VNode)
+    (match v
+      ((TVPair h tl)
+       (match h
+         ((TVVNode vn) (decode-children-list tl (cons vn acc)))
+         (_ (decode-children-list tl acc))))
+      (_ (reverse acc))))
+
+  ;; Decode children value (TVNil, TVVec, or TVPair list) into (list ui/VNode).
+  (def- decode-children ((v TVal)) -> (list ui/VNode)
+    (match v
+      ((TVNil) nil)
+      ((TVVec xs) (decode-children-vec xs 0 (pvec-len xs) nil))
+      ((TVPair _ _) (decode-children-list v nil))
+      (_ nil)))
+
+  ;; Decode extra vector into optional LazySpec or ScrollSpec based on VNode kind.
+  (def- decode-specs ((kind i64) (extra TVal)) -> (pair (res/Option ui/LazySpec) (res/Option ui/ScrollSpec))
+    (match extra
+      ((TVVec xs)
+       (let ((gi (lambda ((idx i64)) -> i64
+                   (if (fx< idx (pvec-len xs)) (match (pvec-ref xs idx) ((TVInt n) n) (_ 0)) 0))))
+         (cond
+           ((and (fx= kind (p/AM-VIEW-LAZY-LIST)) (fx>= (pvec-len xs) 7))
+            (cons (res/Some (ui/make-lazyspec (funcall gi 0) (funcall gi 1) (funcall gi 2)
+                                              (funcall gi 3) (funcall gi 4) (funcall gi 5) (funcall gi 6)))
+                  (res/None)))
+           ((and (fx= kind (p/AM-VIEW-SCROLL-VIEW)) (fx>= (pvec-len xs) 2))
+            (cons (res/None) (res/Some (ui/make-scrollspec (funcall gi 0) (funcall gi 1)))))
+           (t (cons (res/None) (res/None))))))
+      (_ (cons (res/None) (res/None)))))
+
+  ;; Convert evaluated MEMkVNode arguments into a concrete touch.ui/VNode.
+  (def- build-vnode ((kind i64) (kv TVal) (pv TVal) (bv TVal) (cv TVal) (sv TVal) (ev TVal))
+      -> (res/Result ui/VNode str)
+    (let ((key (match kv ((TVInt n) n) (_ 0))))
+      (match (decode-style sv)
+        ((res/Err e) (res/Err e))
+        ((res/Ok stp)
+         (let* ((pr (match pv ((TVVec xs) (decode-props-loop xs 0 (pvec-len xs) nil nil)) (_ (cons nil nil))))
+                (bs (match bv ((TVVec xs) (decode-binds-loop xs 0 (pvec-len xs) nil)) (_ nil)))
+                (cs (decode-children cv))
+                (sp (decode-specs kind ev)))
+           (res/Ok (ui/make-VNode kind key (car stp) (car pr) (cdr pr) bs cs (car sp) (cdr sp))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; MIR-Mob expression evaluator (pure, tail-call safe, fuel & size bounded)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Convert canonical ui/mob-* Result into EvRes with descriptive overflow/shift/div-by-zero error.
+  (def- mob-res->ev ((op str) (r (res/Result i64 i64)) (fuel i64)) -> EvRes
+    (match r
+      ((res/Ok v) (EvOk (TVInt v) fuel))
+      ((res/Err code) (EvErr (cat "i59 " op " trap (" (str code) ")")))))
+
+  ;; True when byte index idx is a valid UTF-8 character boundary in s (0..len(s)).
+  (def- utf8-boundary? ((s str) (idx i64)) -> bool
+    (let ((n (len s)))
+      (or (fx= idx 0) (fx= idx n)
+          (and (fx> idx 0) (fx< idx n) (not (fx= (fxand (byte s idx) 192) 128))))))
+
+  ;; Count UTF-8 codepoints in string (ignoring continuation bytes 0b10xxxxxx).
+  (def- utf8-codepoints ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((b (byte s i)))
+        (utf8-codepoints s (fx+ i 1) n (if (fx= (fxand b 192) 128) acc (fx+ acc 1))))))
+
+  ;; Evaluate binary operator over two evaluated TVal operands using canonical 59-bit I_MOB semantics.
+  (def- eval-binop ((op str) (a TVal) (b TVal) (fuel i64)) -> EvRes
+    (if (equal op "=")
+      (match (tval-eq-fuel a b fuel)
+        ((res/Err e) (EvErr e))
+        ((res/Ok pr) (EvOk (TVBool (car pr)) (cdr pr))))
+      (match (as-int a)
+        ((res/None) (EvErr (cat "binop " op ": expected integer lhs")))
+        ((res/Some x)
+         (match (as-int b)
+           ((res/None) (EvErr (cat "binop " op ": expected integer rhs")))
+           ((res/Some y)
+            (cond
+              ((equal op "+") (mob-res->ev "+" (ui/mob+ x y) fuel))
+              ((equal op "-") (mob-res->ev "-" (ui/mob- x y) fuel))
+              ((equal op "*") (mob-res->ev "*" (ui/mob* x y) fuel))
+              ((equal op "/") (mob-res->ev "/" (ui/mob-div-trunc x y) fuel))
+              ((equal op "%") (mob-res->ev "%" (ui/mob-mod-trunc x y) fuel))
+              ((equal op "shl") (mob-res->ev "shl" (ui/mob-shl x y) fuel))
+              ((equal op "shr-a") (mob-res->ev "shr-a" (ui/mob-shr-arith x y) fuel))
+              ((equal op "shr-l") (mob-res->ev "shr-l" (ui/mob-shr-log x y) fuel))
+              ((equal op "bit-and") (EvOk (TVInt (fxand x y)) fuel))
+              ((equal op "bit-or") (EvOk (TVInt (fxor x y)) fuel))
+              ((equal op "bit-xor") (EvOk (TVInt (fxxor x y)) fuel))
+              ((equal op "<") (EvOk (TVBool (fx< x y)) fuel))
+              ((equal op "<=") (EvOk (TVBool (fx<= x y)) fuel))
+              ((equal op ">") (EvOk (TVBool (fx> x y)) fuel))
+              ((equal op ">=") (EvOk (TVBool (fx>= x y)) fuel))
+              (t (EvErr (cat "unknown binop: " op))))))))))
+
+  ;; Evaluate string operator with byte-size cap, UTF-8 boundary checks, and proportional fuel accounting.
+  (def- eval-strop ((op str) (vs (list TVal)) (fuel i64)) -> EvRes
+    (cond
+      ((equal op "cat")
+       (let* ((s1 (match (car vs) ((TVStr s) s) (_ "")))
+              (s2 (match (cadr vs) ((TVStr s) s) (_ "")))
+              (tot (fx+ (len s1) (len s2)))
+              (cost (fx+ 1 (fxshr tot 4))))
+         (cond
+           ((fx> tot (MAX-STR-BYTES)) (EvErr "string concatenation exceeds 256 KiB cap"))
+           ((fx> cost fuel) (EvErr "MIR eval fuel exhausted"))
+           (t (EvOk (TVStr (cat s1 s2)) (fx- fuel cost))))))
+      ((equal op "from-int")
+       (match (car vs)
+         ((TVInt n) (EvOk (TVStr (str n)) fuel))
+         (_ (EvErr "int->str expects integer"))))
+      ((equal op "byte-len")
+       (match (car vs)
+         ((TVStr s) (EvOk (TVInt (len s)) fuel))
+         (_ (EvErr "str-byte-len expects string"))))
+      ((equal op "codepoints")
+       (match (car vs)
+         ((TVStr s)
+          (let ((cost (fx+ 1 (fxshr (len s) 4))))
+            (if (fx> cost fuel)
+              (EvErr "MIR eval fuel exhausted")
+              (EvOk (TVInt (utf8-codepoints s 0 (len s) 0)) (fx- fuel cost)))))
+         (_ (EvErr "str-codepoints expects string"))))
+      ((equal op "eq")
+       (let* ((s1 (match (car vs) ((TVStr s) s) (_ "")))
+              (s2 (match (cadr vs) ((TVStr s) s) (_ "")))
+              (cost (fx+ 1 (fxshr (imin (len s1) (len s2)) 4))))
+         (if (fx> cost fuel)
+           (EvErr "MIR eval fuel exhausted")
+           (EvOk (TVBool (equal s1 s2)) (fx- fuel cost)))))
+      ((equal op "slice")
+       (let* ((s0 (match (nth 0 vs) ((TVStr s) s) (_ "")))
+              (a (match (nth 1 vs) ((TVInt n) n) (_ -1)))
+              (b (match (nth 2 vs) ((TVInt n) n) (_ -1)))
+              (n (len s0)))
+         (cond
+           ((or (fx< a 0) (fx< b a) (fx> b n))
+            (EvErr "str-slice bounds out of range"))
+           ((or (not (utf8-boundary? s0 a)) (not (utf8-boundary? s0 b)))
+            (EvErr "str-slice offset splits UTF-8 codepoint"))
+           (t
+            (let ((cost (fx+ 1 (fxshr (fx- b a) 4))))
+              (if (fx> cost fuel)
+                (EvErr "MIR eval fuel exhausted")
+                (EvOk (TVStr (sub s0 a b)) (fx- fuel cost))))))))
+      (t (EvErr (cat "unknown strop: " op)))))
+
+  ;; Slice range [lo..hi) of a persistent TVal vector into a new pvec.
+  (def- pvec-slice-go ((xs (pvec TVal)) (i i64) (hi i64) (acc (pvec TVal))) -> (pvec TVal)
+    (if (fx>= i hi) acc (pvec-slice-go xs (fx+ i 1) hi (pvec-push acc (pvec-ref xs i)))))
+
+  ;; Evaluate MIR-Mob primitive operator with O(1) persistent vectors, freeze, and proportional fuel.
+  (def- eval-prim ((op str) (vs (list TVal)) (fuel i64)) -> EvRes
+    (cond
+      ((equal op "freeze") (EvOk (if (null vs) (TVNil) (car vs)) fuel))
+      ((equal op "vec")
+       (let ((n (len vs)))
+         (cond
+           ((fx> n (MAX-VEC-LEN)) (EvErr "vector exceeds max length cap"))
+           ((fx> n fuel) (EvErr "MIR eval fuel exhausted"))
+           (t (EvOk (TVVec (list->pvec vs (pvec-empty))) (fx- fuel n))))))
+      ((equal op "vec-len")
+       (match (car vs) ((TVVec xs) (EvOk (TVInt (pvec-len xs)) fuel)) (_ (EvErr "vec-len expects vec"))))
+      ((equal op "vec-get")
+       (match (car vs)
+         ((TVVec xs)
+          (match (cadr vs)
+            ((TVInt i) (if (and (fx>= i 0) (fx< i (pvec-len xs)))
+                         (EvOk (pvec-ref xs i) fuel)
+                         (EvErr "vec-get oob")))
+            (_ (EvErr "vec-get index"))))
+         (_ (EvErr "vec-get expects vec"))))
+      ((equal op "vec-set")
+       (match (nth 0 vs)
+         ((TVVec xs)
+          (match (nth 1 vs)
+            ((TVInt i)
+             (if (and (fx>= i 0) (fx< i (pvec-len xs)))
+               (EvOk (TVVec (pvec-set xs i (nth 2 vs))) fuel)
+               (EvErr "vec-set oob")))
+            (_ (EvErr "vec-set index"))))
+         (_ (EvErr "vec-set expects vec"))))
+      ((equal op "vec-push")
+       (match (car vs)
+         ((TVVec xs)
+          (if (fx>= (pvec-len xs) (MAX-VEC-LEN))
+            (EvErr "vec-push exceeds max length cap")
+            (EvOk (TVVec (pvec-push xs (cadr vs))) fuel)))
+         (_ (EvErr "vec-push expects vec"))))
+      ((equal op "vec-slice")
+       (match (nth 0 vs)
+         ((TVVec xs)
+           (let* ((a (match (nth 1 vs) ((TVInt n) n) (_ 0)))
+                  (b (match (nth 2 vs) ((TVInt n) n) (_ 0)))
+                  (n (pvec-len xs))
+                  (lo
+                    (cond
+                      ((fx< a 0) 0)
+                      ((fx> a n) n)
+                      (t a)))
+                  (hi
+                    (cond
+                      ((fx< b lo) lo)
+                      ((fx> b n) n)
+                      (t b)))
+                  (cnt (fx- hi lo)))
+             (if (fx> cnt fuel)
+               (EvErr "MIR eval fuel exhausted")
+               (EvOk (TVVec (pvec-slice-go xs lo hi (pvec-empty))) (fx- fuel cnt)))))
+         (_ (EvErr "vec-slice expects vec"))))
+      ((equal op "cons") (EvOk (TVPair (car vs) (cadr vs)) fuel))
+      ((equal op "car") (match (car vs) ((TVPair a _) (EvOk a fuel)) (_ (EvErr "car expects pair"))))
+      ((equal op "cdr") (match (car vs) ((TVPair _ b) (EvOk b fuel)) (_ (EvErr "cdr expects pair"))))
+      ((equal op "nilp") (EvOk (TVBool (match (car vs) ((TVNil) t) (_ nil))) fuel))
+      ((equal op "pairp") (EvOk (TVBool (match (car vs) ((TVPair _ _) t) (_ nil))) fuel))
+      ((equal op "vecp") (EvOk (TVBool (match (car vs) ((TVVec _) t) (_ nil))) fuel))
+      ((equal op "intp") (EvOk (TVBool (match (car vs) ((TVInt _) t) (_ nil))) fuel))
+      ((equal op "strp") (EvOk (TVBool (match (car vs) ((TVStr _) t) (_ nil))) fuel))
+      ((equal op "structp") (EvOk (TVBool (match (car vs) ((TVStruct _ _ _) t) (_ nil))) fuel))
+      ((equal op "mob-abs")
+       (match (car vs)
+         ((TVInt x)
+          (cond
+            ((or (not (p/am-i-mob-in-range x)) (fx= x (p/AM-I-MOB-MIN)))
+             (EvErr "i59 mob-abs overflow"))
+            ((fx< x 0) (EvOk (TVInt (fx- 0 x)) fuel))
+            (t (EvOk (TVInt x) fuel))))
+         (_ (EvErr "mob-abs"))))
+      ((equal op "mob-min")
+       (let ((x (match (car vs) ((TVInt n) n) (_ 0))) (y (match (cadr vs) ((TVInt n) n) (_ 0))))
+         (EvOk (TVInt (imin x y)) fuel)))
+      ((equal op "mob-max")
+       (let ((x (match (car vs) ((TVInt n) n) (_ 0))) (y (match (cadr vs) ((TVInt n) n) (_ 0))))
+         (EvOk (TVInt (imax x y)) fuel)))
+      ((equal op "mob-clamp")
+       (let ((x (match (nth 0 vs) ((TVInt n) n) (_ 0)))
+             (lo (match (nth 1 vs) ((TVInt n) n) (_ 0)))
+             (hi (match (nth 2 vs) ((TVInt n) n) (_ 0))))
+         (if (fx> lo hi)
+           (EvErr "mob-clamp invalid bounds: lo > hi")
+           (EvOk (TVInt (if (fx< x lo) lo (if (fx> x hi) hi x))) fuel))))
+      ((equal op "make-effect")
+       (let ((k (match (nth 0 vs) ((TVInt n) n) (_ 0)))
+             (pl (match (nth 1 vs) ((TVStr s) s) (_ ""))))
+         (EvOk (TVEffect (ui/make-effect 0 k pl)) fuel)))
+      (t (EvErr (cat "unknown prim: " op)))))
+
+  ;; Evaluate a list of MIR expressions left-to-right threading fuel.
+  (def- eval-list ((es (list fe/MirExpr)) (env (map str TVal)) (fns (pvec fe/MirFn))
+                   (fuel i64) (depth i64) (acc (list TVal))) -> (res/Result (pair (list TVal) i64) str)
+    (if (null es)
+      (res/Ok (cons (reverse acc) fuel))
+      (match (eval-expr (car es) env fns fuel depth)
+        ((EvErr m) (res/Err m))
+        ((EvOk v f1) (eval-list (cdr es) env fns f1 depth (cons v acc))))))
+
+  ;; Evaluate sequential let* bindings extending lexical environment map.
+  (def- eval-let-binds ((bs (list fe/MirBind)) (body fe/MirExpr) (env (map str TVal))
+                        (fns (pvec fe/MirFn)) (fuel i64) (depth i64)) -> EvRes
+    (if (null bs)
+      (eval-expr body env fns fuel depth)
+      (let ((b (car bs)))
+        (match (eval-expr (fe/mirbind-val b) env fns fuel depth)
+          ((EvErr m) (EvErr m))
+          ((EvOk v f1) (eval-let-binds (cdr bs) body (put env (fe/mirbind-name b) v) fns f1 depth))))))
+
+  ;; Evaluate progn sequence returning final value.
+  (def- eval-progn ((es (list fe/MirExpr)) (env (map str TVal)) (fns (pvec fe/MirFn))
+                    (fuel i64) (depth i64) (last TVal)) -> EvRes
+    (if (null es)
+      (EvOk last fuel)
+      (match (eval-expr (car es) env fns fuel depth)
+        ((EvErr m) (EvErr m))
+        ((EvOk v f1) (eval-progn (cdr es) env fns f1 depth v)))))
+
+  ;; Evaluate short-circuiting and expression list.
+  (def- eval-and ((es (list fe/MirExpr)) (env (map str TVal)) (fns (pvec fe/MirFn))
+                  (fuel i64) (depth i64)) -> EvRes
+    (if (null es)
+      (EvOk (TVBool t) fuel)
+      (match (eval-expr (car es) env fns fuel depth)
+        ((EvErr m) (EvErr m))
+        ((EvOk v f1)
+          (cond
+            ((not (tval-truthy? v)) (EvOk (TVBool nil) f1))
+            ((null (cdr es)) (EvOk v f1))
+            (t (eval-and (cdr es) env fns f1 depth)))))))
+
+  ;; Evaluate short-circuiting or expression list.
+  (def- eval-or ((es (list fe/MirExpr)) (env (map str TVal)) (fns (pvec fe/MirFn))
+                 (fuel i64) (depth i64)) -> EvRes
+    (if (null es)
+      (EvOk (TVBool nil) fuel)
+      (match (eval-expr (car es) env fns fuel depth)
+        ((EvErr m) (EvErr m))
+        ((EvOk v f1)
+         (if (tval-truthy? v) (EvOk v f1) (eval-or (cdr es) env fns f1 depth))))))
+
+  ;; Bind constructor match pattern fields into lexical environment map.
+  (def- bind-pat-fields ((bs (list str)) (fs (pvec TVal)) (i i64) (env (map str TVal))) -> (map str TVal)
+    (if (or (null bs) (fx>= i (pvec-len fs)))
+      env
+      (let ((nm (car bs)))
+        (bind-pat-fields (cdr bs) fs (fx+ i 1)
+                         (if (equal nm "_") env (put env nm (pvec-ref fs i)))))))
+
+  ;; Check integer key k in list ks charging 1 fuel unit per key tested.
+  (def- int-in-list-fuel ((k i64) (ks (list i64)) (fuel i64)) -> (pair bool i64)
+    (cond
+      ((or (null ks) (fx<= fuel 0)) (cons nil fuel))
+      ((fx= k (car ks)) (cons t (fx- fuel 1)))
+      (t (int-in-list-fuel k (cdr ks) (fx- fuel 1)))))
+
+  ;; Evaluate MECase integer arms charging fuel per arm and key tested.
+  (def- eval-case-arms ((k i64) (arms (list fe/MirCaseArm)) (dflt fe/MirExpr) (env (map str TVal))
+                        (fns (pvec fe/MirFn)) (fuel i64) (depth i64)) -> EvRes
+    (cond
+      ((fx<= fuel 0) (EvErr "MIR eval fuel exhausted"))
+      ((null arms) (eval-expr dflt env fns fuel depth))
+      (t
+       (let* ((a (car arms))
+              (pr (int-in-list-fuel k (fe/mircasearm-keys a) (fx- fuel 1))))
+         (cond
+           ((fx<= (cdr pr) 0) (EvErr "MIR eval fuel exhausted"))
+           ((car pr) (eval-expr (fe/mircasearm-body a) env fns (cdr pr) depth))
+           (t (eval-case-arms k (cdr arms) dflt env fns (cdr pr) depth)))))))
+
+  ;; Evaluate match arms against scrutinee value charging fuel per arm scanned.
+  (def- eval-match-arms ((sv TVal) (arms (list fe/MirMatchArm)) (env (map str TVal))
+                         (fns (pvec fe/MirFn)) (fuel i64) (depth i64)) -> EvRes
+    (cond
+      ((fx<= fuel 0) (EvErr "MIR eval fuel exhausted"))
+      ((null arms) (EvErr "non-exhaustive match"))
+      (t
+       (let* ((f1 (fx- fuel 1))
+              (arm (car arms))
+              (cn (fe/mirmatcharm-ctor-name arm))
+              (ti (fe/mirmatcharm-type-idx arm))
+              (ci (fe/mirmatcharm-ctor-id arm))
+              (bvs (fe/mirmatcharm-bind-vars arm)))
+         (cond
+           ((equal cn "_")
+            (let ((env1 (if (and (not (null bvs)) (not (equal (car bvs) "_")))
+                          (put env (car bvs) sv)
+                          env)))
+              (eval-expr (fe/mirmatcharm-body arm) env1 fns f1 depth)))
+           (t
+            (match sv
+              ((TVStruct t1 c1 fs)
+               (if (and (fx= t1 ti) (fx= c1 ci))
+                 (eval-expr (fe/mirmatcharm-body arm) (bind-pat-fields bvs fs 0 env) fns f1 depth)
+                 (eval-match-arms sv (cdr arms) env fns f1 depth)))
+              (_ (eval-match-arms sv (cdr arms) env fns f1 depth)))))))))
+
+  ;; Count elements in a TVPair list up to budget cap so VNode child decoding charges proportional fuel.
+  (def- pair-list-cost ((v TVal) (acc i64) (cap i64)) -> i64
+    (if (fx> acc cap)
+      acc
+      (match v ((TVPair _ tl) (pair-list-cost tl (fx+ acc 1) cap)) (_ acc))))
+
+  ;; Compute fuel charge for decoding a MEMkVNode's props, binds, and children collections.
+  (def- vnode-decode-cost ((pv TVal) (bv TVal) (cv TVal) (cap i64)) -> i64
+    (let ((pc (match pv ((TVVec xs) (pvec-len xs)) (_ 0)))
+          (bc (match bv ((TVVec xs) (pvec-len xs)) (_ 0)))
+          (cc (match cv ((TVVec xs) (pvec-len xs)) ((TVPair _ _) (pair-list-cost cv 0 cap)) (_ 0))))
+      (fx+ 1 (fx+ pc (fx+ bc cc)))))
+
+  ;; Evaluate one MIR expression under explicit step fuel and call depth bounds.
+  (def- eval-expr ((e fe/MirExpr) (env (map str TVal)) (fns (pvec fe/MirFn))
+                   (fuel i64) (depth i64)) -> EvRes
+    (cond
+      ((fx<= fuel 0) (EvErr "MIR eval fuel exhausted"))
+      ((fx> depth (EVAL-DEPTH)) (EvErr "MIR eval call depth exceeded"))
+      (t
+       (let ((f0 (fx- fuel 1)))
+         (match e
+           ((fe/MENil) (EvOk (TVNil) f0))
+           ((fe/MEBool b) (EvOk (TVBool b) f0))
+           ((fe/MEInt n) (EvOk (TVInt n) f0))
+           ((fe/MEStr s)
+            (if (fx> (len s) (MAX-STR-BYTES))
+              (EvErr "string literal exceeds 256 KiB cap")
+              (EvOk (TVStr s) f0)))
+           ((fe/MEVar nm)
+            (match (env-get env nm)
+              ((res/Some v) (EvOk v f0))
+              ((res/None) (EvErr (cat "unbound variable: " nm)))))
+           ((fe/MELet bs body) (eval-let-binds bs body env fns f0 depth))
+           ((fe/MEIf c t1 e1)
+            (match (eval-expr c env fns f0 depth)
+              ((EvErr m) (EvErr m))
+              ((EvOk cv f1)
+               (if (tval-truthy? cv)
+                 (eval-expr t1 env fns f1 depth)
+                 (eval-expr e1 env fns f1 depth)))))
+           ((fe/MEProgn es) (eval-progn es env fns f0 depth (TVNil)))
+           ((fe/MEAnd es) (eval-and es env fns f0 depth))
+           ((fe/MEOr es) (eval-or es env fns f0 depth))
+           ((fe/MENot x)
+            (match (eval-expr x env fns f0 depth)
+              ((EvErr m) (EvErr m))
+              ((EvOk xv f1) (EvOk (TVBool (not (tval-truthy? xv))) f1))))
+           ((fe/MECase scr arms dflt)
+            (match (eval-expr scr env fns f0 depth)
+              ((EvErr m) (EvErr m))
+              ((EvOk sv f1)
+               (match sv
+                 ((TVInt k) (eval-case-arms k arms dflt env fns f1 depth))
+                 (_ (eval-expr dflt env fns f1 depth))))))
+           ((fe/MEMatch scr arms)
+            (match (eval-expr scr env fns f0 depth)
+              ((EvErr m) (EvErr m))
+              ((EvOk sv f1) (eval-match-arms sv arms env fns f1 depth))))
+           ((fe/MEBinOp op l r)
+            (match (eval-expr l env fns f0 depth)
+              ((EvErr m) (EvErr m))
+              ((EvOk lv f1)
+               (match (eval-expr r env fns f1 depth)
+                 ((EvErr m) (EvErr m))
+                 ((EvOk rv f2) (eval-binop op lv rv f2))))))
+           ((fe/MEStrOp op args)
+            (match (eval-list args env fns f0 depth nil)
+              ((res/Err m) (EvErr m))
+              ((res/Ok vp) (eval-strop op (car vp) (cdr vp)))))
+           ((fe/MEPrim op args)
+            (match (eval-list args env fns f0 depth nil)
+              ((res/Err m) (EvErr m))
+              ((res/Ok vp) (eval-prim op (car vp) (cdr vp)))))
+           ((fe/MEMkStruct ti ci args)
+            (match (eval-list args env fns f0 depth nil)
+              ((res/Err m) (EvErr m))
+              ((res/Ok vp) (EvOk (TVStruct ti ci (list->pvec (car vp) (pvec-empty))) (cdr vp)))))
+           ((fe/MEStructGet obj fidx _)
+            (match (eval-expr obj env fns f0 depth)
+              ((EvErr m) (EvErr m))
+              ((EvOk ov f1)
+               (match ov
+                 ((TVStruct ti ci fs)
+                  (cond
+                    ;; Canonical Touch Event ABI: synthetic field 255 returns (type_id << 16) | ctor_id.
+                    ((fx= fidx 255) (EvOk (TVInt (fxor (fxshl ti 16) ci)) f1))
+                    ((and (fx>= fidx 0) (fx< fidx (pvec-len fs))) (EvOk (pvec-ref fs fidx) f1))
+                    (t (EvErr "struct field index out of range"))))
+                 (_ (EvErr "struct-get on non-struct"))))))
+           ((fe/MEStructPred obj ti ci)
+            (match (eval-expr obj env fns f0 depth)
+              ((EvErr m) (EvErr m))
+              ((EvOk ov f1)
+               (EvOk (TVBool (match ov
+                               ((TVStruct t1 c1 _) (and (fx= t1 ti) (or (fx< ci 0) (fx= c1 ci))))
+                               (_ nil)))
+                     f1))))
+           ((fe/MEMkVNode kind ke pe be ce se ee)
+            (match (eval-list (list ke pe be ce se ee) env fns f0 depth nil)
+              ((res/Err m) (EvErr m))
+              ((res/Ok vp)
+               (let* ((vs (car vp))
+                      (rem (cdr vp))
+                      (cost (vnode-decode-cost (nth 1 vs) (nth 2 vs) (nth 3 vs) rem)))
+                 (if (fx> cost rem)
+                   (EvErr "MIR eval fuel exhausted")
+                   (match (build-vnode kind (nth 0 vs) (nth 1 vs) (nth 2 vs) (nth 3 vs) (nth 4 vs) (nth 5 vs))
+                     ((res/Err m) (EvErr m))
+                     ((res/Ok vn) (EvOk (TVVNode vn) (fx- rem cost)))))))))
+           ((fe/MECall _ fidx args in-tail _)
+            (if (or (fx< fidx 0) (fx>= fidx (pvec-len fns)))
+              (EvErr "call fn-idx out of range")
+              (match (eval-list args env fns f0 depth nil)
+                ((res/Err m) (EvErr m))
+                ((res/Ok vp)
+                 (let ((fn (pvec-ref fns fidx))
+                       (ndepth (if in-tail depth (fx+ depth 1))))
+                   (eval-expr (fe/mirfn-body fn)
+                              (bind-params (fe/mirfn-params fn) (car vp) (map))
+                              fns (cdr vp) ndepth))))))
+           ((fe/METrap code) (EvErr (cat "trap code " (str code)))))))))
+
+  ;; Invoke compiled MIR function with explicit fuel budget, returning (value . remaining-fuel).
+  (def- invoke-fn-budget ((fns (pvec fe/MirFn)) (fidx i64) (args (list TVal)) (fuel i64))
+      -> (res/Result (pair TVal i64) str)
+    (cond
+      ((or (fx< fidx 0) (fx>= fidx (pvec-len fns))) (res/Err "invalid entry function index"))
+      ((fx<= fuel 0) (res/Err "MIR eval fuel exhausted"))
+      (t
+       (let ((fn (pvec-ref fns fidx)))
+         (match (eval-expr (fe/mirfn-body fn) (bind-params (fe/mirfn-params fn) args (map))
+                           fns fuel 0)
+           ((EvErr m) (res/Err m))
+           ((EvOk v rem) (res/Ok (cons v rem))))))))
+
+  ;; Invoke compiled MIR function by index with default EVAL-FUEL budget.
+  (def- invoke-fn ((fns (pvec fe/MirFn)) (fidx i64) (args (list TVal))) -> (res/Result TVal str)
+    (match (invoke-fn-budget fns fidx args (EVAL-FUEL))
+      ((res/Err m) (res/Err m))
+      ((res/Ok pr) (res/Ok (car pr)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Coinductive schema-provenant migration & DevStateDiff across reload / restore
+  ;; ---------------------------------------------------------------------------
+
+  ;; Find MirTypeDef with matching type-idx in list.
+  (def- find-typedef-by-idx ((ts (list fe/MirTypeDef)) (idx i64)) -> (res/Option fe/MirTypeDef)
+    (cond
+      ((null ts) (res/None))
+      ((fx= (fe/mirtypedef-type-idx (car ts)) idx) (res/Some (car ts)))
+      (t (find-typedef-by-idx (cdr ts) idx))))
+
+  ;; Look up the State MirTypeDef in MirMod (nil if State is primitive).
+  (def- find-state-typedef ((m fe/MirMod)) -> (res/Option fe/MirTypeDef)
+    (match (fe/mirmod-state-type m)
+      ((fe/MTRef tidx _) (find-typedef-by-idx (fe/mirmod-types m) tidx))
+      (_ (res/None))))
+
+  ;; Remap a pvec of elements recursively under explicit node budget using O(log T) SchemaIdx.
+  (def- remap-pvec ((xs (pvec TVal)) (et-old fe/MirType) (et-new fe/MirType) (i i64) (n i64)
+                    (sx tmig/SchemaIdx) (budget i64) (acc (pvec TVal))) -> (res/Option (pair (pvec TVal) i64))
+    (if (fx>= i n)
+      (res/Some (cons acc budget))
+      (match (remap-val-go (pvec-ref xs i) et-old et-new sx budget)
+        ((res/None) (res/None))
+        ((res/Some pr) (remap-pvec xs et-old et-new (fx+ i 1) n sx (cdr pr) (pvec-push acc (car pr)))))))
+
+  ;; Remap a pvec of struct/ctor fields pairwise under explicit node budget using O(log T) SchemaIdx.
+  (def- remap-fields-seq ((fs-old (list fe/MirField)) (fs-new (list fe/MirField))
+                          (vs (pvec TVal)) (i i64) (sx tmig/SchemaIdx)
+                          (budget i64) (acc (pvec TVal))) -> (res/Option (pair (pvec TVal) i64))
+    (cond
+      ((and (null fs-old) (null fs-new)) (res/Some (cons acc budget)))
+      ((or (null fs-old) (null fs-new) (fx>= i (pvec-len vs))) (res/None))
+      (t
+       (match (remap-val-go (pvec-ref vs i) (fe/mirfield-ty (car fs-old)) (fe/mirfield-ty (car fs-new))
+                            sx budget)
+         ((res/None) (res/None))
+         ((res/Some pr)
+          (remap-fields-seq (cdr fs-old) (cdr fs-new) vs (fx+ i 1) sx (cdr pr) (pvec-push acc (car pr))))))))
+
+  ;; Remap value nodes using O(log T + log C) pre-indexed SchemaIdx, bounded by shared transaction node budget.
+  (def- remap-val-go ((v TVal) (ty-old fe/MirType) (ty-new fe/MirType)
+                      (sx tmig/SchemaIdx) (budget i64)) -> (res/Option (pair TVal i64))
+    (if (fx<= budget 0)
+      (res/None)
+      (let ((b1 (fx- budget 1)))
+        (match ty-new
+          ((fe/MTNil) (res/Some (cons v b1)))
+          ((fe/MTBool) (res/Some (cons v b1)))
+          ((fe/MTI59) (res/Some (cons v b1)))
+          ((fe/MTStr) (res/Some (cons v b1)))
+          ((fe/MTList eb)
+           (match ty-old
+             ((fe/MTList ea) (remap-list-val v ea eb sx b1))
+             (_ (res/None))))
+          ((fe/MTVec eb)
+           (match ty-old
+             ((fe/MTVec ea)
+              (match v
+                ((TVVec xs)
+                 (match (remap-pvec xs ea eb 0 (pvec-len xs) sx b1 (pvec-empty))
+                   ((res/None) (res/None))
+                   ((res/Some pr) (res/Some (cons (TVVec (car pr)) (cdr pr))))))
+                (_ (res/None))))
+             (_ (res/None))))
+          ((fe/MTPair b1t b2t)
+           (match ty-old
+             ((fe/MTPair a1t a2t)
+              (match v
+                ((TVPair p1 p2)
+                 (match (remap-val-go p1 a1t b1t sx b1)
+                   ((res/None) (res/None))
+                   ((res/Some r1)
+                    (match (remap-val-go p2 a2t b2t sx (cdr r1))
+                      ((res/None) (res/None))
+                      ((res/Some r2) (res/Some (cons (TVPair (car r1) (car r2)) (cdr r2))))))))
+                (_ (res/None))))
+             (_ (res/None))))
+          ((fe/MTRef ib _)
+           (match ty-old
+             ((fe/MTRef ia _)
+              (match v
+                ((TVStruct _ cid fs)
+                 (let ((otm (tmig/schemaidx-ot-map sx)) (ntm (tmig/schemaidx-nt-map sx)))
+                   (if (or (not (has otm ia)) (not (has ntm ib)))
+                     (res/None)
+                     (let ((ta (get otm ia)) (tb (get ntm ib)))
+                       (if (fe/mirtypedef-is-adt tb)
+                         (let ((ocm (get-or (tmig/schemaidx-oct-id sx) ia (map)))
+                               (ncm (get-or (tmig/schemaidx-nct-nm sx) ib (map))))
+                           (if (not (has ocm cid))
+                             (res/None)
+                             (let* ((co (get ocm cid)) (cnm (fe/mirctor-name co)))
+                               (if (not (has ncm cnm))
+                                 (res/None)
+                                 (let ((cn (get ncm cnm)))
+                                   (match (remap-fields-seq (fe/mirctor-fields co) (fe/mirctor-fields cn)
+                                                            fs 0 sx b1 (pvec-empty))
+                                     ((res/None) (res/None))
+                                     ((res/Some pr)
+                                      (res/Some (cons (TVStruct ib (fe/mirctor-ctor-id cn) (car pr)) (cdr pr))))))))))
+                         (match (remap-fields-seq (fe/mirtypedef-fields ta) (fe/mirtypedef-fields tb)
+                                                  fs 0 sx b1 (pvec-empty))
+                           ((res/None) (res/None))
+                           ((res/Some pr) (res/Some (cons (TVStruct ib 0 (car pr)) (cdr pr))))))))))
+                (_ (res/None))))
+             (_ (res/None))))
+          (_ (res/None))))))
+
+  ;; Verify coinductive equivalence threading permanent (proven-pos . proven-neg), then remap value nodes under budget.
+  (def- remap-val-budget ((v TVal) (ty-old fe/MirType) (ty-new fe/MirType)
+                          (sx tmig/SchemaIdx) (budget i64) (seen (pair (map str bool) (map str bool))))
+      -> (res/Result (pair (res/Option (pair TVal i64)) (pair (map str bool) (map str bool))) str)
+    (let ((eqr (tmig/mirtype-equiv? ty-old ty-new sx seen)))
+      (if (not (car eqr))
+        (res/Ok (cons (res/None) (cdr eqr)))
+        (match (remap-val-go v ty-old ty-new sx budget)
+          ((res/None) (res/Err "state migration node budget exceeded"))
+          ((res/Some pr) (res/Ok (cons (res/Some pr) (cdr eqr))))))))
+
+  ;; Recursively remap a TVPair linked list value under explicit node budget.
+  (def- remap-list-val ((v TVal) (ea fe/MirType) (eb fe/MirType)
+                        (sx tmig/SchemaIdx) (budget i64)) -> (res/Option (pair TVal i64))
+    (if (fx<= budget 0)
+      (res/None)
+      (match v
+        ((TVNil) (res/Some (cons (TVNil) (fx- budget 1))))
+        ((TVPair h tl)
+         (match (remap-val-go h ea eb sx (fx- budget 1))
+           ((res/None) (res/None))
+           ((res/Some r1)
+            (match (remap-list-val tl ea eb sx (cdr r1))
+              ((res/None) (res/None))
+              ((res/Some r2) (res/Some (cons (TVPair (car r1) (car r2)) (cdr r2))))))))
+        (_ (res/None)))))
+
+  ;; Build name -> (type . TVal) map for all fields of a State struct.
+  (def- state-field-map ((fs (list fe/MirField)) (vals (pvec TVal)) (i i64)
+                         (m (map str (pair fe/MirType TVal)))) -> (map str (pair fe/MirType TVal))
+    (if (or (null fs) (fx>= i (pvec-len vals)))
+      m
+      (let ((f (car fs)))
+        (state-field-map (cdr fs) vals (fx+ i 1)
+                         (put m (fe/mirfield-name f) (cons (fe/mirfield-ty f) (pvec-ref vals i)))))))
+
+  ;; Migrate new State fields sharing ONE transaction node budget AND ONE global (pos . neg) type-equivalence cache.
+  (def- migrate-new-fields ((new-fs (list fe/MirField)) (init-vals (pvec TVal)) (i i64)
+                            (old-m (map str (pair fe/MirType TVal)))
+                            (sx tmig/SchemaIdx) (budget i64) (seen (pair (map str bool) (map str bool)))
+                            (vals-acc (pvec TVal)) (diffs-acc (list dt/DevStateDiff)))
+      -> (res/Result (pair (pvec TVal) (list dt/DevStateDiff)) str)
+    (if (or (null new-fs) (fx>= i (pvec-len init-vals)))
+      (res/Ok (cons vals-acc diffs-acc))
+      (let* ((f (car new-fs))
+             (nm (fe/mirfield-name f))
+             (dv (pvec-ref init-vals i)))
+        (if (has old-m nm)
+          (let* ((op (get old-m nm))
+                 (oty (car op)) (ov (cdr op)))
+            (match (remap-val-budget ov oty (fe/mirfield-ty f) sx budget seen)
+              ((res/Err e) (res/Err e))
+              ((res/Ok res-p)
+               (let ((seen1 (cdr res-p)))
+                 (match (car res-p)
+                   ((res/Some pr)
+                    (migrate-new-fields (cdr new-fs) init-vals (fx+ i 1) old-m sx (cdr pr) seen1
+                                        (pvec-push vals-acc (car pr))
+                                        (cons (dt/make-devstatediff nm (tval->str ov) (tval->str (car pr))
+                                                                    (dt/DEV-STATE-PRESERVED))
+                                              diffs-acc)))
+                   ((res/None)
+                    (migrate-new-fields (cdr new-fs) init-vals (fx+ i 1) old-m sx budget seen1
+                                        (pvec-push vals-acc dv)
+                                        (cons (dt/make-devstatediff nm (tval->str ov) (tval->str dv)
+                                                                    (dt/DEV-STATE-CHANGED))
+                                              diffs-acc))))))))
+          (migrate-new-fields (cdr new-fs) init-vals (fx+ i 1) old-m sx budget seen
+                              (pvec-push vals-acc dv)
+                              (cons (dt/make-devstatediff nm "" (tval->str dv)
+                                                          (dt/DEV-STATE-DEFAULTED))
+                                    diffs-acc))))))
+
+  ;; Append DROPPED diffs for fields present in old State but removed from new State.
+  (def- collect-dropped ((old-fs (list fe/MirField)) (old-vals (pvec TVal)) (i i64)
+                         (new-names (map str bool)) (acc (list dt/DevStateDiff))) -> (list dt/DevStateDiff)
+    (if (or (null old-fs) (fx>= i (pvec-len old-vals)))
+      acc
+      (let ((nm (fe/mirfield-name (car old-fs))))
+        (collect-dropped (cdr old-fs) old-vals (fx+ i 1) new-names
+                         (if (has new-names nm)
+                           acc
+                           (cons (dt/make-devstatediff nm (tval->str (pvec-ref old-vals i)) ""
+                                                       (dt/DEV-STATE-DROPPED))
+                                 acc))))))
+
+  ;; Build set of field names from MirField list.
+  (def- field-name-set ((fs (list fe/MirField)) (m (map str bool))) -> (map str bool)
+    (if (null fs) m (field-name-set (cdr fs) (put m (fe/mirfield-name (car fs)) t))))
+
+  ;; Build PRESERVED DevStateDiff entries for unchanged State struct fields.
+  (def- state-preserved-diffs ((fs (list fe/MirField)) (vals (pvec TVal)) (i i64)
+                               (acc (list dt/DevStateDiff))) -> (list dt/DevStateDiff)
+    (if (or (null fs) (fx>= i (pvec-len vals)))
+      (reverse acc)
+      (let ((s (tval->str (pvec-ref vals i))))
+        (state-preserved-diffs (cdr fs) vals (fx+ i 1)
+                               (cons (dt/make-devstatediff (fe/mirfield-name (car fs)) s s
+                                                           (dt/DEV-STATE-PRESERVED))
+                                     acc)))))
+
+  ;; Build PRESERVED diffs directly for an unchanged state value under mod m.
+  (def- preserved-diffs-for ((m fe/MirMod) (st TVal)) -> (list dt/DevStateDiff)
+    (match (find-state-typedef m)
+      ((res/Some td)
+       (if (fe/mirtypedef-is-adt td)
+         (list (dt/make-devstatediff "state" (tval->str st) (tval->str st) (dt/DEV-STATE-PRESERVED)))
+         (match st
+           ((TVStruct _ _ fs) (state-preserved-diffs (fe/mirtypedef-fields td) fs 0 nil))
+           (_ (list (dt/make-devstatediff "state" (tval->str st) (tval->str st) (dt/DEV-STATE-PRESERVED)))))))
+      ((res/None)
+       (list (dt/make-devstatediff "state" (tval->str st) (tval->str st) (dt/DEV-STATE-PRESERVED))))))
+
+  ;; Migrate live state across reload or snapshot restore with O(1) identical-schema fast path & indexed remap.
+  (def- migrate-state ((old-mir fe/MirMod) (old-st TVal) (new-mir fe/MirMod) (new-fns (pvec fe/MirFn)))
+      -> (res/Result (pair TVal (list dt/DevStateDiff)) str)
+    (if (tmig/mir-schema-identical? old-mir new-mir)
+      (res/Ok (cons old-st (preserved-diffs-for new-mir old-st)))
+      (let ((sx (tmig/build-schema-idx (fe/mirmod-types old-mir) (fe/mirmod-types new-mir))))
+        (match (remap-val-budget old-st (fe/mirmod-state-type old-mir) (fe/mirmod-state-type new-mir)
+                                 sx (MAX-MIG-NODES) (cons (map) (map)))
+          ((res/Err e) (res/Err e))
+          ((res/Ok res-p)
+           (let ((seen0 (cdr res-p)))
+             (match (car res-p)
+               ((res/Some pr)
+                (res/Ok (cons (car pr) (preserved-diffs-for new-mir (car pr)))))
+               ((res/None)
+                (match (invoke-fn new-fns (fe/mirmod-entry-init new-mir) nil)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok init-st)
+                   (let ((fb (res/Ok (cons init-st (list (dt/make-devstatediff "state" (tval->str old-st)
+                                                           (tval->str init-st) (dt/DEV-STATE-CHANGED)))))))
+                     (match (find-state-typedef old-mir)
+                       ((res/Some otd)
+                        (match (find-state-typedef new-mir)
+                          ((res/Some ntd)
+                           (if (or (fe/mirtypedef-is-adt otd) (fe/mirtypedef-is-adt ntd))
+                             fb
+                             (match old-st
+                               ((TVStruct _ _ ovs)
+                                (match init-st
+                                  ((TVStruct nti nci ivs)
+                                   (let ((om (state-field-map (fe/mirtypedef-fields otd) ovs 0 (map))))
+                                     (match (migrate-new-fields (fe/mirtypedef-fields ntd) ivs 0 om sx
+                                                                (MAX-MIG-NODES) seen0 (pvec-empty) nil)
+                                       ((res/Err e) (res/Err e))
+                                       ((res/Ok mp)
+                                        (let* ((nset (field-name-set (fe/mirtypedef-fields ntd) (map)))
+                                               (ds (reverse (collect-dropped (fe/mirtypedef-fields otd) ovs 0 nset (cdr mp)))))
+                                          (res/Ok (cons (TVStruct nti nci (car mp)) ds)))))))
+                                  (_ fb)))
+                               (_ fb))))
+                          ((res/None) fb)))
+                       ((res/None) fb)))))))))))))
+
+  ;; Collect StateField entries from MirField list and struct field pvec.
+  (def- collect-sf ((fs (list fe/MirField)) (vals (pvec TVal)) (i i64)
+                    (acc (list lint/StateField))) -> (list lint/StateField)
+    (if (or (null fs) (fx>= i (pvec-len vals)))
+      (reverse acc)
+      (collect-sf (cdr fs) vals (fx+ i 1)
+                  (cons (lint/make-statefield (fe/mirfield-name (car fs)) (tval->str (pvec-ref vals i))) acc))))
+
+  ;; Return first recorded scroll-y q4 offset in scroll-map (or 0 if none).
+  (def- first-scroll-y ((sm (map i64 i64))) -> i64
+    (let ((ks (map-keys sm)))
+      (if (null ks) 0 (get-or sm (car ks) 0))))
+
+  ;; Extract StateField summary pairs from current TVal state (handles both struct and ADT roots).
+  (def- state-fields-summary ((m fe/MirMod) (st TVal) (scroll-map (map i64 i64)) (sp anim/SpringState))
+      -> (list lint/StateField)
+    (let* ((base
+             (match (find-state-typedef m)
+               ((res/Some td)
+                (if (fe/mirtypedef-is-adt td)
+                  (list (lint/make-statefield "state" (tval->str st)))
+                  (match st
+                    ((TVStruct _ _ fs) (collect-sf (fe/mirtypedef-fields td) fs 0 nil))
+                    (_ (list (lint/make-statefield "state" (tval->str st)))))))
+               ((res/None) (list (lint/make-statefield "state" (tval->str st))))))
+           (sy (first-scroll-y scroll-map)))
+      (append base (list (lint/make-statefield "_scroll_y_px" (str (fxshr sy 4)))
+                         (lint/make-statefield "_spring_settled"
+                                               (if (anim/springstate-settled sp) "true" "false"))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Layout execution & StudioBox extraction (nested clip intersection + scroll)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Map VNode integer kind to readable name.
+  (def- view-kind-name ((k i64)) -> str
+    (cond
+      ((fx= k (p/AM-VIEW-BOX)) "BOX")
+      ((fx= k (p/AM-VIEW-VSTACK)) "VSTACK")
+      ((fx= k (p/AM-VIEW-HSTACK)) "HSTACK")
+      ((fx= k (p/AM-VIEW-ZSTACK)) "ZSTACK")
+      ((fx= k (p/AM-VIEW-TEXT)) "TEXT")
+      ((fx= k (p/AM-VIEW-BUTTON)) "BUTTON")
+      ((fx= k (p/AM-VIEW-TEXT-FIELD)) "TEXT_FIELD")
+      ((fx= k (p/AM-VIEW-IMAGE)) "IMAGE")
+      ((fx= k (p/AM-VIEW-SCROLL-VIEW)) "SCROLL_VIEW")
+      ((fx= k (p/AM-VIEW-LAZY-LIST)) "LAZY_LIST")
+      ((fx= k (p/AM-VIEW-TOGGLE)) "TOGGLE")
+      ((fx= k (p/AM-VIEW-SPACER)) "SPACER")
+      ((fx= k (p/AM-VIEW-NATIVE)) "NATIVE")
+      (t "NODE")))
+
+  ;; Find handler_id for a specific event kind (or first binding if want-ev <= 0).
+  (def- find-bind-handler ((bs (list ui/EventBind)) (want-ev i64)) -> i64
+    (cond
+      ((null bs) 0)
+      ((or (fx<= want-ev 0) (fx= (ui/eventbind-ev-kind (car bs)) want-ev))
+       (ui/eventbind-handler-id (car bs)))
+      (t (find-bind-handler (cdr bs) want-ev))))
+
+  ;; Convert signed q4 coordinate to whole logical pixels.
+  (def- q4->px ((q i64)) -> i64
+    (if (fx< q 0) (fx- 0 (fxshr (fx- 0 q) 4)) (fxshr q 4)))
+
+  ;; Build ScrollViewState list from scroll-map for touch.layout.
+  (def- make-scroll-states ((ks (list i64)) (sm (map i64 i64)) (acc (list lay/ScrollViewState)))
+      -> (list lay/ScrollViewState)
+    (if (null ks)
+      acc
+      (let ((k (car ks)))
+        (make-scroll-states (cdr ks) sm (cons (lay/make-scrollviewstate k (get-or sm k 0) 0) acc)))))
+
+  ;; Build ListScrollState list from scroll-map for LazyList nodes.
+  (def- make-list-states ((ks (list i64)) (sm (map i64 i64)) (acc (list lay/ListScrollState)))
+      -> (list lay/ListScrollState)
+    (if (null ks)
+      acc
+      (let ((k (car ks)))
+        (make-list-states (cdr ks) sm (cons (lay/make-listscrollstate k (get-or sm k 0) 0 0 0 0 nil) acc)))))
+
+  ;; Look up optional integer prop on VNode with default fallback (distinguishes explicit 0 from absent).
+  (def- find-pi32 ((ps (list ui/PropI32)) (pid i64) (dflt i64)) -> i64
+    (cond
+      ((null ps) dflt)
+      ((fx= (ui/propi32-prop-id (car ps)) pid) (ui/propi32-val (car ps)))
+      (t (find-pi32 (cdr ps) pid dflt))))
+
+  ;; Look up integer prop on VNode with default fallback.
+  (def- vn-i32-or ((vn ui/VNode) (pid i64) (dflt i64)) -> i64
+    (find-pi32 (ui/vnode-props-i32 vn) pid dflt))
+
+  ;; Look up string prop on VNode with default fallback.
+  (def- vn-str-or ((vn ui/VNode) (pid i64) (dflt str)) -> str
+    (let ((s (ui/vnode-get-str vn pid)))
+      (if (fx> (len s) 0) s dflt)))
+
+  ;; Accumulated result of flattening LayoutNode tree into StudioBoxes, bindings, scroll metadata, and active screen id.
+  ;; Each scroll-keys tuple carries #(skey handler-id max-scroll-q4 screen-id eff-sy-q4).
+  (struct FlatRes
+    (next-id i64)
+    (boxes (list lint/StudioBox))
+    (binds (map i64 (list ui/EventBind)))
+    (scroll-keys (list (tuple i64 i64 i64 i64 i64)))
+    (active-screen i64))
+
+  ;; Intersect two clip rects preserving explicit empty clip (0x0) vs unclipped sentinel (aw < 0 or ah < 0).
+  (def- intersect-clip ((ax i64) (ay i64) (aw i64) (ah i64) (bx i64) (by i64) (bw i64) (bh i64)) -> (tuple i64 i64 i64 i64)
+    (cond
+      ((or (fx< aw 0) (fx< ah 0)) (vec bx by (imax 0 bw) (imax 0 bh)))
+      ((or (fx<= aw 0) (fx<= ah 0) (fx<= bw 0) (fx<= bh 0)) (vec (imax ax bx) (imax ay by) 0 0))
+      (t
+       (let* ((x0 (imax ax bx)) (y0 (imax ay by))
+              (x1 (imin (fx+ ax aw) (fx+ bx bw)))
+              (y1 (imin (fx+ ay ah) (fx+ by bh))))
+         (vec x0 y0 (imax 0 (fx- x1 x0)) (imax 0 (fx- y1 y0)))))))
+
+  ;; Flatten laid-out LayoutNode tree into screen-space StudioBoxes tagged with exact screen-id (0=base, 1..8=modal).
+  (def- flatten-layout ((ln lay/LayoutNode) (ox-q4 i64) (oy-q4 i64) (parent-id i64)
+                        (cx i64) (cy i64) (cw i64) (ch i64) (z-base i64) (scr-id i64) (in-scroll bool)
+                        (sm (map i64 i64)) (fr0 FlatRes)) -> FlatRes
+    (let* ((vn (lay/layoutnode-vnode ln))
+           (frm (lay/layoutnode-frame ln))
+           (k (ui/vnode-kind vn))
+           (key-i (ui/vnode-key vn))
+           (id (flatres-next-id fr0))
+           (rx-q4 (fx+ ox-q4 (lay/frame-x-q4 frm)))
+           (ry-q4 (fx+ oy-q4 (lay/frame-y-q4 frm)))
+           (x (q4->px rx-q4)) (y (q4->px ry-q4))
+           (w (q4->px (lay/frame-w-q4 frm))) (h (q4->px (lay/frame-h-q4 frm)))
+           (tid (vn-str-or vn (p/AM-PROP-TEST-ID) ""))
+           (key-s (if (fx> (len tid) 0) tid (cat (view-kind-name k) "_" (str key-i))))
+           (txt (vn-str-or vn (p/AM-PROP-TEXT) ""))
+           (bg (vn-i32-or vn (p/AM-PROP-BG-RGBA) (if (fx= k (p/AM-VIEW-BUTTON)) 307200255 0)))
+           (fg (vn-i32-or vn (p/AM-PROP-FG-RGBA) 3874354175))
+           (fpx (q4->px (vn-i32-or vn (p/AM-PROP-FONT-SIZE-Q4) 224)))
+           (z (fx+ z-base (vn-i32-or vn (p/AM-PROP-Z-INDEX) 0)))
+           (vbinds (ui/vnode-binds vn))
+           (hid (find-bind-handler vbinds 0))
+           (inter (or (fx> hid 0) (fx= k (p/AM-VIEW-BUTTON)) (fx= k (p/AM-VIEW-TEXT-FIELD))
+                      (fx= k (p/AM-VIEW-TOGGLE))))
+           (box (lint/make-studiobox id (view-kind-name k) key-s txt x y w h z inter
+                                     hid parent-id fpx fg bg cx cy cw ch key-i in-scroll
+                                     0 0 -1 -1 scr-id -1 -1))
+           (is-scroll (or (fx= k (p/AM-VIEW-SCROLL-VIEW)) (fx= k (p/AM-VIEW-LAZY-LIST))))
+           (skey (if (fx= k (p/AM-VIEW-LAZY-LIST)) (ui/vnode-get-list-id vn) key-i))
+           (scroll-hid (if is-scroll (find-bind-handler vbinds (p/AM-EV-SCROLL)) 0))
+           (max-scr-q4
+             (cond
+               ((fx= k (p/AM-VIEW-SCROLL-VIEW))
+                (match (lay/layoutnode-scroll-info ln)
+                  ((res/Some si) (imax 0 (fx- (lay/scrollviewinfo-content-h-q4 si) (lay/frame-h-q4 frm))))
+                  ((res/None) -1)))
+               ((fx= k (p/AM-VIEW-LAZY-LIST))
+                (match (lay/layoutnode-list-window ln)
+                  ((res/Some lw) (imax 0 (fx- (lay/listwindowinfo-content-h-q4 lw) (lay/frame-h-q4 frm))))
+                  ((res/None) -1)))
+               (t -1)))
+           (abs-sy-q4
+             (cond
+               ((fx= k (p/AM-VIEW-LAZY-LIST))
+                (match (lay/layoutnode-list-window ln)
+                  ((res/Some lw) (lay/listwindowinfo-restore-scroll-y-q4 lw))
+                  ((res/None) (get-or sm skey 0))))
+               ((fx= k (p/AM-VIEW-SCROLL-VIEW))
+                (match (lay/layoutnode-scroll-info ln)
+                  ((res/Some si) (lay/scrollviewinfo-restore-scroll-y-q4 si))
+                  ((res/None) (get-or sm skey 0))))
+               (t 0)))
+           (clamped-sy-q4 (if (fx>= max-scr-q4 0) (imin (imax 0 abs-sy-q4) max-scr-q4) (imax 0 abs-sy-q4)))
+           (win-orig-q4
+             (if (fx= k (p/AM-VIEW-LAZY-LIST))
+               (match (lay/layoutnode-list-window ln)
+                 ((res/Some lw) (lay/listwindowinfo-window-origin-y-q4 lw))
+                 ((res/None) 0))
+               0))
+           (do-clip (or is-scroll (fx> (vn-i32-or vn (p/AM-PROP-CLIP) 0) 0)))
+           (ic (if do-clip (intersect-clip cx cy cw ch x y w h) (vec cx cy cw ch)))
+           ;; Subtract window-origin-y-q4 ONLY for window-relative LazyList child projection, NEVER from absolute scroll baseline!
+           (child-oy (if is-scroll (fx- ry-q4 (fx- clamped-sy-q4 win-orig-q4)) ry-q4))
+           (sk1 (if is-scroll
+                  (cons (vec skey scroll-hid max-scr-q4 scr-id clamped-sy-q4) (flatres-scroll-keys fr0))
+                  (flatres-scroll-keys fr0)))
+           (bm1 (if (null vbinds) (flatres-binds fr0) (put (flatres-binds fr0) id vbinds)))
+           (fr1 (make-flatres (fx+ id 1) (cons box (flatres-boxes fr0)) bm1 sk1 (flatres-active-screen fr0))))
+      (flatten-children (lay/layoutnode-children ln) rx-q4 child-oy id
+                        (at ic 0) (at ic 1) (at ic 2) (at ic 3) z scr-id (or in-scroll is-scroll) sm fr1)))
+
+  ;; Flatten child LayoutNode list in order.
+  (def- flatten-children ((cs (list lay/LayoutNode)) (ox i64) (oy i64) (pid i64)
+                          (cx i64) (cy i64) (cw i64) (ch i64) (zb i64) (scr-id i64) (in-scroll bool)
+                          (sm (map i64 i64)) (fr FlatRes)) -> FlatRes
+    (if (null cs)
+      fr
+      (flatten-children (cdr cs) ox oy pid cx cy cw ch zb scr-id in-scroll sm
+                        (flatten-layout (car cs) ox oy pid cx cy cw ch zb scr-id in-scroll sm fr))))
+
+  ;; Decode one canonical ui/PresentEntry from make-present [screen-id, pres-kind, title, root-vnode] or bare VNode.
+  (def- present-entry ((v TVal) (auto-sid i64)) -> (res/Option ui/PresentEntry)
+    (match v
+      ((TVVNode vn) (res/Some (ui/make-presententry auto-sid vn (p/AM-PRES-NAV) "")))
+      ((TVVec entry)
+       (cond
+         ((fx>= (pvec-len entry) 4)
+          (match (pvec-ref entry 3)
+            ((TVVNode vn)
+             (let ((sid (match (pvec-ref entry 0) ((TVInt n) n) (_ auto-sid)))
+                   (pk (match (pvec-ref entry 1) ((TVInt n) n) (_ (p/AM-PRES-NAV))))
+                   (ttl (match (pvec-ref entry 2) ((TVStr s) s) (_ ""))))
+               (res/Some (ui/make-presententry sid vn pk ttl))))
+            (_ (res/None))))
+         ((fx>= (pvec-len entry) 2)
+          (match (pvec-ref entry 1)
+            ((TVVNode vn)
+             (let ((sid (match (pvec-ref entry 0) ((TVInt n) n) (_ auto-sid))))
+               (res/Some (ui/make-presententry sid vn (p/AM-PRES-NAV) ""))))
+            (_ (res/None))))
+         (t (res/None))))
+      (_ (res/None))))
+
+  ;; Extract canonical ui/PresentEntry list bounded strictly by AM-PRESENT-STACK-MAX (8) & shared work budget (64).
+  (def- extract-presents-range ((xs (pvec TVal)) (i i64) (n i64) (rem i64) (cnt i64)
+                                (acc (list ui/PresentEntry))) -> (res/Result (tuple (list ui/PresentEntry) i64 i64) str)
+    (cond
+      ((fx>= i n) (res/Ok (vec acc rem cnt)))
+      ((fx<= rem 0) (res/Err "view-tree presentation decode work budget exceeded"))
+      (t
+       (let ((el (pvec-ref xs i)))
+         (match (present-entry el (fx+ cnt 1))
+           ((res/Some pe)
+            (if (fx>= cnt 8)
+              (res/Err "view-tree presentation stack exceeds canonical max (8)")
+              (extract-presents-range xs (fx+ i 1) n (fx- rem 1) (fx+ cnt 1) (cons pe acc))))
+           ((res/None)
+            (match el
+              ((TVVec nested)
+               (match (extract-presents-range nested 0 (pvec-len nested) (fx- rem 1) cnt acc)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok sub-r)
+                  (extract-presents-range xs (fx+ i 1) n (at sub-r 1) (at sub-r 2) (at sub-r 0)))))
+              (_ (extract-presents-range xs (fx+ i 1) n (fx- rem 1) cnt acc)))))))))
+
+  ;; Decode view() return value into a canonical ui/ViewTree (bounded <= 8 screens, checked by view-admit-meta!).
+  (def- decode-view-result ((v TVal)) -> (res/Result ui/ViewTree str)
+    (match v
+      ((TVVNode vn) (res/Ok (ui/make-viewtree (res/Some vn) nil)))
+      ((TVVec xs)
+       (if (fx< (pvec-len xs) 1)
+         (res/Err "view-tree empty")
+         (match (extract-presents-range xs 1 (pvec-len xs) 64 0 nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok pr)
+            (let ((ps (reverse (at pr 0))))
+              (match (pvec-ref xs 0)
+                ((TVVNode root) (res/Ok (ui/make-viewtree (res/Some root) ps)))
+                ((TVNil)
+                 (if (null ps)
+                   (res/Err "view-tree has neither root VNode nor presentation entries")
+                   (res/Ok (ui/make-viewtree (res/None) ps))))
+                (_ (res/Err "view-tree root must be VNode or nil"))))))))
+      (_ (res/Err "view() must return VNode or view-tree"))))
+
+  ;; Lay out presentation-stack entries with canonical sheet sizing (ry=0, height=vh-margin) and exact screen-id!
+  (def- layout-presents ((ps (list ui/PresentEntry)) (vw-q4 i64) (vh-q4 i64) (lctx lay/LayoutCtx)
+                         (sm (map i64 i64)) (z i64) (scr-idx i64) (fr FlatRes)) -> (res/Result FlatRes str)
+    (if (null ps)
+      (res/Ok (make-flatres (flatres-next-id fr) (reverse (flatres-boxes fr))
+                            (flatres-binds fr) (reverse (flatres-scroll-keys fr))
+                            (flatres-active-screen fr)))
+      (let* ((pe (car ps))
+             (pk (ui/presententry-pres-kind pe))
+             (is-sheet (fx= pk (p/AM-PRES-SHEET)))
+             (eh-q4 (if is-sheet (imax 0 (fx- vh-q4 (p/AM-SHEET-TOP-MARGIN-Q4))) vh-q4)))
+        (match (lay/layout-admitted-tree-at (ui/presententry-root pe) 0 0 vw-q4 eh-q4 lctx)
+          ((res/Err code) (res/Err (cat "modal layout error code " (str code))))
+          ((res/Ok ln)
+           (let* ((fr0 (make-flatres (flatres-next-id fr) (flatres-boxes fr) (flatres-binds fr)
+                                     (flatres-scroll-keys fr) scr-idx))
+                  (fr1 (flatten-layout ln 0 0 0 0 0 (q4->px vw-q4) (q4->px vh-q4) z scr-idx nil sm fr0)))
+             (layout-presents (cdr ps) vw-q4 vh-q4 lctx sm (fx+ z 100) (fx+ scr-idx 1) fr1)))))))
+
+  ;; Count static VNodes and detect whether any LAZY_LIST appears in VNode tree.
+  (def- count-vn-static ((vn ui/VNode) (acc (pair i64 bool))) -> (pair i64 bool)
+    (count-vn-static-cs (ui/vnode-children vn)
+      (cons (fx+ (car acc) 1) (or (cdr acc) (fx= (ui/vnode-kind vn) (p/AM-VIEW-LAZY-LIST))))))
+
+  ;; Accumulate static VNode count and lazy-list presence across child list.
+  (def- count-vn-static-cs ((cs (list ui/VNode)) (acc (pair i64 bool))) -> (pair i64 bool)
+    (if (null cs) acc (count-vn-static-cs (cdr cs) (count-vn-static (car cs) acc))))
+
+  ;; Accumulate static VNode count and lazy-list presence across presentation stack.
+  (def- count-pres-static ((ps (list ui/PresentEntry)) (acc (pair i64 bool))) -> (pair i64 bool)
+    (if (null ps) acc (count-pres-static (cdr ps) (count-vn-static (ui/presententry-root (car ps)) acc))))
+
+  ;; Replace every LAZY_LIST with a zero-item LAZY_LIST of identical style/key (zero dummy rows allocated!).
+  (def- zero-lazy-vn ((vn ui/VNode)) -> ui/VNode
+    (if (fx= (ui/vnode-kind vn) (p/AM-VIEW-LAZY-LIST))
+      (match (ui/vnode-lazy-spec vn)
+        ((res/None) vn)
+        ((res/Some sp)
+         (ui/make-vnode (p/AM-VIEW-LAZY-LIST) (ui/vnode-key vn) (ui/vnode-style vn)
+                        (ui/vnode-props-i32 vn) (ui/vnode-props-str vn) (ui/vnode-binds vn) nil
+                        (res/Some (ui/make-lazyspec (ui/lazyspec-list-id sp) 0 (ui/lazyspec-item-h-q4 sp)
+                                                    (ui/lazyspec-base-overscan sp) (ui/lazyspec-max-overscan sp)
+                                                    (ui/lazyspec-jump-seq sp) (ui/lazyspec-jump-target-y-q4 sp)))
+                        (ui/vnode-scroll-spec vn))))
+      (ui/vnode-with-children vn (zero-lazy-cs (ui/vnode-children vn) nil))))
+
+  ;; Tail helper mapping zero-lazy-vn over child VNodes.
+  (def- zero-lazy-cs ((cs (list ui/VNode)) (acc (list ui/VNode))) -> (list ui/VNode)
+    (if (null cs) (reverse acc) (zero-lazy-cs (cdr cs) (cons (zero-lazy-vn (car cs)) acc))))
+
+  ;; Exact window row count matching lib/touch/layout.aln lazy-window (zero row allocations!).
+  (def- lazy-win-rows ((sp ui/LazySpec) (h i64) (sm (map i64 i64))) -> (res/Result i64 str)
+    (let* ((lid (ui/lazyspec-list-id sp)) (total (ui/lazyspec-total-items sp))
+           (ih (ui/lazyspec-item-h-q4 sp)) (bov (ui/lazyspec-base-overscan sp))
+           (max-rows (p/am-lazy-max-rows 16 ih))
+           (worst-vis (p/am-lazy-worst-vis-rows total h ih)))
+      (cond
+        ((> worst-vis max-rows) (res/Err (cat "layout error code " (str (p/AM-ERR-VIEWPORT-ROWS)))))
+        ((or (fx= total 0) (fx<= h 0)) (res/Ok 0))
+        (t
+         (let* ((max-scr (imax 0 (- (fx* total ih) h)))
+                (eff (if (fx> (ui/lazyspec-jump-seq sp) 0)
+                       (p/am-clamp-i64 (ui/lazyspec-jump-target-y-q4 sp) 0 max-scr) (get-or sm lid 0)))
+                (cl (p/am-clamp-i64 eff 0 max-scr))
+                (vf (/ cl ih)) (ve (imin total (/ (+ cl h (- ih 1)) ih)))
+                (vc (fx- ve vf)) (rem (- max-rows vc))
+                (ot (imin bov (imin vf (/ rem 2))))
+                (ob (imin bov (imin (- total ve) (- rem ot)))))
+           (res/Ok (+ vc ot ob)))))))
+
+  ;; Lockstep walk of original VNode + zero-row LayoutNode, stopping on the FIRST window exceeding 128 rows!
+  (def- count-lazy-pair ((vn ui/VNode) (ln lay/LayoutNode) (sm (map i64 i64)) (acc i64)) -> (res/Result i64 str)
+    (if (fx= (ui/vnode-kind vn) (p/AM-VIEW-LAZY-LIST))
+      (match (ui/vnode-lazy-spec vn)
+        ((res/None) (res/Ok acc))
+        ((res/Some sp)
+         (match (lazy-win-rows sp (lay/frame-h-q4 (lay/layoutnode-frame ln)) sm)
+           ((res/Err e) (res/Err e))
+           ((res/Ok cnt)
+            (let ((a1 (fx+ acc cnt)))
+              (if (fx> a1 128) (res/Err "aggregate lazy-list window exceeds studio row quota (128)") (res/Ok a1)))))))
+      (count-lazy-pairs (ui/vnode-children vn) (lay/layoutnode-children ln) sm acc)))
+
+  ;; Tail helper lockstep-walking VNode and zero-row LayoutNode child lists with early stop at > 128 rows.
+  (def- count-lazy-pairs ((vs (list ui/VNode)) (ls (list lay/LayoutNode)) (sm (map i64 i64)) (acc i64))
+      -> (res/Result i64 str)
+    (if (or (null vs) (null ls)) (res/Ok acc)
+      (match (count-lazy-pair (car vs) (car ls) sm acc)
+        ((res/Err e) (res/Err e))
+        ((res/Ok a1) (count-lazy-pairs (cdr vs) (cdr ls) sm a1)))))
+
+  ;; Zero-row dry-run layout over presentations stopping at the first window exceeding 128 rows.
+  (def- dry-count-pres ((ps (list ui/PresentEntry)) (vw-q4 i64) (vh-q4 i64)
+                        (dctx lay/LayoutCtx) (sm (map i64 i64)) (acc i64)) -> (res/Result i64 str)
+    (if (null ps) (res/Ok acc)
+      (let* ((pe (car ps)) (pr (ui/presententry-root pe))
+             (eh-q4 (if (fx= (ui/presententry-pres-kind pe) (p/AM-PRES-SHEET))
+                      (imax 0 (fx- vh-q4 (p/AM-SHEET-TOP-MARGIN-Q4))) vh-q4)))
+        (match (lay/layout-admitted-tree-at (zero-lazy-vn pr) 0 0 vw-q4 eh-q4 dctx)
+          ((res/Err code) (res/Err (cat "modal layout error code " (str code))))
+          ((res/Ok ln)
+           (match (count-lazy-pair pr ln sm acc)
+             ((res/Err e) (res/Err e))
+             ((res/Ok a1) (dry-count-pres (cdr ps) vw-q4 vh-q4 dctx sm a1))))))))
+
+  ;; Compute exact total lazy-list rows across root + presentations with ZERO dummy row allocations & early exit > 128!
+  (def- dry-count-vt-rows ((vt ui/ViewTree) (vw-q4 i64) (vh-q4 i64)
+                           (dctx lay/LayoutCtx) (sm (map i64 i64))) -> (res/Result i64 str)
+    (match (ui/viewtree-root vt)
+      ((res/None) (dry-count-pres (ui/viewtree-present-stack vt) vw-q4 vh-q4 dctx sm 0))
+      ((res/Some rn)
+       (match (lay/layout-admitted-tree-at (zero-lazy-vn rn) 0 0 vw-q4 vh-q4 dctx)
+         ((res/Err code) (res/Err (cat "layout error code " (str code))))
+         ((res/Ok ln)
+          (match (count-lazy-pair rn ln sm 0)
+            ((res/Err e) (res/Err e))
+            ((res/Ok a1) (dry-count-pres (ui/viewtree-present-stack vt) vw-q4 vh-q4 dctx sm a1))))))))
+
+  ;; Count total nodes in a materialized row VNode bounded by cap (stops early on overflow).
+  (def- row-node-count ((vn ui/VNode) (acc i64) (cap i64)) -> i64
+    (if (fx> acc cap) acc (row-node-count-cs (ui/vnode-children vn) (fx+ acc 1) cap)))
+
+  ;; Tail helper counting child VNodes of a materialized row up to cap.
+  (def- row-node-count-cs ((cs (list ui/VNode)) (acc i64) (cap i64)) -> i64
+    (if (or (null cs) (fx> acc cap)) acc (row-node-count-cs (cdr cs) (row-node-count (car cs) acc cap) cap)))
+
+  ;; Evaluate view(state), admit canonical ViewTree, count exact lazy windows with zero dummy rows (early stop > 128),
+  ;; and enforce ONE aggregate <=128 row / <=250000 fuel / <=8192 node envelope before any render-row callback runs!
+  (def- eval-and-layout ((m fe/MirMod) (fns (pvec fe/MirFn)) (st TVal)
+                         (vw i64) (vh i64) (sm (map i64 i64))) -> (res/Result FlatRes str)
+    (match (invoke-fn-budget fns (fe/mirmod-entry-view m) (list st) (EVAL-FUEL))
+      ((res/Err e) (res/Err e))
+      ((res/Ok vp)
+       (let ((vv (car vp)) (rem-fuel (cdr vp)))
+         (match (decode-view-result vv)
+           ((res/Err e) (res/Err e))
+           ((res/Ok vt)
+            (let ((adm (lay/view-admit-meta (p/AM-PROFILE-UI-V1) vt)))
+              (if (fx< adm 0) (res/Err (cat "view admission rejected (code " (str adm) ")"))
+                (let* ((vw-q4 (fxshl vw 4)) (vh-q4 (fxshl vh 4))
+                       (w0 (match (ui/viewtree-root vt) ((res/None) (cons 0 nil))
+                             ((res/Some rn) (count-vn-static rn (cons 0 nil)))))
+                       (w1 (count-pres-static (ui/viewtree-present-stack vt) w0))
+                       (static-nodes (car w1)) (has-lazy (cdr w1)) (ks (map-keys sm))
+                       (lss (make-list-states ks sm nil)) (sss (make-scroll-states ks sm nil))
+                       (mtxt (lambda ((txt str) (_fid i64) (_fw i64) (fs i64) (mw i64)) -> (pair i64 i64)
+                               (lay/default-measure-text txt _fid _fw fs mw))))
+                  (if (fx> static-nodes 8192) (res/Err "view static node count exceeds studio node quota (8192)")
+                    (let ((dry-res
+                            (if (not has-lazy) (res/Ok 0)
+                              (let ((dctx (lay/make-layoutctx 16 nil mtxt (res/None) lss sss (p/AM-PROFILE-UI-V1))))
+                                (dry-count-vt-rows vt vw-q4 vh-q4 dctx sm)))))
+                      (match dry-res
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok actual-rows)
+                         (cond
+                           ((fx> actual-rows 128) (res/Err "aggregate lazy-list window exceeds studio row quota (128)"))
+                           ((and (fx> actual-rows 0)
+                                 (or (fx<= (fx/ rem-fuel actual-rows) 0)
+                                     (fx<= (fx/ (imax 0 (fx- 8192 static-nodes)) actual-rows) 0)))
+                            (res/Err "aggregate lazy-list budget exhausted before row materialization"))
+                           (t
+                            (let* ((row-denom (imax 1 actual-rows))
+                                   (per-row-fuel (fx/ rem-fuel row-denom))
+                                   (per-row-nodes (imax 1 (fx/ (imax 1 (fx- 8192 static-nodes)) row-denom)))
+                                   (rr-fn (if (fx= (fe/mirmod-entry-render-row m) 65535) (res/None)
+                                            (res/Some (lambda ((lid i64) (idx i64)) -> (res/Result ui/VNode i64)
+                                                        (match (invoke-fn-budget fns (fe/mirmod-entry-render-row m)
+                                                                 (list st (TVInt lid) (TVInt idx)) per-row-fuel)
+                                                          ((res/Err _) (res/Err (p/AM-ERR-FUEL)))
+                                                          ((res/Ok rp)
+                                                           (match (car rp)
+                                                             ((TVVNode vn)
+                                                              (if (fx> (row-node-count vn 0 per-row-nodes) per-row-nodes)
+                                                                (res/Err (p/AM-ERR-FUEL)) (res/Ok vn)))
+                                                             (_ (res/Err (p/AM-ERR-INVALID))))))))))
+                                   (lctx (lay/make-layoutctx 16 nil mtxt rr-fn lss sss (p/AM-PROFILE-UI-V1)))
+                                   (fr-init (make-flatres 1 nil (map) nil 0)))
+                              (match (ui/viewtree-root vt)
+                                ((res/None) (layout-presents (ui/viewtree-present-stack vt) vw-q4 vh-q4 lctx sm 100 1 fr-init))
+                                ((res/Some rn)
+                                 (match (lay/layout-admitted-tree-at rn 0 0 vw-q4 vh-q4 lctx)
+                                   ((res/Err code)
+                                    (if (fx= code (p/AM-ERR-FUEL))
+                                      (res/Err "lazy row exceeded aggregate view fuel or node quota")
+                                      (res/Err (cat "layout error code " (str code)))))
+                                   ((res/Ok ln)
+                                    (let ((fr1 (flatten-layout ln 0 0 0 0 0 -1 -1 0 0 nil sm fr-init)))
+                                      (layout-presents (ui/viewtree-present-stack vt) vw-q4 vh-q4 lctx sm 100 1 fr1))))))))))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Genuine incremental single-def MIR patching on INC-MODE-FAST
+  ;; ---------------------------------------------------------------------------
+
+  ;; Convert TopForm list from inc-split-forms into a pvec of raw source slices.
+  (def- forms->raw-pvec ((fs (list ic/TopForm)) (acc (pvec str))) -> (pvec str)
+    (if (null fs) acc (forms->raw-pvec (cdr fs) (pvec-push acc (ic/topform-raw (car fs))))))
+
+  ;; Patch only functions whose top-level form text changed, via fe/fe-lower-single-def.
+  (def- patch-changed-fns ((old-fs (pvec str)) (new-fs (pvec str))
+                           (env fe/FeEnv) (i i64) (n i64) (fn-vec (pvec fe/MirFn)))
+      -> (res/Result (pvec fe/MirFn) str)
+    (if (fx>= i n)
+      (res/Ok fn-vec)
+      (let ((oraw (pvec-ref old-fs i))
+            (nraw (pvec-ref new-fs i))
+            (fidx (fe/fe-form-fn-index env i)))
+        (if (or (fx< fidx 0) (equal oraw nraw))
+          (patch-changed-fns old-fs new-fs env (fx+ i 1) n fn-vec)
+          (match (fe/fe-lower-single-def nraw env fidx)
+            ((res/Err e) (res/Err e))
+            ((res/Ok mfn)
+             (patch-changed-fns old-fs new-fs env (fx+ i 1) n (pvec-set fn-vec fidx mfn))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Public TouchRt lifecycle & interactive input verbs
+  ;; ---------------------------------------------------------------------------
+
+  ;; Map touch.inc_compile mode integer to honest reload-mode label.
+  (def- inc-mode-str ((m i64)) -> str
+    (cond
+      ((fx= m (ic/INC-MODE-NOOP)) "noop")
+      ((fx= m (ic/INC-MODE-FAST)) "incremental-mir")
+      ((fx= m (ic/INC-MODE-SCHEMA)) "schema-mir")
+      (t "full-mir")))
+
+  ;; Cold-compile Touch .aln app source and mount headless TouchRt at validated viewport vw x vh.
+  (def touch-rt-init ((app str) (src str) (vw i64) (vh i64)) -> (res/Result TouchRt str)
+    (let ((w0 (if (fx<= vw 0) 390 vw)) (h0 (if (fx<= vh 0) 844 vh)))
+      (if (not (lint/valid-viewport? w0 h0))
+        (res/Err "viewport dimensions out of allowed bounds [64..4096]")
+        (match (ic/inc-init src)
+          ((ic/IncErr code msg) (res/Err (cat "compile error (" (str code) "): " msg)))
+          ((ic/IncOk sess ambc _ stats)
+           (match (fe/fe-compile-env src)
+             ((res/Err ep) (res/Err (cat "fe error (" (str (car ep)) "): " (cdr ep))))
+             ((res/Ok ep)
+              (let* ((env (car ep))
+                     (mir (cdr ep))
+                     (rforms (forms->raw-pvec (ic/inc-split-forms src) (pvec-empty)))
+                     (fns (fns->pvec (fe/mirmod-fns mir) (pvec-empty))))
+                (match (invoke-fn fns (fe/mirmod-entry-init mir) nil)
+                  ((res/Err e) (res/Err (cat "init() failed: " e)))
+                  ((res/Ok st0)
+                   (match (eval-and-layout mir fns st0 w0 h0 (map))
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok fr)
+                      (let ((sp (anim/spring-start 0.0 0.0 0.0)))
+                        (res/Ok (make-touchrt app sess env rforms mir fns st0 (map) (flatres-scroll-keys fr)
+                                              (flatres-active-screen fr) sp w0 h0 0 1 "cold"
+                                              (ic/incstats-recompiled-fns stats) (len ambc) 0 0
+                                              nil (flatres-boxes fr) (flatres-binds fr) "")))))))))))))))
+
+  ;; Incremental hot-reload: uses fe-lower-single-def on INC-MODE-FAST, full compile only on schema/sig change.
+  (def touch-rt-reload ((rt TouchRt) (src str) (elapsed-us i64)) -> (res/Result TouchRt str)
+    (match (ic/inc-update (touchrt-inc rt) src)
+      ((ic/IncErr code msg) (res/Err (cat "reload compile error (" (str code) "): " msg)))
+      ((ic/IncOk next-sess ambc amdp stats)
+       (let ((m-code (ic/incstats-mode stats)))
+         (cond
+           ((fx= m-code (ic/INC-MODE-NOOP))
+            (res/Ok (make-touchrt (touchrt-app rt) next-sess (touchrt-fe-env rt) (touchrt-raw-forms rt)
+                                  (touchrt-mir rt) (touchrt-fn-vec rt) (touchrt-state rt)
+                                  (touchrt-scroll-map rt) (touchrt-scroll-keys rt) (touchrt-active-screen rt)
+                                  (touchrt-spring rt) (touchrt-vw rt) (touchrt-vh rt) (touchrt-clock-ms rt)
+                                  (fx+ (touchrt-seq rt) 1) "noop" 0 (len ambc) 0 elapsed-us
+                                  nil (touchrt-boxes rt) (touchrt-binds-map rt) (touchrt-last-hit rt))))
+           ((fx= m-code (ic/INC-MODE-FAST))
+            (let ((new-rforms (forms->raw-pvec (ic/inc-split-forms src) (pvec-empty))))
+              (if (fx= (pvec-len (touchrt-raw-forms rt)) (pvec-len new-rforms))
+                (match (patch-changed-fns (touchrt-raw-forms rt) new-rforms (touchrt-fe-env rt) 0
+                                          (pvec-len new-rforms) (touchrt-fn-vec rt))
+                  ((res/Err e) (res/Err (cat "incremental lower error: " e)))
+                  ((res/Ok new-fns)
+                   (match (eval-and-layout (touchrt-mir rt) new-fns (touchrt-state rt)
+                                           (touchrt-vw rt) (touchrt-vh rt) (touchrt-scroll-map rt))
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok fr)
+                      (let ((diffs (preserved-diffs-for (touchrt-mir rt) (touchrt-state rt))))
+                        (res/Ok (make-touchrt (touchrt-app rt) next-sess (touchrt-fe-env rt) new-rforms
+                                              (touchrt-mir rt) new-fns (touchrt-state rt)
+                                              (touchrt-scroll-map rt) (flatres-scroll-keys fr)
+                                              (flatres-active-screen fr)
+                                              (touchrt-spring rt) (touchrt-vw rt) (touchrt-vh rt)
+                                              (touchrt-clock-ms rt) (fx+ (touchrt-seq rt) 1) "incremental-mir"
+                                              (ic/incstats-recompiled-fns stats) (len ambc) (len amdp)
+                                              elapsed-us diffs (flatres-boxes fr) (flatres-binds fr)
+                                              (touchrt-last-hit rt))))))))
+                (touch-rt-reload-full rt next-sess src ambc amdp stats m-code elapsed-us))))
+           (t (touch-rt-reload-full rt next-sess src ambc amdp stats m-code elapsed-us)))))))
+
+  ;; Full MIR recompile + recursive schema migration path used on schema/signature changes.
+  (def- touch-rt-reload-full ((rt TouchRt) (next-sess ic/IncSession) (src str)
+                              (ambc str) (amdp str) (stats ic/IncStats) (m-code i64) (elapsed-us i64))
+      -> (res/Result TouchRt str)
+    (match (fe/fe-compile-env src)
+      ((res/Err ep) (res/Err (cat "reload fe error (" (str (car ep)) "): " (cdr ep))))
+      ((res/Ok ep)
+       (let* ((new-env (car ep))
+              (new-mir (cdr ep))
+              (new-rforms (forms->raw-pvec (ic/inc-split-forms src) (pvec-empty)))
+              (new-fns (fns->pvec (fe/mirmod-fns new-mir) (pvec-empty))))
+         (match (migrate-state (touchrt-mir rt) (touchrt-state rt) new-mir new-fns)
+           ((res/Err e) (res/Err (cat "state migrate error: " e)))
+           ((res/Ok mp)
+            (match (eval-and-layout new-mir new-fns (car mp) (touchrt-vw rt) (touchrt-vh rt)
+                                    (touchrt-scroll-map rt))
+              ((res/Err e) (res/Err e))
+              ((res/Ok fr)
+               (res/Ok (make-touchrt (touchrt-app rt) next-sess new-env new-rforms new-mir new-fns
+                                     (car mp) (touchrt-scroll-map rt) (flatres-scroll-keys fr)
+                                     (flatres-active-screen fr)
+                                     (touchrt-spring rt) (touchrt-vw rt) (touchrt-vh rt)
+                                     (touchrt-clock-ms rt) (fx+ (touchrt-seq rt) 1)
+                                     (inc-mode-str m-code) (ic/incstats-recompiled-fns stats)
+                                     (len ambc) (len amdp) elapsed-us (cdr mp)
+                                     (flatres-boxes fr) (flatres-binds fr)
+                                     (touchrt-last-hit rt)))))))))))
+
+  ;; Construct synthetic Event TVStruct (type_id 32000) matching touch.fe canonical Event ABI.
+  (def- make-event-val ((cid i64) (node-id i64) (hid i64) (a0 i64) (a1 i64) (txt str)) -> TVal
+    (TVStruct 32000 cid (list->pvec (list (TVInt node-id) (TVInt hid) (TVInt a0) (TVInt a1)
+                                          (TVInt 0) (TVInt 0) (TVInt 0) (TVStr txt))
+                                    (pvec-empty))))
+
+  ;; Shared helper updating TouchRt runtime state/layout/viewport/clock/mode/step-us fields cleanly.
+  (def- rt-set ((rt TouchRt) (st TVal) (sm (map i64 i64)) (sks (list (tuple i64 i64 i64 i64 i64)))
+                (ascr i64) (sp anim/SpringState) (vw i64) (vh i64) (clk i64) (seq i64)
+                (rm str) (sus i64) (dfs (list dt/DevStateDiff)) (bs (list lint/StudioBox))
+                (bm (map i64 (list ui/EventBind))) (hit str)) -> TouchRt
+    (make-touchrt (touchrt-app rt) (touchrt-inc rt) (touchrt-fe-env rt) (touchrt-raw-forms rt)
+                  (touchrt-mir rt) (touchrt-fn-vec rt) st sm sks ascr sp vw vh clk seq rm
+                  (touchrt-recompiled-fns rt) (touchrt-ambc-bytes rt) (touchrt-amdp-bytes rt) sus dfs bs bm hit))
+
+  ;; Run update(state, ev) and re-layout the Touch UI tree.
+  (def- dispatch-ev ((rt TouchRt) (ev TVal) (hit-key str) (sm (map i64 i64)) (sp anim/SpringState)) -> (res/Result TouchRt str)
+    (match (invoke-fn (touchrt-fn-vec rt) (fe/mirmod-entry-update (touchrt-mir rt)) (list (touchrt-state rt) ev))
+      ((res/Err e) (res/Err (cat "update() failed: " e)))
+      ((res/Ok uv)
+       (let ((st1 (match uv ((TVPair ns _) ns) (_ uv))))
+         (match (eval-and-layout (touchrt-mir rt) (touchrt-fn-vec rt) st1 (touchrt-vw rt) (touchrt-vh rt) sm)
+           ((res/Err e) (res/Err e))
+           ((res/Ok fr)
+            (res/Ok (rt-set rt st1 sm (flatres-scroll-keys fr) (flatres-active-screen fr) sp
+                            (touchrt-vw rt) (touchrt-vh rt) (touchrt-clock-ms rt) (fx+ (touchrt-seq rt) 1)
+                            (touchrt-reload-mode rt) (touchrt-step-us rt) (touchrt-diffs rt)
+                            (flatres-boxes fr) (flatres-binds fr) hit-key))))))))
+
+  ;; Check whether point (x, y) lies inside box rect, effective clip rect, AND belongs strictly to active-screen!
+  ;; Filtering by exact screen-id prevents even high-z base buttons (e.g. z=200) from receiving taps through a modal!
+  (def- box-hit? ((b lint/StudioBox) (x i64) (y i64) (act-scr i64)) -> bool
+    (let* ((bx0 (lint/studiobox-x b)) (by0 (lint/studiobox-y b))
+           (bx1 (fx+ bx0 (lint/studiobox-w b))) (by1 (fx+ by0 (lint/studiobox-h b)))
+           (cw (lint/studiobox-clip-w b)) (ch (lint/studiobox-clip-h b))
+           (has-clip (and (fx>= cw 0) (fx>= ch 0)))
+           (cx0 (if has-clip (imax bx0 (lint/studiobox-clip-x b)) bx0))
+           (cy0 (if has-clip (imax by0 (lint/studiobox-clip-y b)) by0))
+           (cx1 (if has-clip (imin bx1 (fx+ (lint/studiobox-clip-x b) cw)) bx1))
+           (cy1 (if has-clip (imin by1 (fx+ (lint/studiobox-clip-y b) ch)) by1)))
+      (and (lint/studiobox-interactive b)
+           (fx= (lint/studiobox-screen-id b) act-scr)
+           (fx< cx0 cx1) (fx< cy0 cy1)
+           (fx>= x cx0) (fx< x cx1) (fx>= y cy0) (fx< y cy1))))
+
+  ;; Clipped hit-test (x, y) restricted strictly to active presentation screen!
+  (def- hit-test-loop ((bs (list lint/StudioBox)) (x i64) (y i64) (act-scr i64)
+                       (best (res/Option lint/StudioBox))) -> (res/Option lint/StudioBox)
+    (if (null bs)
+      best
+      (let* ((b (car bs))
+             (next-best
+               (if (not (box-hit? b x y act-scr))
+                 best
+                 (match best
+                   ((res/None) (res/Some b))
+                   ((res/Some pb)
+                    (if (or (fx> (lint/studiobox-z-order b) (lint/studiobox-z-order pb))
+                            (and (fx= (lint/studiobox-z-order b) (lint/studiobox-z-order pb))
+                                 (fx>= (lint/studiobox-id b) (lint/studiobox-id pb))))
+                      (res/Some b) best))))))
+        (hit-test-loop (cdr bs) x y act-scr next-best))))
+
+  ;; Resolve event-kind-specific handler_id for a box id (falls back to box default handler_id).
+  (def- box-ev-handler ((rt TouchRt) (b lint/StudioBox) (ev-kind i64)) -> i64
+    (let* ((bs (get-or (touchrt-binds-map rt) (lint/studiobox-id b) nil))
+           (h (find-bind-handler bs ev-kind)))
+      (if (fx> h 0) h (lint/studiobox-handler-id b))))
+
+  ;; Return copy of TouchRt with incremented seq and updated last-hit string.
+  (def- rt-bump-hit ((rt TouchRt) (hit str)) -> TouchRt
+    (rt-set rt (touchrt-state rt) (touchrt-scroll-map rt) (touchrt-scroll-keys rt) (touchrt-active-screen rt)
+            (touchrt-spring rt) (touchrt-vw rt) (touchrt-vh rt) (touchrt-clock-ms rt) (fx+ (touchrt-seq rt) 1)
+            (touchrt-reload-mode rt) (touchrt-step-us rt) (touchrt-diffs rt)
+            (touchrt-boxes rt) (touchrt-binds-map rt) hit))
+
+  ;; Handle pointer tap at (x, y): clipped hit-test restricted strictly to active screen-id.
+  (def touch-rt-tap ((rt TouchRt) (x i64) (y i64)) -> (res/Result TouchRt str)
+    (match (hit-test-loop (touchrt-boxes rt) x y (touchrt-active-screen rt) (res/None))
+      ((res/None) (res/Ok (rt-bump-hit rt "miss")))
+      ((res/Some b)
+       (let* ((is-tog (equal (lint/studiobox-kind b) "TOGGLE"))
+              (ek (if is-tog (p/AM-EV-TOGGLE) (p/AM-EV-TAP)))
+              (hid (box-ev-handler rt b ek))
+              (sp1 (anim/spring-start 0.0 1.0 0.0)))
+         (dispatch-ev rt (make-event-val ek (lint/studiobox-vnode-key b) hid x y "")
+                      (lint/studiobox-key b) (touchrt-scroll-map rt) sp1)))))
+
+  ;; Find primary scrollable container belonging strictly to active-screen (blocks scrolling background under modals!).
+  (def- find-active-scroller ((sks (list (tuple i64 i64 i64 i64 i64))) (act-scr i64))
+      -> (res/Option (tuple i64 i64 i64 i64 i64))
+    (cond
+      ((null sks) (res/None))
+      ((fx= (at (car sks) 3) act-scr) (res/Some (car sks)))
+      (t (find-active-scroller (cdr sks) act-scr))))
+
+  ;; Apply scroll delta dy-px onto active screen's scrollable container starting from effective layout-clamped offset!
+  (def touch-rt-scroll ((rt TouchRt) (dy-px i64)) -> (res/Result TouchRt str)
+    (match (find-active-scroller (touchrt-scroll-keys rt) (touchrt-active-screen rt))
+      ((res/None) (res/Ok (rt-bump-hit rt "scroll:none")))
+      ((res/Some ent)
+       (let* ((sk (at ent 0)) (hid (at ent 1)) (max-q4 (at ent 2)) (eff-cur-q4 (at ent 4))
+              (raw-q4 (imax 0 (fx+ eff-cur-q4 (fxshl dy-px 4))))
+              (nxt-q4 (if (fx>= max-q4 0) (imin raw-q4 max-q4) raw-q4))
+              (sm1 (put (touchrt-scroll-map rt) sk nxt-q4)))
+         (dispatch-ev rt (make-event-val (p/AM-EV-SCROLL) sk hid nxt-q4 0 "")
+                      (cat "scroll:" (str (fxshr nxt-q4 4))) sm1 (touchrt-spring rt))))))
+
+  ;; Handle pointer drag from (x0, y0) to (x1, y1) (vertical drag scrolls content, else dispatches swipe).
+  (def touch-rt-drag ((rt TouchRt) (x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> (res/Result TouchRt str)
+    (let ((dx (fx- x1 x0)) (dy (fx- y1 y0)))
+      (if (fx> (if (fx< dy 0) (fx- 0 dy) dy) (if (fx< dx 0) (fx- 0 dx) dx))
+        (touch-rt-scroll rt (fx- 0 dy))
+        (dispatch-ev rt (make-event-val (p/AM-EV-SWIPE) 0 0 dx dy "")
+                     "drag" (touchrt-scroll-map rt) (touchrt-spring rt)))))
+
+  ;; Find target TEXT_FIELD box strictly on active-screen (blocks background text edits under modals!).
+  (def- find-text-target ((rt TouchRt) (bs (list lint/StudioBox)) (want-id i64) (act-scr i64)) -> (res/Option (pair i64 i64))
+    (if (null bs)
+      (res/None)
+      (let ((b (car bs)))
+        (if (and (fx= (lint/studiobox-screen-id b) act-scr)
+                 (or (and (fx> want-id 0)
+                          (or (fx= (lint/studiobox-id b) want-id) (fx= (lint/studiobox-vnode-key b) want-id)))
+                     (and (fx<= want-id 0) (equal (lint/studiobox-kind b) "TEXT_FIELD"))))
+          (res/Some (cons (lint/studiobox-vnode-key b) (box-ev-handler rt b (p/AM-EV-TEXT-CHANGE))))
+          (find-text-target rt (cdr bs) want-id act-scr)))))
+
+  ;; Dispatch text change event to active-screen TEXT_FIELD enforcing MAX-STR-BYTES ingress cap.
+  (def touch-rt-text ((rt TouchRt) (node-id i64) (txt str)) -> (res/Result TouchRt str)
+    (if (fx> (len txt) (MAX-STR-BYTES)) (res/Err "text input exceeds 256 KiB cap")
+      (match (find-text-target rt (touchrt-boxes rt) node-id (touchrt-active-screen rt))
+        ((res/None) (res/Ok (rt-bump-hit rt "text:none")))
+        ((res/Some tgt)
+         (dispatch-ev rt (make-event-val (p/AM-EV-TEXT-CHANGE) (car tgt) (cdr tgt) 0 0 txt)
+                      (cat "text:" (if (fx> (len txt) 64) (sub txt 0 (utf8-floor-boundary txt 64)) txt))
+                      (touchrt-scroll-map rt) (touchrt-spring rt))))))
+
+  ;; Dispatch native key input event enforcing MAX-STR-BYTES ingress cap.
+  (def touch-rt-key ((rt TouchRt) (k str)) -> (res/Result TouchRt str)
+    (if (fx> (len k) (MAX-STR-BYTES)) (res/Err "key input exceeds 256 KiB cap")
+      (dispatch-ev rt (make-event-val (p/AM-EV-NATIVE-EVENT) 0 0 0 0 k) (cat "key:" k)
+                   (touchrt-scroll-map rt) (touchrt-spring rt))))
+
+  ;; Resize viewport (validated strictly against [64..4096]) preserving state and scroll offsets.
+  (def touch-rt-resize ((rt TouchRt) (vw i64) (vh i64)) -> (res/Result TouchRt str)
+    (if (not (lint/valid-viewport? vw vh)) (res/Err "viewport dimensions out of allowed bounds [64..4096]")
+      (match (eval-and-layout (touchrt-mir rt) (touchrt-fn-vec rt) (touchrt-state rt) vw vh (touchrt-scroll-map rt))
+        ((res/Err e) (res/Err e))
+        ((res/Ok fr)
+         (res/Ok (rt-set rt (touchrt-state rt) (touchrt-scroll-map rt) (flatres-scroll-keys fr)
+                         (flatres-active-screen fr) (touchrt-spring rt) vw vh (touchrt-clock-ms rt)
+                         (fx+ (touchrt-seq rt) 1) (touchrt-reload-mode rt) (touchrt-step-us rt)
+                         (touchrt-diffs rt) (flatres-boxes fr) (flatres-binds fr) "resize"))))))
+
+  ;; Advance virtual clock by dt-ms stepping spring physics deterministically.
+  (def touch-rt-step ((rt TouchRt) (dt-ms i64)) -> (res/Result TouchRt str)
+    (let* ((ms (cond ((fx< dt-ms 1) 16) ((fx> dt-ms 10000) 10000) (t dt-ms)))
+           (sp1 (anim/spring-step (touchrt-spring rt) (anim/spring-snappy) (fx* ms 1000))))
+      (res/Ok (rt-set rt (touchrt-state rt) (touchrt-scroll-map rt) (touchrt-scroll-keys rt)
+                      (touchrt-active-screen rt) sp1 (touchrt-vw rt) (touchrt-vh rt)
+                      (fx+ (touchrt-clock-ms rt) ms) (fx+ (touchrt-seq rt) 1) (touchrt-reload-mode rt)
+                      (touchrt-step-us rt) (touchrt-diffs rt) (touchrt-boxes rt)
+                      (touchrt-binds-map rt) (touchrt-last-hit rt)))))
+
+  ;; Attach real wall-clock measured verb latency (op_us) in microseconds from the impure shell.
+  (def touch-rt-with-measured-us ((rt TouchRt) (us i64)) -> TouchRt
+    (rt-set rt (touchrt-state rt) (touchrt-scroll-map rt) (touchrt-scroll-keys rt) (touchrt-active-screen rt)
+            (touchrt-spring rt) (touchrt-vw rt) (touchrt-vh rt) (touchrt-clock-ms rt) (touchrt-seq rt)
+            (touchrt-reload-mode rt) (imax 0 us) (touchrt-diffs rt) (touchrt-boxes rt)
+            (touchrt-binds-map rt) (touchrt-last-hit rt)))
+
+  ;; Capture immutable TouchSnap including MirMod schema provenance for safe cross-reload restore.
+  (def touch-rt-snapshot ((rt TouchRt)) -> TouchSnap
+    (make-touchsnap (touchrt-mir rt) (touchrt-state rt) (touchrt-scroll-map rt)
+                    (touchrt-spring rt) (touchrt-clock-ms rt) (touchrt-vw rt) (touchrt-vh rt)))
+
+  ;; Restore TouchSnap, migrating state from snapshot's MirMod to current MirMod transactionally.
+  (def touch-rt-restore ((rt TouchRt) (sn TouchSnap)) -> (res/Result TouchRt str)
+    (match (migrate-state (touchsnap-mir sn) (touchsnap-state sn) (touchrt-mir rt) (touchrt-fn-vec rt))
+      ((res/Err e) (res/Err (cat "snapshot migrate error: " e)))
+      ((res/Ok mp)
+       (match (eval-and-layout (touchrt-mir rt) (touchrt-fn-vec rt) (car mp)
+                               (touchsnap-vw sn) (touchsnap-vh sn) (touchsnap-scroll-map sn))
+         ((res/Err e) (res/Err e))
+         ((res/Ok fr)
+          (res/Ok (rt-set rt (car mp) (touchsnap-scroll-map sn) (flatres-scroll-keys fr) (flatres-active-screen fr)
+                          (touchsnap-spring sn) (touchsnap-vw sn) (touchsnap-vh sn) (touchsnap-clock-ms sn)
+                          (fx+ (touchrt-seq rt) 1) "snapshot-restore" (touchrt-step-us rt) (cdr mp)
+                          (flatres-boxes fr) (flatres-binds fr) "restore")))))))
+
+  ;; Build InspectPayload separating single-frame budget (est_frame_us) from verb op_us.
+  (def touch-rt-inspect ((rt TouchRt) (snaps (list str))) -> lint/InspectPayload
+    (let* ((bs (touchrt-boxes rt))
+           (vw (touchrt-vw rt)) (vh (touchrt-vh rt))
+           (op-us (touchrt-step-us rt))
+           (est-us (fx+ 120 (fx* (len bs) 18)))
+           (ws (lint/lint-boxes-bg bs vw vh est-us 8333 (TOUCH-BG-RGBA)))
+           (tel (list (lint/make-telslot "ambc_bytes" (str (touchrt-ambc-bytes rt)))
+                      (lint/make-telslot "amdp_bytes" (str (touchrt-amdp-bytes rt)))
+                      (lint/make-telslot "recompiled_fns" (str (touchrt-recompiled-fns rt)))
+                      (lint/make-telslot "scroll_y_px" (str (fxshr (first-scroll-y (touchrt-scroll-map rt)) 4)))
+                      (lint/make-telslot "spring_pos" (str (int (f64* (anim/springstate-pos (touchrt-spring rt)) 100.0))))
+                      (lint/make-telslot "last_hit" (touchrt-last-hit rt))
+                      (lint/make-telslot "box_count" (str (len bs)))
+                      (lint/make-telslot "lint_count" (str (len ws)))))
+           (sfs (state-fields-summary (touchrt-mir rt) (touchrt-state rt)
+                                      (touchrt-scroll-map rt) (touchrt-spring rt))))
+      (lint/make-inspectpayload "touch" (touchrt-app rt) (touchrt-seq rt) (touchrt-seq rt)
+                                (touchrt-clock-ms rt) vw vh est-us op-us est-us
+                                (touchrt-reload-mode rt) (touchrt-recompiled-fns rt)
+                                (touchrt-amdp-bytes rt) sfs (touchrt-diffs rt) bs ws tel snaps
+                                (touchrt-schema-hash rt))))
+
+  ;; Exact untruncated canonical 61-bit FNV-1a fingerprint over a live TVal pvec (fail-closed on budget!).
+  (def- hash-tval-pvec ((xs (pvec TVal)) (i i64) (n i64) (h i64) (bud i64)) -> (res/Result (pair i64 i64) str)
+    (if (fx>= i n) (res/Ok (cons h bud))
+      (match (hash-tval-go (pvec-ref xs i) h bud)
+        ((res/Err e) (res/Err e))
+        ((res/Ok r) (hash-tval-pvec xs (fx+ i 1) n (car r) (cdr r))))))
+
+  ;; Hash one TVal node with full canonical tag/value coverage; fails closed when node budget exhausts.
+  (def- hash-tval-go ((v TVal) (h i64) (bud i64)) -> (res/Result (pair i64 i64) str)
+    (if (fx<= bud 0) (res/Err "Touch state exceeds studio hash node budget (65536)")
+      (let ((b1 (fx- bud 1)))
+        (match v
+          ((TVNil) (res/Ok (cons (lint/hash-mix h 1) b1)))
+          ((TVBool b) (res/Ok (cons (lint/hash-mix (lint/hash-mix h 2) (if b 1 0)) b1)))
+          ((TVInt n) (res/Ok (cons (lint/hash-mix (lint/hash-mix h 3) n) b1)))
+          ((TVStr s) (res/Ok (cons (lint/hash-str (lint/hash-mix h 4) s) b1)))
+          ((TVPair a b) (match (hash-tval-go a (lint/hash-mix h 5) b1)
+                          ((res/Err e) (res/Err e)) ((res/Ok r1) (hash-tval-go b (car r1) (cdr r1)))))
+          ((TVVec xs) (hash-tval-pvec xs 0 (pvec-len xs) (lint/hash-mix (lint/hash-mix h 6) (pvec-len xs)) b1))
+          ((TVStruct ti ci fs) (hash-tval-pvec fs 0 (pvec-len fs) (lint/hash-mix (lint/hash-mix (lint/hash-mix h 7) ti) ci) b1))
+          ((TVVNode vn) (res/Ok (cons (lint/hash-mix (lint/hash-mix h 8) (ui/vnode-kind vn)) b1)))
+          ((TVEffect ef) (res/Ok (cons (lint/hash-mix (lint/hash-mix h 9) (ui/effect-kind ef)) b1)))))))
+
+  ;; Hash sorted scroll-map entries into rolling fingerprint h.
+  (def- hash-scroll-map ((ks (list i64)) (sm (map i64 i64)) (h i64)) -> i64
+    (if (null ks) h (let ((k (car ks))) (hash-scroll-map (cdr ks) sm (lint/hash-mix (lint/hash-mix h k) (get-or sm k 0))))))
+
+  ;; Export fail-closed canonical typed state fingerprint (full TVal + budget-checked O(N log N) scroll map + spring).
+  (def touch-rt-state-hash ((rt TouchRt)) -> (res/Result i64 str)
+    (match (hash-tval-go (touchrt-state rt) 2166136261 65536)
+      ((res/Err e) (res/Err e))
+      ((res/Ok r0)
+       (let ((sm (touchrt-scroll-map rt)))
+         (if (fx> (map-len sm) (cdr r0))
+           (res/Err "Touch state exceeds studio hash node budget (65536)")
+           (let* ((sp (touchrt-spring rt))
+                  (h1 (hash-scroll-map (lint/sort-i64-list (map-keys sm)) sm (car r0)))
+                  (h2 (lint/hash-mix (lint/hash-mix h1 (touchrt-active-screen rt)) (touchrt-clock-ms rt))))
+             (res/Ok (lint/hash-f64 (lint/hash-f64 (lint/hash-f64 h2 (anim/springstate-pos sp))
+                                                   (anim/springstate-vel sp)) (anim/springstate-target sp)))))))))
+
+  ;; Render current Touch UI boxes to a contiguous RGBA8 u8-vec framebuffer honoring clip rects.
+  (def touch-rt-render-rgba ((rt TouchRt)) -> u8-vec
+    (ru/rgba-draw-boxes! (touchrt-vw rt) (touchrt-vh rt) (TOUCH-BG-RGBA) (touchrt-boxes rt))))

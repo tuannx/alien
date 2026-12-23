@@ -780,22 +780,22 @@
       (scan-clean-lut s (fx+ i 1) hi lut)
       i))
 
-  ;; 32-byte (4x u64) unrolled + overlapping 8-byte tail span comparator over s[a..a+m) vs s[b..b+m).
+  ;; 32-byte (4x u64) single-branch XOR-OR unrolled + overlapping 8-byte tail span comparator over s[a..a+m) vs s[b..b+m).
   (def- span-eq? ((s str) (a i64) (b i64) (m i64)) -> bool
     (cond
       ((fx>= m 32)
-       (and (u64= (bytes-u64-at s a) (bytes-u64-at s b))
-            (u64= (bytes-u64-at s (fx+ a 8)) (bytes-u64-at s (fx+ b 8)))
-            (u64= (bytes-u64-at s (fx+ a 16)) (bytes-u64-at s (fx+ b 16)))
-            (u64= (bytes-u64-at s (fx+ a 24)) (bytes-u64-at s (fx+ b 24)))
+       (and (u64= (u64-or (u64-or (u64-xor (bytes-u64-at s a) (bytes-u64-at s b))
+                                  (u64-xor (bytes-u64-at s (fx+ a 8)) (bytes-u64-at s (fx+ b 8))))
+                          (u64-or (u64-xor (bytes-u64-at s (fx+ a 16)) (bytes-u64-at s (fx+ b 16)))
+                                  (u64-xor (bytes-u64-at s (fx+ a 24)) (bytes-u64-at s (fx+ b 24))))) (u64 0))
             (span-eq? s (fx+ a 32) (fx+ b 32) (fx- m 32))))
       ((fx>= m 16)
-       (and (u64= (bytes-u64-at s a) (bytes-u64-at s b))
-            (u64= (bytes-u64-at s (fx+ a 8)) (bytes-u64-at s (fx+ b 8)))
+       (and (u64= (u64-or (u64-xor (bytes-u64-at s a) (bytes-u64-at s b))
+                          (u64-xor (bytes-u64-at s (fx+ a 8)) (bytes-u64-at s (fx+ b 8)))) (u64 0))
             (span-eq? s (fx+ a 16) (fx+ b 16) (fx- m 16))))
       ((fx>= m 8)
-       (and (u64= (bytes-u64-at s a) (bytes-u64-at s b))
-            (u64= (bytes-u64-at s (fx- (fx+ a m) 8)) (bytes-u64-at s (fx- (fx+ b m) 8)))))
+       (u64= (u64-or (u64-xor (bytes-u64-at s a) (bytes-u64-at s b))
+                     (u64-xor (bytes-u64-at s (fx- (fx+ a m) 8)) (bytes-u64-at s (fx- (fx+ b m) 8)))) (u64 0)))
       ((fx>= m 4)
        (and (fx= (bytes-u32-at s a) (bytes-u32-at s b))
             (fx= (bytes-u32-at s (fx- (fx+ a m) 4)) (bytes-u32-at s (fx- (fx+ b m) 4)))))
@@ -968,17 +968,18 @@
             (let ((rv (directcfg-rvals cfg))) (if (null rv) nil (at rv h)))
             (let ((rm (directcfg-rmap cfg))) (if (null rm) nil (get rm (sub s r0 r1)))))))))
 
-  ;; Single-pass scanner for a clean link label s[i..hi) up to ']': returns (rb | (1<<27)) when clean, else delegates.
-  (def- scan-fast-label-loop ((s str) (i i64) (l0 i64) (hi i64) (clut str) (flut str)) -> i64
+  ;; Single-pass scanner for a clean link label s[i..lim) up to ']': returns (rb | (1<<27)) when clean, else delegates.
+  (def- scan-fast-label-loop ((s str) (i i64) (l0 i64) (lim i64) (hi i64) (clut str) (flut str)) -> i64
     (cond
-      ((or (fx>= i hi) (fx> (fx- i l0) 999)) -1)
+      ((fx>= i lim) -1)
       ((fx= (byte s i) 93) (fxor i (fxshl 1 27)))
-      ((fx= (byte clut (byte s i)) 0) (scan-fast-label-loop s (fx+ i 1) l0 hi clut flut))
+      ((fx= (byte clut (byte s i)) 0) (scan-fast-label-loop s (fx+ i 1) l0 lim hi clut flut))
       (t (scan-flat-link-label s i l0 hi flut))))
 
   ;; Scans `[label]` starting at l0 = '[' + 1; bit 27 signals 100% clean HTML-safe plain label (zero stream-flat-body).
   (def- scan-fast-label ((s str) (l0 i64) (hi i64) (flut str)) -> i64
-    (scan-fast-label-loop s l0 l0 hi (flat-clean-lut) flut))
+    (let ((lim (if (fx< (fx+ l0 1000) hi) (fx+ l0 1000) hi)))
+      (scan-fast-label-loop s l0 l0 lim hi (flat-clean-lut) flut)))
 
   ;; Direct single-pass streaming emitter for flat body s[i..end) inside *...*, ~~...~~, or `[...]` via frameless scan-clean-lut.
   (def- stream-flat-body ((s str) (lo i64) (hi i64) (i i64) (end i64) (allow-link? bool) (sb !strbuf) (cfg DirectCfg)) -> !strbuf
@@ -1410,19 +1411,17 @@
                                (emit-inline-at! s sp hi d spb cfg))))
           (if (fx<= (strbuf-len s1) 3) s1 (emit-close-fast! s1 tag tc))))))
 
-  ;; Renders one fenced code block using pre-probed hit slot and cached AVX2 next-hit h1 (single contiguous span on miss).
-  (def- emit-fence-bc! ((s str) (il i64) (ih i64) (nxt i64) (tlo i64) (chi i64) (hit i64)
-                        (h1 i64) (f3 bool) (sb !strbuf) (rem i64) (bc &i64-vec) (cap i64)) -> !strbuf
+  ;; Emits fenced code opening tag + escaped line 1 s[nxt..tlo) into sb (returns sb-bail3 on cap overflow).
+  (def- emit-fence-l1! ((s str) (il i64) (ih i64) (nxt i64) (tlo i64) (chi i64) (h1 i64) (f3 bool)
+                        (sb !strbuf) (rem i64) (cap i64)) -> !strbuf
     (let* ((nd (fx+ 64 (fx* 6 (fx+ (fx- ih il) (fx- chi nxt)))))
            (r0 (if (fx>= rem nd) rem (fx- cap (strbuf-len sb)))))
       (if (fx< r0 nd) (sb-bail3 sb)
-        (let* (((s0 !strbuf) (if (fx> ih il)
-                               (push-lit! (if f3 (push-span-fast! (push-lit! sb "<pre><code class=\"language-") s il ih)
-                                            (push-esc-u64! s il ih (push-lit! sb "<pre><code class=\"language-"))) "\">")
-                               (push-lit! sb "<pre><code>")))
-               ((s1 !strbuf) (push-esc-code-simd! s nxt (if (fx>= hit 0) tlo chi) s0 h1))
-               ((s2 !strbuf) (if (fx>= hit 0) (bc-copy! s1 (at bc (fx+ hit 3)) (at bc (fx+ hit 4)) cap) s1)))
-          (if (fx<= (strbuf-len s2) 3) s2 (push-lit! s2 "</code></pre>\n"))))))
+        (let (((s0 !strbuf) (if (fx> ih il)
+                              (push-lit! (if f3 (push-span-fast! (push-lit! sb "<pre><code class=\"language-") s il ih)
+                                           (push-esc-u64! s il ih (push-lit! sb "<pre><code class=\"language-"))) "\">")
+                              (push-lit! sb "<pre><code>"))))
+          (push-esc-code-simd! s nxt tlo s0 h1)))))
 
   ;; Renders a bcache-hit paragraph with space-bounded clause backref (hit >= 0; keeps stream-blocks-loop tiny on Wasm32).
   (def- emit-para-clause-bc! ((s str) (p i64) (p2 i64) (brk i64) (phi i64) (cln bool) (hit i64)
@@ -1553,18 +1552,23 @@
                  (let* ((_e1 (d-eol ,s ,nxt _chi)) (_tlo (if (fx< _e1 _chi) (fx+ _e1 1) _chi))
                         (_can (and (fx>= (fx- _chi _tlo) 32) (fx> (at ,bc 391) 0)))
                         (_hit (if _can (bc-find-exact ,bc ,s _tlo _chi 5) -1))
-                        (_o0 (fx+ (strbuf-len ,sb) (fx+ (if (fx< _il _ih) (fx+ 29 (fx- _ih _il)) 11) (fx- _tlo ,nxt))))
                         (_h1 (next-html-hit ,s ,nxt ,n (at ,bc 395)))
-                        ((_s2 !strbuf) (emit-fence-bc! ,s _il _ih ,nxt _tlo _chi _hit _h1 _f3 ,sb ,rem ,bc ,cap))
-                        (_s2l (strbuf-len _s2)))
-                   (if (fx<= _s2l 3) _s2
-                     (let* (((_bc0 !i64-vec) (put ,bc 395 _h1))
-                            ((_bc1 !i64-vec)
-                             (cond ((fx>= _hit 0) (put _bc0 391 64))
-                                   ((and _can (fx>= _h1 _tlo) (or _f3 (fx>= _il _ih) (clean-lang-tag? ,s _il _ih)))
-                                    (bc-put-if! _bc0 ,s _tlo _chi 5 _o0 (fx- (fx- _s2l 14) _o0) 0))
-                                   (t _bc0))))
-                       (stream-blocks-loop ,s _aff ,tcells ,seen-refs _s2 (fx- ,cap _s2l) 0 _bc1 ,cfg))))))))
+                        ((_s1 !strbuf) (emit-fence-l1! ,s _il _ih ,nxt (if _can _tlo _chi) _chi _h1 _f3 ,sb ,rem ,cap))
+                        (_o0 (strbuf-len _s1)))
+                   (if (fx<= _o0 3) _s1
+                     (let* ((_h2 (if (and _can (fx< _hit 0)) (next-html-hit ,s _tlo ,n _h1) _h1))
+                            ((_s2 !strbuf) (cond ((fx>= _hit 0) (bc-copy! _s1 (at ,bc (fx+ _hit 3)) (at ,bc (fx+ _hit 4)) ,cap))
+                                                 (_can (push-esc-code-simd! ,s _tlo _chi _s1 _h2))
+                                                 (t _s1)))
+                            (_o1 (strbuf-len _s2)))
+                       (if (fx<= _o1 3) _s2
+                         (let* (((_s3 !strbuf) (push-lit! _s2 "</code></pre>\n"))
+                                (_s3l (strbuf-len _s3))
+                                ((_bc0 !i64-vec) (put ,bc 395 _h2))
+                                ((_bc1 !i64-vec) (cond ((fx>= _hit 0) (put _bc0 391 64))
+                                                       (_can (bc-put-if! _bc0 ,s _tlo _chi 5 _o0 (fx- _o1 _o0) 0))
+                                                       (t _bc0))))
+                           (stream-blocks-loop ,s _aff ,tcells ,seen-refs _s3 (fx- ,cap _s3l) 0 _bc1 ,cfg))))))))))
          (stream-blocks-loop ,s ,pos ,tcells ,seen-refs ,sb ,rem 65536 ,bc ,cfg))))
 
   ;; Out-of-line GFM table close helper (eliminates duplicated closing literal expansion inside stream-blocks-loop).

@@ -1,0 +1,461 @@
+;;; lib/os/net_profiles_v7.aln -- Additive AOSN1 v7 wire codec and V11-v7/V14-v7/V15-v7 validator.
+;;; Pure (--caps none --strict-types), ZERO os.net_wl* imports and ZERO crypto imports.
+;;; Preserves the exact AOSN1POL v6 wire envelope (digests, domains, resolvers, pinsets, hostmap,
+;;; grants, listen_grants, loopback_binds) with version=7 and 7 trailing bytes per interface row.
+;;; Specification: docs/ALIEN-OS-WIRELESS-V4-DESIGN.md Section 1.2.
+
+(module os.net_profiles_v7
+  (export
+    AOSN1-VERSION-V7 V7-IFC-TRAILER-BYTES
+    NetInterfaceSpecV7 make-netinterfacespecv7 netinterfacespecv7-p
+    netinterfacespecv7-base netinterfacespecv7-gw-mac-pinned netinterfacespecv7-pinned-gw-mac
+    NetPolicyV7 make-netpolicyv7 netpolicyv7-p
+    netpolicyv7-base netpolicyv7-ifcs
+    os-net-v4-gw-usable-p v7-mac-all-zero-p v7-mac-valid-unicast-p
+    v7-prefixes-overlap-p v7-canonical-required-p
+    enc-v7-interfaces dec-v7-interfaces wire-size-v7-interfaces
+    os-net-policy-v7-encode os-net-policy-v7-decode
+    os-net-policy-v7-validate os-net-policy-v7-decode-and-validate)
+
+  (import os.net_abi :as nabi)
+  (import os.net_profiles_v6 :as v6)
+  (import os.net_profiles :as nprof)
+  (import result :as res)
+
+  ;; Canonical AOSN1 v7 wire version (wireless v4 failover and IPv4 OWE).
+  (def AOSN1-VERSION-V7 () -> i64 7)
+  ;; Exact trailing bytes appended to each NetInterfaceSpec_v5 row in AOSN1 v7.
+  (def V7-IFC-TRAILER-BYTES () -> i64 7)
+
+  ;; Canonical AOSN1 v7 interface row extending NetInterfaceSpecV5 with pinned gateway MAC.
+  (struct NetInterfaceSpecV7
+    (base v6/NetInterfaceSpecV5) (gw-mac-pinned i64) (pinned-gw-mac str))
+
+  ;; Canonical AOSN1 v7 wireless policy wrapping full AOSN1 v6 NetPolicy envelope + v7 interfaces.
+  (struct NetPolicyV7
+    (base nprof/NetPolicy) (ifcs (list NetInterfaceSpecV7)))
+
+  ;; Build 6-byte all-zero MAC constant.
+  (def- zero-mac6 () -> str
+    (let* (((sb !strbuf) (strbuf-new 6))
+           ((sb !strbuf) (v6/v6-push-u8 sb 0))
+           ((sb !strbuf) (v6/v6-push-u8 sb 0))
+           ((sb !strbuf) (v6/v6-push-u8 sb 0))
+           ((sb !strbuf) (v6/v6-push-u8 sb 0))
+           ((sb !strbuf) (v6/v6-push-u8 sb 0))
+           ((sb !strbuf) (v6/v6-push-u8 sb 0)))
+      (strbuf-to-str sb)))
+
+  ;; True iff s is a 6-byte all-zero MAC address.
+  (def v7-mac-all-zero-p ((s str)) -> bool
+    (and (fx= (len s) 6) (equal s (zero-mac6))))
+
+  ;; True iff s is a 6-byte all-FF broadcast MAC address.
+  (def- mac-all-ff-p ((s str)) -> bool
+    (and (fx= (len s) 6)
+         (fx= (byte s 0) 255) (fx= (byte s 1) 255) (fx= (byte s 2) 255)
+         (fx= (byte s 3) 255) (fx= (byte s 4) 255) (fx= (byte s 5) 255)))
+
+  ;; True iff s is a 6-byte non-zero, non-broadcast unicast MAC address.
+  (def v7-mac-valid-unicast-p ((s str)) -> bool
+    (and (fx= (len s) 6)
+         (not (v7-mac-all-zero-p s))
+         (not (mac-all-ff-p s))
+         (fx= (fxand (byte s 0) 1) 0)))
+
+  ;; Certify an IPv4 gateway is a valid on-link host address distinct from the local IP.
+  (def os-net-v4-gw-usable-p ((gw str) (addr str) (plen i64)) -> bool
+    (and (fx= (len gw) 4)
+         (fx= (len addr) 4)
+         (fx>= plen 8) (fx<= plen 30)
+         (v6/v6-v4-host-addr-ok-p addr plen)
+         (v6/v6-v4-host-addr-ok-p gw plen)
+         (not (equal gw addr))
+         (v6/v6-v4-on-link-p gw addr plen)
+         (fx>= (v6/v6-classify-v4-bytes gw) 2)))
+
+  ;; Build 32-bit IPv4 CIDR network mask for prefix length plen in 0..32.
+  (def- v4-cidr-mask ((plen i64)) -> i64
+    (cond
+      ((fx<= plen 0) 0)
+      ((fx>= plen 32) 4294967295)
+      (t (fxand (fxshl 4294967295 (fx- 32 plen)) 4294967295))))
+
+  ;; True iff two IPv4 on-link CIDR prefixes overlap (including identical addresses or nested subnets).
+  (def- v4-prefixes-overlap-p ((a1 str) (p1 i64) (a2 str) (p2 i64)) -> bool
+    (if (or (not (fx= (len a1) 4)) (not (fx= (len a2) 4)))
+      nil
+      (let* ((minp (if (fx< p1 p2) p1 p2))
+             (mask (v4-cidr-mask minp))
+             (u1 (v6/v6-ipv4-u32 a1))
+             (u2 (v6/v6-ipv4-u32 a2)))
+        (fx= (fxand u1 mask) (fxand u2 mask)))))
+
+  ;; True iff two IPv6 on-link prefixes overlap (including identical addresses or nested subnets).
+  (def- v6-prefixes-overlap-p ((a1 str) (p1 i64) (a2 str) (p2 i64)) -> bool
+    (if (or (not (fx= (len a1) 16)) (not (fx= (len a2) 16)))
+      nil
+      (let ((minp (if (fx< p1 p2) p1 p2)))
+        (v6/v6-addr-prefix-eq-p a1 a2 0 minp))))
+
+  ;; True iff two v7 interfaces share overlapping IPv4 or IPv6 on-link prefixes.
+  (def v7-prefixes-overlap-p ((x NetInterfaceSpecV7) (y NetInterfaceSpecV7)) -> bool
+    (let* ((bx (netinterfacespecv7-base x))
+           (by (netinterfacespecv7-base y))
+           (wfx (v6/netinterfacespecv5-wl-ifc-flags bx))
+           (wfy (v6/netinterfacespecv5-wl-ifc-flags by))
+           (x4 (not (fx= (fxand wfx (v6/V5-IFC-FLAG-HAS-V4)) 0)))
+           (y4 (not (fx= (fxand wfy (v6/V5-IFC-FLAG-HAS-V4)) 0)))
+           (x6 (not (fx= (fxand wfx (v6/V5-IFC-FLAG-HAS-V6)) 0)))
+           (y6 (not (fx= (fxand wfy (v6/V5-IFC-FLAG-HAS-V6)) 0))))
+      (or (and x4 y4 (v4-prefixes-overlap-p (v6/netinterfacespecv5-addr-v4 bx)
+                                            (v6/netinterfacespecv5-prefix-len-v4 bx)
+                                            (v6/netinterfacespecv5-addr-v4 by)
+                                            (v6/netinterfacespecv5-prefix-len-v4 by)))
+          (and x6 y6 (v6-prefixes-overlap-p (v6/netinterfacespecv5-ipv6 bx)
+                                            (v6/netinterfacespecv5-v6-prefix-len bx)
+                                            (v6/netinterfacespecv5-ipv6 by)
+                                            (v6/netinterfacespecv5-v6-prefix-len by))))))
+
+  ;; True iff row r is an IPv4-only OWE wireless interface requiring AOSN1 v7.
+  (def- ifc-is-owe-v4-p ((r NetInterfaceSpecV7)) -> bool
+    (let* ((b (netinterfacespecv7-base r))
+           (wf (v6/netinterfacespecv5-wl-ifc-flags b)))
+      (and (not (fx= (fxand wf (v6/V5-IFC-FLAG-OWE-UNAUTH-AP)) 0))
+           (not (fx= (fxand wf (v6/V5-IFC-FLAG-HAS-V4)) 0))
+           (fx= (fxand wf (v6/V5-IFC-FLAG-HAS-V6)) 0))))
+
+  ;; True iff any interface in xs is IPv4-only OWE.
+  (def- any-owe-v4-p ((xs (list NetInterfaceSpecV7))) -> bool
+    (if (null xs) nil (or (ifc-is-owe-v4-p (car xs)) (any-owe-v4-p (cdr xs)))))
+
+  ;; True iff policy p requires canonical AOSN1 v7 (2-interface failover or IPv4 OWE).
+  (def v7-canonical-required-p ((p NetPolicyV7)) -> bool
+    (let ((xs (netpolicyv7-ifcs p)))
+      (or (fx= (len xs) 2) (any-owe-v4-p xs))))
+
+  ;; Project v7 interface list into v5 base rows.
+  (def- v7-ifcs-to-v5 ((xs (list NetInterfaceSpecV7))
+                       (acc (list v6/NetInterfaceSpecV5))) -> (list v6/NetInterfaceSpecV5)
+    (if (null xs) (reverse acc)
+      (v7-ifcs-to-v5 (cdr xs) (cons (netinterfacespecv7-base (car xs)) acc))))
+
+  ;; Encode NetInterfaceSpecV7 rows (exact v5 interface body + 7-byte pinned-MAC trailer).
+  (def enc-v7-interfaces ((sb !strbuf) (xs (list NetInterfaceSpecV7))) -> !strbuf
+    (if (null xs)
+      sb
+      (let* ((r (car xs))
+             ((sb !strbuf) (v6/enc-v5-interfaces sb (list (netinterfacespecv7-base r))))
+             ((sb !strbuf) (v6/v6-push-u8 sb (netinterfacespecv7-gw-mac-pinned r)))
+             ((sb !strbuf) (strbuf-push-str! sb (netinterfacespecv7-pinned-gw-mac r))))
+        (enc-v7-interfaces sb (cdr xs)))))
+
+  ;; Decode count NetInterfaceSpecV7 rows (v5 row + 7-byte pinned-MAC trailer).
+  (def dec-v7-interfaces ((w str) (off i64) (n i64) (cnt i64)
+                          (acc (list NetInterfaceSpecV7))) -> (res/Result (pair (list NetInterfaceSpecV7) i64) str)
+    (cond
+      ((fx<= cnt 0) (res/Ok (cons (reverse acc) off)))
+      (t
+       (let ((r5 (v6/dec-v5-interfaces w off n 1 nil)))
+         (if (res/err-p r5)
+           (res/Err (res/err-err r5))
+           (let* ((pr (res/ok-val r5))
+                  (base (car (car pr)))
+                  (off1 (cdr pr)))
+             (if (fx> (fx+ off1 7) n)
+               (res/Err "ERR_CORRUPT: V16-v7 truncated NetInterfaceSpecV7 trailer")
+               (let ((pin-flag (v6/v6-read-u8 w off1))
+                     (pin-mac (sub w (fx+ off1 1) (fx+ off1 7))))
+                 (cond
+                   ((and (not (fx= pin-flag 0)) (not (fx= pin-flag 1)))
+                    (res/Err "ERR_CORRUPT: V16-v7 gw_mac_pinned must be 0 or 1"))
+                   ((and (fx= pin-flag 0) (not (v7-mac-all-zero-p pin-mac)))
+                    (res/Err "ERR_CORRUPT: V16-v7 unpinned MAC must be all zero"))
+                   ((and (fx= pin-flag 1) (not (v7-mac-valid-unicast-p pin-mac)))
+                    (res/Err "ERR_CORRUPT: V16-v7 pinned MAC must be valid unicast"))
+                   (t
+                    (dec-v7-interfaces w (fx+ off1 7) n (fx- cnt 1)
+                                       (cons (make-netinterfacespecv7 base pin-flag pin-mac) acc))))))))))))
+
+  ;; Sum encoded wire byte size of NetInterfaceSpecV7 rows.
+  (def wire-size-v7-interfaces ((xs (list NetInterfaceSpecV7)) (acc i64)) -> i64
+    (if (null xs)
+      acc
+      (let ((b (netinterfacespecv7-base (car xs))))
+        (wire-size-v7-interfaces (cdr xs)
+                                 (fx+ acc (fx+ (v6/wire-size-v5-interfaces (list b) 0)
+                                               (V7-IFC-TRAILER-BYTES)))))))
+
+  ;; Attach v5-interfaces onto base NetPolicy's v6 extension for envelope encoding.
+  (def- attach-v5-ifcs ((base nprof/NetPolicy) (v5s (list v6/NetInterfaceSpecV5))) -> nprof/NetPolicy
+    (let* ((e0 (nprof/netpolicy-v6-ext base))
+           (ef (if (null e0) 0 (v6/netpolicyv6ext-v6-ext-flags e0)))
+           (lg (if (null e0) nil (v6/netpolicyv6ext-listen-grants e0)))
+           (lb (if (null e0) nil (v6/netpolicyv6ext-loopback-binds e0)))
+           (ext (v6/make-netpolicyv6ext ef lg lb v5s)))
+      (nprof/make-netpolicy-v6
+        (nprof/netpolicy-profile base) (nprof/netpolicy-backend base)
+        (nprof/netpolicy-global-flags base) (nprof/netpolicy-aosp1-digest base)
+        (nprof/netpolicy-ca-bundle-digest base) (nprof/netpolicy-domains base)
+        nil (nprof/netpolicy-resolvers base) (nprof/netpolicy-pinsets base)
+        (nprof/netpolicy-hostmap base) (nprof/netpolicy-grants base) ext)))
+
+  ;; Encode canonical AOSN1 v7 wire binary (exact AOSN1POL v6 envelope with ver=7 + 7 B row trailers).
+  (def os-net-policy-v7-encode ((p NetPolicyV7)) -> (res/Result str str)
+    (let ((vr (os-net-policy-v7-validate p)))
+      (if (res/err-p vr)
+        (res/Err (res/err-err vr))
+        (let* ((xs (netpolicyv7-ifcs p))
+               (v5s (v7-ifcs-to-v5 xs nil))
+               (p6 (attach-v5-ifcs (netpolicyv7-base p) v5s))
+               (e6 (nprof/os-net-policy-encode p6)))
+          (if (res/err-p e6)
+            e6
+            (let* ((w6 (res/ok-val e6))
+                   (dc (len (nprof/netpolicy-domains p6)))
+                   (ifc-off (fx+ 97 (fx* 10 dc)))
+                   (v5-bytes (v6/wire-size-v5-interfaces v5s 0))
+                   (after-v5 (fx+ ifc-off v5-bytes))
+                   (v7-bytes (wire-size-v7-interfaces xs 0))
+                   (tot (fx+ (fx- (len w6) v5-bytes) v7-bytes)))
+              (if (fx> tot (nprof/AOSN1-MAX-WIRE-BYTES))
+                (res/Err "ERR_SIZE: V1-v7 AOSN1 v7 wire exceeds 65536 B")
+                (let* (((sb !strbuf) (strbuf-new tot))
+                       ((sb !strbuf) (strbuf-push-str! sb (sub w6 0 8)))
+                       ((sb !strbuf) (v6/v6-push-u16-le sb (AOSN1-VERSION-V7)))
+                       ((sb !strbuf) (strbuf-push-str! sb (sub w6 10 ifc-off)))
+                       ((sb !strbuf) (enc-v7-interfaces sb xs))
+                       ((sb !strbuf) (strbuf-push-str! sb (sub w6 after-v5 (len w6)))))
+                  (res/Ok (strbuf-to-str sb))))))))))
+
+  ;; Decode canonical AOSN1 v7 wire binary preserving full AOSN1POL v6 envelope.
+  (def os-net-policy-v7-decode ((w str)) -> (res/Result NetPolicyV7 str)
+    (let ((n (len w)))
+      (cond
+        ((fx> n (nprof/AOSN1-MAX-WIRE-BYTES)) (res/Err "ERR_SIZE: V1-v7 wire exceeds 65536 B"))
+        ((fx< n 97) (res/Err "ERR_CORRUPT: V1-v7 truncated AOSN1 v7 header"))
+        ((not (equal (sub w 0 8) (nprof/AOSN1-MAGIC)))
+         (res/Err "ERR_CORRUPT: V1-v7 bad AOSN1POL magic"))
+        ((not (fx= (v6/v6-read-u16-le w 8) (AOSN1-VERSION-V7)))
+         (res/Err "ERR_CORRUPT: V1-v7 expected version 7"))
+        (t
+         (let* ((gf (v6/v6-read-u8 w 12))
+                (dc (v6/v6-read-u16-le w 77))
+                (ic (v6/v6-read-u16-le w 79))
+                (ifc-off (fx+ 97 (fx* 10 dc))))
+           (cond
+             ((fx= (fxand gf (v6/GFLAG-ALLOW-WIRELESS)) 0)
+              (res/Err "ERR_ARG: V1-v7 requires GFLAG-ALLOW-WIRELESS"))
+             ((or (fx< ic 1) (fx> ic 2))
+              (res/Err "ERR_ARG: V14-v7 interface_count must be 1 or 2"))
+             ((fx> ifc-off n)
+              (res/Err "ERR_CORRUPT: V1-v7 truncated domain table"))
+             (t
+              (let ((dr (dec-v7-interfaces w ifc-off n ic nil)))
+                (if (res/err-p dr)
+                  (res/Err (res/err-err dr))
+                  (let* ((pr (res/ok-val dr))
+                         (v7-ifcs (car pr))
+                         (after-v7 (cdr pr))
+                         (v5s (v7-ifcs-to-v5 v7-ifcs nil))
+                         ((sb !strbuf) (strbuf-new n))
+                         ((sb !strbuf) (strbuf-push-str! sb (sub w 0 8)))
+                         ((sb !strbuf) (v6/v6-push-u16-le sb (v6/AOSN1-VERSION-V6)))
+                         ((sb !strbuf) (strbuf-push-str! sb (sub w 10 ifc-off)))
+                         ((sb !strbuf) (v6/enc-v5-interfaces sb v5s))
+                         ((sb !strbuf) (strbuf-push-str! sb (sub w after-v7 n)))
+                         (w6 (strbuf-to-str sb))
+                         (r6 (nprof/os-net-policy-decode w6)))
+                    (if (res/err-p r6)
+                      (res/Err (res/err-err r6))
+                      (res/Ok (make-netpolicyv7 (res/ok-val r6) v7-ifcs)))))))))))))
+
+  ;; Build 4-byte IPv4 literal helper from octets.
+  (def- ip4-bytes ((a i64) (b i64) (c i64) (d i64)) -> str
+    (let* (((sb !strbuf) (strbuf-new 4))
+           ((sb !strbuf) (v6/v6-push-u8 sb a))
+           ((sb !strbuf) (v6/v6-push-u8 sb b))
+           ((sb !strbuf) (v6/v6-push-u8 sb c))
+           ((sb !strbuf) (v6/v6-push-u8 sb d)))
+      (strbuf-to-str sb)))
+
+  ;; Validate base AOSN1 envelope tables (domains, pinsets, hostmap, resolvers, grants, canonical order) via v6 validator.
+  (def- validate-v7-base-tables ((base nprof/NetPolicy)) -> (res/Result bool str)
+    (let* ((wf (fxor (v6/V5-IFC-FLAG-IS-WIRELESS) (v6/V5-IFC-FLAG-HAS-V4)))
+           (dummy (v6/make-netinterfacespecv5 1 1 wf 1500 (ip4-bytes 10 254 254 2) 24
+                                              (ip4-bytes 0 0 0 0) "" 0 "" ""))
+           (proxy (attach-v5-ifcs base (list dummy))))
+      (nprof/os-net-policy-validate proxy)))
+
+  ;; Validate one NetInterfaceSpecV7 row under V15-v7 rules (reusing v6 IPv4/IPv6 checks).
+  (def- validate-v7-ifc ((r NetInterfaceSpecV7) (allow-v6 bool) (v6-flags i64)
+                         (rc i64)) -> (res/Result bool str)
+    (let* ((b (netinterfacespecv7-base r))
+           (iid (v6/netinterfacespecv5-ifc-id b))
+           (lk (v6/netinterfacespecv5-link-kind b))
+           (wf (v6/netinterfacespecv5-wl-ifc-flags b))
+           (mtu (v6/netinterfacespecv5-mtu b))
+           (is-wl (not (fx= (fxand wf (v6/V5-IFC-FLAG-IS-WIRELESS)) 0)))
+           (hv4 (not (fx= (fxand wf (v6/V5-IFC-FLAG-HAS-V4)) 0)))
+           (hv6 (not (fx= (fxand wf (v6/V5-IFC-FLAG-HAS-V6)) 0)))
+           (dyn (not (fx= (fxand wf (v6/V5-IFC-FLAG-DYNAMIC-WWAN-IP)) 0)))
+           (owe (not (fx= (fxand wf (v6/V5-IFC-FLAG-OWE-UNAUTH-AP)) 0)))
+           (pin (netinterfacespecv7-gw-mac-pinned r))
+           (pmac (netinterfacespecv7-pinned-gw-mac r)))
+      (cond
+        ((or (fx< iid 1) (fx> iid 8)) (res/Err "ERR_ARG: V15-v7 ifc_id out of 1..8"))
+        ((not is-wl) (res/Err "ERR_ARG: V15-v7 all AOSN1 v7 interfaces must be wireless"))
+        ((or (fx< wf 0) (fx> wf 31)) (res/Err "ERR_ARG: V15-v7 reserved wl_ifc_flags"))
+        ((and hv6 (not allow-v6)) (res/Err "ERR_ARG: V15-v7 has_v6 requires GFLAG-ALLOW-IPV6"))
+        ((and (not (fx= pin 0)) (not (fx= pin 1)))
+         (res/Err "ERR_ARG: V15-v7 gw_mac_pinned must be 0 or 1"))
+        ((and (fx= pin 0) (not (v7-mac-all-zero-p pmac)))
+         (res/Err "ERR_ARG: V15-v7 unpinned gw_mac must be all zero"))
+        ((and (fx= pin 1) (not (v7-mac-valid-unicast-p pmac)))
+         (res/Err "ERR_ARG: V15-v7 pinned gw_mac must be valid unicast"))
+        ((fx= lk 1)
+         (cond
+           (dyn (res/Err "ERR_ARG: V15-v7 link_kind=1 forbids dynamic_wwan_ip"))
+           ((not (or hv4 hv6))
+            (res/Err "ERR_ARG: V15-v7 link_kind=1 requires has_v4 or has_v6"))
+           ((or (fx< mtu 576) (fx> mtu 1500) (and hv6 (fx< mtu 1280)))
+            (res/Err "ERR_ARG: V15-v7 link_kind=1 mtu out of range"))
+           ((and owe hv4 hv6)
+            (res/Err "ERR_ARG: V15-v7 OWE cannot combine IPv4 and IPv6"))
+           ((and owe hv4)
+            (let ((a4 (v6/netinterfacespecv5-addr-v4 b))
+                  (p4 (v6/netinterfacespecv5-prefix-len-v4 b))
+                  (g4 (v6/netinterfacespecv5-gateway-v4 b)))
+              (cond
+                ((not (fx= rc 0)) (res/Err "ERR_ARG: V15-v7 IPv4 OWE requires resolver_count=0"))
+                ((not (fx= pin 1)) (res/Err "ERR_ARG: V15-v7 IPv4 OWE requires gw_mac_pinned=1"))
+                ((not (os-net-v4-gw-usable-p g4 a4 p4))
+                 (res/Err "ERR_ARG: V15-v7 IPv4 OWE requires certified on-link IPv4 gateway"))
+                (t (v6/v6-validate-ipv4-gateway v6-flags (nprof/BACKEND-NATIVE) a4 p4 g4)))))
+           ((and owe hv6)
+            (if (or (not (fx= rc 0)) (not (fx= pin 0)))
+              (res/Err "ERR_ARG: V15-v7 IPv6 OWE requires resolver_count=0 and gw_mac_pinned=0")
+              (v6/v6-validate-ifc-v6-fields mtu
+                                            (v6/netinterfacespecv5-ipv6 b)
+                                            (v6/netinterfacespecv5-v6-prefix-len b)
+                                            (v6/netinterfacespecv5-gateway-v6 b)
+                                            (v6/netinterfacespecv5-link-local-v6 b)
+                                            allow-v6)))
+           ((and (not owe) (not (fx= pin 0)))
+            (res/Err "ERR_ARG: V15-v7 non-OWE interface must have gw_mac_pinned=0"))
+           (t
+            (let* ((r4 (if hv4
+                         (let ((a4 (v6/netinterfacespecv5-addr-v4 b))
+                               (p4 (v6/netinterfacespecv5-prefix-len-v4 b))
+                               (g4 (v6/netinterfacespecv5-gateway-v4 b)))
+                           (if (not (v6/v6-v4-host-addr-ok-p a4 p4))
+                             (res/Err "ERR_ARG: V15-v7 invalid IPv4 host address")
+                             (v6/v6-validate-ipv4-gateway v6-flags (nprof/BACKEND-NATIVE) a4 p4 g4)))
+                         (res/Ok t))))
+              (if (or (res/err-p r4) (not hv6))
+                r4
+                (v6/v6-validate-ifc-v6-fields mtu
+                                              (v6/netinterfacespecv5-ipv6 b)
+                                              (v6/netinterfacespecv5-v6-prefix-len b)
+                                              (v6/netinterfacespecv5-gateway-v6 b)
+                                              (v6/netinterfacespecv5-link-local-v6 b)
+                                              allow-v6))))))
+        ((fx= lk 2)
+         (if (or (not dyn) hv4 hv6 owe (not (fx= pin 0)) (fx< mtu 1280) (fx> mtu 1500) (not (fx= rc 0)))
+           (res/Err "ERR_ARG: V15-v7 link_kind=2 WWAN violates dynamic IP constraints")
+           (res/Ok t)))
+        (t (res/Err "ERR_ARG: V15-v7 AOSN1 v7 supports link_kind 1 (Wi-Fi) or 2 (WWAN)")))))
+
+  ;; Validate all v7 interface rows recursively.
+  (def- validate-v7-ifcs-loop ((xs (list NetInterfaceSpecV7)) (allow-v6 bool)
+                               (v6-flags i64) (rc i64)) -> (res/Result bool str)
+    (if (null xs)
+      (res/Ok t)
+      (let ((r (validate-v7-ifc (car xs) allow-v6 v6-flags rc)))
+        (if (res/err-p r) r (validate-v7-ifcs-loop (cdr xs) allow-v6 v6-flags rc)))))
+
+  ;; Check strictly ascending ifc_id ordering on v7 interface rows.
+  (def- v7-ifcs-sorted-p ((xs (list NetInterfaceSpecV7)) (prev i64)) -> bool
+    (if (null xs) t
+      (let ((id (v6/netinterfacespecv5-ifc-id (netinterfacespecv7-base (car xs)))))
+        (and (fx> id prev) (v7-ifcs-sorted-p (cdr xs) id)))))
+
+  ;; Validate V11-v7, V14-v7, V15-v7, global_flags hygiene, and canonical v7 requirement.
+  (def os-net-policy-v7-validate ((p NetPolicyV7)) -> (res/Result bool str)
+    (let* ((base (netpolicyv7-base p))
+           (prof (nprof/netpolicy-profile base))
+           (back (nprof/netpolicy-backend base))
+           (gf (nprof/netpolicy-global-flags base))
+           (ext (nprof/netpolicy-v6-ext base))
+           (ef (if (null ext) 0 (v6/netpolicyv6ext-v6-ext-flags ext)))
+           (lg (if (null ext) nil (v6/netpolicyv6ext-listen-grants ext)))
+           (lb (if (null ext) nil (v6/netpolicyv6ext-loopback-binds ext)))
+           (rc (len (nprof/netpolicy-resolvers base)))
+           (av6 (not (fx= (fxand gf (nprof/GFLAG-ALLOW-IPV6)) 0)))
+           (xs (netpolicyv7-ifcs p))
+           (ic (len xs)))
+      (cond
+        ((not (fx= back (nprof/BACKEND-NATIVE))) (res/Err "ERR_ARG: V11-v7 requires BACKEND-NATIVE"))
+        ((not (fx= prof (nprof/PROFILE-T3-HW))) (res/Err "ERR_ARG: V11-v7 requires PROFILE-T3-HW"))
+        ((or (fx< gf 0) (fx> gf 255)) (res/Err "ERR_ARG: V2-v7 invalid global_flags"))
+        ((fx= (fxand gf (v6/GFLAG-ALLOW-WIRELESS)) 0)
+         (res/Err "ERR_ARG: V11-v7 requires GFLAG-ALLOW-WIRELESS"))
+        ((not (fx= (fxand gf (fxor (nprof/GFLAG-ALLOW-DUPLEX-TLS) (nprof/GFLAG-ALLOW-QUIC-H3))) 0))
+         (res/Err "ERR_ARG: V11-v7 host-only global_flags forbidden on BACKEND-NATIVE"))
+        ((not (null lg))
+         (res/Err "ERR_ARG: V18-v7 listen grants forbidden on unauthenticated OWE/WWAN v7 policy"))
+        ((not (null lb))
+         (res/Err "ERR_ARG: V19-v7 loopback binds forbidden without listen grants on v7 policy"))
+        ((not (fx= (fxand gf 1) 0))
+         (res/Err "ERR_ARG: V9-v7 allow_loopback forbidden without loopback listeners on v7 policy"))
+        ((or (fx< ef 0) (fx> ef (v6/V6FLAG-VALID-MASK)))
+         (res/Err "ERR_ARG: V11-v7 reserved v6_ext_flags bits nonzero"))
+        ((not (fx= (len (nprof/netpolicy-aosp1-digest base)) 32))
+         (res/Err "ERR_ARG: V2-v7 aosp1_digest must be 32 bytes"))
+        ((not (fx= (len (nprof/netpolicy-ca-bundle-digest base)) 32))
+         (res/Err "ERR_ARG: V2-v7 ca_bundle_digest must be 32 bytes"))
+        ((or (fx< ic 1) (fx> ic 2))
+         (res/Err "ERR_ARG: V14-v7 interface_count must be 1 or 2"))
+        ((not (v7-ifcs-sorted-p xs 0))
+         (res/Err "ERR_ARG: V3-v7 interfaces must be strictly ascending by ifc_id"))
+        ((not (v7-canonical-required-p p))
+         (res/Err "ERR_CORRUPT: V11-v7 non-canonical AOSN1 v7 without failover or IPv4 OWE"))
+        (t
+         (let ((br (validate-v7-base-tables base)))
+           (if (res/err-p br)
+             br
+             (let ((ir (validate-v7-ifcs-loop xs av6 ef rc)))
+               (cond
+                 ((res/err-p ir) ir)
+                 ((fx= ic 1) (res/Ok t))
+                 (t
+                  (let* ((a (car xs))
+                         (b (car (cdr xs)))
+                         (ba (netinterfacespecv7-base a))
+                         (bb (netinterfacespecv7-base b))
+                         (wfa (v6/netinterfacespecv5-wl-ifc-flags ba))
+                         (wfb (v6/netinterfacespecv5-wl-ifc-flags bb))
+                         (lka (v6/netinterfacespecv5-link-kind ba))
+                         (lkb (v6/netinterfacespecv5-link-kind bb))
+                         (owea (not (fx= (fxand wfa (v6/V5-IFC-FLAG-OWE-UNAUTH-AP)) 0)))
+                         (oweb (not (fx= (fxand wfb (v6/V5-IFC-FLAG-OWE-UNAUTH-AP)) 0))))
+                    (cond
+                      ((not (fx= rc 0)) (res/Err "ERR_ARG: V14-v7 two-interface failover requires resolver_count=0"))
+                      ((fx= (v6/netinterfacespecv5-ifc-id ba) (v6/netinterfacespecv5-ifc-id bb))
+                       (res/Err "ERR_ARG: V14-v7 failover interfaces must have distinct ifc_id"))
+                      ((v7-prefixes-overlap-p a b)
+                       (res/Err "ERR_ARG: V14-v7 failover interfaces have overlapping on-link prefixes"))
+                      ((not (and (fx= lka 1) (not owea)))
+                       (res/Err "ERR_ARG: V14-v7 primary interface must be authenticated Wi-Fi"))
+                      ((not (or (fx= lkb 2) (and (fx= lkb 1) oweb)))
+                       (res/Err "ERR_ARG: V14-v7 backup interface must be WWAN or OWE Wi-Fi"))
+                      (t (res/Ok t)))))))))))))
+
+  ;; Decode and validate an AOSN1 v7 wire binary in one fail-closed call.
+  (def os-net-policy-v7-decode-and-validate ((w str)) -> (res/Result NetPolicyV7 str)
+    (let ((dr (os-net-policy-v7-decode w)))
+      (if (res/err-p dr)
+        dr
+        (let* ((p (res/ok-val dr))
+               (vr (os-net-policy-v7-validate p)))
+          (if (res/err-p vr) (res/Err (res/err-err vr)) (res/Ok p)))))))

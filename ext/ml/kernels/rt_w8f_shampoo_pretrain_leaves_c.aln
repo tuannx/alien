@@ -1,0 +1,405 @@
+;;; ext/ml/kernels/rt_w8f_shampoo_pretrain_leaves_c.aln -- Freestanding Typed Alien-S leaves for
+;;; ext/ml/rt_cuda_awq_gptq.h (Wave 8F Module C, 10 hidden w8f_* exports).
+;;;
+;;; Implements O(1) AWQ_* verb classification and arity validation, parallel pread slice partitioning,
+;;; pipelined safetensors chunk planning, "handle[+elem_off]" token parsing, identity permutation fill,
+;;; unified multi-projection safetensors batch validation/overlap/capacity/grid planning across AWQ,
+;;; GPTQ, SYMGPTQ, and TP-sliced AWQ loaders, overflow-safe strided shard row-offset checks, W4 GEMM
+;;; pointer/grid planning, SYMGPTQ repack slice planning, and MoE expert offset planning.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden).
+
+;; Shared flat C-ABI struct layouts (pinned with _Static_assert in ext/ml/rt_cuda_awq_gptq.h).
+(def xa-w8fc-layout-src ()
+  '(
+    ;; Mirror of W2gAwqSlot (40 bytes).
+    (struct-layout W8fAwqSlot
+      (ptr u64) (numel i64) (nbytes u64) (off_elems u64) (meta u64))
+
+    ;; Reusable 64-byte flat input/output parameter struct (8 x i64).
+    (struct-layout W8fCIo8
+      (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64) (v5 i64) (v6 i64) (v7 i64))
+
+    ;; One pread partition slice (24 bytes): dst_off, file_off, slice_len.
+    (struct-layout W8fPreadSlice
+      (dst_off u64) (file_off u64) (slice_len u64))
+
+    ;; One projection input summary for w8f_awq_st_batch_plan (48 bytes).
+    (struct-layout W8fAwqProjIn
+      (nr u64) (nc u64) (qw_bytes u64) (qz_bytes u64) (sc_bytes u64) (sdt i64))
+
+    ;; One projection launch plan output from w8f_awq_st_batch_plan (32 bytes).
+    (struct-layout W8fAwqProjOut
+      (row_off u64) (gx1 u64) (gx2 u64) (u_n u64))))
+
+;; AWQ slot overlap/fit helpers and O(1) verb classifier.
+(def xa-w8fc-core-a-src ()
+  '(
+    ;; Exact byte-range overlap check for [a0, a0+an) vs [b0, b0+bn).
+    (def- w8f_awq_ov ((a0 i64) (an i64) (b0 i64) (bn i64)) -> i64
+      (if (or (= an 0) (= bn 0)) (return 0))
+      (if (u<= a0 b0)
+        (return (if (u< (- b0 a0) an) 1 0))
+        (return (if (u< (- a0 b0) bn) 1 0))))
+
+    ;; Returns 1 iff present W8fAwqSlot at off_a overlaps present slot at off_b.
+    (def- w8f_awq_slot_ov ((slots (slice u8)) (oa i64) (ob i64)) -> i64
+      (if (or (= (bit-and (shr (field-get W8fAwqSlot meta slots oa) 8) 1) 0)
+              (= (bit-and (shr (field-get W8fAwqSlot meta slots ob) 8) 1) 0))
+        (return 0))
+      (return (call-leaf w8f_awq_ov
+                (field-get W8fAwqSlot ptr slots oa) (field-get W8fAwqSlot nbytes slots oa)
+                (field-get W8fAwqSlot ptr slots ob) (field-get W8fAwqSlot nbytes slots ob))))
+
+    ;; Returns element byte size for RtDtype (0=f32, 2=i32, 3=u32, 7=f16, 8=bf16, 9=u8).
+    (def- w8f_awq_dt_es ((dt i64)) -> i64
+      (if (or (= dt 0) (= dt 2) (= dt 3)) (return 4))
+      (if (or (= dt 7) (= dt 8)) (return 2))
+      (if (= dt 9) (return 1))
+      (return 0))
+
+    ;; Returns 1 iff W8fAwqSlot at off is present, non-wrapping, dtype == dt, numel >= need, and backing nbytes >= need*es.
+    (def- w8f_awq_fits ((slots (slice u8)) (off i64) (dt i64) (need i64)) -> i64
+      (let* ((p i64 (field-get W8fAwqSlot ptr slots off))
+             (m i64 (field-get W8fAwqSlot meta slots off))
+             (num i64 (field-get W8fAwqSlot numel slots off))
+             (nb i64 (field-get W8fAwqSlot nbytes slots off))
+             (es i64 (call-leaf w8f_awq_dt_es dt)))
+        (if (or (= (bit-and (shr m 8) 1) 0) (!= (bit-and m 255) dt) (<= es 0)
+                (< need 0) (< num need) (!= (umulh need es) 0) (u> nb (- -1 p)))
+          (return 0))
+        (return (if (u>= nb (* need es)) 1 0))))
+
+    ;; Exact little-endian multi-word ASCII matcher for AWQ_* suffix at offset 4.
+    (def- w8f_awq_eq_suf ((v (slice u8)) (rem i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64)) -> i64
+      (if (!= (- (len v) 4) rem) (return 0))
+      (let ((c1 i64 (if (<= rem 4) rem (if (<= rem 8) 4 8)))
+            (g0 i64 0) (g1 i64 0) (g2 i64 0) (g3 i64 0) (k i64 0))
+        (while (< k c1) (set! g0 (bit-or g0 (shl (at v (+ 4 k)) (shl k 3)))) (set! k (+ k 1)))
+        (if (!= g0 w0) (return 0))
+        (let ((c2 i64 (if (< rem 16) rem 16)))
+          (while (< k c2) (set! g1 (bit-or g1 (shl (at v (+ 4 k)) (shl (- k c1) 3)))) (set! k (+ k 1)))
+          (if (!= g1 w1) (return 0)))
+        (let ((c3 i64 (if (< rem 24) rem 24)))
+          (while (< k c3) (set! g2 (bit-or g2 (shl (at v (+ 4 k)) (shl (- k 16) 3)))) (set! k (+ k 1)))
+          (if (!= g2 w2) (return 0)))
+        (while (< k rem) (set! g3 (bit-or g3 (shl (at v (+ 4 k)) (shl (- k 24) 3)))) (set! k (+ k 1)))
+        (return (if (= g3 w3) 1 0))))
+
+    ;; Classifies all 13 AWQ_* verbs and validates nargs (ntoks - 3).
+    ;; Verb ids: 1=PREPARE, 2=PLAN, 3=REPACK_AWQ, 4=REPACK_GPTQ, 5=LOAD_SAFETENSORS_AWQ,
+    ;; 6=LOAD_SAFETENSORS_AWQ_SLICED, 7=LOAD_SAFETENSORS_GPTQ, 8=LOAD_SYMGPTQ_W4,
+    ;; 9=LOAD_SYMGPTQ_MOE_W4, 10=W4_GEMM, 11=W4_DEQUANT, 12=QKNORM_ROPE_KV_WRITE_FP8, 13=TRIM_SCRATCH.
+    ;; Returns: 0=not AWQ_, -1=bad nargs (fixed-arity verbs), -2=unknown AWQ_, 1..13=valid verb id.
+    (def w8f_awq_classify_verb ((verb (slice u8)) (nargs i64)) -> i64
+      (let ((n i64 (len verb)))
+        (if (< n 4) (return 0))
+        (if (or (!= (at verb 0) 65) (!= (at verb 1) 87) (!= (at verb 2) 81) (!= (at verb 3) 95)) (return 0))
+        (let ((rem i64 (- n 4)) (id i64 0) (want i64 -1))
+          (if (and (= rem 4) (= (call-leaf w8f_awq_eq_suf verb 4 1312902224 0 0 0) 1))
+            (progn (set! id 2) (set! want 3)))
+          (if (= rem 7)
+            (progn
+              (if (= (call-leaf w8f_awq_eq_suf verb 7 1346720336 4543041 0 0) 1) (progn (set! id 1) (set! want 0)))
+              (if (= (call-leaf w8f_awq_eq_suf verb 7 1197421655 5066053 0 0) 1) (progn (set! id 10) (set! want 14)))))
+          (if (= rem 10)
+            (progn
+              (if (= (call-leaf w8f_awq_eq_suf verb 10 4710566487483499858 20823 0 0) 1) (progn (set! id 3) (set! want 10)))
+              (if (= (call-leaf w8f_awq_eq_suf verb 10 4707758343427404887 21582 0 0) 1) (progn (set! id 11) (set! want 7)))))
+          (if (and (= rem 11) (= (call-leaf w8f_awq_eq_suf verb 11 5142912051711067474 5330000 0 0) 1))
+            (progn (set! id 4) (set! want 13)))
+          (if (and (= rem 12) (= (call-leaf w8f_awq_eq_suf verb 12 5927673203333354068 1212372033 0 0) 1))
+            (progn (set! id 13) (set! want 0)))
+          (if (and (= rem 15) (= (call-leaf w8f_awq_eq_suf verb 15 5573577682479828812 14732765686943815 0 0) 1))
+            (set! id 8))
+          (if (and (= rem 19) (= (call-leaf w8f_awq_eq_suf verb 19 5573577682479828812 4994295583558881351 3430239 0) 1))
+            (progn (set! id 9) (set! want 12)))
+          (if (and (= rem 20) (= (call-leaf w8f_awq_eq_suf verb 20 5062419124773277516 6003948472452338757 1364672863 0) 1))
+            (set! id 5))
+          (if (and (= rem 21) (= (call-leaf w8f_awq_eq_suf verb 21 5062419124773277516 6003948472452338757 349306898271 0) 1))
+            (set! id 7))
+          (if (and (= rem 24) (= (call-leaf w8f_awq_eq_suf verb 24 5935547849810791249 6295845685808156751 4057820639259806034 0) 1))
+            (progn (set! id 12) (set! want 17)))
+          (if (and (= rem 27) (= (call-leaf w8f_awq_eq_suf verb 27 5062419124773277516 6003948472452338757 5281688131850420575 4474179) 1))
+            (set! id 6))
+          (if (= id 0) (return -2))
+          (if (and (>= want 0) (!= nargs want)) (return -1))
+          (return id))))))
+
+;; AWQ pread/pipe chunking, slot+offset parser, and identity permutation fill.
+(def xa-w8fc-core-b-src ()
+  '(
+    ;; Partitions [off, off + total_len) into 1..4 parallel pread slices into out_jobs (4 x 24 B).
+    ;; Returns njobs (1..4) or -1 on overflow/invalid bounds.
+    (def w8f_awq_pread_partition ((total_len i64) (off i64) (out_jobs (slice u8 mut))) -> i64
+      (if (or (< total_len 0) (< (len out_jobs) 96) (u> total_len (- -1 off))) (return -1))
+      (if (< total_len 4194304)
+        (progn
+          (field-put! W8fPreadSlice dst_off out_jobs 0 0)
+          (field-put! W8fPreadSlice file_off out_jobs 0 off)
+          (field-put! W8fPreadSlice slice_len out_jobs 0 total_len)
+          (return 1)))
+      (let ((slice i64 (+ (shr total_len 2) (if (!= (bit-and total_len 3) 0) 1 0))) (nj i64 0) (i i64 0))
+        (while (< i 4)
+          (let ((s0 i64 (* i slice)))
+            (if (>= s0 total_len) (break))
+            (let* ((rem i64 (- total_len s0))
+                   (sl i64 (if (< rem slice) rem slice))
+                   (jo i64 (* i 24)))
+              (field-put! W8fPreadSlice dst_off out_jobs jo s0)
+              (field-put! W8fPreadSlice file_off out_jobs jo (+ off s0))
+              (field-put! W8fPreadSlice slice_len out_jobs jo sl)
+              (set! nj (+ i 1))))
+          (set! i (+ i 1)))
+        (return nj)))
+
+    ;; Validates [off, off + nbytes) <= map_len and computes next pipelined upload chunk from done.
+    ;; out: v0=src_off, v1=chunk_len, v2=next_done. Returns 1=chunk ready, 0=done, -1=range error/bad args.
+    (def w8f_awq_pipe_chunk_plan ((map_len i64) (off i64) (nbytes i64) (done i64) (chunk_max i64)
+                                  (out (slice u8 mut))) -> i64
+      (if (or (< (len out) 24) (<= chunk_max 0) (u> off map_len) (u> nbytes (- map_len off)) (u> done nbytes))
+        (return -1))
+      (if (= done nbytes) (return 0))
+      (let* ((rem i64 (- nbytes done))
+             (clen i64 (if (u< rem chunk_max) rem chunk_max)))
+        (field-put! W8fCIo8 v0 out 0 (+ off done))
+        (field-put! W8fCIo8 v1 out 0 clen)
+        (field-put! W8fCIo8 v2 out 0 (+ done clen))
+        (return 1)))
+
+    ;; Parses unsigned decimal u64 from tok[lo..hi); writes result to out_v[off..off+8). Returns 1 ok, 0 invalid.
+    (def- w8f_parse_u64_span ((tok (slice u8)) (lo i64) (hi i64) (out (slice u8 mut)) (off i64)) -> i64
+      (if (>= lo hi) (return 0))
+      (let ((v i64 0) (i i64 lo))
+        (while (< i hi)
+          (let ((c i64 (at tok i)))
+            (if (or (< c 48) (> c 57)) (return 0))
+            (let ((d i64 (- c 48)))
+              (if (or (u> v 1844674407370955161) (and (= v 1844674407370955161) (> d 5))) (return 0))
+              (set! v (+ (* v 10) d))))
+          (set! i (+ i 1)))
+        (put-u64! out off v)
+        (return 1)))
+
+    ;; Parses "handle" or "handle+elem_off" token into out: v0=has_plus, v1=handle, v2=off.
+    ;; Returns 1=valid, 0=malformed (rejects empty handle/offset, h==0 with '+', overflow, non-digits).
+    (def w8f_awq_parse_slot_off ((tok (slice u8)) (out (slice u8 mut))) -> i64
+      (let ((n i64 (len tok)))
+        (if (or (<= n 0) (< (len out) 24)) (return 0))
+        (let ((plus i64 -1) (i i64 0))
+          (while (< i n)
+            (if (= (at tok i) 43) (progn (set! plus i) (break)))
+            (set! i (+ i 1)))
+          (if (< plus 0)
+            (progn
+              (if (= (call-leaf w8f_parse_u64_span tok 0 n out 8) 0) (return 0))
+              (field-put! W8fCIo8 v0 out 0 0)
+              (field-put! W8fCIo8 v2 out 0 0)
+              (return 1)))
+          (if (or (= plus 0) (>= plus 32)) (return 0))
+          (if (or (= (call-leaf w8f_parse_u64_span tok 0 plus out 8) 0)
+                  (= (call-leaf w8f_parse_u64_span tok (+ plus 1) n out 16) 0))
+            (return 0))
+          (if (= (field-get W8fCIo8 v1 out 0) 0) (return 0))
+          (field-put! W8fCIo8 v0 out 0 1)
+          (return 1))))
+
+    ;; Fills i32[k] identity permutation 0..k-1 into dst. Returns 0 ok, -1 bad bounds.
+    (def w8f_awq_fill_ident_perm ((dst (slice u8 mut)) (k i64)) -> i64
+      (if (or (< k 0) (> k 2147483647) (< (len dst) (shl k 2))) (return -1))
+      (let ((i i64 0))
+        (while (< i k)
+          (put-u32! dst (shl i 2) i)
+          (set! i (+ i 1)))
+        (return 0)))))
+
+;; Multi-projection safetensors batch validator & grid planner.
+(def xa-w8fc-plan-a-src ()
+  '(
+    ;; Unified multi-projection batch validator & grid planner for all 3 multi-projection loaders:
+    ;; mode: 0=AWQ unsliced, 1=GPTQ unsliced, 2=SYMGPTQ W4 sliced, 3=AWQ sliced.
+    ;; projs: W8fAwqProjIn[np] (48 B each); dst_slots: W8fAwqSlot[4]={pk, so, zo, pout}.
+    ;; out_plan: v0=tot_n, v1=K, v2=G, v3=max_qw_b, v4=max_qz_b, v5=max_sc_b, v6=sc_bytes, v7=pk_need.
+    ;; out_projs: W8fAwqProjOut[np] (32 B each: row_off, gx1, gx2, u_n).
+    ;; Returns: 0=ok, -1=bad args/overlap/align, -2=mismatched K / bad dims, -3=overflow, -4=dst too small/wrong dt.
+    (def w8f_awq_st_batch_plan ((projs (slice u8)) (np i64) (mode i64) (gsz i64) (zbias i64)
+                                (dst_slots (slice u8)) (out_plan (slice u8 mut)) (out_projs (slice u8 mut))) -> i64
+      (if (or (< np 1) (> np 8) (< mode 0) (> mode 3)
+              (< (len projs) (* np 48)) (< (len dst_slots) 160)
+              (< (len out_plan) 64) (< (len out_projs) (shl np 5)))
+        (return -1))
+      (if (and (!= mode 2) (!= gsz 128)) (return -1))
+      (if (and (= mode 1) (!= zbias 0) (!= zbias 1)) (return -1))
+      ;; Check non-wrapping destination ranges, pairwise non-overlap of present slots {0..3}, and alignment.
+      (let ((si i64 0))
+        (while (< si 4)
+          (let ((so i64 (* si 40)))
+            (if (!= (bit-and (shr (field-get W8fAwqSlot meta dst_slots so) 8) 1) 0)
+              (if (u> (field-get W8fAwqSlot nbytes dst_slots so) (- -1 (field-get W8fAwqSlot ptr dst_slots so)))
+                (return -1)))
+            (let ((sj i64 (+ si 1)))
+              (while (< sj 4)
+                (if (!= (call-leaf w8f_awq_slot_ov dst_slots so (* sj 40)) 0) (return -1))
+                (set! sj (+ sj 1)))))
+          (set! si (+ si 1))))
+      (if (!= (bit-and (field-get W8fAwqSlot ptr dst_slots 0) 15) 0) (return -1))
+      (if (and (= mode 3) (!= (bit-and (field-get W8fAwqSlot ptr dst_slots 40) 3) 0)) (return -1))
+      ;; Aggregate np projections: verify consistent K, accumulate tot_n and max scratch bytes.
+      (let ((K i64 0) (tot_n i64 0) (mqw i64 0) (mqz i64 0) (msc i64 0) (i i64 0))
+        (while (< i np)
+          (let* ((po i64 (* i 48))
+                 (ni i64 (field-get W8fAwqProjIn nr projs po))
+                 (ki i64 (field-get W8fAwqProjIn nc projs po))
+                 (wb i64 (field-get W8fAwqProjIn qw_bytes projs po))
+                 (zb i64 (field-get W8fAwqProjIn qz_bytes projs po))
+                 (sb i64 (field-get W8fAwqProjIn sc_bytes projs po)))
+            (if (or (u< ni 8) (!= (bit-and ni 7) 0) (u> ni 4294967295)
+                    (u< ki 128) (!= (bit-and ki 127) 0) (u> ki 4294967295)
+                    (< wb 0) (< zb 0) (< sb 0))
+              (return -2))
+            (if (= i 0) (set! K ki) (if (!= ki K) (return -2)))
+            (if (u> ni (- -1 tot_n)) (return -3))
+            (set! tot_n (+ tot_n ni))
+            (if (u> wb mqw) (set! mqw wb))
+            (if (u> zb mqz) (set! mqz zb))
+            (if (u> sb msc) (set! msc sb)))
+          (set! i (+ i 1)))
+        (let ((G i64 (shr K 7)))
+          (if (or (> G 65535) (u> tot_n 4294967280)
+                  (and (= mode 2) (!= (bit-and tot_n 15) 0))
+                  (!= (umulh tot_n G) 0))
+            (return -3))
+          (let ((sc_need i64 (* tot_n G)))
+            (if (or (< sc_need 0)
+                    (and (= mode 2) (or (!= (umulh sc_need 4) 0) (< (shl sc_need 2) 0)))
+                    (and (= mode 3) (u> sc_need 549755813632)))
+              (return -3))
+            (let ((n16 i64 (shl (shr (+ tot_n 15) 4) 4)) (k8 i64 (shr K 3)))
+              (if (!= (umulh n16 k8) 0) (return -3))
+              (let* ((pk_need i64 (* n16 k8))
+                     (has_pout i64 (bit-and (shr (field-get W8fAwqSlot meta dst_slots 120) 8) 1)))
+                (if (or (< pk_need 0)
+                        (= (call-leaf w8f_awq_fits dst_slots 0 3 pk_need) 0)
+                        (= (call-leaf w8f_awq_fits dst_slots 40 0 sc_need) 0)
+                        (and (!= mode 2) (= (call-leaf w8f_awq_fits dst_slots 80 9 sc_need) 0))
+                        (and (= mode 1) (!= has_pout 0) (= (call-leaf w8f_awq_fits dst_slots 120 2 K) 0)))
+                  (return -4))
+                ;; Emit per-projection row_off and launch grid dimensions.
+                (let ((roff i64 0) (j i64 0))
+                  (while (< j np)
+                    (let* ((ni i64 (field-get W8fAwqProjIn nr projs (* j 48)))
+                           (gx1 i64 (if (or (= mode 1) (= mode 2))
+                                      (shr (+ (* (shr ni 3) G) 7) 3)
+                                      (shr (+ (shr ni 3) 7) 3)))
+                           (gx2 i64 (shr (+ (* ni G) 255) 8))
+                           (oo i64 (shl j 5)))
+                      (if (or (= gx1 0) (u> gx1 4294967295) (= gx2 0) (u> gx2 4294967295)) (return -3))
+                      (field-put! W8fAwqProjOut row_off out_projs oo roff)
+                      (field-put! W8fAwqProjOut gx1 out_projs oo gx1)
+                      (field-put! W8fAwqProjOut gx2 out_projs oo gx2)
+                      (field-put! W8fAwqProjOut u_n out_projs oo ni)
+                      (set! roff (+ roff ni)))
+                    (set! j (+ j 1))))
+                (field-put! W8fCIo8 v0 out_plan 0 tot_n)
+                (field-put! W8fCIo8 v1 out_plan 0 K)
+                (field-put! W8fCIo8 v2 out_plan 0 G)
+                (field-put! W8fCIo8 v3 out_plan 0 mqw)
+                (field-put! W8fCIo8 v4 out_plan 0 mqz)
+                (field-put! W8fCIo8 v5 out_plan 0 msc)
+                (field-put! W8fCIo8 v6 out_plan 0 (shl sc_need 2))
+                (field-put! W8fCIo8 v7 out_plan 0 pk_need)
+                (return 0)))))))))
+
+;; Strided row offset and W4 GEMM / SYMGPTQ repack / MoE geometry leaves.
+(def xa-w8fc-plan-b-src ()
+  '(
+    ;; Overflow-checked shard row byte offset: off = base_off + g * row_bytes + col0_bytes,
+    ;; verifying off <= map_len and read_bytes <= map_len - off. Writes out_off[0..8); returns 1 ok, 0 err.
+    (def w8f_awq_sym_row_off ((base_off i64) (g i64) (row_bytes i64) (col0_bytes i64)
+                              (read_bytes i64) (map_len i64) (out_off (slice u8 mut))) -> i64
+      (if (or (< (len out_off) 8) (!= (umulh g row_bytes) 0)) (return 0))
+      (let ((ro i64 (* g row_bytes)))
+        (if (u> ro (- -1 base_off)) (return 0))
+        (let ((o1 i64 (+ base_off ro)))
+          (if (u> col0_bytes (- -1 o1)) (return 0))
+          (let ((off i64 (+ o1 col0_bytes)))
+            (if (or (u> off map_len) (u> read_bytes (- map_len off))) (return 0))
+            (put-u64! out_off 0 off)
+            (return 1)))))
+
+    ;; Computes AWQ_W4_GEMM effective byte-offset pointers and launch grid dimensions.
+    ;; in: v0=flags(b0=in_f32,b1=out_f32,b2=has_res), v1=x_ptr, v2=x_off, v3=r_ptr, v4=r_off, v5=o_ptr, v6=o_off, v7=mk.
+    ;; out: v0=px_raw, v1=pr_raw, v2=po_raw, v3=xperm_bytes, v4=gx_perm, v5=gx_gsum (from mg).
+    (def w8f_awq_gemm_launch_plan ((in (slice u8)) (mg i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len in) 64) (< (len out) 48) (< mg 0)) (return -1))
+      (let* ((fl i64 (field-get W8fCIo8 v0 in 0))
+             (x_es i64 (if (!= (bit-and fl 1) 0) 4 2))
+             (o_es i64 (if (!= (bit-and fl 2) 0) 4 2))
+             (hres i64 (bit-and (shr fl 2) 1))
+             (xp i64 (field-get W8fCIo8 v1 in 0))
+             (xo i64 (field-get W8fCIo8 v2 in 0))
+             (rp i64 (field-get W8fCIo8 v3 in 0))
+             (ro i64 (field-get W8fCIo8 v4 in 0))
+             (op i64 (field-get W8fCIo8 v5 in 0))
+             (oo i64 (field-get W8fCIo8 v6 in 0))
+             (mk i64 (field-get W8fCIo8 v7 in 0)))
+        (if (or (< mk 0) (!= (umulh xo x_es) 0) (!= (umulh oo o_es) 0) (!= (umulh mk x_es) 0)
+                (and (!= hres 0) (!= (umulh ro 2) 0)))
+          (return -1))
+        (let ((xob i64 (* xo x_es)) (oob i64 (* oo o_es)) (rob i64 (if (!= hres 0) (shl ro 1) 0))
+              (xpb i64 (* mk x_es))
+              (gxp i64 (+ (shr mk 8) (if (!= (bit-and mk 255) 0) 1 0)))
+              (gxg i64 (+ (shr mg 3) (if (!= (bit-and mg 7) 0) 1 0))))
+          (if (or (< xpb 0) (u> xob (- -1 xp)) (u> oob (- -1 op))
+                  (and (!= hres 0) (u> rob (- -1 rp)))
+                  (u> gxp 4294967295) (u> gxg 4294967295))
+            (return -1))
+          (let ((px i64 (+ xp xob)))
+            (if (u> xpb (- -1 px)) (return -1))
+            (field-put! W8fCIo8 v0 out 0 px)
+            (field-put! W8fCIo8 v1 out 0 (if (!= hres 0) (+ rp rob) 0))
+            (field-put! W8fCIo8 v2 out 0 (+ op oob))
+            (field-put! W8fCIo8 v3 out 0 xpb)
+            (field-put! W8fCIo8 v4 out 0 gxp)
+            (field-put! W8fCIo8 v5 out 0 gxg)
+            (return 0)))))
+
+    ;; Validates and plans SYMGPTQ qweight slice repack: rows=nc>>3, need_b=rows*copy_b, gx=ceil((nr/8)*(nc/128)/8).
+    ;; out: v0=rows, v1=need_b, v2=gx. Returns 1 ok, 0 overflow/invalid.
+    (def w8f_awq_repack_slice_plan ((nr i64) (nc i64) (copy_b i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len out) 24) (u< nr 8) (!= (bit-and nr 7) 0) (u> nr 4294967295)
+              (u< nc 128) (!= (bit-and nc 127) 0) (u> nc 4294967295) (<= copy_b 0))
+        (return 0))
+      (let ((rows i64 (shr nc 3)) (ug i64 (shr nc 7)))
+        (if (or (> ug 65535) (!= (umulh rows copy_b) 0)) (return 0))
+        (let ((need_b i64 (* rows copy_b))
+              (gx i64 (shr (+ (* (shr nr 3) ug) 7) 3)))
+          (if (or (< need_b 0) (= gx 0) (u> gx 4294967295)) (return 0))
+          (field-put! W8fCIo8 v0 out 0 rows)
+          (field-put! W8fCIo8 v1 out 0 need_b)
+          (field-put! W8fCIo8 v2 out 0 gx)
+          (return 1))))
+
+    ;; Computes overflow-checked per-expert offsets for AWQ_LOAD_SYMGPTQ_MOE_W4.
+    ;; in: v0=e, v1=guw, v2=dnw, v3=gus, v4=dns, v5=uI, v6=uD.
+    ;; out: v0=pgu_byte_off, v1=pdn_byte_off, v2=gus_elem_off, v3=dns_elem_off, v4=up_gus_delta.
+    (def w8f_awq_moe_expert_offs ((in (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len in) 56) (< (len out) 40)) (return -1))
+      (let* ((e i64 (field-get W8fCIo8 v0 in 0))
+             (guw i64 (field-get W8fCIo8 v1 in 0))
+             (dnw i64 (field-get W8fCIo8 v2 in 0))
+             (gus i64 (field-get W8fCIo8 v3 in 0))
+             (dns i64 (field-get W8fCIo8 v4 in 0))
+             (uI i64 (field-get W8fCIo8 v5 in 0))
+             (uD i64 (field-get W8fCIo8 v6 in 0)))
+        (if (or (< e 0) (< guw 0) (< dnw 0) (< gus 0) (< dns 0) (< uI 0) (< uD 0) (!= (bit-and uD 127) 0)
+                (!= (umulh e guw) 0) (!= (umulh e dnw) 0) (!= (umulh e gus) 0)
+                (!= (umulh e dns) 0) (!= (umulh uI (shr uD 7)) 0))
+          (return -1))
+        (let ((egw i64 (* e guw)) (edw i64 (* e dnw)))
+          (if (or (!= (umulh egw 4) 0) (!= (umulh edw 4) 0) (< (shl egw 2) 0) (< (shl edw 2) 0)) (return -1))
+          (field-put! W8fCIo8 v0 out 0 (shl egw 2))
+          (field-put! W8fCIo8 v1 out 0 (shl edw 2))
+          (field-put! W8fCIo8 v2 out 0 (* e gus))
+          (field-put! W8fCIo8 v3 out 0 (* e dns))
+          (field-put! W8fCIo8 v4 out 0 (* uI (shr uD 7)))
+          (return 0))))))

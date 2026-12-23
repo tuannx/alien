@@ -1,0 +1,255 @@
+;;; lib/os/vault_sync_relay.aln -- Pure Sans-I/O `AOSRLY1` Dumb-Relay Envelope Codec &
+;;; Adversarial Untrusted Relay Simulator (dom=22, `has_net_grant_vaultd = 0`).
+;;;
+;;; Pure (--caps none --strict-types), CRYPTO_HITS = 0, 0 B cold delta on headless/Stage-1/v1-vaultd.
+;;; Proves end-to-end zero-knowledge convergence: an untrusted relay storing/reordering/duplicating/
+;;; tampering/injecting `AOSVLTSYNC1` wire blobs sees ZERO plaintext and cannot forge, replay,
+;;; resurrect tombstones, or violate 192-entry quotas.
+;;; Specification: docs/ALIEN-OS-VAULT-V2-DESIGN.md (Approved v6.1, Section 4.3).
+
+(module os.vault_sync_relay
+  (import result :as res)
+  (import crypto :as cr)
+  (import os.vault_sync :as vsy)
+
+  (export
+    AOSRLY1-MAGIC AOSRLY1-VERSION
+    VaultDumbRelay make-vaultdumbrelay
+    vaultdumbrelay-blobs vaultdumbrelay-dropped-count
+    vlt-relay-empty
+    vlt-relay-encode-frame
+    vlt-relay-decode-frame
+    vlt-relay-push-frame
+    vlt-relay-push-raw
+    vlt-relay-reverse-blobs
+    vlt-relay-duplicate-all
+    vlt-relay-tamper-first-ct
+    vlt-relay-contains-plaintext-p
+    vlt-relay-drain-into)
+
+  (def AOSRLY1-MAGIC () -> str (cat "AOSRLY1" (bytes-byte 0)))
+  (def AOSRLY1-VERSION () -> i64 1)
+
+  ;; Untrusted dumb relay holding ONLY opaque wire blobs (simulates unprivileged dom=22 network transport).
+  (struct VaultDumbRelay (blobs (list str)) (dropped-count i64))
+
+  (def vlt-relay-empty () -> VaultDumbRelay (make-vaultdumbrelay nil 0))
+
+  (def- u32-le ((v i64)) -> str (bytes-u32 v))
+  (def- u64-le ((v i64)) -> str (bytes-u64 v))
+  (def- u32-at ((b str) (p i64)) -> i64 (bytes-u32-at b p))
+
+  ;; Safe 52-bit unsigned u64 decoder: rejects >= 2^52 before constructing i64 (blocks BigInt crash!).
+  (def- read-u64-52 ((b str) (p i64)) -> (res/Result i64 str)
+    (if (fx> (fx+ p 8) (len b)) (res/Err "ERR_CORRUPT: truncated u64")
+      (let ((b6 (byte b (fx+ p 6))) (b7 (byte b (fx+ p 7))))
+        (if (or (not (fx= b7 0)) (fx> b6 15))
+          (res/Err "ERR_CORRUPT: AOSRLY1 u64 exceeds 52-bit bound")
+          (let ((lo (bytes-u32-at b p))
+                (hi (fxor (byte b (fx+ p 4)) (fxor (fxshl (byte b (fx+ p 5)) 8) (fxshl b6 16)))))
+            (res/Ok (fxor lo (fxshl hi 32))))))))
+
+  ;; Canonical binary wire framing for `VaultSyncFrame` inside `AOSRLY1` envelope (max 8 KiB ct).
+  (def vlt-relay-encode-frame ((fr vsy/VaultSyncFrame)) -> (res/Result str str)
+    (let ((ct (vsy/vaultsyncframe-ct fr)))
+      (cond
+        ((not (and (fx= (len (vsy/vaultsyncframe-vault-uuid fr)) 16)
+                   (fx= (len (vsy/vaultsyncframe-sender-dev fr)) 16)
+                   (fx= (len (vsy/vaultsyncframe-epoch-key-id fr)) 32)
+                   (fx= (len (vsy/vaultsyncframe-prev-hash fr)) 32)
+                   (fx= (len (vsy/vaultsyncframe-sync-uid fr)) 16)
+                   (fx= (len (vsy/vaultsyncframe-nonce12 fr)) 12)
+                   (fx= (len (vsy/vaultsyncframe-sig64 fr)) 64)))
+         (res/Err "ERR_FORMAT: VaultSyncFrame fixed field length mismatch"))
+        ((or (fx< (len ct) 16) (fx> (len ct) (vsy/SYNC-MAX-FRAME-BYTES)))
+         (res/Err "ERR_SIZE: frame ciphertext out of bounds"))
+        (t
+         (res/Ok (cat (AOSRLY1-MAGIC) (u32-le (AOSRLY1-VERSION))
+                      (vsy/vaultsyncframe-vault-uuid fr)
+                      (u64-le (vsy/vaultsyncframe-sync-epoch fr))
+                      (vsy/vaultsyncframe-sender-dev fr)
+                      (u64-le (vsy/vaultsyncframe-dev-seq fr))
+                      (vsy/vaultsyncframe-epoch-key-id fr)
+                      (vsy/vaultsyncframe-prev-hash fr)
+                      (vsy/vaultsyncframe-sync-uid fr)
+                      (bytes-byte (vsy/vaultsyncframe-op fr))
+                      (u64-le (vsy/vaultsyncframe-hlc-ms fr))
+                      (u32-le (vsy/vaultsyncframe-hlc-cnt fr))
+                      (vsy/vaultsyncframe-nonce12 fr)
+                      (vsy/vaultsyncframe-sig64 fr)
+                      (u32-le (len ct))
+                      ct))))))
+
+  (def vlt-relay-decode-frame ((blob str)) -> (res/Result vsy/VaultSyncFrame str)
+    ;; Fixed header = 8+4+16+8+16+8+32+32+16+1+8+4+12+64+4 = 233 bytes!
+    (cond
+      ((fx< (len blob) 249) (res/Err "ERR_FORMAT: truncated AOSRLY1 frame"))
+      ((not (equal (sub blob 0 8) (AOSRLY1-MAGIC))) (res/Err "ERR_FORMAT: bad AOSRLY1 magic"))
+      ((not (fx= (u32-at blob 8) (AOSRLY1-VERSION))) (res/Err "ERR_FORMAT: bad AOSRLY1 version"))
+      (t
+       (let ((ct-len (u32-at blob 229)))
+         (if (or (fx< ct-len 16) (fx> ct-len (vsy/SYNC-MAX-FRAME-BYTES))
+                 (not (fx= (fx+ 233 ct-len) (len blob))))
+           (res/Err "ERR_CORRUPT: AOSRLY1 ct_len mismatch")
+           (match (read-u64-52 blob 28)
+             ((res/Err e) (res/Err e))
+             ((res/Ok ep)
+              (match (read-u64-52 blob 52)
+                ((res/Err e) (res/Err e))
+                ((res/Ok dseq)
+                 (match (read-u64-52 blob 141)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok hlc)
+                    (res/Ok (vsy/make-vaultsyncframe
+                              (sub blob 12 28) ep (sub blob 36 52) dseq
+                              (sub blob 60 92) (sub blob 92 124) (sub blob 124 140) (byte blob 140)
+                              hlc (u32-at blob 149) (sub blob 153 165)
+                              (sub blob 233 (len blob)) (sub blob 165 229))))))))))))))
+
+  (def- RELAY-MAX-BLOBS () -> i64 512)
+  (def- RELAY-MAX-SINGLE-BYTES () -> i64 16384)
+  (def- RELAY-MAX-TOTAL-BYTES () -> i64 4194304)
+
+  (def- sum-blob-bytes ((bs (list str)) (acc i64)) -> i64
+    (if (null bs) acc (sum-blob-bytes (cdr bs) (fx+ acc (len (car bs))))))
+
+  (def vlt-relay-push-frame ((r VaultDumbRelay) (fr vsy/VaultSyncFrame)) -> (res/Result VaultDumbRelay str)
+    (match (vlt-relay-encode-frame fr)
+      ((res/Err e) (res/Err e))
+      ((res/Ok blob)
+       (let ((bs (vaultdumbrelay-blobs r)))
+         (cond
+           ((fx>= (len bs) (RELAY-MAX-BLOBS)) (res/Err "ERR_LIMIT: relay queue exceeds 512 frames"))
+           ((fx> (fx+ (sum-blob-bytes bs 0) (len blob)) (RELAY-MAX-TOTAL-BYTES))
+            (res/Err "ERR_LIMIT: relay queue exceeds 4 MiB byte cap"))
+           (t (res/Ok (make-vaultdumbrelay (cons blob bs) (vaultdumbrelay-dropped-count r)))))))))
+
+  (def vlt-relay-push-raw ((r VaultDumbRelay) (blob str)) -> VaultDumbRelay
+    (let ((bs (vaultdumbrelay-blobs r)))
+      (if (or (fx>= (len bs) (RELAY-MAX-BLOBS))
+              (fx> (len blob) (RELAY-MAX-SINGLE-BYTES))
+              (fx> (fx+ (sum-blob-bytes bs 0) (len blob)) (RELAY-MAX-TOTAL-BYTES)))
+        (make-vaultdumbrelay bs (fx+ (vaultdumbrelay-dropped-count r) 1))
+        (make-vaultdumbrelay (cons blob bs) (vaultdumbrelay-dropped-count r)))))
+
+  ;; Adversarial relay transformations: reorder, duplicate, and flip 1 ciphertext byte!
+  (def vlt-relay-reverse-blobs ((r VaultDumbRelay)) -> VaultDumbRelay
+    (make-vaultdumbrelay (reverse (vaultdumbrelay-blobs r)) (vaultdumbrelay-dropped-count r)))
+
+  (def- take-bounded ((xs (list str)) (rem-n i64) (rem-b i64) (acc (list str))) -> (list str)
+    (if (or (null xs) (fx<= rem-n 0)) (reverse acc)
+      (let ((bl (len (car xs))))
+        (if (fx> bl rem-b) (reverse acc)
+          (take-bounded (cdr xs) (fx- rem-n 1) (fx- rem-b bl) (cons (car xs) acc))))))
+
+  (def vlt-relay-duplicate-all ((r VaultDumbRelay)) -> VaultDumbRelay
+    (let* ((bs (vaultdumbrelay-blobs r))
+           (comb (take-bounded (append bs bs) (RELAY-MAX-BLOBS) (RELAY-MAX-TOTAL-BYTES) nil)))
+      (make-vaultdumbrelay comb (vaultdumbrelay-dropped-count r))))
+
+  (def vlt-relay-tamper-first-ct ((r VaultDumbRelay)) -> VaultDumbRelay
+    (let ((bs (vaultdumbrelay-blobs r)))
+      (if (null bs) r
+        (let* ((b (car bs))
+               (tb (if (fx> (len b) 235)
+                     (cat (sub b 0 234) (bytes-byte (fxxor (byte b 234) 255)) (sub b 235 (len b))) b)))
+          (make-vaultdumbrelay (cons tb (cdr bs)) (vaultdumbrelay-dropped-count r))))))
+
+  ;; Zero-knowledge wire probe: returns true iff `needle` appears anywhere in ANY stored relay blob!
+  (def- contains-loop ((bs (list str)) (needle str)) -> bool
+    (cond ((null bs) nil)
+          ((fx>= (string-find (car bs) needle 0) 0) t)
+          (t (contains-loop (cdr bs) needle))))
+
+  (def vlt-relay-contains-plaintext-p ((r VaultDumbRelay) (needle str)) -> bool
+    (contains-loop (vaultdumbrelay-blobs r) needle))
+
+  ;; Only retry Root V2-8 ordering/prev-hash misses; drop permanent auth/format/corrupt/replay errors on pass 1 (R3-1)!
+  (def- retryable-sync-err-p ((e str)) -> bool
+    (fx>= (string-find e "ERR_PERM: Root V2-8" 0) 0))
+
+  ;; Prepend reversed prefix rev onto tail in O(1) stack.
+  (def- fr-rev-onto ((rev (list vsy/VaultSyncFrame)) (tail (list vsy/VaultSyncFrame))) -> (list vsy/VaultSyncFrame)
+    (if (null rev) tail (fr-rev-onto (cdr rev) (cons (car rev) tail))))
+
+  ;; Merge two dev_seq-sorted frame lists stably in O(|a|+|b|) time and O(1) stack.
+  (def- fr-merge ((xs (list vsy/VaultSyncFrame)) (ys (list vsy/VaultSyncFrame)) (acc (list vsy/VaultSyncFrame)))
+      -> (list vsy/VaultSyncFrame)
+    (cond
+      ((null xs) (fr-rev-onto acc ys))
+      ((null ys) (fr-rev-onto acc xs))
+      ((fx<= (vsy/vaultsyncframe-dev-seq (car xs)) (vsy/vaultsyncframe-dev-seq (car ys)))
+       (fr-merge (cdr xs) ys (cons (car xs) acc)))
+      (t (fr-merge xs (cdr ys) (cons (car ys) acc)))))
+
+  ;; Pairwise-sort frames into 1- or 2-element ascending runs by dev_seq in O(1) stack.
+  (def- fr-init-runs ((xs (list vsy/VaultSyncFrame)) (acc (list (list vsy/VaultSyncFrame))))
+      -> (list (list vsy/VaultSyncFrame))
+    (cond
+      ((null xs) (reverse acc))
+      ((null (cdr xs)) (reverse (cons xs acc)))
+      (t
+       (let ((a (car xs)) (b (car (cdr xs))))
+         (fr-init-runs (cdr (cdr xs))
+                       (cons (if (fx<= (vsy/vaultsyncframe-dev-seq a) (vsy/vaultsyncframe-dev-seq b))
+                               (list a b)
+                               (list b a))
+                             acc))))))
+
+  ;; Run one pairwise merge pass over sorted frame runs in O(1) stack.
+  (def- fr-merge-pass ((runs (list (list vsy/VaultSyncFrame))) (acc (list (list vsy/VaultSyncFrame))))
+      -> (list (list vsy/VaultSyncFrame))
+    (cond
+      ((null runs) (reverse acc))
+      ((null (cdr runs)) (reverse (cons (car runs) acc)))
+      (t (fr-merge-pass (cdr (cdr runs)) (cons (fr-merge (car runs) (car (cdr runs)) nil) acc)))))
+
+  ;; Merge all frame runs until one dev_seq-sorted list remains in O(N log N) time and O(1) stack.
+  (def- fr-merge-all ((runs (list (list vsy/VaultSyncFrame)))) -> (list vsy/VaultSyncFrame)
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (fr-merge-all (fr-merge-pass runs nil)))))
+
+  ;; Decode up to rem blobs and sort valid frames ascending by dev_seq in O(N log N) and O(1) stack.
+  (def- decode-and-sort-blobs ((bs (list str)) (rem i64) (acc (list vsy/VaultSyncFrame)) (bad i64))
+      -> (pair (list vsy/VaultSyncFrame) i64)
+    (if (or (null bs) (fx<= rem 0))
+      (cons (fr-merge-all (fr-init-runs acc nil)) (fx+ bad (len bs)))
+      (match (vlt-relay-decode-frame (car bs))
+        ((res/Err _e) (decode-and-sort-blobs (cdr bs) (fx- rem 1) acc (fx+ bad 1)))
+        ((res/Ok fr) (decode-and-sort-blobs (cdr bs) (fx- rem 1) (cons fr acc) bad)))))
+
+  ;; Drain decoded frames into VaultSyncState (bounded <= 512 frames; permanent auth/replay failures dropped immediately!).
+  (def- drain-pass ((st vsy/VaultSyncState) (fs (list vsy/VaultSyncFrame)) (wall-ms i64)
+                    (applied i64) (hard-rej i64) (rem-fs (list vsy/VaultSyncFrame)))
+      -> (pair vsy/VaultSyncState (pair (list vsy/VaultSyncFrame) (pair i64 i64)))
+    (if (null fs) (cons st (cons (reverse rem-fs) (cons applied hard-rej)))
+      (let ((fr (car fs)))
+        (match (vsy/vlt-sync-apply-frame st fr wall-ms)
+          ((res/Ok st1) (drain-pass st1 (cdr fs) wall-ms (fx+ applied 1) hard-rej rem-fs))
+          ((res/Err e)
+           (if (retryable-sync-err-p e)
+             (drain-pass st (cdr fs) wall-ms applied hard-rej (cons fr rem-fs))
+             (drain-pass st (cdr fs) wall-ms applied (fx+ hard-rej 1) rem-fs)))))))
+
+  (def- drain-fixpoint ((st vsy/VaultSyncState) (fs (list vsy/VaultSyncFrame)) (wall-ms i64)
+                        (fuel i64) (tot-app i64) (tot-rej i64))
+      -> (pair vsy/VaultSyncState (pair i64 i64))
+    (if (or (null fs) (fx<= fuel 0)) (cons st (cons tot-app (fx+ tot-rej (len fs))))
+      (let* ((p (drain-pass st fs wall-ms 0 0 nil))
+             (st1 (car p)) (rem (car (cdr p)))
+             (app (car (cdr (cdr p)))) (hard-rej (cdr (cdr (cdr p)))))
+        (if (fx= app 0) (cons st1 (cons tot-app (fx+ tot-rej (fx+ hard-rej (len rem)))))
+          (drain-fixpoint st1 rem wall-ms (fx- fuel 1) (fx+ tot-app app) (fx+ tot-rej hard-rej))))))
+
+  ;; Returns (cons updated-state (cons applied-count rejected-count)); caps drain at 512 blobs & 64 passes.
+  (def vlt-relay-drain-into ((r VaultDumbRelay) (st vsy/VaultSyncState) (wall-ms i64))
+      -> (pair vsy/VaultSyncState (pair i64 i64))
+    (let* ((ds (decode-and-sort-blobs (reverse (vaultdumbrelay-blobs r)) (RELAY-MAX-BLOBS) nil 0))
+           (fs (car ds))
+           (bad0 (cdr ds))
+           (n (len fs))
+           (fuel (if (fx> n 64) 64 (fx+ n 1))))
+      (drain-fixpoint st fs wall-ms fuel 0 bad0)))
+)

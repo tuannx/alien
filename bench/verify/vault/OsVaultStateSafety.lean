@@ -2,7 +2,7 @@
 /-
   OsVaultStateSafety: universal & multi-step inductive Lean 4.36.0 safety proofs over the
   mechanically extracted stateful transition kernel OsVaultSmExtracted (generated from
-  lib/os_vault_sm.aln by build/alien-lean).
+  lib/os/vault_sm.aln by build/alien-lean).
 
   Proves S1..S6:
     - S1/S3: Single-use receipt burn & VLT5-M1 stale-base/mismatch latching (once consumed,

@@ -1,10 +1,10 @@
 -- @alien-proof: extracted
 /-
   OsBootCtlSafety: universal & multi-step inductive Lean 4 safety proofs for the AlienOS Boot Control
-  (lib/os_boot_ctl.aln) A/B dual-mirror steering, trial countdown, bcb_write_frozen preservation,
+  (lib/os/boot_ctl.aln) A/B dual-mirror steering, trial countdown, bcb_write_frozen preservation,
   monotonic sequence advance, and anchor-copy exclusion state machine.
   Proved directly over the mechanically extracted kernel OsBootSmExtracted (generated from
-  lib/os_boot_sm.aln by build/alien-lean).
+  lib/os/boot_sm.aln by build/alien-lean).
   Init-only Lean 4, zero sorry, zero axiom, zero native_decide, 100% #print axioms audited.
 -/
 

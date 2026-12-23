@@ -5,7 +5,7 @@
   P7 EV-L input activation & truncation floor, P6 sensor power-epoch & speaker flush, and Lock-Fence
   handle disjointness & permanent dom=17 confinement).
   Proved directly over the mechanically extracted kernel OsUiHwSmExtracted (generated from
-  lib/os_ui_hw_sm.aln by build/alien-lean).
+  lib/os/ui_hw_sm.aln by build/alien-lean).
   Init-only Lean 4, zero sorry, zero axiom, zero native_decide, 100% #print axioms audited.
 -/
 

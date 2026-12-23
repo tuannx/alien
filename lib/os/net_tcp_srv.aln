@@ -1,0 +1,1647 @@
+;;; lib/os/net_tcp_srv.aln -- Pure sans-I/O bounded native TCP server for AlienNet v3.
+;;;
+;;; Pure (--caps none --strict-types), ZERO crypto imports, exact direct imports:
+;;; os.net_abi, os.net_access, os.net_tcp_access, os.net_tcp_srv_access, os.net_tcp,
+;;; os.net_l2l3, result. Delegates every scalar decision to os.net_tcp_srv_access and
+;;; os.net_tcp_access, projects verbatim into unmodified os-net-listen-allowed-core and
+;;; os-net-accept-allowed-core, enforces direct family_mask checks, read-only SynCookiePort,
+;;; bounded one-use consumed-cookie ledger, ACCEPT-QUEUE-TTL eviction, per-source cap <= 4,
+;;; separate 64/s SYN & cookie-ACK buckets, max_conns = 1 pre_reserved projection, and
+;;; passive adoption (os-net-tcp-srv-adopt).
+;;; Specification: docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Sections 1.1, 3.2, 7.1.
+
+(module os.net_tcp_srv
+  (export
+    ;; Constants
+    SRV-DEFAULT-RX-CAP SRV-DEFAULT-TX-CAP SRV-CTRL-MAX-PER-SEC SRV-SYN-RCVD-TTL-MS
+    SRV-DEFAULT-MAX-CONNS-TOTAL SRV-COOKIE-ROTATE-MS
+    ;; Auth projection records & read-only SynCookiePort
+    SynCookiePort make-syncookieport syncookieport-p
+    syncookieport-make-cookie syncookieport-verify-cookie
+    ConsumedCookieEntry make-consumedcookieentry consumedcookieentry-p
+    consumedcookieentry-cookie-tag consumedcookieentry-secret-epoch
+    consumedcookieentry-listen-gen consumedcookieentry-ifc-epoch
+    SrvListenAuth make-srvlistenauth srvlistenauth-p
+    SrvAcceptAuth make-srvacceptauth srvacceptauth-p
+    srvacceptauth-ifc-epoch srvacceptauth-listen-gen
+    SrvLiveAuth make-srvliveauth srvliveauth-p
+    ;; Listener, half-open backlog, pending child & server table types
+    SrvSynEntry make-srvsynentry srvsynentry-p
+    srvsynentry-src-ip srvsynentry-src-port srvsynentry-peer-isn srvsynentry-srv-isn
+    srvsynentry-mss srvsynentry-ifc-id srvsynentry-ifc-epoch srvsynentry-peer-zone
+    srvsynentry-peer-family-bit srvsynentry-created-ms srvsynentry-retx-count
+    SrvPendingChild make-srvpendingchild srvpendingchild-p
+    srvpendingchild-child-id srvpendingchild-conn srvpendingchild-enqueued-ms
+    srvpendingchild-pre-reserved srvpendingchild-peer-zone srvpendingchild-peer-family-bit
+    TcpListener make-tcplistener tcplistener-p
+    tcplistener-listen-id tcplistener-listen-gen tcplistener-slot-id tcplistener-slot-epoch
+    tcplistener-owner-dom tcplistener-family tcplistener-family-mask
+    tcplistener-bind-ip tcplistener-bind-port tcplistener-bind-zone
+    tcplistener-ifc-id tcplistener-ifc-epoch tcplistener-eff-mtu tcplistener-open
+    tcplistener-require-syn-cookie tcplistener-cookie-port
+    tcplistener-cur-cookie-epoch tcplistener-prev-cookie-epoch
+    tcplistener-max-syn-backlog tcplistener-max-accept-queue
+    tcplistener-max-conns tcplistener-active-conns-count tcplistener-reserved-conns
+    tcplistener-syn-backlog tcplistener-accept-queue tcplistener-consumed-cookies
+    tcplistener-syn-rate tcplistener-cookie-ack-rate tcplistener-ctrl-rate
+    tcplistener-next-child-id tcplistener-last-cookie-rotate-ms
+    TcpSrvTable make-tcpsrvtable tcpsrvtable-p
+    tcpsrvtable-listeners tcpsrvtable-active-conns tcpsrvtable-tw-table
+    tcpsrvtable-next-tcp-id tcpsrvtable-next-tcp-gen tcpsrvtable-active-count
+    tcpsrvtable-max-listeners tcpsrvtable-max-conns-total tcpsrvtable-total-reserved-conns
+    tcpsrvtable-conn-listeners tcpsrvtable-with-active-conns
+    TcpSrvOutCmd SrvEmitSeg SrvDeliverRx SrvNotifyState
+    TcpSrvStepOut make-tcpsrvstepout tcpsrvstepout-p
+    tcpsrvstepout-table tcpsrvstepout-cmds tcpsrvstepout-err-code
+    ;; Server table lifecycle & secret rotation
+    os-net-tcp-srv-table-new os-net-tcp-srv-listen-allowed-p os-net-tcp-srv-accept-allowed-p
+    os-net-tcp-srv-listen-open os-net-tcp-srv-listen-close
+    os-net-tcp-srv-rotate-cookie-secret os-net-tcp-srv-on-ifc-fence
+    os-net-tcp-srv-sweep-accept-queue
+    ;; Passive adoption, SYN/ACK/segment ingress, accept dequeue, RX consume & TX/RX authority cuts
+    os-net-tcp-srv-adopt os-net-tcp-srv-on-syn os-net-tcp-srv-on-ack
+    os-net-tcp-srv-accept os-net-tcp-srv-on-seg os-net-tcp-srv-rx-consume
+    os-net-tcp-srv-tx-cut os-net-tcp-srv-conn-retire
+    ;; Zero-alloc affine wire-packet ring data plane (real IPv4/IPv6+TCP parse + RFC 5961 + ACK emit)
+    os-net-tcp-srv-wire-ring-init os-net-tcp-srv-wire-ring-refresh-auth!
+    os-net-tcp-srv-wire-ring-validate os-net-tcp-srv-wire-ring-commit!
+    os-net-tcp-srv-wire-ring-emit-ack!)
+
+  (import os.net_abi :as abi)
+  (import os.net_access :as acc)
+  (import os.net_tcp_access :as ta)
+  (import os.net_tcp_srv_access :as sa)
+  (import os.net_tcp :as tcp)
+  (import os.net_l2l3 :as l2)
+  (import result :as res)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants & Core Types (Section 3.2)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Default per-connection RX buffer capacity (64 KiB).
+  (def SRV-DEFAULT-RX-CAP () -> i64 65536)
+  ;; Default per-connection TX buffer capacity (64 KiB).
+  (def SRV-DEFAULT-TX-CAP () -> i64 65536)
+  ;; Per-listener RFC 5961 challenge / control packet rate limit per second.
+  (def SRV-CTRL-MAX-PER-SEC () -> i64 100)
+  ;; Stateful half-open SYN-RCVD timeout in milliseconds (30 s).
+  (def SRV-SYN-RCVD-TTL-MS () -> i64 30000)
+  ;; Default global active + pre-reserved server connection ceiling (matches NET-MAX-CONNS-TOTAL).
+  (def SRV-DEFAULT-MAX-CONNS-TOTAL () -> i64 256)
+  ;; Automatic SYN-cookie secret rotation interval in milliseconds (60 s).
+  (def SRV-COOKIE-ROTATE-MS () -> i64 60000)
+
+  ;; Read-only SYN-cookie provider port (zero crypto imports in os.net_tcp_srv).
+  ;; make-cookie: (secret-ep dst-ip dst-port src-ip src-port ifc-id ifc-ep lgen peer-isn mss-idx) -> tag
+  ;; verify-cookie: (tag secret-ep dst-ip dst-port src-ip src-port ifc-id ifc-ep lgen peer-isn) -> (ok . mss-idx)
+  (struct SynCookiePort
+    (make-cookie (fn (i64 str i64 str i64 i64 i64 i64 i64 i64) i64))
+    (verify-cookie (fn (i64 i64 str i64 str i64 i64 i64 i64 i64) (pair bool i64))))
+
+  ;; One-use consumed SYN-cookie entry retained across the 2-epoch acceptance window.
+  (struct ConsumedCookieEntry
+    (cookie-tag i64) (secret-epoch i64) (listen-gen i64) (ifc-epoch i64))
+
+  ;; Exact 31-argument projection into unmodified os-net-listen-allowed-core plus row family_mask.
+  (struct SrvListenAuth
+    (cap-active i64) (anc-alive i64) (cap-boot i64) (live-boot i64)
+    (cap-owner i64) (caller-dom i64) (cap-gen i64) (caller-gen i64)
+    (cap-net-ep i64) (live-net-ep i64) (cap-slot-ep i64) (live-slot-ep i64)
+    (now-ms i64) (lease-exp i64) (quarantined i64) (dom-untrusted i64)
+    (cap-kind i64) (cap-ops i64) (cap-flags i64) (cap-sinks i64)
+    (cap-zones i64) (cap-schemes i64) (cap-tls i64) (cap-pmin i64) (cap-pmax i64)
+    (req-op i64) (req-scheme i64) (req-port i64) (bind-zone i64)
+    (lo-dev i64) (listen-room i64)
+    (row-family-mask i64) (req-family-bit i64) (row-live-count i64))
+
+  ;; Exact 25-argument projection into unmodified os-net-accept-allowed-core plus row family_mask,
+  ;; live ifc-epoch, and live listen-gen for binding verification.
+  (struct SrvAcceptAuth
+    (cap-active i64) (anc-alive i64) (cap-boot i64) (live-boot i64)
+    (cap-owner i64) (caller-dom i64) (cap-gen i64) (caller-gen i64)
+    (cap-net-ep i64) (live-net-ep i64) (cap-slot-ep i64) (live-slot-ep i64)
+    (now-ms i64) (lease-exp i64) (quarantined i64) (dom-untrusted i64)
+    (cap-kind i64) (cap-ops i64) (cap-flags i64) (cap-sinks i64) (cap-zones i64)
+    (lsn-open i64) (peer-zone i64) (lo-dev i64) (live-conn-room i64)
+    (row-family-mask i64) (peer-family-bit i64) (ifc-epoch i64) (listen-gen i64))
+
+  ;; In-cut live authority snapshot for TX post and every RX publication (including 0-byte terminals).
+  (struct SrvLiveAuth
+    (cap-live i64) (anc-alive i64) (lease-ok i64) (ifc-ep-match i64) (quarantined i64))
+
+  ;; Stateful half-open entry in SRV-SYN-RCVD.
+  (struct SrvSynEntry
+    (src-ip str) (src-port i64) (peer-isn i64) (srv-isn i64) (mss i64)
+    (ifc-id i64) (ifc-epoch i64) (peer-zone i64) (peer-family-bit i64)
+    (created-ms i64) (retx-count i64))
+
+  ;; Promoted child waiting in listener accept-queue with pre-reserved K7/TW credit.
+  (struct SrvPendingChild
+    (child-id i64) (conn tcp/TcpConn) (enqueued-ms i64)
+    (pre-reserved bool) (peer-zone i64) (peer-family-bit i64))
+
+  ;; Bounded native TCP listener state.
+  (struct TcpListener
+    (listen-id i64) (listen-gen i64) (slot-id i64) (slot-epoch i64)
+    (owner-dom i64) (family i64) (family-mask i64)
+    (bind-ip str) (bind-port i64) (bind-zone i64)
+    (ifc-id i64) (ifc-epoch i64) (eff-mtu i64) (open bool)
+    (require-syn-cookie bool) (cookie-port (? SynCookiePort))
+    (cur-cookie-epoch i64) (prev-cookie-epoch i64)
+    (max-syn-backlog i64) (max-accept-queue i64)
+    (max-conns i64) (active-conns-count i64) (reserved-conns i64)
+    (syn-backlog (list SrvSynEntry))
+    (accept-queue (list SrvPendingChild))
+    (consumed-cookies (list ConsumedCookieEntry))
+    (syn-rate l2/RateWindow) (cookie-ack-rate l2/RateWindow) (ctrl-rate l2/RateWindow)
+    (next-child-id i64) (last-cookie-rotate-ms i64))
+
+  ;; Broker-wide bounded native TCP server table.
+  (struct TcpSrvTable
+    (listeners (map i64 TcpListener))
+    (active-conns (map i64 tcp/TcpConn))
+    (tw-table tcp/TcpTwTable)
+    (next-tcp-id i64) (next-tcp-gen i64)
+    (active-count i64) (max-listeners i64)
+    (max-conns-total i64) (total-reserved-conns i64)
+    (conn-listeners (map i64 i64)))
+
+  ;; Typed output command emitted by pure server TCP transitions.
+  (data TcpSrvOutCmd
+    (SrvEmitSeg (listen-id i64) (ifc-id i64) (ifc-epoch i64) (family i64)
+                (local-ip str) (local-port i64) (peer-ip str) (peer-port i64)
+                (seq i64) (ack i64) (flags i64) (wnd i64) (mss-opt i64) (payload str))
+    (SrvDeliverRx (tcp-id i64) (tcp-gen i64) (bytes str) (eof bool))
+    (SrvNotifyState (tcp-id i64) (tcp-gen i64) (new-state i64) (err-code str)))
+
+  ;; Result bundle returned by pure server TCP steps.
+  (struct TcpSrvStepOut
+    (table TcpSrvTable) (cmds (list TcpSrvOutCmd)) (err-code str))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Helpers: Cold Outlined Builders, Rate Windows, MSS Table, Access & TW
+  ;; ---------------------------------------------------------------------------
+
+  ;; Shared cold error Result constructor (non-acyclic & ret-sroa-opaque: keeps 1 copy at -O2).
+  (def- (srv-err a) ((msg str)) -> (res/Result a str)
+    (cond ((fx< (len msg) 0) (at (vec (res/Err msg)) 0))
+          ((fx< (len msg) -1) (srv-err msg))
+          (t (res/Err msg))))
+
+  ;; Shared non-acyclic, ret-sroa-opaque TcpSrvStepOut constructor.
+  (def- step-out ((tbl TcpSrvTable) (cmds (list TcpSrvOutCmd)) (code str)) -> TcpSrvStepOut
+    (cond ((fx< (len code) 0) (at (vec (make-tcpsrvstepout tbl cmds code)) 0))
+          ((fx< (len code) -1) (step-out tbl cmds code))
+          (t (make-tcpsrvstepout tbl cmds code))))
+
+  ;; Shared cold empty-cmd TcpSrvStepOut error constructor.
+  (def- step-err ((tbl TcpSrvTable) (code str)) -> TcpSrvStepOut
+    (step-out tbl nil code))
+
+  ;; Consolidated non-acyclic TcpListener updater (avoids 30-field struct ctor explosion at -O2).
+  (def- lsn-with ((l TcpListener) (iep i64) (op bool) (cep i64) (pep i64) (acnt i64) (rcnt i64)
+                  (bl (list SrvSynEntry)) (aq (list SrvPendingChild)) (cc (list ConsumedCookieEntry))
+                  (sr l2/RateWindow) (ar l2/RateWindow) (cr l2/RateWindow) (ncid i64) (lrot i64)) -> TcpListener
+    (if (fx< (len (tcplistener-bind-ip l)) 0)
+      (lsn-with l iep op cep pep acnt rcnt bl aq cc sr ar cr ncid lrot)
+      (make-tcplistener
+        (tcplistener-listen-id l) (tcplistener-listen-gen l) (tcplistener-slot-id l) (tcplistener-slot-epoch l)
+        (tcplistener-owner-dom l) (tcplistener-family l) (tcplistener-family-mask l)
+        (tcplistener-bind-ip l) (tcplistener-bind-port l) (tcplistener-bind-zone l)
+        (tcplistener-ifc-id l) iep (tcplistener-eff-mtu l) op
+        (tcplistener-require-syn-cookie l) (tcplistener-cookie-port l) cep pep
+        (tcplistener-max-syn-backlog l) (tcplistener-max-accept-queue l)
+        (tcplistener-max-conns l) acnt rcnt bl aq cc sr ar cr ncid lrot)))
+
+  ;; Update listener cookie epochs, consumed ledger, open flag, and last rotate timestamp (non-acyclic).
+  (def- lsn-with-cookie ((l TcpListener) (op bool) (cep i64) (pep i64)
+                         (cc (list ConsumedCookieEntry)) (lrot i64)) -> TcpListener
+    (if (fx< (len (tcplistener-bind-ip l)) 0)
+      (lsn-with-cookie l op cep pep cc lrot)
+      (lsn-with l (tcplistener-ifc-epoch l) op cep pep (tcplistener-active-conns-count l)
+                (tcplistener-reserved-conns l) (tcplistener-syn-backlog l) (tcplistener-accept-queue l)
+                cc (tcplistener-syn-rate l) (tcplistener-cookie-ack-rate l) (tcplistener-ctrl-rate l)
+                (tcplistener-next-child-id l) lrot)))
+
+  ;; Consolidated non-acyclic TcpSrvTable updater (keeps 1 copy across all call sites at -O2).
+  (def- tbl-with ((tbl TcpSrvTable) (lsns (map i64 TcpListener)) (conns (map i64 tcp/TcpConn))
+                  (tw tcp/TcpTwTable) (ntid i64) (ntgen i64) (ac i64) (trc i64)
+                  (cl (map i64 i64))) -> TcpSrvTable
+    (if (fx< (len (tcpsrvtable-listeners tbl)) 0)
+      (tbl-with tbl lsns conns tw ntid ntgen ac trc cl)
+      (make-tcpsrvtable lsns conns tw ntid ntgen ac (tcpsrvtable-max-listeners tbl)
+                        (tcpsrvtable-max-conns-total tbl) trc cl)))
+
+  ;; Update listeners map entry in TcpSrvTable without inlining 10-field constructor (non-acyclic).
+  (def- tbl-put-lsn ((tbl TcpSrvTable) (lid i64) (l TcpListener)) -> TcpSrvTable
+    (if (fx< (len (tcpsrvtable-listeners tbl)) 0)
+      (tbl-put-lsn tbl lid l)
+      (tbl-with tbl (put (tcpsrvtable-listeners tbl) lid l) (tcpsrvtable-active-conns tbl)
+                (tcpsrvtable-tw-table tbl) (tcpsrvtable-next-tcp-id tbl) (tcpsrvtable-next-tcp-gen tbl)
+                (tcpsrvtable-active-count tbl) (tcpsrvtable-total-reserved-conns tbl)
+                (tcpsrvtable-conn-listeners tbl))))
+
+  ;; Convert bool to 0/1 scalar flag.
+  (def- b01 ((b bool)) -> i64 (if b 1 0))
+
+  ;; Count timestamps inside the active 1,000 ms sliding window ending at now-ms.
+  (def- rate-live-count ((evs (list i64)) (now-ms i64) (acc i64)) -> i64
+    (if (null evs)
+      acc
+      (let ((ts (car evs)))
+        (rate-live-count (cdr evs) now-ms
+                         (if (and (fx<= ts now-ms) (fx< (fx- now-ms ts) 1000)) (fx+ acc 1) acc)))))
+
+  ;; Compute remaining tokens in a 1-second sliding RateWindow at now-ms.
+  (def- rate-remaining ((rw l2/RateWindow) (now-ms i64)) -> i64
+    (let* ((lim (l2/ratewindow-limit rw))
+           (used (rate-live-count (l2/ratewindow-events rw) now-ms 0))
+           (rem (fx- lim used)))
+      (if (or (fx<= lim 0) (fx< rem 0)) 0 rem)))
+
+  ;; Map MSS index (0..3) encoded in stateless SYN-cookies to concrete MSS bytes.
+  (def- cookie-idx-to-mss ((family i64) (idx i64)) -> i64
+    (cond
+      ((fx= family 6)
+       (cond ((fx>= idx 3) 1440) ((fx= idx 2) 1360) ((fx= idx 1) 1280) (t 1220)))
+      ((fx>= idx 3) 1460)
+      ((fx= idx 2) 1220)
+      ((fx= idx 1) 1024)
+      (t 536)))
+
+  ;; Quantize clamped MSS bytes to a 2-bit index (0..3) for stateless SYN-cookie encoding.
+  (def- mss-to-cookie-idx ((family i64) (mss i64)) -> i64
+    (cond
+      ((fx= family 6)
+       (cond ((fx>= mss 1440) 3) ((fx>= mss 1360) 2) ((fx>= mss 1280) 1) (t 0)))
+      ((fx>= mss 1460) 3)
+      ((fx>= mss 1220) 2)
+      ((fx>= mss 1024) 1)
+      (t 0)))
+
+  ;; Reserve one tombstone slot in TcpTwTable if room permits.
+  (def- tw-reserve-one ((tw tcp/TcpTwTable)) -> (pair bool tcp/TcpTwTable)
+    (if (not (tcp/os-net-tcp-tw-has-room-p tw))
+      (cons nil tw)
+      (cons t (tcp/make-tcptwtable (tcp/tcptwtable-max-entries tw)
+                                   (fx+ (tcp/tcptwtable-reserved tw) 1)
+                                   (tcp/tcptwtable-entries tw)))))
+
+  ;; Release n reserved tombstone slots from TcpTwTable (clamped at 0).
+  (def- tw-release-n ((tw tcp/TcpTwTable) (n i64)) -> tcp/TcpTwTable
+    (let* ((r0 (tcp/tcptwtable-reserved tw))
+           (r1 (if (fx> r0 n) (fx- r0 n) 0)))
+      (tcp/make-tcptwtable (tcp/tcptwtable-max-entries tw) r1 (tcp/tcptwtable-entries tw))))
+
+  ;; Construct an empty bounded native TCP server table with clamped max-listeners (1..8) and max-tw.
+  (def os-net-tcp-srv-table-new ((max-listeners i64) (max-tw i64)) -> TcpSrvTable
+    (let ((ml (cond
+                ((fx< max-listeners 1) 1)
+                ((fx> max-listeners (sa/SRV-MAX-LISTENERS)) (sa/SRV-MAX-LISTENERS))
+                (t max-listeners))))
+      (make-tcpsrvtable (map) (map) (tcp/os-net-tcp-tw-table-new max-tw)
+                        1 1 0 ml (SRV-DEFAULT-MAX-CONNS-TOTAL) 0 (map))))
+
+  ;; Evaluate unmodified 31-argument os-net-listen-allowed-core + os-net-tcp-srv-listen-ok.
+  (def os-net-tcp-srv-listen-allowed-p ((a SrvListenAuth) (active-listeners i64)
+                                        (max-listeners i64)) -> bool
+    (let ((core-ok
+            (acc/os-net-listen-allowed-core
+              (srvlistenauth-cap-active a) (srvlistenauth-anc-alive a)
+              (srvlistenauth-cap-boot a) (srvlistenauth-live-boot a)
+              (srvlistenauth-cap-owner a) (srvlistenauth-caller-dom a)
+              (srvlistenauth-cap-gen a) (srvlistenauth-caller-gen a)
+              (srvlistenauth-cap-net-ep a) (srvlistenauth-live-net-ep a)
+              (srvlistenauth-cap-slot-ep a) (srvlistenauth-live-slot-ep a)
+              (srvlistenauth-now-ms a) (srvlistenauth-lease-exp a)
+              (srvlistenauth-quarantined a) (srvlistenauth-dom-untrusted a)
+              (srvlistenauth-cap-kind a) (srvlistenauth-cap-ops a)
+              (srvlistenauth-cap-flags a) (srvlistenauth-cap-sinks a)
+              (srvlistenauth-cap-zones a) (srvlistenauth-cap-schemes a)
+              (srvlistenauth-cap-tls a) (srvlistenauth-cap-pmin a) (srvlistenauth-cap-pmax a)
+              (srvlistenauth-req-op a) (srvlistenauth-req-scheme a)
+              (srvlistenauth-req-port a) (srvlistenauth-bind-zone a)
+              (srvlistenauth-lo-dev a) (srvlistenauth-listen-room a))))
+      (sa/os-net-tcp-srv-listen-ok
+        (b01 core-ok) (srvlistenauth-row-family-mask a) (srvlistenauth-req-family-bit a)
+        (srvlistenauth-bind-zone a) active-listeners max-listeners
+        (srvlistenauth-row-live-count a))))
+
+  ;; Evaluate unmodified 25-argument os-net-accept-allowed-core + os-net-tcp-srv-accept-ok,
+  ;; projecting child-bound pre-reserved credit via os-net-tcp-srv-eff-conn-room.
+  (def os-net-tcp-srv-accept-allowed-p ((a SrvAcceptAuth) (pre-reserved bool)
+                                        (accept-age-ms i64)) -> bool
+    (let* ((pr (b01 pre-reserved))
+           (eff-room (sa/os-net-tcp-srv-eff-conn-room pr (srvacceptauth-live-conn-room a)))
+           (core-ok
+             (acc/os-net-accept-allowed-core
+               (srvacceptauth-cap-active a) (srvacceptauth-anc-alive a)
+               (srvacceptauth-cap-boot a) (srvacceptauth-live-boot a)
+               (srvacceptauth-cap-owner a) (srvacceptauth-caller-dom a)
+               (srvacceptauth-cap-gen a) (srvacceptauth-caller-gen a)
+               (srvacceptauth-cap-net-ep a) (srvacceptauth-live-net-ep a)
+               (srvacceptauth-cap-slot-ep a) (srvacceptauth-live-slot-ep a)
+               (srvacceptauth-now-ms a) (srvacceptauth-lease-exp a)
+               (srvacceptauth-quarantined a) (srvacceptauth-dom-untrusted a)
+               (srvacceptauth-cap-kind a) (srvacceptauth-cap-ops a)
+               (srvacceptauth-cap-flags a) (srvacceptauth-cap-sinks a)
+               (srvacceptauth-cap-zones a) (srvacceptauth-lsn-open a)
+               (srvacceptauth-peer-zone a) (srvacceptauth-lo-dev a) eff-room)))
+      (sa/os-net-tcp-srv-accept-ok
+        (b01 core-ok) (srvacceptauth-row-family-mask a) (srvacceptauth-peer-family-bit a)
+        (srvacceptauth-peer-zone a) pr (srvacceptauth-live-conn-room a)
+        accept-age-ms (sa/SRV-ACCEPT-QUEUE-TTL-MS))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Listener Open, Close, Cookie Secret Rotation & Accept-Queue TTL Sweep
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff any existing listener in listeners already binds (bind-ip, bind-port).
+  (def- bind-collision-loop ((ks (list i64)) (lsns (map i64 TcpListener))
+                              (bind-ip str) (bind-port i64)) -> bool
+    (if (null ks)
+      nil
+      (let ((l (get lsns (car ks))))
+        (if (and (tcplistener-open l)
+                 (equal (tcplistener-bind-ip l) bind-ip)
+                 (fx= (tcplistener-bind-port l) bind-port))
+          t
+          (bind-collision-loop (cdr ks) lsns bind-ip bind-port)))))
+
+  ;; Compute remaining live connection room for listener lsn against both per-listener & global caps.
+  (def- srv-conn-room ((tbl TcpSrvTable) (lsn TcpListener)) -> i64
+    (let* ((l-used (fx+ (tcplistener-active-conns-count lsn) (tcplistener-reserved-conns lsn)))
+           (l-rem (fx- (tcplistener-max-conns lsn) l-used))
+           (g-used (fx+ (len (tcpsrvtable-active-conns tbl)) (tcpsrvtable-total-reserved-conns tbl)))
+           (g-rem (fx- (tcpsrvtable-max-conns-total tbl) g-used))
+           (m (if (fx< l-rem g-rem) l-rem g-rem)))
+      (if (fx< m 0) 0 m)))
+
+  ;; Subtract n from v clamping at 0.
+  (def- sub-clamp0 ((v i64) (n i64)) -> i64
+    (if (fx> v n) (fx- v n) 0))
+
+  ;; Private non-acyclic worker for os-net-tcp-srv-listen-open (1 uncloned copy at -O2).
+  (def- listen-open-impl ((tbl TcpSrvTable) (auth SrvListenAuth)
+                          (listen-id i64) (listen-gen i64)
+                          (slot-id i64) (slot-ep i64) (owner-dom i64)
+                          (family i64) (bind-ip str) (bind-port i64)
+                          (ifc-id i64) (ifc-ep i64) (eff-mtu i64)
+                          (require-cookie bool) (cookie-port (? SynCookiePort))
+                          (max-backlog i64) (max-accept i64)
+                          (max-conns i64) (now-ms i64)) -> (res/Result TcpSrvTable str)
+    (if (fx< (len bind-ip) 0)
+      (listen-open-impl tbl auth listen-id listen-gen slot-id slot-ep owner-dom family bind-ip bind-port
+                        ifc-id ifc-ep eff-mtu require-cookie cookie-port max-backlog max-accept max-conns now-ms)
+      (let ((exp-fbit (if (fx= family 6) 2 1)))
+        (cond
+          ((and require-cookie (null cookie-port)) (srv-err "ERR_NOSYS"))
+          ((or (and (not (fx= family 4)) (not (fx= family 6)))
+               (not (fx= (srvlistenauth-req-family-bit auth) exp-fbit)))
+           (srv-err "ERR_ARG"))
+          ((has (tcpsrvtable-listeners tbl) listen-id) (srv-err "ERR_STATE"))
+          ((bind-collision-loop (map-keys (tcpsrvtable-listeners tbl))
+                                (tcpsrvtable-listeners tbl) bind-ip bind-port)
+           (srv-err "ERR_STATE"))
+          ((not (os-net-tcp-srv-listen-allowed-p auth (tcpsrvtable-active-count tbl)
+                                                 (tcpsrvtable-max-listeners tbl)))
+           (srv-err "ERR_PERM"))
+          ((or (fx< max-backlog 1) (fx> max-backlog (sa/SRV-MAX-SYN-BACKLOG))
+               (fx< max-accept 1) (fx> max-accept (sa/SRV-MAX-ACCEPT-QUEUE))
+               (fx< max-conns 1))
+           (srv-err "ERR_ARG"))
+          (t
+           (let* ((lsn (make-tcplistener
+                         listen-id listen-gen slot-id slot-ep owner-dom family
+                         (srvlistenauth-row-family-mask auth) bind-ip bind-port
+                         (srvlistenauth-bind-zone auth) ifc-id ifc-ep eff-mtu t
+                         require-cookie cookie-port 1 0 max-backlog max-accept
+                         max-conns 0 0 nil nil nil
+                         (l2/l2l3-rate-window-new now-ms (sa/SRV-MAX-SYN-PER-SEC))
+                         (l2/l2l3-rate-window-new now-ms (sa/SRV-MAX-COOKIE-ACK-PER-SEC))
+                         (l2/l2l3-rate-window-new now-ms (SRV-CTRL-MAX-PER-SEC)) 1 now-ms)))
+             (res/Ok (tbl-with tbl (put (tcpsrvtable-listeners tbl) listen-id lsn)
+                               (tcpsrvtable-active-conns tbl) (tcpsrvtable-tw-table tbl)
+                               (tcpsrvtable-next-tcp-id tbl) (tcpsrvtable-next-tcp-gen tbl)
+                               (fx+ (tcpsrvtable-active-count tbl) 1)
+                               (tcpsrvtable-total-reserved-conns tbl)
+                               (tcpsrvtable-conn-listeners tbl)))))))))
+
+  ;; Open a bounded native TCP listener enforcing os-net-listen-allowed-core, direct family_mask,
+  ;; family == 6 <=> req-family-bit == 2, (bind-ip, bind-port) uniqueness, MAX-LISTENERS <= 8,
+  ;; and fail-closed ERR_NOSYS when require-syn-cookie lacks SynCookiePort.
+  (def os-net-tcp-srv-listen-open ((tbl TcpSrvTable) (auth SrvListenAuth)
+                                   (listen-id i64) (listen-gen i64)
+                                   (slot-id i64) (slot-ep i64) (owner-dom i64)
+                                   (family i64) (bind-ip str) (bind-port i64)
+                                   (ifc-id i64) (ifc-ep i64) (eff-mtu i64)
+                                   (require-cookie bool) (cookie-port (? SynCookiePort))
+                                   (max-backlog i64) (max-accept i64)
+                                   (max-conns i64) (now-ms i64))
+    -> (res/Result TcpSrvTable str)
+    (listen-open-impl tbl auth listen-id listen-gen slot-id slot-ep owner-dom family bind-ip bind-port
+                      ifc-id ifc-ep eff-mtu require-cookie cookie-port max-backlog max-accept max-conns now-ms))
+
+  ;; Private non-acyclic worker for os-net-tcp-srv-listen-close.
+  (def- listen-close-impl ((tbl TcpSrvTable) (listen-id i64)) -> TcpSrvTable
+    (let ((lsn (get-or (tcpsrvtable-listeners tbl) listen-id nil)))
+      (cond
+        ((fx< (len (tcpsrvtable-listeners tbl)) 0) (listen-close-impl tbl listen-id))
+        ((null lsn) tbl)
+        (t
+         (let* ((qlen (length (tcplistener-accept-queue lsn)))
+                (rheld (tcplistener-reserved-conns lsn))
+                (tw2 (tw-release-n (tcpsrvtable-tw-table tbl) qlen))
+                (ac (if (tcplistener-open lsn) (sub-clamp0 (tcpsrvtable-active-count tbl) 1)
+                      (tcpsrvtable-active-count tbl))))
+           (tbl-with tbl (del (tcpsrvtable-listeners tbl) listen-id)
+                     (tcpsrvtable-active-conns tbl) tw2
+                     (tcpsrvtable-next-tcp-id tbl) (tcpsrvtable-next-tcp-gen tbl)
+                     ac (sub-clamp0 (tcpsrvtable-total-reserved-conns tbl) rheld)
+                     (tcpsrvtable-conn-listeners tbl)))))))
+
+  ;; Close a listener, removing its row from the map so listen-id can be reused, and releasing
+  ;; all pre-reserved TW and connection-room credits held by queued accept-queue children.
+  (def os-net-tcp-srv-listen-close ((tbl TcpSrvTable) (listen-id i64)) -> TcpSrvTable
+    (listen-close-impl tbl listen-id))
+
+  ;; Keep only consumed-cookie entries whose secret-epoch matches cur-ep or prev-ep.
+  (def- prune-consumed-cookies ((es (list ConsumedCookieEntry)) (cur-ep i64) (prev-ep i64)
+                               (acc (list ConsumedCookieEntry))) -> (list ConsumedCookieEntry)
+    (if (null es)
+      (reverse acc)
+      (let* ((e (car es))
+             (sep (consumedcookieentry-secret-epoch e)))
+        (if (or (fx= sep cur-ep) (and (fx>= prev-ep 1) (fx= sep prev-ep)))
+          (prune-consumed-cookies (cdr es) cur-ep prev-ep (cons e acc))
+          (prune-consumed-cookies (cdr es) cur-ep prev-ep acc)))))
+
+  ;; Count consumed-cookie entries belonging to secret epoch ep.
+  (def- count-cookies-for-epoch ((es (list ConsumedCookieEntry)) (ep i64) (acc i64)) -> i64
+    (if (null es)
+      acc
+      (count-cookies-for-epoch
+        (cdr es) ep
+        (if (fx= (consumedcookieentry-secret-epoch (car es)) ep) (fx+ acc 1) acc))))
+
+  ;; Close a listener fail-closed when its SYN-cookie secret epoch saturates ACC_MAX_ID (2^52 - 1).
+  (def- saturate-cookie-listener ((lsn TcpListener) (now-ms i64)) -> TcpListener
+    (lsn-with-cookie lsn nil 4503599627370495 0 nil now-ms))
+
+  ;; Advance a listener's SYN-cookie secret epoch by 1, prune expired entries, and record now-ms.
+  (def- rotate-listener-cookie-once ((lsn TcpListener) (now-ms i64)) -> TcpListener
+    (let ((new-prev (tcplistener-cur-cookie-epoch lsn)))
+      (cond
+        ((fx< (len (tcplistener-bind-ip lsn)) 0) (rotate-listener-cookie-once lsn now-ms))
+        ((fx>= new-prev 4503599627370495) (saturate-cookie-listener lsn now-ms))
+        (t
+         (let* ((new-cur (fx+ new-prev 1))
+                (cc2 (prune-consumed-cookies (tcplistener-consumed-cookies lsn) new-cur new-prev nil)))
+           (lsn-with-cookie lsn (tcplistener-open lsn) new-cur new-prev cc2 now-ms))))))
+
+  ;; Advance a listener's SYN-cookie secret epoch by 2 and wipe prev + ledger (120 s idle / clock jump).
+  (def- invalidate-cookie-epochs ((lsn TcpListener) (now-ms i64)) -> TcpListener
+    (let ((cur (tcplistener-cur-cookie-epoch lsn)))
+      (if (fx>= cur 4503599627370494)
+        (saturate-cookie-listener lsn now-ms)
+        (lsn-with-cookie lsn (tcplistener-open lsn) (fx+ cur 2) 0 nil now-ms))))
+
+  ;; Drive clock-based (60 s / 120 s idle or backwards clock jump) and capacity-safe SYN-cookie
+  ;; rotation (S5). Never wraps past ACC_MAX_ID and never stacks time + half-cap unless ledger full.
+  (def- maybe-auto-rotate-cookie ((lsn TcpListener) (now-ms i64) (on-syn bool)) -> TcpListener
+    (cond
+      ((fx< (len (tcplistener-bind-ip lsn)) 0) (maybe-auto-rotate-cookie lsn now-ms on-syn))
+      ((not (tcplistener-require-syn-cookie lsn)) lsn)
+      (t
+       (let* ((rot-ms (SRV-COOKIE-ROTATE-MS))
+              (elapsed (fx- now-ms (tcplistener-last-cookie-rotate-ms lsn))))
+         (if (or (fx< elapsed 0) (fx>= elapsed (fx* 2 rot-ms)))
+           (invalidate-cookie-epochs lsn now-ms)
+           (let* ((half-cap (fxshr (sa/SRV-MAX-CONSUMED-COOKIES) 1))
+                  (lsn1
+                    (cond
+                      ((fx>= elapsed rot-ms) (rotate-listener-cookie-once lsn now-ms))
+                      ((and on-syn
+                            (fx>= (count-cookies-for-epoch
+                                    (tcplistener-consumed-cookies lsn)
+                                    (tcplistener-cur-cookie-epoch lsn) 0)
+                                  half-cap))
+                       (rotate-listener-cookie-once lsn now-ms))
+                      (t lsn))))
+             (if (or (not (tcplistener-open lsn1))
+                     (fx< (length (tcplistener-consumed-cookies lsn1)) (sa/SRV-MAX-CONSUMED-COOKIES)))
+               lsn1
+               (let ((lsn2 (rotate-listener-cookie-once lsn1 now-ms)))
+                 (if (or (not (tcplistener-open lsn2))
+                         (fx< (length (tcplistener-consumed-cookies lsn2)) (sa/SRV-MAX-CONSUMED-COOKIES)))
+                   lsn2
+                   (let ((cur2 (tcplistener-cur-cookie-epoch lsn2)))
+                     (if (fx>= cur2 4503599627370495)
+                       (saturate-cookie-listener lsn2 now-ms)
+                       (lsn-with-cookie lsn2 (tcplistener-open lsn2) (fx+ cur2 1) 0 nil now-ms))))))))))))
+
+  ;; Rotate a listener's SYN-cookie secret epoch (60 s rotation), prune expired ledger entries,
+  ;; and decrement active-count if the epoch saturates ACC_MAX_ID and closes the listener.
+  (def os-net-tcp-srv-rotate-cookie-secret ((tbl TcpSrvTable) (listen-id i64)) -> TcpSrvTable
+    (let ((lsn (get-or (tcpsrvtable-listeners tbl) listen-id nil)))
+      (if (null lsn)
+        tbl
+        (table-put-listener tbl listen-id (tcplistener-open lsn)
+                            (rotate-listener-cookie-once lsn (tcplistener-last-cookie-rotate-ms lsn))))))
+
+  ;; Partition accept-queue keeping only children bound to new-ifc-ep, returning (kept . evicted).
+  (def- fence-accept-loop ((q (list SrvPendingChild)) (new-ifc-ep i64)
+                           (kept (list SrvPendingChild)) (evicted i64))
+    -> (pair (list SrvPendingChild) i64)
+    (if (null q)
+      (cons (reverse kept) evicted)
+      (let ((c (car q)))
+        (if (fx= (tcp/tcpconn-ifc-epoch (srvpendingchild-conn c)) new-ifc-ep)
+          (fence-accept-loop (cdr q) new-ifc-ep (cons c kept) evicted)
+          (fence-accept-loop (cdr q) new-ifc-ep kept (fx+ evicted 1))))))
+
+  ;; Persist an updated listener and decrement active-count if it transitioned open -> closed.
+  (def- table-put-listener ((tbl TcpSrvTable) (listen-id i64) (was-open bool)
+                            (lsn TcpListener)) -> TcpSrvTable
+    (if (fx< (len (tcpsrvtable-listeners tbl)) 0)
+      (table-put-listener tbl listen-id was-open lsn)
+      (let ((ac (if (and was-open (not (tcplistener-open lsn)))
+                  (sub-clamp0 (tcpsrvtable-active-count tbl) 1)
+                  (tcpsrvtable-active-count tbl))))
+        (tbl-with tbl (put (tcpsrvtable-listeners tbl) listen-id lsn)
+                  (tcpsrvtable-active-conns tbl) (tcpsrvtable-tw-table tbl)
+                  (tcpsrvtable-next-tcp-id tbl) (tcpsrvtable-next-tcp-gen tbl)
+                  ac (tcpsrvtable-total-reserved-conns tbl) (tcpsrvtable-conn-listeners tbl)))))
+
+  ;; Private non-acyclic worker for os-net-tcp-srv-on-ifc-fence.
+  (def- on-ifc-fence-impl ((tbl TcpSrvTable) (listen-id i64) (new-ifc-ep i64)) -> TcpSrvTable
+    (let ((lsn (get-or (tcpsrvtable-listeners tbl) listen-id nil)))
+      (cond
+        ((fx< (len (tcpsrvtable-listeners tbl)) 0) (on-ifc-fence-impl tbl listen-id new-ifc-ep))
+        ((null lsn) tbl)
+        (t
+         (let* ((cur0 (tcplistener-cur-cookie-epoch lsn))
+                (sat (fx>= cur0 4503599627370494))
+                (new-cur (if sat 4503599627370495 (fx+ cur0 2)))
+                (fq (fence-accept-loop (tcplistener-accept-queue lsn) new-ifc-ep nil 0))
+                (evicted (cdr fq))
+                (tw2 (tw-release-n (tcpsrvtable-tw-table tbl) evicted))
+                (ac2 (if (and sat (tcplistener-open lsn))
+                       (sub-clamp0 (tcpsrvtable-active-count tbl) 1)
+                       (tcpsrvtable-active-count tbl)))
+                (lsn2 (lsn-with lsn new-ifc-ep (if sat nil (tcplistener-open lsn)) new-cur 0
+                                (tcplistener-active-conns-count lsn)
+                                (sub-clamp0 (tcplistener-reserved-conns lsn) evicted)
+                                nil (car fq) nil (tcplistener-syn-rate lsn)
+                                (tcplistener-cookie-ack-rate lsn) (tcplistener-ctrl-rate lsn)
+                                (tcplistener-next-child-id lsn) (tcplistener-last-cookie-rotate-ms lsn))))
+           (tbl-with tbl (put (tcpsrvtable-listeners tbl) listen-id lsn2)
+                     (tcpsrvtable-active-conns tbl) tw2
+                     (tcpsrvtable-next-tcp-id tbl) (tcpsrvtable-next-tcp-gen tbl)
+                     ac2 (sub-clamp0 (tcpsrvtable-total-reserved-conns tbl) evicted)
+                     (tcpsrvtable-conn-listeners tbl)))))))
+
+  ;; Interface fence handler: rotates cookie secret past both epochs (so zero pre-fence cookies
+  ;; survive), updates ifc-epoch, clears half-open backlog, flushes consumed-cookie ledger,
+  ;; and evicts accept-queue children bound to the old ifc-epoch (releasing their TW & conn credits).
+  (def os-net-tcp-srv-on-ifc-fence ((tbl TcpSrvTable) (listen-id i64)
+                                    (new-ifc-ep i64)) -> TcpSrvTable
+    (on-ifc-fence-impl tbl listen-id new-ifc-ep))
+
+  ;; Partition accept-queue into (kept-rev . evicted-count) using ACCEPT-QUEUE-TTL = 30,000 ms.
+  (def- sweep-accept-loop ((q (list SrvPendingChild)) (now-ms i64) (kept (list SrvPendingChild))
+                           (evicted i64)) -> (pair (list SrvPendingChild) i64)
+    (if (null q)
+      (cons (reverse kept) evicted)
+      (let* ((c (car q))
+             (age (fx- now-ms (srvpendingchild-enqueued-ms c))))
+        (if (or (fx< age 0) (fx> age (sa/SRV-ACCEPT-QUEUE-TTL-MS)))
+          (sweep-accept-loop (cdr q) now-ms kept (fx+ evicted 1))
+          (sweep-accept-loop (cdr q) now-ms (cons c kept) evicted)))))
+
+  ;; Private non-acyclic worker for os-net-tcp-srv-sweep-accept-queue (1 copy at -O2).
+  (def- sweep-accept-queue-impl ((tbl TcpSrvTable) (listen-id i64) (now-ms i64)) -> TcpSrvTable
+    (let ((lsn (get-or (tcpsrvtable-listeners tbl) listen-id nil)))
+      (cond
+        ((fx< (len (tcpsrvtable-listeners tbl)) 0) (sweep-accept-queue-impl tbl listen-id now-ms))
+        ((null lsn) tbl)
+        (t
+         (let* ((sw (sweep-accept-loop (tcplistener-accept-queue lsn) now-ms nil 0))
+                (evicted (cdr sw))
+                (lsn2 (lsn-with lsn (tcplistener-ifc-epoch lsn) (tcplistener-open lsn)
+                                (tcplistener-cur-cookie-epoch lsn) (tcplistener-prev-cookie-epoch lsn)
+                                (tcplistener-active-conns-count lsn)
+                                (sub-clamp0 (tcplistener-reserved-conns lsn) evicted)
+                                (tcplistener-syn-backlog lsn) (car sw) (tcplistener-consumed-cookies lsn)
+                                (tcplistener-syn-rate lsn) (tcplistener-cookie-ack-rate lsn)
+                                (tcplistener-ctrl-rate lsn) (tcplistener-next-child-id lsn)
+                                (tcplistener-last-cookie-rotate-ms lsn)))
+                (tw2 (tw-release-n (tcpsrvtable-tw-table tbl) evicted)))
+           (tbl-with tbl (put (tcpsrvtable-listeners tbl) listen-id lsn2)
+                     (tcpsrvtable-active-conns tbl) tw2
+                     (tcpsrvtable-next-tcp-id tbl) (tcpsrvtable-next-tcp-gen tbl)
+                     (tcpsrvtable-active-count tbl)
+                     (sub-clamp0 (tcpsrvtable-total-reserved-conns tbl) evicted)
+                     (tcpsrvtable-conn-listeners tbl)))))))
+
+  ;; Evict unaccepted children older than ACCEPT-QUEUE-TTL (30 s), releasing their pre-reserved TW & conn credits.
+  (def os-net-tcp-srv-sweep-accept-queue ((tbl TcpSrvTable) (listen-id i64)
+                                          (now-ms i64)) -> TcpSrvTable
+    (sweep-accept-queue-impl tbl listen-id now-ms))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Passive Adoption (os-net-tcp-srv-adopt) & Backlog / Cookie Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Sweep expired stateful SYN-RCVD entries older than SRV-SYN-RCVD-TTL-MS (30 s).
+  (def- sweep-syn-backlog ((es (list SrvSynEntry)) (now-ms i64)
+                            (acc (list SrvSynEntry))) -> (list SrvSynEntry)
+    (if (null es)
+      (reverse acc)
+      (let* ((e (car es))
+             (age (fx- now-ms (srvsynentry-created-ms e))))
+        (if (or (fx< age 0) (fx> age (SRV-SYN-RCVD-TTL-MS)))
+          (sweep-syn-backlog (cdr es) now-ms acc)
+          (sweep-syn-backlog (cdr es) now-ms (cons e acc))))))
+
+  ;; Find duplicate SYN entry by (src-ip, src-port, peer-isn) and increment its retx-count.
+  (def- find-dup-syn ((es (list SrvSynEntry)) (src-ip str) (src-port i64) (peer-isn i64)
+                      (acc (list SrvSynEntry))) -> (pair (? SrvSynEntry) (list SrvSynEntry))
+    (if (null es)
+      (cons nil (reverse acc))
+      (let ((e (car es)))
+        (if (and (equal (srvsynentry-src-ip e) src-ip)
+                 (fx= (srvsynentry-src-port e) src-port)
+                 (fx= (srvsynentry-peer-isn e) peer-isn))
+          (let ((e2 (srvsynentry-with-retx-count e (fx+ (srvsynentry-retx-count e) 1))))
+            (cons e2 (append (reverse acc) (cons e2 (cdr es)))))
+          (find-dup-syn (cdr es) src-ip src-port peer-isn (cons e acc))))))
+
+  ;; Count stateful half-open SYN entries currently held for src-ip.
+  (def- count-syn-for-src ((es (list SrvSynEntry)) (src-ip str) (acc i64)) -> i64
+    (if (null es)
+      acc
+      (count-syn-for-src (cdr es) src-ip
+                         (if (equal (srvsynentry-src-ip (car es)) src-ip) (fx+ acc 1) acc))))
+
+  ;; Find the source IP with the largest number of half-open entries in es (fair eviction victim).
+  (def- find-most-populous-src ((rem (list SrvSynEntry)) (all (list SrvSynEntry))
+                                (best-ip str) (best-cnt i64)) -> str
+    (if (null rem)
+      best-ip
+      (let* ((sip (srvsynentry-src-ip (car rem)))
+             (c (count-syn-for-src all sip 0)))
+        (if (fx> c best-cnt)
+          (find-most-populous-src (cdr rem) all sip c)
+          (find-most-populous-src (cdr rem) all best-ip best-cnt)))))
+
+  ;; Tail-recursive helper dropping the first entry matching victim-ip from oldest-first list rev.
+  (def- drop-first-for-src ((rev (list SrvSynEntry)) (victim-ip str)
+                            (acc (list SrvSynEntry)) (done bool)) -> (list SrvSynEntry)
+    (if (null rev)
+      acc
+      (let ((e (car rev)))
+        (if (and (not done) (equal (srvsynentry-src-ip e) victim-ip))
+          (drop-first-for-src (cdr rev) victim-ip acc t)
+          (drop-first-for-src (cdr rev) victim-ip (cons e acc) done)))))
+
+  ;; Drop the oldest (last) half-open entry belonging to victim-ip from newest-first list es.
+  (def- drop-oldest-for-src ((es (list SrvSynEntry)) (victim-ip str)) -> (list SrvSynEntry)
+    (drop-first-for-src (reverse es) victim-ip nil nil))
+
+  ;; Fair per-source eviction: evict the oldest entry from the most-populous source IP.
+  (def- evict-fair-syn ((es (list SrvSynEntry))) -> (list SrvSynEntry)
+    (if (null es)
+      nil
+      (let ((victim (find-most-populous-src es es (srvsynentry-src-ip (car es)) 0)))
+        (drop-oldest-for-src es victim))))
+
+  ;; Find and remove a matching stateful half-open entry by (src-ip, src-port).
+  (def- take-syn-entry ((es (list SrvSynEntry)) (src-ip str) (src-port i64)
+                        (acc (list SrvSynEntry))) -> (pair (? SrvSynEntry) (list SrvSynEntry))
+    (if (null es)
+      (cons nil (reverse acc))
+      (let ((e (car es)))
+        (if (and (equal (srvsynentry-src-ip e) src-ip) (fx= (srvsynentry-src-port e) src-port))
+          (cons e (append (reverse acc) (cdr es)))
+          (take-syn-entry (cdr es) src-ip src-port (cons e acc))))))
+
+  ;; True iff (tag, secret-ep, listen-gen, ifc-ep) already appears in the one-use consumed-cookie ledger.
+  (def- cookie-consumed-p ((es (list ConsumedCookieEntry)) (tag i64) (sep i64)
+                           (lgen i64) (iep i64)) -> bool
+    (if (null es)
+      nil
+      (let ((e (car es)))
+        (if (and (fx= (consumedcookieentry-cookie-tag e) tag)
+                 (fx= (consumedcookieentry-secret-epoch e) sep)
+                 (fx= (consumedcookieentry-listen-gen e) lgen)
+                 (fx= (consumedcookieentry-ifc-epoch e) iep))
+          t
+          (cookie-consumed-p (cdr es) tag sep lgen iep)))))
+
+  ;; Private non-acyclic worker for os-net-tcp-srv-adopt (1 uncloned copy at -O2).
+  (def- adopt-impl ((tbl TcpSrvTable) (listen-id i64)
+                    (peer-ip str) (peer-port i64) (peer-isn i64) (srv-isn i64)
+                    (peer-mss i64) (peer-zone i64) (peer-family-bit i64)
+                    (now-ms i64)) -> (res/Result (pair TcpSrvTable SrvPendingChild) str)
+    (let ((lsn (get-or (tcpsrvtable-listeners tbl) listen-id nil)))
+      (cond
+        ((fx< (len peer-ip) 0)
+         (adopt-impl tbl listen-id peer-ip peer-port peer-isn srv-isn peer-mss peer-zone peer-family-bit now-ms))
+        ((null lsn) (srv-err "ERR_ENOENT"))
+        (t
+         (let* ((qlen (length (tcplistener-accept-queue lsn)))
+                (fam (tcplistener-family lsn))
+                (mss (sa/os-net-tcp-srv-mss-clamp fam (tcplistener-eff-mtu lsn) peer-mss))
+                (tw (tcpsrvtable-tw-table tbl))
+                (tw-ok (sa/os-net-tcp-srv-mss-tw-ok
+                         fam mss (tcp/tcptwtable-reserved tw)
+                         (tcp/os-net-tcp-tw-active-count tw) (tcp/tcptwtable-max-entries tw))))
+           (cond
+             ((not (tcplistener-open lsn)) (srv-err "ERR_STATE"))
+             ((or (fx= (len peer-ip) 0) (fx< peer-port 1) (fx> peer-port 65535)) (srv-err "ERR_ARG"))
+             ((fx>= qlen (tcplistener-max-accept-queue lsn)) (srv-err "ERR_QUOTA"))
+             ((fx<= (srv-conn-room tbl lsn) 0) (srv-err "ERR_QUOTA"))
+             ((not tw-ok) (srv-err "ERR_QUOTA"))
+             ((sa/os-net-tcp-srv-gen-saturated-p (tcpsrvtable-next-tcp-gen tbl)) (srv-err "ERR_LIMIT"))
+             (t
+              (let ((twr (tw-reserve-one tw)))
+                (if (not (car twr))
+                  (srv-err "ERR_QUOTA")
+                  (let* ((tid (tcpsrvtable-next-tcp-id tbl))
+                         (tgen (tcpsrvtable-next-tcp-gen tbl))
+                         (snd-seq (ta/os-net-tcp-u32 (fx+ srv-isn 1)))
+                         (rcv-seq (ta/os-net-tcp-u32 (fx+ peer-isn 1)))
+                         (r-edge (ta/os-net-tcp-u32 (fx+ rcv-seq (SRV-DEFAULT-RX-CAP))))
+                         (conn (tcp/make-tcpconn
+                                 tid tgen nil (ta/TCP-ESTABLISHED) tid tgen
+                                 (tcplistener-slot-id lsn) (tcplistener-slot-epoch lsn)
+                                 0 0 1
+                                 (tcplistener-ifc-id lsn) (tcplistener-ifc-epoch lsn) fam
+                                 (tcplistener-bind-ip lsn) (tcplistener-bind-port lsn)
+                                 peer-ip peer-port (tcplistener-eff-mtu lsn) mss
+                                 snd-seq snd-seq 65535 rcv-seq snd-seq 65535
+                                 rcv-seq r-edge (SRV-DEFAULT-RX-CAP) 0 65535
+                                 (SRV-DEFAULT-TX-CAP) 0 0 "" nil "" nil
+                                 0 0 (tcp/TCP-RTO-INIT-MS) 0 0
+                                 (ta/os-net-tcp-iw mss (SRV-DEFAULT-TX-CAP)) 65535 0 now-ms 0 0 nil 0
+                                 (l2/l2l3-rate-window-new now-ms (tcp/TCP-MAX-CHALLENGE-PER-SEC))
+                                 nil t nil nil nil nil nil nil 0 t))
+                         (cid (tcplistener-next-child-id lsn))
+                         (child (make-srvpendingchild cid conn now-ms t peer-zone peer-family-bit))
+                         (lsn2 (lsn-with lsn (tcplistener-ifc-epoch lsn) (tcplistener-open lsn)
+                                         (tcplistener-cur-cookie-epoch lsn) (tcplistener-prev-cookie-epoch lsn)
+                                         (tcplistener-active-conns-count lsn) (fx+ (tcplistener-reserved-conns lsn) 1)
+                                         (tcplistener-syn-backlog lsn)
+                                         (append (tcplistener-accept-queue lsn) (list child))
+                                         (tcplistener-consumed-cookies lsn) (tcplistener-syn-rate lsn)
+                                         (tcplistener-cookie-ack-rate lsn) (tcplistener-ctrl-rate lsn)
+                                         (fx+ cid 1) (tcplistener-last-cookie-rotate-ms lsn)))
+                         (tbl2 (tbl-with tbl (put (tcpsrvtable-listeners tbl) listen-id lsn2)
+                                         (tcpsrvtable-active-conns tbl) (cdr twr)
+                                         (fx+ tid 1) (sa/os-net-tcp-srv-gen-next tgen)
+                                         (tcpsrvtable-active-count tbl)
+                                         (fx+ (tcpsrvtable-total-reserved-conns tbl) 1)
+                                         (tcpsrvtable-conn-listeners tbl))))
+                    (res/Ok (cons tbl2 child))))))))))))
+
+  ;; Passive adoption (never reuses active-open os-net-tcp-open): atomically reserves BOTH a
+  ;; TcpTwTable tombstone slot AND 1 connection-room credit (checked against per-listener max_conns
+  ;; and global max_conns_total), builds ESTABLISHED TcpConn with clamped MSS, sets pre_reserved = t.
+  (def os-net-tcp-srv-adopt ((tbl TcpSrvTable) (listen-id i64)
+                             (peer-ip str) (peer-port i64) (peer-isn i64) (srv-isn i64)
+                             (peer-mss i64) (peer-zone i64) (peer-family-bit i64)
+                             (now-ms i64)) -> (res/Result (pair TcpSrvTable SrvPendingChild) str)
+    (adopt-impl tbl listen-id peer-ip peer-port peer-isn srv-isn peer-mss peer-zone peer-family-bit now-ms))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Incoming SYN Admission (Stateful Backlog vs Stateless SYN-Cookie Mode)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emit SYN+ACK command for an admitted incoming SYN (non-acyclic: keeps 1 copy across 3 arms at -O2).
+  (def- make-synack-cmd ((lsn TcpListener) (peer-ip str) (peer-port i64)
+                         (srv-isn i64) (peer-isn i64) (mss i64)) -> TcpSrvOutCmd
+    (if (fx< (len peer-ip) 0)
+      (make-synack-cmd lsn peer-ip peer-port srv-isn peer-isn mss)
+      (SrvEmitSeg (tcplistener-listen-id lsn) (tcplistener-ifc-id lsn) (tcplistener-ifc-epoch lsn)
+                  (tcplistener-family lsn) (tcplistener-bind-ip lsn) (tcplistener-bind-port lsn)
+                  peer-ip peer-port srv-isn (ta/os-net-tcp-u32 (fx+ peer-isn 1))
+                  (fxor (tcp/TCP-FLAG-SYN) (tcp/TCP-FLAG-ACK)) 65535 mss "")))
+
+  ;; Update listener syn-backlog and syn-rate without chaining 30-field constructors.
+  (def- lsn-with-syn ((l TcpListener) (bl (list SrvSynEntry)) (sr l2/RateWindow)) -> TcpListener
+    (lsn-with l (tcplistener-ifc-epoch l) (tcplistener-open l) (tcplistener-cur-cookie-epoch l)
+              (tcplistener-prev-cookie-epoch l) (tcplistener-active-conns-count l)
+              (tcplistener-reserved-conns l) bl (tcplistener-accept-queue l)
+              (tcplistener-consumed-cookies l) sr (tcplistener-cookie-ack-rate l)
+              (tcplistener-ctrl-rate l) (tcplistener-next-child-id l) (tcplistener-last-cookie-rotate-ms l)))
+
+  ;; Private non-acyclic worker for os-net-tcp-srv-on-syn (1 uncloned copy at -O2).
+  (def- on-syn-impl ((tbl TcpSrvTable) (listen-id i64) (live SrvLiveAuth)
+                     (peer-ip str) (peer-port i64) (peer-isn i64) (srv-isn-draw i64)
+                     (peer-mss i64) (peer-zone i64) (peer-family-bit i64)
+                     (now-ms i64)) -> TcpSrvStepOut
+    (let ((lsn0 (get-or (tcpsrvtable-listeners tbl) listen-id nil)))
+      (cond
+        ((fx< (len peer-ip) 0)
+         (on-syn-impl tbl listen-id live peer-ip peer-port peer-isn srv-isn-draw peer-mss peer-zone peer-family-bit now-ms))
+        ((null lsn0) (step-err tbl "ERR_ENOENT"))
+        (t
+         (let* ((lsn (maybe-auto-rotate-cookie lsn0 now-ms t))
+                (tbl-base (if (eq lsn lsn0) tbl (table-put-listener tbl listen-id (tcplistener-open lsn0) lsn)))
+                (pisn32 (ta/os-net-tcp-u32 peer-isn))
+                (exp-fbit (if (fx= (tcplistener-family lsn) 6) 2 1))
+                (mss-floor (if (fx= (tcplistener-family lsn) 6) (sa/SRV-MIN-MSS-V6) (sa/SRV-MIN-MSS-V4))))
+           (if (or (fx= (len peer-ip) 0) (fx< peer-port 1) (fx> peer-port 65535)
+                   (and (fx> peer-mss 0) (fx< peer-mss mss-floor)))
+             (step-err tbl-base "ERR_ARG")
+             (let* ((zone-ok (b01 (and (or (fx= peer-zone 1) (fx= peer-zone 2))
+                                       (fx= peer-family-bit exp-fbit)
+                                       (fx= (fxand (tcplistener-family-mask lsn) peer-family-bit) peer-family-bit))))
+                    (live-ok (b01 (and (tcplistener-open lsn)
+                                       (sa/os-net-tcp-srv-tx-ok
+                                         (sa/SRV-LISTEN) (srvliveauth-cap-live live)
+                                         (srvliveauth-anc-alive live) (srvliveauth-lease-ok live)
+                                         (srvliveauth-ifc-ep-match live) (srvliveauth-quarantined live)))))
+                    (syn-rem (rate-remaining (tcplistener-syn-rate lsn) now-ms))
+                    (bl-sw (if (tcplistener-require-syn-cookie lsn)
+                             nil (sweep-syn-backlog (tcplistener-syn-backlog lsn) now-ms nil)))
+                    (dup (if (tcplistener-require-syn-cookie lsn)
+                           (cons nil nil) (find-dup-syn bl-sw peer-ip peer-port pisn32 nil)))
+                    (dup-ent (car dup)))
+               (if (not (null dup-ent))
+                 (if (or (fx<= syn-rem 0) (fx= zone-ok 0) (fx= live-ok 0))
+                   (step-err tbl-base "ERR_QUOTA")
+                   (match (l2/l2l3-rate-window-try (tcplistener-syn-rate lsn) now-ms)
+                     ((res/Err _e) (step-err tbl-base "ERR_QUOTA"))
+                     ((res/Ok sr2)
+                      (let ((lsn2 (lsn-with-syn lsn (cdr dup) sr2)))
+                        (step-out (tbl-put-lsn tbl-base listen-id lsn2)
+                                  (list (make-synack-cmd lsn2 peer-ip peer-port
+                                                         (srvsynentry-srv-isn dup-ent)
+                                                         pisn32 (srvsynentry-mss dup-ent)))
+                                  "")))))
+                 (let* ((bl-eff (if (and (not (tcplistener-require-syn-cookie lsn))
+                                         (fx>= (length bl-sw) (tcplistener-max-syn-backlog lsn)))
+                                  (evict-fair-syn bl-sw) bl-sw))
+                        (src-cnt (if (tcplistener-require-syn-cookie lsn) 0 (count-syn-for-src bl-eff peer-ip 0))))
+                   (if (not (sa/os-net-tcp-srv-syn-admit-ok
+                              syn-rem src-cnt (length bl-eff) (tcplistener-max-syn-backlog lsn)
+                              zone-ok live-ok))
+                     (step-err tbl-base "ERR_QUOTA")
+                     (match (l2/l2l3-rate-window-try (tcplistener-syn-rate lsn) now-ms)
+                       ((res/Err _e) (step-err tbl-base "ERR_QUOTA"))
+                       ((res/Ok sr2)
+                        (let ((mss (sa/os-net-tcp-srv-mss-clamp (tcplistener-family lsn)
+                                                                (tcplistener-eff-mtu lsn) peer-mss)))
+                          (if (tcplistener-require-syn-cookie lsn)
+                            (let ((cp (tcplistener-cookie-port lsn)))
+                              (if (null cp)
+                                (step-err tbl-base "ERR_NOSYS")
+                                (let* ((midx (mss-to-cookie-idx (tcplistener-family lsn) mss))
+                                       (tag ((syncookieport-make-cookie cp)
+                                             (tcplistener-cur-cookie-epoch lsn)
+                                             (tcplistener-bind-ip lsn) (tcplistener-bind-port lsn)
+                                             peer-ip peer-port (tcplistener-ifc-id lsn)
+                                             (tcplistener-ifc-epoch lsn) (tcplistener-listen-gen lsn)
+                                             pisn32 midx))
+                                       (lsn2 (lsn-with-syn lsn (tcplistener-syn-backlog lsn) sr2)))
+                                  (step-out (tbl-put-lsn tbl-base listen-id lsn2)
+                                            (list (make-synack-cmd lsn2 peer-ip peer-port
+                                                                   (ta/os-net-tcp-u32 tag) pisn32
+                                                                   (cookie-idx-to-mss (tcplistener-family lsn) midx)))
+                                            ""))))
+                            (let* ((ent (make-srvsynentry peer-ip peer-port pisn32
+                                                          (ta/os-net-tcp-u32 srv-isn-draw) mss
+                                                          (tcplistener-ifc-id lsn) (tcplistener-ifc-epoch lsn)
+                                                          peer-zone peer-family-bit now-ms 0))
+                                   (lsn2 (lsn-with-syn lsn (cons ent bl-eff) sr2)))
+                              (step-out (tbl-put-lsn tbl-base listen-id lsn2)
+                                        (list (make-synack-cmd lsn2 peer-ip peer-port
+                                                               (srvsynentry-srv-isn ent) pisn32 mss))
+                                        ""))))))))))))))))
+
+  ;; Handle incoming SYN segment on listen-id: enforces explicit peer MSS >= floor, dedicated 64/s
+  ;; SYN bucket, non-PUBLIC zone, live authority, SYN-RCVD TTL sweep, duplicate SYN retx, fair
+  ;; per-source eviction & per-source cap <= 4 (stateful), or zero-backlog SYN-cookie (stateless).
+  (def os-net-tcp-srv-on-syn ((tbl TcpSrvTable) (listen-id i64) (live SrvLiveAuth)
+                              (peer-ip str) (peer-port i64) (peer-isn i64) (srv-isn-draw i64)
+                              (peer-mss i64) (peer-zone i64) (peer-family-bit i64)
+                              (now-ms i64)) -> TcpSrvStepOut
+    (on-syn-impl tbl listen-id live peer-ip peer-port peer-isn srv-isn-draw peer-mss peer-zone peer-family-bit now-ms))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Final ACK Promotion (Stateful Backlog & Stateless One-Use SYN-Cookie)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Verify stateless SYN-cookie against cur-epoch then prev-epoch via read-only SynCookiePort.
+  ;; Returns (valid . (matched-epoch . mss-idx)) (non-acyclic: keeps 1 copy at -O2).
+  (def- verify-cookie-2ep ((cp SynCookiePort) (lsn TcpListener) (tag i64)
+                           (peer-ip str) (peer-port i64) (peer-isn i64)) -> (pair bool (pair i64 i64))
+    (if (fx< (len peer-ip) 0)
+      (verify-cookie-2ep cp lsn tag peer-ip peer-port peer-isn)
+      (let* ((vfn (syncookieport-verify-cookie cp))
+             (cur (tcplistener-cur-cookie-epoch lsn))
+             (prev (tcplistener-prev-cookie-epoch lsn))
+             (r1 (vfn tag cur (tcplistener-bind-ip lsn) (tcplistener-bind-port lsn)
+                      peer-ip peer-port (tcplistener-ifc-id lsn)
+                      (tcplistener-ifc-epoch lsn) (tcplistener-listen-gen lsn) peer-isn)))
+        (cond
+          ((car r1) (cons t (cons cur (cdr r1))))
+          ((fx<= prev 0) (cons nil (cons 0 0)))
+          (t
+           (let ((r2 (vfn tag prev (tcplistener-bind-ip lsn) (tcplistener-bind-port lsn)
+                          peer-ip peer-port (tcplistener-ifc-id lsn)
+                          (tcplistener-ifc-epoch lsn) (tcplistener-listen-gen lsn) peer-isn)))
+             (if (car r2) (cons t (cons prev (cdr r2))) (cons nil (cons 0 0)))))))))
+
+  ;; Stateless SYN-cookie final-ACK promotion: checks 64/s cookie-ACK bucket BEFORE SynCookiePort,
+  ;; verifies live (ifc-epoch, listen-gen) bindings, 2-epoch MAC, one-use ledger, live conn room,
+  ;; and full os-net-accept-allowed-core, then adopts (non-acyclic: keeps 1 copy at -O2).
+  (def- promote-cookie-ack ((tbl TcpSrvTable) (lsn TcpListener) (auth SrvAcceptAuth)
+                            (peer-ip str) (peer-port i64) (seg-seq i64) (seg-ack i64)
+                            (peer-zone i64) (peer-family-bit i64) (now-ms i64)) -> TcpSrvStepOut
+    (if (fx< (len peer-ip) 0)
+      (promote-cookie-ack tbl lsn auth peer-ip peer-port seg-seq seg-ack peer-zone peer-family-bit now-ms)
+      (let* ((cp (tcplistener-cookie-port lsn))
+             (ack-rem (rate-remaining (tcplistener-cookie-ack-rate lsn) now-ms)))
+        (if (or (null cp) (fx<= ack-rem 0))
+          (step-err tbl "ERR_QUOTA")
+          (match (l2/l2l3-rate-window-try (tcplistener-cookie-ack-rate lsn) now-ms)
+            ((res/Err _e) (step-err tbl "ERR_QUOTA"))
+            ((res/Ok ar2)
+             (let* ((lsn1 (lsn-with lsn (tcplistener-ifc-epoch lsn) (tcplistener-open lsn)
+                                    (tcplistener-cur-cookie-epoch lsn) (tcplistener-prev-cookie-epoch lsn)
+                                    (tcplistener-active-conns-count lsn) (tcplistener-reserved-conns lsn)
+                                    (tcplistener-syn-backlog lsn) (tcplistener-accept-queue lsn)
+                                    (tcplistener-consumed-cookies lsn) (tcplistener-syn-rate lsn)
+                                    ar2 (tcplistener-ctrl-rate lsn) (tcplistener-next-child-id lsn)
+                                    (tcplistener-last-cookie-rotate-ms lsn)))
+                    (tbl1 (tbl-put-lsn tbl (tcplistener-listen-id lsn) lsn1))
+                    (tag (ta/os-net-tcp-u32 (fx- seg-ack 1)))
+                    (peer-isn (ta/os-net-tcp-u32 (fx- seg-seq 1)))
+                    (vr (verify-cookie-2ep cp lsn1 tag peer-ip peer-port peer-isn))
+                    (valid (car vr)) (m-ep (car (cdr vr))) (midx (cdr (cdr vr)))
+                    (cc (tcplistener-consumed-cookies lsn1))
+                    (unconsumed (and valid
+                                     (sa/os-net-tcp-srv-cookie-ledger-ok
+                                       (length cc) (sa/SRV-MAX-CONSUMED-COOKIES)
+                                       m-ep (tcplistener-cur-cookie-epoch lsn1)
+                                       (tcplistener-prev-cookie-epoch lsn1))
+                                     (not (cookie-consumed-p cc tag m-ep
+                                                             (tcplistener-listen-gen lsn1)
+                                                             (tcplistener-ifc-epoch lsn1)))))
+                    (ifc-ep-match (b01 (fx= (srvacceptauth-ifc-epoch auth) (tcplistener-ifc-epoch lsn1))))
+                    (lgen-match (b01 (fx= (srvacceptauth-listen-gen auth) (tcplistener-listen-gen lsn1))))
+                    (accept-room (fx- (tcplistener-max-accept-queue lsn1)
+                                      (length (tcplistener-accept-queue lsn1))))
+                    (tbl-room (srv-conn-room tbl1 lsn1))
+                    (eff-croom (if (fx< tbl-room (srvacceptauth-live-conn-room auth))
+                                 tbl-room (srvacceptauth-live-conn-room auth))))
+               (if (not (and (sa/os-net-tcp-srv-cookie-promote-ok
+                               ack-rem (b01 valid) (b01 unconsumed) ifc-ep-match lgen-match
+                               accept-room eff-croom)
+                             (fx= (srvacceptauth-peer-zone auth) peer-zone)
+                             (fx= (srvacceptauth-peer-family-bit auth) peer-family-bit)
+                             (fx= peer-family-bit (if (fx= (tcplistener-family lsn1) 6) 2 1))
+                             (or (fx= peer-zone 1) (fx= peer-zone 2))
+                             (os-net-tcp-srv-accept-allowed-p auth nil 0)))
+                 (step-err tbl1 "ERR_PERM")
+                 (let* ((ce (make-consumedcookieentry tag m-ep (tcplistener-listen-gen lsn1)
+                                                      (tcplistener-ifc-epoch lsn1)))
+                        (lsn2 (lsn-with-cookie lsn1 (tcplistener-open lsn1)
+                                               (tcplistener-cur-cookie-epoch lsn1)
+                                               (tcplistener-prev-cookie-epoch lsn1)
+                                               (cons ce cc) (tcplistener-last-cookie-rotate-ms lsn1)))
+                        (tbl2 (tbl-put-lsn tbl1 (tcplistener-listen-id lsn1) lsn2))
+                        (mss (cookie-idx-to-mss (tcplistener-family lsn2) midx)))
+                   (match (adopt-impl tbl2 (tcplistener-listen-id lsn2)
+                                      peer-ip peer-port peer-isn tag mss
+                                      peer-zone peer-family-bit now-ms)
+                     ((res/Err e) (step-err tbl1 e))
+                     ((res/Ok pair-tc) (step-out (car pair-tc) nil ""))))))))))))
+
+  ;; Verify NS5 live TX authority before emitting a SYN-RCVD challenge RST on an invalid ACK.
+  (def- syn-rcvd-rst-tx-ok-p ((lsn TcpListener) (ent SrvSynEntry) (auth SrvAcceptAuth)) -> bool
+    (let ((lease-ok (b01 (acc/os-net-lease-ok (srvacceptauth-now-ms auth)
+                                              (srvacceptauth-lease-exp auth))))
+          (ep-ok (b01 (and (fx= (srvsynentry-ifc-epoch ent) (tcplistener-ifc-epoch lsn))
+                           (fx= (srvacceptauth-ifc-epoch auth) (tcplistener-ifc-epoch lsn))))))
+      (and (tcplistener-open lsn)
+           (sa/os-net-tcp-srv-tx-ok
+             (sa/SRV-SYN-RCVD) (srvacceptauth-cap-active auth)
+             (srvacceptauth-anc-alive auth) lease-ok ep-ok
+             (srvacceptauth-quarantined auth)))))
+
+  ;; Private non-acyclic worker for os-net-tcp-srv-on-ack (1 uncloned copy at -O2).
+  (def- on-ack-impl ((tbl TcpSrvTable) (listen-id i64) (auth SrvAcceptAuth)
+                     (peer-ip str) (peer-port i64) (seg-seq i64) (seg-ack i64)
+                     (peer-zone i64) (peer-family-bit i64) (now-ms i64)) -> TcpSrvStepOut
+    (let ((lsn-pre (get-or (tcpsrvtable-listeners tbl) listen-id nil)))
+      (cond
+        ((fx< (len peer-ip) 0)
+         (on-ack-impl tbl listen-id auth peer-ip peer-port seg-seq seg-ack peer-zone peer-family-bit now-ms))
+        ((null lsn-pre) (step-err tbl "ERR_ENOENT"))
+        ((or (fx= (len peer-ip) 0) (fx< peer-port 1) (fx> peer-port 65535)) (step-err tbl "ERR_ARG"))
+        (t
+         (let* ((lsn0 (maybe-auto-rotate-cookie lsn-pre now-ms nil))
+                (bl-sw (sweep-syn-backlog (tcplistener-syn-backlog lsn0) now-ms nil))
+                (lsn (lsn-with-syn lsn0 bl-sw (tcplistener-syn-rate lsn0)))
+                (tbl-sw (table-put-listener tbl listen-id (tcplistener-open lsn-pre) lsn))
+                (tk (take-syn-entry bl-sw peer-ip peer-port nil))
+                (ent (car tk)))
+           (if (null ent)
+             (if (tcplistener-require-syn-cookie lsn)
+               (promote-cookie-ack tbl-sw lsn auth peer-ip peer-port seg-seq seg-ack
+                                   peer-zone peer-family-bit now-ms)
+               (step-err tbl-sw "ERR_ENOENT"))
+             (let* ((exp-ack (ta/os-net-tcp-u32 (fx+ (srvsynentry-srv-isn ent) 1)))
+                    (exp-seq (ta/os-net-tcp-u32 (fx+ (srvsynentry-peer-isn ent) 1)))
+                    (seg-act (sa/os-net-tcp-srv-seg-ok
+                               (sa/SRV-SYN-RCVD) 0 0 1 seg-seq exp-seq 65535
+                               seg-ack (srvsynentry-srv-isn ent) exp-ack 65535 0)))
+               (cond
+                 ((not (fx= seg-act (sa/SRV-SEG-ACCEPT)))
+                  (if (not (syn-rcvd-rst-tx-ok-p lsn ent auth))
+                    (step-err tbl-sw "ERR_REVOKED")
+                    (match (l2/l2l3-rate-window-try (tcplistener-ctrl-rate lsn) now-ms)
+                      ((res/Err _e) (step-err tbl-sw "ERR_PERM"))
+                      ((res/Ok cr2)
+                       (let ((lsn-c (lsn-with lsn (tcplistener-ifc-epoch lsn) (tcplistener-open lsn)
+                                              (tcplistener-cur-cookie-epoch lsn) (tcplistener-prev-cookie-epoch lsn)
+                                              (tcplistener-active-conns-count lsn) (tcplistener-reserved-conns lsn)
+                                              (tcplistener-syn-backlog lsn) (tcplistener-accept-queue lsn)
+                                              (tcplistener-consumed-cookies lsn) (tcplistener-syn-rate lsn)
+                                              (tcplistener-cookie-ack-rate lsn) cr2
+                                              (tcplistener-next-child-id lsn) (tcplistener-last-cookie-rotate-ms lsn))))
+                         (step-out (tbl-put-lsn tbl-sw listen-id lsn-c)
+                                   (list (SrvEmitSeg listen-id (tcplistener-ifc-id lsn) (tcplistener-ifc-epoch lsn)
+                                                     (tcplistener-family lsn) (tcplistener-bind-ip lsn)
+                                                     (tcplistener-bind-port lsn) peer-ip peer-port
+                                                     (ta/os-net-tcp-u32 seg-ack) 0 (tcp/TCP-FLAG-RST) 0 0 ""))
+                                   "ERR_PERM"))))))
+                 ((or (not (fx= (srvsynentry-ifc-epoch ent) (tcplistener-ifc-epoch lsn)))
+                      (not (fx= (srvacceptauth-ifc-epoch auth) (tcplistener-ifc-epoch lsn)))
+                      (not (fx= (srvacceptauth-listen-gen auth) (tcplistener-listen-gen lsn)))
+                      (not (fx= peer-zone (srvsynentry-peer-zone ent)))
+                      (not (fx= peer-family-bit (srvsynentry-peer-family-bit ent)))
+                      (not (fx= (srvacceptauth-peer-zone auth) (srvsynentry-peer-zone ent)))
+                      (not (fx= (srvacceptauth-peer-family-bit auth) (srvsynentry-peer-family-bit ent)))
+                      (fx<= (srv-conn-room tbl-sw lsn) 0)
+                      (not (os-net-tcp-srv-accept-allowed-p auth nil 0)))
+                  (step-err tbl-sw "ERR_PERM"))
+                 (t
+                  (let* ((lsn2 (lsn-with-syn lsn (cdr tk) (tcplistener-syn-rate lsn)))
+                         (tbl2 (tbl-put-lsn tbl-sw listen-id lsn2)))
+                    (match (adopt-impl tbl2 listen-id peer-ip peer-port
+                                       (srvsynentry-peer-isn ent) (srvsynentry-srv-isn ent)
+                                       (srvsynentry-mss ent) (srvsynentry-peer-zone ent)
+                                       (srvsynentry-peer-family-bit ent) now-ms)
+                      ((res/Err e) (step-err tbl2 e))
+                      ((res/Ok pair-tc) (step-out (car pair-tc) nil "")))))))))))))
+
+  ;; Handle incoming final ACK on listen-id (promotes matching stateful SYN-RCVD or stateless cookie).
+  ;; Enforces SYN-RCVD TTL sweep, NS5-gated RFC 5961 challenge RST on bad ACK, live (ifc-epoch,
+  ;; listen-gen, peer-zone, peer-family-bit) bindings, and per-listener/global conn-room reservation.
+  (def os-net-tcp-srv-on-ack ((tbl TcpSrvTable) (listen-id i64) (auth SrvAcceptAuth)
+                              (peer-ip str) (peer-port i64) (seg-seq i64) (seg-ack i64)
+                              (peer-zone i64) (peer-family-bit i64) (now-ms i64)) -> TcpSrvStepOut
+    (on-ack-impl tbl listen-id auth peer-ip peer-port seg-seq seg-ack peer-zone peer-family-bit now-ms))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. Accept Dequeue (max_conns = 1 pre_reserved Projection), Seg & TX Cuts
+  ;; ---------------------------------------------------------------------------
+
+  ;; Private non-acyclic worker for os-net-tcp-srv-accept (1 uncloned copy at -O2).
+  (def- accept-impl ((tbl0 TcpSrvTable) (listen-id i64) (auth SrvAcceptAuth)
+                     (now-ms i64)) -> (res/Result (pair TcpSrvTable tcp/TcpConn) str)
+    (if (fx< (len (tcpsrvtable-listeners tbl0)) 0)
+      (accept-impl tbl0 listen-id auth now-ms)
+      (let* ((tbl (sweep-accept-queue-impl tbl0 listen-id now-ms))
+             (lsn (get-or (tcpsrvtable-listeners tbl) listen-id nil)))
+        (cond
+          ((null lsn) (srv-err "ERR_ENOENT"))
+          ((not (tcplistener-open lsn)) (srv-err "ERR_STATE"))
+          ((null (tcplistener-accept-queue lsn)) (srv-err "ERR_AGAIN"))
+          (t
+           (let* ((q (tcplistener-accept-queue lsn))
+                  (ch (car q))
+                  (age (fx- now-ms (srvpendingchild-enqueued-ms ch)))
+                  (c (srvpendingchild-conn ch))
+                  (pr (srvpendingchild-pre-reserved ch)))
+             (if (or (not (fx= (srvacceptauth-ifc-epoch auth) (tcplistener-ifc-epoch lsn)))
+                     (not (fx= (tcp/tcpconn-ifc-epoch c) (tcplistener-ifc-epoch lsn)))
+                     (not (fx= (srvacceptauth-listen-gen auth) (tcplistener-listen-gen lsn)))
+                     (not (fx= (srvacceptauth-peer-zone auth) (srvpendingchild-peer-zone ch)))
+                     (not (fx= (srvacceptauth-peer-family-bit auth) (srvpendingchild-peer-family-bit ch)))
+                     (not (os-net-tcp-srv-accept-allowed-p auth pr age)))
+               (srv-err "ERR_PERM")
+               (let* ((lsn2 (lsn-with lsn (tcplistener-ifc-epoch lsn) (tcplistener-open lsn)
+                                      (tcplistener-cur-cookie-epoch lsn) (tcplistener-prev-cookie-epoch lsn)
+                                      (fx+ (tcplistener-active-conns-count lsn) 1)
+                                      (if pr (sub-clamp0 (tcplistener-reserved-conns lsn) 1)
+                                        (tcplistener-reserved-conns lsn))
+                                      (tcplistener-syn-backlog lsn) (cdr q)
+                                      (tcplistener-consumed-cookies lsn) (tcplistener-syn-rate lsn)
+                                      (tcplistener-cookie-ack-rate lsn) (tcplistener-ctrl-rate lsn)
+                                      (tcplistener-next-child-id lsn) (tcplistener-last-cookie-rotate-ms lsn)))
+                      (tbl2 (tbl-with tbl (put (tcpsrvtable-listeners tbl) listen-id lsn2)
+                                      (put (tcpsrvtable-active-conns tbl) (tcp/tcpconn-tcp-id c) c)
+                                      (tcpsrvtable-tw-table tbl)
+                                      (tcpsrvtable-next-tcp-id tbl) (tcpsrvtable-next-tcp-gen tbl)
+                                      (tcpsrvtable-active-count tbl)
+                                      (if pr (sub-clamp0 (tcpsrvtable-total-reserved-conns tbl) 1)
+                                        (tcpsrvtable-total-reserved-conns tbl))
+                                      (put (tcpsrvtable-conn-listeners tbl) (tcp/tcpconn-tcp-id c) listen-id))))
+                 (res/Ok (cons tbl2 c))))))))))
+
+  ;; Dequeue the oldest live child from listen-id's accept-queue after sweeping ACCEPT-QUEUE-TTL,
+  ;; projecting child.pre_reserved == 1 into unmodified os-net-accept-allowed-core and transferring
+  ;; the pre-reserved credit to active-conns without double-charging.
+  (def os-net-tcp-srv-accept ((tbl0 TcpSrvTable) (listen-id i64) (auth SrvAcceptAuth)
+                              (now-ms i64)) -> (res/Result (pair TcpSrvTable tcp/TcpConn) str)
+    (accept-impl tbl0 listen-id auth now-ms))
+
+  ;; Map client TcpConn state to server 0..9 FSM state for os-net-tcp-srv-seg-ok / state-step / rx-pub-ok.
+  (def- conn-to-srv-state ((st i64)) -> i64
+    (cond
+      ((fx= st (ta/TCP-ESTABLISHED)) (sa/SRV-ESTABLISHED))
+      ((fx= st (ta/TCP-CLOSE-WAIT)) (sa/SRV-CLOSE-WAIT))
+      ((fx= st (ta/TCP-LAST-ACK)) (sa/SRV-LAST-ACK))
+      ((fx= st (ta/TCP-FIN-WAIT-1)) (sa/SRV-FIN-WAIT-1))
+      ((fx= st (ta/TCP-FIN-WAIT-2)) (sa/SRV-FIN-WAIT-2))
+      ((fx= st (ta/TCP-CLOSING)) (sa/SRV-CLOSING))
+      ((fx= st (ta/TCP-TIME-WAIT)) (sa/SRV-TIME-WAIT))
+      (t (sa/SRV-CLOSED))))
+
+  ;; Map server 0..9 FSM state back to TcpConn state code.
+  (def- srv-to-conn-state ((sst i64)) -> i64
+    (cond
+      ((fx= sst (sa/SRV-ESTABLISHED)) (ta/TCP-ESTABLISHED))
+      ((fx= sst (sa/SRV-CLOSE-WAIT)) (ta/TCP-CLOSE-WAIT))
+      ((fx= sst (sa/SRV-LAST-ACK)) (ta/TCP-LAST-ACK))
+      ((fx= sst (sa/SRV-FIN-WAIT-1)) (ta/TCP-FIN-WAIT-1))
+      ((fx= sst (sa/SRV-FIN-WAIT-2)) (ta/TCP-FIN-WAIT-2))
+      ((fx= sst (sa/SRV-CLOSING)) (ta/TCP-CLOSING))
+      ((fx= sst (sa/SRV-TIME-WAIT)) (ta/TCP-TIME-WAIT))
+      (t (ta/TCP-CLOSED))))
+
+  ;; Reconstruct TcpConn with updated state, snd-una, rcv-nxt, rx-credit, rcv-wnd, and challenge-win (non-acyclic).
+  (def- conn-update-rx ((c tcp/TcpConn) (new-st i64) (new-una i64) (new-rcv i64)
+                        (new-rx-used i64) (new-rwnd i64)
+                        (new-cwin l2/RateWindow)) -> tcp/TcpConn
+    (if (fx< (len (tcp/tcpconn-local-ip c)) 0)
+      (conn-update-rx c new-st new-una new-rcv new-rx-used new-rwnd new-cwin)
+      (tcp/make-tcpconn
+        (tcp/tcpconn-tcp-id c) (tcp/tcpconn-tcp-gen c) (tcp/tcpconn-retired c) new-st
+        (tcp/tcpconn-conn-id c) (tcp/tcpconn-conn-gen c)
+        (tcp/tcpconn-slot-id c) (tcp/tcpconn-slot-epoch c)
+        (tcp/tcpconn-restore-id-lo c) (tcp/tcpconn-restore-id-hi c) (tcp/tcpconn-reseed-epoch c)
+        (tcp/tcpconn-ifc-id c) (tcp/tcpconn-ifc-epoch c) (tcp/tcpconn-family c)
+        (tcp/tcpconn-local-ip c) (tcp/tcpconn-local-port c)
+        (tcp/tcpconn-peer-ip c) (tcp/tcpconn-peer-port c)
+        (tcp/tcpconn-eff-mtu c) (tcp/tcpconn-mss c)
+        new-una (tcp/tcpconn-snd-nxt c) (tcp/tcpconn-snd-wnd c)
+        (tcp/tcpconn-snd-wl1 c) (tcp/tcpconn-snd-wl2 c) (tcp/tcpconn-max-snd-wnd c)
+        new-rcv (tcp/tcpconn-rcv-right-edge c)
+        (tcp/tcpconn-rx-cap c) new-rx-used new-rwnd
+        (tcp/tcpconn-tx-cap c) (tcp/tcpconn-tx-sent-data c) (tcp/tcpconn-tx-acked-data c)
+        (tcp/tcpconn-tx-buf c) (tcp/tcpconn-tx-ranges c)
+        (tcp/tcpconn-rx-buf c) (tcp/tcpconn-ooo-segs c)
+        (tcp/tcpconn-srtt-ms c) (tcp/tcpconn-rttvar-ms c) (tcp/tcpconn-rto-ms c)
+        (tcp/tcpconn-rtt-seq c) (tcp/tcpconn-rtt-send-ms c)
+        (tcp/tcpconn-cwnd c) (tcp/tcpconn-ssthresh c) (tcp/tcpconn-dup-acks c)
+        (tcp/tcpconn-last-tx-ms c) (tcp/tcpconn-retx-count c) (tcp/tcpconn-zwp-count c)
+        (tcp/tcpconn-persist-armed c) (tcp/tcpconn-timer-exp-ms c)
+        new-cwin (tcp/tcpconn-is-tls c) (tcp/tcpconn-conn-open c)
+        (tcp/tcpconn-read-closed c) (tcp/tcpconn-fin-queued c) (tcp/tcpconn-fin-sent c)
+        (tcp/tcpconn-peer-fin c) (tcp/tcpconn-invalidated c)
+        (tcp/tcpconn-caller-close-witness c) (tcp/tcpconn-hs-bytes-used c)
+        (tcp/tcpconn-tw-reserved-held c))))
+
+  ;; Consume per-conn challenge-win AND owning listener ctrl-rate (100/s) before emitting a challenge ACK.
+  (def- try-emit-challenge ((tbl TcpSrvTable) (tcp-id i64) (c tcp/TcpConn) (sst i64)
+                            (live SrvLiveAuth) (now-ms i64)) -> TcpSrvStepOut
+    (cond
+      ((fx< (len (tcpsrvtable-listeners tbl)) 0) (try-emit-challenge tbl tcp-id c sst live now-ms))
+      ((not (sa/os-net-tcp-srv-tx-ok
+              sst (srvliveauth-cap-live live) (srvliveauth-anc-alive live)
+              (srvliveauth-lease-ok live) (srvliveauth-ifc-ep-match live)
+              (srvliveauth-quarantined live)))
+       (step-err tbl "ERR_REVOKED"))
+      (t
+       (match (l2/l2l3-rate-window-try (tcp/tcpconn-challenge-win c) now-ms)
+         ((res/Err _e) (step-err tbl ""))
+         ((res/Ok cwin2)
+          (let* ((lid (get-or (tcpsrvtable-conn-listeners tbl) tcp-id 0))
+                 (lsn-opt (if (fx> lid 0) (get-or (tcpsrvtable-listeners tbl) lid nil) nil))
+                 (lsn-r (if (not (null lsn-opt))
+                          (l2/l2l3-rate-window-try (tcplistener-ctrl-rate lsn-opt) now-ms)
+                          (res/Ok cwin2))))
+            (match lsn-r
+              ((res/Err _e) (step-err tbl ""))
+              ((res/Ok cr2)
+               (let* ((c2 (conn-update-rx c (tcp/tcpconn-state c) (tcp/tcpconn-snd-una c)
+                                          (tcp/tcpconn-rcv-nxt c) (tcp/tcpconn-rx-credit-used c)
+                                          (tcp/tcpconn-rcv-wnd c) cwin2))
+                      (lsns2 (if (not (null lsn-opt))
+                               (put (tcpsrvtable-listeners tbl) lid
+                                    (lsn-with lsn-opt (tcplistener-ifc-epoch lsn-opt) (tcplistener-open lsn-opt)
+                                              (tcplistener-cur-cookie-epoch lsn-opt) (tcplistener-prev-cookie-epoch lsn-opt)
+                                              (tcplistener-active-conns-count lsn-opt) (tcplistener-reserved-conns lsn-opt)
+                                              (tcplistener-syn-backlog lsn-opt) (tcplistener-accept-queue lsn-opt)
+                                              (tcplistener-consumed-cookies lsn-opt) (tcplistener-syn-rate lsn-opt)
+                                              (tcplistener-cookie-ack-rate lsn-opt) cr2
+                                              (tcplistener-next-child-id lsn-opt) (tcplistener-last-cookie-rotate-ms lsn-opt)))
+                               (tcpsrvtable-listeners tbl)))
+                      (tbl2 (tbl-with tbl lsns2 (put (tcpsrvtable-active-conns tbl) tcp-id c2)
+                                      (tcpsrvtable-tw-table tbl) (tcpsrvtable-next-tcp-id tbl)
+                                      (tcpsrvtable-next-tcp-gen tbl) (tcpsrvtable-active-count tbl)
+                                      (tcpsrvtable-total-reserved-conns tbl) (tcpsrvtable-conn-listeners tbl))))
+                 (step-out tbl2
+                           (list (SrvEmitSeg lid (tcp/tcpconn-ifc-id c) (tcp/tcpconn-ifc-epoch c)
+                                             (tcp/tcpconn-family c) (tcp/tcpconn-local-ip c)
+                                             (tcp/tcpconn-local-port c) (tcp/tcpconn-peer-ip c)
+                                             (tcp/tcpconn-peer-port c) (tcp/tcpconn-snd-nxt c)
+                                             (tcp/tcpconn-rcv-nxt c) (tcp/TCP-FLAG-ACK)
+                                             (tcp/tcpconn-rcv-wnd c) 0 ""))
+                           ""))))))))))
+
+  ;; Private non-acyclic worker for os-net-tcp-srv-on-seg (1 uncloned copy at -O2).
+  (def- on-seg-impl ((tbl TcpSrvTable) (tcp-id i64) (live SrvLiveAuth)
+                     (seg tcp/TcpSegment) (now-ms i64)) -> TcpSrvStepOut
+    (let ((c (get-or (tcpsrvtable-active-conns tbl) tcp-id nil)))
+      (cond
+        ((fx< (len (tcpsrvtable-listeners tbl)) 0) (on-seg-impl tbl tcp-id live seg now-ms))
+        ((null c) (step-err tbl "ERR_ENOENT"))
+        (t
+         (let* ((sst (conn-to-srv-state (tcp/tcpconn-state c)))
+                (fl (tcp/tcpsegment-flags seg))
+                (is-rst (b01 (not (fx= (fxand fl (tcp/TCP-FLAG-RST)) 0))))
+                (is-syn (b01 (not (fx= (fxand fl (tcp/TCP-FLAG-SYN)) 0))))
+                (is-ack (b01 (not (fx= (fxand fl (tcp/TCP-FLAG-ACK)) 0))))
+                (is-fin (not (fx= (fxand fl (tcp/TCP-FLAG-FIN)) 0)))
+                (plen (len (tcp/tcpsegment-payload seg)))
+                (rx-ok (sa/os-net-tcp-srv-rx-pub-ok
+                         sst (srvliveauth-cap-live live) (srvliveauth-anc-alive live)
+                         (srvliveauth-lease-ok live) (srvliveauth-ifc-ep-match live)
+                         (srvliveauth-quarantined live)))
+                (act (sa/os-net-tcp-srv-seg-ok sst is-rst is-syn is-ack
+                                               (tcp/tcpsegment-seq seg)
+                                               (tcp/tcpconn-rcv-nxt c) (tcp/tcpconn-rcv-wnd c)
+                                               (tcp/tcpsegment-ack seg)
+                                               (tcp/tcpconn-snd-una c) (tcp/tcpconn-snd-nxt c)
+                                               (tcp/tcpconn-max-snd-wnd c) plen)))
+           (cond
+             ((fx= act (sa/SRV-SEG-DROP)) (step-err tbl ""))
+             ((fx= act (sa/SRV-SEG-CHALLENGE)) (try-emit-challenge tbl tcp-id c sst live now-ms))
+             ((fx= is-rst 1)
+              (let* ((nxt-s (sa/os-net-tcp-srv-state-step sst (sa/SRV-EV-RST) 1))
+                     (tbl2 (conn-retire-impl tbl tcp-id)))
+                (if (not rx-ok)
+                  (step-err tbl2 "ERR_REVOKED")
+                  (step-out tbl2 (list (SrvNotifyState tcp-id (tcp/tcpconn-tcp-gen c) nxt-s "ERR_NET_RESET"))
+                            "ERR_NET_RESET"))))
+             ((and (or (fx> plen 0) is-fin) (not rx-ok))
+              (let* ((nxt-s (sa/os-net-tcp-srv-state-step sst (sa/SRV-EV-INVALIDATE) 0))
+                     (tbl2 (conn-retire-impl tbl tcp-id)))
+                (step-out tbl2 (list (SrvNotifyState tcp-id (tcp/tcpconn-tcp-gen c) nxt-s "ERR_REVOKED"))
+                          "ERR_REVOKED")))
+             (t
+              (let* ((seg-ack (tcp/tcpsegment-ack seg))
+                     (new-una (if (ta/os-net-tcp-ack-advances seg-ack (tcp/tcpconn-snd-una c)
+                                                              (tcp/tcpconn-snd-nxt c))
+                                (ta/os-net-tcp-u32 seg-ack) (tcp/tcpconn-snd-una c)))
+                     (fin-acked (b01 (fx= (ta/os-net-tcp-u32 seg-ack)
+                                          (ta/os-net-tcp-u32 (tcp/tcpconn-snd-nxt c)))))
+                     (already-peer-fin (or (fx= sst (sa/SRV-CLOSE-WAIT))
+                                           (fx= sst (sa/SRV-LAST-ACK))
+                                           (fx= sst (sa/SRV-CLOSING))))
+                     (eff-fin (and is-fin (not already-peer-fin)))
+                     (nxt-s (cond
+                              (eff-fin (sa/os-net-tcp-srv-state-step sst (sa/SRV-EV-FIN) fin-acked))
+                              ((and (or (fx= sst (sa/SRV-LAST-ACK))
+                                        (fx= sst (sa/SRV-FIN-WAIT-1))
+                                        (fx= sst (sa/SRV-CLOSING)))
+                                    (fx= fin-acked 1))
+                               (sa/os-net-tcp-srv-state-step sst (sa/SRV-EV-ACK) 1))
+                              (t sst)))
+                     (adv (fx+ plen (if eff-fin 1 0)))
+                     (new-rcv (ta/os-net-tcp-u32 (fx+ (tcp/tcpconn-rcv-nxt c) adv)))
+                     (new-rx-used (fx+ (tcp/tcpconn-rx-credit-used c) plen))
+                     (new-rwnd (sub-clamp0 (tcp/tcpconn-rcv-wnd c) plen))
+                     (c2 (conn-update-rx c (srv-to-conn-state nxt-s) new-una new-rcv
+                                         new-rx-used new-rwnd (tcp/tcpconn-challenge-win c)))
+                     (tbl2 (if (fx= nxt-s (sa/SRV-CLOSED))
+                             (conn-retire-impl tbl tcp-id)
+                             (tbl-with tbl (tcpsrvtable-listeners tbl)
+                                       (put (tcpsrvtable-active-conns tbl) tcp-id c2)
+                                       (tcpsrvtable-tw-table tbl) (tcpsrvtable-next-tcp-id tbl)
+                                       (tcpsrvtable-next-tcp-gen tbl) (tcpsrvtable-active-count tbl)
+                                       (tcpsrvtable-total-reserved-conns tbl)
+                                       (tcpsrvtable-conn-listeners tbl))))
+                     (tx-ok (sa/os-net-tcp-srv-tx-ok
+                              sst (srvliveauth-cap-live live) (srvliveauth-anc-alive live)
+                              (srvliveauth-lease-ok live) (srvliveauth-ifc-ep-match live)
+                              (srvliveauth-quarantined live)))
+                     (lid (get-or (tcpsrvtable-conn-listeners tbl) tcp-id 0))
+                     (ack-cmd (SrvEmitSeg lid (tcp/tcpconn-ifc-id c) (tcp/tcpconn-ifc-epoch c)
+                                          (tcp/tcpconn-family c) (tcp/tcpconn-local-ip c)
+                                          (tcp/tcpconn-local-port c) (tcp/tcpconn-peer-ip c)
+                                          (tcp/tcpconn-peer-port c) (tcp/tcpconn-snd-nxt c)
+                                          new-rcv (tcp/TCP-FLAG-ACK) new-rwnd 0 ""))
+                     (cmds (if (or (fx> plen 0) eff-fin)
+                             (let ((deliv (SrvDeliverRx tcp-id (tcp/tcpconn-tcp-gen c)
+                                                        (tcp/tcpsegment-payload seg) eff-fin)))
+                               (if tx-ok (list deliv ack-cmd) (list deliv)))
+                             nil)))
+                (step-out tbl2 cmds "")))))))))
+
+  ;; Handle synchronized segment on an accepted server connection: enforces RFC 5961 RST/SYN/ACK
+  ;; and exact seq/window validation via os-net-tcp-srv-seg-ok, routes ALL state transitions via
+  ;; os-net-tcp-srv-state-step (NS1), charges rx-credit/rcv-wnd, rate-limits challenge ACKs, and
+  ;; gates EVERY receive publication (including 0-byte RST/FIN terminals) with rx-pub-ok.
+  (def os-net-tcp-srv-on-seg ((tbl TcpSrvTable) (tcp-id i64) (live SrvLiveAuth)
+                              (seg tcp/TcpSegment) (now-ms i64)) -> TcpSrvStepOut
+    (on-seg-impl tbl tcp-id live seg now-ms))
+
+  ;; Private non-acyclic worker for os-net-tcp-srv-rx-consume (1 uncloned copy at -O2).
+  (def- rx-consume-impl ((tbl TcpSrvTable) (conn-id i64) (nbytes i64)
+                         (auth SrvLiveAuth) (now-ms i64)) -> TcpSrvStepOut
+    (let ((c (get-or (tcpsrvtable-active-conns tbl) conn-id nil)))
+      (cond
+        ((fx< (len (tcpsrvtable-listeners tbl)) 0) (rx-consume-impl tbl conn-id nbytes auth now-ms))
+        ((null c) (step-err tbl "ERR_ENOENT"))
+        ((fx< nbytes 0) (step-err tbl "ERR_ARG"))
+        (t
+         (let* ((sst (conn-to-srv-state (tcp/tcpconn-state c)))
+                (tx-ok (sa/os-net-tcp-srv-tx-ok
+                         sst (srvliveauth-cap-live auth) (srvliveauth-anc-alive auth)
+                         (srvliveauth-lease-ok auth) (srvliveauth-ifc-ep-match auth)
+                         (srvliveauth-quarantined auth))))
+           (if (not tx-ok)
+             (step-err tbl "ERR_REVOKED")
+             (let* ((new-rx-used (sub-clamp0 (tcp/tcpconn-rx-credit-used c) nbytes))
+                    (cap-eff (if (fx> (tcp/tcpconn-rx-cap c) (SRV-DEFAULT-RX-CAP))
+                               (SRV-DEFAULT-RX-CAP) (tcp/tcpconn-rx-cap c)))
+                    (raw-wnd (sub-clamp0 cap-eff new-rx-used))
+                    (new-rwnd (if (fx> raw-wnd 65535) 65535 raw-wnd))
+                    (c2 (conn-update-rx c (tcp/tcpconn-state c) (tcp/tcpconn-snd-una c)
+                                        (tcp/tcpconn-rcv-nxt c) new-rx-used new-rwnd
+                                        (tcp/tcpconn-challenge-win c)))
+                    (tbl2 (tbl-with tbl (tcpsrvtable-listeners tbl)
+                                    (put (tcpsrvtable-active-conns tbl) conn-id c2)
+                                    (tcpsrvtable-tw-table tbl) (tcpsrvtable-next-tcp-id tbl)
+                                    (tcpsrvtable-next-tcp-gen tbl) (tcpsrvtable-active-count tbl)
+                                    (tcpsrvtable-total-reserved-conns tbl) (tcpsrvtable-conn-listeners tbl)))
+                    (lid (get-or (tcpsrvtable-conn-listeners tbl) conn-id 0))
+                    (ack-cmd (SrvEmitSeg lid (tcp/tcpconn-ifc-id c) (tcp/tcpconn-ifc-epoch c)
+                                         (tcp/tcpconn-family c) (tcp/tcpconn-local-ip c)
+                                         (tcp/tcpconn-local-port c) (tcp/tcpconn-peer-ip c)
+                                         (tcp/tcpconn-peer-port c) (tcp/tcpconn-snd-nxt c)
+                                         (tcp/tcpconn-rcv-nxt c) (tcp/TCP-FLAG-ACK)
+                                         new-rwnd 0 "")))
+               (step-out tbl2 (list ack-cmd) ""))))))))
+
+  ;; Release nbytes of consumed RX credit (clamped at 0), reopen rcv-wnd up to 65,535
+  ;; (bounded by rx-cap <= SRV-DEFAULT-RX-CAP), and emit a window-update ACK (SrvEmitSeg)
+  ;; gated by os-net-tcp-srv-tx-ok so streams > 64 KiB never stall.
+  (def os-net-tcp-srv-rx-consume ((tbl TcpSrvTable) (conn-id i64) (nbytes i64)
+                                  (auth SrvLiveAuth) (now-ms i64)) -> TcpSrvStepOut
+    (rx-consume-impl tbl conn-id nbytes auth now-ms))
+
+  ;; Final IfcQueueLock TX cut for any server connection or listener emission (NS5).
+  (def os-net-tcp-srv-tx-cut ((srv-state i64) (live SrvLiveAuth)) -> bool
+    (sa/os-net-tcp-srv-tx-ok
+      srv-state (srvliveauth-cap-live live) (srvliveauth-anc-alive live)
+      (srvliveauth-lease-ok live) (srvliveauth-ifc-ep-match live)
+      (srvliveauth-quarantined live)))
+
+  ;; Private non-acyclic worker for os-net-tcp-srv-conn-retire.
+  (def- conn-retire-impl ((tbl TcpSrvTable) (tcp-id i64)) -> TcpSrvTable
+    (let ((c (get-or (tcpsrvtable-active-conns tbl) tcp-id nil)))
+      (cond
+        ((fx< (len (tcpsrvtable-listeners tbl)) 0) (conn-retire-impl tbl tcp-id))
+        ((null c) tbl)
+        (t
+         (let* ((tw2 (if (tcp/tcpconn-tw-reserved-held c)
+                       (tw-release-n (tcpsrvtable-tw-table tbl) 1)
+                       (tcpsrvtable-tw-table tbl)))
+                (lid (get-or (tcpsrvtable-conn-listeners tbl) tcp-id 0))
+                (l-opt (if (fx> lid 0) (get-or (tcpsrvtable-listeners tbl) lid nil) nil))
+                (lsns2 (if (not (null l-opt))
+                         (put (tcpsrvtable-listeners tbl) lid
+                              (lsn-with l-opt (tcplistener-ifc-epoch l-opt) (tcplistener-open l-opt)
+                                        (tcplistener-cur-cookie-epoch l-opt) (tcplistener-prev-cookie-epoch l-opt)
+                                        (sub-clamp0 (tcplistener-active-conns-count l-opt) 1)
+                                        (tcplistener-reserved-conns l-opt) (tcplistener-syn-backlog l-opt)
+                                        (tcplistener-accept-queue l-opt) (tcplistener-consumed-cookies l-opt)
+                                        (tcplistener-syn-rate l-opt) (tcplistener-cookie-ack-rate l-opt)
+                                        (tcplistener-ctrl-rate l-opt) (tcplistener-next-child-id l-opt)
+                                        (tcplistener-last-cookie-rotate-ms l-opt)))
+                         (tcpsrvtable-listeners tbl))))
+           (tbl-with tbl lsns2 (del (tcpsrvtable-active-conns tbl) tcp-id) tw2
+                     (tcpsrvtable-next-tcp-id tbl) (tcpsrvtable-next-tcp-gen tbl)
+                     (tcpsrvtable-active-count tbl) (tcpsrvtable-total-reserved-conns tbl)
+                     (del (tcpsrvtable-conn-listeners tbl) tcp-id)))))))
+
+  ;; Retire an accepted server connection, releasing its reserved TcpTwTable slot and listener active count.
+  (def os-net-tcp-srv-conn-retire ((tbl TcpSrvTable) (tcp-id i64)) -> TcpSrvTable
+    (conn-retire-impl tbl tcp-id))
+
+  ;; Parse either a 4-byte raw IPv4 string or canonical dotted-quad ASCII ("127.0.0.1") into wire-order u32 (or -1).
+  (def- wire-parse-v4-oct ((s str) (i i64) (n i64) (acc i64) (cnt i64)) -> i64
+    (if (or (fx>= i n) (fx= (byte s i) 46))
+      (if (or (fx= cnt 0) (fx> acc 255)) -1 (fxor (fxshl i 16) acc))
+      (let ((d (fx- (byte s i) 48)))
+        (if (or (fx>= cnt 3) (fx< d 0) (fx> d 9) (and (fx> cnt 0) (fx= acc 0))) -1
+          (wire-parse-v4-oct s (fx+ i 1) n (fx+ (fx* acc 10) d) (fx+ cnt 1))))))
+  ;; Parse raw 4-byte or dotted-quad ASCII IPv4 address into lossless wire-order u32 (or -1; non-acyclic).
+  (def- wire-parse-ip4-le ((s str)) -> i64
+    (let ((n (len s)))
+      (cond
+        ((fx< n 0) (wire-parse-ip4-le s))
+        ((fx= n 4) (bytes-u32-at s 0))
+        (t
+         (let* ((r0 (wire-parse-v4-oct s 0 n 0 0))
+                (p1 (if (fx< r0 0) -1 (fx+ (fxshr r0 16) 1)))
+                (r1 (if (or (fx< p1 1) (fx>= p1 n) (not (fx= (byte s (fx- p1 1)) 46))) -1 (wire-parse-v4-oct s p1 n 0 0)))
+                (p2 (if (fx< r1 0) -1 (fx+ (fxshr r1 16) 1)))
+                (r2 (if (or (fx< p2 1) (fx>= p2 n) (not (fx= (byte s (fx- p2 1)) 46))) -1 (wire-parse-v4-oct s p2 n 0 0)))
+                (p3 (if (fx< r2 0) -1 (fx+ (fxshr r2 16) 1)))
+                (r3 (if (or (fx< p3 1) (fx>= p3 n) (not (fx= (byte s (fx- p3 1)) 46))) -1 (wire-parse-v4-oct s p3 n 0 0))))
+           (if (or (fx< r3 0) (not (fx= (fxshr r3 16) n))) -1
+             (fxor (fxand r0 255) (fxor (fxshl (fxand r1 255) 8)
+                                        (fxor (fxshl (fxand r2 255) 16) (fxshl (fxand r3 255) 24))))))))))
+
+  ;; Fill consecutive i64-vec slots from a list in one tiny loop (avoids 24x polymorphic put code bloat).
+  (def- fill-i64-vec! ((s !i64-vec) (i i64) (xs (list i64))) -> !i64-vec
+    (if (null xs) s (fill-i64-vec! (i64-vec-set s i (car xs)) (fx+ i 1) (cdr xs))))
+
+  ;; Private non-acyclic worker for os-net-tcp-srv-wire-ring-init (avoids inlining into benchmark harness).
+  (def- wire-ring-init-impl ((c tcp/TcpConn) (live SrvLiveAuth)) -> !i64-vec
+    (if (fx< (len (tcp/tcpconn-local-ip c)) 0)
+      (wire-ring-init-impl (at (vec c) 0) (at (vec live) 0))
+      (let* (((s !i64-vec) (i64-vec-make 25 0))
+             (raw-cap (tcp/tcpconn-rx-cap c))
+             (cap-eff (cond ((fx< raw-cap 0) 0)
+                            ((fx> raw-cap (SRV-DEFAULT-RX-CAP)) (SRV-DEFAULT-RX-CAP))
+                            (t raw-cap)))
+             (raw-used (tcp/tcpconn-rx-credit-used c))
+             (used-eff (cond ((fx< raw-used 0) 0) ((fx> raw-used cap-eff) cap-eff) (t raw-used)))
+             (lip (tcp/tcpconn-local-ip c)) (pip (tcp/tcpconn-peer-ip c))
+             (cver (tcp/tcpconn-family c))
+             (l4 (if (fx= cver 4) (wire-parse-ip4-le lip) -1))
+             (p4 (if (fx= cver 4) (wire-parse-ip4-le pip) -1))
+             (ip-ver (cond ((and (fx= cver 4) (fx>= l4 0) (fx>= p4 0)) 4)
+                           ((and (fx= cver 6) (fx= (len lip) 16) (fx= (len pip) 16)) 6) (t 0)))
+             (l0 (cond ((fx= ip-ver 4) l4) ((fx= ip-ver 6) (bytes-u32-at lip 0)) (t -1)))
+             (l1 (if (fx= ip-ver 6) (bytes-u32-at lip 4) 0))
+             (l2 (if (fx= ip-ver 6) (bytes-u32-at lip 8) 0))
+             (l3 (if (fx= ip-ver 6) (bytes-u32-at lip 12) 0))
+             (p0 (cond ((fx= ip-ver 4) p4) ((fx= ip-ver 6) (bytes-u32-at pip 0)) (t -1)))
+             (p1 (if (fx= ip-ver 6) (bytes-u32-at pip 4) 0))
+             (p2 (if (fx= ip-ver 6) (bytes-u32-at pip 8) 0))
+             (p3 (if (fx= ip-ver 6) (bytes-u32-at pip 12) 0)))
+        (fill-i64-vec! s 0
+          (list (conn-to-srv-state (tcp/tcpconn-state c)) (tcp/tcpconn-snd-una c)
+                (tcp/tcpconn-snd-nxt c) (tcp/tcpconn-rcv-nxt c) (tcp/tcpconn-max-snd-wnd c)
+                (tcp/tcpconn-rcv-wnd c) used-eff cap-eff (tcp/tcpconn-local-port c)
+                (tcp/tcpconn-peer-port c) (srvliveauth-cap-live live) (srvliveauth-anc-alive live)
+                (srvliveauth-lease-ok live) (srvliveauth-ifc-ep-match live) (srvliveauth-quarantined live)
+                0 ip-ver l0 l1 l2 l3 p0 p1 p2 p3)))))
+
+  ;; Initialize a 25-word !i64-vec wire-ring slot from an accepted TcpConn + SrvLiveAuth.
+  ;; Layout: 0=state 1=snd_una 2=snd_nxt 3=rcv_nxt 4=max_snd_wnd 5=rcv_wnd 6=rx_used 7=rx_cap
+  ;;         8=local_port 9=peer_port 10=cap_live 11=anc_alive 12=lease_ok 13=ifc_ep_match 14=quar 15=rx_bytes
+  ;;         16=ip_ver(4|6) 17..20=local_ip u32 limbs (lossless 32-bit, zero 61-bit fixnum wrap!)
+  ;;         21..24=peer_ip u32 limbs (lossless 32-bit, zero 61-bit fixnum wrap!)
+  (def os-net-tcp-srv-wire-ring-init ((c tcp/TcpConn) (live SrvLiveAuth)) -> !i64-vec
+    (wire-ring-init-impl c live))
+
+  ;; Refresh live authority flags (cap_live, anc_alive, lease_ok, ifc_ep_match, quarantined) in-place on slot.
+  (def os-net-tcp-srv-wire-ring-refresh-auth! ((st !i64-vec) (live SrvLiveAuth)) -> !i64-vec
+    (if (fx< (len st) 25)
+      (error "os-net-tcp-srv-wire-ring-refresh-auth!: slot too small")
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set st 10 (srvliveauth-cap-live live))
+                                                          11 (srvliveauth-anc-alive live))
+                                             12 (srvliveauth-lease-ok live))
+                                13 (srvliveauth-ifc-ep-match live))
+                   14 (srvliveauth-quarantined live))))
+
+  ;; Check IPv6 128-bit peer and local addresses in pkt[8..40) against st[21..25) and st[17..21) via unboxed u64.
+  (def- wire-v6-addrs-match-p ((st &i64-vec) (pkt &u8-vec)) -> bool
+    (u64= (u64-or (u64-or (u64-or (u64-xor (u64 (u8-vec-u32-at pkt 8)) (u64 (i64-vec-ref st 21)))
+                                  (u64-xor (u64 (u8-vec-u32-at pkt 12)) (u64 (i64-vec-ref st 22))))
+                          (u64-or (u64-xor (u64 (u8-vec-u32-at pkt 16)) (u64 (i64-vec-ref st 23)))
+                                  (u64-xor (u64 (u8-vec-u32-at pkt 20)) (u64 (i64-vec-ref st 24)))))
+                  (u64-or (u64-or (u64-xor (u64 (u8-vec-u32-at pkt 24)) (u64 (i64-vec-ref st 17)))
+                                  (u64-xor (u64 (u8-vec-u32-at pkt 28)) (u64 (i64-vec-ref st 18))))
+                          (u64-or (u64-xor (u64 (u8-vec-u32-at pkt 32)) (u64 (i64-vec-ref st 19)))
+                                  (u64-xor (u64 (u8-vec-u32-at pkt 36)) (u64 (i64-vec-ref st 20))))))
+          0))
+
+  ;; Validate an IPv4/IPv6+TCP wire packet fail-closed (enforcing 40 <= pkt-len <= len(pkt), len(st) >= 25,
+  ;; IPv4 non-fragmented MF/offset==0, exact lossless 128-bit/32-bit peer/local IP match, ports,
+  ;; non-RST/SYN data/FIN only, RFC 5961 seg-ok with FIN seq length, rx-pub-ok on payload or FIN, and tx-ok);
+  ;; returns (hdr_len << 20 | is_fin << 19 | payload_len) >= 0 or < 0.
+  (def os-net-tcp-srv-wire-ring-validate ((st &i64-vec) (pkt &u8-vec) (pkt-len i64)) -> i64
+    (if (or (fx< (len st) 25) (fx< pkt-len 40) (fx> pkt-len (len pkt))) -1
+      (let* ((b0 (u8-vec-ref pkt 0)) (ip-ver (i64-vec-ref st 16))
+             (ip-hlen
+               (cond
+                 ((and (fx= b0 69) (fx= ip-ver 4)
+                       (u64= (u64-or (u64-or (u64-xor (u64 (u8-vec-ref pkt 9)) 6)
+                                             (u64-and (u64 (u8-vec-u16-at pkt 6)) 65343))
+                                     (u64-or (u64-xor (u64 (u8-vec-u32-at pkt 12)) (u64 (i64-vec-ref st 21)))
+                                             (u64-xor (u64 (u8-vec-u32-at pkt 16)) (u64 (i64-vec-ref st 17))))) 0))
+                  20)
+                 ((and (fx= (fxshr b0 4) 6) (fx= ip-ver 6) (fx>= pkt-len 60)
+                       (fx= (u8-vec-ref pkt 6) 6) (wire-v6-addrs-match-p st pkt))
+                  40)
+                 (t -1))))
+        (if (fx< ip-hlen 0) -1
+          (let* ((raw-tot (if (fx= ip-hlen 20) (u8-vec-u16-at pkt 2) (u8-vec-u16-at pkt 4)))
+                 (ip-tot (fx+ (if (fx= ip-hlen 20) 0 40) (fxor (fxshl (fxand raw-tot 255) 8) (fxshr raw-tot 8))))
+                 (ports (u64-shr (u64-bswap (u64 (u8-vec-u32-at pkt ip-hlen))) 32))
+                 (st8 (u64 (i64-vec-ref st 8))) (st9 (u64 (i64-vec-ref st 9)))
+                 (want-ports (u64-or (u64-shl st9 16) st8))
+                 (seq (u64-shr (u64-bswap (u64 (u8-vec-u32-at pkt (fx+ ip-hlen 4)))) 32))
+                 (ack (u64-shr (u64-bswap (u64 (u8-vec-u32-at pkt (fx+ ip-hlen 8)))) 32))
+                 (doff (fxshl (fxshr (u8-vec-ref pkt (fx+ ip-hlen 12)) 4) 2))
+                 (fl (u8-vec-ref pkt (fx+ ip-hlen 13)))
+                 (hdr-len (fx+ ip-hlen doff)) (plen (fx- ip-tot hdr-len)))
+            (if (or (fx< doff 20) (fx< plen 0) (fx> ip-tot pkt-len)
+                    (not (u64= (u64-or (u64-or (u64-and (u64 fl) 6) (u64-xor ports want-ports))
+                                       (u64-shr (u64-or st8 st9) 16)) 0)))
+              -2
+              ;; Exact equivalence to sst==3 + rx-pub-ok + tx-ok + RFC 5961 seg-ok(sst=3, rst=0, syn=0).
+              (let* ((snd-una (u64 (i64-vec-ref st 1))) (snd-nxt (u64 (i64-vec-ref st 2)))
+                     (rcv-nxt (u64 (i64-vec-ref st 3))) (max-sw (u64 (i64-vec-ref st 4)))
+                     (rcv-wnd (u64 (i64-vec-ref st 5))) (is-fin (fxand fl 1))
+                     (auth-bad (u64-or (u64-or (u64-xor (u64 (i64-vec-ref st 0)) 3)
+                                               (u64-xor (u64 (i64-vec-ref st 10)) 1))
+                                       (u64-or (u64-or (u64-xor (u64 (i64-vec-ref st 11)) 1)
+                                                       (u64-xor (u64 (i64-vec-ref st 12)) 1))
+                                               (u64-or (u64-xor (u64 (i64-vec-ref st 13)) 1) (u64 (i64-vec-ref st 14))))))
+                     (seg-bad (u64-or (u64-or (u64-xor (u64-and (u64 fl) 16) 16) (u64-xor ack snd-una))
+                                      (u64-or (u64-xor seq (u64-and rcv-nxt 4294967295))
+                                              (u64-or (u64-shr max-sw 16)
+                                                      (u64-or (u64-shr rcv-wnd 16)
+                                                              (u64-shr (u64-and (u64- snd-nxt snd-una) 4294967295) 31)))))))
+                (if (or (not (u64= (u64-or auth-bad seg-bad) 0)) (u64> (u64 (fx+ plen is-fin)) rcv-wnd))
+                  -3
+                  (fxor (fxshl hdr-len 20) (fxor (fxshl is-fin 19) plen))))))))))
+
+  ;; Commit rcv_nxt advance (plen + is_fin), transition ESTABLISHED+FIN -> SRV-CLOSE-WAIT
+  ;; (non-ESTABLISHED closing states route through os-net-tcp-srv-on-seg), RX credit & rcv_wnd reopen.
+  (def os-net-tcp-srv-wire-ring-commit! ((st !i64-vec) (plen i64) (is-fin i64)) -> !i64-vec
+    (if (or (fx< (len st) 25)
+            (not (u64= (u64-or (u64-xor (u64 (i64-vec-ref st 0)) 3)
+                               (u64-or (u64-shr (u64 plen) 16) (u64-shr (u64 is-fin) 1))) 0)))
+      (error "os-net-tcp-srv-wire-ring-commit!: invalid state, plen, or is-fin")
+      (let* ((rx-used0 (i64-vec-ref st 6)) (cap-eff (i64-vec-ref st 7))
+             (prev-tot (i64-vec-ref st 15)) (new-tot (u64+ (u64 prev-tot) (u64 plen))))
+        (if (or (fx< rx-used0 0) (fx> rx-used0 (SRV-DEFAULT-RX-CAP)) (fx< cap-eff 0)
+                (not (u64= (u64-shr (u64-or (u64 prev-tot) new-tot) 60) 0)))
+          (error "os-net-tcp-srv-wire-ring-commit!: counter bounds or 61-bit overflow")
+          (let* ((new-rcv (u64-and (u64+ (u64 (i64-vec-ref st 3)) (u64 (fx+ plen is-fin))) 4294967295))
+                 (raw-w (if (fx> cap-eff rx-used0) (fx- cap-eff rx-used0) 0))
+                 (new-rwnd (if (fx> raw-w 65535) 65535 raw-w))
+                 ((st1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set st 3 (u64->i64 new-rcv))
+                                                           5 new-rwnd) 15 (u64->i64 new-tot))))
+            (if (fx= is-fin 1) (i64-vec-set st1 0 (sa/SRV-CLOSE-WAIT)) st1))))))
+
+  ;; Write the full IPv4 (20 B) or IPv6 (40 B) + 20-byte TCP ACK header using the slot's actual local/peer IPs,
+  ;; enforcing live tx-ok authority and buffer/header-length bounds fail-closed.
+  (def os-net-tcp-srv-wire-ring-emit-ack! ((tx !u8-vec) (ip-hlen i64) (st &i64-vec)) -> !u8-vec
+    (if (or (fx< (len st) 25) (fx> (fx+ ip-hlen 20) (len tx)))
+      (error "os-net-tcp-srv-wire-ring-emit-ack!: unauthorized, family mismatch, or tx buffer too small")
+      (let* ((auth-bad (u64-or (u64-shr (u64- (u64 (i64-vec-ref st 0)) 1) 3)
+                               (u64-or (u64-or (u64-xor (u64 (i64-vec-ref st 10)) 1) (u64-xor (u64 (i64-vec-ref st 11)) 1))
+                                       (u64-or (u64-xor (u64 (i64-vec-ref st 12)) 1)
+                                               (u64-or (u64-xor (u64 (i64-vec-ref st 13)) 1) (u64 (i64-vec-ref st 14)))))))
+             (ip-ver (i64-vec-ref st 16)))
+        (if (not (u64= auth-bad 0))
+          (error "os-net-tcp-srv-wire-ring-emit-ack!: unauthorized, family mismatch, or tx buffer too small")
+          (let* ((ports (u64-or (u64-shr (u64-bswap (u64 (i64-vec-ref st 8))) 48)
+                                (u64-shl (u64-shr (u64-bswap (u64 (i64-vec-ref st 9))) 48) 16)))
+                 (sn (u64-shr (u64-bswap (u64 (i64-vec-ref st 2))) 32))
+                 (rn (u64-shr (u64-bswap (u64 (i64-vec-ref st 3))) 32))
+                 (flw (u64-or 4176 (u64-shl (u64-shr (u64-bswap (u64 (i64-vec-ref st 5))) 48) 16))))
+            (cond
+              ((and (fx= ip-hlen 20) (fx= ip-ver 4))
+               (let* ((w1 (u64-or 1600 (u64-shl (u64-and (u64 (i64-vec-ref st 17)) 4294967295) 32)))
+                      (w2 (u64-or (u64-and (u64 (i64-vec-ref st 21)) 4294967295) (u64-shl ports 32)))
+                      (w3 (u64-or sn (u64-shl rn 32))))
+                 (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-set-u64 tx 0 (u64 671088709)) 8 w1) 16 w2) 24 w3) 32 flw)))
+              ((and (fx= ip-hlen 40) (fx= ip-ver 6))
+               (let* ((w0 (u64-or 96 (u64-shl 1074140160 32)))
+                      (w1 (u64-or (u64-and (u64 (i64-vec-ref st 17)) 4294967295) (u64-shl (u64-and (u64 (i64-vec-ref st 18)) 4294967295) 32)))
+                      (w2 (u64-or (u64-and (u64 (i64-vec-ref st 19)) 4294967295) (u64-shl (u64-and (u64 (i64-vec-ref st 20)) 4294967295) 32)))
+                      (w3 (u64-or (u64-and (u64 (i64-vec-ref st 21)) 4294967295) (u64-shl (u64-and (u64 (i64-vec-ref st 22)) 4294967295) 32)))
+                      (w4 (u64-or (u64-and (u64 (i64-vec-ref st 23)) 4294967295) (u64-shl (u64-and (u64 (i64-vec-ref st 24)) 4294967295) 32)))
+                      (w5 (u64-or ports (u64-shl sn 32))) (w6 (u64-or rn (u64-shl flw 32))))
+                 (u8-vec-set-u32 (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-set-u64 tx 0 w0) 8 w1) 16 w2) 24 w3) 32 w4) 40 w5) 48 w6) 56 0)))
+              (t (error "os-net-tcp-srv-wire-ring-emit-ack!: unauthorized, family mismatch, or tx buffer too small")))))))))

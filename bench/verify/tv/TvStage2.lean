@@ -140,15 +140,11 @@ def buildMirBlkMap : List MirBlk → NatMap MirBlk
 
 theorem buildMirBlkMap_find? (blks : List MirBlk) (bid : BlockId) :
     (buildMirBlkMap blks).find? bid = blks.find? (fun b => b.blkId == bid) := by
-  induction blks with
-  | nil => rfl
-  | cons b rest ih =>
-      simp only [buildMirBlkMap, NatMap.find?_insert, List.find?_cons]
-      by_cases h : bid = b.blkId
+  induction blks with | nil => rfl | cons b rest ih =>
+      simp only [buildMirBlkMap, NatMap.find?_insert, List.find?_cons]; by_cases h : bid = b.blkId
       · subst h; simp
       · have h1 : (bid == b.blkId) = false := beq_false_of_ne h
-        have h2 : (b.blkId == bid) = false := beq_false_of_ne (Ne.symm h)
-        simp [h1, h2, ih]
+        have h2 : (b.blkId == bid) = false := beq_false_of_ne (Ne.symm h); simp [h1, h2, ih]
 
 /-- Registers preserved across a direct or runtime call (`bl` on AArch64 clobbers LR `x30`!). -/
 def abiCallPreserved (abi : TargetAbi) : List RegId :=
@@ -796,15 +792,11 @@ def buildMirCutMap : List Stage2CutSpec → NatMap Stage2CutSpec
 
 theorem buildMirCutMap_find? (cuts : List Stage2CutSpec) (mid : BlockId) :
     (buildMirCutMap cuts).find? mid = cuts.find? (fun c => c.mirCut == mid) := by
-  induction cuts with
-  | nil => rfl
-  | cons c rest ih =>
-      simp only [buildMirCutMap, NatMap.find?_insert, List.find?_cons]
-      by_cases h : mid = c.mirCut
+  induction cuts with | nil => rfl | cons c rest ih =>
+      simp only [buildMirCutMap, NatMap.find?_insert, List.find?_cons]; by_cases h : mid = c.mirCut
       · subst h; simp
       · have h1 : (mid == c.mirCut) = false := beq_false_of_ne h
-        have h2 : (c.mirCut == mid) = false := beq_false_of_ne (Ne.symm h)
-        simp [h1, h2, ih]
+        have h2 : (c.mirCut == mid) = false := beq_false_of_ne (Ne.symm h); simp [h1, h2, ih]
 
 /-- Symbolic caller-saved register clobber across calls (keeps ONLY `abiCallPreserved abi`, clobbering AArch64 `x30`!). -/
 def symClobberCallerRegs (abi : TargetAbi) (rm : NatMap SymExpr) : NatMap SymExpr :=
@@ -1155,8 +1147,7 @@ private theorem symMirFlagCond_eval (abi : TargetAbi) (slots effEnv : Nat → Op
     evalSym slots effEnv (symMirFlagCond abi facts condOp ea eb isTest) = some (evalMirFlagCond abi condOp va vb isTest) := by
   unfold symMirFlagCond evalMirFlagCond
   by_cases h : (abi.name == "aarch64" && isTest) = true
-  · simp only [h, ite_true]
-    cases condOp <;> try rfl
+  . simp only [h, ite_true]; cases condOp <;> try rfl
     all_goals exact evalSym_normBinFacts slots effEnv facts hfa _ ea eb va vb ha hb
   · simp only [h, Bool.false_eq_true, ite_false]
     exact evalSym_normBinFacts slots effEnv facts hfa condOp ea eb va vb ha hb
@@ -1166,11 +1157,9 @@ private theorem symMirFlagCond_fresh (abi : TargetAbi) (k : Nat) (facts : List S
     FreshEffs k (symMirFlagCond abi facts condOp ea eb isTest) := by
   unfold symMirFlagCond
   by_cases h : (abi.name == "aarch64" && isTest) = true
-  · simp only [h, ite_true]
-    cases condOp <;> try trivial
+  . simp only [h, ite_true]; cases condOp <;> try trivial
     all_goals exact normBinFacts_fresh k facts _ ea eb ha hb
-  · simp only [h, Bool.false_eq_true, ite_false]
-    exact normBinFacts_fresh k facts condOp ea eb ha hb
+  . simp only [h, Bool.false_eq_true, ite_false]; exact normBinFacts_fresh k facts condOp ea eb ha hb
 
 /-- O(C log C) `NatMap`-backed bijectivity check via `varsDistinct`. -/
 def s2CutsBijective (cuts : List Stage2CutSpec) : Bool :=
@@ -1184,19 +1173,14 @@ private theorem s2CutsBijective_cons (c : Stage2CutSpec) (rest : List Stage2CutS
   obtain ⟨hm, hd2⟩ := varsDistinct_cons c.mirCut (rest.map (·.mirCut)) h.2
   refine ⟨?_, hd1, hd2⟩
   clear h hd1 hd2
-  induction rest with
-  | nil => rfl
-  | cons q qs ih =>
+  induction rest with | nil => rfl | cons q qs ih =>
       simp only [List.map_cons, List.contains_cons, Bool.or_eq_false_iff] at ha hm
-      simp only [List.any_cons, Bool.or_eq_false_iff]
-      have h1 : (q.airCut == c.airCut) = false := by
+      simp only [List.any_cons, Bool.or_eq_false_iff]; have h1 : (q.airCut == c.airCut) = false := by
         cases hqa : (q.airCut == c.airCut) with
-        | false => rfl
-        | true => have heq := beq_iff_eq.mp hqa; rw [heq] at ha; simp at ha
+        | false => rfl | true => have heq := beq_iff_eq.mp hqa; rw [heq] at ha; simp at ha
       have h2 : (q.mirCut == c.mirCut) = false := by
         cases hqm : (q.mirCut == c.mirCut) with
-        | false => rfl
-        | true => have heq := beq_iff_eq.mp hqm; rw [heq] at hm; simp at hm
+        | false => rfl | true => have heq := beq_iff_eq.mp hqm; rw [heq] at hm; simp at hm
       exact ⟨⟨h1, h2⟩, ih ha.2 hm.2⟩
 
 def resolveFnS2WitFast (witMap : TvStrMap Stage2FnWitness) (fL : AirFn) (fM : MirFn) : List Stage2CutSpec × Nat :=
@@ -1320,12 +1304,9 @@ private theorem checkModMirRefinesFast_eq (optMod : AirMod) (abi : TargetAbi) (w
     checkModMirRefinesFast optMod abi (buildAirFnMap optMod.funcs)
       (TvStrMap.ofList (wit.fnWits.reverse.map (fun w => (w.fnName, w)))) fsL fsM =
     checkModMirRefines optMod abi wit fsL fsM := by
-  induction fsL generalizing fsM with
-  | nil => cases fsM <;> rfl
-  | cons fL rL ih =>
+  induction fsL generalizing fsM with | nil => cases fsM <;> rfl | cons fL rL ih =>
       cases fsM with
-      | nil => rfl
-      | cons fM rM => simp only [checkModMirRefinesFast, checkModMirRefines, checkMirFnRefines, ih]
+      | nil => rfl | cons fM rM => simp only [checkModMirRefinesFast, checkModMirRefines, checkMirFnRefines, ih]
 
 /-- Top-level Stage 2 Translation Validation Checker (`AIR-L -> Physical MIR`), O(F log F) indexed! -/
 def checkStage2Mod (optMod : AirMod) (mirMod : MirMod) (abi : TargetAbi) (wit : Stage2Witness) : Bool :=
@@ -1349,133 +1330,20 @@ theorem evalMir_mono_aux (abi : TargetAbi) (mod : MirMod) :
         evalMirFnSt abi mod fnName args ast fuel = .done o →
         evalMirFnSt abi mod fnName args ast fuel' = .done o) := by
   intro fuel
-  induction fuel with
-  | zero =>
-      have hI : ∀ fn insts term st o fuel',
-          0 ≤ fuel' →
-          evalMirInsts abi mod fn insts term st 0 = .done o →
+  induction fuel using Nat.strongRecOn with | ind F ihFuel =>
+      have hI : forall fn insts term st o fuel',
+          F <= fuel' ->
+          evalMirInsts abi mod fn insts term st F = .done o ->
           evalMirInsts abi mod fn insts term st fuel' = .done o := by
         intro fn insts
         induction insts with
         | nil =>
-            intro term st o fuel' _ h
-            cases term with
-            | ret _ | trap _ => simpa [evalMirInsts] using h
-            | jmp _ _ | jcc _ _ _ | tailcall _ _ => simp [evalMirInsts] at h
-        | cons ins rest ih =>
-            intro term st o fuel' hle h
-            cases ins with
-            | movReg d s =>
-                simp only [evalMirInsts] at h ⊢
-                cases hr : st.regs s <;> simp only [hr] at h ⊢
-                · exact h
-                · exact ih term _ o fuel' hle h
-            | movImm d imm cl => simp only [evalMirInsts] at h ⊢; exact ih term _ o fuel' hle h
-            | parCopy ms =>
-                simp only [evalMirInsts] at h ⊢
-                cases hp : execParCopy st.regs ms <;> simp only [hp] at h ⊢
-                · exact h
-                · exact ih term _ o fuel' hle h
-            | aluBin op d a b cl =>
-                simp only [evalMirInsts] at h ⊢
-                cases ha : st.regs a <;> cases hb : st.regs b <;> simp only [ha, hb] at h ⊢
-                all_goals first | exact h | exact ih term _ o fuel' hle h
-            | aluImm op d a imm cl =>
-                simp only [evalMirInsts] at h ⊢
-                cases ha : st.regs a <;> simp only [ha] at h ⊢
-                · exact h
-                · exact ih term _ o fuel' hle h
-            | aluUn op d a cl =>
-                simp only [evalMirInsts] at h ⊢
-                cases ha : st.regs a <;> simp only [ha] at h ⊢
-                · exact h
-                · exact ih term _ o fuel' hle h
-            | select d c t f0 | madd d c t f0 | msub d c t f0 =>
-                simp only [evalMirInsts] at h ⊢
-                cases ha : st.regs c <;> cases hb : st.regs t <;> cases hc : st.regs f0 <;> simp only [ha, hb, hc] at h ⊢
-                all_goals first | exact h | exact ih term _ o fuel' hle h
-            | lea d b off | loadMem d b off _ | cmpImm b off | testImm b off | spill _ b | printReg b | allocReg d b =>
-                simp only [evalMirInsts] at h ⊢
-                cases hb : st.regs b <;> simp only [hb] at h ⊢
-                · exact h
-                · exact ih term _ o fuel' hle h
-            | cmpReg a b | testReg a b | loadMemX _ a b _ _ _ | storeMem a _ b _ | reuseReg _ a b =>
-                simp only [evalMirInsts] at h ⊢
-                cases ha : st.regs a <;> cases hb : st.regs b <;> simp only [ha, hb] at h ⊢
-                all_goals first | exact h | exact ih term _ o fuel' hle h
-            | divS d a b | remS d a b | checkBoundsReg d a b =>
-                simp only [evalMirInsts] at h ⊢
-                cases ha : st.regs a <;> cases hb : st.regs b <;> simp only [ha, hb] at h ⊢
-                all_goals try exact h
-                split at h <;> split <;> try contradiction
-                · exact h
-                · exact ih term _ o fuel' hle h
-            | reload d sl =>
-                simp only [evalMirInsts] at h ⊢
-                cases hs : st.slots sl <;> simp only [hs] at h ⊢
-                · exact h
-                · exact ih term _ o fuel' hle h
-            | tcStore off w src =>
-                simp only [evalMirInsts] at h ⊢
-                cases hs : st.regs src <;> simp only [hs] at h ⊢
-                · exact h
-                · split at h <;> split <;> try contradiction
-                  · exact ih term _ o fuel' hle h
-                  · exact h
-            | callDirect _ _ _ => simp only [evalMirInsts] at h; contradiction
-            | callRt sym argRegs retReg =>
-                simp only [evalMirInsts] at h ⊢
-                cases ha : evalRegList st.regs argRegs <;> simp only [ha] at h ⊢
-                · exact h
-                · exact ih term _ o fuel' hle h
-            | gcSafepoint ls rels =>
-                simp only [evalMirInsts] at h ⊢
-                cases hs : execSafepoint st.regs st.slots ls rels <;> simp only [hs] at h ⊢
-                · exact h
-                · exact ih term _ o fuel' hle h
-            | checkTagReg d v tag =>
-                simp only [evalMirInsts] at h ⊢
-                cases hv : st.regs v <;> simp only [hv] at h ⊢
-                · exact h
-                · split at h <;> split <;> try contradiction
-                  · exact h
-                  · exact ih term _ o fuel' hle h
-            | clobberFlags => simp only [evalMirInsts] at h ⊢; exact ih term _ o fuel' hle h
-            | clobberReg _ _ => simp only [evalMirInsts] at h ⊢; exact ih term _ o fuel' hle h
-            | nop => simp only [evalMirInsts] at h ⊢; exact ih term st o fuel' hle h
-      refine ⟨hI, ?_⟩
-      intro fnName args ast o fuel' hle h
-      simp only [evalMirFnSt] at h ⊢
-      cases hf : findMirFn? mod fnName with
-      | none => simp only [hf] at h ⊢; exact h
-      | some fn =>
-          simp only [hf] at h ⊢
-          cases hb : fn.blks with
-          | nil => simp only [hb] at h ⊢; exact h
-          | cons entry _ =>
-              simp only [hb] at h ⊢
-              cases hr : regBindList emptyRegs fn.paramRegs args with
-              | none => simp only [hr] at h ⊢; exact h
-              | some regs0 => simp only [hr] at h ⊢; exact hI fn entry.insts entry.term _ o fuel' hle h
-  | succ f ihf =>
-      obtain ⟨ihI, ihF⟩ := ihf
-      have hI : ∀ fn insts term st o fuel',
-          f + 1 ≤ fuel' →
-          evalMirInsts abi mod fn insts term st (f + 1) = .done o →
-          evalMirInsts abi mod fn insts term st fuel' = .done o := by
-        intro fn insts
-        induction insts with
-        | nil =>
-            intro term st o fuel' hle h
-            cases fuel' with
-            | zero => omega
-            | succ f' =>
-                have hle' := Nat.le_of_succ_le_succ hle
-                cases term with
-                | ret _ | trap _ => simpa [evalMirInsts] using h
-                | jmp tgt argRegs =>
-                    simp only [evalMirInsts] at h ⊢
-                    cases hb : findMirBlk? fn tgt <;> simp only [hb] at h ⊢
+            intro term st o fuel' hle h; rcases F with _ | f
+            . cases term <;> simp only [evalMirInsts] at h |- <;> first | exact h | cases h
+            cases ihFuel f (Nat.lt_succ_self f); rename_i ihI ihF; cases fuel' with | zero => omega | succ f' =>
+                have hle' := Nat.le_of_succ_le_succ hle; cases term with
+                | ret _ | trap _ => simpa [evalMirInsts] using h | jmp tgt argRegs =>
+                    simp only [evalMirInsts] at h |-; cases hb : findMirBlk? fn tgt <;> simp only [hb] at h |-
                     · exact h
                     · cases he : (argRegs.isEmpty && _) <;> simp only [he, ite_true, Bool.false_eq_true, ite_false] at h ⊢
                       · cases hr : (evalRegList st.regs argRegs >>= regBindList st.regs _) <;> simp only [hr] at h ⊢
@@ -1483,29 +1351,23 @@ theorem evalMir_mono_aux (abi : TargetAbi) (mod : MirMod) :
                         · exact ihI fn _ _ _ o f' hle' h
                       · exact ihI fn _ _ _ o f' hle' h
                 | jcc condOp tb fb =>
-                    simp only [evalMirInsts] at h ⊢
-                    cases hfl : st.flags <;> simp only [hfl] at h ⊢
+                    simp only [evalMirInsts] at h |-; cases hfl : st.flags <;> simp only [hfl] at h |-
                     · exact h
                     · cases hb : findMirBlk? fn _ <;> simp only [hb] at h ⊢
                       · exact h
                       · exact ihI fn _ _ _ o f' hle' h
                 | tailcall callee argRegs =>
-                    simp only [evalMirInsts] at h ⊢
-                    cases ha : evalRegList st.regs argRegs <;> simp only [ha] at h ⊢
+                    simp only [evalMirInsts] at h |-; cases ha : evalRegList st.regs argRegs <;> simp only [ha] at h |-
                     · exact h
                     · exact ihF callee _ st.ast o f' hle' h
         | cons ins rest ih =>
-            intro term st o fuel' hle h
-            cases ins with
+            intro term st o fuel' hle h; cases ins with
             | movReg d s =>
-                simp only [evalMirInsts] at h ⊢
-                cases hr : st.regs s <;> simp only [hr] at h ⊢
+                simp only [evalMirInsts] at h |-; cases hr : st.regs s <;> simp only [hr] at h |-
                 · exact h
                 · exact ih term _ o fuel' hle h
-            | movImm d imm cl => simp only [evalMirInsts] at h ⊢; exact ih term _ o fuel' hle h
-            | parCopy ms =>
-                simp only [evalMirInsts] at h ⊢
-                cases hp : execParCopy st.regs ms <;> simp only [hp] at h ⊢
+            | movImm d imm cl => simp only [evalMirInsts] at h |-; exact ih term _ o fuel' hle h | parCopy ms =>
+                simp only [evalMirInsts] at h |-; cases hp : execParCopy st.regs ms <;> simp only [hp] at h |-
                 · exact h
                 · exact ih term _ o fuel' hle h
             | aluBin op d a b cl =>
@@ -1513,13 +1375,11 @@ theorem evalMir_mono_aux (abi : TargetAbi) (mod : MirMod) :
                 cases ha : st.regs a <;> cases hb : st.regs b <;> simp only [ha, hb] at h ⊢
                 all_goals first | exact h | exact ih term _ o fuel' hle h
             | aluImm op d a imm cl =>
-                simp only [evalMirInsts] at h ⊢
-                cases ha : st.regs a <;> simp only [ha] at h ⊢
+                simp only [evalMirInsts] at h |-; cases ha : st.regs a <;> simp only [ha] at h |-
                 · exact h
                 · exact ih term _ o fuel' hle h
             | aluUn op d a cl =>
-                simp only [evalMirInsts] at h ⊢
-                cases ha : st.regs a <;> simp only [ha] at h ⊢
+                simp only [evalMirInsts] at h |-; cases ha : st.regs a <;> simp only [ha] at h |-
                 · exact h
                 · exact ih term _ o fuel' hle h
             | select d c t f0 | madd d c t f0 | msub d c t f0 =>
@@ -1527,8 +1387,7 @@ theorem evalMir_mono_aux (abi : TargetAbi) (mod : MirMod) :
                 cases ha : st.regs c <;> cases hb : st.regs t <;> cases hc : st.regs f0 <;> simp only [ha, hb, hc] at h ⊢
                 all_goals first | exact h | exact ih term _ o fuel' hle h
             | lea d b off | loadMem d b off _ | cmpImm b off | testImm b off | spill _ b | printReg b | allocReg d b =>
-                simp only [evalMirInsts] at h ⊢
-                cases hb : st.regs b <;> simp only [hb] at h ⊢
+                simp only [evalMirInsts] at h |-; cases hb : st.regs b <;> simp only [hb] at h |-
                 · exact h
                 · exact ih term _ o fuel' hle h
             | cmpReg a b | testReg a b | loadMemX _ a b _ _ _ | storeMem a _ b _ | reuseReg _ a b =>
@@ -1537,50 +1396,35 @@ theorem evalMir_mono_aux (abi : TargetAbi) (mod : MirMod) :
                 all_goals first | exact h | exact ih term _ o fuel' hle h
             | divS d a b | remS d a b | checkBoundsReg d a b =>
                 simp only [evalMirInsts] at h ⊢
-                cases ha : st.regs a <;> cases hb : st.regs b <;> simp only [ha, hb] at h ⊢
-                all_goals try exact h
+                cases ha : st.regs a <;> cases hb : st.regs b <;> simp only [ha, hb] at h |-; all_goals try exact h
                 split at h <;> split <;> try contradiction
                 · exact h
                 · exact ih term _ o fuel' hle h
             | reload d sl =>
-                simp only [evalMirInsts] at h ⊢
-                cases hs : st.slots sl <;> simp only [hs] at h ⊢
+                simp only [evalMirInsts] at h |-; cases hs : st.slots sl <;> simp only [hs] at h |-
                 · exact h
                 · exact ih term _ o fuel' hle h
             | tcStore off w src =>
-                simp only [evalMirInsts] at h ⊢
-                cases hs : st.regs src <;> simp only [hs] at h ⊢
+                simp only [evalMirInsts] at h |-; cases hs : st.regs src <;> simp only [hs] at h |-
                 · exact h
                 · split at h <;> split <;> try contradiction
                   · exact ih term _ o fuel' hle h
                   · exact h
             | callDirect callee argRegs retReg =>
-                cases fuel' with
-                | zero => omega
-                | succ f' =>
-                    have hle' := Nat.le_of_succ_le_succ hle
-                    simp only [evalMirInsts] at h ⊢
+                rcases F with _ | f
+                . simp only [evalMirInsts] at h; contradiction
+                cases ihFuel f (Nat.lt_succ_self f); rename_i ihI ihF; cases fuel' with | zero => omega | succ f' =>
+                    have hle' := Nat.le_of_succ_le_succ hle; simp only [evalMirInsts] at h |-
                     cases ha : evalRegList st.regs argRegs with
-                    | none => simp only [ha] at h ⊢; exact h
-                    | some argVals =>
-                        simp only [ha] at h ⊢
-                        cases hc : evalMirFnSt abi mod callee argVals st.ast f with
-                        | timeout => simp only [hc] at h; contradiction
-                        | done co =>
-                            simp only [hc] at h
-                            rw [ihF callee argVals st.ast co f' hle' hc]
-                            cases co with
-                            | ub | trap _ _ => exact h
-                            | ret rvs tr' =>
-                                cases rvs with
-                                | nil => exact h
-                                | cons rv rt =>
-                                    cases rt with
-                                    | nil => exact ihI fn rest term _ o f' hle' h
-                                    | cons _ _ => exact h
+                    | none => simp only [ha] at h |-; exact h | some argVals =>
+                        simp only [ha] at h |-; cases hc : evalMirFnSt abi mod callee argVals st.ast f with
+                        | timeout => simp only [hc] at h; contradiction | done co =>
+                            simp only [hc] at h; rw [ihF callee argVals st.ast co f' hle' hc]; cases co with
+                            | ub | trap _ _ => exact h | ret rvs tr' =>
+                                cases rvs with | nil => exact h | cons rv rt =>
+                                    cases rt with | nil => exact ihI fn rest term _ o f' hle' h | cons _ _ => exact h
             | callRt sym argRegs retReg =>
-                simp only [evalMirInsts] at h ⊢
-                cases ha : evalRegList st.regs argRegs <;> simp only [ha] at h ⊢
+                simp only [evalMirInsts] at h |-; cases ha : evalRegList st.regs argRegs <;> simp only [ha] at h |-
                 · exact h
                 · exact ih term _ o fuel' hle h
             | gcSafepoint ls rels =>
@@ -1589,8 +1433,7 @@ theorem evalMir_mono_aux (abi : TargetAbi) (mod : MirMod) :
                 · exact h
                 · exact ih term _ o fuel' hle h
             | checkTagReg d v tag =>
-                simp only [evalMirInsts] at h ⊢
-                cases hv : st.regs v <;> simp only [hv] at h ⊢
+                simp only [evalMirInsts] at h |-; cases hv : st.regs v <;> simp only [hv] at h |-
                 · exact h
                 · split at h <;> split <;> try contradiction
                   · exact h
@@ -1598,18 +1441,11 @@ theorem evalMir_mono_aux (abi : TargetAbi) (mod : MirMod) :
             | clobberFlags => simp only [evalMirInsts] at h ⊢; exact ih term _ o fuel' hle h
             | clobberReg _ _ => simp only [evalMirInsts] at h ⊢; exact ih term _ o fuel' hle h
             | nop => simp only [evalMirInsts] at h ⊢; exact ih term st o fuel' hle h
-      refine ⟨hI, ?_⟩
-      intro fnName args ast o fuel' hle h
-      simp only [evalMirFnSt] at h ⊢
-      cases hf : findMirFn? mod fnName with
-      | none => simp only [hf] at h ⊢; exact h
-      | some fn =>
-          simp only [hf] at h ⊢
-          cases hb : fn.blks with
-          | nil => simp only [hb] at h ⊢; exact h
-          | cons entry _ =>
-              simp only [hb] at h ⊢
-              cases hr : regBindList emptyRegs fn.paramRegs args with
+      refine (.intro hI ?_); intro fnName args ast o fuel' hle h
+      simp only [evalMirFnSt] at h |-; cases hf : findMirFn? mod fnName with
+      | none => simp only [hf] at h |-; exact h | some fn =>
+          simp only [hf] at h |-; cases hb : fn.blks with | nil => simp only [hb] at h |-; exact h | cons entry _ =>
+              simp only [hb] at h |-; cases hr : regBindList emptyRegs fn.paramRegs args with
               | none => simp only [hr] at h ⊢; exact h
               | some regs0 => simp only [hr] at h ⊢; exact hI fn entry.insts entry.term _ o fuel' hle h
 
@@ -1653,21 +1489,13 @@ private theorem regAgrees_clobberCaller (abi : TargetAbi) (slots effEnv : Nat �
       ∀ r e, (cs.foldl (fun a k => match rm.find? k with | some x => a.insert k x | none => a) acc).find? r = some e →
         (abiCallPreserved abi).contains r = true ∧ rm.find? r = some e := by
     intro cs
-    induction cs with
-    | nil => intro acc hacc _ r e hf; exact hacc r e hf
-    | cons c rest ih =>
-        intro acc hacc hsub r e hf
-        simp only [List.foldl_cons] at hf
-        apply ih _ _ (fun x hx => hsub x (List.Mem.tail c hx)) r e hf
-        intro u eu hfu
-        cases hrmc : rm.find? c with
-        | none => simp only [hrmc] at hfu; exact hacc u eu hfu
-        | some ec =>
-            simp only [hrmc, NatMap.find?_insert] at hfu
-            by_cases huc : u == c
+    induction cs with | nil => intro acc hacc _ r e hf; exact hacc r e hf | cons c rest ih =>
+        intro acc hacc hsub r e hf; simp only [List.foldl_cons] at hf
+        apply ih _ _ (fun x hx => hsub x (List.Mem.tail c hx)) r e hf; intro u eu hfu; cases hrmc : rm.find? c with
+        | none => simp only [hrmc] at hfu; exact hacc u eu hfu | some ec =>
+            simp only [hrmc, NatMap.find?_insert] at hfu; by_cases huc : u == c
             · simp only [huc, ite_true, Option.some.injEq] at hfu; subst hfu
-              have huEq : u = c := beq_iff_eq.mp huc; subst huEq
-              exact ⟨hsub u (List.Mem.head rest), hrmc⟩
+              have huEq : u = c := beq_iff_eq.mp huc; subst huEq; exact (.intro (hsub u (List.Mem.head rest)) hrmc)
             · simp only [huc, Bool.false_eq_true, ite_false] at hfu; exact hacc u eu hfu
   intro r e hf
   obtain ⟨hcs, hrm⟩ := hgo (abiCallPreserved abi) .empty (fun _ _ h => by cases h) (fun x hx => List.contains_iff_mem.mpr hx) r e hf
@@ -1680,15 +1508,9 @@ private theorem mapFresh_clobberCaller (abi : TargetAbi) (k : Nat) (rm : NatMap 
       MapFresh k acc →
       MapFresh k (cs.foldl (fun a r => match rm.find? r with | some x => a.insert r x | none => a) acc) := by
     intro cs
-    induction cs with
-    | nil => intro acc hacc; exact hacc
-    | cons c rest ih =>
-        intro acc hacc
-        simp only [List.foldl_cons]
-        apply ih
-        cases hrmc : rm.find? c with
-        | none => exact hacc
-        | some ec => exact mapFresh_insert k acc hacc c ec (hfr c ec hrmc)
+    induction cs with | nil => intro acc hacc; exact hacc | cons c rest ih =>
+        intro acc hacc; simp only [List.foldl_cons]; apply ih; cases hrmc : rm.find? c with
+        | none => exact hacc | some ec => exact mapFresh_insert k acc hacc c ec (hfr c ec hrmc)
   exact hgo (abiCallPreserved abi) .empty (fun _ _ h => by cases h)
 
 private theorem evalSym_normSelect_s2 (slots effEnv : Nat → Option Int64) (c t f : SymExpr)
@@ -1707,17 +1529,10 @@ private theorem normSelect_fresh_s2 (nextEff : Nat) (c t f : SymExpr)
 private theorem execParCopy_keep (moves : List (RegId × RegId)) :
     ∀ (r0 r1 : RegId → Option Int64) (u : RegId),
       execParCopy r0 moves = some r1 → (moves.map Prod.fst).contains u = false → r1 u = r0 u := by
-  induction moves with
-  | nil => intro r0 r1 u h _; simp [execParCopy] at h; subst h; rfl
-  | cons p rest ih =>
-      intro r0 r1 u h hnot
-      simp only [List.map_cons, List.contains_cons, Bool.or_eq_false_iff] at hnot
-      simp only [execParCopy] at h
-      cases hs : r0 p.2 with
-      | none => simp [hs] at h
-      | some v =>
-          simp only [hs] at h
-          rw [ih (regSet r0 p.1 v) r1 u h hnot.2]
+  induction moves with | nil => intro r0 r1 u h _; simp [execParCopy] at h; subst h; rfl | cons p rest ih =>
+      intro r0 r1 u h hnot; simp only [List.map_cons, List.contains_cons, Bool.or_eq_false_iff] at hnot
+      simp only [execParCopy] at h; cases hs : r0 p.2 with | none => simp [hs] at h | some v =>
+          simp only [hs] at h; rw [ih (regSet r0 p.1 v) r1 u h hnot.2]
           simp only [regSet, hnot.1, Bool.false_eq_true, ite_false]
 
 /-- Slot environment mapping parameter indices `< calleeSeedBase` to `args[i]?` and caller callee-saved slots
@@ -1731,13 +1546,10 @@ private theorem initSymMap_slot_lt (ps : List VarId) (k : VarId) (e : SymExpr)
       (∀ u x, acc.find? u = some x → ∃ i, i < idx ∧ x = .slot i) →
       (initSymMap.go idx acc qs).find? k = some e → ∃ i, i < idx + qs.length ∧ e = .slot i := by
     intro idx acc qs
-    induction qs generalizing idx acc with
-    | nil => intro hacc h; simpa using hacc k e h
-    | cons p rest ih =>
+    induction qs generalizing idx acc with | nil => intro hacc h; simpa using hacc k e h | cons p rest ih =>
         intro hacc h; simp only [initSymMap.go] at h
         have h1 : ∀ u x, (acc.insert p (.slot idx)).find? u = some x → ∃ i, i < idx + 1 ∧ x = .slot i := by
-          intro u x hu; rw [NatMap.find?_insert] at hu
-          cases hup : (u == p) with
+          intro u x hu; rw [NatMap.find?_insert] at hu; cases hup : (u == p) with
           | true => simp only [hup, ite_true, Option.some.injEq] at hu; subst hu; exact ⟨idx, Nat.lt_succ_self idx, rfl⟩
           | false =>
               simp only [hup, Bool.false_eq_true, ite_false] at hu
@@ -1773,13 +1585,9 @@ private theorem initMirEntrySymMap_fresh (saved params : List RegId) :
   have hgo : ∀ (ss : List RegId) (acc : NatMap SymExpr),
       MapFresh 0 acc → MapFresh 0 (ss.foldl (fun a r => if params.contains r then a else a.insert r (.slot (calleeSeedBase + r))) acc) := by
     intro ss
-    induction ss with
-    | nil => intro acc hacc; exact hacc
-    | cons s rest ih =>
-        intro acc hacc; simp only [List.foldl_cons]; apply ih
-        cases hp : params.contains s with
-        | true => simp only [ite_true]; exact hacc
-        | false =>
+    induction ss with | nil => intro acc hacc; exact hacc | cons s rest ih =>
+        intro acc hacc; simp only [List.foldl_cons]; apply ih; cases hp : params.contains s with
+        | true => simp only [ite_true]; exact hacc | false =>
             simp only [Bool.false_eq_true, ite_false]
             exact mapFresh_insert 0 acc hacc s (.slot (calleeSeedBase + s)) trivial
   exact hgo saved (initSymMap params) (initSymMap_fresh params)
@@ -1805,16 +1613,10 @@ private theorem initMirEntrySymMap_agrees (saved params : List RegId) (args : Li
         (ss.foldl (fun a r => if params.contains r then a else a.insert r (.slot (calleeSeedBase + r))) acc)
         (seedCalleeRegsWith callerVals saved params regs0) := by
     intro ss
-    induction ss with
-    | nil => intro acc _ hacc; exact hacc
-    | cons s rest ih =>
-        intro acc hsub hacc; simp only [List.foldl_cons]
-        apply ih _ (fun x hx => hsub x (List.Mem.tail s hx))
-        cases hp : params.contains s with
-        | true => simp only [ite_true]; exact hacc
-        | false =>
-            simp only [Bool.false_eq_true, ite_false]
-            intro r e hf; rw [NatMap.find?_insert] at hf
+    induction ss with | nil => intro acc _ hacc; exact hacc | cons s rest ih =>
+        intro acc hsub hacc; simp only [List.foldl_cons]; apply ih _ (fun x hx => hsub x (List.Mem.tail s hx))
+        cases hp : params.contains s with | true => simp only [ite_true]; exact hacc | false =>
+            simp only [Bool.false_eq_true, ite_false]; intro r e hf; rw [NatMap.find?_insert] at hf
             cases hrs : (r == s) with
             | true =>
                 simp only [hrs, ite_true, Option.some.injEq] at hf; subst hf
@@ -1833,13 +1635,10 @@ private theorem initSymMap_dom (params : List RegId) (r : RegId) (e : SymExpr)
       (∀ u, ps.contains u = true → params.contains u = true) →
       (initSymMap.go idx acc ps).find? r = some e → params.contains r = true := by
     intro idx acc ps
-    induction ps generalizing idx acc with
-    | nil => intro hacc _ h; exact hacc r e h
-    | cons p rest ih =>
+    induction ps generalizing idx acc with | nil => intro hacc _ h; exact hacc r e h | cons p rest ih =>
         intro hacc hsub h
         apply ih (idx + 1) (acc.insert p (.slot idx)) _ (fun u hu => hsub u (by simp only [List.contains_cons, hu, Bool.or_true])) h
-        intro u x hux; rw [NatMap.find?_insert] at hux
-        cases hup : (u == p) with
+        intro u x hux; rw [NatMap.find?_insert] at hux; cases hup : (u == p) with
         | true => have huEq : u = p := beq_iff_eq.mp hup; subst huEq; exact hsub u (by simp)
         | false => simp only [hup, Bool.false_eq_true, ite_false] at hux; exact hacc u x hux
   exact hgo 0 .empty params (fun _ _ h => by cases h) (fun _ h => h) hf
@@ -1864,9 +1663,7 @@ private theorem flagAgrees_stepEff (slots effEnv : Nat → Option Int64) (fl : O
     (mfl : Option (Int64 × Int64 × Bool)) (k : Nat) (v : Int64)
     (hag : FlagAgrees slots effEnv fl mfl) (hfr : FlagFresh k fl) :
     FlagAgrees slots (fun i => if i == k then some v else effEnv i) fl mfl := by
-  cases fl with
-  | none => trivial
-  | some p =>
+  cases fl with | none => trivial | some p =>
       obtain ⟨va, vb, ha, hb, hm⟩ := hag
       exact ⟨va, vb, by rw [evalSym_setEff_irrel slots effEnv k v p.1 hfr.1]; exact ha,
              by rw [evalSym_setEff_irrel slots effEnv k v p.2.1 hfr.2]; exact hb, hm⟩
@@ -1875,15 +1672,9 @@ private theorem symLookupList_reg (slots effEnv : Nat → Option Int64) (rm : Na
     (hag : RegAgrees slots effEnv rm regs) (rs : List RegId) (es : List SymExpr) (h : symLookupList rm rs = some es) :
     ∃ vs, es.mapM (evalSym slots effEnv) = some vs ∧ evalRegList regs rs = some vs := by
   induction rs generalizing es with
-  | nil => simp [symLookupList] at h; subst h; exact ⟨[], rfl, rfl⟩
-  | cons r rest ih =>
-      simp only [symLookupList] at h
-      cases hr : rm.find? r with
-      | none => simp [hr] at h
-      | some er =>
-          cases hrest : symLookupList rm rest with
-          | none => simp [hr, hrest] at h
-          | some es' =>
+  | nil => simp [symLookupList] at h; subst h; exact (.intro ([]) (.intro rfl rfl)) | cons r rest ih =>
+      simp only [symLookupList] at h; cases hr : rm.find? r with | none => simp [hr] at h | some er =>
+          cases hrest : symLookupList rm rest with | none => simp [hr, hrest] at h | some es' =>
               simp only [hr, hrest, Option.some.injEq] at h; subst h
               obtain ⟨v, hve, hvr⟩ := hag r er hr
               obtain ⟨vs, hm, hrg⟩ := ih es' hrest
@@ -1900,25 +1691,16 @@ private theorem symBindParams_reg (slots effEnv : Nat → Option Int64)
       | nil => cases vs with | nil => simp [symBindParams] at hsb; simp [regBindList] at hrb; subst hsb; subst hrb; exact hag | cons _ _ => simp [List.mapM_nil] at hm
       | cons _ _ => simp [symBindParams] at hsb
   | cons r rs ih =>
-      cases es with
-      | nil => simp [symBindParams] at hsb
-      | cons e es' =>
-          simp only [List.mapM_cons] at hm
-          cases he : evalSym slots effEnv e with
-          | none => simp [he] at hm
-          | some v =>
-              cases hms : es'.mapM (evalSym slots effEnv) with
-              | none => simp [he, hms] at hm
-              | some vs' =>
+      cases es with | nil => simp [symBindParams] at hsb | cons e es' =>
+          simp only [List.mapM_cons] at hm; cases he : evalSym slots effEnv e with | none => simp [he] at hm | some v =>
+              cases hms : es'.mapM (evalSym slots effEnv) with | none => simp [he, hms] at hm | some vs' =>
                   simp only [he, hms, Option.pure_def, Option.bind_eq_bind, Option.bind_some, Option.some.injEq] at hm
                   subst hm; simp only [symBindParams] at hsb; simp only [regBindList] at hrb
                   exact ih es' vs' (rm.insert r e) (regSet regs r v) (regAgrees_insert slots effEnv rm regs hag r e v he) hms hsb hrb
 
 private theorem regBindList_isSome_iff (r0 : RegId → Option Int64) (rs : List RegId) (vs : List Int64) :
     (regBindList r0 rs vs).isSome = (rs.length == vs.length) := by
-  induction rs generalizing vs r0 with
-  | nil => cases vs <;> rfl
-  | cons r rs ih => cases vs <;> simp [regBindList, ih]
+  induction rs generalizing vs r0 with | nil => cases vs <;> rfl | cons r rs ih => cases vs <;> simp [regBindList, ih]
 
 
 
@@ -1927,14 +1709,9 @@ private theorem symExecParCopy_sound (slots effEnv : Nat → Option Int64) (rm r
     (hag : RegAgrees slots effEnv rm regs) (hfr : MapFresh k rm) (h : symExecParCopy rm ms = some rm') :
     ∃ regs', execParCopy regs ms = some regs' ∧ RegAgrees slots effEnv rm' regs' ∧ MapFresh k rm' := by
   induction ms generalizing rm regs with
-  | nil => simp [symExecParCopy] at h; subst h; exact ⟨regs, rfl, hag, hfr⟩
-  | cons p rest ih =>
-      simp only [symExecParCopy] at h
-      cases hs : rm.find? p.2 with
-      | none => simp [hs] at h
-      | some es =>
-          simp only [hs] at h
-          obtain ⟨v, hve, hvr⟩ := hag p.2 es hs
+  | nil => simp [symExecParCopy] at h; subst h; exact (.intro regs (.intro rfl (.intro hag hfr))) | cons p rest ih =>
+      simp only [symExecParCopy] at h; cases hs : rm.find? p.2 with | none => simp [hs] at h | some es =>
+          simp only [hs] at h; cases (hag p.2 es hs); rename_i v hpat21; cases hpat21; rename_i hve hvr
           obtain ⟨regs', hex, hag', hfr'⟩ := ih (rm.insert p.1 es) (regSet regs p.1 v)
             (regAgrees_insert slots effEnv rm regs hag p.1 es v hve)
             (mapFresh_insert k rm hfr p.1 es (hfr p.2 es hs)) h
@@ -1950,10 +1727,8 @@ private theorem symExecSafepoint_sound (slots effEnv : Nat → Option Int64) (rm
   cases hls : ls.all (fun s => match sm.find? s with | some e => symExprGcSlotOk e | none => false) with
   | false => simp [hls] at h
   | true =>
-      simp only [hls, ite_true] at h
-      have hls' : ls.all (fun s => (sl s).isSome) = true := by
-        rw [List.all_eq_true] at hls ⊢
-        intro s hs; have h1 := hls s hs
+      simp only [hls, ite_true] at h; have hls' : ls.all (fun s => (sl s).isSome) = true := by
+        rw [List.all_eq_true] at hls |-; intro s hs; have h1 := hls s hs
         cases hf : sm.find? s with
         | none => simp [hf] at h1
         | some e => obtain ⟨v, _, hvs⟩ := hsag s e hf; simp [hvs]
@@ -1964,12 +1739,9 @@ private theorem symExecSafepoint_sound (slots effEnv : Nat → Option Int64) (rm
         intro rs; induction rs with
         | nil => intro r rg hag0 hfr0 hg; simp [symExecSafepoint.go] at hg; subst hg; exact ⟨rg, rfl, hag0, hfr0⟩
         | cons p rest ih =>
-            intro r rg hag0 hfr0 hg; simp only [symExecSafepoint.go] at hg
-            cases hsm : sm.find? p.2 with
-            | none => simp [hsm] at hg
-            | some es =>
-                simp only [hsm] at hg
-                obtain ⟨v, hve, hvs⟩ := hsag p.2 es hsm
+            intro r rg hag0 hfr0 hg; simp only [symExecSafepoint.go] at hg; cases hsm : sm.find? p.2 with
+            | none => simp [hsm] at hg | some es =>
+                simp only [hsm] at hg; cases (hsag p.2 es hsm); rename_i v hpat22; cases hpat22; rename_i hve hvs
                 obtain ⟨rg', hex, hag', hfr'⟩ := ih (r.insert p.1 es) (regSet rg p.1 v)
                   (regAgrees_insert slots effEnv r rg hag0 p.1 es v hve)
                   (mapFresh_insert k r hfr0 p.1 es (hsfr p.2 es hsm)) hg
@@ -2000,19 +1772,13 @@ private theorem symExecMirPureInsts_sound (abi : TargetAbi) (mod : MirMod) (fn :
   intro insts
   induction insts with
   | nil =>
-      intro rm rm' w0 w' st hrag hrfr h
-      cases h
+      intro rm rm' w0 w' st hrag hrfr h; cases h
       exact ⟨st.regs, st.flags, hrag, hrfr, fun _ _ _ => rfl, fun _ hu => hu, fun _ _ => rfl⟩
   | cons ins rest ih =>
-      intro rm rm' w0 w' st hrag hrfr h
-      cases ins with
+      intro rm rm' w0 w' st hrag hrfr h; cases ins with
       | movReg d s =>
-          dsimp only [symExecMirPureInsts] at h
-          cases hs : rm.find? s with
-          | none => rw [hs] at h; cases h
-          | some es =>
-              rw [hs] at h; dsimp only at h
-              obtain ⟨vs, hse, hsv⟩ := hrag s es hs
+          dsimp only [symExecMirPureInsts] at h; cases hs : rm.find? s with | none => rw [hs] at h; cases h | some es =>
+              rw [hs] at h; dsimp only at h; cases (hrag s es hs); rename_i vs hpat27; cases hpat27; rename_i hse hsv
               obtain ⟨regs', fl', h1, h2, h3, h4, h5⟩ := ih _ rm' (d :: w0) w' { st with regs := regSet st.regs d vs }
                 (regAgrees_insert slots effEnv rm st.regs hrag d es vs hse)
                 (mapFresh_insert nextEff rm hrfr d es (hrfr s es hs)) h
@@ -2039,14 +1805,10 @@ private theorem symExecMirPureInsts_sound (abi : TargetAbi) (mod : MirMod) (fn :
           have hnd0 : (d :: w0).contains u = false := by simp only [List.contains_cons, hne, hnu0, Bool.or_self]
           rw [h3 u hnu hnd0]; simp [regSet, hne]
       | parCopy moves =>
-          dsimp only [symExecMirPureInsts] at h
-          cases hpc : checkParCopy moves with
-          | false => rw [hpc] at h; cases h
-          | true =>
-              simp only [hpc, ite_true] at h
-              cases hrm1 : symExecParCopy rm moves with
-              | none => rw [hrm1] at h; cases h
-              | some rm1 =>
+          dsimp only [symExecMirPureInsts] at h; cases hpc : checkParCopy moves with
+          | false => rw [hpc] at h; cases h | true =>
+              simp only [hpc, ite_true] at h; cases hrm1 : symExecParCopy rm moves with
+              | none => rw [hrm1] at h; cases h | some rm1 =>
                   rw [hrm1] at h; dsimp only at h
                   obtain ⟨regs1, hex, hrag1, hrfr1⟩ := symExecParCopy_sound slots effEnv rm rm1 st.regs nextEff moves hrag hrfr hrm1
                   obtain ⟨regs', fl', h1, h2, h3, h4, h5⟩ := ih rm1 rm' (moves.map Prod.fst ++ w0) w' { st with regs := regs1 } hrag1 hrfr1 h
@@ -2059,13 +1821,8 @@ private theorem symExecMirPureInsts_sound (abi : TargetAbi) (mod : MirMod) (fn :
                   have hna : (moves.map Prod.fst ++ w0).contains u = false := by simp only [List.contains_append, hnm, hnu0, Bool.or_self]
                   rw [h3 u hnu hna]; exact execParCopy_keep moves st.regs regs1 u hex hnm
       | aluBin op d a b cl =>
-          dsimp only [symExecMirPureInsts] at h
-          cases ha : rm.find? a with
-          | none => rw [ha] at h; cases h
-          | some ea =>
-              cases hb : rm.find? b with
-              | none => rw [ha, hb] at h; cases h
-              | some eb =>
+          dsimp only [symExecMirPureInsts] at h; cases ha : rm.find? a with | none => rw [ha] at h; cases h | some ea =>
+              cases hb : rm.find? b with | none => rw [ha, hb] at h; cases h | some eb =>
                   rw [ha, hb] at h; dsimp only at h
                   obtain ⟨va, hae, hav⟩ := hrag a ea ha
                   obtain ⟨vb, hbe, hbv⟩ := hrag b eb hb
@@ -2083,12 +1840,8 @@ private theorem symExecMirPureInsts_sound (abi : TargetAbi) (mod : MirMod) (fn :
                   have hnd0 : (d :: w0).contains u = false := by simp only [List.contains_cons, hne, hnu0, Bool.or_self]
                   rw [h3 u hnu hnd0]; simp [regSet, hne]
       | aluImm op d a imm cl =>
-          dsimp only [symExecMirPureInsts] at h
-          cases ha : rm.find? a with
-          | none => rw [ha] at h; cases h
-          | some ea =>
-              rw [ha] at h; dsimp only at h
-              obtain ⟨va, hae, hav⟩ := hrag a ea ha
+          dsimp only [symExecMirPureInsts] at h; cases ha : rm.find? a with | none => rw [ha] at h; cases h | some ea =>
+              rw [ha] at h; dsimp only at h; cases (hrag a ea ha); rename_i va hpat46; cases hpat46; rename_i hae hav
               have hev := evalSym_normBinFacts slots effEnv facts hfa op ea (.const imm) va imm hae rfl
               obtain ⟨regs', fl', h1, h2, h3, h4, h5⟩ := ih _ rm' (d :: w0) w'
                 { st with regs := regSet st.regs d (evalPureBin op va imm), flags := if cl then none else st.flags }
@@ -2103,12 +1856,8 @@ private theorem symExecMirPureInsts_sound (abi : TargetAbi) (mod : MirMod) (fn :
               have hnd0 : (d :: w0).contains u = false := by simp only [List.contains_cons, hne, hnu0, Bool.or_self]
               rw [h3 u hnu hnd0]; simp [regSet, hne]
       | aluUn op d a cl =>
-          dsimp only [symExecMirPureInsts] at h
-          cases ha : rm.find? a with
-          | none => rw [ha] at h; cases h
-          | some ea =>
-              rw [ha] at h; dsimp only at h
-              obtain ⟨va, hae, hav⟩ := hrag a ea ha
+          dsimp only [symExecMirPureInsts] at h; cases ha : rm.find? a with | none => rw [ha] at h; cases h | some ea =>
+              rw [ha] at h; dsimp only at h; cases (hrag a ea ha); rename_i va hpat47; cases hpat47; rename_i hae hav
               have hev := evalSym_normUn slots effEnv op ea va hae
               obtain ⟨regs', fl', h1, h2, h3, h4, h5⟩ := ih _ rm' (d :: w0) w'
                 { st with regs := regSet st.regs d (evalPureUn op va), flags := if cl then none else st.flags }
@@ -2123,16 +1872,9 @@ private theorem symExecMirPureInsts_sound (abi : TargetAbi) (mod : MirMod) (fn :
               have hnd0 : (d :: w0).contains u = false := by simp only [List.contains_cons, hne, hnu0, Bool.or_self]
               rw [h3 u hnu hnd0]; simp [regSet, hne]
       | select d c t f0 =>
-          dsimp only [symExecMirPureInsts] at h
-          cases hc : rm.find? c with
-          | none => rw [hc] at h; cases h
-          | some ec =>
-              cases ht : rm.find? t with
-              | none => rw [hc, ht] at h; cases h
-              | some et =>
-                  cases hf : rm.find? f0 with
-                  | none => rw [hc, ht, hf] at h; cases h
-                  | some ef =>
+          dsimp only [symExecMirPureInsts] at h; cases hc : rm.find? c with | none => rw [hc] at h; cases h | some ec =>
+              cases ht : rm.find? t with | none => rw [hc, ht] at h; cases h | some et =>
+                  cases hf : rm.find? f0 with | none => rw [hc, ht, hf] at h; cases h | some ef =>
                       rw [hc, ht, hf] at h; dsimp only at h
                       obtain ⟨vc, hce, hcv⟩ := hrag c ec hc
                       obtain ⟨vt, hte, htv⟩ := hrag t et ht
@@ -2151,16 +1893,9 @@ private theorem symExecMirPureInsts_sound (abi : TargetAbi) (mod : MirMod) (fn :
                       have hnd0 : (d :: w0).contains u = false := by simp only [List.contains_cons, hne, hnu0, Bool.or_self]
                       rw [h3 u hnu hnd0]; simp [regSet, hne]
       | madd d a b c =>
-          dsimp only [symExecMirPureInsts] at h
-          cases ha : rm.find? a with
-          | none => rw [ha] at h; cases h
-          | some ea =>
-              cases hb : rm.find? b with
-              | none => rw [ha, hb] at h; cases h
-              | some eb =>
-                  cases hc : rm.find? c with
-                  | none => rw [ha, hb, hc] at h; cases h
-                  | some ec =>
+          dsimp only [symExecMirPureInsts] at h; cases ha : rm.find? a with | none => rw [ha] at h; cases h | some ea =>
+              cases hb : rm.find? b with | none => rw [ha, hb] at h; cases h | some eb =>
+                  cases hc : rm.find? c with | none => rw [ha, hb, hc] at h; cases h | some ec =>
                       rw [ha, hb, hc] at h; dsimp only at h
                       obtain ⟨va, hae, hav⟩ := hrag a ea ha
                       obtain ⟨vb, hbe, hbv⟩ := hrag b eb hb
@@ -2182,16 +1917,9 @@ private theorem symExecMirPureInsts_sound (abi : TargetAbi) (mod : MirMod) (fn :
                       have hnd0 : (d :: w0).contains u = false := by simp only [List.contains_cons, hne, hnu0, Bool.or_self]
                       rw [h3 u hnu hnd0]; simp [regSet, hne]
       | msub d a b c =>
-          dsimp only [symExecMirPureInsts] at h
-          cases ha : rm.find? a with
-          | none => rw [ha] at h; cases h
-          | some ea =>
-              cases hb : rm.find? b with
-              | none => rw [ha, hb] at h; cases h
-              | some eb =>
-                  cases hc : rm.find? c with
-                  | none => rw [ha, hb, hc] at h; cases h
-                  | some ec =>
+          dsimp only [symExecMirPureInsts] at h; cases ha : rm.find? a with | none => rw [ha] at h; cases h | some ea =>
+              cases hb : rm.find? b with | none => rw [ha, hb] at h; cases h | some eb =>
+                  cases hc : rm.find? c with | none => rw [ha, hb, hc] at h; cases h | some ec =>
                       rw [ha, hb, hc] at h; dsimp only at h
                       obtain ⟨va, hae, hav⟩ := hrag a ea ha
                       obtain ⟨vb, hbe, hbv⟩ := hrag b eb hb
@@ -2213,12 +1941,8 @@ private theorem symExecMirPureInsts_sound (abi : TargetAbi) (mod : MirMod) (fn :
                       have hnd0 : (d :: w0).contains u = false := by simp only [List.contains_cons, hne, hnu0, Bool.or_self]
                       rw [h3 u hnu hnd0]; simp [regSet, hne]
       | lea d b off =>
-          dsimp only [symExecMirPureInsts] at h
-          cases hb : rm.find? b with
-          | none => rw [hb] at h; cases h
-          | some eb =>
-              rw [hb] at h; dsimp only at h
-              obtain ⟨vb, hbe, hbv⟩ := hrag b eb hb
+          dsimp only [symExecMirPureInsts] at h; cases hb : rm.find? b with | none => rw [hb] at h; cases h | some eb =>
+              rw [hb] at h; dsimp only at h; cases (hrag b eb hb); rename_i vb hpat66; cases hpat66; rename_i hbe hbv
               have hev := evalSym_normBinFacts slots effEnv facts hfa .add eb (.const off) vb off hbe rfl
               obtain ⟨regs', fl', h1, h2, h3, h4, h5⟩ := ih _ rm' (d :: w0) w'
                 { st with regs := regSet st.regs d (tvAdd64 vb off) }
@@ -2254,33 +1978,21 @@ private theorem mergeMirRegs_sound (slots effEnv : Nat → Option Int64) (nextEf
       RegAgrees slots effEnv rmJ (if cv != 0 then regsT else regsF) ∧ MapFresh nextEff rmJ := by
   intro ws
   induction ws with
-  | nil =>
-      intro base rmJ hbase hfrB h
-      cases h
-      exact ⟨fun u e hu => hbase u e hu rfl, hfrB⟩
-  | cons r rs ih =>
-      intro base rmJ hbase hfrB h
-      dsimp only [mergeMirRegs] at h
-      cases ht : rmT.find? r with
-      | none => rw [ht] at h; cases h
-      | some eT =>
-          cases hf : rmF.find? r with
-          | none => rw [ht, hf] at h; cases h
-          | some eF =>
+  | nil => intro base rmJ hbase hfrB h; cases h; exact (.intro (fun u e hu => hbase u e hu rfl) hfrB) | cons r rs ih =>
+      intro base rmJ hbase hfrB h; dsimp only [mergeMirRegs] at h; cases ht : rmT.find? r with
+      | none => rw [ht] at h; cases h | some eT =>
+          cases hf : rmF.find? r with | none => rw [ht, hf] at h; cases h | some eF =>
               rw [ht, hf] at h; dsimp only at h
               obtain ⟨vT, hTe, hTv⟩ := hagT r eT ht
               obtain ⟨vF, hFe, hFv⟩ := hagF r eF hf
               have hsel := evalSym_normSelect_s2 slots effEnv ec eT eF cv vT vF hce hTe hFe
               have hfr' := mapFresh_insert nextEff base hfrB r _ (normSelect_fresh_s2 nextEff ec eT eF hcf (hfrT r eT ht) (hfrF r eF hf))
-              apply ih (base.insert r (normSelect ec eT eF)) rmJ _ hfr' h
-              intro u e hu hnot
-              rw [NatMap.find?_insert] at hu
-              cases hur : (u == r) with
+              apply ih (base.insert r (normSelect ec eT eF)) rmJ _ hfr' h; intro u e hu hnot
+              rw [NatMap.find?_insert] at hu; cases hur : (u == r) with
               | true =>
                   simp only [hur, ite_true, Option.some.injEq] at hu; subst hu
                   have huEq : u = r := beq_iff_eq.mp hur; subst huEq
-                  refine ⟨if cv != 0 then vT else vF, hsel, ?_⟩
-                  cases hcvb : (cv != 0)
+                  refine (.intro (if cv != 0 then vT else vF) (.intro hsel ?_)); cases hcvb : (cv != 0)
                   · simp only [Bool.false_eq_true, ite_false]; exact hFv
                   · simp only [ite_true]; exact hTv
               | false =>
@@ -2326,17 +2038,13 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
   induction depth with
   | zero => intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hsym; simp [symExecMirTree, symExecMirTreeFast] at hsym
   | succ depth ihD =>
-      intro fn cuts rm sm fl facts nextEff insts
-      induction insts generalizing rm sm fl facts nextEff with
+      intro fn cuts rm sm fl facts nextEff insts; induction insts generalizing rm sm fl facts nextEff with
       | nil =>
           intro term tree slots effEnv st hrag hsag hflag hrfr hsfr hffr hfa hff hsym onCall onCut hCm hCutM
           unfold symExecMirTree symExecMirTreeFast symExecMirInstsAux at hsym; dsimp only at hsym
-          simp only [buildMirBlkMap_find?, buildMirCutMap_find?, symExecMirTreeFast_eq] at hsym
-          cases term with
+          simp only [buildMirBlkMap_find?, buildMirCutMap_find?, symExecMirTreeFast_eq] at hsym; cases term with
           | ret r =>
-              cases hr : rm.find? r with
-              | none => simp [hr] at hsym
-              | some er =>
+              cases hr : rm.find? r with | none => simp [hr] at hsym | some er =>
                   simp only [hr, Option.map_some, Option.some.injEq] at hsym; subst hsym
                   obtain ⟨v, hve, hvr⟩ := hrag r er hr
                   exact ⟨fun o f1 _ _ h1 => by simp only [evalMirInsts, hvr] at h1; exact ⟨0, by simp only [evalSymTree, List.mapM_cons, List.mapM_nil, hve, Option.pure_def, Option.bind_eq_bind, Option.bind_some]; exact h1⟩,
@@ -2346,32 +2054,24 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
               exact ⟨fun _ _ _ _ h => ⟨0, by simpa [evalMirInsts, evalSymTree] using h⟩,
                      fun _ _ _ _ h => ⟨0, by simpa [evalMirInsts, evalSymTree] using h⟩⟩
           | tailcall callee argRegs =>
-              cases ha : symLookupList rm argRegs with
-              | none => simp [ha] at hsym
-              | some eargs =>
+              cases ha : symLookupList rm argRegs with | none => simp [ha] at hsym | some eargs =>
                   simp only [ha, Option.map_some, Option.some.injEq] at hsym; subst hsym
                   obtain ⟨vs, hme, hvr⟩ := symLookupList_reg slots effEnv rm st.regs hrag argRegs eargs ha
                   refine ⟨?_, ?_⟩
-                  · intro o f1 hC _ h1
-                    cases f1 with
-                    | zero => simp [evalMirInsts] at h1
-                    | succ f1' =>
+                  . intro o f1 hC _ h1; cases f1 with
+                    | zero => simp [evalMirInsts] at h1 | succ f1' =>
                         simp only [evalMirInsts, hvr] at h1
                         obtain ⟨f2, hf2⟩ := hC callee vs st.ast o f1' (Nat.lt_succ_self f1') h1
                         exact ⟨f2 + 1, by simp only [evalSymTree, hme]; exact hf2⟩
-                  · intro o f2 hC _ h2
-                    cases f2 with
-                    | zero => simp [evalSymTree] at h2
-                    | succ f2' =>
+                  . intro o f2 hC _ h2; cases f2 with
+                    | zero => simp [evalSymTree] at h2 | succ f2' =>
                         simp only [evalSymTree, hme] at h2
                         obtain ⟨f1, hf1⟩ := hC callee vs st.ast o f2' (Nat.lt_succ_self f2') h2
                         exact ⟨f1 + 1, by simp only [evalMirInsts, hvr]; exact hf1⟩
           | jmp tgt argRegs =>
               cases hb : findMirBlk? fn tgt with
-              | none => have hb0 : fn.blks.find? (fun b => b.blkId == tgt) = none := hb; simp [hb0] at hsym
-              | some b =>
-                  have hb' : fn.blks.find? (fun b => b.blkId == tgt) = some b := hb
-                  simp only [hb'] at hsym
+              | none => have hb0 : fn.blks.find? (fun b => b.blkId == tgt) = none := hb; simp [hb0] at hsym | some b =>
+                  have hb' : fn.blks.find? (fun b => b.blkId == tgt) = some b := hb; simp only [hb'] at hsym
                   have hStepRm : ∀ rm',
                       (if argRegs.isEmpty && b.paramRegs.isEmpty then some rm else symLookupList rm argRegs >>= symBindParams rm b.paramRegs) = some rm' →
                       ∃ regs',
@@ -2382,9 +2082,7 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
                     | true => simp only [he, ite_true, Option.some.injEq] at hrm' ⊢; subst hrm'; exact ⟨st.regs, rfl, hrag, hrfr⟩
                     | false =>
                         simp only [he, Bool.false_eq_true, ite_false, Option.bind_eq_bind] at hrm' ⊢
-                        cases hla : symLookupList rm argRegs with
-                        | none => simp [hla] at hrm'
-                        | some eargs =>
+                        cases hla : symLookupList rm argRegs with | none => simp [hla] at hrm' | some eargs =>
                             simp only [hla, Option.bind_some] at hrm'
                             obtain ⟨vs, hme, hvr⟩ := symLookupList_reg slots effEnv rm st.regs hrag argRegs eargs hla
                             have hlen : b.paramRegs.length = vs.length :=
@@ -2396,8 +2094,7 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
                                        symBindParams_reg slots effEnv b.paramRegs eargs vs rm rm' st.regs regs' hrag hme hrm' hrb,
                                        symBindParams_fresh nextEff b.paramRegs eargs rm rm' hrfr (symLookupList_fresh nextEff rm hrfr argRegs eargs hla) hrm'⟩
                   cases hrm' : (if argRegs.isEmpty && b.paramRegs.isEmpty then some rm else symLookupList rm argRegs >>= symBindParams rm b.paramRegs) with
-                  | none => simp only [hrm'] at hsym; cases hsym
-                  | some rm' =>
+                  | none => simp only [hrm'] at hsym; cases hsym | some rm' =>
                       simp only [hrm'] at hsym
                       obtain ⟨regs', hregs', hrag', hrfr'⟩ := hStepRm rm' hrm'
                       have hJmpEq : ∀ f', evalMirInsts abi mod fn [] (.jmp tgt argRegs) st (f' + 1) =
@@ -2408,63 +2105,48 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
                         · cases hregs'; rfl
                       cases hcs : findMirCut? cuts tgt with
                       | some cs =>
-                          have hcs0 : cuts.find? (fun c => c.mirCut == tgt) = some cs := hcs
-                          simp only [hcs0] at hsym
+                          have hcs0 : cuts.find? (fun c => c.mirCut == tgt) = some cs := hcs; simp only [hcs0] at hsym
                           have hmid : cs.mirCut = tgt := beq_iff_eq.mp (List.find?_some (p := fun (c : Stage2CutSpec) => c.mirCut == tgt) hcs)
-                          cases hlr : symLookupList rm' cs.liveRegs with
-                          | none => simp [hlr] at hsym
-                          | some elive =>
+                          cases hlr : symLookupList rm' cs.liveRegs with | none => simp [hlr] at hsym | some elive =>
                               simp only [hlr, Option.map_some, Option.some.injEq] at hsym; subst hsym
                               obtain ⟨vs, hme, hvr⟩ := symLookupList_reg slots effEnv rm' regs' hrag' cs.liveRegs elive hlr
                               refine ⟨?_, ?_⟩
-                              · intro o f1 _ hK h1
-                                cases f1 with
-                                | zero => simp [evalMirInsts] at h1
-                                | succ f1' =>
+                              . intro o f1 _ hK h1; cases f1 with
+                                | zero => simp [evalMirInsts] at h1 | succ f1' =>
                                     rw [hJmpEq f1'] at h1
                                     have hcs' : findMirCut? cuts cs.mirCut = some cs := by rw [hmid]; exact hcs
                                     have hb' : findMirBlk? fn cs.mirCut = some b := by rw [hmid]; exact hb
                                     obtain ⟨f2, hf2⟩ := hK cs b vs { st with regs := regs' } o f1' hcs' hb' hvr (Nat.lt_succ_self f1') h1
                                     rw [hmid] at hf2
                                     exact ⟨f2 + 1, by simp only [evalSymTree, hme]; exact hf2⟩
-                              · intro o f2 _ hK h2
-                                cases f2 with
-                                | zero => simp [evalSymTree] at h2
-                                | succ f2' =>
+                              . intro o f2 _ hK h2; cases f2 with
+                                | zero => simp [evalSymTree] at h2 | succ f2' =>
                                     simp only [evalSymTree, hme] at h2
                                     have hcs' : findMirCut? cuts cs.mirCut = some cs := by rw [hmid]; exact hcs
                                     have hb' : findMirBlk? fn cs.mirCut = some b := by rw [hmid]; exact hb
                                     obtain ⟨f1', hf1⟩ := hK cs b vs { st with regs := regs' } o f2' hcs' hb' hvr (Nat.lt_succ_self f2') (by rw [hmid]; exact h2)
                                     exact ⟨f1' + 1, by rw [hJmpEq f1']; exact hf1⟩
                       | none =>
-                          have hcs0 : cuts.find? (fun c => c.mirCut == tgt) = none := hcs
-                          simp only [hcs0] at hsym
+                          have hcs0 : cuts.find? (fun c => c.mirCut == tgt) = none := hcs; simp only [hcs0] at hsym
                           obtain ⟨hF, hB⟩ := ihD fn cuts rm' sm none facts nextEff b.insts b.term tree slots effEnv
                             { st with regs := regs', flags := none } hrag' hsag trivial hrfr' hsfr trivial hfa hff hsym onCall onCut hCm hCutM
                           refine ⟨?_, ?_⟩
-                          · intro o f1 hC hK h1
-                            cases f1 with
-                            | zero => simp [evalMirInsts] at h1
-                            | succ f1' =>
-                                rw [hJmpEq f1'] at h1
-                                exact hF o f1'
+                          . intro o f1 hC hK h1; cases f1 with
+                            | zero => simp [evalMirInsts] at h1 | succ f1' =>
+                                rw [hJmpEq f1'] at h1; exact hF o f1'
                                   (fun nm as st' o' f' hlt => hC nm as st' o' f' (Nat.lt_trans hlt (Nat.lt_succ_self f1')))
                                   (fun cs b0 as st' o' f' h1' h2' h3' hlt => hK cs b0 as st' o' f' h1' h2' h3' (Nat.lt_trans hlt (Nat.lt_succ_self f1'))) h1
-                          · intro o f2 hC hK h2
-                            obtain ⟨f1', hf1⟩ := hB o f2 hC hK h2
+                          . intro o f2 hC hK h2; cases (hB o f2 hC hK h2); rename_i f1' hf1
                             exact ⟨f1' + 1, by rw [hJmpEq f1']; exact hf1⟩
           | jcc condOp tb fb =>
-              cases fl with
-              | none => simp at hsym
-              | some fp =>
+              cases fl with | none => simp at hsym | some fp =>
                   cases hbt : findMirBlk? fn tb with
                   | none => have hbt0 : fn.blks.find? (fun b => b.blkId == tb) = none := hbt; simp [hbt0] at hsym
                   | some bt =>
                       cases hbf : findMirBlk? fn fb with
                       | none =>
                           have hbt0 : fn.blks.find? (fun b => b.blkId == tb) = some bt := hbt
-                          have hbf0 : fn.blks.find? (fun b => b.blkId == fb) = none := hbf
-                          simp [hbt0, hbf0] at hsym
+                          have hbf0 : fn.blks.find? (fun b => b.blkId == fb) = none := hbf; simp [hbt0, hbf0] at hsym
                       | some bf =>
                           have hbt' : fn.blks.find? (fun b => b.blkId == tb) = some bt := hbt
                           have hbf' : fn.blks.find? (fun b => b.blkId == fb) = some bf := hbf
@@ -2479,8 +2161,7 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
                                 bt.term, bf.term with
                               | some (rmT, _), some (rmF, _), .ret rT, .ret rF =>
                                   match rmT.find? rT, rmF.find? rF with
-                                  | some eT, some eF => some (SymTree.ret [normSelect ec eT eF])
-                                  | _, _ => none
+                                  | some eT, some eF => some (SymTree.ret [normSelect ec eT eF]) | _, _ => none
                               | some (rmT, wT), some (rmF, wF), .jmp j1 [], .jmp j2 [] =>
                                   if j1 == j2 then
                                     match fn.blks.find? (fun (b : MirBlk) => b.blkId == j1), mergeMirRegs ec rmT rmF rm (wT ++ wF) with
@@ -2513,39 +2194,31 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
                               | _, _, _, _ => none) = some mt := hmrg
                             rw [hmrg'] at hsym; simp only [Option.some.injEq] at hsym; subst hsym
                             cases hpT : symExecMirPureInsts rm facts [] bt.insts with
-                            | none => simp [hpT] at hmrg
-                            | some pT =>
+                            | none => simp [hpT] at hmrg | some pT =>
                                 rcases pT with ⟨rmT, wT⟩
                                 cases hpF : symExecMirPureInsts rm facts [] bf.insts with
-                                | none => simp [hpT, hpF] at hmrg
-                                | some pF =>
+                                | none => simp [hpT, hpF] at hmrg | some pF =>
                                     rcases pF with ⟨rmF, wF⟩
                                     obtain ⟨regsT, flT, hagT, hfrT, hkeepT, _, hevT⟩ :=
                                       symExecMirPureInsts_sound abi mod fn slots effEnv facts hfa nextEff bt.insts rm rmT [] wT { st with flags := none } hrag hrfr hpT
                                     obtain ⟨regsF, flF, hagF, hfrF, hkeepF, _, hevF⟩ :=
                                       symExecMirPureInsts_sound abi mod fn slots effEnv facts hfa nextEff bf.insts rm rmF [] wF { st with flags := none } hrag hrfr hpF
                                     cases hbtT : bt.term with
-                                    | trap _ | tailcall _ _ | jcc _ _ _ => simp [hpT, hpF, hbtT] at hmrg
-                                    | ret rT =>
+                                    | trap _ | tailcall _ _ | jcc _ _ _ => simp [hpT, hpF, hbtT] at hmrg | ret rT =>
                                         cases hbfT : bf.term with
                                         | trap _ | tailcall _ _ | jcc _ _ _ | jmp _ _ => simp [hpT, hpF, hbtT, hbfT] at hmrg
                                         | ret rF =>
-                                            simp only [hpT, hpF, hbtT, hbfT] at hmrg
-                                            cases hrT : rmT.find? rT with
-                                            | none => simp [hrT] at hmrg
-                                            | some eT =>
+                                            simp only [hpT, hpF, hbtT, hbfT] at hmrg; cases hrT : rmT.find? rT with
+                                            | none => simp [hrT] at hmrg | some eT =>
                                                 cases hrF : rmF.find? rF with
-                                                | none => simp [hrT, hrF] at hmrg
-                                                | some eF =>
+                                                | none => simp [hrT, hrF] at hmrg | some eF =>
                                                     simp only [hrT, hrF, Option.some.injEq] at hmrg; subst hmrg
                                                     obtain ⟨vT, hTe, hTv⟩ := hagT rT eT hrT
                                                     obtain ⟨vF, hFe, hFv⟩ := hagF rF eF hrF
                                                     have hsel := evalSym_normSelect_s2 slots effEnv ec eT eF (evalMirFlagCond abi condOp va vb fp.2.2) vT vF hce hTe hFe
                                                     refine ⟨?_, ?_⟩
-                                                    · intro o f1 _ _ h1
-                                                      cases f1 with
-                                                      | zero => simp [evalMirInsts] at h1
-                                                      | succ f1' =>
+                                                    . intro o f1 _ _ h1; cases f1 with
+                                                      | zero => simp [evalMirInsts] at h1 | succ f1' =>
                                                           cases hcvb : (evalMirFlagCond abi condOp va vb fp.2.2 != 0)
                                                           · simp only [evalMirInsts, hmfl, hcvb, Bool.false_eq_true, ite_false, hbf] at h1
                                                             rw [hevF] at h1; simp only [hbfT, evalMirInsts, hFv] at h1
@@ -2560,36 +2233,27 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
                                                         refine ⟨1, ?_⟩
                                                         simp only [evalMirInsts, hmfl, hcvb, Bool.false_eq_true, ite_false, hbf]
                                                         rw [hevF]; simp only [hbfT, evalMirInsts, hFv]; exact h2
-                                                      · simp only [hcvb, ite_true] at h2
-                                                        refine ⟨1, ?_⟩
+                                                      . simp only [hcvb, ite_true] at h2; refine (.intro 1 ?_)
                                                         simp only [evalMirInsts, hmfl, hcvb, ite_true, hbt]
                                                         rw [hevT]; simp only [hbtT, evalMirInsts, hTv]; exact h2
                                     | jmp j1 a1 =>
-                                        cases a1 with
-                                        | cons _ _ => simp [hpT, hpF, hbtT] at hmrg
-                                        | nil =>
+                                        cases a1 with | cons _ _ => simp [hpT, hpF, hbtT] at hmrg | nil =>
                                             cases hbfT : bf.term with
                                             | trap _ | tailcall _ _ | jcc _ _ _ | ret _ => simp [hpT, hpF, hbtT, hbfT] at hmrg
                                             | jmp j2 a2 =>
-                                                cases a2 with
-                                                | cons _ _ => simp [hpT, hpF, hbtT, hbfT] at hmrg
-                                                | nil =>
+                                                cases a2 with | cons _ _ => simp [hpT, hpF, hbtT, hbfT] at hmrg | nil =>
                                                     simp only [hpT, hpF, hbtT, hbfT] at hmrg
                                                     cases hjEq : (j1 == j2) with
-                                                    | false => simp [hjEq] at hmrg
-                                                    | true =>
+                                                    | false => simp [hjEq] at hmrg | true =>
                                                         have hj12 : j1 = j2 := beq_iff_eq.mp hjEq; subst hj12
                                                         simp only [hjEq, ite_true] at hmrg
                                                         cases hjb : fn.blks.find? (fun b => b.blkId == j1) with
-                                                        | none => simp [hjb] at hmrg
-                                                        | some jBlk =>
+                                                        | none => simp [hjb] at hmrg | some jBlk =>
                                                             cases hmrJ : mergeMirRegs ec rmT rmF rm (wT ++ wF) with
-                                                            | none => simp [hjb, hmrJ] at hmrg
-                                                            | some rmJ =>
+                                                            | none => simp [hjb, hmrJ] at hmrg | some rmJ =>
                                                                 simp only [hjb, hmrJ] at hmrg
                                                                 cases hpE : jBlk.paramRegs.isEmpty with
-                                                                | false => simp [hpE] at hmrg
-                                                                | true =>
+                                                                | false => simp [hpE] at hmrg | true =>
                                                                     simp only [hpE, ite_true] at hmrg
                                                                     have hjb' : findMirBlk? fn j1 = some jBlk := hjb
                                                                     obtain ⟨hagJ, hfrJ⟩ := mergeMirRegs_sound slots effEnv nextEff ec (evalMirFlagCond abi condOp va vb fp.2.2) hce hecFr
@@ -2631,13 +2295,11 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
                                                                         simp only [hcs0] at hmrg
                                                                         have hmid : cs.mirCut = j1 := beq_iff_eq.mp (List.find?_some (p := fun (c : Stage2CutSpec) => c.mirCut == j1) hcsJ)
                                                                         cases hlr : symLookupList rmJ cs.liveRegs with
-                                                                        | none => simp [hlr] at hmrg
-                                                                        | some elive =>
+                                                                        | none => simp [hlr] at hmrg | some elive =>
                                                                             simp only [hlr, Option.map_some, Option.some.injEq] at hmrg; subst hmrg
                                                                             obtain ⟨vs, hme, hvr⟩ := symLookupList_reg slots effEnv rmJ regsJ hagJ cs.liveRegs elive hlr
                                                                             refine ⟨?_, ?_⟩
-                                                                            · intro o f1 _ hK h1
-                                                                              cases f1 with
+                                                                            . intro o f1 _ hK h1; cases f1 with
                                                                               | zero => rw [(hEvalJcc 0).1 rfl] at h1; cases h1
                                                                               | succ f1a =>
                                                                                   cases f1a with
@@ -2649,8 +2311,7 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
                                                                                       obtain ⟨f2, hf2⟩ := hK cs jBlk vs { st with regs := regsJ } o f1' hcs' hb' hvr (by omega) h1
                                                                                       rw [hmid] at hf2
                                                                                       exact ⟨f2 + 1, by simp only [evalSymTree, hme]; exact hf2⟩
-                                                                            · intro o f2 _ hK h2
-                                                                              cases f2 with
+                                                                            . intro o f2 _ hK h2; cases f2 with
                                                                               | zero => simp [evalSymTree] at h2
                                                                               | succ f2' =>
                                                                                   simp only [evalSymTree, hme] at h2
@@ -2664,8 +2325,7 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
                                                                         obtain ⟨hF, hB⟩ := ihD fn cuts rmJ sm none facts nextEff jBlk.insts jBlk.term mt
                                                                           slots effEnv { st with regs := regsJ, flags := none } hagJ hsag trivial hfrJ hsfr trivial hfa hff hmrg onCall onCut hCm hCutM
                                                                         refine ⟨?_, ?_⟩
-                                                                        · intro o f1 hC hK h1
-                                                                          cases f1 with
+                                                                        . intro o f1 hC hK h1; cases f1 with
                                                                           | zero => rw [(hEvalJcc 0).1 rfl] at h1; cases h1
                                                                           | succ f1a =>
                                                                               cases f1a with
@@ -2725,8 +2385,7 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
                                 simp only [hcs] at hbT
                                 have hmid : cs.mirCut = bid := beq_iff_eq.mp (List.find?_some (p := fun (c : Stage2CutSpec) => c.mirCut == bid) hcs)
                                 cases hlr : symLookupList rm cs.liveRegs with
-                                | none => simp [hlr] at hbT
-                                | some elive =>
+                                | none => simp [hlr] at hbT | some elive =>
                                     simp only [hlr, Option.map_some, Option.some.injEq] at hbT; subst hbT
                                     obtain ⟨vs, hme, hvr⟩ := symLookupList_reg slots effEnv rm st.regs hrag cs.liveRegs elive hlr
                                     refine ⟨?_, ?_⟩
@@ -2735,10 +2394,8 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
                                       have hfb' : findMirBlk? fn cs.mirCut = some b := by rw [hmid]; exact hfb
                                       obtain ⟨f2, hf2⟩ := hK cs b vs st o f1' hcs' hfb' hvr (Nat.lt_succ_self f1') h1
                                       rw [hmid] at hf2; exact ⟨f2 + 1, by simp only [evalSymTree, hme]; exact hf2⟩
-                                    · intro o f2 _ hK h2
-                                      cases f2 with
-                                      | zero => simp [evalSymTree] at h2
-                                      | succ f2' =>
+                                    . intro o f2 _ hK h2; cases f2 with
+                                      | zero => simp [evalSymTree] at h2 | succ f2' =>
                                           simp only [evalSymTree, hme] at h2
                                           have hcs' : findMirCut? cuts cs.mirCut = some cs := by rw [hmid]; exact hcs
                                           have hfb' : findMirBlk? fn cs.mirCut = some b := by rw [hmid]; exact hfb
@@ -2767,15 +2424,11 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
                                   rw [htR, hfR] at hsym; simp only [Option.some.injEq] at hsym; subst hsym
                                   cases hnz : (evalMirFlagCond abi condOp va vb fp.2.2 != 0) with
                                   | true =>
-                                      obtain ⟨hF, hB⟩ := hBr tb bt true tt hbt hnz htR
-                                      refine ⟨?_, ?_⟩
-                                      · intro o f1 hC hK h1
-                                        cases f1 with
-                                        | zero => simp [evalMirInsts] at h1
-                                        | succ f1' =>
+                                      cases (hBr tb bt true tt hbt hnz htR); rename_i hF hB; refine (.intro ?_ ?_)
+                                      . intro o f1 hC hK h1; cases f1 with
+                                        | zero => simp [evalMirInsts] at h1 | succ f1' =>
                                             simp only [evalMirInsts, hmfl, hnz, ite_true, hbt] at h1
-                                            obtain ⟨f2, hf2⟩ := hF o f1' hC hK h1
-                                            refine ⟨f2, ?_⟩
+                                            cases (hF o f1' hC hK h1); rename_i f2 hf2; refine (.intro f2 ?_)
                                             rw [evalSymTree_normIte onCall onCut slots nextEff effEnv ec _ hce]
                                             simp only [evalSymTree, hce, hnz, ite_true]; exact hf2
                                       · intro o f2 hC hK h2
@@ -2784,15 +2437,11 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
                                         obtain ⟨f1', hf1⟩ := hB o f2 hC hK h2
                                         exact ⟨f1' + 1, by simp only [evalMirInsts, hmfl, hnz, ite_true, hbt]; exact hf1⟩
                                   | false =>
-                                      obtain ⟨hF, hB⟩ := hBr fb bf false ft hbf hnz hfR
-                                      refine ⟨?_, ?_⟩
-                                      · intro o f1 hC hK h1
-                                        cases f1 with
-                                        | zero => simp [evalMirInsts] at h1
-                                        | succ f1' =>
+                                      cases (hBr fb bf false ft hbf hnz hfR); rename_i hF hB; refine (.intro ?_ ?_)
+                                      . intro o f1 hC hK h1; cases f1 with
+                                        | zero => simp [evalMirInsts] at h1 | succ f1' =>
                                             simp only [evalMirInsts, hmfl, hnz, Bool.false_eq_true, ite_false, hbf] at h1
-                                            obtain ⟨f2, hf2⟩ := hF o f1' hC hK h1
-                                            refine ⟨f2, ?_⟩
+                                            cases (hF o f1' hC hK h1); rename_i f2 hf2; refine (.intro f2 ?_)
                                             rw [evalSymTree_normIte onCall onCut slots nextEff effEnv ec _ hce]
                                             simp only [evalSymTree, hce, hnz, Bool.false_eq_true, ite_false]; exact hf2
                                       · intro o f2 hC hK h2
@@ -2805,11 +2454,8 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
           cases ins with
           | movReg dst src =>
               unfold symExecMirTree symExecMirTreeFast symExecMirInstsAux at hsym; dsimp only at hsym; simp only [symExecMirInstsAux_eq] at hsym
-              cases hs : rm.find? src with
-              | none => simp [hs] at hsym
-              | some es =>
-                  simp only [hs] at hsym
-                  obtain ⟨v, hve, hvr⟩ := hrag src es hs
+              cases hs : rm.find? src with | none => simp [hs] at hsym | some es =>
+                  simp only [hs] at hsym; cases (hrag src es hs); rename_i v hpat178; cases hpat178; rename_i hve hvr
                   obtain ⟨hF, hB⟩ := ih _ _ _ _ _ term tree slots effEnv { st with regs := regSet st.regs dst v }
                     (regAgrees_insert slots effEnv rm st.regs hrag dst es v hve) hsag hflag
                     (mapFresh_insert nextEff rm hrfr dst es (hrfr src es hs)) hsfr hffr hfa hff hsym onCall onCut hCm hCutM
@@ -2826,13 +2472,9 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
                      fun o f2 hC hK h2 => by obtain ⟨f1, hf1⟩ := hB o f2 hC hK h2; exact ⟨f1, by simp only [evalMirInsts]; exact hf1⟩⟩
           | parCopy moves =>
               unfold symExecMirTree symExecMirTreeFast symExecMirInstsAux at hsym; dsimp only at hsym; simp only [symExecMirInstsAux_eq] at hsym
-              cases hpc : checkParCopy moves with
-              | false => simp [hpc] at hsym
-              | true =>
-                  simp only [hpc, ite_true] at hsym
-                  cases hrm' : symExecParCopy rm moves with
-                  | none => simp [hrm'] at hsym
-                  | some rm' =>
+              cases hpc : checkParCopy moves with | false => simp [hpc] at hsym | true =>
+                  simp only [hpc, ite_true] at hsym; cases hrm' : symExecParCopy rm moves with
+                  | none => simp [hrm'] at hsym | some rm' =>
                       simp only [hrm'] at hsym
                       obtain ⟨regs', hex, hrag', hrfr'⟩ := symExecParCopy_sound slots effEnv rm rm' st.regs nextEff moves hrag hrfr hrm'
                       obtain ⟨hF, hB⟩ := ih _ _ _ _ _ term tree slots effEnv { st with regs := regs' }
@@ -2843,8 +2485,7 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
               unfold symExecMirTree symExecMirTreeFast symExecMirInstsAux at hsym; dsimp only at hsym; simp only [symExecMirInstsAux_eq] at hsym
               cases ha : rm.find? a <;> cases hb : rm.find? b <;> simp only [ha, hb] at hsym
               all_goals try contradiction
-              rename_i ea eb
-              obtain ⟨va, hae, hav⟩ := hrag a ea ha
+              rename_i ea eb; cases (hrag a ea ha); rename_i va hpat183; cases hpat183; rename_i hae hav
               obtain ⟨vb, hbe, hbv⟩ := hrag b eb hb
               have hfl' : FlagAgrees slots effEnv (if clob then none else fl) (if clob then none else st.flags) := by cases clob; exact hflag; trivial
               have hffr' : FlagFresh nextEff (if clob then none else fl) := by cases clob; exact hffr; trivial
@@ -2857,11 +2498,8 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
                      fun o f2 hC hK h2 => by obtain ⟨f1, hf1⟩ := hB o f2 hC hK h2; exact ⟨f1, by simp only [evalMirInsts, hav, hbv]; exact hf1⟩⟩
           | aluImm op dst a imm clob =>
               unfold symExecMirTree symExecMirTreeFast symExecMirInstsAux at hsym; dsimp only at hsym; simp only [symExecMirInstsAux_eq] at hsym
-              cases ha : rm.find? a with
-              | none => simp [ha] at hsym
-              | some ea =>
-                  simp only [ha] at hsym
-                  obtain ⟨va, hae, hav⟩ := hrag a ea ha
+              cases ha : rm.find? a with | none => simp [ha] at hsym | some ea =>
+                  simp only [ha] at hsym; cases (hrag a ea ha); rename_i va hpat185; cases hpat185; rename_i hae hav
                   have hfl' : FlagAgrees slots effEnv (if clob then none else fl) (if clob then none else st.flags) := by cases clob; exact hflag; trivial
                   have hffr' : FlagFresh nextEff (if clob then none else fl) := by cases clob; exact hffr; trivial
                   obtain ⟨hF, hB⟩ := ih _ _ _ _ _ term tree slots effEnv { st with regs := regSet st.regs dst (evalPureBin op va imm), flags := if clob then none else st.flags }
@@ -2873,11 +2511,8 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
                          fun o f2 hC hK h2 => by obtain ⟨f1, hf1⟩ := hB o f2 hC hK h2; exact ⟨f1, by simp only [evalMirInsts, hav]; exact hf1⟩⟩
           | aluUn op dst a clob =>
               unfold symExecMirTree symExecMirTreeFast symExecMirInstsAux at hsym; dsimp only at hsym; simp only [symExecMirInstsAux_eq] at hsym
-              cases ha : rm.find? a with
-              | none => simp [ha] at hsym
-              | some ea =>
-                  simp only [ha] at hsym
-                  obtain ⟨va, hae, hav⟩ := hrag a ea ha
+              cases ha : rm.find? a with | none => simp [ha] at hsym | some ea =>
+                  simp only [ha] at hsym; cases (hrag a ea ha); rename_i va hpat186; cases hpat186; rename_i hae hav
                   have hfl' : FlagAgrees slots effEnv (if clob then none else fl) (if clob then none else st.flags) := by cases clob; exact hflag; trivial
                   have hffr' : FlagFresh nextEff (if clob then none else fl) := by cases clob; exact hffr; trivial
                   obtain ⟨hF, hB⟩ := ih _ _ _ _ _ term tree slots effEnv { st with regs := regSet st.regs dst (evalPureUn op va), flags := if clob then none else st.flags }
@@ -2891,8 +2526,7 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
               unfold symExecMirTree symExecMirTreeFast symExecMirInstsAux at hsym; dsimp only at hsym; simp only [symExecMirInstsAux_eq] at hsym
               cases hc : rm.find? c <;> cases ht : rm.find? t <;> cases hf0 : rm.find? f0 <;> simp only [hc, ht, hf0] at hsym
               all_goals try contradiction
-              rename_i ec et ef
-              obtain ⟨vc, hce, hcv⟩ := hrag c ec hc
+              rename_i ec et ef; cases (hrag c ec hc); rename_i vc hpat187; cases hpat187; rename_i hce hcv
               obtain ⟨vt, hte, htv⟩ := hrag t et ht
               obtain ⟨vf, hfe, hfv⟩ := hrag f0 ef hf0
               have hev := evalSym_normSelect_s2 slots effEnv ec et ef vc vt vf hce hte hfe
@@ -2906,8 +2540,7 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
               unfold symExecMirTree symExecMirTreeFast symExecMirInstsAux at hsym; dsimp only at hsym; simp only [symExecMirInstsAux_eq] at hsym
               cases ha : rm.find? a <;> cases hb : rm.find? b <;> cases hc : rm.find? c <;> simp only [ha, hb, hc] at hsym
               all_goals try contradiction
-              rename_i ea eb ec
-              obtain ⟨va, hae, hav⟩ := hrag a ea ha
+              rename_i ea eb ec; cases (hrag a ea ha); rename_i va hpat191; cases hpat191; rename_i hae hav
               obtain ⟨vb, hbe, hbv⟩ := hrag b eb hb
               obtain ⟨vc, hce, hcv⟩ := hrag c ec hc
               let ve := normBinFacts facts .add ec (normBinFacts facts .mul ea eb)
@@ -2924,8 +2557,7 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
               unfold symExecMirTree symExecMirTreeFast symExecMirInstsAux at hsym; dsimp only at hsym; simp only [symExecMirInstsAux_eq] at hsym
               cases ha : rm.find? a <;> cases hb : rm.find? b <;> cases hc : rm.find? c <;> simp only [ha, hb, hc] at hsym
               all_goals try contradiction
-              rename_i ea eb ec
-              obtain ⟨va, hae, hav⟩ := hrag a ea ha
+              rename_i ea eb ec; cases (hrag a ea ha); rename_i va hpat195; cases hpat195; rename_i hae hav
               obtain ⟨vb, hbe, hbv⟩ := hrag b eb hb
               obtain ⟨vc, hce, hcv⟩ := hrag c ec hc
               let ve := normBinFacts facts .sub ec (normBinFacts facts .mul ea eb)
@@ -2940,11 +2572,8 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
                      fun o f2 hC hK h2 => by obtain ⟨f1, hf1⟩ := hB o f2 hC hK h2; exact ⟨f1, by simp only [evalMirInsts, hav, hbv, hcv]; exact hf1⟩⟩
           | lea dst base off =>
               unfold symExecMirTree symExecMirTreeFast symExecMirInstsAux at hsym; dsimp only at hsym; simp only [symExecMirInstsAux_eq] at hsym
-              cases hb : rm.find? base with
-              | none => simp [hb] at hsym
-              | some eb =>
-                  simp only [hb] at hsym
-                  obtain ⟨vb, hbe, hbv⟩ := hrag base eb hb
+              cases hb : rm.find? base with | none => simp [hb] at hsym | some eb =>
+                  simp only [hb] at hsym; cases (hrag base eb hb); rename_i vb hpat199; cases hpat199; rename_i hbe hbv
                   obtain ⟨hF, hB⟩ := ih _ _ _ _ _ term tree slots effEnv { st with regs := regSet st.regs dst (tvAdd64 vb off) }
                     (regAgrees_insert slots effEnv rm st.regs hrag dst (normBinFacts facts .add eb (.const off)) (tvAdd64 vb off)
                       (evalSym_normBinFacts slots effEnv facts hfa .add eb (.const off) vb off hbe rfl))
@@ -2958,8 +2587,7 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
               all_goals try contradiction
               rename_i ea eb
               cases hcont : symExecMirTree abi fn cuts (depth + 1) (rm.insert dst (.eff nextEff)) sm none facts (nextEff + 1) rest term with
-              | none => simp [hcont] at hsym
-              | some cont =>
+              | none => simp [hcont] at hsym | some cont =>
                   simp only [hcont, Option.map_some, Option.some.injEq] at hsym; subst hsym
                   obtain ⟨va, hae, hav⟩ := hrag a ea ha
                   obtain ⟨vb, hbe, hbv⟩ := hrag b eb hb
@@ -2972,19 +2600,13 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
                     (low3Facts_stepEff slots effEnv facts nextEff (tvDivS64 va vb) hfa hff)
                     (fun e he => freshEffs_mono (Nat.le_succ nextEff) (hff e he)) hcont onCall onCut hCm hCutM
                   refine ⟨?_, ?_⟩
-                  · intro o f1 hC hK h1
-                    simp only [evalMirInsts, hav, hbv] at h1
-                    cases hz : (vb == 0)
-                    · simp only [hz, Bool.false_eq_true, ite_false] at h1
-                      obtain ⟨f2, hf2⟩ := hF o f1 hC hK h1
+                  . intro o f1 hC hK h1; simp only [evalMirInsts, hav, hbv] at h1; cases hz : (vb == 0)
+                    . simp only [hz, Bool.false_eq_true, ite_false] at h1; cases (hF o f1 hC hK h1); rename_i f2 hf2
                       exact ⟨f2, by simp only [evalSymTree, hae, hbe, hz, Bool.false_eq_true, ite_false]; exact hf2⟩
                     · simp only [hz, ite_true] at h1
                       exact ⟨0, by simp only [evalSymTree, hae, hbe, hz, ite_true]; exact h1⟩
-                  · intro o f2 hC hK h2
-                    simp only [evalSymTree, hae, hbe] at h2
-                    cases hz : (vb == 0)
-                    · simp only [hz, Bool.false_eq_true, ite_false] at h2
-                      obtain ⟨f1, hf1⟩ := hB o f2 hC hK h2
+                  . intro o f2 hC hK h2; simp only [evalSymTree, hae, hbe] at h2; cases hz : (vb == 0)
+                    . simp only [hz, Bool.false_eq_true, ite_false] at h2; cases (hB o f2 hC hK h2); rename_i f1 hf1
                       exact ⟨f1, by simp only [evalMirInsts, hav, hbv, hz, Bool.false_eq_true, ite_false]; exact hf1⟩
                     · simp only [hz, ite_true] at h2
                       exact ⟨0, by simp only [evalMirInsts, hav, hbv, hz, ite_true]; exact h2⟩
@@ -2994,8 +2616,7 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
               all_goals try contradiction
               rename_i ea eb
               cases hcont : symExecMirTree abi fn cuts (depth + 1) (rm.insert dst (.eff nextEff)) sm none facts (nextEff + 1) rest term with
-              | none => simp [hcont] at hsym
-              | some cont =>
+              | none => simp [hcont] at hsym | some cont =>
                   simp only [hcont, Option.map_some, Option.some.injEq] at hsym; subst hsym
                   obtain ⟨va, hae, hav⟩ := hrag a ea ha
                   obtain ⟨vb, hbe, hbv⟩ := hrag b eb hb
@@ -3008,19 +2629,13 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
                     (low3Facts_stepEff slots effEnv facts nextEff (tvRemS64 va vb) hfa hff)
                     (fun e he => freshEffs_mono (Nat.le_succ nextEff) (hff e he)) hcont onCall onCut hCm hCutM
                   refine ⟨?_, ?_⟩
-                  · intro o f1 hC hK h1
-                    simp only [evalMirInsts, hav, hbv] at h1
-                    cases hz : (vb == 0)
-                    · simp only [hz, Bool.false_eq_true, ite_false] at h1
-                      obtain ⟨f2, hf2⟩ := hF o f1 hC hK h1
+                  . intro o f1 hC hK h1; simp only [evalMirInsts, hav, hbv] at h1; cases hz : (vb == 0)
+                    . simp only [hz, Bool.false_eq_true, ite_false] at h1; cases (hF o f1 hC hK h1); rename_i f2 hf2
                       exact ⟨f2, by simp only [evalSymTree, hae, hbe, hz, Bool.false_eq_true, ite_false]; exact hf2⟩
                     · simp only [hz, ite_true] at h1
                       exact ⟨0, by simp only [evalSymTree, hae, hbe, hz, ite_true]; exact h1⟩
-                  · intro o f2 hC hK h2
-                    simp only [evalSymTree, hae, hbe] at h2
-                    cases hz : (vb == 0)
-                    · simp only [hz, Bool.false_eq_true, ite_false] at h2
-                      obtain ⟨f1, hf1⟩ := hB o f2 hC hK h2
+                  . intro o f2 hC hK h2; simp only [evalSymTree, hae, hbe] at h2; cases hz : (vb == 0)
+                    . simp only [hz, Bool.false_eq_true, ite_false] at h2; cases (hB o f2 hC hK h2); rename_i f1 hf1
                       exact ⟨f1, by simp only [evalMirInsts, hav, hbv, hz, Bool.false_eq_true, ite_false]; exact hf1⟩
                     · simp only [hz, ite_true] at h2
                       exact ⟨0, by simp only [evalMirInsts, hav, hbv, hz, ite_true]; exact h2⟩
@@ -3028,8 +2643,7 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
               unfold symExecMirTree symExecMirTreeFast symExecMirInstsAux at hsym; dsimp only at hsym; simp only [symExecMirInstsAux_eq] at hsym
               cases ha : rm.find? a <;> cases hb : rm.find? b <;> simp only [ha, hb] at hsym
               all_goals try contradiction
-              rename_i ea eb
-              obtain ⟨va, hae, hav⟩ := hrag a ea ha
+              rename_i ea eb; cases (hrag a ea ha); rename_i va hpat208; cases hpat208; rename_i hae hav
               obtain ⟨vb, hbe, hbv⟩ := hrag b eb hb
               obtain ⟨hF, hB⟩ := ih _ _ (some (ea, eb, false)) _ _ term tree slots effEnv { st with flags := some (va, vb, false) }
                 hrag hsag ⟨va, vb, hae, hbe, rfl⟩ hrfr hsfr ⟨hrfr a ea ha, hrfr b eb hb⟩ hfa hff hsym onCall onCut hCm hCutM
@@ -3037,11 +2651,8 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
                      fun o f2 hC hK h2 => by obtain ⟨f1, hf1⟩ := hB o f2 hC hK h2; exact ⟨f1, by simp only [evalMirInsts, hav, hbv]; exact hf1⟩⟩
           | cmpImm a imm =>
               unfold symExecMirTree symExecMirTreeFast symExecMirInstsAux at hsym; dsimp only at hsym; simp only [symExecMirInstsAux_eq] at hsym
-              cases ha : rm.find? a with
-              | none => simp [ha] at hsym
-              | some ea =>
-                  simp only [ha] at hsym
-                  obtain ⟨va, hae, hav⟩ := hrag a ea ha
+              cases ha : rm.find? a with | none => simp [ha] at hsym | some ea =>
+                  simp only [ha] at hsym; cases (hrag a ea ha); rename_i va hpat210; cases hpat210; rename_i hae hav
                   obtain ⟨hF, hB⟩ := ih _ _ (some (ea, .const imm, false)) _ _ term tree slots effEnv { st with flags := some (va, imm, false) }
                     hrag hsag ⟨va, imm, hae, rfl, rfl⟩ hrfr hsfr ⟨hrfr a ea ha, trivial⟩ hfa hff hsym onCall onCut hCm hCutM
                   exact ⟨fun o f1 hC hK h1 => hF o f1 hC hK (by simpa [evalMirInsts, hav] using h1),
@@ -3050,8 +2661,7 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
               unfold symExecMirTree symExecMirTreeFast symExecMirInstsAux at hsym; dsimp only at hsym; simp only [symExecMirInstsAux_eq] at hsym
               cases ha : rm.find? a <;> cases hb : rm.find? b <;> simp only [ha, hb] at hsym
               all_goals try contradiction
-              rename_i ea eb
-              obtain ⟨va, hae, hav⟩ := hrag a ea ha
+              rename_i ea eb; cases (hrag a ea ha); rename_i va hpat211; cases hpat211; rename_i hae hav
               obtain ⟨vb, hbe, hbv⟩ := hrag b eb hb
               have hand := evalSym_normBinFacts slots effEnv facts hfa .bitAnd ea eb va vb hae hbe
               have handF := normBinFacts_fresh nextEff facts .bitAnd ea eb (hrfr a ea ha) (hrfr b eb hb)
@@ -3061,11 +2671,8 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
                      fun o f2 hC hK h2 => by obtain ⟨f1, hf1⟩ := hB o f2 hC hK h2; exact ⟨f1, by simp only [evalMirInsts, hav, hbv]; exact hf1⟩⟩
           | testImm a imm =>
               unfold symExecMirTree symExecMirTreeFast symExecMirInstsAux at hsym; dsimp only at hsym; simp only [symExecMirInstsAux_eq] at hsym
-              cases ha : rm.find? a with
-              | none => simp [ha] at hsym
-              | some ea =>
-                  simp only [ha] at hsym
-                  obtain ⟨va, hae, hav⟩ := hrag a ea ha
+              cases ha : rm.find? a with | none => simp [ha] at hsym | some ea =>
+                  simp only [ha] at hsym; cases (hrag a ea ha); rename_i va hpat213; cases hpat213; rename_i hae hav
                   have hand := evalSym_normBinFacts slots effEnv facts hfa .bitAnd ea (.const imm) va imm hae rfl
                   have handF := normBinFacts_fresh nextEff facts .bitAnd ea (.const imm) (hrfr a ea ha) trivial
                   obtain ⟨hF, hB⟩ := ih _ _ (some (normBinFacts facts .bitAnd ea (.const imm), .const 0, true)) _ _ term tree slots effEnv { st with flags := some (tvAnd64 va imm, 0, true) }
@@ -3074,13 +2681,10 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
                          fun o f2 hC hK h2 => by obtain ⟨f1, hf1⟩ := hB o f2 hC hK h2; exact ⟨f1, by simp only [evalMirInsts, hav]; exact hf1⟩⟩
           | loadMem dst base off width =>
               unfold symExecMirTree symExecMirTreeFast symExecMirInstsAux at hsym; dsimp only at hsym; simp only [symExecMirInstsAux_eq] at hsym
-              cases hb : rm.find? base with
-              | none => simp [hb] at hsym
-              | some eb =>
+              cases hb : rm.find? base with | none => simp [hb] at hsym | some eb =>
                   simp only [hb] at hsym
                   cases hcont : symExecMirTree abi fn cuts (depth + 1) (rm.insert dst (.eff nextEff)) sm fl facts (nextEff + 1) rest term with
-                  | none => simp [hcont] at hsym
-                  | some cont =>
+                  | none => simp [hcont] at hsym | some cont =>
                       simp only [hcont, Option.map_some, Option.some.injEq] at hsym; subst hsym
                       obtain ⟨vb, hbe, hbv⟩ := hrag base eb hb
                       have haddr := evalSym_normBinFacts slots effEnv facts hfa .add eb (.const off) vb off hbe rfl
@@ -3099,8 +2703,7 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
                                obtain ⟨f2, hf2⟩ := hF o f1 hC hK (by simpa [evalMirInsts, hbv] using h1)
                                exact ⟨f2, by simp only [evalSymTree, haddr]; exact hf2⟩,
                              fun o f2 hC hK h2 => by
-                               simp only [evalSymTree, haddr] at h2
-                               obtain ⟨f1, hf1⟩ := hB o f2 hC hK h2
+                               simp only [evalSymTree, haddr] at h2; cases (hB o f2 hC hK h2); rename_i f1 hf1
                                exact ⟨f1, by simp only [evalMirInsts, hbv]; exact hf1⟩⟩
           | loadMemX dst base idx scale off width =>
               unfold symExecMirTree symExecMirTreeFast symExecMirInstsAux at hsym; dsimp only at hsym; simp only [symExecMirInstsAux_eq] at hsym
@@ -3108,8 +2711,7 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
               all_goals try contradiction
               rename_i eb ei
               cases hcont : symExecMirTree abi fn cuts (depth + 1) (rm.insert dst (.eff nextEff)) sm fl facts (nextEff + 1) rest term with
-              | none => simp [hcont] at hsym
-              | some cont =>
+              | none => simp [hcont] at hsym | some cont =>
                   simp only [hcont, Option.map_some, Option.some.injEq] at hsym; subst hsym
                   obtain ⟨vb, hbe, hbv⟩ := hrag base eb hb
                   obtain ⟨vi, hie, hiv⟩ := hrag idx ei hi
@@ -3134,8 +2736,7 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
                            obtain ⟨f2, hf2⟩ := hF o f1 hC hK (by simpa [evalMirInsts, hbv, hiv] using h1)
                            exact ⟨f2, by simp only [evalSymTree, haddr]; exact hf2⟩,
                          fun o f2 hC hK h2 => by
-                           simp only [evalSymTree, haddr] at h2
-                           obtain ⟨f1, hf1⟩ := hB o f2 hC hK h2
+                           simp only [evalSymTree, haddr] at h2; cases (hB o f2 hC hK h2); rename_i f1 hf1
                            exact ⟨f1, by simp only [evalMirInsts, hbv, hiv]; exact hf1⟩⟩
           | storeMem base off src width =>
               unfold symExecMirTree symExecMirTreeFast symExecMirInstsAux at hsym; dsimp only at hsym; simp only [symExecMirInstsAux_eq] at hsym
@@ -3143,8 +2744,7 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
               all_goals try contradiction
               rename_i eb es
               cases hcont : symExecMirTree abi fn cuts (depth + 1) rm sm fl facts (nextEff + 1) rest term with
-              | none => simp [hcont] at hsym
-              | some cont =>
+              | none => simp [hcont] at hsym | some cont =>
                   simp only [hcont, Option.map_some, Option.some.injEq] at hsym; subst hsym
                   obtain ⟨vb, hbe, hbv⟩ := hrag base eb hb
                   obtain ⟨vs, hse, hsv⟩ := hrag src es hs
@@ -3162,16 +2762,12 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
                            obtain ⟨f2, hf2⟩ := hF o f1 hC hK (by simpa [evalMirInsts, hbv, hsv] using h1)
                            exact ⟨f2, by simp only [evalSymTree, haddr, hse]; exact hf2⟩,
                          fun o f2 hC hK h2 => by
-                           simp only [evalSymTree, haddr, hse] at h2
-                           obtain ⟨f1, hf1⟩ := hB o f2 hC hK h2
+                           simp only [evalSymTree, haddr, hse] at h2; cases (hB o f2 hC hK h2); rename_i f1 hf1
                            exact ⟨f1, by simp only [evalMirInsts, hbv, hsv]; exact hf1⟩⟩
           | spill sl src =>
               unfold symExecMirTree symExecMirTreeFast symExecMirInstsAux at hsym; dsimp only at hsym; simp only [symExecMirInstsAux_eq] at hsym
-              cases hs : rm.find? src with
-              | none => simp [hs] at hsym
-              | some es =>
-                  simp only [hs] at hsym
-                  obtain ⟨v, hve, hvr⟩ := hrag src es hs
+              cases hs : rm.find? src with | none => simp [hs] at hsym | some es =>
+                  simp only [hs] at hsym; cases (hrag src es hs); rename_i v hpat224; cases hpat224; rename_i hve hvr
                   have hsag' : SlotAgrees slots effEnv (sm.insert sl es) (slotSet st.slots sl v) :=
                     regAgrees_insert slots effEnv sm st.slots hsag sl es v hve
                   obtain ⟨hF, hB⟩ := ih _ _ _ _ _ term tree slots effEnv { st with slots := slotSet st.slots sl v }
@@ -3180,11 +2776,8 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
                          fun o f2 hC hK h2 => by obtain ⟨f1, hf1⟩ := hB o f2 hC hK h2; exact ⟨f1, by simp only [evalMirInsts, hvr]; exact hf1⟩⟩
           | reload dst sl =>
               unfold symExecMirTree symExecMirTreeFast symExecMirInstsAux at hsym; dsimp only at hsym; simp only [symExecMirInstsAux_eq] at hsym
-              cases hs : sm.find? sl with
-              | none => simp [hs] at hsym
-              | some es =>
-                  simp only [hs] at hsym
-                  obtain ⟨v, hve, hvs⟩ := hsag sl es hs
+              cases hs : sm.find? sl with | none => simp [hs] at hsym | some es =>
+                  simp only [hs] at hsym; cases (hsag sl es hs); rename_i v hpat225; cases hpat225; rename_i hve hvs
                   obtain ⟨hF, hB⟩ := ih _ _ _ _ _ term tree slots effEnv { st with regs := regSet st.regs dst v }
                     (regAgrees_insert slots effEnv rm st.regs hrag dst es v hve) hsag hflag
                     (mapFresh_insert nextEff rm hrfr dst es (hsfr sl es hs)) hsfr hffr hfa hff hsym onCall onCut hCm hCutM
@@ -3192,13 +2785,9 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
                          fun o f2 hC hK h2 => by obtain ⟨f1, hf1⟩ := hB o f2 hC hK h2; exact ⟨f1, by simp only [evalMirInsts, hvs]; exact hf1⟩⟩
           | tcStore off width src =>
               unfold symExecMirTree symExecMirTreeFast symExecMirInstsAux at hsym; dsimp only at hsym; simp only [symExecMirInstsAux_eq] at hsym
-              cases hs : rm.find? src with
-              | none => simp [hs] at hsym
-              | some es =>
-                  simp only [hs] at hsym
-                  cases htc : checkNativeTcWrite abi.tcSize off width with
-                  | false => simp [htc] at hsym
-                  | true =>
+              cases hs : rm.find? src with | none => simp [hs] at hsym | some es =>
+                  simp only [hs] at hsym; cases htc : checkNativeTcWrite abi.tcSize off width with
+                  | false => simp [htc] at hsym | true =>
                       simp only [htc, ite_true] at hsym
                       obtain ⟨v, _, hvr⟩ := hrag src es hs
                       obtain ⟨hF, hB⟩ := ih _ _ _ _ _ term tree slots effEnv st hrag hsag hflag hrfr hsfr hffr hfa hff hsym onCall onCut hCm hCutM
@@ -3206,26 +2795,19 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
                              fun o f2 hC hK h2 => by obtain ⟨f1, hf1⟩ := hB o f2 hC hK h2; exact ⟨f1, by simp only [evalMirInsts, hvr, htc, ite_true]; exact hf1⟩⟩
           | callDirect callee argRegs retReg =>
               unfold symExecMirTree symExecMirTreeFast symExecMirInstsAux at hsym; dsimp only at hsym; simp only [symExecMirInstsAux_eq] at hsym
-              cases ha : symLookupList rm argRegs with
-              | none => simp [ha] at hsym
-              | some eargs =>
+              cases ha : symLookupList rm argRegs with | none => simp [ha] at hsym | some eargs =>
                   simp only [ha] at hsym
                   cases hcont : symExecMirTree abi fn cuts (depth + 1) ((symClobberCallerRegs abi rm).insert retReg (.eff nextEff)) sm none facts (nextEff + 1) rest term with
-                  | none => simp [hcont] at hsym
-                  | some cont =>
+                  | none => simp [hcont] at hsym | some cont =>
                       simp only [hcont, Option.map_some, Option.some.injEq] at hsym; subst hsym
                       obtain ⟨argVals, hme, hvr⟩ := symLookupList_reg slots effEnv rm st.regs hrag argRegs eargs ha
                       have hclAg := regAgrees_clobberCaller abi slots effEnv rm st.regs hrag
-                      have hclFr := mapFresh_clobberCaller abi nextEff rm hrfr
-                      refine ⟨?_, ?_⟩
-                      · intro o f1 hC hK h1
-                        cases f1 with
-                        | zero => simp [evalMirInsts] at h1
-                        | succ f1' =>
+                      have hclFr := mapFresh_clobberCaller abi nextEff rm hrfr; refine (.intro ?_ ?_)
+                      . intro o f1 hC hK h1; cases f1 with
+                        | zero => simp [evalMirInsts] at h1 | succ f1' =>
                             simp only [evalMirInsts, hvr] at h1
                             cases hc : evalMirFnSt abi mod callee argVals st.ast f1' with
-                            | timeout => simp [hc] at h1
-                            | done co =>
+                            | timeout => simp [hc] at h1 | done co =>
                                 simp only [hc] at h1
                                 obtain ⟨fc2, hfc2⟩ := hC callee argVals st.ast co f1' (Nat.lt_succ_self f1') hc
                                 cases co with
@@ -3252,14 +2834,10 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
                                             have hfcM := hCm callee argVals st.ast (.ret [rv] tr') fc2 fm (Nat.le_max_left _ _) hfc2
                                             have hfnM := evalSymTree_mono onCall onCut hCm hCutM cont slots _ (nextEff + 1) { st.ast with trace := tr' } o fn2 fm (Nat.le_max_right _ _) hfn2
                                             exact ⟨fm + 1, by simp only [evalSymTree, hme, hfcM]; exact hfnM⟩
-                      · intro o f2 hC hK h2
-                        cases f2 with
-                        | zero => simp [evalSymTree] at h2
-                        | succ f2' =>
-                            simp only [evalSymTree, hme] at h2
-                            cases hc : onCall callee argVals st.ast f2' with
-                            | timeout => simp [hc] at h2
-                            | done co =>
+                      . intro o f2 hC hK h2; cases f2 with
+                        | zero => simp [evalSymTree] at h2 | succ f2' =>
+                            simp only [evalSymTree, hme] at h2; cases hc : onCall callee argVals st.ast f2' with
+                            | timeout => simp [hc] at h2 | done co =>
                                 simp only [hc] at h2
                                 obtain ⟨fc1, hfc1⟩ := hC callee argVals st.ast co f2' (Nat.lt_succ_self f2') hc
                                 cases co with
@@ -3288,13 +2866,10 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
                                             exact ⟨fm + 1, by simp only [evalMirInsts, hvr, hfcM]; exact hfnM⟩
           | callRt sym argRegs retReg =>
               unfold symExecMirTree symExecMirTreeFast symExecMirInstsAux at hsym; dsimp only at hsym; simp only [symExecMirInstsAux_eq] at hsym
-              cases ha : symLookupList rm argRegs with
-              | none => simp [ha] at hsym
-              | some eargs =>
+              cases ha : symLookupList rm argRegs with | none => simp [ha] at hsym | some eargs =>
                   simp only [ha] at hsym
                   cases hcont : symExecMirTree abi fn cuts (depth + 1) ((symClobberCallerRegs abi rm).insert retReg (.eff nextEff)) sm none facts (nextEff + 1) rest term with
-                  | none => simp [hcont] at hsym
-                  | some cont =>
+                  | none => simp [hcont] at hsym | some cont =>
                       simp only [hcont, Option.map_some, Option.some.injEq] at hsym; subst hsym
                       obtain ⟨argVals, hme, hvr⟩ := symLookupList_reg slots effEnv rm st.regs hrag argRegs eargs ha
                       have hclAg := regAgrees_clobberCaller abi slots effEnv rm st.regs hrag
@@ -3312,14 +2887,11 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
                                obtain ⟨f2, hf2⟩ := hF o f1 hC hK (by simpa [evalMirInsts, hvr] using h1)
                                exact ⟨f2, by simp only [evalSymTree, hme]; exact hf2⟩,
                              fun o f2 hC hK h2 => by
-                               simp only [evalSymTree, hme] at h2
-                               obtain ⟨f1, hf1⟩ := hB o f2 hC hK h2
+                               simp only [evalSymTree, hme] at h2; cases (hB o f2 hC hK h2); rename_i f1 hf1
                                exact ⟨f1, by simp only [evalMirInsts, hvr]; exact hf1⟩⟩
           | gcSafepoint ls rels =>
               unfold symExecMirTree symExecMirTreeFast symExecMirInstsAux at hsym; dsimp only at hsym; simp only [symExecMirInstsAux_eq] at hsym
-              cases hsp : symExecSafepoint rm sm ls rels with
-              | none => simp [hsp] at hsym
-              | some rm' =>
+              cases hsp : symExecSafepoint rm sm ls rels with | none => simp [hsp] at hsym | some rm' =>
                   simp only [hsp] at hsym
                   obtain ⟨regs', hex, hrag', hrfr'⟩ := symExecSafepoint_sound slots effEnv rm rm' sm st.regs st.slots nextEff ls rels hrag hsag hrfr hsfr hsp
                   obtain ⟨hF, hB⟩ := ih _ _ none _ _ term tree slots effEnv { st with regs := regs', flags := none }
@@ -3328,13 +2900,10 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
                          fun o f2 hC hK h2 => by obtain ⟨f1, hf1⟩ := hB o f2 hC hK h2; exact ⟨f1, by simp only [evalMirInsts, hex]; exact hf1⟩⟩
           | printReg src =>
               unfold symExecMirTree symExecMirTreeFast symExecMirInstsAux at hsym; dsimp only at hsym; simp only [symExecMirInstsAux_eq] at hsym
-              cases hs : rm.find? src with
-              | none => simp [hs] at hsym
-              | some es =>
+              cases hs : rm.find? src with | none => simp [hs] at hsym | some es =>
                   simp only [hs] at hsym
                   cases hcont : symExecMirTree abi fn cuts (depth + 1) rm sm fl facts (nextEff + 1) rest term with
-                  | none => simp [hcont] at hsym
-                  | some cont =>
+                  | none => simp [hcont] at hsym | some cont =>
                       simp only [hcont, Option.map_some, Option.some.injEq] at hsym; subst hsym
                       obtain ⟨vv, hve, hvr⟩ := hrag src es hs
                       obtain ⟨hF, hB⟩ := ih _ _ _ _ _ term cont slots (fun i => if i == nextEff then some vv else effEnv i)
@@ -3350,22 +2919,17 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
                                obtain ⟨f2, hf2⟩ := hF o f1 hC hK (by simpa [evalMirInsts, hvr] using h1)
                                exact ⟨f2, by simp only [evalSymTree, hve]; exact hf2⟩,
                              fun o f2 hC hK h2 => by
-                               simp only [evalSymTree, hve] at h2
-                               obtain ⟨f1, hf1⟩ := hB o f2 hC hK h2
+                               simp only [evalSymTree, hve] at h2; cases (hB o f2 hC hK h2); rename_i f1 hf1
                                exact ⟨f1, by simp only [evalMirInsts, hvr]; exact hf1⟩⟩
           | allocReg dst sz =>
               unfold symExecMirTree symExecMirTreeFast symExecMirInstsAux at hsym; dsimp only at hsym; simp only [symExecMirInstsAux_eq] at hsym
-              cases hs : rm.find? sz with
-              | none => simp [hs] at hsym
-              | some es =>
+              cases hs : rm.find? sz with | none => simp [hs] at hsym | some es =>
                   simp only [hs] at hsym
                   cases hcont : symExecMirTree abi fn cuts (depth + 1) (rm.insert dst (.eff nextEff)) sm fl facts (nextEff + 1) rest term with
-                  | none => simp [hcont] at hsym
-                  | some cont =>
+                  | none => simp [hcont] at hsym | some cont =>
                       simp only [hcont, Option.map_some, Option.some.injEq] at hsym; subst hsym
                       obtain ⟨vs, hse, hsv⟩ := hrag sz es hs
-                      let ptr := st.ast.nextAlloc
-                      let nxt := ptr + (if vs.toInt > 0 then vs else 8)
+                      let ptr := st.ast.nextAlloc; let nxt := ptr + (if vs.toInt > 0 then vs else 8)
                       obtain ⟨hF, hB⟩ := ih _ _ _ _ _ term cont slots (fun i => if i == nextEff then some ptr else effEnv i)
                         { st with regs := regSet st.regs dst ptr, ast := { st.ast with nextAlloc := nxt } }
                         (regAgrees_stepEff slots effEnv rm st.regs nextEff hrag hrfr dst ptr)
@@ -3380,8 +2944,7 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
                                obtain ⟨f2, hf2⟩ := hF o f1 hC hK (by simpa [evalMirInsts, hsv] using h1)
                                exact ⟨f2, by simp only [evalSymTree, hse]; exact hf2⟩,
                              fun o f2 hC hK h2 => by
-                               simp only [evalSymTree, hse] at h2
-                               obtain ⟨f1, hf1⟩ := hB o f2 hC hK h2
+                               simp only [evalSymTree, hse] at h2; cases (hB o f2 hC hK h2); rename_i f1 hf1
                                exact ⟨f1, by simp only [evalMirInsts, hsv]; exact hf1⟩⟩
           | reuseReg dst buf sz =>
               unfold symExecMirTree symExecMirTreeFast symExecMirInstsAux at hsym; dsimp only at hsym; simp only [symExecMirInstsAux_eq] at hsym
@@ -3389,8 +2952,7 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
               all_goals try contradiction
               rename_i eb es
               cases hcont : symExecMirTree abi fn cuts (depth + 1) (rm.insert dst (.eff nextEff)) sm fl facts (nextEff + 1) rest term with
-              | none => simp [hcont] at hsym
-              | some cont =>
+              | none => simp [hcont] at hsym | some cont =>
                   simp only [hcont, Option.map_some, Option.some.injEq] at hsym; subst hsym
                   obtain ⟨vb, hbe, hbv⟩ := hrag buf eb hb
                   obtain ⟨vs, _, hsv⟩ := hrag sz es hs
@@ -3408,20 +2970,17 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
                            obtain ⟨f2, hf2⟩ := hF o f1 hC hK (by simpa [evalMirInsts, hbv, hsv] using h1)
                            exact ⟨f2, by simp only [evalSymTree, hbe]; exact hf2⟩,
                          fun o f2 hC hK h2 => by
-                           simp only [evalSymTree, hbe] at h2
-                           obtain ⟨f1, hf1⟩ := hB o f2 hC hK h2
+                           simp only [evalSymTree, hbe] at h2; cases (hB o f2 hC hK h2); rename_i f1 hf1
                            exact ⟨f1, by simp only [evalMirInsts, hbv, hsv]; exact hf1⟩⟩
           | checkBoundsReg dst idx len =>
               unfold symExecMirTree symExecMirTreeFast symExecMirInstsAux at hsym; dsimp only at hsym; simp only [symExecMirInstsAux_eq] at hsym
               cases ha : rm.find? idx <;> cases hb : rm.find? len <;> simp only [ha, hb] at hsym
               all_goals try contradiction
-              rename_i ei el
-              obtain ⟨vi, hie, hiv⟩ := hrag idx ei ha
+              rename_i ei el; cases (hrag idx ei ha); rename_i vi hpat244; cases hpat244; rename_i hie hiv
               obtain ⟨vl, hle, hlv⟩ := hrag len el hb
               cases hsafe : symEffAlwaysSafe (.checkBounds ei el) with
               | true =>
-                  simp only [hsafe, ite_true] at hsym
-                  have hoob : (vi.toInt < 0 || vi.toInt ≥ vl.toInt) = false := by
+                  simp only [hsafe, ite_true] at hsym; have hoob : (vi.toInt < 0 || vi.toInt >= vl.toInt) = false := by
                     cases ei <;> cases el <;> simp [symEffAlwaysSafe] at hsafe
                     rename_i ci cl; simp [evalSym] at hie hle; subst hie; subst hle
                     have h1 : ¬ (ci.toInt < 0) := by omega
@@ -3435,8 +2994,7 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
               | false =>
                   simp only [hsafe, Bool.false_eq_true, ite_false] at hsym
                   cases hcont : symExecMirTree abi fn cuts (depth + 1) (rm.insert dst (.eff nextEff)) sm fl facts (nextEff + 1) rest term with
-                  | none => simp [hcont] at hsym
-                  | some cont =>
+                  | none => simp [hcont] at hsym | some cont =>
                       simp only [hcont, Option.map_some, Option.some.injEq] at hsym; subst hsym
                       obtain ⟨hF, hB⟩ := ih _ _ _ _ _ term cont slots (fun i => if i == nextEff then some vi else effEnv i)
                         { st with regs := regSet st.regs dst vi }
@@ -3449,16 +3007,14 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
                         (low3Facts_stepEff slots effEnv facts nextEff vi hfa hff)
                         (fun e he => freshEffs_mono (Nat.le_succ nextEff) (hff e he)) hcont onCall onCut hCm hCutM
                       refine ⟨?_, ?_⟩
-                      · intro o f1 hC hK h1
-                        simp only [evalMirInsts, hiv, hlv] at h1
+                      . intro o f1 hC hK h1; simp only [evalMirInsts, hiv, hlv] at h1
                         cases hoob : (decide (vi.toInt < 0) || decide (vi.toInt ≥ vl.toInt))
                         · simp only [hoob, Bool.false_eq_true, ite_false] at h1
                           obtain ⟨f2, hf2⟩ := hF o f1 hC hK h1
                           exact ⟨f2, by simp only [evalSymTree, hie, hle, hoob, Bool.false_eq_true, ite_false]; exact hf2⟩
                         · simp only [hoob, ite_true] at h1
                           exact ⟨0, by simp only [evalSymTree, hie, hle, hoob, ite_true]; exact h1⟩
-                      · intro o f2 hC hK h2
-                        simp only [evalSymTree, hie, hle] at h2
+                      . intro o f2 hC hK h2; simp only [evalSymTree, hie, hle] at h2
                         cases hoob : (decide (vi.toInt < 0) || decide (vi.toInt ≥ vl.toInt))
                         · simp only [hoob, Bool.false_eq_true, ite_false] at h2
                           obtain ⟨f1, hf1⟩ := hB o f2 hC hK h2
@@ -3469,15 +3025,11 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
               unfold symExecMirTree symExecMirTreeFast symExecMirInstsAux at hsym; dsimp only at hsym; simp only [symExecMirInstsAux_eq] at hsym
               by_cases hge8 : tag ≥ 8
               · simp [hge8] at hsym
-              · simp only [hge8, ite_false] at hsym
-                have hlt8 : tag < 8 := by omega
-                cases hv : rm.find? v with
-                | none => simp [hv] at hsym
-                | some ev =>
+              . simp only [hge8, ite_false] at hsym; have hlt8 : tag < 8 := by omega
+                cases hv : rm.find? v with | none => simp [hv] at hsym | some ev =>
                     simp only [hv] at hsym
                     cases hcont : symExecMirTree abi fn cuts (depth + 1) (rm.insert dst ev) sm fl (if tag == 0 then ev :: facts else facts) nextEff rest term with
-                    | none => simp only [hcont, Option.map_none] at hsym; cases hsym
-                    | some cont =>
+                    | none => simp only [hcont, Option.map_none] at hsym; cases hsym | some cont =>
                         simp only [hcont, Option.map_some, Option.some.injEq] at hsym; subst hsym
                         obtain ⟨vv, hve, hvv⟩ := hrag v ev hv
                         let cond := normBinFacts facts .eq (normBinFacts facts .bitAnd ev (.const 7)) (.const (Int64.ofNat tag))
@@ -3486,8 +3038,7 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
                             (evalSym_normBinFacts slots effEnv facts hfa .bitAnd ev (.const 7) vv 7 hve rfl) rfl
                         have hTagIff : (tvEq64 (tvAnd64 vv 7) (Int64.ofNat tag) != 0) = !((vv.toUInt64 &&& 7).toNat != tag) := by
                           have h7 : (tvAnd64 vv 7 == Int64.ofNat tag) = ((vv.toUInt64 &&& 7).toNat == tag) := by
-                            simp only [tvAnd64, BEq.beq]
-                            have h1 : (vv &&& 7).toUInt64 = (vv.toUInt64 &&& 7) := rfl
+                            simp only [tvAnd64, BEq.beq]; have h1 : (vv &&& 7).toUInt64 = (vv.toUInt64 &&& 7) := rfl
                             have h2 : (Int64.ofNat tag).toUInt64.toNat = tag := by change tag % 18446744073709551616 = tag; omega
                             by_cases heq : (vv &&& 7) = Int64.ofNat tag
                             · have : (vv.toUInt64 &&& 7).toNat = tag := by rw [← h1, heq]; exact h2
@@ -3496,16 +3047,14 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
                                 intro he2; apply heq; apply Int64.toBitVec_inj.mp; apply BitVec.eq_of_toNat_eq
                                 change (vv.toUInt64 &&& 7).toNat = (Int64.ofNat tag).toUInt64.toNat; rw [he2, h2]
                               simp [heq]; exact this
-                          simp only [tvEq64, h7]
-                          cases h8 : ((vv.toUInt64 &&& 7).toNat == tag)
+                          simp only [tvEq64, h7]; cases h8 : ((vv.toUInt64 &&& 7).toNat == tag)
                           · simp only [bne, h8, Bool.false_eq_true, ite_false, Bool.not_false]; decide
                           · simp only [bne, h8, ite_true, Bool.not_true]; decide
                         cases hbad : ((vv.toUInt64 &&& 7).toNat != tag) with
                         | true =>
                             have hcnz : (tvEq64 (tvAnd64 vv 7) (Int64.ofNat tag) != 0) = false := by rw [hTagIff, hbad]; rfl
                             refine ⟨?_, ?_⟩
-                            · intro o f1 _ _ h1
-                              simp only [evalMirInsts, hvv, hbad, ite_true] at h1
+                            . intro o f1 _ _ h1; simp only [evalMirInsts, hvv, hbad, ite_true] at h1
                               refine ⟨0, ?_⟩
                               rw [evalSymTree_normIte onCall onCut slots nextEff effEnv cond _ hcond]
                               simp only [evalSymTree, hcond, hcnz, Bool.false_eq_true, ite_false]; exact h1
@@ -3518,8 +3067,7 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
                             have hfa' : Low3FactsHold slots effEnv (if tag == 0 then ev :: facts else facts) := by
                               cases ht0 : (tag == 0)
                               · simp only [Bool.false_eq_true, ite_false]; exact hfa
-                              · simp only [ite_true]
-                                have ht0' : tag = 0 := beq_iff_eq.mp ht0
+                              . simp only [ite_true]; have ht0' : tag = 0 := beq_iff_eq.mp ht0
                                 have hv0 : (vv &&& 7) = 0 := by
                                   subst ht0'; simp only [bne, Bool.not_eq_false', beq_iff_eq] at hbad
                                   apply Int64.toBitVec_inj.mp; apply BitVec.eq_of_toNat_eq; exact hbad
@@ -3534,8 +3082,7 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
                             refine ⟨?_, ?_⟩
                             · intro o f1 hC hK h1
                               simp only [evalMirInsts, hvv, hbad, Bool.false_eq_true, ite_false] at h1
-                              obtain ⟨f2, hf2⟩ := hF o f1 hC hK h1
-                              refine ⟨f2, ?_⟩
+                              cases (hF o f1 hC hK h1); rename_i f2 hf2; refine (.intro f2 ?_)
                               rw [evalSymTree_normIte onCall onCut slots nextEff effEnv cond _ hcond]
                               simp only [evalSymTree, hcond, hcnz, ite_true]; exact hf2
                             · intro o f2 hC hK h2
@@ -3551,18 +3098,13 @@ theorem symExecMirTree_sound (abi : TargetAbi) (mod : MirMod) (depth : Nat) :
           | clobberReg dst clob =>
               unfold symExecMirTree symExecMirTreeFast symExecMirInstsAux at hsym; dsimp only at hsym; simp only [symExecMirInstsAux_eq] at hsym
               have hrag' : RegAgrees slots effEnv (rm.erase dst) (regUnset st.regs dst) := by
-                intro u e hu
-                rw [NatMap.find?_erase] at hu
-                cases hud : (u == dst) with
-                | true => simp [hud] at hu
-                | false =>
+                intro u e hu; rw [NatMap.find?_erase] at hu; cases hud : (u == dst) with
+                | true => simp [hud] at hu | false =>
                     simp only [hud, Bool.false_eq_true, ite_false] at hu
                     obtain ⟨v, hv1, hv2⟩ := hrag u e hu
                     exact ⟨v, hv1, by simp [regUnset, hud, hv2]⟩
               have hrfr' : MapFresh nextEff (rm.erase dst) := by
-                intro u e hu
-                rw [NatMap.find?_erase] at hu
-                cases hud : (u == dst) with
+                intro u e hu; rw [NatMap.find?_erase] at hu; cases hud : (u == dst) with
                 | true => simp [hud] at hu
                 | false => simp only [hud, Bool.false_eq_true, ite_false] at hu; exact hrfr u e hu
               have hfl' : FlagAgrees slots effEnv (if clob then none else fl) (if clob then none else st.flags) := by
@@ -3590,23 +3132,17 @@ private theorem checkModMir_find_pair (optMod : AirMod) (abi : TargetAbi) (wit :
   induction fsL generalizing fsM with
   | nil => cases fsM with | nil => exact ⟨fun _ hf => by simp at hf, fun _ hf => by simp at hf⟩ | cons _ _ => simp [checkModMirRefines] at h
   | cons fL rL ih =>
-      cases fsM with
-      | nil => simp [checkModMirRefines] at h
-      | cons fM rM =>
-          simp only [checkModMirRefines, Bool.and_eq_true] at h
-          have hnm : fL.name = fM.name := by
+      cases fsM with | nil => simp [checkModMirRefines] at h | cons fM rM =>
+          simp only [checkModMirRefines, Bool.and_eq_true] at h; have hnm : fL.name = fM.name := by
             have := h.1; simp only [checkMirFnRefines_eq, Bool.and_eq_true] at this; exact beq_iff_eq.mp this.1.1.1.1.1.1.1
-          obtain ⟨ih1, ih2⟩ := ih rM h.2
-          constructor
-          · intro g hg; simp only [List.find?_cons] at hg ⊢
-            cases heq : (fL.name == nm)
+          cases (ih rM h.2); rename_i ih1 ih2; constructor
+          . intro g hg; simp only [List.find?_cons] at hg |-; cases heq : (fL.name == nm)
             · simp only [heq] at hg; have heqM : (fM.name == nm) = false := by rw [← hnm]; exact heq
               simp only [heqM]; exact ih1 g hg
             · simp only [heq, Option.some.injEq] at hg; subst hg
               have heqM : (fM.name == nm) = true := by rw [← hnm]; exact heq
               exact ⟨fM, by simp [heqM], h.1⟩
-          · intro g hg; simp only [List.find?_cons] at hg ⊢
-            cases heq : (fM.name == nm)
+          . intro g hg; simp only [List.find?_cons] at hg |-; cases heq : (fM.name == nm)
             · simp only [heq] at hg; have heqL : (fL.name == nm) = false := by rw [hnm]; exact heq
               simp only [heqL]; exact ih2 g hg
             · simp only [heq, Option.some.injEq] at hg; subst hg
@@ -3615,13 +3151,8 @@ private theorem checkModMir_find_pair (optMod : AirMod) (abi : TargetAbi) (wit :
 
 private theorem s2CutsBijective_find_air {cs : List Stage2CutSpec} (hb : s2CutsBijective cs = true)
     {c : Stage2CutSpec} (hmem : c ∈ cs) : cs.find? (fun q => q.airCut == c.airCut) = some c := by
-  induction cs with
-  | nil => cases hmem
-  | cons q qs ih =>
-      have hb := s2CutsBijective_cons q qs hb
-      cases hmem with
-      | head => simp
-      | tail _ hmt =>
+  induction cs with | nil => cases hmem | cons q qs ih =>
+      have hb := s2CutsBijective_cons q qs hb; cases hmem with | head => simp | tail _ hmt =>
           have hne : (q.airCut == c.airCut) = false := by
             by_cases he : q.airCut == c.airCut
             · have h1 : qs.any (fun r => r.airCut == q.airCut || r.mirCut == q.mirCut) = true := by
@@ -3633,13 +3164,8 @@ private theorem s2CutsBijective_find_air {cs : List Stage2CutSpec} (hb : s2CutsB
 private theorem s2CutsBijective_find_mir {cs : List Stage2CutSpec} (hb : s2CutsBijective cs = true)
     {c : Stage2CutSpec} (hmem : c ∈ cs) :
     (cs.map (fun q => (q.mirCut, q.airCut))).find? (fun p => p.1 == c.mirCut) = some (c.mirCut, c.airCut) := by
-  induction cs with
-  | nil => cases hmem
-  | cons q qs ih =>
-      have hb := s2CutsBijective_cons q qs hb
-      cases hmem with
-      | head => simp
-      | tail _ hmt =>
+  induction cs with | nil => cases hmem | cons q qs ih =>
+      have hb := s2CutsBijective_cons q qs hb; cases hmem with | head => simp | tail _ hmt =>
           have hne : (q.mirCut == c.mirCut) = false := by
             by_cases he : q.mirCut == c.mirCut
             · have h1 : qs.any (fun r => r.airCut == q.airCut || r.mirCut == q.mirCut) = true := by
@@ -3660,8 +3186,7 @@ private theorem evalSymTree_rename_s2
       evalSymTree onCall onCutL slots effIdx effEnv (renameSymTreeCuts cmap t) st fuel =
       evalSymTree onCall onCutM slots effIdx effEnv t st fuel := by
   induction t with
-  | ret _ | trap _ | tailcall _ _ => intro _ _ _ _ _; rfl
-  | jmp cid es =>
+  | ret _ | trap _ | tailcall _ _ => intro _ _ _ _ _; rfl | jmp cid es =>
       intro slots effIdx effEnv st fuel; simp only [renameSymTreeCuts]
       cases hmap : cmap.find? (fun p => p.1 == cid) with
       | none =>
@@ -3673,31 +3198,18 @@ private theorem evalSymTree_rename_s2
             simp only [evalSymTree]; cases es.mapM (evalSym slots effEnv) with
             | none => rfl | some vs => have := hCutEq cid vs st f'; simp [hmap] at this; exact this
   | branch c tb fb iht ihf =>
-      intro slots effIdx effEnv st fuel; simp only [renameSymTreeCuts, evalSymTree]
-      cases evalSym slots effEnv c with
-      | none => rfl
-      | some cv =>
+      intro slots effIdx effEnv st fuel; simp only [renameSymTreeCuts, evalSymTree]; cases evalSym slots effEnv c with
+      | none => rfl | some cv =>
           by_cases hnz : (cv != 0)
           · simp only [hnz, ite_true]; exact iht _ _ _ _ _
           · simp only [hnz]; exact ihf _ _ _ _ _
   | letJoin lhs cont ihl ihc =>
-      intro slots effIdx effEnv st fuel; simp only [renameSymTreeCuts, evalSymTree]
-      rw [ihl]
-      cases evalSymTree onCall onCutM slots effIdx effEnv lhs st fuel with
-      | timeout => rfl
-      | done ol =>
-          cases ol with
-          | ub | trap _ _ => rfl
-          | ret rvs _ =>
-              cases rvs with
-              | nil => rfl
-              | cons v rs =>
-                  cases rs with
-                  | nil => exact ihc _ _ _ _ _
-                  | cons _ _ => rfl
+      intro slots effIdx effEnv st fuel; simp only [renameSymTreeCuts, evalSymTree]; rw [ihl]
+      cases evalSymTree onCall onCutM slots effIdx effEnv lhs st fuel with | timeout => rfl | done ol =>
+          cases ol with | ub | trap _ _ => rfl | ret rvs _ =>
+              cases rvs with | nil => rfl | cons v rs => cases rs with | nil => exact ihc _ _ _ _ _ | cons _ _ => rfl
   | eff e next ih =>
-      intro slots effIdx effEnv st fuel; simp only [renameSymTreeCuts, evalSymTree]
-      cases e with
+      intro slots effIdx effEnv st fuel; simp only [renameSymTreeCuts, evalSymTree]; cases e with
       | divS ea eb =>
           dsimp only; cases evalSym slots effEnv ea <;> cases evalSym slots effEnv eb <;> dsimp only <;> try rfl
           rename_i va vb; cases (vb == 0)
@@ -3730,12 +3242,10 @@ private theorem evalSymTree_rename_s2
       | printI64 ev | allocFresh ev | reuseInPlace ev _ => dsimp only; cases evalSym slots effEnv ev with | none => rfl | some _ => exact ih _ _ _ _ _
       | tvecLen _ ev _ =>
           dsimp only; cases evalSym slots effEnv ev with
-          | none => rfl
-          | some _ => dsimp only; split <;> exact ih _ _ _ _ _
+          | none => rfl | some _ => dsimp only; split <;> exact ih _ _ _ _ _
       | i64Clz ev =>
           dsimp only; cases evalSym slots effEnv ev with
-          | none => rfl
-          | some _ => dsimp only; split <;> exact ih _ _ _ _ _
+          | none => rfl | some _ => dsimp only; split <;> exact ih _ _ _ _ _
 
 private noncomputable def mirCutOracle (abi : TargetAbi) (mod : MirMod) (fn : MirFn) (cuts : List Stage2CutSpec)
     (mid : BlockId) (as : List Int64) (ast : AirState) (_ : Nat) : EvalRes :=
@@ -3763,30 +3273,20 @@ private theorem regAgrees_of_evalRegList (rs : List RegId) (vs : List Int64) (re
       evalRegList regs ps = some as →
       RegAgrees (fun k => vs[k]?) (fun _ => none) (initSymMap.go idx m ps) regs := by
     intro idx m ps
-    induction ps generalizing idx m with
-    | nil => intro as _ _ _ hag _; exact hag
-    | cons p ps ih =>
-        intro as hdist hdisj hshift hag hev
-        have hdist := varsDistinct_cons p ps hdist
-        simp only [evalRegList] at hev
-        cases hp : regs p with
-        | none => simp [hp] at hev
-        | some a =>
-            cases hr : evalRegList regs ps with
-            | none => simp [hp, hr] at hev
-            | some as' =>
+    induction ps generalizing idx m with | nil => intro as _ _ _ hag _; exact hag | cons p ps ih =>
+        intro as hdist hdisj hshift hag hev; have hdist := varsDistinct_cons p ps hdist
+        simp only [evalRegList] at hev; cases hp : regs p with | none => simp [hp] at hev | some a =>
+            cases hr : evalRegList regs ps with | none => simp [hp, hr] at hev | some as' =>
                 simp only [hp, hr, Option.some.injEq] at hev; subst hev
                 have hag' : RegAgrees (fun k => vs[k]?) (fun _ => none) (m.insert p (.slot idx)) regs := by
-                  intro r e hf; rw [NatMap.find?_insert] at hf
-                  by_cases hrp : r == p
+                  intro r e hf; rw [NatMap.find?_insert] at hf; by_cases hrp : r == p
                   · simp [hrp] at hf; subst hf
                     have ha0 : vs[idx]? = some a := by simpa using hshift 0 (Nat.zero_lt_succ _)
                     exact ⟨a, by simp [evalSym, ha0], by rw [beq_iff_eq.mp hrp]; exact hp⟩
                   · simp [hrp] at hf; exact hag r e hf
                 exact ih (idx + 1) (m.insert p (.slot idx)) as' hdist.2
                   (fun r hmem => by
-                    rw [NatMap.find?_insert]
-                    have hne : (r == p) = false := by
+                    rw [NatMap.find?_insert]; have hne : (r == p) = false := by
                       by_cases h1 : r = p
                       · subst h1; rw [hdist.1] at hmem; contradiction
                       · simp [BEq.beq, h1]
@@ -3807,25 +3307,16 @@ private theorem evalAirInsts_det_s2 (mod : AirMod) (fn : AirFn) (insts : List Ai
 private theorem regBindList_keep (ps : List RegId) (as : List Int64) (r0 r1 : RegId → Option Int64) (v : RegId)
     (hbind : regBindList r0 ps as = some r1) (hnot : ps.contains v = false) : r1 v = r0 v := by
   induction ps generalizing as r0 with
-  | nil => cases as <;> simp [regBindList] at hbind; subst hbind; rfl
-  | cons q qs ih =>
-      cases as with
-      | nil => simp [regBindList] at hbind
-      | cons b bs =>
+  | nil => cases as <;> simp [regBindList] at hbind; subst hbind; rfl | cons q qs ih =>
+      cases as with | nil => simp [regBindList] at hbind | cons b bs =>
           simp only [List.contains_cons, Bool.or_eq_false_iff, beq_eq_false_iff_ne] at hnot
-          simp only [regBindList] at hbind
-          rw [ih bs (regSet r0 q b) hbind hnot.2]; simp [regSet, BEq.beq, hnot.1]
+          simp only [regBindList] at hbind; rw [ih bs (regSet r0 q b) hbind hnot.2]; simp [regSet, BEq.beq, hnot.1]
 
 private theorem evalRegList_of_regBind (rs : List RegId) (vs : List Int64) (r0 rg : RegId → Option Int64)
     (hd : varsDistinct rs = true) (hb : regBindList r0 rs vs = some rg) : evalRegList rg rs = some vs := by
-  induction rs generalizing vs r0 with
-  | nil => cases vs <;> simp [regBindList] at hb; rfl
-  | cons r rest ih =>
-      cases vs with
-      | nil => simp [regBindList] at hb
-      | cons v vs' =>
-          have hd := varsDistinct_cons r rest hd
-          simp only [regBindList] at hb
+  induction rs generalizing vs r0 with | nil => cases vs <;> simp [regBindList] at hb; rfl | cons r rest ih =>
+      cases vs with | nil => simp [regBindList] at hb | cons v vs' =>
+          have hd := varsDistinct_cons r rest hd; simp only [regBindList] at hb
           have hkeep : rg r = some v := by simpa [regSet] using regBindList_keep rest vs' (regSet r0 r v) rg r hb hd.1
           simp [evalRegList, hkeep, ih vs' (regSet r0 r v) hd.2 hb]
 
@@ -3861,8 +3352,7 @@ theorem checkStage2Mod_eval_eq (optMod : AirMod) (mirMod : MirMod) (abi : Target
         (let (cuts, dep) := resolveFnS2Wit wit fL fM
          match symExecAirTree optMod fL (cuts.map (·.airCut)) [] dep (initSymMap psL) [] 0 bL.insts bL.term,
                symExecMirTree abi fM cuts dep rm0 .empty none [] 0 bM.insts bM.term with
-         | some tL, some tM => tL = renameSymTreeCuts (cuts.map (fun c => (c.mirCut, c.airCut))) tM
-         | _, _ => False) →
+         | some tL, some tM => tL = renameSymTreeCuts (cuts.map (fun c => (c.mirCut, c.airCut))) tM | _, _ => False) ->
         evalAirInsts optMod fL bL.insts bL.term eL stM.ast f1 = .done o →
         ∃ f2, evalMirInsts abi mirMod fM bM.insts bM.term { stM with flags := none } f2 = .done o := by
       intro fL fM bL bM psL rm0 slotEnv e0L eL stM o hfn heagL hragM hrfrM hEqT h1
@@ -3874,29 +3364,21 @@ theorem checkStage2Mod_eval_eq (optMod : AirMod) (mirMod : MirMod) (abi : Target
       cases hfLb : fL.blks <;> cases hfMb : fM.blks <;> simp only [hfLb, hfMb] at hblks
       all_goals try contradiction
       cases hsh0 : symExecAirTree optMod fL (cuts.map (·.airCut)) [] dep (initSymMap fL.params) [] 0 _ _ with
-      | none => rw [hsh0] at hblks; cases hblks
-      | some _ =>
+      | none => rw [hsh0] at hblks; cases hblks | some _ =>
           cases hsm0 : symExecMirTree abi fM cuts dep (initMirEntrySymMap fM.savedCalleeRegs fM.paramRegs) .empty none [] 0 _ _ with
-          | none => rw [hsh0, hsm0] at hblks; cases hblks
-          | some _ =>
-              rw [hsh0, hsm0] at hblks; simp only [Bool.and_eq_true, List.all_eq_true] at hblks
-              dsimp only at hEqT
+          | none => rw [hsh0, hsm0] at hblks; cases hblks | some _ =>
+              rw [hsh0, hsm0] at hblks; simp only [Bool.and_eq_true, List.all_eq_true] at hblks; dsimp only at hEqT
               cases htL : symExecAirTree optMod fL (cuts.map (·.airCut)) [] dep (initSymMap psL) [] 0 bL.insts bL.term with
-              | none => rw [htL] at hEqT; exact False.elim hEqT
-              | some tL =>
+              | none => rw [htL] at hEqT; exact False.elim hEqT | some tL =>
                   cases htM : symExecMirTree abi fM cuts dep rm0 .empty none [] 0 bM.insts bM.term with
-                  | none => rw [htL, htM] at hEqT; exact False.elim hEqT
-                  | some tM =>
-                      rw [htL, htM] at hEqT; dsimp only at hEqT
-                      let revMap := cuts.map (fun c => (c.mirCut, c.airCut))
+                  | none => rw [htL, htM] at hEqT; exact False.elim hEqT | some tM =>
+                      rw [htL, htM] at hEqT; dsimp only at hEqT; let revMap := cuts.map (fun c => (c.mirCut, c.airCut))
                       let onCutL : BlockId → List Int64 → AirState → Nat → EvalRes := fun aid as st' f' =>
                         match cuts.find? (fun c => c.airCut == aid) with
-                        | some cs => mirCutOracle abi mirMod fM cuts cs.mirCut as st' f'
-                        | none => .timeout
+                        | some cs => mirCutOracle abi mirMod fM cuts cs.mirCut as st' f' | none => .timeout
                       let onCutM : BlockId → List Int64 → AirState → Nat → EvalRes := fun mid as st' f' =>
                         match findMirCut? cuts mid with
-                        | some _ => mirCutOracle abi mirMod fM cuts mid as st' f'
-                        | none => onCutL mid as st' f'
+                        | some _ => mirCutOracle abi mirMod fM cuts mid as st' f' | none => onCutL mid as st' f'
                       have honLMono : ∀ c as st' o' fa fb, fa ≤ fb → onCutL c as st' fa = .done o' → onCutL c as st' fb = .done o' := by intro c as st' o' fa fb _ h; exact h
                       have honMMono : ∀ c as st' o' fa fb, fa ≤ fb → onCutM c as st' fa = .done o' → onCutM c as st' fb = .done o' := by intro c as st' o' fa fb _ h; exact h
                       obtain ⟨hSndL, _⟩ := symExecAirTree_sound optMod dep fL (cuts.map (·.airCut)) []
@@ -3913,9 +3395,7 @@ theorem checkStage2Mod_eval_eq (optMod : AirMod) (mirMod : MirMod) (abi : Target
                         have hca : cs.airCut = c := hcsx.trans (beq_iff_eq.mp hxe).symm
                         have hfindC := s2CutsBijective_find_air hbij hcsm; rw [hca] at hfindC
                         have hcp := hblks.2 cs hcsm; simp only [checkMirCutPair, hca, hfb] at hcp
-                        cases hfbM : findMirBlk? fM cs.mirCut with
-                        | none => simp [hfbM] at hcp
-                        | some bM' =>
+                        cases hfbM : findMirBlk? fM cs.mirCut with | none => simp [hfbM] at hcp | some bM' =>
                             simp only [hfbM, Bool.and_eq_true, beq_iff_eq] at hcp
                             have hlenM : cs.liveRegs.length = as.length := by
                               rw [← hcp.1.1.1]; have his := envBindList_isSome_iff e1 b.params as; rw [hbe] at his; exact beq_iff_eq.mp his.symm
@@ -3942,11 +3422,8 @@ theorem checkStage2Mod_eval_eq (optMod : AirMod) (mirMod : MirMod) (abi : Target
                                     exact hgo cuts hbij hcsm
                                   rw [hfcS] at hfc0; cases hfc0; rw [hfbM] at hfb0; cases hfb0
                                   exact (ih f' hlt).2 fL fM cs b bM' e1 e1' as st' o' hfn0 (by rw [hrw]; exact hcsm) (by rw [hca]; exact hfb) hfbM hbe hev st0 hrgS hast0
-                                refine ⟨0, ?_⟩
-                                simp only [onCutL, hfindC]; unfold mirCutOracle
-                                split
-                                · rename_i hex; congr 1
-                                  have hfcS : findMirCut? cuts cs.mirCut = some cs := by
+                                refine (.intro 0 ?_); simp only [onCutL, hfindC]; unfold mirCutOracle; split
+                                . rename_i hex; congr 1; have hfcS : findMirCut? cuts cs.mirCut = some cs := by
                                     have hgo : ∀ qs, s2CutsBijective qs = true → cs ∈ qs → findMirCut? qs cs.mirCut = some cs := by
                                       intro qs; induction qs with | nil => intro _ hm; cases hm | cons q qr ihq =>
                                         intro hbq hm; have hbq := s2CutsBijective_cons q qr hbq
@@ -3965,17 +3442,14 @@ theorem checkStage2Mod_eval_eq (optMod : AirMod) (mirMod : MirMod) (abi : Target
                                   exact evalMirInsts_det abi mirMod fM bM'.insts bM'.term { st0 with flags := none } _ o' fa fb hfa' hfb'
                                 · rename_i hnex; exact absurd ⟨o', hall⟩ hnex
                       obtain ⟨ft, hft⟩ := hFL o f1 (fun nm as st' o' f' hlt => (ih f' hlt).1 nm as st' o') hCutFwd h1
-                      rw [hEqT] at hft
-                      have hCutRen : ∀ cid as st' f',
+                      rw [hEqT] at hft; have hCutRen : forall cid as st' f',
                           onCutL (match revMap.find? (fun p => p.1 == cid) with | some (_, c') => c' | none => cid) as st' f' =
                           onCutM cid as st' f' := by
                         intro cid as st' f'
                         cases hfc : findMirCut? cuts cid with
                         | none =>
                             have hnone : revMap.find? (fun p => p.1 == cid) = none := by
-                              cases hf : revMap.find? (fun p => p.1 == cid) with
-                              | none => rfl
-                              | some p =>
+                              cases hf : revMap.find? (fun p => p.1 == cid) with | none => rfl | some p =>
                                   have hm0 := List.mem_of_find?_eq_some hf
                                   have hpe : p.1 = cid := beq_iff_eq.mp (List.find?_some (p := fun (q : BlockId × BlockId) => q.1 == cid) hf)
                                   simp only [revMap, List.mem_map] at hm0; obtain ⟨q, hqm, hqp⟩ := hm0
@@ -3999,26 +3473,20 @@ theorem checkStage2Mod_eval_eq (optMod : AirMod) (mirMod : MirMod) (abi : Target
                         htM (evalMirFnSt abi mirMod) onCutM (fun _ _ _ _ _ _ hle h => (evalMir_mono_aux abi mirMod _).2 _ _ _ _ _ hle h) honMMono
                       exact hBM o ft (fun nm as st' o' f' _ h => ⟨f', h⟩)
                         (fun cs b as st' o' f' hfc hfb hrg _ hc => by
-                          simp only [onCutM, hfc] at hc; unfold mirCutOracle at hc
-                          split at hc
+                          simp only [onCutM, hfc] at hc; unfold mirCutOracle at hc; split at hc
                           · rename_i hex; simp only [EvalRes.done.injEq] at hc; subst hc
                             exact Classical.choose_spec hex cs b st' hfc hfb hrg rfl
                           · cases hc) hft
     refine ⟨?_, ?_⟩
-    · intro fnName args ast o h1
-      simp only [evalAirFn] at h1
-      cases hfL : findFn? optMod fnName with
+    . intro fnName args ast o h1; simp only [evalAirFn] at h1; cases hfL : findFn? optMod fnName with
       | none =>
-          simp only [hfL] at h1
-          cases hfM : findMirFn? mirMod fnName with
-          | none => exact ⟨0, by simp only [evalMirFnSt, hfM]; exact h1⟩
-          | some fM =>
+          simp only [hfL] at h1; cases hfM : findMirFn? mirMod fnName with
+          | none => exact (.intro 0 (by simp only [evalMirFnSt, hfM]; exact h1)) | some fM =>
               obtain ⟨fL, hfL', _⟩ := (checkModMir_find_pair optMod abi wit optMod.funcs mirMod.funcs fnName hMod).2 fM hfM
               change findFn? optMod fnName = some fL at hfL'; rw [hfL] at hfL'; cases hfL'
       | some fL =>
           obtain ⟨fM, hfM0, hfn⟩ := (checkModMir_find_pair optMod abi wit optMod.funcs mirMod.funcs fnName hMod).1 fL hfL
-          have hfM : findMirFn? mirMod fnName = some fM := hfM0
-          have hfn0 := hfn
+          have hfM : findMirFn? mirMod fnName = some fM := hfM0; have hfn0 := hfn
           simp only [checkMirFnRefines_eq, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hfn
           obtain ⟨⟨⟨⟨⟨⟨⟨_, hplen⟩, hplt⟩, hdistL⟩, hdistM⟩, _⟩, _⟩, hblks⟩ := hfn
           cases hfLb : fL.blks with | nil => simp [hfLb] at hblks | cons bL0 _ =>
@@ -4034,8 +3502,7 @@ theorem checkStage2Mod_eval_eq (optMod : AirMod) (mirMod : MirMod) (abi : Target
                   | none => rfl | some _ => have his := regBindList_isSome_iff emptyRegs fM.paramRegs args; rw [hb] at his; exact absurd (beq_iff_eq.mp his.symm) hne
                 exact ⟨0, by simp only [evalMirFnSt, hfM, hfMb, hbindM]; exact h1⟩
             | some eL0 =>
-                simp only [hbindL] at h1
-                have hlen : fM.paramRegs.length = args.length := by
+                simp only [hbindL] at h1; have hlen : fM.paramRegs.length = args.length := by
                   rw [← hplen]; have his := envBindList_isSome_iff emptyEnv fL.params args; rw [hbindL] at his; exact beq_iff_eq.mp his.symm
                 cases hbindM : regBindList emptyRegs fM.paramRegs args with
                 | none => have his := regBindList_isSome_iff emptyRegs fM.paramRegs args; rw [hbindM, hlen] at his; simp at his
@@ -4072,18 +3539,15 @@ theorem checkStage2Mod_eval_eq (optMod : AirMod) (mirMod : MirMod) (abi : Target
         cases ht1 : symExecAirTree optMod fL (cuts.map (·.airCut)) [] dep (initSymMap fL.params) [] 0 _ _ with
         | none => rw [ht1] at hblks; cases hblks
         | some _ => cases ht2 : symExecMirTree abi fM cuts dep (initMirEntrySymMap fM.savedCalleeRegs fM.paramRegs) .empty none [] 0 _ _ with
-          | none => rw [ht1, ht2] at hblks; cases hblks
-          | some _ =>
+          | none => rw [ht1, ht2] at hblks; cases hblks | some _ =>
               rw [ht1, ht2] at hblks; simp only [Bool.and_eq_true, List.all_eq_true] at hblks
               have hc := hblks.2 cs hmem; simp only [checkMirCutPair, hbL, hbM, Bool.and_eq_true] at hc
               refine ⟨hc.1.1.2, hc.1.2, ?_⟩; dsimp only
               cases h1' : symExecAirTree optMod fL (cuts.map (·.airCut)) [] dep (initSymMap bL.params) [] 0 bL.insts bL.term with
               | none => rw [h1'] at hc; cases hc.2
               | some t1 => cases h2' : symExecMirTree abi fM cuts dep (initSymMap cs.liveRegs) .empty none [] 0 bM.insts bM.term with
-                | none => rw [h1', h2'] at hc; cases hc.2
-                | some t2 => rw [h1', h2'] at hc; exact symTreeEq_eq _ _ hc.2
-      subst hastM
-      exact hRunBlk fL fM bL bM bL.params (initSymMap cs.liveRegs) (fun i => args[i]?) e0L eL stM o hfn0
+                | none => rw [h1', h2'] at hc; cases hc.2 | some t2 => rw [h1', h2'] at hc; exact symTreeEq_eq _ _ hc.2
+      subst hastM; exact hRunBlk fL fM bL bM bL.params (initSymMap cs.liveRegs) (fun i => args[i]?) e0L eL stM o hfn0
         (initSymMap_agrees_any e0L bL.params args eL hcp.1 hbindL)
         (regAgrees_of_evalRegList cs.liveRegs args stM.regs hcp.2.1 hregM) (initSymMap_fresh cs.liveRegs) hcp.2.2 h1
   -- Backward (`mirMod -> optMod`) by strong induction on `f2` (exact mirror!):
@@ -4120,20 +3584,15 @@ theorem checkStage2Mod_eval_eq (optMod : AirMod) (mirMod : MirMod) (abi : Target
       cases hfLb : fL.blks <;> cases hfMb : fM.blks <;> simp only [hfLb, hfMb] at hblks
       all_goals try contradiction
       cases hsh0 : symExecAirTree optMod fL (cuts.map (·.airCut)) [] dep (initSymMap fL.params) [] 0 _ _ with
-      | none => rw [hsh0] at hblks; cases hblks
-      | some _ =>
+      | none => rw [hsh0] at hblks; cases hblks | some _ =>
           cases hsm0 : symExecMirTree abi fM cuts dep (initMirEntrySymMap fM.savedCalleeRegs fM.paramRegs) .empty none [] 0 _ _ with
-          | none => rw [hsh0, hsm0] at hblks; cases hblks
-          | some _ =>
+          | none => rw [hsh0, hsm0] at hblks; cases hblks | some _ =>
               rw [hsh0, hsm0] at hblks; simp only [Bool.and_eq_true, List.all_eq_true] at hblks; dsimp only at hEqT
               cases htL : symExecAirTree optMod fL (cuts.map (·.airCut)) [] dep (initSymMap psL) [] 0 bL.insts bL.term with
-              | none => rw [htL] at hEqT; exact False.elim hEqT
-              | some tL =>
+              | none => rw [htL] at hEqT; exact False.elim hEqT | some tL =>
                   cases htM : symExecMirTree abi fM cuts dep rm0 .empty none [] 0 bM.insts bM.term with
-                  | none => rw [htL, htM] at hEqT; exact False.elim hEqT
-                  | some tM =>
-                      rw [htL, htM] at hEqT; dsimp only at hEqT
-                      let revMap := cuts.map (fun c => (c.mirCut, c.airCut))
+                  | none => rw [htL, htM] at hEqT; exact False.elim hEqT | some tM =>
+                      rw [htL, htM] at hEqT; dsimp only at hEqT; let revMap := cuts.map (fun c => (c.mirCut, c.airCut))
                       let onCutL := airCutOracleS2 optMod fL
                       let onCutM : BlockId → List Int64 → AirState → Nat → EvalRes := fun mid as st' f' =>
                         match revMap.find? (fun p => p.1 == mid) with
@@ -4154,9 +3613,7 @@ theorem checkStage2Mod_eval_eq (optMod : AirMod) (mirMod : MirMod) (abi : Target
                         have hcsm := List.mem_of_find?_eq_some hfc
                         have hfindR := s2CutsBijective_find_mir hbij hcsm
                         have hcp := hblks.2 cs hcsm; simp only [checkMirCutPair, hfb] at hcp
-                        cases hfbL : findBlk? fL cs.airCut with
-                        | none => simp [hfbL] at hcp
-                        | some bL' =>
+                        cases hfbL : findBlk? fL cs.airCut with | none => simp [hfbL] at hcp | some bL' =>
                             simp only [hfbL, Bool.and_eq_true, beq_iff_eq] at hcp
                             have hlenL : bL'.params.length = as.length := by
                               rw [hcp.1.1.1]
@@ -4193,20 +3650,15 @@ theorem checkStage2Mod_eval_eq (optMod : AirMod) (mirMod : MirMod) (abi : Target
                       obtain ⟨_, hBL⟩ := hSndL (evalAirFn optMod) onCutL (evalAirFn_mono optMod) honLMono
                       exact hBL o ft (fun nm as st' o' f' _ h => ⟨f', h⟩)
                         (fun c b as e1 e1' st' o' f' _ hfb hbe _ hc => by
-                          simp only [onCutL] at hc; unfold airCutOracleS2 at hc
-                          split at hc
+                          simp only [onCutL] at hc; unfold airCutOracleS2 at hc; split at hc
                           · rename_i hex; simp only [EvalRes.done.injEq] at hc; subst hc
                             exact Classical.choose_spec hex b e1 e1' hfb hbe
                           · cases hc) hft
     refine ⟨?_, ?_⟩
-    · intro fnName args ast o h2
-      simp only [evalMirFnSt] at h2
-      cases hfM : findMirFn? mirMod fnName with
+    . intro fnName args ast o h2; simp only [evalMirFnSt] at h2; cases hfM : findMirFn? mirMod fnName with
       | none =>
-          simp only [hfM] at h2
-          cases hfL : findFn? optMod fnName with
-          | none => exact ⟨0, by simp only [evalAirFn, hfL]; exact h2⟩
-          | some fL =>
+          simp only [hfM] at h2; cases hfL : findFn? optMod fnName with
+          | none => exact (.intro 0 (by simp only [evalAirFn, hfL]; exact h2)) | some fL =>
               obtain ⟨fM, hfM', _⟩ := (checkModMir_find_pair optMod abi wit optMod.funcs mirMod.funcs fnName hMod).1 fL hfL
               change findMirFn? mirMod fnName = some fM at hfM'; rw [hfM] at hfM'; cases hfM'
       | some fM =>
@@ -4227,8 +3679,7 @@ theorem checkStage2Mod_eval_eq (optMod : AirMod) (mirMod : MirMod) (abi : Target
                   | none => rfl | some _ => have his := envBindList_isSome_iff emptyEnv fL.params args; rw [hb] at his; exact absurd (beq_iff_eq.mp his.symm) hne
                 exact ⟨0, by simp only [evalAirFn, hfL, hfLb, hbindL]; exact h2⟩
             | some regs0 =>
-                simp only [hbindM] at h2
-                have hlen : fL.params.length = args.length := by
+                simp only [hbindM] at h2; have hlen : fL.params.length = args.length := by
                   rw [hplen]; have his := regBindList_isSome_iff emptyRegs fM.paramRegs args; rw [hbindM] at his; exact beq_iff_eq.mp his.symm
                 cases hbindL : envBindList emptyEnv fL.params args with
                 | none => have his := envBindList_isSome_iff emptyEnv fL.params args; rw [hbindL, hlen] at his; simp at his
@@ -4265,16 +3716,14 @@ theorem checkStage2Mod_eval_eq (optMod : AirMod) (mirMod : MirMod) (abi : Target
         cases ht1 : symExecAirTree optMod fL (cuts.map (·.airCut)) [] dep (initSymMap fL.params) [] 0 _ _ with
         | none => rw [ht1] at hblks; cases hblks
         | some _ => cases ht2 : symExecMirTree abi fM cuts dep (initMirEntrySymMap fM.savedCalleeRegs fM.paramRegs) .empty none [] 0 _ _ with
-          | none => rw [ht1, ht2] at hblks; cases hblks
-          | some _ =>
+          | none => rw [ht1, ht2] at hblks; cases hblks | some _ =>
               rw [ht1, ht2] at hblks; simp only [Bool.and_eq_true, List.all_eq_true] at hblks
               have hc := hblks.2 cs hmem; simp only [checkMirCutPair, hbL, hbM, Bool.and_eq_true] at hc
               refine ⟨hc.1.1.2, hc.1.2, ?_⟩; dsimp only
               cases h1' : symExecAirTree optMod fL (cuts.map (·.airCut)) [] dep (initSymMap bL.params) [] 0 bL.insts bL.term with
               | none => rw [h1'] at hc; cases hc.2
               | some t1 => cases h2' : symExecMirTree abi fM cuts dep (initSymMap cs.liveRegs) .empty none [] 0 bM.insts bM.term with
-                | none => rw [h1', h2'] at hc; cases hc.2
-                | some t2 => rw [h1', h2'] at hc; exact symTreeEq_eq _ _ hc.2
+                | none => rw [h1', h2'] at hc; cases hc.2 | some t2 => rw [h1', h2'] at hc; exact symTreeEq_eq _ _ hc.2
       exact hRunBlkB fL fM bL bM bL.params (initSymMap cs.liveRegs) (fun i => args[i]?) e0L eL stM o hfn0
         (initSymMap_agrees_any e0L bL.params args eL hcp.1 hbindL)
         (regAgrees_of_evalRegList cs.liveRegs args stM.regs hcp.2.1 hregM) (initSymMap_fresh cs.liveRegs) hcp.2.2 h2
@@ -4290,20 +3739,13 @@ theorem checkStage2Mod_sound (optMod : AirMod) (mirMod : MirMod) (abi : TargetAb
   have heq := checkStage2Mod_eval_eq optMod mirMod abi wit hchk fnName args ast
   refine ⟨tgtObs, ?_, ?_⟩
   · cases tgtObs with
-    | fin o => exact (heq o).mpr hTgt
-    | diverge =>
-        intro f1
-        cases hr : evalAirFn optMod fnName args ast f1 with
-        | timeout => rfl
-        | done o =>
-            obtain ⟨f2, hf2⟩ := (heq o).mp ⟨f1, hr⟩
-            have h2 := hTgt f2; rw [hf2] at h2; contradiction
+    | fin o => exact (heq o).mpr hTgt | diverge =>
+        intro f1; cases hr : evalAirFn optMod fnName args ast f1 with | timeout => rfl | done o =>
+            cases ((heq o).mp (.intro f1 hr)); rename_i f2 hf2; have h2 := hTgt f2; rw [hf2] at h2; contradiction
   · cases tgtObs with
-    | diverge => trivial
-    | fin o =>
+    | diverge => trivial | fin o =>
         cases o with
-        | ub => exact absurd ((heq .ub).mpr hTgt) hNotUb
-        | ret _ _ => exact ⟨rfl, rfl⟩
+        | ub => exact absurd ((heq .ub).mpr hTgt) hNotUb | ret _ _ => exact (.intro rfl rfl)
         | trap _ _ => exact ⟨rfl, rfl⟩
 
 /-! ### Self-Contained Stage 2 ABI & Parallel-Copy Negative Sanity Theorems -/

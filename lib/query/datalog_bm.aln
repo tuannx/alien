@@ -1,0 +1,481 @@
+;;; lib/query/datalog_bm.aln -- Bitmatrix Relational Algebra Fast Paths for Stratified Datalog
+;;;
+;;; General-purpose dense-domain boolean matrix evaluators for single-predicate recursive binary strata:
+;;;   1. Linear transitive closure (R = B o E^* or E^* o B): iterative Tarjan SCC condensation + DAG bitset OR.
+;;;   2. Three-way binary chain recursion (H(X, Y) :- U(X, A), H(A, B), D(B, Y)): dirty-row matrix chain
+;;;      (U * dH * D) \ H in a single affine !i32-vec slab with zero-spill low-parameter inner loops.
+;;;
+;;; Conservatively enforces resource budgets (max-iters, max-tuples, max-join-steps, arena-cap) before
+;;; mutating the arena and falls back cleanly untouched to standard semi-naive evaluation when near any limit.
+;;; 100% pure (`--caps none --strict-types`), zero external dependencies, zero raises.
+
+(module query.datalog_bm
+  (import query.datalog_arena :as ar)
+  (export try-tc-scc try-chain3-bm)
+
+  ;; Sets bit (b & 31) of signed 32-bit word w.
+  (defmacro bms (w b)
+    `(let ((k# (fxand ,b 31)))
+       (fxor ,w (if (fx= k# 31) -2147483648 (fxshl 1 k#)))))
+
+  ;; Returns t iff every binary tuple in m[i..end) lies in [0, dom)^2.
+  (def- check-dom2 ((m &i32-vec) (i i64) (end i64) (dom i64)) -> bool
+    (if (fx>= i end) t
+      (let ((a (i32-vec-ref m i)) (b (i32-vec-ref m (fx+ i 1))))
+        (if (or (fx< a 0) (fx>= a dom) (fx< b 0) (fx>= b dom)) nil
+          (check-dom2 m (fx+ i 2) end dom)))))
+
+  ;; Builds CSR (offs . adj) of binary relation in m[tups..tups+2*cnt); offs[dom+1] holds max degree (-1 on OOB ID).
+  (def- csr-pass ((m &i32-vec) (i i64) (end i64) (kcol i64) (vcol i64) (dom i64) (ph i64)
+                  (offs !i32-vec) (cur !i32-vec) (adj !i32-vec) (acc i64) (mx i64)) -> (pair i32-vec i32-vec)
+    (cond
+      ((fx= ph 0)
+       (if (fx>= i end) (csr-pass m 1 end kcol vcol dom 1 offs cur adj 0 0)
+         (let ((k (i32-vec-ref m (fx+ i kcol))) (v (i32-vec-ref m (fx+ i vcol))))
+           (if (or (fx< k 0) (fx>= k dom) (fx< v 0) (fx>= v dom))
+             (cons (i32-vec-set offs (fx+ dom 1) -1) adj)
+             (let ((k1 (fx+ k 1)))
+               (csr-pass m (fx+ i 2) end kcol vcol dom 0 (i32-vec-set offs k1 (fx+ (i32-vec-ref offs k1) 1)) cur adj 0 0))))))
+      ((fx= ph 1)
+       (if (fx> i dom)
+         (let* (((o1 !i32-vec) (i32-vec-set offs (fx+ dom 1) mx))
+                ((c1 !i32-vec) (ar/copy-slice-i32 o1 0 cur 0 dom)))
+           (csr-pass m (fx- end (fxshl (i32-vec-len adj) 1)) end kcol vcol dom 2 o1 c1 adj 0 0))
+         (let* ((d (i32-vec-ref offs i)) (nmx (if (fx> d mx) d mx)) (nacc (fx+ acc d)))
+           (csr-pass m (fx+ i 1) end kcol vcol dom 1 (i32-vec-set offs i nacc) cur adj nacc nmx))))
+      ((fx>= i end) (cons offs adj))
+      (t
+       (let* ((k (i32-vec-ref m (fx+ i kcol))) (v (i32-vec-ref m (fx+ i vcol))) (p (i32-vec-ref cur k)))
+         (csr-pass m (fx+ i 2) end kcol vcol dom 2 offs (i32-vec-set cur k (fx+ p 1)) (i32-vec-set adj p v) 0 0)))))
+
+  ;; Allocates CSR buffers and executes csr-pass.
+  (def- build-csr ((m &i32-vec) (tups i64) (cnt i64) (kcol i64) (dom i64)) -> (pair i32-vec i32-vec)
+    (csr-pass m tups (fx+ tups (fxshl cnt 1)) kcol (fx- 1 kcol) dom 0
+              (i32-vec-make (fx+ dom 2) 0) (i32-vec-make dom 0) (i32-vec-make cnt 0) 0 0))
+
+  ;; Cross-buffer bitset OR: dst[doff+i] |= src[soff+i].
+  (def- row-or ((dst !i32-vec) (doff i64) (src &i32-vec) (soff i64) (i i64) (stride i64)) -> !i32-vec
+    (if (fx>= i stride) dst
+      (row-or (i32-vec-set dst (fx+ doff i) (fxor (i32-vec-ref dst (fx+ doff i)) (i32-vec-ref src (fx+ soff i))))
+              doff src soff (fx+ i 1) stride)))
+
+  ;; Same-buffer bitset OR: bm[doff+i] |= bm[soff+i].
+  (def- row-or-self ((bm !i32-vec) (doff i64) (soff i64) (i i64) (stride i64)) -> !i32-vec
+    (if (fx>= i stride) bm
+      (row-or-self (i32-vec-set bm (fx+ doff i) (fxor (i32-vec-ref bm (fx+ doff i)) (i32-vec-ref bm (fx+ soff i))))
+                   doff soff (fx+ i 1) stride)))
+
+  ;; Marks an empty recursive binary stratum converged in 1 iteration (shared by try-tc-scc & try-chain3-bm).
+  (def- finish-empty-bm ((m !i32-vec) (hd i64) (cnt0 i64)) -> !i32-vec
+    (let* ((old-it (i32-vec-ref m (ar/h-iters)))
+           ((m1 !i32-vec) (i32-vec-set (i32-vec-set m (fx+ hd 7) cnt0) (fx+ hd 8) cnt0)))
+      (i32-vec-set (i32-vec-set m1 (ar/h-iters) (fx+ old-it 1)) (ar/h-ret) 1)))
+
+  ;; Counts total set bits across bitmatrix slice bm[i..end).
+  (def- bm-popcnt ((bm &i32-vec) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end) acc
+      (bm-popcnt bm (fx+ i 1) end (fx+ acc (i64-popcnt (fxand (i32-vec-ref bm i) 4294967295))))))
+
+  ;; Seeds arena bitmatrix m[boff..] with base tuples m[i..end) for swap mode.
+  (def- seed-arena-bm ((m !i32-vec) (i i64) (end i64) (boff i64) (stride i64)) -> !i32-vec
+    (if (fx>= i end) m
+      (let* ((a (i32-vec-ref m i)) (b (i32-vec-ref m (fx+ i 1)))
+             (wp (fx+ boff (fx+ (fx* a stride) (fxshr b 5)))))
+        (seed-arena-bm (i32-vec-set m wp (bms (i32-vec-ref m wp) b)) (fx+ i 2) end boff stride))))
+
+  ;; Tight 5-param register-resident bit emitter for direct (a, b) tuples into m[dst..]; mask proves b < 2^30 (zero i32 guard).
+  (def- emit-bits-dir ((m !i32-vec) (dst i64) (a i64) (base i64) (u i64)) -> !i32-vec
+    (if (fx= u 0) (i32-vec-set m (ar/h-ret) dst)
+      (let ((b (fxand (fx+ base (i64-ctz u)) 1073741823)))
+        (emit-bits-dir (i32-vec-set (i32-vec-set m dst a) (fx+ dst 1) b) (fx+ dst 2) a base (fxand u (fx- u 1))))))
+
+  ;; Tight 7-param bit emitter for transposed (b, a) tuples + simultaneous row-major arena bm set (zero extra transpose!).
+  (def- emit-bits-swp ((m !i32-vec) (dst i64) (a i64) (base i64) (u i64) (boff i64) (stride i64)) -> !i32-vec
+    (if (fx= u 0) (i32-vec-set m (ar/h-ret) dst)
+      (let* ((b (fx+ base (i64-ctz u)))
+             ((m1 !i32-vec) (i32-vec-set (i32-vec-set m dst b) (fx+ dst 1) a))
+             (wp (fx+ boff (fx+ (fx* b stride) (fxshr a 5)))))
+        (emit-bits-swp (i32-vec-set m1 wp (bms (i32-vec-ref m1 wp) a))
+                       (fx+ dst 2) a base (fxand u (fx- u 1)) boff stride))))
+
+  ;; Walks row a of (ws[hoff..] & ~ws[boff..]) emitting newly added tuples into m[dst..].
+  (def- emit-diff-row ((m !i32-vec) (ws &i32-vec) (hoff i64) (boff i64) (w i64) (stride i64)
+                       (a i64) (dst i64) (abm i64)) -> !i32-vec
+    (if (fx>= w stride) (i32-vec-set m (ar/h-ret) dst)
+      (let ((df (fxand (i32-vec-ref ws (fx+ hoff w)) (fxxor (i32-vec-ref ws (fx+ boff w)) -1))))
+        (if (fx= df 0)
+          (emit-diff-row m ws hoff boff (fx+ w 1) stride a dst abm)
+          (let* ((u (fxand df 4294967295))
+                 ((m1 !i32-vec) (if (fx>= abm 0)
+                                  (emit-bits-swp m dst a (fxshl w 5) u abm stride)
+                                  (emit-bits-dir m dst a (fxshl w 5) u)))
+                 (ndst (i32-vec-ref m1 (ar/h-ret))))
+            (emit-diff-row m1 ws hoff boff (fx+ w 1) stride a ndst abm))))))
+
+  ;; Emits all rows a in [0, dom) of (ws[hbase..] & ~ws[bbase..]) into m[dst..].
+  (def- emit-diff-all ((m !i32-vec) (ws &i32-vec) (hbase i64) (bbase i64) (a i64) (dom i64) (stride i64)
+                       (dst i64) (abm i64)) -> !i32-vec
+    (if (fx>= a dom) m
+      (let* ((ao (fx* a stride))
+             ((m1 !i32-vec) (emit-diff-row m ws (fx+ hbase ao) (fx+ bbase ao) 0 stride a dst abm))
+             (ndst (i32-vec-ref m1 (ar/h-ret))))
+        (emit-diff-all m1 ws hbase bbase (fx+ a 1) dom stride ndst abm))))
+
+  ;; Commits completed dense binary relation ws[hbase..] (diffed against ws[bbase..]) into arena m at hd.
+  ;; Checks arena headroom for both tuple slab and bitmatrix BEFORE mutating m so cap exhaustion falls back cleanly untouched!
+  (def- commit-bm-rel ((m !i32-vec) (hd i64) (dom i64) (stride i64) (ws &i32-vec) (hbase i64) (bbase i64)
+                      (cnt0 i64) (tot-h i64) (steps i64) (iters i64) (swap bool)) -> !i32-vec
+    (let* ((words (fx* dom stride))
+           (old-bm (i32-vec-ref m (fx+ hd 9)))
+           (reuse (and (fx>= old-bm 0) (fx= (i32-vec-ref m (fx+ hd 11)) dom)))
+           (bm-need (if reuse 0 (fxshl 1 (ar/ceil-order words 4))))
+           (need-tups (fxshl tot-h 1))
+           (tcap (i32-vec-ref m (fx+ hd 2)))
+           (t-need (if (fx<= need-tups tcap) 0 (fxshl 1 (ar/ceil-order need-tups 4))))
+           (top (i32-vec-ref m (ar/h-top))) (amax (i32-vec-ref m (ar/h-max))))
+      (if (fx> (fx+ bm-need t-need) (fx- amax top))
+        (i32-vec-set m (ar/h-ret) 0)
+        (let* ((old-tot (i32-vec-ref m (ar/h-tot))) (rem (i32-vec-ref m (ar/h-steps)))
+               (old-it (i32-vec-ref m (ar/h-iters)))
+               ((m1 !i32-vec) (ar/ensure-tups-slab m hd (fxshl cnt0 1) need-tups)))
+          (if (not (fx= (i32-vec-ref m1 (ar/h-err)) 0))
+            (i32-vec-set m1 (ar/h-ret) 1)
+            (let* (((m2 !i32-vec)
+                    (if reuse m1
+                      (let* ((old-ht (i32-vec-ref m1 (fx+ hd 4))) (old-hord (i32-vec-ref m1 (fx+ hd 6)))
+                             (old-bord (i32-vec-ref m1 (fx+ hd 10)))
+                             ((ma !i32-vec) (if (fx>= old-ht 0) (ar/arena-free m1 old-ht old-hord) m1))
+                             ((mb !i32-vec) (if (fx>= old-bm 0) (ar/arena-free ma old-bm old-bord) ma))
+                             (ord (ar/ceil-order words 4))
+                             ((mc !i32-vec) (ar/arena-alloc mb ord))
+                             (boff (i32-vec-ref mc (ar/h-ret))))
+                        (if (fx< boff 0) mc
+                          (let* (((md !i32-vec) (if (and swap (fx= (i32-vec-ref mc (ar/h-ret2)) 1))
+                                                  (ar/fill-i32 mc boff (fxshl 1 ord) 0) mc))
+                                 ((me !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set md (fx+ hd 4) -1) (fx+ hd 5) 0) (fx+ hd 6) 0)))
+                            (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set me (fx+ hd 9) boff) (fx+ hd 10) ord)
+                                                      (fx+ hd 11) dom) (fx+ hd 12) stride)))))))
+              (if (not (fx= (i32-vec-ref m2 (ar/h-err)) 0))
+                (i32-vec-set m2 (ar/h-ret) 1)
+                (let* ((tups (i32-vec-ref m2 (fx+ hd 3)))
+                       (boff (i32-vec-ref m2 (fx+ hd 9)))
+                       (dst0 (fx+ tups (fxshl cnt0 1)))
+                       ((m3 !i32-vec)
+                        (if swap
+                          (let (((ms !i32-vec) (if reuse m2 (seed-arena-bm m2 tups dst0 boff stride))))
+                            (emit-diff-all ms ws hbase bbase 0 dom stride dst0 boff))
+                          (emit-diff-all (ar/copy-slice-i32 ws hbase m2 boff words)
+                                         ws hbase bbase 0 dom stride dst0 -1)))
+                       ((m4 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set m3 (fx+ hd 1) tot-h) (fx+ hd 7) tot-h) (fx+ hd 8) tot-h))
+                       ((m5 !i32-vec) (i32-vec-set (i32-vec-set m4 (ar/h-tot) (fx+ (fx- old-tot cnt0) tot-h))
+                                                   (ar/h-steps) (let ((nr (fx- rem steps))) (if (fx< nr 0) 0 nr)))))
+                  (i32-vec-set (i32-vec-set m5 (ar/h-iters) (fx+ old-it iters)) (ar/h-ret) 1)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Linear Binary Transitive Closure via Iterative Tarjan SCC + DAG Bitset OR
+  ;; ---------------------------------------------------------------------------
+
+  ;; Pushes newly discovered vertex v onto Tarjan DFS & component stacks.
+  (def- tarjan-push ((st !i32-vec) (offs &i32-vec) (n i64) (v i64) (csp i64) (tsp i64) (nt i64)) -> !i32-vec
+    (let* ((n2 (fxshl n 1)) (cv-b (fx+ (fxshl n 3) 1)) (ce-b (fx+ (fx* 9 n) 1))
+           ((s1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set st v nt) (fx+ n v) nt) (fx+ n2 v) 1))
+           ((s2 !i32-vec) (i32-vec-set s1 (fx+ (fxshl n 2) tsp) v)))
+      (i32-vec-set (i32-vec-set s2 (fx+ cv-b csp) v) (fx+ ce-b csp) (i32-vec-ref offs v))))
+
+  ;; Iterative O(V + E) Tarjan SCC emitting SCCs 0..nscc-1 in exact reverse topological order.
+  (def- tarjan-go ((offs &i32-vec) (adj &i32-vec) (st !i32-vec) (n i64) (root i64) (csp i64)
+                   (tsp i64) (timer i64) (nscc i64) (pop-u i64) (pop-sz i64)) -> !i32-vec
+    (let ((n2 (fxshl n 1)) (n3 (fx* 3 n)) (cv-b (fx+ (fxshl n 3) 1)) (ce-b (fx+ (fx* 9 n) 1)))
+      (cond
+        ((fx>= pop-u 0)
+         (let* ((ntsp (fx- tsp 1)) (w (i32-vec-ref st (fx+ (fxshl n 2) ntsp)))
+                (n5 (fx* 5 n)) (n6 (fx* 6 n)) (old-h (i32-vec-ref st (fx+ n6 nscc)))
+                ((s1 !i32-vec) (i32-vec-set (i32-vec-set st (fx+ n2 w) 0) (fx+ n3 w) nscc))
+                ((s2 !i32-vec) (i32-vec-set (i32-vec-set s1 (fx+ n5 w) old-h) (fx+ n6 nscc) w)))
+           (if (fx= w pop-u)
+             (tarjan-go offs adj (i32-vec-set s2 (fx+ (fx* 7 n) nscc) (fx+ pop-sz 1))
+                        n root csp ntsp timer (fx+ nscc 1) -1 0)
+             (tarjan-go offs adj s2 n root csp ntsp timer nscc pop-u (fx+ pop-sz 1)))))
+        ((fx> csp 0)
+         (let* ((top (fx- csp 1)) (u (i32-vec-ref st (fx+ cv-b top)))
+                (ei (i32-vec-ref st (fx+ ce-b top))) (ee (i32-vec-ref offs (fx+ u 1))))
+           (if (fx< ei ee)
+             (let* ((v (i32-vec-ref adj ei))
+                    ((s1 !i32-vec) (i32-vec-set st (fx+ ce-b top) (fx+ ei 1)))
+                    (dv (i32-vec-ref s1 v)))
+               (cond
+                 ((fx< dv 0)
+                  (let ((nt (fx+ timer 1)))
+                    (tarjan-go offs adj (tarjan-push s1 offs n v csp tsp nt) n root (fx+ csp 1) (fx+ tsp 1) nt nscc -1 0)))
+                 ((fx= (i32-vec-ref s1 (fx+ n2 v)) 1)
+                  (let ((lu (i32-vec-ref s1 (fx+ n u))))
+                    (tarjan-go offs adj (if (fx< dv lu) (i32-vec-set s1 (fx+ n u) dv) s1) n root csp tsp timer nscc -1 0)))
+                 (t (tarjan-go offs adj s1 n root csp tsp timer nscc -1 0))))
+             (let* ((du (i32-vec-ref st u)) (lu (i32-vec-ref st (fx+ n u)))
+                    ((s1 !i32-vec)
+                     (if (fx> top 0)
+                       (let* ((p (i32-vec-ref st (fx+ cv-b (fx- top 1)))) (lp (i32-vec-ref st (fx+ n p))))
+                         (if (fx< lu lp) (i32-vec-set st (fx+ n p) lu) st))
+                       st)))
+               (tarjan-go offs adj s1 n root top tsp timer nscc (if (fx= lu du) u -1) 0)))))
+        ((fx>= root n) (i32-vec-set st (fxshl n 3) nscc))
+        ((fx>= (i32-vec-ref st root) 0) (tarjan-go offs adj st n (fx+ root 1) 0 tsp timer nscc -1 0))
+        (t
+         (let ((nt (fx+ timer 1)))
+           (tarjan-go offs adj (tarjan-push st offs n root 0 tsp nt) n (fx+ root 1) 1 (fx+ tsp 1) nt nscc -1 0))))))
+
+  ;; Single-function reverse-topological SCC DAG reachability loop computing exact E^+(c) for c = 0..nscc-1.
+  (def- tc-scc-dag ((offs &i32-vec) (adj &i32-vec) (st &i32-vec) (n i64) (reach !i32-vec)
+                    (c i64) (nscc i64) (u i64) (ei i64) (ee i64) (stride i64)) -> !i32-vec
+    (cond
+      ((fx< ei ee)
+       (let* ((v (i32-vec-ref adj ei)) (coff (fx* c stride))
+              (wp (fx+ coff (fxshr v 5)))
+              ((r1 !i32-vec) (i32-vec-set reach wp (bms (i32-vec-ref reach wp) v)))
+              (cv (i32-vec-ref st (fx+ (fx* 3 n) v))))
+         (tc-scc-dag offs adj st n (if (fx= cv c) r1 (row-or-self r1 coff (fx* cv stride) 0 stride))
+                     c nscc u (fx+ ei 1) ee stride)))
+      ((fx>= c nscc) reach)
+      (t
+       (let ((nu (if (fx>= u 0) (i32-vec-ref st (fx+ (fx* 5 n) u)) (i32-vec-ref st (fx+ (fx* 6 n) c)))))
+         (if (fx< nu 0)
+           (tc-scc-dag offs adj st n reach (fx+ c 1) nscc -1 0 0 stride)
+           (let* ((coff (fx* c stride))
+                  ((r1 !i32-vec)
+                   (if (fx> (i32-vec-ref st (fx+ (fx* 7 n) c)) 1)
+                     (let ((wp (fx+ coff (fxshr nu 5)))) (i32-vec-set reach wp (bms (i32-vec-ref reach wp) nu)))
+                     reach)))
+             (tc-scc-dag offs adj st n r1 c nscc nu (i32-vec-ref offs nu) (i32-vec-ref offs (fx+ nu 1)) stride)))))))
+
+  ;; Seeds base-bm (bh[0..words)) and composes H = Base U (Base o E^+) into bh[words..2*words).
+  (def- tc-compose-base ((m &i32-vec) (i i64) (end i64) (st &i32-vec) (n3 i64) (reach &i32-vec)
+                         (bh !i32-vec) (words i64) (stride i64) (swap bool)) -> !i32-vec
+    (if (fx>= i end) bh
+      (let* ((a (i32-vec-ref m i)) (b (i32-vec-ref m (fx+ i 1)))
+             (x (if swap b a)) (z (if swap a b)) (xoff (fx* x stride))
+             (bwp (fx+ xoff (fxshr z 5))) (hwp (fx+ words bwp))
+             ((bh1 !i32-vec) (i32-vec-set bh bwp (bms (i32-vec-ref bh bwp) z)))
+             ((bh2 !i32-vec) (i32-vec-set bh1 hwp (bms (i32-vec-ref bh1 hwp) z)))
+             (cz (i32-vec-ref st (fx+ n3 z))))
+        (tc-compose-base m (fx+ i 2) end st n3 reach
+          (row-or bh2 (fx+ words xoff) reach (fx* cz stride) 0 stride) words stride swap))))
+
+  ;; Evaluates a single-predicate linear binary TC stratum (R = B o E^* or E^* o B) via SCC-DAG bitmatrix OR.
+  (def try-tc-scc ((m !i32-vec) (hpred i64) (epred i64) (ekcol i64) (swap bool) (max-iters i64)) -> !i32-vec
+    (let* ((dom (i32-vec-ref m (ar/h-natoms)))
+           (hd (ar/rdesc m hpred)) (ed (ar/rdesc m epred))
+           (cnt0 (i32-vec-ref m (fx+ hd 1))) (ecnt (i32-vec-ref m (fx+ ed 1)))
+           (tups0 (i32-vec-ref m (fx+ hd 3))) (etups (i32-vec-ref m (fx+ ed 3)))
+           (stride (fxshr (fx+ dom 31) 5)) (words (fx* dom stride)))
+      (cond
+        ((or (fx<= dom 0) (fx> dom 4096) (fx<= max-iters (fx+ dom 1)) (fx> words 131072))
+         (i32-vec-set m (ar/h-ret) 0))
+        ((or (fx<= cnt0 0) (fx<= ecnt 0)) (finish-empty-bm m hd cnt0))
+        ((not (check-dom2 m tups0 (fx+ tups0 (fxshl cnt0 1)) dom))
+         (i32-vec-set m (ar/h-ret) 0))
+        (t
+         (let* ((csr (build-csr m etups ecnt ekcol dom))
+                (offs (car csr)) (adj (cdr csr)) (max-deg (i32-vec-ref offs (fx+ dom 1))))
+           (if (fx< max-deg 0)
+             (i32-vec-set m (ar/h-ret) 0)
+             (let* (((st0 !i32-vec) (ar/fill-i32 (ar/fill-i32 (i32-vec-make (fx+ (fx* 10 dom) 1) 0) 0 dom -1) (fx* 6 dom) dom -1))
+                    (st (tarjan-go offs adj st0 dom 0 0 0 0 0 -1 0))
+                    (nscc (i32-vec-ref st (fxshl dom 3)))
+                    (reach (tc-scc-dag offs adj st dom (i32-vec-make (fx* nscc stride) 0) 0 nscc -1 0 0 stride))
+                    (bh (tc-compose-base m tups0 (fx+ tups0 (fxshl cnt0 1)) st (fx* 3 dom) reach
+                                         (i32-vec-make (fxshl words 1) 0) words stride swap))
+                    (tot-h (bm-popcnt bh words (fxshl words 1) 0))
+                    (old-tot (i32-vec-ref m (ar/h-tot))) (mtup (i32-vec-ref m (ar/h-mtup)))
+                    (rem (i32-vec-ref m (ar/h-steps)))
+                    (est-steps (fx+ (fx* tot-h max-deg) (fx+ (fxshl ecnt 1) 1))))
+               (if (or (fx> (fx+ (fx- old-tot cnt0) tot-h) mtup) (fx< rem est-steps))
+                 (i32-vec-set m (ar/h-ret) 0)
+                 (commit-bm-rel m hd dom stride bh words 0 cnt0 tot-h (fx+ ecnt (fx- tot-h cnt0)) 2 swap)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Three-Way Binary Chain Matrix Fixpoint: dH = (U * dH * D) \ H; H |= dH
+  ;;    Low-param register-resident inner loops over single affine !i32-vec slab ws:
+  ;;      0W:bcol, 1W:hcol, 2W:dh, 3W:trow, 4W:tcol,
+  ;;      5W+0D:act-dh, +1D:mk-dh, +2D:act-tr, +3D:mk-tr, +4D:act-tc, +5D:mk-tc,
+  ;;      5W+6D: [0:ndh, 1:ntr, 2:ntc, 3:added, 4:ok, 5:iters].
+  ;; ---------------------------------------------------------------------------
+
+  ;; Seeds bcol, hcol, dh, act-dh, mk-dh in ws from base tuples m[i..end).
+  (def- ch3-seed ((m &i32-vec) (i i64) (end i64) (ws !i32-vec) (w i64) (dom i64) (stride i64)
+                  (swap-dh bool) (na i64)) -> !i32-vec
+    (let ((b5 (fx* 5 w)))
+      (if (fx>= i end) (i32-vec-set ws (fx+ b5 (fx* 6 dom)) na)
+        (let* ((x (i32-vec-ref m i)) (y (i32-vec-ref m (fx+ i 1)))
+               (cp (fx+ (fx* y stride) (fxshr x 5))) (hp (fx+ w cp))
+               ((s1 !i32-vec) (i32-vec-set ws cp (bms (i32-vec-ref ws cp) x)))
+               ((s2 !i32-vec) (i32-vec-set s1 hp (bms (i32-vec-ref s1 hp) x)))
+               (da (if swap-dh y x)) (db (if swap-dh x y))
+               (dp (fx+ (fxshl w 1) (fx+ (fx* da stride) (fxshr db 5))))
+               ((s3 !i32-vec) (i32-vec-set s2 dp (bms (i32-vec-ref s2 dp) db)))
+               (mk-b (fx+ b5 dom)))
+          (if (fx= (i32-vec-ref s3 (fx+ mk-b da)) 0)
+            (ch3-seed m (fx+ i 2) end
+              (i32-vec-set (i32-vec-set s3 (fx+ b5 na) da) (fx+ mk-b da) 1) w dom stride swap-dh (fx+ na 1))
+            (ch3-seed m (fx+ i 2) end s3 w dom stride swap-dh na))))))
+
+  ;; Step 1 outer + edges: computes trow = U * dh over active rows act-dh[0..ndh) and clears dh[a] + mk-dh[a].
+  (def- ch3-s1 ((uoffs &i32-vec) (uadj &i32-vec) (ws !i32-vec) (i i64) (ndh i64) (a i64) (ei i64) (ee i64)
+                (ntr i64) (w i64) (dom i64) (stride i64)) -> !i32-vec
+    (let ((b5 (fx* 5 w)))
+      (cond
+        ((fx< ei ee)
+         (let* ((x (i32-vec-ref uadj ei))
+                ((s1 !i32-vec) (row-or-self ws (fx+ (fx* 3 w) (fx* x stride)) (fx+ (fxshl w 1) (fx* a stride)) 0 stride))
+                (mk (fx+ b5 (fx+ (fx* 3 dom) x))))
+           (if (fx= (i32-vec-ref s1 mk) 0)
+             (ch3-s1 uoffs uadj (i32-vec-set (i32-vec-set s1 (fx+ b5 (fx+ (fxshl dom 1) ntr)) x) mk 1)
+                     i ndh a (fx+ ei 1) ee (fx+ ntr 1) w dom stride)
+             (ch3-s1 uoffs uadj s1 i ndh a (fx+ ei 1) ee ntr w dom stride))))
+        ((fx>= a 0)
+         (let* (((s1 !i32-vec) (ar/fill-i32 ws (fx+ (fxshl w 1) (fx* a stride)) stride 0)))
+           (ch3-s1 uoffs uadj (i32-vec-set s1 (fx+ b5 (fx+ dom a)) 0) (fx+ i 1) ndh -1 0 0 ntr w dom stride)))
+        ((fx>= i ndh) (i32-vec-set ws (fx+ b5 (fx+ (fx* 6 dom) 1)) ntr))
+        (t
+         (let ((na (i32-vec-ref ws (fx+ b5 i))))
+           (ch3-s1 uoffs uadj ws i ndh na (i32-vec-ref uoffs na) (i32-vec-ref uoffs (fx+ na 1)) ntr w dom stride))))))
+
+  ;; Step 2 bit-scatter: sets bit x in tcol[b] for each set bit b in word u.
+  (def- ch3-s2-bits ((ws !i32-vec) (tc-b i64) (act-tc i64) (mk-tc i64) (ntc i64)
+                     (x i64) (base i64) (u i64) (stride i64) (meta i64)) -> !i32-vec
+    (if (fx= u 0) (i32-vec-set ws (fx+ meta 2) ntc)
+      (let* ((b (fx+ base (i64-ctz u)))
+             (wp (fx+ tc-b (fx+ (fx* b stride) (fxshr x 5))))
+             ((s1 !i32-vec) (i32-vec-set ws wp (bms (i32-vec-ref ws wp) x)))
+             (nu (fxand u (fx- u 1))))
+        (if (fx= (i32-vec-ref s1 (fx+ mk-tc b)) 0)
+          (ch3-s2-bits (i32-vec-set (i32-vec-set s1 (fx+ act-tc ntc) b) (fx+ mk-tc b) 1)
+                       tc-b act-tc mk-tc (fx+ ntc 1) x base nu stride meta)
+          (ch3-s2-bits s1 tc-b act-tc mk-tc ntc x base nu stride meta)))))
+
+  ;; Step 2 outer + row: transposes all dirty rows act-tr[0..ntr) from trow into tcol and clears trow + mk-tr.
+  (def- ch3-s2 ((ws !i32-vec) (i i64) (ntr i64) (x i64) (wi i64) (w i64) (dom i64) (stride i64)) -> !i32-vec
+    (let ((b5 (fx* 5 w)))
+      (cond
+        ((and (fx>= x 0) (fx< wi stride))
+         (let* ((tp (fx+ (fx* 3 w) (fx+ (fx* x stride) wi))) (wd (i32-vec-ref ws tp)))
+           (if (fx= wd 0)
+             (ch3-s2 ws i ntr x (fx+ wi 1) w dom stride)
+             (let* ((meta (fx+ b5 (fx* 6 dom))) (ntc (i32-vec-ref ws (fx+ meta 2)))
+                    ((s1 !i32-vec) (ch3-s2-bits (i32-vec-set ws tp 0) (fxshl w 2) (fx+ b5 (fxshl dom 2))
+                                     (fx+ b5 (fx* 5 dom)) ntc x (fxshl wi 5) (fxand wd 4294967295) stride meta)))
+               (ch3-s2 s1 i ntr x (fx+ wi 1) w dom stride)))))
+        ((fx>= x 0)
+         (ch3-s2 (i32-vec-set ws (fx+ b5 (fx+ (fx* 3 dom) x)) 0) (fx+ i 1) ntr -1 0 w dom stride))
+        ((fx>= i ntr) ws)
+        (t
+         (let ((nx (i32-vec-ref ws (fx+ b5 (fx+ (fxshl dom 1) i)))))
+           (ch3-s2 ws i ntr nx 0 w dom stride))))))
+
+  ;; Step 3 bit-scatter: inserts newly discovered pairs (x, y) into dh + act-dh and increments added.
+  (def- ch3-s3-bits ((ws !i32-vec) (dh-b i64) (act-dh i64) (mk-dh i64) (ndh i64) (added i64)
+                     (y i64) (base i64) (u i64) (stride i64) (swap-dh bool) (meta i64)) -> !i32-vec
+    (if (fx= u 0) (i32-vec-set (i32-vec-set ws meta ndh) (fx+ meta 3) added)
+      (let* ((x (fx+ base (i64-ctz u)))
+             (da (if swap-dh y x)) (db (if swap-dh x y))
+             (dp (fx+ dh-b (fx+ (fx* da stride) (fxshr db 5))))
+             ((s1 !i32-vec) (i32-vec-set ws dp (bms (i32-vec-ref ws dp) db)))
+             (nu (fxand u (fx- u 1))))
+        (if (fx= (i32-vec-ref s1 (fx+ mk-dh da)) 0)
+          (ch3-s3-bits (i32-vec-set (i32-vec-set s1 (fx+ act-dh ndh) da) (fx+ mk-dh da) 1)
+                       dh-b act-dh mk-dh (fx+ ndh 1) (fx+ added 1) y base nu stride swap-dh meta)
+          (ch3-s3-bits s1 dh-b act-dh mk-dh ndh (fx+ added 1) y base nu stride swap-dh meta)))))
+
+  ;; Step 3 word loop: updates hcol[y] |= tcol[b] and scatters only new diff bits into next dh.
+  (def- ch3-s3-words ((ws !i32-vec) (boff i64) (yoff i64) (wi i64) (stride i64) (y i64)
+                      (dh-b i64) (act-dh i64) (mk-dh i64) (swap-dh bool) (meta i64)) -> !i32-vec
+    (if (fx>= wi stride) ws
+      (let ((tw (i32-vec-ref ws (fx+ boff wi))))
+        (if (fx= tw 0)
+          (ch3-s3-words ws boff yoff (fx+ wi 1) stride y dh-b act-dh mk-dh swap-dh meta)
+          (let* ((hw (i32-vec-ref ws (fx+ yoff wi)))
+                 (df (fxand tw (fxxor hw -1))))
+            (if (fx= df 0)
+              (ch3-s3-words ws boff yoff (fx+ wi 1) stride y dh-b act-dh mk-dh swap-dh meta)
+              (let* ((ndh (i32-vec-ref ws meta)) (added (i32-vec-ref ws (fx+ meta 3)))
+                     ((s1 !i32-vec) (i32-vec-set ws (fx+ yoff wi) (fxor hw df)))
+                     ((s2 !i32-vec) (ch3-s3-bits s1 dh-b act-dh mk-dh ndh added y (fxshl wi 5)
+                                      (fxand df 4294967295) stride swap-dh meta)))
+                (ch3-s3-words s2 boff yoff (fx+ wi 1) stride y dh-b act-dh mk-dh swap-dh meta))))))))
+
+  ;; Step 3 outer + edges: processes all active columns act-tc[0..ntc), clearing tcol[b] and mk-tc[b].
+  (def- ch3-s3 ((doffs &i32-vec) (dadj &i32-vec) (ws !i32-vec) (i i64) (ntc i64) (b i64) (ei i64) (ee i64)
+                (w i64) (dom i64) (stride i64) (swap-dh bool)) -> !i32-vec
+    (let ((b5 (fx* 5 w)))
+      (cond
+        ((fx< ei ee)
+         (let* ((y (i32-vec-ref dadj ei)) (meta (fx+ b5 (fx* 6 dom)))
+                ((s1 !i32-vec) (ch3-s3-words ws (fx+ (fxshl w 2) (fx* b stride)) (fx+ w (fx* y stride))
+                                 0 stride y (fxshl w 1) b5 (fx+ b5 dom) swap-dh meta)))
+           (ch3-s3 doffs dadj s1 i ntc b (fx+ ei 1) ee w dom stride swap-dh)))
+        ((fx>= b 0)
+         (let* (((s1 !i32-vec) (ar/fill-i32 ws (fx+ (fxshl w 2) (fx* b stride)) stride 0)))
+           (ch3-s3 doffs dadj (i32-vec-set s1 (fx+ b5 (fx+ (fx* 5 dom) b)) 0) (fx+ i 1) ntc -1 0 0 w dom stride swap-dh)))
+        ((fx>= i ntc) ws)
+        (t
+         (let ((nb (i32-vec-ref ws (fx+ b5 (fx+ (fxshl dom 2) i)))))
+           (ch3-s3 doffs dadj ws i ntc nb (i32-vec-ref doffs nb) (i32-vec-ref doffs (fx+ nb 1)) w dom stride swap-dh))))))
+
+  ;; Semi-naive fixpoint loop for boolean matrix chain H = Base; dH = (U * dH * D) \ H; H |= dH.
+  (def- ch3-fixpoint ((uoffs &i32-vec) (uadj &i32-vec) (doffs &i32-vec) (dadj &i32-vec)
+                      (ws !i32-vec) (w i64) (dom i64) (stride i64) (swap-dh bool)
+                      (iter i64) (max-iters i64) (max-add i64)) -> !i32-vec
+    (let* ((meta (fx+ (fx* 5 w) (fx* 6 dom))) (ndh (i32-vec-ref ws meta)))
+      (cond
+        ((fx<= ndh 0) (i32-vec-set (i32-vec-set ws (fx+ meta 4) 1) (fx+ meta 5) (if (fx= iter 0) 1 iter)))
+        ((fx>= iter max-iters) (i32-vec-set (i32-vec-set ws (fx+ meta 4) 0) (fx+ meta 5) iter))
+        (t
+         (let* (((s0 !i32-vec) (i32-vec-set (i32-vec-set ws (fx+ meta 1) 0) (fx+ meta 2) 0))
+                ((s1 !i32-vec) (ch3-s1 uoffs uadj s0 0 ndh -1 0 0 0 w dom stride))
+                (ntr (i32-vec-ref s1 (fx+ meta 1)))
+                ((s2 !i32-vec) (ch3-s2 s1 0 ntr -1 0 w dom stride))
+                (ntc (i32-vec-ref s2 (fx+ meta 2)))
+                ((s3 !i32-vec) (ch3-s3 doffs dadj (i32-vec-set s2 meta 0) 0 ntc -1 0 0 w dom stride swap-dh))
+                (nadd (i32-vec-ref s3 (fx+ meta 3))))
+           (if (fx> nadd max-add)
+             (i32-vec-set (i32-vec-set s3 (fx+ meta 4) 0) (fx+ meta 5) (fx+ iter 1))
+             (ch3-fixpoint uoffs uadj doffs dadj s3 w dom stride swap-dh (fx+ iter 1) max-iters max-add)))))))
+
+  ;; Evaluates a single-predicate 3-way binary chain stratum H(X,Y) :- U(X,A), H(A,B), D(B,Y) via dirty-row matrix ops.
+  (def try-chain3-bm ((m !i32-vec) (hpred i64) (upred i64) (ukcol i64) (dpred i64) (dkcol i64)
+                      (swap-dh bool) (max-iters i64)) -> !i32-vec
+    (let* ((dom (i32-vec-ref m (ar/h-natoms)))
+           (hd (ar/rdesc m hpred)) (ud (ar/rdesc m upred)) (dd (ar/rdesc m dpred))
+           (cnt0 (i32-vec-ref m (fx+ hd 1))) (ucnt (i32-vec-ref m (fx+ ud 1))) (dcnt (i32-vec-ref m (fx+ dd 1)))
+           (tups0 (i32-vec-ref m (fx+ hd 3))) (utups (i32-vec-ref m (fx+ ud 3))) (dtups (i32-vec-ref m (fx+ dd 3)))
+           (stride (fxshr (fx+ dom 31) 5)) (words (fx* dom stride)))
+      (cond
+        ((or (fx<= dom 0) (fx> dom 2048) (fx<= max-iters 1) (fx> words 131072))
+         (i32-vec-set m (ar/h-ret) 0))
+        ((or (fx<= cnt0 0) (fx<= ucnt 0) (fx<= dcnt 0)) (finish-empty-bm m hd cnt0))
+        ((not (check-dom2 m tups0 (fx+ tups0 (fxshl cnt0 1)) dom))
+         (i32-vec-set m (ar/h-ret) 0))
+        (t
+         (let* ((ucsr (build-csr m utups ucnt ukcol dom)) (dcsr (build-csr m dtups dcnt dkcol dom))
+                (uoffs (car ucsr)) (uadj (cdr ucsr)) (doffs (car dcsr)) (dadj (cdr dcsr))
+                (mdu (i32-vec-ref uoffs (fx+ dom 1))) (mdd (i32-vec-ref doffs (fx+ dom 1))))
+           (if (or (fx< mdu 0) (fx< mdd 0))
+             (i32-vec-set m (ar/h-ret) 0)
+             (let* ((old-tot (i32-vec-ref m (ar/h-tot))) (mtup (i32-vec-ref m (ar/h-mtup)))
+                    (rem (i32-vec-ref m (ar/h-steps)))
+                    (step-lim (let ((d (fx* mdu (fx+ mdd 1))) (base-s (fx+ ucnt (fx+ dcnt 1))))
+                                (if (or (fx<= d 0) (fx< rem base-s)) -1
+                                  (fx- (fx/ (fx- rem base-s) d) cnt0))))
+                    (max-add0 (fx- mtup old-tot))
+                    (max-add (if (fx< step-lim max-add0) step-lim max-add0)))
+               (if (fx< max-add 0)
+                 (i32-vec-set m (ar/h-ret) 0)
+                 (let* ((meta (fx+ (fx* 5 words) (fx* 6 dom)))
+                        ((ws0 !i32-vec) (ch3-seed m tups0 (fx+ tups0 (fxshl cnt0 1))
+                                          (i32-vec-make (fx+ meta 8) 0) words dom stride swap-dh 0))
+                        (ws (ch3-fixpoint uoffs uadj doffs dadj ws0 words dom stride swap-dh 0 max-iters max-add))
+                        (ok (i32-vec-ref ws (fx+ meta 4))) (added (i32-vec-ref ws (fx+ meta 3)))
+                        (iters (i32-vec-ref ws (fx+ meta 5))) (tot-h (fx+ cnt0 added))
+                        (est-steps (fx+ (fx* tot-h (fx* mdu (fx+ mdd 1))) (fx+ ucnt (fx+ dcnt 1)))))
+                   (if (or (fx= ok 0) (fx< rem est-steps))
+                     (i32-vec-set m (ar/h-ret) 0)
+                     (commit-bm-rel m hd dom stride ws words 0 cnt0 tot-h (fx+ ucnt (fx+ dcnt added)) iters t))))))))))))

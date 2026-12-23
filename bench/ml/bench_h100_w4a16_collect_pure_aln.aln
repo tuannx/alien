@@ -1,0 +1,1036 @@
+;;; bench/ml/bench_h100_w4a16_collect_pure_aln.aln -- Pure-Alien Fail-Closed Collector for Wave A H100 W4A16.
+;;;
+;;; Canonical single-writer collector for bench/ml/results_h100_w4a16_llama3_8b_oss.json.
+;;; Validates 3 outer pairs x back-to-back per-arm matched subpairs across all 7 Llama-3-8B W4A16 cells,
+;;; verifies separate CLOCK_MONOTONIC ordering/non-overlap/adjacency, same-GPU UUID pinning, PTX SHA-256
+;;; invariance, full input/output SHA-256 digests, single-read in-memory BF16 -> f64 parity (zero NaN/Inf),
+;;; and the all-rivals WIN guard before emitting deterministic ASCII JSON.
+;;;
+;;; Trust-boundary note: Alien exposes fd-open (O_NOFOLLOW | O_NONBLOCK | REGONLY) rather than openat2.
+;;; This collector verifies every input root and relative path component with sys-lstat, reads every file
+;;; once via O_NOFOLLOW | O_NONBLOCK | REGONLY, and publishes via sh/write-atomic (sys-rename), and
+;;; requires trusted, stable (non-concurrently-mutated) input and output directories during collection.
+
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+
+;; ---------------------------------------------------------------------------
+;; Validation, Math, Formatting, and Exact BF16 -> f64 Parity Helpers
+;; ---------------------------------------------------------------------------
+
+;; Raises a structured fail-closed error when condition ok is false.
+(def- req! ((ok bool) (msg str)) -> bool (!try)
+  (if ok t (error (cat "COLLECT_FAIL: " msg))))
+
+;; Returns true if x is a finite f64 (neither NaN nor +/-Inf).
+(def- finite-f64? ((x f64)) -> bool (and (f64= x x) (f64< x 1.0e308) (f64> x -1.0e308)))
+
+;; Returns true if a <= b for finite f64.
+(def- f64<= ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+
+;; Returns true if a >= b for finite f64.
+(def- f64>= ((a f64) (b f64)) -> bool (or (f64> a b) (f64= a b)))
+
+;; Pure Newton-Raphson step for IEEE-754 f64 square root.
+(def- sqrt-nr ((m f64) (g f64) (k i64)) -> f64
+  (if (fx<= k 0) g (sqrt-nr m (f64* 0.5 (f64+ g (f64/ m g))) (fx- k 1))))
+
+;; Rescales x into [0.25, 4.0) by factors of 4.0, computes 53-bit exact sqrt, and unscales.
+(def- sqrt-scale ((x f64) (sc f64)) -> f64
+  (cond
+    ((f64>= x 4.0) (sqrt-scale (f64* x 0.25) (f64* sc 2.0)))
+    ((f64< x 0.25) (sqrt-scale (f64* x 4.0) (f64* sc 0.5)))
+    (t (f64* sc (sqrt-nr x (f64* 0.5 (f64+ x 1.0)) 8)))))
+
+;; Exact IEEE-754 f64 square root for non-negative finite x.
+(def- sqrt-f64 ((x f64)) -> f64
+  (if (f64<= x 0.0) 0.0 (sqrt-scale x 1.0)))
+
+;; Returns minimum of two f64 values.
+(def- min-f64 ((a f64) (b f64)) -> f64 (if (f64< a b) a b))
+
+;; Returns maximum of two f64 values.
+(def- max-f64 ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+
+;; Checks whether byte code c is a lowercase ASCII hex digit ('0'.'9' or 'a'.'f').
+(def- hex-char? ((c i64)) -> bool
+  (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102))))
+
+;; Tail-recursively validates all characters of an n-char lowercase hex string.
+(def- hex-loop ((txt str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((hex-char? (byte txt i)) (hex-loop txt (fx+ i 1) n))
+    (t nil)))
+
+;; Returns true iff txt is a valid n-char lowercase hex digest.
+(def- valid-hex-len? ((txt str) (n i64)) -> bool
+  (and (fx= (len txt) n) (hex-loop txt 0 n)))
+
+;; Returns true iff txt is a valid 64-char lowercase hex SHA-256 digest.
+(def- valid-sha256? ((txt str)) -> bool (valid-hex-len? txt 64))
+
+;; Rejects empty paths or path-traversal characters ('/', '\\', '..') in manifest basenames.
+(def- safe-basename! ((p str) (ctx str)) -> bool (!try)
+  (req! (and (fx> (len p) 0)
+             (not (s/contains p "/"))
+             (not (s/contains p "\\"))
+             (not (s/contains p "..")))
+        (cat ctx ": unsafe basename: " p)))
+
+;; Checks whether byte code c is an ASCII decimal digit ('0'.'9').
+(def- digit-char? ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
+
+;; Tail-recursively validates a dotted numeric version token (digits and '.', no leading/trailing/double dots).
+(def- dotted-num-loop ((v str) (i i64) (n i64) (prev-dot bool) (has-dot bool)) -> bool
+  (cond
+    ((fx>= i n) (and (not prev-dot) has-dot))
+    ((digit-char? (byte v i)) (dotted-num-loop v (fx+ i 1) n nil has-dot))
+    ((and (fx= (byte v i) 46) (not prev-dot) (fx> i 0)) (dotted-num-loop v (fx+ i 1) n t t))
+    (t nil)))
+
+;; Checks whether string s consists solely of 1+ ASCII digits.
+(def- all-digits-loop ((v str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) (fx> n 0))
+    ((digit-char? (byte v i)) (all-digits-loop v (fx+ i 1) n))
+    (t nil)))
+
+;; Checks approved public PyPI OSS release family constraints by label (M2).
+(def- oss-release-ok? ((base str) (tag str) (lbl str)) -> bool
+  (cond
+    ((s/contains lbl "python_version")
+     (and (fx= (len tag) 0) (s/starts-with base "3.")))
+    ((s/contains lbl "triton_version")
+     (and (fx= (len tag) 0) (s/starts-with base "3.")))
+    ((s/contains lbl "cuda")
+     (and (fx= (len tag) 0) (or (s/starts-with base "12.") (s/starts-with base "13."))))
+    ((or (s/contains lbl "pytorch_version") (s/contains lbl "torch_version"))
+     (and (s/starts-with base "2.")
+          (or (fx= (len tag) 0)
+              (and (fx= (len tag) 5)
+                   (or (s/starts-with tag "cu12") (s/starts-with tag "cu13"))
+                   (all-digits-loop tag 2 5)))))
+    (t (fx= (len tag) 0))))
+
+;; Validates verbatim public PyPI OSS version strings (strict release allowlist; rejects +local/+custom/+internal).
+(def- req-oss-ver! ((v str) (lbl str) (allow-cu bool)) -> bool (!try)
+  (let* ((plus-idx (s/index-of v "+"))
+         (ok
+           (cond
+             ((fx< plus-idx 0)
+              (and (dotted-num-loop v 0 (len v) nil nil) (oss-release-ok? v "" lbl)))
+             ((not allow-cu) nil)
+             (t
+              (let ((base (sub v 0 plus-idx))
+                    (tag (sub v (fx+ plus-idx 1) (len v))))
+                (and (dotted-num-loop base 0 (len base) nil nil)
+                     (oss-release-ok? base tag lbl)))))))
+    (req! ok (cat "non-OSS or unapproved version string in " lbl ": " v))))
+
+;; Rejects unsafe relative repo paths (empty, leading '/', '\\', '.', or '..' traversal).
+(def- safe-relpath! ((p str) (ctx str)) -> bool (!try)
+  (req! (and (fx> (len p) 0)
+             (not (s/starts-with p "/"))
+             (not (s/contains p "\\"))
+             (not (s/contains p "//"))
+             (not (s/contains p "..")))
+        (cat ctx ": unsafe relative path: " p)))
+
+;; Walks '/' segments of rel under root via sys-lstat, rejecting symlinks and requiring a regular file leaf (M3).
+(def- walk-no-symlink-reg! ((cur str) (segs (list str)) (ctx str)) -> str (!fs-ro !try)
+  (if (null segs)
+    (error (cat "COLLECT_FAIL: " ctx ": empty relative path"))
+    (let* ((seg (car segs))
+           (rest (cdr segs))
+           (_ok (req! (and (fx> (len seg) 0) (not (equal seg ".")) (not (equal seg "..")))
+                      (cat ctx ": invalid path segment: " seg)))
+           (cand (cat cur "/" seg))
+           (st (sys-lstat cand)))
+      (req! (not (null st)) (cat ctx ": missing file or directory: " cand))
+      (let ((ft (fxand (nth 2 st) 61440)))
+        (req! (not (fx= ft 40960)) (cat ctx ": symlink not permitted: " cand))
+        (if (null rest)
+          (progn
+            (req! (fx= ft 32768) (cat ctx ": expected regular file: " cand))
+            cand)
+          (progn
+            (req! (fx= ft 16384) (cat ctx ": expected directory component: " cand))
+            (walk-no-symlink-reg! cand rest ctx)))))))
+
+;; Tail-recursively splits relative path p on '/' into segment strings in O(len p).
+(def- split-slash-loop ((p str) (pos i64) (n i64) (acc (list str))) -> (list str)
+  (let ((idx (string-find p "/" pos)))
+    (if (fx< idx 0)
+      (reverse (cons (sub p pos n) acc))
+      (split-slash-loop p (fx+ idx 1) n (cons (sub p pos idx) acc)))))
+
+;; Computes end index excluding trailing '/' characters while preserving "/" for filesystem root in O(n).
+(def- strip-trailing-slash-end ((p str) (end i64)) -> i64
+  (if (and (fx> end 1) (fx= (byte p (fx- end 1)) 47))
+    (strip-trailing-slash-end p (fx- end 1))
+    end))
+
+;; Strips trailing '/' characters in O(n) with at most one substring allocation.
+(def- strip-trailing-slash ((p str)) -> str
+  (let* ((n (len p))
+         (e (strip-trailing-slash-end p n)))
+    (if (fx= e n) p (sub p 0 e))))
+
+;; Walks directory path segments component by component via sys-lstat, rejecting symlinks and '..' traversal.
+(def- walk-dir-no-symlink! ((cur str) (segs (list str)) (ctx str)) -> bool (!fs-ro !try)
+  (if (null segs) t
+    (let ((seg (car segs)) (rest (cdr segs)))
+      (cond
+        ((or (fx= (len seg) 0) (equal seg "."))
+         (walk-dir-no-symlink! cur rest ctx))
+        ((equal seg "..")
+         (error (cat "COLLECT_FAIL: " ctx ": parent traversal '..' not permitted in directory path")))
+        (t
+         (let* ((cand (cond
+                        ((fx= (len cur) 0) seg)
+                        ((equal cur "/") (cat "/" seg))
+                        (t (cat cur "/" seg))))
+                (st (sys-lstat cand)))
+           (req! (not (null st)) (cat ctx ": missing directory: " cand))
+           (let ((ft (fxand (nth 2 st) 61440)))
+             (req! (not (fx= ft 40960)) (cat ctx ": directory symlink not permitted: " cand))
+             (req! (fx= ft 16384) (cat ctx ": expected non-symlink directory: " cand))
+             (walk-dir-no-symlink! cand rest ctx))))))))
+
+;; Verifies directory root dir exists and has no symlink or '..' component anywhere (handles trailing '/' and '/.').
+(def- check-dir-no-symlink! ((dir str) (ctx str)) -> bool (!fs-ro !try)
+  (req! (fx> (len dir) 0) (cat ctx ": empty directory path"))
+  (req! (not (s/contains dir "\\")) (cat ctx ": backslash not permitted in directory path: " dir))
+  (let* ((norm (strip-trailing-slash dir))
+         (is-abs (s/starts-with norm "/"))
+         (rest-s (if is-abs (sub norm 1 (len norm)) norm))
+         (segs (split-slash-loop rest-s 0 (len rest-s) nil))
+         (_w (walk-dir-no-symlink! (if is-abs "/" "") segs ctx))
+         (st (sys-lstat norm)))
+    (req! (not (null st)) (cat ctx ": missing directory: " norm))
+    (let ((ft (fxand (nth 2 st) 61440)))
+      (req! (not (fx= ft 40960)) (cat ctx ": directory symlink not permitted: " norm))
+      (req! (fx= ft 16384) (cat ctx ": expected non-symlink directory: " norm)))))
+
+;; Resolves rel strictly beneath non-symlink root without traversing any symlink and returns verified regular path.
+(def- confined-reg-path! ((root str) (rel str) (ctx str)) -> str (!fs-ro !try)
+  (check-dir-no-symlink! root ctx)
+  (safe-relpath! rel ctx)
+  (let ((norm-root (strip-trailing-slash root)))
+    (walk-no-symlink-reg! norm-root (split-slash-loop rel 0 (len rel) nil) ctx)))
+
+;; Reads an already-opened descriptor up to exact size sz via 4 MiB bounded chunks (O_NOFOLLOW | REGONLY).
+(def- read-fd-loop! ((fd i64) (sz i64) (total i64) (acc (list str)) (ctx str)) -> str (!io !fs-ro !try)
+  (let* ((rem (fx- (fx+ sz 1) total))
+         (want (if (fx< rem 4194304) rem 4194304))
+         (bv (sys-fd-read-bytes fd want))
+         (n (if (u8-vecp bv) (u8-vec-len bv) -1)))
+    (cond
+      ((fx< n 0) (error (cat "COLLECT_FAIL: " ctx ": descriptor read failed")))
+      ((fx= n 0)
+       (req! (fx= total sz) (cat ctx ": file truncated during descriptor read"))
+       (bytes-concat (reverse acc)))
+      ((fx> (fx+ total n) sz)
+       (error (cat "COLLECT_FAIL: " ctx ": file grew during descriptor read")))
+      (t (read-fd-loop! fd sz (fx+ total n) (cons (bytes-from-tvec bv 0 n) acc) ctx)))))
+
+;; Opens path once with O_NOFOLLOW | O_NONBLOCK | REGONLY (448), verifies fstat size, reads exact bytes, and closes.
+(def- read-nofollow-reg! ((path str) (ctx str)) -> str (!io !fs-ro !fs !try)
+  (let ((fd (fd-open path 448 0)))
+    (req! (and (numberp fd) (fx>= fd 0))
+          (cat ctx ": cannot open regular non-symlink file: " path))
+    (let* ((res (xa-try (lambda () -> str
+                          (let ((sz (fd-size fd)))
+                            (req! (and (numberp sz) (fx>= sz 0) (fx<= sz 1073741824))
+                                  (cat ctx ": invalid regular file size for " path))
+                            (if (fx= sz 0) "" (read-fd-loop! fd sz 0 nil ctx))))))
+           (_cl (xa-try (lambda () (fd-close fd)))))
+      (if (eq (at res 0) 'ok)
+        (at res 1)
+        (error (str (at res 1)))))))
+
+;; Reads a regular non-symlink file strictly confined under root/rel via descriptor-bound O_NOFOLLOW | REGONLY.
+(def- read-confined! ((root str) (rel str) (ctx str)) -> str (!io !fs-ro !fs !try)
+  (read-nofollow-reg! (confined-reg-path! root rel ctx) ctx))
+
+;; Verifies parent dir is a real directory, out-path is not a symlink/dir/hardlink alias, and fails closed on realpath.
+(def- check-out-path! ((out-path str) (req-all-win bool)) -> bool (!fs-ro !exec !try)
+  (req! (and (fx> (len out-path) 0) (not (s/ends-with out-path "/")))
+        (cat "invalid output path: " out-path))
+  (let* ((parent (sh/dirname out-path))
+         (leaf (sh/basename out-path))
+         (pst (sys-lstat parent)))
+    (req! (and (not (null pst)) (fx= (fxand (nth 2 pst) 61440) 16384))
+          (cat "output parent must be an existing non-symlink directory: " parent))
+    (let ((st (sys-lstat out-path)))
+      (if (not (null st))
+        (let ((ft (fxand (nth 2 st) 61440)))
+          (req! (not (fx= ft 40960)) (cat "output path must not be a symlink: " out-path))
+          (req! (fx= ft 32768) (cat "output path must be a regular file when present: " out-path))
+          (if req-all-win t
+            (let* ((hc (sh/exec-cmd (list "stat" "-c" "%h" out-path) nil))
+                   (hl (if (fx= (at hc 0) 0) (s/trim (at hc 1)) "")))
+              (req! (equal hl "1")
+                    (cat "diagnostic output path must not be a hardlink alias: " out-path)))))
+        t))
+    (if req-all-win t
+      (let ((rp-p (sh/realpath parent)))
+        (req! (and (stringp rp-p) (fx> (len rp-p) 0))
+              (cat "cannot canonicalize output parent directory: " parent))
+        (let ((canon-out (cat rp-p "/" leaf)))
+          (req! (and (not (equal leaf "results_h100_w4a16_llama3_8b_oss.json"))
+                     (not (s/contains out-path "results_h100_w4a16_llama3_8b_oss.json"))
+                     (not (s/contains canon-out "results_h100_w4a16_llama3_8b_oss.json")))
+                "diagnostic --allow-non-win cannot write or alias canonical results_h100_w4a16_llama3_8b_oss.json"))))))
+
+;; Formats a 2-digit zero-padded layer index (00.31).
+(def- pad2 ((i i64)) -> str (if (fx< i 10) (cat "0" (str i)) (str i)))
+
+;; Resolves the on-disk relative path under fixtures-dir for a canonical fixture tensor name.
+(def- fixture-rel-path ((cell str) (nm str)) -> str
+  (cond
+    ((or (equal nm "cos.bin") (equal nm "sin.bin")) nm)
+    ((or (equal nm "x0.bin") (s/starts-with nm "kc_") (s/starts-with nm "vc_")) (cat cell "/" nm))
+    (t (cat "weights/" nm))))
+
+;; Validates one canonical manifest line "<name> <expected_bytes> <64-hex>" and returns its 64-hex digest.
+(def- check-manifest-line! ((ln str) (exp-nm str) (exp-b i64) (ctx str)) -> str (!try)
+  (let* ((pref (cat exp-nm " " (str exp-b) " "))
+         (plen (len pref))
+         (dig (if (s/starts-with ln pref) (sub ln plen (len ln)) "")))
+    (req! (and (s/starts-with ln pref) (valid-sha256? dig))
+          (cat ctx ": input manifest mismatch for " exp-nm " (expected " (str exp-b) " B)"))
+    dig))
+
+;; Builds expected (name . byte_size) list for one layer's tensors.
+(def- layer-exp-sizes ((l i64) (exp-m i64) (is-dec bool)) -> (list any)
+  (let* ((lp (pad2 l))
+         (kv-b (fx* (fx* (fx* (fx* exp-m 8) 64) 128) 2))
+         (base (list (cons (cat "l" lp "_an.bin") 8192)
+                     (cons (cat "l" lp "_mn.bin") 8192)
+                     (cons (cat "l" lp "_qkv_w.bin") 12582912)
+                     (cons (cat "l" lp "_qkv_s.bin") 393216)
+                     (cons (cat "l" lp "_wo_w.bin") 8388608)
+                     (cons (cat "l" lp "_wo_s.bin") 262144)
+                     (cons (cat "l" lp "_gu_w.bin") 58720256)
+                     (cons (cat "l" lp "_gu_s.bin") 1835008)
+                     (cons (cat "l" lp "_dn_w.bin") 29360128)
+                     (cons (cat "l" lp "_dn_s.bin") 917504))))
+    (if is-dec
+      (append base (list (cons (cat "kc_l" lp ".bin") kv-b) (cons (cat "vc_l" lp ".bin") kv-b)))
+      base)))
+
+;; Prepends elements of xs onto rev-acc in O(len xs).
+(def- rev-prepend ((xs (list any)) (acc (list any))) -> (list any)
+  (if (null xs) acc (rev-prepend (cdr xs) (cons (car xs) acc))))
+
+;; Builds expected (name . byte_size) list across layers [i .. 31] in O(32).
+(def- all-layer-exp-sizes ((i i64) (exp-m i64) (is-dec bool) (acc (list any))) -> (list any)
+  (if (fx>= i 32) (reverse acc)
+    (all-layer-exp-sizes (fx+ i 1) exp-m is-dec (rev-prepend (layer-exp-sizes i exp-m is-dec) acc))))
+
+;; Walks manifest lines against expected (name . byte_size) entries and collects (rel_path exp_bytes sha) specs.
+(def- check-manifest-loop! ((cell str) (ls (list str)) (exps (list any)) (ctx str)
+                            (acc (list any))) -> (list any) (!try)
+  (cond
+    ((null exps)
+     (req! (or (null ls) (and (null (cdr ls)) (fx= (len (car ls)) 0)))
+           (cat ctx ": unexpected trailing lines in input manifest"))
+     (reverse acc))
+    ((null ls) (error (cat "COLLECT_FAIL: " ctx ": truncated input manifest")))
+    (t (let* ((nm (car (car exps)))
+              (eb (cdr (car exps)))
+              (dig (check-manifest-line! (car ls) nm eb ctx)))
+         (check-manifest-loop! cell (cdr ls) (cdr exps) ctx
+                               (cons (list (fixture-rel-path cell nm) eb dig) acc))))))
+
+;; Reads, verifies exact tensor sizes/digests, hashes raw-dir/<fname>, and returns per-file fixture specs.
+(def- validate-input-manifest! ((raw-dir str) (cell str) (fname str) (exp-m i64) (is-dec bool)
+                                (exp-sha str) (ctx str)) -> (list any) (!io !fs-ro !fs !try)
+  (safe-basename! fname (cat ctx ":input_manifest"))
+  (let* ((mtxt (read-confined! raw-dir fname (cat ctx ":input_manifest")))
+         (got-sha (s/bytes-to-hex (sha256 mtxt)))
+         (exps (append (list (cons "cos.bin" 524288)
+                             (cons "sin.bin" 524288)
+                             (cons "x0.bin" (fx* (fx* exp-m 4096) 2)))
+                       (all-layer-exp-sizes 0 exp-m is-dec nil))))
+    (req! (equal got-sha exp-sha) (cat ctx ": input_manifest SHA-256 mismatch vs input_sha256"))
+    (check-manifest-loop! cell (s/split-lines mtxt) exps ctx nil)))
+
+;; Verifies every unique fixture file on disk under fix-dir (no symlinks, exact byte length + SHA-256, O(1) cache).
+(def- verify-fixture-specs! ((fix-dir str) (specs (list any)) (seen any)) -> any (!io !fs-ro !fs !try)
+  (if (null specs) seen
+    (let* ((sp (car specs))
+           (rel (nth 0 sp))
+           (eb (nth 1 sp))
+           (exp-dig (nth 2 sp))
+           (cached (get seen rel)))
+      (if (not (null cached))
+        (progn
+          (req! (equal cached (cat (str eb) ":" exp-dig))
+                (cat "fixture digest conflict for shared file " rel))
+          (verify-fixture-specs! fix-dir (cdr specs) seen))
+        (let* ((bs (read-confined! fix-dir rel (cat "fixture:" rel)))
+               (blen (len bs))
+               (_ls (req! (fx= blen eb) (cat "fixture byte size mismatch for " rel ": got " (str blen) ", exp " (str eb))))
+               (dig (s/bytes-to-hex (sha256 bs)))
+               (_ds (req! (equal dig exp-dig) (cat "fixture SHA-256 mismatch on disk for " rel))))
+          (verify-fixture-specs! fix-dir (cdr specs) (put seen rel (cat (str eb) ":" dig))))))))
+
+;; Builds an O(1) allowlist map of the exact 9 Wave A core source files.
+(def- core-source-map ((xs (list str)) (m any)) -> any
+  (if (null xs) m (core-source-map (cdr xs) (put m (car xs) t))))
+
+;; Parses and verifies every "<rel_repo_path> <64-hex>" line in source_manifest_file in O(n) via map dedup (M5).
+(def- verify-source-lines! ((repo-root str) (ls (list str)) (allowed any) (seen any)) -> any (!io !fs-ro !fs !try)
+  (cond
+    ((null ls) seen)
+    ((fx= (len (car ls)) 0) (verify-source-lines! repo-root (cdr ls) allowed seen))
+    (t (let* ((ln (car ls))
+              (sp (s/index-of ln " ")))
+         (req! (fx> sp 0) (cat "malformed source manifest line: " ln))
+         (let* ((rel (sub ln 0 sp))
+                (dig (sub ln (fx+ sp 1) (len ln))))
+           (safe-relpath! rel "source_manifest")
+           (req! (not (null (get allowed rel))) (cat "unexpected extra source manifest entry: " rel))
+           (req! (valid-sha256? dig) (cat "invalid source file SHA-256 for " rel))
+           (req! (null (get seen rel)) (cat "duplicate source manifest entry: " rel))
+           (let ((got (s/bytes-to-hex (sha256 (read-confined! repo-root rel (cat "source:" rel))))))
+             (req! (equal got dig) (cat "source file SHA-256 mismatch on disk: " rel))
+             (verify-source-lines! repo-root (cdr ls) allowed (put seen rel t))))))))
+
+;; Requires all mandatory Wave A source files to be present in the O(1) verified source manifest map.
+(def- req-core-sources! ((req-list (list str)) (seen any)) -> bool (!try)
+  (if (null req-list) t
+    (progn
+      (req! (not (null (get seen (car req-list))))
+            (cat "source manifest missing required file: " (car req-list)))
+      (req-core-sources! (cdr req-list) seen))))
+
+;; Cryptographically verifies all 6 bound artifact files and 9 repo sources ONCE from disk (H1/M3/M5) and returns p90-sha.
+(def- verify-bound-artifacts! ((raw-dir str) (repo-root str) (man any)) -> str (!io !fs-ro !fs !try)
+  (has-key! man "bound_artifacts" "manifest")
+  (let* ((ba (sj/jget-map man "bound_artifacts" (map)))
+         (drv-f (sj/jget-str ba "driver_elf_file" ""))
+         (rt-f (sj/jget-str ba "rt_elf_file" ""))
+         (riv-f (sj/jget-str ba "rival_script_file" ""))
+         (p80-f (sj/jget-str ba "sm80_ptx_file" ""))
+         (p90-f (sj/jget-str ba "sm90a_ptx_file" ""))
+         (src-f (sj/jget-str ba "source_manifest_file" ""))
+         (core (list "bench/ml/cuda_h100_w4a16_ptx.aln"
+                     "bench/ml/cuda_h100_w4a16_gemm_ptx.aln"
+                     "bench/ml/cuda_h100_w4a16_splitk_ptx.aln"
+                     "bench/ml/cuda_h100_w4a16_hbm3_ptx.aln"
+                     "bench/ml/cuda_h100_w4a16_wgmma_ptx.aln"
+                     "bench/ml/bench_h100_w4a16_pure_aln.aln"
+                     "bench/ml/bench_h100_w4a16_pt_ref.py"
+                     "bench/ml/bench_h100_w4a16_collect_pure_aln.aln"
+                     "tests/ml/test_h100_w4a16_pure_aln_cert.aln"))
+         (allowed (core-source-map core (map))))
+    (safe-basename! drv-f "bound_artifacts.driver_elf_file")
+    (safe-basename! rt-f "bound_artifacts.rt_elf_file")
+    (safe-basename! riv-f "bound_artifacts.rival_script_file")
+    (safe-basename! p80-f "bound_artifacts.sm80_ptx_file")
+    (safe-basename! p90-f "bound_artifacts.sm90a_ptx_file")
+    (safe-basename! src-f "bound_artifacts.source_manifest_file")
+    (let* ((drv-sha (sj/jget-str man "driver_elf_sha256" ""))
+           (rt-sha (sj/jget-str man "rt_elf_sha256" ""))
+           (riv-sha (sj/jget-str man "rival_script_sha256" ""))
+           (p80-sha (sj/jget-str man "sm80_ptx_sha256" ""))
+           (p90-sha (sj/jget-str man "sm90a_ptx_sha256" ""))
+           (src-sha (sj/jget-str man "source_tree_sha256" ""))
+           (sm-txt (read-confined! raw-dir src-f "bound_artifacts.source_manifest_file"))
+           (sm-got (s/bytes-to-hex (sha256 sm-txt)))
+           (seen (verify-source-lines! repo-root (s/split-lines sm-txt) allowed (map))))
+      (req! (equal (s/bytes-to-hex (sha256 (read-confined! raw-dir drv-f "driver_elf"))) drv-sha)
+            "driver_elf_sha256 mismatch vs bound file on disk")
+      (req! (equal (s/bytes-to-hex (sha256 (read-confined! raw-dir rt-f "rt_elf"))) rt-sha)
+            "rt_elf_sha256 mismatch vs bound file on disk")
+      (req! (equal (s/bytes-to-hex (sha256 (read-confined! raw-dir riv-f "rival_script"))) riv-sha)
+            "rival_script_sha256 mismatch vs bound file on disk")
+      (req! (equal (s/bytes-to-hex (sha256 (read-confined! raw-dir p80-f "sm80_ptx"))) p80-sha)
+            "sm80_ptx_sha256 mismatch vs bound file on disk")
+      (req! (equal (s/bytes-to-hex (sha256 (read-confined! raw-dir p90-f "sm90a_ptx"))) p90-sha)
+            "sm90a_ptx_sha256 mismatch vs bound file on disk")
+      (req! (equal sm-got src-sha) "source_tree_sha256 mismatch vs bound source_manifest_file on disk")
+      (req-core-sources! core seen)
+      p90-sha)))
+
+;; Computes SHA-256 lowercase hex digest of raw regular file contents at path via O_NOFOLLOW | REGONLY.
+(def- file-sha256! ((path str)) -> str (!io !fs-ro !fs !try)
+  (s/bytes-to-hex (sha256 (read-nofollow-reg! path (cat "sha256:" path)))))
+
+;; Parses a JSON string via sjson and fails closed on parse errors.
+(def- parse-json! ((ctx str) (txt str)) -> any (!try)
+  (let ((r (sj/decode txt)))
+    (if (eq (car r) 'ok) (cdr r) (error (cat "COLLECT_FAIL: JSON parse " ctx ": " (str (cdr r)))))))
+
+;; Parses a regular non-symlink JSON file on disk via O_NOFOLLOW | REGONLY and returns its decoded map.
+(def- read-json-map! ((path str)) -> any (!io !fs-ro !fs !try)
+  (let ((v (parse-json! path (read-nofollow-reg! path (cat "json:" path)))))
+    (req! (mapp v) (cat "JSON root not object: " path)) v))
+
+;; Requires key k to exist in map m as a non-nil value.
+(def- has-key! ((m any) (k str) (ctx str)) -> bool (!try)
+  (req! (and (mapp m) (not (null (get m k)))) (cat ctx ": missing key '" k "'")))
+
+;; Formats f64 rounded to dec decimal places (1, 3, 4, or 6) with zero scientific notation.
+(def- fmt-dec ((x f64) (dec i64)) -> str
+  (let* ((scale (cond ((fx= dec 1) 10.0) ((fx= dec 3) 1000.0)
+                      ((fx= dec 4) 10000.0) (t 1000000.0)))
+         (iscale (cond ((fx= dec 1) 10) ((fx= dec 3) 1000)
+                       ((fx= dec 4) 10000) (t 1000000)))
+         (neg (f64< x 0.0))
+         (ax (if neg (f64- 0.0 x) x))
+         (sc (f64->int (f64+ (f64* ax scale) 0.5)))
+         (w (fx/ sc iscale))
+         (fr (fxmod sc iscale))
+         (fs0 (str fr))
+         (pad-n (fx- dec (len fs0)))
+         (zeros (cond ((fx<= pad-n 0) "") ((fx= pad-n 1) "0") ((fx= pad-n 2) "00")
+                      ((fx= pad-n 3) "000") ((fx= pad-n 4) "0000") (t "00000"))))
+    (cat (if (and neg (fx> sc 0)) "-" "") (str w) "." zeros fs0)))
+
+;; Inserts f64 x into sorted ascending list xs.
+(def- insert-f64 ((x f64) (xs (list f64))) -> (list f64)
+  (cond
+    ((null xs) (list x))
+    ((f64<= x (car xs)) (cons x xs))
+    (t (cons (car xs) (insert-f64 x (cdr xs))))))
+
+;; Sorts a list of f64 values ascending.
+(def- sort-f64 ((xs (list f64)) (acc (list f64))) -> (list f64)
+  (if (null xs) acc (sort-f64 (cdr xs) (insert-f64 (car xs) acc))))
+
+;; Computes exact median of a non-empty f64 list.
+(def- median-f64 ((xs (list f64))) -> f64 (!try)
+  (let* ((n (len xs))
+         (_ok (req! (fx> n 0) "median of empty list"))
+         (sr (sort-f64 xs nil))
+         (mid (fx/ n 2)))
+    (if (fx= (fxmod n 2) 1) (nth mid sr)
+      (f64* 0.5 (f64+ (nth (fx- mid 1) sr) (nth mid sr))))))
+
+;; Builds a 256-entry lookup vector of 2^(e - 127) for exact IEEE-754 BF16 -> f64 decoding.
+(def- make-pow2-loop ((e i64) (cur f64) (v (vec f64))) -> (vec f64)
+  (if (fx>= e 256) v
+    (make-pow2-loop (fx+ e 1) (f64* cur 2.0) (vec-set v e cur))))
+
+;; Returns 256-element vector mapping BF16 exponent e (0.255) to 2^(e - 127).
+(def- make-pow2-vec () -> (vec f64)
+  (make-pow2-loop 0 5.8774717541114375e-39 (vec-make 256 0.0)))
+
+;; Decodes one IEEE-754 BF16 u16 bit pattern to exact f64, failing closed on NaN/Inf.
+(def- bf16-u16-to-f64 ((u i64) (p2 (vec f64)) (ctx str)) -> f64 (!try)
+  (let ((sign (fxand (fxshr u 15) 1))
+        (exp (fxand (fxshr u 7) 255))
+        (mant (fxand u 127)))
+    (req! (fx< exp 255) (cat ctx ": non-finite BF16 element (NaN/Inf)"))
+    (let ((mag (if (fx= exp 0)
+                 ;; Subnormal: mant * 2^-133 = (mant / 128.0) * 2^-126
+                 (f64* (f64* (f64 mant) 0.0078125) (at p2 1))
+                 (f64* (f64+ 1.0 (f64* (f64 mant) 0.0078125)) (at p2 exp)))))
+      (if (fx= sign 1) (f64- 0.0 mag) mag))))
+
+;; Tail-recursively accumulates dot, na2, nb2, nd2, max_abs across BF16 raw byte strings a and b.
+(def- parity-loop ((ba str) (bb str) (i i64) (nbytes i64) (p2 (vec f64)) (ctx str)
+                   (dot f64) (na2 f64) (nb2 f64) (nd2 f64) (mabs f64)) -> (list f64) (!try)
+  (if (fx>= i nbytes) (list dot na2 nb2 nd2 mabs)
+    (let* ((ua (fxor (byte ba i) (fxshl (byte ba (fx+ i 1)) 8)))
+           (ub (fxor (byte bb i) (fxshl (byte bb (fx+ i 1)) 8)))
+           (fa (bf16-u16-to-f64 ua p2 (cat ctx ":aln")))
+           (fb (bf16-u16-to-f64 ub p2 (cat ctx ":pt")))
+           (df (f64- fa fb))
+           (ad (if (f64< df 0.0) (f64- 0.0 df) df)))
+      (parity-loop ba bb (fx+ i 2) nbytes p2 ctx
+                   (f64+ dot (f64* fa fb)) (f64+ na2 (f64* fa fa)) (f64+ nb2 (f64* fb fb))
+                   (f64+ nd2 (f64* df df)) (if (f64> ad mabs) ad mabs)))))
+
+;; Recomputes exact cosine, rel_l2, and max_abs directly from already-hashed in-memory BF16 byte buffers.
+(def- recompute-bf16-parity! ((ba str) (bb str) (exp-bytes i64)
+                              (p2 (vec f64)) (ctx str)) -> (list f64) (!try)
+  (let* ((_la (req! (fx= (len ba) exp-bytes) (cat ctx ": aln output byte length mismatch")))
+         (_lb (req! (fx= (len bb) exp-bytes) (cat ctx ": pt output byte length mismatch")))
+         (acc (parity-loop ba bb 0 exp-bytes p2 ctx 0.0 0.0 0.0 0.0 0.0))
+         (dot (nth 0 acc)) (na2 (nth 1 acc)) (nb2 (nth 2 acc)) (nd2 (nth 3 acc)) (mabs (nth 4 acc))
+         (den (f64* (sqrt-f64 na2) (sqrt-f64 nb2)))
+         (cos (if (f64> den 0.0) (f64/ dot den) 0.0))
+         (rel (if (f64> nb2 0.0) (f64/ (sqrt-f64 nd2) (sqrt-f64 nb2)) 1.0)))
+    (req! (and (finite-f64? cos) (finite-f64? rel) (finite-f64? mabs)) (cat ctx ": non-finite parity metric"))
+    (req! (f64>= cos 0.995) (cat ctx ": cosine below 0.995: " (fmt-dec cos 6)))
+    (req! (f64<= rel 0.10) (cat ctx ": rel_l2 above 0.10: " (fmt-dec rel 6)))
+    (req! (f64<= mabs 1.0) (cat ctx ": max_abs above 1.0: " (fmt-dec mabs 6)))
+    (list cos rel mabs)))
+
+;; ---------------------------------------------------------------------------
+;; Per-Record & Matched-Subpair Verification
+;; ---------------------------------------------------------------------------
+
+;; Extracts and validates the 8 strictly positive finite reps_ms samples from a record map.
+(def- extract-reps-loop ((v (vec any)) (i i64) (n i64) (ctx str) (acc (list f64))) -> (list f64) (!try)
+  (if (fx>= i n) (reverse acc)
+    (let ((x (f64 (at v i))))
+      (req! (and (finite-f64? x) (f64> x 0.0)) (cat ctx ": non-positive or non-finite rep"))
+      (extract-reps-loop v (fx+ i 1) n ctx (cons x acc)))))
+
+;; Validates exact 8-sample reps_ms vector and returns f64 list.
+(def- extract-reps! ((m any) (ctx str)) -> (list f64) (!try)
+  (has-key! m "reps_ms" ctx)
+  (let ((rv (sj/jget-vec m "reps_ms" (vec))))
+    (req! (fx= (len rv) 8) (cat ctx ": reps_ms must have length 8"))
+    (extract-reps-loop rv 0 8 ctx nil)))
+
+;; Validates common invariants shared by Alien and PyTorch raw benchmark records.
+(def- validate-common-rec! ((m any) (cell str) (exp-m i64) (exp-rep i64) (exp-uuid str)
+                            (raw-dir str) (ctx str)) -> (list any) (!io !fs-ro !fs !try)
+  (req! (equal (sj/jget-str m "cell" "") cell) (cat ctx ": cell mismatch"))
+  (req! (fx= (sj/jget-int m "nl" 0) 32) (cat ctx ": nl must be 32"))
+  (req! (fx= (sj/jget-int m "m" 0) exp-m) (cat ctx ": m mismatch"))
+  (req! (fx= (sj/jget-int m "pos" -1) 0) (cat ctx ": pos must be 0"))
+  (req! (fx= (sj/jget-int m "repeat" 0) exp-rep) (cat ctx ": repeat mismatch"))
+  (req! (fx= (sj/jget-int m "l2_evict_bytes" 0) 268435456) (cat ctx ": l2_evict_bytes must be 268435456"))
+  (req! (sj/jget-bool m "graphed" nil) (cat ctx ": graphed must be true"))
+  (req! (sj/jget-bool m "poisoned_replay_verified" nil) (cat ctx ": poisoned_replay_verified must be true"))
+  (req! (sj/jget-bool m "tf32_disabled_ack" nil) (cat ctx ": tf32_disabled_ack must be true"))
+  (let ((dev (sj/jget-str m "device_name" ""))
+        (uuid (sj/jget-str m "pinned_gpu_uuid_sha256" ""))
+        (in-sha (sj/jget-str m "input_sha256" ""))
+        (out-sha (sj/jget-str m "output_sha256" ""))
+        (out-bin (sj/jget-str m "output_bin" ""))
+        (t0 (sj/jget-int m "t_start_ns" 0))
+        (t1 (sj/jget-int m "t_end_ns" 0)))
+    (req! (s/contains dev "H100") (cat ctx ": device_name must contain H100"))
+    (req! (valid-sha256? uuid) (cat ctx ": invalid pinned_gpu_uuid_sha256"))
+    (if (fx> (len exp-uuid) 0) (req! (equal uuid exp-uuid) (cat ctx ": cross-GPU UUID mismatch")) t)
+    (req! (valid-sha256? in-sha) (cat ctx ": invalid input_sha256"))
+    (req! (valid-sha256? out-sha) (cat ctx ": invalid output_sha256"))
+    (safe-basename! out-bin (cat ctx ":output_bin"))
+    (req! (and (fx> t0 0) (fx> t1 t0)) (cat ctx ": invalid monotonic timestamp span"))
+    (let* ((y-path (confined-reg-path! raw-dir out-bin (cat ctx ":output_bin")))
+           (y-raw (read-nofollow-reg! y-path (cat ctx ":output_bin")))
+           (got-sha (s/bytes-to-hex (sha256 y-raw))))
+      (req! (equal got-sha out-sha) (cat ctx ": output_bin SHA-256 tamper mismatch"))
+      (list uuid in-sha y-raw t0 t1 (extract-reps! m ctx)))))
+
+;; Returns the exact allowlisted canonical sm_90a gemm_backend string for Wave A cell (M6).
+(def- expected-gemm-backend ((cell str)) -> str
+  (cond
+    ((equal cell "decode_b1") "pure_aln_ptx_w4_bf16x2_16term_k32_to_fp32")
+    ((equal cell "prefill_s128") "pure_aln_ptx_sm90a_wgmma_m128n128_plus_splitk")
+    ((equal cell "prefill_s512") "pure_aln_ptx_w4_l2_chunked_dequant_cublaslt_bf16")
+    (t "pure_aln_ptx_w4")))
+
+;; Validates Alien-specific fields (real CUDA sm_90a, zero mock/leaks, allowlisted backend/residual, PTX SHA).
+(def- validate-aln-extra! ((m any) (cell str) (is-dec bool) (exp-ptx-sha str) (exp-gbk str) (exp-ws i64)
+                           (ctx str)) -> (list any) (!try)
+  (let ((exp-rc "disjoint_projection_first_bf16_add")
+        (allow-gbk (expected-gemm-backend cell)))
+    (req! (equal (sj/jget-str m "backend" "") "cuda") (cat ctx ": backend must be cuda"))
+    (req! (not (sj/jget-bool m "mock" t)) (cat ctx ": mock must be false"))
+    (req! (equal (sj/jget-str m "kernel_location" "") "benchmark_local_kernels")
+          (cat ctx ": kernel_location must be benchmark_local_kernels"))
+    (req! (equal (sj/jget-str m "residual_contract" "") exp-rc)
+          (cat ctx ": residual_contract must be " exp-rc))
+    (req! (fx= (sj/jget-int m "active_handles" -1) 0) (cat ctx ": active_handles must be 0"))
+    (req! (s/starts-with (sj/jget-str m "sm_arch" "") "sm_90") (cat ctx ": sm_arch must start with sm_90"))
+    (req! (equal (sj/jget-str m "ptx_target" "") "sm_90a") (cat ctx ": ptx_target must be sm_90a"))
+    (let ((psha (sj/jget-str m "ptx_sha256" ""))
+          (gbk (sj/jget-str m "gemm_backend" ""))
+          (ws (sj/jget-int m "workspace_bytes" 0)))
+      (req! (valid-sha256? psha) (cat ctx ": invalid ptx_sha256"))
+      (req! (equal gbk allow-gbk)
+            (cat ctx ": unallowlisted gemm_backend for " cell ": got " gbk ", expected " allow-gbk))
+      (req! (fx> ws 0) (cat ctx ": workspace_bytes must be > 0"))
+      (if (fx> (len exp-ptx-sha) 0) (req! (equal psha exp-ptx-sha) (cat ctx ": ptx_sha256 drift across runs")) t)
+      (if (fx> (len exp-gbk) 0) (req! (equal gbk exp-gbk) (cat ctx ": gemm_backend drift within cell")) t)
+      (if (fx> exp-ws 0) (req! (fx= ws exp-ws) (cat ctx ": workspace_bytes drift within cell")) t)
+      (list psha gbk ws))))
+
+;; Validates one matched back-to-back subpair (exact order, CLOCK_MONOTONIC, OSS versions, parity).
+(def- validate-subpair! ((raw-dir str) (cell str) (is-dec bool) (exp-m i64) (exp-rep i64) (exp-arm str) (exp-ord str)
+                         (sp-map any) (exp-uuid str) (exp-ptx str) (exp-in str)
+                         (exp-gbk str) (exp-ws i64)
+                         (exp-ptv str) (exp-cuv str) (exp-trv str)
+                         (p2 (vec f64)) (ctx str)) -> (list any) (!io !fs-ro !fs !try)
+  (let* ((ord (sj/jget-str sp-map "pair_order" ""))
+         (aln-f (sj/jget-str sp-map "aln_json" ""))
+         (pt-f (sj/jget-str sp-map "pt_json" ""))
+         (_o (req! (equal ord exp-ord) (cat ctx ": pair_order must be " exp-ord ", got " ord)))
+         (_sa (safe-basename! aln-f (cat ctx ":aln_json")))
+         (_sp (safe-basename! pt-f (cat ctx ":pt_json")))
+         (am (read-json-map! (confined-reg-path! raw-dir aln-f (cat ctx ":aln_json"))))
+         (pm (read-json-map! (confined-reg-path! raw-dir pt-f (cat ctx ":pt_json"))))
+         (_arm (req! (equal (sj/jget-str pm "arm" "") exp-arm) (cat ctx ": pt arm mismatch")))
+         (ac (validate-common-rec! am cell exp-m exp-rep exp-uuid raw-dir (cat ctx ":aln")))
+         (uuid1 (nth 0 ac))
+         (ae (validate-aln-extra! am cell is-dec exp-ptx exp-gbk exp-ws (cat ctx ":aln")))
+         (pc (validate-common-rec! pm cell exp-m exp-rep uuid1 raw-dir (cat ctx ":pt")))
+         (in-a (nth 1 ac)) (in-p (nth 1 pc))
+         (ya (nth 2 ac)) (yp (nth 2 pc))
+         (at0 (nth 3 ac)) (at1 (nth 4 ac))
+         (pt0 (nth 3 pc)) (pt1 (nth 4 pc))
+         (ptv (sj/jget-str pm "pytorch_version" ""))
+         (cuv (sj/jget-str pm "cuda_version" ""))
+         (trv (sj/jget-str pm "triton_version" "")))
+    (req-oss-ver! ptv (cat ctx ":pytorch_version") t)
+    (req-oss-ver! cuv (cat ctx ":cuda_version") nil)
+    (req-oss-ver! trv (cat ctx ":triton_version") nil)
+    (if (fx> (len exp-ptv) 0) (req! (equal ptv exp-ptv) (cat ctx ": pytorch_version drift")) t)
+    (if (fx> (len exp-cuv) 0) (req! (equal cuv exp-cuv) (cat ctx ": cuda_version drift")) t)
+    (if (fx> (len exp-trv) 0) (req! (equal trv exp-trv) (cat ctx ": triton_version drift")) t)
+    (req! (equal in-a in-p) (cat ctx ": Alien vs PyTorch input_sha256 mismatch"))
+    (if (fx> (len exp-in) 0) (req! (equal in-a exp-in) (cat ctx ": input_sha256 drift within cell")) t)
+    ;; Enforce strict non-overlapping monotonic execution order matching pair_order and <= 120s adjacency.
+    (let ((gap (if (equal ord "A-B")
+                 (progn (req! (fx<= at1 pt0) (cat ctx ": A-B timestamp overlap/reversal")) (fx- pt0 at1))
+                 (progn (req! (fx<= pt1 at0) (cat ctx ": B-A timestamp overlap/reversal")) (fx- at0 pt1)))))
+      (req! (fx<= gap 120000000000) (cat ctx ": subpair adjacency gap exceeds 120s")))
+    (let* ((par (recompute-bf16-parity! ya yp (fx* (fx* exp-m 4096) 2) p2 ctx))
+           (min-t (if (fx< at0 pt0) at0 pt0))
+           (max-t (if (fx> at1 pt1) at1 pt1))
+           (a-med (median-f64 (nth 5 ac)))
+           (p-med (median-f64 (nth 5 pc))))
+      (list uuid1 (nth 0 ae) in-a (nth 1 ae) (nth 2 ae) min-t max-t
+            a-med p-med (f64/ p-med a-med) par ptv cuv trv))))
+
+;; Classifies matched per-pair median speedup with mandatory min_pair > 1.00 consistency gate (Design v6 s4.2).
+(def- classify-matched ((sp f64) (min-pair f64)) -> str
+  (cond
+    ((and (f64>= sp 1.02) (f64> min-pair 1.0)) "win")
+    ((f64>= sp 1.02) "inconclusive_fast")
+    ((f64>= sp 0.98) "tie")
+    (t "loss")))
+
+;; Formats a 3-element f64 list as a JSON array with 3 decimal places.
+(def- fmt-arr3 ((xs (list f64))) -> str
+  (cat "[" (fmt-dec (nth 0 xs) 3) ", " (fmt-dec (nth 1 xs) 3) ", " (fmt-dec (nth 2 xs) 3) "]"))
+
+;; ---------------------------------------------------------------------------
+;; Cell-Level 3-Pair Matched Aggregation & Scorecard JSON Formatting
+;; ---------------------------------------------------------------------------
+
+;; Aggregates all 3 outer pairs (exact A-B / B-A / A-B schedule on both arms) for one Wave A cell.
+(def- collect-cell-pairs! ((raw-dir str) (cell str) (is-dec bool) (exp-m i64) (exp-rep i64)
+                           (arm1 str) (arm2 str) (pairs (vec any)) (pi i64)
+                           (uuid str) (ptx str) (in-sha str) (gbk str) (ws i64) (prev-end i64)
+                           (a1-ms (list f64)) (p1-ms (list f64)) (r1-xs (list f64))
+                           (a2-ms (list f64)) (p2-ms (list f64)) (r2-xs (list f64))
+                           (w-cos f64) (w-rel f64) (w-abs f64)
+                           (pt-v str) (cu-v str) (tr-v str)
+                           (p2 (vec f64))) -> (list any) (!io !fs-ro !fs !try)
+  (if (fx>= pi 3)
+    (list uuid ptx in-sha gbk ws
+          (reverse a1-ms) (reverse p1-ms) (reverse r1-xs)
+          (reverse a2-ms) (reverse p2-ms) (reverse r2-xs)
+          w-cos w-rel w-abs pt-v cu-v tr-v)
+    (let* ((pmap (at pairs pi))
+           (ctx (cat cell ":pair" (str pi)))
+           (exp-ord (if (fx= pi 1) "B-A" "A-B"))
+           (_idx (req! (fx= (sj/jget-int pmap "pair_index" -1) pi) (cat ctx ": pair_index mismatch")))
+           (sp1 (validate-subpair! raw-dir cell is-dec exp-m exp-rep arm1 exp-ord
+                                   (sj/jget-map pmap "subpair_1" (map))
+                                   uuid ptx in-sha gbk ws pt-v cu-v tr-v p2 (cat ctx ":sp1")))
+           (s1-min (nth 5 sp1)) (s1-max (nth 6 sp1))
+           (_o1 (if (fx> prev-end 0) (req! (fx<= prev-end s1-min) (cat ctx ": outer pair overlap")) t))
+           (sp2 (validate-subpair! raw-dir cell is-dec exp-m exp-rep arm2 exp-ord
+                                   (sj/jget-map pmap "subpair_2" (map))
+                                   (nth 0 sp1) (nth 1 sp1) (nth 2 sp1) (nth 3 sp1) (nth 4 sp1)
+                                   (nth 11 sp1) (nth 12 sp1) (nth 13 sp1) p2 (cat ctx ":sp2")))
+           (s2-min (nth 5 sp2)) (s2-max (nth 6 sp2))
+           (_o2 (req! (fx<= s1-max s2-min) (cat ctx ": subpair_1/subpair_2 overlap")))
+           (par1 (nth 10 sp1)) (par2 (nth 10 sp2))
+           (c-min (min-f64 w-cos (min-f64 (nth 0 par1) (nth 0 par2))))
+           (r-max (max-f64 w-rel (max-f64 (nth 1 par1) (nth 1 par2))))
+           (m-max (max-f64 w-abs (max-f64 (nth 2 par1) (nth 2 par2)))))
+      (collect-cell-pairs! raw-dir cell is-dec exp-m exp-rep arm1 arm2 pairs (fx+ pi 1)
+                           (nth 0 sp2) (nth 1 sp2) (nth 2 sp2) (nth 3 sp2) (nth 4 sp2) s2-max
+                           (cons (nth 7 sp1) a1-ms) (cons (nth 8 sp1) p1-ms) (cons (nth 9 sp1) r1-xs)
+                           (cons (nth 7 sp2) a2-ms) (cons (nth 8 sp2) p2-ms) (cons (nth 9 sp2) r2-xs)
+                           c-min r-max m-max (nth 11 sp2) (nth 12 sp2) (nth 13 sp2) p2))))
+
+;; Formats one cell comparison JSON entry using median of 3 per-pair matched ratios & strongest-arm Alien median.
+(def- build-cell-entry! ((raw-dir str) (cells-map any) (spec (list any))
+                         (uuid str) (ptx str) (pt-v str) (cu-v str) (tr-v str)
+                         (req-all-win bool) (p2 (vec f64))) -> (list any) (!io !fs-ro !fs !try)
+  (let* ((cell (nth 0 spec)) (is-dec (nth 1 spec)) (batch (nth 2 spec)) (seq (nth 3 spec))
+         (exp-m (if is-dec batch seq)) (exp-rep (if is-dec 2 1))
+         (arm1 "pytorch_int4pack_cg")
+         (arm2 (if is-dec "pytorch_int4pack_compile_cg" "pytorch_pure_dequant_mm_cg"))
+         (_hk (has-key! cells-map cell "manifest.cells"))
+         (cmap (sj/jget-map cells-map cell (map)))
+         (im-f (sj/jget-str cmap "input_manifest" ""))
+         (pairs (sj/jget-vec cmap "pairs" (vec)))
+         (_np (req! (fx= (len pairs) 3) (cat cell ": must have exactly 3 outer pairs")))
+         (res (collect-cell-pairs! raw-dir cell is-dec exp-m exp-rep arm1 arm2 pairs 0
+                                   uuid ptx "" "" 0 0 nil nil nil nil nil nil 1.0 0.0 0.0 pt-v cu-v tr-v p2))
+         (fix-specs (validate-input-manifest! raw-dir cell im-f exp-m is-dec (nth 2 res) cell))
+         (gbk (nth 3 res)) (ws (nth 4 res))
+         (a1-med (median-f64 (nth 5 res))) (p1-med (median-f64 (nth 6 res))) (r1s (nth 7 res))
+         (a2-med (median-f64 (nth 8 res))) (p2-med (median-f64 (nth 9 res))) (r2s (nth 10 res))
+         (sp1 (median-f64 r1s)) (mp1 (min-f64 (nth 0 r1s) (min-f64 (nth 1 r1s) (nth 2 r1s))))
+         (cls1 (classify-matched sp1 mp1))
+         (sp2 (median-f64 r2s)) (mp2 (min-f64 (nth 0 r2s) (min-f64 (nth 1 r2s) (nth 2 r2s))))
+         (cls2 (classify-matched sp2 mp2))
+         (both-win (and (equal cls1 "win") (equal cls2 "win")))
+         (arm2-stronger (f64<= p2-med p1-med))
+         (strong-arm (if arm2-stronger arm2 arm1))
+         (a-strong (if arm2-stronger a2-med a1-med))
+         (sp-strong (if arm2-stronger sp2 sp1))
+         (mp-strong (if arm2-stronger mp2 mp1))
+         (cls-strong (if arm2-stronger cls2 cls1))
+         (tok-num (f64 (if is-dec batch seq)))
+         (aln-tps (f64/ (f64* tok-num 1000.0) a-strong))
+         (pt1-tps (f64/ (f64* tok-num 1000.0) p1-med))
+         (wip-line (if both-win ""
+                     "      \"status\": \"Active WIP (optimization in progress)\",\n"))
+         (lt-note (if (s/contains gbk "cublaslt")
+                    "      \"cublaslt_beta0_note\": \"Frozen ext/ml/rt_cublaslt.h passes C=D with beta=0 for the unused C operand; residuals live in disjoint buffers added exclusively by Pure-Alien epilogue kernels.\",\n"
+                    "")))
+    (if req-all-win
+      (progn
+        (req! (equal cls1 "win") (cat cell ": failed all-rivals WIN guard vs " arm1 " (sp=" (fmt-dec sp1 3) "x, min_pair=" (fmt-dec mp1 3) "x)"))
+        (req! (equal cls2 "win") (cat cell ": failed all-rivals WIN guard vs " arm2 " (sp=" (fmt-dec sp2 3) "x, min_pair=" (fmt-dec mp2 3) "x)")))
+      t)
+    (let ((js (cat "    \"" cell "\": {\n"
+                   "      \"phase\": \"" (if is-dec "decode" "prefill") "\",\n"
+                   "      \"batch\": " (str batch) ",\n"
+                   "      \"seq_len\": " (str seq) ",\n"
+                   "      \"gemm_backend\": \"" (sj/json-escape gbk) "\",\n"
+                   "      \"residual_contract\": \"disjoint_projection_first_bf16_add\",\n"
+                   lt-note
+                   "      \"workspace_bytes\": " (str ws) ",\n"
+                   "      \"input_sha256\": \"" (nth 2 res) "\",\n"
+                   "      \"alien_ml\": {\n"
+                   "        \"median_ms\": " (fmt-dec a-strong 4) ",\n"
+                   "        \"tokens_per_second\": " (fmt-dec aln-tps 1) "\n"
+                   "      },\n"
+                   "      \"pytorch_int4pack_cg\": {\n"
+                   "        \"median_ms\": " (fmt-dec p1-med 4) ",\n"
+                   "        \"alien_paired_ms\": " (fmt-dec a1-med 4) ",\n"
+                   "        \"tokens_per_second\": " (fmt-dec pt1-tps 1) ",\n"
+                   "        \"pair_speedups\": " (fmt-arr3 r1s) ",\n"
+                   "        \"min_pair\": " (fmt-dec mp1 3) "\n"
+                   "      },\n"
+                   "      \"speedup_x\": " (fmt-dec sp1 3) ",\n"
+                   "      \"classification\": \"" cls1 "\",\n"
+                   "      \"inner_replays_per_evict\": " (str exp-rep) ",\n"
+                   "      \"parity\": {\n"
+                   "        \"cos\": " (fmt-dec (nth 11 res) 6) ",\n"
+                   "        \"rel_l2\": " (fmt-dec (nth 12 res) 6) ",\n"
+                   "        \"max_abs\": " (fmt-dec (nth 13 res) 6) "\n"
+                   "      },\n"
+                   "      \"" arm2 "\": {\n"
+                   (if is-dec "" "        \"dequant_backend\": \"torch.compile(pure_pytorch_w4_dequant) + torch.mm\",\n")
+                   "        \"median_ms\": " (fmt-dec p2-med 4) ",\n"
+                   "        \"alien_paired_ms\": " (fmt-dec a2-med 4) ",\n"
+                   "        \"pair_speedups\": " (fmt-arr3 r2s) ",\n"
+                   "        \"min_pair\": " (fmt-dec mp2 3) ",\n"
+                   "        \"speedup_x\": " (fmt-dec sp2 3) ",\n"
+                   "        \"classification\": \"" cls2 "\"\n"
+                   "      },\n"
+                   wip-line
+                   "      \"strongest_baseline\": \"" strong-arm "\",\n"
+                   "      \"speedup_vs_strongest\": " (fmt-dec sp-strong 3) ",\n"
+                   "      \"min_pair_vs_strongest\": " (fmt-dec mp-strong 3) ",\n"
+                   "      \"classification_vs_strongest\": \"" cls-strong "\",\n"
+                   "      \"all_rivals_win\": " (if both-win "true" "false") "\n"
+                   "    }")))
+      (list js cls1 cls-strong (nth 0 res) (nth 1 res) (nth 14 res) (nth 15 res) (nth 16 res) both-win fix-specs))))
+
+;; Iterates over all 7 canonical Wave A cells, collecting entries, tallies, and fixture specs.
+(def- collect-all-cells! ((raw-dir str) (cells-map any) (specs (list any))
+                          (uuid str) (ptx str) (req-all-win bool) (p2 (vec f64))
+                          (w1 i64) (t1 i64) (l1 i64) (ws i64) (ts i64) (ls i64) (wall i64)
+                          (pt-v str) (cu-v str) (tr-v str) (acc (list str)) (facc (list any))) -> (list any) (!io !fs-ro !fs !try)
+  (if (null specs)
+    (list (reverse acc) uuid ptx w1 t1 l1 ws ts ls pt-v cu-v tr-v wall (reverse facc))
+    (let* ((r (build-cell-entry! raw-dir cells-map (car specs) uuid ptx pt-v cu-v tr-v req-all-win p2))
+           (c1 (nth 1 r)) (cs (nth 2 r)) (bw (nth 8 r)))
+      (collect-all-cells! raw-dir cells-map (cdr specs) (nth 3 r) (nth 4 r) req-all-win p2
+                          (fx+ w1 (if (equal c1 "win") 1 0))
+                          (fx+ t1 (if (or (equal c1 "tie") (equal c1 "inconclusive_fast")) 1 0))
+                          (fx+ l1 (if (equal c1 "loss") 1 0))
+                          (fx+ ws (if (equal cs "win") 1 0))
+                          (fx+ ts (if (or (equal cs "tie") (equal cs "inconclusive_fast")) 1 0))
+                          (fx+ ls (if (equal cs "loss") 1 0))
+                          (fx+ wall (if bw 1 0))
+                          (nth 5 r) (nth 6 r) (nth 7 r) (cons (nth 0 r) acc)
+                          (rev-prepend (nth 9 r) facc)))))
+
+;; Validates manifest header invariants (dirty_tree, 40-hex git SHAs, 64-hex artifact SHAs, python_version).
+(def- validate-manifest-header! ((man any)) -> bool (!try)
+  (let ((base-c (sj/jget-str man "base_commit" ""))
+        (code-c (sj/jget-str man "code_commit" ""))
+        (src-sha (sj/jget-str man "source_tree_sha256" ""))
+        (drv-sha (sj/jget-str man "driver_elf_sha256" ""))
+        (rt-sha (sj/jget-str man "rt_elf_sha256" ""))
+        (riv-sha (sj/jget-str man "rival_script_sha256" ""))
+        (p80-sha (sj/jget-str man "sm80_ptx_sha256" ""))
+        (p90-sha (sj/jget-str man "sm90a_ptx_sha256" ""))
+        (py-v (sj/jget-str man "python_version" "")))
+    (has-key! man "dirty_tree" "manifest")
+    (req! (not (sj/jget-bool man "dirty_tree" t)) "manifest dirty_tree must be false")
+    (req! (valid-hex-len? base-c 40) (cat "base_commit must be 40-char git SHA: " base-c))
+    (req! (valid-hex-len? code-c 40) (cat "code_commit must be 40-char git SHA: " code-c))
+    (req! (valid-sha256? src-sha) "invalid source_tree_sha256")
+    (req! (valid-sha256? drv-sha) "invalid driver_elf_sha256")
+    (req! (valid-sha256? rt-sha) "invalid rt_elf_sha256")
+    (req! (valid-sha256? riv-sha) "invalid rival_script_sha256")
+    (req! (valid-sha256? p80-sha) "invalid sm80_ptx_sha256")
+    (req! (valid-sha256? p90-sha) "invalid sm90a_ptx_sha256")
+    (req-oss-ver! py-v "python_version" nil)))
+
+;; Validates full cryptographic manifest provenance and formats the canonical Wave A scorecard JSON.
+(def- format-scorecard ((man any) (res (list any)) (req-all-win bool)) -> str (!try)
+  (validate-manifest-header! man)
+  (let* ((entries (nth 0 res)) (uuid (nth 1 res)) (ptx (nth 2 res))
+         (w1 (nth 3 res)) (t1 (nth 4 res)) (l1 (nth 5 res))
+         (ws (nth 6 res)) (ts (nth 7 res)) (ls (nth 8 res))
+         (pt-v (nth 9 res)) (cu-v (nth 10 res)) (tr-v (nth 11 res))
+         (wall (nth 12 res))
+         (base-c (sj/jget-str man "base_commit" ""))
+         (code-c (sj/jget-str man "code_commit" ""))
+         (src-sha (sj/jget-str man "source_tree_sha256" ""))
+         (drv-sha (sj/jget-str man "driver_elf_sha256" ""))
+         (rt-sha (sj/jget-str man "rt_elf_sha256" ""))
+         (riv-sha (sj/jget-str man "rival_script_sha256" ""))
+         (p80-sha (sj/jget-str man "sm80_ptx_sha256" ""))
+         (p90-sha (sj/jget-str man "sm90a_ptx_sha256" ""))
+         (py-v (sj/jget-str man "python_version" ""))
+         (diag-line (if req-all-win "" "  \"diagnostic_only\": true,\n")))
+    (req! (equal p90-sha ptx) "manifest sm90a_ptx_sha256 mismatch vs live H100 ptx_sha256")
+    (req-oss-ver! pt-v "torch_version" t)
+    (req-oss-ver! cu-v "torch_cuda_version" nil)
+    (req-oss-ver! tr-v "triton_version" nil)
+    (cat "{\n"
+         "  \"schema_version\": 1,\n"
+         "  \"suite\": \"h100_w4a16_llama3_8b_oss\",\n"
+         diag-line
+         "  \"benchmark_scope\": \"synthetic_fixed_kv_forward_pass\",\n"
+         "  \"kernel_location\": \"benchmark_local_kernels\",\n"
+         "  \"provenance\": {\n"
+         "    \"base_commit\": \"" base-c "\",\n"
+         "    \"code_commit\": \"" code-c "\",\n"
+         "    \"dirty_tree\": false,\n"
+         "    \"source_tree_sha256\": \"" src-sha "\",\n"
+         "    \"driver_elf_sha256\": \"" drv-sha "\",\n"
+         "    \"rt_elf_sha256\": \"" rt-sha "\",\n"
+         "    \"rival_script_sha256\": \"" riv-sha "\",\n"
+         "    \"sm80_ptx_sha256\": \"" p80-sha "\",\n"
+         "    \"sm90a_ptx_sha256\": \"" p90-sha "\",\n"
+         "    \"ptx_sha256\": \"" ptx "\",\n"
+         "    \"artifacts_disk_verified\": true,\n"
+         "    \"fixtures_disk_verified\": true,\n"
+         "    \"pinned_gpu_uuid_sha256\": \"" uuid "\",\n"
+         "    \"compiler\": \"Pure-Alien .aln -> PTX 8.5 sm_90a (caps none, 0 stack/spills/warnings; decode b1..b32 and prefill s128 are 100% Pure-Alien PTX including sm_90a WGMMA + Split-K with zero cuBLASLt; prefill s512 uses Pure-Alien W4 L2-chunked dequant PTX + beta=0 cuBLASLt BF16 GEMM + Pure-Alien disjoint residual epilogues)\",\n"
+         "    \"collector\": \"bench/ml/bench_h100_w4a16_collect_pure_aln.aln\",\n"
+         "    \"driver\": \"bench/ml/bench_h100_w4a16_pure_aln.aln\",\n"
+         "    \"gpu\": \"NVIDIA H100\",\n"
+         "    \"compute_capability\": \"9.0\",\n"
+         "    \"python_version\": \"" (sj/json-escape py-v) "\",\n"
+         "    \"torch_version\": \"" (sj/json-escape pt-v) "\",\n"
+         "    \"torch_cuda_version\": \"" (sj/json-escape cu-v) "\",\n"
+         "    \"triton_version\": \"" (sj/json-escape tr-v) "\",\n"
+         "    \"version_policy\": \"verbatim public PyPI OSS versions with strict allowlist (zero suffix stripping)\",\n"
+         "    \"torch_compile_enabled\": true,\n"
+         "    \"classification_statistic\": \"median_of_3_matched_pair_ratios_with_min_pair_gt_1_00\",\n"
+         "    \"tie_band\": [0.98, 1.02],\n"
+         "    \"timing_protocol\": \"3 outer pairs x exact counterbalanced A-B / B-A / A-B per-arm matched subpairs, CUDA Graph replay with 256 MiB L2 eviction per timed sample, daemon-side CUDA events, poisoned NaN replay + on-disk full-fixture & bound-artifact SHA-256 verification + recomputed BF16->f64 parity\"\n"
+         "  },\n"
+         "  \"model\": {\n"
+         "    \"name\": \"llama3_8b\",\n"
+         "    \"layers\": 32,\n"
+         "    \"d_model\": 4096,\n"
+         "    \"n_heads\": 32,\n"
+         "    \"n_kv_heads\": 8,\n"
+         "    \"head_dim\": 128,\n"
+         "    \"ffn_dim\": 14336\n"
+         "  },\n"
+         "  \"quantization\": {\n"
+         "    \"format\": \"W4A16\",\n"
+         "    \"weight_bits\": 4,\n"
+         "    \"activation_dtype\": \"bf16\",\n"
+         "    \"group_size\": 128\n"
+         "  },\n"
+         "  \"baselines_note\": \"32 distinct-weight Llama-3 8B W4A16 layers timed as a fixed-KV forward pass at decode pos = 0 over fixed 64-token KV caches (excluding KV append and LM-head sampling). Decode b1..b32 and prefill s128 run 100% Pure-Alien .aln -> PTX (including Hopper sm_90a WGMMA + Split-K on s128, zero cuBLASLt); prefill s512 runs Pure-Alien W4 L2-chunked dequant PTX + beta=0 cuBLASLt BF16 GEMM (frozen ext/ml/rt_cublaslt.h passes C=D with beta=0 for the unused C operand while residuals live in disjoint buffers added by Pure-Alien epilogue kernels) against public PyPI PyTorch CG baselines.\",\n"
+         "  \"summary_vs_pytorch_int4pack_cg\": {\n"
+         "    \"win\": " (str w1) ",\n"
+         "    \"tie\": " (str t1) ",\n"
+         "    \"loss\": " (str l1) "\n"
+         "  },\n"
+         "  \"summary_vs_pytorch_strongest_cg\": {\n"
+         "    \"win\": " (str ws) ",\n"
+         "    \"tie\": " (str ts) ",\n"
+         "    \"loss\": " (str ls) "\n"
+         "  },\n"
+         "  \"summary_vs_all_rivals\": {\n"
+         "    \"win\": " (str wall) ",\n"
+         "    \"non_win\": " (str (fx- 7 wall)) "\n"
+         "  },\n"
+         "  \"comparisons\": {\n"
+         (string-join entries ",\n") "\n"
+         "  }\n"
+         "}\n")))
+
+;; Runs full fail-closed Wave A collection from raw-dir/manifest.json with on-disk artifact & fixture hashing.
+(def collect-wave-a! ((raw-dir str) (repo-root str) (fix-dir str) (out-path str) (req-all-win bool)) -> bool (!io !fs-ro !fs !exec !try)
+  (check-dir-no-symlink! raw-dir "raw-dir")
+  (check-dir-no-symlink! repo-root "repo-root")
+  (check-dir-no-symlink! fix-dir "fixtures-dir")
+  (check-out-path! out-path req-all-win)
+  (let* ((man (read-json-map! (confined-reg-path! raw-dir "manifest.json" "manifest")))
+         (_mh (validate-manifest-header! man))
+         (p90-sha (verify-bound-artifacts! raw-dir repo-root man))
+         (cells-map (sj/jget-map man "cells" (map)))
+         (_nc (req! (fx= (len cells-map) 7)
+                    (cat "manifest.cells must contain exactly 7 cells, got " (str (len cells-map)))))
+         (specs (list (list "decode_b1" t 1 64)
+                      (list "decode_b4" t 4 64)
+                      (list "decode_b8" t 8 64)
+                      (list "decode_b16" t 16 64)
+                      (list "decode_b32" t 32 64)
+                      (list "prefill_s128" nil 1 128)
+                      (list "prefill_s512" nil 1 512)))
+         (p2 (make-pow2-vec))
+         (res (collect-all-cells! raw-dir cells-map specs "" "" req-all-win p2 0 0 0 0 0 0 0 "" "" "" nil nil))
+         (_p90 (req! (equal p90-sha (nth 2 res))
+                     "bound sm90a PTX file SHA-256 mismatch vs live H100 ptx_sha256"))
+         (_fv (verify-fixture-specs! fix-dir (nth 13 res) (map)))
+         (out-js (format-scorecard man res req-all-win)))
+    (req! (sh/write-atomic out-path out-js 420)
+          (cat "atomic output publish failed for " out-path))
+    (print (cat "WAVE_A_COLLECT_OK out=" out-path
+                " int4pack_win=" (str (nth 3 res)) "/7"
+                " strongest_win=" (str (nth 6 res)) "/7"
+                " all_rivals_win=" (str (nth 12 res)) "/7\n"))
+    t))
+
+;; Parses CLI flag value for flag-name from argv list.
+(def- arg-val ((argv (list str)) (flag str) (default str)) -> str
+  (cond
+    ((or (null argv) (null (cdr argv))) default)
+    ((equal (car argv) flag) (car (cdr argv)))
+    (t (arg-val (cdr argv) flag default))))
+
+;; Returns true if flag is present in argv list.
+(def- has-flag? ((argv (list str)) (flag str)) -> bool
+  (cond
+    ((null argv) nil)
+    ((equal (car argv) flag) t)
+    (t (has-flag? (cdr argv) flag))))
+
+;; CLI entrypoint: --raw-dir <dir> --repo-root <dir> --fixtures-dir <dir> --out <json> [--allow-non-win].
+(def main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((argv (cli-args))
+         (raw-dir (arg-val argv "--raw-dir" ""))
+         (repo-root (arg-val argv "--repo-root" ""))
+         (fix-dir (arg-val argv "--fixtures-dir" ""))
+         (out-path (arg-val argv "--out" ""))
+         (req-win (not (has-flag? argv "--allow-non-win"))))
+    (req! (fx> (len raw-dir) 0) "missing --raw-dir")
+    (req! (fx> (len repo-root) 0) "missing --repo-root")
+    (req! (fx> (len fix-dir) 0) "missing --fixtures-dir")
+    (req! (fx> (len out-path) 0) "missing --out")
+    (collect-wave-a! raw-dir repo-root fix-dir out-path req-win) 0))

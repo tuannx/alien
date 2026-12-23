@@ -220,40 +220,51 @@
           ((fx< c 0) nil)
           (t (token-in s token (fx+ c 1) n))))))
 
-  ;; True when any header named lowercase name carries comma-separated lowercase token.
-  (def- has-header-token ((hs (list (pair str str))) (name str) (token str)) -> bool
-    (cond
-      ((null hs) nil)
-      ((and (ascii-ci-eq? (car (car hs)) name) (token-in (cdr (car hs)) token 0 (len (cdr (car hs))))) t)
-      (t (has-header-token (cdr hs) name token))))
-
-  ;; True when any header named lowercase name is present.
-  (def- has-header-named ((hs (list (pair str str))) (name str)) -> bool
-    (cond
-      ((null hs) nil)
-      ((ascii-ci-eq? (car (car hs)) name) t)
-      (t (has-header-named (cdr hs) name))))
-
-  ;; Scans headers for a single occurrence of lowercase name; found is nil (0 seen) or first value, returns nil if 0 or >1.
-  (def- header-one-loop ((hs (list (pair str str))) (name str) (found (? str))) -> (? str)
-    (cond
-      ((null hs) (if (null found) nil (trim-ows found)))
-      ((ascii-ci-eq? (car (car hs)) name)
-       (if (null found) (header-one-loop (cdr hs) name (cdr (car hs))) nil))
-      (t (header-one-loop (cdr hs) name found))))
-
-  ;; The single value of a header that must appear exactly once, or nil.
-  (def- header-one ((hs (list (pair str str))) (name str)) -> (? str)
-    (header-one-loop hs name nil))
-
-  ;; True when request headers carry a body framing header (Transfer-Encoding or non-zero/repeated Content-Length).
-  (def- has-request-body-framing? ((hs (list (pair str str)))) -> bool
-    (cond
-      ((has-header-named hs "transfer-encoding") t)
-      ((has-header-named hs "content-length")
-       (let ((cl (header-one hs "content-length")))
-         (or (null cl) (not (equal cl "0")))))
-      (t nil)))
+  ;; Single-pass scan of client opening request headers: bit 0=host-seen, 1=host-bad, 2=upg-ok, 3=conn-ok,
+  ;; 4=ver-ok, 5=ver-bad, 6=key-seen, 7=key-bad, 8=body-framing, 9=cl-seen. Returns (values flags key-str).
+  (def- scan-req-headers ((hs (list (pair str str))) (fl i64) (key str)) -> (values i64 str)
+    (if (null hs)
+      (values fl key)
+      (let* ((p (car hs))
+             (nm (car p))
+             (v (cdr p))
+             (nlen (len nm)))
+        (case nlen
+          ((4)
+           (if (ascii-ci-eq? nm "host")
+             (let ((tv (trim-ows v)))
+               (scan-req-headers (cdr hs)
+                 (if (or (not (fx= (fxand fl 1) 0)) (fx= (len tv) 0)) (fxor fl 3) (fxor fl 1)) key))
+             (scan-req-headers (cdr hs) fl key)))
+          ((7)
+           (if (and (fx= (fxand fl 4) 0) (ascii-ci-eq? nm "upgrade") (token-in v "websocket" 0 (len v)))
+             (scan-req-headers (cdr hs) (fxor fl 4) key)
+             (scan-req-headers (cdr hs) fl key)))
+          ((10)
+           (if (and (fx= (fxand fl 8) 0) (ascii-ci-eq? nm "connection") (token-in v "upgrade" 0 (len v)))
+             (scan-req-headers (cdr hs) (fxor fl 8) key)
+             (scan-req-headers (cdr hs) fl key)))
+          ((14)
+           (if (ascii-ci-eq? nm "content-length")
+             (let ((tv (trim-ows v)))
+               (scan-req-headers (cdr hs)
+                 (if (or (not (fx= (fxand fl 512) 0)) (not (equal tv "0"))) (fxor fl 768) (fxor fl 512)) key))
+             (scan-req-headers (cdr hs) fl key)))
+          ((17)
+           (cond
+             ((ascii-ci-eq? nm "transfer-encoding") (scan-req-headers (cdr hs) (fxor fl 256) key))
+             ((ascii-ci-eq? nm "sec-websocket-key")
+              (if (fx= (fxand fl 64) 0)
+                (scan-req-headers (cdr hs) (fxor fl 64) (trim-ows v))
+                (scan-req-headers (cdr hs) (fxor fl 192) "")))
+             (t (scan-req-headers (cdr hs) fl key))))
+          ((21)
+           (if (ascii-ci-eq? nm "sec-websocket-version")
+             (let ((tv (trim-ows v)))
+               (scan-req-headers (cdr hs)
+                 (if (or (not (fx= (fxand fl 16) 0)) (not (equal tv "13"))) (fxor fl 48) (fxor fl 16)) key))
+             (scan-req-headers (cdr hs) fl key)))
+          (else (scan-req-headers (cdr hs) fl key))))))
 
   ;; Server-side validation of a parsed opening request (method, HTTP version, headers): GET over HTTP/1.1, one non-empty Host,
   ;; no body framing, Upgrade: websocket, Connection: Upgrade, a valid Sec-WebSocket-Key and Sec-WebSocket-Version 13. Returns the
@@ -262,20 +273,17 @@
     (cond
       ((not (equal method "GET")) (res/Err "websocket: handshake method must be GET"))
       ((not (equal version "HTTP/1.1")) (res/Err "websocket: handshake requires HTTP/1.1"))
-      ((has-request-body-framing? hs) (res/Err "websocket: handshake request must not carry a body"))
       (t
-       (let ((host (header-one hs "host")))
+       (bind ((fl i64) (key str)) (scan-req-headers hs 0 "")
          (cond
-           ((or (null host) (equal host "")) (res/Err "websocket: missing, empty or repeated Host"))
-           ((not (has-header-token hs "upgrade" "websocket")) (res/Err "websocket: missing Upgrade: websocket"))
-           ((not (has-header-token hs "connection" "upgrade")) (res/Err "websocket: missing Connection: Upgrade"))
-           (t (let ((ver (header-one hs "sec-websocket-version")))
-                (if (or (null ver) (not (equal ver "13")))
-                  (res/Err "websocket: Sec-WebSocket-Version must be 13")
-                  (let ((key (header-one hs "sec-websocket-key")))
-                    (if (or (null key) (not (ws-key-valid key)))
-                      (res/Err "websocket: invalid Sec-WebSocket-Key")
-                      (res/Ok (ws-accept-key key))))))))))))
+           ((not (fx= (fxand fl 256) 0)) (res/Err "websocket: handshake request must not carry a body"))
+           ((or (fx= (fxand fl 1) 0) (not (fx= (fxand fl 2) 0))) (res/Err "websocket: missing, empty or repeated Host"))
+           ((fx= (fxand fl 4) 0) (res/Err "websocket: missing Upgrade: websocket"))
+           ((fx= (fxand fl 8) 0) (res/Err "websocket: missing Connection: Upgrade"))
+           ((or (fx= (fxand fl 16) 0) (not (fx= (fxand fl 32) 0))) (res/Err "websocket: Sec-WebSocket-Version must be 13"))
+           ((or (fx= (fxand fl 64) 0) (not (fx= (fxand fl 128) 0)) (not (ws-key-valid key)))
+            (res/Err "websocket: invalid Sec-WebSocket-Key"))
+           (t (res/Ok (ws-accept-key key))))))))
 
   ;; The 101 Switching Protocols response for an accept value and extra headers (malformed or reserved headers fail).
   (def ws-handshake-response ((accept str) (extra (list (pair str str)))) -> (res/Result str str)
@@ -292,20 +300,57 @@
                     ((s4 !strbuf) (push-header-lines extra s3)))
                (res/Ok (strbuf-to-str (strbuf-push-u16! s4 2573)))))))))
 
+  ;; Single-pass scan of 101 response headers: bit 0=body-framing, 1=upg-ok, 2=conn-ok, 3=acc-seen, 4=acc-dup, 5=ext-seen.
+  (def- scan-resp-headers ((hs (list (pair str str))) (fl i64) (acc str)) -> (values i64 str)
+    (if (null hs)
+      (values fl acc)
+      (let* ((p (car hs))
+             (nm (car p))
+             (v (cdr p))
+             (nlen (len nm)))
+        (case nlen
+          ((7)
+           (if (and (fx= (fxand fl 2) 0) (ascii-ci-eq? nm "upgrade") (token-in v "websocket" 0 (len v)))
+             (scan-resp-headers (cdr hs) (fxor fl 2) acc)
+             (scan-resp-headers (cdr hs) fl acc)))
+          ((10)
+           (if (and (fx= (fxand fl 4) 0) (ascii-ci-eq? nm "connection") (token-in v "upgrade" 0 (len v)))
+             (scan-resp-headers (cdr hs) (fxor fl 4) acc)
+             (scan-resp-headers (cdr hs) fl acc)))
+          ((14)
+           (if (ascii-ci-eq? nm "content-length")
+             (scan-resp-headers (cdr hs) (fxor fl 1) acc)
+             (scan-resp-headers (cdr hs) fl acc)))
+          ((17)
+           (if (ascii-ci-eq? nm "transfer-encoding")
+             (scan-resp-headers (cdr hs) (fxor fl 1) acc)
+             (scan-resp-headers (cdr hs) fl acc)))
+          ((20)
+           (if (ascii-ci-eq? nm "sec-websocket-accept")
+             (if (fx= (fxand fl 8) 0)
+               (scan-resp-headers (cdr hs) (fxor fl 8) (trim-ows v))
+               (scan-resp-headers (cdr hs) (fxor fl 24) ""))
+             (scan-resp-headers (cdr hs) fl acc)))
+          ((24)
+           (if (ascii-ci-eq? nm "sec-websocket-extensions")
+             (scan-resp-headers (cdr hs) (fxor fl 32) acc)
+             (scan-resp-headers (cdr hs) fl acc)))
+          (else (scan-resp-headers (cdr hs) fl acc))))))
+
   ;; Client-side validation of a parsed response: status 101, Upgrade and Connection tokens, no body framing, the exact
   ;; accept value for our key, and no Sec-WebSocket-Extensions (none were offered).
   (def ws-check-response ((status i64) (hs (list (pair str str))) (key str)) -> (res/Result bool str)
-    (cond
-      ((not (fx= status 101)) (res/Err (cat "websocket: handshake status " (str status) " is not 101")))
-      ((or (has-header-named hs "transfer-encoding") (has-header-named hs "content-length"))
-       (res/Err "websocket: 101 response must not carry body framing headers"))
-      ((not (has-header-token hs "upgrade" "websocket")) (res/Err "websocket: missing Upgrade: websocket"))
-      ((not (has-header-token hs "connection" "upgrade")) (res/Err "websocket: missing Connection: Upgrade"))
-      (t (let ((acc (header-one hs "sec-websocket-accept")))
-           (cond
-             ((or (null acc) (not (equal acc (ws-accept-key key)))) (res/Err "websocket: Sec-WebSocket-Accept mismatch"))
-             ((has-header-named hs "sec-websocket-extensions") (res/Err "websocket: unexpected Sec-WebSocket-Extensions"))
-             (t (res/Ok t)))))))
+    (if (not (fx= status 101))
+      (res/Err (cat "websocket: handshake status " (str status) " is not 101"))
+      (bind ((fl i64) (acc str)) (scan-resp-headers hs 0 "")
+        (cond
+          ((not (fx= (fxand fl 1) 0)) (res/Err "websocket: 101 response must not carry body framing headers"))
+          ((fx= (fxand fl 2) 0) (res/Err "websocket: missing Upgrade: websocket"))
+          ((fx= (fxand fl 4) 0) (res/Err "websocket: missing Connection: Upgrade"))
+          ((or (fx= (fxand fl 8) 0) (not (fx= (fxand fl 16) 0)) (not (equal acc (ws-accept-key key))))
+           (res/Err "websocket: Sec-WebSocket-Accept mismatch"))
+          ((not (fx= (fxand fl 32) 0)) (res/Err "websocket: unexpected Sec-WebSocket-Extensions"))
+          (t (res/Ok t))))))
 
   ;; True when parsed HTTP/1.1 request framing carries no message body (BodyNone or zero-length BodyFixed).
   (def- empty-req-framing? ((f http/HttpBodyFraming)) -> bool
@@ -482,43 +527,51 @@
       ((fx= k 0) (if (and (fx= base 0) (fx= n (len s))) s (sub s base (fx+ base n))))
       (t (strbuf-to-str (push-masked (strbuf-new n) s base n k)))))
 
-  ;; 7-octet mask word for phase p (0..3) of the little-endian 32-bit key k.
-  (def- mask-word ((k i64) (p i64)) -> i64
-    (let* ((sh (fxshl p 3))
-           (r (if (fx= p 0) k (fxand (fxor (fxshr k sh) (fxshl k (fx- 32 sh))) 4294967295))))
-      (fxand (fxor r (fxshl r 32)) 72057594037927935)))
+  ;; Trailing 1..3 byte XOR masking from u8-vec src[p..end) into dst[dp..) starting at key phase ph (0..3).
+  (def- mask-u8-tail-b ((dst !u8-vec) (dp i64) (src u8-vec) (p i64) (end i64) (ph i64) (k32 i64)) -> !u8-vec
+    (if (fx>= p end)
+      dst
+      (mask-u8-tail-b (u8-vec-set dst dp (fxxor (u8-vec-ref src p) (fxand (fxshr k32 (fxshl ph 3)) 255)))
+                      (fx+ dp 1) src (fx+ p 1) end (fxand (fx+ ph 1) 3) k32)))
 
-  ;; Tail XOR masking from u8-vec src[p..end) into dst[dp..) starting at key phase ph (0..3).
-  (def- mask-u8-tail ((dst !u8-vec) (dp i64) (src u8-vec) (p i64) (end i64) (ph i64) (k i64)) -> !u8-vec
+  ;; Tail XOR masking from u8-vec src[p..end) into dst[dp..) at phase 0: 8-byte unboxed u64 words, 4-byte u32, then single bytes.
+  (def- mask-u8-tail ((dst !u8-vec) (dp i64) (src u8-vec) (p i64) (end i64) (k32 i64)) -> !u8-vec
     (cond
-      ((fx< (fx+ p 7) end)
-       (mask-u8-tail (u8-vec-set-u56 dst dp (fxxor (u8-vec-u56-at src p) (mask-word k ph)))
-                     (fx+ dp 7) src (fx+ p 7) end (fxand (fx+ ph 3) 3) k))
+      ((fx<= (fx+ p 8) end)
+       (let ((k64 (u64-or k32 (u64-shl k32 32))))
+         (mask-u8-tail (u8-vec-set-u64 dst dp (u64-xor (u8-vec-u64-at src p) k64))
+                       (fx+ dp 8) src (fx+ p 8) end k32)))
       ((fx<= (fx+ p 4) end)
-       (mask-u8-tail (u8-vec-set-u32 dst dp (fxxor (u8-vec-u32-at src p) (fxand (mask-word k ph) 4294967295)))
-                     (fx+ dp 4) src (fx+ p 4) end ph k))
-      ((fx< p end)
-       (mask-u8-tail (u8-vec-set dst dp (fxxor (u8-vec-ref src p) (fxand (fxshr k (fxshl ph 3)) 255)))
-                     (fx+ dp 1) src (fx+ p 1) end (fxand (fx+ ph 1) 3) k))
-      (t dst)))
+       (mask-u8-tail-b (u8-vec-set-u32 dst dp (fxxor (u8-vec-u32-at src p) k32))
+                       (fx+ dp 4) src (fx+ p 4) end 0 k32))
+      (t (mask-u8-tail-b dst dp src p end 0 k32))))
 
-  ;; 6-GPR zero-spill SWAR body: XORs 56 octets/iter (8 x u56, amortizing mask rotation 2x) directly into dst !u8-vec!
-  (def- mask-u8-56 ((dst !u8-vec) (dp i64) (src u8-vec) (p i64) (lim i64) (m0 i64)) -> !u8-vec
+  ;; Zero-rotation 8-byte SWAR body: XORs 64 octets/iter (8 x unboxed u64 with k64 = k32 | (k32 << 32)) directly into dst !u8-vec.
+  (def- mask-u8-64 ((dst !u8-vec) (dp i64) (src u8-vec) (p i64) (lim i64) (k32 i64)) -> !u8-vec
     (if (fx> p lim)
-      (mask-u8-tail dst dp src p (fx+ lim 57) 0 (fxand m0 4294967295))
-      (let* ((t0 (fxshr m0 24))
-             (m3 (fxor t0 (fxshl (fxand t0 16777215) 32)))
-             (m2 (fxor (fxshr m0 16) (fxshl (fxand t0 65535) 40)))
-             (m1 (fxor (fxshr m0 8) (fxshl (fxand t0 255) 48)))
-             ((d1 !u8-vec) (u8-vec-set-u56 dst dp (fxxor (u8-vec-u56-at src p) m0)))
-             ((d2 !u8-vec) (u8-vec-set-u56 d1 (fx+ dp 7) (fxxor (u8-vec-u56-at src (fx+ p 7)) m3)))
-             ((d3 !u8-vec) (u8-vec-set-u56 d2 (fx+ dp 14) (fxxor (u8-vec-u56-at src (fx+ p 14)) m2)))
-             ((d4 !u8-vec) (u8-vec-set-u56 d3 (fx+ dp 21) (fxxor (u8-vec-u56-at src (fx+ p 21)) m1)))
-             ((d5 !u8-vec) (u8-vec-set-u56 d4 (fx+ dp 28) (fxxor (u8-vec-u56-at src (fx+ p 28)) m0)))
-             ((d6 !u8-vec) (u8-vec-set-u56 d5 (fx+ dp 35) (fxxor (u8-vec-u56-at src (fx+ p 35)) m3)))
-             ((d7 !u8-vec) (u8-vec-set-u56 d6 (fx+ dp 42) (fxxor (u8-vec-u56-at src (fx+ p 42)) m2))))
-        (mask-u8-56 (u8-vec-set-u56 d7 (fx+ dp 49) (fxxor (u8-vec-u56-at src (fx+ p 49)) m1))
-                    (fx+ dp 56) src (fx+ p 56) lim m0))))
+      (mask-u8-tail dst dp src p (fx+ lim 64) k32)
+      (let* ((k64 (u64-or k32 (u64-shl k32 32)))
+             ((d1 !u8-vec) (u8-vec-set-u64 dst dp (u64-xor (u8-vec-u64-at src p) k64)))
+             ((d2 !u8-vec) (u8-vec-set-u64 d1 (fx+ dp 8) (u64-xor (u8-vec-u64-at src (fx+ p 8)) k64)))
+             ((d3 !u8-vec) (u8-vec-set-u64 d2 (fx+ dp 16) (u64-xor (u8-vec-u64-at src (fx+ p 16)) k64)))
+             ((d4 !u8-vec) (u8-vec-set-u64 d3 (fx+ dp 24) (u64-xor (u8-vec-u64-at src (fx+ p 24)) k64)))
+             ((d5 !u8-vec) (u8-vec-set-u64 d4 (fx+ dp 32) (u64-xor (u8-vec-u64-at src (fx+ p 32)) k64)))
+             ((d6 !u8-vec) (u8-vec-set-u64 d5 (fx+ dp 40) (u64-xor (u8-vec-u64-at src (fx+ p 40)) k64)))
+             ((d7 !u8-vec) (u8-vec-set-u64 d6 (fx+ dp 48) (u64-xor (u8-vec-u64-at src (fx+ p 48)) k64))))
+        (mask-u8-64 (u8-vec-set-u64 d7 (fx+ dp 56) (u64-xor (u8-vec-u64-at src (fx+ p 56)) k64))
+                    (fx+ dp 64) src (fx+ p 64) lim k32))))
+
+  ;; Seeds m[0..64) with 8 inline unboxed u64 stores of replicated key k32 | (k32 << 32), skipping the first 4 doublings.
+  (def- seed-mask-64 ((m !u8-vec) (k32 i64)) -> !u8-vec
+    (let* ((k64 (u64-or k32 (u64-shl k32 32)))
+           ((m1 !u8-vec) (u8-vec-set-u64 m 0 k64))
+           ((m2 !u8-vec) (u8-vec-set-u64 m1 8 k64))
+           ((m3 !u8-vec) (u8-vec-set-u64 m2 16 k64))
+           ((m4 !u8-vec) (u8-vec-set-u64 m3 24 k64))
+           ((m5 !u8-vec) (u8-vec-set-u64 m4 32 k64))
+           ((m6 !u8-vec) (u8-vec-set-u64 m5 40 k64))
+           ((m7 !u8-vec) (u8-vec-set-u64 m6 48 k64)))
+      (u8-vec-set-u64 m7 56 k64)))
 
   ;; Doubles filled prefix m[0..have) across m[0..need) via disjoint self-copies (O(log need) SIMD copies).
   (def- fill-mask-pow2 ((m !u8-vec) (have i64) (need i64)) -> u8-vec
@@ -534,7 +587,7 @@
       (mask-u8-xor-tile (u8-vec-set dst (fx+ doff i) (fxxor (u8-vec-ref src (fx+ soff i)) (u8-vec-ref m i)))
                         doff src soff m (fx+ i 1) n)))
 
-  ;; Applies repeating-key mask m[0..mlen) across src[soff..soff+rem) into dst[doff..doff+rem) in L1d-hot tiles.
+  ;; Applies repeating-key mask m[0..mlen) across src[soff..soff+rem) into dst[doff..doff+rem) in L1d-hot 4 KiB tiles.
   (def- mask-u8-tiled ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (m u8-vec) (mlen i64) (rem i64)) -> !u8-vec
     (if (fx<= rem 0)
       dst
@@ -550,9 +603,10 @@
         ((fx= ku 0) (u8-vec-copy dst doff src soff n))
         ((and (fx>= n 256) (not (eq dst src)))
          (let* ((mlen (if (fx< n 4096) (fxand (fx+ n 3) -4) 4096))
-                (m (fill-mask-pow2 (u8-vec-set-u32 (u8-vec-make mlen 0) 0 ku) 4 mlen)))
+                (m (fill-mask-pow2 (seed-mask-64 (u8-vec-make mlen 0) ku) 64 mlen)))
            (mask-u8-tiled dst doff src soff m mlen n)))
-        (t (mask-u8-56 dst doff src soff (fx- (fx+ soff n) 57) (mask-word ku 0))))))
+        ((fx>= n 64) (mask-u8-64 dst doff src soff (fx- (fx+ soff n) 64) ku))
+        (t (mask-u8-tail dst doff src soff (fx+ soff n) ku)))))
 
   ;; @opt-hot Writes one minimal RFC 6455 masked frame carrying src[start..end) with 32-bit LE key k directly into dst[doff..).
   (def ws-frame-write-u8 ((dst !u8-vec) (doff i64) (fin bool) (rsv i64) (op i64) (src u8-vec) (start i64) (end i64) (k i64)) -> !u8-vec
@@ -570,13 +624,19 @@
                     ((fx< n 65536)
                      (u8-vec-set-u32 dst doff (fxor (fxor b0 (fxshl 254 8))
                                                     (fxor (fxshl (fxshr n 8) 16) (fxshl (fxand n 255) 24)))))
-                    (t (u8-vec-set-u32
-                         (u8-vec-set-u32 (u8-vec-set-u16 dst doff (fxor b0 (fxshl 255 8))) (fx+ doff 2) 0)
-                         (fx+ doff 6)
-                         (fxor (fxor (fxshl (fxand n 255) 24) (fxshl (fxand (fxshr n 8) 255) 16))
-                               (fxor (fxshl (fxand (fxshr n 16) 255) 8) (fxand (fxshr n 24) 255)))))))
+                    (t (u8-vec-set-u64 (u8-vec-set-u16 dst doff (fxor b0 (fxshl 255 8))) (fx+ doff 2) (u64-bswap (u64 n))))))
                  ((d2 !u8-vec) (u8-vec-set-u32 d1 (fx+ doff (fx- hl 4)) ku)))
             (ws-mask-u8 d2 (fx+ doff hl) src start n ku))))))
+
+  ;; Zero-allocation RFC 6455 first-two-octet validation (16-bit opcode bitmask 0x0707 = 1799 allows 0,1,2,8,9,10).
+  (def- header-ok? ((b0 i64) (b1 i64) (lim WsLimits)) -> bool
+    (let ((op (fxand b0 15))
+          (masked (fx>= b1 128)))
+      (and (fx= (fxand (fxand (fxshr b0 4) 7) (fxxor 7 (fxand (wslimits-allowed-rsv lim) 7))) 0)
+           (not (fx= (fxand 1799 (fxshl 1 op)) 0))
+           (or (fx< op 8) (and (fx>= b0 128) (fx<= (fxand b1 127) 125)))
+           (or (not (wslimits-require-mask lim)) masked)
+           (or (not (wslimits-reject-mask lim)) (not masked)))))
 
   ;; @opt-hot Validates the RFC 6455 header at off of u8-vec buf under lim with zero allocations. Returns (values status p n next):
   ;; status >= 0 is packed header (fin<<8 | rsv<<4 | op | masked<<9), payload at buf[p..p+n), next = p+n;
@@ -588,23 +648,24 @@
         ((fx< avail 2) (values -1 0 0 2))
         (t (let* ((b0 (u8-vec-ref buf off))
                   (b1 (u8-vec-ref buf (fx+ off 1)))
-                  (err (header-error b0 b1 lim))
                   (l7 (fxand b1 127))
                   (masked (fx>= b1 128))
                   (hl (fx+ (fx+ 2 (cond ((fx= l7 126) 2) ((fx= l7 127) 8) (t 0))) (if masked 4 0))))
              (cond
-               ((not (equal err "")) (values -1002 0 0 0))
+               ((not (header-ok? b0 b1 lim)) (values -1002 0 0 0))
                ((fx< avail hl) (values -1 0 0 hl))
                (t (let ((n (cond
                              ((fx< l7 126) l7)
                              ((fx= l7 126)
-                              (let ((v (fxor (fxshl (u8-vec-ref buf (fx+ off 2)) 8) (u8-vec-ref buf (fx+ off 3)))))
+                              (let* ((rw (u8-vec-u16-at buf (fx+ off 2)))
+                                     (v (fxor (fxshl (fxand rw 255) 8) (fxshr rw 8))))
                                 (if (fx< v 126) -1 v)))
-                             (t (let ((hi (fxor (fxor (fxshl (u8-vec-ref buf (fx+ off 2)) 24) (fxshl (u8-vec-ref buf (fx+ off 3)) 16))
-                                                (fxor (fxshl (u8-vec-ref buf (fx+ off 4)) 8) (u8-vec-ref buf (fx+ off 5)))))
-                                      (lo (fxor (fxor (fxshl (u8-vec-ref buf (fx+ off 6)) 24) (fxshl (u8-vec-ref buf (fx+ off 7)) 16))
-                                                (fxor (fxshl (u8-vec-ref buf (fx+ off 8)) 8) (u8-vec-ref buf (fx+ off 9))))))
-                                  (cond ((fx>= hi 2147483648) -2) ((fx> hi 0) -3) ((fx< lo 65536) -1) (t lo)))))))
+                             (t (let ((v (u64-bswap (u8-vec-u64-at buf (fx+ off 2)))))
+                                  (cond
+                                    ((u64>= v (u64 9223372036854775808)) -2)
+                                    ((u64> v (u64 4294967295)) -3)
+                                    ((u64< v (u64 65536)) -1)
+                                    (t (let ((vi (u64->i64 v))) (if (fixnump vi) vi -3)))))))))
                     (cond
                       ((or (fx= n -1) (fx= n -2)) (values -1002 0 0 0))
                       ((or (fx= n -3) (fx> n (clamp-frame-cap lim))) (values -1009 0 0 0))
@@ -640,9 +701,7 @@
         ((fx< n 65536)
          (strbuf-push-u32! sb (fxor (fxor b0 (fxshl (fxor mb 126) 8))
                                     (fxor (fxshl (fxshr n 8) 16) (fxshl (fxand n 255) 24)))))
-        (t (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u16! sb (fxor b0 (fxshl (fxor mb 127) 8))) 0)
-                             (fxor (fxor (fxshl (fxand n 255) 24) (fxshl (fxand (fxshr n 8) 255) 16))
-                                   (fxor (fxshl (fxand (fxshr n 16) 255) 8) (fxand (fxshr n 24) 255))))))))
+        (t (strbuf-push-u64! (strbuf-push-u16! sb (fxor b0 (fxshl (fxor mb 127) 8))) (u64-bswap (u64 n)))))))
 
   ;; Appends one complete frame carrying s[start..end) directly into sb.
   (def- push-frame-span ((sb !strbuf) (fin bool) (rsv i64) (op i64) (s str) (start i64) (end i64) (key str)) -> !strbuf
@@ -713,12 +772,11 @@
         ((fx< avail 2) (values -1 0 0 2))
         (t (let* ((b0 (byte buf off))
                   (b1 (byte buf (fx+ off 1)))
-                  (err (header-error b0 b1 lim))
                   (l7 (fxand b1 127))
                   (masked (fx>= b1 128))
                   (hl (fx+ (fx+ 2 (cond ((fx= l7 126) 2) ((fx= l7 127) 8) (t 0))) (if masked 4 0))))
              (cond
-               ((not (equal err "")) (values -1002 0 0 0))
+               ((not (header-ok? b0 b1 lim)) (values -1002 0 0 0))
                ((fx< avail hl) (values -1 0 0 hl))
                (t (let ((n (ext-len buf off l7)))
                     (cond
@@ -739,12 +797,11 @@
         ((fx< avail 2) (WsNeedMore 2))
         (t (let* ((b0 (byte buf off))
                   (b1 (byte buf (fx+ off 1)))
-                  (err (header-error b0 b1 lim))
                   (l7 (fxand b1 127))
                   (masked (fx>= b1 128))
                   (hl (fx+ (fx+ 2 (cond ((fx= l7 126) 2) ((fx= l7 127) 8) (t 0))) (if masked 4 0))))
              (cond
-               ((not (equal err "")) (WsFail 1002 (cat "websocket: " err)))
+               ((not (header-ok? b0 b1 lim)) (WsFail 1002 (cat "websocket: " (header-error b0 b1 lim))))
                ((fx< avail hl) (WsNeedMore hl))
                (t (let ((n (ext-len buf off l7)))
                     (cond
@@ -754,7 +811,8 @@
                       ((fx< avail (fx+ hl n)) (WsNeedMore (fx+ hl n)))
                       (t (let ((p (fx+ off hl)))
                            (WsGot (make-wsframe (fx>= b0 128) (fxand (fxshr b0 4) 7) (fxand b0 15) masked
-                                                (if masked (mask-run buf p n (bytes-u32-at buf (fx- p 4))) (sub buf p (fx+ p n))))
+                                                (if masked (mask-run buf p n (bytes-u32-at buf (fx- p 4)))
+                                                  (if (fx= n 0) "" (sub buf p (fx+ p n)))))
                                   (fx+ p n)))))))))))))
 
   ;; ---------------------------------------------------------------------------
@@ -795,47 +853,45 @@
       st
       (utf8-tail (utf8-next st (byte s i)) s (fx+ i 1) n)))
 
-  ;; Ground-state UTF-8 loop over s[i..n): skips ASCII runs with SIMD bytes-find-non-ascii and decodes complete
+  ;; Ground-state UTF-8 loop over s[i..n): skips ASCII runs directly with SIMD bytes-find-non-ascii and decodes complete
   ;; 2/3/4-byte sequences inline, delegating only partial sequences at fragment boundaries to utf8-tail (O(1) stack).
   (def- utf8-run0 ((s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n)
-      0
-      (let ((b0 (byte s i)))
-        (cond
-          ((fx< b0 128)
-           (let ((j (bytes-find-non-ascii s i)))
-             (if (fx>= j n) 0 (utf8-run0 s j n))))
-          ((fx< b0 194) 8)
-          ((fx< b0 224)
-           (if (fx<= (fx+ i 2) n)
-             (if (fx= (fxand (byte s (fx+ i 1)) 192) 128) (utf8-run0 s (fx+ i 2) n) 8)
-             1))
-          ((fx< b0 240)
-           (if (fx<= (fx+ i 3) n)
-             (let ((b1 (byte s (fx+ i 1)))
-                   (b2 (byte s (fx+ i 2))))
-               (if (and (fx= (fxand b2 192) 128)
-                        (cond
-                          ((fx= b0 224) (and (fx>= b1 160) (fx<= b1 191)))
-                          ((fx= b0 237) (and (fx>= b1 128) (fx<= b1 159)))
-                          (t (fx= (fxand b1 192) 128))))
-                 (utf8-run0 s (fx+ i 3) n)
-                 8))
-             (utf8-tail (utf8-lead b0) s (fx+ i 1) n)))
-          ((fx<= b0 244)
-           (if (fx<= (fx+ i 4) n)
-             (let ((b1 (byte s (fx+ i 1)))
-                   (b2 (byte s (fx+ i 2)))
-                   (b3 (byte s (fx+ i 3))))
-               (if (and (fx= (fxand b2 192) 128) (fx= (fxand b3 192) 128)
-                        (cond
-                          ((fx= b0 240) (and (fx>= b1 144) (fx<= b1 191)))
-                          ((fx= b0 244) (and (fx>= b1 128) (fx<= b1 143)))
-                          (t (fx= (fxand b1 192) 128))))
-                 (utf8-run0 s (fx+ i 4) n)
-                 8))
-             (utf8-tail (utf8-lead b0) s (fx+ i 1) n)))
-          (t 8)))))
+    (let ((j (if (fx>= i n) n (bytes-find-non-ascii s i))))
+      (if (fx>= j n)
+        0
+        (let ((b0 (byte s j)))
+          (cond
+            ((fx< b0 194) 8)
+            ((fx< b0 224)
+             (if (fx<= (fx+ j 2) n)
+               (if (fx= (fxand (byte s (fx+ j 1)) 192) 128) (utf8-run0 s (fx+ j 2) n) 8)
+               1))
+            ((fx< b0 240)
+             (if (fx<= (fx+ j 3) n)
+               (let ((b1 (byte s (fx+ j 1)))
+                     (b2 (byte s (fx+ j 2))))
+                 (if (and (fx= (fxand b2 192) 128)
+                          (cond
+                            ((fx= b0 224) (and (fx>= b1 160) (fx<= b1 191)))
+                            ((fx= b0 237) (and (fx>= b1 128) (fx<= b1 159)))
+                            (t (fx= (fxand b1 192) 128))))
+                   (utf8-run0 s (fx+ j 3) n)
+                   8))
+               (utf8-tail (utf8-lead b0) s (fx+ j 1) n)))
+            ((fx<= b0 244)
+             (if (fx<= (fx+ j 4) n)
+               (let ((b1 (byte s (fx+ j 1)))
+                     (b2 (byte s (fx+ j 2)))
+                     (b3 (byte s (fx+ j 3))))
+                 (if (and (fx= (fxand b2 192) 128) (fx= (fxand b3 192) 128)
+                          (cond
+                            ((fx= b0 240) (and (fx>= b1 144) (fx<= b1 191)))
+                            ((fx= b0 244) (and (fx>= b1 128) (fx<= b1 143)))
+                            (t (fx= (fxand b1 192) 128))))
+                   (utf8-run0 s (fx+ j 4) n)
+                   8))
+               (utf8-tail (utf8-lead b0) s (fx+ j 1) n)))
+            (t 8))))))
 
   ;; Runs the validator over s[i..n), handing ground state straight to utf8-run0.
   (def- utf8-run ((st i64) (s str) (i i64) (n i64)) -> i64
@@ -958,8 +1014,10 @@
 
   ;; One outbound frame with the role's masking.
   (def- out-frame ((c WsConn) (fin bool) (op i64) (payload str)) -> (values WsConn str)
-    (bind ((c2 WsConn) (key str)) (next-key c)
-      (values c2 (ws-frame-encode fin 0 op payload key))))
+    (if (wsconn-server c)
+      (values c (ws-frame-encode fin 0 op payload ""))
+      (bind ((c2 WsConn) (key str)) (next-key c)
+        (values c2 (ws-frame-encode fin 0 op payload key)))))
 
   ;; Fails the connection: CLOSE with code (unless already sent), WsError, state closed.
   (def- fail ((c WsConn) (code i64) (msg str) (ev (list WsEvent)) (out (list str))) -> (values WsConn (list WsEvent) (list str))
@@ -1046,11 +1104,13 @@
         ((WsGot f next)
          (bind ((c2 WsConn) (ev2 (list WsEvent)) (out2 (list str)))
                (if (fx>= (wsframe-opcode f) 8) (on-control c f ev out) (on-data c f ev out))
-           (let ((ob2 (new-bytes out2 out ob)))
-             (if (fx> ob2 (imin (wslimits-max-reply-bytes (wsconn-limits c2)) 33554432))
-               (bind ((c3 WsConn) (ev3 (list WsEvent)) (out3 (list str))) (reply-flood c2 ev2 out2)
-                 (values (wsconn-with-buf c3 (in-empty)) ev3 out3 ob2))
-               (feed-loop c2 buf next ev2 out2 ob2))))))))
+           (if (eq out2 out)
+             (feed-loop c2 buf next ev2 out2 ob)
+             (let ((ob2 (new-bytes out2 out ob)))
+               (if (fx> ob2 (imin (wslimits-max-reply-bytes (wsconn-limits c2)) 33554432))
+                 (bind ((c3 WsConn) (ev3 (list WsEvent)) (out3 (list str))) (reply-flood c2 ev2 out2)
+                   (values (wsconn-with-buf c3 (in-empty)) ev3 out3 ob2))
+                 (feed-loop c2 buf next ev2 out2 ob2)))))))))
 
   ;; Feeds data from p in pieces of at most 16 MiB after the held bytes (shorter than one frame, so at most 32 MiB +
   ;; 13 octets): a joined piece stays below the 64 MiB string cap. A client answers each 2-octet PING with a 6-octet
@@ -1070,14 +1130,16 @@
   ;; pending frame is only queued; closed connections ignore input.
   (def ws-conn-feed ((c WsConn) (data str)) -> (values WsConn (list WsEvent) str)
     (let* ((in (wsconn-buf c))
-           (have (fx+ (fx+ (len (wsin-head in)) (wsin-plen in)) (len data))))
+           (hlen (len (wsin-head in)))
+           (have (fx+ (fx+ hlen (wsin-plen in)) (len data))))
       (cond
         ((or (fx= (wsconn-state c) 2) (fx= (len data) 0)) (values c nil ""))
         ((fx< have (wsin-need in))
          (values (wsconn-with-buf c (make-wsin (wsin-head in) (cons data (wsin-parts in)) (fx+ (wsin-plen in) (len data)) (wsin-need in)))
                  nil ""))
-        (t (let ((held (if (null (wsin-parts in)) (wsin-head in) (bytes-concat (cons (wsin-head in) (reverse (wsin-parts in)))))))
-             (bind ((c2 WsConn) (ev (list WsEvent)) (out (list str))) (feed-pieces (wsconn-with-buf c (in-empty)) held data 0 nil nil 0)
+        (t (let* ((held (if (null (wsin-parts in)) (wsin-head in) (bytes-concat (cons (wsin-head in) (reverse (wsin-parts in))))))
+                  (c0 (if (and (fx= hlen 0) (null (wsin-parts in)) (fx= (wsin-need in) 0)) c (wsconn-with-buf c (in-empty)))))
+             (bind ((c2 WsConn) (ev (list WsEvent)) (out (list str))) (feed-pieces c0 held data 0 nil nil 0)
                (values c2
                        (if (or (null ev) (null (cdr ev))) ev (reverse ev))
                        (cond ((null out) "") ((null (cdr out)) (car out)) (t (bytes-concat (reverse out)))))))))))

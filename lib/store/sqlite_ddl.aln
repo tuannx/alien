@@ -1,0 +1,558 @@
+;;; SQL front end for the sqlite schema reader: a tokenizer that follows SQLite's lexical rules and a
+;;; lenient CREATE TABLE parser that extracts what reading rows needs (column names, declared types and
+;;; their affinity, INTEGER PRIMARY KEY rowid aliases, PRIMARY KEY order for WITHOUT ROWID tables,
+;;; generated columns and DEFAULT values as sqlite3ValueFromExpr evaluates them). Pure.
+(module store.sqlite_ddl
+  (export Tok make-tok tok-p tok-kind tok-text tok-start tok-end tokenize
+          ColDef make-coldef coldef-p coldef-name coldef-decl coldef-pk coldef-not-null coldef-default coldef-gen
+          coldef-collate
+          TableDef make-tabledef tabledef-p tabledef-name tabledef-cols tabledef-pk tabledef-without-rowid
+          parse-create-table affinity-of affinity-name default-value text-to-number ci=)
+  (import result :as res)
+  (import common_util :as _cu)
+  (import store.sqlite_record :as r)
+  (import store.sqlite_num :as n)
+
+  ;; One SQL token: kind (1 bare word, 2 quoted identifier, 3 string, 4 integer, 5 float, 6 blob literal,
+  ;; 7 operator, 8 illegal), its decoded text and its byte span in the source.
+  (struct Tok (kind i64) (text str) (start i64) (end i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Tokenizer (sqlite3GetToken)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True for a byte that may continue an identifier (also digits and '$').
+  (def- id-char? ((c i64)) -> bool
+    (or (_cu/name-start? c) (and (fx>= c 48) (fx<= c 57)) (fx= c 36)))
+
+  ;; True for an ASCII hex digit.
+  (def- hex? ((c i64)) -> bool
+    (or (_cu/digit? c) (and (fx>= c 97) (fx<= c 102)) (and (fx>= c 65) (fx<= c 70))))
+
+  ;; Index of the first byte at or after i that fails pred-kind (0 id-char, 1 digit, 2 hex).
+  (def- scan ((s str) (i i64) (kind i64)) -> i64
+    (if (and (fx< i (len s))
+             (let ((c (byte s i))) (case kind (0 (id-char? c)) (1 (_cu/digit? c)) (else (hex? c)))))
+      (scan s (fx+ i 1) kind) i))
+
+  ;; End of a quoted run starting after the opening quote q at i (a doubled q escapes it unless bracket),
+  ;; with the unescaped text; end -1 when unterminated.
+  (def- quoted ((s str) (i i64) (q i64) (dbl bool) (out !strbuf)) -> (values i64 str)
+    (cond ((fx>= i (len s)) (values -1 ""))
+          ((not (fx= (byte s i) q)) (quoted s (fx+ i 1) q dbl (strbuf-push-byte! out (byte s i))))
+          ((and dbl (fx< (fx+ i 1) (len s)) (fx= (byte s (fx+ i 1)) q)) (quoted s (fx+ i 2) q dbl (strbuf-push-byte! out q)))
+          (t (values (fx+ i 1) (strbuf-to-str out)))))
+
+  ;; End of a /* */ comment opened at i (the input end when unterminated).
+  (def- block-comment-end ((s str) (i i64)) -> i64
+    (let ((j (string-find s "*/" i))) (if (fx< j 0) (len s) (fx+ j 2))))
+
+  ;; End of an exponent starting at b ("e" or "E", optional sign, at least one digit), else b.
+  (def- exponent-end ((s str) (b i64)) -> i64
+    (if (not (and (fx< b (len s)) (or (fx= (byte s b) 101) (fx= (byte s b) 69)))) b
+      (let ((k (if (and (fx< (fx+ b 1) (len s)) (or (fx= (byte s (fx+ b 1)) 43) (fx= (byte s (fx+ b 1)) 45))) (fx+ b 2) (fx+ b 1))))
+        (if (and (fx< k (len s)) (_cu/digit? (byte s k))) (scan s k 1) b))))
+
+  ;; End of a numeric literal at i and whether it is a float (decimal point or exponent).
+  (def- number-end ((s str) (i i64)) -> (values i64 bool)
+    (if (and (fx= (byte s i) 48) (fx< (fx+ i 2) (len s)) (or (fx= (byte s (fx+ i 1)) 120) (fx= (byte s (fx+ i 1)) 88))
+             (hex? (byte s (fx+ i 2))))
+      (values (scan s (fx+ i 2) 2) nil)
+      (let* ((a (scan s i 1))
+             (b (if (and (fx< a (len s)) (fx= (byte s a) 46)) (scan s (fx+ a 1) 1) a))
+             (c (exponent-end s b)))
+        (values c (not (fx= c a))))))
+
+  ;; Length of the operator at i (two-byte forms <= >= != == <> || << >>, else one byte).
+  (def- op-len ((s str) (i i64)) -> i64
+    (if (fx>= (fx+ i 1) (len s)) 1
+      (let ((a (byte s i)) (b (byte s (fx+ i 1))))
+        (if (or (and (fx= a 60) (or (fx= b 61) (fx= b 62) (fx= b 60))) (and (fx= a 62) (or (fx= b 61) (fx= b 62)))
+                (and (fx= a 33) (fx= b 61)) (and (fx= a 61) (fx= b 61)) (and (fx= a 124) (fx= b 124)))
+          2 1))))
+
+  ;; Token starting at a non-space, non-comment byte i.
+  (def- token-at ((s str) (i i64)) -> Tok
+    (let ((c (byte s i)))
+      (cond ((and (or (fx= c 120) (fx= c 88)) (fx< (fx+ i 1) (len s)) (fx= (byte s (fx+ i 1)) 39))
+             (bind ((e i64) (txt str)) (quoted s (fx+ i 2) 39 nil (strbuf-new 16))
+               (if (fx< e 0) (make-tok 8 "" i (len s)) (make-tok 6 txt i e))))
+            ((_cu/name-start? c) (let ((e (scan s i 0))) (make-tok 1 (sub s i e) i e)))
+            ((or (_cu/digit? c) (and (fx= c 46) (fx< (fx+ i 1) (len s)) (_cu/digit? (byte s (fx+ i 1)))))
+             (bind ((e i64) (fl bool)) (number-end s i)
+               (if (and (fx< e (len s)) (id-char? (byte s e))) (make-tok 8 "" i (scan s e 0)) (make-tok (if fl 5 4) (sub s i e) i e))))
+            ((or (fx= c 34) (fx= c 96) (fx= c 39) (fx= c 91))
+             (bind ((e i64) (txt str)) (quoted s (fx+ i 1) (if (fx= c 91) 93 c) (not (fx= c 91)) (strbuf-new 16))
+               (cond ((fx< e 0) (make-tok 8 "" i (len s))) ((fx= c 39) (make-tok 3 txt i e)) (t (make-tok 2 txt i e)))))
+            (t (let ((n (op-len s i))) (make-tok 7 (sub s i (fx+ i n)) i (fx+ i n)))))))
+
+  ;; Tokens of s from i, skipping whitespace and comments (reversed accumulator), at most limit tokens.
+  (def- tokens-loop ((s str) (i i64) (limit i64) (acc (list Tok))) -> (list Tok)
+    (cond ((or (fx>= i (len s)) (fx<= limit 0)) (reverse acc))
+          ((_cu/space? (byte s i)) (tokens-loop s (fx+ i 1) limit acc))
+          ((and (fx= (byte s i) 45) (fx< (fx+ i 1) (len s)) (fx= (byte s (fx+ i 1)) 45))
+           (let ((j (bytes-find-byte s (fx+ i 2) 10))) (tokens-loop s (if (fx< j 0) (len s) (fx+ j 1)) limit acc)))
+          ((and (fx= (byte s i) 47) (fx< (fx+ i 1) (len s)) (fx= (byte s (fx+ i 1)) 42))
+           (tokens-loop s (block-comment-end s (fx+ i 2)) limit acc))
+          (t (let ((tk (token-at s i))) (tokens-loop s (tok-end tk) (fx- limit 1) (cons tk acc))))))
+
+  ;; Tokens of SQL text s (at most 1M).
+  (def tokenize ((s str)) -> (list Tok)
+    (tokens-loop s 0 1048576 nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Case-insensitive (ASCII) equality of a and b from byte i.
+  (def- ci-loop ((a str) (b str) (i i64)) -> bool
+    (or (fx>= i (len a)) (and (fx= (_cu/lower (byte a i)) (_cu/lower (byte b i))) (ci-loop a b (fx+ i 1)))))
+
+  ;; SQLite identifier equality: same length and equal bytes after ASCII case folding.
+  (def ci= ((a str) (b str)) -> bool
+    (and (fx= (len a) (len b)) (ci-loop a b 0)))
+
+  ;; True when tk is the bare (unquoted) keyword kw.
+  (def- kw? ((tk Tok) (kw str)) -> bool
+    (and (fx= (tok-kind tk) 1) (ci= (tok-text tk) kw)))
+
+  ;; True when the first token of ts is the keyword kw.
+  (def- next-kw? ((ts (list Tok)) (kw str)) -> bool
+    (and (pairp ts) (kw? (car ts) kw)))
+
+  ;; True when the first token of ts is the operator op.
+  (def- next-op? ((ts (list Tok)) (op str)) -> bool
+    (and (pairp ts) (fx= (tok-kind (car ts)) 7) (equal (tok-text (car ts)) op)))
+
+  ;; Tokens after a balanced parenthesized group whose '(' is the head of ts (or nil when unbalanced).
+  (def- skip-group ((ts (list Tok)) (depth i64)) -> (list Tok)
+    (cond ((null ts) nil)
+          ((next-op? ts "(") (skip-group (cdr ts) (fx+ depth 1)))
+          ((next-op? ts ")") (if (fx= depth 1) (cdr ts) (skip-group (cdr ts) (fx- depth 1))))
+          (t (skip-group (cdr ts) depth))))
+
+  ;; Tokens of the balanced group at the head of ts, both parentheses included (reversed acc).
+  (def- group-toks ((ts (list Tok)) (depth i64) (acc (list Tok))) -> (list Tok)
+    (cond ((null ts) (reverse acc))
+          ((next-op? ts "(") (group-toks (cdr ts) (fx+ depth 1) (cons (car ts) acc)))
+          ((next-op? ts ")") (if (fx= depth 1) (reverse (cons (car ts) acc)) (group-toks (cdr ts) (fx- depth 1) (cons (car ts) acc))))
+          (t (group-toks (cdr ts) depth (cons (car ts) acc)))))
+
+  ;; Skips tokens up to (not including) the next ',' or ')' at depth 0.
+  (def- skip-item ((ts (list Tok))) -> (list Tok)
+    (cond ((null ts) nil)
+          ((or (next-op? ts ",") (next-op? ts ")")) ts)
+          ((next-op? ts "(") (skip-item (skip-group ts 0)))
+          (t (skip-item (cdr ts)))))
+
+  ;; True for a token that can name something: an identifier, quoted identifier or string.
+  (def- name-tok? ((tk Tok)) -> bool
+    (or (fx= (tok-kind tk) 1) (fx= (tok-kind tk) 2) (fx= (tok-kind tk) 3)))
+
+  ;; Keywords that end a type name and start a column constraint (GENERATED only when followed by ALWAYS AS).
+  (def- constraint-kw? ((tk Tok)) -> bool
+    (or (kw? tk "CONSTRAINT") (kw? tk "PRIMARY") (kw? tk "NOT") (kw? tk "NULL") (kw? tk "UNIQUE") (kw? tk "CHECK")
+        (kw? tk "DEFAULT") (kw? tk "COLLATE") (kw? tk "REFERENCES") (kw? tk "AS")))
+
+  ;; True when ts starts a column constraint rather than continuing a declared type name.
+  (def- type-end-kw? ((ts (list Tok))) -> bool
+    (or (constraint-kw? (car ts))
+        (and (next-kw? ts "GENERATED") (next-kw? (cdr ts) "ALWAYS") (next-kw? (cddr ts) "AS"))))
+
+  ;; sqlite3Dequote of a type span: a leading quote character strips up to its closing quote.
+  (def- dequote-type ((s str)) -> str
+    (if (fx= (len s) 0) s
+      (let ((c (byte s 0)))
+        (if (not (or (fx= c 34) (fx= c 39) (fx= c 96) (fx= c 91))) s
+          (bind ((e i64) (txt str)) (quoted s 1 (if (fx= c 91) 93 c) (not (fx= c 91)) (strbuf-new 16))
+            txt)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Affinity (sqlite3AffinityType): 1 BLOB, 2 TEXT, 3 NUMERIC, 4 INTEGER, 5 REAL
+  ;; ---------------------------------------------------------------------------
+
+  ;; Rolling 4-byte scan of the lower-cased type text for INT, CHAR/CLOB/TEXT, BLOB and REAL/FLOA/DOUB.
+  (def- aff-loop ((s str) (i i64) (h i64) (aff i64)) -> i64
+    (if (fx>= i (len s)) aff
+      (let ((g (fxand (fxor (fxshl h 8) (_cu/lower (byte s i))) 4294967295)))
+        (cond ((or (fx= g 1667785074) (fx= g 1668050786) (fx= g 1952807028)) (aff-loop s (fx+ i 1) g 2))
+              ((and (fx= g 1651273570) (or (fx= aff 3) (fx= aff 5))) (aff-loop s (fx+ i 1) g 1))
+              ((and (or (fx= g 1919246700) (fx= g 1718382433) (fx= g 1685026146)) (fx= aff 3)) (aff-loop s (fx+ i 1) g 5))
+              ((fx= (fxand g 16777215) 6909556) 4)
+              (t (aff-loop s (fx+ i 1) g aff))))))
+
+  ;; Column affinity of a declared type: BLOB for an empty type, else SQLite's substring rules.
+  (def affinity-of ((decl str)) -> i64
+    (if (fx= (len decl) 0) 1 (aff-loop decl 0 0 3)))
+
+  ;; SQLite's name of an affinity code.
+  (def affinity-name ((aff i64)) -> str
+    (case aff (1 "BLOB") (2 "TEXT") (4 "INTEGER") (5 "REAL") (else "NUMERIC")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; CREATE TABLE
+  ;; ---------------------------------------------------------------------------
+
+  ;; One column: dequoted name, declared type text, PRIMARY KEY column constraint (0 none, 1 ASC,
+  ;; 2 DESC), NOT NULL, DEFAULT expression tokens (empty when absent; a bare word becomes a string),
+  ;; generated kind (0 ordinary, 1 VIRTUAL, 2 STORED) and COLLATE name ("" when absent).
+  (struct ColDef (name str) (decl str) (pk i64) (not-null bool) (default (list Tok)) (gen i64) (collate str))
+
+  ;; A parsed table: name, columns in declaration order, PRIMARY KEY table-constraint column names
+  ;; (empty when the key is a column constraint or absent) and the WITHOUT ROWID option.
+  (struct TableDef (name str) (cols (list ColDef)) (pk (list str)) (without-rowid bool))
+
+  ;; End offset of the ')' closing the group at the head of ts (-1 when unbalanced).
+  (def- group-close ((ts (list Tok)) (depth i64)) -> i64
+    (cond ((null ts) -1)
+          ((next-op? ts "(") (group-close (cdr ts) (fx+ depth 1)))
+          ((next-op? ts ")") (if (fx= depth 1) (tok-end (car ts)) (group-close (cdr ts) (fx- depth 1))))
+          (t (group-close (cdr ts) depth))))
+
+  ;; Type-name tokens at the head of ts: returns the span end (or -1 when there is no type) and the rest.
+  (def- type-span ((ts (list Tok)) (end i64)) -> (values i64 (list Tok))
+    (cond ((and (pairp ts) (name-tok? (car ts)) (not (type-end-kw? ts))) (type-span (cdr ts) (tok-end (car ts))))
+          ((and (fx>= end 0) (next-op? ts "("))
+           (let ((close (group-close ts 0))) (values (if (fx< close 0) end close) (skip-group ts 0))))
+          (t (values end ts))))
+
+  ;; DEFAULT expression tokens after the DEFAULT keyword and the rest: a parenthesized expression keeps
+  ;; both parentheses, a sign is kept with its operand, other forms are one token.
+  (def- default-toks ((ts (list Tok))) -> (values (list Tok) (list Tok))
+    (cond ((null ts) (values nil nil))
+          ((next-op? ts "(") (values (group-toks ts 0 nil) (skip-group ts 0)))
+          ((and (or (next-op? ts "-") (next-op? ts "+")) (pairp (cdr ts)))
+           (values (list (car ts) (cadr ts)) (cddr ts)))
+          (t (values (list (car ts)) (cdr ts)))))
+
+  ;; Applies column constraints from ts to column c until ',' or ')' at depth 0.
+  (def- constraints ((ts (list Tok)) (c ColDef)) -> (values ColDef (list Tok))
+    (cond ((or (null ts) (next-op? ts ",") (next-op? ts ")")) (values c ts))
+          ((next-kw? ts "PRIMARY")
+           (let* ((r1 (if (next-kw? (cdr ts) "KEY") (cddr ts) (cdr ts)))
+                  (ord (cond ((next-kw? r1 "DESC") 2) (t 1))))
+             (constraints (if (or (next-kw? r1 "ASC") (next-kw? r1 "DESC")) (cdr r1) r1)
+                          (make-coldef (coldef-name c) (coldef-decl c) ord (coldef-not-null c) (coldef-default c) (coldef-gen c) (coldef-collate c)))))
+          ((and (next-kw? ts "NOT") (next-kw? (cdr ts) "NULL"))
+           (constraints (cddr ts) (make-coldef (coldef-name c) (coldef-decl c) (coldef-pk c) t (coldef-default c) (coldef-gen c) (coldef-collate c))))
+          ((and (next-kw? ts "SET") (or (next-kw? (cdr ts) "DEFAULT") (next-kw? (cdr ts) "NULL")))
+           (constraints (cddr ts) c))
+          ((next-kw? ts "DEFAULT")
+           (bind ((d (list Tok)) (rest (list Tok))) (default-toks (cdr ts))
+             (constraints rest (make-coldef (coldef-name c) (coldef-decl c) (coldef-pk c) (coldef-not-null c) d (coldef-gen c) (coldef-collate c)))))
+          ((and (next-kw? ts "COLLATE") (pairp (cdr ts)) (name-tok? (cadr ts)))
+           (constraints (cddr ts) (make-coldef (coldef-name c) (coldef-decl c) (coldef-pk c) (coldef-not-null c) (coldef-default c) (coldef-gen c) (tok-text (cadr ts)))))
+          ((or (next-kw? ts "AS") (and (next-kw? ts "GENERATED") (next-kw? (cdr ts) "ALWAYS") (next-kw? (cddr ts) "AS")))
+           (let* ((r1 (if (next-kw? ts "AS") (cdr ts) (cdr (cddr ts))))
+                  (r2 (if (next-op? r1 "(") (skip-group r1 0) r1))
+                  (stored (next-kw? r2 "STORED")))
+             (constraints (if (or stored (next-kw? r2 "VIRTUAL")) (cdr r2) r2)
+                          (make-coldef (coldef-name c) (coldef-decl c) (coldef-pk c) (coldef-not-null c) (coldef-default c) (if stored 2 1) (coldef-collate c)))))
+          ((next-op? ts "(") (constraints (skip-group ts 0) c))
+          (t (constraints (cdr ts) c))))
+
+  ;; Parses one column definition at the head of ts (src is the statement text for the type span).
+  (def- column-def ((src str) (ts (list Tok))) -> (values (? ColDef) (list Tok))
+    (if (or (null ts) (not (name-tok? (car ts)))) (values nil ts)
+      (let ((name (tok-text (car ts))) (start (if (pairp (cdr ts)) (tok-start (cadr ts)) 0)))
+        (bind ((end i64) (rest (list Tok))) (type-span (cdr ts) -1)
+          (let ((decl (if (fx< end 0) "" (dequote-type (sub src start end)))))
+            (bind ((c ColDef) (after (list Tok))) (constraints rest (make-coldef name decl 0 nil nil 0 ""))
+              (values c after)))))))
+
+  ;; Column names of a table-constraint key list "(a COLLATE x DESC, b, ...)" at the head of ts.
+  (def- key-names ((ts (list Tok)) (acc (list str))) -> (list str)
+    (cond ((or (null ts) (next-op? ts ")")) (reverse acc))
+          ((next-op? ts ",") (key-names (cdr ts) acc))
+          ((name-tok? (car ts)) (key-names (skip-item (cdr ts)) (cons (tok-text (car ts)) acc)))
+          (t (key-names (skip-item ts) acc))))
+
+  ;; Parses a table constraint; returns PRIMARY KEY column names (nil for other constraints) and the rest.
+  (def- table-constraint ((ts (list Tok))) -> (values (list str) (list Tok))
+    (let ((t1 (if (and (next-kw? ts "CONSTRAINT") (pairp (cdr ts))) (cddr ts) ts)))
+      (if (and (next-kw? t1 "PRIMARY") (next-kw? (cdr t1) "KEY") (next-op? (cddr t1) "("))
+        (values (key-names (cdr (cddr t1)) nil) (skip-item (skip-group (cddr t1) 0)))
+        (values nil (skip-item t1)))))
+
+  ;; True when ts starts a table constraint rather than a column definition.
+  (def- constraint-start? ((ts (list Tok))) -> bool
+    (or (next-kw? ts "CONSTRAINT") (next-kw? ts "PRIMARY") (next-kw? ts "UNIQUE") (next-kw? ts "CHECK") (next-kw? ts "FOREIGN")))
+
+  ;; Parses the comma-separated body after '(' into columns and a table PRIMARY KEY list; returns the
+  ;; tokens after the closing ')' or ok nil when the body is malformed.
+  (def- body-loop ((src str) (ts (list Tok)) (cols (list ColDef)) (pk (list str)) (in-cons bool))
+      -> (values (list ColDef) (list str) (list Tok) bool)
+    (cond ((null ts) (values cols pk nil nil))
+          ((next-op? ts ")") (values (reverse cols) pk (cdr ts) t))
+          ((next-op? ts ",") (body-loop src (cdr ts) cols pk in-cons))
+          ((or in-cons (constraint-start? ts))
+           (bind ((names (list str)) (rest (list Tok))) (table-constraint ts)
+             (body-loop src rest cols (if (null names) pk names) t)))
+          (t (bind ((c (? ColDef)) (rest (list Tok))) (column-def src ts)
+               (if (null c) (values cols pk nil nil) (body-loop src rest (cons c cols) pk nil))))))
+
+  ;; Skips "CREATE [TEMP|TEMPORARY] TABLE [IF NOT EXISTS]" and returns the tokens at the table name.
+  (def- after-create ((ts (list Tok))) -> (? (list Tok))
+    (let* ((t1 (if (next-kw? ts "CREATE") (cdr ts) nil))
+           (t2 (if (or (next-kw? t1 "TEMP") (next-kw? t1 "TEMPORARY")) (cdr t1) t1))
+           (t3 (if (next-kw? t2 "TABLE") (cdr t2) nil)))
+      (if (and (next-kw? t3 "IF") (next-kw? (cdr t3) "NOT") (next-kw? (cddr t3) "EXISTS")) (cdr (cddr t3)) t3)))
+
+  ;; True when the table options after ')' include WITHOUT ROWID.
+  (def- without-rowid? ((ts (list Tok))) -> bool
+    (cond ((null ts) nil)
+          ((and (next-kw? ts "WITHOUT") (pairp (cdr ts)) (ci= (tok-text (cadr ts)) "ROWID")) t)
+          (t (without-rowid? (cdr ts)))))
+
+  ;; Parses a stored CREATE TABLE statement into a TableDef (lenient: unknown constraint syntax is skipped).
+  (def parse-create-table ((sql str)) -> (res/Result TableDef str)
+    (let ((t0 (after-create (tokenize sql))))
+      (if (or (null t0) (not (name-tok? (car t0)))) (res/Err "sqlite: unsupported CREATE TABLE statement")
+        (let* ((dotted (next-op? (cdr t0) "."))
+               (name (if (and dotted (pairp (cddr t0))) (tok-text (car (cddr t0))) (tok-text (car t0))))
+               (t1 (if dotted (cdr (cddr t0)) (cdr t0))))
+          (if (not (next-op? t1 "(")) (res/Err "sqlite: unsupported CREATE TABLE statement")
+            (bind ((cols (list ColDef)) (pk (list str)) (rest (list Tok)) (ok bool)) (body-loop sql (cdr t1) nil nil nil)
+              (if (or (not ok) (null cols)) (res/Err "sqlite: malformed CREATE TABLE statement")
+                (res/Ok (make-tabledef name cols pk (without-rowid? rest))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; DEFAULT values (sqlite3ValueFromExpr with the column affinity)
+  ;; ---------------------------------------------------------------------------
+
+  ;; First non-space index at or after i (below end).
+  (def- ltrim ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (_cu/space? (byte s i))) (ltrim s (fx+ i 1) end) i))
+
+  ;; End index after dropping trailing spaces before j (not below start).
+  (def- rtrim ((s str) (j i64) (start i64)) -> i64
+    (if (and (fx> j start) (_cu/space? (byte s (fx- j 1)))) (rtrim s (fx- j 1) start) j))
+
+  ;; Exact integer of the decimal digits s[i, j).
+  (def- digits-int ((s str) (i i64) (j i64) (acc int)) -> int
+    (if (fx>= i j) acc (digits-int s (fx+ i 1) j (+ (* acc 10) (fx- (byte s i) 48)))))
+
+  ;; Real value -> INTEGER when integral and strictly inside the int64 range (sqlite3VdbeIntegerAffinity).
+  (def- integer-affinity ((x f64)) -> r/SqliteValue
+    (if (and (f64< x 9.223372036854775807e18) (f64> x -9.223372036854775807e18))
+      (let ((i (f64->int x))) (if (f64= (f64 i) x) (r/SqlInt i) (r/SqlReal x)))
+      (r/SqlReal x)))
+
+  ;; Exponent text "e<sign><digits>" of s[d, e), with more than five digits saturated to 99999.
+  (def- exponent-text ((s str) (d i64) (e i64)) -> str
+    (if (fx>= d e)
+      ""
+      (let* ((sg (if (or (fx= (byte s (fx+ d 1)) 43) (fx= (byte s (fx+ d 1)) 45)) (fx+ d 2) (fx+ d 1)))
+             (digits (_cu/skip-zeros s sg e)))
+        (cat "e"
+          (if (fx= (byte s (fx+ d 1)) 45) "-" "")
+          (cond
+            ((fx> (fx- e digits) 5) "99999")
+            ((fx= digits e) "0")
+            (t (sub s digits e)))))))
+
+  ;; Accumulates <= 8 ASCII decimal digits s[i, e) as an exact i64 fixnum.
+  (def- exp-digits-fx ((s str) (i i64) (e i64) (acc i64)) -> i64
+    (if (fx>= i e) acc (exp-digits-fx s (fx+ i 1) e (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+
+  ;; Saturated signed decimal exponent value from s[d, e), clamped to [-100000000, 100000000].
+  (def- parse-exp-sat ((s str) (d i64) (e i64)) -> i64
+    (if (fx>= d e) 0
+      (let* ((b1 (byte s (fx+ d 1)))
+             (neg (fx= b1 45))
+             (sg (if (or (fx= b1 43) neg) (fx+ d 2) (fx+ d 1)))
+             (digits (_cu/skip-zeros s sg e))
+             (n (fx- e digits)))
+        (cond
+          ((fx= n 0) 0)
+          ((fx> n 8) (if neg -100000000 100000000))
+          (t (let ((v (exp-digits-fx s digits e 0))) (if neg (fx- 0 v) v)))))))
+
+  ;; True when any byte in s[i, end) is a non-zero ASCII digit ('1'..'9').
+  (def- has-nz-digit? ((s str) (i i64) (end i64)) -> bool
+    (cond
+      ((fx>= i end) nil)
+      ((not (fx= (byte s i) 48)) t)
+      (t (has-nz-digit? s (fx+ i 1) end))))
+
+  ;; Appends up to rem digits from s[i, end) into sb and returns the updated buffer.
+  (def- push-sig-digits ((s str) (i i64) (end i64) (rem i64) (sb !strbuf)) -> !strbuf
+    (if (or (fx>= i end) (fx<= rem 0))
+      sb
+      (push-sig-digits s (fx+ i 1) end (fx- rem 1) (strbuf-push-byte! sb (byte s i)))))
+
+  ;; Converts an oversized (> 4 KiB) validated decimal literal into an f64 without exceeding the 64 MiB string cap.
+  (def- long-text-f64 ((s str) (neg bool) (sg i64) (d1 i64) (frac bool) (d2 i64) (e2 i64)) -> f64
+    (let* ((ev (parse-exp-sat s d2 e2))
+           (iz (_cu/skip-zeros s sg d1))
+           (fstart (if frac (fx+ d1 1) d2))
+           (fz (if (fx< iz d1) fstart (_cu/skip-zeros s fstart d2))))
+      (cond
+        ((and (fx>= iz d1) (fx>= fz d2)) (if neg (f64* -1.0 0.0) 0.0))
+        (t
+         (let ((adj (if (fx< iz d1) (fx+ (fx- d1 iz) ev) (fx- ev (fx- fz fstart)))))
+           (cond
+             ((fx> adj 320) (f64/ (if neg -1.0 1.0) 0.0))
+             ((fx< adj -330) (if neg (f64* -1.0 0.0) 0.0))
+             (t
+              (let* (((sb1 !strbuf) (if (fx< iz d1) (push-sig-digits s iz d1 800 (strbuf-new 802)) (strbuf-new 802)))
+                     (n1 (strbuf-len sb1))
+                     (rem1 (fx- 800 n1))
+                     ((sb2 !strbuf) (if (fx< iz d1)
+                                      (push-sig-digits s fstart d2 rem1 sb1)
+                                      (push-sig-digits s fz d2 rem1 sb1)))
+                     (n2 (strbuf-len sb2))
+                     (f-used (fx- n2 n1))
+                     (tail-nz (if (fx< iz d1)
+                                (if (fx> (fx- d1 iz) 800)
+                                  (or (has-nz-digit? s (fx+ iz 800) d1) (has-nz-digit? s fstart d2))
+                                  (has-nz-digit? s (fx+ fstart f-used) d2))
+                                (has-nz-digit? s (fx+ fz f-used) d2)))
+                     (sig (strbuf-to-str (if (and (fx= n2 800) tail-nz) (strbuf-push-byte! sb2 49) sb2)))
+                     (slen (len sig)))
+                (f64 (cat (if neg "-" "") (sub sig 0 1) "."
+                          (if (fx> slen 1) (sub sig 1 slen) "0")
+                          "e" (str (fx- adj 1))))))))))))
+
+  ;; Numeric value of text under NUMERIC-class affinity (sqlite3AtoF, alsoAnInt, IntegerAffinity): an
+  ;; integer when the text is an integer in the int64 range or an integral real, else a REAL; nil when the
+  ;; text is not a well-formed number (surrounding whitespace allowed). Exact integers are built only for
+  ;; at most 19 significant digits, so long digit strings cost linear time (and read as REAL, e.g. Inf).
+  (def text-to-number ((s str)) -> (? r/SqliteValue)
+    (let* ((a (ltrim s 0 (len s))) (b (rtrim s (len s) a))
+           (neg (and (fx< a b) (fx= (byte s a) 45)))
+           (sg (if (and (fx< a b) (or (fx= (byte s a) 45) (fx= (byte s a) 43))) (fx+ a 1) a))
+           (d1 (scan s sg 1))
+           (frac (and (fx< d1 b) (fx= (byte s d1) 46)))
+           (d2 (if frac (scan s (fx+ d1 1) 1) d1))
+           (ndig (fx+ (fx- d1 sg) (if frac (fx- d2 (fx+ d1 1)) 0)))
+           (e2 (exponent-end s d2)))
+      (cond ((or (fx= ndig 0) (not (fx= e2 b))) nil)
+            ((and (not frac) (fx= e2 d2) (fx<= (fx- d1 (_cu/skip-zeros s sg d1)) 19))
+             (let* ((iz (_cu/skip-zeros s sg d1)) (v (digits-int s iz d1 0)) (w (if neg (- 0 v) v)))
+               (if (and (<= w 9223372036854775807) (>= w -9223372036854775808)) (r/SqlInt w)
+                 (integer-affinity (f64 (cat (if neg "-" "") (sub s iz d1) ".0"))))))
+            ((fx> (fx- d2 sg) 4096)
+             (integer-affinity (long-text-f64 s neg sg d1 frac d2 e2)))
+            (t (integer-affinity
+                 (f64 (cat (if neg "-" "") (if (fx= d1 sg) "0" (sub s sg d1)) "."
+                           (if (or (not frac) (fx= d2 (fx+ d1 1))) "0" (sub s (fx+ d1 1) d2))
+                           (exponent-text s d2 e2))))))))
+
+  ;; Applies column affinity to a default (sqlite3ValueApplyAffinity): numeric affinities turn numeric text
+  ;; into a number and integral reals into integers, TEXT affinity stringifies numbers.
+  (def- apply-affinity ((v r/SqliteValue) (aff i64)) -> r/SqliteValue
+    (match v
+      ((r/SqlText s) (if (fx>= aff 3) (let ((n (text-to-number s))) (if (null n) v n)) v))
+      ((r/SqlInt i) (if (fx= aff 2) (r/SqlText (str i)) v))
+      ((r/SqlReal x) (cond ((fx>= aff 3) (integer-affinity x)) ((fx= aff 2) (r/SqlText (n/fmt15 x))) (t v)))
+      (_ v)))
+
+  ;; sqlite3VdbeMemNumerify: numbers and NULL unchanged, text and blobs converted through their numeric
+  ;; prefix.
+  (def- numerify ((v r/SqliteValue)) -> r/SqliteValue
+    (match v
+      ((r/SqlText s) (n/numerify-text s))
+      ((r/SqlBlob s) (n/numerify-text s))
+      (_ v)))
+
+  ;; Negation as the TK_UMINUS fold does it (INT64_MIN becomes the REAL 2^63; NULL stays NULL).
+  (def- negate ((v r/SqliteValue)) -> r/SqliteValue
+    (match v
+      ((r/SqlInt i) (if (= i -9223372036854775808) (r/SqlReal 9.223372036854775807e18) (r/SqlInt (- 0 i))))
+      ((r/SqlReal x) (r/SqlReal (f64* x -1.0)))
+      (_ v)))
+
+  ;; Value of a hex digit.
+  (def- nibble ((c i64)) -> i64
+    (let ((l (_cu/lower c))) (if (fx<= l 57) (fx- l 48) (fx- l 87))))
+
+  ;; Value of hex digits s[i..], or -1 once it exceeds 2^31 - 1.
+  (def- hex-value ((s str) (i i64) (acc i64)) -> i64
+    (cond ((fx> acc 2147483647) -1)
+          ((fx>= i (len s)) acc)
+          (t (hex-value s (fx+ i 1) (fx+ (fx* acc 16) (nibble (byte s i)))))))
+
+  ;; Value of decimal digits s[i..] in fixnum arithmetic, or -1 once it exceeds 2^31 - 1 (so a long digit
+  ;; string costs no more than eleven steps).
+  (def- dec-value ((s str) (i i64) (acc i64)) -> i64
+    (cond ((fx> acc 2147483647) -1)
+          ((fx>= i (len s)) acc)
+          (t (dec-value s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48))))))
+
+  ;; Value of a 32-bit decimal or hex integer token (sqlite3GetInt32), or nil when it does not fit.
+  (def- int32-token ((s str)) -> (? int)
+    (let ((v (if (and (fx> (len s) 2) (fx= (byte s 0) 48) (or (fx= (byte s 1) 120) (fx= (byte s 1) 88)))
+               (hex-value s 2 0)
+               (dec-value s 0 0))))
+      (if (fx>= v 0) v nil)))
+
+  ;; Bytes of a blob literal's hex text (an even number of hex digits).
+  (def- blob-of ((s str) (i i64) (out !strbuf)) -> str
+    (if (fx>= (fx+ i 1) (len s)) (strbuf-to-str out)
+      (blob-of s (fx+ i 2) (strbuf-push-byte! out (fxor (fxshl (nibble (byte s i)) 4) (nibble (byte s (fx+ i 1))))))))
+
+  ;; True when every byte of s is a hex digit.
+  (def- all-hex? ((s str) (i i64)) -> bool
+    (or (fx>= i (len s)) (and (hex? (byte s i)) (all-hex? s (fx+ i 1)))))
+
+  ;; Value of a numeric literal token (negated when neg) before affinity: a small integer is exact,
+  ;; anything else keeps its token text (with a leading '-') as SQLite does.
+  (def- number-literal ((tk Tok) (neg bool)) -> r/SqliteValue
+    (let ((small (if (fx= (tok-kind tk) 4) (int32-token (tok-text tk)) nil)))
+      (if (null small) (r/SqlText (cat (if neg "-" "") (tok-text tk))) (r/SqlInt (if neg (- 0 small) small)))))
+
+  ;; Splits DEFAULT tokens into the operand of a chain of '(' and unary signs, the signs innermost first
+  ;; and the number of parentheses (-1 when the operand is not followed by exactly as many ')'). One linear
+  ;; pass, however deep the nesting.
+  (def- sign-chain ((ts (list Tok)) (opens i64) (signs (list Tok))) -> (values (? Tok) (list Tok) i64)
+    (cond ((null ts) (values nil signs -1))
+          ((next-op? ts "(") (sign-chain (cdr ts) (fx+ opens 1) signs))
+          ((or (next-op? ts "-") (next-op? ts "+")) (sign-chain (cdr ts) opens (cons (car ts) signs)))
+          (t (values (car ts) signs (if (closes? (cdr ts) opens) opens -1)))))
+
+  ;; True when ts is exactly n ')' tokens.
+  (def- closes? ((ts (list Tok)) (n i64)) -> bool
+    (if (null ts) (fx= n 0) (and (fx> n 0) (next-op? ts ")") (closes? (cdr ts) (fx- n 1)))))
+
+  ;; True for an INTEGER or FLOAT token.
+  (def- numeric-tok? ((tk Tok)) -> bool
+    (or (fx= (tok-kind tk) 4) (fx= (tok-kind tk) 5)))
+
+  ;; Value of a DEFAULT operand token with column affinity aff applied (numbers under BLOB affinity get
+  ;; NUMERIC), negated first when neg (a negative numeric literal); bare allows an identifier, which
+  ;; DEFAULT reads as a string. nil for operands SQLite does not fold (CURRENT_TIME, CURRENT_DATE,
+  ;; CURRENT_TIMESTAMP, column names).
+  (def- operand-value ((tk Tok) (neg bool) (bare bool) (aff i64)) -> (? r/SqliteValue)
+    (let ((k (tok-kind tk)))
+      (cond ((numeric-tok? tk) (apply-affinity (number-literal tk neg) (if (fx= aff 1) 3 aff)))
+            ((fx= k 3) (apply-affinity (r/SqlText (tok-text tk)) aff))
+            ((fx= k 6) (if (and (fx= (fxand (len (tok-text tk)) 1) 0) (all-hex? (tok-text tk) 0))
+                         (r/SqlBlob (blob-of (tok-text tk) 0 (strbuf-new 8))) nil))
+            ((kw? tk "NULL") (r/SqlNull))
+            ((kw? tk "TRUE") (r/SqlInt 1))
+            ((kw? tk "FALSE") (r/SqlInt 0))
+            ((or (kw? tk "CURRENT_TIME") (kw? tk "CURRENT_DATE") (kw? tk "CURRENT_TIMESTAMP")) nil)
+            ((and bare (or (fx= k 1) (fx= k 2))) (apply-affinity (r/SqlText (tok-text tk)) aff))
+            (t nil))))
+
+  ;; Applies the remaining signs (innermost first) to v: '+' is skipped, '-' numerifies, negates and
+  ;; re-applies the affinity (sqlite3ValueFromExpr's TK_UMINUS branch).
+  (def- negate-outward ((signs (list Tok)) (v (? r/SqliteValue)) (aff i64)) -> (? r/SqliteValue)
+    (cond ((or (null signs) (null v)) v)
+          ((next-op? signs "+") (negate-outward (cdr signs) v aff))
+          (t (negate-outward (cdr signs) (apply-affinity (negate (numerify v)) aff) aff))))
+
+  ;; Value of DEFAULT tokens ts under affinity aff as sqlite3ValueFromExpr folds them: a literal, possibly
+  ;; inside parentheses and unary signs (a '-' directly on a numeric literal negates it in one step). nil
+  ;; when SQLite does not fold the expression to a constant (a binary operator, a function, ...).
+  (def- fold-default ((ts (list Tok)) (aff i64)) -> (? r/SqliteValue)
+    (bind ((tk (? Tok)) (signs (list Tok)) (opens i64)) (sign-chain ts 0 nil)
+      (cond ((or (null tk) (fx< opens 0)) nil)
+            ((and (pairp signs) (next-op? signs "-") (numeric-tok? tk)) (negate-outward (cdr signs) (operand-value tk t nil aff) aff))
+            (t (negate-outward signs (operand-value tk nil (and (fx= opens 0) (null signs)) aff) aff)))))
+
+  ;; Value a short record reads for a column whose DEFAULT tokens are ts, under affinity aff: the folded
+  ;; constant, or NULL when absent or not constant.
+  (def default-value ((ts (list Tok)) (aff i64)) -> r/SqliteValue
+    (let ((v (fold-default ts aff))) (if (null v) (r/SqlNull) v))))

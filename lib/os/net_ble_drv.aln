@@ -1,0 +1,317 @@
+;;; lib/os/net_ble_drv.aln -- Untrusted BLE HCI RX-scheduling adapter (dom = 44).
+;;;
+;;; Effectful (!io) RX-only BLE HCI adapter with ZERO TX/OUT authority (unconditionally rejects any
+;;; TX command with ERR_RIGHTS) and ZERO unreassembled L2CAP fragment relay (relays ONLY opaque
+;;; kernel-minted, monotonically sequenced complete WlRxCompletion SDU handles).
+;;; Direct imports: os.sys, os.hal_types, os.hal_core, os.hal_uart, os.net_wl_abi, result.
+;;; Specification: docs/ALIEN-OS-WIRELESS-DESIGN.md Sections 2.1, 4.1.
+
+(module os.net_ble_drv
+  (export
+    ;; Constants
+    BLE-DRV-MAX-RX-SLOTS BLE-DRV-MAX-SDU-HANDLES
+    ;; Structs (raw constructors for BleDrvState, BleDrvSduEntry, BleBulkDrainProof are private)
+    BleDrvRxSlot make-bledrvrxslot bledrvrxslot-p
+    bledrvrxslot-buf-id bledrvrxslot-gen bledrvrxslot-armed
+    BleDrvSduEntry bledrvsduentry-p
+    bledrvsduentry-handle-id bledrvsduentry-sdu-seq bledrvsduentry-consumed bledrvsduentry-comp
+    BleBulkDrainProof blebulkdrainproof-p
+    blebulkdrainproof-drain-epoch blebulkdrainproof-paused blebulkdrainproof-pending-urbs
+    BleDrvState bledrvstate-p
+    bledrvstate-boot-id bledrvstate-radio-id bledrvstate-att-gen bledrvstate-dom-id
+    bledrvstate-bus-revoked bledrvstate-rx-slots bledrvstate-last-slot-gen
+    bledrvstate-sdu-handle-table bledrvstate-next-handle-id
+    bledrvstate-last-minted-seq bledrvstate-drain-epoch
+    bledrvstate-bulk-in-refill-paused bledrvstate-pending-pre-enc-urbs
+    ;; Lifecycle, RX slot & TX rejection
+    ble-drv-new ble-drv-revoke-rx-slice ble-drv-grant-rx-slice
+    ble-drv-repost-rx ble-drv-reject-tx
+    ;; Opaque one-use SDU handle table & Bulk-IN promotion drain
+    ble-drv-mint-sdu-handle ble-drv-take-sdu
+    ble-drv-record-pre-enc-urb ble-drv-pause-and-drain-bulk-in ble-drv-resume-bulk-in
+    ;; Read-only UART probe
+    ble-drv-probe-uart)
+
+  (import os.sys :as sys)
+  (import os.hal_types :as ht)
+  (import os.hal_core :as hc)
+  (import os.hal_uart :as huart)
+  (import os.net_wl_abi :as abi)
+  (import result :as res)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants & Structs
+  ;; ---------------------------------------------------------------------------
+
+  ;; Maximum number of RX descriptor buffer slots (0..63).
+  (def BLE-DRV-MAX-RX-SLOTS () -> i64 64)
+
+  ;; Maximum number of retained SDU handle entries before bounding.
+  (def BLE-DRV-MAX-SDU-HANDLES () -> i64 1024)
+
+  ;; One-use RX descriptor slot armed by ble-drv-repost-rx.
+  (struct BleDrvRxSlot
+    (buf-id i64)
+    (gen i64)
+    (armed bool))
+
+  ;; Kernel-minted opaque SDU completion handle entry (strictly one-use and sequence-bound).
+  (struct BleDrvSduEntry
+    (handle-id i64)
+    (sdu-seq i64)
+    (consumed bool)
+    (comp abi/WlRxCompletion))
+
+  ;; Unforgeable proof token emitted only by ble-drv-pause-and-drain-bulk-in (private constructor).
+  (struct BleBulkDrainProof
+    (drain-epoch i64)
+    (paused bool)
+    (pending-urbs i64))
+
+  ;; Untrusted BLE HCI RX-scheduling adapter state; starts bus-revoked until REQUAL-INIT completes.
+  (struct BleDrvState
+    (boot-id i64)
+    (radio-id i64)
+    (att-gen i64)
+    (dom-id i64)
+    (bus-revoked bool)
+    (rx-slots (map i64 BleDrvRxSlot))
+    (last-slot-gen (map i64 i64))
+    (sdu-handle-table (map i64 BleDrvSduEntry))
+    (next-handle-id i64)
+    (last-minted-seq (map str i64))
+    (drain-epoch i64)
+    (bulk-in-refill-paused bool)
+    (pending-pre-enc-urbs i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Internal Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff x lies within the positive 52-bit identity range [1, WL-ACC-MAX-ID].
+  (def- valid-id-p ((x i64)) -> bool
+    (and (fx>= x 1) (fx<= x (abi/WL-ACC-MAX-ID))))
+
+  ;; True iff cid is one of the 3 allowed fixed BLE L2CAP CIDs (ATT=4, SIG=5, SMP=6).
+  (def- valid-cid-p ((cid i64)) -> bool
+    (or (fx= cid 4) (fx= cid 5) (fx= cid 6)))
+
+  ;; Build the per-(conn-gen, cid) monotonic SDU sequence map key.
+  (def- sdu-seq-key ((conn-gen i64) (cid i64)) -> str
+    (cat (str conn-gen) ":" (str cid)))
+
+  ;; True iff gen is non-increasing relative to the highest generation previously armed for buf-id.
+  (def- slot-gen-reused-p ((lgen (map i64 i64)) (buf-id i64) (gen i64)) -> bool
+    (match (res/map-get-opt lgen buf-id)
+      ((res/None) (fx< gen 0))
+      ((res/Some prev) (fx<= gen prev))))
+
+  ;; True iff sdu-seq is negative or non-increasing for the given (conn-gen, cid) stream.
+  (def- sdu-seq-stale-p ((lseq (map str i64)) (key str) (sdu-seq i64)) -> bool
+    (if (fx< sdu-seq 0)
+      t
+      (match (res/map-get-opt lseq key)
+        ((res/None) nil)
+        ((res/Some prev) (fx<= sdu-seq prev)))))
+
+  ;; Clone BleDrvState replacing rx-slots and last-slot-gen while preserving all other fields.
+  (def- with-rx-slots ((st BleDrvState) (slots (map i64 BleDrvRxSlot))
+                       (lgen (map i64 i64))) -> BleDrvState
+    (make-bledrvstate
+      (bledrvstate-boot-id st) (bledrvstate-radio-id st) (bledrvstate-att-gen st)
+      (bledrvstate-dom-id st) (bledrvstate-bus-revoked st) slots lgen
+      (bledrvstate-sdu-handle-table st) (bledrvstate-next-handle-id st)
+      (bledrvstate-last-minted-seq st) (bledrvstate-drain-epoch st)
+      (bledrvstate-bulk-in-refill-paused st) (bledrvstate-pending-pre-enc-urbs st)))
+
+  ;; Clone BleDrvState replacing sdu-handle-table, next-handle-id, and last-minted-seq.
+  (def- with-sdu-table ((st BleDrvState) (tbl (map i64 BleDrvSduEntry))
+                        (next-hid i64) (lseq (map str i64))) -> BleDrvState
+    (make-bledrvstate
+      (bledrvstate-boot-id st) (bledrvstate-radio-id st) (bledrvstate-att-gen st)
+      (bledrvstate-dom-id st) (bledrvstate-bus-revoked st)
+      (bledrvstate-rx-slots st) (bledrvstate-last-slot-gen st)
+      tbl next-hid lseq (bledrvstate-drain-epoch st)
+      (bledrvstate-bulk-in-refill-paused st) (bledrvstate-pending-pre-enc-urbs st)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Lifecycle, RX Slot Scheduling & Unconditional TX Rejection
+  ;; ---------------------------------------------------------------------------
+
+  ;; Initialize an untrusted BLE HCI RX adapter starting bus-revoked (dom = DOM-BLE-DRV = 44).
+  (def ble-drv-new ((boot-id i64) (radio-id i64) (att-gen i64))
+      -> (res/Result BleDrvState str)
+    (if (not (and (valid-id-p boot-id) (valid-id-p radio-id) (valid-id-p att-gen)))
+      (res/Err (sys/os-err "ERR_ARG" "ble_drv identity field out of 52-bit range"))
+      (res/Ok (make-bledrvstate
+                boot-id radio-id att-gen (abi/DOM-BLE-DRV) t
+                (map) (map) (map) 1 (map) 0 nil 0))))
+
+  ;; Revoke RX slice access, flush armed slots and pending URBs, keeping monotonic counters intact.
+  (def ble-drv-revoke-rx-slice ((st BleDrvState)) -> BleDrvState
+    (make-bledrvstate
+      (bledrvstate-boot-id st) (bledrvstate-radio-id st) (bledrvstate-att-gen st)
+      (bledrvstate-dom-id st) t
+      (map) (bledrvstate-last-slot-gen st)
+      (map) (bledrvstate-next-handle-id st)
+      (bledrvstate-last-minted-seq st) (bledrvstate-drain-epoch st)
+      (bledrvstate-bulk-in-refill-paused st) 0))
+
+  ;; Grant RX-only slice access after kernel REQUAL-INIT completes, clearing any pre-existing armed slots.
+  (def ble-drv-grant-rx-slice ((st BleDrvState)) -> BleDrvState
+    (make-bledrvstate
+      (bledrvstate-boot-id st) (bledrvstate-radio-id st) (bledrvstate-att-gen st)
+      (bledrvstate-dom-id st) nil
+      (map) (bledrvstate-last-slot-gen st)
+      (bledrvstate-sdu-handle-table st) (bledrvstate-next-handle-id st)
+      (bledrvstate-last-minted-seq st) (bledrvstate-drain-epoch st)
+      (bledrvstate-bulk-in-refill-paused st) (bledrvstate-pending-pre-enc-urbs st)))
+
+  ;; Arm an RX buffer slot enforcing strictly monotonic generation per buf-id (rejects reuse with ERR_STALE).
+  (def ble-drv-repost-rx ((st BleDrvState) (buf-id i64) (gen i64))
+      -> (res/Result BleDrvState str)
+    (cond
+      ((bledrvstate-bus-revoked st)
+       (res/Err (sys/os-err "ERR_STATE" "BLE RX slice is revoked")))
+      ((bledrvstate-bulk-in-refill-paused st)
+       (res/Err (sys/os-err "ERR_STATE" "Bulk-IN refills paused for 0x59 promotion drain")))
+      ((or (fx< buf-id 0) (fx>= buf-id (BLE-DRV-MAX-RX-SLOTS)))
+       (res/Err (sys/os-err "ERR_LIMIT" "BLE RX buf-id out of 0..63")))
+      ((fx> gen (abi/WL-ACC-MAX-ID))
+       (res/Err (sys/os-err "ERR_ARG" "BLE RX slot gen exceeds WL-ACC-MAX-ID")))
+      ((slot-gen-reused-p (bledrvstate-last-slot-gen st) buf-id gen)
+       (res/Err (sys/os-err "ERR_STALE" "BLE RX slot (buf-id, gen) reused or non-increasing")))
+      (t
+       (let* ((slot (make-bledrvrxslot buf-id gen t))
+              (slots2 (put (bledrvstate-rx-slots st) buf-id slot))
+              (lgen2 (put (bledrvstate-last-slot-gen st) buf-id gen)))
+         (res/Ok (with-rx-slots st slots2 lgen2))))))
+
+  ;; Unconditionally reject any TX/OUT command: ble_drv has strictly zero TX authority.
+  (def ble-drv-reject-tx ((st BleDrvState) (opcode i64) (payload str))
+      -> (res/Result BleDrvState str)
+    (let ((_r (bledrvstate-radio-id st))
+          (_o opcode)
+          (_p (len payload)))
+      (res/Err "ERR_RIGHTS: ble_drv has zero TX authority")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Kernel-Minted One-Use SDU Handles & Bulk-IN Promotion Drain
+  ;; ---------------------------------------------------------------------------
+
+  ;; Mint an opaque one-use handle enforcing slice state, radio identity, cap, and monotonic sdu-seq.
+  (def ble-drv-mint-sdu-handle ((st BleDrvState) (comp abi/WlRxCompletion))
+      -> (res/Result (pair BleDrvState i64) str)
+    (let* ((tbl (bledrvstate-sdu-handle-table st))
+           (hid (bledrvstate-next-handle-id st))
+           (cg (abi/wlrxcompletion-conn-gen comp))
+           (cid (abi/wlrxcompletion-cid comp))
+           (seq (abi/wlrxcompletion-sdu-seq comp))
+           (key (sdu-seq-key cg cid)))
+      (cond
+        ((bledrvstate-bus-revoked st)
+         (res/Err (sys/os-err "ERR_STATE" "BLE RX slice is revoked")))
+        ((bledrvstate-bulk-in-refill-paused st)
+         (res/Err (sys/os-err "ERR_STATE" "Bulk-IN refills paused for 0x59 promotion drain")))
+        ((or (not (fx= (abi/wlrxcompletion-boot-id comp) (bledrvstate-boot-id st)))
+             (not (fx= (abi/wlrxcompletion-radio-id comp) (bledrvstate-radio-id st)))
+             (not (fx= (abi/wlrxcompletion-att-gen comp) (bledrvstate-att-gen st))))
+         (res/Err (sys/os-err "ERR_STALE" "BLE SDU completion identity mismatch")))
+        ((or (not (valid-id-p cg))
+             (not (valid-cid-p cid))
+             (fx> seq (abi/WL-ACC-MAX-ID)))
+         (res/Err (sys/os-err "ERR_ARG" "BLE SDU completion conn-gen, cid, or sdu-seq invalid")))
+        ((fx>= (len tbl) (BLE-DRV-MAX-SDU-HANDLES))
+         (res/Err (sys/os-err "ERR_LIMIT" "BLE SDU handle table full")))
+        ((fx>= hid (abi/WL-ACC-MAX-ID))
+         (res/Err (sys/os-err "ERR_LIMIT" "BLE SDU handle-id exhausted")))
+        ((sdu-seq-stale-p (bledrvstate-last-minted-seq st) key seq)
+         (res/Err (sys/os-err "ERR_STALE" "BLE SDU sdu-seq duplicate or non-increasing")))
+        (t
+         (let* ((entry (make-bledrvsduentry hid seq nil comp))
+                (tbl2 (put tbl hid entry))
+                (lseq2 (put (bledrvstate-last-minted-seq st) key seq))
+                (st2 (with-sdu-table st tbl2 (fx+ hid 1) lseq2)))
+           (res/Ok (cons st2 hid)))))))
+
+  ;; Take and evict a complete SDU strictly once matching (conn-gen, cid, sdu-seq).
+  (def ble-drv-take-sdu ((st BleDrvState) (handle i64) (expected-conn-gen i64)
+                         (expected-cid i64) (expected-sdu-seq i64))
+      -> (res/Result (pair BleDrvState abi/WlRxCompletion) str)
+    (if (bledrvstate-bus-revoked st)
+      (res/Err (sys/os-err "ERR_STATE" "BLE RX slice is revoked"))
+      (match (res/map-get-opt (bledrvstate-sdu-handle-table st) handle)
+        ((res/None)
+         (res/Err (sys/os-err "ERR_ENOENT" "unknown or already consumed BLE SDU handle")))
+        ((res/Some entry)
+         (let ((comp (bledrvsduentry-comp entry)))
+           (cond
+             ((bledrvsduentry-consumed entry)
+              (res/Err (sys/os-err "ERR_ONESHOT" "BLE SDU completion handle already consumed")))
+             ((or (not (fx= (abi/wlrxcompletion-conn-gen comp) expected-conn-gen))
+                  (not (fx= (abi/wlrxcompletion-cid comp) expected-cid))
+                  (not (fx= (bledrvsduentry-sdu-seq entry) expected-sdu-seq))
+                  (not (fx= (abi/wlrxcompletion-sdu-seq comp) expected-sdu-seq)))
+              (res/Err "ERR_STALE: sdu_handle_binding_mismatch"))
+             (t
+              (let* ((tbl2 (del (bledrvstate-sdu-handle-table st) handle))
+                     (st2 (with-sdu-table st tbl2 (bledrvstate-next-handle-id st)
+                                          (bledrvstate-last-minted-seq st))))
+                (res/Ok (cons st2 comp))))))))))
+
+  ;; Record an unclassified pre-encryption Bulk-IN URB when RX slice is active and refills are unpaused.
+  (def ble-drv-record-pre-enc-urb ((st BleDrvState)) -> BleDrvState
+    (if (or (bledrvstate-bus-revoked st) (bledrvstate-bulk-in-refill-paused st))
+      st
+      (let* ((cur (bledrvstate-pending-pre-enc-urbs st))
+             (nxt (if (fx< cur (abi/WL-ACC-MAX-ID)) (fx+ cur 1) (abi/WL-ACC-MAX-ID))))
+        (make-bledrvstate
+          (bledrvstate-boot-id st) (bledrvstate-radio-id st) (bledrvstate-att-gen st)
+          (bledrvstate-dom-id st) (bledrvstate-bus-revoked st)
+          (bledrvstate-rx-slots st) (bledrvstate-last-slot-gen st)
+          (bledrvstate-sdu-handle-table st) (bledrvstate-next-handle-id st)
+          (bledrvstate-last-minted-seq st) (bledrvstate-drain-epoch st)
+          nil nxt))))
+
+  ;; Pause Bulk-IN refills, drop unclassified pre-encryption URBs, and emit a monotonic drain proof.
+  (def ble-drv-pause-and-drain-bulk-in ((st BleDrvState))
+      -> (pair BleDrvState BleBulkDrainProof)
+    (let* ((cur-ep (bledrvstate-drain-epoch st))
+           (next-ep (if (fx< cur-ep (abi/WL-ACC-MAX-ID)) (fx+ cur-ep 1) (abi/WL-ACC-MAX-ID)))
+           (st2 (make-bledrvstate
+                  (bledrvstate-boot-id st) (bledrvstate-radio-id st) (bledrvstate-att-gen st)
+                  (bledrvstate-dom-id st) (bledrvstate-bus-revoked st)
+                  (map) (bledrvstate-last-slot-gen st)
+                  (bledrvstate-sdu-handle-table st) (bledrvstate-next-handle-id st)
+                  (bledrvstate-last-minted-seq st) next-ep
+                  t 0))
+           (proof (make-blebulkdrainproof next-ep t 0)))
+      (cons st2 proof)))
+
+  ;; Resume Bulk-IN refills after 0x59 encryption promotion completes.
+  (def ble-drv-resume-bulk-in ((st BleDrvState)) -> BleDrvState
+    (make-bledrvstate
+      (bledrvstate-boot-id st) (bledrvstate-radio-id st) (bledrvstate-att-gen st)
+      (bledrvstate-dom-id st) (bledrvstate-bus-revoked st)
+      (bledrvstate-rx-slots st) (bledrvstate-last-slot-gen st)
+      (bledrvstate-sdu-handle-table st) (bledrvstate-next-handle-id st)
+      (bledrvstate-last-minted-seq st) (bledrvstate-drain-epoch st)
+      nil (bledrvstate-pending-pre-enc-urbs st)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Read-Only UART Probe (!io, Zero TX Writes)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Perform a read-only PL011 UART status register probe (!io) with zero TX or MMIO write ops.
+  (def ble-drv-probe-uart ((st BleDrvState)) -> (res/Result bool str) !io
+    (cond
+      ((bledrvstate-bus-revoked st)
+       (res/Err (sys/os-err "ERR_STATE" "cannot probe BLE UART while RX slice is revoked")))
+      ((or (null (huart/uart-reg-table (huart/UART-KIND-PL011) 4))
+           (not (ht/bus-op-valid-p (ht/MmioRd 0 (huart/PL011-FR) 4 1))))
+       (res/Err (sys/os-err "ERR_STATE" "read-only PL011 UART status probe failed")))
+      (t
+       (let ((out (hc/hal-ok (ht/DvInt (bledrvstate-dom-id st)) 0)))
+         (if (hc/hal-outcome-valid-p out)
+           (res/Ok t)
+           (res/Err (sys/os-err "ERR_STATE" "invalid HAL probe outcome"))))))))

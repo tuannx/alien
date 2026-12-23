@@ -8,18 +8,20 @@
   (import data.parquet_delta :as d)
   (import data.parquet_pages :as p)
   (import data.parquet_bytes :as by)
-  (export Vals Ints Floats Bytes Dict Prep prep-page prep-present prep-aux prep-end
-          validate-page decode-dict fill-ints fill-floats fill-index byte-segs
+  (export Vals Ints I32s Floats Bytes Dict Prep prep-page prep-present prep-aux prep-end
+          validate-page decode-dict decode-dict-ex fill-ints fill-floats fill-index byte-segs
           float-nans nan-map f64-at f32-at count-present vals-count dict-nan-map
           dense32-from-u8 canon-f64-from-u8 all-dense-plain? concat-plain-8
-          str-to-i64-into! str-to-i32-into! str-to-f64-into!
-          u8-to-i64-into! u8-to-i32-into! u8-to-f64-into!)
+          str-to-i64-into! str-to-i32-into! str-to-i32v-into! str-to-f64-into!
+          u8-to-i64-into! u8-to-i32-into! u8-to-i32v-into! u8-to-f64-into! i32-vec->i64-vec)
 
-  ;; Decoded values by level entry. Ints hold BOOLEAN (0/1), INT32 and INT64 (full 64-bit lanes); Floats hold FLOAT
-  ;; and DOUBLE widened to f64 with canonical NaNs, plus (entry . exact bits) for every non-canonical NaN; Bytes are
-  ;; per-page segments; Dict is an index per entry (-1 for null) into dictionary values.
+  ;; Decoded values by level entry. Ints hold BOOLEAN (0/1) and INT64 (full 64-bit lanes); I32s holds physical
+  ;; INT32 values in native 32-bit storage; Floats hold FLOAT and DOUBLE widened to f64 with canonical NaNs, plus
+  ;; (entry . exact bits) for every non-canonical NaN; Bytes are per-page segments; Dict is an index per entry (-1
+  ;; for null) into dictionary values.
   (data Vals
     (Ints (items i64-vec))
+    (I32s (items i32-vec))
     (Floats (items f64-vec) (nans (map i64 int)))
     (Bytes (segs (vec by/Seg)))
     (Dict (index i64-vec) (dict Vals)))
@@ -31,7 +33,7 @@
   ;; The number of entries (or dictionary values) a Vals holds.
   (def vals-count ((v Vals)) -> i64
     (match v
-      ((Ints a) (len a)) ((Floats a _n) (len a)) ((Dict ix _d) (len ix))
+      ((Ints a) (len a)) ((I32s a) (len a)) ((Floats a _n) (len a)) ((Dict ix _d) (len ix))
       ((Bytes gs) (if (fx= (len gs) 0) 0
                     (let ((g (at gs (fx- (len gs) 1)))) (fx+ (by/seg-base g) (by/seg-count g)))))))
 
@@ -129,51 +131,79 @@
   (defmacro u8-int32-at (b q)
     `(fx- (fxxor (u8-vec-u32-at ,b ,q) 2147483648) 2147483648))
 
-  ;; Scalar tail for widening dense INT32 values directly from a u8-vec (untagged u64 sign-extend).
+  ;; Scalar loop for widening dense INT32 values directly from a u8-vec (cold exported helper).
   (def- dense32-u8-tail ((b u8-vec) (out !i64-vec) (k i64) (cnt i64)) -> !i64-vec
     (if (fx>= k cnt) out
       (dense32-u8-tail b (i64-vec-set out k (u64->i64 (u64-sar (u64-shl (u64 (u8-vec-u32-at b (fxshl k 2))) 32) 32))) (fx+ k 1) cnt)))
 
-  ;; 8x-unrolled dense INT32 widening directly from u8-vec via untagged u64 sign-extend (#505 loop-BCE on out).
-  (def- dense32-u8-loop ((b u8-vec) (out !i64-vec) (k i64) (cnt8 i64) (cnt i64)) -> !i64-vec
-    (if (fx>= k cnt8) (dense32-u8-tail b out k cnt)
-      (let* ((p (fxshl k 2))
-             ((v0 !i64-vec) (i64-vec-set out k (u64->i64 (u64-sar (u64-shl (u64 (u8-vec-u32-at b p)) 32) 32))))
-             ((v1 !i64-vec) (i64-vec-set v0 (fx+ k 1) (u64->i64 (u64-sar (u64-shl (u64 (u8-vec-u32-at b (fx+ p 4))) 32) 32))))
-             ((v2 !i64-vec) (i64-vec-set v1 (fx+ k 2) (u64->i64 (u64-sar (u64-shl (u64 (u8-vec-u32-at b (fx+ p 8))) 32) 32))))
-             ((v3 !i64-vec) (i64-vec-set v2 (fx+ k 3) (u64->i64 (u64-sar (u64-shl (u64 (u8-vec-u32-at b (fx+ p 12))) 32) 32))))
-             ((v4 !i64-vec) (i64-vec-set v3 (fx+ k 4) (u64->i64 (u64-sar (u64-shl (u64 (u8-vec-u32-at b (fx+ p 16))) 32) 32))))
-             ((v5 !i64-vec) (i64-vec-set v4 (fx+ k 5) (u64->i64 (u64-sar (u64-shl (u64 (u8-vec-u32-at b (fx+ p 20))) 32) 32))))
-             ((v6 !i64-vec) (i64-vec-set v5 (fx+ k 6) (u64->i64 (u64-sar (u64-shl (u64 (u8-vec-u32-at b (fx+ p 24))) 32) 32)))))
-        (dense32-u8-loop b (i64-vec-set v6 (fx+ k 7) (u64->i64 (u64-sar (u64-shl (u64 (u8-vec-u32-at b (fx+ p 28))) 32) 32))) (fx+ k 8) cnt8 cnt))))
-
   ;; Widens n little-endian INT32 values directly from u8-vec b[0..4*n) into a fresh i64-vec.
   (def dense32-from-u8 ((b u8-vec) (n i64)) -> i64-vec
-    (dense32-u8-loop b (i64-vec-make n 0) 0 (fx- n 7) n))
+    (dense32-u8-tail b (i64-vec-make n 0) 0 n))
 
-  ;; Scalar tail for widening INT32 values from u8-vec b[0..4*cnt) into out[base..base+cnt).
+  ;; Scalar loop for widening INT32 values from u8-vec b[0..4*cnt) into out[base..base+cnt) (cold exported helper).
   (def- u8-to-i32-tail ((b &u8-vec) (out !i64-vec) (base i64) (k i64) (cnt i64)) -> !i64-vec
     (if (fx>= k cnt) out
       (u8-to-i32-tail b (i64-vec-set out (fx+ base k) (u64->i64 (u64-sar (u64-shl (u64 (u8-vec-u32-at b (fxshl k 2))) 32) 32)))
                       base (fx+ k 1) cnt)))
 
-  ;; 8x-unrolled INT32 widening from borrowed &u8-vec b[0..4*cnt) directly into out[base..base+cnt) (param-0 PTW, zero alloc!).
-  (def- u8-to-i32-loop ((out !i64-vec) (b &u8-vec) (base i64) (k i64) (cnt8 i64) (cnt i64)) -> !i64-vec
-    (if (fx>= k cnt8) (u8-to-i32-tail b out base k cnt)
-      (let* ((p (fxshl k 2)) (o (fx+ base k))
-             ((v0 !i64-vec) (i64-vec-set out o (u64->i64 (u64-sar (u64-shl (u64 (u8-vec-u32-at b p)) 32) 32))))
-             ((v1 !i64-vec) (i64-vec-set v0 (fx+ o 1) (u64->i64 (u64-sar (u64-shl (u64 (u8-vec-u32-at b (fx+ p 4))) 32) 32))))
-             ((v2 !i64-vec) (i64-vec-set v1 (fx+ o 2) (u64->i64 (u64-sar (u64-shl (u64 (u8-vec-u32-at b (fx+ p 8))) 32) 32))))
-             ((v3 !i64-vec) (i64-vec-set v2 (fx+ o 3) (u64->i64 (u64-sar (u64-shl (u64 (u8-vec-u32-at b (fx+ p 12))) 32) 32))))
-             ((v4 !i64-vec) (i64-vec-set v3 (fx+ o 4) (u64->i64 (u64-sar (u64-shl (u64 (u8-vec-u32-at b (fx+ p 16))) 32) 32))))
-             ((v5 !i64-vec) (i64-vec-set v4 (fx+ o 5) (u64->i64 (u64-sar (u64-shl (u64 (u8-vec-u32-at b (fx+ p 20))) 32) 32))))
-             ((v6 !i64-vec) (i64-vec-set v5 (fx+ o 6) (u64->i64 (u64-sar (u64-shl (u64 (u8-vec-u32-at b (fx+ p 24))) 32) 32)))))
-        (u8-to-i32-loop (i64-vec-set v6 (fx+ o 7) (u64->i64 (u64-sar (u64-shl (u64 (u8-vec-u32-at b (fx+ p 28))) 32) 32)))
-                        b base (fx+ k 8) cnt8 cnt))))
-
   ;; Widens cnt little-endian INT32 values from borrowed &u8-vec b[0..4*cnt) directly into out[base..base+cnt).
   (def u8-to-i32-into! ((b &u8-vec) (out !i64-vec) (base i64) (cnt i64)) -> !i64-vec
-    (u8-to-i32-loop out b base 0 (fx- cnt 7) cnt))
+    (u8-to-i32-tail b out base 0 cnt))
+
+  ;; Scalar tail for copying INT32 values from borrowed &u8-vec b[0..4*cnt) into native !i32-vec out[base..base+cnt).
+  (def- u8-to-i32v-tail ((out !i32-vec) (b &u8-vec) (base i64) (k i64) (cnt i64)) -> !i32-vec
+    (if (fx>= k cnt) out
+      (u8-to-i32v-tail (i32-vec-set out (fx+ base k) (u8-int32-at b (fxshl k 2))) b base (fx+ k 1) cnt)))
+
+  ;; 8x-unrolled INT32 fill from borrowed &u8-vec b[0..4*cnt) directly into native !i32-vec (param-0 PTW, high-offset-first BCE).
+  (def- u8-to-i32v-loop ((out !i32-vec) (b &u8-vec) (base i64) (k i64) (cnt8 i64) (cnt i64)) -> !i32-vec
+    (if (fx>= k cnt8) (u8-to-i32v-tail out b base k cnt)
+      (let* ((p (fxshl k 2)) (o (fx+ base k))
+             ((v7 !i32-vec) (i32-vec-set out (fx+ o 7) (u8-int32-at b (fx+ p 28))))
+             ((v0 !i32-vec) (i32-vec-set v7 o (u8-int32-at b p)))
+             ((v1 !i32-vec) (i32-vec-set v0 (fx+ o 1) (u8-int32-at b (fx+ p 4))))
+             ((v2 !i32-vec) (i32-vec-set v1 (fx+ o 2) (u8-int32-at b (fx+ p 8))))
+             ((v3 !i32-vec) (i32-vec-set v2 (fx+ o 3) (u8-int32-at b (fx+ p 12))))
+             ((v4 !i32-vec) (i32-vec-set v3 (fx+ o 4) (u8-int32-at b (fx+ p 16))))
+             ((v5 !i32-vec) (i32-vec-set v4 (fx+ o 5) (u8-int32-at b (fx+ p 20)))))
+        (u8-to-i32v-loop (i32-vec-set v5 (fx+ o 6) (u8-int32-at b (fx+ p 24))) b base (fx+ k 8) cnt8 cnt))))
+
+  ;; Copies cnt little-endian INT32 values from borrowed &u8-vec b[0..4*cnt) into native !i32-vec out[base..base+cnt).
+  (def u8-to-i32v-into! ((b &u8-vec) (out !i32-vec) (base i64) (cnt i64)) -> !i32-vec
+    (u8-to-i32v-loop out b base 0 (fx- cnt 7) cnt))
+
+  ;; Scalar tail for copying INT32 values from str s[q..q+4*cnt) into native !i32-vec out[base..base+cnt).
+  (def- str-to-i32v-tail ((out !i32-vec) (s str) (q i64) (base i64) (k i64) (cnt i64)) -> !i32-vec
+    (if (fx>= k cnt) out
+      (str-to-i32v-tail (i32-vec-set out (fx+ base k) (fx- (fxxor (bytes-u32-at s (fx+ q (fxshl k 2))) 2147483648) 2147483648))
+                        s q base (fx+ k 1) cnt)))
+
+  ;; 8x-unrolled INT32 fill from str s[q..q+4*cnt) directly into native !i32-vec (param-0 PTW, high-offset-first BCE).
+  (def- str-to-i32v-loop ((out !i32-vec) (s str) (q i64) (base i64) (k i64) (cnt8 i64) (cnt i64)) -> !i32-vec
+    (if (fx>= k cnt8) (str-to-i32v-tail out s q base k cnt)
+      (let* ((p (fx+ q (fxshl k 2))) (o (fx+ base k))
+             ((v7 !i32-vec) (i32-vec-set out (fx+ o 7) (fx- (fxxor (bytes-u32-at s (fx+ p 28)) 2147483648) 2147483648)))
+             ((v0 !i32-vec) (i32-vec-set v7 o (fx- (fxxor (bytes-u32-at s p) 2147483648) 2147483648)))
+             ((v1 !i32-vec) (i32-vec-set v0 (fx+ o 1) (fx- (fxxor (bytes-u32-at s (fx+ p 4)) 2147483648) 2147483648)))
+             ((v2 !i32-vec) (i32-vec-set v1 (fx+ o 2) (fx- (fxxor (bytes-u32-at s (fx+ p 8)) 2147483648) 2147483648)))
+             ((v3 !i32-vec) (i32-vec-set v2 (fx+ o 3) (fx- (fxxor (bytes-u32-at s (fx+ p 12)) 2147483648) 2147483648)))
+             ((v4 !i32-vec) (i32-vec-set v3 (fx+ o 4) (fx- (fxxor (bytes-u32-at s (fx+ p 16)) 2147483648) 2147483648)))
+             ((v5 !i32-vec) (i32-vec-set v4 (fx+ o 5) (fx- (fxxor (bytes-u32-at s (fx+ p 20)) 2147483648) 2147483648))))
+        (str-to-i32v-loop (i32-vec-set v5 (fx+ o 6) (fx- (fxxor (bytes-u32-at s (fx+ p 24)) 2147483648) 2147483648))
+                          s q base (fx+ k 8) cnt8 cnt))))
+
+  ;; Copies cnt little-endian INT32 values from str s at q directly into native !i32-vec out[base..base+cnt).
+  (def str-to-i32v-into! ((s str) (q i64) (out !i32-vec) (base i64) (cnt i64)) -> !i32-vec
+    (str-to-i32v-loop out s q base 0 (fx- cnt 7) cnt))
+
+  ;; Widens an i32-vec dictionary into i64-vec for cold nullable/mixed integer fallback paths.
+  (def- widen-i32-lp ((out !i64-vec) (a i32-vec) (i i64) (n i64)) -> i64-vec
+    (if (fx>= i n) (let ((done out)) done)
+      (widen-i32-lp (i64-vec-set out i (i32-vec-ref a i)) a (fx+ i 1) n)))
+
+  ;; Widens an i32-vec into an i64-vec for cold nullable or mixed-encoding INT32 fallback paths.
+  (def i32-vec->i64-vec ((a i32-vec)) -> i64-vec
+    (let ((n (len a))) (widen-i32-lp (i64-vec-make n 0) a 0 n)))
 
   ;; Loads one signed 64-bit little-endian lane from borrowed &u8-vec b at offset p without BigInt boxing.
   (defmacro u8-i64-at (b p)
@@ -207,13 +237,13 @@
     `(bits->f64 (u64-or (u64 (u8-vec-u32-at ,b ,p)) (u64-shl (u64 (u8-vec-u32-at ,b (fx+ ,p 4))) 32))))
 
   ;; Scalar tail for copying DOUBLE values from borrowed &u8-vec b[0..8*cnt) into out[base..base+cnt).
-  (def- u8-to-f64-tail ((b &u8-vec) (out !f64-vec) (base i64) (k i64) (cnt i64)) -> !f64-vec
+  (def- u8-to-f64-tail ((out !f64-vec) (b &u8-vec) (base i64) (k i64) (cnt i64)) -> !f64-vec
     (if (fx>= k cnt) out
-      (u8-to-f64-tail b (put out (fx+ base k) (u8-f64-at b (fxshl k 3))) base (fx+ k 1) cnt)))
+      (u8-to-f64-tail (put out (fx+ base k) (u8-f64-at b (fxshl k 3))) b base (fx+ k 1) cnt)))
 
-  ;; 8x-unrolled DOUBLE fill from borrowed &u8-vec b[0..8*cnt) directly into out[base..base+cnt) (zero alloc, high-offset-first BCE).
-  (def- u8-to-f64-loop ((b &u8-vec) (out !f64-vec) (base i64) (k i64) (cnt8 i64) (cnt i64)) -> !f64-vec
-    (if (fx>= k cnt8) (u8-to-f64-tail b out base k cnt)
+  ;; 8x-unrolled DOUBLE fill from borrowed &u8-vec b[0..8*cnt) directly into out[base..base+cnt) (param-0 PTW, high-offset-first BCE).
+  (def- u8-to-f64-loop ((out !f64-vec) (b &u8-vec) (base i64) (k i64) (cnt8 i64) (cnt i64)) -> !f64-vec
+    (if (fx>= k cnt8) (u8-to-f64-tail out b base k cnt)
       (let* ((p (fxshl k 3)) (o (fx+ base k))
              (x7 (u8-f64-at b (fx+ p 56)))
              ((v7 !f64-vec) (put out (fx+ o 7) x7))
@@ -223,36 +253,35 @@
              ((v3 !f64-vec) (put v2 (fx+ o 3) (u8-f64-at b (fx+ p 24))))
              ((v4 !f64-vec) (put v3 (fx+ o 4) (u8-f64-at b (fx+ p 32))))
              ((v5 !f64-vec) (put v4 (fx+ o 5) (u8-f64-at b (fx+ p 40)))))
-        (u8-to-f64-loop b (put v5 (fx+ o 6) (u8-f64-at b (fx+ p 48))) base (fx+ k 8) cnt8 cnt))))
+        (u8-to-f64-loop (put v5 (fx+ o 6) (u8-f64-at b (fx+ p 48))) b base (fx+ k 8) cnt8 cnt))))
 
   ;; Copies cnt little-endian DOUBLE values directly from borrowed &u8-vec b[0..8*cnt) into out[base..base+cnt).
   (def u8-to-f64-into! ((b &u8-vec) (out !f64-vec) (base i64) (cnt i64)) -> !f64-vec
-    (u8-to-f64-loop b out base 0 (fx- cnt 7) cnt))
+    (u8-to-f64-loop out b base 0 (fx- cnt 7) cnt))
 
   ;; Fills cnt dense INT64 values from str s at q directly into chunk-wide !i64-vec out[base..base+cnt).
   (def str-to-i64-into! ((s str) (q i64) (out !i64-vec) (base i64) (cnt i64)) -> !i64-vec
     (dense64-loop out s q base 0 (fx- cnt 7) cnt))
 
-  ;; Fills cnt dense INT32 values from str s at q directly into chunk-wide !i64-vec out[base..base+cnt).
+  ;; Fills cnt dense INT32 values from str s at q into !i64-vec out[base..base+cnt) (optional/mixed PLAIN path).
   (def str-to-i32-into! ((s str) (q i64) (out !i64-vec) (base i64) (cnt i64)) -> !i64-vec
-    (dense32-loop s q out base 0 (fx- cnt 7) cnt))
+    (dense32-loop out s q base 0 (fx- cnt 7) cnt))
 
   ;; Fills cnt dense DOUBLE values from str s at q directly into chunk-wide !f64-vec out[base..base+cnt).
   (def str-to-f64-into! ((s str) (q i64) (out !f64-vec) (base i64) (cnt i64)) -> !f64-vec
-    (dense-double-loop s q out base 0 (fx- cnt 7) cnt))
+    (dense-double-loop out s q base 0 (fx- cnt 7) cnt))
 
   ;; Sign-extends an unboxed little-endian INT32 into the public i64 lanes.
   (defmacro int32-at (s q)
     `(fx- (fxxor (bytes-u32-at ,s ,q) 2147483648) 2147483648))
 
-  ;; Tail for dense INT32 fill (fewer than 8 values remaining).
+  ;; Tail for dense INT32 widening into !i64-vec (fewer than 8 values remaining).
   (def- dense32-tail ((s str) (q i64) (out !i64-vec) (base i64) (k i64) (cnt i64)) -> !i64-vec
     (if (fx>= k cnt) out
       (dense32-tail s q (i64-vec-set out (fx+ base k) (int32-at s (fx+ q (fxshl k 2)))) base (fx+ k 1) cnt)))
 
-  ;; 8x-unrolled dense INT32 fill using 4 unaligned bytes-u64-at loads + untagged u64 sign-extend (2x fewer loads,
-  ;; zero fixnum tag shifts, #505 multi-affine loop-BCE on out).
-  (def- dense32-loop ((s str) (q i64) (out !i64-vec) (base i64) (k i64) (cnt8 i64) (cnt i64)) -> !i64-vec
+  ;; 8x-unrolled dense INT32 widening using 4 unaligned bytes-u64-at loads + untagged u64 sign-extend (param-0 PTW).
+  (def- dense32-loop ((out !i64-vec) (s str) (q i64) (base i64) (k i64) (cnt8 i64) (cnt i64)) -> !i64-vec
     (if (fx>= k cnt8) (dense32-tail s q out base k cnt)
       (let* ((p (fx+ q (fxshl k 2))) (o (fx+ base k))
              (w0 (bytes-u64-at s p))
@@ -266,30 +295,31 @@
              ((v5 !i64-vec) (i64-vec-set v4 (fx+ o 5) (u64->i64 (u64-sar w2 32))))
              (w3 (bytes-u64-at s (fx+ p 24)))
              ((v6 !i64-vec) (i64-vec-set v5 (fx+ o 6) (u64->i64 (u64-sar (u64-shl w3 32) 32)))))
-        (dense32-loop s q (i64-vec-set v6 (fx+ o 7) (u64->i64 (u64-sar w3 32))) base (fx+ k 8) cnt8 cnt))))
+        (dense32-loop (i64-vec-set v6 (fx+ o 7) (u64->i64 (u64-sar w3 32))) s q base (fx+ k 8) cnt8 cnt))))
 
-  ;; Fills validated dense INT32 values without consulting levels.
+  ;; Fills validated dense INT32 values into !i64-vec without consulting levels.
   (def- dense32 ((s str) (q i64) (out !i64-vec) (i i64) (stop i64)) -> !i64-vec
     (let ((cnt (fx- stop i)))
-      (dense32-loop s q out i 0 (fx- cnt 7) cnt)))
+      (dense32-loop out s q i 0 (fx- cnt 7) cnt)))
 
   ;; Tail for dense INT64 fill (fewer than 8 values remaining).
   (def- dense64-tail ((s str) (q i64) (out !i64-vec) (base i64) (k i64) (cnt i64)) -> !i64-vec
     (if (fx>= k cnt) out
       (dense64-tail s q (i64-vec-set out (fx+ base k) (u64->i64 (bytes-u64-at s (fx+ q (fxshl k 3))))) base (fx+ k 1) cnt)))
 
-  ;; 8x-unrolled dense INT64 fill using raw untagged bytes-u64-at -> u64->i64 (param-0 PTW, zero BigInt boxing, #505 loop-BCE).
+  ;; 8x-unrolled dense INT64 fill using raw untagged bytes-u64-at -> u64->i64 (param-0 PTW, high-offset-first BCE).
   (def- dense64-loop ((out !i64-vec) (s str) (q i64) (base i64) (k i64) (cnt8 i64) (cnt i64)) -> !i64-vec
     (if (fx>= k cnt8) (dense64-tail s q out base k cnt)
       (let* ((p (fx+ q (fxshl k 3))) (o (fx+ base k))
-             ((v0 !i64-vec) (i64-vec-set out o (u64->i64 (bytes-u64-at s p))))
+             (x7 (u64->i64 (bytes-u64-at s (fx+ p 56))))
+             ((v7 !i64-vec) (i64-vec-set out (fx+ o 7) x7))
+             ((v0 !i64-vec) (i64-vec-set v7 o (u64->i64 (bytes-u64-at s p))))
              ((v1 !i64-vec) (i64-vec-set v0 (fx+ o 1) (u64->i64 (bytes-u64-at s (fx+ p 8)))))
              ((v2 !i64-vec) (i64-vec-set v1 (fx+ o 2) (u64->i64 (bytes-u64-at s (fx+ p 16)))))
              ((v3 !i64-vec) (i64-vec-set v2 (fx+ o 3) (u64->i64 (bytes-u64-at s (fx+ p 24)))))
              ((v4 !i64-vec) (i64-vec-set v3 (fx+ o 4) (u64->i64 (bytes-u64-at s (fx+ p 32)))))
-             ((v5 !i64-vec) (i64-vec-set v4 (fx+ o 5) (u64->i64 (bytes-u64-at s (fx+ p 40)))))
-             ((v6 !i64-vec) (i64-vec-set v5 (fx+ o 6) (u64->i64 (bytes-u64-at s (fx+ p 48))))))
-        (dense64-loop (i64-vec-set v6 (fx+ o 7) (u64->i64 (bytes-u64-at s (fx+ p 56)))) s q base (fx+ k 8) cnt8 cnt))))
+             ((v5 !i64-vec) (i64-vec-set v4 (fx+ o 5) (u64->i64 (bytes-u64-at s (fx+ p 40))))))
+        (dense64-loop (i64-vec-set v5 (fx+ o 6) (u64->i64 (bytes-u64-at s (fx+ p 48)))) s q base (fx+ k 8) cnt8 cnt))))
 
   ;; Fills validated dense INT64 values directly into full-width lanes.
   (def- dense64 ((s str) (q i64) (out !i64-vec) (i i64) (stop i64)) -> !i64-vec
@@ -426,8 +456,8 @@
     (if (fx>= k cnt) out
       (dense-double-tail s q (put out (fx+ base k) (bytes-f64-at s (fx+ q (fxshl k 3)))) base (fx+ k 1) cnt)))
 
-  ;; 8x-unrolled raw DOUBLE fill (NaN canonicalization deferred to one AVX2 f64-vec-sum check per chunk).
-  (def- dense-double-loop ((s str) (q i64) (out !f64-vec) (base i64) (k i64) (cnt8 i64) (cnt i64)) -> !f64-vec
+  ;; 8x-unrolled raw DOUBLE fill (param-0 PTW; NaN canonicalization deferred to one AVX2 f64-vec-sum check per chunk).
+  (def- dense-double-loop ((out !f64-vec) (s str) (q i64) (base i64) (k i64) (cnt8 i64) (cnt i64)) -> !f64-vec
     (if (fx>= k cnt8) (dense-double-tail s q out base k cnt)
       (let* ((p (fx+ q (fxshl k 3))) (o (fx+ base k))
              ((v0 !f64-vec) (put out o (bytes-f64-at s p)))
@@ -437,12 +467,12 @@
              ((v4 !f64-vec) (put v3 (fx+ o 4) (bytes-f64-at s (fx+ p 32))))
              ((v5 !f64-vec) (put v4 (fx+ o 5) (bytes-f64-at s (fx+ p 40))))
              ((v6 !f64-vec) (put v5 (fx+ o 6) (bytes-f64-at s (fx+ p 48)))))
-        (dense-double-loop s q (put v6 (fx+ o 7) (bytes-f64-at s (fx+ p 56))) base (fx+ k 8) cnt8 cnt))))
+        (dense-double-loop (put v6 (fx+ o 7) (bytes-f64-at s (fx+ p 56))) s q base (fx+ k 8) cnt8 cnt))))
 
   ;; Fills dense DOUBLE entries with raw unboxed loads; caller runs AVX2 f64-vec-sum to canonicalize if NaNs exist.
   (def- dense-double ((s str) (q i64) (out !f64-vec) (i i64) (stop i64)) -> !f64-vec
     (let ((cnt (fx- stop i)))
-      (dense-double-loop s q out i 0 (fx- cnt 7) cnt)))
+      (dense-double-loop out s q i 0 (fx- cnt 7) cnt)))
 
   ;; PLAIN DOUBLE into lanes by entry, skipping absent values on sparse pages.
   (def- doubles ((s str) (q i64) (tab f64-vec) (defs i64-vec) (mx i64) (out !f64-vec) (i i64) (stop i64)) -> !f64-vec
@@ -663,8 +693,9 @@
   (def nan-map ((xs (list (pair i64 int))) (m (map i64 int))) -> (map i64 int)
     (if (null xs) m (nan-map (cdr xs) (put m (car (car xs)) (cdr (car xs))))))
 
-  ;; Decodes a PLAIN dictionary page into dense values of the column's physical type.
-  (def decode-dict ((dp p/DictPage) (ty i64) (wd i64) (tab f64-vec)) -> (r/Result Vals str)
+  ;; Decodes a PLAIN dictionary page; emits native I32s for INT32 only when want-i32 holds (dense all-dict chunks),
+  ;; avoiding double-alloc + widening on nullable/mixed INT32 chunks.
+  (def decode-dict-ex ((dp p/DictPage) (ty i64) (wd i64) (tab f64-vec) (want-i32 bool)) -> (r/Result Vals str)
     (let* ((s (p/dictpage-buf dp)) (q (p/dictpage-start dp)) (e (p/dictpage-end dp)) (n (p/dictpage-count dp))
            (tw (type-width ty wd)) (none (i64-vec-make 0 0)))
       (cond
@@ -681,7 +712,12 @@
              (r/Ok (Floats fv (map)))
              (r/Ok (Floats (canon-f64-copy fv 0 n (f64-vec-ref tab 2048) (f64-vec-make n 0.0))
                            (nan-map (plain-nans s q tw none 0 t 0 n nil) (map)))))))
+        ((and want-i32 (fx= ty 1) (fx<= n 16777216)) (r/Ok (I32s (bytes-to-i32-vec s q n))))
         (t (r/Ok (Ints (dict-ints s q ty n)))))))
+
+  ;; Decodes a PLAIN dictionary page into dense values of the column's physical type.
+  (def decode-dict ((dp p/DictPage) (ty i64) (wd i64) (tab f64-vec)) -> (r/Result Vals str)
+    (decode-dict-ex dp ty wd tab t))
 
   ;; The NaN table of dictionary values keyed by dictionary index.
   (def dict-nan-map ((v (? Vals))) -> (map i64 int)

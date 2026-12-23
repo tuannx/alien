@@ -1,0 +1,348 @@
+;;; lib/os/hal_gpio.aln -- PL061 and BCM2835 GPIO control-plane transducers
+;;;
+;;; Pure (--caps none) control-plane transducers (DrvState, DevEvent) -> DrvStep emitting only frozen BusOps
+;;; for ARM PL061 (8 pins) and BCM2835 GPIO (54 pins). Pins are granted individually via per-pin bitmasks;
+;;; any operation on an ungranted pin fails ERR_RIGHTS with zero BusOps. Enforces 32-bit register width and
+;;; readback after direction and output writes (Section 7.1 MMIO contract).
+;;; Specification: docs/ALIEN-OS-HW-HAL-DESIGN.md (Sections 3.2, 3.3, 4.2, 6.1, 7.1, A.1).
+
+(module os.hal_gpio
+  (export
+    GPIO-KIND-PL061 GPIO-KIND-BCM2835 GPIO-DIR-IN GPIO-DIR-OUT
+    PL061-MAX-PINS BCM2835-MAX-PINS
+    PL061-DIR PL061-IS PL061-IE PL061-IC PL061-AFSEL
+    BCM-GPFSEL0 BCM-GPSET0 BCM-GPCLR0 BCM-GPLEV0
+    GpioCfg make-gpiocfg gpiocfg-p gpiocfg-kind gpiocfg-win gpiocfg-grant-lo
+    gpiocfg-grant-hi gpiocfg-serialized
+    GpioRegSpec make-gpioregspec gpioregspec-p gpioregspec-off gpioregspec-width
+    gpioregspec-rw gpioregspec-readback
+    gpio-cfg-ok-p gpio-pin-granted-p gpio-reg-table
+    gpio-config-begin gpio-read-begin gpio-write-begin gpio-step)
+
+  (import result :as res)
+  (import os.hal_core :as core)
+  (import os.hal_types :as ht)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants, configuration and frozen register tables (Section 7.1)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Controller kind: ARM PL061 GPIO (8 pins).
+  (def GPIO-KIND-PL061 () -> i64 1)
+  ;; Controller kind: BCM2835 GPIO (54 pins).
+  (def GPIO-KIND-BCM2835 () -> i64 2)
+  ;; Pin direction: input.
+  (def GPIO-DIR-IN () -> i64 0)
+  ;; Pin direction: output.
+  (def GPIO-DIR-OUT () -> i64 1)
+  ;; Pin count of PL061.
+  (def PL061-MAX-PINS () -> i64 8)
+  ;; Pin count of BCM2835 GPIO.
+  (def BCM2835-MAX-PINS () -> i64 54)
+
+  ;; PL061 Direction Register offset.
+  (def PL061-DIR () -> i64 1024)
+  ;; PL061 Interrupt Sense Register offset.
+  (def PL061-IS () -> i64 1028)
+  ;; PL061 Interrupt Mask Register offset.
+  (def PL061-IE () -> i64 1040)
+  ;; PL061 Interrupt Clear Register offset.
+  (def PL061-IC () -> i64 1052)
+  ;; PL061 Mode Control Select Register offset.
+  (def PL061-AFSEL () -> i64 1056)
+
+  ;; BCM2835 Function Select 0 base offset (GPFSEL0..5 at +0..+20).
+  (def BCM-GPFSEL0 () -> i64 0)
+  ;; BCM2835 Pin Output Set 0 base offset (GPSET0..1 at +28, +32).
+  (def BCM-GPSET0 () -> i64 28)
+  ;; BCM2835 Pin Output Clear 0 base offset (GPCLR0..1 at +40, +44).
+  (def BCM-GPCLR0 () -> i64 40)
+  ;; BCM2835 Pin Level 0 base offset (GPLEV0..1 at +52, +56).
+  (def BCM-GPLEV0 () -> i64 52)
+
+  ;; GPIO controller configuration with per-pin grant bitmasks (grant-lo 0..31, grant-hi 32..53) and
+  ;; serialized flag indicating the adapter holds the bank lock for shared-register RMW operations.
+  (struct GpioCfg (kind i64) (win i64) (grant-lo i64) (grant-hi i64) (serialized bool))
+
+  ;; Frozen register table entry: byte offset, exact width (4), rw mask (1 RO, 2 WO, 3 RW) and readback flag.
+  (struct GpioRegSpec (off i64) (width i64) (rw i64) (readback bool))
+
+  ;; True iff cfg names a valid controller, window 0..5, and well-formed pin grant masks.
+  (def gpio-cfg-ok-p ((cfg GpioCfg)) -> bool
+    (let ((k (gpiocfg-kind cfg)) (w (gpiocfg-win cfg))
+          (glo (gpiocfg-grant-lo cfg)) (ghi (gpiocfg-grant-hi cfg)))
+      (and (fx>= w 0) (fx<= w 5)
+           (cond
+             ((fx= k (GPIO-KIND-PL061))
+              (and (fx>= glo 0) (fx<= glo 255) (fx= ghi 0)))
+             ((fx= k (GPIO-KIND-BCM2835))
+              (and (fx>= glo 0) (fx<= glo 4294967295) (fx>= ghi 0) (fx<= ghi 4194303)))
+             (t nil)))))
+
+  ;; True iff pin is within controller bounds and individually granted by cfg.
+  (def gpio-pin-granted-p ((cfg GpioCfg) (pin i64)) -> bool
+    (if (not (gpio-cfg-ok-p cfg))
+      nil
+      (let ((k (gpiocfg-kind cfg)))
+        (cond
+          ((fx= k (GPIO-KIND-PL061))
+           (and (fx>= pin 0) (fx< pin (PL061-MAX-PINS))
+                (not (fx= (fxand (gpiocfg-grant-lo cfg) (fxshl 1 pin)) 0))))
+          ((fx= k (GPIO-KIND-BCM2835))
+           (and (fx>= pin 0) (fx< pin (BCM2835-MAX-PINS))
+                (if (fx< pin 32)
+                  (not (fx= (fxand (gpiocfg-grant-lo cfg) (fxshl 1 pin)) 0))
+                  (not (fx= (fxand (gpiocfg-grant-hi cfg) (fxshl 1 (fx- pin 32))) 0)))))
+          (t nil)))))
+
+  ;; Build PL061 masked GPIODATA register entries for pins 0..7.
+  (def- pl061-data-specs ((pin i64) (acc (list GpioRegSpec))) -> (list GpioRegSpec)
+    (if (fx>= pin (PL061-MAX-PINS))
+      (reverse acc)
+      (pl061-data-specs (fx+ pin 1)
+                        (cons (make-gpioregspec (fxshl 1 (fx+ pin 2)) 4 3 t) acc))))
+
+  ;; Frozen register table for kind (PL061 or BCM2835).
+  (def gpio-reg-table ((kind i64)) -> (list GpioRegSpec)
+    (if (fx= kind (GPIO-KIND-PL061))
+      (append (pl061-data-specs 0 nil)
+              (list (make-gpioregspec (PL061-DIR) 4 3 t)
+                    (make-gpioregspec (PL061-IS) 4 3 nil)
+                    (make-gpioregspec (PL061-IE) 4 3 t)
+                    (make-gpioregspec (PL061-IC) 4 2 nil)
+                    (make-gpioregspec (PL061-AFSEL) 4 3 t)))
+      (list (make-gpioregspec 0 4 3 t) (make-gpioregspec 4 4 3 t)
+            (make-gpioregspec 8 4 3 t) (make-gpioregspec 12 4 3 t)
+            (make-gpioregspec 16 4 3 t) (make-gpioregspec 20 4 3 t)
+            (make-gpioregspec (BCM-GPSET0) 4 2 nil) (make-gpioregspec (fx+ (BCM-GPSET0) 4) 4 2 nil)
+            (make-gpioregspec (BCM-GPCLR0) 4 2 nil) (make-gpioregspec (fx+ (BCM-GPCLR0) 4) 4 2 nil)
+            (make-gpioregspec (BCM-GPLEV0) 4 1 nil) (make-gpioregspec (fx+ (BCM-GPLEV0) 4) 4 1 nil))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. State constructors (*-begin)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build a refused initial state (code-id 1 ERR_ARG, 2 ERR_RIGHTS, 3 ERR_STATE).
+  (def- bad-state ((code-id i64)) -> ht/DrvState
+    (ht/make-drvstate 0 (vec 0 0 0 0 code-id 0) ""))
+
+  ;; Check cfg and pin validity/grant, returning 0 if ok, 1 ERR_ARG, or 2 ERR_RIGHTS.
+  (def- pin-check ((cfg GpioCfg) (pin i64)) -> i64
+    (let ((maxp (if (fx= (gpiocfg-kind cfg) (GPIO-KIND-PL061)) (PL061-MAX-PINS) (BCM2835-MAX-PINS))))
+      (cond
+        ((not (gpio-cfg-ok-p cfg)) 1)
+        ((or (fx< pin 0) (fx>= pin maxp)) 1)
+        ((not (gpio-pin-granted-p cfg pin)) 2)
+        (t 0))))
+
+  ;; Begin configuring pin direction (0 input, 1 output); requires serialized bank lock and verifies readback.
+  (def gpio-config-begin ((cfg GpioCfg) (pin i64) (dir i64)) -> ht/DrvState
+    (let ((err (pin-check cfg pin)))
+      (cond
+        ((not (fx= err 0)) (bad-state err))
+        ((not (gpiocfg-serialized cfg)) (bad-state 3))
+        ((not (or (fx= dir (GPIO-DIR-IN)) (fx= dir (GPIO-DIR-OUT)))) (bad-state 1))
+        (t (ht/make-drvstate 0 (vec 1 (gpiocfg-kind cfg) (gpiocfg-win cfg) pin dir 0) "")))))
+
+  ;; Begin reading the logic level (0 or 1) of pin.
+  (def gpio-read-begin ((cfg GpioCfg) (pin i64)) -> ht/DrvState
+    (let ((err (pin-check cfg pin)))
+      (if (not (fx= err 0))
+        (bad-state err)
+        (ht/make-drvstate 0 (vec 2 (gpiocfg-kind cfg) (gpiocfg-win cfg) pin 0 0) ""))))
+
+  ;; Begin writing logic level val (0 or 1) to pin with level readback; requires serialized bank lock.
+  (def gpio-write-begin ((cfg GpioCfg) (pin i64) (val i64)) -> ht/DrvState
+    (let ((err (pin-check cfg pin)))
+      (cond
+        ((not (fx= err 0)) (bad-state err))
+        ((not (gpiocfg-serialized cfg)) (bad-state 3))
+        ((not (or (fx= val 0) (fx= val 1))) (bad-state 1))
+        (t (ht/make-drvstate 0 (vec 3 (gpiocfg-kind cfg) (gpiocfg-win cfg) pin val 0) "")))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Internal register offset helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; PL061 masked data register offset for pin 0..7.
+  (def- pl061-mask-off ((pin i64)) -> i64
+    (fxshl 1 (fx+ pin 2)))
+
+  ;; BCM2835 GPFSEL register offset for pin 0..53.
+  (def- bcm-fsel-off ((pin i64)) -> i64
+    (fx* (fx/ pin 10) 4))
+
+  ;; BCM2835 GPFSEL bit shift (3 * (pin mod 10)) for pin 0..53.
+  (def- bcm-fsel-shift ((pin i64)) -> i64
+    (fx* (fx- pin (fx* (fx/ pin 10) 10)) 3))
+
+  ;; BCM2835 bank offset (0 for pins 0..31, 4 for pins 32..53).
+  (def- bcm-bank-off ((pin i64)) -> i64
+    (if (fx< pin 32) 0 4))
+
+  ;; BCM2835 single-bit mask within its 32-bit bank register.
+  (def- bcm-bank-bit ((pin i64)) -> i64
+    (fxshl 1 (if (fx< pin 32) pin (fx- pin 32))))
+
+  ;; Build next DrvState with updated phase.
+  (def- next-st ((ph i64) (ws (vec i64))) -> ht/DrvState
+    (ht/make-drvstate ph ws ""))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Transducer steps
+  ;; ---------------------------------------------------------------------------
+
+  ;; Step direction configuration: clears PL061 AFSEL (GPIO mux), updates DIR/GPFSEL, and verifies readback.
+  (def- step-config ((st ht/DrvState) (ws (vec i64)) (ev ht/DevEvent)) -> ht/DrvStep
+    (let* ((ph (ht/drvstate-phase st)) (k (at ws 1)) (w (at ws 2)) (pin (at ws 3)) (dir (at ws 4))
+           (reg-off (if (fx= k (GPIO-KIND-PL061)) (PL061-DIR) (bcm-fsel-off pin))))
+      (match ev
+        ((ht/EvStart)
+         (cond
+           ((not (fx= ph 0)) (ht/drv-finish st (core/hal-err 3 "ERR_STATE" ph)))
+           ((fx= k (GPIO-KIND-PL061))
+            (ht/drv-continue (next-st 3 ws) (list (ht/MmioRd w (PL061-AFSEL) 4 3))))
+           (t (ht/drv-continue (next-st 1 ws) (list (ht/MmioRd w reg-off 4 1))))))
+        ((ht/EvRead tg lo _)
+         (cond
+           ((and (fx= ph 3) (fx= tg 3))
+            (let* ((m (fxshl 1 pin)) (nv (fxand lo (fx- 255 m))))
+              (ht/drv-continue (next-st 4 ws)
+                               (list (ht/MmioWr w (PL061-AFSEL) 4 nv 0)
+                                     (ht/Fence (ht/FENCE-WRITE))
+                                     (ht/MmioRd w (PL061-AFSEL) 4 4)))))
+           ((and (fx= ph 4) (fx= tg 4))
+            (if (not (fx= (fxand (fxshr lo pin) 1) 0))
+              (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" lo))
+              (ht/drv-continue (next-st 1 ws) (list (ht/MmioRd w reg-off 4 1)))))
+           ((and (fx= ph 1) (fx= tg 1))
+            (let ((nv (if (fx= k (GPIO-KIND-PL061))
+                        (let ((m (fxshl 1 pin)))
+                          (if (fx= dir (GPIO-DIR-OUT)) (fxor lo m) (fxand lo (fx- 255 m))))
+                        (let* ((sh (bcm-fsel-shift pin))
+                               (clr (fxand lo (fx- 4294967295 (fxshl 7 sh)))))
+                          (if (fx= dir (GPIO-DIR-OUT)) (fxor clr (fxshl 1 sh)) clr)))))
+              (ht/drv-continue (next-st 2 ws)
+                               (list (ht/MmioWr w reg-off 4 nv 0)
+                                     (ht/Fence (ht/FENCE-WRITE))
+                                     (ht/MmioRd w reg-off 4 2)))))
+           ((and (fx= ph 2) (fx= tg 2))
+            (let ((okp (if (fx= k (GPIO-KIND-PL061))
+                         (fx= (fxand (fxshr lo pin) 1) dir)
+                         (fx= (fxand (fxshr lo (bcm-fsel-shift pin)) 7) dir))))
+              (if okp
+                (ht/drv-finish (next-st 99 ws) (core/hal-ok (ht/DvNone) 0))
+                (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" lo)))))
+           (t (ht/drv-finish st (core/hal-err 3 "ERR_STATE" tg)))))
+        ((ht/EvTimeout _) (ht/drv-finish st (core/hal-err (if (fx= ph 0) 1 3) "ERR_DEV_TIMEOUT" ph)))
+        ((ht/EvFault c) (ht/drv-finish st (core/hal-err (if (fx= ph 0) 1 3) "ERR_DEV_FAULT" c)))
+        (_ (ht/drv-finish st (core/hal-err 3 "ERR_STATE" ph))))))
+
+  ;; Step pin level read: reads masked GPIODATA or GPLEV and returns DvInt 0 or 1.
+  (def- step-read ((st ht/DrvState) (ws (vec i64)) (ev ht/DevEvent)) -> ht/DrvStep
+    (let* ((ph (ht/drvstate-phase st))
+           (k (at ws 1))
+           (w (at ws 2))
+           (pin (at ws 3))
+           (reg-off (if (fx= k (GPIO-KIND-PL061)) (pl061-mask-off pin) (fx+ (BCM-GPLEV0) (bcm-bank-off pin)))))
+      (match ev
+        ((ht/EvStart)
+         (if (not (fx= ph 0))
+           (ht/drv-finish st (core/hal-err 1 "ERR_STATE" ph))
+           (ht/drv-continue (next-st 10 ws) (list (ht/MmioRd w reg-off 4 10)))))
+        ((ht/EvRead tg lo _)
+          (if (and (fx= ph 10) (fx= tg 10))
+            (let ((bit
+                    (cond
+                      ((fx= k (GPIO-KIND-PL061))
+                       (if (fx= (fxand lo (fxshl 1 pin)) 0) 0 1))
+                      ((fx= (fxand lo (bcm-bank-bit pin)) 0) 0)
+                      (t 1))))
+              (ht/drv-finish (next-st 99 ws) (core/hal-ok (ht/DvInt bit) 0)))
+            (ht/drv-finish st (core/hal-err 1 "ERR_STATE" tg))))
+        ((ht/EvTimeout _) (ht/drv-finish st (core/hal-err 1 "ERR_DEV_TIMEOUT" ph)))
+        ((ht/EvFault c) (ht/drv-finish st (core/hal-err 1 "ERR_DEV_FAULT" c)))
+        (_ (ht/drv-finish st (core/hal-err 1 "ERR_STATE" ph))))))
+
+  ;; Step pin level write: verifies GPIO mux and output direction ownership before writing and checking pad readback.
+  (def- step-write ((st ht/DrvState) (ws (vec i64)) (ev ht/DevEvent)) -> ht/DrvStep
+    (let ((ph (ht/drvstate-phase st))
+          (k (at ws 1))
+          (w (at ws 2))
+          (pin (at ws 3))
+          (val (at ws 4)))
+      (match ev
+        ((ht/EvStart)
+          (cond
+            ((not (fx= ph 0)) (ht/drv-finish st (core/hal-err 3 "ERR_STATE" ph)))
+            ((fx= k (GPIO-KIND-PL061))
+             (ht/drv-continue (next-st 21 ws) (list (ht/MmioRd w (PL061-AFSEL) 4 21))))
+            (t
+             (ht/drv-continue (next-st 22 ws) (list (ht/MmioRd w (bcm-fsel-off pin) 4 22))))))
+        ((ht/EvRead tg lo _)
+          (cond
+            ((and (fx= ph 21) (fx= tg 21))
+             (if (not (fx= (fxand (fxshr lo pin) 1) 0))
+               (ht/drv-finish st (core/hal-err 1 "ERR_STATE" lo))
+               (ht/drv-continue (next-st 22 ws) (list (ht/MmioRd w (PL061-DIR) 4 22)))))
+            ((and (fx= ph 22) (fx= tg 22))
+             (cond
+               ((fx= k (GPIO-KIND-PL061))
+                (if (not (fx= (fxand (fxshr lo pin) 1) (GPIO-DIR-OUT)))
+                  (ht/drv-finish st (core/hal-err 1 "ERR_STATE" lo))
+                  (let ((off (pl061-mask-off pin)) (wv (if (fx= val 1) (fxshl 1 pin) 0)))
+                    (ht/drv-continue (next-st 20 ws)
+                                     (list (ht/MmioWr w off 4 wv 0)
+                                           (ht/Fence (ht/FENCE-WRITE))
+                                           (ht/MmioRd w off 4 20))))))
+               ((not (fx= (fxand (fxshr lo (bcm-fsel-shift pin)) 7) (GPIO-DIR-OUT)))
+                (ht/drv-finish st (core/hal-err 1 "ERR_STATE" lo)))
+               (t
+                (let ((woff (fx+ (if (fx= val 1) (BCM-GPSET0) (BCM-GPCLR0)) (bcm-bank-off pin)))
+                      (roff (fx+ (BCM-GPLEV0) (bcm-bank-off pin))))
+                  (ht/drv-continue (next-st 20 ws)
+                                   (list (ht/MmioWr w woff 4 (bcm-bank-bit pin) 0)
+                                         (ht/Fence (ht/FENCE-WRITE))
+                                         (ht/MmioRd w roff 4 20)))))))
+            ((and (fx= ph 20) (fx= tg 20))
+             (let ((bit
+                     (cond
+                       ((fx= k (GPIO-KIND-PL061))
+                        (if (fx= (fxand lo (fxshl 1 pin)) 0) 0 1))
+                       ((fx= (fxand lo (bcm-bank-bit pin)) 0) 0)
+                       (t 1))))
+               (if (fx= bit val)
+                 (ht/drv-finish (next-st 99 ws) (core/hal-ok (ht/DvInt bit) 0))
+                 (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" bit)))))
+            (t (ht/drv-finish st (core/hal-err (if (fx= ph 20) 3 1) "ERR_STATE" tg)))))
+        ((ht/EvTimeout _) (ht/drv-finish st (core/hal-err (if (fx= ph 20) 3 1) "ERR_DEV_TIMEOUT" ph)))
+        ((ht/EvFault c) (ht/drv-finish st (core/hal-err (if (fx= ph 20) 3 1) "ERR_DEV_FAULT" c)))
+        (_ (ht/drv-finish st (core/hal-err (if (fx= ph 20) 3 1) "ERR_STATE" ph))))))
+
+  ;; O(1) entry guard validating GPIO DrvState words against forged pin shift-UB or invalid window.
+  (def- gpio-ws-ok-p ((ws (vec i64))) -> bool
+    (let* ((k (at ws 1)) (w (at ws 2)) (pin (at ws 3)) (v (at ws 4))
+           (maxp (if (fx= k (GPIO-KIND-PL061)) (PL061-MAX-PINS) (BCM2835-MAX-PINS))))
+      (and (or (fx= k (GPIO-KIND-PL061)) (fx= k (GPIO-KIND-BCM2835)))
+           (fx>= w 0) (fx<= w 5) (fx>= pin 0) (fx< pin maxp) (or (fx= v 0) (fx= v 1)))))
+
+  ;; Total GPIO control-plane transducer (DrvState, DevEvent) -> DrvStep.
+  (def gpio-step ((st ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
+    (let ((ws (ht/drvstate-words st)))
+      (if (fx< (len ws) 6)
+        (ht/drv-finish st (core/hal-err 3 "ERR_STATE" 0))
+        (let ((op (at ws 0)))
+          (cond
+            ((fx= op 0)
+             (let ((cid (at ws 4)))
+               (ht/drv-finish st
+                              (core/hal-err 1
+                                            (cond ((fx= cid 2) "ERR_RIGHTS")
+                                                  ((fx= cid 3) "ERR_STATE")
+                                                  (t "ERR_ARG"))
+                                            0))))
+            ((not (gpio-ws-ok-p ws)) (ht/drv-finish st (core/hal-err 3 "ERR_STATE" op)))
+            ((fx= op 1) (step-config st ws ev))
+            ((fx= op 2) (step-read st ws ev))
+            ((fx= op 3) (step-write st ws ev))
+            (t (ht/drv-finish st (core/hal-err 3 "ERR_STATE" op)))))))))

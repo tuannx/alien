@@ -2,7 +2,7 @@
 /-
   OsUiAccessSafety: universal Lean 4 safety theorems (U0..U16) and literal witnesses (UW1..UW11) proved
   directly over the mechanically extracted desktop decision kernel OsUiAccessExtracted (generated from
-  lib/os_ui_access.aln by build/alien-lean; docs/ALIEN-OS-DESKTOP-SHELL-DESIGN.md Sections 4.3-4.4, Appendix D).
+  lib/os/ui_access.aln by build/alien-lean; docs/ALIEN-OS-DESKTOP-SHELL-DESIGN.md Sections 4.3-4.4, Appendix D).
   Init-only Lean 4, zero sorry, zero axiom, zero native_decide.
 -/
 

@@ -14,10 +14,7 @@ export const STATIC_QUARANTINE_OVERHEAD = 8192, BOOTSTRAP_ALLOWANCE = 262144;
 export const DESTROY_ALLOWANCE = 262144, BASE_WASM_RUNTIME_OVERHEAD = 2 * 1024 * 1024;
 const WEB_CHUNK_BYTES = 1048576, WEB_MAX_SEALED_SEG = 67371192;
 const { OP, dbErr, assertI61: i61, assertU60: u60, toOwnedBytes, snapSealCfg, wipeSealCfg, defaultRng, errStr } = C;
-const randomU60 = (rng) => {
-  const b = rng(8), v = (BigInt(C.readU32LE(b, 4) & 0x0fffffff) << 32n) | BigInt(C.readU32LE(b, 0));
-  return v === 0n ? 1n : v;
-};
+const randomU60 = (rng) => (C.readU64LE(rng(8), 0) & C.U60_MAX) || 1n;
 const wipeAll = (...xs) => { for (const x of xs) if (x instanceof Uint8Array) x.fill(0); };
 const execOk = (br, op, body) => br.exec(op, body, { throwOnError: true }).body;
 const yieldTick = () => new Promise((r) => setTimeout(r, 0));
@@ -26,39 +23,35 @@ const toWasmMod = (s) => (s instanceof WebAssembly.Module ? s : new WebAssembly.
 const snapB = (x) => (x instanceof Uint8Array ? toOwnedBytes(x) : x);
 const valSc = (v) => (typeof v === 'bigint' ? i61(v, 'val') : snapB(v));
 const mapPairs = (xs) => xs.map(([pk, score]) => ({ pk, score }));
-export const checkWorkerSyncHandleSupport = (env = globalThis) => Boolean(
-  env?.FileSystemSyncAccessHandle !== undefined
-  || typeof env?.FileSystemFileHandle?.prototype?.createSyncAccessHandle === 'function',
-);
+export const checkWorkerSyncHandleSupport = (env = globalThis) => C.hasSyncAccessHandle(env);
 // Wasm op 30 validates every schema/column field type (enum strings too) and derives maxBytes/range flags/defaults.
 const optCol = (v) => (v === undefined ? null : (v ?? 0n));
 const encodeTableSchema = (t) => {
-  const out = !Array.isArray(t?.columns) || t.columns.length > 256 ? null : C.wcCtlIn(30, [
+  const cm = C.mapCap(t?.columns, null, 256, 'invalid table schema');
+  const out = C.wcCtlIn(30, [
     t.id ?? null, t.name ?? null, t.version ?? null, t.pkColumn ?? null, t.syncGranularity ?? 'local',
-    t.extraLocalStructs ?? 0n, t.columns.map((c) => [
-      c?.id ?? null, c?.name ?? null, c?.type ?? null, Boolean(c?.nullable), c?.maxBytes ?? null,
-      optCol(c?.min), optCol(c?.max),
-    ]),
+    t.extraLocalStructs ?? 0n, cm((c) => [c?.id ?? null, c?.name ?? null, c?.type ?? null, Boolean(c?.nullable),
+      c?.maxBytes ?? null, optCol(c?.min), optCol(c?.max)]),
   ]);
-  if (!Array.isArray(out)) throw dbErr('bad-argument', `invalid table schema: ${String(t?.name)}`);
+  if (!Array.isArray(out)) throw dbErr('bad-argument', 'invalid table schema');
   return out;
 };
 function encodeWriteOp(op) {
   if (!op || typeof op !== 'object') throw dbErr('bad-argument', 'write op');
-  const k = C.rpcEnum(2, op.kind); if (k < 1) throw dbErr('bad-argument', `writeOp: ${String(op.kind)}`);
+  const k = C.rpcEnum(2, op.kind); if (k < 1) throw dbErr('bad-argument', 'invalid write op kind');
   const tid = i61(op.tableId, 'tableId');
-  if (k <= 2) return [BigInt(k), tid, [i61(op.row.pk, 'pk'), op.row.values.map(valSc)]];
-  return k === 3 ? [3n, tid, i61(op.pk, 'pk'), op.patches.map(([ci, v]) => [i61(ci, 'c'), valSc(v)])]
+  if (k <= 2) return [BigInt(k), tid, [i61(op.row.pk, 'pk'), C.mapCap(op.row.values, valSc)]];
+  return k === 3 ? [3n, tid, i61(op.pk, 'pk'), C.mapCap(op.patches, ([ci, v]) => [i61(ci, 'c'), valSc(v)])]
     : [4n, tid, i61(op.pk, 'pk')];
 }
 // Wasm op 32 resolves access/page kinds and validates every tableId/pk/limit/col/budget/aggMode/groupCol as a bigint.
 function encodeQuerySpec(spec) {
   const { access: a, page: p, tableId, predicate, sorts, projection, budget, aggMode: amO, aggOps, groupCol } = spec;
   const ak = a ? (a.kind ?? '') : null, pk = p ? (p.kind ?? '') : null, am = amO ?? 0n;
-  const badS = sorts != null && (!Array.isArray(sorts) || sorts.length > 256);
-  const out = badS ? null : C.wcCtlIn(32, [
+  const sm = sorts == null ? null : C.mapCap(sorts, null, 256, 'invalid query spec');
+  const out = C.wcCtlIn(32, [
     tableId, ak, !a ? null : ak === 'pk' ? [a.pk] : ak === 'pk-range' ? [a.lo, a.hi] : [], null,
-    sorts ? sorts.map((s) => [s.col, Boolean(s.desc), Boolean(s.nullsLast)]) : null, pk,
+    sm && sm((s) => [s.col, !!s.desc, !!s.nullsLast]), pk,
     !p ? null : pk === 'all' ? [p.limit] : pk === 'pk-cursor' ? [Boolean(p.hasAfter), p.afterPk, p.limit]
       : pk === 'offset' ? [p.handleId, p.lsn, p.offset, p.limit] : [],
     projection || null, budget ? [budget.maxWork, budget.maxHeap, budget.maxRows] : null, am, null,
@@ -78,13 +71,15 @@ function decodeQueryBody(b) {
     workCharged: is7 ? b[5] : (b[3] ?? 0n), heapCharged: is7 ? b[6] : (b[4] ?? 0n),
   };
 }
-const encodeSearchDefs = (defs) => defs.map((sd) => {
+// OPEN_DEFS body budget b: 5 B per list + 34 B per def + 23 B per field, so shared fields fail before expansion.
+const encodeSearchDefs = (defs, b = { r: C.ADMQ_MAX_BYTES - 20 }) => C.mapCap(defs, (sd) => {
   const mf = (f) => (Array.isArray(f) ? [BigInt(f[0]), Number(f[1])] : [BigInt(f.colIdx), Number(f.weight)]);
+  const fs = (v) => C.mapCap(v || [], mf, C.ADMP_MAX_LIST_ITEMS, '', b, 23);
   return Array.isArray(sd)
-    ? [BigInt(sd[0]), BigInt(sd[1]), (sd[2] || []).map(mf), Boolean(sd[3]), BigInt(sd[4]), Boolean(sd[5])]
-    : [BigInt(sd.tableId ?? sd.tid), BigInt(sd.defVersion ?? sd.def_version ?? 1), (sd.fields || []).map(mf),
+    ? [BigInt(sd[0]), BigInt(sd[1]), fs(sd[2]), Boolean(sd[3]), BigInt(sd[4]), Boolean(sd[5])]
+    : [BigInt(sd.tableId ?? sd.tid), BigInt(sd.defVersion ?? sd.def_version ?? 1), fs(sd.fields),
       Boolean(sd.hasRank ?? sd.rankHasCol ?? false), BigInt(sd.rankCol ?? sd.rankColIdx ?? 0), Boolean(sd.rankDesc)];
-});
+}, C.ADMP_MAX_LIST_ITEMS, '', b, 34);
 
 export class WorkerAdmission {
   constructor(o = {}) {
@@ -133,7 +128,7 @@ export class AlienDBWorkerHost {
       _bridgeFactory: o.bridgeFactory ?? ((mod, opts) => new WasmBridge(mod, opts)),
       _compiledModules: new Map(), _fetchedModules: new Map(), _persisted: Boolean(o.persisted),
       _workerEnv: o.workerEnv ?? globalThis,
-      _enforceSyncHandleProbe: o.enforceSyncHandleProbe ?? !Boolean(o.storage || o.adapter),
+      _enforceSyncHandleProbe: o.enforceSyncHandleProbe ?? !(o.storage || o.adapter),
       _nextDbHandle: 1, _nextIncarnation: 1n, _openDbs: new Map(), _droppedLateReports: 0,
       _classProbeCount: 0, _codecInitPromise: null, _codecFetchTried: false,
     });
@@ -183,10 +178,10 @@ export class AlienDBWorkerHost {
     if (br.profileLevel !== expLvl) { br.dispose(); throw dbErr('unsupported-profile', `lvl ${br.profileLevel}`); }
     return br;
   }
-  async _resolveMod(key, bytes, url, errCode, label, cache = true, store = this._compiledModules) {
+  async _resolveMod(key, bytes, url, errCode, label, miss, cache = true, store = this._compiledModules) {
     if (bytes) return toWasmMod(bytes);
     if (store.has(key)) return store.get(key);
-    if (!url) return null;
+    if (!url) throw dbErr(errCode, miss);
     const mod = new WebAssembly.Module(await this._fetchBytes(String(url), errCode, label));
     if (cache) store.set(key, mod); return mod;
   }
@@ -194,15 +189,13 @@ export class AlienDBWorkerHost {
     if (bytes) return toWasmMod(bytes);
     if (this._compiledModules.has(p)) return this._compiledModules.get(p);
     const u = urlOpt ?? (typeof fetch === 'function' ? new URL(`./dist/profile_${p}.wasm`, import.meta.url).href : '');
-    const mod = u ? await this._resolveMod(String(u), null, u, 'unsupported-platform',
-      `profile_${p}.wasm`, true, this._fetchedModules) : null;
-    if (!mod) throw dbErr('unsupported-platform', `no wasm for ${p}`);
-    return mod;
+    return await this._resolveMod(String(u), null, u, 'unsupported-platform', `profile_${p}.wasm`, `no wasm for ${p}`,
+      true, this._fetchedModules);
   }
   async _resolveSealBridge(bytes, urlOpt) {
-    const key = bytes ? 'seal' : (urlOpt ? `seal:${String(urlOpt)}` : 'seal');
-    const mod = await this._resolveMod(key, bytes, urlOpt, 'unsupported-profile', 'profile_seal.wasm', false);
-    if (!mod) throw dbErr('unsupported-profile', 'seal wasm not provided');
+    const key = !bytes && urlOpt ? `seal:${String(urlOpt)}` : 'seal';
+    const mod = await this._resolveMod(key, bytes, urlOpt, 'unsupported-profile', 'profile_seal.wasm',
+      'seal wasm not provided', false);
     const b = new WasmSealBridge(mod); this._compiledModules.set(key, mod); return b;
   }
   _withSalts(n, fn) {
@@ -273,11 +266,11 @@ export class AlienDBWorkerHost {
       try {
         await this.adapter.sampleFreeSpace(true);
         br = this._createBridge(await this._resolveWasm(profile, wasmSrc, wasmUrl), expLvl);
-        const req = [tables.map(encodeTableSchema), sv, BigInt(mode), BigInt(cls), hb, gc, rid,
-          this._randomBytes(8), this._nextIncarnation++];
-        if (structs?.length) req.push(structs.map((s) => [
+        const req = [C.mapCap(tables, encodeTableSchema), sv, BigInt(mode), BigInt(cls), hb, gc, rid,
+          this._randomBytes(8), this._nextIncarnation++], sts = C.mapCap(structs ?? [], (s) => [
           i61(s.id, 'i'), i61(s.defVersion, 'v'), i61(s.kind, 'k'), s.available !== false,
-        ]));
+        ]);
+        if (sts.length) req.push(sts);
         let [genB, log1B, man0B] = execOk(br, OP.CREATE, req);
         if (sealSnap) {
           sb = await this._resolveSealBridge(sealSrc, sealWasmUrl); kr = sb.openKeyring(sealSnap);
@@ -357,14 +350,15 @@ export class AlienDBWorkerHost {
       const {
         name, expectedSchemaVersion: sv = 1n, requireWritable: reqWr = false,
         gcHeadroom: gc = BigInt(DEFAULT_GC_HEADROOM), profile = 'core', wasmUrl, openVerify, segFormat,
-        sealWasmUrl, searchDefs,
+        sealWasmUrl,
       } = o;
       i61(sv, 'sv'); u60(gc, 'gc');
-      // Wasm op 34 takes openVerify as an enum string or safe Number, segFormat as a Number or 1n/2n, gc as u60 bigint.
+      // Wasm op 34 takes openVerify as an enum string or safe Number, segFormat as a Number or 1n/2n, gc as u60 bigint,
+      // and answers the OPEN_BEGIN [openVerify, segFormat] tail ([] when both are 0).
       const expLvl = profileLevelFromName(profile);
-      const vp = C.wcCtlIn(34, [profile, openVerify ?? null, segFormat ?? null, Boolean(sealSnap), gc]);
-      if (!Array.isArray(vp)) throw dbErr('bad-arg', 'invalid open options');
-      const ovCode = Number(vp[1]), sfCode = Number(vp[2]);
+      const obTail = C.wcCtlIn(34, [profile, openVerify ?? null, segFormat ?? null, Boolean(sealSnap), gc]);
+      if (!Array.isArray(obTail)) throw dbErr('bad-arg', 'invalid open options');
+      const sds = encodeSearchDefs(o.searchDefs ?? []);
       const rsv = this.admission.reserve(this._runtimeOverhead + BOOTSTRAP_ALLOWANCE);
       let ctx = null, br = null, sess = null, ok = false, sb = null, kr = 0n, sealSt = null;
       try {
@@ -383,17 +377,14 @@ export class AlienDBWorkerHost {
         br = this._createBridge(mod, expLvl);
         const { sel, hb } = selectMan(br); rsv.addBytes(Number(hb));
         const freeB = await this.adapter.sampleFreeSpace(true); let inc = this._nextIncarnation++;
-        const cOpts = {
-          expectedSchemaVersion: sv, adapterClass: dm === C.DUR_MODE_NONE ? C.DUR_CLASS_NONE : aCls, freeBytes: freeB,
-          gcHeadroom: gc, sealState: sealSt, searchDefs: searchDefs ?? null, ovCode, sfCode,
-        };
+        const cOpts = { expectedSchemaVersion: sv, adapterClass: aCls, freeBytes: freeB, gcHeadroom: gc,
+          sealState: sealSt, sds, obTail };
         const out = await this._continueOpen(br, ctx, sel, {
           ...cOpts, requireWritable: Boolean(reqWr || ctx.isUnstable), adapterWritable: pol0 === 1, incarnation: inc,
         });
         const [wr, deg, , , , , , needFence] = out.endBody;
-        const st = {
-          ro: !wr, deg: Boolean(deg), log: `log-${out.activeLogSeq}.adml`, lsn: out.finalLsn, gen: out.selGen,
-        };
+        const st = { ro: !wr, deg: Boolean(deg), log: `log-${out.activeLogSeq}.adml`, lsn: out.finalLsn,
+          gen: out.selGen };
         const toRo = async () => {
           if (sess) sess.closeHandles(); br.dispose();
           const b2 = this._createBridge(mod, expLvl), i2 = this._nextIncarnation++;
@@ -424,7 +415,7 @@ export class AlienDBWorkerHost {
         const rec = {
           ...meta, incarnation: inc, durMode: dm, durClass: dc, heapBudget: hb, bridge: br, session: sess,
           reservation: rsv, activeLogName: st.log, nextCkptId: (out.maxCkptId ?? 0n) + 1n,
-          hasMoreObsolete: Boolean(out.hasMoreObsolete), logLedger: ledger, inFlightStorageOps: new Set(),
+          hasMoreObsolete: out.hasMoreObsolete, logLedger: ledger, inFlightStorageOps: new Set(),
           pendingQueue: [], pendingHead: 0, pendingCancelTokens: new Map(), running: false, subscriptions: new Map(),
           trapped: false, draining: false, drainPromise: null, closing: false, closePromise: null, closed: false,
           sealed: Boolean(sealSt), sealBridge: sealSt?.bridge ?? null, sealKr: sealSt?.kr ?? 0n,
@@ -432,7 +423,7 @@ export class AlienDBWorkerHost {
           activeLogSalt: sealSt?.activeLogSalt ?? new Uint8Array(0), activeLogOffset: sealSt?.activeLogOffset ?? 0n,
         };
         this._openDbs.set(dbId, rec);
-        if (!st.ro && Boolean(needFence)) {
+        if (!st.ro && needFence) {
           try { await this.maintainCheckpoint(dbId); meta.manifestGeneration = rec.manifestGeneration; }
           catch (e) { this._openDbs.delete(dbId); throw e; }
         }
@@ -487,18 +478,14 @@ export class AlienDBWorkerHost {
     }
     execOk(br, OP.LOAD, [0n, nm, sb, false]);
   }
-  async _continueOpen(br, ctx, selBody, opts) {
-    const {
-      expectedSchemaVersion, requireWritable, adapterWritable, adapterClass, freeBytes, gcHeadroom,
-      incarnation, sealState = null, searchDefs = null, ovCode = 0, sfCode = 0,
-    } = opts;
-    const [hdr, , actSeq, , segs, logs] = selBody, [, selGen, dmB, dcB, hb] = hdr;
-    const obA = [
-      expectedSchemaVersion, Boolean(requireWritable), Boolean(adapterWritable),
-      BigInt(adapterClass), freeBytes, gcHeadroom, incarnation,
-    ];
-    if (ovCode !== 0 || sfCode !== 0) obA.push(BigInt(ovCode), BigInt(sfCode));
-    const beginBody = execOk(br, OP.OPEN_BEGIN, obA), engFiles = [];
+  async _continueOpen(br, ctx, selBody, {
+    expectedSchemaVersion, requireWritable, adapterWritable, adapterClass, freeBytes, gcHeadroom,
+    incarnation, sealState = null, sds = [], obTail = [],
+  }) {
+    const [hdr, , actSeq, , segs, logs] = selBody, [, selGen] = hdr;
+    execOk(br, OP.OPEN_BEGIN, [expectedSchemaVersion, requireWritable, adapterWritable,
+      BigInt(adapterClass), freeBytes, gcHeadroom, incarnation, ...obTail]);
+    const engFiles = [];
     for await (const [fn] of ctx.ed.edDir.entries()) if (C.isEngineFileName(fn)) engFiles.push(fn);
     let [maxSeq, maxCk, , , suspects, moreObs] = execOk(br, OP.INSPECT, [engFiles, [], 64n]);
     while (Array.isArray(suspects) && suspects.length > 0) {
@@ -514,7 +501,7 @@ export class AlienDBWorkerHost {
       }
       [maxSeq, maxCk, , , suspects, moreObs] = execOk(br, OP.INSPECT, [null, samps, 64n]);
     }
-    if (Array.isArray(searchDefs) && searchDefs.length > 0) execOk(br, OP.OPEN_DEFS, encodeSearchDefs(searchDefs));
+    if (sds.length) execOk(br, OP.OPEN_DEFS, sds);
     for (const seg of segs) await this._loadOpenSeg(br, ctx.ed.edDir, seg, sealState);
     for (const lg of logs) {
       const ln = lg[1]; let lb = (await this._readReq(ctx.ed.edDir, ln)).bytes;
@@ -531,9 +518,8 @@ export class AlienDBWorkerHost {
     }
     const [finalLsn] = execOk(br, OP.LOAD, [0n, '', new Uint8Array(0), true]);
     return {
-      durMode: Number(dmB), durClass: Number(dcB), heapBudget: hb, selGen, activeLogSeq: actSeq, maxCkptId: maxCk,
-      finalLsn, beginBody, endBody: execOk(br, OP.OPEN_END, [maxSeq + 1n, this._randomBytes(8)]),
-      hasMoreObsolete: Boolean(moreObs),
+      selGen, activeLogSeq: actSeq, maxCkptId: maxCk, finalLsn, hasMoreObsolete: Boolean(moreObs),
+      endBody: execOk(br, OP.OPEN_END, [maxSeq + 1n, this._randomBytes(8)]),
     };
   }
   _isTrap(db, e) {
@@ -709,7 +695,7 @@ export class AlienDBWorkerHost {
     }
     let pub = this.deliverStorageReport(id, inc, OP.PERSISTED, [lsn]);
     if (!pub) throw dbErr('unknown-outcome', 'retired');
-    if (db.durMode !== C.DUR_MODE_NONE && (db.durMode === C.DUR_MODE_FULL || Boolean(flB) || expFl === true))
+    if (db.durMode !== C.DUR_MODE_NONE && (db.durMode === C.DUR_MODE_FULL || flB || expFl === true))
       pub = await this._flushLogRep(db, id, inc, ln, db.logLedger.get(ln), lsn, true);
     await this._notifyDirty(db, pub[2]); return pub;
   }
@@ -717,7 +703,7 @@ export class AlienDBWorkerHost {
     if (lsn > 0n && fr?.length > 0) await this._pumpStage(db, id, db.incarnation, lsn, fr, fl);
   }
   async write(id, ops, opts = {}) {
-    const enc = ops.map(encodeWriteOp), fl = Boolean(opts?.flush);
+    const enc = C.mapCap(ops, encodeWriteOp), fl = Boolean(opts?.flush);
     const pt = opts?.physicalTimeMs !== undefined ? u60(opts.physicalTimeMs, 'pt') : 0n;
     return await this._enqueue(id, async (db) => {
       const fb = await this.adapter.sampleFreeSpace(false);
@@ -748,21 +734,23 @@ export class AlienDBWorkerHost {
         : { handleId, lsn, hits: mapPairs(hp), cacheHit, indexGen }));
   }
   vectorSearch(id, r) {
-    const pks = (xs) => (xs ? xs.map((p) => i61(p, 'p')) : null);
+    const pks = (xs) => (xs ? C.mapCap(xs, (p) => i61(p, 'p')) : null);
     return this._qExec(id, OP.VECTOR_SEARCH, [i61(r.structId, 's'), r.vector, i61(r.k, 'k'),
       i61(r.efSearch ?? 64n, 'e'), Boolean(r.exact), pks(r.allowedPks), pks(r.bm25Pks), r.rrfK ?? 60.0],
     (res) => mapPairs(res[0]));
   }
   async maintain(id, args) {
-    const snap = C.snapshotMv(args);
-    if (Array.isArray(snap) && snap.length > 0 && (typeof snap[0] === 'number' || typeof snap[0] === 'bigint')
-        && C.parseWebOpt(2, Number(snap[0])) === 1)
+    const s = C.snapshotArgs(args);
+    // Only an i32 Number/bigint head consults Wasm op 37 (exact act 1/2/30 -> raw act); others skip the codec.
+    const hd = Array.isArray(s) ? s[0] : null, n = typeof hd === 'bigint' ? Number(hd) : hd;
+    if (Number.isInteger(n) && n >= -0x80000000 && n <= 0x7fffffff && C.wcCtlIn(37, [hd]) === true)
       throw dbErr('bad-arg', 'raw checkpoint/rotate/set-seg-format disallowed');
-    return await this._qExec(id, OP.MAINTAIN, snap);
+    return await this._qExec(id, OP.MAINTAIN, s);
   }
   async setSegFormat(id, fmt) {
+    // O(1) exact 1/2 (Number or bigint) check before any codec or handle work; never walks or coerces fmt.
     const nf = fmt === 1 || fmt === 1n ? 1 : (fmt === 2 || fmt === 2n ? 2 : 0);
-    if (nf !== 1 && nf !== 2) throw dbErr('bad-arg', `segFormat: ${String(fmt)}`);
+    if (nf === 0) throw dbErr('bad-arg', 'invalid segFormat');
     return await this._enqueue(id, async (db) => {
       if (db.sealed && nf === 2) throw dbErr('bad-arg', 'ADMS v2 on sealed');
       this._execEngine(db, OP.MAINTAIN, [30n, BigInt(nf), await this.adapter.sampleFreeSpace(true)]);
@@ -845,8 +833,8 @@ export class AlienDBWorkerHost {
       const freeB = await this.adapter.sampleFreeSpace(false), ckId = db.nextCkptId ?? 1n;
       const [segN, segB, tgtS, manGen, manB, regN, regB] = this._execEngine(db, OP.MAINTAIN, [1n, ckId, freeB]);
       db.nextCkptId = ckId + 1n;
-      const regOpt = typeof regN === 'string' && regN.length > 0 ? regN : null;
-      const cp = C.wcCtl(16, [manB, segN, regOpt, Boolean(db.sealed)]);
+      const regOpt = typeof regN === 'string' && regN ? regN : null;
+      const cp = C.wcCtl(16, [manB, segN, regOpt, db.sealed]);
       if (!cp || (regOpt && !cp.reg)) {
         await this._abandonCkpt(db, id, inc, segN, regOpt); throw dbErr('protocol-error', `missing ${segN}`);
       }
@@ -866,7 +854,7 @@ export class AlienDBWorkerHost {
       const obs = Array.isArray(pub[0]) ? pub[0] : [];
       const delB = await this._deleteObsoleteFiles(db.session, db.activeLogName, obs);
       if (obs.length > 0 || db.hasMoreObsolete)
-        this._tryDel(db, id, inc, OP.MAINTAIN, [5n, delB, Boolean(db.hasMoreObsolete)]);
+        this._tryDel(db, id, inc, OP.MAINTAIN, [5n, delB, db.hasMoreObsolete]);
       db.manifestGeneration = manGen;
       return { checkpointId: ckId, manifestGen: manGen, manifestGeneration: manGen, segmentName: segN,
         registerSegmentName: regOpt, obsoleteFiles: obs };
@@ -929,8 +917,8 @@ export class AlienDBWorkerHost {
       ([dirtyIds, poisoned, readOnly, rebuildFencePending]) => ({ dirtyIds, poisoned, readOnly, rebuildFencePending }));
   }
   async subscribe(id, spec, obs) {
-    const tids = spec.targetTableIds.map((t) => i61(t, 'tid'));
-    const sids = (spec.targetStructIds ?? []).map((s) => i61(s, 'sid'));
+    const tids = C.mapCap(spec.targetTableIds, (t) => i61(t, 'tid'));
+    const sids = C.mapCap(spec.targetStructIds ?? [], (s) => i61(s, 'sid'));
     return await this._qExec(id, OP.SUBSCRIBE, [tids, sids, encodeQuerySpec(spec.query)], ([subId, lsn, mv], db) => {
       const result = decodeQueryBody(mv); db.subscriptions.set(subId, obs);
       obs.emit({ type: 'initial', subscriptionId: subId, lsn, result }); return { subscriptionId: subId, lsn, result };
@@ -943,7 +931,7 @@ export class AlienDBWorkerHost {
     try { await this._qExec(id, OP.UNSUBSCRIBE, [sid]); } catch {}
   }
   async _notifyDirty(db, dirtyIds) {
-    if (!Array.isArray(dirtyIds) || !dirtyIds.length) return;
+    if (!Array.isArray(dirtyIds)) return;
     for (const sid of dirtyIds) {
       const obs = db.subscriptions.get(sid); if (!obs) continue;
       try {

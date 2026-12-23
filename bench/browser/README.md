@@ -32,8 +32,8 @@ Pinned 12-round interleaved benchmark suite (`192-vCPU AMD EPYC Genoa`, Linux x8
   - **Bun (JSC):** 26 us (flat)
   - **Node.js (V8):** 64 us (flat)
   - **Speedup:** **#1:** Full fidelity beats flat C11/Rust by **1.57x** (`7 vs 11 us`), Bun/Node by **3.71x-9.14x**
-- **AlienOS `os_ref` Reference-Model Tab Recycle** (20-domain `DRAIN_SLOT` vs OS proc/VM ctx):
-  - **AlienBrowser (`-O2`) idle-slot `os_ref` recycle (0 queued frames):** **8 us**
+- **AlienOS `os.ref` Reference-Model Tab Recycle** (20-domain `DRAIN_SLOT` vs OS proc/VM ctx):
+  - **AlienBrowser (`-O2`) idle-slot `os.ref` recycle (0 queued frames):** **8 us**
   - **AlienBrowser (`-O2`) loaded-queue drained recycle (2 queued outbound IPC frames on `ch-tab-0-svc` and `ch-tab-0-comp`):** **74 us** (improved from `184 -> 91 -> 74 us` while preserving full `ipc_recv`, `mem_unmap`, and crash/recovery/respawn)
   - **Reference OS process / VM context baselines:** Bun (JSC) `118 us` (`vm`), C11 (`-O3`) `120 us` (`fork`), Node.js (V8) `484 us` (`vm`), Rust (`-O3`) `494 us` (`Command`)
   - **Scope note:** C11/Rust/Bun/Node baselines measure OS process or VM teardown rather than in-process reference-kernel slots, so no cross-paradigm speedup ratio is claimed

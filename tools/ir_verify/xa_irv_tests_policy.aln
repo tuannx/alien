@@ -346,6 +346,389 @@
                 (list 73 7 0 5) (list 1 4 5) (list 19 5) (list 21)))
         "frame-derived address escapes through a memory store"))))
 
+;; Build `n` adverse-order (caller before callee) MIR `fents` + `mir-nhr` + `icache` for direct `xav-amir-compute-ipra` testing.
+(def- xav-unit-ipra-fents ((i i64) (n i64) (treg i64) (fents list) (nhr xai-str-int-map) (ic map))
+  (if (fx>= i n)
+    (values (reverse fents) nhr ic)
+    (let* ((nm (cat "xfn:uch_" (str i)))
+           (ins (if (fx< i (fx- n 1))
+                  (list (list 0 nm) '(12 4 8) '(168 0 0) (list 9 (cat "xfn:uch_" (str (fx+ i 1)))) '(11 4 8) '(21))
+                  (list (list 0 nm) (list 4 treg 42) '(4 0 1) '(21))))
+           (fe (list nm 0 0 t ins nil))
+           (ix (list nil nil nil nil (put (map) nm 0))))
+      (xav-unit-ipra-fents (fx+ i 1) n treg (cons fe fents) (put nhr nm 1) (put ic nm ix)))))
+
+;; Insert or overwrite `n` deep `'clob` slots at `base - step * i` into `rs`.
+(def- xav-unit-clob-fill ((i i64) (n i64) (base i64) (step i64) val (rs xai-rslots-map)) -> xai-rslots-map
+  (if (fx>= i n)
+    rs
+    (xav-unit-clob-fill (fx+ i 1) n base step val (xav-rs-put rs (fx- base (fx* i step)) val))))
+
+;; Deterministic LCG step for unit differential testing (31-bit non-negative fixnum).
+(def- xav-unit-lcg ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+;; Exact reference lattice join of two plain `(map i64 any)` rslots models.
+(def- xav-unit-model-merge ((ma map) (mb map)) -> map
+  (let ((m1 (map-fold (lambda ((acc map) (k i64) va) -> map
+                        (let ((v (xav-rslots-merge-val va (get-or mb k nil))))
+                          (if (null v) acc (put acc k v))))
+              (map) ma)))
+    (map-fold (lambda ((acc map) (k i64) vb) -> map
+                (if (has ma k)
+                  acc
+                  (let ((v (xav-rslots-merge-val nil vb)))
+                    (if (null v) acc (put acc k v)))))
+      m1 mb)))
+
+;; Exact reference equality of two plain `(map i64 any)` rslots models.
+(def- xav-unit-model-eq-p ((ma map) (mb map)) -> bool
+  (and (fx= (map-len ma) (map-len mb))
+       (map-fold (lambda ((ok bool) (k i64) va) -> bool (and ok (has mb k) (eq va (get mb k)))) t ma)))
+
+;; Exact reference range-hit check for `'clob` slots overlapping `[roff, roff + w)` (`w >= 1`).
+(def- xav-unit-model-clob-p ((m map) (roff i64) (w i64)) -> bool
+  (let ((lo (fxand roff -8)) (hi (fx+ roff w)))
+    (if (fx>= lo hi)
+      nil
+      (let ((hi-slot (fxand (fx- hi 1) -8)))
+        (map-fold (lambda ((hit bool) (k i64) v) -> bool
+                    (or hit (and (eq v 'clob) (fx= (fxand k 7) 0) (fx>= k lo) (fx<= k hi-slot))))
+          nil m)))))
+
+;; Check all set bits of chunk `(ck, mask)` against reference model `m`, returning `(values ok bit-count)`.
+(def- xav-unit-cavl-mask-ok ((ck i64) (mask i64) (b i64) (cnt i64) (m map)) -> (values bool i64)
+  (cond
+    ((fx>= b 32) (values t cnt))
+    ((fx= (fxand mask (fxshl 1 b)) 0)
+     (xav-unit-cavl-mask-ok ck mask (fx+ b 1) cnt m))
+    (t
+     (let ((off (fx+ (fxshl ck 8) (fxshl b 3))))
+       (if (and (eq (get-or m off nil) 'clob) (not (and (fx<= off -16) (fx>= off -312))))
+         (xav-unit-cavl-mask-ok ck mask (fx+ b 1) (fx+ cnt 1) m)
+         (values nil 0))))))
+
+;; Verify every bit in `cavl` subtree `nd` is a deep `'clob` in `m`, returning `(values ok total-bits)`.
+(def- xav-unit-cavl-bits-ok (nd (m map)) -> (values bool i64)
+  (if (null nd)
+    (values t 0)
+    (bind (okl cl) (xav-unit-cavl-bits-ok (at nd 3) m)
+      (if (not okl)
+        (values nil 0)
+        (bind (okm cm) (xav-unit-cavl-mask-ok (at nd 0) (at nd 1) 0 0 m)
+          (if (not okm)
+            (values nil 0)
+            (bind (okr cr) (xav-unit-cavl-bits-ok (at nd 4) m)
+              (values okr (fx+ cl (fx+ cm cr))))))))))
+
+;; Verify `rs` against reference model `m`: AVL invariants on `cavl` and `oavl`, exact key/value & bit-set
+;; equality, and 6 boundary-stressing `xav-amir-clob-range-fast-p` queries.
+(def- xav-unit-rs-check-model ((rs xai-rslots-map) (m map) (seed i64)) -> (values bool i64)
+  (let* ((tr (xav-rs-cavl rs))
+         (oa (if (or (numberp rs) (null (cdr (cdr rs)))) nil (car (cdr (cdr rs))))))
+    (bind (okc _hc _nc) (xav-rs-cavl-check tr nil 0 nil 0)
+      (bind (oko _ho no) (xav-rs-oavl-check oa nil 0 nil 0)
+        (bind (okb cb) (xav-unit-cavl-bits-ok tr m)
+          (let ((m-ok (map-fold (lambda ((ok bool) (k i64) v) -> bool (and ok (eq (xav-rs-get rs k) v))) t m))
+                (m-dc (map-fold (lambda ((c i64) (k i64) v) -> i64
+                                  (if (and (eq v 'clob) (fx= (fxand k 7) 0) (not (and (fx<= k -16) (fx>= k -312))))
+                                    (fx+ c 1) c))
+                        0 m))
+                (m-ov (map-fold (lambda ((c i64) (k i64) v) -> i64
+                                  (if (and (fx>= (xav-rs-enc v) 0) (fx= (fxand k 7) 0) (fx<= k -16) (fx>= k -312))
+                                    c (fx+ c 1)))
+                        0 m)))
+            (if (not (and okc oko okb m-ok (fx= cb m-dc) (fx= no m-ov)))
+              (values nil seed)
+              (xav-unit-rs-check-queries rs m 0 6 seed))))))))
+
+;; Run `n` deterministic range queries (including chunk-boundary `clo`/`chi` misses) comparing fast vs model.
+(def- xav-unit-rs-check-queries ((rs xai-rslots-map) (m map) (q i64) (n i64) (seed i64)) -> (values bool i64)
+  (if (fx>= q n)
+    (values t seed)
+    (let* ((s1 (xav-unit-lcg seed))
+           (s2 (xav-unit-lcg s1))
+           (roff (fx- -16 (fx* (mod s1 320) 8)))
+           (w (case (mod s2 6) (0 1) (1 8) (2 64) (3 512) (4 2048) (else 8192))))
+      (if (eq (xav-amir-clob-range-fast-p rs roff w) (xav-unit-model-clob-p m roff w))
+        (xav-unit-rs-check-queries rs m (fx+ q 1) n s2)
+        (values nil s2)))))
+
+;; Pick one tag from the full 9-tag lattice (biased toward `'clob` and deletions to maximize AVL churn).
+(def- xav-unit-pick-tag ((r i64))
+  (case (mod r 12)
+    ((0 1 2 3) 'clob)
+    ((4 5) nil)
+    (6 t)
+    (7 'adr)
+    (8 'fx)
+    (9 'alloc)
+    (10 'uninit)
+    (else 'nfx)))
+
+;; Pick one offset covering shallow packed, dense deep, multi-chunk sparse, chunk boundaries, and unaligned slots.
+(def- xav-unit-pick-off ((r i64)) -> i64
+  (let ((k (mod r 10)))
+    (cond
+      ((fx< k 2) (fx- -16 (fx* (mod (fxshr r 4) 38) 8)))
+      ((fx< k 5) (fx- -320 (fx* (mod (fxshr r 4) 48) 8)))
+      ((fx< k 8) (fx- -320 (fx* (mod (fxshr r 4) 16) 256)))
+      ((fx= k 8) (fx- -512 (fx* (mod (fxshr r 4) 8) 256)))
+      (t (fx- -323 (fx* (mod (fxshr r 4) 16) 8))))))
+
+;; Run `limit` deterministic randomized differential steps (put/del/merge/drop-fx/eq) across a 4-snapshot pool.
+(def- xav-unit-cavl-diff-loop ((i i64) (limit i64) (seed i64) (pool vec)) -> bool
+  (if (fx>= i limit)
+    t
+    (let* ((s1 (xav-unit-lcg seed))
+           (s2 (xav-unit-lcg s1))
+           (s3 (xav-unit-lcg s2))
+           (slot (mod s1 4))
+           (ent (at pool slot))
+           (rs (car ent))
+           (md (cdr ent))
+           (op (mod s2 10)))
+      (cond
+        ((fx< op 6)
+         (let* ((off (xav-unit-pick-off s3))
+                (val (xav-unit-pick-tag (fxshr s3 12)))
+                (nrs (xav-rs-put rs off val))
+                (nmd (if (null val) (del md off) (put md off val))))
+           (bind (ok s4) (xav-unit-rs-check-model nrs nmd s3)
+             (and ok (xav-unit-cavl-diff-loop (fx+ i 1) limit s4 (put pool slot (cons nrs nmd)))))))
+        ((fx< op 9)
+         (let* ((other (at pool (mod s3 4)))
+                (rsb (if (fx= op 8) 0 (car other)))
+                (mdb (if (fx= op 8) (map) (cdr other)))
+                (swap-p (fx= (fxand s3 16) 0))
+                (ra (if swap-p rsb rs)) (ma (if swap-p mdb md))
+                (rb (if swap-p rs rsb)) (mb (if swap-p md mdb))
+                (eq-ok (eq (xav-rslots-eq-p ra rb) (xav-unit-model-eq-p ma mb)))
+                (nrs (xav-rslots-merge ra rb))
+                (nmd (xav-unit-model-merge ma mb)))
+           (bind (ok s4) (xav-unit-rs-check-model nrs nmd s3)
+             (and eq-ok ok (xav-unit-cavl-diff-loop (fx+ i 1) limit s4 (put pool slot (cons nrs nmd)))))))
+        (t
+         (let* ((nrs (xav-rslots-drop-fx rs))
+                (nmd (map-fold (lambda ((acc map) (k i64) v) -> map (if (eq v 'fx) (del acc k) acc)) md md)))
+           (bind (ok s4) (xav-unit-rs-check-model nrs nmd s3)
+             (and ok (xav-unit-cavl-diff-loop (fx+ i 1) limit s4 (put pool slot (cons nrs nmd)))))))))))
+
+;; Targeted deterministic AVL edge cases (Opus R4 M1: ma/mh clo/chi boundary misses, mg null-left delete,
+;; mb two-child delete, md unequal-height union both orders, mk empty-left/empty-right merge) + 320-step fuzz.
+(def- xav-unit-cavl-diff-test () -> (values bool any)
+  (let* ((rs-ma (xav-rs-put (xav-rs-put (xav-rs-put 0 -1016 'clob) -1104 'clob) -760 'clob))
+         (rs-mh (xav-rs-put (xav-rs-put (xav-rs-put 0 -760 'clob) -1104 'clob) -504 'clob))
+         (rs-mg (xav-rs-put (xav-rs-put (xav-rs-put 0 -1304 'clob) -760 'clob) -1304 t))
+         (rs-mb0 (xav-rs-put (xav-rs-put (xav-rs-put (xav-rs-put 0 -1016 'clob) -1304 'clob) -760 'clob) -504 'clob))
+         (rs-mb1 (xav-rs-put rs-mb0 -1016 t))
+         (rs-mb2 (xav-rs-put rs-mb1 -760 t))
+         (rs-mk-l (xav-rslots-merge 0 (xav-rs-put 0 -760 'clob)))
+         (rs-mk-r (xav-rslots-merge (xav-rs-put 0 -760 'clob) 0))
+         (rs-md-a (xav-rslots-merge (xav-rs-put 0 -1304 'clob) (xav-rs-put 0 -760 'clob)))
+         (rs-md-b (xav-rslots-merge (xav-rs-put 0 -760 'clob) (xav-rs-put 0 -1304 'clob))))
+    (bind (ok-mb1 _h1 n-mb1) (xav-rs-cavl-check (xav-rs-cavl rs-mb1) nil 0 nil 0)
+      (bind (ok-mb2 _h2 n-mb2) (xav-rs-cavl-check (xav-rs-cavl rs-mb2) nil 0 nil 0)
+        (cond
+          ((not (and (xav-amir-clob-range-fast-p rs-ma -1000 519)
+                     (not (xav-amir-clob-range-fast-p (xav-rs-put rs-ma -760 nil) -1000 519))
+                     (xav-amir-clob-range-fast-p rs-mh -1280 519)
+                     (not (xav-amir-clob-range-fast-p (xav-rs-put rs-mh -1104 nil) -1280 519))
+                     (xav-amir-clob-range-fast-p rs-mg -1000 519)
+                     ok-mb1 (fx= n-mb1 3) ok-mb2 (fx= n-mb2 2)
+                     (not (xav-amir-clob-range-fast-p rs-mb2 -1000 488))
+                     (xav-amir-clob-range-fast-p rs-mk-l -1000 519)
+                     (xav-amir-clob-range-fast-p rs-mk-r -1000 519)
+                     (xav-amir-clob-range-fast-p rs-md-a -1000 519)
+                     (xav-amir-clob-range-fast-p rs-md-b -1000 519)))
+           (values nil "cavl unit failed: targeted ma/mh/mg/mb/md/mk invariant mismatch"))
+          ((not (xav-unit-cavl-diff-loop 0 320 987654321
+                  (vec (cons 0 (map)) (cons 0 (map)) (cons 0 (map)) (cons 0 (map)))))
+           (values nil "cavl unit failed: 320-step randomized differential mismatch"))
+          (t (values t nil)))))))
+
+;; Build `n` sparse deep `'clob` slots at `base - step * i` using `xav-rs-ov-put-clob-s`, returning `(values ov steps)`.
+(def- xav-unit-ov-fill-counted ((i i64) (n i64) (base i64) (step i64) (ov xai-rslots-ov) (steps i64))
+  -> (values xai-rslots-ov i64)
+  (if (fx>= i n)
+    (values ov steps)
+    (bind (nov s1) (xav-rs-ov-put-clob-s ov (fx- base (fx* i step)) nil 'clob steps)
+      (xav-unit-ov-fill-counted (fx+ i 1) n base step nov s1))))
+
+;; Pin Opus R6 M1: unit-level exactness for all 9 non-equivalent AVL/eq/split/join2/bad-p survivors
+;; (E13/E29 fringe equal-key left subtree, E18 null right stack, E25 null-vs-non-null ov, E09 pair key,
+;; ms_split_gt_droplt cavl split right part, O24 oavl join2 null-left, O14 bad-p direction, O15 'uninit bound).
+(def- xav-unit-avl-r6-pins-test () -> (values bool any)
+  (let* ((p1a (xav-rs-put (xav-rs-put 0 -320 'clob) -328 'clob))
+         (p1b (xav-rslots-merge p1a (xav-rs-put p1a -344 'clob)))
+         (p2a (xav-rs-put (xav-rs-put (xav-rs-put (xav-rs-put 0 -440 t) -432 'clob) -456 t) -448 'fx))
+         (p2b (xav-rs-del p2a -432))
+         (p3a (xav-rs-put 0 -168 t))
+         (p3b (xav-rs-put p3a -400 'clob))
+         (p4a (xav-rs-put 0 -400 'clob))
+         (p4b (xav-rs-put 0 -408 'clob))
+         (p5a (xav-rs-put 0 -832 'clob))
+         (p5b (xav-rs-put (xav-rs-put (xav-rs-put p5a -1856 'clob) -1600 'clob) -1344 'clob))
+         (p5m (xav-rslots-merge p5a p5b))
+         (p6b (xav-rs-put 0 -392 t))
+         (p6m (xav-rslots-merge (xav-rs-put (xav-rs-put 0 -400 'fx) -392 t) p6b))
+         (p7 (xav-rs-put (xav-rs-put (xav-rs-put 0 -1000 'nfx) -1008 'nfx) -400 t))
+         (ov7 (cdr (cdr p7)))
+         (p8 (xav-rs-put (xav-rs-put 0 -400 'uninit) -1000 'nfx))
+         (ov8 (cdr (cdr p8))))
+    (if (and (not (xav-rslots-eq-p p1a p1b)) (not (xav-rslots-eq-p p1b p1a))
+             (not (xav-rslots-eq-p p2a p2b)) (not (xav-rslots-eq-p p2b p2a))
+             (not (xav-rslots-eq-p p3a p3b)) (not (xav-rslots-eq-p p3b p3a))
+             (not (xav-rslots-eq-p p4a p4b)) (not (xav-rslots-eq-p p4b p4a))
+             (xav-amir-clob-range-fast-p p5m -1856 8) (xav-amir-clob-range-fast-p p5m -1600 8)
+             (xav-amir-clob-range-fast-p p5m -1344 8) (xav-amir-clob-range-fast-p p5m -832 8)
+             (eq (xav-rs-get p6m -392) t) (null (xav-rs-get p6m -400))
+             (xav-rs-ov-bad-p ov7 0 60) (not (xav-rs-ov-bad-p ov7 0 40))
+             (xav-rs-ov-bad-p ov8 49 60) (not (xav-rs-ov-bad-p ov8 48 60)))
+      (values t nil)
+      (values nil "avl unit failed: Opus R6 eq/split/join2/bad-p pins"))))
+
+;; Deterministic Sol R5 M2 regression: post-join overflow equality on opposite-side edits in a 16,384-slot shared AVL tree
+;; stays strictly O(log M) (<= 96 visits, killing O(log^2 M) spine re-walks and wrong-direction fringe unfolds) for
+;; aligned-root unequal, left-identical/right-diff, equal-both-sides, and rotated-root (fringe fallback) comparisons.
+(def- xav-unit-oavl-opp-eq-test ((rs-big xai-rslots-map)) -> (values bool any)
+  (let* ((oa (car (cdr (cdr rs-big))))
+         (rk (at oa 0))
+         (k-lo (fx- rk 256))
+         (k-hi -320)
+         (rs-base (xav-rs-put (xav-rs-put rs-big k-lo t) k-hi t))
+         (rs-opp2 (xav-rs-put (xav-rs-put rs-base k-lo 'clob) k-hi 'clob))
+         (rs-opp-r (xav-rs-put (xav-rs-put (xav-rs-put rs-big k-lo 'adr) k-lo 'clob) k-hi 'adr))
+         (rs-eq2 (xav-rs-put rs-opp-r k-hi 'clob))
+         (rs-rot (xav-rs-put (xav-rs-put rs-big rk nil) rk 'clob))
+         (rs-rot-d (xav-rs-put rs-rot k-hi 'adr)))
+    (bind (m-opp s-mopp) (xav-rslots-merge-counted rs-base rs-opp2)
+      (let ((oa-b (car (cdr (cdr rs-base))))
+            (oa-m (car (cdr (cdr m-opp))))
+            (oa-or (car (cdr (cdr rs-opp-r))))
+            (oa-e2 (car (cdr (cdr rs-eq2))))
+            (oa-rot (car (cdr (cdr rs-rot)))))
+        (bind (eq1 s1) (xav-rslots-eq-p-counted rs-base m-opp)
+          (bind (eq1r s1r) (xav-rslots-eq-p-counted m-opp rs-base)
+            (bind (eq2 s2) (xav-rslots-eq-p-counted rs-big rs-opp-r)
+              (bind (eq3 s3) (xav-rslots-eq-p-counted rs-big rs-eq2)
+                (bind (eq4 s4) (xav-rslots-eq-p-counted rs-big rs-rot)
+                  (bind (eq5 s5) (xav-rslots-eq-p-counted rs-big rs-rot-d)
+                    (if (and (fx<= s-mopp 160)
+                             (not (eq (at oa-m 3) (at oa-b 3))) (not (eq (at oa-m 4) (at oa-b 4)))
+                             (not (eq (at oa-or 3) (at oa 3))) (not (eq (at oa-or 4) (at oa 4)))
+                             (not (eq (at oa-e2 3) (at oa 3))) (not (eq (at oa-e2 4) (at oa 4)))
+                             (not (fx= (at oa-rot 0) rk))
+                             (not eq1) (fx> s1 0) (fx<= s1 96)
+                             (not eq1r) (fx> s1r 0) (fx<= s1r 96)
+                             (not eq2) (fx<= s2 96)
+                             eq3 (fx<= s3 96)
+                             eq4 (fx<= s4 96)
+                             (not eq5) (fx<= s5 96))
+                      (xav-unit-avl-r6-pins-test)
+                      (values nil (cat "oavl opposite-side eq scaling failed: s-mopp=" (str s-mopp)
+                                       " s1=" (str s1) " s1r=" (str s1r) " s2=" (str s2)
+                                       " s3=" (str s3) " s4=" (str s4) " s5=" (str s5))))))))))))))
+
+;; Deterministic Sol R4 M1 + Sol R5 M2 + Opus R4 LOW-1 scaling test:
+;;   1) Inserting M=16,384 sparse deep-'clob slots takes O(M log M) AVL visits (kills quadratic rebuild `mq`).
+;;   2) Joining two 16,384-slot persistent states differing in 1 bit (no rotation), 1 new chunk (rotation),
+;;      or 1 cleared bit (subset -> `eq`) takes strictly O(log M) visits (<= 200 vs >= 16,384).
+;;   3) Post-join overflow equality on opposite-side edits stays strictly O(log M) (<= 96 visits).
+(def- xav-unit-clob-scaling-test () -> (values bool any)
+  (bind (ov-big ins-steps) (xav-unit-ov-fill-counted 0 16384 -320 256 nil 0)
+    (let* ((rs-big (cons 0 (cons 0 ov-big)))
+           (rs-d1 (xav-rs-put rs-big -2097464 'clob))
+           (rs-d2 (xav-rs-put rs-big -8000000 'clob))
+           (rs-d3 (xav-rs-put rs-big -1048896 t))
+           (tr-big (xav-rs-cavl rs-big))
+           (tr-d1 (xav-rs-cavl rs-d1)))
+      (bind (okc hc nc) (xav-rs-cavl-check tr-big nil 0 nil 0)
+        (bind (oko ho no) (xav-rs-oavl-check (car ov-big) nil 0 nil 0)
+          (bind (m1 s1) (xav-rslots-merge-counted rs-big rs-d1)
+            (bind (m2 s2) (xav-rslots-merge-counted rs-big rs-d2)
+              (bind (m3 s3) (xav-rslots-merge-counted rs-big rs-d3)
+                (bind (u1 su1) (xav-rs-cavl-union-s tr-big tr-d1 0)
+                  (bind (u1r su1r) (xav-rs-cavl-union-s tr-d1 tr-big 0)
+                    (bind (okm1 _hm1 nm1) (xav-rs-cavl-check (xav-rs-cavl m1) nil 0 nil 0)
+                      (bind (okm2 _hm2 nm2) (xav-rs-cavl-check (xav-rs-cavl m2) nil 0 nil 0)
+                        (cond
+                          ((not (and okc oko (fx= nc 16384) (fx= no 16384) (fx<= hc 17) (fx<= ho 17)
+                                     (fx<= ins-steps 700000)))
+                           (values nil (cat "clob scaling failed: 16384-slot sparse insert steps=" (str ins-steps))))
+                          ((not (and okm1 (fx= nm1 16384) okm2 (fx= nm2 16385)
+                                     (fx<= s1 160) (fx<= s2 200) (fx<= s3 160)
+                                     (fx<= su1 80) (fx<= su1r 80) (eq u1r tr-d1) (not (null u1))
+                                     (eq m3 rs-big)
+                                     (xav-amir-clob-range-fast-p m1 -2097464 8)
+                                     (not (xav-amir-clob-range-fast-p rs-big -2097464 8))
+                                     (xav-amir-clob-range-fast-p m2 -8000000 8)
+                                     (not (xav-amir-clob-range-fast-p rs-big -8000000 8))))
+                           (values nil (cat "clob join scaling failed: s1=" (str s1) " s2=" (str s2) " s3=" (str s3) " su1=" (str su1))))
+                          (t (xav-unit-oavl-opp-eq-test rs-big)))))))))))))))
+
+;; Unit pins for Opus/Sol R3-R5 (O(log M) 256B-chunk AVL deep-`'clob` insert/delete/merge/query + O(d log M)
+;; 16,384-slot persistent join + randomized differential + O(V + E) `xav-amir-compute-ipra` default/budget edge visits).
+(def- xav-run-clob-ipra-unit-tests ()
+  (let* ((rs0 (xav-rs-put (xav-rs-put (xav-rs-put 0 -16 'clob) -168 'clob) -400 'clob))
+         (rs1 (xav-rs-put (xav-rs-put rs0 -66008 'clob) -33000 'clob))
+         (rsm (xav-rslots-merge (xav-rs-put 0 -400 'clob) (xav-rs-put 0 -33000 'clob)))
+         (rsm-rev (xav-rslots-merge (xav-rs-put 0 -33000 'clob) (xav-rs-put 0 -400 'clob)))
+         (rsd (xav-rs-put rs1 -400 t))
+         (rs-dense (xav-unit-clob-fill 0 2048 -320 8 'clob 0))
+         (rs-both (xav-unit-clob-fill 0 1024 -32768 256 'clob rs-dense))
+         (rs-half (xav-unit-clob-fill 0 2048 -320 8 t rs-both))
+         (rs-clr (xav-unit-clob-fill 0 1024 -32768 256 nil rs-half))
+         (tr-both (xav-rs-cavl rs-both))
+         (tr-half (xav-rs-cavl rs-half))
+         (tr-clr (xav-rs-cavl rs-clr)))
+    (bind (ok-b h-b n-b) (xav-rs-cavl-check tr-both nil 0 nil 0)
+      (bind (ok-h h-h n-h) (xav-rs-cavl-check tr-half nil 0 nil 0)
+        (bind (f500 nhr500 ic500) (xav-unit-ipra-fents 0 500 8 nil (map) (map))
+          (bind (res500 ev-bud) (xav-amir-compute-ipra-counted f500 nhr500 ic500 1005)
+            (bind (res-short ev-short) (xav-amir-compute-ipra-counted f500 nhr500 ic500 400)
+              (bind (r500 ev-def) (xav-amir-compute-ipra-counted f500 nhr500 ic500 -1)
+                (cond
+                  ((not (and (xav-amir-clob-range-fast-p rs0 -16 8)
+                             (not (xav-amir-clob-range-fast-p rs0 -24 8))
+                             (xav-amir-clob-range-fast-p rs0 -168 1)
+                             (xav-amir-clob-range-fast-p rs0 -161 1)
+                             (not (xav-amir-clob-range-fast-p rs0 -176 8))
+                             (not (xav-amir-clob-range-fast-p rs0 -160 8))
+                             (xav-amir-clob-range-fast-p rs0 -400 8)
+                             (xav-amir-clob-range-fast-p rs0 -393 1)
+                             (not (xav-amir-clob-range-fast-p rs0 -408 8))
+                             (not (xav-amir-clob-range-fast-p rs0 -392 8))))
+                   (values nil "clob-range unit failed: w0/w1/ov boundary mismatch"))
+                  ((not (and (not (xav-amir-clob-range-fast-p rsd -400 8))
+                             (xav-rslots-eq-p rsm (xav-rslots-merge rsm rsm))
+                             (xav-rslots-eq-p rsm rsm-rev)
+                             (xav-amir-clob-range-fast-p rs1 -66000 65536)
+                             (not (xav-amir-clob-range-fast-p (xav-rs-put rs1 -33000 t) -66000 65536))
+                             (not (xav-amir-clob-range-fast-p (xav-rs-put 0 -66008 'clob) -66000 65536))
+                             (null (xav-rs-get rs1 1))))
+                   (values nil "clob-range unit failed: AVL deep-'clob index / 64 KiB sparse span mismatch"))
+                  ((not (and ok-b (fx<= h-b 14) (fx= n-b 1089)
+                             ok-h (fx<= h-h 14) (fx= n-h 1024) (null tr-clr)
+                             (xav-amir-clob-range-fast-p rs-both -16696 8)
+                             (not (xav-amir-clob-range-fast-p rs-both -32760 16056))
+                             (xav-amir-clob-range-fast-p rs-both -294656 8)
+                             (xav-amir-clob-range-fast-p rs-both -8000000 8000000)
+                             (not (xav-amir-clob-range-fast-p rs-half -16696 16384))
+                             (not (xav-amir-clob-range-fast-p rs-clr -8000000 8000000))))
+                   (values nil "clob-range unit failed: 3072-slot AVL height/delete/8MiB-span invariant mismatch"))
+                  ((not (and (fx= (map-len res500) 500) (fx= (get-or res500 "xfn:uch_0" 0) 65793)
+                             (fx= (get-or res500 "xfn:uch_250" 0) 65793) (fx= (get-or res500 "xfn:uch_499" 0) 257)
+                             (fx<= ev-bud 1005) (fx> ev-short 400) (fx= (map-len res-short) 0)
+                             (fx= (map-len r500) 500) (fx= (get-or r500 "xfn:uch_0" 0) 65793)
+                             (fx<= ev-def 1005)))
+                   (values nil "ipra-wl unit failed: 500-hop adverse-order compute-ipra default/budget edge-visit mismatch"))
+                  (t
+                   (bind (ok-diff err-diff) (xav-unit-cavl-diff-test)
+                     (if (not ok-diff)
+                       (values nil err-diff)
+                       (xav-unit-clob-scaling-test)))))))))))))
+
 ;; Unit checks for 19-lane bit-packed rslots (slots 18, 19, 37, 38, 39, unknown tag overflow, ov-merge)
 ;; and standalone `xav-amir-step-inst` call ubnd clearing.
 (def- xav-run-rslots-ubnd-unit-tests ((rt-a list))
@@ -404,7 +787,7 @@
          (values nil "rslots unit failed: unknown tag overflow or drop-fx mismatch"))
         ((not (and okc (fx= (at st-post 12) 0) (fx= (map-len (at st-post 11)) 0)))
          (values nil "ubnd unit failed: standalone xav-amir-step-inst did not clear rax ubnd on call"))
-        (t (values t nil))))))
+        (t (xav-run-clob-ipra-unit-tests))))))
 
 ;; Run all positive Phase V1 policy checks against Tier A and (where marked) Tier B tables.
 (def- xav-run-pol-pos-loop ((cases list) (rt-a list) (rt-b list) (cnt i64))
@@ -2270,7 +2653,11 @@
         (fr (12 4 32) (14 7 5 -32) (98 7 0 0) (163 6 6) (9 "rt_f16_widen_v") (14 7 5 -32) (98 7 0 0) (4 8 1) (1 6 8) (9 "rt_f16_widen_v")
          (4 0 7)))
       ("rsp-base-fma" "xfn_vscrp5" (fr (12 4 48) (14 7 4 0) (98 7 0 0) (98 7 16 0) (98 7 32 0) (9 "rt_fma_soft_v2f64") (4 0 7)))
-      ("f32-to-f16-dead-rsi" "xfn_vscrp6" (fr (4 7 7) (14 6 5 -16) (9 "rt_b_f32_to_f16_bits")))) nil))
+      ("f32-to-f16-dead-rsi" "xfn_vscrp6" (fr (4 7 7) (14 6 5 -16) (9 "rt_b_f32_to_f16_bits")))
+      ("fma-pa-pres-gprs" "xfn_vscrp7"
+        (fr1 (20 7) (4 0 7) (4 10 7) (4 11 7)
+             (9 "rt_fma_soft_f32_pa") (9 "rt_fma_soft_f64_pa") (9 "rt_fmsub_soft_f32_pa") (9 "rt_fmsub_soft_f64_pa")
+             (3 5 -16 10) (4 7 16) (9 "rt_alloc") (1 0 11)))) nil))
 
 ;; Negative cases for raw-pointer vector helpers (forged ptr, retaddr/GC/soffs/rsp overlap, uninit/fx output, OOB/TC
 ;; half selector, unframed CFI taint), returning pseudo-trap `rt_err_i64_msg`, and 3-arg `rt_b_f64_fma`/`rt_b_f32_fma`.

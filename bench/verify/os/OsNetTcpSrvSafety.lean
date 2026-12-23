@@ -2,7 +2,7 @@
 /-
   OsNetTcpSrvSafety: universal Lean 4 safety theorems NS1..NS8 for the zero-import
   AlienNet v3 scalar TCP server decision kernel
-  (lib/os_net_tcp_srv_access.aln -> bench/verify/os/OsNetTcpSrvExtracted.lean).
+  (lib/os/net_tcp_srv_access.aln -> bench/verify/os/OsNetTcpSrvExtracted.lean).
   Specification: docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Section 7.1.
   Init-only Lean 4, zero sorry, zero axiom, zero native_decide, 100% #print axioms audited.
 -/

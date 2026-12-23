@@ -1,6 +1,6 @@
 # Alien Fast GPU Inference by Default (`ml.fast_infer` & `ml.gpu_dsp`)
 
-Status: **Shipped / Archived Historical Design Record** (v16 approved after Round 15 under [`docs/design-review.md`](../../design-review.md) and landed on `main`; see live user documentation in [`docs/ml.md`](../../ml.md) and [`docs/ml-internals.md`](../../ml-internals.md)).
+Status: **Shipped / Archived Historical Design Record** (landed on `main`; see live user documentation in [`docs/ml.md`](../../ml.md) and [`docs/ml-internals.md`](../../ml-internals.md)).
 
 Scope: Opt-in Alien-ML Extension ([`lib/ml/`](../../../lib/ml/), [`ext/ml/`](../../../ext/ml/), [`bench/verify/ml/`](../../../bench/verify/ml/), [`tests/ml/`](../../../tests/ml/), `examples/ml/`, [`bench/ml/`](../../../bench/ml/)). Zero bytes added to core compiler (`src/xa_*.aln`), embedded stdlib, or default static ELF64 binaries.
 
@@ -72,7 +72,8 @@ Single startup probe using strictly lexicographic `(cc_major, cc_minor)` compari
 
 ### 4.2 Lean 4 Formal Proof & Wave-Split Executable C + Alien Proof-to-Code Bridge (`bench/verify/ml/FastGpuInferProofs.lean`)
 
-Init-only Lean 4.36.0 module (`>= 42` public theorems, `0 sorry`, wired into `Makefile` `verify-ml` and `make verify`) paired with fail-closed executable differential bridge `bench/verify/ml/run_fast_infer_bridge.aln` comparing Lean `#eval` tables directly against compiled C (`rt_arch_may_load`, `rt_plan_resolve_view`) and compiled `.aln` (`cuda_mem_slots`, `fast_infer_fuse`) plus a deliberate mismatch negative control and generation-keyed `mock_libcuda.c` runtime automaton conformance families A-F.
+Init-only Lean 4.36.0 module (`>= 42` public theorems, `0 sorry`, wired into `Makefile` `verify-ml` and `make verify`) paired with fail-closed executable differential bridge `bench/verify/ml/run_fast_infer_bridge.aln`.
+The bridge compares Lean `#eval` tables directly against compiled C (`rt_arch_may_load`, `rt_plan_resolve_view`) and compiled `.aln` (`cuda_mem_slots`, `fast_infer_fuse`), plus a deliberate mismatch negative control and generation-keyed `mock_libcuda.c` runtime automaton conformance families A-F.
 
 ### 4.3 Numerical Parity, Non-Vacuous 10-Profile Mock-CUDA, & Dedicated ML Sanitizer Gates
 
@@ -124,4 +125,4 @@ Verified modular `.o` translation unit builds (`ML_RT_PACK_PTX=0/1`, GCC + Clang
 
 ### Round 15 Settlement & Final Approval Decision (`v16`, per `docs/design-review.md` Section 2)
 
-Archived: 100% of Round 1 through Round 15 adversarial review findings (`v2` through `v16`) were folded into the final specification above and landed on `origin/main` (full round-by-round history preserved in git history prior to Wave D compaction).
+All review findings (`v2` through `v16`) are folded into the specification above; round-by-round history lives in git.

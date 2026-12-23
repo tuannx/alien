@@ -1,0 +1,992 @@
+;;; lib/os/fs_desktop.aln -- Pure kernel-side persistent AlienFS adapter for AlienOS Desktop Shell.
+;;;
+;;; Pure (--caps none --strict-types), <= 1,000 LOC, zero UI/display/image/font/net/crypto imports.
+;;; Owns a real FsStore (AOSB dual-mirror superblocks, AOSLOG1 records, 64-ary Merkle blobs,
+;;; os.fs_core CoW transactions/snapshots/rollbacks, and os.fs_query authorized inverted-index
+;;; queries) backing user_photos (Space 1, CLS-SENSITIVE), user_notes (Space 2, CLS-SENSITIVE),
+;;; and app_state (Space 3, CLS-SPACE-PRIVATE) on T3-Wasm and T3-HW.
+;;; Specification: docs/ALIEN-OS-DESKTOP-FS-SYNC-DESIGN.md Section 3.
+
+(module os.fs_desktop
+  (export
+    DESKTOP-FS-MIN-USABLE DESKTOP-FS-MAX-USABLE DESKTOP-FS-DEFAULT-USABLE
+    DESKTOP-FS-MAX-READ-BYTES DESKTOP-FS-MAX-PUT-BYTES DESKTOP-FS-SINKS
+    DesktopVal DvBool DvI64 DvStr DvList DvMap
+    DesktopLoadBuf make-desktoploadbuf desktoploadbuf-chunks desktoploadbuf-received
+    desktoploadbuf-expected-len desktoploadbuf-expected-sha256 desktoploadbuf-prev-boot-id
+    desktoploadbuf-fs-nonce desktoploadbuf-expected-uuid desktoploadbuf-force-ro-quar
+    desktoploadbuf-degraded-ro
+    DesktopFsState make-desktopfsstate desktopfsstate-p
+    desktopfsstate-store desktopfsstate-quarantine-sb desktopfsstate-be desktopfsstate-usable-bytes
+    desktopfsstate-store-uuid desktopfsstate-work-slots desktopfsstate-admin-slots
+    desktopfsstate-mount-phase desktopfsstate-quarantine-origin desktopfsstate-dirty
+    desktopfsstate-dirty-seq desktopfsstate-fence-seq desktopfsstate-last-persist-sha256
+    desktopfsstate-cold-reloaded desktopfsstate-replay-row desktopfsstate-load
+    desktopfsstate-load-expected-len desktopfsstate-load-received-bytes
+    DesktopFsOut make-desktopfsout desktopfsout-p
+    desktopfsout-state desktopfsout-ok desktopfsout-code desktopfsout-detail
+    desktopfsout-outcome-kind desktopfsout-media-changed desktopfsout-dirty desktopfsout-payload
+    DesktopObjProj make-desktopobjproj desktopobjproj-p
+    desktopobjproj-obj-id desktopobjproj-cid-hex desktopobjproj-policy-epoch desktopobjproj-type-bit
+    desktopobjproj-conf-cls desktopobjproj-allowed-sinks desktopobjproj-origin-foreign
+    desktopobjproj-owner-dom desktopobjproj-label desktopobjproj-meta-rev
+    DesktopCatalogProjection make-desktopcatalogprojection desktopcatalogprojection-p
+    desktopcatalogprojection-space1-revoked desktopcatalogprojection-files-slot-id
+    desktopcatalogprojection-files-slot-active desktopcatalogprojection-files-slot-epoch
+    desktopcatalogprojection-files-op-mask desktopcatalogprojection-files-sink-mask
+    desktopcatalogprojection-objects
+    os-fs-desktop-bytes-to-hex os-fs-desktop-hex-to-bytes os-fs-desktop-valid-hex-p
+    os-fs-desktop-valid-label-p os-fs-desktop-norm-err
+    os-fs-desktop-default-domains os-fs-desktop-boot-spaces os-fs-desktop-boot-grants
+    os-fs-desktop-new-awaiting os-fs-desktop-boot-fresh
+    os-fs-desktop-mount-media os-fs-desktop-mount-image
+    os-fs-desktop-load-begin os-fs-desktop-load-chunk os-fs-desktop-load-abort os-fs-desktop-load-mount
+    os-fs-desktop-image-bytes os-fs-desktop-export-meta
+    os-fs-desktop-mark-persisted os-fs-desktop-mark-quarantined-persisted
+    os-fs-desktop-mark-persist-uncertain os-fs-desktop-status os-fs-desktop-telemetry
+    os-fs-desktop-projection os-fs-desktop-work-slot os-fs-desktop-admin-slot
+    os-fs-desktop-query os-fs-desktop-read os-fs-desktop-put os-fs-desktop-rename
+    os-fs-desktop-tag os-fs-desktop-delete os-fs-desktop-snapshot os-fs-desktop-rollback
+    os-fs-desktop-compact os-fs-desktop-inspect-caps os-fs-desktop-revoke-slot
+    os-fs-desktop-revoke-space)
+
+  (import result :as res)
+  (import str :as s)
+  (import os.sys :as y)
+  (import os.access :as acc)
+  (import os.access_profiles :as prof)
+  (import os.fs_wire)
+  (import os.fs_log)
+  (import os.fs_store)
+  (import os.fs_core)
+  (import os.fs_query :as qry)
+
+  ;; Minimum supported desktop SimMedia image size (256 KiB).
+  (def DESKTOP-FS-MIN-USABLE () -> i64 262144)
+  ;; Maximum supported desktop SimMedia image size (1 MiB).
+  (def DESKTOP-FS-MAX-USABLE () -> i64 1048576)
+  ;; Default desktop SimMedia image size (256 KiB).
+  (def DESKTOP-FS-DEFAULT-USABLE () -> i64 262144)
+  ;; Maximum raw bytes returned by a single windowed afs_read call (192 KiB).
+  (def DESKTOP-FS-MAX-READ-BYTES () -> i64 196608)
+  ;; Maximum raw payload bytes accepted by a single afs_put call (64 KiB).
+  (def DESKTOP-FS-MAX-PUT-BYTES () -> i64 65536)
+  ;; Desktop Space sink ceiling: LOCAL(1) | UI-RENDER(2) | IPC-LOCAL(4), zero net/AI sinks.
+  (def DESKTOP-FS-SINKS () -> i64 7)
+
+  ;; Strictly-typed structured payload value for pure desktop FS responses (zero explicit any).
+  (data DesktopVal
+    (DvBool (v bool)) (DvI64 (v i64)) (DvStr (v str))
+    (DvList (v (list DesktopVal))) (DvMap (v (map str DesktopVal))))
+
+  ;; Chunked image upload staging buffer cleared unconditionally on mount, abort, or fence transitions.
+  (struct DesktopLoadBuf
+    (chunks (list str)) (received i64) (expected-len i64) (expected-sha256 str)
+    (prev-boot-id i64) (fs-nonce str) (expected-uuid str) (force-ro-quar bool) (degraded-ro bool))
+
+  ;; Immutable adapter state owned by desktop_wasm.aln under kernel map key "fs".
+  (struct DesktopFsState
+    (store (? FsStore)) (quarantine-sb (? Superblock)) (be FsBackend) (usable-bytes i64)
+    (store-uuid str) (work-slots (map str i64)) (admin-slots (map i64 i64))
+    (mount-phase str) (quarantine-origin str) (dirty bool) (dirty-seq i64) (fence-seq i64)
+    (last-persist-sha256 str) (cold-reloaded bool) (replay-row i64) (load DesktopLoadBuf))
+
+  ;; Unified operation return carrying updated DesktopFsState, normalized error, media_changed, and payload.
+  (struct DesktopFsOut
+    (state DesktopFsState) (ok bool) (code str) (detail str)
+    (outcome-kind i64) (media-changed bool) (dirty bool) (payload (map str DesktopVal)))
+
+  ;; Pure Space 1 object metadata projection for UiKernelState fs-catalog synchronization.
+  (struct DesktopObjProj
+    (obj-id i64) (cid-hex str) (policy-epoch i64) (type-bit i64) (conf-cls i64)
+    (allowed-sinks i64) (origin-foreign i64) (owner-dom i64) (label str) (meta-rev i64))
+
+  ;; Pure Space 1 catalog projection emitted without depending on os.ui_svc.
+  (struct DesktopCatalogProjection
+    (space1-revoked bool) (files-slot-id i64) (files-slot-active bool)
+    (files-slot-epoch i64) (files-op-mask i64) (files-sink-mask i64) (objects (list DesktopObjProj)))
+
+  ;; Insert an i64 DesktopVal entry into map m (factors out repeated DvI64 box + map-put in Wasm).
+  (def- pi ((m (map str DesktopVal)) (k str) (v i64)) -> (map str DesktopVal) (put m k (DvI64 v)))
+  ;; Insert a str DesktopVal entry into map m.
+  (def- ps ((m (map str DesktopVal)) (k str) (v str)) -> (map str DesktopVal) (put m k (DvStr v)))
+  ;; Insert a bool DesktopVal entry into map m.
+  (def- pb ((m (map str DesktopVal)) (k str) (v bool)) -> (map str DesktopVal) (put m k (DvBool v)))
+  ;; Empty inactive load staging buffer.
+  (def- empty-load-buf () -> DesktopLoadBuf (make-desktoploadbuf nil 0 0 "" 0 "" "" nil nil))
+  ;; Return active staged load expected length (0 when idle).
+  (def desktopfsstate-load-expected-len ((dfs DesktopFsState)) -> i64 (desktoploadbuf-expected-len (desktopfsstate-load dfs)))
+  ;; Return active staged load received bytes (0 when idle).
+  (def desktopfsstate-load-received-bytes ((dfs DesktopFsState)) -> i64 (desktoploadbuf-received (desktopfsstate-load dfs)))
+  ;; Encode nibble 0..15 to lowercase ASCII hex byte.
+  (def- hex-nib ((v i64)) -> i64 (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+  ;; Loop converting raw byte string into lowercase hex string.
+  (def- bytes-to-hex-loop ((b str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (let ((x (byte b i)))
+        (bytes-to-hex-loop b (fx+ i 1) n
+          (strbuf-push-byte! (strbuf-push-byte! sb (hex-nib (fxand (fxshr x 4) 15))) (hex-nib (fxand x 15)))))))
+  ;; Convert raw byte string to lowercase hex string.
+  (def os-fs-desktop-bytes-to-hex ((b str)) -> str (bytes-to-hex-loop b 0 (len b) (strbuf-new (fx* (len b) 2))))
+  ;; Decode one lowercase ASCII hex char to 0..15, or -1 if invalid.
+  (def- hex-val ((c i64)) -> i64
+    (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48)) ((and (fx>= c 97) (fx<= c 102)) (fx- c 87)) (t -1)))
+  ;; True when every character of s in [i, n) is lowercase hex.
+  (def- valid-hex-loop ((s str) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) t) ((fx< (hex-val (byte s i)) 0) nil) (t (valid-hex-loop s (fx+ i 1) n))))
+  ;; True when s has exact length exact-len (or any even length if exact-len < 0) of lowercase hex.
+  (def os-fs-desktop-valid-hex-p ((s str) (exact-len i64)) -> bool
+    (let ((n (len s))) (and (if (fx>= exact-len 0) (fx= n exact-len) (fx= (fxand n 1) 0)) (valid-hex-loop s 0 n))))
+  ;; Loop decoding even-length lowercase hex string into raw bytes.
+  (def- hex-to-bytes-loop ((hx str) (i i64) (n i64) (sb !strbuf)) -> (res/Result str str)
+    (if (fx>= i n) (res/Ok (strbuf-to-str sb))
+      (let ((hi (hex-val (byte hx i))) (lo (hex-val (byte hx (fx+ i 1)))))
+        (if (or (fx< hi 0) (fx< lo 0)) (res/Err "ERR_ARG: invalid lowercase hex")
+          (hex-to-bytes-loop hx (fx+ i 2) n (strbuf-push-byte! sb (fxor (fxshl hi 4) lo)))))))
+  ;; Decode an even-length lowercase hex string into raw bytes, failing ERR_ARG on bad input.
+  (def os-fs-desktop-hex-to-bytes ((hx str)) -> (res/Result str str)
+    (let ((n (len hx)))
+      (if (not (fx= (fxand n 1) 0)) (res/Err "ERR_ARG: hex length must be even")
+        (hex-to-bytes-loop hx 0 n (strbuf-new (fxshr n 1))))))
+  ;; True when s contains at least one byte differing from b0 in [i, n).
+  (def- distinct-byte-p ((s str) (b0 i64) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) nil) ((not (fx= (byte s i) b0)) t) (t (distinct-byte-p s b0 (fx+ i 1) n))))
+  ;; True when fs-nonce is >= 64 lowercase hex chars with at least 2 distinct characters.
+  (def- valid-fs-nonce-p ((s str)) -> bool
+    (let ((n (len s))) (and (fx>= n 64) (valid-hex-loop s 0 n) (distinct-byte-p s (byte s 0) 1 n))))
+  ;; True when usable-bytes is 4 KiB-aligned within [256 KiB, 1 MiB].
+  (def- valid-usable-p ((u i64)) -> bool
+    (and (fx>= u (DESKTOP-FS-MIN-USABLE)) (fx<= u (DESKTOP-FS-MAX-USABLE)) (fx= (fxmod u 4096) 0)))
+  ;; Stricter desktop filename validator: 1..256 printable ASCII bytes, zero '/', valid AlienFS label.
+  (def os-fs-desktop-valid-label-p ((lbl str)) -> bool
+    (and (fx>= (len lbl) 1) (fx<= (len lbl) 256) (fx< (string-find lbl "/" 0) 0) (os-fs-valid-label-p lbl)))
+  ;; Extract leading error code prefix before ':' and normalize to canonical os.sys error registry.
+  (def os-fs-desktop-norm-err ((raw str)) -> str
+    (let* ((ci (string-find raw ":" 0)) (tok (if (fx> ci 0) (sub raw 0 ci) raw))
+           (m (cond ((equal tok "ERR_NOT_FOUND") "ERR_ENOENT") ((equal tok "ERR_INVAL") "ERR_ARG") (t tok))))
+      (if (y/os-err-known-p m) m "ERR_STATE")))
+  ;; Build work-slot lookup key "dom:space_id".
+  (def- work-key ((dom i64) (sid i64)) -> str (cat (str dom) ":" (str sid)))
+  ;; Construct an error DesktopFsOut preserving state and reporting normalized error code.
+  (def- mk-err ((dfs DesktopFsState) (code str) (detail str) (okind i64) (mchg bool)) -> DesktopFsOut
+    (make-desktopfsout dfs nil (os-fs-desktop-norm-err code) detail okind mchg (desktopfsstate-dirty dfs) (map)))
+  ;; Shorthand for a clean non-media-mutating error DesktopFsOut.
+  (def- err-clean ((dfs DesktopFsState) (code str) (detail str)) -> DesktopFsOut
+    (mk-err dfs code detail (FS-OUTCOME-ERR-CLEAN) nil))
+  ;; Construct a success DesktopFsOut carrying strictly-typed payload map.
+  (def- mk-ok ((dfs DesktopFsState) (okind i64) (mchg bool) (pl (map str DesktopVal))) -> DesktopFsOut
+    (make-desktopfsout dfs t "OK" "" okind mchg (desktopfsstate-dirty dfs) pl))
+  ;; Update store, slots, mount-phase, quarantine-origin, dirty, dirty-seq, fence-seq, persist sha, and load on DesktopFsState.
+  (def- dfs-upd ((dfs DesktopFsState) (st (? FsStore)) (qsb (? Superblock))
+                 (ws (map str i64)) (as (map i64 i64)) (ph str) (qorig str)
+                 (dirty bool) (dseq i64) (fseq i64) (sha str) (lb DesktopLoadBuf)) -> DesktopFsState
+    (make-desktopfsstate st qsb (desktopfsstate-be dfs) (desktopfsstate-usable-bytes dfs)
+                         (desktopfsstate-store-uuid dfs) ws as ph qorig dirty dseq fseq sha
+                         (desktopfsstate-cold-reloaded dfs) (desktopfsstate-replay-row dfs) lb))
+  ;; Clear any staged chunked load buffer fields on DesktopFsState.
+  (def- dfs-clear-load ((dfs DesktopFsState)) -> DesktopFsState
+    (dfs-upd dfs (desktopfsstate-store dfs) (desktopfsstate-quarantine-sb dfs)
+             (desktopfsstate-work-slots dfs) (desktopfsstate-admin-slots dfs)
+             (desktopfsstate-mount-phase dfs) (desktopfsstate-quarantine-origin dfs)
+             (desktopfsstate-dirty dfs) (desktopfsstate-dirty-seq dfs) (desktopfsstate-fence-seq dfs)
+             (desktopfsstate-last-persist-sha256 dfs) (empty-load-buf)))
+
+  ;; Construct one clean desktop DomainState record (untrusted=nil, sinks=63).
+  (def- mk-dom ((id i64) (nm str)) -> acc/DomainState (acc/make-domainstate id nm 1 nil 0 0 63 0))
+
+  ;; Build default 7-domain desktop map (all untrusted=nil) for format and mount.
+  (def os-fs-desktop-default-domains () -> (map i64 acc/DomainState)
+    (let* ((d0 (put (put (put (put (map) 1 (mk-dom 1 "kernel")) 2 (mk-dom 2 "init")) 3 (mk-dom 3 "files")) 5 (mk-dom 5 "alien-browser"))))
+      (put (put (put d0 6 (mk-dom 6 "alien-pic")) 11 (mk-dom 11 "sec-inspector")) 14 (mk-dom 14 "display"))))
+
+  ;; Register all 7 desktop domains on a freshly formatted FsStore.
+  (def- register-desktop-domains ((st FsStore)) -> FsStore
+    (let* ((s1 (os-fs-register-domain st 1 "kernel" nil)) (s2 (os-fs-register-domain s1 2 "init" nil))
+           (s3 (os-fs-register-domain s2 3 "files" nil)) (s4 (os-fs-register-domain s3 5 "alien-browser" nil))
+           (s5 (os-fs-register-domain s4 6 "alien-pic" nil)) (s6 (os-fs-register-domain s5 11 "sec-inspector" nil)))
+      (os-fs-register-domain s6 14 "display" nil)))
+
+  ;; Unified declarative boot SpacePolicy list for Spaces 1..3 (Section 3.2).
+  (def os-fs-desktop-boot-spaces () -> (list prof/SpacePolicy)
+    (list (prof/make-spacepolicy 1 "user_photos" 3 3 nil nil 98304 49152 64 4096)
+          (prof/make-spacepolicy 2 "user_notes" 3 3 nil nil 49152 24576 64 4096)
+          (prof/make-spacepolicy 3 "app_state" 2 2 nil nil 49152 24576 64 4096)))
+
+  ;; Build one least-privilege desktop boot AppGrantSpec (sink_mask=7, max_cls=3).
+  (def- mk-grant ((nm str) (dom i64) (sid i64)) -> prof/AppGrantSpec
+    (prof/make-appgrantspec nm dom nil 0 sid 63 4095 7 7 3 0 ""))
+
+  ;; Unified least-privilege boot AppGrantSpec list (6 grants, sink_mask=7, max_cls=3).
+  (def os-fs-desktop-boot-grants () -> (list prof/AppGrantSpec)
+    (list (mk-grant "files" 3 1) (mk-grant "files" 3 2) (mk-grant "init" 2 3)
+          (mk-grant "kernel" 1 1) (mk-grant "kernel" 1 2) (mk-grant "kernel" 1 3)))
+
+  ;; Scan CapTable to index live work-slots and dom=1 admin-slots, skipping revoked or epoch-stale Spaces.
+  (def- index-slots-loop ((ks (list i64)) (ct (map i64 acc/CapRecord)) (sps (map i64 SpaceState))
+                           (ws (map str i64)) (as (map i64 i64))) -> (pair (map str i64) (map i64 i64))
+    (if (null ks) (cons ws as)
+      (let* ((sl (car ks)) (c (get ct sl)) (sid (acc/caprecord-space-id c))
+             (sp (if (has sps sid) (get sps sid) nil)))
+        (if (or (not (acc/caprecord-active c)) (not (fx= (acc/caprecord-cap-kind c) 0))
+                (null sp) (spacestate-op-revoked sp)
+                (not (fx= (acc/caprecord-obj-epoch c) (spacestate-obj-epoch sp))))
+          (index-slots-loop (cdr ks) ct sps ws as)
+          (let* ((dom (acc/caprecord-owner-dom c))
+                 (ws1 (if (or (and (fx= dom 3) (or (fx= sid 1) (fx= sid 2))) (and (fx= dom 2) (fx= sid 3)))
+                        (put ws (work-key dom sid) sl) ws))
+                 (as1 (if (fx= dom 1) (put as sid sl) as)))
+            (index-slots-loop (cdr ks) ct sps ws1 as1))))))
+
+  ;; Build (work-slots . admin-slots) from live FsStore CapTable without hardcoding slot IDs.
+  (def- index-store-slots ((st FsStore)) -> (pair (map str i64) (map i64 i64))
+    (let ((ct (fsstore-cap-table st))) (index-slots-loop (map-keys ct) ct (fsstore-spaces st) (map) (map))))
+
+  ;; Look up kernel-managed owner work slot for (dom, space-id), returning 0 if absent.
+  (def os-fs-desktop-work-slot ((dfs DesktopFsState) (dom i64) (sid i64)) -> i64
+    (let ((k (work-key dom sid)) (ws (desktopfsstate-work-slots dfs))) (if (has ws k) (get ws k) 0)))
+
+  ;; Look up kernel-managed dom=1 admin slot for space-id, returning 0 if absent.
+  (def os-fs-desktop-admin-slot ((dfs DesktopFsState) (sid i64)) -> i64
+    (let ((as (desktopfsstate-admin-slots dfs))) (if (has as sid) (get as sid) 0)))
+
+  ;; Verify that space map contains the exact 3-element key set {1, 2, 3}.
+  (def- exact-desktop-spaces-p ((sps (map i64 SpaceState))) -> bool
+    (and (fx= (len (map-keys sps)) 3) (has sps 1) (has sps 2) (has sps 3)))
+
+  ;; Verify every cap in ct targets a desktop Space in {1, 2, 3} with sink_mask == 7.
+  (def- desktop-caps-least-priv-p ((ks (list i64)) (ct (map i64 acc/CapRecord))) -> bool
+    (if (null ks) t
+      (let* ((c (get ct (car ks))) (sid (acc/caprecord-space-id c)))
+        (if (and (or (fx= sid 1) (fx= sid 2) (fx= sid 3)) (fx= (acc/caprecord-sink-mask c) (DESKTOP-FS-SINKS)))
+          (desktop-caps-least-priv-p (cdr ks) ct) nil))))
+
+  ;; Compare pre-call and post-call SimMedia to detect any durable media mutation regardless of outcome.
+  (def- media-changed-p ((st0 FsStore) (st1 FsStore)) -> bool
+    (let ((m0 (fsstore-media st0)) (m1 (fsstore-media st1)))
+      (or (not (fx= (simmedia-op-count m1) (simmedia-op-count m0)))
+          (not (fx= (superblock-sb-seq (fsstore-sb st1)) (superblock-sb-seq (fsstore-sb st0))))
+          (not (equal (simmedia-bytes m1) (simmedia-bytes m0))))))
+
+  ;; Refresh store and slot maps on DesktopFsState while preserving phase, dirty, fence, and load fields.
+  (def- dfs-refresh ((dfs DesktopFsState) (st1 FsStore)) -> DesktopFsState
+    (let ((sidx (index-store-slots st1)))
+      (dfs-upd dfs st1 nil (car sidx) (cdr sidx) (desktopfsstate-mount-phase dfs)
+               (desktopfsstate-quarantine-origin dfs) (desktopfsstate-dirty dfs)
+               (desktopfsstate-dirty-seq dfs) (desktopfsstate-fence-seq dfs)
+               (desktopfsstate-last-persist-sha256 dfs) (desktopfsstate-load dfs))))
+
+  ;; Apply mandatory FsOutcome install + media_changed + quarantine transition rule (Section 3.3).
+  (def- apply-fs-outcome ((dfs DesktopFsState) (st0 FsStore) (out FsOutcome) (pl (map str DesktopVal))) -> DesktopFsOut
+    (let* ((st1 (fsoutcome-store out)) (okind (fsoutcome-kind out)) (mchg (media-changed-p st0 st1))
+           (dseq1 (if mchg (fx+ (desktopfsstate-dirty-seq dfs) 1) (desktopfsstate-dirty-seq dfs)))
+           (dirty1 (or (desktopfsstate-dirty dfs) mchg))
+           (q-now (or (fx= okind (FS-OUTCOME-INDETERMINATE)) (os-fs-store-quarantined-p st1)))
+           (ph1 (if q-now "quarantined_in_session" (desktopfsstate-mount-phase dfs)))
+           (qorig1 (if q-now "in_session" (desktopfsstate-quarantine-origin dfs)))
+           (fseq1 (if q-now (fx+ (desktopfsstate-fence-seq dfs) 1) (desktopfsstate-fence-seq dfs)))
+           (idx (if q-now (cons (map) (map)) (index-store-slots st1)))
+           (dfs1 (dfs-upd dfs st1 nil (car idx) (cdr idx) ph1 qorig1 dirty1 dseq1 fseq1
+                          (desktopfsstate-last-persist-sha256 dfs) (desktopfsstate-load dfs))))
+      (if (or (fx= okind (FS-OUTCOME-OK)) (fx= okind (FS-OUTCOME-COMMITTED-REPAIR)))
+        (mk-ok dfs1 okind mchg pl) (mk-err dfs1 (fsoutcome-err out) (fsoutcome-err out) okind mchg))))
+
+  ;; Construct a mounted DesktopFsState with standard defaults (reduces duplicated 16-arg struct calls).
+  (def- mk-dfs-state ((st (? FsStore)) (qsb (? Superblock)) (be FsBackend) (usable i64) (uuid str)
+                      (ws (map str i64)) (as (map i64 i64)) (ph str) (qorig str) (dirty bool) (dseq i64)
+                      (cold bool) (rrow i64)) -> DesktopFsState
+    (make-desktopfsstate st qsb be usable uuid ws as ph qorig dirty dseq 0 "" cold rrow (empty-load-buf)))
+
+  ;; Create an initial unmounted DesktopFsState in mount_phase = "awaiting_restore".
+  (def os-fs-desktop-new-awaiting ((usable-bytes i64)) -> DesktopFsState
+    (let ((u (if (valid-usable-p usable-bytes) usable-bytes (DESKTOP-FS-DEFAULT-USABLE))))
+      (mk-dfs-state nil nil (os-fs-make-ram-backend 4096 16 u) u "" (map) (map) "awaiting_restore" "none" nil 0 nil 0)))
+
+  ;; Seed one demo object into st during first boot, returning Result FsStore str.
+  (def- seed-one ((st FsStore) (slot i64) (dom i64) (now-ms i64) (sid i64) (tbit i64)
+                  (cls i64) (lbl str) (tags (list str)) (body str)) -> (res/Result FsStore str)
+    (let ((o (os-fs-create st slot dom now-ms sid tbit cls (DESKTOP-FS-SINKS) 0 lbl tags (map) body)))
+      (if (os-fs-outcome-ok-p o) (res/Ok (fsoutcome-store o)) (res/Err (fsoutcome-err o)))))
+
+  ;; Seed all 4 deterministic Space 1 demo photos in a single atomic transaction (minimizes 1 MiB SimMedia copies).
+  (def- seed-space1-tx ((st FsStore) (s1 i64) (now-ms i64)) -> (res/Result FsStore str)
+    (let ((rtx (os-fs-tx-begin st s1 3 now-ms 1)))
+      (if (res/err-p rtx) (res/Err (res/err-err rtx))
+        (let* ((t1 (os-fs-tx-add-create (res/ok-val rtx) s1 (acc/TYPE-PHOTO) 3 7 "sunrise.png" (list "demo" "nature" "photo") (map) "AOSPHOTO1:sunrise"))
+               (t2 (os-fs-tx-add-create t1 s1 (acc/TYPE-PHOTO) 3 7 "coastline.png" (list "demo" "ocean" "photo") (map) "AOSPHOTO1:coastline"))
+               (t3 (os-fs-tx-add-create t2 s1 (acc/TYPE-PHOTO) 3 7 "beach.png" (list "demo" "fav" "photo") (map) "AOSPHOTO1:beach"))
+               (t4 (os-fs-tx-add-create t3 s1 (acc/TYPE-PHOTO) 3 7 "mountains.png" (list "demo" "nature" "photo") (map) "AOSPHOTO1:mountains"))
+               (out (os-fs-tx-commit st t4 now-ms)))
+          (if (os-fs-outcome-ok-p out) (res/Ok (fsoutcome-store out)) (res/Err (fsoutcome-err out)))))))
+
+  ;; Format and provision Spaces 1..3 + 6 grants without retaining dead intermediate SimMedia buffers on stack.
+  (def- format-and-provision ((be FsBackend) (usable-bytes i64) (uuid str) (bnonce str)) -> (res/Result FsStore str)
+    (let ((rf (os-fs-format be (os-fs-make-sim-media usable-bytes) (FS-TIER-T1) uuid bnonce)))
+      (if (res/err-p rf) (res/Err (res/err-err rf))
+        (let ((op (os-fs-provision-boot (register-desktop-domains (res/ok-val rf))
+                                        (os-fs-desktop-boot-spaces) (os-fs-desktop-boot-grants) nil 4096)))
+          (if (os-fs-outcome-ok-p op) (res/Ok (fsoutcome-store op)) (res/Err (fsoutcome-err op)))))))
+
+  ;; Seed Space 2 welcome.md without retaining earlier FsStore frames.
+  (def- seed-space2 ((r1 (res/Result FsStore str)) (now-ms i64)) -> (res/Result FsStore str)
+    (if (res/err-p r1) r1
+      (let* ((st (res/ok-val r1)) (s2 (get (car (index-store-slots st)) "3:2")))
+        (seed-one st s2 3 now-ms 2 (acc/TYPE-NOTE) 3 "welcome.md"
+                  (list "demo" "note") "# Welcome to AlienOS\nPersistent AlienFS Space 2 note.\n"))))
+
+  ;; Seed Space 3 shell_prefs.json without retaining earlier FsStore frames.
+  (def- seed-space3 ((r2 (res/Result FsStore str)) (now-ms i64)) -> (res/Result FsStore str)
+    (if (res/err-p r2) r2
+      (let* ((st (res/ok-val r2)) (s3 (get (car (index-store-slots st)) "2:3")))
+        (seed-one st s3 2 now-ms 3 (acc/TYPE-TEXT) 2 "shell_prefs.json"
+                  (list "prefs") "{\"theme\":\"dark\",\"desktop_v\":1}"))))
+
+  ;; Seed deterministic initial desktop demo objects in Spaces 1, 2, and 3 via flat pipeline.
+  (def- seed-initial-objects ((r0 (res/Result FsStore str)) (now-ms i64)) -> (res/Result FsStore str)
+    (if (res/err-p r0) r0
+      (let* ((st (res/ok-val r0)) (s1 (get (car (index-store-slots st)) "3:1")))
+        (seed-space3 (seed-space2 (seed-space1-tx st s1 now-ms) now-ms) now-ms))))
+
+  ;; Format, provision Spaces 1..3 + 6 least-privilege grants, and seed deterministic initial desktop objects.
+  (def os-fs-desktop-boot-fresh ((usable-bytes i64) (fs-nonce str) (now-ms i64) (mark-dirty bool))
+      -> (res/Result DesktopFsState str)
+    (cond
+      ((not (valid-usable-p usable-bytes)) (res/Err "ERR_ARG: bad usable_bytes"))
+      ((not (valid-fs-nonce-p fs-nonce)) (res/Err "ERR_ARG: bad fs_nonce"))
+      ((not (acc/os-acc-valid-ts-p now-ms)) (res/Err "ERR_ARG: bad now_ms"))
+      ((not mark-dirty) (res/Err "ERR_ARG: mark_dirty required"))
+      (t
+       (let* ((be (os-fs-make-ram-backend 4096 16 usable-bytes))
+              (uuid (sub (sha256 (cat "desktop-afs-uuid|" fs-nonce)) 0 16))
+              (rs (seed-initial-objects (format-and-provision be usable-bytes uuid (cat "desktop-afs-boot|" fs-nonce)) now-ms)))
+         (if (res/err-p rs) (res/Err (res/err-err rs))
+           (let* ((st2 (res/ok-val rs)) (idx2 (index-store-slots st2)))
+             (res/Ok (mk-dfs-state st2 nil be usable-bytes uuid (car idx2) (cdr idx2)
+                                   "mounted_pending_persist" "none" t 1 nil (FS-ROW-CLEAN)))))))))
+
+  ;; Read-only replay-only quarantine mount (force_ro_quarantine=t): zero promote-rw, zero Step C, fs_boot_id=0 sentinel.
+  (def- mount-force-ro-quarantine ((be FsBackend) (sm SimMedia) (usable i64) (rrow i64) (expected-uuid str))
+      -> (res/Result DesktopFsState str)
+    (let ((rp (os-fs-replay-phase1 be sm (FS-TIER-T1) nil)))
+      (if (res/err-p rp) (res/Err (res/err-err rp))
+        (let* ((rs (res/ok-val rp)) (sb (replaystate-sb rs)) (uuid (superblock-store-uuid sb)))
+          (cond
+            ((not (exact-desktop-spaces-p (replaystate-spaces rs))) (res/Err "ERR_CORRUPT: Space set"))
+            ((and (fx> (len expected-uuid) 0) (not (equal uuid expected-uuid))) (res/Err "ERR_CORRUPT: uuid"))
+            (t (res/Ok (mk-dfs-state nil sb be usable uuid (map) (map) "quarantined_ro" "mounted_ro" nil 0 t rrow))))))))
+
+  ;; Cold-mount a SimMedia directly (preserving torn-fault markers for media-level recovery tests).
+  (def os-fs-desktop-mount-media ((sm SimMedia) (prev-boot-id i64) (fs-nonce str) (expected-uuid str)
+                                  (force-ro-quarantine bool) (degraded-ro bool)) -> (res/Result DesktopFsState str)
+    (let ((usable (len (simmedia-bytes sm))))
+      (cond
+        ((not (valid-usable-p usable)) (res/Err "ERR_ARG: image size"))
+        ((or (fx< prev-boot-id 0) (fx>= prev-boot-id (acc/ACC-MAX-ID))) (res/Err "ERR_LIMIT: prev_boot_id"))
+        ((not (valid-fs-nonce-p fs-nonce)) (res/Err "ERR_ARG: fs_nonce"))
+        ((and (fx> (len expected-uuid) 0) (not (fx= (len expected-uuid) 16))) (res/Err "ERR_ARG: expected_uuid"))
+        (t
+         (let* ((be (os-fs-make-ram-backend 4096 16 usable))
+                (rrow (mountscanresult-row (os-fs-scan-superblocks be sm))))
+           (cond
+             ((fx= rrow (FS-ROW-CORRUPT)) (res/Err "ERR_CORRUPT: FS-ROW-CORRUPT"))
+             (force-ro-quarantine (mount-force-ro-quarantine be sm usable rrow expected-uuid))
+             (t
+              (let ((rm (os-fs-mount be sm (FS-TIER-T1) nil prev-boot-id (cat "desktop-afs-boot|" fs-nonce)
+                                     (os-fs-desktop-default-domains) (os-fs-desktop-boot-spaces)
+                                     (os-fs-desktop-boot-grants) nil 4096)))
+                (if (res/err-p rm) (res/Err (res/err-err rm))
+                  (let* ((st (res/ok-val rm)) (uuid (superblock-store-uuid (fsstore-sb st)))
+                         (ct (fsstore-cap-table st)))
+                    (cond
+                      ((not (exact-desktop-spaces-p (fsstore-spaces st))) (res/Err "ERR_CORRUPT: Space set"))
+                      ((and (fx> (len expected-uuid) 0) (not (equal uuid expected-uuid))) (res/Err "ERR_CORRUPT: uuid"))
+                      ((not (desktop-caps-least-priv-p (map-keys ct) ct)) (res/Err "ERR_CORRUPT: cap policy"))
+                      ((os-fs-store-quarantined-p st)
+                       (res/Ok (mk-dfs-state (os-fs-store-with-caps st (map) 1) nil be usable uuid (map) (map)
+                                             "quarantined_ro" "mounted_ro" nil 0 t rrow)))
+                      ((not (fx> (fsstore-boot-id st) prev-boot-id)) (res/Err "ERR_STATE: fs_boot_id"))
+                      (t (let ((idx (index-store-slots st)))
+                           (res/Ok (mk-dfs-state st nil be usable uuid (car idx) (cdr idx)
+                                                 (if degraded-ro "degraded_ro" "mounted_pending_persist") "none"
+                                                 (not degraded-ro) (if degraded-ro 0 1) t rrow)))))))))))))))
+
+  ;; Cold-mount a raw SimMedia byte image by wrapping it in a clean SimMedia struct.
+  (def os-fs-desktop-mount-image ((raw str) (prev-boot-id i64) (fs-nonce str) (expected-uuid str)
+                                  (force-ro-quarantine bool) (degraded-ro bool)) -> (res/Result DesktopFsState str)
+    (os-fs-desktop-mount-media (os-fs-sim-media-from-bytes raw)
+                               prev-boot-id fs-nonce expected-uuid force-ro-quarantine degraded-ro))
+
+  ;; Begin a chunked image upload while in awaiting_restore phase.
+  (def os-fs-desktop-load-begin ((dfs DesktopFsState) (total-bytes i64) (prev-boot-id i64)
+                                 (img-sha256 str) (fs-nonce str) (exp-uuid-hex str)
+                                 (force-ro-quar bool) (degraded-ro bool)) -> DesktopFsOut
+    (cond
+      ((not (equal (desktopfsstate-mount-phase dfs) "awaiting_restore")) (err-clean dfs "ERR_STATE" "requires awaiting_restore"))
+      ((not (valid-usable-p total-bytes)) (err-clean dfs "ERR_ARG" "bad total_bytes"))
+      ((or (fx< prev-boot-id 0) (fx>= prev-boot-id (acc/ACC-MAX-ID))) (err-clean dfs "ERR_LIMIT" "prev_boot_id"))
+      ((not (os-fs-desktop-valid-hex-p img-sha256 64)) (err-clean dfs "ERR_ARG" "bad image_sha256"))
+      ((not (valid-fs-nonce-p fs-nonce)) (err-clean dfs "ERR_ARG" "bad fs_nonce"))
+      ((and (fx> (len exp-uuid-hex) 0) (not (os-fs-desktop-valid-hex-p exp-uuid-hex 32)))
+       (err-clean dfs "ERR_ARG" "bad expected_store_uuid_hex"))
+      (t
+       (let* ((eu (if (fx> (len exp-uuid-hex) 0) (res/ok-val (os-fs-desktop-hex-to-bytes exp-uuid-hex)) ""))
+              (lb (make-desktoploadbuf nil 0 total-bytes img-sha256 prev-boot-id fs-nonce eu force-ro-quar degraded-ro))
+              (dfs1 (make-desktopfsstate nil nil (desktopfsstate-be dfs) total-bytes "" (map) (map)
+                                         "awaiting_restore" "none" nil 0 0 "" nil 0 lb)))
+         (mk-ok dfs1 (FS-OUTCOME-OK) nil (pi (pi (map) "total_bytes" total-bytes) "prev_boot_id" prev-boot-id))))))
+
+  ;; Clear active chunked-load staging and return a clean error envelope.
+  (def- err-clear-load ((dfs DesktopFsState) (code str) (detail str)) -> DesktopFsOut
+    (err-clean (dfs-clear-load dfs) code detail))
+
+  ;; Append one sequential decoded chunk during an active chunked image load (clears staging on any error).
+  (def os-fs-desktop-load-chunk ((dfs DesktopFsState) (offset i64) (hex-bytes str)) -> DesktopFsOut
+    (let* ((lb (desktopfsstate-load dfs)) (exp-len (desktoploadbuf-expected-len lb))
+           (recvd (desktoploadbuf-received lb)) (hlen (len hex-bytes)))
+      (cond
+        ((fx<= exp-len 0) (err-clear-load dfs "ERR_STATE" "no active load_begin"))
+        ((not (fx= offset recvd)) (err-clear-load dfs "ERR_ARG" "offset mismatch"))
+        ((or (fx< hlen 2) (fx> hlen 262144) (not (fx= (fxand hlen 1) 0))) (err-clear-load dfs "ERR_ARG" "bad hex_bytes"))
+        ((fx> (fx+ recvd (fxshr hlen 1)) exp-len) (err-clear-load dfs "ERR_SIZE" "exceeds total_bytes"))
+        (t
+         (let ((rb (os-fs-desktop-hex-to-bytes hex-bytes)))
+           (if (res/err-p rb) (err-clear-load dfs "ERR_ARG" (res/err-err rb))
+             (let* ((raw (res/ok-val rb)) (recvd1 (fx+ recvd (len raw)))
+                    (lb1 (make-desktoploadbuf (cons raw (desktoploadbuf-chunks lb)) recvd1 exp-len
+                                              (desktoploadbuf-expected-sha256 lb) (desktoploadbuf-prev-boot-id lb)
+                                              (desktoploadbuf-fs-nonce lb) (desktoploadbuf-expected-uuid lb)
+                                              (desktoploadbuf-force-ro-quar lb) (desktoploadbuf-degraded-ro lb)))
+                    (dfs1 (dfs-upd dfs nil nil (map) (map) "awaiting_restore" "none" nil 0 0 "" lb1)))
+               (mk-ok dfs1 (FS-OUTCOME-OK) nil (pi (pi (map) "received_bytes" recvd1) "total_bytes" exp-len)))))))))
+
+  ;; Abort and clear any active chunked image upload buffer.
+  (def os-fs-desktop-load-abort ((dfs DesktopFsState)) -> DesktopFsState (dfs-clear-load dfs))
+
+  ;; Push ordered byte chunks into !strbuf in O(n) total time.
+  (def- join-chunks-loop ((cs (list str)) (sb !strbuf)) -> str
+    (if (null cs) (strbuf-to-str sb) (join-chunks-loop (cdr cs) (strbuf-push-str! sb (car cs)))))
+
+  ;; Verify SHA-256 of staged image chunks, clear staging unconditionally, and cold-mount the image.
+  (def os-fs-desktop-load-mount ((dfs DesktopFsState)) -> DesktopFsOut
+    (let* ((lb (desktopfsstate-load dfs)) (exp-len (desktoploadbuf-expected-len lb))
+           (recvd (desktoploadbuf-received lb)) (cleared (dfs-clear-load dfs)))
+      (cond
+        ((not (equal (desktopfsstate-mount-phase dfs) "awaiting_restore")) (err-clean cleared "ERR_STATE" "requires awaiting_restore"))
+        ((or (fx<= exp-len 0) (not (fx= recvd exp-len))) (err-clean cleared "ERR_ARG" "staged image incomplete"))
+        (t
+         (let* ((raw (join-chunks-loop (reverse (desktoploadbuf-chunks lb)) (strbuf-new exp-len)))
+                (actual-sha (os-fs-desktop-bytes-to-hex (sha256 raw))))
+           (if (not (equal actual-sha (desktoploadbuf-expected-sha256 lb)))
+             (err-clean cleared "ERR_CORRUPT" "sha256 mismatch")
+             (let ((rm (os-fs-desktop-mount-image raw (desktoploadbuf-prev-boot-id lb) (desktoploadbuf-fs-nonce lb)
+                                                  (desktoploadbuf-expected-uuid lb) (desktoploadbuf-force-ro-quar lb)
+                                                  (desktoploadbuf-degraded-ro lb))))
+               (if (res/err-p rm) (err-clean cleared (res/err-err rm) (res/err-err rm))
+                 (let* ((d1 (res/ok-val rm)))
+                   (mk-ok d1 (FS-OUTCOME-OK) (desktopfsstate-dirty d1)
+                          (pi (ps (ps (dfs-common-meta d1 (map)) "mount_phase" (desktopfsstate-mount-phase d1))
+                                  "store_uuid_hex" (os-fs-desktop-bytes-to-hex (desktopfsstate-store-uuid d1)))
+                              "replay_row" (desktopfsstate-replay-row d1))))))))))))
+
+  ;; Return raw SimMedia image bytes of the live mounted FsStore (empty string when unmounted or replay-only).
+  (def os-fs-desktop-image-bytes ((dfs DesktopFsState)) -> str
+    (let ((st (desktopfsstate-store dfs))) (if (null st) "" (simmedia-bytes (fsstore-media st)))))
+
+  ;; Build export metadata map for normal, quarantine_drain, or degraded_repair export paths.
+  (def os-fs-desktop-export-meta ((dfs DesktopFsState) (purpose str)) -> DesktopFsOut
+    (let ((st (desktopfsstate-store dfs)) (ph (desktopfsstate-mount-phase dfs))
+          (qorig (desktopfsstate-quarantine-origin dfs)))
+      (cond
+        ((null st) (err-clean dfs "ERR_STATE" "no live store"))
+        ((and (equal purpose "normal")
+              (or (not (or (equal ph "mounted_pending_persist") (equal ph "writable"))) (not (desktopfsstate-dirty dfs))))
+         (err-clean dfs "ERR_STATE" "normal export requires dirty store"))
+        ((and (equal purpose "quarantine_drain")
+              (or (not (equal ph "quarantined_in_session")) (not (equal qorig "in_session")) (not (desktopfsstate-dirty dfs))))
+         (err-clean dfs "ERR_STATE" "quarantine_drain requires dirty in_session"))
+        ((and (equal purpose "degraded_repair") (not (equal ph "degraded_ro"))) (err-clean dfs "ERR_STATE" "requires degraded_ro"))
+        ((not (or (equal purpose "normal") (equal purpose "quarantine_drain") (equal purpose "degraded_repair")))
+         (err-clean dfs "ERR_ARG" "bad export purpose"))
+        (t
+         (let* ((raw (simmedia-bytes (fsstore-media st))) (sb (fsstore-sb st)))
+           (mk-ok dfs (FS-OUTCOME-OK) nil
+                  (pi (pi (ps (pi (ps (ps (ps (dfs-common-meta dfs (map)) "purpose" purpose) "mount_phase" ph)
+                                      "store_uuid_hex" (os-fs-desktop-bytes-to-hex (desktopfsstate-store-uuid dfs)))
+                                  "image_len" (len raw)) "image_sha256" (os-fs-desktop-bytes-to-hex (sha256 raw)))
+                          "sb_seq" (superblock-sb-seq sb)) "durable_seq" (superblock-durable-seq sb))))))))
+
+  ;; Build mark_persisted outcome map (shared across 3 return paths).
+  (def- mk-persist-out ((dfs DesktopFsState) (cleared bool) (ph str)) -> DesktopFsOut
+    (mk-ok dfs (FS-OUTCOME-OK) nil (ps (pb (map) "cleared" cleared) "mount_phase" ph)))
+
+  ;; Acknowledge durable host persistence; enforces drainable phase, clears dirty, and promotes mounted_pending_persist -> writable.
+  (def os-fs-desktop-mark-persisted ((dfs DesktopFsState) (uuid-hex str) (bid i64) (dseq i64) (sha-hex str)) -> DesktopFsOut
+    (let ((st (desktopfsstate-store dfs)) (ph (desktopfsstate-mount-phase dfs)))
+      (cond
+        ((or (null st) (not (or (equal ph "mounted_pending_persist") (equal ph "writable") (equal ph "quarantined_in_session"))))
+         (err-clean dfs "ERR_STATE" "phase not drainable"))
+        ((not (desktopfsstate-dirty dfs)) (mk-persist-out dfs nil ph))
+        (t
+         (let* ((live-uuid (os-fs-desktop-bytes-to-hex (desktopfsstate-store-uuid dfs)))
+                (live-bid (fsstore-boot-id st)) (live-dseq (desktopfsstate-dirty-seq dfs))
+                (live-sha (os-fs-desktop-bytes-to-hex (sha256 (simmedia-bytes (fsstore-media st)))))
+                (matched (and (equal uuid-hex live-uuid) (fx= bid live-bid) (fx= dseq live-dseq) (equal sha-hex live-sha))))
+           (if (not matched) (mk-persist-out dfs nil ph)
+             (let* ((is-q (equal ph "quarantined_in_session"))
+                    (ph1 (cond ((equal ph "mounted_pending_persist") "writable") (is-q "quarantined_ro") (t ph)))
+                    (ws1 (if is-q (map) (desktopfsstate-work-slots dfs)))
+                    (as1 (if is-q (map) (desktopfsstate-admin-slots dfs)))
+                    (lb1 (if is-q (empty-load-buf) (desktopfsstate-load dfs)))
+                    (dfs1 (dfs-upd dfs st nil ws1 as1 ph1 (desktopfsstate-quarantine-origin dfs) nil live-dseq
+                                   (desktopfsstate-fence-seq dfs) sha-hex lb1)))
+               (mk-persist-out dfs1 t ph1))))))))
+
+  ;; Acknowledge durable marker-only quarantine persistence when media_changed was false (emergency_quarantine_unpersisted).
+  (def os-fs-desktop-mark-quarantined-persisted ((dfs DesktopFsState) (uuid-hex str)) -> DesktopFsOut
+    (let ((ph (desktopfsstate-mount-phase dfs))
+          (live-uuid (os-fs-desktop-bytes-to-hex (desktopfsstate-store-uuid dfs))))
+      (cond
+        ((not (or (equal ph "quarantined_in_session") (equal ph "persist_uncertain"))) (err-clean dfs "ERR_STATE" "requires quarantined_in_session or persist_uncertain"))
+        ((and (equal ph "quarantined_in_session") (desktopfsstate-dirty dfs)) (err-clean dfs "ERR_STATE" "dirty quarantine must drain"))
+        ((not (equal uuid-hex live-uuid)) (err-clean dfs "ERR_ARG" "store_uuid_hex mismatch"))
+        (t
+         (let ((dfs1 (dfs-upd dfs (desktopfsstate-store dfs) (desktopfsstate-quarantine-sb dfs)
+                              (map) (map) "quarantined_ro" "in_session" nil
+                              (desktopfsstate-dirty-seq dfs) (desktopfsstate-fence-seq dfs)
+                              (desktopfsstate-last-persist-sha256 dfs) (empty-load-buf))))
+           (mk-ok dfs1 (FS-OUTCOME-OK) nil (ps (map) "mount_phase" "quarantined_ro")))))))
+
+  ;; Latch kernel mount_phase = "persist_uncertain" while preserving terminal "quarantined_ro".
+  (def os-fs-desktop-mark-persist-uncertain ((dfs DesktopFsState)) -> DesktopFsState
+    (let* ((ph0 (desktopfsstate-mount-phase dfs))
+           (ph1 (if (equal ph0 "quarantined_ro") "quarantined_ro" "persist_uncertain")))
+      (dfs-upd dfs (desktopfsstate-store dfs) (desktopfsstate-quarantine-sb dfs)
+               (if (equal ph1 "quarantined_ro") (map) (desktopfsstate-work-slots dfs))
+               (if (equal ph1 "quarantined_ro") (map) (desktopfsstate-admin-slots dfs))
+               ph1 (desktopfsstate-quarantine-origin dfs)
+               (desktopfsstate-dirty dfs) (desktopfsstate-dirty-seq dfs) (desktopfsstate-fence-seq dfs)
+               (desktopfsstate-last-persist-sha256 dfs) (empty-load-buf))))
+
+  ;; Populate common mount/quarantine/dirty/boot metadata keys shared across load-mount, export-meta, status, telemetry.
+  (def- dfs-common-meta ((dfs DesktopFsState) (m (map str DesktopVal))) -> (map str DesktopVal)
+    (let* ((st (desktopfsstate-store dfs)) (ph (desktopfsstate-mount-phase dfs))
+           (quar (or (equal ph "quarantined_ro") (equal ph "quarantined_in_session"))))
+      (pi (pb (ps (pb (pi m "fs_boot_id" (if (null st) 0 (fsstore-boot-id st)))
+                      "quarantined" quar) "quarantine_origin" (desktopfsstate-quarantine-origin dfs))
+              "dirty" (desktopfsstate-dirty dfs)) "dirty_seq" (desktopfsstate-dirty-seq dfs))))
+
+  ;; Return minimal health diagnostic map (safe in any mount_phase; fs_boot_id=0 sentinel on replay-only quarantine).
+  (def os-fs-desktop-status ((dfs DesktopFsState) (fs-mode str)) -> (map str DesktopVal)
+    (let ((st (desktopfsstate-store dfs)))
+      (pb (pi (pb (pi (pi (ps (ps (pb (dfs-common-meta dfs (map)) "ok" t) "fs_mode" fs-mode)
+                                  "mount_phase" (desktopfsstate-mount-phase dfs))
+                              "fence_seq" (desktopfsstate-fence-seq dfs))
+                          "usable_bytes" (desktopfsstate-usable-bytes dfs))
+                      "cold_reloaded" (desktopfsstate-cold-reloaded dfs))
+                  "replay_row" (desktopfsstate-replay-row dfs))
+          "repair_pending" (if (null st) nil (fsstore-repair-pending st)))))
+
+  ;; Return numeric-only durable watermark and per-mount session wear telemetry (zero names/payloads).
+  (def os-fs-desktop-telemetry ((dfs DesktopFsState)) -> (map str DesktopVal)
+    (let* ((st (desktopfsstate-store dfs))
+           (sb (if (not (null st)) (fsstore-sb st) (desktopfsstate-quarantine-sb dfs)))
+           (sm (if (null st) nil (fsstore-media st)))
+           (m0 (pi (pi (pi (pi (pi (pi (pb (dfs-common-meta dfs (map)) "ok" t)
+                                       "sb_seq" (if (null sb) 0 (superblock-sb-seq sb)))
+                                   "durable_seq" (if (null sb) 0 (superblock-durable-seq sb)))
+                               "ckpt_seq" (if (null sb) 0 (superblock-ckpt-seq sb)))
+                           "ring_head" (if (null sb) 0 (superblock-ring-head sb)))
+                       "ring_tail" (if (null sb) 0 (superblock-ring-tail sb)))
+                   "ring_cap" (if (null sb) 0 (superblock-ring-cap sb))))
+           (m1 (pb (pi (pb (pi (ps m0 "store_uuid_hex" (os-fs-desktop-bytes-to-hex (desktopfsstate-store-uuid dfs)))
+                               "image_bytes" (desktopfsstate-usable-bytes dfs))
+                           "cold_reloaded" (desktopfsstate-cold-reloaded dfs))
+                       "replay_row" (desktopfsstate-replay-row dfs))
+                   "repair_pending" (if (null st) nil (fsstore-repair-pending st)))))
+      (pi (pi (pi m1 "session_erase_count" (if (null sm) 0 (simmedia-erase-count sm)))
+              "session_prog_bytes" (if (null sm) 0 (simmedia-prog-bytes sm)))
+          "session_op_count" (if (null sm) 0 (simmedia-op-count sm)))))
+
+  ;; Convert Space 1 live ObjectMeta entries into DesktopObjProj list.
+  (def- proj-objs-loop ((ks (list i64)) (ents (map i64 ObjectMeta)) (acc (list DesktopObjProj))) -> (list DesktopObjProj)
+    (if (null ks) (reverse acc)
+      (let ((om (get ents (car ks))))
+        (proj-objs-loop (cdr ks) ents
+          (cons (make-desktopobjproj (objectmeta-obj-id om) (os-fs-desktop-bytes-to-hex (objectmeta-cid om))
+                                     (objectmeta-policy-epoch om) (objectmeta-type-bit om) (objectmeta-conf-cls om)
+                                     (objectmeta-allowed-sinks om) (objectmeta-origin-foreign om)
+                                     (objectmeta-owner-dom om) (objectmeta-label om) (objectmeta-rev om)) acc)))))
+
+  ;; Emit pure Space 1 catalog projection for atomic UiKernelState fs-catalog synchronization (Section 3.4).
+  (def os-fs-desktop-projection ((dfs DesktopFsState)) -> DesktopCatalogProjection
+    (let ((st (desktopfsstate-store dfs)) (ph (desktopfsstate-mount-phase dfs)))
+      (if (or (null st) (equal ph "quarantined_ro") (equal ph "quarantined_in_session") (equal ph "persist_uncertain"))
+        (make-desktopcatalogprojection t 0 nil 0 0 (DESKTOP-FS-SINKS) nil)
+        (let ((sp1 (os-fs-get-space st 1)))
+          (if (null sp1) (make-desktopcatalogprojection t 0 nil 0 0 (DESKTOP-FS-SINKS) nil)
+            (let* ((rev (spacestate-op-revoked sp1)) (fsl (os-fs-desktop-work-slot dfs 3 1))
+                   (ct (fsstore-cap-table st)) (cap (if (and (fx> fsl 0) (has ct fsl)) (get ct fsl) nil))
+                   (act (and (not rev) (not (null cap)) (acc/caprecord-active cap)))
+                   (ents (spacestate-entries sp1)))
+              (make-desktopcatalogprojection rev fsl act (if (null cap) 0 (acc/caprecord-slot-epoch cap))
+                                             (if (null cap) 0 (acc/caprecord-op-mask cap))
+                                             (if (null cap) (DESKTOP-FS-SINKS) (acc/caprecord-sink-mask cap))
+                                             (if rev nil (proj-objs-loop (map-keys ents) ents nil)))))))))
+
+  ;; True when mount-phase allows read-only user inspection ("writable" or "degraded_ro").
+  (def- can-read-phase-p ((ph str)) -> bool (or (equal ph "writable") (equal ph "degraded_ro")))
+
+  ;; Check writable mount phase, returning ERR_RO for degraded_ro and ERR_STATE otherwise.
+  (def- check-write-phase ((dfs DesktopFsState)) -> (? DesktopFsOut)
+    (let ((ph (desktopfsstate-mount-phase dfs)))
+      (cond ((equal ph "writable") nil)
+            ((equal ph "degraded_ro") (err-clean dfs "ERR_RO" "degraded_ro"))
+            (t (err-clean dfs "ERR_STATE" (cat "write refused in " ph))))))
+
+  ;; Convert list of strings into DvList of DvStr.
+  (def- strs-to-dv ((xs (list str)) (acc (list DesktopVal))) -> DesktopVal
+    (if (null xs) (DvList (reverse acc)) (strs-to-dv (cdr xs) (cons (DvStr (car xs)) acc))))
+
+  ;; Convert ObjectMeta list from os.fs_query into DvList of DvMap rows.
+  (def- query-rows-to-dv ((rows (list ObjectMeta)) (acc (list DesktopVal))) -> DesktopVal
+    (if (null rows) (DvList (reverse acc))
+      (let* ((om (car rows))
+             (m (pi (put (pi (pi (pi (pi (pi (pi (ps (ps (pi (map) "obj_id" (objectmeta-obj-id om))
+                                                         "label" (objectmeta-label om))
+                                                     "cid" (os-fs-desktop-bytes-to-hex (objectmeta-cid om)))
+                                                 "type_bit" (objectmeta-type-bit om)) "conf_cls" (objectmeta-conf-cls om))
+                                         "allowed_sinks" (objectmeta-allowed-sinks om)) "policy_epoch" (objectmeta-policy-epoch om))
+                                 "rev" (objectmeta-rev om)) "size" (objectmeta-size om))
+                         "tags" (strs-to-dv (objectmeta-tags om) nil)) "updated_ms" (objectmeta-updated-ms om))))
+        (query-rows-to-dv (cdr rows) (cons (DvMap m) acc)))))
+
+  ;; Execute an authorized inverted-index query via os.fs_query and install updated HWM provenance.
+  (def os-fs-desktop-query ((dfs DesktopFsState) (caller-dom i64) (space-id i64) (spec qry/QuerySpec) (now-ms i64))
+      -> DesktopFsOut
+    (let ((st (desktopfsstate-store dfs)) (slot (os-fs-desktop-work-slot dfs caller-dom space-id)))
+      (cond
+        ((or (null st) (not (can-read-phase-p (desktopfsstate-mount-phase dfs)))) (err-clean dfs "ERR_STATE" "store not readable"))
+        ((fx<= slot 0) (err-clean dfs "ERR_RIGHTS" "no work slot"))
+        (t
+         (let ((sp (os-fs-get-space st space-id)))
+           (if (null sp) (err-clean dfs "ERR_RIGHTS" "space not found")
+             (let ((rq (qry/os-fs-query-exec st slot caller-dom now-ms space-id (qry/os-fs-query-build-index sp) spec)))
+               (if (res/err-p rq) (err-clean dfs (res/err-err rq) (res/err-err rq))
+                 (let ((st1 (car (res/ok-val rq))) (qr (cdr (res/ok-val rq))))
+                   (mk-ok (dfs-refresh dfs st1) (FS-OUTCOME-OK) nil
+                          (put (pi (pi (pi (map) "space_id" space-id) "space_gen" (spacestate-space-gen sp))
+                                   "total_matched" (qry/queryresult-total-matched qr))
+                               "rows" (query-rows-to-dv (qry/queryresult-rows qr) nil))))))))))))
+
+  ;; Execute an authorized windowed read (offset >= 0, 1 <= max_bytes <= 196608) and preserve HWM provenance.
+  (def os-fs-desktop-read ((dfs DesktopFsState) (caller-dom i64) (space-id i64) (obj-id i64)
+                           (offset i64) (max-bytes i64) (now-ms i64)) -> DesktopFsOut
+    (let ((st (desktopfsstate-store dfs)) (slot (os-fs-desktop-work-slot dfs caller-dom space-id)))
+      (cond
+        ((or (null st) (not (can-read-phase-p (desktopfsstate-mount-phase dfs)))) (err-clean dfs "ERR_STATE" "store not readable"))
+        ((fx<= slot 0) (err-clean dfs "ERR_RIGHTS" "no work slot"))
+        ((or (fx< offset 0) (fx< max-bytes 1) (fx> max-bytes (DESKTOP-FS-MAX-READ-BYTES))) (err-clean dfs "ERR_ARG" "bad bounds"))
+        (t
+         (let* ((rr (os-fs-read st slot caller-dom now-ms space-id obj-id))
+                (st1 (car rr)) (res-b (cdr rr)) (dfs1 (dfs-refresh dfs st1)))
+           (if (res/err-p res-b) (err-clean dfs1 (res/err-err res-b) (res/err-err res-b))
+             (let* ((full (res/ok-val res-b)) (tot (len full)) (sp1 (os-fs-get-space st1 space-id)))
+               (cond
+                 ((fx> offset tot) (err-clean dfs1 "ERR_ARG" "offset > total_size"))
+                 ((or (null sp1) (not (has (spacestate-entries sp1) obj-id))) (err-clean dfs1 "ERR_ENOENT" "object missing"))
+                 (t
+                  (let* ((om (get (spacestate-entries sp1) obj-id))
+                         (rem (fx- tot offset)) (take (if (fx< rem max-bytes) rem max-bytes)))
+                    (mk-ok dfs1 (FS-OUTCOME-OK) nil
+                           (ps (pb (pi (pi (pi (pi (ps (ps (pi (map) "obj_id" obj-id) "label" (objectmeta-label om))
+                                                       "cid" (os-fs-desktop-bytes-to-hex (objectmeta-cid om)))
+                                                   "policy_epoch" (objectmeta-policy-epoch om)) "total_size" tot)
+                                           "offset" offset) "len" take) "eof" (fx>= (fx+ offset take) tot))
+                               "payload_hex" (os-fs-desktop-bytes-to-hex (sub full offset (fx+ offset take)))))))))))))))
+
+  ;; Validate optional attrs map (<= 16 entries, valid UTF-8 <= 128 B, rejecting alienfs.kind = "log").
+  (def- valid-attrs-loop ((ks (list str)) (attrs (map str str))) -> bool
+    (if (null ks) t
+      (let* ((k (car ks)) (v (get attrs k)))
+        (if (or (fx> (len k) 128) (fx> (len v) 128) (not (os-fs-valid-utf8-p k)) (not (os-fs-valid-utf8-p v))
+                (and (equal k "alienfs.kind") (equal v "log")))
+          nil (valid-attrs-loop (cdr ks) attrs)))))
+
+  ;; Validate tag list (<= 16 tags, each valid UTF-8 <= 32 B).
+  (def- valid-tags-loop ((ts (list str)) (cnt i64)) -> bool
+    (cond ((null ts) t) ((fx>= cnt 16) nil)
+          ((or (fx> (len (car ts)) 32) (not (os-fs-valid-utf8-p (car ts)))) nil)
+          (t (valid-tags-loop (cdr ts) (fx+ cnt 1)))))
+
+  ;; Build compact object metadata payload map for put/rename results.
+  (def- obj-mut-pl ((oid i64) (om ObjectMeta) (sgen i64)) -> (map str DesktopVal)
+    (pi (pi (ps (ps (pi (map) "obj_id" oid) "label" (objectmeta-label om))
+                "cid" (os-fs-desktop-bytes-to-hex (objectmeta-cid om)))
+            "rev" (objectmeta-rev om)) "space_gen" sgen))
+
+  ;; Check writable mount phase and active owner work slot for mutating operations.
+  (def- req-write-slot ((dfs DesktopFsState) (dom i64) (sid i64)) -> (res/Result (pair FsStore i64) DesktopFsOut)
+    (let ((werr (check-write-phase dfs)))
+      (if (not (null werr)) (res/Err werr)
+        (let ((st (desktopfsstate-store dfs)) (sl (os-fs-desktop-work-slot dfs dom sid)))
+          (if (or (null st) (fx<= sl 0)) (res/Err (err-clean dfs "ERR_RIGHTS" "no work slot")) (res/Ok (cons st sl)))))))
+
+  ;; Create a new object in a desktop Space, clamping sinks to 7 and validating label/tags/attrs/size.
+  (def os-fs-desktop-put ((dfs DesktopFsState) (caller-dom i64) (space-id i64) (type-bit i64)
+                          (req-cls i64) (req-sinks i64) (label str) (tags (list str))
+                          (attrs (map str str)) (payload str) (now-ms i64)) -> DesktopFsOut
+    (let ((rw (req-write-slot dfs caller-dom space-id)))
+      (if (res/err-p rw) (res/err-err rw)
+        (let ((st (car (res/ok-val rw))) (slot (cdr (res/ok-val rw))))
+          (cond
+            ((not (os-fs-desktop-valid-label-p label)) (err-clean dfs "ERR_PATH" "invalid label"))
+            ((fx> (len payload) (DESKTOP-FS-MAX-PUT-BYTES)) (err-clean dfs "ERR_SIZE" "payload > 64 KiB"))
+            ((not (valid-tags-loop tags 0)) (err-clean dfs "ERR_ARG" "invalid tags"))
+            ((or (fx> (len (map-keys attrs)) 16) (not (valid-attrs-loop (map-keys attrs) attrs))) (err-clean dfs "ERR_ARG" "invalid attrs"))
+            (t
+             (let ((sp (os-fs-get-space st space-id)))
+               (cond
+                 ((null sp) (err-clean dfs "ERR_RIGHTS" "space not found"))
+                 ((fx< req-cls (spacestate-min-cls sp)) (err-clean dfs "ERR_RIGHTS" "req_cls < min_cls"))
+                 (t
+                  (let* ((out (os-fs-create st slot caller-dom now-ms space-id type-bit req-cls
+                                            (fxand req-sinks (DESKTOP-FS-SINKS)) 0 label
+                                            (os-fs-unique-sorted-tags tags) attrs payload))
+                         (oid (if (os-fs-outcome-ok-p out) (fsoutcome-val out) 0))
+                         (sp1 (if (os-fs-outcome-ok-p out) (os-fs-get-space (fsoutcome-store out) space-id) nil))
+                         (pl (if (or (null sp1) (not (has (spacestate-entries sp1) oid))) (map)
+                               (obj-mut-pl oid (get (spacestate-entries sp1) oid) (spacestate-space-gen sp1)))))
+                    (apply-fs-outcome dfs st out pl)))))))))))
+
+  ;; Atomic CoW delete+create replacement rename allocating a new obj_id in a single 2:COMMIT record.
+  (def os-fs-desktop-rename ((dfs DesktopFsState) (caller-dom i64) (space-id i64)
+                             (old-obj-id i64) (new-label str) (now-ms i64)) -> DesktopFsOut
+    (let ((rw (req-write-slot dfs caller-dom space-id)))
+      (if (res/err-p rw) (res/err-err rw)
+        (let ((st (car (res/ok-val rw))) (slot (cdr (res/ok-val rw))))
+          (if (not (os-fs-desktop-valid-label-p new-label)) (err-clean dfs "ERR_PATH" "invalid label")
+            (let ((rstat (os-fs-stat st slot caller-dom now-ms space-id old-obj-id)))
+              (if (res/err-p rstat) (err-clean dfs (res/err-err rstat) (res/err-err rstat))
+                (let* ((st1 (car (res/ok-val rstat))) (om (cdr (res/ok-val rstat)))
+                       (rread (os-fs-read st1 slot caller-dom now-ms space-id old-obj-id))
+                       (st2 (car rread)) (b-res (cdr rread)) (dfs2 (dfs-refresh dfs st2)))
+                  (if (res/err-p b-res) (err-clean dfs2 (res/err-err b-res) (res/err-err b-res))
+                    (let* ((payload (res/ok-val b-res)) (sp2 (os-fs-get-space st2 space-id))
+                           (lkey (os-fs-label-key caller-dom new-label)))
+                      (cond
+                        ((null sp2) (err-clean dfs2 "ERR_ENOENT" "space not found"))
+                        ((has (spacestate-labels sp2) lkey) (err-clean dfs2 "ERR_EXIST" "target label exists"))
+                        (t
+                         (let ((rtx (os-fs-tx-begin st2 slot caller-dom now-ms space-id)))
+                           (if (res/err-p rtx) (err-clean dfs2 (res/err-err rtx) (res/err-err rtx))
+                             (let* ((dom-st (os-fs-get-domain st2 caller-dom))
+                                    (hwm (if (null dom-st) 0 (acc/domainstate-hwm-cls dom-st)))
+                                    (eff-cls (if (fx> hwm (objectmeta-conf-cls om)) hwm (objectmeta-conf-cls om)))
+                                    (tx2 (os-fs-tx-add-create (os-fs-tx-add-del (res/ok-val rtx) slot old-obj-id)
+                                                              slot (objectmeta-type-bit om) eff-cls
+                                                              (fxand (objectmeta-allowed-sinks om) (DESKTOP-FS-SINKS))
+                                                              new-label (objectmeta-tags om) (objectmeta-attrs om) payload))
+                                    (out (os-fs-tx-commit st2 tx2 now-ms))
+                                    (sg1 (if (os-fs-outcome-ok-p out) (fsoutcome-val out) 0))
+                                    (sp3 (if (os-fs-outcome-ok-p out) (os-fs-get-space (fsoutcome-store out) space-id) nil))
+                                    (pl (if (null sp3) (map)
+                                          (let ((noid (if (has (spacestate-labels sp3) lkey) (get (spacestate-labels sp3) lkey) 0)))
+                                            (if (not (has (spacestate-entries sp3) noid)) (map)
+                                              (pi (obj-mut-pl noid (get (spacestate-entries sp3) noid) sg1) "old_obj_id" old-obj-id))))))
+                               (apply-fs-outcome dfs2 st out pl))))))))))))))))
+
+  ;; Update object tags (deduplicated/sorted); removing any tag automatically bumps policy_epoch.
+  (def os-fs-desktop-tag ((dfs DesktopFsState) (caller-dom i64) (space-id i64) (obj-id i64)
+                          (new-tags (list str)) (now-ms i64)) -> DesktopFsOut
+    (let ((rw (req-write-slot dfs caller-dom space-id)))
+      (if (res/err-p rw) (res/err-err rw)
+        (let ((st (car (res/ok-val rw))) (slot (cdr (res/ok-val rw))))
+          (if (not (valid-tags-loop new-tags 0)) (err-clean dfs "ERR_ARG" "invalid tags")
+            (let ((rstat (os-fs-stat st slot caller-dom now-ms space-id obj-id)))
+              (if (res/err-p rstat) (err-clean dfs (res/err-err rstat) (res/err-err rstat))
+                (let* ((st1 (car (res/ok-val rstat))) (om (cdr (res/ok-val rstat)))
+                       (dom-st (os-fs-get-domain st1 caller-dom))
+                       (hwm (if (null dom-st) 0 (acc/domainstate-hwm-cls dom-st)))
+                       (eff-cls (if (fx> hwm (objectmeta-conf-cls om)) hwm (objectmeta-conf-cls om)))
+                       (out (os-fs-update st1 slot caller-dom now-ms space-id obj-id eff-cls
+                                          (objectmeta-allowed-sinks om) (objectmeta-sealed om)
+                                          (os-fs-unique-sorted-tags new-tags) (objectmeta-attrs om) nil))
+                       (sp1 (if (os-fs-outcome-ok-p out) (os-fs-get-space (fsoutcome-store out) space-id) nil))
+                       (pl (if (or (null sp1) (not (has (spacestate-entries sp1) obj-id))) (map)
+                             (let ((om1 (get (spacestate-entries sp1) obj-id)))
+                               (pi (put (pi (pi (pi (map) "obj_id" obj-id) "rev" (objectmeta-rev om1))
+                                            "policy_epoch" (objectmeta-policy-epoch om1))
+                                        "tags" (strs-to-dv (objectmeta-tags om1) nil))
+                                   "space_gen" (spacestate-space-gen sp1))))))
+                  (apply-fs-outcome dfs st out pl)))))))))
+
+  ;; Delete an object from a desktop Space via owner SpaceCap.
+  (def os-fs-desktop-delete ((dfs DesktopFsState) (caller-dom i64) (space-id i64) (obj-id i64) (now-ms i64)) -> DesktopFsOut
+    (let ((rw (req-write-slot dfs caller-dom space-id)))
+      (if (res/err-p rw) (res/err-err rw)
+        (let* ((st (car (res/ok-val rw))) (slot (cdr (res/ok-val rw)))
+               (out (os-fs-delete st slot caller-dom now-ms space-id obj-id))
+               (sp1 (if (os-fs-outcome-ok-p out) (os-fs-get-space (fsoutcome-store out) space-id) nil))
+               (pl (if (null sp1) (map) (pi (pi (map) "obj_id" obj-id) "space_gen" (spacestate-space-gen sp1)))))
+          (apply-fs-outcome dfs st out pl)))))
+
+  ;; Create a CoW snapshot in a desktop Space using the Space owner's durable SpaceCap.
+  (def os-fs-desktop-snapshot ((dfs DesktopFsState) (caller-dom i64) (space-id i64) (name str) (now-ms i64)) -> DesktopFsOut
+    (let ((rw (req-write-slot dfs caller-dom space-id)))
+      (cond
+        ((res/err-p rw) (res/err-err rw))
+        ((not (os-fs-desktop-valid-label-p name))
+         (err-clean dfs "ERR_PATH" "invalid snapshot name"))
+        (t
+         (let* ((st (car (res/ok-val rw))) (slot (cdr (res/ok-val rw)))
+                (out (os-fs-snapshot-create st slot caller-dom now-ms space-id name))
+                (snap-id (if (os-fs-outcome-ok-p out) (fsoutcome-val out) 0))
+                (sp1 (if (os-fs-outcome-ok-p out) (os-fs-get-space (fsoutcome-store out) space-id) nil))
+                (pl (if (null sp1) (map) (pi (pi (ps (pi (map) "snap_id" snap-id) "name" name) "space_id" space-id)
+                                             "space_gen" (spacestate-space-gen sp1)))))
+           (apply-fs-outcome dfs st out pl))))))
+
+  ;; Roll back a desktop Space to snap-id using the Space owner's max_cls=3 SpaceCap.
+  (def os-fs-desktop-rollback ((dfs DesktopFsState) (caller-dom i64) (space-id i64) (snap-id i64) (now-ms i64)) -> DesktopFsOut
+    (let ((rw (req-write-slot dfs caller-dom space-id)))
+      (if (res/err-p rw) (res/err-err rw)
+        (let* ((st (car (res/ok-val rw))) (slot (cdr (res/ok-val rw)))
+               (out (os-fs-rollback st slot caller-dom now-ms space-id snap-id))
+               (sp1 (if (os-fs-outcome-ok-p out) (os-fs-get-space (fsoutcome-store out) space-id) nil))
+               (pl (if (null sp1) (map) (pi (pi (pi (map) "snap_id" snap-id) "space_id" space-id)
+                                            "space_gen" (spacestate-space-gen sp1)))))
+          (apply-fs-outcome dfs st out pl)))))
+
+  ;; Run explicit log compaction on the mounted desktop FsStore.
+  (def os-fs-desktop-compact ((dfs DesktopFsState)) -> DesktopFsOut
+    (let ((werr (check-write-phase dfs)))
+      (if (not (null werr)) werr
+        (let ((st (desktopfsstate-store dfs)))
+          (if (null st) (err-clean dfs "ERR_STATE" "no live store")
+            (let* ((out (os-fs-compact st)) (sb1 (fsstore-sb (fsoutcome-store out)))
+                   (pl (pi (pi (pi (map) "sb_seq" (superblock-sb-seq sb1)) "ckpt_seq" (superblock-ckpt-seq sb1))
+                           "durable_seq" (superblock-durable-seq sb1))))
+              (apply-fs-outcome dfs st out pl)))))))
+
+  ;; Insert integer k into sorted ascending list xs.
+  (def- ins-i64 ((k i64) (xs (list i64))) -> (list i64)
+    (cond ((null xs) (list k)) ((fx<= k (car xs)) (cons k xs)) (t (cons (car xs) (ins-i64 k (cdr xs))))))
+
+  ;; Sort a list of i64 ascending.
+  (def- sort-i64 ((xs (list i64)) (acc (list i64))) -> (list i64)
+    (if (null xs) acc (sort-i64 (cdr xs) (ins-i64 (car xs) acc))))
+
+  ;; Serialize Space metadata list (zero payload bytes) for Security Inspector.
+  (def- inspect-spaces-loop ((sids (list i64)) (sps (map i64 SpaceState)) (acc (list DesktopVal))) -> DesktopVal
+    (if (null sids) (DvList (reverse acc))
+      (let* ((sid (car sids)) (sp (get sps sid))
+             (m (pi (pi (pi (pi (pi (pb (pb (pb (pi (pi (pi (pi (ps (pi (map) "space_id" sid) "name" (spacestate-name sp))
+                                                                "owner_dom" (spacestate-owner-dom sp)) "min_cls" (spacestate-min-cls sp))
+                                                        "obj_epoch" (spacestate-obj-epoch sp)) "space_gen" (spacestate-space-gen sp))
+                                                "op_revoked" (spacestate-op-revoked sp)) "sync_ceiling" (spacestate-sync-ceiling sp))
+                                        "sync_enabled" (spacestate-sync-enabled sp)) "used_bytes" (spacestate-used-bytes sp))
+                                "max_bytes" (spacestate-max-bytes sp)) "snap_bytes" (spacestate-snap-bytes sp))
+                        "obj_count" (len (map-keys (spacestate-entries sp)))) "snap_count" (len (map-keys (spacestate-snapshots sp))))))
+        (inspect-spaces-loop (cdr sids) sps (cons (DvMap m) acc)))))
+
+  ;; Collect snapshot metadata maps for one Space sorted ascending by snap_id.
+  (def- collect-snaps-space ((sid i64) (snids (list i64)) (snps (map i64 SnapshotRecord))
+                             (acc (list DesktopVal))) -> (list DesktopVal)
+    (if (null snids) acc
+      (let ((sn (get snps (car snids))))
+        (collect-snaps-space sid (cdr snids) snps
+          (cons (DvMap (pi (ps (pi (pi (map) "space_id" sid) "snap_id" (snapshotrecord-snap-id sn))
+                               "name" (snapshotrecord-name sn)) "space_gen" (snapshotrecord-space-gen sn))) acc)))))
+
+  ;; Collect snapshot metadata across sorted space IDs.
+  (def- collect-all-snaps ((sids (list i64)) (sps (map i64 SpaceState)) (acc (list DesktopVal))) -> (list DesktopVal)
+    (if (null sids) (reverse acc)
+      (let* ((sid (car sids)) (snps (spacestate-snapshots (get sps sid))))
+        (collect-all-snaps (cdr sids) sps (collect-snaps-space sid (sort-i64 (map-keys snps) nil) snps acc)))))
+
+  ;; Slice up to limit elements starting at offset from list xs.
+  (def- slice-dv-list ((xs (list DesktopVal)) (idx i64) (off i64) (lim i64) (taken i64)
+                       (acc (list DesktopVal))) -> (pair (list DesktopVal) i64)
+    (cond ((null xs) (cons (reverse acc) taken))
+          ((fx< idx off) (slice-dv-list (cdr xs) (fx+ idx 1) off lim taken acc))
+          ((fx>= taken lim) (cons (reverse acc) taken))
+          (t (slice-dv-list (cdr xs) (fx+ idx 1) off lim (fx+ taken 1) (cons (car xs) acc)))))
+
+  ;; Convert sorted slot IDs into paginated CapRecord metadata maps (redacting all payload bytes).
+  (def- inspect-caps-loop ((ks (list i64)) (ct (map i64 acc/CapRecord)) (idx i64) (off i64) (lim i64)
+                           (taken i64) (acc (list DesktopVal))) -> (pair (list DesktopVal) i64)
+    (cond
+      ((null ks) (cons (reverse acc) taken))
+      ((fx< idx off) (inspect-caps-loop (cdr ks) ct (fx+ idx 1) off lim taken acc))
+      ((fx>= taken lim) (cons (reverse acc) taken))
+      (t
+       (let* ((c (get ct (car ks)))
+              (m0 (pi (pi (pi (pi (pi (pi (pi (pi (map) "slot_id" (acc/caprecord-slot-id c))
+                                              "cap_kind" (acc/caprecord-cap-kind c)) "owner_dom" (acc/caprecord-owner-dom c))
+                                          "owner_gen" (acc/caprecord-owner-gen c)) "space_id" (acc/caprecord-space-id c))
+                                  "obj_id" (acc/caprecord-obj-id c)) "obj_epoch" (acc/caprecord-obj-epoch c))
+                      "slot_epoch" (acc/caprecord-slot-epoch c)))
+              (m (pb (pi (pi (pi (pi (pi (pi (pi m0 "policy_epoch" (acc/caprecord-policy-epoch c))
+                                             "op_mask" (acc/caprecord-op-mask c)) "sink_mask" (acc/caprecord-sink-mask c))
+                                     "meta_mask" (acc/caprecord-meta-mask c)) "flags" (acc/caprecord-flags c))
+                             "max_cls" (acc/caprecord-max-cls c)) "lease_exp" (acc/caprecord-lease-exp c))
+                     "active" (acc/caprecord-active c))))
+         (inspect-caps-loop (cdr ks) ct (fx+ idx 1) off lim (fx+ taken 1) (cons (DvMap m) acc))))))
+
+  ;; Return paginated Security Inspector Space/Snapshot/CapRecord metadata (zero object payload bytes).
+  (def os-fs-desktop-inspect-caps ((dfs DesktopFsState) (cap-off i64) (cap-lim i64)
+                                   (snap-off i64) (snap-lim i64)) -> DesktopFsOut
+    (let ((st (desktopfsstate-store dfs)))
+      (cond
+        ((or (null st) (not (can-read-phase-p (desktopfsstate-mount-phase dfs)))) (err-clean dfs "ERR_STATE" "store not inspectable"))
+        ((or (fx< cap-off 0) (fx< cap-lim 1) (fx> cap-lim 128) (fx< snap-off 0) (fx< snap-lim 1) (fx> snap-lim 16))
+         (err-clean dfs "ERR_ARG" "pagination bounds"))
+        (t
+         (let* ((sps (fsstore-spaces st)) (sids (sort-i64 (map-keys sps) nil))
+                (ct (fsstore-cap-table st)) (cids (sort-i64 (map-keys ct) nil))
+                (tot-caps (len cids)) (caps-p (inspect-caps-loop cids ct 0 cap-off cap-lim 0 nil))
+                (all-snaps (collect-all-snaps sids sps nil)) (tot-snaps (len all-snaps))
+                (snaps-p (slice-dv-list all-snaps 0 snap-off snap-lim 0 nil)))
+           (mk-ok dfs (FS-OUTCOME-OK) nil
+                  (pb (pi (put (pb (pi (put (put (map) "spaces" (inspect-spaces-loop sids sps nil))
+                                            "snapshots" (DvList (car snaps-p))) "total_snaps" tot-snaps)
+                                   "snaps_truncated" (fx< (fx+ snap-off (cdr snaps-p)) tot-snaps))
+                               "caps" (DvList (car caps-p))) "total_caps" tot-caps)
+                      "caps_truncated" (fx< (fx+ cap-off (cdr caps-p)) tot-caps))))))))
+
+  ;; Boot-local TCB-confirmed slot revocation executed strictly under dom=1 admin slot (media_changed = nil).
+  (def os-fs-desktop-revoke-slot ((dfs DesktopFsState) (space-id i64) (target-slot i64) (now-ms i64)) -> DesktopFsOut
+    (let ((werr (check-write-phase dfs)))
+      (if (not (null werr)) werr
+        (let ((st (desktopfsstate-store dfs)) (aslot (os-fs-desktop-admin-slot dfs space-id)))
+          (cond
+            ((or (null st) (fx<= aslot 0)) (err-clean dfs "ERR_RIGHTS" "no admin slot"))
+            ((fx= target-slot aslot) (err-clean dfs "ERR_RIGHTS" "cannot revoke admin slot"))
+            (t
+             (let ((rr (os-fs-cap-revoke-slot st aslot 1 now-ms target-slot)))
+               (if (res/err-p rr) (err-clean dfs (res/err-err rr) (res/err-err rr))
+                 (mk-ok (dfs-refresh dfs (res/ok-val rr)) (FS-OUTCOME-OK) nil
+                        (pb (pi (pi (map) "space_id" space-id) "revoked_slot" target-slot) "boot_local" t))))))))))
+
+  ;; Irreversible durable Space epoch revocation (3:FENCE) executed strictly under dom=1 admin slot.
+  (def os-fs-desktop-revoke-space ((dfs DesktopFsState) (space-id i64) (now-ms i64)) -> DesktopFsOut
+    (let ((werr (check-write-phase dfs)))
+      (if (not (null werr)) werr
+        (let ((st (desktopfsstate-store dfs)) (aslot (os-fs-desktop-admin-slot dfs space-id)))
+          (if (or (null st) (fx<= aslot 0)) (err-clean dfs "ERR_RIGHTS" "no admin slot")
+            (let* ((out (os-fs-revoke-space st aslot 1 now-ms space-id))
+                   (sp1 (if (os-fs-outcome-ok-p out) (os-fs-get-space (fsoutcome-store out) space-id) nil))
+                   (pl (if (null sp1) (map)
+                         (pb (pi (pi (pi (map) "space_id" space-id) "obj_epoch" (spacestate-obj-epoch sp1))
+                                 "space_gen" (spacestate-space-gen sp1)) "op_revoked" (spacestate-op-revoked sp1))))
+                   (res-out (apply-fs-outcome dfs st out pl)))
+              (if (desktopfsout-ok res-out)
+                (let* ((d1 (desktopfsout-state res-out))
+                       (ws1 (del (del (desktopfsstate-work-slots d1) (work-key 3 space-id)) (work-key 2 space-id)))
+                       (d2 (dfs-upd d1 (desktopfsstate-store d1) nil ws1 (del (desktopfsstate-admin-slots d1) space-id)
+                                    (desktopfsstate-mount-phase d1) (desktopfsstate-quarantine-origin d1)
+                                    (desktopfsstate-dirty d1) (desktopfsstate-dirty-seq d1)
+                                    (fx+ (desktopfsstate-fence-seq d1) 1)
+                                    (desktopfsstate-last-persist-sha256 d1) (desktopfsstate-load d1))))
+                  (make-desktopfsout d2 t "OK" "" (desktopfsout-outcome-kind res-out)
+                                     (desktopfsout-media-changed res-out) (desktopfsout-dirty res-out) pl))
+                res-out))))))))

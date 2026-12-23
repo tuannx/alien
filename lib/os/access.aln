@@ -1,0 +1,1304 @@
+;;; lib/os/access.aln -- Proven Access: the pure AlienFS capability, flow and provenance kernel
+;;;
+;;; 100% pure (--caps none --strict-types), zero heap allocation in the 16 scalar decision roots (Root 17
+;;; allocates retained list cells), zero string parsing,
+;;; zero crypto. The 17 alien-lean roots below use only fx* comparisons, fxand masks and structural list
+;;; recursion, so build/alien-lean extracts them byte-for-byte into bench/verify/os/OsAccessExtracted.lean and
+;;; bench/verify/os/OsAccessSafety.lean proves A1..A16 and W1..W6c directly over the executable code.
+;;; The typed wrappers at the end unpack kernel-authoritative records into the extracted roots.
+;;; Specification: docs/ALIEN-FS-PROVEN-ACCESS-DESIGN.md (sections 3.1 to 3.4, Appendix A.1).
+
+(module os.access
+  (export
+    ;; Exact bounds, lattices and closed bitmasks (section 3.1)
+    ACC-MAX-ID ACC-MAX-DERIVE-DEPTH ACC-MAX-DOM-SLOTS
+    CLS-PUBLIC CLS-SHARED CLS-SPACE-PRIVATE CLS-SENSITIVE CLS-DENY
+    OP-READ OP-WRITE OP-CREATE OP-DELETE OP-SNAPSHOT OP-QUERY OP-MUTATE-MASK
+    TYPE-BLOB TYPE-TEXT TYPE-AML TYPE-AMBC TYPE-ALN TYPE-PHOTO TYPE-NOTE TYPE-TABLE TYPE-MANIFEST
+    TYPE-PACK TYPE-AUDIO TYPE-KEYREF
+    SINK-LOCAL SINK-UI-RENDER SINK-IPC-LOCAL SINK-NET-LOOPBACK SINK-NET-EXTERNAL SINK-AI-AGENT
+    META-GRANT META-REVOKE META-FORK
+    CAP-FLAG-ONESHOT CAP-FLAG-SCOPED-OBJ CAP-FLAG-UNTRUSTED
+    CAP-KIND-SPACE CAP-KIND-VIEW CAP-KIND-OBJECT
+    ;; The 17 mechanically extracted roots (section 3.3)
+    os-acc-valid-id-p os-acc-valid-ts-p os-acc-single-bit6-p os-acc-single-type-p os-acc-valid-masks-p
+    os-acc-lease-ok os-acc-chain-alive os-acc-lifecycle-ok os-acc-hwm-next os-acc-hwm-recv
+    os-acc-egress-allowed-core os-acc-stream-chunk-ok os-acc-entry-visible-core os-acc-fs-allowed-core
+    os-acc-flow-allowed-core os-acc-derive-allowed-core os-acc-filter-object-entries
+    ;; Kernel records (Appendix A.1)
+    DomainState make-domainstate domainstate-p domainstate-dom-id domainstate-name domainstate-gen
+    domainstate-untrusted domainstate-hwm-cls domainstate-foreign-hwm domainstate-sinks-ceil
+    domainstate-slot-count
+    CapRecord make-caprecord caprecord-p caprecord-slot-id caprecord-cap-kind caprecord-parent-slot-id
+    caprecord-parent-slot-epoch caprecord-depth caprecord-boot-id caprecord-space-id caprecord-obj-id
+    caprecord-grantor-dom caprecord-policy-epoch caprecord-pinned-cid caprecord-owner-dom caprecord-owner-gen
+    caprecord-obj-epoch caprecord-slot-epoch caprecord-op-mask caprecord-type-mask caprecord-sink-mask
+    caprecord-meta-mask caprecord-flags caprecord-max-cls caprecord-req-tag caprecord-lease-exp
+    caprecord-active caprecord-with-active caprecord-with-slot-epoch caprecord-with-obj-epoch
+    StreamHandle make-streamhandle streamhandle-p streamhandle-stream-id streamhandle-slot-id
+    streamhandle-slot-epoch streamhandle-oneshot streamhandle-boot-id streamhandle-owner-dom
+    streamhandle-owner-gen streamhandle-space-id streamhandle-obj-id streamhandle-snap-id
+    streamhandle-obj-epoch streamhandle-policy-epoch streamhandle-req-tag streamhandle-pinned-cid
+    streamhandle-lease-exp streamhandle-anc-slots
+    AccObject make-accobject accobject-p accobject-space-id accobject-obj-id accobject-conf-cls
+    accobject-sealed accobject-owner-dom accobject-type-bit accobject-allowed-sinks accobject-origin-foreign
+    accobject-policy-epoch accobject-erased accobject-cid accobject-tags
+    AccCtx make-accctx accctx-p accctx-live-boot accctx-now-ms accctx-live-obj-ep accctx-anc-alive
+    StreamOpenResult make-streamopenresult streamopenresult-p
+    streamopenresult-cap streamopenresult-table streamopenresult-dom streamopenresult-handle
+    ;; Typed wrappers (section 3.2)
+    os-acc-hop-word os-acc-hops-alive os-acc-cap-hops os-acc-cap-anc-alive os-acc-cap-anc-slots
+    os-acc-scope-ok os-acc-entry-tuple os-acc-entry-fields
+    os-acc-check-visible os-acc-check-stat os-acc-check-create os-acc-check-fs os-acc-check-space
+    os-acc-check-space-snapshot os-acc-check-space-snapshot-raw os-acc-check-space-fork os-acc-check-space-revoke
+    os-acc-check-space-wipe os-acc-check-space-rekey
+    os-acc-check-flow os-acc-check-egress os-acc-check-derive os-acc-check-stream-chunk
+    os-acc-check-stream-chunk-live os-acc-filter-visible
+    os-acc-hwm-unpack os-acc-dom-after-read os-acc-dom-after-recv os-acc-export-prov
+    os-acc-untrusted-grant-ok os-acc-scope-narrow-ok os-acc-derive-child os-acc-burn-oneshot
+    os-acc-open-stream os-acc-require)
+
+  (import result :as res)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Exact bounds, orthogonal lattices and closed bitmasks (section 3.1)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Largest positive ID, epoch, generation and timestamp: 2^52 - 1 (matches os-ctr-max).
+  (def ACC-MAX-ID () -> i64 4503599627370495)
+  ;; Maximum capability derivation depth (number of ancestors a slot may have).
+  (def ACC-MAX-DERIVE-DEPTH () -> i64 8)
+  ;; Maximum live slots one domain may hold.
+  (def ACC-MAX-DOM-SLOTS () -> i64 128)
+
+  ;; Confidentiality classes `conf_cls`: public, shared, space-private, sensitive, deny.
+  (def CLS-PUBLIC () -> i64 0)
+  ;; Shared Space objects readable by any holder of a matching cap.
+  (def CLS-SHARED () -> i64 1)
+  ;; Owner-only, or a non-owner owner-granted single-object read cap.
+  (def CLS-SPACE-PRIVATE () -> i64 2)
+  ;; Strictly owner-only, never exported past LOCAL and UI.
+  (def CLS-SENSITIVE () -> i64 3)
+  ;; Unconditional fail-closed class.
+  (def CLS-DENY () -> i64 4)
+
+  ;; Storage operation bits (single-bit requests).
+  (def OP-READ () -> i64 1)
+  ;; Payload or metadata update of an existing object.
+  (def OP-WRITE () -> i64 2)
+  ;; Object creation inside a transaction.
+  (def OP-CREATE () -> i64 4)
+  ;; Object delete or erase.
+  (def OP-DELETE () -> i64 8)
+  ;; Snapshot pin, delete and rollback.
+  (def OP-SNAPSHOT () -> i64 16)
+  ;; Typed query and listing.
+  (def OP-QUERY () -> i64 32)
+  ;; WRITE | CREATE | DELETE.
+  (def OP-MUTATE-MASK () -> i64 14)
+
+  ;; Object type tags (single bits in 1..2048).
+  (def TYPE-BLOB () -> i64 1)
+  ;; UTF-8 text.
+  (def TYPE-TEXT () -> i64 2)
+  ;; Alien markup.
+  (def TYPE-AML () -> i64 4)
+  ;; Alien bytecode.
+  (def TYPE-AMBC () -> i64 8)
+  ;; Alien source.
+  (def TYPE-ALN () -> i64 16)
+  ;; Photo.
+  (def TYPE-PHOTO () -> i64 32)
+  ;; Note.
+  (def TYPE-NOTE () -> i64 64)
+  ;; Table.
+  (def TYPE-TABLE () -> i64 128)
+  ;; System manifest.
+  (def TYPE-MANIFEST () -> i64 256)
+  ;; Package.
+  (def TYPE-PACK () -> i64 512)
+  ;; Audio.
+  (def TYPE-AUDIO () -> i64 1024)
+  ;; Opaque key reference.
+  (def TYPE-KEYREF () -> i64 2048)
+
+  ;; Cross-boundary flow sinks (single bits in 1..32).
+  (def SINK-LOCAL () -> i64 1)
+  ;; Terminal human-facing display.
+  (def SINK-UI-RENDER () -> i64 2)
+  ;; Local IPC to another domain.
+  (def SINK-IPC-LOCAL () -> i64 4)
+  ;; Loopback networking.
+  (def SINK-NET-LOOPBACK () -> i64 8)
+  ;; External networking.
+  (def SINK-NET-EXTERNAL () -> i64 16)
+  ;; AI agent prompt or tool context.
+  (def SINK-AI-AGENT () -> i64 32)
+
+  ;; Capability meta-rights: attenuated derivation.
+  (def META-GRANT () -> i64 1)
+  ;; Slot and Space revocation, rekey and wipe.
+  (def META-REVOKE () -> i64 2)
+  ;; Source-owner-authorized independent fork.
+  (def META-FORK () -> i64 4)
+
+  ;; Capability flags: single use, non-delegable.
+  (def CAP-FLAG-ONESHOT () -> i64 1)
+  ;; Pinned to one obj_id, non-delegable.
+  (def CAP-FLAG-SCOPED-OBJ () -> i64 2)
+  ;; Untrusted-domain confinement, non-delegable.
+  (def CAP-FLAG-UNTRUSTED () -> i64 4)
+
+  ;; Capability kinds: whole-Space cap.
+  (def CAP-KIND-SPACE () -> i64 0)
+  ;; Tag- or CID-narrowed view of a Space.
+  (def CAP-KIND-VIEW () -> i64 1)
+  ;; Single-object cap (always SCOPED-OBJ).
+  (def CAP-KIND-OBJECT () -> i64 2)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Roots 1-8: closed range predicates, lease, ancestor chain and lifecycle
+  ;; ---------------------------------------------------------------------------
+
+  ;; Root 1: positive ID in [1, 2^52 - 1].
+  (def os-acc-valid-id-p ((id i64)) -> bool
+    (and (fx>= id 1) (fx<= id 4503599627370495)))
+
+  ;; Root 2: timestamp or sentinel in [0, 2^52 - 1].
+  (def os-acc-valid-ts-p ((ts i64)) -> bool
+    (and (fx>= ts 0) (fx<= ts 4503599627370495)))
+
+  ;; Root 3: exactly one operation or sink bit in {1, 2, 4, 8, 16, 32}.
+  (def os-acc-single-bit6-p ((b i64)) -> bool
+    (or (fx= b 1) (fx= b 2) (fx= b 4) (fx= b 8) (fx= b 16) (fx= b 32)))
+
+  ;; Root 4: exactly one object type bit in {1, 2, 4, ..., 2048}.
+  (def os-acc-single-type-p ((ty i64)) -> bool
+    (or (fx= ty 1) (fx= ty 2) (fx= ty 4) (fx= ty 8) (fx= ty 16) (fx= ty 32)
+        (fx= ty 64) (fx= ty 128) (fx= ty 256) (fx= ty 512) (fx= ty 1024) (fx= ty 2048)))
+
+  ;; Root 5: every closed capability mask and the provenance pair lie in range.
+  (def os-acc-valid-masks-p ((op-m i64) (ty-m i64) (sk-m i64) (meta-m i64)
+                             (flags i64) (max-cls i64) (hwm i64) (fhwm i64)) -> bool
+    (and (fx>= op-m 0) (fx<= op-m 63) (fx>= ty-m 0) (fx<= ty-m 4095)
+         (fx>= sk-m 0) (fx<= sk-m 63) (fx>= meta-m 0) (fx<= meta-m 7)
+         (fx>= flags 0) (fx<= flags 7) (fx>= max-cls 0) (fx<= max-cls 3)
+         (fx>= hwm 0) (fx<= hwm 4) (fx>= fhwm 0) (fx<= fhwm 4)))
+
+  ;; Root 6: monotonic boot-local lease; 0 never expires in this boot, >0 needs 1 <= now <= lease.
+  (def os-acc-lease-ok ((now-ms i64) (lease-exp i64)) -> bool
+    (and (fx>= now-ms 0) (fx<= now-ms 4503599627370495)
+         (fx>= lease-exp 0) (fx<= lease-exp 4503599627370495)
+         (or (fx= lease-exp 0)
+             (and (fx>= now-ms 1) (fx<= now-ms lease-exp)))))
+
+  ;; One ancestor hop word: all five liveness bits (31) below the depth, the canonical 0 at or past it.
+  (def- os-acc-hop-ok ((depth i64) (i i64) (h i64)) -> bool
+    (and (fx>= h 0) (fx<= h 31)
+         (or (fx>= i depth) (fx= h 31))
+         (or (fx< i depth) (fx= h 0))))
+
+  ;; Root 7: depth-8 ancestor chain; hop bits are present(1) active(2) epoch(4) generation(8) lease(16).
+  (def os-acc-chain-alive ((depth i64) (h0 i64) (h1 i64) (h2 i64) (h3 i64)
+                           (h4 i64) (h5 i64) (h6 i64) (h7 i64)) -> bool
+    (and (fx>= depth 0) (fx<= depth 8)
+         (os-acc-hop-ok depth 0 h0) (os-acc-hop-ok depth 1 h1) (os-acc-hop-ok depth 2 h2)
+         (os-acc-hop-ok depth 3 h3) (os-acc-hop-ok depth 4 h4) (os-acc-hop-ok depth 5 h5)
+         (os-acc-hop-ok depth 6 h6) (os-acc-hop-ok depth 7 h7)))
+
+  ;; Root 8: authoritative cap lifecycle: active, object not erased, ancestors alive, and boot, owner,
+  ;; generation, object epoch and slot epoch all valid and equal to the live kernel values.
+  (def os-acc-lifecycle-ok ((cap-active i64) (obj-erased i64) (anc-alive i64)
+                            (cap-boot i64) (live-boot i64)
+                            (cap-owner i64) (caller-dom i64)
+                            (cap-gen i64) (caller-gen i64)
+                            (cap-obj-ep i64) (live-obj-ep i64)
+                            (cap-slot-ep i64) (live-slot-ep i64)) -> bool
+    (and (fx= cap-active 1) (fx= obj-erased 0) (fx= anc-alive 1)
+         (fx>= cap-boot 1) (fx<= cap-boot 4503599627370495) (fx= cap-boot live-boot)
+         (fx>= cap-owner 1) (fx<= cap-owner 4503599627370495) (fx= cap-owner caller-dom)
+         (fx>= cap-gen 1) (fx<= cap-gen 4503599627370495) (fx= cap-gen caller-gen)
+         (fx>= cap-obj-ep 1) (fx<= cap-obj-ep 4503599627370495) (fx= cap-obj-ep live-obj-ep)
+         (fx>= cap-slot-ep 1) (fx<= cap-slot-ep 4503599627370495) (fx= cap-slot-ep live-slot-ep)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Roots 9-12: provenance merges, generic egress and stream continuation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Root 9: provenance after a caller-visible delivery, packed hwm | fhwm << 4 | sinks << 8, or -1 when
+  ;; any input leaves its closed range. fHWM rises only on class >= 2 data that is foreign to the caller.
+  (def os-acc-hwm-next ((cur-hwm i64) (cur-fhwm i64) (cur-sinks i64)
+                        (obj-cls i64) (origin-foreign i64) (obj-sinks i64)
+                        (caller-dom i64) (obj-owner i64)) -> i64
+    (if (not (and (fx>= cur-hwm 0) (fx<= cur-hwm 4) (fx>= cur-fhwm 0) (fx<= cur-fhwm 4)
+                  (fx>= cur-sinks 0) (fx<= cur-sinks 63) (fx>= obj-cls 0) (fx<= obj-cls 4)
+                  (fx>= origin-foreign 0) (fx<= origin-foreign 1) (fx>= obj-sinks 0) (fx<= obj-sinks 63)
+                  (fx>= caller-dom 1) (fx<= caller-dom 4503599627370495)
+                  (fx>= obj-owner 1) (fx<= obj-owner 4503599627370495)))
+      -1
+      (let* ((nh (if (fx>= cur-hwm obj-cls) cur-hwm obj-cls))
+             (fc (if (and (fx>= obj-cls 2) (or (not (fx= caller-dom obj-owner)) (fx= origin-foreign 1)))
+                   obj-cls
+                   0))
+             (nf (if (fx>= cur-fhwm fc) cur-fhwm fc))
+             (ns (fxand cur-sinks obj-sinks)))
+        (fx+ (fx+ nh (fx* nf 16)) (fx* ns 256)))))
+
+  ;; Root 10: receiver provenance after an IPC or loopback delivery carrying the sender tuple, packed as in
+  ;; root 9 or -1 out of range. A cross-domain class >= 2 sender raises the receiver's fHWM.
+  (def os-acc-hwm-recv ((recv-hwm i64) (recv-fhwm i64) (recv-sinks i64)
+                        (snd-hwm i64) (snd-fhwm i64) (snd-sinks i64)
+                        (snd-dom i64) (recv-dom i64)) -> i64
+    (if (not (and (fx>= recv-hwm 0) (fx<= recv-hwm 4) (fx>= recv-fhwm 0) (fx<= recv-fhwm 4)
+                  (fx>= recv-sinks 0) (fx<= recv-sinks 63) (fx>= snd-hwm 0) (fx<= snd-hwm 4)
+                  (fx>= snd-fhwm 0) (fx<= snd-fhwm 4) (fx>= snd-sinks 0) (fx<= snd-sinks 63)
+                  (fx>= snd-dom 1) (fx<= snd-dom 4503599627370495)
+                  (fx>= recv-dom 1) (fx<= recv-dom 4503599627370495)))
+      -1
+      (let* ((nh (if (fx>= recv-hwm snd-hwm) recv-hwm snd-hwm))
+             (fc (if (and (not (fx= snd-dom recv-dom)) (fx>= snd-hwm 2)) snd-hwm 0))
+             (f1 (if (fx>= snd-fhwm fc) snd-fhwm fc))
+             (nf (if (fx>= recv-fhwm f1) recv-fhwm f1))
+             (ns (fxand recv-sinks snd-sinks)))
+        (fx+ (fx+ nh (fx* nf 16)) (fx* ns 256)))))
+
+  ;; Domain-level sink gate shared by generic egress and object export: one sink bit allowed by the cap
+  ;; and the domain ceiling; HWM >= 3 or fHWM >= 2 confines to LOCAL/UI, HWM == 2 bans NET-EXTERNAL/AI-AGENT.
+  (def- os-acc-sink-gate-ok ((cap-sinks i64) (dom-hwm i64) (dom-fhwm i64) (dom-sinks-ceil i64)
+                             (req-sink i64)) -> bool
+    (and (or (fx= req-sink 1) (fx= req-sink 2) (fx= req-sink 4) (fx= req-sink 8) (fx= req-sink 16) (fx= req-sink 32))
+         (fx>= cap-sinks 0) (fx<= cap-sinks 63) (fx>= dom-sinks-ceil 0) (fx<= dom-sinks-ceil 63)
+         (fx>= dom-hwm 0) (fx<= dom-hwm 4) (fx>= dom-fhwm 0) (fx<= dom-fhwm 4)
+         (fx= (fxand cap-sinks req-sink) req-sink)
+         (fx= (fxand dom-sinks-ceil req-sink) req-sink)
+         (or (and (fx< dom-hwm 3) (fx< dom-fhwm 2)) (fx<= req-sink 2))
+         (or (not (fx= dom-hwm 2)) (fx<= req-sink 8))))
+
+  ;; Root 11: generic domain egress (IPC frame, packet, prompt) through a live egress cap.
+  (def os-acc-egress-allowed-core ((cap-active i64) (anc-alive i64)
+                                   (cap-boot i64) (live-boot i64)
+                                   (cap-owner i64) (caller-dom i64)
+                                   (cap-gen i64) (caller-gen i64)
+                                   (cap-obj-ep i64) (live-obj-ep i64)
+                                   (cap-slot-ep i64) (live-slot-ep i64)
+                                   (cap-sinks i64) (dom-hwm i64) (dom-fhwm i64) (dom-sinks-ceil i64)
+                                   (req-sink i64) (now-ms i64) (lease-exp i64)) -> bool
+    (and (os-acc-lifecycle-ok cap-active 0 anc-alive cap-boot live-boot cap-owner caller-dom
+                              cap-gen caller-gen cap-obj-ep live-obj-ep cap-slot-ep live-slot-ep)
+         (os-acc-lease-ok now-ms lease-exp)
+         (os-acc-sink-gate-ok cap-sinks dom-hwm dom-fhwm dom-sinks-ceil req-sink)))
+
+  ;; Root 12: per-chunk continuation of an open read stream. A ONESHOT stream survives its own burn
+  ;; (slot inactive, epoch unchanged) but every stream dies on a slot-epoch bump, erasure, revoked ancestor,
+  ;; policy change, scope loss, quarantine, respawn, reboot or lease expiry.
+  (def os-acc-stream-chunk-ok ((obj-erased i64) (anc-alive i64)
+                               (s-oneshot i64) (slot-active i64)
+                               (s-slot-ep i64) (live-slot-ep i64)
+                               (s-boot i64) (live-boot i64)
+                               (s-owner i64) (caller-dom i64)
+                               (s-gen i64) (caller-gen i64)
+                               (s-obj-ep i64) (live-obj-ep i64)
+                               (s-pol-ep i64) (live-pol-ep i64)
+                               (s-scope-ok i64) (quarantined i64)
+                               (now-ms i64) (s-lease i64)) -> bool
+    (and (os-acc-lease-ok now-ms s-lease)
+         (fx= obj-erased 0) (fx= anc-alive 1)
+         (or (fx= s-oneshot 0) (fx= s-oneshot 1)) (or (fx= slot-active 0) (fx= slot-active 1))
+         (or (fx= s-oneshot 1) (fx= slot-active 1))
+         (fx= s-scope-ok 1) (fx= quarantined 0)
+         (fx>= s-slot-ep 1) (fx<= s-slot-ep 4503599627370495) (fx= s-slot-ep live-slot-ep)
+         (fx>= s-boot 1) (fx<= s-boot 4503599627370495) (fx= s-boot live-boot)
+         (fx>= s-owner 1) (fx<= s-owner 4503599627370495) (fx= s-owner caller-dom)
+         (fx>= s-gen 1) (fx<= s-gen 4503599627370495) (fx= s-gen caller-gen)
+         (fx>= s-obj-ep 1) (fx<= s-obj-ep 4503599627370495) (fx= s-obj-ep live-obj-ep)
+         (fx>= s-pol-ep 1) (fx<= s-pol-ep 4503599627370495) (fx= s-pol-ep live-pol-ep)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Roots 13-15: object visibility, storage access and object export
+  ;; ---------------------------------------------------------------------------
+
+  ;; Object checks shared by roots 13-15: Space match, scoped-object pinning, valid IDs and epochs, closed
+  ;; class ranges, scope, and the class ownership rules (class 3 owner-only; non-owner class 2 needs an
+  ;; owner-granted SCOPED-OBJ cap at the live policy epoch).
+  (def- os-acc-obj-common-ok ((caller-dom i64) (cap-space i64) (target-space i64)
+                              (cap-obj-id i64) (target-obj-id i64) (cap-grantor i64)
+                              (cap-pol-ep i64) (obj-pol-ep i64) (cap-types i64) (cap-flags i64)
+                              (cap-max-cls i64) (conf-cls i64) (sealed i64) (obj-owner i64)
+                              (scope-ok i64)) -> bool
+    (and (fx>= cap-space 1) (fx<= cap-space 4503599627370495) (fx= cap-space target-space)
+         (fx>= cap-grantor 1) (fx<= cap-grantor 4503599627370495)
+         (fx>= cap-pol-ep 1) (fx<= cap-pol-ep 4503599627370495)
+         (fx>= obj-pol-ep 1) (fx<= obj-pol-ep 4503599627370495)
+         (fx>= obj-owner 1) (fx<= obj-owner 4503599627370495)
+         (fx>= cap-types 1) (fx<= cap-types 4095)
+         (fx>= cap-flags 0) (fx<= cap-flags 7)
+         (fx>= cap-max-cls 0) (fx<= cap-max-cls 3)
+         (fx>= conf-cls 0) (fx<= conf-cls 3) (fx<= conf-cls cap-max-cls)
+         (or (fx= sealed 0) (fx= sealed 1))
+         (fx= scope-ok 1)
+         (or (not (fx= (fxand cap-flags 2) 2))
+             (and (fx= cap-obj-id target-obj-id) (fx= cap-pol-ep obj-pol-ep)))
+         (or (fx= (fxand cap-flags 2) 2) (fx= cap-obj-id 0))
+         (or (not (fx= conf-cls 3)) (fx= caller-dom obj-owner))
+         (or (not (fx= conf-cls 2)) (fx= caller-dom obj-owner)
+             (and (fx= (fxand cap-flags 2) 2) (fx= cap-grantor obj-owner) (fx= cap-pol-ep obj-pol-ep)))))
+
+  ;; A live object of exactly one type bit, inside the cap's type mask.
+  (def- os-acc-obj-target-ok ((target-obj-id i64) (cap-types i64) (obj-type i64)) -> bool
+    (and (fx>= target-obj-id 1) (fx<= target-obj-id 4503599627370495)
+         (or (fx= obj-type 1) (fx= obj-type 2) (fx= obj-type 4) (fx= obj-type 8) (fx= obj-type 16)
+             (fx= obj-type 32) (fx= obj-type 64) (fx= obj-type 128) (fx= obj-type 256) (fx= obj-type 512)
+             (fx= obj-type 1024) (fx= obj-type 2048))
+         (fx= (fxand cap-types obj-type) obj-type)))
+
+  ;; Caller-visible delivery mode: READ or READ|QUERY held by the cap, SINK-LOCAL on cap AND object (so
+  ;; UI-only data stays on the compositor path), and non-owner class 2 rows never survive a QUERY.
+  (def- os-acc-visible-mode-ok ((caller-dom i64) (obj-owner i64) (conf-cls i64) (cap-ops i64)
+                                (req-ops-mask i64) (cap-sinks i64) (obj-sinks i64)) -> bool
+    (and (or (fx= req-ops-mask 1) (fx= req-ops-mask 33))
+         (fx>= cap-ops 0) (fx<= cap-ops 63) (fx= (fxand cap-ops req-ops-mask) req-ops-mask)
+         (fx>= cap-sinks 0) (fx<= cap-sinks 63) (fx>= obj-sinks 0) (fx<= obj-sinks 63)
+         (fx= (fxand cap-sinks 1) 1) (fx= (fxand obj-sinks 1) 1)
+         (or (not (fx= conf-cls 2)) (fx= caller-dom obj-owner) (fx= req-ops-mask 1))))
+
+  ;; Root 13: shared caller-visible read and inspection predicate (fs-read, fs-stat, fs-query rows,
+  ;; fs-log-read-range, stream open), req-ops-mask 1 (READ) or 33 (READ|QUERY).
+  (def os-acc-entry-visible-core ((cap-active i64) (obj-erased i64) (anc-alive i64)
+                                  (cap-boot i64) (live-boot i64)
+                                  (cap-owner i64) (caller-dom i64)
+                                  (cap-gen i64) (caller-gen i64)
+                                  (cap-obj-ep i64) (live-obj-ep i64)
+                                  (cap-slot-ep i64) (live-slot-ep i64)
+                                  (cap-space i64) (target-space i64)
+                                  (cap-obj-id i64) (target-obj-id i64)
+                                  (cap-grantor i64) (cap-pol-ep i64) (obj-pol-ep i64)
+                                  (cap-ops i64) (req-ops-mask i64) (cap-types i64) (cap-sinks i64)
+                                  (cap-flags i64) (cap-max-cls i64)
+                                  (conf-cls i64) (sealed i64)
+                                  (obj-owner i64) (obj-type i64) (obj-sinks i64)
+                                  (scope-ok i64) (now-ms i64) (lease-exp i64)) -> bool
+    (and (os-acc-lifecycle-ok cap-active obj-erased anc-alive cap-boot live-boot cap-owner caller-dom
+                              cap-gen caller-gen cap-obj-ep live-obj-ep cap-slot-ep live-slot-ep)
+         (os-acc-lease-ok now-ms lease-exp)
+         (os-acc-obj-common-ok caller-dom cap-space target-space cap-obj-id target-obj-id cap-grantor
+                               cap-pol-ep obj-pol-ep cap-types cap-flags cap-max-cls conf-cls sealed
+                               obj-owner scope-ok)
+         (os-acc-obj-target-ok target-obj-id cap-types obj-type)
+         (os-acc-visible-mode-ok caller-dom obj-owner conf-cls cap-ops req-ops-mask cap-sinks obj-sinks)))
+
+  ;; Storage target: an object-level request names one live object of a type in the cap's mask; a
+  ;; Space-level request (target-obj-id 0, the only form OP-SNAPSHOT takes, never OP-CREATE) needs a
+  ;; durable cap with no flags (stated bitwise for SCOPED-OBJ too, so the extracted predicate stays linear)
+  ;; and the 0 type sentinel.
+  (def- os-acc-fs-target-ok ((target-obj-id i64) (cap-types i64) (cap-flags i64) (obj-type i64)
+                             (req-op i64)) -> bool
+    (or (and (fx= target-obj-id 0) (fx= cap-flags 0) (not (fx= (fxand cap-flags 2) 2)) (fx= obj-type 0)
+             (or (fx= req-op 2) (fx= req-op 8) (fx= req-op 16)))
+        (and (not (fx= req-op 16)) (os-acc-obj-target-ok target-obj-id cap-types obj-type))))
+
+  ;; Per-operation storage rules: closed ranges, non-owner class 2 read-only, SINK-LOCAL for READ/QUERY,
+  ;; sealed immutability, write-down / sink / foreign-provenance publication, monotonic tightening on WRITE,
+  ;; unscoped owner-stamped CREATE, and no class >= 2 write-down by DELETE.
+  (def- os-acc-fs-op-ok ((caller-dom i64) (obj-owner i64) (conf-cls i64) (sealed i64) (cap-ops i64)
+                         (cap-sinks i64) (cap-flags i64) (cap-max-cls i64) (new-cls i64) (new-sealed i64)
+                         (old-sinks i64) (new-sinks i64) (old-foreign i64) (new-foreign i64)
+                         (space-min-cls i64) (dom-hwm i64) (dom-fhwm i64) (dom-sinks-ceil i64)
+                         (req-op i64)) -> bool
+    (and (or (fx= req-op 1) (fx= req-op 2) (fx= req-op 4) (fx= req-op 8) (fx= req-op 16) (fx= req-op 32))
+         (fx>= cap-ops 0) (fx<= cap-ops 63) (fx= (fxand cap-ops req-op) req-op)
+         (fx>= cap-sinks 0) (fx<= cap-sinks 63) (fx>= old-sinks 0) (fx<= old-sinks 63)
+         (fx>= new-sinks 0) (fx<= new-sinks 63) (fx>= dom-sinks-ceil 0) (fx<= dom-sinks-ceil 63)
+         (fx>= new-cls 0) (fx<= new-cls 3) (fx>= space-min-cls 0) (fx<= space-min-cls 3)
+         (or (fx= new-sealed 0) (fx= new-sealed 1))
+         (or (fx= old-foreign 0) (fx= old-foreign 1)) (or (fx= new-foreign 0) (fx= new-foreign 1))
+         (fx>= dom-hwm 0) (fx<= dom-hwm 4) (fx>= dom-fhwm 0) (fx<= dom-fhwm 4)
+         (or (not (fx= conf-cls 2)) (fx= caller-dom obj-owner) (fx= req-op 1))
+         (or (not (or (fx= req-op 1) (fx= req-op 32)))
+             (and (fx= (fxand cap-sinks 1) 1) (fx= (fxand old-sinks 1) 1)))
+         (or (not (or (fx= req-op 2) (fx= req-op 4) (fx= req-op 8)))
+             (and (fx= sealed 0) (fx= new-sealed 0)))
+         (or (not (or (fx= req-op 2) (fx= req-op 4)))
+             (and (fx>= new-cls dom-hwm) (fx>= new-cls space-min-cls) (fx<= new-cls cap-max-cls)
+                  (fx= (fxand new-sinks (fxand old-sinks dom-sinks-ceil)) new-sinks)
+                  (or (fx< dom-fhwm 2) (fx= new-foreign 1))))
+         (or (not (fx= req-op 2))
+             (and (fx>= new-cls conf-cls) (or (fx= old-foreign 0) (fx= new-foreign 1))
+                  (or (fx< new-cls 2) (fx= caller-dom obj-owner))))
+         (or (not (fx= req-op 4))
+             (and (fx= (fxand cap-flags 2) 0) (fx= caller-dom obj-owner) (fx= conf-cls new-cls)
+                  (fx= old-foreign 0)))
+         (or (not (fx= req-op 8)) (fx< dom-hwm 2) (fx>= conf-cls dom-hwm))))
+
+  ;; Root 14: full storage access decision for one single-bit req-op.
+  (def os-acc-fs-allowed-core ((cap-active i64) (obj-erased i64) (anc-alive i64)
+                               (cap-boot i64) (live-boot i64)
+                               (cap-owner i64) (caller-dom i64)
+                               (cap-gen i64) (caller-gen i64)
+                               (cap-obj-ep i64) (live-obj-ep i64)
+                               (cap-slot-ep i64) (live-slot-ep i64)
+                               (cap-space i64) (target-space i64)
+                               (cap-obj-id i64) (target-obj-id i64)
+                               (cap-grantor i64) (cap-pol-ep i64) (obj-pol-ep i64)
+                               (cap-ops i64) (cap-types i64) (cap-sinks i64)
+                               (cap-flags i64) (cap-max-cls i64)
+                               (conf-cls i64) (sealed i64) (new-cls i64) (new-sealed i64)
+                               (old-sinks i64) (new-sinks i64)
+                               (old-foreign i64) (new-foreign i64)
+                               (space-min-cls i64) (dom-hwm i64) (dom-fhwm i64) (dom-sinks-ceil i64)
+                               (obj-owner i64) (obj-type i64)
+                               (scope-ok i64) (req-op i64) (now-ms i64) (lease-exp i64)) -> bool
+    (and (os-acc-lifecycle-ok cap-active obj-erased anc-alive cap-boot live-boot cap-owner caller-dom
+                              cap-gen caller-gen cap-obj-ep live-obj-ep cap-slot-ep live-slot-ep)
+         (os-acc-lease-ok now-ms lease-exp)
+         (os-acc-obj-common-ok caller-dom cap-space target-space cap-obj-id target-obj-id cap-grantor
+                               cap-pol-ep obj-pol-ep cap-types cap-flags cap-max-cls conf-cls sealed
+                               obj-owner scope-ok)
+         (os-acc-fs-target-ok target-obj-id cap-types cap-flags obj-type req-op)
+         (os-acc-fs-op-ok caller-dom obj-owner conf-cls sealed cap-ops cap-sinks cap-flags cap-max-cls
+                          new-cls new-sealed old-sinks new-sinks old-foreign new-foreign
+                          space-min-cls dom-hwm dom-fhwm dom-sinks-ceil req-op)))
+
+  ;; Object-specific export rules: READ held, sink allowed by the object, class 3 to LOCAL/UI only, class 2
+  ;; never to NET-EXTERNAL/AI-AGENT, foreign class >= 2 and non-owner class 2 to LOCAL/UI only.
+  (def- os-acc-flow-obj-ok ((caller-dom i64) (obj-owner i64) (conf-cls i64) (obj-foreign i64)
+                            (cap-ops i64) (obj-sinks i64) (req-sink i64)) -> bool
+    (and (fx>= cap-ops 0) (fx<= cap-ops 63) (fx= (fxand cap-ops 1) 1)
+         (fx>= obj-sinks 0) (fx<= obj-sinks 63) (fx= (fxand obj-sinks req-sink) req-sink)
+         (or (fx= obj-foreign 0) (fx= obj-foreign 1))
+         (or (not (fx= conf-cls 3)) (fx<= req-sink 2))
+         (or (not (fx= conf-cls 2)) (fx<= req-sink 8))
+         (or (fx< conf-cls 2) (fx= obj-foreign 0) (fx<= req-sink 2))
+         (or (not (fx= conf-cls 2)) (fx= caller-dom obj-owner) (fx<= req-sink 2))))
+
+  ;; Root 15: direct object export (flow-export) of one object to one sink, checking the authoritative
+  ;; origin-foreign bit directly so a foreign-origin object stays confined even right after respawn.
+  (def os-acc-flow-allowed-core ((cap-active i64) (obj-erased i64) (anc-alive i64)
+                                 (cap-boot i64) (live-boot i64)
+                                 (cap-owner i64) (caller-dom i64)
+                                 (cap-gen i64) (caller-gen i64)
+                                 (cap-obj-ep i64) (live-obj-ep i64)
+                                 (cap-slot-ep i64) (live-slot-ep i64)
+                                 (cap-space i64) (target-space i64)
+                                 (cap-obj-id i64) (target-obj-id i64)
+                                 (cap-grantor i64) (cap-pol-ep i64) (obj-pol-ep i64)
+                                 (cap-ops i64) (cap-sinks i64) (cap-types i64)
+                                 (cap-flags i64) (cap-max-cls i64)
+                                 (conf-cls i64) (sealed i64) (obj-foreign i64)
+                                 (dom-hwm i64) (dom-fhwm i64) (dom-sinks-ceil i64)
+                                 (obj-owner i64) (obj-type i64) (obj-sinks i64)
+                                 (scope-ok i64) (req-sink i64) (now-ms i64) (lease-exp i64)) -> bool
+    (and (os-acc-lifecycle-ok cap-active obj-erased anc-alive cap-boot live-boot cap-owner caller-dom
+                              cap-gen caller-gen cap-obj-ep live-obj-ep cap-slot-ep live-slot-ep)
+         (os-acc-lease-ok now-ms lease-exp)
+         (os-acc-obj-common-ok caller-dom cap-space target-space cap-obj-id target-obj-id cap-grantor
+                               cap-pol-ep obj-pol-ep cap-types cap-flags cap-max-cls conf-cls sealed
+                               obj-owner scope-ok)
+         (os-acc-obj-target-ok target-obj-id cap-types obj-type)
+         (os-acc-sink-gate-ok cap-sinks dom-hwm dom-fhwm dom-sinks-ceil req-sink)
+         (os-acc-flow-obj-ok caller-dom obj-owner conf-cls obj-foreign cap-ops obj-sinks req-sink)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Root 16: monotonic capability derivation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Derivation shape: same Space and object epoch, durable unscoped parent, monotonic kind, depth + 1 within
+  ;; the depth-8 and 128-slot limits, kind/flag agreement, grantor stamped as caller, lease never extended.
+  (def- os-acc-derive-shape-ok ((p-space i64) (c-space i64) (p-obj-id i64) (p-kind i64) (c-kind i64)
+                                (c-scoped i64) (p-flags i64) (c-flags i64) (p-depth i64) (c-depth i64)
+                                (p-obj-ep i64) (c-obj-ep i64) (dom-slots i64) (scope-narrow-ok i64)
+                                (c-owner i64) (c-grantor i64) (caller-dom i64) (p-lease i64)
+                                (c-lease i64)) -> bool
+    (and (fx>= p-space 1) (fx<= p-space 4503599627370495) (fx= c-space p-space)
+         (fx= p-obj-id 0) (fx= p-flags 0)
+         (fx>= p-kind 0) (fx<= p-kind 2) (fx>= c-kind 0) (fx<= c-kind 2) (fx>= c-kind p-kind)
+         (or (fx= c-scoped 0) (fx= c-scoped 1)) (or (fx= c-scoped 0) (fx>= c-kind 1))
+         (fx>= c-flags 0) (fx<= c-flags 7)
+         (or (not (fx= (fxand c-flags 2) 2)) (fx= c-kind 2))
+         (or (fx= (fxand c-flags 2) 2) (not (fx= c-kind 2)))
+         (fx>= p-depth 0) (fx<= p-depth 7) (fx= c-depth (fx+ p-depth 1))
+         (fx= c-obj-ep p-obj-ep)
+         (fx>= dom-slots 0) (fx<= dom-slots 127)
+         (fx= scope-narrow-ok 1)
+         (fx>= c-owner 1) (fx<= c-owner 4503599627370495) (fx= c-grantor caller-dom)
+         (fx>= c-lease 0) (fx<= c-lease 4503599627370495)
+         (or (fx= p-lease 0) (and (fx>= c-lease 1) (fx<= c-lease p-lease)))))
+
+  ;; Attenuation: every child mask a bitwise subset of the parent's, META-GRANT on the parent, class ceiling
+  ;; non-increasing, and META-FORK redelegated only Space-to-Space by a GRANT|FORK parent.
+  (def- os-acc-derive-masks-ok ((p-ops i64) (p-types i64) (p-sinks i64) (p-meta i64) (p-max-cls i64)
+                                (c-ops i64) (c-types i64) (c-sinks i64) (c-meta i64) (c-max-cls i64)
+                                (p-kind i64) (c-kind i64)) -> bool
+    (and (fx>= p-ops 0) (fx<= p-ops 63) (fx>= c-ops 0) (fx<= c-ops 63) (fx= (fxand c-ops p-ops) c-ops)
+         (fx>= p-types 0) (fx<= p-types 4095) (fx>= c-types 0) (fx<= c-types 4095)
+         (fx= (fxand c-types p-types) c-types)
+         (fx>= p-sinks 0) (fx<= p-sinks 63) (fx>= c-sinks 0) (fx<= c-sinks 63)
+         (fx= (fxand c-sinks p-sinks) c-sinks)
+         (fx>= p-meta 0) (fx<= p-meta 7) (fx>= c-meta 0) (fx<= c-meta 7) (fx= (fxand c-meta p-meta) c-meta)
+         (fx= (fxand p-meta 1) 1)
+         (fx>= p-max-cls 0) (fx<= p-max-cls 3) (fx>= c-max-cls 0) (fx<= c-max-cls 3)
+         (fx<= c-max-cls p-max-cls)
+         (or (not (fx= (fxand c-meta 4) 4))
+             (and (fx= p-kind 0) (fx= c-kind 0) (fx= (fxand p-meta 5) 5)))))
+
+  ;; Target binding: an unscoped child carries the canonical absent-target sentinels and policy epoch 1; a
+  ;; SCOPED-OBJ child names a live single-type object the parent reaches, is stamped with its live policy
+  ;; epoch, and for class >= 2 is minted only by the owner (class 3 and foreign class >= 2 only to itself).
+  (def- os-acc-derive-target-ok ((caller-dom i64) (c-owner i64) (c-flags i64) (c-obj-id i64)
+                                 (c-pol-ep i64) (t-obj-exists i64) (t-obj-owner i64) (t-obj-cls i64)
+                                 (t-obj-type i64) (t-obj-pol-ep i64) (t-obj-foreign i64) (p-types i64)
+                                 (p-max-cls i64)) -> bool
+    (and (or (fx= t-obj-exists 0) (fx= t-obj-exists 1)) (or (fx= t-obj-foreign 0) (fx= t-obj-foreign 1))
+         (fx>= t-obj-cls 0) (fx<= t-obj-cls 4)
+         (fx>= c-pol-ep 1) (fx<= c-pol-ep 4503599627370495)
+         (or (fx= (fxand c-flags 2) 2)
+             (and (fx= c-obj-id 0) (fx= t-obj-exists 0) (fx= t-obj-owner 0) (fx= t-obj-cls 0)
+                  (fx= t-obj-type 0) (fx= t-obj-pol-ep 0) (fx= t-obj-foreign 0) (fx= c-pol-ep 1)))
+         (or (not (fx= (fxand c-flags 2) 2))
+             (and (fx= t-obj-exists 1)
+                  (fx>= c-obj-id 1) (fx<= c-obj-id 4503599627370495)
+                  (fx>= t-obj-owner 1) (fx<= t-obj-owner 4503599627370495)
+                  (fx>= t-obj-pol-ep 1) (fx<= t-obj-pol-ep 4503599627370495) (fx= c-pol-ep t-obj-pol-ep)
+                  (fx<= t-obj-cls 3) (fx<= t-obj-cls p-max-cls)
+                  (or (fx= t-obj-type 1) (fx= t-obj-type 2) (fx= t-obj-type 4) (fx= t-obj-type 8)
+                      (fx= t-obj-type 16) (fx= t-obj-type 32) (fx= t-obj-type 64) (fx= t-obj-type 128)
+                      (fx= t-obj-type 256) (fx= t-obj-type 512) (fx= t-obj-type 1024) (fx= t-obj-type 2048))
+                  (fx= (fxand p-types t-obj-type) t-obj-type)
+                  (or (fx< t-obj-cls 2) (fx= caller-dom t-obj-owner))
+                  (or (not (fx= t-obj-cls 3)) (fx= c-owner caller-dom))
+                  (or (fx= t-obj-foreign 0) (fx< t-obj-cls 2) (fx= c-owner caller-dom))))))
+
+  ;; Confinement: ONESHOT, SCOPED-OBJ, UNTRUSTED and untrusted-target children carry no meta rights; an
+  ;; untrusted target never gets NET-EXTERNAL/AI-AGENT, always gets the UNTRUSTED flag, needs ONESHOT for
+  ;; any mutation and SCOPED-OBJ for WRITE/DELETE.
+  (def- os-acc-derive-confine-ok ((target-untrusted i64) (c-flags i64) (c-meta i64) (c-sinks i64)
+                                  (c-ops i64)) -> bool
+    (and (or (fx= target-untrusted 0) (fx= target-untrusted 1))
+         (or (and (fx= target-untrusted 0) (fx= c-flags 0)) (fx= c-meta 0))
+         (or (fx= target-untrusted 0)
+             (and (fx= (fxand c-sinks 16) 0) (fx= (fxand c-sinks 32) 0) (fx= (fxand c-flags 4) 4)
+                  (or (fx= (fxand c-ops 14) 0) (fx= (fxand c-flags 1) 1))
+                  (or (fx= (fxand c-ops 10) 0) (fx= (fxand c-flags 2) 2))))))
+
+  ;; Root 16: monotonic capability derivation gate (cap-derive) over the live parent and the proposed child.
+  (def os-acc-derive-allowed-core ((p-active i64) (p-anc-alive i64)
+                                   (p-boot i64) (live-boot i64)
+                                   (p-owner i64) (caller-dom i64) (c-owner i64)
+                                   (p-gen i64) (caller-gen i64)
+                                   (p-obj-ep i64) (live-obj-ep i64)
+                                   (p-slot-ep i64) (live-slot-ep i64)
+                                   (p-space i64) (c-space i64)
+                                   (p-obj-id i64) (c-obj-id i64)
+                                   (p-kind i64) (c-kind i64) (c-scoped i64)
+                                   (t-obj-exists i64) (t-obj-owner i64) (t-obj-cls i64)
+                                   (t-obj-type i64) (t-obj-pol-ep i64) (t-obj-foreign i64)
+                                   (c-grantor i64) (c-pol-ep i64)
+                                   (p-ops i64) (p-types i64) (p-sinks i64) (p-meta i64)
+                                   (p-flags i64) (p-max-cls i64) (p-lease i64) (p-depth i64)
+                                   (c-ops i64) (c-types i64) (c-sinks i64) (c-meta i64)
+                                   (c-flags i64) (c-max-cls i64) (c-lease i64) (c-depth i64)
+                                   (c-obj-ep i64) (scope-narrow-ok i64)
+                                   (dom-slots i64) (target-untrusted i64) (now-ms i64)) -> bool
+    (and (os-acc-lifecycle-ok p-active 0 p-anc-alive p-boot live-boot p-owner caller-dom
+                              p-gen caller-gen p-obj-ep live-obj-ep p-slot-ep live-slot-ep)
+         (os-acc-lease-ok now-ms p-lease)
+         (os-acc-derive-shape-ok p-space c-space p-obj-id p-kind c-kind c-scoped p-flags c-flags p-depth
+                                 c-depth p-obj-ep c-obj-ep dom-slots scope-narrow-ok c-owner c-grantor
+                                 caller-dom p-lease c-lease)
+         (os-acc-derive-masks-ok p-ops p-types p-sinks p-meta p-max-cls c-ops c-types c-sinks c-meta
+                                 c-max-cls p-kind c-kind)
+         (os-acc-derive-target-ok caller-dom c-owner c-flags c-obj-id c-pol-ep t-obj-exists t-obj-owner
+                                  t-obj-cls t-obj-type t-obj-pol-ep t-obj-foreign p-types p-max-cls)
+         (os-acc-derive-confine-ok target-untrusted c-flags c-meta c-sinks c-ops)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Root 17: authorized projection of object rows
+  ;; ---------------------------------------------------------------------------
+
+  ;; Root 17: keep, in order, exactly the rows root 13 admits (req-ops-mask 1 for fork, 33 for query/list);
+  ;; callers sort, count and apply limits only afterwards. A row is admitted only as an exact 10-tuple
+  ;; (obj-id space-id conf-cls sealed owner-dom type-bit obj-sinks obj-pol-ep obj-erased . scope-ok) of
+  ;; fixnums, checked inline before root 13 runs, so a malformed row is dropped, never admitted.
+  (def os-acc-filter-object-entries
+       ((entries (list (pair i64 (pair i64 (pair i64 (pair i64 (pair i64 (pair i64 (pair i64 (pair i64 (pair i64 i64)))))))))))
+        (cap-active i64) (anc-alive i64)
+        (cap-boot i64) (live-boot i64)
+        (cap-owner i64) (caller-dom i64)
+        (cap-gen i64) (caller-gen i64)
+        (cap-obj-ep i64) (live-obj-ep i64)
+        (cap-slot-ep i64) (live-slot-ep i64)
+        (cap-space i64) (cap-obj-id i64) (cap-grantor i64) (cap-pol-ep i64)
+        (cap-ops i64) (req-ops-mask i64) (cap-types i64) (cap-sinks i64) (cap-flags i64) (cap-max-cls i64)
+        (now-ms i64) (lease-exp i64))
+       -> (list (pair i64 (pair i64 (pair i64 (pair i64 (pair i64 (pair i64 (pair i64 (pair i64 (pair i64 i64))))))))))
+    (if (null entries)
+      nil
+      (let* ((e (car entries))
+             (rest (os-acc-filter-object-entries
+                     (cdr entries) cap-active anc-alive cap-boot live-boot cap-owner caller-dom cap-gen
+                     caller-gen cap-obj-ep live-obj-ep cap-slot-ep live-slot-ep cap-space cap-obj-id
+                     cap-grantor cap-pol-ep cap-ops req-ops-mask cap-types cap-sinks cap-flags cap-max-cls
+                     now-ms lease-exp)))
+        (if (and (pairp e) (fixnump (car e))
+                 (pairp (cdr e)) (fixnump (car (cdr e)))
+                 (pairp (cdr (cdr e))) (fixnump (car (cdr (cdr e))))
+                 (pairp (cdr (cdr (cdr e)))) (fixnump (car (cdr (cdr (cdr e)))))
+                 (pairp (cdr (cdr (cdr (cdr e))))) (fixnump (car (cdr (cdr (cdr (cdr e))))))
+                 (pairp (cdr (cdr (cdr (cdr (cdr e)))))) (fixnump (car (cdr (cdr (cdr (cdr (cdr e)))))))
+                 (pairp (cdr (cdr (cdr (cdr (cdr (cdr e)))))))
+                 (fixnump (car (cdr (cdr (cdr (cdr (cdr (cdr e))))))))
+                 (pairp (cdr (cdr (cdr (cdr (cdr (cdr (cdr e))))))))
+                 (fixnump (car (cdr (cdr (cdr (cdr (cdr (cdr (cdr e)))))))))
+                 (pairp (cdr (cdr (cdr (cdr (cdr (cdr (cdr (cdr e)))))))))
+                 (fixnump (car (cdr (cdr (cdr (cdr (cdr (cdr (cdr (cdr e))))))))))
+                 (fixnump (cdr (cdr (cdr (cdr (cdr (cdr (cdr (cdr (cdr e))))))))))
+                 (os-acc-entry-visible-core
+                   cap-active (car (cdr (cdr (cdr (cdr (cdr (cdr (cdr (cdr e))))))))) anc-alive
+                   cap-boot live-boot cap-owner caller-dom cap-gen caller-gen
+                   cap-obj-ep live-obj-ep cap-slot-ep live-slot-ep
+                   cap-space (car (cdr e)) cap-obj-id (car e)
+                   cap-grantor cap-pol-ep (car (cdr (cdr (cdr (cdr (cdr (cdr (cdr e))))))))
+                   cap-ops req-ops-mask cap-types cap-sinks cap-flags cap-max-cls
+                   (car (cdr (cdr e))) (car (cdr (cdr (cdr e))))
+                   (car (cdr (cdr (cdr (cdr e))))) (car (cdr (cdr (cdr (cdr (cdr e))))))
+                   (car (cdr (cdr (cdr (cdr (cdr (cdr e)))))))
+                   (cdr (cdr (cdr (cdr (cdr (cdr (cdr (cdr (cdr e)))))))))
+                   now-ms lease-exp))
+          (cons e rest)
+          rest))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. Kernel records (Appendix A.1) and decision context
+  ;; ---------------------------------------------------------------------------
+
+  ;; Per-domain runtime security state; provenance resets to (0, 0, 63) only on respawn with a fresh gen.
+  (struct DomainState
+    (dom-id i64) (name str) (gen i64) (untrusted bool)
+    (hwm-cls i64) (foreign-hwm i64) (sinks-ceil i64) (slot-count i64))
+
+  ;; Capability slot in the kernel CapTable (slot-id is never reused; kind 0 SPACE, 1 VIEW, 2 OBJECT).
+  (struct CapRecord
+    (slot-id i64) (cap-kind i64)
+    (parent-slot-id i64) (parent-slot-epoch i64) (depth i64)
+    (boot-id i64) (space-id i64) (obj-id i64) (grantor-dom i64) (policy-epoch i64)
+    (pinned-cid str) (owner-dom i64) (owner-gen i64) (obj-epoch i64) (slot-epoch i64)
+    (op-mask i64) (type-mask i64) (sink-mask i64) (meta-mask i64)
+    (flags i64) (max-cls i64) (req-tag str) (lease-exp i64) (active bool))
+
+  ;; Kernel continuation handle of an open read stream (snap-id 0 is the live view).
+  (struct StreamHandle
+    (stream-id i64) (slot-id i64) (slot-epoch i64) (oneshot i64)
+    (boot-id i64) (owner-dom i64) (owner-gen i64)
+    (space-id i64) (obj-id i64) (snap-id i64)
+    (obj-epoch i64) (policy-epoch i64)
+    (req-tag str) (pinned-cid str) (lease-exp i64) (anc-slots (list (pair i64 i64))))
+
+  ;; Kernel-authoritative view of one object for a decision (os.fs_core projects ObjectMeta onto it;
+  ;; erased is 1 once the object is deleted or fenced).
+  (struct AccObject
+    (space-id i64) (obj-id i64) (conf-cls i64) (sealed i64) (owner-dom i64) (type-bit i64)
+    (allowed-sinks i64) (origin-foreign i64) (policy-epoch i64) (erased i64) (cid str) (tags (list str)))
+
+  ;; Live kernel values one decision is checked against: boot id, monotonic clock, the target Space's live
+  ;; object epoch, and the cap's ancestor-chain verdict from os-acc-cap-anc-alive.
+  (struct AccCtx (live-boot i64) (now-ms i64) (live-obj-ep i64) (anc-alive i64))
+
+  ;; Indivisible stream-open result bundling the burned cap slot, updated provenance, and stream handle.
+  (struct StreamOpenResult (cap CapRecord) (table (map i64 CapRecord)) (dom DomainState) (handle StreamHandle))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. Typed wrappers: unpack kernel records into the extracted roots (section 3.2)
+  ;; ---------------------------------------------------------------------------
+
+  ;; 1 for t, 0 for nil (the roots take closed 0/1 flags).
+  (def- b01 ((b bool)) -> i64
+    (if b 1 0))
+
+  ;; Pack one ancestor hop: present(1) active(2) epoch match(4) generation and boot match(8) lease ok(16).
+  (def os-acc-hop-word ((present bool) (active bool) (ep-ok bool) (gen-ok bool) (lease-ok bool)) -> i64
+    (fx+ (b01 present) (fx+ (fx* 2 (b01 active)) (fx+ (fx* 4 (b01 ep-ok)) (fx+ (fx* 8 (b01 gen-ok)) (fx* 16 (b01 lease-ok)))))))
+
+  ;; Hop word i of a nearest-first hop list, or the canonical absent hop 0.
+  (def- hop-at ((hops (list i64)) (i i64)) -> i64
+    (cond ((null hops) 0) ((fx<= i 0) (car hops)) (t (hop-at (cdr hops) (fx- i 1)))))
+
+  ;; Root 7 over a nearest-first hop list: 1 iff all depth ancestors are alive (and no extra hops), else 0.
+  (def os-acc-hops-alive ((depth i64) (hops (list i64))) -> i64
+    (if (and (fx<= (len hops) 8)
+             (os-acc-chain-alive depth (hop-at hops 0) (hop-at hops 1) (hop-at hops 2) (hop-at hops 3)
+                                 (hop-at hops 4) (hop-at hops 5) (hop-at hops 6) (hop-at hops 7)))
+      1
+      0))
+
+  ;; Collect hop words walking the parent chain of child (at most 9 hops, stopping at the first missing one).
+  (def- cap-hops-loop ((table (map i64 CapRecord)) (child CapRecord) (live-boot i64) (dom-gens (map i64 i64))
+                       (now-ms i64) (left i64) (acc (list i64))) -> (list i64)
+    (if (fx<= left 0)
+      (reverse acc)
+      (let ((pid (caprecord-parent-slot-id child)))
+        (if (not (has table pid))
+          (reverse (cons 0 acc))
+          (let* ((par (get table pid))
+                 (w (os-acc-hop-word
+                      t (caprecord-active par)
+                      (fx= (caprecord-slot-epoch par) (caprecord-parent-slot-epoch child))
+                      (and (fx= (caprecord-boot-id par) live-boot)
+                           (fx= (caprecord-owner-gen par) (get-or dom-gens (caprecord-owner-dom par) -1)))
+                      (os-acc-lease-ok now-ms (caprecord-lease-exp par)))))
+            (cap-hops-loop table par live-boot dom-gens now-ms (fx- left 1) (cons w acc)))))))
+
+  ;; Nearest-first hop words of cap's ancestors from the CapTable and live domain generations.
+  (def os-acc-cap-hops ((table (map i64 CapRecord)) (cap CapRecord) (live-boot i64) (dom-gens (map i64 i64))
+                        (now-ms i64)) -> (list i64)
+    (cap-hops-loop table cap live-boot dom-gens now-ms
+                   (if (fx> (caprecord-depth cap) 9) 9 (caprecord-depth cap)) nil))
+
+  ;; Zero-allocation direct ancestor walk for os-acc-cap-anc-alive with 1-slot domain-gen cache
+  ;; (exact equivalence with os-acc-hops-alive over os-acc-cap-hops for all depths).
+  (def- cap-anc-direct-loop ((table (map i64 CapRecord)) (child CapRecord) (live-boot i64)
+                             (dom-gens (map i64 i64)) (now-ms i64) (left i64)
+                             (last-dom i64) (last-gen i64)) -> i64
+    (if (fx<= left 0)
+      1
+      (let ((par (get-or table (caprecord-parent-slot-id child) nil)))
+        (if (null par)
+          0
+          (let* ((odom (caprecord-owner-dom par))
+                 (ogen (if (fx= odom last-dom) last-gen (get-or dom-gens odom -1))))
+            (if (and (caprecord-active par)
+                     (fx= (caprecord-slot-epoch par) (caprecord-parent-slot-epoch child))
+                     (fx= (caprecord-boot-id par) live-boot)
+                     (fx= (caprecord-owner-gen par) ogen)
+                     (os-acc-lease-ok now-ms (caprecord-lease-exp par)))
+              (cap-anc-direct-loop table par live-boot dom-gens now-ms (fx- left 1) odom ogen)
+              0))))))
+
+  ;; anc_alive for one cap: root 7 over its depth and live ancestor hops (1 alive, 0 dead).
+  (def os-acc-cap-anc-alive ((table (map i64 CapRecord)) (cap CapRecord) (live-boot i64)
+                             (dom-gens (map i64 i64)) (now-ms i64)) -> i64
+    (let ((d (caprecord-depth cap)))
+      (cond
+        ((or (fx< d 0) (fx> d 8)) 0)
+        ((fx= d 0) 1)
+        (t (cap-anc-direct-loop table cap live-boot dom-gens now-ms d -1 -1)))))
+
+  ;; Collect recorded (parent-slot-id . parent-slot-epoch) pairs nearest-first for stream continuation.
+  (def- cap-anc-slots-loop ((table (map i64 CapRecord)) (child CapRecord) (left i64)
+                            (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (fx<= left 0)
+      (reverse acc)
+      (let ((pid (caprecord-parent-slot-id child))
+            (pep (caprecord-parent-slot-epoch child)))
+        (if (not (has table pid))
+          (reverse (cons (cons pid pep) acc))
+          (cap-anc-slots-loop table (get table pid) (fx- left 1) (cons (cons pid pep) acc))))))
+
+  ;; Extract nearest-first ancestor (slot-id . expected-slot-epoch) list for a cap from CapTable.
+  (def os-acc-cap-anc-slots ((table (map i64 CapRecord)) (cap CapRecord)) -> (list (pair i64 i64))
+    (cap-anc-slots-loop table cap (if (fx> (caprecord-depth cap) 9) 9 (caprecord-depth cap)) nil))
+
+  ;; Recompute ancestor hop words from a stream handle's recorded anc-slots against live CapTable.
+  (def- anc-slots-hops ((table (map i64 CapRecord)) (slots (list (pair i64 i64)))
+                        (live-boot i64) (dom-gens (map i64 i64)) (now-ms i64) (acc (list i64))) -> (list i64)
+    (if (null slots)
+      (reverse acc)
+      (let* ((pair0 (car slots))
+             (pid (car pair0))
+             (pep (cdr pair0)))
+        (if (not (has table pid))
+          (reverse (cons 0 acc))
+          (let* ((par (get table pid))
+                 (w (os-acc-hop-word
+                      t (caprecord-active par)
+                      (fx= (caprecord-slot-epoch par) pep)
+                      (and (fx= (caprecord-boot-id par) live-boot)
+                           (fx= (caprecord-owner-gen par) (get-or dom-gens (caprecord-owner-dom par) -1)))
+                      (os-acc-lease-ok now-ms (caprecord-lease-exp par)))))
+            (anc-slots-hops table (cdr slots) live-boot dom-gens now-ms (cons w acc)))))))
+
+  ;; Tag and CID scope of a cap against one object (empty req-tag / pinned-cid match everything): 1 or 0.
+  (def os-acc-scope-ok ((cap CapRecord) (obj AccObject)) -> i64
+    (b01 (and (or (equal (caprecord-req-tag cap) "")
+                  (not (null (member (caprecord-req-tag cap) (accobject-tags obj)))))
+              (or (equal (caprecord-pinned-cid cap) "")
+                  (equal (caprecord-pinned-cid cap) (accobject-cid obj))))))
+
+  ;; Scope for a mutating or Space-level op: no tag view; a CID pin only if it still names the object.
+  (def- mut-scope-ok ((cap CapRecord) (obj AccObject) (req-op i64)) -> i64
+    (b01 (and (equal (caprecord-req-tag cap) "")
+              (or (equal (caprecord-pinned-cid cap) "")
+                  (and (not (fx= req-op 4)) (equal (caprecord-pinned-cid cap) (accobject-cid obj)))))))
+
+  ;; The exact 10-tuple of one object that root 17 filters.
+  (def os-acc-entry-tuple ((obj AccObject) (scope-ok i64))
+      -> (pair i64 (pair i64 (pair i64 (pair i64 (pair i64 (pair i64 (pair i64 (pair i64 (pair i64 i64)))))))))
+    (cons (accobject-obj-id obj)
+          (cons (accobject-space-id obj)
+                (cons (accobject-conf-cls obj)
+                      (cons (accobject-sealed obj)
+                            (cons (accobject-owner-dom obj)
+                                  (cons (accobject-type-bit obj)
+                                        (cons (accobject-allowed-sinks obj)
+                                              (cons (accobject-policy-epoch obj)
+                                                    (cons (accobject-erased obj) scope-ok))))))))))
+
+  ;; The 10 fields of a root 17 row as a vector, in tuple order.
+  (def os-acc-entry-fields ((e (pair i64 (pair i64 (pair i64 (pair i64 (pair i64 (pair i64 (pair i64 (pair i64 (pair i64 i64)))))))))))
+      -> (vec i64)
+    (let* ((r1 (cdr e)) (r2 (cdr r1)) (r3 (cdr r2)) (r4 (cdr r3)) (r5 (cdr r4)) (r6 (cdr r5)) (r7 (cdr r6))
+           (r8 (cdr r7)))
+      (vec (car e) (car r1) (car r2) (car r3) (car r4) (car r5) (car r6) (car r7) (car r8) (cdr r8))))
+
+  ;; Root 13 for one caller-visible delivery of obj through cap (presented at slot epoch slot-ep).
+  (def os-acc-check-visible ((cap CapRecord) (slot-ep i64) (dom DomainState) (ctx AccCtx) (obj AccObject)
+                             (req-ops-mask i64)) -> bool
+    (os-acc-entry-visible-core
+      (b01 (caprecord-active cap)) (accobject-erased obj) (accctx-anc-alive ctx)
+      (caprecord-boot-id cap) (accctx-live-boot ctx) (caprecord-owner-dom cap) (domainstate-dom-id dom)
+      (caprecord-owner-gen cap) (domainstate-gen dom) (caprecord-obj-epoch cap) (accctx-live-obj-ep ctx)
+      slot-ep (caprecord-slot-epoch cap) (caprecord-space-id cap) (accobject-space-id obj)
+      (caprecord-obj-id cap) (accobject-obj-id obj)
+      (caprecord-grantor-dom cap) (caprecord-policy-epoch cap) (accobject-policy-epoch obj)
+      (caprecord-op-mask cap) req-ops-mask (caprecord-type-mask cap) (caprecord-sink-mask cap)
+      (caprecord-flags cap) (caprecord-max-cls cap) (accobject-conf-cls obj) (accobject-sealed obj)
+      (accobject-owner-dom obj) (accobject-type-bit obj) (accobject-allowed-sinks obj)
+      (os-acc-scope-ok cap obj) (accctx-now-ms ctx) (caprecord-lease-exp cap)))
+
+  ;; Authoritative fs-stat check: requires OP-READ + SINK-LOCAL and rejects ONESHOT without burning.
+  (def os-acc-check-stat ((cap CapRecord) (slot-ep i64) (dom DomainState) (ctx AccCtx) (obj AccObject))
+      -> (res/Result DomainState str)
+    (cond
+      ((fx= (fxand (caprecord-flags cap) 1) 1) (res/Err "ERR_ONESHOT: fs-stat rejects CAP-FLAG-ONESHOT"))
+      ((not (os-acc-check-visible cap slot-ep dom ctx obj 1)) (res/Err "ERR_RIGHTS: fs-stat denied"))
+      (t (let ((nd (os-acc-dom-after-read dom obj (caprecord-sink-mask cap))))
+           (if (null nd) (res/Err "ERR_ARG: invalid provenance on fs-stat") (res/Ok nd))))))
+
+  ;; Authoritative fs-create check: stamps target obj-id, owner = caller, sealed 0, old-sinks = cap.sink-mask,
+  ;; old-foreign = 0, and policy-epoch 1 directly from live kernel state (never trusting a preassembled object).
+  (def os-acc-check-create ((cap CapRecord) (slot-ep i64) (dom DomainState) (ctx AccCtx)
+                            (space-id i64) (next-obj-id i64) (space-min-cls i64)
+                            (obj-type i64) (new-cls i64) (new-sinks i64) (new-foreign i64)) -> bool
+    (let ((fresh (make-accobject space-id next-obj-id new-cls 0 (domainstate-dom-id dom) obj-type
+                                 (caprecord-sink-mask cap) 0 1 0 "" nil)))
+      (and (equal (caprecord-req-tag cap) "")
+           (equal (caprecord-pinned-cid cap) "")
+           (os-acc-fs-allowed-core
+             (b01 (caprecord-active cap)) 0 (accctx-anc-alive ctx)
+             (caprecord-boot-id cap) (accctx-live-boot ctx) (caprecord-owner-dom cap) (domainstate-dom-id dom)
+             (caprecord-owner-gen cap) (domainstate-gen dom) (caprecord-obj-epoch cap) (accctx-live-obj-ep ctx)
+             slot-ep (caprecord-slot-epoch cap) (caprecord-space-id cap) space-id
+             (caprecord-obj-id cap) next-obj-id (caprecord-grantor-dom cap) (caprecord-policy-epoch cap) 1
+             (caprecord-op-mask cap) (caprecord-type-mask cap) (caprecord-sink-mask cap)
+             (caprecord-flags cap) (caprecord-max-cls cap)
+             new-cls 0 new-cls 0 (caprecord-sink-mask cap) new-sinks 0 new-foreign
+             space-min-cls (domainstate-hwm-cls dom) (domainstate-foreign-hwm dom) (domainstate-sinks-ceil dom)
+             (domainstate-dom-id dom) obj-type (mut-scope-ok cap fresh 4) 4
+             (accctx-now-ms ctx) (caprecord-lease-exp cap)))))
+
+  ;; Root 14 for one object-level storage op; enforces READ|QUERY (33) when req-op == OP-QUERY (32).
+  (def os-acc-check-fs ((cap CapRecord) (slot-ep i64) (dom DomainState) (ctx AccCtx) (obj AccObject)
+                        (space-min-cls i64) (new-cls i64) (new-sealed i64) (new-sinks i64) (new-foreign i64)
+                        (req-op i64)) -> bool
+    (and (or (not (fx= req-op 32)) (fx= (fxand (caprecord-op-mask cap) 33) 33))
+         (os-acc-fs-allowed-core
+           (b01 (caprecord-active cap)) (accobject-erased obj) (accctx-anc-alive ctx)
+           (caprecord-boot-id cap) (accctx-live-boot ctx) (caprecord-owner-dom cap) (domainstate-dom-id dom)
+           (caprecord-owner-gen cap) (domainstate-gen dom) (caprecord-obj-epoch cap) (accctx-live-obj-ep ctx)
+           slot-ep (caprecord-slot-epoch cap) (caprecord-space-id cap) (accobject-space-id obj)
+           (caprecord-obj-id cap) (accobject-obj-id obj)
+           (caprecord-grantor-dom cap) (caprecord-policy-epoch cap) (accobject-policy-epoch obj)
+           (caprecord-op-mask cap) (caprecord-type-mask cap) (caprecord-sink-mask cap)
+           (caprecord-flags cap) (caprecord-max-cls cap)
+           (accobject-conf-cls obj) (accobject-sealed obj) new-cls new-sealed
+           (accobject-allowed-sinks obj) new-sinks (accobject-origin-foreign obj) new-foreign
+           space-min-cls (domainstate-hwm-cls dom) (domainstate-foreign-hwm dom) (domainstate-sinks-ceil dom)
+           (accobject-owner-dom obj) (accobject-type-bit obj)
+           (if (or (fx= req-op 1) (fx= req-op 32)) (os-acc-scope-ok cap obj) (mut-scope-ok cap obj req-op))
+           req-op (accctx-now-ms ctx) (caprecord-lease-exp cap))))
+
+  ;; Root 14 for a durable unscoped SpaceCap (cap-kind == 0, flags == 0) Space-level op (2/8/16).
+  (def os-acc-check-space ((cap CapRecord) (slot-ep i64) (dom DomainState) (ctx AccCtx) (space-id i64)
+                           (space-owner i64) (space-min-cls i64) (req-op i64)) -> bool
+    (let* ((hwm (domainstate-hwm-cls dom))
+           (foreign (if (fx>= (domainstate-foreign-hwm dom) 2) 1 0))
+           (new-cls (if (and (fx= req-op 2) (fx> hwm space-min-cls)) hwm space-min-cls))
+           (sinks (fxand (caprecord-sink-mask cap) (domainstate-sinks-ceil dom))))
+      (and (fx= (caprecord-cap-kind cap) 0)
+           (fx= (caprecord-flags cap) 0)
+           (equal (caprecord-req-tag cap) "")
+           (equal (caprecord-pinned-cid cap) "")
+           (os-acc-fs-allowed-core
+             (b01 (caprecord-active cap)) 0 (accctx-anc-alive ctx)
+             (caprecord-boot-id cap) (accctx-live-boot ctx) (caprecord-owner-dom cap) (domainstate-dom-id dom)
+             (caprecord-owner-gen cap) (domainstate-gen dom) (caprecord-obj-epoch cap) (accctx-live-obj-ep ctx)
+             slot-ep (caprecord-slot-epoch cap) (caprecord-space-id cap) space-id (caprecord-obj-id cap) 0
+             (caprecord-grantor-dom cap) (caprecord-policy-epoch cap) 1
+             (caprecord-op-mask cap) (caprecord-type-mask cap) (caprecord-sink-mask cap)
+             (caprecord-flags cap) (caprecord-max-cls cap) space-min-cls 0 new-cls 0
+             (caprecord-sink-mask cap) sinks foreign foreign
+             space-min-cls hwm (domainstate-foreign-hwm dom) (domainstate-sinks-ceil dom) space-owner 0
+             1 req-op (accctx-now-ms ctx) (caprecord-lease-exp cap)))))
+
+  ;; Space-owner or supervisor (dom in {1, 2}) check for privileged Space lifecycle ops.
+  (def- space-admin-principal-p ((caller-dom i64) (space-owner i64)) -> bool
+    (or (fx= caller-dom space-owner) (fx= caller-dom 1) (fx= caller-dom 2)))
+
+  ;; Operation-specific Space snapshot check (durable SpaceCap with OP-SNAPSHOT).
+  (def os-acc-check-space-snapshot ((cap CapRecord) (slot-ep i64) (dom DomainState) (ctx AccCtx)
+                                    (space-id i64) (space-owner i64) (space-min-cls i64)) -> bool
+    (os-acc-check-space cap slot-ep dom ctx space-id space-owner space-min-cls 16))
+
+  ;; Zero-alloc scalar-context Space snapshot check equivalent 1-to-1 to os-acc-check-space-snapshot.
+  (def os-acc-check-space-snapshot-raw ((cap CapRecord) (slot-ep i64) (dom DomainState)
+                                        (live-boot i64) (now-ms i64) (live-obj-ep i64) (anc-alive i64)
+                                        (space-id i64) (space-owner i64) (space-min-cls i64)) -> bool
+    (and (caprecord-active cap)
+         (fx= anc-alive 1)
+         (fx= (fxor (caprecord-cap-kind cap) (fxor (caprecord-flags cap) (caprecord-obj-id cap))) 0)
+         (fx= (caprecord-boot-id cap) live-boot)
+         (fx= (caprecord-owner-dom cap) (domainstate-dom-id dom))
+         (fx= (caprecord-owner-gen cap) (domainstate-gen dom))
+         (fx= (caprecord-obj-epoch cap) live-obj-ep)
+         (fx= slot-ep (caprecord-slot-epoch cap))
+         (fx= (caprecord-space-id cap) space-id)
+         (fx= (len (caprecord-req-tag cap)) 0)
+         (fx= (len (caprecord-pinned-cid cap)) 0)
+         (let ((le (caprecord-lease-exp cap)))
+           (and (fx= (fxshr (fxor now-ms le) 52) 0)
+                (or (fx= le 0) (and (fx>= now-ms 1) (fx<= now-ms le)))))
+         (let ((cgr (caprecord-grantor-dom cap)) (cpe (caprecord-policy-epoch cap)))
+           (fx= (fxshr (fxor (fxor (fxor live-boot (fx- live-boot 1)) (fxor (domainstate-dom-id dom) (fx- (domainstate-dom-id dom) 1)))
+                             (fxor (fxor (fxor (domainstate-gen dom) (fx- (domainstate-gen dom) 1)) (fxor live-obj-ep (fx- live-obj-ep 1)))
+                                   (fxor (fxor (fxor slot-ep (fx- slot-ep 1)) (fxor space-id (fx- space-id 1)))
+                                         (fxor (fxor (fxor cgr (fx- cgr 1)) (fxor cpe (fx- cpe 1)))
+                                               (fxor space-owner (fx- space-owner 1)))))) 52) 0))
+         (let ((tys (caprecord-type-mask cap)) (ops (caprecord-op-mask cap))
+               (mcls (caprecord-max-cls cap)) (hwm (domainstate-hwm-cls dom)) (fhwm (domainstate-foreign-hwm dom)))
+           (and (fx= (fxshr (fxor tys (fx- tys 1)) 12) 0)
+                (fx= (fxshr (fxor (fxor ops (caprecord-sink-mask cap)) (domainstate-sinks-ceil dom)) 6) 0)
+                (fx= (fxand ops 16) 16)
+                (fx= (fxshr (fxor mcls space-min-cls) 2) 0)
+                (fx<= space-min-cls mcls)
+                (fx>= hwm 0) (fx<= hwm 4) (fx>= fhwm 0) (fx<= fhwm 4)
+                (or (fx< space-min-cls 2) (fx= (domainstate-dom-id dom) space-owner))))))
+
+  ;; Operation-specific Space fork check (durable SpaceCap with OP-READ | OP-SNAPSHOT and META-FORK).
+  (def os-acc-check-space-fork ((cap CapRecord) (slot-ep i64) (dom DomainState) (ctx AccCtx)
+                                (space-id i64) (space-owner i64) (space-min-cls i64)) -> bool
+    (and (fx= (fxand (caprecord-op-mask cap) 1) 1)
+         (fx= (fxand (caprecord-meta-mask cap) 4) 4)
+         (os-acc-check-space cap slot-ep dom ctx space-id space-owner space-min-cls 16)))
+
+  ;; Shared lifecycle/admin check for owner or supervisor Space lifecycle ops (revoke/wipe/rekey).
+  (def- check-space-admin-cap ((cap CapRecord) (slot-ep i64) (dom DomainState) (ctx AccCtx)
+                              (space-id i64) (space-owner i64) (req-op i64)) -> bool
+    (let ((mm (caprecord-meta-mask cap))
+          (om (caprecord-op-mask cap)))
+      (and (space-admin-principal-p (domainstate-dom-id dom) space-owner)
+           (os-acc-valid-id-p space-id)
+           (fx= (caprecord-cap-kind cap) 0)
+           (fx= (caprecord-flags cap) 0)
+           (fx= (caprecord-obj-id cap) 0)
+           (equal (caprecord-req-tag cap) "")
+           (equal (caprecord-pinned-cid cap) "")
+           (fx= (caprecord-space-id cap) space-id)
+           (fx>= mm 0) (fx<= mm 7) (fx= (fxand mm 2) 2)
+           (fx>= om 0) (fx<= om 63)
+           (or (fx= req-op 0) (fx= (fxand om req-op) req-op))
+           (os-acc-lifecycle-ok (b01 (caprecord-active cap)) 0 (accctx-anc-alive ctx)
+                                (caprecord-boot-id cap) (accctx-live-boot ctx)
+                                (caprecord-owner-dom cap) (domainstate-dom-id dom)
+                                (caprecord-owner-gen cap) (domainstate-gen dom)
+                                (caprecord-obj-epoch cap) (accctx-live-obj-ep ctx)
+                                slot-ep (caprecord-slot-epoch cap))
+           (os-acc-lease-ok (accctx-now-ms ctx) (caprecord-lease-exp cap)))))
+
+  ;; Operation-specific Space revoke check (owner/supervisor durable SpaceCap with META-REVOKE).
+  (def os-acc-check-space-revoke ((cap CapRecord) (slot-ep i64) (dom DomainState) (ctx AccCtx)
+                                  (space-id i64) (space-owner i64)) -> bool
+    (check-space-admin-cap cap slot-ep dom ctx space-id space-owner 0))
+
+  ;; Operation-specific Space DEK wipe check (owner/supervisor full un-attenuated durable SpaceCap with
+  ;; max-cls == 3, META-REVOKE + OP-DELETE; dominates all object classes in mixed-class Spaces and enforces
+  ;; A3 write-down by deletion while supporting untainted supervisor recovery).
+  (def os-acc-check-space-wipe ((cap CapRecord) (slot-ep i64) (dom DomainState) (ctx AccCtx)
+                                (space-id i64) (space-owner i64) (space-min-cls i64)) -> bool
+    (let ((mcls (caprecord-max-cls cap))
+          (hwm (domainstate-hwm-cls dom)))
+      (and (fx>= space-min-cls 0) (fx<= space-min-cls 3)
+           (fx= mcls 3)
+           (fx>= hwm 0) (fx<= hwm 4) (or (fx< hwm 2) (fx>= space-min-cls hwm))
+           (check-space-admin-cap cap slot-ep dom ctx space-id space-owner 8))))
+
+  ;; Operation-specific Space rekey check (owner/supervisor full un-attenuated durable SpaceCap with
+  ;; max-cls == 3, META-REVOKE + OP-WRITE; dominates all object classes in mixed-class Spaces and enforces
+  ;; A3 write-down while supporting untainted supervisor rekey).
+  (def os-acc-check-space-rekey ((cap CapRecord) (slot-ep i64) (dom DomainState) (ctx AccCtx)
+                                 (space-id i64) (space-owner i64) (space-min-cls i64)) -> bool
+    (let ((mcls (caprecord-max-cls cap))
+          (hwm (domainstate-hwm-cls dom)))
+      (and (fx>= space-min-cls 0) (fx<= space-min-cls 3)
+           (fx= mcls 3)
+           (fx>= hwm 0) (fx<= hwm 3) (or (fx< hwm 2) (fx>= space-min-cls hwm))
+           (check-space-admin-cap cap slot-ep dom ctx space-id space-owner 2))))
+
+  ;; Root 15 for one direct object export of obj to req-sink (callers bind (space, obj, cid) to the buffer
+  ;; at this linearization point and burn a ONESHOT slot before the bytes leave).
+  (def os-acc-check-flow ((cap CapRecord) (slot-ep i64) (dom DomainState) (ctx AccCtx) (obj AccObject)
+                          (req-sink i64)) -> bool
+    (os-acc-flow-allowed-core
+      (b01 (caprecord-active cap)) (accobject-erased obj) (accctx-anc-alive ctx)
+      (caprecord-boot-id cap) (accctx-live-boot ctx) (caprecord-owner-dom cap) (domainstate-dom-id dom)
+      (caprecord-owner-gen cap) (domainstate-gen dom) (caprecord-obj-epoch cap) (accctx-live-obj-ep ctx)
+      slot-ep (caprecord-slot-epoch cap) (caprecord-space-id cap) (accobject-space-id obj)
+      (caprecord-obj-id cap) (accobject-obj-id obj)
+      (caprecord-grantor-dom cap) (caprecord-policy-epoch cap) (accobject-policy-epoch obj)
+      (caprecord-op-mask cap) (caprecord-sink-mask cap) (caprecord-type-mask cap)
+      (caprecord-flags cap) (caprecord-max-cls cap)
+      (accobject-conf-cls obj) (accobject-sealed obj) (accobject-origin-foreign obj)
+      (domainstate-hwm-cls dom) (domainstate-foreign-hwm dom) (domainstate-sinks-ceil dom)
+      (accobject-owner-dom obj) (accobject-type-bit obj) (accobject-allowed-sinks obj)
+      (os-acc-scope-ok cap obj) req-sink (accctx-now-ms ctx) (caprecord-lease-exp cap)))
+
+  ;; Root 11 for one outbound frame, packet or prompt through a live unscoped egress cap (strictly rejects
+  ;; ViewCap / ObjectCap / SCOPED-OBJ / tag- or CID-pinned caps so single-photo export grants cannot be
+  ;; repurposed as ambient generic egress authority).
+  (def os-acc-check-egress ((cap CapRecord) (slot-ep i64) (dom DomainState) (ctx AccCtx) (req-sink i64)) -> bool
+    (and (fx= (caprecord-cap-kind cap) 0)
+         (fx= (fxand (caprecord-flags cap) 2) 0)
+         (fx= (caprecord-obj-id cap) 0)
+         (equal (caprecord-req-tag cap) "")
+         (equal (caprecord-pinned-cid cap) "")
+         (os-acc-egress-allowed-core
+           (b01 (caprecord-active cap)) (accctx-anc-alive ctx)
+           (caprecord-boot-id cap) (accctx-live-boot ctx) (caprecord-owner-dom cap) (domainstate-dom-id dom)
+           (caprecord-owner-gen cap) (domainstate-gen dom) (caprecord-obj-epoch cap) (accctx-live-obj-ep ctx)
+           slot-ep (caprecord-slot-epoch cap) (caprecord-sink-mask cap)
+           (domainstate-hwm-cls dom) (domainstate-foreign-hwm dom) (domainstate-sinks-ceil dom)
+           req-sink (accctx-now-ms ctx) (caprecord-lease-exp cap))))
+
+  ;; Child scope never widens the parent's (same or new tag/CID pin), and a scoped target matches both.
+  (def os-acc-scope-narrow-ok ((parent CapRecord) (child CapRecord) (target (? AccObject))) -> bool
+    (and (or (equal (caprecord-req-tag parent) "") (equal (caprecord-req-tag child) (caprecord-req-tag parent)))
+         (or (equal (caprecord-pinned-cid parent) "")
+             (equal (caprecord-pinned-cid child) (caprecord-pinned-cid parent)))
+         (if (null target)
+           t
+           (and (fx= (os-acc-scope-ok parent target) 1) (fx= (os-acc-scope-ok child target) 1)))))
+
+  ;; The live SCOPED-OBJ derivation target bound to BOTH parent Space and child obj-id, or the all-zero
+  ;; absent-target sentinel (unscoped child, absent/erased target, or Space/obj-id mismatch).
+  (def- derive-target ((target (? AccObject)) (scoped-obj bool) (parent-space i64) (child-obj-id i64)) -> AccObject
+    (cond
+      ((null target) (make-accobject 0 0 0 0 0 0 0 0 0 0 "" nil))
+      ((or (not scoped-obj)
+           (not (fx= (accobject-erased target) 0))
+           (not (fx= (accobject-space-id target) parent-space))
+           (not (fx= (accobject-obj-id target) child-obj-id)))
+       (make-accobject 0 0 0 0 0 0 0 0 0 0 "" nil))
+      (t target)))
+
+  ;; Root 16 for one cap-derive of child (proposed record) from parent; binds target authoritatively to
+  ;; (parent.space-id, child.obj-id) so metadata from another Space or object can never authorize a grant.
+  (def os-acc-check-derive ((parent CapRecord) (slot-ep i64) (dom DomainState) (ctx AccCtx) (child CapRecord)
+                            (target (? AccObject)) (dom-slots i64) (target-untrusted bool)) -> bool
+    (let* ((scoped-obj (fx= (fxand (caprecord-flags child) 2) 2))
+           (tgt (derive-target target scoped-obj (caprecord-space-id parent) (caprecord-obj-id child)))
+           (exists (fx> (accobject-obj-id tgt) 0)))
+      (os-acc-derive-allowed-core
+        (b01 (caprecord-active parent)) (accctx-anc-alive ctx)
+        (caprecord-boot-id parent) (accctx-live-boot ctx)
+        (caprecord-owner-dom parent) (domainstate-dom-id dom) (caprecord-owner-dom child)
+        (caprecord-owner-gen parent) (domainstate-gen dom)
+        (caprecord-obj-epoch parent) (accctx-live-obj-ep ctx)
+        slot-ep (caprecord-slot-epoch parent)
+        (caprecord-space-id parent) (caprecord-space-id child)
+        (caprecord-obj-id parent) (caprecord-obj-id child)
+        (caprecord-cap-kind parent) (caprecord-cap-kind child)
+        (b01 (or (not (equal (caprecord-req-tag child) "")) (not (equal (caprecord-pinned-cid child) ""))))
+        (b01 exists) (accobject-owner-dom tgt) (accobject-conf-cls tgt) (accobject-type-bit tgt)
+        (accobject-policy-epoch tgt) (accobject-origin-foreign tgt)
+        (caprecord-grantor-dom child) (caprecord-policy-epoch child)
+        (caprecord-op-mask parent) (caprecord-type-mask parent) (caprecord-sink-mask parent)
+        (caprecord-meta-mask parent) (caprecord-flags parent) (caprecord-max-cls parent)
+        (caprecord-lease-exp parent) (caprecord-depth parent)
+        (caprecord-op-mask child) (caprecord-type-mask child) (caprecord-sink-mask child)
+        (caprecord-meta-mask child) (caprecord-flags child) (caprecord-max-cls child)
+        (caprecord-lease-exp child) (caprecord-depth child) (caprecord-obj-epoch child)
+        (b01 (os-acc-scope-narrow-ok parent child (if exists tgt nil)))
+        dom-slots (b01 target-untrusted) (accctx-now-ms ctx))))
+
+  ;; Mint the child cap-derive installs from a request template req: validates new-slot-id, req.owner-gen,
+  ;; and target Space/obj-id binding, stamps lineage/grantor/epochs, and admits strictly through root 16.
+  (def os-acc-derive-child ((parent CapRecord) (slot-ep i64) (dom DomainState) (ctx AccCtx) (new-slot-id i64)
+                            (req CapRecord) (target (? AccObject)) (dom-slots i64) (target-untrusted bool))
+      -> (res/Result CapRecord str)
+    (cond
+      ((not (os-acc-valid-id-p new-slot-id))
+       (res/Err "ERR_ARG: cap-derive invalid new_slot_id"))
+      ((not (os-acc-valid-id-p (caprecord-owner-gen req)))
+       (res/Err "ERR_ARG: cap-derive invalid child owner_gen"))
+      (t
+       (let* ((scoped-obj (fx= (fxand (caprecord-flags req) 2) 2))
+              (tgt (if (and scoped-obj (not (null target))
+                            (fx= (accobject-space-id target) (caprecord-space-id parent))
+                            (fx= (accobject-obj-id target) (caprecord-obj-id req)))
+                     target
+                     nil))
+              (child (make-caprecord
+                       new-slot-id (caprecord-cap-kind req) (caprecord-slot-id parent) (caprecord-slot-epoch parent)
+                       (fx+ (caprecord-depth parent) 1) (caprecord-boot-id parent) (caprecord-space-id parent)
+                       (if (null tgt) 0 (accobject-obj-id tgt)) (domainstate-dom-id dom)
+                       (if (null tgt) 1 (accobject-policy-epoch tgt)) (caprecord-pinned-cid req)
+                       (caprecord-owner-dom req) (caprecord-owner-gen req) (caprecord-obj-epoch parent) 1
+                       (caprecord-op-mask req) (caprecord-type-mask req) (caprecord-sink-mask req)
+                       (caprecord-meta-mask req) (caprecord-flags req) (caprecord-max-cls req)
+                       (caprecord-req-tag req) (caprecord-lease-exp req) t)))
+         (if (os-acc-check-derive parent slot-ep dom ctx child tgt dom-slots target-untrusted)
+           (res/Ok child)
+           (res/Err "ERR_RIGHTS: cap-derive rejected by os-acc-derive-allowed-core"))))))
+
+  ;; Shared untrusted confinement predicate for boot grants and re-minted root caps: an untrusted recipient
+  ;; needs the UNTRUSTED flag, no meta rights, no NET-EXTERNAL/AI-AGENT and no WRITE/CREATE/DELETE (any
+  ;; untrusted mutation is minted later through cap-derive as ONESHOT|SCOPED-OBJ).
+  (def os-acc-untrusted-grant-ok ((untrusted bool) (op-mask i64) (sink-mask i64) (meta-mask i64) (flags i64)) -> bool
+    (or (not untrusted)
+        (and (fx= (fxand flags 4) 4) (fx= meta-mask 0) (fx= (fxand sink-mask 48) 0) (fx= (fxand op-mask 14) 0))))
+
+  ;; Burn a ONESHOT slot on first authorized use (active false, slot epoch unchanged, so the stream or
+  ;; export it opened continues while cap-revoke-slot's epoch bump still kills it); durable caps unchanged.
+  (def os-acc-burn-oneshot ((cap CapRecord)) -> CapRecord
+    (if (fx= (fxand (caprecord-flags cap) 1) 1) (caprecord-with-active cap nil) cap))
+
+  ;; Open a read stream in one checked transition: resolves slot-id authoritatively from live CapTable
+  ;; (so a stale pre-burn copy of a ONESHOT cap can never reopen a stream), computes live anc_alive and
+  ;; anc-slots directly from CapTable, authorizes READ via root 13, updates caller provenance via root 9,
+  ;; and installs the burned ONESHOT cap into the returned CapTable before returning StreamOpenResult.
+  (def os-acc-open-stream ((table (map i64 CapRecord)) (dom-gens (map i64 i64))
+                           (slot-id i64) (slot-ep i64) (dom DomainState) (live-boot i64) (now-ms i64)
+                           (live-obj-ep i64) (obj AccObject) (stream-id i64) (snap-id i64))
+      -> (res/Result StreamOpenResult str)
+    (cond
+      ((not (os-acc-valid-id-p stream-id)) (res/Err "ERR_ARG: invalid stream_id"))
+      ((not (has table slot-id)) (res/Err "ERR_RIGHTS: unknown stream cap slot"))
+      (t
+       (let* ((cap (get table slot-id))
+              (anc-ok (os-acc-cap-anc-alive table cap live-boot dom-gens now-ms))
+              (ctx (make-accctx live-boot now-ms live-obj-ep anc-ok))
+              (anc-slots (os-acc-cap-anc-slots table cap)))
+         (if (not (os-acc-check-visible cap slot-ep dom ctx obj 1))
+           (res/Err "ERR_RIGHTS: stream open denied")
+           (let ((nd (os-acc-dom-after-read dom obj (caprecord-sink-mask cap))))
+             (if (null nd)
+               (res/Err "ERR_ARG: invalid provenance on stream open")
+               (let* ((burned (os-acc-burn-oneshot cap))
+                      (tbl2 (put table slot-id burned))
+                      (sh (make-streamhandle stream-id slot-id slot-ep (fxand (caprecord-flags cap) 1)
+                                             (caprecord-boot-id cap) (domainstate-dom-id dom) (domainstate-gen dom)
+                                             (accobject-space-id obj) (accobject-obj-id obj) snap-id
+                                             live-obj-ep (accobject-policy-epoch obj)
+                                             (caprecord-req-tag cap) (caprecord-pinned-cid cap) (caprecord-lease-exp cap)
+                                             anc-slots)))
+                 (res/Ok (make-streamopenresult burned tbl2 nd sh))))))))))
+
+  ;; Root 12 for the next chunk of an open stream using caller-supplied ctx (prefer os-acc-check-stream-chunk-live).
+  (def os-acc-check-stream-chunk ((sh StreamHandle) (cap CapRecord) (dom DomainState) (ctx AccCtx)
+                                  (obj AccObject) (quarantined i64)) -> bool
+    (let ((scope (and (fx= (streamhandle-slot-id sh) (caprecord-slot-id cap))
+                      (fx= (streamhandle-space-id sh) (accobject-space-id obj))
+                      (fx= (streamhandle-obj-id sh) (accobject-obj-id obj))
+                      (or (equal (streamhandle-req-tag sh) "")
+                          (not (null (member (streamhandle-req-tag sh) (accobject-tags obj)))))
+                      (or (equal (streamhandle-pinned-cid sh) "") (equal (streamhandle-pinned-cid sh) (accobject-cid obj)))
+                      (fx= (fxand (accobject-allowed-sinks obj) 1) 1)
+                      (fx= (fxand (caprecord-sink-mask cap) 1) 1))))
+      (os-acc-stream-chunk-ok
+        (accobject-erased obj) (accctx-anc-alive ctx) (streamhandle-oneshot sh) (b01 (caprecord-active cap))
+        (streamhandle-slot-epoch sh) (caprecord-slot-epoch cap) (streamhandle-boot-id sh) (accctx-live-boot ctx)
+        (streamhandle-owner-dom sh) (domainstate-dom-id dom) (streamhandle-owner-gen sh) (domainstate-gen dom)
+        (streamhandle-obj-epoch sh) (accctx-live-obj-ep ctx) (streamhandle-policy-epoch sh)
+        (accobject-policy-epoch obj) (b01 scope) quarantined (accctx-now-ms ctx) (streamhandle-lease-exp sh))))
+
+  ;; Authoritative per-chunk stream check: resolves the stream's slot AND re-verifies every recorded
+  ;; ancestor in sh.anc-slots directly against the live CapTable, domain generations, and clock.
+  (def os-acc-check-stream-chunk-live ((sh StreamHandle) (table (map i64 CapRecord)) (dom-gens (map i64 i64))
+                                       (dom DomainState) (live-boot i64) (now-ms i64) (live-obj-ep i64)
+                                       (obj AccObject) (quarantined i64)) -> bool
+    (let ((sid (streamhandle-slot-id sh)))
+      (if (not (has table sid))
+        nil
+        (let* ((cap (get table sid))
+               (ancs (streamhandle-anc-slots sh))
+               (hops (anc-slots-hops table ancs live-boot dom-gens now-ms nil))
+               (anc-ok (if (fx= (len ancs) (caprecord-depth cap))
+                         (os-acc-hops-alive (caprecord-depth cap) hops)
+                         0))
+               (ctx (make-accctx live-boot now-ms live-obj-ep anc-ok)))
+          (os-acc-check-stream-chunk sh cap dom ctx obj quarantined)))))
+
+  ;; Encode objects as root 17 rows with the cap's scope per object.
+  (def- objs->entries ((cap CapRecord) (objs (list AccObject)))
+      -> (list (pair i64 (pair i64 (pair i64 (pair i64 (pair i64 (pair i64 (pair i64 (pair i64 (pair i64 i64))))))))))
+    (if (null objs)
+      nil
+      (cons (os-acc-entry-tuple (car objs) (os-acc-scope-ok cap (car objs))) (objs->entries cap (cdr objs)))))
+
+  ;; obj-ids of the rows root 17 keeps, in input order.
+  (def- entries->ids ((es (list (pair i64 (pair i64 (pair i64 (pair i64 (pair i64 (pair i64 (pair i64 (pair i64 (pair i64 i64)))))))))))
+                      (acc (list i64))) -> (list i64)
+    (if (null es) (reverse acc) (entries->ids (cdr es) (cons (car (car es)) acc))))
+
+  ;; Root 17 over objects through cap: the obj-ids a fork (mask 1) or query/list (mask 33) may see, in order.
+  (def os-acc-filter-visible ((cap CapRecord) (slot-ep i64) (dom DomainState) (ctx AccCtx)
+                              (objs (list AccObject)) (req-ops-mask i64)) -> (list i64)
+    (entries->ids
+      (os-acc-filter-object-entries
+        (objs->entries cap objs) (b01 (caprecord-active cap)) (accctx-anc-alive ctx)
+        (caprecord-boot-id cap) (accctx-live-boot ctx) (caprecord-owner-dom cap) (domainstate-dom-id dom)
+        (caprecord-owner-gen cap) (domainstate-gen dom) (caprecord-obj-epoch cap) (accctx-live-obj-ep ctx)
+        slot-ep (caprecord-slot-epoch cap) (caprecord-space-id cap) (caprecord-obj-id cap)
+        (caprecord-grantor-dom cap) (caprecord-policy-epoch cap) (caprecord-op-mask cap) req-ops-mask
+        (caprecord-type-mask cap) (caprecord-sink-mask cap) (caprecord-flags cap) (caprecord-max-cls cap)
+        (accctx-now-ms ctx) (caprecord-lease-exp cap))
+      nil))
+
+  ;; Unpack a root 9/10 result into #(hwm fhwm sinks), or nil for the -1 sentinel.
+  (def os-acc-hwm-unpack ((packed i64)) -> (? (vec i64))
+    (if (or (fx< packed 0) (fx>= packed 16384))
+      nil
+      (vec (fxand packed 15) (fxand (fxshr packed 4) 15) (fxshr packed 8))))
+
+  ;; Replace a domain's provenance triple with an unpacked root 9/10 result (nil stays nil).
+  (def- dom-with-prov ((dom DomainState) (packed i64)) -> (? DomainState)
+    (let ((u (os-acc-hwm-unpack packed)))
+      (if (null u)
+        nil
+        (domainstate-with-sinks-ceil
+          (domainstate-with-foreign-hwm (domainstate-with-hwm-cls dom (at u 0)) (at u 1))
+          (at u 2)))))
+
+  ;; Provenance after a caller-visible delivery of obj through a cap with cap-sinks (root 9 with
+  ;; eff sinks = obj.allowed_sinks & cap.sink_mask); nil when root 9 rejects its inputs.
+  (def os-acc-dom-after-read ((dom DomainState) (obj AccObject) (cap-sinks i64)) -> (? DomainState)
+    (dom-with-prov dom (os-acc-export-prov dom obj cap-sinks)))
+
+  ;; The outgoing provenance tuple attached to a direct export to IPC/LOOPBACK (root 9 over the sender and
+  ;; the object, never the bare sender HWM), packed, or -1.
+  (def os-acc-export-prov ((snd DomainState) (obj AccObject) (cap-sinks i64)) -> i64
+    (let ((osks (accobject-allowed-sinks obj)))
+      (if (and (fx>= osks 0) (fx<= osks 63) (fx>= cap-sinks 0) (fx<= cap-sinks 63))
+        (os-acc-hwm-next (domainstate-hwm-cls snd) (domainstate-foreign-hwm snd) (domainstate-sinks-ceil snd)
+                         (accobject-conf-cls obj) (accobject-origin-foreign obj)
+                         (fxand osks cap-sinks)
+                         (domainstate-dom-id snd) (accobject-owner-dom obj))
+        -1)))
+
+  ;; Receiver provenance after an IPC/loopback delivery carrying the sender tuple (root 10); nil on reject.
+  (def os-acc-dom-after-recv ((recv DomainState) (snd-hwm i64) (snd-fhwm i64) (snd-sinks i64) (snd-dom i64))
+      -> (? DomainState)
+    (dom-with-prov recv (os-acc-hwm-recv (domainstate-hwm-cls recv) (domainstate-foreign-hwm recv)
+                                         (domainstate-sinks-ceil recv) snd-hwm snd-fhwm snd-sinks snd-dom
+                                         (domainstate-dom-id recv))))
+
+  ;; Map a decision onto the os.sys registry: t -> Ok, nil -> ERR_RIGHTS (absent and hidden look identical).
+  (def os-acc-require ((ok bool) (what str)) -> (res/Result bool str)
+    (if ok (res/Ok t) (res/Err (cat "ERR_RIGHTS: " what)))))

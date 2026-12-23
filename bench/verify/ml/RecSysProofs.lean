@@ -51,35 +51,25 @@ def csrSegLenSum (offs : List Nat) : Nat → Nat
 theorem csr_monotone (offs : List Nat) (nnz : Nat) (hv : CsrValid offs nnz)
     (i j : Nat) (hij : i ≤ j) (hj : j < offs.length) :
     offs[i]! ≤ offs[j]! := by
-  obtain ⟨_, _, _, hstep⟩ := hv
   induction j with
-  | zero =>
-    have hi : i = 0 := by omega
-    rw [hi]; exact Nat.le_refl _
+  | zero => cases Nat.le_zero.mp hij; exact Nat.le_refl _
   | succ j ih =>
-    by_cases hEq : i = j + 1
-    · rw [hEq]; exact Nat.le_refl _
-    · have hle : i ≤ j := by omega
-      have h1 := ih hle (by omega)
-      have h2 := hstep j hj
-      omega
+    if h : i <= j then have := ih h (by omega); have := hv.2.2.2 j hj; omega
+    else rw [show i = j + 1 by omega]; exact Nat.le_refl _
 
 /-- Every CSR offset is bounded above by `nnz`. -/
 theorem csr_offset_le_nnz (offs : List Nat) (nnz : Nat) (hv : CsrValid offs nnz)
     (i : Nat) (hi : i < offs.length) :
     offs[i]! ≤ nnz := by
-  have hlen := hv.1
-  have hlast := hv.2.2.1
-  have hm := csr_monotone offs nnz hv i (offs.length - 1) (by omega) (by omega)
-  omega
+  have := hv.1; have := hv.2.2.1
+  have := csr_monotone offs nnz hv i (offs.length - 1) (by omega) (by omega); omega
 
 /-- Zero-OOB CSR segment bounds: every element `x ∈ [offs[b], offs[b+1])` satisfies `x < nnz`. -/
 theorem csr_segment_in_bounds (offs : List Nat) (nnz : Nat) (hv : CsrValid offs nnz)
     (b x : Nat) (hb : b + 1 < offs.length)
     (hxlo : offs[b]! ≤ x) (hxhi : x < offs[b + 1]!) :
     offs[b]! ≤ x ∧ x < nnz := by
-  have hhi := csr_offset_le_nnz offs nnz hv (b + 1) hb
-  omega
+  have := csr_offset_le_nnz offs nnz hv (b + 1) hb; omega
 
 /-- Distinct CSR segments are pairwise disjoint: `b1 < b2` implies `offs[b1+1] ≤ offs[b2]`. -/
 theorem csr_segments_disjoint (offs : List Nat) (nnz : Nat) (hv : CsrValid offs nnz)
@@ -92,20 +82,13 @@ theorem csr_seg_sum_prefix (offs : List Nat) (nnz : Nat) (hv : CsrValid offs nnz
     (k : Nat) (hk : k < offs.length) :
     csrSegLenSum offs k = offs[k]! := by
   induction k with
-  | zero =>
-    simp [csrSegLenSum, hv.2.1]
-  | succ k ih =>
-    have hprev := ih (by omega)
-    have hstep := hv.2.2.2 k hk
-    simp only [csrSegLenSum]
-    omega
+  | zero => simp [csrSegLenSum, hv.2.1]
+  | succ k ih => have := ih (by omega); have := hv.2.2.2 k hk; simp only [csrSegLenSum]; omega
 
 /-- Exact CSR conservation: summing all `B = offs.length - 1` segment lengths equals `nnz`. -/
 theorem csr_seg_sum_eq_nnz (offs : List Nat) (nnz : Nat) (hv : CsrValid offs nnz) :
     csrSegLenSum offs (offs.length - 1) = nnz := by
-  have hlen := hv.1
-  have hpre := csr_seg_sum_prefix offs nnz hv (offs.length - 1) (by omega)
-  rw [hpre, hv.2.2.1]
+  have := hv.1; rw [csr_seg_sum_prefix offs nnz hv _ (by omega), hv.2.2.1]
 
 /-- Strictly ascending positive bucket list invariant matching `serve-pool-validate-buckets`. -/
 def BucketsValid : List Nat → Nat → Prop
@@ -122,29 +105,19 @@ theorem buckets_gt_prev (bs : List Nat) (prev x : Nat) (hv : BucketsValid bs pre
     (hmem : x ∈ bs) : prev < x := by
   induction bs generalizing prev with
   | nil => cases hmem
-  | cons b tl ih =>
-    obtain ⟨_, hpb, htl⟩ := hv
-    cases hmem with
-    | head => exact hpb
-    | tail _ hmem' =>
-      have hgt := ih b htl hmem'
-      omega
+  | cons b tl ih => cases hmem; exact hv.2.1; have := ih b hv.2.2 (by assumption); have := hv.2.1; omega
 
 /-- Any selected bucket is at least the requested batch size `req` and belongs to `bs`. -/
 theorem selectBucket_ge_and_mem (bs : List Nat) (req cap : Nat)
     (hs : selectBucket bs req = some cap) :
     req ≤ cap ∧ cap ∈ bs := by
   induction bs with
-  | nil => simp [selectBucket] at hs
+  | nil => cases hs
   | cons b tl ih =>
     simp only [selectBucket] at hs
     split at hs
-    · rename_i hle
-      injection hs with hEq
-      subst hEq
-      exact ⟨hle, List.Mem.head tl⟩
-    · have ⟨hle, hmem⟩ := ih hs
-      exact ⟨hle, List.Mem.tail b hmem⟩
+    . cases hs; exact .intro (by assumption) (List.Mem.head tl)
+    . exact .intro (ih hs).1 (List.Mem.tail b (ih hs).2)
 
 /-- Minimality: `selectBucket` chooses the smallest bucket `cap ≥ req` in a valid list. -/
 theorem selectBucket_minimal (bs : List Nat) (prev req cap x : Nat)
@@ -154,20 +127,10 @@ theorem selectBucket_minimal (bs : List Nat) (prev req cap x : Nat)
   induction bs generalizing prev with
   | nil => cases hmem
   | cons b tl ih =>
-    obtain ⟨_, _, htl⟩ := hv
     simp only [selectBucket] at hs
-    split at hs
-    · injection hs with hEq
-      subst hEq
-      cases hmem with
-      | head => exact Nat.le_refl _
-      | tail _ hmem' =>
-        have hgt := buckets_gt_prev tl _ x htl hmem'
-        omega
-    · rename_i hnot
-      cases hmem with
-      | head => omega
-      | tail _ hmem' => exact ih b htl hs hmem'
+    cases hmem
+    . split at hs; (cases hs; exact Nat.le_refl _); omega
+    . rename_i h; split at hs; (cases hs; have := buckets_gt_prev tl _ x hv.2.2 h; omega); exact ih b hv.2.2 hs h
 
 /-- Completeness: for any `req` bounded by some bucket `m ∈ bs`, `selectBucket` succeeds. -/
 theorem selectBucket_some_of_le (bs : List Nat) (req m : Nat)
@@ -176,14 +139,9 @@ theorem selectBucket_some_of_le (bs : List Nat) (req m : Nat)
   induction bs with
   | nil => cases hmem
   | cons b tl ih =>
-    simp only [selectBucket]
-    split
-    · rename_i hrb
-      exact ⟨b, rfl, hrb⟩
-    · rename_i hnot
-      cases hmem with
-      | head => omega
-      | tail _ hmem' => exact ih hmem'
+    simp only [selectBucket]; split
+    . exact .intro b (.intro rfl (by assumption))
+    . cases hmem; omega; exact ih (by assumption)
 
 /-- Completeness on a valid ascending bucket list: `1 ≤ req ≤ m ∈ bs` yields `cap ∈ [req, m]`. -/
 theorem selectBucket_valid_bounds (bs : List Nat) (prev req m : Nat)
@@ -193,21 +151,10 @@ theorem selectBucket_valid_bounds (bs : List Nat) (prev req m : Nat)
   induction bs generalizing prev with
   | nil => cases hmem
   | cons b tl ih =>
-    obtain ⟨_, _, htl⟩ := hv
-    simp only [selectBucket]
-    split
-    · rename_i hrb
-      have hbm : b ≤ m := by
-        cases hmem with
-        | head => exact Nat.le_refl _
-        | tail _ hmem' =>
-          have hgt := buckets_gt_prev tl b m htl hmem'
-          omega
-      exact ⟨b, rfl, hrb, hbm, by omega, by omega⟩
-    · rename_i hnot
-      cases hmem with
-      | head => omega
-      | tail _ hmem' => exact ih b htl hmem'
+    simp only [selectBucket]; split
+    . refine .intro b (.intro rfl (.intro (by assumption) (.intro ?_ (.intro (by omega) (by omega)))))
+      cases hmem; exact Nat.le_refl _; have := buckets_gt_prev tl b m hv.2.2 (by assumption); omega
+    . cases hmem; omega; exact ih b hv.2.2 (by assumption)
 
 /-- Fail-closed overflow rejection: if `req` exceeds every bucket in `bs`, `selectBucket` returns `none`. -/
 theorem selectBucket_none_of_gt_all (bs : List Nat) (req : Nat)
@@ -217,7 +164,7 @@ theorem selectBucket_none_of_gt_all (bs : List Nat) (req : Nat)
   | nil => rfl
   | cons b tl ih =>
     have hb : b < req := hgt b (List.Mem.head tl)
-    simp only [selectBucket, show ¬(req ≤ b) by omega, ite_false]
+    simp only [selectBucket, show Not (req <= b) by omega, ite_false]
     exact ih (fun x hx => hgt x (List.Mem.tail b hx))
 
 /-- Prefix slice unpadding: taking the first `req.length` elements of `req ++ pad` restores `req` exactly. -/
@@ -229,8 +176,7 @@ theorem serve_pool_unpad_exact {α : Type} (req pad : List α) :
 theorem serve_pool_padded_length {α : Type} (req pad : List α) (cap : Nat)
     (hle : req.length ≤ cap) (hpad : pad.length = cap - req.length) :
     (req ++ pad).length = cap ∧ req.length ≤ (req ++ pad).length := by
-  simp only [List.length_append]
-  omega
+  simp only [List.length_append]; omega
 
 /-! ## 2. PTX 64-Bit Byte-Span Overflow & Pointer-Disjointness Guards -/
 
@@ -243,28 +189,13 @@ def u64Add (a b : Nat) : Nat := (a + b) % U64_MOD
 /-- Exact wraparound equivalence: for 64-bit operands, `add.u64 a n < a` iff `a + n ≥ 2^64`. -/
 theorem u64Add_wrap_iff (a n : Nat) (ha : a < U64_MOD) (hn : n < U64_MOD) :
     u64Add a n < a ↔ U64_MOD ≤ a + n := by
-  unfold u64Add U64_MOD at *
-  by_cases h : a + n < 2 ^ 64
-  · rw [Nat.mod_eq_of_lt h]
-    omega
-  · have hge : 2 ^ 64 ≤ a + n := by omega
-    have hlt2 : a + n - 2 ^ 64 < 2 ^ 64 := by omega
-    have hmod : (a + n) % 2 ^ 64 = a + n - 2 ^ 64 := by
-      have hdiv : a + n = (a + n - 2 ^ 64) + 2 ^ 64 := by omega
-      conv => lhs; rw [hdiv]
-      rw [Nat.add_mod_right, Nat.mod_eq_of_lt hlt2]
-    rw [hmod]
-    omega
+  unfold u64Add U64_MOD at *; omega
 
 /-- Non-wrapping `u64Add` equals exact integer addition and stays below `2^64`. -/
 theorem u64Add_no_wrap_exact (a n : Nat) (ha : a < U64_MOD) (hn : n < U64_MOD)
     (hnowrap : ¬(u64Add a n < a)) :
     u64Add a n = a + n ∧ a + n < U64_MOD := by
-  have hlt : a + n < U64_MOD := by
-    have hiff := u64Add_wrap_iff a n ha hn
-    omega
-  unfold u64Add
-  exact ⟨Nat.mod_eq_of_lt hlt, hlt⟩
+  unfold u64Add U64_MOD at *; omega
 
 /-- Models the per-partner guard in `dw-disjoint-vs4-or` (`lib/ml/cuda_dcn_tc_dw.aln`). -/
 def dwGuardFail (p1 n1 p2 n2 : Nat) : Bool :=
@@ -281,16 +212,8 @@ theorem dwGuard_sound (p1 n1 p2 n2 : Nat)
     (hok : dwGuardFail p1 n1 p2 n2 = false) :
     p1 ≠ 0 ∧ p2 ≠ 0 ∧ p1 + n1 < U64_MOD ∧ p2 + n2 < U64_MOD ∧
     (p1 + n1 ≤ p2 ∨ p2 + n2 ≤ p1) := by
-  unfold dwGuardFail at hok
-  simp only [Bool.or_eq_false_iff, Bool.and_eq_false_iff, decide_eq_false_iff_not] at hok
-  obtain ⟨⟨⟨⟨hp1nz, hp2nz⟩, hnw1⟩, hnw2⟩, hdisj⟩ := hok
-  have ⟨he1, hlt1⟩ := u64Add_no_wrap_exact p1 n1 hp1 hn1 hnw1
-  have ⟨he2, hlt2⟩ := u64Add_no_wrap_exact p2 n2 hp2 hn2 hnw2
-  rw [he1, he2] at hdisj
-  refine ⟨hp1nz, hp2nz, hlt1, hlt2, ?_⟩
-  cases hdisj with
-  | inl h => right; omega
-  | inr h => left; omega
+  simp only [dwGuardFail, Bool.or_eq_false_iff, Bool.and_eq_false_iff, decide_eq_false_iff_not] at hok
+  unfold u64Add U64_MOD at *; omega
 
 /-- Byte-level non-aliasing corollary: no address `x` lies in both `[p1, p1 + n1)` and `[p2, p2 + n2)`. -/
 theorem dwGuard_no_common_byte (p1 n1 p2 n2 x : Nat)
@@ -298,17 +221,14 @@ theorem dwGuard_no_common_byte (p1 n1 p2 n2 x : Nat)
     (hok : dwGuardFail p1 n1 p2 n2 = false)
     (hx1 : p1 ≤ x ∧ x < p1 + n1) (hx2 : p2 ≤ x ∧ x < p2 + n2) :
     False := by
-  have ⟨_, _, _, _, hdisj⟩ := dwGuard_sound p1 n1 p2 n2 hp1 hn1 hp2 hn2 hok
-  omega
+  have := dwGuard_sound p1 n1 p2 n2 hp1 hn1 hp2 hn2 hok; omega
 
 /-- `dwGuardFail` is symmetric in its two intervals. -/
 theorem dwGuard_symm (p1 n1 p2 n2 : Nat) :
     dwGuardFail p1 n1 p2 n2 = dwGuardFail p2 n2 p1 n1 := by
-  unfold dwGuardFail
-  dsimp only
-  cases decide (p1 = 0) <;> cases decide (p2 = 0) <;>
-  cases decide (u64Add p1 n1 < p1) <;> cases decide (u64Add p2 n2 < p2) <;>
-  cases decide (p1 < u64Add p2 n2) <;> cases decide (p2 < u64Add p1 n1) <;> rfl
+  unfold dwGuardFail; dsimp only
+  cases decide (p1 = 0) <;> cases decide (p2 = 0) <;> cases decide (u64Add p1 n1 < p1) <;>
+  cases decide (u64Add p2 n2 < p2) <;> cases decide (p1 < u64Add p2 n2) <;> cases decide (p2 < u64Add p1 n1) <;> rfl
 
 /-- 4-way OR accumulator matching `dw-disjoint-vs4-or` with optional self-index exclusion. -/
 def dwGuardVs4 (p1 n1 n2 : Nat) (ps : Fin 4 → Nat) (selfIdx : Option (Fin 4)) : Bool :=
@@ -328,29 +248,15 @@ theorem dwGuardVs4_sound (p1 n1 n2 : Nat) (ps : Fin 4 → Nat) (selfIdx : Option
     (j : Fin 4) (hns : selfIdx ≠ some j) :
     p1 ≠ 0 ∧ ps j ≠ 0 ∧ p1 + n1 < U64_MOD ∧ ps j + n2 < U64_MOD ∧
     (p1 + n1 ≤ ps j ∨ ps j + n2 ≤ p1) := by
-  unfold dwGuardVs4 at hok
-  dsimp only at hok
-  have hj : (decide (p1 = 0) || decide (ps j = 0) ||
-      decide (u64Add p1 n1 < p1) || decide (u64Add (ps j) n2 < ps j) ||
-      (decide (p1 < u64Add (ps j) n2) && decide (ps j < u64Add p1 n1) &&
-       decide (selfIdx ≠ some j))) = false := by
-    rcases Bool.or_eq_false_iff.mp hok with ⟨h012, h3⟩
-    rcases Bool.or_eq_false_iff.mp h012 with ⟨h01, h2⟩
-    rcases Bool.or_eq_false_iff.mp h01 with ⟨h0, h1⟩
-    match j with
-    | ⟨0, _⟩ => exact h0
-    | ⟨1, _⟩ => exact h1
-    | ⟨2, _⟩ => exact h2
-    | ⟨3, _⟩ => exact h3
-  have hdw : dwGuardFail p1 n1 (ps j) n2 = false := by
-    unfold dwGuardFail
-    simp only [Bool.or_eq_false_iff, Bool.and_eq_false_iff, decide_eq_false_iff_not] at hj ⊢
-    obtain ⟨⟨⟨⟨a, b⟩, c⟩, d⟩, e⟩ := hj
-    refine ⟨⟨⟨⟨a, b⟩, c⟩, d⟩, ?_⟩
-    cases e with
-    | inl h => exact h
-    | inr h => exact absurd hns h
-  exact dwGuard_sound p1 n1 (ps j) n2 hp1 hn1 (hps j) hn2 hdw
+  apply dwGuard_sound p1 n1 (ps j) n2 hp1 hn1 (hps j) hn2
+  have key : forall a b c d : Bool, (a || b || c || d) = false -> a = false /\ b = false /\ c = false /\ d = false := by
+    decide
+  have k := key _ _ _ _ hok
+  match j, hns with
+  | Fin.mk 0 _, hns => simp at hns; simpa [dwGuardFail, hns] using k.1
+  | Fin.mk 1 _, hns => simp at hns; simpa [dwGuardFail, hns] using k.2.1
+  | Fin.mk 2 _, hns => simp at hns; simpa [dwGuardFail, hns] using k.2.2.1
+  | Fin.mk 3 _, hns => simp at hns; simpa [dwGuardFail, hns] using k.2.2.2
 
 /-- Models `dx-overlap-chk` in `lib/ml/cuda_mmoe_tower_fused.aln`. -/
 def dxOverlapFail (pa spanA pb spanB : Nat) (allowEq : Bool) : Bool :=
@@ -367,40 +273,16 @@ theorem dxOverlap_sound (pa spanA pb spanB : Nat) (allowEq : Bool)
     (hok : dxOverlapFail pa spanA pb spanB allowEq = false) :
     pa + spanA < U64_MOD ∧ pb + spanB < U64_MOD ∧
     ((pa + spanA ≤ pb ∨ pb + spanB ≤ pa) ∨ (allowEq = true ∧ pa = pb)) := by
-  unfold dxOverlapFail at hok
-  simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not] at hok
-  obtain ⟨⟨hov, hnwa⟩, hnwb⟩ := hok
-  have ⟨hea, hlta⟩ := u64Add_no_wrap_exact pa spanA hpa hsa hnwa
-  have ⟨heb, hltb⟩ := u64Add_no_wrap_exact pb spanB hpb hsb hnwb
-  refine ⟨hlta, hltb, ?_⟩
-  cases allowEq
-  · simp only [Bool.false_eq_true, ite_false] at hov
-    simp only [Bool.false_eq_true, false_and, or_false]
-    simp only [Bool.and_eq_false_iff, decide_eq_false_iff_not] at hov
-    rw [hea, heb] at hov
-    cases hov with
-    | inl h => right; omega
-    | inr h => left; omega
-  · simp only [ite_true, Bool.and_eq_false_iff, decide_eq_false_iff_not, true_and] at hov ⊢
-    rw [hea, heb] at hov
-    cases hov with
-    | inl h =>
-      cases h with
-      | inl h1 => left; right; omega
-      | inr h2 => left; left; omega
-    | inr hne =>
-      right
-      exact Classical.byContradiction hne
+  cases allowEq <;> simp only [dxOverlapFail, Bool.or_eq_false_iff, Bool.and_eq_false_iff, ite_true, ite_false,
+    decide_eq_false_iff_not, Bool.false_eq_true, true_and, false_and, or_false, ne_eq, Decidable.not_not] at hok |-
+    <;> unfold u64Add U64_MOD at * <;> omega
 
 /-- In strict mode (`allowEq = false`), `dx-overlap-chk` guarantees strict interval disjointness. -/
 theorem dxOverlap_strict_disjoint (pa spanA pb spanB : Nat)
     (hpa : pa < U64_MOD) (hsa : spanA < U64_MOD) (hpb : pb < U64_MOD) (hsb : spanB < U64_MOD)
     (hok : dxOverlapFail pa spanA pb spanB false = false) :
     pa + spanA ≤ pb ∨ pb + spanB ≤ pa := by
-  have ⟨_, _, h⟩ := dxOverlap_sound pa spanA pb spanB false hpa hsa hpb hsb hok
-  cases h with
-  | inl hd => exact hd
-  | inr he => cases he.1
+  exact (dxOverlap_sound pa spanA pb spanB false hpa hsa hpb hsb hok).2.2.resolve_right fun h => by cases h.1
 
 /-- `mul.wide.u32` followed by `shl 1` (bf16/f16, 2 bytes) or `shl 2` (f32, 4 bytes) in
     `lib/ml/cuda_mmoe_tower_fused.aln` (`dx-overlap-chk`) never overflows `u64`:
@@ -409,11 +291,7 @@ theorem dxOverlap_strict_disjoint (pa spanA pb spanB : Nat)
 theorem ptx_span_no_u64_overflow (r0 r1 esz : Nat)
     (hr0 : r0 ≤ 65535 * 128) (hr1 : r1 < 2 ^ 32) (hesz : esz ≤ 4) :
     r0 * r1 * esz < U64_MOD := by
-  unfold U64_MOD
-  have h1 : r0 * r1 ≤ (65535 * 128) * r1 := Nat.mul_le_mul_right r1 hr0
-  have h2 : (65535 * 128) * r1 < (65535 * 128) * 2 ^ 32 := Nat.mul_lt_mul_of_pos_left hr1 (by decide)
-  have h3 : r0 * r1 * esz ≤ r0 * r1 * 4 := Nat.mul_le_mul_left (r0 * r1) hesz
-  omega
+  unfold U64_MOD; have := Nat.mul_le_mul_right r1 hr0; have := Nat.mul_le_mul_left (r0 * r1) hesz; omega
 
 /-- 2-bit `accum_dx0` mode decomposition (`lib/ml/cuda_recsys_cross.aln`):
     `cuda_recsys_cross.aln:541` (`setp.gt.u32 %p29, %r83, 3`) traps `> 3` before the vector and
@@ -432,16 +310,9 @@ theorem accum_dx0_bits_injective (m1 m2 : Nat) (hm1 : m1 ≤ 3) (hm2 : m2 ≤ 3)
     (h0 : (m1 &&& 1) = (m2 &&& 1))
     (h1 : ((m1 &&& 2) ≠ 0) ↔ ((m2 &&& 2) ≠ 0)) :
     m1 = m2 := by
-  have hd1 := accum_dx0_bit_decomp m1 hm1
-  have hd2 := accum_dx0_bit_decomp m2 hm2
-  simp only at hd1 hd2
-  by_cases hb : (m1 &&& 2) ≠ 0
-  · have hb2 : (m2 &&& 2) ≠ 0 := h1.mp hb
-    simp [hb, hb2, h0] at hd1 hd2
-    omega
-  · have hb2 : ¬((m2 &&& 2) ≠ 0) := fun h => hb (h1.mpr h)
-    simp [hb, hb2, h0] at hd1 hd2
-    omega
+  have a : m1 = 0 \/ m1 = 1 \/ m1 = 2 \/ m1 = 3 := by omega
+  have b : m2 = 0 \/ m2 = 1 \/ m2 = 2 \/ m2 = 3 := by omega
+  rcases a with rfl | rfl | rfl | rfl <;> rcases b with rfl | rfl | rfl | rfl <;> revert h0 h1 <;> decide
 
 /-- 4 KB SMEM `colsum_s2` store safety (`lib/ml/cuda_recsys_cross.aln`):
     for every thread `tid < 256`, the 16-byte `st.shared.v4.f32` at `tid * 16` is 16B-aligned
@@ -496,9 +367,7 @@ def prefixOffsets (cnts : List Nat) : List Nat :=
 /-- `prefixOffsetsAux` has length `cnts.length + 1`. -/
 theorem prefixOffsetsAux_length (acc : Nat) (cnts : List Nat) :
     (prefixOffsetsAux acc cnts).length = cnts.length + 1 := by
-  induction cnts generalizing acc with
-  | nil => rfl
-  | cons c cs ih => simp [prefixOffsetsAux, ih]
+  induction cnts generalizing acc <;> simp [prefixOffsetsAux, *]
 
 /-- `prefixOffsets` has length `cnts.length + 1`. -/
 theorem prefixOffsets_length (cnts : List Nat) :
@@ -514,87 +383,59 @@ theorem prefixOffsets_zero (cnts : List Nat) :
 theorem prefixOffsetsAux_shift (acc d : Nat) (cnts : List Nat) (i : Nat) (hi : i ≤ cnts.length) :
     (prefixOffsetsAux (acc + d) cnts)[i]! = (prefixOffsetsAux acc cnts)[i]! + d := by
   induction cnts generalizing acc i with
-  | nil =>
-    simp at hi
-    subst hi
-    rfl
+  | nil => simp at hi; subst hi; rfl
   | cons c cs ih =>
     cases i with
     | zero => rfl
     | succ i =>
       simp only [prefixOffsetsAux, List.getElem!_cons_succ]
-      have hassoc : acc + d + c = (acc + c) + d := by omega
-      rw [hassoc]
-      exact ih (acc + c) i (by simp at hi; omega)
+      rw [show acc + d + c = acc + c + d by omega]; exact ih (acc + c) i (by simp at hi; omega)
 
 /-- Step invariant: `off[r + 1] = off[r] + cnts[r]` for every valid rank `r < cnts.length`. -/
 theorem prefixOffsets_step (cnts : List Nat) (r : Nat) (hr : r < cnts.length) :
     (prefixOffsets cnts)[r + 1]! = (prefixOffsets cnts)[r]! + cnts[r]! := by
-  unfold prefixOffsets
-  have aux : ∀ (acc : Nat) (cs : List Nat) (k : Nat), k < cs.length →
-      (prefixOffsetsAux acc cs)[k + 1]! = (prefixOffsetsAux acc cs)[k]! + cs[k]! := by
-    intro acc cs
-    induction cs generalizing acc with
-    | nil => intro k hk; simp at hk
-    | cons c tl ih =>
-      intro k hk
-      cases k with
-      | zero =>
-        cases tl <;> simp [prefixOffsetsAux]
-      | succ k =>
-        simp only [prefixOffsetsAux, List.getElem!_cons_succ]
-        exact ih (acc + c) k (by simp at hk; omega)
-  exact aux 0 cnts r hr
+  unfold prefixOffsets; generalize 0 = acc
+  induction cnts generalizing acc r with
+  | nil => simp at hr
+  | cons c tl ih =>
+    cases r with
+    | zero => cases tl <;> simp [prefixOffsetsAux]
+    | succ k => simp only [prefixOffsetsAux, List.getElem!_cons_succ]; exact ih k (by simp at hr; omega) (acc + c)
 
 /-- Exact conservation: the final exclusive prefix offset equals `listSum cnts`. -/
 theorem prefixOffsets_last_eq_sum (cnts : List Nat) :
     (prefixOffsets cnts)[cnts.length]! = listSum cnts := by
-  unfold prefixOffsets
-  have aux : ∀ (acc : Nat) (cs : List Nat),
-      (prefixOffsetsAux acc cs)[cs.length]! = acc + listSum cs := by
-    intro acc cs
-    induction cs generalizing acc with
-    | nil => simp [prefixOffsetsAux, listSum]
-    | cons c tl ih =>
-      simp only [prefixOffsetsAux, listSum, List.length_cons, List.getElem!_cons_succ]
-      rw [ih (acc + c)]
-      omega
-  have h := aux 0 cnts
-  omega
+  suffices h : forall acc, (prefixOffsetsAux acc cnts)[cnts.length]! = acc + listSum cnts by
+    have := h 0; unfold prefixOffsets; omega
+  induction cnts with
+  | nil => simp [prefixOffsetsAux, listSum]
+  | cons c tl ih =>
+    intro acc; simp only [prefixOffsetsAux, listSum, List.length_cons, List.getElem!_cons_succ, ih]; omega
 
 /-- AllToAllV prefix offsets satisfy `CsrValid`, so every CSR theorem applies directly. -/
 theorem allToAllV_is_csrValid (cnts : List Nat) :
     CsrValid (prefixOffsets cnts) (listSum cnts) := by
-  refine ⟨?_, prefixOffsets_zero cnts, ?_, ?_⟩
-  · rw [prefixOffsets_length]; omega
-  · rw [prefixOffsets_length]
-    simp only [Nat.add_sub_cancel]
-    exact prefixOffsets_last_eq_sum cnts
-  · intro i hi
-    rw [prefixOffsets_length] at hi
-    rw [prefixOffsets_step cnts i (by omega)]
-    omega
+  refine .intro (by rw [prefixOffsets_length]; omega) (.intro (prefixOffsets_zero cnts) (.intro ?_ fun i hi => ?_))
+  . rw [prefixOffsets_length, Nat.add_sub_cancel]; exact prefixOffsets_last_eq_sum cnts
+  . rw [prefixOffsets_length] at hi; rw [prefixOffsets_step cnts i (by omega)]; omega
 
 /-- AllToAllV offsets are monotone: `r1 ≤ r2` implies `off[r1] ≤ off[r2]`. -/
 theorem allToAllV_offsets_monotone (cnts : List Nat) (r1 r2 : Nat)
     (hle : r1 ≤ r2) (hr2 : r2 ≤ cnts.length) :
     (prefixOffsets cnts)[r1]! ≤ (prefixOffsets cnts)[r2]! := by
-  have hlen : r2 < (prefixOffsets cnts).length := by rw [prefixOffsets_length]; omega
-  exact csr_monotone (prefixOffsets cnts) (listSum cnts) (allToAllV_is_csrValid cnts) r1 r2 hle hlen
+  exact csr_monotone _ _ (allToAllV_is_csrValid cnts) r1 r2 hle (by rw [prefixOffsets_length]; omega)
 
 /-- Zero-OOB rank slice bounds: every rank's slice `[off[r], off[r] + cnt[r])` stays inside `[0, listSum cnts)`. -/
 theorem allToAllV_slice_in_bounds (cnts : List Nat) (r : Nat) (hr : r < cnts.length) :
     (prefixOffsets cnts)[r]! + cnts[r]! ≤ listSum cnts := by
-  rw [← prefixOffsets_step cnts r hr]
-  have hlen : r + 1 < (prefixOffsets cnts).length := by rw [prefixOffsets_length]; omega
-  exact csr_offset_le_nnz (prefixOffsets cnts) (listSum cnts) (allToAllV_is_csrValid cnts) (r + 1) hlen
+  rw [<- prefixOffsets_step cnts r hr]
+  exact csr_offset_le_nnz _ _ (allToAllV_is_csrValid cnts) (r + 1) (by rw [prefixOffsets_length]; omega)
 
 /-- Pairwise disjointness: for distinct ranks `r1 < r2`, rank `r1`'s slice ends at or before rank `r2`'s start. -/
 theorem allToAllV_slices_disjoint (cnts : List Nat) (r1 r2 : Nat)
     (hlt : r1 < r2) (hr2 : r2 < cnts.length) :
     (prefixOffsets cnts)[r1]! + cnts[r1]! ≤ (prefixOffsets cnts)[r2]! := by
-  rw [← prefixOffsets_step cnts r1 (by omega)]
-  exact allToAllV_offsets_monotone cnts (r1 + 1) r2 (by omega) (by omega)
+  rw [<- prefixOffsets_step cnts r1 (by omega)]; exact allToAllV_offsets_monotone cnts (r1 + 1) r2 (by omega) (by omega)
 
 /-- Covering & uniqueness: every element `idx < listSum cnts` belongs to a unique rank `r < cnts.length`. -/
 theorem allToAllV_unique_owner (cnts : List Nat) (idx : Nat) (hidx : idx < listSum cnts) :
@@ -604,32 +445,19 @@ theorem allToAllV_unique_owner (cnts : List Nat) (idx : Nat) (hidx : idx < listS
         (prefixOffsets cnts)[r']! ≤ idx → idx < (prefixOffsets cnts)[r']! + cnts[r']! → r' = r := by
   have hex : ∀ (k : Nat), k ≤ cnts.length → idx < (prefixOffsets cnts)[k]! →
       ∃ r, r < k ∧ (prefixOffsets cnts)[r]! ≤ idx ∧ idx < (prefixOffsets cnts)[r]! + cnts[r]! := by
-    intro k
-    induction k with
-    | zero =>
-      intro _ hlt
-      rw [prefixOffsets_zero] at hlt
-      omega
+    intro k; induction k with
+    | zero => intro _ hlt; rw [prefixOffsets_zero] at hlt; omega
     | succ k ih =>
-      intro hk hlt
-      rw [prefixOffsets_step cnts k (by omega)] at hlt
-      by_cases hlo : (prefixOffsets cnts)[k]! ≤ idx
-      · exact ⟨k, by omega, hlo, hlt⟩
-      · have ⟨r, hrk, h1, h2⟩ := ih (by omega) (by omega)
-        exact ⟨r, by omega, h1, h2⟩
-  have hltLast : idx < (prefixOffsets cnts)[cnts.length]! := by
-    rw [prefixOffsets_last_eq_sum]; exact hidx
-  obtain ⟨r, hr, hlo, hhi⟩ := hex cnts.length (Nat.le_refl _) hltLast
-  refine ⟨r, hr, hlo, hhi, ?_⟩
-  intro r' hr' hlo' hhi'
-  by_cases hEq : r' = r
-  · exact hEq
-  · by_cases hlt : r' < r
-    · have hd := allToAllV_slices_disjoint cnts r' r hlt hr
-      omega
-    · have hgt : r < r' := by omega
-      have hd := allToAllV_slices_disjoint cnts r r' hgt hr'
-      omega
+      intro hk hlt; rw [prefixOffsets_step cnts k (by omega)] at hlt
+      if hlo : (prefixOffsets cnts)[k]! <= idx then exact .intro k (.intro (by omega) (.intro hlo hlt))
+      else cases ih (by omega) (by omega) with | intro r h => exact .intro r (.intro (by omega) h.2)
+  cases hex cnts.length (Nat.le_refl _) (by rw [prefixOffsets_last_eq_sum]; exact hidx) with
+  | intro r h =>
+    refine .intro r (.intro h.1 (.intro h.2.1 (.intro h.2.2 fun r' hr' hlo' hhi' => ?_)))
+    rcases Nat.lt_trichotomy r' r with hlt | heq | hgt
+    . have := allToAllV_slices_disjoint cnts r' r hlt h.1; omega
+    . exact heq
+    . have := allToAllV_slices_disjoint cnts r r' hgt hr'; omega
 
 /-- 4-GPU AllToAllV specialization: explicit 4-rank offsets `[0, c0, c0+c1, c0+c1+c2, total]`
     satisfy exact conservation and pairwise disjointness. -/
@@ -637,9 +465,7 @@ theorem allToAllV_4gpu_conservation (c0 c1 c2 c3 : Nat) :
     prefixOffsets [c0, c1, c2, c3] =
       [0, c0, c0 + c1, c0 + c1 + c2, c0 + c1 + c2 + c3] ∧
     listSum [c0, c1, c2, c3] = c0 + c1 + c2 + c3 := by
-  constructor
-  · simp [prefixOffsets, prefixOffsetsAux]
-  · simp [listSum]; omega
+  exact .intro (by simp [prefixOffsets, prefixOffsetsAux]) (by simp [listSum]; omega)
 
 /-! ## 4. Two-Phase Hot-Reload FSM, Step-by-Step Commit Barrier & Abstract LRU Pool Safety
 
@@ -778,52 +604,31 @@ def completeReloadCommit (ws : List PoolWorker) (tx : ReloadTxn) : List PoolWork
 /-- `reload-record-stage-err` always fails closed to a non-empty `failedMsg` (even on `""`). -/
 theorem reload_stage_err_always_nonempty (tx : ReloadTxn) (msg : String) :
     (reloadRecordStageErr tx msg).failedMsg.length > 0 := by
-  unfold reloadRecordStageErr
-  dsimp only
-  split
-  · assumption
-  · split
-    · assumption
-    · decide
+  unfold reloadRecordStageErr; dsimp only; split <;> (try split) <;> first | assumption | decide
 
 /-- Stage errors immediately disable `reloadStageComplete` and block transition to `draining`. -/
 theorem reload_stage_err_blocks_draining (tx : ReloadTxn) (herr : tx.failedMsg.length > 0) :
     reloadStageComplete tx = false ∧ (reloadEnterDraining tx).phase = tx.phase := by
-  have hne : tx.failedMsg ≠ "" := by intro h; rw [h] at herr; exact absurd herr (by decide)
-  simp [reloadStageComplete, reloadEnterDraining, hne]
+  simp [reloadStageComplete, reloadEnterDraining, Nat.pos_iff_ne_zero.mp herr]
 
 /-- Any recorded error blocks transition to `committing` and disables `reloadCommitComplete`. -/
 theorem reload_err_blocks_committing (tx : ReloadTxn) (herr : tx.failedMsg.length > 0) :
     (reloadEnterCommitting tx).phase = tx.phase ∧ reloadCommitComplete tx = false := by
-  have hpos : decide (tx.failedMsg.length > 0) = true := decide_eq_true herr
-  have hne : tx.failedMsg ≠ "" := by intro h; rw [h] at herr; exact absurd herr (by decide)
-  simp [reloadEnterCommitting, reloadCommitComplete, hpos, hne]
+  simp [reloadEnterCommitting, reloadCommitComplete, herr, Nat.pos_iff_ne_zero.mp herr]
 
 /-- Forward reload transitions (`enterDraining`, `enterCommitting`) are phase-monotone. -/
 theorem reload_phase_monotone_forward (tx : ReloadTxn) :
     reloadPhaseOrd tx.phase ≤ reloadPhaseOrd (reloadEnterDraining tx).phase ∧
     reloadPhaseOrd tx.phase ≤ reloadPhaseOrd (reloadEnterCommitting tx).phase := by
-  refine ⟨?_, ?_⟩
-  · unfold reloadEnterDraining
-    split
-    · rename_i h
-      simp only [reloadStageComplete, Bool.and_eq_true, beq_iff_eq] at h
-      simp [h.1.1.1, reloadPhaseOrd]
-    · exact Nat.le_refl _
-  · unfold reloadEnterCommitting
-    split
-    · exact Nat.le_refl _
-    · rename_i h
-      simp only [Bool.or_eq_true, bne_iff_ne, ne_eq, not_or, Decidable.not_not] at h
-      simp [h.1.1, reloadPhaseOrd]
+  constructor <;> simp only [reloadEnterDraining, reloadEnterCommitting] <;> split <;>
+    simp_all [reloadStageComplete, reloadPhaseOrd]
 
 /-- `reload-remove-expected` strips a crashed/failed worker from `expectedIds`, `stagedOk`, and `committedOk`. -/
 theorem reload_remove_expected_excludes_worker (tx : ReloadTxn) (wid : Nat) :
     wid ∉ (reloadRemoveExpected tx wid).expectedIds ∧
     wid ∉ (reloadRemoveExpected tx wid).stagedOk ∧
     wid ∉ (reloadRemoveExpected tx wid).committedOk := by
-  unfold reloadRemoveExpected
-  simp [List.mem_filter]
+  simp [reloadRemoveExpected, List.mem_filter]
 
 /-- `completeReloadCommit` guarantees zero mixed-version serving: every worker that remains
     `.healthy` after commit has `version = tx.targetVersion`, and every worker not in `tx.committedOk`
@@ -832,56 +637,27 @@ theorem complete_reload_commit_zero_mixed_versions (ws : List PoolWorker) (tx : 
     (hdone : reloadCommitComplete tx = true) :
     allVersionsEqual (completeReloadCommit ws tx) tx.targetVersion ∧
     ∀ w ∈ completeReloadCommit ws tx, tx.committedOk.contains w.wid = false → w.status = .restarting := by
-  unfold allVersionsEqual completeReloadCommit syncOtherWorkers poolUpdateWorkerVersions
-  simp only [hdone, ite_true]
-  constructor
-  · intro w hw hhealthy
-    rw [List.mem_map] at hw
-    obtain ⟨w1, hw1, rfl⟩ := hw
-    rw [List.mem_map] at hw1
-    obtain ⟨w0, _, rfl⟩ := hw1
-    cases hc : tx.committedOk.contains w0.wid
-    · simp only [hc, Bool.false_eq_true, ite_false] at hhealthy
-      cases hhealthy
-    · simp only [hc, ite_true]
-  · intro w hw hnotc
-    rw [List.mem_map] at hw
-    obtain ⟨w1, hw1, rfl⟩ := hw
-    rw [List.mem_map] at hw1
-    obtain ⟨w0, _, rfl⟩ := hw1
-    cases hc : tx.committedOk.contains w0.wid
-    · simp only [hc, Bool.false_eq_true, ite_false]
-    · simp only [hc, ite_true] at hnotc
-      cases hnotc
+  simp only [allVersionsEqual, completeReloadCommit, syncOtherWorkers, poolUpdateWorkerVersions, hdone, ite_true,
+    List.forall_mem_map]
+  constructor <;> intro w _ <;> cases hc : tx.committedOk.contains w.wid <;> simp_all
 
 /-- Incomplete or errored reloads never mutate pool worker versions or statuses. -/
 theorem reload_incomplete_preserves_versions (ws : List PoolWorker) (tx : ReloadTxn)
     (hinc : reloadCommitComplete tx = false) :
     completeReloadCommit ws tx = ws := by
-  unfold completeReloadCommit
-  simp [hinc]
+  simp [completeReloadCommit, hinc]
 
 /-- `reloadRecordStageOk` is a strict no-op once an error is recorded or outside `staging`. -/
 theorem reload_stage_ok_noop_on_fault (tx : ReloadTxn) (wid : Nat)
     (hfault : tx.phase ≠ .staging ∨ tx.failedMsg.length > 0) :
     reloadRecordStageOk tx wid = tx := by
-  unfold reloadRecordStageOk
-  cases hfault with
-  | inl hph => simp [hph]
-  | inr herr =>
-    have hpos : decide (tx.failedMsg.length > 0) = true := decide_eq_true herr
-    simp [hpos]
+  cases hfault <;> simp [reloadRecordStageOk, *]
 
 /-- `reloadRecordCommitOk` is a strict no-op once an error is recorded or outside `committing`. -/
 theorem reload_commit_ok_noop_on_fault (tx : ReloadTxn) (wid : Nat)
     (hfault : tx.phase ≠ .committing ∨ tx.failedMsg.length > 0) :
     reloadRecordCommitOk tx wid = tx := by
-  unfold reloadRecordCommitOk
-  cases hfault with
-  | inl hph => simp [hph]
-  | inr herr =>
-    have hpos : decide (tx.failedMsg.length > 0) = true := decide_eq_true herr
-    simp [hpos]
+  cases hfault <;> simp [reloadRecordCommitOk, *]
 
 /-- Abstract LRU bucket-pool entry modeling `ServePoolEntry` in `lib/ml/recsys_serve_pool.aln`
     (not the grow-only per-model plan cache in `lib/ml/serve_quant.aln`). -/
@@ -952,90 +728,52 @@ theorem findHandleBucket_none_iff (es : List PoolEntry) (h : Nat) :
     findHandleBucket es h = none ↔ ∀ x ∈ es, x.handle ≠ h := by
   induction es with
   | nil => simp [findHandleBucket]
-  | cons e tl ih =>
-    unfold findHandleBucket
-    split
-    · rename_i heq
-      constructor
-      · intro hcontr; cases hcontr
-      · intro hall; exact absurd heq (hall e (List.Mem.head _))
-    · rename_i hne
-      rw [ih]
-      constructor
-      · intro hall x hx
-        cases hx with
-        | head => exact hne
-        | tail _ htl => exact hall x htl
-      · intro hall x hx
-        exact hall x (List.Mem.tail _ hx)
+  | cons e tl ih => simp only [findHandleBucket]; split <;> simp [*]
 
 /-- Auxiliary lemma: `findHandleBucket` returning `some ob` implies some entry in `es` has `(ob, h)`. -/
 theorem findHandleBucket_some_mem (es : List PoolEntry) (h ob : Nat)
     (hf : findHandleBucket es h = some ob) :
     ∃ x ∈ es, x.handle = h ∧ x.bucket = ob := by
   induction es with
-  | nil => simp [findHandleBucket] at hf
+  | nil => cases hf
   | cons e tl ih =>
     unfold findHandleBucket at hf
     split at hf
-    · rename_i heq
-      injection hf with hEq
-      subst hEq
-      exact ⟨e, List.Mem.head _, heq, rfl⟩
-    · obtain ⟨x, hx, hh, hb⟩ := ih hf
-      exact ⟨x, List.Mem.tail _ hx, hh, hb⟩
+    . cases hf; exact .intro e (.intro (List.Mem.head _) (.intro (by assumption) rfl))
+    . cases ih hf with | intro x h => exact .intro x (.intro (List.Mem.tail _ h.1) h.2)
 
 /-- Auxiliary lemma: `poolRemoveBucket` never increases length. -/
 theorem poolRemoveBucket_length_le (es : List PoolEntry) (b : Nat) :
     (poolRemoveBucket es b).length ≤ es.length := by
   induction es with
-  | nil => simp [poolRemoveBucket]
-  | cons e tl ih =>
-    unfold poolRemoveBucket
-    split
-    · simp; omega
-    · simp; omega
+  | nil => exact Nat.le_refl _
+  | cons e tl ih => simp only [poolRemoveBucket]; split <;> simp only [List.length_cons] <;> omega
 
 /-- Auxiliary lemma: if some entry in `es` has bucket `b`, `poolRemoveBucket` strictly decreases length. -/
 theorem poolRemoveBucket_length_lt (es : List PoolEntry) (b : Nat)
     (hmem : es.any (fun e => e.bucket == b) = true) :
     (poolRemoveBucket es b).length < es.length := by
   induction es with
-  | nil => simp at hmem
+  | nil => cases hmem
   | cons e tl ih =>
     simp only [List.any_cons, Bool.or_eq_true, beq_iff_eq] at hmem
-    unfold poolRemoveBucket
-    split
-    · have hle := poolRemoveBucket_length_le tl b
-      simp; omega
-    · rename_i hne
-      cases hmem with
-      | inl heq => exact absurd heq hne
-      | inr htl =>
-        have hlt := ih htl
-        simp; omega
+    unfold poolRemoveBucket; split
+    . have := poolRemoveBucket_length_le tl b; simp only [List.length_cons]; omega
+    . have := ih (hmem.resolve_left (by assumption)); simp only [List.length_cons]; omega
 
 /-- `poolDropLru` removes strictly 1 entry from any non-empty cache and preserves membership. -/
 theorem serve_pool_drop_lru_removes_one (es : List PoolEntry) (hne : es ≠ []) :
     (poolDropLru es).length + 1 = es.length ∧ ∀ x ∈ poolDropLru es, x ∈ es := by
   match es with
   | [] => exact absurd rfl hne
-  | [e] =>
-    constructor
-    · rfl
-    · intro x hx; cases hx
+  | [e] => exact .intro rfl (fun x hx => by cases hx)
   | e :: e2 :: rest =>
     have ih := serve_pool_drop_lru_removes_one (e2 :: rest) (by simp)
-    constructor
-    · simp only [poolDropLru, List.length_cons]
-      have h1 := ih.1
-      simp only [List.length_cons] at h1
-      omega
-    · intro x hx
-      simp only [poolDropLru, List.mem_cons] at hx
-      cases hx with
-      | inl heq => subst heq; exact List.Mem.head _
-      | inr htl => exact List.Mem.tail _ (ih.2 x htl)
+    refine .intro (by simp only [poolDropLru, List.length_cons] at ih |-; omega) fun x hx => ?_
+    simp only [poolDropLru, List.mem_cons] at hx
+    rcases hx with rfl | h
+    . exact List.Mem.head _
+    . exact List.Mem.tail _ (ih.2 _ h)
 
 /-- Auxiliary: `poolRemoveBucket` membership and bucket exclusion. -/
 theorem poolRemoveBucket_mem (xs : List PoolEntry) (b : Nat) (x : PoolEntry)
@@ -1046,56 +784,33 @@ theorem poolRemoveBucket_mem (xs : List PoolEntry) (b : Nat) (x : PoolEntry)
   | cons e tl ih =>
     unfold poolRemoveBucket at hx
     split at hx
-    · have ⟨hm, hne⟩ := ih hx
-      exact ⟨List.Mem.tail _ hm, hne⟩
-    · rename_i hne_e
-      cases hx with
-      | head => exact ⟨List.Mem.head _, hne_e⟩
-      | tail _ htl =>
-        have ⟨hm, hne⟩ := ih htl
-        exact ⟨List.Mem.tail _ hm, hne⟩
+    . exact .intro (List.Mem.tail _ (ih hx).1) (ih hx).2
+    . cases hx; exact .intro (List.Mem.head _) (by assumption)
+      rename_i h; exact .intro (List.Mem.tail _ (ih h).1) (ih h).2
 
 /-- Auxiliary: `poolRemoveBucket` preserves `uniqueBuckets` and `uniqueHandles`. -/
 theorem poolRemoveBucket_preserves_uniques (xs : List PoolEntry) (b : Nat) :
     (uniqueBuckets xs → uniqueBuckets (poolRemoveBucket xs b)) ∧
     (uniqueHandles xs → uniqueHandles (poolRemoveBucket xs b)) := by
   induction xs with
-  | nil => exact ⟨fun _ => trivial, fun _ => trivial⟩
+  | nil => exact .intro (fun _ => trivial) (fun _ => trivial)
   | cons e tl ih =>
-    constructor
-    · intro ⟨hno, hutl⟩
-      unfold poolRemoveBucket
-      split
-      · exact ih.1 hutl
-      · refine ⟨?_, ih.1 hutl⟩
-        intro x hx
-        exact hno x (poolRemoveBucket_mem tl b x hx).1
-    · intro ⟨hno, hutl⟩
-      unfold poolRemoveBucket
-      split
-      · exact ih.2 hutl
-      · refine ⟨?_, ih.2 hutl⟩
-        intro x hx
-        exact hno x (poolRemoveBucket_mem tl b x hx).1
+    simp only [poolRemoveBucket]; split
+    . exact .intro (fun h => ih.1 h.2) (fun h => ih.2 h.2)
+    . exact .intro (fun h => And.intro (fun x hx => h.1 x (poolRemoveBucket_mem tl b x hx).1) (ih.1 h.2))
+        (fun h => And.intro (fun x hx => h.1 x (poolRemoveBucket_mem tl b x hx).1) (ih.2 h.2))
 
 /-- Auxiliary: `poolDropLru` preserves `uniqueBuckets` and `uniqueHandles`. -/
 theorem poolDropLru_preserves_uniques (xs : List PoolEntry) :
     (uniqueBuckets xs → uniqueBuckets (poolDropLru xs)) ∧
     (uniqueHandles xs → uniqueHandles (poolDropLru xs)) := by
   match xs with
-  | [] => exact ⟨fun _ => trivial, fun _ => trivial⟩
-  | [_] => exact ⟨fun _ => trivial, fun _ => trivial⟩
+  | [] | [_] => exact .intro (fun _ => trivial) (fun _ => trivial)
   | e :: e2 :: rest =>
     have ih := poolDropLru_preserves_uniques (e2 :: rest)
-    constructor
-    · intro ⟨hno, hutl⟩
-      refine ⟨?_, ih.1 hutl⟩
-      intro x hx
-      exact hno x ((serve_pool_drop_lru_removes_one (e2 :: rest) (by simp)).2 x hx)
-    · intro ⟨hno, hutl⟩
-      refine ⟨?_, ih.2 hutl⟩
-      intro x hx
-      exact hno x ((serve_pool_drop_lru_removes_one (e2 :: rest) (by simp)).2 x hx)
+    have hm := (serve_pool_drop_lru_removes_one (e2 :: rest) (by simp)).2
+    exact .intro (fun h => And.intro (fun x hx => h.1 x (hm x hx)) (ih.1 h.2))
+      (fun h => And.intro (fun x hx => h.1 x (hm x hx)) (ih.2 h.2))
 
 /-- Auxiliary: under `uniqueHandles`, any two entries in `es` with the same handle are equal. -/
 theorem uniqueHandles_eq_of_handle (es : List PoolEntry) (hunqH : uniqueHandles es)
@@ -1104,16 +819,11 @@ theorem uniqueHandles_eq_of_handle (es : List PoolEntry) (hunqH : uniqueHandles 
   induction es with
   | nil => cases hx
   | cons a tl ih =>
-    obtain ⟨hno, hutl⟩ := hunqH
-    cases hx with
-    | head =>
-      cases hy with
-      | head => rfl
-      | tail _ hytl => exact absurd heq.symm (hno y hytl)
-    | tail _ hxtl =>
-      cases hy with
-      | head => exact absurd heq (hno x hxtl)
-      | tail _ hytl => exact ih hutl hxtl hytl
+    cases hx <;> cases hy
+    . rfl
+    . exact absurd heq.symm (hunqH.1 y (by assumption))
+    . exact absurd heq (hunqH.1 x (by assumption))
+    . exact ih hunqH.2 (by assumption) (by assumption)
 
 /-- `serve-pool-plan-admit` rejects any attempt to cache a live handle under a different bucket
     (assuming `uniqueHandles`), preventing double-free aliasing across buckets. -/
@@ -1122,63 +832,27 @@ theorem serve_pool_admit_rejects_dup_handle_other_bucket (es : List PoolEntry) (
     poolAdmitChecked es maxEntries b h = none := by
   unfold poolAdmitChecked
   split
-  · rfl
-  · cases hf : findHandleBucket es h with
-    | none =>
-      exact absurd hh ((findHandleBucket_none_iff es h).mp hf e he)
+  . rfl
+  . cases hf : findHandleBucket es h with
+    | none => exact absurd hh ((findHandleBucket_none_iff es h).mp hf e he)
     | some ob =>
-      obtain ⟨x, hx, xh, xb⟩ := findHandleBucket_some_mem es h ob hf
-      have hsame : x = e := uniqueHandles_eq_of_handle es hunqH x e hx he (xh.trans hh.symm)
-      subst hsame
-      have hne : ob ≠ b := by rw [← xb]; exact hb
-      simp [hne]
+      cases findHandleBucket_some_mem es h ob hf with
+      | intro x hx => cases uniqueHandles_eq_of_handle es hunqH x e hx.1 he (hx.2.1.trans hh.symm); simp [<- hx.2.2, hb]
 
 /-- `serve-pool-plan-admit` preserves the LRU capacity invariant `entries.length ≤ maxEntries`. -/
 theorem serve_pool_admit_length_bound (es es' : List PoolEntry) (maxEntries b h : Nat)
     (hle : es.length ≤ maxEntries)
     (hadmit : poolAdmitChecked es maxEntries b h = some es') :
     es'.length ≤ maxEntries := by
-  have hstep : ∀ (r : List PoolEntry),
-      (if es.any (fun e => e.bucket == b) then (⟨b, h⟩ : PoolEntry) :: poolRemoveBucket es b
-       else if es.length < maxEntries then ⟨b, h⟩ :: es
-       else ⟨b, h⟩ :: poolDropLru es) = r →
-      1 ≤ maxEntries → r.length ≤ maxEntries := by
-    intro r hr hcap
-    subst hr
-    split
-    · rename_i hany
-      have hlt := poolRemoveBucket_length_lt es b hany
-      simp; omega
-    · split
-      · rename_i hlt; simp; omega
-      · rename_i hge
-        have hne : es ≠ [] := by intro hnil; subst hnil; simp at hge; omega
-        have hdrop := (serve_pool_drop_lru_removes_one es hne).1
-        simp; omega
   unfold poolAdmitChecked at hadmit
-  split at hadmit
-  · cases hadmit
-  · rename_i hok
-    have hcap : 1 ≤ maxEntries := by
-      simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hok
-      omega
-    cases hf : findHandleBucket es h with
-    | none =>
-      simp only [hf] at hadmit
-      split at hadmit
-      · injection hadmit with hEq; subst hEq; exact hstep _ (by simp [*]) hcap
-      · split at hadmit
-        · injection hadmit with hEq; subst hEq; exact hstep _ (by simp [*]) hcap
-        · injection hadmit with hEq; subst hEq; exact hstep _ (by simp [*]) hcap
-    | some ob =>
-      simp only [hf] at hadmit
-      split at hadmit
-      · cases hadmit
-      · split at hadmit
-        · injection hadmit with hEq; subst hEq; exact hstep _ (by simp [*]) hcap
-        · split at hadmit
-          · injection hadmit with hEq; subst hEq; exact hstep _ (by simp [*]) hcap
-          · injection hadmit with hEq; subst hEq; exact hstep _ (by simp [*]) hcap
+  split at hadmit; cases hadmit
+  rename_i hok; simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hok
+  repeat' split at hadmit
+  all_goals (try cases hadmit) <;> simp only [List.length_cons]
+  all_goals first
+    | (have := poolRemoveBucket_length_lt es b (by assumption); omega)
+    | omega
+    | (have := (serve_pool_drop_lru_removes_one es (List.ne_nil_of_length_pos (by omega))).1; omega)
 
 /-- `serve-pool-plan-admit` preserves both bucket uniqueness AND handle uniqueness (double-free safety:
     no two distinct cached buckets ever share a plan handle). -/
@@ -1186,75 +860,32 @@ theorem serve_pool_admit_preserves_unique_buckets_and_handles (es es' : List Poo
     (maxEntries b h : Nat) (huniqB : uniqueBuckets es) (huniqH : uniqueHandles es)
     (hadmit : poolAdmitChecked es maxEntries b h = some es') :
     uniqueBuckets es' ∧ uniqueHandles es' := by
-  have huniq_step : ∀ (hno_other_h : ∀ x ∈ es, x.handle = h → x.bucket = b),
-      let r := if es.any (fun e => e.bucket == b) then (⟨b, h⟩ : PoolEntry) :: poolRemoveBucket es b
-               else if es.length < maxEntries then ⟨b, h⟩ :: es
-               else ⟨b, h⟩ :: poolDropLru es
-      uniqueBuckets r ∧ uniqueHandles r := by
-    intro hno_other_h
-    dsimp only
-    split
-    · constructor
-      · refine ⟨fun x hx => (poolRemoveBucket_mem es b x hx).2, (poolRemoveBucket_preserves_uniques es b).1 huniqB⟩
-      · refine ⟨?_, (poolRemoveBucket_preserves_uniques es b).2 huniqH⟩
-        intro x hx heq
-        have ⟨hm, hnb⟩ := poolRemoveBucket_mem es b x hx
-        exact hnb (hno_other_h x hm heq)
-    · rename_i hnoany
-      have hnotb : ∀ x ∈ es, x.bucket ≠ b := by
-        intro x hx heq
-        have h1 : es.any (fun e => e.bucket == b) = true :=
-          List.any_eq_true.mpr ⟨x, hx, beq_iff_eq.mpr heq⟩
-        exact hnoany h1
-      have hnoth : ∀ x ∈ es, x.handle ≠ h := by
-        intro x hx heq
-        exact hnotb x hx (hno_other_h x hx heq)
-      split
-      · exact ⟨⟨hnotb, huniqB⟩, ⟨hnoth, huniqH⟩⟩
-      · constructor
-        · refine ⟨?_, (poolDropLru_preserves_uniques es).1 huniqB⟩
-          intro x hx
-          cases es with
-          | nil => cases hx
-          | cons e tl => exact hnotb x ((serve_pool_drop_lru_removes_one (e :: tl) (by simp)).2 x hx)
-        · refine ⟨?_, (poolDropLru_preserves_uniques es).2 huniqH⟩
-          intro x hx
-          cases es with
-          | nil => cases hx
-          | cons e tl => exact hnoth x ((serve_pool_drop_lru_removes_one (e :: tl) (by simp)).2 x hx)
-  unfold poolAdmitChecked at hadmit
-  split at hadmit
-  · cases hadmit
-  · cases hf : findHandleBucket es h with
-    | none =>
-      have hnone := (findHandleBucket_none_iff es h).mp hf
-      have hno_other : ∀ x ∈ es, x.handle = h → x.bucket = b := fun x hx heq => absurd heq (hnone x hx)
-      have hres := huniq_step hno_other
-      simp only [hf] at hadmit
-      split at hadmit
-      · injection hadmit with hEq; subst hEq; simpa [*] using hres
-      · split at hadmit
-        · injection hadmit with hEq; subst hEq; simpa [*] using hres
-        · injection hadmit with hEq; subst hEq; simpa [*] using hres
+  have hno : forall x, List.Mem x es -> x.handle = h -> x.bucket = b := fun x hx heq => by
+    cases hf : findHandleBucket es h with
+    | none => exact absurd heq ((findHandleBucket_none_iff es h).mp hf x hx)
     | some ob =>
-      simp only [hf] at hadmit
-      split at hadmit
-      · cases hadmit
-      · rename_i hne_ob
-        have hob : ob = b := Classical.byContradiction hne_ob
-        subst hob
-        obtain ⟨x0, hx0, hxh, hxb⟩ := findHandleBucket_some_mem es h ob hf
-        have hno_other : ∀ x ∈ es, x.handle = h → x.bucket = ob := by
-          intro x hx heq
-          have hsame : x = x0 := uniqueHandles_eq_of_handle es huniqH x x0 hx hx0 (heq.trans hxh.symm)
-          subst hsame
-          exact hxb
-        have hres := huniq_step hno_other
-        split at hadmit
-        · injection hadmit with hEq; subst hEq; simpa [*] using hres
-        · split at hadmit
-          · injection hadmit with hEq; subst hEq; simpa [*] using hres
-          · injection hadmit with hEq; subst hEq; simpa [*] using hres
+      cases findHandleBucket_some_mem es h ob hf with
+      | intro x0 h0 =>
+        cases uniqueHandles_eq_of_handle es huniqH x x0 hx h0.1 (heq.trans h0.2.1.symm)
+        exact h0.2.2.trans (Decidable.byContradiction fun hne => by simp [poolAdmitChecked, hf, hne] at hadmit)
+  have key : forall X : List PoolEntry, (forall x, List.Mem x X -> List.Mem x es /\ Not (x.bucket = b)) ->
+      uniqueBuckets X -> uniqueHandles X ->
+      uniqueBuckets (PoolEntry.mk b h :: X) /\ uniqueHandles (PoolEntry.mk b h :: X) :=
+    fun X hX hb hh => .intro (And.intro (fun x hx => (hX x hx).2) hb)
+      (And.intro (fun x hx heq => (hX x hx).2 (hno x (hX x hx).1 heq)) hh)
+  have hnb : Not (es.any (fun e => e.bucket == b) = true) -> forall x, List.Mem x es -> Not (x.bucket = b) :=
+    fun hn x hx heq => hn (List.any_eq_true.mpr (.intro x (.intro hx (beq_iff_eq.mpr heq))))
+  have hdrop : forall x, List.Mem x (poolDropLru es) -> List.Mem x es := fun x hx => by
+    cases es; cases hx; exact (serve_pool_drop_lru_removes_one _ (by simp)).2 x hx
+  have hpr := poolRemoveBucket_preserves_uniques es b
+  have hpd := poolDropLru_preserves_uniques es
+  unfold poolAdmitChecked at hadmit
+  repeat' split at hadmit
+  all_goals (try cases hadmit)
+  all_goals first
+    | exact key _ (poolRemoveBucket_mem es b) (hpr.1 huniqB) (hpr.2 huniqH)
+    | exact key es (fun x hx => .intro hx (hnb (by assumption) x hx)) huniqB huniqH
+    | exact key _ (fun x hx => .intro (hdrop x hx) (hnb (by assumption) x (hdrop x hx))) (hpd.1 huniqB) (hpd.2 huniqH)
 
 /-- `serve-pool-record-compile-failure` increments `compileFailures` and `clock` while preserving
     `entries`, `maxEntries`, `uniqueBuckets`, and `uniqueHandles` for rollback safety. -/
@@ -1302,13 +933,8 @@ theorem non_healthy_worker_cannot_be_selected (ws : List PoolWorker) (idx : Nat)
   | nil => simp at hidx
   | cons w tl ih =>
     cases idx with
-    | zero =>
-      simp only [List.getElem_cons_zero] at hnot
-      simp [poolSelectAt, hnot]
-    | succ idx =>
-      simp only [List.getElem_cons_succ] at hnot
-      have hrec := ih idx (by simp at hidx; omega) hnot
-      simp [poolSelectAt, hrec]
+    | zero => simp only [List.getElem_cons_zero] at hnot; simp [poolSelectAt, hnot]
+    | succ idx => simp [poolSelectAt, ih idx (by simp at hidx; omega) hnot]
 
 /-- Selecting a worker increments total inflight by strictly 1 and preserves every worker's capacity bound. -/
 theorem worker_select_inflight_accounting (ws ws' : List PoolWorker) (idx : Nat)
@@ -1317,65 +943,40 @@ theorem worker_select_inflight_accounting (ws ws' : List PoolWorker) (idx : Nat)
     ws'.length = ws.length ∧
     ((∀ w ∈ ws, w.inflight ≤ w.maxInflight) → (∀ w ∈ ws', w.inflight ≤ w.maxInflight)) := by
   induction ws generalizing ws' idx with
-  | nil => simp [poolSelectAt] at hsel
+  | nil => cases hsel
   | cons w tl ih =>
     cases idx with
     | zero =>
       simp only [poolSelectAt] at hsel
-      split at hsel
-      · rename_i hok
-        injection hsel with hEq
-        subst hEq
-        simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hok
-        refine ⟨?_, ?_, ?_⟩
-        · simp [poolTotalInflight]; omega
-        · rfl
-        · intro hall x hx
-          cases hx with
-          | head => simp; omega
-          | tail _ htl => exact hall x (List.Mem.tail _ htl)
-      · cases hsel
+      split at hsel <;> cases hsel
+      rename_i hok; simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hok
+      refine .intro (by simp only [poolTotalInflight]; omega) (.intro rfl fun hall x hx => ?_)
+      cases hx; (simp only; omega); exact hall x (List.Mem.tail _ (by assumption))
     | succ idx =>
       simp only [poolSelectAt] at hsel
-      cases hrec : poolSelectAt tl idx with
-      | none => simp [hrec] at hsel
-      | some tl' =>
-        simp [hrec] at hsel
-        subst hsel
-        have ⟨htot, hlen, hcap⟩ := ih tl' idx hrec
-        refine ⟨?_, ?_, ?_⟩
-        · simp [poolTotalInflight, htot]; omega
-        · simp [hlen]
-        · intro hall x hx
-          cases hx with
-          | head => exact hall w (List.Mem.head _)
-          | tail _ htl =>
-            exact hcap (fun y hy => hall y (List.Mem.tail _ hy)) x htl
+      cases hrec : poolSelectAt tl idx <;> simp only [hrec] at hsel <;> cases hsel
+      rename_i tl'; have ih' := ih tl' idx hrec
+      refine .intro (by simp only [poolTotalInflight]; omega)
+        (.intro (by simp only [List.length_cons, ih'.2.1]) fun hall x hx => ?_)
+      cases hx; exact hall w (List.Mem.head _)
+      exact ih'.2.2 (fun y hy => hall y (List.Mem.tail _ hy)) x (by assumption)
 
 /-- Selecting then releasing the same worker restores exact `poolTotalInflight` conservation. -/
 theorem worker_select_then_release_conserves_inflight (ws ws' : List PoolWorker) (idx : Nat)
     (hsel : poolSelectAt ws idx = some ws') :
     poolTotalInflight (poolReleaseAt ws' idx) = poolTotalInflight ws := by
   induction ws generalizing ws' idx with
-  | nil => simp [poolSelectAt] at hsel
+  | nil => cases hsel
   | cons w tl ih =>
     cases idx with
     | zero =>
       simp only [poolSelectAt] at hsel
-      split at hsel
-      · injection hsel with hEq
-        subst hEq
-        simp [poolReleaseAt, poolTotalInflight]
-      · cases hsel
+      split at hsel <;> cases hsel
+      simp [poolReleaseAt, poolTotalInflight]
     | succ idx =>
       simp only [poolSelectAt] at hsel
-      cases hrec : poolSelectAt tl idx with
-      | none => simp [hrec] at hsel
-      | some tl' =>
-        simp [hrec] at hsel
-        subst hsel
-        simp only [poolReleaseAt, poolTotalInflight]
-        rw [ih tl' idx hrec]
+      cases hrec : poolSelectAt tl idx <;> simp only [hrec] at hsel <;> cases hsel
+      simp only [poolReleaseAt, poolTotalInflight, ih _ idx hrec]
 
 /-! ### Step-by-Step Multi-Worker Commit Barrier & Retired-Handle Tracking -/
 
@@ -1469,16 +1070,12 @@ theorem lookupWorkerHandle_some_mem (hs : List (Nat × Nat)) (wid h : Nat)
     (hl : lookupWorkerHandle hs wid = some h) :
     (wid, h) ∈ hs := by
   induction hs with
-  | nil => simp [lookupWorkerHandle] at hl
+  | nil => cases hl
   | cons p tl ih =>
-    rcases p with ⟨w, h0⟩
-    unfold lookupWorkerHandle at hl
+    cases p; unfold lookupWorkerHandle at hl
     split at hl
-    · rename_i heq
-      injection hl with hh
-      subst heq; subst hh
-      exact List.Mem.head _
-    · exact List.Mem.tail _ (ih hl)
+    . cases hl; subst_vars; exact List.Mem.head _
+    . exact List.Mem.tail _ (ih hl)
 
 /-- Auxiliary: when `(hs.map Prod.snd).Nodup` holds, distinct entries cannot share a handle. -/
 theorem pair_handle_unique_of_nodup (hs : List (Nat × Nat)) (hnd : (hs.map Prod.snd).Nodup)
@@ -1487,22 +1084,12 @@ theorem pair_handle_unique_of_nodup (hs : List (Nat × Nat)) (hnd : (hs.map Prod
   induction hs with
   | nil => cases h1
   | cons p tl ih =>
-    rcases p with ⟨w0, h0⟩
     simp only [List.map_cons, List.nodup_cons] at hnd
-    obtain ⟨hno, hndtl⟩ := hnd
-    cases h1 with
-    | head =>
-      cases h2 with
-      | head => rfl
-      | tail _ h2tl =>
-        have hmem : h ∈ tl.map Prod.snd := List.mem_map.mpr ⟨(w2, h), h2tl, rfl⟩
-        exact absurd hmem hno
-    | tail _ h1tl =>
-      cases h2 with
-      | head =>
-        have hmem : h ∈ tl.map Prod.snd := List.mem_map.mpr ⟨(w1, h), h1tl, rfl⟩
-        exact absurd hmem hno
-      | tail _ h2tl => exact ih hndtl h1tl h2tl
+    cases h1 <;> cases h2
+    . rfl
+    . exact absurd (List.mem_map.mpr (.intro (w2, h) (.intro (by assumption) rfl))) hnd.1
+    . exact absurd (List.mem_map.mpr (.intro (w1, h) (.intro (by assumption) rfl))) hnd.1
+    . exact ih hnd.2 (by assumption) (by assumption)
 
 /-- Auxiliary: when `(hs.map Prod.fst).Nodup` holds, `lookupWorkerHandle` returns the unique handle
     for any `(wid, h) ∈ hs`. -/
@@ -1512,29 +1099,19 @@ theorem lookupWorkerHandle_of_mem_nodup (hs : List (Nat × Nat)) (hnd : (hs.map 
   induction hs with
   | nil => cases hmem
   | cons p tl ih =>
-    rcases p with ⟨w0, h0⟩
     simp only [List.map_cons, List.nodup_cons] at hnd
-    obtain ⟨hno, hndtl⟩ := hnd
-    unfold lookupWorkerHandle
-    cases hmem with
-    | head => simp
-    | tail _ htl =>
-      have hne : w0 ≠ wid := by
-        intro heq
-        subst heq
-        exact hno (List.mem_map.mpr ⟨(w0, h), htl, rfl⟩)
-      simp [hne, ih hndtl htl]
+    cases hmem; simp [lookupWorkerHandle]
+    rename_i htl; cases p; rename_i w0 h0
+    have hne : Not (w0 = wid) := fun heq => hnd.1 (List.mem_map.mpr (.intro (wid, h) (.intro htl heq.symm)))
+    simp [lookupWorkerHandle, hne, ih hnd.2 htl]
 
 /-- `commitBarrierInit` establishes `CommitBarrierInv` with dispatch fenced and zero retired handles. -/
 theorem commit_barrier_init_valid (oldGen newGen : Nat) (workerHandles : List (Nat × Nat))
     (hndW : (workerHandles.map Prod.fst).Nodup) (hndH : (workerHandles.map Prod.snd).Nodup) :
     let st := commitBarrierInit oldGen newGen workerHandles
     CommitBarrierInv st ∧ st.dispatchOpen = false ∧ st.retiredOldHandles = [] := by
-  refine ⟨⟨hndW, hndH, List.nodup_nil, ?_, ?_, ?_, ?_⟩, rfl, rfl⟩
-  · intro w hw; cases hw
-  · intro h hh; cases hh
-  · intro wid h _ hmem; cases hmem
-  · intro hopen; cases hopen
+  exact And.intro (And.intro hndW (And.intro hndH (And.intro List.nodup_nil (And.intro (fun _ h => nomatch h)
+    (And.intro (fun _ h => nomatch h) (And.intro (fun _ _ _ h => nomatch h) fun h => nomatch h)))))) (And.intro rfl rfl)
 
 /-- Whenever ANY expected worker commit ack is still outstanding, `reloadCommitComplete` is `false`,
     coordinator dispatch is strictly fenced (`dispatchOpen = false`, `barrierDispatchAttempt = none`),
@@ -1547,33 +1124,20 @@ theorem commit_barrier_fenced_while_ack_outstanding (st : CommitBarrierState)
     st.dispatchOpen = false ∧
     barrierDispatchAttempt st ws idx = none ∧
     (commitBarrierFinalize st).dispatchOpen = false := by
-  have hall_false : allPresent st.tx.expectedIds st.tx.committedOk = false := by
-    unfold allPresent
-    cases h : st.tx.expectedIds.all (fun x => st.tx.committedOk.contains x) with
-    | false => rfl
-    | true =>
-      have hc := List.all_eq_true.mp h wid hexp
-      exact absurd (List.contains_iff_mem.mp hc) hpending
   have hcomp : reloadCommitComplete st.tx = false := by
-    unfold reloadCommitComplete
-    simp [hall_false]
-  have hclosed : st.dispatchOpen = false := by
-    cases hd : st.dispatchOpen with
-    | false => rfl
-    | true =>
-      have hc := (hinv.2.2.2.2.2.2 hd).1
-      rw [hcomp] at hc
-      cases hc
-  refine ⟨hcomp, hclosed, ?_, ?_⟩
-  · simp [barrierDispatchAttempt, hclosed]
-  · simp [commitBarrierFinalize, hcomp]
+    cases h : allPresent st.tx.expectedIds st.tx.committedOk
+    . simp [reloadCommitComplete, h]
+    . exact absurd (List.contains_iff_mem.mp (List.all_eq_true.mp h wid hexp)) hpending
+  have hclosed : st.dispatchOpen = false :=
+    Bool.eq_false_iff.mpr fun hd => nomatch (hinv.2.2.2.2.2.2 hd).1.symm.trans hcomp
+  exact .intro hcomp (.intro hclosed (.intro (by simp [barrierDispatchAttempt, hclosed])
+    (by simp [commitBarrierFinalize, hcomp])))
 
 /-- Duplicate commit acks from an already-committed worker are strict no-ops (zero double-free). -/
 theorem commit_barrier_duplicate_ack_noop (st : CommitBarrierState) (wid : Nat)
     (hdup : wid ∈ st.tx.committedOk) :
     commitBarrierWorkerAck st wid = st := by
-  unfold commitBarrierWorkerAck
-  simp [hdup]
+  simp [commitBarrierWorkerAck, hdup]
 
 /-- Every `commitBarrierWorkerAck` step during a fenced commit (`st.dispatchOpen = false`)
     preserves `CommitBarrierInv`, keeps `retiredOldHandles` strictly duplicate-free
@@ -1582,89 +1146,39 @@ theorem commit_barrier_worker_ack_preserves_inv (st : CommitBarrierState) (wid :
     (hinv : CommitBarrierInv st) (hfenced : st.dispatchOpen = false) :
     let st' := commitBarrierWorkerAck st wid
     CommitBarrierInv st' ∧ st'.retiredOldHandles.Nodup ∧ st'.dispatchOpen = false := by
-  obtain ⟨hndW, hndH, hndR, hcom_sub, hret_imp, hret_all, hdisp⟩ := hinv
   unfold commitBarrierWorkerAck
   split
-  · exact ⟨⟨hndW, hndH, hndR, hcom_sub, hret_imp, hret_all, hdisp⟩, hndR, hfenced⟩
-  · rename_i hok
-    have hnot_cond :
-        st.tx.phase = .committing ∧
-        ¬(st.tx.failedMsg.length > 0) ∧
-        st.tx.expectedIds.contains wid = true ∧
-        st.tx.committedOk.contains wid = false ∧
-        st.retiredWorkers.contains wid = false := by
-      simp only [Bool.or_eq_true, bne_iff_ne, ne_eq, decide_eq_true_eq, Bool.not_eq_true',
-                 not_or, Decidable.not_not] at hok
-      refine ⟨hok.1.1.1.1, hok.1.1.1.2, ?_, ?_, ?_⟩
-      · cases hc : st.tx.expectedIds.contains wid <;> simp_all
-      · cases hc : st.tx.committedOk.contains wid <;> simp_all
-      · cases hc : st.retiredWorkers.contains wid <;> simp_all
-    have hwid_exp : wid ∈ st.tx.expectedIds := List.contains_iff_mem.mp hnot_cond.2.2.1
-    have hwid_not_com : wid ∉ st.tx.committedOk := by
-      intro hm
-      have hc := List.contains_iff_mem.mpr hm
-      rw [hnot_cond.2.2.2.1] at hc
-      cases hc
-    have hwid_not_ret : wid ∉ st.retiredWorkers := by
-      intro hm
-      have hc := List.contains_iff_mem.mpr hm
-      rw [hnot_cond.2.2.2.2] at hc
-      cases hc
-    have htx_eq : reloadRecordCommitOk st.tx wid = { st.tx with committedOk := wid :: st.tx.committedOk } := by
-      unfold reloadRecordCommitOk
-      have hph : (st.tx.phase != .committing) = false := by simp [hnot_cond.1]
-      have hfm : decide (st.tx.failedMsg.length > 0) = false := decide_eq_false hnot_cond.2.1
-      simp [hph, hfm, hwid_exp, hwid_not_com]
+  . exact .intro hinv (.intro hinv.2.2.1 hfenced)
+  . rename_i hok
+    have htx : reloadRecordCommitOk st.tx wid = { st.tx with committedOk := wid :: st.tx.committedOk } := by
+      unfold reloadRecordCommitOk; exact ite_eq_right fun hc => hok (by simp only [hc, Bool.true_or])
+    have hnret : Not (List.Mem wid st.retiredWorkers) := fun hm =>
+      hok (by simp only [List.contains_iff_mem.mpr hm, Bool.or_true])
+    have hcom : forall w, List.Mem w (wid :: st.tx.committedOk) -> List.Mem w (wid :: st.retiredWorkers) :=
+      fun w hw => by cases hw; exact List.Mem.head _; exact List.Mem.tail _ (hinv.2.2.2.1 w (by assumption))
+    rw [htx]
     cases hl : lookupWorkerHandle st.oldHandles wid with
     | none =>
-      refine ⟨⟨hndW, hndH, hndR, ?_, ?_, ?_, ?_⟩, hndR, rfl⟩
-      · intro w hw
-        rw [htx_eq] at hw
-        cases hw with
-        | head => exact List.Mem.head _
-        | tail _ htl => exact List.Mem.tail _ (hcom_sub w htl)
-      · intro h hh
-        obtain ⟨w0, hw0, hr0⟩ := hret_imp h hh
-        exact ⟨w0, hw0, List.Mem.tail _ hr0⟩
-      · intro w0 h0 hw0 hr0
-        cases hr0 with
-        | head =>
-          have hsome := lookupWorkerHandle_of_mem_nodup st.oldHandles hndW wid h0 hw0
-          rw [hl] at hsome
-          cases hsome
-        | tail _ htl => exact hret_all w0 h0 hw0 htl
-      · intro hopen; cases hopen
+      refine .intro (And.intro hinv.1 (And.intro hinv.2.1 (And.intro hinv.2.2.1 (And.intro hcom (And.intro ?_
+        (And.intro ?_ fun h => nomatch h)))))) (.intro hinv.2.2.1 rfl)
+      . exact fun h hh => (hinv.2.2.2.2.1 h hh).elim fun w0 hw0 => .intro w0 (.intro hw0.1 (List.Mem.tail _ hw0.2))
+      . intro w0 h0 hw0 hr0; cases hr0
+        . have := lookupWorkerHandle_of_mem_nodup st.oldHandles hinv.1 _ h0 hw0; rw [hl] at this; cases this
+        . exact hinv.2.2.2.2.2.1 w0 h0 hw0 (by assumption)
     | some hnew =>
-      have hmem_pair : (wid, hnew) ∈ st.oldHandles := lookupWorkerHandle_some_mem st.oldHandles wid hnew hl
-      have hnew_not_ret : hnew ∉ st.retiredOldHandles := by
-        intro hmem
-        obtain ⟨w0, hw0, hr0⟩ := hret_imp hnew hmem
-        have hweq : w0 = wid := pair_handle_unique_of_nodup st.oldHandles hndH w0 wid hnew hw0 hmem_pair
-        subst hweq
-        exact hwid_not_ret hr0
-      have hndR' : (hnew :: st.retiredOldHandles).Nodup := List.nodup_cons.mpr ⟨hnew_not_ret, hndR⟩
-      refine ⟨⟨hndW, hndH, hndR', ?_, ?_, ?_, ?_⟩, hndR', rfl⟩
-      · intro w hw
-        rw [htx_eq] at hw
-        cases hw with
-        | head => exact List.Mem.head _
-        | tail _ htl => exact List.Mem.tail _ (hcom_sub w htl)
-      · intro h hh
-        cases hh with
-        | head => exact ⟨wid, hmem_pair, List.Mem.head _⟩
-        | tail _ htl =>
-          obtain ⟨w0, hw0, hr0⟩ := hret_imp h htl
-          exact ⟨w0, hw0, List.Mem.tail _ hr0⟩
-      · intro w0 h0 hw0 hr0
-        cases hr0 with
-        | head =>
-          have hsome := lookupWorkerHandle_of_mem_nodup st.oldHandles hndW wid h0 hw0
-          rw [hl] at hsome
-          injection hsome with hh
-          subst hh
-          exact List.Mem.head _
-        | tail _ htl => exact List.Mem.tail _ (hret_all w0 h0 hw0 htl)
-      · intro hopen; cases hopen
+      have hmp := lookupWorkerHandle_some_mem st.oldHandles wid hnew hl
+      have hndR : (hnew :: st.retiredOldHandles).Nodup := List.nodup_cons.mpr (.intro (fun hmem =>
+        (hinv.2.2.2.2.1 hnew hmem).elim fun w0 hw0 => hnret (by
+          cases pair_handle_unique_of_nodup st.oldHandles hinv.2.1 w0 wid hnew hw0.1 hmp; exact hw0.2)) hinv.2.2.1)
+      refine .intro (And.intro hinv.1 (And.intro hinv.2.1 (And.intro hndR (And.intro hcom (And.intro ?_
+        (And.intro ?_ fun h => nomatch h)))))) (.intro hndR rfl)
+      . intro h hh; cases hh
+        . exact .intro wid (.intro hmp (List.Mem.head _))
+        . exact (hinv.2.2.2.2.1 h (by assumption)).elim fun w0 hw0 => .intro w0 (.intro hw0.1 (List.Mem.tail _ hw0.2))
+      . intro w0 h0 hw0 hr0; cases hr0
+        . have := lookupWorkerHandle_of_mem_nodup st.oldHandles hinv.1 _ h0 hw0
+          rw [hl] at this; cases this; exact List.Mem.head _
+        . exact List.Mem.tail _ (hinv.2.2.2.2.2.1 w0 h0 hw0 (by assumption))
 
 /-- Excluding a faulted worker (`commitBarrierExcludeWorker`), even one that already committed
     and retired its old handle, preserves `CommitBarrierInv`, keeps `retiredOldHandles` strictly
@@ -1673,11 +1187,9 @@ theorem commit_barrier_exclude_worker_preserves_inv (st : CommitBarrierState) (w
     (hinv : CommitBarrierInv st) :
     let st' := commitBarrierExcludeWorker st wid
     CommitBarrierInv st' ∧ st'.retiredOldHandles.Nodup ∧ st'.dispatchOpen = false := by
-  obtain ⟨hndW, hndH, hndR, hcom_sub, hret_imp, hret_all, _⟩ := hinv
-  refine ⟨⟨hndW, hndH, hndR, ?_, hret_imp, hret_all, ?_⟩, hndR, rfl⟩
-  · intro w hw
-    exact hcom_sub w (List.mem_filter.mp hw).1
-  · intro hopen; cases hopen
+  exact And.intro (And.intro hinv.1 (And.intro hinv.2.1 (And.intro hinv.2.2.1 (And.intro
+    (fun w hw => hinv.2.2.2.1 w (List.mem_filter.mp hw).1) (And.intro hinv.2.2.2.2.1
+    (And.intro hinv.2.2.2.2.2.1 fun h => nomatch h)))))) (And.intro hinv.2.2.1 rfl)
 
 /-- Concrete crash-during-commit trace: `init [(0,10), (1,11)] -> ack 0 -> exclude 0` preserves
     `CommitBarrierInv` and `retiredOldHandles.Nodup`, retains handle `10` in retirement history
@@ -1696,14 +1208,9 @@ theorem commit_barrier_ack_then_exclude_preserves_inv_and_fenced
     st2.dispatchOpen = false ∧
     barrierDispatchAttempt st2 ws idx = none ∧
     (commitBarrierFinalize st2).dispatchOpen = false := by
-  have hndW : (([(0, 10), (1, 11)] : List (Nat × Nat)).map Prod.fst).Nodup := by decide
-  have hndH : (([(0, 10), (1, 11)] : List (Nat × Nat)).map Prod.snd).Nodup := by decide
-  have h0 := commit_barrier_init_valid oldGen newGen [(0, 10), (1, 11)] hndW hndH
-  have h1 := commit_barrier_worker_ack_preserves_inv
-    (commitBarrierInit oldGen newGen [(0, 10), (1, 11)]) 0 h0.1 h0.2.1
-  have h2 := commit_barrier_exclude_worker_preserves_inv
-    (commitBarrierWorkerAck (commitBarrierInit oldGen newGen [(0, 10), (1, 11)]) 0) 0 h1.1
-  exact ⟨h2.1, rfl, h2.2.1, rfl, rfl, rfl, rfl, rfl⟩
+  have h0 := commit_barrier_init_valid oldGen newGen [(0, 10), (1, 11)] (by decide) (by decide)
+  have h2 := commit_barrier_exclude_worker_preserves_inv _ 0 (commit_barrier_worker_ack_preserves_inv _ 0 h0.1 h0.2.1).1
+  exact .intro h2.1 (.intro rfl (.intro h2.2.1 (.intro rfl (.intro rfl (.intro rfl (.intro rfl rfl))))))
 
 /-- Concrete two-worker commit-barrier trace matching `lib/ml/recsys_serve_cli.aln` (`worker-commit!`):
     after worker 0 commits and frees `h0` while worker 1's ack is still pending, dispatch remains
@@ -1724,9 +1231,8 @@ theorem commit_barrier_two_worker_partial_ack_fenced (oldGen newGen h0 h1 : Nat)
     st2.retiredOldHandles.Nodup ∧
     st3.dispatchOpen = true ∧
     st3.activeGen = newGen := by
-  refine ⟨rfl, rfl, rfl, rfl, rfl, ?_, rfl, rfl⟩
-  show ([h1, h0] : List Nat).Nodup
-  exact List.nodup_cons.mpr ⟨by simp [hne.symm], List.nodup_cons.mpr ⟨by simp, List.nodup_nil⟩⟩
+  simp [commitBarrierFinalize, commitBarrierWorkerAck, commitBarrierInit, reloadRecordCommitOk,
+    reloadCommitComplete, allPresent, lookupWorkerHandle, barrierDispatchAttempt, hne.symm]
 
 /-- `commitBarrierFinalize` reopens coordinator dispatch if and only if every non-excluded
     expected worker has acknowledged commit; when it reopens, every expected worker's old handle
@@ -1739,22 +1245,11 @@ theorem commit_barrier_finalize_reopens_iff_all_acked (st : CommitBarrierState)
       st'.activeGen = st.tx.targetVersion ∧
       st'.retiredOldHandles.Nodup ∧
       ∀ wid h, (wid, h) ∈ st.oldHandles → wid ∈ st.tx.expectedIds → h ∈ st'.retiredOldHandles) := by
-  refine ⟨?_, ?_⟩
-  · unfold commitBarrierFinalize
-    cases hc : reloadCommitComplete st.tx <;> simp
-  · intro hcomp
-    have hall : allPresent st.tx.expectedIds st.tx.committedOk = true := by
-      unfold reloadCommitComplete at hcomp
-      simp only [Bool.and_eq_true] at hcomp
-      exact hcomp.2
-    unfold commitBarrierFinalize
-    simp only [hcomp, ite_true]
-    refine ⟨trivial, hinv.2.2.1, ?_⟩
-    intro wid h hmem hexp
-    have hcom : wid ∈ st.tx.committedOk :=
-      List.contains_iff_mem.mp (List.all_eq_true.mp hall wid hexp)
-    have hret : wid ∈ st.retiredWorkers := hinv.2.2.2.1 wid hcom
-    exact hinv.2.2.2.2.2.1 wid h hmem hret
+  refine .intro (by unfold commitBarrierFinalize; cases reloadCommitComplete st.tx <;> simp) fun hcomp => ?_
+  simp only [commitBarrierFinalize, hcomp, ite_true]
+  refine .intro trivial (.intro hinv.2.2.1 fun wid h hmem hexp => hinv.2.2.2.2.2.1 wid h hmem (hinv.2.2.2.1 wid ?_))
+  simp only [reloadCommitComplete, Bool.and_eq_true] at hcomp
+  exact List.contains_iff_mem.mp (List.all_eq_true.mp hcomp.2 wid hexp)
 
 /-! ### Abstract ServePool LRU Eviction with Explicit Victim-Handle Retirement Tracking -/
 
@@ -1832,18 +1327,15 @@ theorem poolLruVictim_drop_spec (es : List PoolEntry) (hne : es ≠ []) :
       (uniqueHandles es → ∀ e ∈ poolDropLru es, e.handle ≠ v.handle) := by
   match es with
   | [] => exact absurd rfl hne
-  | [e] =>
-    refine ⟨e, rfl, List.Mem.head _, fun _ x hx => by cases hx⟩
+  | [e] => exact .intro e (.intro rfl (.intro (List.Mem.head _) fun _ x hx => by cases hx))
   | e :: e2 :: rest =>
-    obtain ⟨v, hv, hmem, hdisj⟩ := poolLruVictim_drop_spec (e2 :: rest) (by simp)
-    refine ⟨v, hv, List.Mem.tail _ hmem, ?_⟩
-    intro ⟨hno, hutl⟩ x hx
-    simp only [poolDropLru, List.mem_cons] at hx
-    cases hx with
-    | inl heq =>
-      subst heq
-      exact (hno v hmem).symm
-    | inr htl => exact hdisj hutl x htl
+    cases poolLruVictim_drop_spec (e2 :: rest) (by simp) with
+    | intro v h =>
+      refine .intro v (.intro h.1 (.intro (List.Mem.tail _ h.2.1) fun hu x hx => ?_))
+      simp only [poolDropLru, List.mem_cons] at hx
+      rcases hx with rfl | hx
+      . exact (hu.1 v h.2.1).symm
+      . exact h.2.2 hu.2 x hx
 
 /-- Auxiliary: `findBucketHandle` returning `some oldH` implies `(b, oldH) ∈ es`, and `none`
     implies no entry in `es` has bucket `b`. -/
@@ -1851,35 +1343,19 @@ theorem findBucketHandle_spec (es : List PoolEntry) (b : Nat) :
     (∀ oldH, findBucketHandle es b = some oldH → ⟨b, oldH⟩ ∈ es) ∧
     (findBucketHandle es b = none → ∀ e ∈ es, e.bucket ≠ b) := by
   induction es with
-  | nil =>
-    exact ⟨fun _ h => by simp [findBucketHandle] at h, fun _ _ he => by cases he⟩
+  | nil => exact .intro (fun _ h => nomatch h) (fun _ _ he => nomatch he)
   | cons e tl ih =>
-    constructor
-    · intro oldH hf
-      unfold findBucketHandle at hf
-      split at hf
-      · rename_i heq
-        injection hf with hh
-        cases e
-        simp only at heq hh
-        subst heq; subst hh
-        exact List.Mem.head _
-      · exact List.Mem.tail _ (ih.1 oldH hf)
-    · intro hf x hx
-      unfold findBucketHandle at hf
-      split at hf
-      · cases hf
-      · rename_i hne
-        cases hx with
-        | head => exact hne
-        | tail _ htl => exact ih.2 hf x htl
+    refine .intro (fun oldH hf => ?_) (fun hf x hx => ?_) <;> unfold findBucketHandle at hf <;> split at hf
+    . cases hf; subst_vars; exact List.Mem.head _
+    . exact List.Mem.tail _ (ih.1 oldH hf)
+    . cases hf
+    . cases hx; assumption; exact ih.2 hf x (by assumption)
 
 /-- `poolAdmitTracked` rejects any attempt to admit or re-retire an already-retired handle. -/
 theorem poolAdmitTracked_rejects_retired_handle (st : TrackedPoolState) (b h : Nat)
     (hret : h ∈ st.retiredHandles) :
     poolAdmitTracked st b h = none := by
-  unfold poolAdmitTracked
-  simp [hret]
+  simp [poolAdmitTracked, hret]
 
 /-- `poolAdmitTracked` preserves the full `TrackedPoolValid` invariant (capacity bound, bucket
     uniqueness, live-handle uniqueness, duplicate-free `retiredHandles`, and live-vs-retired
@@ -1888,121 +1364,62 @@ theorem poolAdmitTracked_preserves_valid (st st' : TrackedPoolState) (b h : Nat)
     (hval : TrackedPoolValid st)
     (hadmit : poolAdmitTracked st b h = some st') :
     TrackedPoolValid st' := by
-  obtain ⟨hlen, huniqB, huniqH, hndR, hdisj⟩ := hval
-  have hstep : ∀ (hcap : 1 ≤ st.maxEntries) (hnotret : h ∉ st.retiredHandles)
-      (hno_other_h : ∀ x ∈ st.entries, x.handle = h → x.bucket = b),
-      (match findBucketHandle st.entries b with
-       | some oldH =>
-         let retired' := if oldH = h then st.retiredHandles else oldH :: st.retiredHandles
-         some { st with entries := ⟨b, h⟩ :: poolRemoveBucket st.entries b, retiredHandles := retired' }
-       | none =>
-         if st.entries.length < st.maxEntries then
-           some { st with entries := ⟨b, h⟩ :: st.entries }
-         else
-           match poolLruVictim st.entries with
-           | some v =>
-             some { st with entries := ⟨b, h⟩ :: poolDropLru st.entries,
-                            retiredHandles := v.handle :: st.retiredHandles }
-           | none => none) = some st' →
-      TrackedPoolValid st' := by
-    intro hcap hnotret hno_other_h hbody
-    cases hfb : findBucketHandle st.entries b with
-    | some oldH =>
-      simp only [hfb] at hbody
-      injection hbody with hEq
-      subst hEq
-      have holdMem : (⟨b, oldH⟩ : PoolEntry) ∈ st.entries := (findBucketHandle_spec st.entries b).1 oldH hfb
-      have hany : st.entries.any (fun e => e.bucket == b) = true :=
-        List.any_eq_true.mpr ⟨⟨b, oldH⟩, holdMem, beq_iff_eq.mpr rfl⟩
-      have hrem_lt := poolRemoveBucket_length_lt st.entries b hany
-      have hrem_uniq := poolRemoveBucket_preserves_uniques st.entries b
-      refine ⟨?_, ?_, ?_, ?_, ?_⟩
-      · simp; omega
-      · exact ⟨fun x hx => (poolRemoveBucket_mem st.entries b x hx).2, hrem_uniq.1 huniqB⟩
-      · refine ⟨?_, hrem_uniq.2 huniqH⟩
-        intro x hx heq
-        have ⟨hm, hnb⟩ := poolRemoveBucket_mem st.entries b x hx
-        exact hnb (hno_other_h x hm heq)
-      · split
-        · exact hndR
-        · exact List.nodup_cons.mpr ⟨hdisj ⟨b, oldH⟩ holdMem, hndR⟩
-      · intro e he
-        cases he with
-        | head =>
-          split
-          · exact hnotret
-          · rename_i hne_oh
-            simp only [List.mem_cons, not_or]
-            exact ⟨fun heq => hne_oh heq.symm, hnotret⟩
-        | tail _ htl =>
-          have ⟨hm, hnb⟩ := poolRemoveBucket_mem st.entries b e htl
-          split
-          · exact hdisj e hm
-          · simp only [List.mem_cons, not_or]
-            refine ⟨?_, hdisj e hm⟩
-            intro heq
-            have hsame : e = ⟨b, oldH⟩ := uniqueHandles_eq_of_handle st.entries huniqH e ⟨b, oldH⟩ hm holdMem heq
-            subst hsame
-            exact hnb rfl
-    | none =>
-      have hnotb : ∀ e ∈ st.entries, e.bucket ≠ b := (findBucketHandle_spec st.entries b).2 hfb
-      have hnoth : ∀ e ∈ st.entries, e.handle ≠ h := fun e he heq => hnotb e he (hno_other_h e he heq)
-      simp only [hfb] at hbody
-      split at hbody
-      · rename_i hlt
-        injection hbody with hEq
-        subst hEq
-        refine ⟨by simp; omega, ⟨hnotb, huniqB⟩, ⟨hnoth, huniqH⟩, hndR, ?_⟩
-        intro e he
-        cases he with
-        | head => exact hnotret
-        | tail _ htl => exact hdisj e htl
-      · rename_i hge
-        have hne : st.entries ≠ [] := by intro hnil; rw [hnil] at hge; simp at hge; omega
-        obtain ⟨v, hv, hvMem, hvDisj⟩ := poolLruVictim_drop_spec st.entries hne
-        simp only [hv] at hbody
-        injection hbody with hEq
-        subst hEq
-        have hdrop := serve_pool_drop_lru_removes_one st.entries hne
-        have hdrop_uniq := poolDropLru_preserves_uniques st.entries
-        refine ⟨by simp; omega, ?_, ?_, ?_, ?_⟩
-        · exact ⟨fun x hx => hnotb x (hdrop.2 x hx), hdrop_uniq.1 huniqB⟩
-        · exact ⟨fun x hx => hnoth x (hdrop.2 x hx), hdrop_uniq.2 huniqH⟩
-        · exact List.nodup_cons.mpr ⟨hdisj v hvMem, hndR⟩
-        · intro e he
-          cases he with
-          | head =>
-            simp only [List.mem_cons, not_or]
-            exact ⟨(hnoth v hvMem).symm, hnotret⟩
-          | tail _ htl =>
-            simp only [List.mem_cons, not_or]
-            exact ⟨hvDisj huniqH e htl, hdisj e (hdrop.2 e htl)⟩
-  unfold poolAdmitTracked at hadmit
-  split at hadmit
-  · cases hadmit
-  · rename_i hok
-    simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hok
-    have hcap : 1 ≤ st.maxEntries := by omega
-    have hnotret : h ∉ st.retiredHandles := fun hm => hok.2 (List.contains_iff_mem.mpr hm)
+  have hnotret : Not (List.Mem h st.retiredHandles) := fun hm => by
+    rw [poolAdmitTracked_rejects_retired_handle st b h hm] at hadmit; cases hadmit
+  have hcap : 0 < st.maxEntries := Nat.pos_of_ne_zero fun h0 => by simp [poolAdmitTracked, h0] at hadmit
+  have hno : forall x, List.Mem x st.entries -> x.handle = h -> x.bucket = b := fun x hx heq => by
     cases hf : findHandleBucket st.entries h with
-    | none =>
-      simp only [hf] at hadmit
-      have hnone := (findHandleBucket_none_iff st.entries h).mp hf
-      exact hstep hcap hnotret (fun x hx heq => absurd heq (hnone x hx)) hadmit
+    | none => exact absurd heq ((findHandleBucket_none_iff _ h).mp hf x hx)
     | some ob =>
-      simp only [hf] at hadmit
-      split at hadmit
-      · cases hadmit
-      · rename_i hne_ob
-        have hob : ob = b := Classical.byContradiction hne_ob
-        subst hob
-        obtain ⟨x0, hx0, hxh, hxb⟩ := findHandleBucket_some_mem st.entries h ob hf
-        have hno_other : ∀ x ∈ st.entries, x.handle = h → x.bucket = ob := by
-          intro x hx heq
-          have hsame := uniqueHandles_eq_of_handle st.entries huniqH x x0 hx hx0 (heq.trans hxh.symm)
-          subst hsame
-          exact hxb
-        exact hstep hcap hnotret hno_other hadmit
+      cases findHandleBucket_some_mem _ h ob hf with
+      | intro x0 h0 =>
+        cases uniqueHandles_eq_of_handle _ hval.2.2.1 x x0 hx h0.1 (heq.trans h0.2.1.symm)
+        exact h0.2.2.trans (Decidable.byContradiction fun hne => by simp [poolAdmitTracked, hf, hne] at hadmit)
+  have key : forall X R, (forall x, List.Mem x X -> List.Mem x st.entries /\ Not (x.bucket = b)) ->
+      uniqueBuckets X -> uniqueHandles X -> X.length < st.maxEntries -> R.Nodup ->
+      (forall x, List.Mem x X -> Not (List.Mem x.handle R)) -> Not (List.Mem h R) ->
+      TrackedPoolValid { st with entries := PoolEntry.mk b h :: X, retiredHandles := R } :=
+    fun X R hX hb hh hl hR hd hhd => And.intro hl (And.intro (And.intro (fun x hx => (hX x hx).2) hb) (And.intro
+      (And.intro (fun x hx heq => (hX x hx).2 (hno x (hX x hx).1 heq)) hh) (And.intro hR fun x hx => by
+        cases hx; exact hhd; exact hd _ (by assumption))))
+  have hpr := poolRemoveBucket_preserves_uniques st.entries b
+  have hpd := poolDropLru_preserves_uniques st.entries
+  unfold poolAdmitTracked at hadmit
+  repeat' split at hadmit
+  all_goals (try cases hadmit)
+  all_goals first
+    | (rename_i oldH hfb hoh
+       have hm := (findBucketHandle_spec _ b).1 oldH hfb
+       refine key _ _ (poolRemoveBucket_mem _ b) (hpr.1 hval.2.1) (hpr.2 hval.2.2.1) (Nat.lt_of_lt_of_le
+         (poolRemoveBucket_length_lt _ b (List.any_eq_true.mpr (.intro _ (.intro hm (beq_self_eq_true b))))) hval.1)
+         ?_ ?_ ?_
+       first
+         | exact hval.2.2.2.1
+         | exact List.nodup_cons.mpr (.intro (hval.2.2.2.2 _ hm) hval.2.2.2.1)
+       first
+         | exact fun x hx => hval.2.2.2.2 x (poolRemoveBucket_mem _ b x hx).1
+         | (intro x hx hmem; have hx' := poolRemoveBucket_mem _ b x hx
+            cases List.mem_cons.mp hmem with
+            | inl he => exact hx'.2 (by cases uniqueHandles_eq_of_handle _ hval.2.2.1 x _ hx'.1 hm he; rfl)
+            | inr hmem => exact hval.2.2.2.2 x hx'.1 hmem)
+       first
+         | exact hnotret
+         | exact fun hmem => (List.mem_cons.mp hmem).elim (fun he => hoh he.symm) hnotret)
+    | (rename_i hfb hlt
+       have hnb := (findBucketHandle_spec _ b).2 hfb
+       exact key _ _ (fun x hx => .intro hx (hnb x hx)) hval.2.1 hval.2.2.1 hlt hval.2.2.2.1 hval.2.2.2.2 hnotret)
+    | (rename_i hfb hge _ v hv
+       have hnb := (findBucketHandle_spec _ b).2 hfb
+       have hne : Not (st.entries = []) := List.ne_nil_of_length_pos (by omega)
+       have hdr := serve_pool_drop_lru_removes_one _ hne
+       cases poolLruVictim_drop_spec _ hne with
+       | intro v' hv' =>
+         cases hv.symm.trans hv'.1
+         refine key _ _ (fun x hx => .intro (hdr.2 x hx) (hnb x (hdr.2 x hx))) (hpd.1 hval.2.1) (hpd.2 hval.2.2.1)
+           (by have := hdr.1; have := hval.1; omega)
+           (List.nodup_cons.mpr (.intro (hval.2.2.2.2 _ hv'.2.1) hval.2.2.2.1))
+           (fun x hx hmem => (List.mem_cons.mp hmem).elim (hv'.2.2 hval.2.2.1 x hx) (hval.2.2.2.2 x (hdr.2 x hx)))
+           fun hmem => (List.mem_cons.mp hmem).elim (fun he => hnb _ hv'.2.1 (hno _ hv'.2.1 he.symm)) hnotret)
 
 /-- When a full `TrackedPoolState` evicts an LRU victim to admit a new bucket `b`, the victim
     handle was live, was not previously retired, is retired once (`retiredHandles.Nodup`), and
@@ -2019,30 +1436,16 @@ theorem poolAdmitTracked_eviction_retires_live_victim_once (st st' : TrackedPool
       (∀ e ∈ st'.entries, e.handle ≠ v.handle) ∧
       st'.retiredHandles.Nodup := by
   have hval' := poolAdmitTracked_preserves_valid st st' b h hval hadmit
-  have hne : st.entries ≠ [] := by intro hnil; rw [hnil] at hfull; simp at hfull; omega
-  obtain ⟨v, hv, hvMem, _⟩ := poolLruVictim_drop_spec st.entries hne
-  have hret_mem : v.handle ∈ st'.retiredHandles := by
-    unfold poolAdmitTracked at hadmit
-    split at hadmit
-    · cases hadmit
-    · cases hf : findHandleBucket st.entries h with
-      | none =>
-        simp only [hf, hfreshB, hfull, Nat.lt_irrefl, ite_false, hv] at hadmit
-        injection hadmit with hEq
-        subst hEq
-        exact List.Mem.head _
-      | some ob =>
-        simp only [hf] at hadmit
-        split at hadmit
-        · cases hadmit
-        · simp only [hfreshB, hfull, Nat.lt_irrefl, ite_false, hv] at hadmit
-          injection hadmit with hEq
-          subst hEq
-          exact List.Mem.head _
-  refine ⟨v, hv, hvMem, hval.2.2.2.2 v hvMem, hret_mem, ?_, hval'.2.2.2.1⟩
-  intro e he heq
-  rw [← heq] at hret_mem
-  exact hval'.2.2.2.2 e he hret_mem
+  have hne : Not (st.entries = []) := List.ne_nil_of_length_pos (by omega)
+  cases poolLruVictim_drop_spec st.entries hne with
+  | intro v hv =>
+    have hret : List.Mem v.handle st'.retiredHandles := by
+      simp only [poolAdmitTracked, hfreshB, hfull, Nat.lt_irrefl, ite_false, hv.1] at hadmit
+      repeat' split at hadmit
+      all_goals cases hadmit
+      all_goals exact List.Mem.head _
+    exact .intro v (.intro hv.1 (.intro hv.2.1 (.intro (hval.2.2.2.2 v hv.2.1) (.intro hret
+      (.intro (fun e he heq => hval'.2.2.2.2 e he (by rw [heq]; exact hret)) hval'.2.2.2.1)))))
 
 /-! ## 5. Symmetric (`ext/ml/rt_ops.h`) & Affine TBE (`lib/ml/cuda_tbe_quant.aln`) Quantization Bounds
 
@@ -2125,50 +1528,32 @@ def unpackS4Hi (b : Nat) : Int := decodeS4 (unpackU4Hi b)
 /-- Strict symmetric INT8 output range containment: `-127 ≤ q8 ≤ 127`. -/
 theorem quantInt8Sym_range (x s : Int) :
     -127 ≤ quantInt8Sym x s ∧ quantInt8Sym x s ≤ 127 := by
-  unfold quantInt8Sym clampInt
-  split
-  · omega
-  · split <;> omega
+  unfold quantInt8Sym clampInt; (repeat' split) <;> omega
 
 /-- Strict symmetric INT4 output range containment: `-7 ≤ q4 ≤ 7`. -/
 theorem quantInt4Sym_range (x s : Int) :
     -7 ≤ quantInt4Sym x s ∧ quantInt4Sym x s ≤ 7 := by
-  unfold quantInt4Sym clampInt
-  split
-  · omega
-  · split <;> omega
+  unfold quantInt4Sym clampInt; (repeat' split) <;> omega
 
 /-- Strict affine TBE INT8 output range containment: `0 ≤ q_u8 ≤ 255`. -/
 theorem quantTbeU8_range (x bias s : Int) :
     0 ≤ quantTbeU8 x bias s ∧ quantTbeU8 x bias s ≤ 255 := by
-  unfold quantTbeU8 quantAffineUnsigned clampInt
-  split
-  · omega
-  · split
-    · omega
-    · split <;> omega
+  unfold quantTbeU8 quantAffineUnsigned clampInt; (repeat' split) <;> omega
 
 /-- Strict affine TBE INT4 output range containment: `0 ≤ q_u4 ≤ 15`. -/
 theorem quantTbeU4_range (x bias s : Int) :
     0 ≤ quantTbeU4 x bias s ∧ quantTbeU4 x bias s ≤ 15 := by
-  unfold quantTbeU4 quantAffineUnsigned clampInt
-  split
-  · omega
-  · split
-    · omega
-    · split <;> omega
+  unfold quantTbeU4 quantAffineUnsigned clampInt; (repeat' split) <;> omega
 
 /-- Zero-scale fail-closed safety for symmetric INT8 (`ext/ml/rt_ops.h`): `s ≤ 0` yields `0`. -/
 theorem quantInt8Sym_zero_scale_safe (x s : Int) (hs : s ≤ 0) :
     quantInt8Sym x s = 0 ∧ dequantSym (quantInt8Sym x s) s = 0 := by
-  unfold quantInt8Sym dequantSym roundRneDiv clampInt
-  simp [hs]
+  simp [quantInt8Sym, dequantSym, roundRneDiv, clampInt, hs]
 
 /-- Zero-scale fail-closed safety for symmetric INT4 (`ext/ml/rt_ops.h`): `s ≤ 0` yields `0`. -/
 theorem quantInt4Sym_zero_scale_safe (x s : Int) (hs : s ≤ 0) :
     quantInt4Sym x s = 0 ∧ dequantSym (quantInt4Sym x s) s = 0 := by
-  unfold quantInt4Sym dequantSym roundRneDiv clampInt
-  simp [hs]
+  simp [quantInt4Sym, dequantSym, roundRneDiv, clampInt, hs]
 
 /-- Zero-scale fail-closed safety for affine TBE INT8/INT4 (`lib/ml/cuda_tbe_quant.aln`):
     `s ≤ 0` yields `q = 0` and `dequantAffine = bias` (constant row). -/
@@ -2176,212 +1561,82 @@ theorem quantTbe_zero_scale_safe (x bias s : Int) (hs : s ≤ 0) :
     quantTbeU8 x bias s = 0 ∧
     quantTbeU4 x bias s = 0 ∧
     dequantAffine (quantTbeU8 x bias s) bias s = bias := by
-  unfold quantTbeU8 quantTbeU4 quantAffineUnsigned dequantAffine
-  simp [hs]
+  simp [quantTbeU8, quantTbeU4, quantAffineUnsigned, dequantAffine, hs]
 
 /-- Ties-to-even property of `roundRneDiv`: whenever `x / s` is an exact half-integer (`2 * (x % s) = s`),
     the rounded result is strictly even (`res % 2 = 0`). -/
 theorem roundRneDiv_ties_to_even (x s : Int) (hs : 0 < s) (htie : 2 * (x % s) = s) :
     roundRneDiv x s % 2 = 0 := by
-  unfold roundRneDiv
-  have hns : ¬(s ≤ 0) := by omega
-  have hlt : ¬(2 * (x % s) < s) := by omega
-  have hgt : ¬(2 * (x % s) > s) := by omega
-  simp only [hns, ite_false, hlt, hgt]
-  split
-  · rename_i hev
-    exact beq_iff_eq.mp hev
-  · rename_i hodd
-    have hne : x / s % 2 ≠ 0 := by simpa [beq_iff_eq] using hodd
-    omega
+  simp only [roundRneDiv, show Not (s <= 0) by omega, show Not (2 * (x % s) < s) by omega,
+    show Not (2 * (x % s) > s) by omega, ite_false]
+  split <;> rename_i h <;> simp only [beq_iff_eq] at h <;> omega
 
 /-- Exact antisymmetry of round-to-nearest-even division: `roundRneDiv (-x) s = -(roundRneDiv x s)`. -/
 theorem roundRneDiv_antisymm (x s : Int) :
     roundRneDiv (-x) s = -(roundRneDiv x s) := by
-  unfold roundRneDiv
-  by_cases hs : s ≤ 0
-  · simp [hs]
-  · simp only [hs, ite_false]
-    have hspos : 0 < s := by omega
-    have hdiv1 := Int.emod_add_mul_ediv x s
-    have hr1_lo : 0 ≤ x % s := Int.emod_nonneg x (by omega)
-    have hr1_hi : x % s < s := Int.emod_lt_of_pos x hspos
-    have hdiv2 := Int.emod_add_mul_ediv (-x) s
-    have hr2_lo : 0 ≤ (-x) % s := Int.emod_nonneg (-x) (by omega)
-    have hr2_hi : (-x) % s < s := Int.emod_lt_of_pos (-x) hspos
-    by_cases hrem0 : x % s = 0
-    · have hsum : (-x) % s + s * ((-x) / s + x / s) = 0 := by
-        rw [Int.mul_add]; omega
-      have hrem2 : (-x) % s = 0 := by
-        by_cases hz : (-x) / s + x / s = 0
-        · rw [hz] at hsum; omega
-        · by_cases hpos : 1 ≤ (-x) / s + x / s
-          · have hm : s * 1 ≤ s * ((-x) / s + x / s) := Int.mul_le_mul_of_nonneg_left hpos (by omega)
-            omega
-          · have hneg : (-x) / s + x / s ≤ -1 := by omega
-            have hm : s * ((-x) / s + x / s) ≤ s * (-1) := Int.mul_le_mul_of_nonneg_left hneg (by omega)
-            omega
-      have hq : (-x) / s = -(x / s) := by
-        have hm : s * ((-x) / s + x / s) = 0 := by omega
-        rcases Int.mul_eq_zero.mp hm with h1 | h2
-        · omega
-        · omega
-      simp [hrem0, hrem2, hq, hspos]
-    · have hsum : (x % s + (-x) % s) + s * (x / s + (-x) / s) = 0 := by
-        rw [Int.mul_add]; omega
-      have hqsum : x / s + (-x) / s = -1 := by
-        by_cases heq : x / s + (-x) / s = -1
-        · exact heq
-        · by_cases hge : 0 ≤ x / s + (-x) / s
-          · have hm : s * 0 ≤ s * (x / s + (-x) / s) := Int.mul_le_mul_of_nonneg_left hge (by omega)
-            omega
-          · have hle : x / s + (-x) / s ≤ -2 := by omega
-            have hm : s * (x / s + (-x) / s) ≤ s * (-2) := Int.mul_le_mul_of_nonneg_left hle (by omega)
-            omega
-      have hr2 : (-x) % s = s - x % s := by rw [hqsum] at hsum; omega
-      have hq2 : (-x) / s = -(x / s) - 1 := by omega
-      rw [hr2, hq2]
-      by_cases hlt : 2 * (x % s) < s
-      · have hgt2 : 2 * (s - x % s) > s := by omega
-        have hnlt2 : ¬(2 * (s - x % s) < s) := by omega
-        simp [hlt, hgt2, hnlt2]
-      · by_cases hgt : 2 * (x % s) > s
-        · have hlt2 : 2 * (s - x % s) < s := by omega
-          simp [hlt, hgt, hlt2]
-          omega
-        · have htie : 2 * (x % s) = s := by omega
-          have hnlt2 : ¬(2 * (s - x % s) < s) := by omega
-          have hngt2 : ¬(2 * (s - x % s) > s) := by omega
-          simp only [hlt, hgt, hnlt2, hngt2, ite_false]
-          by_cases hev : x / s % 2 == 0
-          · have hodd2 : ((-(x / s) - 1) % 2 == 0) = false := by
-              have h0 := beq_iff_eq.mp hev
-              simp only [beq_eq_false_iff_ne, ne_eq]
-              omega
-            simp [hev, hodd2]
-          · have hne : x / s % 2 ≠ 0 := by simpa [beq_iff_eq] using hev
-            have hev2 : ((-(x / s) - 1) % 2 == 0) = true := by
-              simp only [beq_iff_eq]
-              omega
-            simp [hev, hev2]
-            omega
+  by_cases hs0 : s <= 0
+  . simp [roundRneDiv, hs0]
+  have hs : 0 < s := by omega
+  have := Int.emod_add_mul_ediv x s; have := Int.emod_nonneg x (Int.ne_of_gt hs); have := Int.emod_lt_of_pos x hs
+  have key : forall q r, r + s * q = -x -> 0 <= r -> r < s -> (-x) / s = q /\ (-x) % s = r :=
+    fun q r a b c => (Int.ediv_emod_unique hs).mpr (.intro a (.intro b c))
+  simp only [roundRneDiv, Int.not_le.mpr hs, ite_false, beq_iff_eq]
+  by_cases hr : x % s = 0
+  . have k := key (-(x / s)) 0 (by rw [Int.mul_neg]; omega) (Int.le_refl 0) hs
+    rw [k.1, k.2, hr]; (repeat' split) <;> omega
+  . have k := key (-(x / s) - 1) (s - x % s) (by rw [Int.mul_sub, Int.mul_neg, Int.mul_one]; omega)
+      (by omega) (by omega)
+    rw [k.1, k.2]; (repeat' split) <;> omega
 
 /-- Exact antisymmetry of symmetric INT8 quantization: `q8(-x, s) = -q8(x, s)`. -/
 theorem quantInt8Sym_antisymm (x s : Int) :
     quantInt8Sym (-x) s = -(quantInt8Sym x s) := by
-  unfold quantInt8Sym clampInt
-  rw [roundRneDiv_antisymm]
-  split
-  · split
-    · omega
-    · split <;> omega
-  · split
-    · split <;> omega
-    · split
-      · omega
-      · split <;> omega
+  unfold quantInt8Sym clampInt; rw [roundRneDiv_antisymm]; (repeat' split) <;> omega
 
 /-- Exact antisymmetry of symmetric INT4 quantization: `q4(-x, s) = -q4(x, s)`. -/
 theorem quantInt4Sym_antisymm (x s : Int) :
     quantInt4Sym (-x) s = -(quantInt4Sym x s) := by
-  unfold quantInt4Sym clampInt
-  rw [roundRneDiv_antisymm]
-  split
-  · split
-    · omega
-    · split <;> omega
-  · split
-    · split <;> omega
-    · split
-      · omega
-      · split <;> omega
+  unfold quantInt4Sym clampInt; rw [roundRneDiv_antisymm]; (repeat' split) <;> omega
 
 /-- Sign preservation of symmetric INT8 quantization for positive scales. -/
 theorem quantInt8Sym_sign_preserved (x s : Int) (hs : 0 < s) :
     (0 ≤ x → 0 ≤ quantInt8Sym x s) ∧ (x ≤ 0 → quantInt8Sym x s ≤ 0) := by
-  have hnonneg : ∀ y : Int, 0 ≤ y → 0 ≤ roundRneDiv y s := by
-    intro y hy
-    unfold roundRneDiv
-    have hns : ¬(s ≤ 0) := by omega
-    have hq : 0 ≤ y / s := Int.ediv_nonneg hy (by omega)
-    simp only [hns, ite_false]
-    split
-    · exact hq
-    · split
-      · omega
-      · split <;> omega
-  constructor
-  · intro hx
-    have hr := hnonneg x hx
-    unfold quantInt8Sym clampInt
-    split
-    · omega
-    · split <;> omega
-  · intro hx
-    have hr : roundRneDiv x s ≤ 0 := by
-      have hpos := hnonneg (-x) (by omega)
-      rw [roundRneDiv_antisymm] at hpos
-      omega
-    unfold quantInt8Sym clampInt
-    split
-    · omega
-    · split <;> omega
+  have hnn : forall y : Int, 0 <= y -> 0 <= roundRneDiv y s := fun y hy => by
+    have := Int.ediv_nonneg hy (Int.le_of_lt hs)
+    simp only [roundRneDiv, show Not (s <= 0) by omega, ite_false]; (repeat' split) <;> omega
+  unfold quantInt8Sym clampInt
+  constructor <;> intro hx
+  . have := hnn x hx; (repeat' split) <;> omega
+  . have := hnn (-x) (by omega); rw [roundRneDiv_antisymm] at this; (repeat' split) <;> omega
 
 /-- Packed INT4 byte always fits strictly in `[0, 255]`. -/
 theorem packU4_byte_range (lo hi : Nat) :
     packU4 lo hi < 256 := by
-  unfold packU4
-  omega
+  unfold packU4; omega
 
 /-- Exact unsigned INT4 nibble pack/unpack bijectivity for all `(lo, hi) ∈ [0, 15] × [0, 15]`. -/
 theorem packU4_unpack_bijective (lo hi : Nat) (hlo : lo < 16) (hhi : hi < 16) :
     unpackU4Lo (packU4 lo hi) = lo ∧ unpackU4Hi (packU4 lo hi) = hi := by
-  unfold packU4 unpackU4Lo unpackU4Hi
-  omega
+  unfold packU4 unpackU4Lo unpackU4Hi; omega
 
 /-- Exact symmetric INT4 nibble pack/unpack bijectivity for all `(lo, hi) ∈ [-7, 7] × [-7, 7]`
     (`ext/ml/rt_ops.h:10357-10363`). -/
 theorem packS4_unpack_bijective (lo hi : Int)
     (hlo1 : -7 ≤ lo) (hlo2 : lo ≤ 7) (hhi1 : -7 ≤ hi) (hhi2 : hi ≤ 7) :
     packS4 lo hi < 256 ∧ unpackS4Lo (packS4 lo hi) = lo ∧ unpackS4Hi (packS4 lo hi) = hi := by
-  unfold packS4 unpackS4Lo unpackS4Hi encodeS4 decodeS4
-  have h1 : (lo + 8).toNat < 16 := by omega
-  have h2 : (hi + 8).toNat < 16 := by omega
-  have ⟨hlo_eq, hhi_eq⟩ := packU4_unpack_bijective ((lo + 8).toNat % 16) ((hi + 8).toNat % 16) (by omega) (by omega)
-  refine ⟨packU4_byte_range _ _, ?_, ?_⟩
-  · rw [hlo_eq]
-    have hm : (lo + 8).toNat % 16 = (lo + 8).toNat := Nat.mod_eq_of_lt h1
-    have ht : Int.ofNat (lo + 8).toNat = lo + 8 := Int.toNat_of_nonneg (by omega)
-    rw [hm, Nat.mod_eq_of_lt h1, ht]
-    omega
-  · rw [hhi_eq]
-    have hm : (hi + 8).toNat % 16 = (hi + 8).toNat := Nat.mod_eq_of_lt h2
-    have ht : Int.ofNat (hi + 8).toNat = hi + 8 := Int.toNat_of_nonneg (by omega)
-    rw [hm, Nat.mod_eq_of_lt h2, ht]
-    omega
+  simp only [packS4, unpackS4Lo, unpackS4Hi, encodeS4, decodeS4, packU4, unpackU4Lo, unpackU4Hi,
+    Int.ofNat_eq_natCast]
+  omega
 
 /-- Exact worst-case midpoint rounding error bound for `roundRneDiv` (including ties-to-even):
     for any `x` and `s > 0`, `|2 * (roundRneDiv x s * s - x)| ≤ s`. -/
 theorem roundRneDiv_error_bound (x s : Int) (hs : 0 < s) :
     -s ≤ 2 * (roundRneDiv x s * s - x) ∧ 2 * (roundRneDiv x s * s - x) ≤ s := by
-  unfold roundRneDiv
-  have hns : ¬(s ≤ 0) := by omega
-  simp only [hns, ite_false]
-  have hdiv := Int.emod_add_mul_ediv x s
-  have hr_lo : 0 ≤ x % s := Int.emod_nonneg x (by omega)
-  have hr_hi : x % s < s := Int.emod_lt_of_pos x hs
-  have hmul : (x / s) * s = s * (x / s) := Int.mul_comm _ _
-  have hmul1 : (x / s + 1) * s = s * (x / s) + s := by
-    rw [Int.add_mul, Int.mul_comm, Int.one_mul]
-  split
-  · rename_i hlt
-    rw [hmul]; omega
-  · split
-    · rename_i hgt
-      rw [hmul1]; omega
-    · split
-      · rw [hmul]; omega
-      · rw [hmul1]; omega
+  simp only [roundRneDiv, show Not (s <= 0) by omega, ite_false]
+  have := Int.emod_add_mul_ediv x s; have := Int.emod_nonneg x (Int.ne_of_gt hs); have := Int.emod_lt_of_pos x hs
+  have : (x / s + 1) * s = s * (x / s) + s := by rw [Int.add_mul, Int.mul_comm, Int.one_mul]
+  have := Int.mul_comm (x / s) s
+  (repeat' split) <;> omega
 
 /-- Exact worst-case symmetric INT8 dequantization error bound (`q8_0`, `ext/ml/rt_ops.h`)
     for any in-range `x ∈ [-127*s, 127*s]`: `|2 * (dequantSym (quantInt8Sym x s) s - x)| ≤ s`. -/
@@ -2389,28 +1644,11 @@ theorem quantInt8Sym_error_bound (x s : Int) (hs : 0 < s)
     (hlo : -127 * s ≤ x) (hhi : x ≤ 127 * s) :
     -s ≤ 2 * (dequantSym (quantInt8Sym x s) s - x) ∧
     2 * (dequantSym (quantInt8Sym x s) s - x) ≤ s := by
-  have hb := roundRneDiv_error_bound x s hs
-  have hq_lo : -127 ≤ roundRneDiv x s := by
-    by_cases hlt : -127 ≤ roundRneDiv x s
-    · exact hlt
-    · have hle : roundRneDiv x s ≤ -128 := by omega
-      have hmul : roundRneDiv x s * s ≤ -128 * s := Int.mul_le_mul_of_nonneg_right hle (by omega)
-      omega
-  have hq_hi : roundRneDiv x s ≤ 127 := by
-    by_cases hgt : roundRneDiv x s ≤ 127
-    · exact hgt
-    · have hge : 128 ≤ roundRneDiv x s := by omega
-      have hmul : 128 * s ≤ roundRneDiv x s * s := Int.mul_le_mul_of_nonneg_right hge (by omega)
-      omega
-  have hclamp : quantInt8Sym x s = roundRneDiv x s := by
-    unfold quantInt8Sym clampInt
-    have h1 : ¬(roundRneDiv x s < -127) := by omega
-    have h2 : ¬(roundRneDiv x s > 127) := by omega
-    simp [h1, h2]
-  have hns : ¬(s ≤ 0) := by omega
-  unfold dequantSym
-  simp only [hns, ite_false, hclamp]
-  exact hb
+  have := roundRneDiv_error_bound x s hs
+  have := Int.lt_of_mul_lt_mul_right (b := -128) (c := roundRneDiv x s) (by omega) (Int.le_of_lt hs)
+  have := Int.lt_of_mul_lt_mul_right (b := roundRneDiv x s) (c := 128) (by omega) (Int.le_of_lt hs)
+  simp only [dequantSym, quantInt8Sym, clampInt, show Not (s <= 0) by omega, ite_false]
+  (repeat' split) <;> omega
 
 /-- Exact worst-case symmetric INT4 dequantization error bound (`q4_g32`, `ext/ml/rt_ops.h`)
     for any in-range `x ∈ [-7*s, 7*s]`: `|2 * (dequantSym (quantInt4Sym x s) s - x)| ≤ s`. -/
@@ -2418,28 +1656,11 @@ theorem quantInt4Sym_error_bound (x s : Int) (hs : 0 < s)
     (hlo : -7 * s ≤ x) (hhi : x ≤ 7 * s) :
     -s ≤ 2 * (dequantSym (quantInt4Sym x s) s - x) ∧
     2 * (dequantSym (quantInt4Sym x s) s - x) ≤ s := by
-  have hb := roundRneDiv_error_bound x s hs
-  have hq_lo : -7 ≤ roundRneDiv x s := by
-    by_cases hlt : -7 ≤ roundRneDiv x s
-    · exact hlt
-    · have hle : roundRneDiv x s ≤ -8 := by omega
-      have hmul : roundRneDiv x s * s ≤ -8 * s := Int.mul_le_mul_of_nonneg_right hle (by omega)
-      omega
-  have hq_hi : roundRneDiv x s ≤ 7 := by
-    by_cases hgt : roundRneDiv x s ≤ 7
-    · exact hgt
-    · have hge : 8 ≤ roundRneDiv x s := by omega
-      have hmul : 8 * s ≤ roundRneDiv x s * s := Int.mul_le_mul_of_nonneg_right hge (by omega)
-      omega
-  have hclamp : quantInt4Sym x s = roundRneDiv x s := by
-    unfold quantInt4Sym clampInt
-    have h1 : ¬(roundRneDiv x s < -7) := by omega
-    have h2 : ¬(roundRneDiv x s > 7) := by omega
-    simp [h1, h2]
-  have hns : ¬(s ≤ 0) := by omega
-  unfold dequantSym
-  simp only [hns, ite_false, hclamp]
-  exact hb
+  have := roundRneDiv_error_bound x s hs
+  have := Int.lt_of_mul_lt_mul_right (b := -8) (c := roundRneDiv x s) (by omega) (Int.le_of_lt hs)
+  have := Int.lt_of_mul_lt_mul_right (b := roundRneDiv x s) (c := 8) (by omega) (Int.le_of_lt hs)
+  simp only [dequantSym, quantInt4Sym, clampInt, show Not (s <= 0) by omega, ite_false]
+  (repeat' split) <;> omega
 
 /-- Ideal exact-arithmetic worst-case affine TBE dequantization error bound
     (`lib/ml/cuda_tbe_quant.aln` in exact rational arithmetic, zero rounding slack)
@@ -2450,43 +1671,16 @@ theorem quantAffineUnsigned_error_bound (x bias s qmax : Int) (hs : 0 < s)
     (hlo : bias ≤ x) (hhi : x ≤ bias + qmax * s) :
     -s ≤ 2 * (dequantAffine (quantAffineUnsigned x bias s qmax) bias s - x) ∧
     2 * (dequantAffine (quantAffineUnsigned x bias s qmax) bias s - x) ≤ s := by
-  have hns : ¬(s ≤ 0) := by omega
-  unfold dequantAffine
-  simp only [hns, ite_false]
-  by_cases hxb : x ≤ bias
-  · have hq0 : quantAffineUnsigned x bias s qmax = 0 := by
-      unfold quantAffineUnsigned
-      have hc : (decide (s ≤ 0) || decide (x ≤ bias)) = true := by simp [hxb]
-      simp [hc]
-    rw [hq0, Int.zero_mul]
-    omega
-  · have hqeq : quantAffineUnsigned x bias s qmax = clampInt ((2 * (x - bias) + s) / (2 * s)) 0 qmax := by
-      unfold quantAffineUnsigned
-      have hc : (decide (s ≤ 0) || decide (x ≤ bias)) = false := by simp [hns, hxb]
-      simp [hc]
-    rw [hqeq]
-    have hdiv := Int.emod_add_mul_ediv (2 * (x - bias) + s) (2 * s)
-    have hmod_lo : 0 ≤ (2 * (x - bias) + s) % (2 * s) := Int.emod_nonneg (2 * (x - bias) + s) (by omega)
-    have hmod_hi : (2 * (x - bias) + s) % (2 * s) < 2 * s := Int.emod_lt_of_pos (2 * (x - bias) + s) (by omega)
-    have hmul : 2 * s * ((2 * (x - bias) + s) / (2 * s)) = 2 * (((2 * (x - bias) + s) / (2 * s)) * s) := by
-      rw [Int.mul_assoc, Int.mul_comm s]
-    rw [hmul] at hdiv
-    have hq_lo : 0 ≤ (2 * (x - bias) + s) / (2 * s) := Int.ediv_nonneg (by omega) (by omega)
-    have hq_hi : (2 * (x - bias) + s) / (2 * s) ≤ qmax := by
-      by_cases hle : (2 * (x - bias) + s) / (2 * s) ≤ qmax
-      · exact hle
-      · have hge : qmax + 1 ≤ (2 * (x - bias) + s) / (2 * s) := by omega
-        have hm : (qmax + 1) * s ≤ ((2 * (x - bias) + s) / (2 * s)) * s :=
-          Int.mul_le_mul_of_nonneg_right hge (by omega)
-        have hexp : (qmax + 1) * s = qmax * s + s := by rw [Int.add_mul, Int.one_mul]
-        omega
-    have hclamp : clampInt ((2 * (x - bias) + s) / (2 * s)) 0 qmax = (2 * (x - bias) + s) / (2 * s) := by
-      unfold clampInt
-      have h1 : ¬((2 * (x - bias) + s) / (2 * s) < 0) := by omega
-      have h2 : ¬((2 * (x - bias) + s) / (2 * s) > qmax) := by omega
-      simp [h1, h2]
-    rw [hclamp]
-    omega
+  have := Int.emod_add_mul_ediv (2 * (x - bias) + s) (2 * s)
+  have := Int.emod_nonneg (2 * (x - bias) + s) (Int.ne_of_gt (show 0 < 2 * s by omega))
+  have := Int.emod_lt_of_pos (2 * (x - bias) + s) (show 0 < 2 * s by omega)
+  have : 2 * s * ((2 * (x - bias) + s) / (2 * s)) = 2 * (((2 * (x - bias) + s) / (2 * s)) * s) := by
+    rw [Int.mul_assoc, Int.mul_comm s]
+  have := Int.ediv_nonneg (show 0 <= 2 * (x - bias) + s by omega) (show 0 <= 2 * s by omega)
+  have := Int.lt_of_mul_lt_mul_right (b := (2 * (x - bias) + s) / (2 * s)) (c := qmax + 1)
+    (by rw [Int.add_mul]; omega) (Int.le_of_lt hs)
+  simp only [dequantAffine, quantAffineUnsigned, clampInt, Bool.or_eq_true, decide_eq_true_eq]
+  (repeat' split) <;> omega
 
 /-- Ideal exact-arithmetic worst-case affine TBE INT8 and INT4 dequantization error bounds
     (`lib/ml/cuda_tbe_quant.aln`, zero floating-point rounding slack). -/
@@ -2508,39 +1702,10 @@ theorem quantSym_exact_on_multiples (k s : Int) (hs : 0 < s) :
     (-7 ≤ k ∧ k ≤ 7 →
       quantInt4Sym (k * s) s = k ∧ dequantSym (quantInt4Sym (k * s) s) s = k * s) := by
   have hexact : roundRneDiv (k * s) s = k := by
-    have hb := roundRneDiv_error_bound (k * s) s hs
-    have hdiff : 2 * (roundRneDiv (k * s) s * s - k * s) = 2 * (roundRneDiv (k * s) s - k) * s := by
-      rw [← Int.sub_mul, Int.mul_assoc]
-    rw [hdiff] at hb
-    by_cases heq : roundRneDiv (k * s) s = k
-    · exact heq
-    · by_cases hgt : k < roundRneDiv (k * s) s
-      · have hge : 1 ≤ roundRneDiv (k * s) s - k := by omega
-        have hm : 2 * 1 * s ≤ 2 * (roundRneDiv (k * s) s - k) * s :=
-          Int.mul_le_mul_of_nonneg_right (by omega) (by omega)
-        omega
-      · have hle : roundRneDiv (k * s) s - k ≤ -1 := by omega
-        have hm : 2 * (roundRneDiv (k * s) s - k) * s ≤ 2 * (-1) * s :=
-          Int.mul_le_mul_of_nonneg_right (by omega) (by omega)
-        omega
-  have hns : ¬(s ≤ 0) := by omega
-  constructor
-  · intro ⟨hlo, hhi⟩
-    have hq : quantInt8Sym (k * s) s = k := by
-      unfold quantInt8Sym clampInt
-      rw [hexact]
-      have h1 : ¬(k < -127) := by omega
-      have h2 : ¬(k > 127) := by omega
-      simp [h1, h2]
-    exact ⟨hq, by unfold dequantSym; simp [hns, hq]⟩
-  · intro ⟨hlo, hhi⟩
-    have hq : quantInt4Sym (k * s) s = k := by
-      unfold quantInt4Sym clampInt
-      rw [hexact]
-      have h1 : ¬(k < -7) := by omega
-      have h2 : ¬(k > 7) := by omega
-      simp [h1, h2]
-    exact ⟨hq, by unfold dequantSym; simp [hns, hq]⟩
+    simp [roundRneDiv, Int.mul_ediv_cancel _ (Int.ne_of_gt hs), Int.mul_emod_left, hs, Int.not_le.mpr hs]
+  constructor <;> intro hk <;>
+    simp only [quantInt8Sym, quantInt4Sym, dequantSym, clampInt, hexact, show Not (s <= 0) by omega, ite_false] <;>
+    (repeat' split) <;> omega
 
 /-! ### Rounded-Arithmetic Affine TBE Error Bounds (Parameterized Rounding Budgets)
 
@@ -2586,79 +1751,26 @@ theorem quantAffineRounded_error_bound
   have hmid :
       -(D * s + 2 * (s * eps_q)) ≤ 2 * (D * (bias + quantAffineRounded scaled_num D qmax * s) - D * x) ∧
       2 * (D * (bias + quantAffineRounded scaled_num D qmax * s) - D * x) ≤ D * s + 2 * (s * eps_q) := by
-    have hrewrite :
-        D * (bias + quantAffineRounded scaled_num D qmax * s) - D * x =
-        (quantAffineRounded scaled_num D qmax * D) * s - D * (x - bias) := by
-      rw [Int.mul_add, Int.mul_sub]
-      have h1 : D * (quantAffineRounded scaled_num D qmax * s) =
-                (quantAffineRounded scaled_num D qmax * D) * s := by
-        rw [← Int.mul_assoc, Int.mul_comm D (quantAffineRounded scaled_num D qmax)]
-      omega
-    rw [hrewrite]
-    have hDs : 0 ≤ D * s := Int.mul_nonneg (by omega) (by omega)
-    have hse : 0 ≤ s * eps_q := Int.mul_nonneg (by omega) heq_nonneg
-    have hcomm : eps_q * s = s * eps_q := Int.mul_comm eps_q s
-    by_cases hsn : scaled_num ≤ 0
-    · have hq0 : quantAffineRounded scaled_num D qmax = 0 := by
-        unfold quantAffineRounded
-        have hc : (decide (D ≤ 0) || decide (scaled_num ≤ 0)) = true := by simp [hsn]
-        simp [hc]
-      rw [hq0, Int.zero_mul, Int.zero_mul]
-      have hsn_s : scaled_num * s ≤ 0 := Int.mul_nonpos_of_nonpos_of_nonneg hsn (by omega)
-      have hDx : 0 ≤ D * (x - bias) := Int.mul_nonneg (by omega) (by omega)
-      omega
-    · have hqeq : quantAffineRounded scaled_num D qmax = clampInt ((2 * scaled_num + D) / (2 * D)) 0 qmax := by
-        unfold quantAffineRounded
-        have hnotD : ¬(D ≤ 0) := by omega
-        have hc : (decide (D ≤ 0) || decide (scaled_num ≤ 0)) = false := by simp [hnotD, hsn]
-        simp [hc]
-      have hdiv := Int.emod_add_mul_ediv (2 * scaled_num + D) (2 * D)
-      have hmod_lo : 0 ≤ (2 * scaled_num + D) % (2 * D) :=
-        Int.emod_nonneg (2 * scaled_num + D) (by omega)
-      have hmod_hi : (2 * scaled_num + D) % (2 * D) < 2 * D :=
-        Int.emod_lt_of_pos (2 * scaled_num + D) (by omega)
-      have hmul : 2 * D * ((2 * scaled_num + D) / (2 * D)) = 2 * (((2 * scaled_num + D) / (2 * D)) * D) := by
-        rw [Int.mul_assoc, Int.mul_comm D]
-      rw [hmul] at hdiv
-      have hqraw_lo : 0 ≤ (2 * scaled_num + D) / (2 * D) := Int.ediv_nonneg (by omega) (by omega)
-      by_cases hqhi : (2 * scaled_num + D) / (2 * D) ≤ qmax
-      · have hqcl : quantAffineRounded scaled_num D qmax = (2 * scaled_num + D) / (2 * D) := by
-          rw [hqeq]; unfold clampInt
-          have h1 : ¬((2 * scaled_num + D) / (2 * D) < 0) := by omega
-          have h2 : ¬((2 * scaled_num + D) / (2 * D) > qmax) := by omega
-          simp [h1, h2]
-        rw [hqcl]
-        have hstep_lo : -D ≤ 2 * (((2 * scaled_num + D) / (2 * D)) * D - scaled_num) := by omega
-        have hstep_hi : 2 * (((2 * scaled_num + D) / (2 * D)) * D - scaled_num) ≤ D := by omega
-        have hmul_lo := Int.mul_le_mul_of_nonneg_right hstep_lo (by omega : 0 ≤ s)
-        have hmul_hi := Int.mul_le_mul_of_nonneg_right hstep_hi (by omega : 0 ≤ s)
-        have hexp :
-            2 * (((2 * scaled_num + D) / (2 * D)) * D - scaled_num) * s =
-            2 * ((((2 * scaled_num + D) / (2 * D)) * D) * s - scaled_num * s) := by
-          rw [Int.mul_assoc, Int.sub_mul]
-        rw [hexp, Int.neg_mul] at hmul_lo
-        rw [hexp] at hmul_hi
-        omega
-      · have hqcl : quantAffineRounded scaled_num D qmax = qmax := by
-          rw [hqeq]; unfold clampInt
-          have h1 : ¬((2 * scaled_num + D) / (2 * D) < 0) := by omega
-          have h2 : (2 * scaled_num + D) / (2 * D) > qmax := by omega
-          simp [h1, h2]
-        rw [hqcl]
-        have hge : qmax + 1 ≤ (2 * scaled_num + D) / (2 * D) := by omega
-        have hm1 : (qmax + 1) * D ≤ ((2 * scaled_num + D) / (2 * D)) * D :=
-          Int.mul_le_mul_of_nonneg_right hge (by omega)
-        have hexp1 : (qmax + 1) * D = qmax * D + D := by rw [Int.add_mul, Int.one_mul]
-        have hqD_le : qmax * D ≤ scaled_num := by omega
-        have hqDs_le : (qmax * D) * s ≤ scaled_num * s :=
-          Int.mul_le_mul_of_nonneg_right hqD_le (by omega)
-        have hxD_le : D * (x - bias) ≤ (qmax * D) * s := by
-          have hm2 : D * (x - bias) ≤ D * (qmax * s) :=
-            Int.mul_le_mul_of_nonneg_left (by omega) (by omega)
-          have hass : D * (qmax * s) = (qmax * D) * s := by
-            rw [← Int.mul_assoc, Int.mul_comm D qmax]
-          omega
-        omega
+    unfold quantAffineRounded clampInt
+    have := Int.emod_add_mul_ediv (2 * scaled_num + D) (2 * D)
+    have h2D : 0 < 2 * D := by omega
+    have := Int.emod_nonneg (2 * scaled_num + D) (Int.ne_of_gt h2D); have := Int.emod_lt_of_pos (2 * scaled_num + D) h2D
+    have := Int.mul_nonneg (Int.le_of_lt hD) (Int.le_of_lt hs)
+    have := Int.mul_nonneg (Int.le_of_lt hs) heq_nonneg
+    have := Int.mul_comm eps_q s
+    have := Int.mul_le_mul_of_nonneg_left (show x - bias <= qmax * s by omega) (Int.le_of_lt hD)
+    have := Int.mul_nonneg (Int.le_of_lt hD) (show 0 <= x - bias by omega)
+    have := fun h : scaled_num <= 0 => Int.mul_nonpos_of_nonpos_of_nonneg h (Int.le_of_lt hs)
+    have := fun h : qmax + 1 <= (2 * scaled_num + D) / (2 * D) => Int.mul_le_mul_of_nonneg_left h (Int.le_of_lt hD)
+    have := fun h : D * qmax <= scaled_num => Int.mul_le_mul_of_nonneg_right h (Int.le_of_lt hs)
+    have := fun h : -D <= 2 * (D * ((2 * scaled_num + D) / (2 * D)) - scaled_num) =>
+      Int.mul_le_mul_of_nonneg_right h (Int.le_of_lt hs)
+    have := fun h : 2 * (D * ((2 * scaled_num + D) / (2 * D)) - scaled_num) <= D =>
+      Int.mul_le_mul_of_nonneg_right h (Int.le_of_lt hs)
+    have := fun h : 0 < scaled_num => Int.ediv_nonneg (show 0 <= 2 * scaled_num + D by omega) (Int.le_of_lt h2D)
+    simp only [Bool.or_eq_true, decide_eq_true_eq, Int.mul_add, Int.mul_sub, Int.sub_mul, Int.mul_assoc, Int.neg_mul,
+      Int.mul_one] at *
+    (repeat' split) <;> omega
   omega
 
 /-- Setting `eps_q = 0` and `eps_r = 0` in `quantAffineRounded_error_bound` recovers the exact
@@ -2670,11 +1782,9 @@ theorem quantAffineRounded_reduces_to_ideal
     (hrecip : scaled_num * s = D * (x - bias))
     (hrecon : deq_num = D * (bias + quantAffineRounded scaled_num D qmax * s)) :
     -(D * s) ≤ 2 * (deq_num - D * x) ∧ 2 * (deq_num - D * x) ≤ D * s := by
-  have hb := quantAffineRounded_error_bound x bias s qmax D scaled_num deq_num 0 0
-    hs hD (Int.le_refl 0) hlo hhi
+  have := quantAffineRounded_error_bound x bias s qmax D scaled_num deq_num 0 0 hs hD (Int.le_refl 0) hlo hhi
     (by omega) (by omega) (by omega) (by omega)
-  simp only [Int.mul_zero, Int.add_zero] at hb
-  exact hb
+  simp only [Int.mul_zero, Int.add_zero] at this; exact this
 
 /-- Conditional rounded-arithmetic specialization to affine TBE INT8 (`qmax = 255`) and INT4
     (`qmax = 15`) under assumed parameterized rounding budgets `eps_q / D` and `eps_r / D`
@@ -2727,17 +1837,14 @@ theorem quantTbe_u4_f32_slack_witness :
     2 * (deq_f32 - x) ≤ s + 2 * eps_r ∧
     2 * (deq_f32 - x) < s + 2 * eps_r := by
   intro s x q deq_exact deq_f32 eps_r
-  have hq : q = 12 := by decide
   have hb := (quantTbe_u8_u4_rounded_error_bounds x 0 s s x (s * deq_f32) 0 (s * eps_r)
     (by decide) (by decide) (by decide) (by decide) (by decide)).2
     ⟨by decide, by decide, by decide, by decide⟩
-  have hbound : 2 * (deq_f32 - x) ≤ s + 2 * eps_r := by
-    have hhi := hb.2
-    have hlhs : 2 * (s * deq_f32 - s * x) = s * (2 * (deq_f32 - x)) := by omega
-    have hrhs : s * s + 2 * s * 0 + 2 * (s * eps_r) = s * (s + 2 * eps_r) := by omega
-    rw [hlhs, hrhs] at hhi
-    exact Int.le_of_mul_le_mul_left hhi (by decide : (0 : Int) < s)
-  exact ⟨hq, by decide, by decide, by decide, hbound, by decide⟩
+  have hhi := hb.2
+  rw [show 2 * (s * deq_f32 - s * x) = s * (2 * (deq_f32 - x)) by omega,
+    show s * s + 2 * s * 0 + 2 * (s * eps_r) = s * (s + 2 * eps_r) by omega] at hhi
+  exact .intro (by decide) (.intro (by decide) (.intro (by decide) (.intro (by decide)
+    (.intro (Int.le_of_mul_le_mul_left hhi (by decide : (0 : Int) < s)) (by decide)))))
 
 /-! ## 6. Fisher-Yates Epoch Shuffle & Mid-Epoch Checkpoint Resume Conservation -/
 
@@ -2749,9 +1856,7 @@ def EpochPerm (seq : List Nat) (N : Nat) : Prop :=
 /-- Identity range `[0, N)` is a valid `EpochPerm` (no-shuffle case `do-shuffle = nil`). -/
 theorem epoch_perm_identity (N : Nat) :
     EpochPerm (List.range N) N := by
-  refine ⟨List.length_range, List.nodup_range, ?_⟩
-  intro idx hidx
-  exact List.mem_range.mpr hidx
+  exact And.intro List.length_range (.intro List.nodup_range fun _ h => List.mem_range.mpr h)
 
 /-- In-bounds swap of positions `i` and `j` in `xs`, matching the swap step of `shuffle-loop`
     in `lib/ml/recsys_dataloader.aln` (lines 153-161). -/
@@ -2778,12 +1883,7 @@ def fisherYatesShuffle (h : Nat → Nat → Nat) (N seed : Nat) : List Nat :=
 /-- `swapAt` preserves exact list length. -/
 theorem swapAt_length (xs : List Nat) (i j : Nat) :
     (swapAt xs i j).length = xs.length := by
-  unfold swapAt
-  split
-  · split
-    · simp
-    · rfl
-  · rfl
+  unfold swapAt; split <;> (try split) <;> simp
 
 /-- Element-level characterization of `swapAt` for in-bounds indices `i, j < xs.length`. -/
 theorem swapAt_getElem (xs : List Nat) (i j k : Nat)
@@ -2792,27 +1892,9 @@ theorem swapAt_getElem (xs : List Nat) (i j k : Nat)
       if k = j then xs[i]'hi
       else if k = i then xs[j]'hj
       else xs[k]'(by rw [swapAt_length] at hk; exact hk) := by
-  have hk' : k < xs.length := by rw [swapAt_length] at hk; exact hk
-  have hdef : swapAt xs i j = (xs.set i (xs[j]'hj)).set j (xs[i]'hi) := by
-    simp [swapAt, hi, hj]
-  have h1 : (swapAt xs i j)[k]'hk = ((xs.set i (xs[j]'hj)).set j (xs[i]'hi))[k]'(by simp [hk']) := by
-    simp [hdef]
-  rw [h1, List.getElem_set]
-  split
-  · rename_i hkj
-    have hkj' : k = j := hkj.symm
-    simp [hkj']
-  · rename_i hne
-    have hkj' : k ≠ j := fun heq => hne heq.symm
-    simp only [hkj', ite_false]
-    rw [List.getElem_set]
-    split
-    · rename_i hki
-      have hki' : k = i := hki.symm
-      simp [hki']
-    · rename_i hnei
-      have hki' : k ≠ i := fun heq => hnei heq.symm
-      simp [hki']
+  have hdef : swapAt xs i j = (xs.set i (xs[j]'hj)).set j (xs[i]'hi) := by simp [swapAt, hi, hj]
+  rw [List.getElem_of_eq hdef, List.getElem_set, List.getElem_set]
+  (repeat' split) <;> first | rfl | (subst_vars; contradiction)
 
 /-- Helper: indexing into a `Nodup` list is injective. -/
 theorem nodup_getElem_inj {α : Type} (xs : List α) (hnd : xs.Nodup)
@@ -2822,24 +1904,11 @@ theorem nodup_getElem_inj {α : Type} (xs : List α) (hnd : xs.Nodup)
   | nil => simp at hi
   | cons a tl ih =>
     rw [List.nodup_cons] at hnd
-    cases i with
-    | zero =>
-      cases j with
-      | zero => rfl
-      | succ j =>
-        simp only [List.getElem_cons_zero, List.getElem_cons_succ] at heq
-        have hmem : a ∈ tl := heq ▸ List.getElem_mem (by simp at hj; omega)
-        exact absurd hmem hnd.1
-    | succ i =>
-      cases j with
-      | zero =>
-        simp only [List.getElem_cons_zero, List.getElem_cons_succ] at heq
-        have hmem : a ∈ tl := heq.symm ▸ List.getElem_mem (by simp at hi; omega)
-        exact absurd hmem hnd.1
-      | succ j =>
-        simp only [List.getElem_cons_succ] at heq
-        have h := ih hnd.2 i j (by simp at hi; omega) (by simp at hj; omega) heq
-        omega
+    cases i <;> cases j <;> simp only [List.getElem_cons_zero, List.getElem_cons_succ] at heq
+    . rfl
+    . exact absurd (by rw [heq]; exact List.getElem_mem _) hnd.1
+    . exact absurd (by rw [<- heq]; exact List.getElem_mem _) hnd.1
+    . have := ih hnd.2 _ _ _ _ heq; omega
 
 /-- Helper: a list with injective `getElem` is `Nodup`. -/
 theorem nodup_of_getElem_inj {α : Type} (xs : List α)
@@ -2849,76 +1918,26 @@ theorem nodup_of_getElem_inj {α : Type} (xs : List α)
   | nil => exact List.nodup_nil
   | cons a tl ih =>
     rw [List.nodup_cons]
-    constructor
-    · intro hmem
-      obtain ⟨k, hk, hget⟩ := List.getElem_of_mem hmem
-      have h0 := hinj 0 (k + 1) (by simp) (by simp; omega) (by simpa using hget.symm)
-      omega
-    · apply ih
-      intro i j hi hj heq
-      have h := hinj (i + 1) (j + 1) (by simp; omega) (by simp; omega) (by simpa using heq)
-      omega
+    refine .intro (fun hmem => ?_) (ih fun i j hi hj heq => ?_)
+    . exact (List.getElem_of_mem hmem).elim fun k h => h.elim fun hk hget => by
+        have := hinj 0 (k + 1) (by simp) (by simp; omega) (by simpa using hget.symm); omega
+    . have := hinj (i + 1) (j + 1) (by simp; omega) (by simp; omega) (by simpa using heq); omega
 
 /-- Any single `swapAt` preserves the `EpochPerm` invariant (`length = N`, `Nodup`, full `[0, N)` coverage). -/
 theorem swapAt_preserves_epoch_perm (xs : List Nat) (N i j : Nat) (hp : EpochPerm xs N) :
     EpochPerm (swapAt xs i j) N := by
   by_cases hi : i < xs.length
   · by_cases hj : j < xs.length
-    · refine ⟨by rw [swapAt_length]; exact hp.1, ?_, ?_⟩
-      · apply nodup_of_getElem_inj
+    . have hlen := swapAt_length xs i j
+      refine And.intro (by rw [hlen]; exact hp.1) (.intro ?_ fun idx hidx => ?_)
+      . apply nodup_of_getElem_inj
         intro k1 k2 hk1 hk2 heq
-        let p : Nat → Nat := fun k => if k = j then i else if k = i then j else k
-        have hp_lt : ∀ k, k < xs.length → p k < xs.length := by
-          intro k hk; dsimp only [p]; split
-          · exact hi
-          · split
-            · exact hj
-            · exact hk
-        have hp_get : ∀ k (hk : k < (swapAt xs i j).length),
-            (swapAt xs i j)[k]'hk = xs[p k]'(hp_lt k (by rw [swapAt_length] at hk; exact hk)) := by
-          intro k hk
-          rw [swapAt_getElem xs i j k hi hj hk]
-          dsimp only [p]
-          split
-          · rfl
-          · split <;> rfl
-        have hp_inv : ∀ k, p (p k) = k := by
-          intro k; dsimp only [p]
-          split
-          · rename_i hkj; split
-            · rename_i hij; omega
-            · simp [hkj]
-          · split
-            · rename_i hne hki; simp [hki]
-            · rename_i hnej hnei; rfl
-        rw [hp_get k1 hk1, hp_get k2 hk2] at heq
-        have hpeq := nodup_getElem_inj xs hp.2.1 (p k1) (p k2) _ _ heq
-        have hinv : p (p k1) = p (p k2) := congrArg p hpeq
-        rw [hp_inv k1, hp_inv k2] at hinv
-        exact hinv
-      · intro idx hidx
-        have hmem : idx ∈ xs := hp.2.2 idx hidx
-        obtain ⟨k, hk, hget⟩ := List.getElem_of_mem hmem
-        by_cases hki : k = i
-        · subst hki
-          have hj' : j < (swapAt xs k j).length := by rw [swapAt_length]; exact hj
-          have hg := swapAt_getElem xs k j j hi hj hj'
-          simp only [ite_true] at hg
-          rw [← hget, ← hg]
-          exact List.getElem_mem hj'
-        · by_cases hkj : k = j
-          · subst hkj
-            have hi' : i < (swapAt xs i k).length := by rw [swapAt_length]; exact hi
-            have hg := swapAt_getElem xs i k i hi hj hi'
-            have hne : i ≠ k := fun heq => hki heq.symm
-            simp only [hne, ite_false, ite_true] at hg
-            rw [← hget, ← hg]
-            exact List.getElem_mem hi'
-          · have hk' : k < (swapAt xs i j).length := by rw [swapAt_length]; exact hk
-            have hg := swapAt_getElem xs i j k hi hj hk'
-            simp only [hkj, hki, ite_false] at hg
-            rw [← hget, ← hg]
-            exact List.getElem_mem hk'
+        rw [swapAt_getElem xs i j k1 hi hj hk1, swapAt_getElem xs i j k2 hi hj hk2] at heq
+        (repeat' split at heq) <;> have := nodup_getElem_inj xs hp.2.1 _ _ _ _ heq <;> omega
+      . have hm := List.getElem_of_mem (hp.2.2 idx hidx); cases hm; rename_i k hm; cases hm; rename_i hk hget
+        refine List.mem_iff_getElem.mpr (.intro (if k = j then i else if k = i then j else k) (.intro
+          (by rw [hlen]; (repeat' split) <;> omega) ?_))
+        rw [swapAt_getElem xs i j _ hi hj, <- hget]; (repeat' split) <;> first | omega | (subst_vars; rfl)
     · simp [swapAt, hi, hj]; exact hp
   · simp [swapAt, hi]; exact hp
 
@@ -2928,9 +1947,7 @@ theorem fisherYatesLoop_preserves_epoch_perm (h : Nat → Nat → Nat) (seed k N
     EpochPerm (fisherYatesLoop h seed k xs) N := by
   induction k generalizing xs with
   | zero => exact hp
-  | succ k ih =>
-    unfold fisherYatesLoop
-    exact ih (swapAt xs (k + 1) (h (k + 1) seed % (k + 2))) (swapAt_preserves_epoch_perm xs N _ _ hp)
+  | succ k ih => unfold fisherYatesLoop; exact ih _ (swapAt_preserves_epoch_perm xs N _ _ hp)
 
 /-- Main Fisher-Yates theorem: `fisherYatesShuffle h N seed` (modeling `make-epoch-perm` in
     `lib/ml/recsys_dataloader.aln`) ALWAYS yields a genuine `EpochPerm seq N` (every `idx < N`
@@ -2949,41 +1966,29 @@ theorem checkpoint_split_lengths {α : Type} (seq : List α) (k : Nat) (hk : k �
     (seq.take k).length + (seq.drop k).length = seq.length ∧
     (seq.take k).length = k ∧
     (seq.drop k).length = seq.length - k := by
-  have htake : (seq.take k).length = k := by
-    rw [List.length_take]
-    exact Nat.min_eq_left hk
-  have hdrop : (seq.drop k).length = seq.length - k := List.length_drop
-  omega
+  rw [List.length_take, List.length_drop]; omega
 
 /-- Zero duplicated samples on mid-epoch resume: for any `Nodup` permutation,
     `take k seq` and `drop k seq` are strictly disjoint. -/
 theorem checkpoint_split_disjoint {α : Type} (seq : List α) (k : Nat) (hnd : seq.Nodup) :
     ∀ x, x ∈ seq.take k → x ∉ seq.drop k := by
-  have h1 : (seq.take k ++ seq.drop k).Nodup := by
-    rw [List.take_append_drop]
-    exact hnd
-  rw [List.nodup_append] at h1
-  intro x hpre hpost
-  exact h1.2.2 x hpre x hpost rfl
+  rw [<- List.take_append_drop k seq, List.nodup_append] at hnd
+  exact fun x hpre hpost => hnd.2.2 x hpre x hpost rfl
 
 /-- Zero skipped samples on mid-epoch resume: every `idx < N` appears in `take k seq` or `drop k seq`. -/
 theorem checkpoint_split_complete (seq : List Nat) (N k : Nat) (hp : EpochPerm seq N)
     (idx : Nat) (hidx : idx < N) :
     idx ∈ seq.take k ∨ idx ∈ seq.drop k := by
-  have hmem : idx ∈ seq.take k ++ seq.drop k := by
-    rw [List.take_append_drop]
-    exact hp.2.2 idx hidx
-  exact List.mem_append.mp hmem
+  rw [<- List.mem_append, List.take_append_drop]; exact hp.2.2 idx hidx
 
 /-- Exact single-visit guarantee across mid-epoch resume: every `idx < N` lies in strictly one of
     `pre = take k seq` or `post = drop k seq`. -/
 theorem checkpoint_split_unique_visit (seq : List Nat) (N k : Nat) (hp : EpochPerm seq N)
     (idx : Nat) (hidx : idx < N) :
     (idx ∈ seq.take k ∧ idx ∉ seq.drop k) ∨ (idx ∉ seq.take k ∧ idx ∈ seq.drop k) := by
-  have hdisj := checkpoint_split_disjoint seq k hp.2.1
-  cases checkpoint_split_complete seq N k hp idx hidx with
-  | inl hpre => exact Or.inl ⟨hpre, hdisj idx hpre⟩
-  | inr hpost => exact Or.inr ⟨fun hpre => hdisj idx hpre hpost, hpost⟩
+  have hd := checkpoint_split_disjoint seq k hp.2.1
+  exact (checkpoint_split_complete seq N k hp idx hidx).elim (fun h => .inl (.intro h (hd idx h)))
+    fun h => .inr (.intro (fun h' => hd idx h' h) h)
 
 /-- Raw-permutation prefix before index `cursor * batchSize` (covering all `N` samples,
     i.e. `dropLast = false`). For the live `floor(N/B)` dropped-tail loader in
@@ -3010,11 +2015,8 @@ theorem fisherYates_seek_resume_conservation (h : Nat → Nat → Nat) (N seed c
     post.length = N - min N (cursor * batchSize) ∧
     (∀ idx, idx < N → (idx ∈ pre ∧ idx ∉ post) ∨ (idx ∉ pre ∧ idx ∈ post)) := by
   have hp := fisherYatesShuffle_epoch_perm h N seed
-  refine ⟨List.take_append_drop _ _, ?_, ?_⟩
-  · simp only [seekPost, List.length_drop, hp.1]
-    omega
-  · intro idx hidx
-    exact checkpoint_split_unique_visit (fisherYatesShuffle h N seed) N (cursor * batchSize) hp idx hidx
+  exact .intro (List.take_append_drop _ _) (.intro (by simp only [seekPost, List.length_drop, hp.1]; omega)
+    fun idx hidx => checkpoint_split_unique_visit _ N _ hp idx hidx)
 
 /-! ### Abstract Multi-Worker Stride-Shard Partition Specification
 
@@ -3042,47 +2044,26 @@ theorem shardSliceAux_mem_iff (pos w W : Nat) (seq : List Nat) (x : Nat) :
   | nil =>
     simp [shardSliceAux]
   | cons a tl ih =>
-    unfold shardSliceAux
-    split
-    · rename_i hmod
-      constructor
-      · intro hm
-        cases hm with
-        | head => exact ⟨0, by simp, by simpa using hmod, rfl⟩
-        | tail _ htl =>
-          obtain ⟨i, hi, hm', heq⟩ := (ih (pos + 1)).mp htl
-          refine ⟨i + 1, by simp; omega, ?_, by simpa using heq⟩
-          have hassoc : pos + (i + 1) = pos + 1 + i := by omega
-          rw [hassoc]; exact hm'
-      · intro ⟨i, hi, hm', heq⟩
-        cases i with
-        | zero =>
-          simp at heq
-          subst heq
-          exact List.Mem.head _
-        | succ i =>
-          apply List.Mem.tail
-          apply (ih (pos + 1)).mpr
-          refine ⟨i, by simp at hi; omega, ?_, by simpa using heq⟩
-          have hassoc : pos + 1 + i = pos + (i + 1) := by omega
-          rw [hassoc]; exact hm'
-    · rename_i hne
-      constructor
-      · intro htl
-        obtain ⟨i, hi, hm', heq⟩ := (ih (pos + 1)).mp htl
-        refine ⟨i + 1, by simp; omega, ?_, by simpa using heq⟩
-        have hassoc : pos + (i + 1) = pos + 1 + i := by omega
-        rw [hassoc]; exact hm'
-      · intro ⟨i, hi, hm', heq⟩
-        cases i with
-        | zero =>
-          simp at hm'
-          exact absurd hm' hne
-        | succ i =>
-          apply (ih (pos + 1)).mpr
-          refine ⟨i, by simp at hi; omega, ?_, by simpa using heq⟩
-          have hassoc : pos + 1 + i = pos + (i + 1) := by omega
-          rw [hassoc]; exact hm'
+    have hs : forall i, pos + (i + 1) = pos + 1 + i := fun i => by omega
+    have fwd : List.Mem x (shardSliceAux (pos + 1) w W tl) ->
+        exists i, i < (a :: tl).length /\ (pos + i) % W = w /\ (a :: tl)[i]! = x := fun htl =>
+      ((ih (pos + 1)).mp htl).elim fun i hi =>
+        .intro (i + 1) (.intro (Nat.succ_lt_succ hi.1) (.intro (by rw [hs]; exact hi.2.1) (by simpa using hi.2.2)))
+    have bwd : forall i, i + 1 < (a :: tl).length -> (pos + (i + 1)) % W = w -> (a :: tl)[i + 1]! = x ->
+        List.Mem x (shardSliceAux (pos + 1) w W tl) := fun i h1 h2 h3 =>
+      (ih (pos + 1)).mpr (.intro i (.intro (Nat.lt_of_succ_lt_succ h1)
+        (.intro (by rw [<- hs]; exact h2) (by simpa using h3))))
+    unfold shardSliceAux; split <;> rename_i hmod <;> refine .intro (fun hm => ?_) fun h => h.elim fun i hi => ?_
+    . cases hm
+      . exact .intro 0 (.intro (by simp) (.intro (by simpa using hmod) rfl))
+      . exact fwd (by assumption)
+    . cases i
+      . simp only [List.getElem!_cons_zero] at hi; rw [<- hi.2.2]; exact List.Mem.head _
+      . exact List.Mem.tail _ (bwd _ hi.1 hi.2.1 hi.2.2)
+    . exact fwd hm
+    . cases i
+      . exact absurd (by simpa using hi.2.1) hmod
+      . exact bwd _ hi.1 hi.2.1 hi.2.2
 
 /-- Multi-shard partition disjointness: for `Nodup` epoch permutation `seq` and distinct shards
     `w1 ≠ w2`, no sample appears in both `shardSlice seq w1 W` and `shardSlice seq w2 W`. -/
@@ -3090,15 +2071,11 @@ theorem shard_partition_disjoint (seq : List Nat) (w1 w2 W : Nat)
     (hnd : seq.Nodup) (hne : w1 ≠ w2) (x : Nat)
     (h1 : x ∈ shardSlice seq w1 W) (h2 : x ∈ shardSlice seq w2 W) :
     False := by
-  obtain ⟨i1, hi1, hm1, heq1⟩ := (shardSliceAux_mem_iff 0 w1 W seq x).mp h1
-  obtain ⟨i2, hi2, hm2, heq2⟩ := (shardSliceAux_mem_iff 0 w2 W seq x).mp h2
-  have hget1 : seq[i1]'hi1 = x := by
-    simpa [getElem!_pos seq i1 hi1] using heq1
-  have hget2 : seq[i2]'hi2 = x := by
-    simpa [getElem!_pos seq i2 hi2] using heq2
-  have hiEq : i1 = i2 := nodup_getElem_inj seq hnd i1 i2 hi1 hi2 (hget1.trans hget2.symm)
-  subst hiEq
-  omega
+  have a := (shardSliceAux_mem_iff 0 w1 W seq x).mp h1; have b := (shardSliceAux_mem_iff 0 w2 W seq x).mp h2
+  cases a; cases b; rename_i i1 a i2 b
+  have := nodup_getElem_inj seq hnd i1 i2 a.1 b.1
+    ((getElem!_pos seq i1 a.1).symm.trans (a.2.2.trans (b.2.2.symm.trans (getElem!_pos seq i2 b.1))))
+  subst this; omega
 
 /-- Multi-shard completeness & uniqueness: for `W > 0`, every sample `idx < N` in `EpochPerm seq N`
     belongs to a unique shard `w < W`. -/
@@ -3106,19 +2083,11 @@ theorem shard_partition_unique_owner (seq : List Nat) (N W : Nat)
     (hp : EpochPerm seq N) (hW : 0 < W) (idx : Nat) (hidx : idx < N) :
     ∃ w, w < W ∧ idx ∈ shardSlice seq w W ∧
       ∀ w', idx ∈ shardSlice seq w' W → w' = w := by
-  have hmem : idx ∈ seq := hp.2.2 idx hidx
-  obtain ⟨i, hi, hget⟩ := List.getElem_of_mem hmem
-  refine ⟨i % W, Nat.mod_lt i hW, ?_, ?_⟩
-  · apply (shardSliceAux_mem_iff 0 (i % W) W seq idx).mpr
-    refine ⟨i, hi, by simp, ?_⟩
-    rw [getElem!_pos seq i hi]
-    exact hget
-  · intro w' hw'
-    by_cases hEq : w' = i % W
-    · exact hEq
-    · exact absurd (shard_partition_disjoint seq w' (i % W) W hp.2.1 hEq idx hw'
-        ((shardSliceAux_mem_iff 0 (i % W) W seq idx).mpr ⟨i, hi, by simp, by rw [getElem!_pos seq i hi]; exact hget⟩))
-        (by decide)
+  have hm := List.getElem_of_mem (hp.2.2 idx hidx); cases hm; rename_i i hm; cases hm; rename_i hi hget
+  have hin := (shardSliceAux_mem_iff 0 (i % W) W seq idx).mpr
+    (.intro i (.intro hi (.intro (by simp) (by rw [getElem!_pos seq i hi]; exact hget))))
+  exact .intro (i % W) (.intro (Nat.mod_lt i hW) (.intro hin fun w' hw' =>
+    Decidable.byContradiction fun hne => shard_partition_disjoint seq w' (i % W) W hp.2.1 hne idx hw' hin))
 
 /-- Sum of shard lengths over shards `0..k-1` starting at position `pos`. -/
 def sumShardLengthsAux (pos : Nat) (seq : List Nat) (W : Nat) : Nat → Nat
@@ -3143,64 +2112,35 @@ theorem shard_sum_lengths_eq_total (seq : List Nat) (W : Nat) (hW : 0 < W) :
       sumShardLengthsAux pos xs W k = (xs.zipIdx pos).countP (fun p => decide (p.2 % W < k)) := by
     intro pos xs
     induction xs generalizing pos with
-    | nil =>
-      intro k
-      induction k with
-      | zero => rfl
-      | succ k ih =>
-        simp only [sumShardLengthsAux, shardSliceAux, List.length_nil, Nat.add_zero]
-        exact ih
+    | nil => intro k; induction k <;> simp [sumShardLengthsAux, shardSliceAux, *]
     | cons a tl ih =>
       intro k
       induction k with
       | zero =>
-        have hz : ∀ (ys : List (Nat × Nat)), ys.countP (fun _ => false) = 0 := by
-          intro ys; induction ys with
-          | nil => rfl
-          | cons _ t iht => simp [iht]
-        simp only [sumShardLengthsAux, List.zipIdx_cons, Nat.not_lt_zero, decide_false]
-        exact (hz ((a, pos) :: tl.zipIdx (pos + 1))).symm
+        simp only [sumShardLengthsAux, Nat.not_lt_zero, decide_false]
+        induction List.zipIdx (a :: tl) pos with
+        | nil => rfl
+        | cons _ t iht => rw [List.countP_cons, <- iht]; rfl
       | succ k ihk =>
-        have hrec := ih (pos + 1) (k + 1)
-        have hrec0 := ih (pos + 1) k
-        simp only [sumShardLengthsAux] at hrec ⊢
+        have h1 := ih (pos + 1) (k + 1); have h0 := ih (pos + 1) k
+        simp only [sumShardLengthsAux] at h1 |-
         rw [ihk]
-        simp only [List.zipIdx_cons, List.countP_cons, shardSliceAux]
-        by_cases heq : pos % W = k
-        · simp only [heq, Nat.lt_succ_self, Nat.lt_irrefl, decide_true, decide_false,
-                     ite_true, ite_false, Bool.false_eq_true, List.length_cons]
-          omega
-        · by_cases hlt : pos % W < k
-          · have h1 : decide (pos % W < k + 1) = true := by simp; omega
-            have h2 : decide (pos % W < k) = true := by simp; omega
-            simp only [heq, h1, h2, ite_true, ite_false]
-            omega
-          · have h1 : decide (pos % W < k + 1) = false := by simp; omega
-            have h2 : decide (pos % W < k) = false := by simp; omega
-            simp only [heq, h1, h2, ite_false, Bool.false_eq_true]
-            omega
+        simp only [List.zipIdx_cons, List.countP_cons, shardSliceAux, decide_eq_true_eq]
+        (repeat' split) <;> (try simp only [List.length_cons]) <;> omega
   unfold sumShardLengths
-  rw [haux 0 seq W]
-  have hall : ∀ p ∈ seq.zipIdx 0, decide (p.2 % W < W) = true := by
-    intro p _
-    simp [Nat.mod_lt p.2 hW]
-  rw [List.countP_eq_length.mpr hall, List.length_zipIdx]
+  rw [haux 0 seq W, List.countP_eq_length.mpr fun p _ => by simp [Nat.mod_lt p.2 hW], List.length_zipIdx]
 
 /-- Multi-shard mid-epoch checkpoint conservation: summing `pre + post` across all `W` shards
     with arbitrary per-shard resume cursors `ks : Nat → Nat` equals `N`. -/
 theorem shard_checkpoint_resume_conservation (seq : List Nat) (N W : Nat)
     (hp : EpochPerm seq N) (hW : 0 < W) (ks : Nat → Nat) :
     sumShardSplit seq W ks W = N := by
-  have heq : ∀ m, sumShardSplit seq W ks m = sumShardLengths seq W m := by
-    intro m
+  have heq : forall m, sumShardSplit seq W ks m = sumShardLengths seq W m := fun m => by
     induction m with
     | zero => rfl
     | succ m ih =>
-      simp only [sumShardSplit, sumShardLengths, sumShardLengthsAux, shardSlice] at ih ⊢
-      have hlen : ((shardSliceAux 0 m W seq).take (ks m)).length +
-                  ((shardSliceAux 0 m W seq).drop (ks m)).length =
-                  (shardSliceAux 0 m W seq).length := by
-        rw [← List.length_append, List.take_append_drop]
+      simp only [sumShardSplit, sumShardLengths, sumShardLengthsAux, shardSlice, List.length_take,
+        List.length_drop] at ih |-
       omega
   rw [heq W, shard_sum_lengths_eq_total seq W hW, hp.1]
 
@@ -3208,22 +2148,15 @@ theorem shard_checkpoint_resume_conservation (seq : List Nat) (N W : Nat)
     and `dropLast = false` covers all `N` samples in `ceil(N / B)` batches. -/
 theorem batch_boundary_conservation (N B : Nat) (hB : 0 < B) :
     N = (N / B) * B + N % B ∧ N % B < B ∧ N ≤ ((N + B - 1) / B) * B := by
-  refine ⟨?_, Nat.mod_lt N hB, ?_⟩
-  · have h := Nat.div_add_mod N B
-    rw [Nat.mul_comm] at h
-    omega
-  · have h := Nat.div_add_mod (N + B - 1) B
-    have hm := Nat.mod_lt (N + B - 1) hB
-    rw [Nat.mul_comm] at h
-    omega
+  have := Nat.div_add_mod' N B; have := Nat.div_add_mod' (N + B - 1) B; have := Nat.mod_lt (N + B - 1) hB
+  exact .intro (by omega) (.intro (Nat.mod_lt N hB) (by omega))
 
 /-- Raw-permutation (`dropLast = false`) batch-cursor resume conservation: resuming at batch `b`
     of size `B > 0` leaves `N - min N (b * B)` raw samples. -/
 theorem batch_resume_remaining_samples {α : Type} (seq : List α) (b B : Nat) :
     (seq.drop (b * B)).length = seq.length - min seq.length (b * B) ∧
     (b * B ≤ seq.length → b * B + (seq.drop (b * B)).length = seq.length) := by
-  simp only [List.length_drop]
-  omega
+  simp only [List.length_drop]; omega
 
 /-! ### Live `floor(N/B)` Dropped-Tail Dataloader Conservation (`lib/ml/recsys_dataloader.aln`)
 
@@ -3255,17 +2188,9 @@ theorem emitted_epoch_dropped_tail_partition (perm : List Nat) (B : Nat) (hB : 0
     (emittedEpoch perm B).length = (perm.length / B) * B ∧
     (droppedTail perm B).length = perm.length % B ∧
     (droppedTail perm B).length < B := by
-  have hdiv := Nat.div_add_mod perm.length B
-  rw [Nat.mul_comm] at hdiv
-  have hle : (perm.length / B) * B ≤ perm.length := by omega
-  have hmod : perm.length % B < B := Nat.mod_lt perm.length hB
-  refine ⟨List.take_append_drop _ _, ?_, ?_, ?_⟩
-  · simp only [emittedEpoch, List.length_take]
-    omega
-  · simp only [droppedTail, List.length_drop]
-    omega
-  · simp only [droppedTail, List.length_drop]
-    omega
+  have := Nat.div_add_mod' perm.length B; have := Nat.mod_lt perm.length hB
+  simp only [emittedEpoch, droppedTail, List.length_take, List.length_drop]
+  exact .intro (List.take_append_drop _ _) (.intro (by omega) (.intro (by omega) (by omega)))
 
 /-- At or past EOF (`cursor ≥ num_batches = perm.length / B`), zero emitted samples remain and
     `emittedSeekPre` equals the entire `emittedEpoch`. -/
@@ -3274,10 +2199,8 @@ theorem emitted_epoch_eof_at_num_batches (perm : List Nat) (cursor B : Nat)
     emittedSeekPost perm cursor B = [] ∧
     emittedSeekPre perm cursor B = emittedEpoch perm B := by
   have hlen_le : (emittedEpoch perm B).length ≤ cursor * B := by
-    have hmul : (perm.length / B) * B ≤ cursor * B := Nat.mul_le_mul_right B heof
-    simp only [emittedEpoch, List.length_take]
-    omega
-  exact ⟨List.drop_eq_nil_of_le hlen_le, List.take_of_length_le hlen_le⟩
+    have := Nat.mul_le_mul_right B heof; simp only [emittedEpoch, List.length_take]; omega
+  exact .intro (List.drop_eq_nil_of_le hlen_le) (List.take_of_length_le hlen_le)
 
 /-- Cursor-level emitted conservation and full-epoch conservation:
     `alreadyEmitted ++ remainingEmitted = emittedEpoch`,
@@ -3291,17 +2214,9 @@ theorem emitted_epoch_cursor_conservation (perm : List Nat) (cursor B : Nat) (hB
   have hpart := emitted_epoch_dropped_tail_partition perm B hB
   have hcat : emittedSeekPre perm cursor B ++ emittedSeekPost perm cursor B = emittedEpoch perm B :=
     List.take_append_drop _ _
-  refine ⟨hcat, ?_, ?_⟩
-  · rw [hcat, hpart.1]
-  · simp only [emittedSeekPost, List.length_drop, hpart.2.1]
-    by_cases hle : cursor ≤ perm.length / B
-    · have hmin : min (perm.length / B) cursor = cursor := Nat.min_eq_right hle
-      rw [hmin, Nat.sub_mul]
-    · have hge : perm.length / B ≤ cursor := by omega
-      have hmin : min (perm.length / B) cursor = perm.length / B := Nat.min_eq_left hge
-      have hmul : (perm.length / B) * B ≤ cursor * B := Nat.mul_le_mul_right B hge
-      rw [hmin, Nat.sub_self, Nat.zero_mul]
-      omega
+  refine .intro hcat (.intro (by rw [hcat, hpart.1]) ?_)
+  simp only [emittedSeekPost, List.length_drop, hpart.2.1, <- Nat.sub_mul]
+  congr 1; omega
 
 /-- End-to-end Fisher-Yates dropped-tail dataloader conservation (`lib/ml/recsys_dataloader.aln`):
     for `B > 0`, `alreadyEmitted ++ remainingEmitted ++ tail = seq`, `tail.length = N % B < B`,
@@ -3325,32 +2240,21 @@ theorem fisherYates_dropped_tail_seek_conservation
   have hpart := emitted_epoch_dropped_tail_partition seq B hB
   have hcur := emitted_epoch_cursor_conservation seq cursor B hB
   have hnd_em : (emittedEpoch seq B).Nodup := by
-    have hsplit := hpart.1
     have hnd : seq.Nodup := hp.2.1
-    rw [← hsplit] at hnd
-    exact (List.nodup_append.mp hnd).1
-  have hdisj_et : ∀ x, x ∈ emittedEpoch seq B → x ∉ droppedTail seq B :=
-    checkpoint_split_disjoint seq ((seq.length / B) * B) hp.2.1
-  have hdisj_pr : ∀ x, x ∈ emittedSeekPre seq cursor B → x ∉ emittedSeekPost seq cursor B :=
-    checkpoint_split_disjoint (emittedEpoch seq B) (cursor * B) hnd_em
-  refine ⟨hcur.2.1, by rw [hpart.2.2.1, hp.1], hpart.2.2.2, ?_⟩
-  intro idx hidx
+    rw [<- hpart.1] at hnd; exact (List.nodup_append.mp hnd).1
+  have hdisj_et := checkpoint_split_disjoint seq ((seq.length / B) * B) hp.2.1
+  have hdisj_pr := checkpoint_split_disjoint (emittedEpoch seq B) (cursor * B) hnd_em
+  refine .intro hcur.2.1 (.intro (by rw [hpart.2.2.1, hp.1]) (.intro hpart.2.2.2 fun idx hidx => ?_))
   have hmem : idx ∈ seq := hp.2.2 idx hidx
-  rw [← hpart.1, List.mem_append] at hmem
-  cases hmem with
-  | inl hem =>
-    have hntail : idx ∉ droppedTail seq B := hdisj_et idx hem
-    rw [← hcur.1, List.mem_append] at hem
-    cases hem with
-    | inl hpre => exact Or.inl ⟨hpre, hdisj_pr idx hpre, hntail⟩
-    | inr hpost => exact Or.inr (Or.inl ⟨fun hpre => hdisj_pr idx hpre hpost, hpost, hntail⟩)
-  | inr htail =>
-    have hnem : idx ∉ emittedEpoch seq B := fun hem => hdisj_et idx hem htail
-    have hnpre : idx ∉ emittedSeekPre seq cursor B := fun hpre =>
-      hnem (by rw [← hcur.1, List.mem_append]; exact Or.inl hpre)
-    have hnpost : idx ∉ emittedSeekPost seq cursor B := fun hpost =>
-      hnem (by rw [← hcur.1, List.mem_append]; exact Or.inr hpost)
-    exact Or.inr (Or.inr ⟨hnpre, hnpost, htail⟩)
+  rw [<- hpart.1, List.mem_append] at hmem
+  rcases hmem with hem | htail
+  . have hnt := hdisj_et idx hem
+    rw [<- hcur.1, List.mem_append] at hem
+    exact hem.elim (fun h => .inl (.intro h (.intro (hdisj_pr idx h) hnt)))
+      fun h => .inr (.inl (.intro (fun h' => hdisj_pr idx h' h) (.intro h hnt)))
+  . have hnem : Not (List.Mem idx (emittedEpoch seq B)) := fun hem => hdisj_et idx hem htail
+    exact .inr (.inr (.intro (fun h => hnem (by rw [<- hcur.1]; exact List.mem_append.mpr (.inl h)))
+      (.intro (fun h => hnem (by rw [<- hcur.1]; exact List.mem_append.mpr (.inr h))) htail)))
 
 /-- Concrete EOF example (`N = 5, B = 2, cursor = 2`): `num_batches = 5 / 2 = 2`, so at
     `cursor = 2` zero emitted samples remain (`remaining = []`), `4` samples were emitted, and
@@ -3361,8 +2265,6 @@ theorem emitted_epoch_n5_b2_cursor2_eof_example (perm : List Nat) (hlen : perm.l
     (droppedTail perm 2).length = 1 := by
   have hpart := emitted_epoch_dropped_tail_partition perm 2 (by omega)
   have heof := emitted_epoch_eof_at_num_batches perm 2 2 (by omega)
-  refine ⟨heof.1, ?_, ?_⟩
-  · rw [heof.2, hpart.2.1, hlen]
-  · rw [hpart.2.2.1, hlen]
+  exact .intro heof.1 (.intro (by rw [heof.2, hpart.2.1, hlen]) (by rw [hpart.2.2.1, hlen]))
 
 end AlienML.RecSys

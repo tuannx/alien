@@ -1,0 +1,1505 @@
+;;; lib/os/net_mock.aln -- Deterministic mock AlienNet backend for offline demo & tests (Section 8.3).
+;;;
+;;; Effectful, imports ONLY os.net_abi, os.access, os.net_wasm_port, os.net_core_state,
+;;; os.net_core, os.net_core_ifc, os.net_core_pipe, os.net_access, os.net_url,
+;;; os.net_http1, os.net_flow, os.net_profiles, result.
+;;; ZERO os.net_wasm, os.net_dns, dns, os.fs_store, os.fs_core, os.net_l2l3, os.net_core_t1,
+;;; os.net_virtio, os.net_tls_host, os.net_entropy_*, acr_*.
+;;;
+;;; Implements docs/ALIEN-OS-NETWORKING-DESIGN.md Section 8.3 (and flagship flows 10.1, 10.2):
+;;;   - Virtual hosts with simulated TLS identities (SAN, pins, KEX, K15) and fault injection.
+;;;   - Fixture DNS with strict all-answers zone classification (Section 5.4).
+;;;   - Full S0..S9 + K13 redirect driver over os.net_core_pipe and os.net_http1.
+;;;   - Simulated AlienFS store executing all abi/FsExportCmd variants (FsOwnerLookup, FsPreflight,
+;;;     FsOpen with ONESHOT picker burn, FsChunkCheck, FsRead, FsClose, FsLatch) so full AlienPic
+;;;     F0..F6 photo uploads run end-to-end on mock.
+
+(module os.net_mock
+  (export
+    ;; Fault constants (Section 8.3)
+    MOCK-FAULT-NONE MOCK-FAULT-RESET-PRE-M2 MOCK-FAULT-RESET-POST-M2
+    MOCK-FAULT-TIMEOUT MOCK-FAULT-PROTO MOCK-FAULT-TLS-BAD-SAN
+    MOCK-FAULT-TLS-BAD-PIN MOCK-FAULT-TLS-K15-MISMATCH
+    ;; Virtual host, DNS, simulated AlienFS & state structs
+    MockTlsIdentity make-mocktlsidentity mocktlsidentity-p
+    mocktlsidentity-tls-ver mocktlsidentity-ca-digest mocktlsidentity-san-hosts
+    mocktlsidentity-spki-pin mocktlsidentity-kex-hybrid mocktlsidentity-alpn
+    mocktlsidentity-resumed mocktlsidentity-k15-key-ok
+    MockHttpRoute make-mockhttproute mockhttproute-p
+    mockhttproute-status mockhttproute-headers mockhttproute-body mockhttproute-fault
+    MockVHost make-mockvhost mockvhost-p
+    mockvhost-host mockvhost-port mockvhost-tls mockvhost-routes
+    MockDnsFixture make-mockdnsfixture mockdnsfixture-p
+    mockdnsfixture-addrs mockdnsfixture-ttl mockdnsfixture-nxdomain mockdnsfixture-bad-rcode
+    MockFsObj make-mockfsobj mockfsobj-p
+    mockfsobj-space-id mockfsobj-obj-id mockfsobj-cid mockfsobj-obj-size
+    mockfsobj-obj-cls mockfsobj-obj-owner mockfsobj-origin-foreign mockfsobj-obj-sinks
+    mockfsobj-data mockfsobj-erased
+    MockPickerCap make-mockpickercap mockpickercap-p
+    mockpickercap-slot-id mockpickercap-slot-epoch mockpickercap-owner-dom
+    mockpickercap-owner-gen mockpickercap-space-id mockpickercap-obj-id mockpickercap-cid
+    mockpickercap-cap-kind mockpickercap-cap-flags mockpickercap-cid-pinned
+    mockpickercap-active mockpickercap-burned-by-op
+    MockFsStream make-mockfsstream mockfsstream-p
+    mockfsstream-stream-id mockfsstream-picker-slot mockfsstream-picker-epoch
+    mockfsstream-obj-key mockfsstream-offset mockfsstream-open
+    MockFsState make-mockfsstate mockfsstate-p
+    mockfsstate-objs mockfsstate-pickers mockfsstate-streams
+    mockfsstate-next-stream-id mockfsstate-quarantined
+    MockUploadRecord make-mockuploadrecord mockuploadrecord-p
+    mockuploadrecord-host mockuploadrecord-port mockuploadrecord-method
+    mockuploadrecord-target mockuploadrecord-idem-key mockuploadrecord-body
+    MockRxPending make-mockrxpending mockrxpending-p
+    mockrxpending-handle-gen mockrxpending-conn-id mockrxpending-dom-id
+    mockrxpending-head mockrxpending-body mockrxpending-offset
+    MockNetState make-mocknetstate mocknetstate-p
+    mocknetstate-port mocknetstate-pipe mocknetstate-keys mocknetstate-vhosts
+    mocknetstate-dns mocknetstate-mock-fs mocknetstate-uploads mocknetstate-nonce-seq
+    mocknetstate-rx-pending
+    MockStepResult make-mockstepresult mockstepresult-p
+    mockstepresult-state mockstepresult-outcome mockstepresult-head
+    mockstepresult-bytes mockstepresult-flow-ctx
+    ;; Boot, fixture builders & provenance sync
+    os-net-mock-boot os-net-mock-with-now os-net-mock-sync-fs-prov
+    os-net-mock-add-vhost os-net-mock-add-dns os-net-mock-add-fs-obj
+    os-net-mock-mint-picker os-net-mock-erase-fs-obj os-net-mock-revoke-picker
+    os-net-mock-apply-k13-drain-verdict
+    os-net-mock-exec-fs-cmd
+    ;; Request (S0..S9 + K13), V2 additive requests, Flow-Export (F0..F6), handle ops & demo seeder
+    os-net-mock-request os-net-mock-request-v2 os-net-mock-slot-info
+    os-net-mock-close-retire os-net-mock-retire-sweep os-net-mock-flow-export
+    os-net-mock-poll os-net-mock-recv os-net-mock-close
+    os-net-mock-revoke os-net-mock-quarantine-latch
+    os-net-mock-seed-demo-t2h)
+
+  (import os.net_abi :as abi)
+  (import os.access :as acc-fs)
+  (import os.net_wasm_port :as wp)
+  (import os.net_core_state :as cs)
+  (import os.net_core :as core)
+  (import os.net_core_v2 :as corev2)
+  (import os.net_core_ifc :as ifc)
+  (import os.net_core_pipe :as pipe)
+  (import os.net_access :as acc)
+  (import os.net_url :as url)
+  (import os.net_http1 :as h1)
+  (import os.net_flow :as flow)
+  (import os.net_profiles :as prof)
+  (import result :as res)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants & Data Structures (Section 8.3)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Injected fault code: no fault (normal deterministic response).
+  (def MOCK-FAULT-NONE () -> i64 0)
+  ;; Injected fault code: transport reset before M2 (NetErrReset).
+  (def MOCK-FAULT-RESET-PRE-M2 () -> i64 1)
+  ;; Injected fault code: transport reset after M2 (NetErrIndeterminate).
+  (def MOCK-FAULT-RESET-POST-M2 () -> i64 2)
+  ;; Injected fault code: timeout (ERR_NET_TIMEOUT).
+  (def MOCK-FAULT-TIMEOUT () -> i64 3)
+  ;; Injected fault code: protocol framing error (ERR_NET_PROTO).
+  (def MOCK-FAULT-PROTO () -> i64 4)
+  ;; Injected fault code: TLS SAN mismatch (fails os-net-session-ok).
+  (def MOCK-FAULT-TLS-BAD-SAN () -> i64 5)
+  ;; Injected fault code: TLS SPKI pin mismatch (fails os-net-session-ok).
+  (def MOCK-FAULT-TLS-BAD-PIN () -> i64 6)
+  ;; Injected fault code: K15 CertificateVerify / leaf key mismatch (fails session).
+  (def MOCK-FAULT-TLS-K15-MISMATCH () -> i64 7)
+
+  ;; Simulated TLS identity presented by a mock virtual host (Section 8.3, K15).
+  (struct MockTlsIdentity
+    (tls-ver i64)
+    (ca-digest str)
+    (san-hosts (list str))
+    (spki-pin str)
+    (kex-hybrid bool)
+    (alpn str)
+    (resumed bool)
+    (k15-key-ok bool))
+
+  ;; Simulated HTTP route response or fault injection on a mock virtual host.
+  (struct MockHttpRoute
+    (status i64)
+    (headers (list (pair str str)))
+    (body str)
+    (fault i64))
+
+  ;; Simulated virtual host keyed by "host:port".
+  (struct MockVHost
+    (host str)
+    (port i64)
+    (tls MockTlsIdentity)
+    (routes (map str MockHttpRoute)))
+
+  ;; Fixture DNS entry keyed by canonical lowercase DNS name (Section 8.3).
+  (struct MockDnsFixture
+    (addrs (list str))
+    (ttl i64)
+    (nxdomain bool)
+    (bad-rcode bool))
+
+  ;; Simulated AlienFS object stored in MockFsState for FsExportCmd execution.
+  (struct MockFsObj
+    (space-id i64)
+    (obj-id i64)
+    (cid str)
+    (obj-size i64)
+    (obj-cls i64)
+    (obj-owner i64)
+    (origin-foreign i64)
+    (obj-sinks i64)
+    (data str)
+    (erased bool))
+
+  ;; Simulated files-minted ONESHOT | SCOPED-OBJ picker cap for FLOW export.
+  (struct MockPickerCap
+    (slot-id i64)
+    (slot-epoch i64)
+    (owner-dom i64)
+    (owner-gen i64)
+    (space-id i64)
+    (obj-id i64)
+    (cid str)
+    (cap-kind i64)
+    (cap-flags i64)
+    (cid-pinned i64)
+    (active bool)
+    (burned-by-op i64))
+
+  ;; Active simulated export stream opened by FsOpen.
+  (struct MockFsStream
+    (stream-id i64)
+    (picker-slot i64)
+    (picker-epoch i64)
+    (obj-key str)
+    (offset i64)
+    (open bool))
+
+  ;; Simulated AlienFS store executing all abi/FsExportCmd variants on mock (Section 8.3).
+  (struct MockFsState
+    (objs (map str MockFsObj))
+    (pickers (map i64 MockPickerCap))
+    (streams (map i64 MockFsStream))
+    (next-stream-id i64)
+    (quarantined bool))
+
+  ;; Recorded upload received by a mock virtual host (for test verification).
+  (struct MockUploadRecord
+    (host str)
+    (port i64)
+    (method str)
+    (target str)
+    (idem-key str)
+    (body str))
+
+  ;; Remaining un-published response body queued for backpressure-driven chunk pumping on recv.
+  (struct MockRxPending
+    (handle-gen i64)
+    (conn-id i64)
+    (dom-id i64)
+    (head abi/NetResponseHead)
+    (body str)
+    (offset i64))
+
+  ;; Authoritative deterministic mock backend state.
+  (struct MockNetState
+    (port wp/WasmPortState)
+    (pipe pipe/NetPipeState)
+    (keys flow/FlowKeyTable)
+    (vhosts (map str MockVHost))
+    (dns (map str MockDnsFixture))
+    (mock-fs MockFsState)
+    (uploads (list MockUploadRecord))
+    (nonce-seq i64)
+    (rx-pending (map i64 MockRxPending)))
+
+  ;; Uniform return bundle of mock backend operations.
+  (struct MockStepResult
+    (state MockNetState)
+    (outcome abi/NetOutcome)
+    (head (? abi/NetResponseHead))
+    (bytes str)
+    (flow-ctx (? flow/FlowCtx)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Boot, Fixture Builders, Provenance Sync & Simulated AlienFS Executor
+  ;; ---------------------------------------------------------------------------
+
+  ;; Convert boolean to 0/1 scalar.
+  (def- b01 ((b bool)) -> i64 (if b 1 0))
+
+  ;; Build composite key "host:port" for virtual host lookup.
+  (def- vhost-key ((host str) (port i64)) -> str
+    (cat host ":" (str port)))
+
+  ;; Build composite key "METHOD target" for virtual host route lookup.
+  (def- route-key ((method str) (target str)) -> str
+    (cat method " " target))
+
+  ;; Build composite key "space-id:obj-id" for simulated AlienFS object lookup.
+  (def- fs-obj-key ((space-id i64) (obj-id i64)) -> str
+    (cat (str space-id) ":" (str obj-id)))
+
+  ;; Boot deterministic mock backend from any validated AOSN1 policy (Section 8.3).
+  ;; Treats policy's CA digest as opaque simulated CA identity (no host CA bundle check).
+  (def os-net-mock-boot ((boot-id i64) (now-ms i64) (pol prof/NetPolicy)
+                         (fs-st wp/WasmFsState) (dma-doms (list i64))
+                         (alias-doms (list i64)) (prereqs cs/NetBootPrereqs))
+      -> (res/Result MockNetState str)
+    (match (prof/os-net-policy-validate pol)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _)
+       (match (cs/net-broker-boot boot-id now-ms pol dma-doms alias-doms prereqs)
+         ((res/Err e) (res/Err e))
+         ((res/Ok broker)
+          (match (wp/os-net-wasm-port-new broker fs-st t)
+            ((res/Err e) (res/Err e))
+            ((res/Ok port)
+             (let* ((br-rec (wp/wasmportstate-broker port))
+                    (q (core/net-quarantined-p br-rec))
+                    (p (pipe/net-pipe-new br-rec nil))
+                    (mfs (make-mockfsstate (map) (map) (map) 1 q)))
+               (res/Ok (make-mocknetstate port p (flow/flow-key-table-new)
+                                          (map) (map) mfs nil 1 (map)))))))))))
+
+  ;; Update NetPipeState and synchronize its broker back into WasmPortState and NetPipeState.
+  (def- with-pipe ((ms MockNetState) (p pipe/NetPipeState)) -> MockNetState
+    (let* ((port1 (wp/os-net-wasm-port-with-broker (mocknetstate-port ms) (pipe/netpipestate-broker p)))
+           (p1 (pipe/net-pipe-with-broker p (wp/wasmportstate-broker port1)))
+           (mfs0 (mocknetstate-mock-fs ms))
+           (mfs1 (if (and (core/net-quarantined-p (wp/wasmportstate-broker port1))
+                          (not (mockfsstate-quarantined mfs0)))
+                   (make-mockfsstate (mockfsstate-objs mfs0) (mockfsstate-pickers mfs0)
+                                     (mockfsstate-streams mfs0) (mockfsstate-next-stream-id mfs0) t)
+                   mfs0)))
+      (make-mocknetstate port1 p1 (mocknetstate-keys ms) (mocknetstate-vhosts ms)
+                         (mocknetstate-dns ms) mfs1
+                         (mocknetstate-uploads ms) (mocknetstate-nonce-seq ms)
+                         (mocknetstate-rx-pending ms))))
+
+  ;; Update WasmPortState and synchronize its broker back into NetPipeState.
+  (def- with-port ((ms MockNetState) (port wp/WasmPortState)) -> MockNetState
+    (let ((p1 (pipe/net-pipe-with-broker (mocknetstate-pipe ms) (wp/wasmportstate-broker port))))
+      (make-mocknetstate port p1 (mocknetstate-keys ms) (mocknetstate-vhosts ms)
+                         (mocknetstate-dns ms) (mocknetstate-mock-fs ms)
+                         (mocknetstate-uploads ms) (mocknetstate-nonce-seq ms)
+                         (mocknetstate-rx-pending ms))))
+
+  ;; Update FlowKeyTable inside MockNetState.
+  (def- with-keys ((ms MockNetState) (kt flow/FlowKeyTable)) -> MockNetState
+    (make-mocknetstate (mocknetstate-port ms) (mocknetstate-pipe ms) kt
+                       (mocknetstate-vhosts ms) (mocknetstate-dns ms)
+                       (mocknetstate-mock-fs ms) (mocknetstate-uploads ms)
+                       (mocknetstate-nonce-seq ms) (mocknetstate-rx-pending ms)))
+
+  ;; Update MockFsState inside MockNetState.
+  (def- with-mock-fs ((ms MockNetState) (mfs MockFsState)) -> MockNetState
+    (make-mocknetstate (mocknetstate-port ms) (mocknetstate-pipe ms) (mocknetstate-keys ms)
+                       (mocknetstate-vhosts ms) (mocknetstate-dns ms) mfs
+                       (mocknetstate-uploads ms) (mocknetstate-nonce-seq ms)
+                       (mocknetstate-rx-pending ms)))
+
+  ;; Update pending backpressure RX stream map inside MockNetState.
+  (def- with-rx-pending ((ms MockNetState) (rxp (map i64 MockRxPending))) -> MockNetState
+    (make-mocknetstate (mocknetstate-port ms) (mocknetstate-pipe ms) (mocknetstate-keys ms)
+                       (mocknetstate-vhosts ms) (mocknetstate-dns ms) (mocknetstate-mock-fs ms)
+                       (mocknetstate-uploads ms) (mocknetstate-nonce-seq ms) rxp))
+
+  ;; Advance monotonic boot-relative now_ms on MockNetState.
+  (def os-net-mock-with-now ((ms MockNetState) (now-ms i64)) -> MockNetState
+    (with-pipe ms (pipe/net-pipe-with-now (mocknetstate-pipe ms) now-ms)))
+
+  ;; Monotonically synchronize one domain's provenance between broker and AlienFS (Section 4.5).
+  ;; Never lowers AlienFS DomainState provenance.
+  (def os-net-mock-sync-fs-prov ((ms MockNetState) (dom-id i64)) -> MockNetState
+    (with-port ms (wp/os-net-wasm-port-sync-fs-prov (mocknetstate-port ms) dom-id)))
+
+  ;; Reconcile quarantine monotonically across WasmFsState, NetBrokerState, and MockFsState.
+  (def- mock-check-fs-quarantine ((ms MockNetState)) -> MockNetState
+    (let* ((p (mocknetstate-port ms))
+           (fs-q (wp/os-net-wasm-fs-quarantined-p (wp/wasmportstate-fs p)))
+           (br-q (core/net-quarantined-p (wp/wasmportstate-broker p)))
+           (mfs-q (mockfsstate-quarantined (mocknetstate-mock-fs ms))))
+      (if (and (or fs-q br-q mfs-q) (not (and fs-q br-q mfs-q)))
+        (os-net-mock-quarantine-latch ms "fs_quarantine_propagated")
+        ms)))
+
+  ;; Pull AlienFS DomainState provenance monotonically into NetPrincipal and verify sink 16
+  ;; before egress (Sections 4.5, 8.3). Fails closed if dom-id is absent or lacks sink 16.
+  (def- mock-pull-fs-prov ((ms MockNetState) (dom-id i64)) -> (res/Result MockNetState str)
+    (match (wp/os-net-wasm-port-join-fs-prov (mocknetstate-port ms) dom-id)
+      ((res/Err e) (res/Err e))
+      ((res/Ok p1)
+       (let ((np (get (cs/netbrokerstate-principals (wp/wasmportstate-broker p1)) dom-id)))
+         (if (fx= (fxand (cs/netprincipal-sinks-ceil np) 16) 16)
+           (res/Ok (with-port ms p1))
+           (res/Err "ERR_RIGHTS"))))))
+
+  ;; Register or replace a virtual host in MockNetState.
+  (def os-net-mock-add-vhost ((ms MockNetState) (vh MockVHost)) -> MockNetState
+    (let ((m (put (mocknetstate-vhosts ms)
+                  (vhost-key (mockvhost-host vh) (mockvhost-port vh)) vh)))
+      (make-mocknetstate (mocknetstate-port ms) (mocknetstate-pipe ms) (mocknetstate-keys ms)
+                         m (mocknetstate-dns ms) (mocknetstate-mock-fs ms)
+                         (mocknetstate-uploads ms) (mocknetstate-nonce-seq ms)
+                         (mocknetstate-rx-pending ms))))
+
+  ;; Register or replace a fixture DNS answer in MockNetState.
+  (def os-net-mock-add-dns ((ms MockNetState) (qname str) (fix MockDnsFixture)) -> MockNetState
+    (let ((m (put (mocknetstate-dns ms) qname fix)))
+      (make-mocknetstate (mocknetstate-port ms) (mocknetstate-pipe ms) (mocknetstate-keys ms)
+                         (mocknetstate-vhosts ms) m (mocknetstate-mock-fs ms)
+                         (mocknetstate-uploads ms) (mocknetstate-nonce-seq ms)
+                         (mocknetstate-rx-pending ms))))
+
+  ;; Add a simulated AlienFS object to MockFsState.
+  (def os-net-mock-add-fs-obj ((ms MockNetState) (obj MockFsObj)) -> MockNetState
+    (let* ((mfs (mocknetstate-mock-fs ms))
+           (k (fs-obj-key (mockfsobj-space-id obj) (mockfsobj-obj-id obj)))
+           (mfs1 (make-mockfsstate (put (mockfsstate-objs mfs) k obj)
+                                   (mockfsstate-pickers mfs) (mockfsstate-streams mfs)
+                                   (mockfsstate-next-stream-id mfs) (mockfsstate-quarantined mfs))))
+      (with-mock-fs ms mfs1)))
+
+  ;; Mint a simulated files picker ObjectCap in MockFsState.
+  (def os-net-mock-mint-picker ((ms MockNetState) (cap MockPickerCap)) -> MockNetState
+    (let* ((mfs (mocknetstate-mock-fs ms))
+           (mfs1 (make-mockfsstate (mockfsstate-objs mfs)
+                                   (put (mockfsstate-pickers mfs) (mockpickercap-slot-id cap) cap)
+                                   (mockfsstate-streams mfs)
+                                   (mockfsstate-next-stream-id mfs) (mockfsstate-quarantined mfs))))
+      (with-mock-fs ms mfs1)))
+
+  ;; Mark a simulated AlienFS object erased (for F2/F5b erasure race tests).
+  (def os-net-mock-erase-fs-obj ((ms MockNetState) (space-id i64) (obj-id i64)) -> MockNetState
+    (let* ((mfs (mocknetstate-mock-fs ms))
+           (k (fs-obj-key space-id obj-id)))
+      (if (not (has (mockfsstate-objs mfs) k))
+        ms
+        (let* ((o (get (mockfsstate-objs mfs) k))
+               (o1 (make-mockfsobj (mockfsobj-space-id o) (mockfsobj-obj-id o)
+                                   (mockfsobj-cid o) (mockfsobj-obj-size o)
+                                   (mockfsobj-obj-cls o) (mockfsobj-obj-owner o)
+                                   (mockfsobj-origin-foreign o) (mockfsobj-obj-sinks o)
+                                   (mockfsobj-data o) t))
+               (mfs1 (make-mockfsstate (put (mockfsstate-objs mfs) k o1)
+                                       (mockfsstate-pickers mfs) (mockfsstate-streams mfs)
+                                       (mockfsstate-next-stream-id mfs) (mockfsstate-quarantined mfs))))
+          (with-mock-fs ms mfs1)))))
+
+  ;; Revoke a simulated picker ObjectCap by bumping its slot-epoch and clearing active.
+  (def os-net-mock-revoke-picker ((ms MockNetState) (slot-id i64)) -> MockNetState
+    (let ((mfs (mocknetstate-mock-fs ms)))
+      (if (not (has (mockfsstate-pickers mfs) slot-id))
+        ms
+        (let* ((c (get (mockfsstate-pickers mfs) slot-id))
+               (c1 (make-mockpickercap (mockpickercap-slot-id c)
+                                       (fx+ (mockpickercap-slot-epoch c) 1)
+                                       (mockpickercap-owner-dom c) (mockpickercap-owner-gen c)
+                                       (mockpickercap-space-id c) (mockpickercap-obj-id c)
+                                       (mockpickercap-cid c) (mockpickercap-cap-kind c)
+                                       (mockpickercap-cap-flags c) (mockpickercap-cid-pinned c)
+                                       nil (mockpickercap-burned-by-op c)))
+               (mfs1 (make-mockfsstate (mockfsstate-objs mfs)
+                                       (put (mockfsstate-pickers mfs) slot-id c1)
+                                       (mockfsstate-streams mfs)
+                                       (mockfsstate-next-stream-id mfs) (mockfsstate-quarantined mfs))))
+          (with-mock-fs ms mfs1)))))
+
+  ;; True iff either MockFsState or the backing AlienFS WasmFsState is quarantined.
+  (def- mock-fs-quarantined-p ((ms MockNetState)) -> bool
+    (or (mockfsstate-quarantined (mocknetstate-mock-fs ms))
+        (wp/os-net-wasm-fs-quarantined-p (wp/wasmportstate-fs (mocknetstate-port ms)))))
+
+  ;; Execute FsOwnerLookup against MockFsState, requiring current boot-id (Sections 4.4, 8.3).
+  (def- exec-fs-owner-lookup ((ms MockNetState) (boot-id i64) (caller-dom i64) (caller-gen i64)
+                              (picker-slot i64)) -> (pair MockNetState abi/FsExportResult)
+    (let ((mfs (mocknetstate-mock-fs ms))
+          (cur-boot (cs/netbrokerstate-boot-id (wp/wasmportstate-broker (mocknetstate-port ms)))))
+      (if (or (not (fx= boot-id cur-boot))
+              (mock-fs-quarantined-p ms)
+              (not (has (mockfsstate-pickers mfs) picker-slot)))
+        (cons ms (abi/FsOwned nil 0))
+        (let ((c (get (mockfsstate-pickers mfs) picker-slot)))
+          (if (and (fx= (mockpickercap-owner-dom c) caller-dom)
+                   (fx= (mockpickercap-owner-gen c) caller-gen))
+            (cons ms (abi/FsOwned t (mockpickercap-space-id c)))
+            (cons ms (abi/FsOwned nil 0)))))))
+
+  ;; Execute FsPreflight against MockFsState (Sections 4.4, 8.3).
+  (def- exec-fs-preflight ((ms MockNetState) (picker-slot i64) (picker-epoch i64)
+                           (req-sink i64)) -> (pair MockNetState abi/FsExportResult)
+    (let ((mfs (mocknetstate-mock-fs ms)))
+      (if (or (mock-fs-quarantined-p ms) (not (has (mockfsstate-pickers mfs) picker-slot)))
+        (cons ms (abi/FsPreflightDenied))
+        (let* ((c (get (mockfsstate-pickers mfs) picker-slot))
+               (ok (fs-obj-key (mockpickercap-space-id c) (mockpickercap-obj-id c))))
+          (if (or (not (mockpickercap-active c))
+                  (fx> (mockpickercap-burned-by-op c) 0)
+                  (not (fx= (mockpickercap-slot-epoch c) picker-epoch))
+                  (not (has (mockfsstate-objs mfs) ok)))
+            (cons ms (abi/FsPreflightDenied))
+            (let ((o (get (mockfsstate-objs mfs) ok)))
+              (if (or (mockfsobj-erased o)
+                      (not (fx= (fxand (mockfsobj-obj-sinks o) req-sink) req-sink)))
+                (cons ms (abi/FsPreflightDenied))
+                (cons ms (abi/FsPreflightOk
+                           (abi/make-flowpreflight
+                             (mockfsobj-space-id o) (mockfsobj-obj-id o)
+                             (mockfsobj-obj-cls o) (mockfsobj-origin-foreign o)
+                             (mockfsobj-obj-sinks o) (mockfsobj-obj-owner o)
+                             (mockfsobj-obj-size o) (mockfsobj-cid o)
+                             (mockpickercap-cap-kind c) (mockpickercap-cap-flags c)
+                             (mockpickercap-cid-pinned c)))))))))))
+
+  ;; Execute FsOpen against MockFsState, burning the ONESHOT picker cap (Sections 4.4, 8.3).
+  (def- exec-fs-open ((ms MockNetState) (op-id i64) (picker-slot i64) (picker-epoch i64)
+                      (req-sink i64) (expected abi/FlowPreflight)) -> (pair MockNetState abi/FsExportResult)
+    (let ((mfs (mocknetstate-mock-fs ms)))
+      (if (or (mock-fs-quarantined-p ms) (not (has (mockfsstate-pickers mfs) picker-slot)))
+        (cons ms (abi/FsOpenFailed "flow_refused"))
+        (let* ((c (get (mockfsstate-pickers mfs) picker-slot))
+               (ok (fs-obj-key (mockpickercap-space-id c) (mockpickercap-obj-id c))))
+          (if (or (not (mockpickercap-active c))
+                  (fx> (mockpickercap-burned-by-op c) 0)
+                  (not (fx= (mockpickercap-slot-epoch c) picker-epoch))
+                  (not (has (mockfsstate-objs mfs) ok)))
+            (cons ms (abi/FsOpenFailed "flow_refused"))
+            (let ((o (get (mockfsstate-objs mfs) ok)))
+              (if (or (mockfsobj-erased o)
+                      (not (equal (mockfsobj-cid o) (abi/flowpreflight-cid expected)))
+                      (not (fx= (mockfsobj-obj-size o) (abi/flowpreflight-obj-size expected)))
+                      (not (fx= (fxand (mockfsobj-obj-sinks o) req-sink) req-sink)))
+                (cons ms (abi/FsOpenFailed "flow_refused"))
+                (let* ((c1 (make-mockpickercap
+                             (mockpickercap-slot-id c) (mockpickercap-slot-epoch c)
+                             (mockpickercap-owner-dom c) (mockpickercap-owner-gen c)
+                             (mockpickercap-space-id c) (mockpickercap-obj-id c)
+                             (mockpickercap-cid c) (mockpickercap-cap-kind c)
+                             (mockpickercap-cap-flags c) (mockpickercap-cid-pinned c)
+                             nil op-id))
+                       (sid (mockfsstate-next-stream-id mfs))
+                       (st (make-mockfsstream sid picker-slot picker-epoch ok 0 t))
+                       (mfs1 (make-mockfsstate
+                               (mockfsstate-objs mfs)
+                               (put (mockfsstate-pickers mfs) picker-slot c1)
+                               (put (mockfsstate-streams mfs) sid st)
+                               (fx+ sid 1) (mockfsstate-quarantined mfs))))
+                  (cons (with-mock-fs ms mfs1)
+                        (abi/FsOpened sid (mockfsobj-cid o) (mockfsobj-obj-size o)
+                                      (mockfsobj-obj-cls o) (mockfsobj-obj-owner o)
+                                      (mockfsobj-origin-foreign o) (mockfsobj-obj-sinks o)))))))))))
+
+  ;; Execute FsChunkCheck against MockFsState (Sections 4.4, 8.3).
+  (def- exec-fs-chunk-check ((ms MockNetState) (stream-id i64)) -> (pair MockNetState abi/FsExportResult)
+    (let ((mfs (mocknetstate-mock-fs ms)))
+      (if (or (mock-fs-quarantined-p ms) (not (has (mockfsstate-streams mfs) stream-id)))
+        (cons ms (abi/FsChunkDenied "ERR_REVOKED"))
+        (let* ((st (get (mockfsstate-streams mfs) stream-id))
+               (pslot (mockfsstream-picker-slot st))
+               (okey (mockfsstream-obj-key st)))
+          (if (or (not (mockfsstream-open st))
+                  (not (has (mockfsstate-pickers mfs) pslot))
+                  (not (has (mockfsstate-objs mfs) okey)))
+            (cons ms (abi/FsChunkDenied "ERR_REVOKED"))
+            (let ((c (get (mockfsstate-pickers mfs) pslot))
+                  (o (get (mockfsstate-objs mfs) okey)))
+              (if (or (mockfsobj-erased o)
+                      (not (fx= (mockpickercap-slot-epoch c) (mockfsstream-picker-epoch st))))
+                (cons ms (abi/FsChunkDenied "ERR_REVOKED"))
+                (cons ms (abi/FsChunkOk)))))))))
+
+  ;; Execute FsRead against MockFsState (Sections 4.4, 8.3).
+  (def- exec-fs-read ((ms MockNetState) (stream-id i64)
+                      (max-bytes i64)) -> (pair MockNetState abi/FsExportResult)
+    (let ((mfs (mocknetstate-mock-fs ms)))
+      (if (or (mock-fs-quarantined-p ms) (not (has (mockfsstate-streams mfs) stream-id)))
+        (cons ms (abi/FsFailed "ERR_REVOKED"))
+        (let* ((st (get (mockfsstate-streams mfs) stream-id))
+               (okey (mockfsstream-obj-key st)))
+          (if (or (not (mockfsstream-open st)) (not (has (mockfsstate-objs mfs) okey)))
+            (cons ms (abi/FsFailed "ERR_REVOKED"))
+            (let* ((o (get (mockfsstate-objs mfs) okey))
+                   (dat (mockfsobj-data o))
+                   (off (mockfsstream-offset st))
+                   (tot (len dat)))
+              (cond
+                ((mockfsobj-erased o) (cons ms (abi/FsFailed "ERR_REVOKED")))
+                ((fx>= off tot) (cons ms (abi/FsEnd)))
+                (t
+                 (let* ((rem (fx- tot off))
+                        (take (if (fx< rem max-bytes) rem max-bytes))
+                        (chunk (sub dat off (fx+ off take)))
+                        (st1 (make-mockfsstream stream-id (mockfsstream-picker-slot st)
+                                                (mockfsstream-picker-epoch st) okey
+                                                (fx+ off take) t))
+                        (mfs1 (make-mockfsstate (mockfsstate-objs mfs) (mockfsstate-pickers mfs)
+                                                (put (mockfsstate-streams mfs) stream-id st1)
+                                                (mockfsstate-next-stream-id mfs)
+                                                (mockfsstate-quarantined mfs))))
+                   (cons (with-mock-fs ms mfs1) (abi/FsChunk chunk)))))))))))
+
+  ;; Execute FsClose against MockFsState (Sections 4.4, 8.3).
+  (def- exec-fs-close ((ms MockNetState) (stream-id i64)) -> (pair MockNetState abi/FsExportResult)
+    (let ((mfs (mocknetstate-mock-fs ms)))
+      (if (not (has (mockfsstate-streams mfs) stream-id))
+        (cons ms (abi/FsClosed))
+        (let* ((st (get (mockfsstate-streams mfs) stream-id))
+               (st1 (make-mockfsstream stream-id (mockfsstream-picker-slot st)
+                                       (mockfsstream-picker-epoch st)
+                                       (mockfsstream-obj-key st) (mockfsstream-offset st) nil))
+               (mfs1 (make-mockfsstate (mockfsstate-objs mfs) (mockfsstate-pickers mfs)
+                                       (put (mockfsstate-streams mfs) stream-id st1)
+                                       (mockfsstate-next-stream-id mfs)
+                                       (mockfsstate-quarantined mfs))))
+          (cons (with-mock-fs ms mfs1) (abi/FsClosed))))))
+
+  ;; Execute FsLatch against MockFsState and WasmPortState (Sections 4.4, 4.7, 8.3).
+  (def- exec-fs-latch ((ms MockNetState)) -> (pair MockNetState abi/FsExportResult)
+    (let* ((mfs (mocknetstate-mock-fs ms))
+           (won (not (mock-fs-quarantined-p ms)))
+           (ms1 (os-net-mock-quarantine-latch ms "fs_latch")))
+      (cons ms1 (abi/FsLatched won))))
+
+  ;; Execute one abi/FsExportCmd against MockFsState (thin dispatcher, Sections 4.4, 8.3).
+  (def os-net-mock-exec-fs-cmd ((ms MockNetState) (cmd abi/FsExportCmd))
+      -> (pair MockNetState abi/FsExportResult)
+    (match cmd
+      ((abi/FsOwnerLookup boot-id caller-dom caller-gen picker-slot)
+       (exec-fs-owner-lookup ms boot-id caller-dom caller-gen picker-slot))
+      ((abi/FsPreflight _op _ogen picker-slot picker-epoch req-sink)
+       (exec-fs-preflight ms picker-slot picker-epoch req-sink))
+      ((abi/FsOpen op-id _ogen picker-slot picker-epoch req-sink expected)
+       (exec-fs-open ms op-id picker-slot picker-epoch req-sink expected))
+      ((abi/FsChunkCheck _op _ogen stream-id)
+       (exec-fs-chunk-check ms stream-id))
+      ((abi/FsRead _op _ogen stream-id max-bytes)
+       (exec-fs-read ms stream-id max-bytes))
+      ((abi/FsClose _op _ogen stream-id)
+       (exec-fs-close ms stream-id))
+      ((abi/FsLatch _op _ogen)
+       (exec-fs-latch ms))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Fixture DNS (S1..S3), Simulated TLS Identity & S0..S9 + K13 Request Driver
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build a MockStepResult with no head, bytes, or FlowCtx.
+  (def- step-res ((ms MockNetState) (out abi/NetOutcome)) -> MockStepResult
+    (make-mockstepresult ms out nil "" nil))
+
+  ;; True iff string x is in xs.
+  (def- str-mem-p ((x str) (xs (list str))) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal x (car xs)) t)
+      (t (str-mem-p x (cdr xs)))))
+
+  ;; Find pin set pins by pin-set-id in the booted policy.
+  (def- find-pins-loop ((ps (list prof/NetPinSet)) (pid i64)) -> (list str)
+    (cond
+      ((null ps) nil)
+      ((fx= (prof/netpinset-pin-set-id (car ps)) pid) (prof/netpinset-pins (car ps)))
+      (t (find-pins-loop (cdr ps) pid))))
+
+  ;; Convert dotted IPv4 strings from a MockDnsFixture into 4-byte raw IPv4 strings.
+  (def- parse-fixture-addrs ((ss (list str)) (acc-b (list str))) -> (res/Result (list str) str)
+    (if (null ss)
+      (res/Ok (reverse acc-b))
+      (match (url/os-net-ipv4-to-bytes (car ss))
+        ((res/Err _) (res/Err "ERR_NET_PROTO"))
+        ((res/Ok raw4)
+         (parse-fixture-addrs (cdr ss) (cons raw4 acc-b))))))
+
+  ;; Validate fixture DNS answers via strict all-answers classification (Section 5.4) and run
+  ;; S1 + S3 speculative/gated commit on NetPipeState.
+  (def- mock-resolve-host ((ms MockNetState) (op-id i64) (raw-url str)) -> (res/Result (pair MockNetState (pair pipe/RouteChoice (? pipe/DnsSourceTicket))) str)
+    (let* ((p0 (mocknetstate-pipe ms))
+           (s1 (pipe/net-s1-name-gate p0 op-id raw-url)))
+      (if (not (pipe/piperesult-ok s1))
+        (res/Err (pipe/piperesult-code s1))
+        (match (url/os-net-url-parse raw-url)
+          ((res/Err e) (res/Err (cs/net-url-err-code e)))
+          ((res/Ok pu)
+            (let* ((p1 (pipe/piperesult-pipe s1))
+                   (host (url/parsedurl-host pu))
+                   (st1 (pipe/netpipestate-broker p1))
+                   (now (cs/netbrokerstate-now-ms st1)))
+              (cond
+                ((url/parsedurl-host-ip pu)
+                 (match (url/os-net-ipv4-to-bytes host)
+                   ((res/Err _) (res/Err "ERR_RIGHTS"))
+                   ((res/Ok raw4)
+                    (let* ((spec (pipe/net-s3-speculative p1 op-id (list raw4) nil nil 0))
+                           (gc (pipe/net-s3-gated-commit p1 op-id spec)))
+                      (if (or (not (pipe/s3specresult-ok spec)) (not (pipe/piperesult-ok gc)))
+                        (res/Err (if (not (pipe/s3specresult-ok spec))
+                                   (pipe/s3specresult-code spec) (pipe/piperesult-code gc)))
+                        (let ((rt (pipe/s3specresult-route spec)))
+                          (if (null rt) (res/Err "ERR_RIGHTS")
+                            (res/Ok (cons (with-pipe ms (pipe/piperesult-pipe gc))
+                                          (cons rt nil))))))))))
+                ((not (has (mocknetstate-dns ms) host))
+                 (res/Err "ERR_ENOENT"))
+                (t
+                 (let ((fix (get (mocknetstate-dns ms) host)))
+                   (cond
+                     ((mockdnsfixture-bad-rcode fix) (res/Err "ERR_NET_PROTO"))
+                     ((or (mockdnsfixture-nxdomain fix) (null (mockdnsfixture-addrs fix)))
+                      (res/Err "ERR_ENOENT"))
+                     (t
+                      (match (parse-fixture-addrs (mockdnsfixture-addrs fix) nil)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok raw-addrs)
+                         (let* ((op (get (cs/netbrokerstate-ops st1) op-id))
+                                (slot (get (cs/netbrokerstate-slots st1) (cs/oprecord-slot-id op)))
+                                (rid (pipe/piperesult-res-id s1))
+                                (rmap (cs/netbrokerstate-resolves st1))
+                                (q-net-ep (if (and (fx> rid 0) (has rmap rid))
+                                            (cs/resolverecord-query-net-ep (get rmap rid))
+                                            (cs/netbrokerstate-net-epoch st1)))
+                                (raw-ttl (mockdnsfixture-ttl fix))
+                                (norm-ttl (if (or (fx< raw-ttl 0) (fx>= raw-ttl 2147483648)) 0 raw-ttl))
+                                (exp-ms (pipe/os-net-dns-capped-expiry-ms now norm-ttl))
+                                (is-zero (fx<= norm-ttl 0))
+                                (tkt-op (if is-zero op-id 0))
+                                (tkt-hop (if is-zero (pipe/pipe-op-hop-seq p1 op-id) 0))
+                                (tkt-s3 (if is-zero (if (fx> rid 0) rid 1) 0))
+                                (tkt (pipe/make-dnssourceticket
+                                       (pipe/DNS-SRC-DOH) (cs/netcaprecord-resolver-id slot)
+                                       0 1 q-net-ep exp-ms tkt-op tkt-hop tkt-s3))
+                                (spec (pipe/net-s3-speculative p1 op-id raw-addrs tkt nil exp-ms))
+                                (gc (pipe/net-s3-gated-commit p1 op-id spec)))
+                           (if (or (not (pipe/s3specresult-ok spec)) (not (pipe/piperesult-ok gc)))
+                             (res/Err (if (not (pipe/s3specresult-ok spec))
+                                        (pipe/s3specresult-code spec) (pipe/piperesult-code gc)))
+                             (let ((rt (pipe/s3specresult-route spec)))
+                               (if (null rt) (res/Err "ERR_RIGHTS")
+                                 (let ((p2 (if (fx> rid 0)
+                                             (pipe/net-pipe-retire-resolve (pipe/piperesult-pipe gc) rid)
+                                             (pipe/piperesult-pipe gc))))
+                                   (res/Ok (cons (with-pipe ms p2)
+                                                 (cons rt tkt)))))))))))))))))))))
+
+  ;; Evaluate simulated TLS identity against slot's policy via os-net-session-ok and K15 (Section 8.3).
+  (def- mock-check-tls-session ((pol prof/NetPolicy) (slot cs/NetCapRecord) (pu url/ParsedUrl)
+                                 (vh MockVHost) (fault i64)) -> (res/Result bool str)
+    (let* ((tls-mode (cs/netcaprecord-tls-mode slot))
+           (id (mockvhost-tls vh))
+           (host (url/parsedurl-host pu))
+           (ca-ok (equal (mocktlsidentity-ca-digest id) (prof/netpolicy-ca-bundle-digest pol)))
+           (san-ok (and (not (fx= fault (MOCK-FAULT-TLS-BAD-SAN)))
+                        (str-mem-p host (mocktlsidentity-san-hosts id))))
+           (pins (find-pins-loop (prof/netpolicy-pinsets pol) (cs/netcaprecord-pin-set-id slot)))
+           (pin-ok (and (not (fx= fault (MOCK-FAULT-TLS-BAD-PIN)))
+                        (str-mem-p (mocktlsidentity-spki-pin id) pins)))
+           (k15-ok (and (mocktlsidentity-k15-key-ok id)
+                        (not (fx= fault (MOCK-FAULT-TLS-K15-MISMATCH)))))
+           (alpn-ok (equal (mocktlsidentity-alpn id) "http/1.1"))
+           (sess-ok (acc/os-net-session-ok
+                      tls-mode (url/parsedurl-scheme-bit pu)
+                      (cs/netcaprecord-kex-policy slot) (mocktlsidentity-tls-ver id)
+                      (b01 ca-ok) (b01 san-ok) (b01 pin-ok)
+                      (b01 (mocktlsidentity-kex-hybrid id)) (b01 alpn-ok)
+                      (b01 (mocktlsidentity-resumed id)))))
+      (if (and sess-ok k15-ok)
+        (res/Ok t)
+        (res/Err "ERR_NET_RESET"))))
+
+  ;; Format header list as wire HTTP/1.1 lines.
+  (def- fmt-wire-hdrs ((hs (list (pair str str))) (acc-s str)) -> str
+    (if (null hs)
+      acc-s
+      (let ((p (car hs)))
+        (fmt-wire-hdrs (cdr hs) (cat acc-s (car p) ": " (cdr p) "\r\n")))))
+
+  ;; Serialize a MockHttpRoute into raw HTTP/1.1 response wire bytes for os.net_http1 parsing.
+  (def- format-mock-http-wire ((route MockHttpRoute) (is-head-req bool)) -> str
+    (let* ((st (mockhttproute-status route))
+           (body (mockhttproute-body route))
+           (has-cl (fx> (len body) 0))
+           (no-body (or is-head-req (fx= st 204) (fx= st 304)))
+           (hdr-str (fmt-wire-hdrs (mockhttproute-headers route) ""))
+           (cl-line (if (or no-body (not has-cl)) "" (cat "Content-Length: " (str (len body)) "\r\n"))))
+      (cat "HTTP/1.1 " (str st) " OK\r\n" hdr-str cl-line "\r\n" (if no-body "" body))))
+
+  ;; Publish a sanitized terminal error on a mock handle and sync FsStore provenance.
+  (def- mock-pub-err ((ms MockNetState) (dom-id i64) (hid i64) (hgen i64)
+                      (rk abi/NetResult) (code str)) -> MockStepResult
+    (let* ((p0 (mocknetstate-pipe ms))
+           (st0 (pipe/netpipestate-broker p0))
+           (cr (core/net-publish-sanitized-terminal st0 hid hgen rk code "" (core/net-quarantined-p st0)))
+           (ms1 (os-net-mock-sync-fs-prov
+                  (with-pipe ms (pipe/net-pipe-with-broker p0 (cs/netcallresult-state cr)))
+                  dom-id)))
+      (step-res ms1 (cs/netcallresult-outcome cr))))
+
+  ;; Route a pre-M1 failure on a redirect hop through the retained-head fallback (Section 6.4).
+  (def- mock-hop-pre-m1-fail ((ms MockNetState) (dom-id i64) (op-id i64) (hid i64)
+                              (hgen i64) (code str)) -> MockStepResult
+    (if (has (pipe/netpipestate-redirects (mocknetstate-pipe ms)) op-id)
+      (let* ((fb (h1/os-net-http1-redirect-fail-pre-m1 (mocknetstate-pipe ms) op-id hid hgen code))
+             (ms1 (os-net-mock-sync-fs-prov (with-pipe ms (pipe/piperesult-pipe fb)) dom-id))
+             (out (pipe/piperesult-outcome fb)))
+        (if (null out)
+          (mock-pub-err ms1 dom-id hid hgen (abi/NetErrClean) code)
+          (step-res ms1 out)))
+      (mock-pub-err ms dom-id hid hgen (abi/NetErrClean) code)))
+
+  ;; True iff NetOutcome carries NetOk.
+  (def- mock-outcome-ok-p ((out abi/NetOutcome)) -> bool
+    (match (abi/netoutcome-res out) ((abi/NetOk) t) (_ nil)))
+
+  ;; Charge RX framing and apply broker K13 drain verdict on mock drain-redirect-head-only = t paths;
+  ;; when framing charge fails, retires conn and publishes ERR_NET_PROTO with nil head.
+  (def os-net-mock-apply-k13-drain-verdict ((ms MockNetState) (dom-id i64) (op-id i64)
+                                            (hid i64) (hgen i64) (cid i64)
+                                            (hd abi/NetResponseHead) (rxf i64)
+                                            (drain-bytes i64)) -> MockStepResult
+    (let* ((p0 (mocknetstate-pipe ms))
+           (fc (pipe/net-s9-rx-framing-charge p0 cid rxf))
+           (fc-ok (pipe/piperesult-ok fc))
+           (vd (pipe/net-k13-drain-verdict (pipe/piperesult-pipe fc) op-id hid hgen
+                                           cid hd drain-bytes fc-ok))
+           (ms2 (os-net-mock-sync-fs-prov (with-pipe ms (pipe/piperesult-pipe vd)) dom-id)))
+      (make-mockstepresult ms2 (pipe/piperesult-outcome vd) (if fc-ok hd nil) "" nil)))
+
+  ;; Pump as many <= 64 KiB chunks from rbody[off..tot) into core as current buffer credit allows.
+  ;; Stops cleanly at ERR_LIMIT (backpressure) returning (Ok (cons st next-off)); fails closed on
+  ;; any other publish error (e.g. ERR_QUOTA, ERR_REVOKED).
+  (def- pump-rbody-chunks-loop ((st cs/NetBrokerState) (hid i64) (hgen i64)
+                                (rbody str) (off i64) (tot i64)) -> (res/Result (pair cs/NetBrokerState i64) str)
+    (if (fx>= off tot)
+      (res/Ok (cons st off))
+      (let* ((rem (fx- tot off))
+             (unit (cs/NET-BUF-UNIT-SIZE))
+             (take (if (fx< rem unit) rem unit))
+             (chunk (sub rbody off (fx+ off take)))
+             (cr (core/net-publish-rx-chunk st hid hgen chunk))
+             (out (cs/netcallresult-outcome cr)))
+        (cond
+          ((mock-outcome-ok-p out)
+           (pump-rbody-chunks-loop (cs/netcallresult-state cr) hid hgen rbody (fx+ off take) tot))
+          ((equal (abi/netoutcome-code out) "ERR_LIMIT")
+           (res/Ok (cons st off)))
+          (t
+           (res/Err (abi/netoutcome-code out)))))))
+
+  ;; Execute one S1..S9 HTTP hop on mock, recursing on K13 redirects up to redirect-limit (Section 6.4).
+  (def- mock-run-http-hop ((ms MockNetState) (dom-id i64) (op-id i64) (hid i64) (hgen i64)
+                           (raw-url str) (method str) (headers (list (pair str str)))
+                           (body str) (hops-left i64) (hop-rs (? pipe/RedirectState))) -> MockStepResult
+    (match (url/os-net-url-parse raw-url)
+      ((res/Err e) (mock-hop-pre-m1-fail ms dom-id op-id hid hgen (cs/net-url-err-code e)))
+      ((res/Ok pu)
+       (match (mock-resolve-host ms op-id raw-url)
+         ((res/Err e) (mock-hop-pre-m1-fail ms dom-id op-id hid hgen e))
+         ((res/Ok rpair)
+          (let* ((ms1 (car rpair))
+                 (rt (car (cdr rpair)))
+                 (tkt (cdr (cdr rpair)))
+                 (s4 (pipe/net-s4-commit (mocknetstate-pipe ms1) op-id rt tkt pu hid hgen nil)))
+            (if (not (pipe/piperesult-ok s4))
+              (mock-hop-pre-m1-fail (with-pipe ms1 (pipe/piperesult-pipe s4))
+                                    dom-id op-id hid hgen (pipe/piperesult-code s4))
+              (let* ((cid (pipe/piperesult-conn-id s4))
+                     (s5 (pipe/net-s5-hdial-claim (pipe/piperesult-pipe s4) cid))
+                     (ms2 (with-pipe ms1 (pipe/piperesult-pipe s5))))
+                (if (not (pipe/piperesult-ok s5))
+                  (mock-hop-pre-m1-fail ms2 dom-id op-id hid hgen (pipe/piperesult-code s5))
+                  (let* ((vk (vhost-key (url/parsedurl-host pu) (url/parsedurl-port pu)))
+                         (rk (route-key method (url/parsedurl-target pu))))
+                    (if (not (has (mocknetstate-vhosts ms2) vk))
+                      (mock-pub-err (with-pipe ms2 (pipe/net-pipe-retire-conn (mocknetstate-pipe ms2) cid))
+                                    dom-id hid hgen (abi/NetErrReset) "ERR_NET_RESET")
+                      (let* ((vh (get (mocknetstate-vhosts ms2) vk))
+                             (route (if (has (mockvhost-routes vh) rk)
+                                      (get (mockvhost-routes vh) rk)
+                                      (make-mockhttproute 404 nil "not found" (MOCK-FAULT-NONE))))
+                             (flt (mockhttproute-fault route))
+                             (st2 (pipe/netpipestate-broker (mocknetstate-pipe ms2)))
+                             (op (get (cs/netbrokerstate-ops st2) op-id))
+                             (slot (get (cs/netbrokerstate-slots st2) (cs/oprecord-slot-id op)))
+                             (pol (cs/netbrokerstate-policy st2)))
+                        (cond
+                          ((fx= flt (MOCK-FAULT-TIMEOUT))
+                           (mock-pub-err (with-pipe ms2 (pipe/net-pipe-retire-conn (mocknetstate-pipe ms2) cid))
+                                         dom-id hid hgen (abi/NetErrReset) "ERR_NET_TIMEOUT"))
+                          ((fx= flt (MOCK-FAULT-RESET-PRE-M2))
+                           (mock-pub-err (with-pipe ms2 (pipe/net-pipe-retire-conn (mocknetstate-pipe ms2) cid))
+                                         dom-id hid hgen (abi/NetErrReset) "ERR_NET_RESET"))
+                          (t
+                           (match (mock-check-tls-session pol slot pu vh flt)
+                             ((res/Err e)
+                              (mock-pub-err (with-pipe ms2 (pipe/net-pipe-retire-conn (mocknetstate-pipe ms2) cid))
+                                            dom-id hid hgen (abi/NetErrReset) e))
+                             ((res/Ok _)
+                              (let* ((s6 (pipe/net-s6-session-ready
+                                           (mocknetstate-pipe ms2) cid hid hgen
+                                           13 1 1 1 1 1 0 1))
+                                     (ms3 (with-pipe ms2 (pipe/piperesult-pipe s6))))
+                                (if (not (pipe/piperesult-ok s6))
+                                  (mock-pub-err ms3 dom-id hid hgen (abi/NetErrReset) (pipe/piperesult-code s6))
+                                  (mock-send-and-recv-hop
+                                    ms3 dom-id op-id hid hgen cid pu slot method headers body
+                                    route flt hops-left hop-rs)))))))))))))))))))
+
+  ;; Execute S8 TX reserve/claim + S9 HTTP/1.1 response framing + K13 redirect step on mock.
+  (def- mock-send-and-recv-hop ((ms MockNetState) (dom-id i64) (op-id i64) (hid i64) (hgen i64)
+                                 (cid i64) (pu url/ParsedUrl) (slot cs/NetCapRecord)
+                                 (method str) (headers (list (pair str str))) (body str)
+                                 (route MockHttpRoute) (flt i64) (hops-left i64)
+                                 (hop-rs (? pipe/RedirectState))) -> MockStepResult
+    ;; Only cross-origin redirect hops pass a non-nil hop-rs and need broker-header stripping.
+    (match (if (null hop-rs)
+             (h1/os-net-http1-build-request method pu headers body (cs/netcaprecord-max-req-bytes slot))
+             (h1/os-net-http1-build-hop-request hop-rs (cs/netcaprecord-max-req-bytes slot)))
+      ((res/Err e)
+       (mock-pub-err (with-pipe ms (pipe/net-pipe-retire-conn (mocknetstate-pipe ms) cid))
+                     dom-id hid hgen (abi/NetErrClean) e))
+      ((res/Ok built)
+       (let* ((raw-req (h1/http1builtrequest-raw built))
+              (rsv (pipe/net-s8-tx-reserve (mocknetstate-pipe ms) cid t raw-req)))
+         (if (not (pipe/piperesult-ok rsv))
+           (mock-pub-err (with-pipe ms (pipe/net-pipe-retire-conn (pipe/piperesult-pipe rsv) cid))
+                         dom-id hid hgen (abi/NetErrClean) (pipe/piperesult-code rsv))
+           (let* ((clm (pipe/net-s8-htx-claim (pipe/piperesult-pipe rsv) cid (pipe/piperesult-ticket-id rsv)))
+                  (ms1 (with-pipe ms (pipe/piperesult-pipe clm))))
+             (cond
+               ((not (pipe/piperesult-ok clm))
+                (mock-pub-err ms1 dom-id hid hgen (abi/NetErrIndeterminate) (pipe/piperesult-code clm)))
+               ((fx= flt (MOCK-FAULT-RESET-POST-M2))
+                (mock-pub-err (with-pipe ms1 (pipe/net-pipe-retire-conn (mocknetstate-pipe ms1) cid))
+                              dom-id hid hgen (abi/NetErrIndeterminate) "ERR_NET_RESET"))
+               ((fx= flt (MOCK-FAULT-PROTO))
+                (mock-pub-err (with-pipe ms1 (pipe/net-pipe-retire-conn (mocknetstate-pipe ms1) cid))
+                              dom-id hid hgen (abi/NetErrIndeterminate) "ERR_NET_PROTO"))
+               (t
+                (let* ((is-head (equal method "HEAD"))
+                       (wire (format-mock-http-wire route is-head))
+                       (p0 (mocknetstate-pipe ms1))
+                       (st0 (pipe/netpipestate-broker p0))
+                       (drain-only (corev2/net-v2-drain-redirect-head-only-p st0 hid))
+                       (rmap (pipe/netpipestate-redirects p0))
+                       (is-os (fx= (fxand (cs/netcaprecord-flags slot) (cs/NET-FLAG-ONESHOT))
+                                   (cs/NET-FLAG-ONESHOT)))
+                       (rctx (cond
+                               (drain-only (h1/make-http1redirectctx t 0 1 1 "" t "GET" ""))
+                               ((has rmap op-id)
+                                (h1/os-net-http1-redirect-ctx-from-state (get rmap op-id) 1 is-os))
+                               (t (h1/os-net-http1-redirect-ctx-none))))
+                       (step (h1/os-net-http1-parse-response-all
+                               is-head nil t (cs/netcaprecord-max-resp-bytes slot) rctx wire t)))
+                  (match step
+                    ((h1/Http1Error code _rk)
+                     (mock-pub-err (with-pipe ms1 (pipe/net-pipe-retire-conn p0 cid))
+                                   dom-id hid hgen (abi/NetErrIndeterminate) code))
+                    ((h1/Http1HeadOnlyRedirect hd rxf _code)
+                     (if drain-only
+                       (os-net-mock-apply-k13-drain-verdict ms1 dom-id op-id hid hgen cid hd rxf
+                                                            (fx+ (pipe/REDIR-MAX-DRAIN-BYTES) 1))
+                       (let* ((p1 (pipe/piperesult-pipe (pipe/net-s9-rx-framing-charge p0 cid rxf)))
+                              (m3 (pipe/net-s9-complete-m3 p1 hid hgen cid hd))
+                              (p-ret (pipe/net-pipe-retire-conn (pipe/piperesult-pipe m3) cid))
+                              (ms2 (os-net-mock-sync-fs-prov (with-pipe ms1 p-ret) dom-id)))
+                         (make-mockstepresult ms2 (pipe/piperesult-outcome m3) hd "" nil))))
+                    ((h1/Http1Complete hd rbody rxf is-cand dr-bytes _tr)
+                     (if (and drain-only is-cand)
+                       (os-net-mock-apply-k13-drain-verdict ms1 dom-id op-id hid hgen cid hd rxf dr-bytes)
+                       (let* ((fc (pipe/net-s9-rx-framing-charge p0 cid rxf))
+                              (p1 (pipe/piperesult-pipe fc)))
+                         (cond
+                           ((and is-cand (fx> hops-left 0))
+                          (let* ((rd (h1/os-net-http1-drive-redirect p1 op-id hid hgen cid hd dr-bytes))
+                                 (p2 (pipe/piperesult-pipe rd))
+                                 (ms2 (os-net-mock-sync-fs-prov (with-pipe ms1 p2) dom-id)))
+                            (if (and (pipe/piperesult-ok rd) (has (pipe/netpipestate-redirects p2) op-id))
+                              (let ((rs (get (pipe/netpipestate-redirects p2) op-id)))
+                                (mock-run-http-hop ms2 dom-id op-id hid hgen
+                                                   (pipe/redirectstate-cur-url rs)
+                                                   (pipe/redirectstate-cur-method rs)
+                                                   (pipe/redirectstate-cur-headers rs)
+                                                   (pipe/redirectstate-cur-body rs)
+                                                   (fx- hops-left 1)
+                                                   (if (pipe/redirectstate-chain-same-origin rs) nil rs)))
+                              (let* ((p-ret (pipe/net-pipe-retire-conn p2 cid))
+                                     (ms3 (with-pipe ms2 p-ret))
+                                     (out (pipe/piperesult-outcome rd)))
+                                (make-mockstepresult ms3
+                                                     (if (null out) (cs/net-outcome-clean "ERR_RIGHTS" nil) out)
+                                                     hd "" nil)))))
+                         (t
+                          (let ((st1 (pipe/netpipestate-broker p1)))
+                            (match (pump-rbody-chunks-loop st1 hid hgen rbody 0 (len rbody))
+                              ((res/Err pub-code)
+                               (mock-pub-err (with-pipe ms1 (pipe/net-pipe-retire-conn p1 cid))
+                                             dom-id hid hgen (abi/NetErrIndeterminate) pub-code))
+                              ((res/Ok pub-pair)
+                               (let ((st-pub (car pub-pair))
+                                     (next-off (cdr pub-pair)))
+                                 (if (fx>= next-off (len rbody))
+                                   (let* ((m3 (pipe/net-s9-complete-m3
+                                                (pipe/net-pipe-with-broker p1 st-pub)
+                                                hid hgen cid hd))
+                                          (p-ret (pipe/net-pipe-retire-conn (pipe/piperesult-pipe m3) cid))
+                                          (ms2 (os-net-mock-sync-fs-prov (with-pipe ms1 p-ret) dom-id)))
+                                     (make-mockstepresult ms2 (pipe/piperesult-outcome m3) hd "" nil))
+                                   ;; Backpressure: publish non-terminal head and queue remaining body for recv.
+                                   (let* ((op-now (get (cs/netbrokerstate-ops st-pub) op-id))
+                                          (st-m3 (core/net-op-record-progress
+                                                   st-pub op-id 3 (cs/oprecord-payload-claimed op-now)
+                                                   (cs/oprecord-payload-delivered op-now)))
+                                          (out-h (cs/net-outcome-ok
+                                                   "ok" 3 (abi/netresponsehead-status hd)
+                                                   (cs/oprecord-payload-claimed op-now)
+                                                   (cs/oprecord-payload-delivered op-now) ""
+                                                   hid hgen (core/net-quarantined-p st-m3)))
+                                          (pub-h (core/net-publish-live
+                                                   st-m3 hid hgen (cs/PUB-CLASS-PEER) t out-h hd nil nil))
+                                          (p-h (pipe/net-pipe-with-broker p1 (cs/netcallresult-state pub-h)))
+                                          (pend (make-mockrxpending hgen cid dom-id hd rbody next-off))
+                                          (ms2 (with-rx-pending (with-pipe ms1 p-h)
+                                                                (put (mocknetstate-rx-pending ms1) hid pend)))
+                                          (ms3 (os-net-mock-sync-fs-prov ms2 dom-id)))
+                                     (make-mockstepresult ms3 (cs/netcallresult-outcome pub-h) hd "" nil))))))))))))
+                    (_
+                     (mock-pub-err (with-pipe ms1 (pipe/net-pipe-retire-conn p0 cid))
+                                   dom-id hid hgen (abi/NetErrIndeterminate) "ERR_NET_PROTO"))))))))))))
+
+  ;; Execute an end-to-end net-request on mock (S0..S9 + K13 redirects, Section 8.3).
+  ;; Propagates FsStore quarantine and monotonically joins AlienFS provenance before egress.
+  (def os-net-mock-request ((ms0 MockNetState) (caller cs/NetCaller) (slot-id i64)
+                            (raw-url str) (method str) (headers (list (pair str str)))
+                            (body str) (redirect-limit i64)) -> MockStepResult
+    (let* ((ms-q (mock-check-fs-quarantine ms0))
+           (q (core/net-quarantined-p (pipe/netpipestate-broker (mocknetstate-pipe ms-q)))))
+      (match (mock-pull-fs-prov ms-q (cs/netcaller-dom-id caller))
+        ((res/Err e) (step-res ms-q (cs/net-outcome-clean e q)))
+        ((res/Ok ms)
+         (let* ((wr (wp/os-net-wasm-port-dispatch
+                      (mocknetstate-port ms)
+                      (wp/WasmSysRequest caller slot-id raw-url method headers body redirect-limit)))
+                (ms1 (with-port ms (wp/wasmportresult-port wr)))
+                (out (wp/wasmportresult-outcome wr)))
+           (match (abi/netoutcome-res out)
+             ((abi/NetPending)
+              (let* ((hid (abi/netoutcome-handle out))
+                     (hgen (abi/netoutcome-handle-gen out))
+                     (st (pipe/netpipestate-broker (mocknetstate-pipe ms1)))
+                     (h (get (cs/netbrokerstate-handles st) hid))
+                     (op-id (cs/nethandleentry-op-id h))
+                     (ms2 (if (fx> redirect-limit 0)
+                            (with-pipe ms1 (pipe/net-redirect-init
+                                             (mocknetstate-pipe ms1) op-id raw-url method headers body redirect-limit))
+                            ms1)))
+                (mock-run-http-hop ms2 (cs/netcaller-dom-id caller) op-id hid hgen
+                                   raw-url method headers body redirect-limit nil)))
+             (_ (step-res ms1 out))))))))
+
+  ;; Execute a V2 net-request on mock via os.net_core_v2/net-request-v2 (v2 Section 1.2).
+  (def os-net-mock-request-v2 ((ms0 MockNetState) (caller cs/NetCaller) (slot-id i64)
+                               (expected-slot-epoch i64) (dispatch-id i64) (raw-url str)
+                               (method str) (headers (list (pair str str))) (body str)
+                               (redirect-limit i64) (drain-redirect-head-only bool)) -> MockStepResult
+    (let* ((ms-q (mock-check-fs-quarantine ms0))
+           (q (core/net-quarantined-p (pipe/netpipestate-broker (mocknetstate-pipe ms-q)))))
+      (match (mock-pull-fs-prov ms-q (cs/netcaller-dom-id caller))
+        ((res/Err e) (step-res ms-q (cs/net-outcome-clean e q)))
+        ((res/Ok ms)
+         (let* ((p0 (mocknetstate-pipe ms))
+                (cr (corev2/net-request-v2 (pipe/netpipestate-broker p0) caller slot-id
+                                           expected-slot-epoch dispatch-id raw-url method headers body
+                                           redirect-limit drain-redirect-head-only))
+                (out (cs/netcallresult-outcome cr))
+                (ms1 (with-pipe ms (pipe/net-pipe-with-broker p0 (cs/netcallresult-state cr)))))
+           (match (abi/netoutcome-res out)
+             ((abi/NetPending)
+              (let* ((hid (abi/netoutcome-handle out))
+                     (hgen (abi/netoutcome-handle-gen out))
+                     (p-reg (wp/os-net-wasm-port-register-handle
+                              (mocknetstate-port ms1) caller hid hgen (wp/WASM-HANDLE-REQUEST)))
+                     (ms1b (with-port ms1 p-reg))
+                     (st (pipe/netpipestate-broker (mocknetstate-pipe ms1b)))
+                     (h (get (cs/netbrokerstate-handles st) hid))
+                     (op-id (cs/nethandleentry-op-id h))
+                     (ms2 (if (and (not drain-redirect-head-only) (fx> redirect-limit 0))
+                            (with-pipe ms1b (pipe/net-redirect-init
+                                              (mocknetstate-pipe ms1b) op-id raw-url method headers body redirect-limit))
+                            ms1b)))
+                (mock-run-http-hop ms2 (cs/netcaller-dom-id caller) op-id hid hgen
+                                   raw-url method headers body redirect-limit nil)))
+             (_ (step-res ms1 out))))))))
+
+  ;; Query live slot-epoch for an owned slot on mock via os.net_core_v2/net-slot-info (v2 Section 1.2).
+  (def os-net-mock-slot-info ((ms0 MockNetState) (caller cs/NetCaller) (slot-id i64)) -> MockStepResult
+    (let* ((ms (mock-check-fs-quarantine ms0))
+           (cr (corev2/net-slot-info (pipe/netpipestate-broker (mocknetstate-pipe ms)) caller slot-id)))
+      (step-res ms (cs/netcallresult-outcome cr))))
+
+  ;; Enter CLOSING-RETIRE for a mock handle via os.net_core_v2/net-close-retire (v2 Section 1.2).
+  (def os-net-mock-close-retire ((ms0 MockNetState) (caller cs/NetCaller) (handle i64)
+                                 (handle-gen i64) (deadline-ms i64)) -> MockStepResult
+    (let* ((ms (mock-check-fs-quarantine ms0))
+           (p0 (mocknetstate-pipe ms))
+           (cr (corev2/net-close-retire (pipe/netpipestate-broker p0) caller handle handle-gen deadline-ms))
+           (ms1 (with-pipe ms (pipe/net-pipe-with-broker p0 (cs/netcallresult-state cr)))))
+      (step-res ms1 (cs/netcallresult-outcome cr))))
+
+  ;; Run non-blocking broker retirement sweep on mock via os.net_core_v2/net-retire-sweep.
+  (def os-net-mock-retire-sweep ((ms0 MockNetState) (handle i64) (physical-done bool)) -> MockNetState
+    (let* ((ms (mock-check-fs-quarantine ms0))
+           (p0 (mocknetstate-pipe ms))
+           (rxp (mocknetstate-rx-pending ms))
+           (p1 (if (and physical-done (has rxp handle))
+                 (pipe/net-pipe-retire-conn p0 (mockrxpending-conn-id (get rxp handle)))
+                 p0))
+           (st2 (corev2/net-retire-sweep (pipe/netpipestate-broker p1) handle physical-done))
+           (ms1 (with-pipe ms (pipe/net-pipe-with-broker p1 st2))))
+      (if (and physical-done (has rxp handle)) (with-rx-pending ms1 (del rxp handle)) ms1)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Full AlienFS F0..F6 Flow-Export, Handle Ops & Demo Seeder (Sections 8.3, 10.1)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Apply broker and key-table outputs from one FlowStepResult onto MockNetState and sync FS prov.
+  (def- apply-flow-step ((ms MockNetState) (fsr flow/FlowStepResult) (dom-id i64)) -> MockNetState
+    (let* ((p1 (pipe/net-pipe-with-broker (mocknetstate-pipe ms) (flow/flowstepresult-broker fsr)))
+           (ms1 (with-keys (with-pipe ms p1) (flow/flowstepresult-keys fsr))))
+      (os-net-mock-sync-fs-prov ms1 dom-id)))
+
+  ;; Deterministic 16-byte nonce for mock FLOW idempotency keys (no host CSPRNG dependency).
+  (def- next-mock-nonce16 ((ms MockNetState)) -> (pair MockNetState str)
+    (let* ((seq (mocknetstate-nonce-seq ms))
+           (s (str seq))
+           (pad "0000000000000000")
+           (n16 (cat (sub pad 0 (if (fx< (len s) 16) (fx- 16 (len s)) 0)) s))
+           (ms1 (make-mocknetstate (mocknetstate-port ms) (mocknetstate-pipe ms)
+                                   (mocknetstate-keys ms) (mocknetstate-vhosts ms)
+                                   (mocknetstate-dns ms) (mocknetstate-mock-fs ms)
+                                   (mocknetstate-uploads ms) (fx+ seq 1)
+                                   (mocknetstate-rx-pending ms))))
+      (cons ms1 (sub n16 0 16))))
+
+  ;; Record a completed upload received by a mock virtual host.
+  (def- record-upload ((ms MockNetState) (rec MockUploadRecord)) -> MockNetState
+    (make-mocknetstate (mocknetstate-port ms) (mocknetstate-pipe ms) (mocknetstate-keys ms)
+                       (mocknetstate-vhosts ms) (mocknetstate-dns ms) (mocknetstate-mock-fs ms)
+                       (append (mocknetstate-uploads ms) (list rec)) (mocknetstate-nonce-seq ms)
+                       (mocknetstate-rx-pending ms)))
+
+  ;; Close stream if cmd present, retire FLOW transport, and return MockStepResult.
+  (def- mock-flow-finish ((ms MockNetState) (ctx flow/FlowCtx) (dom-id i64)
+                          (out abi/NetOutcome) (cmd (? abi/FsExportCmd))) -> MockStepResult
+    (let* ((ms1 (if (null cmd) ms (car (os-net-mock-exec-fs-cmd ms cmd))))
+           (st1 (pipe/netpipestate-broker (mocknetstate-pipe ms1)))
+           (ret (flow/flow-retire-transport st1 (mocknetstate-keys ms1) ctx))
+           (ms2 (apply-flow-step ms1 ret dom-id)))
+      (make-mockstepresult ms2 out nil "" (flow/flowstepresult-ctx ret))))
+
+  ;; Stream chunks through F5a (FsRead) and F5b (FsChunkCheck) until F6, then deliver response head.
+  (def- mock-flow-stream-loop ((ms MockNetState) (ctx flow/FlowCtx) (dom-id i64)
+                               (vh MockVHost) (route MockHttpRoute) (body-acc str)) -> MockStepResult
+    (let* ((st0 (pipe/netpipestate-broker (mocknetstate-pipe ms)))
+           (req (flow/flow-f5a-request-read st0 (mocknetstate-keys ms) ctx (flow/FLOW-MAX-CHUNK-BYTES)))
+           (ms1 (apply-flow-step ms req dom-id))
+           (ctx1 (flow/flowstepresult-ctx req))
+           (cmd1 (flow/flowstepresult-cmd req)))
+      (if (or (null ctx1) (null cmd1))
+        (mock-flow-finish ms1 (if (null ctx1) ctx ctx1) dom-id
+                          (let ((o (flow/flowstepresult-outcome req)))
+                            (if (null o) (cs/net-outcome-clean "ERR_STATE" nil) o)) nil)
+        (let* ((ex-rd (os-net-mock-exec-fs-cmd ms1 cmd1))
+               (ms2 (car ex-rd))
+               (st2 (pipe/netpipestate-broker (mocknetstate-pipe ms2)))
+               (rr (flow/flow-f5a-read-result st2 (mocknetstate-keys ms2) ctx1 (cdr ex-rd)))
+               (ms3 (apply-flow-step ms2 rr dom-id))
+               (ctx2 (flow/flowstepresult-ctx rr))
+               (cmd2 (flow/flowstepresult-cmd rr))
+               (out2 (flow/flowstepresult-outcome rr)))
+          (cond
+            ((not (null out2))
+             (mock-flow-finish ms3 (if (null ctx2) ctx1 ctx2) dom-id out2 cmd2))
+            ((and (not (null ctx2)) (fx= (flow/flowctx-phase ctx2) (flow/FLOW-PHASE-F6)))
+             (let* ((ms4 (if (null cmd2) ms3 (car (os-net-mock-exec-fs-cmd ms3 cmd2))))
+                    (snap (flow/flowctx-snapshot ctx2))
+                    (meth (if (and (not (null snap)) (fx= (abi/flowsnapshot-method snap) (flow/FLOW-METHOD-POST)))
+                            "POST" "PUT"))
+                    (target (if (null snap) "/" (abi/flowsnapshot-path snap)))
+                    (rec (make-mockuploadrecord (mockvhost-host vh) (mockvhost-port vh)
+                                                meth target (flow/flowctx-idem-key ctx2) body-acc))
+                    (ms5 (record-upload ms4 rec))
+                    (st5 (pipe/netpipestate-broker (mocknetstate-pipe ms5)))
+                    (flt (mockhttproute-fault route)))
+               (if (fx= flt (MOCK-FAULT-RESET-POST-M2))
+                 (let* ((ab (flow/flow-abort st5 (mocknetstate-keys ms5) ctx2 "ERR_NET_RESET"))
+                        (ms6 (apply-flow-step ms5 ab dom-id)))
+                   (mock-flow-finish ms6 ctx2 dom-id
+                                     (let ((o (flow/flowstepresult-outcome ab)))
+                                       (if (null o) (cs/net-outcome-clean "ERR_NET_RESET" nil) o))
+                                     (flow/flowstepresult-cmd ab)))
+                 (let* ((f6 (flow/flow-f6-response-head
+                              st5 (mocknetstate-keys ms5) ctx2
+                              (mockhttproute-status route) (len (mockhttproute-body route)) nil t))
+                        (ms6 (apply-flow-step ms5 f6 dom-id))
+                        (out6 (let ((o (flow/flowstepresult-outcome f6)))
+                                (if (null o) (cs/net-outcome-clean "ERR_STATE" nil) o))))
+                   (mock-flow-finish ms6 (let ((c (flow/flowstepresult-ctx f6))) (if (null c) ctx2 c))
+                                     dom-id out6 (flow/flowstepresult-cmd f6))))))
+            ((or (null ctx2) (null cmd2))
+             (mock-flow-finish ms3 (if (null ctx2) ctx1 ctx2) dom-id
+                               (cs/net-outcome-clean "ERR_STATE" nil) nil))
+            (t
+             ;; Re-pull AlienFS provenance before F5b chunk check (Section 4.4, 4.5).
+             (match (mock-pull-fs-prov ms3 dom-id)
+               ((res/Err e)
+                (let* ((st-ab (pipe/netpipestate-broker (mocknetstate-pipe ms3)))
+                       (ab (flow/flow-abort st-ab (mocknetstate-keys ms3) ctx2 e))
+                       (ms-ab (apply-flow-step ms3 ab dom-id)))
+                  (mock-flow-finish ms-ab ctx2 dom-id
+                                    (let ((o (flow/flowstepresult-outcome ab)))
+                                      (if (null o) (cs/net-outcome-clean e nil) o))
+                                    (flow/flowstepresult-cmd ab))))
+               ((res/Ok ms3j)
+                (let* ((ex-ck (os-net-mock-exec-fs-cmd ms3j cmd2))
+                       (ms4 (car ex-ck))
+                       (st4 (pipe/netpipestate-broker (mocknetstate-pipe ms4)))
+                       (clm (flow/flow-f5b-claim-chunk st4 (mocknetstate-keys ms4) ctx2 (cdr ex-ck)))
+                       (ms5 (apply-flow-step ms4 clm dom-id))
+                       (ctx3 (flow/flowstepresult-ctx clm))
+                       (out3 (flow/flowstepresult-outcome clm)))
+                  (if (or (not (null out3)) (null ctx3))
+                    (mock-flow-finish ms5 (if (null ctx3) ctx2 ctx3) dom-id
+                                      (if (null out3) (cs/net-outcome-clean "ERR_STATE" nil) out3)
+                                      (flow/flowstepresult-cmd clm))
+                    (let* ((chunk (flow/flowctx-staged-chunk ctx3))
+                           (st5 (pipe/netpipestate-broker (mocknetstate-pipe ms5)))
+                           (wd (flow/flow-f5b-write-done st5 (mocknetstate-keys ms5) ctx3 t))
+                           (ms6 (apply-flow-step ms5 wd dom-id))
+                           (ctx4 (flow/flowstepresult-ctx wd)))
+                      (if (null ctx4)
+                        (mock-flow-finish ms6 ctx3 dom-id (cs/net-outcome-clean "ERR_STATE" nil) nil)
+                        (mock-flow-stream-loop ms6 ctx4 dom-id vh route (cat body-acc chunk))))))))))))))
+
+  ;; Run F3 (TLS identity check), F4 (head admit + claim), and F5a..F6 on mock.
+  (def- mock-flow-run-f3-to-f6 ((ms MockNetState) (ctx flow/FlowCtx) (dom-id i64)) -> MockStepResult
+    (let* ((st0 (pipe/netpipestate-broker (mocknetstate-pipe ms)))
+           (slot (get (cs/netbrokerstate-slots st0) (flow/flowctx-slot-id ctx)))
+           (pu (flow/flowctx-parsed-url ctx))
+           (snap (flow/flowctx-snapshot ctx))
+           (vk (if (null pu) "" (vhost-key (url/parsedurl-host pu) (url/parsedurl-port pu))))
+           (meth (if (and (not (null snap)) (fx= (abi/flowsnapshot-method snap) (flow/FLOW-METHOD-POST)))
+                   "POST" "PUT"))
+           (target (if (null snap) "/" (abi/flowsnapshot-path snap)))
+           (rk (route-key meth target)))
+      (if (or (null pu) (not (has (mocknetstate-vhosts ms) vk)))
+        (let* ((f3 (flow/flow-f3-connected st0 (mocknetstate-keys ms) ctx nil "ERR_NET_RESET"))
+               (ms1 (apply-flow-step ms f3 dom-id)))
+          (mock-flow-finish ms1 ctx dom-id
+                            (let ((o (flow/flowstepresult-outcome f3)))
+                              (if (null o) (cs/net-outcome-clean "ERR_NET_RESET" nil) o))
+                            (flow/flowstepresult-cmd f3)))
+        (let* ((vh (get (mocknetstate-vhosts ms) vk))
+               (route (if (has (mockvhost-routes vh) rk)
+                        (get (mockvhost-routes vh) rk)
+                        (make-mockhttproute 404 nil "not found" (MOCK-FAULT-NONE))))
+               (flt (mockhttproute-fault route))
+               (pol (cs/netbrokerstate-policy st0)))
+          (match (mock-check-tls-session pol slot pu vh flt)
+            ((res/Err e)
+             (let* ((f3 (flow/flow-f3-connected st0 (mocknetstate-keys ms) ctx nil e))
+                    (ms1 (apply-flow-step ms f3 dom-id)))
+               (mock-flow-finish ms1 ctx dom-id
+                                 (let ((o (flow/flowstepresult-outcome f3)))
+                                   (if (null o) (cs/net-outcome-clean e nil) o))
+                                 (flow/flowstepresult-cmd f3))))
+            ((res/Ok _)
+             (let* ((f3 (flow/flow-f3-connected st0 (mocknetstate-keys ms) ctx t ""))
+                    (ms1 (apply-flow-step ms f3 dom-id))
+                    (ctx1 (flow/flowstepresult-ctx f3)))
+               (if (or (null ctx1) (not (null (flow/flowstepresult-outcome f3))))
+                 (mock-flow-finish ms1 (if (null ctx1) ctx ctx1) dom-id
+                                   (let ((o (flow/flowstepresult-outcome f3)))
+                                     (if (null o) (cs/net-outcome-clean "ERR_STATE" nil) o))
+                                   (flow/flowstepresult-cmd f3))
+                 (let* ((st1 (pipe/netpipestate-broker (mocknetstate-pipe ms1)))
+                        (f4a (flow/flow-f4-admit-head st1 (mocknetstate-keys ms1) ctx1))
+                        (ms2 (apply-flow-step ms1 f4a dom-id))
+                        (ctx2 (flow/flowstepresult-ctx f4a))
+                        (cmd4 (flow/flowstepresult-cmd f4a)))
+                   (if (or (null ctx2) (null cmd4))
+                     (mock-flow-finish ms2 (if (null ctx2) ctx1 ctx2) dom-id
+                                       (let ((o (flow/flowstepresult-outcome f4a)))
+                                         (if (null o) (cs/net-outcome-clean "ERR_STATE" nil) o))
+                                       (flow/flowstepresult-cmd f4a))
+                     (let* ((ex4 (os-net-mock-exec-fs-cmd ms2 cmd4))
+                            (ms3 (car ex4))
+                            (st3 (pipe/netpipestate-broker (mocknetstate-pipe ms3)))
+                            (f4b (flow/flow-f4-claim-head st3 (mocknetstate-keys ms3) ctx2 (cdr ex4)))
+                            (ms4 (apply-flow-step ms3 f4b dom-id))
+                            (ctx3 (flow/flowstepresult-ctx f4b))
+                            (out4 (flow/flowstepresult-outcome f4b)))
+                       (if (or (not (null out4)) (null ctx3))
+                         (mock-flow-finish ms4 (if (null ctx3) ctx2 ctx3) dom-id
+                                           (if (null out4) (cs/net-outcome-clean "ERR_STATE" nil) out4)
+                                           (flow/flowstepresult-cmd f4b))
+                         (mock-flow-stream-loop ms4 ctx3 dom-id vh route "")))))))))))))
+
+  ;; Run F1b (FsPreflight) and F2 (FsOpen + picker burn), then F3..F6 on mock.
+  (def- mock-flow-run-f1b-to-f6 ((ms MockNetState) (ctx flow/FlowCtx) (dom-id i64)
+                                  (tkt (? pipe/DnsSourceTicket))) -> MockStepResult
+    (let* ((st0 (pipe/netpipestate-broker (mocknetstate-pipe ms)))
+           (f1b (flow/flow-f1b-begin st0 (mocknetstate-keys ms) ctx))
+           (ms1 (apply-flow-step ms f1b dom-id))
+           (ctx1 (flow/flowstepresult-ctx f1b))
+           (cmd1 (flow/flowstepresult-cmd f1b)))
+      (if (or (null ctx1) (null cmd1))
+        (step-res ms1 (let ((o (flow/flowstepresult-outcome f1b)))
+                        (if (null o) (cs/net-outcome-clean "ERR_STATE" nil) o)))
+        (let* ((ex1 (os-net-mock-exec-fs-cmd ms1 cmd1))
+               (ms2 (car ex1))
+               (st2 (pipe/netpipestate-broker (mocknetstate-pipe ms2)))
+               (f1br (flow/flow-f1b-result st2 (mocknetstate-keys ms2) ctx1 (cdr ex1)))
+               (ms3 (apply-flow-step ms2 f1br dom-id))
+               (ctx2 (flow/flowstepresult-ctx f1br))
+               (out1 (flow/flowstepresult-outcome f1br)))
+          (if (or (not (null out1)) (null ctx2))
+            (step-res ms3 (if (null out1) (cs/net-outcome-clean "ERR_STATE" nil) out1))
+            (let* ((st3 (pipe/netpipestate-broker (mocknetstate-pipe ms3)))
+                   (tkt-ok (if (null tkt) t (pipe/net-source-ticket-valid-p st3 tkt)))
+                   (f2b (flow/flow-f2-begin st3 (mocknetstate-keys ms3) ctx2 t tkt-ok))
+                   (ms4 (apply-flow-step ms3 f2b dom-id))
+                   (ctx3 (flow/flowstepresult-ctx f2b))
+                   (cmd2 (flow/flowstepresult-cmd f2b)))
+              (if (or (null ctx3) (null cmd2))
+                (step-res ms4 (let ((o (flow/flowstepresult-outcome f2b)))
+                                (if (null o) (cs/net-outcome-clean "ERR_STATE" nil) o)))
+                (let* ((ex2 (os-net-mock-exec-fs-cmd ms4 cmd2))
+                       (ms5 (car ex2))
+                       (st5 (pipe/netpipestate-broker (mocknetstate-pipe ms5)))
+                       (f2r (flow/flow-f2-result st5 (mocknetstate-keys ms5) ctx3 (cdr ex2)))
+                       (ms6 (apply-flow-step ms5 f2r dom-id))
+                       (ctx4 (flow/flowstepresult-ctx f2r))
+                       (out2 (flow/flowstepresult-outcome f2r)))
+                  (if (or (not (null out2)) (null ctx4))
+                    (step-res ms6 (if (null out2) (cs/net-outcome-clean "ERR_STATE" nil) out2))
+                    (mock-flow-run-f3-to-f6 ms6 ctx4 dom-id))))))))))
+
+  ;; Execute an end-to-end AlienFS flow-export (F0..F6) on mock (Sections 4.4, 8.3, 10.1).
+  ;; Propagates FsStore quarantine, monotonically joins AlienFS provenance before F0, and registers
+  ;; the minted FLOW handle in WasmPortState so os-net-mock-poll and os-net-mock-close succeed.
+  (def os-net-mock-flow-export ((ms0 MockNetState) (caller cs/NetCaller) (slot-id i64)
+                                (picker-slot i64) (picker-epoch i64) (raw-url str)
+                                (retry-of str)) -> MockStepResult
+    (let* ((ms-q (mock-check-fs-quarantine ms0))
+           (dom-id (cs/netcaller-dom-id caller))
+           (q (core/net-quarantined-p (pipe/netpipestate-broker (mocknetstate-pipe ms-q)))))
+      (if q
+        (step-res ms-q (cs/net-outcome-clean "ERR_STATE" t))
+        (match (mock-pull-fs-prov ms-q dom-id)
+          ((res/Err e) (step-res ms-q (cs/net-outcome-clean e q)))
+          ((res/Ok ms)
+           (let* ((st0 (pipe/netpipestate-broker (mocknetstate-pipe ms)))
+                  (f0a (flow/flow-f0-begin st0 (mocknetstate-keys ms) caller t
+                                           slot-id picker-slot picker-epoch raw-url retry-of))
+                  (ms1 (apply-flow-step ms f0a dom-id))
+                  (ctx0 (flow/flowstepresult-ctx f0a))
+                  (cmd0 (flow/flowstepresult-cmd f0a)))
+             (if (or (null ctx0) (null cmd0))
+               (step-res ms1 (let ((o (flow/flowstepresult-outcome f0a)))
+                               (if (null o) (cs/net-outcome-clean "ERR_STATE" nil) o)))
+               (let* ((ex0 (os-net-mock-exec-fs-cmd ms1 cmd0))
+                      (ms2 (car ex0))
+                      (st2 (pipe/netpipestate-broker (mocknetstate-pipe ms2)))
+                      (f0b (flow/flow-f0-owner-result st2 (mocknetstate-keys ms2) ctx0 (cdr ex0)))
+                      (ms3a (apply-flow-step ms2 f0b dom-id))
+                      (ctx1 (flow/flowstepresult-ctx f0b)))
+                 (if (null ctx1)
+                   (step-res ms3a (let ((o (flow/flowstepresult-outcome f0b)))
+                                    (if (null o) (cs/net-outcome-clean "ERR_RIGHTS" nil) o)))
+                   (let* ((p-reg (wp/os-net-wasm-port-register-handle
+                                   (mocknetstate-port ms3a) caller
+                                   (flow/flowctx-handle ctx1) (flow/flowctx-handle-gen ctx1)
+                                   (wp/WASM-HANDLE-FLOW)))
+                          (ms3 (with-port ms3a p-reg)))
+                     (match (mock-resolve-host ms3 (flow/flowctx-op-id ctx1) raw-url)
+                       ((res/Err e)
+                        (mock-pub-err ms3 dom-id (flow/flowctx-handle ctx1) (flow/flowctx-handle-gen ctx1)
+                                      (abi/NetErrClean) e))
+                       ((res/Ok rpair)
+                        (let* ((ms4 (car rpair))
+                               (rt (car (cdr rpair)))
+                               (tkt (cdr (cdr rpair)))
+                               (np (next-mock-nonce16 ms4))
+                               (ms5 (car np))
+                               (nonce16 (cdr np))
+                               (seed32 (cat nonce16 nonce16))
+                               (st5 (pipe/netpipestate-broker (mocknetstate-pipe ms5)))
+                               (peer-lit (match (url/os-net-bytes-to-ipv4 (pipe/routechoice-peer-addr rt))
+                                           ((res/Ok s) s)
+                                           ((res/Err _) (pipe/routechoice-peer-addr rt))))
+                               (f1a (flow/flow-f1a-preflight
+                                      st5 (mocknetstate-keys ms5) ctx1
+                                      (if (fx= (len retry-of) 0) nonce16 "") seed32 (not (null tkt))
+                                      (pipe/routechoice-ifc-id rt)
+                                      (if (fx= (pipe/routechoice-ifc-epoch rt) 0) 1 (pipe/routechoice-ifc-epoch rt))
+                                      peer-lit
+                                      (pipe/routechoice-eff-zone rt)))
+                               (ms6 (apply-flow-step ms5 f1a dom-id))
+                               (ctx2 (flow/flowstepresult-ctx f1a))
+                               (out1a (flow/flowstepresult-outcome f1a)))
+                          (if (or (not (null out1a)) (null ctx2))
+                            (step-res ms6 (if (null out1a) (cs/net-outcome-clean "ERR_RIGHTS" nil) out1a))
+                            (mock-flow-run-f1b-to-f6 ms6 ctx2 dom-id tkt)))))))))))))))
+
+  ;; Poll a mock handle via os.net_core_v2/net-poll-v2 (handles CLOSING-RETIRE & CloseRetired receipts)
+  ;; or KernelPort for standard handles.
+  (def os-net-mock-poll ((ms0 MockNetState) (caller cs/NetCaller)
+                         (handle i64) (handle-gen i64)) -> MockStepResult
+    (let* ((ms (mock-check-fs-quarantine ms0))
+           (p0 (mocknetstate-pipe ms))
+           (st0 (pipe/netpipestate-broker p0))
+           (ext (cs/netbrokerstate-v2-ext st0))
+           (rkey (cat (str (cs/netcaller-dom-id caller)) ":" (str (cs/netcaller-domain-gen caller))
+                      ":" (str handle) ":" (str handle-gen)))
+           (is-v2-retire (or (has (cs/netbrokerv2ext-closing-retire ext) handle)
+                             (and (has (cs/netbrokerv2ext-retire-receipts ext) rkey)
+                                  (fx= (cs/closeretirereceipt-status
+                                         (get (cs/netbrokerv2ext-retire-receipts ext) rkey))
+                                       (cs/RECEIPT-RETIRED))))))
+      (if is-v2-retire
+        (let* ((cr (corev2/net-poll-v2 st0 caller handle handle-gen))
+               (ms1 (os-net-mock-sync-fs-prov
+                      (with-pipe ms (pipe/net-pipe-with-broker p0 (cs/netcallresult-state cr)))
+                      (cs/netcaller-dom-id caller))))
+          (make-mockstepresult ms1 (cs/netcallresult-outcome cr) (cs/netcallresult-head cr) "" nil))
+        (let* ((wr (wp/os-net-wasm-port-dispatch (mocknetstate-port ms)
+                                                 (wp/WasmSysPoll caller handle handle-gen)))
+               (ms1 (os-net-mock-sync-fs-prov (with-port ms (wp/wasmportresult-port wr))
+                                              (cs/netcaller-dom-id caller))))
+          (make-mockstepresult ms1 (wp/wasmportresult-outcome wr) (wp/wasmportresult-head wr)
+                               (wp/wasmportresult-bytes wr) nil)))))
+
+  ;; Pump any remaining backpressured response body chunks into core after os-net-mock-recv
+  ;; frees RX buffer units; completes M3 and retires the connection once all bytes are published.
+  (def- pump-pending-rx ((ms MockNetState) (handle i64)) -> MockNetState
+    (let ((rxp (mocknetstate-rx-pending ms)))
+      (if (not (has rxp handle))
+        ms
+        (let* ((pend (get rxp handle))
+               (p0 (mocknetstate-pipe ms))
+               (st0 (pipe/netpipestate-broker p0))
+               (hgen (mockrxpending-handle-gen pend))
+               (cid (mockrxpending-conn-id pend))
+               (dom-id (mockrxpending-dom-id pend))
+               (rbody (mockrxpending-body pend))
+               (off (mockrxpending-offset pend)))
+          (if (or (not (has (cs/netbrokerstate-handles st0) handle))
+                  (not (fx= (cs/nethandleentry-handle-gen (get (cs/netbrokerstate-handles st0) handle)) hgen)))
+            (with-rx-pending (with-pipe ms (pipe/net-pipe-retire-conn p0 cid)) (del rxp handle))
+            (match (pump-rbody-chunks-loop st0 handle hgen rbody off (len rbody))
+              ((res/Err pub-code)
+               (let* ((ms-e (mockstepresult-state
+                              (mock-pub-err (with-pipe ms (pipe/net-pipe-retire-conn p0 cid))
+                                            dom-id handle hgen (abi/NetErrIndeterminate) pub-code))))
+                 (with-rx-pending ms-e (del rxp handle))))
+              ((res/Ok pub-pair)
+               (let ((st-pub (car pub-pair))
+                     (next-off (cdr pub-pair)))
+                 (if (fx>= next-off (len rbody))
+                   (let* ((m3 (pipe/net-s9-complete-m3
+                                (pipe/net-pipe-with-broker p0 st-pub)
+                                handle hgen cid (mockrxpending-head pend)))
+                          (p-ret (pipe/net-pipe-retire-conn (pipe/piperesult-pipe m3) cid))
+                          (ms1 (os-net-mock-sync-fs-prov (with-pipe ms p-ret) dom-id)))
+                     (with-rx-pending ms1 (del rxp handle)))
+                   (let* ((ms1 (with-pipe ms (pipe/net-pipe-with-broker p0 st-pub)))
+                          (pend1 (make-mockrxpending hgen cid dom-id (mockrxpending-head pend) rbody next-off)))
+                     (with-rx-pending ms1 (put rxp handle pend1))))))))))))
+
+  ;; Receive published body bytes from a mock handle via KernelPort, pumping further <= 64 KiB
+  ;; chunks from any backpressured response stream only after an authorized recv succeeds.
+  (def os-net-mock-recv ((ms0 MockNetState) (caller cs/NetCaller)
+                         (handle i64) (handle-gen i64) (max-bytes i64)) -> MockStepResult
+    (let* ((ms (mock-check-fs-quarantine ms0))
+           (wr (wp/os-net-wasm-port-dispatch (mocknetstate-port ms)
+                                             (wp/WasmSysRecv caller handle handle-gen max-bytes)))
+           (out (wp/wasmportresult-outcome wr))
+           (ms1 (os-net-mock-sync-fs-prov (with-port ms (wp/wasmportresult-port wr))
+                                          (cs/netcaller-dom-id caller)))
+           (can-pump (or (mock-outcome-ok-p out)
+                         (match (abi/netoutcome-res out) ((abi/NetPending) t) (_ nil))))
+           (ms2 (if can-pump (pump-pending-rx ms1 handle) ms1)))
+      (make-mockstepresult ms2 out (wp/wasmportresult-head wr)
+                           (wp/wasmportresult-bytes wr) nil)))
+
+  ;; Close a mock handle via KernelPort, retiring any pending backpressured connection and
+  ;; monotonically syncing FsStore provenance.
+  (def os-net-mock-close ((ms0 MockNetState) (caller cs/NetCaller)
+                          (handle i64) (handle-gen i64)) -> MockStepResult
+    (let* ((ms (mock-check-fs-quarantine ms0))
+           (wr (wp/os-net-wasm-port-dispatch (mocknetstate-port ms)
+                                             (wp/WasmSysClose caller handle handle-gen)))
+           (ms1 (os-net-mock-sync-fs-prov (with-port ms (wp/wasmportresult-port wr))
+                                          (cs/netcaller-dom-id caller)))
+           (rxp (mocknetstate-rx-pending ms1))
+           (still-live (has (cs/netbrokerstate-handles (wp/wasmportstate-broker (mocknetstate-port ms1))) handle))
+           (ms2 (if (and (has rxp handle) (not still-live))
+                  (let ((cid (mockrxpending-conn-id (get rxp handle))))
+                    (with-rx-pending (with-pipe ms1 (pipe/net-pipe-retire-conn (mocknetstate-pipe ms1) cid))
+                                     (del rxp handle)))
+                  ms1)))
+      (step-res ms2 (wp/wasmportresult-outcome wr))))
+
+  ;; Revoke a NetCap slot on mock via KernelPort.
+  (def os-net-mock-revoke ((ms0 MockNetState) (caller cs/NetCaller) (slot-id i64)) -> MockStepResult
+    (let* ((ms (mock-check-fs-quarantine ms0))
+           (wr (wp/os-net-wasm-port-dispatch (mocknetstate-port ms)
+                                             (wp/WasmSysRevoke caller slot-id)))
+           (ms1 (with-port ms (wp/wasmportresult-port wr))))
+      (step-res ms1 (wp/wasmportresult-outcome wr))))
+
+  ;; Latch cross-subsystem quarantine on mock (broker + FsStore + MockFsState).
+  (def os-net-mock-quarantine-latch ((ms MockNetState) (reason str)) -> MockNetState
+    (let* ((p1 (wp/os-net-wasm-port-quarantine-latch (mocknetstate-port ms) reason))
+           (mfs (mocknetstate-mock-fs ms))
+           (mfs1 (make-mockfsstate (mockfsstate-objs mfs) (mockfsstate-pickers mfs)
+                                   (mockfsstate-streams mfs) (mockfsstate-next-stream-id mfs) t)))
+      (with-mock-fs (with-port ms p1) mfs1)))
+
+  ;; Seed canonical aosn1_demo_t2h virtual hosts, fixture DNS, and AlienPic photo_7 + picker cap
+  ;; (Sections 8.3, 9.3, 10.1, 10.2).
+  (def os-net-mock-seed-demo-t2h ((ms0 MockNetState) (ca-digest str)
+                                  (photo7-bytes str) (photo7-cid str)) -> MockNetState
+    (let* ((tls-up (make-mocktlsidentity 13 ca-digest (list "upload.alienos.example") "" t "http/1.1" nil t))
+           (r-up (put (map) "PUT /v1/photos"
+                      (make-mockhttproute 201 (list (cons "x-stored" "photo_7")) "created" (MOCK-FAULT-NONE))))
+           (vh-up (make-mockvhost "upload.alienos.example" 443 tls-up r-up))
+           (tls-ex (make-mocktlsidentity 13 ca-digest (list "example.com") "" t "http/1.1" nil t))
+           (r-ex0 (put (map) "GET /"
+                       (make-mockhttproute 200 (list (cons "content-type" "text/plain")) "hello-alien" (MOCK-FAULT-NONE))))
+           (r-ex1 (put r-ex0 "GET /300"
+                       (make-mockhttproute 300 (list (cons "content-type" "text/plain")) "choices" (MOCK-FAULT-NONE))))
+           (r-ex2 (put r-ex1 "GET /304"
+                       (make-mockhttproute 304 (list (cons "etag" "\"v1\"")) "" (MOCK-FAULT-NONE))))
+           (r-ex3 (put r-ex2 "GET /redir"
+                       (make-mockhttproute 302 (list (cons "location" "https://example.com/")) "" (MOCK-FAULT-NONE))))
+           (vh-ex (make-mockvhost "example.com" 443 tls-ex r-ex3))
+           (ms1 (os-net-mock-add-vhost (os-net-mock-add-vhost ms0 vh-up) vh-ex))
+           (ms2 (os-net-mock-add-dns ms1 "upload.alienos.example"
+                                     (make-mockdnsfixture (list "93.184.216.34") 60 nil nil)))
+           (ms3 (os-net-mock-add-dns ms2 "example.com"
+                                     (make-mockdnsfixture (list "93.184.216.34") 60 nil nil)))
+           (ms4 (os-net-mock-add-dns ms3 "imds.alienos.example"
+                                     (make-mockdnsfixture (list "169.254.169.254") 60 nil nil)))
+           (ms5 (os-net-mock-add-dns ms4 "lan.alienos.example"
+                                     (make-mockdnsfixture (list "10.0.0.5") 60 nil nil)))
+           (ms6 (os-net-mock-add-dns ms5 "mixed.alienos.example"
+                                     (make-mockdnsfixture (list "93.184.216.34" "10.0.0.5") 60 nil nil)))
+           ;; Flagship user_photos photo_7: class 1, origin_foreign 0, allowed_sinks 27 (keeps 1,2,8,16; drops IPC-LOCAL & AI-AGENT).
+           (obj7 (make-mockfsobj 1 7 photo7-cid (len photo7-bytes) 1 6 0 27 photo7-bytes nil))
+           (ms7 (os-net-mock-add-fs-obj ms6 obj7))
+           ;; files-minted ONESHOT | SCOPED-OBJ ObjectCap (cap-kind 2, flags 3 = ONESHOT|SCOPED-OBJ, cid-pinned 1).
+           (pick7 (make-mockpickercap 101 1 6 1 1 7 photo7-cid 2 3 1 t 0)))
+      (os-net-mock-mint-picker ms7 pick7))))

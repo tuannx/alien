@@ -1,7 +1,7 @@
 -- @alien-proof: extracted
 /-
   OsBootCommitSafety: universal & multi-step inductive Lean 4 safety proofs for the AlienOS Boot Commit
-  Service (lib/os_boot_commit.aln) claim ring exclusivity, sticky C3 reboot-fence latching, C2 trial
+  Service (lib/os/boot_commit.aln) claim ring exclusivity, sticky C3 reboot-fence latching, C2 trial
   confirmation with watchdog margin, C6 RAM-only confirmation release under read-only/frozen media,
   and Section 0.20 strict unit precedence order (C2 < C4 < C4r < R0 < C5 < W1 < W0 < W2 < W3).
   Proved directly over the mechanically extracted kernel OsBootSmExtracted.

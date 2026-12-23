@@ -64,14 +64,6 @@
       ((ir/TI32x4) "i32x4") ((ir/TI16x8) "i16x8") ((ir/TMask4) "m4")
       ((ir/TMask2) "m2") ((ir/TMask8) "m8")))
 
-  ;; Find the 0-based index of delay line `rn` in `(program-delays p)`, or -1.
-  (def- delay-idx ((ds (list sc/DelaySpec)) (rn str) (i i64)) -> i64
-    (cond ((null ds) -1) ((equal (sc/delayspec-region (car ds)) rn) i) (t (delay-idx (cdr ds) rn (fx+ i 1)))))
-
-  ;; Find block buffer regions of step `si`.
-  (def- blk-bufs-of ((bb (list (pair i64 (list str)))) (si i64)) -> (list str)
-    (cond ((null bb) nil) ((fx= (car (car bb)) si) (cdr (car bb))) (t (blk-bufs-of (cdr bb) si))))
-
   ;; Emit an index expression as an int32_t C expression (wrapping in uint32_t to prevent UB).
   (def- emit-iexpr ((e ir/IExpr)) -> str
     (match e
@@ -261,13 +253,13 @@
       ((ir/XHadd ty a) (cat "adsp_hadd_" (ty-suf ty) "(" (emit-expr p si a) ")"))
       ((ir/XIn pt) (cat "in_p" (str pt)))
       ((ir/XDelayRead ln d)
-       (let* ((di (delay-idx (sc/program-delays p) ln 0))
+       (let* ((di (es/delay-index (sc/program-delays p) ln 0))
               (r (ir/kernel-find-region (sc/program-kernel p) ln))
               (cap (if (null r) 1 (ir/region-count r))))
          (cat "adsp_delay_rd(slab, " (str (es/slab-off-or0 p ln)) "u, " (str cap) ", dcur_" (str di) ", dwr_" (str di)
               ", " (emit-expr p si d) ")")))
       ((ir/XBlockIn pt j)
-       (let* ((rns (blk-bufs-of (sc/program-block-bufs p) si))
+       (let* ((rns (es/block-buffer-regions (sc/program-block-bufs p) si))
               (rn (nth pt rns)))
          (cat "adsp_rd_f32(slab, " (str (es/slab-off-or0 p rn)) "u + (size_t)(uint32_t)(" (emit-iexpr j) ") * 4u)")))))
 
@@ -319,15 +311,15 @@
             ind "}\n"))
       ((ir/SOut pt e) (cat ind "*out_p" (str pt) " = " (emit-expr p si e) ";\n"))
       ((ir/SDelayWrite ln v)
-       (let ((di (delay-idx (sc/program-delays p) ln 0)))
+       (let ((di (es/delay-index (sc/program-delays p) ln 0)))
          (cat ind "{ float _dw = " (emit-expr p si v) "; adsp_wr_f32(slab, " (str (es/slab-off-or0 p ln))
               "u + (size_t)(uint32_t)dcur_" (str di) " * 4u, _dw); dwr_" (str di) " = 1; }\n")))))
 
-  ;; Emit delay cursor & write-flag declarations at the top of a step function (cursor masked at load per §6.2).
+  ;; Emit delay cursor & write-flag declarations at the top of a step function (cursor masked at load per section 6.2).
   (def- emit-delay-locals ((p sc/Program) (lns (list str)) (promo bool) (acc str)) -> str
     (if (null lns) acc
       (let* ((ln (car lns))
-             (di (delay-idx (sc/program-delays p) ln 0))
+             (di (es/delay-index (sc/program-delays p) ln 0))
              (r (ir/kernel-find-region (sc/program-kernel p) ln))
              (cap (if (null r) 1 (ir/region-count r)))
              (soff (fx+ (es/slab-off-or0 p (sc/program-sched p)) (fx* (fx+ 1 di) 4))))
@@ -340,13 +332,13 @@
   ;; Emit promoted delay-cursor parameter declarations `, int32_t dcur_<di>`.
   (def- emit-dcur-params ((p sc/Program) (lns (list str)) (acc str)) -> str
     (if (null lns) acc
-      (let ((di (delay-idx (sc/program-delays p) (car lns) 0)))
+      (let ((di (es/delay-index (sc/program-delays p) (car lns) 0)))
         (emit-dcur-params p (cdr lns) (cat acc ", int32_t dcur_" (str di))))))
 
   ;; Emit promoted delay-cursor call arguments `, _dcur_<di>`.
   (def- emit-dcur-args ((p sc/Program) (lns (list str)) (acc str)) -> str
     (if (null lns) acc
-      (let ((di (delay-idx (sc/program-delays p) (car lns) 0)))
+      (let ((di (es/delay-index (sc/program-delays p) (car lns) 0)))
         (emit-dcur-args p (cdr lns) (cat acc ", _dcur_" (str di))))))
 
   ;; True when no crossfading step references a delay line (safe to promote delay cursors across segment loop).
@@ -367,17 +359,13 @@
   (def- emit-void-ins ((i i64) (n i64) (acc str)) -> str
     (if (fx>= i n) acc (emit-void-ins (fx+ i 1) n (cat acc "  (void)in_p" (str i) ";\n"))))
 
-  ;; Collect all delay-line region names for `step-promote-kstate` exclusion.
-  (def- c11-delay-rns ((ds (list sc/DelaySpec)) (acc (list str))) -> (list str)
-    (if (null ds) acc (c11-delay-rns (cdr ds) (cons (sc/delayspec-region (car ds)) acc))))
-
   ;; Return `(hoist . (ks-pre . (body . ks-post)))` for step `si` when it is a non-crossfaded `SKFrame` step.
   (def- c11-step-plan ((p sc/Program) (st ir/Step) (si i64))
       -> (pair (list ir/Stmt) (pair (list ir/Stmt) (pair (list ir/Stmt) (list ir/Stmt))))
     (if (and (equal (ir/step-kind st) (ir/SKFrame)) (null (sc/step-xf-bank p si)))
       (let* ((k (sc/program-kernel p))
              (sp (opt/step-split-licm k st))
-             (excl (opt/excl-kstate-rns k si (c11-delay-rns (sc/program-delays p) nil)))
+             (excl (opt/excl-kstate-rns k si (es/delay-regions (sc/program-delays p) nil)))
              (ks-cap (if (fx<= (len (car sp)) 48) 16 0))
              (kp (opt/step-promote-kstate k excl (car sp) (cdr sp) ks-cap)))
         (cons (car sp) kp))
@@ -1124,7 +1112,7 @@
             (cat acc "      { int32_t _dc = adsp_rd_i32(slab, " (str soff) "u); adsp_wr_i32(slab, " (str soff)
                  "u, (int32_t)(((uint32_t)_dc + 1u) & " (str (fx- cap 1)) "u)); }\n"))))))
 
-  ;; Emit segment-length clamping for every block and control step (clamped fill counters per §6.2/§6.6).
+  ;; Emit segment-length clamping for every block and control step (clamped fill counters per section 6.2/section 6.6).
   (def- emit-seg-min ((p sc/Program) (sts (list ir/Step)) (bi i64) (ci i64) (acc str)) -> str
     (if (null sts) acc
       (let* ((nd (len (sc/program-delays p)))
@@ -1185,7 +1173,7 @@
     (if (null sts) acc
       (match (ir/step-kind (car sts))
         ((ir/SKBlock _)
-         (let* ((rns (blk-bufs-of (sc/program-block-bufs p) si))
+         (let* ((rns (es/block-buffer-regions (sc/program-block-bufs p) si))
                 (fills (emit-blk-fills p bi rns (car sws) "")))
            (emit-per-frame-periodic p (cdr sts) (cdr sws) (fx+ si 1) (fx+ bi 1) ci (cat acc fills))))
         ((ir/SKControl _)
@@ -1266,29 +1254,6 @@
                    "      if (_hpnd) { _adsp_i_start_xf_" id "(slab, " poff "u); }\n"
                    "    }\n")))))))
 
-  ;; True when `ows` are strictly direct 1-to-1 `WireOut 0 0 .. co-1`.
-  (def- c11-direct-out-wires-p ((ows (list sc/Wire)) (ch i64) (co i64)) -> bool
-    (cond
-      ((null ows) (fx= ch co))
-      (t (match (car ows)
-           ((sc/WireOut si pt) (and (fx= si 0) (fx= pt ch) (c11-direct-out-wires-p (cdr ows) (fx+ ch 1) co)))
-           (_ nil)))))
-
-  ;; Try matching single-step independent-group `SFor` interchange for `p`.
-  (def- c11-try-sfi ((p sc/Program)) -> (? (pair (list ir/Stmt) opt/SForInterPlan))
-    (let* ((k (sc/program-kernel p))
-           (sts (ir/kernel-steps k))
-           (ci (ir/kernel-chans-in k))
-           (co (ir/kernel-chans-out k)))
-      (if (and (fx= (len sts) 1) (fx= ci 0) (fx>= co 1)
-               (null (sc/program-delays p)) (null (sc/program-banks p))
-               (equal (ir/step-kind (car sts)) (ir/SKFrame))
-               (c11-direct-out-wires-p (sc/program-out-wires p) 0 co))
-        (let* ((sp (opt/step-split-licm k (car sts)))
-               (pl (opt/step-match-sfor-interchange k co (car sp) (cdr sp))))
-          (if (null pl) nil (cons (car sp) pl)))
-        nil)))
-
   ;; Emit C11 zero-seeding of `_adsp_io_out[0..co-1][fr]` to exact `+0.0f`.
   (def- emit-c11-zero-outs ((ch i64) (co i64) (acc str)) -> str
     (if (fx>= ch co) acc
@@ -1354,38 +1319,6 @@
         (emit-c11-sfi-tails p (opt/sfi-tail-outs plan) "")
         "      }\n"
         "    }\n")))
-
-  ;; True when `ws` are strictly direct 1-to-1 `WireIn 0 .. ci-1`.
-  (def- c11-direct-in-wires-p ((ws (list sc/Wire)) (ch i64) (ci i64)) -> bool
-    (cond
-      ((null ws) (fx= ch ci))
-      (t (match (car ws)
-           ((sc/WireIn c) (and (fx= c ch) (c11-direct-in-wires-p (cdr ws) (fx+ ch 1) ci)))
-           (_ nil)))))
-
-  ;; True when every bank in `bs` other than `xf-id` has `fade_len <= 0`.
-  (def- c11-other-banks-noxf-p ((bs (list sc/BankSpec)) (xf-id i64)) -> bool
-    (if (null bs) t
-      (let ((b (car bs)))
-        (and (or (fx= (sc/bankspec-id b) xf-id) (fx<= (sc/bankspec-fade-len b) 0))
-             (c11-other-banks-noxf-p (cdr bs) xf-id)))))
-
-  ;; Try matching single-step multi-channel cascade-stage interchange for `p` (e.g., W1 `biquad8`).
-  (def- c11-try-cascade ((p sc/Program)) -> (? opt/CascadePlan)
-    (let* ((k (sc/program-kernel p))
-           (sts (ir/kernel-steps k))
-           (ci (ir/kernel-chans-in k))
-           (co (ir/kernel-chans-out k))
-           (xb (sc/step-xf-bank p 0))
-           (xf-id (if (null xb) -1 (sc/bankspec-id xb))))
-      (if (and (fx= (len sts) 1) (fx>= ci 1) (fx>= co 1)
-               (null (sc/program-delays p))
-               (c11-other-banks-noxf-p (sc/program-banks p) xf-id)
-               (equal (ir/step-kind (car sts)) (ir/SKFrame))
-               (c11-direct-in-wires-p (car (sc/program-step-wires p)) 0 ci)
-               (c11-direct-out-wires-p (sc/program-out-wires p) 0 co))
-        (opt/step-match-cascade-interchange k ci co (ir/step-body (car sts)))
-        nil)))
 
   ;; Emit seed copies `io_out[out_p][fr] = io_in[in_p][fr]` inside cascade seed loop.
   (def- emit-c11-cas-seed ((cs (list opt/CascadeChan)) (acc str)) -> str
@@ -1618,8 +1551,8 @@
   ;; `next_pos` so each entry publishes `pos` only after its output epilogue finishes (section 5.4/5.5).
   (def- emit-run-core ((p sc/Program)) -> str
     (let* ((sts (ir/kernel-steps (sc/program-kernel p)))
-           (sfi (c11-try-sfi p))
-           (cas (if (null sfi) (c11-try-cascade p) nil))
+           (sfi (es/match-single-frame-sfi p nil -1))
+           (cas (if (null sfi) (es/match-single-frame-cascade p) nil))
            (seg-code
              (cond
                ((not (null sfi)) (emit-c11-sfi-seg p (car sfi) (cdr sfi)))

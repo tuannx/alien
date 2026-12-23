@@ -1,0 +1,164 @@
+;;; lib/os/net_ipv6_route.aln -- Opt-in pure IPv6 S0 normalization & native interface route wrapper.
+;;;
+;;; Pure (--caps none --strict-types), imports ONLY os.net_abi, os.net_access, os.net_ipv6_access,
+;;; os.net_core_route, and result (ZERO os.net_core_state, ZERO crypto, ZERO os.sys).
+;;; Injected strictly by IPv6-enabled profile roots (T2-native-dualstack, T2-native-tls, T2-host-v2)
+;;; as a pure callback into os.net_dns and os.net_core_route so IPv4-only T1/T1-HAL/T1-TLS* keep
+;;; zero os.net_ipv6* imports and fail closed ERR_NOSYS when absent.
+;;; Specification: docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Sections 1.1, 3.1, 7.1.
+
+(module os.net_ipv6_route
+  (export
+    ;; Projected IPv6 interface row & normalization outcome types
+    V6IfcRow make-v6ifcrow v6ifcrow-p
+    v6ifcrow-ifc-id v6ifcrow-ifc-up v6ifcrow-has-v6
+    v6ifcrow-ipv6 v6ifcrow-link-local-ipv6 v6ifcrow-v6-prefix-len v6ifcrow-gateway-ipv6
+    V6NormOutcome V6NormV4 V6NormV6 V6NormDeny
+    V6RouteHooks make-v6routehooks v6routehooks-p
+    v6routehooks-norm-s0 v6routehooks-scan-ifcs v6routehooks-classify
+    ;; Live S0 normalization, per-row native interface scan, and profile callback bundle
+    v6-route-norm-s0 v6-route-scan-ifcs v6-route-scan-ifcs-counted
+    v6-route-classify v6-route-hooks-default)
+
+  (import os.net_abi :as abi)
+  (import os.net_access :as acc)
+  (import os.net_ipv6_access :as v6a)
+  (import os.net_core_route :as rt)
+  (import result :as res)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Projected Interface Row, S0 Normalization Outcome & Callback Bundle
+  ;; ---------------------------------------------------------------------------
+
+  ;; Family-neutral projected native interface row for IPv6 effective-zone scanning (no NetBrokerState import).
+  (struct V6IfcRow
+    (ifc-id i64) (ifc-up bool) (has-v6 bool)
+    (ipv6 str) (link-local-ipv6 str) (v6-prefix-len i64) (gateway-ipv6 str))
+
+  ;; Result of S0 single-point address-family normalization on a 16-byte raw IPv6 address.
+  (data V6NormOutcome
+    (V6NormV4 (addr4 str))
+    (V6NormV6 (addr6 str))
+    (V6NormDeny (reason str)))
+
+  ;; Pure callback bundle injected by IPv6-enabled profile roots into os.net_dns and os.net_core_route.
+  (struct V6RouteHooks
+    (norm-s0 (fn (str) V6NormOutcome))
+    (scan-ifcs (fn (str i64 (list V6IfcRow)) i64))
+    (classify (fn (str bool (list V6IfcRow)) (pair i64 (pair i64 i64)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Hextet Projection & S0 Address-Family Normalization (V6_2)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Read big-endian 16-bit hextet idx (0..7) from a 16-byte raw IPv6 address.
+  (def- v6-hextet ((b str) (idx i64)) -> i64
+    (let ((o (fxshl idx 1)))
+      (fxor (fxshl (byte b o) 8) (byte b (fx+ o 1)))))
+
+  ;; True iff 16-byte gateway address is a usable non-unspecified, non-multicast IPv6 unicast address.
+  (def- v6-gw-usable-p ((gw str)) -> bool
+    (if (not (fx= (len gw) 16))
+      nil
+      (let ((h0 (v6-hextet gw 0)) (h1 (v6-hextet gw 1))
+            (h2 (v6-hextet gw 2)) (h3 (v6-hextet gw 3))
+            (h4 (v6-hextet gw 4)) (h5 (v6-hextet gw 5))
+            (h6 (v6-hextet gw 6)) (h7 (v6-hextet gw 7)))
+        (v6a/os-net-v6-wire-src-ok h0 h1 h2 h3 h4 h5 h6 h7))))
+
+  ;; Normalize a 16-byte IPv6 address ONCE at first materialization via os-net-v6-norm-family:
+  ;; denies malformed/NAT64 (64:ff9b::/96), maps ::ffff:0:0/96 to canonical 4-byte IPv4, else native IPv6.
+  (def v6-route-norm-s0 ((ip6 str)) -> V6NormOutcome
+    (if (not (fx= (len ip6) 16))
+      (V6NormDeny "v6_bad_len")
+      (let ((fam (v6a/os-net-v6-norm-family
+                   (v6-hextet ip6 0) (v6-hextet ip6 1) (v6-hextet ip6 2) (v6-hextet ip6 3)
+                   (v6-hextet ip6 4) (v6-hextet ip6 5) (v6-hextet ip6 6) (v6-hextet ip6 7))))
+        (cond
+          ((fx= fam (v6a/V6-FAM-V4)) (V6NormV4 (sub ip6 12 16)))
+          ((fx= fam (v6a/V6-FAM-V6)) (V6NormV6 ip6))
+          (t (V6NormDeny "v6_nat64_or_invalid"))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Per-Row Native Interface Effective-Zone Scan (V6_3)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Classify a single has_v6=1 interface row's prefix-match code: 2 = deny, 1 = on-link, 0 = off-link.
+  (def- v6-row-prefix-match ((ip6 str) (row V6IfcRow)) -> i64
+    (let ((own6 (v6ifcrow-ipv6 row))
+          (ll6 (v6ifcrow-link-local-ipv6 row))
+          (plen (v6ifcrow-v6-prefix-len row)))
+      (if (or (not (fx= (len own6) 16)) (not (fx= (len ll6) 16))
+              (fx< plen 8) (fx> plen 126))
+        2
+        (let* ((same-pfx (rt/os-net-ipv6-on-link-p ip6 own6 plen))
+               (is-anycast (and same-pfx (rt/os-net-ipv6-subnet-anycast-p ip6 plen)))
+               (is-own (or (equal ip6 own6) (equal ip6 ll6))))
+          (cond
+            ((or is-own is-anycast) 2)
+            (same-pfx 1)
+            (t 0))))))
+
+  ;; True iff row has the point-to-point dynamic WWAN IPv6 shape (v6-prefix-len 0, empty link-local & gateway).
+  (def- v6-row-p2p-wwan-p ((row V6IfcRow)) -> bool
+    (and (fx= (v6ifcrow-v6-prefix-len row) 0)
+         (equal (v6ifcrow-link-local-ipv6 row) "")
+         (equal (v6ifcrow-gateway-ipv6 row) "")))
+
+  ;; Tail-recursive fold over projected native interfaces calling os-net-v6-ifc-step per active has_v6=1 row.
+  ;; Skips unassigned p2p WWAN rows without denying siblings, and denies PUBLIC when zero v6 rows were scanned.
+  (def- scan-ifcs-loop ((ip6 str) (rows (list V6IfcRow)) (acc-z i64) (steps i64)) -> (pair i64 i64)
+    (if (null rows)
+      (if (and (fx= steps 0) (fx= acc-z (v6a/V6-ZONE-PUBLIC)))
+        (cons 0 0)
+        (cons (v6a/os-net-v6-ifc-finalize acc-z) steps))
+      (let ((r (car rows)))
+        (cond
+          ((not (v6ifcrow-has-v6 r))
+           (scan-ifcs-loop ip6 (cdr rows) acc-z steps))
+          ((v6-row-p2p-wwan-p r)
+           (let ((own6 (v6ifcrow-ipv6 r)))
+             (if (equal own6 "")
+               (scan-ifcs-loop ip6 (cdr rows) acc-z steps)
+               (let* ((up (if (v6ifcrow-ifc-up r) 1 0))
+                      (valid16 (fx= (len own6) 16))
+                      (pm (if (or (not valid16) (equal ip6 own6)) 2 0))
+                      (gw (if valid16 1 0))
+                      (nz (v6a/os-net-v6-ifc-step up pm gw acc-z)))
+                 (scan-ifcs-loop ip6 (cdr rows) nz (fx+ steps 1))))))
+          (t
+           (let* ((up (if (v6ifcrow-ifc-up r) 1 0))
+                  (pm (v6-row-prefix-match ip6 r))
+                  (gw (if (v6-gw-usable-p (v6ifcrow-gateway-ipv6 r)) 1 0))
+                  (nz (v6a/os-net-v6-ifc-step up pm gw acc-z)))
+             (scan-ifcs-loop ip6 (cdr rows) nz (fx+ steps 1))))))))
+
+  ;; Fold projected native interfaces via os-net-v6-ifc-step, returning (eff-zone . step-calls).
+  (def v6-route-scan-ifcs-counted ((ip6 str) (raw-zone i64) (rows (list V6IfcRow))) -> (pair i64 i64)
+    (if (not (fx= (len ip6) 16))
+      (cons 0 0)
+      (scan-ifcs-loop ip6 rows (v6a/os-net-v6-ifc-init raw-zone) 0)))
+
+  ;; Fold projected native interfaces via os-net-v6-ifc-step, returning effective zone (0..3).
+  (def v6-route-scan-ifcs ((ip6 str) (raw-zone i64) (rows (list V6IfcRow))) -> i64
+    (car (v6-route-scan-ifcs-counted ip6 raw-zone rows)))
+
+  ;; Full single-point IPv6 classification returning (norm-family . (eff-zone . step-calls)):
+  ;; NAT64/invalid -> (-1 . (0 . 0)), ::ffff:0:0/96 -> (4 . (0 . 0)) (caller routes IPv4, 0 v6 scans),
+  ;; hosted native IPv6 -> (6 . (raw-z . 0)), native IPv6 -> (6 . (eff-z . step-calls)).
+  (def v6-route-classify ((ip6 str) (is-native bool) (rows (list V6IfcRow)))
+    -> (pair i64 (pair i64 i64))
+    (match (v6-route-norm-s0 ip6)
+      ((V6NormDeny _r) (cons (v6a/V6-FAM-DENY) (cons 0 0)))
+      ((V6NormV4 _v4) (cons (v6a/V6-FAM-V4) (cons 0 0)))
+      ((V6NormV6 a6)
+       (let ((raw-z (acc/os-net-zone-v6
+                      (v6-hextet a6 0) (v6-hextet a6 1) (v6-hextet a6 2) (v6-hextet a6 3)
+                      (v6-hextet a6 4) (v6-hextet a6 5) (v6-hextet a6 6) (v6-hextet a6 7))))
+         (if (not is-native)
+           (cons (v6a/V6-FAM-V6) (cons raw-z 0))
+           (cons (v6a/V6-FAM-V6) (v6-route-scan-ifcs-counted a6 raw-z rows)))))))
+
+  ;; Construct the default pure IPv6 route callback bundle for IPv6-enabled profile roots.
+  (def v6-route-hooks-default () -> V6RouteHooks
+    (make-v6routehooks v6-route-norm-s0 v6-route-scan-ifcs v6-route-classify)))

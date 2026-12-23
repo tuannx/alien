@@ -1,6 +1,6 @@
 # Query & Diff Engines Benchmark (`bench/query/`)
 
-Pinned, rotated, interleaved benchmark comparing Alien's pure-stdlib SQL, JSONPath, GraphQL, and Myers Diff engines (`lib/sql*.aln`, `lib/jsonpath*.aln`, `lib/graphql*.aln`, `lib/text/diff*.aln`, `-O2`) against C (`c-sqlite3`, `c-myers` verified clean under ASan + UBSan + LSan, and GNU `diff`), Go, Node.js, and Python across five workloads with full SHA-256 / patch-apply verification.
+Pinned, rotated, interleaved benchmark comparing Alien's pure-stdlib SQL, JSONPath, GraphQL, and Myers Diff engines (`lib/store/sql*.aln`, `lib/jtools/jsonpath*.aln`, `lib/graphql*.aln`, `lib/text/diff*.aln`, `-O2`) against C (`c-sqlite3`, `c-myers` verified clean under ASan + UBSan + LSan, and GNU `diff`), Go, Node.js, and Python across five workloads with full SHA-256 / patch-apply verification.
 
 ## Reproducing
 

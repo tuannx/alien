@@ -15,6 +15,7 @@
     ReqEnv make-reqenv reqenv-p reqenv-now-unix reqenv-now-ms reqenv-nonce reqenv-authenticated reqenv-principal reqenv-tenant
     WebReq make-webreq webreq-p webreq-proto webreq-method webreq-path webreq-raw-query webreq-authority
     webreq-headers webreq-params webreq-body webreq-peer-addr webreq-tls-peer-cert webreq-deadline-ns webreq-req-id
+    webreq-with-path
     WebResp make-webresp webresp-p webresp-status webresp-headers webresp-trailers webresp-body webresp-raw-html-unsafe
     WebErr WebErrBadRequest WebErrRouteConflict WebErrUnauthorized WebErrForbidden WebErrNotFound
     WebErrMethodNotAllowed WebErrPayloadTooLarge WebErrRateLimited WebErrInternal WebErrProtocol
@@ -534,44 +535,77 @@
           (qkey-eq-clean-loop q key (fx+ i 1) kn)
           nil))))
 
-  ;; Fast check that q[0..kn) matches key and key contains no '=' or '&' (inline for 0..4 B keys).
+  ;; Fast check that q[0..kn) matches key and key contains no '=' or '&' (word loads for 2..4 B keys).
   (def- qkey-eq-clean-p ((q str) (key str) (kn i64)) -> bool
     (case kn
-      (0 t)
-      (1 (let ((b0 (byte key 0))) (and (fx= (byte q 0) b0) (not (fx= b0 61)) (not (fx= b0 38)))))
-      (2
-       (let ((b0 (byte key 0)) (b1 (byte key 1)))
-         (and (fx= (byte q 0) b0) (fx= (byte q 1) b1)
-              (not (fx= b0 61)) (not (fx= b0 38)) (not (fx= b1 61)) (not (fx= b1 38)))))
       (3
-       (let ((b0 (byte key 0)) (b1 (byte key 1)) (b2 (byte key 2)))
-         (and (fx= (byte q 0) b0) (fx= (byte q 1) b1) (fx= (byte q 2) b2)
-              (not (fx= b0 61)) (not (fx= b0 38)) (not (fx= b1 61)) (not (fx= b1 38))
-              (not (fx= b2 61)) (not (fx= b2 38)))))
+       (let ((k01 (bytes-u16-at key 0)) (k2 (byte key 2)))
+         (and (fx= (bytes-u16-at q 0) k01) (fx= (byte q 2) k2)
+              (let ((b0 (fxand k01 255)) (b1 (fxshr k01 8)))
+                (and (not (fx= b0 61)) (not (fx= b0 38)) (not (fx= b1 61)) (not (fx= b1 38))
+                     (not (fx= k2 61)) (not (fx= k2 38)))))))
       (4
-       (let ((b0 (byte key 0)) (b1 (byte key 1)) (b2 (byte key 2)) (b3 (byte key 3)))
-         (and (fx= (byte q 0) b0) (fx= (byte q 1) b1) (fx= (byte q 2) b2) (fx= (byte q 3) b3)
-              (not (fx= b0 61)) (not (fx= b0 38)) (not (fx= b1 61)) (not (fx= b1 38))
-              (not (fx= b2 61)) (not (fx= b2 38)) (not (fx= b3 61)) (not (fx= b3 38)))))
+       (let ((kw (bytes-u32-at key 0)))
+         (and (fx= (bytes-u32-at q 0) kw)
+              (let ((x1 (fxxor kw 1027423549)) (x2 (fxxor kw 640034342)))
+                (fx= (fxand (fxor (fxand (fx- x1 16843009) (fxxor x1 4294967295))
+                                  (fxand (fx- x2 16843009) (fxxor x2 4294967295)))
+                            2155905152) 0)))))
+      (2
+       (let ((k01 (bytes-u16-at key 0)))
+         (and (fx= (bytes-u16-at q 0) k01)
+              (let ((b0 (fxand k01 255)) (b1 (fxshr k01 8)))
+                (and (not (fx= b0 61)) (not (fx= b0 38)) (not (fx= b1 61)) (not (fx= b1 38)))))))
+      (1 (let ((b0 (byte key 0))) (and (fx= (byte q 0) b0) (not (fx= b0 61)) (not (fx= b0 38)))))
+      (0 t)
       (else
        (if (fx<= kn 12)
          (qkey-eq-clean-loop q key 0 kn)
          (and (string-eq-at q 0 key) (fx< (bytes-find-byte key 0 61) 0) (fx< (bytes-find-byte key 0 38) 0))))))
 
+  ;; 4-byte SWAR '&' (38) detector mask on 32-bit word w (nonzero iff any byte is '&').
+  (defmacro amp-u32-mask (w)
+    `(let ((ax# (fxxor ,w 640034342)))
+       (fxand (fxand (fx- ax# 16843009) (fxxor ax# 4294967295)) 2155905152)))
+
   ;; Lookup the first matching raw query parameter value on req (zero map allocation).
-  ;; Fast-paths the common first-parameter "key=val" shape when key itself contains neither '=' nor '&'.
+  ;; Inlines 2..4 B key match and 1..7 B clean value scan to avoid qkey-eq-clean-p and bytes-find-byte calls.
   (def req-query-get ((req WebReq) (key str)) -> (? str)
     (let* ((q (webreq-raw-query req))
            (n (len q))
            (kn (len key)))
       (cond
         ((fx= n 0) nil)
-        ((and (fx> n kn) (fx= (byte q kn) 61) (qkey-eq-clean-p q key kn))
-         (let ((vs (fx+ kn 1)))
-           (if (fx>= vs n)
-             ""
-             (let ((amp (bytes-find-byte q vs 38)))
-               (sub q vs (if (fx< amp 0) n amp))))))
+        ((and (fx> n kn) (fx= (byte q kn) 61)
+              (cond
+                ((fx= kn 3)
+                 (let ((k01 (bytes-u16-at key 0)) (k2 (byte key 2)))
+                   (and (fx= (bytes-u16-at q 0) k01) (fx= (byte q 2) k2)
+                        (let ((b0 (fxand k01 255)) (b1 (fxshr k01 8)))
+                          (and (not (fx= b0 61)) (not (fx= b0 38)) (not (fx= b1 61)) (not (fx= b1 38))
+                               (not (fx= k2 61)) (not (fx= k2 38)))))))
+                ((fx= kn 4)
+                 (let ((kw (bytes-u32-at key 0)))
+                   (and (fx= (bytes-u32-at q 0) kw)
+                        (let ((x1 (fxxor kw 1027423549)) (x2 (fxxor kw 640034342)))
+                          (fx= (fxand (fxor (fxand (fx- x1 16843009) (fxxor x1 4294967295))
+                                            (fxand (fx- x2 16843009) (fxxor x2 4294967295)))
+                                      2155905152) 0)))))
+                (t (qkey-eq-clean-p q key kn))))
+         (let* ((vs (fx+ kn 1))
+                (rem (fx- n vs)))
+           (cond
+             ((fx<= rem 0) "")
+             ((and (fx>= rem 4) (fx<= rem 7)
+                   (fx= (fxor (amp-u32-mask (bytes-u32-at q vs)) (amp-u32-mask (bytes-u32-at q (fx- n 4)))) 0))
+              (sub q vs n))
+             ((and (fx= rem 1) (not (fx= (byte q vs) 38))) (sub q vs n))
+             ((and (fx= rem 2) (not (fx= (byte q vs) 38)) (not (fx= (byte q (fx+ vs 1)) 38))) (sub q vs n))
+             ((and (fx= rem 3) (not (fx= (byte q vs) 38)) (not (fx= (byte q (fx+ vs 1)) 38)) (not (fx= (byte q (fx+ vs 2)) 38)))
+              (sub q vs n))
+             (t
+              (let ((amp (bytes-find-byte q vs 38)))
+                (sub q vs (if (fx< amp 0) n amp)))))))
         (t (query-scan q 0 n key)))))
 
   ;; Build an empty-body response (e.g. 204, 304, 405).
@@ -714,35 +748,33 @@
           nil
           (parse-digits-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)))))))
 
-  ;; Parse a strict non-negative ASCII decimal integer (for Content-Length and typed route params).
+  ;; Parse a strict non-negative ASCII decimal integer (fast unrolled 1..4 digit paths, zero jump table).
   (def parse-nonneg-i64-strict ((s str)) -> (? i64)
     (let ((n (len s)))
-      (case n
-        (1
-         (let ((d0 (fx- (byte s 0) 48)))
-           (if (and (fx>= d0 0) (fx<= d0 9)) d0 nil)))
-        (2
-         (let ((d0 (fx- (byte s 0) 48)) (d1 (fx- (byte s 1) 48)))
-           (if (and (fx>= d0 0) (fx<= d0 9) (fx>= d1 0) (fx<= d1 9))
-             (fx+ (fx* d0 10) d1)
-             nil)))
-        (3
+      (cond
+        ((fx= n 3)
          (let ((d0 (fx- (byte s 0) 48)) (d1 (fx- (byte s 1) 48)) (d2 (fx- (byte s 2) 48)))
            (if (and (fx>= d0 0) (fx<= d0 9) (fx>= d1 0) (fx<= d1 9) (fx>= d2 0) (fx<= d2 9))
              (fx+ (fx* (fx+ (fx* d0 10) d1) 10) d2)
              nil)))
-        (4
-         (let ((d0 (fx- (byte s 0) 48)) (d1 (fx- (byte s 1) 48))
-               (d2 (fx- (byte s 2) 48)) (d3 (fx- (byte s 3) 48)))
-           (if (and (fx>= d0 0) (fx<= d0 9) (fx>= d1 0) (fx<= d1 9)
-                    (fx>= d2 0) (fx<= d2 9) (fx>= d3 0) (fx<= d3 9))
-             (fx+ (fx* (fx+ (fx* (fx+ (fx* d0 10) d1) 10) d2) 10) d3)
+        ((fx= n 4)
+         (let ((w (bytes-u32-at s 0)))
+           (if (fx= (fxand (fxor w (fxor (fx+ w 1179010630) (fxxor (fx- (fxor w 2155905152) 808464432) 2155905152))) 2155905152) 0)
+             (let* ((t0 (fx- w 808464432))
+                    (p (fx+ (fx* (fxand t0 16711935) 10) (fxand (fxshr t0 8) 16711935))))
+               (fx+ (fx* (fxand p 65535) 100) (fxshr p 16)))
              nil)))
-        (else
-         (cond
-           ((or (fx= n 0) (fx> n 18)) nil)
-           ((fx<= n 16) (parse-digits-short s 0 n 0))
-           (t (parse-digits-loop s 0 n 0)))))))
+        ((fx= n 2)
+         (let ((d0 (fx- (byte s 0) 48)) (d1 (fx- (byte s 1) 48)))
+           (if (and (fx>= d0 0) (fx<= d0 9) (fx>= d1 0) (fx<= d1 9))
+             (fx+ (fx* d0 10) d1)
+             nil)))
+        ((fx= n 1)
+         (let ((d0 (fx- (byte s 0) 48)))
+           (if (and (fx>= d0 0) (fx<= d0 9)) d0 nil)))
+        ((or (fx= n 0) (fx> n 18)) nil)
+        ((fx<= n 16) (parse-digits-short s 0 n 0))
+        (t (parse-digits-loop s 0 n 0)))))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. RFC 9110 8.6 HEAD Framing & RFC 8297 103 Early Hints

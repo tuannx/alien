@@ -1,0 +1,417 @@
+;;; lib/store/crdt.aln -- Pure state-based CRDTs: vector and Lamport clocks, PN-counter, add-wins OR-set, LWW map
+;;; Usage:
+;;;   (import store.crdt :as cr)
+;;;   (cr/vc-compare a b)                         ; -> (cr/Before) | (cr/After) | (cr/Equal) | (cr/Concurrent)
+;;;   (cr/pn-value (cr/pn-merge x y))             ; merges are commutative, associative and idempotent
+;;;   (cr/orset-members (cr/orset-merge s1 s2))   ; add-wins: a concurrent add survives a remove
+;;;   Compile with: build/alien --lib-dir lib --caps none --strict-types --file app.aln ...
+;;;
+;;; 100% pure (`--caps none --strict-types`). Every type is a join semilattice: merge is the least upper bound, so
+;;; replicas that exchange states in any order, any number of times and across any partition converge to equal
+;;; states (strong eventual consistency). Replica ids are integers in [0, 2^24) and per-replica counters stay below
+;;; 2^36, so a dot packs into one fixnum; mutators given an id or counter out of range return (res/Err "crdt: ...")
+;;; and no entry point raises. The op-based collaborative text CRDT (RGA) is crdt_rga and the binary sync codec
+;;; is crdt_wire.
+
+(module store.crdt
+  (import result :as res)
+  (import common_util :as _cu)
+  (export VcOrd Before After Equal Concurrent VClock vc-empty vc-get vc-set vc-inc vc-merge vc-leq vc-compare
+          vc-entries vc-from-entries vc-equal Lamport make-lamport lamport-time lamport-replica lamport-new lamport-tick
+          lamport-observe lamport-compare PNCounter pn-empty pn-inc pn-dec pn-value pn-merge pn-equal ORSet orset-empty
+          orset-add orset-remove orset-contains orset-members orset-merge orset-equal LwwEntry lwwentry-val lwwentry-ts
+          lwwentry-replica lwwentry-dead LwwMap lww-empty lww-set lww-remove lww-get lww-entries lww-merge lww-equal
+          crdt-max-replica crdt-max-counter crdt-valid-replica-p)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Shared helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Largest replica id (2^24 - 1).
+  (def crdt-max-replica () -> i64
+    16777215)
+
+  ;; Largest per-replica counter or Lamport time (2^36 - 1).
+  (def crdt-max-counter () -> i64
+    68719476735)
+
+  ;; True when r is a valid replica id.
+  (def crdt-valid-replica-p ((r i64)) -> bool
+    (and (fx>= r 0) (fx<= r (crdt-max-replica))))
+
+  ;; Keys of m in ascending order.
+  (def- int-keys ((m (map i64 i64))) -> (list i64)
+    (sort-ints (map-keys m)))
+
+  ;; Ascending merge sort of fixnums.
+  (def- sort-ints ((xs (list i64))) -> (list i64)
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((h (halve xs (length xs))))
+        (_cu/qos-merge (sort-ints (car h)) (sort-ints (cdr h)) nil))))
+
+  ;; Splits xs into its first n/2 elements and the rest.
+  (def- halve ((xs (list i64)) (n i64)) -> (pair (list i64) (list i64))
+    (_cu/take-split xs (fx/ n 2) nil))
+
+  ;; Byte-wise comparison of strings: -1, 0 or 1.
+  (def- str-cmp ((a str) (b str)) -> i64
+    (str-cmp-at a b 0))
+
+  ;; str-cmp from byte i.
+  (def- str-cmp-at ((a str) (b str) (i i64)) -> i64
+    (cond
+      ((and (fx>= i (len a)) (fx>= i (len b))) 0)
+      ((fx>= i (len a)) -1)
+      ((fx>= i (len b)) 1)
+      ((fx< (byte a i) (byte b i)) -1)
+      ((fx> (byte a i) (byte b i)) 1)
+      (t (str-cmp-at a b (fx+ i 1)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Vector clocks
+  ;; ---------------------------------------------------------------------------
+
+  ;; Causal order between two vector clocks.
+  (data VcOrd (Before) (After) (Equal) (Concurrent))
+
+  ;; Vector clock: replica id -> counter (absent means 0; zero entries are never stored).
+  (struct VClock (m (map i64 i64)))
+
+  ;; The zero clock.
+  (def vc-empty () -> VClock
+    (make-vclock (map)))
+
+  ;; Counter of replica r (0 when absent).
+  (def vc-get ((v VClock) (r i64)) -> i64
+    (get-or (vclock-m v) r 0))
+
+  ;; v with replica r's counter set to c (Err when r or c is out of range).
+  (def vc-set ((v VClock) (r i64) (c i64)) -> (res/Result VClock str)
+    (cond
+      ((not (crdt-valid-replica-p r)) (res/Err "crdt: replica id out of range"))
+      ((or (fx< c 0) (fx> c (crdt-max-counter))) (res/Err "crdt: counter out of range"))
+      ((fx= c 0) (res/Ok (make-vclock (del (vclock-m v) r))))
+      (t (res/Ok (make-vclock (put (vclock-m v) r c))))))
+
+  ;; v with replica r's counter incremented (Err when r is out of range or the counter is exhausted).
+  (def vc-inc ((v VClock) (r i64)) -> (res/Result VClock str)
+    (vc-set v r (fx+ (vc-get v r) 1)))
+
+  ;; Pointwise maximum of a and b (the join).
+  (def vc-merge ((a VClock) (b VClock)) -> VClock
+    (make-vclock
+      (map-fold (lambda ((acc (map i64 i64)) (k i64) (x i64)) -> (map i64 i64)
+                  (if (fx> x (get-or acc k 0)) (put acc k x) acc))
+                (vclock-m a) (vclock-m b))))
+
+  ;; True when every counter of a is at most b's.
+  (def vc-leq ((a VClock) (b VClock)) -> bool
+    (vc-leq-keys (map-keys (vclock-m a)) a b))
+
+  ;; vc-leq over the listed replicas of a.
+  (def- vc-leq-keys ((ks (list i64)) (a VClock) (b VClock)) -> bool
+    (cond ((null ks) t) ((fx> (vc-get a (car ks)) (vc-get b (car ks))) nil) (t (vc-leq-keys (cdr ks) a b))))
+
+  ;; Causal order of a relative to b.
+  (def vc-compare ((a VClock) (b VClock)) -> VcOrd
+    (let ((ab (vc-leq a b)) (ba (vc-leq b a)))
+      (cond ((and ab ba) (Equal)) (ab (Before)) (ba (After)) (t (Concurrent)))))
+
+  ;; True when a and b hold the same counters.
+  (def vc-equal ((a VClock) (b VClock)) -> bool
+    (and (vc-leq a b) (vc-leq b a)))
+
+  ;; Entries as (replica . counter) pairs in ascending replica order.
+  (def vc-entries ((v VClock)) -> (list (pair i64 i64))
+    (vc-entries-of (int-keys (vclock-m v)) (vclock-m v) nil))
+
+  ;; Pairs for the listed replicas.
+  (def- vc-entries-of ((ks (list i64)) (m (map i64 i64)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null ks) (reverse acc) (vc-entries-of (cdr ks) m (cons (cons (car ks) (get-or m (car ks) 0)) acc))))
+
+  ;; Clock from (replica . counter) pairs (later duplicates win), or Err on an out-of-range entry.
+  (def vc-from-entries ((es (list (pair i64 i64)))) -> (res/Result VClock str)
+    (vc-from-loop es (vc-empty)))
+
+  ;; Folds the pairs es into v.
+  (def- vc-from-loop ((es (list (pair i64 i64))) (v VClock)) -> (res/Result VClock str)
+    (if (null es)
+      (res/Ok v)
+      (match (vc-set v (car (car es)) (cdr (car es)))
+        ((res/Err e) (res/Err e))
+        ((res/Ok v2) (vc-from-loop (cdr es) v2)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Lamport clocks
+  ;; ---------------------------------------------------------------------------
+
+  ;; Lamport clock of one replica: its logical time and its id (the tie-breaker of the total order).
+  (struct Lamport (time i64) (replica i64))
+
+  ;; Fresh clock for replica r at time 0 (Err when r is out of range).
+  (def lamport-new ((r i64)) -> (res/Result Lamport str)
+    (if (crdt-valid-replica-p r) (res/Ok (make-lamport 0 r)) (res/Err "crdt: replica id out of range")))
+
+  ;; Clock advanced for a local event (Err when replica or time is out of range or exhausted).
+  (def lamport-tick ((l Lamport)) -> (res/Result Lamport str)
+    (let ((t0 (lamport-time l)))
+      (cond
+        ((not (crdt-valid-replica-p (lamport-replica l))) (res/Err "crdt: replica id out of range"))
+        ((fx< t0 0) (res/Err "crdt: Lamport time out of range"))
+        ((fx>= t0 (crdt-max-counter)) (res/Err "crdt: Lamport time exhausted"))
+        (t (res/Ok (lamport-with-time l (fx+ t0 1)))))))
+
+  ;; Clock after receiving a message stamped t: max(local, t) + 1 (Err when replica or time is out of range or exhausted).
+  (def lamport-observe ((l Lamport) (t0 i64)) -> (res/Result Lamport str)
+    (cond
+      ((not (crdt-valid-replica-p (lamport-replica l))) (res/Err "crdt: replica id out of range"))
+      ((or (fx< (lamport-time l) 0) (fx< t0 0) (fx> t0 (crdt-max-counter)))
+       (res/Err "crdt: Lamport time out of range"))
+      (t (lamport-tick (lamport-with-time l (_cu/imax (lamport-time l) t0))))))
+
+  ;; Total order of two stamps by (time, replica): -1, 0 or 1.
+  (def lamport-compare ((a Lamport) (b Lamport)) -> i64
+    (cond
+      ((fx< (lamport-time a) (lamport-time b)) -1)
+      ((fx> (lamport-time a) (lamport-time b)) 1)
+      ((fx< (lamport-replica a) (lamport-replica b)) -1)
+      ((fx> (lamport-replica a) (lamport-replica b)) 1)
+      (t 0)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; PN-counter
+  ;; ---------------------------------------------------------------------------
+
+  ;; PN-counter: per-replica increment and decrement totals (exact integers, so they never overflow).
+  (struct PNCounter (p (map i64 int)) (n (map i64 int)))
+
+  ;; The zero counter.
+  (def pn-empty () -> PNCounter
+    (make-pncounter (map) (map)))
+
+  ;; m with replica r's total raised by k.
+  (def- bump ((m (map i64 int)) (r i64) (k int)) -> (map i64 int)
+    (put m r (+ (get-or m r 0) k)))
+
+  ;; Counter after replica r adds k >= 0 (Err when r is out of range or k is negative).
+  (def pn-inc ((c PNCounter) (r i64) (k int)) -> (res/Result PNCounter str)
+    (cond
+      ((not (crdt-valid-replica-p r)) (res/Err "crdt: replica id out of range"))
+      ((< k 0) (res/Err "crdt: increment must be non-negative"))
+      (t (res/Ok (pncounter-with-p c (bump (pncounter-p c) r k))))))
+
+  ;; Counter after replica r subtracts k >= 0 (Err when r is out of range or k is negative).
+  (def pn-dec ((c PNCounter) (r i64) (k int)) -> (res/Result PNCounter str)
+    (cond
+      ((not (crdt-valid-replica-p r)) (res/Err "crdt: replica id out of range"))
+      ((< k 0) (res/Err "crdt: decrement must be non-negative"))
+      (t (res/Ok (pncounter-with-n c (bump (pncounter-n c) r k))))))
+
+  ;; Sums every integer value in m without sorting keys.
+  (def- sum-int-map ((m (map i64 int))) -> int
+    (map-fold (lambda ((acc int) (_k i64) (v int)) -> int (+ acc v)) 0 m))
+
+  ;; Current value: increments minus decrements.
+  (def pn-value ((c PNCounter)) -> int
+    (- (sum-int-map (pncounter-p c)) (sum-int-map (pncounter-n c))))
+
+  ;; Pointwise maximum of exact-integer maps via unordered map-fold.
+  (def- max-int-map ((b (map i64 int)) (acc (map i64 int))) -> (map i64 int)
+    (map-fold (lambda ((m (map i64 int)) (k i64) (x int)) -> (map i64 int)
+                (if (> x (get-or m k 0)) (put m k x) m))
+              acc b))
+
+  ;; Join of two counters (pointwise maximum of both totals).
+  (def pn-merge ((a PNCounter) (b PNCounter)) -> PNCounter
+    (make-pncounter (max-int-map (pncounter-p b) (pncounter-p a))
+                    (max-int-map (pncounter-n b) (pncounter-n a))))
+
+  ;; True when both totals agree for every replica of xs.
+  (def- int-maps-agree ((ks (list i64)) (a (map i64 int)) (b (map i64 int))) -> bool
+    (cond ((null ks) t) ((not (= (get-or a (car ks) 0) (get-or b (car ks) 0))) nil) (t (int-maps-agree (cdr ks) a b))))
+
+  ;; True when a and b hold the same per-replica totals.
+  (def pn-equal ((a PNCounter) (b PNCounter)) -> bool
+    (and (int-maps-agree (map-keys (pncounter-p a)) (pncounter-p a) (pncounter-p b))
+         (int-maps-agree (map-keys (pncounter-p b)) (pncounter-p a) (pncounter-p b))
+         (int-maps-agree (map-keys (pncounter-n a)) (pncounter-n a) (pncounter-n b))
+         (int-maps-agree (map-keys (pncounter-n b)) (pncounter-n a) (pncounter-n b))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Observed-remove set (add-wins)
+  ;; ---------------------------------------------------------------------------
+
+  ;; OR-set: each present element maps to the dots (replica << 36 | counter) of its unremoved adds; vv is the
+  ;; version vector of every dot this replica has seen (contiguous per replica).
+  (struct ORSet (live (map str (map i64 bool))) (vv (map i64 i64)))
+
+  ;; The empty set.
+  (def orset-empty () -> ORSet
+    (make-orset (map) (map)))
+
+  ;; Packed dot of (r, c).
+  (def- dot ((r i64) (c i64)) -> i64
+    (fxor (fxshl r 36) c))
+
+  ;; Replica of a packed dot.
+  (def- dot-r ((d i64)) -> i64
+    (fxshr d 36))
+
+  ;; Counter of a packed dot.
+  (def- dot-c ((d i64)) -> i64
+    (fxand d (crdt-max-counter)))
+
+  ;; Set after replica r adds e with a fresh dot (Err when r is out of range or its counter is exhausted).
+  (def orset-add ((s ORSet) (r i64) (e str)) -> (res/Result ORSet str)
+    (let ((c (fx+ (get-or (orset-vv s) r 0) 1)))
+      (cond
+        ((not (crdt-valid-replica-p r)) (res/Err "crdt: replica id out of range"))
+        ((fx> c (crdt-max-counter)) (res/Err "crdt: counter exhausted"))
+        (t (res/Ok (make-orset (put (orset-live s) e (put (get-or (orset-live s) e (map)) (dot r c) t))
+                               (put (orset-vv s) r c)))))))
+
+  ;; Set after removing e: every add of e this replica has observed is dropped (a concurrent unseen add survives).
+  (def orset-remove ((s ORSet) (e str)) -> ORSet
+    (orset-with-live s (del (orset-live s) e)))
+
+  ;; True when e is present.
+  (def orset-contains ((s ORSet) (e str)) -> bool
+    (has (orset-live s) e))
+
+  ;; Present elements in ascending byte order (the canonical string-key order).
+  (def orset-members ((s ORSet)) -> (list str)
+    (map-keys (orset-live s)))
+
+  ;; True when dot d is covered by version vector vv.
+  (def- seen ((vv (map i64 i64)) (d i64)) -> bool
+    (fx<= (dot-c d) (get-or vv (dot-r d) 0)))
+
+  ;; Dots of da (listed in ks) kept by the merge: present in db too, or not yet seen by the other side's vv.
+  (def- keep-dots ((ks (list i64)) (db (map i64 bool)) (ovv (map i64 i64)) (acc (map i64 bool))) -> (map i64 bool)
+    (if (null ks)
+      acc
+      (let ((d (car ks)))
+        (keep-dots (cdr ks) db ovv (if (or (has db d) (not (seen ovv d))) (put acc d t) acc)))))
+
+  ;; Merged dot set of one element.
+  (def- merge-dots ((da (map i64 bool)) (db (map i64 bool)) (avv (map i64 i64)) (bvv (map i64 i64))) -> (map i64 bool)
+    (keep-dots (map-keys db) da avv (keep-dots (map-keys da) db bvv (map))))
+
+  ;; Merged live map over the listed elements, skipping keys already visited on the first side.
+  (def- merge-live ((es (list str)) (a ORSet) (b ORSet) (second bool) (acc (map str (map i64 bool)))) -> (map str (map i64 bool))
+    (if (null es)
+      acc
+      (let* ((e (car es)) (da (get-or (orset-live a) e (map))))
+        (if (and second (fx> (len da) 0)) (merge-live (cdr es) a b second acc)
+          (let ((ds (merge-dots da (get-or (orset-live b) e (map)) (orset-vv a) (orset-vv b))))
+            (merge-live (cdr es) a b second (if (fx= (len ds) 0) acc (put acc e ds))))))))
+
+  ;; Join of two OR-sets; evaluate dots for overlapping keys only once.
+  (def orset-merge ((a ORSet) (b ORSet)) -> ORSet
+    (make-orset (merge-live (map-keys (orset-live b)) a b t (merge-live (map-keys (orset-live a)) a b nil (map)))
+                (vclock-m (vc-merge (make-vclock (orset-vv a)) (make-vclock (orset-vv b))))))
+
+  ;; True when the dot sets of the listed elements agree.
+  (def- live-agree ((es (list str)) (a ORSet) (b ORSet)) -> bool
+    (cond
+      ((null es) t)
+      ((not (dots-equal (get-or (orset-live a) (car es) (map)) (get-or (orset-live b) (car es) (map)))) nil)
+      (t (live-agree (cdr es) a b))))
+
+  ;; True when two dot sets hold the same dots.
+  (def- dots-equal ((x (map i64 bool)) (y (map i64 bool))) -> bool
+    (and (fx= (len x) (len y)) (all-in (map-keys x) y)))
+
+  ;; True when every listed dot is in y.
+  (def- all-in ((ks (list i64)) (y (map i64 bool))) -> bool
+    (cond ((null ks) t) ((not (has y (car ks))) nil) (t (all-in (cdr ks) y))))
+
+  ;; True when a and b hold the same elements, dots and version vectors.
+  (def orset-equal ((a ORSet) (b ORSet)) -> bool
+    (and (fx= (len (orset-live a)) (len (orset-live b)))
+         (live-agree (map-keys (orset-live a)) a b)
+         (vc-equal (make-vclock (orset-vv a)) (make-vclock (orset-vv b)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Last-writer-wins element map
+  ;; ---------------------------------------------------------------------------
+
+  ;; One LWW register: value, timestamp, writer replica and whether it is a removal (tombstone).
+  (struct LwwEntry (val str) (ts i64) (replica i64) (dead bool))
+
+  ;; LWW map: key -> its winning register (tombstones kept so a stale write cannot resurrect a key).
+  (struct LwwMap (m (map str LwwEntry)))
+
+  ;; The empty map.
+  (def lww-empty () -> LwwMap
+    (make-lwwmap (map)))
+
+  ;; Total order of registers: timestamp, then replica, then removal over write, then value bytes (-1, 0 or 1),
+  ;; so every replica picks the same winner even for equal stamps.
+  (def- entry-cmp ((a LwwEntry) (b LwwEntry)) -> i64
+    (cond
+      ((fx< (lwwentry-ts a) (lwwentry-ts b)) -1)
+      ((fx> (lwwentry-ts a) (lwwentry-ts b)) 1)
+      ((fx< (lwwentry-replica a) (lwwentry-replica b)) -1)
+      ((fx> (lwwentry-replica a) (lwwentry-replica b)) 1)
+      ((and (lwwentry-dead a) (not (lwwentry-dead b))) 1)
+      ((and (lwwentry-dead b) (not (lwwentry-dead a))) -1)
+      (t (str-cmp (lwwentry-val a) (lwwentry-val b)))))
+
+  ;; m with register x offered for key k (kept only when it beats the current register).
+  (def- offer ((m (map str LwwEntry)) (k str) (x LwwEntry)) -> (map str LwwEntry)
+    (let ((cur (get m k)))
+      (if (or (null cur) (fx> (entry-cmp x cur) 0)) (put m k x) m)))
+
+  ;; Err text when a stamp is out of range, else nil.
+  (def- stamp-err ((ts i64) (r i64)) -> (? str)
+    (cond
+      ((not (crdt-valid-replica-p r)) "crdt: replica id out of range")
+      ((or (fx< ts 0) (fx> ts (crdt-max-counter))) "crdt: timestamp out of range")
+      (t nil)))
+
+  ;; Map after replica r writes v to k at timestamp ts (applied only if it wins).
+  (def lww-set ((m LwwMap) (k str) (v str) (ts i64) (r i64)) -> (res/Result LwwMap str)
+    (let ((e (stamp-err ts r)))
+      (if (null e) (res/Ok (make-lwwmap (offer (lwwmap-m m) k (make-lwwentry v ts r nil)))) (res/Err e))))
+
+  ;; Map after replica r removes k at timestamp ts (a tombstone that wins like a write).
+  (def lww-remove ((m LwwMap) (k str) (ts i64) (r i64)) -> (res/Result LwwMap str)
+    (let ((e (stamp-err ts r)))
+      (if (null e) (res/Ok (make-lwwmap (offer (lwwmap-m m) k (make-lwwentry "" ts r t)))) (res/Err e))))
+
+  ;; Current value of k, or nil when absent or removed.
+  (def lww-get ((m LwwMap) (k str)) -> (? str)
+    (let ((x (get (lwwmap-m m) k)))
+      (if (or (null x) (lwwentry-dead x)) nil (lwwentry-val x))))
+
+  ;; Live (key . value) pairs in ascending key order.
+  (def lww-entries ((m LwwMap)) -> (list (pair str str))
+    (lww-pairs (map-keys (lwwmap-m m)) (lwwmap-m m) nil))
+
+  ;; Pairs of the live listed keys.
+  (def- lww-pairs ((ks (list str)) (m (map str LwwEntry)) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null ks)
+      (reverse acc)
+      (let ((x (get m (car ks))))
+        (lww-pairs (cdr ks) m (if (or (null x) (lwwentry-dead x)) acc (cons (cons (car ks) (lwwentry-val x)) acc))))))
+
+  ;; Join of two maps: per key the greater register.
+  (def lww-merge ((a LwwMap) (b LwwMap)) -> LwwMap
+    (make-lwwmap
+      (map-fold (lambda ((acc (map str LwwEntry)) (k str) (x LwwEntry)) -> (map str LwwEntry)
+                  (offer acc k x))
+                (lwwmap-m a) (lwwmap-m b))))
+
+  ;; True when a and b hold the same registers (tombstones included).
+  (def lww-equal ((a LwwMap) (b LwwMap)) -> bool
+    (and (fx= (len (lwwmap-m a)) (len (lwwmap-m b))) (lww-agree (map-keys (lwwmap-m a)) (lwwmap-m a) (lwwmap-m b))))
+
+  ;; True when the listed keys hold equal registers in both maps.
+  (def- lww-agree ((ks (list str)) (a (map str LwwEntry)) (b (map str LwwEntry))) -> bool
+    (if (null ks)
+      t
+      (let ((x (get a (car ks))) (y (get b (car ks))))
+        (and (not (null x)) (not (null y)) (fx= (entry-cmp x y) 0) (lww-agree (cdr ks) a b)))))
+  )

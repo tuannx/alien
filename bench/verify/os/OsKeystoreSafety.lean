@@ -1,7 +1,7 @@
 -- @alien-proof: extracted
 /-
   OsKeystoreSafety: universal & multi-step inductive Lean 4 safety proofs for the AlienOS Keystore
-  (lib/os_keystore.aln) HwLockState sticky BE-ST-INDET freeze latch, 2-phase AoskAnchor prepare/commit/abort
+  (lib/os/keystore.aln) HwLockState sticky BE-ST-INDET freeze latch, 2-phase AoskAnchor prepare/commit/abort
   exclusion & mandatory re-reconciliation, CAP-FLAG-ONESHOT single-use irreversibility, and ancestry revocation.
   Proved directly over the mechanically extracted kernel OsBootSmExtracted.
   Init-only Lean 4, zero sorry, zero axiom, zero native_decide, 100% #print axioms audited.

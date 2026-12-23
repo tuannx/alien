@@ -2,7 +2,7 @@
 ;;; tests/os/run_os_bpk_m5_test.aln -- Wave M5 Post-v1 Amendments Test Suite (M5a, M5b, M5c; Round-3 Hardened)
 ;;;
 ;;; Certifies all 4 post-v1 opt-in modules against docs/ALIEN-OS-BOOT-PKG-POSTV1-DESIGN.md and all Round-1/2 findings:
-;;;   M5a (lib/os_keystore_user.aln):
+;;;   M5a (lib/os/keystore_user.aln):
 ;;;     U1: AOSHF-AGG1 super-root aggregator (trial refusal, Root 23 reconcile required before mutate, cross-object
 ;;;         exclusion, finish-update new-c mismatch refusal, 3-way persist NOT-ISSUED abort clearing reconciled vs
 ;;;         INDET freezing HwLockState, shared AOSK+PKG+UNLOCK updates, and real crash roll-forward via Root 23).
@@ -15,7 +15,7 @@
 ;;;     U4: Full Display Lock Fence binding (boot-id, lock-epoch) on display acks + run-user-aead (rejecting cross-boot
 ;;;         persistent handles too!), UNLOCKING-DISPLAY(4) gate, begin-lock refuses BFU, unlock refuses LOCKING(3),
 ;;;         session boot_id+lock_epoch AAD, dom=18 vaultd Root 21 AEAD + KS-CAP-FLAG-ONESHOT single-use burn!
-;;;   M5b (lib/os_pkg_install.aln, ZERO os_ui_* imports, lib/os_boot_sig.aln 0 B untouched):
+;;;   M5b (lib/os/pkg_install.aln, ZERO os.ui_* imports, lib/os/boot_sig.aln 0 B untouched):
 ;;;     P1: Recomputed bpk-key-id anti-forgery, canonical sorted unique pkg-pub-set-digest, P2 STORE-before-parse,
 ;;;         entry & resource BlobRef checks.
 ;;;     P2: Predecessor PkgRegistry agg.c_pkg verification (C2 stale-reg rejected!), ONESHOT admin cap refused upfront
@@ -26,7 +26,7 @@
 ;;;     P3: Canonical tri-signed AOSPR1 publisher rotation (kind 10: old pub + new pub + STORE, rot_seq+1) & replay denial.
 ;;;     P4: Two-phase uninstall verifying KS-OP-ADMIN-PKG BEFORE cap revocation or Space purge (unauthorized cap leaves
 ;;;         dom caps intact!), automatic ks-cap-revoke-dom + ks-dom-has-live-cap-p + purge-spaces-fn callback!
-;;;   M5c (lib/os_boot_ops_v2.aln & lib/os_wasm_opfs_env.aln):
+;;;   M5c (lib/os/boot_ops_v2.aln & lib/os/wasm_opfs_env.aln):
 ;;;     O1: Recovery MODE-RECOVERY=3 re-imaging (rejects reserved mode 2!, validates AOSC & boot_seq>=1 BEFORE calling
 ;;;         write-and-readback!, full AOSSLOT1 kernel+init+SysBundle verification, preserves Slot B, flags=4 BCB-RESET!).
 ;;;     O2: AOSPV2 Stage-1 ceremony rollover (v1 AOSPV1 -> ERR_NOSYS, runtime -> ERR_RIGHTS, internal credential
@@ -38,22 +38,22 @@
 
 (import str :as s)
 (import result :as res)
-(import os_sys :as sys)
+(import os.sys :as sys)
 (import crypto :as c)
 (import crypto_mldsa :as md)
 (import crypto_safe :as cs)
-(import os_boot_access :as ba)
-(import os_boot_codec :as bc)
-(import os_boot_blob :as bb)
-(import os_boot_sig :as sg)
-(import os_boot_ctl :as ctl)
-(import os_keystore_be :as be)
-(import os_keystore_sim :as kssim)
-(import os_keystore :as ks)
-(import os_keystore_user :as ku)
-(import os_pkg_install :as pi)
-(import os_boot_ops_v2 :as ops2)
-(import os_wasm_opfs_env :as opfs)
+(import os.boot_access :as ba)
+(import os.boot_codec :as bc)
+(import os.boot_blob :as bb)
+(import os.boot_sig :as sg)
+(import os.boot_ctl :as ctl)
+(import os.keystore_be :as be)
+(import os.keystore_sim :as kssim)
+(import os.keystore :as ks)
+(import os.keystore_user :as ku)
+(import os.pkg_install :as pi)
+(import os.boot_ops_v2 :as ops2)
+(import os.wasm_opfs_env :as opfs)
 
 (def- chk ((ok bool) (msg str) (prev bool)) -> bool !io
   (if ok prev (progn (print-err (cat "[FAIL] bpk_m5: " msg)) nil)))
@@ -919,13 +919,52 @@
     (if ok (print "[PASS] R577 genesis UnlockMeta policy/salt rejected before the one-shot P8 receipt") nil)
     ok))
 
-(def xa-cli-main () -> i64 !io
+;; Regression: boot_ctl pad-slot rejects stride > 64 MiB and > 256 MiB with exact runtime diagnostics BEFORE
+;; invoking the backend write-slice callback (0 B oversized allocation).
+;; Build a list of n references to the same SlotRead (O(n) cons cells, zero duplicate payload allocation).
+(def- rep-slotread ((n i64) (sr ctl/SlotRead) (acc (list ctl/SlotRead))) -> (list ctl/SlotRead)
+  (if (fx<= n 0) acc (rep-slotread (fx- n 1) sr (cons sr acc))))
+
+;; Verify pad-slot and bpk-scan-sig enforce exact 64 MiB string-length and 256 MiB+len(w) boundaries.
+(def- test-boot-ctl-pad-slot-64m-cap () -> bool (!io !try)
+  (let* ((mk-be (lambda ((stride i64))
+                  (let* ((bs (fx* stride 2))
+                         (geom (ctl/make-bootgeom bs stride 2 0 bs)))
+                    (ctl/make-bootbackend geom 4 255 t t
+                      (lambda (st off n) (res/Err "read-unexpected"))
+                      (lambda (st off bytes) (error "WRITE_CALLBACK_INVOKED"))
+                      (lambda (st off) (cons st (res/Ok t)))
+                      (lambda (st off n) (res/Ok t))
+                      (lambda (st) (cons st (res/Ok t)))))))
+         (z32 (ctl/bootcontrol-release-b (ctl/bpk-no-record)))
+         (ea (ctl/make-envelope t (c/sha256 "A") 1 1 nil))
+         (eb (ctl/make-envelope nil z32 0 0 nil))
+         (tr64 (xa-try (lambda () (ctl/bpk-exec-reset (funcall mk-be 67108868) 0 ea eb nil))))
+         ;; 268,435,584 - 128 = 268,435,456 (within strbuf-new cap -> 64 MiB string limit); +4 B crosses to OOB.
+         (tr256-lo (xa-try (lambda () (ctl/bpk-exec-reset (funcall mk-be 268435584) 0 ea eb nil))))
+         (tr256-hi (xa-try (lambda () (ctl/bpk-exec-reset (funcall mk-be 268435588) 0 ea eb nil))))
+         ;; 520,224 complete 128 B slots * 129 B = 67,108,896 B > 64 MiB -> exact 64 MiB string limit error.
+         (sr128 (ctl/make-slotread 1 (ctl/bpk-aosc-encode (ctl/bpk-no-record))))
+         (g-sig (ctl/make-bootgeom 8192 4096 2 0 8192))
+         (tr-sig (xa-try (lambda () (ctl/bpk-scan-sig g-sig (rep-slotread 520224 sr128 nil))))))
+    (chk (and (not (eq (at tr64 0) 'ok))
+              (equal (at tr64 1) "String length limit exceeded (limit 67108864 bytes)\n")
+              (not (eq (at tr256-lo 0) 'ok))
+              (equal (at tr256-lo 1) "String length limit exceeded (limit 67108864 bytes)\n")
+              (not (eq (at tr256-hi 0) 'ok))
+              (equal (at tr256-hi 1) "Index out of bounds\n")
+              (not (eq (at tr-sig 0) 'ok))
+              (equal (at tr-sig 1) "String length limit exceeded (limit 67108864 bytes)\n"))
+         "boot_ctl: pad-slot and bpk-scan-sig preserve exact 64 MiB and 256 MiB+len(w) runtime errors" t)))
+
+(def xa-cli-main () -> i64 (!io !try)
   (let* ((g1 (test-m5a-user-keystore))
          (g2 (test-m5b-pkg-install))
          (g3 (test-m5c-ops-and-opfs))
          (g4 (test-m5-audit-regressions))
          (g5 (test-m5-r577-single-guard-pins))
-         (g6 (test-m5-r577-genesis-pre-p8)))
-    (if (and g1 g2 g3 g4 g5 g6)
+         (g6 (test-m5-r577-genesis-pre-p8))
+         (g7 (test-boot-ctl-pad-slot-64m-cap)))
+    (if (and g1 g2 g3 g4 g5 g6 g7)
         (progn (print "[PASS] run_os_bpk_m5_test: M5a user-factor keystore & AOSHF-AGG1 (U1..U4), M5b dynamic .aosa install/AOSPR1/Roots 11-15 (P1..P4), M5c recovery/AOSPV2/OTA/OPFS/BoardQual (O1..O4) & audit regressions (R1..R6) OK") 0)
       (progn (print-err "[FAIL] run_os_bpk_m5_test: one or more Wave M5 post-v1 checks failed") 1))))

@@ -77,196 +77,72 @@ def externSmemAlignValid (align : Nat) : Bool :=
   align == 16 || align == 128 || align == 1024
 
 theorem cpAsyncV2_cg_requires_16B (bw : Nat)
-    (h : cpAsyncV2Valid 1 bw = true) : bw = 16 := by
-  unfold cpAsyncV2Valid at h
-  simp at h
-  exact h
+    (h : cpAsyncV2Valid 1 bw = true) : bw = 16 := by simpa [cpAsyncV2Valid] using h
 
 theorem cpAsyncV2_cg_rejects_4B_8B (bw : Nat)
-    (h : bw = 4 \/ bw = 8) : cpAsyncV2Valid 1 bw = false := by
-  cases h with
-  | inl h4 => subst h4; rfl
-  | inr h8 => subst h8; rfl
+    (h : bw = 4 \/ bw = 8) : cpAsyncV2Valid 1 bw = false := by rcases h with rfl | rfl <;> rfl
 
 theorem cpAsyncV2_valid_width_bounds (op bw : Nat)
     (h : cpAsyncV2Valid op bw = true) :
-    bw % 4 = 0 /\ 4 <= bw /\ bw <= 16 := by
-  unfold cpAsyncV2Valid at h
-  by_cases h0 : op = 0
-  . subst h0
-    simp at h
-    rcases h with (rfl | rfl) | rfl <;> omega
-  . by_cases h1 : op = 1
-    . subst h1
-      simp at h
-      subst h
-      omega
-    . simp [h0, h1] at h
+    bw % 4 = 0 /\ 4 <= bw /\ bw <= 16 := by rcases op with _ | _ | op <;> simp [cpAsyncV2Valid] at h <;> omega
 
 theorem mmaFormValid_bf16_requires_fp32_out
     (shape bTy cTy dTy : Nat) (sp : Bool) (tgt : Nat)
     (h : mmaFormValid shape 1 bTy cTy dTy sp tgt = true) :
-    cTy = 7 /\ dTy = 7 := by
-  unfold mmaFormValid at h
-  by_cases ht : tgt <= 10
-  . cases sp
-    . by_cases hs0 : shape = 0
-      . subst hs0
-        simp [ht] at h
-        omega
-      . by_cases hs1 : shape = 1
-        . subst hs1
-          simp [ht] at h
-        . by_cases hs2 : shape = 2
-          . subst hs2
-            simp [ht] at h
-          . simp [ht, hs0, hs1, hs2] at h
-    . by_cases hs2 : shape = 2
-      . subst hs2
-        simp [ht] at h
-        omega
-      . simp [ht, hs2] at h
-  . simp [ht] at h
+    cTy = 7 /\ dTy = 7 := by cases sp <;> simp [mmaFormValid] at h <;> omega
 
 theorem mmaFormValid_bf16_rejects_bf16_out
     (shape bTy cTy : Nat) (sp : Bool) (tgt : Nat) :
     mmaFormValid shape 1 bTy cTy 1 sp tgt = false := by
-  cases h : mmaFormValid shape 1 bTy cTy 1 sp tgt
-  . rfl
-  . have hOut := mmaFormValid_bf16_requires_fp32_out shape bTy cTy 1 sp tgt h
-    omega
+  exact Bool.eq_false_iff.mpr fun h => nomatch (mmaFormValid_bf16_requires_fp32_out _ _ _ _ _ _ h).2
 
 theorem mmaFormValid_fp8_requires_sm89_plus
     (shape aTy bTy cTy dTy : Nat) (sp : Bool) (tgt : Nat)
     (hfp8 : aTy = 5 \/ aTy = 6 \/ bTy = 5 \/ bTy = 6)
     (h : mmaFormValid shape aTy bTy cTy dTy sp tgt = true) :
     2 <= tgt /\ shape = 2 /\ cTy = 7 /\ dTy = 7 /\ sp = false := by
-  unfold mmaFormValid at h
-  by_cases ht : tgt <= 10
-  . rcases hfp8 with rfl | rfl | rfl | rfl
-    . cases sp
-      . by_cases hs0 : shape = 0
-        . subst hs0; simp [ht] at h
-        . by_cases hs1 : shape = 1
-          . subst hs1; simp [ht] at h
-          . by_cases hs2 : shape = 2
-            . subst hs2; simp [ht] at h
-              exact And.intro (by omega) (And.intro rfl (And.intro (by omega) (And.intro (by omega) rfl)))
-            . simp [ht, hs0, hs1, hs2] at h
-      . by_cases hs2 : shape = 2
-        . subst hs2; simp [ht] at h
-        . simp [ht, hs2] at h
-    . cases sp
-      . by_cases hs0 : shape = 0
-        . subst hs0; simp [ht] at h
-        . by_cases hs1 : shape = 1
-          . subst hs1; simp [ht] at h
-          . by_cases hs2 : shape = 2
-            . subst hs2; simp [ht] at h
-              exact And.intro (by omega) (And.intro rfl (And.intro (by omega) (And.intro (by omega) rfl)))
-            . simp [ht, hs0, hs1, hs2] at h
-      . by_cases hs2 : shape = 2
-        . subst hs2; simp [ht] at h
-        . simp [ht, hs2] at h
-    . cases sp
-      . by_cases hs0 : shape = 0
-        . subst hs0; simp [ht] at h
-        . by_cases hs1 : shape = 1
-          . subst hs1; simp [ht] at h
-          . by_cases hs2 : shape = 2
-            . subst hs2; simp [ht] at h
-              exact And.intro (by omega) (And.intro rfl (And.intro (by omega) (And.intro (by omega) rfl)))
-            . simp [ht, hs0, hs1, hs2] at h
-      . by_cases hs2 : shape = 2
-        . subst hs2; simp [ht] at h
-        . simp [ht, hs2] at h
-    . cases sp
-      . by_cases hs0 : shape = 0
-        . subst hs0; simp [ht] at h
-        . by_cases hs1 : shape = 1
-          . subst hs1; simp [ht] at h
-          . by_cases hs2 : shape = 2
-            . subst hs2; simp [ht] at h
-              exact And.intro (by omega) (And.intro rfl (And.intro (by omega) (And.intro (by omega) rfl)))
-            . simp [ht, hs0, hs1, hs2] at h
-      . by_cases hs2 : shape = 2
-        . subst hs2; simp [ht] at h
-        . simp [ht, hs2] at h
-  . simp [ht] at h
+  cases sp <;> simp [mmaFormValid] at h |- <;> (repeat' split at h) <;> omega
 
 theorem mmaFormValid_fp8_rejects_sm80_sm86
     (shape aTy bTy cTy dTy : Nat) (sp : Bool) (tgt : Nat)
     (hfp8 : aTy = 5 \/ aTy = 6) (ht : tgt < 2) :
     mmaFormValid shape aTy bTy cTy dTy sp tgt = false := by
-  cases h : mmaFormValid shape aTy bTy cTy dTy sp tgt
-  . rfl
-  . have hReq := mmaFormValid_fp8_requires_sm89_plus shape aTy bTy cTy dTy sp tgt
-      (by rcases hfp8 with rfl | rfl <;> simp) h
-    omega
+  exact Bool.eq_false_iff.mpr fun h => absurd
+    (mmaFormValid_fp8_requires_sm89_plus _ _ _ _ _ _ _ (hfp8.imp_right Or.inl) h).1 (by omega)
 
 theorem mmaFormValid_sparse_fp8_rejected
     (shape aTy bTy cTy dTy tgt : Nat)
     (hfp8 : aTy = 5 \/ aTy = 6 \/ bTy = 5 \/ bTy = 6) :
     mmaFormValid shape aTy bTy cTy dTy true tgt = false := by
-  cases h : mmaFormValid shape aTy bTy cTy dTy true tgt
-  . rfl
-  . have hReq := mmaFormValid_fp8_requires_sm89_plus shape aTy bTy cTy dTy true tgt hfp8 h
-    exact Bool.noConfusion hReq.2.2.2.2
+  exact Bool.eq_false_iff.mpr fun h => nomatch (mmaFormValid_fp8_requires_sm89_plus _ _ _ _ _ _ _ hfp8 h).2.2.2.2
 
 theorem reduxFormValid_arith_bitwise_partition (op ty : Nat)
     (h : reduxFormValid op ty = true) :
-    (op <= 2 /\ (ty = 0 \/ ty = 1)) \/ (3 <= op /\ op <= 5 /\ ty = 2) := by
-  unfold reduxFormValid at h
-  simp at h
-  omega
+    (op <= 2 /\ (ty = 0 \/ ty = 1)) \/ (3 <= op /\ op <= 5 /\ ty = 2) := by simp [reduxFormValid] at h; omega
 
 theorem reduxFormValid_rejects_cross_partition :
     (forall op, op <= 2 -> reduxFormValid op 2 = false) /\
     (forall op ty, 3 <= op -> ty <= 1 -> reduxFormValid op ty = false) := by
-  constructor
-  . intro op hop
-    unfold reduxFormValid
-    simp
-    omega
-  . intro op ty hop hty
-    unfold reduxFormValid
-    simp
-    omega
+  constructor <;> intros <;> simp [reduxFormValid] <;> omega
 
 theorem sm89MinPtxIsa_exact_tiers :
     sm89MinPtxIsa true false = 81 /\
     (forall c, sm89MinPtxIsa c true = 84) /\
-    sm89MinPtxIsa false false = 78 := by
-  constructor
-  . rfl
-  . constructor
-    . intro c; rfl
-    . rfl
+    sm89MinPtxIsa false false = 78 := by exact .intro rfl (.intro (fun _ => rfl) rfl)
 
 theorem sm89Fp8VersionAdmits_mono (hasCvt hasMma : Bool) (v1 v2 : Nat)
     (hle : v1 <= v2)
     (h : sm89Fp8VersionAdmits hasCvt hasMma v1 = true) :
-    sm89Fp8VersionAdmits hasCvt hasMma v2 = true := by
-  unfold sm89Fp8VersionAdmits at *
-  simp at *
-  omega
+    sm89Fp8VersionAdmits hasCvt hasMma v2 = true := by simp [sm89Fp8VersionAdmits] at *; omega
 
 theorem sm89Fp8VersionAdmits_cvt_vs_mma_boundary :
     sm89Fp8VersionAdmits true false 81 = true /\
     (forall c, sm89Fp8VersionAdmits c true 81 = false) /\
-    (forall c, sm89Fp8VersionAdmits c true 84 = true) := by
-  constructor
-  . rfl
-  . constructor
-    . intro c; rfl
-    . intro c; rfl
+    (forall c, sm89Fp8VersionAdmits c true 84 = true) := by exact .intro rfl (.intro (fun _ => rfl) (fun _ => rfl))
 
 theorem externSmemAlignValid_div16 (align : Nat)
     (h : externSmemAlignValid align = true) :
-    align % 16 = 0 /\ 16 <= align := by
-  unfold externSmemAlignValid at h
-  simp at h
-  rcases h with (rfl | rfl) | rfl <;> omega
+    align % 16 = 0 /\ 16 <= align := by simp [externSmemAlignValid] at h; omega
 
 /-! ## Bucket T2_sm80: sm_80 Async Copy Sequence Drain, Uniform Barrier, & O(I+V) Liveness -/
 
@@ -486,319 +362,133 @@ def dsuInterleavedWork (nI nV maxDepth : Nat) (p : List Nat)
 
 theorem cpAsyncSeqDrained_wait0_drains_all (seq committed : Nat)
     (h : seq <= committed) :
-    cpAsyncSeqDrained seq committed 0 0 = true := by
-  unfold cpAsyncSeqDrained
-  simp
-  omega
+    cpAsyncSeqDrained seq committed 0 0 = true := by simpa [cpAsyncSeqDrained] using h
 
 theorem cpAsyncSeqDrained_nonzero_uncommitted_false
     (seq committed waitN uncomm : Nat) (h : 0 < uncomm) :
-    cpAsyncSeqDrained seq committed waitN uncomm = false := by
-  unfold cpAsyncSeqDrained
-  have hne : (uncomm == 0) = false := by
-    simp
-    omega
-  simp [hne]
+    cpAsyncSeqDrained seq committed waitN uncomm = false := by simp [cpAsyncSeqDrained]; omega
 
 theorem cpAsyncSeqDrained_mono_committed
     (seq c1 c2 waitN uncomm : Nat) (hle : c1 <= c2)
     (h : cpAsyncSeqDrained seq c1 waitN uncomm = true) :
-    cpAsyncSeqDrained seq c2 waitN uncomm = true := by
-  unfold cpAsyncSeqDrained at *
-  simp at *
-  exact And.intro h.1 (by omega)
+    cpAsyncSeqDrained seq c2 waitN uncomm = true := by simp [cpAsyncSeqDrained] at *; omega
 
 theorem cpAsyncSeqDrained_antimono_waitN
     (seq committed w1 w2 uncomm : Nat) (hle : w1 <= w2)
     (h : cpAsyncSeqDrained seq committed w2 uncomm = true) :
-    cpAsyncSeqDrained seq committed w1 uncomm = true := by
-  unfold cpAsyncSeqDrained at *
-  simp at *
-  exact And.intro h.1 (by omega)
+    cpAsyncSeqDrained seq committed w1 uncomm = true := by simp [cpAsyncSeqDrained] at *; omega
 
 theorem cpAsyncSeqDrained_commit_then_wait0
     (seq committed uncomm : Nat) (h : seq <= committed + uncomm) :
-    cpAsyncSeqDrained seq (committed + uncomm) 0 0 = true := by
-  unfold cpAsyncSeqDrained
-  simp
-  omega
+    cpAsyncSeqDrained seq (committed + uncomm) 0 0 = true := by simpa [cpAsyncSeqDrained] using h
 
 theorem barUniformOk_rejects_divergent (d : Nat) (h : 0 < d) :
-    barUniformOk d = false := by
-  unfold barUniformOk
-  simp
-  omega
+    barUniformOk d = false := by simp [barUniformOk]; omega
 
 theorem canRecycleReg_preserves_pinned_and_live :
     (forall liveEnd curPos, canRecycleReg true liveEnd curPos = false) /\
     (forall isPinned liveEnd curPos, curPos <= liveEnd ->
       canRecycleReg isPinned liveEnd curPos = false) := by
-  constructor
-  . intro liveEnd curPos
-    rfl
-  . intro isPinned liveEnd curPos hle
-    unfold canRecycleReg
-    have hf : decide (liveEnd < curPos) = false := by
-      simp
-      omega
-    simp [hf]
+  refine .intro (fun _ _ => rfl) (fun isPinned liveEnd curPos hle => ?_)
+  unfold canRecycleReg; rw [decide_eq_false (Nat.not_lt.mpr hle)]; cases isPinned <;> rfl
 
 theorem dsuCompressNode_decreases_potential (p : List Nat) (x r : Nat)
     (hx : x < p.length)
     (hnotRootPar : dsuParentIsRoot p x = false)
     (hrRoot : dsuIsRoot p r = true) :
     dsuFindPotential (dsuCompressNode p x r) + 1 = dsuFindPotential p := by
-  have hlen : forall (l : List Nat) (idx val : Nat),
-      (dsuSetParent l idx val).length = l.length := by
-    intro l
-    induction l with
-    | nil => intro idx val; rfl
-    | cons y ys ih =>
-      intro idx val
-      cases idx with
-      | zero => rfl
-      | succ i => simp [dsuSetParent, ih]
+  have hlen : forall (l : List Nat) (idx val : Nat), (dsuSetParent l idx val).length = l.length := by
+    intro l; induction l <;> intro idx val <;> cases idx <;> simp_all [dsuSetParent]
   have hgetEq : forall (l : List Nat) (idx val d : Nat),
       idx < l.length -> dsuGetOr (dsuSetParent l idx val) idx d = val := by
-    intro l
-    induction l with
-    | nil => intro idx val d hlt; simp at hlt
-    | cons y ys ih =>
-      intro idx val d hlt
-      cases idx with
-      | zero => rfl
-      | succ i =>
-        simp [dsuSetParent, dsuGetOr]
-        exact ih i val d (by simp at hlt; omega)
+    intro l; induction l <;> intro idx val d h <;> cases idx <;> simp_all [dsuSetParent, dsuGetOr]
   have hgetNe : forall (l : List Nat) (idx j val d : Nat),
       Not (j = idx) -> dsuGetOr (dsuSetParent l idx val) j d = dsuGetOr l j d := by
-    intro l
-    induction l with
-    | nil => intro idx j val d _; rfl
-    | cons y ys ih =>
-      intro idx j val d hne
-      cases idx with
-      | zero =>
-        cases j with
-        | zero => exact False.elim (hne rfl)
-        | succ j' => rfl
-      | succ i =>
-        cases j with
-        | zero => rfl
-        | succ j' =>
-          simp [dsuSetParent, dsuGetOr]
-          exact ih i j' val d (by omega)
+    intro l; induction l <;> intro idx j val d hne <;> cases idx <;> cases j <;> simp_all [dsuSetParent, dsuGetOr]
   have hxNotRoot : dsuIsRoot p x = false := by
-    cases hxr : dsuIsRoot p x
-    . rfl
-    . unfold dsuParentIsRoot at hnotRootPar
-      have hpeq : dsuParentAt p x = x := by
-        unfold dsuIsRoot at hxr
-        simp at hxr
-        exact hxr
-      rw [hpeq, hxr] at hnotRootPar
-      exact Bool.noConfusion hnotRootPar
-  have hrx : Not (r = x) := by
-    intro heq
-    subst heq
-    rw [hrRoot] at hxNotRoot
-    exact Bool.noConfusion hxNotRoot
+    cases hxr : dsuIsRoot p x; rfl
+    unfold dsuParentIsRoot at hnotRootPar; rw [eq_of_beq hxr, hxr] at hnotRootPar; exact hnotRootPar
+  have hrx : Not (r = x) := fun e =>
+    Bool.noConfusion (hrRoot.symm.trans ((congrArg (dsuIsRoot p) e).trans hxNotRoot))
   have hisRootPres : forall j, dsuIsRoot (dsuSetParent p x r) j = dsuIsRoot p j := by
-    intro j
-    unfold dsuIsRoot dsuParentAt
-    by_cases hj : j = x
-    . subst hj
-      rw [hgetEq p j r j hx]
-      have hf1 : (r == j) = false := by simp [hrx]
-      have hf2 : (dsuGetOr p j j == j) = false := by
-        unfold dsuIsRoot dsuParentAt at hxNotRoot
-        exact hxNotRoot
-      rw [hf1, hf2]
+    intro j; unfold dsuIsRoot dsuParentAt; by_cases hj : j = x
+    . subst hj; rw [hgetEq p j r j hx]; exact (beq_false_of_ne hrx).trans hxNotRoot.symm
     . rw [hgetNe p x j r j hj]
   have hparPres : forall j, Not (j = x) ->
       dsuParentIsRoot (dsuSetParent p x r) j = dsuParentIsRoot p j := by
-    intro j hne
-    unfold dsuParentIsRoot dsuParentAt
-    rw [hgetNe p x j r j hne, hisRootPres]
+    intro j hne; unfold dsuParentIsRoot dsuParentAt; rw [hgetNe p x j r j hne, hisRootPres]
   have hparX : dsuParentIsRoot (dsuSetParent p x r) x = true := by
-    unfold dsuParentIsRoot dsuParentAt
-    rw [hgetEq p x r x hx, hisRootPres, hrRoot]
+    unfold dsuParentIsRoot dsuParentAt; rw [hgetEq p x r x hx, hisRootPres, hrRoot]
   have hfrom : forall m,
       (m <= x -> dsuFindPotentialFrom (dsuSetParent p x r) m = dsuFindPotentialFrom p m) /\
       (x < m -> dsuFindPotentialFrom (dsuSetParent p x r) m + 1 = dsuFindPotentialFrom p m) := by
-    intro m
-    induction m with
-    | zero =>
-      constructor
-      . intro _; rfl
-      . intro hlt; omega
+    intro m; induction m with
+    | zero => exact .intro (fun _ => rfl) (fun h => absurd h (Nat.not_lt_zero _))
     | succ k ih =>
-      constructor
-      . intro hle
-        unfold dsuFindPotentialFrom
-        have hne : Not (k = x) := by omega
-        rw [hparPres k hne, ih.1 (by omega)]
-      . intro hlt
-        unfold dsuFindPotentialFrom
-        by_cases hkx : k = x
-        . subst hkx
-          rw [hparX, hnotRootPar, ih.1 (Nat.le_refl k)]
-          simp
-          omega
-        . rw [hparPres k hkx]
-          have hrec := ih.2 (by omega)
-          omega
-  unfold dsuFindPotential dsuCompressNode
-  rw [hlen p x r]
-  exact (hfrom p.length).2 hx
+      unfold dsuFindPotentialFrom; refine .intro (fun hle => ?_) (fun hlt => ?_)
+      . rw [hparPres k (by omega), ih.1 (by omega)]
+      . by_cases hkx : k = x
+        . subst hkx; rw [hparX, hnotRootPar, ih.1 (Nat.le_refl k)]; simp; omega
+        . rw [hparPres k hkx]; have := ih.2 (by omega); omega
+  unfold dsuFindPotential dsuCompressNode; rw [hlen p x r]; exact (hfrom p.length).2 hx
 
 theorem dsuRunCompress_work_le_len (p : List Nat) (ops : List (Prod Nat Nat)) :
     (dsuRunCompress p ops).2 <= p.length := by
   have hpotLe : forall (q : List Nat) (m : Nat), dsuFindPotentialFrom q m <= m := by
-    intro q m
-    induction m with
-    | zero => exact Nat.le_refl 0
-    | succ k ih =>
-      unfold dsuFindPotentialFrom
-      cases dsuParentIsRoot q k <;> simp <;> omega
+    intro q m; induction m <;> unfold dsuFindPotentialFrom <;> (try split) <;> omega
   have hcons : forall (os : List (Prod Nat Nat)) (q : List Nat),
       (dsuRunCompress q os).2 + dsuFindPotential (dsuRunCompress q os).1 = dsuFindPotential q := by
-    intro os
-    induction os with
-    | nil => intro q; simp [dsuRunCompress]
+    intro os; induction os with
+    | nil => intro q; exact Nat.zero_add _
     | cons op rest ih =>
-      intro q
-      cases op with
-      | mk x r =>
-        unfold dsuRunCompress
-        by_cases hcond : decide (x < q.length) && !(dsuParentIsRoot q x) && dsuIsRoot q r
-        . simp [hcond]
-          have hrec := ih (dsuCompressNode q x r)
-          have hdec := dsuCompressNode_decreases_potential q x r
-            (by simp at hcond; exact hcond.1.1)
-            (by simp at hcond; exact hcond.1.2)
-            (by simp at hcond; exact hcond.2)
-          omega
-        . simp [hcond]
-          exact ih q
-  have hsum := hcons ops p
-  have hbound : dsuFindPotential p <= p.length := hpotLe p p.length
-  omega
+      intro q; cases op; rename_i x r; unfold dsuRunCompress; split
+      . rename_i hc; simp at hc; have := ih (dsuCompressNode q x r)
+        have := dsuCompressNode_decreases_potential q x r hc.1.1 hc.1.2 hc.2; dsimp only; omega
+      . exact ih q
+  have := hcons ops p; have : dsuFindPotential p <= p.length := hpotLe p p.length; omega
 
 theorem dsuRunUnions_work_le_len (p : List Nat) (uops : List (Prod Nat Nat)) :
     (dsuRunUnions p uops).2 <= p.length := by
-  have hlen : forall (l : List Nat) (idx val : Nat),
-      (dsuSetParent l idx val).length = l.length := by
-    intro l
-    induction l with
-    | nil => intro idx val; rfl
-    | cons y ys ih =>
-      intro idx val
-      cases idx with
-      | zero => rfl
-      | succ i => simp [dsuSetParent, ih]
+  have hlen : forall (l : List Nat) (idx val : Nat), (dsuSetParent l idx val).length = l.length := by
+    intro l; induction l <;> intro idx val <;> cases idx <;> simp_all [dsuSetParent]
   have hgetEq : forall (l : List Nat) (idx val d : Nat),
       idx < l.length -> dsuGetOr (dsuSetParent l idx val) idx d = val := by
-    intro l
-    induction l with
-    | nil => intro idx val d hlt; simp at hlt
-    | cons y ys ih =>
-      intro idx val d hlt
-      cases idx with
-      | zero => rfl
-      | succ i =>
-        simp [dsuSetParent, dsuGetOr]
-        exact ih i val d (by simp at hlt; omega)
+    intro l; induction l <;> intro idx val d h <;> cases idx <;> simp_all [dsuSetParent, dsuGetOr]
   have hgetNe : forall (l : List Nat) (idx j val d : Nat),
       Not (j = idx) -> dsuGetOr (dsuSetParent l idx val) j d = dsuGetOr l j d := by
-    intro l
-    induction l with
-    | nil => intro idx j val d _; rfl
-    | cons y ys ih =>
-      intro idx j val d hne
-      cases idx with
-      | zero =>
-        cases j with
-        | zero => exact False.elim (hne rfl)
-        | succ j' => rfl
-      | succ i =>
-        cases j with
-        | zero => rfl
-        | succ j' =>
-          simp [dsuSetParent, dsuGetOr]
-          exact ih i j' val d (by omega)
+    intro l; induction l <;> intro idx j val d hne <;> cases idx <;> cases j <;> simp_all [dsuSetParent, dsuGetOr]
   have hrcLe : forall (q : List Nat) (m : Nat), dsuRootCountFrom q m <= m := by
-    intro q m
-    induction m with
-    | zero => exact Nat.le_refl 0
-    | succ k ih =>
-      unfold dsuRootCountFrom
-      cases dsuIsRoot q k <;> simp <;> omega
+    intro q m; induction m <;> unfold dsuRootCountFrom <;> (try split) <;> omega
   have hstep : forall (q : List Nat) (r t : Nat),
       r < q.length -> dsuIsRoot q r = true -> Not (r = t) ->
       dsuRootCount (dsuSetParent q r t) + 1 = dsuRootCount q := by
     intro q r t hr hrRoot hne
+    have hsame : forall k, Not (k = r) -> dsuIsRoot (dsuSetParent q r t) k = dsuIsRoot q k := by
+      intro k hk; unfold dsuIsRoot dsuParentAt; rw [hgetNe q r k t k hk]
+    have hrNew : dsuIsRoot (dsuSetParent q r t) r = false := by
+      unfold dsuIsRoot dsuParentAt; rw [hgetEq q r t r hr]; exact beq_false_of_ne (Ne.symm hne)
     have hfrom : forall m,
         (m <= r -> dsuRootCountFrom (dsuSetParent q r t) m = dsuRootCountFrom q m) /\
         (r < m -> dsuRootCountFrom (dsuSetParent q r t) m + 1 = dsuRootCountFrom q m) := by
-      intro m
-      induction m with
-      | zero =>
-        constructor
-        . intro _; rfl
-        . intro hlt; omega
+      intro m; induction m with
+      | zero => exact .intro (fun _ => rfl) (fun h => absurd h (Nat.not_lt_zero _))
       | succ k ih =>
-        constructor
-        . intro hle
-          unfold dsuRootCountFrom
-          have hsame : dsuIsRoot (dsuSetParent q r t) k = dsuIsRoot q k := by
-            unfold dsuIsRoot dsuParentAt
-            rw [hgetNe q r k t k (by omega)]
-          rw [hsame, ih.1 (by omega)]
-        . intro hlt
-          unfold dsuRootCountFrom
-          by_cases hkr : k = r
-          . subst hkr
-            have hrNew : dsuIsRoot (dsuSetParent q k t) k = false := by
-              unfold dsuIsRoot dsuParentAt
-              rw [hgetEq q k t k hr]
-              simp
-              omega
-            rw [hrNew, hrRoot, ih.1 (Nat.le_refl k)]
-            simp
-            omega
-          . have hsame : dsuIsRoot (dsuSetParent q r t) k = dsuIsRoot q k := by
-              unfold dsuIsRoot dsuParentAt
-              rw [hgetNe q r k t k hkr]
-            rw [hsame]
-            have hrec := ih.2 (by omega)
-            omega
-    unfold dsuRootCount
-    rw [hlen q r t]
-    exact (hfrom q.length).2 hr
+        unfold dsuRootCountFrom; refine .intro (fun hle => ?_) (fun hlt => ?_)
+        . rw [hsame k (by omega), ih.1 (by omega)]
+        . by_cases hkr : k = r
+          . subst hkr; rw [hrNew, hrRoot, ih.1 (Nat.le_refl k)]; simp; omega
+          . rw [hsame k hkr]; have := ih.2 (by omega); omega
+    unfold dsuRootCount; rw [hlen q r t]; exact (hfrom q.length).2 hr
   have hcons : forall (us : List (Prod Nat Nat)) (q : List Nat),
       (dsuRunUnions q us).2 + dsuRootCount (dsuRunUnions q us).1 = dsuRootCount q := by
-    intro us
-    induction us with
-    | nil => intro q; simp [dsuRunUnions]
+    intro us; induction us with
+    | nil => intro q; exact Nat.zero_add _
     | cons op rest ih =>
-      intro q
-      cases op with
-      | mk r t =>
-        unfold dsuRunUnions
-        by_cases hcond : decide (r < q.length) && dsuIsRoot q r && (r != t)
-        . simp [hcond]
-          have hrec := ih (dsuSetParent q r t)
-          have hdec := hstep q r t
-            (by simp at hcond; exact hcond.1.1)
-            (by simp at hcond; exact hcond.1.2)
-            (by simp at hcond; exact hcond.2)
-          omega
-        . simp [hcond]
-          exact ih q
-  have hsum := hcons uops p
-  have hbound : dsuRootCount p <= p.length := hrcLe p p.length
-  omega
+      intro q; cases op; rename_i r t; unfold dsuRunUnions; split
+      . rename_i hc; simp at hc; have := ih (dsuSetParent q r t); have := hstep q r t hc.1.1 hc.1.2 hc.2
+        dsimp only; omega
+      . exact ih q
+  have := hcons uops p; have : dsuRootCount p <= p.length := hrcLe p p.length; omega
 
 /-- Unconditional linear conservation bound for the separated-phase root-targeting
     compression model (where union work is bounded by dsuRunUnions_work_le_len and
@@ -814,10 +504,8 @@ theorem livenessSteps_linear_bound
     (hk : k <= nI + nV) :
     livenessSteps nI nV k pMerge pQuery uops cops <= 6 * nI + 3 * nV /\
     livenessSteps nI nV k pMerge pQuery uops cops <= 8 * (nI + nV) := by
-  unfold livenessSteps
-  have hu := dsuRunUnions_work_le_len pMerge uops
-  have hc := dsuRunCompress_work_le_len pQuery cops
-  omega
+  have := dsuRunUnions_work_le_len pMerge uops; have := dsuRunCompress_work_le_len pQuery cops
+  unfold livenessSteps; omega
 
 /-- Pass 1 of 2-pass root-targeting find reaches the exact root r in at most
     d + 1 <= maxDepth + 1 visits whenever x has tree-depth d <= maxDepth. -/
@@ -827,36 +515,16 @@ theorem dsuFindRootFuel_exact_when_depth_le (p : List Nat) (x r d maxDepth : Nat
     (dsuFindRootFuel p x maxDepth).2 <= d + 1 /\
     (dsuFindRootFuel p x maxDepth).2 <= maxDepth + 1 := by
   induction d generalizing x maxDepth with
-  | zero =>
-    unfold dsuReachesRootIn at hreach
-    have hxr : x = r := hreach.1
-    have hrRoot : dsuIsRoot p r = true := hreach.2
-    subst hxr
-    cases maxDepth with
-    | zero =>
-      simp [dsuFindRootFuel]
-    | succ m =>
-      simp [dsuFindRootFuel, hrRoot]
+  | zero => unfold dsuReachesRootIn at hreach; cases hreach.1; cases maxDepth <;> simp [dsuFindRootFuel, hreach.2]
   | succ d' ih =>
-    unfold dsuReachesRootIn at hreach
-    cases hreach with
-    | inl hbase =>
-      have hxr : x = r := hbase.1
-      have hrRoot : dsuIsRoot p r = true := hbase.2
-      subst hxr
-      cases maxDepth with
-      | zero => omega
-      | succ m =>
-        simp [dsuFindRootFuel, hrRoot]
-    | inr hstep =>
-      have hxNotRoot : dsuIsRoot p x = false := hstep.1
-      have hsub : dsuReachesRootIn p (dsuParentAt p x) r d' := hstep.2
-      cases maxDepth with
-      | zero => omega
-      | succ m =>
-        simp [dsuFindRootFuel, hxNotRoot]
-        have hrec := ih (dsuParentAt p x) m hsub (by omega)
-        exact And.intro hrec.1 (And.intro (by omega) (by omega))
+    cases maxDepth with
+    | zero => omega
+    | succ m =>
+      cases hreach with
+      | inl hb => cases hb.1; simp [dsuFindRootFuel, hb.2]
+      | inr hs =>
+        have hrec := ih (dsuParentAt p x) m hs.2 (by omega)
+        simp [dsuFindRootFuel, hs.1]; exact .intro hrec.1 (.intro (by omega) (by omega))
 
 /-- Single-node root-targeting compression on a non-root child x < p.length to
     root r strictly reduces x's distance to root r to 1, so any subsequent
@@ -871,65 +539,20 @@ theorem dsuCompressNode_reduces_dist_to_one (p : List Nat) (x r : Nat)
     (forall D, dsuFindRootFuel (dsuCompressNode p x r) x (D + 1) = (r, 2)) := by
   have hgetEq : forall (l : List Nat) (idx val d : Nat),
       idx < l.length -> dsuGetOr (dsuSetParent l idx val) idx d = val := by
-    intro l
-    induction l with
-    | nil => intro idx val d hlt; simp at hlt
-    | cons y ys ih =>
-      intro idx val d hlt
-      cases idx with
-      | zero => rfl
-      | succ i =>
-        simp [dsuSetParent, dsuGetOr]
-        exact ih i val d (by simp at hlt; omega)
+    intro l; induction l <;> intro idx val d h <;> cases idx <;> simp_all [dsuSetParent, dsuGetOr]
   have hgetNe : forall (l : List Nat) (idx j val d : Nat),
       Not (j = idx) -> dsuGetOr (dsuSetParent l idx val) j d = dsuGetOr l j d := by
-    intro l
-    induction l with
-    | nil => intro idx j val d _; rfl
-    | cons y ys ih =>
-      intro idx j val d hne
-      cases idx with
-      | zero =>
-        cases j with
-        | zero => exact False.elim (hne rfl)
-        | succ j' => rfl
-      | succ i =>
-        cases j with
-        | zero => rfl
-        | succ j' =>
-          simp [dsuSetParent, dsuGetOr]
-          exact ih i j' val d (by omega)
-  have hrx : Not (r = x) := by
-    intro heq
-    subst heq
-    rw [hrRoot] at hxNotRoot
-    exact Bool.noConfusion hxNotRoot
-  have hparX : dsuParentAt (dsuCompressNode p x r) x = r := by
-    unfold dsuCompressNode dsuParentAt
-    exact hgetEq p x r x hx
-  have hrRoot' : dsuIsRoot (dsuCompressNode p x r) r = true := by
-    unfold dsuCompressNode dsuIsRoot dsuParentAt
-    rw [hgetNe p x r r r hrx]
-    exact hrRoot
+    intro l; induction l <;> intro idx j val d hne <;> cases idx <;> cases j <;> simp_all [dsuSetParent, dsuGetOr]
+  have hrx : Not (r = x) := fun e =>
+    Bool.noConfusion (hrRoot.symm.trans ((congrArg (dsuIsRoot p) e).trans hxNotRoot))
+  have hparX : dsuParentAt (dsuCompressNode p x r) x = r := hgetEq p x r x hx
+  have hrRoot' : dsuIsRoot (dsuCompressNode p x r) r = true :=
+    (congrArg (fun v => v == r) (hgetNe p x r r r hrx)).trans hrRoot
   have hxNotRoot' : dsuIsRoot (dsuCompressNode p x r) x = false := by
-    unfold dsuIsRoot
-    rw [hparX]
-    simp [hrx]
-  have hreach1 : dsuReachesRootIn (dsuCompressNode p x r) x r 1 := by
-    unfold dsuReachesRootIn
-    apply Or.inr
-    exact And.intro hxNotRoot' (by
-      rw [hparX]
-      unfold dsuReachesRootIn
-      exact And.intro rfl hrRoot')
-  have hfind2 : forall D, dsuFindRootFuel (dsuCompressNode p x r) x (D + 1) = (r, 2) := by
-    intro D
-    simp only [dsuFindRootFuel, hxNotRoot', hparX]
-    cases D with
-    | zero => rfl
-    | succ m =>
-      simp [dsuFindRootFuel, hrRoot']
-  exact And.intro hparX (And.intro hrRoot' (And.intro hreach1 hfind2))
+    unfold dsuIsRoot; rw [hparX]; exact beq_false_of_ne hrx
+  refine .intro hparX (.intro hrRoot' (.intro ?_ fun D => ?_))
+  . exact Or.inr (And.intro hxNotRoot' (by rw [hparX]; exact And.intro rfl hrRoot'))
+  . cases D <;> simp [dsuFindRootFuel, hxNotRoot', hparX, hrRoot']
 
 /-- Full Pass 2 root-targeting compression (dsuCompressPathFuel) on any strictly
     increasing descending-PC DSU table reduces the starting non-root node x's
@@ -948,147 +571,48 @@ theorem dsuCompressPathFuel_reduces_start_dist_to_one
     dsuFindPotential [1, 2, 3, 3] = 2 /\
     dsuFindPotential (dsuSetParent [1, 2, 3, 3] 0 2) = 2 /\
     dsuFindPotential (dsuCompressPathFuel [1, 2, 3, 3] 0 3 3) = 0 := by
-  have hgetEq : forall (l : List Nat) (idx val d : Nat),
-      idx < l.length -> dsuGetOr (dsuSetParent l idx val) idx d = val := by
-    intro l
-    induction l with
-    | nil => intro idx val d hlt; simp at hlt
-    | cons y ys ih =>
-      intro idx val d hlt
-      cases idx with
-      | zero => rfl
-      | succ i =>
-        simp [dsuSetParent, dsuGetOr]
-        exact ih i val d (by simp at hlt; omega)
   have hgetNe : forall (l : List Nat) (idx j val d : Nat),
       Not (j = idx) -> dsuGetOr (dsuSetParent l idx val) j d = dsuGetOr l j d := by
-    intro l
-    induction l with
-    | nil => intro idx j val d _; rfl
-    | cons y ys ih =>
-      intro idx j val d hne
-      cases idx with
-      | zero =>
-        cases j with
-        | zero => exact False.elim (hne rfl)
-        | succ j' => rfl
-      | succ i =>
-        cases j with
-        | zero => rfl
-        | succ j' =>
-          simp [dsuSetParent, dsuGetOr]
-          exact ih i j' val d (by omega)
-  have hrx : Not (r = x) := by
-    intro heq
-    subst heq
-    rw [hrRoot] at hxNotRoot
-    exact Bool.noConfusion hxNotRoot
+    intro l; induction l <;> intro idx j val d hne <;> cases idx <;> cases j <;> simp_all [dsuSetParent, dsuGetOr]
+  have hrx : Not (r = x) := fun e =>
+    Bool.noConfusion (hrRoot.symm.trans ((congrArg (dsuIsRoot p) e).trans hxNotRoot))
+  have hd := dsuCompressNode_reduces_dist_to_one p x r hx hxNotRoot hrRoot
+  have hmStep : forall (q : List Nat) (c : Nat),
+      (forall y, c <= y -> dsuIsRoot q y = false -> y < dsuParentAt q y) -> c < dsuParentAt q c ->
+      forall y, dsuParentAt q c <= y -> dsuIsRoot (dsuSetParent q c r) y = false ->
+        y < dsuParentAt (dsuSetParent q c r) y := by
+    intro q c hm hc y hy hny
+    have hpy : dsuParentAt (dsuSetParent q c r) y = dsuParentAt q y := hgetNe q c y r y (by omega)
+    unfold dsuIsRoot at hny; rw [hpy] at hny |-; exact hm y (by omega) hny
   have htail : forall (f cur : Nat) (q : List Nat),
-      x < cur ->
-      dsuParentAt q x = r ->
-      dsuIsRoot q r = true ->
+      x < cur -> dsuParentAt q x = r -> dsuIsRoot q r = true ->
       (forall y, cur <= y -> dsuIsRoot q y = false -> y < dsuParentAt q y) ->
       dsuParentAt (dsuCompressPathWorkFuel q cur r f).1 x = r /\
       dsuIsRoot (dsuCompressPathWorkFuel q cur r f).1 r = true := by
-    intro f
-    induction f with
-    | zero =>
-      intro cur q _ hpx hrr _
-      exact And.intro hpx hrr
+    intro f; induction f with
+    | zero => intro _ _ _ hpx hrr _; exact .intro hpx hrr
     | succ f' ih =>
       intro cur q hxc hpx hrr hm
-      unfold dsuCompressPathWorkFuel
-      by_cases hstop : ((cur == r) || dsuIsRoot q cur) = true
-      . simp [hstop]
-        exact And.intro hpx hrr
-      . simp [hstop]
-        have hcr : dsuIsRoot q cur = false := by
-          cases hcr0 : dsuIsRoot q cur
-          . rfl
-          . simp [hcr0] at hstop
-        have hrc : Not (r = cur) := by
-          intro heq
-          subst heq
-          rw [hrr] at hcr
-          exact Bool.noConfusion hcr
-        by_cases hparR : dsuParentAt q cur = r
-        . simp [hparR]
-          exact And.intro hpx hrr
-        . simp [hparR]
-          have hcurLt : cur < dsuParentAt q cur := hm cur (Nat.le_refl cur) hcr
-          have hpx1 : dsuParentAt (dsuSetParent q cur r) x = r := by
-            unfold dsuParentAt
-            rw [hgetNe q cur x r x (by omega)]
-            exact hpx
-          have hrr1 : dsuIsRoot (dsuSetParent q cur r) r = true := by
-            unfold dsuIsRoot dsuParentAt
-            rw [hgetNe q cur r r r hrc]
-            exact hrr
-          have hm1 : forall y, dsuParentAt q cur <= y ->
-              dsuIsRoot (dsuSetParent q cur r) y = false ->
-              y < dsuParentAt (dsuSetParent q cur r) y := by
-            intro y hy hny
-            have hne : Not (y = cur) := by omega
-            have hpyEq : dsuParentAt (dsuSetParent q cur r) y = dsuParentAt q y := by
-              unfold dsuParentAt
-              exact hgetNe q cur y r y hne
-            have hny0 : dsuIsRoot q y = false := by
-              unfold dsuIsRoot at hny |-
-              rw [<- hpyEq]
-              exact hny
-            rw [hpyEq]
-            exact hm y (by omega) hny0
-          exact ih (dsuParentAt q cur) (dsuSetParent q cur r) (by omega) hpx1 hrr1 hm1
+      unfold dsuCompressPathWorkFuel; split; exact .intro hpx hrr
+      rename_i hstop; dsimp only; split; exact .intro hpx hrr
+      have hcr : dsuIsRoot q cur = false := Bool.eq_false_iff.mpr fun h => hstop (by rw [h, Bool.or_true])
+      have hrc : Not (r = cur) := fun e =>
+        Bool.noConfusion (hrr.symm.trans ((congrArg (dsuIsRoot q) e).trans hcr))
+      have hc := hm cur (Nat.le_refl cur) hcr
+      exact ih _ _ (by omega) ((hgetNe q cur x r x (by omega)).trans hpx)
+        ((congrArg (fun v => v == r) (hgetNe q cur r r r hrc)).trans hrr) (hmStep q cur hm hc)
   have hxLt : x < dsuParentAt p x := hmono x hxNotRoot
-  have hpx0 : dsuParentAt (dsuSetParent p x r) x = r := by
-    unfold dsuParentAt
-    exact hgetEq p x r x hx
-  have hrr0 : dsuIsRoot (dsuSetParent p x r) r = true := by
-    unfold dsuIsRoot dsuParentAt
-    rw [hgetNe p x r r r hrx]
-    exact hrRoot
-  have hm0 : forall y, dsuParentAt p x <= y ->
-      dsuIsRoot (dsuSetParent p x r) y = false ->
-      y < dsuParentAt (dsuSetParent p x r) y := by
-    intro y hy hny
-    have hne : Not (y = x) := by omega
-    have hpyEq : dsuParentAt (dsuSetParent p x r) y = dsuParentAt p y := by
-      unfold dsuParentAt
-      exact hgetNe p x y r y hne
-    have hny0 : dsuIsRoot p y = false := by
-      unfold dsuIsRoot at hny |-
-      rw [<- hpyEq]
-      exact hny
-    rw [hpyEq]
-    exact hmono y hny0
-  have hxrFalse : (x == r) = false := by
-    cases hxr0 : (x == r)
-    . rfl
-    . have heq : x = r := beq_iff_eq.mp hxr0
-      exact False.elim (hrx heq.symm)
   have hfin : dsuParentAt (dsuCompressPathFuel p x r (fuel + 1)) x = r /\
       dsuIsRoot (dsuCompressPathFuel p x r (fuel + 1)) r = true := by
-    unfold dsuCompressPathFuel
-    unfold dsuCompressPathWorkFuel
-    simp only [hxrFalse, hxNotRoot, Bool.or_false, Bool.false_eq_true, ite_false]
-    by_cases hparR : (dsuParentAt p x == r) = true
-    . simp [hparR]
-      exact And.intro (beq_iff_eq.mp hparR) hrRoot
-    . simp [hparR]
-      exact htail fuel (dsuParentAt p x) (dsuSetParent p x r) hxLt hpx0 hrr0 hm0
+    unfold dsuCompressPathFuel dsuCompressPathWorkFuel
+    simp only [beq_false_of_ne (Ne.symm hrx), hxNotRoot, Bool.or_false, Bool.false_eq_true, ite_false]
+    split
+    . rename_i h; exact .intro (eq_of_beq h) hrRoot
+    . exact htail fuel _ _ hxLt hd.1 hd.2.1 (hmStep p x (fun y _ => hmono y) hxLt)
   have hxNotRoot' : dsuIsRoot (dsuCompressPathFuel p x r (fuel + 1)) x = false := by
-    unfold dsuIsRoot
-    rw [hfin.1]
-    simp [hrx]
-  have hreach1 : dsuReachesRootIn (dsuCompressPathFuel p x r (fuel + 1)) x r 1 := by
-    unfold dsuReachesRootIn
-    apply Or.inr
-    exact And.intro hxNotRoot' (by
-      rw [hfin.1]
-      unfold dsuReachesRootIn
-      exact And.intro rfl hfin.2)
-  exact And.intro hfin.1 (And.intro hfin.2 (And.intro hreach1
-    (And.intro rfl (And.intro rfl rfl))))
+    unfold dsuIsRoot; rw [hfin.1]; exact beq_false_of_ne hrx
+  exact .intro hfin.1 (.intro hfin.2 (.intro (Or.inr (And.intro hxNotRoot'
+    (by rw [hfin.1]; exact And.intro rfl hfin.2))) (.intro rfl (.intro rfl rfl))))
 
 /-- Exact concrete witness on chain [1, 2, 2] (depth D = 2) starting at 0:
     Pass 1 visits 0 -> 1 -> 2 (3 visits), Pass 2 rewrites 0 -> 2 and stops at 1
@@ -1099,7 +623,7 @@ theorem dsuInterleavedStep_chain2_exact_work :
     dsuCompressPathWorkFuel [1, 2, 2] 0 2 1 = ([2, 2, 2], 1) /\
     dsuInterleavedStep 2 [1, 2, 2] (DsuInterleavedOp.findVisit 0 2) = ([2, 2, 2], 4) /\
     dsuInterleavedStep 2 [2, 2, 2] (DsuInterleavedOp.findVisit 0 2) = ([2, 2, 2], 2) := by
-  exact And.intro rfl (And.intro rfl (And.intro rfl rfl))
+  exact .intro rfl (.intro rfl (.intro rfl rfl))
 
 /-- Unconditional worst-case work bound on the exact interleaved unionRoot +
     2-pass root-targeting findVisit trace charging BOTH Pass-1 visits (<= D + 1)
@@ -1113,84 +637,37 @@ theorem dsuInterleavedWork_bounded
     (hu : u <= nI) (hq : q <= nI + nV) :
     dsuInterleavedWork nI nV D p ops <= 2 * nI + nV + u + q * (D + 1 + (D - 1)) /\
     dsuInterleavedWork nI nV D p ops <= 3 * nI + nV + (nI + nV) * (D + 1 + (D - 1)) := by
-  have hfindLe : forall (f x : Nat) (t : List Nat),
-      (dsuFindRootFuel t x f).2 <= f + 1 := by
-    intro f
-    induction f with
-    | zero => intro x t; simp [dsuFindRootFuel]
+  have hfindLe : forall (f x : Nat) (t : List Nat), (dsuFindRootFuel t x f).2 <= f + 1 := by
+    intro f; induction f with
+    | zero => intro _ _; exact Nat.le_refl 1
+    | succ m ih => intro x t; have := ih (dsuParentAt t x) t; unfold dsuFindRootFuel; split <;> dsimp only <;> omega
+  have hcompLe : forall (f x r : Nat) (t : List Nat), (dsuCompressPathWorkFuel t x r f).2 <= f := by
+    intro f; induction f with
+    | zero => intro _ _ _; exact Nat.le_refl 0
     | succ m ih =>
-      intro x t
-      unfold dsuFindRootFuel
-      cases dsuIsRoot t x
-      . simp
-        have h := ih (dsuParentAt t x) t
-        omega
-      . simp
-  have hcompLe : forall (f x r : Nat) (t : List Nat),
-      (dsuCompressPathWorkFuel t x r f).2 <= f := by
-    intro f
-    induction f with
-    | zero => intro x r t; simp [dsuCompressPathWorkFuel]
-    | succ m ih =>
-      intro x r t
-      unfold dsuCompressPathWorkFuel
-      by_cases hstop : ((x == r) || dsuIsRoot t x) = true
-      . simp [hstop]
-      . simp [hstop]
-        by_cases hparR : dsuParentAt t x = r
-        . simp [hparR]
-        . simp [hparR]
-          have h := ih (dsuParentAt t x) r (dsuSetParent t x r)
-          omega
+      intro x r t; have := ih (dsuParentAt t x) r (dsuSetParent t x r)
+      unfold dsuCompressPathWorkFuel; split; exact Nat.zero_le _; dsimp only; split; exact Nat.zero_le _
+      dsimp only; omega
   have hrun : forall (os : List DsuInterleavedOp) (t : List Nat),
       (dsuInterleavedRun D t os).2 <=
         dsuCountUnions os + dsuCountFinds os * (D + 1 + (D - 1)) := by
-    intro os
-    induction os with
-    | nil => intro t; simp [dsuInterleavedRun, dsuCountUnions, dsuCountFinds]
+    intro os; induction os with
+    | nil => intro _; exact Nat.zero_le _
     | cons op rest ih =>
-      intro t
-      cases op with
+      intro t; have := ih (dsuInterleavedStep D t op).1; unfold dsuInterleavedRun; dsimp only; cases op with
       | unionRoot u0 r0 =>
-        unfold dsuInterleavedRun dsuCountUnions dsuCountFinds
-        dsimp only
-        have hrec := ih (dsuInterleavedStep D t (DsuInterleavedOp.unionRoot u0 r0)).1
-        have hst : (dsuInterleavedStep D t (DsuInterleavedOp.unionRoot u0 r0)).2 <= 1 := by
-          unfold dsuInterleavedStep
-          by_cases hc : (decide (u0 < t.length) && dsuIsRoot t u0 && (u0 != r0)) = true
-          . simp [hc]
-          . simp [hc]
-        omega
+        have : (dsuInterleavedStep D t (.unionRoot u0 r0)).2 <= 1 := by
+          simp only [dsuInterleavedStep]; split; exact Nat.le_refl 1; exact Nat.zero_le 1
+        unfold dsuCountUnions dsuCountFinds; omega
       | findVisit x0 r0 =>
-        unfold dsuInterleavedRun dsuCountUnions dsuCountFinds
-        dsimp only
-        have hrec := ih (dsuInterleavedStep D t (DsuInterleavedOp.findVisit x0 r0)).1
-        have hst : (dsuInterleavedStep D t (DsuInterleavedOp.findVisit x0 r0)).2 <=
-            D + 1 + (D - 1) := by
-          unfold dsuInterleavedStep
-          dsimp only
+        have : (dsuInterleavedStep D t (.findVisit x0 r0)).2 <= D + 1 + (D - 1) := by
           have hf := hfindLe D x0 t
-          by_cases hrt : dsuIsRoot t
-              (if dsuIsRoot t r0 && ((dsuFindRootFuel t x0 D).1 == r0) then r0
-               else (dsuFindRootFuel t x0 D).1) = true
-          . simp only [hrt, ite_true]
-            have hc := hcompLe (D - 1) x0
-              (if dsuIsRoot t r0 && ((dsuFindRootFuel t x0 D).1 == r0) then r0
-               else (dsuFindRootFuel t x0 D).1) t
-            omega
-          . simp only [hrt, Bool.false_eq_true, ite_false]
-            omega
-        have hmul : (dsuCountFinds rest + 1) * (D + 1 + (D - 1)) =
-            dsuCountFinds rest * (D + 1 + (D - 1)) + (D + 1 + (D - 1)) :=
-          Nat.succ_mul (dsuCountFinds rest) (D + 1 + (D - 1))
-        omega
-  unfold dsuInterleavedWork
-  have hr := hrun ops p
-  have hqMul1 : dsuCountFinds ops * (D + 1 + (D - 1)) <= q * (D + 1 + (D - 1)) :=
-    Nat.mul_le_mul_right (D + 1 + (D - 1)) hqCnt
-  have hqMul2 : q * (D + 1 + (D - 1)) <= (nI + nV) * (D + 1 + (D - 1)) :=
-    Nat.mul_le_mul_right (D + 1 + (D - 1)) hq
-  omega
+          simp only [dsuInterleavedStep]; split <;> split <;> dsimp only
+          all_goals first | exact Nat.add_le_add hf (hcompLe _ _ _ _) | omega
+        have := Nat.add_mul (dsuCountFinds rest) 1 (D + 1 + (D - 1))
+        unfold dsuCountUnions dsuCountFinds; omega
+  have := hrun ops p; have := Nat.mul_le_mul_right (D + 1 + (D - 1)) hqCnt
+  have := Nat.mul_le_mul_right (D + 1 + (D - 1)) hq; unfold dsuInterleavedWork; omega
 
 /-! ## Bucket T3_core: PAG-1a Zero .local, Unroll Cap, SMEM Opt-In, 4-Subpartition Occupancy, & Directed-Interval Binary32 Rounding -/
 
@@ -1238,25 +715,13 @@ def directedIntervalConverged (loBits hiBits : Nat) : Bool :=
   loBits == hiBits
 
 theorem regsPerWarp_mod256 (r : Nat) : regsPerWarp r % 256 = 0 := by
-  unfold regsPerWarp
-  dsimp only
-  split
-  . rfl
-  . exact Nat.mul_mod_left _ 256
+  unfold regsPerWarp; dsimp only; split; rfl; exact Nat.mul_mod_left _ 256
 
-theorem regsPerWarp_ge_256 (r : Nat) : 256 <= regsPerWarp r := by
-  unfold regsPerWarp
-  dsimp only
-  split
-  . omega
-  . omega
+theorem regsPerWarp_ge_256 (r : Nat) : 256 <= regsPerWarp r := by unfold regsPerWarp; dsimp only; split <;> omega
 
 theorem regsPerWarp_ge_mul32 (r : Nat) : r * 32 <= regsPerWarp r := by
-  unfold regsPerWarp
-  dsimp only
-  have hdm := Nat.div_add_mod (r * 32 + 255) 256
-  have hml := Nat.mod_lt (r * 32 + 255) (show 0 < 256 by omega)
-  split <;> omega
+  have := Nat.div_add_mod (r * 32 + 255) 256; have := Nat.mod_lt (r * 32 + 255) (show 0 < 256 by omega)
+  unfold regsPerWarp; dsimp only; split <;> omega
 
 theorem subpartitionOccupancyValid_rejects_bad_configs :
     (forall rMin maxDec minInc,
@@ -1267,99 +732,47 @@ theorem subpartitionOccupancyValid_rejects_bad_configs :
       subpartitionOccupancyValid 112 192 3 rMin maxDec minInc = false) /\
     (forall rMin maxDec minInc,
       subpartitionOccupancyValid 8 32 33 rMin maxDec minInc = false) := by
-  constructor
-  . intro rMin maxDec minInc
-    unfold subpartitionOccupancyValid
-    have h0 : ctasPerSm 129 416 = 0 := by decide
-    simp [h0]
-  . constructor
-    . intro rMin maxDec minInc
-      unfold subpartitionOccupancyValid
-      have h0 : ctasPerSm 176 320 = 0 := by decide
-      simp [h0]
-    . constructor
-      . intro rMin maxDec minInc
-        unfold subpartitionOccupancyValid
-        have h2 : ctasPerSm 112 192 = 2 := by decide
-        simp [h2]
-      . intro rMin maxDec minInc
-        unfold subpartitionOccupancyValid
-        have h32 : ctasPerSm 8 32 = 32 := by decide
-        simp [h32]
+  refine .intro (fun _ _ _ => ?_) (.intro (fun _ _ _ => ?_) (.intro (fun _ _ _ => ?_) (fun _ _ _ => ?_))) <;>
+    simp [subpartitionOccupancyValid, show ctasPerSm 129 416 = 0 by decide, show ctasPerSm 176 320 = 0 by decide,
+      show ctasPerSm 112 192 = 2 by decide, show ctasPerSm 8 32 = 32 by decide]
 
 theorem subpartitionOccupancyValid_accepts_64_256_2
     (rMin maxDec minInc : Nat)
     (h1 : rMin <= 64) (h2 : maxDec <= 64) (h3 : 64 <= minInc) :
     subpartitionOccupancyValid 64 256 2 rMin maxDec minInc = true := by
-  unfold subpartitionOccupancyValid
-  have h4 : ctasPerSm 64 256 = 4 := by decide
-  simp [h4]
-  omega
+  simp [subpartitionOccupancyValid, show ctasPerSm 64 256 = 4 by decide]; omega
 
 theorem subpartitionOccupancyValid_implies_bounds
     (rActual nThreads minCtas rMinReq maxInitDec minInitInc : Nat)
     (h : subpartitionOccupancyValid rActual nThreads minCtas rMinReq maxInitDec minInitInc = true) :
     maxInitDec <= minInitInc /\ 1 <= ctasPerSm rActual nThreads /\ rMinReq <= rActual := by
-  unfold subpartitionOccupancyValid at h
-  simp at h
-  have h1 := h.1.1.1
-  have h2 := h.1.1.2
-  have h3 := h.1.2
-  have h4 := h.2
-  constructor
-  . omega
-  . constructor
-    . split at h2 <;> omega
-    . omega
+  simp [subpartitionOccupancyValid] at h
+  exact .intro (by omega) (.intro (Nat.le_trans (by split <;> omega) h.1.1.2) h.1.1.1)
 
 theorem ctasPerSm_zero_guard (r n : Nat) (h : r = 0 \/ n = 0) :
-    ctasPerSm r n = 0 := by
-  unfold ctasPerSm
-  rcases h with rfl | rfl <;> simp
+    ctasPerSm r n = 0 := by rcases h with rfl | rfl <;> simp [ctasPerSm]
 
 /-- Hardware SM CTA ceiling: no register count or block size can exceed 32 CTAs/SM. -/
 theorem ctasPerSm_le_32 (rActual nThreads : Nat) :
     ctasPerSm rActual nThreads <= 32 := by
-  unfold ctasPerSm
-  by_cases h : (rActual == 0 || nThreads == 0) = true
-  . simp [h]
-  . simp [h]
-    have h1 : Nat.min (((16384 / regsPerWarp rActual) * 4) / warpsPerBlock nThreads)
-        (Nat.min 32 (64 / warpsPerBlock nThreads)) <=
-        Nat.min 32 (64 / warpsPerBlock nThreads) :=
-      Nat.min_le_right _ _
-    have h2 : Nat.min 32 (64 / warpsPerBlock nThreads) <= 32 :=
-      Nat.min_le_left _ _
-    omega
+  unfold ctasPerSm; split; exact Nat.zero_le _; exact Nat.le_trans (Nat.min_le_right _ _) (Nat.min_le_left _ _)
 
 theorem smemOptinOk_mono (s1 s2 m1 m2 : Nat)
     (hs : s1 <= s2) (hm : m1 <= m2)
     (h : smemOptinOk s2 m1 = true) :
-    smemOptinOk s1 m2 = true := by
-  unfold smemOptinOk at *
-  simp at *
-  omega
+    smemOptinOk s1 m2 = true := by simp [smemOptinOk] at *; omega
 
 theorem regArrayStaticBounded_prevents_oob_and_cap (idx count expanded : Nat)
     (h : regArrayStaticBounded idx count expanded 8192 = true) :
-    idx < count /\ expanded <= 8192 := by
-  unfold regArrayStaticBounded at h
-  simp at h
-  exact h
+    idx < count /\ expanded <= 8192 := by simpa [regArrayStaticBounded] using h
 
 theorem noLocalDeclsOk_zero_local (l d : Nat)
-    (h : noLocalDeclsOk l d = true) : l = 0 /\ d = 0 := by
-  unfold noLocalDeclsOk at h
-  simp at h
-  exact h
+    (h : noLocalDeclsOk l d = true) : l = 0 /\ d = 0 := by simpa [noLocalDeclsOk] using h
 
 theorem directedIntervalConverged_unique_target (lo hi x : Nat)
     (hc : directedIntervalConverged lo hi = true)
     (hlo : lo <= x) (hhi : x <= hi) :
-    x = lo /\ x = hi := by
-  unfold directedIntervalConverged at hc
-  simp at hc
-  omega
+    x = lo /\ x = hi := by simp [directedIntervalConverged] at hc; omega
 
 /-! ## Bucket T4: 32-Bank Shared-Memory Conflict, Stride, & Tile Bijection -/
 
@@ -1381,82 +794,46 @@ def swizzleAddr (r c strideWords mask : Nat) : Nat :=
 def smemConflictBound (isAffine : Bool) (stride : Nat) : Nat :=
   if isAffine then strideConflictDegree stride else 32
 
-theorem bankIndex_lt_32 (w : Nat) : bankIndex w < 32 := by
-  unfold bankIndex
-  exact Nat.mod_lt w (by omega)
+theorem bankIndex_lt_32 (w : Nat) : bankIndex w < 32 := by exact Nat.mod_lt w (by omega)
 
 theorem strideConflictDegree_zero_broadcast :
     strideConflictDegree 0 = 1 := rfl
 
 theorem strideConflictDegree_bounds (s : Nat) :
     1 <= strideConflictDegree s /\ strideConflictDegree s <= 32 := by
-  unfold strideConflictDegree
-  by_cases h0 : (s == 0) = true
-  . simp [h0]
-  . simp [h0]
-    constructor
-    . exact Nat.gcd_pos_of_pos_right s (by omega)
-    . exact Nat.gcd_le_right s (by omega)
+  unfold strideConflictDegree; split; exact .intro (Nat.le_refl 1) (by decide)
+  exact .intro (Nat.gcd_pos_of_pos_right s (by decide)) (Nat.gcd_le_right s (by decide))
 
 theorem strideConflictDegree_odd_conflict_free (s : Nat) (hodd : s % 2 = 1) :
     strideConflictDegree s = 1 := by
-  unfold strideConflictDegree
-  have hnz : (s == 0) = false := by
-    simp
-    omega
-  simp [hnz]
-  have hMod : Nat.gcd s 32 = Nat.gcd (s % 32) 32 := by
-    rw [Nat.gcd_comm, Nat.gcd_rec, Nat.gcd_comm]
-  rw [hMod]
-  have hlt : s % 32 < 32 := Nat.mod_lt s (by omega)
-  have hmod2 : (s % 32) % 2 = 1 := by omega
-  generalize hk : s % 32 = k at hlt hmod2
-  have hcases : k = 1 \/ k = 3 \/ k = 5 \/ k = 7 \/ k = 9 \/ k = 11 \/
-      k = 13 \/ k = 15 \/ k = 17 \/ k = 19 \/ k = 21 \/ k = 23 \/
-      k = 25 \/ k = 27 \/ k = 29 \/ k = 31 := by omega
-  rcases hcases with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
-    rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
+  have hk : forall k, k < 32 -> k % 2 = 1 -> Nat.gcd k 32 = 1 := by decide
+  simp only [strideConflictDegree, beq_false_of_ne (show Not (s = 0) by omega), Bool.false_eq_true, ite_false]
+  rw [Nat.gcd_comm, Nat.gcd_rec]; exact hk _ (Nat.mod_lt s (by decide)) (by omega)
 
 theorem strideConflictDegree_mul32_max (k : Nat) (hk : k > 0) :
     strideConflictDegree (32 * k) = 32 := by
-  unfold strideConflictDegree
-  have hnz : (32 * k == 0) = false := by
-    simp
-    omega
-  simp [hnz]
+  simp [strideConflictDegree, beq_false_of_ne (show Not (32 * k = 0) by omega)]
 
 theorem xor_swizzle_involution (c k : Nat) : (c ^^^ k) ^^^ k = c := by
-  apply Nat.eq_of_testBit_eq
-  intro i
-  simp [Nat.testBit_xor]
+  exact Nat.eq_of_testBit_eq fun i => by simp [Nat.testBit_xor]
 
 theorem xor_swizzle_bijection_lt32 (c1 c2 k : Nat)
     (hc1 : c1 < 32) (hk : k < 32) :
     (c1 ^^^ k) < 32 /\ ((c1 ^^^ k) = (c2 ^^^ k) -> c1 = c2) := by
-  constructor
-  . exact Nat.xor_lt_two_pow (n := 5) hc1 hk
-  . intro heq
-    have h1 := xor_swizzle_involution c1 k
-    have h2 := xor_swizzle_involution c2 k
-    rw [<- h1, <- h2, heq]
+  refine .intro (Nat.xor_lt_two_pow (n := 5) hc1 hk) (fun heq => ?_)
+  rw [<- xor_swizzle_involution c1 k, heq, xor_swizzle_involution]
 
 theorem swizzleAddr_lane_injective (r c1 c2 strideWords mask : Nat)
     (heq : swizzleAddr r c1 strideWords mask = swizzleAddr r c2 strideWords mask) :
     c1 = c2 := by
-  unfold swizzleAddr at heq
   have hx : (c1 ^^^ (r &&& mask)) = (c2 ^^^ (r &&& mask)) := Nat.add_left_cancel heq
-  have h1 := xor_swizzle_involution c1 (r &&& mask)
-  have h2 := xor_swizzle_involution c2 (r &&& mask)
-  rw [<- h1, <- h2, hx]
+  rw [<- xor_swizzle_involution c1 (r &&& mask), hx, xor_swizzle_involution]
 
 theorem smemConflictBound_sound (isAffine : Bool) (s : Nat) :
     strideConflictDegree s <= smemConflictBound isAffine s /\
     smemConflictBound isAffine s <= 32 := by
-  cases isAffine
-  . simp [smemConflictBound]
-    exact (strideConflictDegree_bounds s).2
-  . simp [smemConflictBound]
-    exact (strideConflictDegree_bounds s).2
+  have hb := (strideConflictDegree_bounds s).2
+  cases isAffine; exact .intro hb (Nat.le_refl 32); exact .intro (Nat.le_refl _) hb
 
 /-! ## Bucket T5: Authoritative Route Gate, Offline ptxas Matrix, Physical JIT vs CUBIN, Cache Authenticity, & P2P Complete Graph -/
 
@@ -1565,38 +942,15 @@ def p2pCompleteGraphValid (numDevices validUniqueOrderedPairs : Nat) : Bool :=
 
 theorem ptxasTargetAdmits_sm90a_exact (arch : Nat) :
     ptxasTargetAdmits arch 4 = true <-> arch = 4 := by
-  unfold ptxasTargetAdmits
-  constructor
-  . intro h
-    by_cases ha : arch <= 9
-    . simp [ha] at h; exact h
-    . simp [ha] at h
-  . intro h
-    subst h
-    rfl
+  exact .intro (fun h => by simp [ptxasTargetAdmits] at h; omega) (fun h => by subst h; rfl)
 
 theorem ptxasTargetAdmits_sm100f_exact (arch : Nat) :
     ptxasTargetAdmits arch 10 = true <-> (arch = 6 \/ arch = 8) := by
-  unfold ptxasTargetAdmits
-  constructor
-  . intro h
-    by_cases ha : arch <= 9
-    . simp [ha] at h; exact h
-    . simp [ha] at h
-  . intro h
-    rcases h with rfl | rfl <;> rfl
+  exact .intro (fun h => by simp [ptxasTargetAdmits] at h; omega) (fun h => by rcases h with rfl | rfl <;> rfl)
 
 theorem ptxasTargetAdmits_sm100a_exact (arch : Nat) :
     ptxasTargetAdmits arch 6 = true <-> arch = 6 := by
-  unfold ptxasTargetAdmits
-  constructor
-  . intro h
-    by_cases ha : arch <= 9
-    . simp [ha] at h; exact h
-    . simp [ha] at h
-  . intro h
-    subst h
-    rfl
+  exact .intro (fun h => by simp [ptxasTargetAdmits] at h; omega) (fun h => by subst h; rfl)
 
 /-- Canonical per-target minimum PTX ISA floor pins across all 11 bundle codes
     (0=sm_80..10=sm_100f) plus out-of-range fallback (0), bridging Oracle 1
@@ -1616,49 +970,23 @@ theorem targetMinPtxIsa_canonical_floors :
     targetMinPtxIsa 9 = 87 /\
     targetMinPtxIsa 10 = 90 /\
     (forall c, 11 <= c -> targetMinPtxIsa c = 0) := by
-  refine And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl
-    (And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl
-    (And.intro rfl (And.intro rfl (And.intro rfl ?_))))))))))
-  intro c hc
-  unfold targetMinPtxIsa
-  have h0 : (c == 0) = false := by simp; omega
-  have h1 : (c == 1) = false := by simp; omega
-  have h2 : (c == 2) = false := by simp; omega
-  have h3 : (c == 3) = false := by simp; omega
-  have h4 : (c == 4) = false := by simp; omega
-  have h5 : (c == 5) = false := by simp; omega
-  have h6 : (c == 6) = false := by simp; omega
-  have h7 : (c == 7) = false := by simp; omega
-  have h8 : (c == 8) = false := by simp; omega
-  have h9 : (c == 9) = false := by simp; omega
-  have h10 : (c == 10) = false := by simp; omega
-  simp [h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10]
+  repeat refine .intro rfl ?_
+  intro c hc; rw [<- Nat.sub_add_cancel hc]; rfl
 
 theorem targetMinPtxIsa_sm120_requires_87 :
     targetMinPtxIsa 9 = 87 /\
     ptxasTargetIsaAdmits 9 9 86 = false /\
     ptxasTargetIsaAdmits 9 9 87 = true /\
     (forall routeOk isPtx minIsa, drvPtxMayLoad routeOk isPtx minIsa 86 12 0 9 = false) := by
-  refine And.intro rfl (And.intro rfl (And.intro rfl ?_))
-  intro routeOk isPtx minIsa
-  unfold drvPtxMayLoad targetMinPtxIsa
-  by_cases hfloor : 87 <= minIsa
-  . have hceil : decide (minIsa <= 86) = false := by
-      simp
-      omega
-    simp [hfloor, hceil]
-  . simp [hfloor]
+  refine .intro rfl (.intro rfl (.intro rfl fun routeOk isPtx minIsa => ?_))
+  simp [drvPtxMayLoad, targetMinPtxIsa]; omega
 
 theorem routeGateAdmits_necessary_for_both_loads :
     (forall isPtx minIsa maxIsa maj min b,
       drvPtxMayLoad false isPtx minIsa maxIsa maj min b = false) /\
     (forall recEq cMaj cMin maj min,
       drvCubinMayLoad false recEq cMaj cMin maj min = false) := by
-  constructor
-  . intro isPtx minIsa maxIsa maj min b
-    rfl
-  . intro recEq cMaj cMin maj min
-    rfl
+  exact .intro (fun _ _ _ _ _ _ => rfl) (fun _ _ _ _ _ => rfl)
 
 theorem routeGateAdmits_smem_and_launch_ex_required
     (backendCuda : Bool) (ccMaj ccMin maxSmemOptin reqSmem : Nat)
@@ -1668,21 +996,9 @@ theorem routeGateAdmits_smem_and_launch_ex_required
       hasTma hasLaunchEx needsLaunchEx routeKind hasFlashB128 envDisSm90a envDisFa4 = true) :
     backendCuda = true /\ reqSmem <= maxSmemOptin /\
     (needsLaunchEx = true -> hasLaunchEx = true) := by
-  unfold routeGateAdmits at h
-  dsimp only at h
-  cases backendCuda
-  . simp at h
-  . by_cases hsm : reqSmem <= maxSmemOptin
-    . constructor
-      . rfl
-      . constructor
-        . exact hsm
-        . intro hn
-          subst hn
-          cases hasLaunchEx
-          . simp [hsm] at h
-          . rfl
-    . simp [hsm] at h
+  cases hb : backendCuda && decide (reqSmem <= maxSmemOptin) && (!needsLaunchEx || hasLaunchEx)
+  . unfold routeGateAdmits at h; rw [hb] at h; nomatch h
+  . simp at hb; exact .intro hb.1.1 (.intro hb.1.2 fun hn => by simpa [hn] using hb.2)
 
 theorem routeGateAdmits_kill_switches_and_tma_required
     (backendCuda : Bool) (ccMaj ccMin maxSmemOptin reqSmem : Nat)
@@ -1693,33 +1009,13 @@ theorem routeGateAdmits_kill_switches_and_tma_required
     (envDisFa4 = true \/ hasTma = false ->
       routeGateAdmits backendCuda ccMaj ccMin maxSmemOptin reqSmem
         hasTma hasLaunchEx needsLaunchEx 3 hasFlashB128 envDisSm90a envDisFa4 = false) := by
-  constructor
-  . intro hbad
-    unfold routeGateAdmits
-    dsimp only
-    rcases hbad with rfl | rfl <;> split <;> simp
-  . intro hbad
-    unfold routeGateAdmits
-    dsimp only
-    rcases hbad with rfl | rfl <;> split <;> simp
+  constructor <;> intro hbad <;> rcases hbad with rfl | rfl <;> simp [routeGateAdmits]
 
 theorem drvPtxMayLoad_isa_and_sm90a_exact
     (routeOk isPtx : Bool) (minIsa maxIsa maj min : Nat)
     (h : drvPtxMayLoad routeOk isPtx minIsa maxIsa maj min 4 = true) :
     routeOk = true /\ isPtx = true /\ 80 <= minIsa /\ minIsa <= maxIsa /\ 80 <= maxIsa /\
-    maj = 9 /\ min = 0 := by
-  unfold drvPtxMayLoad targetMinPtxIsa at h
-  cases routeOk
-  . simp at h
-  . cases isPtx
-    . simp at h
-    . by_cases hfloor : 80 <= minIsa
-      . by_cases hisa : minIsa <= maxIsa
-        . simp [hfloor, hisa] at h
-          have hmax : 80 <= maxIsa := by omega
-          exact And.intro rfl (And.intro rfl (And.intro hfloor (And.intro hisa (And.intro hmax (And.intro h.1 h.2)))))
-        . simp [hfloor, hisa] at h
-      . simp [hfloor] at h
+    maj = 9 /\ min = 0 := by cases routeOk <;> cases isPtx <;> simp [drvPtxMayLoad, targetMinPtxIsa] at h |- <;> omega
 
 theorem drvPtxMayLoad_rejects_recordIsa_below_target_floor
     (routeOk isPtx : Bool) (recordIsa driverCeiling devMaj devMin target : Nat) :
@@ -1727,53 +1023,28 @@ theorem drvPtxMayLoad_rejects_recordIsa_below_target_floor
       drvPtxMayLoad routeOk isPtx recordIsa driverCeiling devMaj devMin target = false) /\
     drvPtxMayLoad true true 70 90 12 0 9 = false /\
     drvPtxMayLoad true true 87 90 12 0 9 = true := by
-  refine And.intro ?_ (And.intro rfl rfl)
-  intro hlt
-  unfold drvPtxMayLoad
-  have hfloor : decide (targetMinPtxIsa target <= recordIsa) = false := by
-    simp
-    omega
-  simp [hfloor]
+  refine .intro (fun hlt => ?_) (.intro rfl rfl)
+  simp [drvPtxMayLoad, decide_eq_false (Nat.not_le.mpr hlt)]
 
 theorem drvCubinMayLoad_exact_sm_and_route
     (routeOk recEq : Bool) (cMaj cMin maj min : Nat)
     (h : drvCubinMayLoad routeOk recEq cMaj cMin maj min = true) :
     routeOk = true /\ recEq = true /\ cMaj = maj /\ cMin = min := by
-  unfold drvCubinMayLoad at h
-  simp at h
-  exact And.intro h.1.1.1 (And.intro h.1.1.2 (And.intro h.1.2 h.2))
+  simp [drvCubinMayLoad] at h; exact .intro h.1.1.1 (.intro h.1.1.2 (.intro h.1.2 h.2))
 
 theorem cacheRecordAuthValid_rejects_transplant_and_route_mismatch
     (recKey reqKey recRoute reqRoute recKind reqKind : Nat) (nonEmpty : Bool)
     (hbad : Not (recKey = reqKey) \/ Not (recRoute = reqRoute) \/
             Not (recKind = reqKind) \/ nonEmpty = false) :
     cacheRecordAuthValid recKey reqKey recRoute reqRoute recKind reqKind nonEmpty = false := by
-  unfold cacheRecordAuthValid
-  rcases hbad with hk | hr | hkd | hne
-  . have hf : (recKey == reqKey) = false := by simp [hk]
-    simp [hf]
-  . have hf : (recRoute == reqRoute) = false := by simp [hr]
-    simp [hf]
-  . have hf : (recKind == reqKind) = false := by simp [hkd]
-    simp [hf]
-  . subst hne
-    simp
+  rcases hbad with h | h | h | h <;> simp [cacheRecordAuthValid, h]
 
 theorem p2pCompleteGraphValid_rejects_incomplete_3gpu_and_single :
     (forall pairs, pairs < 6 -> p2pCompleteGraphValid 3 pairs = false) /\
     (forall n pairs, n < 2 -> p2pCompleteGraphValid n pairs = false) /\
     p2pCompleteGraphValid 3 6 = true := by
-  constructor
-  . intro pairs hlt
-    unfold p2pCompleteGraphValid
-    simp
-    omega
-  . constructor
-    . intro n pairs hlt
-      unfold p2pCompleteGraphValid
-      have hf : decide (2 <= n) = false := by simp; omega
-      simp [hf]
-    . rfl
+  refine .intro (fun pairs hlt => ?_) (.intro (fun n pairs hlt => ?_) rfl) <;>
+    simp [p2pCompleteGraphValid] <;> omega
 
 /-! ## Bucket T6: Non-Aliasing, 4-Phase Pins, Structured Vector-Clock Matrix Coordinate Recycle, & Provenance-Gated Physical Aliasing -/
 
@@ -1924,45 +1195,31 @@ def physAliasValid
 theorem vcHasStrict_irrefl (v : List Nat) : vcHasStrict v v = false := by
   induction v with
   | nil => rfl
-  | cons x xs ih =>
-    unfold vcHasStrict
-    simp [ih]
+  | cons x xs ih => unfold vcHasStrict; rw [ih, decide_eq_false (Nat.lt_irrefl x)]; rfl
 
 theorem vcStrictLt_irrefl (v : List Nat) : vcStrictLt v v = false := by
-  unfold vcStrictLt
-  rw [vcHasStrict_irrefl]
-  simp
+  unfold vcStrictLt; rw [vcHasStrict_irrefl, Bool.and_false]
 
 theorem arenaReuseSafe_same_cmd_false (v : List Nat)
     (cp gp ep ip : Nat) :
-    arenaReuseSafe v v cp gp ep ip = false := by
-  unfold arenaReuseSafe
-  rw [vcStrictLt_irrefl]
-  simp
+    arenaReuseSafe v v cp gp ep ip = false := by simp [arenaReuseSafe, vcStrictLt_irrefl]
 
 theorem arenaReuseSafe_requires_all_four_pins_zero
     (lu fw : List Nat) (cp gp ep ip : Nat)
     (h : arenaReuseSafe lu fw cp gp ep ip = true) :
     cp = 0 /\ gp = 0 /\ ep = 0 /\ ip = 0 := by
-  unfold arenaReuseSafe at h
-  simp at h
-  exact And.intro h.1.1.1.2 (And.intro h.1.1.2 (And.intro h.1.2 h.2))
+  simp [arenaReuseSafe] at h; exact .intro h.1.1.1.2 (.intro h.1.1.2 (.intro h.1.2 h.2))
 
 theorem lazyProj_bump_eq_eager_zero (entryGen curGen stamp : Nat)
     (hle : entryGen <= curGen) :
     lazyProjEntry entryGen (curGen + 1) stamp = 0 := by
-  unfold lazyProjEntry
-  have hne : (entryGen == curGen + 1) = false := by
-    simp
-    omega
-  simp [hne]
+  simp [lazyProjEntry, show Not (entryGen = curGen + 1) by omega]
 
 theorem coordRecycleMatrixValid_clean_pos :
     coordRecycleMatrixValid 1 3
       [[1, 0, 2], [0, 0, 0], [3, 0, 4]]
       [10, 20, 30] 20 3 true 5 6
-      [(0, 1), (1, 4), (2, 2)] 0 7 7 = true := by
-  rfl
+      [(0, 1), (1, 4), (2, 2)] 0 7 7 = true := by rfl
 
 theorem coordRecycleMatrixValid_rejects_nonzero_col
     (k n i v : Nat) (mat : List (List Nat)) (row : List Nat) (sids : List Nat)
@@ -1975,34 +1232,14 @@ theorem coordRecycleMatrixValid_rejects_nonzero_col
     coordRecycleMatrixValid k n mat sids expSid waitState retired genBefore genAfter handles
       activeSyncs drainSeq resetSeq = false := by
   have hcolFrom : forall (m : List (List Nat)) (idx j : Nat),
-      listGetOpt m j = some row ->
-      Not (idx + j = k) ->
-      vcColClearedFrom k idx m = false := by
-    intro m
-    induction m with
-    | nil =>
-      intro idx j hget _
-      cases j <;> simp [listGetOpt] at hget
+      listGetOpt m j = some row -> Not (idx + j = k) -> vcColClearedFrom k idx m = false := by
+    intro m; induction m with
+    | nil => intro _ _ hget _; nomatch hget
     | cons r rs ih =>
-      intro idx j hget hneq
-      cases j with
-      | zero =>
-        simp [listGetOpt] at hget
-        subst hget
-        unfold vcColClearedFrom
-        have hidx : (idx == k) = false := by simp; omega
-        have hv : (v == 0) = false := by simp; omega
-        simp [hidx, hcell, hv]
-      | succ j' =>
-        simp [listGetOpt] at hget
-        unfold vcColClearedFrom
-        have hrec := ih (idx + 1) j' hget (by omega)
-        simp [hrec]
-  have hcol : vcColCleared k mat = false := by
-    unfold vcColCleared
-    exact hcolFrom mat 0 i hrow (by omega)
-  unfold coordRecycleMatrixValid
-  simp [hcol]
+      intro idx j hget hneq; cases j with
+      | zero => cases Option.some.inj hget; unfold vcColClearedFrom; simp [hcell]; omega
+      | succ j' => simp [vcColClearedFrom, ih (idx + 1) j' hget (by omega)]
+  simp [coordRecycleMatrixValid, show vcColCleared k mat = false from hcolFrom mat 0 i hrow (by omega)]
 
 theorem coordRecycleMatrixValid_rejects_nonzero_row
     (k n j v : Nat) (mat : List (List Nat)) (row : List Nat) (sids : List Nat)
@@ -2013,33 +1250,15 @@ theorem coordRecycleMatrixValid_rejects_nonzero_row
     (hpos : 0 < v) :
     coordRecycleMatrixValid k n mat sids expSid waitState retired genBefore genAfter handles
       activeSyncs drainSeq resetSeq = false := by
-  have hrz : forall (xs : List Nat) (idx : Nat),
-      listGetOpt xs idx = some v -> rowAllZero xs = false := by
-    intro xs
-    induction xs with
-    | nil =>
-      intro idx hget
-      cases idx <;> simp [listGetOpt] at hget
+  have hrz : forall (xs : List Nat) (idx : Nat), listGetOpt xs idx = some v -> rowAllZero xs = false := by
+    intro xs; induction xs with
+    | nil => intro _ hget; nomatch hget
     | cons x rest ih =>
-      intro idx hget
-      cases idx with
-      | zero =>
-        simp [listGetOpt] at hget
-        subst hget
-        unfold rowAllZero
-        have hx : (x == 0) = false := by simp; omega
-        simp [hx]
-      | succ idx' =>
-        simp [listGetOpt] at hget
-        unfold rowAllZero
-        have hrec := ih idx' hget
-        simp [hrec]
-  have hrzK : vcRowAllZero k mat = false := by
-    unfold vcRowAllZero
-    rw [hrow]
-    exact hrz row j hcell
-  unfold coordRecycleMatrixValid
-  simp [hrzK]
+      intro idx hget; cases idx with
+      | zero => unfold rowAllZero; simp [Option.some.inj hget]; omega
+      | succ idx' => simp [rowAllZero, ih idx' hget]
+  have hrzK : vcRowAllZero k mat = false := by unfold vcRowAllZero; rw [hrow]; exact hrz row j hcell
+  simp [coordRecycleMatrixValid, hrzK]
 
 theorem coordRecycleMatrixValid_rejects_sid_mismatch
     (k n sid : Nat) (mat : List (List Nat)) (sids : List Nat)
@@ -2049,12 +1268,8 @@ theorem coordRecycleMatrixValid_rejects_sid_mismatch
     (hne : Not (sid = expSid)) :
     coordRecycleMatrixValid k n mat sids expSid waitState retired genBefore genAfter handles
       activeSyncs drainSeq resetSeq = false := by
-  have hsm : sidMatchesAt k expSid sids = false := by
-    unfold sidMatchesAt
-    rw [hsid]
-    simp [hne]
-  unfold coordRecycleMatrixValid
-  simp [hsm]
+  have hsm : sidMatchesAt k expSid sids = false := by unfold sidMatchesAt; rw [hsid]; exact beq_false_of_ne hne
+  simp [coordRecycleMatrixValid, hsm]
 
 theorem coordRecycleMatrixValid_rejects_live_handle
     (k n idx : Nat) (mat : List (List Nat)) (sids : List Nat)
@@ -2064,31 +1279,14 @@ theorem coordRecycleMatrixValid_rejects_live_handle
     coordRecycleMatrixValid k n mat sids expSid waitState retired genBefore genAfter handles
       activeSyncs drainSeq resetSeq = false := by
   have hlive : forall (hs : List (Prod Nat Nat)) (j : Nat),
-      listGetOpt hs j = some (k, genBefore) ->
-      noLiveHandleAt k genBefore hs = false := by
-    intro hs
-    induction hs with
-    | nil =>
-      intro j hget
-      cases j <;> simp [listGetOpt] at hget
+      listGetOpt hs j = some (k, genBefore) -> noLiveHandleAt k genBefore hs = false := by
+    intro hs; induction hs with
+    | nil => intro _ hget; nomatch hget
     | cons hd tl ih =>
-      intro j hget
-      cases j with
-      | zero =>
-        simp [listGetOpt] at hget
-        subst hget
-        unfold noLiveHandleAt
-        simp
-      | succ j' =>
-        simp [listGetOpt] at hget
-        cases hd with
-        | mk c g =>
-          unfold noLiveHandleAt
-          have hrec := ih j' hget
-          simp [hrec]
-  have hno : noLiveHandleAt k genBefore handles = false := hlive handles idx hmem
-  unfold coordRecycleMatrixValid
-  simp [hno]
+      intro j hget; cases j with
+      | zero => cases Option.some.inj hget; unfold noLiveHandleAt; simp
+      | succ j' => have := ih j' hget; cases hd; simp [noLiveHandleAt, this]
+  simp [coordRecycleMatrixValid, hlive handles idx hmem]
 
 theorem coordRecycleMatrixValid_rejects_bad_state
     (k n : Nat) (mat : List (List Nat)) (sids : List Nat)
@@ -2097,14 +1295,8 @@ theorem coordRecycleMatrixValid_rejects_bad_state
     (hbad : Not (waitState = 3) \/ retired = false \/ Not (genAfter = genBefore + 1)) :
     coordRecycleMatrixValid k n mat sids expSid waitState retired genBefore genAfter handles
       activeSyncs drainSeq resetSeq = false := by
-  unfold coordRecycleMatrixValid
-  rcases hbad with hws | hret | hgen
-  . have hf : (waitState == 3) = false := by simp [hws]
-    simp [hf]
-  . subst hret
-    simp
-  . have hf : (genAfter == genBefore + 1) = false := by simp [hgen]
-    simp [hf]
+  rcases hbad with h | h | h <;>
+    first | simp [coordRecycleMatrixValid, beq_false_of_ne h] | simp [coordRecycleMatrixValid, h]
 
 theorem coordRecycleMatrixValid_rejects_ragged_matrix
     (k n i : Nat) (mat : List (List Nat)) (row : List Nat) (sids : List Nat)
@@ -2115,32 +1307,15 @@ theorem coordRecycleMatrixValid_rejects_ragged_matrix
     coordRecycleMatrixValid k n mat sids expSid waitState retired genBefore genAfter handles
       activeSyncs drainSeq resetSeq = false /\
     coordRecycleMatrixValid 0 2 [[0, 0], [0]] [10, 20] 10 3 true 5 6 [(1, 1)] 0 7 7 = false := by
-  constructor
-  . have hrag : forall (m : List (List Nat)) (j : Nat),
-        listGetOpt m j = some row -> vcMatAllLen n m = false := by
-      intro m
-      induction m with
-      | nil =>
-        intro j hget
-        cases j <;> simp [listGetOpt] at hget
-      | cons r rs ih =>
-        intro j hget
-        cases j with
-        | zero =>
-          simp [listGetOpt] at hget
-          subst hget
-          unfold vcMatAllLen
-          have hf : (r.length == n) = false := by simp [hne]
-          simp [hf]
-        | succ j' =>
-          simp [listGetOpt] at hget
-          unfold vcMatAllLen
-          have hrec := ih j' hget
-          simp [hrec]
-    have hfalse : vcMatAllLen n mat = false := hrag mat i hrow
-    unfold coordRecycleMatrixValid
-    simp [hfalse]
-  . rfl
+  refine .intro ?_ rfl
+  have hrag : forall (m : List (List Nat)) (j : Nat), listGetOpt m j = some row -> vcMatAllLen n m = false := by
+    intro m; induction m with
+    | nil => intro _ hget; nomatch hget
+    | cons r rs ih =>
+      intro j hget; cases j with
+      | zero => cases Option.some.inj hget; unfold vcMatAllLen; simp [hne]
+      | succ j' => simp [vcMatAllLen, ih j' hget]
+  simp [coordRecycleMatrixValid, hrag mat i hrow]
 
 theorem coordRecycleMatrixValid_rejects_intervening_sync
     (k n : Nat) (mat : List (List Nat)) (sids : List Nat)
@@ -2149,12 +1324,9 @@ theorem coordRecycleMatrixValid_rejects_intervening_sync
     (hbad : 0 < activeSyncs \/ Not (drainSeq = resetSeq)) :
     coordRecycleMatrixValid k n mat sids expSid waitState retired genBefore genAfter handles
       activeSyncs drainSeq resetSeq = false := by
-  unfold coordRecycleMatrixValid
-  rcases hbad with has | hseq
-  . have hf : (activeSyncs == 0) = false := by simp; omega
-    simp [hf]
-  . have hf : (drainSeq == resetSeq) = false := by simp [hseq]
-    simp [hf]
+  rcases hbad with h | h
+  . simp [coordRecycleMatrixValid, beq_false_of_ne (Nat.pos_iff_ne_zero.mp h)]
+  . simp [coordRecycleMatrixValid, beq_false_of_ne h]
 
 theorem coordRecycleMatrixValid_post_recycle_rejects_stale_handle
     (k n : Nat) (mat : List (List Nat)) (sids : List Nat)
@@ -2164,22 +1336,15 @@ theorem coordRecycleMatrixValid_post_recycle_rejects_stale_handle
       activeSyncs drainSeq resetSeq = true) :
     Not (genAfter = genBefore) /\
     (forall stamp, lazyProjEntry genBefore genAfter stamp = 0) := by
-  unfold coordRecycleMatrixValid at h
-  simp at h
-  have hgen : genAfter = genBefore + 1 := h.1.1.2
-  constructor
-  . omega
-  . intro stamp
-    rw [hgen]
-    exact lazyProj_bump_eq_eager_zero genBefore genBefore stamp (Nat.le_refl genBefore)
+  simp [coordRecycleMatrixValid] at h; cases h.1.1.2
+  exact .intro (by omega) fun s => lazyProj_bump_eq_eager_zero genBefore genBefore s (Nat.le_refl _)
 
 theorem physAliasValid_exact_alias_pos
     (dom id off len stride eb : Nat)
     (hdom : dom < 2) (hlen : 0 < len) (hstride : 0 < stride) (heb : 0 < eb)
     (hov : off + ((len - 1) * stride + 1) * eb <= 9223372036854775807) :
     physAliasValid dom id off len stride eb dom id off len stride eb true false = true := by
-  unfold physAliasValid
-  simp [hdom, hlen, hstride, heb, hov]
+  simp [physAliasValid, hdom, hlen, hstride, heb, hov]
 
 theorem physAliasValid_shifted_partial_overlap_neg
     (dom id off1 off2 len1 stride1 eb1 len2 stride2 eb2 : Nat)
@@ -2189,22 +1354,12 @@ theorem physAliasValid_shifted_partial_overlap_neg
     physAliasValid dom id off1 len1 stride1 eb1 dom id off2 len2 stride2 eb2
       inPlaceSafe false = false /\
     physAliasValid 0 42 0 4 1 4 0 42 8 4 1 4 inPlaceSafe false = false := by
-  constructor
-  . unfold physAliasValid physIntervalsDisjoint
-    dsimp only
-    split
-    . rfl
-    . have h1 : decide (off1 + ((len1 - 1) * stride1 + 1) * eb1 <= off2) = false := by
-        simp; omega
-      have h2 : decide (off2 + ((len2 - 1) * stride2 + 1) * eb2 <= off1) = false := by
-        simp; omega
-      have h3 : (off1 == off2) = false := by simp; omega
-      simp [h1, h2, h3]
-  . cases inPlaceSafe <;> rfl
+  refine .intro ?_ (by cases inPlaceSafe <;> rfl)
+  unfold physAliasValid physIntervalsDisjoint; dsimp only; split; rfl
+  simp [beq_false_of_ne (show Not (off1 = off2) by omega)]; omega
 
 theorem physAliasValid_strided_overlap_neg (inPlaceSafe : Bool) :
-    physAliasValid 0 42 0 4 8 4 0 42 20 4 1 4 inPlaceSafe false = false := by
-  cases inPlaceSafe <;> rfl
+    physAliasValid 0 42 0 4 8 4 0 42 20 4 1 4 inPlaceSafe false = false := by cases inPlaceSafe <;> rfl
 
 theorem physAliasValid_staged_still_validates_dom_eb_len
     (dom1 id1 off1 len1 s1 e1 dom2 id2 off2 len2 s2 e2 : Nat)
@@ -2213,19 +1368,8 @@ theorem physAliasValid_staged_still_validates_dom_eb_len
             s1 = 0 \/ s2 = 0 \/ e1 = 0 \/ e2 = 0) :
     physAliasValid dom1 id1 off1 len1 s1 e1 dom2 id2 off2 len2 s2 e2
       inPlaceSafe true = false := by
-  unfold physAliasValid
-  dsimp only
-  rcases hbad with hd1 | hd2 | hl1 | hl2 | hs1 | hs2 | he1 | he2
-  . have hf : decide (dom1 < 2) = false := by simp; omega
-    simp [hf]
-  . have hf : decide (dom2 < 2) = false := by simp; omega
-    simp [hf]
-  . subst hl1; simp
-  . subst hl2; simp
-  . subst hs1; simp
-  . subst hs2; simp
-  . subst he1; simp
-  . subst he2; simp
+  rcases hbad with h | h | h | h | h | h | h | h <;>
+    first | (subst h; simp [physAliasValid]) | simp [physAliasValid, Nat.not_lt.mpr h]
 
 theorem physAliasValid_disjoint_bytes_ok (inPlaceSafe staged : Bool) :
     physAliasValid 0 42 0 4 1 4 0 42 16 4 1 4 inPlaceSafe staged = true := by
@@ -2235,14 +1379,7 @@ theorem physAliasValid_unknown_prov_unstaged_neg
     (dom1 id1 off1 len1 s1 e1 dom2 id2 off2 len2 s2 e2 : Nat)
     (inPlaceSafe : Bool) (hunk : 2 <= dom1 \/ 2 <= dom2) :
     physAliasValid dom1 id1 off1 len1 s1 e1 dom2 id2 off2 len2 s2 e2
-      inPlaceSafe false = false := by
-  unfold physAliasValid
-  dsimp only
-  rcases hunk with h1 | h2
-  . have hf : decide (dom1 < 2) = false := by simp; omega
-    simp [hf]
-  . have hf : decide (dom2 < 2) = false := by simp; omega
-    simp [hf]
+      inPlaceSafe false = false := by rcases hunk with h | h <;> simp [physAliasValid, Nat.not_lt.mpr h]
 
 theorem physIntervalsDisjoint_distinct_domains
     (dom1 id1 off1 len1 dom2 id2 off2 len2 : Nat)
@@ -2251,35 +1388,20 @@ theorem physIntervalsDisjoint_distinct_domains
     (ho2 : off2 + len2 <= 9223372036854775807)
     (hne : Not (dom1 = dom2)) :
     physIntervalsDisjoint dom1 id1 off1 len1 dom2 id2 off2 len2 = true := by
-  unfold physIntervalsDisjoint
-  have hb : (dom1 != dom2) = true := by simp [hne]
-  simp [hd1, hd2, hl1, hl2, ho1, ho2, hb]
+  simp [physIntervalsDisjoint, hd1, hd2, hl1, hl2, ho1, ho2, hne]
 
 theorem physIntervalsDisjoint_rejects_zero_len_or_unknown_dom
     (dom1 id1 off1 len1 dom2 id2 off2 len2 : Nat)
     (hbad : len1 = 0 \/ len2 = 0 \/ 2 <= dom1 \/ 2 <= dom2) :
     physIntervalsDisjoint dom1 id1 off1 len1 dom2 id2 off2 len2 = false := by
-  unfold physIntervalsDisjoint
-  rcases hbad with hl1 | hl2 | hd1 | hd2
-  . subst hl1; simp
-  . subst hl2; simp
-  . have hf : decide (dom1 < 2) = false := by simp; omega
-    simp [hf]
-  . have hf : decide (dom2 < 2) = false := by simp; omega
-    simp [hf]
+  rcases hbad with h | h | h | h <;>
+    first | (subst h; simp [physIntervalsDisjoint]) | simp [physIntervalsDisjoint, Nat.not_lt.mpr h]
 
 theorem physAliasValid_rejects_zero_eb_or_zero_len
     (dom1 id1 off1 len1 s1 e1 dom2 id2 off2 len2 s2 e2 : Nat)
     (inPlaceSafe : Bool)
     (hbad : e1 = 0 \/ e2 = 0 \/ len1 = 0 \/ len2 = 0) :
     physAliasValid dom1 id1 off1 len1 s1 e1 dom2 id2 off2 len2 s2 e2
-      inPlaceSafe false = false := by
-  unfold physAliasValid
-  dsimp only
-  rcases hbad with he1 | he2 | hl1 | hl2
-  . subst he1; simp
-  . subst he2; simp
-  . subst hl1; simp
-  . subst hl2; simp
+      inPlaceSafe false = false := by rcases hbad with h | h | h | h <;> subst h <;> simp [physAliasValid]
 
 end AlienML.PureAlnGpu

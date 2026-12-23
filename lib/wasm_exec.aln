@@ -1,10 +1,12 @@
 ;;; Pure execution helpers shared by fused and ordinary wasm bytecode instructions.
 (module wasm_exec
   (import wasm_num)
-  (export iref cref cu32 sref sref-s sput sput-s pack-i32-vec pack-frames32 i32-binop i32-alu! store-word store-word-fast! simple-branch-pc
+  (export iref cref cu32 sref sref-s sput sput-s pack-i32-vec pack-frames32 clone-i32-vec build-tab0-raw
+          i32-binop i32-alu! store-word store-word-fast! simple-branch-pc
           put4 cexpr-op st-exit! fused-f64-hot! fused-f32-hot! f64-cvt-binop-hot! f32-cvt-binop-hot!
           f64-chain-hot! f32-chain-hot! f64-binop-hot! f32-binop-hot! hot-fused-at! hot-fused-top!
-          hot-op201! hot-op205! hot-op206! hot-op207! hot-op246!
+          hot-op20! hot-op21! hot-op22! hot-op199! hot-op200! hot-op201! hot-op205! hot-op206! hot-op207! hot-op246!
+          run-arx-dec-loop! run-mem-load-loop! mem-store-plan run-mem-store-loop! run-fp-dec-loop! run-tail2-loop! run-binrec-self!
           eval-narrow-load apply-narrow-store apply-v128-store
           eval-i32-op eval-i64-op eval-flt-op eval-cvt-op)
 
@@ -37,6 +39,36 @@
   (defmacro sput-s (st i v)
     `(let ((i# ,i) (v# ,v))
        (i32-vec-set ,st i# v#)))
+
+  ;; Single-allocation clone of an i32-vec into fresh affine !i32-vec (eliminates 2x allocation of i32-vec-add!).
+  (def- clone-i32-go ((dst !i32-vec) (src &i32-vec) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n) dst (clone-i32-go (i32-vec-set dst i (i32-vec-ref src i)) src (fx+ i 1) n)))
+
+  ;; Returns a fresh affine !i32-vec copy of src using one single vector allocation.
+  (def clone-i32-vec ((src &i32-vec)) -> !i32-vec
+    (let ((n (i32-vec-len src)))
+      (if (fx= n 0) (i32-vec-make 0 0) (clone-i32-go (i32-vec-make n 0) src 0 n))))
+
+  ;; Fills packed table-0 dispatch records [canon, entry, nps, need] (-1 uninit, -2 host or extra locals).
+  (def- fill-tab0 ((dst !i32-vec) (t0 i64-vec) (fs i64-vec) (fc i64-vec) (i i64) (n i64)) -> i32-vec
+    (if (fx>= i n) dst
+      (let ((f (iref t0 i)) (b (fxshl i 2)))
+        (if (fx< f 0)
+          (fill-tab0 dst t0 fs fc (fx+ i 1) n)
+          (let* ((fi (fxshl f 2)) (en (iref fs fi)) (nps (iref fs (fx+ fi 1)))
+                 (nls (iref fs (fx+ fi 2))) (need (iref fs (fx+ fi 3))))
+            (if (and (fx>= en 0) (fx<= en 2147483647) (fx= nps nls) (fx>= nps 0) (fx<= nps 33554424)
+                     (fx>= need 0) (fx<= need 33554424))
+              (fill-tab0 (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set dst b (iref fc f))
+                                                     (fx+ b 1) en) (fx+ b 2) nps) (fx+ b 3) need)
+                t0 fs fc (fx+ i 1) n)
+              (fill-tab0 (i32-vec-set dst b -2) t0 fs fc (fx+ i 1) n)))))))
+
+  ;; Pre-packs up to 65536 table-0 entries [canon_or_neg, entry, nps, need] for zero-struct call_indirect in run-hot.
+  (def build-tab0-raw ((tabs (vec i64-vec)) (fs i64-vec) (fc i64-vec)) -> i32-vec
+    (if (fx= (len tabs) 0) (i32-vec-make 0 0)
+      (let* ((t0 (at tabs 0)) (n0 (len t0)) (n (if (fx> n0 65536) 65536 n0)))
+        (fill-tab0 (i32-vec-make (fxshl n 2) -1) t0 fs fc 0 n))))
 
   ;; Packs an i64-vec of 32-bit words (u32 or s32) into a compact i32-vec for zero-overflow interpreter reads.
   (def pack-i32-vec ((src i64-vec)) -> i32-vec
@@ -367,6 +399,72 @@
                   (,cont (fx+ p# 2) u# (fx- ,sp 1) (fx- ,f1 2))
                   (,cont (fx+ p# 2) (sput u# (fx- ,sp 1) v#) ,sp (fx- ,f1 2)))))))))
 
+  ;; Inline call-free op 20: local.get a; local.get b; i32.add; i32.const k; i32.rotl; local.get c; i32.xor; local.set d.
+  (defmacro hot-op20! (code st pc sp fp f1 cont push-loc)
+    `(if (fx< ,f1 7) ,push-loc
+       (let* ((la# (cref ,code (fx+ ,pc 1))) (lb# (cref ,code (fx+ ,pc 3)))
+              (k# (fxand (cref ,code (fx+ ,pc 6)) 31)) (lc# (cref ,code (fx+ ,pc 9))) (ld# (cref ,code (fx+ ,pc 12)))
+              (sum# (fxand (fx+ (sref-s ,st (fx+ ,fp la#)) (sref-s ,st (fx+ ,fp lb#))) 4294967295))
+              (rot# (fxor (fxshl sum# k#) (fxshr sum# (fx- 32 k#)))))
+         (,cont (fx+ ,pc 13) (sput ,st (fx+ ,fp ld#) (fxxor rot# (sref-s ,st (fx+ ,fp lc#)))) ,sp (fx- ,f1 7)))))
+
+  ;; Inline call-free op 21: local.get a; i32.eqz; br_if/br_if_false tgt (zero-test branch!).
+  (defmacro hot-op21! (code st pc sp fp f1 cont push-loc)
+    `(if (fx< ,f1 2) ,push-loc
+       (let* ((v# (sref-s ,st (fx+ ,fp (cref ,code (fx+ ,pc 1)))))
+              (bop# (cref ,code (fx+ ,pc 3))) (tgt# (cref ,code (fx+ ,pc 4))))
+         (,cont (if (fx= bop# 5) (if (fx= v# 0) tgt# (fx+ ,pc 5)) (if (fx= v# 0) (fx+ ,pc 5) tgt#))
+                ,st ,sp (fx- ,f1 2)))))
+
+  ;; Inline call-free op 22: local.get y; local.get n; i32.const m; i32.and; f32.convert_i32_s; f32.op1; f32.const c; f32.op2; local.set d.
+  ;; NaN operands fall back to push-local before widening so guest sNaN never traps under FE_INVALID.
+  (defmacro hot-op22! (code st pc sp fp f1 cont push-loc)
+    `(if (fx< ,f1 8) ,push-loc
+       (let* ((ly# (cref ,code (fx+ ,pc 1))) (ab# (sref ,st (fx+ ,fp ly#)))
+              (cb# (cu32 ,code (fx+ ,pc 10))))
+         (if (or (fx> (fxand ab# 2147483647) 2139095040) (fx> (fxand cb# 2147483647) 2139095040))
+           ,push-loc
+           (let* ((ln# (cref ,code (fx+ ,pc 3))) (mk# (cref ,code (fx+ ,pc 5)))
+                  (fop1# (cref ,code (fx+ ,pc 8))) (fop2# (cref ,code (fx+ ,pc 11))) (ld# (cref ,code (fx+ ,pc 13)))
+                  (s# (fxand (sref-s ,st (fx+ ,fp ln#)) mk#))
+                  (yf# (f64 s#))
+                  (y# (if (and (fx>= s# -16777216) (fx<= s# 16777216)) yf# (f32-bits->f64 (f64->f32-bits yf#))))
+                  (x# (f32-bits->f64 ab#))
+                  (r1# (case fop1# (146 (f64+ x# y#)) (147 (f64- x# y#)) (148 (f64* x# y#)) (else (f64/ x# y#))))
+                  (z# (f32-bits->f64 (f64->f32-bits r1#)))
+                  (c# (f32-bits->f64 cb#))
+                  (r2# (case fop2# (146 (f64+ z# c#)) (147 (f64- z# c#)) (148 (f64* z# c#)) (else (f64/ z# c#)))))
+             (if (f64= r2# r2#)
+               (,cont (fx+ ,pc 14) (sput ,st (fx+ ,fp ld#) (f64->f32-bits r2#)) ,sp (fx- ,f1 8))
+               ,push-loc))))))
+
+  ;; Inline call-free op 199: local.get a; local.get i; i32.const k; i32.shl; i32.load off; i32.alu; local.set d.
+  (defmacro hot-op199! (code st mem msz pc sp fp f1 cont push-loc)
+    `(if (fx< ,f1 6) ,push-loc
+       (let* ((li# (cref ,code (fx+ ,pc 3))) (k# (fxand (cref ,code (fx+ ,pc 5)) 31))
+              (off# (cu32 ,code (fx+ ,pc 8)))
+              (ea# (fx+ (fxand (fxshl (sref ,st (fx+ ,fp li#)) k#) 4294967295) off#)))
+         (if (and (fx= (fxand ea# 3) 0) (fx<= (fx+ ea# 4) ,msz))
+           (let* ((la# (cref ,code (fx+ ,pc 1))) (alu# (cref ,code (fx+ ,pc 9))) (ld# (cref ,code (fx+ ,pc 11)))
+                  (mv# (i32-vec-ref ,mem (fxshr ea# 2)))
+                  (res# (if (fx= alu# 106)
+                          (fx+ (sref-s ,st (fx+ ,fp la#)) mv#)
+                          (i32-binop alu# (sref ,st (fx+ ,fp la#)) (fxand mv# 4294967295)))))
+             (,cont (fx+ ,pc 12) (sput ,st (fx+ ,fp ld#) res#) ,sp (fx- ,f1 6)))
+           ,push-loc))))
+
+  ;; Outer-run op 200: local.get a; (local.get|i32.const) b; i32.alu1; i32.alu2; i32.store off (uses shared i32-binop!).
+  (defmacro hot-op200! (code st mem msz pc sp fp f1 store-cont cont)
+    `(let ((ea# (fx+ (sref ,st (fx- ,sp 2)) (cu32 ,code (fx+ ,pc 7)))))
+       (if (and (fx>= ,f1 4) (fx= (fxand ea# 3) 0) (fx<= (fx+ ea# 4) ,msz))
+         (let* ((la# (cref ,code (fx+ ,pc 1))) (rk# (cref ,code (fx+ ,pc 2))) (r0# (cref ,code (fx+ ,pc 3)))
+                (alu1# (cref ,code (fx+ ,pc 4))) (alu2# (cref ,code (fx+ ,pc 5)))
+                (a# (sref ,st (fx+ ,fp la#)))
+                (b# (if (fx= rk# 32) (sref ,st (fx+ ,fp r0#)) (fxand r0# 4294967295)))
+                (v# (i32-binop alu2# (sref ,st (fx- ,sp 1)) (i32-binop alu1# a# b#))))
+           (,store-cont (fx+ ,pc 8) (fx- ,sp 2) (i32-vec-set ,mem (fxshr ea# 2) (fxshr (fxshl v# 29) 29)) (fx- ,f1 4)))
+         (,cont (fx+ ,pc 2) (sput-s ,st ,sp (sref-s ,st (fx+ ,fp (cref ,code (fx+ ,pc 1))))) (fx+ ,sp 1) ,f1))))
+
   ;; Inline call-free op 201: local.get a; i32.const c; i32.sub; i32.const idx; call_indirect(canon, 0).
   (defmacro hot-op201! (code st frames tab0 pc sp fp mem msz f1 dleft push-loc run-fn)
     `(if (fx< ,f1 4) ,push-loc
@@ -424,6 +522,210 @@
            (,run-fn (sput-s (sput-s (sput-s ,st ,sp v#) sp1# (fx+ ,pc 7)) (fx+ sp1# 1) ,fp)
              ,code ,frames ,tab0 en# (fx+ sp1# 2) nfp# ,mem ,msz (fx- ,f1 3) (fx- ,dleft 1))
            (st-exit! (sput-s ,st ,sp v#) 2 (fx+ ,pc 5) sp1# ,fp (fx- ,f1 2) ,dleft 0)))))
+
+  ;; Compact helper writing (npc, fuel_lo, fuel_hi, tag) into trailing metadata slots m..m+3 of !i32-vec st.
+  (def- st-kres ((s !i32-vec) (npc i64) (fl i64) (tag i64)) -> !i32-vec
+    (let ((m (fx- (i32-vec-len s) 8)))
+      (sput-s (sput-s (sput-s (sput-s s m npc) (fx+ m 1) (fxshr (fxshl fl 29) 29))
+                      (fx+ m 2) (fxshr fl 32)) (fx+ m 3) tag)))
+
+  ;; Fast unit-decrement (c==1, i>0) u32 ARX loop leaf (no inner fuel check or s32 sign-extend!).
+  (def- arx-dec1-go ((x i64) (i i64) (end i64) (k i64) (rk i64)) -> i64
+    (if (fx<= i end)
+      (fxshr (fxshl x 29) 29)
+      (let* ((sum (fxand (fx+ x i) 4294967295))
+             (rot (fxor (fxshl sum k) (fxshr sum rk))))
+        (arx-dec1-go (fxand (fxxor rot i) 4294967295) (fx- i 1) end k rk))))
+
+  ;; Out-of-line detector + runner for op 20 + op 242 back-edge ARX loop (returns st with tag 1=ran, 0=fallback).
+  (def run-arx-dec-loop! ((st !i32-vec) (code i32-vec) (pc i64) (fp i64) (fuel i64)) -> !i32-vec
+    (if (and (fx>= fuel 13) (fx< (fx+ pc 21) (i32-vec-len code))
+             (fx= (cref code (fx+ pc 13)) 242) (fx= (cref code (fx+ pc 21)) pc)
+             (fx= (cref code (fx+ pc 16)) 1))
+      (let* ((la (cref code (fx+ pc 1))) (lb (cref code (fx+ pc 3)))
+             (k (fxand (cref code (fx+ pc 6)) 31)) (lc (cref code (fx+ pc 9))) (ld (cref code (fx+ pc 12)))
+             (li (cref code (fx+ pc 14))) (i0 (sref-s st (fx+ fp li))))
+        (if (and (fx= li (cref code (fx+ pc 19))) (not (fx= ld li)) (fx= lc li) (fx> i0 0)
+                 (or (and (fx= la ld) (fx= lb li)) (and (fx= la li) (fx= lb ld))))
+          (let* ((mf (fx/ fuel 13)) (stps (if (fx< i0 mf) i0 mf)) (end (fx- i0 stps))
+                 (x2 (arx-dec1-go (sref st (fx+ fp ld)) i0 end k (fx- 32 k))))
+            (st-kres (sput-s (sput-s st (fx+ fp ld) x2) (fx+ fp li) end)
+                     (if (fx= end 0) (fx+ pc 22) pc) (fx- fuel (fx* stps 13)) 1))
+          (st-kres st pc fuel 0)))
+      (st-kres st pc fuel 0)))
+
+  ;; 2x-unrolled strided aligned i32.load + i32.add reduction leaf (bounds & fuel pre-checked).
+  (def- mem-load-add-go ((mem &i32-vec) (w0 i64) (acc i64) (i i64) (end i64)) -> i64
+    (cond
+      ((fx<= (fx+ i 2) end)
+       (mem-load-add-go mem w0 (fx+ (fx+ acc (i32-vec-ref mem (fx+ w0 i))) (i32-vec-ref mem (fx+ w0 (fx+ i 1)))) (fx+ i 2) end))
+      ((fx< i end) (fxshr (fxshl (fx+ acc (i32-vec-ref mem (fx+ w0 i))) 29) 29))
+      (t (fxshr (fxshl acc 29) 29))))
+
+  ;; Out-of-line detector + runner for op 199 + op 207 strided aligned load+add loop (returns st with tag 1=ran, 0=fallback).
+  (def run-mem-load-loop! ((st !i32-vec) (code i32-vec) (mem &i32-vec) (msz i64) (pc i64) (fp i64) (fuel i64)) -> !i32-vec
+    (if (and (fx>= fuel 14) (fx< (fx+ pc 23) (i32-vec-len code))
+             (fx= (cref code (fx+ pc 12)) 207) (fx= (cref code (fx+ pc 23)) pc)
+             (fx= (cref code (fx+ pc 9)) 106) (fx= (fxand (cref code (fx+ pc 5)) 31) 2)
+             (fx= (cref code (fx+ pc 15)) 1))
+      (let* ((la (cref code (fx+ pc 1))) (li (cref code (fx+ pc 3))) (off (cu32 code (fx+ pc 8)))
+             (ld (cref code (fx+ pc 11))) (le (cref code (fx+ pc 20))))
+        (if (and (fx= la ld) (fx= li (cref code (fx+ pc 13))) (fx= li (cref code (fx+ pc 18)))
+                 (not (fx= ld li)) (not (fx= le ld)) (not (fx= le li)) (fx= (fxand off 3) 0))
+          (let* ((i0 (sref st (fx+ fp li))) (lim (sref st (fx+ fp le))))
+            (if (and (fx< i0 lim) (fx<= (fx+ off (fxshl lim 2)) msz))
+              (let* ((rem (fx- lim i0)) (mf (fx/ fuel 14))
+                     (stps (if (fx< rem mf) rem mf)) (i1 (fx+ i0 stps))
+                     (acc1 (mem-load-add-go mem (fxshr off 2) (sref-s st (fx+ fp ld)) i0 i1)))
+                (st-kres (sput-s (sput-s st (fx+ fp ld) acc1) (fx+ fp li) (fxshr (fxshl i1 29) 29))
+                         (if (fx= i1 lim) (fx+ pc 24) pc) (fx- fuel (fx* stps 14)) 1))
+              (st-kres st pc fuel 0)))
+          (st-kres st pc fuel 0)))
+      (st-kres st pc fuel 0)))
+
+  ;; Strided aligned i32.store transform leaf for (i * c1) ^ (i >>u sh2) (bounds & fuel pre-checked).
+  (def- mem-store-msx-go ((mem !i32-vec) (w0 i64) (i i64) (end i64) (c1 i64) (sh2 i64)) -> !i32-vec
+    (if (fx>= i end)
+      mem
+      (let ((v (fxshr (fxshl (fxxor (fxand (fx* i c1) 4294967295) (fxshr i sh2)) 29) 29)))
+        (mem-store-msx-go (i32-vec-set mem (fx+ w0 i) v) w0 (fx+ i 1) end c1 sh2))))
+
+  ;; Pure read-only detector for op 226 + op 226 + op 200 + op 207 strided aligned store loop: returns (stps_flag i0 li w0).
+  (def mem-store-plan ((code i32-vec) (st &i32-vec) (msz i64) (pc i64) (fp i64) (fuel i64)) -> (values i64 i64 i64 i64)
+    (if (and (fx>= fuel 18) (fx< (fx+ pc 29) (i32-vec-len code))
+             (fx= (cref code (fx+ pc 2)) 65) (fx= (cref code (fx+ pc 3)) 2) (fx= (cref code (fx+ pc 4)) 116)
+             (fx= (cref code (fx+ pc 5)) 226) (fx= (cref code (fx+ pc 7)) 65) (fx= (cref code (fx+ pc 9)) 108)
+             (fx= (cref code (fx+ pc 10)) 200) (fx= (cref code (fx+ pc 12)) 65)
+             (fx= (cref code (fx+ pc 14)) 118) (fx= (cref code (fx+ pc 15)) 115)
+             (fx= (cref code (fx+ pc 18)) 207) (fx= (cref code (fx+ pc 21)) 1) (fx= (cref code (fx+ pc 29)) pc))
+      (let* ((li (cref code (fx+ pc 1))) (le (cref code (fx+ pc 26))) (off (cu32 code (fx+ pc 17))))
+        (if (and (fx= (cref code (fx+ pc 6)) li) (fx= (cref code (fx+ pc 11)) li)
+                 (fx= (cref code (fx+ pc 19)) li) (fx= (cref code (fx+ pc 24)) li)
+                 (not (fx= le li)) (fx= (fxand off 3) 0))
+          (let* ((i0 (sref st (fx+ fp li))) (lim (sref st (fx+ fp le))))
+            (if (and (fx< i0 lim) (fx<= (fx+ off (fxshl lim 2)) msz))
+              (let* ((rem (fx- lim i0)) (mf (fx/ fuel 18)) (stps (if (fx< rem mf) rem mf)))
+                (values (fxor stps (if (fx= (fx+ i0 stps) lim) 1073741824 0)) i0 li (fxshr off 2)))
+              (values 0 0 0 0)))
+          (values 0 0 0 0)))
+      (values 0 0 0 0)))
+
+  ;; Affine !i32-vec strided aligned i32.store loop runner (single !i32-vec return -> 100% zero-COW in place!).
+  (def run-mem-store-loop! ((mem !i32-vec) (code i32-vec) (pc i64) (w0 i64) (i0 i64) (i1 i64)) -> !i32-vec
+    (mem-store-msx-go mem w0 i0 i1 (cu32 code (fx+ pc 8)) (fxand (cu32 code (fx+ pc 13)) 31)))
+
+  ;; Fast branchless-op leaf for linear affine dual f64/f32 decay ((x+i)*c1, (y+(i&mk))*c2, mk in [0, 2^24], strict IEEE rounding).
+  (def- fp-dec-addmul-go ((x f64) (c1 f64) (y f64) (c2 f64) (yb i64) (i i64) (mk i64) (step i64) (f i64))
+    -> (values f64 i64 i64 i64 i64)
+    (let* ((x2 (f64* (f64+ x (f64 i)) c1))
+           (r1 (f64+ y (f64 (fxand i mk))))
+           (z (f32-bits->f64 (f64->f32-bits r1)))
+           (r2 (f64* z c2)))
+      (if (and (f64= x2 x2) (f64= r2 r2))
+        (let* ((yb2 (f64->f32-bits r2)) (i2 (fxshr (fxshl (fx- i step) 29) 29)) (f2 (fx- f 21)))
+          (cond
+            ((fx= i2 0) (values x2 yb2 0 f2 1))
+            ((fx< f2 21) (values x2 yb2 i2 f2 0))
+            (t (fp-dec-addmul-go x2 c1 (f32-bits->f64 yb2) c2 yb2 i2 mk step f2))))
+        (values x yb i f 0))))
+
+  ;; Out-of-line detector + runner for op 203 + op 22 + op 242 linear affine dual f64/f32 loop (tag 1=ran, 0=fallback).
+  (def run-fp-dec-loop! ((st !i32-vec) (code i32-vec) (pc i64) (fp i64) (fuel i64)) -> !i32-vec
+    (if (and (fx>= fuel 21) (fx< (fx+ pc 34) (i32-vec-len code))
+             (fx= (cref code (fx+ pc 12)) 22) (fx= (cref code (fx+ pc 26)) 242)
+             (fx= (cref code (fx+ pc 34)) pc) (fx= (cref code (fx+ pc 5)) 160)
+             (fx= (cref code (fx+ pc 9)) 162) (fx= (cref code (fx+ pc 20)) 146)
+             (fx= (cref code (fx+ pc 23)) 148))
+      (let* ((xo (cref code (fx+ pc 1))) (ly (cref code (fx+ pc 13))) (li (cref code (fx+ pc 27)))
+             (mk (cref code (fx+ pc 17))) (cb (cu32 code (fx+ pc 22))) (yb0 (sref st (fx+ fp ly))))
+        (if (and (fx= xo (cref code (fx+ pc 11))) (fx= ly (cref code (fx+ pc 25)))
+                 (fx= li (cref code (fx+ pc 32))) (fx= li (cref code (fx+ pc 3))) (fx= li (cref code (fx+ pc 15)))
+                 (fx>= mk 0) (fx<= mk 16777216)
+                 (not (fx= ly xo)) (not (fx= ly (fx+ xo 1)))
+                 (not (fx= li xo)) (not (fx= li (fx+ xo 1))) (not (fx= li ly))
+                 (fx<= (fxand yb0 2147483647) 2139095040) (fx<= (fxand cb 2147483647) 2139095040))
+          (let* ((o (fx+ fp xo))
+                 (x0 (bits->f64 (u64-or (sref st o) (u64-shl (sref st (fx+ o 1)) 32))))
+                 (c1 (bits->f64 (u64-or (cu32 code (fx+ pc 7)) (u64-shl (cu32 code (fx+ pc 8)) 32)))))
+            (bind ((x2 f64) (yb2 i64) (i2 i64) (f2 i64) (dn i64))
+                  (fp-dec-addmul-go x0 c1 (f32-bits->f64 yb0) (f32-bits->f64 cb) yb0
+                                    (sref-s st (fx+ fp li)) mk (cref code (fx+ pc 29)) fuel)
+              (if (and (fx= dn 0) (fx= f2 fuel))
+                (st-kres st pc fuel 0)
+                (let* ((u (f64->bits x2)) (rl0 (u64-and u 4294967295)) (rh0 (u64-shr u 32))
+                       (rl (if (fixnump rl0) rl0 0)) (rh (if (fixnump rh0) rh0 0)))
+                  (st-kres (sput-s (sput (sput (sput st o rl) (fx+ o 1) rh) (fx+ fp ly) yb2) (fx+ fp li) i2)
+                           (if (fx= dn 1) (fx+ pc 35) pc) f2 1)))))
+          (st-kres st pc fuel 0)))
+      (st-kres st pc fuel 0)))
+
+  ;; 2-arg self-tail-recursion accumulator leaf (op 21 + op 245 + op 241 + op 13 self, exact 10 fuel/iter).
+  (def- tail2-loop-go ((n i64) (acc i64) (c i64) (f i64)) -> (values i64 i64 i64)
+    (let ((n2 (fxshr (fxshl (fx- n c) 29) 29)) (acc2 (fxshr (fxshl (fx+ acc n) 29) 29)) (f2 (fx- f 10)))
+      (if (or (fx= n2 0) (fx< f2 10)) (values n2 acc2 f2) (tail2-loop-go n2 acc2 c f2))))
+
+  ;; Out-of-line detector + runner for 2-arg self-tail-recursion loop (returns st with tag 1=ran, 0=fallback).
+  (def run-tail2-loop! ((st !i32-vec) (code i32-vec) (frames i32-vec) (pc i64) (fp i64) (fuel i64)) -> !i32-vec
+    (if (fx>= fuel 10)
+      (let* ((la (cref code (fx+ pc 1))) (bop (cref code (fx+ pc 3))) (tgt (cref code (fx+ pc 4)))
+             (n0 (sref-s st (fx+ fp la))) (p1 (if (fx= bop 5) (fx+ pc 5) tgt)))
+        (if (and (not (fx= n0 0)) (fx= la 0) (fx< (fx+ p1 12) (i32-vec-len code))
+                 (fx= (cref code p1) 245) (fx= (cref code (fx+ p1 1)) 0)
+                 (fx= (cref code (fx+ p1 5)) 241) (fx= (cref code (fx+ p1 10)) 13)
+                 (fx= (cref code (fx+ p1 12)) 2))
+          (let* ((a1 (cref code (fx+ p1 6))) (b1 (cref code (fx+ p1 8)))
+                 (fi (fxshl (cref code (fx+ p1 11)) 2)))
+            (if (and (fx= (cref frames fi) pc) (fx= (cref frames (fx+ fi 1)) 2) (fx= (cref frames (fx+ fi 2)) 2)
+                     (or (and (fx= a1 1) (fx= b1 0)) (and (fx= a1 0) (fx= b1 1)))
+                     (fx<= (fx+ fp (cref frames (fx+ fi 3))) (fx- (i32-vec-len st) 8)))
+              (bind ((n2 i64) (acc2 i64) (f2 i64)) (tail2-loop-go n0 (sref-s st (fx+ fp 1)) (cref code (fx+ p1 3)) fuel)
+                (st-kres (sput-s (sput-s st fp n2) (fx+ fp 1) acc2) pc f2 1))
+              (st-kres st pc fuel 0)))
+          (st-kres st pc fuel 0)))
+      (st-kres st pc fuel 0)))
+
+  ;; 1-arg additive self-binary-recursion explicit-stack leaf with right-leaf shortcut (skips 62% of stack push/pops, exact 7/15/22 fuel!).
+  (def- binrec-self-go ((st !i32-vec) (cur i64) (acc i64) (top i64) (sp i64) (cbase i64) (c1 i64) (c2 i64) (f i64)) -> !i32-vec
+    (cond
+      ((fx< cur cbase)
+       (if (fx< f 7)
+         (st-kres st 0 0 2)
+         (let ((acc2 (fx+ acc cur)) (f2 (fx- f 7)))
+           (if (fx= top sp)
+             (st-kres st (fxshr (fxshl acc2 29) 29) f2 1)
+             (let ((nxt (sref-s st (fx- top 1))))
+               (binrec-self-go st nxt acc2 (fx- top 1) sp cbase c1 c2 f2))))))
+      ((fx< (fx- cur c2) cbase)
+       (if (fx< f 22)
+         (st-kres st 0 0 2)
+         (binrec-self-go st (fx- cur c1) (fx+ acc (fx- cur c2)) top sp cbase c1 c2 (fx- f 22))))
+      (t
+       (if (fx< f 15)
+         (st-kres st 0 0 2)
+         (binrec-self-go (sput-s st top (fx- cur c2)) (fx- cur c1) acc (fx+ top 1) sp cbase c1 c2 (fx- f 15))))))
+
+  ;; Out-of-line detector + runner for op 206 + op 246 + op 201 + op 249 self-binary-recursion (tag: 0=fallback, 1=ok, 2=oom).
+  (def run-binrec-self! ((st !i32-vec) (code i32-vec) (frames i32-vec) (tab0 i32-vec) (pc i64) (sp i64) (fp i64)
+                         (fuel i64) (dleft i64)) -> !i32-vec
+    (let* ((la (cref code (fx+ pc 1))) (cbase (cu32 code (fx+ pc 3))) (etgt (cref code (fx+ pc 6)))
+           (arg (fxand (sref-s st (fx+ fp la)) 4294967295)))
+      (if (and (fx= la 0) (fx= (cref code (fx+ pc 8)) 0) (fx>= arg cbase) (fx< arg 64) (fx> dleft arg)
+               (fx= (cref code (fx+ (cref code (fx+ pc 10)) 2)) 1) (fx< (fx+ etgt 20) (i32-vec-len code))
+               (fx= (cref code etgt) 246) (fx= (cref code (fx+ etgt 1)) 0)
+               (fx= (cref code (fx+ etgt 7)) 201) (fx= (cref code (fx+ etgt 8)) 0)
+               (fx= (cref code (fx+ etgt 17)) 249) (fx= (cref code (fx+ etgt 20)) 1))
+        (let* ((c1 (cref code (fx+ etgt 3))) (c2 (cref code (fx+ etgt 10)))
+               (fi (fxshl (cref code (fx+ etgt 6)) 2)) (need1 (cref frames (fx+ fi 3)))
+               (tb (fxshl (cu32 code (fx+ etgt 13)) 2)) (step-s (if (fx> need1 4) need1 4)))
+          (if (and (fx>= c1 1) (fx>= c2 1) (fx<= c1 cbase) (fx<= c2 cbase)
+                   (fx= (cref frames fi) pc) (fx= (cref frames (fx+ fi 1)) 1) (fx= (cref frames (fx+ fi 2)) 1)
+                   (fx< tb (i32-vec-len tab0)) (fx= (cref tab0 tb) (cref code (fx+ etgt 15)))
+                   (fx= (cref tab0 (fx+ tb 1)) pc) (fx= (cref tab0 (fx+ tb 2)) 1)
+                   (fx<= (fx+ fp (fx* (fx+ arg 1) step-s)) (fx- (i32-vec-len st) 8))
+                   (fx<= (fx+ sp (fx+ arg 1)) (fx- (i32-vec-len st) 8)))
+            (binrec-self-go st arg 0 sp sp cbase c1 c2 fuel)
+            (st-kres st pc fuel 0)))
+        (st-kres st pc fuel 0))))
 
   ;; Pure narrow integer load decoder (opcodes 44..53): returns (nwords lo hi) from already-read lanes.
   (def eval-narrow-load ((l0 i64) (l1 i64) (sh i64) (w i64) (op i64)) -> (values i64 i64 i64)

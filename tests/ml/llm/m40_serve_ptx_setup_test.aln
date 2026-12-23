@@ -1,11 +1,16 @@
 #!/usr/bin/env alien-run
-;;; CPU-only gate for the ported AlienServe setup and TP signaling kernels.
+;;; CPU-only gate for the ported AlienServe setup and TP signaling kernels, plus the numeric verification of the emitted
+;;; production sampler (k_sample_rows, k_sample_rows_tp_finite) and speculative-acceptance (k_spec_verify_accept) PTX in
+;;; the lockstep PTX interpreter against independent host references.
 ;;; This does not exercise the CUDA host engine or replace the existing mock CUDA suite.
 
 (import ml.ptx_verify_o2 :as o2)
 (import ptx_emit_cabi_verify :as cv)
 (import ml.ptx_interp :as pi)
 (import ml.simt_sim :as sim)
+(import ml.num :as num)
+(import ml.math_pure :as mp)
+(import ml.bin_codec :as bc)
 (import sh :as sh)
 (import str :as s)
 
@@ -177,10 +182,491 @@
       (print (cat "[PASS] " arch ": 11 entries, exact C-ABI, no .local, ISA + CFG checks and increment simulation"))
       0)))
 
-;; Verifies both targets before printing the suite completion marker.
+;; ============================================================================
+;; Numeric verification of the EMITTED production sampler and speculative-acceptance PTX through the lockstep PTX
+;; interpreter (lib/ml/ptx_interp.aln): k_sample_rows / k_sample_rows_tp_finite (finite-only greedy argmax with its tie,
+;; -0.0 and non-finite rules, the row bound, top-k, temperature, top-p and the Philox inverse-CDF draw) and
+;; k_spec_verify_accept (greedy accept / reject / bonus, K guards, Leviathan/Chen stochastic accept / reject and the
+;; residual draw) run verbatim at the production 256-thread launch bound and are compared with independent host
+;; references (bit-exact Philox-4x32-10 and the kernel's f32 chunked scans), so a broken emitted kernel fails here even
+;; without a GPU, independently of the C mock emulators.
+;; ============================================================================
+
+;; Entry name of module ptx with the interpreter's (pointer, pointer_len) parameter spelling sim-params; the production
+;; 256-thread launch bound and the body stay verbatim.
+(def- sim-entry ((ptx str) (name str) (sim-params str)) -> str
+  (let* ((tag ".visible .entry ") (header (string-find ptx tag 0))
+         (start (string-find ptx (cat tag name "(\n") header)) (body (string-find ptx "\n)\n" start))
+         (next (string-find ptx tag body)))
+    (cat (sub ptx 0 header) tag name "(\n" sim-params "\n)\n" (sub ptx (fx+ body 3) (if (fx< next 0) (len ptx) next)))))
+
+;; pv with n copies of v appended.
+(def- pv-fill ((n i64) (v any) (pv any)) -> any (if (fx<= n 0) pv (pv-fill (fx- n 1) v (pvec-push pv v))))
+
+;; pv with the elements of xs appended in order.
+(def- list-into ((xs (list any)) (acc any)) -> any (if (null xs) acc (list-into (cdr xs) (pvec-push acc (car xs)))))
+
+;; The elements pv[i..n) as a list.
+(def- pv-to-list ((pv any) (i i64) (n i64) (acc (list any))) -> (list any)
+  (if (fx>= i n) (reverse acc) (pv-to-list pv (fx+ i 1) n (cons (pvec-ref pv i) acc))))
+
+;; The smaller of a and b.
+(def- min-i ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+;; BF16 bits of an f32 value v that BF16 represents exactly.
+(def- bf16 ((v f64)) -> i64 (fxshr (bc/f32-to-bits v) 16))
+
+;; The f32 value of finite BF16 bits b.
+(def- bf16-val ((b i64)) -> f64 (bc/bits-to-f32 (fxshl b 16)))
+
+;; True iff BF16 bits b encode a finite value.
+(def- bf16-finite? ((b i64)) -> bool (not (fx= (fxand b 32640) 32640)))
+
+;; The sampler's monotonic finite-only BF16 order key (bf16-ord-u32): -0.0 ties +0.0, every non-finite value is 0.
+(def- bf16-ord ((b i64)) -> i64
+  (let ((u (if (fx= b 32768) 0 b)))
+    (cond ((not (bf16-finite? b)) 0) ((not (fx= (fxand u 32768) 0)) (fxand (fxxor u 65535) 65535)) (t (fxor u 32768)))))
+
+;; i32 words of the synthetic AsStepDesc (covers abs_pos[] at +77936; the C header is the layout oracle, check-c-layout).
+(def- DESC_WORDS () -> i64 19600)
+
+;; desc d with the i32 word at byte offset off set to v.
+(def- dset ((d any) (off i64) (v i64)) -> any (pvec-set d (fx/ off 4) (num/u32-to-i32 v)))
+
+;; desc d with the f32 word at byte offset off set to v.
+(def- dsetf ((d any) (off i64) (v f64)) -> any (dset d off (bc/f32-to-bits v)))
+
+;; desc d with row r's sample_temp (+72812), sample_top_p (+73836), sample_top_k (+74860), sample_seed (u64 +75888, as
+;; slo / shi) and sample_abs_pos (+77936).
+(def- drow ((d any) (r i64) (temp f64) (topp f64) (topk i64) (slo i64) (shi i64) (pos i64)) -> any
+  (dset (dset (dset (dset (dsetf (dsetf d (fx+ 72812 (fx* r 4)) temp) (fx+ 73836 (fx* r 4)) topp) (fx+ 74860 (fx* r 4)) topk)
+                    (fx+ 75888 (fx* r 8)) slo)
+              (fx+ 75892 (fx* r 8)) shi)
+        (fx+ 77936 (fx* r 4)) pos))
+
+;; A desc with num_logits_rows (+20) = n and every other word 0.
+(def- desc-rows ((n i64)) -> any (dset (pv-fill (DESC_WORDS) 0 (pvec-empty)) 20 n))
+
+;; (lo32 . hi32) of the 64-bit product of two u32 values.
+(def- mulhilo ((a i64) (b i64)) -> (pair i64 i64)
+  (let ((p (num/u64-mul (num/u64-from-fixnum a) (num/u64-from-fixnum b)))) (cons (num/u64-lo p) (num/u64-hi p))))
+
+;; The 10 Philox-4x32 rounds of emit-philox-uniform (as_ptx_sample_fsm.aln) from round r; returns the final c0.
+(def- philox-rounds ((c0 i64) (c1 i64) (c2 i64) (c3 i64) (k0 i64) (k1 i64) (r i64)) -> i64
+  (if (fx>= r 10) c0
+    (let ((p0 (mulhilo 3528531795 c0)) (p1 (mulhilo 3449720151 c2)))
+      (philox-rounds (fxxor (fxxor (cdr p1) c1) k0) (car p1) (fxxor (fxxor (cdr p0) c3) k1) (car p0)
+                     (num/u32-mask (fx+ k0 2654435769)) (num/u32-mask (fx+ k1 3144134277)) (fx+ r 1)))))
+
+;; Host Philox uniform in (0, 1) of the seed (slo, shi) at absolute position pos, bit-exact with the emitter.
+(def- philox-u ((slo i64) (shi i64) (pos i64)) -> f64
+  (let ((c0 (philox-rounds (num/u32-mask pos) shi slo 2654435769 (fxxor slo 3144134277) (fxxor shi 1013904242) 0)))
+    (f64* (f64+ (f64 (fxshr c0 9)) 0.5) 0.00000011920928955078125)))
+
+;; f32 addition.
+(def- f32+ ((a f64) (b f64)) -> f64 (num/f32-round (f64+ a b)))
+
+;; f32 multiplication.
+(def- f32* ((a f64) (b f64)) -> f64 (num/f32-round (f64* a b)))
+
+;; An f32 subnormal flushed to a zero of the same sign.
+(def- ftz ((x f64)) -> f64
+  (if (and (f64< (num/f64-abs x) 1.1754943508222875e-38) (not (f64= x 0.0))) (if (f64< x 0.0) -0.0 0.0) x))
+
+;; The emitter's expf-fast: ex2.approx.ftz.f32 of x * log2(e) (0f3FB8AA3B), under the interpreter's ex2 semantics.
+(def- expf-fast ((x f64)) -> f64 (ftz (num/f32-round (mp/exp2 (ftz (f32* x 1.44269502162933349609375))))))
+
+;; Greedy reference over the BF16 row ls from index i: (best-id . max) over the finite logits, the lowest index on ties,
+;; (-1 . 0.0) when none is finite.
+(def- ref-argmax ((ls (list i64)) (i i64) (bi i64) (bv f64)) -> (pair i64 f64)
+  (cond
+    ((null ls) (cons bi bv))
+    ((and (bf16-finite? (car ls)) (or (fx< bi 0) (f64> (bf16-val (car ls)) bv)))
+     (ref-argmax (cdr ls) (fx+ i 1) i (bf16-val (car ls))))
+    (t (ref-argmax (cdr ls) (fx+ i 1) bi bv))))
+
+;; xs with index x inserted before the first element of a lower order key (stable: equal keys keep index order).
+(def- rank-insert ((x i64) (keys any) (xs (list i64))) -> (list i64)
+  (cond
+    ((null xs) (list x))
+    ((fx> (pvec-ref keys x) (pvec-ref keys (car xs))) (cons x xs))
+    (t (cons (car xs) (rank-insert x keys (cdr xs))))))
+
+;; Indices i..n-1 inserted into acc by (order key desc, index asc).
+(def- rank-all ((i i64) (n i64) (keys any) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) acc (rank-all (fx+ i 1) n keys (rank-insert i keys acc))))
+
+;; The order keys of row bits[i..n) appended to acc.
+(def- pv-map-ord ((bits any) (i i64) (n i64) (acc any)) -> any
+  (if (fx>= i n) acc (pv-map-ord bits (fx+ i 1) n (pvec-push acc (bf16-ord (pvec-ref bits i))))))
+
+;; The finite mask (order key > 0) of keys[i..n) appended to acc.
+(def- pv-map-pos ((keys any) (i i64) (n i64) (acc any)) -> any
+  (if (fx>= i n) acc (pv-map-pos keys (fx+ i 1) n (pvec-push acc (fx> (pvec-ref keys i) 0)))))
+
+;; Mask m with the first k finite indices of the ranked list xs set.
+(def- mark-first ((xs (list i64)) (k i64) (keys any) (m any)) -> any
+  (if (or (null xs) (fx<= k 0)) m
+    (mark-first (cdr xs) (fx- k 1) keys (if (fx> (pvec-ref keys (car xs)) 0) (pvec-set m (car xs) t) m))))
+
+;; Keep mask of the sampler's top-k over row bits: every finite token when top_k <= 1 or >= V, else the top_k finite
+;; tokens by order key with ties broken by the lowest index (the kernel's threshold + tie budget).
+(def- topk-mask ((bits any) (V i64) (top-k i64)) -> any
+  (let ((keys (pv-map-ord bits 0 V (pvec-empty))))
+    (if (or (fx<= top-k 1) (fx>= top-k V))
+      (pv-map-pos keys 0 V (pvec-empty))
+      (mark-first (rank-all 0 V keys nil) top-k keys (pv-fill V nil (pvec-empty))))))
+
+;; Elementwise AND of the masks a and b over [i, n), appended to acc.
+(def- mask-and ((a any) (b any) (i i64) (n i64) (acc any)) -> any
+  (if (fx>= i n) acc (mask-and a b (fx+ i 1) n (pvec-push acc (and (pvec-ref a i) (pvec-ref b i))))))
+
+;; Weight of token i (0 when not kept): expf-fast((l_i - max_l) * inv_t) in f32.
+(def- tok-w ((bits any) (keep any) (i i64) (maxl f64) (inv-t f64)) -> f64
+  (if (pvec-ref keep i) (expf-fast (f32* (num/f32-round (f64- (bf16-val (pvec-ref bits i)) maxl)) inv-t)) 0.0))
+
+;; f32 sequential sum of the kept weights of tokens [i, e) added to acc.
+(def- chunk-sum ((bits any) (keep any) (i i64) (e i64) (maxl f64) (inv-t f64) (acc f64)) -> f64
+  (if (fx>= i e) acc (chunk-sum bits keep (fx+ i 1) e maxl inv-t (f32+ acc (tok-w bits keep i maxl inv-t)))))
+
+;; The 256 per-thread chunk sums (thread b covers [b * chunk, (b + 1) * chunk) clipped to V) from thread b, appended to acc.
+(def- cb-all ((bits any) (keep any) (V i64) (chunk i64) (maxl f64) (inv-t f64) (b i64) (acc any)) -> any
+  (if (fx>= b 256) acc
+    (let ((s0 (min-i (fx* b chunk) V)))
+      (cb-all bits keep V chunk maxl inv-t (fx+ b 1) (pvec-push acc (chunk-sum bits keep s0 (min-i (fx+ s0 chunk) V) maxl inv-t 0.0))))))
+
+;; f32 sequential sum of pv[i..) added to acc.
+(def- pv-f32-sum ((pv any) (i i64) (acc f64)) -> f64
+  (if (fx>= i (pvec-len pv)) acc (pv-f32-sum pv (fx+ i 1) (f32+ acc (pvec-ref pv i)))))
+
+;; The last index >= i of pv holding a positive value (lp when none).
+(def- last-pos ((pv any) (i i64) (lp i64)) -> i64
+  (if (fx>= i (pvec-len pv)) lp (last-pos pv (fx+ i 1) (if (f64> (pvec-ref pv i) 0.0) i lp))))
+
+;; Chunk scan of the draw: (chunk . cum before it) of the first positive chunk whose cum + sum reaches u (>= when strict is
+;; nil, > when t), else (lpt . the total).
+(def- scan-chunks ((cbs any) (b i64) (cum f64) (u f64) (lpt i64) (strict bool)) -> (pair i64 f64)
+  (cond
+    ((fx>= b (pvec-len cbs)) (cons lpt cum))
+    ((and (f64> (pvec-ref cbs b) 0.0)
+          (if strict (f64> (f32+ cum (pvec-ref cbs b)) u) (not (f64< (f32+ cum (pvec-ref cbs b)) u))))
+     (cons b cum))
+    (t (scan-chunks cbs (fx+ b 1) (f32+ cum (pvec-ref cbs b)) u lpt strict))))
+
+;; In-chunk scan over [i, e): the first kept positive-weight token whose running cum reaches u (>= or > as strict), else
+;; the last such token (lv when none).
+(def- scan-in ((bits any) (keep any) (i i64) (e i64) (maxl f64) (inv-t f64) (cum f64) (u f64) (lv i64) (strict bool)) -> i64
+  (if (fx>= i e) lv
+    (let ((w (tok-w bits keep i maxl inv-t)))
+      (if (not (f64> w 0.0)) (scan-in bits keep (fx+ i 1) e maxl inv-t cum u lv strict)
+        (let ((c1 (f32+ cum w)))
+          (if (if strict (f64> c1 u) (not (f64< c1 u))) i (scan-in bits keep (fx+ i 1) e maxl inv-t c1 u i strict)))))))
+
+;; Host reference of the chunked inverse-CDF draw over the kept mask keep of row bits (fallback fb): u = u-raw * total in
+;; f32, then the chunk scan and the in-chunk scan exactly as the 256-thread kernels run them.
+(def- ref-draw ((bits any) (V i64) (keep any) (fb i64) (maxl f64) (temp f64) (u-raw f64) (strict bool)) -> i64
+  (let* ((inv-t (num/f32-round (f64/ 1.0 temp)))
+         (chunk (fx/ (fx+ V 255) 256))
+         (cbs (cb-all bits keep V chunk maxl inv-t 0 (pvec-empty)))
+         (kz (pv-f32-sum cbs 0 0.0))
+         (lpt (last-pos cbs 0 -1)))
+    (if (or (not (f64> kz 0.0)) (fx< lpt 0)) fb
+      (let* ((u (f32* u-raw kz))
+             (sc (scan-chunks cbs 0 0.0 u lpt strict))
+             (c0 (fx* (car sc) chunk)))
+        (scan-in bits keep c0 (min-i (fx+ c0 chunk) V) maxl inv-t (cdr sc) u fb strict)))))
+
+;; Expected k_sample_rows token of one row: greedy when temp <= 1e-5 or top_k == 1, else the Philox draw over the top-k
+;; mask AND the extra (top-p nucleus) mask.
+(def- ref-row ((row (list i64)) (V i64) (temp f64) (topk i64) (extra any) (slo i64) (shi i64) (pos i64)) -> i64
+  (let* ((bits (list-into row (pvec-empty)))
+         (am (ref-argmax row 0 -1 0.0))
+         (keep (mask-and (topk-mask bits V topk) extra 0 V (pvec-empty))))
+    (if (or (not (f64> temp 0.00001)) (fx= topk 1)) (car am)
+      (ref-draw bits V keep (car am) (cdr am) temp (philox-u slo shi pos) nil))))
+
+;; Host reference of one stochastic k_spec_verify_accept step over row bits with draft dtok and target ttok:
+;; (accepted? . token). sum_e is summed sequentially (the kernel's CTA tree sum differs only in rounding; every case keeps a
+;; wide accept margin).
+(def- ref-spec-step ((bits any) (V i64) (dtok i64) (ttok i64) (temp f64) (slo i64) (shi i64) (pos i64)) -> (pair bool i64)
+  (let* ((am (ref-argmax (pv-to-list bits 0 V nil) 0 -1 0.0))
+         (maxl (cdr am))
+         (inv-t (num/f32-round (f64/ 1.0 temp)))
+         (allm (pv-map-pos (pv-map-ord bits 0 V (pvec-empty)) 0 V (pvec-empty)))
+         (sum-e (chunk-sum bits allm 0 V maxl inv-t 0.0))
+         (ed (if (and (fx< dtok V) (fx>= dtok 0) (pvec-ref allm dtok)) (tok-w bits allm dtok maxl inv-t) 0.0))
+         (pd (if (f64> sum-e 0.0) (num/f32-round (f64/ ed sum-e)) 0.0)))
+    (if (f64< (philox-u (fxxor slo 2135587861) (fxxor shi 2654435769) pos) pd) (cons t dtok)
+      (cons nil (ref-draw bits V (if (and (fx>= dtok 0) (fx< dtok V)) (pvec-set allm dtok nil) allm)
+                          (if (fx= ttok dtok) (fxmod (fx+ dtok 1) V) ttok) maxl temp
+                          (philox-u (fxxor slo 484763065) (fxxor shi 3210233709) pos) t)))))
+
+;; Simulator parameter spelling of k_sample_rows / k_sample_rows_tp_finite (each pointer gets its _len companion).
+(def- SAMPLE_SIG () -> str
+  (cat ".param .u64 p_sampled_out,\n.param .u64 p_sampled_out_len,\n.param .u64 p_logits,\n.param .u64 p_logits_len,\n"
+       ".param .u64 p_desc,\n.param .u64 p_desc_len,\n.param .s32 p_V"))
+
+;; Simulator parameter spelling of k_spec_verify_accept.
+(def- SPEC_SIG () -> str
+  (cat ".param .u64 p_d_spec_out,\n.param .u64 p_d_spec_out_len,\n.param .u64 p_sampled_rows,\n.param .u64 p_sampled_rows_len,\n"
+       ".param .u64 p_logits,\n.param .u64 p_logits_len,\n.param .u64 p_desc,\n.param .u64 p_desc_len,\n.param .s32 p_V"))
+
+;; The BF16 rows (lists of bits) concatenated into acc.
+(def- rows-pv ((rows (list any)) (acc any)) -> any
+  (if (null rows) acc (rows-pv (cdr rows) (list-into (car rows) acc))))
+
+;; Runs entry name of ptx over one block per row at the PRODUCTION 256 threads with the BF16 rows, V and desc d; returns
+;; sampled_out (canary -7 per row).
+(def- run-sampler ((ptx str) (name str) (rows (list any)) (V i64) (d any)) -> (list any)
+  (let* ((out (sim/buf-i32-make (len rows) -7))
+         (lg (sim/make-simbuf -1 'u16 (rows-pv rows (pvec-empty))))
+         (r (pi/ptx-launch (sim-entry ptx name (SAMPLE_SIG)) (list (len rows) 1 1) (list 256 1 1)
+              (list (sim/sim-arg-slice 'i32 out) (sim/sim-arg-slice 'u16 lg) (sim/sim-arg-slice 'i32 (sim/make-simbuf -1 'i32 d))
+                    (sim/sim-arg-scalar 'i32 V))
+              400000000)))
+    (expect (cat name " interpreter launch " (format-sexp (cdr r))) 'ok (car r))
+    (sim/buf-i32-to-list (get (nth 1 (cdr r)) "sampled_out"))))
+
+;; Runs k_spec_verify_accept of ptx (one block, the production 256 threads); returns d_spec_out (10 words, canary -7).
+(def- run-spec ((ptx str) (rows (list any)) (sampled (list i64)) (V i64) (d any)) -> (list any)
+  (let* ((out (sim/buf-i32-make 10 -7))
+         (sr (sim/make-simbuf -1 'i32 (list-into sampled (pvec-empty))))
+         (lg (sim/make-simbuf -1 'u16 (rows-pv rows (pvec-empty))))
+         (r (pi/ptx-launch (sim-entry ptx "k_spec_verify_accept" (SPEC_SIG)) (list 1 1 1) (list 256 1 1)
+              (list (sim/sim-arg-slice 'i32 out) (sim/sim-arg-slice 'i32 sr) (sim/sim-arg-slice 'u16 lg)
+                    (sim/sim-arg-slice 'i32 (sim/make-simbuf -1 'i32 d)) (sim/sim-arg-scalar 'i32 V))
+              400000000)))
+    (expect (cat "k_spec_verify_accept interpreter launch " (format-sexp (cdr r))) 'ok (car r))
+    (sim/buf-i32-to-list (get (nth 1 (cdr r)) "d_spec_out"))))
+
+;; A row of V BF16 logits lo, except the (index . bits) overrides ov.
+(def- logit-row ((V i64) (lo i64) (ov (list any))) -> (list i64)
+  (pv-to-list (apply-ov ov (pv-fill V lo (pvec-empty))) 0 V nil))
+
+;; pv with every (index . value) override of ov applied.
+(def- apply-ov ((ov (list any)) (pv any)) -> any (if (null ov) pv (apply-ov (cdr ov) (pvec-set pv (car (car ov)) (cdr (car ov))))))
+
+;; Deterministic test logits from index i: BF16 of ((i * 37 + salt) mod 17 - 8) / 4 (values -2.0 .. 2.0, with ties).
+(def- wave-row ((V i64) (salt i64) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i V) (reverse acc)
+    (wave-row V salt (fx+ i 1) (cons (bf16 (f64/ (f64 (fx- (fxmod (fx+ (fx* i 37) salt) 17) 8)) 4.0)) acc))))
+
+;; An all-true mask of V tokens.
+(def- all-true ((V i64)) -> any (pv-fill V t (pvec-empty)))
+
+;; A mask of V tokens with only ids set.
+(def- only ((V i64) (ids (list i64))) -> any (if (null ids) (pv-fill V nil (pvec-empty)) (pvec-set (only V (cdr ids)) (car ids) t)))
+
+;; desc d with stochastic case c = (row temp top_p top_k extra-mask seed-lo seed-hi abs-pos) of each row r.. written.
+(def- case-desc ((cs (list any)) (r i64) (d any)) -> any
+  (if (null cs) d
+    (let ((c (car cs))) (case-desc (cdr cs) (fx+ r 1) (drow d r (nth 1 c) (nth 2 c) (nth 3 c) (nth 5 c) (nth 6 c) (nth 7 c))))))
+
+;; The host-reference tokens of the stochastic cases cs.
+(def- case-refs ((cs (list any)) (V i64) (acc (list any))) -> (list any)
+  (if (null cs) (reverse acc)
+    (let ((c (car cs)))
+      (case-refs (cdr cs) V (cons (ref-row (nth 0 c) V (nth 1 c) (nth 3 c) (nth 4 c) (nth 5 c) (nth 6 c) (nth 7 c)) acc)))))
+
+;; The logit rows of the stochastic cases cs.
+(def- case-rows ((cs (list any))) -> (list any) (if (null cs) nil (cons (car (car cs)) (case-rows (cdr cs)))))
+
+;; Runs the stochastic cases cs (V tokens per row) through entry name and returns (got . want).
+(def- run-cases ((ptx str) (name str) (cs (list any)) (V i64)) -> (pair any any)
+  (cons (run-sampler ptx name (case-rows cs) V (case-desc cs 0 (desc-rows (len cs)))) (case-refs cs V nil)))
+
+;; Greedy rules of entry name: NaN / +Inf / -Inf never win, the lowest index wins a tie, -0.0 ties +0.0, an all non-finite
+;; row samples -1, top_k 1 is greedy at any temperature, and rows at or past num_logits_rows (4) are never written.
+(def- check-sampler-greedy ((ptx str) (name str)) -> i64
+  (let* ((one (bf16 1.0)) (two (bf16 2.0))
+         (r0 (logit-row 64 one (list (cons 0 32704) (cons 1 32640) (cons 2 65408) (cons 9 two) (cons 20 two))))
+         (r1 (logit-row 64 (bf16 -1.0) (list (cons 5 0) (cons 3 32768))))
+         (r2 (logit-row 64 32704 (list (cons 7 32640) (cons 8 65408))))
+         (r3 (logit-row 64 one (list (cons 40 two)))))
+    (expect (cat name " greedy / tie / -0.0 / all non-finite / top_k 1 / row bound")
+            (list 9 3 -1 40 -7) (run-sampler ptx name (list r0 r1 r2 r3 r3) 64 (drow (desc-rows 4) 3 1.0 1.0 1 5 0 7)))))
+
+;; The stochastic sampler cases: temperatures 0.7 .. 1.6, top_k 0 / 5 / 12, and a two-token top-p nucleus (top_p 0.5 over
+;; logits 4.0 / 3.5 / 0.0 x 62: seeds drawing each nucleus member) plus a one-token nucleus (top_p 0.3).
+(def- sampler-cases () -> (list any)
+  (let ((tp (logit-row 64 0 (list (cons 10 (bf16 4.0)) (cons 20 (bf16 3.5))))))
+    (list (list (wave-row 64 0 0 nil) 1.0 1.0 0 (all-true 64) 11 0 3)
+          (list (wave-row 64 5 0 nil) 0.7 1.0 0 (all-true 64) 99 7 12)
+          (list (wave-row 64 9 0 nil) 1.6 1.0 5 (all-true 64) 1234567 89 40)
+          (list (wave-row 64 3 0 nil) 1.0 1.0 12 (all-true 64) 4242 1 5)
+          (list tp 1.0 0.5 0 (only 64 (list 10 20)) 70 0 2)
+          (list tp 1.0 0.5 0 (only 64 (list 10 20)) 72 0 2)
+          (list tp 1.0 0.5 0 (only 64 (list 10 20)) 73 0 2)
+          (list tp 1.0 0.3 0 (only 64 (list 10)) 70 0 2))))
+
+;; Stochastic draws of entry name match the host reference bit for bit (and the nucleus rows draw BOTH members), at
+;; V = 64 and at V = 300 (two tokens per thread chunk).
+(def- check-sampler-stochastic ((ptx str) (name str)) -> i64
+  (let ((r64 (run-cases ptx name (sampler-cases) 64))
+        (r300 (run-cases ptx name (list (list (wave-row 300 2 0 nil) 0.9 1.0 0 (all-true 300) 2024 5 33)
+                                        (list (wave-row 300 6 0 nil) 1.2 1.0 40 (all-true 300) 555 0 8))
+                         300)))
+    (expect (cat name " stochastic draws (V 64) vs the host Philox reference") (cdr r64) (car r64))
+    (expect (cat name " nucleus rows draw both members") (list 20 10 20 10) (pv-to-list (list-into (car r64) (pvec-empty)) 4 8 nil))
+    (expect (cat name " stochastic draws (V 300, chunked) vs the host Philox reference") (cdr r300) (car r300))))
+
+;; k_spec_verify_accept: greedy all-accepted + bonus, the first mismatch, the K guards (0, 9), a stochastic accept (draft
+;; holding ~all the mass) and reject (draft holding ~none: the residual draw lands on the dominant token), the residual
+;; draw over a spread V = 300 row vs the host reference, and a non-finite row falling back to the greedy compare.
+(def- check-spec ((ptx str)) -> i64
+  (let* ((z (logit-row 64 0 nil))
+         (hi (logit-row 64 (bf16 -8.0) (list (cons 3 (bf16 8.0)))))
+         (lo (logit-row 64 (bf16 -8.0) (list (cons 30 (bf16 8.0)))))
+         (w (wave-row 300 4 0 nil))
+         (nf (logit-row 64 32704 nil))
+         (p1 (list (list 1.0 5 0 1))))
+    (expect "spec greedy all accepted + bonus" (list 4 5 7 9 11 -7)
+            (sub-list (run-spec ptx (list z z z z) (list 5 7 9 11) 64 (spec-desc 3 (list 5 7 9) nil)) 6))
+    (expect "spec greedy first mismatch" (list 2 5 8 -7) (sub-list (run-spec ptx (list z z z z) (list 5 8 9 11) 64 (spec-desc 3 (list 5 7 9) nil)) 4))
+    (expect "spec K = 0 guard" (list 0 -7) (sub-list (run-spec ptx (list z) (list 5) 64 (spec-desc 0 nil nil)) 2))
+    (expect "spec K = 9 guard" (list 0 -7) (sub-list (run-spec ptx (list z) (list 5) 64 (spec-desc 9 nil nil)) 2))
+    (expect "spec stochastic accept + bonus" (list 2 3 44 -7) (sub-list (run-spec ptx (list hi z) (list 3 44) 64 (spec-desc 1 (list 3) p1)) 4))
+    (expect "spec stochastic reject -> residual" (list 1 30 -7) (sub-list (run-spec ptx (list lo z) (list 30 44) 64 (spec-desc 1 (list 3) p1)) 3))
+    (expect "spec non-finite row -> greedy compare" (list 1 6 -7) (sub-list (run-spec ptx (list nf z) (list 6 44) 64 (spec-desc 1 (list 3) p1)) 3))
+    (let ((rs (ref-spec-step (list-into w (pvec-empty)) 300 7 7 1.3 31337 2 17)))
+      (expect "spec residual host reference rejects" nil (car rs))
+      (expect "spec residual draw (V 300) vs the host reference" (list 1 (cdr rs) -7)
+              (sub-list (run-spec ptx (list w z) (list 7 44) 300 (spec-desc 1 (list 7) (list (list 1.3 31337 2 17)))) 3)))))
+
+;; The first n elements of xs.
+(def- sub-list ((xs (list any)) (n i64)) -> (list any) (if (or (null xs) (fx<= n 0)) nil (cons (car xs) (sub-list (cdr xs) (fx- n 1)))))
+
+;; A spec desc: spec_k (+40) = k, the draft tokens ds (+44), and per row j the (temp seed-lo seed-hi abs-pos) of ps.
+(def- spec-desc ((k i64) (ds (list i64)) (ps (list any))) -> any
+  (spec-params (spec-drafts (dset (desc-rows 0) 40 k) ds 0) ps 0))
+
+;; desc d with the draft tokens ds written from row j.
+(def- spec-drafts ((d any) (ds (list i64)) (j i64)) -> any
+  (if (null ds) d (spec-drafts (dset d (fx+ 44 (fx* j 4)) (car ds)) (cdr ds) (fx+ j 1))))
+
+;; desc d with the per-row sampling parameters ps written from row j.
+(def- spec-params ((d any) (ps (list any)) (j i64)) -> any
+  (if (null ps) d
+    (let ((p (car ps))) (spec-params (drow d j (nth 0 p) 1.0 0 (nth 1 p) (nth 2 p) (nth 3 p)) (cdr ps) (fx+ j 1)))))
+
+;; Negative control: the same stochastic cases on a copy of the module whose Philox round multiplier is corrupted
+;; (3528531795 -> 3528531797) must NOT match the host reference, so the exact-draw checks can see a broken emitted sampler.
+(def- check-sampler-mutant ((ptx str)) -> i64
+  (let* ((needle "mul.wide.u32 %trdu0, 3528531795,")
+         (p (string-find ptx needle 0)))
+    (expect "Philox multiplier present in the emitted sampler" t (fx>= p 0))
+    (let ((r (run-cases (cat (sub ptx 0 p) "mul.wide.u32 %trdu0, 3528531797," (sub ptx (fx+ p (len needle)) (len ptx)))
+                        "k_sample_rows" (sampler-cases) 64)))
+      (expect "a corrupted Philox multiplier changes the stochastic draws" nil (equal (car r) (cdr r))))))
+
+;; Emits the norms_sample module for arch and runs every numeric check on it.
+(def- check-numeric ((dir str) (arch str)) -> i64 (!io !fs-ro !exec)
+  (let* ((out (sh/path-join dir (cat "norms_sample_" arch ".ptx")))
+         (r (sh/exec-timeout 300 nil (list "build/alien-run" "--lib-dir" "lib" "ext/ml/serve/emit_serve_ptx.aln" "norms_sample" arch out) "")))
+    (expect (cat "emit norms_sample " arch ": " (at r 2)) 0 (at r 0))
+    (let ((ptx (read-file out)))
+      (check-sampler-greedy ptx "k_sample_rows")
+      (check-sampler-greedy ptx "k_sample_rows_tp_finite")
+      (check-sampler-stochastic ptx "k_sample_rows")
+      (check-sampler-stochastic ptx "k_sample_rows_tp_finite")
+      (check-spec ptx)
+      (if (equal arch "sm_80") (check-sampler-mutant ptx) 0)
+      (print (cat "[PASS] " arch ": emitted k_sample_rows + k_sample_rows_tp_finite (greedy / tie / -0.0 / non-finite / row bound,"
+                  " 12 stochastic top-k / temperature / top-p draws bit-exact vs host Philox) and k_spec_verify_accept (greedy,"
+                  " K guards, stochastic accept / reject, residual draw) verified numerically in the PTX interpreter"))
+      0)))
+
+;; A one-thread k_shr kernel (sm_80, PTX 7.8) running body with %rd0 = out.
+(def- shr-ptx ((body str)) -> str
+  (cat ".version 7.8\n.target sm_80\n.address_size 64\n\n.visible .entry k_shr(\n    .param .u64 p_out_ptr,\n"
+       "    .param .u64 p_out_len\n)\n.maxntid 1, 1, 1\n{\n    .reg .u64 %rd<4>;\n    .reg .u32 %r<8>;\n"
+       "    .reg .s32 %s<2>;\n    .reg .f32 %f<4>;\n    .reg .f64 %fd<2>;\n    ld.param.u64 %rd0, [p_out_ptr];\n"
+       body "    ret;\n}\n"))
+
+;; Runs ptx as one thread over an 8-word i32 output buffer.
+(def- run-shr ((ptx str)) -> any
+  (pi/ptx-launch ptx (list 1 1 1) (list 1 1 1) (list (sim/sim-arg-slice 'i32 (sim/buf-i32-make 8 0))) 1000))
+
+;; The optional assembler (PATH, else $CUDA_HOME/bin), or nil.
+(def- ptxas-exe () -> (? str) (!io !fs-ro !exec)
+  (let ((default (sh/path-join (sh/getenv-or "CUDA_HOME" "/usr/local/cuda") "bin/ptxas")))
+    (or (sh/which "ptxas") (if (sh/exec-p default) default nil))))
+
+;; Assembles ptx with ptxas for sm_80 when it is available and expects acceptance (want-ok) or rejection.
+(def- ptxas-expect ((dir str) (name str) (ptx str) (want-ok bool)) -> i64 (!io !fs-ro !exec)
+  (let ((exe (ptxas-exe)))
+    (if (null exe) 0
+      (let* ((f (sh/path-join dir (cat name ".ptx")))
+             (w (sh/exec-timeout 30 nil (list "sh" "-c" "cat > \"$1\"" "sh" f) ptx))
+             (_w (expect (cat "write " f) 0 (at w 0)))
+             (r (sh/exec-timeout 90 nil (list exe "-arch=sm_80" f "-o" (cat f ".cubin")) "")))
+        (expect (cat "ptxas " (if want-ok "accepts " "rejects ") name ": " (at r 2)) want-ok (fx= (at r 0) 0))))))
+
+;; The ptxas-valid bit-shift register forms (both 12.9.86 and 13.5.79, sm_80 and sm_90a): .b32 / .b64 shifts take a
+;; same-width float register as SOURCE or DESTINATION and move raw bits. Expected words: 1.0f >> 16 = 0x3f80 (16256),
+;; 1.0 >> 52 = 0x3ff (1023), 0xff400002 >> 1 = 0x7fa00001 (a signaling-NaN payload any numeric store canonicalizes
+;; to 0x7fc00000), 0x03f80000 << 4 = 1.0f, doubled by add.rn.f32 = 0x40000000, 0xfff0000000000246 >> 1 = the quiet-NaN
+;; payload 0x7ff80000_00000123, and 0x03ff000000000000 << 4 = 1.0, doubled by add.rn.f64 = 0x40000000_00000000.
+(def- shr-pos-body () -> str
+  (cat "    mov.f32 %f0, 0f3F800000;\n    shr.b32 %r0, %f0, 16;\n    st.global.u32 [%rd0], %r0;\n"
+       "    mov.f64 %fd0, 0d3FF0000000000000;\n    shr.b64 %rd1, %fd0, 52;\n    cvt.u32.u64 %r1, %rd1;\n"
+       "    st.global.u32 [%rd0+4], %r1;\n"
+       "    mov.u32 %r2, 0xFF400002;\n    shr.b32 %f1, %r2, 1;\n    mov.b32 %r3, %f1;\n"
+       "    st.global.u32 [%rd0+8], %r3;\n"
+       "    mov.u32 %r2, 0x03F80000;\n    shl.b32 %f2, %r2, 4;\n    add.rn.f32 %f3, %f2, %f2;\n    mov.b32 %r3, %f3;\n"
+       "    st.global.u32 [%rd0+12], %r3;\n"
+       "    mov.u64 %rd2, 0xFFF0000000000246;\n    shr.b64 %fd1, %rd2, 1;\n    mov.b64 {%r4, %r5}, %fd1;\n"
+       "    st.global.u32 [%rd0+16], %r4;\n    st.global.u32 [%rd0+20], %r5;\n"
+       "    mov.u64 %rd2, 0x03FF000000000000;\n    shl.b64 %fd0, %rd2, 4;\n    add.rn.f64 %fd0, %fd0, %fd0;\n"
+       "    mov.b64 {%r6, %r7}, %fd0;\n"
+       "    st.global.u32 [%rd0+24], %r6;\n    st.global.u32 [%rd0+28], %r7;\n"))
+
+;; ptxas rejects each of these ("Arguments mismatch"), and so must the interpreter: a float register with .u32 /
+;; .s32 / .u64 / .s64 shifts (destination or source), a float or 64-bit shift count, and a float destination of the
+;; other width.
+(def- shr-neg-cases () -> (list any)
+  (list (cons "shr_u32_fdst" "    shr.u32 %f1, %r0, 1;\n") (cons "shr_s32_fdst" "    shr.s32 %f1, %s0, 1;\n")
+        (cons "shr_u32_fsrc" "    shr.u32 %r1, %f0, 1;\n") (cons "shr_s32_fsrc" "    shr.s32 %s1, %f0, 1;\n")
+        (cons "shr_u64_fdst" "    shr.u64 %fd1, %rd1, 1;\n") (cons "shr_s64_fsrc" "    shr.s64 %rd1, %fd0, 1;\n")
+        (cons "shr_b32_fcnt" "    shr.b32 %r1, %r0, %f0;\n") (cons "shl_b32_fcnt" "    shl.b32 %r1, %r0, %f0;\n")
+        (cons "shr_b64_fcnt" "    shr.b64 %rd1, %rd1, %f0;\n") (cons "shr_b32_wcnt" "    shr.b32 %r1, %r0, %rd1;\n")
+        (cons "shr_b32_f64dst" "    shr.b32 %fd1, %r0, 1;\n") (cons "shl_b64_f32dst" "    shl.b64 %f1, %rd1, 1;\n")))
+
+;; Runs every negative shift case through ptxas (when available) and the interpreter's register-kind validation.
+(def- check-shr-neg ((dir str) (cs (list any))) -> i64 (!io !fs-ro !exec)
+  (if (null cs) 0
+    (let* ((c (car cs))
+           (ptx (shr-ptx (cat "    mov.u32 %r0, 1;\n    mov.s32 %s0, 1;\n    mov.u64 %rd1, 1;\n"
+                              "    mov.f32 %f0, 0f3F800000;\n    mov.f64 %fd0, 0d3FF0000000000000;\n" (cdr c))))
+           (r (run-shr ptx)))
+      (ptxas-expect dir (car c) ptx nil)
+      (expect (cat (car c) " is a register kind mismatch: " (format-sexp r)) t
+              (and (eq (car r) 'err) (fx>= (string-find (cdr r) "register kind mismatch" 0) 0)))
+      (check-shr-neg dir (cdr cs)))))
+
+;; Pins the positive raw-bit forms (also assembled by ptxas when available) and the integer-only negative forms.
+(def- check-interp-bit-shr ((dir str)) -> i64 (!io !fs-ro !exec)
+  (let* ((ptx (shr-ptx (shr-pos-body)))
+         (r (run-shr ptx)))
+    (ptxas-expect dir "shr_float_regs" ptx t)
+    (expect (cat "shr / shl .b32 / .b64 with float registers: " (format-sexp r)) 'ok (car r))
+    (expect "shr / shl .b32 / .b64 move raw bits from and into float registers"
+            (list 16256 1023 2141192193 1073741824 291 2146959360 0 1073741824)
+            (sim/buf-i32-to-list (get (nth 1 (cdr r)) "out")))
+    (check-shr-neg dir (shr-neg-cases))
+    (print (cat "[PASS] PTX interpreter bit shifts: 6 float-source / float-destination raw-bit forms,"
+                " 12 ptxas-rejected forms"
+                (if (null (ptxas-exe)) " (ptxas not found: interpreter only)" " (cross-checked with ptxas)")))
+    0))
+
+;; Verifies both targets (setup / signals ABI + ISA + CFG + simulation, then the sampler / spec numeric checks) before
+;; printing the suite completion marker.
 (def- check-both ((dir str)) -> i64 (!io !fs-ro !exec)
+  (check-interp-bit-shr dir)
   (check-arch dir "sm_80")
   (check-arch dir "sm_90a")
+  (check-numeric dir "sm_80")
+  (check-numeric dir "sm_90a")
   (print "ALIEN_SERVE_PTX_SETUP_PASSED")
   0)
 

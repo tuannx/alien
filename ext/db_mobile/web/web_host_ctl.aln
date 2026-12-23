@@ -172,7 +172,7 @@
          "reqLsn,endLsn,endRec,opcode,plen,flsn,mode,cls,heapBudget,edId,encName,bootKnown,bootId,"
          "generation,length,crc32c,seg,fmt,reg,seq,salt,firstLsn,replayEndLsn,selectedSlot,logs,unsealedSlot,"
          "stateId,state,stbValid,rec,destroyRec,gate,ok,alreadyDestroying,error,persist-failed,"
-         "type,durability-lost,logName,fromLsn,toLsn"))
+         "type,durability-lost,logName,fromLsn,toLsn,.destroying,.stable,.created"))
 
   ;; Compile-time key id (blob offset * 256 + byte length) for key or comma-separated key run k.
   (defmacro K (k)
@@ -413,8 +413,19 @@
               (ok (pack-ed-fields in n (fx+ cur 5) 0 dst o)))
          (if (or (fx< ok 0) (fx< nxt 0)) -1 (pack-eds-loop in n nxt (fx+ i 1) cnt dst))))))
 
+  ;; Write OPFS action field a0 at out+p: RM_FILE (3) / FLUSH_FILE (4) name their metadata file (0 = .destroying,
+  ;; 1 = .stable, 2 = .created) as an MvStr and fail closed (-1) on any other a0; every other action keeps a0 as
+  ;; an MvU32.
+  (def- mw-act-a0 ((out int) (cap i64) (p i64) (op i64) (a0 i64)) -> i64 !ffi
+    (cond
+      ((not (or (fx= op 3) (fx= op 4))) (mw-num out cap p a0))
+      ((fx= a0 0) (mw-lit out cap p (K ".destroying")))
+      ((fx= a0 1) (mw-lit out cap p (K ".stable")))
+      ((fx= a0 2) (mw-lit out cap p (K ".created")))
+      (t -1)))
+
   ;; Encode cnt 8B OPFS actions (u8 op, u8 a0, u8 a1, u8 0, u32 idx) from abuf+4 into an MvList of
-  ;; [op, idx, a0, a1] MvU32 (JS Number) lists at out+p.
+  ;; [op, idx, a0, a1] lists at out+p (MvU32 JS Numbers; a0 per mw-act-a0).
   (def- enc-acts-loop ((abuf int) (i i64) (cnt i64) (out int) (cap i64) (p i64)) -> i64 !ffi
     (if (or (fx< p 0) (fx>= i cnt))
       p
@@ -422,11 +433,13 @@
              (p (mw-list out cap p 4))
              (p (mw-num out cap p (ffi-read-u8 abuf k)))
              (p (mw-num out cap p (ffi-read-u32 abuf (fx+ k 4))))
-             (p (mw-num out cap p (ffi-read-u8 abuf (fx+ k 1))))
+             (p (mw-act-a0 out cap p (ffi-read-u8 abuf k) (ffi-read-u8 abuf (fx+ k 1))))
              (p (mw-num out cap p (ffi-read-u8 abuf (fx+ k 2)))))
         (enc-acts-loop abuf (fx+ i 1) cnt out cap p))))
 
-  ;; Handle op 20: opfs_plan_lifecycle [op, aCls, [[st,rm,rc,gOk,gM,gC,gAlr,fl,dm,dc], ...], ?scCap].
+  ;; Handle op 20: opfs_plan_lifecycle [op, aCls, [[st,rm,rc,gOk,gM,gC,gAlr,fl,dm,dc], ...], ?scCap]; zeroizes the
+  ;; packed editions plus emitted actions (after a planner error: the <= 3 * cnt + 3 actions any plan may emit), or
+  ;; the whole cnt * 12 packed prefix when an edition fails validation mid-array.
   (def- ctl-opfs-plan ((in int) (n i64) (sc int) (out int) (cap i64)) -> i64 !ffi
     (let* ((op (arg-int in n 0 -1))
            (ac (arg-int in n 1 0))
@@ -438,16 +451,20 @@
                (eb (fx* cnt 12))
                (aoff (fxand (fx+ eb 7) -8))
                (acap (fx- scap aoff)))
-          (if (or (fx> cnt 65536) (fx< acap 12)
-                  (fx< (pack-eds-loop in n (fx+ lo 5) 0 cnt sc) 0))
-            -1
-            (let* ((abuf (ffi-ptr-add sc aoff))
-                   (rc (wo/web-opfs-plan-lifecycle op ac cnt sc eb abuf acap)))
-              (if (fx< rc 0)
-                (let* ((p (mw-list out cap 0 2)) (p (mw-i64 out cap p (fx- 0 rc)))) (mw-list out cap p 0))
-                (let* ((acnt (ffi-read-u32 abuf 0))
-                       (p (mw-list out cap 0 2)) (p (mw-i64 out cap p 0)) (p (mw-list out cap p acnt)))
-                  (enc-acts-loop abuf 0 acnt out cap p)))))))))
+          (cond
+            ((or (fx> cnt 65536) (fx< acap 12)) -1)
+            ((fx< (pack-eds-loop in n (fx+ lo 5) 0 cnt sc) 0) (ffi-zeroize! sc eb) -1)
+            (t
+             (let* ((abuf (ffi-ptr-add sc aoff))
+                    (rc (wo/web-opfs-plan-lifecycle op ac cnt sc eb abuf acap))
+                    (worst (fx+ 28 (fx* cnt 24)))
+                    (r (if (fx< rc 0)
+                         (let* ((p (mw-list out cap 0 2)) (p (mw-i64 out cap p (fx- 0 rc)))) (mw-list out cap p 0))
+                         (let* ((acnt (ffi-read-u32 abuf 0))
+                                (p (mw-list out cap 0 2)) (p (mw-i64 out cap p 0)) (p (mw-list out cap p acnt)))
+                           (enc-acts-loop abuf 0 acnt out cap p)))))
+               (ffi-zeroize! sc (fx+ aoff (cond ((fx>= rc 0) rc) ((fx< acap worst) acap) (t worst))))
+               r)))))))
 
   ;; O(N) pack MvList of [seq, firstLsn, replayEndLsn] starting at cur into 24B structs at dst; returns cnt/-1.
   (def- pack-ring-loop ((in int) (n i64) (cur i64) (i i64) (cnt i64) (dst int)) -> i64 !ffi
@@ -490,9 +507,9 @@
   ;; Dispatch ops 0..10 (ABI probe, strings, enums, scalar queries, ADML frame check).
   (def- ctl-lo ((op i64) (in int) (n i64) (sc int) (out int) (cap i64)) -> i64 !ffi
     (cond
-      ;; Op 0: ctl ABI version probe (4: raw Number op 26, op 19 postCreate flag, strict MvInt op 33/34 budgets);
-      ;; older codecs answer -1, 2 or 3, so mixed-version hosts fail closed at init.
-      ((fx= op 0) (mw-num out cap 0 4))
+      ;; Op 0: ctl ABI version probe (5: op 34 answers the OPEN_BEGIN tail, op 37 raw maintain act policy);
+      ;; older codecs answer -1, 2, 3 or 4, so mixed-version hosts fail closed at init.
+      ((fx= op 0) (mw-num out cap 0 5))
       ((fx= op 1)
        (let ((rl (wc/web-err-str (arg-int in n 0 -1) (arg-int in n 1 0) (ffi-ptr-add out 5) (fx- cap 5))))
          (if (fx< rl 0) -1 (progn (ffi-write-u8 out 0 5) (wc/write-u32-le! out 1 rl) (fx+ 5 rl)))))
@@ -798,8 +815,9 @@
              (mw-copy-mv in n (mv-at in n 0 11) out cap (mw-copy-mv in n (mv-at in n 0 10) out cap p)))
             (t p))))))
 
-  ;; Dispatch protocol ops 30..36 (schema, query, create/open opts, sync policy). Op 34 takes openVerify as null, an
-  ;; enum MvStr, or a safe-integer JS Number, and segFormat as null, a JS Number, or a non-zero MvInt.
+  ;; Dispatch protocol ops 30..37 (schema, query, create/open opts, sync and maintain policy). Op 34 takes openVerify
+  ;; as null, an enum MvStr, or a safe-integer JS Number, and segFormat as null, a JS Number, or a non-zero MvInt;
+  ;; it answers the OPEN_BEGIN tail: [] when both codes are 0, else [ov, sf] MvInts.
   (def- ctl-proto ((op i64) (in int) (n i64) (out int) (cap i64)) -> i64 !ffi
     (cond
       ((fx= op 30) (op-table-schema in n out cap))
@@ -812,23 +830,34 @@
                  (fx< gc 0) (fx> gc u60) (fx< rid 0) (fx> rid u60))
            -1 (mw-i64 out cap (mw-i64 out cap (mw-list out cap 0 2) lvl) dm))))
       ((fx= op 34)
-       (let* ((lvl (mv-enum 6 in n (mv-at in n 0 0))) (o1 (mv-at in n 0 1)) (o2 (mv-at in n 0 2))
-              (t1 (if (fx>= o1 0) (ffi-read-u8 in o1) 0)) (t2 (if (fx>= o2 0) (ffi-read-u8 in o2) 0))
+       (let* ((lvl (mv-enum 6 in n (mv-at in n 0 0)))
+              (o1 (mv-at in n 0 1))
+              (o2 (mv-at in n 0 2))
+              (t1 (if (fx>= o1 0) (ffi-read-u8 in o1) 0))
+              (t2 (if (fx>= o2 0) (ffi-read-u8 in o2) 0))
               (ov-raw (cond ((fx= t1 0) 0) ((fx= t1 5) (mv-enum 7 in n o1)) (t (mv-f64-int in n o1 nil -1))))
               (sf-raw (cond ((fx= t2 0) 0)
                             ((fx= t2 3) (let ((v (mv-i64 in n o2 0))) (if (fx= v 0) -1 v)))
                             (t (mv-f64-int in n o2 nil -1))))
-              (ov (wc/web-parse-opt 0 ov-raw)) (sf (wc/web-parse-opt 1 sf-raw))
-              (sealed (mv-bool in n (mv-at in n 0 3) 0)) (gc (arg-i64 in n 4)))
-         (if (or (fx< lvl 0) (fx< ov 0) (fx< sf 0) (fx< gc 0) (fx> gc (dbt/DB-U60-MAX))
-                 (and (not (fx= sealed 0)) (or (fx= sf 2) (fx= ov 2))))
-           -1 (mw-i64 out cap (mw-i64 out cap (mw-i64 out cap (mw-list out cap 0 3) lvl) ov) sf))))
+              (ov (wc/web-parse-opt 0 ov-raw))
+              (sf (wc/web-parse-opt 1 sf-raw))
+              (sealed (mv-bool in n (mv-at in n 0 3) 0))
+              (gc (arg-i64 in n 4)))
+         (cond
+           ((or (fx< lvl 0) (fx< ov 0) (fx< sf 0) (fx< gc 0) (fx> gc (dbt/DB-U60-MAX))
+                (and (not (fx= sealed 0)) (or (fx= sf 2) (fx= ov 2))))
+            -1)
+           ((and (fx= ov 0) (fx= sf 0)) (mw-list out cap 0 0))
+           (t (mw-i64 out cap (mw-i64 out cap (mw-list out cap 0 2) ov) sf)))))
       ;; Op 36: sync policy [dbSealed, reqSealed bool|null, role 0|1 (bigint or Number), inDir, outDir] where a
       ;; direction is null (role default) or a JS Number (1 = seal, 2 = open, else invalid) -> policy MvInt.
       ((fx= op 36)
        (let ((rq (mv-bool in n (mv-at in n 0 1) -1)))
          (mw-i64 out cap 0 (ws/web-check-sync-policy-i (mv-bool in n (mv-at in n 0 0) 0) (if (fx< rq 0) 0 (fx+ rq 1))
                                                        (arg-int in n 2 -1) (sync-dir in n 3) (sync-dir in n 4)))))
+      ;; Op 37: raw maintain act policy [v] over an exact JS integer v (MvInt or integral Number) -> MvBool (v is a
+      ;; raw checkpoint/rotate/set-seg-format act 1/2/30).
+      ((fx= op 37) (mw-bool out cap 0 (fx= (wc/web-parse-opt 2 (arg-int in n 0 -1)) 1)))
       (t -1)))
 
   ;; Op 36 direction argument idx: MvNull -> -2 (role-default sentinel, reserved for null), Number 1/2 -> itself,
@@ -884,13 +913,32 @@
       ((and (fx>= kind 4) (fx<= kind 6)) (wc/web-parse-opt (fx- kind 4) a))
       (t -1)))
 
-  ;; Unified C-ABI control entrypoint: decodes Mv list at in-ptr[0..in-len), uses scratch, writes Mv to out.
-  (def web-ctl ((op i64) (in-ptr int) (in-len i64) (sc int) (out int) (cap i64)) -> i64 !ffi
+  ;; Scratch prefix bytes op may write (op 20 wipes its own variable-size plan); web-ctl zeroizes it on every return.
+  (def- sc-used ((op i64)) -> i64
     (cond
-      ((or (ffi-ptr-null? in-ptr) (ffi-ptr-null? sc) (ffi-ptr-null? out) (fx<= in-len 0) (fx< cap 16)) -1)
+      ((fx= op 19) 136320) ((fx= op 12) 832) ((fx= op 23) 536) ((fx= op 11) 512)
+      ((or (fx= op 13) (fx= op 15) (fx= op 16) (fx= op 17)) 32) ((fx= op 3) 24) ((or (fx= op 10) (fx= op 24)) 16)
+      (t 0)))
+
+  ;; Route op to its dispatcher with scratch sc and output out[0..cap); returns Mv byte length or -1.
+  (def- ctl-route ((op i64) (in-ptr int) (in-len i64) (sc int) (out int) (cap i64)) -> i64 !ffi
+    (cond
       ((fx<= op 10) (ctl-lo op in-ptr in-len sc out cap))
       ((fx<= op 18) (ctl-mid op in-ptr in-len sc out cap))
       ((fx<= op 29) (ctl-hi op in-ptr in-len sc out cap))
-      ((fx<= op 36) (ctl-proto op in-ptr in-len out cap))
+      ((fx<= op 37) (ctl-proto op in-ptr in-len out cap))
       ((fx= op 44) (shape-stats in-ptr in-len out cap))
-      (t -1))))
+      (t -1)))
+
+  ;; Unified C-ABI control entrypoint: decodes Mv list at in-ptr[0..in-len), uses scratch sc (which must span at
+  ;; least sc-used(op) bytes; op 20 uses its whole declared scCap span, input arg 3 defaulting to 196608 = 192 KiB,
+  ;; so callers must really allocate scCap bytes; the host passes 192 KiB or the larger scCap it declares), writes
+  ;; Mv to out, and zeroizes the scratch the op may have written before returning (the host only wipes scratch after
+  ;; failed calls). The in, sc and out spans must be pairwise non-overlapping: ops read input while writing scratch
+  ;; and output.
+  (def web-ctl ((op i64) (in-ptr int) (in-len i64) (sc int) (out int) (cap i64)) -> i64 !ffi
+    (if (or (ffi-ptr-null? in-ptr) (ffi-ptr-null? sc) (ffi-ptr-null? out) (fx<= in-len 0) (fx< cap 16))
+      -1
+      (let ((r (ctl-route op in-ptr in-len sc out cap)))
+        (ffi-zeroize! sc (sc-used op))
+        r))))

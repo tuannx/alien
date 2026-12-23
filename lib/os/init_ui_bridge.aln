@@ -1,0 +1,92 @@
+;;; lib/os/init_ui_bridge.aln -- Live Desktop Shell <-> os.init Spine Bridge (T3-HW)
+;;;
+;;; Connects lib/os/boot_policy_wire.aln (canonical AOSD1 companion decoder) and kernel-authenticated os.init
+;;; principals directly into Desktop Shell kernel services (lib/os/ui_svc_ops.aln ui_sys_confirm_request
+;;; restricted to os.init dom=2, and lib/os/consent.aln P8 receipt-burn using real caller-supplied display/input
+;;; evidence -- zero fabricated input events or synthetic timestamps in library code; exercises Desktop Shell's
+;;; v1 staging-confirmation path). Strictly T3-HW only; excluded from T0/T1/T2/Stage 1/T3-Wasm closures.
+
+(module os.init_ui_bridge
+  (export
+    init-ui-request-confirm init-ui-present-confirm init-ui-confirm-input
+    init-ui-decide-and-burn init-ui-verify-aosd1-and-decoder)
+
+  (import result :as res)
+  (import os.sys :as sys)
+  (import os.boot_codec :as bc)
+  (import os.boot_policy_wire :as pw)
+  (import os.ui_svc_state :as uis)
+  (import os.ui_svc_ops :as uio)
+  (import os.input :as inp)
+  (import os.consent :as con)
+
+  ;; Dispatch Desktop Shell ui_sys_confirm_request using a kernel-issued Principal (boot_id, dom, gen).
+  ;; Enforces Desktop Shell invariant: only os.init (dom=2) is permitted; all other principals fail ERR_RIGHTS.
+  (def init-ui-request-confirm ((kst uis/UiKernelState) (p sys/Principal) (kind i64) (target-id i64))
+      -> (pair uis/UiKernelState uis/UiOutcome)
+    (uio/os-ui-svc-dispatch kst p "ui_sys_confirm_request" (vec kind target-id)))
+
+  ;; Step 1 of Desktop Shell P8 ceremony: record real display-compositor presentation evidence on the active request.
+  (def init-ui-present-confirm ((kst uis/UiKernelState) (presented-us i64) (in-seq i64) (fseq i64)
+                                (geom-ep i64) (content-ep i64) (content-dig str) (baseline-clean bool))
+      -> (pair uis/UiKernelState (res/Result bool str))
+    (let ((pr (con/os-consent-present (uis/uikernelstate-ledger kst) presented-us in-seq fseq
+                                      geom-ep content-ep content-dig baseline-clean)))
+      (if (res/err-p pr) (cons kst (res/Err (res/err-err pr)))
+        (cons (uis/st-set-ledger kst (res/ok-val pr)) (res/Ok t)))))
+
+  ;; Step 2 of Desktop Shell P8 ceremony: validate a real authenticated physical input event (dwell, quiet, device auth).
+  (def init-ui-confirm-input ((kst uis/UiKernelState) (delay-us i64) (live-geom-ep i64) (live-content-ep i64)
+                              (visible bool) (evidence-ok bool) (ev inp/UiEvent) (ev-seq i64) (ev-lag-us i64)
+                              (quiet inp/UiQuiet) (entry inp/UiEntry) (need-auth-dev bool) (ev-dev-auth bool)
+                              (control-ver i64) (evidence-id i64) (content-dig str) (now-ms i64))
+      -> (pair uis/UiKernelState (res/Result bool str))
+    (let ((cf (con/os-consent-confirm (uis/uikernelstate-ledger kst) delay-us live-geom-ep live-content-ep
+                                      visible evidence-ok ev ev-seq ev-lag-us quiet entry need-auth-dev
+                                      ev-dev-auth control-ver evidence-id content-dig (vec) t now-ms)))
+      (if (res/err-p cf) (cons kst (res/Err (res/err-err cf)))
+        (cons (uis/st-set-ledger kst (res/ok-val cf)) (res/Ok t)))))
+
+  ;; Step 3 of Desktop Shell P8 ceremony: mint single-use UiReceipt from confirmed consent & immediately execute
+  ;; kernel-serialized P8 receipt-burn bound to (req-id, consumer-dom, action-dig, live-target) at kernel clock now-ms.
+  (def init-ui-decide-and-burn ((kst uis/UiKernelState) (source-ok bool) (live-target-ok bool)
+                                (req-id i64) (consumer-dom i64) (consumer-epoch i64) (action-dig str)
+                                (tgt-kind i64) (tgt-a i64) (tgt-b i64) (tgt-c i64) (tgt-dig str) (now-ms i64))
+      -> (pair uis/UiKernelState (res/Result i64 str))
+    (let ((dec (con/os-consent-decide (uis/uikernelstate-ledger kst) source-ok action-dig live-target-ok
+                                      consumer-dom consumer-epoch (uis/uikernelstate-page-visible kst) now-ms)))
+      (if (res/err-p dec) (cons kst (res/Err (res/err-err dec)))
+        (let* ((dout (res/ok-val dec))
+               (lg1 (con/uidecideout-ledger dout))
+               (rcpt (con/uidecideout-receipt dout)))
+          (if (null rcpt)
+              (cons (uis/st-set-ledger kst lg1) (res/Err "ERR_STATE: consent decision did not mint receipt"))
+            (let* ((rid (con/uireceipt-receipt-id rcpt))
+                   (brn (con/os-consent-receipt-burn lg1 rid req-id consumer-dom consumer-epoch
+                                                     action-dig tgt-kind tgt-a tgt-b tgt-c tgt-dig now-ms)))
+              (if (res/err-p brn)
+                  (cons (uis/st-set-ledger kst lg1) (res/Err (res/err-err brn)))
+                (cons (uis/st-set-ledger kst (res/ok-val brn)) (res/Ok rid)))))))))
+
+  ;; Verify signed AOSD1 companion policy wire digest + decode via os.boot_policy_wire AND enforce X19-M7/Z19-M3
+  ;; dom=17 (ui-decode) mod_cid binding (requiring both dom=14 display TCB row and dom=17 row with non-zero 32-byte
+  ;; mod_cid matching the verified decoder module CID).
+  (def init-ui-verify-aosd1-and-decoder ((aosd1-wire str) (expected-aosd1-dig str) (decoder-mod-cid str))
+      -> (res/Result pw/AosdCert str)
+    (cond
+      ((not (and (fx= (len expected-aosd1-dig) 32) (equal (sha256 aosd1-wire) expected-aosd1-dig)))
+       (res/Err "ERR_DIGEST: AOSD1 wire does not match signed AOSU1 digest pin"))
+      ((or (not (fx= (len decoder-mod-cid) 32)) (equal decoder-mod-cid (bc/bpk-zero32)))
+       (res/Err "ERR_ARG: decoder module CID must be non-zero 32 bytes"))
+      (t (let ((dc (pw/bpk-decode-aosd1-wire aosd1-wire)))
+           (if (res/err-p dc) dc
+             (let* ((cert (res/ok-val dc))
+                    (r14 (pw/bpk-aosd1-row-of cert 14))
+                    (r17 (pw/bpk-aosd1-row-of cert 17)))
+               (cond
+                 ((null r14) (res/Err "ERR_POLICY: AOSD1 certificate lacks dom=14 display TCB row"))
+                 ((null r17) (res/Err "ERR_POLICY: AOSD1 certificate lacks dom=17 ui-decode row (X19-M7)"))
+                 ((not (equal (pw/uicertrow-mod-cid r17) decoder-mod-cid))
+                  (res/Err "ERR_DIGEST: AOSD1 dom=17 mod_cid does not match decoder module CID (X19-M7/Z19-M3)"))
+                 (t (res/Ok cert)))))))))
+)

@@ -143,21 +143,39 @@
   (def- ascii-vbyte-run? ((w i64)) -> bool
     (and (fx= (fxand w 36170086419038336) 0) (header-run? w)))
 
-  ;; True when all 7 bytes of w are literal Quoted-Printable ASCII [33..126] excluding '=' (61).
-  (def- qp-lit-run? ((w i64)) -> bool
-    (and (fx= (fxand w 36170086419038336) 0)
-         (fx= (fxand (fx+ w 26844986014130015) 36170086419038336) 36170086419038336)
-         (fx= (fxand (fx+ w 282578800148737) 36170086419038336) 0)
-         (not (zero-lane? (fxxor w 17237306809072957)))))
+  ;; Inline 8-byte unboxed u64 SWAR predicate: true iff all 8 bytes are literal QP ASCII [33..126] excluding '=' (61).
+  (defmacro qp-lit-u64? (w)
+    `(let ((ql--w ,w) (ql--h (u64 9259542123273814144)) (ql--l (u64 72340172838076673)))
+       (and (u64= (u64-and ql--w ql--h) (u64 0))
+            (u64= (u64-and (u64+ ql--w (u64 6872316419617283935)) ql--h) ql--h)
+            (u64= (u64-and (u64+ ql--w ql--l) ql--h) (u64 0))
+            (let ((ql--x (u64-xor ql--w (u64 4412750543122677053))))
+              (u64= (u64-and (u64-and (u64- ql--x ql--l) (u64-not ql--x)) ql--h) (u64 0))))))
 
-  ;; Skips SP and HTAB runs from i, accelerating long space runs 7 bytes at a time via SWAR7.
+  ;; Inner 64-byte / 8-byte u64 SWAR loop for multi-byte space runs (entered only after >=2 consecutive ws bytes).
+  (def- skip-ws-run ((s str) (i i64) (end i64)) -> i64
+    (let ((sp8 (u64 2314885530818453536)))
+      (cond
+        ((fx>= i end) end)
+        ((and (fx<= (fx+ i 64) end)
+              (u64= (u64-or (u64-or (u64-or (u64-xor (bytes-u64-at s i) sp8)
+                                            (u64-xor (bytes-u64-at s (fx+ i 8)) sp8))
+                                    (u64-or (u64-xor (bytes-u64-at s (fx+ i 16)) sp8)
+                                            (u64-xor (bytes-u64-at s (fx+ i 24)) sp8)))
+                            (u64-or (u64-or (u64-xor (bytes-u64-at s (fx+ i 32)) sp8)
+                                            (u64-xor (bytes-u64-at s (fx+ i 40)) sp8))
+                                    (u64-or (u64-xor (bytes-u64-at s (fx+ i 48)) sp8)
+                                            (u64-xor (bytes-u64-at s (fx+ i 56)) sp8))))
+                    (u64 0)))
+         (skip-ws-run s (fx+ i 64) end))
+        ((and (fx<= (fx+ i 8) end) (u64= (bytes-u64-at s i) sp8))
+         (skip-ws-run s (fx+ i 8) end))
+        ((_cu/ws-byte-p (byte s i)) (skip-ws-run s (fx+ i 1) end))
+        (t i))))
+
+  ;; Skips SP and HTAB runs from i; returns in 1 byte test for common 1-space OWS, else enters 64B u64 SWAR loop.
   (def- skip-ws-loop ((s str) (i i64) (end i64)) -> i64
-    (cond
-      ((fx>= i end) end)
-      ((and (fx<= (fx+ i 7) end) (fx= (bytes-u56-at s i) 9042521604759584))
-       (skip-ws-loop s (fx+ i 7) end))
-      ((_cu/ws-byte-p (byte s i)) (skip-ws-loop s (fx+ i 1) end))
-      (t i)))
+    (if (and (fx< i end) (_cu/ws-byte-p (byte s i))) (skip-ws-run s (fx+ i 1) end) i))
 
   ;; Skips SP and HTAB from i, returning immediately on non-whitespace bytes.
   (def- skip-ws ((s str) (i i64) (end i64)) -> i64
@@ -167,45 +185,45 @@
   (def- trim-ws ((s str) (lo i64) (hi i64)) -> i64
     (if (and (fx> hi lo) (_cu/ws-byte-p (byte s (fx- hi 1)))) (trim-ws s lo (fx- hi 1)) hi))
 
-  ;; Scans a token from i using fast register-only checks for lowercase ASCII/digits/common punctuation before
-  ;; touching the class table, tracking whether any uppercase byte appeared.
+  ;; Scans a token from i via single-load 128-byte class LUT (bit 0 = tchar, entry > 79 = uppercase 'A'..'Z').
   (def- token-end-case ((s str) (i i64) (end i64) (up bool)) -> (values i64 bool)
     (if (fx>= i end)
       (values i up)
       (let ((b (byte s i)))
-        (cond
-          ((or (and (fx>= b 97) (fx<= b 122))
-               (and (fx>= b 48) (fx<= b 57))
-               (fx= b 45) (fx= b 46) (fx= b 95))
-           (token-end-case s (fx+ i 1) end up))
-          ((and (fx>= b 65) (fx<= b 90))
-           (token-end-case s (fx+ i 1) end t))
-          ((class? b 1)
-           (token-end-case s (fx+ i 1) end up))
-          (t (values i up))))))
+        (if (fx>= b 128)
+          (values i up)
+          (let ((c (byte "000000000000000000000000000000000=8==9=;::9O:??JOOOOOOOOOO:882828oooooooooooooooooooooooooo888=7=OOOOOOOOOOOOOOOOOOOOOOOOOO8=8=0" b)))
+            (if (fx= (fxand c 1) 0)
+              (values i up)
+              (token-end-case s (fx+ i 1) end (or up (fx> c 79)))))))))
 
-  ;; Returns the end of the token run that starts at i (register-only fast path for ASCII alnum/-._).
+  ;; Returns the end of the token run starting at i via single-load 128-byte class LUT.
   (def- token-end ((s str) (i i64) (end i64)) -> i64
     (if (fx>= i end)
       i
       (let ((b (byte s i)))
-        (if (or (and (fx>= b 97) (fx<= b 122))
-                (and (fx>= b 48) (fx<= b 57))
-                (and (fx>= b 65) (fx<= b 90))
-                (fx= b 45) (fx= b 46) (fx= b 95)
-                (class? b 1))
+        (if (and (fx< b 128)
+                 (not (fx= (fxand (byte "000000000000000000000000000000000=8==9=;::9O:??JOOOOOOOOOO:882828oooooooooooooooooooooooooo888=7=OOOOOOOOOOOOOOOOOOOOOOOOOO8=8=0" b) 1) 0)))
           (token-end s (fx+ i 1) end)
           i))))
 
   ;; True when s[i, end) is a non-empty token.
   (def- token? ((s str) (i i64) (end i64)) -> bool (and (fx< i end) (fx= (token-end s i end) end)))
 
-  ;; Lowercases s[i..end) directly into out in one pass.
+  ;; Lowercases s[i..end) directly into out in one pass, accelerating 8 bytes/step via branchless u64 SWAR.
   (def- lower-into! ((s str) (i i64) (end i64) (out !strbuf)) -> str
-    (if (fx>= i end)
-      (strbuf-to-str out)
-      (let ((b (byte s i)))
-        (lower-into! s (fx+ i 1) end (strbuf-push-byte! out (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
+    (cond
+      ((fx>= i end) (strbuf-to-str out))
+      ((fx<= (fx+ i 8) end)
+       (let* ((w (bytes-u64-at s i))
+              (m (u64-and w (u64 9187201950435737471)))
+              (lo (u64+ m (u64 4557430888798830399)))
+              (hi (u64+ m (u64 2676586395008836901)))
+              (up (u64-and (u64-and lo (u64-not hi)) (u64-and (u64-not w) (u64 9259542123273814144)))))
+         (lower-into! s (fx+ i 8) end (strbuf-push-u64! out (u64-or w (u64-shr up (u64 2)))))))
+      (t
+       (let ((b (byte s i)))
+         (lower-into! s (fx+ i 1) end (strbuf-push-byte! out (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))))))
 
   ;; Extracts s[lo..hi) lowercased in one allocation (direct sub when up is nil).
   (def- sub-lower ((s str) (lo i64) (hi i64) (up bool)) -> str
@@ -340,67 +358,76 @@
                  (values nil (cat "invalid value for parameter " (clip name)) 0 "" "" nil)
                  (values t "" next name v quoted)))))))))
 
-  ;; Parses *( OWS ";" OWS [ name "=" value ] ) until stop (-1 none, 44 comma) in one self-tail-recursive loop
-  ;; (O(1) Wasm32 stack), returning unboxed (values ok err pos params q) with zero intermediate struct allocation.
-  (def- params-at ((s str) (i i64) (end i64) (stop i64) (mode i64)
-                   (acc (list (pair str str))) (cnt i64) (seen (? (map str str))) (q i64))
-    -> (values bool str i64 (list (pair str str)) i64)
-    (let ((i1 (skip-ws s i end)))
+  ;; 5-register zero-spill parser for *( OWS ";" OWS [ name "=" value ] ) until stop (-1 none, 44 comma).
+  ;; st packs: (q+1) [0..9], cnt [10..20], mode [21..22], stop44 [23], end [24..54]. Also returns built seen map!
+  (def- params-at ((s str) (i i64) (st i64) (acc (list (pair str str))) (seen (? (map str str))))
+    -> (values bool str i64 (list (pair str str)) (? (map str str)) i64)
+    (let* ((q (fx- (fxand st 1023) 1))
+           (cnt (fxand (fxshr st 10) 2047))
+           (mode (fxand (fxshr st 21) 3))
+           (stop (if (fx= (fxand (fxshr st 23) 1) 0) -1 44))
+           (end (fxshr st 24))
+           (i1 (skip-ws s i end)))
       (cond
-        ((or (fx>= i1 end) (fx= (byte s i1) stop)) (values t "" i1 (reverse acc) q))
-        ((not (fx= (byte s i1) 59)) (values nil "expected ';' before a parameter" 0 nil -1))
+        ((or (fx>= i1 end) (fx= (byte s i1) stop)) (values t "" i1 (reverse acc) seen q))
+        ((not (fx= (byte s i1) 59)) (values nil "expected ';' before a parameter" 0 nil nil -1))
         (t
          (let ((i2 (skip-ws s (fx+ i1 1) end)))
            (cond
              ((or (fx>= i2 end) (fx= (byte s i2) stop) (fx= (byte s i2) 59))
               (if (fx= mode 2)
-                (values nil "empty parameter" 0 nil -1)
-                (params-at s i2 end stop mode acc cnt seen q)))
-             ((fx>= q 0) (values nil "parameter after the q weight" 0 nil -1))
+                (values nil "empty parameter" 0 nil nil -1)
+                (params-at s i2 st acc seen)))
+             ((fx>= q 0) (values nil "parameter after the q weight" 0 nil nil -1))
              (t
               (bind ((ok bool) (err str) (next i64) (name str) (v str) (quoted bool)) (param-step s i2 end mode cnt)
                 (cond
-                  ((not ok) (values nil err 0 nil -1))
+                  ((not ok) (values nil err 0 nil nil -1))
                   ((and (fx= mode 1) (equal name "q"))
                    (let ((w (if quoted -1 (qvalue v))))
-                     (if (fx< w 0) (values nil "invalid q value" 0 nil -1) (params-at s next end stop mode acc cnt seen w))))
+                     (if (fx< w 0) (values nil "invalid q value" 0 nil nil -1)
+                       (params-at s next (fxor (fxand st -1024) (fx+ w 1)) acc seen))))
                   ((if (null seen) (pairp (assoc name acc)) (has seen name))
-                   (values nil (cat "duplicate parameter " (clip name)) 0 nil -1))
+                   (values nil (cat "duplicate parameter " (clip name)) 0 nil nil -1))
                   ((and quoted (fx= mode 2) (fx= (byte name (fx- (len name) 1)) 42))
-                   (values nil (cat "quoted extended parameter " (clip name)) 0 nil -1))
+                   (values nil (cat "quoted extended parameter " (clip name)) 0 nil nil -1))
                   (t
                    (let ((acc1 (cons (cons name v) acc))
-                         (cnt1 (fx+ cnt 1)))
-                     (params-at s next end stop mode acc1 cnt1
-                                (cond ((not (null seen)) (put seen name v)) ((fx< cnt 15) nil) (t (map-from-pairs acc1)))
-                                q))))))))))))
+                         (st1 (fx+ st 1024)))
+                     (params-at s next st1 acc1
+                                (cond ((not (null seen)) (put seen name v)) ((fx< cnt 15) nil) (t (map-from-pairs acc1)))))))))))))))
+
+  ;; Packs initial params-at state (q=-1, cnt=0, mode, stop, end) into one fixnum.
+  (def- pack-pst ((end i64) (stop i64) (mode i64)) -> i64
+    (fxor (fxshl end 24) (fxor (if (fx= stop 44) 8388608 0) (fxshl mode 21))))
 
   ;; Parses type "/" subtype (a lone disposition type in mode 2, tokens <= 256 bytes) and parameters, returning
-  ;; unboxed (values ok err pos kind sub params q) with zero intermediate struct allocation.
-  (def- head-at ((s str) (i i64) (end i64) (stop i64) (mode i64)) -> (values bool str i64 str str (list (pair str str)) i64)
+  ;; unboxed (values ok err pos kind sub params seen q) so accept-negotiate reuses seen without rebuilding HAMT maps.
+  (def- head-at ((s str) (i i64) (end i64) (stop i64) (mode i64))
+    -> (values bool str i64 str str (list (pair str str)) (? (map str str)) i64)
     (let ((i0 (skip-ws s i end)))
       (bind ((te i64) (tup bool)) (token-end-case s i0 end nil)
         (cond
-          ((fx= te i0) (values nil (if (fx= mode 2) "invalid disposition type" "invalid media type") 0 "" "" nil -1))
-          ((fx> (fx- te i0) 256) (values nil "type token exceeds 256 bytes" 0 "" "" nil -1))
+          ((fx= te i0) (values nil (if (fx= mode 2) "invalid disposition type" "invalid media type") 0 "" "" nil nil -1))
+          ((fx> (fx- te i0) 256) (values nil "type token exceeds 256 bytes" 0 "" "" nil nil -1))
           ((fx= mode 2)
            (let ((kind (sub-lower s i0 te tup)))
-             (bind ((ok bool) (err str) (pos i64) (ps (list (pair str str))) (q i64))
-                   (params-at s te end stop mode nil 0 nil -1)
-               (if ok (values t "" pos kind "" ps q) (values nil err 0 "" "" nil -1)))))
-          ((or (fx>= te end) (not (fx= (byte s te) 47))) (values nil "expected '/' in media type" 0 "" "" nil -1))
+             (bind ((ok bool) (err str) (pos i64) (ps (list (pair str str))) (seen (? (map str str))) (q i64))
+                   (params-at s te (pack-pst end stop mode) nil nil)
+               (if ok (values t "" pos kind "" ps seen q) (values nil err 0 "" "" nil nil -1)))))
+          ((or (fx>= te end) (not (fx= (byte s te) 47))) (values nil "expected '/' in media type" 0 "" "" nil nil -1))
           (t
            (let ((s0 (fx+ te 1)))
              (bind ((se i64) (sup bool)) (token-end-case s s0 end nil)
                (cond
-                 ((fx= se s0) (values nil "invalid media subtype" 0 "" "" nil -1))
-                 ((fx> (fx- se s0) 256) (values nil "media subtype exceeds 256 bytes" 0 "" "" nil -1))
+                 ((fx= se s0) (values nil "invalid media subtype" 0 "" "" nil nil -1))
+                 ((fx> (fx- se s0) 256) (values nil "media subtype exceeds 256 bytes" 0 "" "" nil nil -1))
                  (t
                   (let ((kind (sub-lower s i0 te tup))
                         (subt (sub-lower s s0 se sup)))
-                    (bind ((ok bool) (err str) (pos i64) (ps (list (pair str str))) (q i64))
-                          (params-at s se end stop mode nil 0 nil -1)
-                      (if ok (values t "" pos kind subt ps q) (values nil err 0 "" "" nil -1)))))))))))))
+                    (bind ((ok bool) (err str) (pos i64) (ps (list (pair str str))) (seen (? (map str str))) (q i64))
+                          (params-at s se (pack-pst end stop mode) nil nil)
+                      (if ok (values t "" pos kind subt ps seen q) (values nil err 0 "" "" nil nil -1)))))))))))))
 
   ;; Parsed or validated media type with lowercase type, subtype and parameter names.
   (struct MediaType (kind str) (sub str) (params (list (pair str str))))
@@ -496,7 +523,7 @@
     (match (header-text input)
       ((res/Err e) (res/Err e))
       ((res/Ok s)
-        (bind ((ok bool) (err str) (_pos i64) (kind str) (subt str) (ps (list (pair str str))) (_q i64))
+        (bind ((ok bool) (err str) (_pos i64) (kind str) (subt str) (ps (list (pair str str))) (_seen (? (map str str))) (_q i64))
           (head-at s 0 (trim-ws s 0 (len s)) -1 0)
           (cond
             ((not ok) (fail err))
@@ -630,7 +657,7 @@
         ((fx>= i1 end) (res/Ok (reverse acc)))
         ((fx= (byte s i1) 44) (accept-loop s (fx+ i1 1) end acc))
         (t
-         (bind ((ok bool) (err str) (pos i64) (kind str) (subt str) (ps (list (pair str str))) (q i64))
+         (bind ((ok bool) (err str) (pos i64) (kind str) (subt str) (ps (list (pair str str))) (_seen (? (map str str))) (q i64))
            (head-at s i1 end 44 1)
            (cond
              ((not ok) (fail err))
@@ -646,60 +673,78 @@
       ((res/Err e) (res/Err e))
       ((res/Ok s) (accept-loop s 0 (trim-ws s 0 (len s)) nil))))
 
-  ;; True when any range in rs requires parameter matching against offers.
-  (def- ranges-have-params? ((rs (list AcceptRange))) -> bool
-    (and (not (null rs)) (or (not (null (acceptrange-params (car rs)))) (ranges-have-params? (cdr rs)))))
-
-  ;; True when every range parameter is present in the offer's indexed parameters; charset compares case-insensitively.
-  (def- params-match? ((want (list (pair str str))) (have (map str str))) -> bool
-    (or (null want)
-        (let ((w (car want)))
-          (and (has have (car w))
-               (let ((v (get have (car w))))
-                 (if (equal (car w) "charset") (equal (lower-str (cdr w)) (lower-str v)) (equal (cdr w) v)))
-               (params-match? (cdr want) have)))))
+  ;; True when every range parameter is present in the offer's parameters; uses single-lookup map-get-or when indexed
+  ;; (CR sentinel is forbidden in all valid header values) or direct assoc walk for small (<=15) parameter lists.
+  (def- params-match? ((want (list (pair str str))) (have (? (map str str))) (ps (list (pair str str)))) -> bool
+    (if (null want) t
+      (let* ((w (car want)) (k (car w)))
+        (if (null have)
+          (let ((hit (assoc k ps)))
+            (and (pairp hit)
+                 (let ((v (cdr hit)))
+                   (if (equal k "charset") (equal (lower-str (cdr w)) (lower-str v)) (equal (cdr w) v)))
+                 (params-match? (cdr want) have ps)))
+          (let ((v (map-get-or have k "\r")))
+            (and (not (and (fx= (len v) 1) (fx= (byte v 0) 13)))
+                 (if (equal k "charset") (equal (lower-str (cdr w)) (lower-str v)) (equal (cdr w) v))
+                 (params-match? (cdr want) have ps)))))))
 
   ;; RFC 9110 precedence of a range that matches mt (type/subtype;params > type/subtype > type/* > */*), or -1.
-  (def- range-rank ((r AcceptRange) (mt MediaType) (have (map str str))) -> i64
+  (def- range-rank ((r AcceptRange) (mt MediaType) (have (? (map str str)))) -> i64
     (let ((k (acceptrange-kind r)) (u (acceptrange-sub r)))
       (if (and (or (equal k "*") (equal k (mediatype-kind mt))) (or (equal u "*") (equal u (mediatype-sub mt)))
-               (let ((rp (acceptrange-params r))) (or (null rp) (params-match? rp have))))
+               (let ((rp (acceptrange-params r))) (or (null rp) (params-match? rp have (mediatype-params mt)))))
         (fx+ (fx* 65536 (cond ((equal k "*") 0) ((equal u "*") 1) (t 2))) (length (acceptrange-params r)))
         -1)))
 
   ;; Weight and rank of the most specific range matching mt; the first of equally specific ranges wins.
-  (def- best-range ((rs (list AcceptRange)) (mt MediaType) (have (map str str)) (q i64) (rank i64)) -> (values i64 i64)
+  (def- best-range ((rs (list AcceptRange)) (mt MediaType) (have (? (map str str))) (q i64) (rank i64)) -> (values i64 i64)
     (if (null rs) (values (if (fx< rank 0) 0 q) rank)
       (let* ((r (car rs)) (k (range-rank r mt have)))
         (if (fx> k rank) (best-range (cdr rs) mt have (acceptrange-q r) k) (best-range (cdr rs) mt have q rank)))))
 
+  ;; Parses an offered concrete media type while preserving params-at's dedup HAMT map (matches media-type-parse error precedence).
+  (def- (parse-offer a) ((input a)) -> (res/Result (pair MediaType (? (map str str))) str)
+    (match (header-text input)
+      ((res/Err e) (res/Err e))
+      ((res/Ok s)
+        (bind ((ok bool) (err str) (_pos i64) (kind str) (subt str) (ps (list (pair str str))) (seen (? (map str str))) (_q i64))
+          (head-at s 0 (trim-ws s 0 (len s)) -1 0)
+          (cond
+            ((not ok) (fail err))
+            ((or (null ps) (fx<= (len s) 8000))
+             (if (or (equal kind "*") (equal subt "*"))
+               (fail "offers must be concrete media types")
+               (res/Ok (cons (make-mediatype kind subt ps) seen))))
+            (t (match (mt-make kind subt ps)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok mt)
+                  (if (or (equal (mediatype-kind mt) "*") (equal (mediatype-sub mt) "*"))
+                    (fail "offers must be concrete media types")
+                    (res/Ok (cons mt seen)))))))))))
+
   ;; Picks the offer with the highest weight, then the most specific match, then the earliest position.
-  (def- (pick a) ((ranges (list AcceptRange)) (need-p bool) (empty-m (map str str)) (offers a) (n i64) (best str) (bq i64) (bk i64))
+  (def- (pick a) ((ranges (list AcceptRange)) (offers a) (n i64) (best str) (bq i64) (bk i64))
     -> (res/Result (res/Option str) str)
     (cond
       ((null offers) (res/Ok (if (fx> bq 0) (res/Some best) (res/None))))
       ((or (not (pairp offers)) (fx>= n 1024)) (fail "expected a proper list of at most 1024 offers"))
       (t
        (let* (((p (pair a a)) (narrow offers)) (o (car p)))
-         (match (media-type-parse o)
+         (match (parse-offer o)
            ((res/Err e) (res/Err e))
-           ((res/Ok mt)
-            (if (or (equal (mediatype-kind mt) "*") (equal (mediatype-sub mt) "*"))
-              (fail "offers must be concrete media types")
-              (let ((have (if (and need-p (not (null (mediatype-params mt))))
-                            (map-from-pairs (mediatype-params mt))
-                            empty-m)))
-                (bind ((q i64) (k i64)) (best-range ranges mt have 0 -1)
-                  (if (and (fx> q 0) (or (fx> q bq) (and (fx= q bq) (fx> k bk))))
-                    (pick ranges need-p empty-m (cdr p) (fx+ n 1) (str o) q k)
-                    (pick ranges need-p empty-m (cdr p) (fx+ n 1) best bq bk)))))))))))
+           ((res/Ok pair-ms)
+            (bind ((q i64) (k i64)) (best-range ranges (car pair-ms) (cdr pair-ms) 0 -1)
+              (if (and (fx> q 0) (or (fx> q bq) (and (fx= q bq) (fx> k bk))))
+                (pick ranges (cdr p) (fx+ n 1) (str o) q k)
+                (pick ranges (cdr p) (fx+ n 1) best bq bk)))))))))
 
   ;; Negotiates a list of offered media type strings against an Accept value.
   ;; Ok None means nothing is acceptable (an empty Accept list accepts nothing).
   (def (accept-negotiate a b) ((header a) (offers b)) -> (res/Result (res/Option str) str)
     (match (accept-parse header)
       ((res/Err e) (res/Err e))
-      ((res/Ok ranges) (pick ranges (ranges-have-params? ranges) (make-map) offers 0 "" 0 -1))))
+      ((res/Ok ranges) (pick ranges offers 0 "" 0 -1))))
 
   ;; ---- RFC 6266 / RFC 8187 / RFC 2231 Content-Disposition ----
 
@@ -884,7 +929,7 @@
     (match (header-text input)
       ((res/Err e) (res/Err e))
       ((res/Ok s)
-        (bind ((ok bool) (err str) (_pos i64) (kind str) (_subt str) (ps (list (pair str str))) (_q i64))
+        (bind ((ok bool) (err str) (_pos i64) (kind str) (_subt str) (ps (list (pair str str))) (_seen (? (map str str))) (_q i64))
           (head-at s 0 (trim-ws s 0 (len s)) -1 2)
           (cond
             ((not ok) (fail err))
@@ -1375,16 +1420,23 @@
   (def- eol-at? ((s str) (i i64) (n i64)) -> bool
     (or (fx>= i n) (and (fx= (byte s i) 13) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 10))))
 
-  ;; Exact zero-allocation output-byte counter for QP inputs > 20.48 MiB, accelerated 7 bytes/step via SWAR7.
+  ;; Exact zero-allocation output-byte counter for QP inputs > 20.48 MiB, accelerated 8/25 bytes/step via u64 SWAR.
   (def- qp-count ((s str) (i i64) (n i64) (col i64) (total i64)) -> i64
     (cond
       ((fx>= i n) total)
       ((fx> (fx+ total (fx- n i)) 67108864) 67108865)
-      ((and (fx<= col 67) (fx<= (fx+ i 7) n) (qp-lit-run? (bytes-u56-at s i)))
-       (qp-count s (fx+ i 7) n (fx+ col 7) (fx+ total 7)))
-      ((and (fx<= col 54) (fx<= (fx+ i 7) n)
-            (fx= (fxand (bytes-u56-at s i) 36170086419038336) 36170086419038336))
-       (qp-count s (fx+ i 7) n (fx+ col 21) (fx+ total 21)))
+      ((and (fx= col 3) (fx<= (fx+ i 25) n)
+            (u64= (u64-and (u64-and (bytes-u64-at s i)
+                                    (u64-and (bytes-u64-at s (fx+ i 8))
+                                             (u64-and (bytes-u64-at s (fx+ i 16)) (bytes-u64-at s (fx+ i 17)))))
+                           (u64 9259542123273814144))
+                  (u64 9259542123273814144)))
+       (qp-count s (fx+ i 25) n 3 (fx+ total 78)))
+      ((and (fx<= col 66) (fx<= (fx+ i 8) n) (qp-lit-u64? (bytes-u64-at s i)))
+       (qp-count s (fx+ i 8) n (fx+ col 8) (fx+ total 8)))
+      ((and (fx<= col 51) (fx<= (fx+ i 8) n)
+            (u64= (u64-and (bytes-u64-at s i) (u64 9259542123273814144)) (u64 9259542123273814144)))
+       (qp-count s (fx+ i 8) n (fx+ col 24) (fx+ total 24)))
       (t
        (let ((b (byte s i)))
          (cond
@@ -1401,12 +1453,12 @@
                    (soft (fx> (fx+ col w) (if end-next 76 75))))
               (qp-count s (fx+ i 1) n (fx+ (if soft 0 col) w) (fx+ total (if soft (fx+ w 3) w))))))))))
 
-  ;; Single-buffer QP encoder using SWAR7 literal-run skipping and direct !strbuf pushes (zero chunk lists).
+  ;; Single-buffer QP encoder using u64 SWAR literal-run skipping and direct !strbuf pushes (zero chunk lists).
   (def- qp-emit-sb ((s str) (i i64) (n i64) (col i64) (run i64) (out !strbuf)) -> str
     (cond
       ((fx>= i n) (strbuf-to-str (if (fx> i run) (strbuf-push-slice! out s run i) out)))
-      ((and (fx<= col 67) (fx<= (fx+ i 7) n) (qp-lit-run? (bytes-u56-at s i)))
-       (qp-emit-sb s (fx+ i 7) n (fx+ col 7) run out))
+      ((and (fx<= col 66) (fx<= (fx+ i 8) n) (qp-lit-u64? (bytes-u64-at s i)))
+       (qp-emit-sb s (fx+ i 8) n (fx+ col 8) run out))
       ((let ((b (byte s i))) (and (fx< col 74) (fx>= b 33) (fx<= b 126) (not (fx= b 61))))
        (qp-emit-sb s (fx+ i 1) n (fx+ col 1) run out))
       ((and (fx= (byte s i) 13) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 10))
@@ -1452,7 +1504,7 @@
   (def- qp-dec-sb ((s str) (i i64) (n i64) (run i64) (out !strbuf)) -> (res/Result str str)
     (cond
       ((fx>= i n) (res/Ok (strbuf-to-str (if (fx> i run) (strbuf-push-slice! out s run i) out))))
-      ((and (fx<= (fx+ i 7) n) (qp-lit-run? (bytes-u56-at s i))) (qp-dec-sb s (fx+ i 7) n run out))
+      ((and (fx<= (fx+ i 8) n) (qp-lit-u64? (bytes-u64-at s i))) (qp-dec-sb s (fx+ i 8) n run out))
       (t
        (let ((b (byte s i)))
          (cond
@@ -1484,11 +1536,11 @@
            ((and (fx>= b 33) (fx<= b 126)) (qp-dec-sb s (fx+ i 1) n run out))
            (t (fail "invalid byte in Quoted-Printable text")))))))
 
-  ;; Zero-copy QP decode fast path: scans with SWAR7 without allocating until the first valid '=' or stripped trailing space.
+  ;; Zero-copy QP decode fast path: scans with u64 SWAR without allocating until the first valid '=' or stripped trailing space.
   (def- qp-dec-clean ((s str) (i i64) (n i64)) -> (res/Result str str)
     (cond
       ((fx>= i n) (res/Ok s))
-      ((and (fx<= (fx+ i 7) n) (qp-lit-run? (bytes-u56-at s i))) (qp-dec-clean s (fx+ i 7) n))
+      ((and (fx<= (fx+ i 8) n) (qp-lit-u64? (bytes-u64-at s i))) (qp-dec-clean s (fx+ i 8) n))
       (t
        (let ((b (byte s i)))
          (cond

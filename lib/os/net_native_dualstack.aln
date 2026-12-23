@@ -1,0 +1,955 @@
+;;; lib/os/net_native_dualstack.aln -- Native dual-stack IPv4/IPv6, TCP client/server & loopback orchestrator.
+;;;
+;;; Composed strictly at T2-native-dualstack / T2-native-tls roots (wiring os.net_ipv6_route as the
+;;; opt-in IPv6 route callback) so T1, T1-HAL, and os.net_native_core stay 0 B IPv6/TCP/loopback.
+;;; Exact direct imports (subset of v3 Section 1.1): os.net_abi, os.net_access, os.net_profiles_v6,
+;;; os.net_l2l3, os.net_ipv6, os.net_ipv6_route, os.net_tcp, os.net_tcp_srv, os.net_loopback,
+;;; os.net_core_state, os.net_core_state_v3, os.net_core, os.net_core_v2, os.net_core_route,
+;;; os.net_core_ifc, os.net_native_core, result. ZERO crypto imports, ZERO os.time import.
+;;; Specification: docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Sections 1.1, 3.1, 3.2.
+
+(module os.net_native_dualstack
+  (export
+    ;; Structs
+    DualStackState make-dualstackstate dualstackstate-p
+    dualstackstate-broker dualstackstate-link dualstackstate-arp dualstackstate-icmp-rate
+    dualstackstate-gw-v4 dualstackstate-v6-facts dualstackstate-ndp
+    dualstackstate-tcp-clients dualstackstate-tcp-srv dualstackstate-loopback
+    dualstackstate-next-ip-id dualstackstate-ifc-fsm dualstackstate-tuple-tbl
+    DsRxOut make-dsrxout dsrxout-p
+    dsrxout-kind dsrxout-code dsrxout-state dsrxout-reply-frame
+    dsrxout-udp4 dsrxout-udp6 dsrxout-tcp-peer-ip dsrxout-tcp-payload dsrxout-ingress-zone
+    ;; Opt-in IPv6 route callbacks wired from os.net_ipv6_route
+    ds-v6-norm-cb ds-v6-scan-cb ds-classify-addr ds-select-route-v4 ds-select-route-v6
+    ;; Initialization & state updaters
+    os-net-ds-init os-net-ds-with-broker os-net-ds-with-v6-facts
+    ;; Certified IPv4 off-link gateway ARP & 3-case IPv4 ingress verification
+    DualStackIfcTable make-dualstackifctable dualstackifctable-p
+    dualstackifctable-ctxs dualstackifctable-active-ifc-id
+    dualstackifctable-failover-epoch dualstackifctable-route-table-epoch
+    os-net-ds-table-new os-net-ds-table-put os-net-ds-table-get
+    os-net-ds-table-switch-active os-net-ds-table-intake-rx
+    os-net-ds-v4-resolve-next-hop os-net-ds-v4-ingress-check
+    os-net-ds-v4-owe-egress-mac os-net-ds-v4-owe-ingress-frame
+    ;; Dual-stack RX frame dispatch (IPv4 3-case ingress + EtherType 0x86dd IPv6/NDP) & fence
+    os-net-ds-on-rx-frame os-net-ds-on-ifc-fence
+    ;; Public ListenCap minting, net-listen, net-accept & TCP server passive adoption
+    os-net-ds-mint-listen-cap os-net-ds-listen os-net-ds-accept
+    os-net-ds-srv-on-syn os-net-ds-srv-on-ack os-net-ds-srv-on-seg
+    os-net-ds-srv-rx-consume
+    ;; Live TCP loopback wiring (SINK-NET-LOOPBACK = 8 + 8-scalar provenance join)
+    os-net-ds-loopback-connect os-net-ds-loopback-send)
+
+  (import os.net_abi :as abi)
+  (import os.net_access :as acc)
+  (import os.net_profiles_v6 :as v6p)
+  (import os.net_l2l3 :as l2)
+  (import os.net_ipv6 :as ip6)
+  (import os.net_ipv6_route :as v6rt)
+  (import os.net_tcp :as tcp)
+  (import os.net_tcp_srv :as tsrv)
+  (import os.net_loopback :as lb)
+  (import os.net_core_state :as cs)
+  (import os.net_core_state_v3 :as v3)
+  (import os.net_core :as core)
+  (import os.net_core_v2 :as corev2)
+  (import os.net_core_route :as rt)
+  (import os.net_core_ifc :as ifc)
+  (import os.net_native_core :as ncore)
+  (import result :as res)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Dual-Stack State & Output Types
+  ;; ---------------------------------------------------------------------------
+
+  ;; Unified native dual-stack orchestrator state (IPv4/IPv6, TCP client/server, NDP, loopback).
+  (struct DualStackState
+    (broker cs/NetBrokerState)
+    (link l2/LinkFacts)
+    (arp l2/ArpCache)
+    (icmp-rate l2/RateWindow)
+    (gw-v4 str)
+    (v6-facts (? ip6/LinkFactsV6))
+    (ndp ip6/NdpCache)
+    (tcp-clients (map i64 tcp/TcpConn))
+    (tcp-srv tsrv/TcpSrvTable)
+    (loopback lb/LoopbackRegistry)
+    (next-ip-id i64)
+    (ifc-fsm ifc/IfcLifecycle)
+    (tuple-tbl ifc/TupleTable))
+
+  ;; Result of one dual-stack L2/L3 RX frame dispatch step.
+  (struct DsRxOut
+    (kind str)
+    (code str)
+    (state DualStackState)
+    (reply-frame str)
+    (udp4 (? l2/UdpDatagram))
+    (udp6 (? ip6/Ipv6UdpDatagram))
+    (tcp-peer-ip str)
+    (tcp-payload str)
+    (ingress-zone i64))
+
+  ;; Convert bool to 0/1 scalar for unmodified os.net_access arguments.
+  (def- b01 ((b bool)) -> i64 (if b 1 0))
+
+  ;; Shared cold error Result constructor (non-acyclic & ret-sroa-opaque: keeps 1 copy at -O2).
+  (def- (ds-err a) ((msg str)) -> (res/Result a str)
+    (cond ((fx< (len msg) 0) (at (vec (res/Err msg)) 0))
+          ((fx< (len msg) -1) (ds-err msg))
+          (t (res/Err msg))))
+
+  ;; Shared cold drop DsRxOut constructor (non-acyclic & ret-sroa-opaque).
+  (def- ds-drop ((code str) (ds DualStackState)) -> DsRxOut
+    (cond ((fx< (len code) 0) (at (vec (make-dsrxout "drop" code ds "" nil nil "" "" 0)) 0))
+          ((fx< (len code) -1) (ds-drop code ds))
+          (t (make-dsrxout "drop" code ds "" nil nil "" "" 0))))
+
+  ;; Shared cold loopback failure pair constructor (non-acyclic & ret-sroa-opaque).
+  (def- ds-lb-fail ((ds DualStackState) (code str) (st cs/NetBrokerState)
+                    (reg lb/LoopbackRegistry)) -> (pair DualStackState lb/LoopbackPubResult)
+    (cond ((fx< (len code) 0) (at (vec (cons ds (lb/make-loopbackpubresult nil code st reg nil nil nil))) 0))
+          ((fx< (len code) -1) (ds-lb-fail ds code st reg))
+          (t (cons ds (lb/make-loopbackpubresult nil code st reg nil nil nil)))))
+
+  ;; Consolidated non-acyclic DualStackState updater (avoids 13-field struct ctor explosion at -O2).
+  (def- ds-with-core ((ds DualStackState) (st cs/NetBrokerState) (lk l2/LinkFacts) (arp l2/ArpCache)
+                      (ir l2/RateWindow) (v6f (? ip6/LinkFactsV6)) (ndp ip6/NdpCache)
+                      (srv tsrv/TcpSrvTable) (lb-reg lb/LoopbackRegistry) (nid i64)
+                      (fsm ifc/IfcLifecycle) (tt ifc/TupleTable)) -> DualStackState
+    (if (fx< (len (dualstackstate-gw-v4 ds)) 0)
+      (ds-with-core ds st lk arp ir v6f ndp srv lb-reg nid fsm tt)
+      (make-dualstackstate st lk arp ir (dualstackstate-gw-v4 ds) v6f ndp
+                           (dualstackstate-tcp-clients ds) srv lb-reg nid fsm tt)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Opt-In IPv6 Route Callbacks Wired from os.net_ipv6_route (Section 3.1)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Project broker NetInterfaceState map into family-neutral V6IfcRow list for v6-route-scan-ifcs.
+  (def- project-v6-rows-loop ((ks (list i64)) (ifcs (map i64 cs/NetInterfaceState))
+                              (acc-rows (list v6rt/V6IfcRow))) -> (list v6rt/V6IfcRow)
+    (if (null ks)
+      (reverse acc-rows)
+      (let* ((is (get ifcs (car ks)))
+             (row (v6rt/make-v6ifcrow
+                    (cs/netinterfacestate-ifc-id is)
+                    (cs/netinterfacestate-ifc-up is)
+                    (cs/netinterfacestate-has-v6 is)
+                    (cs/netinterfacestate-ipv6 is)
+                    (cs/netinterfacestate-link-local-ipv6 is)
+                    (cs/netinterfacestate-v6-prefix-len is)
+                    (cs/netinterfacestate-gateway-ipv6 is))))
+        (project-v6-rows-loop (cdr ks) ifcs (cons row acc-rows)))))
+
+  ;; Pure IPv6 S0 normalization callback delegating to os.net_ipv6_route/v6-route-norm-s0.
+  ;; Returns 4 for ::ffff:0:0/96, 6 for native IPv6, and -1 for NAT64 64:ff9b::/96 or invalid.
+  (def ds-v6-norm-cb ((ip6-bytes str)) -> i64
+    (match (v6rt/v6-route-norm-s0 ip6-bytes)
+      ((v6rt/V6NormV4 _v4) 4)
+      ((v6rt/V6NormV6 _v6) 6)
+      ((v6rt/V6NormDeny _r) -1)))
+
+  ;; Pure native IPv6 interface scan callback delegating to os.net_ipv6_route/v6-route-scan-ifcs.
+  (def ds-v6-scan-cb ((ip6-bytes str) (raw-zone i64)
+                      (ifcs (map i64 cs/NetInterfaceState))) -> i64
+    (v6rt/v6-route-scan-ifcs ip6-bytes raw-zone (project-v6-rows-loop (map-keys ifcs) ifcs nil)))
+
+  ;; Classify a 4-byte IPv4 or 16-byte IPv6 address via os.net_core_route with opt-in IPv6 callbacks.
+  (def ds-classify-addr ((ab str) (ifcs (map i64 cs/NetInterfaceState))) -> (res/Result i64 str)
+    (rt/os-net-effective-zone-addr-v3 ab t (map-keys ifcs) ifcs ds-v6-norm-cb ds-v6-scan-cb))
+
+  ;; Select native IPv4 route (on-link LAN or certified off-link gateway) for 4-byte addr.
+  (def ds-select-route-v4 ((ifcs (map i64 cs/NetInterfaceState)) (addr str)
+                           (allow-gw bool)) -> (? rt/RouteChoice)
+    (rt/os-net-select-native-route-v4-gw (map-keys ifcs) ifcs addr allow-gw))
+
+  ;; Select native IPv6 route via opt-in (ds-v6-norm-cb, ds-v6-scan-cb) callbacks.
+  (def ds-select-route-v6 ((ifcs (map i64 cs/NetInterfaceState)) (ip6-bytes str))
+    -> (res/Result (? rt/RouteChoice) str)
+    (rt/os-net-select-native-route-v6-v3 (map-keys ifcs) ifcs ip6-bytes ds-v6-norm-cb ds-v6-scan-cb))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Initialization & State Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Extract certified IPv4 gateway for ifc-id from broker interfaces ("" if absent).
+  (def- broker-ifc-gw-v4 ((st cs/NetBrokerState) (iid i64)) -> str
+    (let ((is (get-or (cs/netbrokerstate-ifcs st) iid nil)))
+      (if (null is) "" (cs/netinterfacestate-gateway-v4 is))))
+
+  ;; Private non-acyclic worker for os-net-ds-init (1 uncloned copy at -O2).
+  (def- ds-init-impl ((st cs/NetBrokerState) (lk l2/LinkFacts) (v6f (? ip6/LinkFactsV6))
+                      (now-ms i64) (hw-hal bool) (max-listeners i64)) -> DualStackState
+    (if (fx< (len (l2/linkfacts-ipv4 lk)) 0)
+      (ds-init-impl st lk v6f now-ms hw-hal max-listeners)
+      (let* ((iid (l2/linkfacts-ifc-id lk))
+             (iep (l2/linkfacts-ifc-epoch lk))
+             (gw4 (broker-ifc-gw-v4 st iid))
+             (ext (cs/net-broker-v3-ext-or-empty st))
+             (lb-reg (lb/loopback-registry-new (v3/netbrokerv3ext-loopback-binds ext))))
+        (make-dualstackstate
+          st lk (l2/l2l3-arp-cache-new nil iep now-ms)
+          (l2/l2l3-rate-window-new now-ms (l2/ICMP-MAX-ECHO-PER-SEC))
+          gw4 v6f (ip6/os-net-ndp-cache-new nil iep now-ms)
+          (map) (tsrv/os-net-tcp-srv-table-new max-listeners 64) lb-reg 1
+          (ifc/net-ifc-lifecycle-new iid iep hw-hal)
+          (ifc/net-tuple-table-new iid)))))
+
+  ;; Initialize a DualStackState from a booted broker, LinkFacts, optional LinkFactsV6, and clock.
+  (def os-net-ds-init ((st cs/NetBrokerState) (lk l2/LinkFacts) (v6f (? ip6/LinkFactsV6))
+                       (now-ms i64) (hw-hal bool) (max-listeners i64)) -> DualStackState
+    (ds-init-impl st lk v6f now-ms hw-hal max-listeners))
+
+  ;; Return a copy of DualStackState with updated NetBrokerState.
+  (def os-net-ds-with-broker ((ds DualStackState) (st cs/NetBrokerState)) -> DualStackState
+    (ds-with-core ds st (dualstackstate-link ds) (dualstackstate-arp ds) (dualstackstate-icmp-rate ds)
+                  (dualstackstate-v6-facts ds) (dualstackstate-ndp ds) (dualstackstate-tcp-srv ds)
+                  (dualstackstate-loopback ds) (dualstackstate-next-ip-id ds)
+                  (dualstackstate-ifc-fsm ds) (dualstackstate-tuple-tbl ds)))
+
+  ;; Return a copy of DualStackState with updated LinkFactsV6.
+  (def os-net-ds-with-v6-facts ((ds DualStackState) (v6f (? ip6/LinkFactsV6))) -> DualStackState
+    (ds-with-core ds (dualstackstate-broker ds) (dualstackstate-link ds) (dualstackstate-arp ds)
+                  (dualstackstate-icmp-rate ds) v6f (dualstackstate-ndp ds) (dualstackstate-tcp-srv ds)
+                  (dualstackstate-loopback ds) (dualstackstate-next-ip-id ds)
+                  (dualstackstate-ifc-fsm ds) (dualstackstate-tuple-tbl ds)))
+
+  ;; Return a copy of DualStackState with updated ArpCache.
+  (def- ds-with-arp ((ds DualStackState) (arp l2/ArpCache)) -> DualStackState
+    (ds-with-core ds (dualstackstate-broker ds) (dualstackstate-link ds) arp
+                  (dualstackstate-icmp-rate ds) (dualstackstate-v6-facts ds) (dualstackstate-ndp ds)
+                  (dualstackstate-tcp-srv ds) (dualstackstate-loopback ds) (dualstackstate-next-ip-id ds)
+                  (dualstackstate-ifc-fsm ds) (dualstackstate-tuple-tbl ds)))
+
+  ;; Return a copy of DualStackState with updated NdpCache.
+  (def- ds-with-ndp ((ds DualStackState) (ndp ip6/NdpCache)) -> DualStackState
+    (ds-with-core ds (dualstackstate-broker ds) (dualstackstate-link ds) (dualstackstate-arp ds)
+                  (dualstackstate-icmp-rate ds) (dualstackstate-v6-facts ds) ndp
+                  (dualstackstate-tcp-srv ds) (dualstackstate-loopback ds) (dualstackstate-next-ip-id ds)
+                  (dualstackstate-ifc-fsm ds) (dualstackstate-tuple-tbl ds)))
+
+  ;; Return a copy of DualStackState with updated TcpSrvTable.
+  (def- ds-with-srv ((ds DualStackState) (srv tsrv/TcpSrvTable)) -> DualStackState
+    (ds-with-core ds (dualstackstate-broker ds) (dualstackstate-link ds) (dualstackstate-arp ds)
+                  (dualstackstate-icmp-rate ds) (dualstackstate-v6-facts ds) (dualstackstate-ndp ds)
+                  srv (dualstackstate-loopback ds) (dualstackstate-next-ip-id ds)
+                  (dualstackstate-ifc-fsm ds) (dualstackstate-tuple-tbl ds)))
+
+  ;; Return a copy of DualStackState with updated broker and LoopbackRegistry.
+  (def- ds-with-broker-lb ((ds DualStackState) (st cs/NetBrokerState)
+                           (lb-reg lb/LoopbackRegistry)) -> DualStackState
+    (ds-with-core ds st (dualstackstate-link ds) (dualstackstate-arp ds) (dualstackstate-icmp-rate ds)
+                  (dualstackstate-v6-facts ds) (dualstackstate-ndp ds) (dualstackstate-tcp-srv ds)
+                  lb-reg (dualstackstate-next-ip-id ds) (dualstackstate-ifc-fsm ds)
+                  (dualstackstate-tuple-tbl ds)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Certified IPv4 Gateway ARP & 3-Case IPv4 Ingress Filter (Section 3.1)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Resolve ARP for on-link peer or certified off-link IPv4 gateway next-hop.
+  (def os-net-ds-v4-resolve-next-hop ((ds DualStackState) (dst-ip str)
+                                      (now-ms i64)) -> (pair DualStackState ncore/NativeArpOut)
+    (let ((ar (ncore/native-core-arp-resolve-next-hop
+                (dualstackstate-arp ds) (dualstackstate-link ds) dst-ip
+                (dualstackstate-gw-v4 ds) now-ms)))
+      (cons (ds-with-arp ds (ncore/nativearpout-arp ar)) ar)))
+
+  ;; True iff every byte of 6-byte MAC m from i is zero.
+  (def- ds-mac-zero-p ((m str) (i i64)) -> bool
+    (cond
+      ((fx>= i 6) t)
+      ((not (fx= (byte m i) 0)) nil)
+      (t (ds-mac-zero-p m (fx+ i 1)))))
+
+  ;; True iff every byte of 6-byte MAC m from i is 0xff (Ethernet broadcast).
+  (def- ds-mac-bcast-p ((m str) (i i64)) -> bool
+    (cond
+      ((fx>= i 6) t)
+      ((not (fx= (byte m i) 255)) nil)
+      (t (ds-mac-bcast-p m (fx+ i 1)))))
+
+  ;; True iff m is a 6-byte non-zero unicast MAC address.
+  (def- ds-valid-unicast-mac-p ((m str)) -> bool
+    (and (fx= (len m) 6)
+         (fx= (fxand (byte m 0) 1) 0)
+         (not (ds-mac-zero-p m 0))))
+
+  ;; True iff the DualStackState's interface is an unauthenticated link (WWAN or OWE AP).
+  (def- ds-ifc-unauth-p ((ds DualStackState)) -> bool
+    (let ((st (dualstackstate-broker ds))
+          (iid (l2/linkfacts-ifc-id (dualstackstate-link ds))))
+      (or (fx= (ifc/net-ifc-link-kind st iid) 2)
+          (ifc/net-ifc-owe-unauth-ap-p st iid))))
+
+  ;; Run the strictly ordered 3-case IPv4 ingress check against resolved gateway MAC (Section 3.1),
+  ;; enforcing Cut 1 Case-2-only PUBLIC admission on unauthenticated WWAN/OWE interfaces.
+  ;; Returns (updated-ds . ingress-zone) where 2 = LAN, 3 = PUBLIC, 0 = DROP.
+  (def os-net-ds-v4-ingress-check ((ds DualStackState) (src-ip str) (src-mac str)
+                                   (now-ms i64)) -> (pair DualStackState i64)
+    (let* ((lk (dualstackstate-link ds))
+           (gw4 (dualstackstate-gw-v4 ds))
+           (gw-res (ncore/native-core-lookup-gateway-mac (dualstackstate-arp ds) gw4 now-ms))
+           (ds1 (ds-with-arp ds (car gw-res)))
+           (gw-mac (cdr gw-res))
+           (z (rt/os-net-v4-ingress-zone-unauth src-ip src-mac (l2/linkfacts-ipv4 lk)
+                                                (l2/linkfacts-prefix-len lk) gw4 gw-mac
+                                                (ds-ifc-unauth-p ds))))
+      (cons ds1 z)))
+
+  ;; Per-interface generation-bound DualStackState table (native_ctx[ifc_id]) for 2-ifc failover (Section 4).
+  (struct DualStackIfcTable
+    (ctxs (map i64 DualStackState))
+    (active-ifc-id i64)
+    (failover-epoch i64)
+    (route-table-epoch i64))
+
+  ;; Construct an empty DualStackIfcTable with independent per-interface ARP/NDP/link/FSM contexts.
+  (def os-net-ds-table-new ((active-ifc-id i64)) -> DualStackIfcTable
+    (make-dualstackifctable (map) active-ifc-id 1 1))
+
+  ;; Insert or replace per-interface DualStackState for ifc-id (isolated ARP/NDP/link state).
+  (def os-net-ds-table-put ((tbl DualStackIfcTable) (ifc-id i64) (ds DualStackState)) -> DualStackIfcTable
+    (make-dualstackifctable
+      (put (dualstackifctable-ctxs tbl) ifc-id ds)
+      (dualstackifctable-active-ifc-id tbl)
+      (dualstackifctable-failover-epoch tbl)
+      (dualstackifctable-route-table-epoch tbl)))
+
+  ;; Retrieve independent DualStackState for ifc-id (nil if absent).
+  (def os-net-ds-table-get ((tbl DualStackIfcTable) (ifc-id i64)) -> (? DualStackState)
+    (get-or (dualstackifctable-ctxs tbl) ifc-id nil))
+
+  ;; Switch active interface in DualStackIfcTable advancing both failover_epoch and route_table_epoch.
+  (def os-net-ds-table-switch-active ((tbl DualStackIfcTable) (new-active-id i64)) -> DualStackIfcTable
+    (make-dualstackifctable
+      (dualstackifctable-ctxs tbl)
+      new-active-id
+      (fx+ (dualstackifctable-failover-epoch tbl) 1)
+      (fx+ (dualstackifctable-route-table-epoch tbl) 1)))
+
+  ;; Demultiplex RX completion strictly into native_ctx[ifc_id] checking live active_ifc_id,
+  ;; failover_epoch, and route_table_epoch so pre-failover completions never cross-contaminate.
+  (def os-net-ds-table-intake-rx ((tbl DualStackIfcTable) (ifc-id i64)
+                                  (rx-failover-ep i64) (rx-rt-ep i64))
+      -> (res/Result DualStackState str)
+    (cond
+      ((not (fx= ifc-id (dualstackifctable-active-ifc-id tbl)))
+       (res/Err "ERR_STALE: RX ifc_id does not match live active_ifc_id"))
+      ((or (not (fx= rx-failover-ep (dualstackifctable-failover-epoch tbl)))
+           (not (fx= rx-rt-ep (dualstackifctable-route-table-epoch tbl))))
+       (res/Err "ERR_STALE: delayed RX completion from prior failover/route epoch dropped"))
+      (t
+       (let ((ctx (os-net-ds-table-get tbl ifc-id)))
+         (if (null ctx)
+           (res/Err "ERR_STATE: active interface missing from DualStackIfcTable")
+           (res/Ok ctx))))))
+
+  ;; Pinned-gateway IPv4 OWE L2 egress (Cut 1): unconditionally bypass ARP and return pinned-gw-mac.
+  (def os-net-ds-v4-owe-egress-mac ((pinned-gw-mac str)) -> (res/Result str str)
+    (if (not (ds-valid-unicast-mac-p pinned-gw-mac))
+      (res/Err "ERR_ARG: pinned_gw_mac must be 6-byte non-zero unicast MAC")
+      (res/Ok pinned-gw-mac)))
+
+  ;; Validate an ARP frame on pinned-gateway IPv4 OWE (Cut 1): enforces RFC 826 Ethernet/IPv4 fields,
+  ;; own/broadcast dst_mac, drops unsolicited replies, and admits only pinned-gw requests for own IP.
+  (def- ds-owe-ingress-arp ((ds DualStackState) (lk l2/LinkFacts) (eth-frame str) (n i64)
+                            (dst-mac str) (from-gw bool) (pinned-gw-mac str)) -> (res/Result (pair str i64) str)
+    (if (fx< n 42)
+      (res/Err "ERR_NET_PROTO: truncated ARP frame")
+      (let ((htype (fxor (fxshl (byte eth-frame 14) 8) (byte eth-frame 15)))
+            (ptype (fxor (fxshl (byte eth-frame 16) 8) (byte eth-frame 17)))
+            (hlen (byte eth-frame 18))
+            (plen (byte eth-frame 19))
+            (op (fxor (fxshl (byte eth-frame 20) 8) (byte eth-frame 21)))
+            (sha (sub eth-frame 22 28))
+            (spa (sub eth-frame 28 32))
+            (tpa (sub eth-frame 38 42)))
+        (cond
+          ((not (or (equal dst-mac (l2/linkfacts-mac lk)) (ds-mac-bcast-p dst-mac 0)))
+           (res/Err "ERR_NET_PROTO: ARP dst_mac neither own MAC nor broadcast on IPv4 OWE"))
+          ((or (not (fx= htype 1)) (not (fx= ptype 2048)) (not (fx= hlen 6)) (not (fx= plen 4)))
+           (res/Err "ERR_NET_PROTO: malformed ARP header on IPv4 OWE"))
+          ((fx= op 2) (res/Err "ERR_NET_PROTO: unsolicited ARP reply dropped on IPv4 OWE"))
+          ((and (fx= op 1) from-gw (equal sha pinned-gw-mac)
+                (equal spa (dualstackstate-gw-v4 ds))
+                (equal tpa (l2/linkfacts-ipv4 lk)))
+           (res/Ok (cons "arp-reply-ok" 0)))
+          (t (res/Err "ERR_NET_PROTO: spoofed or non-gateway ARP dropped on IPv4 OWE"))))))
+
+  ;; Validate an IPv4 frame on pinned-gateway IPv4 OWE (Cut 1): drops Hole-196 group/broadcast and
+  ;; misdirected dst_mac/dst_ip, validates RFC 791 header/length/non-fragment, and enforces Case 2 PUBLIC.
+  (def- ds-owe-ingress-ipv4 ((ds DualStackState) (lk l2/LinkFacts) (eth-frame str) (n i64)
+                             (dst-mac str) (src-mac str) (is-grp bool)
+                             (pinned-gw-mac str)) -> (res/Result (pair str i64) str)
+    (cond
+      (is-grp (res/Err "ERR_NET_PROTO: Hole-196 group/broadcast IPv4 frame dropped"))
+      ((not (equal dst-mac (l2/linkfacts-mac lk)))
+       (res/Err "ERR_NET_PROTO: IPv4 dst_mac does not match own MAC on IPv4 OWE"))
+      ((fx< n 34) (res/Err "ERR_NET_PROTO: truncated IPv4 header"))
+      (t
+       (let* ((vihl (byte eth-frame 14))
+              (ver (fxshr vihl 4))
+              (ihl (fxand vihl 15))
+              (ihl-bytes (fxshl ihl 2))
+              (tot-len (fxor (fxshl (byte eth-frame 16) 8) (byte eth-frame 17)))
+              (frag (fxand (fxor (fxshl (byte eth-frame 20) 8) (byte eth-frame 21)) 16383))
+              (src-ip (sub eth-frame 26 30))
+              (dst-ip (sub eth-frame 30 34)))
+         (cond
+           ((or (not (fx= ver 4)) (fx< ihl 5) (fx< tot-len ihl-bytes) (fx< (fx- n 14) tot-len))
+            (res/Err "ERR_NET_PROTO: malformed IPv4 header or length on IPv4 OWE"))
+           ((not (fx= frag 0))
+            (res/Err "ERR_NET_PROTO: fragmented IPv4 packet dropped on IPv4 OWE"))
+           ((not (equal dst-ip (l2/linkfacts-ipv4 lk)))
+            (res/Err "ERR_NET_PROTO: Hole-196 or non-own IPv4 dst_ip dropped on IPv4 OWE"))
+           (t
+            (let ((z (rt/os-net-v4-ingress-zone-unauth
+                       src-ip src-mac (l2/linkfacts-ipv4 lk) (l2/linkfacts-prefix-len lk)
+                       (dualstackstate-gw-v4 ds) pinned-gw-mac t)))
+              (if (fx= z 3)
+                (res/Ok (cons "ipv4-public-engine" 3))
+                (res/Err "ERR_RIGHTS: Cut 1 dropped non-Case-2 IPv4 frame on OWE")))))))))
+
+  ;; Pinned-gateway IPv4 OWE L2+L3 ingress (Cut 1): drops Hole-196 group/broadcast frames, drops
+  ;; unsolicited ARP replies & spoofed ARP requests, and enforces Case-2-only PUBLIC ingress.
+  (def os-net-ds-v4-owe-ingress-frame ((ds DualStackState) (eth-frame str)
+                                       (pinned-gw-mac str)) -> (res/Result (pair str i64) str)
+    (let ((n (len eth-frame))
+          (lk (dualstackstate-link ds)))
+      (cond
+        ((not (l2/linkfacts-link-up lk)) (res/Err "ERR_STATE: interface link down"))
+        ((fx< n 14) (res/Err "ERR_NET_PROTO: truncated Ethernet frame"))
+        ((or (not (ds-valid-unicast-mac-p pinned-gw-mac))
+             (equal pinned-gw-mac (l2/linkfacts-mac lk)))
+         (res/Err "ERR_ARG: invalid pinned_gw_mac"))
+        (t
+         (let* ((dst-mac (sub eth-frame 0 6))
+                (src-mac (sub eth-frame 6 12))
+                (etype (fxor (fxshl (byte eth-frame 12) 8) (byte eth-frame 13)))
+                (is-grp (not (fx= (fxand (byte dst-mac 0) 1) 0)))
+                (from-gw (equal src-mac pinned-gw-mac)))
+           (cond
+             ((fx= etype 2054) (ds-owe-ingress-arp ds lk eth-frame n dst-mac from-gw pinned-gw-mac))
+             ((fx= etype 2048) (ds-owe-ingress-ipv4 ds lk eth-frame n dst-mac src-mac is-grp pinned-gw-mac))
+             (t (res/Err "ERR_NET_PROTO: unsupported ethertype on IPv4 OWE"))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Dual-Stack RX Frame Dispatch & Interface Fence (Sections 3.1, 3.2)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Classify inbound IPv6 source IP & MAC via ds-classify-addr plus on-link vs gateway MAC check.
+  ;; Mirrors the IPv4 3-case rule: returns 2 (LAN), 3 (PUBLIC via certified gateway MAC), or 0 (DROP).
+  (def- v6-ingress-classify ((ds DualStackState) (v6f ip6/LinkFactsV6) (src-ip str)
+                             (src-mac str) (now-ms i64)) -> i64
+    (let ((ifcs (cs/netbrokerstate-ifcs (dualstackstate-broker ds))))
+      (match (ds-classify-addr src-ip ifcs)
+        ((res/Err _e) 0)
+        ((res/Ok z)
+         (let* ((gw6 (ip6/linkfactsv6-gateway-ipv6 v6f))
+                (gw-cfg (and (fx= (len gw6) 16) (not (ip6/os-net-ipv6-unspecified-p gw6))))
+                (gw-mac (if gw-cfg
+                          (ip6/os-net-ndp-cache-lookup v6f (dualstackstate-ndp ds) gw6 now-ms)
+                          nil))
+                (from-gw (and (not (null gw-mac)) (equal src-mac gw-mac)))
+                (is-gw-ip (and gw-cfg (equal src-ip gw6))))
+           (cond
+             ((fx<= z 0) 0)
+             ((fx= z 2)
+              (cond
+                (is-gw-ip (if from-gw 2 0))
+                (from-gw 0)
+                (t 2)))
+             ((fx= z 3) (if from-gw 3 0))
+             (t 0)))))))
+
+  ;; Dispatch an EtherType 0x86dd raw IPv6 L3 payload through os.net_ipv6 (NDP pending-only, PTB drop)
+  ;; and classify TCP/UDP sources via ds-classify-addr + on-link/gateway MAC verification.
+  (def- dispatch-rx-ipv6 ((ds DualStackState) (src-mac str) (l3 str) (now-ms i64)) -> DsRxOut
+    (let ((v6f (dualstackstate-v6-facts ds)))
+      (if (null v6f)
+        (ds-drop "v6_unconfigured" ds)
+        (match (ip6/os-net-ipv6-handle-eth-frame v6f (dualstackstate-ndp ds) src-mac l3 now-ms)
+          ((ip6/Ipv6RxNdpNaReply reply-fr ndp2)
+           (make-dsrxout "ndp_na_reply" "" (ds-with-ndp ds ndp2) reply-fr nil nil "" "" 2))
+          ((ip6/Ipv6RxNdpNaResolved _t _m ndp2)
+           (make-dsrxout "ndp_na_resolved" "" (ds-with-ndp ds ndp2) "" nil nil "" "" 2))
+          ((ip6/Ipv6RxEchoReply reply-fr ndp2)
+           (make-dsrxout "icmpv6_echo_reply" "" (ds-with-ndp ds ndp2) reply-fr nil nil "" "" 2))
+          ((ip6/Ipv6RxUdpDeliver dg sm)
+           (let ((iz (v6-ingress-classify ds v6f (ip6/ipv6udpdatagram-src-ip dg) sm now-ms)))
+             (if (fx<= iz 0)
+               (ds-drop "v6_ingress_spoof" ds)
+               (make-dsrxout "udp6" "" ds "" nil dg "" "" iz))))
+          ((ip6/Ipv6RxTcpDeliver sip _dip payload sm)
+           (let ((iz (v6-ingress-classify ds v6f sip sm now-ms)))
+             (if (fx<= iz 0)
+               (ds-drop "v6_ingress_spoof" ds)
+               (make-dsrxout "tcp6" "" ds "" nil nil sip payload iz))))
+          ((ip6/Ipv6RxDrop reason ndp2)
+           (ds-drop reason (ds-with-ndp ds ndp2)))))))
+
+  ;; Dispatch an IPv4 Ethernet payload enforcing the 3-case IPv4 ingress filter on TCP/UDP.
+  (def- dispatch-rx-ipv4 ((ds DualStackState) (ev abi/FrameEvent) (ef l2/EthFrame)
+                          (now-ms i64)) -> DsRxOut
+    (let ((lk (dualstackstate-link ds)))
+      (match (l2/l2l3-ipv4-parse-v2 (l2/ethframe-payload ef) lk)
+        ((res/Err reason) (ds-drop reason ds))
+        ((res/Ok pkt)
+         (let* ((chk (os-net-ds-v4-ingress-check ds (l2/ipv4packet-src-ip pkt)
+                                                 (l2/ethframe-src-mac ef) now-ms))
+                (ds1 (car chk))
+                (iz (cdr chk)))
+           (cond
+             ((fx<= iz 0) (ds-drop "v4_ingress_spoof" ds1))
+             ((fx= (l2/ipv4packet-proto pkt) 6)
+              (make-dsrxout "tcp4" "" ds1 "" nil nil (l2/ipv4packet-src-ip pkt)
+                            (l2/ipv4packet-payload pkt) iz))
+             (t
+              (let* ((rx (ncore/native-core-dispatch-rx
+                           ev lk (dualstackstate-arp ds1) (dualstackstate-icmp-rate ds1)
+                           now-ms (dualstackstate-next-ip-id ds1)))
+                     (ds2 (ds-with-core ds1 (dualstackstate-broker ds1) lk
+                                        (ncore/nativeframerxout-arp rx)
+                                        (ncore/nativeframerxout-icmp-rate rx)
+                                        (dualstackstate-v6-facts ds1) (dualstackstate-ndp ds1)
+                                        (dualstackstate-tcp-srv ds1) (dualstackstate-loopback ds1)
+                                        (ncore/nativeframerxout-next-ip-id rx)
+                                        (dualstackstate-ifc-fsm ds1) (dualstackstate-tuple-tbl ds1))))
+                (make-dsrxout (ncore/nativeframerxout-kind rx) (ncore/nativeframerxout-code rx)
+                              ds2 (ncore/nativeframerxout-reply-frame rx)
+                              (ncore/nativeframerxout-udp-dgram rx) nil "" "" iz)))))))))
+
+  ;; Dispatch one normalized FrameEvent across ARP, IPv4 (3-case ingress), and IPv6 (0x86dd).
+  (def os-net-ds-on-rx-frame ((ds DualStackState) (ev abi/FrameEvent) (now-ms i64)) -> DsRxOut
+    (let ((lk (dualstackstate-link ds)))
+      (match (ncore/native-core-extract-ipv6-rx ev lk)
+        ((res/Ok pair6) (dispatch-rx-ipv6 ds (car pair6) (cdr pair6) now-ms))
+        ((res/Err _not6)
+         (match ev
+           ((abi/FrameRxDone _ep _bid _gen bytes)
+            (match (l2/l2l3-eth-parse-v2 bytes lk)
+              ((res/Err reason) (ds-drop reason ds))
+              ((res/Ok ef)
+               (if (fx= (l2/ethframe-ethertype ef) (l2/ETH-TYPE-IPV4))
+                 (dispatch-rx-ipv4 ds ev ef now-ms)
+                 (let ((pl (l2/ethframe-payload ef)))
+                   (if (and (ifc/net-ifc-owe-unauth-ap-p (dualstackstate-broker ds) (l2/linkfacts-ifc-id lk))
+                            (fx= (l2/ethframe-ethertype ef) 2054)
+                            (fx>= (len pl) 8)
+                            (fx= (fxor (fxshl (byte pl 6) 8) (byte pl 7)) 2))
+                     (ds-drop "owe_unsolicited_arp_reply" ds)
+                     (let* ((rx (ncore/native-core-dispatch-rx
+                                  ev lk (dualstackstate-arp ds) (dualstackstate-icmp-rate ds)
+                                  now-ms (dualstackstate-next-ip-id ds)))
+                            (ds1 (ds-with-core ds (dualstackstate-broker ds) lk
+                                               (ncore/nativeframerxout-arp rx)
+                                               (ncore/nativeframerxout-icmp-rate rx)
+                                               (dualstackstate-v6-facts ds) (dualstackstate-ndp ds)
+                                               (dualstackstate-tcp-srv ds) (dualstackstate-loopback ds)
+                                               (ncore/nativeframerxout-next-ip-id rx)
+                                               (dualstackstate-ifc-fsm ds) (dualstackstate-tuple-tbl ds))))
+                       (make-dsrxout (ncore/nativeframerxout-kind rx) (ncore/nativeframerxout-code rx)
+                                     ds1 (ncore/nativeframerxout-reply-frame rx)
+                                     (ncore/nativeframerxout-udp-dgram rx) nil "" "" 2))))))))
+           (_ (ds-drop "not_rx_frame" ds)))))))
+
+  ;; Rotate SYN-cookie secrets across every listener on interface fence (Section 3.2).
+  (def- fence-srv-listeners-loop ((ks (list i64)) (srv tsrv/TcpSrvTable)
+                                 (new-ep i64)) -> tsrv/TcpSrvTable
+    (if (null ks)
+      srv
+      (fence-srv-listeners-loop
+        (cdr ks) (tsrv/os-net-tcp-srv-on-ifc-fence srv (car ks) new-ep) new-ep)))
+
+  ;; Fence the interface: invalidate broker/FSM/tuples, LinkFactsV6, ARP/NDP caches, and rotate SYN-cookie secrets.
+  (def os-net-ds-on-ifc-fence ((ds DualStackState) (now-ms i64)) -> DualStackState
+    (let* ((fo (ncore/native-core-fence-ifc
+                 (dualstackstate-broker ds) (dualstackstate-ifc-fsm ds)
+                 (dualstackstate-tuple-tbl ds) (dualstackstate-link ds)))
+           (lk1 (ncore/nativefenceout-link fo))
+           (new-ep (l2/linkfacts-ifc-epoch lk1))
+           (v6f0 (dualstackstate-v6-facts ds))
+           (v6f1 (if (null v6f0)
+                   nil
+                   (ip6/make-linkfactsv6
+                     (ip6/linkfactsv6-ifc-id v6f0) new-ep nil
+                     (ip6/linkfactsv6-quarantined v6f0) (ip6/linkfactsv6-mac v6f0)
+                     (ip6/linkfactsv6-ipv6 v6f0) (ip6/linkfactsv6-v6-prefix-len v6f0)
+                     (ip6/linkfactsv6-gateway-ipv6 v6f0) (ip6/linkfactsv6-link-local-ipv6 v6f0)
+                     (ip6/linkfactsv6-mtu v6f0))))
+           (arp1 (l2/l2l3-arp-cache-invalidate-epoch (dualstackstate-arp ds) new-ep))
+           (ndp1 (ip6/os-net-ndp-cache-invalidate-epoch (dualstackstate-ndp ds) new-ep now-ms))
+           (srv0 (dualstackstate-tcp-srv ds))
+           (srv1 (fence-srv-listeners-loop (map-keys (tsrv/tcpsrvtable-listeners srv0)) srv0 new-ep)))
+      (ds-with-core ds (ncore/nativefenceout-broker fo) lk1 arp1 (dualstackstate-icmp-rate ds)
+                    v6f1 ndp1 srv1 (dualstackstate-loopback ds) (dualstackstate-next-ip-id ds)
+                    (ncore/nativefenceout-ifc-fsm fo) (ncore/nativefenceout-tuple-tbl fo))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Public ListenCap, net-listen, net-accept & TCP Server Wiring (Section 3.2)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Private non-acyclic worker for os-net-ds-mint-listen-cap (1 uncloned copy at -O2).
+  (def- ds-mint-listen-cap-impl ((ds DualStackState) (caller cs/NetCaller) (slot-id i64)
+                                 (row v6p/ListenGrantSpec) (lease-exp i64))
+    -> (res/Result DualStackState str)
+    (if (fx< (len (dualstackstate-gw-v4 ds)) 0)
+      (ds-mint-listen-cap-impl ds caller slot-id row lease-exp)
+      (let* ((st (dualstackstate-broker ds))
+             (dom (cs/netcaller-dom-id caller))
+             (ext (cs/net-broker-v3-ext-or-empty st)))
+        (cond
+          ((not (cs/net-principal-live-p st caller)) (ds-err "ERR_PRINCIPAL"))
+          ((not (fx= dom (v6p/listengrantspec-dom-id row)))
+           (ds-err "ERR_PERM: cross_domain_listen_mint"))
+          ((has (cs/netbrokerstate-slots st) slot-id) (ds-err "ERR_STATE: slot_occupied"))
+          (t
+           (match (v3/v3-mint-listen-cap ext slot-id 1 (cs/netbrokerstate-boot-id st) dom
+                    (cs/netcaller-domain-gen caller) (cs/netbrokerstate-net-epoch st) lease-exp row)
+             ((res/Err e) (ds-err e))
+             ((res/Ok pair-ext)
+              (let* ((sinks (v3/v3-listen-cap-sinks (v6p/listengrantspec-zone-mask row)))
+                     (rec (cs/make-netcaprecord
+                            slot-id 1 0 0 0
+                            (cs/netbrokerstate-boot-id st) dom
+                            (cs/netcaller-domain-gen caller) 1
+                            (cs/netbrokerstate-net-epoch st) 1
+                            12 sinks
+                            (v6p/listengrantspec-zone-mask row)
+                            (v6p/listengrantspec-scheme-mask row)
+                            0 0 0 0
+                            0 0 "" (v6p/listengrantspec-port-min row)
+                            (v6p/listengrantspec-port-max row)
+                            (v6p/listengrantspec-max-conns row) 0
+                            (v6p/listengrantspec-max-req-bytes row)
+                            (v6p/listengrantspec-max-resp-bytes row)
+                            0 0 0 ""
+                            lease-exp t 0 0
+                            0 0 0))
+                     (st1 (cs/net-broker-with-slots st (put (cs/netbrokerstate-slots st) slot-id rec)
+                            (cs/netbrokerstate-next-slot-id st)
+                            (fx+ (cs/netbrokerstate-total-slots st) 1)))
+                     (st2 (cs/net-broker-with-v3-ext st1 (car pair-ext))))
+                (res/Ok (os-net-ds-with-broker ds st2))))))))))
+
+  ;; Mint a certified ListenCap into both broker slot table and v3-ext, refusing cross-domain mint.
+  (def os-net-ds-mint-listen-cap ((ds DualStackState) (caller cs/NetCaller) (slot-id i64)
+                                  (row v6p/ListenGrantSpec) (lease-exp i64))
+    -> (res/Result DualStackState str)
+    (ds-mint-listen-cap-impl ds caller slot-id row lease-exp))
+
+  ;; Count existing live listeners in srv matching slot-id or (bind-ip, bind-port).
+  (def- count-srv-row-live-loop ((ks (list i64)) (lsns (map i64 tsrv/TcpListener))
+                                 (slot-id i64) (bind-ip str) (bind-port i64) (acc i64)) -> i64
+    (if (null ks)
+      acc
+      (let* ((l (get lsns (car ks)))
+             (hit (and (tsrv/tcplistener-open l)
+                       (or (fx= (tsrv/tcplistener-slot-id l) slot-id)
+                           (and (equal (tsrv/tcplistener-bind-ip l) bind-ip)
+                                (fx= (tsrv/tcplistener-bind-port l) bind-port))))))
+        (count-srv-row-live-loop (cdr ks) lsns slot-id bind-ip bind-port
+                                 (if hit (fx+ acc 1) acc)))))
+
+  ;; Build SrvListenAuth projection from live broker state, slot record, srv table, and ListenCap (non-acyclic).
+  (def- build-srv-listen-auth ((st cs/NetBrokerState) (srv tsrv/TcpSrvTable)
+                              (caller cs/NetCaller) (slot-id i64)
+                              (lcap v3/ListenCap) (lsn v3/LiveListenerEntry)
+                              (sample-ms i64)) -> tsrv/SrvListenAuth
+    (if (fx< (len (tsrv/tcpsrvtable-listeners srv)) 0)
+      (build-srv-listen-auth st srv caller slot-id lcap lsn sample-ms)
+      (let* ((dom (cs/netcaller-dom-id caller))
+             (row (v3/listencap-row lcap))
+             (pr (get-or (cs/netbrokerstate-principals st) dom nil))
+             (untr (if (null pr) 1 (b01 (cs/netprincipal-untrusted pr))))
+             (anc (corev2/net-slot-anc-alive-at st slot-id sample-ms))
+             (slot (get (cs/netbrokerstate-slots st) slot-id))
+             (q (b01 (core/net-quarantined-p st)))
+             (fam-bit (if (fx= (v3/livelistenerentry-family lsn) 6) 2 1))
+             (lroom (b01 (fx< (tsrv/tcpsrvtable-active-count srv)
+                              (tsrv/tcpsrvtable-max-listeners srv))))
+             (rcnt (count-srv-row-live-loop
+                     (map-keys (tsrv/tcpsrvtable-listeners srv))
+                     (tsrv/tcpsrvtable-listeners srv) slot-id
+                     (v3/livelistenerentry-bind-ip lsn) (v3/livelistenerentry-bind-port lsn) 0)))
+        (tsrv/make-srvlistenauth
+          (b01 (cs/netcaprecord-active slot)) anc (v3/listencap-boot-id lcap)
+          (cs/netbrokerstate-boot-id st) (v3/listencap-owner-dom lcap) dom
+          (v3/listencap-owner-gen lcap) (cs/netcaller-domain-gen caller)
+          (v3/listencap-net-epoch lcap) (cs/netbrokerstate-net-epoch st)
+          (v3/listencap-slot-epoch lcap) (cs/netcaprecord-slot-epoch slot)
+          sample-ms (v3/listencap-lease-exp lcap) q untr
+          (cs/netcaprecord-cap-kind slot) (cs/netcaprecord-op-mask slot) (cs/netcaprecord-flags slot)
+          (v3/v3-listen-cap-sinks (v6p/listengrantspec-zone-mask row))
+          (v6p/listengrantspec-zone-mask row) (v6p/listengrantspec-scheme-mask row) 0
+          (v6p/listengrantspec-port-min row) (v6p/listengrantspec-port-max row)
+          (cs/NET-OP-LISTEN) (v3/livelistenerentry-scheme lsn) (v3/livelistenerentry-bind-port lsn)
+          (v3/livelistenerentry-bind-zone lsn) (cs/netbrokerstate-allow-loopback st)
+          lroom (v6p/listengrantspec-family-mask row) fam-bit rcnt))))
+
+  ;; Private non-acyclic worker for os-net-ds-listen (1 uncloned copy at -O2).
+  (def- ds-listen-impl ((ds DualStackState) (caller cs/NetCaller) (slot-id i64)
+                        (raw-url str) (sample-ms i64) (require-cookie bool)
+                        (cookie-port (? tsrv/SynCookiePort)))
+    -> (pair DualStackState abi/NetOutcome)
+    (if (fx< (len raw-url) 0)
+      (ds-listen-impl ds caller slot-id raw-url sample-ms require-cookie cookie-port)
+      (let* ((st0 (cs/net-broker-with-now (dualstackstate-broker ds) sample-ms))
+             (cr (core/net-listen st0 caller slot-id raw-url))
+             (out (cs/netcallresult-outcome cr))
+             (st1 (cs/netcallresult-state cr)))
+        (match (abi/netoutcome-res out)
+          ((abi/NetOk)
+           (let* ((hid (abi/netoutcome-handle out))
+                  (hgen (abi/netoutcome-handle-gen out))
+                  (ext (cs/net-broker-v3-ext-or-empty st1))
+                  (lcap (v3/v3-lookup-listen-cap ext slot-id))
+                  (lsn (v3/v3-lookup-live-listener ext hid hgen)))
+             (if (or (null lcap) (null lsn))
+               (cons (os-net-ds-with-broker ds st1) out)
+               (let* ((row (v3/listencap-row lcap))
+                      (lk (dualstackstate-link ds))
+                      (srv0 (dualstackstate-tcp-srv ds))
+                      (auth (build-srv-listen-auth st1 srv0 caller slot-id lcap lsn sample-ms))
+                      (open-r (tsrv/os-net-tcp-srv-listen-open
+                                srv0 auth
+                                (v3/livelistenerentry-listen-id lsn)
+                                (v3/livelistenerentry-listen-gen lsn)
+                                slot-id (v3/listencap-slot-epoch lcap)
+                                (cs/netcaller-dom-id caller) (v3/livelistenerentry-family lsn)
+                                (v3/livelistenerentry-bind-ip lsn)
+                                (v3/livelistenerentry-bind-port lsn)
+                                (l2/linkfacts-ifc-id lk) (l2/linkfacts-ifc-epoch lk)
+                                (rt/os-net-route-eff-mtu (v3/livelistenerentry-family lsn) t
+                                                         (l2/linkfacts-mtu lk))
+                                require-cookie cookie-port
+                                (v6p/listengrantspec-max-syn-backlog row)
+                                (v6p/listengrantspec-max-accept-queue row)
+                                (v6p/listengrantspec-max-conns row) sample-ms)))
+                 (match open-r
+                   ((res/Err ec)
+                    (cons ds (cs/net-outcome-clean ec (core/net-quarantined-p st0))))
+                   ((res/Ok srv1)
+                    (cons (ds-with-srv (os-net-ds-with-broker ds st1) srv1) out)))))))
+          (_ (cons (os-net-ds-with-broker ds st1) out))))))
+
+  ;; Wire public core/net-listen with bounded native TCP server listener open.
+  (def os-net-ds-listen ((ds DualStackState) (caller cs/NetCaller) (slot-id i64)
+                         (raw-url str) (sample-ms i64) (require-cookie bool)
+                         (cookie-port (? tsrv/SynCookiePort)))
+    -> (pair DualStackState abi/NetOutcome)
+    (ds-listen-impl ds caller slot-id raw-url sample-ms require-cookie cookie-port))
+
+  ;; Build SrvAcceptAuth projection from live broker state, slot record, TcpListener, and handle (non-acyclic).
+  ;; Computes live-conn-room against BOTH per-listener max_conns (active + reserved) and global cap.
+  (def- build-srv-accept-auth ((st cs/NetBrokerState) (srv tsrv/TcpSrvTable)
+                              (tl tsrv/TcpListener) (ifc-ep i64)
+                              (caller cs/NetCaller) (lcap v3/ListenCap)
+                              (lsn v3/LiveListenerEntry) (sample-ms i64)
+                              (peer-zone i64) (peer-fam-bit i64)) -> tsrv/SrvAcceptAuth
+    (if (fx< (len (tsrv/tcpsrvtable-listeners srv)) 0)
+      (build-srv-accept-auth st srv tl ifc-ep caller lcap lsn sample-ms peer-zone peer-fam-bit)
+      (let* ((dom (cs/netcaller-dom-id caller))
+             (slot-id (v3/livelistenerentry-slot-id lsn))
+             (row (v3/listencap-row lcap))
+             (pr (get-or (cs/netbrokerstate-principals st) dom nil))
+             (untr (if (null pr) 1 (b01 (cs/netprincipal-untrusted pr))))
+             (anc (corev2/net-slot-anc-alive-at st slot-id sample-ms))
+             (slot (get (cs/netbrokerstate-slots st) slot-id))
+             (q (b01 (core/net-quarantined-p st)))
+             (l-rem (fx- (v6p/listengrantspec-max-conns row)
+                         (fx+ (tsrv/tcplistener-active-conns-count tl)
+                              (tsrv/tcplistener-reserved-conns tl))))
+             (g-rem (fx- (cs/NET-MAX-CONNS-TOTAL)
+                         (fx+ (cs/netbrokerstate-total-conns st)
+                              (tsrv/tcpsrvtable-total-reserved-conns srv))))
+             (raw-rem (if (fx< l-rem g-rem) l-rem g-rem))
+             (croom (if (fx< raw-rem 0) 0 raw-rem)))
+        (tsrv/make-srvacceptauth
+          (b01 (cs/netcaprecord-active slot)) anc (v3/listencap-boot-id lcap)
+          (cs/netbrokerstate-boot-id st) (v3/listencap-owner-dom lcap) dom
+          (v3/listencap-owner-gen lcap) (cs/netcaller-domain-gen caller)
+          (v3/listencap-net-epoch lcap) (cs/netbrokerstate-net-epoch st)
+          (v3/listencap-slot-epoch lcap) (cs/netcaprecord-slot-epoch slot)
+          sample-ms (v3/listencap-lease-exp lcap) q untr
+          (cs/netcaprecord-cap-kind slot) (cs/netcaprecord-op-mask slot) (cs/netcaprecord-flags slot)
+          (v3/v3-listen-cap-sinks (v6p/listengrantspec-zone-mask row))
+          (v6p/listengrantspec-zone-mask row) (b01 (v3/livelistenerentry-open lsn))
+          peer-zone (cs/netbrokerstate-allow-loopback st) croom
+          (v6p/listengrantspec-family-mask row) peer-fam-bit
+          ifc-ep (v3/livelistenerentry-listen-gen lsn)))))
+
+  ;; Private non-acyclic worker for os-net-ds-accept (1 uncloned copy at -O2).
+  (def- ds-accept-impl ((ds DualStackState) (caller cs/NetCaller) (handle i64)
+                        (handle-gen i64) (sample-ms i64)) -> (pair DualStackState abi/NetOutcome)
+    (if (fx< (len (dualstackstate-gw-v4 ds)) 0)
+      (ds-accept-impl ds caller handle handle-gen sample-ms)
+      (let* ((st0 (cs/net-broker-with-now (dualstackstate-broker ds) sample-ms))
+             (ext (cs/net-broker-v3-ext-or-empty st0))
+             (lsn (v3/v3-lookup-live-listener ext handle handle-gen)))
+        (if (null lsn)
+          (let ((cr (core/net-accept st0 caller handle handle-gen)))
+            (cons (os-net-ds-with-broker ds (cs/netcallresult-state cr))
+                  (cs/netcallresult-outcome cr)))
+          (let* ((lid (v3/livelistenerentry-listen-id lsn))
+                 (lcap (v3/v3-lookup-listen-cap ext (v3/livelistenerentry-slot-id lsn)))
+                 (srv-sw (tsrv/os-net-tcp-srv-sweep-accept-queue
+                           (dualstackstate-tcp-srv ds) lid sample-ms))
+                 (ds-sw (ds-with-srv ds srv-sw))
+                 (tl-opt (get-or (tsrv/tcpsrvtable-listeners srv-sw) lid nil)))
+            (if (or (not (has (cs/netbrokerstate-principals st0) (cs/netcaller-dom-id caller)))
+                    (null lcap) (null tl-opt)
+                    (null (tsrv/tcplistener-accept-queue tl-opt)))
+              (let ((cr (core/net-accept st0 caller handle handle-gen)))
+                (cons (os-net-ds-with-broker ds-sw (cs/netcallresult-state cr))
+                      (cs/netcallresult-outcome cr)))
+              (let* ((ch (car (tsrv/tcplistener-accept-queue tl-opt)))
+                     (auth (build-srv-accept-auth
+                             st0 srv-sw tl-opt (l2/linkfacts-ifc-epoch (dualstackstate-link ds-sw))
+                             caller lcap lsn sample-ms
+                             (tsrv/srvpendingchild-peer-zone ch)
+                             (tsrv/srvpendingchild-peer-family-bit ch)))
+                     (ar (tsrv/os-net-tcp-srv-accept srv-sw lid auth sample-ms)))
+                (match ar
+                  ((res/Err ec) (cons ds-sw (cs/net-outcome-clean ec (core/net-quarantined-p st0))))
+                  ((res/Ok pair-acc)
+                   (let* ((srv1 (car pair-acc))
+                          (cid (tcp/tcpconn-tcp-id (cdr pair-acc)))
+                          (max-q (v6p/listengrantspec-max-accept-queue (v3/listencap-row lcap))))
+                     (match (v3/v3-enqueue-accept-handle ext handle cid max-q)
+                       ((res/Err ec) (cons ds-sw (cs/net-outcome-clean ec (core/net-quarantined-p st0))))
+                       ((res/Ok ext1)
+                        (let* ((st1 (cs/net-broker-with-v3-ext st0 ext1))
+                               (cr (core/net-accept st1 caller handle handle-gen))
+                               (out (cs/netcallresult-outcome cr)))
+                          (match (abi/netoutcome-res out)
+                            ((abi/NetOk)
+                             (cons (ds-with-srv (os-net-ds-with-broker ds-sw (cs/netcallresult-state cr)) srv1)
+                                   out))
+                            (_ (cons ds-sw out))))))))))))))))
+
+  ;; Wire public core/net-accept with bounded native TCP server accept-queue dequeue:
+  ;; sweeps expired accept-queue children BEFORE peeking head, and commits srv1 ONLY on NetOk.
+  ;; An unregistered caller domain never reaches the srv projection: core/net-accept refuses it ERR_PRINCIPAL.
+  (def os-net-ds-accept ((ds DualStackState) (caller cs/NetCaller) (handle i64)
+                         (handle-gen i64) (sample-ms i64)) -> (pair DualStackState abi/NetOutcome)
+    (ds-accept-impl ds caller handle handle-gen sample-ms))
+
+  ;; Feed an inbound TCP SYN segment into the bounded native TCP server table.
+  (def os-net-ds-srv-on-syn ((ds DualStackState) (listen-id i64) (live tsrv/SrvLiveAuth)
+                             (src-ip str) (src-port i64) (peer-isn i64) (srv-isn i64)
+                             (peer-mss i64) (peer-zone i64) (peer-fam-bit i64)
+                             (now-ms i64)) -> (pair DualStackState tsrv/TcpSrvStepOut)
+    (let ((out (tsrv/os-net-tcp-srv-on-syn
+                 (dualstackstate-tcp-srv ds) listen-id live src-ip src-port peer-isn
+                 srv-isn peer-mss peer-zone peer-fam-bit now-ms)))
+      (cons (ds-with-srv ds (tsrv/tcpsrvstepout-table out)) out)))
+
+  ;; Feed an inbound final TCP ACK (stateful or SYN-cookie) into the server table (passive adoption).
+  (def os-net-ds-srv-on-ack ((ds DualStackState) (listen-id i64) (auth tsrv/SrvAcceptAuth)
+                             (src-ip str) (src-port i64) (seg-seq i64) (seg-ack i64)
+                             (peer-zone i64) (peer-fam-bit i64) (now-ms i64))
+    -> (pair DualStackState tsrv/TcpSrvStepOut)
+    (let ((out (tsrv/os-net-tcp-srv-on-ack
+                 (dualstackstate-tcp-srv ds) listen-id auth src-ip src-port seg-seq
+                 seg-ack peer-zone peer-fam-bit now-ms)))
+      (cons (ds-with-srv ds (tsrv/tcpsrvstepout-table out)) out)))
+
+  ;; Feed an inbound synchronized TCP segment into an accepted native server connection.
+  (def os-net-ds-srv-on-seg ((ds DualStackState) (tcp-id i64) (live tsrv/SrvLiveAuth)
+                             (seg tcp/TcpSegment) (now-ms i64)) -> (pair DualStackState tsrv/TcpSrvStepOut)
+    (let ((out (tsrv/os-net-tcp-srv-on-seg (dualstackstate-tcp-srv ds) tcp-id live seg now-ms)))
+      (cons (ds-with-srv ds (tsrv/tcpsrvstepout-table out)) out)))
+
+  ;; Release consumed RX bytes on an accepted native server connection, reopen rcv-wnd,
+  ;; and emit a window-update ACK gated by os-net-tcp-srv-tx-ok.
+  (def os-net-ds-srv-rx-consume ((ds DualStackState) (conn-id i64) (nbytes i64)
+                                 (live tsrv/SrvLiveAuth) (now-ms i64))
+    -> (pair DualStackState tsrv/TcpSrvStepOut)
+    (let ((out (tsrv/os-net-tcp-srv-rx-consume
+                 (dualstackstate-tcp-srv ds) conn-id nbytes live now-ms)))
+      (cons (ds-with-srv ds (tsrv/tcpsrvstepout-table out)) out)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. Live TCP Loopback Wiring (SINK-NET-LOOPBACK = 8, Section 2.2)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Private non-acyclic worker for os-net-ds-loopback-connect (1 uncloned copy at -O2).
+  (def- ds-loopback-connect-impl ((ds DualStackState) (conn-id i64) (client-dom i64)
+                                  (server-dom i64) (client-rec-id i64) (server-rec-id i64)
+                                  (client-gen i64) (server-gen i64) (listen-gen i64)
+                                  (family-bit i64) (port i64) (client-slot i64)
+                                  (server-slot i64) (client-lease i64) (server-lease i64)
+                                  (sample-ms i64)) -> (pair DualStackState lb/LoopbackPubResult)
+    (if (fx< (len (dualstackstate-gw-v4 ds)) 0)
+      (ds-loopback-connect-impl ds conn-id client-dom server-dom client-rec-id server-rec-id
+                                client-gen server-gen listen-gen family-bit port client-slot
+                                server-slot client-lease server-lease sample-ms)
+      (let* ((st (dualstackstate-broker ds))
+             (reg0 (dualstackstate-loopback ds))
+             (cp (get-or (cs/netbrokerstate-principals st) client-dom nil)))
+        (if (null cp)
+          (ds-lb-fail ds "ERR_PRINCIPAL" st reg0)
+          (match (lb/loopback-open-queue reg0 conn-id client-dom server-dom client-rec-id server-rec-id
+                                         client-gen server-gen listen-gen family-bit port)
+            ((res/Err ec) (ds-lb-fail ds ec st reg0))
+            ((res/Ok reg1)
+             (let* ((fl (lb/make-provfloor (cs/netprincipal-hwm-cls cp) (cs/netprincipal-foreign-hwm cp)
+                                           (cs/netprincipal-sinks-ceil cp) client-dom))
+                    (ev (lb/make-loopbackevent (lb/LB-CLASS-ADMISSION) client-dom server-dom
+                                               client-rec-id server-rec-id client-gen server-gen
+                                               t "" fl)))
+               (match (lb/loopback-enqueue reg1 conn-id ev)
+                 ((res/Err ec) (ds-lb-fail ds ec st reg1))
+                 ((res/Ok reg2)
+                  (let ((pr (lb/loopback-publish-event st reg2 conn-id sample-ms client-slot server-slot
+                                                       client-lease server-lease t t)))
+                    (cons (ds-with-broker-lb ds (lb/loopbackpubresult-state pr)
+                                             (lb/loopbackpubresult-registry pr))
+                          pr)))))))))))
+
+  ;; Open a live TCP loopback queue and publish its initial ADMISSION event under provenance join.
+  (def os-net-ds-loopback-connect ((ds DualStackState) (conn-id i64) (client-dom i64)
+                                   (server-dom i64) (client-rec-id i64) (server-rec-id i64)
+                                   (client-gen i64) (server-gen i64) (listen-gen i64)
+                                   (family-bit i64) (port i64) (client-slot i64)
+                                   (server-slot i64) (client-lease i64) (server-lease i64)
+                                   (sample-ms i64)) -> (pair DualStackState lb/LoopbackPubResult)
+    (ds-loopback-connect-impl ds conn-id client-dom server-dom client-rec-id server-rec-id
+                              client-gen server-gen listen-gen family-bit port client-slot
+                              server-slot client-lease server-lease sample-ms))
+
+  ;; Private non-acyclic worker for os-net-ds-loopback-send (1 uncloned copy at -O2).
+  (def- ds-loopback-send-impl ((ds DualStackState) (conn-id i64) (ev-class i64)
+                               (src-dom i64) (dst-dom i64) (src-rec-id i64) (dst-rec-id i64)
+                               (src-gen i64) (dst-gen i64) (is-dst-lsn bool) (payload str)
+                               (src-slot i64) (dst-slot i64) (src-lease i64) (dst-lease i64)
+                               (sample-ms i64)) -> (pair DualStackState lb/LoopbackPubResult)
+    (if (fx< (len payload) 0)
+      (ds-loopback-send-impl ds conn-id ev-class src-dom dst-dom src-rec-id dst-rec-id
+                             src-gen dst-gen is-dst-lsn payload src-slot dst-slot src-lease dst-lease sample-ms)
+      (let* ((st (dualstackstate-broker ds))
+             (reg0 (dualstackstate-loopback ds))
+             (sp (get-or (cs/netbrokerstate-principals st) src-dom nil)))
+        (if (null sp)
+          (ds-lb-fail ds "ERR_PRINCIPAL" st reg0)
+          (let* ((fl (lb/make-provfloor (cs/netprincipal-hwm-cls sp) (cs/netprincipal-foreign-hwm sp)
+                                        (cs/netprincipal-sinks-ceil sp) src-dom))
+                 (ev (lb/make-loopbackevent ev-class src-dom dst-dom src-rec-id dst-rec-id
+                                            src-gen dst-gen is-dst-lsn payload fl))
+                 (pr (lb/loopback-enqueue-and-publish st reg0 conn-id ev sample-ms src-slot dst-slot
+                                                      src-lease dst-lease t t))
+                 (st1 (lb/loopbackpubresult-state pr))
+                 (reg1 (lb/loopbackpubresult-registry pr)))
+            (cons (if (and (eq st1 st) (eq reg1 reg0)) ds (ds-with-broker-lb ds st1 reg1)) pr))))))
+
+  ;; Enqueue and publish one live TCP loopback event (CTRL-ACK, DATA, TERMINAL, or DATA-FIN).
+  (def os-net-ds-loopback-send ((ds DualStackState) (conn-id i64) (ev-class i64)
+                                (src-dom i64) (dst-dom i64) (src-rec-id i64) (dst-rec-id i64)
+                                (src-gen i64) (dst-gen i64) (is-dst-lsn bool) (payload str)
+                                (src-slot i64) (dst-slot i64) (src-lease i64) (dst-lease i64)
+                                (sample-ms i64)) -> (pair DualStackState lb/LoopbackPubResult)
+    (ds-loopback-send-impl ds conn-id ev-class src-dom dst-dom src-rec-id dst-rec-id
+                           src-gen dst-gen is-dst-lsn payload src-slot dst-slot src-lease dst-lease sample-ms)))

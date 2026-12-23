@@ -133,8 +133,7 @@ theorem upd_same {β : Type} (f : Nat → β) (k : Nat) (v : β) : upd f k v k =
   simp [upd]
 
 theorem upd_other {β : Type} (f : Nat → β) (k j : Nat) (v : β) (h : j ≠ k) :
-    upd f k v j = f j := by
-  simp [upd, h]
+    upd f k v j = f j := by simp_all [upd]
 
 /-- `voters-has`, `lib/acr_raft_store.aln:80`. -/
 def vHas : List Nat → Nat → Bool
@@ -157,8 +156,7 @@ theorem vHas_iff (vs : List Nat) (nid : Nat) : vHas vs nid = true ↔ nid ∈ vs
   | cons v vs ih =>
     by_cases h : v = nid
     · subst h; simp [vHas]
-    · simp [vHas, h, ih]
-      intro h'; exact absurd h'.symm h
+    . simp [vHas, h, ih]; intro h'; exact absurd h'.symm h
 
 theorem mem_vAdd (vs : List Nat) (x y : Nat) : y ∈ vAdd vs x ↔ y = x ∨ y ∈ vs := by
   induction vs with
@@ -168,8 +166,7 @@ theorem mem_vAdd (vs : List Nat) (x y : Nat) : y ∈ vAdd vs x ↔ y = x ∨ y �
     · subst h1; simp [vAdd]
     · by_cases h2 : x < v
       · simp [vAdd, h1, h2]
-      · simp [vAdd, h1, h2, ih]
-        constructor
+      . simp [vAdd, h1, h2, ih]; constructor
         · intro hm; rcases hm with hm | hm | hm
           · exact Or.inr (Or.inl hm)
           · exact Or.inl hm
@@ -196,14 +193,11 @@ theorem mem_vRem (vs : List Nat) (x y : Nat) (hnd : vs.Nodup) :
   | nil => simp [vRem]
   | cons v vs ih =>
     have hv : v ∉ vs := (List.nodup_cons.mp hnd).1
-    have hnd' : vs.Nodup := (List.nodup_cons.mp hnd).2
-    by_cases h1 : v = x
-    · subst h1; simp [vRem]
-      constructor
+    have hnd' : vs.Nodup := (List.nodup_cons.mp hnd).2; by_cases h1 : v = x
+    . subst h1; simp [vRem]; constructor
       · intro hm; exact ⟨fun h => hv (h ▸ hm), Or.inr hm⟩
       · intro hm; exact hm.2.resolve_left hm.1
-    · simp [vRem, h1, ih hnd']
-      constructor
+    . simp [vRem, h1, ih hnd']; constructor
       · intro hm; rcases hm with hm | hm
         · subst hm; exact ⟨h1, Or.inl rfl⟩
         · exact ⟨hm.1, Or.inr hm.2⟩
@@ -219,9 +213,7 @@ theorem length_vRem (vs : List Nat) (x : Nat) (hx : x ∈ vs) :
     by_cases h1 : v = x
     · simp [vRem, h1]
     · have hx' : x ∈ vs := by
-        rcases List.mem_cons.mp hx with h | h
-        · exact absurd h.symm h1
-        · exact h
+        rcases List.mem_cons.mp hx with h | h <;> omega
       simp [vRem, h1, ih hx']
 
 theorem nodup_vAdd (vs : List Nat) (x : Nat) (hnd : vs.Nodup) (hx : x ∉ vs) :
@@ -230,15 +222,10 @@ theorem nodup_vAdd (vs : List Nat) (x : Nat) (hnd : vs.Nodup) (hx : x ∉ vs) :
   | nil => simp [vAdd]
   | cons v vs ih =>
     have hv : v ∉ vs := (List.nodup_cons.mp hnd).1
-    have hnd' : vs.Nodup := (List.nodup_cons.mp hnd).2
-    by_cases h1 : v = x
+    have hnd' : vs.Nodup := (List.nodup_cons.mp hnd).2; by_cases h1 : v = x
     · simp [vAdd, h1]; subst h1; exact ⟨hv, hnd'⟩
     · by_cases h2 : x < v
-      · simp only [vAdd, h1, h2, ↓reduceIte]
-        refine List.nodup_cons.mpr ⟨?_, hnd⟩
-        intro hm; rcases List.mem_cons.mp hm with h | h
-        · exact h1 h.symm
-        · exact hx (List.mem_cons_of_mem v h)
+      . simp only [vAdd, h1, h2, reduceIte]; simp_all
       · simp only [vAdd, h1, h2, ↓reduceIte]
         refine List.nodup_cons.mpr ⟨?_, ih hnd' (fun h => hx (List.mem_cons_of_mem v h))⟩
         intro hm; rcases (mem_vAdd vs x v).mp hm with h | h
@@ -454,8 +441,7 @@ def recoverWal (F : Fmt) (d : Bytes) (acc0 : ReplayAcc) : Outcome :=
 
 /-! ### Byte-level lemmas -/
 
-theorem rd_append_left (a b : Bytes) (i : Nat) (h : i < a.length) : rd (a ++ b) i = rd a i := by
-  simp [rd, List.getD_eq_getElem?_getD, List.getElem?_append_left h]
+theorem rd_append_left (a b : Bytes) (i : Nat) (h : i < a.length) : rd (a ++ b) i = rd a i := by grind [rd]
 
 theorem rd_append_right (a b : Bytes) (i : Nat) : rd (a ++ b) (a.length + i) = rd b i := by
   simp only [rd, List.getD_eq_getElem?_getD, List.getElem?_append_right (Nat.le_add_right _ _),
@@ -465,13 +451,10 @@ theorem dec32_append_right (a b : Bytes) (o : Nat) : dec32 (a ++ b) (a.length + 
   simp only [dec32, Nat.add_assoc, rd_append_right]
 
 theorem dec32_u32be (v : Nat) (b : Bytes) (h : v < 4294967296) : dec32 (u32be v ++ b) 0 = v := by
-  simp [dec32, u32be, rd]
-  omega
+  simp [dec32, rd, u32be] <;> omega
 
 theorem slice_append_right (a b : Bytes) (i j : Nat) :
-    slice (a ++ b) (a.length + i) (a.length + j) = slice b i j := by
-  simp only [slice, Nat.add_sub_add_left]
-  rw [List.drop_append, List.drop_eq_nil_of_le (by omega), List.nil_append, Nat.add_sub_cancel_left]
+    slice (a ++ b) (a.length + i) (a.length + j) = slice b i j := by simp only [slice, Nat.add_sub_add_left] <;> simp
 
 theorem slice_zero_append (a b : Bytes) : slice (a ++ b) 0 a.length = a := by
   simp [slice]
@@ -484,8 +467,7 @@ open RaftWalMembershipSafety
 theorem u32be_length (v : Nat) : (u32be v).length = 4 := rfl
 
 theorem frameBytes_length (F : Fmt) (prev : Nat) (r : Rec) :
-    (frameBytes F prev r).length = 8 + (F.enc r).length := by
-  simp [frameBytes, u32be]; omega
+    (frameBytes F prev r).length = 8 + (F.enc r).length := by simp [frameBytes, u32be] <;> omega
 
 /-- Reading the header and body of a well-formed frame at offset `pre.length`. -/
 theorem frame_fields (F : Fmt) (hF : F.Lawful) (r : Rec) (hs : F.Small r) (pre post : Bytes)
@@ -500,21 +482,14 @@ theorem frame_fields (F : Fmt) (hF : F.Lawful) (r : Rec) (hs : F.Small r) (pre p
     have := hs.2; simp [maxRec] at this; omega
   have hc := hF.crc_lt (tagRwlf ++ u32be prev ++ u32be (F.enc r).length ++ F.enc r)
   refine ⟨?_, ?_, ?_, ?_⟩
-  · have := dec32_append_right pre (frameBytes F prev r ++ post) 0
-    simp only [Nat.add_zero] at this
-    rw [this]; simp only [frameBytes, List.append_assoc]
-    exact dec32_u32be _ _ hL
-  · rw [dec32_append_right]
-    simp only [frameBytes, List.append_assoc]
+  . have := dec32_append_right pre (frameBytes F prev r ++ post) 0; simp only [Nat.add_zero] at this
+    rw [this]; simp only [frameBytes, List.append_assoc]; exact dec32_u32be _ _ hL
+  . rw [dec32_append_right]; simp only [frameBytes, List.append_assoc]
     have := dec32_append_right (u32be (F.enc r).length)
       (u32be (frameCrc F prev r) ++ (F.enc r ++ post)) 0
-    simp only [u32be_length, Nat.add_zero] at this
-    rw [this]; exact dec32_u32be _ _ hc
-  · have := slice_append_right pre (frameBytes F prev r ++ post) 0 4
-    simp only [Nat.add_zero] at this
-    rw [this]; simp [slice, frameBytes, u32be]
+    simp only [u32be_length, Nat.add_zero] at this; rw [this]; exact dec32_u32be _ _ hc
+  . have := slice_append_right pre (frameBytes F prev r ++ post) 0 4; trivial
   · have := slice_append_right pre (frameBytes F prev r ++ post) 8 (8 + (F.enc r).length)
-    rw [Nat.add_assoc, this]
     simp [slice, frameBytes, u32be]
 
 /-- One replay step over a well-formed, correctly chained frame applies its record. -/
@@ -527,9 +502,7 @@ theorem replay_frame (F : Fmt) (hF : F.Lawful) (r : Rec) (hs : F.Small r) (pre p
   rw [← hd] at h1 h2 h3 h4
   have hlen : d.length = pre.length + 8 + (F.enc r).length + post.length := by
     rw [hd]; simp [frameBytes_length]; omega
-  have hs1 := hs.1
-  have hs2 := hs.2
-  simp only [replay, h1, h2, h3, h4]
+  have hs1 := hs.1; have hs2 := hs.2; simp only [replay, h1, h2, h3, h4]
   have e1 : (pre.length = d.length) = False := by
     apply propext; constructor
     · intro h; omega
@@ -559,11 +532,9 @@ theorem chainBytes_length_ge (F : Fmt) (rs : List Rec) (hs : ∀ r ∈ rs, F.Sma
   induction rs with
   | nil => intro prev; simp [chainBytes]
   | cons r rs ih =>
-    intro prev
-    have h1 := (hs r (List.mem_cons_self ..)).1
+    intro prev; have h1 := (hs r (List.mem_cons_self ..)).1
     have h2 := ih (fun x hx => hs x (List.mem_cons_of_mem r hx)) (frameCrc F prev r)
-    simp only [chainBytes, List.length_append, frameBytes_length, List.length_cons]
-    omega
+    simp only [chainBytes, List.length_append, frameBytes_length, List.length_cons] <;> omega
 
 /-- Replaying a whole chain of well-formed frames applies every record in order and ends on the
 writer's chain CRC. -/
@@ -576,8 +547,7 @@ theorem replay_chain (F : Fmt) (hF : F.Lawful) (rs : List Rec) (hs : ∀ r ∈ r
   induction rs with
   | nil => intro pre post prev f acc d _; simp [chainBytes, chainEnd]
   | cons r rs ih =>
-    intro pre post prev f acc d hd
-    have hr := hs r (List.mem_cons_self ..)
+    intro pre post prev f acc d hd; have hr := hs r (List.mem_cons_self ..)
     have hrest : ∀ x ∈ rs, F.Small x := fun x hx => hs x (List.mem_cons_of_mem r hx)
     have hd1 : d = pre ++ (frameBytes F prev r ++ (chainBytes F (frameCrc F prev r) rs ++ post)) := by
       rw [hd]; simp [chainBytes, List.append_assoc]
@@ -591,17 +561,12 @@ theorem replay_chain (F : Fmt) (hF : F.Lawful) (rs : List Rec) (hs : ∀ r ∈ r
     rw [hl] at ih'
     have e : f + (r :: rs).length = f + rs.length + 1 := by simp; omega
     rw [e, step, ih']
-    simp only [chainBytes, chainEnd, List.foldl, List.length_append, frameBytes_length]
-    congr 1
+    simp only [chainBytes, chainEnd, List.foldl, List.length_append, frameBytes_length]; congr 1
     omega
 
 theorem header_facts (X : Bytes) :
     slice (walHeader ++ X) 0 4 = magicRwl2 ∧ dec32 (walHeader ++ X) 4 = 2 ∧
-      (walHeader ++ X).length = 8 + X.length := by
-  refine ⟨?_, ?_, ?_⟩
-  · simp [walHeader, magicRwl2, u32be, slice]
-  · simp [walHeader, magicRwl2, u32be, dec32, rd]
-  · simp [walHeader, magicRwl2, u32be]; omega
+      (walHeader ++ X).length = 8 + X.length := by simp [dec32, magicRwl2, rd, slice, u32be, walHeader] <;> omega
 
 /-- **Durable round trip.** Recovering `wal.bin = header ++ chain` replays every record exactly,
 reports no torn tail, and returns the writer's chain CRC (the `crcs` entry kept by the store). -/
@@ -615,12 +580,10 @@ theorem recoverWal_chain (F : Fmt) (hF : F.Lawful) (rs : List Rec) (hs : ∀ r �
   have hrc := replay_chain F hF rs hs walHeader [] walInitCrc
     ((walHeader ++ chainBytes F walInitCrc rs).length + 1 - rs.length) acc0
     (walHeader ++ chainBytes F walInitCrc rs) (by simp)
-  have hwl : walHeader.length = 8 := rfl
-  rw [hwl] at hrc
+  have hwl : walHeader.length = 8 := rfl; rw [hwl] at hrc
   have e : (walHeader ++ chainBytes F walInitCrc rs).length + 1 - rs.length + rs.length =
       (walHeader ++ chainBytes F walInitCrc rs).length + 1 := by omega
-  rw [e] at hrc
-  unfold recoverWal
+  rw [e] at hrc; unfold recoverWal
   have c1 : ((walHeader ++ chainBytes F walInitCrc rs).length = 0) = False := by
     apply propext; constructor
     · intro h; omega
@@ -629,12 +592,10 @@ theorem recoverWal_chain (F : Fmt) (hF : F.Lawful) (rs : List Rec) (hs : ∀ r �
     apply propext; constructor
     · intro h; omega
     · intro h; exact h.elim
-  simp only [c1, c2, h1, h2, ne_eq, not_true_eq_false, or_self, ↓reduceIte]
-  rw [hrc]
+  simp only [c1, c2, h1, h2, ne_eq, not_true_eq_false, or_self, reduceIte]; rw [hrc]
   have e2 : (walHeader ++ chainBytes F walInitCrc rs).length + 1 - rs.length =
       ((walHeader ++ chainBytes F walInitCrc rs).length - rs.length) + 1 := by omega
-  rw [e2]
-  simp only [replay]
+  rw [e2]; simp only [replay]
   have c3 : (8 + (chainBytes F walInitCrc rs).length = (walHeader ++ chainBytes F walInitCrc rs).length)
       = True := by
     apply propext; constructor
@@ -670,35 +631,26 @@ theorem restart_append_continues (F : Fmt) (hF : F.Lawful) (rs rs2 : List Rec)
           (chainBytes F (chainEnd F walInitCrc rs) rs2).length) false
         (chainEnd F (chainEnd F walInitCrc rs) rs2) := by
   have hall : ∀ r ∈ rs ++ rs2, F.Small r := by
-    intro r hr; rcases List.mem_append.mp hr with h | h
-    · exact hs r h
-    · exact hs2 r h
+    intro r hr; rcases List.mem_append.mp hr with h | h <;> simp_all
   have := recoverWal_chain F hF (rs ++ rs2) hall acc0
-  rw [chainBytes_append, chainEnd_append] at this
-  rw [List.append_assoc, this]
+  rw [chainBytes_append, chainEnd_append] at this; rw [List.append_assoc, this]
   simp [Nat.add_assoc]
 
 theorem rd_frame_head (F : Fmt) (r : Rec) (pre post : Bytes) (prev : Nat) :
     rd (pre ++ (frameBytes F prev r ++ post)) pre.length = (F.enc r).length / 16777216 % 256 := by
-  have := rd_append_right pre (frameBytes F prev r ++ post) 0
-  simp only [Nat.add_zero] at this
-  rw [this]; simp [rd, frameBytes, u32be]
+  simp [frameBytes, rd, u32be]
 
 /-- A genuine frame passes the `frame-header-plausible-p` pre-filter. -/
 theorem plausible_frame (F : Fmt) (hF : F.Lawful) (r : Rec) (hs : F.Small r) (pre post : Bytes)
     (prev : Nat) (d : Bytes) (hd : d = pre ++ (frameBytes F prev r ++ post)) :
     plausible F d pre.length d.length = true := by
   obtain ⟨h1, -, -, h4⟩ := frame_fields F hF r hs pre post prev
-  have h0 := rd_frame_head F r pre post prev
-  rw [← hd] at h0 h1 h4
+  have h0 := rd_frame_head F r pre post prev; rw [<- hd] at h0 h1 h4
   have hlen : d.length = pre.length + 8 + (F.enc r).length + post.length := by
     rw [hd]; simp [frameBytes_length]; omega
-  have hs1 := hs.1
-  have hs2 := hs.2
-  simp only [maxRec] at hs2
+  have hs1 := hs.1; have hs2 := hs.2; simp only [maxRec] at hs2
   simp only [plausible, h0, h1, h4, hF.plaus_enc, Bool.and_true, Bool.and_eq_true, decide_eq_true_eq,
-    maxRec]
-  omega
+    maxRec] <;> omega
 
 /-- A genuine chain that runs to end of file is never reported `'miss` by `valid-frame-chain-p`. -/
 theorem chainScan_genuine (F : Fmt) (hF : F.Lawful) (rs : List Rec) (hs : ∀ r ∈ rs, F.Small r) :
@@ -712,18 +664,15 @@ theorem chainScan_genuine (F : Fmt) (hF : F.Lawful) (rs : List Rec) (hs : ∀ r 
     | zero => simp at hf
     | succ f =>
       have : pre.length = d.length := by rw [hd]; simp [chainBytes]
-      simp at hfr
-      simp [chainScan, this, hfr]
+      simp at hfr; simp [chainScan, this, hfr]
   | cons r rs ih =>
-    intro pre prev frames budget fuel d hd hf hfr
-    have hr := hs r (List.mem_cons_self ..)
+    intro pre prev frames budget fuel d hd hf hfr; have hr := hs r (List.mem_cons_self ..)
     have hrest : ∀ x ∈ rs, F.Small x := fun x hx => hs x (List.mem_cons_of_mem r hx)
     have hd1 : d = pre ++ (frameBytes F prev r ++ (chainBytes F (frameCrc F prev r) rs ++ [])) := by
       rw [hd]; simp [chainBytes]
     obtain ⟨h1, h2, h3, h4⟩ := frame_fields F hF r hr pre (chainBytes F (frameCrc F prev r) rs ++ [])
       prev
-    rw [← hd1] at h1 h2 h3 h4
-    have hp := plausible_frame F hF r hr pre _ prev d hd1
+    rw [<- hd1] at h1 h2 h3 h4; have hp := plausible_frame F hF r hr pre _ prev d hd1
     have hlen : d.length = pre.length + 8 + (F.enc r).length +
         (chainBytes F (frameCrc F prev r) rs).length := by
       rw [hd1]; simp [frameBytes_length]; omega
@@ -747,8 +696,7 @@ theorem chainScan_genuine (F : Fmt) (hF : F.Lawful) (rs : List Rec) (hs : ∀ r 
           (budget - (F.enc r).length) f d hd2 (by simp at hf; omega) (by omega)
         have hl : (pre ++ frameBytes F prev r).length = pre.length + 8 + (F.enc r).length := by
           simp [frameBytes_length]; omega
-        rw [hl] at this
-        exact this
+        rw [hl] at this; exact this
 
 /-- A genuine chain from frame boundary `p` to end of file, chained from `prev`. -/
 def GenuineAt (F : Fmt) (d : Bytes) (p prev : Nat) : Prop :=
@@ -766,8 +714,7 @@ theorem scanLoop_not_miss (F : Fmt) (hF : F.Lawful) (d : Bytes) (p prev : Nat)
     cases rs with
     | nil => exact absurd rfl hne
     | cons r rs =>
-      have := chainBytes_length_ge F (r :: rs) hs prev
-      rw [hd]; simp at this; simp; omega
+      have := chainBytes_length_ge F (r :: rs) hs prev; rw [hd]; simp at this; simp; omega
   have hlen9 := chainBytes_length_ge F rs hs prev
   have hdl : d.length = pre.length + (chainBytes F prev rs).length := by rw [hd]; simp
   intro steps
@@ -779,8 +726,7 @@ theorem scanLoop_not_miss (F : Fmt) (hF : F.Lawful) (d : Bytes) (p prev : Nat)
       apply propext; constructor
       · intro h; omega
       · intro h; exact h.elim
-    simp only [scanLoop, c1, ↓reduceIte]
-    by_cases hcb : cb = 0
+    simp only [scanLoop, c1, reduceIte]; by_cases hcb : cb = 0
     · simp [hcb]
     · simp only [hcb, ↓reduceIte]
       have hplaus_p : plausible F d p d.length = true := by
@@ -789,8 +735,7 @@ theorem scanLoop_not_miss (F : Fmt) (hF : F.Lawful) (d : Bytes) (p prev : Nat)
         | cons r rs' =>
           have hd' : d = pre ++ (frameBytes F prev r ++ (chainBytes F (frameCrc F prev r) rs' ++ [])) := by
             rw [hd]; simp [chainBytes]
-          rw [← hpre]
-          exact plausible_frame F hF r (hs r (List.mem_cons_self ..)) pre _ prev d hd'
+          rw [<- hpre]; exact plausible_frame F hF r (hs r (List.mem_cons_self ..)) pre _ prev d hd'
       by_cases hpl : plausible F d pos d.length = false
       · simp only [hpl, ↓reduceIte]
         have hlt : pos ≠ p := by
@@ -803,15 +748,13 @@ theorem scanLoop_not_miss (F : Fmt) (hF : F.Lawful) (d : Bytes) (p prev : Nat)
           | found => simp
           | exhausted => simp
           | miss =>
-            simp only
-            by_cases hpp : pos = p
+            simp only; by_cases hpp : pos = p
             · exfalso
               have g := chainScan_genuine F hF rs hs pre prev 0 cb (d.length + 1) d hd (by omega)
                 (by cases rs with
                     | nil => exact absurd rfl hne
                     | cons _ _ => simp)
-              rw [hpre, ← hpp, hcs] at g
-              exact g rfl
+              rw [hpre, <- hpp, hcs] at g; exact g rfl
             · exact ih (pos + 1) cb' (by omega) (by omega)
 
 end Rwl2WalRecovery
@@ -820,16 +763,14 @@ namespace Rwl2WalRecovery
 open RaftWalMembershipSafety
 
 theorem scanLoop_short (F : Fmt) (d : Bytes) (n steps pos prev cb : Nat) (h : n < pos + 9) :
-    scanLoop F d n steps pos prev cb = .miss := by
-  cases steps <;> simp [scanLoop, h]
+    scanLoop F d n steps pos prev cb = .miss := by unfold scanLoop; split <;> simp_all
 
 /-- `classify-tail-scan` either truncates back to the frame start with the prefix state, or fails
 closed; it never yields any other state. -/
 theorem classify_cases (F : Fmt) (d : Bytes) (n off rcrc prev : Nat) (acc : ReplayAcc) (e : WalErr) :
     classify F d n off rcrc prev acc e = .ok acc off true prev ∨
       (classify F d n off rcrc prev acc e).isErr = true := by
-  unfold classify
-  cases hasValidAfter F d n (off + 1) rcrc <;> simp [Outcome.isErr]
+  unfold Outcome.isErr classify hasValidAfter; split <;> simp_all
 
 /-- `classify-tail-scan` fails closed whenever a genuine chained suffix follows the bad frame. -/
 theorem classify_err_of_genuine (F : Fmt) (hF : F.Lawful) (d : Bytes) (off rcrc prev p : Nat)
@@ -856,20 +797,17 @@ theorem recoverWal_reach (F : Fmt) (hF : F.Lawful) (rs : List Rec) (hs : ∀ r �
   have hd : walHeader ++ chainBytes F walInitCrc rs ++ T =
       walHeader ++ (chainBytes F walInitCrc rs ++ T) := by simp
   obtain ⟨h1, h2, h3⟩ := header_facts (chainBytes F walInitCrc rs ++ T)
-  rw [← hd] at h1 h2 h3
-  have hge := chainBytes_length_ge F rs hs walInitCrc
+  rw [<- hd] at h1 h2 h3; have hge := chainBytes_length_ge F rs hs walInitCrc
   have hl : (chainBytes F walInitCrc rs ++ T).length = (chainBytes F walInitCrc rs).length + T.length :=
     by simp
   refine ⟨(walHeader ++ chainBytes F walInitCrc rs ++ T).length - rs.length, ?_⟩
   have hrc := replay_chain F hF rs hs walHeader T walInitCrc
     ((walHeader ++ chainBytes F walInitCrc rs ++ T).length - rs.length + 1) acc0
     (walHeader ++ chainBytes F walInitCrc rs ++ T) hd
-  have hwl : walHeader.length = 8 := rfl
-  rw [hwl] at hrc
+  have hwl : walHeader.length = 8 := rfl; rw [hwl] at hrc
   have e : (walHeader ++ chainBytes F walInitCrc rs ++ T).length - rs.length + 1 + rs.length =
       (walHeader ++ chainBytes F walInitCrc rs ++ T).length + 1 := by omega
-  rw [e] at hrc
-  unfold recoverWal
+  rw [e] at hrc; unfold recoverWal
   have c1 : ((walHeader ++ chainBytes F walInitCrc rs ++ T).length = 0) = False := by
     apply propext; constructor
     · intro h; omega
@@ -878,8 +816,7 @@ theorem recoverWal_reach (F : Fmt) (hF : F.Lawful) (rs : List Rec) (hs : ∀ r �
     apply propext; constructor
     · intro h; omega
     · intro h; exact h.elim
-  simp only [c1, c2, h1, h2, ne_eq, not_true_eq_false, or_self, ↓reduceIte]
-  exact hrc
+  simp only [c1, c2, h1, h2, ne_eq, not_true_eq_false, or_self, reduceIte]; exact hrc
 
 /-- The replay step at the start of a torn frame: an incomplete header is a torn tail, otherwise
 the intact length field points past EOF and the frame goes to `classify-tail-scan`. -/
@@ -914,10 +851,8 @@ theorem torn_step (F : Fmt) (rs : List Rec) (r : Rec) (hr : F.Small r) (t k : Na
     apply propext; constructor
     · intro h; omega
     · intro h; exact h.elim
-  simp only [c1, ↓reduceIte]
-  by_cases h8 : t < 8
-  · have : d.length < off + 8 := by omega
-    simp [h8, this]
+  simp only [c1, reduceIte]; by_cases h8 : t < 8
+  . simp_all
   · have h8' : ¬ d.length < off + 8 := by omega
     simp only [h8, h8', ↓reduceIte]
     have hL : dec32 d off = (F.enc r).length := by
@@ -929,10 +864,7 @@ theorem torn_step (F : Fmt) (rs : List Rec) (r : Rec) (hr : F.Small r) (t k : Na
       rw [← hD, ← hpre, hT]
       have := dec32_append_right (walHeader ++ chainBytes F walInitCrc rs)
         (u32be (F.enc r).length ++ (u32be (frameCrc F c r) ++ F.enc r).take (t - 4)) 0
-      simp only [Nat.add_zero] at this
-      simp only [List.append_assoc] at this ⊢
-      rw [this]
-      have hl := hr.2; simp only [maxRec] at hl
+      simp only [Nat.add_zero] at this; rw [this]; have hl := hr.2; simp only [maxRec] at hl
       exact dec32_u32be _ _ (by omega)
     have c2 : (dec32 d off = 0 ∨ maxRec < dec32 d off ∨ d.length < off + 8 + dec32 d off) = True := by
       apply propext; constructor
@@ -955,11 +887,9 @@ theorem torn_tail_prefix_or_fail_closed (F : Fmt) (hF : F.Lawful) (rs : List Rec
         (frameBytes F (chainEnd F walInitCrc rs) r).take t) acc0).isErr = true := by
   obtain ⟨k, hk⟩ := recoverWal_reach F hF rs hs
     ((frameBytes F (chainEnd F walInitCrc rs) r).take t) acc0
-  rw [hk, torn_step F rs r hr t k ht0 ht]
-  by_cases h8 : t < 8
+  rw [hk, torn_step F rs r hr t k ht0 ht]; by_cases h8 : t < 8
   · simp [h8]
-  · simp only [h8, ↓reduceIte]
-    exact classify_cases F _ _ _ _ _ _ _
+  . simp only [h8, reduceIte]; exact classify_cases F _ _ _ _ _ _ _
 
 /-- **Torn tail: unconditional exact recovery for short tails.** With at most 9 torn bytes (an
 incomplete 8-byte header, or a header plus one body byte) recovery always truncates to exactly the
@@ -973,13 +903,11 @@ theorem torn_tail_short_exact (F : Fmt) (hF : F.Lawful) (rs : List Rec)
         (chainEnd F walInitCrc rs) := by
   obtain ⟨k, hk⟩ := recoverWal_reach F hF rs hs
     ((frameBytes F (chainEnd F walInitCrc rs) r).take t) acc0
-  rw [hk, torn_step F rs r hr t k ht0 ht]
-  by_cases h8 : t < 8
+  rw [hk, torn_step F rs r hr t k ht0 ht]; by_cases h8 : t < 8
   · simp [h8]
   · simp only [h8, ↓reduceIte]
     have hpre : (walHeader ++ chainBytes F walInitCrc rs).length =
         8 + (chainBytes F walInitCrc rs).length := by simp [walHeader, magicRwl2, u32be]; omega
-    have hfl := frameBytes_length F (chainEnd F walInitCrc rs) r
     have hdl : (walHeader ++ chainBytes F walInitCrc rs ++
         (frameBytes F (chainEnd F walInitCrc rs) r).take t).length =
         8 + (chainBytes F walInitCrc rs).length + t := by
@@ -992,8 +920,7 @@ end Rwl2WalRecovery
 namespace Rwl2WalRecovery
 open RaftWalMembershipSafety
 
-theorem drop_len_add (a b : Bytes) (i : Nat) : (a ++ b).drop (a.length + i) = b.drop i := by
-  rw [List.drop_append, List.drop_eq_nil_of_le (by omega), List.nil_append, Nat.add_sub_cancel_left]
+theorem drop_len_add (a b : Bytes) (i : Nat) : (a ++ b).drop (a.length + i) = b.drop i := by simp
 
 theorem rd_window (d : Bytes) (o i : Nat) (hi : i < 4) :
     rd d (o + i) = rd ((d.drop o).take 4) i := by
@@ -1004,11 +931,8 @@ theorem dec32_of_window (d : Bytes) (o v : Nat) (hw : (d.drop o).take 4 = u32be 
   have e : dec32 d o = dec32 ((d.drop o).take 4) 0 := by
     simp only [dec32]
     rw [← rd_window d o 0 (by omega), ← rd_window d o 1 (by omega), ← rd_window d o 2 (by omega),
-      ← rd_window d o 3 (by omega)]
-    simp
-  rw [e, hw]
-  have := dec32_u32be v [] hv
-  simpa using this
+      <- rd_window d o 3 (by omega)] <;> rfl
+  rw [e, hw]; have := dec32_u32be v [] hv; simpa using this
 
 /-- The CRC32C check or the body decoder catches a corrupted frame at `off`: whenever its length
 field is in range and the frame fits in the file, the chained CRC differs or the body is invalid.
@@ -1051,14 +975,11 @@ theorem mid_wal_corruption_fail_closed (F : Fmt) (hF : F.Lawful) (rs1 rs2 : List
   have hlen0 : dec32 d off = dec32 X 0 := by
     rw [← hD, ← hpre]
     have := dec32_append_right (walHeader ++ chainBytes F walInitCrc rs1) (X ++ chainBytes F c rs2) 0
-    simp only [Nat.add_zero] at this
-    rw [this]
-    simp only [dec32]
+    simp only [Nat.add_zero] at this; rw [this]; simp only [dec32]
     rw [rd_append_left X (chainBytes F c rs2) 0 (by omega), rd_append_left X (chainBytes F c rs2) 1 (by omega),
       rd_append_left X (chainBytes F c rs2) 2 (by omega), rd_append_left X (chainBytes F c rs2) 3 (by omega)]
   have hcrcw : (X.drop 4).take 4 = u32be c → dec32 d (off + 4) = c := by
-    intro hw
-    apply dec32_of_window _ _ _ _ hc
+    intro hw; apply dec32_of_window _ _ _ _ hc
     rw [← hD, ← hpre, drop_len_add, List.drop_append_of_le_length (by omega),
       List.take_append_of_le_length (by simp; omega)]
     exact hw
@@ -1079,31 +1000,26 @@ theorem mid_wal_corruption_fail_closed (F : Fmt) (hF : F.Lawful) (rs1 rs2 : List
     apply propext; constructor
     · intro h; omega
     · intro h; exact h.elim
-  simp only [c1, c2, ↓reduceIte]
-  split
+  simp only [c1, c2, reduceIte]; split
   · rename_i hbad
     rcases hfield with hw | ⟨hl1, hl2, hl3⟩
     · exact herr _ _ _ hw
     · exfalso; rw [hlen0] at hbad; omega
-  · rename_i hgood
-    rw [hlen0] at hgood
-    split
+  . rename_i hgood; rw [hlen0] at hgood; split
     · split
       · rename_i _ hend
         rcases hfield with hw | ⟨hl1, hl2, hl3⟩
         · exact herr _ _ _ hw
         · exfalso; rw [hlen0] at hend; omega
       · simp [Outcome.isErr]
-    · rename_i hcrc
-      split
+    . rename_i hcrc; split
       · split
         · rename_i _ _ hend
           rcases hfield with hw | ⟨hl1, hl2, hl3⟩
           · exact herr _ _ _ hw
           · exfalso; rw [hlen0] at hend; omega
         · simp [Outcome.isErr]
-      · rename_i r hdec
-        exfalso
+      . rename_i r hdec; exfalso
         have := hdet (by rw [hlen0]; omega) (by rw [hlen0]; omega) (by rw [hlen0]; omega)
         rcases this with h | h
         · exact h (Classical.byContradiction hcrc)
@@ -1127,20 +1043,16 @@ theorem forged_tail_never_applied (F : Fmt) (hF : F.Lawful) (rs1 : List Rec)
         (chainEnd F walInitCrc rs1) ∨
     (recoverWal F (walHeader ++ chainBytes F walInitCrc rs1 ++ X) acc0).isErr = true := by
   obtain ⟨k, hk⟩ := recoverWal_reach F hF rs1 hs1 X acc0
-  rw [hk]
-  generalize hD : walHeader ++ chainBytes F walInitCrc rs1 ++ X = d at *
+  rw [hk]; generalize hD : walHeader ++ chainBytes F walInitCrc rs1 ++ X = d at *
   have hpre : (walHeader ++ chainBytes F walInitCrc rs1).length =
       8 + (chainBytes F walInitCrc rs1).length := by simp [walHeader, magicRwl2, u32be]; omega
   generalize hoff : 8 + (chainBytes F walInitCrc rs1).length = off at *
-  generalize hc1 : chainEnd F walInitCrc rs1 = c1 at *
-  generalize hA : rs1.foldl applyRec acc0 = A
+  generalize hc1 : chainEnd F walInitCrc rs1 = c1 at *; generalize hA : rs1.foldl applyRec acc0 = A
   have hdl : d.length = off + X.length := by
     rw [← hD]; simp only [List.length_append]; rw [List.length_append] at hpre; omega
   have hlen0 : dec32 d off = dec32 X 0 := by
-    rw [← hD, ← hpre]
-    have := dec32_append_right (walHeader ++ chainBytes F walInitCrc rs1) X 0
-    simp only [Nat.add_zero] at this
-    exact this
+    rw [<- hD, <- hpre]; have := dec32_append_right (walHeader ++ chainBytes F walInitCrc rs1) X 0
+    simp only [Nat.add_zero] at this; exact this
   simp only [replay]
   have c1 : (off = d.length) = False := by
     apply propext; constructor
@@ -1158,14 +1070,11 @@ theorem forged_tail_never_applied (F : Fmt) (hF : F.Lawful) (rs1 : List Rec)
     apply propext; constructor
     · intro _; trivial
     · intro _; rw [hlen0]; omega
-  simp only [c1, c2, c3, c4, ↓reduceIte]
-  split
+  simp only [c1, c2, c3, c4, reduceIte]; split
   · exact classify_cases F _ _ _ _ _ _ _
-  · rename_i hcrc
-    split
+  . rename_i hcrc; split
     · exact classify_cases F _ _ _ _ _ _ _
-    · rename_i r hdec
-      exfalso
+    . rename_i r hdec; exfalso
       rcases hdet (by rw [hlen0]; omega) (by rw [hlen0]; omega) (by rw [hlen0]; omega) with h | h
       · exact h (Classical.byContradiction hcrc)
       · rw [h] at hdec; cases hdec
@@ -1189,9 +1098,7 @@ theorem bad_crc_tail_never_applied (F : Fmt) (hF : F.Lawful) (rs1 : List Rec)
     simp [u32be]; omega
   apply forged_tail_never_applied F hF rs1 hs1 _ acc0 (by rw [hX0, hXl]; omega)
     (by rw [hX0]; exact hr.1) (by rw [hX0]; exact hr.2)
-  intro _ _ _
-  left
-  generalize hP : walHeader ++ chainBytes F walInitCrc rs1 = P
+  intro _ _ _; left; generalize hP : walHeader ++ chainBytes F walInitCrc rs1 = P
   have hpre : P.length = 8 + (chainBytes F walInitCrc rs1).length := by
     rw [← hP]; simp [walHeader, magicRwl2, u32be]; omega
   rw [← hpre]
@@ -1202,8 +1109,7 @@ theorem bad_crc_tail_never_applied (F : Fmt) (hF : F.Lawful) (rs1 : List Rec)
   have hd4 : dec32 (P ++ (u32be (F.enc r).length ++ u32be w ++ F.enc r)) (P.length + 4) = w := by
     rw [dec32_append_right, List.append_assoc]
     have := dec32_append_right (u32be (F.enc r).length) (u32be w ++ F.enc r) 0
-    simp only [u32be_length, Nat.add_zero] at this
-    rw [this]; exact dec32_u32be _ _ hw
+    simp only [u32be_length, Nat.add_zero] at this; rw [this]; exact dec32_u32be _ _ hw
   have hs04 : slice (P ++ (u32be (F.enc r).length ++ u32be w ++ F.enc r)) P.length (P.length + 4) =
       u32be (F.enc r).length := by
     have := slice_append_right P (u32be (F.enc r).length ++ u32be w ++ F.enc r) 0 4
@@ -1244,18 +1150,15 @@ theorem collect_split (L : Nat → Option Entry) (a b : Nat) :
   induction a with
   | zero => intro lo; simp [collect]
   | succ a ih =>
-    intro lo
     rw [show a + 1 + b = (a + b) + 1 by omega]
-    simp only [collect, ih, List.append_assoc]
-    rw [show lo + 1 + a = lo + (a + 1) by omega]
+    simp only [collect, ih, List.append_assoc] <;> grind
 
 theorem collect_congr (L M : Nat → Option Entry) (k : Nat) :
     ∀ lo, (∀ j, lo ≤ j → j < lo + k → L j = M j) → collect L lo k = collect M lo k := by
   induction k with
   | zero => intro lo _; rfl
   | succ k ih =>
-    intro lo h
-    simp only [collect]
+    intro lo h; simp only [collect]
     rw [h lo (by omega) (by omega), ih (lo + 1) (fun j h1 h2 => h j (by omega) (by omega))]
 
 theorem collect_none (L : Nat → Option Entry) (k : Nat) :
@@ -1264,16 +1167,14 @@ theorem collect_none (L : Nat → Option Entry) (k : Nat) :
   | zero => intro lo _; rfl
   | succ k ih =>
     intro lo h
-    simp only [collect, h lo (by omega) (by omega), ih (lo + 1) (fun j h1 h2 => h j (by omega) (by omega))]
-    rfl
+    simp only [collect, h lo (by omega) (by omega), ih (lo + 1) (fun j h1 h2 => h j (by omega) (by omega))] <;> rfl
 
 theorem mem_collect (L : Nat → Option Entry) (k : Nat) :
     ∀ lo e, e ∈ collect L lo k → ∃ j, lo ≤ j ∧ j < lo + k ∧ L j = some e := by
   induction k with
   | zero => intro lo e h; simp [collect] at h
   | succ k ih =>
-    intro lo e h
-    simp only [collect, List.mem_append] at h
+    intro lo e h; simp only [collect, List.mem_append] at h
     rcases h with h | h
     · cases hL : L lo with
       | none => rw [hL] at h; simp at h
@@ -1302,8 +1203,7 @@ theorem collect_IncGe (L : Nat → Option Entry) (hL : IdxOk L) (k : Nat) :
   induction k with
   | zero => intro lo; trivial
   | succ k ih =>
-    intro lo
-    simp only [collect]
+    intro lo; simp only [collect]
     cases h : L lo with
     | none => exact IncGe_mono _ lo (lo + 1) (by omega) (ih (lo + 1))
     | some e =>
@@ -1315,8 +1215,7 @@ theorem IncGe_filter (s : Nat) (l : List Entry) :
   induction l with
   | nil => intros; trivial
   | cons e es ih =>
-    intro b h
-    by_cases hs : s < e.index
+    intro b h; by_cases hs : s < e.index
     · simp only [List.filter_cons, hs, decide_true, ↓reduceIte]
       refine ⟨by have := h.1; omega, ?_⟩
       have := ih (e.index + 1) h.2
@@ -1329,8 +1228,7 @@ theorem putAll_untouched (es : List Entry) :
   induction es with
   | nil => intros; rfl
   | cons e es ih =>
-    intro L j h
-    simp only [putAll]
+    intro L j h; simp only [putAll]
     rw [ih _ j (fun x hx => h x (List.mem_cons_of_mem e hx))]
     exact upd_other _ _ _ _ (fun hj => h e (List.mem_cons_self ..) hj.symm)
 
@@ -1338,10 +1236,8 @@ theorem maxIdx_eq (es : List Entry) : ∀ h, maxIdx h es = max h (maxIdx 0 es) :
   induction es with
   | nil => intro h; simp [maxIdx]
   | cons e es ih =>
-    intro h
-    simp only [maxIdx]
-    rw [ih (max h e.index), ih (max 0 e.index)]
-    omega
+    intro h; simp only [maxIdx]
+    rw [ih (max h e.index), ih (max 0 e.index)] <;> simp
 
 theorem maxIdx_ge (es : List Entry) (h : Nat) : h ≤ maxIdx h es := by
   rw [maxIdx_eq]; omega
@@ -1354,8 +1250,7 @@ theorem collect_putAll_inc (rem : List Entry) :
   induction rem with
   | nil => intro s L _ _; simp [maxIdx, collect]
   | cons e rest ih =>
-    intro s L hinc hnone
-    have hi : s + 1 ≤ e.index := hinc.1
+    intro s L hinc hnone; have hi : s + 1 <= e.index := hinc.1
     have hrest := IncGe_le rest (e.index + 1) hinc.2
     have hm : maxIdx s (e :: rest) = maxIdx e.index rest := by
       simp only [maxIdx]; rw [show max s e.index = e.index by omega]
@@ -1378,20 +1273,15 @@ theorem collect_filter_gt (L : Nat → Option Entry) (hL : IdxOk L) (a s h : Nat
     (collect L (a + 1) (h - a)).filter (fun e => decide (s < e.index)) = collect L (s + 1) (h - s) := by
   by_cases hh : h ≤ s
   · rw [show h - s = 0 by omega]
-    simp only [collect]
-    rw [List.filter_eq_nil_iff]
-    intro e he
+    simp only [collect]; rw [List.filter_eq_nil_iff]; intro e he
     obtain ⟨j, h1, h2, h3⟩ := mem_collect L _ _ e he
-    have := hL j e h3
-    simp; omega
+    have := hL j e h3; simp; omega
   · rw [show h - a = (s - a) + (h - s) by omega, collect_split, List.filter_append,
       show a + 1 + (s - a) = s + 1 by omega]
     have e1 : (collect L (a + 1) (s - a)).filter (fun e => decide (s < e.index)) = [] := by
-      rw [List.filter_eq_nil_iff]
-      intro e he
+      rw [List.filter_eq_nil_iff]; intro e he
       obtain ⟨j, h1, h2, h3⟩ := mem_collect L _ _ e he
-      have := hL j e h3
-      simp; omega
+      have := hL j e h3; simp; omega
     have e2 : (collect L (s + 1) (h - s)).filter (fun e => decide (s < e.index)) =
         collect L (s + 1) (h - s) := by
       rw [List.filter_eq_self]
@@ -1413,10 +1303,7 @@ theorem putAll_IdxOk (es : List Entry) : ∀ L, IdxOk L → IdxOk (putAll L es) 
   induction es with
   | nil => intro L h; exact h
   | cons e es ih =>
-    intro L h
-    apply ih
-    intro j x hx
-    by_cases hj : j = e.index
+    intro L h; apply ih; intro j x hx; by_cases hj : j = e.index
     · subst hj; rw [upd_same] at hx; cases hx; rfl
     · rw [upd_other _ _ _ _ hj] at hx; exact h j x hx
 
@@ -1424,10 +1311,7 @@ theorem putAll_KeysLe (es : List Entry) : ∀ L h, KeysLe L h → KeysLe (putAll
   induction es with
   | nil => intro L h hk; exact hk
   | cons e es ih =>
-    intro L h hk
-    apply ih
-    intro j hj
-    by_cases he : j = e.index
+    intro L h hk; apply ih; intro j hj; by_cases he : j = e.index
     · omega
     · rw [upd_other _ _ _ _ he] at hj; have := hk j hj; omega
 
@@ -1437,9 +1321,7 @@ theorem applyRec_WF (acc : ReplayAcc) (r : Rec) (h : AccWF acc) : AccWF (applyRe
   | app es => exact ⟨putAll_IdxOk es _ h.1, putAll_KeysLe es _ _ h.2⟩
   | trunc k =>
     refine ⟨?_, ?_⟩
-    · intro j e hj
-      simp only [applyRec, dropRange] at hj
-      split at hj
+    . intro j e hj; simp only [applyRec, dropRange] at hj; split at hj
       · cases hj
       · exact h.1 j e hj
     · intro j hj
@@ -1483,10 +1365,7 @@ theorem hardOf_cases (rs : List Rec) :
     | trunc k => exact ih x y
 
 theorem hardOf_idem (rs : List Rec) (x : Nat × Option Nat × List Nat) :
-    hardOf (hardOf x rs) rs = hardOf x rs := by
-  rcases hardOf_cases rs (hardOf x rs) x with h | h
-  · exact h
-  · exact h.1
+    hardOf (hardOf x rs) rs = hardOf x rs := by grind [hardOf, hardOf_cases]
 
 /-- The log and `last-idx` of a replay depend on the initial `last-idx` only through the bound
 `b`: starting one replay at `A.hi` and another at `B.hi` with `A.hi <= B.hi <= max A.hi b` keeps
@@ -1500,16 +1379,12 @@ theorem fold_shift (b : Nat) (rs : List Rec) :
   induction rs with
   | nil => intro A B h1 h2 h3 h4; exact ⟨h1, h2, h3, h4⟩
   | cons r rs ih =>
-    intro A B h1 h2 h3 h4
-    apply ih
+    intro A B h1 h2 h3 h4; apply ih
     · cases r with
       | hard t v vs => exact h1
       | app es => simp only [applyRec]; rw [h1]
       | trunc k =>
-        simp only [applyRec]
-        funext j
-        simp only [dropRange]
-        by_cases hA : k + 1 ≤ j ∧ j ≤ A.hi
+        simp only [applyRec]; funext j; simp only [dropRange]; by_cases hA : k + 1 <= j /\ j <= A.hi
         · have hB : k + 1 ≤ j ∧ j ≤ B.hi := ⟨hA.1, by omega⟩
           simp [hA, hB]
         · by_cases hB : k + 1 ≤ j ∧ j ≤ B.hi
@@ -1670,10 +1545,7 @@ theorem collect_shift (rs : List Rec) (A B : ReplayAcc) (b : Nat) (hlog : A.log 
     collect (rs.foldl applyRec B).log (b + 1) ((rs.foldl applyRec B).hi - b) =
       collect (rs.foldl applyRec A).log (b + 1) ((rs.foldl applyRec A).hi - b) := by
   obtain ⟨e1, -, e3, e4⟩ := fold_shift b rs A B hlog hk h1 h2
-  rw [e1]
-  by_cases hb : b ≤ (rs.foldl applyRec A).hi
-  · rw [show (rs.foldl applyRec B).hi = (rs.foldl applyRec A).hi by omega]
-  · rw [show (rs.foldl applyRec B).hi - b = 0 by omega, show (rs.foldl applyRec A).hi - b = 0 by omega]
+  grind
 
 /-- **Atomic snapshot + WAL compaction under crash.** `handle-save-snap` writes `snap.bin`, then
 `meta.bin`, then the compacted `wal.bin`, each with `write-atomic`. For every crash point after the
@@ -1697,9 +1569,7 @@ theorem save_snap_crash_atomic (F : Fmt) (hF : F.Lawful) (old : Disk) (rs : List
     cases old; simp_all
   rw [hold, recoverDir_chain F hF old.snap hsnap h0 rs hs dflt] at hR
   injection hR with hR
-  subst hR
-  simp only at hrem hsm ⊢
-  generalize hA : rs.foldl applyRec (acc0Of h0 (snapView dflt old.snap)) = A at *
+  subst hR; generalize hA : rs.foldl applyRec (acc0Of h0 (snapView dflt old.snap)) = A at *
   have hWF : AccWF A := by
     rw [← hA]; exact fold_WF rs _ ⟨fun _ _ h => (by cases h), fun _ h => absurd rfl h⟩
   have hremc : rem = collect A.log (s.idx + 1) (A.hi - s.idx) := by
@@ -1728,14 +1598,12 @@ theorem save_snap_crash_atomic (F : Fmt) (hF : F.Lawful) (old : Disk) (rs : List
   | 0, h => exact absurd h (by decide)
   | 1, _ =>
     have e : saveSnapDisk F old A.term A.vf A.voters s rem 1 = ⟨.present s, old.hard, old.wal⟩ := rfl
-    rw [e, hhard, hwal]
-    exact mid h0 hhard0.symm
+    rw [e, hhard, hwal]; exact mid h0 hhard0.symm
   | 2, _ =>
     have e : saveSnapDisk F old A.term A.vf A.voters s rem 2 =
         ⟨.present s, .present ⟨A.term, A.vf, A.voters, s.voters⟩, old.wal⟩ := rfl
     rw [e, hwal]
     exact mid ⟨A.term, A.vf, A.voters, s.voters⟩ (by
-      show hardOf (A.term, A.vf, A.voters) rs = _
       rw [hhard0, hardOf_idem])
   | j + 3, _ =>
     have e : saveSnapDisk F old A.term A.vf A.voters s rem (j + 3) =
@@ -1858,8 +1726,7 @@ theorem maxIdx_contig (es : List Entry) : ∀ h b, Contig b es → h + 1 = b →
   induction es with
   | nil => intro h b _ _; simp [maxIdx]
   | cons e es ih =>
-    intro h b hc hb
-    simp only [maxIdx, List.length_cons]
+    intro h b hc hb; simp only [maxIdx, List.length_cons]
     rw [show max h e.index = e.index by have := hc.1; omega,
       ih e.index (b + 1) hc.2 (by have := hc.1; omega)]
     have := hc.1; omega
@@ -1869,40 +1736,22 @@ theorem collect_putAll_contig (es : List Entry) :
   induction es with
   | nil => intros; rfl
   | cons e es ih =>
-    intro L i hc
-    simp only [List.length_cons, collect, putAll]
+    intro L i hc; simp only [List.length_cons, collect, putAll]
     have hu : putAll (upd L e.index (some e)) es i = some e := by
       rw [putAll_untouched es _ i (fun x hx => by have := Contig_le es (i + 1) hc.2 x hx; omega),
         hc.1, upd_same]
-    rw [hu, ih _ (i + 1) hc.2]
-    rfl
+    rw [hu, ih _ (i + 1) hc.2] <;> rfl
 
 theorem merge_contig (es : List Entry) : ∀ m exp r, merge m es exp = some r → Contig exp es := by
   induction es with
   | nil => intros; trivial
   | cons e es ih =>
-    intro m exp r h
-    simp only [merge] at h
+    intro m exp r h; simp only [merge] at h
     by_cases h1 : e.index ≠ exp
     · simp [h1] at h
     · have he : e.index = exp := Classical.byContradiction h1
       refine ⟨he, ?_⟩
-      simp only [h1, ↓reduceIte] at h
-      split at h
-      · exact ih _ _ _ h
-      · split at h
-        · split at h
-          · exact ih _ _ _ h
-          · cases h
-        · split at h
-          · cases h
-          · split at h
-            · exact ih _ _ _ h
-            · split at h
-              · exact ih _ _ _ h
-              · split at h
-                · cases h
-                · exact ih _ _ _ h
+      grind
 
 /-- Once the batch reaches `last-index + 1`, `merge-contiguous` only appends. -/
 theorem append_phase (es : List Entry) :
@@ -1912,19 +1761,9 @@ theorem append_phase (es : List Entry) :
   induction es with
   | nil => intro m exp _ _ _; simp only [merge, putAll, maxIdx, List.length_nil, Nat.add_zero]
   | cons e es ih =>
-    intro m exp h1 h2 hc
-    have he : e.index = exp := hc.1
-    simp only [merge]
-    have c1 : (e.index ≠ exp) = False := by simp [he]
-    have c2 : (e.index < m.snap) = False := by simp; omega
-    have c3 : (e.index = m.snap) = False := by simp; omega
-    have c4 : (m.last + 1 < e.index) = False := by simp; omega
-    have c5 : (e.index = m.last + 1) = True := by simp; omega
-    simp only [c1, c2, c3, c4, c5, ↓reduceIte]
+    intro m exp h1 h2 hc; have he : e.index = exp := hc.1; simp only [merge]
     rw [ih (stAppend m e) (exp + 1) (by simp [stAppend]; omega) (by simp [stAppend]; omega) hc.2]
-    simp only [stAppend, putAll, maxIdx, List.length_cons]
-    rw [show max m.last e.index = e.index by omega,
-      show exp + 1 + es.length - 1 = exp + (es.length + 1) - 1 by omega]
+    simp only [stAppend, putAll, maxIdx, List.length_cons] <;> grind
 
 theorem firstConflict_tail (old : Mem) (e : Entry) (es : List Entry) (h1 : ¬ old.last < e.index)
     (h2 : ¬ (old.snap < e.index ∧ termAt old e.index ≠ some e.term)) :
@@ -1938,13 +1777,11 @@ open RaftWalMembershipSafety
 
 theorem recsFrom_zero (old st1 : Mem) (w : List Entry) (hle : old.last + 1 ≤ st1.last)
     (hw : logRange st1.log (old.last + 1) st1.last = w) (hne : w ≠ []) :
-    recsFrom old st1 0 = [Rec.app w] := by
-  simp [recsFrom, hle, hw, hne]
+    recsFrom old st1 0 = [Rec.app w] := by simp_all [recsFrom]
 
 theorem recsFrom_pos (old st1 : Mem) (c : Nat) (w : List Entry) (hc : 0 < c) (hle : c ≤ st1.last)
     (hw : logRange st1.log c st1.last = w) (hne : w ≠ []) :
-    recsFrom old st1 c = [Rec.trunc (c - 1), Rec.app w] := by
-  simp [recsFrom, hc, hle, hw, hne]
+    recsFrom old st1 c = [Rec.trunc (c - 1), Rec.app w] := by simp_all [recsFrom]
 
 theorem logRange_contig (L : Nat → Option Entry) (e : Entry) (es : List Entry)
     (hc : Contig e.index (e :: es)) :
@@ -1965,35 +1802,27 @@ theorem firstConflict_persist_exact (old : Mem) (hsl : old.snap ≤ old.last) (t
   induction es with
   | nil =>
     intro exp st1 ln h
-    simp only [merge, Option.some.injEq, Prod.mk.injEq] at h
     obtain ⟨rfl, -⟩ := h
     have : ¬ old.last + 1 ≤ old.last := by omega
     simp [recsFrom, firstConflict, this, memAcc]
   | cons e es ih =>
-    intro exp st1 ln h
-    have hc := merge_contig (e :: es) old exp (st1, ln) h
+    intro exp st1 ln h; have hc := merge_contig (e :: es) old exp (st1, ln) h
     have he : e.index = exp := hc.1
     have hc' : Contig e.index (e :: es) := by rw [he]; exact hc
     have hml := maxIdx_contig es e.index (exp + 1) hc.2 (by omega)
     simp only [merge] at h
     have c1 : (e.index ≠ exp) = False := by simp [he]
-    simp only [c1, ↓reduceIte] at h
-    by_cases ha : e.index < old.snap
+    simp only [c1, reduceIte] at h; by_cases ha : e.index < old.snap
     · simp only [ha, ↓reduceIte] at h
-      rw [firstConflict_tail old e es (by omega) (by omega)]
-      exact ih _ _ _ h
-    · simp only [ha, ↓reduceIte] at h
-      by_cases hb : e.index = old.snap
-      · simp only [hb, ↓reduceIte] at h
-        split at h
+      rw [firstConflict_tail old e es (by omega) (by omega)] <;> grind
+    . simp only [ha, reduceIte] at h; by_cases hb : e.index = old.snap
+      . simp only [hb, reduceIte] at h; split at h
         · rw [firstConflict_tail old e es (by omega) (by omega)]
           exact ih _ _ _ h
         · cases h
-      · simp only [hb, ↓reduceIte] at h
-        by_cases hcc : old.last + 1 < e.index
+      . simp only [hb, reduceIte] at h; by_cases hcc : old.last + 1 < e.index
         · simp [hcc] at h
-        · simp only [hcc, ↓reduceIte] at h
-          by_cases hd : e.index = old.last + 1
+        . simp only [hcc, reduceIte] at h; by_cases hd : e.index = old.last + 1
           · -- tail extension: no conflict, append everything
             simp only [hd, ↓reduceIte] at h
             rw [append_phase es (stAppend old e) (exp + 1) (by simp [stAppend]; omega)
@@ -2008,13 +1837,10 @@ theorem firstConflict_persist_exact (old : Mem) (hsl : old.snap ≤ old.last) (t
             simp only [List.foldl, applyRec, memAcc]
             refine ⟨hlog.symm, ?_⟩
             rw [hlast]; simp only [maxIdx]; rw [show max old.last e.index = e.index by omega, hml]
-          · simp only [hd, ↓reduceIte] at h
-            by_cases he2 : termAt old e.index = some e.term
+          . simp only [hd, reduceIte] at h; by_cases he2 : termAt old e.index = some e.term
             · simp only [he2, ↓reduceIte] at h
-              rw [firstConflict_tail old e es (by omega) (by simp [he2])]
-              exact ih _ _ _ h
-            · simp only [he2, ↓reduceIte] at h
-              by_cases hf : e.index ≤ old.commit
+              rw [firstConflict_tail old e es (by omega) (by simp [he2])] <;> grind
+            . simp only [he2, reduceIte] at h; by_cases hf : e.index <= old.commit
               · simp [hf] at h
               · -- conflict: truncate after index - 1, then append everything
                 simp only [hf, ↓reduceIte] at h
@@ -2026,16 +1852,11 @@ theorem firstConflict_persist_exact (old : Mem) (hsl : old.snap ≤ old.last) (t
                   rw [← hst]; rfl
                 have hlast : st1.last = e.index + es.length := by rw [← hst]; exact hml
                 have hfc : firstConflict old (e :: es) = e.index := by
-                  simp only [firstConflict]
-                  have h1 : ¬ old.last < e.index := by omega
-                  have h2 : old.snap < e.index ∧ termAt old e.index ≠ some e.term := ⟨by omega, he2⟩
-                  simp [h1, h2.1, he2]
+                  simp only [firstConflict] <;> grind
                 rw [hfc, recsFrom_pos old st1 e.index (e :: es) (by omega) (by omega)
                   (by rw [hlog, hlast]; exact logRange_contig _ e es hc') (by simp)]
                 simp only [List.foldl, applyRec, memAcc]
-                refine ⟨hlog.symm, ?_⟩
-                rw [hlast]; simp only [maxIdx]
-                rw [show max (min (e.index - 1) old.last) e.index = e.index by omega, hml]
+                rw [hlast]; simp only [maxIdx] <;> simp_all
 
 /-- The `prev-index < old-last` guard of `persist-after-append` never hides a conflict: for an
 accepted batch it equals `first-conflict` itself. -/
@@ -2047,8 +1868,7 @@ theorem conflict_guard_exact (old : Mem) (es : List Entry) (p : Nat) (r : Mem ×
     cases es with
     | nil => rfl
     | cons e es =>
-      have := (merge_contig (e :: es) old (p + 1) r h).1
-      simp [firstConflict]; omega
+      have := (merge_contig (e :: es) old (p + 1) r h).1; simp [firstConflict]; omega
 
 /-- **`persist-after-append` keeps `wal.bin` equal to the in-memory log.** -/
 theorem persist_after_append_exact (old : Mem) (hsl : old.snap ≤ old.last) (t : Nat)
@@ -2075,39 +1895,31 @@ theorem merge_conflict_shape (old : Mem) (hsl : old.snap ≤ old.last) (es : Lis
   induction es with
   | nil => intro exp st1 ln _ h; simp [firstConflict] at h
   | cons e es ih =>
-    intro exp st1 ln h hpos
-    have hc := merge_contig (e :: es) old exp (st1, ln) h
+    intro exp st1 ln h hpos; have hc := merge_contig (e :: es) old exp (st1, ln) h
     have he : e.index = exp := hc.1
     have hc' : Contig e.index (e :: es) := by rw [he]; exact hc
     have hml := maxIdx_contig es e.index (exp + 1) hc.2 (by omega)
     simp only [merge] at h
     have c1 : (e.index ≠ exp) = False := by simp [he]
-    simp only [c1, ↓reduceIte] at h
-    by_cases ha : e.index < old.snap
+    simp only [c1, reduceIte] at h; by_cases ha : e.index < old.snap
     · simp only [ha, ↓reduceIte] at h
       rw [firstConflict_tail old e es (by omega) (by omega)] at hpos ⊢
       exact ih _ _ _ h hpos
-    · simp only [ha, ↓reduceIte] at h
-      by_cases hb : e.index = old.snap
-      · simp only [hb, ↓reduceIte] at h
-        split at h
+    . simp only [ha, reduceIte] at h; by_cases hb : e.index = old.snap
+      . simp only [hb, reduceIte] at h; split at h
         · rw [firstConflict_tail old e es (by omega) (by omega)] at hpos ⊢
           exact ih _ _ _ h hpos
         · cases h
-      · simp only [hb, ↓reduceIte] at h
-        by_cases hcc : old.last + 1 < e.index
+      . simp only [hb, reduceIte] at h; by_cases hcc : old.last + 1 < e.index
         · simp [hcc] at h
-        · simp only [hcc, ↓reduceIte] at h
-          by_cases hd : e.index = old.last + 1
+        . simp only [hcc, reduceIte] at h; by_cases hd : e.index = old.last + 1
           · have : firstConflict old (e :: es) = 0 := by simp [firstConflict]; omega
             omega
-          · simp only [hd, ↓reduceIte] at h
-            by_cases he2 : termAt old e.index = some e.term
+          . simp only [hd, reduceIte] at h; by_cases he2 : termAt old e.index = some e.term
             · simp only [he2, ↓reduceIte] at h
               rw [firstConflict_tail old e es (by omega) (by simp [he2])] at hpos ⊢
               exact ih _ _ _ h hpos
-            · simp only [he2, ↓reduceIte] at h
-              by_cases hf : e.index ≤ old.commit
+            . simp only [he2, reduceIte] at h; by_cases hf : e.index <= old.commit
               · simp [hf] at h
               · simp only [hf, ↓reduceIte] at h
                 rw [append_phase es (stAppend (stTruncAfter old (e.index - 1)) e) (exp + 1)
@@ -2134,9 +1946,7 @@ theorem firstConflict_ge (old : Mem) (es : List Entry) :
     · simp_all
     · split
       · have := hc.1; omega
-      · rename_i h1 h2
-        simp only [h1, h2, ↓reduceIte] at h
-        have := ih (b + 1) hc.2 h; omega
+      . rename_i h1 h2; simp only [h1, h2, reduceIte] at h; have := ih (b + 1) hc.2 h; omega
 
 theorem putAll_append (L : Nat → Option Entry) (l1 l2 : List Entry) :
     putAll L (l1 ++ l2) = putAll (putAll L l1) l2 := by
@@ -2164,34 +1974,15 @@ theorem putAll_collect (L D : Nat → Option Entry) (hL : IdxOk L) (k : Nat) :
   induction k generalizing D with
   | zero => intro lo j; simp [collect, putAll]; omega
   | succ k ih =>
-    intro lo j
-    simp only [collect]
+    intro lo j; simp only [collect]
     cases hlo : L lo with
-    | none =>
-      simp only [List.nil_append]
-      rw [ih D (lo + 1) j]
-      by_cases hj : j = lo
-      · subst hj; simp [hlo]
-      · by_cases h1 : lo + 1 ≤ j ∧ j < lo + 1 + k ∧ L j ≠ none
-        · have : lo ≤ j ∧ j < lo + (k + 1) ∧ L j ≠ none := ⟨by omega, by omega, h1.2.2⟩
-          simp [h1, this]
-        · have : ¬ (lo ≤ j ∧ j < lo + (k + 1) ∧ L j ≠ none) := by
-            intro h2; exact h1 ⟨by omega, by omega, h2.2.2⟩
-          simp only [h1, this, ↓reduceIte]
+    | none => grind
     | some e =>
-      have hei := hL lo e hlo
-      simp only [List.singleton_append, putAll]
-      rw [ih _ (lo + 1) j]
+      have hei := hL lo e hlo; simp only [List.singleton_append, putAll]; rw [ih _ (lo + 1) j]
       by_cases hj : j = lo
-      · subst hj
-        simp [hlo, upd, hei]
+      . subst hj; simp [hlo, upd, hei]
       · rw [upd_other _ _ _ _ (by omega)]
-        by_cases h1 : lo + 1 ≤ j ∧ j < lo + 1 + k ∧ L j ≠ none
-        · have : lo ≤ j ∧ j < lo + (k + 1) ∧ L j ≠ none := ⟨by omega, by omega, h1.2.2⟩
-          simp [h1, this]
-        · have : ¬ (lo ≤ j ∧ j < lo + (k + 1) ∧ L j ≠ none) := by
-            intro h2; exact h1 ⟨by omega, by omega, h2.2.2⟩
-          simp only [h1, this, ↓reduceIte]
+        grind
 
 /-- The pre-Wave 12C persistence (`naive`): truncate after `prev-index`, then append the whole
 shipped range `[prev-index + 1, new-last]`. -/
@@ -2236,22 +2027,16 @@ theorem firstConflict_eq_naive (old : Mem) (hsl : old.snap ≤ old.last) (hid : 
     rw [show st1.last + 1 - (prev + 1) = (c - 1 - prev) + (e0 :: es0).length by
       rw [hcl0]; simp; omega, collect_split, show prev + 1 + (c - 1 - prev) = c by omega]
     rw [← hM, collect_congr st1.log old.log _ _ (fun j _ h2 => hD j (by omega))]
-    rw [hlog]
-    exact congrArg _ (collect_putAll_contig _ _ c hcc)
+    rw [hlog]; exact congrArg _ (collect_putAll_contig _ _ c hcc)
   simp only [naiveRecs, hW, List.append_eq_nil_iff, reduceCtorEq, and_false, ↓reduceIte,
     List.singleton_append, List.foldl, applyRec, memAcc]
   constructor
-  · rw [putAll_append, hlog]
-    congr 1
-    funext j
-    rw [← hM, putAll_collect old.log _ hid]
+  . rw [putAll_append, hlog]; congr 1; funext j; rw [<- hM, putAll_collect old.log _ hid]
     by_cases hj : prev + 1 ≤ j ∧ j < prev + 1 + (c - 1 - prev) ∧ old.log j ≠ none
     · rw [ite_eq_left hj]; simp only [dropRange]
       rw [ite_eq_right (by have := hj.2.1; omega)]
-    · rw [ite_eq_right hj]; simp only [dropRange]
-      by_cases h1 : prev + 1 ≤ j ∧ j ≤ old.last
-      · rw [ite_eq_left h1]
-        by_cases h2 : c ≤ j ∧ j ≤ old.last
+    . rw [ite_eq_right hj]; simp only [dropRange]; by_cases h1 : prev + 1 <= j /\ j <= old.last
+      . rw [ite_eq_left h1]; by_cases h2 : c <= j /\ j <= old.last
         · rw [ite_eq_left h2]
         · rw [ite_eq_right h2]
           cases hjl : old.log j with
@@ -2263,12 +2048,10 @@ theorem firstConflict_eq_naive (old : Mem) (hsl : old.snap ≤ old.last) (hid : 
   · rw [maxIdx_append, show min prev old.last = prev by omega]
     have hMle : maxIdx prev M ≤ c := by
       apply maxIdx_le _ _ _ (by omega)
-      intro x hx
-      rw [← hM] at hx
+      intro x hx; rw [<- hM] at hx
       obtain ⟨j, h1, h2, h3⟩ := mem_collect old.log _ _ x hx
       have := hid j x h3; omega
-    rw [hcl0]
-    simp only [maxIdx]
+    rw [hcl0]; simp only [maxIdx]
     rw [show max (maxIdx prev M) e0.index = c by have := hcc.1; omega,
       maxIdx_contig es0 c (c + 1) hcc.2 rfl]
 
@@ -2298,15 +2081,13 @@ theorem overlap (C : List Nat) (q q' : Nat → Bool) (h : C.length < votesIn C q
       · have hq'f : q' x = false := by simpa using hq'
         have : xs.length < votesIn xs q + votesIn xs q' := by
           simp [votesIn, hq, hq'f] at h ⊢; omega
-        obtain ⟨v, hv, h1, h2⟩ := ih this
-        exact ⟨v, List.mem_cons_of_mem x hv, h1, h2⟩
+        simp_all
     · have hqf : q x = false := by simpa using hq
       have : xs.length < votesIn xs q + votesIn xs q' := by
         have h3 : votesIn (x :: xs) q' ≤ votesIn xs q' + 1 := by
           simp only [votesIn, List.filter_cons]; split <;> simp
         simp [votesIn, List.filter_cons, hqf] at h h3 ⊢; omega
-      obtain ⟨v, hv, h1, h2⟩ := ih this
-      exact ⟨v, List.mem_cons_of_mem x hv, h1, h2⟩
+      simp_all
 
 theorem votesIn_vAdd (C : List Nat) (x : Nat) (q : Nat → Bool) (hx : x ∉ C) :
     votesIn (vAdd C x) q = votesIn C q + (if q x then 1 else 0) := by
@@ -2317,10 +2098,8 @@ theorem votesIn_vAdd (C : List Nat) (x : Nat) (q : Nat → Bool) (hx : x ∉ C) 
     have hx' : x ∉ vs := fun h => hx (by simp [h])
     by_cases h2 : x < v
     · simp only [vAdd, h1, h2, ↓reduceIte]
-      simp only [votesIn, List.filter_cons]
-      split <;> split <;> simp <;> omega
-    · simp only [vAdd, h1, h2, ↓reduceIte]
-      have := ih hx'
+      simp only [votesIn, List.filter_cons] <;> grind
+    . simp only [vAdd, h1, h2, reduceIte]; have := ih hx'
       simp only [votesIn, List.filter_cons] at this ⊢
       split <;> simp [this] <;> omega
 
@@ -2333,11 +2112,8 @@ theorem votesIn_vRem (C : List Nat) (x : Nat) (q : Nat → Bool) (hx : x ∈ C) 
     · subst h1; simp only [vRem, ↓reduceIte, votesIn, List.filter_cons]
       split <;> simp
     · have hx' : x ∈ vs := by
-        rcases List.mem_cons.mp hx with h | h
-        · exact absurd h.symm h1
-        · exact h
-      simp only [vRem, h1, ↓reduceIte]
-      have := ih hx'
+        grind
+      simp only [vRem, h1, reduceIte]; have := ih hx'
       simp only [votesIn, List.filter_cons] at this ⊢
       split <;> simp [this] <;> omega
 
@@ -2346,12 +2122,10 @@ new server `x`, every majority of `C` and every majority of `voters-add C x` sha
 theorem add_quorum_intersect (C : List Nat) (x : Nat) (hx : x ∉ C) (q q' : Nat → Bool)
     (hq : Maj C q) (hq' : Maj (vAdd C x) q') :
     ∃ v, v ∈ C ∧ v ∈ vAdd C x ∧ q v = true ∧ q' v = true := by
-  have hl := length_vAdd C x hx
-  have hv := votesIn_vAdd C x q' hx
+  have hl := length_vAdd C x hx; have hv := votesIn_vAdd C x q' hx
   have : C.length < votesIn C q + votesIn C q' := by
     obtain ⟨_, h1⟩ := hq; obtain ⟨_, h2⟩ := hq'
-    rw [hl] at h2; rw [hv] at h2
-    split at h2 <;> omega
+    grind
   obtain ⟨v, hvC, h1, h2⟩ := overlap C q q' this
   exact ⟨v, hvC, (mem_vAdd C x v).mpr (Or.inr hvC), h1, h2⟩
 
@@ -2361,12 +2135,10 @@ share a voter that stays in the new configuration. -/
 theorem rem_quorum_intersect (C : List Nat) (hnd : C.Nodup) (x : Nat) (hx : x ∈ C)
     (q q' : Nat → Bool) (hq : Maj C q) (hq' : Maj (vRem C x) q') :
     ∃ v, v ∈ C ∧ v ∈ vRem C x ∧ q v = true ∧ q' v = true := by
-  have hl := length_vRem C x hx
-  have hv := votesIn_vRem C x q hx
+  have hl := length_vRem C x hx; have hv := votesIn_vRem C x q hx
   have : (vRem C x).length < votesIn (vRem C x) q + votesIn (vRem C x) q' := by
     obtain ⟨_, h1⟩ := hq; obtain ⟨_, h2⟩ := hq'
-    rw [hv] at h1
-    split at h1 <;> omega
+    grind
   obtain ⟨v, hvC, h1, h2⟩ := overlap (vRem C x) q q' this
   exact ⟨v, ((mem_vRem C x v hnd).mp hvC).2, hvC, h1, h2⟩
 
@@ -2459,8 +2231,7 @@ theorem replayConfig_append (A B : List Entry) :
   induction A with
   | nil => intro vs ci; rfl
   | cons e es ih =>
-    intro vs ci
-    simp only [List.cons_append, replayConfig]
+    intro vs ci; simp only [List.cons_append, replayConfig]
     split <;> exact ih _ _
 
 /-- A pure tail extension appends the batch to the retained entries. -/
@@ -2470,17 +2241,14 @@ theorem entriesOf_tail (old : Rwl2WalRecovery.Mem) (hsl : old.snap ≤ old.last)
     entriesOf st1 = entriesOf old ++ es ∧ st1.snap = old.snap := by
   have hc := Rwl2WalRecovery.merge_contig es old (old.last + 1) _ h
   rw [Rwl2WalRecovery.append_phase es old (old.last + 1) rfl hsl hc] at h
-  simp only [Option.some.injEq, Prod.mk.injEq] at h
   obtain ⟨rfl, -⟩ := h
   refine ⟨?_, rfl⟩
   have hml := Rwl2WalRecovery.maxIdx_contig es old.last (old.last + 1) hc rfl
-  have hge := Rwl2WalRecovery.Contig_le es (old.last + 1) hc
-  simp only [entriesOf]
+  have hge := Rwl2WalRecovery.Contig_le es (old.last + 1) hc; simp only [entriesOf]
   rw [hml, show old.last + es.length - old.snap = (old.last - old.snap) + es.length by omega,
     Rwl2WalRecovery.collect_split, show old.snap + 1 + (old.last - old.snap) = old.last + 1 by omega]
   congr 1
-  · apply Rwl2WalRecovery.collect_congr
-    intro j _ h2
+  . apply Rwl2WalRecovery.collect_congr; intro j _ h2
     exact Rwl2WalRecovery.putAll_untouched es _ j (fun x hx => by have := hge x hx; omega)
   · exact Rwl2WalRecovery.collect_putAll_contig es old.log (old.last + 1) hc
 
@@ -2499,13 +2267,10 @@ theorem config_after_append_correct (old st1 : Rwl2WalRecovery.Mem) (hsl : old.s
   cases same with
   | true =>
     obtain ⟨h1, h2, h3⟩ := hsame rfl
-    simp only [↓reduceIte]
-    rw [hinv]; simp only [recomputeConfig, entriesOf, h1, h2, h3]
+    simp only [reduceIte]; rw [hinv]; simp only [recomputeConfig, entriesOf, h1, h2, h3]
   | false =>
-    simp only [Bool.false_eq_true, ↓reduceIte]
-    split
-    · rename_i hp
-      subst hp
+    simp only [Bool.false_eq_true, reduceIte]; split
+    . rename_i hp; subst hp
       obtain ⟨he, -⟩ := entriesOf_tail old hsl es st1 ln h
       simp only [recomputeConfig, he, replayConfig_append]
       rw [show (replayConfig (entriesOf old) svs 0) = (vs, ci) from hinv.symm]
@@ -2540,12 +2305,8 @@ def configWrite (ld : Ldr) (c : Cmd) : Option Ldr :=
 /-- **Every accepted change is a single-server step.** -/
 theorem configWrite_single_step (ld ld' : Ldr) (c : Cmd) (h : configWrite ld c = some ld') :
     Step1 ld.voters ld'.voters := by
-  unfold configWrite at h
-  split at h
-  · rename_i hg
-    simp only [Option.some.injEq] at h
-    subst h
-    unfold gateOk at hg
+  unfold configWrite at h; split at h
+  . rename_i hg; simp only [Option.some.injEq] at h; subst h; unfold gateOk at hg
     cases c with
     | cfgAdd n =>
       cases n with
@@ -2558,8 +2319,7 @@ theorem configWrite_single_step (ld ld' : Ldr) (c : Cmd) (h : configWrite ld c =
       cases n with
       | none => simp at hg
       | some n =>
-        right
-        simp only [Bool.and_eq_true, decide_eq_true_eq] at hg
+        right; simp only [Bool.and_eq_true, decide_eq_true_eq] at hg
         exact ⟨n, (vHas_iff _ _).mp hg.2.1, by omega, rfl⟩
     | put _ _ => simp at hg
     | del _ => simp at hg
@@ -2572,11 +2332,8 @@ theorem configWrite_single_step (ld ld' : Ldr) (c : Cmd) (h : configWrite ld c =
 `commit-index` reaches the new `config-index`. -/
 theorem configWrite_blocks_second (ld ld' : Ldr) (c c' : Cmd) (hcl : ld.commit ≤ ld.last)
     (h : configWrite ld c = some ld') : configWrite ld' c' = none := by
-  unfold configWrite at h
-  split at h
-  · simp only [Option.some.injEq] at h
-    subst h
-    unfold configWrite gateOk
+  unfold configWrite at h; split at h
+  . simp only [Option.some.injEq] at h; subst h; unfold configWrite gateOk
     have : ¬ ld.last + 1 ≤ ld.commit := by omega
     simp [this]
   · cases h
@@ -2610,9 +2367,7 @@ theorem two_change_split_brain :
     Maj (vAdd (vAdd [0, 1, 2] 3) 4) (fun v => decide (v ∈ [2, 3, 4])) ∧
     (∀ v, ¬ (decide (v ∈ [0, 1]) = true ∧ decide (v ∈ [2, 3, 4]) = true)) := by
   refine ⟨by unfold Maj; decide, by unfold Maj; decide, ?_⟩
-  intro v h
-  simp at h
-  omega
+  simp
 
 /-- The same split brain for two removals: `{0, 1, 2, 3, 4}` to `{0, 1, 2}`. -/
 theorem two_removal_split_brain :
@@ -2620,9 +2375,7 @@ theorem two_removal_split_brain :
     Maj (vRem (vRem [0, 1, 2, 3, 4] 3) 4) (fun v => decide (v ∈ [0, 1])) ∧
     (∀ v, ¬ (decide (v ∈ [2, 3, 4]) = true ∧ decide (v ∈ [0, 1]) = true)) := by
   refine ⟨by unfold Maj; decide, by unfold Maj; decide, ?_⟩
-  intro v h
-  simp at h
-  omega
+  simp
 
 /-- **The gate is necessary.** From a leader of `{0, 1, 2}` with everything committed, the mutated
 gate accepts a second addition while the first is uncommitted (the faithful gate rejects it), and
@@ -2751,30 +2504,23 @@ def onVoteReq (nd : Node) (frm term lastIdx lastTerm : Nat) : Node × Option (Na
 theorem removed_leader_steps_down (nd : Node) (hl : nd.role = .leader)
     (hrm : vHas nd.voters nd.nid = false) (hc : nd.ci ≤ nd.commit) :
     (stepDownIfRemoved nd).role = .follower ∧ (stepDownIfRemoved nd).term = nd.term := by
-  simp [stepDownIfRemoved, hl, hrm, hc]
+  simp_all [stepDownIfRemoved]
 
 /-- **A removed leader keeps leading until its own removal entry commits** (Raft §4.2.2: it still
 replicates the configuration that excludes it). -/
 theorem removed_leader_waits_for_commit (nd : Node) (hc : nd.commit < nd.ci) :
-    stepDownIfRemoved nd = nd := by
-  have : ¬ nd.ci ≤ nd.commit := by omega
-  simp [stepDownIfRemoved, this]
+    stepDownIfRemoved nd = nd := by (simp [stepDownIfRemoved] at *; omega)
 
 /-- A voter is never stepped down by the self-removal rule. -/
 theorem member_never_self_removed (nd : Node) (hm : vHas nd.voters nd.nid = true) :
-    stepDownIfRemoved nd = nd := by
-  simp [stepDownIfRemoved, hm]
+    stepDownIfRemoved nd = nd := by simp_all [stepDownIfRemoved]
 
 /-- **Removed nodes stay silent.** A follower or candidate that is not a voter never starts an
 election on a tick and keeps its term, role and vote. -/
 theorem removed_node_never_campaigns (nd : Node) (hr : nd.role ≠ .leader)
     (hrm : vHas nd.voters nd.nid = false) :
     (tick nd).2 = .quiet ∧ (tick nd).1.term = nd.term ∧ (tick nd).1.role = nd.role ∧
-      (tick nd).1.vf = nd.vf := by
-  cases h : nd.role with
-  | leader => exact absurd h hr
-  | follower => simp [tick, h, hrm]
-  | candidate => simp [tick, h, hrm]
+      (tick nd).1.vf = nd.vf := by simp_all [tick]
 
 /-- Election timeouts are at least `min-election-ticks-for store` and at most `n - 1` staggers more:
 `[6, 6 + 2 (n - 1)]` ticks in memory and `[10, 10 + 4 (n - 1)]` for a disk-backed replica. -/
@@ -2789,15 +2535,14 @@ theorem election_ticks_bounds (store : Bool) (nid term n : Nat) (hn : 0 < n) :
 disk-backed replica), a `RequestVote` of any term is dropped: no term change, no vote, no reply. -/
 theorem lease_guard_rejects (nd : Node) (frm term lastIdx lastTerm : Nat)
     (h : nd.leaderIdle < minElectionTicksFor nd.store) : onVoteReq nd frm term lastIdx lastTerm = (nd, none) := by
-  simp [onVoteReq, h]
+  simp_all [onVoteReq]
 
 /-- Past the lease the request is evaluated by `raft-request-vote` and answered. -/
 theorem lease_open_evaluates (nd : Node) (frm term lastIdx lastTerm : Nat)
     (h : minElectionTicksFor nd.store ≤ nd.leaderIdle) :
     (onVoteReq nd frm term lastIdx lastTerm).2 =
       some ((requestVote nd frm term lastTerm lastIdx).1.term, (requestVote nd frm term lastTerm lastIdx).2) := by
-  have : ¬ nd.leaderIdle < minElectionTicksFor nd.store := by omega
-  simp [onVoteReq, this]
+  grind [minElectionTicksFor, onVoteReq]
 
 /-- A restarted replica (`leader-idle := min-election-ticks-for store`, `node-restart`) can vote at once. -/
 theorem restarted_can_vote (nd : Node) (frm term lastIdx lastTerm : Nat) :
@@ -2867,36 +2612,20 @@ theorem disruptive_vote_ignored (nd : Node) (hr : nd.role ≠ .leader) (k : Nat)
     (onVoteReq (ticks k (resetLeaderContact nd)) frm term lastIdx lastTerm).2 = none ∧
     (onVoteReq (ticks k (resetLeaderContact nd)) frm term lastIdx lastTerm).1.term = nd.term ∧
     (onVoteReq (ticks k (resetLeaderContact nd)) frm term lastIdx lastTerm).1.vf = nd.vf := by
-  obtain ⟨h1, h2, h3, -, h5⟩ := ticks_after_contact nd hr k hk
-  rw [lease_guard_rejects _ _ _ _ _ (by rw [h1, h5]; exact hk)]
-  exact ⟨rfl, h2, h3⟩
+  simp_all [lease_guard_rejects, ticks_after_contact]
 
 /-- A granted vote records the candidate and requires a log at least as up to date. -/
 theorem requestVote_grant_sound (nd : Node) (cand term lastTerm lastIdx : Nat)
     (h : (requestVote nd cand term lastTerm lastIdx).2 = true) :
     nd.term ≤ term ∧ (requestVote nd cand term lastTerm lastIdx).1.vf = some cand ∧
     upToDate lastTerm lastIdx (stepDownIfHigher nd term).lastTerm (stepDownIfHigher nd term).lastIdx = true := by
-  unfold requestVote at h ⊢
-  by_cases h1 : term < nd.term
-  · simp [h1] at h
-  · simp only [h1, ↓reduceIte] at h ⊢
-    split at h
-    · rename_i hc
-      simp only [Bool.and_eq_true] at hc
-      exact ⟨by omega, by simp [*], hc.2⟩
-    · simp at h
+  grind [requestVote]
 
 /-- One vote per term: a replica that already voted for another candidate in the request's term
 does not grant. -/
 theorem requestVote_one_vote (nd : Node) (cand c' term lastTerm lastIdx : Nat)
     (hv : nd.vf = some c') (hne : c' ≠ cand) (ht : term = nd.term) :
-    (requestVote nd cand term lastTerm lastIdx).2 = false := by
-  unfold requestVote
-  have h1 : ¬ term < nd.term := by omega
-  have hs : stepDownIfHigher nd term = nd := by simp [stepDownIfHigher]; omega
-  simp only [h1, ↓reduceIte, hs, hv]
-  have : ¬ (some c' = some cand) := by simp; exact hne
-  simp [this]
+    (requestVote nd cand term lastTerm lastIdx).2 = false := by simp_all [requestVote, stepDownIfHigher]
 
 end SingleServerMembership
 
@@ -2937,21 +2666,14 @@ def packedRound (w : Nat) : Nat := w &&& 536870911
 theorem and_mask (w k : Nat) : w &&& (2 ^ k - 1) = w % 2 ^ k := Nat.and_two_pow_sub_one_eq_mod w k
 
 theorem packedFrom_eq (w : Nat) : packedFrom w = w / 2 % 1024 := by
-  simp only [packedFrom, Nat.shiftRight_eq_div_pow]
-  exact and_mask (w / 2 ^ 1) 10
-theorem packedTo_eq (w : Nat) : packedTo w = w / 2048 % 1024 := by
-  simp only [packedTo, Nat.shiftRight_eq_div_pow]
-  exact and_mask (w / 2 ^ 11) 10
+  simp only [packedFrom, Nat.shiftRight_eq_div_pow]; exact and_mask (w / 2 ^ 1) 10
+theorem packedTo_eq (w : Nat) : packedTo w = w / 2048 % 1024 := by grind [packedTo]
 theorem packedTerm_eq (w : Nat) : packedTerm w = w / 2097152 := by
   simp [packedTerm, Nat.shiftRight_eq_div_pow]
-theorem packedOk_eq (w : Nat) : packedOk w = (w % 2 == 1) := by
-  simp only [packedOk]
-  rw [show (1 : Nat) = 2 ^ 1 - 1 from rfl, and_mask]
+theorem packedOk_eq (w : Nat) : packedOk w = (w % 2 == 1) := by simp [packedOk]
 theorem packedMatch_eq (w : Nat) : packedMatch w = w / 536870912 := by
   simp [packedMatch, Nat.shiftRight_eq_div_pow]
-theorem packedRound_eq (w : Nat) : packedRound w = w % 536870912 := by
-  simp only [packedRound]
-  exact and_mask w 29
+theorem packedRound_eq (w : Nat) : packedRound w = w % 536870912 := by grind [packedRound]
 
 /-- The packed words in arithmetic form. -/
 theorem pack_words (frm to term : Nat) (ok : Bool) (idx round : Nat) (hf : frm < 1024)
@@ -2982,8 +2704,7 @@ theorem pack_roundtrip (frm to term idx round : Nat) (ok : Bool) (hf : frm < 102
     have hc : 0 ≤ (frm : Int) ∧ (frm : Int) < 1024 ∧ 0 ≤ (to : Int) ∧ (to : Int) < 1024 ∧
         0 ≤ (term : Int) ∧ (term : Int) < 549755813888 ∧ 0 ≤ (idx : Int) ∧ (idx : Int) < 536870912 ∧
         0 ≤ (round : Int) ∧ (round : Int) < 536870912 := by omega
-    rw [ite_eq_left hc]
-    simp only [Int.toNat_natCast, e0, e1]
+    rw [ite_eq_left hc]; simp only [Int.toNat_natCast, e0, e1]
   · rw [packedFrom_eq, packedTo_eq, packedTerm_eq, packedOk_eq, packedMatch_eq, packedRound_eq]
     have hok : okBit ok < 2 := by unfold okBit; split <;> omega
     refine ⟨by omega, by omega, by omega, ?_, by omega, by omega, by omega, by omega⟩
@@ -2995,15 +2716,12 @@ theorem pack_none_iff (frm to term : Int) (ok : Bool) (idx round : Int) :
     packAppend frm to term ok idx round = none ↔
       ¬ (0 ≤ frm ∧ frm < 1024 ∧ 0 ≤ to ∧ to < 1024 ∧ 0 ≤ term ∧ term < 549755813888 ∧
         0 ≤ idx ∧ idx < 536870912 ∧ 0 ≤ round ∧ round < 536870912) := by
-  unfold packAppend
-  split
-  · rename_i h; simp [h]
-  · rename_i h; simp [h]
+  simp [packAppend]
 
 /-- The boundary values are exact: `term = 2^39 - 1`, `idx = round = 2^29 - 1`, ids `1023`. -/
 theorem pack_boundary_max :
     packAppend 1023 1023 549755813887 true 536870911 536870911 =
-      some (1152921504606846975, 288230376151711743) := by decide
+      some (1152921504606846975, 288230376151711743) := by rfl
 
 /-- One past each bound falls back. -/
 theorem pack_boundary_fallback :
@@ -3048,8 +2766,7 @@ theorem idx_guard_conservative (idx round : Nat) (hi : idx < 2 ^ 31) (hr : round
     packedMatch (rawW1 idx round) = idx ∧ packedRound (rawW1 idx round) = round ∧
       rawW1 idx round < 2 ^ 60 := by
   have e := shl_or_eq_add idx 29 round (by simpa using hr)
-  simp only [rawW1, e, packedMatch_eq, packedRound_eq]
-  omega
+  simp only [rawW1, e, packedMatch_eq, packedRound_eq] <;> omega
 
 theorem unguarded_idx_wraps :
     rawW1 (2 ^ 31) 0 = 2 ^ 60 ∧ fix61 (rawW1 (2 ^ 32) 7) = (rawW1 0 7 : Int) := by decide
@@ -3085,7 +2802,6 @@ theorem reply_delivered_exact (frm : Int) (to : Nat) (term : Int) (ok : Bool) (i
   cases hp : packAppend frm to term ok idx round with
   | none => rfl
   | some p =>
-    obtain ⟨a, b⟩ := p
     have hin : 0 ≤ frm ∧ frm < 1024 ∧ 0 ≤ (to : Int) ∧ (to : Int) < 1024 ∧ 0 ≤ term ∧
         term < 549755813888 ∧ 0 ≤ idx ∧ idx < 536870912 ∧ 0 ≤ round ∧ round < 536870912 := by
       refine Classical.byContradiction fun hn => ?_
@@ -3099,17 +2815,14 @@ theorem reply_delivered_exact (frm : Int) (to : Nat) (term : Int) (ok : Bool) (i
       rw [Int.toNat_of_nonneg hin.1, Int.toNat_of_nonneg hin.2.2.2.2.1, Int.toNat_of_nonneg hin.2.2.2.2.2.2.1,
         Int.toNat_of_nonneg hin.2.2.2.2.2.2.2.2.1]
     rw [hcast, hp] at hw
-    simp only [Option.some.injEq, Prod.mk.injEq] at hw
     obtain ⟨rfl, rfl⟩ := hw
-    show receive to (Wire.packed _ _) = _
     simp only [receive, h2, ↓reduceIte, h1, h3, h4, h5, h6, Int.toNat_of_nonneg hin.1,
       Int.toNat_of_nonneg hin.2.2.2.2.1, Int.toNat_of_nonneg hin.2.2.2.2.2.2.1,
       Int.toNat_of_nonneg hin.2.2.2.2.2.2.2.2.1]
 
 /-- A packed reply for another node is dropped, never applied. -/
 theorem misrouted_packed_ignored (a b self : Nat) (h : packedTo a ≠ self) :
-    receive self (.packed a b) = none := by
-  simp [receive, h]
+    receive self (.packed a b) = none := by simp_all [receive]
 
 end PackedWireAndRef
 
@@ -3192,14 +2905,10 @@ theorem refStep_inv (s t : RefSys) (h : RefInv s) (hs : RefStep s t) : RefInv t 
       rcases List.mem_cons.mp hr with hr | hr
       · omega
       · have := h4 r hr; omega
-    · intro b m hb
-      try simp only at hb ⊢
-      by_cases hab : b = a
+    . intro b m hb; by_cases hab : b = a
       · subst hab; rw [upd_same] at hb; cases hb
       · rw [upd_other _ _ _ _ hab] at hb; have := h5 b m hb; omega
-    · intro b r hb
-      try simp only at hb ⊢
-      by_cases hab : b = a
+    . intro b r hb; by_cases hab : b = a
       · subst hab; rw [upd_same] at hb; cases hb; exact List.mem_cons_self ..
       · rw [upd_other _ _ _ _ hab] at hb; exact List.mem_cons_of_mem _ (h6 b r hb)
   | casFail a n ha hn hw =>
@@ -3270,9 +2979,7 @@ theorem casOk_returns_word (s : RefSys) (h : RefReach s) (a n : Nat) (ha : s.cal
 that decodes back to `next`, and distinct references give distinct words. -/
 theorem fix_word_tag (n : Nat) (hn : n ≤ maxRef) :
     n <<< 3 = n * 8 ∧ n <<< 3 < 2 ^ 63 ∧ (n <<< 3) % 8 = 0 ∧ (n <<< 3) >>> 3 = n := by
-  have e : n <<< 3 = n * 8 := by rw [Nat.shiftLeft_eq]
-  simp only [maxRef] at hn
-  exact ⟨e, by rw [e]; omega, by rw [e]; omega, by rw [Nat.shiftRight_eq_div_pow, e]; omega⟩
+  simp_all [maxRef] <;> omega
 
 /-- Mailbox entries `await-reply` can see. -/
 inductive Msg where
@@ -3302,14 +3009,12 @@ def drainStale (ref : Int) (mb : List Msg) : List Msg := mb.filter (fun m => !st
 /-- **Stale replies are never accepted.** `await-reply` only returns a message carrying exactly
 the request's reference. -/
 theorem await_only_matching (ref : Int) (mb : List Msg) (m : Msg) (h : awaitReply ref mb = some m) :
-    matchesRef ref m = true := by
-  unfold awaitReply at h
-  exact List.find?_some h
+    matchesRef ref m = true := by grind [awaitReply]
 
 /-- A reply to an earlier (smaller, by `ref_strictly_increasing`) reference is never accepted. -/
 theorem await_rejects_older (ref r : Int) (res : Nat) (hr : r < ref) :
     matchesRef ref (.reply r res) = false ∧ matchesRef ref (.writeOk r) = false := by
-  simp [matchesRef]; omega
+  simp [matchesRef] <;> omega
 
 /-- `drain-stale` leaves no stale reply and keeps every reply for the current reference. -/
 theorem drain_stale_sound (ref : Int) (mb : List Msg) :
@@ -3317,10 +3022,8 @@ theorem drain_stale_sound (ref : Int) (mb : List Msg) :
     (∀ m ∈ mb, matchesRef ref m = true → m ∈ drainStale ref mb) := by
   constructor
   · intro m hm
-    simp only [drainStale, List.mem_filter, Bool.not_eq_true'] at hm
-    exact hm.2
-  · intro m hm hmatch
-    simp only [drainStale, List.mem_filter, Bool.not_eq_true']
+    simp only [drainStale, List.mem_filter, Bool.not_eq_true'] at hm <;> simp_all
+  . intro m hm hmatch; simp only [drainStale, List.mem_filter, Bool.not_eq_true']
     refine ⟨hm, ?_⟩
     cases m with
     | reply r x => simp [matchesRef] at hmatch; simp [stale, hmatch]
@@ -3708,8 +3411,7 @@ theorem wit_lease_vote_rejection :
     (ticks 6 (resetLeaderContact nd0)).leaderIdle = 6 ∧
     (onVoteReq (ticks 6 (resetLeaderContact nd0)) 7 9 5 4).2 = some (9, true) ∧
     (onVoteReq (ticks 6 (resetLeaderContact { nd0 with store := true })) 7 9 5 4).2 = none ∧
-    (onVoteReq (ticks 10 (resetLeaderContact { nd0 with store := true })) 7 9 5 4).2 = some (9, true) := by
-  decide
+    (onVoteReq (ticks 10 (resetLeaderContact { nd0 with store := true })) 7 9 5 4).2 = some (9, true) := by decide
 
 /-- A removed leader of term 4 that committed its own removal steps down; a removed follower never
 campaigns. -/
@@ -3744,8 +3446,7 @@ theorem wit_packed_overflow_fallback :
     sendAppendReply 2 1 549755813888 true 77 5 = .full 2 1 549755813888 true 77 5 ∧
     receive 1 (sendAppendReply 2 1 549755813888 true 77 5) = some (2, 549755813888, true, 77, 5) ∧
     receive 1 (sendAppendReply 2 1 7 true 77 5) = some (2, 7, true, 77, 5) ∧
-    receive 3 (sendAppendReply 2 1 7 true 77 5) = none := by
-  decide
+    receive 3 (sendAppendReply 2 1 7 true 77 5) = none := by decide
 
 /-- **Monotonic reference uniqueness trace.** Two callers race in `rt_acr_make_ref`: both load `1`,
 caller 0 wins the CAS, caller 1's CAS fails, it retries with `2` and wins. The trace is reachable

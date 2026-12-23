@@ -3,19 +3,19 @@
 - **Status:** Approved v3.7 (unanimous 3-way adversarial design review).
 - **Builds On:**
   - V1 Whole-OS Composed Access: [`docs/designs/os/alien-os-proven-access-composed-design.md`](alien-os-proven-access-composed-design.md) (`AOSW1`, 5 subsystems, Roots `1..20`, `W1..W6`).
-  - Proven Wireless Access: [`docs/designs/os/alien-os-wireless-design.md`](alien-os-wireless-design.md) (`lib/os_net_wl_access.aln`, 23 frozen extracted roots, `bench/verify/os/OsNetWlSafety.lean`).
-  - AlienKey Credential Vault: [`docs/designs/os/alien-os-vault-design.md`](alien-os-vault-design.md) (`lib/os_vault_access.aln`, 18 frozen extracted roots, `bench/verify/vault/OsVaultSafety.lean`, `PREREQ-REG`).
+  - Proven Wireless Access: [`docs/designs/os/alien-os-wireless-design.md`](alien-os-wireless-design.md) (`lib/os/net_wl_access.aln`, 23 frozen extracted roots, `bench/verify/os/OsNetWlSafety.lean`).
+  - AlienKey Credential Vault: [`docs/designs/os/alien-os-vault-design.md`](alien-os-vault-design.md) (`lib/os/vault_access.aln`, 18 frozen extracted roots, `bench/verify/vault/OsVaultSafety.lean`, `PREREQ-REG`).
 
 ## 1. Motivation, Architectural Thesis, and Honest Threat Model
 
 ### 1.1 The Seven-Subsystem Composition Gap
 
-V1 ([`lib/os_whole_access.aln`](../../../lib/os_whole_access.aln), `AOSW1`) composes AlienFS `os_access`, AlienNet `os_net_access`, Desktop `os_ui_access`, HW-HAL `os_dev_access`, and Boot `os_boot_access` across 20 extracted scalar roots (`W1..W6`) plus the build-time auditor [`tools/os_whole_audit.aln`](../../../tools/os_whole_audit.aln). Two more subsystems have frozen, extracted `Init`-only Lean 4.36.0 kernels:
+V1 ([`lib/os/whole_access.aln`](../../../lib/os/whole_access.aln), `AOSW1`) composes AlienFS `os.access`, AlienNet `os.net_access`, Desktop `os.ui_access`, HW-HAL `os.dev_access`, and Boot `os.boot_access` across 20 extracted scalar roots (`W1..W6`) plus the build-time auditor [`tools/os_whole_audit.aln`](../../../tools/os_whole_audit.aln). Two more subsystems have frozen, extracted `Init`-only Lean 4.36.0 kernels:
 
-- **AlienOS Wireless (`lib/os_net_wl_access.aln`, 23 frozen roots):** Wi-Fi / SAE / OWE, BLE RPA / Pairing / ATT, 802.15.4 WPAN / 6LoWPAN, WWAN MBIM PDN, RF-kill kill-switch, and untrusted RX-scheduling radio driver isolation.
-- **AlienKey Credential Vault (`lib/os_vault_access.aln`, 18 frozen roots, `PREREQ-REG`):** `vaultd` / `alien-key` (Section 1.3), encrypted `user_vault` Space (`space_id = 4`, `CLS-SENSITIVE (3)`, `SINK-LOCAL (1)` only, `SINK-AI-AGENT = 0`), single-use TCB consent receipts (`SYSTGT-VAULT-LEASE = 6`, `SYSTGT-VAULT-ACTION = 7`), and blind agent delegation (Browser / Net / Certified App sinks) under the explicit `WC-PATH-VAULT-BLIND` / `WC-HELD-VAULT-SECRET` declassification boundary.
+- **AlienOS Wireless (`lib/os/net_wl_access.aln`, 23 frozen roots):** Wi-Fi / SAE / OWE, BLE RPA / Pairing / ATT, 802.15.4 WPAN / 6LoWPAN, WWAN MBIM PDN, RF-kill kill-switch, and untrusted RX-scheduling radio driver isolation.
+- **AlienKey Credential Vault (`lib/os/vault_access.aln`, 18 frozen roots, `PREREQ-REG`):** `vaultd` / `alien-key` (Section 1.3), encrypted `user_vault` Space (`space_id = 4`, `CLS-SENSITIVE (3)`, `SINK-LOCAL (1)` only, `SINK-AI-AGENT = 0`), single-use TCB consent receipts (`SYSTGT-VAULT-LEASE = 6`, `SYSTGT-VAULT-ACTION = 7`), and blind agent delegation (Browser / Net / Certified App sinks) under the explicit `WC-PATH-VAULT-BLIND` / `WC-HELD-VAULT-SECRET` declassification boundary.
 
-Local proofs (`OsNetWlSafety.lean`, `OsVaultSafety.lean`) leave four cross-subsystem properties that V2 joins in `os_whole_access.aln`, proves in `bench/verify/os/OsWholeSystemSafetyV2.lean`, and audits over the full manifest grant inventory in `tools/os_whole_audit.aln`:
+Local proofs (`OsNetWlSafety.lean`, `OsVaultSafety.lean`) leave four cross-subsystem properties that V2 joins in `os/whole_access.aln`, proves in `bench/verify/os/OsWholeSystemSafetyV2.lean`, and audits over the full manifest grant inventory in `tools/os_whole_audit.aln`:
 
 - **Wireless driver isolation across subsystems** (Root 21, `W7a`; Section 1.3 driver class).
 - **Tier-bound radio emission & route confinement** (Section 4.2, `W7b..W7d`): only `T3-HW` (`tier = 6`) is wireless-capable; RF-kill, quarantine, or terminal latch denies every phase including `REQUAL-INIT`; OWE/WWAN `DATA` is confined to `req_zone = 3 (ZONE-PUBLIC)` via internally derived route flags bound to the kernel-owned radio and live negotiated-link record.
@@ -27,8 +27,8 @@ Local proofs (`OsNetWlSafety.lean`, `OsVaultSafety.lean`) leave four cross-subsy
 Extend `AOSW1` (5 subsystems, Roots `1..20`, `W1..W6`) to **7 subsystems (`AOSW2`, Roots `1..33`, `W1..W9`)** under four invariants:
 
 - **100% V1 backward compatibility:** Roots `1..20`, `WC-ROOT-COUNT = 20`, `WC-HELD-MAX = 262143`, `WC-HELD-PRIV = 192544`, `WC-PATH-RENDER..LOOPBACK = 1..5`, `W1..W6`, and `AOSW1` parsing stay unchanged. V2 appends `WC-ROOT-COUNT-V2 = 33`, Roots `21..33`, `WC-PATH-VAULT-BLIND = 6`, held bits `18..23`, `AOSW2` manifests, and `W7..W9`.
-- **Zero restatement, definitional `rfl` bridges:** every V2 root calls frozen exported roots of `os_net_wl_access`, `os_vault_access`, `os_access`, `os_boot_access` directly; `OsWholeSystemSafetyV2.lean` proves `rfl` equality for every transitively extracted callee against `OsNetWlExtracted` and `OsVaultExtracted`.
-- **Zero modularity impact (`0 B` delta) and zero crypto in auditor:** `lib/os_whole_access.aln` and `tools/os_whole_audit.aln` stay opt-in (`0 B` delta on `T0`, `T1`, `T1-Enc`, Stage-1). The auditor never imports `lib/os_net_wl_profiles.aln` or any `lib/crypto*` module; it imports only crypto-free `os_net_wl_access`, `os_net_wl_abi`, `os_vault_access`, `os_vault_profiles`, and runtime builtin `sha256`.
+- **Zero restatement, definitional `rfl` bridges:** every V2 root calls frozen exported roots of `os.net_wl_access`, `os.vault_access`, `os.access`, `os.boot_access` directly; `OsWholeSystemSafetyV2.lean` proves `rfl` equality for every transitively extracted callee against `OsNetWlExtracted` and `OsVaultExtracted`.
+- **Zero modularity impact (`0 B` delta) and zero crypto in auditor:** `lib/os/whole_access.aln` and `tools/os_whole_audit.aln` stay opt-in (`0 B` delta on `T0`, `T1`, `T1-Enc`, Stage-1). The auditor never imports `lib/os/net_wl_profiles.aln` or any `lib/crypto*` module; it imports only crypto-free `os.net_wl_access`, `os.net_wl_abi`, `os.vault_access`, `os.vault_profiles`, and runtime builtin `sha256`.
 - **Honest Enforcement & Proof Boundary** (consistent with V1 Section 4.11 `Runtime Integration Status`):
   - **Build-time enforcement (`tools/os_whole_audit.aln` + `AlienOsWholeSystemCert.lean`):** audits the complete grant inventory across 7 subsystems, derives `held-v2` from `FSCAP`, `NETCAP`, `UICAP`, `DEVCAP`, `KSCAP`, `WLCAP`, `VLTCAP`, rejects fail-closed every privilege widening, omitted driver/vault declaration, or cross-domain `user_vault` leak, and emits the deterministic Lean 4 certificate.
   - **Runtime adapter contract** (implemented separately under AlienKey `PREREQ-REG` and Wireless `awl-1..4`, zero edits to frozen runtime modules in this track): the `dom = 1` kernel adapter builds all inputs from kernel-authoritative state under `PermitLock`.
@@ -64,28 +64,29 @@ Extend `AOSW1` (5 subsystems, Roots `1..20`, `W1..W6`) to **7 subsystems (`AOSW2
 Track 3 (`wos-v2`) makes **ZERO edits** to:
 
 - `src/` (compiler, runtime, AIR, `alien-lean`) and `lib/crypto*.aln` (`CRYPTO_HITS = 0`).
-- Frozen read-only: `lib/os_net_wl_access.aln`, `lib/os_net_wl_abi.aln`, `lib/os_net_wl_profiles.aln`; `lib/os_vault_access.aln`, `lib/os_vault_abi.aln`, `lib/os_vault_ui_abi.aln`, `lib/os_vault_profiles.aln`, `lib/os_vault_store.aln`, `lib/os_vault_lease.aln`, `lib/os_vault_broker.aln`, `lib/os_vault_browser.aln`, `lib/os_vault_net.aln`, `lib/os_vault_net_host.aln`, `lib/os_vault_app_sink.aln`.
+- Frozen read-only: `lib/os/net_wl_access.aln`, `lib/os/net_wl_abi.aln`, `lib/os/net_wl_profiles.aln`; `lib/os/vault_access.aln`, `lib/os/vault_abi.aln`, `lib/os/vault_ui_abi.aln`, `lib/os/vault_profiles.aln`, `lib/os/vault_store.aln`, `lib/os/vault_lease.aln`, `lib/os/vault_broker.aln`, `lib/os/vault_browser.aln`, `lib/os/vault_net.aln`, `lib/os/vault_net_host.aln`, `lib/os/vault_app_sink.aln`.
 - Frozen read-only (imported via `LEAN_PATH`): `bench/verify/vault/*` and `bench/verify/os/OsNetWl*.lean`.
-- Frozen read-only: `lib/os_access.aln`, `lib/os_net_access.aln`, `lib/os_ui_access.aln`, `lib/os_dev_access.aln`, `lib/os_boot_access.aln`; plus `lib/os_fs_*.aln`, `lib/os_ui_svc*.aln`, `examples/alien_os/desktop/apps/*`.
+- Frozen read-only: `lib/os/access.aln`, `lib/os/net_access.aln`, `lib/os/ui_access.aln`, `lib/os/dev_access.aln`, `lib/os/boot_access.aln`; plus `lib/os/fs_*.aln`, `lib/os/ui_svc*.aln`, `examples/alien_os/desktop/apps/*`.
 
 ### 2.2 Permitted File Edits and New Files
 
 - `docs/designs/os/alien-os-whole-access-v2-design.md` (this spec, indexed in `docs/README.md`); `docs/README.md` (index entry linking `ALIEN-OS-WHOLE-ACCESS-V2-DESIGN.md`); `docs/verification-and-security.md` (register `OsWholeSystemSafetyV2.lean` in the proof inventory).
-- `lib/os_whole_access.aln` (`<= 1,400` LOC): import `os_net_wl_access` and `os_vault_access`; keep Roots `1..20` and `WC-ROOT-COUNT = 20`; append V2 constants (`WC-PATH-VAULT-BLIND`, `WC-HELD-VAULT-SECRET`, `WC-ROOT-COUNT-V2 = 33`), tier-profile maps, and Roots `21..33`.
-- `lib/os_whole_ceilings.aln` (`<= 280` LOC): canonical V2 Wireless and Vault tier expectations, `dom = 18` / `dom = 19` declarations, `user_vault` Space ID (`4`) ceiling row, and canonical `T3-HW` `AOSWL1` digest constant (pinned by cross-test parity against `os_net_wl_profiles`).
-- `tools/os_whole_audit.aln` (`<= 1,950` LOC): `AOSW1` (unchanged V1 behavior; rejected under `--require-v2`) and `AOSW2` (version 2, `WLCAP`, `VLTCAP`, `WL_PROFILE`, `WL_DRIVER`, `VAULT_PROFILE`, `VAULT_SPACE`, `VAULT_UI`, `BIND aoswl1`/`aosvp1`, inventory-driven role/exclusivity checks, V2 certificate emission). Zero crypto imports, verified transitively: `os_vault_profiles` -> `os_vault_abi` -> `os_vault_ui_abi` -> `os_vault_access` + `result`; `os_net_wl_abi` -> `os_net_abi` + `result`.
-- `lib/os_whole_audit_v2.aln` (`<= 450` LOC, new, zero crypto): pure `--caps none --strict-types` `AOSW2` parser, inventory-driven 7-subsystem auditor, and V2 certificate theorem emitter, imported only by `tools/os_whole_audit.aln` (`0 B` impact on `T0`/`T1`/`T1-Enc`/Stage-1).
+- `lib/os/whole_access.aln` (`<= 1,400` LOC): import `os.net_wl_access` and `os.vault_access`; keep Roots `1..20` and `WC-ROOT-COUNT = 20`; append V2 constants (`WC-PATH-VAULT-BLIND`, `WC-HELD-VAULT-SECRET`, `WC-ROOT-COUNT-V2 = 33`), tier-profile maps, and Roots `21..33`.
+- `lib/os/whole_ceilings.aln` (`<= 280` LOC): canonical V2 Wireless and Vault tier expectations, `dom = 18` / `dom = 19` declarations, `user_vault` Space ID (`4`) ceiling row, and canonical `T3-HW` `AOSWL1` digest constant (pinned by cross-test parity against `os.net_wl_profiles`).
+- `tools/os_whole_audit.aln` (`<= 1,950` LOC): `AOSW1` (unchanged V1 behavior; rejected under `--require-v2`) and `AOSW2` (version 2, `WLCAP`, `VLTCAP`, `WL_PROFILE`, `WL_DRIVER`, `VAULT_PROFILE`, `VAULT_SPACE`, `VAULT_UI`, `BIND aoswl1`/`aosvp1`, inventory-driven role/exclusivity checks, V2 certificate emission). Zero crypto imports, verified transitively: `os.vault_profiles` -> `os.vault_abi` -> `os.vault_ui_abi` -> `os.vault_access` + `result`; `os.net_wl_abi` -> `os.net_abi` + `result`.
+- `lib/os/whole_audit_v2.aln` (`<= 450` LOC, new, zero crypto): pure `--caps none --strict-types` `AOSW2` parser, inventory-driven 7-subsystem auditor, and V2 certificate theorem emitter, imported only by `tools/os_whole_audit.aln` (`0 B` impact on `T0`/`T1`/`T1-Enc`/Stage-1).
 - `bench/verify/os/OsWholeSystemExtracted.lean` (generated): re-extracted by `build/alien-lean` over all 33 roots. `bench/verify/os/AlienOsWholeSystemCert.lean` (generated): emitted by `tools/os_whole_audit.aln --canonical`, importing `OsWholeSystemSafety` and `OsWholeSystemSafetyV2`. `bench/verify/os/OsWholeSystemObligations.lean` (extended): V2 rows for Roots `21..33` and `W7..W9`.
 - `bench/verify/whole_v2/OsWholeSystemSafetyV2.lean` (`<= 1,400` LOC, new): `Init`-only Lean 4.36.0 proofs of `W5-V2` `rfl` bridges, named mask derivations, and universal `W7..W9` (`0 sorry`, no user-declared axioms, `0 native_decide`).
 - `tests/run_os_whole_kernel_test.aln` and `tests/os/run_os_whole_{audit,proof,access}_test.aln` (extended): append `bench/verify/vault` to `LEAN_PATH` in `run_os_whole_proof_test.aln`; V2 root extraction/parity/mutation tests.
-  - Also 27+ negative `AOSW2` probes (omitted declarations, partial wireless flags, every V2 held bit); zero crypto in the auditor's transitive import closure; canonical `AOSWL1` digest parity against `os_net_wl_profiles`; header tier-to-profile parity (`tier 6 -> wl_profile 5`, `tier 5 -> wl_profile 4`); `0 B` modularity on `T0`/`T1`/`T1-Enc`/Stage-1.
+  - Also 27+ negative `AOSW2` probes (omitted declarations, partial wireless flags, every V2 held bit); zero crypto in the auditor's transitive import closure; canonical `AOSWL1` digest parity against `os.net_wl_profiles`; header tier-to-profile parity (`tier 6 -> wl_profile 5`, `tier 5 -> wl_profile 4`); `0 B` modularity on `T0`/`T1`/`T1-Enc`/Stage-1.
 - `Makefile`: wire `OsWholeSystemSafetyV2.lean` into `verify-os-whole-access` / `check-test-hygiene` if required.
 
 ## 3. Verified Frozen Callee ABI Inventory (Exact Verbatim Signatures)
 
 Signatures are verbatim from the frozen sources.
 
-### 3.1 Frozen Wireless Roots (`lib/os_net_wl_access.aln`)
+<a id="31-frozen-wireless-roots-libos_net_wl_accessaln"></a>
+### 3.1 Frozen Wireless Roots (`lib/os/net_wl_access.aln`)
 
 - **R01 `os-wl-valid-id-p`** (1 arg): `(x)` -> `1 <= x <= 4503599627370495`. **R02 `os-wl-valid-ts-p`** (1 arg): `(x)` -> `0 <= x <= 4503599627370495`. **R03 `os-wl-flag-p`** (1 arg): `(x)` -> `x == 0 || x == 1`.
 - **R04 `os-wl-lease-ok`** (2 args): `(now-ms lease-exp)` (transitively called by R16). **R05 `os-wl-rfkill-clear-p`** (4 args): `(global-rfkill radio-state quarantined term-latch)`.
@@ -97,7 +98,8 @@ Signatures are verbatim from the frozen sources.
 - **R21 `os-wl-route-ifc-ok`** (5 args): `(ifc-owe ifc-wwan dir-inbound-new req-zone req-tls-mode)`. **R23 `os-wl-profile-matrix-ok`** (2 args): `(profile-id wl-flags)`.
 - **R22 `os-wl-tx-emit-ok`** (16 args): `(tx-phase cmd-class radio-state fw-qualified reset-inc-eq att-eq rf-ep-eq link-gen-eq link-up scan-permit-ok uses-entropy ent-restore-match ent-reseed-match len-ok term-latch quarantined)`.
 
-### 3.2 Frozen AlienKey Vault Roots (`lib/os_vault_access.aln`)
+<a id="32-frozen-alienkey-vault-roots-libos_vault_accessaln"></a>
+### 3.2 Frozen AlienKey Vault Roots (`lib/os/vault_access.aln`)
 
 - **R01 `os-vlt-valid-id-p`** (1 arg): `(x)` -> `1 <= x <= 4503599627370495`. **R03 `os-vlt-flag-p`** (1 arg): `(x)` -> `x == 0 || x == 1`.
 - **R04 `os-vlt-lease-time-ok`** (2 args): `(now-ms exp-ms)` (transitively called by R11, R17). **Private helper `os-vlt-action-receipt-ok`** (14 args, transitively extracted via R08, R15).
@@ -108,15 +110,17 @@ Signatures are verbatim from the frozen sources.
 - **R16 `os-vlt-profile-matrix-ok`** (5 args): `(profile-id has-vault-mod has-net-grant-vaultd tpm-backed wasm-disclosed)`.
 - **R17 `os-vlt-publish-commit-ok`** (35 args): `(pub-state boot live-boot lock-ep live-lock-ep disp-ep live-disp-ep desktop-state vault-state qstate framed-ro lease-revoked now-ms lease-exp-ms agent-dom live-agent-dom agent-gen live-agent-gen broker-gen live-broker-gen entry-id live-entry-id policy-ver live-policy-ver policy-ep live-policy-ep target-dom live-target-dom target-gen live-target-gen sink-ep live-sink-ep lease-mode req-mode totp-step-eq)`.
 
-### 3.3 Frozen AlienFS & Boot Roots Reused in V2 (`lib/os_access.aln`, `lib/os_boot_access.aln`)
+<a id="33-frozen-alienfs--boot-roots-reused-in-v2-libos_accessaln-libos_boot_accessaln"></a>
+### 3.3 Frozen AlienFS & Boot Roots Reused in V2 (`lib/os/access.aln`, `lib/os/boot_access.aln`)
 
-- **`acc/os-acc-hwm-next`** (8 args, `lib/os_access.aln:230`): `(cur-hwm cur-fhwm cur-sinks obj-cls origin-foreign obj-sinks caller-dom obj-owner)` -> computes `ns = fxand cur-sinks obj-sinks`, packed as `nh + nf*16 + ns*256`.
-- **`acc/os-acc-egress-allowed-core`** (19 args, `lib/os_access.aln:278`): `(cap-active anc-alive cap-boot live-boot cap-owner caller-dom cap-gen caller-gen cap-obj-ep live-obj-ep cap-slot-ep live-slot-ep cap-sinks dom-hwm dom-fhwm dom-sinks-ceil req-sink now-ms lease-exp)` -> calls `os-acc-sink-gate-ok(cap-sinks, dom-hwm, dom-fhwm, dom-sinks-ceil, req-sink)`, which requires `(fxand dom-sinks-ceil req-sink) == req-sink`.
-- **`acc/os-acc-fs-allowed-core`** (43 args, `lib/os_access.aln:433`):
+- **`acc/os-acc-hwm-next`** (8 args, `lib/os/access.aln:230`): `(cur-hwm cur-fhwm cur-sinks obj-cls origin-foreign obj-sinks caller-dom obj-owner)` -> computes `ns = fxand cur-sinks obj-sinks`, packed as `nh + nf*16 + ns*256`.
+- **`acc/os-acc-egress-allowed-core`** (19 args, `lib/os/access.aln:278`): `(cap-active anc-alive cap-boot live-boot cap-owner caller-dom cap-gen caller-gen cap-obj-ep live-obj-ep cap-slot-ep live-slot-ep cap-sinks dom-hwm dom-fhwm dom-sinks-ceil req-sink now-ms lease-exp)` -> calls `os-acc-sink-gate-ok(cap-sinks, dom-hwm, dom-fhwm, dom-sinks-ceil, req-sink)`, which requires `(fxand dom-sinks-ceil req-sink) == req-sink`.
+- **`acc/os-acc-fs-allowed-core`** (43 args, `lib/os/access.aln:433`):
   - `(cap-active obj-erased anc-alive cap-boot live-boot cap-owner caller-dom cap-gen caller-gen cap-obj-ep live-obj-ep cap-slot-ep live-slot-ep cap-space target-space cap-obj-id target-obj-id cap-grantor cap-pol-ep obj-pol-ep cap-ops cap-types cap-sinks cap-flags cap-max-cls conf-cls sealed new-cls new-sealed old-sinks new-sinks old-foreign new-foreign space-min-cls dom-hwm dom-fhwm dom-sinks-ceil obj-owner obj-type scope-ok req-op now-ms lease-exp)`.
-- **`ba/os-ba-valid-id-p`** (1 arg, `lib/os_boot_access.aln`): `(x)` -> `1 <= x <= 4503599627370495`.
+- **`ba/os-ba-valid-id-p`** (1 arg, `lib/os/boot_access.aln`): `(x)` -> `1 <= x <= 4503599627370495`.
 
-## 4. `lib/os_whole_access.aln` V2: Complete Frozen ABI & Normative Specification
+<a id="4-libos_whole_accessaln-v2-complete-frozen-abi--normative-specification"></a>
+## 4. `lib/os/whole_access.aln` V2: Complete Frozen ABI & Normative Specification
 
 ### 4.1 Closed V2 Encodings (V1 Constants Strictly Preserved)
 
@@ -136,7 +140,7 @@ All V1 constants stay **unchanged**: `WC-ROOT-COUNT = 20`, `WC-PATH-RENDER..LOOP
 
 ### 4.2 Internal Pure Scalar Tier-Profile Maps & Helpers (Canonical Tiers `0..11`)
 
-Every V2 operational root takes the canonical Whole-OS `tier` (`0..11`, matching `lib/os_vault_profiles.aln` and `lib/os_whole_ceilings.aln`) and maps it internally via pure extracted helpers (zero free profile spoofing):
+Every V2 operational root takes the canonical Whole-OS `tier` (`0..11`, matching `lib/os/vault_profiles.aln` and `lib/os/whole_ceilings.aln`) and maps it internally via pure extracted helpers (zero free profile spoofing):
 
 - **`os-wc-tier-wl-profile(tier)`** (`0..11 -> 0..5`, `-1` out of range, rejected by `os-wl-profile-matrix-ok`): `tier 0 (T0)` -> `0`, `tier 1 (T1)` -> `1`, `tier 2 (T1-Enc)` -> `1`, `tier 3 (T1-TLS)` -> `2`, `tier 4 (T2)` -> `3`, `tier 5 (T3-Wasm)` -> `4`.
   - `tier 6 (T3-HW)` -> `5` (`wl_flags in 0..15`), `tier 7 (Stage-1)` -> `0`, `tier 8 (Browser-Cold)` -> `4`, `tier 9 (T1-UDP)` -> `1`, `tier 10 (T2-TPM)` -> `3`, `tier 11 (T2-Testbed)` -> `3`; every tier except 6 forces `wl_flags = 0`.
@@ -221,9 +225,9 @@ Every extracted function in `OsWholeSystemExtracted` is module-prefixed (V1 name
   - `W7e_wl_scan_and_ble_no_vault`: Roots 23 and 26 enforce `caller_dom not in {18, 19}` and `held & WC_HELD_MASK_VLT = 0`.
 - **`W8` (AlienKey Vault Non-Disclosure & `vaultd` Isolation):**
   - `W8a_vault_space_vaultd_only`: Root 27 implies `target_space = 4`, `cap_space = 4`, `caller_dom = 18`, `obj_owner = 18`, `held & 2097152 = 2097152`, `held & WC_HELD_VLT_SPC_FORBID = 0`, `cap_meta = 0`, and `tier in {4, 5, 6, 10, 11}`.
-  - `W8b_vault_read_to_egress_non_disclosure`: two-step scalar theorem over frozen `os_access`, under the Section 1.2 runtime invariant that the reader installs the decoded `os-acc-hwm-next` provenance before bytes become visible and supplies it to later egress checks:
+  - `W8b_vault_read_to_egress_non_disclosure`: two-step scalar theorem over frozen `os.access`, under the Section 1.2 runtime invariant that the reader installs the decoded `os-acc-hwm-next` provenance before bytes become visible and supplies it to later egress checks:
     1. Root 27 enforces `conf_cls = 3`, `cap_sinks = 1`, `old_sinks = 1`, `new_sinks = 1`.
-    2. For ANY well-formed pre-read provenance (`cur_hwm in 0..4`, `cur_fhwm in 0..4`, `cur_sinks in 0..63`, `origin_foreign in 0..1`, valid IDs `caller_dom` & `obj_owner`) and any `user_vault` read (`obj_cls = 3`, `obj_sinks = 1`), whenever `os_acc_hwm_next_typed` succeeds (`>= 0`, unconditional on well-formed inputs per `lib/os_access.aln:233-245`), its decoded `dom_sinks_ceil = cur_sinks & 1 <= 1`.
+    2. For ANY well-formed pre-read provenance (`cur_hwm in 0..4`, `cur_fhwm in 0..4`, `cur_sinks in 0..63`, `origin_foreign in 0..1`, valid IDs `caller_dom` & `obj_owner`) and any `user_vault` read (`obj_cls = 3`, `obj_sinks = 1`), whenever `os_acc_hwm_next_typed` succeeds (`>= 0`, unconditional on well-formed inputs per `lib/os/access.aln:233-245`), its decoded `dom_sinks_ceil = cur_sinks & 1 <= 1`.
     3. Universally over ALL 19 arguments of `os_acc_egress_allowed_core_typed`, whenever `dom_sinks_ceil <= 1` and `req_sink in {2, 4, 8, 16, 32}`, `os_acc_egress_allowed_core_typed ... = false`.
   - `W8c_vault_zero_net_all_tiers`: `os_vlt_profile_matrix_ok_typed` forces `has_net_grant_vaultd = 0` on all profiles and `has_vault_mod = 0` on headless/Stage-1/Browser-Cold tiers (`0, 1, 2, 3, 7, 8, 9`).
   - `W8d_blind_agent_unprivileged_and_target_bound`: Roots 28 and 29 enforce `path = 6`, `os_wc_v2_path_sink(6) = 0`, `agent_dom in (4, 6..13) U (64..1048575) \ {5}`, `held & WC_HELD_V2_PRIV = 0`, `desktop_state = 1`, `vault_state = 1`, `qstate = 0`, `framed_ro = 0`.
@@ -254,13 +258,13 @@ Every extracted function in `OsWholeSystemExtracted` is module-prefixed (V1 name
   - `has_vault_mod == 0`: ANY `FSCAP`/`FSCEIL` on reserved `space_id = 4` (`user_vault`) or ANY grant/ceiling targeting `dom = 18` (`held-v2(18) != 0` or any `dom = 18` row) fails `ERR_WOS_VLT_SPACE`; ANY grant/ceiling targeting `dom = 19` (`held-v2(19) != 0` or any `dom = 19` row) fails `ERR_WOS_VLT_UI`.
   - `has_vault_mod == 1`: ONLY `dom = 18` may reference `space_id = 4`, every `FSCAP`/`FSCEIL` on `dom = 18` must target ONLY `space_id = 4`, and any `KSCAP` on `dom = 18` must carry zero supervisor ops (`ops & 56 == 0`; else `ERR_WOS_VLT_SPACE`).
 - **Hardened R1/R2 code-review invariants:**
-  - **Declared-domain enforcement (`lib/os_whole_audit_v2.aln`):** every `WLCAP`, `VLTCAP`, `WL_DRIVER`, `VAULT_UI` domain MUST be declared in `(principals ...)` or `(apps ...)` (else `ERR_WOS_WL_CAP` / `ERR_WOS_VLT_CAP` / `ERR_WOS_WL_DRIVER` / `ERR_WOS_VLT_UI`); when `has_vault_mod == 1`, both `dom = 18` (`vaultd`) and `dom = 19` (`alien-key`) MUST be declared.
+  - **Declared-domain enforcement (`lib/os/whole_audit_v2.aln`):** every `WLCAP`, `VLTCAP`, `WL_DRIVER`, `VAULT_UI` domain MUST be declared in `(principals ...)` or `(apps ...)` (else `ERR_WOS_WL_CAP` / `ERR_WOS_VLT_CAP` / `ERR_WOS_WL_DRIVER` / `ERR_WOS_VLT_UI`); when `has_vault_mod == 1`, both `dom = 18` (`vaultd`) and `dom = 19` (`alien-key`) MUST be declared.
   - **Root 21 positive driver identity:** `os-wc-wl-driver-containment-ok` enforces `33 <= dom-id <= 48` with `dom-id != 43` (excluding apps/browser/TCB/daemons); `WLCAP` restricts `WL-RADIO (262144)` to that exact range.
   - **Root 27 `dom-sinks-ceil = 1` & Space-4 FS-CAP/FS-CEIL parity:** Root 27 directly pins `dom-sinks-ceil = 1` (discharging `W8b_root27_implies_zero_nonlocal_egress` directly from Root 27 = true); the auditor enforces Root 27 `(kind/kinds = 0/1, sinks = 1, meta = 0, max-cls = 3)` across BOTH `FSCAP` and `FS-CEIL` rows of `dom = 18`.
   - **Root 29 kernel call-site invariant:** on `lease-mode = 5` (blind app IPC), `os-wc-blind-target-ok` requires `target-untrusted = 0` and `target-sink-certified = 1` besides `target-dom != agent-dom` and zero `VLT-LEASE | V2-PRIV` on `target-dom`; both MUST come from the kernel call site's live domain table (never from the requesting agent).
 - **Bind digests:**
-  - `BIND aoswl1 <64-hex>`: required iff `wl_flags != 0`, forbidden iff `wl_flags == 0` (`ERR_WOS_WL_BIND`). `--canonical`: checked against the pinned `T3-HW` canonical `AOSWL1` SHA-256 (cross-test parity against `os_net_wl_profiles/os-wl-policy-digest-hex`); `--manifest` consistency mode: canonical lowercase non-zero 64-hex (matching V1 `AOSW1` bind semantics).
-  - `BIND aosvp1 <64-hex>`: required iff `has_vault_mod == 1`, forbidden iff `has_vault_mod == 0` (`ERR_WOS_VLT_BIND`). `--canonical`: verified via crypto-free `os_vault_profiles/vlt-policy-digest-hex`.
+  - `BIND aoswl1 <64-hex>`: required iff `wl_flags != 0`, forbidden iff `wl_flags == 0` (`ERR_WOS_WL_BIND`). `--canonical`: checked against the pinned `T3-HW` canonical `AOSWL1` SHA-256 (cross-test parity against `os.net_wl_profiles/os-wl-policy-digest-hex`); `--manifest` consistency mode: canonical lowercase non-zero 64-hex (matching V1 `AOSW1` bind semantics).
+  - `BIND aosvp1 <64-hex>`: required iff `has_vault_mod == 1`, forbidden iff `has_vault_mod == 0` (`ERR_WOS_VLT_BIND`). `--canonical`: verified via crypto-free `os.vault_profiles/vlt-policy-digest-hex`.
 - **Required V2 policy directives (inventory-driven):**
   - `WL_PROFILE <wl-flags>`: exactly one per manifest; `profile-id` derived via `os-wc-tier-wl-profile(tier)` and checked with `wl/os-wl-profile-matrix-ok`.
   - `WL_DRIVER <dom> <net-recv-ok> <single-iso-grp>`: forbidden when `wl_flags == 0`; no duplicates; every `WC-HELD-WL-RADIO (262144)` holder in `WLCAP` MUST have one (omitted -> `ERR_WOS_WL_DRIVER`); each is checked with Root 21 using the full derived `held-v2`.
@@ -284,7 +288,7 @@ Every extracted function in `OsWholeSystemExtracted` is module-prefixed (V1 name
 
 ## 7. Verification Gate and Enumerated Security Mutation Matrix
 
-- **Extraction & Lean 4.36.0 gate:** `build/alien-lean` extracts all 33 roots of `lib/os_whole_access.aln` with zero drift into `OsWholeSystemExtracted.lean`; all five Lean modules compile under `lean -DwarningAsError=true` (`0 sorry`, no user-declared axioms, `0 native_decide`, 100% `#print axioms` audited).
+- **Extraction & Lean 4.36.0 gate:** `build/alien-lean` extracts all 33 roots of `lib/os/whole_access.aln` with zero drift into `OsWholeSystemExtracted.lean`; all five Lean modules compile under `lean -DwarningAsError=true` (`0 sorry`, no user-declared axioms, `0 native_decide`, 100% `#print axioms` audited).
 - **Scalar parity (`Alien == Lean`):** positive witnesses for every branch of Roots `21..33` plus boundary negatives, compiled Alien `-O2` vs Lean `decide`.
 - **Enumerated security mutations (each MUST fail the named gate):**
   - Drop `16453631` mask or `dom != 43` in Root 21 -> `W7a_wl_driver_isolation`. Drop `global-rfkill == 0` on `tx-phase = 0` in Root 22 -> `W7c_wl_rfkill_quarantine_latch_blocks_all`. Drop `ifc-wwan` / `ifc-owe` derivation in Root 22 -> `W7d_wl_owe_wwan_route_confined`. Widen `os-wc-tier-wl-profile(5)` from `4` to `5` -> `W7b_wl_wired_wasm_zero_ops`.
@@ -298,5 +302,5 @@ Every extracted function in `OsWholeSystemExtracted` is module-prefixed (V1 name
 ## 8. Delivery Plan
 
 - **Step 1 (3-Way Design Review):** unanimous `APPROVE` on Draft v3.7.
-- **Step 2 (`wos-v2-kernel`):** V2 constants, tier maps, Roots `21..33` in `lib/os_whole_access.aln`; extract `OsWholeSystemExtracted.lean`; prove `W5-V2` bridges, mask lemmas, `W7..W9` in `bench/verify/os/OsWholeSystemSafetyV2.lean`; update `OsWholeSystemObligations.lean`, `docs/README.md`, `docs/verification-and-security.md`.
-- **Step 3 (`wos-v2-audit`):** extend `lib/os_whole_ceilings.aln` and `tools/os_whole_audit.aln` (`AOSW1` + `AOSW2`, zero crypto); regenerate `AlienOsWholeSystemCert.lean`; extend `tests/run_os_whole_kernel_test.aln` and `tests/os/run_os_whole_*.aln` with 27+ negative/parity/mutation tests and `AOSWL1` digest parity; pass cross-family code review; run full gates and land on `origin/main`.
+- **Step 2 (`wos-v2-kernel`):** V2 constants, tier maps, Roots `21..33` in `lib/os/whole_access.aln`; extract `OsWholeSystemExtracted.lean`; prove `W5-V2` bridges, mask lemmas, `W7..W9` in `bench/verify/os/OsWholeSystemSafetyV2.lean`; update `OsWholeSystemObligations.lean`, `docs/README.md`, `docs/verification-and-security.md`.
+- **Step 3 (`wos-v2-audit`):** extend `lib/os/whole_ceilings.aln` and `tools/os_whole_audit.aln` (`AOSW1` + `AOSW2`, zero crypto); regenerate `AlienOsWholeSystemCert.lean`; extend `tests/run_os_whole_kernel_test.aln` and `tests/os/run_os_whole_*.aln` with 27+ negative/parity/mutation tests and `AOSWL1` digest parity; pass cross-family code review; run full gates and land on `origin/main`.

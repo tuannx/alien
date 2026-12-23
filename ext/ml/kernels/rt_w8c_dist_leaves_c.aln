@@ -1,0 +1,486 @@
+;;; ext/ml/kernels/rt_w8c_dist_leaves_c.aln -- Wave 8C freestanding Typed Alien-S leaves
+;;; for ext/ml/rt_dist_oneshot.h (w8c_os_*), ext/ml/rt_dist_graph.h (w8c_dg_*),
+;;; and ext/ml/rt_dist_hostred.h (w8c_hr_*).
+;;;
+;;; Strictly complements existing Wave 2H/3C os_as_*, dg_as_*, and hr_as_* leaves (zero
+;;; duplicate exports). Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--prelude
+;;; rt_w3_common_leaves.aln --strict-unpriv --verify-ir --visibility hidden).
+
+;; Shared flat struct layouts (pinned with _Static_assert in the 3 headers).
+(def xa-w8c-c-layout-src ()
+  '(
+    ;; Parsed DIST_ONESHOT / DIST_TWOSHOT / DIST_TS_CAP / DIST_GRAPH_* cmd (48 bytes).
+    (struct-layout W8cVerbCmd
+      (verb_id i64) (pg_id i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64))
+
+    ;; DIST_PG_INFO one-shot fields output (48 bytes, 6 x i64).
+    (struct-layout W8cOsPgInfo
+      (ready i64) (bytes i64) (transport i64)
+      (use_chan_reason i64) (twoshot_bytes i64) (mc_bytes i64))
+
+    ;; Distributed graph capture state commit input (96 bytes, 12 x i64; sparse_lw stored full 64-bit independently).
+    (struct-layout W8cDgCommitIn
+      (pg_id i64) (op i64) (seq i64) (numel i64) (dtype i64)
+      (meta i64) (rec_kind i64) (multi_n i64) (aux i64) (close_gen i64)
+      (sparse_unmarked i64) (sparse_lw i64))
+
+    ;; Distributed graph replay-wait diagnostics input (96 bytes, 12 x i64).
+    (struct-layout W8cDgDiagIn
+      (oe i64) (os_exp i64) (tail_live i64) (pre_done i64) (span_start i64)
+      (ci i64) (ci_pg i64) (cpg i64) (async_err i64) (timeout i64) (tmo_cpg i64) (os_tmo_ms i64))
+
+    ;; Distributed graph replay-wait diagnostics output (40 bytes, 5 x i64).
+    (struct-layout W8cDgDiagOut
+      (ecode_id i64) (why_id i64) (where_id i64) (after_ms i64) (multi i64))
+
+    ;; Host-reduce allreduce plan input (64 bytes, 8 x i64).
+    (struct-layout W8cHrArIn
+      (c_state i64) (c_gen i64) (close_gen i64) (elig i64)
+      (pg_tmo_ms i64) (now_ns i64) (nbytes i64) (chunk_and_bf16 i64))
+
+    ;; Host-reduce allreduce plan output (56 bytes, 7 x i64).
+    (struct-layout W8cHrArPlan
+      (action i64) (npf_op i64) (deadline_ns i64) (n_chunks i64)
+      (init_n i64) (esz i64) (ready i64))))
+
+;; Private span, signed-decimal, and byte-matching helpers.
+(def xa-w8c-c-priv-src ()
+  '(
+    ;; Validates token span idx in spans against buf; returns 1 ok / 0 OOB.
+    (def- w8c_c_span_ok ((buf (slice u8)) (spans (slice u8)) (idx i64)) -> i64
+      (if (or (< idx 0) (> idx 1048576) (< (len buf) 0) (< (len spans) (shl (+ idx 1) 3))) (return 0))
+      (let ((off i64 (load-u32 spans (shl idx 3)))
+            (slen i64 (load-u32 spans (+ (shl idx 3) 4))))
+        (if (or (< off 0) (< slen 0) (> off (len buf)) (> slen (- (len buf) off))) (return 0))
+        (return 1)))
+
+    ;; Strictly parses signed decimal token at spans[idx] in [lo, hi] (matches rt_parse_i64: no '+').
+    (def- w8c_c_parse_i64_tok ((buf (slice u8)) (spans (slice u8)) (idx i64)
+                               (lo i64) (hi i64) (out (slice u8 mut)) (dst_off i64)) -> i64
+      (if (or (= (call-leaf w8c_c_span_ok buf spans idx) 0) (< dst_off 0) (< (len out) (+ dst_off 8))) (return 0))
+      (let ((off i64 (load-u32 spans (shl idx 3)))
+            (slen i64 (load-u32 spans (+ (shl idx 3) 4)))
+            (i i64 0) (neg i64 0))
+        (if (<= slen 0) (return 0))
+        (if (= (at buf off) 45) (progn (set! neg 1) (set! i 1)))
+        (if (>= i slen) (return 0))
+        (let ((acc i64 0) (l10 i64 922337203685477580)
+              (lim i64 (if (!= neg 0) -9223372036854775808 9223372036854775807)))
+          (while (< i slen)
+            (let ((d i64 (- (at buf (+ off i)) 48)))
+              (if (or (< d 0) (> d 9)) (return 0))
+              (if (or (u> acc l10) (and (= acc l10) (u> d (if (!= neg 0) 8 7)))) (return 0))
+              (set! acc (+ (* acc 10) d)))
+            (set! i (+ i 1)))
+          (let ((v i64 (if (!= neg 0) (if (= acc lim) lim (- 0 acc)) acc)))
+            (if (or (< v lo) (> v hi)) (return 0))
+            (put-u64! out dst_off v)
+            (return 1)))))
+
+    ;; Matches ASCII byte slice s against literal packed as (w0, w1, b16) with length n <= 17.
+    (def- w8c_c_eq_str ((s (slice u8)) (n i64) (w0 i64) (w1 i64) (b16 i64)) -> i64
+      (if (!= (len s) n) (return 0))
+      (let ((i i64 0))
+        (while (< i n)
+          (let ((want i64 (if (= i 16) b16
+                            (bit-and (shr (if (< i 8) w0 w1) (shl (bit-and i 7) 3)) 255))))
+            (if (!= (at s i) want) (return 0)))
+          (set! i (+ i 1)))
+        (return 1)))))
+
+;; One-shot verb dispatch, RtOsChan transport detach/inspection/init, and setup verdict (w8c_os_*).
+(def xa-w8c-os-src ()
+  '(
+    ;; Classifies DIST_TS_CAP(1), DIST_TWOSHOT(2), DIST_ONESHOT(3), checks arity, parses pg_id into W8cVerbCmd.
+    ;; Keeps os_as_parse_i64_bound & os_as_parse_mask live in rt_dist_oneshot.h for value/mask parsing.
+    (def w8c_os_parse_verb ((verb (slice u8)) (buf (slice u8)) (spans (slice u8))
+                            (ntoks i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len verb) 0) (< (len buf) 0) (< (len spans) 0) (< (len out) (sizeof W8cVerbCmd))) (return 0))
+      (let ((zi i64 0)) (while (< zi 48) (put-u64! out zi 0) (set! zi (+ zi 8))))
+      (let ((imin i64 -2147483648) (imax i64 2147483647))
+        (if (!= (call-leaf w8c_c_eq_str verb 11 6868926625083509060 5259587 0) 0)
+          (progn
+            (field-put! W8cVerbCmd verb_id out 0 1)
+            (return (if (= ntoks 4) 1 -1))))
+        (if (!= (call-leaf w8c_c_eq_str verb 12 5717131020383504708 1414482003 0) 0)
+          (progn
+            (field-put! W8cVerbCmd verb_id out 0 2)
+            (if (or (!= ntoks 5) (= (call-leaf w8c_c_parse_i64_tok buf spans 0 imin imax out 8) 0)) (return -2))
+            (return 2)))
+        (if (!= (call-leaf w8c_c_eq_str verb 12 4994016307655690564 1414482003 0) 0)
+          (progn
+            (field-put! W8cVerbCmd verb_id out 0 3)
+            (if (or (and (!= ntoks 5) (!= ntoks 6))
+                    (= (call-leaf w8c_c_parse_i64_tok buf spans 0 imin imax out 8) 0)) (return -3))
+            (field-put! W8cVerbCmd a2 out 0 (if (= ntoks 6) 1 0))
+            (return 3)))
+        (return 0)))
+
+    ;; Moves all 17 transport fields from 496B RtOsChan c into tmp, zeroes them + w/nw/rbase in c; returns 1 iff any non-zero.
+    (def w8c_os_chan_detach_transport ((c (slice u8 mut)) (tmp (slice u8 mut))) -> i64
+      (if (or (< (len c) 496) (< (len tmp) 496)) (return 0))
+      (let ((zi i64 0)) (while (< zi 496) (put-u64! tmp zi 0) (set! zi (+ zi 8))))
+      (let ((i i64 104))
+        (while (< i 336) (put-u64! tmp i (load-u64 c i)) (set! i (+ i 8)))
+        (put-u32! tmp 336 (load-u32 c 336)))
+      (put-u64! tmp 192 0)
+      (put-u64! tmp 208 0)
+      (put-u32! tmp 328 0)
+      (let ((j i64 168))
+        (while (< j 336) (put-u64! c j 0) (set! j (+ j 8)))
+        (put-u32! c 336 0))
+      (let ((k i64 368))
+        (while (< k 440) (put-u64! c k 0) (set! k (+ k 8)))
+        (put-u32! c 440 0))
+      (let ((any i64 (if (or (!= (load-u64 tmp 200) 0) (!= (load-u64 tmp 168) 0) (!= (at tmp 185) 0)
+                             (!= (load-u64 tmp 304) 0) (!= (load-u64 tmp 296) 0) (!= (load-u64 tmp 280) 0)
+                             (!= (load-u64 tmp 288) 0) (!= (load-u32 tmp 332) 0) (!= (load-u32 tmp 336) 0))
+                       1 0))
+            (q i64 0))
+        (while (and (= any 0) (< q 8))
+          (if (!= (load-u64 tmp (+ 216 (shl q 3))) 0) (set! any 1))
+          (set! q (+ q 1)))
+        (return any)))
+
+    ;; Returns 1 iff 496B RtOsChan holds any live resource (hctl/ctl/shm/preg/mc/fds/peer[0..7]).
+    (def w8c_os_chan_has_any ((c (slice u8))) -> i64
+      (if (< (len c) 496) (return 0))
+      (if (or (!= (load-u64 c 352) 0) (!= (load-u64 c 168) 0) (!= (load-u64 c 200) 0)
+              (!= (load-u64 c 344) 0) (!= (load-u64 c 304) 0) (!= (load-u64 c 296) 0)
+              (!= (load-u64 c 280) 0) (!= (load-u64 c 288) 0)
+              (!= (load-u32 c 332) 0) (!= (load-u32 c 336) 0))
+        (return 1))
+      (let ((q i64 0))
+        (while (< q 8) (if (!= (load-u64 c (+ 216 (shl q 3))) 0) (return 1)) (set! q (+ q 1)))
+        (return 0)))
+
+    ;; Filters env_mask against loaded CUDA symbol bitmask (bits 0..2 core, 3..4 host, 5..7 p2p, 8..22 multimem).
+    ;; Returns -1 if core symbols missing, else (filtered_env_mask | (mm_syms << 8)).
+    (def w8c_os_resolve_caps ((sym_mask i64) (env_mask i64)) -> i64
+      (if (!= (bit-and sym_mask 7) 7) (return -1))
+      (let ((m i64 (bit-and env_mask 7)))
+        (if (!= (bit-and sym_mask 24) 24) (set! m (bit-and m 6)))
+        (if (!= (bit-and sym_mask 224) 224) (set! m (bit-and m 5)))
+        (let ((mm i64 (if (= (bit-and sym_mask 8388352) 8388352) 1 0)))
+          (return (bit-or m (shl mm 8))))))
+
+    ;; Zeroes & initializes 496B RtOsChan for setup; w_rank = w | (rank << 16).
+    (def w8c_os_setup_init_chan ((c (slice u8 mut)) (gen i64) (w_rank i64) (bytes i64)) -> i64
+      (let ((w i64 (bit-and w_rank 65535))
+            (rk i64 (bit-and (shr w_rank 16) 65535)))
+        (if (or (< (len c) 496) (!= (shr w_rank 32) 0) (< w 1) (> w 8) (< rk 0) (>= rk w)
+                (< bytes 0) (u> bytes 1073741824)) (return -1))
+        (let ((zi i64 0)) (while (< zi 496) (put-u64! c zi 0) (set! zi (+ zi 8))))
+        (put-u32! c 0 2)
+        (put-u64! c 8 gen)
+        (put-u32! c 20 (bit-and bytes 4294967295))
+        (put-u64! c 24 (bit-and (+ bytes 255) (bit-not 255)))
+        (put-u32! c 32 w)
+        (put-u32! c 36 rk)
+        (return 0)))
+
+    ;; Classifies setup candidate failure reason: 0=ok, 1=mm_prepare, 2=mm_map, 3=host_prepare, 4=p2p_prepare, 5=host_map, 6=p2p_open.
+    (def w8c_os_setup_verdict ((tr i64) (all1 i64) (every i64)) -> i64
+      (if (!= every 0) (return 0))
+      (if (= tr 4) (return (if (= all1 0) 1 2)))
+      (if (= tr 1) (return (if (= all1 0) 3 5)))
+      (return (if (= all1 0) 4 6)))
+
+    ;; Extracts DIST_PG_INFO fields from 496B RtOsChan into 48B W8cOsPgInfo.
+    (def w8c_os_pg_info_pack ((c (slice u8)) (close_gen i64) (fx_os_bytes i64)
+                              (out (slice u8 mut))) -> i64
+      (if (or (< (len c) 496) (< (len out) (sizeof W8cOsPgInfo))) (return -1))
+      (let* ((st i64 (call-leaf w3_sext32 (load-u32 c 0)))
+             (gen i64 (load-u64 c 8))
+             (tr i64 (load-u32 c 16))
+             (cb i64 (load-u32 c 20))
+             (two i64 (load-u32 c 456))
+             (mcb i64 (load-u64 c 312))
+             (r0 i64 (at c 40))
+             (live i64 (if (= gen close_gen) 1 0))
+             (rdy i64 (if (and (!= live 0) (= st 1)) 1 0))
+             (use_cr i64 (if (and (!= live 0) (!= st 0)) (if (!= r0 0) 1 2) 0)))
+        (field-put! W8cOsPgInfo ready out 0 rdy)
+        (field-put! W8cOsPgInfo bytes out 0 (if (!= rdy 0) cb fx_os_bytes))
+        (field-put! W8cOsPgInfo transport out 0 (if (!= rdy 0) tr 0))
+        (field-put! W8cOsPgInfo use_chan_reason out 0 use_cr)
+        (field-put! W8cOsPgInfo twoshot_bytes out 0 (if (!= rdy 0) two 0))
+        (field-put! W8cOsPgInfo mc_bytes out 0 (if (!= rdy 0) mcb 0))
+        (return 0)))))
+
+;; Distributed CUDA Graph verb parsing and capture record/state commit (w8c_dg_*).
+(def xa-w8c-dg-src ()
+  '(
+    ;; Parses DIST_GRAPH_DRAIN(1), DIST_GRAPH_MARKS(2), DIST_GRAPH_ENABLE(3) into 48B W8cVerbCmd.
+    (def w8c_dg_parse_verb ((verb (slice u8)) (buf (slice u8)) (spans (slice u8))
+                            (ntoks i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len verb) 0) (< (len buf) 0) (< (len spans) 0) (< (len out) (sizeof W8cVerbCmd))) (return 0))
+      (let ((zi i64 0)) (while (< zi 48) (put-u64! out zi 0) (set! zi (+ zi 8))))
+      (let ((imin i64 -2147483648) (imax i64 2147483647))
+        (if (!= (call-leaf w8c_c_eq_str verb 16 4706903035317799236 5641111829848475728 0) 0)
+          (progn
+            (field-put! W8cVerbCmd verb_id out 0 1)
+            (if (and (!= ntoks 3) (!= ntoks 4)) (return -1))
+            (if (= ntoks 4)
+              (progn
+                (if (= (call-leaf w8c_c_parse_i64_tok buf spans 0 0 imax out 16) 0) (return -1))
+                (let ((w i64 (field-get W8cVerbCmd a0 out 0)))
+                  (if (> w 25000) (field-put! W8cVerbCmd a0 out 0 25000)))))
+            (return 1)))
+        (if (!= (call-leaf w8c_c_eq_str verb 16 4706903035317799236 6001981368825759824 0) 0)
+          (progn
+            (field-put! W8cVerbCmd verb_id out 0 2)
+            (if (or (!= ntoks 5)
+                    (= (call-leaf w8c_c_parse_i64_tok buf spans 0 imin imax out 8) 0)
+                    (= (call-leaf w8c_c_parse_i64_tok buf spans 1 1 65536 out 16) 0)) (return -2))
+            (return 2)))
+        (if (!= (call-leaf w8c_c_eq_str verb 17 4706903035317799236 5495026299772553296 69) 0)
+          (progn
+            (field-put! W8cVerbCmd verb_id out 0 3)
+            (if (or (!= ntoks 5)
+                    (= (call-leaf w8c_c_parse_i64_tok buf spans 0 imin imax out 8) 0)
+                    (= (call-leaf w8c_c_parse_i64_tok buf spans 1 0 1 out 16) 0)) (return -3))
+            (return 3)))
+        (return 0)))
+
+    ;; Builds 48B RtDgRec and updates 256B RtDistGraph state (pg/gen/used/n/one_sided/sparse).
+    ;; Caller folds rec into dg->hash via existing dg_as_fold_rec. Returns coll_pg byte or -1.
+    (def w8c_dg_commit_state ((dg (slice u8 mut)) (rec (slice u8 mut)) (in (slice u8))) -> i64
+      (if (or (< (len dg) 256) (< (len rec) 48) (< (len in) (sizeof W8cDgCommitIn))) (return -1))
+      (let* ((pg_id i64 (field-get W8cDgCommitIn pg_id in 0))
+             (op i64 (field-get W8cDgCommitIn op in 0))
+             (seq i64 (field-get W8cDgCommitIn seq in 0))
+             (numel i64 (field-get W8cDgCommitIn numel in 0))
+             (dt i64 (field-get W8cDgCommitIn dtype in 0))
+             (meta i64 (field-get W8cDgCommitIn meta in 0))
+             (rk i64 (field-get W8cDgCommitIn rec_kind in 0))
+             (mn i64 (field-get W8cDgCommitIn multi_n in 0))
+             (aux i64 (field-get W8cDgCommitIn aux in 0))
+             (cgen i64 (field-get W8cDgCommitIn close_gen in 0))
+             (sp i64 (field-get W8cDgCommitIn sparse_unmarked in 0))
+             (slw i64 (field-get W8cDgCommitIn sparse_lw in 0)))
+        (if (or (< pg_id 0) (>= pg_id 16)) (return -1))
+        (put-u32! rec 0 (bit-and pg_id 4294967295))
+        (put-u32! rec 4 (bit-and op 4294967295))
+        (put-u64! rec 8 seq)
+        (put-u64! rec 16 numel)
+        (put-u32! rec 24 (bit-and dt 4294967295))
+        (put-u32! rec 28 (bit-and meta 4294967295))
+        (put-u32! rec 32 (bit-and rk 4294967295))
+        (put-u32! rec 36 (bit-and mn 4294967295))
+        (put-u64! rec 40 aux)
+        (if (or (= op 2) (= op 3) (= op 4)) (put! dg 225 1))
+        (if (< (call-leaf w3_sext32 (load-u32 dg 0)) 0)
+          (progn (put-u32! dg 0 pg_id) (put-u64! dg 8 cgen)))
+        (let ((used i64 (load-u32 dg 56)) (bit i64 (shl 1 pg_id)) (cur_n i64 (load-u32 dg 20)))
+          (if (u>= cur_n 2147483647) (return -1))
+          (if (= (bit-and used bit) 0)
+            (progn (put-u32! dg 56 (bit-or used bit)) (put-u64! dg (+ 64 (shl pg_id 3)) cgen)))
+          (put-u32! dg 20 (+ cur_n 1))
+          (if (!= sp 0)
+            (progn
+              (if (= (at dg 229) 0) (put-u64! dg 240 slw))
+              (put! dg 229 1)
+              (put! dg 228 1)
+              (put-u32! dg 232 pg_id)
+              (put-u32! dg 236 (bit-or (load-u32 dg 236) bit))))
+          (return (bit-or pg_id (if (!= sp 0) 128 0))))))))
+
+;; Graph liveness, replay-wait init, and async error step.
+(def xa-w8c-dg-b-src ()
+  '(
+    ;; Checks all groups g != dg->pg in dg->used against close_gens[16] & masks (active | (aborted<<16) | (comm<<32)).
+    (def w8c_dg_check_used_live ((dg (slice u8)) (close_gens (slice u8)) (masks i64)) -> i64
+      (if (or (< (len dg) 256) (< (len close_gens) 128)) (return 0))
+      (let* ((dg_pg i64 (call-leaf w3_sext32 (load-u32 dg 0)))
+             (used i64 (load-u32 dg 56))
+             (act_m i64 (bit-and masks 65535))
+             (ab_m i64 (bit-and (shr masks 16) 65535))
+             (cm_m i64 (bit-and (shr masks 32) 65535))
+             (g i64 0))
+        (while (< g 16)
+          (let ((bit i64 (shl 1 g)))
+            (if (and (!= (bit-and used bit) 0) (!= g dg_pg))
+              (let* ((dest i64 (if (or (= (bit-and act_m bit) 0)
+                                       (!= (load-u64 close_gens (shl g 3)) (load-u64 dg (+ 64 (shl g 3))))) 1 0))
+                     (bad i64 (if (or (!= dest 0) (!= (bit-and ab_m bit) 0) (= (bit-and cm_m bit) 0)) 1 0)))
+                (if (!= bad 0) (return (bit-or g (shl dest 8)))))))
+          (set! g (+ g 1)))
+        (return -1)))
+
+    ;; Initializes replay-wait arrays (err_since[16]=-1, os_prog[16][3]={-1,0,0}) and computes nowatch_ms.
+    (def w8c_dg_wait_init ((err_since (slice u8 mut)) (os_prog (slice u8 mut))
+                           (osm i64) (os_tmos (slice u8)) (nowatch i64)) -> i64
+      (if (or (< (len err_since) 128) (< (len os_prog) 384) (< (len os_tmos) 128)) (return 0))
+      (let ((g i64 0) (nw_ms i64 0))
+        (while (< g 16)
+          (put-u64! err_since (shl g 3) -1)
+          (let ((po i64 (* g 24)))
+            (put-u64! os_prog po -1)
+            (put-u64! os_prog (+ po 8) 0)
+            (put-u64! os_prog (+ po 16) 0))
+          (if (and (!= nowatch 0) (!= (bit-and osm (shl 1 g)) 0))
+            (let ((tv i64 (+ (call-leaf w3_udiv64 (load-u64 os_tmos (shl g 3)) 1000000) 5000)))
+              (if (> tv nw_ms) (set! nw_ms tv))))
+          (set! g (+ g 1)))
+        (return nw_ms)))
+
+    ;; Updates err_since[16] for NCCL async errors; masks = err_mask | (g_err_mask << 16) | (expired << 32).
+    (def w8c_dg_wait_async_step ((err_since (slice u8 mut)) (masks i64) (now i64)) -> i64
+      (if (or (< (len err_since) 128) (< now 0)) (return -1))
+      (let ((emask i64 (bit-and masks 65535))
+            (gmask i64 (bit-and (shr masks 16) 65535))
+            (exp i64 (bit-and (shr masks 32) 1))
+            (g i64 0))
+        (while (< g 16)
+          (let ((bit i64 (shl 1 g)) (off i64 (shl g 3)))
+            (if (or (= (bit-and emask bit) 0) (= (bit-and gmask bit) 0))
+              (put-u64! err_since off -1)
+              (let ((s i64 (load-u64 err_since off)))
+                (if (< s 0) (progn (set! s now) (put-u64! err_since off now)))
+                (if (or (!= exp 0) (and (>= now s) (>= (- now s) 1000))) (return g)))))
+          (set! g (+ g 1)))
+        (return -1)))))
+
+;; Replay-wait diagnostic planning and stuck-abort collection.
+(def xa-w8c-dg-c-src ()
+  '(
+    ;; Classifies replay-wait failure diagnostic fields into 40B W8cDgDiagOut.
+    (def w8c_dg_wait_diag_plan ((in (slice u8)) (abort_mask i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len in) (sizeof W8cDgDiagIn)) (< (len out) (sizeof W8cDgDiagOut))) (return -1))
+      (let* ((oe i64 (field-get W8cDgDiagIn oe in 0))
+             (os_exp i64 (field-get W8cDgDiagIn os_exp in 0))
+             (tl i64 (field-get W8cDgDiagIn tail_live in 0))
+             (pd i64 (field-get W8cDgDiagIn pre_done in 0))
+             (ss i64 (field-get W8cDgDiagIn span_start in 0))
+             (cipg i64 (field-get W8cDgDiagIn ci_pg in 0))
+             (cpg i64 (field-get W8cDgDiagIn cpg in 0))
+             (ae i64 (field-get W8cDgDiagIn async_err in 0))
+             (tmo i64 (field-get W8cDgDiagIn timeout in 0))
+             (tcpg i64 (field-get W8cDgDiagIn tmo_cpg in 0))
+             (ost i64 (field-get W8cDgDiagIn os_tmo_ms in 0))
+             (ec i64 (if (and (!= ae 0) (= oe 0)) 1 0))
+             (why i64 (if (= oe 2) 0 (if (!= ae 0) 1 2)))
+             (aft i64 (if (= oe 2) ost (if (!= ae 0) tcpg tmo)))
+             (whr i64 (if (or (!= oe 0) (>= os_exp 0)) 0
+                        (if (!= tl 0) (if (= ss 0) 1 2)
+                          (if (and (= pd 0) (!= cpg cipg)) 3 4))))
+             (bit i64 (if (and (>= cpg 0) (< cpg 16)) (shl 1 cpg) 0))
+             (mul i64 (if (!= (bit-and abort_mask (bit-not bit)) 0) 1 0)))
+        (field-put! W8cDgDiagOut ecode_id out 0 ec)
+        (field-put! W8cDgDiagOut why_id out 0 why)
+        (field-put! W8cDgDiagOut where_id out 0 whr)
+        (field-put! W8cDgDiagOut after_ms out 0 aft)
+        (field-put! W8cDgDiagOut multi out 0 mul)
+        (return 0)))
+
+    ;; Collects (pg_id, gen) pairs (16B each, up to 18) from 256B RtDistGraph and clears capture fields.
+    (def w8c_dg_abort_stuck_collect ((dg (slice u8 mut)) (out (slice u8 mut))) -> i64
+      (if (or (< (len dg) 256) (< (len out) 288)) (return 0))
+      (let ((cnt i64 0)
+            (pg i64 (call-leaf w3_sext32 (load-u32 dg 0)))
+            (gen i64 (load-u64 dg 8))
+            (decl i64 (at dg 16))
+            (n i64 (load-u32 dg 20))
+            (used i64 (load-u32 dg 56))
+            (tpg i64 (call-leaf w3_sext32 (load-u32 dg 192)))
+            (tgen i64 (load-u64 dg 200)))
+        (if (and (>= pg 0) (or (> n 0) (!= decl 0)))
+          (progn (put-u64! out 0 pg) (put-u64! out 8 gen) (set! cnt 1)))
+        (if (>= tpg 0)
+          (progn (put-u64! out (shl cnt 4) tpg) (put-u64! out (+ (shl cnt 4) 8) tgen) (set! cnt (+ cnt 1))))
+        (let ((g i64 0))
+          (while (< g 16)
+            (if (!= (bit-and used (shl 1 g)) 0)
+              (progn
+                (put-u64! out (shl cnt 4) g)
+                (put-u64! out (+ (shl cnt 4) 8) (load-u64 dg (+ 64 (shl g 3))))
+                (set! cnt (+ cnt 1))))
+            (set! g (+ g 1))))
+        (put-u32! dg 0 4294967295)
+        (put-u32! dg 192 4294967295)
+        (put! dg 16 0)
+        (put-u32! dg 20 0)
+        (put-u32! dg 56 0)
+        (put! dg 230 0)
+        (return cnt)))))
+
+;; Host-reduced eager all-reduce leaves for ext/ml/rt_dist_hostred.h (w8c_hr_*).
+(def xa-w8c-hr-src ()
+  '(
+    ;; Initializes 440B RtHrChan setup fields and writes [scratch_bytes, stage_bytes] into out[0..16).
+    (def w8c_hr_setup_init ((c (slice u8 mut)) (w_rank i64) (close_gen i64) (shm_bytes i64)
+                            (out (slice u8 mut))) -> i64
+      (let ((w i64 (bit-and w_rank 65535))
+            (rk i64 (bit-and (shr w_rank 16) 65535)))
+        (if (or (< (len c) 440) (< (len out) 16) (!= (shr w_rank 32) 0)
+                (< w 2) (> w 8) (< rk 0) (>= rk w) (<= shm_bytes 0)) (return -1))
+        (put-u32! c 0 2)
+        (put-u64! c 8 close_gen)
+        (put-u32! c 16 w)
+        (put-u32! c 20 rk)
+        (put-u64! c 96 shm_bytes)
+        (let ((sc i64 (shl (+ w 1) 8)))
+          (put-u64! out 0 sc)
+          (put-u64! out 8 (shl sc 1))
+          (return 0))))
+
+    ;; Commits READY state on 440B RtHrChan: gseq=0, cseq=0, slot_last/pend_prev=UINT64_MAX, state=1.
+    (def w8c_hr_setup_commit_ready ((c (slice u8 mut))) -> i64
+      (if (< (len c) 440) (return -1))
+      (put-u64! c 144 0)
+      (put-u64! c 152 0)
+      (let ((j i64 0))
+        (while (< j 16)
+          (put-u64! c (+ 160 (shl j 3)) -1)
+          (put-u64! c (+ 288 (shl j 3)) -1)
+          (set! j (+ j 1))))
+      (put-u32! c 0 1)
+      (return 0))
+
+    ;; Plans rt_hr_allreduce action & chunk counts into 56B W8cHrArPlan (chunk from hr_as_chunk).
+    ;; chunk_and_bf16 = chunk | (is_bf16 << 32). action: 0=nccl, 1=setup_run, 2=shmpf_run, 3=shmpf_nccl.
+    (def w8c_hr_allreduce_plan ((in (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len in) (sizeof W8cHrArIn)) (< (len out) (sizeof W8cHrArPlan))) (return -1))
+      (let ((zi i64 0)) (while (< zi 56) (put-u64! out zi 0) (set! zi (+ zi 8))))
+      (let* ((cst i64 (field-get W8cHrArIn c_state in 0))
+             (cgen i64 (field-get W8cHrArIn c_gen in 0))
+             (clg i64 (field-get W8cHrArIn close_gen in 0))
+             (elig i64 (field-get W8cHrArIn elig in 0))
+             (tmo0 i64 (field-get W8cHrArIn pg_tmo_ms in 0))
+             (now i64 (field-get W8cHrArIn now_ns in 0))
+             (nb i64 (field-get W8cHrArIn nbytes in 0))
+             (cbf i64 (field-get W8cHrArIn chunk_and_bf16 in 0))
+             (ch i64 (bit-and cbf 4294967295))
+             (bf16 i64 (bit-and (shr cbf 32) 1))
+             (rdy i64 (if (and (= cst 1) (= cgen clg)) 1 0)))
+        (if (and (= elig 0) (= rdy 0)) (return 0))
+        (let* ((tmo i64 (if (> tmo0 0) (if (> tmo0 2592000000) 2592000000 tmo0) 60000))
+               (tmo_ns i64 (* tmo 1000000)))
+          (if (or (< now 0) (> now (- 9223372036854775807 tmo_ns))) (return -1))
+          (let* ((dl i64 (+ now tmo_ns))
+                 (nch i64 (if (or (<= nb 0) (<= ch 0) (u> nb (- -1 ch))) 0 (call-leaf w3_udiv64 (+ nb (- ch 1)) ch)))
+                 (init_n i64 (if (< nch 16) nch 16))
+                 (act i64 (if (= rdy 0) 1 (if (!= elig 0) 2 3)))
+                 (op i64 (if (!= elig 0) 81 1)))
+            (field-put! W8cHrArPlan action out 0 act)
+            (field-put! W8cHrArPlan npf_op out 0 op)
+            (field-put! W8cHrArPlan deadline_ns out 0 dl)
+            (field-put! W8cHrArPlan n_chunks out 0 nch)
+            (field-put! W8cHrArPlan init_n out 0 init_n)
+            (field-put! W8cHrArPlan esz out 0 (if (!= bf16 0) 2 4))
+            (field-put! W8cHrArPlan ready out 0 rdy)
+            (return act)))))
+
+    ;; Parses DIST_HOSTRED <pg> <bytes|-1> into 48B W8cVerbCmd (pg_id; caller validates bytes via hr_as_parse_i64_bound).
+    ;; Returns 0 unknown, 1 ok, -1 parse error.
+    (def w8c_hr_parse_verb ((verb (slice u8)) (buf (slice u8)) (spans (slice u8))
+                            (ntoks i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len verb) 0) (< (len buf) 0) (< (len spans) 0) (< (len out) (sizeof W8cVerbCmd))) (return 0))
+      (let ((zi i64 0)) (while (< zi 48) (put-u64! out zi 0) (set! zi (+ zi 8))))
+      (if (= (call-leaf w8c_c_eq_str verb 12 6003096402581997892 1145393748 0) 0) (return 0))
+      (field-put! W8cVerbCmd verb_id out 0 1)
+      (if (or (!= ntoks 5)
+              (= (call-leaf w8c_c_parse_i64_tok buf spans 0 -2147483648 2147483647 out 8) 0))
+        (return -1))
+      (return 1))))

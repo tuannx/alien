@@ -1,0 +1,252 @@
+;;; lib/dev_studio_touch_mig.aln -- Pure-Alien O(V+E) Tarjan coinductive Touch schema index & equivalence.
+;;; Split from lib/dev_studio_touch.aln to keep every pure module well below the 2,000 LOC cap with full docblocks.
+;;; 100% pure (--caps none --strict-types), zero !dyn.
+
+(module dev_studio_touch_mig
+  (import touch.fe :as fe)
+  (export SchemaIdx schemaidx-ot-map schemaidx-nt-map schemaidx-oct-id schemaidx-nct-nm
+          build-schema-idx mir-schema-identical? mirtype-equiv?)
+
+  ;; Return minimum of two integers.
+  (def- imin ((a i64) (b i64)) -> i64
+    (if (fx< a b) a b))
+
+  ;; Transaction-wide pre-indexed schema lookup tables avoiding repeated typedef/ctor scans during migration.
+  (struct SchemaIdx
+    (ot-map (map i64 fe/MirTypeDef))
+    (nt-map (map i64 fe/MirTypeDef))
+    (oct-id (map i64 (map i64 fe/MirCtor)))
+    (nct-nm (map i64 (map str fe/MirCtor))))
+
+  ;; Threaded Tarjan SCC equivalence state: permanent pos/neg memos, pending SCC map, path-compressed
+  ;; discovery-id union-find (`dpar`), contiguous subtree pending stack (`pstack`), and monotonic discovery counter.
+  (struct EqState
+    (pos (map str bool))
+    (neg (map str bool))
+    (pmap (map str i64))
+    (dpar (map i64 i64))
+    (pstack (list (pair str i64)))
+    (nid i64))
+
+  ;; Index MirCtor list by ctor-id into an O(log C) map.
+  (def- index-ctors-by-id ((cs (list fe/MirCtor)) (m (map i64 fe/MirCtor))) -> (map i64 fe/MirCtor)
+    (if (null cs) m (index-ctors-by-id (cdr cs) (put m (fe/mirctor-ctor-id (car cs)) (car cs)))))
+
+  ;; Index MirCtor list by name into an O(log C) map (single pass, no bidirectional rescans).
+  (def- index-ctors-by-name ((cs (list fe/MirCtor)) (m (map str fe/MirCtor))) -> (map str fe/MirCtor)
+    (if (null cs) m (index-ctors-by-name (cdr cs) (put m (fe/mirctor-name (car cs)) (car cs)))))
+
+  ;; Build O(log T) typedef and per-type ctor-id maps for old schema.
+  (def- index-old-types ((ts (list fe/MirTypeDef)) (tm (map i64 fe/MirTypeDef))
+                         (cm (map i64 (map i64 fe/MirCtor))))
+      -> (pair (map i64 fe/MirTypeDef) (map i64 (map i64 fe/MirCtor)))
+    (if (null ts)
+      (cons tm cm)
+      (let* ((td (car ts)) (ti (fe/mirtypedef-type-idx td)))
+        (index-old-types (cdr ts) (put tm ti td)
+                         (if (fe/mirtypedef-is-adt td)
+                           (put cm ti (index-ctors-by-id (fe/mirtypedef-ctors td) (map)))
+                           cm)))))
+
+  ;; Build O(log T) typedef and per-type ctor-name maps for new schema.
+  (def- index-new-types ((ts (list fe/MirTypeDef)) (tm (map i64 fe/MirTypeDef))
+                         (cm (map i64 (map str fe/MirCtor))))
+      -> (pair (map i64 fe/MirTypeDef) (map i64 (map str fe/MirCtor)))
+    (if (null ts)
+      (cons tm cm)
+      (let* ((td (car ts)) (ti (fe/mirtypedef-type-idx td)))
+        (index-new-types (cdr ts) (put tm ti td)
+                         (if (fe/mirtypedef-is-adt td)
+                           (put cm ti (index-ctors-by-name (fe/mirtypedef-ctors td) (map)))
+                           cm)))))
+
+  ;; Build one transaction-wide SchemaIdx across old and new MirMod type tables.
+  (def build-schema-idx ((ots (list fe/MirTypeDef)) (nts (list fe/MirTypeDef))) -> SchemaIdx
+    (let ((op (index-old-types ots (map) (map)))
+          (np (index-new-types nts (map) (map))))
+      (make-schemaidx (car op) (car np) (cdr op) (cdr np))))
+
+  ;; Path-compressed find on discovery-ID union-find `dpar` (amortized O(alpha(V)) = O(1), zero O(D^2) clamping).
+  (def- dpar-find ((dpar (map i64 i64)) (x i64)) -> (pair i64 (map i64 i64))
+    (if (not (has dpar x))
+      (cons x dpar)
+      (let ((p (get dpar x)))
+        (if (fx= p x)
+          (cons x dpar)
+          (let ((r (dpar-find dpar p)))
+            (cons (car r) (put (cdr r) x (car r))))))))
+
+  ;; Pop all pending entries belonging to the closing SCC (`disc >= u`), promoting each to permanent `pos`.
+  (def- pop-scc-promote ((st (list (pair str i64))) (u i64)
+                         (pos (map str bool)) (pmap (map str i64)))
+      -> (tuple (list (pair str i64)) (map str bool) (map str i64))
+    (if (or (null st) (fx< (cdr (car st)) u))
+      (vec st pos pmap)
+      (let ((k (car (car st))))
+        (pop-scc-promote (cdr st) u (put pos k t) (map-del pmap k)))))
+
+  ;; Pop and discard pending entries created inside a failing subtree (`disc >= u`) so failed SCCs never leak.
+  (def- pop-scc-discard ((st (list (pair str i64))) (u i64) (pmap (map str i64)))
+      -> (pair (list (pair str i64)) (map str i64))
+    (if (or (null st) (fx< (cdr (car st)) u))
+      (cons st pmap)
+      (pop-scc-discard (cdr st) u (map-del pmap (car (car st))))))
+
+  ;; Return updated EqState with replaced path-compressed `dpar`.
+  (def- es-with-dpar ((es EqState) (dp (map i64 i64))) -> EqState
+    (make-eqstate (eqstate-pos es) (eqstate-neg es) (eqstate-pmap es) dp (eqstate-pstack es) (eqstate-nid es)))
+
+  ;; Return updated EqState recording a proven-negative pair key.
+  (def- es-add-neg ((es EqState) (pk str)) -> EqState
+    (make-eqstate (eqstate-pos es) (put (eqstate-neg es) pk t) (eqstate-pmap es)
+                  (eqstate-dpar es) (eqstate-pstack es) (eqstate-nid es)))
+
+  ;; Compare two MirField lists threading strict O(V+E) Tarjan EqState.
+  (def- fields-eq-go ((fa (list fe/MirField)) (fb (list fe/MirField)) (sx SchemaIdx)
+                      (assump (map str i64)) (es EqState) (mdep i64))
+      -> (tuple bool i64 EqState)
+    (cond
+      ((and (null fa) (null fb)) (vec t mdep es))
+      ((or (null fa) (null fb)) (vec nil 999999999 es))
+      ((not (equal (fe/mirfield-name (car fa)) (fe/mirfield-name (car fb)))) (vec nil 999999999 es))
+      (t
+       (let ((r1 (mirtype-eq-go (fe/mirfield-ty (car fa)) (fe/mirfield-ty (car fb)) sx assump es)))
+         (if (not (at r1 0))
+           (vec nil 999999999 (at r1 2))
+           (fields-eq-go (cdr fa) (cdr fb) sx assump (at r1 2) (imin mdep (at r1 1))))))))
+
+  ;; Compare ADT constructors by name against pre-indexed map threading strict O(V+E) Tarjan EqState.
+  (def- ctors-eq-map-go ((ca (list fe/MirCtor)) (cb-map (map str fe/MirCtor)) (sx SchemaIdx)
+                         (assump (map str i64)) (es EqState) (mdep i64))
+      -> (tuple bool i64 EqState)
+    (if (null ca)
+      (vec t mdep es)
+      (let* ((c0 (car ca)) (nm (fe/mirctor-name c0)))
+        (if (not (has cb-map nm))
+          (vec nil 999999999 es)
+          (let* ((c1 (get cb-map nm))
+                 (r1 (fields-eq-go (fe/mirctor-fields c0) (fe/mirctor-fields c1) sx assump es 999999999)))
+            (if (not (at r1 0))
+              (vec nil 999999999 (at r1 2))
+              (ctors-eq-map-go (cdr ca) cb-map sx assump (at r1 2) (imin mdep (at r1 1)))))))))
+
+  ;; Order-independent ADT constructor compatibility check using pre-indexed new-type ctor-name map.
+  (def- ctors-eq-go ((ca (list fe/MirCtor)) (cb (list fe/MirCtor)) (ib i64) (sx SchemaIdx)
+                     (assump (map str i64)) (es EqState))
+      -> (tuple bool i64 EqState)
+    (if (not (fx= (len ca) (len cb)))
+      (vec nil 999999999 es)
+      (ctors-eq-map-go ca (get-or (schemaidx-nct-nm sx) ib (map)) sx assump es 999999999)))
+
+  ;; Strict O(V+E) Tarjan coinductive equi-recursive MirType equivalence over pre-indexed SchemaIdx.
+  ;; Every reachable type pair is discovered once (monotonic `nid`), unioned in O(1) via `dpar`, and
+  ;; popped once at its SCC root (zero O(D^2) list rescans, zero list appends).
+  (def- mirtype-eq-go ((a fe/MirType) (b fe/MirType) (sx SchemaIdx)
+                       (assump (map str i64)) (es EqState))
+      -> (tuple bool i64 EqState)
+    (match a
+      ((fe/MTNil) (vec (match b ((fe/MTNil) t) (_ nil)) 999999999 es))
+      ((fe/MTBool) (vec (match b ((fe/MTBool) t) (_ nil)) 999999999 es))
+      ((fe/MTI59) (vec (match b ((fe/MTI59) t) (_ nil)) 999999999 es))
+      ((fe/MTStr) (vec (match b ((fe/MTStr) t) (_ nil)) 999999999 es))
+      ((fe/MTList ea) (match b ((fe/MTList eb) (mirtype-eq-go ea eb sx assump es)) (_ (vec nil 999999999 es))))
+      ((fe/MTVec ea) (match b ((fe/MTVec eb) (mirtype-eq-go ea eb sx assump es)) (_ (vec nil 999999999 es))))
+      ((fe/MTPair a1 a2)
+       (match b
+         ((fe/MTPair b1 b2)
+          (let ((r1 (mirtype-eq-go a1 b1 sx assump es)))
+            (if (not (at r1 0))
+              (vec nil 999999999 (at r1 2))
+              (let ((r2 (mirtype-eq-go a2 b2 sx assump (at r1 2))))
+                (if (not (at r2 0))
+                  (vec nil 999999999 (at r2 2))
+                  (vec t (imin (at r1 1) (at r2 1)) (at r2 2)))))))
+         (_ (vec nil 999999999 es))))
+      ((fe/MTRef ia na)
+       (match b
+         ((fe/MTRef ib nb)
+          (let ((pk (cat (str ia) ":" (str ib)))
+                (otm (schemaidx-ot-map sx)) (ntm (schemaidx-nt-map sx)))
+            (cond
+              ((has (eqstate-pos es) pk) (vec t 999999999 es))
+              ((has (eqstate-neg es) pk) (vec nil 999999999 es))
+              ((has assump pk)
+               (let ((f (dpar-find (eqstate-dpar es) (get assump pk))))
+                 (vec t (car f) (es-with-dpar es (cdr f)))))
+              ((has (eqstate-pmap es) pk)
+               (let ((f (dpar-find (eqstate-dpar es) (get (eqstate-pmap es) pk))))
+                 (vec t (car f) (es-with-dpar es (cdr f)))))
+              ((or (not (equal na nb)) (not (has otm ia)) (not (has ntm ib)))
+               (vec nil 999999999 (es-add-neg es pk)))
+              (t
+               (let* ((ta (get otm ia)) (tb (get ntm ib))
+                      (u (eqstate-nid es))
+                      (es1 (make-eqstate (eqstate-pos es) (eqstate-neg es) (eqstate-pmap es)
+                                         (eqstate-dpar es) (eqstate-pstack es) (fx+ u 1)))
+                      (a1 (put assump pk u))
+                      (r (cond
+                           ((not (eq (fe/mirtypedef-is-adt ta) (fe/mirtypedef-is-adt tb)))
+                            (vec nil 999999999 es1))
+                           ((fe/mirtypedef-is-adt ta)
+                            (ctors-eq-go (fe/mirtypedef-ctors ta) (fe/mirtypedef-ctors tb) ib sx a1 es1))
+                           (t (fields-eq-go (fe/mirtypedef-fields ta) (fe/mirtypedef-fields tb) sx a1 es1 999999999))))
+                      (es2 (at r 2)))
+                 (if (not (at r 0))
+                   (let ((pd (pop-scc-discard (eqstate-pstack es2) u (eqstate-pmap es2))))
+                     (vec nil 999999999
+                          (make-eqstate (eqstate-pos es2) (put (eqstate-neg es2) pk t)
+                                        (cdr pd) (eqstate-dpar es2) (car pd) (eqstate-nid es2))))
+                   (let* ((md0 (at r 1))
+                          (mf (if (fx< md0 999999999)
+                                (dpar-find (eqstate-dpar es2) md0)
+                                (cons 999999999 (eqstate-dpar es2))))
+                          (md (car mf)) (dp2 (cdr mf)))
+                     (if (fx>= md u)
+                       (let ((pr (pop-scc-promote (eqstate-pstack es2) u
+                                                  (put (eqstate-pos es2) pk t) (eqstate-pmap es2))))
+                         (vec t 999999999
+                              (make-eqstate (at pr 1) (eqstate-neg es2) (at pr 2) dp2 (at pr 0) (eqstate-nid es2))))
+                       (vec t md
+                            (make-eqstate (eqstate-pos es2) (eqstate-neg es2)
+                                          (put (eqstate-pmap es2) pk md) (put dp2 u md)
+                                          (cons (cons pk u) (eqstate-pstack es2)) (eqstate-nid es2)))))))))))
+         (_ (vec nil 999999999 es))))
+      (_ (vec nil 999999999 es))))
+
+  ;; Check whether two MirTypes are structurally compatible under `sx`, returning `(ok . (proven-pos . proven-neg))`.
+  (def mirtype-equiv? ((a fe/MirType) (b fe/MirType) (sx SchemaIdx)
+                       (seen (pair (map str bool) (map str bool))))
+      -> (pair bool (pair (map str bool) (map str bool)))
+    (let* ((es0 (make-eqstate (car seen) (cdr seen) (map) (map) nil 1))
+           (r (mirtype-eq-go a b sx (map) es0))
+           (es1 (at r 2)))
+      (cons (at r 0) (cons (eqstate-pos es1) (eqstate-neg es1)))))
+
+  ;; Check whether two MirCtor lists share exact identical indices and names (O(C)).
+  (def- ctors-id-same? ((ca (list fe/MirCtor)) (cb (list fe/MirCtor))) -> bool
+    (cond
+      ((and (null ca) (null cb)) t)
+      ((or (null ca) (null cb)) nil)
+      ((and (fx= (fe/mirctor-ctor-id (car ca)) (fe/mirctor-ctor-id (car cb)))
+            (equal (fe/mirctor-name (car ca)) (fe/mirctor-name (car cb))))
+       (ctors-id-same? (cdr ca) (cdr cb)))
+      (t nil)))
+
+  ;; Verify two MirTypeDef lists have identical type indices and constructor IDs for O(1) identity fast path.
+  (def- typedefs-id-same? ((ta (list fe/MirTypeDef)) (tb (list fe/MirTypeDef))) -> bool
+    (cond
+      ((and (null ta) (null tb)) t)
+      ((or (null ta) (null tb)) nil)
+      (t
+       (let ((a (car ta)) (b (car tb)))
+         (if (and (fx= (fe/mirtypedef-type-idx a) (fe/mirtypedef-type-idx b))
+                  (equal (fe/mirtypedef-name a) (fe/mirtypedef-name b))
+                  (eq (fe/mirtypedef-is-adt a) (fe/mirtypedef-is-adt b))
+                  (ctors-id-same? (fe/mirtypedef-ctors a) (fe/mirtypedef-ctors b)))
+           (typedefs-id-same? (cdr ta) (cdr tb))
+           nil)))))
+
+  ;; True when old-mir and new-mir have identical schema hash and typedef/ctor indices.
+  (def mir-schema-identical? ((old-mir fe/MirMod) (new-mir fe/MirMod)) -> bool
+    (and (equal (fe/fe-schema-hash-hex old-mir) (fe/fe-schema-hash-hex new-mir))
+         (typedefs-id-same? (fe/mirmod-types old-mir) (fe/mirmod-types new-mir)))))

@@ -48,6 +48,13 @@
 #if defined(ALIEN_ML_RT_COMMON_H) && !defined(RT_CUDA_TOPK_FAST_BIND_DONE)
 #define RT_CUDA_TOPK_FAST_BIND_DONE 1
 
+#ifndef ALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES
+#error "ext/ml/rt_cuda_topk_fast.h requires -DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES + rt_cuda_recsys_fast_leaves.o"
+#endif
+extern int64_t rcf_as_parse_mode(const uint8_t *s, int64_t n);
+extern int64_t rcf_as_topk_plan(int64_t is_mock, int64_t B, int64_t N, int64_t K, int64_t largest,
+                                uint8_t *out, int64_t out_n);
+
 #define RT_TOPK_FAST_ENTS 32
 
 typedef struct RtTopkFastFns {
@@ -69,10 +76,10 @@ static unsigned g_rt_topk_fast_next = 0;
 /* 0 = disabled (single-CTA radix), 1 = default enabled, 2 = strict (error if unavailable). */
 static inline int rt_topk_fast_mode(void) {
     const char *v = getenv("ALIEN_ML_TOPK_FAST");
-    if (!v || !v[0]) return 1;
-    if (strcmp(v, "0") == 0) return 0;
-    if (strcmp(v, "2") == 0) return 2;
-    return 1;
+    if (!v) return 1;
+    int64_t n = !v[0] ? 0 : !v[1] ? 1 : !v[2] ? 2 : 3;
+    int64_t m = rcf_as_parse_mode((const uint8_t *)v, n);
+    return m < 0 ? 0 : (int)m;
 }
 
 /* Binds the fast 2-pass top-K functions of mod for session st. */
@@ -131,16 +138,14 @@ __attribute__((unused)) static bool rt_topk_fast_lookup(const RtState *st, RtTop
 #if defined(RT_TOPK_FAST_HOST) && defined(RT_CUDA_TOPK_FAST_BIND_DONE) && !defined(RT_CUDA_TOPK_FAST_HOST_DONE)
 #define RT_CUDA_TOPK_FAST_HOST_DONE 1
 
-/* Chooses partition count P (CTAs per row) to saturate SMs in whole waves while keeping P * K <= 4096. */
-static inline uint32_t rt_topk_fast_parts(int64_t B, int64_t N, int64_t K) {
-    uint32_t p_target = (B == 1) ? 64u : (B <= 4) ? 32u : (B <= 12) ? 18u : (B <= 16) ? 16u : (B <= 32) ? 8u : 4u;
-    uint32_t p_max_k = (uint32_t)(4096 / K);
-    uint32_t p_max_n = (uint32_t)(N / 512);
-    uint32_t P = p_target;
-    if (P > p_max_k) P = p_max_k;
-    if (P > p_max_n) P = p_max_n;
-    return P;
-}
+typedef struct RcfTopkPlan {
+    int64_t parts, out_numel, tail_off, alloc_numel, chunk32, m32, lg32;
+} RcfTopkPlan;
+_Static_assert(sizeof(RcfTopkPlan) == 56 && offsetof(RcfTopkPlan, parts) == 0 &&
+               offsetof(RcfTopkPlan, out_numel) == 8 && offsetof(RcfTopkPlan, tail_off) == 16 &&
+               offsetof(RcfTopkPlan, alloc_numel) == 24 && offsetof(RcfTopkPlan, chunk32) == 32 &&
+               offsetof(RcfTopkPlan, m32) == 40 && offsetof(RcfTopkPlan, lg32) == 48,
+               "RcfTopkPlan ABI");
 
 /* Resolves fast top-K functions. Returns 1 (use fast), 0 (fallback radix), -1 (strict error). */
 static int rt_topk_fast_select(RtState *st, bool eligible, RtTopkFastFns *fn,
@@ -156,65 +161,46 @@ static int rt_topk_fast_select(RtState *st, bool eligible, RtTopkFastFns *fn,
     return 0;
 }
 
-/* Launches 2-pass multi-CTA TOPK_F32 for wide low-batch shapes (N >= 4096, 1 <= K <= 128, 1 <= B <= 64).
- * Scratch (B * P * K * 8 bytes) lives in an aligned tail of the output vals slot so it is 100%
- * CUDA-Graph capture/replay safe with zero extra cuMemAlloc calls and zero aliasing across ops.
+/* Launches 2-pass multi-CTA TOPK_F32 for wide low-batch shapes via rcf_as_topk_plan.
  * Returns 1 when handled, 0 when the single-CTA radix kernel should run, -1 on error. */
 static int rt_topk_fast_run(RtState *st, const RtSlot *x, int64_t B, int64_t N, int64_t K, int largest,
                             RtSlot *idx, uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
-    if (st->cu.is_mock || N < 4096 || K < 1 || K > 128 || B < 1 || B > 64) return 0;
-    uint32_t P = rt_topk_fast_parts(B, N, K);
-    if (P < 2u) return 0;
+    RcfTopkPlan pl;
+    int64_t prc = rcf_as_topk_plan(st->cu.is_mock ? 1 : 0, B, N, K, largest, (uint8_t *)&pl, (int64_t)sizeof(pl));
+    if (prc <= 0) {
+        if (prc < 0) {
+            rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "TOPK_F32 fast plan failed");
+            return -1;
+        }
+        return 0;
+    }
     RtTopkFastFns fn;
     int sel = rt_topk_fast_select(st, true, &fn, errcode, errbuf, errsz);
     if (sel <= 0) return sel;
-
-    int64_t out_numel = B * K;
-    /* Align scratch tail to 16 bytes (4 floats) after vals[B * K]. */
-    int64_t tail_off = (out_numel + 3) & ~(int64_t)3;
-    int64_t scratch_f32 = B * (int64_t)P * K * 2; /* 2 f32s = 8 bytes per u64 composite */
-    int64_t alloc_numel = 0;
-    if (__builtin_add_overflow(tail_off, scratch_f32, &alloc_numel)) return 0;
-
-    int slot = rt_alloc_slot_ex(st, DT_F32, alloc_numel, false, out_h, errbuf, errsz);
+    int slot = rt_alloc_slot_ex(st, DT_F32, pl.alloc_numel, false, out_h, errbuf, errsz);
     if (slot < 0) {
         rt_cuda_plan_err(errcode, NULL, 0, "ERR_OOM", "");
         return -1;
     }
     RtSlot *s = &st->slots[slot];
-    size_t keep_bytes = (size_t)out_numel * 4u;
+    size_t keep_bytes = (size_t)pl.out_numel * 4u;
     if (st->active_bytes >= s->nbytes - keep_bytes) st->active_bytes -= s->nbytes - keep_bytes;
-    s->numel = out_numel;
+    s->numel = pl.out_numel;
     s->nbytes = keep_bytes;
-
-    CUdeviceptr px = x->dev_ptr;
-    CUdeviceptr pv = s->dev_ptr;
-    CUdeviceptr pi = idx->dev_ptr;
-    CUdeviceptr pscr = pv + (CUdeviceptr)((size_t)tail_off * 4u);
-
-    uint32_t n32 = (uint32_t)N, k32 = (uint32_t)K;
-    uint32_t n4 = (n32 + 3u) / 4u;
-    uint32_t chunk32 = ((n4 + P - 1u) / P) * 4u;
-    uint32_t lg32 = largest ? 1u : 0u;
-    uint32_t m32 = P * k32;
-
+    CUdeviceptr px = x->dev_ptr, pv = s->dev_ptr, pi = idx->dev_ptr;
+    CUdeviceptr pscr = pv + (CUdeviceptr)((size_t)pl.tail_off * 4u);
+    uint32_t P = (uint32_t)pl.parts, n32 = (uint32_t)N, k32 = (uint32_t)K;
+    uint32_t chunk32 = (uint32_t)pl.chunk32, lg32 = (uint32_t)pl.lg32, m32 = (uint32_t)pl.m32;
     void *p1[7] = { &px, &pscr, &n32, &k32, &P, &chunk32, &lg32 };
-    CUresult r = st->cu.cuLaunchKernel(fn.stage1, P, (unsigned int)B, 1u, 512u, 1u, 1u,
-                                       0, st->cu.stream, p1, NULL);
-    if (r != CUDA_SUCCESS) {
-        rt_free_slot_idx(st, slot);
-        *out_h = 0;
+    void *p2a[7] = { &px, &pscr, &pv, &pi, &n32, &k32, &m32 };
+    if (st->cu.cuLaunchKernel(fn.stage1, P, (unsigned int)B, 1u, 512u, 1u, 1u, 0, st->cu.stream, p1, NULL) != CUDA_SUCCESS) {
+        rt_free_slot_idx(st, slot); *out_h = 0;
         rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_CUDA", "TOPK_F32 fast stage1 launch failed");
         return -1;
     }
     st->cuda_launches++;
-
-    void *p2a[7] = { &px, &pscr, &pv, &pi, &n32, &k32, &m32 };
-    r = st->cu.cuLaunchKernel(fn.merge, (unsigned int)B, 1u, 1u, 512u, 1u, 1u,
-                              0, st->cu.stream, p2a, NULL);
-    if (r != CUDA_SUCCESS) {
-        rt_free_slot_idx(st, slot);
-        *out_h = 0;
+    if (st->cu.cuLaunchKernel(fn.merge, (unsigned int)B, 1u, 1u, 512u, 1u, 1u, 0, st->cu.stream, p2a, NULL) != CUDA_SUCCESS) {
+        rt_free_slot_idx(st, slot); *out_h = 0;
         rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_CUDA", "TOPK_F32 fast merge launch failed");
         return -1;
     }

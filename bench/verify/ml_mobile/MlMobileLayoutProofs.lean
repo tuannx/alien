@@ -31,35 +31,21 @@ def interleaveInv (R C Bq nb idx : Nat) : Nat × Nat × Nat :=
 def paddedRows (rows R : Nat) : Nat :=
   ((rows + R - 1) / R) * R
 
+private theorem mla {a n b m : Nat} (ha : a < n) (hb : b < m) : a * m + b < n * m := by
+  have := Nat.mul_le_mul_right m ha; rw [Nat.succ_mul] at this; omega
+
+private theorem dm {a b m : Nat} (h : b < m) : (a * m + b) / m = a /\ (a * m + b) % m = b := by
+  rw [Nat.add_comm, Nat.add_mul_div_right _ _ (by omega), Nat.add_mul_mod_self_right, Nat.div_eq_of_lt h,
+    Nat.mod_eq_of_lt h]
+  exact .intro (Nat.zero_add a) rfl
+
 private theorem in_block_lt (R C Bq r i : Nat)
     (hR : 0 < R) (hC : 0 < C) (hdiv : Bq % C = 0) (hi : i < Bq) :
-    (i / C) * (R * C) + (r % R) * C + (i % C) < R * Bq := by
-  have hq : i / C < Bq / C := by
-    have hb : Bq = (Bq / C) * C := by
-      have := Nat.div_add_mod Bq C
-      rw [hdiv, Nat.add_zero, Nat.mul_comm] at this
-      exact this.symm
-    have hi2 : i < (Bq / C) * C := by rw [<- hb]; exact hi
-    exact Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; exact hi2)
-  have hrl : r % R < R := Nat.mod_lt r hR
-  have him : i % C < C := Nat.mod_lt i hC
-  have h1 : (r % R) * C + (i % C) < R * C := by
-    have : (r % R + 1) * C <= R * C := Nat.mul_le_mul_right C (Nat.succ_le_of_lt hrl)
-    rw [Nat.add_mul, Nat.one_mul] at this
-    omega
-  have h2 : (i / C + 1) * (R * C) <= (Bq / C) * (R * C) :=
-    Nat.mul_le_mul_right (R * C) (Nat.succ_le_of_lt hq)
-  have h3 : (Bq / C) * (R * C) = R * Bq := by
-    have hb : C * (Bq / C) = Bq := by
-      have := Nat.div_add_mod Bq C
-      rw [hdiv, Nat.add_zero] at this
-      exact this
-    calc
-      (Bq / C) * (R * C) = R * (C * (Bq / C)) := by
-        rw [Nat.mul_comm (Bq / C), Nat.mul_assoc, Nat.mul_comm C (Bq / C)]
-      _ = R * Bq := by rw [hb]
-  rw [Nat.add_mul, Nat.one_mul] at h2
-  omega
+    (i / C) * (R * C) + ((r % R) * C + (i % C)) < R * Bq := by
+  have hb := Nat.div_add_mod Bq C; rw [hdiv, Nat.add_zero] at hb
+  have h := mla (Nat.div_lt_of_lt_mul (show i < C * (Bq / C) by omega)) (mla (Nat.mod_lt r hR) (Nat.mod_lt i hC))
+  generalize Bq / C = q at h hb; subst hb
+  rwa [Nat.mul_comm q, Nat.mul_assoc] at h
 
 /-- B16 [M] W1: The stated inverse recovers `(r, b, i)` on every valid coordinate `(r < rows, b < nb, i < Bq)`
     for `R in {4, 8}` and `C > 0` dividing `Bq`. -/
@@ -68,48 +54,12 @@ theorem interleave_inverse (R C Bq nb r b i : Nat)
     (hb : b < nb) (hi : i < Bq) :
     interleaveInv R C Bq nb (interleaveIdx R C Bq nb r b i) = (r, b, i) := by
   have hRpos : 0 < R := by omega
-  have hBqPos : 0 < Bq := Nat.lt_of_le_of_lt (Nat.zero_le i) hi
-  have hRBq : 0 < R * Bq := Nat.mul_pos hRpos hBqPos
-  have hRC : 0 < R * C := Nat.mul_pos hRpos hC
-  have hin : (i / C) * (R * C) + (r % R) * C + (i % C) < R * Bq :=
-    in_block_lt R C Bq r i hRpos hC hdiv hi
   have hidx : interleaveIdx R C Bq nb r b i =
-      ((r / R) * nb + b) * (R * Bq) + ((i / C) * (R * C) + (r % R) * C + (i % C)) := by
+      ((r / R) * nb + b) * (R * Bq) + ((i / C) * (R * C) + ((r % R) * C + (i % C))) := by
     simp only [interleaveIdx]; omega
-  have hslot : interleaveIdx R C Bq nb r b i / (R * Bq) = (r / R) * nb + b := by
-    rw [hidx, Nat.mul_comm ((r / R) * nb + b), Nat.mul_add_div hRBq, Nat.div_eq_of_lt hin, Nat.add_zero]
-  have hrem : interleaveIdx R C Bq nb r b i % (R * Bq) =
-      (i / C) * (R * C) + ((r % R) * C + (i % C)) := by
-    rw [hidx, Nat.mul_comm ((r / R) * nb + b), Nat.mul_add_mod, Nat.mod_eq_of_lt hin]
-    omega
-  have hnbPos : 0 < nb := Nat.lt_of_le_of_lt (Nat.zero_le b) hb
-  have hrg : ((r / R) * nb + b) / nb = r / R := by
-    rw [Nat.mul_comm (r / R), Nat.mul_add_div hnbPos, Nat.div_eq_of_lt hb, Nat.add_zero]
-  have hb' : ((r / R) * nb + b) % nb = b := by
-    rw [Nat.mul_comm (r / R), Nat.mul_add_mod, Nat.mod_eq_of_lt hb]
-  have hrl : r % R < R := Nat.mod_lt r hRpos
-  have him : i % C < C := Nat.mod_lt i hC
-  have hsub : (r % R) * C + (i % C) < R * C := by
-    have : (r % R + 1) * C <= R * C := Nat.mul_le_mul_right C (Nat.succ_le_of_lt hrl)
-    rw [Nat.add_mul, Nat.one_mul] at this
-    omega
-  have hch : ((i / C) * (R * C) + ((r % R) * C + (i % C))) / (R * C) = i / C := by
-    rw [Nat.mul_comm (i / C), Nat.mul_add_div hRC, Nat.div_eq_of_lt hsub, Nat.add_zero]
-  have hic : ((i / C) * (R * C) + ((r % R) * C + (i % C))) % (R * C) = (r % R) * C + (i % C) := by
-    rw [Nat.mul_comm (i / C), Nat.mul_add_mod, Nat.mod_eq_of_lt hsub]
-  have hlane : ((r % R) * C + (i % C)) / C = r % R := by
-    rw [Nat.mul_comm (r % R), Nat.mul_add_div hC, Nat.div_eq_of_lt him, Nat.add_zero]
-  have hj : ((r % R) * C + (i % C)) % C = i % C := by
-    rw [Nat.mul_comm (r % R), Nat.mul_add_mod, Nat.mod_eq_of_lt him]
-  have hrRec : (r / R) * R + r % R = r := by
-    have := Nat.div_add_mod r R
-    rw [Nat.mul_comm] at this
-    exact this
-  have hiRec : (i / C) * C + i % C = i := by
-    have := Nat.div_add_mod i C
-    rw [Nat.mul_comm] at this
-    exact this
-  simp only [interleaveInv, hslot, hrem, hrg, hb', hch, hic, hlane, hj, hrRec, hiRec]
+  have h4 := dm (a := r % R) (Nat.mod_lt i hC)
+  simp only [interleaveInv, hidx, dm (in_block_lt R C Bq r i hRpos hC hdiv hi), dm hb,
+    dm (mla (Nat.mod_lt r hRpos) (Nat.mod_lt i hC)), h4, Nat.div_add_mod']
 
 /-- B14 [M] W1: The interleave map is injective on `[0, rows) x [0, nb) x [0, Bq)`. -/
 theorem interleave_injective (R C Bq nb rows r1 b1 i1 r2 b2 i2 : Nat)
@@ -119,12 +69,8 @@ theorem interleave_injective (R C Bq nb rows r1 b1 i1 r2 b2 i2 : Nat)
     (heq : interleaveIdx R C Bq nb r1 b1 i1 = interleaveIdx R C Bq nb r2 b2 i2) :
     r1 = r2 /\ b1 = b2 /\ i1 = i2 := by
   have h1 := interleave_inverse R C Bq nb r1 b1 i1 hR hC hdiv hb1 hi1
-  have h2 := interleave_inverse R C Bq nb r2 b2 i2 hR hC hdiv hb2 hi2
-  rw [heq] at h1
-  have hpair : (r1, b1, i1) = (r2, b2, i2) := h1.symm.trans h2
-  injection hpair with hr hbi
-  injection hbi with hb hi
-  exact ⟨hr, hb, hi⟩
+  rw [heq, interleave_inverse R C Bq nb r2 b2 i2 hR hC hdiv hb2 hi2] at h1
+  cases h1; exact .intro rfl (.intro rfl rfl)
 
 /-- B15 [M] W1: Every interleaved offset lies strictly inside `[0, ceil(rows / R) * R * nb * Bq)`. -/
 theorem interleave_extent (R C Bq nb rows r b i : Nat)
@@ -132,33 +78,10 @@ theorem interleave_extent (R C Bq nb rows r b i : Nat)
     (hr : r < rows) (hb : b < nb) (hi : i < Bq) :
     interleaveIdx R C Bq nb r b i < paddedRows rows R * nb * Bq := by
   have hRpos : 0 < R := by omega
-  have hrg : r / R < (rows + R - 1) / R := by
-    have hlt : r < ((rows + R - 1) / R) * R := by
-      have hdivmod := Nat.div_add_mod (rows + R - 1) R
-      have hmod : (rows + R - 1) % R < R := Nat.mod_lt _ hRpos
-      rw [Nat.mul_comm] at hdivmod
-      omega
-    exact Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; exact hlt)
-  have hslot_lt : (r / R) * nb + b < ((rows + R - 1) / R) * nb := by
-    have h1 : (r / R + 1) * nb <= ((rows + R - 1) / R) * nb :=
-      Nat.mul_le_mul_right nb (Nat.succ_le_of_lt hrg)
-    rw [Nat.add_mul, Nat.one_mul] at h1
-    omega
-  have hin : (i / C) * (R * C) + (r % R) * C + (i % C) < R * Bq :=
-    in_block_lt R C Bq r i hRpos hC hdiv hi
-  have hbound : ((r / R) * nb + b + 1) * (R * Bq) <= ((rows + R - 1) / R) * nb * (R * Bq) :=
-    Nat.mul_le_mul_right (R * Bq) (Nat.succ_le_of_lt hslot_lt)
-  have hpad : ((rows + R - 1) / R) * nb * (R * Bq) = paddedRows rows R * nb * Bq := by
-    simp only [paddedRows]
-    let g := (rows + R - 1) / R
-    show g * nb * (R * Bq) = g * R * nb * Bq
-    calc
-      g * nb * (R * Bq) = g * nb * R * Bq := by rw [<- Nat.mul_assoc]
-      _ = g * (nb * R) * Bq := by rw [Nat.mul_assoc g nb R]
-      _ = g * (R * nb) * Bq := by rw [Nat.mul_comm nb R]
-      _ = g * R * nb * Bq := by rw [<- Nat.mul_assoc g R nb]
-  rw [Nat.add_mul, Nat.one_mul, hpad] at hbound
-  simp only [interleaveIdx]
+  have hrg : r / R < (rows + R - 1) / R := Nat.div_lt_of_lt_mul (by
+    have := Nat.div_add_mod (rows + R - 1) R; have := Nat.mod_lt (rows + R - 1) hRpos; omega)
+  have h := mla (mla hrg hb) (in_block_lt R C Bq r i hRpos hC hdiv hi)
+  simp only [interleaveIdx, paddedRows, Nat.mul_assoc, Nat.mul_left_comm nb R] at h |-
   omega
 
 /-- GGUF tensor data types supported by AMPK v1 (Appendix A.3). -/
@@ -232,15 +155,8 @@ def validLayout (dt : DType) (lay : Nat) : Prop :=
 
 private theorem paddedRows_bounds (rows R : Nat) (hR : 0 < R) :
     rows <= paddedRows rows R /\ paddedRows rows R < rows + R := by
-  unfold paddedRows
-  have hdm := Nat.div_add_mod (rows + R - 1) R
-  have hmod := Nat.mod_lt (rows + R - 1) hR
-  rw [Nat.mul_comm] at hdm
-  omega
-
-private theorem dt_split_sum (dt : DType) :
-    dtQuantBytes dt + dtScaleBytes dt = dtBlockBytes dt := by
-  cases dt <;> rfl
+  have := Nat.div_add_mod' (rows + R - 1) R; have := Nat.mod_lt (rows + R - 1) hR
+  unfold paddedRows; omega
 
 /-- B18 [M] W2: Layout size formula over the complete validator-accepted domain:
     (1) Unconditionally for all `rows, cols : Nat` (no span hypothesis): layouts 0 and 3 occupy
@@ -266,26 +182,13 @@ theorem layout_size_formula (dt : DType) (lay rows cols : Nat)
       layoutQuantSize dt lay rows cols < 2^48 /\
       layoutScaleSize dt lay rows cols < 2^48 /\
       layoutQuantSize dt lay rows cols + layoutScaleSize dt lay rows cols < 2^48) := by
-  have hsplit : forall a : Nat, a * dtQuantBytes dt + a * dtScaleBytes dt = a * dtBlockBytes dt := by
-    intro a
-    rw [<- Nat.mul_add, dt_split_sum dt]
+  have hs : forall a, a * dtQuantBytes dt + a * dtScaleBytes dt = a * dtBlockBytes dt := fun a => by
+    rw [<- Nat.mul_add]; cases dt <;> rfl
   have hpad4 := paddedRows_bounds rows 4 (by omega)
   have hpad8 := paddedRows_bounds rows 8 (by omega)
-  refine ⟨?_, ?_, ?_, ?_, ?_⟩
-  · intro hl; subst hl; simp [layoutQuantSize, layoutScaleSize, ggufSize]
-  · intro hl; subst hl
-    simp only [layoutQuantSize, layoutScaleSize, ggufSize]
-    exact hsplit (rows * (cols / dtBlockElems dt))
-  · intro hl; subst hl
-    refine ⟨?_, hpad4.1, hpad4.2⟩
-    simp only [layoutQuantSize, layoutScaleSize]
-    exact hsplit (paddedRows rows 4 * (cols / dtBlockElems dt))
-  · intro hl; subst hl
-    refine ⟨?_, hpad8.1, hpad8.2⟩
-    simp only [layoutQuantSize, layoutScaleSize]
-    exact hsplit (paddedRows rows 8 * (cols / dtBlockElems dt))
-  · intro spanSize hspan hqfit hsfit
-    omega
+  refine .intro (fun h => ?_) (.intro (fun h => ?_) (.intro (fun h => ?_) (.intro (fun h => ?_)
+    fun _ _ _ _ => by omega))) <;> subst h <;>
+    simp only [layoutQuantSize, layoutScaleSize, ggufSize, hs, hpad4, hpad8, true_and]
 
 /-- Number of row groups of size `R` covering `rows` rows: `ceil(rows / R)`. -/
 def numGroups (rows R : Nat) : Nat :=
@@ -306,81 +209,30 @@ def rowInThread (rows R nt tid r : Nat) : Prop :=
 
 private theorem slice_adjacent (tid nt total : Nat) (_ht : tid + 1 < nt) :
     sliceEnd tid nt total = sliceBegin (tid + 1) nt total := by
-  unfold sliceEnd sliceBegin
-  have h1 : (tid + 1) * (total / nt) = tid * (total / nt) + (total / nt) := by
-    rw [Nat.add_mul, Nat.one_mul]
-  rw [h1]
-  by_cases hlt : tid < total % nt
-  · by_cases hlt2 : tid + 1 < total % nt
-    · simp only [hlt, hlt2, ite_true]; omega
-    · simp only [hlt, hlt2, ite_true, ite_false]; omega
-  · have hlt2 : ¬ (tid + 1 < total % nt) := by omega
-    simp only [hlt, hlt2, ite_false]; omega
+  unfold sliceEnd sliceBegin; rw [Nat.add_one_mul]; split <;> split <;> omega
 
 private theorem slice_end_last (nt total : Nat) (hnt : 0 < nt) :
     sliceEnd (nt - 1) nt total = total := by
-  unfold sliceEnd sliceBegin
-  have hmod : total % nt < nt := Nat.mod_lt total hnt
-  have hdm : nt * (total / nt) + total % nt = total := by
-    have := Nat.div_add_mod total nt
-    omega
-  have hmul : (nt - 1) * (total / nt) + (total / nt) = nt * (total / nt) := by
-    have h1 : ((nt - 1) + 1) * (total / nt) = (nt - 1) * (total / nt) + (total / nt) := by
-      rw [Nat.add_mul, Nat.one_mul]
-    have h2 : (nt - 1) + 1 = nt := by omega
-    rw [h2] at h1
-    exact h1.symm
-  by_cases hlt : nt - 1 < total % nt
-  · simp only [hlt, ite_true]
-    omega
-  · simp only [hlt, ite_false]
-    omega
-
-private theorem slice_mono (t1 t2 nt total : Nat) (hle : t1 <= t2) :
-    sliceBegin t1 nt total <= sliceBegin t2 nt total := by
-  unfold sliceBegin
-  have hm := Nat.mul_le_mul_right (total / nt) hle
-  split <;> split <;> omega
+  have h := Nat.add_one_mul (nt - 1) (total / nt); rw [Nat.sub_add_cancel hnt] at h
+  have := Nat.div_add_mod total nt; have := Nat.mod_lt total hnt
+  unfold sliceEnd sliceBegin; split <;> omega
 
 private theorem slice_end_le_begin (t1 t2 nt total : Nat) (hlt : t1 < t2) (ht2 : t2 < nt) :
     sliceEnd t1 nt total <= sliceBegin t2 nt total := by
-  have hadj := slice_adjacent t1 nt total (by omega)
-  have hm := slice_mono (t1 + 1) t2 nt total (by omega)
-  omega
+  rw [slice_adjacent t1 nt total (by omega)]; unfold sliceBegin
+  have := Nat.mul_le_mul_right (total / nt) (show t1 + 1 <= t2 from hlt); split <;> split <;> omega
 
 private theorem exists_tid_for_item (nt total g : Nat) (hnt : 0 < nt) (hg : g < total) :
     exists tid, tid < nt /\ sliceBegin tid nt total <= g /\ g < sliceEnd tid nt total := by
-  suffices h : forall k, k <= nt -> g < (if k = 0 then 0 else sliceEnd (k - 1) nt total) ->
-      exists tid, tid < k /\ sliceBegin tid nt total <= g /\ g < sliceEnd tid nt total by
-    have hlast := slice_end_last nt total hnt
-    have hne : nt ≠ 0 := by omega
-    have hlt : g < (if nt = 0 then 0 else sliceEnd (nt - 1) nt total) := by
-      simp only [hne, ite_false, hlast]; exact hg
-    exact h nt (Nat.le_refl nt) hlt
-  intro k
-  induction k with
-  | zero =>
-    intro _ hlt; simp at hlt
-  | succ m ih =>
-    intro hm hlt
-    simp only [Nat.succ_ne_zero, ite_false, Nat.add_sub_cancel] at hlt
-    by_cases hge : sliceBegin m nt total <= g
-    · exact ⟨m, Nat.lt_succ_self m, hge, hlt⟩
-    · have hmpos : 0 < m := by
-        cases m with
-        | zero =>
-          exfalso; unfold sliceBegin at hge; simp only [Nat.zero_mul, Nat.zero_add] at hge
-          split at hge <;> omega
-        | succ p => exact Nat.succ_pos p
-      have hadj : sliceEnd (m - 1) nt total = sliceBegin m nt total := by
-        have := slice_adjacent (m - 1) nt total (by omega)
-        have hsub : m - 1 + 1 = m := by omega
-        rwa [hsub] at this
-      have hne : m ≠ 0 := by omega
-      have hprev : g < (if m = 0 then 0 else sliceEnd (m - 1) nt total) := by
-        simp only [hne, ite_false, hadj]; omega
-      rcases ih (by omega) hprev with ⟨tid, htid, hb, he⟩
-      exact ⟨tid, Nat.lt_succ_of_lt htid, hb, he⟩
+  have key : forall k, k < nt -> g < sliceEnd k nt total ->
+      exists tid, tid < nt /\ sliceBegin tid nt total <= g /\ g < sliceEnd tid nt total := by
+    intro k; induction k with
+    | zero => exact fun h1 h2 => .intro 0 (.intro h1 (.intro (by unfold sliceBegin; split <;> omega) h2))
+    | succ k ih =>
+      intro h1 h2; by_cases hb : sliceBegin (k + 1) nt total <= g
+      . exact .intro (k + 1) (.intro h1 (.intro hb h2))
+      . exact ih (by omega) (by rw [slice_adjacent k nt total h1]; omega)
+  exact key (nt - 1) (by omega) (by rw [slice_end_last nt total hnt]; exact hg)
 
 /-- B19 [M] W2: The static thread partition by row groups (`R in {1, 4, 8}`) covers `[0, rows)`
     exactly once across threads `0 .. nt - 1` for every thread count `nt in 1..64`. -/
@@ -395,27 +247,15 @@ theorem row_partition_cover (rows R nt : Nat)
         forall tid', tid' < nt -> rowInThread rows R nt tid' r -> tid' = tid) := by
   have hRpos : 0 < R := by omega
   have hntpos : 0 < nt := by omega
-  refine ⟨?_, slice_end_last nt (numGroups rows R) hntpos,
-          fun tid ht => slice_adjacent tid nt (numGroups rows R) ht, ?_⟩
-  · unfold sliceBegin; simp
-  · intro r hr
-    have hglt : r / R < numGroups rows R := by
-      unfold numGroups
-      have hdm := Nat.div_add_mod (rows + R - 1) R
-      have hmod := Nat.mod_lt (rows + R - 1) hRpos
-      rw [Nat.mul_comm] at hdm
-      have hlt : r < ((rows + R - 1) / R) * R := by omega
-      exact Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; exact hlt)
-    rcases exists_tid_for_item nt (numGroups rows R) (r / R) hntpos hglt with ⟨tid, htid, hb, he⟩
-    refine ⟨tid, htid, ⟨hb, he⟩, ?_⟩
-    intro tid' htid' ⟨hb', he'⟩
-    by_cases hlt : tid' < tid
-    · have hsep := slice_end_le_begin tid' tid nt (numGroups rows R) hlt htid
-      omega
-    · by_cases hgt : tid < tid'
-      · have hsep := slice_end_le_begin tid tid' nt (numGroups rows R) hgt htid'
-        omega
-      · omega
+  refine .intro (by unfold sliceBegin; split <;> omega) (.intro (slice_end_last nt _ hntpos)
+    (.intro (fun tid ht => slice_adjacent tid nt _ ht) fun r hr => ?_))
+  have hglt : r / R < numGroups rows R := Nat.div_lt_of_lt_mul (by
+    have := Nat.div_add_mod (rows + R - 1) R; have := Nat.mod_lt (rows + R - 1) hRpos; unfold numGroups; omega)
+  cases exists_tid_for_item nt (numGroups rows R) (r / R) hntpos hglt; rename_i tid h
+  refine .intro tid (.intro h.1 (.intro h.2 fun t' ht' h' => ?_))
+  unfold rowInThread at h'
+  have := fun hl => slice_end_le_begin t' tid nt (numGroups rows R) hl h.1
+  have := fun hl => slice_end_le_begin tid t' nt (numGroups rows R) hl ht'; omega
 
 /-- 16 KiB Metal no-copy buffer wrap alignment (Section 4.3, Appendix A.3). -/
 def spanAlign : Nat := 16384
@@ -466,27 +306,11 @@ theorem span_cover (spans : List WeightSpan) (sIdx arrOff arrSize : Nat)
       rel < spans[sIdx].size /\
       spans[sIdx].offset + rel = off /\
       forall j (hj : j < spans.length), inSpan spans[j] off -> j = sIdx) := by
-  have hsProps := hvalid.1 sIdx hsIdx
-  refine ⟨hsProps.1, hsProps.2.1, hsProps.2.2.1, hsProps.2.2.2, ?_⟩
-  intro off hlo hhi
-  have hIn : inSpan spans[sIdx] off := by
-    unfold inSpan
-    unfold arrayInSpan at harr
-    omega
-  refine ⟨hIn, ?_, ?_, ?_⟩
-  · unfold inSpan at hIn
-    omega
-  · unfold inSpan at hIn
-    omega
-  · intro j hj hInJ
-    unfold inSpan at hIn hInJ
-    by_cases hlt : j < sIdx
-    · have hsep := hvalid.2 j sIdx hj hsIdx hlt
-      omega
-    · by_cases hgt : sIdx < j
-      · have hsep := hvalid.2 sIdx j hsIdx hj hgt
-        omega
-      · omega
+  have hs := hvalid.1 sIdx hsIdx
+  refine .intro hs.1 (.intro hs.2.1 (.intro hs.2.2.1 (.intro hs.2.2.2 fun off hlo hhi => ?_)))
+  unfold arrayInSpan at harr; unfold inSpan
+  refine .intro (by omega) (.intro (by omega) (.intro (by omega) fun j hj hInJ => ?_))
+  have := fun h => hvalid.2 j sIdx hj hsIdx h; have := fun h => hvalid.2 sIdx j hsIdx hj h; omega
 
 /-- R1-L1 [M]: A8_256 16-byte `bsum` slice bounds and field disjointness (`ab + 4u`, length 16, inside
     each 276-byte block): for every block `b < nb`, sub-block `j < 8`, and byte `k < 2`, the 2-byte
@@ -498,10 +322,7 @@ theorem a8_256_bsum_slice_disjoint_and_inbounds (nb b j1 j2 k1 k2 : Nat)
     let off := b * 276 + 4 + 2 * j1 + k1
     b * 276 + 4 <= off /\ off < b * 276 + 20 /\ off < nb * 276 /\
     (b * 276 + 4 + 2 * j1 + k1 = b * 276 + 4 + 2 * j2 + k2 -> j1 = j2 /\ k1 = k2) := by
-  dsimp only
-  have hblk : (b + 1) * 276 <= nb * 276 := Nat.mul_le_mul_right 276 (by omega)
-  rw [Nat.add_mul, Nat.one_mul] at hblk
-  omega
+  have := mla hb (show 275 < 276 by omega); dsimp only; omega
 
 /-- Little-endian signed 16-bit decode of two unsigned bytes `(lo, hi)` matching
     `vreinterpretq_s16_u8(vld1q_u8(p))` and `ampk_load_u16` cast to `int16_t`. -/
@@ -519,36 +340,10 @@ theorem le16_u8_pair_reinterpret_exact (lo hi : UInt8) (v : Int)
                (UInt8.ofNat (Int.toNat (if 0 <= v then v else v + 65536) / 256)) = v := by
   have hlo : lo.toNat < 256 := lo.toBitVec.isLt
   have hhi : hi.toNat < 256 := hi.toBitVec.isLt
-  constructor
-  · unfold le16Signed
-    dsimp only
-    by_cases h : lo.toNat + 256 * hi.toNat < 32768 <;> simp only [h, ↓reduceIte] <;> omega
-  · let u : Nat := Int.toNat (if 0 <= v then v else v + 65536)
-    have hu : u < 65536 := by
-      show Int.toNat (if 0 <= v then v else v + 65536) < 65536
-      by_cases hpos : 0 <= v <;> simp only [hpos, ↓reduceIte] <;> omega
-    have h1 : (UInt8.ofNat (u % 256)).toNat = u % 256 := by
-      rw [UInt8.toNat_ofNat']
-      exact Nat.mod_eq_of_lt (Nat.mod_lt u (by decide))
-    have h2 : (UInt8.ofNat (u / 256)).toNat = u / 256 := by
-      rw [UInt8.toNat_ofNat']
-      exact Nat.mod_eq_of_lt (by omega)
-    unfold le16Signed
-    change (if (UInt8.ofNat (u % 256)).toNat + 256 * (UInt8.ofNat (u / 256)).toNat < 32768
-            then (((UInt8.ofNat (u % 256)).toNat + 256 * (UInt8.ofNat (u / 256)).toNat : Nat) : Int)
-            else (((UInt8.ofNat (u % 256)).toNat + 256 * (UInt8.ofNat (u / 256)).toNat : Nat) : Int) - 65536) = v
-    rw [h1, h2]
-    have hrec : u % 256 + 256 * (u / 256) = u := by omega
-    rw [hrec]
-    by_cases hpos : 0 <= v
-    · have hue : u = Int.toNat v := by show Int.toNat (if 0 <= v then v else v + 65536) = _; simp [hpos]
-      have hlt : u < 32768 := by omega
-      simp only [hlt, ↓reduceIte]
-      omega
-    · have hue : u = Int.toNat (v + 65536) := by show Int.toNat (if 0 <= v then v else v + 65536) = _; simp [hpos]
-      have hge : ¬ (u < 32768) := by omega
-      simp only [hge, ↓reduceIte]
-      omega
+  refine .intro (by unfold le16Signed; dsimp only; split <;> omega) ?_
+  generalize hu : Int.toNat (if 0 <= v then v else v + 65536) = u
+  unfold le16Signed; simp only [UInt8.toNat_ofNat']
+  split <;> split at hu <;> omega
 
 /-- Batched row-group output flat index `(rg * m + tk) * R + r` (`R = 8` for Q8_0 L2, `R = 4` for Q4_K/Q6_K). -/
 def rgBatchOutIdx (m R rg tk r : Nat) : Nat :=
@@ -562,37 +357,12 @@ theorem rg_batch_output_bounds_and_injective (nRg m R rg1 tk1 r1 rg2 tk2 r2 : Na
     rgBatchOutIdx m R rg1 tk1 r1 < nRg * m * R /\
     (rgBatchOutIdx m R rg1 tk1 r1 = rgBatchOutIdx m R rg2 tk2 r2 ->
       rg1 = rg2 /\ tk1 = tk2 /\ r1 = r2) := by
-  have h1 : rg1 * m + tk1 < nRg * m := by
-    have hm : (rg1 + 1) * m <= nRg * m := Nat.mul_le_mul_right m (by omega)
-    rw [Nat.add_mul, Nat.one_mul] at hm
-    omega
-  have hlt : rgBatchOutIdx m R rg1 tk1 r1 < nRg * m * R := by
-    unfold rgBatchOutIdx
-    have hR : (rg1 * m + tk1 + 1) * R <= (nRg * m) * R := Nat.mul_le_mul_right R (by omega)
-    rw [Nat.add_mul, Nat.one_mul] at hR
-    omega
-  refine ⟨hlt, ?_⟩
-  intro heq
-  unfold rgBatchOutIdx at heq
-  have hr : r1 = r2 := by
-    have hmod := congrArg (· % R) heq
-    rw [Nat.mul_add_mod_self_right, Nat.mul_add_mod_self_right,
-        Nat.mod_eq_of_lt hr1, Nat.mod_eq_of_lt hr2] at hmod
-    exact hmod
-  have hq : rg1 * m + tk1 = rg2 * m + tk2 := by
-    have hRpos : 0 < R := by omega
-    have hmul : (rg1 * m + tk1) * R = (rg2 * m + tk2) * R := by omega
-    exact Nat.eq_of_mul_eq_mul_right hRpos hmul
-  have htk : tk1 = tk2 := by
-    have hmod := congrArg (· % m) hq
-    rw [Nat.mul_add_mod_self_right, Nat.mul_add_mod_self_right,
-        Nat.mod_eq_of_lt htk1, Nat.mod_eq_of_lt htk2] at hmod
-    exact hmod
-  have hrg : rg1 = rg2 := by
-    have hmpos : 0 < m := by omega
-    have hmul : rg1 * m = rg2 * m := by omega
-    exact Nat.eq_of_mul_eq_mul_right hmpos hmul
-  exact ⟨hrg, htk, hr⟩
+  unfold rgBatchOutIdx
+  refine .intro (mla (mla hrg1 htk1) hr1) fun heq => ?_
+  have h1 := dm (a := rg1 * m + tk1) hr1; have h2 := dm (a := rg2 * m + tk2) hr2; rw [heq] at h1
+  have h3 := dm (a := rg1) htk1; have h4 := dm (a := rg2) htk2
+  rw [h1.1.symm.trans h2.1] at h3
+  exact .intro (h3.1.symm.trans h4.1) (.intro (h3.2.symm.trans h4.2) (h1.2.symm.trans h2.2))
 
 /-- R1-L4 [M]: Batched row-group chunking in tiles of `B > 0` (`B = 8` or `B = 16`): every row-group
     `rg < nRg` maps uniquely to `(chunk = rg / B, local = rg % B)` with `1 <= ng <= B` and
@@ -601,12 +371,7 @@ theorem rg_chunk_cover (nRg B rg : Nat) (hB : 0 < B) (hrg : rg < nRg) :
     let rg0 := (rg / B) * B
     let ng := min B (nRg - rg0)
     rg0 + (rg % B) = rg /\ 1 <= ng /\ ng <= B /\ rg % B < ng := by
-  dsimp only
-  have hdm : (rg / B) * B + rg % B = rg := by
-    have h := Nat.div_add_mod rg B
-    simpa [Nat.mul_comm] using h
-  have hlt : rg % B < B := Nat.mod_lt rg hB
-  omega
+  have := Nat.div_add_mod' rg B; have := Nat.mod_lt rg hB; dsimp only; omega
 
 /-- R1-L5 [M]: Batched Q8_0 Layout-2 weight and scale byte bounds: for every `rg < nRg`, `b < nb`,
     quant byte `off < 256`, and scale byte `soff < 16`, both offsets stay strictly inside their
@@ -615,19 +380,7 @@ theorem rg_batch_q8_l2_weight_bounds (nRg nb rg b off soff : Nat)
     (hrg : rg < nRg) (hb : b < nb) (hoff : off < 256) (hsoff : soff < 16) :
     rg * (nb * 256) + b * 256 + off < nRg * (nb * 256) /\
     rg * (nb * 16) + b * 16 + soff < nRg * (nb * 16) := by
-  have hq1 : b * 256 + off < nb * 256 := by
-    have h : (b + 1) * 256 <= nb * 256 := Nat.mul_le_mul_right 256 (by omega)
-    rw [Nat.add_mul, Nat.one_mul] at h; omega
-  have hq2 : rg * (nb * 256) + (b * 256 + off) < nRg * (nb * 256) := by
-    have h : (rg + 1) * (nb * 256) <= nRg * (nb * 256) := Nat.mul_le_mul_right (nb * 256) (by omega)
-    rw [Nat.add_mul, Nat.one_mul] at h; omega
-  have hs1 : b * 16 + soff < nb * 16 := by
-    have h : (b + 1) * 16 <= nb * 16 := Nat.mul_le_mul_right 16 (by omega)
-    rw [Nat.add_mul, Nat.one_mul] at h; omega
-  have hs2 : rg * (nb * 16) + (b * 16 + soff) < nRg * (nb * 16) := by
-    have h : (rg + 1) * (nb * 16) <= nRg * (nb * 16) := Nat.mul_le_mul_right (nb * 16) (by omega)
-    rw [Nat.add_mul, Nat.one_mul] at h; omega
-  omega
+  have := mla hrg (mla hb hoff); have := mla hrg (mla hb hsoff); omega
 
 /-- R1-L6 [M]: Batched Q4_K / Q6_K 4-row weight and header byte bounds covering BOTH Layout-3
     (`baseOff = 0, fieldBytes = stride`) and interleaved Layout-0 (`baseOff = 16, fieldBytes = 128,
@@ -638,14 +391,6 @@ theorem rg_batch_qk_4r_weight_bounds (nRg nb stride baseOff fieldBytes rg r s of
     (hrg : rg < nRg) (hr : r < 4) (hs : s < nb) (hbf : baseOff + fieldBytes <= stride)
     (hoff : off < fieldBytes) :
     baseOff + (rg * 4 + r) * (nb * stride) + s * stride + off < (4 * nRg) * (nb * stride) := by
-  have hrow : rg * 4 + r < 4 * nRg := by omega
-  have h1 : s * stride + (baseOff + off) < nb * stride := by
-    have h : (s + 1) * stride <= nb * stride := Nat.mul_le_mul_right stride (by omega)
-    rw [Nat.add_mul, Nat.one_mul] at h; omega
-  have h2 : (rg * 4 + r) * (nb * stride) + (s * stride + (baseOff + off)) < (4 * nRg) * (nb * stride) := by
-    have h : (rg * 4 + r + 1) * (nb * stride) <= (4 * nRg) * (nb * stride) :=
-      Nat.mul_le_mul_right (nb * stride) (by omega)
-    rw [Nat.add_mul, Nat.one_mul] at h; omega
-  omega
+  have := mla (show rg * 4 + r < 4 * nRg by omega) (mla hs (show baseOff + off < stride by omega)); omega
 
 end MlMobileLayoutProofs

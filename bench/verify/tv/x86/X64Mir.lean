@@ -2177,13 +2177,7 @@ private theorem wit_exec_alloc_slow (hw : CpuFeatures) (st : X64State) (sz : Bit
     let stAfter := (st.setReg Reg64.rax (Val64.defined hp)).setReg Reg64.r12 (Val64.defined (hp + sz))
     HelperMachineExec witImg hw "rt_alloc_slow" 0x4000D0#64 s_entry (.returning stAfter []) := by
   intro hp stAfter
-  have hAbiEq : abi = { sym := "rt_alloc_slow", mayCollect := true, noReturn := false
-                      , requiresAlign16 := true, clobbersExtraBank := true, trapPayload := .none
-                      , argRegs := [Reg64.rdi], retRegs := [Reg64.rax]
-                      , clobberRegs := [Reg64.rax, Reg64.rcx, Reg64.rdx, Reg64.rsi, Reg64.rdi,
-                                        Reg64.r8, Reg64.r9, Reg64.r10, Reg64.r11, Reg64.r12, Reg64.r13] } := by
-    unfold lookupHelperAbi at hAbi; cases hAbi; rfl
-  subst hAbiEq
+  have hA0 := hAbi; unfold lookupHelperAbi at hA0; cases hA0
   have hRdi : s_entry.regs Reg64.rdi = Val64.defined sz := hReady.argsLoaded 0 Nat.zero_lt_one Nat.zero_lt_one
   have hRbp : s_entry.regs Reg64.rbp = st.regs Reg64.rbp := hReady.otherRegs Reg64.rbp (by decide) (by decide)
   have hR12 : s_entry.regs Reg64.r12 = st.regs Reg64.r12 := hReady.otherRegs Reg64.r12 (by decide) (by decide)
@@ -2354,13 +2348,7 @@ private theorem wit_exec_alloc_slow (hw : CpuFeatures) (st : X64State) (sz : Bit
 private theorem witAllocEntry_ready (hw : CpuFeatures) (sz : BitVec 64)
     (abi : X64HelperAbi) (hAbi : lookupHelperAbi "rt_alloc_slow" = some abi) :
     CallFrameReady witImg (witStateFor hw) 0x4000C0#64 [Val64.defined sz] 0x4000D0#64 abi (witAllocEntryState hw sz) := by
-  have hAbiEq : abi = { sym := "rt_alloc_slow", mayCollect := true, noReturn := false
-                      , requiresAlign16 := true, clobbersExtraBank := true, trapPayload := .none
-                      , argRegs := [Reg64.rdi], retRegs := [Reg64.rax]
-                      , clobberRegs := [Reg64.rax, Reg64.rcx, Reg64.rdx, Reg64.rsi, Reg64.rdi,
-                                        Reg64.r8, Reg64.r9, Reg64.r10, Reg64.r11, Reg64.r12, Reg64.r13] } := by
-    unfold lookupHelperAbi at hAbi; cases hAbi; rfl
-  subst hAbiEq
+  have hA0 := hAbi; unfold lookupHelperAbi at hA0; cases hA0
   have hWrInit : ∀ off : Nat, off < 8 →
       ∃ b, (witStateFor hw).mem.bytes (0x7FFF0000#64 + BitVec.ofNat 64 off) = some (b, .rw) := by
     intro off hoff
@@ -2445,12 +2433,7 @@ private theorem wit_exec_wr_slow_gen (hw : CpuFeatures) (st : X64State) (args : 
     (s_entry : X64State) (hReady : CallFrameReady witImg st st.rip args 0x4000C8#64 abi s_entry) :
     HelperMachineExec witImg hw "rt_x64_wr_slow" 0x4000C8#64 s_entry
       (.returning (st.setReg Reg64.r10 (Val64.defined 0#64)) []) := by
-  have hAbiEq : abi = { sym := "rt_x64_wr_slow", mayCollect := false, noReturn := false
-                      , requiresAlign16 := false, clobbersExtraBank := false, trapPayload := .none
-                      , argRegs := [Reg64.r10], retRegs := [Reg64.r10]
-                      , clobberRegs := [Reg64.r10, Reg64.r11] } := by
-    unfold lookupHelperAbi at hAbi; cases hAbi; rfl
-  subst hAbiEq
+  have hA0 := hAbi; unfold lookupHelperAbi at hA0; cases hA0
   have hRsp := hReady.rspVal
   let stAfter := st.setReg Reg64.r10 (Val64.defined 0#64)
   let s1 : X64State := { (s_entry.setReg Reg64.r10 (Val64.defined 0#64)) with
@@ -2508,12 +2491,7 @@ private theorem wit_exec_wr_slow (hw : CpuFeatures)
     CallFrameReady witImg (witStateFor hw) 0x4000C0#64 [Val64.defined 1#64] 0x4000C8#64 abi (witWrSlowEntryState hw) ∧
     HelperMachineExec witImg hw "rt_x64_wr_slow" 0x4000C8#64 (witWrSlowEntryState hw)
       (.returning ((witStateFor hw).setReg Reg64.r10 (Val64.defined 0#64)) []) := by
-  have hAbiEq : abi = { sym := "rt_x64_wr_slow", mayCollect := false, noReturn := false
-                      , requiresAlign16 := false, clobbersExtraBank := false, trapPayload := .none
-                      , argRegs := [Reg64.r10], retRegs := [Reg64.r10]
-                      , clobberRegs := [Reg64.r10, Reg64.r11] } := by
-    unfold lookupHelperAbi at hAbi; cases hAbi; rfl
-  subst hAbiEq
+  have hA0 := hAbi; unfold lookupHelperAbi at hA0; cases hA0
   have hWrInit : ∀ off : Nat, off < 8 →
       ∃ b, (witStateFor hw).mem.bytes (0x7FFF0000#64 + BitVec.ofNat 64 off) = some (b, .rw) := by
     intro off hoff
@@ -2589,13 +2567,7 @@ private theorem wit_exec_gc_entry_gen (hw : CpuFeatures) (st : X64State) (args :
     (s_entry : X64State) (hReady : CallFrameReady witImg st st.rip args 0x4000E4#64 abi s_entry) :
     HelperMachineExec witImg hw "rt_gc_entry" 0x4000E4#64 s_entry
       (.returning (st.setReg Reg64.rax (Val64.defined 0#64)) []) := by
-  have hAbiEq : abi = { sym := "rt_gc_entry", mayCollect := true, noReturn := false
-                      , requiresAlign16 := true, clobbersExtraBank := true, trapPayload := .none
-                      , argRegs := [Reg64.rdi], retRegs := [Reg64.rax]
-                      , clobberRegs := [Reg64.rax, Reg64.rcx, Reg64.rdx, Reg64.rsi, Reg64.rdi,
-                                        Reg64.r8, Reg64.r9, Reg64.r10, Reg64.r11, Reg64.r12, Reg64.r13] } := by
-    unfold lookupHelperAbi at hAbi; cases hAbi; rfl
-  subst hAbiEq
+  have hA0 := hAbi; unfold lookupHelperAbi at hA0; cases hA0
   have hRbp : s_entry.regs Reg64.rbp = st.regs Reg64.rbp := hReady.otherRegs Reg64.rbp (by decide) (by decide)
   have hRsp := hReady.rspVal
   have hCan := hReady.rspCanonical
@@ -2741,13 +2713,7 @@ private theorem wit_exec_gc_entry (hw : CpuFeatures)
     CallFrameReady witImg (witStateFor hw) 0x4000C0#64 [Val64.defined 0#64] 0x4000E4#64 abi (witGcEntryState hw) ∧
     HelperMachineExec witImg hw "rt_gc_entry" 0x4000E4#64 (witGcEntryState hw)
       (.returning ((witStateFor hw).setReg Reg64.rax (Val64.defined 0#64)) []) := by
-  have hAbiEq : abi = { sym := "rt_gc_entry", mayCollect := true, noReturn := false
-                      , requiresAlign16 := true, clobbersExtraBank := true, trapPayload := .none
-                      , argRegs := [Reg64.rdi], retRegs := [Reg64.rax]
-                      , clobberRegs := [Reg64.rax, Reg64.rcx, Reg64.rdx, Reg64.rsi, Reg64.rdi,
-                                        Reg64.r8, Reg64.r9, Reg64.r10, Reg64.r11, Reg64.r12, Reg64.r13] } := by
-    unfold lookupHelperAbi at hAbi; cases hAbi; rfl
-  subst hAbiEq
+  have hA0 := hAbi; unfold lookupHelperAbi at hA0; cases hA0
   have hWrInit : ∀ off : Nat, off < 8 →
       ∃ b, (witStateFor hw).mem.bytes (0x7FFF0000#64 + BitVec.ofNat 64 off) = some (b, .rw) := by
     intro off hoff
@@ -3170,12 +3136,7 @@ private theorem lookupHelperAbi_clause2_wit (hw : CpuFeatures) (sym : String) (a
       · simp only [hWr, ↓reduceIte] at hOut
         have hSymEq : sym = "rt_x64_wr_slow" := beq_iff_eq.mp hWr
         subst hSymEq; cases hOut
-        have hAbiEq : abi = { sym := "rt_x64_wr_slow", mayCollect := false, noReturn := false
-                            , requiresAlign16 := false, clobbersExtraBank := false, trapPayload := .none
-                            , argRegs := [Reg64.r10], retRegs := [Reg64.r10]
-                            , clobberRegs := [Reg64.r10, Reg64.r11] } := by
-          unfold lookupHelperAbi at h; cases h; rfl
-        subst hAbiEq
+        have hA0 := h; unfold lookupHelperAbi at hA0; cases hA0
         refine ⟨rfl, rfl, ?_, ?_, ?_, (fun hc => absurd hc (by decide)), ?_⟩
         · intro r hr; dsimp only [X64State.setReg]; split
           · exact val64_defined_isDefined _
@@ -3195,13 +3156,7 @@ private theorem lookupHelperAbi_clause2_wit (hw : CpuFeatures) (sym : String) (a
         · simp only [hAl, ↓reduceIte] at hOut
           have hSymEq : sym = "rt_alloc_slow" := beq_iff_eq.mp hAl
           subst hSymEq
-          have hAbiEq : abi = { sym := "rt_alloc_slow", mayCollect := true, noReturn := false
-                              , requiresAlign16 := true, clobbersExtraBank := true, trapPayload := .none
-                              , argRegs := [Reg64.rdi], retRegs := [Reg64.rax]
-                              , clobberRegs := [Reg64.rax, Reg64.rcx, Reg64.rdx, Reg64.rsi, Reg64.rdi,
-                                                Reg64.r8, Reg64.r9, Reg64.r10, Reg64.r11, Reg64.r12, Reg64.r13] } := by
-            unfold lookupHelperAbi at h; cases h; rfl
-          subst hAbiEq
+          have hA0 := h; unfold lookupHelperAbi at hA0; cases hA0
           cases args with
           | nil => cases hOut
           | cons v vs =>
@@ -3250,13 +3205,7 @@ private theorem lookupHelperAbi_clause2_wit (hw : CpuFeatures) (sym : String) (a
           · simp only [hGc, ↓reduceIte] at hOut
             have hSymEq : sym = "rt_gc_entry" := beq_iff_eq.mp hGc
             subst hSymEq; cases hOut
-            have hAbiEq : abi = { sym := "rt_gc_entry", mayCollect := true, noReturn := false
-                                , requiresAlign16 := true, clobbersExtraBank := true, trapPayload := .none
-                                , argRegs := [Reg64.rdi], retRegs := [Reg64.rax]
-                                , clobberRegs := [Reg64.rax, Reg64.rcx, Reg64.rdx, Reg64.rsi, Reg64.rdi,
-                                                  Reg64.r8, Reg64.r9, Reg64.r10, Reg64.r11, Reg64.r12, Reg64.r13] } := by
-              unfold lookupHelperAbi at h; cases h; rfl
-            subst hAbiEq
+            have hA0 := h; unfold lookupHelperAbi at hA0; cases hA0
             refine ⟨rfl, rfl, ?_, ?_, ?_, (fun hc => absurd hc (by decide)), ?_⟩
             · intro r hr; dsimp only [X64State.setReg]; split
               · exact val64_defined_isDefined _

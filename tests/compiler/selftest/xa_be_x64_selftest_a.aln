@@ -1344,6 +1344,9 @@
          (_fs-mem32-neg-check (if (xa-be-x64-fs-mem32-neg-selftest) t (error "x64 selftest: fs-mem32-neg")))
          (_peep-sext-check (xa-be-x64-peep-sext-selftest))
          (_peep-ctz-check (xa-be-x64-peep-ctz-selftest))
+         (_nz-clz-check (xa-be-x64-nz-clz-selftest))
+         (_vsib-sc-check (xa-be-x64-vsib-scalar-selftest))
+         (_lea11-inv-check (xa-be-x64-lea11-inv-selftest))
          (_rotate-check (xa-be-x64-rotate-selftest))
          (_mmio-check (xa-be-x64-mmio-selftest))
          (_crf-demote-check (xa-be-x64-crf-demote-selftest))
@@ -1353,7 +1356,10 @@
          (_vsib-check (xa-be-x64-vsib-selftest))
          (_raw-mv-peep-check (xa-be-x64-raw-mv-peep-selftest))
          (_noop-tmpsave-check (xa-be-x64-noop-tmpsave-selftest))
+         (_sp-promote-check (xa-be-x64-sp-promote-selftest))
          (_word-abi-check (xa-word-abi-selftest))
+         (_fev-funcall-check
+           (if (xa-fev-funcall-selftest) t (error "xa-fev selftest: funcall/lam-union/metering regression")))
          ;; 1. ABI descriptor checks (incl. C10 rt_b_i64_vec_sum GC + rt_arena_unwind_to no-GC + M3 RT ABI)
          (abi-vec (xa-be-x64-rt-abi "rt_b_vec"))
          (abi-cons (xa-be-x64-rt-abi "rt_b_cons"))
@@ -2058,8 +2064,9 @@
          (sg-ok (eq sg-st t))
          (ss-st (xa-be-x64-steady-selftest cmod0))
          (ss-ok (eq ss-st t))
+         (pa-ra-ok (eq (car (xa-be-x64-pa-ra-selftest)) t))
          (all-ok (and abi-ok parsed-ok full-ok fast-ok m3-checks peep-ok vb-ok cs-ok par-lbl-ok neg-ok h2-ok self-counted-ok priv-ok m4b-ok sh-ok lim-ok sx-ok
-                      r3-ok r4e-ok r5-ok adv-ok peep2-ok r2-ok cg3-ok raw-ok jit-ok simd-ok sg-ok ss-ok)))
+                      r3-ok r4e-ok r5-ok adv-ok peep2-ok r2-ok cg3-ok raw-ok jit-ok simd-ok sg-ok ss-ok pa-ra-ok)))
     (if all-ok
         (xa-air-ok (list 'abi abi-ok 'full full-ok 'fast fast-ok 'm3 m3-checks 'peephole peep-ok 'val-bits vb-ok 'clo-self cs-ok 'par-lbl par-lbl-ok
                          'neg-caught neg-ok 'h2-big-shift h2-ok 'priv priv-ok 'm4b m4b-ok 'shift-clobber sh-ok 'limits lim-ok 'sib-loadx-storex sx-ok 'r3 r3-ok
@@ -2105,6 +2112,102 @@
                           'r4e (if (xa-air-err-p r4e-res) (cdr r4e-res) r4e-ok) 'r5 (if (xa-air-err-p r5-res) (cdr r5-res) r5-ok) 'adv adv-ok 'self-counted
                           self-counted-ok 'peep2 (if (xa-air-err-p p2-res) (cdr p2-res) peep2-ok) 'r2 r2-st 'cg3 cg3-st 'raw-data raw-ok 'jit jit-res 'simd
                           simd-st 'stack-guard sg-st 'steady ss-st)))))
+
+;; Helper: true if any instruction in MIR `xs` loads or stores `[rbp+off]`.
+(def- xa-be-x64-sp-st-has-off-p (xs off)
+  (cond
+    ((null xs) nil)
+    ((let* ((ins (car xs)) (op (car ins)))
+       (or (and (fx= op 2) (fx= (nth 2 ins) 5) (fx= (nth 3 ins) off))
+           (and (or (fx= op 3) (fx= op 142)) (fx= (nth 1 ins) 5) (fx= (nth 2 ins) off))))
+     t)
+    (t (xa-be-x64-sp-st-has-off-p (cdr xs) off))))
+
+;; Emit `k` stores `(3 5 off 0)` for offsets `-56, -64, ..., -(56+8*(k-1))` (with optional leading loads for bad slots).
+(def- xa-be-x64-sp-st-mk-slots (i k bad-n acc)
+  (if (fx>= i k)
+    (reverse acc)
+    (let ((off (fx- -56 (fx* i 8))))
+      (xa-be-x64-sp-st-mk-slots (fx+ i 1) k bad-n
+        (cons (list 3 5 off 0) (if (fx< i bad-n) (cons (list 2 1 5 off) acc) acc))))))
+
+;; Build `(off . cnt)` list for `k` slots where index `hi-i` has count `hi-c`, indices `< bad-n` have count 5, else 4.
+(def- xa-be-x64-sp-st-mk-cands (i k hi-i hi-c bad-n acc)
+  (if (fx>= i k)
+    acc
+    (let* ((off (fx- -56 (fx* i 8)))
+           (cnt (cond ((fx= i hi-i) hi-c) ((fx< i bad-n) 5) (t 4))))
+      (xa-be-x64-sp-st-mk-cands (fx+ i 1) k hi-i hi-c bad-n (cons (cons off cnt) acc)))))
+
+;; Unit selftest for `xa-be-x64-promote-one-spill`, `xa-be-x64-sp-prefix-scan`, and `xa-be-x64-sp-cfg-batches-counted`:
+;; (1) zero-sort ascending-offset tie-breaking (`-64` beats `-56` at equal count 4) in straight-line MIR;
+;; (2) diamond CFG rejecting higher-count uninit `-64` and promoting `-56`;
+;; (3) 100-slot CFG global-best-first fast path completing in 1 CFG walk (not multi-batch);
+;; (4) 4,096-slot runner-up-last-in-fold-order regression: top fails, valid runner-up wins in 2 CFG walks & O(K) heap comps;
+;; (5) 512-slot Walk-3 O(K) Floyd max-heap regression (all comps counted, `< 3800`) + 120-slot Walk-4 & all-fail;
+;; (6) direct `xa-be-x64-sp-prefix-scan` `'fail` on indirect jump opcode `60`, plus conservative inline-data opcode `46`.
+(def xa-be-x64-sp-promote-selftest ()
+  (let* ((pro '((0 "w6_sp_st") (18 5) (1 5 4) (20 1515870720) (12 4 128) (3 5 -16 3)))
+         (epi '((2 3 5 -16) (1 4 5) (19 5) (21)))
+         (ir-tie (append pro
+                   '((3 5 -56 0) (2 1 5 -56) (2 2 5 -56) (2 0 5 -56)
+                     (3 5 -64 1) (2 2 5 -64) (2 6 5 -64) (2 0 5 -64))
+                   epi))
+         (out-tie (xa-be-x64-promote-one-spill ir-tie))
+         (tie-ok (and (not (xa-be-x64-sp-st-has-off-p out-tie -64))
+                      (xa-be-x64-sp-st-has-off-p out-tie -56)))
+         (ir-cfg (append pro
+                   '((28 0 0) (5 "e" "L_b")
+                     (3 5 -64 0) (2 1 5 -64) (3 5 -56 0) (7 "L_j")
+                     (0 "L_b") (2 1 5 -64) (3 5 -64 1) (2 2 5 -64) (2 6 5 -64) (3 5 -56 1)
+                     (0 "L_j") (2 0 5 -56) (2 1 5 -56) (2 2 5 -64))
+                   epi))
+         (out-cfg (xa-be-x64-promote-one-spill ir-cfg))
+         (cfg-ok (and (not (xa-be-x64-sp-st-has-off-p out-cfg -56))
+                      (xa-be-x64-sp-st-has-off-p out-cfg -64)))
+         ;; (3) 100 valid CFG slots: unique best `-848` (index 99, cnt 10) must win in 1 CFG walk and 0 ranking comps.
+         (v100 (xa-air-list-to-vec (append '((28 0 0) (5 "e" "L_b") (7 "L_b") (0 "L_b"))
+                                           (xa-be-x64-sp-st-mk-slots 0 100 0 nil) '((21)))))
+         (lbl100 (put (map) "L_b" 3))
+         (c100 (xa-be-x64-sp-st-mk-cands 0 100 99 10 0 nil))
+         (r100 (xa-be-x64-sp-cfg-batches-stats c100 v100 (vec-len v100) lbl100 1 nil 0))
+         (fast-ok (and (equal (nth 0 r100) -848) (fx= (nth 1 r100) 1) (fx= (nth 2 r100) 0)))
+         ;; (4) 4,096 CFG slots: index 0 (`-56`, cnt 10) fails top walk; valid runner-up `-32816` (index 4095, cnt 9)
+         ;; placed LAST in fold order wins in 2 CFG walks AND O(K) top-56 heap comps (`< 8192`, far below 24,575 merge sort).
+         (v4k (xa-air-list-to-vec (append '((28 0 0) (5 "e" "L_b") (7 "L_b") (0 "L_b"))
+                                          (xa-be-x64-sp-st-mk-slots 0 4096 1 nil) '((21)))))
+         (lbl4k (put (map) "L_b" 3))
+         (c4k (append (xa-be-x64-sp-st-mk-cands 0 4095 0 10 0 nil) '((-32816 . 9))))
+         (r4k (xa-be-x64-sp-cfg-batches-stats c4k v4k (vec-len v4k) lbl4k 1 nil 0))
+         (runner-ok (and (equal (nth 0 r4k) -32816) (fx= (nth 1 r4k) 2) (fx< (nth 2 r4k) 8192)))
+         ;; (5) 512 CFG slots: top 57 (`0..56`, best `0` at cnt 10 + 56 at cnt 5) load-before-store -> rejected;
+         ;; remaining 455 valid at cnt 4 -> `-4144` wins in Walk 3 via O(K) Floyd max-heap + 56 pops, with ALL cutoff
+         ;; and heap comparisons counted (`< 3800`, well below like-for-like 5,347 full merge sort).
+         (v512 (xa-air-list-to-vec (append '((28 0 0) (5 "e" "L_b") (7 "L_b") (0 "L_b"))
+                                           (xa-be-x64-sp-st-mk-slots 0 512 57 nil) '((21)))))
+         (lbl512 (put (map) "L_b" 3))
+         (c512 (reverse (xa-be-x64-sp-st-mk-cands 0 512 0 10 57 nil)))
+         (r512 (xa-be-x64-sp-cfg-batches-stats c512 v512 (vec-len v512) lbl512 1 nil 0))
+         (batch2-ok (and (equal (nth 0 r512) -4144) (fx= (nth 1 r512) 3) (fx< (nth 2 r512) 3800)))
+         ;; (5b) 120 CFG slots: first 113 (`57 + 56`) load-before-store -> heap batch 2 (`walks == 4`) selects `-1008`;
+         ;; and all-120-bad exhaustion keeps `best-off = nil` in `walks == 4`.
+         (v120 (xa-air-list-to-vec (append '((28 0 0) (5 "e" "L_b") (7 "L_b") (0 "L_b"))
+                                           (xa-be-x64-sp-st-mk-slots 0 120 113 nil) '((21)))))
+         (lbl120 (put (map) "L_b" 3))
+         (c120 (reverse (xa-be-x64-sp-st-mk-cands 0 120 0 10 113 nil)))
+         (r120 (xa-be-x64-sp-cfg-batches-stats c120 v120 (vec-len v120) lbl120 1 nil 0))
+         (v120b (xa-air-list-to-vec (append '((28 0 0) (5 "e" "L_b") (7 "L_b") (0 "L_b"))
+                                            (xa-be-x64-sp-st-mk-slots 0 120 120 nil) '((21)))))
+         (r120b (xa-be-x64-sp-cfg-batches-stats c120 v120b (vec-len v120b) lbl120 1 nil 0))
+         (walk4-ok (and (equal (nth 0 r120) -1008) (fx= (nth 1 r120) 4)
+                        (null (nth 0 r120b)) (fx= (nth 1 r120b) 4)))
+         ;; (6) Direct `xa-be-x64-sp-prefix-scan` `'fail` on indirect jump `(60 0)`, plus inline-data `(46 0)` rejection.
+         (v-jmp (xa-air-list-to-vec '((60 0) (3 5 -56 0) (21))))
+         (ps-jmp (xa-be-x64-sp-prefix-scan v-jmp (vec-len v-jmp) 0 (put (map) -56 4) (map)))
+         (ir-data (append pro '((46 0) (3 5 -56 0) (2 1 5 -56) (2 2 5 -56) (2 0 5 -56)) epi))
+         (fail-ok (and (eq (car ps-jmp) 'fail) (equal (xa-be-x64-promote-one-spill ir-data) ir-data))))
+    (if (and tie-ok cfg-ok fast-ok runner-ok batch2-ok walk4-ok fail-ok) t
+      (error (cat "xa-be-x64-sp-promote-selftest failed: " (str (list tie-ok cfg-ok fast-ok runner-ok batch2-ok walk4-ok fail-ok r100 r4k r512 r120 r120b ps-jmp)))))))
 
 ;; Alien-S AIR-L test module source (part a) consumed by `xa-be-x64-selftest`.
 (def xa-be-x64-selftest-air-src-a () (cat

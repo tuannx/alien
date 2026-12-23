@@ -1,0 +1,388 @@
+;;; lib/cuda_h100_dlrm_hstu_ptx.aln -- Pure-Alien Hopper sm_90a WGMMA Jagged Flash-HSTU PTX.
+;;;
+;;; 100% pure (--caps none, zero !dyn, zero bra.uni, zero .local). Emits zero-spill sm_90a PTX 8.5:
+;;;   1. alien_h100_jagged_hstu_attn_bf16_d64: 128T (1 warpgroup) Br=64, Bc=64, D=64 strided-QKVU
+;;;      Hopper WGMMA Flash-HSTU in 24 KiB static .align 1024 SMEM (sQ[8K] + sK[8K] + sV[8K]),
+;;;      SS K-major Q@K^T (+2 units/k16), SiLU(alpha*s)*inv_n + causal mask, RS MN-major trans_b=1
+;;;      P@V (+128 units/k16 over untransposed sV), and diagonal-tile-only bar.red.or.pred non-finite
+;;;      V isolation with exact masked scalar P@V fallback + full 719 launch/CSR/alignment traps.
+
+(module cuda_h100_dlrm_hstu_ptx
+  (export h100-jagged-hstu-attn-name h100-jagged-hstu-attn-block h100-jagged-hstu-attn-ptx)
+
+  (def- rev-push ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (rev-push (cdr xs) (cons (car xs) acc))))
+
+  (def- flat-rev ((xss (list (list str))) (acc (list str))) -> (list str)
+    (if (null xss) (reverse acc) (flat-rev (cdr xss) (rev-push (car xss) acc))))
+
+  (def- flat ((xss (list (list str))) (acc (list str))) -> (list str)
+    (flat-rev xss (rev-push acc nil)))
+
+  (def- map-range-loop ((i i64) (n i64) (f (fn (i64) (list str))) (acc (list (list str)))) -> (list str)
+    (if (fx>= i n) (flat (reverse acc) nil)
+      (map-range-loop (fx+ i 1) n f (cons (f i) acc))))
+
+  (def- map-range ((lo i64) (hi i64) (f (fn (i64) (list str)))) -> (list str)
+    (map-range-loop lo hi f nil))
+
+  (def- lr ((pfx str) (i i64)) -> str (cat "%" pfx (str i)))
+
+  (def- fmt-ins ((s str)) -> str
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) "")
+        ((equal (sub s 0 1) " ") s)
+        ((equal (sub s (fx- n 1) n) ":") s)
+        (t (cat "  " s ";")))))
+
+  (def- fmt-body ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc)
+      (fmt-body (cdr xs) (cons (fmt-ins (car xs)) acc))))
+
+  (def- acc32 ((pfx str) (base i64) (cnt i64) (acc (list str))) -> str
+    (if (fx<= cnt 0) (cat "{" (string-join (reverse acc) ",") "}")
+      (acc32 pfx (fx+ base 1) (fx- cnt 1) (cons (lr pfx base) acc))))
+
+  (def h100-jagged-hstu-attn-name () -> str "alien_h100_jagged_hstu_attn_bf16_d64")
+  (def h100-jagged-hstu-attn-block () -> i64 128)
+
+  ;; Emits SW128 descriptor 0x4000004000010000 | ((addr >> 4) & 0x3fff) from 32-bit addr-reg.
+  (def- emit-desc ((dst str) (addr-reg str)) -> (list str)
+    (list (cat "shr.u32 %r_dt, " addr-reg ", 4")
+          "and.b32 %r_dt, %r_dt, 16383"
+          (cat "cvt.u64.u32 " dst ", %r_dt")
+          (cat "or.b64 " dst ", " dst ", 0x4000004000010000")))
+
+  ;; Loads a 64x64 BF16 tile from strided QKVU [tl, 4*H*64] at row-base + col-off-reg into SW128 sbase-reg.
+  ;; Fast path uses 128-bit cp.async.cg.L2::256B (zero-fill on OOB rows via zfill); scalar fallback on unaligned ptrs.
+  ;; When check-v is true, checks loaded V words on diagonal causal tiles for NaN/Inf exponent (0x7F80) into %p_vbad.
+  (def- emit-load-sw128 ((tag str) (sbase-reg str) (rowbase-reg str) (coloff-reg str) (check-v bool)) -> (list str)
+    (flat
+      (list
+        (if check-v '("setp.ne.u32 %p_vloc, %r0, %r0") nil)
+        (list (cat "@%p_unal bra L_sc_" tag))
+        ;; Fast 16B aligned path: 4 rows per thread (r = (tid>>3) + 16*p, c = tid&7, sw_c = c ^ (r&7))
+        (map-range 0 4 (lambda ((p i64))
+          (let ((ro (str (fx* p 16))) (so (str (fx* p 2048))))
+            (if check-v
+              (list
+                (cat "add.u32 %r40, %r32, " ro)
+                (cat "add.u32 %r41, " rowbase-reg ", %r40")
+                "setp.lt.u32 %p1, %r41, %r28"
+                "add.u32 %r42, %r26, %r41"
+                "mul.wide.u32 %rd30, %r42, %r34"
+                "add.u64 %rd30, %rd1, %rd30"
+                (cat "add.u64 %rd30, %rd30, " coloff-reg)
+                "add.u64 %rd30, %rd30, %rd16"
+                "mov.b32 %w0, 0" "mov.b32 %w1, 0" "mov.b32 %w2, 0" "mov.b32 %w3, 0"
+                "@%p1 ld.global.nc.v4.u32 {%w0, %w1, %w2, %w3}, [%rd30]"
+                (cat "add.u32 %r43, " sbase-reg ", %sw_off")
+                (cat "st.shared.v4.u32 [%r43 + " so "], {%w0, %w1, %w2, %w3}")
+                ;; Diagonal-only V non-finite exponent check (skip when !%p_diag!)
+                (cat "@!%p_diag bra L_vchk_" tag "_" (str p))
+                "and.b32 %r44, %w0, 0x00007F80" "setp.eq.u32 %p2, %r44, 0x00007F80" "or.pred %p_vloc, %p_vloc, %p2"
+                "and.b32 %r44, %w0, 0x7F800000" "setp.eq.u32 %p2, %r44, 0x7F800000" "or.pred %p_vloc, %p_vloc, %p2"
+                "and.b32 %r44, %w1, 0x00007F80" "setp.eq.u32 %p2, %r44, 0x00007F80" "or.pred %p_vloc, %p_vloc, %p2"
+                "and.b32 %r44, %w1, 0x7F800000" "setp.eq.u32 %p2, %r44, 0x7F800000" "or.pred %p_vloc, %p_vloc, %p2"
+                "and.b32 %r44, %w2, 0x00007F80" "setp.eq.u32 %p2, %r44, 0x00007F80" "or.pred %p_vloc, %p_vloc, %p2"
+                "and.b32 %r44, %w2, 0x7F800000" "setp.eq.u32 %p2, %r44, 0x7F800000" "or.pred %p_vloc, %p_vloc, %p2"
+                "and.b32 %r44, %w3, 0x00007F80" "setp.eq.u32 %p2, %r44, 0x00007F80" "or.pred %p_vloc, %p_vloc, %p2"
+                "and.b32 %r44, %w3, 0x7F800000" "setp.eq.u32 %p2, %r44, 0x7F800000" "or.pred %p_vloc, %p_vloc, %p2"
+                (cat "L_vchk_" tag "_" (str p) ":"))
+              (list
+                (cat "add.u32 %r40, %r32, " ro)
+                (cat "add.u32 %r41, " rowbase-reg ", %r40")
+                "setp.lt.u32 %p1, %r41, %r28"
+                "selp.u32 %r44, 16, 0, %p1"
+                "add.u32 %r42, %r26, %r41"
+                "mul.wide.u32 %rd30, %r42, %r34"
+                "add.u64 %rd30, %rd1, %rd30"
+                (cat "add.u64 %rd30, %rd30, " coloff-reg)
+                "add.u64 %rd30, %rd30, %rd16"
+                (cat "add.u32 %r43, " sbase-reg ", %sw_off")
+                (cat "cp.async.cg.shared.global.L2::256B [%r43 + " so "], [%rd30], 16, %r44"))))))
+        (if check-v nil '("cp.async.commit_group" "cp.async.wait_group 0"))
+        (list (cat "bra L_ld_" tag "_done") (cat "L_sc_" tag ":"))
+        ;; Safe 2B scalar fallback for unaligned QKVU pointers
+        (map-range 0 4 (lambda ((p i64))
+          (let ((ro (str (fx* p 16))) (so (str (fx* p 2048))))
+            (append
+              (list
+                (cat "add.u32 %r40, %r32, " ro)
+                (cat "add.u32 %r41, " rowbase-reg ", %r40")
+                "setp.lt.u32 %p1, %r41, %r28"
+                "add.u32 %r42, %r26, %r41"
+                "mul.wide.u32 %rd30, %r42, %r34"
+                "add.u64 %rd30, %rd1, %rd30"
+                (cat "add.u64 %rd30, %rd30, " coloff-reg)
+                "add.u64 %rd30, %rd30, %rd16"
+                (cat "add.u32 %r43, " sbase-reg ", %sw_off")
+                (cat "add.u32 %r43, %r43, " so))
+              (map-range 0 8 (lambda ((j i64))
+                (let ((jb (str (fx* j 2))))
+                  (append
+                    (list "mov.b16 %h0, 0"
+                          (cat "@%p1 ld.global.nc.b16 %h0, [%rd30 + " jb "]")
+                          (cat "st.shared.b16 [%r43 + " jb "], %h0"))
+                    (if check-v
+                      '("cvt.u32.u16 %r44, %h0" "and.b32 %r44, %r44, 0x7F80"
+                        "setp.eq.u32 %p2, %r44, 0x7F80" "and.pred %p2, %p2, %p_diag"
+                        "or.pred %p_vloc, %p_vloc, %p2")
+                      nil)))))))))
+        (list (cat "L_ld_" tag "_done:")))
+      nil))
+
+  ;; Emits SiLU(alpha * s) * inv_n + causal/seqlen mask on WGMMA m64n64 score regs %s0..%s31, packing %pr0..%pr15!
+  ;; WGMMA m64n64 thread output: warp = tid>>5, lane = tid&31, g_row = lane>>2, g_col = (lane&3)*2:
+  ;;   row0 = q_start + warp*16 + g_row, row1 = row0 + 8; col(t) = k_start + 8*t + g_col + {0,1}
+  (def- emit-hstu-silu-pack () -> (list str)
+    (map-range 0 8 (lambda ((t i64))
+      (let* ((b (fx* t 4)) (g (fx/ t 2)) (lo (fx= (fxand t 1) 0))
+             (pr0 (lr "pr" (fx+ (fx* g 4) (if lo 0 2))))
+             (pr1 (lr "pr" (fx+ (fx* g 4) (if lo 1 3))))
+             (koff0 (str (fx* t 8))) (koff1 (str (fx+ (fx* t 8) 1)))
+             (silu-one (lambda ((sr str) (fr str) (row-r str) (col-r str))
+                         (list
+                           (cat "mul.f32 %ft0, " sr ", %f30")
+                           "mul.f32 %ft1, %ft0, 0fBFB8AA3B"
+                           "ex2.approx.ftz.f32 %ft1, %ft1"
+                           "add.f32 %ft1, %ft1, 0f3F800000"
+                           "rcp.approx.ftz.f32 %ft1, %ft1"
+                           "mul.f32 %ft0, %ft0, %ft1"
+                           (cat "mul.f32 " fr ", %ft0, %f31")
+                           ;; Mask OOB (col >= seqlen) and causal (causal && col > row) -> 0.0
+                           (cat "setp.ge.u32 %p2, " col-r ", %r28")
+                           (cat "setp.gt.u32 %p3, " col-r ", " row-r)
+                           "and.pred %p3, %p3, %p_caus"
+                           "or.pred %p2, %p2, %p3"
+                           (cat "selp.f32 " fr ", 0f00000000, " fr ", %p2")))))
+        (flat
+          (list
+            (list (cat "add.u32 %r40, %r_kcol, " koff0)
+                  (cat "add.u32 %r41, %r_kcol, " koff1))
+            (silu-one (lr "s" b) "%fp0" "%r_qrow0" "%r40")
+            (silu-one (lr "s" (fx+ b 1)) "%fp1" "%r_qrow0" "%r41")
+            (list (cat "cvt.rn.bf16x2.f32 " pr0 ", %fp1, %fp0"))
+            (silu-one (lr "s" (fx+ b 2)) "%fp0" "%r_qrow1" "%r40")
+            (silu-one (lr "s" (fx+ b 3)) "%fp1" "%r_qrow1" "%r41")
+            (list (cat "cvt.rn.bf16x2.f32 " pr1 ", %fp1, %fp0")))
+          nil)))))
+
+  ;; Emits exact causal-masked scalar P@V fallback when diagonal tile has non-finite V (preserves 0*NaN isolation!).
+  ;; Reads packed %pr0..15 (matching WGMMA m64n64 layout) and untransposed SW128 sV at %sv_cur, accumulating into %o0..%o31.
+  (def- emit-pv-masked-fallback () -> (list str)
+    (flat
+      (list
+        ;; Store %pr0..%pr15 into sK (dead during P@V!) as row-major [64, 64] BF16 for clean per-element causal P@V!
+        (map-range 0 8 (lambda ((t i64))
+          (let* ((g (fx/ t 2)) (lo (fx= (fxand t 1) 0))
+                 (pr0 (lr "pr" (fx+ (fx* g 4) (if lo 0 2))))
+                 (pr1 (lr "pr" (fx+ (fx* g 4) (if lo 1 3))))
+                 (co (str (fx* t 16))))
+            (list (cat "st.shared.b32 [%r_sp0 + " co "], " pr0)
+                  (cat "st.shared.b32 [%r_sp1 + " co "], " pr1)))))
+        '("bar.sync 0"
+          ;; Each thread accumulates its exact WGMMA output positions (row0, col(t)+{0,1}) and (row1, col(t)+{0,1})
+          ;; skipping any k where (k_start + k > row) or (k_start + k >= seqlen) BEFORE loading V[k]!
+          "mov.u32 %r45, 0"
+          "L_FB_K:" "setp.ge.u32 %p1, %r45, 64" "@%p1 bra L_FB_DONE"
+          "add.u32 %r46, %r49, %r45"
+          "setp.lt.u32 %p2, %r46, %r28"
+          "setp.le.u32 %p3, %r46, %r_qrow0" "or.pred %p3, %p3, %p_ncaus" "and.pred %p2, %p2, %p3"
+          "setp.lt.u32 %p4, %r46, %r28"
+          "setp.le.u32 %p5, %r46, %r_qrow1" "or.pred %p5, %p5, %p_ncaus" "and.pred %p4, %p4, %p5"
+          "shl.b32 %r47, %r45, 1"
+          ;; Load P[row0, k] and P[row1, k] from sK
+          "mov.f32 %fp0, 0f00000000" "mov.f32 %fp1, 0f00000000"
+          "@!%p2 bra L_FB_P1"
+          "add.u32 %r48, %r_sprow0, %r47" "ld.shared.u16 %h0, [%r48]"
+          "cvt.u32.u16 %r44, %h0" "shl.b32 %r44, %r44, 16" "mov.b32 %fp0, %r44"
+          "L_FB_P1:" "@!%p4 bra L_FB_V"
+          "add.u32 %r48, %r_sprow1, %r47" "ld.shared.u16 %h0, [%r48]"
+          "cvt.u32.u16 %r44, %h0" "shl.b32 %r44, %r44, 16" "mov.b32 %fp1, %r44"
+          "L_FB_V:"
+          "or.pred %p6, %p2, %p4" "@!%p6 bra L_FB_NEXT"
+          ;; SW128 V row offset for k = %r45: row_off = %r45 * 128, sw = (%r45 & 7)
+          "shl.b32 %r48, %r45, 7" "add.u32 %r48, %sv_cur, %r48" "and.b32 %r47, %r45, 7")
+        (map-range 0 8 (lambda ((t i64))
+          (let ((b (fx* t 4)))
+            (list
+              ;; Column chunk c = t (since 8*t..8*t+7 is exactly 16B chunk t!), sw_c = t ^ (k & 7)
+              (cat "xor.b32 %r44, %r47, " (str t))
+              "shl.b32 %r44, %r44, 4" "add.u32 %r44, %r48, %r44" "add.u32 %r44, %r44, %r_gcol_b"
+              "ld.shared.b32 %w0, [%r44]"
+              "shl.b32 %r40, %w0, 16" "mov.b32 %ft0, %r40"
+              "and.b32 %r41, %w0, 0xFFFF0000" "mov.b32 %ft1, %r41"
+              (cat "@%p2 fma.rn.f32 " (lr "o" b) ", %fp0, %ft0, " (lr "o" b))
+              (cat "@%p2 fma.rn.f32 " (lr "o" (fx+ b 1)) ", %fp0, %ft1, " (lr "o" (fx+ b 1)))
+              (cat "@%p4 fma.rn.f32 " (lr "o" (fx+ b 2)) ", %fp1, %ft0, " (lr "o" (fx+ b 2)))
+              (cat "@%p4 fma.rn.f32 " (lr "o" (fx+ b 3)) ", %fp1, %ft1, " (lr "o" (fx+ b 3)))))))
+        '("L_FB_NEXT:" "add.u32 %r45, %r45, 1" "bra L_FB_K"
+          "L_FB_DONE:"))
+      nil))
+
+  ;; Emits declarations, fail-closed 719 launch/CSR/alignment traps, and tile coordinate setup.
+  (def- hstu-prologue-body () -> (list str)
+    '("  .shared .align 1024 .b8 smem[24576];"
+      "  .reg .pred %p<12>, %p_unal, %p_caus, %p_ncaus, %p_diag, %p_vloc, %p_vbad;"
+      "  .reg .b16 %h<2>;"
+      "  .reg .b32 %r<56>, %r_dt, %w<4>, %pr<16>;"
+      "  .reg .b32 %sw_off, %sq, %sk_cur, %sv_cur, %r_qrow0, %r_qrow1, %r_kcol, %r_sp0, %r_sp1, %r_sprow0, %r_sprow1, %r_gcol_b;"
+      "  .reg .f32 %s<32>, %o<32>, %f30, %f31, %ft<2>, %fp<2>;"
+      "  .reg .b64 %rd<36>, %rdq, %rdk, %rdv, %da_k, %db_k;"
+      ;; Load parameters (exact ABI matching cuda_jagged_hstu_attn.aln)
+      "ld.param.u64 %rd1, [p_qkvu]" "ld.param.u64 %rd10, [p_qkvu_len]"
+      "ld.param.u64 %rd2, [p_cu]" "ld.param.u64 %rd11, [p_cu_len]"
+      "ld.param.u64 %rd3, [p_out]" "ld.param.u64 %rd12, [p_out_len]"
+      "ld.param.u32 %r20, [p_b]" "ld.param.u32 %r21, [p_tl]" "ld.param.u32 %r22, [p_h]"
+      "ld.param.u32 %r23, [p_d]" "ld.param.u32 %r24, [p_ms]" "ld.param.u32 %r25, [p_causal]"
+      "ld.param.f32 %f30, [p_alpha]" "ld.param.f32 %f31, [p_inv_n]"
+      ;; Fail-closed 719 traps before any memory access or barrier
+      "mov.u32 %r0, %ntid.x" "setp.ne.u32 %p0, %r0, 128"
+      "mov.u32 %r1, %ntid.y" "setp.ne.u32 %p1, %r1, 1" "or.pred %p0, %p0, %p1"
+      "mov.u32 %r1, %ntid.z" "setp.ne.u32 %p1, %r1, 1" "or.pred %p0, %p0, %p1"
+      "setp.eq.u32 %p1, %r20, 0" "or.pred %p0, %p0, %p1"
+      "setp.eq.u32 %p1, %r21, 0" "or.pred %p0, %p0, %p1"
+      "setp.eq.u32 %p1, %r22, 0" "or.pred %p0, %p0, %p1"
+      "setp.ne.u32 %p1, %r23, 64" "or.pred %p0, %p0, %p1"
+      "setp.eq.u32 %p1, %r24, 0" "or.pred %p0, %p0, %p1"
+      "setp.gt.u32 %p1, %r24, 2147483584" "or.pred %p0, %p0, %p1"
+      "setp.gt.u32 %p1, %r25, 1" "or.pred %p0, %p0, %p1"
+      "mov.u32 %r1, %nctaid.z" "setp.ne.u32 %p1, %r1, %r20" "or.pred %p0, %p0, %p1"
+      "mov.u32 %r1, %nctaid.y" "setp.ne.u32 %p1, %r1, %r22" "or.pred %p0, %p0, %p1"
+      "add.u32 %r1, %r24, 63" "shr.u32 %r1, %r1, 6"
+      "mov.u32 %r2, %nctaid.x" "setp.ne.u32 %p1, %r2, %r1" "or.pred %p0, %p0, %p1"
+      "mul.wide.u32 %rd20, %r22, 64" "cvt.u64.u32 %rd21, %r21"
+      "mul.lo.u64 %rd22, %rd21, %rd20" "shl.b64 %rd23, %rd22, 2"
+      "setp.gt.u64 %p1, %rd23, 2147483647" "or.pred %p0, %p0, %p1"
+      "setp.lt.u64 %p1, %rd10, %rd23" "or.pred %p0, %p0, %p1"
+      "setp.lt.u64 %p1, %rd12, %rd22" "or.pred %p0, %p0, %p1"
+      "cvt.u64.u32 %rd24, %r20" "add.u64 %rd24, %rd24, 1"
+      "setp.lt.u64 %p1, %rd11, %rd24" "or.pred %p0, %p0, %p1"
+      ;; Alignment: cu 4B, out 4B (required by st.global.b32 epilogue), qkvu 2B (scalar fallback if !16B)
+      "and.b64 %rd25, %rd2, 3" "setp.ne.u64 %p1, %rd25, 0" "or.pred %p0, %p0, %p1"
+      "and.b64 %rd25, %rd3, 3" "setp.ne.u64 %p1, %rd25, 0" "or.pred %p0, %p0, %p1"
+      "and.b64 %rd25, %rd1, 1" "setp.ne.u64 %p1, %rd25, 0" "or.pred %p0, %p0, %p1"
+      "@%p0 trap"
+      "and.b64 %rd26, %rd1, 15" "setp.ne.u64 %p_unal, %rd26, 0"
+      ;; CSR bounds check
+      "ld.global.nc.s32 %r0, [%rd2]" "setp.ne.s32 %p0, %r0, 0"
+      "mul.wide.u32 %rd26, %r20, 4" "add.u64 %rd26, %rd2, %rd26"
+      "ld.global.nc.s32 %r1, [%rd26]" "setp.ne.u32 %p1, %r1, %r21" "or.pred %p0, %p0, %p1"
+      "mov.u32 %r2, %ctaid.z" "mul.wide.u32 %rd26, %r2, 4" "add.u64 %rd26, %rd2, %rd26"
+      "ld.global.nc.s32 %r26, [%rd26]" "ld.global.nc.s32 %r27, [%rd26 + 4]"
+      "setp.lt.s32 %p1, %r26, 0" "or.pred %p0, %p0, %p1"
+      "setp.lt.s32 %p1, %r27, %r26" "or.pred %p0, %p0, %p1"
+      "setp.gt.u32 %p1, %r27, %r21" "or.pred %p0, %p0, %p1"
+      "sub.u32 %r28, %r27, %r26" "setp.gt.u32 %p1, %r28, %r24" "or.pred %p0, %p0, %p1"
+      "@%p0 trap"
+      "mov.u32 %r29, %ctaid.x" "shl.b32 %r29, %r29, 6"
+      "setp.ge.u32 %p0, %r29, %r28" "@%p0 bra L_end"
+      ;; Coords & strided QKVU offsets: dm = H*64 (%r30), QKVU row stride = dm*8 bytes (%r34), out row stride = dm*2 (%r36)
+      "shl.b32 %r30, %r22, 6" "mov.u32 %r31, %ctaid.y"
+      "shl.b32 %r36, %r30, 1" "shl.b32 %r34, %r30, 3"
+      "mul.wide.u32 %rd13, %r31, 128"
+      "cvt.u64.u32 %rd14, %r36" "add.u64 %rd14, %rd14, %rd13"
+      "cvt.u64.u32 %rd15, %r36" "shl.b64 %rd15, %rd15, 1" "add.u64 %rd15, %rd15, %rd13"
+      ;; Thread SW128 load coords: r32 = tid>>3 (0..15), r33 = tid&7 (0..7)
+      "mov.u32 %r0, %tid.x" "shr.u32 %r32, %r0, 3" "and.b32 %r33, %r0, 7"
+      "shl.b32 %r35, %r33, 4" "cvt.u64.u32 %rd16, %r35"
+      "and.b32 %r1, %r32, 7" "xor.b32 %r1, %r33, %r1" "shl.b32 %r1, %r1, 4"
+      "shl.b32 %r2, %r32, 7" "add.u32 %sw_off, %r2, %r1"
+      ;; SMEM bases: sQ = smem+0, sK = smem+8192, sV = smem+16384 (24 KiB static .align 1024!)
+      "mov.u32 %sq, smem" "add.u32 %sk_cur, %sq, 8192" "add.u32 %sv_cur, %sq, 16384"
+      ;; WGMMA m64n64 output thread coords
+      "shr.u32 %r1, %r0, 5" "shl.b32 %r1, %r1, 4"
+      "and.b32 %r2, %r0, 31" "shr.u32 %r3, %r2, 2" "add.u32 %r1, %r1, %r3"
+      "add.u32 %r_qrow0, %r29, %r1" "add.u32 %r_qrow1, %r_qrow0, 8"
+      "and.b32 %r4, %r2, 3" "shl.b32 %r4, %r4, 1" "shl.b32 %r_gcol_b, %r4, 1"
+      "shl.b32 %r5, %r1, 7" "add.u32 %r_sprow0, %sk_cur, %r5" "add.u32 %r_sprow1, %r_sprow0, 1024"
+      "add.u32 %r_sp0, %r_sprow0, %r_gcol_b" "add.u32 %r_sp1, %r_sprow1, %r_gcol_b"
+      "setp.ne.u32 %p_caus, %r25, 0" "setp.eq.u32 %p_ncaus, %r25, 0"
+      ;; Causal KV loop bound in dedicated %r54 (never clobbered by scalar fallback!)
+      "add.u32 %r46, %r29, 64" "min.u32 %r46, %r46, %r28"
+      "selp.u32 %r54, %r46, %r28, %p_caus"))
+
+  ;; Emits complete sm_90a PTX 8.5 for alien_h100_jagged_hstu_attn_bf16_d64 (24 KiB static .align 1024 SMEM).
+  (def h100-jagged-hstu-attn-ptx () -> str
+    (let* ((s32 (acc32 "s" 0 32 nil))
+           (o32 (acc32 "o" 0 32 nil))
+           (body
+             (flat
+               (list
+                 (hstu-prologue-body)
+                 ;; Load Q[64,64] -> sQ once!
+                 (emit-load-sw128 "q" "%sq" "%r29" "%rd13" nil)
+                 '("fence.proxy.async.shared::cta" "bar.sync 0")
+                 (emit-desc "%rdq" "%sq")
+                 (map-range 0 32 (lambda ((i i64)) (list (cat "mov.f32 " (lr "o" i) ", 0f00000000"))))
+                 '("mov.u32 %r49, 0"
+                   "L_kv:" "setp.ge.u32 %p0, %r49, %r54" "@%p0 bra L_kv_done"
+                   ;; Diagonal tile predicate: causal && (k_start + 64 > q_start)
+                   "add.u32 %r1, %r49, 64" "setp.gt.u32 %p_diag, %r1, %r29" "and.pred %p_diag, %p_diag, %p_caus")
+                 ;; Load K[t] -> sK and V[t] -> sV (checking V non-finite ONLY when %p_diag!)
+                 (emit-load-sw128 "k" "%sk_cur" "%r49" "%rd14" nil)
+                 (emit-load-sw128 "v" "%sv_cur" "%r49" "%rd15" t)
+                 '("fence.proxy.async.shared::cta" "bar.red.or.pred %p_vbad, 0, %p_vloc")
+                 (emit-desc "%rdk" "%sk_cur")
+                 (emit-desc "%rdv" "%sv_cur")
+                 (map-range 0 32 (lambda ((i i64)) (list (cat "mov.f32 " (lr "s" i) ", 0f00000000"))))
+                 ;; Q @ K^T via 4x SS WGMMA m64n64k16 (K-major, +2 units/k16)
+                 '("wgmma.fence.sync.aligned")
+                 (map-range 0 4 (lambda ((kk i64))
+                   (let ((ko (str (fx* kk 2))))
+                     (list (cat "add.u64 %da_k, %rdq, " ko)
+                           (cat "add.u64 %db_k, %rdk, " ko)
+                           (cat "wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 "
+                                s32 ", %da_k, %db_k, 1, 1, 1, 0, 0")))))
+                 '("wgmma.commit_group.sync.aligned" "wgmma.wait_group.sync.aligned 0"
+                   ;; SiLU(alpha*s)*inv_n + mask + pack %pr0..%pr15
+                   "add.u32 %r_kcol, %r49, %r4")
+                 (emit-hstu-silu-pack)
+                 ;; If diagonal tile had non-finite V, route to exact masked P@V fallback!
+                 '("@%p_vbad bra L_pv_fb"
+                   ;; Fast RS-mode WGMMA P @ V (MN-major trans_b=1 over untransposed sV, +128 units/k16!)
+                   "wgmma.fence.sync.aligned")
+                 (map-range 0 4 (lambda ((kk i64))
+                   (let* ((p0 (fx* kk 4))
+                          (a (cat "{" (lr "pr" p0) "," (lr "pr" (fx+ p0 1)) "," (lr "pr" (fx+ p0 2)) "," (lr "pr" (fx+ p0 3)) "}"))
+                          (ko (str (fx* kk 128))))
+                     (list (cat "add.u64 %db_k, %rdv, " ko)
+                           (cat "wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 "
+                                o32 ", " a ", %db_k, 1, 1, 1, 1")))))
+                 '("wgmma.commit_group.sync.aligned" "wgmma.wait_group.sync.aligned 0"
+                   "bra L_pv_done"
+                   "L_pv_fb:")
+                 (emit-pv-masked-fallback)
+                 '("L_pv_done:" "bar.sync 0" "add.u32 %r49, %r49, 64" "bra L_kv"
+                   ;; Store O[64,64] BF16 directly from WGMMA %o0..%o31
+                   "L_kv_done:"
+                   "setp.lt.u32 %p2, %r_qrow0, %r28" "setp.lt.u32 %p3, %r_qrow1, %r28"
+                   "add.u32 %r40, %r26, %r_qrow0" "mul.wide.u32 %rd30, %r40, %r36"
+                   "add.u64 %rd30, %rd3, %rd30" "add.u64 %rd30, %rd30, %rd13" "cvt.u64.u32 %rd32, %r_gcol_b"
+                   "add.u64 %rd30, %rd30, %rd32"
+                   "add.u32 %r41, %r26, %r_qrow1" "mul.wide.u32 %rd31, %r41, %r36"
+                   "add.u64 %rd31, %rd3, %rd31" "add.u64 %rd31, %rd31, %rd13" "add.u64 %rd31, %rd31, %rd32")
+                 (map-range 0 8 (lambda ((t i64))
+                   (let ((b (fx* t 4)) (co (str (fx* t 16))))
+                     (list (cat "cvt.rn.bf16x2.f32 %w0, " (lr "o" (fx+ b 1)) ", " (lr "o" b))
+                           (cat "@%p2 st.global.b32 [%rd30 + " co "], %w0")
+                           (cat "cvt.rn.bf16x2.f32 %w1, " (lr "o" (fx+ b 3)) ", " (lr "o" (fx+ b 2)))
+                           (cat "@%p3 st.global.b32 [%rd31 + " co "], %w1")))))
+                 '("L_end:" "ret"))
+               nil)))
+      (string-join
+        (append
+          '(".version 8.5" ".target sm_90a" ".address_size 64"
+            ".visible .entry alien_h100_jagged_hstu_attn_bf16_d64("
+            "  .param .u64 p_qkvu, .param .u64 p_qkvu_len,"
+            "  .param .u64 p_cu, .param .u64 p_cu_len,"
+            "  .param .u64 p_out, .param .u64 p_out_len,"
+            "  .param .u32 p_b, .param .u32 p_tl, .param .u32 p_h,"
+            "  .param .u32 p_d, .param .u32 p_ms, .param .u32 p_causal,"
+            "  .param .f32 p_alpha, .param .f32 p_inv_n"
+            ") .maxntid 128, 1, 1" "{")
+          (fmt-body body nil)
+          '("}"))
+        "\n"))))

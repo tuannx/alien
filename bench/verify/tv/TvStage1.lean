@@ -74,19 +74,12 @@ private theorem pairsBijective_cons (a b : BlockId) (rest : List (BlockId × Blo
   obtain ⟨hb, hd2⟩ := varsDistinct_cons b (rest.map Prod.snd) h.2
   refine ⟨?_, hd1, hd2⟩
   clear h hd1 hd2
-  induction rest with
-  | nil => rfl
-  | cons p ps ih =>
+  induction rest with | nil => rfl | cons p ps ih =>
       simp only [List.map_cons, List.contains_cons, Bool.or_eq_false_iff] at ha hb
-      simp only [List.any_cons, Bool.or_eq_false_iff]
-      have h1 : (p.1 == a) = false := by
-        cases hpa : (p.1 == a) with
-        | false => rfl
-        | true => have := beq_iff_eq.mp hpa; subst this; simp at ha
+      simp only [List.any_cons, Bool.or_eq_false_iff]; have h1 : (p.1 == a) = false := by
+        cases hpa : (p.1 == a) with | false => rfl | true => have := beq_iff_eq.mp hpa; subst this; simp at ha
       have h2 : (p.2 == b) = false := by
-        cases hpb : (p.2 == b) with
-        | false => rfl
-        | true => have := beq_iff_eq.mp hpb; subst this; simp at hb
+        cases hpb : (p.2 == b) with | false => rfl | true => have := beq_iff_eq.mp hpb; subst this; simp at hb
       exact ⟨⟨h1, h2⟩, ih ha.2 hb.2⟩
 
 /-! ### Verified Fixnum-Worker Call Normalization & Deterministic Base-Case Leaf Bypass -/
@@ -96,37 +89,24 @@ private theorem tvStrMap_find?_insert_eq {α : Type} (m : TvStrMap α) (k q : St
   simp only [TvStrMap.insert, TvStrMap.find?, NatMap.find?_insert]
   by_cases hqk : q = k
   · subst hqk; simp
-  · have hqkb : (q == k) = false := beq_false_of_ne hqk
-    simp only [hqkb, Bool.false_eq_true, ite_false]
+  . have hqkb : (q == k) = false := beq_false_of_ne hqk; simp only [hqkb, Bool.false_eq_true, ite_false]
     by_cases hh : (tvStrHash10 q == tvStrHash10 k) = true
-    · simp only [hh, ite_true]
-      have hheq : tvStrHash10 q = tvStrHash10 k := beq_iff_eq.mp hh
-      rw [← hheq]
-      cases hm : m.buckets.find? (tvStrHash10 q) with
-      | none =>
-          have hkq : (k == q) = false := beq_false_of_ne (Ne.symm hqk)
-          simp [Option.getD, hkq]
-      | some ps =>
-          simp only [Option.getD_some, List.find?_cons]
-          have hkq : (k == q) = false := beq_false_of_ne (Ne.symm hqk)
-          simp only [hkq]
-          have hfilt : (ps.filter (fun p => p.1 != k)).find? (fun p => p.1 == q) =
+    . simp only [hh, ite_true]; have hheq : tvStrHash10 q = tvStrHash10 k := beq_iff_eq.mp hh
+      rw [<- hheq]; cases hm : m.buckets.find? (tvStrHash10 q) with
+      | none => have hkq : (k == q) = false := beq_false_of_ne (Ne.symm hqk); simp [Option.getD, hkq] | some ps =>
+          simp only [Option.getD_some, List.find?_cons]; have hkq : (k == q) = false := beq_false_of_ne (Ne.symm hqk)
+          simp only [hkq]; have hfilt : (ps.filter (fun p => p.1 != k)).find? (fun p => p.1 == q) =
               ps.find? (fun p => p.1 == q) := by
             clear hm
-            induction ps with
-            | nil => rfl
-            | cons p rest ih =>
-                simp only [List.filter_cons, List.find?_cons]
-                by_cases hpk : p.1 = k
+            induction ps with | nil => rfl | cons p rest ih =>
+                simp only [List.filter_cons, List.find?_cons]; by_cases hpk : p.1 = k
                 · have hpq : (p.1 == q) = false := by rw [hpk]; exact hkq
                   have hpkb : (p.1 != k) = false := by simp [hpk]
                   simp [hpkb, hpq, ih]
-                · have hpkb : (p.1 != k) = true := bne_iff_ne.mpr hpk
-                  simp only [hpkb, ite_true, List.find?_cons]
+                . have hpkb : (p.1 != k) = true := bne_iff_ne.mpr hpk; simp only [hpkb, ite_true, List.find?_cons]
                   cases (p.1 == q) <;> simp [ih]
           rw [hfilt]
-    · have hhf : (tvStrHash10 q == tvStrHash10 k) = false := Bool.eq_false_iff.mpr hh
-      simp [hhf]
+    . have hhf : (tvStrHash10 q == tvStrHash10 k) = false := Bool.eq_false_iff.mpr hh; simp [hhf]
 
 def buildFxWorkerMap : List Stage1FxWorker → TvStrMap Stage1FxWorker
   | [] => {}
@@ -134,15 +114,11 @@ def buildFxWorkerMap : List Stage1FxWorker → TvStrMap Stage1FxWorker
 
 private theorem buildFxWorkerMap_find? (ws : List Stage1FxWorker) (nm : String) :
     (buildFxWorkerMap ws).find? nm = ws.find? (fun w => w.workerName == nm) := by
-  induction ws with
-  | nil => rfl
-  | cons w rest ih =>
-      simp only [buildFxWorkerMap, tvStrMap_find?_insert_eq, List.find?_cons]
-      by_cases h : nm = w.workerName
+  induction ws with | nil => rfl | cons w rest ih =>
+      simp only [buildFxWorkerMap, tvStrMap_find?_insert_eq, List.find?_cons]; by_cases h : nm = w.workerName
       · subst h; simp
       · have h1 : (nm == w.workerName) = false := beq_false_of_ne h
-        have h2 : (w.workerName == nm) = false := beq_false_of_ne (Ne.symm h)
-        simp [h1, h2, ih]
+        have h2 : (w.workerName == nm) = false := beq_false_of_ne (Ne.symm h); simp [h1, h2, ih]
 
 private def Low3Args (fixParams : List Nat) (args : List Int64) : Prop :=
   ∀ i, i ∈ fixParams → ∃ v, args[i]? = some v ∧ (v &&& 7) = 0
@@ -224,9 +200,7 @@ private theorem exprDefined_list_eval (slots effEnv : Nat → Option Int64) (nPa
     (he : ∀ j, j < effIdx → (effEnv j).isSome = true)
     (es : List SymExpr) (hd : es.all (exprDefined nParams effIdx) = true) :
     ∃ vs, es.mapM (evalSym slots effEnv) = some vs ∧ vs.length = es.length := by
-  induction es with
-  | nil => exact ⟨[], rfl, rfl⟩
-  | cons e rest ih =>
+  induction es with | nil => exact (.intro ([]) (.intro rfl rfl)) | cons e rest ih =>
       simp only [List.all_cons, Bool.and_eq_true] at hd
       obtain ⟨v, hv⟩ := exprDefined_eval slots effEnv nParams effIdx hs he e hd.1
       obtain ⟨vs, hvs, hlen⟩ := ih hd.2
@@ -260,8 +234,7 @@ private theorem effEnv_update_def (effEnv : Nat → Option Int64) (k : Nat) (v :
   intro j hj
   by_cases hjk : j = k
   · subst hjk; simp
-  · have hne : (j == k) = false := beq_false_of_ne hjk
-    simp only [hne, Bool.false_eq_true, ite_false]
+  . have hne : (j == k) = false := beq_false_of_ne hjk; simp only [hne, Bool.false_eq_true, ite_false]
     exact he j (by omega)
 
 private def extractAnd7Tree? : SymExpr → Option SymExpr
@@ -274,21 +247,15 @@ private theorem extractAnd7Tree_sound (slots effEnv : Nat → Option Int64) (a x
     ∃ v, evalSym slots effEnv x = some v ∧ (v &&& 7) = 0 := by
   unfold extractAnd7Tree? at hext
   split at hext
-  · rename_i x0 k
-    split at hext
-    · rename_i hk; cases hext; have hk7 := beq_iff_eq.mp hk; subst hk7
-      simp only [evalSym] at hz
+  . rename_i x0 k; split at hext
+    . rename_i hk; cases hext; have hk7 := beq_iff_eq.mp hk; subst hk7; simp only [evalSym] at hz
       cases hx : evalSym slots effEnv x with
       | none => simp [hx] at hz
       | some vx => simp only [hx, evalPureBin, tvAnd64, Option.some.injEq] at hz; exact ⟨vx, rfl, hz⟩
     · cases hext
-  · rename_i _ k x0
-    split at hext
-    · rename_i hk; cases hext; have hk7 := beq_iff_eq.mp hk; subst hk7
-      simp only [evalSym] at hz
-      cases hx : evalSym slots effEnv x with
-      | none => simp [hx] at hz
-      | some vx =>
+  . rename_i _ k x0; split at hext
+    . rename_i hk; cases hext; have hk7 := beq_iff_eq.mp hk; subst hk7; simp only [evalSym] at hz
+      cases hx : evalSym slots effEnv x with | none => simp [hx] at hz | some vx =>
           simp only [hx, evalPureBin, tvAnd64, Option.some.injEq] at hz
           have hcomm : (vx &&& 7) = (7 &&& vx) := Int64.toBitVec_inj.mp (BitVec.and_comm _ _)
           exact ⟨vx, rfl, hcomm.trans hz⟩
@@ -324,39 +291,27 @@ private theorem addTreeBranchFacts_sound (slots effEnv : Nat → Option Int64) (
          | x :: _ => if exprFreshEffs effIdx x then x :: facts else facts
          | [] => facts) := by
     intro t htt
-    cases hac : addCondFacts cond t [] with
-    | nil => exact hf
-    | cons x xs =>
-        dsimp only
-        cases hfx : exprFreshEffs effIdx x with
-        | false => simp only [Bool.false_eq_true, ite_false]; exact hf
-        | true =>
-            simp only [ite_true]
-            intro e he; cases he with
+    cases hac : addCondFacts cond t [] with | nil => exact hf | cons x xs =>
+        dsimp only; cases hfx : exprFreshEffs effIdx x with
+        | false => simp only [Bool.false_eq_true, ite_false]; exact hf | true =>
+            simp only [ite_true]; intro e he; cases he with
             | head =>
                 have h0 := addCondFacts_sound slots effEnv cond cv t [] (fun _ h => by cases h) hc htt
                 exact h0 x (by rw [hac]; exact List.mem_cons_self)
             | tail _ hm => exact hf e hm
   unfold addTreeBranchFacts
   cases taken with
-  | true => simp only [Bool.not_true, Bool.false_eq_true, ite_false]; exact hPushCond true ht
-  | false =>
-      simp only [Bool.not_false, ite_true]
-      cases hext : extractAnd7Tree? cond with
-      | none => exact hPushCond false ht
-      | some x =>
+  | true => simp only [Bool.not_true, Bool.false_eq_true, ite_false]; exact hPushCond true ht | false =>
+      simp only [Bool.not_false, ite_true]; cases hext : extractAnd7Tree? cond with
+      | none => exact hPushCond false ht | some x =>
           have hcv0 : cv = 0 := by
             by_cases h0 : cv = 0
             · exact h0
             · have : (cv != 0) = true := bne_iff_ne.mpr h0; rw [this] at ht; cases ht
-          subst hcv0
-          cases hfx : exprFreshEffs effIdx x with
-          | false => simp only [hfx, Bool.false_eq_true, ite_false]; exact hf
-          | true =>
-              simp only [hfx, ite_true]
-              intro e he; cases he with
-              | head => exact extractAnd7Tree_sound slots effEnv cond x hext hc
-              | tail _ hm => exact hf e hm
+          subst hcv0; cases hfx : exprFreshEffs effIdx x with
+          | false => simp only [hfx, Bool.false_eq_true, ite_false]; exact hf | true =>
+              simp only [hfx, ite_true]; intro e he; cases he with
+              | head => exact extractAnd7Tree_sound slots effEnv cond x hext hc | tail _ hm => exact hf e hm
 
 private theorem addTreeBranchFacts_fresh (effIdx : Nat) (cond : SymExpr) (taken : Bool) (facts : List SymExpr)
     (hfr : ∀ e, e ∈ facts → FreshEffs effIdx e) :
@@ -366,35 +321,21 @@ private theorem addTreeBranchFacts_fresh (effIdx : Nat) (cond : SymExpr) (taken 
            | x :: _ => if exprFreshEffs effIdx x then x :: facts else facts
            | [] => facts) → FreshEffs effIdx e := by
     intro t e he
-    cases hac : addCondFacts cond t [] with
-    | nil => rw [hac] at he; exact hfr e he
-    | cons x xs =>
-        rw [hac] at he; dsimp only at he
-        cases hfx : exprFreshEffs effIdx x with
-        | false => simp only [hfx, Bool.false_eq_true, ite_false] at he; exact hfr e he
-        | true =>
-            simp only [hfx, ite_true] at he
-            cases he with
-            | head => exact exprFreshEffs_sound effIdx _ hfx
-            | tail _ hm => exact hfr e hm
+    cases hac : addCondFacts cond t [] with | nil => rw [hac] at he; exact hfr e he | cons x xs =>
+        rw [hac] at he; dsimp only at he; cases hfx : exprFreshEffs effIdx x with
+        | false => simp only [hfx, Bool.false_eq_true, ite_false] at he; exact hfr e he | true =>
+            simp only [hfx, ite_true] at he; cases he with
+            | head => exact exprFreshEffs_sound effIdx _ hfx | tail _ hm => exact hfr e hm
   unfold addTreeBranchFacts
   cases taken with
-  | true =>
-      intro e he; simp only [Bool.not_true, Bool.false_eq_true, ite_false] at he
-      exact hPushCond true e he
+  | true => intro e he; simp only [Bool.not_true, Bool.false_eq_true, ite_false] at he; exact hPushCond true e he
   | false =>
-      intro e he; simp only [Bool.not_false, ite_true] at he
-      cases hext : extractAnd7Tree? cond with
-      | none => simp only [hext] at he; exact hPushCond false e he
-      | some x =>
-          simp only [hext] at he
-          cases hfx : exprFreshEffs effIdx x with
-          | false => simp only [hfx, Bool.false_eq_true, ite_false] at he; exact hfr e he
-          | true =>
-              simp only [hfx, ite_true] at he
-              cases he with
-              | head => exact exprFreshEffs_sound effIdx _ hfx
-              | tail _ hm => exact hfr e hm
+      intro e he; simp only [Bool.not_false, ite_true] at he; cases hext : extractAnd7Tree? cond with
+      | none => simp only [hext] at he; exact hPushCond false e he | some x =>
+          simp only [hext] at he; cases hfx : exprFreshEffs effIdx x with
+          | false => simp only [hfx, Bool.false_eq_true, ite_false] at he; exact hfr e he | true =>
+              simp only [hfx, ite_true] at he; cases he with
+              | head => exact exprFreshEffs_sound effIdx _ hfx | tail _ hm => exact hfr e hm
 
 private def substSymExprEff (k : Nat) (rep : SymExpr) : SymExpr → SymExpr
   | .const c => .const c
@@ -467,9 +408,7 @@ private theorem list_mapM_subst_def (slots effEnv : Nat → Option Int64)
     (es : List SymExpr) (hd : es.all (exprDefined nParams (k + 1)) = true) :
     es.mapM (evalSym slots (fun j => if j == k then some v else effEnv j)) =
     (es.map (substSymExprEff k rep)).mapM (evalSym slots effEnv) := by
-  induction es with
-  | nil => rfl
-  | cons e rest ih =>
+  induction es with | nil => rfl | cons e rest ih =>
       simp only [List.all_cons, Bool.and_eq_true] at hd
       obtain ⟨val, h1, h2⟩ := evalSym_substSymExprEff_def slots effEnv nParams k rep v hs he hrep e hd.1
       simp only [List.map_cons, List.mapM_cons, h1, h2, ih hd.2]
@@ -488,8 +427,7 @@ private theorem evalSymTree_substSymTreeEff
   | ret vs =>
       simp only [pureContDefined] at hd
       simp only [substSymTreeEff, evalSymTree, list_mapM_subst_def slots effEnv nParams k rep v hs he hrep vs hd]
-  | trap tk => rfl
-  | tailcall c as =>
+  | trap tk => rfl | tailcall c as =>
       simp only [pureContDefined] at hd
       cases fuel <;> simp only [substSymTreeEff, evalSymTree, list_mapM_subst_def slots effEnv nParams k rep v hs he hrep as hd]
   | jmp b as =>
@@ -498,8 +436,7 @@ private theorem evalSymTree_substSymTreeEff
   | branch c t f iht ihf =>
       simp only [pureContDefined, Bool.and_eq_true] at hd
       obtain ⟨vc, hc1, hc2⟩ := evalSym_substSymExprEff_def slots effEnv nParams k rep v hs he hrep c hd.1.1
-      simp only [substSymTreeEff, evalSymTree, hc1, hc2]
-      by_cases hnz : (vc != 0)
+      simp only [substSymTreeEff, evalSymTree, hc1, hc2]; by_cases hnz : (vc != 0)
       · simp only [hnz, ite_true]; exact iht hd.1.2
       · simp only [hnz]; exact ihf hd.2
   | eff _ _ | letJoin _ _ => simp [pureContDefined] at hd
@@ -507,19 +444,11 @@ private theorem evalSymTree_substSymTreeEff
 private theorem list_mapM_getElem? {α β : Type} (f : α → Option β) (xs : List α) (ys : List β)
     (hm : xs.mapM f = some ys) (i : Nat) (x : α) (hx : xs[i]? = some x) :
     ∃ y, ys[i]? = some y ∧ f x = some y := by
-  induction xs generalizing ys i with
-  | nil => simp at hx
-  | cons a rest ih =>
-      simp only [List.mapM_cons] at hm
-      cases ha : f a with
-      | none => simp [ha] at hm
-      | some b =>
-          cases hr : rest.mapM f with
-          | none => simp [ha, hr] at hm
-          | some bs =>
+  induction xs generalizing ys i with | nil => simp at hx | cons a rest ih =>
+      simp only [List.mapM_cons] at hm; cases ha : f a with | none => simp [ha] at hm | some b =>
+          cases hr : rest.mapM f with | none => simp [ha, hr] at hm | some bs =>
               simp only [ha, hr, Option.pure_def, Option.bind_eq_bind, Option.bind_some, Option.some.injEq] at hm
-              subst hm
-              cases i with
+              subst hm; cases i with
               | zero => simp at hx; subst hx; exact ⟨b, rfl, ha⟩
               | succ i' => exact ih bs hr i' (by simpa using hx)
 
@@ -567,9 +496,7 @@ private theorem low3Args_of_check (slots effEnv : Nat → Option Int64) (facts :
   intro i hi
   simp only [List.all_eq_true] at hchk
   have hci := hchk i hi
-  cases ha : as[i]? with
-  | none => simp [ha] at hci
-  | some e =>
+  cases ha : as[i]? with | none => simp [ha] at hci | some e =>
       simp only [ha] at hci
       obtain ⟨v, hv, hev⟩ := list_mapM_getElem? (evalSym slots effEnv) as vs hmap i e ha
       exact ⟨v, hv, exprLow3Zero_sound slots effEnv facts hf e v hev hci⟩
@@ -580,18 +507,14 @@ private theorem checkTag0_facts (slots effEnv : Nat → Option Int64) (effIdx ta
     Low3FactsHold slots effEnv (if tag == 0 && exprFreshEffs effIdx ev then ev :: facts else facts) ∧
     (∀ x, x ∈ (if tag == 0 && exprFreshEffs effIdx ev then ev :: facts else facts) → FreshEffs effIdx x) := by
   cases hcond : (tag == 0 && exprFreshEffs effIdx ev) with
-  | false => simp only [Bool.false_eq_true, ite_false]; exact ⟨hfa, hfr⟩
-  | true =>
-      simp only [ite_true]
-      simp only [Bool.and_eq_true, beq_iff_eq] at hcond
-      have ht0 : tag = 0 := hcond.1; subst ht0
-      have hlow0 : (vv &&& 7) = 0 := by
+  | false => simp only [Bool.false_eq_true, ite_false]; exact (.intro hfa hfr) | true =>
+      simp only [ite_true]; simp only [Bool.and_eq_true, beq_iff_eq] at hcond
+      have ht0 : tag = 0 := hcond.1; subst ht0; have hlow0 : (vv &&& 7) = 0 := by
         have hn0 : (vv.toUInt64 &&& 7).toNat = 0 := by
           by_cases h0 : (vv.toUInt64 &&& 7).toNat = 0
           · exact h0
           · have : ((vv.toUInt64 &&& 7).toNat != 0) = true := bne_iff_ne.mpr h0; rw [this] at htag; cases htag
-        apply Int64.toBitVec_inj.mp; apply BitVec.eq_of_toNat_eq
-        exact hn0
+        apply Int64.toBitVec_inj.mp; apply BitVec.eq_of_toNat_eq; exact hn0
       refine ⟨fun x hx => by cases hx with | head => exact ⟨vv, hv, hlow0⟩ | tail _ hm => exact hfa x hm,
               fun x hx => by cases hx with | head => exact exprFreshEffs_sound effIdx ev hcond.2 | tail _ hm => exact hfr x hm⟩
 
@@ -605,8 +528,7 @@ private theorem evalSymTree_eff_noncall
     (hev : evalSymTree onCall1 onCut slots effIdx effEnv (.eff e next1) st f1 = .done o) :
     ∃ f2, evalSymTree onCall2 onCut slots effIdx effEnv (.eff e next2) st f2 = .done o := by
   cases e with
-  | call c as => exact absurd rfl (hne1 c as)
-  | checkTag ev t => exact absurd rfl (hne2 ev t)
+  | call c as => exact absurd rfl (hne1 c as) | checkTag ev t => exact absurd rfl (hne2 ev t)
   | divS ea eb =>
       simp only [evalSymTree] at hev ⊢
       cases ha : evalSym slots effEnv ea <;> cases hb : evalSym slots effEnv eb <;> simp only [ha, hb] at hev ⊢
@@ -629,8 +551,7 @@ private theorem evalSymTree_eff_noncall
       · exact hstep _ _ hev
       · exact ⟨0, hev⟩
   | load ea w =>
-      simp only [evalSymTree] at hev ⊢
-      cases ha : evalSym slots effEnv ea <;> simp only [ha] at hev ⊢
+      simp only [evalSymTree] at hev |-; cases ha : evalSym slots effEnv ea <;> simp only [ha] at hev |-
       · exact ⟨0, hev⟩
       · exact hstep _ _ hev
   | store ea ev w =>
@@ -639,322 +560,33 @@ private theorem evalSymTree_eff_noncall
       all_goals try exact ⟨0, hev⟩
       exact hstep _ _ hev
   | callRt sym eargs =>
-      simp only [evalSymTree] at hev ⊢
-      cases hm : eargs.mapM (evalSym slots effEnv) <;> simp only [hm] at hev ⊢
+      simp only [evalSymTree] at hev |-; cases hm : eargs.mapM (evalSym slots effEnv) <;> simp only [hm] at hev |-
       · exact ⟨0, hev⟩
       · exact hstep _ _ hev
   | printI64 ev =>
-      simp only [evalSymTree] at hev ⊢
-      cases hv : evalSym slots effEnv ev <;> simp only [hv] at hev ⊢
+      simp only [evalSymTree] at hev |-; cases hv : evalSym slots effEnv ev <;> simp only [hv] at hev |-
       · exact ⟨0, hev⟩
       · exact hstep _ _ hev
   | allocFresh ev =>
-      simp only [evalSymTree] at hev ⊢
-      cases hv : evalSym slots effEnv ev <;> simp only [hv] at hev ⊢
+      simp only [evalSymTree] at hev |-; cases hv : evalSym slots effEnv ev <;> simp only [hv] at hev |-
       · exact ⟨0, hev⟩
       · exact hstep _ _ hev
   | reuseInPlace eb _ =>
-      simp only [evalSymTree] at hev ⊢
-      cases hb : evalSym slots effEnv eb <;> simp only [hb] at hev ⊢
+      simp only [evalSymTree] at hev |-; cases hb : evalSym slots effEnv eb <;> simp only [hb] at hev |-
       · exact ⟨0, hev⟩
       · exact hstep _ _ hev
   | tvecLen _ ev _ =>
-      simp only [evalSymTree] at hev ⊢
-      cases hv : evalSym slots effEnv ev <;> simp only [hv] at hev ⊢
+      simp only [evalSymTree] at hev |-; cases hv : evalSym slots effEnv ev <;> simp only [hv] at hev |-
       · exact ⟨0, hev⟩
       · split at hev
         · rename_i hcnd; simp only [hcnd, ite_true]; exact hstep _ _ hev
         · rename_i hcnd; simp only [hcnd]; exact hstep _ _ hev
   | i64Clz ev =>
-      simp only [evalSymTree] at hev ⊢
-      cases hv : evalSym slots effEnv ev <;> simp only [hv] at hev ⊢
+      simp only [evalSymTree] at hev |-; cases hv : evalSym slots effEnv ev <;> simp only [hv] at hev |-
       · exact ⟨0, hev⟩
       · split at hev
         · rename_i hcnd; simp only [hcnd, ite_true]; exact hstep _ _ hev
         · rename_i hcnd; simp only [hcnd]; exact hstep _ _ hev
-
-private theorem evalSymTree_normFxWorkerCalls_dir
-    (ws : List Stage1FxWorker) (fwd : Bool)
-    (onCall1 onCall2 : String → List Int64 → AirState → Nat → EvalRes)
-    (onCut : BlockId → List Int64 → AirState → Nat → EvalRes)
-    (hMono2 : ∀ nm as st o f1 f2, f1 ≤ f2 → onCall2 nm as st f1 = .done o → onCall2 nm as st f2 = .done o)
-    (hMonoCut : ∀ c as st o f1 f2, f1 ≤ f2 → onCut c as st f1 = .done o → onCut c as st f2 = .done o)
-    (hReg : ∀ nm as st o f1, ws.find? (fun w => w.workerName == nm) = none →
-      onCall1 nm as st f1 = .done o → ∃ f2, onCall2 nm as st f2 = .done o)
-    (hWrk : ∀ w as st o f1, ws.find? (fun x => x.workerName == w.workerName) = some w →
-      Low3Args w.fixParams as →
-      onCall1 (if fwd then w.workerName else w.ownerName) as st f1 = .done o →
-      ∃ f2, onCall2 (if fwd then w.ownerName else w.workerName) as st f2 = .done o)
-    (tL : SymTree) :
-    ∀ slots effIdx effEnv facts tL' st o f1,
-      Low3FactsHold slots effEnv facts →
-      (∀ e, e ∈ facts → FreshEffs effIdx e) →
-      normFxWorkerCalls (buildFxWorkerMap ws) effIdx facts tL = some tL' →
-      evalSymTree onCall1 onCut slots effIdx effEnv (if fwd then tL else tL') st f1 = .done o →
-      ∃ f2, evalSymTree onCall2 onCut slots effIdx effEnv (if fwd then tL' else tL) st f2 = .done o := by
-  induction tL with
-  | ret vs =>
-      intro slots effIdx effEnv facts tL' st o f1 _ _ hn hev
-      simp [normFxWorkerCalls] at hn; subst hn; cases fwd <;> exact ⟨f1, hev⟩
-  | trap k =>
-      intro slots effIdx effEnv facts tL' st o f1 _ _ hn hev
-      simp [normFxWorkerCalls] at hn; subst hn; cases fwd <;> exact ⟨f1, hev⟩
-  | jmp cid as =>
-      intro slots effIdx effEnv facts tL' st o f1 _ _ hn hev
-      simp [normFxWorkerCalls] at hn; subst hn; cases fwd <;> exact ⟨f1, hev⟩
-  | tailcall callee as =>
-      intro slots effIdx effEnv facts tL' st o f1 hfa _ hn hev
-      simp only [normFxWorkerCalls, buildFxWorkerMap_find?] at hn
-      cases hfw : ws.find? (fun w => w.workerName == callee) with
-      | none =>
-          simp only [hfw, Option.some.injEq] at hn; subst hn
-          cases f1 with
-          | zero => cases fwd <;> simp [evalSymTree] at hev
-          | succ f1' =>
-              cases fwd <;> simp only [ite_true, Bool.false_eq_true, ite_false] at hev ⊢
-              · cases hmap : as.mapM (evalSym slots effEnv) with
-                | none => simp [evalSymTree, hmap] at hev; exact ⟨1, by simp [evalSymTree, hmap, hev]⟩
-                | some vs =>
-                    simp only [evalSymTree, hmap] at hev
-                    obtain ⟨f2, hf2⟩ := hReg callee vs st o f1' hfw hev
-                    exact ⟨f2 + 1, by simp [evalSymTree, hmap, hf2]⟩
-              · cases hmap : as.mapM (evalSym slots effEnv) with
-                | none => simp [evalSymTree, hmap] at hev; exact ⟨1, by simp [evalSymTree, hmap, hev]⟩
-                | some vs =>
-                    simp only [evalSymTree, hmap] at hev
-                    obtain ⟨f2, hf2⟩ := hReg callee vs st o f1' hfw hev
-                    exact ⟨f2 + 1, by simp [evalSymTree, hmap, hf2]⟩
-      | some w =>
-          simp only [hfw] at hn
-          cases hchk : w.fixParams.all (fun i => match as[i]? with | some e => exprLow3Zero facts e | none => false) with
-          | false => simp [hchk] at hn
-          | true =>
-              simp only [hchk, ite_true, Option.some.injEq] at hn; subst hn
-              have hwn : w.workerName = callee := beq_iff_eq.mp (List.find?_some (p := fun (x : Stage1FxWorker) => x.workerName == callee) hfw)
-              subst hwn
-              cases f1 with
-              | zero => cases fwd <;> simp [evalSymTree] at hev
-              | succ f1' =>
-                  cases fwd with
-                  | true =>
-                      simp only [ite_true] at hev ⊢
-                      cases hmap : as.mapM (evalSym slots effEnv) with
-                      | none => simp [evalSymTree, hmap] at hev; exact ⟨1, by simp [evalSymTree, hmap, hev]⟩
-                      | some vs =>
-                          simp only [evalSymTree, hmap] at hev
-                          obtain ⟨f2, hf2⟩ := hWrk w vs st o f1' hfw (low3Args_of_check slots effEnv facts hfa w.fixParams as vs hmap hchk) hev
-                          simp only [ite_true] at hf2
-                          exact ⟨f2 + 1, by simp [evalSymTree, hmap, hf2]⟩
-                  | false =>
-                      simp only [Bool.false_eq_true, ite_false] at hev ⊢
-                      cases hmap : as.mapM (evalSym slots effEnv) with
-                      | none => simp [evalSymTree, hmap] at hev; exact ⟨1, by simp [evalSymTree, hmap, hev]⟩
-                      | some vs =>
-                          simp only [evalSymTree, hmap] at hev
-                          obtain ⟨f2, hf2⟩ := hWrk w vs st o f1' hfw (low3Args_of_check slots effEnv facts hfa w.fixParams as vs hmap hchk) hev
-                          simp only [Bool.false_eq_true, ite_false] at hf2
-                          exact ⟨f2 + 1, by simp [evalSymTree, hmap, hf2]⟩
-  | branch c t f iht ihf =>
-      intro slots effIdx effEnv facts tL' st o f1 hfa hfr hn hev
-      simp only [normFxWorkerCalls] at hn
-      cases hnt : normFxWorkerCalls (buildFxWorkerMap ws) effIdx (addTreeBranchFacts effIdx c true facts) t with
-      | none => simp [hnt] at hn
-      | some t' =>
-          cases hnf : normFxWorkerCalls (buildFxWorkerMap ws) effIdx (addTreeBranchFacts effIdx c false facts) f with
-          | none => simp [hnt, hnf] at hn
-          | some f' =>
-              simp only [hnt, hnf, Option.some.injEq] at hn; subst hn
-              have hif1 : (if fwd then SymTree.branch c t f else SymTree.branch c t' f') = SymTree.branch c (if fwd then t else t') (if fwd then f else f') := by
-                cases fwd <;> rfl
-              have hif2 : (if fwd then SymTree.branch c t' f' else SymTree.branch c t f) = SymTree.branch c (if fwd then t' else t) (if fwd then f' else f) := by
-                cases fwd <;> rfl
-              rw [hif1] at hev; rw [hif2]
-              simp only [evalSymTree] at hev ⊢
-              cases hc : evalSym slots effEnv c with
-              | none => simp [hc] at hev; exact ⟨0, by simp [hev]⟩
-              | some cv =>
-                  simp only [hc] at hev ⊢
-                  by_cases hnz : (cv != 0) = true
-                  · simp only [hnz, ite_true] at hev ⊢
-                    exact iht slots effIdx effEnv _ t' st o f1
-                      (addTreeBranchFacts_sound slots effEnv effIdx c cv true facts hfa hc hnz)
-                      (addTreeBranchFacts_fresh effIdx c true facts hfr) hnt hev
-                  · have hnzf : (cv != 0) = false := Bool.eq_false_iff.mpr hnz
-                    simp only [hnzf, Bool.false_eq_true, ite_false] at hev ⊢
-                    exact ihf slots effIdx effEnv _ f' st o f1
-                      (addTreeBranchFacts_sound slots effEnv effIdx c cv false facts hfa hc hnzf)
-                      (addTreeBranchFacts_fresh effIdx c false facts hfr) hnf hev
-  | letJoin l c ihl ihc =>
-      intro slots effIdx effEnv facts tL' st o f1 hfa hfr hn hev
-      simp only [normFxWorkerCalls] at hn
-      cases hnl : normFxWorkerCalls (buildFxWorkerMap ws) effIdx facts l with
-      | none => simp [hnl] at hn
-      | some l' =>
-          cases hnc : normFxWorkerCalls (buildFxWorkerMap ws) (effIdx + 1) facts c with
-          | none => simp [hnl, hnc] at hn
-          | some c' =>
-              simp only [hnl, hnc, Option.some.injEq] at hn; subst hn
-              have hif1 : (if fwd then SymTree.letJoin l c else SymTree.letJoin l' c') = SymTree.letJoin (if fwd then l else l') (if fwd then c else c') := by cases fwd <;> rfl
-              have hif2 : (if fwd then SymTree.letJoin l' c' else SymTree.letJoin l c) = SymTree.letJoin (if fwd then l' else l) (if fwd then c' else c) := by cases fwd <;> rfl
-              rw [hif1] at hev; rw [hif2]
-              simp only [evalSymTree] at hev
-              cases hl : evalSymTree onCall1 onCut slots effIdx effEnv (if fwd then l else l') st f1 with
-              | timeout => simp [hl] at hev
-              | done ol =>
-                  obtain ⟨fl, hfl⟩ := ihl slots effIdx effEnv facts l' st ol f1 hfa hfr hnl hl
-                  simp only [hl] at hev
-                  cases ol with
-                  | ub | trap _ _ => cases hev; exact ⟨fl, by simp [evalSymTree, hfl]⟩
-                  | ret rvs _ =>
-                      cases rvs with
-                      | nil => cases hev; exact ⟨fl, by simp [evalSymTree, hfl]⟩
-                      | cons v rs =>
-                          cases rs with
-                          | cons _ _ => cases hev; exact ⟨fl, by simp [evalSymTree, hfl]⟩
-                          | nil =>
-                              obtain ⟨fc, hfc⟩ := ihc slots (effIdx + 1) (fun j => if j == effIdx then some v else effEnv j) facts c' st o f1
-                                (low3FactsHold_update slots effEnv effIdx v facts hfa hfr)
-                                (fun e hm => freshEffs_mono (Nat.le_succ _) (hfr e hm)) hnc hev
-                              let fm := Nat.max fl fc
-                              have hflm := evalSymTree_mono onCall2 onCut hMono2 hMonoCut _ slots effEnv effIdx st _ fl fm (Nat.le_max_left _ _) hfl
-                              have hfcm := evalSymTree_mono onCall2 onCut hMono2 hMonoCut _ slots _ (effIdx + 1) st o fc fm (Nat.le_max_right _ _) hfc
-                              exact ⟨fm, by rw [evalSymTree, hflm]; exact hfcm⟩
-  | eff e next ih =>
-      intro slots effIdx effEnv facts tL' st o f1 hfa hfr hn hev
-      cases e with
-      | call callee as =>
-          simp only [normFxWorkerCalls, buildFxWorkerMap_find?] at hn
-          cases hfw : ws.find? (fun w => w.workerName == callee) with
-          | none =>
-              simp only [hfw] at hn
-              cases hnx : normFxWorkerCalls (buildFxWorkerMap ws) (effIdx + 1) facts next with
-              | none => simp [hnx] at hn
-              | some next' =>
-                  simp only [hnx, Option.map_some, Option.some.injEq] at hn; subst hn
-                  have hif1 : (if fwd then SymTree.eff (.call callee as) next else SymTree.eff (.call callee as) next') =
-                      SymTree.eff (.call callee as) (if fwd then next else next') := by cases fwd <;> rfl
-                  have hif2 : (if fwd then SymTree.eff (.call callee as) next' else SymTree.eff (.call callee as) next) =
-                      SymTree.eff (.call callee as) (if fwd then next' else next) := by cases fwd <;> rfl
-                  rw [hif1] at hev; rw [hif2]
-                  cases f1 with
-                  | zero => simp [evalSymTree] at hev
-                  | succ f1' =>
-                      simp only [evalSymTree] at hev
-                      cases hmap : as.mapM (evalSym slots effEnv) with
-                      | none => simp [hmap] at hev; exact ⟨1, by simp [evalSymTree, hmap, hev]⟩
-                      | some vs =>
-                          simp only [hmap] at hev
-                          cases hc : onCall1 callee vs st f1' with
-                          | timeout => simp [hc] at hev
-                          | done co =>
-                              obtain ⟨fc, hfc⟩ := hReg callee vs st co f1' hfw hc
-                              simp only [hc] at hev
-                              cases co with
-                              | ub | trap _ _ => cases hev; exact ⟨fc + 1, by simp [evalSymTree, hmap, hfc]⟩
-                              | ret rvs tr' =>
-                                  cases rvs with
-                                  | nil => cases hev; exact ⟨fc + 1, by simp [evalSymTree, hmap, hfc]⟩
-                                  | cons rv rt =>
-                                      cases rt with
-                                      | cons _ _ => cases hev; exact ⟨fc + 1, by simp [evalSymTree, hmap, hfc]⟩
-                                      | nil =>
-                                          obtain ⟨fn2, hfn2⟩ := ih slots (effIdx + 1) (fun j => if j == effIdx then some rv else effEnv j) facts next'
-                                            { st with trace := tr' } o f1'
-                                            (low3FactsHold_update slots effEnv effIdx rv facts hfa hfr)
-                                            (fun x hx => freshEffs_mono (Nat.le_succ _) (hfr x hx)) hnx hev
-                                          let fm := Nat.max fc fn2
-                                          have hfcm := hMono2 callee vs st _ fc fm (Nat.le_max_left _ _) hfc
-                                          have hfnm := evalSymTree_mono onCall2 onCut hMono2 hMonoCut _ slots _ (effIdx + 1) _ o fn2 fm (Nat.le_max_right _ _) hfn2
-                                          exact ⟨fm + 1, by rw [evalSymTree]; dsimp only; rw [hmap]; dsimp only; rw [hfcm]; exact hfnm⟩
-          | some w =>
-              simp only [hfw] at hn
-              cases hchk : w.fixParams.all (fun i => match as[i]? with | some e => exprLow3Zero facts e | none => false) with
-              | false => simp [hchk] at hn
-              | true =>
-                  simp only [hchk, ite_true] at hn
-                  cases hnx : normFxWorkerCalls (buildFxWorkerMap ws) (effIdx + 1) facts next with
-                  | none => simp [hnx] at hn
-                  | some next' =>
-                      simp only [hnx, Option.map_some, Option.some.injEq] at hn; subst hn
-                      have hwn : w.workerName = callee := beq_iff_eq.mp (List.find?_some (p := fun (x : Stage1FxWorker) => x.workerName == callee) hfw)
-                      subst hwn
-                      have hif1 : (if fwd then SymTree.eff (.call w.workerName as) next else SymTree.eff (.call w.ownerName as) next') =
-                          SymTree.eff (.call (if fwd then w.workerName else w.ownerName) as) (if fwd then next else next') := by cases fwd <;> rfl
-                      have hif2 : (if fwd then SymTree.eff (.call w.ownerName as) next' else SymTree.eff (.call w.workerName as) next) =
-                          SymTree.eff (.call (if fwd then w.ownerName else w.workerName) as) (if fwd then next' else next) := by cases fwd <;> rfl
-                      rw [hif1] at hev; rw [hif2]
-                      cases f1 with
-                      | zero => simp [evalSymTree] at hev
-                      | succ f1' =>
-                          simp only [evalSymTree] at hev
-                          cases hmap : as.mapM (evalSym slots effEnv) with
-                          | none => simp [hmap] at hev; exact ⟨1, by simp [evalSymTree, hmap, hev]⟩
-                          | some vs =>
-                              simp only [hmap] at hev
-                              cases hc : onCall1 (if fwd then w.workerName else w.ownerName) vs st f1' with
-                              | timeout => simp [hc] at hev
-                              | done co =>
-                                  obtain ⟨fc, hfc⟩ := hWrk w vs st co f1' hfw (low3Args_of_check slots effEnv facts hfa w.fixParams as vs hmap hchk) hc
-                                  simp only [hc] at hev
-                                  cases co with
-                                  | ub | trap _ _ => cases hev; exact ⟨fc + 1, by simp [evalSymTree, hmap, hfc]⟩
-                                  | ret rvs tr' =>
-                                      cases rvs with
-                                      | nil => cases hev; exact ⟨fc + 1, by simp [evalSymTree, hmap, hfc]⟩
-                                      | cons rv rt =>
-                                          cases rt with
-                                          | cons _ _ => cases hev; exact ⟨fc + 1, by simp [evalSymTree, hmap, hfc]⟩
-                                          | nil =>
-                                              obtain ⟨fn2, hfn2⟩ := ih slots (effIdx + 1) (fun j => if j == effIdx then some rv else effEnv j) facts next'
-                                                { st with trace := tr' } o f1'
-                                                (low3FactsHold_update slots effEnv effIdx rv facts hfa hfr)
-                                                (fun x hx => freshEffs_mono (Nat.le_succ _) (hfr x hx)) hnx hev
-                                              let fm := Nat.max fc fn2
-                                              have hfcm := hMono2 (if fwd then w.ownerName else w.workerName) vs st _ fc fm (Nat.le_max_left _ _) hfc
-                                              have hfnm := evalSymTree_mono onCall2 onCut hMono2 hMonoCut _ slots _ (effIdx + 1) _ o fn2 fm (Nat.le_max_right _ _) hfn2
-                                              exact ⟨fm + 1, by rw [evalSymTree]; dsimp only; rw [hmap]; dsimp only; rw [hfcm]; exact hfnm⟩
-      | checkTag ev tag =>
-          unfold normFxWorkerCalls at hn; dsimp only at hn
-          cases hnx : normFxWorkerCalls (buildFxWorkerMap ws) (effIdx + 1) (if tag == 0 && exprFreshEffs effIdx ev then ev :: facts else facts) next with
-          | none => rw [hnx] at hn; cases hn
-          | some next' =>
-              rw [hnx] at hn; cases hn
-              have hif1 : (if fwd then SymTree.eff (.checkTag ev tag) next else SymTree.eff (.checkTag ev tag) next') =
-                  SymTree.eff (.checkTag ev tag) (if fwd then next else next') := by cases fwd <;> rfl
-              have hif2 : (if fwd then SymTree.eff (.checkTag ev tag) next' else SymTree.eff (.checkTag ev tag) next) =
-                  SymTree.eff (.checkTag ev tag) (if fwd then next' else next) := by cases fwd <;> rfl
-              rw [hif1] at hev; rw [hif2]
-              simp only [evalSymTree] at hev ⊢
-              cases hv : evalSym slots effEnv ev with
-              | none => simp only [hv] at hev ⊢; exact ⟨0, hev⟩
-              | some vv =>
-                  simp only [hv] at hev ⊢
-                  cases htag : ((vv.toUInt64 &&& 7).toNat != tag) with
-                  | true => simp only [htag, ite_true] at hev ⊢; exact ⟨0, hev⟩
-                  | false =>
-                      simp only [htag, Bool.false_eq_true, ite_false] at hev ⊢
-                      obtain ⟨hfa1, hfr1⟩ := checkTag0_facts slots effEnv effIdx tag ev vv facts hfa hfr hv htag
-                      exact ih slots (effIdx + 1) (fun j => if j == effIdx then some vv else effEnv j) _ next' st o f1
-                        (low3FactsHold_update slots effEnv effIdx vv _ hfa1 hfr1)
-                        (fun x hx => freshEffs_mono (Nat.le_succ _) (hfr1 x hx)) hnx hev
-      | divS _ _ | remS _ _ | checkBounds _ _ | load _ _ | store _ _ _ | callRt _ _ | tvecLen _ _ _ | i64Clz _ | printI64 _ | allocFresh _ | reuseInPlace _ _ =>
-          simp only [normFxWorkerCalls] at hn
-          cases hnx : normFxWorkerCalls (buildFxWorkerMap ws) (effIdx + 1) facts next with
-          | none => simp [hnx] at hn
-          | some next' =>
-              simp only [hnx, Option.map_some, Option.some.injEq] at hn; subst hn
-              have hStep : ∀ (e0 : SymEff), (∀ c as, e0 ≠ .call c as) → (∀ ev t, e0 ≠ .checkTag ev t) →
-                  evalSymTree onCall1 onCut slots effIdx effEnv (if fwd then SymTree.eff e0 next else SymTree.eff e0 next') st f1 = .done o →
-                  ∃ f2, evalSymTree onCall2 onCut slots effIdx effEnv (if fwd then SymTree.eff e0 next' else SymTree.eff e0 next) st f2 = .done o := by
-                intro e0 h1 h2 hev0
-                have hif1 : (if fwd then SymTree.eff e0 next else SymTree.eff e0 next') = SymTree.eff e0 (if fwd then next else next') := by cases fwd <;> rfl
-                have hif2 : (if fwd then SymTree.eff e0 next' else SymTree.eff e0 next) = SymTree.eff e0 (if fwd then next' else next) := by cases fwd <;> rfl
-                rw [hif1] at hev0; rw [hif2]
-                exact evalSymTree_eff_noncall e0 h1 h2 onCall1 onCall2 onCut slots effEnv effIdx _ _ st o f1
-                  (fun v st' hevn => ih slots (effIdx + 1) (fun j => if j == effIdx then some v else effEnv j) facts next' st' o f1
-                    (low3FactsHold_update slots effEnv effIdx v facts hfa hfr)
-                    (fun x hx => freshEffs_mono (Nat.le_succ _) (hfr x hx)) hnx hevn) hev0
-              exact hStep _ (by intro _ _ h; cases h) (by intro _ _ h; cases h) hev
 
 private def extractBypassRet? (c : SymExpr) (taken : Bool) : SymTree → Option SymExpr
   | .ret [rv] => some rv
@@ -1016,18 +648,14 @@ private def NatTrie.insert {α : Type} : NatTrie α → List Nat → α → NatT
       .node cur (ch.insert k (sub.insert ks v))
 
 private theorem natMap_find?_empty {α : Type} (k : Nat) : (NatMap.empty : NatMap α).find? k = none := by
-  simp only [NatMap.find?]
-  generalize k + 1 = f; generalize k = n
-  cases f with
-  | zero => rfl
-  | succ f' => cases n with | zero => rfl | succ n' => simp [NatMap.findAux]
+  simp only [NatMap.find?]; generalize k + 1 = f; generalize k = n; cases f with
+  | zero => rfl | succ f' => cases n with | zero => rfl | succ n' => simp [NatMap.findAux]
 
 private theorem NatTrie.find?_insert_mem {α : Type} (t : NatTrie α) (k0 : List Nat) (v0 : α) :
     ∀ (ks : List Nat) (v : α), (t.insert k0 v0).find? ks = some v → (ks = k0 ∧ v = v0) ∨ t.find? ks = some v := by
   induction k0 generalizing t with
   | nil =>
-      intro ks v hf
-      cases t with
+      intro ks v hf; cases t with
       | empty =>
           cases ks with
           | nil => simp only [NatTrie.insert, NatTrie.find?, Option.some.injEq] at hf; exact Or.inl ⟨rfl, hf.symm⟩
@@ -1037,30 +665,20 @@ private theorem NatTrie.find?_insert_mem {α : Type} (t : NatTrie α) (k0 : List
           | nil => simp only [NatTrie.insert, NatTrie.find?, Option.some.injEq] at hf; exact Or.inl ⟨rfl, hf.symm⟩
           | cons qk qs => simp only [NatTrie.insert, NatTrie.find?] at hf; exact Or.inr hf
   | cons k ks0 ih =>
-      intro q v hf
-      cases t with
+      intro q v hf; cases t with
       | empty =>
-          cases q with
-          | nil => simp [NatTrie.insert, NatTrie.find?] at hf
-          | cons qk qs =>
-              simp only [NatTrie.insert, NatTrie.find?, NatMap.find?_insert] at hf
-              cases hqk : (qk == k) with
-              | false => simp [hqk, natMap_find?_empty] at hf
-              | true =>
+          cases q with | nil => simp [NatTrie.insert, NatTrie.find?] at hf | cons qk qs =>
+              simp only [NatTrie.insert, NatTrie.find?, NatMap.find?_insert] at hf; cases hqk : (qk == k) with
+              | false => simp [hqk, natMap_find?_empty] at hf | true =>
                   simp only [hqk, ite_true] at hf
                   rcases ih .empty qs v hf with ⟨h1, h2⟩ | h2
                   · exact Or.inl ⟨by rw [beq_iff_eq.mp hqk, h1], h2⟩
                   · simp [NatTrie.find?] at h2
       | node cur ch =>
-          cases q with
-          | nil => simp [NatTrie.insert, NatTrie.find?] at hf; exact Or.inr hf
-          | cons qk qs =>
-              simp only [NatTrie.insert, NatTrie.find?, NatMap.find?_insert] at hf
-              cases hqk : (qk == k) with
-              | false => simp [hqk] at hf; exact Or.inr (by simp [NatTrie.find?, hf])
-              | true =>
-                  have heqk := beq_iff_eq.mp hqk; subst heqk
-                  simp only [hqk, ite_true] at hf
+          cases q with | nil => simp [NatTrie.insert, NatTrie.find?] at hf; exact Or.inr hf | cons qk qs =>
+              simp only [NatTrie.insert, NatTrie.find?, NatMap.find?_insert] at hf; cases hqk : (qk == k) with
+              | false => simp [hqk] at hf; exact Or.inr (by simp [NatTrie.find?, hf]) | true =>
+                  have heqk := beq_iff_eq.mp hqk; subst heqk; simp only [hqk, ite_true] at hf
                   cases hsub : ch.find? qk with
                   | none =>
                       simp only [hsub] at hf
@@ -1112,15 +730,12 @@ private theorem evalSym_foldSelectDef (slots effEnv : Nat → Option Int64) (nPa
     evalSym slots effEnv (foldSelectDef nParams effL c t f) = evalSym slots effEnv (.select c t f) := by
   cases c with
   | const k =>
-      simp only [foldSelectDef]
-      cases hd : (exprDefined nParams effL t && exprDefined nParams effL f) with
-      | false => rfl
-      | true =>
+      simp only [foldSelectDef]; cases hd : (exprDefined nParams effL t && exprDefined nParams effL f) with
+      | false => rfl | true =>
           simp only [Bool.and_eq_true] at hd
           obtain ⟨vt, hvt⟩ := exprDefined_eval slots effEnv nParams effL hs he t hd.1
           obtain ⟨vf, hvf⟩ := exprDefined_eval slots effEnv nParams effL hs he f hd.2
-          simp only [ite_true, evalSym, hvt, hvf]
-          cases (k != 0) <;> simp [hvt, hvf]
+          simp only [ite_true, evalSym, hvt, hvf]; cases (k != 0) <;> simp [hvt, hvf]
   | slot _ | eff _ | un _ _ | bin _ _ _ | select _ _ _ => rfl
 
 /-- Deferred `O(|e| * log N)` local effect-index substitution with sound constant-select folding. -/
@@ -1173,14 +788,9 @@ private theorem evalSym_substExprOpt (slots effEnvH effEnvL : Nat → Option Int
     ∀ e, evalSym slots effEnvH e = evalSym slots effEnvL (substExprOpt nParams effL noSub s e) := by
   obtain ⟨hLe, hNo, hDom, hAg, _⟩ := hok
   cases noSub with
-  | true =>
-      obtain ⟨_, heq, _⟩ := hNo rfl
-      subst heq; intro e; rfl
-  | false =>
-      intro e
-      induction e with
-      | const _ | slot _ => rfl
-      | eff k =>
+  | true => cases (hNo rfl); rename_i _ hpat17; cases hpat17; rename_i heq _; subst heq; intro e; rfl | false =>
+      intro e; induction e with
+      | const _ | slot _ => rfl | eff k =>
           by_cases hlt : k < effH
           · exact hAg k hlt
           · have hge : effH ≤ k := by omega
@@ -1191,8 +801,7 @@ private theorem evalSym_substExprOpt (slots effEnvH effEnvL : Nat → Option Int
       | bin op a b iha ihb => simp only [substExprOpt, Bool.false_eq_true, ite_false, substExpr, evalSym] at iha ihb ⊢; rw [iha, ihb]
       | select c t f ihc iht ihf =>
           simp only [substExprOpt, Bool.false_eq_true, ite_false, substExpr] at ihc iht ihf ⊢
-          rw [evalSym_foldSelectDef slots effEnvL nParams effL hs heL]
-          simp only [evalSym, ihc, iht, ihf]
+          rw [evalSym_foldSelectDef slots effEnvL nParams effL hs heL]; simp only [evalSym, ihc, iht, ihf]
 
 private theorem list_mapM_substListOpt (slots effEnvH effEnvL : Nat → Option Int64) (nParams effH effL : Nat)
     (noSub : Bool) (s : NatMap SymExpr)
@@ -1205,16 +814,12 @@ private theorem list_mapM_substListOpt (slots effEnvH effEnvL : Nat → Option I
   cases noSub with
   | true =>
       obtain ⟨_, hNo, _, _, _⟩ := hok
-      obtain ⟨_, heq, _⟩ := hNo rfl
-      subst heq; rfl
+      cases (hNo rfl); rename_i _ hpat22; cases hpat22; rename_i heq _; subst heq; rfl
   | false =>
-      induction es with
-      | nil => rfl
-      | cons e rest ih =>
+      induction es with | nil => rfl | cons e rest ih =>
           simp only [substListOpt, Bool.false_eq_true, ite_false, List.map_cons, List.mapM_cons] at ih ⊢
           have he := evalSym_substExprOpt slots effEnvH effEnvL nParams effH effL false s hs heL hNoneH hNoneL hok e
-          simp only [substExprOpt, Bool.false_eq_true, ite_false] at he
-          rw [he, ih]
+          simp only [substExprOpt, Bool.false_eq_true, ite_false] at he; rw [he, ih]
 
 private theorem effSubstOk_stepBoth (slots effEnvH effEnvL : Nat → Option Int64) (nParams effH effL : Nat)
     (noSub : Bool) (s : NatMap SymExpr) (rv : Int64)
@@ -1226,32 +831,25 @@ private theorem effSubstOk_stepBoth (slots effEnvH effEnvL : Nat → Option Int6
   obtain ⟨hLe, hNo, hDom, hAg, hFr⟩ := hok
   cases noSub with
   | true =>
-      obtain ⟨heff, henv, hmt⟩ := hNo rfl
-      subst heff; subst henv
+      cases (hNo rfl); rename_i heff hpat29; cases hpat29; rename_i henv hmt; subst heff; subst henv
       refine ⟨Nat.le_refl _, fun _ => ⟨rfl, rfl, hmt⟩, fun j _ => hmt j, ?_, ?_⟩
       · intro j _; simp [substExprOpt, evalSym]
       · intro j hj; exact hj
   | false =>
       simp only [Bool.false_eq_true, ite_false]
       refine ⟨Nat.succ_le_succ hLe, fun h => Bool.noConfusion h, ?_, ?_, ?_⟩
-      · intro j hj
-        have hne : (j == effH) = false := beq_false_of_ne (by omega)
+      . intro j hj; have hne : (j == effH) = false := beq_false_of_ne (by omega)
         simp only [NatMap.find?_insert, hne, Bool.false_eq_true, ite_false]; exact hDom j (by omega)
-      · intro j hj
-        by_cases hje : j = effH
+      . intro j hj; by_cases hje : j = effH
         · subst hje; simp [substExprOpt, substExpr, NatMap.find?_insert, evalSym]
-        · have hne : (j == effH) = false := beq_false_of_ne hje
-          have hlt : j < effH := by omega
-          have hfrj := hFr j hlt
-          have hagj := hAg j hlt
+        . have hne : (j == effH) = false := beq_false_of_ne hje; have hlt : j < effH := by omega
+          have hfrj := hFr j hlt; have hagj := hAg j hlt
           simp only [substExprOpt, Bool.false_eq_true, ite_false, substExpr] at hfrj hagj
           simp only [hne, Bool.false_eq_true, ite_false, substExprOpt, substExpr, NatMap.find?_insert]
           rw [evalSym_update_fresh slots effEnvL effL rv _ hfrj]; exact hagj
-      · intro j hj
-        by_cases hje : j = effH
+      . intro j hj; by_cases hje : j = effH
         · subst hje; simp [substExprOpt, substExpr, NatMap.find?_insert, FreshEffs]
-        · have hne : (j == effH) = false := beq_false_of_ne hje
-          have hlt : j < effH := by omega
+        . have hne : (j == effH) = false := beq_false_of_ne hje; have hlt : j < effH := by omega
           simp only [substExprOpt, Bool.false_eq_true, ite_false, substExpr, NatMap.find?_insert, hne]
           exact freshEffs_mono (Nat.le_succ effL) (hFr j hlt)
 
@@ -1264,30 +862,21 @@ private theorem effSubstOk_insertH (slots effEnvH effEnvL : Nat → Option Int64
       effEnvL nParams (effH + 1) effL false (s.insert effH rep) := by
   obtain ⟨hLe, hNo, hDom, hAg, hFr⟩ := hok
   refine ⟨Nat.le_trans hLe (Nat.le_succ effH), fun h => Bool.noConfusion h, ?_, ?_, ?_⟩
-  · intro j hj
-    have hne : (j == effH) = false := beq_false_of_ne (by omega)
+  . intro j hj; have hne : (j == effH) = false := beq_false_of_ne (by omega)
     simp only [NatMap.find?_insert, hne, Bool.false_eq_true, ite_false]; exact hDom j (by omega)
-  · intro j hj
-    by_cases hje : j = effH
+  . intro j hj; by_cases hje : j = effH
     · subst hje; simp [substExprOpt, substExpr, NatMap.find?_insert, hrep]
-    · have hne : (j == effH) = false := beq_false_of_ne hje
-      have hlt : j < effH := by omega
-      simp only [hne, Bool.false_eq_true, ite_false, substExprOpt, substExpr, NatMap.find?_insert]
-      cases noSub with
+    . have hne : (j == effH) = false := beq_false_of_ne hje; have hlt : j < effH := by omega
+      simp only [hne, Bool.false_eq_true, ite_false, substExprOpt, substExpr, NatMap.find?_insert]; cases noSub with
       | true =>
           obtain ⟨heff, henv, hmt⟩ := hNo rfl
           subst heff; subst henv; rw [hmt j]; rfl
       | false => exact hAg j hlt
-  · intro j hj
-    by_cases hje : j = effH
+  . intro j hj; by_cases hje : j = effH
     · subst hje; simp [substExprOpt, substExpr, NatMap.find?_insert]; exact hrepFr
-    · have hne : (j == effH) = false := beq_false_of_ne hje
-      have hlt : j < effH := by omega
-      simp only [substExprOpt, Bool.false_eq_true, ite_false, substExpr, NatMap.find?_insert, hne]
-      cases noSub with
-      | true =>
-          obtain ⟨heff, _, hmt⟩ := hNo rfl
-          subst heff; rw [hmt j]; exact hlt
+    . have hne : (j == effH) = false := beq_false_of_ne hje; have hlt : j < effH := by omega
+      simp only [substExprOpt, Bool.false_eq_true, ite_false, substExpr, NatMap.find?_insert, hne]; cases noSub with
+      | true => cases (hNo rfl); rename_i heff hpat31; cases hpat31; rename_i _ hmt; subst heff; rw [hmt j]; exact hlt
       | false => exact hFr j hlt
 
 private theorem effSubstOk_insertBoth (slots effEnvH effEnvL : Nat → Option Int64) (nParams effH effL : Nat)
@@ -1301,31 +890,23 @@ private theorem effSubstOk_insertBoth (slots effEnvH effEnvL : Nat → Option In
       nParams (effH + 1) (effL + 1) false (s.insert effH rep) := by
   obtain ⟨hLe, hNo, hDom, hAg, hFr⟩ := hok
   refine ⟨Nat.succ_le_succ hLe, fun h => Bool.noConfusion h, ?_, ?_, ?_⟩
-  · intro j hj
-    have hne : (j == effH) = false := beq_false_of_ne (by omega)
+  . intro j hj; have hne : (j == effH) = false := beq_false_of_ne (by omega)
     simp only [NatMap.find?_insert, hne, Bool.false_eq_true, ite_false]; exact hDom j (by omega)
-  · intro j hj
-    by_cases hje : j = effH
+  . intro j hj; by_cases hje : j = effH
     · subst hje; simp only [beq_self_eq_true, ite_true, substExprOpt, Bool.false_eq_true, ite_false, substExpr, NatMap.find?_insert]; exact hrep.symm
-    · have hne : (j == effH) = false := beq_false_of_ne hje
-      have hlt : j < effH := by omega
-      simp only [hne, Bool.false_eq_true, ite_false, substExprOpt, substExpr, NatMap.find?_insert]
-      cases noSub with
+    . have hne : (j == effH) = false := beq_false_of_ne hje; have hlt : j < effH := by omega
+      simp only [hne, Bool.false_eq_true, ite_false, substExprOpt, substExpr, NatMap.find?_insert]; cases noSub with
       | true =>
-          obtain ⟨heff, henv, hmt⟩ := hNo rfl
-          subst heff; subst henv
+          cases (hNo rfl); rename_i heff hpat34; cases hpat34; rename_i henv hmt; subst heff; subst henv
           rw [hmt j]; simp [evalSym, hne]
       | false =>
           have hfrj := hFr j hlt; have hagj := hAg j hlt
           simp only [substExprOpt, Bool.false_eq_true, ite_false, substExpr] at hfrj hagj
           rw [evalSym_update_fresh slots effEnvL effL rvL _ hfrj]; exact hagj
-  · intro j hj
-    by_cases hje : j = effH
+  . intro j hj; by_cases hje : j = effH
     · subst hje; simp [substExprOpt, substExpr, NatMap.find?_insert]; exact hrepFr
-    · have hne : (j == effH) = false := beq_false_of_ne hje
-      have hlt : j < effH := by omega
-      simp only [substExprOpt, Bool.false_eq_true, ite_false, substExpr, NatMap.find?_insert, hne]
-      cases noSub with
+    . have hne : (j == effH) = false := beq_false_of_ne hje; have hlt : j < effH := by omega
+      simp only [substExprOpt, Bool.false_eq_true, ite_false, substExpr, NatMap.find?_insert, hne]; cases noSub with
       | true =>
           obtain ⟨heff, _, hmt⟩ := hNo rfl
           subst heff; rw [hmt j]; exact Nat.lt_succ_of_lt hlt
@@ -1488,12 +1069,9 @@ private theorem evalSym_normSelectPeel (slots effEnv : Nat → Option Int64) (c 
   unfold normSelectPeel
   cases h : (isSmallExpr 4 t && isSmallExpr 4 f && symExprEq t f) with
   | true =>
-      simp only [ite_true]
-      have heq : symExprEq t f = true := ((Bool.and_eq_true _ _).mp h).2
-      have hte := symExprEq_eq t f heq; subst hte
-      rw [ht] at hf; cases hf; simp only [ite_self]; exact ht
-  | false =>
-      simp only [Bool.false_eq_true, ite_false, evalSym, hc, ht, hf]
+      simp only [ite_true]; have heq : symExprEq t f = true := ((Bool.and_eq_true _ _).mp h).2
+      have hte := symExprEq_eq t f heq; subst hte; rw [ht] at hf; cases hf; simp only [ite_self]; exact ht
+  | false => simp only [Bool.false_eq_true, ite_false, evalSym, hc, ht, hf]
 
 /-- O(1)-amortized top-select peel: peels `.select c t f` matching `cond` directly (zero `NatTrie` lookup!),
     follows path-known `findCond conds c`, and peeks through up to `depth` unmatched outer `.select` wrappers
@@ -1777,24 +1355,13 @@ private theorem symBindParams_agrees_local (slots effEnv : Nat → Option Int64)
           | cons _ _ => simp [List.mapM_nil] at hm
       | cons _ _ => simp [symBindParams] at hsb
   | cons p ps ih =>
-      cases es with
-      | nil => simp [symBindParams] at hsb
-      | cons e es' =>
-          simp only [List.mapM_cons] at hm
-          cases he : evalSym slots effEnv e with
-          | none => simp [he] at hm
-          | some v =>
-              cases hms : es'.mapM (evalSym slots effEnv) with
-              | none => simp [he, hms] at hm
-              | some vs =>
+      cases es with | nil => simp [symBindParams] at hsb | cons e es' =>
+          simp only [List.mapM_cons] at hm; cases he : evalSym slots effEnv e with | none => simp [he] at hm | some v =>
+              cases hms : es'.mapM (evalSym slots effEnv) with | none => simp [he, hms] at hm | some vs =>
                   simp only [he, hms, Option.pure_def, Option.bind_eq_bind, Option.bind_some, Option.some.injEq] at hm
-                  subst hm
-                  simp only [symBindParams] at hsb
-                  simp only [envBindList] at heb
+                  subst hm; simp only [symBindParams] at hsb; simp only [envBindList] at heb
                   have hag' : SymAgrees slots effEnv (m.insert p e) (envSet env p v) := by
-                    intro x e' hfind
-                    rw [NatMap.find?_insert] at hfind
-                    by_cases hxp : x = p
+                    intro x e' hfind; rw [NatMap.find?_insert] at hfind; by_cases hxp : x = p
                     · subst hxp; simp only [beq_self_eq_true, ite_true, Option.some.injEq] at hfind; subst hfind
                       exact ⟨v, he, by simp [envSet]⟩
                     · have hne : (x == p) = false := beq_false_of_ne hxp
@@ -1823,35 +1390,22 @@ private theorem checkBypassArm_eval_call
   simp only [checkBypassArm, buildAirFnMap_find?, Bool.and_eq_true] at hba
   obtain ⟨⟨⟨hcont, _⟩, heargs⟩, hcf⟩ := hba
   obtain ⟨vs, hmap, hlen⟩ := exprDefined_list_eval slots effEnv nParams effIdx hs he eargs heargs
-  cases hf : srcMod.funcs.find? (fun f => f.name == callee) with
-  | none => simp [hf] at hcf
-  | some cf =>
-      simp only [hf, Bool.and_eq_true] at hcf
-      obtain ⟨_, hblks⟩ := hcf
-      cases hcb : cf.blks with
-      | nil => simp [hcb] at hblks
-      | cons cb0 _ =>
-          cases hsb : symBindParams .empty cf.params eargs with
-          | none => simp [hcb, hsb] at hblks
-          | some cm0 =>
-              simp only [hcb, hsb] at hblks
-              rw [← hcb] at hblks
+  cases hf : srcMod.funcs.find? (fun f => f.name == callee) with | none => simp [hf] at hcf | some cf =>
+      simp only [hf, Bool.and_eq_true] at hcf; cases hcf; rename_i _ hblks; cases hcb : cf.blks with
+      | nil => simp [hcb] at hblks | cons cb0 _ =>
+          cases hsb : symBindParams .empty cf.params eargs with | none => simp [hcb, hsb] at hblks | some cm0 =>
+              simp only [hcb, hsb] at hblks; rw [<- hcb] at hblks
               cases hct : symExecAirTreeFast srcMod cf (buildAirFnMap srcMod.funcs) (buildAirBlkMap cf.blks) [] [] 16 cm0
                   (addTreeBranchFacts effIdx c taken facts) effIdx cb0.insts cb0.term with
-              | none => rw [hct] at hblks; cases hblks
-              | some ctree =>
-                  rw [hct] at hblks; dsimp only at hblks
-                  cases hret : extractBypassRet? c taken ctree with
-                  | none => simp [hret] at hblks
-                  | some rv =>
-                      simp only [hret, Bool.and_eq_true] at hblks
-                      obtain ⟨hrvDef, hBaseEq⟩ := hblks
+              | none => rw [hct] at hblks; cases hblks | some ctree =>
+                  rw [hct] at hblks; dsimp only at hblks; cases hret : extractBypassRet? c taken ctree with
+                  | none => simp [hret] at hblks | some rv =>
+                      simp only [hret, Bool.and_eq_true] at hblks; cases hblks; rename_i hrvDef hBaseEq
                       obtain ⟨v, hv⟩ := exprDefined_eval slots effEnv nParams effIdx hs he rv hrvDef
                       have hplen : cf.params.length = vs.length := (symBindParams_len .empty cm0 cf.params eargs hsb).trans hlen.symm
                       cases heb : envBindList emptyEnv cf.params vs with
                       | none =>
-                          have his := envBindList_isSome_iff emptyEnv cf.params vs
-                          rw [heb, hplen] at his; simp at his
+                          have his := envBindList_isSome_iff emptyEnv cf.params vs; rw [heb, hplen] at his; simp at his
                       | some envC =>
                           have hag : SymAgrees slots effEnv cm0 envC :=
                             symBindParams_agrees_local slots effEnv cf.params eargs vs .empty cm0 emptyEnv envC
@@ -1869,43 +1423,26 @@ private theorem checkBypassArm_eval_call
                           have hEvalC : evalSymTree (fun _ _ _ _ => .timeout) (fun _ _ _ _ => .timeout) slots effIdx effEnv ctree st 0 = .done (.ret [v] st.trace) := by
                             cases ctree with
                             | ret rvs =>
-                                cases rvs with
-                                | nil => simp [extractBypassRet?] at hret
-                                | cons r0 rs =>
-                                    cases rs with
-                                    | cons _ _ => simp [extractBypassRet?] at hret
-                                    | nil =>
+                                cases rvs with | nil => simp [extractBypassRet?] at hret | cons r0 rs =>
+                                    cases rs with | cons _ _ => simp [extractBypassRet?] at hret | nil =>
                                         simp only [extractBypassRet?, Option.some.injEq] at hret; subst hret
                                         simp [evalSymTree, List.mapM_cons, List.mapM_nil, hv]
                             | branch c' tBr fBr =>
-                                simp only [extractBypassRet?] at hret
-                                split at hret
-                                · rename_i hceq
-                                  have hce := symExprEq_eq c' c hceq; subst hce
-                                  cases taken with
+                                simp only [extractBypassRet?] at hret; split at hret
+                                . rename_i hceq; have hce := symExprEq_eq c' c hceq; subst hce; cases taken with
                                   | true =>
-                                      simp only [ite_true] at hret
-                                      cases tBr with
+                                      simp only [ite_true] at hret; cases tBr with
                                       | ret rvs =>
-                                          cases rvs with
-                                          | nil => simp at hret
-                                          | cons r0 rs =>
-                                              cases rs with
-                                              | cons _ _ => simp at hret
-                                              | nil =>
+                                          cases rvs with | nil => simp at hret | cons r0 rs =>
+                                              cases rs with | cons _ _ => simp at hret | nil =>
                                                   simp only [Option.some.injEq] at hret; subst hret
                                                   simp [evalSymTree, List.mapM_cons, List.mapM_nil, hc, ht, hv]
                                       | _ => simp at hret
                                   | false =>
-                                      simp only [Bool.false_eq_true, ite_false] at hret
-                                      cases fBr with
+                                      simp only [Bool.false_eq_true, ite_false] at hret; cases fBr with
                                       | ret rvs =>
-                                          cases rvs with
-                                          | nil => simp at hret
-                                          | cons r0 rs =>
-                                              cases rs with
-                                              | cons _ _ => simp at hret
-                                              | nil =>
+                                          cases rvs with | nil => simp at hret | cons r0 rs =>
+                                              cases rs with | cons _ _ => simp at hret | nil =>
                                                   simp only [Option.some.injEq] at hret; subst hret
                                                   simp [evalSymTree, List.mapM_cons, List.mapM_nil, hc, ht, hv]
                                       | _ => simp at hret
@@ -1917,10 +1454,8 @@ private theorem checkBypassArm_eval_call
                             by simp only [evalAirFn, findFn?, hf, hcb, heb]; exact hfc⟩
 
 private theorem symEffEq_eq_local (a b : SymEff) (h : symEffEq a b = true) : a = b := by
-  have ht : symTreeEq (.eff a (.trap .tagFail)) (.eff b (.trap .tagFail)) = true := by
-    simp [symTreeEq, trapKindEq, h]
-  have := symTreeEq_eq _ _ ht
-  injection this
+  have ht : symTreeEq (.eff a (.trap .tagFail)) (.eff b (.trap .tagFail)) = true := by simp [symTreeEq, trapKindEq, h]
+  have := symTreeEq_eq _ _ ht; injection this
 
 private theorem evalAirFn_det_local (mod : AirMod) (nm : String) (args : List Int64) (st : AirState)
     (o1 o2 : Obs) (f1 f2 : Nat)
@@ -1976,32 +1511,19 @@ private theorem findCond_sound (slots effEnv : Nat → Option Int64) (conds : Co
     (hc : CondsHold slots effEnv conds) (c : SymExpr) (b : Bool) (hf : findCond conds c = some b) :
     ∃ vc, evalSym slots effEnv c = some vc ∧ (vc != 0) = b := by
   unfold findCond at hf
-  cases h : conds.find? (encExpr c []) with
-  | none => simp [h] at hf
-  | some p =>
-      simp only [h] at hf
-      cases heq : symExprEq p.1 c with
-      | false => simp [heq] at hf
-      | true =>
-          simp only [heq, ite_true, Option.some.injEq] at hf; subst hf
-          rw [← symExprEq_eq p.1 c heq]; exact hc _ p h
+  cases h : conds.find? (encExpr c []) with | none => simp [h] at hf | some p =>
+      simp only [h] at hf; cases heq : symExprEq p.1 c with | false => simp [heq] at hf | true =>
+          simp only [heq, ite_true, Option.some.injEq] at hf; subst hf; rw [<- symExprEq_eq p.1 c heq]; exact hc _ p h
 
 private theorem findLoad_sound (slots effEnv : Nat → Option Int64) (st : AirState) (effIdx : Nat)
     (loads : LoadMap) (hl : LoadsHold slots effEnv st loads) (hfr : LoadsFresh effIdx loads)
     (addr : SymExpr) (w prevK : Nat) (hf : findLoad loads addr w = some prevK) :
     prevK < effIdx ∧ ∃ va, evalSym slots effEnv addr = some va ∧ effEnv prevK = some (memReadBytes st.mem va w) := by
   unfold findLoad at hf
-  cases h : loads.find? (w :: encExpr addr []) with
-  | none => simp [h] at hf
-  | some p =>
-      simp only [h] at hf
-      cases hpr : (p.2.1 == w && symExprEq p.1 addr) with
-      | false => simp [hpr] at hf
-      | true =>
-          simp only [hpr, ite_true, Option.some.injEq] at hf; subst hf
-          simp only [Bool.and_eq_true, beq_iff_eq] at hpr
-          refine ⟨(hfr _ p h).2, ?_⟩
-          rw [← symExprEq_eq p.1 addr hpr.2, ← hpr.1]; exact hl _ p h
+  cases h : loads.find? (w :: encExpr addr []) with | none => simp [h] at hf | some p =>
+      simp only [h] at hf; cases hpr : (p.2.1 == w && symExprEq p.1 addr) with | false => simp [hpr] at hf | true =>
+          simp only [hpr, ite_true, Option.some.injEq] at hf; subst hf; simp only [Bool.and_eq_true, beq_iff_eq] at hpr
+          refine (.intro ((hfr _ p h).2) ?_); rw [<- symExprEq_eq p.1 addr hpr.2, <- hpr.1]; exact hl _ p h
 
 private theorem insertCond_sound (slots effEnv : Nat → Option Int64) (effL : Nat) (conds : CondMap)
     (hch : CondsHold slots effEnv conds) (hcfr : CondsFresh effL conds)
@@ -2009,10 +1531,8 @@ private theorem insertCond_sound (slots effEnv : Nat → Option Int64) (effL : N
     CondsHold slots effEnv (if exprFreshEffs effL c then insertCond conds c tk else conds) ∧
     CondsFresh effL (if exprFreshEffs effL c then insertCond conds c tk else conds) := by
   cases hfr1 : exprFreshEffs effL c with
-  | false => simp only [Bool.false_eq_true, ite_false]; exact ⟨hch, hcfr⟩
-  | true =>
-      simp only [ite_true]
-      refine ⟨fun ks p hp => ?_, fun ks p hp => ?_⟩
+  | false => simp only [Bool.false_eq_true, ite_false]; exact (.intro hch hcfr) | true =>
+      simp only [ite_true]; refine (.intro (fun ks p hp => ?_) (fun ks p hp => ?_))
       · rcases NatTrie.find?_insert_mem conds (encExpr c []) (c, tk) ks p hp with ⟨_, h2⟩ | hm
         · subst h2; exact ⟨vc, hvc, htk⟩
         · exact hch ks p hm
@@ -2055,23 +1575,15 @@ private theorem evalSym_peelSelectTopAux (slots effEnv : Nat → Option Int64)
               have ha' : evalSym slots effEnv a' = some va := by
                 have h := evalSym_peelSelectTopAux slots effEnv cond cv taken conds facts hc0 htk0 hch hfa a depth va ha
                 simpa [hp] using h
-              simp only [Option.getD_some]
-              exact evalSym_normUn slots effEnv op a' va ha'
+              simp only [Option.getD_some]; exact evalSym_normUn slots effEnv op a' va ha'
   | .bin op a b, depth, v, he => by
-      simp only [evalSym] at he
-      cases ha : evalSym slots effEnv a with
-      | none => simp [ha] at he
-      | some va =>
-          cases hb : evalSym slots effEnv b with
-          | none => simp [ha, hb] at he
-          | some vb =>
-              simp only [ha, hb, Option.some.injEq] at he; subst he
-              simp only [peelSelectTop]
+      simp only [evalSym] at he; cases ha : evalSym slots effEnv a with | none => simp [ha] at he | some va =>
+          cases hb : evalSym slots effEnv b with | none => simp [ha, hb] at he | some vb =>
+              simp only [ha, hb, Option.some.injEq] at he; subst he; simp only [peelSelectTop]
               cases hpa : peelSelectTop depth cond taken conds facts a with
               | none =>
                   cases hpb : peelSelectTop depth cond taken conds facts b with
-                  | none => simp only [Option.getD_none, evalSym, ha, hb]
-                  | some b' =>
+                  | none => simp only [Option.getD_none, evalSym, ha, hb] | some b' =>
                       have hb' : evalSym slots effEnv b' = some vb := by
                         have h := evalSym_peelSelectTopAux slots effEnv cond cv taken conds facts hc0 htk0 hch hfa b depth vb hb
                         simpa [hpb] using h
@@ -2092,37 +1604,23 @@ private theorem evalSym_peelSelectTopAux (slots effEnv : Nat → Option Int64)
                       simp only [Option.getD_some]
                       exact evalSym_normBinPeel slots effEnv facts hfa op a' b' va vb ha' hb'
   | .select c t f, depth, v, he => by
-      simp only [evalSym] at he
-      cases hc : evalSym slots effEnv c with
-      | none => simp [hc] at he
-      | some vc =>
-          cases ht : evalSym slots effEnv t with
-          | none => simp [hc, ht] at he
-          | some vt =>
-              cases hf : evalSym slots effEnv f with
-              | none => simp [hc, ht, hf] at he
-              | some vf =>
-                  simp only [hc, ht, hf, Option.some.injEq] at he; subst he
-                  simp only [peelSelectTop]
+      simp only [evalSym] at he; cases hc : evalSym slots effEnv c with | none => simp [hc] at he | some vc =>
+          cases ht : evalSym slots effEnv t with | none => simp [hc, ht] at he | some vt =>
+              cases hf : evalSym slots effEnv f with | none => simp [hc, ht, hf] at he | some vf =>
+                  simp only [hc, ht, hf, Option.some.injEq] at he; subst he; simp only [peelSelectTop]
                   cases heqc : symExprEq c cond with
                   | true =>
-                      have hce := symExprEq_eq c cond heqc; subst hce
-                      rw [hc0] at hc; cases hc
-                      cases taken with
+                      have hce := symExprEq_eq c cond heqc; subst hce; rw [hc0] at hc; cases hc; cases taken with
                       | true => simp only [ite_true, Option.getD_some, htk0]; exact ht
                       | false => simp only [ite_true, Bool.false_eq_true, ite_false, Option.getD_some, htk0]; exact hf
                   | false =>
-                      simp only [Bool.false_eq_true, ite_false]
-                      cases hfc : findCond conds c with
+                      simp only [Bool.false_eq_true, ite_false]; cases hfc : findCond conds c with
                       | none =>
-                          cases depth with
-                          | zero => simp only [Option.getD_none, evalSym, hc, ht, hf]
-                          | succ d =>
+                          cases depth with | zero => simp only [Option.getD_none, evalSym, hc, ht, hf] | succ d =>
                               cases hpt : peelSelectTop d cond taken conds facts t with
                               | none =>
                                   cases hpf : peelSelectTop d cond taken conds facts f with
-                                  | none => simp only [hpt, hpf, Option.getD_none, evalSym, hc, ht, hf]
-                                  | some f' =>
+                                  | none => simp only [hpt, hpf, Option.getD_none, evalSym, hc, ht, hf] | some f' =>
                                       have hf' : evalSym slots effEnv f' = some vf := by
                                         have h := evalSym_peelSelectTopAux slots effEnv cond cv taken conds facts hc0 htk0 hch hfa f d vf hf
                                         simpa [hpf] using h
@@ -2144,8 +1642,7 @@ private theorem evalSym_peelSelectTopAux (slots effEnv : Nat → Option Int64)
                                       exact evalSym_normSelectPeel slots effEnv c t' f' vc vt vf hc ht' hf'
                       | some tk =>
                           obtain ⟨vc', hvc', htk⟩ := findCond_sound slots effEnv conds hch c tk hfc
-                          rw [hc] at hvc'; cases hvc'
-                          cases tk with
+                          rw [hc] at hvc'; cases hvc'; cases tk with
                           | true =>
                               simp only [Option.getD_some, htk, ite_true]
                               exact evalSym_peelSelectTopAux slots effEnv cond cv taken conds facts hc0 htk0 hch hfa t depth vt ht
@@ -2223,13 +1720,9 @@ private theorem list_mapM_eq_of_pointwise (slots effEnv : Nat → Option Int64) 
     (hdef : ∀ e, e ∈ es → (evalSym slots effEnv e).isSome = true)
     (hpt : ∀ e v, evalSym slots effEnv e = some v → evalSym slots effEnv (f e) = some v) :
     (es.map f).mapM (evalSym slots effEnv) = es.mapM (evalSym slots effEnv) := by
-  induction es with
-  | nil => rfl
-  | cons e rest ih =>
-      have hd0 := hdef e List.mem_cons_self
-      cases he0 : evalSym slots effEnv e with
-      | none => simp [he0] at hd0
-      | some v =>
+  induction es with | nil => rfl | cons e rest ih =>
+      have hd0 := hdef e List.mem_cons_self; cases he0 : evalSym slots effEnv e with
+      | none => simp [he0] at hd0 | some v =>
           simp only [List.map_cons, List.mapM_cons, he0, hpt e v he0,
             ih (fun x hx => hdef x (List.mem_cons_of_mem e hx))]
 
@@ -2258,9 +1751,7 @@ private theorem leafEvalDefined_map_peel (slots effEnv : Nat → Option Int64)
   intro e hm
   obtain ⟨e0, hm0, rfl⟩ := List.mem_map.mp hm
   have hd0 := hdef e0 hm0
-  cases he0 : evalSym slots effEnv e0 with
-  | none => simp [he0] at hd0
-  | some v =>
+  cases he0 : evalSym slots effEnv e0 with | none => simp [he0] at hd0 | some v =>
       rw [evalSym_peelSelectTop slots effEnv cond cv taken conds facts hc0 htk0 hch hfa e0 v he0]; rfl
 
 private theorem insertLoad_sound (slots effEnv : Nat → Option Int64) (st : AirState) (effL : Nat) (loads : LoadMap)
@@ -2275,10 +1766,8 @@ private theorem insertLoad_sound (slots effEnv : Nat → Option Int64) (st : Air
   have hlfrOld : LoadsFresh (effL + 1) loads :=
     fun ks p hp => ⟨freshEffs_mono (Nat.le_succ _) (hlfr ks p hp).1, Nat.lt_succ_of_lt (hlfr ks p hp).2⟩
   cases hfrA : exprFreshEffs effL addr with
-  | false => simp only [Bool.false_eq_true, ite_false]; exact ⟨hlhOld, hlfrOld⟩
-  | true =>
-      simp only [ite_true]
-      refine ⟨fun ks p hp => ?_, fun ks p hp => ?_⟩
+  | false => simp only [Bool.false_eq_true, ite_false]; exact (.intro hlhOld hlfrOld) | true =>
+      simp only [ite_true]; refine (.intro (fun ks p hp => ?_) (fun ks p hp => ?_))
       · rcases NatTrie.find?_insert_mem loads (w :: encExpr addr []) (addr, w, effL) ks p hp with ⟨_, h2⟩ | hm
         · subst h2; exact ⟨va, (evalSym_update_fresh slots effEnv effL lv addr (exprFreshEffs_sound effL addr hfrA)).trans hva, by simp [effEnv', lv]⟩
         · exact hlhOld ks p hm
@@ -2320,21 +1809,17 @@ private theorem evalSymTree_eff_step_subst
   have hevE := evalSym_substExprOpt slots effEnvH effEnvL nParams effH effL noSub substH hs heL hNoneH hNoneL hok
   have hevL := list_mapM_substListOpt slots effEnvH effEnvL nParams effH effL noSub substH hs heL hNoneH hNoneL hok
   cases e1 with
-  | call c as => exact False.elim (hnc c as rfl)
-  | checkTag ev t => exact False.elim (hnt ev t rfl)
-  | load a w => exact False.elim (hnl a w rfl)
-  | divS a b =>
+  | call c as => exact False.elim (hnc c as rfl) | checkTag ev t => exact False.elim (hnt ev t rfl)
+  | load a w => exact False.elim (hnl a w rfl) | divS a b =>
       have ha := hevE a; have hb := hevE b
       have hSub : substEffOpt nParams effL noSub substH (.divS a b) = .divS (substExprOpt nParams effL noSub substH a) (substExprOpt nParams effL noSub substH b) := by cases noSub <;> rfl
-      rw [hSub] at hev ⊢
-      cases haL : evalSym slots effEnvL (substExprOpt nParams effL noSub substH a) <;>
+      rw [hSub] at hev |-; cases haL : evalSym slots effEnvL (substExprOpt nParams effL noSub substH a) <;>
       cases hbL : evalSym slots effEnvL (substExprOpt nParams effL noSub substH b)
       all_goals (have haH := ha.trans haL; have hbH := hb.trans hbL)
       · cases fwd <;> simp only [ite_true, Bool.false_eq_true, ite_false, evalSymTree, haL, hbL, haH, hbH] at hev ⊢ <;> exact ⟨0, hev⟩
       · cases fwd <;> simp only [ite_true, Bool.false_eq_true, ite_false, evalSymTree, haL, hbL, haH, hbH] at hev ⊢ <;> exact ⟨0, hev⟩
       · cases fwd <;> simp only [ite_true, Bool.false_eq_true, ite_false, evalSymTree, haL, hbL, haH, hbH] at hev ⊢ <;> exact ⟨0, hev⟩
-      · rename_i va vb
-        cases hc : (vb == 0) with
+      . rename_i va vb; cases hc : (vb == 0) with
         | true => cases fwd <;> simp only [ite_true, Bool.false_eq_true, ite_false, evalSymTree, haL, hbL, haH, hbH, hc] at hev ⊢ <;> exact ⟨0, hev⟩
         | false =>
             cases fwd <;> simp only [ite_true, Bool.false_eq_true, ite_false, evalSymTree, haL, hbL, haH, hbH, hc] at hev ⊢
@@ -2343,15 +1828,13 @@ private theorem evalSymTree_eff_step_subst
   | remS a b =>
       have ha := hevE a; have hb := hevE b
       have hSub : substEffOpt nParams effL noSub substH (.remS a b) = .remS (substExprOpt nParams effL noSub substH a) (substExprOpt nParams effL noSub substH b) := by cases noSub <;> rfl
-      rw [hSub] at hev ⊢
-      cases haL : evalSym slots effEnvL (substExprOpt nParams effL noSub substH a) <;>
+      rw [hSub] at hev |-; cases haL : evalSym slots effEnvL (substExprOpt nParams effL noSub substH a) <;>
       cases hbL : evalSym slots effEnvL (substExprOpt nParams effL noSub substH b)
       all_goals (have haH := ha.trans haL; have hbH := hb.trans hbL)
       · cases fwd <;> simp only [ite_true, Bool.false_eq_true, ite_false, evalSymTree, haL, hbL, haH, hbH] at hev ⊢ <;> exact ⟨0, hev⟩
       · cases fwd <;> simp only [ite_true, Bool.false_eq_true, ite_false, evalSymTree, haL, hbL, haH, hbH] at hev ⊢ <;> exact ⟨0, hev⟩
       · cases fwd <;> simp only [ite_true, Bool.false_eq_true, ite_false, evalSymTree, haL, hbL, haH, hbH] at hev ⊢ <;> exact ⟨0, hev⟩
-      · rename_i va vb
-        cases hc : (vb == 0) with
+      . rename_i va vb; cases hc : (vb == 0) with
         | true => cases fwd <;> simp only [ite_true, Bool.false_eq_true, ite_false, evalSymTree, haL, hbL, haH, hbH, hc] at hev ⊢ <;> exact ⟨0, hev⟩
         | false =>
             cases fwd <;> simp only [ite_true, Bool.false_eq_true, ite_false, evalSymTree, haL, hbL, haH, hbH, hc] at hev ⊢
@@ -2360,15 +1843,13 @@ private theorem evalSymTree_eff_step_subst
   | checkBounds i l =>
       have hi := hevE i; have hl := hevE l
       have hSub : substEffOpt nParams effL noSub substH (.checkBounds i l) = .checkBounds (substExprOpt nParams effL noSub substH i) (substExprOpt nParams effL noSub substH l) := by cases noSub <;> rfl
-      rw [hSub] at hev ⊢
-      cases hiL : evalSym slots effEnvL (substExprOpt nParams effL noSub substH i) <;>
+      rw [hSub] at hev |-; cases hiL : evalSym slots effEnvL (substExprOpt nParams effL noSub substH i) <;>
       cases hlL : evalSym slots effEnvL (substExprOpt nParams effL noSub substH l)
       all_goals (have hiH := hi.trans hiL; have hlH := hl.trans hlL)
       · cases fwd <;> simp only [ite_true, Bool.false_eq_true, ite_false, evalSymTree, hiL, hlL, hiH, hlH] at hev ⊢ <;> exact ⟨0, hev⟩
       · cases fwd <;> simp only [ite_true, Bool.false_eq_true, ite_false, evalSymTree, hiL, hlL, hiH, hlH] at hev ⊢ <;> exact ⟨0, hev⟩
       · cases fwd <;> simp only [ite_true, Bool.false_eq_true, ite_false, evalSymTree, hiL, hlL, hiH, hlH] at hev ⊢ <;> exact ⟨0, hev⟩
-      · rename_i vi vl
-        cases hc : (decide (vi.toInt < 0) || decide (vi.toInt ≥ vl.toInt)) with
+      . rename_i vi vl; cases hc : (decide (vi.toInt < 0) || decide (vi.toInt >= vl.toInt)) with
         | true => cases fwd <;> simp only [ite_true, Bool.false_eq_true, ite_false, evalSymTree, hiL, hlL, hiH, hlH, hc] at hev ⊢ <;> exact ⟨0, hev⟩
         | false =>
             cases fwd <;> simp only [ite_true, Bool.false_eq_true, ite_false, evalSymTree, hiL, hlL, hiH, hlH, hc] at hev ⊢
@@ -2377,8 +1858,7 @@ private theorem evalSymTree_eff_step_subst
   | store a v w =>
       have ha := hevE a; have hv := hevE v
       have hSub : substEffOpt nParams effL noSub substH (.store a v w) = .store (substExprOpt nParams effL noSub substH a) (substExprOpt nParams effL noSub substH v) w := by cases noSub <;> rfl
-      rw [hSub] at hev ⊢
-      cases haL : evalSym slots effEnvL (substExprOpt nParams effL noSub substH a) <;>
+      rw [hSub] at hev |-; cases haL : evalSym slots effEnvL (substExprOpt nParams effL noSub substH a) <;>
       cases hvL : evalSym slots effEnvL (substExprOpt nParams effL noSub substH v)
       all_goals (have haH := ha.trans haL; have hvH := hv.trans hvL)
       · cases fwd <;> simp only [ite_true, Bool.false_eq_true, ite_false, evalSymTree, haL, hvL, haH, hvH] at hev ⊢ <;> exact ⟨0, hev⟩
@@ -2390,8 +1870,7 @@ private theorem evalSymTree_eff_step_subst
   | callRt nm as =>
       have hm := hevL as
       have hSub : substEffOpt nParams effL noSub substH (.callRt nm as) = .callRt nm (substListOpt nParams effL noSub substH as) := by cases noSub <;> rfl
-      rw [hSub] at hev ⊢
-      cases hmL : (substListOpt nParams effL noSub substH as).mapM (evalSym slots effEnvL) with
+      rw [hSub] at hev |-; cases hmL : (substListOpt nParams effL noSub substH as).mapM (evalSym slots effEnvL) with
       | none =>
           have hmH := hm.trans hmL
           cases fwd <;> simp only [ite_true, Bool.false_eq_true, ite_false, evalSymTree, hmL, hmH] at hev ⊢ <;> exact ⟨0, hev⟩
@@ -2403,8 +1882,7 @@ private theorem evalSymTree_eff_step_subst
   | tvecLen nm v k =>
       have hv := hevE v
       have hSub : substEffOpt nParams effL noSub substH (.tvecLen nm v k) = .tvecLen nm (substExprOpt nParams effL noSub substH v) k := by cases noSub <;> rfl
-      rw [hSub] at hev ⊢
-      cases hvL : evalSym slots effEnvL (substExprOpt nParams effL noSub substH v) with
+      rw [hSub] at hev |-; cases hvL : evalSym slots effEnvL (substExprOpt nParams effL noSub substH v) with
       | none =>
           have hvH := hv.trans hvL
           cases fwd <;> simp only [ite_true, Bool.false_eq_true, ite_false, evalSymTree, hvL, hvH] at hev ⊢ <;> exact ⟨0, hev⟩
@@ -2416,21 +1894,18 @@ private theorem evalSymTree_eff_step_subst
   | i64Clz v =>
       have hv := hevE v
       have hSub : substEffOpt nParams effL noSub substH (.i64Clz v) = .i64Clz (substExprOpt nParams effL noSub substH v) := by cases noSub <;> rfl
-      rw [hSub] at hev ⊢
-      cases hvL : evalSym slots effEnvL (substExprOpt nParams effL noSub substH v) with
+      rw [hSub] at hev |-; cases hvL : evalSym slots effEnvL (substExprOpt nParams effL noSub substH v) with
       | none =>
           have hvH := hv.trans hvL
           cases fwd <;> simp only [ite_true, Bool.false_eq_true, ite_false, evalSymTree, hvL, hvH] at hev ⊢ <;> exact ⟨0, hev⟩
       | some vv =>
-          have hvH := hv.trans hvL
-          cases hc : (tvAnd64 vv 7 == 0) <;>
+          have hvH := hv.trans hvL; cases hc : (tvAnd64 vv 7 == 0) <;>
           cases fwd <;> simp only [ite_true, Bool.false_eq_true, ite_false, evalSymTree, hvL, hvH, hc] at hev ⊢
           all_goals exact hstep _ _ hev
   | printI64 v =>
       have hv := hevE v
       have hSub : substEffOpt nParams effL noSub substH (.printI64 v) = .printI64 (substExprOpt nParams effL noSub substH v) := by cases noSub <;> rfl
-      rw [hSub] at hev ⊢
-      cases hvL : evalSym slots effEnvL (substExprOpt nParams effL noSub substH v) with
+      rw [hSub] at hev |-; cases hvL : evalSym slots effEnvL (substExprOpt nParams effL noSub substH v) with
       | none =>
           have hvH := hv.trans hvL
           cases fwd <;> simp only [ite_true, Bool.false_eq_true, ite_false, evalSymTree, hvL, hvH] at hev ⊢ <;> exact ⟨0, hev⟩
@@ -2442,8 +1917,7 @@ private theorem evalSymTree_eff_step_subst
   | allocFresh sz =>
       have hv := hevE sz
       have hSub : substEffOpt nParams effL noSub substH (.allocFresh sz) = .allocFresh (substExprOpt nParams effL noSub substH sz) := by cases noSub <;> rfl
-      rw [hSub] at hev ⊢
-      cases hvL : evalSym slots effEnvL (substExprOpt nParams effL noSub substH sz) with
+      rw [hSub] at hev |-; cases hvL : evalSym slots effEnvL (substExprOpt nParams effL noSub substH sz) with
       | none =>
           have hvH := hv.trans hvL
           cases fwd <;> simp only [ite_true, Bool.false_eq_true, ite_false, evalSymTree, hvL, hvH] at hev ⊢ <;> exact ⟨0, hev⟩
@@ -2455,8 +1929,7 @@ private theorem evalSymTree_eff_step_subst
   | reuseInPlace b sz =>
       have hb := hevE b
       have hSub : substEffOpt nParams effL noSub substH (.reuseInPlace b sz) = .reuseInPlace (substExprOpt nParams effL noSub substH b) (substExprOpt nParams effL noSub substH sz) := by cases noSub <;> rfl
-      rw [hSub] at hev ⊢
-      cases hbL : evalSym slots effEnvL (substExprOpt nParams effL noSub substH b) with
+      rw [hSub] at hev |-; cases hbL : evalSym slots effEnvL (substExprOpt nParams effL noSub substH b) with
       | none =>
           have hbH := hb.trans hbL
           cases fwd <;> simp only [ite_true, Bool.false_eq_true, ite_false, evalSymTree, hbL, hbH] at hev ⊢ <;> exact ⟨0, hev⟩
@@ -2480,12 +1953,8 @@ private theorem chainCondsHold_false_of_mem (slots effEnv : Nat → Option Int64
     (c : SymExpr) (b : Bool) (vc : Int64) (hmem : (c, b) ∈ cs)
     (hc : evalSym slots effEnv c = some vc) (hneq : (vc != 0) ≠ b) :
     chainCondsHold slots effEnv cs = false := by
-  cases h : chainCondsHold slots effEnv cs with
-  | false => rfl
-  | true =>
-      have hp := List.all_eq_true.mp h (c, b) hmem
-      simp only [hc, beq_iff_eq] at hp
-      exact absurd hp hneq
+  cases h : chainCondsHold slots effEnv cs with | false => rfl | true =>
+      have hp := List.all_eq_true.mp h (c, b) hmem; simp only [hc, beq_iff_eq] at hp; exact absurd hp hneq
 
 private theorem buildChainCondMap_sound (nParams effIdx : Nat) :
     ∀ (cs : List (SymExpr × Bool)) (m m' : CondMap),
@@ -2533,18 +2002,11 @@ private theorem findCond_mem_of_buildChainCondMap (nParams effIdx : Nat) (cs : L
     (m : CondMap) (hb : buildChainCondMap nParams effIdx cs .empty = some m)
     (c : SymExpr) (b : Bool) (hf : findCond m c = some b) : (c, b) ∈ cs := by
   unfold findCond at hf
-  cases h : m.find? (encExpr c []) with
-  | none => simp [h] at hf
-  | some p =>
-      simp only [h] at hf
-      cases heq : symExprEq p.1 c with
-      | false => simp [heq] at hf
-      | true =>
-          simp only [heq, ite_true, Option.some.injEq] at hf
-          have hc : p.1 = c := symExprEq_eq p.1 c heq
+  cases h : m.find? (encExpr c []) with | none => simp [h] at hf | some p =>
+      simp only [h] at hf; cases heq : symExprEq p.1 c with | false => simp [heq] at hf | true =>
+          simp only [heq, ite_true, Option.some.injEq] at hf; have hc : p.1 = c := symExprEq_eq p.1 c heq
           have hp : p = (c, b) := Prod.ext hc hf
-          have hmem := (buildChainCondMap_sound nParams effIdx cs .empty m hb).2 _ p h
-          rcases hmem with hemp | hin
+          have hmem := (buildChainCondMap_sound nParams effIdx cs .empty m hb).2 _ p h; rcases hmem with hemp | hin
           · simp [NatTrie.find?] at hemp
           · rw [← hp]; exact hin
 
@@ -2575,37 +2037,26 @@ private theorem evalSym_extractSelectChainAcc (slots effEnv : Nat → Option Int
   intro e
   induction e with
   | select c t f _ihc iht ihf =>
-      intro acc cs body vb hex hdef hvb
-      simp only [extractSelectChainAcc] at hex
-      cases hfd : symExprEq f defVal with
+      intro acc cs body vb hex hdef hvb; simp only [extractSelectChainAcc] at hex; cases hfd : symExprEq f defVal with
       | true =>
-          simp only [hfd, ite_true] at hex
-          have hfe : f = defVal := symExprEq_eq f defVal hfd
+          simp only [hfd, ite_true] at hex; have hfe : f = defVal := symExprEq_eq f defVal hfd
           have hcm : (c, true) ∈ cs := extractSelectChainAcc_mem defVal t ((c, true) :: acc) cs body hex _ List.mem_cons_self
-          have hcDef := hdef (c, true) hcm
-          cases hc : evalSym slots effEnv c with
-          | none => simp [hc] at hcDef
-          | some vc =>
+          have hcDef := hdef (c, true) hcm; cases hc : evalSym slots effEnv c with
+          | none => simp [hc] at hcDef | some vc =>
               obtain ⟨vt, ht, hvt⟩ := iht ((c, true) :: acc) cs body vb hex hdef hvb
               refine ⟨if vc != 0 then vt else vd, by simp only [evalSym, hc, ht, hfe, hvd], fun hacc => ?_⟩
               cases hvc : (vc != 0) with
-              | true =>
-                  simp only [ite_true]
-                  exact hvt (chainCondsHold_cons slots effEnv c true vc hc hvc acc hacc)
+              | true => simp only [ite_true]; exact hvt (chainCondsHold_cons slots effEnv c true vc hc hvc acc hacc)
               | false =>
                   have hnc := chainCondsHold_false_of_mem slots effEnv cs c true vc hcm hc (by simp [hvc])
                   simp only [Bool.false_eq_true, ite_false, hnc]
       | false =>
-          simp only [hfd, Bool.false_eq_true, ite_false] at hex
-          cases htd : symExprEq t defVal with
+          simp only [hfd, Bool.false_eq_true, ite_false] at hex; cases htd : symExprEq t defVal with
           | true =>
-              simp only [htd, ite_true] at hex
-              have hte : t = defVal := symExprEq_eq t defVal htd
+              simp only [htd, ite_true] at hex; have hte : t = defVal := symExprEq_eq t defVal htd
               have hcm : (c, false) ∈ cs := extractSelectChainAcc_mem defVal f ((c, false) :: acc) cs body hex _ List.mem_cons_self
-              have hcDef := hdef (c, false) hcm
-              cases hc : evalSym slots effEnv c with
-              | none => simp [hc] at hcDef
-              | some vc =>
+              have hcDef := hdef (c, false) hcm; cases hc : evalSym slots effEnv c with
+              | none => simp [hc] at hcDef | some vc =>
                   obtain ⟨vf, hf, hvf⟩ := ihf ((c, false) :: acc) cs body vb hex hdef hvb
                   refine ⟨if vc != 0 then vd else vf, by simp only [evalSym, hc, hf, hte, hvd], fun hacc => ?_⟩
                   cases hvc : (vc != 0) with
@@ -2616,12 +2067,10 @@ private theorem evalSym_extractSelectChainAcc (slots effEnv : Nat → Option Int
                       simp only [Bool.false_eq_true, ite_false]
                       exact hvf (chainCondsHold_cons slots effEnv c false vc hc hvc acc hacc)
           | false =>
-              simp only [htd, Bool.false_eq_true, ite_false] at hex
-              cases hex
+              simp only [htd, Bool.false_eq_true, ite_false] at hex; cases hex
               exact ⟨vb, hvb, fun hacc => by simp [hacc]⟩
   | _ =>
-      intro acc cs body vb hex _ hvb
-      simp only [extractSelectChainAcc] at hex; cases hex
+      intro acc cs body vb hex _ hvb; simp only [extractSelectChainAcc] at hex; cases hex
       exact ⟨vb, hvb, fun hacc => by simp [hacc]⟩
 
 private theorem extractBranchChainAcc_mem (defVal : SymExpr) :
@@ -2630,15 +2079,13 @@ private theorem extractBranchChainAcc_mem (defVal : SymExpr) :
   intro t
   induction t with
   | branch c a b iha ihb =>
-      intro acc cs body h p hp
-      cases a with
+      intro acc cs body h p hp; cases a with
       | ret vsA =>
           cases vsA with
           | cons eT restA =>
               cases restA with
               | nil =>
-                  simp only [extractBranchChainAcc] at h
-                  split at h
+                  simp only [extractBranchChainAcc] at h; split at h
                   · exact ihb ((c, false) :: acc) cs body h p (List.mem_cons_of_mem _ hp)
                   · cases b with
                     | ret vsB =>
@@ -2646,8 +2093,7 @@ private theorem extractBranchChainAcc_mem (defVal : SymExpr) :
                         | cons eF restB =>
                             cases restB with
                             | nil =>
-                                simp only at h
-                                split at h
+                                simp only at h; split at h
                                 · cases h; exact List.mem_cons_of_mem _ hp
                                 · cases h
                             | cons _ _ => simp at h
@@ -2660,8 +2106,7 @@ private theorem extractBranchChainAcc_mem (defVal : SymExpr) :
                       | cons eF restB =>
                           cases restB with
                           | nil =>
-                              simp only [extractBranchChainAcc] at h
-                              split at h
+                              simp only [extractBranchChainAcc] at h; split at h
                               · exact iha ((c, true) :: acc) cs body h p (List.mem_cons_of_mem _ hp)
                               · cases h
                           | cons _ _ => simp [extractBranchChainAcc] at h
@@ -2674,8 +2119,7 @@ private theorem extractBranchChainAcc_mem (defVal : SymExpr) :
                   | cons eF restB =>
                       cases restB with
                       | nil =>
-                          simp only [extractBranchChainAcc] at h
-                          split at h
+                          simp only [extractBranchChainAcc] at h; split at h
                           · exact iha ((c, true) :: acc) cs body h p (List.mem_cons_of_mem _ hp)
                           · cases h
                       | cons _ _ => simp [extractBranchChainAcc] at h
@@ -2688,16 +2132,14 @@ private theorem extractBranchChainAcc_mem (defVal : SymExpr) :
               | cons eF restB =>
                   cases restB with
                   | nil =>
-                      simp only [extractBranchChainAcc] at h
-                      split at h
+                      simp only [extractBranchChainAcc] at h; split at h
                       · exact iha ((c, true) :: acc) cs body h p (List.mem_cons_of_mem _ hp)
                       · cases h
                   | cons _ _ => simp [extractBranchChainAcc] at h
               | nil => simp [extractBranchChainAcc] at h
           | _ => simp [extractBranchChainAcc] at h
   | ret vs =>
-      intro acc cs body h p hp
-      cases vs with
+      intro acc cs body h p hp; cases vs with
       | cons eA rest =>
           cases rest with
           | nil =>
@@ -2722,25 +2164,19 @@ private theorem evalSymTree_extractBranchChainAcc
   intro t
   induction t with
   | branch c a b iha ihb =>
-      intro acc cs body vb hex hdef hvb hacc
-      cases a with
+      intro acc cs body vb hex hdef hvb hacc; cases a with
       | ret vsA =>
           cases vsA with
           | cons eT restA =>
               cases restA with
               | nil =>
-                  simp only [extractBranchChainAcc] at hex
-                  cases htd : symExprEq eT defVal with
+                  simp only [extractBranchChainAcc] at hex; cases htd : symExprEq eT defVal with
                   | true =>
-                      simp only [htd, ite_true] at hex
-                      have hte : eT = defVal := symExprEq_eq eT defVal htd
+                      simp only [htd, ite_true] at hex; have hte : eT = defVal := symExprEq_eq eT defVal htd
                       have hcm : (c, false) ∈ cs := extractBranchChainAcc_mem defVal b ((c, false) :: acc) cs body hex _ List.mem_cons_self
-                      have hcDef := hdef (c, false) hcm
-                      cases hc : evalSym slots effEnv c with
-                      | none => simp [hc] at hcDef
-                      | some vc =>
-                          simp only [evalSymTree, hc]
-                          cases hvc : (vc != 0) with
+                      have hcDef := hdef (c, false) hcm; cases hc : evalSym slots effEnv c with
+                      | none => simp [hc] at hcDef | some vc =>
+                          simp only [evalSymTree, hc]; cases hvc : (vc != 0) with
                           | true =>
                               have hnc := chainCondsHold_false_of_mem slots effEnv cs c false vc hcm hc (by simp [hvc])
                               simp [hte, hvd, hnc]
@@ -2749,25 +2185,20 @@ private theorem evalSymTree_extractBranchChainAcc
                               exact ihb ((c, false) :: acc) cs body vb hex hdef hvb
                                 (chainCondsHold_cons slots effEnv c false vc hc hvc acc hacc)
                   | false =>
-                      simp only [htd, Bool.false_eq_true, ite_false] at hex
-                      cases b with
+                      simp only [htd, Bool.false_eq_true, ite_false] at hex; cases b with
                       | ret vsB =>
                           cases vsB with
                           | cons eF restB =>
                               cases restB with
                               | nil =>
-                                  simp only at hex
-                                  cases hfd : symExprEq eF defVal with
+                                  simp only at hex; cases hfd : symExprEq eF defVal with
                                   | true =>
                                       simp only [hfd, ite_true, Option.some.injEq, Prod.mk.injEq] at hex
                                       obtain ⟨rfl, rfl⟩ := hex
                                       have hfe : eF = defVal := symExprEq_eq eF defVal hfd
                                       have hcDef := hdef (c, true) List.mem_cons_self
-                                      cases hc : evalSym slots effEnv c with
-                                      | none => simp [hc] at hcDef
-                                      | some vc =>
-                                          simp only [evalSymTree, hc]
-                                          cases hvc : (vc != 0) with
+                                      cases hc : evalSym slots effEnv c with | none => simp [hc] at hcDef | some vc =>
+                                          simp only [evalSymTree, hc]; cases hvc : (vc != 0) with
                                           | true =>
                                               have hcs := chainCondsHold_cons slots effEnv c true vc hc hvc acc hacc
                                               simp [hvb, hcs]
@@ -2785,10 +2216,8 @@ private theorem evalSymTree_extractBranchChainAcc
                       | cons eF restB =>
                           cases restB with
                           | nil =>
-                              simp only [extractBranchChainAcc] at hex
-                              cases hfd : symExprEq eF defVal with
-                              | true => simp [hfd] at hex
-                              | false => simp [hfd] at hex
+                              simp only [extractBranchChainAcc] at hex; cases hfd : symExprEq eF defVal with
+                              | true => simp [hfd] at hex | false => simp [hfd] at hex
                           | cons _ _ => simp [extractBranchChainAcc] at hex
                       | nil => simp [extractBranchChainAcc] at hex
                   | _ => simp [extractBranchChainAcc] at hex
@@ -2799,10 +2228,8 @@ private theorem evalSymTree_extractBranchChainAcc
                   | cons eF restB =>
                       cases restB with
                       | nil =>
-                          simp only [extractBranchChainAcc] at hex
-                          cases hfd : symExprEq eF defVal with
-                          | true => simp [hfd] at hex
-                          | false => simp [hfd] at hex
+                          simp only [extractBranchChainAcc] at hex; cases hfd : symExprEq eF defVal with
+                          | true => simp [hfd] at hex | false => simp [hfd] at hex
                       | cons _ _ => simp [extractBranchChainAcc] at hex
                   | nil => simp [extractBranchChainAcc] at hex
               | _ => simp [extractBranchChainAcc] at hex
@@ -2813,21 +2240,15 @@ private theorem evalSymTree_extractBranchChainAcc
               | cons eF restB =>
                   cases restB with
                   | nil =>
-                      simp only [extractBranchChainAcc] at hex
-                      cases hfd : symExprEq eF defVal with
+                      simp only [extractBranchChainAcc] at hex; cases hfd : symExprEq eF defVal with
                       | true =>
-                          simp only [hfd, ite_true] at hex
-                          have hfe : eF = defVal := symExprEq_eq eF defVal hfd
+                          simp only [hfd, ite_true] at hex; have hfe : eF = defVal := symExprEq_eq eF defVal hfd
                           have hcm : (c, true) ∈ cs := extractBranchChainAcc_mem defVal (.branch cA aA bA) ((c, true) :: acc) cs body hex _ List.mem_cons_self
-                          have hcDef := hdef (c, true) hcm
-                          cases hc : evalSym slots effEnv c with
-                          | none => simp [hc] at hcDef
-                          | some vc =>
-                              simp only [evalSymTree, hc]
-                              cases hvc : (vc != 0) with
+                          have hcDef := hdef (c, true) hcm; cases hc : evalSym slots effEnv c with
+                          | none => simp [hc] at hcDef | some vc =>
+                              simp only [evalSymTree, hc]; cases hvc : (vc != 0) with
                               | true =>
-                                  simp only [ite_true]
-                                  exact iha ((c, true) :: acc) cs body vb hex hdef hvb
+                                  simp only [ite_true]; exact iha ((c, true) :: acc) cs body vb hex hdef hvb
                                     (chainCondsHold_cons slots effEnv c true vc hc hvc acc hacc)
                               | false =>
                                   have hnc := chainCondsHold_false_of_mem slots effEnv cs c true vc hcm hc (by simp [hvc])
@@ -2843,16 +2264,13 @@ private theorem evalSymTree_extractBranchChainAcc
               | cons eF restB =>
                   cases restB with
                   | nil =>
-                      simp only [extractBranchChainAcc] at hex
-                      cases hfd : symExprEq eF defVal with
-                      | true => simp [hfd] at hex
-                      | false => simp [hfd] at hex
+                      simp only [extractBranchChainAcc] at hex; cases hfd : symExprEq eF defVal with
+                      | true => simp [hfd] at hex | false => simp [hfd] at hex
                   | cons _ _ => simp [extractBranchChainAcc] at hex
               | nil => simp [extractBranchChainAcc] at hex
           | _ => simp [extractBranchChainAcc] at hex
   | ret vs =>
-      intro acc cs body vb hex _ hvb hacc
-      cases vs with
+      intro acc cs body vb hex _ hvb hacc; cases vs with
       | cons eA rest =>
           cases rest with
           | nil =>
@@ -2892,18 +2310,13 @@ private theorem evalSymTree_checkFlatCondChain
               | nil =>
                   cases eL with
                   | select c2 t2 f2 =>
-                      simp only at hchk
-                      cases hexL : extractSelectChain (.select c2 t2 f2) with
-                      | none => simp [hexL] at hchk
-                      | some pL =>
+                      simp only at hchk; cases hexL : extractSelectChain (.select c2 t2 f2) with
+                      | none => simp [hexL] at hchk | some pL =>
                           rcases pL with ⟨csL, aL, defVal⟩
-                          simp only [hexL] at hchk
-                          cases hexH : extractBranchChainAcc defVal (.branch c1 a1 b1) [] with
-                          | none => simp [hexH] at hchk
-                          | some pH =>
+                          simp only [hexL] at hchk; cases hexH : extractBranchChainAcc defVal (.branch c1 a1 b1) [] with
+                          | none => simp [hexH] at hchk | some pH =>
                               rcases pH with ⟨csH, aH⟩
-                              simp only [hexH] at hchk
-                              have hok :
+                              simp only [hexH] at hchk; have hok :
                                   (symExprEq aH aL && exprDefined nParams effIdx aH && exprDefined nParams effIdx defVal &&
                                     match buildChainCondMap nParams effIdx csH .empty, buildChainCondMap nParams effIdx csL .empty with
                                     | some mapH, some mapL =>
@@ -2916,21 +2329,17 @@ private theorem evalSymTree_checkFlatCondChain
                                         csH.all (fun p => findCond mapL p.1 == some p.2) &&
                                         csL.all (fun p => findCond mapH p.1 == some p.2)
                                     | _, _ => false) with
-                                | true => rfl
-                                | false =>
+                                | true => rfl | false =>
                                     simp only [hokB, Bool.false_eq_true, ite_false] at hchk
                                     split at hchk <;> cases hchk
                               simp only [Bool.and_eq_true] at hok
                               obtain ⟨⟨⟨haEq, haDef⟩, hdDef⟩, hmaps⟩ := hok
                               have haE : aH = aL := symExprEq_eq aH aL haEq; subst haE
                               cases hmH : buildChainCondMap nParams effIdx csH .empty with
-                              | none => simp [hmH] at hmaps
-                              | some mapH =>
+                              | none => simp [hmH] at hmaps | some mapH =>
                                   cases hmL : buildChainCondMap nParams effIdx csL .empty with
-                                  | none => simp [hmH, hmL] at hmaps
-                                  | some mapL =>
-                                      simp only [hmH, hmL, Bool.and_eq_true] at hmaps
-                                      obtain ⟨hHL, hLH⟩ := hmaps
+                                  | none => simp [hmH, hmL] at hmaps | some mapL =>
+                                      simp only [hmH, hmL, Bool.and_eq_true] at hmaps; cases hmaps; rename_i hHL hLH
                                       obtain ⟨va, hva⟩ := exprDefined_eval slots effEnv nParams effIdx hs he aH haDef
                                       obtain ⟨vd, hvd⟩ := exprDefined_eval slots effEnv nParams effIdx hs he defVal hdDef
                                       have hDefH : ∀ p, p ∈ csH → (evalSym slots effEnv p.1).isSome = true := fun p hp => by
@@ -2944,12 +2353,10 @@ private theorem evalSymTree_checkFlatCondChain
                                       have hHoldEq : chainCondsHold slots effEnv csH = chainCondsHold slots effEnv csL :=
                                         chainCondsHold_eq_of_subset slots effEnv csH csL
                                           (fun p hp => by
-                                            have hfl := List.all_eq_true.mp hHL p hp
-                                            simp only [beq_iff_eq] at hfl
+                                            have hfl := List.all_eq_true.mp hHL p hp; simp only [beq_iff_eq] at hfl
                                             exact findCond_mem_of_buildChainCondMap nParams effIdx csL mapL hmL p.1 p.2 hfl)
                                           (fun p hp => by
-                                            have hfl := List.all_eq_true.mp hLH p hp
-                                            simp only [beq_iff_eq] at hfl
+                                            have hfl := List.all_eq_true.mp hLH p hp; simp only [beq_iff_eq] at hfl
                                             exact findCond_mem_of_buildChainCondMap nParams effIdx csH mapH hmH p.1 p.2 hfl)
                                       have hEvalL : evalSym slots effEnv (.select c2 t2 f2) =
                                           some (if chainCondsHold slots effEnv csL then va else vd) := by
@@ -2957,20 +2364,16 @@ private theorem evalSymTree_checkFlatCondChain
                                         cases hsf : isSmallExpr 4 f2 with
                                         | true =>
                                             simp only [hsf, ite_true] at hexL
-                                            cases hexT : extractSelectChainAcc f2 t2 [(c2, true)] with
-                                            | mk csT bodyT =>
-                                                simp only [hexT] at hexL
-                                                by_cases hlen : csT.length ≥ 2
+                                            cases hexT : extractSelectChainAcc f2 t2 [(c2, true)] with | mk csT bodyT =>
+                                                simp only [hexT] at hexL; by_cases hlen : csT.length >= 2
                                                 · simp only [hlen, ite_true, Option.some.injEq, Prod.mk.injEq] at hexL
                                                   obtain ⟨rfl, rfl, rfl⟩ := hexL
                                                   have hcm : (c2, true) ∈ csT := extractSelectChainAcc_mem f2 t2 [(c2, true)] csT bodyT hexT _ List.mem_cons_self
                                                   have hcDef := hDefL (c2, true) hcm
                                                   cases hc : evalSym slots effEnv c2 with
-                                                  | none => simp [hc] at hcDef
-                                                  | some vc =>
+                                                  | none => simp [hc] at hcDef | some vc =>
                                                       obtain ⟨vt, ht, hvt⟩ := evalSym_extractSelectChainAcc slots effEnv f2 vd hvd t2 [(c2, true)] csT bodyT va hexT hDefL hva
-                                                      simp only [evalSym, hc, ht, hvd]
-                                                      cases hvc : (vc != 0) with
+                                                      simp only [evalSym, hc, ht, hvd]; cases hvc : (vc != 0) with
                                                       | true =>
                                                           simp only [ite_true]
                                                           rw [hvt (chainCondsHold_cons slots effEnv c2 true vc hc hvc [] rfl)]
@@ -2980,24 +2383,19 @@ private theorem evalSymTree_checkFlatCondChain
                                                 · simp [hlen] at hexL
                                         | false =>
                                             simp only [hsf, Bool.false_eq_true, ite_false] at hexL
-                                            cases hst : isSmallExpr 4 t2 with
-                                            | false => simp [hst] at hexL
-                                            | true =>
+                                            cases hst : isSmallExpr 4 t2 with | false => simp [hst] at hexL | true =>
                                                 simp only [hst, ite_true] at hexL
                                                 cases hexF : extractSelectChainAcc t2 f2 [(c2, false)] with
                                                 | mk csF bodyF =>
-                                                    simp only [hexF] at hexL
-                                                    by_cases hlen : csF.length ≥ 2
+                                                    simp only [hexF] at hexL; by_cases hlen : csF.length >= 2
                                                     · simp only [hlen, ite_true, Option.some.injEq, Prod.mk.injEq] at hexL
                                                       obtain ⟨rfl, rfl, rfl⟩ := hexL
                                                       have hcm : (c2, false) ∈ csF := extractSelectChainAcc_mem t2 f2 [(c2, false)] csF bodyF hexF _ List.mem_cons_self
                                                       have hcDef := hDefL (c2, false) hcm
                                                       cases hc : evalSym slots effEnv c2 with
-                                                      | none => simp [hc] at hcDef
-                                                      | some vc =>
+                                                      | none => simp [hc] at hcDef | some vc =>
                                                           obtain ⟨vf, hf, hvf⟩ := evalSym_extractSelectChainAcc slots effEnv t2 vd hvd f2 [(c2, false)] csF bodyF va hexF hDefL hva
-                                                          simp only [evalSym, hc, hf, hvd]
-                                                          cases hvc : (vc != 0) with
+                                                          simp only [evalSym, hc, hf, hvd]; cases hvc : (vc != 0) with
                                                           | true =>
                                                               have hnc := chainCondsHold_false_of_mem slots effEnv csF c2 false vc hcm hc (by simp [hvc])
                                                               simp only [ite_true, hnc, Bool.false_eq_true, ite_false]
@@ -3045,9 +2443,7 @@ private theorem evalSymTree_symTreeEqModBypassAux_dir
       ∃ f2, evalSymTree onCall onCut slots (if fwd then effL else effH) (if fwd then effEnvL else effEnvH) (if fwd then tL else tH) st f2 = .done o := by
   intro fuel
   induction fuel with
-  | zero =>
-      intro tH tL _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hbp _
-      simp [symTreeEqModBypassAux] at hbp
+  | zero => intro tH tL _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hbp _; simp [symTreeEqModBypassAux] at hbp
   | succ sz ih =>
       intro tH tL slots effEnvH effEnvL effH effL noSub substH facts conds loads leafMode st o f1
         hs heL hNoneH hNoneL hok hfa hfr hch hcfr hlh hlfr hld hbp hev
@@ -3055,16 +2451,13 @@ private theorem evalSymTree_symTreeEqModBypassAux_dir
       have hevL := list_mapM_substListOpt slots effEnvH effEnvL nParams effH effL noSub substH hs heL hNoneH hNoneL hok
       cases tH with
       | ret vs1 =>
-          unfold symTreeEqModBypassAux at hbp
-          cases tL with
+          unfold symTreeEqModBypassAux at hbp; cases tL with
           | ret vs2 =>
-              dsimp only at hbp
-              simp only [Bool.or_eq_true, Bool.and_eq_true] at hbp
+              dsimp only at hbp; simp only [Bool.or_eq_true, Bool.and_eq_true] at hbp
               have hm : vs1.mapM (evalSym slots effEnvH) = vs2.mapM (evalSym slots effEnvL) := by
                 rcases hbp with h1 | ⟨hldT, h2⟩
                 · have h := symExprListEq_eq_local _ _ h1; rw [hevL vs1, h]
-                · have h := symExprListEq_eq_local _ _ h2
-                  rw [hevL vs1, h]
+                . have h := symExprListEq_eq_local _ _ h2; rw [hevL vs1, h]
                   exact list_mapM_eq_of_pointwise slots effEnvL (evalSelectWithConds conds facts) vs2
                     (hld hldT) (evalSym_evalSelectWithConds slots effEnvL conds facts hch hfa)
               cases fwd <;> simp only [ite_true, Bool.false_eq_true, ite_false, evalSymTree] at hev ⊢
@@ -3072,24 +2465,20 @@ private theorem evalSymTree_symTreeEqModBypassAux_dir
               · rw [← hm]; exact ⟨f1, hev⟩
           | _ => simp at hbp
       | trap k1 =>
-          unfold symTreeEqModBypassAux at hbp
-          cases tL with
+          unfold symTreeEqModBypassAux at hbp; cases tL with
           | trap k2 =>
               have h := symTreeEq_eq (.trap k1) (.trap k2) hbp; cases h
               cases fwd <;> simp only [ite_true, Bool.false_eq_true, ite_false, evalSymTree] at hev ⊢ <;> exact ⟨f1, hev⟩
           | _ => simp at hbp
       | tailcall c1 as1 =>
-          unfold symTreeEqModBypassAux at hbp
-          cases tL with
+          unfold symTreeEqModBypassAux at hbp; cases tL with
           | tailcall c2 as2 =>
-              dsimp only at hbp
-              simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at hbp
+              dsimp only at hbp; simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at hbp
               have h1 := hbp.1; subst h1
               have hm : as1.mapM (evalSym slots effEnvH) = as2.mapM (evalSym slots effEnvL) := by
                 rcases hbp.2 with ha | ⟨hldT, hb⟩
                 · have h := symExprListEq_eq_local _ _ ha; rw [hevL as1, h]
-                · have h := symExprListEq_eq_local _ _ hb
-                  rw [hevL as1, h]
+                . have h := symExprListEq_eq_local _ _ hb; rw [hevL as1, h]
                   exact list_mapM_eq_of_pointwise slots effEnvL (evalSelectWithConds conds facts) as2
                     (hld hldT) (evalSym_evalSelectWithConds slots effEnvL conds facts hch hfa)
               cases fwd <;> cases f1 <;> simp only [ite_true, Bool.false_eq_true, ite_false, evalSymTree] at hev ⊢
@@ -3099,17 +2488,14 @@ private theorem evalSymTree_symTreeEqModBypassAux_dir
               · rw [← hm]; exact ⟨_ + 1, hev⟩
           | _ => simp at hbp
       | jmp b1 as1 =>
-          unfold symTreeEqModBypassAux at hbp
-          cases tL with
+          unfold symTreeEqModBypassAux at hbp; cases tL with
           | jmp b2 as2 =>
-              dsimp only at hbp
-              simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at hbp
+              dsimp only at hbp; simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at hbp
               have h1 := hbp.1; subst h1
               have hm : as1.mapM (evalSym slots effEnvH) = as2.mapM (evalSym slots effEnvL) := by
                 rcases hbp.2 with ha | ⟨hldT, hb⟩
                 · have h := symExprListEq_eq_local _ _ ha; rw [hevL as1, h]
-                · have h := symExprListEq_eq_local _ _ hb
-                  rw [hevL as1, h]
+                . have h := symExprListEq_eq_local _ _ hb; rw [hevL as1, h]
                   exact list_mapM_eq_of_pointwise slots effEnvL (evalSelectWithConds conds facts) as2
                     (hld hldT) (evalSym_evalSelectWithConds slots effEnvL conds facts hch hfa)
               cases fwd <;> cases f1 <;> simp only [ite_true, Bool.false_eq_true, ite_false, evalSymTree] at hev ⊢
@@ -3119,9 +2505,7 @@ private theorem evalSymTree_symTreeEqModBypassAux_dir
               · rw [← hm]; exact ⟨_ + 1, hev⟩
           | _ => simp at hbp
       | branch c1 a1 b1 =>
-          unfold symTreeEqModBypassAux at hbp
-          dsimp only at hbp
-          let c1' := substExprOpt nParams effL noSub substH c1
+          unfold symTreeEqModBypassAux at hbp; dsimp only at hbp; let c1' := substExprOpt nParams effL noSub substH c1
           have hc1Eq : evalSym slots effEnvH c1 = evalSym slots effEnvL c1' := hevE c1
           have hBrTake : ∀ (tk : Bool), (∃ vc, evalSym slots effEnvL c1' = some vc ∧ (vc != 0) = tk) →
               symTreeEqModBypassAux srcMod (buildAirFnMap srcMod.funcs) nParams sz effH effL noSub substH facts conds loads leafMode (if tk then a1 else b1) tL = true →
@@ -3144,8 +2528,7 @@ private theorem evalSymTree_symTreeEqModBypassAux_dir
                 exact ⟨f2, (hBrEq f2).symm ▸ hf2⟩
           cases hc1k : substExprOpt nParams effL noSub substH c1 with
           | const k =>
-              simp only [hc1k] at hbp
-              cases hk : (k != 0) with
+              simp only [hc1k] at hbp; cases hk : (k != 0) with
               | true =>
                   simp only [hk, ite_true] at hbp
                   exact hBrTake true ⟨k, by rw [show c1' = .const k from hc1k]; rfl, hk⟩ hbp
@@ -3158,20 +2541,14 @@ private theorem evalSymTree_symTreeEqModBypassAux_dir
                    | .const k => if k != 0 then symTreeEqModBypassAux srcMod (buildAirFnMap srcMod.funcs) nParams sz effH effL noSub substH facts conds loads leafMode a1 tL
                                  else symTreeEqModBypassAux srcMod (buildAirFnMap srcMod.funcs) nParams sz effH effL noSub substH facts conds loads leafMode b1 tL
                    | _ => bRes) = bRes := by intro _; rw [hc1k]
-              rw [hNotK] at hbp
-              cases hfc : findCond conds (substExprOpt nParams effL noSub substH c1) with
+              rw [hNotK] at hbp; cases hfc : findCond conds (substExprOpt nParams effL noSub substH c1) with
               | some taken =>
-                  simp only [hfc] at hbp
-                  have hcs := findCond_sound slots effEnvL conds hch c1' taken hfc
-                  cases taken with
-                  | true => exact hBrTake true hcs hbp
-                  | false => exact hBrTake false hcs hbp
+                  simp only [hfc] at hbp; have hcs := findCond_sound slots effEnvL conds hch c1' taken hfc
+                  cases taken with | true => exact hBrTake true hcs hbp | false => exact hBrTake false hcs hbp
               | none =>
-                  simp only [hfc] at hbp
-                  cases tL with
+                  simp only [hfc] at hbp; cases tL with
                   | branch c2 a2 b2 =>
-                      simp only [Bool.and_eq_true] at hbp
-                      have hce := symExprEq_eq c1' c2 hbp.1.1; subst hce
+                      simp only [Bool.and_eq_true] at hbp; have hce := symExprEq_eq c1' c2 hbp.1.1; subst hce
                       cases hc : evalSym slots effEnvL c1' with
                       | none =>
                           have hcH : evalSym slots effEnvH c1 = none := hc1Eq.trans hc
@@ -3199,8 +2576,7 @@ private theorem evalSymTree_symTreeEqModBypassAux_dir
                   | ret vs =>
                       cases hfr_ch : tryFlatCondChain nParams effL noSub leafMode facts conds c1' (.branch c1 a1 b1) vs with
                       | eq =>
-                          unfold tryFlatCondChain at hfr_ch
-                          cases vs with
+                          unfold tryFlatCondChain at hfr_ch; cases vs with
                           | cons eL restL =>
                               cases restL with
                               | nil =>
@@ -3208,32 +2584,25 @@ private theorem evalSymTree_symTreeEqModBypassAux_dir
                                   | select c2 t2 f2 =>
                                       simp only at hfr_ch
                                       cases hcond : (noSub && leafCanTryFlat leafMode && !symExprEq c1' c2) with
-                                      | false => simp [hcond] at hfr_ch
-                                      | true =>
+                                      | false => simp [hcond] at hfr_ch | true =>
                                           simp only [hcond, ite_true] at hfr_ch
                                           have hNoSub : noSub = true := ((Bool.and_eq_true _ _).mp ((Bool.and_eq_true _ _).mp hcond).1).1
                                           obtain ⟨heff, henv, _⟩ := hok.2.1 hNoSub
                                           have hEq := evalSymTree_checkFlatCondChain onCall onCut nParams effL facts conds
                                             (.branch c1 a1 b1) (.ret [.select c2 t2 f2]) slots effEnvL st f1 hs heL hfr_ch
-                                          rw [heff, henv] at hev ⊢
-                                          cases fwd with
+                                          rw [heff, henv] at hev |-; cases fwd with
                                           | true => exact ⟨f1, hEq.symm.trans hev⟩
                                           | false => exact ⟨f1, hEq.trans hev⟩
                                   | _ => simp at hfr_ch
                               | cons _ _ => simp at hfr_ch
                           | nil => simp at hfr_ch
-                      | definiteNe =>
-                          dsimp only [c1'] at hfr_ch; simp [hfr_ch] at hbp
-                      | notChain =>
+                      | definiteNe => dsimp only [c1'] at hfr_ch; simp [hfr_ch] at hbp | notChain =>
                           dsimp only [c1'] at hfr_ch; simp only [hfr_ch] at hbp
                           cases hgd : (exprDefined nParams effL c1' && (leafIsDef leafMode || vs.all (exprDefined nParams effL))) with
-                          | false => dsimp only [c1'] at hgd; simp [hgd] at hbp
-                          | true =>
+                          | false => dsimp only [c1'] at hgd; simp [hgd] at hbp | true =>
                               have hgdS : (exprDefined nParams effL (substExprOpt nParams effL noSub substH c1) && (leafIsDef leafMode || vs.all (exprDefined nParams effL))) = true := hgd
-                              simp only [hgdS, ite_true, Bool.and_eq_true] at hbp
-                              obtain ⟨hT, hF⟩ := hbp
-                              simp only [Bool.and_eq_true, Bool.or_eq_true] at hgd
-                              obtain ⟨hcDef, hvsOr⟩ := hgd
+                              simp only [hgdS, ite_true, Bool.and_eq_true] at hbp; cases hbp; rename_i hT hF
+                              simp only [Bool.and_eq_true, Bool.or_eq_true] at hgd; cases hgd; rename_i hcDef hvsOr
                               have hvsDef : ∀ e, e ∈ vs → (evalSym slots effEnvL e).isSome = true := by
                                 rcases hvsOr with hldT | hvsA
                                 · exact hld hldT
@@ -3241,8 +2610,7 @@ private theorem evalSymTree_symTreeEqModBypassAux_dir
                               obtain ⟨cv, hc⟩ := exprDefined_eval slots effEnvL nParams effL hs heL c1' hcDef
                               have hcH : evalSym slots effEnvH c1 = some cv := hc1Eq.trans hc
                               have hcFr := exprDefined_fresh nParams effL c1' hcDef
-                              let nextMode : LeafMode := nextLeafMode leafMode c1' vs
-                              by_cases hnz : (cv != 0) = true
+                              let nextMode : LeafMode := nextLeafMode leafMode c1' vs; by_cases hnz : (cv != 0) = true
                               · obtain ⟨hch', hcfr'⟩ := insertCond_sound_direct slots effEnvL effL conds hch hcfr c1' true cv hc hnz hcFr
                                 have hfa' := addTreeBranchFacts_sound slots effEnvL effL c1' cv true facts hfa hc hnz
                                 have hfr' := addTreeBranchFacts_fresh effL c1' true facts hfr
@@ -3282,21 +2650,17 @@ private theorem evalSymTree_symTreeEqModBypassAux_dir
                                     exact ⟨f2, by simp only [evalSymTree, hcH, hnzf, Bool.false_eq_true, ite_false]; exact hf2⟩
                   | jmp b2 vs =>
                       cases hgd : (exprDefined nParams effL c1' && (leafIsDef leafMode || vs.all (exprDefined nParams effL))) with
-                      | false => dsimp only [c1'] at hgd; simp [hgd] at hbp
-                      | true =>
+                      | false => dsimp only [c1'] at hgd; simp [hgd] at hbp | true =>
                           have hgdS : (exprDefined nParams effL (substExprOpt nParams effL noSub substH c1) && (leafIsDef leafMode || vs.all (exprDefined nParams effL))) = true := hgd
-                          simp only [hgdS, ite_true, Bool.and_eq_true] at hbp
-                          obtain ⟨hT, hF⟩ := hbp
-                          simp only [Bool.and_eq_true, Bool.or_eq_true] at hgd
-                          obtain ⟨hcDef, hvsOr⟩ := hgd
+                          simp only [hgdS, ite_true, Bool.and_eq_true] at hbp; cases hbp; rename_i hT hF
+                          simp only [Bool.and_eq_true, Bool.or_eq_true] at hgd; cases hgd; rename_i hcDef hvsOr
                           have hvsDef : ∀ e, e ∈ vs → (evalSym slots effEnvL e).isSome = true := by
                             rcases hvsOr with hldT | hvsA
                             · exact hld hldT
                             · exact leafEvalDefined_of_all_exprDefined slots effEnvL nParams effL hs heL vs hvsA
                           obtain ⟨cv, hc⟩ := exprDefined_eval slots effEnvL nParams effL hs heL c1' hcDef
                           have hcH : evalSym slots effEnvH c1 = some cv := hc1Eq.trans hc
-                          have hcFr := exprDefined_fresh nParams effL c1' hcDef
-                          by_cases hnz : (cv != 0) = true
+                          have hcFr := exprDefined_fresh nParams effL c1' hcDef; by_cases hnz : (cv != 0) = true
                           · obtain ⟨hch', hcfr'⟩ := insertCond_sound_direct slots effEnvL effL conds hch hcfr c1' true cv hc hnz hcFr
                             have hfa' := addTreeBranchFacts_sound slots effEnvL effL c1' cv true facts hfa hc hnz
                             have hfr' := addTreeBranchFacts_fresh effL c1' true facts hfr
@@ -3336,21 +2700,17 @@ private theorem evalSymTree_symTreeEqModBypassAux_dir
                                 exact ⟨f2, by simp only [evalSymTree, hcH, hnzf, Bool.false_eq_true, ite_false]; exact hf2⟩
                   | tailcall c2 vs =>
                       cases hgd : (exprDefined nParams effL c1' && (leafIsDef leafMode || vs.all (exprDefined nParams effL))) with
-                      | false => dsimp only [c1'] at hgd; simp [hgd] at hbp
-                      | true =>
+                      | false => dsimp only [c1'] at hgd; simp [hgd] at hbp | true =>
                           have hgdS : (exprDefined nParams effL (substExprOpt nParams effL noSub substH c1) && (leafIsDef leafMode || vs.all (exprDefined nParams effL))) = true := hgd
-                          simp only [hgdS, ite_true, Bool.and_eq_true] at hbp
-                          obtain ⟨hT, hF⟩ := hbp
-                          simp only [Bool.and_eq_true, Bool.or_eq_true] at hgd
-                          obtain ⟨hcDef, hvsOr⟩ := hgd
+                          simp only [hgdS, ite_true, Bool.and_eq_true] at hbp; cases hbp; rename_i hT hF
+                          simp only [Bool.and_eq_true, Bool.or_eq_true] at hgd; cases hgd; rename_i hcDef hvsOr
                           have hvsDef : ∀ e, e ∈ vs → (evalSym slots effEnvL e).isSome = true := by
                             rcases hvsOr with hldT | hvsA
                             · exact hld hldT
                             · exact leafEvalDefined_of_all_exprDefined slots effEnvL nParams effL hs heL vs hvsA
                           obtain ⟨cv, hc⟩ := exprDefined_eval slots effEnvL nParams effL hs heL c1' hcDef
                           have hcH : evalSym slots effEnvH c1 = some cv := hc1Eq.trans hc
-                          have hcFr := exprDefined_fresh nParams effL c1' hcDef
-                          by_cases hnz : (cv != 0) = true
+                          have hcFr := exprDefined_fresh nParams effL c1' hcDef; by_cases hnz : (cv != 0) = true
                           · obtain ⟨hch', hcfr'⟩ := insertCond_sound_direct slots effEnvL effL conds hch hcfr c1' true cv hc hnz hcFr
                             have hfa' := addTreeBranchFacts_sound slots effEnvL effL c1' cv true facts hfa hc hnz
                             have hfr' := addTreeBranchFacts_fresh effL c1' true facts hfr
@@ -3390,9 +2750,7 @@ private theorem evalSymTree_symTreeEqModBypassAux_dir
                                 exact ⟨f2, by simp only [evalSymTree, hcH, hnzf, Bool.false_eq_true, ite_false]; exact hf2⟩
                   | _ => simp at hbp
       | letJoin l1 c1 =>
-          unfold symTreeEqModBypassAux at hbp
-          dsimp only at hbp
-          cases tL with
+          unfold symTreeEqModBypassAux at hbp; dsimp only at hbp; cases tL with
           | letJoin l2 c2 =>
               simp only [Bool.and_eq_true] at hbp
               cases hl : evalSymTree onCall onCut slots (if fwd then effH else effL) (if fwd then effEnvH else effEnvL) (if fwd then l1 else l2) st f1 with
@@ -3575,34 +2933,27 @@ private theorem evalSymTree_symTreeEqModBypassAux_dir
               | _ => simp at hbp
           | _ => simp at hbp
       | eff e1 n1 =>
-          unfold symTreeEqModBypassAux at hbp
-          dsimp only at hbp
-          cases e1 with
+          unfold symTreeEqModBypassAux at hbp; dsimp only at hbp; cases e1 with
           | load addr w =>
-              dsimp only at hbp
-              let addr' := substExprOpt nParams effL noSub substH addr
+              dsimp only at hbp; let addr' := substExprOpt nParams effL noSub substH addr
               have haEq : evalSym slots effEnvH addr = evalSym slots effEnvL addr' := hevE addr
               cases hfl : findLoad loads (substExprOpt nParams effL noSub substH addr) w with
               | some prevL =>
                   simp only [hfl] at hbp
                   obtain ⟨hprevLt, va, hva, hprevEq⟩ := findLoad_sound slots effEnvL st effL loads hlh hlfr addr' w prevL hfl
-                  have hvaH : evalSym slots effEnvH addr = some va := haEq.trans hva
-                  let lv := memReadBytes st.mem va w
+                  have hvaH : evalSym slots effEnvH addr = some va := haEq.trans hva; let lv := memReadBytes st.mem va w
                   have hStep := ih n1 tL slots (fun j => if j == effH then some lv else effEnvH j) effEnvL (effH + 1) effL false
                     (substH.insert effH (.eff prevL)) facts conds loads leafMode st o f1 hs heL
                     (effEnv_update_none effEnvH effH lv hNoneH) hNoneL
                     (effSubstOk_insertH slots effEnvH effEnvL nParams effH effL noSub substH (.eff prevL) lv (by simpa [evalSym] using hprevEq) hprevLt hok)
                     hfa hfr hch hcfr hlh hlfr hld hbp
                   cases fwd with
-                  | true =>
-                      simp only [ite_true] at hev ⊢; simp only [evalSymTree, hvaH] at hev; exact hStep hev
+                  | true => simp only [ite_true] at hev |-; simp only [evalSymTree, hvaH] at hev; exact hStep hev
                   | false =>
-                      simp only [Bool.false_eq_true, ite_false] at hev ⊢
-                      obtain ⟨f2, hf2⟩ := hStep hev
+                      simp only [Bool.false_eq_true, ite_false] at hev |-; cases (hStep hev); rename_i f2 hf2
                       exact ⟨f2, by simp only [evalSymTree, hvaH]; exact hf2⟩
               | none =>
-                  simp only [hfl] at hbp
-                  cases tL with
+                  simp only [hfl] at hbp; cases tL with
                   | eff e2 n2 =>
                       simp only [Bool.and_eq_true] at hbp
                       have hee := symEffEq_eq_local (.load addr' w) e2 hbp.1; subst hee
@@ -3631,17 +2982,14 @@ private theorem evalSymTree_symTreeEqModBypassAux_dir
                               hlh' hlfr' (fun h => by cases h) hbp.2 hev
                   | _ => simp at hbp
           | tvecLen sym es stCode =>
-              dsimp only at hbp
-              let es' := substExprOpt nParams effL noSub substH es
-              have hesEq : evalSym slots effEnvH es = evalSym slots effEnvL es' := hevE es
-              cases tL with
+              dsimp only at hbp; let es' := substExprOpt nParams effL noSub substH es
+              have hesEq : evalSym slots effEnvH es = evalSym slots effEnvL es' := hevE es; cases tL with
               | eff e2 n2 =>
                   cases e2 with
                   | tvecLen sym2 es2 stCode2 =>
                       simp only [Bool.and_eq_true, beq_iff_eq] at hbp
                       obtain ⟨⟨⟨hsym, hes2⟩, hst⟩, hnx⟩ := hbp
-                      subst hsym; subst hst
-                      have hes2' := symExprEq_eq es' es2 hes2; subst hes2'
+                      subst hsym; subst hst; have hes2' := symExprEq_eq es' es2 hes2; subst hes2'
                       cases hv : evalSym slots effEnvL es' with
                       | none =>
                           have hvH : evalSym slots effEnvH es = none := hesEq.trans hv
@@ -3676,13 +3024,9 @@ private theorem evalSymTree_symTreeEqModBypassAux_dir
                       · subst hw8
                         let cTag := normBinFacts facts .eq (normBinFacts facts .bitAnd es' (.const 7)) (.const 5)
                         let aHdr := normBinFacts facts .add es' (.const (-5))
-                        let aLen := normBinFacts facts .add es' (.const 3)
-                        cases hfTag : findCond conds cTag with
-                        | none => dsimp only [cTag, es'] at hfTag; simp [hfTag] at hbp
-                        | some bTag =>
-                            cases bTag with
-                            | false => dsimp only [cTag, es'] at hfTag; simp [hfTag] at hbp
-                            | true =>
+                        let aLen := normBinFacts facts .add es' (.const 3); cases hfTag : findCond conds cTag with
+                        | none => dsimp only [cTag, es'] at hfTag; simp [hfTag] at hbp | some bTag =>
+                            cases bTag with | false => dsimp only [cTag, es'] at hfTag; simp [hfTag] at hbp | true =>
                                 cases hfHdr : findLoad loads aHdr 8 with
                                 | none => dsimp only [cTag, aHdr, es'] at hfTag hfHdr; simp [hfTag, hfHdr] at hbp
                                 | some prevHdr =>
@@ -3691,11 +3035,9 @@ private theorem evalSymTree_symTreeEqModBypassAux_dir
                                     simp only [hTagS, hHdrS] at hbp
                                     let cSub := normBinFacts facts .eq (normBinFacts facts .bitAnd (.eff prevHdr) (.const 248)) (.const (Int64.ofNat stCode))
                                     cases hfSub : findCond conds cSub with
-                                    | none => dsimp only [cSub] at hfSub; simp [hfSub] at hbp
-                                    | some bSub =>
+                                    | none => dsimp only [cSub] at hfSub; simp [hfSub] at hbp | some bSub =>
                                         cases bSub with
-                                        | false => dsimp only [cSub] at hfSub; simp [hfSub] at hbp
-                                        | true =>
+                                        | false => dsimp only [cSub] at hfSub; simp [hfSub] at hbp | true =>
                                             have hSubS : findCond conds (normBinFacts facts .eq (normBinFacts facts .bitAnd (.eff prevHdr) (.const 248)) (.const (Int64.ofNat stCode))) = some true := hfSub
                                             simp only [hSubS, Bool.and_eq_true] at hbp
                                             obtain ⟨⟨hesDef, haLenB⟩, hnx⟩ := hbp
@@ -3709,14 +3051,12 @@ private theorem evalSymTree_symTreeEqModBypassAux_dir
                                               evalSym_normBinFacts slots effEnvL facts hfa .eq _ (.const 5) (tvAnd64 vv 7) 5
                                                 (evalSym_normBinFacts slots effEnvL facts hfa .bitAnd es' (.const 7) vv 7 hv rfl) rfl
                                             have hvTagEq : vTag = tvEq64 (tvAnd64 vv 7) 5 := Option.some.inj (hvTag.symm.trans hEvTag)
-                                            rw [hvTagEq] at hTagNz
-                                            have h5 : (tvAnd64 vv 7 == 5) = true := by
+                                            rw [hvTagEq] at hTagNz; have h5 : (tvAnd64 vv 7 == 5) = true := by
                                               simp only [tvEq64] at hTagNz; cases h : (tvAnd64 vv 7 == 5) <;> simp [h] at hTagNz ⊢
                                             have hEvHdrA : evalSym slots effEnvL aHdr = some (vv + (-5)) := by
                                               simpa [evalPureBin, tvAdd64] using evalSym_normBinFacts slots effEnvL facts hfa .add es' (.const (-5)) vv (-5) hv rfl
                                             have hvHdrEq : vHdrAddr = vv + (-5) := Option.some.inj (hvHdrAddr.symm.trans hEvHdrA)
-                                            rw [hvHdrEq] at hPrevHdr
-                                            let hdr := memReadBytes st.mem (vv + (-5)) 8
+                                            rw [hvHdrEq] at hPrevHdr; let hdr := memReadBytes st.mem (vv + (-5)) 8
                                             have hPrevHdr' : evalSym slots effEnvL (.eff prevHdr) = some hdr := hPrevHdr
                                             have hEvSub : evalSym slots effEnvL cSub = some (tvEq64 (tvAnd64 hdr 248) (Int64.ofNat stCode)) :=
                                               evalSym_normBinFacts slots effEnvL facts hfa .eq _ (.const (Int64.ofNat stCode)) (tvAnd64 hdr 248) (Int64.ofNat stCode)
@@ -3729,8 +3069,7 @@ private theorem evalSymTree_symTreeEqModBypassAux_dir
                                               simp [h5, hSub, hdr]
                                             have hEvLenA : evalSym slots effEnvL aLen = some (vv + 3) := by
                                               simpa [evalPureBin, tvAdd64] using evalSym_normBinFacts slots effEnvL facts hfa .add es' (.const 3) vv 3 hv rfl
-                                            let lv := memReadBytes st.mem (vv + 3) 8
-                                            let rvH := tvShl64 lv 3
+                                            let lv := memReadBytes st.mem (vv + 3) 8; let rvH := tvShl64 lv 3
                                             obtain ⟨hlh', hlfr'⟩ := insertLoad_sound slots effEnvL st effL loads hlh hlfr aLen 8 (vv + 3) hEvLenA
                                             have hRep : evalSym slots (fun j => if j == effL then some lv else effEnvL j) (normBinFacts [] .shl (.eff effL) (.const 3)) = some rvH :=
                                               evalSym_normBinFacts slots (fun j => if j == effL then some lv else effEnvL j) [] (fun _ h => by cases h) .shl (.eff effL) (.const 3) lv 3 (by simp [evalSym]) rfl
@@ -3762,8 +3101,7 @@ private theorem evalSymTree_symTreeEqModBypassAux_dir
                       simp at hbp
               | _ => simp at hbp
           | i64Clz es =>
-              dsimp only at hbp
-              let es' := substExprOpt nParams effL noSub substH es
+              dsimp only at hbp; let es' := substExprOpt nParams effL noSub substH es
               have hesEq : evalSym slots effEnvH es = evalSym slots effEnvL es' := hevE es
               have hSkipClz : ∀ (hbpS : (match findCond conds (normBinFacts facts .eq (normBinFacts facts .bitAnd es' (.const 7)) (.const 0)) with
                   | some true =>
@@ -3777,13 +3115,9 @@ private theorem evalSymTree_symTreeEqModBypassAux_dir
                 intro hbpS
                 let cTag := normBinFacts facts .eq (normBinFacts facts .bitAnd es' (.const 7)) (.const 0)
                 cases hfTag : findCond conds cTag with
-                | none => dsimp only [cTag] at hfTag; simp [hfTag] at hbpS
-                | some bTag =>
-                    cases bTag with
-                    | false => dsimp only [cTag] at hfTag; simp [hfTag] at hbpS
-                    | true =>
-                        dsimp only [cTag] at hfTag
-                        simp only [hfTag, Bool.and_eq_true] at hbpS
+                | none => dsimp only [cTag] at hfTag; simp [hfTag] at hbpS | some bTag =>
+                    cases bTag with | false => dsimp only [cTag] at hfTag; simp [hfTag] at hbpS | true =>
+                        dsimp only [cTag] at hfTag; simp only [hfTag, Bool.and_eq_true] at hbpS
                         obtain ⟨hesDef, hnx⟩ := hbpS
                         obtain ⟨vTag, hvTag, hTagNz⟩ := findCond_sound slots effEnvL conds hch cTag true hfTag
                         obtain ⟨vv, hv⟩ := exprDefined_eval slots effEnvL nParams effL hs heL es' hesDef
@@ -3792,8 +3126,7 @@ private theorem evalSymTree_symTreeEqModBypassAux_dir
                           evalSym_normBinFacts slots effEnvL facts hfa .eq _ (.const 0) (tvAnd64 vv 7) 0
                             (evalSym_normBinFacts slots effEnvL facts hfa .bitAnd es' (.const 7) vv 7 hv rfl) rfl
                         have hvTagEq : vTag = tvEq64 (tvAnd64 vv 7) 0 := Option.some.inj (hvTag.symm.trans hEvTag)
-                        rw [hvTagEq] at hTagNz
-                        have h0 : (tvAnd64 vv 7 == 0) = true := by
+                        rw [hvTagEq] at hTagNz; have h0 : (tvAnd64 vv 7 == 0) = true := by
                           simp only [tvEq64] at hTagNz; cases h : (tvAnd64 vv 7 == 0) <;> simp [h] at hTagNz ⊢
                         let vClz := normBinFacts facts .shl (normUn .clz (normBinFacts facts .shrS es' (.const 3))) (.const 3)
                         let rvH := tvShl64 (tvClz64 (tvShrS64 vv 3)) 3
@@ -3811,21 +3144,17 @@ private theorem evalSymTree_symTreeEqModBypassAux_dir
                           hfa hfr hch hcfr hlh hlfr hld hnx
                         cases fwd with
                         | true =>
-                            simp only [ite_true] at hev ⊢
-                            simp only [evalSymTree, hvH, h0, ite_true] at hev
+                            simp only [ite_true] at hev |-; simp only [evalSymTree, hvH, h0, ite_true] at hev
                             exact hStep hev
                         | false =>
-                            simp only [Bool.false_eq_true, ite_false] at hev ⊢
-                            obtain ⟨f2, hf2⟩ := hStep hev
+                            simp only [Bool.false_eq_true, ite_false] at hev |-; cases (hStep hev); rename_i f2 hf2
                             exact ⟨f2, by simp only [evalSymTree, hvH, h0, ite_true]; exact hf2⟩
               cases tL with
               | eff e2 n2 =>
                   cases e2 with
                   | i64Clz es2 =>
-                      simp only [Bool.and_eq_true] at hbp
-                      obtain ⟨hes2, hnx⟩ := hbp
-                      have hes2' := symExprEq_eq es' es2 hes2; subst hes2'
-                      cases hv : evalSym slots effEnvL es' with
+                      simp only [Bool.and_eq_true] at hbp; cases hbp; rename_i hes2 hnx
+                      have hes2' := symExprEq_eq es' es2 hes2; subst hes2'; cases hv : evalSym slots effEnvL es' with
                       | none =>
                           have hvH : evalSym slots effEnvH es = none := hesEq.trans hv
                           cases fwd <;> simp only [ite_true, Bool.false_eq_true, ite_false, evalSymTree, hv, hvH] at hev ⊢ <;> exact ⟨0, hev⟩
@@ -3856,26 +3185,22 @@ private theorem evalSymTree_symTreeEqModBypassAux_dir
                           · exact hStepClz _ _ hev
                   | divS _ _ | remS _ _ | checkBounds _ _ | checkTag _ _ | load _ _ | store _ _ _ | call _ _ | callRt _ _ | tvecLen _ _ _ | printI64 _ | allocFresh _ | reuseInPlace _ _ =>
                       exact hSkipClz hbp
-              | ret _ | trap _ | tailcall _ _ | jmp _ _ | branch _ _ _ | letJoin _ _ =>
-                  exact hSkipClz hbp
+              | ret _ | trap _ | tailcall _ _ | jmp _ _ | branch _ _ _ | letJoin _ _ => exact hSkipClz hbp
           | call callee as =>
-              dsimp only at hbp
-              cases tL with
+              dsimp only at hbp; cases tL with
               | eff e2 n2 =>
                   simp only [Bool.and_eq_true] at hbp
                   have hSubCall : substEffOpt nParams effL noSub substH (.call callee as) = .call callee (substListOpt nParams effL noSub substH as) := by
                     cases noSub <;> rfl
                   rw [hSubCall] at hbp
                   have hee := symEffEq_eq_local (.call callee (substListOpt nParams effL noSub substH as)) e2 hbp.1; subst hee
-                  have hm := hevL as
-                  cases f1 with
+                  have hm := hevL as; cases f1 with
                   | zero =>
                       cases fwd <;> (simp only [ite_true, Bool.false_eq_true, ite_false] at hev; simp [evalSymTree] at hev)
                   | succ f1' =>
                       cases hmap : (substListOpt nParams effL noSub substH as).mapM (evalSym slots effEnvL) with
                       | none =>
-                          have hmapH : as.mapM (evalSym slots effEnvH) = none := hm.trans hmap
-                          cases fwd with
+                          have hmapH : as.mapM (evalSym slots effEnvH) = none := hm.trans hmap; cases fwd with
                           | true => simp only [ite_true, evalSymTree, hmapH] at hev; exact ⟨1, by simp [evalSymTree, hmap, hev]⟩
                           | false => simp only [Bool.false_eq_true, ite_false, evalSymTree, hmap] at hev; exact ⟨1, by simp [evalSymTree, hmapH, hev]⟩
                       | some vs =>
@@ -3936,11 +3261,9 @@ private theorem evalSymTree_symTreeEqModBypassAux_dir
                                               simp only [Bool.false_eq_true, ite_false] at hnm ⊢
                                               exact ⟨fm + 1, by rw [evalSymTree]; dsimp only; rw [hmapH]; dsimp only; rw [hcm]; exact hnm⟩
               | branch c t1 t2 =>
-                  simp only [Bool.and_eq_true] at hbp
-                  obtain ⟨hNoS, hbp⟩ := hbp
+                  simp only [Bool.and_eq_true] at hbp; cases hbp; rename_i hNoS hbp
                   obtain ⟨heffEq, henvEq, _⟩ := hok.2.1 hNoS
-                  subst heffEq; subst henvEq
-                  have hOneArm : ∀ (taken : Bool) (baseBr recBr : SymTree),
+                  subst heffEq; subst henvEq; have hOneArm : forall (taken : Bool) (baseBr recBr : SymTree),
                       symTreeEq (.eff (.call callee as) n1) recBr = true →
                       checkBypassArm srcMod (buildAirFnMap srcMod.funcs) nParams effH facts callee as n1 c taken baseBr = true →
                       ∀ cv, evalSym slots effEnvH c = some cv →
@@ -3954,21 +3277,15 @@ private theorem evalSymTree_symTreeEqModBypassAux_dir
                     · have htk : (cv != 0) = taken := beq_iff_eq.mp hhit
                       obtain ⟨vs, rv, v, fc, hmap, hrv, hbase, hcont, hcall⟩ :=
                         checkBypassArm_eval_call srcMod slots effEnvH nParams effH facts callee as n1 c cv taken baseBr st hs heL hfa hfr hc htk hba
-                      subst hbase
-                      cases fwd with
+                      subst hbase; cases fwd with
                       | true =>
-                          simp only [hhit, ite_true] at hev0 ⊢
-                          cases f1 with
-                          | zero => simp [evalSymTree] at hev0
-                          | succ f1' =>
-                              simp only [evalSymTree, hmap] at hev0
-                              cases hco : onCall callee vs st f1' with
-                              | timeout => simp [hco] at hev0
-                              | done co =>
+                          simp only [hhit, ite_true] at hev0 |-; cases f1 with
+                          | zero => simp [evalSymTree] at hev0 | succ f1' =>
+                              simp only [evalSymTree, hmap] at hev0; cases hco : onCall callee vs st f1' with
+                              | timeout => simp [hco] at hev0 | done co =>
                                   obtain ⟨fc', hfc'⟩ := hCallSub callee vs st co f1' hco
                                   have hcoEq : co = .ret [v] st.trace := evalAirFn_det_local srcMod callee vs st co (.ret [v] st.trace) fc' fc hfc' hcall
-                                  subst hcoEq
-                                  simp only [hco] at hev0
+                                  subst hcoEq; simp only [hco] at hev0
                                   have hst : { st with trace := st.trace } = st := by cases st; rfl
                                   rw [hst, evalSymTree_substSymTreeEff onCall onCut slots effEnvH nParams effH rv v hs heL hrv n1 hcont st f1'] at hev0
                                   exact ⟨f1', hev0⟩
@@ -3983,8 +3300,7 @@ private theorem evalSymTree_symTreeEqModBypassAux_dir
                           exact ⟨fm + 1, by rw [evalSymTree]; dsimp only; rw [hmap]; dsimp only; rw [hcm]; dsimp only; rw [hst]; exact hnm⟩
                     · have hhf : ((cv != 0) == taken) = false := Bool.eq_false_iff.mpr hhit
                       cases fwd <;> simp only [hhf, Bool.false_eq_true, ite_false, ite_true] at hev0 ⊢ <;> exact ⟨f1, hev0⟩
-                  simp only [Bool.or_eq_true, Bool.and_eq_true] at hbp
-                  simp only [ite_self] at hev ⊢
+                  simp only [Bool.or_eq_true, Bool.and_eq_true] at hbp; simp only [ite_self] at hev |-
                   rcases hbp with ⟨hrec, hba⟩ | ⟨hrec, hba⟩
                   · have hcDef : exprDefined nParams effH c = true := by
                       simp only [checkBypassArm, Bool.and_eq_true] at hba; exact hba.1.1.2
@@ -3994,12 +3310,10 @@ private theorem evalSymTree_symTreeEqModBypassAux_dir
                       intro f; simp only [evalSymTree, hc]; cases (cv != 0) <;> rfl
                     cases fwd with
                     | true =>
-                        simp only [ite_true] at hev ⊢
-                        obtain ⟨f2, hf2⟩ := hOneArm true t1 t2 hrec hba cv hc hev
+                        simp only [ite_true] at hev |-; cases (hOneArm true t1 t2 hrec hba cv hc hev); rename_i f2 hf2
                         exact ⟨f2, (hbrEq f2).trans hf2⟩
                     | false =>
-                        simp only [Bool.false_eq_true, ite_false] at hev ⊢
-                        rw [hbrEq f1] at hev
+                        simp only [Bool.false_eq_true, ite_false] at hev |-; rw [hbrEq f1] at hev
                         exact hOneArm true t1 t2 hrec hba cv hc hev
                   · have hcDef : exprDefined nParams effH c = true := by
                       simp only [checkBypassArm, Bool.and_eq_true] at hba; exact hba.1.1.2
@@ -4009,23 +3323,18 @@ private theorem evalSymTree_symTreeEqModBypassAux_dir
                       intro f; simp only [evalSymTree, hc]; cases (cv != 0) <;> rfl
                     cases fwd with
                     | true =>
-                        simp only [ite_true] at hev ⊢
-                        obtain ⟨f2, hf2⟩ := hOneArm false t2 t1 hrec hba cv hc hev
+                        simp only [ite_true] at hev |-; cases (hOneArm false t2 t1 hrec hba cv hc hev); rename_i f2 hf2
                         exact ⟨f2, (hbrEq f2).trans hf2⟩
                     | false =>
-                        simp only [Bool.false_eq_true, ite_false] at hev ⊢
-                        rw [hbrEq f1] at hev
+                        simp only [Bool.false_eq_true, ite_false] at hev |-; rw [hbrEq f1] at hev
                         exact hOneArm false t2 t1 hrec hba cv hc hev
               | _ => simp at hbp
           | checkTag ev tag =>
-              dsimp only at hbp
-              cases tL with
+              dsimp only at hbp; cases tL with
               | eff e2 n2 =>
-                  simp only [Bool.and_eq_true] at hbp
-                  let ev' := substExprOpt nParams effL noSub substH ev
+                  simp only [Bool.and_eq_true] at hbp; let ev' := substExprOpt nParams effL noSub substH ev
                   have hSubCt : substEffOpt nParams effL noSub substH (.checkTag ev tag) = .checkTag ev' tag := by cases noSub <;> rfl
-                  rw [hSubCt] at hbp
-                  have hee := symEffEq_eq_local (.checkTag ev' tag) e2 hbp.1; subst hee
+                  rw [hSubCt] at hbp; have hee := symEffEq_eq_local (.checkTag ev' tag) e2 hbp.1; subst hee
                   have hvEq : evalSym slots effEnvH ev = evalSym slots effEnvL ev' := hevE ev
                   cases hv : evalSym slots effEnvL ev' with
                   | none =>
@@ -4076,11 +3385,9 @@ private theorem evalSymTree_symTreeEqModBypassAux_dir
                                   hlh' hlfr' (fun h => by cases h) hbp.2 hev
               | _ => simp at hbp
           | divS _ _ | remS _ _ | checkBounds _ _ | store _ _ _ | callRt _ _ | printI64 _ | allocFresh _ | reuseInPlace _ _ =>
-              dsimp only at hbp
-              cases tL with
+              dsimp only at hbp; cases tL with
               | eff e2 n2 =>
-                  simp only [Bool.and_eq_true] at hbp
-                  have hee := symEffEq_eq_local _ e2 hbp.1; subst hee
+                  simp only [Bool.and_eq_true] at hbp; have hee := symEffEq_eq_local _ e2 hbp.1; subst hee
                   have hnx : symTreeEqModBypassAux srcMod (buildAirFnMap srcMod.funcs) nParams sz (effH + 1) (effL + 1) noSub
                       (if noSub then substH else substH.insert effH (.eff effL)) facts conds .empty .unchecked n1 n2 = true := by
                     have h2 := hbp.2
@@ -4111,39 +3418,27 @@ private theorem evalSymTree_foldPureBranchTreeDef
       (res.2 = true → ∃ e v, res.1 = .ret [e] ∧ evalSym slots effEnv e = some v) := by
   induction t with
   | ret vs =>
-      intro slots effIdx effEnv st fuel hs he
-      cases vs with
-      | nil => exact ⟨rfl, fun h => by simp [foldPureBranchTreeDef] at h⟩
-      | cons e rs =>
-          cases rs with
-          | cons _ _ => exact ⟨rfl, fun h => by simp [foldPureBranchTreeDef] at h⟩
-          | nil =>
-              refine ⟨rfl, fun h => ?_⟩
-              simp only [foldPureBranchTreeDef] at h
+      intro slots effIdx effEnv st fuel hs he; cases vs with
+      | nil => exact (.intro rfl (fun h => by simp [foldPureBranchTreeDef] at h)) | cons e rs =>
+          cases rs with | cons _ _ => exact (.intro rfl (fun h => by simp [foldPureBranchTreeDef] at h)) | nil =>
+              refine (.intro rfl (fun h => ?_)); simp only [foldPureBranchTreeDef] at h
               obtain ⟨v, hv⟩ := exprDefined_eval slots effEnv nParams effIdx hs he e h
               exact ⟨e, v, rfl, hv⟩
-  | trap _ | tailcall _ _ | jmp _ _ =>
-      intro _ _ _ _ _ _ _; exact ⟨rfl, fun h => by cases h⟩
+  | trap _ | tailcall _ _ | jmp _ _ => intro _ _ _ _ _ _ _; exact (.intro rfl (fun h => by cases h))
   | branch c t f iht ihf =>
-      intro slots effIdx effEnv st fuel hs he
-      obtain ⟨htEv, htDef⟩ := iht slots effIdx effEnv st fuel hs he
-      obtain ⟨hfEv, hfDef⟩ := ihf slots effIdx effEnv st fuel hs he
-      dsimp only [foldPureBranchTreeDef]
+      intro slots effIdx effEnv st fuel hs he; cases (iht slots effIdx effEnv st fuel hs he); rename_i htEv htDef
+      cases (ihf slots effIdx effEnv st fuel hs he); rename_i hfEv hfDef; dsimp only [foldPureBranchTreeDef]
       cases hgd : ((foldPureBranchTreeDef nParams effIdx t).2 && (foldPureBranchTreeDef nParams effIdx f).2 && exprDefined nParams effIdx c) with
       | false =>
-          simp only [Bool.false_eq_true, ite_false]
-          refine ⟨?_, fun h => by cases h⟩
+          simp only [Bool.false_eq_true, ite_false]; refine (.intro ?_ (fun h => by cases h))
           simp only [evalSymTree]; cases evalSym slots effEnv c with
-          | none => rfl
-          | some vc => dsimp only; split <;> first | exact htEv | exact hfEv
+          | none => rfl | some vc => dsimp only; split <;> first | exact htEv | exact hfEv
       | true =>
-          simp only [ite_true]
-          simp only [Bool.and_eq_true] at hgd
+          simp only [ite_true]; simp only [Bool.and_eq_true] at hgd
           obtain ⟨⟨hdt, hdf⟩, hdc⟩ := hgd
           obtain ⟨e1, v1, ht1, hv1⟩ := htDef hdt
           obtain ⟨e2, v2, hf2, hv2⟩ := hfDef hdf
-          obtain ⟨vc, hvc⟩ := exprDefined_eval slots effEnv nParams effIdx hs he c hdc
-          rw [ht1, hf2]; dsimp only
+          cases (exprDefined_eval slots effEnv nParams effIdx hs he c hdc); rename_i vc hvc; rw [ht1, hf2]; dsimp only
           have hns := evalSym_normSelect slots effEnv c e1 e2 vc v1 v2 hvc hv1 hv2
           refine ⟨?_, fun _ => ⟨normSelect c e1 e2, _, rfl, hns⟩⟩
           rw [ht1] at htEv; rw [hf2] at hfEv
@@ -4151,15 +3446,12 @@ private theorem evalSymTree_foldPureBranchTreeDef
             Option.pure_def, Option.bind_eq_bind, Option.bind_some]
           cases (vc != 0) <;> rfl
   | eff e next ihn =>
-      intro slots effIdx effEnv st fuel hs he
-      refine ⟨?_, fun h => by cases h⟩
-      have hNext : ∀ rv st' f',
+      intro slots effIdx effEnv st fuel hs he; refine (.intro ?_ (fun h => by cases h)); have hNext : forall rv st' f',
           evalSymTree onCall onCut slots (effIdx + 1) (fun k => if k == effIdx then some rv else effEnv k)
             (foldPureBranchTreeDef nParams (effIdx + 1) next).1 st' f' =
           evalSymTree onCall onCut slots (effIdx + 1) (fun k => if k == effIdx then some rv else effEnv k) next st' f' :=
         fun rv st' f' => (ihn slots (effIdx + 1) (fun k => if k == effIdx then some rv else effEnv k) st' f' hs (effEnv_update_def effEnv effIdx rv he)).1
-      dsimp only [foldPureBranchTreeDef]
-      cases e with
+      dsimp only [foldPureBranchTreeDef]; cases e with
       | divS a b | remS a b =>
           simp only [evalSymTree]
           cases evalSym slots effEnv a <;> cases evalSym slots effEnv b <;> dsimp only <;> try rfl
@@ -4169,68 +3461,40 @@ private theorem evalSymTree_foldPureBranchTreeDef
           cases evalSym slots effEnv idx <;> cases evalSym slots effEnv len <;> dsimp only <;> try rfl
           split <;> first | rfl | exact hNext _ _ _
       | checkTag ev tag =>
-          simp only [evalSymTree]
-          cases evalSym slots effEnv ev <;> dsimp only <;> try rfl
+          simp only [evalSymTree]; cases evalSym slots effEnv ev <;> dsimp only <;> try rfl
           split <;> first | rfl | exact hNext _ _ _
       | load ea w =>
-          simp only [evalSymTree]
-          cases evalSym slots effEnv ea <;> dsimp only <;> try rfl
+          simp only [evalSymTree]; cases evalSym slots effEnv ea <;> dsimp only <;> try rfl
           exact hNext _ _ _
       | store ea ev w =>
           simp only [evalSymTree]
           cases evalSym slots effEnv ea <;> cases evalSym slots effEnv ev <;> dsimp only <;> try rfl
           exact hNext _ _ _
       | call callee eargs =>
-          simp only [evalSymTree]
-          cases fuel with
-          | zero => rfl
-          | succ f' =>
-              dsimp only
-              cases eargs.mapM (evalSym slots effEnv) with
-              | none => rfl
-              | some argVals =>
-                  dsimp only
-                  cases onCall callee argVals st f' with
-                  | timeout => rfl
-                  | done co =>
-                      cases co with
-                      | ub | trap _ _ => rfl
-                      | ret rvs tr' =>
-                          cases rvs with
-                          | nil => rfl
-                          | cons rv rt =>
-                              cases rt with
-                              | nil => exact hNext rv _ f'
-                              | cons _ _ => rfl
+          simp only [evalSymTree]; cases fuel with | zero => rfl | succ f' =>
+              dsimp only; cases eargs.mapM (evalSym slots effEnv) with | none => rfl | some argVals =>
+                  dsimp only; cases onCall callee argVals st f' with | timeout => rfl | done co =>
+                      cases co with | ub | trap _ _ => rfl | ret rvs tr' =>
+                          cases rvs with | nil => rfl | cons rv rt =>
+                              cases rt with | nil => exact hNext rv _ f' | cons _ _ => rfl
       | callRt sym eargs =>
-          simp only [evalSymTree]
-          cases eargs.mapM (evalSym slots effEnv) <;> dsimp only <;> try rfl
+          simp only [evalSymTree]; cases eargs.mapM (evalSym slots effEnv) <;> dsimp only <;> try rfl
           exact hNext _ _ _
       | tvecLen sym ev stCode =>
-          simp only [evalSymTree]
-          cases evalSym slots effEnv ev <;> dsimp only <;> try rfl
+          simp only [evalSymTree]; cases evalSym slots effEnv ev <;> dsimp only <;> try rfl
           split <;> exact hNext _ _ _
       | i64Clz ev =>
-          simp only [evalSymTree]
-          cases evalSym slots effEnv ev <;> dsimp only <;> try rfl
+          simp only [evalSymTree]; cases evalSym slots effEnv ev <;> dsimp only <;> try rfl
           split <;> exact hNext _ _ _
       | printI64 ev | allocFresh ev | reuseInPlace ev _ =>
-          simp only [evalSymTree]
-          cases evalSym slots effEnv ev <;> dsimp only <;> try rfl
+          simp only [evalSymTree]; cases evalSym slots effEnv ev <;> dsimp only <;> try rfl
           exact hNext _ _ _
   | letJoin lhs cont _ ihc =>
-      intro slots effIdx effEnv st fuel hs he
-      refine ⟨?_, fun h => by cases h⟩
+      intro slots effIdx effEnv st fuel hs he; refine (.intro ?_ (fun h => by cases h))
       dsimp only [foldPureBranchTreeDef, evalSymTree]
-      cases evalSymTree onCall onCut slots effIdx effEnv lhs st fuel with
-      | timeout => rfl
-      | done ol =>
-          cases ol with
-          | ub | trap _ _ => rfl
-          | ret rvs _ =>
-              cases rvs with
-              | nil => rfl
-              | cons rv rt =>
+      cases evalSymTree onCall onCut slots effIdx effEnv lhs st fuel with | timeout => rfl | done ol =>
+          cases ol with | ub | trap _ _ => rfl | ret rvs _ =>
+              cases rvs with | nil => rfl | cons rv rt =>
                   cases rt with
                   | nil => exact (ihc slots (effIdx + 1) _ st fuel hs (effEnv_update_def effEnv effIdx rv he)).1
                   | cons _ _ => rfl
@@ -4437,12 +3701,9 @@ private theorem checkModFnsRefinesFast_eq (srcMod optMod : AirMod) (wit : Stage1
     checkModFnsRefinesFast srcMod optMod (buildAirFnMap srcMod.funcs) (buildAirFnMap optMod.funcs)
       (TvStrMap.ofList (wit.fnWits.reverse.map (fun w => (w.fnName, w)))) fsH fsL =
     checkModFnsRefines srcMod optMod wit fsH fsL := by
-  induction fsH generalizing fsL with
-  | nil => cases fsL <;> rfl
-  | cons fH rH ih =>
+  induction fsH generalizing fsL with | nil => cases fsL <;> rfl | cons fH rH ih =>
       cases fsL with
-      | nil => rfl
-      | cons fL rL => simp only [checkModFnsRefinesFast, checkModFnsRefines, checkFnRefines, ih]
+      | nil => rfl | cons fL rL => simp only [checkModFnsRefinesFast, checkModFnsRefines, checkFnRefines, ih]
 
 /-- Check one cutpoint pair `(cH, cL)` with fixnum-worker call normalization & leaf bypass. -/
 def checkCutPairRefinesWFast (srcMod optMod : AirMod) (fnH fnL : AirFn)
@@ -4561,29 +3822,20 @@ private theorem checkModFns_find_pair (srcMod optMod : AirMod) (wit : Stage1Witn
       | nil => exact ⟨fun _ hf => by simp at hf, fun _ hf => by simp at hf⟩
       | cons _ _ => simp [checkModFnsRefines] at h
   | cons fH rH ih =>
-      cases fsL with
-      | nil => simp [checkModFnsRefines] at h
-      | cons fL rL =>
-          simp only [checkModFnsRefines, Bool.and_eq_true] at h
-          have hnm : fH.name = fL.name := by
-            have := h.1; simp only [checkFnRefines_eq, Bool.and_eq_true] at this
-            exact beq_iff_eq.mp this.1.1.1.1.1.1.1
-          obtain ⟨ih1, ih2⟩ := ih rL h.2
-          constructor
-          · intro g hg
-            simp only [List.find?_cons] at hg ⊢
+      cases fsL with | nil => simp [checkModFnsRefines] at h | cons fL rL =>
+          simp only [checkModFnsRefines, Bool.and_eq_true] at h; have hnm : fH.name = fL.name := by
+            have := h.1; simp only [checkFnRefines_eq, Bool.and_eq_true] at this; exact beq_iff_eq.mp this.1.1.1.1.1.1.1
+          cases (ih rL h.2); rename_i ih1 ih2; constructor
+          . intro g hg; simp only [List.find?_cons] at hg |-
             cases heq : (fH.name == nm)
-            · simp only [heq] at hg
-              have heqL : (fL.name == nm) = false := by rw [← hnm]; exact heq
+            . simp only [heq] at hg; have heqL : (fL.name == nm) = false := by rw [<- hnm]; exact heq
               simp only [heqL]; exact ih1 g hg
             · simp only [heq, Option.some.injEq] at hg; subst hg
               have heqL : (fL.name == nm) = true := by rw [← hnm]; exact heq
               exact ⟨fL, by simp [heqL], h.1⟩
-          · intro g hg
-            simp only [List.find?_cons] at hg ⊢
+          . intro g hg; simp only [List.find?_cons] at hg |-
             cases heq : (fL.name == nm)
-            · simp only [heq] at hg
-              have heqH : (fH.name == nm) = false := by rw [hnm]; exact heq
+            . simp only [heq] at hg; have heqH : (fH.name == nm) = false := by rw [hnm]; exact heq
               simp only [heqH]; exact ih2 g hg
             · simp only [heq, Option.some.injEq] at hg; subst hg
               have heqH : (fH.name == nm) = true := by rw [hnm]; exact heq
@@ -4592,13 +3844,8 @@ private theorem checkModFns_find_pair (srcMod optMod : AirMod) (wit : Stage1Witn
 private theorem pairsBijective_find_fst {cps : List (BlockId × BlockId)} (hb : pairsBijective cps = true)
     {cH cL : BlockId} (hmem : (cH, cL) ∈ cps) :
     cps.find? (fun p => p.1 == cH) = some (cH, cL) := by
-  induction cps with
-  | nil => cases hmem
-  | cons q qs ih =>
-      have hb := pairsBijective_cons q.1 q.2 qs hb
-      cases hmem with
-      | head => simp
-      | tail _ hmt =>
+  induction cps with | nil => cases hmem | cons q qs ih =>
+      have hb := pairsBijective_cons q.1 q.2 qs hb; cases hmem with | head => simp | tail _ hmt =>
           have hne : (q.1 == cH) = false := by
             by_cases he : q.1 == cH
             · have h1 : qs.any (fun r => r.1 == q.1 || r.2 == q.2) = true := by
@@ -4610,13 +3857,8 @@ private theorem pairsBijective_find_fst {cps : List (BlockId × BlockId)} (hb : 
 private theorem pairsBijective_find_snd {cps : List (BlockId × BlockId)} (hb : pairsBijective cps = true)
     {cH cL : BlockId} (hmem : (cH, cL) ∈ cps) :
     (cps.map (fun p => (p.2, p.1))).find? (fun p => p.1 == cL) = some (cL, cH) := by
-  induction cps with
-  | nil => cases hmem
-  | cons q qs ih =>
-      have hb := pairsBijective_cons q.1 q.2 qs hb
-      cases hmem with
-      | head => simp
-      | tail _ hmt =>
+  induction cps with | nil => cases hmem | cons q qs ih =>
+      have hb := pairsBijective_cons q.1 q.2 qs hb; cases hmem with | head => simp | tail _ hmt =>
           have hne : (q.2 == cL) = false := by
             by_cases he : q.2 == cL
             · have h1 : qs.any (fun r => r.1 == q.1 || r.2 == q.2) = true := by
@@ -4668,56 +3910,30 @@ private theorem evalSymTree_rename_eq
       evalSymTree onCall onCutH slots effIdx effEnv (renameSymTreeCuts cmap t) st fuel =
       evalSymTree onCall onCutL slots effIdx effEnv t st fuel := by
   induction t with
-  | ret _ | trap _ | tailcall _ _ => intro _ _ _ _ _; rfl
-  | jmp cid es =>
-      intro slots effIdx effEnv st fuel
-      simp only [renameSymTreeCuts]
+  | ret _ | trap _ | tailcall _ _ => intro _ _ _ _ _; rfl | jmp cid es =>
+      intro slots effIdx effEnv st fuel; simp only [renameSymTreeCuts]
       cases hmap : cmap.find? (fun p => p.1 == cid) with
       | none =>
-          cases fuel with
-          | zero => simp [evalSymTree]
-          | succ f' =>
-              simp only [evalSymTree]
-              cases es.mapM (evalSym slots effEnv) with
-              | none => rfl
-              | some vs => have := hCutEq cid vs st f'; simp [hmap] at this; exact this
+          cases fuel with | zero => simp [evalSymTree] | succ f' =>
+              simp only [evalSymTree]; cases es.mapM (evalSym slots effEnv) with
+              | none => rfl | some vs => have := hCutEq cid vs st f'; simp [hmap] at this; exact this
       | some p =>
-          cases fuel with
-          | zero => simp [evalSymTree]
-          | succ f' =>
-              simp only [evalSymTree]
-              cases es.mapM (evalSym slots effEnv) with
-              | none => rfl
-              | some vs => have := hCutEq cid vs st f'; simp [hmap] at this; exact this
+          cases fuel with | zero => simp [evalSymTree] | succ f' =>
+              simp only [evalSymTree]; cases es.mapM (evalSym slots effEnv) with
+              | none => rfl | some vs => have := hCutEq cid vs st f'; simp [hmap] at this; exact this
   | branch c tb fb iht ihf =>
-      intro slots effIdx effEnv st fuel
-      simp only [renameSymTreeCuts, evalSymTree]
-      cases evalSym slots effEnv c with
-      | none => rfl
-      | some cv =>
+      intro slots effIdx effEnv st fuel; simp only [renameSymTreeCuts, evalSymTree]; cases evalSym slots effEnv c with
+      | none => rfl | some cv =>
           by_cases hnz : (cv != 0)
           · simp only [hnz, ite_true]; exact iht _ _ _ _ _
           · simp only [hnz]; exact ihf _ _ _ _ _
   | letJoin lhs cont ihl ihc =>
-      intro slots effIdx effEnv st fuel
-      simp only [renameSymTreeCuts, evalSymTree]
-      rw [ihl]
-      cases evalSymTree onCall onCutL slots effIdx effEnv lhs st fuel with
-      | timeout => rfl
-      | done ol =>
-          cases ol with
-          | ub | trap _ _ => rfl
-          | ret rvs _ =>
-              cases rvs with
-              | nil => rfl
-              | cons v rs =>
-                  cases rs with
-                  | nil => exact ihc _ _ _ _ _
-                  | cons _ _ => rfl
+      intro slots effIdx effEnv st fuel; simp only [renameSymTreeCuts, evalSymTree]
+      rw [ihl]; cases evalSymTree onCall onCutL slots effIdx effEnv lhs st fuel with | timeout => rfl | done ol =>
+          cases ol with | ub | trap _ _ => rfl | ret rvs _ =>
+              cases rvs with | nil => rfl | cons v rs => cases rs with | nil => exact ihc _ _ _ _ _ | cons _ _ => rfl
   | eff e next ih =>
-      intro slots effIdx effEnv st fuel
-      simp only [renameSymTreeCuts, evalSymTree]
-      cases e with
+      intro slots effIdx effEnv st fuel; simp only [renameSymTreeCuts, evalSymTree]; cases e with
       | divS ea eb =>
           dsimp only; cases evalSym slots effEnv ea <;> cases evalSym slots effEnv eb <;> dsimp only <;> try rfl
           rename_i va vb; cases h : (vb == 0)
@@ -4745,31 +3961,14 @@ private theorem evalSymTree_rename_eq
           dsimp only; cases evalSym slots effEnv ea <;> cases evalSym slots effEnv ev <;> dsimp only <;> try rfl
           exact ih _ _ _ _ _
       | call callee eargs =>
-          dsimp only
-          cases fuel with
-          | zero => rfl
-          | succ f' =>
-              cases List.mapM (evalSym slots effEnv) eargs with
-              | none => rfl
-              | some vs =>
-                  dsimp only
-                  cases onCall callee vs st f' with
-                  | timeout => rfl
-                  | done co =>
-                      cases co with
-                      | ub | trap _ _ => rfl
-                      | ret rvs tr' =>
-                          cases rvs with
-                          | nil => rfl
-                          | cons rv rt =>
-                              cases rt with
-                              | nil => exact ih _ _ _ _ _
-                              | cons _ _ => rfl
+          dsimp only; cases fuel with | zero => rfl | succ f' =>
+              cases List.mapM (evalSym slots effEnv) eargs with | none => rfl | some vs =>
+                  dsimp only; cases onCall callee vs st f' with | timeout => rfl | done co =>
+                      cases co with | ub | trap _ _ => rfl | ret rvs tr' =>
+                          cases rvs with | nil => rfl | cons rv rt =>
+                              cases rt with | nil => exact ih _ _ _ _ _ | cons _ _ => rfl
       | callRt sym eargs =>
-          dsimp only
-          cases List.mapM (evalSym slots effEnv) eargs with
-          | none => rfl
-          | some _ => exact ih _ _ _ _ _
+          dsimp only; cases List.mapM (evalSym slots effEnv) eargs with | none => rfl | some _ => exact ih _ _ _ _ _
       | printI64 ev | allocFresh ev | reuseInPlace ev _ =>
           dsimp only; cases evalSym slots effEnv ev <;> dsimp only <;> try rfl
           exact ih _ _ _ _ _
@@ -4803,10 +4002,8 @@ private theorem cutOracle_of_all (mod : AirMod) (fn : AirFn) (cid : BlockId) (b 
       ∃ f, evalAirInsts mod fn b0.insts b0.term e2 st f = .done o' := ⟨o, hall⟩
   unfold cutOracle
   split
-  · rename_i h
-    congr 1
-    obtain ⟨f1, hf1⟩ := Classical.choose_spec h b e0 e' hfb hbe
-    obtain ⟨f2, hf2⟩ := hall b e0 e' hfb hbe
+  . rename_i h; congr 1
+    cases (Classical.choose_spec h b e0 e' hfb hbe); rename_i f1 hf1; cases (hall b e0 e' hfb hbe); rename_i f2 hf2
     exact evalAirInsts_det mod fn b.insts b.term e' st _ o f1 f2 hf1 hf2
   · rename_i h; exact absurd hex h
 
@@ -4817,9 +4014,7 @@ private theorem cutOracle_elim (mod : AirMod) (fn : AirFn) (cid : BlockId) (b : 
     ∃ f', evalAirInsts mod fn b.insts b.term e' st f' = .done o := by
   simp only [cutOracle] at ho
   split at ho
-  · rename_i hex
-    simp only [EvalRes.done.injEq] at ho; subst ho
-    exact Classical.choose_spec hex b e0 e' hfb hbe
+  . rename_i hex; simp only [EvalRes.done.injEq] at ho; subst ho; exact Classical.choose_spec hex b e0 e' hfb hbe
   · cases ho
 
 private theorem checkModFns_eval_eq (srcMod optMod : AirMod) (wit : Stage1Witness)
@@ -4827,6 +4022,33 @@ private theorem checkModFns_eval_eq (srcMod optMod : AirMod) (wit : Stage1Witnes
     ∀ (fnName : String) (args : List Int64) (st : AirState) (o : Obs),
       (∃ f1, evalAirFn srcMod fnName args st f1 = .done o) ↔
       (∃ f2, evalAirFn optMod fnName args st f2 = .done o) := by
+  have hCp : forall fH fL cH cL bH bL, checkFnRefines srcMod optMod wit fH fL = true ->
+      Membership.mem (resolveFnS1Wit wit fH fL).1 (cH, cL) ->
+      findBlk? fH cH = some bH -> findBlk? fL cL = some bL ->
+      varsDistinct bH.params = true /\ varsDistinct bL.params = true /\
+          (let (cps, inl, dep) := resolveFnS1Wit wit fH fL
+           match symExecAirTree srcMod fH (cps.map Prod.fst) inl dep (initSymMap bH.params) [] 0 bH.insts bH.term,
+                 symExecAirTree optMod fL (cps.map Prod.snd) [] dep (initSymMap bL.params) [] 0 bL.insts bL.term with
+           | some tH, some tL => tH = renameSymTreeCuts (cps.map (fun p => (p.2, p.1))) tL | _, _ => False) := by
+    intro fH fL cH cL bH bL hfn hmem hbH hbL
+    simp only [checkFnRefines_eq, Bool.and_eq_true] at hfn
+    cases hfn; rename_i _ hblks
+    generalize resolveFnS1Wit wit fH fL = rw at hmem hblks |-; cases rw; rename_i cps p; cases p; rename_i inl dep
+    cases hfHb : fH.blks <;> cases hfLb : fL.blks <;> simp only [hfHb, hfLb] at hblks
+    all_goals try contradiction
+    cases ht1 : symExecAirTree srcMod fH (cps.map Prod.fst) inl dep (initSymMap fH.params) [] 0 _ _ with
+    | none => rw [ht1] at hblks; cases hblks | some _ =>
+        cases ht2 : symExecAirTree optMod fL (cps.map Prod.snd) [] dep (initSymMap fL.params) [] 0 _ _ with
+        | none => rw [ht1, ht2] at hblks; cases hblks | some _ =>
+            rw [ht1, ht2] at hblks; simp only [Bool.and_eq_true, List.all_eq_true] at hblks
+            have hc := hblks.2 (cH, cL) hmem; simp only [checkCutPairRefines, hbH, hbL, Bool.and_eq_true] at hc
+            refine .intro hc.1.1.2 (.intro hc.1.2 ?_); dsimp only
+            cases h1' : symExecAirTree srcMod fH (cps.map Prod.fst) inl dep (initSymMap bH.params) [] 0 bH.insts
+                bH.term with
+            | none => rw [h1'] at hc; cases hc.2 | some t1 =>
+                cases h2' : symExecAirTree optMod fL (cps.map Prod.snd) [] dep (initSymMap bL.params) [] 0 bL.insts
+                    bL.term with
+                | none => rw [h1', h2'] at hc; cases hc.2 | some t2 => rw [h1', h2'] at hc; exact symTreeEq_eq _ _ hc.2
   -- Generic one-step helper parameterized by `(A, B)` pairs!
   have hFwdAll : ∀ f1,
       (∀ fnName args st o, evalAirFn srcMod fnName args st f1 = .done o →
@@ -4849,8 +4071,7 @@ private theorem checkModFns_eval_eq (srcMod optMod : AirMod) (wit : Stage1Witnes
         (let (cps, inl, dep) := resolveFnS1Wit wit fH fL
          match symExecAirTree srcMod fH (cps.map Prod.fst) inl dep (initSymMap psH) [] 0 bH.insts bH.term,
                symExecAirTree optMod fL (cps.map Prod.snd) [] dep (initSymMap psL) [] 0 bL.insts bL.term with
-         | some tH, some tL => tH = renameSymTreeCuts (cps.map (fun p => (p.2, p.1))) tL
-         | _, _ => False) →
+         | some tH, some tL => tH = renameSymTreeCuts (cps.map (fun p => (p.2, p.1))) tL | _, _ => False) ->
         evalAirInsts srcMod fH bH.insts bH.term eH st f1 = .done o →
         ∃ f2, evalAirInsts optMod fL bL.insts bL.term eL st f2 = .done o := by
       intro fH fL bH bL psH psL e0H eH e0L eL args st o hfn hdistH hdistL hbindH hbindL hEqT h1
@@ -4862,25 +4083,18 @@ private theorem checkModFns_eval_eq (srcMod optMod : AirMod) (wit : Stage1Witnes
       cases hfHb : fH.blks <;> cases hfLb : fL.blks <;> simp only [hfHb, hfLb] at hblks
       all_goals try contradiction
       cases hsh0 : symExecAirTree srcMod fH (cps.map Prod.fst) inl dep (initSymMap fH.params) [] 0 _ _ with
-      | none => rw [hsh0] at hblks; cases hblks
-      | some _ =>
+      | none => rw [hsh0] at hblks; cases hblks | some _ =>
           cases hsl0 : symExecAirTree optMod fL (cps.map Prod.snd) [] dep (initSymMap fL.params) [] 0 _ _ with
-          | none => rw [hsh0, hsl0] at hblks; cases hblks
-          | some _ =>
-              rw [hsh0, hsl0] at hblks; simp only [Bool.and_eq_true, List.all_eq_true] at hblks
-              dsimp only at hEqT
+          | none => rw [hsh0, hsl0] at hblks; cases hblks | some _ =>
+              rw [hsh0, hsl0] at hblks; simp only [Bool.and_eq_true, List.all_eq_true] at hblks; dsimp only at hEqT
               cases htH : symExecAirTree srcMod fH (cps.map Prod.fst) inl dep (initSymMap psH) [] 0 bH.insts bH.term with
-              | none => rw [htH] at hEqT; exact False.elim hEqT
-              | some tH =>
+              | none => rw [htH] at hEqT; exact False.elim hEqT | some tH =>
                   cases htL : symExecAirTree optMod fL (cps.map Prod.snd) [] dep (initSymMap psL) [] 0 bL.insts bL.term with
-                  | none => rw [htH, htL] at hEqT; exact False.elim hEqT
-                  | some tL =>
-                      rw [htH, htL] at hEqT; dsimp only at hEqT
-                      let revMap := cps.map (fun p => (p.2, p.1))
+                  | none => rw [htH, htL] at hEqT; exact False.elim hEqT | some tL =>
+                      rw [htH, htL] at hEqT; dsimp only at hEqT; let revMap := cps.map (fun p => (p.2, p.1))
                       let onCutH : BlockId → List Int64 → AirState → Nat → EvalRes := fun cid as st' f' =>
                         match cps.find? (fun p => p.1 == cid) with
-                        | some (_, cL') => cutOracle optMod fL cL' as st' f'
-                        | none => .timeout
+                        | some (_, cL') => cutOracle optMod fL cL' as st' f' | none => .timeout
                       let onCutL : BlockId → List Int64 → AirState → Nat → EvalRes := fun cid as st' f' =>
                         if (cps.map Prod.snd).contains cid then cutOracle optMod fL cid as st' f' else onCutH cid as st' f'
                       have honHMono : ∀ c as st' o' fa fb, fa ≤ fb → onCutH c as st' fa = .done o' → onCutH c as st' fb = .done o' :=
@@ -4899,9 +4113,7 @@ private theorem checkModFns_eval_eq (srcMod optMod : AirMod) (wit : Stage1Witnes
                         obtain ⟨cL', hcm', hfindC⟩ := pairsBijective_lookup_fst hbij hcm
                         have hcp' := hblks.2 (c, cL') hcm'
                         simp only [checkCutPairRefines, hfb] at hcp'
-                        cases hfbL : findBlk? fL cL' with
-                        | none => simp [hfbL] at hcp'
-                        | some bL' =>
+                        cases hfbL : findBlk? fL cL' with | none => simp [hfbL] at hcp' | some bL' =>
                             simp only [hfbL, Bool.and_eq_true, beq_iff_eq] at hcp'
                             have hlenB : bL'.params.length = as.length := by
                               rw [← hcp'.1.1.1]; have his := envBindList_isSome_iff e1 b.params as
@@ -4918,17 +4130,14 @@ private theorem checkModFns_eval_eq (srcMod optMod : AirMod) (wit : Stage1Witnes
                                   exact (ih f' hlt).2 fH fL c cL' b bL' e1 e1' as st' o' hfn0 (by rw [hrw]; exact hcm') hfb hfbL hbe hev e2 e2' hbe0
                                 exact ⟨0, by simp only [onCutH, hfindC]; exact cutOracle_of_all optMod fL cL' bL' as emptyEnv eL0 st' o' hfbL hbeL0 hall⟩
                       obtain ⟨ft, hft⟩ := hFH o f1 (fun nm as st' o' f' hlt => (ih f' hlt).1 nm as st' o') hCutFwd h1
-                      rw [hEqT] at hft
-                      have hCutRen : ∀ cid as st' f',
+                      rw [hEqT] at hft; have hCutRen : forall cid as st' f',
                           onCutH (match revMap.find? (fun p => p.1 == cid) with | some (_, c') => c' | none => cid) as st' f' =
                           onCutL cid as st' f' := by
                         intro cid as st' f'
                         cases hms : (cps.map Prod.snd).contains cid with
                         | false =>
                             have hnone : revMap.find? (fun p => p.1 == cid) = none := by
-                              cases hf : revMap.find? (fun p => p.1 == cid) with
-                              | none => rfl
-                              | some p =>
+                              cases hf : revMap.find? (fun p => p.1 == cid) with | none => rfl | some p =>
                                   have hm0 := List.mem_of_find?_eq_some hf
                                   have hpe : p.1 = cid := beq_iff_eq.mp (List.find?_some (p := fun (q : BlockId × BlockId) => q.1 == cid) hf)
                                   simp only [revMap, List.mem_map] at hm0
@@ -4954,31 +4163,20 @@ private theorem checkModFns_eval_eq (srcMod optMod : AirMod) (wit : Stage1Witnes
                           simp only [onCutL, hcm, ite_true] at hc
                           exact cutOracle_elim optMod fL c b as e1 e1' st' o' f' hfb hbe hc) hft
     refine ⟨?_, ?_⟩
-    · intro fnName args st o h1
-      simp only [evalAirFn] at h1
-      cases hfH : findFn? srcMod fnName with
+    . intro fnName args st o h1; simp only [evalAirFn] at h1; cases hfH : findFn? srcMod fnName with
       | none =>
-          simp only [hfH] at h1
-          cases hfL : findFn? optMod fnName with
-          | none => exact ⟨0, by simp only [evalAirFn, hfL]; exact h1⟩
-          | some fL =>
+          simp only [hfH] at h1; cases hfL : findFn? optMod fnName with
+          | none => exact (.intro 0 (by simp only [evalAirFn, hfL]; exact h1)) | some fL =>
               obtain ⟨fH, hfH', _⟩ := (checkModFns_find_pair srcMod optMod wit srcMod.funcs optMod.funcs fnName hMod).2 fL hfL
-              change findFn? srcMod fnName = some fH at hfH'
-              rw [hfH] at hfH'; cases hfH'
+              change findFn? srcMod fnName = some fH at hfH'; rw [hfH] at hfH'; cases hfH'
       | some fH =>
           obtain ⟨fL, hfL0, hfn⟩ := (checkModFns_find_pair srcMod optMod wit srcMod.funcs optMod.funcs fnName hMod).1 fH hfH
-          have hfL : findFn? optMod fnName = some fL := hfL0
-          have hfn0 := hfn
+          have hfL : findFn? optMod fnName = some fL := hfL0; have hfn0 := hfn
           simp only [checkFnRefines_eq, Bool.and_eq_true, beq_iff_eq] at hfn
           obtain ⟨⟨⟨⟨⟨⟨⟨_, hplen⟩, hdistH⟩, hdistL⟩, _⟩, _⟩, _⟩, hblks⟩ := hfn
-          cases hfHb : fH.blks with
-          | nil => simp [hfHb] at hblks
-          | cons bH0 _ =>
-              cases hfLb : fL.blks with
-              | nil => simp [hfHb, hfLb] at hblks
-              | cons bL0 _ =>
-                  simp only [hfH, hfHb] at h1
-                  cases hbindH : envBindList emptyEnv fH.params args with
+          cases hfHb : fH.blks with | nil => simp [hfHb] at hblks | cons bH0 _ =>
+              cases hfLb : fL.blks with | nil => simp [hfHb, hfLb] at hblks | cons bL0 _ =>
+                  simp only [hfH, hfHb] at h1; cases hbindH : envBindList emptyEnv fH.params args with
                   | none =>
                       simp only [hbindH] at h1
                       have hne : fL.params.length ≠ args.length := by
@@ -4990,8 +4188,7 @@ private theorem checkModFns_eval_eq (srcMod optMod : AirMod) (wit : Stage1Witnes
                         | some _ => have his := envBindList_isSome_iff emptyEnv fL.params args; rw [hb] at his; exact absurd (beq_iff_eq.mp his.symm) hne
                       exact ⟨0, by simp only [evalAirFn, hfL, hfLb, hbindL]; exact h1⟩
                   | some eH0 =>
-                      simp only [hbindH] at h1
-                      have hlen : fL.params.length = args.length := by
+                      simp only [hbindH] at h1; have hlen : fL.params.length = args.length := by
                         rw [← hplen]; have his := envBindList_isSome_iff emptyEnv fH.params args
                         rw [hbindH] at his; exact beq_iff_eq.mp his.symm
                       cases hbindL : envBindList emptyEnv fL.params args with
@@ -5007,43 +4204,14 @@ private theorem checkModFns_eval_eq (srcMod optMod : AirMod) (wit : Stage1Witnes
                             simp only [hfHb, hfLb] at hblks
                             generalize resolveFnS1Wit wit fH fL = rw at hblks ⊢; rcases rw with ⟨cps, inl, dep⟩; dsimp only at hblks ⊢
                             cases ht1 : symExecAirTree srcMod fH (cps.map Prod.fst) inl dep (initSymMap fH.params) [] 0 bH0.insts bH0.term with
-                            | none => simp [ht1] at hblks
-                            | some t1 =>
+                            | none => simp [ht1] at hblks | some t1 =>
                                 cases ht2 : symExecAirTree optMod fL (cps.map Prod.snd) [] dep (initSymMap fL.params) [] 0 bL0.insts bL0.term with
                                 | none => simp [ht1, ht2] at hblks
                                 | some t2 => simp only [ht1, ht2, Bool.and_eq_true] at hblks; exact symTreeEq_eq _ _ hblks.1
                           obtain ⟨f2, hf2⟩ := hRunBlk fH fL bH0 bL0 fH.params fL.params emptyEnv eH0 emptyEnv eL0 args st o hfn0 hdistH hdistL hbindH hbindL hEqT h1
                           exact ⟨f2, by simp only [evalAirFn, hfL, hfLb, hbindL]; exact hf2⟩
-    · intro fH fL cH cL bH bL e0H eH args st o hfn hmem hbH hbL hbindH h1 e0L eL hbindL
-      have hfn0 := hfn
-      simp only [checkFnRefines_eq, Bool.and_eq_true] at hfn
-      obtain ⟨_, hblks⟩ := hfn
-      have hcp : varsDistinct bH.params = true ∧ varsDistinct bL.params = true ∧
-          (let (cps, inl, dep) := resolveFnS1Wit wit fH fL
-           match symExecAirTree srcMod fH (cps.map Prod.fst) inl dep (initSymMap bH.params) [] 0 bH.insts bH.term,
-                 symExecAirTree optMod fL (cps.map Prod.snd) [] dep (initSymMap bL.params) [] 0 bL.insts bL.term with
-           | some tH, some tL => tH = renameSymTreeCuts (cps.map (fun p => (p.2, p.1))) tL
-           | _, _ => False) := by
-        generalize resolveFnS1Wit wit fH fL = rw at hmem hblks ⊢; rcases rw with ⟨cps, inl, dep⟩
-        cases hfHb : fH.blks <;> cases hfLb : fL.blks <;> simp only [hfHb, hfLb] at hblks
-        all_goals try contradiction
-        cases ht1 : symExecAirTree srcMod fH (cps.map Prod.fst) inl dep (initSymMap fH.params) [] 0 _ _ with
-        | none => rw [ht1] at hblks; cases hblks
-        | some _ =>
-            cases ht2 : symExecAirTree optMod fL (cps.map Prod.snd) [] dep (initSymMap fL.params) [] 0 _ _ with
-            | none => rw [ht1, ht2] at hblks; cases hblks
-            | some _ =>
-                rw [ht1, ht2] at hblks; simp only [Bool.and_eq_true, List.all_eq_true] at hblks
-                have hc := hblks.2 (cH, cL) hmem
-                simp only [checkCutPairRefines, hbH, hbL, Bool.and_eq_true] at hc
-                refine ⟨hc.1.1.2, hc.1.2, ?_⟩
-                dsimp only
-                cases h1' : symExecAirTree srcMod fH (cps.map Prod.fst) inl dep (initSymMap bH.params) [] 0 bH.insts bH.term with
-                | none => rw [h1'] at hc; cases hc.2
-                | some t1 =>
-                    cases h2' : symExecAirTree optMod fL (cps.map Prod.snd) [] dep (initSymMap bL.params) [] 0 bL.insts bL.term with
-                    | none => rw [h1', h2'] at hc; cases hc.2
-                    | some t2 => rw [h1', h2'] at hc; exact symTreeEq_eq _ _ hc.2
+    . intro fH fL cH cL bH bL e0H eH args st o hfn hmem hbH hbL hbindH h1 e0L eL hbindL; have hfn0 := hfn
+      have hcp := hCp fH fL cH cL bH bL hfn hmem hbH hbL
       exact hRunBlk fH fL bH bL bH.params bL.params e0H eH e0L eL args st o hfn0 hcp.1 hcp.2.1 hbindH hbindL hcp.2.2 h1
   -- Prove backward simulation (`optMod -> srcMod`) by strong induction on `f2` (exact mirror!):
   have hBwdAll : ∀ f2,
@@ -5067,8 +4235,7 @@ private theorem checkModFns_eval_eq (srcMod optMod : AirMod) (wit : Stage1Witnes
         (let (cps, inl, dep) := resolveFnS1Wit wit fH fL
          match symExecAirTree srcMod fH (cps.map Prod.fst) inl dep (initSymMap psH) [] 0 bH.insts bH.term,
                symExecAirTree optMod fL (cps.map Prod.snd) [] dep (initSymMap psL) [] 0 bL.insts bL.term with
-         | some tH, some tL => tH = renameSymTreeCuts (cps.map (fun p => (p.2, p.1))) tL
-         | _, _ => False) →
+         | some tH, some tL => tH = renameSymTreeCuts (cps.map (fun p => (p.2, p.1))) tL | _, _ => False) ->
         evalAirInsts optMod fL bL.insts bL.term eL st f2 = .done o →
         ∃ f1, evalAirInsts srcMod fH bH.insts bH.term eH st f1 = .done o := by
       intro fH fL bH bL psH psL e0H eH e0L eL args st o hfn hdistH hdistL hbindH hbindL hEqT h2
@@ -5080,26 +4247,19 @@ private theorem checkModFns_eval_eq (srcMod optMod : AirMod) (wit : Stage1Witnes
       cases hfHb : fH.blks <;> cases hfLb : fL.blks <;> simp only [hfHb, hfLb] at hblks
       all_goals try contradiction
       cases hsh0 : symExecAirTree srcMod fH (cps.map Prod.fst) inl dep (initSymMap fH.params) [] 0 _ _ with
-      | none => rw [hsh0] at hblks; cases hblks
-      | some _ =>
+      | none => rw [hsh0] at hblks; cases hblks | some _ =>
           cases hsl0 : symExecAirTree optMod fL (cps.map Prod.snd) [] dep (initSymMap fL.params) [] 0 _ _ with
-          | none => rw [hsh0, hsl0] at hblks; cases hblks
-          | some _ =>
-              rw [hsh0, hsl0] at hblks; simp only [Bool.and_eq_true, List.all_eq_true] at hblks
-              dsimp only at hEqT
+          | none => rw [hsh0, hsl0] at hblks; cases hblks | some _ =>
+              rw [hsh0, hsl0] at hblks; simp only [Bool.and_eq_true, List.all_eq_true] at hblks; dsimp only at hEqT
               cases htH : symExecAirTree srcMod fH (cps.map Prod.fst) inl dep (initSymMap psH) [] 0 bH.insts bH.term with
-              | none => rw [htH] at hEqT; exact False.elim hEqT
-              | some tH =>
+              | none => rw [htH] at hEqT; exact False.elim hEqT | some tH =>
                   cases htL : symExecAirTree optMod fL (cps.map Prod.snd) [] dep (initSymMap psL) [] 0 bL.insts bL.term with
-                  | none => rw [htH, htL] at hEqT; exact False.elim hEqT
-                  | some tL =>
-                      rw [htH, htL] at hEqT; dsimp only at hEqT
-                      let revMap := cps.map (fun p => (p.2, p.1))
+                  | none => rw [htH, htL] at hEqT; exact False.elim hEqT | some tL =>
+                      rw [htH, htL] at hEqT; dsimp only at hEqT; let revMap := cps.map (fun p => (p.2, p.1))
                       let onCutH : BlockId → List Int64 → AirState → Nat → EvalRes := cutOracle srcMod fH
                       let onCutL : BlockId → List Int64 → AirState → Nat → EvalRes := fun cid as st' f' =>
                         match revMap.find? (fun p => p.1 == cid) with
-                        | some (_, cH') => cutOracle srcMod fH cH' as st' f'
-                        | none => cutOracle srcMod fH cid as st' f'
+                        | some (_, cH') => cutOracle srcMod fH cH' as st' f' | none => cutOracle srcMod fH cid as st' f'
                       have honHMono : ∀ c as st' o' fa fb, fa ≤ fb → onCutH c as st' fa = .done o' → onCutH c as st' fb = .done o' :=
                         fun _ _ _ _ _ _ _ h => h
                       have honLMono : ∀ c as st' o' fa fb, fa ≤ fb → onCutL c as st' fa = .done o' → onCutL c as st' fb = .done o' :=
@@ -5116,9 +4276,7 @@ private theorem checkModFns_eval_eq (srcMod optMod : AirMod) (wit : Stage1Witnes
                         obtain ⟨cH', hcm', hfindR⟩ := pairsBijective_lookup_snd hbij hcm
                         have hcp' := hblks.2 (cH', c) hcm'
                         simp only [checkCutPairRefines, hfb] at hcp'
-                        cases hfbH : findBlk? fH cH' with
-                        | none => simp [hfbH] at hcp'
-                        | some bH' =>
+                        cases hfbH : findBlk? fH cH' with | none => simp [hfbH] at hcp' | some bH' =>
                             simp only [hfbH, Bool.and_eq_true, beq_iff_eq] at hcp'
                             have hlenB : bH'.params.length = as.length := by
                               rw [hcp'.1.1.1]; have his := envBindList_isSome_iff e1 b.params as
@@ -5148,31 +4306,20 @@ private theorem checkModFns_eval_eq (srcMod optMod : AirMod) (wit : Stage1Witnes
                       exact hBH o ft (fun nm as st' o' f' _ h => ⟨f', h⟩)
                         (fun c b as e1 e1' st' o' f' _ hfb hbe _ hc => cutOracle_elim srcMod fH c b as e1 e1' st' o' f' hfb hbe hc) hft
     refine ⟨?_, ?_⟩
-    · intro fnName args st o h2
-      simp only [evalAirFn] at h2
-      cases hfL : findFn? optMod fnName with
+    . intro fnName args st o h2; simp only [evalAirFn] at h2; cases hfL : findFn? optMod fnName with
       | none =>
-          simp only [hfL] at h2
-          cases hfH : findFn? srcMod fnName with
-          | none => exact ⟨0, by simp only [evalAirFn, hfH]; exact h2⟩
-          | some fH =>
+          simp only [hfL] at h2; cases hfH : findFn? srcMod fnName with
+          | none => exact (.intro 0 (by simp only [evalAirFn, hfH]; exact h2)) | some fH =>
               obtain ⟨fL, hfL', _⟩ := (checkModFns_find_pair srcMod optMod wit srcMod.funcs optMod.funcs fnName hMod).1 fH hfH
-              change findFn? optMod fnName = some fL at hfL'
-              rw [hfL] at hfL'; cases hfL'
+              change findFn? optMod fnName = some fL at hfL'; rw [hfL] at hfL'; cases hfL'
       | some fL =>
           obtain ⟨fH, hfH0, hfn⟩ := (checkModFns_find_pair srcMod optMod wit srcMod.funcs optMod.funcs fnName hMod).2 fL hfL
-          have hfH : findFn? srcMod fnName = some fH := hfH0
-          have hfn0 := hfn
+          have hfH : findFn? srcMod fnName = some fH := hfH0; have hfn0 := hfn
           simp only [checkFnRefines_eq, Bool.and_eq_true, beq_iff_eq] at hfn
           obtain ⟨⟨⟨⟨⟨⟨⟨_, hplen⟩, hdistH⟩, hdistL⟩, _⟩, _⟩, _⟩, hblks⟩ := hfn
-          cases hfHb : fH.blks with
-          | nil => simp [hfHb] at hblks
-          | cons bH0 _ =>
-              cases hfLb : fL.blks with
-              | nil => simp [hfHb, hfLb] at hblks
-              | cons bL0 _ =>
-                  simp only [hfL, hfLb] at h2
-                  cases hbindL : envBindList emptyEnv fL.params args with
+          cases hfHb : fH.blks with | nil => simp [hfHb] at hblks | cons bH0 _ =>
+              cases hfLb : fL.blks with | nil => simp [hfHb, hfLb] at hblks | cons bL0 _ =>
+                  simp only [hfL, hfLb] at h2; cases hbindL : envBindList emptyEnv fL.params args with
                   | none =>
                       simp only [hbindL] at h2
                       have hne : fH.params.length ≠ args.length := by
@@ -5184,8 +4331,7 @@ private theorem checkModFns_eval_eq (srcMod optMod : AirMod) (wit : Stage1Witnes
                         | some _ => have his := envBindList_isSome_iff emptyEnv fH.params args; rw [hb] at his; exact absurd (beq_iff_eq.mp his.symm) hne
                       exact ⟨0, by simp only [evalAirFn, hfH, hfHb, hbindH]; exact h2⟩
                   | some eL0 =>
-                      simp only [hbindL] at h2
-                      have hlen : fH.params.length = args.length := by
+                      simp only [hbindL] at h2; have hlen : fH.params.length = args.length := by
                         rw [hplen]; have his := envBindList_isSome_iff emptyEnv fL.params args
                         rw [hbindL] at his; exact beq_iff_eq.mp his.symm
                       cases hbindH : envBindList emptyEnv fH.params args with
@@ -5201,43 +4347,14 @@ private theorem checkModFns_eval_eq (srcMod optMod : AirMod) (wit : Stage1Witnes
                             simp only [hfHb, hfLb] at hblks
                             generalize resolveFnS1Wit wit fH fL = rw at hblks ⊢; rcases rw with ⟨cps, inl, dep⟩; dsimp only at hblks ⊢
                             cases ht1 : symExecAirTree srcMod fH (cps.map Prod.fst) inl dep (initSymMap fH.params) [] 0 bH0.insts bH0.term with
-                            | none => simp [ht1] at hblks
-                            | some t1 =>
+                            | none => simp [ht1] at hblks | some t1 =>
                                 cases ht2 : symExecAirTree optMod fL (cps.map Prod.snd) [] dep (initSymMap fL.params) [] 0 bL0.insts bL0.term with
                                 | none => simp [ht1, ht2] at hblks
                                 | some t2 => simp only [ht1, ht2, Bool.and_eq_true] at hblks; exact symTreeEq_eq _ _ hblks.1
                           obtain ⟨f1, hf1⟩ := hRunBlkB fH fL bH0 bL0 fH.params fL.params emptyEnv eH0 emptyEnv eL0 args st o hfn0 hdistH hdistL hbindH hbindL hEqT h2
                           exact ⟨f1, by simp only [evalAirFn, hfH, hfHb, hbindH]; exact hf1⟩
-    · intro fH fL cH cL bH bL e0L eL args st o hfn hmem hbH hbL hbindL h2 e0H eH hbindH
-      have hfn0 := hfn
-      simp only [checkFnRefines_eq, Bool.and_eq_true] at hfn
-      obtain ⟨_, hblks⟩ := hfn
-      have hcp : varsDistinct bH.params = true ∧ varsDistinct bL.params = true ∧
-          (let (cps, inl, dep) := resolveFnS1Wit wit fH fL
-           match symExecAirTree srcMod fH (cps.map Prod.fst) inl dep (initSymMap bH.params) [] 0 bH.insts bH.term,
-                 symExecAirTree optMod fL (cps.map Prod.snd) [] dep (initSymMap bL.params) [] 0 bL.insts bL.term with
-           | some tH, some tL => tH = renameSymTreeCuts (cps.map (fun p => (p.2, p.1))) tL
-           | _, _ => False) := by
-        generalize resolveFnS1Wit wit fH fL = rw at hmem hblks ⊢; rcases rw with ⟨cps, inl, dep⟩
-        cases hfHb : fH.blks <;> cases hfLb : fL.blks <;> simp only [hfHb, hfLb] at hblks
-        all_goals try contradiction
-        cases ht1 : symExecAirTree srcMod fH (cps.map Prod.fst) inl dep (initSymMap fH.params) [] 0 _ _ with
-        | none => rw [ht1] at hblks; cases hblks
-        | some _ =>
-            cases ht2 : symExecAirTree optMod fL (cps.map Prod.snd) [] dep (initSymMap fL.params) [] 0 _ _ with
-            | none => rw [ht1, ht2] at hblks; cases hblks
-            | some _ =>
-                rw [ht1, ht2] at hblks; simp only [Bool.and_eq_true, List.all_eq_true] at hblks
-                have hc := hblks.2 (cH, cL) hmem
-                simp only [checkCutPairRefines, hbH, hbL, Bool.and_eq_true] at hc
-                refine ⟨hc.1.1.2, hc.1.2, ?_⟩
-                dsimp only
-                cases h1' : symExecAirTree srcMod fH (cps.map Prod.fst) inl dep (initSymMap bH.params) [] 0 bH.insts bH.term with
-                | none => rw [h1'] at hc; cases hc.2
-                | some t1 =>
-                    cases h2' : symExecAirTree optMod fL (cps.map Prod.snd) [] dep (initSymMap bL.params) [] 0 bL.insts bL.term with
-                    | none => rw [h1', h2'] at hc; cases hc.2
-                    | some t2 => rw [h1', h2'] at hc; exact symTreeEq_eq _ _ hc.2
+    . intro fH fL cH cL bH bL e0L eL args st o hfn hmem hbH hbL hbindL h2 e0H eH hbindH; have hfn0 := hfn
+      have hcp := hCp fH fL cH cL bH bL hfn hmem hbH hbL
       exact hRunBlkB fH fL bH bL bH.params bL.params e0H eH e0L eL args st o hfn0 hcp.1 hcp.2.1 hbindH hbindL hcp.2.2 h2
   intro fnName args st o
   exact ⟨fun ⟨f1, h1⟩ => (hFwdAll f1).1 fnName args st o h1,
@@ -5253,845 +4370,133 @@ private theorem low3Facts_of_low3Args (fixPs : List Nat) (args : List Int64) (h 
     Low3FactsHold (fun i => args[i]?) (fun _ => none) (fixPs.map SymExpr.slot) ∧
     (∀ e, e ∈ fixPs.map SymExpr.slot → FreshEffs 0 e) := by
   constructor
-  · intro e he
-    rw [List.mem_map] at he
+  . intro e he; rw [List.mem_map] at he
     obtain ⟨i, hi, rfl⟩ := he
     obtain ⟨v, hv, h0⟩ := h i hi
     exact ⟨v, by simp [evalSym, hv], h0⟩
-  · intro e he
-    rw [List.mem_map] at he
+  . intro e he; rw [List.mem_map] at he
     obtain ⟨_, _, rfl⟩ := he; trivial
 
-private theorem checkStage1WithWorkers_eval_eq (srcMod optMod : AirMod) (wit : Stage1Witness)
-    (hW : checkStage1WithWorkersFast srcMod optMod (buildAirFnMap srcMod.funcs) (buildAirFnMap optMod.funcs)
-      (TvStrMap.ofList (wit.fnWits.reverse.map (fun w => (w.fnName, w)))) wit.fxWorkers = true) :
-    ∀ (fnName : String) (args : List Int64) (st : AirState) (o : Obs),
-      (∃ f, findFn? srcMod fnName = some f) →
-      ((∃ f1, evalAirFn srcMod fnName args st f1 = .done o) ↔
-       (∃ f2, evalAirFn optMod fnName args st f2 = .done o)) := by
-  let witMap := TvStrMap.ofList (wit.fnWits.reverse.map (fun w => (w.fnName, w)))
-  let wMap := buildFxWorkerMap wit.fxWorkers
-  have hParts : (∀ fH, fH ∈ srcMod.funcs →
-      ∃ fL, findFn? optMod fH.name = some fL ∧
-        checkFnRefinesWFast srcMod optMod (buildAirFnMap srcMod.funcs) (buildAirFnMap optMod.funcs) witMap wMap fH fL = true) ∧
-    (∀ w, w ∈ wit.fxWorkers →
-      findFn? srcMod w.workerName = none ∧
-      ∃ fH fL, findFn? srcMod w.ownerName = some fH ∧ findFn? optMod w.workerName = some fL ∧
-        checkFxWorkerRefinesFast srcMod optMod (buildAirFnMap srcMod.funcs) (buildAirFnMap optMod.funcs) witMap wMap w fH fL = true) ∧
-    (∀ fL, fL ∈ optMod.funcs →
-      (findFn? srcMod fL.name).isSome = true ∨ (wit.fxWorkers.find? (fun w => w.workerName == fL.name)).isSome = true) := by
-    simp only [checkStage1WithWorkersFast, Bool.and_eq_true, List.all_eq_true] at hW
-    obtain ⟨⟨⟨_, hSrcAll⟩, hWrkAll⟩, hOptAll⟩ := hW
-    refine ⟨?_, ?_, ?_⟩
-    · intro fH hm
-      have h1 := hSrcAll fH hm
-      rw [buildAirFnMap_find?] at h1
-      cases hfL : optMod.funcs.find? (fun f => f.name == fH.name) with
-      | none => simp [hfL] at h1
-      | some fL => simp only [hfL] at h1; exact ⟨fL, hfL, h1⟩
-    · intro w hm
-      have h1 := hWrkAll w hm
-      simp only [buildAirFnMap_find?] at h1
-      have hnone : findFn? srcMod w.workerName = none := by
-        cases hf : findFn? srcMod w.workerName with
-        | none => rfl
-        | some _ => change srcMod.funcs.find? (fun f => f.name == w.workerName) = some _ at hf; simp [hf] at h1
-      cases hfH : srcMod.funcs.find? (fun f => f.name == w.ownerName) with
-      | none => simp [hfH] at h1
-      | some fH =>
-          cases hfL : optMod.funcs.find? (fun f => f.name == w.workerName) with
-          | none => simp [hfH, hfL] at h1
-          | some fL => simp only [hfH, hfL] at h1; exact ⟨hnone, fH, fL, hfH, hfL, h1.2⟩
-    · intro fL hm
-      have h1 := hOptAll fL hm
-      simp only [buildAirFnMap_find?, buildFxWorkerMap_find?, Bool.or_eq_true] at h1
-      exact h1
-  obtain ⟨hSrcAll, hWrkAll, hOptAll⟩ := hParts
-  have hFindSrcPair : ∀ nm fH, findFn? srcMod nm = some fH →
-      ∃ fL, findFn? optMod nm = some fL ∧
-        checkFnRefinesWFast srcMod optMod (buildAirFnMap srcMod.funcs) (buildAirFnMap optMod.funcs) witMap wMap fH fL = true := by
-    intro nm fH hfH
-    have hm := List.mem_of_find?_eq_some hfH
-    have hnm : fH.name = nm := beq_iff_eq.mp (List.find?_some (p := fun (f : AirFn) => f.name == nm) hfH)
-    subst hnm; exact hSrcAll fH hm
-  have hFindNonWrk : ∀ nm, wit.fxWorkers.find? (fun w => w.workerName == nm) = none →
-      findFn? srcMod nm = none → findFn? optMod nm = none := by
-    intro nm hnw hns
-    cases hfL : findFn? optMod nm with
-    | none => rfl
-    | some fL =>
-        have hm := List.mem_of_find?_eq_some hfL
-        have hnm : fL.name = nm := beq_iff_eq.mp (List.find?_some (p := fun (f : AirFn) => f.name == nm) hfL)
-        subst hnm
-        rcases hOptAll fL hm with hs | hw
-        · rw [hns] at hs; cases hs
-        · rw [hnw] at hw; cases hw
-  -- Forward strong induction on `f1`
-  have hFwdW : ∀ f1,
-      (∀ nm args st o, wit.fxWorkers.find? (fun w => w.workerName == nm) = none →
-        evalAirFn srcMod nm args st f1 = .done o → ∃ f2, evalAirFn optMod nm args st f2 = .done o) ∧
-      (∀ w args st o, wit.fxWorkers.find? (fun x => x.workerName == w.workerName) = some w →
-        Low3Args w.fixParams args →
-        evalAirFn srcMod w.ownerName args st f1 = .done o → ∃ f2, evalAirFn optMod w.workerName args st f2 = .done o) ∧
-      (∀ fH fL cH cL bH bL e0H eH args st o,
-        checkFnRefinesWFast srcMod optMod (buildAirFnMap srcMod.funcs) (buildAirFnMap optMod.funcs) witMap wMap fH fL = true →
-        (cH, cL) ∈ (resolveFnS1WitFast witMap fH fL).1 →
-        findBlk? fH cH = some bH → findBlk? fL cL = some bL →
-        envBindList e0H bH.params args = some eH →
-        evalAirInsts srcMod fH bH.insts bH.term eH st f1 = .done o →
-        ∀ e0L eL, envBindList e0L bL.params args = some eL →
-        ∃ f2, evalAirInsts optMod fL bL.insts bL.term eL st f2 = .done o) := by
-    intro f1
-    refine Nat.strongRecOn f1 ?_
-    intro f1 ih
-    let srcCallOr : String → List Int64 → AirState → Nat → EvalRes := fun nm as st' _ =>
-      letI := Classical.propDecidable
-      if h : ∃ o', ∃ f', f' < f1 ∧ evalAirFn srcMod nm as st' f' = .done o'
-      then .done (Classical.choose h) else .timeout
-    have hSrcOr_of : ∀ nm as st' o' f', f' < f1 → evalAirFn srcMod nm as st' f' = .done o' →
-        srcCallOr nm as st' 0 = .done o' := by
-      intro nm as st' o' f' hlt hev
-      have hex : ∃ o2, ∃ f2, f2 < f1 ∧ evalAirFn srcMod nm as st' f2 = .done o2 := ⟨o', f', hlt, hev⟩
-      simp only [srcCallOr]
-      split
-      · rename_i h; obtain ⟨f2, _, hf2⟩ := Classical.choose_spec h
-        exact congrArg EvalRes.done (evalAirFn_det_local srcMod nm as st' _ o' f2 f' hf2 hev)
-      · rename_i h; exact absurd hex h
-    have hSrcOr_elim : ∀ nm as st' o' f, srcCallOr nm as st' f = .done o' →
-        ∃ f', f' < f1 ∧ evalAirFn srcMod nm as st' f' = .done o' := by
-      intro nm as st' o' f h
-      simp only [srcCallOr] at h
-      split at h
-      · rename_i hex; simp only [EvalRes.done.injEq] at h; subst h; exact Classical.choose_spec hex
+private def SymTreeCallsIn (P : String -> Prop) : SymTree -> Prop
+  | .ret _ => True
+  | .trap _ => True
+  | .jmp _ _ => True
+  | .tailcall c _ => P c
+  | .eff e next => (match e with | .call c _ => P c | _ => True) /\ SymTreeCallsIn P next
+  | .branch _ t f => SymTreeCallsIn P t /\ SymTreeCallsIn P f
+  | .letJoin l c => SymTreeCallsIn P l /\ SymTreeCallsIn P c
+
+private theorem symTreeCallsIn_normIte {P : String -> Prop} (c : SymExpr) {t f : SymTree}
+    (ht : SymTreeCallsIn P t) (hf : SymTreeCallsIn P f) :
+    SymTreeCallsIn P (normIte c t f) := by
+  unfold normIte
+  split
+  . split <;> assumption
+  all_goals first
+    | (split <;> first | exact (.intro hf ht) | exact (.intro ht hf))
+    | exact (.intro hf ht)
+    | exact (.intro ht hf)
+
+private theorem symExecAirRoArm_calls_in {P : String -> Prop} (m : NatMap SymExpr) (facts : List SymExpr)
+    (nextEff : Nat) (retVar : VarId) (insts : List AirInst) (arm : SymTree)
+    (h : symExecAirRoArm m facts nextEff retVar insts = some arm) :
+    SymTreeCallsIn P arm := by
+  induction insts generalizing m nextEff arm with
+  | nil =>
+      dsimp only [symExecAirRoArm] at h; cases hf : m.find? retVar with
+      | none => rw [hf] at h; cases h | some _ => rw [hf] at h; cases h; trivial
+  | cons ins rest ih =>
+      dsimp only [symExecAirRoArm] at h; cases hop : ins.op <;> rw [hop] at h <;> dsimp only at h; all_goals try cases h
+      . exact ih _ _ _ h
+      . exact ih _ _ _ h
+      . cases hf : m.find? _ <;> rw [hf] at h
+        . cases h
+        . exact ih _ _ _ h
+      . cases hf1 : m.find? _ <;> rw [hf1] at h
+        . cases h
+        . cases hf2 : m.find? _ <;> rw [hf2] at h
+          . cases h
+          . exact ih _ _ _ h
+      . cases hf : m.find? _ <;> rw [hf] at h
+        . cases h
+        . exact ih _ _ _ h
+      . cases hf1 : m.find? _ <;> rw [hf1] at h
+        . cases h
+        . cases hf2 : m.find? _ <;> rw [hf2] at h
+          . cases h
+          . cases hf3 : m.find? _ <;> rw [hf3] at h
+            . cases h
+            . exact ih _ _ _ h
+      . cases hf : m.find? _ <;> rw [hf] at h
+        . cases h
+        . dsimp only at h; cases hr : symExecAirRoArm _ _ _ _ _ <;> rw [hr] at h
+          . cases h
+          . cases h; exact (.intro trivial (ih _ _ _ hr))
+      . cases hf1 : m.find? _ <;> rw [hf1] at h
+        . cases h
+        . cases hf2 : m.find? _ <;> rw [hf2] at h
+          . cases h
+          . dsimp only at h; cases hr : symExecAirRoArm _ _ _ _ _ <;> rw [hr] at h
+            . cases h
+            . cases h; exact (.intro trivial (ih _ _ _ hr))
+      . cases hf1 : m.find? _ <;> rw [hf1] at h
+        . cases h
+        . cases hf2 : m.find? _ <;> rw [hf2] at h
+          . cases h
+          . dsimp only at h; split at h
+            . split at h
+              . cases hr : symExecAirRoArm _ _ _ _ _ <;> rw [hr] at h
+                . cases h
+                . cases h; exact (.intro trivial (ih _ _ _ hr))
+              . cases h
+            . cases h
+      . exact ih _ _ _ h
+
+private theorem findAirRoJoin_calls_in {P : String -> Prop} {fn : AirFn}
+    {cuts : List BlockId} {m : NatMap SymExpr} {facts : List SymExpr} {nextEff : Nat}
+    {ec : SymExpr} {tb fb : BlockId} {bt bf jBlk : AirBlk} {tArgs fArgs : List VarId}
+    {jp : VarId} {armT armF : SymTree}
+    (hbt : Membership.mem fn.blks bt) (hbf : Membership.mem fn.blks bf)
+    (h : findAirRoJoin (buildAirBlkMap fn.blks) cuts m facts nextEff ec tb fb bt bf tArgs fArgs =
+      some (jBlk, jp, armT, armF)) :
+    SymTreeCallsIn P armT /\ SymTreeCallsIn P armF /\ Membership.mem fn.blks jBlk := by
+  unfold findAirRoJoin at h
+  split at h
+  . cases h
+  . split at h
+    . split at h
+      . rename_i j1 rt j2 rf; split at h
+        . split at h
+          . rename_i jb hj; split at h
+            . rename_i p; split at h
+              . rename_i a1 a2 ha1 ha2; cases h; rw [buildAirBlkMap_find?] at hj
+                exact .intro (symExecAirRoArm_calls_in _ _ _ _ _ _ ha1)
+                  (.intro (symExecAirRoArm_calls_in _ _ _ _ _ _ ha2)
+                  (List.mem_of_find?_eq_some hj))
+              . cases h
+            . cases h
+          . cases h
+        . cases h
       · cases h
-    have hRegF : ∀ nm as st' o' f, wit.fxWorkers.find? (fun w => w.workerName == nm) = none →
-        srcCallOr nm as st' f = .done o' → ∃ f2, evalAirFn optMod nm as st' f2 = .done o' := by
-      intro nm as st' o' f hnw h
-      obtain ⟨f', hlt, hev⟩ := hSrcOr_elim nm as st' o' f h
-      exact (ih f' hlt).1 nm as st' o' hnw hev
-    have hWrkF : ∀ w as st' o' f, wit.fxWorkers.find? (fun x => x.workerName == w.workerName) = some w →
-        Low3Args w.fixParams as →
-        srcCallOr w.ownerName as st' f = .done o' → ∃ f2, evalAirFn optMod w.workerName as st' f2 = .done o' := by
-      intro w as st' o' f hfw hlow h
-      obtain ⟨f', hlt, hev⟩ := hSrcOr_elim w.ownerName as st' o' f h
-      exact (ih f' hlt).2.1 w as st' o' hfw hlow hev
-    have hRunBlkW : ∀ (fH fL : AirFn) (bH bL : AirBlk) (psH psL : List VarId) (e0H eH e0L eL : AirEnv) (args : List Int64) (st : AirState) (o : Obs),
-        checkFnRefinesWFast srcMod optMod (buildAirFnMap srcMod.funcs) (buildAirFnMap optMod.funcs) witMap wMap fH fL = true →
-        varsDistinct psH = true → varsDistinct psL = true →
-        envBindList e0H psH args = some eH → envBindList e0L psL args = some eL →
-        (let (cps, inl, dep) := resolveFnS1WitFast witMap fH fL
-         match symExecAirTree srcMod fH (cps.map Prod.fst) inl dep (initSymMap psH) [] 0 bH.insts bH.term,
-               symExecAirTree optMod fL (cps.map Prod.snd) [] dep (initSymMap psL) [] 0 bL.insts bL.term with
-         | some tH, some tL =>
-             match normFxWorkerCalls wMap 0 [] tL with
-             | some tL1 => symTreeEqModBypass srcMod (buildAirFnMap srcMod.funcs) psH.length 0 [] tH (renameSymTreeCuts (cps.map (fun p => (p.2, p.1))) tL1) = true
-             | none => False
-         | _, _ => False) →
-        evalAirInsts srcMod fH bH.insts bH.term eH st f1 = .done o →
-        ∃ f2, evalAirInsts optMod fL bL.insts bL.term eL st f2 = .done o := by
-      intro fH fL bH bL psH psL e0H eH e0L eL args st o hfn hdistH hdistL hbindH hbindL hRel h1
-      have hfn0 := hfn
-      simp only [checkFnRefinesWFast, Bool.and_eq_true] at hfn
-      obtain ⟨⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, _⟩, hbij⟩, _⟩, _⟩, hblks⟩ := hfn
-      generalize hrw : resolveFnS1WitFast witMap fH fL = rw at hbij hblks hRel
-      rcases rw with ⟨cps, inl, dep⟩
-      cases hfHb : fH.blks <;> cases hfLb : fL.blks <;> simp only [hfHb, hfLb] at hblks
-      all_goals try contradiction
-      rw [← hfHb, ← hfLb] at hblks
-      cases hsh0 : symExecAirTreeFast srcMod fH (buildAirFnMap srcMod.funcs) (buildAirBlkMap fH.blks) (cps.map Prod.fst) inl dep (initSymMap fH.params) [] 0 _ _ with
-      | none => rw [hsh0] at hblks; cases hblks
-      | some _ =>
-          cases hsl0 : symExecAirTreeFast optMod fL (buildAirFnMap optMod.funcs) (buildAirBlkMap fL.blks) (cps.map Prod.snd) [] dep (initSymMap fL.params) [] 0 _ _ with
-          | none => rw [hsh0, hsl0] at hblks; cases hblks
-          | some _ =>
-              rw [hsh0, hsl0] at hblks; dsimp only at hblks
-              cases hn0 : normFxWorkerCalls wMap 0 [] _ with
-              | none => rw [hn0] at hblks; cases hblks
-              | some _ =>
-                  rw [hn0] at hblks; simp only [Bool.and_eq_true, List.all_eq_true] at hblks
-                  dsimp only at hRel
-                  cases htH : symExecAirTree srcMod fH (cps.map Prod.fst) inl dep (initSymMap psH) [] 0 bH.insts bH.term with
-                  | none => rw [htH] at hRel; exact False.elim hRel
-                  | some tH =>
-                      cases htL : symExecAirTree optMod fL (cps.map Prod.snd) [] dep (initSymMap psL) [] 0 bL.insts bL.term with
-                      | none => rw [htH, htL] at hRel; exact False.elim hRel
-                      | some tL =>
-                          rw [htH, htL] at hRel; dsimp only at hRel
-                          cases hntL : normFxWorkerCalls wMap 0 [] tL with
-                          | none => rw [hntL] at hRel; exact False.elim hRel
-                          | some tL1 =>
-                              rw [hntL] at hRel; dsimp only at hRel
-                              let revMap := cps.map (fun p => (p.2, p.1))
-                              let onCutH : BlockId → List Int64 → AirState → Nat → EvalRes := fun cid as st' f' =>
-                                match cps.find? (fun p => p.1 == cid) with
-                                | some (_, cL') => cutOracle optMod fL cL' as st' f'
-                                | none => .timeout
-                              let onCutL : BlockId → List Int64 → AirState → Nat → EvalRes := fun cid as st' f' =>
-                                if (cps.map Prod.snd).contains cid then cutOracle optMod fL cid as st' f' else onCutH cid as st' f'
-                              have honHMono : ∀ c as st' o' fa fb, fa ≤ fb → onCutH c as st' fa = .done o' → onCutH c as st' fb = .done o' := fun _ _ _ _ _ _ _ h => h
-                              have honLMono : ∀ c as st' o' fa fb, fa ≤ fb → onCutL c as st' fa = .done o' → onCutL c as st' fb = .done o' := fun _ _ _ _ _ _ _ h => h
-                              obtain ⟨hSndH, _⟩ := symExecAirTree_sound srcMod dep fH (cps.map Prod.fst) inl
-                                (initSymMap psH) [] 0 bH.insts bH.term tH (fun i => args[i]?) (fun _ => none) eH st
-                                (initSymMap_agrees_any e0H psH args eH hdistH hbindH) (initSymMap_fresh psH)
-                                (fun _ hm => by cases hm) (fun _ hm => by cases hm) htH
-                              obtain ⟨hFH, _⟩ := hSndH srcCallOr onCutH (fun _ _ _ _ _ _ _ h => h) honHMono
-                              have hCutFwd : ∀ c b as e1 e1' st' o' f', (cps.map Prod.fst).contains c = true → findBlk? fH c = some b →
-                                  envBindList e1 b.params as = some e1' → f' < f1 →
-                                  evalAirInsts srcMod fH b.insts b.term e1' st' f' = .done o' → ∃ f2, onCutH c as st' f2 = .done o' := by
-                                intro c b as e1 e1' st' o' f' hcm hfb hbe hlt hev
-                                obtain ⟨cL', hcm', hfindC⟩ := pairsBijective_lookup_fst hbij hcm
-                                have hcp' := hblks.2 (c, cL') hcm'
-                                change fH.blks.find? (fun b0 => b0.blkId == c) = some b at hfb
-                                simp only [checkCutPairRefinesWFast, buildAirBlkMap_find?, hfb] at hcp'
-                                cases hfbL : findBlk? fL cL' with
-                                | none => change fL.blks.find? (fun b => b.blkId == cL') = none at hfbL; simp [hfbL] at hcp'
-                                | some bL' =>
-                                    change fL.blks.find? (fun b => b.blkId == cL') = some bL' at hfbL
-                                    simp only [hfbL, Bool.and_eq_true, beq_iff_eq] at hcp'
-                                    have hlenB : bL'.params.length = as.length := by
-                                      rw [← hcp'.1.1.1]; have his := envBindList_isSome_iff e1 b.params as
-                                      rw [hbe] at his; exact beq_iff_eq.mp his.symm
-                                    cases hbeL0 : envBindList emptyEnv bL'.params as with
-                                    | none => have his := envBindList_isSome_iff emptyEnv bL'.params as; rw [hbeL0, hlenB] at his; simp at his
-                                    | some eL0 =>
-                                        have hall : ∀ b0 e2 e2', findBlk? fL cL' = some b0 → envBindList e2 b0.params as = some e2' →
-                                            ∃ f2, evalAirInsts optMod fL b0.insts b0.term e2' st' f2 = .done o' := by
-                                          intro b0 e2 e2' hfb0 hbe0
-                                          change fL.blks.find? (fun b => b.blkId == cL') = some b0 at hfb0
-                                          rw [hfbL] at hfb0; cases hfb0
-                                          exact (ih f' hlt).2.2 fH fL c cL' b bL' e1 e1' as st' o' hfn0 (by rw [hrw]; exact hcm') hfb hfbL hbe hev e2 e2' hbe0
-                                        exact ⟨0, by simp only [onCutH, hfindC]; exact cutOracle_of_all optMod fL cL' bL' as emptyEnv eL0 st' o' hfbL hbeL0 hall⟩
-                              obtain ⟨ft1, hft1⟩ := hFH o f1 (fun nm as st' o' f' hlt hev => ⟨0, hSrcOr_of nm as st' o' f' hlt hev⟩) hCutFwd h1
-                              have hlenA : args.length = psH.length := by
-                                have his := envBindList_isSome_iff e0H psH args; rw [hbindH] at his; exact (beq_iff_eq.mp his.symm).symm
-                              obtain ⟨ft2, hft2⟩ := evalSymTree_symTreeEqModBypass_dir srcMod true srcCallOr onCutH
-                                (fun _ _ _ _ _ _ _ h => h) honHMono
-                                (fun nm as st' o' f h => let ⟨f', _, hev⟩ := hSrcOr_elim nm as st' o' f h; ⟨f', hev⟩)
-                                (fun h => by cases h) psH.length tH (renameSymTreeCuts revMap tL1)
-                                (fun i => args[i]?) [] st o ft1
-                                (slots_def_of_len args psH.length hlenA) (fun _ hm => by cases hm) (fun _ hm => by cases hm) hRel hft1
-                              simp only [ite_true] at hft2
-                              have hCutRen : ∀ cid as st' f',
-                                  onCutH (match revMap.find? (fun p => p.1 == cid) with | some (_, c') => c' | none => cid) as st' f' =
-                                  onCutL cid as st' f' := by
-                                intro cid as st' f'
-                                cases hms : (cps.map Prod.snd).contains cid with
-                                | false =>
-                                    have hnone : revMap.find? (fun p => p.1 == cid) = none := by
-                                      cases hf : revMap.find? (fun p => p.1 == cid) with
-                                      | none => rfl
-                                      | some p =>
-                                          have hm0 := List.mem_of_find?_eq_some hf
-                                          have hpe : p.1 = cid := beq_iff_eq.mp (List.find?_some (p := fun (q : BlockId × BlockId) => q.1 == cid) hf)
-                                          simp only [revMap, List.mem_map] at hm0
-                                          obtain ⟨q, hqm, hqp⟩ := hm0
-                                          have hq2 : q.2 = cid := by cases hqp; exact hpe
-                                          have hcon : (cps.map Prod.snd).contains cid = true := by
-                                            rw [List.contains_iff_exists_mem_beq]; exact ⟨q.2, List.mem_map_of_mem hqm, by simp [hq2]⟩
-                                          rw [hms] at hcon; contradiction
-                                    simp only [onCutL, hms, Bool.false_eq_true, ite_false, hnone]
-                                | true =>
-                                    obtain ⟨cH', hcm', hfindR⟩ := pairsBijective_lookup_snd hbij hms
-                                    have hfindC := pairsBijective_find_fst hbij hcm'
-                                    simp only [onCutL, hms, ite_true, revMap] at hfindR ⊢; rw [hfindR]; simp only [onCutH, hfindC]
-                              rw [evalSymTree_rename_eq srcCallOr onCutH onCutL revMap hCutRen tL1] at hft2
-                              obtain ⟨ft3, hft3⟩ := evalSymTree_normFxWorkerCalls_dir wit.fxWorkers false srcCallOr (evalAirFn optMod) onCutL
-                                (evalAirFn_mono optMod) honLMono hRegF hWrkF tL (fun i => args[i]?) 0 (fun _ => none) [] tL1 st o ft2
-                                (fun _ hm => by cases hm) (fun _ hm => by cases hm) hntL hft2
-                              simp only [Bool.false_eq_true, ite_false] at hft3
-                              obtain ⟨hSndL, _⟩ := symExecAirTree_sound optMod dep fL (cps.map Prod.snd) []
-                                (initSymMap psL) [] 0 bL.insts bL.term tL (fun i => args[i]?) (fun _ => none) eL st
-                                (initSymMap_agrees_any e0L psL args eL hdistL hbindL) (initSymMap_fresh psL)
-                                (fun _ hm => by cases hm) (fun _ hm => by cases hm) htL
-                              obtain ⟨_, hBL⟩ := hSndL (evalAirFn optMod) onCutL (evalAirFn_mono optMod) honLMono
-                              exact hBL o ft3 (fun nm as st' o' f' _ h => ⟨f', h⟩)
-                                (fun c b as e1 e1' st' o' f' hcm hfb hbe _ hc => by
-                                  simp only [onCutL, hcm, ite_true] at hc
-                                  exact cutOracle_elim optMod fL c b as e1 e1' st' o' f' hfb hbe hc) hft3
-    refine ⟨?_, ?_, ?_⟩
-    · intro nm args st o hnw h1
-      simp only [evalAirFn] at h1
-      cases hfH : findFn? srcMod nm with
-      | none =>
-          simp only [hfH] at h1
-          have hfL := hFindNonWrk nm hnw hfH
-          exact ⟨0, by simp only [evalAirFn, hfL]; exact h1⟩
-      | some fH =>
-          obtain ⟨fL, hfL, hfn⟩ := hFindSrcPair nm fH hfH
-          have hfn0 := hfn
-          simp only [checkFnRefinesWFast, Bool.and_eq_true, beq_iff_eq] at hfn
-          obtain ⟨⟨⟨⟨⟨⟨⟨_, hplen⟩, hdistH⟩, hdistL⟩, _⟩, _⟩, _⟩, hblks⟩ := hfn
-          cases hfHb : fH.blks with
-          | nil => simp [hfHb] at hblks
-          | cons bH0 _ =>
-              cases hfLb : fL.blks with
-              | nil => simp [hfHb, hfLb] at hblks
-              | cons bL0 _ =>
-                  simp only [hfH, hfHb] at h1
-                  cases hbindH : envBindList emptyEnv fH.params args with
-                  | none =>
-                      simp only [hbindH] at h1
-                      have hne : fL.params.length ≠ args.length := by
-                        rw [← hplen]; have his := envBindList_isSome_iff emptyEnv fH.params args
-                        rw [hbindH] at his; simp at his; exact his
-                      have hbindL : envBindList emptyEnv fL.params args = none := by
-                        cases hb : envBindList emptyEnv fL.params args with
-                        | none => rfl
-                        | some _ => have his := envBindList_isSome_iff emptyEnv fL.params args; rw [hb] at his; exact absurd (beq_iff_eq.mp his.symm) hne
-                      exact ⟨0, by simp only [evalAirFn, hfL, hfLb, hbindL]; exact h1⟩
-                  | some eH0 =>
-                      simp only [hbindH] at h1
-                      have hlen : fL.params.length = args.length := by
-                        rw [← hplen]; have his := envBindList_isSome_iff emptyEnv fH.params args
-                        rw [hbindH] at his; exact beq_iff_eq.mp his.symm
-                      cases hbindL : envBindList emptyEnv fL.params args with
-                      | none => have his := envBindList_isSome_iff emptyEnv fL.params args; rw [hbindL, hlen] at his; simp at his
-                      | some eL0 =>
-                          have hRel : (let (cps, inl, dep) := resolveFnS1WitFast witMap fH fL
-                              match symExecAirTree srcMod fH (cps.map Prod.fst) inl dep (initSymMap fH.params) [] 0 bH0.insts bH0.term,
-                                    symExecAirTree optMod fL (cps.map Prod.snd) [] dep (initSymMap fL.params) [] 0 bL0.insts bL0.term with
-                              | some tH, some tL =>
-                                  match normFxWorkerCalls wMap 0 [] tL with
-                                  | some tL1 => symTreeEqModBypass srcMod (buildAirFnMap srcMod.funcs) fH.params.length 0 [] tH (renameSymTreeCuts (cps.map (fun p => (p.2, p.1))) tL1) = true
-                                  | none => False
-                              | _, _ => False) := by
-                            simp only [hfHb, hfLb] at hblks
-                            rw [← hfHb, ← hfLb] at hblks
-                            generalize resolveFnS1WitFast witMap fH fL = rw at hblks ⊢; rcases rw with ⟨cps, inl, dep⟩; dsimp only at hblks ⊢
-                            cases ht1 : symExecAirTreeFast srcMod fH (buildAirFnMap srcMod.funcs) (buildAirBlkMap fH.blks) (cps.map Prod.fst) inl dep (initSymMap fH.params) [] 0 bH0.insts bH0.term with
-                            | none => rw [ht1] at hblks; cases hblks
-                            | some t1 =>
-                                cases ht2 : symExecAirTreeFast optMod fL (buildAirFnMap optMod.funcs) (buildAirBlkMap fL.blks) (cps.map Prod.snd) [] dep (initSymMap fL.params) [] 0 bL0.insts bL0.term with
-                                | none => rw [ht1, ht2] at hblks; cases hblks
-                                | some t2 =>
-                                    rw [ht1, ht2] at hblks; dsimp only at hblks
-                                    have ht1' : symExecAirTree srcMod fH (cps.map Prod.fst) inl dep (initSymMap fH.params) [] 0 bH0.insts bH0.term = some t1 := ht1
-                                    have ht2' : symExecAirTree optMod fL (cps.map Prod.snd) [] dep (initSymMap fL.params) [] 0 bL0.insts bL0.term = some t2 := ht2
-                                    rw [ht1', ht2']; dsimp only
-                                    cases hn : normFxWorkerCalls wMap 0 [] t2 with
-                                    | none => rw [hn] at hblks; cases hblks
-                                    | some tL1 => rw [hn] at hblks; simp only [Bool.and_eq_true] at hblks; exact hblks.1
-                          obtain ⟨f2, hf2⟩ := hRunBlkW fH fL bH0 bL0 fH.params fL.params emptyEnv eH0 emptyEnv eL0 args st o hfn0 hdistH hdistL hbindH hbindL hRel h1
-                          exact ⟨f2, by simp only [evalAirFn, hfL, hfLb, hbindL]; exact hf2⟩
-    · intro w args st o hfw hlow h1
-      have hwm := List.mem_of_find?_eq_some hfw
-      obtain ⟨_, fH, fL, hfH, hfL, hchkW⟩ := hWrkAll w hwm
-      simp only [checkFxWorkerRefinesFast, Bool.and_eq_true, beq_iff_eq] at hchkW
-      obtain ⟨⟨⟨⟨⟨⟨_, hplen⟩, hdistH⟩, hdistL⟩, _⟩, _⟩, hblks⟩ := hchkW
-      generalize resolveFnS1WitFast witMap fH fL = rw at hblks; rcases rw with ⟨_, inl, dep⟩
-      cases hfHb : fH.blks with
-      | nil => simp [hfHb] at hblks
-      | cons bH0 _ =>
-          cases hfLb : fL.blks with
-          | nil => simp [hfHb, hfLb] at hblks
-          | cons bL0 _ =>
-              simp only [evalAirFn, hfH, hfHb] at h1
-              cases hbindH : envBindList emptyEnv fH.params args with
-              | none =>
-                  simp only [hbindH] at h1
-                  have hne : fL.params.length ≠ args.length := by
-                    rw [← hplen]; have his := envBindList_isSome_iff emptyEnv fH.params args
-                    rw [hbindH] at his; simp at his; exact his
-                  have hbindL : envBindList emptyEnv fL.params args = none := by
-                    cases hb : envBindList emptyEnv fL.params args with
-                    | none => rfl
-                    | some _ => have his := envBindList_isSome_iff emptyEnv fL.params args; rw [hb] at his; exact absurd (beq_iff_eq.mp his.symm) hne
-                  exact ⟨0, by simp only [evalAirFn, hfL, hfLb, hbindL]; exact h1⟩
-              | some eH0 =>
-                  simp only [hbindH] at h1
-                  have hlenL : fL.params.length = args.length := by
-                    rw [← hplen]; have his := envBindList_isSome_iff emptyEnv fH.params args
-                    rw [hbindH] at his; exact beq_iff_eq.mp his.symm
-                  have hlenH : args.length = fH.params.length := by
-                    have his := envBindList_isSome_iff emptyEnv fH.params args; rw [hbindH] at his; exact (beq_iff_eq.mp his.symm).symm
-                  cases hbindL : envBindList emptyEnv fL.params args with
-                  | none => have his := envBindList_isSome_iff emptyEnv fL.params args; rw [hbindL, hlenL] at his; simp at his
-                  | some eL0 =>
-                      simp only [hfHb, hfLb] at hblks; rw [← hfHb, ← hfLb] at hblks
-                      cases htH : symExecAirTreeFast srcMod fH (buildAirFnMap srcMod.funcs) (buildAirBlkMap fH.blks) [] inl dep (initSymMap fH.params) (w.fixParams.map SymExpr.slot) 0 bH0.insts bH0.term with
-                      | none => rw [htH] at hblks; cases hblks
-                      | some tH =>
-                          cases htL : symExecAirTreeFast optMod fL (buildAirFnMap optMod.funcs) (buildAirBlkMap fL.blks) [] [] dep (initSymMap fL.params) (w.fixParams.map SymExpr.slot) 0 bL0.insts bL0.term with
-                          | none => rw [htH, htL] at hblks; cases hblks
-                          | some tL =>
-                              rw [htH, htL] at hblks; dsimp only at hblks
-                              cases hntL : normFxWorkerCalls wMap 0 (w.fixParams.map SymExpr.slot) tL with
-                              | none => rw [hntL] at hblks; cases hblks
-                              | some tL1 =>
-                                  rw [hntL] at hblks; dsimp only at hblks
-                                  obtain ⟨hfa0, hfr0⟩ := low3Facts_of_low3Args w.fixParams args hlow
-                                  let noCut : BlockId → List Int64 → AirState → Nat → EvalRes := fun _ _ _ _ => .timeout
-                                  obtain ⟨hSndH, _⟩ := symExecAirTree_sound srcMod dep fH [] inl
-                                    (initSymMap fH.params) (w.fixParams.map SymExpr.slot) 0 bH0.insts bH0.term tH (fun i => args[i]?) (fun _ => none) eH0 st
-                                    (initSymMap_agrees_any emptyEnv fH.params args eH0 hdistH hbindH) (initSymMap_fresh fH.params) hfa0 hfr0 htH
-                                  obtain ⟨hFH, _⟩ := hSndH srcCallOr noCut (fun _ _ _ _ _ _ _ h => h) (fun _ _ _ _ _ _ _ h => h)
-                                  obtain ⟨ft1, hft1⟩ := hFH o f1 (fun nm as st' o' f' hlt hev => ⟨0, hSrcOr_of nm as st' o' f' hlt hev⟩) (fun _ _ _ _ _ _ _ _ hc => by simp at hc) h1
-                                  obtain ⟨ft2, hft2⟩ := evalSymTree_symTreeEqModBypass_dir srcMod true srcCallOr noCut
-                                    (fun _ _ _ _ _ _ _ h => h) (fun _ _ _ _ _ _ _ h => h)
-                                    (fun nm as st' o' f h => let ⟨f', _, hev⟩ := hSrcOr_elim nm as st' o' f h; ⟨f', hev⟩)
-                                    (fun h => by cases h) fH.params.length tH tL1 (fun i => args[i]?) (w.fixParams.map SymExpr.slot) st o ft1
-                                    (slots_def_of_len args fH.params.length hlenH) hfa0 hfr0 hblks hft1
-                                  simp only [ite_true] at hft2
-                                  obtain ⟨ft3, hft3⟩ := evalSymTree_normFxWorkerCalls_dir wit.fxWorkers false srcCallOr (evalAirFn optMod) noCut
-                                    (evalAirFn_mono optMod) (fun _ _ _ _ _ _ _ h => h) hRegF hWrkF tL (fun i => args[i]?) 0 (fun _ => none) (w.fixParams.map SymExpr.slot) tL1 st o ft2
-                                    hfa0 hfr0 hntL hft2
-                                  simp only [Bool.false_eq_true, ite_false] at hft3
-                                  obtain ⟨hSndL, _⟩ := symExecAirTree_sound optMod dep fL [] []
-                                    (initSymMap fL.params) (w.fixParams.map SymExpr.slot) 0 bL0.insts bL0.term tL (fun i => args[i]?) (fun _ => none) eL0 st
-                                    (initSymMap_agrees_any emptyEnv fL.params args eL0 hdistL hbindL) (initSymMap_fresh fL.params) hfa0 hfr0 htL
-                                  obtain ⟨_, hBL⟩ := hSndL (evalAirFn optMod) noCut (evalAirFn_mono optMod) (fun _ _ _ _ _ _ _ h => h)
-                                  obtain ⟨f2, hf2⟩ := hBL o ft3 (fun nm as st' o' f' _ h => ⟨f', h⟩) (fun _ _ _ _ _ _ _ _ hc => by simp at hc) hft3
-                                  exact ⟨f2, by simp only [evalAirFn, hfL, hfLb, hbindL]; exact hf2⟩
-    · intro fH fL cH cL bH bL e0H eH args st o hfn hmem hbH hbL hbindH h1 e0L eL hbindL
-      have hfn0 := hfn
-      simp only [checkFnRefinesWFast, Bool.and_eq_true] at hfn
-      obtain ⟨_, hblks⟩ := hfn
-      have hcp : varsDistinct bH.params = true ∧ varsDistinct bL.params = true ∧
-          (let (cps, inl, dep) := resolveFnS1WitFast witMap fH fL
-           match symExecAirTree srcMod fH (cps.map Prod.fst) inl dep (initSymMap bH.params) [] 0 bH.insts bH.term,
-                 symExecAirTree optMod fL (cps.map Prod.snd) [] dep (initSymMap bL.params) [] 0 bL.insts bL.term with
-           | some tH, some tL =>
-               match normFxWorkerCalls wMap 0 [] tL with
-               | some tL1 => symTreeEqModBypass srcMod (buildAirFnMap srcMod.funcs) bH.params.length 0 [] tH (renameSymTreeCuts (cps.map (fun p => (p.2, p.1))) tL1) = true
-               | none => False
-           | _, _ => False) := by
-        generalize resolveFnS1WitFast witMap fH fL = rw at hmem hblks ⊢; rcases rw with ⟨cps, inl, dep⟩
-        cases hfHb : fH.blks <;> cases hfLb : fL.blks <;> simp only [hfHb, hfLb] at hblks
-        all_goals try contradiction
-        cases ht1 : symExecAirTreeFast srcMod fH (buildAirFnMap srcMod.funcs) (buildAirBlkMap ( _ :: _ )) (cps.map Prod.fst) inl dep (initSymMap fH.params) [] 0 _ _ with
-        | none => rw [ht1] at hblks; cases hblks
-        | some _ =>
-            cases ht2 : symExecAirTreeFast optMod fL (buildAirFnMap optMod.funcs) (buildAirBlkMap ( _ :: _ )) (cps.map Prod.snd) [] dep (initSymMap fL.params) [] 0 _ _ with
-            | none => rw [ht1, ht2] at hblks; cases hblks
-            | some _ =>
-                rw [ht1, ht2] at hblks; dsimp only at hblks
-                cases hn0 : normFxWorkerCalls wMap 0 [] _ with
-                | none => rw [hn0] at hblks; cases hblks
-                | some _ =>
-                    rw [hn0] at hblks; simp only [Bool.and_eq_true, List.all_eq_true] at hblks
-                    have hc := hblks.2 (cH, cL) hmem
-                    rw [← hfHb, ← hfLb] at hc
-                    change fH.blks.find? (fun b => b.blkId == cH) = some bH at hbH
-                    change fL.blks.find? (fun b => b.blkId == cL) = some bL at hbL
-                    simp only [checkCutPairRefinesWFast, buildAirBlkMap_find?, hbH, hbL, Bool.and_eq_true] at hc
-                    refine ⟨hc.1.1.2, hc.1.2, ?_⟩
-                    dsimp only
-                    cases h1' : symExecAirTreeFast srcMod fH (buildAirFnMap srcMod.funcs) (buildAirBlkMap fH.blks) (cps.map Prod.fst) inl dep (initSymMap bH.params) [] 0 bH.insts bH.term with
-                    | none => rw [h1'] at hc; cases hc.2
-                    | some t1 =>
-                        cases h2' : symExecAirTreeFast optMod fL (buildAirFnMap optMod.funcs) (buildAirBlkMap fL.blks) (cps.map Prod.snd) [] dep (initSymMap bL.params) [] 0 bL.insts bL.term with
-                        | none => rw [h1', h2'] at hc; cases hc.2
-                        | some t2 =>
-                            rw [h1', h2'] at hc; dsimp only at hc
-                            have h1t : symExecAirTree srcMod fH (cps.map Prod.fst) inl dep (initSymMap bH.params) [] 0 bH.insts bH.term = some t1 := h1'
-                            have h2t : symExecAirTree optMod fL (cps.map Prod.snd) [] dep (initSymMap bL.params) [] 0 bL.insts bL.term = some t2 := h2'
-                            rw [h1t, h2t]; dsimp only
-                            cases hn' : normFxWorkerCalls wMap 0 [] t2 with
-                            | none => rw [hn'] at hc; cases hc.2
-                            | some tL1 => rw [hn'] at hc; exact hc.2
-      exact hRunBlkW fH fL bH bL bH.params bL.params e0H eH e0L eL args st o hfn0 hcp.1 hcp.2.1 hbindH hbindL hcp.2.2 h1
-  -- Backward strong induction on `f2`
-  have hBwdW : ∀ f2,
-      (∀ nm args st o, wit.fxWorkers.find? (fun w => w.workerName == nm) = none →
-        evalAirFn optMod nm args st f2 = .done o → ∃ f1, evalAirFn srcMod nm args st f1 = .done o) ∧
-      (∀ w args st o, wit.fxWorkers.find? (fun x => x.workerName == w.workerName) = some w →
-        Low3Args w.fixParams args →
-        evalAirFn optMod w.workerName args st f2 = .done o → ∃ f1, evalAirFn srcMod w.ownerName args st f1 = .done o) ∧
-      (∀ fH fL cH cL bH bL e0L eL args st o,
-        checkFnRefinesWFast srcMod optMod (buildAirFnMap srcMod.funcs) (buildAirFnMap optMod.funcs) witMap wMap fH fL = true →
-        (cH, cL) ∈ (resolveFnS1WitFast witMap fH fL).1 →
-        findBlk? fH cH = some bH → findBlk? fL cL = some bL →
-        envBindList e0L bL.params args = some eL →
-        evalAirInsts optMod fL bL.insts bL.term eL st f2 = .done o →
-        ∀ e0H eH, envBindList e0H bH.params args = some eH →
-        ∃ f1, evalAirInsts srcMod fH bH.insts bH.term eH st f1 = .done o) := by
-    intro f2
-    refine Nat.strongRecOn f2 ?_
-    intro f2 ih
-    let optCallOr : String → List Int64 → AirState → Nat → EvalRes := fun nm as st' _ =>
-      letI := Classical.propDecidable
-      if h : ∃ o', ∃ f', f' < f2 ∧ evalAirFn optMod nm as st' f' = .done o'
-      then .done (Classical.choose h) else .timeout
-    have hOptOr_of : ∀ nm as st' o' f', f' < f2 → evalAirFn optMod nm as st' f' = .done o' →
-        optCallOr nm as st' 0 = .done o' := by
-      intro nm as st' o' f' hlt hev
-      have hex : ∃ o2, ∃ f3, f3 < f2 ∧ evalAirFn optMod nm as st' f3 = .done o2 := ⟨o', f', hlt, hev⟩
-      simp only [optCallOr]
-      split
-      · rename_i h; obtain ⟨f3, _, hf3⟩ := Classical.choose_spec h
-        exact congrArg EvalRes.done (evalAirFn_det_local optMod nm as st' _ o' f3 f' hf3 hev)
-      · rename_i h; exact absurd hex h
-    have hOptOr_elim : ∀ nm as st' o' f, optCallOr nm as st' f = .done o' →
-        ∃ f', f' < f2 ∧ evalAirFn optMod nm as st' f' = .done o' := by
-      intro nm as st' o' f h
-      simp only [optCallOr] at h
-      split at h
-      · rename_i hex; simp only [EvalRes.done.injEq] at h; subst h; exact Classical.choose_spec hex
-      · cases h
-    have hRegB : ∀ nm as st' o' f, wit.fxWorkers.find? (fun w => w.workerName == nm) = none →
-        optCallOr nm as st' f = .done o' → ∃ f1, evalAirFn srcMod nm as st' f1 = .done o' := by
-      intro nm as st' o' f hnw h
-      obtain ⟨f', hlt, hev⟩ := hOptOr_elim nm as st' o' f h
-      exact (ih f' hlt).1 nm as st' o' hnw hev
-    have hWrkB : ∀ w as st' o' f, wit.fxWorkers.find? (fun x => x.workerName == w.workerName) = some w →
-        Low3Args w.fixParams as →
-        optCallOr w.workerName as st' f = .done o' → ∃ f1, evalAirFn srcMod w.ownerName as st' f1 = .done o' := by
-      intro w as st' o' f hfw hlow h
-      obtain ⟨f', hlt, hev⟩ := hOptOr_elim w.workerName as st' o' f h
-      exact (ih f' hlt).2.1 w as st' o' hfw hlow hev
-    have hRunBlkWB : ∀ (fH fL : AirFn) (bH bL : AirBlk) (psH psL : List VarId) (e0H eH e0L eL : AirEnv) (args : List Int64) (st : AirState) (o : Obs),
-        checkFnRefinesWFast srcMod optMod (buildAirFnMap srcMod.funcs) (buildAirFnMap optMod.funcs) witMap wMap fH fL = true →
-        varsDistinct psH = true → varsDistinct psL = true →
-        envBindList e0H psH args = some eH → envBindList e0L psL args = some eL →
-        (let (cps, inl, dep) := resolveFnS1WitFast witMap fH fL
-         match symExecAirTree srcMod fH (cps.map Prod.fst) inl dep (initSymMap psH) [] 0 bH.insts bH.term,
-               symExecAirTree optMod fL (cps.map Prod.snd) [] dep (initSymMap psL) [] 0 bL.insts bL.term with
-         | some tH, some tL =>
-             match normFxWorkerCalls wMap 0 [] tL with
-             | some tL1 => symTreeEqModBypass srcMod (buildAirFnMap srcMod.funcs) psH.length 0 [] tH (renameSymTreeCuts (cps.map (fun p => (p.2, p.1))) tL1) = true
-             | none => False
-         | _, _ => False) →
-        evalAirInsts optMod fL bL.insts bL.term eL st f2 = .done o →
-        ∃ f1, evalAirInsts srcMod fH bH.insts bH.term eH st f1 = .done o := by
-      intro fH fL bH bL psH psL e0H eH e0L eL args st o hfn hdistH hdistL hbindH hbindL hRel h2
-      have hfn0 := hfn
-      simp only [checkFnRefinesWFast, Bool.and_eq_true] at hfn
-      obtain ⟨⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, _⟩, hbij⟩, _⟩, _⟩, hblks⟩ := hfn
-      generalize hrw : resolveFnS1WitFast witMap fH fL = rw at hbij hblks hRel
-      rcases rw with ⟨cps, inl, dep⟩
-      cases hfHb : fH.blks <;> cases hfLb : fL.blks <;> simp only [hfHb, hfLb] at hblks
-      all_goals try contradiction
-      rw [← hfHb, ← hfLb] at hblks
-      cases hsh0 : symExecAirTreeFast srcMod fH (buildAirFnMap srcMod.funcs) (buildAirBlkMap fH.blks) (cps.map Prod.fst) inl dep (initSymMap fH.params) [] 0 _ _ with
-      | none => rw [hsh0] at hblks; cases hblks
-      | some _ =>
-          cases hsl0 : symExecAirTreeFast optMod fL (buildAirFnMap optMod.funcs) (buildAirBlkMap fL.blks) (cps.map Prod.snd) [] dep (initSymMap fL.params) [] 0 _ _ with
-          | none => rw [hsh0, hsl0] at hblks; cases hblks
-          | some _ =>
-              rw [hsh0, hsl0] at hblks; dsimp only at hblks
-              cases hn0 : normFxWorkerCalls wMap 0 [] _ with
-              | none => rw [hn0] at hblks; cases hblks
-              | some _ =>
-                  rw [hn0] at hblks; simp only [Bool.and_eq_true, List.all_eq_true] at hblks
-                  dsimp only at hRel
-                  cases htH : symExecAirTree srcMod fH (cps.map Prod.fst) inl dep (initSymMap psH) [] 0 bH.insts bH.term with
-                  | none => rw [htH] at hRel; exact False.elim hRel
-                  | some tH =>
-                      cases htL : symExecAirTree optMod fL (cps.map Prod.snd) [] dep (initSymMap psL) [] 0 bL.insts bL.term with
-                      | none => rw [htH, htL] at hRel; exact False.elim hRel
-                      | some tL =>
-                          rw [htH, htL] at hRel; dsimp only at hRel
-                          cases hntL : normFxWorkerCalls wMap 0 [] tL with
-                          | none => rw [hntL] at hRel; exact False.elim hRel
-                          | some tL1 =>
-                              rw [hntL] at hRel; dsimp only at hRel
-                              let revMap := cps.map (fun p => (p.2, p.1))
-                              let onCutH : BlockId → List Int64 → AirState → Nat → EvalRes := cutOracle srcMod fH
-                              let onCutL : BlockId → List Int64 → AirState → Nat → EvalRes := fun cid as st' f' =>
-                                match revMap.find? (fun p => p.1 == cid) with
-                                | some (_, cH') => cutOracle srcMod fH cH' as st' f'
-                                | none => cutOracle srcMod fH cid as st' f'
-                              have honHMono : ∀ c as st' o' fa fb, fa ≤ fb → onCutH c as st' fa = .done o' → onCutH c as st' fb = .done o' := fun _ _ _ _ _ _ _ h => h
-                              have honLMono : ∀ c as st' o' fa fb, fa ≤ fb → onCutL c as st' fa = .done o' → onCutL c as st' fb = .done o' := fun _ _ _ _ _ _ _ h => h
-                              obtain ⟨hSndL, _⟩ := symExecAirTree_sound optMod dep fL (cps.map Prod.snd) []
-                                (initSymMap psL) [] 0 bL.insts bL.term tL (fun i => args[i]?) (fun _ => none) eL st
-                                (initSymMap_agrees_any e0L psL args eL hdistL hbindL) (initSymMap_fresh psL)
-                                (fun _ hm => by cases hm) (fun _ hm => by cases hm) htL
-                              obtain ⟨hFL, _⟩ := hSndL optCallOr onCutL (fun _ _ _ _ _ _ _ h => h) honLMono
-                              have hCutBwd : ∀ c b as e1 e1' st' o' f', (cps.map Prod.snd).contains c = true → findBlk? fL c = some b →
-                                  envBindList e1 b.params as = some e1' → f' < f2 →
-                                  evalAirInsts optMod fL b.insts b.term e1' st' f' = .done o' → ∃ f1, onCutL c as st' f1 = .done o' := by
-                                intro c b as e1 e1' st' o' f' hcm hfb hbe hlt hev
-                                obtain ⟨cH', hcm', hfindR⟩ := pairsBijective_lookup_snd hbij hcm
-                                have hcp' := hblks.2 (cH', c) hcm'
-                                change fL.blks.find? (fun b0 => b0.blkId == c) = some b at hfb
-                                simp only [checkCutPairRefinesWFast, buildAirBlkMap_find?, hfb] at hcp'
-                                cases hfbH : findBlk? fH cH' with
-                                | none => change fH.blks.find? (fun b => b.blkId == cH') = none at hfbH; simp [hfbH] at hcp'
-                                | some bH' =>
-                                    change fH.blks.find? (fun b => b.blkId == cH') = some bH' at hfbH
-                                    simp only [hfbH, Bool.and_eq_true, beq_iff_eq] at hcp'
-                                    have hlenB : bH'.params.length = as.length := by
-                                      rw [hcp'.1.1.1]; have his := envBindList_isSome_iff e1 b.params as
-                                      rw [hbe] at his; exact beq_iff_eq.mp his.symm
-                                    cases hbeH0 : envBindList emptyEnv bH'.params as with
-                                    | none => have his := envBindList_isSome_iff emptyEnv bH'.params as; rw [hbeH0, hlenB] at his; simp at his
-                                    | some eH0 =>
-                                        have hall : ∀ b0 e2 e2', findBlk? fH cH' = some b0 → envBindList e2 b0.params as = some e2' →
-                                            ∃ f1, evalAirInsts srcMod fH b0.insts b0.term e2' st' f1 = .done o' := by
-                                          intro b0 e2 e2' hfb0 hbe0
-                                          change fH.blks.find? (fun b => b.blkId == cH') = some b0 at hfb0
-                                          rw [hfbH] at hfb0; cases hfb0
-                                          exact (ih f' hlt).2.2 fH fL cH' c bH' b e1 e1' as st' o' hfn0 (by rw [hrw]; exact hcm') hfbH hfb hbe hev e2 e2' hbe0
-                                        exact ⟨0, by simp only [onCutL, revMap] at hfindR ⊢; rw [hfindR]; exact cutOracle_of_all srcMod fH cH' bH' as emptyEnv eH0 st' o' hfbH hbeH0 hall⟩
-                              obtain ⟨ft1, hft1⟩ := hFL o f2 (fun nm as st' o' f' hlt hev => ⟨0, hOptOr_of nm as st' o' f' hlt hev⟩) hCutBwd h2
-                              obtain ⟨ft2, hft2⟩ := evalSymTree_normFxWorkerCalls_dir wit.fxWorkers true optCallOr (evalAirFn srcMod) onCutL
-                                (evalAirFn_mono srcMod) honLMono hRegB hWrkB tL (fun i => args[i]?) 0 (fun _ => none) [] tL1 st o ft1
-                                (fun _ hm => by cases hm) (fun _ hm => by cases hm) hntL hft1
-                              simp only [ite_true] at hft2
-                              have hCutRen : ∀ cid as st' f',
-                                  onCutH (match revMap.find? (fun p => p.1 == cid) with | some (_, c') => c' | none => cid) as st' f' =
-                                  onCutL cid as st' f' := by
-                                intro cid as st' f'; simp only [onCutL, onCutH]; cases revMap.find? (fun p => p.1 == cid) <;> rfl
-                              rw [← evalSymTree_rename_eq (evalAirFn srcMod) onCutH onCutL revMap hCutRen tL1] at hft2
-                              have hlenA : args.length = psH.length := by
-                                have his := envBindList_isSome_iff e0H psH args; rw [hbindH] at his; exact (beq_iff_eq.mp his.symm).symm
-                              obtain ⟨ft3, hft3⟩ := evalSymTree_symTreeEqModBypass_dir srcMod false (evalAirFn srcMod) onCutH
-                                (evalAirFn_mono srcMod) honHMono
-                                (fun _ _ _ _ f h => ⟨f, h⟩) (fun _ _ _ _ _ f h => ⟨f, h⟩)
-                                psH.length tH (renameSymTreeCuts revMap tL1) (fun i => args[i]?) [] st o ft2
-                                (slots_def_of_len args psH.length hlenA) (fun _ hm => by cases hm) (fun _ hm => by cases hm) hRel hft2
-                              simp only [Bool.false_eq_true, ite_false] at hft3
-                              obtain ⟨hSndH, _⟩ := symExecAirTree_sound srcMod dep fH (cps.map Prod.fst) inl
-                                (initSymMap psH) [] 0 bH.insts bH.term tH (fun i => args[i]?) (fun _ => none) eH st
-                                (initSymMap_agrees_any e0H psH args eH hdistH hbindH) (initSymMap_fresh psH)
-                                (fun _ hm => by cases hm) (fun _ hm => by cases hm) htH
-                              obtain ⟨_, hBH⟩ := hSndH (evalAirFn srcMod) onCutH (evalAirFn_mono srcMod) honHMono
-                              exact hBH o ft3 (fun nm as st' o' f' _ h => ⟨f', h⟩)
-                                (fun c b as e1 e1' st' o' f' _ hfb hbe _ hc => cutOracle_elim srcMod fH c b as e1 e1' st' o' f' hfb hbe hc) hft3
-    refine ⟨?_, ?_, ?_⟩
-    · intro nm args st o hnw h2
-      simp only [evalAirFn] at h2
-      cases hfH : findFn? srcMod nm with
-      | none =>
-          have hfL := hFindNonWrk nm hnw hfH
-          simp only [hfL] at h2
-          exact ⟨0, by simp only [evalAirFn, hfH]; exact h2⟩
-      | some fH =>
-          obtain ⟨fL, hfL, hfn⟩ := hFindSrcPair nm fH hfH
-          have hfn0 := hfn
-          simp only [checkFnRefinesWFast, Bool.and_eq_true, beq_iff_eq] at hfn
-          obtain ⟨⟨⟨⟨⟨⟨⟨_, hplen⟩, hdistH⟩, hdistL⟩, _⟩, _⟩, _⟩, hblks⟩ := hfn
-          cases hfHb : fH.blks with
-          | nil => simp [hfHb] at hblks
-          | cons bH0 _ =>
-              cases hfLb : fL.blks with
-              | nil => simp [hfHb, hfLb] at hblks
-              | cons bL0 _ =>
-                  simp only [hfL, hfLb] at h2
-                  cases hbindL : envBindList emptyEnv fL.params args with
-                  | none =>
-                      simp only [hbindL] at h2
-                      have hne : fH.params.length ≠ args.length := by
-                        rw [hplen]; have his := envBindList_isSome_iff emptyEnv fL.params args
-                        rw [hbindL] at his; simp at his; exact his
-                      have hbindH : envBindList emptyEnv fH.params args = none := by
-                        cases hb : envBindList emptyEnv fH.params args with
-                        | none => rfl
-                        | some _ => have his := envBindList_isSome_iff emptyEnv fH.params args; rw [hb] at his; exact absurd (beq_iff_eq.mp his.symm) hne
-                      exact ⟨0, by simp only [evalAirFn, hfH, hfHb, hbindH]; exact h2⟩
-                  | some eL0 =>
-                      simp only [hbindL] at h2
-                      have hlen : fH.params.length = args.length := by
-                        rw [hplen]; have his := envBindList_isSome_iff emptyEnv fL.params args
-                        rw [hbindL] at his; exact beq_iff_eq.mp his.symm
-                      cases hbindH : envBindList emptyEnv fH.params args with
-                      | none => have his := envBindList_isSome_iff emptyEnv fH.params args; rw [hbindH, hlen] at his; simp at his
-                      | some eH0 =>
-                          have hRel : (let (cps, inl, dep) := resolveFnS1WitFast witMap fH fL
-                              match symExecAirTree srcMod fH (cps.map Prod.fst) inl dep (initSymMap fH.params) [] 0 bH0.insts bH0.term,
-                                    symExecAirTree optMod fL (cps.map Prod.snd) [] dep (initSymMap fL.params) [] 0 bL0.insts bL0.term with
-                              | some tH, some tL =>
-                                  match normFxWorkerCalls wMap 0 [] tL with
-                                  | some tL1 => symTreeEqModBypass srcMod (buildAirFnMap srcMod.funcs) fH.params.length 0 [] tH (renameSymTreeCuts (cps.map (fun p => (p.2, p.1))) tL1) = true
-                                  | none => False
-                              | _, _ => False) := by
-                            simp only [hfHb, hfLb] at hblks
-                            rw [← hfHb, ← hfLb] at hblks
-                            generalize resolveFnS1WitFast witMap fH fL = rw at hblks ⊢; rcases rw with ⟨cps, inl, dep⟩; dsimp only at hblks ⊢
-                            cases ht1 : symExecAirTreeFast srcMod fH (buildAirFnMap srcMod.funcs) (buildAirBlkMap fH.blks) (cps.map Prod.fst) inl dep (initSymMap fH.params) [] 0 bH0.insts bH0.term with
-                            | none => rw [ht1] at hblks; cases hblks
-                            | some t1 =>
-                                cases ht2 : symExecAirTreeFast optMod fL (buildAirFnMap optMod.funcs) (buildAirBlkMap fL.blks) (cps.map Prod.snd) [] dep (initSymMap fL.params) [] 0 bL0.insts bL0.term with
-                                | none => rw [ht1, ht2] at hblks; cases hblks
-                                | some t2 =>
-                                    rw [ht1, ht2] at hblks; dsimp only at hblks
-                                    have ht1' : symExecAirTree srcMod fH (cps.map Prod.fst) inl dep (initSymMap fH.params) [] 0 bH0.insts bH0.term = some t1 := ht1
-                                    have ht2' : symExecAirTree optMod fL (cps.map Prod.snd) [] dep (initSymMap fL.params) [] 0 bL0.insts bL0.term = some t2 := ht2
-                                    rw [ht1', ht2']; dsimp only
-                                    cases hn : normFxWorkerCalls wMap 0 [] t2 with
-                                    | none => rw [hn] at hblks; cases hblks
-                                    | some tL1 => rw [hn] at hblks; simp only [Bool.and_eq_true] at hblks; exact hblks.1
-                          obtain ⟨f1, hf1⟩ := hRunBlkWB fH fL bH0 bL0 fH.params fL.params emptyEnv eH0 emptyEnv eL0 args st o hfn0 hdistH hdistL hbindH hbindL hRel h2
-                          exact ⟨f1, by simp only [evalAirFn, hfH, hfHb, hbindH]; exact hf1⟩
-    · intro w args st o hfw hlow h2
-      have hwm := List.mem_of_find?_eq_some hfw
-      obtain ⟨_, fH, fL, hfH, hfL, hchkW⟩ := hWrkAll w hwm
-      simp only [checkFxWorkerRefinesFast, Bool.and_eq_true, beq_iff_eq] at hchkW
-      obtain ⟨⟨⟨⟨⟨⟨_, hplen⟩, hdistH⟩, hdistL⟩, _⟩, _⟩, hblks⟩ := hchkW
-      generalize resolveFnS1WitFast witMap fH fL = rw at hblks; rcases rw with ⟨_, inl, dep⟩
-      cases hfHb : fH.blks with
-      | nil => simp [hfHb] at hblks
-      | cons bH0 _ =>
-          cases hfLb : fL.blks with
-          | nil => simp [hfHb, hfLb] at hblks
-          | cons bL0 _ =>
-              simp only [evalAirFn, hfL, hfLb] at h2
-              cases hbindL : envBindList emptyEnv fL.params args with
-              | none =>
-                  simp only [hbindL] at h2
-                  have hne : fH.params.length ≠ args.length := by
-                    rw [hplen]; have his := envBindList_isSome_iff emptyEnv fL.params args
-                    rw [hbindL] at his; simp at his; exact his
-                  have hbindH : envBindList emptyEnv fH.params args = none := by
-                    cases hb : envBindList emptyEnv fH.params args with
-                    | none => rfl
-                    | some _ => have his := envBindList_isSome_iff emptyEnv fH.params args; rw [hb] at his; exact absurd (beq_iff_eq.mp his.symm) hne
-                  exact ⟨0, by simp only [evalAirFn, hfH, hfHb, hbindH]; exact h2⟩
-              | some eL0 =>
-                  simp only [hbindL] at h2
-                  have hlenH : fH.params.length = args.length := by
-                    rw [hplen]; have his := envBindList_isSome_iff emptyEnv fL.params args
-                    rw [hbindL] at his; exact beq_iff_eq.mp his.symm
-                  cases hbindH : envBindList emptyEnv fH.params args with
-                  | none => have his := envBindList_isSome_iff emptyEnv fH.params args; rw [hbindH, hlenH] at his; simp at his
-                  | some eH0 =>
-                      simp only [hfHb, hfLb] at hblks; rw [← hfHb, ← hfLb] at hblks
-                      cases htH : symExecAirTreeFast srcMod fH (buildAirFnMap srcMod.funcs) (buildAirBlkMap fH.blks) [] inl dep (initSymMap fH.params) (w.fixParams.map SymExpr.slot) 0 bH0.insts bH0.term with
-                      | none => rw [htH] at hblks; cases hblks
-                      | some tH =>
-                          cases htL : symExecAirTreeFast optMod fL (buildAirFnMap optMod.funcs) (buildAirBlkMap fL.blks) [] [] dep (initSymMap fL.params) (w.fixParams.map SymExpr.slot) 0 bL0.insts bL0.term with
-                          | none => rw [htH, htL] at hblks; cases hblks
-                          | some tL =>
-                              rw [htH, htL] at hblks; dsimp only at hblks
-                              cases hntL : normFxWorkerCalls wMap 0 (w.fixParams.map SymExpr.slot) tL with
-                              | none => rw [hntL] at hblks; cases hblks
-                              | some tL1 =>
-                                  rw [hntL] at hblks; dsimp only at hblks
-                                  obtain ⟨hfa0, hfr0⟩ := low3Facts_of_low3Args w.fixParams args hlow
-                                  let noCut : BlockId → List Int64 → AirState → Nat → EvalRes := fun _ _ _ _ => .timeout
-                                  obtain ⟨hSndL, _⟩ := symExecAirTree_sound optMod dep fL [] []
-                                    (initSymMap fL.params) (w.fixParams.map SymExpr.slot) 0 bL0.insts bL0.term tL (fun i => args[i]?) (fun _ => none) eL0 st
-                                    (initSymMap_agrees_any emptyEnv fL.params args eL0 hdistL hbindL) (initSymMap_fresh fL.params) hfa0 hfr0 htL
-                                  obtain ⟨hFL, _⟩ := hSndL optCallOr noCut (fun _ _ _ _ _ _ _ h => h) (fun _ _ _ _ _ _ _ h => h)
-                                  obtain ⟨ft1, hft1⟩ := hFL o f2 (fun nm as st' o' f' hlt hev => ⟨0, hOptOr_of nm as st' o' f' hlt hev⟩) (fun _ _ _ _ _ _ _ _ hc => by simp at hc) h2
-                                  obtain ⟨ft2, hft2⟩ := evalSymTree_normFxWorkerCalls_dir wit.fxWorkers true optCallOr (evalAirFn srcMod) noCut
-                                    (evalAirFn_mono srcMod) (fun _ _ _ _ _ _ _ h => h) hRegB hWrkB tL (fun i => args[i]?) 0 (fun _ => none) (w.fixParams.map SymExpr.slot) tL1 st o ft1
-                                    hfa0 hfr0 hntL hft1
-                                  simp only [ite_true] at hft2
-                                  obtain ⟨ft3, hft3⟩ := evalSymTree_symTreeEqModBypass_dir srcMod false (evalAirFn srcMod) noCut
-                                    (evalAirFn_mono srcMod) (fun _ _ _ _ _ _ _ h => h)
-                                    (fun _ _ _ _ f h => ⟨f, h⟩) (fun _ _ _ _ _ f h => ⟨f, h⟩)
-                                    fH.params.length tH tL1 (fun i => args[i]?) (w.fixParams.map SymExpr.slot) st o ft2
-                                    (slots_def_of_len args fH.params.length hlenH.symm) hfa0 hfr0 hblks hft2
-                                  simp only [Bool.false_eq_true, ite_false] at hft3
-                                  obtain ⟨hSndH, _⟩ := symExecAirTree_sound srcMod dep fH [] inl
-                                    (initSymMap fH.params) (w.fixParams.map SymExpr.slot) 0 bH0.insts bH0.term tH (fun i => args[i]?) (fun _ => none) eH0 st
-                                    (initSymMap_agrees_any emptyEnv fH.params args eH0 hdistH hbindH) (initSymMap_fresh fH.params) hfa0 hfr0 htH
-                                  obtain ⟨_, hBH⟩ := hSndH (evalAirFn srcMod) noCut (evalAirFn_mono srcMod) (fun _ _ _ _ _ _ _ h => h)
-                                  obtain ⟨f1, hf1⟩ := hBH o ft3 (fun nm as st' o' f' _ h => ⟨f', h⟩) (fun _ _ _ _ _ _ _ _ hc => by simp at hc) hft3
-                                  exact ⟨f1, by simp only [evalAirFn, hfH, hfHb, hbindH]; exact hf1⟩
-    · intro fH fL cH cL bH bL e0L eL args st o hfn hmem hbH hbL hbindL h2 e0H eH hbindH
-      have hfn0 := hfn
-      simp only [checkFnRefinesWFast, Bool.and_eq_true] at hfn
-      obtain ⟨_, hblks⟩ := hfn
-      have hcp : varsDistinct bH.params = true ∧ varsDistinct bL.params = true ∧
-          (let (cps, inl, dep) := resolveFnS1WitFast witMap fH fL
-           match symExecAirTree srcMod fH (cps.map Prod.fst) inl dep (initSymMap bH.params) [] 0 bH.insts bH.term,
-                 symExecAirTree optMod fL (cps.map Prod.snd) [] dep (initSymMap bL.params) [] 0 bL.insts bL.term with
-           | some tH, some tL =>
-               match normFxWorkerCalls wMap 0 [] tL with
-               | some tL1 => symTreeEqModBypass srcMod (buildAirFnMap srcMod.funcs) bH.params.length 0 [] tH (renameSymTreeCuts (cps.map (fun p => (p.2, p.1))) tL1) = true
-               | none => False
-           | _, _ => False) := by
-        generalize resolveFnS1WitFast witMap fH fL = rw at hmem hblks ⊢; rcases rw with ⟨cps, inl, dep⟩
-        cases hfHb : fH.blks <;> cases hfLb : fL.blks <;> simp only [hfHb, hfLb] at hblks
-        all_goals try contradiction
-        cases ht1 : symExecAirTreeFast srcMod fH (buildAirFnMap srcMod.funcs) (buildAirBlkMap ( _ :: _ )) (cps.map Prod.fst) inl dep (initSymMap fH.params) [] 0 _ _ with
-        | none => rw [ht1] at hblks; cases hblks
-        | some _ =>
-            cases ht2 : symExecAirTreeFast optMod fL (buildAirFnMap optMod.funcs) (buildAirBlkMap ( _ :: _ )) (cps.map Prod.snd) [] dep (initSymMap fL.params) [] 0 _ _ with
-            | none => rw [ht1, ht2] at hblks; cases hblks
-            | some _ =>
-                rw [ht1, ht2] at hblks; dsimp only at hblks
-                cases hn0 : normFxWorkerCalls wMap 0 [] _ with
-                | none => rw [hn0] at hblks; cases hblks
-                | some _ =>
-                    rw [hn0] at hblks; simp only [Bool.and_eq_true, List.all_eq_true] at hblks
-                    have hc := hblks.2 (cH, cL) hmem
-                    rw [← hfHb, ← hfLb] at hc
-                    change fH.blks.find? (fun b => b.blkId == cH) = some bH at hbH
-                    change fL.blks.find? (fun b => b.blkId == cL) = some bL at hbL
-                    simp only [checkCutPairRefinesWFast, buildAirBlkMap_find?, hbH, hbL, Bool.and_eq_true] at hc
-                    refine ⟨hc.1.1.2, hc.1.2, ?_⟩
-                    dsimp only
-                    cases h1' : symExecAirTreeFast srcMod fH (buildAirFnMap srcMod.funcs) (buildAirBlkMap fH.blks) (cps.map Prod.fst) inl dep (initSymMap bH.params) [] 0 bH.insts bH.term with
-                    | none => rw [h1'] at hc; cases hc.2
-                    | some t1 =>
-                        cases h2' : symExecAirTreeFast optMod fL (buildAirFnMap optMod.funcs) (buildAirBlkMap fL.blks) (cps.map Prod.snd) [] dep (initSymMap bL.params) [] 0 bL.insts bL.term with
-                        | none => rw [h1', h2'] at hc; cases hc.2
-                        | some t2 =>
-                            rw [h1', h2'] at hc; dsimp only at hc
-                            have h1t : symExecAirTree srcMod fH (cps.map Prod.fst) inl dep (initSymMap bH.params) [] 0 bH.insts bH.term = some t1 := h1'
-                            have h2t : symExecAirTree optMod fL (cps.map Prod.snd) [] dep (initSymMap bL.params) [] 0 bL.insts bL.term = some t2 := h2'
-                            rw [h1t, h2t]; dsimp only
-                            cases hn' : normFxWorkerCalls wMap 0 [] t2 with
-                            | none => rw [hn'] at hc; cases hc.2
-                            | some tL1 => rw [hn'] at hc; exact hc.2
-      exact hRunBlkWB fH fL bH bL bH.params bL.params e0H eH e0L eL args st o hfn0 hcp.1 hcp.2.1 hbindH hbindL hcp.2.2 h2
-  intro fnName args st o hsrc
-  have hnw : wit.fxWorkers.find? (fun w => w.workerName == fnName) = none := by
-    cases hfw : wit.fxWorkers.find? (fun w => w.workerName == fnName) with
-    | none => rfl
-    | some w =>
-        have hwm := List.mem_of_find?_eq_some hfw
-        have hwn : w.workerName = fnName := beq_iff_eq.mp (List.find?_some (p := fun (x : Stage1FxWorker) => x.workerName == fnName) hfw)
-        obtain ⟨hnone, _⟩ := hWrkAll w hwm
-        rw [hwn] at hnone
-        obtain ⟨f, hf⟩ := hsrc; rw [hnone] at hf; cases hf
-  exact ⟨fun ⟨f1, h1⟩ => (hFwdW f1).1 fnName args st o hnw h1,
-         fun ⟨f2, h2⟩ => (hBwdW f2).1 fnName args st o hnw h2⟩
-
-/-- Complete two-way finite simulation for every source function between `srcMod` and `optMod`
-    whenever `checkStage1Mod = true` (0 sorry!). -/
-theorem checkStage1Mod_eval_eq (srcMod optMod : AirMod) (wit : Stage1Witness)
-    (hchk : checkStage1Mod srcMod optMod wit = true) :
-    ∀ (fnName : String) (args : List Int64) (st : AirState) (o : Obs),
-      (∃ f, findFn? srcMod fnName = some f) →
-      ((∃ f1, evalAirFn srcMod fnName args st f1 = .done o) ↔
-       (∃ f2, evalAirFn optMod fnName args st f2 = .done o)) := by
-  intro fnName args st o hsrc
-  simp only [checkStage1Mod, Bool.and_eq_true] at hchk
-  cases hw : wit.fxWorkers.isEmpty with
-  | true =>
-      have h2 := hchk.2; simp only [hw, ite_true, Bool.or_eq_true] at h2
-      rcases h2 with hFast | hW
-      · rw [checkModFnsRefinesFast_eq] at hFast
-        exact checkModFns_eval_eq srcMod optMod wit hFast fnName args st o
-      · have hNil : wit.fxWorkers = [] := List.isEmpty_iff.mp hw
-        rw [← hNil] at hW
-        exact checkStage1WithWorkers_eval_eq srcMod optMod wit hW fnName args st o hsrc
-  | false =>
-      have hW := hchk.2; simp only [hw, Bool.false_eq_true, ite_false] at hW
-      exact checkStage1WithWorkers_eval_eq srcMod optMod wit hW fnName args st o hsrc
-
-/-- Stage 1 Refinement Soundness Theorem (`checkStage1Mod = true -> RefinesModH2L`, 0 sorry!). -/
-theorem checkStage1Mod_sound (srcMod optMod : AirMod) (wit : Stage1Witness)
-    (hchk : checkStage1Mod srcMod optMod wit = true) :
-    RefinesModH2L srcMod optMod := by
-  intro fnName args tgtObs hsrc hNotUb hTgt
-  have heq := checkStage1Mod_eval_eq srcMod optMod wit hchk fnName args {}
-  refine ⟨tgtObs, ?_, ?_⟩
-  · cases tgtObs with
-    | fin o => exact (heq o hsrc).mpr hTgt
-    | diverge =>
-        intro f1
-        cases hr : evalAirFn srcMod fnName args {} f1 with
-        | timeout => rfl
-        | done o =>
-            obtain ⟨f2, hf2⟩ := (heq o hsrc).mp ⟨f1, hr⟩
-            have h2 := hTgt f2
-            rw [hf2] at h2; contradiction
-  · cases tgtObs with
-    | diverge => trivial
-    | fin o =>
-        cases o with
-        | ub => exact absurd ((heq .ub hsrc).mpr hTgt) hNotUb
-        | ret _ _ => exact ⟨rfl, rfl⟩
-        | trap _ _ => exact ⟨rfl, rfl⟩
-
-#print axioms checkStage1Mod_eval_eq
-#print axioms checkStage1Mod_sound
+    . split at h
+      . split at h
+        . rename_i j1 rt rf p; split at h
+          . split at h
+            . rename_i a1 ef ha1 _; cases h
+              exact (.intro (symExecAirRoArm_calls_in _ _ _ _ _ _ ha1) (.intro trivial hbf))
+            . cases h
+          . cases h
+        . cases h
+      . split at h
+        . split at h
+          . rename_i rt p j2 rf; split at h
+            . split at h
+              . rename_i et a2 _ ha2; cases h
+                exact (.intro trivial (.intro (symExecAirRoArm_calls_in _ _ _ _ _ _ ha2) hbt))
+              . cases h
+            . cases h
+          . cases h
+        . cases h
 
 /-! ### Call-Closed Subset Stage 1 Checker (`checkStage1ModSubset`) for Dead-Function Shaking -/
 
@@ -6147,142 +4552,6 @@ def checkStage1ModSubset (srcMod optMod : AirMod) (wit : Stage1Witness) : Bool :
   checkOptCallsInOpt srcMod optMod &&
   checkStage1SubsetFast srcMod optMod fnMapH fnMapL witMap wit.fxWorkers
 
-private def SymTreeCallsIn (P : String → Prop) : SymTree → Prop
-  | .ret _ => True
-  | .trap _ => True
-  | .jmp _ _ => True
-  | .tailcall c _ => P c
-  | .eff e next => (match e with | .call c _ => P c | _ => True) ∧ SymTreeCallsIn P next
-  | .branch _ t f => SymTreeCallsIn P t ∧ SymTreeCallsIn P f
-  | .letJoin l c => SymTreeCallsIn P l ∧ SymTreeCallsIn P c
-
-private theorem symTreeCallsIn_normIte {P : String → Prop} (c : SymExpr) {t f : SymTree}
-    (ht : SymTreeCallsIn P t) (hf : SymTreeCallsIn P f) :
-    SymTreeCallsIn P (normIte c t f) := by
-  unfold normIte
-  split
-  · split <;> assumption
-  all_goals first
-    | (split <;> first | exact ⟨hf, ht⟩ | exact ⟨ht, hf⟩)
-    | exact ⟨hf, ht⟩
-    | exact ⟨ht, hf⟩
-
-private theorem symExecAirRoArm_calls_in {P : String → Prop} (m : NatMap SymExpr) (facts : List SymExpr)
-    (nextEff : Nat) (retVar : VarId) (insts : List AirInst) (arm : SymTree)
-    (h : symExecAirRoArm m facts nextEff retVar insts = some arm) :
-    SymTreeCallsIn P arm := by
-  induction insts generalizing m nextEff arm with
-  | nil =>
-      dsimp only [symExecAirRoArm] at h
-      cases hf : m.find? retVar with
-      | none => rw [hf] at h; cases h
-      | some _ => rw [hf] at h; cases h; trivial
-  | cons ins rest ih =>
-      dsimp only [symExecAirRoArm] at h
-      cases hop : ins.op <;> rw [hop] at h <;> dsimp only at h
-      all_goals try cases h
-      · exact ih _ _ _ h
-      · exact ih _ _ _ h
-      · cases hf : m.find? _ <;> rw [hf] at h
-        · cases h
-        · exact ih _ _ _ h
-      · cases hf1 : m.find? _ <;> rw [hf1] at h
-        · cases h
-        · cases hf2 : m.find? _ <;> rw [hf2] at h
-          · cases h
-          · exact ih _ _ _ h
-      · cases hf : m.find? _ <;> rw [hf] at h
-        · cases h
-        · exact ih _ _ _ h
-      · cases hf1 : m.find? _ <;> rw [hf1] at h
-        · cases h
-        · cases hf2 : m.find? _ <;> rw [hf2] at h
-          · cases h
-          · cases hf3 : m.find? _ <;> rw [hf3] at h
-            · cases h
-            · exact ih _ _ _ h
-      · cases hf : m.find? _ <;> rw [hf] at h
-        · cases h
-        · dsimp only at h
-          cases hr : symExecAirRoArm _ _ _ _ _ <;> rw [hr] at h
-          · cases h
-          · cases h; exact ⟨trivial, ih _ _ _ hr⟩
-      · cases hf1 : m.find? _ <;> rw [hf1] at h
-        · cases h
-        · cases hf2 : m.find? _ <;> rw [hf2] at h
-          · cases h
-          · dsimp only at h
-            cases hr : symExecAirRoArm _ _ _ _ _ <;> rw [hr] at h
-            · cases h
-            · cases h; exact ⟨trivial, ih _ _ _ hr⟩
-      · cases hf1 : m.find? _ <;> rw [hf1] at h
-        · cases h
-        · cases hf2 : m.find? _ <;> rw [hf2] at h
-          · cases h
-          · dsimp only at h
-            split at h
-            · split at h
-              · cases hr : symExecAirRoArm _ _ _ _ _ <;> rw [hr] at h
-                · cases h
-                · cases h; exact ⟨trivial, ih _ _ _ hr⟩
-              · cases h
-            · cases h
-      · exact ih _ _ _ h
-
-private theorem findAirRoJoin_calls_in {P : String → Prop} {fn : AirFn}
-    {cuts : List BlockId} {m : NatMap SymExpr} {facts : List SymExpr} {nextEff : Nat}
-    {ec : SymExpr} {tb fb : BlockId} {bt bf jBlk : AirBlk} {tArgs fArgs : List VarId}
-    {jp : VarId} {armT armF : SymTree}
-    (hbt : bt ∈ fn.blks) (hbf : bf ∈ fn.blks)
-    (h : findAirRoJoin (buildAirBlkMap fn.blks) cuts m facts nextEff ec tb fb bt bf tArgs fArgs = some (jBlk, jp, armT, armF)) :
-    SymTreeCallsIn P armT ∧ SymTreeCallsIn P armF ∧ jBlk ∈ fn.blks := by
-  unfold findAirRoJoin at h
-  split at h
-  · cases h
-  · split at h
-    · split at h
-      · rename_i j1 rt j2 rf
-        split at h
-        · split at h
-          · rename_i jb hj
-            split at h
-            · rename_i p
-              split at h
-              · rename_i a1 a2 ha1 ha2
-                cases h
-                rw [buildAirBlkMap_find?] at hj
-                exact ⟨symExecAirRoArm_calls_in _ _ _ _ _ _ ha1,
-                       symExecAirRoArm_calls_in _ _ _ _ _ _ ha2,
-                       List.mem_of_find?_eq_some hj⟩
-              · cases h
-            · cases h
-          · cases h
-        · cases h
-      · cases h
-    · split at h
-      · split at h
-        · rename_i j1 rt rf p
-          split at h
-          · split at h
-            · rename_i a1 ef ha1 _
-              cases h
-              exact ⟨symExecAirRoArm_calls_in _ _ _ _ _ _ ha1, trivial, hbf⟩
-            · cases h
-          · cases h
-        · cases h
-      · split at h
-        · split at h
-          · rename_i rt p j2 rf
-            split at h
-            · split at h
-              · rename_i et a2 _ ha2
-                cases h
-                exact ⟨trivial, symExecAirRoArm_calls_in _ _ _ _ _ _ ha2, hbt⟩
-              · cases h
-            · cases h
-          · cases h
-        · cases h
-
 private theorem symExecAirTree_noInline_calls_in {P : String → Prop} (mod : AirMod) (fn : AirFn)
     (hFn : ∀ b, b ∈ fn.blks →
       (∀ ins, ins ∈ b.insts → match ins.op with | .call c _ => P c | _ => True) ∧
@@ -6295,61 +4564,45 @@ private theorem symExecAirTree_noInline_calls_in {P : String → Prop} (mod : Ai
       SymTreeCallsIn P tree := by
   intro depth
   induction depth with
-  | zero => intro _ _ _ _ _ _ _ _ _ h; simp [symExecAirTree, symExecAirTreeFast] at h
-  | succ depth ihD =>
-      intro cuts m facts nextEff insts
-      induction insts generalizing m facts nextEff with
+  | zero => intro _ _ _ _ _ _ _ _ _ h; simp [symExecAirTree, symExecAirTreeFast] at h | succ depth ihD =>
+      intro cuts m facts nextEff insts; induction insts generalizing m facts nextEff with
       | nil =>
-          intro term tree _ hT h
-          unfold symExecAirTree symExecAirTreeFast symExecAirInstsAux at h; dsimp only at h
+          intro term tree _ hT h; unfold symExecAirTree symExecAirTreeFast symExecAirInstsAux at h; dsimp only at h
           cases term with
           | ret vs =>
-              dsimp only at h
-              cases hv : symLookupList m vs <;> rw [hv] at h
+              dsimp only at h; cases hv : symLookupList m vs <;> rw [hv] at h
               · cases h
               · cases h; trivial
-          | trap k => dsimp only at h; cases h; trivial
-          | tailcall callee args =>
-              dsimp only at h
-              cases hv : symLookupList m args <;> rw [hv] at h
+          | trap k => dsimp only at h; cases h; trivial | tailcall callee args =>
+              dsimp only at h; cases hv : symLookupList m args <;> rw [hv] at h
               · cases h
-              · simp only [List.contains_nil, Bool.false_eq_true, ite_false, Option.some.injEq] at h
-                subst h; exact hT
+              . simp only [List.contains_nil, Bool.false_eq_true, ite_false, Option.some.injEq] at h; subst h; exact hT
           | jmp tgt args =>
-              dsimp only at h
-              cases hv : symLookupList m args <;> rw [hv] at h
+              dsimp only at h; cases hv : symLookupList m args <;> rw [hv] at h
               · cases h
               · cases hb : (buildAirBlkMap fn.blks).find? tgt <;> rw [hb] at h
                 · cases h
-                · dsimp only at h
-                  split at h
+                . dsimp only at h; split at h
                   · split at h
                     · cases h; trivial
                     · cases h
                   · cases hs : symBindParams m _ _ <;> rw [hs] at h
                     · cases h
-                    · rw [buildAirBlkMap_find?] at hb
-                      have hbm := hFn _ (List.mem_of_find?_eq_some hb)
+                    . rw [buildAirBlkMap_find?] at hb; have hbm := hFn _ (List.mem_of_find?_eq_some hb)
                       exact ihD cuts _ facts nextEff _ _ tree hbm.1 hbm.2 h
           | br cond tb fb tArgs fArgs =>
-              dsimp only at h
-              cases hc : m.find? cond <;> rw [hc] at h
+              dsimp only at h; cases hc : m.find? cond <;> rw [hc] at h
               · cases h
               · cases hbt : (buildAirBlkMap fn.blks).find? tb <;> rw [hbt] at h
                 · cases h
-                · rename_i bt
-                  cases hbf : (buildAirBlkMap fn.blks).find? fb <;> rw [hbf] at h
+                . rename_i bt; cases hbf : (buildAirBlkMap fn.blks).find? fb <;> rw [hbf] at h
                   · cases h
-                  · rename_i bf
-                    dsimp only at h
-                    rw [buildAirBlkMap_find?] at hbt hbf
-                    have hbtM := List.mem_of_find?_eq_some hbt
-                    have hbfM := List.mem_of_find?_eq_some hbf
-                    split at h
+                  . rename_i bf; dsimp only at h
+                    rw [buildAirBlkMap_find?] at hbt hbf; have hbtM := List.mem_of_find?_eq_some hbt
+                    have hbfM := List.mem_of_find?_eq_some hbf; split at h
                     · cases h; trivial
                     · split at h
-                      · rename_i jId jBlk mergedArgs hmr
-                        split at h
+                      . rename_i jId jBlk mergedArgs hmr; split at h
                         · cases h; trivial
                         · cases hs : symBindParams m jBlk.params mergedArgs <;> rw [hs] at h
                           · cases h
@@ -6358,41 +4611,33 @@ private theorem symExecAirTree_noInline_calls_in {P : String → Prop} (mod : Ai
                               · split at hmr
                                 · split at hmr
                                   · split at hmr
-                                    · rename_i jb _ _ hjb _ _
-                                      split at hmr
+                                    . rename_i jb _ _ hjb _ _; split at hmr
                                       · cases hmr; rw [buildAirBlkMap_find?] at hjb; exact List.mem_of_find?_eq_some hjb
                                       · cases hmr
                                     · cases hmr
                                   · cases hmr
                                 · cases hmr
                               · cases hmr
-                            have hjm := hFn jBlk hjMem
-                            exact ihD cuts _ facts nextEff _ _ tree hjm.1 hjm.2 h
+                            have hjm := hFn jBlk hjMem; exact ihD cuts _ facts nextEff _ _ tree hjm.1 hjm.2 h
                       · cases hro : findAirRoJoin (buildAirBlkMap fn.blks) cuts m facts nextEff _ tb fb bt bf tArgs fArgs with
                         | some res =>
                             rw [hro] at h; dsimp only at h
                             rcases res with ⟨jBlk, jp, armT, armF⟩
                             obtain ⟨haT, haF, hjMem⟩ := findAirRoJoin_calls_in hbtM hbfM hro
                             cases hrec : symExecAirTreeFast mod fn (buildAirFnMap mod.funcs) (buildAirBlkMap fn.blks) cuts [] depth _ facts (nextEff + 1) jBlk.insts jBlk.term with
-                            | none => rw [hrec] at h; cases h
-                            | some ctree =>
-                                rw [hrec] at h; cases h
-                                have hjm := hFn jBlk hjMem
+                            | none => rw [hrec] at h; cases h | some ctree =>
+                                rw [hrec] at h; cases h; have hjm := hFn jBlk hjMem
                                 exact ⟨symTreeCallsIn_normIte _ haT haF, ihD cuts _ facts (nextEff + 1) _ _ ctree hjm.1 hjm.2 hrec⟩
                         | none =>
-                            rw [hro] at h; dsimp only at h
-                            split at h
+                            rw [hro] at h; dsimp only at h; split at h
                             · rename_i mT mF _ _
                               cases htR : (if cuts.contains tb && tArgs.isEmpty && bt.params.isEmpty then some (.jmp tb [])
                                   else symExecAirTreeFast mod fn (buildAirFnMap mod.funcs) (buildAirBlkMap fn.blks) cuts [] depth mT (addCondFacts _ true facts) nextEff bt.insts bt.term) with
-                              | none => rw [htR] at h; cases h
-                              | some tt =>
+                              | none => rw [htR] at h; cases h | some tt =>
                                   cases hfR : (if cuts.contains fb && fArgs.isEmpty && bf.params.isEmpty then some (.jmp fb [])
                                       else symExecAirTreeFast mod fn (buildAirFnMap mod.funcs) (buildAirBlkMap fn.blks) cuts [] depth mF (addCondFacts _ false facts) nextEff bf.insts bf.term) with
-                                  | none => rw [htR, hfR] at h; cases h
-                                  | some ft =>
-                                      rw [htR, hfR] at h; cases h
-                                      have htt : SymTreeCallsIn P tt := by
+                                  | none => rw [htR, hfR] at h; cases h | some ft =>
+                                      rw [htR, hfR] at h; cases h; have htt : SymTreeCallsIn P tt := by
                                         split at htR
                                         · cases htR; trivial
                                         · exact ihD cuts mT _ nextEff _ _ tt (hFn _ hbtM).1 (hFn _ hbtM).2 htR
@@ -6403,8 +4648,7 @@ private theorem symExecAirTree_noInline_calls_in {P : String → Prop} (mod : Ai
                                       exact symTreeCallsIn_normIte _ htt hft
                             · cases h
       | cons ins rest ih =>
-          intro term tree hI hT h
-          have hIns := hI ins (List.mem_cons_self ..)
+          intro term tree hI hT h; have hIns := hI ins (List.mem_cons_self ..)
           have hRest : ∀ x, x ∈ rest → match x.op with | .call c _ => P c | _ => True :=
             fun x hx => hI x (List.mem_cons_of_mem _ hx)
           unfold symExecAirTree symExecAirTreeFast symExecAirInstsAux at h; dsimp only at h
@@ -6433,24 +4677,21 @@ private theorem symExecAirTree_noInline_calls_in {P : String → Prop} (mod : Ai
             · cases h
             · cases hf2 : m.find? _ <;> rw [hf2] at h
               · cases h
-              · dsimp only at h
-                cases hr : symExecAirInstsAux mod fn _ _ cuts [] _ _ facts (nextEff + 1) rest term with
+              . dsimp only at h; cases hr : symExecAirInstsAux mod fn _ _ cuts [] _ _ facts (nextEff + 1) rest term with
                 | none => rw [hr] at h; cases h
                 | some cont => rw [hr] at h; cases h; exact ⟨trivial, ih _ facts (nextEff + 1) term cont hRest hT hr⟩
           · cases hf1 : m.find? _ <;> rw [hf1] at h
             · cases h
             · cases hf2 : m.find? _ <;> rw [hf2] at h
               · cases h
-              · dsimp only at h
-                cases hr : symExecAirInstsAux mod fn _ _ cuts [] _ _ facts (nextEff + 1) rest term with
+              . dsimp only at h; cases hr : symExecAirInstsAux mod fn _ _ cuts [] _ _ facts (nextEff + 1) rest term with
                 | none => rw [hr] at h; cases h
                 | some cont => rw [hr] at h; cases h; exact ⟨trivial, ih _ facts (nextEff + 1) term cont hRest hT hr⟩
           · cases hf1 : m.find? _ <;> rw [hf1] at h
             · cases h
             · cases hf2 : m.find? _ <;> rw [hf2] at h
               · cases h
-              · dsimp only at h
-                split at h
+              . dsimp only at h; split at h
                 · exact ih _ facts nextEff term tree hRest hT h
                 · cases hr : symExecAirInstsAux mod fn _ _ cuts [] _ _ facts (nextEff + 1) rest term with
                   | none => rw [hr] at h; cases h
@@ -6459,18 +4700,15 @@ private theorem symExecAirTree_noInline_calls_in {P : String → Prop} (mod : Ai
             · cases h
             · cases hf : m.find? _ <;> rw [hf] at h
               · cases h
-              · dsimp only at h
-                cases hr : symExecAirInstsAux mod fn _ _ cuts [] _ _ _ nextEff rest term with
+              . dsimp only at h; cases hr : symExecAirInstsAux mod fn _ _ cuts [] _ _ _ nextEff rest term with
                 | none => rw [hr] at h; cases h
                 | some cont => rw [hr] at h; cases h; exact symTreeCallsIn_normIte _ (ih _ _ nextEff term cont hRest hT hr) trivial
           · split at h
             · cases h
             · cases hf : m.find? _ <;> rw [hf] at h
               · cases h
-              · dsimp only at h
-                cases hr : symExecAirInstsAux mod fn _ _ cuts [] _ _ facts (nextEff + 1) rest term with
-                | none => rw [hr] at h; cases h
-                | some cont =>
+              . dsimp only at h; cases hr : symExecAirInstsAux mod fn _ _ cuts [] _ _ facts (nextEff + 1) rest term with
+                | none => rw [hr] at h; cases h | some cont =>
                     rw [hr] at h; cases h
                     exact symTreeCallsIn_normIte _ ⟨trivial, symTreeCallsIn_normIte _ (ih _ facts (nextEff + 1) term cont hRest hT hr) trivial⟩ trivial
           · split at h
@@ -6482,47 +4720,40 @@ private theorem symExecAirTree_noInline_calls_in {P : String → Prop} (mod : Ai
             · cases h
             · cases hf : m.find? _ <;> rw [hf] at h
               · cases h
-              · dsimp only at h
-                split at h
+              . dsimp only at h; split at h
                 · exact ih _ facts nextEff term tree hRest hT h
                 · cases hr : symExecAirInstsAux mod fn _ _ cuts [] _ _ facts (nextEff + 1) rest term with
-                  | none => rw [hr] at h; cases h
-                  | some cont =>
+                  | none => rw [hr] at h; cases h | some cont =>
                       rw [hr] at h; cases h
                       exact ⟨symTreeCallsIn_normIte _ ⟨trivial, trivial⟩ trivial, ih _ facts (nextEff + 1) term cont hRest hT hr⟩
           · cases hf : m.find? _ <;> rw [hf] at h
             · cases h
-            · dsimp only at h
-              cases hr : symExecAirInstsAux mod fn _ _ cuts [] _ _ facts (nextEff + 1) rest term with
+            . dsimp only at h; cases hr : symExecAirInstsAux mod fn _ _ cuts [] _ _ facts (nextEff + 1) rest term with
               | none => rw [hr] at h; cases h
               | some cont => rw [hr] at h; cases h; exact ⟨trivial, ih _ facts (nextEff + 1) term cont hRest hT hr⟩
           · cases hf1 : m.find? _ <;> rw [hf1] at h
             · cases h
             · cases hf2 : m.find? _ <;> rw [hf2] at h
               · cases h
-              · dsimp only at h
-                cases hr : symExecAirInstsAux mod fn _ _ cuts [] _ _ facts (nextEff + 1) rest term with
+              . dsimp only at h; cases hr : symExecAirInstsAux mod fn _ _ cuts [] _ _ facts (nextEff + 1) rest term with
                 | none => rw [hr] at h; cases h
                 | some cont => rw [hr] at h; cases h; exact ⟨trivial, ih _ facts (nextEff + 1) term cont hRest hT hr⟩
           · cases hf1 : m.find? _ <;> rw [hf1] at h
             · cases h
             · cases hf2 : m.find? _ <;> rw [hf2] at h
               · cases h
-              · dsimp only at h
-                cases hr : symExecAirInstsAux mod fn _ _ cuts [] _ _ facts (nextEff + 1) rest term with
+              . dsimp only at h; cases hr : symExecAirInstsAux mod fn _ _ cuts [] _ _ facts (nextEff + 1) rest term with
                 | none => rw [hr] at h; cases h
                 | some cont => rw [hr] at h; cases h; exact ⟨trivial, ih _ facts (nextEff + 1) term cont hRest hT hr⟩
           · cases hv : symLookupList m _ <;> rw [hv] at h
             · cases h
-            · dsimp only at h
-              simp only [List.contains_nil, Bool.false_eq_true, ite_false] at h
+            . dsimp only at h; simp only [List.contains_nil, Bool.false_eq_true, ite_false] at h
               cases hr : symExecAirInstsAux mod fn _ _ cuts [] _ _ facts (nextEff + 1) rest term with
               | none => rw [hr] at h; cases h
               | some cont => rw [hr] at h; cases h; exact ⟨hIns, ih _ facts (nextEff + 1) term cont hRest hT hr⟩
           · cases hv : symLookupList m _ <;> rw [hv] at h
             · cases h
-            · dsimp only at h
-              split at h
+            . dsimp only at h; split at h
               · split at h
                 · split at h
                   · cases hr : symExecAirInstsAux mod fn _ _ cuts [] _ _ facts (nextEff + 1) rest term with
@@ -6532,13 +4763,10 @@ private theorem symExecAirTree_noInline_calls_in {P : String → Prop} (mod : Ai
                     | none => rw [hr] at h; cases h
                     | some cont => rw [hr] at h; cases h; exact ⟨trivial, ih _ facts (nextEff + 1) term cont hRest hT hr⟩
                   · cases hr1 : symExecAirInstsAux mod fn _ _ cuts [] _ _ facts (nextEff + 1) rest term with
-                    | none => rw [hr1] at h; cases h
-                    | some cL =>
+                    | none => rw [hr1] at h; cases h | some cL =>
                         cases hr2 : symExecAirInstsAux mod fn _ _ cuts [] _ _ facts (nextEff + 1) rest term with
-                        | none => rw [hr1, hr2] at h; cases h
-                        | some cR =>
-                            rw [hr1, hr2] at h; cases h
-                            exact symTreeCallsIn_normIte _
+                        | none => rw [hr1, hr2] at h; cases h | some cR =>
+                            rw [hr1, hr2] at h; cases h; exact symTreeCallsIn_normIte _
                               ⟨trivial, ih _ facts (nextEff + 1) term cL hRest hT hr1⟩
                               ⟨trivial, ih _ facts (nextEff + 1) term cR hRest hT hr2⟩
                 · split at h
@@ -6561,33 +4789,27 @@ private theorem symExecAirTree_noInline_calls_in {P : String → Prop} (mod : Ai
             · cases h
             · cases hf2 : m.find? _ <;> rw [hf2] at h
               · cases h
-              · dsimp only at h
-                cases hr : symExecAirInstsAux mod fn _ _ cuts [] _ _ facts (nextEff + 1) rest term with
-                | none => rw [hr] at h; cases h
-                | some cont =>
-                    rw [hr] at h; cases h
-                    have hc := ih _ facts (nextEff + 1) term cont hRest hT hr
+              . dsimp only at h; cases hr : symExecAirInstsAux mod fn _ _ cuts [] _ _ facts (nextEff + 1) rest term with
+                | none => rw [hr] at h; cases h | some cont =>
+                    rw [hr] at h; cases h; have hc := ih _ facts (nextEff + 1) term cont hRest hT hr
                     exact symTreeCallsIn_normIte _ ⟨trivial, hc⟩ (symTreeCallsIn_normIte _ ⟨trivial, hc⟩ trivial)
           · cases h
           · cases h
           · cases hf : m.find? _ <;> rw [hf] at h
             · cases h
-            · dsimp only at h
-              cases hr : symExecAirInstsAux mod fn _ _ cuts [] _ _ facts (nextEff + 1) rest term with
+            . dsimp only at h; cases hr : symExecAirInstsAux mod fn _ _ cuts [] _ _ facts (nextEff + 1) rest term with
               | none => rw [hr] at h; cases h
               | some cont => rw [hr] at h; cases h; exact ⟨trivial, ih _ facts (nextEff + 1) term cont hRest hT hr⟩
           · cases hf : m.find? _ <;> rw [hf] at h
             · cases h
-            · dsimp only at h
-              cases hr : symExecAirInstsAux mod fn _ _ cuts [] _ _ facts (nextEff + 1) rest term with
+            . dsimp only at h; cases hr : symExecAirInstsAux mod fn _ _ cuts [] _ _ facts (nextEff + 1) rest term with
               | none => rw [hr] at h; cases h
               | some cont => rw [hr] at h; cases h; exact ⟨trivial, ih _ facts (nextEff + 1) term cont hRest hT hr⟩
           · cases hf1 : m.find? _ <;> rw [hf1] at h
             · cases h
             · cases hf2 : m.find? _ <;> rw [hf2] at h
               · cases h
-              · dsimp only at h
-                cases hr : symExecAirInstsAux mod fn _ _ cuts [] _ _ facts (nextEff + 1) rest term with
+              . dsimp only at h; cases hr : symExecAirInstsAux mod fn _ _ cuts [] _ _ facts (nextEff + 1) rest term with
                 | none => rw [hr] at h; cases h
                 | some cont => rw [hr] at h; cases h; exact ⟨trivial, ih _ facts (nextEff + 1) term cont hRest hT hr⟩
           · exact ih _ facts nextEff term tree hRest hT h
@@ -6628,44 +4850,34 @@ private theorem evalSymTree_normFxWorkerCalls_dir_calls
       simp only [normFxWorkerCalls, buildFxWorkerMap_find?] at hn
       cases hfw : ws.find? (fun w => w.workerName == callee) with
       | none =>
-          simp only [hfw, Option.some.injEq] at hn; subst hn
-          cases f1 with
-          | zero => cases fwd <;> simp [evalSymTree] at hev
-          | succ f1' =>
+          simp only [hfw, Option.some.injEq] at hn; subst hn; cases f1 with
+          | zero => cases fwd <;> simp [evalSymTree] at hev | succ f1' =>
               cases fwd <;> simp only [ite_true, Bool.false_eq_true, ite_false] at hev ⊢
               · cases hmap : as.mapM (evalSym slots effEnv) with
                 | none => simp [evalSymTree, hmap] at hev; exact ⟨1, by simp [evalSymTree, hmap, hev]⟩
                 | some vs =>
-                    simp only [evalSymTree, hmap] at hev
-                    obtain ⟨f2, hf2⟩ := hReg callee vs st o f1' hfw hC hev
+                    simp only [evalSymTree, hmap] at hev; cases (hReg callee vs st o f1' hfw hC hev); rename_i f2 hf2
                     exact ⟨f2 + 1, by simp [evalSymTree, hmap, hf2]⟩
               · cases hmap : as.mapM (evalSym slots effEnv) with
                 | none => simp [evalSymTree, hmap] at hev; exact ⟨1, by simp [evalSymTree, hmap, hev]⟩
                 | some vs =>
-                    simp only [evalSymTree, hmap] at hev
-                    obtain ⟨f2, hf2⟩ := hReg callee vs st o f1' hfw hC hev
+                    simp only [evalSymTree, hmap] at hev; cases (hReg callee vs st o f1' hfw hC hev); rename_i f2 hf2
                     exact ⟨f2 + 1, by simp [evalSymTree, hmap, hf2]⟩
       | some w =>
           simp only [hfw] at hn
           cases hchk : w.fixParams.all (fun i => match as[i]? with | some e => exprLow3Zero facts e | none => false) with
-          | false => simp [hchk] at hn
-          | true =>
+          | false => simp [hchk] at hn | true =>
               simp only [hchk, ite_true, Option.some.injEq] at hn; subst hn
               have hwn : w.workerName = callee := beq_iff_eq.mp (List.find?_some (p := fun (x : Stage1FxWorker) => x.workerName == callee) hfw)
-              subst hwn
-              cases f1 with
-              | zero => cases fwd <;> simp [evalSymTree] at hev
-              | succ f1' =>
+              subst hwn; cases f1 with | zero => cases fwd <;> simp [evalSymTree] at hev | succ f1' =>
                   cases fwd with
                   | true =>
-                      simp only [ite_true] at hev ⊢
-                      cases hmap : as.mapM (evalSym slots effEnv) with
+                      simp only [ite_true] at hev |-; cases hmap : as.mapM (evalSym slots effEnv) with
                       | none => simp [evalSymTree, hmap] at hev; exact ⟨1, by simp [evalSymTree, hmap, hev]⟩
                       | some vs =>
                           simp only [evalSymTree, hmap] at hev
                           obtain ⟨f2, hf2⟩ := hWrk w vs st o f1' hfw (low3Args_of_check slots effEnv facts hfa w.fixParams as vs hmap hchk) hev
-                          simp only [ite_true] at hf2
-                          exact ⟨f2 + 1, by simp [evalSymTree, hmap, hf2]⟩
+                          simp only [ite_true] at hf2; exact (.intro (f2 + 1) (by simp [evalSymTree, hmap, hf2]))
                   | false =>
                       simp only [Bool.false_eq_true, ite_false] at hev ⊢
                       cases hmap : as.mapM (evalSym slots effEnv) with
@@ -6676,28 +4888,21 @@ private theorem evalSymTree_normFxWorkerCalls_dir_calls
                           simp only [Bool.false_eq_true, ite_false] at hf2
                           exact ⟨f2 + 1, by simp [evalSymTree, hmap, hf2]⟩
   | branch c t f iht ihf =>
-      intro slots effIdx effEnv facts tL' st o f1 hC hfa hfr hn hev
-      simp only [normFxWorkerCalls] at hn
+      intro slots effIdx effEnv facts tL' st o f1 hC hfa hfr hn hev; simp only [normFxWorkerCalls] at hn
       cases hnt : normFxWorkerCalls (buildFxWorkerMap ws) effIdx (addTreeBranchFacts effIdx c true facts) t with
-      | none => simp [hnt] at hn
-      | some t' =>
+      | none => simp [hnt] at hn | some t' =>
           cases hnf : normFxWorkerCalls (buildFxWorkerMap ws) effIdx (addTreeBranchFacts effIdx c false facts) f with
-          | none => simp [hnt, hnf] at hn
-          | some f' =>
+          | none => simp [hnt, hnf] at hn | some f' =>
               simp only [hnt, hnf, Option.some.injEq] at hn; subst hn
               have hif1 : (if fwd then SymTree.branch c t f else SymTree.branch c t' f') = SymTree.branch c (if fwd then t else t') (if fwd then f else f') := by
                 cases fwd <;> rfl
               have hif2 : (if fwd then SymTree.branch c t' f' else SymTree.branch c t f) = SymTree.branch c (if fwd then t' else t) (if fwd then f' else f) := by
                 cases fwd <;> rfl
-              rw [hif1] at hev; rw [hif2]
-              simp only [evalSymTree] at hev ⊢
+              rw [hif1] at hev; rw [hif2]; simp only [evalSymTree] at hev |-
               cases hc : evalSym slots effEnv c with
-              | none => simp [hc] at hev; exact ⟨0, by simp [hev]⟩
-              | some cv =>
-                  simp only [hc] at hev ⊢
-                  by_cases hnz : (cv != 0) = true
-                  · simp only [hnz, ite_true] at hev ⊢
-                    exact iht slots effIdx effEnv _ t' st o f1 hC.1
+              | none => simp [hc] at hev; exact (.intro 0 (by simp [hev])) | some cv =>
+                  simp only [hc] at hev |-; by_cases hnz : (cv != 0) = true
+                  . simp only [hnz, ite_true] at hev |-; exact iht slots effIdx effEnv _ t' st o f1 hC.1
                       (addTreeBranchFacts_sound slots effEnv effIdx c cv true facts hfa hc hnz)
                       (addTreeBranchFacts_fresh effIdx c true facts hfr) hnt hev
                   · have hnzf : (cv != 0) = false := Bool.eq_false_iff.mpr hnz
@@ -6706,33 +4911,21 @@ private theorem evalSymTree_normFxWorkerCalls_dir_calls
                       (addTreeBranchFacts_sound slots effEnv effIdx c cv false facts hfa hc hnzf)
                       (addTreeBranchFacts_fresh effIdx c false facts hfr) hnf hev
   | letJoin l c ihl ihc =>
-      intro slots effIdx effEnv facts tL' st o f1 hC hfa hfr hn hev
-      simp only [normFxWorkerCalls] at hn
-      cases hnl : normFxWorkerCalls (buildFxWorkerMap ws) effIdx facts l with
-      | none => simp [hnl] at hn
-      | some l' =>
+      intro slots effIdx effEnv facts tL' st o f1 hC hfa hfr hn hev; simp only [normFxWorkerCalls] at hn
+      cases hnl : normFxWorkerCalls (buildFxWorkerMap ws) effIdx facts l with | none => simp [hnl] at hn | some l' =>
           cases hnc : normFxWorkerCalls (buildFxWorkerMap ws) (effIdx + 1) facts c with
-          | none => simp [hnl, hnc] at hn
-          | some c' =>
+          | none => simp [hnl, hnc] at hn | some c' =>
               simp only [hnl, hnc, Option.some.injEq] at hn; subst hn
               have hif1 : (if fwd then SymTree.letJoin l c else SymTree.letJoin l' c') = SymTree.letJoin (if fwd then l else l') (if fwd then c else c') := by cases fwd <;> rfl
               have hif2 : (if fwd then SymTree.letJoin l' c' else SymTree.letJoin l c) = SymTree.letJoin (if fwd then l' else l) (if fwd then c' else c) := by cases fwd <;> rfl
-              rw [hif1] at hev; rw [hif2]
-              simp only [evalSymTree] at hev
+              rw [hif1] at hev; rw [hif2]; simp only [evalSymTree] at hev
               cases hl : evalSymTree onCall1 onCut slots effIdx effEnv (if fwd then l else l') st f1 with
-              | timeout => simp [hl] at hev
-              | done ol =>
+              | timeout => simp [hl] at hev | done ol =>
                   obtain ⟨fl, hfl⟩ := ihl slots effIdx effEnv facts l' st ol f1 hC.1 hfa hfr hnl hl
-                  simp only [hl] at hev
-                  cases ol with
-                  | ub | trap _ _ => cases hev; exact ⟨fl, by simp [evalSymTree, hfl]⟩
-                  | ret rvs _ =>
-                      cases rvs with
-                      | nil => cases hev; exact ⟨fl, by simp [evalSymTree, hfl]⟩
-                      | cons v rs =>
-                          cases rs with
-                          | cons _ _ => cases hev; exact ⟨fl, by simp [evalSymTree, hfl]⟩
-                          | nil =>
+                  simp only [hl] at hev; cases ol with
+                  | ub | trap _ _ => cases hev; exact (.intro fl (by simp [evalSymTree, hfl])) | ret rvs _ =>
+                      cases rvs with | nil => cases hev; exact (.intro fl (by simp [evalSymTree, hfl])) | cons v rs =>
+                          cases rs with | cons _ _ => cases hev; exact (.intro fl (by simp [evalSymTree, hfl])) | nil =>
                               obtain ⟨fc, hfc⟩ := ihc slots (effIdx + 1) (fun j => if j == effIdx then some v else effEnv j) facts c' st o f1 hC.2
                                 (low3FactsHold_update slots effEnv effIdx v facts hfa hfr)
                                 (fun e hm => freshEffs_mono (Nat.le_succ _) (hfr e hm)) hnc hev
@@ -6741,35 +4934,24 @@ private theorem evalSymTree_normFxWorkerCalls_dir_calls
                               have hfcm := evalSymTree_mono onCall2 onCut hMono2 hMonoCut _ slots _ (effIdx + 1) st o fc fm (Nat.le_max_right _ _) hfc
                               exact ⟨fm, by rw [evalSymTree, hflm]; exact hfcm⟩
   | eff e next ih =>
-      intro slots effIdx effEnv facts tL' st o f1 hC hfa hfr hn hev
-      cases e with
+      intro slots effIdx effEnv facts tL' st o f1 hC hfa hfr hn hev; cases e with
       | call callee as =>
           simp only [normFxWorkerCalls, buildFxWorkerMap_find?] at hn
           cases hfw : ws.find? (fun w => w.workerName == callee) with
           | none =>
-              simp only [hfw] at hn
-              cases hnx : normFxWorkerCalls (buildFxWorkerMap ws) (effIdx + 1) facts next with
-              | none => simp [hnx] at hn
-              | some next' =>
+              simp only [hfw] at hn; cases hnx : normFxWorkerCalls (buildFxWorkerMap ws) (effIdx + 1) facts next with
+              | none => simp [hnx] at hn | some next' =>
                   simp only [hnx, Option.map_some, Option.some.injEq] at hn; subst hn
                   have hif1 : (if fwd then SymTree.eff (.call callee as) next else SymTree.eff (.call callee as) next') =
                       SymTree.eff (.call callee as) (if fwd then next else next') := by cases fwd <;> rfl
                   have hif2 : (if fwd then SymTree.eff (.call callee as) next' else SymTree.eff (.call callee as) next) =
                       SymTree.eff (.call callee as) (if fwd then next' else next) := by cases fwd <;> rfl
-                  rw [hif1] at hev; rw [hif2]
-                  cases f1 with
-                  | zero => simp [evalSymTree] at hev
-                  | succ f1' =>
-                      simp only [evalSymTree] at hev
-                      cases hmap : as.mapM (evalSym slots effEnv) with
-                      | none => simp [hmap] at hev; exact ⟨1, by simp [evalSymTree, hmap, hev]⟩
-                      | some vs =>
-                          simp only [hmap] at hev
-                          cases hc : onCall1 callee vs st f1' with
-                          | timeout => simp [hc] at hev
-                          | done co =>
-                              obtain ⟨fc, hfc⟩ := hReg callee vs st co f1' hfw hC.1 hc
-                              simp only [hc] at hev
+                  rw [hif1] at hev; rw [hif2]; cases f1 with | zero => simp [evalSymTree] at hev | succ f1' =>
+                      simp only [evalSymTree] at hev; cases hmap : as.mapM (evalSym slots effEnv) with
+                      | none => simp [hmap] at hev; exact (.intro 1 (by simp [evalSymTree, hmap, hev])) | some vs =>
+                          simp only [hmap] at hev; cases hc : onCall1 callee vs st f1' with
+                          | timeout => simp [hc] at hev | done co =>
+                              cases (hReg callee vs st co f1' hfw hC.1 hc); rename_i fc hfc; simp only [hc] at hev
                               cases co with
                               | ub | trap _ _ => cases hev; exact ⟨fc + 1, by simp [evalSymTree, hmap, hfc]⟩
                               | ret rvs tr' =>
@@ -6790,12 +4972,10 @@ private theorem evalSymTree_normFxWorkerCalls_dir_calls
           | some w =>
               simp only [hfw] at hn
               cases hchk : w.fixParams.all (fun i => match as[i]? with | some e => exprLow3Zero facts e | none => false) with
-              | false => simp [hchk] at hn
-              | true =>
+              | false => simp [hchk] at hn | true =>
                   simp only [hchk, ite_true] at hn
                   cases hnx : normFxWorkerCalls (buildFxWorkerMap ws) (effIdx + 1) facts next with
-                  | none => simp [hnx] at hn
-                  | some next' =>
+                  | none => simp [hnx] at hn | some next' =>
                       simp only [hnx, Option.map_some, Option.some.injEq] at hn; subst hn
                       have hwn : w.workerName = callee := beq_iff_eq.mp (List.find?_some (p := fun (x : Stage1FxWorker) => x.workerName == callee) hfw)
                       subst hwn
@@ -6803,21 +4983,14 @@ private theorem evalSymTree_normFxWorkerCalls_dir_calls
                           SymTree.eff (.call (if fwd then w.workerName else w.ownerName) as) (if fwd then next else next') := by cases fwd <;> rfl
                       have hif2 : (if fwd then SymTree.eff (.call w.ownerName as) next' else SymTree.eff (.call w.workerName as) next) =
                           SymTree.eff (.call (if fwd then w.ownerName else w.workerName) as) (if fwd then next' else next) := by cases fwd <;> rfl
-                      rw [hif1] at hev; rw [hif2]
-                      cases f1 with
-                      | zero => simp [evalSymTree] at hev
-                      | succ f1' =>
-                          simp only [evalSymTree] at hev
-                          cases hmap : as.mapM (evalSym slots effEnv) with
-                          | none => simp [hmap] at hev; exact ⟨1, by simp [evalSymTree, hmap, hev]⟩
-                          | some vs =>
+                      rw [hif1] at hev; rw [hif2]; cases f1 with | zero => simp [evalSymTree] at hev | succ f1' =>
+                          simp only [evalSymTree] at hev; cases hmap : as.mapM (evalSym slots effEnv) with
+                          | none => simp [hmap] at hev; exact (.intro 1 (by simp [evalSymTree, hmap, hev])) | some vs =>
                               simp only [hmap] at hev
                               cases hc : onCall1 (if fwd then w.workerName else w.ownerName) vs st f1' with
-                              | timeout => simp [hc] at hev
-                              | done co =>
+                              | timeout => simp [hc] at hev | done co =>
                                   obtain ⟨fc, hfc⟩ := hWrk w vs st co f1' hfw (low3Args_of_check slots effEnv facts hfa w.fixParams as vs hmap hchk) hc
-                                  simp only [hc] at hev
-                                  cases co with
+                                  simp only [hc] at hev; cases co with
                                   | ub | trap _ _ => cases hev; exact ⟨fc + 1, by simp [evalSymTree, hmap, hfc]⟩
                                   | ret rvs tr' =>
                                       cases rvs with
@@ -6837,22 +5010,17 @@ private theorem evalSymTree_normFxWorkerCalls_dir_calls
       | checkTag ev tag =>
           unfold normFxWorkerCalls at hn; dsimp only at hn
           cases hnx : normFxWorkerCalls (buildFxWorkerMap ws) (effIdx + 1) (if tag == 0 && exprFreshEffs effIdx ev then ev :: facts else facts) next with
-          | none => rw [hnx] at hn; cases hn
-          | some next' =>
+          | none => rw [hnx] at hn; cases hn | some next' =>
               rw [hnx] at hn; cases hn
               have hif1 : (if fwd then SymTree.eff (.checkTag ev tag) next else SymTree.eff (.checkTag ev tag) next') =
                   SymTree.eff (.checkTag ev tag) (if fwd then next else next') := by cases fwd <;> rfl
               have hif2 : (if fwd then SymTree.eff (.checkTag ev tag) next' else SymTree.eff (.checkTag ev tag) next) =
                   SymTree.eff (.checkTag ev tag) (if fwd then next' else next) := by cases fwd <;> rfl
-              rw [hif1] at hev; rw [hif2]
-              simp only [evalSymTree] at hev ⊢
+              rw [hif1] at hev; rw [hif2]; simp only [evalSymTree] at hev |-
               cases hv : evalSym slots effEnv ev with
-              | none => simp only [hv] at hev ⊢; exact ⟨0, hev⟩
-              | some vv =>
-                  simp only [hv] at hev ⊢
-                  cases htag : ((vv.toUInt64 &&& 7).toNat != tag) with
-                  | true => simp only [htag, ite_true] at hev ⊢; exact ⟨0, hev⟩
-                  | false =>
+              | none => simp only [hv] at hev |-; exact (.intro 0 hev) | some vv =>
+                  simp only [hv] at hev |-; cases htag : ((vv.toUInt64 &&& 7).toNat != tag) with
+                  | true => simp only [htag, ite_true] at hev |-; exact (.intro 0 hev) | false =>
                       simp only [htag, Bool.false_eq_true, ite_false] at hev ⊢
                       obtain ⟨hfa1, hfr1⟩ := checkTag0_facts slots effEnv effIdx tag ev vv facts hfa hfr hv htag
                       exact ih slots (effIdx + 1) (fun j => if j == effIdx then some vv else effEnv j) _ next' st o f1 hC.2
@@ -6861,8 +5029,7 @@ private theorem evalSymTree_normFxWorkerCalls_dir_calls
       | divS _ _ | remS _ _ | checkBounds _ _ | load _ _ | store _ _ _ | callRt _ _ | tvecLen _ _ _ | i64Clz _ | printI64 _ | allocFresh _ | reuseInPlace _ _ =>
           simp only [normFxWorkerCalls] at hn
           cases hnx : normFxWorkerCalls (buildFxWorkerMap ws) (effIdx + 1) facts next with
-          | none => simp [hnx] at hn
-          | some next' =>
+          | none => simp [hnx] at hn | some next' =>
               simp only [hnx, Option.map_some, Option.some.injEq] at hn; subst hn
               have hStep : ∀ (e0 : SymEff), (∀ c as, e0 ≠ .call c as) → (∀ ev t, e0 ≠ .checkTag ev t) →
                   evalSymTree onCall1 onCut slots effIdx effEnv (if fwd then SymTree.eff e0 next else SymTree.eff e0 next') st f1 = .done o →
@@ -6878,93 +5045,76 @@ private theorem evalSymTree_normFxWorkerCalls_dir_calls
               exact hStep _ (by intro _ _ h; cases h) (by intro _ _ h; cases h) hev
 
 set_option maxHeartbeats 1600000 in
-/-- Complete two-way finite simulation for every surviving function in both `srcMod` and `optMod`
-    whenever `checkStage1ModSubset = true` (supports dead-function shaking after inlining, 0 sorry!). -/
-theorem checkStage1ModSubset_eval_eq (srcMod optMod : AirMod) (wit : Stage1Witness)
-    (h : checkStage1ModSubset srcMod optMod wit = true) :
-    ∀ fnName args st o,
-      (∃ fH, findFn? srcMod fnName = some fH) →
-      (∃ fL, findFn? optMod fnName = some fL) →
-      ((∃ f1, evalAirFn srcMod fnName args st f1 = .done o) ↔
-       (∃ f2, evalAirFn optMod fnName args st f2 = .done o)) := by
+/- Shared two-way simulation core of the worker-aware Stage 1 checkers: `ClosedOpt` is `fun _ => True` for
+   `checkStage1WithWorkersFast` and the call-closure predicate of `checkStage1ModSubset`. -/
+private theorem stage1Core_eval_eq (srcMod optMod : AirMod) (wit : Stage1Witness) (ClosedOpt : String -> Prop)
+    (hClosedFn : forall fL, Membership.mem optMod.funcs fL -> forall b, Membership.mem fL.blks b ->
+      (forall ins, Membership.mem b.insts ins -> match ins.op with | .call c _ => ClosedOpt c | _ => True) /\
+      (match b.term with | .tailcall c _ => ClosedOpt c | _ => True))
+    (hWrkAll : forall w, Membership.mem wit.fxWorkers w -> findFn? srcMod w.workerName = none /\
+      exists fH fL, findFn? srcMod w.ownerName = some fH /\ findFn? optMod w.workerName = some fL /\
+        checkFxWorkerRefinesFast srcMod optMod (buildAirFnMap srcMod.funcs) (buildAirFnMap optMod.funcs)
+          (TvStrMap.ofList (wit.fnWits.reverse.map (fun w => (w.fnName, w)))) (buildFxWorkerMap wit.fxWorkers)
+          w fH fL = true)
+    (hPair : forall nm, wit.fxWorkers.find? (fun w => w.workerName == nm) = none -> ClosedOpt nm ->
+      (findFn? srcMod nm = none /\ findFn? optMod nm = none) \/
+      exists fH fL, findFn? srcMod nm = some fH /\ findFn? optMod nm = some fL /\
+        checkFnRefinesWFast srcMod optMod (buildAirFnMap srcMod.funcs) (buildAirFnMap optMod.funcs)
+          (TvStrMap.ofList (wit.fnWits.reverse.map (fun w => (w.fnName, w)))) (buildFxWorkerMap wit.fxWorkers)
+          fH fL = true) :
+    forall fnName args st o, (exists fH, findFn? srcMod fnName = some fH) -> ClosedOpt fnName ->
+      ((exists f1, evalAirFn srcMod fnName args st f1 = .done o) <->
+       (exists f2, evalAirFn optMod fnName args st f2 = .done o)) := by
   let witMap := TvStrMap.ofList (wit.fnWits.reverse.map (fun w => (w.fnName, w)))
   let wMap := buildFxWorkerMap wit.fxWorkers
-  let ClosedOpt : String → Prop := fun nm => findFn? optMod nm = none → findFn? srcMod nm = none
-  simp only [checkStage1ModSubset, Bool.and_eq_true] at h
-  obtain ⟨⟨_, hCalls⟩, hSub⟩ := h
-  have hClosedFn : ∀ fL, fL ∈ optMod.funcs →
-      ∀ b, b ∈ fL.blks →
-        (∀ ins, ins ∈ b.insts → match ins.op with | .call c _ => ClosedOpt c | _ => True) ∧
-        (match b.term with | .tailcall c _ => ClosedOpt c | _ => True) := by
-    simp only [checkOptCallsInOpt, List.all_eq_true, Bool.and_eq_true] at hCalls
-    intro fL hfL b hb
-    have hbOk := hCalls fL hfL b hb
-    constructor
-    · intro ins hins
-      have hiOk := hbOk.1 ins hins
-      cases hop : ins.op with
-      | call c _ =>
-          simp only [checkAirInstCallsInOpt, hop, buildAirFnMap_find?] at hiOk
-          intro hno
-          cases hs : findFn? srcMod c with
-          | none => rfl
-          | some fH =>
-              change srcMod.funcs.find? (fun f => f.name == c) = some fH at hs
-              change optMod.funcs.find? (fun f => f.name == c) = none at hno
-              simp [hs, hno] at hiOk
-      | _ => trivial
-    · have htOk := hbOk.2
-      cases ht : b.term with
-      | tailcall c _ =>
-          simp only [checkAirTermCallsInOpt, ht, buildAirFnMap_find?] at htOk
-          intro hno
-          cases hs : findFn? srcMod c with
-          | none => rfl
-          | some fH =>
-              change srcMod.funcs.find? (fun f => f.name == c) = some fH at hs
-              change optMod.funcs.find? (fun f => f.name == c) = none at hno
-              simp [hs, hno] at htOk
-      | _ => trivial
-  have hParts :
-      (∀ w, w ∈ wit.fxWorkers →
-        findFn? srcMod w.workerName = none ∧
-        ∃ fH fL, findFn? srcMod w.ownerName = some fH ∧ findFn? optMod w.workerName = some fL ∧
-          checkFxWorkerRefinesFast srcMod optMod (buildAirFnMap srcMod.funcs) (buildAirFnMap optMod.funcs) witMap wMap w fH fL = true) ∧
-      (∀ fL, fL ∈ optMod.funcs →
-        wit.fxWorkers.find? (fun w => w.workerName == fL.name) = none →
-        ∃ fH, findFn? srcMod fL.name = some fH ∧
-          checkFnRefinesWFast srcMod optMod (buildAirFnMap srcMod.funcs) (buildAirFnMap optMod.funcs) witMap wMap fH fL = true) := by
-    simp only [checkStage1SubsetFast, Bool.and_eq_true, List.all_eq_true] at hSub
-    obtain ⟨⟨_, hWrkAll⟩, hOptAll⟩ := hSub
-    refine ⟨?_, ?_⟩
-    · intro w hm
-      have h1 := hWrkAll w hm
-      simp only [buildAirFnMap_find?] at h1
-      have hnone : findFn? srcMod w.workerName = none := by
-        cases hf : findFn? srcMod w.workerName with
-        | none => rfl
-        | some _ => change srcMod.funcs.find? (fun f => f.name == w.workerName) = some _ at hf; simp [hf] at h1
-      cases hfH : srcMod.funcs.find? (fun f => f.name == w.ownerName) with
-      | none => simp [hfH] at h1
-      | some fH =>
-          cases hfL : optMod.funcs.find? (fun f => f.name == w.workerName) with
-          | none => simp [hfH, hfL] at h1
-          | some fL => simp only [hfH, hfL] at h1; exact ⟨hnone, fH, fL, hfH, hfL, h1.2⟩
-    · intro fL hm hnw
-      have h1 := hOptAll fL hm
-      simp only [buildFxWorkerMap_find?, hnw, buildAirFnMap_find?] at h1
-      cases hfH : srcMod.funcs.find? (fun f => f.name == fL.name) with
-      | none => simp [hfH] at h1
-      | some fH => simp only [hfH] at h1; exact ⟨fH, hfH, h1⟩
-  obtain ⟨hWrkAll, hOptAll⟩ := hParts
-  have hFindOptPair : ∀ nm fL, findFn? optMod nm = some fL →
-      wit.fxWorkers.find? (fun w => w.workerName == nm) = none →
-      ∃ fH, findFn? srcMod nm = some fH ∧
-        checkFnRefinesWFast srcMod optMod (buildAirFnMap srcMod.funcs) (buildAirFnMap optMod.funcs) witMap wMap fH fL = true := by
-    intro nm fL hfL hnw
-    have hm := List.mem_of_find?_eq_some hfL
-    have hnm : fL.name = nm := beq_iff_eq.mp (List.find?_some (p := fun (f : AirFn) => f.name == nm) hfL)
-    subst hnm; exact hOptAll fL hm hnw
+  have hCp : forall fH fL cH cL bH bL,
+      checkFnRefinesWFast srcMod optMod (buildAirFnMap srcMod.funcs) (buildAirFnMap optMod.funcs) witMap wMap fH fL
+        = true -> Membership.mem (resolveFnS1WitFast witMap fH fL).1 (cH, cL) ->
+      findBlk? fH cH = some bH -> findBlk? fL cL = some bL ->
+      varsDistinct bH.params = true /\ varsDistinct bL.params = true /\
+          (let (cps, inl, dep) := resolveFnS1WitFast witMap fH fL
+           match symExecAirTree srcMod fH (cps.map Prod.fst) inl dep (initSymMap bH.params) [] 0 bH.insts bH.term,
+                 symExecAirTree optMod fL (cps.map Prod.snd) [] dep (initSymMap bL.params) [] 0 bL.insts bL.term with
+           | some tH, some tL =>
+               match normFxWorkerCalls wMap 0 [] tL with
+               | some tL1 => symTreeEqModBypass srcMod (buildAirFnMap srcMod.funcs) bH.params.length 0 [] tH
+                   (renameSymTreeCuts (cps.map (fun p => (p.2, p.1))) tL1) = true
+               | none => False
+           | _, _ => False) := by
+    intro fH fL cH cL bH bL hfn hmem hbH hbL
+    simp only [checkFnRefinesWFast, Bool.and_eq_true] at hfn
+    cases hfn; rename_i _ hblks
+    generalize resolveFnS1WitFast witMap fH fL = rw at hmem hblks |-; cases rw; rename_i cps p; cases p; rename_i inl
+        dep
+    cases hfHb : fH.blks <;> cases hfLb : fL.blks <;> simp only [hfHb, hfLb] at hblks
+    all_goals try contradiction
+    cases ht1 : symExecAirTreeFast srcMod fH (buildAirFnMap srcMod.funcs) (buildAirBlkMap ( _ :: _ )) (cps.map Prod.fst)
+        inl dep (initSymMap fH.params) [] 0 _ _ with
+    | none => rw [ht1] at hblks; cases hblks | some _ =>
+        cases ht2 : symExecAirTreeFast optMod fL (buildAirFnMap optMod.funcs) (buildAirBlkMap ( _ :: _ )) (cps.map
+            Prod.snd) [] dep (initSymMap fL.params) [] 0 _ _ with
+        | none => rw [ht1, ht2] at hblks; cases hblks | some _ =>
+            rw [ht1, ht2] at hblks; dsimp only at hblks; cases hn0 : normFxWorkerCalls wMap 0 [] _ with
+            | none => rw [hn0] at hblks; cases hblks | some _ =>
+                rw [hn0] at hblks; simp only [Bool.and_eq_true, List.all_eq_true] at hblks
+                have hc := hblks.2 (cH, cL) hmem; rw [<- hfHb, <- hfLb] at hc
+                change fH.blks.find? (fun b => b.blkId == cH) = some bH at hbH
+                change fL.blks.find? (fun b => b.blkId == cL) = some bL at hbL
+                simp only [checkCutPairRefinesWFast, buildAirBlkMap_find?, hbH, hbL, Bool.and_eq_true] at hc
+                refine .intro hc.1.1.2 (.intro hc.1.2 ?_); dsimp only
+                cases h1' : symExecAirTreeFast srcMod fH (buildAirFnMap srcMod.funcs) (buildAirBlkMap fH.blks) (cps.map
+                    Prod.fst) inl dep (initSymMap bH.params) [] 0 bH.insts bH.term with
+                | none => rw [h1'] at hc; cases hc.2 | some t1 =>
+                    cases h2' : symExecAirTreeFast optMod fL (buildAirFnMap optMod.funcs) (buildAirBlkMap fL.blks)
+                        (cps.map Prod.snd) [] dep (initSymMap bL.params) [] 0 bL.insts bL.term with
+                    | none => rw [h1', h2'] at hc; cases hc.2 | some t2 =>
+                        rw [h1', h2'] at hc; dsimp only at hc
+                        have h1t : symExecAirTree srcMod fH (cps.map Prod.fst) inl dep (initSymMap bH.params) [] 0
+                            bH.insts bH.term = some t1 := h1'
+                        have h2t : symExecAirTree optMod fL (cps.map Prod.snd) [] dep (initSymMap bL.params) [] 0
+                            bL.insts bL.term = some t2 := h2'
+                        rw [h1t, h2t]; dsimp only; cases hn' : normFxWorkerCalls wMap 0 [] t2 with
+                        | none => rw [hn'] at hc; cases hc.2 | some tL1 => rw [hn'] at hc; exact hc.2
   -- Forward strong induction on `f1`
   have hFwdW : ∀ f1,
       (∀ nm args st o, wit.fxWorkers.find? (fun w => w.workerName == nm) = none → ClosedOpt nm →
@@ -7040,33 +5190,22 @@ theorem checkStage1ModSubset_eval_eq (srcMod optMod : AirMod) (wit : Stage1Witne
       all_goals try contradiction
       rw [← hfHb, ← hfLb] at hblks
       cases hsh0 : symExecAirTreeFast srcMod fH (buildAirFnMap srcMod.funcs) (buildAirBlkMap fH.blks) (cps.map Prod.fst) inl dep (initSymMap fH.params) [] 0 _ _ with
-      | none => rw [hsh0] at hblks; cases hblks
-      | some _ =>
+      | none => rw [hsh0] at hblks; cases hblks | some _ =>
           cases hsl0 : symExecAirTreeFast optMod fL (buildAirFnMap optMod.funcs) (buildAirBlkMap fL.blks) (cps.map Prod.snd) [] dep (initSymMap fL.params) [] 0 _ _ with
-          | none => rw [hsh0, hsl0] at hblks; cases hblks
-          | some _ =>
-              rw [hsh0, hsl0] at hblks; dsimp only at hblks
-              cases hn0 : normFxWorkerCalls wMap 0 [] _ with
-              | none => rw [hn0] at hblks; cases hblks
-              | some _ =>
-                  rw [hn0] at hblks; simp only [Bool.and_eq_true, List.all_eq_true] at hblks
-                  dsimp only at hRel
+          | none => rw [hsh0, hsl0] at hblks; cases hblks | some _ =>
+              rw [hsh0, hsl0] at hblks; dsimp only at hblks; cases hn0 : normFxWorkerCalls wMap 0 [] _ with
+              | none => rw [hn0] at hblks; cases hblks | some _ =>
+                  rw [hn0] at hblks; simp only [Bool.and_eq_true, List.all_eq_true] at hblks; dsimp only at hRel
                   cases htH : symExecAirTree srcMod fH (cps.map Prod.fst) inl dep (initSymMap psH) [] 0 bH.insts bH.term with
-                  | none => rw [htH] at hRel; exact False.elim hRel
-                  | some tH =>
+                  | none => rw [htH] at hRel; exact False.elim hRel | some tH =>
                       cases htL : symExecAirTree optMod fL (cps.map Prod.snd) [] dep (initSymMap psL) [] 0 bL.insts bL.term with
-                      | none => rw [htH, htL] at hRel; exact False.elim hRel
-                      | some tL =>
-                          rw [htH, htL] at hRel; dsimp only at hRel
-                          cases hntL : normFxWorkerCalls wMap 0 [] tL with
-                          | none => rw [hntL] at hRel; exact False.elim hRel
-                          | some tL1 =>
-                              rw [hntL] at hRel; dsimp only at hRel
-                              let revMap := cps.map (fun p => (p.2, p.1))
+                      | none => rw [htH, htL] at hRel; exact False.elim hRel | some tL =>
+                          rw [htH, htL] at hRel; dsimp only at hRel; cases hntL : normFxWorkerCalls wMap 0 [] tL with
+                          | none => rw [hntL] at hRel; exact False.elim hRel | some tL1 =>
+                              rw [hntL] at hRel; dsimp only at hRel; let revMap := cps.map (fun p => (p.2, p.1))
                               let onCutH : BlockId → List Int64 → AirState → Nat → EvalRes := fun cid as st' f' =>
                                 match cps.find? (fun p => p.1 == cid) with
-                                | some (_, cL') => cutOracle optMod fL cL' as st' f'
-                                | none => .timeout
+                                | some (_, cL') => cutOracle optMod fL cL' as st' f' | none => .timeout
                               let onCutL : BlockId → List Int64 → AirState → Nat → EvalRes := fun cid as st' f' =>
                                 if (cps.map Prod.snd).contains cid then cutOracle optMod fL cid as st' f' else onCutH cid as st' f'
                               have honHMono : ∀ c as st' o' fa fb, fa ≤ fb → onCutH c as st' fa = .done o' → onCutH c as st' fb = .done o' := fun _ _ _ _ _ _ _ h0 => h0
@@ -7111,17 +5250,14 @@ theorem checkStage1ModSubset_eval_eq (srcMod optMod : AirMod) (wit : Stage1Witne
                                 (fun h0 => by cases h0) psH.length tH (renameSymTreeCuts revMap tL1)
                                 (fun i => args[i]?) [] st o ft1
                                 (slots_def_of_len args psH.length hlenA) (fun _ hm => by cases hm) (fun _ hm => by cases hm) hRel hft1
-                              simp only [ite_true] at hft2
-                              have hCutRen : ∀ cid as st' f',
+                              simp only [ite_true] at hft2; have hCutRen : forall cid as st' f',
                                   onCutH (match revMap.find? (fun p => p.1 == cid) with | some (_, c') => c' | none => cid) as st' f' =
                                   onCutL cid as st' f' := by
                                 intro cid as st' f'
                                 cases hms : (cps.map Prod.snd).contains cid with
                                 | false =>
                                     have hnone : revMap.find? (fun p => p.1 == cid) = none := by
-                                      cases hf : revMap.find? (fun p => p.1 == cid) with
-                                      | none => rfl
-                                      | some p =>
+                                      cases hf : revMap.find? (fun p => p.1 == cid) with | none => rfl | some p =>
                                           have hm0 := List.mem_of_find?_eq_some hf
                                           have hpe : p.1 = cid := beq_iff_eq.mp (List.find?_some (p := fun (q : BlockId × BlockId) => q.1 == cid) hf)
                                           simp only [revMap, List.mem_map] at hm0
@@ -7153,28 +5289,16 @@ theorem checkStage1ModSubset_eval_eq (srcMod optMod : AirMod) (wit : Stage1Witne
                                   simp only [onCutL, hcm, ite_true] at hc
                                   exact cutOracle_elim optMod fL c b as e1 e1' st' o' f' hfb hbe hc) hft3
     refine ⟨?_, ?_, ?_⟩
-    · intro nm args st o hnw hcl h1
-      simp only [evalAirFn] at h1
-      cases hfL : findFn? optMod nm with
-      | none =>
-          have hfH := hcl hfL
-          simp only [hfH] at h1
-          exact ⟨0, by simp only [evalAirFn, hfL]; exact h1⟩
-      | some fL =>
-          obtain ⟨fH, hfH, hfn⟩ := hFindOptPair nm fL hfL hnw
-          have hfLm := List.mem_of_find?_eq_some hfL
-          have hfn0 := hfn
+    . intro nm args st o hnw hcl h1; simp only [evalAirFn] at h1; cases hPair nm hnw hcl with
+      | inl hn => simp only [hn.1] at h1; exact .intro 0 (by simp only [evalAirFn, hn.2]; exact h1) | inr hs =>
+          cases hs; rename_i fH hs; cases hs; rename_i fL hs; cases hs; rename_i hfH hs; cases hs; rename_i hfL hfn
+          have hfLm := List.mem_of_find?_eq_some hfL; have hfn0 := hfn
           simp only [checkFnRefinesWFast, Bool.and_eq_true, beq_iff_eq] at hfn
           obtain ⟨⟨⟨⟨⟨⟨⟨_, hplen⟩, hdistH⟩, hdistL⟩, _⟩, _⟩, _⟩, hblks⟩ := hfn
-          cases hfHb : fH.blks with
-          | nil => simp [hfHb] at hblks
-          | cons bH0 _ =>
-              cases hfLb : fL.blks with
-              | nil => simp [hfHb, hfLb] at hblks
-              | cons bL0 _ =>
+          cases hfHb : fH.blks with | nil => simp [hfHb] at hblks | cons bH0 _ =>
+              cases hfLb : fL.blks with | nil => simp [hfHb, hfLb] at hblks | cons bL0 _ =>
                   have hbL0m : bL0 ∈ fL.blks := by rw [hfLb]; exact List.mem_cons_self ..
-                  simp only [hfH, hfHb] at h1
-                  cases hbindH : envBindList emptyEnv fH.params args with
+                  simp only [hfH, hfHb] at h1; cases hbindH : envBindList emptyEnv fH.params args with
                   | none =>
                       simp only [hbindH] at h1
                       have hne : fL.params.length ≠ args.length := by
@@ -7186,8 +5310,7 @@ theorem checkStage1ModSubset_eval_eq (srcMod optMod : AirMod) (wit : Stage1Witne
                         | some _ => have his := envBindList_isSome_iff emptyEnv fL.params args; rw [hb] at his; exact absurd (beq_iff_eq.mp his.symm) hne
                       exact ⟨0, by simp only [evalAirFn, hfL, hfLb, hbindL]; exact h1⟩
                   | some eH0 =>
-                      simp only [hbindH] at h1
-                      have hlen : fL.params.length = args.length := by
+                      simp only [hbindH] at h1; have hlen : fL.params.length = args.length := by
                         rw [← hplen]; have his := envBindList_isSome_iff emptyEnv fH.params args
                         rw [hbindH] at his; exact beq_iff_eq.mp his.symm
                       cases hbindL : envBindList emptyEnv fL.params args with
@@ -7205,36 +5328,27 @@ theorem checkStage1ModSubset_eval_eq (srcMod optMod : AirMod) (wit : Stage1Witne
                             rw [← hfHb, ← hfLb] at hblks
                             generalize resolveFnS1WitFast witMap fH fL = rw at hblks ⊢; rcases rw with ⟨cps, inl, dep⟩; dsimp only at hblks ⊢
                             cases ht1 : symExecAirTreeFast srcMod fH (buildAirFnMap srcMod.funcs) (buildAirBlkMap fH.blks) (cps.map Prod.fst) inl dep (initSymMap fH.params) [] 0 bH0.insts bH0.term with
-                            | none => rw [ht1] at hblks; cases hblks
-                            | some t1 =>
+                            | none => rw [ht1] at hblks; cases hblks | some t1 =>
                                 cases ht2 : symExecAirTreeFast optMod fL (buildAirFnMap optMod.funcs) (buildAirBlkMap fL.blks) (cps.map Prod.snd) [] dep (initSymMap fL.params) [] 0 bL0.insts bL0.term with
-                                | none => rw [ht1, ht2] at hblks; cases hblks
-                                | some t2 =>
+                                | none => rw [ht1, ht2] at hblks; cases hblks | some t2 =>
                                     rw [ht1, ht2] at hblks; dsimp only at hblks
                                     have ht1' : symExecAirTree srcMod fH (cps.map Prod.fst) inl dep (initSymMap fH.params) [] 0 bH0.insts bH0.term = some t1 := ht1
                                     have ht2' : symExecAirTree optMod fL (cps.map Prod.snd) [] dep (initSymMap fL.params) [] 0 bL0.insts bL0.term = some t2 := ht2
-                                    rw [ht1', ht2']; dsimp only
-                                    cases hn : normFxWorkerCalls wMap 0 [] t2 with
+                                    rw [ht1', ht2']; dsimp only; cases hn : normFxWorkerCalls wMap 0 [] t2 with
                                     | none => rw [hn] at hblks; cases hblks
                                     | some tL1 => rw [hn] at hblks; simp only [Bool.and_eq_true] at hblks; exact hblks.1
                           obtain ⟨f2, hf2⟩ := hRunBlkW fH fL bH0 bL0 fH.params fL.params emptyEnv eH0 emptyEnv eL0 args st o hfLm hbL0m hfn0 hdistH hdistL hbindH hbindL hRel h1
                           exact ⟨f2, by simp only [evalAirFn, hfL, hfLb, hbindL]; exact hf2⟩
-    · intro w args st o hfw hlow h1
-      have hwm := List.mem_of_find?_eq_some hfw
+    . intro w args st o hfw hlow h1; have hwm := List.mem_of_find?_eq_some hfw
       obtain ⟨_, fH, fL, hfH, hfL, hchkW⟩ := hWrkAll w hwm
       have hfLm := List.mem_of_find?_eq_some hfL
       simp only [checkFxWorkerRefinesFast, Bool.and_eq_true, beq_iff_eq] at hchkW
       obtain ⟨⟨⟨⟨⟨⟨_, hplen⟩, hdistH⟩, hdistL⟩, _⟩, _⟩, hblks⟩ := hchkW
       generalize resolveFnS1WitFast witMap fH fL = rw at hblks; rcases rw with ⟨_, inl, dep⟩
-      cases hfHb : fH.blks with
-      | nil => simp [hfHb] at hblks
-      | cons bH0 _ =>
-          cases hfLb : fL.blks with
-          | nil => simp [hfHb, hfLb] at hblks
-          | cons bL0 _ =>
+      cases hfHb : fH.blks with | nil => simp [hfHb] at hblks | cons bH0 _ =>
+          cases hfLb : fL.blks with | nil => simp [hfHb, hfLb] at hblks | cons bL0 _ =>
               have hbL0m : bL0 ∈ fL.blks := by rw [hfLb]; exact List.mem_cons_self ..
-              simp only [evalAirFn, hfH, hfHb] at h1
-              cases hbindH : envBindList emptyEnv fH.params args with
+              simp only [evalAirFn, hfH, hfHb] at h1; cases hbindH : envBindList emptyEnv fH.params args with
               | none =>
                   simp only [hbindH] at h1
                   have hne : fL.params.length ≠ args.length := by
@@ -7246,8 +5360,7 @@ theorem checkStage1ModSubset_eval_eq (srcMod optMod : AirMod) (wit : Stage1Witne
                     | some _ => have his := envBindList_isSome_iff emptyEnv fL.params args; rw [hb] at his; exact absurd (beq_iff_eq.mp his.symm) hne
                   exact ⟨0, by simp only [evalAirFn, hfL, hfLb, hbindL]; exact h1⟩
               | some eH0 =>
-                  simp only [hbindH] at h1
-                  have hlenL : fL.params.length = args.length := by
+                  simp only [hbindH] at h1; have hlenL : fL.params.length = args.length := by
                     rw [← hplen]; have his := envBindList_isSome_iff emptyEnv fH.params args
                     rw [hbindH] at his; exact beq_iff_eq.mp his.symm
                   cases hbindL : envBindList emptyEnv fL.params args with
@@ -7255,15 +5368,12 @@ theorem checkStage1ModSubset_eval_eq (srcMod optMod : AirMod) (wit : Stage1Witne
                   | some eL0 =>
                       simp only [hfHb, hfLb] at hblks; rw [← hfHb, ← hfLb] at hblks
                       cases htH : symExecAirTreeFast srcMod fH (buildAirFnMap srcMod.funcs) (buildAirBlkMap fH.blks) [] inl dep (initSymMap fH.params) (w.fixParams.map SymExpr.slot) 0 bH0.insts bH0.term with
-                      | none => rw [htH] at hblks; cases hblks
-                      | some tH =>
+                      | none => rw [htH] at hblks; cases hblks | some tH =>
                           cases htL : symExecAirTreeFast optMod fL (buildAirFnMap optMod.funcs) (buildAirBlkMap fL.blks) [] [] dep (initSymMap fL.params) (w.fixParams.map SymExpr.slot) 0 bL0.insts bL0.term with
-                          | none => rw [htH, htL] at hblks; cases hblks
-                          | some tL =>
+                          | none => rw [htH, htL] at hblks; cases hblks | some tL =>
                               rw [htH, htL] at hblks; dsimp only at hblks
                               cases hntL : normFxWorkerCalls wMap 0 (w.fixParams.map SymExpr.slot) tL with
-                              | none => rw [hntL] at hblks; cases hblks
-                              | some tL1 =>
+                              | none => rw [hntL] at hblks; cases hblks | some tL1 =>
                                   rw [hntL] at hblks; dsimp only at hblks
                                   obtain ⟨hfa0, hfr0⟩ := low3Facts_of_low3Args w.fixParams args hlow
                                   let noCut : BlockId → List Int64 → AirState → Nat → EvalRes := fun _ _ _ _ => .timeout
@@ -7279,8 +5389,7 @@ theorem checkStage1ModSubset_eval_eq (srcMod optMod : AirMod) (wit : Stage1Witne
                                     (fun nm as st' o' f h0 => let ⟨f', _, hev⟩ := hSrcOr_elim nm as st' o' f h0; ⟨f', hev⟩)
                                     (fun h0 => by cases h0) fH.params.length tH tL1 (fun i => args[i]?) (w.fixParams.map SymExpr.slot) st o ft1
                                     (slots_def_of_len args fH.params.length hlenH) hfa0 hfr0 hblks hft1
-                                  simp only [ite_true] at hft2
-                                  have htLCalls : SymTreeCallsIn ClosedOpt tL :=
+                                  simp only [ite_true] at hft2; have htLCalls : SymTreeCallsIn ClosedOpt tL :=
                                     symExecAirTree_noInline_calls_in optMod fL (hClosedFn fL hfLm) dep []
                                       (initSymMap fL.params) (w.fixParams.map SymExpr.slot) 0 bL0.insts bL0.term tL (hClosedFn fL hfLm bL0 hbL0m).1 (hClosedFn fL hfLm bL0 hbL0m).2 htL
                                   obtain ⟨ft3, hft3⟩ := evalSymTree_normFxWorkerCalls_dir_calls wit.fxWorkers false srcCallOr (evalAirFn optMod) noCut
@@ -7295,52 +5404,7 @@ theorem checkStage1ModSubset_eval_eq (srcMod optMod : AirMod) (wit : Stage1Witne
                                   exact ⟨f2, by simp only [evalAirFn, hfL, hfLb, hbindL]; exact hf2⟩
     · intro fH fL cH cL bH bL e0H eH args st o hfLm hfn hmem hbH hbL hbindH h1 e0L eL hbindL
       have hbLm : bL ∈ fL.blks := List.mem_of_find?_eq_some hbL
-      have hfn0 := hfn
-      simp only [checkFnRefinesWFast, Bool.and_eq_true] at hfn
-      obtain ⟨_, hblks⟩ := hfn
-      have hcp : varsDistinct bH.params = true ∧ varsDistinct bL.params = true ∧
-          (let (cps, inl, dep) := resolveFnS1WitFast witMap fH fL
-           match symExecAirTree srcMod fH (cps.map Prod.fst) inl dep (initSymMap bH.params) [] 0 bH.insts bH.term,
-                 symExecAirTree optMod fL (cps.map Prod.snd) [] dep (initSymMap bL.params) [] 0 bL.insts bL.term with
-           | some tH, some tL =>
-               match normFxWorkerCalls wMap 0 [] tL with
-               | some tL1 => symTreeEqModBypass srcMod (buildAirFnMap srcMod.funcs) bH.params.length 0 [] tH (renameSymTreeCuts (cps.map (fun p => (p.2, p.1))) tL1) = true
-               | none => False
-           | _, _ => False) := by
-        generalize resolveFnS1WitFast witMap fH fL = rw at hmem hblks ⊢; rcases rw with ⟨cps, inl, dep⟩
-        cases hfHb : fH.blks <;> cases hfLb : fL.blks <;> simp only [hfHb, hfLb] at hblks
-        all_goals try contradiction
-        cases ht1 : symExecAirTreeFast srcMod fH (buildAirFnMap srcMod.funcs) (buildAirBlkMap ( _ :: _ )) (cps.map Prod.fst) inl dep (initSymMap fH.params) [] 0 _ _ with
-        | none => rw [ht1] at hblks; cases hblks
-        | some _ =>
-            cases ht2 : symExecAirTreeFast optMod fL (buildAirFnMap optMod.funcs) (buildAirBlkMap ( _ :: _ )) (cps.map Prod.snd) [] dep (initSymMap fL.params) [] 0 _ _ with
-            | none => rw [ht1, ht2] at hblks; cases hblks
-            | some _ =>
-                rw [ht1, ht2] at hblks; dsimp only at hblks
-                cases hn0 : normFxWorkerCalls wMap 0 [] _ with
-                | none => rw [hn0] at hblks; cases hblks
-                | some _ =>
-                    rw [hn0] at hblks; simp only [Bool.and_eq_true, List.all_eq_true] at hblks
-                    have hc := hblks.2 (cH, cL) hmem
-                    rw [← hfHb, ← hfLb] at hc
-                    change fH.blks.find? (fun b => b.blkId == cH) = some bH at hbH
-                    change fL.blks.find? (fun b => b.blkId == cL) = some bL at hbL
-                    simp only [checkCutPairRefinesWFast, buildAirBlkMap_find?, hbH, hbL, Bool.and_eq_true] at hc
-                    refine ⟨hc.1.1.2, hc.1.2, ?_⟩
-                    dsimp only
-                    cases h1' : symExecAirTreeFast srcMod fH (buildAirFnMap srcMod.funcs) (buildAirBlkMap fH.blks) (cps.map Prod.fst) inl dep (initSymMap bH.params) [] 0 bH.insts bH.term with
-                    | none => rw [h1'] at hc; cases hc.2
-                    | some t1 =>
-                        cases h2' : symExecAirTreeFast optMod fL (buildAirFnMap optMod.funcs) (buildAirBlkMap fL.blks) (cps.map Prod.snd) [] dep (initSymMap bL.params) [] 0 bL.insts bL.term with
-                        | none => rw [h1', h2'] at hc; cases hc.2
-                        | some t2 =>
-                            rw [h1', h2'] at hc; dsimp only at hc
-                            have h1t : symExecAirTree srcMod fH (cps.map Prod.fst) inl dep (initSymMap bH.params) [] 0 bH.insts bH.term = some t1 := h1'
-                            have h2t : symExecAirTree optMod fL (cps.map Prod.snd) [] dep (initSymMap bL.params) [] 0 bL.insts bL.term = some t2 := h2'
-                            rw [h1t, h2t]; dsimp only
-                            cases hn' : normFxWorkerCalls wMap 0 [] t2 with
-                            | none => rw [hn'] at hc; cases hc.2
-                            | some tL1 => rw [hn'] at hc; exact hc.2
+      have hfn0 := hfn; have hcp := hCp fH fL cH cL bH bL hfn hmem hbH hbL
       exact hRunBlkW fH fL bH bL bH.params bL.params e0H eH e0L eL args st o hfLm hbLm hfn0 hcp.1 hcp.2.1 hbindH hbindL hcp.2.2 h1
   -- Backward strong induction on `f2`
   have hBwdW : ∀ f2,
@@ -7417,29 +5481,19 @@ theorem checkStage1ModSubset_eval_eq (srcMod optMod : AirMod) (wit : Stage1Witne
       all_goals try contradiction
       rw [← hfHb, ← hfLb] at hblks
       cases hsh0 : symExecAirTreeFast srcMod fH (buildAirFnMap srcMod.funcs) (buildAirBlkMap fH.blks) (cps.map Prod.fst) inl dep (initSymMap fH.params) [] 0 _ _ with
-      | none => rw [hsh0] at hblks; cases hblks
-      | some _ =>
+      | none => rw [hsh0] at hblks; cases hblks | some _ =>
           cases hsl0 : symExecAirTreeFast optMod fL (buildAirFnMap optMod.funcs) (buildAirBlkMap fL.blks) (cps.map Prod.snd) [] dep (initSymMap fL.params) [] 0 _ _ with
-          | none => rw [hsh0, hsl0] at hblks; cases hblks
-          | some _ =>
-              rw [hsh0, hsl0] at hblks; dsimp only at hblks
-              cases hn0 : normFxWorkerCalls wMap 0 [] _ with
-              | none => rw [hn0] at hblks; cases hblks
-              | some _ =>
-                  rw [hn0] at hblks; simp only [Bool.and_eq_true, List.all_eq_true] at hblks
-                  dsimp only at hRel
+          | none => rw [hsh0, hsl0] at hblks; cases hblks | some _ =>
+              rw [hsh0, hsl0] at hblks; dsimp only at hblks; cases hn0 : normFxWorkerCalls wMap 0 [] _ with
+              | none => rw [hn0] at hblks; cases hblks | some _ =>
+                  rw [hn0] at hblks; simp only [Bool.and_eq_true, List.all_eq_true] at hblks; dsimp only at hRel
                   cases htH : symExecAirTree srcMod fH (cps.map Prod.fst) inl dep (initSymMap psH) [] 0 bH.insts bH.term with
-                  | none => rw [htH] at hRel; exact False.elim hRel
-                  | some tH =>
+                  | none => rw [htH] at hRel; exact False.elim hRel | some tH =>
                       cases htL : symExecAirTree optMod fL (cps.map Prod.snd) [] dep (initSymMap psL) [] 0 bL.insts bL.term with
-                      | none => rw [htH, htL] at hRel; exact False.elim hRel
-                      | some tL =>
-                          rw [htH, htL] at hRel; dsimp only at hRel
-                          cases hntL : normFxWorkerCalls wMap 0 [] tL with
-                          | none => rw [hntL] at hRel; exact False.elim hRel
-                          | some tL1 =>
-                              rw [hntL] at hRel; dsimp only at hRel
-                              let revMap := cps.map (fun p => (p.2, p.1))
+                      | none => rw [htH, htL] at hRel; exact False.elim hRel | some tL =>
+                          rw [htH, htL] at hRel; dsimp only at hRel; cases hntL : normFxWorkerCalls wMap 0 [] tL with
+                          | none => rw [hntL] at hRel; exact False.elim hRel | some tL1 =>
+                              rw [hntL] at hRel; dsimp only at hRel; let revMap := cps.map (fun p => (p.2, p.1))
                               let onCutH : BlockId → List Int64 → AirState → Nat → EvalRes := cutOracle srcMod fH
                               let onCutL : BlockId → List Int64 → AirState → Nat → EvalRes := fun cid as st' f' =>
                                 match revMap.find? (fun p => p.1 == cid) with
@@ -7485,8 +5539,7 @@ theorem checkStage1ModSubset_eval_eq (srcMod optMod : AirMod) (wit : Stage1Witne
                               obtain ⟨ft2, hft2⟩ := evalSymTree_normFxWorkerCalls_dir_calls wit.fxWorkers true optCallOr (evalAirFn srcMod) onCutL
                                 (evalAirFn_mono srcMod) honLMono hRegB hWrkB tL (fun i => args[i]?) 0 (fun _ => none) [] tL1 st o ft1
                                 htLCalls (fun _ hm => by cases hm) (fun _ hm => by cases hm) hntL hft1
-                              simp only [ite_true] at hft2
-                              have hCutRen : ∀ cid as st' f',
+                              simp only [ite_true] at hft2; have hCutRen : forall cid as st' f',
                                   onCutH (match revMap.find? (fun p => p.1 == cid) with | some (_, c') => c' | none => cid) as st' f' =
                                   onCutL cid as st' f' := fun cid as st' f' => by
                                     simp only [onCutH, onCutL]; cases revMap.find? (fun p => p.1 == cid) <;> rfl
@@ -7508,28 +5561,16 @@ theorem checkStage1ModSubset_eval_eq (srcMod optMod : AirMod) (wit : Stage1Witne
                               exact hBH o ft3 (fun nm as st' o' f' _ h0 => ⟨f', h0⟩)
                                 (fun c b as e1 e1' st' o' f' _ hfb hbe _ hc => cutOracle_elim srcMod fH c b as e1 e1' st' o' f' hfb hbe hc) hft3
     refine ⟨?_, ?_, ?_⟩
-    · intro nm args st o hnw hcl h2
-      simp only [evalAirFn] at h2
-      cases hfL : findFn? optMod nm with
-      | none =>
-          simp only [hfL] at h2
-          have hfH := hcl hfL
-          exact ⟨0, by simp only [evalAirFn, hfH]; exact h2⟩
-      | some fL =>
-          obtain ⟨fH, hfH, hfn⟩ := hFindOptPair nm fL hfL hnw
-          have hfLm := List.mem_of_find?_eq_some hfL
-          have hfn0 := hfn
+    . intro nm args st o hnw hcl h2; simp only [evalAirFn] at h2; cases hPair nm hnw hcl with
+      | inl hn => simp only [hn.2] at h2; exact .intro 0 (by simp only [evalAirFn, hn.1]; exact h2) | inr hs =>
+          cases hs; rename_i fH hs; cases hs; rename_i fL hs; cases hs; rename_i hfH hs; cases hs; rename_i hfL hfn
+          have hfLm := List.mem_of_find?_eq_some hfL; have hfn0 := hfn
           simp only [checkFnRefinesWFast, Bool.and_eq_true, beq_iff_eq] at hfn
           obtain ⟨⟨⟨⟨⟨⟨⟨_, hplen⟩, hdistH⟩, hdistL⟩, _⟩, _⟩, _⟩, hblks⟩ := hfn
-          cases hfHb : fH.blks with
-          | nil => simp [hfHb] at hblks
-          | cons bH0 _ =>
-              cases hfLb : fL.blks with
-              | nil => simp [hfHb, hfLb] at hblks
-              | cons bL0 _ =>
+          cases hfHb : fH.blks with | nil => simp [hfHb] at hblks | cons bH0 _ =>
+              cases hfLb : fL.blks with | nil => simp [hfHb, hfLb] at hblks | cons bL0 _ =>
                   have hbL0m : bL0 ∈ fL.blks := by rw [hfLb]; exact List.mem_cons_self ..
-                  simp only [hfL, hfLb] at h2
-                  cases hbindL : envBindList emptyEnv fL.params args with
+                  simp only [hfL, hfLb] at h2; cases hbindL : envBindList emptyEnv fL.params args with
                   | none =>
                       simp only [hbindL] at h2
                       have hne : fH.params.length ≠ args.length := by
@@ -7541,8 +5582,7 @@ theorem checkStage1ModSubset_eval_eq (srcMod optMod : AirMod) (wit : Stage1Witne
                         | some _ => have his := envBindList_isSome_iff emptyEnv fH.params args; rw [hb] at his; exact absurd (beq_iff_eq.mp his.symm) hne
                       exact ⟨0, by simp only [evalAirFn, hfH, hfHb, hbindH]; exact h2⟩
                   | some eL0 =>
-                      simp only [hbindL] at h2
-                      have hlen : fH.params.length = args.length := by
+                      simp only [hbindL] at h2; have hlen : fH.params.length = args.length := by
                         rw [hplen]; have his := envBindList_isSome_iff emptyEnv fL.params args
                         rw [hbindL] at his; exact beq_iff_eq.mp his.symm
                       cases hbindH : envBindList emptyEnv fH.params args with
@@ -7560,36 +5600,27 @@ theorem checkStage1ModSubset_eval_eq (srcMod optMod : AirMod) (wit : Stage1Witne
                             rw [← hfHb, ← hfLb] at hblks
                             generalize resolveFnS1WitFast witMap fH fL = rw at hblks ⊢; rcases rw with ⟨cps, inl, dep⟩; dsimp only at hblks ⊢
                             cases ht1 : symExecAirTreeFast srcMod fH (buildAirFnMap srcMod.funcs) (buildAirBlkMap fH.blks) (cps.map Prod.fst) inl dep (initSymMap fH.params) [] 0 bH0.insts bH0.term with
-                            | none => rw [ht1] at hblks; cases hblks
-                            | some t1 =>
+                            | none => rw [ht1] at hblks; cases hblks | some t1 =>
                                 cases ht2 : symExecAirTreeFast optMod fL (buildAirFnMap optMod.funcs) (buildAirBlkMap fL.blks) (cps.map Prod.snd) [] dep (initSymMap fL.params) [] 0 bL0.insts bL0.term with
-                                | none => rw [ht1, ht2] at hblks; cases hblks
-                                | some t2 =>
+                                | none => rw [ht1, ht2] at hblks; cases hblks | some t2 =>
                                     rw [ht1, ht2] at hblks; dsimp only at hblks
                                     have ht1' : symExecAirTree srcMod fH (cps.map Prod.fst) inl dep (initSymMap fH.params) [] 0 bH0.insts bH0.term = some t1 := ht1
                                     have ht2' : symExecAirTree optMod fL (cps.map Prod.snd) [] dep (initSymMap fL.params) [] 0 bL0.insts bL0.term = some t2 := ht2
-                                    rw [ht1', ht2']; dsimp only
-                                    cases hn : normFxWorkerCalls wMap 0 [] t2 with
+                                    rw [ht1', ht2']; dsimp only; cases hn : normFxWorkerCalls wMap 0 [] t2 with
                                     | none => rw [hn] at hblks; cases hblks
                                     | some tL1 => rw [hn] at hblks; simp only [Bool.and_eq_true] at hblks; exact hblks.1
                           obtain ⟨f1, hf1⟩ := hRunBlkWB fH fL bH0 bL0 fH.params fL.params emptyEnv eH0 emptyEnv eL0 args st o hfLm hbL0m hfn0 hdistH hdistL hbindH hbindL hRel h2
                           exact ⟨f1, by simp only [evalAirFn, hfH, hfHb, hbindH]; exact hf1⟩
-    · intro w args st o hfw hlow h2
-      have hwm := List.mem_of_find?_eq_some hfw
+    . intro w args st o hfw hlow h2; have hwm := List.mem_of_find?_eq_some hfw
       obtain ⟨_, fH, fL, hfH, hfL, hchkW⟩ := hWrkAll w hwm
       have hfLm := List.mem_of_find?_eq_some hfL
       simp only [checkFxWorkerRefinesFast, Bool.and_eq_true, beq_iff_eq] at hchkW
       obtain ⟨⟨⟨⟨⟨⟨_, hplen⟩, hdistH⟩, hdistL⟩, _⟩, _⟩, hblks⟩ := hchkW
       generalize resolveFnS1WitFast witMap fH fL = rw at hblks; rcases rw with ⟨_, inl, dep⟩
-      cases hfHb : fH.blks with
-      | nil => simp [hfHb] at hblks
-      | cons bH0 _ =>
-          cases hfLb : fL.blks with
-          | nil => simp [hfHb, hfLb] at hblks
-          | cons bL0 _ =>
+      cases hfHb : fH.blks with | nil => simp [hfHb] at hblks | cons bH0 _ =>
+          cases hfLb : fL.blks with | nil => simp [hfHb, hfLb] at hblks | cons bL0 _ =>
               have hbL0m : bL0 ∈ fL.blks := by rw [hfLb]; exact List.mem_cons_self ..
-              simp only [evalAirFn, hfL, hfLb] at h2
-              cases hbindL : envBindList emptyEnv fL.params args with
+              simp only [evalAirFn, hfL, hfLb] at h2; cases hbindL : envBindList emptyEnv fL.params args with
               | none =>
                   simp only [hbindL] at h2
                   have hne : fH.params.length ≠ args.length := by
@@ -7601,8 +5632,7 @@ theorem checkStage1ModSubset_eval_eq (srcMod optMod : AirMod) (wit : Stage1Witne
                     | some _ => have his := envBindList_isSome_iff emptyEnv fH.params args; rw [hb] at his; exact absurd (beq_iff_eq.mp his.symm) hne
                   exact ⟨0, by simp only [evalAirFn, hfH, hfHb, hbindH]; exact h2⟩
               | some eL0 =>
-                  simp only [hbindL] at h2
-                  have hlenH : fH.params.length = args.length := by
+                  simp only [hbindL] at h2; have hlenH : fH.params.length = args.length := by
                     rw [hplen]; have his := envBindList_isSome_iff emptyEnv fL.params args
                     rw [hbindL] at his; exact beq_iff_eq.mp his.symm
                   cases hbindH : envBindList emptyEnv fH.params args with
@@ -7610,15 +5640,12 @@ theorem checkStage1ModSubset_eval_eq (srcMod optMod : AirMod) (wit : Stage1Witne
                   | some eH0 =>
                       simp only [hfHb, hfLb] at hblks; rw [← hfHb, ← hfLb] at hblks
                       cases htH : symExecAirTreeFast srcMod fH (buildAirFnMap srcMod.funcs) (buildAirBlkMap fH.blks) [] inl dep (initSymMap fH.params) (w.fixParams.map SymExpr.slot) 0 bH0.insts bH0.term with
-                      | none => rw [htH] at hblks; cases hblks
-                      | some tH =>
+                      | none => rw [htH] at hblks; cases hblks | some tH =>
                           cases htL : symExecAirTreeFast optMod fL (buildAirFnMap optMod.funcs) (buildAirBlkMap fL.blks) [] [] dep (initSymMap fL.params) (w.fixParams.map SymExpr.slot) 0 bL0.insts bL0.term with
-                          | none => rw [htH, htL] at hblks; cases hblks
-                          | some tL =>
+                          | none => rw [htH, htL] at hblks; cases hblks | some tL =>
                               rw [htH, htL] at hblks; dsimp only at hblks
                               cases hntL : normFxWorkerCalls wMap 0 (w.fixParams.map SymExpr.slot) tL with
-                              | none => rw [hntL] at hblks; cases hblks
-                              | some tL1 =>
+                              | none => rw [hntL] at hblks; cases hblks | some tL1 =>
                                   rw [hntL] at hblks; dsimp only at hblks
                                   obtain ⟨hfa0, hfr0⟩ := low3Facts_of_low3Args w.fixParams args hlow
                                   let noCut : BlockId → List Int64 → AirState → Nat → EvalRes := fun _ _ _ _ => .timeout
@@ -7648,68 +5675,150 @@ theorem checkStage1ModSubset_eval_eq (srcMod optMod : AirMod) (wit : Stage1Witne
                                   exact ⟨f1, by simp only [evalAirFn, hfH, hfHb, hbindH]; exact hf1⟩
     · intro fH fL cH cL bH bL e0L eL args st o hfLm hfn hmem hbH hbL hbindL h2 e0H eH hbindH
       have hbLm : bL ∈ fL.blks := List.mem_of_find?_eq_some hbL
-      have hfn0 := hfn
-      simp only [checkFnRefinesWFast, Bool.and_eq_true] at hfn
-      obtain ⟨_, hblks⟩ := hfn
-      have hcp : varsDistinct bH.params = true ∧ varsDistinct bL.params = true ∧
-          (let (cps, inl, dep) := resolveFnS1WitFast witMap fH fL
-           match symExecAirTree srcMod fH (cps.map Prod.fst) inl dep (initSymMap bH.params) [] 0 bH.insts bH.term,
-                 symExecAirTree optMod fL (cps.map Prod.snd) [] dep (initSymMap bL.params) [] 0 bL.insts bL.term with
-           | some tH, some tL =>
-               match normFxWorkerCalls wMap 0 [] tL with
-               | some tL1 => symTreeEqModBypass srcMod (buildAirFnMap srcMod.funcs) bH.params.length 0 [] tH (renameSymTreeCuts (cps.map (fun p => (p.2, p.1))) tL1) = true
-               | none => False
-           | _, _ => False) := by
-        generalize resolveFnS1WitFast witMap fH fL = rw at hmem hblks ⊢; rcases rw with ⟨cps, inl, dep⟩
-        cases hfHb : fH.blks <;> cases hfLb : fL.blks <;> simp only [hfHb, hfLb] at hblks
-        all_goals try contradiction
-        cases ht1 : symExecAirTreeFast srcMod fH (buildAirFnMap srcMod.funcs) (buildAirBlkMap ( _ :: _ )) (cps.map Prod.fst) inl dep (initSymMap fH.params) [] 0 _ _ with
-        | none => rw [ht1] at hblks; cases hblks
-        | some _ =>
-            cases ht2 : symExecAirTreeFast optMod fL (buildAirFnMap optMod.funcs) (buildAirBlkMap ( _ :: _ )) (cps.map Prod.snd) [] dep (initSymMap fL.params) [] 0 _ _ with
-            | none => rw [ht1, ht2] at hblks; cases hblks
-            | some _ =>
-                rw [ht1, ht2] at hblks; dsimp only at hblks
-                cases hn0 : normFxWorkerCalls wMap 0 [] _ with
-                | none => rw [hn0] at hblks; cases hblks
-                | some _ =>
-                    rw [hn0] at hblks; simp only [Bool.and_eq_true, List.all_eq_true] at hblks
-                    have hc := hblks.2 (cH, cL) hmem
-                    rw [← hfHb, ← hfLb] at hc
-                    change fH.blks.find? (fun b => b.blkId == cH) = some bH at hbH
-                    change fL.blks.find? (fun b => b.blkId == cL) = some bL at hbL
-                    simp only [checkCutPairRefinesWFast, buildAirBlkMap_find?, hbH, hbL, Bool.and_eq_true] at hc
-                    refine ⟨hc.1.1.2, hc.1.2, ?_⟩
-                    dsimp only
-                    cases h1' : symExecAirTreeFast srcMod fH (buildAirFnMap srcMod.funcs) (buildAirBlkMap fH.blks) (cps.map Prod.fst) inl dep (initSymMap bH.params) [] 0 bH.insts bH.term with
-                    | none => rw [h1'] at hc; cases hc.2
-                    | some t1 =>
-                        cases h2' : symExecAirTreeFast optMod fL (buildAirFnMap optMod.funcs) (buildAirBlkMap fL.blks) (cps.map Prod.snd) [] dep (initSymMap bL.params) [] 0 bL.insts bL.term with
-                        | none => rw [h1', h2'] at hc; cases hc.2
-                        | some t2 =>
-                            rw [h1', h2'] at hc; dsimp only at hc
-                            have h1t : symExecAirTree srcMod fH (cps.map Prod.fst) inl dep (initSymMap bH.params) [] 0 bH.insts bH.term = some t1 := h1'
-                            have h2t : symExecAirTree optMod fL (cps.map Prod.snd) [] dep (initSymMap bL.params) [] 0 bL.insts bL.term = some t2 := h2'
-                            rw [h1t, h2t]; dsimp only
-                            cases hn' : normFxWorkerCalls wMap 0 [] t2 with
-                            | none => rw [hn'] at hc; cases hc.2
-                            | some tL1 => rw [hn'] at hc; exact hc.2
+      have hfn0 := hfn; have hcp := hCp fH fL cH cL bH bL hfn hmem hbH hbL
       exact hRunBlkWB fH fL bH bL bH.params bL.params e0H eH e0L eL args st o hfLm hbLm hfn0 hcp.1 hcp.2.1 hbindH hbindL hcp.2.2 h2
-  intro fnName args st o hsrc hopt
-  have hcl : ClosedOpt fnName := by
-    intro hno; obtain ⟨fL, hfL⟩ := hopt; rw [hfL] at hno; cases hno
+  intro fnName args st o hsrc hcl
   have hnw : wit.fxWorkers.find? (fun w => w.workerName == fnName) = none := by
-    cases hfw : wit.fxWorkers.find? (fun w => w.workerName == fnName) with
-    | none => rfl
-    | some w =>
+    cases hfw : wit.fxWorkers.find? (fun w => w.workerName == fnName) with | none => rfl | some w =>
         have hwm := List.mem_of_find?_eq_some hfw
         have hwn : w.workerName = fnName := beq_iff_eq.mp (List.find?_some (p := fun (x : Stage1FxWorker) => x.workerName == fnName) hfw)
-        obtain ⟨hnone, _⟩ := hWrkAll w hwm
-        rw [hwn] at hnone
+        cases (hWrkAll w hwm); rename_i hnone _; rw [hwn] at hnone
         obtain ⟨f, hf⟩ := hsrc; rw [hnone] at hf; cases hf
   exact ⟨fun ⟨f1, h1⟩ => (hFwdW f1).1 fnName args st o hnw hcl h1,
          fun ⟨f2, h2⟩ => (hBwdW f2).1 fnName args st o hnw hcl h2⟩
 
+private theorem stage1WrkPart (srcMod optMod : AirMod) (witMap : TvStrMap Stage1FnWitness)
+    (wMap : TvStrMap Stage1FxWorker) (w : Stage1FxWorker)
+    (h1 : ((buildAirFnMap srcMod.funcs).find? w.workerName).isNone = true /\
+      (match (buildAirFnMap srcMod.funcs).find? w.ownerName, (buildAirFnMap optMod.funcs).find? w.workerName with
+        | some fH, some fL => checkFxWorkerRefinesFast srcMod optMod (buildAirFnMap srcMod.funcs)
+            (buildAirFnMap optMod.funcs) witMap wMap w fH fL
+        | _, _ => false) = true) :
+    findFn? srcMod w.workerName = none /\ exists fH fL, findFn? srcMod w.ownerName = some fH /\
+      findFn? optMod w.workerName = some fL /\ checkFxWorkerRefinesFast srcMod optMod (buildAirFnMap srcMod.funcs)
+        (buildAirFnMap optMod.funcs) witMap wMap w fH fL = true := by
+  simp only [buildAirFnMap_find?] at h1
+  have hnone : findFn? srcMod w.workerName = none := by
+    cases hf : findFn? srcMod w.workerName with
+    | none => rfl
+    | some _ => change srcMod.funcs.find? (fun f => f.name == w.workerName) = some _ at hf; simp [hf] at h1
+  cases hfH : srcMod.funcs.find? (fun f => f.name == w.ownerName) with | none => simp [hfH] at h1 | some fH =>
+    cases hfL : optMod.funcs.find? (fun f => f.name == w.workerName) with
+    | none => simp [hfH, hfL] at h1
+    | some fL => simp only [hfH, hfL] at h1; exact .intro hnone (.intro fH (.intro fL (.intro hfH (.intro hfL h1.2))))
+
+private theorem checkStage1WithWorkers_eval_eq (srcMod optMod : AirMod) (wit : Stage1Witness)
+    (hW : checkStage1WithWorkersFast srcMod optMod (buildAirFnMap srcMod.funcs) (buildAirFnMap optMod.funcs)
+      (TvStrMap.ofList (wit.fnWits.reverse.map (fun w => (w.fnName, w)))) wit.fxWorkers = true) :
+    forall (fnName : String) (args : List Int64) (st : AirState) (o : Obs),
+      (exists f, findFn? srcMod fnName = some f) ->
+      ((exists f1, evalAirFn srcMod fnName args st f1 = .done o) <->
+       (exists f2, evalAirFn optMod fnName args st f2 = .done o)) := by
+  simp only [checkStage1WithWorkersFast, Bool.and_eq_true, List.all_eq_true] at hW
+  cases hW; rename_i hW hOptAll; cases hW; rename_i hW hWrkAll; cases hW; rename_i _ hSrcAll
+  refine fun fnName args st o hsrc => stage1Core_eval_eq srcMod optMod wit (fun _ => True)
+    (fun _ _ _ _ => .intro (fun _ _ => by split <;> trivial) (by split <;> trivial))
+    (fun w hm => stage1WrkPart srcMod optMod _ _ w (hWrkAll w hm)) (fun nm hnw _ => ?_) fnName args st o hsrc trivial
+  cases hfH : findFn? srcMod nm with
+  | none =>
+    refine .inl (.intro rfl ?_); cases hfL : findFn? optMod nm with | none => rfl | some fL =>
+      have hnm : fL.name = nm := beq_iff_eq.mp (List.find?_some (p := fun (f : AirFn) => f.name == nm) hfL)
+      have h1 : (findFn? srcMod fL.name).isSome = true \/
+          (wit.fxWorkers.find? (fun w => w.workerName == fL.name)).isSome = true := by
+        have h := hOptAll fL (List.mem_of_find?_eq_some hfL)
+        simp only [buildAirFnMap_find?, buildFxWorkerMap_find?, Bool.or_eq_true] at h; exact h
+      subst hnm; rcases h1 with hs | hw
+      . rw [hfH] at hs; cases hs
+      . rw [hnw] at hw; cases hw
+  | some fH =>
+    have hnm : fH.name = nm := beq_iff_eq.mp (List.find?_some (p := fun (f : AirFn) => f.name == nm) hfH)
+    have h1 := hSrcAll fH (List.mem_of_find?_eq_some hfH); subst hnm; rw [buildAirFnMap_find?] at h1
+    cases hfL : optMod.funcs.find? (fun f => f.name == fH.name) with
+    | none => simp [hfL] at h1
+    | some fL => simp only [hfL] at h1; exact .inr (.intro fH (.intro fL (.intro rfl (.intro hfL h1))))
+
+/-- Complete two-way finite simulation for every surviving function in both `srcMod` and `optMod`
+    whenever `checkStage1ModSubset = true` (supports dead-function shaking after inlining, 0 sorry!). -/
+theorem checkStage1ModSubset_eval_eq (srcMod optMod : AirMod) (wit : Stage1Witness)
+    (h : checkStage1ModSubset srcMod optMod wit = true) :
+    forall fnName args st o,
+      (exists fH, findFn? srcMod fnName = some fH) ->
+      (exists fL, findFn? optMod fnName = some fL) ->
+      ((exists f1, evalAirFn srcMod fnName args st f1 = .done o) <->
+       (exists f2, evalAirFn optMod fnName args st f2 = .done o)) := by
+  simp only [checkStage1ModSubset, Bool.and_eq_true] at h
+  cases h; rename_i h hSub; cases h; rename_i _ hCalls
+  simp only [checkStage1SubsetFast, Bool.and_eq_true, List.all_eq_true] at hSub
+  cases hSub; rename_i hSub hOptAll; cases hSub; rename_i _ hWrkAll
+  simp only [checkOptCallsInOpt, List.all_eq_true, Bool.and_eq_true] at hCalls
+  refine fun fnName args st o hsrc hopt => stage1Core_eval_eq srcMod optMod wit
+    (fun nm => findFn? optMod nm = none -> findFn? srcMod nm = none) (fun fL hfL b hb => ?_)
+    (fun w hm => stage1WrkPart srcMod optMod _ _ w (hWrkAll w hm)) (fun nm hnw hcl => ?_) fnName args st o hsrc
+    (fun hno => by cases hopt; rename_i fL hfL; rw [hfL] at hno; cases hno)
+  . have hbOk := hCalls fL hfL b hb; refine .intro (fun ins hins => ?_) ?_
+    . have hiOk := hbOk.1 ins hins; cases hop : ins.op with
+      | call c _ =>
+        simp only [checkAirInstCallsInOpt, hop, buildAirFnMap_find?] at hiOk; intro hno
+        cases hs : findFn? srcMod c with | none => rfl | some fH =>
+          change srcMod.funcs.find? (fun f => f.name == c) = some fH at hs
+          change optMod.funcs.find? (fun f => f.name == c) = none at hno; simp [hs, hno] at hiOk
+      | _ => trivial
+    . have htOk := hbOk.2; cases ht : b.term with
+      | tailcall c _ =>
+        simp only [checkAirTermCallsInOpt, ht, buildAirFnMap_find?] at htOk; intro hno; cases hs : findFn? srcMod c with
+        | none => rfl | some fH =>
+          change srcMod.funcs.find? (fun f => f.name == c) = some fH at hs
+          change optMod.funcs.find? (fun f => f.name == c) = none at hno; simp [hs, hno] at htOk
+      | _ => trivial
+  . cases hfL : findFn? optMod nm with
+    | none => exact .inl (.intro (hcl hfL) rfl) | some fL =>
+      have hnm : fL.name = nm := beq_iff_eq.mp (List.find?_some (p := fun (f : AirFn) => f.name == nm) hfL)
+      have h1 := hOptAll fL (List.mem_of_find?_eq_some hfL)
+      subst hnm; simp only [buildFxWorkerMap_find?, hnw, buildAirFnMap_find?] at h1
+      cases hfH : srcMod.funcs.find? (fun f => f.name == fL.name) with
+      | none => simp [hfH] at h1
+      | some fH => simp only [hfH] at h1; exact .inr (.intro fH (.intro fL (.intro hfH (.intro rfl h1))))
+
 #print axioms checkStage1ModSubset_eval_eq
+
+/-- Complete two-way finite simulation for every source function between `srcMod` and `optMod`
+    whenever `checkStage1Mod = true` (0 sorry!). -/
+theorem checkStage1Mod_eval_eq (srcMod optMod : AirMod) (wit : Stage1Witness)
+    (hchk : checkStage1Mod srcMod optMod wit = true) :
+    forall (fnName : String) (args : List Int64) (st : AirState) (o : Obs),
+      (exists f, findFn? srcMod fnName = some f) ->
+      ((exists f1, evalAirFn srcMod fnName args st f1 = .done o) <->
+       (exists f2, evalAirFn optMod fnName args st f2 = .done o)) := by
+  intro fnName args st o hsrc
+  simp only [checkStage1Mod, Bool.and_eq_true] at hchk
+  cases hw : wit.fxWorkers.isEmpty with
+  | true =>
+      have h2 := hchk.2; simp only [hw, ite_true, Bool.or_eq_true] at h2; rcases h2 with hFast | hW
+      . rw [checkModFnsRefinesFast_eq] at hFast; exact checkModFns_eval_eq srcMod optMod wit hFast fnName args st o
+      . have hNil : wit.fxWorkers = [] := List.isEmpty_iff.mp hw; rw [<- hNil] at hW
+        exact checkStage1WithWorkers_eval_eq srcMod optMod wit hW fnName args st o hsrc
+  | false =>
+      have hW := hchk.2; simp only [hw, Bool.false_eq_true, ite_false] at hW
+      exact checkStage1WithWorkers_eval_eq srcMod optMod wit hW fnName args st o hsrc
+
+/-- Stage 1 Refinement Soundness Theorem (`checkStage1Mod = true -> RefinesModH2L`, 0 sorry!). -/
+theorem checkStage1Mod_sound (srcMod optMod : AirMod) (wit : Stage1Witness)
+    (hchk : checkStage1Mod srcMod optMod wit = true) :
+    RefinesModH2L srcMod optMod := by
+  intro fnName args tgtObs hsrc hNotUb hTgt
+  have heq := checkStage1Mod_eval_eq srcMod optMod wit hchk fnName args {}
+  refine .intro tgtObs (.intro ?_ ?_)
+  . cases tgtObs with
+    | fin o => exact (heq o hsrc).mpr hTgt | diverge =>
+        intro f1; cases hr : evalAirFn srcMod fnName args {} f1 with | timeout => rfl | done o =>
+            cases (heq o hsrc).mp (.intro f1 hr); rename_i f2 hf2; have h2 := hTgt f2; rw [hf2] at h2; contradiction
+  . cases tgtObs with
+    | diverge => trivial | fin o =>
+        cases o with
+        | ub => exact absurd ((heq .ub hsrc).mpr hTgt) hNotUb | ret _ _ => exact .intro rfl rfl
+        | trap _ _ => exact .intro rfl rfl
+
+#print axioms checkStage1Mod_eval_eq
+#print axioms checkStage1Mod_sound
 
 end AlienTV

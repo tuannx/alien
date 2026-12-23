@@ -1,0 +1,575 @@
+;;; ext/ml/kernels/rt_w8a_cublas_leaves_a.aln -- Wave 8A freestanding Typed Alien-S leaves (Module A).
+;;;
+;;; Covers ext/ml/rt_cublas.h (stuck-handle chunk sizing, init env policy, workspace append) and
+;;; ext/ml/rt_cublaslt.h (O(1) graph workspace & transpose-scratch lease/reap/recycle/drain state
+;;; machines, stream buffer lookup/detach/realloc growth, workspace warming, and CGRAPH pending scan).
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
+
+;; Shared flat struct layouts pinned with _Static_assert in rt_cublas.h and rt_cublaslt.h.
+(def xa-w8a-a-layout-src ()
+  '(
+    ;; Mirror of RtLtKey (48 B, 12 x u32).
+    (struct-layout W8aLtKey
+      (m u32) (n u32) (k u32) (ta u32) (tb u32) (lda u32)
+      (ldb u32) (ldc u32) (dtype u32) (ep u32) (tf32 u32) (acc u32))
+
+    ;; Mirror of RtLtGraphWsSlot (32 B, 4 x u64).
+    (struct-layout W8aGraphWsSlot
+      (stream u64) (ws u64) (scratch u64) (sc_bytes u64))
+
+    ;; Mirror of RtLtStreamBufs (40 B, 5 x u64).
+    (struct-layout W8aStreamBufs
+      (stream u64) (workspace u64) (scratch u64) (plain_start u64) (plain_stop u64))
+
+    ;; Output of w8a_lt_reap_gid (320 B = 4 x i64 + 18 x u64 free_ws + 18 x u64 sc_ptrs).
+    (struct-layout W8aReapOut
+      (n_spare_ws i64) (n_free_ws i64) (n_sc i64) (in_use_skip i64))
+
+    ;; Request/output of w8a_lt_claim_graph_sc (48 B, 6 x i64).
+    (struct-layout W8aClaimScIo
+      (gid i64) (stream i64) (bytes i64) (fresh_sc i64) (fresh_bytes i64) (held_prev i64))))
+
+;; cuBLAS stuck-chunk sizing, init policy, and workspace table append leaves (4 exports).
+(def xa-w8a-a-cb-src ()
+  '(
+    ;; True iff slice s equals ASCII "1".
+    (def- w8a_is_eq1 ((s (slice u8))) -> i64
+      (if (and (= (len s) 1) (= (at s 0) 49)) (return 1))
+      (return 0))
+
+    ;; Computes overflow-checked byte size hdr_sz + max(cap, 1) * item_sz; returns 0 on overflow.
+    (def w8a_cb_stuck_alloc_bytes ((cap i64) (hdr_sz i64) (item_sz i64)) -> i64
+      (if (or (<= hdr_sz 0) (<= item_sz 0)) (return 0))
+      (let ((c i64 (if (= cap 0) 1 cap)))
+        (if (!= (umulh c item_sz) 0) (return 0))
+        (let ((prod i64 (* c item_sz)))
+          (if (u> prod (- -1 hdr_sz)) (return 0))
+          (return (+ hdr_sz prod)))))
+
+    ;; Computes overflow-safe chunk capacity growth (unsigned u64).
+    ;; When need != 0: returns 0 if cur_cap >= need, else next pow2 >= need starting from cur_cap or min_cap.
+    ;; When need == 0: returns overflow-chunk next cap = (cur_cap >= min_cap && cur_cap <= SIZE_MAX/2) ? cur_cap*2 : min_cap.
+    (def w8a_cb_stuck_grow_cap ((cur_cap i64) (need i64) (min_cap i64)) -> i64
+      (let ((mcap i64 (if (= min_cap 0) 16 min_cap))
+            (half_max i64 (shr -1 1)))
+        (if (= need 0)
+          (if (and (u>= cur_cap mcap) (u<= cur_cap half_max))
+            (return (shl cur_cap 1))
+            (return mcap)))
+        (if (u>= cur_cap need) (return 0))
+        (let ((cap i64 (if (!= cur_cap 0) cur_cap mcap)))
+          (while (u< cap need)
+            (if (u> cap half_max) (return need))
+            (set! cap (shl cap 1)))
+          (return cap))))
+
+    ;; Evaluates rt_cublas_init env/driver policy.
+    ;; flags: bit0=is_cuda, bit1=cu_loaded, bit2=cu_is_mock, bit3=driver_v13.
+    ;; Returns: 0=skip, 1=open mock_cublas, 2=open candidates from 0 (.13), 3=open candidates from 1 (.12).
+    (def w8a_cb_init_policy ((no_cb (slice u8)) (allow_mock (slice u8))
+                             (mock_cb (slice u8)) (mock_cu (slice u8)) (flags i64)) -> i64
+      (if (or (< (len no_cb) 0) (< (len allow_mock) 0) (< (len mock_cb) 0) (< (len mock_cu) 0))
+        (return 0))
+      (if (or (!= (call-leaf w8a_is_eq1 no_cb) 0) (!= (bit-and flags 3) 3)) (return 0))
+      (let* ((mm i64 (call-leaf w8a_is_eq1 allow_mock))
+             (mcb i64 (if (and (!= mm 0) (> (len mock_cb) 0)) 1 0)))
+        (if (!= mcb 0) (return 1))
+        (if (or (!= (bit-and flags 4) 0) (and (!= mm 0) (> (len mock_cu) 0))) (return 0))
+        (return (if (!= (bit-and flags 8) 0) 2 3))))
+
+    ;; Appends (stream, ptr) to CublasApi.ws[0..max_ws) (16 B/entry); returns new n_ws or -1 on error.
+    (def w8a_cb_ws_add ((ws (slice u8 mut)) (n_ws i64) (max_ws i64) (stream i64) (ptr i64)) -> i64
+      (if (or (< n_ws 0) (<= max_ws 0) (>= n_ws max_ws) (< (len ws) 0)) (return -1))
+      (let ((need_n i64 (+ n_ws 1)))
+        (if (or (!= (umulh need_n 16) 0) (u> (shl need_n 4) (len ws))) (return -1))
+        (let ((off i64 (shl n_ws 4)))
+          (put-u64! ws off stream)
+          (put-u64! ws (+ off 8) ptr)
+          (return need_n))))
+
+    ;; Resolves cuBLAS classic GEMM / BMM dispatch config from (classic_kind, tf32_entered, dt_ab, dt_c).
+    ;; out (48 B, 6 x i64): [0]=mode (0=Dgemm, 1=Sgemm, 2=GemmEx), [8]=math_mode (0=none, 1=math16, 2=tf32_already),
+    ;; [16]=compute_type, [24]=gemm_algo, [32]=eff_dt_ab, [40]=eff_dt_c.
+    (def w8a_cb_bmm_ex_cfg ((ck i64) (tf32_ent i64) (dt_ab i64) (dt_c i64) (out (slice u8 mut))) -> i64
+      (if (< (len out) 48) (return 0))
+      (let ((mode i64 1) (mm i64 0) (ct i64 68) (al i64 99) (eab i64 0) (ec i64 0))
+        (if (= ck 2)
+          (set! mode 0)
+          (if (= ck 3)
+            (progn (set! mode 2) (set! mm 1) (set! ct 68) (set! al 99) (set! eab dt_ab) (set! ec dt_c))
+            (if (and (or (= ck 1) (= ck 5)) (!= tf32_ent 0))
+              (progn (set! mode 2) (set! mm 2) (set! ct 77) (set! al 99) (set! eab 0) (set! ec 0))
+              (if (or (= ck 4) (= ck 5))
+                (progn (set! mode 2) (set! mm 0) (set! ct 69) (set! al -1) (set! eab 0) (set! ec 0))))))
+        (put-u64! out 0 mode) (put-u64! out 8 mm) (put-u64! out 16 ct)
+        (put-u64! out 24 al) (put-u64! out 32 eab) (put-u64! out 40 ec)
+        (return mode)))))
+
+;; cuBLASLt graph workspace & transpose-scratch lease/reap/recycle/drain leaves (11 exports).
+;; Pinned RtLtLeaseCore layout (188,776 B, RT_MAX_CGRAPHS=258, RT_LT_MAX_GRAPH_STREAMS=18):
+;;   graph_ws[258][18] @ 0 (32 B/slot, 576 B/gid)
+;;   spare_graph_ws[4644] @ 148608 (u64)
+;;   spare_sc_bytes[18] @ 185760 (u64)
+;;   graph_ws_recycled @ 185904 (u64), max_transpose_bytes @ 185912 (u64)
+;;   n_graph_ws[258] @ 185920 (i32), reclaimable_gids[258] @ 186952 (i32)
+;;   total_graph_slots @ 187984 (i32), live_graph_ws_total @ 187988 (i32)
+;;   reclaimable_graph_ws @ 187992 (i32), n_reclaimable_gids @ 187996 (i32)
+;;   reclaimable_ws_cnt[258] @ 188000 (i16), reclaimable_queued[258] @ 188516 (u8)
+(def xa-w8a-a-lease-util-src ()
+  '(
+    ;; Helper: sign-extends i32 from lease[off].
+    (def- w8a_rd_i32 ((b (slice u8)) (off i64)) -> i64
+      (return (sar (shl (load-u32 b off) 32) 32)))
+
+    ;; Helper: sign-extends i16 from lease[off].
+    (def- w8a_rd_i16 ((b (slice u8)) (off i64)) -> i64
+      (return (sar (shl (load-u16 b off) 48) 48)))
+
+    ;; Helper: validates cgraphs slice against cg_meta = sizeof(RtCudaGraph) | (offsetof(in_use) << 32).
+    (def- w8a_cg_meta_ok ((cgraphs (slice u8)) (cg_meta i64)) -> i64
+      (if (< (len cgraphs) 0) (return 0))
+      (let ((cg_st i64 (bit-and cg_meta 4294967295))
+            (iu_off i64 (shr cg_meta 32)))
+        (if (or (<= cg_st 0) (< iu_off 0) (>= iu_off cg_st)
+                (!= (umulh 258 cg_st) 0) (u> (* 258 cg_st) (len cgraphs)))
+          (return 0))
+        (return 1)))
+
+    ;; Helper: reads cgraphs[gid].in_use (caller validated cg_meta and 0 < gid < 258).
+    (def- w8a_cg_in_use ((cgraphs (slice u8)) (gid i64) (cg_meta i64)) -> i64
+      (let ((cg_st i64 (bit-and cg_meta 4294967295))
+            (iu_off i64 (shr cg_meta 32)))
+        (return (if (!= (at cgraphs (+ (* gid cg_st) iu_off)) 0) 1 0))))
+
+    ;; Helper: clears reclaimable_ws_cnt[gid] and reclaimable_queued[gid], clamping reclaimable_graph_ws >= 0.
+    (def- w8a_clear_recl_gid ((lease (slice u8 mut)) (gid i64)) -> i64
+      (let ((rc i64 (call-leaf w8a_rd_i16 lease (+ 188000 (shl gid 1)))))
+        (if (> rc 0)
+          (let ((tot i64 (- (call-leaf w8a_rd_i32 lease 187992) rc)))
+            (if (< tot 0) (set! tot 0))
+            (put-u32! lease 187992 (bit-and tot 4294967295))
+            (put-u16! lease (+ 188000 (shl gid 1)) 0)))
+        (put! lease (+ 188516 gid) 0)
+        (return 0)))
+
+    ;; Helper: zeros 32-byte W8aGraphWsSlot at lease[off..off+32).
+    (def- w8a_zero_slot32 ((lease (slice u8 mut)) (off i64)) -> i64
+      (put-u64! lease off 0)
+      (put-u64! lease (+ off 8) 0)
+      (put-u64! lease (+ off 16) 0)
+      (put-u64! lease (+ off 24) 0)
+      (return 0))
+
+    ;; Helper: copies 32-byte W8aGraphWsSlot from lease[src] to lease[dst].
+    (def- w8a_copy_slot32 ((lease (slice u8 mut)) (dst i64) (src i64)) -> i64
+      (put-u64! lease dst (load-u64 lease src))
+      (put-u64! lease (+ dst 8) (load-u64 lease (+ src 8)))
+      (put-u64! lease (+ dst 16) (load-u64 lease (+ src 16)))
+      (put-u64! lease (+ dst 24) (load-u64 lease (+ src 24)))
+      (return 0))
+
+    ;; Helper: O(1) dead-graph workspace pop from reclaimable_gids (internal core of w8a_lt_recycle_ws).
+    (def- w8a_recycle_ws_core ((lease (slice u8 mut)) (cgraphs (slice u8)) (cg_meta i64)) -> i64
+      (if (= (call-leaf w8a_rd_i32 lease 187988) 0) (return 0))
+      (let ((steps i64 0))
+        (while (< steps 260)
+          (let ((nr i64 (call-leaf w8a_rd_i32 lease 187996)))
+            (if (<= nr 0) (break))
+            (if (> nr 258) (return 0))
+            (let ((i i64 (call-leaf w8a_rd_i32 lease (+ 186952 (shl (- nr 1) 2)))))
+              (if (or (<= i 0) (>= i 258) (!= (call-leaf w8a_cg_in_use cgraphs i cg_meta) 0))
+                (progn
+                  (if (and (> i 0) (< i 258)) (let ((_c i64 (call-leaf w8a_clear_recl_gid lease i))) (set! steps steps)))
+                  (put-u32! lease 187996 (bit-and (- nr 1) 4294967295))
+                  (set! steps (+ steps 1)))
+                (let* ((cnt0 i64 (call-leaf w8a_rd_i32 lease (+ 185920 (shl i 2))))
+                       (cnt i64 (if (< cnt0 0) 0 (if (> cnt0 18) 18 cnt0)))
+                       (gbase i64 (* i 576))
+                       (found i64 0) (more i64 0) (k i64 (- cnt 1)))
+                  (while (>= k 0)
+                    (let* ((soff i64 (+ gbase (shl k 5)))
+                           (ws i64 (field-get W8aGraphWsSlot ws lease soff)))
+                      (if (!= ws 0)
+                        (if (= found 0)
+                          (progn
+                            (set! found ws)
+                            (field-put! W8aGraphWsSlot ws lease soff 0)
+                            (let ((lv i64 (- (call-leaf w8a_rd_i32 lease 187988) 1)))
+                              (put-u32! lease 187988 (bit-and lv 4294967295)))
+                            (let ((rc i64 (call-leaf w8a_rd_i16 lease (+ 188000 (shl i 1)))))
+                              (if (> rc 0) (put-u16! lease (+ 188000 (shl i 1)) (bit-and (- rc 1) 65535))))
+                            (let ((rg i64 (call-leaf w8a_rd_i32 lease 187992)))
+                              (if (> rg 0) (put-u32! lease 187992 (bit-and (- rg 1) 4294967295))))
+                            (put-u64! lease 185904 (+ (load-u64 lease 185904) 1))
+                            (if (= (field-get W8aGraphWsSlot scratch lease soff) 0)
+                              (progn
+                                (set! cnt (- cnt 1))
+                                (put-u32! lease (+ 185920 (shl i 2)) (bit-and cnt 4294967295))
+                                (let ((_cp i64 (call-leaf w8a_copy_slot32 lease soff (+ gbase (shl cnt 5))))
+                                      (_zr i64 (call-leaf w8a_zero_slot32 lease (+ gbase (shl cnt 5)))))
+                                  (put-u32! lease 187984 (bit-and (- (call-leaf w8a_rd_i32 lease 187984) 1) 4294967295))))))
+                          (progn (set! more 1) (break)))))
+                    (set! k (- k 1)))
+                  (if (= more 0)
+                    (let ((_c i64 (call-leaf w8a_clear_recl_gid lease i)))
+                      (put-u32! lease 187996 (bit-and (- nr 1) 4294967295))))
+                  (if (!= found 0) (return found))
+                  (set! steps (+ steps 1)))))))
+        (put-u32! lease 187992 0)
+        (return 0)))))
+
+;; cuBLASLt dead-graph reap, free-queue, tbkt drain, and workspace recycle leaves (4 exports).
+(def xa-w8a-a-lease-reap-src ()
+  '(
+    ;; Reaps dead graph gid's leased workspaces and transpose scratches in O(1) (<= 18 slots).
+    ;; Updates lease in place, puts excess workspaces in out[32..176) and scratches in out[176..320).
+    (def w8a_lt_reap_gid ((lease (slice u8 mut)) (cgraphs (slice u8)) (gid i64)
+                          (cg_meta i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len lease) 188776) (< (len out) 320) (<= gid 0) (>= gid 258)
+              (= (call-leaf w8a_cg_meta_ok cgraphs cg_meta) 0))
+        (return -1))
+      (field-put! W8aReapOut n_free_ws out 0 0)
+      (field-put! W8aReapOut n_sc out 0 0)
+      (field-put! W8aReapOut in_use_skip out 0 0)
+      (let ((_c i64 (call-leaf w8a_clear_recl_gid lease gid)))
+        (if (!= (call-leaf w8a_cg_in_use cgraphs gid cg_meta) 0)
+          (progn (field-put! W8aReapOut in_use_skip out 0 1) (return 0)))
+        (let* ((cnt0 i64 (call-leaf w8a_rd_i32 lease (+ 185920 (shl gid 2))))
+               (cnt i64 (if (< cnt0 0) 0 (if (> cnt0 18) 18 cnt0)))
+               (n_sp i64 (field-get W8aReapOut n_spare_ws out 0))
+               (n_fw i64 0) (n_sc i64 0) (gbase i64 (* gid 576)) (k i64 0))
+          (if (< n_sp 0) (set! n_sp 0))
+          (if (= cnt 0) (return 0))
+          (while (< k cnt)
+            (let* ((soff i64 (+ gbase (shl k 5)))
+                   (ws i64 (field-get W8aGraphWsSlot ws lease soff))
+                   (sc i64 (field-get W8aGraphWsSlot scratch lease soff)))
+              (if (!= ws 0)
+                (progn
+                  (put-u32! lease 187988 (bit-and (- (call-leaf w8a_rd_i32 lease 187988) 1) 4294967295))
+                  (if (< n_sp 4)
+                    (progn
+                      (put-u64! lease (+ 148608 (shl n_sp 3)) ws)
+                      (set! n_sp (+ n_sp 1))
+                      (put-u64! lease 185904 (+ (load-u64 lease 185904) 1)))
+                    (progn
+                      (put-u64! out (+ 32 (shl n_fw 3)) ws)
+                      (set! n_fw (+ n_fw 1))))))
+              (if (!= sc 0)
+                (progn
+                  (put-u64! out (+ 176 (shl n_sc 3)) sc)
+                  (set! n_sc (+ n_sc 1))))
+              (let ((_zr i64 (call-leaf w8a_zero_slot32 lease soff)))
+                (set! k (+ k 1)))))
+          (put-u32! lease (+ 185920 (shl gid 2)) 0)
+          (put-u32! lease 187984 (bit-and (- (call-leaf w8a_rd_i32 lease 187984) cnt) 4294967295))
+          (field-put! W8aReapOut n_spare_ws out 0 n_sp)
+          (field-put! W8aReapOut n_free_ws out 0 n_fw)
+          (field-put! W8aReapOut n_sc out 0 n_sc)
+          (return 1))))
+
+    ;; Records dead graph gid onto reclaimable_gids and computes (max_sc, sc_cnt) in out[0..16).
+    ;; Returns 1 iff sc_cnt > 0 && max_sc > 0 (caller pushes into tbkt), 0 otherwise, -1 on bad args.
+    (def w8a_lt_on_cgraph_free ((lease (slice u8 mut)) (gid i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len lease) 188776) (< (len out) 16) (<= gid 0) (>= gid 258)) (return -1))
+      (put-u64! out 0 0) (put-u64! out 8 0)
+      (let* ((cnt0 i64 (call-leaf w8a_rd_i32 lease (+ 185920 (shl gid 2))))
+             (cnt i64 (if (< cnt0 0) 0 (if (> cnt0 18) 18 cnt0))))
+        (if (= cnt 0) (return 0))
+        (let ((ws_cnt i64 0) (sc_cnt i64 0) (max_sc i64 0) (gbase i64 (* gid 576)) (k i64 0))
+          (while (< k cnt)
+            (let ((soff i64 (+ gbase (shl k 5))))
+              (if (!= (field-get W8aGraphWsSlot ws lease soff) 0) (set! ws_cnt (+ ws_cnt 1)))
+              (if (!= (field-get W8aGraphWsSlot scratch lease soff) 0)
+                (let ((sb i64 (field-get W8aGraphWsSlot sc_bytes lease soff)))
+                  (set! sc_cnt (+ sc_cnt 1))
+                  (if (u> sb max_sc) (set! max_sc sb)))))
+            (set! k (+ k 1)))
+          (let ((nr i64 (call-leaf w8a_rd_i32 lease 187996)))
+            (if (and (> ws_cnt 0) (= (at lease (+ 188516 gid)) 0) (>= nr 0) (< nr 258))
+              (progn
+                (put-u32! lease (+ 186952 (shl nr 2)) (bit-and gid 4294967295))
+                (put-u32! lease 187996 (bit-and (+ nr 1) 4294967295))
+                (put! lease (+ 188516 gid) 1)
+                (put-u16! lease (+ 188000 (shl gid 1)) (bit-and ws_cnt 65535))
+                (put-u32! lease 187992 (bit-and (+ (call-leaf w8a_rd_i32 lease 187992) ws_cnt) 4294967295)))))
+          (put-u64! out 0 max_sc)
+          (put-u64! out 8 sc_cnt)
+          (return (if (and (> sc_cnt 0) (!= max_sc 0)) 1 0)))))
+
+    ;; Selects next queued dead gid from tbkt_mask (lowest set bit) for rt_cublaslt_drain_reclaimable.
+    ;; Mode 0: returns (b << 16) | qid, or 0 when empty. Mode 1 (post-reap guard): clears stuck bucket b if head == qid.
+    (def w8a_lt_drain_next_tbkt_gid ((tbkt (slice u8 mut)) (mode i64) (prev_pack i64)) -> i64
+      (if (< (len tbkt) 4272) (return 0))
+      (if (!= mode 0)
+        (let ((b i64 (bit-and (shr prev_pack 16) 63))
+              (qid i64 (bit-and prev_pack 65535)))
+          (if (and (!= (bit-and (load-u64 tbkt 0) (shl 1 b)) 0)
+                   (= (sar (shl (load-u16 tbkt (+ 2080 (shl b 1))) 48) 48) qid))
+            (progn
+              (put-u64! tbkt 0 (bit-and (load-u64 tbkt 0) (bit-not (shl 1 b))))
+              (put-u16! tbkt (+ 2080 (shl b 1)) 0)))
+          (return 0)))
+      (let ((m i64 (load-u64 tbkt 0)))
+        (while (!= m 0)
+          (let* ((b i64 (ctz m))
+                 (qid i64 (sar (shl (load-u16 tbkt (+ 2080 (shl b 1))) 48) 48)))
+            (if (or (<= qid 0) (>= qid 258))
+              (progn
+                (set! m (bit-and m (bit-not (shl 1 b))))
+                (put-u64! tbkt 0 m)
+                (put-u16! tbkt (+ 2080 (shl b 1)) 0))
+              (return (bit-or (shl b 16) qid)))))
+        (return 0)))
+
+    ;; Public O(1) dead-graph workspace recycler matching rt_lt_recycle_workspace bit-for-bit.
+    (def w8a_lt_recycle_ws ((lease (slice u8 mut)) (cgraphs (slice u8)) (cg_meta i64)) -> i64
+      (if (or (< (len lease) 188776) (= (call-leaf w8a_cg_meta_ok cgraphs cg_meta) 0)) (return 0))
+      (return (call-leaf w8a_recycle_ws_core lease cgraphs cg_meta)))))
+
+;; cuBLASLt graph workspace & transpose-scratch claim leaves (2 exports).
+(def xa-w8a-a-lease-claim-src ()
+  '(
+    ;; Claims or binds a private graph workspace for (gid, cur_stream).
+    ;; io[0] = n_spare_graph_ws (in/out); returns claimed CUdeviceptr or 0.
+    (def w8a_lt_claim_graph_ws ((lease (slice u8 mut)) (cgraphs (slice u8)) (gid i64)
+                                (cur_stream i64) (cg_meta i64) (io (slice u8 mut))) -> i64
+      (if (or (< (len lease) 188776) (< (len io) 8) (<= gid 0) (>= gid 258)
+              (= (call-leaf w8a_cg_meta_ok cgraphs cg_meta) 0)
+              (= (call-leaf w8a_cg_in_use cgraphs gid cg_meta) 0))
+        (return 0))
+      (let* ((cnt0 i64 (call-leaf w8a_rd_i32 lease (+ 185920 (shl gid 2))))
+             (cnt i64 (if (< cnt0 0) 0 (if (> cnt0 18) 18 cnt0)))
+             (n_sp i64 (load-u64 io 0))
+             (gbase i64 (* gid 576))
+             (found_k i64 -1) (k i64 0))
+        (if (< n_sp 0) (set! n_sp 0))
+        (if (> n_sp 4644) (set! n_sp 4644))
+        (while (< k cnt)
+          (let ((soff i64 (+ gbase (shl k 5))))
+            (if (= (field-get W8aGraphWsSlot stream lease soff) cur_stream)
+              (let ((cur_ws i64 (field-get W8aGraphWsSlot ws lease soff)))
+                (if (!= cur_ws 0) (return cur_ws))
+                (set! found_k k)
+                (break))))
+          (set! k (+ k 1)))
+        (if (and (< found_k 0) (>= cnt 18)) (return 0))
+        (let ((ws i64 0))
+          (if (> n_sp 0)
+            (progn
+              (set! n_sp (- n_sp 1))
+              (set! ws (load-u64 lease (+ 148608 (shl n_sp 3))))
+              (put-u64! io 0 n_sp))
+            (set! ws (call-leaf w8a_recycle_ws_core lease cgraphs cg_meta)))
+          (if (= ws 0) (return 0))
+          (if (< found_k 0)
+            (let ((soff i64 (+ gbase (shl cnt 5))))
+              (let ((_zr i64 (call-leaf w8a_zero_slot32 lease soff)))
+                (field-put! W8aGraphWsSlot stream lease soff cur_stream)
+                (field-put! W8aGraphWsSlot ws lease soff ws)
+                (put-u32! lease (+ 185920 (shl gid 2)) (bit-and (+ cnt 1) 4294967295))
+                (put-u32! lease 187984 (bit-and (+ (call-leaf w8a_rd_i32 lease 187984) 1) 4294967295))))
+            (field-put! W8aGraphWsSlot ws lease (+ gbase (shl found_k 5)) ws))
+          (put-u32! lease 187988 (bit-and (+ (call-leaf w8a_rd_i32 lease 187988) 1) 4294967295))
+          (return ws))))
+
+    ;; Claims or installs private transpose scratch for (gid, stream).
+    ;; Returns: 1=existing slot hit, 2=installed (check held_prev), 0=need reclaimable pop, -1=failed (parked), -2=failed (free fresh_sc).
+    (def w8a_lt_claim_graph_sc ((lease (slice u8 mut)) (cgraphs (slice u8)) (spare_tr (slice u8 mut))
+                                (cg_meta i64) (io (slice u8 mut))) -> i64
+      (if (or (< (len lease) 188776) (< (len spare_tr) 720) (< (len io) 48)
+              (= (call-leaf w8a_cg_meta_ok cgraphs cg_meta) 0))
+        (return -1))
+      (let* ((gid i64 (field-get W8aClaimScIo gid io 0))
+             (cur i64 (field-get W8aClaimScIo stream io 0))
+             (bytes i64 (field-get W8aClaimScIo bytes io 0))
+             (fresh i64 (field-get W8aClaimScIo fresh_sc io 0))
+             (fbytes i64 (field-get W8aClaimScIo fresh_bytes io 0)))
+        (field-put! W8aClaimScIo held_prev io 0 0)
+        (if (or (<= gid 0) (>= gid 258) (= (call-leaf w8a_cg_in_use cgraphs gid cg_meta) 0))
+          (return (if (!= fresh 0) -2 -1)))
+        (let* ((cnt0 i64 (call-leaf w8a_rd_i32 lease (+ 185920 (shl gid 2))))
+               (cnt i64 (if (< cnt0 0) 0 (if (> cnt0 18) 18 cnt0)))
+               (gbase i64 (* gid 576))
+               (slot_k i64 -1) (k i64 0))
+          (while (< k cnt)
+            (let ((soff i64 (+ gbase (shl k 5))))
+              (if (= (field-get W8aGraphWsSlot stream lease soff) cur)
+                (progn
+                  (set! slot_k k)
+                  (if (and (= fresh 0) (!= (field-get W8aGraphWsSlot scratch lease soff) 0)
+                           (u>= (field-get W8aGraphWsSlot sc_bytes lease soff) bytes))
+                    (progn
+                      (field-put! W8aClaimScIo fresh_sc io 0 (field-get W8aGraphWsSlot scratch lease soff))
+                      (return 1)))
+                  (break))))
+            (set! k (+ k 1)))
+          (if (= fresh 0)
+            (let ((s i64 0))
+              (while (< s 18)
+                (let ((sc i64 (field-get W8aStreamBufs scratch spare_tr (* s 40)))
+                      (sb i64 (load-u64 lease (+ 185760 (shl s 3)))))
+                  (if (and (!= sc 0) (u>= sb bytes))
+                    (progn
+                      (set! fresh sc) (set! fbytes sb)
+                      (field-put! W8aStreamBufs scratch spare_tr (* s 40) 0)
+                      (put-u64! lease (+ 185760 (shl s 3)) 0)
+                      (break))))
+                (set! s (+ s 1)))
+              (if (= fresh 0) (return 0))))
+          (if (u< fbytes bytes) (return -2))
+          (if (and (< slot_k 0) (>= cnt 18))
+            (let ((s i64 0))
+              (while (< s 18)
+                (if (= (field-get W8aStreamBufs scratch spare_tr (* s 40)) 0)
+                  (progn
+                    (field-put! W8aStreamBufs scratch spare_tr (* s 40) fresh)
+                    (put-u64! lease (+ 185760 (shl s 3)) fbytes)
+                    (return -1)))
+                (set! s (+ s 1)))
+              (return -2)))
+          (let ((soff i64 0))
+            (if (< slot_k 0)
+              (progn
+                (set! soff (+ gbase (shl cnt 5)))
+                (let ((_zr i64 (call-leaf w8a_zero_slot32 lease soff)))
+                  (field-put! W8aGraphWsSlot stream lease soff cur)
+                  (put-u32! lease (+ 185920 (shl gid 2)) (bit-and (+ cnt 1) 4294967295))
+                  (put-u32! lease 187984 (bit-and (+ (call-leaf w8a_rd_i32 lease 187984) 1) 4294967295))))
+              (set! soff (+ gbase (shl slot_k 5))))
+            (field-put! W8aClaimScIo held_prev io 0 (field-get W8aGraphWsSlot scratch lease soff))
+            (field-put! W8aClaimScIo fresh_sc io 0 fresh)
+            (field-put! W8aGraphWsSlot scratch lease soff fresh)
+            (field-put! W8aGraphWsSlot sc_bytes lease soff fbytes)
+            (return 2)))))))
+
+;; cuBLASLt scratch extraction, prep plan, stream buffer table ops, workspace warming, and CGRAPH scan (5 exports).
+(def xa-w8a-a-lease-misc-src ()
+  '(
+    ;; Extracts one transpose scratch >= bytes from dead graph gid into out[0]=sc_ptr, out[8]=rem_max, out[16]=rem_cnt.
+    (def w8a_lt_extract_gid_sc ((lease (slice u8 mut)) (gid i64) (bytes i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len lease) 188776) (< (len out) 24) (<= gid 0) (>= gid 258)) (return 0))
+      (put-u64! out 0 0) (put-u64! out 8 0) (put-u64! out 16 0)
+      (let* ((cnt0 i64 (call-leaf w8a_rd_i32 lease (+ 185920 (shl gid 2))))
+             (cnt i64 (if (< cnt0 0) 0 (if (> cnt0 18) 18 cnt0)))
+             (gbase i64 (* gid 576))
+             (found i64 0) (rem_max i64 0) (rem_cnt i64 0) (k i64 (- cnt 1)))
+        (while (>= k 0)
+          (let* ((soff i64 (+ gbase (shl k 5)))
+                 (sc i64 (field-get W8aGraphWsSlot scratch lease soff))
+                 (sb i64 (field-get W8aGraphWsSlot sc_bytes lease soff)))
+            (if (!= sc 0)
+              (if (and (= found 0) (u>= sb bytes))
+                (progn
+                  (set! found sc)
+                  (field-put! W8aGraphWsSlot scratch lease soff 0)
+                  (field-put! W8aGraphWsSlot sc_bytes lease soff 0)
+                  (if (= (field-get W8aGraphWsSlot ws lease soff) 0)
+                    (progn
+                      (set! cnt (- cnt 1))
+                      (put-u32! lease (+ 185920 (shl gid 2)) (bit-and cnt 4294967295))
+                      (let ((_cp i64 (call-leaf w8a_copy_slot32 lease soff (+ gbase (shl cnt 5))))
+                            (_zr i64 (call-leaf w8a_zero_slot32 lease (+ gbase (shl cnt 5)))))
+                        (put-u32! lease 187984 (bit-and (- (call-leaf w8a_rd_i32 lease 187984) 1) 4294967295))))))
+                (progn
+                  (set! rem_cnt (+ rem_cnt 1))
+                  (if (u> sb rem_max) (set! rem_max sb))))))
+          (set! k (- k 1)))
+        (put-u64! out 0 found)
+        (put-u64! out 8 rem_max)
+        (put-u64! out 16 rem_cnt)
+        (return (if (!= found 0) 1 0))))
+
+    ;; Plans which spare_transpose slots [0..18) need upgrade/allocation for bytes across cap_streams.
+    ;; Updates lease.max_transpose_bytes and writes target indices (u8) to out_slots; returns count.
+    (def w8a_lt_prepare_sc_plan ((lease (slice u8 mut)) (bytes i64) (cap_streams i64) (out_slots (slice u8 mut))) -> i64
+      (if (or (< (len lease) 188776) (< (len out_slots) 18) (= bytes 0)) (return 0))
+      (if (u> bytes (load-u64 lease 185912)) (put-u64! lease 185912 bytes))
+      (let ((want i64 (if (< cap_streams 1) 1 (if (> cap_streams 18) 18 cap_streams)))
+            (have i64 0) (s i64 0))
+        (while (< s 18)
+          (if (u>= (load-u64 lease (+ 185760 (shl s 3))) bytes) (set! have (+ have 1)))
+          (set! s (+ s 1)))
+        (if (>= have want) (return 0))
+        (let ((need i64 (- want have)) (out_n i64 0) (i i64 0))
+          (while (and (< i 18) (< out_n need))
+            (if (u< (load-u64 lease (+ 185760 (shl i 3))) bytes)
+              (progn (put! out_slots out_n (bit-and i 255)) (set! out_n (+ out_n 1))))
+            (set! i (+ i 1)))
+          (return out_n))))
+
+    ;; Stream buffer lookup (op=0), swap-remove detach (op=1), or retired realloc growth plan (op=2).
+    (def w8a_lt_stream_buf_op ((bufs (slice u8 mut)) (n_bufs i64) (stream_or_cap i64)
+                               (op i64) (out (slice u8 mut))) -> i64
+      (if (= op 2)
+        (progn
+          (if (or (< (len out) 16) (< stream_or_cap 0) (> stream_or_cap 1073741823)) (return 0))
+          (let ((ncap i64 (if (!= stream_or_cap 0) (shl stream_or_cap 1) 8)))
+            (if (!= (umulh ncap 40) 0) (return 0))
+            (put-u64! out 0 ncap)
+            (put-u64! out 8 (* ncap 40))
+            (return 1)))
+        (progn
+          (if (or (<= n_bufs 0) (< (len bufs) 0) (!= (umulh n_bufs 40) 0) (u> (* n_bufs 40) (len bufs)))
+            (return -1))
+          (let ((i i64 0))
+            (while (< i n_bufs)
+              (if (= (field-get W8aStreamBufs stream bufs (* i 40)) stream_or_cap)
+                (if (= op 0)
+                  (return i)
+                  (progn
+                    (if (< (len out) 40) (return -1))
+                    (let ((bo i64 (* i 40)) (lo i64 (* (- n_bufs 1) 40)) (w i64 0))
+                      (while (< w 40)
+                        (put-u64! out w (load-u64 bufs (+ bo w)))
+                        (put-u64! bufs (+ bo w) (load-u64 bufs (+ lo w)))
+                        (put-u64! bufs (+ lo w) 0)
+                        (set! w (+ w 8))))
+                    (return (- n_bufs 1)))))
+              (set! i (+ i 1)))
+            (return -1)))))
+
+    ;; Unified graph workspace warming / CGRAPH provisioning policy.
+    ;; flags: bit0=cgraph_mode, bit1=reap_pending, bit2=plan_warmup_dry, bit3=is_capturing, bit4=has_lt_or_setws.
+    ;; Returns packed: bits0..15=target_spares (0=noop), bits16..31=max_total_ws, bit32=need_plan_ws_only.
+    (def w8a_lt_warm_ws_plan ((n_spare i64) (live_total i64) (want_raw i64) (flags i64)) -> i64
+      (if (or (!= (bit-and flags 8) 0) (= (bit-and flags 16) 0)) (return 0))
+      (if (!= (bit-and flags 1) 0)
+        (let ((w i64 (if (< want_raw 1) 1 (if (> want_raw 18) 18 want_raw))))
+          (return (bit-or w (shl 4626 16)))))
+      (if (!= (bit-and flags 4) 0) (return (shl 1 32)))
+      (if (and (= (bit-and flags 2) 0) (>= (+ n_spare live_total) 4)) (return 0))
+      (return (bit-or 4 (shl 4 16))))
+
+    ;; Scans RtLtEntry[0..256) (320 B stride) for CGRAPH pre-capture tuning / deterministic warm check.
+    ;; flags: bit0=deterministic. When deterministic: returns 1 if any hot entry uses workspace, else 0.
+    ;; When non-deterministic: writes matching entry indices (u16) into out_idx[0..512), returns n_pending.
+    (def w8a_lt_cgraph_collect_pending ((entries (slice u8)) (clock i64) (flags i64)
+                                        (out_idx (slice u8 mut))) -> i64
+      (if (or (< (len entries) 81920) (< (len out_idx) 512)) (return 0))
+      (let ((det i64 (bit-and flags 1)) (n_pend i64 0) (i i64 0))
+        (while (< i 256)
+          (let* ((base i64 (* i 320))
+                 (used i64 (load-u64 entries base))
+                 (op i64 (load-u64 entries (+ base 56))))
+            (if (and (!= used 0) (!= op 0) (u>= clock used) (u< (- clock used) 32))
+              (if (!= det 0)
+                (let* ((hdet i64 (at entries (+ base 305)))
+                       (ws i64 (load-u64 entries (+ base (if (!= hdet 0) 296 288)))))
+                  (if (!= ws 0) (return 1)))
+                (if (= (at entries (+ base 307)) 0)
+                  (let* ((ep i64 (field-get W8aLtKey ep entries (+ base 8)))
+                         (fwd i64 (if (or (= ep 1) (= ep 4) (= ep 2) (= ep 6)
+                                          (= ep 32) (= ep 36) (= ep 65537) (= ep 65540)) 1 0))
+                         (m i64 (sar (shl (field-get W8aLtKey m entries (+ base 8)) 32) 32))
+                         (n i64 (sar (shl (field-get W8aLtKey n entries (+ base 8)) 32) 32))
+                         (k i64 (sar (shl (field-get W8aLtKey k entries (+ base 8)) 32) 32)))
+                    (if (and (!= fwd 0) (> m 0) (> n 0) (> k 0) (= (umulh m n) 0))
+                      (let ((mn i64 (* m n)))
+                        (if (and (= (umulh mn k) 0)
+                                 (u>= (* mn k) 134217728) (u<= (* mn k) 4398046511104))
+                          (progn
+                            (put-u16! out_idx (shl n_pend 1) (bit-and i 65535))
+                            (set! n_pend (+ n_pend 1)))))))))))
+          (set! i (+ i 1)))
+        (return n_pend)))))

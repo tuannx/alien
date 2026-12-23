@@ -481,7 +481,7 @@ Unshadowed predicates drive **flow-sensitive type narrowing** on nullable `(? T)
 - **[`funcall`](../src/xa_air_rt_w1_sys.aln#L44):**
   - **Signature:** `(funcall f arg ...)`
   - **Cap:** `pure` *(or `!dyn`)*
-  - **Description:** Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link_b.aln#L1015)); see [Tail Calls](language-guide.md#tail-calls).
+  - **Description:** Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link_b.aln#L1013)); see [Tail Calls](language-guide.md#tail-calls).
 - **[`apply`](../src/xa_air_rt_w1_sys.aln#L48):**
   - **Signature:** `(apply f a ... xs)`
   - **Cap:** `pure` *(or `!dyn`)*
@@ -564,7 +564,7 @@ Use `len`, `at`, and `put` from [Section 1](#1-1-token-type-directed-polymorphic
   - **Signature:** `(vec x ...)`
   - **Cap:** `pure`
   - **Description:** Construct a flat vector or fixed-arity `(tuple T1 T2 ...)` from 0+ elements (inlined up to 12 elements in `-O2`; unbounded via `apply`). **Uniqueness**: `(vec ...)` and `(apply vec xs)` (when `vec` is the builtin, not a local or user definition) always allocate a fresh vector, `n = 0` included, so `(let (((v (!vec T)) (apply vec xs))) ...)` binds an affine `!vec` that updates in place.
-- **[`vec-make`](../src/xa_air_rt_w1_data_str.aln#L738):**
+- **[`vec-make`](../src/xa_air_rt_w1_data_str.aln#L751):**
   - **Signature:** `(vec-make n init)`
   - **Cap:** `pure`
   - **Description:** `i64 a -> (vec a)`, or `(vec a N)` for a literal count `N`. Allocates a fresh `n`-slot flat vector with every slot holding `init` (shared, not copied). `0 <= n <= 33554432`; raises `Expected integer` for a non-integer count and `Vector size out of range` past the cap. **Uniqueness**: the result is a fresh `!vec`; a `!T` `init` (a unique variable or a fresh unique value) is rejected at compile time, since every slot would alias one unique handle.
@@ -728,16 +728,20 @@ Zero-copy views into immutable strings (escape-eliminated in `-O2` when non-esca
 - **[`slice-ref`](../src/xa_air_rt_w1_data_str.aln#L71):**
   - **Signature:** `(slice-ref sl i)`
   - **Cap:** `pure`
-  - **Description:** Unsigned byte value (`0..255`) at offset `i` in `sl`.
-- **[`slice-to-string`](../src/xa_air_rt_w1_data_str.aln#L152):**
+  - **Description:** Unsigned byte value (`0..255`) at offset `i` in `sl` (lowered inline on proven `slice` outside `-Os`).
+- **[`slice-u64-at`](../src/xa_air_rt_w1_data_str.aln#L78):**
+  - **Signature:** `(slice-u64-at sl off)`
+  - **Cap:** `pure`
+  - **Description:** Decode unsigned 64-bit little-endian integer (`[0, 2^64 - 1]`) at byte offset `off` (`0 <= off <= (slice-len sl) - 8`) from slice `sl`; tags values `< 2^60` inline and keeps results unboxed in raw `i64` registers when consumed by `u64` operations across x86-64, AArch64, and Wasm32.
+- **[`slice-to-string`](../src/xa_air_rt_w1_data_str.aln#L165):**
   - **Signature:** `(slice-to-string sl)`
   - **Cap:** `pure`
   - **Description:** Materialize slice `sl` into a new string.
-- **[`slice-to-symbol`](../src/xa_air_rt_w1_data_str.aln#L160):**
+- **[`slice-to-symbol`](../src/xa_air_rt_w1_data_str.aln#L173):**
   - **Signature:** `(slice-to-symbol sl)`
   - **Cap:** `pure`
   - **Description:** Intern slice `sl` directly as a symbol without intermediate string allocation.
-- **[`slice-eq`](../src/xa_air_rt_w1_data_str.aln#L83):**
+- **[`slice-eq`](../src/xa_air_rt_w1_data_str.aln#L96):**
   - **Signature:** `(slice-eq a b)`
   - **Cap:** `pure`
   - **Description:** Bytewise equality between slice/string `a` and `b` (strictly checks input types and raises `Expected string` on invalid arguments).
@@ -748,11 +752,11 @@ Zero-copy views into immutable strings (escape-eliminated in `-O2` when non-esca
 
 ### Zero-Allocation String Helpers
 
-- **[`string-eq-at`](../src/xa_air_rt_w1_data_str.aln#L298):**
+- **[`string-eq-at`](../src/xa_air_rt_w1_data_str.aln#L311):**
   - **Signature:** `(string-eq-at s offset lit)`
   - **Cap:** `pure`
   - **Description:** `t` iff string `s` matches `lit` starting at byte `offset`; negative or out-of-range offsets (including BigInts) return `nil`.
-- **[`string-find`](../src/xa_air_rt_w1_data_str.aln#L466):**
+- **[`string-find`](../src/xa_air_rt_w1_data_str.aln#L479):**
   - **Signature:** `(string-find s needle start)`
   - **Cap:** `pure`
   - **Description:** Byte index of first occurrence of `needle` in `s` at or after `start`, or `-1` if not found.
@@ -1146,19 +1150,19 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Signature:** `(f32-beam-step s b q fl stride ids off cnt skip sl)`
   - **Cap:** `pure`
   - **Description:** One best-first expansion: stamp the listed rows not yet visited (generation in `s[sl-1]`, `i32` stamps from lane `sl`), score them with one gather-dot over `stride` lanes, merge them, then pop the best candidate into `s[b-1]` (`-1` when the search is over).
-- **[`f32-vec-rng-select`](../src/xa_air_rt_w1_data_str.aln#L1253):**
+- **[`f32-vec-rng-select`](../src/xa_air_rt_w1_data_str.aln#L1266):**
   - **Signature:** `(f32-vec-rng-select g ob mt s b qadd fl dim stride mc)`
   - **Cap:** `pure`
   - **Description:** Diversity (relative-neighborhood) pruning: walk the sorted results of beam `b` (key + `qadd` = distance to the query) and keep up to `mt` rows of the augmented slab `fl` (vector lanes then a weighted norm lane) unless a kept row is closer to the candidate than the query (`mc` 0 = L2, 1 = cosine, 2 = inner product); writes the count to `g[ob]` and the ids after it.
-- **[`f32-beam-search`](../src/xa_air_rt_w1_data_str.aln#L910):**
+- **[`f32-beam-search`](../src/xa_air_rt_w1_data_str.aln#L923):**
   - **Signature:** `(f32-beam-search s b q fl stride g gb gs skip sl)`
   - **Cap:** `pure`
   - **Description:** A whole best-first graph walk in one call: from the candidate in `s[b-1]`, repeat `f32-beam-step` over slot `u`'s adjacency block `[cnt, ids...]` at `g[gb + u*gs]` (every slot, count and id checked per hop) until the search is over. Without a skip mask and with no pending candidate the frontier is kept as one sorted pool in the result entries, and the walk ends with a descending (max-heap) result block, no candidates and `-1` in `s[b-1]`.
-- **[`u8-vec-hamming-rows`](../src/xa_air_rt_w1_data_str.aln#L1006):**
+- **[`u8-vec-hamming-rows`](../src/xa_air_rt_w1_data_str.aln#L1019):**
   - **Signature:** `(u8-vec-hamming-rows q codes nb start cnt out)`
   - **Cap:** `pure`
   - **Description:** `out[i]` = Hamming distance (XOR + popcount) of `q[0..nb)` and code row `start+i` (bytes `[r*nb, r*nb+nb)`) as an `f64`, for `i < cnt`; returns `out`.
-- **[`u8-vec-adc-rows`](../src/xa_air_rt_w1_data_str.aln#L1009):**
+- **[`u8-vec-adc-rows`](../src/xa_air_rt_w1_data_str.aln#L1022):**
   - **Signature:** `(u8-vec-adc-rows codes m lut start cnt out)`
   - **Cap:** `pure`
   - **Description:** Product-quantization ADC: `out[i]` = sum over `j < m` of `lut[256*j + row[j]]` for code row `start+i` (`m` bytes), in four interleaved partial sums; an `out` that is `lut` itself is copied first.
@@ -1240,11 +1244,15 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Signature:** `(u8-vec-u56-at v off)`
   - **Cap:** `pure`
   - **Description:** Decode unsigned 56-bit little-endian integer (`0..2^56 - 1`) at byte offset `off` (`0 <= off <= len - 7`) via exact 4+2+1 byte loads so byte `off + 7` is never read; borrows `!u8-vec` read-only and lowers inline.
-- **[`u8-vec-msb16-mask`](../src/xa_air_rt_w1_fd.aln#L558):**
+- **[`u8-vec-u64-at`](../src/xa_air_rt_w1_fd.aln#L558):**
+  - **Signature:** `(u8-vec-u64-at v off)`
+  - **Cap:** `pure`
+  - **Description:** Decode unsigned 64-bit little-endian integer (`[0, 2^64 - 1]`) at byte offset `off` (`0 <= off <= len - 8`); borrows `!u8-vec` read-only, tags values `< 2^60` inline, and keeps results unboxed in raw `i64` registers when consumed by `u64` operations across x86-64, AArch64, and Wasm32. Modeled bit-exactly in `alien-lean`.
+- **[`u8-vec-msb16-mask`](../src/xa_air_rt_w1_fd.aln#L562):**
   - **Signature:** `(u8-vec-msb16-mask v off)`
   - **Cap:** `pure`
   - **Description:** Load 16 bytes from `u8-vec` `v` at byte offset `off` (`0 <= off <= len - 16`, overflow-safe bounds check) and return a 16-bit fixnum mask (`0..65535`) where bit `k` is `1` iff byte `off + k` has bit 7 (`0x80`) set; borrows `!u8-vec` read-only and lowers inline via 16-lane SIMD (`movdqu` + `pmovmskb` on x86-64, NEON on AArch64, `i8x16.bitmask` on Wasm32 SIMD128, scalar fallback under `--wasm-no-simd`).
-- **[`u8-vec-eq16-mask`](../src/xa_air_rt_w1_fd.aln#L566):**
+- **[`u8-vec-eq16-mask`](../src/xa_air_rt_w1_fd.aln#L570):**
   - **Signature:** `(u8-vec-eq16-mask v off byte)`
   - **Cap:** `pure`
   - **Description:** Load 16 bytes from `u8-vec` `v` at byte offset `off` (`0 <= off <= len - 16`, overflow-safe bounds check) and return a 16-bit fixnum mask (`0..65535`) where bit `k` is `1` iff byte `off + k` equals `(byte & 255)`; borrows `!u8-vec` read-only and lowers inline via 16-lane SIMD (`movdqu` + broadcast + `pcmpeqb` + `pmovmskb` on x86-64, NEON on AArch64, `i8x16.splat`/`i8x16.eq`/`i8x16.bitmask` on Wasm32 SIMD128, scalar fallback under `--wasm-no-simd`).
@@ -1352,11 +1360,11 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Signature:** `(u8-vec-copy-str v offset s)`
   - **Cap:** `pure`
   - **Description:** Replace `len(s)` bytes at a nonnegative offset. Shared vectors are unchanged; an affine destination can be reused. The entire range must fit before any byte is written.
-- **[`u8-vec-copy-str-2d`](../src/xa_air_rt_w1_data_str.aln#L1087):**
+- **[`u8-vec-copy-str-2d`](../src/xa_air_rt_w1_data_str.aln#L1100):**
   - **Signature:** `(u8-vec-copy-str-2d v offset stride rows s)`
   - **Cap:** `pure`
   - **Description:** Write `s` into `rows` rows of `v`, row `r` at `offset + r * stride`, in ascending order (an overlapping later row wins). Same checks, errors and sharing as `u8-vec-copy-str`: the whole rectangle must fit before any byte is written, and `rows = 0` or an empty `s` only checks `offset <= len(v)`.
-- **[`u8-vec-blit-2d`](../src/xa_air_rt_w1_data_str.aln#L1097):**
+- **[`u8-vec-blit-2d`](../src/xa_air_rt_w1_data_str.aln#L1110):**
   - **Signature:** `(u8-vec-blit-2d dst dst-off dst-stride src src-off src-stride row-bytes rows)`
   - **Cap:** `pure`
   - **Description:** Copy a `rows` by `row-bytes` rectangle of `src` (row `r` at `src-off + r * src-stride`) into `dst` (row `r` at `dst-off + r * dst-stride`) and return the updated `dst`. Both rectangles must fit before any byte is written. `src` is read as it was before the call even when it is `dst` itself, so an affine `!u8-vec` scrolls in place when named as both.
@@ -1439,7 +1447,7 @@ Pure (`--caps none`) batch columnar analytics kernels powering selection-vector 
 ## 5. Byte Scanners & Immutable Binary Operations
 
 Strings in Alien are arbitrary immutable byte sequences. The `bytes-*` operations provide word-at-a-time and SIMD scanning plus little-endian/big-endian binary encoding and decoding:
-- **Modeled in `alien-lean`:** Integer word loads (`bytes-u16-at`..`bytes-u64-at`, `bytes-u16be-at`, `bytes-u32be-at`), `u8-vec` word loads/stores/copy/fill (`u8-vec-u{16,32,56}-at`, `u8-vec-set-u{16,32,56}`, `u8-vec-copy`, `u8-vec-fill`), IEEE CRC-32 and Adler-32 checksums, `strbuf-push-u*!` appends, `fxmulhi`, and all 25 wrapping `u64` ALU builtins (`u64`, `u64->i64`, `u64-not`, `u64-bswap`, `u64+`..`u64>=`) are modeled bit-exactly (`alien-verify` still rejects them).
+- **Modeled in `alien-lean`:** Integer word loads (`bytes-u16-at`..`bytes-u64-at`, `bytes-u16be-at`, `bytes-u32be-at`), `u8-vec` word loads/stores/copy/fill (`u8-vec-u{16,32,56,64}-at`, `u8-vec-set-u{16,32,56,64}`, `u8-vec-copy`, `u8-vec-fill`), IEEE CRC-32 and Adler-32 checksums, `strbuf-push-u*!` appends, `fxmulhi`, and all 25 wrapping `u64` ALU builtins (`u64`, `u64->i64`, `u64-not`, `u64-bswap`, `u64+`..`u64>=`) are modeled bit-exactly (`alien-verify` still rejects them).
 - **Unmodeled in proof tools (rejected fail-closed):** `bytes-find-non-ascii`, `bytes-find-html-special`, `u8-vec-copy-str`, `u8-vec-copy-str-2d`, `u8-vec-blit-2d`, `u8-vec-eq-range`, `u8-vec-swizzle16`, `strbuf-push-backref!`, float loads/appends (`bytes-f64-at`, `bytes-f32-at`, `bytes-f64be-at`, `strbuf-push-f64!`, `strbuf-push-f32!`), ASCII case maps (`bytes-ascii-upcase`, `bytes-ascii-downcase`), and xxHash builtins (`bytes-xxh32`, `bytes-xxh64`, `bytes-xxh64-low`).
 
 Fixed-width integer loads (`bytes-u16-at`, `bytes-u32-at`, `bytes-u56-at`, `bytes-u16be-at`, `bytes-u32be-at`, `bytes-i64-at`, `bytes-u64-at`):
@@ -1459,7 +1467,7 @@ Fixed-width integer loads (`bytes-u16-at`, `bytes-u32-at`, `bytes-u56-at`, `byte
   - **Signature:** `(bytes-find-byte s idx byte)`
   - **Cap:** `pure`
   - **Description:** Find next occurrence of `byte` (`0..255`) in `s` starting at `idx`, or `-1`.
-- **[`bytes-find-html-special`](../src/xa_air_rt_w1_data_str.aln#L1755):**
+- **[`bytes-find-html-special`](../src/xa_air_rt_w1_data_str.aln#L1768):**
   - **Signature:** `(bytes-find-html-special s idx)`
   - **Cap:** `pure`
   - **Description:** Index of the first HTML special byte (`"`, `&`, `'`, `<`, `>`) at or after `idx`, or `-1`; no other byte matches. Same checks as `bytes-find-byte` (a negative `idx` scans from 0). Zero-allocation SSE2/AVX2/NEON scan with a SWAR path for short ranges and `wasm32`.
@@ -1738,11 +1746,11 @@ The pure `strbuf-push-backref!` byte-builder operation takes `(builder distance 
 
 These cryptographic primitives are implemented in Alien-S runtime IR, verified in `make test` against FIPS 180-4 and RFC 4231 test vectors, fuel-metered inside `xa-jit-sandbox`, and power Alien's authenticated TCP actor transport.
 
-- **[`sha256`](../src/xa_air_rt_w1_data_str.aln#L572):**
+- **[`sha256`](../src/xa_air_rt_w1_data_str.aln#L585):**
   - **Signature:** `(sha256 s)`
   - **Cap:** `pure`
   - **Description:** Return the 32-byte raw SHA-256 digest of byte string `s` as an immutable string (FIPS 180-4). Available in `xa-jit-sandbox`.
-- **[`hmac-sha256`](../src/xa_air_rt_w1_data_str.aln#L681):**
+- **[`hmac-sha256`](../src/xa_air_rt_w1_data_str.aln#L694):**
   - **Signature:** `(hmac-sha256 key msg)`
   - **Cap:** `pure`
   - **Description:** Return the 32-byte raw HMAC-SHA256 digest as an immutable string; accepts keys of any length per RFC 2104 / RFC 4231. Available in `xa-jit-sandbox`.
@@ -2182,7 +2190,7 @@ Fast single-instruction operations over tagged 61-bit signed fixnums (`-2^60 .. 
 
 ### Unboxed 64-Bit Wrapping Arithmetic (`25`)
 
-Pure (`--caps none`) unsigned 64-bit wrapping ALU builtins operating over exact integers (`int`, where `i64 <: int`) modulo `2^64` (see [Native Unboxed `u64` ALU Design](designs/compiler/alien-u64-design.md)). Inside straight-line code, joins, and loops, AIR-H to AIR-L keeps `u64` values in raw untraced `i64` registers and materializes exact integers (`[0, 2^64 - 1]`) only on escape. Non-integer arguments raise `Expected integer`; `u64-div` and `u64-rem` trap `Division by zero` when `(b mod 2^64) == 0`. All 25 builtins are modeled bit-exactly in `alien-lean` (`UInt64`).
+Pure (`--caps none`) unsigned 64-bit wrapping ALU builtins operating over exact integers (`int`, where `i64 <: int`) modulo `2^64` (see [Native Unboxed `u64` ALU Design](designs/compiler/alien-u64-design.md)). Inside straight-line code, `if`/`cond` joins, public `def` and private `def-` loops (including entry-guarded loops and unaligned 64-bit loads `bytes-u64-at`, `u8-vec-u64-at`, and `slice-u64-at`), and closed-world `def-` helper calls at `-O2`, AIR-H to AIR-L keeps `u64` values in raw untraced `i64` registers with zero BigInt heap allocations and materializes exact integers (`[0, 2^64 - 1]`) only on escape. Non-integer arguments raise `Expected integer`; `u64-div` and `u64-rem` trap `Division by zero` when `(b mod 2^64) == 0`. All 25 builtins are modeled bit-exactly in `alien-lean` (`UInt64`).
 
 - **`u64`** ([`rt_b_u64`](../src/xa_air_rt_w1_data.aln#L702)): `(u64 x) -> int` (`pure`). Reduce exact integer `x` modulo `2^64` into `[0, 2^64 - 1]`.
 - **`u64->i64`** ([`rt_b_u64_to_i64`](../src/xa_air_rt_w1_data.aln#L703)): `(u64->i64 x) -> int` (`pure`). Reinterpret `x mod 2^64` as signed two's-complement 64-bit integer in `[-2^63, 2^63 - 1]` (feeds `i64-vec-set` unboxed).
@@ -2881,14 +2889,14 @@ All 15 generic combinators and container lookups declare explicit function-level
 The [`lib/`](../lib/README.md) opt-in package tier contains **1,000+ top-level `.aln` modules** plus 12 full-stack subdirectories (`db.*`, `db_mobile.*`, `dw.*`, `web.*`, `mvc.*`, `touch.*`, `ml.*`, `ml_mobile.*`, `audio_rt.*`, `game.*`, `browser.*`, `privacy.*`). See **[`lib/README.md`](../lib/README.md)** for the single canonical catalog of all packages and **[`lib/SCRIPTING.md`](../lib/SCRIPTING.md)** for the scripting and `build/alien-run` guide.
 
 **Overview by domain** (all opt-in via `--lib-dir lib`):
-- **Data, text, parsing & formats**: JSON (`json`, `sjson`), JSONL (`jsonl`), JSON-RPC 2.0 (`jsonrpc`), SSE (`sse`), PEG, regex, SQL, GraphQL, Markdown, YAML, TOML, XML, CSV, Unicode, BPE, Rope.
+- **Data, text, parsing & formats**: JSON (`json`, `sjson`), JSONL (`jtools.jsonl`), JSON-RPC 2.0 (`jtools.jsonrpc`), SSE (`sse`), PEG, regex, SQL, GraphQL, Markdown, YAML, TOML, XML, CSV, Unicode, BPE, Rope.
 - **Wire protocols & RPC**: HTTP/2, HPACK, WebSocket, Protobuf, CBOR, MessagePack, FlatBuffers, Thrift.
 - **Compression & archives**: Brotli (`brotli`, `brotli_huff`, `brotli_dict`, `brotli_xform`), resumable streaming DEFLATE (`inflate_stream`), bzip2, LZMA/XZ, Zstandard, LZ4, DEFLATE/zlib/gzip, TAR/ZIP.
 - **Audio, images, documents & 2D physics**: WAV, FLAC, PNG/BMP/JPEG/SVG/TrueType rasterizer, PDF, Excel OOXML (XLSX), 2D physics & GJK, geometry & R-tree.
 - **Search, time-series & sketches**: BM25, HNSW, FST/FM-index automata, TSDB/PromQL, HyperLogLog/CMS/DDSketch.
 - **Scientific computing, optimization & classical ML**: automatic differentiation (`num.autodiff`, `num.autodiff_rev`, `num.autodiff_vec`), nonlinear least squares (`nlsq`), Kalman filters, timeseries, FFT, statistics, dense/sparse linear algebra, ODE/interpolation/quadrature, L-BFGS/CG/Nelder-Mead/LP simplex, MILP, SAT, flow/min-cost-flow, Hungarian assignment, GBDT/trees/k-means/KD-tree.
 - **Cryptography, PKI & distributed systems**: AEAD, Curve25519/Ed25519, ML-KEM/ML-DSA, PKI/X.509/OpenSSH, `SecretBuf`, CRDTs, Raft.
-- **Storage, runtimes & developer tools**: Parquet, Arrow, SQLite, Git, WebAssembly, LSP, property testing (`prop`), profiling (`prof`), sanitizer probing (`san_probe`), and scripting (`{str,sjson,cli,sh,bench,testkit,suite_runner}`).
+- **Storage, runtimes & developer tools**: Parquet, Arrow, SQLite, Git, WebAssembly, LSP, property testing (`prop`), profiling (`devtools.prof`), sanitizer probing (`san_probe`), and scripting (`{str,sjson,cli,sh,bench,testkit,devtools.suite_runner}`).
 
 **Key Invariants**:
 - **Not part of core embedded stdlib**: modules add zero bytes to compiler executables, embedded stdlib images, or runtime builtin tables.
@@ -2993,60 +3001,61 @@ Pure, bounded RFC 8259 JSON parser and serializer (`--caps none` compatible). Wh
 
 Pure lexical path manipulation and directory confinement (`100% pure`, `--caps none`, mechanically extractable to Lean 4).
 
-- **[`strip-trailing-slash`](../lib/path.aln#L74):**
+- **[`strip-trailing-slash`](../lib/path.aln#L83):**
   - **Signature:** `(strip-trailing-slash p)`
   - **Cap:** `pure`
   - **Description:** Strip trailing slashes, preserving root `"/"` or returning `""` for empty string.
-- **[`split-segments`](../lib/path.aln#L93):**
+- **[`split-segments`](../lib/path.aln#L109):**
   - **Signature:** `(split-segments p)`
   - **Cap:** `pure`
   - **Description:** Split path on `'/'` into a list of non-empty segment strings.
-- **[`normalize-lexical`](../lib/path.aln#L121):**
+- **[`normalize-lexical`](../lib/path.aln#L206):**
   - **Signature:** `(normalize-lexical p)`
   - **Cap:** `pure`
   - **Description:** Canonicalize path lexically without filesystem access, collapsing `.` and `..` and preserving absolute/relative roots.
-- **[`segs-safe-p`](../lib/path.aln#L152):**
+- **[`segs-safe-p`](../lib/path.aln#L232):**
   - **Signature:** `(segs-safe-p segs depth)`
   - **Cap:** `pure`
   - **Description:** Check whether relative path segments never traverse above starting depth.
-- **[`segs-safe-root-p`](../lib/path.aln#L156):**
+- **[`segs-safe-root-p`](../lib/path.aln#L236):**
   - **Signature:** `(segs-safe-root-p segs)`
   - **Cap:** `pure`
   - **Description:** Check whether segments never escape root depth 0 (`(segs-safe-p segs 0)`).
-- **[`resolve-lexical`](../lib/path.aln#L176):**
+- **[`resolve-lexical`](../lib/path.aln#L269):**
   - **Signature:** `(resolve-lexical workspace raw-path)`
   - **Cap:** `pure`
   - **Description:** Normalize the joined path and require the result to equal or lie beneath `workspace`, returning `(cons t clean-path)` or `(cons nil err-msg)`. Rejects empty input, embedded NUL bytes, and results outside the workspace. Does not resolve symlinks.
-- **[`starts-with-p`](../lib/path.aln#L39):**
+- **[`starts-with-p`](../lib/path.aln#L56):**
   - **Signature:** `(starts-with-p s prefix)`
   - **Cap:** `pure`
   - **Description:** Test whether string `s` starts with `prefix`.
-- **[`has-nul-p`](../lib/path.aln#L35):**
+- **[`has-nul-p`](../lib/path.aln#L40):**
   - **Signature:** `(has-nul-p s)`
   - **Cap:** `pure`
   - **Description:** Scan string `s` for embedded NUL bytes (`0x00`) to prevent path truncation attacks.
 
-### `jsonl` ([`lib/jsonl.aln`](../lib/jsonl.aln))
+<a id="jsonl-libjsonlaln"></a>
+### `jtools.jsonl` ([`lib/jtools/jsonl.aln`](../lib/jtools/jsonl.aln))
 
 Pure JSON Lines (JSONL) parser and formatter (`--caps none` compatible, depends on `json`).
 
-- **[`parse-lines`](../lib/jsonl.aln#L67):**
+- **[`parse-lines`](../lib/jtools/jsonl.aln#L67):**
   - **Signature:** `(parse-lines text)`
   - **Cap:** `pure`
   - **Description:** Parse newline-delimited JSON into `(cons t records)` or `(cons nil err-msg)`. Blank lines are skipped and errors count physical lines from 1.
-- **[`parse-lines-recover`](../lib/jsonl.aln#L71):**
+- **[`parse-lines-recover`](../lib/jtools/jsonl.aln#L71):**
   - **Signature:** `(parse-lines-recover text)`
   - **Cap:** `pure`
   - **Description:** Return `(values result tail)`. Only a malformed final line without a terminating LF is returned verbatim as `tail` alongside the preceding valid records. Otherwise `tail` is `nil` and a malformed record returns a line error.
-- **[`fold-lines`](../lib/jsonl.aln#L92):**
+- **[`fold-lines`](../lib/jtools/jsonl.aln#L92):**
   - **Signature:** `(fold-lines text init f)`
   - **Cap:** `pure` (inherits `f`'s effects)
   - **Description:** Streaming fold: calls `(f acc record line)` for each record in order (1-based physical line), returning `(cons t acc)` or the `parse-lines` error `(cons nil err-msg)`; no record list is built.
-- **[`encode-line`](../lib/jsonl.aln#L97):**
+- **[`encode-line`](../lib/jtools/jsonl.aln#L97):**
   - **Signature:** `(encode-line val)`
   - **Cap:** `pure`
   - **Description:** Serialize `val` to JSON string terminated by newline `\n`.
-- **[`encode-lines`](../lib/jsonl.aln#L114):**
+- **[`encode-lines`](../lib/jtools/jsonl.aln#L114):**
   - **Signature:** `(encode-lines vals)`
   - **Cap:** `pure`
   - **Description:** Serialize list of values into multi-line JSONL document string.
@@ -3165,75 +3174,76 @@ Pure WHATWG Server-Sent Events (SSE) parser and OpenAI Chat Completions streamin
   - **Cap:** `pure`
   - **Description:** Full-stream helper over `parse-events` + `accumulate-openai-event`, returning `(cons t (list content tool-calls))` or `(cons nil err-msg)`, rejecting premature streams missing `[DONE]`.
 
-### `jsonrpc` ([`lib/jsonrpc.aln`](../lib/jsonrpc.aln))
+<a id="jsonrpc-libjsonrpcaln"></a>
+### `jtools.jsonrpc` ([`lib/jtools/jsonrpc.aln`](../lib/jtools/jsonrpc.aln))
 
 Pure, strict JSON-RPC 2.0 frame parser, validator, dispatcher, and single-line/batch encoder (`--caps none` compatible, depends on `json`).
 
-- **[`err-parse`](../lib/jsonrpc.aln#L76):**
+- **[`err-parse`](../lib/jtools/jsonrpc.aln#L76):**
   - **Signature:** `(err-parse)`
   - **Cap:** `pure`
   - **Description:** Returns JSON-RPC 2.0 Parse error code `-32700`.
-- **[`err-invalid-request`](../lib/jsonrpc.aln#L79):**
+- **[`err-invalid-request`](../lib/jtools/jsonrpc.aln#L79):**
   - **Signature:** `(err-invalid-request)`
   - **Cap:** `pure`
   - **Description:** Returns JSON-RPC 2.0 Invalid Request error code `-32600`.
-- **[`err-method-not-found`](../lib/jsonrpc.aln#L82):**
+- **[`err-method-not-found`](../lib/jtools/jsonrpc.aln#L82):**
   - **Signature:** `(err-method-not-found)`
   - **Cap:** `pure`
   - **Description:** Returns JSON-RPC 2.0 Method not found error code `-32601`.
-- **[`err-invalid-params`](../lib/jsonrpc.aln#L85):**
+- **[`err-invalid-params`](../lib/jtools/jsonrpc.aln#L85):**
   - **Signature:** `(err-invalid-params)`
   - **Cap:** `pure`
   - **Description:** Returns JSON-RPC 2.0 Invalid params error code `-32602`.
-- **[`err-internal`](../lib/jsonrpc.aln#L88):**
+- **[`err-internal`](../lib/jtools/jsonrpc.aln#L88):**
   - **Signature:** `(err-internal)`
   - **Cap:** `pure`
   - **Description:** Returns JSON-RPC 2.0 Internal error code `-32603`.
-- **[`valid-id-p`](../lib/jsonrpc.aln#L131):**
+- **[`valid-id-p`](../lib/jtools/jsonrpc.aln#L131):**
   - **Signature:** `(valid-id-p v)`
   - **Cap:** `pure`
   - **Description:** Predicate accepting `nil`, `'json-null`, strings, exact integers within 4,300 digits, and finite `f64` (rejects >4,300-digit BigInts, non-finite floats, booleans, arrays, lists, maps, and other symbols).
-- **[`valid-error-code-p`](../lib/jsonrpc.aln#L141):**
+- **[`valid-error-code-p`](../lib/jtools/jsonrpc.aln#L141):**
   - **Signature:** `(valid-error-code-p v)`
   - **Cap:** `pure`
   - **Description:** Predicate accepting exact integers within 4,300 digits for JSON-RPC error codes (rejects floats, huge BigInts, and non-numbers).
-- **[`valid-params-p`](../lib/jsonrpc.aln#L149):**
+- **[`valid-params-p`](../lib/jtools/jsonrpc.aln#L149):**
   - **Signature:** `(valid-params-p v)`
   - **Cap:** `pure`
   - **Description:** Predicate accepting valid JSON-RPC `params` containers (maps, vectors, `nil`, `'json-null`) and rejecting scalars, booleans, lists, and other symbols.
-- **[`parse-single-frame`](../lib/jsonrpc.aln#L297):**
+- **[`parse-single-frame`](../lib/jtools/jsonrpc.aln#L297):**
   - **Signature:** `(parse-single-frame line)`
   - **Cap:** `pure`
   - **Description:** Parse and strictly validate one single-object JSON-RPC 2.0 frame into `(cons t frame-map)` (`'request`, `'notification`, or `'response`) or `(cons nil error-map)` (`-32700` / `-32600`).
-- **[`parse-frame`](../lib/jsonrpc.aln#L325):**
+- **[`parse-frame`](../lib/jtools/jsonrpc.aln#L325):**
   - **Signature:** `(parse-frame line)`
   - **Cap:** `pure`
   - **Description:** Parse and strictly validate one JSON-RPC 2.0 wire frame (single object or non-empty batch array) into `(cons t frame-map)` (`'request`, `'notification`, `'response`, or `'batch`) or `(cons nil (map "code" ... "message" ... "id" safe-id))` (`-32700` / `-32600`).
-- **[`dispatch-frame`](../lib/jsonrpc.aln#L851):**
+- **[`dispatch-frame`](../lib/jtools/jsonrpc.aln#L851):**
   - **Signature:** `(dispatch-frame line handler)`
   - **Cap:** `!e` *(pure for a pure handler)*
   - **Description:** Parse and dispatch a single or batch JSON-RPC 2.0 wire frame through an effect-polymorphic handler. Returns an encoded response or `nil` if no reply is required.
-- **[`encode-request`](../lib/jsonrpc.aln#L758) / [`try-encode-request`](../lib/jsonrpc.aln#L557):**
+- **[`encode-request`](../lib/jtools/jsonrpc.aln#L758) / [`try-encode-request`](../lib/jtools/jsonrpc.aln#L557):**
   - **Signature:** `(encode-request id method params)`
   - **Cap:** `pure`
   - **Description:** Encode a single-line JSON-RPC 2.0 request frame (omits `"params"` when `nil` or `'json-null`; `try-encode-*` validates container depth `<= 127` and BigInt width, returning `(cons t str)` or `(cons nil err-msg)`).
-- **[`encode-notification`](../lib/jsonrpc.aln#L763) / [`try-encode-notification`](../lib/jsonrpc.aln#L584):**
+- **[`encode-notification`](../lib/jtools/jsonrpc.aln#L763) / [`try-encode-notification`](../lib/jtools/jsonrpc.aln#L584):**
   - **Signature:** `(encode-notification method params)`
   - **Cap:** `pure`
   - **Description:** Encode a single-line JSON-RPC 2.0 notification frame with no `"id"` field (`try-encode-*` returns `(cons t str)` or `(cons nil err-msg)`).
-- **[`encode-result`](../lib/jsonrpc.aln#L768) / [`try-encode-result`](../lib/jsonrpc.aln#L625):**
+- **[`encode-result`](../lib/jtools/jsonrpc.aln#L768) / [`try-encode-result`](../lib/jtools/jsonrpc.aln#L625):**
   - **Signature:** `(encode-result id result)`
   - **Cap:** `pure`
   - **Description:** Encode a single-line JSON-RPC 2.0 success response frame (`try-encode-*` returns `(cons t str)` or `(cons nil err-msg)`).
-- **[`encode-error`](../lib/jsonrpc.aln#L773) / [`try-encode-error`](../lib/jsonrpc.aln#L667):**
+- **[`encode-error`](../lib/jtools/jsonrpc.aln#L773) / [`try-encode-error`](../lib/jtools/jsonrpc.aln#L667):**
   - **Signature:** `(encode-error id code message)`
   - **Cap:** `pure`
   - **Description:** Encode a single-line JSON-RPC 2.0 error response frame, coercing any invalid `id` to `null` (`try-encode-*` returns `(cons t str)` or `(cons nil err-msg)`).
-- **[`encode-error-data`](../lib/jsonrpc.aln#L778) / [`try-encode-error-data`](../lib/jsonrpc.aln#L697):**
+- **[`encode-error-data`](../lib/jtools/jsonrpc.aln#L778) / [`try-encode-error-data`](../lib/jtools/jsonrpc.aln#L697):**
   - **Signature:** `(encode-error-data id code message data)`
   - **Cap:** `pure`
   - **Description:** Encode a single-line JSON-RPC 2.0 error response frame with an additional `"data"` payload (`try-encode-*` enforces `data` depth `<= 126` and returns `(cons t str)` or `(cons nil err-msg)`).
-- **[`encode-batch`](../lib/jsonrpc.aln#L783) / [`try-encode-batch`](../lib/jsonrpc.aln#L736):**
+- **[`encode-batch`](../lib/jtools/jsonrpc.aln#L783) / [`try-encode-batch`](../lib/jtools/jsonrpc.aln#L736):**
   - **Signature:** `(encode-batch frames)`
   - **Cap:** `pure`
   - **Description:** Encode a list of single-line JSON-RPC 2.0 object frame strings into a JSON array (`nil` when empty per JSON-RPC 2.0 section 6; `try-encode-batch` returns `(cons t str-or-nil)` or `(cons nil err-msg)`).
@@ -3416,7 +3426,7 @@ Pure RFC 1950 zlib, RFC 1951 DEFLATE, and RFC 1952 gzip codec (`--caps none --st
 
 ### Scripting Extensions
 
-See [`lib/SCRIPTING.md`](../lib/SCRIPTING.md) for the complete API, capability tier breakdown, and `build/alien-run` executable `#!` script guide (`str`, `sjson`, `cli`, `sh`, `bench`, `testkit`, `suite_runner`, `san_probe`, `prof`).
+See [`lib/SCRIPTING.md`](../lib/SCRIPTING.md) for the complete API, capability tier breakdown, and `build/alien-run` executable `#!` script guide (`str`, `sjson`, `cli`, `sh`, `bench`, `testkit`, `devtools.suite_runner`, `san_probe`, `devtools.prof`).
 
 - **`str`:**
   - **File:** [`lib/str.aln`](../lib/str.aln)
@@ -3442,8 +3452,8 @@ See [`lib/SCRIPTING.md`](../lib/SCRIPTING.md) for the complete API, capability t
   - **File:** [`lib/testkit.aln`](../lib/testkit.aln)
   - **Capabilities (max):** `pure` + `!io !fs-ro !exec !try`
   - **Key Exports & Role:** Zero-fork assembly freshness checks (`check-assembled`: `!fs-ro !try`), backend entrypoint mapping & compilation (`backend-entry`: pure, `compile-aln`: `!exec`), `[SKIP]` log extraction (`skip-scan`, `skip-tools`), structured test assertions (`expect-eq`, `expect-contains`, `expect-rc`), and fail-closed exits and skips (`fail!`, `finish!`, `skip!`, `skip-suite!` with its `[SKIP-SUITE]` sentinel, `fail-lines`, `has-skip-suite`, `has-output-line`).
-- **`suite_runner`:**
-  - **File:** [`lib/suite_runner.aln`](../lib/suite_runner.aln)
+- **`devtools.suite_runner`:**
+  - **File:** [`lib/devtools/suite_runner.aln`](../lib/devtools/suite_runner.aln)
   - **Capabilities (max):** `pure` + `!io !fs !fs-ro !exec !actors !try` (imports `sh` and `testkit`, so importers need `sh`'s capabilities and cannot use `--strict-types`)
   - **Key Exports & Role:** Parallel fail-closed runner for `*_test.aln` directories (`run-suite-dir` / `run-wasm-suite-dir`): runs shebang scripts via `build/alien-run` and other suites in isolated temp dirs with allowlisted flags (`suite-flags-ok-p`, 300 s `timeout` cap or explicit `[SKIP]`).
   - **Checks & Summaries:** `suite-check-output`, `wasm-check-output` (Node `>= 20` WASI runner requiring `__ALIEN_WASM_DONE__:0` and fixnum `0`), `suite-skip-lines`, `suite-summary-line` (`PASSED-WITH-SKIPS`), `suite-script-p`, and `dispatch-self-check-p`.
@@ -3451,8 +3461,8 @@ See [`lib/SCRIPTING.md`](../lib/SCRIPTING.md) for the complete API, capability t
   - **File:** [`lib/san_probe.aln`](../lib/san_probe.aln)
   - **Capabilities (max):** `pure` + `!io !fs-ro !exec` (imports `sh`)
   - **Key Exports & Role:** Cached sanitizer compiler probe (`probe-sanitizer-cc`, `probe-sanitizer-flags`, `san-cc-or-skip!`, `sanitizer-flags`): finds a compiler that compiles, links and runs a sanitized program; see [`SCRIPTING.md`](../lib/SCRIPTING.md#safety-notes).
-- **`prof`:**
-  - **File:** [`lib/prof.aln`](../lib/prof.aln)
+- **`devtools.prof`:**
+  - **File:** [`lib/devtools/prof.aln`](../lib/devtools/prof.aln)
   - **Capabilities (max):** `pure` (`--caps none --strict-types`)
   - **Key Exports & Role:** Profile parser (`parse-profile-json`, `parse-profile-text`, `parse-trace`, `parse-gc-stats`, `parse-folded`, `parse-perf`), static ELF64 `BTBL` symbolizer (`elf-symtab`), hotspot/diff reports, and self-contained SVG flamegraphs (`render-svg`, `render-diff-svg`) backing [`tools/scripts/alien-flamegraph.aln`](../tools/scripts/alien-flamegraph.aln).
 

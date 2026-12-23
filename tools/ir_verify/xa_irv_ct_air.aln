@@ -577,13 +577,13 @@
     (t 1)))
 
 ;; Object-relative offset of [base + disp (+ idx*scale)] from the base's object position: exact, (lb) when adding
-;; one proven non-negative index to an exact base position (never chaining onto a lower-bounded base), or nil.
-(def xct-objrel (base disp (idx-p bool) (idx-nn bool))
+;; one proven non-negative index to an exact base position (incorporating positive `lb-off = lb(idx)*sc`), or nil.
+(def xct-objrel (base disp (idx-p bool) (idx-nn bool) (lb-off i64))
   (let ((p (xct-po base)))
     (cond
       ((or (null p) (not (xct-fix-p disp))) nil)
       ((and idx-p (not idx-nn)) nil)
-      (idx-p (if (numberp p) (let ((s (xct-po-sum p disp))) (if (null s) nil (list s))) nil))
+      (idx-p (if (numberp p) (let* ((s0 (xct-po-sum p disp)) (s (if (null s0) nil (xct-po-sum s0 lb-off)))) (if (null s) nil (list s))) nil))
       (t (xct-po-add p disp)))))
 
 ;; Widen an exact object-relative offset of a w-byte access that straddles a header/content boundary (16 for
@@ -2200,7 +2200,7 @@
              (disp (xct-disp-of (nth 3 sh)))
              (idx-nn (and indexed (xct-scaled-idx-nn-p idx (xct-idx-nn-p c (nth 1 sh) idx) sc)))
              (ids0 (xct-base-ids base))
-             (raw-orel (xct-objrel base disp indexed idx-nn))
+             (raw-orel (xct-objrel base disp indexed idx-nn (if indexed (xct-idx-lb-off idx sc) 0)))
              (orel (xct-orel-w raw-orel w))
              (dyn-d (and (not indexed) (null disp))))
         (bind (oerr alw) (xct-alloca-access-check c2 ids0 base (or indexed dyn-d) (if dyn-d dav idx) (if dyn-d 1 sc) (if dyn-d 0 disp) raw-orel w)
@@ -2248,7 +2248,7 @@
               (disp (xct-disp-of (nth 3 sh)))
               (idx-nn (and indexed (xct-scaled-idx-nn-p idx (xct-idx-nn-p c (nth 1 sh) idx) sc)))
               (ids0 (xct-base-ids base))
-              (raw-orel (xct-objrel base disp indexed idx-nn))
+              (raw-orel (xct-objrel base disp indexed idx-nn (if indexed (xct-idx-lb-off idx sc) 0)))
               (orel (xct-orel-w raw-orel w))
               (dyn-d (and (not indexed) (null disp))))
          (bind (oerr alw) (xct-alloca-access-check c2 ids0 base (or indexed dyn-d) (if dyn-d dav idx) (if dyn-d 1 sc) (if dyn-d 0 disp) raw-orel w)
@@ -2512,7 +2512,7 @@
 ;; Floating-point ops handled by xct-eval-float.
 (def xct-float-op-p ((op str)) -> bool
   (or (equal op "l.fadd") (equal op "l.fsub") (equal op "l.fmul") (equal op "l.fdiv") (equal op "l.fsqrt")
-      (equal op "l.ffloor") (equal op "l.fceil") (equal op "l.ftrunc")
+      (equal op "l.fneg") (equal op "l.fabs") (equal op "l.ffloor") (equal op "l.fceil") (equal op "l.ftrunc")
       (equal op "l.fma") (equal op "l.fmsub") (equal op "l.fmin") (equal op "l.fmax") (equal op "l.fcmp")
       (equal op "l.cvt.i64.f64") (equal op "l.cvt.f64.i64") (equal op "l.cvt.f32.f64") (equal op "l.cvt.f64.f32")))
 
@@ -2647,8 +2647,8 @@
             (has (get c "fns") name))
        (bind (c2 r) (xct-call-fn c name avs dst)
          (values (xct-resolve-diz-au c2 dst (cdr args)) r)))
-      ((equal name "rt_x64_wr_slow")
-       (values (xct-viol c (cat where ": direct AIR call to MIR-only private leaf rt_x64_wr_slow (fail closed)")) (xct-top)))
+      ((or (equal name "rt_x64_wr_slow") (xav-rt-fpx-pa-p name))
+       (values (xct-viol c (cat where ": direct AIR call to MIR-only private leaf " name " (fail closed)")) (xct-top)))
       ((not (null aerr))
        (values (xct-viol c (cat where ": " aerr)) (xct-top)))
       (t
@@ -2945,36 +2945,6 @@
          (r (xct-mk (xct-s v) (fxand (xct-kz v) 7) (fxand (xct-ko v) 7) (xct-hz v) (xct-fx v) (xct-rs v) (xct-so v))))
     (xct-with-po (if (xct-nn v) (xct-with-nn r) r)
                  (if (and (numberp p) (fx>= p 0) (fx< p 8)) p nil))))
-
-;; Interprocedural call of module function name: per-round memoized by context and incoming definite-init facts.
-(def xct-call-fn ((c xai-cfg-map) (name str) (avs0 list) (dst str))
-  (let* ((c0 (xct-rec-mark c name))
-         (n (get-or (get c0 "nctx") name 0))
-         (avs (if (fx>= n (if (get c0 "rt-mode") 128 16)) (reverse (xav-list-fold (lambda ((acc list) v) -> list (cons (xct-widen v) acc)) nil avs0)) avs0))
-         (in-di (xct-di-only (get c0 "facts")))
-         (in-uk (get c0 "bukill"))
-         (key (cat name "|" (xct-ser-list avs) "|" (xct-di-ser in-di) "|" (xcb-ukill-ser in-uk))))
-    (cond
-      ((or (has (get c0 "rdone") key) (has (get c0 "inprog") key))
-       (xct-apply-call-sum c0 (get (get c0 "memo") key) dst))
-      (t
-       (let ((ostk (get c0 "act-stack")))
-         (bind (c1 pf) (xct-get-parsed (put (put (put c0 "nctx" (put (get c0 "nctx") name (fx+ n 1))) "inprog" (put (get c0 "inprog") key t))
-                                            "act-stack" (cons name ostk)) name)
-           (if (stringp pf)
-             (values (put (put (xct-viol (put c1 "check" t) (cat "[A] unparsable AIR-L function " pf)) "check" (get c1 "check")) "act-stack" ostk) (xct-top))
-             (bind (c2 r rdi rdz ruk) (xct-run-fn-di c1 pf avs in-di in-uk)
-               (let* ((sum (if (null r) nil (list r rdi rdz ruk)))
-                      (old (get (get c2 "memo") key))
-                      (same (and (has (get c2 "memo") key)
-                                 (if (or (null old) (null sum)) (and (null old) (null sum))
-                                   (and (xct-same-p (nth 0 old) (nth 0 sum)) (xct-set-eq-p (nth 1 old) (nth 1 sum))
-                                        (xct-set-eq-p (nth 2 old) (nth 2 sum)) (equal (nth 3 old) (nth 3 sum))))))
-                      (c3 (if same c2 (put c2 "mchg" t)))
-                      (c4 (put (put (put (put c3 "memo" (put (get c3 "memo") key sum)) "rdone" (put (get c3 "rdone") key t))
-                                    "inprog" (del (get c3 "inprog") key))
-                               "act-stack" ostk)))
-                 (xct-apply-call-sum c4 sum dst))))))))))
 
 ;; Run analysis rounds from the entry until the region store and all call summaries are stable (bounded).
 (def xct-rounds ((c xai-cfg-map) (name str) (avs list) (n i64)) -> xai-cfg-map

@@ -1,46 +1,46 @@
 # AlienOS Whole-OS Composed Proven Access V3 (`AOSW3`) Design
 
 - **Status:** Approved v4.1 (unanimous 3-way adversarial review sign-off).
-- **Owner:** AlienOS Whole-OS & Capability Architecture (`lib/os_whole_access.aln`, `lib/os_whole_audit_v3.aln`, `tools/os_whole_audit.aln`, `bench/verify/whole_v3/`).
+- **Owner:** AlienOS Whole-OS & Capability Architecture (`lib/os/whole_access.aln`, `lib/os/whole_audit_v3.aln`, `tools/os_whole_audit.aln`, `bench/verify/whole_v3/`).
 - **Extends:** Strictly extends [Whole-OS Composed Proven Access V1](alien-os-proven-access-composed-design.md) (`AOSW1`, 20 roots) and [Whole-OS Composed Proven Access V2](alien-os-whole-access-v2-design.md) (`AOSW2`, 33 roots) without modifying any V1 or V2 root signature, constant, or theorem.
 
 ## 1. Executive Summary & Hard Boundaries
 
-V2 (`AOSW2`, `lib/os_whole_access.aln`) composed seven kernels (`os_access`, `os_net_access`, `os_ui_access`, `os_dev_access`, `os_boot_access`, `os_net_wl_access`, `os_vault_access`) across 33 extracted roots and 64 public (`108` total) Init-only Lean 4.36.0 theorems. Four new zero-import scalar kernels landed since:
+V2 (`AOSW2`, `lib/os/whole_access.aln`) composed seven kernels (`os.access`, `os.net_access`, `os.ui_access`, `os.dev_access`, `os.boot_access`, `os.net_wl_access`, `os.vault_access`) across 33 extracted roots and 64 public (`108` total) Init-only Lean 4.36.0 theorems. Four new zero-import scalar kernels landed since:
 
-- **AlienNet V3 IPv6 & NDP** ([`lib/os_net_ipv6_access.aln`](../../../lib/os_net_ipv6_access.aln), 302 LOC; `OsNetIpv6Safety.lean`).
-- **AlienNet V3 Bounded TCP Server & Loopback Confinement** ([`lib/os_net_tcp_srv_access.aln`](../../../lib/os_net_tcp_srv_access.aln), 468 LOC; `OsNetTcpSrvSafety.lean`).
-- **AlienKey Vault V2 Portability, COSE Hardware Unlock, UV=1 Passkeys & `AOSVLTSYNC1` Sync** ([`lib/os_vault_v2_access.aln`](../../../lib/os_vault_v2_access.aln), 218 LOC; `bench/verify/vault/OsVaultV2Safety.lean`).
-- **Desktop Shell V2 Clipboard (`SYSTGT-CLIPBOARD = 8`), `TC-STORE` App Store (`dom 64..99`) & `MediaSlotState`** ([`lib/os_ui_v2_sm.aln`](../../../lib/os_ui_v2_sm.aln), 451 LOC; `OsUiV2SmSafety.lean`).
+- **AlienNet V3 IPv6 & NDP** ([`lib/os/net_ipv6_access.aln`](../../../lib/os/net_ipv6_access.aln), 302 LOC; `OsNetIpv6Safety.lean`).
+- **AlienNet V3 Bounded TCP Server & Loopback Confinement** ([`lib/os/net_tcp_srv_access.aln`](../../../lib/os/net_tcp_srv_access.aln), 468 LOC; `OsNetTcpSrvSafety.lean`).
+- **AlienKey Vault V2 Portability, COSE Hardware Unlock, UV=1 Passkeys & `AOSVLTSYNC1` Sync** ([`lib/os/vault_v2_access.aln`](../../../lib/os/vault_v2_access.aln), 218 LOC; `bench/verify/vault/OsVaultV2Safety.lean`).
+- **Desktop Shell V2 Clipboard (`SYSTGT-CLIPBOARD = 8`), `TC-STORE` App Store (`dom 64..99`) & `MediaSlotState`** ([`lib/os/ui_v2_sm.aln`](../../../lib/os/ui_v2_sm.aln), 451 LOC; `OsUiV2SmSafety.lean`).
 
-V3 (`AOSW3`) composes all **11 AlienOS decision kernels** in one pure scalar layer (`WC-ROOT-COUNT-V3 = 44`, Roots `34..44`), proves `W10..W12` in Init-only Lean 4.36.0 (`0 sorry`, `0` user axioms, `-DwarningAsError=true`), extends `tools/os_whole_audit.aln` via the zero-crypto shard `lib/os_whole_audit_v3.aln` (`(aosw3 (version 3) ...)`, `--require-v3`, `aosw3_digest`), and adds the live Capstone KVM test `tests/os/run_os_capstone_aosw3_test.aln`.
+V3 (`AOSW3`) composes all **11 AlienOS decision kernels** in one pure scalar layer (`WC-ROOT-COUNT-V3 = 44`, Roots `34..44`), proves `W10..W12` in Init-only Lean 4.36.0 (`0 sorry`, `0` user axioms, `-DwarningAsError=true`), extends `tools/os_whole_audit.aln` via the zero-crypto shard `lib/os/whole_audit_v3.aln` (`(aosw3 (version 3) ...)`, `--require-v3`, `aosw3_digest`), and adds the live Capstone KVM test `tests/os/run_os_capstone_aosw3_test.aln`.
 
 **Hard non-negotiable boundaries:**
 
-- **Zero edits to `src/`** (compiler, `alien-lean` extractor, linker, runtime) and **to `lib/crypto*`**; **zero crypto imports** in `lib/os_whole_*.aln` and `tools/os_whole_audit.aln` (`aosw3_digest` uses the language builtin `sha256` only, like `lib/os_whole_audit_v2.aln`).
+- **Zero edits to `src/`** (compiler, `alien-lean` extractor, linker, runtime) and **to `lib/crypto*`**; **zero crypto imports** in `lib/os/whole_*.aln` and `tools/os_whole_audit.aln` (`aosw3_digest` uses the language builtin `sha256` only, like `lib/os/whole_audit_v2.aln`).
 - **Zero edits to frozen peer decision kernels:** all 11 imported kernels stay read-only.
 - **100% V1 & V2 backward compatibility:** `WC-ROOT-COUNT = 20`, `WC-ROOT-COUNT-V2 = 33`, Roots `1..33`, `OsWholeSystemSafety.lean`, and `OsWholeSystemSafetyV2.lean` stay untouched and green.
-- **Zero embedded footprint regression:** `0 B` delta on `T0`, `T1`, `T1-Enc`, `Stage-1`, and `alien_os_desktop.wasm` (all `os_whole_*` modules strictly opt-in).
-- **File-size discipline:** every library `.aln` file stays `<= 2,000` lines (`lib/os_whole_access.aln` `1,097 -> ~1,580 LOC`; `lib/os_whole_audit_v3.aln` `<= 650 LOC`); `tools/os_whole_audit.aln` (3,000-LOC `tools/` cap) delegates V3 parsing, auditing, and certificate emission to `lib/os_whole_audit_v3.aln` to stay `<= 2,000 LOC`.
+- **Zero embedded footprint regression:** `0 B` delta on `T0`, `T1`, `T1-Enc`, `Stage-1`, and `alien_os_desktop.wasm` (all `os.whole_*` modules strictly opt-in).
+- **File-size discipline:** every library `.aln` file stays `<= 2,000` lines (`lib/os/whole_access.aln` `1,097 -> ~1,580 LOC`; `lib/os/whole_audit_v3.aln` `<= 650 LOC`); `tools/os_whole_audit.aln` (3,000-LOC `tools/` cap) delegates V3 parsing, auditing, and certificate emission to `lib/os/whole_audit_v3.aln` to stay `<= 2,000 LOC`.
 
 ## 2. Verified Frozen Peer Interfaces (`nl -ba` Grounded)
 
 Every V3 root invokes exported functions of the four frozen kernels directly rather than restating their predicates; every helper is pure, non-recursive `fx*` scalar arithmetic with zero imports, already extracted by `build/alien-lean` into its `*Extracted.lean`:
 
-- **`lib/os_net_ipv6_access.aln` (`:as v6`):**
+- **`lib/os/net_ipv6_access.aln` (`:as v6`):**
   - Constants: `V6-MIN-PMTU = 1280`, `V6-MAX-ONLINK-MTU = 1500`, `V6-MIN-MSS = 1220`, `V6-HDR-OVERHEAD = 60`, `V6-NDP-MAX-ENTRIES = 256`, `V6-NDP-MAX-PENDING = 32`.
   - Roots: `os-net-v6-link-local-p`, `os-net-v6-hdr-ok`, `os-net-v6-icmp-type-ok`, `os-net-v6-wire-addr-ok`, `os-net-v6-wire-src-ok`, `os-net-v6-norm-family`, `os-net-v6-ifc-finalize`, `os-net-v6-ptb-admit-p`, `os-net-v6-pmtu-clamp`, `os-net-v6-mss-clamp`, `os-net-v6-ndp-cache-ok`, `os-net-v6-ndp-tx-ok`.
-- **`lib/os_net_tcp_srv_access.aln` (`:as srv`):**
+- **`lib/os/net_tcp_srv_access.aln` (`:as srv`):**
   - Constants: `SRV-MAX-LISTENERS = 8`, `SRV-MAX-SYN-BACKLOG = 32`, `SRV-MAX-ACCEPT-QUEUE = 16`, `SRV-MAX-SYN-PER-SRC = 4`, `SRV-MAX-SYN-PER-SEC = 64`, `SRV-ACCEPT-QUEUE-TTL-MS = 30000`, `SRV-MIN-MSS-V4 = 536`, `SRV-MIN-MSS-V6 = 1220`.
   - Roots: `os-net-tcp-srv-listen-ok`, `os-net-tcp-srv-syn-admit-ok`, `os-net-tcp-srv-accept-ok`, `os-net-tcp-srv-tx-ok`, `os-net-tcp-srv-rx-pub-ok`, `os-net-loopback-event-class-ok`, `os-net-loopback-join-ok`.
-- **`lib/os_vault_v2_access.aln` (`:as vlt2`):** roots `os-vlt-v2-import-ok` (`op = 128`), `os-vlt-v2-export-ok` (`op = 256`), `os-vlt-v2-restore-ok` (`op = 1024`), `os-vlt-v2-hw-unlock-ok`, `os-vlt-v2-pass-only-allowed-p`, `os-vlt-v2-passkey-uv1-admit-ok` (`op = 2048`), `os-vlt-v2-passkey-uv1-sign-ok`, `os-vlt-v2-sync-wire-admit-ok`, `os-vlt-v2-sync-merge-pick`, `os-vlt-v2-group-op-ok` (`op = 4096`), `os-vlt-v2-group-ctrl-recv-ok`.
-- **`lib/os_ui_v2_sm.aln` (`:as ui2`):**
+- **`lib/os/vault_v2_access.aln` (`:as vlt2`):** roots `os-vlt-v2-import-ok` (`op = 128`), `os-vlt-v2-export-ok` (`op = 256`), `os-vlt-v2-restore-ok` (`op = 1024`), `os-vlt-v2-hw-unlock-ok`, `os-vlt-v2-pass-only-allowed-p`, `os-vlt-v2-passkey-uv1-admit-ok` (`op = 2048`), `os-vlt-v2-passkey-uv1-sign-ok`, `os-vlt-v2-sync-wire-admit-ok`, `os-vlt-v2-sync-merge-pick`, `os-vlt-v2-group-op-ok` (`op = 4096`), `os-vlt-v2-group-ctrl-recv-ok`.
+- **`lib/os/ui_v2_sm.aln` (`:as ui2`):**
   - Constants: `V2-STORE-DOM-MIN = 64`, `V2-STORE-DOM-MAX = 99`, `V2-STORE-MAX-SURFACES = 2`, `V2-STORE-MAX-FRAME-BYTES = 4096000`.
   - Roots: `os-ui-v2-clip-eligible-dom-p`, `os-ui-v2-clip-write-ok`, `os-ui-v2-clip-grant-mint-ok`, `os-ui-v2-clip-read-ok`, `os-ui-v2-install-ceiling-ok`, `os-ui-v2-install-commit-ok`, `os-ui-v2-hw-media-acquire-ok`, `os-ui-v2-hw-media-pending-ok`, `os-ui-v2-hw-media-active-ok`, `os-ui-v2-hw-media-retire-complete-ok`.
 
 ## 3. V3 Closed Encodings & 28-Bit `held-v3` Authority Algebra
 
-`lib/os_whole_access.aln` preserves all V1 bits (`0..17`, `WC-HELD-MAX = 262,143`, `WC-HELD-PRIV = 192,544`) and V2 bits (`18..23`, `WC-HELD-V2-MAX = 16,777,215`, `WC-HELD-V2-PRIV = 6,746,144`) identically and adds four one-hot V3 bits (`24..27`):
+`lib/os/whole_access.aln` preserves all V1 bits (`0..17`, `WC-HELD-MAX = 262,143`, `WC-HELD-PRIV = 192,544`) and V2 bits (`18..23`, `WC-HELD-V2-MAX = 16,777,215`, `WC-HELD-V2-PRIV = 6,746,144`) identically and adds four one-hot V3 bits (`24..27`):
 
 - **Root counts:** `WC-ROOT-COUNT = 20` (V1, frozen), `WC-ROOT-COUNT-V2 = 33` (V2, frozen), `WC-ROOT-COUNT-V3 = 44` (V3, Roots `1..44`).
 - **V3 participant mask (`subs-v3` in `0..15`):** `WC-SUB-V6 = 1` (IPv6/NDP interface epoch), `WC-SUB-TCP-SRV = 2` (TCP server listener generation), `WC-SUB-VLT-V2 = 4` (AlienKey V2 sync epoch & Boot M7 anchor epoch), `WC-SUB-UI-V2 = 8` (Desktop V2 session fence generation & media slot epoch), `WC-SUB-V3-MAX = 15`.
@@ -57,7 +57,7 @@ Every V3 root invokes exported functions of the four frozen kernels directly rat
   - `WC-HELD-V3-TCP-SRV-FORBID = 251592224` (`NET-ADMIN (32) | MASK-UI-MEDIA | MASK-DEV (61,440) | KS-PRIV (131,072) | MASK-WL (1,835,008) | MASK-V3-ALL-VLT | UI-CLIPBOARD | UI-STORE-APP`): inbound TCP servers hold no Camera/Mic/Speaker, Clipboard, Vault, Store, Wireless, Device, Keystore-Priv, or Net-Admin authority (`WC-HELD-KS-USE` bit 16 intentionally permitted as app key-use).
   - `WC-HELD-V3-VLT-SYNC-FORBID = 228388920` (`MASK-NET (56) | MASK-DEV | MASK-WL | VLT-LEASE | NET-TCP-SRV | UI-CLIPBOARD | UI-STORE-APP`): permits `FS-SPACE (1)` so `vaultd (dom 18)` keeps its Space-4 grant (bound to Space 4 by V2 Root 27 `os-wc-vault-space-isolation-ok` and manifest audit) while forbidding network, device, wireless, listener, blind-agent, clipboard, and store bits.
   - `WC-HELD-V3-CLIP-FORBID = 201256992` (`NET-ADMIN | MASK-DEV | KS-PRIV | MASK-WL | MASK-V3-ALL-VLT | NET-TCP-SRV | UI-STORE-APP`).
-  - `WC-HELD-V3-STORE-FORBID = 134217279` (`WC-HELD-V3-MAX ^ (UI-DESKTOP-ROOT (64) | UI-SURFACE (128) | UI-INPUT (256) | UI-STORE-APP)`): `UI-DESKTOP-ROOT (64)` is the unprivileged Desktop client root cap minted to every Desktop app (`lib/os_whole_ceilings.aln`, matching `ui-len = 1` in `lib/os_ui_v2_sm.aln`); every non-UI-render authority is forbidden.
+  - `WC-HELD-V3-STORE-FORBID = 134217279` (`WC-HELD-V3-MAX ^ (UI-DESKTOP-ROOT (64) | UI-SURFACE (128) | UI-INPUT (256) | UI-STORE-APP)`): `UI-DESKTOP-ROOT (64)` is the unprivileged Desktop client root cap minted to every Desktop app (`lib/os/whole_ceilings.aln`, matching `ui-len = 1` in `lib/os/ui_v2_sm.aln`); every non-UI-render authority is forbidden.
   - `WC-HELD-V3-VLT-UI-FORBID = 230686271` (`WC-HELD-V3-MAX ^ (UI-DESKTOP-ROOT | UI-SURFACE | UI-INPUT | VLT-UI | VLT-V2-SYNC)`): `dom 19` (`alien-key`) gets only basic Desktop UI + `VLT-UI` (+ `VLT-V2-SYNC`, received only when `vault-v2.sync-enabled == 1`); FS, Net, TCP-Srv, Media, Dev, KS, WL, `VAULT-SECRET`, `VLT-LEASE`, Clipboard, Store forbidden.
   - `WC-HELD-V3-V6-ROUTE-FORBID = 182452224` (`MASK-V3-ALL-VLT | UI-STORE-APP`): intentionally permits `UI-CLIPBOARD` because built-in apps such as AlienBrowser (`dom 5`) hold both `NET-ENDPOINT` and `UI-CLIPBOARD`, whereas `TCP-SRV-FORBID` isolates inbound listeners from the clipboard.
   - `WC-HELD-V3-MEDIA-SLOT-FORBID = 174063616` (`MASK-V3-VLT-PRIV | UI-STORE-APP`).
@@ -69,7 +69,7 @@ Every V3 root invokes exported functions of the four frozen kernels directly rat
 
 ## 4. The 11 Mechanically Extracted V3 Composed Roots (`Roots 34..44`)
 
-All 11 roots live in `lib/os_whole_access.aln`, use only the `alien-lean` scalar allowlist (zero recursion, zero dynamic shifts `fxshl`, zero heap allocation, zero crypto), and are extracted into `bench/verify/os/OsWholeSystemExtracted.lean`. Multi-stage subsystems use explicit phase/operation dispatch so no root conjoins mutually incompatible lifecycle states.
+All 11 roots live in `lib/os/whole_access.aln`, use only the `alien-lean` scalar allowlist (zero recursion, zero dynamic shifts `fxshl`, zero heap allocation, zero crypto), and are extracted into `bench/verify/os/OsWholeSystemExtracted.lean`. Multi-stage subsystems use explicit phase/operation dispatch so no root conjoins mutually incompatible lifecycle states.
 
 Shorthands: "Vault UI subject" below means `caller-dom == 19`, `os-wc-held-v3-valid-p held-v3`, `(held-v3 & WC-HELD-VLT-UI) == WC-HELD-VLT-UI`, and `(held-v3 & WC-HELD-V3-VLT-UI-FORBID) == 0`; "Vault matrix" means `vlt/os-vlt-profile-matrix-ok (os-wc-tier-vlt-profile tier) 1 0 tpm-backed wasm-disclosed` (literal `1` = vault module present, `0` = `vaultd` holds no network grant).
 
@@ -97,7 +97,7 @@ Shorthands: "Vault UI subject" below means `caller-dom == 19`, `os-wc-held-v3-va
 - **Root 36: `os-wc-tcp-srv-loopback-ok` (Bidirectional Loopback TCP Capability, Provenance Join & Secret/Space-4 Exclusion)**: composes `acc/os-acc-hwm-recv`, `srv/os-net-loopback-event-class-ok`, `srv/os-net-loopback-join-ok`; connection roles `(cli, srv)` are separate from per-event direction `dir in {0 CLIENT->SERVER, 1 SERVER->CLIENT}`.
   - Role authority (both directions): `ba/os-ba-valid-id-p cli-dom`, `ba/os-ba-valid-id-p srv-dom`, neither in `{18, 19} U [33..48] U [64..99]`.
   - Client: `os-wc-held-v3-valid-p cli-held-v3`, `(cli-held-v3 & WC-HELD-NET-ENDPOINT) == WC-HELD-NET-ENDPOINT`, `cli-cap-zones in 1..7`, `(cli-cap-zones & 1) == 1` (`ZONE-LOOPBACK = 1`), `(cli-held-v3 & (WC-HELD-MASK-V3-ALL-VLT | WC-HELD-UI-STORE-APP)) == 0`. Server: `os-wc-held-v3-valid-p srv-held-v3`, `(srv-held-v3 & (WC-HELD-NET-LISTEN | WC-HELD-NET-TCP-SRV)) == (WC-HELD-NET-LISTEN | WC-HELD-NET-TCP-SRV)`, `(srv-held-v3 & WC-HELD-V3-TCP-SRV-FORBID) == 0`.
-  - Directional join: `dir == 0` -> `(snd, rcv) = (cli, srv)`, `dir == 1` -> `(snd, rcv) = (srv, cli)`, selecting `(snd-dom, snd-hwm, snd-fhwm, snd-sinks)` and `(rcv-dom, rcv-hwm, rcv-fhwm, rcv-sinks)`; computes `packed = (acc/os-acc-hwm-recv rcv-hwm rcv-fhwm rcv-sinks snd-hwm snd-fhwm snd-sinks snd-dom rcv-dom)` (`os_access` Root 10) in the actual transfer direction.
+  - Directional join: `dir == 0` -> `(snd, rcv) = (cli, srv)`, `dir == 1` -> `(snd, rcv) = (srv, cli)`, selecting `(snd-dom, snd-hwm, snd-fhwm, snd-sinks)` and `(rcv-dom, rcv-hwm, rcv-fhwm, rcv-sinks)`; computes `packed = (acc/os-acc-hwm-recv rcv-hwm rcv-fhwm rcv-sinks snd-hwm snd-fhwm snd-sinks snd-dom rcv-dom)` (`os.access` Root 10) in the actual transfer direction.
   - Passes `srv/os-net-loopback-event-class-ok ev-class data-len has-fin data-ok terminal-ok` and `srv/os-net-loopback-join-ok packed snd-hwm snd-fhwm snd-sinks snd-dom rcv-dom anc-alive lease-ok`.
 - **Root 37: `os-wc-vault-v2-portability-ok` (AlienKey V2 Zero-Plaintext Portability Gate)**: composes `vlt/os-vlt-profile-matrix-ok`, `vlt/os-vlt-state-unlocked-ok`, `vlt2/os-vlt-v2-import-ok`, `vlt2/os-vlt-v2-export-ok`, `vlt2/os-vlt-v2-restore-ok`.
   - All ops: `vault-v2-enabled == 1` (bound to manifest `vault-v2.enabled`; `0` denies V2 portability), Vault matrix, Vault UI subject (`caller-dom == 19` uniformly across `IMPORT`, `EXPORT`, `RESTORE`; `WC-HELD-VLT-UI` is the static configured UI authority of `dom 19`, present in locked-genesis and unlocked states, as in V2 Root 30).
@@ -109,7 +109,7 @@ Shorthands: "Vault UI subject" below means `caller-dom == 19`, `os-wc-held-v3-va
   - Common: `vault-v2-enabled == 1` (manifest `vault-v2.enabled`; `0` denies V2 HW-unlock and UV=1 signing), Vault matrix, Vault UI subject.
   - **Boot M7 anchor-mode compatibility (Option (a), matching Section 6.1):** `ba/os-ba-valid-id-p live-boot`, `anchor-boot == live-boot`, `anchor-mode in {0 NONE, 1 FLOORPORT, 2 TPM-AOSHF-AGG1}`, `ba/os-ba-valid-id-p live-anchor-ep`, `anchor-ep == live-anchor-ep` (for `anchor-mode == 0` the kernel supplies the canonical no-anchor genesis epoch `live-anchor-ep == 1` so Root 43 stays uniform).
   - Hardware unlock (`uv-phase = 1`) strictly requires `anchor-mode in {1, 2}`; software-passphrase sessions with `boot-anchor.mode == 0` may still run `UV1-ADMIT (2)` and `UV1-SIGN (3)` (still requiring `anchor-ep == live-anchor-ep`).
-  - Trusted-adapter provenance (test `T-V3-ANCHOR-BIND`): Root 38 proves exact scalar agreement of `(anchor-mode, anchor-boot, anchor-ep)` with the kernel-supplied live verified anchor tuple from `os_keystore` (`ks-anchor-reconcile`); untrusted callers cannot forge `live-anchor-ep` or `anchor-mode`.
+  - Trusted-adapter provenance (test `T-V3-ANCHOR-BIND`): Root 38 proves exact scalar agreement of `(anchor-mode, anchor-boot, anchor-ep)` with the kernel-supplied live verified anchor tuple from `os.keystore` (`ks-anchor-reconcile`); untrusted callers cannot forge `live-anchor-ep` or `anchor-mode`.
   - Dispatch `uv-phase in {1 HW-UNLOCK, 2 UV1-ADMIT, 3 UV1-SIGN}`: `1` (runs while locked) requires `anchor-mode in {1, 2}` AND `vlt2/os-vlt-v2-hw-unlock-ok` (`ds == 1`, `vs in {0, 2}`, `qs == 0`, `fro == 0`, `sig-ok == 1`, `up-ok == 1`, `uv-ok == 1`, `prf-len == 32`, monotonic counter).
   - `2` (pre-CAS burn cut, unlocked): `vlt/os-vlt-state-unlocked-ok` (binding `uv-lep == live-lock-ep`), literal `1` for `unlocked` and `live-lock-ep` for `live-lep` into `vlt2/os-vlt-v2-passkey-uv1-admit-ok` (`caller-dom == 19`, `is-agent == 0`, `now-mono - uv-ts <= 300000`, `op = 2048`). `3` (post-CAS signature cut, unlocked): same unlock binding, `admit-burned == 1`, into `vlt2/os-vlt-v2-passkey-uv1-sign-ok` (`cas-ok == 1`, `cas-cred-eq == 1`, `new-sc == old-sc + 1`).
 - **Root 39: `os-wc-vault-v2-sync-transit-ok` (`AOSVLTSYNC1` Sync Transit & Group Epoch Control)**: composes `vlt/os-vlt-profile-matrix-ok`, `vlt/os-vlt-state-unlocked-ok`, `vlt2/os-vlt-v2-sync-wire-admit-ok`, `vlt2/os-vlt-v2-group-ctrl-recv-ok`, `vlt2/os-vlt-v2-group-op-ok`.
@@ -128,7 +128,7 @@ Shorthands: "Vault UI subject" below means `caller-dom == 19`, `os-wc-held-v3-va
   - `1` (`CEILING`, `slot-state == 1`): `ui2/os-ui-v2-install-ceiling-ok` (`reserved-dom in 64..99`, `dom-sinks-cap == 2`, `fs/net/ipc/ks/res/media == 0`, `max-surfaces in 1..2`, `max-frame-bytes <= 4,096,000`, `app-svn >= app-floor`).
   - `2` (`COMMIT`, `slot-state == 2`): `ui2/os-ui-v2-install-commit-ok` (`staged-dom == receipt-dom in 64..99`, `root18-decide-ok == 1`, `receipt-unused == 1`, `digest-bound-ok == 1`, `sess-fgen-staged == sess-fgen-live`, `app-svn >= live-app-floor`).
 - **Root 42: `os-wc-ui-v2-media-slot-ok` (Full 4-Phase Kernel-Owned `MediaSlotState` Lifecycle Gate)**: composes ALL FOUR frozen media roots (`ui2/os-ui-v2-hw-media-acquire-ok`, `ui2/os-ui-v2-hw-media-pending-ok`, `ui2/os-ui-v2-hw-media-active-ok`, `ui2/os-ui-v2-hw-media-retire-complete-ok`), binding `req-sensor` to its exact capability bit.
-  - Device-class mapping (zero `fxshl`, verified against `lib/os_ui_v2_sm.aln`): `req-sensor == 3` (`CAP-CAMERA`) -> `sbit = WC-HELD-UI-CAMERA (512)`; `req-sensor == 4` (`CAP-MIC`) -> `sbit = WC-HELD-UI-MIC (1,024)`; any other -> `sbit = 0` (rejected on phases `1..3`).
+  - Device-class mapping (zero `fxshl`, verified against `lib/os/ui_v2_sm.aln`): `req-sensor == 3` (`CAP-CAMERA`) -> `sbit = WC-HELD-UI-CAMERA (512)`; `req-sensor == 4` (`CAP-MIC`) -> `sbit = WC-HELD-UI-MIC (1,024)`; any other -> `sbit = 0` (rejected on phases `1..3`).
   - Since `v2-permit-valid-p` enforces `permit-sensor == req-sensor` and `req-sensor in {3, 4}`, `(held-v3 & sbit) == sbit` means the caller holds the exact bit for the requested device (Speaker-only or Camera-only domains cannot acquire a Mic slot).
   - Common: `os-wc-held-v3-valid-p held-v3`, `(held-v3 & WC-HELD-V3-MEDIA-SLOT-FORBID) == 0`. Dispatch `media-phase in {1 ACQUIRE, 2 PENDING, 3 ACTIVE, 4 RETIRE-COMPLETE}`.
   - Phases `1..3` require `media-slots-enabled == 1` (bound to audited manifest `ui-v2.media-slots`), `sbit > 0`, `(held-v3 & sbit) == sbit`; phases `2..3` also require `indicator-on == 1`.
@@ -149,7 +149,7 @@ Shorthands: "Vault UI subject" below means `caller-dom == 19`, `os-wc-held-v3-va
 
 ## 5. Formal Safety Proof Plan (`bench/verify/whole_v3/OsWholeSystemSafetyV3.lean`)
 
-- **Extraction pipeline:** `tests/os/run_os_whole_proof_test.aln` (invoked by `make verify-os-whole-access`) runs `build/alien-lean` on `lib/os_whole_access.aln` to emit `bench/verify/os/OsWholeSystemExtracted.lean` covering all 44 roots (`1..20` V1, `21..33` V2, `34..44` V3) and transitive callees across all 11 kernels.
+- **Extraction pipeline:** `tests/os/run_os_whole_proof_test.aln` (invoked by `make verify-os-whole-access`) runs `build/alien-lean` on `lib/os/whole_access.aln` to emit `bench/verify/os/OsWholeSystemExtracted.lean` covering all 44 roots (`1..20` V1, `21..33` V2, `34..44` V3) and transitive callees across all 11 kernels.
   - **Wave 1 extraction gate (`T-V3-EXTRACT`):** zero symbol collisions across all 11 kernels, zero `fxshl` or recursive helpers in extracted roots, exact arity & exported-symbol checks for Roots `34..44`.
     - Clean builds of all **five** Lean files (`OsWholeSystemExtracted.lean`, V1 `OsWholeSystemSafety.lean`, V2 `OsWholeSystemSafetyV2.lean`, V3 `OsWholeSystemSafetyV3.lean`, `AlienOsWholeSystemCert.lean`) under Lean `4.36.0` `Init`-only `-DwarningAsError=true`, `0 sorry`, `0` user axioms, default `maxHeartbeats`.
 - **Non-tautological `W5-V3` bridge & mask-algebra lemmas:** 11 `rfl` bridge lemmas binding each extracted V3 `_typed` root; independent `Nat` bitwise-OR (`1 <<< k`) proofs equating every constant (`WC-HELD-V3-PRIV`, `WC-HELD-MASK-V3-*`, all 7 `WC-HELD-V3-*-FORBID` masks) to its `2^k` bit sum, pairwise bit disjointness across all 28 bits, `WC-HELD-V3-PRIV <= WC-HELD-V3-MAX`, and zero `&&&` overlap for all 6 canonical role bitmasks.
@@ -177,7 +177,8 @@ Shorthands: "Vault UI subject" below means `caller-dom == 19`, `os-wc-held-v3-va
 
 ## 6. `AOSW3` Zero-Crypto Manifest, Auditor & Live Capstone KVM Gate
 
-### 6.1 Closed `(aosw3 (version 3) ...)` Grammar, Canonicalization & Two-Pass `held-v3` Derivation (`lib/os_whole_audit_v3.aln`)
+<a id="61-closed-aosw3-version-3--grammar-canonicalization--two-pass-held-v3-derivation-libos_whole_audit_v3aln"></a>
+### 6.1 Closed `(aosw3 (version 3) ...)` Grammar, Canonicalization & Two-Pass `held-v3` Derivation (`lib/os/whole_audit_v3.aln`)
 
 Matches `tools/os_whole_audit.aln` (`(aosw1 ...)` and `(aosw2 ...)`). Top-level form **`(aosw3 (version 3) ...)`** accepts all `aosw2` keys PLUS five allowlisted V3 keys:
 
@@ -228,6 +229,6 @@ Matches `tools/os_whole_audit.aln` (`(aosw1 ...)` and `(aosw2 ...)`). Top-level 
 
 ## 7. Verification Gates & Acceptance Criteria
 
-- `make verify-os-whole-access`: re-extracts `OsWholeSystemExtracted.lean` via `build/alien-lean` from `lib/os_whole_access.aln` and compiles all five Lean files (`OsWholeSystemExtracted.lean`, `OsWholeSystemSafety.lean`, `OsWholeSystemSafetyV2.lean`, `OsWholeSystemSafetyV3.lean`, `AlienOsWholeSystemCert.lean`) under Lean `4.36.0` `Init`-only `-DwarningAsError=true`, `0 sorry`, `0` user axioms.
+- `make verify-os-whole-access`: re-extracts `OsWholeSystemExtracted.lean` via `build/alien-lean` from `lib/os/whole_access.aln` and compiles all five Lean files (`OsWholeSystemExtracted.lean`, `OsWholeSystemSafety.lean`, `OsWholeSystemSafetyV2.lean`, `OsWholeSystemSafetyV3.lean`, `AlienOsWholeSystemCert.lean`) under Lean `4.36.0` `Init`-only `-DwarningAsError=true`, `0 sorry`, `0` user axioms.
 - `make test-os-whole-access` & `make test-os-capstone-aosw3`: run `run_os_whole_access_test.aln`, `run_os_whole_audit_test.aln` (V1 + V2 + V3 + `T-V3-DIGEST-CANON`), `run_os_whole_kernel_test.aln` (`T-V3-V6-FOLD`, `T-V3-TCPSRV-LIFECYCLE`, `T-V3-ANCHOR-BIND`, `T-V3-COH-BIND`), `run_os_whole_proof_test.aln` (`T-V3-EXTRACT`), and `run_os_capstone_aosw3_test.aln`.
 - `make test-alienfs-modularity`: `0 B` delta on `T0`, `T1`, `T1-Enc`, Stage-1, and `0` crypto edits/imports. `./build/alien-test --only 0`, `make check-test-hygiene`, `tools/scripts/sync-doc-links.aln --check`: 0 violations, 0 unwired tests/proofs, 0 drifted links.

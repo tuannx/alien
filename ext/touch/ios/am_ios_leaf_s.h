@@ -50,7 +50,12 @@ AM_IOS_LEAF_HIDDEN double am_uikit_s_scroll_offset(int64_t y, int64_t base, int6
                                                    double bounds_h);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_nav_plan(const uint32_t *es, int64_t depth, const uint32_t *old_ids,
                                                int64_t old_n, int64_t id_n, int64_t sheets);
+/* am_uikit_s_pres_plan: route needs depth (<= 8) writable bytes (only route[keep..depth) is written) and must not
+ * overlap es; old_ids holds min(old_n, 8) readable words. */
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_pres_plan(const uint32_t *es, int64_t depth, const uint32_t *old_ids,
+                                                int64_t old_n, int64_t flags, uint8_t *route);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_chrome_bits(const uint8_t *r_base, int64_t r_len);
+/* am_uikit_s_amef_next: cur must point to 7 writable int64_t words, zeroed before the first call. */
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_amef_next(const uint8_t *b_base, int64_t b_len, int64_t *cur);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_measure_pack(double w, double h, double line_h, int64_t max_lines,
                                                     int64_t max_w);
@@ -72,6 +77,7 @@ AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_rgba_unit(int64_t rgba, double *out);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_chrome_style(int64_t id, int64_t dark, double *out);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_anim_out(const uint32_t *rec, uint16_t *hs, int64_t *st, uint32_t *xf, double *dv);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_kind_bits(int64_t k);
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_view_slot(int64_t k, int64_t icon, int64_t mode);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_img_gate(const uint8_t *d_base, int64_t d_len, int64_t mode, int64_t a, int64_t b);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_prop_state(uint32_t *st, int64_t op, int64_t p, int64_t x);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_anim_slot(uint16_t *hs, int64_t *st, const uint16_t *h, int64_t op);
@@ -87,6 +93,8 @@ AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_photo_next(int64_t pk, int64_t off, uint8_
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_sf_symbol(const uint8_t *name_base, int64_t name_len, int64_t burst,
                                                 uint8_t *out_base, int64_t out_len);
 AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_nav_anim(int64_t flags, int64_t tx, double width, double *o);
+/* am_uikit_s_img_src: s_base holds s_len (0..65535) readable bytes (NULL only when s_len == 0). */
+AM_IOS_LEAF_HIDDEN int64_t am_uikit_s_img_src(const uint8_t *s_base, int64_t s_len, int64_t flags, int64_t fit);
 #ifdef __cplusplus
 }
 #endif

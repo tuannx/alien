@@ -85,43 +85,22 @@ def bsize (b : Nat) : Nat := 65536 * 2 ^ b
 /-- Per-worker magazine capacity `(if (> b 3) 1 (shr 8 b))`: 8, 4, 2, 1, 1, 1 slabs. -/
 def wcap (b : Nat) : Nat := if b < 4 then 8 / 2 ^ b else 1
 
+private theorem bsize_facts : forall b, b < 6 ->
+    bucket (bsize b) = some b /\ 65536 <= bsize b /\ bsize b <= 2097152 := by decide
+
 theorem bucket_some_iff (sz b : Nat) : bucket sz = some b ↔ b < 6 ∧ sz = bsize b := by
   constructor
-  · intro h
-    unfold bucket at h
-    split at h
-    · rename_i h0; cases h; subst h0; decide
-    · split at h
-      · rename_i h1; cases h; subst h1; decide
-      · split at h
-        · rename_i h2; cases h; subst h2; decide
-        · split at h
-          · rename_i h3; cases h; subst h3; decide
-          · split at h
-            · rename_i h4; cases h; subst h4; decide
-            · split at h
-              · rename_i h5; cases h; subst h5; decide
-              · cases h
-  · rintro ⟨hb, rfl⟩
-    match b, hb with
-    | 0, _ => rfl
-    | 1, _ => rfl
-    | 2, _ => rfl
-    | 3, _ => rfl
-    | 4, _ => rfl
-    | 5, _ => rfl
+  . intro h; unfold bucket at h
+    repeat' split at h
+    all_goals cases h
+    all_goals subst_vars; decide
+  . intro h; rw [h.2]; exact (bsize_facts b h.1).1
 
 /-- Pooled slabs are between 64 KiB and 2 MiB. -/
 theorem bucket_range {sz b : Nat} (h : bucket sz = some b) :
     b < 6 ∧ 65536 ≤ sz ∧ sz ≤ 2097152 := by
-  obtain ⟨hb, rfl⟩ := (bucket_some_iff sz b).1 h
-  match b, hb with
-  | 0, _ => decide
-  | 1, _ => decide
-  | 2, _ => decide
-  | 3, _ => decide
-  | 4, _ => decide
-  | 5, _ => decide
+  have h := (bucket_some_iff sz b).1 h
+  rw [h.2]; exact And.intro h.1 (bsize_facts b h.1).2
 
 /-- One bucket holds exactly one slab size. -/
 theorem bucket_inj {sz sz' b : Nat} (h : bucket sz = some b) (h' : bucket sz' = some b) :
@@ -131,11 +110,7 @@ theorem bucket_inj {sz sz' b : Nat} (h : bucket sz = some b) (h' : bucket sz' = 
 /-- Each per-worker magazine of the four small buckets holds at most 512 KiB (the 1 MiB and
     2 MiB magazines hold one slab each). -/
 theorem wcap_bytes (b : Nat) (hb : b < 4) : wcap b * bsize b = 524288 := by
-  match b, hb with
-  | 0, _ => decide
-  | 1, _ => decide
-  | 2, _ => decide
-  | 3, _ => decide
+  revert b; decide
 
 /-- The six magazines of one worker hold at most 5 MiB. -/
 theorem worker_mag_capacity :
@@ -156,17 +131,8 @@ def roundBucket (n : Nat) : Nat :=
 theorem round_bucket_poolable (n : Nat) (h : n ≤ 2097152) :
     n ≤ roundBucket n ∧ (bucket (roundBucket n)).isSome = true := by
   unfold roundBucket
-  by_cases h0 : n ≤ 65536
-  · simp [h0, bucket]
-  · by_cases h1 : n ≤ 131072
-    · simp [h0, h1, bucket]
-    · by_cases h2 : n ≤ 262144
-      · simp [h0, h1, h2, bucket] <;> omega
-      · by_cases h3 : n ≤ 524288
-        · simp [h0, h1, h2, h3, bucket] <;> omega
-        · by_cases h4 : n ≤ 1048576
-          · simp [h0, h1, h2, h3, h4, bucket] <;> omega
-          · simp [h0, h1, h2, h3, h4, h, bucket] <;> omega
+  repeat' split
+  all_goals first | omega | (simp [bucket]; omega)
 
 /-- Effective cap from `acr_old_pool_cap` (`raw = ocap + 1`; `0` = never initialized;
     `-1` = disabled after `rt_acr_old_pool_drain`). -/
@@ -174,9 +140,7 @@ def effCap (raw : Int) : Nat := if raw > 0 then (raw - 1).toNat else if raw < 0 
 
 theorem effCap_env (ocap : Nat) : effCap ((ocap : Int) + 1) = ocap := by
   unfold effCap
-  split
-  · omega
-  · rename_i h; exact absurd (by omega) h
+  split <;> omega
 
 /-- Encoding lemma: after `--acr --lib` shutdown the cap word is `-1`, which reads as effective
     cap `0`, so a late `rt_acr_old_free` takes the bypass `munmap` path. The cap word itself is
@@ -201,13 +165,7 @@ theorem reserve_le_cap {cur sz cap v : Nat} (h : reserve cur sz cap = some v) :
 
 theorem reserve_fail_iff (cur sz cap : Nat) : reserve cur sz cap = none ↔ cap < cur + sz := by
   unfold reserve
-  constructor
-  · intro h
-    split at h
-    · cases h
-    · omega
-  · intro h
-    simp [show ¬ (cur + sz ≤ cap) by omega]
+  split <;> simp only [reduceCtorEq, false_iff, true_iff, Nat.not_lt] <;> omega
 
 end Bucket
 
@@ -250,6 +208,9 @@ theorem sumTo_split {f g h : Nat → Nat} {n : Nat} (hp : ∀ i, i < n → f i =
     simp only [sumTo]
     rw [ih (fun i hi => hp i (by omega)), hp m (by omega)]
     omega
+
+private theorem sumTo_add (f g : Nat -> Nat) (n : Nat) :
+    sumTo (fun i => f i + g i) n = sumTo f n + sumTo g n := sumTo_split (fun _ _ => rfl)
 
 theorem sumTo_le_of_lt {f : Nat → Nat} {k n : Nat} (hk : k < n) : f k ≤ sumTo f n := by
   induction n with
@@ -501,21 +462,17 @@ theorem init_inv (cap W : Nat) : Inv cap W init := by
 
 theorem Inv.lt_of_live {cap W : Nat} {s : S} (hi : Inv cap W s) {i : Nat}
     (h : s.loc i ≠ .unmapped) : i < s.n := by
-  cases Nat.lt_or_ge i s.n with
-  | inl h' => exact h'
-  | inr h' => exact absurd (hi.fresh i h') h
+  exact Nat.lt_of_not_le (fun h' => h (hi.fresh i h'))
+
+private theorem Inv.drained_false {cap W : Nat} {s : S} (hi : Inv cap W s)
+    (htd : s.teardown = false) : s.drained = false :=
+  Bool.eq_false_iff.2 (fun hd => by have := hi.drainedTd hd; rw [htd] at this; cases this)
 
 /-- A non-quiescent location (actor or in-flight) only exists while the pool is running. -/
 theorem Inv.running {cap W : Nat} {s : S} (hi : Inv cap W s) {i : Nat}
     (h : ¬ Quiet (s.loc i)) : s.teardown = false ∧ s.drained = false ∧ s.torn = 0 := by
-  have htd : s.teardown = false := by
-    cases htd : s.teardown with
-    | false => rfl
-    | true => exact absurd (hi.quiet htd i) h
-  refine ⟨htd, ?_, hi.tornZero htd⟩
-  cases hd : s.drained with
-  | false => rfl
-  | true => have := hi.drainedTd hd; rw [htd] at this; cases this
+  have htd : s.teardown = false := Bool.eq_false_iff.2 (fun htd => h (hi.quiet htd i))
+  exact And.intro htd (And.intro (hi.drained_false htd) (hi.tornZero htd))
 
 theorem not_quiet_actor (a : Nat) : ¬ Quiet (.actor a) := by
   intro h; rcases h with h | ⟨_, _, h⟩ | ⟨_, h⟩ <;> cases h
@@ -525,6 +482,24 @@ theorem not_quiet_popped (a : Nat) : ¬ Quiet (.popped a) := by
   intro h; rcases h with h | ⟨_, _, h⟩ | ⟨_, h⟩ <;> cases h
 theorem not_quiet_trimming : ¬ Quiet .trimming := by
   intro h; rcases h with h | ⟨_, _, h⟩ | ⟨_, h⟩ <;> cases h
+
+private theorem upd_mem {A : Type} (P : Nat -> A -> Prop) {f : Nat -> A} {i : Nat} {v : A}
+    (hv : P i v) (hf : forall j, Not (j = i) -> P j (f j)) (j : Nat) : P j (upd f i v j) := by
+  unfold upd; split
+  . subst_vars; exact hv
+  . exact hf j (by assumption)
+
+private theorem cnt_upd {s : S} {i : Nat} (v p : Loc) (hn : i < s.n) {c nc : Nat}
+    (hc : c = sumTo (fun j => if s.loc j = p then 1 else 0) s.n)
+    (h : nc + (if s.loc i = p then 1 else 0) = c + (if v = p then 1 else 0)) :
+    nc = sumTo (fun j => if upd s.loc i v j = p then 1 else 0) s.n := by
+  have := sumTo_upd (f := fun j => if s.loc j = p then 1 else 0)
+    (g := fun j => if upd s.loc i v j = p then 1 else 0) hn (fun j hj => by simp [upd, hj])
+  simp only [upd_same] at this
+  omega
+
+private theorem bool_ne {b : Bool} (h1 : b = true) (h2 : b = false) : False := by
+  rw [h1] at h2; cases h2
 
 /-- Generic single-region move in the running phase: if the byte counter and both count
     tables change exactly by the moved region's contribution and the destination is legal,
@@ -543,18 +518,26 @@ theorem move_inv {cap W : Nat} {s : S} (hi : Inv cap W s) (i : Nat) (v : Loc) (n
       s.globCnt b + (if v = .glob b then 1 else 0))
     (hcz : cap = 0 → v.counted = false) :
     Inv cap W { s with loc := upd s.loc i v, bytes := nb, magCnt := nm, globCnt := ng } := by
-  have hdr : s.drained = false := by
-    cases hd : s.drained with
-    | false => rfl
-    | true => have := hi.drainedTd hd; rw [htd] at this; cases this
+  have hdr := hi.drained_false htd
   have htorn := hi.tornZero htd
-  refine ⟨?_, hi.sizePos, ?_, hcap, ?_, ?_, ?_, ?_, ?_, ?_, hmle, ?_, ?_, hi.tornZero, ?_, ?_⟩
-  · intro j (hj : s.n ≤ j)
-    simp only
+  refine Inv.mk (fun j (hj : s.n <= j) => ?_) hi.sizePos (fun _ => ?_) hcap
+    (upd_mem (fun j (l : Loc) => l.counted = true -> s.split j = false) (fun h => (hv1 h).1)
+      (fun j _ => hi.noSplit j))
+    (upd_mem (fun j (l : Loc) => l.counted = true -> (bucket (s.size j)).isSome = true) (fun h => (hv1 h).2)
+      (fun j _ => hi.pooledBucket j))
+    (upd_mem (fun j (l : Loc) => forall w b, l = .mag w b -> bucket (s.size j) = some b /\ w < W) hv2
+      (fun j _ => hi.magOk j))
+    (upd_mem (fun j (l : Loc) => forall b, l = .glob b -> bucket (s.size j) = some b) hv3
+      (fun j _ => hi.globOk j))
+    (fun w b => cnt_upd v _ hn (hi.magCntEq w b) (hm w b))
+    (fun b => cnt_upd v _ hn (hi.globCntEq b) (hg b)) hmle
+    (fun h0 => upd_mem (fun _ (l : Loc) => l.counted = false) (hcz h0) (fun j _ => hi.capZero h0 j))
+    (fun h => (bool_ne h htd).elim) hi.tornZero (fun h => (bool_ne h hdr).elim)
+    (fun h => (bool_ne h hdr).elim)
+  . show upd s.loc i v j = .unmapped
     rw [upd_other _ _ _ _ (by omega)]
     exact hi.fresh j hj
-  · intro _
-    have hp := hi.acct hdr
+  . have hp := hi.acct hdr
     unfold pooledBytes at hp
     have hu : sumTo (fun j => cw s.size (upd s.loc i v j) j) s.n + cw s.size (s.loc i) i =
         sumTo (fun j => cw s.size (s.loc j) j) s.n + cw s.size (upd s.loc i v i) i :=
@@ -563,50 +546,6 @@ theorem move_inv {cap W : Nat} {s : S} (hi : Inv cap W s) (i : Nat) (v : Loc) (n
     have hv : cw s.size (upd s.loc i v i) i = cw s.size v i := by rw [upd_same]
     show nb = sumTo (fun j => cw s.size (upd s.loc i v j) j) s.n + s.torn
     omega
-  · intro j hj
-    simp only at hj ⊢
-    by_cases hji : j = i
-    · subst hji; rw [upd_same] at hj; exact (hv1 hj).1
-    · rw [upd_other _ _ _ _ hji] at hj; exact hi.noSplit j hj
-  · intro j hj
-    simp only at hj ⊢
-    by_cases hji : j = i
-    · subst hji; rw [upd_same] at hj; exact (hv1 hj).2
-    · rw [upd_other _ _ _ _ hji] at hj; exact hi.pooledBucket j hj
-  · intro j w b hj
-    simp only at hj ⊢
-    by_cases hji : j = i
-    · subst hji; rw [upd_same] at hj; exact hv2 w b hj
-    · rw [upd_other _ _ _ _ hji] at hj; exact hi.magOk j w b hj
-  · intro j b hj
-    simp only at hj ⊢
-    by_cases hji : j = i
-    · subst hji; rw [upd_same] at hj; exact hv3 b hj
-    · rw [upd_other _ _ _ _ hji] at hj; exact hi.globOk j b hj
-  · intro w b
-    have h1 := hi.magCntEq w b
-    have := sumTo_upd (f := fun j => if s.loc j = .mag w b then 1 else 0)
-      (g := fun j => if upd s.loc i v j = .mag w b then 1 else 0) hn (fun j hj => by simp [upd, hj])
-    simp only [upd_same] at this
-    have := hm w b
-    simp only [magCount] at h1 ⊢
-    omega
-  · intro b
-    have h1 := hi.globCntEq b
-    have := sumTo_upd (f := fun j => if s.loc j = .glob b then 1 else 0)
-      (g := fun j => if upd s.loc i v j = .glob b then 1 else 0) hn (fun j hj => by simp [upd, hj])
-    simp only [upd_same] at this
-    have := hg b
-    simp only [globCount] at h1 ⊢
-    omega
-  · intro h0 j
-    simp only
-    by_cases hji : j = i
-    · subst hji; rw [upd_same]; exact hcz h0
-    · rw [upd_other _ _ _ _ hji]; exact hi.capZero h0 j
-  · intro h; simp only at h; rw [htd] at h; cases h
-  · intro h; simp only at h; rw [hdr] at h; cases h
-  · intro h; simp only at h; rw [hdr] at h; cases h
 
 theorem magCount_pos {s : S} {i w b : Nat} (hn : i < s.n) (h : s.loc i = .mag w b) :
     1 ≤ magCount s w b := by
@@ -629,32 +568,155 @@ theorem counted_size_le_bytes {cap W : Nat} {s : S} (hi : Inv cap W s) (hd : s.d
   unfold pooledBytes at h2
   omega
 
+private theorem Inv.td_of {cap W : Nat} {s : S} (hi : Inv cap W s) {i : Nat} {u : Loc}
+    (hl : s.loc i = u) (hq : Not (Quiet u)) : s.teardown = false :=
+  (hi.running (i := i) (by rw [hl]; exact hq)).1
+
+private theorem Inv.mag_pos {cap W : Nat} {s : S} (hi : Inv cap W s) {i w b : Nat}
+    (hl : s.loc i = .mag w b) : 1 <= s.magCnt w b := by
+  rw [hi.magCntEq]; exact magCount_pos (hi.lt_of_live (by rw [hl]; nofun)) hl
+
+private theorem Inv.glob_pos {cap W : Nat} {s : S} (hi : Inv cap W s) {i b : Nat}
+    (hl : s.loc i = .glob b) : 1 <= s.globCnt b := by
+  rw [hi.globCntEq]; exact globCount_pos (hi.lt_of_live (by rw [hl]; nofun)) hl
+
+private theorem dec2 (c : Nat -> Nat -> Nat) (w b : Nat) (v : Loc) (hpos : 1 <= c w b)
+    (hv : forall w b, Not (v = .mag w b)) (w' b' : Nat) :
+    upd2 c w b (c w b - 1) w' b' + (if Loc.mag w b = .mag w' b' then 1 else 0) =
+      c w' b' + (if v = .mag w' b' then 1 else 0) := by
+  unfold upd2
+  by_cases h : w' = w /\ b' = b
+  . rw [ite_eq_left h, h.1, h.2, ite_eq_left rfl, ite_eq_right (hv w b)]; omega
+  . have e : Not (Loc.mag w b = .mag w' b') := fun e => h (by cases e; exact And.intro rfl rfl)
+    rw [ite_eq_right h, ite_eq_right e, ite_eq_right (hv w' b')]
+
+private theorem inc2 (c : Nat -> Nat -> Nat) (w b : Nat) (u : Loc)
+    (hu : forall w b, Not (u = .mag w b)) (w' b' : Nat) :
+    upd2 c w b (c w b + 1) w' b' + (if u = .mag w' b' then 1 else 0) =
+      c w' b' + (if Loc.mag w b = .mag w' b' then 1 else 0) := by
+  unfold upd2
+  by_cases h : w' = w /\ b' = b
+  . rw [ite_eq_left h, h.1, h.2, ite_eq_left rfl, ite_eq_right (hu w b)]
+  . have e : Not (Loc.mag w b = .mag w' b') := fun e => h (by cases e; exact And.intro rfl rfl)
+    rw [ite_eq_right h, ite_eq_right e, ite_eq_right (hu w' b')]
+
+private theorem dec1 (c : Nat -> Nat) (b : Nat) (v : Loc) (hpos : 1 <= c b)
+    (hv : forall b, Not (v = .glob b)) (b' : Nat) :
+    upd c b (c b - 1) b' + (if Loc.glob b = .glob b' then 1 else 0) =
+      c b' + (if v = .glob b' then 1 else 0) := by
+  unfold upd
+  by_cases h : b' = b
+  . rw [ite_eq_left h, h, ite_eq_left rfl, ite_eq_right (hv b)]; omega
+  . have e : Not (Loc.glob b = .glob b') := fun e => h (by cases e; rfl)
+    rw [ite_eq_right h, ite_eq_right e, ite_eq_right (hv b')]
+
+private theorem inc1 (c : Nat -> Nat) (b : Nat) (u : Loc) (hu : forall b, Not (u = .glob b))
+    (b' : Nat) :
+    upd c b (c b + 1) b' + (if u = .glob b' then 1 else 0) =
+      c b' + (if Loc.glob b = .glob b' then 1 else 0) := by
+  unfold upd
+  by_cases h : b' = b
+  . rw [ite_eq_left h, h, ite_eq_left rfl, ite_eq_right (hu b)]
+  . have e : Not (Loc.glob b = .glob b') := fun e => h (by cases e; rfl)
+    rw [ite_eq_right h, ite_eq_right e, ite_eq_right (hu b')]
+
+private theorem upd2_le {c : Nat -> Nat -> Nat} {w b v : Nat} (hle : forall w b, c w b <= wcap b)
+    (hv : v <= wcap b) (w' b' : Nat) : upd2 c w b v w' b' <= wcap b' := by
+  unfold upd2; split
+  . rename_i h; rw [h.2]; exact hv
+  . exact hle w' b'
+
+-- Move out of a counted (pooled or in-flight) location.
+private theorem move_c {cap W : Nat} {s : S} (hi : Inv cap W s) {i : Nat} {u : Loc} (v : Loc)
+    (nb : Nat) (nm : Nat -> Nat -> Nat) (ng : Nat -> Nat) (hl : s.loc i = u) (hu : u.counted = true)
+    (htd : s.teardown = false)
+    (hb : s.size i <= s.bytes -> nb + s.size i = s.bytes + cw s.size v i) (hcap : nb <= s.bytes)
+    (hv2 : forall w b, v = .mag w b -> bucket (s.size i) = some b /\ w < W)
+    (hv3 : forall b, v = .glob b -> bucket (s.size i) = some b)
+    (hm : forall w b, nm w b + (if u = .mag w b then 1 else 0) =
+      s.magCnt w b + (if v = .mag w b then 1 else 0))
+    (hmle : forall w b, nm w b <= wcap b)
+    (hg : forall b, ng b + (if u = .glob b then 1 else 0) =
+      s.globCnt b + (if v = .glob b then 1 else 0)) :
+    Inv cap W { s with loc := upd s.loc i v, bytes := nb, magCnt := nm, globCnt := ng } := by
+  subst hl
+  have hn := hi.lt_of_live (i := i) (fun h => by rw [h] at hu; cases hu)
+  have hc : cw s.size (s.loc i) i = s.size i := by simp [cw, hu]
+  exact move_inv hi i v nb nm ng hn htd
+    (by rw [hc]; exact hb (counted_size_le_bytes hi (hi.drained_false htd) hn hu))
+    (Nat.le_trans hcap hi.capB) (fun _ => And.intro (hi.noSplit i hu) (hi.pooledBucket i hu))
+    hv2 hv3 hm hmle hg (fun h0 => absurd (hi.capZero h0 i) (by rw [hu]; nofun))
+
+private theorem actor_unmap {cap W : Nat} {s : S} (hi : Inv cap W s) {i a : Nat}
+    (hl : s.loc i = .actor a) : Inv cap W { s with loc := upd s.loc i .unmapped } :=
+  move_inv hi i .unmapped s.bytes s.magCnt s.globCnt (hi.lt_of_live (by rw [hl]; nofun))
+    (hi.td_of hl (not_quiet_actor a)) (by rw [hl]; rfl) hi.capB nofun nofun nofun
+    (by intro _ _; rw [hl]; rfl) hi.magCntLe (by intro _; rw [hl]; rfl) (fun _ => rfl)
+
+private theorem ite_mem (P : Loc -> Prop) {c : Bool} {l : Loc} (h0 : P .unmapped)
+    (h1 : c = false -> P l) : P (if c = true then .unmapped else l) := by
+  split
+  . exact h0
+  . exact h1 (by simp_all)
+
+private theorem cnt_ite {s : S} (p : Loc) (c : Loc -> Bool) (hp : c p = false)
+    (hu : Not (Loc.unmapped = p)) :
+    sumTo (fun j => if s.loc j = p then 1 else 0) s.n =
+      sumTo (fun j => if (if c (s.loc j) = true then Loc.unmapped else s.loc j) = p then 1 else 0)
+        s.n := by
+  refine sumTo_congr (fun j _ => ?_)
+  by_cases h : c (s.loc j) = true
+  . have e : Not (s.loc j = p) := fun e => by rw [e, hp] at h; cases h
+    rw [ite_eq_left h, ite_eq_right e, ite_eq_right hu]
+  . rw [ite_eq_right h]
+
+private theorem cnt_ite_zero {s : S} (p : Loc) (c : Loc -> Bool) (hp : c p = true)
+    (hu : Not (Loc.unmapped = p)) :
+    sumTo (fun j => if (if c (s.loc j) = true then Loc.unmapped else s.loc j) = p then 1 else 0)
+      s.n = 0 := by
+  refine sumTo_eq_zero (fun j _ => ?_)
+  by_cases h : c (s.loc j) = true
+  . rw [ite_eq_left h, ite_eq_right hu]
+  . have e : Not (s.loc j = p) := fun e => h (by rw [e, hp])
+    rw [ite_eq_right h, ite_eq_right e]
+
+private theorem cnt_fresh {s : S} (v p : Loc) (hp : Not (v = p)) :
+    sumTo (fun j => if s.loc j = p then 1 else 0) s.n =
+      sumTo (fun j => if upd s.loc s.n v j = p then 1 else 0) (s.n + 1) := by
+  show _ = sumTo _ s.n + (if upd s.loc s.n v s.n = p then 1 else 0)
+  rw [upd_same, ite_eq_right hp]
+  exact sumTo_congr (fun j hj => by rw [upd_other _ _ _ _ (by omega)])
+
 theorem step_inv {cap W : Nat} {s t : S} (hi : Inv cap W s) (hs : Step cap W s t) :
     Inv cap W t := by
   cases hs with
   | mmapFail _ => exact hi
   | mmapFresh a sz htd hsz =>
-    have hdr : s.drained = false := by
-      cases hd : s.drained with
-      | false => rfl
-      | true => have := hi.drainedTd hd; rw [htd] at this; cases this
-    have hfr := hi.fresh s.n (Nat.le_refl _)
+    have hdr := hi.drained_false htd
     have hpt : ∀ j, j < s.n → upd s.loc s.n (Loc.actor a) j = s.loc j :=
       fun j hj => upd_other _ _ _ _ (by omega)
     have hst : ∀ j, j < s.n → upd s.size s.n sz j = s.size j :=
       fun j hj => upd_other _ _ _ _ (by omega)
-    refine ⟨?_, ?_, ?_, hi.capB, ?_, ?_, ?_, ?_, ?_, ?_, hi.magCntLe, ?_, ?_, hi.tornZero, ?_, ?_⟩
-    · intro j hj
-      simp only at hj ⊢
+    refine Inv.mk (fun j (hj : s.n + 1 <= j) => ?_)
+      (upd_mem (fun j x => j < s.n + 1 -> 0 < x) (fun _ => hsz)
+        (fun j hj h => hi.sizePos j (by omega))) (fun _ => ?_) hi.capB
+      (upd_mem (fun j (l : Loc) => l.counted = true -> upd s.split s.n false j = false) nofun
+        (fun j hj h => (upd_other _ _ _ _ hj).trans (hi.noSplit j h)))
+      (upd_mem (fun j (l : Loc) => l.counted = true -> (bucket (upd s.size s.n sz j)).isSome = true) nofun
+        (fun j hj h => by rw [upd_other _ _ _ _ hj]; exact hi.pooledBucket j h))
+      (upd_mem (fun j (l : Loc) => forall w b, l = .mag w b -> bucket (upd s.size s.n sz j) = some b /\ w < W)
+        nofun (fun j hj => by rw [upd_other _ _ _ _ hj]; exact hi.magOk j))
+      (upd_mem (fun j (l : Loc) => forall b, l = .glob b -> bucket (upd s.size s.n sz j) = some b) nofun
+        (fun j hj => by rw [upd_other _ _ _ _ hj]; exact hi.globOk j))
+      (fun w b => (hi.magCntEq w b).trans (cnt_fresh (.actor a) (.mag w b) nofun))
+      (fun b => (hi.globCntEq b).trans (cnt_fresh (.actor a) (.glob b) nofun)) hi.magCntLe
+      (fun h0 => upd_mem (fun _ (l : Loc) => l.counted = false) rfl (fun j _ => hi.capZero h0 j))
+      (fun h => (bool_ne h htd).elim) hi.tornZero (fun h => (bool_ne h hdr).elim)
+      (fun h => (bool_ne h hdr).elim)
+    . show upd s.loc s.n _ j = _
       rw [upd_other _ _ _ _ (by omega)]
       exact hi.fresh j (by omega)
-    · intro j hj
-      simp only at hj ⊢
-      by_cases hjn : j = s.n
-      · subst hjn; rw [upd_same]; exact hsz
-      · rw [upd_other _ _ _ _ hjn]; exact hi.sizePos j (by omega)
-    · intro _
-      have h1 := hi.acct hdr
+    . have h1 := hi.acct hdr
       have e : sumTo (fun j => cw (upd s.size s.n sz) (upd s.loc s.n (Loc.actor a) j) j) s.n =
           sumTo (fun j => cw s.size (s.loc j) j) s.n :=
         sumTo_congr (fun j hj => by simp only [cw]; rw [hpt j hj, hst j hj])
@@ -664,229 +726,52 @@ theorem step_inv {cap W : Nat} {s t : S} (hi : Inv cap W s) (hs : Step cap W s t
       show s.bytes = sumTo (fun j => cw (upd s.size s.n sz) (upd s.loc s.n (Loc.actor a) j) j) (s.n + 1) + s.torn
       simp only [sumTo, e, e2]
       omega
-    · intro j hj
-      simp only at hj ⊢
-      by_cases hjn : j = s.n
-      · subst hjn; rw [upd_same] at hj; cases hj
-      · rw [upd_other _ _ _ _ hjn] at hj ⊢; exact hi.noSplit j hj
-    · intro j hj
-      simp only at hj ⊢
-      by_cases hjn : j = s.n
-      · subst hjn; rw [upd_same] at hj; cases hj
-      · rw [upd_other _ _ _ _ hjn] at hj ⊢; exact hi.pooledBucket j hj
-    · intro j w b hj
-      simp only at hj ⊢
-      by_cases hjn : j = s.n
-      · subst hjn; rw [upd_same] at hj; cases hj
-      · rw [upd_other _ _ _ _ hjn] at hj ⊢; exact hi.magOk j w b hj
-    · intro j b hj
-      simp only at hj ⊢
-      by_cases hjn : j = s.n
-      · subst hjn; rw [upd_same] at hj; cases hj
-      · rw [upd_other _ _ _ _ hjn] at hj ⊢; exact hi.globOk j b hj
-    · intro w b
-      have e : sumTo (fun j => if upd s.loc s.n (Loc.actor a) j = Loc.mag w b then 1 else 0) s.n =
-          magCount s w b := sumTo_congr (fun j hj => by rw [hpt j hj])
-      show s.magCnt w b = sumTo (fun j => if upd s.loc s.n (Loc.actor a) j = Loc.mag w b then 1 else 0) (s.n + 1)
-      simp only [sumTo, e, upd_same]
-      simp [hi.magCntEq w b]
-    · intro b
-      have e : sumTo (fun j => if upd s.loc s.n (Loc.actor a) j = Loc.glob b then 1 else 0) s.n =
-          globCount s b := sumTo_congr (fun j hj => by rw [hpt j hj])
-      show s.globCnt b = sumTo (fun j => if upd s.loc s.n (Loc.actor a) j = Loc.glob b then 1 else 0) (s.n + 1)
-      simp only [sumTo, e, upd_same]
-      simp [hi.globCntEq b]
-    · intro h0 j
-      simp only
-      by_cases hjn : j = s.n
-      · subst hjn; rw [upd_same]; rfl
-      · rw [upd_other _ _ _ _ hjn]; exact hi.capZero h0 j
-    · intro h; simp only at h; rw [htd] at h; cases h
-    · intro h; simp only at h; rw [hdr] at h; cases h
-    · intro h; simp only at h; rw [hdr] at h; cases h
   | popMag w b a i htd hl =>
-    have hn := hi.lt_of_live (i := i) (by simp [hl])
-    have hpos := magCount_pos hn hl
-    have hc := hi.magCntEq w b
-    have hns := hi.noSplit i (by simp [hl, Loc.counted])
-    have hbk := hi.pooledBucket i (by simp [hl, Loc.counted])
-    exact move_inv hi i (.popped a) s.bytes _ s.globCnt hn htd (by simp [cw, hl, Loc.counted])
-      hi.capB (fun _ => ⟨hns, hbk⟩) (fun _ _ h => by cases h) (fun _ h => by cases h)
-      (by
-        intro w' b'
-        by_cases hwb : w' = w ∧ b' = b
-        · obtain ⟨rfl, rfl⟩ := hwb
-          simp [upd2, hl]; omega
-        · have : ¬ (w = w' ∧ b = b') := fun h => hwb ⟨h.1.symm, h.2.symm⟩
-          simp [upd2, hl, hwb, this])
-      (by
-        intro w' b'
-        simp only [upd2]
-        split
-        · rename_i h; rw [h.2]; have := hi.magCntLe w b; omega
-        · exact hi.magCntLe w' b')
-      (by intro b'; simp [hl])
-      (fun h0 => absurd (hi.capZero h0 i) (by rw [hl]; simp [Loc.counted]))
+    exact move_c hi (.popped a) s.bytes _ s.globCnt hl rfl htd (fun _ => rfl) (Nat.le_refl _)
+      nofun nofun (dec2 _ w b _ (hi.mag_pos hl) nofun) (upd2_le hi.magCntLe (Nat.le_trans
+        (Nat.sub_le _ _) (hi.magCntLe w b))) (fun _ => rfl)
   | popGlob b a i htd hl =>
-    have hn := hi.lt_of_live (i := i) (by simp [hl])
-    have hpos := globCount_pos hn hl
-    have hc := hi.globCntEq b
-    have hns := hi.noSplit i (by simp [hl, Loc.counted])
-    have hbk := hi.pooledBucket i (by simp [hl, Loc.counted])
-    exact move_inv hi i (.popped a) s.bytes s.magCnt _ hn htd (by simp [cw, hl, Loc.counted])
-      hi.capB (fun _ => ⟨hns, hbk⟩) (fun _ _ h => by cases h) (fun _ h => by cases h)
-      (by intro w' b'; simp [hl])
-      hi.magCntLe
-      (by
-        intro b'
-        by_cases hb : b' = b
-        · subst hb; simp [upd, hl]; omega
-        · have : ¬ b = b' := fun h => hb h.symm
-          simp [upd, hl, hb, this])
-      (fun h0 => absurd (hi.capZero h0 i) (by rw [hl]; simp [Loc.counted]))
+    exact move_c hi (.popped a) s.bytes s.magCnt _ hl rfl htd (fun _ => rfl) (Nat.le_refl _)
+      nofun nofun (fun _ _ => rfl) hi.magCntLe (dec1 _ b _ (hi.glob_pos hl) nofun)
   | debitAlloc a i hl =>
-    have hn := hi.lt_of_live (i := i) (by simp [hl])
-    obtain ⟨htd, hdr, _⟩ := hi.running (i := i) (by rw [hl]; exact not_quiet_popped a)
-    have hle := counted_size_le_bytes hi hdr hn (by simp [hl, Loc.counted])
-    exact move_inv hi i (.actor a) (s.bytes - s.size i) s.magCnt s.globCnt hn htd
-      (by simp [cw, hl, Loc.counted]; omega) (by have := hi.capB; omega)
-      (fun h => by cases h) (fun _ _ h => by cases h) (fun _ h => by cases h)
-      (by intro w' b'; simp [hl]) hi.magCntLe (by intro b'; simp [hl]) (fun _ => rfl)
+    exact move_c hi (.actor a) (s.bytes - s.size i) s.magCnt s.globCnt hl rfl
+      (hi.td_of hl (not_quiet_popped a)) (fun _ => by show _ = _ + 0; omega) (Nat.sub_le _ _)
+      nofun nofun (fun _ _ => rfl) hi.magCntLe (fun _ => rfl)
   | markSplit a i hl =>
-    obtain ⟨htd, hdr, _⟩ := hi.running (i := i) (by rw [hl]; exact not_quiet_actor a)
-    refine ⟨hi.fresh, hi.sizePos, hi.acct, hi.capB, ?_, hi.pooledBucket, hi.magOk, hi.globOk,
-      hi.magCntEq, hi.globCntEq, hi.magCntLe, hi.capZero, hi.quiet, hi.tornZero, hi.drainedTd,
-      hi.drainedZero⟩
-    intro j hj
-    simp only at hj ⊢
-    by_cases hji : j = i
-    · subst hji; rw [hl] at hj; cases hj
-    · rw [upd_other _ _ _ _ hji]; exact hi.noSplit j hj
-  | releaseSplit a i hl _ =>
-    have hn := hi.lt_of_live (i := i) (by simp [hl])
-    obtain ⟨htd, _, _⟩ := hi.running (i := i) (by rw [hl]; exact not_quiet_actor a)
-    exact move_inv hi i .unmapped s.bytes s.magCnt s.globCnt hn htd
-      (by simp [cw, hl, Loc.counted]) hi.capB
-      (fun h => by cases h) (fun _ _ h => by cases h) (fun _ h => by cases h)
-      (by intro w' b'; simp [hl]) hi.magCntLe (by intro b'; simp [hl]) (fun _ => rfl)
-  | freeBypass a i hl _ _ =>
-    have hn := hi.lt_of_live (i := i) (by simp [hl])
-    obtain ⟨htd, _, _⟩ := hi.running (i := i) (by rw [hl]; exact not_quiet_actor a)
-    exact move_inv hi i .unmapped s.bytes s.magCnt s.globCnt hn htd
-      (by simp [cw, hl, Loc.counted]) hi.capB
-      (fun h => by cases h) (fun _ _ h => by cases h) (fun _ h => by cases h)
-      (by intro w' b'; simp [hl]) hi.magCntLe (by intro b'; simp [hl]) (fun _ => rfl)
+    have h := upd_mem (v := true) (fun j x => (s.loc j).counted = true -> x = false)
+      (fun h => by rw [hl] at h; cases h) (fun j _ => hi.noSplit j)
+    exact { hi with noSplit := h }
+  | releaseSplit a i hl _ => exact actor_unmap hi hl
+  | freeBypass a i hl _ _ => exact actor_unmap hi hl
   | freeReserve a i b hl hsp hbk hcap hfit =>
-    have hn := hi.lt_of_live (i := i) (by simp [hl])
-    obtain ⟨htd, _, _⟩ := hi.running (i := i) (by rw [hl]; exact not_quiet_actor a)
-    exact move_inv hi i (.reserved a) (s.bytes + s.size i) s.magCnt s.globCnt hn htd
-      (by simp [cw, hl, Loc.counted]) hfit
-      (fun _ => ⟨hsp, by rw [hbk]; rfl⟩) (fun _ _ h => by cases h) (fun _ h => by cases h)
-      (by intro w' b'; simp [hl]) hi.magCntLe (by intro b'; simp [hl]) (fun h0 => by omega)
-  | freeReserveFail a i b hl _ _ _ _ =>
-    have hn := hi.lt_of_live (i := i) (by simp [hl])
-    obtain ⟨htd, _, _⟩ := hi.running (i := i) (by rw [hl]; exact not_quiet_actor a)
-    exact move_inv hi i .unmapped s.bytes s.magCnt s.globCnt hn htd
-      (by simp [cw, hl, Loc.counted]) hi.capB
-      (fun h => by cases h) (fun _ _ h => by cases h) (fun _ h => by cases h)
-      (by intro w' b'; simp [hl]) hi.magCntLe (by intro b'; simp [hl]) (fun _ => rfl)
+    exact move_inv hi i (.reserved a) (s.bytes + s.size i) s.magCnt s.globCnt
+      (hi.lt_of_live (by rw [hl]; nofun)) (hi.td_of hl (not_quiet_actor a)) (by rw [hl]; rfl) hfit
+      (fun _ => And.intro hsp (by rw [hbk]; rfl)) nofun nofun (by intro _ _; rw [hl]; rfl)
+      hi.magCntLe (by intro _; rw [hl]; rfl) (fun h0 => by omega)
+  | freeReserveFail a i b hl _ _ _ _ => exact actor_unmap hi hl
   | pushMag a i w b hl hw hbk hlt =>
-    have hn := hi.lt_of_live (i := i) (by simp [hl])
-    obtain ⟨htd, _, _⟩ := hi.running (i := i) (by rw [hl]; exact not_quiet_reserved a)
-    have hns := hi.noSplit i (by simp [hl, Loc.counted])
-    exact move_inv hi i (.mag w b) s.bytes _ s.globCnt hn htd
-      (by simp [cw, hl, Loc.counted]) hi.capB
-      (fun _ => ⟨hns, by rw [hbk]; rfl⟩)
-      (fun w' b' h => by cases h; exact ⟨hbk, hw⟩) (fun _ h => by cases h)
-      (by
-        intro w' b'
-        by_cases hwb : w' = w ∧ b' = b
-        · obtain ⟨rfl, rfl⟩ := hwb
-          simp [upd2, hl]
-        · have : ¬ (w = w' ∧ b = b') := fun h => hwb ⟨h.1.symm, h.2.symm⟩
-          simp [upd2, hl, hwb, this])
-      (by
-        intro w' b'
-        simp only [upd2]
-        split
-        · rename_i h; obtain ⟨rfl, rfl⟩ := h; omega
-        · exact hi.magCntLe w' b')
-      (by intro b'; simp [hl])
-      (fun h0 => absurd (hi.capZero h0 i) (by rw [hl]; simp [Loc.counted]))
+    exact move_c hi (.mag w b) s.bytes _ s.globCnt hl rfl (hi.td_of hl (not_quiet_reserved a))
+      (fun _ => rfl) (Nat.le_refl _) (fun _ _ h => by cases h; exact And.intro hbk hw) nofun
+      (inc2 _ w b _ nofun) (upd2_le hi.magCntLe hlt) (fun _ => rfl)
   | pushGlob a i b hl hbk =>
-    have hn := hi.lt_of_live (i := i) (by simp [hl])
-    obtain ⟨htd, _, _⟩ := hi.running (i := i) (by rw [hl]; exact not_quiet_reserved a)
-    have hns := hi.noSplit i (by simp [hl, Loc.counted])
-    exact move_inv hi i (.glob b) s.bytes s.magCnt _ hn htd
-      (by simp [cw, hl, Loc.counted]) hi.capB
-      (fun _ => ⟨hns, by rw [hbk]; rfl⟩) (fun _ _ h => by cases h)
-      (fun b' h => by cases h; exact hbk)
-      (by intro w' b'; simp [hl]) hi.magCntLe
-      (by
-        intro b'
-        by_cases hb : b' = b
-        · subst hb; simp [upd, hl]
-        · have : ¬ b = b' := fun h => hb h.symm
-          simp [upd, hl, hb, this])
-      (fun h0 => absurd (hi.capZero h0 i) (by rw [hl]; simp [Loc.counted]))
+    exact move_c hi (.glob b) s.bytes s.magCnt _ hl rfl (hi.td_of hl (not_quiet_reserved a))
+      (fun _ => rfl) (Nat.le_refl _) nofun (fun _ h => by cases h; exact hbk) (fun _ _ => rfl)
+      hi.magCntLe (inc1 _ b _ nofun)
   | trimMag w b i htd hl =>
-    have hn := hi.lt_of_live (i := i) (by simp [hl])
-    have hpos := magCount_pos hn hl
-    have hc := hi.magCntEq w b
-    have hdr : s.drained = false := by
-      cases hd : s.drained with
-      | false => rfl
-      | true => have := hi.drainedTd hd; rw [htd] at this; cases this
-    have hle := counted_size_le_bytes hi hdr hn (by simp [hl, Loc.counted])
-    exact move_inv hi i .unmapped (s.bytes - s.size i) _ s.globCnt hn htd
-      (by simp [cw, hl, Loc.counted]; omega) (by have := hi.capB; omega)
-      (fun h => by cases h) (fun _ _ h => by cases h) (fun _ h => by cases h)
-      (by
-        intro w' b'
-        by_cases hwb : w' = w ∧ b' = b
-        · obtain ⟨rfl, rfl⟩ := hwb
-          simp [upd2, hl]; omega
-        · have : ¬ (w = w' ∧ b = b') := fun h => hwb ⟨h.1.symm, h.2.symm⟩
-          simp [upd2, hl, hwb, this])
-      (by
-        intro w' b'
-        simp only [upd2]
-        split
-        · rename_i h; rw [h.2]; have := hi.magCntLe w b; omega
-        · exact hi.magCntLe w' b')
-      (by intro b'; simp [hl]) (fun _ => rfl)
+    exact move_c hi .unmapped (s.bytes - s.size i) _ s.globCnt hl rfl htd
+      (fun _ => by show _ = _ + 0; omega) (Nat.sub_le _ _) nofun nofun
+      (dec2 _ w b _ (hi.mag_pos hl) nofun) (upd2_le hi.magCntLe (Nat.le_trans
+        (Nat.sub_le _ _) (hi.magCntLe w b))) (fun _ => rfl)
   | trimGlobPop b i htd hl =>
-    have hn := hi.lt_of_live (i := i) (by simp [hl])
-    have hpos := globCount_pos hn hl
-    have hc := hi.globCntEq b
-    have hns := hi.noSplit i (by simp [hl, Loc.counted])
-    have hbk := hi.pooledBucket i (by simp [hl, Loc.counted])
-    exact move_inv hi i .trimming s.bytes s.magCnt _ hn htd (by simp [cw, hl, Loc.counted])
-      hi.capB (fun _ => ⟨hns, hbk⟩) (fun _ _ h => by cases h) (fun _ h => by cases h)
-      (by intro w' b'; simp [hl])
-      hi.magCntLe
-      (by
-        intro b'
-        by_cases hb : b' = b
-        · subst hb; simp [upd, hl]; omega
-        · have : ¬ b = b' := fun h => hb h.symm
-          simp [upd, hl, hb, this])
-      (fun h0 => absurd (hi.capZero h0 i) (by rw [hl]; simp [Loc.counted]))
+    exact move_c hi .trimming s.bytes s.magCnt _ hl rfl htd (fun _ => rfl) (Nat.le_refl _)
+      nofun nofun (fun _ _ => rfl) hi.magCntLe (dec1 _ b _ (hi.glob_pos hl) nofun)
   | trimDebit i hl =>
-    have hn := hi.lt_of_live (i := i) (by simp [hl])
-    obtain ⟨htd, hdr, _⟩ := hi.running (i := i) (by rw [hl]; exact not_quiet_trimming)
-    have hle := counted_size_le_bytes hi hdr hn (by simp [hl, Loc.counted])
-    exact move_inv hi i .unmapped (s.bytes - s.size i) s.magCnt s.globCnt hn htd
-      (by simp [cw, hl, Loc.counted]; omega) (by have := hi.capB; omega)
-      (fun h => by cases h) (fun _ _ h => by cases h) (fun _ h => by cases h)
-      (by intro w' b'; simp [hl]) hi.magCntLe (by intro b'; simp [hl]) (fun _ => rfl)
+    exact move_c hi .unmapped (s.bytes - s.size i) s.magCnt s.globCnt hl rfl
+      (hi.td_of hl not_quiet_trimming) (fun _ => by show _ = _ + 0; omega) (Nat.sub_le _ _)
+      nofun nofun (fun _ _ => rfl) hi.magCntLe (fun _ => rfl)
   | beginTeardown htd hq =>
-    refine ⟨hi.fresh, hi.sizePos, hi.acct, hi.capB, hi.noSplit, hi.pooledBucket, hi.magOk,
-      hi.globOk, hi.magCntEq, hi.globCntEq, hi.magCntLe, hi.capZero, fun _ => hq, ?_, ?_, ?_⟩
-    · intro h; cases h
-    · intro h; exact rfl
-    · intro h
-      have := hi.drainedTd h; rw [htd] at this; cases this
+    exact { hi with quiet := fun _ => hq, tornZero := nofun, drainedTd := fun _ => rfl,
+                    drainedZero := fun h => (bool_ne (hi.drainedTd h) htd).elim }
   | drainMags w htd hdr =>
     have hp : ∀ j, j < s.n →
         cw s.size (s.loc j) j = cw s.size (if (s.loc j).isMagOf w then Loc.unmapped else s.loc j) j +
@@ -896,12 +781,23 @@ theorem step_inv {cap W : Nat} {s t : S} (hi : Inv cap W s) (hs : Step cap W s t
       cases h : s.loc j with
       | mag w' b => by_cases hw : w' = w <;> simp [hw, Loc.isMagOf, Loc.counted]
       | _ => simp [Loc.isMagOf, Loc.counted]
-    refine ⟨?_, hi.sizePos, ?_, hi.capB, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-    · intro j hj
-      simp only [drainMagsF]
-      rw [hi.fresh j hj]; rfl
-    · intro _
-      have h1 := hi.acct hdr
+    refine Inv.mk (fun j hj => ite_mem (fun l => l = .unmapped) rfl (fun _ => hi.fresh j hj))
+      hi.sizePos (fun _ => ?_) hi.capB
+      (fun j => ite_mem (fun l => l.counted = true -> s.split j = false) nofun
+        (fun _ => hi.noSplit j))
+      (fun j => ite_mem (fun l => l.counted = true -> (bucket (s.size j)).isSome = true) nofun
+        (fun _ => hi.pooledBucket j))
+      (fun j => ite_mem (fun l => forall w b, l = .mag w b -> bucket (s.size j) = some b /\ w < W)
+        nofun (fun _ => hi.magOk j))
+      (fun j => ite_mem (fun l => forall b, l = .glob b -> bucket (s.size j) = some b) nofun
+        (fun _ => hi.globOk j))
+      (fun w' b => ?_)
+      (fun b => (hi.globCntEq b).trans (cnt_ite (.glob b) (Loc.isMagOf w) rfl nofun))
+      (fun w' b => ?_)
+      (fun h0 j => ite_mem (fun l => l.counted = false) rfl (fun _ => hi.capZero h0 j))
+      (fun _ j => ite_mem Quiet (Or.inl rfl) (fun _ => hi.quiet htd j))
+      (fun h => (bool_ne htd h).elim) hi.drainedTd (fun h => (bool_ne h hdr).elim)
+    . have h1 := hi.acct hdr
       have hs : sumTo (fun j => cw s.size (s.loc j) j) s.n =
           sumTo (fun j => cw s.size (if (s.loc j).isMagOf w then Loc.unmapped else s.loc j) j) s.n +
             magBytesW s w := sumTo_split hp
@@ -909,137 +805,31 @@ theorem step_inv {cap W : Nat} {s t : S} (hi : Inv cap W s) (hs : Step cap W s t
         (s.torn + magBytesW s w)
       unfold pooledBytes at h1
       omega
-    · intro j hj
-      simp only [drainMagsF] at hj ⊢
-      split at hj
-      · cases hj
-      · exact hi.noSplit j hj
-    · intro j hj
-      simp only [drainMagsF] at hj ⊢
-      split at hj
-      · cases hj
-      · exact hi.pooledBucket j hj
-    · intro j w' b hj
-      simp only [drainMagsF] at hj ⊢
-      split at hj
-      · cases hj
-      · exact hi.magOk j w' b hj
-    · intro j b hj
-      simp only [drainMagsF] at hj ⊢
-      split at hj
-      · cases hj
-      · exact hi.globOk j b hj
-    · intro w' b
-      simp only [drainMagsF, magCount]
+    . show (if w' = w then 0 else s.magCnt w' b) = _
       split
-      · rename_i hw
-        subst hw
-        symm
-        apply sumTo_eq_zero
-        intro j _
-        by_cases hm : (s.loc j).isMagOf w' = true
-        · simp [hm]
-        · have hne : s.loc j ≠ .mag w' b := by intro h; rw [h] at hm; simp [Loc.isMagOf] at hm
-          simp [hm, hne]
-      · rename_i hw
-        rw [hi.magCntEq w' b]
-        apply sumTo_congr
-        intro j _
-        by_cases hm : (s.loc j).isMagOf w = true
-        · have hne : s.loc j ≠ .mag w' b := by
-            intro h; rw [h] at hm; simp [Loc.isMagOf] at hm; exact hw hm
-          simp [hm, hne]
-        · simp [hm]
-    · intro b
-      simp only [drainMagsF, globCount]
-      rw [hi.globCntEq b]
-      apply sumTo_congr
-      intro j _
-      by_cases hm : (s.loc j).isMagOf w = true
-      · have hne : s.loc j ≠ .glob b := by intro h; rw [h] at hm; simp [Loc.isMagOf] at hm
-        simp [hm, hne]
-      · simp [hm]
-    · intro w' b
-      simp only [drainMagsF]
+      . subst_vars; exact (cnt_ite_zero (.mag w' b) (Loc.isMagOf w') (by simp [Loc.isMagOf]) nofun).symm
+      . exact (hi.magCntEq w' b).trans (cnt_ite (.mag w' b) (Loc.isMagOf w) (by simpa [Loc.isMagOf]) nofun)
+    . show (if w' = w then 0 else s.magCnt w' b) <= _
       split
-      · exact Nat.zero_le _
-      · exact hi.magCntLe w' b
-    · intro h0 j
-      simp only [drainMagsF]
-      split
-      · rfl
-      · exact hi.capZero h0 j
-    · intro _ j
-      simp only [drainMagsF]
-      split
-      · exact Or.inl rfl
-      · exact hi.quiet htd j
-    · intro h; simp only [drainMagsF] at h; rw [htd] at h; cases h
-    · intro h; simp only [drainMagsF] at h ⊢; exact hi.drainedTd h
-    · intro h; simp only [drainMagsF] at h; rw [hdr] at h; cases h
+      . exact Nat.zero_le _
+      . exact hi.magCntLe w' b
   | poolDrain htd hdr =>
-    refine ⟨?_, hi.sizePos, ?_, Nat.zero_le _, ?_, ?_, ?_, ?_, ?_, ?_, hi.magCntLe, ?_, ?_, ?_, ?_, ?_⟩
-    · intro j hj
-      simp only [poolDrainF]
-      rw [hi.fresh j hj]; rfl
-    · intro h; simp [poolDrainF] at h
-    · intro j hj
-      simp only [poolDrainF] at hj ⊢
-      split at hj
-      · cases hj
-      · exact hi.noSplit j hj
-    · intro j hj
-      simp only [poolDrainF] at hj ⊢
-      split at hj
-      · cases hj
-      · exact hi.pooledBucket j hj
-    · intro j w b hj
-      simp only [poolDrainF] at hj ⊢
-      split at hj
-      · cases hj
-      · exact hi.magOk j w b hj
-    · intro j b hj
-      simp only [poolDrainF] at hj
-      split at hj
-      · cases hj
-      · rename_i h; rw [hj] at h; simp [Loc.isGlob] at h
-    · intro w b
-      simp only [poolDrainF, magCount]
-      rw [hi.magCntEq w b]
-      apply sumTo_congr
-      intro j _
-      by_cases hg : (s.loc j).isGlob = true
-      · have hne : s.loc j ≠ .mag w b := by intro h; rw [h] at hg; simp [Loc.isGlob] at hg
-        simp [hg, hne]
-      · simp [hg]
-    · intro b
-      simp only [poolDrainF, globCount]
-      symm
-      apply sumTo_eq_zero
-      intro j _
-      by_cases hm : (s.loc j).isGlob = true
-      · simp [hm]
-      · have hne : s.loc j ≠ .glob b := by intro h; rw [h] at hm; simp [Loc.isGlob] at hm
-        simp [hm, hne]
-    · intro h0 j
-      simp only [poolDrainF]
-      split
-      · rfl
-      · exact hi.capZero h0 j
-    · intro _ j
-      simp only [poolDrainF]
-      split
-      · exact Or.inl rfl
-      · exact hi.quiet htd j
-    · intro h; simp only [poolDrainF] at h; rw [htd] at h; cases h
-    · intro _; exact htd
-    · intro _
-      refine ⟨rfl, ?_⟩
-      intro j b hj
-      simp only [poolDrainF] at hj
-      split at hj
-      · cases hj
-      · rename_i h; rw [hj] at h; simp [Loc.isGlob] at h
+    refine Inv.mk (fun j hj => ite_mem (fun l => l = .unmapped) rfl (fun _ => hi.fresh j hj))
+      hi.sizePos nofun (Nat.zero_le _)
+      (fun j => ite_mem (fun l => l.counted = true -> s.split j = false) nofun
+        (fun _ => hi.noSplit j))
+      (fun j => ite_mem (fun l => l.counted = true -> (bucket (s.size j)).isSome = true) nofun
+        (fun _ => hi.pooledBucket j))
+      (fun j => ite_mem (fun l => forall w b, l = .mag w b -> bucket (s.size j) = some b /\ w < W)
+        nofun (fun _ => hi.magOk j))
+      (fun j => ite_mem (fun l => forall b, l = .glob b -> bucket (s.size j) = some b) nofun
+        (fun _ => hi.globOk j))
+      (fun w b => (hi.magCntEq w b).trans (cnt_ite (.mag w b) Loc.isGlob rfl nofun))
+      (fun b => (cnt_ite_zero (.glob b) Loc.isGlob rfl nofun).symm) hi.magCntLe
+      (fun h0 j => ite_mem (fun l => l.counted = false) rfl (fun _ => hi.capZero h0 j))
+      (fun _ j => ite_mem Quiet (Or.inl rfl) (fun _ => hi.quiet htd j))
+      (fun h => (bool_ne htd h).elim) (fun _ => htd) (fun _ => And.intro rfl (fun j b =>
+        ite_mem (fun l => Not (l = .glob b)) nofun (fun hc h => by rw [h] at hc; cases hc)))
 
 theorem reachable_inv {cap W : Nat} {s : S} (h : Reachable cap W s) : Inv cap W s := by
   induction h with
@@ -1053,11 +843,7 @@ theorem reachable_inv {cap W : Nat} {s : S} (h : Reachable cap W s) : Inv cap W 
 theorem pooled_bytes_exact {cap W : Nat} {s : S} (h : Reachable cap W s)
     (htd : s.teardown = false) : s.bytes = pooledBytes s := by
   have hi := reachable_inv h
-  have hdr : s.drained = false := by
-    cases hd : s.drained with
-    | false => rfl
-    | true => have := hi.drainedTd hd; rw [htd] at this; cases this
-  have := hi.acct hdr
+  have := hi.acct (hi.drained_false htd)
   rw [hi.tornZero htd] at this
   omega
 
@@ -1069,13 +855,9 @@ theorem bytes_le_cap {cap W : Nat} {s : S} (h : Reachable cap W s) : s.bytes ≤
 theorem bytes_decomposition (s : S) :
     pooledBytes s = magBytes s + globBytes s + inflightBytes s := by
   unfold pooledBytes magBytes globBytes inflightBytes
-  rw [← sumTo_split (g := fun i => if (s.loc i).isMag then s.size i else 0)
-      (h := fun i => if (s.loc i).isGlob then s.size i else 0)
-      (f := fun i => (if (s.loc i).isMag then s.size i else 0) + (if (s.loc i).isGlob then s.size i else 0))
-      (fun _ _ => rfl)]
-  apply sumTo_split
-  intro i _
-  cases s.loc i <;> simp [cw, Loc.counted, Loc.isMag, Loc.isGlob, Loc.inflight]
+  rw [<- sumTo_add, <- sumTo_add]
+  exact sumTo_congr (fun i _ => by
+    cases s.loc i <;> simp [cw, Loc.counted, Loc.isMag, Loc.isGlob, Loc.inflight])
 
 /-- `pooled_bytes == sum(mag_bytes) + sum(global_bucket_bytes) <= cap` whenever no
     reserve/pop/trim is in flight. -/
@@ -1124,111 +906,47 @@ theorem mag_slot_valid {cap W : Nat} {s : S} (h : Reachable cap W s) {i w b : Na
   have := (reachable_inv h).magOk i w b hl
   exact ⟨this.2, ((bucket_some_iff _ _).1 this.1).1, ((bucket_some_iff _ _).1 this.1).2⟩
 
+private def magB (s : S) (w b i : Nat) : Nat := if s.loc i = .mag w b then s.size i else 0
+
 /-- One worker's six magazines retain at most 5 MiB. -/
 theorem worker_mag_bytes_le {cap W : Nat} {s : S} (h : Reachable cap W s) (w : Nat) :
     magBytesW s w ≤ 5242880 := by
   have hi := reachable_inv h
-  let F : Nat → Nat → Nat := fun b i => if s.loc i = .mag w b then s.size i else 0
-  have hpt : ∀ i, i < s.n →
-      (if (s.loc i).isMagOf w then s.size i else 0) =
-        F 0 i + F 1 i + F 2 i + F 3 i + F 4 i + F 5 i := by
+  have hpt : forall i, i < s.n -> (if (s.loc i).isMagOf w then s.size i else 0) =
+      magB s w 0 i + magB s w 1 i + magB s w 2 i + magB s w 3 i + magB s w 4 i + magB s w 5 i := by
     intro i _
     cases hl : s.loc i with
     | mag w' b =>
+      have hb := ((bucket_some_iff _ _).1 (hi.magOk i w' b hl).1).1
       by_cases hw : w' = w
-      · subst hw
-        have hb := (bucket_some_iff _ _).1 ((hi.magOk i w' b hl).1)
-        have hb6 := hb.1
-        simp only [F, hl, Loc.isMagOf, beq_self_eq_true, ite_true, Loc.mag.injEq, true_and]
-        match b, hb6 with
-        | 0, _ => simp
-        | 1, _ => simp
-        | 2, _ => simp
-        | 3, _ => simp
-        | 4, _ => simp
-        | 5, _ => simp
-      · simp [F, hl, Loc.isMagOf, hw]
-    | _ => simp [F, hl, Loc.isMagOf]
-  have hb : ∀ b, sumTo (F b) s.n = bsize b * s.magCnt w b := by
-    intro b
+      . subst hw
+        have : b = 0 \/ b = 1 \/ b = 2 \/ b = 3 \/ b = 4 \/ b = 5 := by omega
+        rcases this with e | e | e | e | e | e <;> subst e <;> simp [magB, hl, Loc.isMagOf]
+      . simp [magB, hl, Loc.isMagOf, hw]
+    | _ => simp [magB, hl, Loc.isMagOf]
+  have hb : forall b, sumTo (magB s w b) s.n = bsize b * s.magCnt w b := fun b => by
     rw [hi.magCntEq w b]
     exact sumTo_ind_const (fun i => s.loc i = .mag w b) s.size (bsize b) s.n
       (fun i _ hp => ((bucket_some_iff _ _).1 (hi.magOk i w b hp).1).2)
-  have e1 := sumTo_split (f := fun i => F 0 i + F 1 i + F 2 i + F 3 i + F 4 i + F 5 i)
-    (g := fun i => F 0 i + F 1 i + F 2 i + F 3 i + F 4 i) (h := F 5) (n := s.n) (fun _ _ => rfl)
-  have e2 := sumTo_split (f := fun i => F 0 i + F 1 i + F 2 i + F 3 i + F 4 i)
-    (g := fun i => F 0 i + F 1 i + F 2 i + F 3 i) (h := F 4) (n := s.n) (fun _ _ => rfl)
-  have e3 := sumTo_split (f := fun i => F 0 i + F 1 i + F 2 i + F 3 i)
-    (g := fun i => F 0 i + F 1 i + F 2 i) (h := F 3) (n := s.n) (fun _ _ => rfl)
-  have e4 := sumTo_split (f := fun i => F 0 i + F 1 i + F 2 i)
-    (g := fun i => F 0 i + F 1 i) (h := F 2) (n := s.n) (fun _ _ => rfl)
-  have e5 := sumTo_split (f := fun i => F 0 i + F 1 i) (g := F 0) (h := F 1) (n := s.n)
-    (fun _ _ => rfl)
-  have e0 : magBytesW s w = sumTo (fun i => F 0 i + F 1 i + F 2 i + F 3 i + F 4 i + F 5 i) s.n :=
-    sumTo_congr hpt
-  have c0 : s.magCnt w 0 ≤ 8 := (show wcap 0 = 8 by decide) ▸ hi.magCntLe w 0
-  have c1 : s.magCnt w 1 ≤ 4 := (show wcap 1 = 4 by decide) ▸ hi.magCntLe w 1
-  have c2 : s.magCnt w 2 ≤ 2 := (show wcap 2 = 2 by decide) ▸ hi.magCntLe w 2
-  have c3 : s.magCnt w 3 ≤ 1 := (show wcap 3 = 1 by decide) ▸ hi.magCntLe w 3
-  have c4 : s.magCnt w 4 ≤ 1 := (show wcap 4 = 1 by decide) ▸ hi.magCntLe w 4
-  have c5 : s.magCnt w 5 ≤ 1 := (show wcap 5 = 1 by decide) ▸ hi.magCntLe w 5
-  rw [hb 0] at e5
-  rw [hb 1] at e5
-  rw [hb 2] at e4
-  rw [hb 3] at e3
-  rw [hb 4] at e2
-  rw [hb 5] at e1
-  simp only [bsize] at e1 e2 e3 e4 e5
+  have c0 := hi.magCntLe w 0; have c1 := hi.magCntLe w 1; have c2 := hi.magCntLe w 2
+  have c3 := hi.magCntLe w 3; have c4 := hi.magCntLe w 4; have c5 := hi.magCntLe w 5
+  rw [magBytesW, sumTo_congr hpt]
+  simp only [sumTo_add, hb, bsize]
+  simp [wcap] at c0 c1 c2 c3 c4 c5
   omega
 
 /-- Unmapped regions never come back: a new mapping is always a fresh region id. -/
 theorem unmapped_never_reused {cap W : Nat} {s t : S}
     (hs : Step cap W s t) {i : Nat} (hn : i < s.n) (hu : s.loc i = .unmapped) :
     t.loc i = .unmapped := by
-  have hne : ∀ {x : Loc}, s.loc i = x → x = .unmapped := fun hx => by rw [← hx, hu]
   cases hs with
-  | mmapFail _ => exact hu
-  | mmapFresh a sz _ _ => simp only; rw [upd_other _ _ _ _ (by omega)]; exact hu
-  | popMag w b a j _ hl => simp only; by_cases hj : i = j
-                           · subst hj; cases hne hl
-                           · rw [upd_other _ _ _ _ hj]; exact hu
-  | popGlob b a j _ hl => simp only; by_cases hj : i = j
-                          · subst hj; cases hne hl
-                          · rw [upd_other _ _ _ _ hj]; exact hu
-  | debitAlloc a j hl => simp only; by_cases hj : i = j
-                         · subst hj; cases hne hl
-                         · rw [upd_other _ _ _ _ hj]; exact hu
-  | markSplit a j _ => exact hu
-  | releaseSplit a j _ _ => simp only; by_cases hj : i = j
-                            · subst hj; rw [upd_same]
-                            · rw [upd_other _ _ _ _ hj]; exact hu
-  | freeBypass a j _ _ _ => simp only; by_cases hj : i = j
-                            · subst hj; rw [upd_same]
-                            · rw [upd_other _ _ _ _ hj]; exact hu
-  | freeReserve a j b hl _ _ _ _ => simp only; by_cases hj : i = j
-                                    · subst hj; cases hne hl
-                                    · rw [upd_other _ _ _ _ hj]; exact hu
-  | freeReserveFail a j b _ _ _ _ _ => simp only; by_cases hj : i = j
-                                       · subst hj; rw [upd_same]
-                                       · rw [upd_other _ _ _ _ hj]; exact hu
-  | pushMag a j w b hl _ _ _ => simp only; by_cases hj : i = j
-                                · subst hj; cases hne hl
-                                · rw [upd_other _ _ _ _ hj]; exact hu
-  | pushGlob a j b hl _ => simp only; by_cases hj : i = j
-                           · subst hj; cases hne hl
-                           · rw [upd_other _ _ _ _ hj]; exact hu
-  | trimMag w b j _ _ => simp only; by_cases hj : i = j
-                         · subst hj; rw [upd_same]
-                         · rw [upd_other _ _ _ _ hj]; exact hu
-  | trimGlobPop b j _ hl => simp only; by_cases hj : i = j
-                            · subst hj; cases hne hl
-                            · rw [upd_other _ _ _ _ hj]; exact hu
-  | trimDebit j _ => simp only; by_cases hj : i = j
-                     · subst hj; rw [upd_same]
-                     · rw [upd_other _ _ _ _ hj]; exact hu
-  | beginTeardown _ _ => exact hu
-  | drainMags w _ _ => simp only [drainMagsF]; rw [hu]; rfl
-  | poolDrain _ _ => simp only [poolDrainF]; rw [hu]; rfl
+  | mmapFail _ | markSplit _ _ _ | beginTeardown _ _ => exact hu
+  | mmapFresh a sz _ _ => exact (upd_other _ _ _ _ (by omega)).trans hu
+  | drainMags w _ _ => exact ite_mem (fun l => l = .unmapped) rfl (fun _ => hu)
+  | poolDrain _ _ => exact ite_mem (fun l => l = .unmapped) rfl (fun _ => hu)
+  | _ =>
+    exact upd_mem (fun j (l : Loc) => s.loc j = .unmapped -> l = .unmapped)
+      (fun h => by first | rfl | simp_all) (fun _ _ h => h) i hu
 
 /-- A point-updated location that differs from the old one was the updated index. -/
 theorem upd_src {α : Type} {f : Nat → α} {j i : Nat} {v x : α} (h : upd f j v i = x)
@@ -1238,33 +956,31 @@ theorem upd_src {α : Type} {f : Nat → α} {j i : Nat} {v x : α} (h : upd f j
   · exact ⟨by assumption, h⟩
   · exact absurd h hne
 
+private theorem ite_src {c : Bool} {l x : Loc} (h : (if c = true then Loc.unmapped else l) = x)
+    (hx : Not (Loc.unmapped = x)) : l = x := by
+  split at h
+  . exact absurd h hx
+  . exact h
+
+private theorem upd_idx {f : Nat -> Loc} {j i : Nat} {v x : Loc} (hl : f i = x)
+    (ht : Not (upd f j v i = x)) : i = j /\ upd f j v i = v := by
+  by_cases h : i = j
+  . subst h; exact And.intro rfl (upd_same _ _ _)
+  . exact absurd ((upd_other _ _ _ _ h).trans hl) ht
+
 /-- Allocation sources: an actor gains a region only from its own popped pool slab (after the
     debit) or a fresh mapping, never from another actor, a magazine or a bucket directly. -/
 theorem alloc_source {cap W : Nat} {s t : S} (hs : Step cap W s t) {i a : Nat}
     (ht : t.loc i = .actor a) (hne : s.loc i ≠ .actor a) :
     s.loc i = .popped a ∨ i = s.n := by
   cases hs with
-  | mmapFail _ => exact absurd ht hne
-  | mmapFresh a' sz _ _ =>
-    simp only at ht
-    by_cases hj : i = s.n
-    · exact Or.inr hj
-    · rw [upd_other _ _ _ _ hj] at ht; exact absurd ht hne
+  | mmapFail _ | markSplit _ _ _ | beginTeardown _ _ => exact absurd ht hne
+  | mmapFresh a' sz _ _ => exact Or.inr (upd_src (f := s.loc) ht hne).1
   | debitAlloc a' j hl =>
-    simp only at ht
-    by_cases hj : i = j
-    · subst hj; rw [upd_same] at ht; cases ht; exact Or.inl hl
-    · rw [upd_other _ _ _ _ hj] at ht; exact absurd ht hne
-  | markSplit _ _ _ => exact absurd ht hne
-  | beginTeardown _ _ => exact absurd ht hne
-  | drainMags w _ _ =>
-    simp only [drainMagsF] at ht; split at ht
-    · cases ht
-    · exact absurd ht hne
-  | poolDrain _ _ =>
-    simp only [poolDrainF] at ht; split at ht
-    · cases ht
-    · exact absurd ht hne
+    have h := upd_src (f := s.loc) ht hne
+    cases h.2; rw [h.1]; exact Or.inl hl
+  | drainMags w _ _ => exact absurd (ite_src ht nofun) hne
+  | poolDrain _ _ => exact absurd (ite_src ht nofun) hne
   | _ => exact absurd (upd_src (f := s.loc) ht hne).2 (by intro h; cases h)
 
 /-- A popped slab came out of a magazine or a global bucket (never from an actor). -/
@@ -1272,32 +988,12 @@ theorem popped_source {cap W : Nat} {s t : S} (hs : Step cap W s t) {i a : Nat}
     (ht : t.loc i = .popped a) (hne : s.loc i ≠ .popped a) :
     (∃ w b, s.loc i = .mag w b) ∨ (∃ b, s.loc i = .glob b) := by
   cases hs with
-  | mmapFail _ => exact absurd ht hne
-  | mmapFresh a' sz _ _ =>
-    simp only at ht
-    by_cases hj : i = s.n
-    · subst hj; rw [upd_same] at ht; cases ht
-    · rw [upd_other _ _ _ _ hj] at ht; exact absurd ht hne
+  | mmapFail _ | markSplit _ _ _ | beginTeardown _ _ => exact absurd ht hne
   | popMag w b a' j _ hl =>
-    simp only at ht
-    by_cases hj : i = j
-    · subst hj; exact Or.inl ⟨w, b, hl⟩
-    · rw [upd_other _ _ _ _ hj] at ht; exact absurd ht hne
-  | popGlob b a' j _ hl =>
-    simp only at ht
-    by_cases hj : i = j
-    · subst hj; exact Or.inr ⟨b, hl⟩
-    · rw [upd_other _ _ _ _ hj] at ht; exact absurd ht hne
-  | markSplit _ _ _ => exact absurd ht hne
-  | beginTeardown _ _ => exact absurd ht hne
-  | drainMags w _ _ =>
-    simp only [drainMagsF] at ht; split at ht
-    · cases ht
-    · exact absurd ht hne
-  | poolDrain _ _ =>
-    simp only [poolDrainF] at ht; split at ht
-    · cases ht
-    · exact absurd ht hne
+    rw [(upd_src (f := s.loc) ht hne).1]; exact Or.inl (Exists.intro w (Exists.intro b hl))
+  | popGlob b a' j _ hl => rw [(upd_src (f := s.loc) ht hne).1]; exact Or.inr (Exists.intro b hl)
+  | drainMags w _ _ => exact absurd (ite_src ht nofun) hne
+  | poolDrain _ _ => exact absurd (ite_src ht nofun) hne
   | _ => exact absurd (upd_src (f := s.loc) ht hne).2 (by intro h; cases h)
 
 /-- The free path starts only from the owning actor: a region enters `reserved a` only from
@@ -1305,27 +1001,12 @@ theorem popped_source {cap W : Nat} {s t : S} (hs : Step cap W s t) {i a : Nat}
 theorem no_double_free {cap W : Nat} {s t : S} (hs : Step cap W s t) {i a : Nat}
     (ht : t.loc i = .reserved a) (hne : s.loc i ≠ .reserved a) : s.loc i = .actor a := by
   cases hs with
-  | mmapFail _ => exact absurd ht hne
-  | mmapFresh a' sz _ _ =>
-    simp only at ht
-    by_cases hj : i = s.n
-    · subst hj; rw [upd_same] at ht; cases ht
-    · rw [upd_other _ _ _ _ hj] at ht; exact absurd ht hne
+  | mmapFail _ | markSplit _ _ _ | beginTeardown _ _ => exact absurd ht hne
   | freeReserve a' j b hl _ _ _ _ =>
-    simp only at ht
-    by_cases hj : i = j
-    · subst hj; rw [upd_same] at ht; cases ht; exact hl
-    · rw [upd_other _ _ _ _ hj] at ht; exact absurd ht hne
-  | markSplit _ _ _ => exact absurd ht hne
-  | beginTeardown _ _ => exact absurd ht hne
-  | drainMags w _ _ =>
-    simp only [drainMagsF] at ht; split at ht
-    · cases ht
-    · exact absurd ht hne
-  | poolDrain _ _ =>
-    simp only [poolDrainF] at ht; split at ht
-    · cases ht
-    · exact absurd ht hne
+    have h := upd_src (f := s.loc) ht hne
+    cases h.2; rw [h.1]; exact hl
+  | drainMags w _ _ => exact absurd (ite_src ht nofun) hne
+  | poolDrain _ _ => exact absurd (ite_src ht nofun) hne
   | _ => exact absurd (upd_src (f := s.loc) ht hne).2 (by intro h; cases h)
 
 /-- Split-VMA release: when an actor's split old generation leaves the actor it is unmapped
@@ -1334,78 +1015,15 @@ theorem split_release_unmaps {cap W : Nat} {s t : S} (h : Reachable cap W s) (hs
     (hl : s.loc i = .actor a) (hsp : s.split i = true) (ht : t.loc i ≠ .actor a) :
     t.loc i = .unmapped := by
   cases hs with
-  | mmapFail _ => exact absurd hl ht
-  | mmapFresh a' sz htd _ =>
-    exfalso; apply ht; simp only
-    by_cases hj : i = s.n
-    · subst hj; rw [(reachable_inv h).fresh _ (Nat.le_refl _)] at hl; cases hl
-    · rw [upd_other _ _ _ _ hj]; exact hl
-  | debitAlloc a' j hl' =>
-    exfalso; apply ht; simp only
-    by_cases hj : i = j
-    · subst hj; rw [hl] at hl'; cases hl'
-    · rw [upd_other _ _ _ _ hj]; exact hl
-  | popMag w b a' j _ hl' =>
-    exfalso; apply ht; simp only
-    by_cases hj : i = j
-    · subst hj; rw [hl] at hl'; cases hl'
-    · rw [upd_other _ _ _ _ hj]; exact hl
-  | popGlob b a' j _ hl' =>
-    exfalso; apply ht; simp only
-    by_cases hj : i = j
-    · subst hj; rw [hl] at hl'; cases hl'
-    · rw [upd_other _ _ _ _ hj]; exact hl
-  | markSplit _ _ _ => exact absurd hl ht
-  | releaseSplit a' j _ _ =>
-    simp only at ht ⊢
-    by_cases hj : i = j
-    · subst hj; rw [upd_same]
-    · rw [upd_other _ _ _ _ hj] at ht; exact absurd hl ht
-  | freeBypass a' j hl' hsp' _ =>
-    simp only at ht ⊢
-    by_cases hj : i = j
-    · subst hj; rw [upd_same]
-    · rw [upd_other _ _ _ _ hj] at ht; exact absurd hl ht
-  | freeReserve a' j b hl' hsp' _ _ _ =>
-    simp only at ht ⊢
-    by_cases hj : i = j
-    · subst hj; rw [hsp] at hsp'; cases hsp'
-    · rw [upd_other _ _ _ _ hj] at ht; exact absurd hl ht
-  | freeReserveFail a' j b _ _ _ _ _ =>
-    simp only at ht ⊢
-    by_cases hj : i = j
-    · subst hj; rw [upd_same]
-    · rw [upd_other _ _ _ _ hj] at ht; exact absurd hl ht
-  | pushMag a' j w b hl' _ _ _ =>
-    exfalso; apply ht; simp only
-    by_cases hj : i = j
-    · subst hj; rw [hl] at hl'; cases hl'
-    · rw [upd_other _ _ _ _ hj]; exact hl
-  | pushGlob a' j b hl' _ =>
-    exfalso; apply ht; simp only
-    by_cases hj : i = j
-    · subst hj; rw [hl] at hl'; cases hl'
-    · rw [upd_other _ _ _ _ hj]; exact hl
-  | trimMag w b j _ hl' =>
-    exfalso; apply ht; simp only
-    by_cases hj : i = j
-    · subst hj; rw [hl] at hl'; cases hl'
-    · rw [upd_other _ _ _ _ hj]; exact hl
-  | trimGlobPop b j _ hl' =>
-    exfalso; apply ht; simp only
-    by_cases hj : i = j
-    · subst hj; rw [hl] at hl'; cases hl'
-    · rw [upd_other _ _ _ _ hj]; exact hl
-  | trimDebit j hl' =>
-    exfalso; apply ht; simp only
-    by_cases hj : i = j
-    · subst hj; rw [hl] at hl'; cases hl'
-    · rw [upd_other _ _ _ _ hj]; exact hl
-  | beginTeardown _ _ => exact absurd hl ht
-  | drainMags w _ _ =>
-    exfalso; apply ht; simp only [drainMagsF]; rw [hl]; rfl
-  | poolDrain _ _ =>
-    exfalso; apply ht; simp only [poolDrainF]; rw [hl]; rfl
+  | mmapFail _ | markSplit _ _ _ | beginTeardown _ _ => exact absurd hl ht
+  | mmapFresh a' sz _ _ =>
+    have e := (upd_idx (f := s.loc) hl ht).1
+    subst e; rw [(reachable_inv h).fresh _ (Nat.le_refl _)] at hl; cases hl
+  | drainMags w _ _ => exact absurd (by simp only [drainMagsF]; rw [hl]; rfl) ht
+  | poolDrain _ _ => exact absurd (by simp only [poolDrainF]; rw [hl]; rfl) ht
+  | _ =>
+    have h2 := upd_idx (f := s.loc) hl ht
+    exact h2.2.trans (by first | rfl | (have e := h2.1; subst e; simp_all))
 
 /-! `--acr --lib` 0-byte teardown. -/
 
@@ -1427,17 +1045,15 @@ theorem drainAll_reachable {cap W : Nat} {s : S} (h : Reachable cap W s) (htd : 
   induction k with
   | zero => exact ⟨h, fun _ _ _ _ => Nat.zero_le _⟩
   | succ m ih =>
-    obtain ⟨hr, hm⟩ := ih
     have hf := drainAll_flags s m
-    refine ⟨Reachable.step hr (Step.drainMags _ m (by rw [hf.1]; exact htd) (by rw [hf.2.1]; exact hdr)), ?_⟩
-    intro i w b hl
+    refine And.intro (Reachable.step ih.1 (Step.drainMags _ m (hf.1.trans htd) (hf.2.1.trans hdr)))
+      (fun i w b hl => ?_)
     simp only [drainAll, drainMagsF] at hl
     split at hl
-    · cases hl
-    · rename_i hnm
-      have := hm i w b hl
-      have hwm : w ≠ m := by
-        intro hw; subst hw; rw [hl] at hnm; simp [Loc.isMagOf] at hnm
+    . cases hl
+    . rename_i hnm
+      have := ih.2 i w b hl
+      have hwm : Not (w = m) := fun hw => by subst hw; rw [hl] at hnm; simp [Loc.isMagOf] at hnm
       omega
 
 /-- After `rt_acr_old_pool_drain` with every magazine already drained, the pool holds zero bytes
@@ -1467,16 +1083,12 @@ theorem lib_teardown_zero {cap W : Nat} {s : S} (h : Reachable cap W s) (htd : s
   obtain ⟨hr, hm⟩ := drainAll_reachable h htd hdr W
   have hf := drainAll_flags s W
   have hr2 : Reachable cap W (poolDrainF (drainAll s W)) :=
-    Reachable.step hr (Step.poolDrain _ (by rw [hf.1]; exact htd) (by rw [hf.2.1]; exact hdr))
-  have hmag : ∀ i w b, (poolDrainF (drainAll s W)).loc i ≠ .mag w b := by
-    intro i w b hl
-    simp only [poolDrainF] at hl
-    split at hl
-    · cases hl
-    · have := hm i w b hl
-      have := ((reachable_inv hr).magOk i w b hl).2
-      omega
-  have := teardown_zero_bytes hr2 rfl hmag
+    Reachable.step hr (Step.poolDrain _ (hf.1.trans htd) (hf.2.1.trans hdr))
+  have := teardown_zero_bytes hr2 rfl (fun i w b hl => by
+    have h2 := ite_src hl nofun
+    have := hm i w b h2
+    have := ((reachable_inv hr).magOk i w b h2).2
+    omega)
   exact ⟨hr2, this.1, this.2.1⟩
 
 /-! Non-vacuity witness and negative controls (cap 64 MiB, one worker). -/

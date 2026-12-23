@@ -1,34 +1,35 @@
-# AlienOS App API Technical Internals & Service ABI (`os_sys` / `os_service`)
+<a id="alienos-app-api-technical-internals--service-abi-os_sys--os_service"></a>
+# AlienOS App API Technical Internals & Service ABI (`os.sys` / `os.service`)
 
 > **Looking for the developer App API (`os`), Linear IPC, VFS, Sample Apps, and AlienMVC guide?** Start with the **[AlienOS App API Guide](os.md)** (plus **[Desktop Guide](os-desktop.md)** and **[Wireless Guide](os-wireless.md)**).
 
-This technical appendix holds the low-level module layout, `os_sys` ABI conventions, `framed_ro` retention rules, stateful `os_service` binary ABI, host adapter/driver plumbing, file plan, and open risks extracted verbatim from [`docs/os.md`](os.md).
+This technical appendix holds the low-level module layout, `os.sys` ABI conventions, `framed_ro` retention rules, stateful `os.service` binary ABI, host adapter/driver plumbing, file plan, and open risks extracted verbatim from [`docs/os.md`](os.md).
 
 ---
 
 ## 2. Module Architecture
 
-- **[`lib/os_sys.aln`](../lib/os_sys.aln)** *(Tier 2 · caps `none`)*:
+- **[`lib/os/sys.aln`](../lib/os/sys.aln)** *(Tier 2, caps `none`)*:
   - Rights, error codes, 52-bit counters, `Principal`, `OsDriver`, typed wrappers for the 15 syscalls and service calls, and `os-trap` immutability enforcement on failed traps.
   - Zero-cons `os-vec-push` backed by builtin `vec-push` (single allocation and block copy).
-- **[`lib/os.aln`](../lib/os.aln)** *(Tier 1 · caps `none`)*:
+- **[`lib/os.aln`](../lib/os.aln)** *(Tier 1, caps `none`)*:
   - Handles, `AppCtx`, `OsProg` programs, request constructors, sequencing macros, and role-intersecting launchers (`os-launch` / `os-launch-for`).
   - Scheduler `os-run` with O(1)-amortized effect and console accumulation.
-- **[`lib/os_vfs.aln`](../lib/os_vfs.aln)** *(driver · caps `none`)*:
+- **[`lib/os/vfs.aln`](../lib/os/vfs.aln)** *(driver, caps `none`)*:
   - Single-pass strict canonicalizer (`segs-ok-p`), segment-exact scopes, immutable prefixes, order-independent manifest loader (`init-files`), fused 12-guard CAS writes, quotas, and list-only root.
   - Single-pass segment scanning, ancestor-skip bounds, and affine map builds run [`bench/alien_os/vfs.aln`](../bench/alien_os/vfs.aln) (50 manifest boots + 1,500 CAS rewrites, digests `38400 2269`) in **1.138 ms** native `-O2` and **23.573 ms** on Node WASI.
-- **[`lib/os_ref.aln`](../lib/os_ref.aln), [`lib/os_ref_index.aln`](../lib/os_ref_index.aln), [`lib/os_ref_ipc.aln`](../lib/os_ref_ipc.aln), [`lib/os_ref_life.aln`](../lib/os_ref_life.aln)** *(driver · caps `none`)*:
+- **[`lib/os/ref.aln`](../lib/os/ref.aln), [`lib/os/ref_index.aln`](../lib/os/ref_index.aln), [`lib/os/ref_ipc.aln`](../lib/os/ref_ipc.aln), [`lib/os/ref_life.aln`](../lib/os/ref_life.aln)** *(driver, caps `none`)*:
   - Reference microkernel: manifest boot, principals, slots, unified capability index (`ci/slot-valid-p`), one-shot caps, shifted 64-entry audit ring (`ref-audit` via `vec-tail`/`vec-push`), and first-byte op-family trap dispatch.
   - Affine vector IPC queues with single-pass sorted `evq-merge`, direct and staged IPC with sequence reservation and ceiling quarantine, frame tombstones, per-domain frame quota, per-sender reservation cap, effect-free recovery hydration, `framed_ro`, effects, and launcher.
   - The 100-cycle crash, reclaim, and rehydration simulator in [`bench/alien_os/results/results.json`](../bench/alien_os/results/results.json) runs in **0.724 ms** native and **7.416 ms** on Wasm32.
-- **[`lib/os_service.aln`](../lib/os_service.aln)** *(service · caps `none`)*: Pure stateful dispatcher behind `os_k_boot` / `os_k_exec` / `os_k_read`, paginated snapshots.
-- **[`lib/os_host.aln`](../lib/os_host.aln)** *(adapter · caps `!fs-ro !fs !try`)*: Loads a scoped host directory into the reference kernel, runs an app, commits its VFS writes back.
-- **[`examples/alien_os/os_app_driver.aln`](../examples/alien_os/os_app_driver.aln)** *(driver · caps `none`)*: Trap binding for the AlienOS Layer-1 demo kernel (`os_kernel.aln`) and its launcher.
-- **[`examples/alien_os/os_apps.aln`](../examples/alien_os/os_apps.aln)** *(apps · caps `none`)*: `app-cat`, `app-pipe`, `app-monitor`, importing only `os` and `str`.
+- **[`lib/os/service.aln`](../lib/os/service.aln)** *(service, caps `none`)*: Pure stateful dispatcher behind `os_k_boot` / `os_k_exec` / `os_k_read`, paginated snapshots.
+- **[`lib/os/host.aln`](../lib/os/host.aln)** *(adapter, caps `!fs-ro !fs !try`)*: Loads a scoped host directory into the reference kernel, runs an app, commits its VFS writes back.
+- **[`examples/alien_os/os_app_driver.aln`](../examples/alien_os/os_app_driver.aln)** *(driver, caps `none`)*: Trap binding for the AlienOS Layer-1 demo kernel (`os_kernel.aln`) and its launcher.
+- **[`examples/alien_os/os_apps.aln`](../examples/alien_os/os_apps.aln)** *(apps, caps `none`)*: `app-cat`, `app-pipe`, `app-monitor`, importing only `os` and `str`.
 
-Dependencies (acyclic): `os_sys <- os <- apps`; `os_sys <- os_vfs <- os_ref <- os_ref_ipc <- os_ref_life`; `os_ref* <- os_service`; `os_ref* + os <- os_host`; `os_kernel + os_sys + os <- os_app_driver`.
+Dependencies (acyclic): `os.sys <- os <- apps`; `os.sys <- os.vfs <- os.ref <- os.ref_ipc <- os.ref_life`; `os.ref* <- os.service`; `os.ref* + os <- os.host`; `os_kernel + os.sys + os <- os_app_driver`.
 
-The reference kernel keeps a private [capability index](../lib/os_ref_index.aln) on live state:
+The reference kernel keeps a private [capability index](../lib/os/ref_index.aln) on live state:
 
 - Derive quota checks, durable receive lookups, and selection of the oldest invalid unreserved slot no longer sort or scan the capability table, and `ref-slot-valid-p` delegates directly to `ci/slot-valid-p` so validity scans avoid allocating error strings.
 - Revocation visits the affected slots and their descendants, and changing eviction eligibility can walk the ordered queue (at most 512 slots).
@@ -37,7 +38,8 @@ The reference kernel keeps a private [capability index](../lib/os_ref_index.aln)
 
 ---
 
-## 3. Common Conventions (`os_sys`)
+<a id="3-common-conventions-os_sys"></a>
+## 3. Common Conventions (`os.sys`)
 
 ### 3.1 Rights
 
@@ -143,11 +145,12 @@ Per-principal shares of the shared tables, so no single domain can deny service 
 
 ### 9.4 Conformance Profiles
 
-`OsDriver.profile` bits: `1` core Tier 1, `2` generations, prefixes and one-shot caps, `4` lifecycle state machine, `8` staged IPC, `16` CAS VFS with mounts and quotas, `32` `framed_ro`, `64` effects. `os_ref` and the host adapter implement `127`. The demo driver implements `1` (section 11.2).
+`OsDriver.profile` bits: `1` core Tier 1, `2` generations, prefixes and one-shot caps, `4` lifecycle state machine, `8` staged IPC, `16` CAS VFS with mounts and quotas, `32` `framed_ro`, `64` effects. `os.ref` and the host adapter implement `127`. The demo driver implements `1` (section 11.2).
 
 ---
 
-## 10. Stateful Kernel-Service ABI (`os_service`)
+<a id="10-stateful-kernel-service-abi-os_service"></a>
+## 10. Stateful Kernel-Service ABI (`os.service`)
 
 ### 10.1 Pure Dispatcher
 
@@ -170,7 +173,7 @@ Per-principal shares of the shared tables, so no single domain can deny service 
   - `boot_id` (`1 .. 2^52 - 1`) comes from the broker's persisted monotonic counter, so every boot and reboot uses a strictly larger id; `man_len == 0` selects the default topology.
   - Response `{ok, boot_id, principals: {dom: {boot_id, dom, gen}}, effects}`; returns length or `-1 - len` when `out_cap` is too small.
   - Re-calling with byte-identical inputs before any accepted request returns the stored response (resize retry); any other call after boot returns `-6` (already booted). Restarting uses the `reboot` op.
-- **Broker obligations** (normative, modelled by `os-broker-*` in `os_service` and tested):
+- **Broker obligations** (normative, modelled by `os-broker-*` in `os.service` and tested):
   - Authenticates each client endpoint (for example one Worker port per domain) and binds it to one principal, replacing any client-supplied principal.
   - Allocates `req_id` from one global monotonic counter (never accepting a client-supplied id), forwards response reads only to the endpoint recorded for that `req_id`, and refreshes principals only from boot, reboot, or `domain_finish_respawn` responses.
 - **`os_k_exec(req_ptr, req_len) -> i64`**:
@@ -227,7 +230,7 @@ The manifest is parsed with `json/parse-unique` (duplicate keys rejected), and n
 
 ### 11.1 Reference Driver
 
-`(os-ref-driver)` wraps `os_ref`. `(os-ref-launch kst grants)` derives fresh attenuated slots for each role from operator-held or named parent slots, records them as the role's bag, and returns `#(kst' launch)`.
+`(os-ref-driver)` wraps `os.ref`. `(os-ref-launch kst grants)` derives fresh attenuated slots for each role from operator-held or named parent slots, records them as the role's bag, and returns `#(kst' launch)`.
 
 ### 11.2 AlienOS Layer-1 Demo Driver
 
@@ -244,9 +247,9 @@ The manifest is parsed with `json/parse-unique` (duplicate keys rejected), and n
   - Staged IPC, one-shot derive, derive with a non-`/` prefix, `mem_unmap`, `ipc_release_frame`, `dma_alloc_pinned`, `irq_*`, `domain_spawn`, `latch_ro`, and lifecycle service calls except `domain_kill` (mapped to `os-crash-domain`, which restarts immediately).
   - `dom_info` is served from the demo domain table for an API-level `InspectCap`.
 - **Launch & limits**:
-  - Demo-driver launches run `main` in `shell` with loader-derived slots (`root` from `c1`, `tx` from `c7`), while `app-pipe`'s worker runs in `ramfs` on its `V` slot `c4`. `aod-launch-rows` returns `nil` on empty role lists, and `os_app_driver.aln` + `os_apps.aln` are exercised directly by `examples/alien_os/test_os_apps.aln` (`os_shell.aln` runs compact built-in capability-checked equivalents directly over `os_kernel` + `os_vfs` to keep `alien_os.wasm` lean).
+  - Demo-driver launches run `main` in `shell` with loader-derived slots (`root` from `c1`, `tx` from `c7`), while `app-pipe`'s worker runs in `ramfs` on its `V` slot `c4`. `aod-launch-rows` returns `nil` on empty role lists, and `os_app_driver.aln` + `os_apps.aln` are exercised directly by `examples/alien_os/test_os_apps.aln` (`os_shell.aln` runs compact built-in capability-checked equivalents directly over `os_kernel` + `os.vfs` to keep `alien_os.wasm` lean).
   - Multi-page `mem_alloc_pages` checks every `os-frame-alloc` call so crossing the 9-digit snapshot ID ceiling (`< 10^9`) rolls back atomically; `map-err` passes canonical Tier 2 error codes verbatim.
-  - `os_kernel.aln` enforces 9-digit snapshot ID ceilings on caps, frames, and crashes, `0..255` rights masks, 1..64 B labels, 4,096 B payloads, UTF-8-safe 256 B audit truncation (`utf8-safe-cut`), and `os_vfs`-backed RamFS paths and quotas (64 KiB file, 256 files, 512 KiB total).
+  - `os_kernel.aln` enforces 9-digit snapshot ID ceilings on caps, frames, and crashes, `0..255` rights masks, 1..64 B labels, 4,096 B payloads, UTF-8-safe 256 B audit truncation (`utf8-safe-cut`), and `os.vfs`-backed RamFS paths and quotas (64 KiB file, 256 files, 512 KiB total).
   - The registry keeps every other slot unreachable from the app, and every state stays a valid `os_wasm.aln` snapshot.
   - Disclosed limits: the demo IPC log keeps 20 entries (at most the last 20 moves are receivable), and demo frames allocate without eviction up to the 9-digit snapshot ID ceiling.
 
@@ -270,7 +273,7 @@ Unreadable files are skipped and reported, never fatal. Returns `#(exit-code con
 
 ### 11.4 Shell, Wasm and Web
 
-- `examples/alien_os/os_shell.aln` adds `apps` and `run <app> [args]`, executing compact built-in capability-checked `app-cat`, `app-pipe`, and `app-monitor` apps directly over `os_kernel` + `os_vfs` with loader-derived capabilities (while `os_apps.aln` + `os_app_driver.aln` remain the full Tier 1 App SDK conformance driver tested in `test_os_apps.aln`).
+- `examples/alien_os/os_shell.aln` adds `apps` and `run <app> [args]`, executing compact built-in capability-checked `app-cat`, `app-pipe`, and `app-monitor` apps directly over `os_kernel` + `os.vfs` with loader-derived capabilities (while `os_apps.aln` + `os_app_driver.aln` remain the full Tier 1 App SDK conformance driver tested in `test_os_apps.aln`).
   - Also adds `(os-exec-cmd-fx st line) -> #(st output effects)`, returning structured effects for every command (`crash` -> `crash_domain`, `write` -> `vfs_write`, `reset` -> `reboot`, `run` forwards app effects). `os-exec-cmd` is unchanged.
 - `os_wasm.aln` keeps its JSON snapshot ABI (`run` executes inside `os_step_json`), rejects null output pointers with nonzero capacity (`-1`), preserves zero-capacity (`out-cap == 0`) size probes, and maintains 0-import determinism.
 - The browser demo includes an "SDK Apps" scenario button, and `test_os_wasm.aln` runs all three apps inside compiled Wasm. `tests/os/os_wasm_live_test.aln` runs 60 stateful iterations (up to 80 if needed) with reset-survival verification above the `>= 60,000` forced-GC stress floor.
@@ -281,9 +284,9 @@ Unreadable files are skipped and reported, never fatal. Returns `#(exit-code con
 
 ## 13. File Plan & Verification
 
-- **`lib/os_sys.aln`, `lib/os.aln`, `lib/os_vfs.aln`:** ~250, ~700, ~250
-- **`lib/os_ref.aln`, `os_ref_index.aln`, `os_ref_ipc.aln`, `os_ref_life.aln`:** ~700, ~350, ~500, ~500
-- **`lib/os_service.aln`, `lib/os_host.aln`:** ~450, ~250
+- **`lib/os/sys.aln`, `lib/os.aln`, `lib/os/vfs.aln`:** ~250, ~700, ~250
+- **`lib/os/ref.aln`, `os/ref_index.aln`, `os/ref_ipc.aln`, `os/ref_life.aln`:** ~700, ~350, ~500, ~500
+- **`lib/os/service.aln`, `lib/os/host.aln`:** ~450, ~250
 - **`examples/alien_os/os_app_driver.aln`, `os_apps.aln`:** ~450, ~200
 - **`tests/os/os_app_api_test.aln`:** ~700
 
@@ -307,7 +310,7 @@ Verification gates:
 ## 14. Risks & Open Work
 
 - **Forged handles:** Scheduler registry rejects unissued handles; driver re-checks owner and validity. Tested.
-- **Demo kernel lacks generations per slot, prefixes, CAS and staged IPC:** Profile `1` with `ERR_NOSYS`; full semantics on `os_ref` and the host adapter.
+- **Demo kernel lacks generations per slot, prefixes, CAS and staged IPC:** Profile `1` with `ERR_NOSYS`; full semantics on `os.ref` and the host adapter.
 - **Live stateful Wasm:** Kernel compartment (section 10.3); runtime cell is follow-up work.
 - **Host commit races:** Advisory, re-resolved per file, documented like `fs_safe`.
 - **Snapshot growth:** Bounded retention and `< 8 KiB` cursor pages.

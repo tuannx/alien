@@ -10,7 +10,7 @@ function percentile(arr, p) {
   return s[Math.min(s.length - 1, Math.floor((s.length - 1) * p))];
 }
 
-// Exact 95-entry 5x8->8x16 glyph bitmap table from lib/os_ui_font.aln (ASCII 0x20..0x7e).
+// Exact 95-entry 5x8->8x16 glyph bitmap table from lib/os/ui_font.aln (ASCII 0x20..0x7e).
 const FONT_RAW = [
   0, 141872464000, 354334801920, 377229770048, 154231044224,
   887049440352, 432068479392, 141733920768, 73291534400, 279242150144,
@@ -65,7 +65,7 @@ function fnvDigest52(buf) {
   return Number(h);
 }
 
-// Exact 29-argument Root 6 predicate matching lib/os_ui_access.aln (os-ui-commit-allowed-core).
+// Exact 29-argument Root 6 predicate matching lib/os/ui_access.aln (os-ui-commit-allowed-core).
 // Note: Alien and C11 fold 52-bit IDs/timestamps via 64-bit bitwise OR/XOR, whereas JS bitwise ops
 // truncate to 32-bit signed integers (which would corrupt 52-bit values) and BigInt folding adds
 // heap/boxing overhead. So JS uses fast early-exit 53-bit IEEE-754 range checks with the same

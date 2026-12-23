@@ -196,7 +196,7 @@ Every new buffer, table, descriptor, and setup loop is charged in closed form wi
 ### 5.2 Wasm32 Linear-Memory FFI Bounds Hardening (`src/xa_air_rt_pal_ffi.aln`)
 
 - Zero Wasm traps and zero partial writes on OOB foreign pointers for H4 and the four hardened byte/pointer ops `ffi-ptr-add`, `ffi-read-bytes`, `ffi-write-bytes`, `ffi-read-cstr` (fixed-width scalar ops such as `ffi-read-i32` are outside H4 and unmodified):
-  - [`rt_ffi_ptr_add_raw`](../../../src/xa_air_rt_pal_ffi.aln#L69): `(impl (wasm32 ...))` guard with [`rt_wasm_memory_size`](../../../src/xa_be_wasm.aln#L1118) (`top = (shl (call "rt_wasm_memory_size") 16)`), rejecting `(u> p top)`, `(and (>= off 0) (u> off (- top p)))`, or `(and (< off 0) (u> (- 0 off) p))` via `rt_ffi_trap_msg (data "rt_d_ffi_oob")` (catchable, never a trap).
+  - [`rt_ffi_ptr_add_raw`](../../../src/xa_air_rt_pal_ffi.aln#L69): `(impl (wasm32 ...))` guard with [`rt_wasm_memory_size`](../../../src/xa_be_wasm.aln#L1165) (`top = (shl (call "rt_wasm_memory_size") 16)`), rejecting `(u> p top)`, `(and (>= off 0) (u> off (- top p)))`, or `(and (< off 0) (u> (- 0 off) p))` via `rt_ffi_trap_msg (data "rt_d_ffi_oob")` (catchable, never a trap).
   - `rt_ffi_ptr_add`: under `(impl (wasm32 ...))` **bypass the inline positive-fixnum fast path** (lines 292-305) so EVERY Wasm32 `ffi-ptr-add` validates `[p, p + off] <= memory.size * 65536` via `rt_ffi_ptr_add_raw`.
   - `rt_ffi_write_bytes`: under `(impl (wasm32 ...))` route to `rt_ffi_write_bytes_slow`, so `rt_ffi_ptr_add_raw p n` validates `[p, p + n) <= top` before `memcpy`.
   - `rt_ffi_read_cstr`: under `(impl (wasm32 ...))` validate `0 < p <= top` and each `addr < top` before `(load i8 (i64->ptr addr) 0)` (catchable `rt_d_ffi_oob` when a non-NUL byte hits `top - 1`).

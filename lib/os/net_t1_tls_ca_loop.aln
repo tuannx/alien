@@ -1,0 +1,343 @@
+;;; lib/os/net_t1_tls_ca_loop.aln -- Opt-in T1-TLS-CA executor loop (Roughtime UDP-2002 + os.time CA gate).
+;;;
+;;; Effectful (!io) opt-in T1-TLS-CA executor extending os.net_t1_tls_loop with os.net_timed
+;;; Roughtime UDP port-2002 on-link ZONE-LAN liveness and holdover-checked os.time whole-interval
+;;; certificate validation across every cert in the chain (trust_ok == 3). Enforces the
+;;; 174,576 B <= 196,608 B (192 KiB) logical static buffer envelope and reports all 4 honest
+;;; qualification metrics (Section 4.2). PIN-only T1-TLS NEVER imports this module.
+;;; Specification: docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Sections 1.1, 4.1, 4.2, 9.1.
+
+(module os.net_t1_tls_ca_loop
+  (export
+    ;; T1-TLS-CA static buffer envelope & qualification constants (Section 4.2)
+    T1-TLS-CA-ENVELOPE-CAP-BYTES T1-TLS-CA-BASE-BYTES
+    T1-TLS-CA-ROUGHTIME-BYTES T1-TLS-CA-TRUST-STORE-BYTES T1-TLS-CA-X509-WORKSPACE-BYTES
+    T1-TLS-CA-LOGICAL-TOTAL-BYTES T1-TLS-CA-SPARE-BYTES
+    T1-TLS-CA-STEADY-HEAP-LIMIT-BYTES T1-TLS-CA-GC-OVERLAP-LIMIT-BYTES
+    T1-TLS-CA-ROUGHTIME-PORT T1-TLS-CA-MIN-TIME-QUALITY T1-TLS-CA-MAX-TRUST-ROOTS
+    ;; Structs
+    T1TlsCaStaticBufs make-t1tlscastaticbufs t1tlscastaticbufs-p
+    t1tlscastaticbufs-base t1tlscastaticbufs-roughtime
+    t1tlscastaticbufs-trust-store t1tlscastaticbufs-x509-work
+    T1TlsCaQualMetrics make-t1tlscaqualmetrics t1tlscaqualmetrics-p
+    t1tlscaqualmetrics-logical-static-bytes t1tlscaqualmetrics-host-gc-smaps-bytes
+    t1tlscaqualmetrics-process-rss-bytes t1tlscaqualmetrics-bare-metal-qualified
+    T1TlsCaLoopState make-t1tlscaloopstate t1tlscaloopstate-p
+    t1tlscaloopstate-live t1tlscaloopstate-bufs t1tlscaloopstate-time-broker
+    t1tlscaloopstate-relay-ip t1tlscaloopstate-relay-zone t1tlscaloopstate-production-mode
+    ;; Buffer envelope, Roughtime relay, holdover-checked interval & cert-chain validation
+    t1-tls-ca-static-bufs-new t1-tls-ca-envelope-valid-p
+    t1-tls-ca-roughtime-relay-ok-p t1-tls-ca-apply-roughtime-replies
+    t1-tls-ca-query-fresh-interval t1-tls-ca-verify-cert-chain
+    ;; Boot, live peer exchange & 4-metric qualification report
+    t1-tls-ca-boot-production t1-tls-ca-run-peer-exchange t1-tls-ca-measure-metrics)
+
+  (import os.net_abi :as abi)
+  (import os.net_profiles :as prof)
+  (import os.net_core_state :as cs)
+  (import os.net_core_v2 :as corev2)
+  (import os.net_core_pipe :as pipe)
+  (import os.net_tcp :as tcp)
+  (import os.net_tls_native :as tls)
+  (import os.net_t1_tls_loop :as t1tls)
+  (import os.net_timed :as timed)
+  (import os.time :as ot)
+  (import os.net_hal_link :as hlink)
+  (import os.net_entropy_hal :as ent)
+  (import result :as res)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Itemized T1-TLS-CA Static Buffer Envelope Constants (Section 4.2)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Hard logical static buffer envelope ceiling for T1-TLS-CA (192 KiB = 196,608 B).
+  (def T1-TLS-CA-ENVELOPE-CAP-BYTES () -> i64 196608)
+  ;; Base T1-TLS logical static buffer envelope (129,520 B).
+  (def T1-TLS-CA-BASE-BYTES () -> i64 (t1tls/T1-TLS-LOGICAL-TOTAL-BYTES))
+  ;; Roughtime (os.net_timed + os.time 4-operator anchor) static workspace (12,288 B).
+  (def T1-TLS-CA-ROUGHTIME-BYTES () -> i64 12288)
+  ;; CA trust-store static buffer for up to 4 compact DER roots (16,384 B).
+  (def T1-TLS-CA-TRUST-STORE-BYTES () -> i64 16384)
+  ;; X.509v3 verification static workspace (16,384 B).
+  (def T1-TLS-CA-X509-WORKSPACE-BYTES () -> i64 16384)
+  ;; Grand total logical static buffer envelope (174,576 B <= 196,608 B).
+  (def T1-TLS-CA-LOGICAL-TOTAL-BYTES () -> i64
+    (fx+ (T1-TLS-CA-BASE-BYTES)
+         (fx+ (T1-TLS-CA-ROUGHTIME-BYTES)
+              (fx+ (T1-TLS-CA-TRUST-STORE-BYTES) (T1-TLS-CA-X509-WORKSPACE-BYTES)))))
+  ;; Unallocated spare headroom inside the 192 KiB logical envelope (22,032 B).
+  (def T1-TLS-CA-SPARE-BYTES () -> i64
+    (fx- (T1-TLS-CA-ENVELOPE-CAP-BYTES) (T1-TLS-CA-LOGICAL-TOTAL-BYTES)))
+  ;; Host-Linux steady-state managed-heap ceiling under --gc-size 64K (384 KiB = 393,216 B).
+  (def T1-TLS-CA-STEADY-HEAP-LIMIT-BYTES () -> i64 393216)
+  ;; Host-Linux transient major-GC copy-overlap peak ceiling under --gc-size 64K (768 KiB = 786,432 B).
+  (def T1-TLS-CA-GC-OVERLAP-LIMIT-BYTES () -> i64 786432)
+  ;; Certified on-link IPv4 ZONE-LAN Roughtime UDP port (2002).
+  (def T1-TLS-CA-ROUGHTIME-PORT () -> i64 (timed/ROUGHTIME-PORT))
+  ;; Minimum authenticated time quality for CA certificate validation (TQ-AUTH = 3).
+  (def T1-TLS-CA-MIN-TIME-QUALITY () -> i64 (ot/TQ-AUTH))
+  ;; Maximum compact DER trust roots in the T1-TLS-CA static trust store.
+  (def T1-TLS-CA-MAX-TRUST-ROOTS () -> i64 4)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Structs & Buffer Envelope Verification
+  ;; ---------------------------------------------------------------------------
+
+  ;; Itemized caller-owned static buffers for T1-TLS-CA (174,576 B total <= 192 KiB).
+  (struct T1TlsCaStaticBufs
+    (base t1tls/T1TlsStaticBufs)
+    (roughtime tls/TlsByteSpan)
+    (trust-store tls/TlsByteSpan)
+    (x509-work tls/TlsByteSpan))
+
+  ;; Four separate honest T1-TLS-CA qualification metrics (Section 4.2).
+  (struct T1TlsCaQualMetrics
+    (logical-static-bytes i64)
+    (host-gc-smaps-bytes i64)
+    (process-rss-bytes i64)
+    (bare-metal-qualified bool))
+
+  ;; Opt-in T1-TLS-CA executor state composing live T1TlsLiveState with os.time TimeBroker.
+  (struct T1TlsCaLoopState
+    (live t1tls/T1TlsLiveState)
+    (bufs T1TlsCaStaticBufs)
+    (time-broker ot/TimeBroker)
+    (relay-ip str)
+    (relay-zone i64)
+    (production-mode bool))
+
+  ;; Allocate the itemized T1-TLS-CA static buffer set (174,576 B <= 196,608 B).
+  (def t1-tls-ca-static-bufs-new () -> T1TlsCaStaticBufs
+    (make-t1tlscastaticbufs
+      (t1tls/t1-tls-static-bufs-new)
+      (tls/tls-span-new 10 (T1-TLS-CA-ROUGHTIME-BYTES))
+      (tls/tls-span-new 11 (T1-TLS-CA-TRUST-STORE-BYTES))
+      (tls/tls-span-new 12 (T1-TLS-CA-X509-WORKSPACE-BYTES))))
+
+  ;; Verify every itemized T1-TLS-CA buffer capacity and total 174,576 B <= 196,608 B envelope.
+  (def t1-tls-ca-envelope-valid-p ((bufs T1TlsCaStaticBufs)) -> bool
+    (and (t1tls/t1-tls-envelope-valid-p (t1tlscastaticbufs-base bufs))
+         (fx= (tls/tlsbytespan-cap (t1tlscastaticbufs-roughtime bufs))
+              (T1-TLS-CA-ROUGHTIME-BYTES))
+         (fx= (tls/tlsbytespan-cap (t1tlscastaticbufs-trust-store bufs))
+              (T1-TLS-CA-TRUST-STORE-BYTES))
+         (fx= (tls/tlsbytespan-cap (t1tlscastaticbufs-x509-work bufs))
+              (T1-TLS-CA-X509-WORKSPACE-BYTES))
+         (fx= (T1-TLS-CA-LOGICAL-TOTAL-BYTES) 174576)
+         (fx<= (T1-TLS-CA-LOGICAL-TOTAL-BYTES) (T1-TLS-CA-ENVELOPE-CAP-BYTES))
+         (fx= (T1-TLS-CA-SPARE-BYTES) 22032)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. On-Link IPv4 Roughtime UDP-2002 & Holdover-Checked os.time Interval Gate
+  ;; ---------------------------------------------------------------------------
+
+  ;; Convert a 4-byte raw IPv4 address string to a 32-bit unsigned integer.
+  (def- ipv4-to-u32 ((ip str)) -> i64
+    (fxor (fxor (fxshl (byte ip 0) 24) (fxshl (byte ip 1) 16))
+          (fxor (fxshl (byte ip 2) 8) (byte ip 3))))
+
+  ;; Compute 32-bit IPv4 subnet mask for prefix length 1..32 (0 on out-of-range).
+  (def- ipv4-prefix-mask ((plen i64)) -> i64
+    (if (or (fx< plen 1) (fx> plen 32))
+      0
+      (fxand (fxshl 4294967295 (fx- 32 plen)) 4294967295)))
+
+  ;; True iff 4-byte relay-ip lies inside the certified IPv4 interface's on-link subnet prefix.
+  (def- relay-on-link-ifc-p ((relay-ip str) (ifc prof/NetInterfaceSpec)) -> bool
+    (let ((iaddr (prof/netinterfacespec-addr ifc))
+          (plen (prof/netinterfacespec-prefix-len ifc)))
+      (and (prof/netinterfacespec-has-v4-p ifc)
+           (fx= (len relay-ip) 4)
+           (fx= (len iaddr) 4)
+           (fx>= plen 1) (fx<= plen 32)
+           (let ((mask (ipv4-prefix-mask plen)))
+             (fx= (fxand (ipv4-to-u32 relay-ip) mask)
+                  (fxand (ipv4-to-u32 iaddr) mask))))))
+
+  ;; True iff relay-ip is on-link on at least one certified IPv4 interface in the policy.
+  (def- relay-on-link-policy-p ((ifcs (list prof/NetInterfaceSpec)) (relay-ip str)) -> bool
+    (cond
+      ((null ifcs) nil)
+      ((relay-on-link-ifc-p relay-ip (car ifcs)) t)
+      (t (relay-on-link-policy-p (cdr ifcs) relay-ip))))
+
+  ;; True iff policy carries a DOM-TIMED (33) on-link ZONE-LAN (bit 2) UDP (bit 32) port-2002 grant.
+  (def- has-dom-timed-udp2002-grant-p ((gs (list prof/NetGrantSpec))) -> bool
+    (if (null gs)
+      nil
+      (let ((g (car gs)))
+        (if (and (fx= (prof/netgrantspec-dom-id g) 33)
+                 (not (fx= (fxand (prof/netgrantspec-zone-mask g) 2) 0))
+                 (not (fx= (fxand (prof/netgrantspec-scheme-mask g) 32) 0))
+                 (fx<= (prof/netgrantspec-port-min g) (T1-TLS-CA-ROUGHTIME-PORT))
+                 (fx>= (prof/netgrantspec-port-max g) (T1-TLS-CA-ROUGHTIME-PORT)))
+          t
+          (has-dom-timed-udp2002-grant-p (cdr gs))))))
+
+  ;; True iff Roughtime relay target satisfies V11/V21 directly against certified NetPolicy:
+  ;; IPv4 (4 B), UDP port 2002, on-link on a certified IPv4 interface prefix/mask (ZONE-LAN),
+  ;; and backed by a matching DOM-TIMED (33) UDP-2002 grant.
+  (def t1-tls-ca-roughtime-relay-ok-p ((pol prof/NetPolicy) (relay-ip str)
+                                       (relay-port i64)) -> bool
+    (and (fx= (len relay-ip) 4)
+         (fx= relay-port (T1-TLS-CA-ROUGHTIME-PORT))
+         (relay-on-link-policy-p (prof/netpolicy-interfaces pol) relay-ip)
+         (has-dom-timed-udp2002-grant-p (prof/netpolicy-grants pol))))
+
+  ;; Compute a verified os.net_timed quorum RoughtimeSample from verified RoughtimeReply list
+  ;; received from src-ip (must match the configured on-link relay-ip) and apply into TimeBroker.
+  (def t1-tls-ca-apply-roughtime-replies ((st T1TlsCaLoopState) (src-ip str)
+                                          (replies (list timed/RoughtimeReply))
+                                          (total-ops i64) (err-us i64) (ppm-hi i64)
+                                          (now-mono-us i64)) -> (res/Result T1TlsCaLoopState str)
+    (if (not (equal src-ip (t1tlscaloopstate-relay-ip st)))
+      (res/Err "ERR_PERM")
+      (match (timed/timed-compute-quorum replies total-ops err-us ppm-hi)
+        ((res/Err e) (res/Err e))
+        ((res/Ok samp)
+         (t1-tls-ca-apply-roughtime-sample st samp now-mono-us)))))
+
+  ;; Apply a verified os.net_timed RoughtimeSample into os.time/TimeBroker at now-mono-us.
+  ;; Fails closed unless quorum-ok == 1, anchor-distinct-ops-ok == 1, and src-q == TQ-AUTH (3).
+  (def- t1-tls-ca-apply-roughtime-sample ((st T1TlsCaLoopState) (sample timed/RoughtimeSample)
+                                         (now-mono-us i64)) -> (res/Result T1TlsCaLoopState str)
+    (cond
+      ((not (and (fx= (timed/roughtimesample-quorum-ok sample) 1)
+                 (fx= (timed/roughtimesample-anchor-distinct-ops-ok sample) 1)
+                 (fx= (timed/roughtimesample-src-q sample) (ot/TQ-AUTH))))
+       (res/Err "ERR_TIME"))
+      (t
+       (match (ot/time-broker-tick (t1tlscaloopstate-time-broker st) now-mono-us)
+         ((res/Err e) (res/Err e))
+         ((res/Ok tb1)
+          (match (ot/time-apply-sample
+                   tb1 (timed/roughtimesample-sample-mono-us sample)
+                   (timed/roughtimesample-src-q sample)
+                   (timed/roughtimesample-s-lo-ms sample)
+                   (timed/roughtimesample-s-hi-ms sample)
+                   (timed/roughtimesample-quorum-ok sample)
+                   (fx= (timed/roughtimesample-anchor-distinct-ops-ok sample) 1))
+            ((res/Err e) (res/Err e))
+            ((res/Ok tb2)
+             (res/Ok (make-t1tlscaloopstate
+                       (t1tlscaloopstate-live st) (t1tlscaloopstate-bufs st) tb2
+                       (t1tlscaloopstate-relay-ip st) (t1tlscaloopstate-relay-zone st)
+                       (t1tlscaloopstate-production-mode st))))))))))
+
+  ;; Query a live, holdover-checked NetTimeInterval(quality == 3, lo-ms, hi-ms) from os.time.
+  ;; Rejects expired holdover or unauthenticated time (quality < 3) fail-closed ERR_TIME.
+  (def t1-tls-ca-query-fresh-interval ((st T1TlsCaLoopState) (now-mono-us i64))
+    -> (res/Result abi/NetTimeInterval str)
+    (match (ot/time-broker-tick (t1tlscaloopstate-time-broker st) now-mono-us)
+      ((res/Err e) (res/Err e))
+      ((res/Ok tb1)
+       (let* ((tb2 (ot/time-check-holdover tb1 now-mono-us))
+              (q (ot/timestate-quality (ot/timebroker-state tb2))))
+         (if (not (fx= q (T1-TLS-CA-MIN-TIME-QUALITY)))
+           (res/Err "ERR_TIME")
+           (match (ot/time-query-wall tb2)
+             ((res/Err e) (res/Err e))
+             ((res/Ok iv)
+              (let ((lo (car iv)) (hi (cdr iv)))
+                (if (or (fx< lo 0) (fx< hi lo))
+                  (res/Err "ERR_TIME")
+                  (res/Ok (abi/make-nettimeinterval q lo hi)))))))))))
+
+  ;; Validate the entire holdover-checked [lo-ms, hi-ms] interval (trust_ok == 3) against EVERY
+  ;; certificate (not-before, not-after) pair in chain-bounds via os.net_tls_native -> os.net_tls_access.
+  (def t1-tls-ca-verify-cert-chain ((st T1TlsCaLoopState) (chain-bounds (list (pair i64 i64)))
+                                    (now-mono-us i64)) -> (res/Result abi/NetTimeInterval str)
+    (match (t1-tls-ca-query-fresh-interval st now-mono-us)
+      ((res/Err e) (res/Err e))
+      ((res/Ok iv)
+       (if (tls/os-net-tls-native-verify-chain-time chain-bounds iv)
+         (res/Ok iv)
+         (res/Err "ERR_TIME")))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Production Boot, Live Peer Exchange & 4-Metric Qualification Report
+  ;; ---------------------------------------------------------------------------
+
+  ;; Boot opt-in T1-TLS-CA production executor: derives on-link IPv4 ZONE-LAN membership for
+  ;; relay-ip and DOM-TIMED (33) UDP-2002 grant directly from broker's certified NetPolicy (never
+  ;; trusting a caller-supplied relay-zone scalar), requires verified live TlsSansIoPortV2, AND
+  ;; either host-linux-qual or bare-metal hard-heap-cap-ok.
+  (def t1-tls-ca-boot-production ((broker cs/NetBrokerState) (entropy ent/HalEntropyStateV2)
+                                  (link (res/Option hlink/HalLinkState))
+                                  (port-opt (res/Option tls/TlsSansIoPortV2))
+                                  (host-linux-qual bool) (hard-heap-cap-ok bool)
+                                  (time-broker ot/TimeBroker) (relay-ip str)
+                                  (now-ms i64)) -> (res/Result T1TlsCaLoopState str)
+    (let ((pol (cs/netbrokerstate-policy broker)))
+      (cond
+        ((not (t1-tls-ca-roughtime-relay-ok-p pol relay-ip (T1-TLS-CA-ROUGHTIME-PORT)))
+         (res/Err "ERR_PERM"))
+        (t
+         (match (t1tls/t1-tls-boot-production-v2
+                  broker entropy link port-opt host-linux-qual hard-heap-cap-ok t now-ms)
+           ((res/Err e) (res/Err e))
+           ((res/Ok live)
+            (res/Ok (make-t1tlscaloopstate
+                      live (t1-tls-ca-static-bufs-new) time-broker relay-ip 2 t))))))))
+
+  ;; Run a live T1-TLS-CA peer exchange: queries holdover-checked os.time interval (trust_ok == 3),
+  ;; then delegates to t1-tls-live-run-peer-exchange which verifies EVERY certificate in the
+  ;; provider-authenticated TlsPeerFacts.cert-bounds against fresh-iv before sealing plaintext.
+  (def t1-tls-ca-run-peer-exchange ((st T1TlsCaLoopState) (caller cs/NetCaller) (slot-id i64)
+                                    (expected-slot-epoch i64) (raw-url str) (method str)
+                                    (headers (list (pair str str))) (body str)
+                                    (ca-ders (list str))
+                                    (peer-tcp-step (fn (tcp/TcpSegment) (list tcp/TcpSegment)))
+                                    (now-mono-us i64) (orderly-close-auth bool))
+    -> (res/Result (pair T1TlsCaLoopState (pair str str)) str)
+    (match (t1-tls-ca-query-fresh-interval st now-mono-us)
+      ((res/Err e) (res/Err e))
+      ((res/Ok fresh-iv)
+       (match (t1tls/t1-tls-live-run-peer-exchange
+                (t1tlscaloopstate-live st) caller slot-id expected-slot-epoch
+                raw-url method headers body ca-ders peer-tcp-step fresh-iv orderly-close-auth)
+         ((res/Err e) (res/Err e))
+         ((res/Ok pr)
+          (let ((st1 (make-t1tlscaloopstate
+                       (car pr) (t1tlscaloopstate-bufs st) (t1tlscaloopstate-time-broker st)
+                       (t1tlscaloopstate-relay-ip st) (t1tlscaloopstate-relay-zone st)
+                       (t1tlscaloopstate-production-mode st))))
+            (res/Ok (cons st1 (cdr pr)))))))))
+
+  ;; Parse first non-negative decimal integer in s starting at idx.
+  (def- parse-uint-at ((s str) (i i64) (started bool) (acc i64)) -> i64
+    (if (fx>= i (len s))
+      acc
+      (let ((c (byte s i)))
+        (cond
+          ((and (fx>= c 48) (fx<= c 57))
+           (parse-uint-at s (fx+ i 1) t (fx+ (fx* acc 10) (fx- c 48))))
+          (started acc)
+          (t (parse-uint-at s (fx+ i 1) nil 0))))))
+
+  ;; Sum all Rss: kB lines in /proc/self/smaps for whole-process RSS attribution.
+  (def- sum-total-rss-loop ((txt str) (pos i64) (rss-kb i64)) -> i64
+    (let ((n (len txt)))
+      (if (fx>= pos n)
+        (fx* rss-kb 1024)
+        (let* ((nl (string-find txt "\n" pos))
+               (end (if (fx< nl 0) n nl))
+               (line (sub txt pos end))
+               (nxt (if (fx< nl 0) n (fx+ nl 1))))
+          (if (and (fx>= (len line) 4) (equal (sub line 0 4) "Rss:"))
+            (sum-total-rss-loop txt nxt (fx+ rss-kb (parse-uint-at line 4 nil 0)))
+            (sum-total-rss-loop txt nxt rss-kb))))))
+
+  ;; Measure all four honest T1-TLS-CA qualification metrics (Section 4.2):
+  ;;   1. logical static buffers (174,576 B <= 192 KiB),
+  ;;   2. host-Linux --gc-size 64K anonymous rw-p GC mmap bytes,
+  ;;   3. whole-process RSS from /proc/self/smaps,
+  ;;   4. bare-metal hard RAM qualification (always nil until target-board qualification).
+  (def t1-tls-ca-measure-metrics () -> T1TlsCaQualMetrics (!fs-ro !try)
+    (let* ((gc-b (t1tls/t1-tls-read-smaps-anon-gc-bytes))
+           (rss-b (with-arena
+                    (let ((tr (xa-try (lambda () -> str (read-file "/proc/self/smaps")))))
+                      (if (at tr 0)
+                        (sum-total-rss-loop (at tr 1) 0 0)
+                        -1)))))
+      (make-t1tlscaqualmetrics (T1-TLS-CA-LOGICAL-TOTAL-BYTES) gc-b rss-b nil))))

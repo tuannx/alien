@@ -69,9 +69,7 @@ private theorem mkSharedBytes_length (len : Nat) :
 
 private theorem mkSharedBytes_injective {l1 l2 : Nat}
     (h : mkSharedBytes l1 = mkSharedBytes l2) : l1 = l2 := by
-  have hl := congrArg String.length h
-  rw [mkSharedBytes_length, mkSharedBytes_length] at hl
-  exact hl
+  have hl := congrArg String.length h; rw [mkSharedBytes_length, mkSharedBytes_length] at hl; exact hl
 
 -- Every heap pointer anywhere in an `ActorVal` satisfies `allowed`.
 mutual
@@ -109,17 +107,14 @@ mutual
     | .pid _ _, _        => trivial
     | .pair _ a b, ⟨hp, ha, hb⟩ =>
         ⟨hPQ _ hp, onlyRegions_mono hPQ a ha, onlyRegions_mono hPQ b hb⟩
-    | .vec _ xs, ⟨hp, hxs⟩ =>
-        ⟨hPQ _ hp, onlyRegionsList_mono hPQ xs hxs⟩
-    | .map _ kvs, ⟨hp, hkvs⟩ =>
-        ⟨hPQ _ hp, onlyRegionsMap_mono hPQ kvs hkvs⟩
+    | .vec _ xs, .intro hp hxs => .intro (hPQ _ hp) (onlyRegionsList_mono hPQ xs hxs)
+    | .map _ kvs, .intro hp hkvs => .intro (hPQ _ hp) (onlyRegionsMap_mono hPQ kvs hkvs)
     | .sharedBin _ _, h  => hPQ _ h
 
   theorem onlyRegionsList_mono {P Q : Region → Prop} (hPQ : ∀ r, P r → Q r) :
       ∀ xs : List ActorVal, onlyRegionsList P xs → onlyRegionsList Q xs
     | [], _           => trivial
-    | x :: xs, ⟨hx, hrest⟩ =>
-        ⟨onlyRegions_mono hPQ x hx, onlyRegionsList_mono hPQ xs hrest⟩
+    | x :: xs, .intro hx hrest => .intro (onlyRegions_mono hPQ x hx) (onlyRegionsList_mono hPQ xs hrest)
 
   theorem onlyRegionsMap_mono {P Q : Region → Prop} (hPQ : ∀ r, P r → Q r) :
       ∀ kvs : List (ActorVal × ActorVal), onlyRegionsMap P kvs → onlyRegionsMap Q kvs
@@ -357,33 +352,27 @@ abbrev FRAME_LEN_MASK  : UInt64 := REMOTE_FLAG_BIT - 1
 private theorem remoteFlagBit_getLsbD (i : Nat) :
     REMOTE_FLAG_BIT.toBitVec.getLsbD i = decide (i = 62) := by
   have heq : REMOTE_FLAG_BIT.toBitVec = BitVec.ofNat 64 (2 ^ 62) := by decide
-  rw [heq, BitVec.getLsbD_ofNat, Nat.testBit_two_pow]
-  by_cases hi : i = 62
-  · subst hi; decide
-  · simp [hi, Ne.symm hi]
+  rw [heq, BitVec.getLsbD_ofNat, Nat.testBit_two_pow]; by_cases hi : i = 62; . subst hi; decide
+  . simp [hi, Ne.symm hi]
 
 private theorem frameLenMask_getLsbD (i : Nat) :
     FRAME_LEN_MASK.toBitVec.getLsbD i = decide (i < 62) := by
   have heq : FRAME_LEN_MASK.toBitVec = BitVec.ofNat 64 (2 ^ 62 - 1) := by decide
-  rw [heq, BitVec.getLsbD_ofNat, Nat.testBit_two_pow_sub_one]
-  by_cases hi : i < 62
+  rw [heq, BitVec.getLsbD_ofNat, Nat.testBit_two_pow_sub_one]; by_cases hi : i < 62
   · have h64 : i < 64 := by omega
     simp [hi, h64]
-  · simp [hi]
+  . simp [hi]
 
 private theorem one64_getLsbD (i : Nat) :
     (1 : UInt64).toBitVec.getLsbD i = decide (i = 0) := by
   have heq : (1 : UInt64).toBitVec = BitVec.ofNat 64 (2 ^ 0) := by decide
-  rw [heq, BitVec.getLsbD_ofNat, Nat.testBit_two_pow]
-  by_cases hi : i = 0
-  · subst hi; decide
-  · simp [hi, Ne.symm hi]
+  rw [heq, BitVec.getLsbD_ofNat, Nat.testBit_two_pow]; by_cases hi : i = 0; . subst hi; decide
+  . simp [hi, Ne.symm hi]
 
 private theorem uint64_ofNat_getLsbD_ge62 (n i : Nat) (h62 : n < 2 ^ 62) (hi : 62 ≤ i) :
     (UInt64.ofNat n).toBitVec.getLsbD i = false := by
-  change (BitVec.ofNat 64 n).getLsbD i = false
-  rw [BitVec.getLsbD_ofNat]
-  have hpow : 2 ^ 62 ≤ 2 ^ i := Nat.pow_le_pow_right (by decide) hi
+  change (BitVec.ofNat 64 n).getLsbD i = false; rw [BitVec.getLsbD_ofNat]
+  have hpow : 2 ^ 62 <= 2 ^ i := Nat.pow_le_pow_right (by decide) hi
   rw [Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le h62 hpow), Bool.and_false]
 
 /-- Main Theorem A2: Bit-62 remote-flag packing/unpacking in `[msg+16]` is lossless for every
@@ -392,67 +381,45 @@ theorem frameHeader_bit62_roundtrip (h : FrameHeader) (hlen : h.frameLen ≤ MAX
     unpackFrameHeader (packFrameHeader h) = h := by
   cases h with
   | mk isRem flen =>
-    dsimp only [MAX_TCP_FRAME] at hlen
-    have h62 : flen < 2 ^ 62 := by omega
+    dsimp only [MAX_TCP_FRAME] at hlen; have h62 : flen < 2 ^ 62 := by omega
     have h64 : flen < 2 ^ 64 := by omega
     cases isRem with
     | false =>
-      simp only [packFrameHeader, unpackFrameHeader, Bool.false_eq_true, ↓reduceIte]
+      simp only [packFrameHeader, unpackFrameHeader, Bool.false_eq_true, reduceIte]
       have hrem : (UInt64.ofNat flen >>> 62) &&& 1 = 0 := by
-        apply UInt64.toBitVec_inj.mp
-        apply BitVec.eq_of_getLsbD_eq
-        intro i _
+        apply UInt64.toBitVec_inj.mp; apply BitVec.eq_of_getLsbD_eq; intro i _
         change (((UInt64.ofNat flen).toBitVec >>> 62) &&& (1 : UInt64).toBitVec).getLsbD i =
                (0 : UInt64).toBitVec.getLsbD i
         rw [BitVec.getLsbD_and, BitVec.getLsbD_ushiftRight, one64_getLsbD]
-        have hzero : (0 : UInt64).toBitVec.getLsbD i = false := by
-          change (0#64).getLsbD i = false; simp
-        rw [hzero]
-        by_cases hi0 : i = 0
-        · subst hi0
-          rw [uint64_ofNat_getLsbD_ge62 flen 62 h62 (Nat.le_refl 62)]
-          rfl
-        · simp [hi0]
+        have hzero : (0 : UInt64).toBitVec.getLsbD i = false := by change (0#64).getLsbD i = false; simp
+        rw [hzero]; by_cases hi0 : i = 0
+        (. subst hi0; rw [uint64_ofNat_getLsbD_ge62 flen 62 h62 (Nat.le_refl 62)]; rfl); . simp [hi0]
       have hmaskEq : (UInt64.ofNat flen &&& FRAME_LEN_MASK) = UInt64.ofNat flen := by
-        apply UInt64.toBitVec_inj.mp
-        apply BitVec.eq_of_getLsbD_eq
-        intro i _
+        apply UInt64.toBitVec_inj.mp; apply BitVec.eq_of_getLsbD_eq; intro i _
         change ((UInt64.ofNat flen).toBitVec &&& FRAME_LEN_MASK.toBitVec).getLsbD i =
                (UInt64.ofNat flen).toBitVec.getLsbD i
-        rw [BitVec.getLsbD_and, frameLenMask_getLsbD]
-        by_cases hi : i < 62
-        · simp [hi]
-        · have hge : 62 ≤ i := Nat.le_of_not_lt hi
-          simp [hi, uint64_ofNat_getLsbD_ge62 flen i h62 hge]
+        rw [BitVec.getLsbD_and, frameLenMask_getLsbD]; by_cases hi : i < 62; . simp [hi]
+        . have hge : 62 <= i := Nat.le_of_not_lt hi; simp [hi, uint64_ofNat_getLsbD_ge62 flen i h62 hge]
       have hmask : (UInt64.ofNat flen &&& FRAME_LEN_MASK).toNat = flen := by
         rw [hmaskEq, UInt64.toNat_ofNat', Nat.mod_eq_of_lt h64]
       simp [hrem, hmask]
     | true =>
-      simp only [packFrameHeader, unpackFrameHeader, ↓reduceIte]
+      simp only [packFrameHeader, unpackFrameHeader, reduceIte]
       have hrem : ((REMOTE_FLAG_BIT ||| UInt64.ofNat flen) >>> 62) &&& 1 = 1 := by
-        apply UInt64.toBitVec_inj.mp
-        apply BitVec.eq_of_getLsbD_eq
-        intro i _
+        apply UInt64.toBitVec_inj.mp; apply BitVec.eq_of_getLsbD_eq; intro i _
         change ((((REMOTE_FLAG_BIT.toBitVec ||| (UInt64.ofNat flen).toBitVec) >>> 62) &&&
                  (1 : UInt64).toBitVec).getLsbD i) = (1 : UInt64).toBitVec.getLsbD i
-        rw [BitVec.getLsbD_and, BitVec.getLsbD_ushiftRight, BitVec.getLsbD_or,
-            remoteFlagBit_getLsbD, one64_getLsbD]
-        by_cases hi0 : i = 0
-        · subst hi0; simp
-        · simp [hi0]
+        rw [BitVec.getLsbD_and, BitVec.getLsbD_ushiftRight, BitVec.getLsbD_or, remoteFlagBit_getLsbD, one64_getLsbD]
+        by_cases hi0 : i = 0; (. subst hi0; simp); . simp [hi0]
       have hmaskEq :
           ((REMOTE_FLAG_BIT ||| UInt64.ofNat flen) &&& FRAME_LEN_MASK) = UInt64.ofNat flen := by
-        apply UInt64.toBitVec_inj.mp
-        apply BitVec.eq_of_getLsbD_eq
-        intro i _
+        apply UInt64.toBitVec_inj.mp; apply BitVec.eq_of_getLsbD_eq; intro i _
         change (((REMOTE_FLAG_BIT.toBitVec ||| (UInt64.ofNat flen).toBitVec) &&&
                  FRAME_LEN_MASK.toBitVec).getLsbD i) = (UInt64.ofNat flen).toBitVec.getLsbD i
-        rw [BitVec.getLsbD_and, BitVec.getLsbD_or, remoteFlagBit_getLsbD, frameLenMask_getLsbD]
-        by_cases hi : i < 62
+        rw [BitVec.getLsbD_and, BitVec.getLsbD_or, remoteFlagBit_getLsbD, frameLenMask_getLsbD]; by_cases hi : i < 62
         · have hne : i ≠ 62 := by omega
           simp [hi, hne]
-        · have hge : 62 ≤ i := Nat.le_of_not_lt hi
-          simp [hi, uint64_ofNat_getLsbD_ge62 flen i h62 hge]
+        . have hge : 62 <= i := Nat.le_of_not_lt hi; simp [hi, uint64_ofNat_getLsbD_ge62 flen i h62 hge]
       have hmask : ((REMOTE_FLAG_BIT ||| UInt64.ofNat flen) &&& FRAME_LEN_MASK).toNat = flen := by
         rw [hmaskEq, UInt64.toNat_ofNat', Nat.mod_eq_of_lt h64]
       simp [hrem, hmask]
@@ -474,7 +441,7 @@ theorem frameHeader_bit62_roundtrip (h : FrameHeader) (hlen : h.frameLen ≤ MAX
 theorem remote_tcp_rejects_frame_over_16MiB (rawLen : Nat) (payload : WireMsg)
     (hOver : rawLen > MAX_TCP_FRAME) :
     receiveTcpFrame rawLen payload = none := by
-  have hnot : ¬ (rawLen ≤ MAX_TCP_FRAME) := by omega
+  have hnot : Not (rawLen <= MAX_TCP_FRAME) := by omega
   simp [receiveTcpFrame, hnot]
 
 /-- Exact BigInt canonicality predicate enforced by `rt_mdec_big` (`src/xa_air_rt_w2_par.aln`). -/
@@ -499,26 +466,14 @@ private theorem checkCanonicalBig_eq_true_iff (sign : Int) (limbs : List UInt32)
   · intro h
     simp only [checkCanonicalBig, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at h
     rcases h with ⟨⟨⟨hs, h1⟩, h2⟩, hlast⟩
-    refine ⟨hs, h1, h2, ?_⟩
-    cases hgl : limbs.getLast? with
+    refine .intro hs (.intro h1 (.intro h2 ?_)); cases hgl : limbs.getLast? with
     | none => simp [hgl] at hlast
-    | some top =>
-      simp only [hgl, bne_iff_ne] at hlast
-      intro heq
-      exact hlast (Option.some.inj heq)
+    | some top => simp only [hgl, bne_iff_ne] at hlast; intro heq; exact hlast (Option.some.inj heq)
   · rintro ⟨hs, h1, h2, hne⟩
     simp only [checkCanonicalBig, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq]
-    refine ⟨⟨⟨hs, h1⟩, h2⟩, ?_⟩
-    cases hgl : limbs.getLast? with
-    | none =>
-      have hemp : limbs = [] := List.getLast?_eq_none_iff.mp hgl
-      subst hemp
-      simp at h1
-    | some top =>
-      simp only [bne_iff_ne]
-      intro h0
-      subst h0
-      exact hne hgl
+    refine .intro (.intro (.intro hs h1) h2) ?_; cases hgl : limbs.getLast? with
+    | none => have hemp : limbs = [] := List.getLast?_eq_none_iff.mp hgl; subst hemp; simp at h1
+    | some top => simp only [bne_iff_ne]; intro h0; subst h0; exact hne hgl
 
 -- Every `ActorVal.big` appearing anywhere inside an `ActorVal` satisfies `isCanonicalBigProp`.
 mutual
@@ -672,9 +627,7 @@ end
 /-- Main Theorem A4: Any decode attempt exceeding `MAX_DEC_DEPTH` (256) returns `none`. -/
 theorem decode_rejects_depth_over_256 (isRemote : Bool) (targetActor depth : Nat) (w : WireMsg)
     (hDeep : depth > MAX_DEC_DEPTH) :
-    decodeWire isRemote targetActor depth w = none := by
-  unfold decodeWire
-  simp [hDeep]
+    decodeWire isRemote targetActor depth w = none := by unfold decodeWire; simp [hDeep]
 
 -- Main Theorem A5: Remote opcode-10 rejection anywhere in the wire message.
 mutual
@@ -1016,10 +969,8 @@ mutual
     | .pair _ a b, ⟨ha, hb⟩ =>
         ⟨encode_preserves_sharedBinsImmutable isRemote a ha,
          encode_preserves_sharedBinsImmutable isRemote b hb⟩
-    | .vec _ xs, hxs =>
-        encode_preserves_sharedBinsImmutable_list isRemote xs hxs
-    | .map _ kvs, hkvs =>
-        encode_preserves_sharedBinsImmutable_map isRemote kvs hkvs
+    | .vec _ xs, hxs => encode_preserves_sharedBinsImmutable_list isRemote xs hxs
+    | .map _ kvs, hkvs => encode_preserves_sharedBinsImmutable_map isRemote kvs hkvs
     | .sharedBin _ _, hp => by
         unfold encodeActorVal
         cases isRemote with
@@ -1166,12 +1117,8 @@ theorem actor_local_send_heap_isolation (A B : Nat) (hNe : A ≠ B)
     onlyRegions (fun r => r ≠ Region.actorHeap A) v' := by
   have hw := encode_preserves_sharedBinsImmutable false v hsb
   have hreg := decode_local_regions B 0 (encodeActorVal false v) v' hw hdec
-  refine ⟨hreg, onlyRegions_mono ?_ v' hreg⟩
-  intro r hr hEqA
-  subst hEqA
-  rcases hr with hAB | hImm
-  · exact hNe (Region.actorHeap.inj hAB)
-  · cases hImm
+  refine .intro hreg (onlyRegions_mono ?_ v' hreg); intro r hr hEqA; subst hEqA; rcases hr with hAB | hImm
+  (. exact hNe (Region.actorHeap.inj hAB)); . cases hImm
 
 -- Roundtrip helper at arbitrary starting depth `depth`.
 mutual
@@ -1448,11 +1395,9 @@ end
 private theorem evacAddr_noJit (j : JitSpan) (addr hostNext : Nat)
     (hHost : j.base + j.size ≤ hostNext) :
     ¬ inJit j (evacAddr j addr hostNext).1 ∧ hostNext ≤ (evacAddr j addr hostNext).2 := by
-  unfold evacAddr
-  split
+  unfold evacAddr; split
   · refine ⟨?_, by omega⟩
-    intro hbad
-    unfold inJit at hbad
+    intro hbad; unfold inJit at hbad
     omega
   · next hnot =>
     exact ⟨hnot, Nat.le_refl _⟩
@@ -1549,9 +1494,7 @@ end
 /-- Main Theorem B1: Evacuation rejects nesting deeper than `MAX_EVAC_DEPTH` (256). -/
 theorem evac_rejects_depth_over_256 (depth : Nat) (j : JitSpan) (v : SVal) (hostNext : Nat)
     (hDeep : depth > MAX_EVAC_DEPTH) :
-    evacuateVal depth j v hostNext = none := by
-  unfold evacuateVal
-  simp [hDeep]
+    evacuateVal depth j v hostNext = none := by unfold evacuateVal; simp [hDeep]
 
 -- Main Theorem B2: Closure escape rejection anywhere in the evacuated value.
 mutual
@@ -2128,12 +2071,9 @@ theorem evac_trap_with_gs320_mode1_unmaps_jit (st : SandboxState) (j : JitSpan)
     st'.evacDepth = 0 ∧
     st'.outcome = .returnedErr "Cannot return closure from JIT/sandbox" ∧
     (∀ code, st'.outcome ≠ .hostCrashed code) := by
-  have hevac : evacuateVal 0 j v hostNext = none :=
-    evac_rejects_closure_anywhere 0 j v hostNext hClo
-  simp only [sandboxEvacuateAndUnmap, hevac, hClo, ↓reduceIte, sandboxTrap, hMode, sbModeCode]
-  refine ⟨trivial, trivial, trivial, trivial, trivial, ?_⟩
-  intro code h
-  cases h
+  have hevac : evacuateVal 0 j v hostNext = none := evac_rejects_closure_anywhere 0 j v hostNext hClo
+  simp only [sandboxEvacuateAndUnmap, hevac, hClo, reduceIte, sandboxTrap, hMode, sbModeCode]
+  refine .intro trivial (.intro trivial (.intro trivial (.intro trivial (.intro trivial ?_)))); intro code h; cases h
 
 /-- Main Theorem B7 (Counterexample): If `gs:[320]` were prematurely cleared to `0` (`SbMode.none`)
     before evacuation, a closure trap during evacuation terminates the host process (`hostCrashed 1`)
@@ -2151,9 +2091,7 @@ theorem evac_trap_with_gs320_mode0_crashes_host (j : JitSpan) (hostNext : Nat) :
     sbModeCode st0.gs320 = 0 ∧
     st'.outcome = .hostCrashed 1 ∧
     st'.jitMapped = true := by
-  have hevac : evacuateVal 0 j (.clo (j.base + 64)) hostNext = none := by
-    unfold evacuateVal
-    rfl
+  have hevac : evacuateVal 0 j (.clo (j.base + 64)) hostNext = none := by unfold evacuateVal; rfl
   simp [sandboxEvacuateAndUnmap, hevac, sandboxTrap, sbModeCode]
 
 /-- Main Theorem B8: When `gs:[320] = 2` (`SbMode.exec`), any fuel/memory/runtime trap cleanly
@@ -2168,8 +2106,7 @@ theorem exec_trap_with_gs320_mode2_unmaps_jit_and_restores_memcap
     sbModeCode st'.gs320 = 0 ∧
     st'.locksMask = 0 ∧
     st'.evacDepth = 0 ∧
-    st'.outcome = .returnedErr msg := by
-  simp [sandboxTrap, hMode, sbModeCode]
+    st'.outcome = .returnedErr msg := by simp [sandboxTrap, hMode, sbModeCode]
 
 
 /-! ============================================================================
@@ -2256,13 +2193,11 @@ structure UnixOpResult where
 
 private theorem unixFdCheck_true_iff (tab : Nat → Bool) (fd : Int) :
     unixFdCheck tab fd = true ↔ (0 ≤ fd ∧ fd < MAX_UNIX_FD ∧ tab fd.toNat = true) := by
-  unfold unixFdCheck
-  split
+  unfold unixFdCheck; split
   · next h =>
     exact ⟨fun ht => ⟨h.1, h.2, ht⟩, fun ⟨_, _, ht⟩ => ht⟩
   · next h =>
-    constructor
-    · intro hf; cases hf
+    constructor; . intro hf; cases hf
     · rintro ⟨h1, h2, _⟩; exact False.elim (h ⟨h1, h2⟩)
 
 /-- Main Theorem B9: AF_UNIX FD Table Isolation.
@@ -2283,40 +2218,29 @@ theorem unix_fd_ops_never_touch_host_fds (u : UnixFdTab) (hInv : UnixFdTabInv u)
       0 ≤ fd ∧ fd < MAX_UNIX_FD ∧ u.tab fd.toNat = true ∧ ¬ u.hostFds fd.toNat := by
     intro hchk
     obtain ⟨h0, hlt, htab⟩ := (unixFdCheck_true_iff u.tab fd).mp hchk
-    refine ⟨h0, hlt, htab, ?_⟩
-    intro hHost
-    have hFalse := hInv fd.toNat hHost
-    rw [hFalse] at htab
+    refine .intro h0 (.intro hlt (.intro htab ?_)); intro hHost; have hFalse := hInv fd.toNat hHost; rw [hFalse] at htab
     cases htab
-  refine ⟨?_, ?_, ?_, ?_⟩
+  refine .intro ?_ (.intro ?_ (.intro ?_ ?_))
   · intro sys hsys
-    unfold unixClose at hsys
-    split at hsys
+    unfold unixClose at hsys; split at hsys
     · next hchk =>
-      cases hsys
-      exact hAux hchk
-    · cases hsys
+      cases hsys; exact hAux hchk
+    . cases hsys
   · intro sys hsys
-    unfold unixWrite at hsys
-    split at hsys
+    unfold unixWrite at hsys; split at hsys
     · next hchk =>
-      cases hsys
-      exact hAux hchk
-    · cases hsys
+      cases hsys; exact hAux hchk
+    . cases hsys
   · intro sys hsys
-    unfold unixReadLine at hsys
-    split at hsys
+    unfold unixReadLine at hsys; split at hsys
     · next hchk =>
-      cases hsys
-      exact hAux hchk
-    · cases hsys
+      cases hsys; exact hAux hchk
+    . cases hsys
   · intro sys hsys
-    unfold unixAccept at hsys
-    split at hsys
+    unfold unixAccept at hsys; split at hsys
     · next hchk =>
-      cases hsys
-      exact hAux hchk
-    · cases hsys
+      cases hsys; exact hAux hchk
+    . cases hsys
 
 /-- Main Theorem B10: Concrete Stdio (`0`/`1`/`2`) & Negative FD Protection.
     When `stdin (0)`, `stdout (1)`, `stderr (2)` belong to `hostFds`, NO AF_UNIX operation
@@ -2334,13 +2258,9 @@ theorem unix_fd_ops_never_touch_stdio_or_negative (u : UnixFdTab) (hInv : UnixFd
     | false => rfl
     | true =>
       obtain ⟨h0, _, htab⟩ := (unixFdCheck_true_iff u.tab fd).mp hchk
-      rcases hBad with hneg | rfl | rfl | rfl
-      · omega
-      · have := hInv 0 hStdio.1; simp [this] at htab
-      · have := hInv 1 hStdio.2.1; simp [this] at htab
-      · have := hInv 2 hStdio.2.2; simp [this] at htab
-  simp only [unixClose, unixWrite, unixReadLine, unixAccept, hFalse, Bool.false_eq_true, ↓reduceIte,
-             and_self]
+      rcases hBad with hneg | rfl | rfl | rfl; (. omega); . have := hInv 0 hStdio.1; simp [this] at htab
+      (. have := hInv 1 hStdio.2.1; simp [this] at htab); . have := hInv 2 hStdio.2.2; simp [this] at htab
+  simp only [unixClose, unixWrite, unixReadLine, unixAccept, hFalse, Bool.false_eq_true, reduceIte, and_self]
 
 /-- Main Theorem B11: Preservation of `UnixFdTabInv` across `unixClose` and registering a fresh
     kernel socket FD (`¬ u.hostFds newFd.toNat`). -/
@@ -2350,26 +2270,19 @@ theorem unix_fd_tab_invariant_preserved (u : UnixFdTab) (hInv : UnixFdTabInv u)
     UnixFdTabInv { u with tab := unixFdSet u.tab newFd } := by
   constructor
   · intro k hk
-    unfold unixClose
-    split
+    unfold unixClose; split
     · unfold unixFdClr
       split
       · simp only
-        split
-        · rfl
-        · exact hInv k hk
-      · exact hInv k hk
-    · exact hInv k hk
+        split; (. rfl); . exact hInv k hk
+      . exact hInv k hk
+    . exact hInv k hk
   · intro k hk
-    unfold unixFdSet
-    split
+    unfold unixFdSet; split
     · next hrange =>
-      simp only
-      by_cases heq : k = newFd.toNat
-      · subst heq
-        exact False.elim (hFresh hrange.1 hk)
-      · simp [heq, hInv k hk]
-    · exact hInv k hk
+      simp only; by_cases heq : k = newFd.toNat; . subst heq; exact False.elim (hFresh hrange.1 hk)
+      . simp [heq, hInv k hk]
+    . exact hInv k hk
 
 end AlienActorSandboxProofs
 

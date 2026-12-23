@@ -44,7 +44,7 @@ Design targets are hypotheses tested by Gate A; no win is claimed before certifi
 ### 2.3 Perf-Guard Gate 1 and Gate 2 Accounting
 
 - **`size.lib_ml.loc`:** net delta `0` LOC.
-- **`size.lib.loc`:** base `1,789,368` LOC vs Gate 2 cap `1,887,000` (`1,850,000 + 200 bp`) and Gate 1 `+20 bp` matched-baseline cap `+3,578` LOC (`lib/perf_guard_verdict.aln:279-282`). Planned net delta across `lib/vlm_ptx_*.aln` `<= +1,800` LOC, verified by a matched before/after `perf-guard` check (re-measured against the integration base). Every `.aln` file `<= 2,000` LOC; every function `<= 120` LOC.
+- **`size.lib.loc`:** base `1,789,368` LOC vs Gate 2 cap `1,887,000` (`1,850,000 + 200 bp`) and Gate 1 `+20 bp` matched-baseline cap `+3,578` LOC (`lib/devtools/perf_guard_verdict.aln:279-282`). Planned net delta across `lib/vlm_ptx_*.aln` `<= +1,800` LOC, verified by a matched before/after `perf-guard` check (re-measured against the integration base). Every `.aln` file `<= 2,000` LOC; every function `<= 120` LOC.
 - **Non-`.aln` discipline:** `frozen_convertible_non_aln_delta = 0`, `size.ext_ml_cu.loc` delta `0`, `size.tests_non_aln.loc` delta `0`.
 
 ## 3. Exact Model Equations, Workloads, Fixtures, Physical Layouts, and VRAM Ledger

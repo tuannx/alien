@@ -25,6 +25,7 @@
     build-loop-avail del-killed-from-facts intersect-ixc)
 
   (import audio_rt.ir :as ir)
+  (import audio_rt.internal_helpers :as ih)
   (import audio_rt.emit_shared :as es)
   (import audio_rt.emit_common :as ec)
   (import audio_rt.opt_licm :as opt)
@@ -412,19 +413,10 @@
              (av1 (match s0 ((ir/SLet nm _ _) (map-del avail nm)) (_ avail))))
         (scan-cse-stmts (cdr ss) k-map ib av1 kreg-seen st1))))
 
-  ;; Pick highest-scoring string key from `ks` not in `picked` with score `>= min-s`.
-  (def- pick-best-key ((ks (list str)) (m (map str i64)) (picked (list str)) (min-s i64)
-                       (bk str) (bs i64)) -> (pair str i64)
-    (if (null ks) (cons bk bs)
-      (let* ((k (car ks)) (sc (or (map-get m k) 0)))
-        (if (and (null (member k picked)) (fx>= sc min-s) (fx> sc bs))
-          (pick-best-key (cdr ks) m picked min-s k sc)
-          (pick-best-key (cdr ks) m picked min-s bk bs)))))
-
   ;; Take top `cap` highest-scoring keys from `m` with score `>= min-s`.
   (def- top-k-keys ((ks (list str)) (m (map str i64)) (cap i64) (min-s i64) (acc (list str))) -> (list str)
     (if (fx<= cap 0) (reverse acc)
-      (let ((b (pick-best-key ks m acc min-s "" 0)))
+      (let ((b (es/best-scored-key ks m acc min-s "" 0)))
         (if (fx< (cdr b) min-s) (reverse acc)
           (top-k-keys ks m (fx- cap 1) min-s (cons (car b) acc))))))
 
@@ -695,7 +687,7 @@
     (if (null sts) acc
       (let ((add (match (ir/step-kind (car sts))
                    ((ir/SKBlock per)
-                    (let ((nch (len (find-blk-rns (sc/program-block-bufs p) si))))
+                    (let ((nch (len (es/block-buffer-regions (sc/program-block-bufs p) si))))
                       (fx* nch (if (and (fx>= maxf 4) (fx>= per 4)) 2 1))))
                    (_ 0))))
         (ro-count-blk-loops p (cdr sts) (fx+ si 1) maxf (fx+ acc add)))))
@@ -835,13 +827,6 @@
                (b11 (buf/buf-def-lbl (buf/buf-b (buf/buf-emit b10 (enc/enc-orr-reg 0 10 (enc/REG-ZR) 5)) l-c) l-d)))
           (buf/buf-def-lbl (buf/b-str-mem b11 0 9 19 ioff 16) l-skip)))))
 
-  ;; Lookup `assoc` list `(list (pair i64 (list str)))` for block buffer region names of step `si`.
-  (def- find-blk-rns ((bs (list (pair i64 (list str)))) (si i64)) -> (list str)
-    (cond
-      ((null bs) nil)
-      ((fx= (car (car bs)) si) (cdr (car bs)))
-      (t (find-blk-rns (cdr bs) si))))
-
   ;; Emit 4-wide NEON + scalar tail copy of `SKBlock` `WireIn` channels (`w9=ctr`, `w11=per`, `w23=seg_start`, `w28=seg_end`).
   (def- emit-bulk-blk-chans ((b buf/A64Buf) (p sc/Program) (rns (list str)) (ws (list sc/Wire)) (per i64)) -> buf/A64Buf
     (if (null rns) b
@@ -862,7 +847,7 @@
         (match (ir/step-kind (car sts))
           ((ir/SKBlock per)
            (let* ((coff (fx+ soff (fx* (fx+ 1 (fx+ nd bi)) 4)))
-                  (rns (find-blk-rns (sc/program-block-bufs p) si))
+                  (rns (es/block-buffer-regions (sc/program-block-bufs p) si))
                   (b1 (buf/b-ldr-mem b 0 9 19 coff 16))
                   (b2 (buf/buf-emit (buf/buf-emit b1 (enc/enc-subs-imm 0 (enc/REG-ZR) 9 0 0))
                                     (enc/enc-csel 0 9 (enc/REG-ZR) 9 (enc/CC-LT))))
@@ -898,26 +883,13 @@
                (match a ((ir/XVar nm) (or (map-get bfin nm) nil)) (_ nil))))
           (_ nil))))
 
-  ;; Finite non-NaN literal value of `e` for type `ty`, or `nil`.
-  (def- a64-fin-lit ((ty ir/Ty) (e ir/Expr)) -> (? f64)
-    (match ty
-      ((ir/TF32) (match e ((ir/XF32 b) (if (not (fx= (fxand b 2139095040) 2139095040)) (fe/f32-of-bits b) nil)) (_ nil)))
-      ((ir/TF32x4)
-       (match e
-         ((ir/XSplat (ir/TF32x4) (ir/XF32 b)) (if (not (fx= (fxand b 2139095040) 2139095040)) (fe/f32-of-bits b) nil))
-         (_ nil)))
-      ((ir/TF64) (match e ((ir/XF64 v) (if (and (f64= v v) (f64= (f64- v v) 0.0)) v nil)) (_ nil)))
-      ((ir/TF64x2)
-       (match e ((ir/XSplat (ir/TF64x2) (ir/XF64 v)) (if (and (f64= v v) (f64= (f64- v v) 0.0)) v nil)) (_ nil)))
-      (_ nil)))
-
   ;; Match `FPmax ty (denan x hi) lo` when `lo <= hi` are finite non-NaN literals and `eq-ok` is pre-verified via O(1) `DTree-id`.
   (def match-clamp-hi-inner ((ty ir/Ty) (a ir/Expr) (hi ir/Expr) (eq-ok bool)) -> (? ir/Expr)
     (if (not eq-ok) nil
-      (if-some (hv (a64-fin-lit ty hi))
+      (if-some (hv (es/finite-float-lit ty hi))
         (match a
           ((ir/XFBin (ir/FPmax) pty (ir/XSelect sty (ir/XFCmp (ir/FEq) cty ca _) _ _) plo)
-           (if-some (lv (if (and (equal pty ty) (equal sty ty) (equal cty ty)) (a64-fin-lit ty plo) nil))
+           (if-some (lv (if (and (equal pty ty) (equal sty ty) (equal cty ty)) (es/finite-float-lit ty plo) nil))
              (if (not (f64> lv hv)) (ir/XFBin (ir/FPmax) ty ca plo) nil)
              nil))
           (_ nil))
@@ -997,39 +969,9 @@
                                (map) tvs)))
           (if (fx= (len tvs1) 0) body (fold-mul2-stmts tvs1 body nil))))))
 
-  ;; True when `ix` references `nm`.
-  (def- iexpr-mentions-p ((ix ir/IExpr) (nm str)) -> bool
-    (match ix
-      ((ir/IVar v) (equal v nm))
-      ((ir/IAdd a b) (or (iexpr-mentions-p a nm) (iexpr-mentions-p b nm)))
-      ((ir/IMulc _ a) (iexpr-mentions-p a nm))
-      ((ir/IMask _ a) (iexpr-mentions-p a nm))
-      ((ir/IClamp _ _ a) (iexpr-mentions-p a nm))
-      (_ nil)))
-
-  ;; True when `e` references `nm`.
-  (def- expr-mentions-p ((e ir/Expr) (nm str)) -> bool
-    (match e
-      ((ir/XVar v) (equal v nm))
-      ((ir/XIdx ix) (iexpr-mentions-p ix nm))
-      ((ir/XLoad _ _ ix) (iexpr-mentions-p ix nm))
-      ((ir/XBlockIn _ ix) (iexpr-mentions-p ix nm))
-      ((ir/XDelayRead _ d) (expr-mentions-p d nm))
-      ((ir/XFBin _ _ a b) (or (expr-mentions-p a nm) (expr-mentions-p b nm)))
-      ((ir/XFUn _ _ a) (expr-mentions-p a nm))
-      ((ir/XFma _ a b c) (or (expr-mentions-p a nm) (expr-mentions-p b nm) (expr-mentions-p c nm)))
-      ((ir/XFCmp _ _ a b) (or (expr-mentions-p a nm) (expr-mentions-p b nm)))
-      ((ir/XIBin _ _ a b) (or (expr-mentions-p a nm) (expr-mentions-p b nm)))
-      ((ir/XIUn _ _ a) (expr-mentions-p a nm))
-      ((ir/XICmp _ _ a b) (or (expr-mentions-p a nm) (expr-mentions-p b nm)))
-      ((ir/XSelect _ m a b) (or (expr-mentions-p m nm) (expr-mentions-p a nm) (expr-mentions-p b nm)))
-      ((ir/XGuard _ a r) (or (expr-mentions-p a nm) (expr-mentions-p r nm)))
-      ((ir/XCvt _ _ _ a) (expr-mentions-p a nm))
-      ((ir/XSplat _ a) (expr-mentions-p a nm))
-      ((ir/XExtract _ _ a) (expr-mentions-p a nm))
-      ((ir/XInsert _ _ a v) (or (expr-mentions-p a nm) (expr-mentions-p v nm)))
-      ((ir/XHadd _ a) (expr-mentions-p a nm))
-      (_ nil)))
+  ;; Check variable uses including integer indices.
+  (def- expr-mentions-p ((e ir/Expr) (name str)) -> bool
+    (ih/expr-uses-var-p e name t))
 
   ;; True when statement list `ss` references `nm` (respecting shadowing).
   (def- stmts-mention-p ((ss (list ir/Stmt)) (nm str)) -> bool
@@ -1037,7 +979,7 @@
       (match (car ss)
         ((ir/SLet v _ e) (or (expr-mentions-p e nm) (and (not (equal v nm)) (stmts-mention-p (cdr ss) nm))))
         ((ir/SSet v e) (or (equal v nm) (expr-mentions-p e nm) (stmts-mention-p (cdr ss) nm)))
-        ((ir/SStore _ _ ix v) (or (iexpr-mentions-p ix nm) (expr-mentions-p v nm) (stmts-mention-p (cdr ss) nm)))
+        ((ir/SStore _ _ ix v) (or (ih/iexpr-uses-var-p ix nm) (expr-mentions-p v nm) (stmts-mention-p (cdr ss) nm)))
         ((ir/SIf c th el)
          (or (expr-mentions-p c nm) (stmts-mention-p th nm) (stmts-mention-p el nm) (stmts-mention-p (cdr ss) nm)))
         ((ir/SFor vn _ body) (or (and (not (equal vn nm)) (stmts-mention-p body nm)) (stmts-mention-p (cdr ss) nm)))
@@ -1080,12 +1022,12 @@
         ((ir/SStore sty rn ix (ir/XVar v))
          (cond
            ((equal v nm)
-            (if (or (iexpr-mentions-p ix nm) (stmts-mention-p (cdr ss) nm)) nil
+            (if (or (ih/iexpr-uses-var-p ix nm) (stmts-mention-p (cdr ss) nm)) nil
               (append (reverse (cons (ir/SStore sty rn ix e) pre)) (cdr ss))))
-           ((iexpr-mentions-p ix nm) nil)
+           ((ih/iexpr-uses-var-p ix nm) nil)
            (t (try-fold-slet-store nm e (cdr ss) (cons (car ss) pre)))))
         ((ir/SStore _ _ ix v)
-         (if (or (iexpr-mentions-p ix nm) (expr-mentions-p v nm)) nil
+         (if (or (ih/iexpr-uses-var-p ix nm) (expr-mentions-p v nm)) nil
            (try-fold-slet-store nm e (cdr ss) (cons (car ss) pre))))
         (_ nil))))
 

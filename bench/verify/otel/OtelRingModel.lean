@@ -60,7 +60,6 @@ namespace OtelRingModel
 -- ============================================================================
 -- Section 0: Shared Constants, Map Updates, 64-Bit Wraparound & Finite Sums
 -- ============================================================================
-
 def U64_MOD : Nat := 2 ^ 64
 def U64_HALF : Nat := 2 ^ 63
 def U64_MAX : Nat := 2 ^ 64 - 1
@@ -98,135 +97,80 @@ def u64Sub (a b : Nat) : Nat := (a % U64_MOD + U64_MOD - b % U64_MOD) % U64_MOD
 
 /-- Signed 64-bit wraparound comparison `signed(a - b) >= 0`. -/
 def signedGe64 (a b : Nat) : Prop := u64Sub a b < U64_HALF
-
 theorem u64Add_lt (a b : Nat) : u64Add a b < U64_MOD :=
   Nat.mod_lt _ (by decide)
-
 theorem u64Sub_lt (a b : Nat) : u64Sub a b < U64_MOD :=
   Nat.mod_lt _ (by decide)
-
 theorem u64Sub_self (a : Nat) : u64Sub a a = 0 := by
-  unfold u64Sub U64_MOD
-  have h : a % 2 ^ 64 + 2 ^ 64 - a % 2 ^ 64 = 2 ^ 64 := by omega
-  rw [h]
-
+  unfold u64Sub U64_MOD; (have h : a % 2 ^ 64 + 2 ^ 64 - a % 2 ^ 64 = 2 ^ 64 := by omega); rw [h]
 theorem u64Sub_zero_iff {a b : Nat} (ha : a < U64_MOD) (hb : b < U64_MOD) :
     u64Sub a b = 0 ↔ a = b := by
-  unfold u64Sub
-  rw [Nat.mod_eq_of_lt ha, Nat.mod_eq_of_lt hb]
-  unfold U64_MOD at ha hb ⊢
-  constructor
-  · intro h
-    by_cases hle : b ≤ a
-    · have h1 : a + 2 ^ 64 - b = (a - b) + 2 ^ 64 := by omega
-      rw [h1, Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)] at h
-      omega
-    · rw [Nat.mod_eq_of_lt (by omega)] at h
-      omega
-  · intro h
-    subst h
-    have h1 : a + 2 ^ 64 - a = 2 ^ 64 := by omega
-    rw [h1]
-
+  unfold u64Sub; rw [Nat.mod_eq_of_lt ha, Nat.mod_eq_of_lt hb]; unfold U64_MOD at ha hb |-; constructor
+  . intro h; by_cases hle : b <= a
+    . have h1 : a + 2 ^ 64 - b = (a - b) + 2 ^ 64 := by omega
+      (rw [h1, Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)] at h); omega
+    . (rw [Nat.mod_eq_of_lt (by omega)] at h); omega
+  . intro h; subst h; (have h1 : a + 2 ^ 64 - a = 2 ^ 64 := by omega); rw [h1]
 theorem u64Sub_u64Add_right {a b d : Nat} (ha : a < U64_MOD) (hb : b < U64_MOD)
     (hfit : u64Sub a b + d < U64_MOD) :
     u64Sub (u64Add a d) b = u64Sub a b + d := by
-  unfold u64Sub at hfit ⊢
-  unfold u64Add
-  rw [Nat.mod_eq_of_lt ha, Nat.mod_eq_of_lt hb] at hfit ⊢
-  have hlt1 : (a + d) % U64_MOD < U64_MOD := Nat.mod_lt _ (by decide)
-  rw [Nat.mod_eq_of_lt hlt1]
-  unfold U64_MOD at ha hb hfit hlt1 ⊢
-  by_cases hba : b ≤ a
+  unfold u64Sub at hfit |-; unfold u64Add; rw [Nat.mod_eq_of_lt ha, Nat.mod_eq_of_lt hb] at hfit |-
+  (have hlt1 : (a + d) % U64_MOD < U64_MOD := Nat.mod_lt _ (by decide)); rw [Nat.mod_eq_of_lt hlt1]
+  unfold U64_MOD at ha hb hfit hlt1 |-; by_cases hba : b <= a
   · have hsub : (a + 2 ^ 64 - b) % 2 ^ 64 = a - b := by
       have h1 : a + 2 ^ 64 - b = (a - b) + 2 ^ 64 := by omega
       rw [h1, Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]
-    rw [hsub] at hfit ⊢
-    by_cases hwrap : a + d < 2 ^ 64
-    · rw [Nat.mod_eq_of_lt hwrap]
-      have h2 : a + d + 2 ^ 64 - b = (a - b + d) + 2 ^ 64 := by omega
+    rw [hsub] at hfit |-; by_cases hwrap : a + d < 2 ^ 64
+    . rw [Nat.mod_eq_of_lt hwrap]; have h2 : a + d + 2 ^ 64 - b = (a - b + d) + 2 ^ 64 := by omega
       rw [h2, Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]
     · have hmod : (a + d) % 2 ^ 64 = a + d - 2 ^ 64 := by
         have h1 : a + d = (a + d - 2 ^ 64) + 2 ^ 64 := by omega
         conv => lhs; rw [h1]
         rw [Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]
-      rw [hmod]
-      have h2 : a + d - 2 ^ 64 + 2 ^ 64 - b = a - b + d := by omega
-      rw [h2, Nat.mod_eq_of_lt (by omega)]
-  · have hsub : (a + 2 ^ 64 - b) % 2 ^ 64 = a + 2 ^ 64 - b := Nat.mod_eq_of_lt (by omega)
-    rw [hsub] at hfit ⊢
-    have hlt2 : a + d < 2 ^ 64 := by omega
-    rw [Nat.mod_eq_of_lt hlt2]
-    have h2 : a + d + 2 ^ 64 - b = a + 2 ^ 64 - b + d := by omega
-    rw [h2, Nat.mod_eq_of_lt (by omega)]
-
+      rw [hmod]; (have h2 : a + d - 2 ^ 64 + 2 ^ 64 - b = a - b + d := by omega); rw [h2, Nat.mod_eq_of_lt (by omega)]
+  . (have hsub : (a + 2 ^ 64 - b) % 2 ^ 64 = a + 2 ^ 64 - b := Nat.mod_eq_of_lt (by omega)); rw [hsub] at hfit |-
+    (have hlt2 : a + d < 2 ^ 64 := by omega); rw [Nat.mod_eq_of_lt hlt2]
+    (have h2 : a + d + 2 ^ 64 - b = a + 2 ^ 64 - b + d := by omega); rw [h2, Nat.mod_eq_of_lt (by omega)]
 theorem u64Sub_u64Add_left {a b d : Nat} (ha : a < U64_MOD) (hb : b < U64_MOD)
     (hle : d ≤ u64Sub a b) :
     u64Sub a (u64Add b d) = u64Sub a b - d := by
-  unfold u64Sub at hle ⊢
-  unfold u64Add
-  rw [Nat.mod_eq_of_lt ha, Nat.mod_eq_of_lt hb] at hle ⊢
-  have hlt1 : (b + d) % U64_MOD < U64_MOD := Nat.mod_lt _ (by decide)
-  rw [Nat.mod_eq_of_lt hlt1]
-  unfold U64_MOD at ha hb hle hlt1 ⊢
-  by_cases hba : b ≤ a
+  unfold u64Sub at hle |-; unfold u64Add; rw [Nat.mod_eq_of_lt ha, Nat.mod_eq_of_lt hb] at hle |-
+  (have hlt1 : (b + d) % U64_MOD < U64_MOD := Nat.mod_lt _ (by decide)); rw [Nat.mod_eq_of_lt hlt1]
+  unfold U64_MOD at ha hb hle hlt1 |-; by_cases hba : b <= a
   · have hsub : (a + 2 ^ 64 - b) % 2 ^ 64 = a - b := by
       have h1 : a + 2 ^ 64 - b = (a - b) + 2 ^ 64 := by omega
       rw [h1, Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]
-    rw [hsub] at hle ⊢
-    have hbd : b + d < 2 ^ 64 := by omega
-    rw [Nat.mod_eq_of_lt hbd]
+    rw [hsub] at hle |-; (have hbd : b + d < 2 ^ 64 := by omega); rw [Nat.mod_eq_of_lt hbd]
     have h2 : a + 2 ^ 64 - (b + d) = (a - b - d) + 2 ^ 64 := by omega
     rw [h2, Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]
-  · have hsub : (a + 2 ^ 64 - b) % 2 ^ 64 = a + 2 ^ 64 - b := Nat.mod_eq_of_lt (by omega)
-    rw [hsub] at hle ⊢
+  . (have hsub : (a + 2 ^ 64 - b) % 2 ^ 64 = a + 2 ^ 64 - b := Nat.mod_eq_of_lt (by omega)); rw [hsub] at hle |-
     by_cases hwrap : b + d < 2 ^ 64
-    · rw [Nat.mod_eq_of_lt hwrap]
-      have h2 : a + 2 ^ 64 - (b + d) = a + 2 ^ 64 - b - d := by omega
+    . rw [Nat.mod_eq_of_lt hwrap]; have h2 : a + 2 ^ 64 - (b + d) = a + 2 ^ 64 - b - d := by omega
       rw [h2, Nat.mod_eq_of_lt (by omega)]
     · have hmod : (b + d) % 2 ^ 64 = b + d - 2 ^ 64 := by
         have h1 : b + d = (b + d - 2 ^ 64) + 2 ^ 64 := by omega
         conv => lhs; rw [h1]
         rw [Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]
-      rw [hmod]
-      have h2 : a + 2 ^ 64 - (b + d - 2 ^ 64) = (a + 2 ^ 64 - b - d) + 2 ^ 64 := by omega
+      rw [hmod]; have h2 : a + 2 ^ 64 - (b + d - 2 ^ 64) = (a + 2 ^ 64 - b - d) + 2 ^ 64 := by omega
       rw [h2, Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]
-
 theorem u64Add_assoc (a b c : Nat) : u64Add (u64Add a b) c = u64Add a (b + c) := by
-  unfold u64Add
-  rw [Nat.add_mod, Nat.mod_mod, ← Nat.add_mod, Nat.add_assoc]
-
+  unfold u64Add; rw [Nat.add_mod, Nat.mod_mod, <- Nat.add_mod, Nat.add_assoc]
 theorem u64Add_u64Sub_eq {a b : Nat} (ha : a < U64_MOD) (hb : b < U64_MOD) :
     u64Add b (u64Sub a b) = a := by
-  unfold u64Add u64Sub
-  rw [Nat.mod_eq_of_lt ha, Nat.mod_eq_of_lt hb]
-  unfold U64_MOD at ha hb ⊢
-  by_cases hba : b ≤ a
+  unfold u64Add u64Sub; rw [Nat.mod_eq_of_lt ha, Nat.mod_eq_of_lt hb]; unfold U64_MOD at ha hb |-; by_cases hba : b <= a
   · have h1 : (a + 2 ^ 64 - b) % 2 ^ 64 = a - b := by
       have h0 : a + 2 ^ 64 - b = (a - b) + 2 ^ 64 := by omega
       rw [h0, Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]
-    rw [h1]
-    have h2 : b + (a - b) = a := by omega
-    rw [h2, Nat.mod_eq_of_lt ha]
-  · have h1 : (a + 2 ^ 64 - b) % 2 ^ 64 = a + 2 ^ 64 - b := Nat.mod_eq_of_lt (by omega)
-    rw [h1]
-    have h2 : b + (a + 2 ^ 64 - b) = a + 2 ^ 64 := by omega
-    rw [h2, Nat.add_mod_right, Nat.mod_eq_of_lt ha]
-
+    rw [h1]; (have h2 : b + (a - b) = a := by omega); rw [h2, Nat.mod_eq_of_lt ha]
+  . (have h1 : (a + 2 ^ 64 - b) % 2 ^ 64 = a + 2 ^ 64 - b := Nat.mod_eq_of_lt (by omega)); rw [h1]
+    (have h2 : b + (a + 2 ^ 64 - b) = a + 2 ^ 64 := by omega); rw [h2, Nat.add_mod_right, Nat.mod_eq_of_lt ha]
 theorem pow2_dvd_u64Mod {k : Nat} (hk : k ≤ 64) : 2 ^ k ∣ U64_MOD := by
-  unfold U64_MOD
-  refine ⟨2 ^ (64 - k), ?_⟩
-  rw [← Nat.pow_add]
-  have h : k + (64 - k) = 64 := by omega
-  rw [h]
-
+  unfold U64_MOD; refine .intro (2 ^ (64 - k)) ?_; rw [<- Nat.pow_add]; (have h : k + (64 - k) = 64 := by omega); rw [h]
 theorem mod_u64Mod_mod_pow2 (x : Nat) {k : Nat} (hk : k ≤ 64) :
     (x % U64_MOD) % (2 ^ k) = x % (2 ^ k) :=
   Nat.mod_mod_of_dvd x (pow2_dvd_u64Mod hk)
-
 theorem pow2_mask_eq_mod (x k : Nat) : (x &&& (2 ^ k - 1)) = x % (2 ^ k) :=
   Nat.and_two_pow_sub_one_eq_mod x k
-
 theorem u64_wrap_pow2_mask_exact (x : Nat) {k : Nat} (hk : k ≤ 64) :
     ((x % U64_MOD) &&& (2 ^ k - 1)) = x % (2 ^ k) := by
   rw [pow2_mask_eq_mod, mod_u64Mod_mod_pow2 x hk]
@@ -235,47 +179,25 @@ theorem u64_wrap_pow2_mask_exact (x : Nat) {k : Nat} (hk : k ≤ 64) :
 def sumRange : Nat → (Nat → Nat) → Nat
   | 0, _ => 0
   | n + 1, f => sumRange n f + f n
-
 theorem sumRange_zero (n : Nat) : sumRange n (fun _ => 0) = 0 := by
-  induction n with
-  | zero => rfl
-  | succ k ih => simp [sumRange, ih]
-
+  induction n with | zero => rfl | succ k ih => simp [sumRange, ih]
 theorem sumRange_congr {n : Nat} {f g : Nat → Nat} (h : ∀ j, j < n → f j = g j) :
     sumRange n f = sumRange n g := by
-  induction n with
-  | zero => rfl
-  | succ k ih =>
-    unfold sumRange
-    rw [ih (fun j hj => h j (by omega)), h k (by omega)]
-
+  induction n with | zero => rfl | succ k ih => unfold sumRange; rw [ih (fun j hj => h j (by omega)), h k (by omega)]
 theorem sumRange_upd_eq (n : Nat) (f : Nat → Nat) {i : Nat} (hi : i < n) (v : Nat) :
     sumRange n (upd f i v) + f i = sumRange n f + v := by
   induction n with
-  | zero => omega
-  | succ k ih =>
-    unfold sumRange
-    by_cases heq : k = i
-    · subst heq
-      have hcong : sumRange k (upd f k v) = sumRange k f :=
-        sumRange_congr (fun j hj => upd_other f v (by omega))
-      rw [hcong, upd_same]
-      omega
-    · have hik : i < k := by omega
-      have ihk := ih hik
-      rw [upd_other f v heq]
-      omega
-
+  | zero => omega | succ k ih =>
+    unfold sumRange; by_cases heq : k = i
+    . subst heq
+      have hcong : sumRange k (upd f k v) = sumRange k f := sumRange_congr (fun j hj => upd_other f v (by omega))
+      rw [hcong, upd_same]; omega
+    . (have hik : i < k := by omega); have ihk := ih hik; rw [upd_other f v heq]; omega
 theorem term_le_sumRange (n : Nat) (f : Nat → Nat) {i : Nat} (hi : i < n) :
     f i ≤ sumRange n f := by
   induction n with
   | zero => omega
-  | succ k ih =>
-    unfold sumRange
-    by_cases heq : i = k
-    · subst heq; omega
-    · have h1 := ih (by omega)
-      omega
+  | succ k ih => unfold sumRange; by_cases heq : i = k; (. subst heq; omega); . (have h1 := ih (by omega)); omega
 
 -- ============================================================================
 -- Section 1: Ring (Slot + Two-Segment Byte Rings, 64-Bit Wraparound, SPSC)
@@ -296,25 +218,19 @@ structure RingState where
   slotPayload : Nat → Nat
   slotRecLen : Nat → Nat
   absQ : List (Nat × Nat)
-
 def physSlotCap (s : RingState) : Nat := 2 ^ s.physSlotPow
 def physByteCap (s : RingState) : Nat := 2 ^ s.physBytePow
 def slotCount (s : RingState) : Nat := u64Sub s.tail s.head
 def byteCount (s : RingState) : Nat := u64Sub s.byteTail s.byteHead
 def isEmpty (s : RingState) : Prop := s.head = s.tail
 def isFull (s : RingState) : Prop := slotCount s = s.effSlotCap
-
 def sumByteLens : List (Nat × Nat) → Nat
   | [] => 0
   | (_, l) :: rest => l + sumByteLens rest
-
 theorem sumByteLens_append (xs ys : List (Nat × Nat)) :
     sumByteLens (xs ++ ys) = sumByteLens xs + sumByteLens ys := by
   induction xs with
-  | nil => simp [sumByteLens]
-  | cons hd tl ih =>
-    rcases hd with ⟨p, l⟩
-    simp [sumByteLens, ih, Nat.add_assoc]
+  | nil => simp [sumByteLens] | cons hd tl ih => cases hd; rename_i p l; simp [sumByteLens, ih, Nat.add_assoc]
 
 /-- First contiguous byte segment length from `byte_tail % phys_byte_cap` to end of buffer. -/
 def writeOff (s : RingState) : Nat := s.byteTail % physByteCap s
@@ -375,67 +291,40 @@ structure Inv (s : RingState) : Prop where
   slotMatch : ∀ k (hk : k < s.absQ.length),
     s.slotPayload (u64Add s.head k % physSlotCap s) = (s.absQ[k]).1 ∧
     s.slotRecLen (u64Add s.head k % physSlotCap s) = (s.absQ[k]).2
-
 theorem physSlotCap_le_half {s : RingState} (h : Inv s) : physSlotCap s ≤ U64_HALF := by
-  unfold physSlotCap U64_HALF
-  have hp : s.physSlotPow ≤ 63 := by have := h.slotPowBound; omega
+  unfold physSlotCap U64_HALF; have hp : s.physSlotPow <= 63 := by have := h.slotPowBound; omega
   exact Nat.pow_le_pow_right (by decide) hp
-
 theorem physByteCap_le_half {s : RingState} (h : Inv s) : physByteCap s ≤ U64_HALF := by
-  unfold physByteCap U64_HALF
-  have hp : s.physBytePow ≤ 63 := by have := h.bytePowBound; omega
+  unfold physByteCap U64_HALF; have hp : s.physBytePow <= 63 := by have := h.bytePowBound; omega
   exact Nat.pow_le_pow_right (by decide) hp
-
 private theorem add_mod_ne_of_lt {base d1 d2 cap : Nat}
     (h12 : d1 < d2) (hcap : d2 - d1 < cap) :
     (base + d1) % cap ≠ (base + d2) % cap := by
-  intro heq
-  have hpos : 0 < cap := by omega
-  have ha : base + d1 = cap * ((base + d1) / cap) + (base + d1) % cap :=
-    (Nat.div_add_mod (base + d1) cap).symm
-  have hb : base + d2 = cap * ((base + d2) / cap) + (base + d2) % cap :=
-    (Nat.div_add_mod (base + d2) cap).symm
+  intro heq; have hpos : 0 < cap := by omega
+  have ha : base + d1 = cap * ((base + d1) / cap) + (base + d1) % cap := (Nat.div_add_mod (base + d1) cap).symm
+  have hb : base + d2 = cap * ((base + d2) / cap) + (base + d2) % cap := (Nat.div_add_mod (base + d2) cap).symm
   have hq : (base + d1) / cap < (base + d2) / cap := by
     by_cases hle : (base + d2) / cap ≤ (base + d1) / cap
-    · have hmul : cap * ((base + d2) / cap) ≤ cap * ((base + d1) / cap) :=
-        Nat.mul_le_mul_left cap hle
-      omega
-    · omega
-  have hmul : cap * ((base + d1) / cap + 1) ≤ cap * ((base + d2) / cap) :=
-    Nat.mul_le_mul_left cap hq
-  rw [Nat.mul_add, Nat.mul_one] at hmul
-  omega
-
+    . have hmul : cap * ((base + d2) / cap) <= cap * ((base + d1) / cap) := Nat.mul_le_mul_left cap hle; omega
+    . omega
+  have hmul : cap * ((base + d1) / cap + 1) <= cap * ((base + d2) / cap) := Nat.mul_le_mul_left cap hq
+  rw [Nat.mul_add, Nat.mul_one] at hmul; omega
 theorem live_slots_distinct {s : RingState} (h : Inv s) {k1 k2 : Nat}
     (hk12 : k1 < k2) (hk2 : k2 < slotCount s) :
     u64Add s.head k1 % physSlotCap s ≠ u64Add s.head k2 % physSlotCap s := by
-  unfold u64Add physSlotCap
-  have hp : s.physSlotPow ≤ 64 := by have := h.slotPowBound; omega
-  rw [mod_u64Mod_mod_pow2 _ hp, mod_u64Mod_mod_pow2 _ hp]
-  have hlt : k2 - k1 < 2 ^ s.physSlotPow := by
-    have h1 := h.slotCountBound
-    have h2 := h.effSlotBound.2
-    unfold physSlotCap at h2
-    omega
+  unfold u64Add physSlotCap; have hp : s.physSlotPow <= 64 := by have := h.slotPowBound; omega
+  rw [mod_u64Mod_mod_pow2 _ hp, mod_u64Mod_mod_pow2 _ hp]; have hlt : k2 - k1 < 2 ^ s.physSlotPow := by
+    have h1 := h.slotCountBound; have h2 := h.effSlotBound.2; unfold physSlotCap at h2; omega
   exact add_mod_ne_of_lt hk12 hlt
-
 theorem step_preserves_inv {s s' : RingState} (h : Inv s) (hstep : Step s s') : Inv s' := by
   cases hstep with
   | push caller payload recLen _ hslot hbyte =>
-    have hscHalf := physSlotCap_le_half h
-    have hbcHalf := physByteCap_le_half h
+    have hscHalf := physSlotCap_le_half h; have hbcHalf := physByteCap_le_half h
     have hscFit : slotCount s + 1 < U64_MOD := by
-      have := h.effSlotBound.2
-      unfold U64_MOD
-      unfold U64_HALF at hscHalf
-      omega
+      have := h.effSlotBound.2; unfold U64_MOD; unfold U64_HALF at hscHalf; omega
     have hbcFit : byteCount s + recLen < U64_MOD := by
-      have := h.effByteBound.2
-      unfold U64_MOD
-      unfold U64_HALF at hbcHalf
-      omega
-    have hNewSlotCnt : u64Sub (u64Add s.tail 1) s.head = slotCount s + 1 :=
-      u64Sub_u64Add_right h.tailLt h.headLt hscFit
+      have := h.effByteBound.2; unfold U64_MOD; unfold U64_HALF at hbcHalf; omega
+    have hNewSlotCnt : u64Sub (u64Add s.tail 1) s.head = slotCount s + 1 := u64Sub_u64Add_right h.tailLt h.headLt hscFit
     have hNewByteCnt : u64Sub (u64Add s.byteTail recLen) s.byteHead = byteCount s + recLen :=
       u64Sub_u64Add_right h.byteTailLt h.byteHeadLt hbcFit
     refine
@@ -444,54 +333,31 @@ theorem step_preserves_inv {s s' : RingState} (h : Inv s) (hstep : Step s s') : 
         byteTailLt := u64Add_lt _ _
         slotCountBound := by unfold slotCount; dsimp; rw [hNewSlotCnt]; omega
         byteCountBound := by unfold byteCount; dsimp; rw [hNewByteCnt]; omega
-        qLenEq := by
-          unfold slotCount; dsimp
-          rw [hNewSlotCnt, List.length_append, List.length_singleton, h.qLenEq]
+        qLenEq := by unfold slotCount; dsimp; rw [hNewSlotCnt, List.length_append, List.length_singleton, h.qLenEq]
         qBytesEq := by
-          unfold byteCount; dsimp
-          rw [hNewByteCnt, sumByteLens_append, sumByteLens, sumByteLens, h.qBytesEq]
-          omega
+          unfold byteCount; dsimp; rw [hNewByteCnt, sumByteLens_append, sumByteLens, sumByteLens, h.qBytesEq]; omega
         slotMatch := ?_ }
-    intro k hk
-    dsimp [physSlotCap] at hk ⊢
-    rw [List.length_append, List.length_singleton] at hk
+    intro k hk; dsimp [physSlotCap] at hk |-; rw [List.length_append, List.length_singleton] at hk
     by_cases hlt : k < s.absQ.length
-    · have hget : (s.absQ ++ [(payload, recLen)])[k] = s.absQ[k] :=
-        List.getElem_append_left hlt
-      rw [hget]
+    . have hget : (s.absQ ++ [(payload, recLen)])[k] = s.absQ[k] := List.getElem_append_left hlt; rw [hget]
       have hne : u64Add s.head k % 2 ^ s.physSlotPow ≠ s.tail % 2 ^ s.physSlotPow := by
-        have hteq : s.tail = u64Add s.head (slotCount s) :=
-          (u64Add_u64Sub_eq h.tailLt h.headLt).symm
-        rw [hteq]
-        unfold u64Add
-        have hp : s.physSlotPow ≤ 64 := by have := h.slotPowBound; omega
+        have hteq : s.tail = u64Add s.head (slotCount s) := (u64Add_u64Sub_eq h.tailLt h.headLt).symm; rw [hteq]
+        unfold u64Add; have hp : s.physSlotPow <= 64 := by have := h.slotPowBound; omega
         rw [mod_u64Mod_mod_pow2 _ hp, mod_u64Mod_mod_pow2 _ hp]
         have hkd : k < slotCount s := by rw [← h.qLenEq]; exact hlt
         have hcap : slotCount s - k < 2 ^ s.physSlotPow := by
-          have h1 := h.effSlotBound.2
-          unfold physSlotCap at h1
-          omega
+          have h1 := h.effSlotBound.2; unfold physSlotCap at h1; omega
         exact add_mod_ne_of_lt hkd hcap
-      rw [upd_other _ _ hne, upd_other _ _ hne]
-      exact h.slotMatch k hlt
-    · have hkeq : k = s.absQ.length := by omega
-      subst hkeq
-      have hget : (s.absQ ++ [(payload, recLen)])[s.absQ.length] = (payload, recLen) := by
-        simp
-      rw [hget, h.qLenEq]
-      have hteq : u64Add s.head (slotCount s) = s.tail :=
-        u64Add_u64Sub_eq h.tailLt h.headLt
-      rw [hteq, upd_same, upd_same]
-      exact ⟨rfl, rfl⟩
+      rw [upd_other _ _ hne, upd_other _ _ hne]; exact h.slotMatch k hlt
+    . (have hkeq : k = s.absQ.length := by omega); subst hkeq
+      (have hget : (s.absQ ++ [(payload, recLen)])[s.absQ.length] = (payload, recLen) := by simp); rw [hget, h.qLenEq]
+      have hteq : u64Add s.head (slotCount s) = s.tail := u64Add_u64Sub_eq h.tailLt h.headLt
+      rw [hteq, upd_same, upd_same]; exact .intro rfl rfl
   | pop payload recLen rest hq =>
     have hqLen : s.absQ.length = rest.length + 1 := by rw [hq]; simp
     have hscPos : 1 ≤ slotCount s := by rw [← h.qLenEq, hqLen]; omega
-    have hbcLe : recLen ≤ byteCount s := by
-      have hb := h.qBytesEq
-      rw [hq, sumByteLens] at hb
-      omega
-    have hNewSlotCnt : u64Sub s.tail (u64Add s.head 1) = slotCount s - 1 :=
-      u64Sub_u64Add_left h.tailLt h.headLt hscPos
+    have hbcLe : recLen <= byteCount s := by have hb := h.qBytesEq; rw [hq, sumByteLens] at hb; omega
+    have hNewSlotCnt : u64Sub s.tail (u64Add s.head 1) = slotCount s - 1 := u64Sub_u64Add_left h.tailLt h.headLt hscPos
     have hNewByteCnt : u64Sub s.byteTail (u64Add s.byteHead recLen) = byteCount s - recLen :=
       u64Sub_u64Add_left h.byteTailLt h.byteHeadLt hbcLe
     refine
@@ -501,20 +367,11 @@ theorem step_preserves_inv {s s' : RingState} (h : Inv s) (hstep : Step s s') : 
         slotCountBound := by unfold slotCount; dsimp; rw [hNewSlotCnt]; have := h.slotCountBound; omega
         byteCountBound := by unfold byteCount; dsimp; rw [hNewByteCnt]; have := h.byteCountBound; omega
         qLenEq := by unfold slotCount; dsimp; rw [hNewSlotCnt, ← h.qLenEq, hqLen]; omega
-        qBytesEq := by
-          unfold byteCount; dsimp
-          rw [hNewByteCnt, ← h.qBytesEq, hq, sumByteLens]
-          omega
+        qBytesEq := by unfold byteCount; dsimp; rw [hNewByteCnt, <- h.qBytesEq, hq, sumByteLens]; omega
         slotMatch := ?_ }
-    intro k hk
-    dsimp at hk ⊢
-    rw [u64Add_assoc, Nat.add_comm 1 k]
-    have hk1 : k + 1 < s.absQ.length := by rw [hqLen]; omega
-    have hm := h.slotMatch (k + 1) hk1
-    have hget : s.absQ[k + 1] = rest[k] := by
-      simp [hq]
-    rw [hget] at hm
-    exact hm
+    intro k hk; dsimp at hk |-; rw [u64Add_assoc, Nat.add_comm 1 k]
+    (have hk1 : k + 1 < s.absQ.length := by rw [hqLen]; omega); have hm := h.slotMatch (k + 1) hk1
+    (have hget : s.absQ[k + 1] = rest[k] := by simp [hq]); rw [hget] at hm; exact hm
   | purgeReset =>
     refine
       { h with
@@ -528,44 +385,31 @@ theorem step_preserves_inv {s s' : RingState} (h : Inv s) (hstep : Step s s') : 
   | lowerEffCap newSlotCap newByteCap hempty hs1 hs2 hb1 hb2 =>
     have hsc0 : slotCount s = 0 := (u64Sub_zero_iff h.tailLt h.headLt).mpr hempty.symm
     have hqNil : s.absQ = [] := List.eq_nil_of_length_eq_zero (by rw [h.qLenEq, hsc0])
-    have hbc0 : byteCount s = 0 := by rw [← h.qBytesEq, hqNil]; rfl
-    refine
+    (have hbc0 : byteCount s = 0 := by rw [<- h.qBytesEq, hqNil]; rfl); refine
       { h with
         effSlotBound := ⟨hs1, hs2⟩
         effByteBound := ⟨hb1, hb2⟩
         slotCountBound := by unfold slotCount at hsc0 ⊢; dsimp; omega
         byteCountBound := by unfold byteCount at hbc0 |-; dsimp; omega }
-
 theorem reachable_inv {init s : RingState} (h0 : Inv init) (hr : Reachable init s) : Inv s := by
-  induction hr with
-  | refl => exact h0
-  | step _ hstep ih => exact step_preserves_inv ih hstep
-
+  induction hr with | refl => exact h0 | step _ hstep ih => exact step_preserves_inv ih hstep
 theorem empty_iff_slotCount_zero {s : RingState} (h : Inv s) :
     isEmpty s ↔ slotCount s = 0 := by
-  unfold isEmpty slotCount
-  constructor
-  · intro heq; rw [heq, u64Sub_self]
-  · intro hz; exact ((u64Sub_zero_iff h.tailLt h.headLt).mp hz).symm
-
+  unfold isEmpty slotCount; constructor; . intro heq; rw [heq, u64Sub_self]
+  . intro hz; exact ((u64Sub_zero_iff h.tailLt h.headLt).mp hz).symm
 theorem empty_implies_byteCount_zero {s : RingState} (h : Inv s) (he : isEmpty s) :
     byteCount s = 0 := by
   have hsc0 : slotCount s = 0 := (empty_iff_slotCount_zero h).mp he
-  have hqNil : s.absQ = [] := List.eq_nil_of_length_eq_zero (by rw [h.qLenEq, hsc0])
-  rw [← h.qBytesEq, hqNil]
-  rfl
-
+  (have hqNil : s.absQ = [] := List.eq_nil_of_length_eq_zero (by rw [h.qLenEq, hsc0])); rw [<- h.qBytesEq, hqNil]; rfl
 theorem two_segment_bounds (s : RingState) {recLen : Nat}
     (hrec : recLen ≤ physByteCap s) :
     seg1Len s recLen + seg2Len s recLen = recLen ∧
     writeOff s + seg1Len s recLen ≤ physByteCap s ∧
     seg2Len s recLen ≤ writeOff s := by
   have hcapPos : 0 < physByteCap s := by unfold physByteCap; exact Nat.two_pow_pos _
-  have hwo : writeOff s < physByteCap s := Nat.mod_lt _ hcapPos
-  unfold seg2Len seg1Len
-  by_cases hle : recLen ≤ physByteCap s - writeOff s
-  · rw [Nat.min_eq_left hle]; omega
-  · rw [Nat.min_eq_right (by omega)]; omega
+  have hwo : writeOff s < physByteCap s := Nat.mod_lt _ hcapPos; unfold seg2Len seg1Len
+  by_cases hle : recLen <= physByteCap s - writeOff s; . rw [Nat.min_eq_left hle]; omega
+  . rw [Nat.min_eq_right (by omega)]; omega
 
 /-- Write `data` sequentially into a circular byte buffer of capacity `cap` starting at `off`. -/
 def writeRingBytes (buf : Nat → Nat) (cap off : Nat) : List Nat → (Nat → Nat)
@@ -590,83 +434,52 @@ def readTwoSeg (buf : Nat → Nat) (cap off len : Nat) : List Nat :=
   let s1 := min len (cap - wo)
   let s2 := len - s1
   readRingBytes buf cap wo s1 ++ readRingBytes buf cap 0 s2
-
 theorem writeRingBytes_append (buf : Nat → Nat) (cap off : Nat) (xs ys : List Nat) :
     writeRingBytes buf cap off (xs ++ ys) =
       writeRingBytes (writeRingBytes buf cap off xs) cap (off + xs.length) ys := by
   induction xs generalizing buf off with
-  | nil => simp [writeRingBytes]
-  | cons b rest ih =>
-    simp only [List.cons_append, List.length_cons, writeRingBytes]
-    rw [ih]
-    have h : off + 1 + rest.length = off + (rest.length + 1) := by omega
-    rw [h]
-
+  | nil => simp [writeRingBytes] | cons b rest ih =>
+    simp only [List.cons_append, List.length_cons, writeRingBytes]; rw [ih]
+    (have h : off + 1 + rest.length = off + (rest.length + 1) := by omega); rw [h]
 theorem readRingBytes_add (buf : Nat → Nat) (cap off n1 n2 : Nat) :
     readRingBytes buf cap off (n1 + n2) =
       readRingBytes buf cap off n1 ++ readRingBytes buf cap (off + n1) n2 := by
   induction n1 generalizing off with
-  | zero => simp [readRingBytes]
-  | succ k ih =>
-    have h1 : k + 1 + n2 = (k + n2) + 1 := by omega
-    rw [h1]
-    simp only [readRingBytes, List.cons_append]
-    rw [ih]
-    have h2 : off + 1 + k = off + (k + 1) := by omega
-    rw [h2]
-
+  | zero => simp [readRingBytes] | succ k ih =>
+    (have h1 : k + 1 + n2 = (k + n2) + 1 := by omega); rw [h1]; simp only [readRingBytes, List.cons_append]; rw [ih]
+    (have h2 : off + 1 + k = off + (k + 1) := by omega); rw [h2]
 theorem writeRingBytes_mod_eq (buf : Nat → Nat) (cap off1 off2 : Nat) (xs : List Nat)
     (hmod : off1 % cap = off2 % cap) :
     writeRingBytes buf cap off1 xs = writeRingBytes buf cap off2 xs := by
   induction xs generalizing buf off1 off2 with
-  | nil => rfl
-  | cons b rest ih =>
-    simp only [writeRingBytes, hmod]
-    apply ih
-    rw [Nat.add_mod, hmod, ← Nat.add_mod]
-
+  | nil => rfl | cons b rest ih => simp only [writeRingBytes, hmod]; apply ih; rw [Nat.add_mod, hmod, <- Nat.add_mod]
 theorem readRingBytes_mod_eq (buf : Nat → Nat) (cap off1 off2 len : Nat)
     (hmod : off1 % cap = off2 % cap) :
     readRingBytes buf cap off1 len = readRingBytes buf cap off2 len := by
   induction len generalizing off1 off2 with
   | zero => rfl
-  | succ k ih =>
-    simp only [readRingBytes, hmod]
-    congr 1
-    apply ih
-    rw [Nat.add_mod, hmod, ← Nat.add_mod]
-
+  | succ k ih => simp only [readRingBytes, hmod]; congr 1; apply ih; rw [Nat.add_mod, hmod, <- Nat.add_mod]
 theorem writeRingBytes_preserves_outside (buf : Nat → Nat) {cap off x : Nat} (xs : List Nat)
     (hout : ∀ d, d < xs.length → (off + d) % cap ≠ x) :
     writeRingBytes buf cap off xs x = buf x := by
   induction xs generalizing buf off with
-  | nil => rfl
-  | cons b rest ih =>
+  | nil => rfl | cons b rest ih =>
     simp only [writeRingBytes]
     rw [ih (upd buf (off % cap) b) (fun d hd => by
-      have h1 := hout (d + 1) (by simp; omega)
-      have he : off + 1 + d = off + (d + 1) := by omega
+      (have h1 := hout (d + 1) (by simp; omega)); have he : off + 1 + d = off + (d + 1) := by omega
       rw [he]; exact h1)]
-    have h0 : off % cap ≠ x := by simpa using hout 0 (by simp)
-    exact upd_other buf b (Ne.symm h0)
-
+    (have h0 : Ne (off % cap) x := by simpa using hout 0 (by simp)); exact upd_other buf b (Ne.symm h0)
 theorem readRingBytes_writeRingBytes_exact (buf : Nat → Nat) {cap off : Nat} (xs : List Nat)
     (hlen : xs.length ≤ cap) :
     readRingBytes (writeRingBytes buf cap off xs) cap off xs.length = xs := by
   induction xs generalizing buf off with
-  | nil => rfl
-  | cons b rest ih =>
+  | nil => rfl | cons b rest ih =>
     simp only [List.length_cons, writeRingBytes, readRingBytes]
     have hhead : writeRingBytes (upd buf (off % cap) b) cap (off + 1) rest (off % cap) = b := by
       rw [writeRingBytes_preserves_outside _ rest (fun d hd => by
-        have hlt : 0 < d + 1 := by omega
-        have hsub : (d + 1) - 0 < cap := by simp at hlen; omega
-        have hne := add_mod_ne_of_lt (base := off) hlt hsub
-        intro heq
-        apply hne
-        have he : off + 1 + d = off + (d + 1) := by omega
-        rw [he] at heq
-        simpa using heq.symm)]
+        (have hlt : 0 < d + 1 := by omega); have hsub : (d + 1) - 0 < cap := by simp at hlen; omega
+        have hne := add_mod_ne_of_lt (base := off) hlt hsub; intro heq; apply hne
+        (have he : off + 1 + d = off + (d + 1) := by omega); rw [he] at heq; simpa using heq.symm)]
       exact upd_same buf (off % cap) b
     rw [hhead, ih (upd buf (off % cap) b) (by simp at hlen; omega)]
 
@@ -679,53 +492,37 @@ theorem two_segment_write_read_roundtrip (buf : Nat → Nat) {cap off : Nat} (da
       min data.length (cap - off % cap) := by
     rw [List.length_take]; omega
   have hwriteEq : writeTwoSeg buf cap off data = writeRingBytes buf cap off data := by
-    unfold writeTwoSeg
-    dsimp only
+    unfold writeTwoSeg; dsimp only
     conv => rhs; rw [← List.take_append_drop (min data.length (cap - off % cap)) data]
     rw [writeRingBytes_append, hs1Eq]
     have h1 : writeRingBytes buf cap (off % cap) (data.take (min data.length (cap - off % cap))) =
         writeRingBytes buf cap off (data.take (min data.length (cap - off % cap))) :=
       writeRingBytes_mod_eq buf cap (off % cap) off _ (Nat.mod_mod _ _)
-    rw [h1]
-    by_cases hwrap : data.length ≤ cap - off % cap
+    rw [h1]; by_cases hwrap : data.length <= cap - off % cap
     · have hdrop : data.drop (min data.length (cap - off % cap)) = [] := by
         rw [Nat.min_eq_left hwrap]; exact List.drop_eq_nil_of_le (Nat.le_refl _)
       rw [hdrop]; rfl
-    · have hmin : min data.length (cap - off % cap) = cap - off % cap :=
-        Nat.min_eq_right (by omega)
-      rw [hmin]
+    . (have hmin : min data.length (cap - off % cap) = cap - off % cap := Nat.min_eq_right (by omega)); rw [hmin]
       apply writeRingBytes_mod_eq
       have hsub : (cap - off % cap) % cap = cap - off % cap := Nat.mod_eq_of_lt (by omega)
-      rw [Nat.zero_mod, Nat.add_mod, hsub]
-      have hsum : off % cap + (cap - off % cap) = cap := by omega
+      rw [Nat.zero_mod, Nat.add_mod, hsub]; have hsum : off % cap + (cap - off % cap) = cap := by omega
       rw [hsum, Nat.mod_self]
   have hreadEq : ∀ b, readTwoSeg b cap off data.length = readRingBytes b cap off data.length := by
-    intro b
-    unfold readTwoSeg
-    dsimp only
-    have hsplit : data.length =
+    intro b; unfold readTwoSeg; dsimp only; have hsplit : data.length =
         min data.length (cap - off % cap) + (data.length - min data.length (cap - off % cap)) := by
       omega
     conv => rhs; rw [hsplit]
     rw [readRingBytes_add]
-    have h1 := readRingBytes_mod_eq b cap (off % cap) off
-      (min data.length (cap - off % cap)) (Nat.mod_mod _ _)
-    rw [h1]
-    congr 1
-    by_cases hwrap : data.length ≤ cap - off % cap
+    have h1 := readRingBytes_mod_eq b cap (off % cap) off (min data.length (cap - off % cap)) (Nat.mod_mod _ _); rw [h1]
+    congr 1; by_cases hwrap : data.length <= cap - off % cap
     · have hz : data.length - min data.length (cap - off % cap) = 0 := by
         rw [Nat.min_eq_left hwrap]; omega
       rw [hz]; rfl
-    · have hmin : min data.length (cap - off % cap) = cap - off % cap :=
-        Nat.min_eq_right (by omega)
-      rw [hmin]
-      apply readRingBytes_mod_eq
-      have hsub : (cap - off % cap) % cap = cap - off % cap := Nat.mod_eq_of_lt (by omega)
-      rw [Nat.zero_mod, Nat.add_mod, hsub]
-      have hsum : off % cap + (cap - off % cap) = cap := by omega
+    . (have hmin : min data.length (cap - off % cap) = cap - off % cap := Nat.min_eq_right (by omega)); rw [hmin]
+      apply readRingBytes_mod_eq; have hsub : (cap - off % cap) % cap = cap - off % cap := Nat.mod_eq_of_lt (by omega)
+      rw [Nat.zero_mod, Nat.add_mod, hsub]; have hsum : off % cap + (cap - off % cap) = cap := by omega
       rw [hsum, Nat.mod_self]
-  rw [hreadEq, hwriteEq]
-  exact readRingBytes_writeRingBytes_exact buf data hlen
+  rw [hreadEq, hwriteEq]; exact readRingBytes_writeRingBytes_exact buf data hlen
 
 /-- Two-segment byte ring write `[byte_tail, byte_tail + recLen) mod physByteCap` is strictly
     disjoint from all live unread bytes `[byte_head, byte_tail) mod physByteCap`. -/
@@ -736,19 +533,14 @@ theorem two_segment_write_disjoint_from_unread {s : RingState} (h : Inv s) {recL
     False := by
   rcases hunread with ⟨d1, hd1, hx1⟩
   rcases hwrite with ⟨d2, hd2, hx2⟩
-  have hbt : s.byteTail = u64Add s.byteHead (byteCount s) :=
-    (u64Add_u64Sub_eq h.byteTailLt h.byteHeadLt).symm
-  have hp : s.physBytePow ≤ 64 := by have := h.bytePowBound; omega
-  have hmod2 : (s.byteTail + d2) % physByteCap s =
+  have hbt : s.byteTail = u64Add s.byteHead (byteCount s) := (u64Add_u64Sub_eq h.byteTailLt h.byteHeadLt).symm
+  (have hp : s.physBytePow <= 64 := by have := h.bytePowBound; omega); have hmod2 : (s.byteTail + d2) % physByteCap s =
       (s.byteHead + (byteCount s + d2)) % physByteCap s := by
     rw [hbt]
     unfold u64Add physByteCap
     rw [Nat.add_mod, mod_u64Mod_mod_pow2 _ hp, ← Nat.add_mod, Nat.add_assoc]
-  rw [hmod2] at hx2
-  have hlt : d1 < byteCount s + d2 := by omega
-  have hcap : (byteCount s + d2) - d1 < physByteCap s := by
-    have h2 := h.effByteBound.2
-    omega
+  rw [hmod2] at hx2; have hlt : d1 < byteCount s + d2 := by omega
+  have hcap : (byteCount s + d2) - d1 < physByteCap s := by have h2 := h.effByteBound.2; omega
   exact add_mod_ne_of_lt hlt hcap (hx1.symm.trans hx2)
 
 /-- Concrete 4 KiB (`cap = 4096`) wrapped two-segment byte-ring round-trip witness at
@@ -773,54 +565,36 @@ theorem wrapped_4k_two_segment_byte_roundtrip_witness :
       byteHead := U64_MOD - 128, byteTail := U64_MOD - 32,
       slotPayload := fun _ => 1, slotRecLen := fun _ => 96, absQ := [(1, 96)] }
   have hbc : byteCount s = 96 := by unfold byteCount u64Sub U64_MOD; decide
-  have hsc : slotCount s = 1 := by unfold slotCount u64Sub U64_MOD; decide
-  have hcap : physByteCap s = 4096 := rfl
-  have hwo : writeOff s = 4064 := by decide
-  have hbtMod : s.byteTail % 4096 = 4064 := hwo
+  (have hsc : slotCount s = 1 := by unfold slotCount u64Sub U64_MOD; decide); have hcap : physByteCap s = 4096 := rfl
+  (have hwo : writeOff s = 4064 := by decide); have hbtMod : s.byteTail % 4096 = 4064 := hwo
   have hInv : Inv s := .mk (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)
     (by decide) (by decide) (by decide) (by decide) (by decide) (fun k hk => by
-      have hk0 : k = 0 := by simp [s] at hk; omega
-      subst hk0; simp [s])
+      (have hk0 : k = 0 := by simp [s] at hk; omega); subst hk0; simp [s])
   let payload : List Nat := List.replicate 32 0xAA ++ List.replicate 32 0x55
   let buf' := writeTwoSeg (fun _ => 0) (physByteCap s) s.byteTail payload
-  have hlen : payload.length = 64 := by simp [payload]
-  have hcapPos : 0 < physByteCap s := by rw [hcap]; omega
+  (have hlen : payload.length = 64 := by simp [payload]); have hcapPos : 0 < physByteCap s := by rw [hcap]; omega
   have hrt : readTwoSeg buf' (physByteCap s) s.byteTail payload.length = payload :=
     two_segment_write_read_roundtrip (fun _ => 0) payload hcapPos (by rw [hlen, hcap]; omega)
   have hdisj : ∀ x, inModInterval s.byteHead (byteCount s) (physByteCap s) x → buf' x = 0 := by
-    intro x hx
-    have hwriteEq : buf' = writeRingBytes (fun _ => 0) (physByteCap s) s.byteTail payload := by
-      dsimp [buf']
-      unfold writeTwoSeg
-      dsimp only
-      rw [hcap, hbtMod, hlen]
-      have hmin : min 64 (4096 - 4064) = 32 := by omega
-      rw [hmin]
+    intro x hx; have hwriteEq : buf' = writeRingBytes (fun _ => 0) (physByteCap s) s.byteTail payload := by
+      dsimp [buf']; unfold writeTwoSeg; dsimp only; rw [hcap, hbtMod, hlen]
+      (have hmin : min 64 (4096 - 4064) = 32 := by omega); rw [hmin]
       conv => rhs; rw [← List.take_append_drop 32 payload]
-      rw [writeRingBytes_append]
-      have htk : (payload.take 32).length = 32 := by rw [List.length_take, hlen]; omega
-      rw [htk]
-      have h1 : writeRingBytes (fun _ => 0) 4096 4064 (payload.take 32) =
+      rw [writeRingBytes_append]; have htk : (payload.take 32).length = 32 := by rw [List.length_take, hlen]; omega
+      rw [htk]; have h1 : writeRingBytes (fun _ => 0) 4096 4064 (payload.take 32) =
           writeRingBytes (fun _ => 0) 4096 s.byteTail (payload.take 32) :=
         writeRingBytes_mod_eq _ 4096 4064 s.byteTail _ (by rw [hbtMod])
-      rw [h1]
-      apply writeRingBytes_mod_eq
-      rw [Nat.add_mod, hbtMod]
-    rw [hwriteEq]
-    apply writeRingBytes_preserves_outside
-    intro d hd heq
-    rw [hlen] at hd
+      rw [h1]; apply writeRingBytes_mod_eq; rw [Nat.add_mod, hbtMod]
+    rw [hwriteEq]; apply writeRingBytes_preserves_outside; intro d hd heq; rw [hlen] at hd
     exact two_segment_write_disjoint_from_unread hInv (recLen := 64) (x := x)
       (by rw [hbc]; dsimp [s]; omega) hx ⟨d, hd, heq.symm⟩
   have hseg1 : seg1Len s 64 = 32 := by unfold seg1Len; rw [hcap, hwo]; omega
   have hseg2 : seg2Len s 64 = 32 := by unfold seg2Len; rw [hseg1]
   have hbe : u64Add s.byteTail 64 = 32 := by unfold u64Add U64_MOD; decide
   exact ⟨s, payload, buf', hInv, hcap, hwo, hlen, hseg1, hseg2, hbe, rfl, hrt, hdisj⟩
-
 theorem full_iff_at_eff_cap {s : RingState} (h : Inv s) :
     isFull s ↔ s.absQ.length = s.effSlotCap := by
-  unfold isFull
-  rw [h.qLenEq]
+  unfold isFull; rw [h.qLenEq]
 
 /-- Byte ring lacks contiguous/wrapped capacity for a record of length `recLen`. -/
 def isByteFullFor (s : RingState) (recLen : Nat) : Prop :=
@@ -872,23 +646,16 @@ theorem full_blocks_push {s s' : RingState} :
     (∀ caller payload recLen, isByteFullFor s recLen →
       ¬ LStep s (.push caller payload recLen) s') := by
   constructor
-  · intro hfull hstep
-    cases hstep with
-    | push _ _ _ _ hslot _ => unfold isFull at hfull; omega
-    | pop _ _ _ _ => exact ⟨rfl, rfl⟩
-    | purgeReset => exact ⟨rfl, rfl⟩
-    | lowerEffCap _ _ _ _ _ _ _ => exact ⟨rfl, rfl⟩
-  · intro caller payload recLen hbf hstep
-    cases hstep with
-    | push _ _ _ _ _ hbyte => unfold isByteFullFor at hbf; omega
+  . intro hfull hstep; cases hstep with
+    | push _ _ _ _ hslot _ => unfold isFull at hfull; omega | pop _ _ _ _ => exact .intro rfl rfl
+    | purgeReset => exact .intro rfl rfl | lowerEffCap _ _ _ _ _ _ _ => exact .intro rfl rfl
+  . intro caller payload recLen hbf hstep; cases hstep with | push _ _ _ _ _ hbyte => unfold isByteFullFor at hbf; omega
 
 /-- Foreign producer rejection: a caller with `caller ≠ s.producerId` can never execute `push`. -/
 theorem foreign_caller_cannot_push {s s' : RingState} {caller payload recLen : Nat}
     (hne : caller ≠ s.producerId) :
     ¬ LStep s (.push caller payload recLen) s' := by
-  intro hstep
-  cases hstep with
-  | push _ _ _ hprod _ _ => exact hne hprod
+  intro hstep; cases hstep with | push _ _ _ hprod _ _ => exact hne hprod
 
 /-- Producer exclusivity: only a `push` by `s.producerId` changes `tail` or `byteTail`. -/
 theorem producer_exclusivity {s s' : RingState} {a : Act} (hstep : LStep s a s') :
@@ -897,15 +664,10 @@ theorem producer_exclusivity {s s' : RingState} {a : Act} (hstep : LStep s a s')
       s'.absQ = s.absQ ++ [(payload, recLen)] ∧ s'.producerId = s.producerId := by
   cases hstep with
   | push caller payload recLen hprod _ _ =>
-    intro _
-    subst hprod
-    exact ⟨payload, recLen, rfl, rfl, rfl⟩
-  | pop _ _ _ _ =>
-    intro hne; rcases hne with h1 | h2 <;> exact absurd rfl (by assumption)
-  | purgeReset =>
-    intro hne; rcases hne with h1 | h2 <;> exact absurd rfl (by assumption)
-  | lowerEffCap _ _ _ _ _ _ _ =>
-    intro hne; rcases hne with h1 | h2 <;> exact absurd rfl (by assumption)
+    intro _; subst hprod; exact .intro payload (.intro recLen (.intro rfl (.intro rfl rfl)))
+  | pop _ _ _ _ => intro hne; rcases hne with h1 | h2 <;> exact absurd rfl (by assumption)
+  | purgeReset => intro hne; rcases hne with h1 | h2 <;> exact absurd rfl (by assumption)
+  | lowerEffCap _ _ _ _ _ _ _ => intro hne; rcases hne with h1 | h2 <;> exact absurd rfl (by assumption)
 
 /-- Concrete non-vacuity witness across 64-bit `2^64 - 1 -> 0` wraparound. -/
 theorem wraparound_push_pop_witness :
@@ -948,13 +710,11 @@ inductive SlotRes where
   | slotsCharged (perSlots : Nat)
   | bothCharged (perSlots memBytes : Nat)
   deriving DecidableEq, Repr
-
 def slotResSlots : SlotRes → Nat
   | .idle => 0
   | .slotReserved => 0
   | .slotsCharged s => s
   | .bothCharged s _ => s
-
 def slotResBytes : SlotRes → Nat
   | .idle => 0
   | .slotReserved => 0
@@ -1160,47 +920,35 @@ structure Inv (s : AdmState) : Prop where
   bytesConservation : s.ringBytesUsed = sumRange MAX_SHARDS (effBytes s)
   slotsBounded : s.slotsUsed ≤ s.maxTotalSlots
   bytesBounded : s.ringBytesUsed ≤ s.maxRingBytes
-
+private theorem sumRange_frame {F G : Nat -> Nat} {i : Nat} (hi : i < MAX_SHARDS)
+    (hfr : forall j, Ne j i -> G j = F j) : sumRange MAX_SHARDS G + F i = sumRange MAX_SHARDS F + G i := by
+  have hfn : G = upd F i (G i) := by
+    funext j; by_cases hji : j = i; (. subst hji; rw [upd_same]); . rw [upd_other _ _ hji, hfr j hji]
+  have he := sumRange_upd_eq MAX_SHARDS F hi (G i); rwa [<- hfn] at he
 private theorem effSlots_upd_both {s s' : AdmState} {i : Nat} (hi : i < MAX_SHARDS)
     (hch : ∀ j, j ≠ i → s'.chargedSlots j = s.chargedSlots j)
     (hres : ∀ j, j ≠ i → s'.res j = s.res j) :
     sumRange MAX_SHARDS (effSlots s') + effSlots s i =
       sumRange MAX_SHARDS (effSlots s) + effSlots s' i := by
-  have hfn : effSlots s' = upd (effSlots s) i (effSlots s' i) := by
-    funext j
-    by_cases hji : j = i
-    · subst hji; rw [upd_same]
-    · rw [upd_other _ _ hji]; unfold effSlots; rw [hch j hji, hres j hji]
-  have he := sumRange_upd_eq MAX_SHARDS (effSlots s) hi (effSlots s' i)
-  rwa [← hfn] at he
-
+  exact sumRange_frame hi (fun j hj => by unfold effSlots; rw [hch j hj, hres j hj])
 private theorem effBytes_upd_both {s s' : AdmState} {i : Nat} (hi : i < MAX_SHARDS)
     (hch : ∀ j, j ≠ i → s'.chargedBytes j = s.chargedBytes j)
     (hres : ∀ j, j ≠ i → s'.res j = s.res j) :
     sumRange MAX_SHARDS (effBytes s') + effBytes s i =
       sumRange MAX_SHARDS (effBytes s) + effBytes s' i := by
-  have hfn : effBytes s' = upd (effBytes s) i (effBytes s' i) := by
-    funext j
-    by_cases hji : j = i
-    · subst hji; rw [upd_same]
-    · rw [upd_other _ _ hji]; unfold effBytes; rw [hch j hji, hres j hji]
-  have he := sumRange_upd_eq MAX_SHARDS (effBytes s) hi (effBytes s' i)
-  rwa [← hfn] at he
-
+  exact sumRange_frame hi (fun j hj => by unfold effBytes; rw [hch j hj, hres j hj])
 private theorem effSlots_upd_res {s s' : AdmState} {i : Nat} (hi : i < MAX_SHARDS)
     (hch : s'.chargedSlots = s.chargedSlots)
     (hres : ∀ j, j ≠ i → s'.res j = s.res j) :
     sumRange MAX_SHARDS (effSlots s') + effSlots s i =
       sumRange MAX_SHARDS (effSlots s) + effSlots s' i :=
   effSlots_upd_both hi (fun j _ => by rw [hch]) hres
-
 private theorem effBytes_upd_res {s s' : AdmState} {i : Nat} (hi : i < MAX_SHARDS)
     (hch : s'.chargedBytes = s.chargedBytes)
     (hres : ∀ j, j ≠ i → s'.res j = s.res j) :
     sumRange MAX_SHARDS (effBytes s') + effBytes s i =
       sumRange MAX_SHARDS (effBytes s) + effBytes s' i :=
   effBytes_upd_both hi (fun j _ => by rw [hch]) hres
-
 theorem step_preserves_inv {s s' : AdmState} (h : Inv s) (hstep : Step s s') : Inv s' := by
   cases hstep with
   | step1ReserveSlot i hi hidle hempty =>
@@ -1209,54 +957,40 @@ theorem step_preserves_inv {s s' : AdmState} (h : Inv s) (hstep : Step s s') : I
     refine
       { h with
         slotValValid := fun j hj => by
-          by_cases hji : j = i
-          · subst hji; simp [SHARD_SLOT_RESERVED]
-          · simp [upd_other _ _ hji]; exact h.slotValValid j hj
+          by_cases hji : j = i; . subst hji; simp [SHARD_SLOT_RESERVED]
+          . simp [upd_other _ _ hji]; exact h.slotValValid j hj
         reservedMatchesPhase := fun j hj => by
-          by_cases hji : j = i
-          · subst hji; simp
-          · simp [upd_other _ _ hji]; exact h.reservedMatchesPhase j hj
+          by_cases hji : j = i; (. subst hji; simp); . simp [upd_other _ _ hji]; exact h.reservedMatchesPhase j hj
         resGenOk := fun j hj hr => by
-          by_cases hji : j = i
-          · subst hji; simp at hr
-          · simp [upd_other _ _ hji] at hr; exact h.resGenOk j hj hr
+          by_cases hji : j = i; (. subst hji; simp at hr); . simp [upd_other _ _ hji] at hr; exact h.resGenOk j hj hr
         publishedGenGeOne := fun j hj hptr => by
-          by_cases hji : j = i
-          · subst hji; simp [SHARD_SLOT_RESERVED, SHARD_PTR_MIN] at hptr
-          · simp [upd_other _ _ hji] at hptr; exact h.publishedGenGeOne j hj hptr
+          by_cases hji : j = i; . subst hji; simp [SHARD_SLOT_RESERVED, SHARD_PTR_MIN] at hptr
+          . simp [upd_other _ _ hji] at hptr; exact h.publishedGenGeOne j hj hptr
         publishedGenBound := fun j hj hptr => by
-          by_cases hji : j = i
-          · subst hji; simp [SHARD_SLOT_RESERVED, SHARD_PTR_MIN] at hptr
-          · simp [upd_other _ _ hji] at hptr; exact h.publishedGenBound j hj hptr
+          by_cases hji : j = i; . subst hji; simp [SHARD_SLOT_RESERVED, SHARD_PTR_MIN] at hptr
+          . simp [upd_other _ _ hji] at hptr; exact h.publishedGenBound j hj hptr
         emptyChargesZero := fun j hj hlt => by
-          by_cases hji : j = i
-          · subst hji; exact h.emptyChargesZero j hj (by rw [hempty]; decide)
-          · simp [upd_other _ _ hji] at hlt; exact h.emptyChargesZero j hj hlt
+          by_cases hji : j = i; . subst hji; exact h.emptyChargesZero j hj (by rw [hempty]; decide)
+          . simp [upd_other _ _ hji] at hlt; exact h.emptyChargesZero j hj hlt
         headLeTail := fun j hj hptr => by
-          by_cases hji : j = i
-          · subst hji; simp [SHARD_SLOT_RESERVED, SHARD_PTR_MIN] at hptr
-          · simp [upd_other _ _ hji] at hptr; exact h.headLeTail j hj hptr
+          by_cases hji : j = i; . subst hji; simp [SHARD_SLOT_RESERVED, SHARD_PTR_MIN] at hptr
+          . simp [upd_other _ _ hji] at hptr; exact h.headLeTail j hj hptr
         activeNoReload := fun j hj hptr hact => by
-          by_cases hji : j = i
-          · subst hji; simp [SHARD_SLOT_RESERVED, SHARD_PTR_MIN] at hptr
-          · simp [upd_other _ _ hji] at hptr; exact h.activeNoReload j hj hptr hact
+          by_cases hji : j = i; . subst hji; simp [SHARD_SLOT_RESERVED, SHARD_PTR_MIN] at hptr
+          . simp [upd_other _ _ hji] at hptr; exact h.activeNoReload j hj hptr hact
         reloadedMatchesTail := fun j ft hj hptr hret hrel => by
-          by_cases hji : j = i
-          · subst hji; simp [SHARD_SLOT_RESERVED, SHARD_PTR_MIN] at hptr
-          · simp [upd_other _ _ hji] at hptr; exact h.reloadedMatchesTail j ft hj hptr hret hrel
+          by_cases hji : j = i; . subst hji; simp [SHARD_SLOT_RESERVED, SHARD_PTR_MIN] at hptr
+          . simp [upd_other _ _ hji] at hptr; exact h.reloadedMatchesTail j ft hj hptr hret hrel
         snapMatchesSlot := fun j snap hj hsnap => by
           by_cases hji : j = i
-          · subst hji
-            have hs0 := (h.snapMatchesSlot j snap hj hsnap).1
+          . subst hji; have hs0 := (h.snapMatchesSlot j snap hj hsnap).1
             rw [hempty] at hs0; unfold SHARD_SLOT_EMPTY SHARD_PTR_MIN at hs0; omega
-          · dsimp; rw [upd_other _ _ hji]; exact h.snapMatchesSlot j snap hj hsnap
+          . dsimp; rw [upd_other _ _ hji]; exact h.snapMatchesSlot j snap hj hsnap
         slotsConservation := by
-          dsimp [effSlots, slotResSlots] at hsumS ⊢
-          rw [hidle] at hsumS; simp at hsumS
+          dsimp [effSlots, slotResSlots] at hsumS |-; rw [hidle] at hsumS; simp at hsumS
           have hc := h.slotsConservation; omega
         bytesConservation := by
-          dsimp [effBytes, slotResBytes] at hsumB ⊢
-          rw [hidle] at hsumB; simp at hsumB
+          dsimp [effBytes, slotResBytes] at hsumB |-; rw [hidle] at hsumB; simp at hsumB
           have hc := h.bytesConservation; omega }
   | step1RecheckGenFail i hi hres _ =>
     have hsumS := effSlots_upd_res (s := s) (s' := { s with slotVal := upd s.slotVal i SHARD_SLOT_EMPTY, res := upd s.res i .idle }) hi rfl (fun _ hj => upd_other _ _ hj)
@@ -1264,59 +998,45 @@ theorem step_preserves_inv {s s' : AdmState} (h : Inv s) (hstep : Step s s') : I
     refine
       { h with
         slotValValid := fun j hj => by
-          by_cases hji : j = i
-          · subst hji; simp
-          · simp [upd_other _ _ hji]; exact h.slotValValid j hj
+          by_cases hji : j = i; (. subst hji; simp); . simp [upd_other _ _ hji]; exact h.slotValValid j hj
         reservedMatchesPhase := fun j hj => by
-          by_cases hji : j = i
-          · subst hji; simp [SHARD_SLOT_EMPTY, SHARD_SLOT_RESERVED]
-          · simp [upd_other _ _ hji]; exact h.reservedMatchesPhase j hj
+          by_cases hji : j = i; . subst hji; simp [SHARD_SLOT_EMPTY, SHARD_SLOT_RESERVED]
+          . simp [upd_other _ _ hji]; exact h.reservedMatchesPhase j hj
         resGenOk := fun j hj hr => by
-          by_cases hji : j = i
-          · subst hji; simp at hr
-          · simp [upd_other _ _ hji] at hr; exact h.resGenOk j hj hr
+          by_cases hji : j = i; (. subst hji; simp at hr); . simp [upd_other _ _ hji] at hr; exact h.resGenOk j hj hr
         publishedGenGeOne := fun j hj hptr => by
-          by_cases hji : j = i
-          · subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hptr
-          · simp [upd_other _ _ hji] at hptr; exact h.publishedGenGeOne j hj hptr
+          by_cases hji : j = i; . subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hptr
+          . simp [upd_other _ _ hji] at hptr; exact h.publishedGenGeOne j hj hptr
         publishedGenBound := fun j hj hptr => by
-          by_cases hji : j = i
-          · subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hptr
-          · simp [upd_other _ _ hji] at hptr; exact h.publishedGenBound j hj hptr
+          by_cases hji : j = i; . subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hptr
+          . simp [upd_other _ _ hji] at hptr; exact h.publishedGenBound j hj hptr
         emptyChargesZero := fun j hj hlt => by
           by_cases hji : j = i
-          · subst hji
-            have hs1 : s.slotVal j = SHARD_SLOT_RESERVED :=
-              (h.reservedMatchesPhase j hj).mpr (by rw [hres]; simp)
+          . subst hji
+            have hs1 : s.slotVal j = SHARD_SLOT_RESERVED := (h.reservedMatchesPhase j hj).mpr (by rw [hres]; simp)
             exact h.emptyChargesZero j hj (by rw [hs1]; decide)
-          · simp [upd_other _ _ hji] at hlt; exact h.emptyChargesZero j hj hlt
+          . simp [upd_other _ _ hji] at hlt; exact h.emptyChargesZero j hj hlt
         headLeTail := fun j hj hptr => by
-          by_cases hji : j = i
-          · subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hptr
-          · simp [upd_other _ _ hji] at hptr; exact h.headLeTail j hj hptr
+          by_cases hji : j = i; . subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hptr
+          . simp [upd_other _ _ hji] at hptr; exact h.headLeTail j hj hptr
         activeNoReload := fun j hj hptr hact => by
-          by_cases hji : j = i
-          · subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hptr
-          · simp [upd_other _ _ hji] at hptr; exact h.activeNoReload j hj hptr hact
+          by_cases hji : j = i; . subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hptr
+          . simp [upd_other _ _ hji] at hptr; exact h.activeNoReload j hj hptr hact
         reloadedMatchesTail := fun j ft hj hptr hret hrel => by
-          by_cases hji : j = i
-          · subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hptr
-          · simp [upd_other _ _ hji] at hptr; exact h.reloadedMatchesTail j ft hj hptr hret hrel
+          by_cases hji : j = i; . subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hptr
+          . simp [upd_other _ _ hji] at hptr; exact h.reloadedMatchesTail j ft hj hptr hret hrel
         snapMatchesSlot := fun j snap hj hsnap => by
           by_cases hji : j = i
-          · subst hji
-            have hs1 : s.slotVal j = SHARD_SLOT_RESERVED :=
-              (h.reservedMatchesPhase j hj).mpr (by rw [hres]; simp)
+          . subst hji
+            have hs1 : s.slotVal j = SHARD_SLOT_RESERVED := (h.reservedMatchesPhase j hj).mpr (by rw [hres]; simp)
             have hs0 := (h.snapMatchesSlot j snap hj hsnap).1
             rw [hs1] at hs0; unfold SHARD_SLOT_RESERVED SHARD_PTR_MIN at hs0; omega
-          · dsimp; rw [upd_other _ _ hji]; exact h.snapMatchesSlot j snap hj hsnap
+          . dsimp; rw [upd_other _ _ hji]; exact h.snapMatchesSlot j snap hj hsnap
         slotsConservation := by
-          dsimp [effSlots, slotResSlots] at hsumS ⊢
-          rw [hres] at hsumS; simp at hsumS
+          dsimp [effSlots, slotResSlots] at hsumS |-; rw [hres] at hsumS; simp at hsumS
           have hc := h.slotsConservation; omega
         bytesConservation := by
-          dsimp [effBytes, slotResBytes] at hsumB ⊢
-          rw [hres] at hsumB; simp at hsumB
+          dsimp [effBytes, slotResBytes] at hsumB |-; rw [hres] at hsumB; simp at hsumB
           have hc := h.bytesConservation; omega }
   | step2ReserveSlotsOk i perSlots hi hres hgen _ hfit =>
     have hsumS := effSlots_upd_res (s := s) (s' := { s with slotsUsed := s.slotsUsed + perSlots, res := upd s.res i (.slotsCharged perSlots) }) hi rfl (fun _ hj => upd_other _ _ hj)
@@ -1325,21 +1045,16 @@ theorem step_preserves_inv {s s' : AdmState} (h : Inv s) (hstep : Step s s') : I
       { h with
         reservedMatchesPhase := fun j hj => by
           by_cases hji : j = i
-          · subst hji; dsimp; rw [upd_same]
-            have h0 := (h.reservedMatchesPhase j hj).mpr (by rw [hres]; simp)
+          . subst hji; dsimp; rw [upd_same]; have h0 := (h.reservedMatchesPhase j hj).mpr (by rw [hres]; simp)
             simp [h0]
-          · simp [upd_other _ _ hji]; exact h.reservedMatchesPhase j hj
+          . simp [upd_other _ _ hji]; exact h.reservedMatchesPhase j hj
         resGenOk := fun j hj hr => by
-          by_cases hji : j = i
-          · subst hji; exact hgen
-          · simp [upd_other _ _ hji] at hr; exact h.resGenOk j hj hr
+          by_cases hji : j = i; (. subst hji; exact hgen); . simp [upd_other _ _ hji] at hr; exact h.resGenOk j hj hr
         slotsConservation := by
-          dsimp [effSlots, slotResSlots] at hsumS ⊢
-          rw [hres] at hsumS; simp at hsumS
+          dsimp [effSlots, slotResSlots] at hsumS |-; rw [hres] at hsumS; simp at hsumS
           have hc := h.slotsConservation; omega
         bytesConservation := by
-          dsimp [effBytes, slotResBytes] at hsumB ⊢
-          rw [hres] at hsumB; simp at hsumB
+          dsimp [effBytes, slotResBytes] at hsumB |-; rw [hres] at hsumB; simp at hsumB
           have hc := h.bytesConservation; omega
         slotsBounded := hfit }
   | step2ReserveSlotsFail i _ hi hres _ _ =>
@@ -1348,59 +1063,45 @@ theorem step_preserves_inv {s s' : AdmState} (h : Inv s) (hstep : Step s s') : I
     refine
       { h with
         slotValValid := fun j hj => by
-          by_cases hji : j = i
-          · subst hji; simp
-          · simp [upd_other _ _ hji]; exact h.slotValValid j hj
+          by_cases hji : j = i; (. subst hji; simp); . simp [upd_other _ _ hji]; exact h.slotValValid j hj
         reservedMatchesPhase := fun j hj => by
-          by_cases hji : j = i
-          · subst hji; simp [SHARD_SLOT_EMPTY, SHARD_SLOT_RESERVED]
-          · simp [upd_other _ _ hji]; exact h.reservedMatchesPhase j hj
+          by_cases hji : j = i; . subst hji; simp [SHARD_SLOT_EMPTY, SHARD_SLOT_RESERVED]
+          . simp [upd_other _ _ hji]; exact h.reservedMatchesPhase j hj
         resGenOk := fun j hj hr => by
-          by_cases hji : j = i
-          · subst hji; simp at hr
-          · simp [upd_other _ _ hji] at hr; exact h.resGenOk j hj hr
+          by_cases hji : j = i; (. subst hji; simp at hr); . simp [upd_other _ _ hji] at hr; exact h.resGenOk j hj hr
         publishedGenGeOne := fun j hj hptr => by
-          by_cases hji : j = i
-          · subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hptr
-          · simp [upd_other _ _ hji] at hptr; exact h.publishedGenGeOne j hj hptr
+          by_cases hji : j = i; . subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hptr
+          . simp [upd_other _ _ hji] at hptr; exact h.publishedGenGeOne j hj hptr
         publishedGenBound := fun j hj hptr => by
-          by_cases hji : j = i
-          · subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hptr
-          · simp [upd_other _ _ hji] at hptr; exact h.publishedGenBound j hj hptr
+          by_cases hji : j = i; . subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hptr
+          . simp [upd_other _ _ hji] at hptr; exact h.publishedGenBound j hj hptr
         emptyChargesZero := fun j hj hlt => by
           by_cases hji : j = i
-          · subst hji
-            have hs1 : s.slotVal j = SHARD_SLOT_RESERVED :=
-              (h.reservedMatchesPhase j hj).mpr (by rw [hres]; simp)
+          . subst hji
+            have hs1 : s.slotVal j = SHARD_SLOT_RESERVED := (h.reservedMatchesPhase j hj).mpr (by rw [hres]; simp)
             exact h.emptyChargesZero j hj (by rw [hs1]; decide)
-          · simp [upd_other _ _ hji] at hlt; exact h.emptyChargesZero j hj hlt
+          . simp [upd_other _ _ hji] at hlt; exact h.emptyChargesZero j hj hlt
         headLeTail := fun j hj hptr => by
-          by_cases hji : j = i
-          · subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hptr
-          · simp [upd_other _ _ hji] at hptr; exact h.headLeTail j hj hptr
+          by_cases hji : j = i; . subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hptr
+          . simp [upd_other _ _ hji] at hptr; exact h.headLeTail j hj hptr
         activeNoReload := fun j hj hptr hact => by
-          by_cases hji : j = i
-          · subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hptr
-          · simp [upd_other _ _ hji] at hptr; exact h.activeNoReload j hj hptr hact
+          by_cases hji : j = i; . subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hptr
+          . simp [upd_other _ _ hji] at hptr; exact h.activeNoReload j hj hptr hact
         reloadedMatchesTail := fun j ft hj hptr hret hrel => by
-          by_cases hji : j = i
-          · subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hptr
-          · simp [upd_other _ _ hji] at hptr; exact h.reloadedMatchesTail j ft hj hptr hret hrel
+          by_cases hji : j = i; . subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hptr
+          . simp [upd_other _ _ hji] at hptr; exact h.reloadedMatchesTail j ft hj hptr hret hrel
         snapMatchesSlot := fun j snap hj hsnap => by
           by_cases hji : j = i
-          · subst hji
-            have hs1 : s.slotVal j = SHARD_SLOT_RESERVED :=
-              (h.reservedMatchesPhase j hj).mpr (by rw [hres]; simp)
+          . subst hji
+            have hs1 : s.slotVal j = SHARD_SLOT_RESERVED := (h.reservedMatchesPhase j hj).mpr (by rw [hres]; simp)
             have hs0 := (h.snapMatchesSlot j snap hj hsnap).1
             rw [hs1] at hs0; unfold SHARD_SLOT_RESERVED SHARD_PTR_MIN at hs0; omega
-          · dsimp; rw [upd_other _ _ hji]; exact h.snapMatchesSlot j snap hj hsnap
+          . dsimp; rw [upd_other _ _ hji]; exact h.snapMatchesSlot j snap hj hsnap
         slotsConservation := by
-          dsimp [effSlots, slotResSlots] at hsumS ⊢
-          rw [hres] at hsumS; simp at hsumS
+          dsimp [effSlots, slotResSlots] at hsumS |-; rw [hres] at hsumS; simp at hsumS
           have hc := h.slotsConservation; omega
         bytesConservation := by
-          dsimp [effBytes, slotResBytes] at hsumB ⊢
-          rw [hres] at hsumB; simp at hsumB
+          dsimp [effBytes, slotResBytes] at hsumB |-; rw [hres] at hsumB; simp at hsumB
           have hc := h.bytesConservation; omega }
   | step3ReserveBytesOk i perSlots memBytes hi hres _ hfit =>
     have hgen : s.gen i < SHARD_GEN_LIMIT := h.resGenOk i hi (Or.inl ⟨perSlots, hres⟩)
@@ -1410,21 +1111,16 @@ theorem step_preserves_inv {s s' : AdmState} (h : Inv s) (hstep : Step s s') : I
       { h with
         reservedMatchesPhase := fun j hj => by
           by_cases hji : j = i
-          · subst hji; dsimp; rw [upd_same]
-            have h0 := (h.reservedMatchesPhase j hj).mpr (by rw [hres]; simp)
+          . subst hji; dsimp; rw [upd_same]; have h0 := (h.reservedMatchesPhase j hj).mpr (by rw [hres]; simp)
             simp [h0]
-          · simp [upd_other _ _ hji]; exact h.reservedMatchesPhase j hj
+          . simp [upd_other _ _ hji]; exact h.reservedMatchesPhase j hj
         resGenOk := fun j hj hr => by
-          by_cases hji : j = i
-          · subst hji; exact hgen
-          · simp [upd_other _ _ hji] at hr; exact h.resGenOk j hj hr
+          by_cases hji : j = i; (. subst hji; exact hgen); . simp [upd_other _ _ hji] at hr; exact h.resGenOk j hj hr
         slotsConservation := by
-          dsimp [effSlots, slotResSlots] at hsumS ⊢
-          rw [hres] at hsumS; simp at hsumS
+          dsimp [effSlots, slotResSlots] at hsumS |-; rw [hres] at hsumS; simp at hsumS
           have hc := h.slotsConservation; omega
         bytesConservation := by
-          dsimp [effBytes, slotResBytes] at hsumB ⊢
-          rw [hres] at hsumB; simp at hsumB
+          dsimp [effBytes, slotResBytes] at hsumB |-; rw [hres] at hsumB; simp at hsumB
           have hc := h.bytesConservation; omega
         bytesBounded := hfit }
   | step3ReserveBytesFail i perSlots _ hi hres _ =>
@@ -1435,67 +1131,51 @@ theorem step_preserves_inv {s s' : AdmState} (h : Inv s) (hstep : Step s s') : I
     refine
       { h with
         slotValValid := fun j hj => by
-          by_cases hji : j = i
-          · subst hji; simp
-          · simp [upd_other _ _ hji]; exact h.slotValValid j hj
+          by_cases hji : j = i; (. subst hji; simp); . simp [upd_other _ _ hji]; exact h.slotValValid j hj
         reservedMatchesPhase := fun j hj => by
-          by_cases hji : j = i
-          · subst hji; simp [SHARD_SLOT_EMPTY, SHARD_SLOT_RESERVED]
-          · simp [upd_other _ _ hji]; exact h.reservedMatchesPhase j hj
+          by_cases hji : j = i; . subst hji; simp [SHARD_SLOT_EMPTY, SHARD_SLOT_RESERVED]
+          . simp [upd_other _ _ hji]; exact h.reservedMatchesPhase j hj
         resGenOk := fun j hj hr => by
-          by_cases hji : j = i
-          · subst hji; simp at hr
-          · simp [upd_other _ _ hji] at hr; exact h.resGenOk j hj hr
+          by_cases hji : j = i; (. subst hji; simp at hr); . simp [upd_other _ _ hji] at hr; exact h.resGenOk j hj hr
         publishedGenGeOne := fun j hj hptr => by
-          by_cases hji : j = i
-          · subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hptr
-          · simp [upd_other _ _ hji] at hptr; exact h.publishedGenGeOne j hj hptr
+          by_cases hji : j = i; . subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hptr
+          . simp [upd_other _ _ hji] at hptr; exact h.publishedGenGeOne j hj hptr
         publishedGenBound := fun j hj hptr => by
-          by_cases hji : j = i
-          · subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hptr
-          · simp [upd_other _ _ hji] at hptr; exact h.publishedGenBound j hj hptr
+          by_cases hji : j = i; . subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hptr
+          . simp [upd_other _ _ hji] at hptr; exact h.publishedGenBound j hj hptr
         emptyChargesZero := fun j hj hlt => by
           by_cases hji : j = i
-          · subst hji
-            have hs1 : s.slotVal j = SHARD_SLOT_RESERVED :=
-              (h.reservedMatchesPhase j hj).mpr (by rw [hres]; simp)
+          . subst hji
+            have hs1 : s.slotVal j = SHARD_SLOT_RESERVED := (h.reservedMatchesPhase j hj).mpr (by rw [hres]; simp)
             exact h.emptyChargesZero j hj (by rw [hs1]; decide)
-          · simp [upd_other _ _ hji] at hlt; exact h.emptyChargesZero j hj hlt
+          . simp [upd_other _ _ hji] at hlt; exact h.emptyChargesZero j hj hlt
         headLeTail := fun j hj hptr => by
-          by_cases hji : j = i
-          · subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hptr
-          · simp [upd_other _ _ hji] at hptr; exact h.headLeTail j hj hptr
+          by_cases hji : j = i; . subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hptr
+          . simp [upd_other _ _ hji] at hptr; exact h.headLeTail j hj hptr
         activeNoReload := fun j hj hptr hact => by
-          by_cases hji : j = i
-          · subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hptr
-          · simp [upd_other _ _ hji] at hptr; exact h.activeNoReload j hj hptr hact
+          by_cases hji : j = i; . subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hptr
+          . simp [upd_other _ _ hji] at hptr; exact h.activeNoReload j hj hptr hact
         reloadedMatchesTail := fun j ft hj hptr hret hrel => by
-          by_cases hji : j = i
-          · subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hptr
-          · simp [upd_other _ _ hji] at hptr; exact h.reloadedMatchesTail j ft hj hptr hret hrel
+          by_cases hji : j = i; . subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hptr
+          . simp [upd_other _ _ hji] at hptr; exact h.reloadedMatchesTail j ft hj hptr hret hrel
         snapMatchesSlot := fun j snap hj hsnap => by
           by_cases hji : j = i
-          · subst hji
-            have hs1 : s.slotVal j = SHARD_SLOT_RESERVED :=
-              (h.reservedMatchesPhase j hj).mpr (by rw [hres]; simp)
+          . subst hji
+            have hs1 : s.slotVal j = SHARD_SLOT_RESERVED := (h.reservedMatchesPhase j hj).mpr (by rw [hres]; simp)
             have hs0 := (h.snapMatchesSlot j snap hj hsnap).1
             rw [hs1] at hs0; unfold SHARD_SLOT_RESERVED SHARD_PTR_MIN at hs0; omega
-          · dsimp; rw [upd_other _ _ hji]; exact h.snapMatchesSlot j snap hj hsnap
+          . dsimp; rw [upd_other _ _ hji]; exact h.snapMatchesSlot j snap hj hsnap
         slotsConservation := by
-          dsimp [effSlots, slotResSlots] at hsumS hleS ⊢
-          rw [hres] at hsumS hleS; simp at hsumS hleS
+          dsimp [effSlots, slotResSlots] at hsumS hleS |-; rw [hres] at hsumS hleS; simp at hsumS hleS
           have hc := h.slotsConservation; omega
         bytesConservation := by
-          dsimp [effBytes, slotResBytes] at hsumB ⊢
-          rw [hres] at hsumB; simp at hsumB
+          dsimp [effBytes, slotResBytes] at hsumB |-; rw [hres] at hsumB; simp at hsumB
           have hc := h.bytesConservation; omega
         slotsBounded := by dsimp; have := h.slotsBounded; omega }
   | step4MmapOk i perSlots memBytes ptr hi hres hptr =>
     have hgen : s.gen i < SHARD_GEN_LIMIT := h.resGenOk i hi (Or.inr ⟨perSlots, memBytes, hres⟩)
-    have hs1 : s.slotVal i = SHARD_SLOT_RESERVED :=
-      (h.reservedMatchesPhase i hi).mpr (by rw [hres]; simp)
-    have hzero : s.chargedSlots i = 0 ∧ s.chargedBytes i = 0 :=
-      h.emptyChargesZero i hi (by rw [hs1]; decide)
+    have hs1 : s.slotVal i = SHARD_SLOT_RESERVED := (h.reservedMatchesPhase i hi).mpr (by rw [hres]; simp)
+    have hzero : s.chargedSlots i = 0 /\ s.chargedBytes i = 0 := h.emptyChargesZero i hi (by rw [hs1]; decide)
     have hsumS := effSlots_upd_both (s := s) (s' := { s with
       gen := upd s.gen i (s.gen i + 1), slotVal := upd s.slotVal i ptr,
       shardSt := upd s.shardSt i .active, head := upd s.head i 0, tail := upd s.tail i 0,
@@ -1511,69 +1191,54 @@ theorem step_preserves_inv {s s' : AdmState} (h : Inv s) (hstep : Step s s') : I
     refine
       { h with
         slotValValid := fun j hj => by
-          by_cases hji : j = i
-          · subst hji; simp; right; right; exact hptr
-          · simp [upd_other _ _ hji]; exact h.slotValValid j hj
+          by_cases hji : j = i; . subst hji; simp; right; right; exact hptr
+          . simp [upd_other _ _ hji]; exact h.slotValValid j hj
         reservedMatchesPhase := fun j hj => by
           by_cases hji : j = i
-          · subst hji; dsimp; rw [upd_same, upd_same]
-            constructor
-            · intro heq; unfold SHARD_SLOT_RESERVED at heq; unfold SHARD_PTR_MIN at hptr; omega
-            · intro hne; exact absurd rfl hne
-          · simp [upd_other _ _ hji]; exact h.reservedMatchesPhase j hj
+          . subst hji; dsimp; rw [upd_same, upd_same]; constructor
+            . intro heq; unfold SHARD_SLOT_RESERVED at heq; unfold SHARD_PTR_MIN at hptr; omega
+            . intro hne; exact absurd rfl hne
+          . simp [upd_other _ _ hji]; exact h.reservedMatchesPhase j hj
         resGenOk := fun j hj hr => by
-          by_cases hji : j = i
-          · subst hji; simp at hr
-          · simp [upd_other _ _ hji] at hr; dsimp; rw [upd_other _ _ hji]; exact h.resGenOk j hj hr
+          by_cases hji : j = i; . subst hji; simp at hr
+          . simp [upd_other _ _ hji] at hr; dsimp; rw [upd_other _ _ hji]; exact h.resGenOk j hj hr
         genBound := fun j hj => by
           by_cases hji : j = i
-          · subst hji; dsimp; rw [upd_same]; unfold SHARD_GEN_LIMIT at hgen; unfold U64_MAX; omega
-          · dsimp; rw [upd_other _ _ hji]; exact h.genBound j hj
+          . subst hji; dsimp; rw [upd_same]; unfold SHARD_GEN_LIMIT at hgen; unfold U64_MAX; omega
+          . dsimp; rw [upd_other _ _ hji]; exact h.genBound j hj
         publishedGenGeOne := fun j hj hp => by
-          by_cases hji : j = i
-          · subst hji; dsimp; rw [upd_same]; omega
-          · dsimp at hp ⊢; rw [upd_other _ _ hji] at hp ⊢; exact h.publishedGenGeOne j hj hp
+          by_cases hji : j = i; . subst hji; dsimp; rw [upd_same]; omega
+          . dsimp at hp |-; rw [upd_other _ _ hji] at hp |-; exact h.publishedGenGeOne j hj hp
         publishedGenBound := fun j hj hp => by
-          by_cases hji : j = i
-          · subst hji; dsimp; rw [upd_same]; omega
-          · dsimp at hp ⊢; rw [upd_other _ _ hji] at hp ⊢; exact h.publishedGenBound j hj hp
+          by_cases hji : j = i; . subst hji; dsimp; rw [upd_same]; omega
+          . dsimp at hp |-; rw [upd_other _ _ hji] at hp |-; exact h.publishedGenBound j hj hp
         emptyChargesZero := fun j hj hlt => by
-          by_cases hji : j = i
-          · subst hji; dsimp at hlt; rw [upd_same] at hlt; omega
-          · dsimp at hlt ⊢; rw [upd_other _ _ hji] at hlt
-            rw [upd_other _ _ hji, upd_other _ _ hji]
+          by_cases hji : j = i; . subst hji; dsimp at hlt; rw [upd_same] at hlt; omega
+          . dsimp at hlt |-; rw [upd_other _ _ hji] at hlt; rw [upd_other _ _ hji, upd_other _ _ hji]
             exact h.emptyChargesZero j hj hlt
         headLeTail := fun j hj hp => by
-          by_cases hji : j = i
-          · subst hji; simp
-          · dsimp at hp ⊢; rw [upd_other _ _ hji] at hp
+          by_cases hji : j = i; . subst hji; simp
+          . dsimp at hp |-; rw [upd_other _ _ hji] at hp
             rw [upd_other _ _ hji, upd_other _ _ hji]; exact h.headLeTail j hj hp
         activeNoReload := fun j hj hp hact => by
-          by_cases hji : j = i
-          · subst hji; simp
-          · dsimp at hp hact ⊢; rw [upd_other _ _ hji] at hp hact
+          by_cases hji : j = i; . subst hji; simp
+          . dsimp at hp hact |-; rw [upd_other _ _ hji] at hp hact
             rw [upd_other _ _ hji]; exact h.activeNoReload j hj hp hact
         reloadedMatchesTail := fun j ft hj hp hret hrel => by
-          by_cases hji : j = i
-          · subst hji; simp at hrel
-          · dsimp at hp hret hrel ⊢
-            rw [upd_other _ _ hji] at hp hret hrel ⊢
+          by_cases hji : j = i; . subst hji; simp at hrel
+          . dsimp at hp hret hrel |-; rw [upd_other _ _ hji] at hp hret hrel |-
             exact h.reloadedMatchesTail j ft hj hp hret hrel
         snapMatchesSlot := fun j snap hj hsnap => by
-          by_cases hji : j = i
-          · subst hji; simp at hsnap
-          · dsimp at hsnap ⊢
-            rw [upd_other _ _ hji] at hsnap
+          by_cases hji : j = i; . subst hji; simp at hsnap
+          . dsimp at hsnap |-; rw [upd_other _ _ hji] at hsnap
             rw [upd_other _ _ hji, upd_other _ _ hji, upd_other _ _ hji,
                 upd_other _ _ hji, upd_other _ _ hji, upd_other _ _ hji]
             exact h.snapMatchesSlot j snap hj hsnap
         slotsConservation := by
-          dsimp [effSlots, slotResSlots] at hsumS ⊢
-          rw [hres, hzero.1] at hsumS; simp at hsumS
+          dsimp [effSlots, slotResSlots] at hsumS |-; rw [hres, hzero.1] at hsumS; simp at hsumS
           have hc := h.slotsConservation; omega
         bytesConservation := by
-          dsimp [effBytes, slotResBytes] at hsumB ⊢
-          rw [hres, hzero.2] at hsumB; simp at hsumB
+          dsimp [effBytes, slotResBytes] at hsumB |-; rw [hres, hzero.2] at hsumB; simp at hsumB
           have hc := h.bytesConservation; omega }
   | step4MmapFail i perSlots memBytes hi hres =>
     have hsumS := effSlots_upd_res (s := s) (s' := { s with slotVal := upd s.slotVal i SHARD_SLOT_EMPTY, slotsUsed := s.slotsUsed - perSlots, ringBytesUsed := s.ringBytesUsed - memBytes, unshardedDrops := s.unshardedDrops + 1, res := upd s.res i .idle }) hi rfl (fun _ hj => upd_other _ _ hj)
@@ -1585,59 +1250,45 @@ theorem step_preserves_inv {s s' : AdmState} (h : Inv s) (hstep : Step s s') : I
     refine
       { h with
         slotValValid := fun j hj => by
-          by_cases hji : j = i
-          · subst hji; simp
-          · simp [upd_other _ _ hji]; exact h.slotValValid j hj
+          by_cases hji : j = i; (. subst hji; simp); . simp [upd_other _ _ hji]; exact h.slotValValid j hj
         reservedMatchesPhase := fun j hj => by
-          by_cases hji : j = i
-          · subst hji; simp [SHARD_SLOT_EMPTY, SHARD_SLOT_RESERVED]
-          · simp [upd_other _ _ hji]; exact h.reservedMatchesPhase j hj
+          by_cases hji : j = i; . subst hji; simp [SHARD_SLOT_EMPTY, SHARD_SLOT_RESERVED]
+          . simp [upd_other _ _ hji]; exact h.reservedMatchesPhase j hj
         resGenOk := fun j hj hr => by
-          by_cases hji : j = i
-          · subst hji; simp at hr
-          · simp [upd_other _ _ hji] at hr; exact h.resGenOk j hj hr
+          by_cases hji : j = i; (. subst hji; simp at hr); . simp [upd_other _ _ hji] at hr; exact h.resGenOk j hj hr
         publishedGenGeOne := fun j hj hptr => by
-          by_cases hji : j = i
-          · subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hptr
-          · simp [upd_other _ _ hji] at hptr; exact h.publishedGenGeOne j hj hptr
+          by_cases hji : j = i; . subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hptr
+          . simp [upd_other _ _ hji] at hptr; exact h.publishedGenGeOne j hj hptr
         publishedGenBound := fun j hj hptr => by
-          by_cases hji : j = i
-          · subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hptr
-          · simp [upd_other _ _ hji] at hptr; exact h.publishedGenBound j hj hptr
+          by_cases hji : j = i; . subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hptr
+          . simp [upd_other _ _ hji] at hptr; exact h.publishedGenBound j hj hptr
         emptyChargesZero := fun j hj hlt => by
           by_cases hji : j = i
-          · subst hji
-            have hs1 : s.slotVal j = SHARD_SLOT_RESERVED :=
-              (h.reservedMatchesPhase j hj).mpr (by rw [hres]; simp)
+          . subst hji
+            have hs1 : s.slotVal j = SHARD_SLOT_RESERVED := (h.reservedMatchesPhase j hj).mpr (by rw [hres]; simp)
             exact h.emptyChargesZero j hj (by rw [hs1]; decide)
-          · simp [upd_other _ _ hji] at hlt; exact h.emptyChargesZero j hj hlt
+          . simp [upd_other _ _ hji] at hlt; exact h.emptyChargesZero j hj hlt
         headLeTail := fun j hj hptr => by
-          by_cases hji : j = i
-          · subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hptr
-          · simp [upd_other _ _ hji] at hptr; exact h.headLeTail j hj hptr
+          by_cases hji : j = i; . subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hptr
+          . simp [upd_other _ _ hji] at hptr; exact h.headLeTail j hj hptr
         activeNoReload := fun j hj hptr hact => by
-          by_cases hji : j = i
-          · subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hptr
-          · simp [upd_other _ _ hji] at hptr; exact h.activeNoReload j hj hptr hact
+          by_cases hji : j = i; . subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hptr
+          . simp [upd_other _ _ hji] at hptr; exact h.activeNoReload j hj hptr hact
         reloadedMatchesTail := fun j ft hj hptr hret hrel => by
-          by_cases hji : j = i
-          · subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hptr
-          · simp [upd_other _ _ hji] at hptr; exact h.reloadedMatchesTail j ft hj hptr hret hrel
+          by_cases hji : j = i; . subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hptr
+          . simp [upd_other _ _ hji] at hptr; exact h.reloadedMatchesTail j ft hj hptr hret hrel
         snapMatchesSlot := fun j snap hj hsnap => by
           by_cases hji : j = i
-          · subst hji
-            have hs1 : s.slotVal j = SHARD_SLOT_RESERVED :=
-              (h.reservedMatchesPhase j hj).mpr (by rw [hres]; simp)
+          . subst hji
+            have hs1 : s.slotVal j = SHARD_SLOT_RESERVED := (h.reservedMatchesPhase j hj).mpr (by rw [hres]; simp)
             have hs0 := (h.snapMatchesSlot j snap hj hsnap).1
             rw [hs1] at hs0; unfold SHARD_SLOT_RESERVED SHARD_PTR_MIN at hs0; omega
-          · dsimp; rw [upd_other _ _ hji]; exact h.snapMatchesSlot j snap hj hsnap
+          . dsimp; rw [upd_other _ _ hji]; exact h.snapMatchesSlot j snap hj hsnap
         slotsConservation := by
-          dsimp [effSlots, slotResSlots] at hsumS hleS ⊢
-          rw [hres] at hsumS hleS; simp at hsumS hleS
+          dsimp [effSlots, slotResSlots] at hsumS hleS |-; rw [hres] at hsumS hleS; simp at hsumS hleS
           have hc := h.slotsConservation; omega
         bytesConservation := by
-          dsimp [effBytes, slotResBytes] at hsumB hleB ⊢
-          rw [hres] at hsumB hleB; simp at hsumB hleB
+          dsimp [effBytes, slotResBytes] at hsumB hleB |-; rw [hres] at hsumB hleB; simp at hsumB hleB
           have hc := h.bytesConservation; omega
         slotsBounded := by dsimp; have := h.slotsBounded; omega
         bytesBounded := by dsimp; have := h.bytesBounded; omega }
@@ -1645,80 +1296,63 @@ theorem step_preserves_inv {s s' : AdmState} (h : Inv s) (hstep : Step s s') : I
     refine
       { h with
         headLeTail := fun j hj hp => by
-          by_cases hji : j = i
-          · subst hji; dsimp; rw [upd_same]; have := h.headLeTail j hj hp; omega
-          · dsimp; rw [upd_other _ _ hji]; exact h.headLeTail j hj hp
+          by_cases hji : j = i; . subst hji; dsimp; rw [upd_same]; have := h.headLeTail j hj hp; omega
+          . dsimp; rw [upd_other _ _ hji]; exact h.headLeTail j hj hp
         reloadedMatchesTail := fun j ft hj hp hret hrel => by
-          by_cases hji : j = i
-          · subst hji; rcases hret with h1 | h2 <;> rw [hact] at * <;> cases ‹_›
-          · dsimp; rw [upd_other _ _ hji]; exact h.reloadedMatchesTail j ft hj hp hret hrel
+          by_cases hji : j = i; . subst hji; rcases hret with h1 | h2 <;> rw [hact] at * <;> cases (by assumption : _)
+          . dsimp; rw [upd_other _ _ hji]; exact h.reloadedMatchesTail j ft hj hp hret hrel
         snapMatchesSlot := fun j snap hj hsnap => by
           by_cases hji : j = i
-          · subst hji
-            have hs0 := h.snapMatchesSlot j snap hj hsnap
+          . subst hji; have hs0 := h.snapMatchesSlot j snap hj hsnap
             rcases hs0.2.2.2.2.2 with h1 | h2 <;> rw [hact] at * <;> cases ‹_›
           . dsimp; rw [upd_other _ _ hji]; exact h.snapMatchesSlot j snap hj hsnap }
   | retireShard i hi hptr hact =>
-    have hnone := h.activeNoReload i hi hptr hact
-    refine
+    have hnone := h.activeNoReload i hi hptr hact; refine
       { h with
         activeNoReload := fun j hj hp ha => by
-          by_cases hji : j = i
-          · subst hji; simp at ha
-          · dsimp at ha; rw [upd_other _ _ hji] at ha; exact h.activeNoReload j hj hp ha
+          by_cases hji : j = i; . subst hji; simp at ha
+          . dsimp at ha; rw [upd_other _ _ hji] at ha; exact h.activeNoReload j hj hp ha
         reloadedMatchesTail := fun j ft hj hp hret hrel => by
-          by_cases hji : j = i
-          · subst hji; rw [hnone] at hrel; cases hrel
-          · dsimp at hret; rw [upd_other _ _ hji] at hret; exact h.reloadedMatchesTail j ft hj hp hret hrel
+          by_cases hji : j = i; . subst hji; rw [hnone] at hrel; cases hrel
+          . dsimp at hret; rw [upd_other _ _ hji] at hret; exact h.reloadedMatchesTail j ft hj hp hret hrel
         snapMatchesSlot := fun j snap hj hsnap => by
           by_cases hji : j = i
-          · subst hji
-            have hs0 := h.snapMatchesSlot j snap hj hsnap
+          . subst hji; have hs0 := h.snapMatchesSlot j snap hj hsnap
             rcases hs0.2.2.2.2.2 with h1 | h2 <;> rw [hact] at * <;> cases ‹_›
           . dsimp; rw [upd_other _ _ hji]; exact h.snapMatchesSlot j snap hj hsnap }
   | consumerReloadTail i hi hptr hret =>
     refine
       { h with
         activeNoReload := fun j hj hp ha => by
-          by_cases hji : j = i
-          · subst hji; rcases hret with h1 | h2 <;> rw [ha] at * <;> cases ‹_›
-          · dsimp; rw [upd_other _ _ hji]; exact h.activeNoReload j hj hp ha
+          by_cases hji : j = i; . subst hji; rcases hret with h1 | h2 <;> rw [ha] at * <;> cases (by assumption : _)
+          . dsimp; rw [upd_other _ _ hji]; exact h.activeNoReload j hj hp ha
         reloadedMatchesTail := fun j ft hj hp hr hrel => by
-          by_cases hji : j = i
-          · subst hji; simp at hrel; exact hrel.symm
+          by_cases hji : j = i; . subst hji; simp at hrel; exact hrel.symm
           . dsimp at hrel; rw [upd_other _ _ hji] at hrel; exact h.reloadedMatchesTail j ft hj hp hr hrel }
   | consumerDrainToReloaded i freshT hi hptr hret hrel =>
-    have hft : freshT = s.tail i := h.reloadedMatchesTail i freshT hi hptr hret hrel
-    refine
+    have hft : freshT = s.tail i := h.reloadedMatchesTail i freshT hi hptr hret hrel; refine
       { h with
         headLeTail := fun j hj hp => by
-          by_cases hji : j = i
-          · subst hji; dsimp; rw [upd_same, hft]; exact Nat.le_refl _
-          · dsimp; rw [upd_other _ _ hji]; exact h.headLeTail j hj hp
+          by_cases hji : j = i; . subst hji; dsimp; rw [upd_same, hft]; exact Nat.le_refl _
+          . dsimp; rw [upd_other _ _ hji]; exact h.headLeTail j hj hp
         snapMatchesSlot := fun j snap hj hsnap => by
           by_cases hji : j = i
-          · subst hji
-            have hs0 := h.snapMatchesSlot j snap hj hsnap
-            dsimp; rw [upd_same, hft]
+          . subst hji; have hs0 := h.snapMatchesSlot j snap hj hsnap; dsimp; rw [upd_same, hft]
             exact ⟨hs0.1, hs0.2.1, hs0.2.2.1, hs0.2.2.2.1, rfl, hs0.2.2.2.2.2⟩
           . dsimp; rw [upd_other _ _ hji]; exact h.snapMatchesSlot j snap hj hsnap }
   | beginReclaimSnapshot i freshT hi hptr hret hrel hempty =>
-    have hft : freshT = s.tail i := h.reloadedMatchesTail i freshT hi hptr hret hrel
-    refine
+    have hft : freshT = s.tail i := h.reloadedMatchesTail i freshT hi hptr hret hrel; refine
       { h with
         snapMatchesSlot := fun j snap hj hsnap => by
           by_cases hji : j = i
-          · subst hji; dsimp at hsnap; rw [upd_same] at hsnap
+          . subst hji; dsimp at hsnap; rw [upd_same] at hsnap
             cases hsnap; exact ⟨hptr, rfl, rfl, rfl, hempty.trans hft, hret⟩
-          · dsimp at hsnap; rw [upd_other _ _ hji] at hsnap
-            exact h.snapMatchesSlot j snap hj hsnap }
+          . dsimp at hsnap; rw [upd_other _ _ hji] at hsnap; exact h.snapMatchesSlot j snap hj hsnap }
   | reclaimMunmapOk i snap hi hptr hret hsnap =>
     have hgenLe : s.gen i ≤ SHARD_GEN_LIMIT := h.publishedGenBound i hi hptr
-    have hsInfo := h.snapMatchesSlot i snap hi hsnap
-    have hidle : s.res i = .idle := by
+    have hsInfo := h.snapMatchesSlot i snap hi hsnap; have hidle : s.res i = .idle := by
       cases hr : s.res i with
-      | idle => rfl
-      | slotReserved =>
+      | idle => rfl | slotReserved =>
         have hs1 : s.slotVal i = SHARD_SLOT_RESERVED := (h.reservedMatchesPhase i hi).mpr (by rw [hr]; simp)
         unfold SHARD_SLOT_RESERVED at hs1; unfold SHARD_PTR_MIN at hptr; omega
       | slotsCharged _ =>
@@ -1746,60 +1380,50 @@ theorem step_preserves_inv {s s' : AdmState} (h : Inv s) (hstep : Step s s') : I
     refine
       { slotValValid := fun j hj => by
           by_cases hji : j = i
-          · subst hji; simp
-          · simp [upd_other _ _ hji]; exact h.slotValValid j hj
+          . subst hji; simp
+          . simp [upd_other _ _ hji]; exact h.slotValValid j hj
         reservedMatchesPhase := fun j hj => by
-          by_cases hji : j = i
-          · subst hji; dsimp; rw [upd_same, hidle]; simp [SHARD_SLOT_EMPTY, SHARD_SLOT_RESERVED]
-          · dsimp; rw [upd_other _ _ hji]; exact h.reservedMatchesPhase j hj
+          by_cases hji : j = i; . subst hji; dsimp; rw [upd_same, hidle]; simp [SHARD_SLOT_EMPTY, SHARD_SLOT_RESERVED]
+          . dsimp; rw [upd_other _ _ hji]; exact h.reservedMatchesPhase j hj
         resGenOk := fun j hj hr => by
           by_cases hji : j = i
           · subst hji; rw [hidle] at hr; rcases hr with ⟨_, h1⟩ | ⟨_, _, h2⟩ <;> cases ‹_›
-          · dsimp; rw [upd_other _ _ hji]; exact h.resGenOk j hj hr
+          . dsimp; rw [upd_other _ _ hji]; exact h.resGenOk j hj hr
         genBound := fun j hj => by
           by_cases hji : j = i
-          · subst hji; dsimp; rw [upd_same]; unfold SHARD_GEN_LIMIT at hgenLe; unfold U64_MAX; omega
-          · dsimp; rw [upd_other _ _ hji]; exact h.genBound j hj
+          . subst hji; dsimp; rw [upd_same]; unfold SHARD_GEN_LIMIT at hgenLe; unfold U64_MAX; omega
+          . dsimp; rw [upd_other _ _ hji]; exact h.genBound j hj
         publishedGenGeOne := fun j hj hp => by
           by_cases hji : j = i
-          · subst hji; dsimp at hp; rw [upd_same] at hp; unfold SHARD_SLOT_EMPTY SHARD_PTR_MIN at hp; omega
-          · dsimp at hp ⊢; rw [upd_other _ _ hji] at hp ⊢; exact h.publishedGenGeOne j hj hp
+          . subst hji; dsimp at hp; rw [upd_same] at hp; unfold SHARD_SLOT_EMPTY SHARD_PTR_MIN at hp; omega
+          . dsimp at hp |-; rw [upd_other _ _ hji] at hp |-; exact h.publishedGenGeOne j hj hp
         publishedGenBound := fun j hj hp => by
           by_cases hji : j = i
-          · subst hji; dsimp at hp; rw [upd_same] at hp; unfold SHARD_SLOT_EMPTY SHARD_PTR_MIN at hp; omega
-          · dsimp at hp ⊢; rw [upd_other _ _ hji] at hp ⊢; exact h.publishedGenBound j hj hp
+          . subst hji; dsimp at hp; rw [upd_same] at hp; unfold SHARD_SLOT_EMPTY SHARD_PTR_MIN at hp; omega
+          . dsimp at hp |-; rw [upd_other _ _ hji] at hp |-; exact h.publishedGenBound j hj hp
         emptyChargesZero := fun j hj hlt => by
-          by_cases hji : j = i
-          · subst hji; dsimp; rw [upd_same, upd_same]; exact ⟨rfl, rfl⟩
-          · dsimp at hlt ⊢; rw [upd_other _ _ hji] at hlt
-            rw [upd_other _ _ hji, upd_other _ _ hji]
+          by_cases hji : j = i; . subst hji; dsimp; rw [upd_same, upd_same]; exact .intro rfl rfl
+          . dsimp at hlt |-; rw [upd_other _ _ hji] at hlt; rw [upd_other _ _ hji, upd_other _ _ hji]
             exact h.emptyChargesZero j hj hlt
         headLeTail := fun j hj hp => by
           by_cases hji : j = i
-          · subst hji; dsimp at hp; rw [upd_same] at hp; unfold SHARD_SLOT_EMPTY SHARD_PTR_MIN at hp; omega
-          · dsimp at hp; rw [upd_other _ _ hji] at hp; exact h.headLeTail j hj hp
+          . subst hji; dsimp at hp; rw [upd_same] at hp; unfold SHARD_SLOT_EMPTY SHARD_PTR_MIN at hp; omega
+          . dsimp at hp; rw [upd_other _ _ hji] at hp; exact h.headLeTail j hj hp
         activeNoReload := fun j hj hp ha => by
-          by_cases hji : j = i
-          · subst hji; simp
-          · dsimp at hp ⊢; rw [upd_other _ _ hji] at hp ⊢; exact h.activeNoReload j hj hp ha
+          by_cases hji : j = i; . subst hji; simp
+          . dsimp at hp |-; rw [upd_other _ _ hji] at hp |-; exact h.activeNoReload j hj hp ha
         reloadedMatchesTail := fun j ft hj hp hr hrel => by
-          by_cases hji : j = i
-          · subst hji; simp at hrel
-          · dsimp at hp hrel; rw [upd_other _ _ hji] at hp hrel
-            exact h.reloadedMatchesTail j ft hj hp hr hrel
+          by_cases hji : j = i; . subst hji; simp at hrel
+          . dsimp at hp hrel; rw [upd_other _ _ hji] at hp hrel; exact h.reloadedMatchesTail j ft hj hp hr hrel
         snapMatchesSlot := fun j sn hj hsn => by
-          by_cases hji : j = i
-          · subst hji; simp at hsn
-          · dsimp at hsn ⊢; rw [upd_other _ _ hji] at hsn
-            rw [upd_other _ _ hji, upd_other _ _ hji, upd_other _ _ hji]
+          by_cases hji : j = i; . subst hji; simp at hsn
+          . dsimp at hsn |-; rw [upd_other _ _ hji] at hsn; rw [upd_other _ _ hji, upd_other _ _ hji, upd_other _ _ hji]
             exact h.snapMatchesSlot j sn hj hsn
         slotsConservation := by
-          dsimp [effSlots, slotResSlots] at hsumS hleS ⊢
-          rw [hidle] at hsumS hleS; simp at hsumS hleS
+          dsimp [effSlots, slotResSlots] at hsumS hleS |-; rw [hidle] at hsumS hleS; simp at hsumS hleS
           have hc := h.slotsConservation; have hsc := hsInfo.2.2.2.1; omega
         bytesConservation := by
-          dsimp [effBytes, slotResBytes] at hsumB hleB ⊢
-          rw [hidle] at hsumB hleB; simp at hsumB hleB
+          dsimp [effBytes, slotResBytes] at hsumB hleB |-; rw [hidle] at hsumB hleB; simp at hsumB hleB
           have hc := h.bytesConservation; have hmb := hsInfo.2.2.1; omega
         slotsBounded := by dsimp; have := h.slotsBounded; omega
         bytesBounded := by dsimp; have := h.bytesBounded; omega }
@@ -1807,52 +1431,33 @@ theorem step_preserves_inv {s s' : AdmState} (h : Inv s) (hstep : Step s s') : I
     refine
       { h with
         activeNoReload := fun j hj hp ha => by
-          by_cases hji : j = i
-          · subst hji; simp at ha
-          · dsimp at ha; rw [upd_other _ _ hji] at ha; exact h.activeNoReload j hj hp ha
+          by_cases hji : j = i; . subst hji; simp at ha
+          . dsimp at ha; rw [upd_other _ _ hji] at ha; exact h.activeNoReload j hj hp ha
         reloadedMatchesTail := fun j ft hj hp hr hrel => by
-          by_cases hji : j = i
-          · subst hji; exact h.reloadedMatchesTail j ft hj hp hret hrel
-          · dsimp at hr; rw [upd_other _ _ hji] at hr; exact h.reloadedMatchesTail j ft hj hp hr hrel
+          by_cases hji : j = i; . subst hji; exact h.reloadedMatchesTail j ft hj hp hret hrel
+          . dsimp at hr; rw [upd_other _ _ hji] at hr; exact h.reloadedMatchesTail j ft hj hp hr hrel
         snapMatchesSlot := fun j sn hj hsn => by
-          by_cases hji : j = i
-          · subst hji; simp at hsn
-          · dsimp at hsn ⊢; rw [upd_other _ _ hji] at hsn
+          by_cases hji : j = i; . subst hji; simp at hsn
+          . dsimp at hsn |-; rw [upd_other _ _ hji] at hsn
             rw [upd_other _ _ hji]; exact h.snapMatchesSlot j sn hj hsn }
-
 theorem reachable_inv {init s : AdmState} (h0 : Inv init) (hr : Reachable init s) : Inv s := by
-  induction hr with
-  | refl => exact h0
-  | step _ hstep ih => exact step_preserves_inv ih hstep
-
+  induction hr with | refl => exact h0 | step _ hstep ih => exact step_preserves_inv ih hstep
 theorem quotas_always_bounded {init s : AdmState} (h0 : Inv init) (hr : Reachable init s) :
     s.slotsUsed ≤ s.maxTotalSlots ∧ s.ringBytesUsed ≤ s.maxRingBytes := by
-  have hi := reachable_inv h0 hr
-  exact ⟨hi.slotsBounded, hi.bytesBounded⟩
-
+  have hi := reachable_inv h0 hr; exact .intro hi.slotsBounded hi.bytesBounded
 theorem gen_never_wraps_u64 {init s : AdmState} (h0 : Inv init) (hr : Reachable init s)
     {i : Nat} (hi : i < MAX_SHARDS) :
     s.gen i ≤ U64_MAX :=
   (reachable_inv h0 hr).genBound i hi
-
 theorem gen_monotone_step {s s' : AdmState} (hstep : Step s s') (i : Nat) :
     s.gen i ≤ s'.gen i := by
   cases hstep with
-  | step4MmapOk j _ _ _ _ _ _ =>
-    by_cases hji : i = j
-    · subst hji; simp
-    · simp [upd_other _ _ hji]
-  | reclaimMunmapOk j _ _ _ _ _ =>
-    by_cases hji : i = j
-    · subst hji; simp
-    · simp [upd_other _ _ hji]
+  | step4MmapOk j _ _ _ _ _ _ => by_cases hji : i = j; (. subst hji; simp); . simp [upd_other _ _ hji]
+  | reclaimMunmapOk j _ _ _ _ _ => by_cases hji : i = j; (. subst hji; simp); . simp [upd_other _ _ hji]
   | _ => exact Nat.le_refl _
-
 theorem gen_monotone {init s : AdmState} (hr : Reachable init s) (i : Nat) :
     init.gen i ≤ s.gen i := by
-  induction hr with
-  | refl => exact Nat.le_refl _
-  | step _ hstep ih => exact Nat.le_trans ih (gen_monotone_step hstep i)
+  induction hr with | refl => exact Nat.le_refl _ | step _ hstep ih => exact Nat.le_trans ih (gen_monotone_step hstep i)
 
 /-- Every published shard (`slotVal i >= 4096`) has `gen[i] >= 1` (`0` is reserved for `p <= 1`). -/
 theorem published_implies_gen_ge_one {init s : AdmState} (h0 : Inv init) (hr : Reachable init s)
@@ -1922,20 +1527,12 @@ theorem unmap_success_bumps_gen_clears_slot_refunds_exact {s s' : AdmState} {i :
     s'.slotVal i = SHARD_SLOT_EMPTY ∧
     s'.slotsUsed + snap.slotCap = s.slotsUsed ∧
     s'.ringBytesUsed + snap.mapBytes = s.ringBytesUsed := by
-  subst hs'
-  have hsInfo := h.snapMatchesSlot i snap hi hsnap
-  have hleS : snap.slotCap ≤ s.slotsUsed := by
-    have h1 := term_le_sumRange MAX_SHARDS (effSlots s) hi
-    have h2 := h.slotsConservation
-    have hsc := hsInfo.2.2.2.1
-    dsimp [effSlots] at h1
-    omega
+  subst hs'; have hsInfo := h.snapMatchesSlot i snap hi hsnap; have hleS : snap.slotCap <= s.slotsUsed := by
+    have h1 := term_le_sumRange MAX_SHARDS (effSlots s) hi; have h2 := h.slotsConservation; have hsc := hsInfo.2.2.2.1
+    dsimp [effSlots] at h1; omega
   have hleB : snap.mapBytes ≤ s.ringBytesUsed := by
-    have h1 := term_le_sumRange MAX_SHARDS (effBytes s) hi
-    have h2 := h.bytesConservation
-    have hmb := hsInfo.2.2.1
-    dsimp [effBytes] at h1
-    omega
+    have h1 := term_le_sumRange MAX_SHARDS (effBytes s) hi; have h2 := h.bytesConservation; have hmb := hsInfo.2.2.1
+    dsimp [effBytes] at h1; omega
   exact ⟨Step.reclaimMunmapOk s i snap hi hptr hret hsnap,
     hsInfo.2.2.2.2.1, hsInfo.2.1, hsInfo.2.2.2.1, hsInfo.2.2.1,
     by simp, by simp, by dsimp; omega, by dsimp; omega⟩
@@ -1965,14 +1562,13 @@ theorem step2_step3_step4_failure_exact_refund {s : AdmState} {i perSlots memByt
         sFail.slotsUsed = s.slotsUsed ∧ sFail.ringBytesUsed = s.ringBytesUsed ∧
         sFail.unshardedDrops = s.unshardedDrops + 1) := by
   let s1 := { s with slotVal := upd s.slotVal i SHARD_SLOT_RESERVED, res := upd s.res i .slotReserved }
-  have hs1 : Step s s1 := Step.step1ReserveSlot s i hi hidle hempty
-  refine ⟨?_, ?_, ?_⟩
-  · intro hoverS
+  have hs1 : Step s s1 := Step.step1ReserveSlot s i hi hidle hempty; refine .intro ?_ (.intro ?_ ?_)
+  . intro hoverS
     let s2f := { s1 with slotVal := upd s1.slotVal i SHARD_SLOT_EMPTY,
                          unshardedDrops := s1.unshardedDrops + 1, res := upd s1.res i .idle }
     have hs2f : Step s1 s2f := Step.step2ReserveSlotsFail s1 i perSlots hi (by simp [s1]) hgen hoverS
     exact ⟨s1, s2f, hs1, hs2f, by simp [s1], by simp [s2f], by simp [s2f], rfl, rfl, rfl⟩
-  · intro hfitS hoverB
+  . intro hfitS hoverB
     let s2 := { s1 with slotsUsed := s1.slotsUsed + perSlots, res := upd s1.res i (.slotsCharged perSlots) }
     let s3f := { s2 with slotVal := upd s2.slotVal i SHARD_SLOT_EMPTY,
                          slotsUsed := s2.slotsUsed - perSlots,
@@ -1981,7 +1577,7 @@ theorem step2_step3_step4_failure_exact_refund {s : AdmState} {i perSlots memByt
     have hs3f : Step s2 s3f := Step.step3ReserveBytesFail s2 i perSlots memBytes hi (by simp [s2]) hoverB
     exact ⟨s1, s2, s3f, hs1, hs2, hs3f, by simp [s2], by simp [s3f], by simp [s3f],
       by dsimp [s3f, s2, s1]; omega, rfl, rfl⟩
-  · intro hfitS hfitB
+  . intro hfitS hfitB
     let s2 := { s1 with slotsUsed := s1.slotsUsed + perSlots, res := upd s1.res i (.slotsCharged perSlots) }
     let s3 := { s2 with ringBytesUsed := s2.ringBytesUsed + memBytes,
                         res := upd s2.res i (.bothCharged perSlots memBytes) }
@@ -1996,7 +1592,6 @@ theorem step2_step3_step4_failure_exact_refund {s : AdmState} {i perSlots memByt
     have hs4f : Step s3 s4f := Step.step4MmapFail s3 i perSlots memBytes hi (by simp [s3])
     exact ⟨s1, s2, s3, s4f, hs1, hs2, hs3, hs4f, by simp [s3], by simp [s4f], by simp [s4f],
       by dsimp [s4f, s3, s2, s1]; omega, by dsimp [s4f, s3, s2, s1]; omega, rfl⟩
-
 private def admWitnessInit : AdmState :=
   { slotVal := fun _ => 0, gen := fun _ => 0, shardSt := fun _ => .active,
     ready := fun _ => false, head := fun _ => 0, tail := fun _ => 0,
@@ -2004,14 +1599,11 @@ private def admWitnessInit : AdmState :=
     chargedSlots := fun _ => 0, chargedBytes := fun _ => 0, res := fun _ => .idle,
     slotsUsed := 0, maxTotalSlots := 256, ringBytesUsed := 0, maxRingBytes := 12288,
     unshardedDrops := 0 }
-
 private theorem admWitnessInit_inv : Inv admWitnessInit :=
   { slotValValid := fun _ _ => Or.inl rfl
     reservedMatchesPhase := fun _ _ => by
-      dsimp [admWitnessInit]; unfold SHARD_SLOT_RESERVED
-      constructor
-      · intro h; omega
-      · intro h; exact absurd rfl h
+      dsimp [admWitnessInit]; unfold SHARD_SLOT_RESERVED; constructor; . intro h; omega
+      . intro h; exact absurd rfl h
     resGenOk := fun _ _ hr => by rcases hr with ⟨_, h1⟩ | ⟨_, _, h2⟩ <;> cases ‹_›
     genBound := fun _ _ => Nat.zero_le _
     publishedGenGeOne := fun _ _ hp => by dsimp [admWitnessInit] at hp; unfold SHARD_PTR_MIN at hp; omega
@@ -2043,8 +1635,7 @@ theorem concurrent_admission_and_unmap_retry_witness :
         sRetry.slotsUsed = 64 ∧ sRetry.ringBytesUsed = 8192 ∧
       Reachable sRetry sDone ∧ sDone.slotVal 0 = 0 ∧ sDone.gen 0 = 2 ∧
         sDone.slotsUsed = 0 ∧ sDone.ringBytesUsed = 0 := by
-  have h0 : 0 < MAX_SHARDS := by decide
-  have h1 : 1 < MAX_SHARDS := by decide
+  (have h0 : 0 < MAX_SHARDS := by decide); have h1 : 1 < MAX_SHARDS := by decide
   exact .intro admWitnessInit <| .intro _ <| .intro _ <| .intro _ <| .intro _ <| .intro admWitnessInit_inv <|
     .intro (.step (.step (.step (.step (.step .refl (.step1ReserveSlot _ 0 h0 rfl rfl))
       (.step2ReserveSlotsOk _ 0 64 h0 rfl (by decide) (by decide) (by decide)))
@@ -2069,21 +1660,15 @@ end Admission
 -- ============================================================================
 
 namespace Dekker
-
 def MAX_OTEL_RECORD_BYTES : Nat := 19536
 
 /-- Sum of concrete record byte lengths `recBytes[start] + ... + recBytes[start + n - 1]`. -/
 def sumRecBytes (recBytes : Nat → Nat) (start : Nat) : Nat → Nat
   | 0 => 0
   | k + 1 => sumRecBytes recBytes start k + recBytes (start + k)
-
 theorem sumRecBytes_const (c start n : Nat) :
     sumRecBytes (fun _ => c) start n = n * c := by
-  induction n with
-  | zero => simp [sumRecBytes]
-  | succ k ih =>
-    unfold sumRecBytes
-    rw [ih, Nat.succ_mul]
+  induction n with | zero => simp [sumRecBytes] | succ k ih => unfold sumRecBytes; rw [ih, Nat.succ_mul]
 
 inductive ProdPC where
   | idle
@@ -2193,10 +1778,8 @@ inductive Step : DekkerState → DekkerState → Prop where
 inductive Reachable (init : DekkerState) : DekkerState → Prop where
   | refl : Reachable init init
   | step {s s' : DekkerState} : Reachable init s → Step s s' → Reachable init s'
-
 def prodNotifies (s : DekkerState) : Prop :=
   s.ready = true ∨ s.prodPC = .tailStored ∨ s.prodPC = .fenced
-
 def workCovered (s : DekkerState) : Prop :=
   prodNotifies s ∨
   s.consPC = .readyCleared ∨
@@ -2215,12 +1798,9 @@ structure Inv (s : DekkerState) : Prop where
   drainingBound : ∀ snapT, s.consPC = .draining snapT → s.head ≤ snapT ∧ snapT ≤ s.tail
   postSnapCovered : ∀ snapT, s.consPC = .draining snapT → snapT < s.tail → prodNotifies s
   coverage : s.head < s.tail → workCovered s
-
 private theorem not_le_one_of_ptr {v : Nat} (hp : v ≥ SHARD_PTR_MIN) :
     decide (v ≤ 1) = false := by
-  unfold SHARD_PTR_MIN at hp
-  simp [show ¬ (v ≤ 1) by omega]
-
+  unfold SHARD_PTR_MIN at hp; simp [show Not (v <= 1) by omega]
 theorem step_preserves_inv {s s' : DekkerState} (h : Inv s) (hstep : Step s s') : Inv s' := by
   cases hstep with
   | prodStoreTail _ _ hptr _ _ =>
@@ -2230,13 +1810,11 @@ theorem step_preserves_inv {s s' : DekkerState} (h : Inv s) (hstep : Step s s') 
         activeProdHasPtr := fun _ => hptr
         workImpliesPtr := fun _ => hptr
         livePtrValid := fun _ => hptr
-        drainingBound := fun snapT hc => by
-          have hb := h.drainingBound snapT hc; dsimp; omega
+        drainingBound := fun snapT hc => by have hb := h.drainingBound snapT hc; dsimp; omega
         postSnapCovered := fun _ _ _ => Or.inr (Or.inl rfl)
         coverage := fun _ => Or.inl (Or.inr (Or.inl rfl)) }
   | prodFence hp =>
-    have hptr := h.activeProdHasPtr (by rw [hp]; intro hno; cases hno)
-    refine
+    (have hptr := h.activeProdHasPtr (by rw [hp]; intro hno; cases hno)); refine
       { h with
         activeProdHasPtr := fun _ => hptr
         postSnapCovered := fun _ _ _ => Or.inr (Or.inr rfl)
@@ -2250,17 +1828,12 @@ theorem step_preserves_inv {s s' : DekkerState} (h : Inv s) (hstep : Step s s') 
   | slotBecomeStale newVal hp hcSafe hempty hval =>
     refine
       { h with
-        slotValValid := by
-          rcases hval with h0 | h1
-          · left; exact h0
-          · right; left; exact h1
+        slotValValid := by (rcases hval with h0 | h1); (. left; exact h0); . right; left; exact h1
         activeProdHasPtr := fun hne => absurd hp hne
         workImpliesPtr := fun hlt => by dsimp at hlt; omega
         livePtrValid := fun hlive => by
-          rcases hcSafe with h1 | h2 | h3
-          · simp [consHoldsLivePtr, h1] at hlive
-          · simp [consHoldsLivePtr, h2] at hlive
-          · simp [consHoldsLivePtr, h3] at hlive
+          (rcases hcSafe with h1 | h2 | h3); . simp [consHoldsLivePtr, h1] at hlive
+          (. simp [consHoldsLivePtr, h2] at hlive); . simp [consHoldsLivePtr, h3] at hlive
         drainingBound := fun _ hc => by
           rcases hcSafe with h1 | h2 | h3 <;> rw [‹s.consPC = _›] at hc <;> cases hc
         postSnapCovered := fun _ hc _ => by
@@ -2297,8 +1870,7 @@ theorem step_preserves_inv {s s' : DekkerState} (h : Inv s) (hstep : Step s s') 
       { h with
         livePtrValid := fun hl => by
           rcases hl with ⟨p, h1, hp⟩ | ⟨_, h2⟩
-          · cases h1; exact hp
-          · cases h2
+          (. cases h1; exact hp); . cases h2
         drainingBound := fun _ hc => by cases hc
         postSnapCovered := fun _ hc _ => by cases hc
         coverage := fun hlt =>
@@ -2310,29 +1882,22 @@ theorem step_preserves_inv {s s' : DekkerState} (h : Inv s) (hstep : Step s s') 
         drainingBound := fun _ hno => by cases hno
         postSnapCovered := fun _ hno _ => by cases hno
         coverage := fun hlt => by
-          have hcov := h.coverage hlt
-          unfold workCovered at hcov ⊢
+          have hcov := h.coverage hlt; unfold workCovered at hcov |-
           rcases hcov with h1 | h2 | h3 | ⟨p', h4a, h4b⟩ | ⟨_, h5a, _⟩ | h6
-          · exact Or.inl h1
-          · rw [hc] at h2; cases h2
-          · rw [hc] at h3; cases h3
-          · rw [hc] at h4a; cases h4a; unfold SHARD_PTR_MIN at h4b; omega
-          · rw [hc] at h5a; cases h5a
-          · rw [hc] at h6; cases h6 }
+          (. exact Or.inl h1); (. rw [hc] at h2; cases h2); . rw [hc] at h3; cases h3
+          (. rw [hc] at h4a; cases h4a; unfold SHARD_PTR_MIN at h4b; omega); . rw [hc] at h5a; cases h5a
+          . rw [hc] at h6; cases h6 }
   | consLoadTail p hc hptr =>
-    have hlive : s.slotVal ≥ SHARD_PTR_MIN := h.livePtrValid (Or.inl ⟨p, hc, hptr⟩)
-    refine
+    have hlive : s.slotVal >= SHARD_PTR_MIN := h.livePtrValid (Or.inl (.intro p (.intro hc hptr))); refine
       { h with
         noDerefFault := by dsimp; rw [h.noDerefFault, not_le_one_of_ptr hlive]; rfl
         livePtrValid := fun _ => hlive
         drainingBound := fun snapT heq => by cases heq; exact ⟨h.headLeTail, Nat.le_refl _⟩
         postSnapCovered := fun snapT heq hlt => by dsimp at heq hlt; cases heq; omega
-        coverage := fun hlt =>
-          Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨s.tail, rfl, hlt⟩)))) }
+        coverage := fun hlt => Or.inr (Or.inr (Or.inr (Or.inr (Or.inl (.intro s.tail (.intro rfl hlt)))))) }
   | consDrainToSnap snapT _ hc _ _ _ =>
     have hbd := h.drainingBound snapT hc
-    have hlive : s.slotVal ≥ SHARD_PTR_MIN := h.livePtrValid (Or.inr ⟨snapT, hc⟩)
-    refine
+    have hlive : s.slotVal >= SHARD_PTR_MIN := h.livePtrValid (Or.inr (.intro snapT hc)); refine
       { h with
         headLeTail := hbd.2
         noDerefFault := by dsimp; rw [h.noDerefFault, not_le_one_of_ptr hlive]; rfl
@@ -2340,13 +1905,10 @@ theorem step_preserves_inv {s s' : DekkerState} (h : Inv s) (hstep : Step s s') 
         livePtrValid := fun hl => by simp [consHoldsLivePtr] at hl
         drainingBound := fun _ heq => by cases heq
         postSnapCovered := fun _ heq _ => by cases heq
-        coverage := fun hlt => by
-          dsimp at hlt
-          exact Or.inl (h.postSnapCovered snapT hc hlt) }
+        coverage := fun hlt => by dsimp at hlt; exact Or.inl (h.postSnapCovered snapT hc hlt) }
   | consDrainCapped snapT _ n hc hpos _ _ hrem =>
     have hbd := h.drainingBound snapT hc
-    have hlive : s.slotVal ≥ SHARD_PTR_MIN := h.livePtrValid (Or.inr ⟨snapT, hc⟩)
-    refine
+    have hlive : s.slotVal >= SHARD_PTR_MIN := h.livePtrValid (Or.inr (.intro snapT hc)); refine
       { h with
         headLeTail := by dsimp; omega
         noDerefFault := by dsimp; rw [h.noDerefFault, not_le_one_of_ptr hlive]; rfl
@@ -2362,19 +1924,15 @@ theorem step_preserves_inv {s s' : DekkerState} (h : Inv s) (hstep : Step s s') 
         drainingBound := fun _ heq => by cases heq
         postSnapCovered := fun _ heq _ => by cases heq
         coverage := fun _ => Or.inl (Or.inl rfl) }
-
 theorem reachable_inv {init s : DekkerState} (h0 : Inv init) (hr : Reachable init s) : Inv s := by
-  induction hr with
-  | refl => exact h0
-  | step _ hstep ih => exact step_preserves_inv ih hstep
+  induction hr with | refl => exact h0 | step _ hstep ih => exact step_preserves_inv ih hstep
 
 /-- Zero lost wakeup under exact §4.4 Step 4 (no un-specified re-arm on uncapped drain):
     whenever producer and consumer are both idle and unconsumed records remain, `ready = true`. -/
 theorem dekker_no_lost_wakeup {init s : DekkerState} (h0 : Inv init) (hr : Reachable init s)
     (hp : s.prodPC = .idle) (hc : s.consPC = .idle) (hwork : s.head < s.tail) :
     s.ready = true := by
-  have hcov := (reachable_inv h0 hr).coverage hwork
-  unfold workCovered prodNotifies at hcov
+  have hcov := (reachable_inv h0 hr).coverage hwork; unfold workCovered prodNotifies at hcov
   rcases hcov with (h1 | h2 | h3) | h4 | h5 | h6 | h7 | h8 <;> simp_all
 
 /-- Stale-slot guard: consumer never incurs a dereference fault (`derefFault = false`),
@@ -2393,7 +1951,6 @@ inductive BuggyNoGuardStep : DekkerState → DekkerState → Prop where
       BuggyNoGuardStep s { s with
         consPC := .draining s.tail
         derefFault := s.derefFault || decide (s.slotVal ≤ 1) }
-
 theorem dekker_missing_stale_guard_faults :
     ∃ init s1 s2 s3 sBad : DekkerState,
       Inv init ∧
@@ -2416,9 +1973,7 @@ theorem dekker_missing_stale_guard_faults :
 theorem dekker_2mib_byte_cap_rejects_108_and_caps_at_107 :
     sumRecBytes (fun _ => MAX_OTEL_RECORD_BYTES) 0 108 > BATCH_MAX_BYTES ∧
     sumRecBytes (fun _ => MAX_OTEL_RECORD_BYTES) 0 107 ≤ BATCH_MAX_BYTES := by
-  rw [sumRecBytes_const, sumRecBytes_const]
-  unfold MAX_OTEL_RECORD_BYTES BATCH_MAX_BYTES
-  omega
+  rw [sumRecBytes_const, sumRecBytes_const]; unfold MAX_OTEL_RECORD_BYTES BATCH_MAX_BYTES; omega
 
 /-- Capped-batch re-arm: a `min(maxN, 128)`-record or `2 MiB`-byte capped drain with remaining
     work always transitions through `needRearm` and re-arms `ready = true` before returning to `idle`. -/
@@ -2431,8 +1986,7 @@ theorem dekker_capped_batch_rearms {s s1 s2 : DekkerState} {snapT maxN n : Nat}
                          derefFault := s.derefFault || decide (s.slotVal ≤ 1) })
     (hs2 : s2 = { s1 with ready := true, consPC := .idle }) :
     Step s s1 ∧ Step s1 s2 ∧ s2.ready = true ∧ s2.consPC = .idle ∧ s2.derefFault = false := by
-  have hlive : s.slotVal ≥ SHARD_PTR_MIN := h.livePtrValid (Or.inr ⟨snapT, hc⟩)
-  subst hs1; subst hs2
+  have hlive : s.slotVal >= SHARD_PTR_MIN := h.livePtrValid (Or.inr (.intro snapT hc)); subst hs1; subst hs2
   refine ⟨Step.consDrainCapped s snapT maxN n hc hpos hcapRec hcapBytes hrem,
     Step.consRearmReady _ rfl, rfl, rfl, ?_⟩
   dsimp; rw [h.noDerefFault, not_le_one_of_ptr hlive]; rfl
@@ -2468,7 +2022,6 @@ inductive StoreBufNoFenceStep : StoreBufState → StoreBufState → Prop where
       StoreBufNoFenceStep s { s with
         tailVisible := s.tailVisible + s.tailBuffered
         tailBuffered := 0 }
-
 theorem dekker_no_fence_loses_wakeup :
     ∃ init s1 s2 sBad : StoreBufState,
       init.head = 0 ∧ init.tailVisible = 0 ∧ init.tailBuffered = 0 ∧ init.ready = false ∧
@@ -2690,24 +2243,17 @@ structure Inv (s : DrainState) : Prop where
   abandonedLeLost : s.abandonedHostAccepted ≤ s.sinkExportLost
   headLeTail : s.head ≤ s.tail
   accountingExact : s.totalDequeued = s.totalAcked + s.pendingExport + s.sinkExportLost
-
 theorem genNext_le_terminal (g : Nat) :
     genNext g ≤ GEN_TERMINAL_DRAIN := by
-  unfold genNext
-  split <;> omega
-
+  unfold genNext; split <;> omega
 theorem genNext_strict_of_lt {g : Nat} (hg : g < GEN_TERMINAL_DRAIN) :
     g < genNext g := by
-  unfold genNext
-  simp [hg]
-
+  unfold genNext; simp [hg]
 theorem step_preserves_inv {s s' : DrainState} (h : Inv s) (hstep : Step s s') : Inv s' := by
   cases hstep with
   | claim caller hfree _ hgen =>
     have hns : s.syncOpActive = false := by
-      cases hs : s.syncOpActive
-      · rfl
-      · exfalso; have := (h.syncImpliesOwned hs).1; rw [hfree] at this; cases this
+      cases hs : s.syncOpActive; (. rfl); . exfalso; have := (h.syncImpliesOwned hs).1; rw [hfree] at this; cases this
     refine
       { h with
         genBound := by dsimp; unfold GEN_TERMINAL_DRAIN at hgen |-; omega
@@ -2721,8 +2267,7 @@ theorem step_preserves_inv {s s' : DrainState} (h : Inv s) (hstep : Step s s') :
         ownedGenBound := fun hno => by cases hno
         syncImpliesOwned := fun hno => by dsimp at hno; rw [hns] at hno; cases hno }
   | enterSyncOp caller capGen hcap _ hns hd0 =>
-    have hzero := h.inactiveZeroPending hns
-    refine
+    have hzero := h.inactiveZeroPending hns; refine
       { h with
         syncDepthBound := by dsimp; omega
         syncImpliesOwned := fun _ => ⟨hcap.1, by rw [hcap.2.2.1, hcap.2.2.2], by dsimp; omega, hd0⟩
@@ -2736,8 +2281,7 @@ theorem step_preserves_inv {s s' : DrainState} (h : Inv s) (hstep : Step s s') :
         busyZeroPendingDrain := fun hno => by cases hno
         headLeTail := havail }
   | finishDrainBusyOk _ hsync hnoPend _ =>
-    have hhu0 : s.hostAcceptedUnacked = 0 := by have := h.hostUnackedBound; omega
-    refine
+    (have hhu0 : s.hostAcceptedUnacked = 0 := by have := h.hostUnackedBound; omega); refine
       { h with
         inactiveZeroPending := fun hno => by dsimp at hno; rw [hsync] at hno; cases hno
         busyZeroPendingDrain := fun _ => rfl
@@ -2748,8 +2292,7 @@ theorem step_preserves_inv {s s' : DrainState} (h : Inv s) (hstep : Step s s') :
     refine
       { h with
         busyZeroPendingDrain := fun _ => rfl }
-  | ringDrainOpRejectPending _ _ _ _ _ _ _ => exact h
-  | hostAcceptBeforeAck k hsync _ hle =>
+  | ringDrainOpRejectPending _ _ _ _ _ _ _ => exact h | hostAcceptBeforeAck k hsync _ hle =>
     refine
       { h with
         inactiveZeroPending := fun hno => by dsimp at hno; rw [hsync] at hno; cases hno
@@ -2762,10 +2305,8 @@ theorem step_preserves_inv {s s' : DrainState} (h : Inv s) (hstep : Step s s') :
         hostUnackedBound := by dsimp; have := h.hostUnackedBound; omega
         hostAcceptedConservation := by dsimp; have := h.hostAcceptedConservation; omega
         accountingExact := by dsimp; have := h.accountingExact; omega }
-  | ackExportOpRejectOob _ _ _ _ _ _ => exact h
-  | exitSyncOp _ hsync _ _ _ =>
-    have hs := h.syncImpliesOwned hsync
-    refine
+  | ackExportOpRejectOob _ _ _ _ _ _ => exact h | exitSyncOp _ hsync _ _ _ =>
+    have hs := h.syncImpliesOwned hsync; refine
       { h with
         syncDepthBound := by dsimp; omega
         syncImpliesOwned := fun hno => by cases hno
@@ -2774,13 +2315,9 @@ theorem step_preserves_inv {s s' : DrainState} (h : Inv s) (hstep : Step s s') :
         hostAcceptedConservation := by dsimp; have := h.hostAcceptedConservation; omega
         abandonedLeLost := by dsimp; have := h.abandonedLeLost; have := h.hostUnackedBound; omega
         accountingExact := by dsimp; have := h.accountingExact; omega }
-  | unwindToDepthInner _ _ _ _ =>
-    refine
-      { h with }
+  | unwindToDepthInner _ _ _ _ => refine { h with }
   | unwindToDepthCrossGuard _ _ targetSyncDepth hsync _ _ hcross =>
-    have hs := h.syncImpliesOwned hsync
-    have ht0 : targetSyncDepth = 0 := by omega
-    refine
+    have hs := h.syncImpliesOwned hsync; (have ht0 : targetSyncDepth = 0 := by omega); refine
       { h with
         syncDepthBound := by dsimp; omega
         syncImpliesOwned := fun hno => by cases hno
@@ -2806,31 +2343,21 @@ theorem step_preserves_inv {s s' : DrainState} (h : Inv s) (hstep : Step s s') :
     refine
       { h with
         headLeTail := by dsimp; have := h.headLeTail; omega }
-  | setProducerDepth _ =>
-    refine
-      { h with }
-
+  | setProducerDepth _ => refine { h with }
 theorem reachable_inv {init s : DrainState} (h0 : Inv init) (hr : Reachable init s) : Inv s := by
-  induction hr with
-  | refl => exact h0
-  | step _ hstep ih => exact step_preserves_inv ih hstep
+  induction hr with | refl => exact h0 | step _ hstep ih => exact step_preserves_inv ih hstep
 
 /-- `rt_otel_drain_state.gen` is monotonically non-decreasing and never wraps past `2^62 - 1`. -/
 theorem gen_monotone_and_non_wrapping {s s' : DrainState} (h : Inv s) (hstep : Step s s') :
     s.gen ≤ s'.gen ∧ s'.gen ≤ GEN_TERMINAL_DRAIN := by
-  have h' := step_preserves_inv h hstep
-  refine ⟨?_, h'.genBound⟩
-  cases hstep
-  all_goals try exact Nat.le_refl _
-  all_goals try (dsimp; omega)
-  all_goals (dsimp; unfold genNext; split <;> have := h.genBound <;> omega)
+  have h' := step_preserves_inv h hstep; refine .intro ?_ h'.genBound; cases hstep; all_goals try exact Nat.le_refl _
+  (all_goals try (dsimp; omega)); all_goals (dsimp; unfold genNext; split <;> have := h.genBound <;> omega)
 
 /-- Non-transferability: a cap owned by `o1` can never authorize a foreign caller `o2 != o1`. -/
 theorem non_transferable_owner {s : DrainState} {o1 o2 capGen : Nat}
     (h1 : validCap s o1 capGen) (hne : o2 ≠ o1) :
     ¬ validCap s o2 capGen := by
-  intro h2
-  exact hne (h2.2.1.trans h1.2.1.symm)
+  intro h2; exact hne (h2.2.1.trans h1.2.1.symm)
 
 /-- Releasing or revoking an owned cap strictly advances `gen`, permanently invalidating `capGen`. -/
 theorem release_or_revoke_invalidates_old_cap {s s' : DrainState} {caller capGen : Nat}
@@ -2838,11 +2365,8 @@ theorem release_or_revoke_invalidates_old_cap {s s' : DrainState} {caller capGen
     (hs' : s'.gen = genNext s.gen) :
     capGen < s'.gen := by
   have hlt : s.gen < GEN_TERMINAL_DRAIN := by
-    have hb := (h.ownedGenBound hcap.1).1
-    unfold GEN_TERMINAL_DRAIN at hb ⊢
-    omega
-  rw [hs', hcap.2.2.1, hcap.2.2.2]
-  exact genNext_strict_of_lt hlt
+    have hb := (h.ownedGenBound hcap.1).1; unfold GEN_TERMINAL_DRAIN at hb |-; omega
+  rw [hs', hcap.2.2.1, hcap.2.2.2]; exact genNext_strict_of_lt hlt
 
 /-- Back-to-back `otel-ring-drain-op` while `pending_export > 0` leaves cursors and pending count untouched. -/
 theorem back_to_back_drain_preserves_cursors {s s' : DrainState} {caller capGen batchLen : Nat}
@@ -2862,13 +2386,8 @@ theorem conservative_upper_bound_on_unacked_loss {init s : DrainState} (h0 : Inv
     s.totalDequeued = s.totalAcked + s.sinkExportLost ∧
     s.sinkExportLost ≥ s.totalDequeued - s.totalHostAccepted ∧
     s.sinkExportLost = (s.totalDequeued - s.totalHostAccepted) + s.abandonedHostAccepted := by
-  have hi := reachable_inv h0 hr
-  have hz := hi.inactiveZeroPending hinact
-  have ha := hi.accountingExact
-  have hh := hi.hostAcceptedConservation
-  have hab := hi.abandonedLeLost
-  rw [hz.1] at ha
-  rw [hz.2.1] at hh
+  have hi := reachable_inv h0 hr; have hz := hi.inactiveZeroPending hinact; have ha := hi.accountingExact
+  have hh := hi.hostAcceptedConservation; have hab := hi.abandonedLeLost; rw [hz.1] at ha; rw [hz.2.1] at hh
   exact ⟨hz.1, by omega, by omega, by omega⟩
 
 /-- Non-trapping `otel-ack-export-op` bounds: `accepted <= min pendingExport hostAcceptedUnacked`
@@ -2881,10 +2400,9 @@ theorem ack_export_op_bounds_enforced {s : DrainState} {caller capGen accepted :
         s'.totalAcked = s.totalAcked + accepted) ∧
     (accepted > s.pendingExport → Step s s) := by
   constructor
-  · intro hle hhost
+  . intro hle hhost
     exact ⟨_, Step.ackExportOpOk s caller capGen accepted hcap hsync htok hnb hle hhost, rfl, rfl⟩
-  · intro hoob
-    exact Step.ackExportOpRejectOob s caller capGen accepted hcap hsync hoob
+  . intro hoob; exact Step.ackExportOpRejectOob s caller capGen accepted hcap hsync hoob
 
 /-- `S8-2` inner `xa-try` unwind (`victim != ownerId` or `targetSyncDepth > savedSyncDepth`)
     preserves an enclosing `(otel-with-sync-op)` guard and its `pendingExport` intact. -/
@@ -2903,34 +2421,23 @@ theorem claim_rejects_exhausted_gen {s s' : DrainState}
     (hfree : s.owned = false) (hexh : s.gen > GEN_TERMINAL_DRAIN - 2) (hstep : Step s s') :
     s'.owned = false := by
   cases hstep with
-  | claim _ _ _ hgen => omega
-  | release _ _ _ _ _ => rfl
-  | enterSyncOp _ _ _ _ _ _ => exact hfree
-  | beginDrainBusy _ _ _ _ _ _ _ _ _ _ => exact hfree
-  | finishDrainBusyOk _ _ _ _ => exact hfree
-  | finishDrainBusyTrapMatLost _ _ => exact hfree
-  | ringDrainOpRejectPending _ _ _ _ _ _ _ => exact hfree
-  | hostAcceptBeforeAck _ _ _ _ => exact hfree
-  | ackExportOpOk _ _ _ _ _ _ _ _ _ => exact hfree
-  | ackExportOpRejectOob _ _ _ _ _ _ => exact hfree
-  | exitSyncOp _ _ _ _ _ => exact hfree
-  | unwindToDepthInner _ _ _ _ => exact hfree
-  | unwindToDepthCrossGuard _ _ _ _ _ _ _ => exact hfree
-  | revokeOnCrash _ _ _ _ => rfl
-  | produce _ => exact hfree
-  | setProducerDepth _ => exact hfree
+  | claim _ _ _ hgen => omega | release _ _ _ _ _ => rfl
+  | enterSyncOp _ _ _ _ _ _ => exact hfree | beginDrainBusy _ _ _ _ _ _ _ _ _ _ => exact hfree
+  | finishDrainBusyOk _ _ _ _ => exact hfree | finishDrainBusyTrapMatLost _ _ => exact hfree
+  | ringDrainOpRejectPending _ _ _ _ _ _ _ => exact hfree | hostAcceptBeforeAck _ _ _ _ => exact hfree
+  | ackExportOpOk _ _ _ _ _ _ _ _ _ => exact hfree | ackExportOpRejectOob _ _ _ _ _ _ => exact hfree
+  | exitSyncOp _ _ _ _ _ => exact hfree | unwindToDepthInner _ _ _ _ => exact hfree
+  | unwindToDepthCrossGuard _ _ _ _ _ _ _ => exact hfree | revokeOnCrash _ _ _ _ => rfl
+  | produce _ => exact hfree | setProducerDepth _ => exact hfree
 
 /-- While `syncOpActive = true`, neither `release` nor nested `enterSyncOp` can execute
     (`syncDepth` never increases and `owned` cannot transition to `false` without clearing `syncOpActive`). -/
 theorem sync_op_blocks_reentrant_release_and_nested_enter {s s' : DrainState}
     (h : Inv s) (hsync : s.syncOpActive = true) (hstep : Step s s') :
     s'.syncDepth ≤ s.syncDepth ∧ (s'.owned = false → s'.syncOpActive = false) := by
-  have hs := h.syncImpliesOwned hsync
-  have hown : s.owned = true := hs.1
-  cases hstep with
+  have hs := h.syncImpliesOwned hsync; have hown : s.owned = true := hs.1; cases hstep with
   | claim _ _ _ _ => exact ⟨Nat.le_refl _, fun hno => by cases hno⟩
-  | release _ _ _ _ hns => rw [hsync] at hns; cases hns
-  | enterSyncOp _ _ _ _ hns _ => rw [hsync] at hns; cases hns
+  | release _ _ _ _ hns => rw [hsync] at hns; cases hns | enterSyncOp _ _ _ _ hns _ => rw [hsync] at hns; cases hns
   | beginDrainBusy _ _ _ _ _ _ _ _ _ _ => exact ⟨Nat.le_refl _, fun hno => by dsimp at hno; rw [hown] at hno; cases hno⟩
   | finishDrainBusyOk _ _ _ _ => exact ⟨Nat.le_refl _, fun hno => by dsimp at hno; rw [hown] at hno; cases hno⟩
   | finishDrainBusyTrapMatLost _ _ => exact ⟨Nat.le_refl _, fun hno => by dsimp at hno; rw [hown] at hno; cases hno⟩
@@ -2940,8 +2447,7 @@ theorem sync_op_blocks_reentrant_release_and_nested_enter {s s' : DrainState}
   | ackExportOpRejectOob _ _ _ _ _ _ => exact ⟨Nat.le_refl _, fun hno => by rw [hown] at hno; cases hno⟩
   | exitSyncOp _ _ _ _ _ => exact ⟨by dsimp; omega, fun _ => rfl⟩
   | unwindToDepthInner _ _ _ _ => exact ⟨Nat.le_refl _, fun hno => by dsimp at hno; rw [hown] at hno; cases hno⟩
-  | unwindToDepthCrossGuard _ _ targetSyncDepth _ _ _ hcross =>
-    exact ⟨by dsimp; omega, fun _ => rfl⟩
+  | unwindToDepthCrossGuard _ _ targetSyncDepth _ _ _ hcross => exact .intro (by dsimp; omega) (fun _ => rfl)
   | revokeOnCrash _ _ _ _ => exact ⟨by dsimp; omega, fun _ => rfl⟩
   | produce _ => exact ⟨Nat.le_refl _, fun hno => by dsimp at hno; rw [hown] at hno; cases hno⟩
   | setProducerDepth _ => exact ⟨Nat.le_refl _, fun hno => by dsimp at hno; rw [hown] at hno; cases hno⟩
@@ -3033,29 +2539,23 @@ def unpackStatus (w : Nat) : Nat := w % 4
 def queryOutcome (tbl : Nat → Nat) (incId : Nat) : Nat :=
   let w := tbl (incId % OUTCOME_TABLE_LEN)
   if unpackIncId w = incId then unpackStatus w else 3
-
 theorem outcome_pack_unpack_exact {incId status : Nat} (hs : status < 4) :
     unpackIncId (packOutcome incId status) = incId ∧
     unpackStatus (packOutcome incId status) = status := by
-  unfold packOutcome unpackIncId unpackStatus
-  omega
+  unfold packOutcome unpackIncId unpackStatus; omega
 
 /-- Packed outcome word `(inc_id << 2) | status` strictly fits in unsigned 64 bits when `inc_id < 2^62`. -/
 theorem outcome_word_fits_u64 {incId status : Nat} (hi : incId < 2 ^ 62) (hs : status < 4) :
     packOutcome incId status < U64_MOD := by
-  unfold packOutcome U64_MOD
-  omega
-
+  unfold packOutcome U64_MOD; omega
 theorem outcome_four_statuses_distinct :
     (0 : Nat) ≠ 1 ∧ (0 : Nat) ≠ 2 ∧ (0 : Nat) ≠ 3 ∧
     (1 : Nat) ≠ 2 ∧ (1 : Nat) ≠ 3 ∧ (2 : Nat) ≠ 3 := by
   decide
-
 theorem outcome_64_consecutive_no_collision {i1 i2 : Nat} (h12 : i1 < i2)
     (hwin : i2 - i1 < OUTCOME_TABLE_LEN) :
     i1 % OUTCOME_TABLE_LEN ≠ i2 % OUTCOME_TABLE_LEN := by
-  unfold OUTCOME_TABLE_LEN at hwin ⊢
-  omega
+  unfold OUTCOME_TABLE_LEN at hwin |-; omega
 
 /-- Step 1 per-shard transform: touches ONLY `retired` / `unmapRetry` shards; leaves every
     `active` (and `empty`) shard 100% untouched. -/
@@ -3122,38 +2622,28 @@ def step3Discarded (sh : ShardSlot) : Nat :=
   match sh.st with
   | .empty => 0
   | .active | .retired | .unmapRetry => u64Sub sh.tail sh.head
-
 def totalSlots (shards : Nat → ShardSlot) : Nat :=
   sumRange MAX_SHARDS (fun i => (shards i).chargedSlots)
-
 def totalBytes (shards : Nat → ShardSlot) : Nat :=
   sumRange MAX_SHARDS (fun i => (shards i).chargedBytes)
-
 theorem sumRange_le_of_pointwise {n : Nat} {f g : Nat → Nat}
     (hle : ∀ j, j < n → f j ≤ g j) :
     sumRange n f ≤ sumRange n g := by
   induction n with
   | zero => exact Nat.le_refl _
-  | succ k ih =>
-    unfold sumRange
-    have h1 := ih (fun j hj => hle j (by omega))
-    have h2 := hle k (by omega)
-    omega
-
+  | succ k ih => unfold sumRange; (have h1 := ih (fun j hj => hle j (by omega))); (have h2 := hle k (by omega)); omega
 theorem step1Shard_charges_le (unmapOk : Bool) (sh : ShardSlot) :
     (step1Shard unmapOk sh).chargedSlots ≤ sh.chargedSlots ∧
     (step1Shard unmapOk sh).chargedBytes ≤ sh.chargedBytes := by
   unfold step1Shard
   cases sh.st <;> try exact ⟨Nat.le_refl _, Nat.le_refl _⟩
   all_goals (cases unmapOk <;> simp)
-
 theorem step3Shard_charges_le (unmapOk : Bool) (nps npb : Nat) (sh : ShardSlot) :
     (step3Shard unmapOk nps npb sh).chargedSlots ≤ sh.chargedSlots ∧
     (step3Shard unmapOk nps npb sh).chargedBytes ≤ sh.chargedBytes := by
   unfold step3Shard
   cases sh.st <;> try exact ⟨Nat.le_refl _, Nat.le_refl _⟩
   all_goals (cases unmapOk <;> simp)
-
 def allShardsEmpty (shards : Nat → ShardSlot) : Prop :=
   ∀ i, i < MAX_SHARDS → (shards i).st = .empty ∨ (shards i).head = (shards i).tail
 
@@ -3191,13 +2681,10 @@ structure LifeState where
   terminalStatus : Nat → Option Nat
   committingShutdown : Option (Nat × Nat)
   actPhase : ActPhase
-
 def step1DiscTotal (shards : Nat → ShardSlot) : Nat :=
   sumRange MAX_SHARDS (fun i => step1Discarded (shards i))
-
 def step3DiscTotal (shards : Nat → ShardSlot) : Nat :=
   sumRange MAX_SHARDS (fun i => step3Discarded (shards i))
-
 def desiredOutcome (s : LifeState) (id : Nat) : Nat :=
   match s.terminalStatus id with
   | some st => st
@@ -3382,7 +2869,6 @@ private theorem totals_upd_same {shards : Nat -> ShardSlot} {i : Nat} {sh : Shar
     (hs : sh.chargedSlots = (shards i).chargedSlots) (hb : sh.chargedBytes = (shards i).chargedBytes) :
     totalSlots (upd shards i sh) = totalSlots shards /\ totalBytes (upd shards i sh) = totalBytes shards := by
   constructor <;> apply sumRange_congr <;> intro j _ <;> by_cases hji : j = i <;> simp_all [upd]
-
 theorem step_preserves_inv {s s' : LifeState} (h : Inv s) (hstep : Step s s') : Inv s' := by
   cases hstep with
   | beginShutdown _ hact hnc =>
@@ -3415,19 +2901,14 @@ theorem step_preserves_inv {s s' : LifeState} (h : Inv s) (hstep : Step s s') : 
         actPhaseStep3Limits := by simp [hact] }
   | prodPush i _ hmode _ _ =>
     have hact : s.actPhase = .none := by
-      cases hp : s.actPhase
-      · rfl
-      all_goals (exfalso; exact (h.actPhaseQuiescent (by rw [hp]; simp)).2.1 hmode)
+      cases hp : s.actPhase; (. rfl); all_goals (exfalso; exact (h.actPhaseQuiescent (by rw [hp]; simp)).2.1 hmode)
     have ht := totals_upd_same (shards := s.shards) (i := i) (sh := { s.shards i with
       tail := u64Add (s.shards i).tail 1, ready := true }) rfl rfl
-    have hts := ht.1
-    have htb := ht.2
-    refine
+    have hts := ht.1; have htb := ht.2; refine
       { h with
         publishedGenGeOne := fun j hj hne => by
-          by_cases hji : j = i
-          · subst hji; simp at hne ⊢; exact h.publishedGenGeOne j hj hne
-          · simp [upd_other _ _ hji] at hne ⊢; exact h.publishedGenGeOne j hj hne
+          by_cases hji : j = i; . subst hji; simp at hne |-; exact h.publishedGenGeOne j hj hne
+          . simp [upd_other _ _ hji] at hne |-; exact h.publishedGenGeOne j hj hne
         slotsBounded := by dsimp; rw [hts]; exact h.slotsBounded
         bytesBounded := by dsimp; rw [htb]; exact h.bytesBounded
         actPhaseStep2Budget := fun _ _ _ _ _ _ hc => by rw [hact] at hc; cases hc
@@ -3435,72 +2916,49 @@ theorem step_preserves_inv {s s' : LifeState} (h : Inv s) (hstep : Step s s') : 
   | retireShard i _ hst =>
     have ht := totals_upd_same (shards := s.shards) (i := i) (sh := { s.shards i with st := .retired, ready := true })
       rfl rfl
-    have hts := ht.1
-    have htb := ht.2
-    refine
+    have hts := ht.1; have htb := ht.2; refine
       { h with
         publishedGenGeOne := fun j hj hne => by
-          by_cases hji : j = i
-          · subst hji; simp; exact h.publishedGenGeOne j hj (by rw [hst]; simp)
-          · simp [upd_other _ _ hji] at hne ⊢; exact h.publishedGenGeOne j hj hne
+          by_cases hji : j = i; . subst hji; simp; exact h.publishedGenGeOne j hj (by rw [hst]; simp)
+          . simp [upd_other _ _ hji] at hne |-; exact h.publishedGenGeOne j hj hne
         slotsBounded := by dsimp; rw [hts]; exact h.slotsBounded
         bytesBounded := by dsimp; rw [htb]; exact h.bytesBounded
-        actPhaseStep2Budget := fun a b c d e f hc => by
-          dsimp; rw [hts, htb]; exact h.actPhaseStep2Budget a b c d e f hc
+        actPhaseStep2Budget := fun a b c d e f hc => by dsimp; rw [hts, htb]; exact h.actPhaseStep2Budget a b c d e f hc
         actPhaseStep3Limits := fun a b c d e hc => by
           have hl := h.actPhaseStep3Limits a b c d e hc
-          refine ⟨hl.1, hl.2.1, hl.2.2.1, hl.2.2.2.1, hl.2.2.2.2.1, ?_⟩
-          intro j hj
+          refine .intro hl.1 (.intro hl.2.1 (.intro hl.2.2.1 (.intro hl.2.2.2.1 (.intro hl.2.2.2.2.1 ?_)))); intro j hj
           by_cases hji : j = i
-          · subst hji
-            have hj0 := hl.2.2.2.2.2 j hj
-            rcases hj0 with he | heq
-            · rw [hst] at he; cases he
-            · right; simp [heq]
+          . subst hji; have hj0 := hl.2.2.2.2.2 j hj; (rcases hj0 with he | heq); . rw [hst] at he; cases he
+            . right; simp [heq]
           . dsimp; rw [upd_other _ _ hji]; exact hl.2.2.2.2.2 j hj }
-  | setPendingExport _ _ _ =>
-    exact { h with }
+  | setPendingExport _ _ _ => exact { h with }
   | activateStep1 unmapOk _ _ _ _ hmode hzero _ hnc hep hinc =>
-    have hnact : s.mode ≠ .active := by
-      rcases hmode with h1 | h2 <;> rw [‹s.mode = _›] <;> simp
+    have hnact : Ne s.mode (.active) := by rcases hmode with h1 | h2 <;> rw [(by assumption : s.mode = _)] <;> simp
     have htsLe : totalSlots (fun i => if i < MAX_SHARDS then step1Shard (unmapOk i) (s.shards i) else s.shards i) ≤ totalSlots s.shards := by
-      unfold totalSlots
-      apply sumRange_le_of_pointwise
-      intro j hj
+      unfold totalSlots; apply sumRange_le_of_pointwise; intro j hj
       simp [hj]; exact (step1Shard_charges_le (unmapOk j) (s.shards j)).1
     have htbLe : totalBytes (fun i => if i < MAX_SHARDS then step1Shard (unmapOk i) (s.shards i) else s.shards i) ≤ totalBytes s.shards := by
-      unfold totalBytes
-      apply sumRange_le_of_pointwise
-      intro j hj
+      unfold totalBytes; apply sumRange_le_of_pointwise; intro j hj
       simp [hj]; exact (step1Shard_charges_le (unmapOk j) (s.shards j)).2
     refine
       { h with
         epochBound := by dsimp; split <;> omega
         committingValid := fun _ _ hc => by dsimp at hc; rw [hnc] at hc; cases hc
         publishedGenGeOne := fun j hj hne => by
-          simp [hj] at hne ⊢
-          unfold step1Shard at hne ⊢
-          cases hst : (s.shards j).st
-          · simp [hst] at hne
-          · dsimp; exact h.publishedGenGeOne j hj (by rw [hst]; simp)
-          · cases hu : unmapOk j <;> simp [hst, hu] at hne ⊢
-            exact h.publishedGenGeOne j hj (by rw [hst]; simp)
-          · cases hu : unmapOk j <;> simp [hst, hu] at hne ⊢
-            exact h.publishedGenGeOne j hj (by rw [hst]; simp)
+          simp [hj] at hne |-; unfold step1Shard at hne |-; cases hst : (s.shards j).st; . simp [hst] at hne
+          . dsimp; exact h.publishedGenGeOne j hj (by rw [hst]; simp)
+          . cases hu : unmapOk j <;> simp [hst, hu] at hne |-; exact h.publishedGenGeOne j hj (by rw [hst]; simp)
+          . cases hu : unmapOk j <;> simp [hst, hu] at hne |-; exact h.publishedGenGeOne j hj (by rw [hst]; simp)
         slotsBounded := Nat.le_trans htsLe h.slotsBounded
         bytesBounded := Nat.le_trans htbLe h.bytesBounded
         actPhaseQuiescent := fun _ => ⟨hzero, hnact, hnc, hinc⟩
         actPhaseEpoch := fun _ _ _ _ _ _ hc => by
           rcases hc with h1 | h2
-          · cases h1; constructor
-            · cases decide (step1DiscTotal s.shards > 0) <;> simp
-            · exact hep
-          · cases h2
+          (. cases h1; constructor; (. cases decide (step1DiscTotal s.shards > 0) <;> simp); . exact hep); . cases h2
         actPhaseStep2Budget := fun _ _ _ _ _ _ hc => by cases hc
         actPhaseStep3Limits := fun _ _ _ _ _ hc => by cases hc }
   | activateStep2Reject _ _ _ _ _ _ hph _ =>
-    have hq := h.actPhaseQuiescent (by rw [hph]; simp)
-    refine
+    (have hq := h.actPhaseQuiescent (by rw [hph]; simp)); refine
       { h with
         committingValid := fun _ _ hc => by dsimp at hc; rw [hq.2.2.1] at hc; cases hc
         actPhaseQuiescent := fun hne => absurd rfl hne
@@ -3509,15 +2967,11 @@ theorem step_preserves_inv {s s' : LifeState} (h : Inv s) (hstep : Step s s') : 
         actPhaseStep3Limits := fun _ _ _ _ _ hc => by cases hc }
   | activateStep2Accept newS newB newPS newPB startEp eb hph hfitS hfitB =>
     have hq := h.actPhaseQuiescent (by rw [hph]; simp)
-    have hep := h.actPhaseEpoch newS newB newPS newPB startEp eb (Or.inl hph)
-    refine
+    have hep := h.actPhaseEpoch newS newB newPS newPB startEp eb (Or.inl hph); refine
       { h with
         committingValid := fun _ _ hc => by dsimp at hc; rw [hq.2.2.1] at hc; cases hc
         actPhaseQuiescent := fun _ => hq
-        actPhaseEpoch := fun _ _ _ _ _ _ hc => by
-          rcases hc with h1 | h2
-          · cases h1
-          · cases h2; exact hep
+        actPhaseEpoch := fun _ _ _ _ _ _ hc => by (rcases hc with h1 | h2); (. cases h1); . cases h2; exact hep
         actPhaseStep2Budget := fun _ _ _ _ _ _ hc => by cases hc; exact ⟨hfitS, hfitB⟩
         actPhaseStep3Limits := fun _ _ _ _ _ hc => by cases hc }
   | activateStep3PublishLimits unmapOk newS newB newPS newPB startEp eb hph hzero hnact =>
@@ -3525,14 +2979,10 @@ theorem step_preserves_inv {s s' : LifeState} (h : Inv s) (hstep : Step s s') : 
     have hep := h.actPhaseEpoch newS newB newPS newPB startEp eb (Or.inr hph)
     have hbud := h.actPhaseStep2Budget newS newB newPS newPB startEp eb hph
     have htsLe : totalSlots (fun i => if i < MAX_SHARDS then step3Shard (unmapOk i) newPS newPB (s.shards i) else s.shards i) ≤ totalSlots s.shards := by
-      unfold totalSlots
-      apply sumRange_le_of_pointwise
-      intro j hj
+      unfold totalSlots; apply sumRange_le_of_pointwise; intro j hj
       simp [hj]; exact (step3Shard_charges_le (unmapOk j) newPS newPB (s.shards j)).1
     have htbLe : totalBytes (fun i => if i < MAX_SHARDS then step3Shard (unmapOk i) newPS newPB (s.shards i) else s.shards i) ≤ totalBytes s.shards := by
-      unfold totalBytes
-      apply sumRange_le_of_pointwise
-      intro j hj
+      unfold totalBytes; apply sumRange_le_of_pointwise; intro j hj
       simp [hj]; exact (step3Shard_charges_le (unmapOk j) newPS newPB (s.shards j)).2
     have hepEq : (if eb then s.providerEpoch else s.providerEpoch + 1) = startEp + 1 := by
       cases eb <;> simp at hep ⊢ <;> omega
@@ -3541,33 +2991,22 @@ theorem step_preserves_inv {s s' : LifeState} (h : Inv s) (hstep : Step s s') : 
         epochBound := by dsimp; rw [hepEq]; have := hep.2; omega
         committingValid := fun _ _ hc => by dsimp at hc; rw [hq.2.2.1] at hc; cases hc
         publishedGenGeOne := fun j hj hne => by
-          simp [hj] at hne ⊢
-          unfold step3Shard at hne ⊢
-          cases hst : (s.shards j).st
-          · simp [hst] at hne
-          · dsimp; exact h.publishedGenGeOne j hj (by rw [hst]; simp)
-          · cases hu : unmapOk j <;> simp [hst, hu] at hne ⊢
-            exact h.publishedGenGeOne j hj (by rw [hst]; simp)
-          · cases hu : unmapOk j <;> simp [hst, hu] at hne ⊢
-            exact h.publishedGenGeOne j hj (by rw [hst]; simp)
+          simp [hj] at hne |-; unfold step3Shard at hne |-; cases hst : (s.shards j).st; . simp [hst] at hne
+          . dsimp; exact h.publishedGenGeOne j hj (by rw [hst]; simp)
+          . cases hu : unmapOk j <;> simp [hst, hu] at hne |-; exact h.publishedGenGeOne j hj (by rw [hst]; simp)
+          . cases hu : unmapOk j <;> simp [hst, hu] at hne |-; exact h.publishedGenGeOne j hj (by rw [hst]; simp)
         slotsBounded := Nat.le_trans htsLe hbud.1
         bytesBounded := Nat.le_trans htbLe hbud.2
         actPhaseQuiescent := fun _ => ⟨hzero, hnact, hq.2.2.1, hq.2.2.2⟩
         actPhaseEpoch := fun _ _ _ _ _ _ hc => by rcases hc with h1 | h2 <;> cases ‹_›
         actPhaseStep2Budget := fun _ _ _ _ _ _ hc => by cases hc
         actPhaseStep3Limits := fun _ _ _ _ _ hc => by
-          cases hc
-          refine ⟨hepEq, rfl, rfl, rfl, rfl, ?_⟩
-          intro j hj
-          simp [hj]; unfold step3Shard
-          cases hst : (s.shards j).st with
-          | empty => left; exact hst
-          | active => right; rfl
-          | retired => cases unmapOk j <;> simp
-          | unmapRetry => cases unmapOk j <;> simp }
+          cases hc; refine .intro hepEq (.intro rfl (.intro rfl (.intro rfl (.intro rfl ?_)))); intro j hj
+          simp [hj]; unfold step3Shard; cases hst : (s.shards j).st with
+          | empty => left; exact hst | active => right; rfl
+          | retired => cases unmapOk j <;> simp | unmapRetry => cases unmapOk j <;> simp }
   | activateStep3Activate _ _ _ _ _ hph _ _ =>
-    have hq := h.actPhaseQuiescent (by rw [hph]; simp)
-    refine
+    (have hq := h.actPhaseQuiescent (by rw [hph]; simp)); refine
       { h with
         nextIncPos := by dsimp; have := h.nextIncPos; omega
         nextIncBound := by dsimp; have := hq.2.2.2; omega
@@ -3576,34 +3015,23 @@ theorem step_preserves_inv {s s' : LifeState} (h : Inv s) (hstep : Step s s') : 
         offNoActiveInc := fun hno => by cases hno
         activeIncNotTerminal := fun _ => by
           cases hts : s.terminalStatus s.nextIncId with
-          | none => rfl
-          | some _ =>
-            exfalso
-            have hlt := h.terminalLtNext s.nextIncId (by rw [hts]; simp)
-            omega
-        terminalLtNext := fun id hne => by
-          have hlt := h.terminalLtNext id hne; dsimp; omega
+          | none => rfl | some _ => exfalso; (have hlt := h.terminalLtNext s.nextIncId (by rw [hts]; simp)); omega
+        terminalLtNext := fun id hne => by have hlt := h.terminalLtNext id hne; dsimp; omega
         committingValid := fun _ _ hc => by dsimp at hc; rw [hq.2.2.1] at hc; cases hc
         actPhaseQuiescent := fun hne => absurd rfl hne
         actPhaseEpoch := fun _ _ _ _ _ _ hc => by rcases hc with h1 | h2 <;> cases ‹_›
         actPhaseStep2Budget := fun _ _ _ _ _ _ hc => by cases hc
         actPhaseStep3Limits := fun _ _ _ _ _ hc => by cases hc
         outcomesMatchWindow := fun id hge1 hlt hwin => by
-          dsimp at hlt hwin ⊢
-          by_cases heq : id = s.nextIncId
-          · subst heq
-            rw [upd_same]
-            have hnone : s.terminalStatus s.nextIncId = none := by
+          dsimp at hlt hwin |-; by_cases heq : id = s.nextIncId
+          . subst heq; rw [upd_same]; have hnone : s.terminalStatus s.nextIncId = none := by
               cases ht : s.terminalStatus s.nextIncId with
-              | none => rfl
-              | some _ =>
-                exfalso; have := h.terminalLtNext s.nextIncId (by rw [ht]; simp); omega
+              | none => rfl | some _ => exfalso; have := h.terminalLtNext s.nextIncId (by rw [ht]; simp); omega
             unfold desiredOutcome; rw [hnone]
-          · have hltPrev : id < s.nextIncId := by omega
+          . have hltPrev : id < s.nextIncId := by omega
             have hneMod : id % OUTCOME_TABLE_LEN ≠ s.nextIncId % OUTCOME_TABLE_LEN :=
               outcome_64_consecutive_no_collision hltPrev (by omega)
-            rw [upd_other _ _ hneMod]
-            exact h.outcomesMatchWindow id hge1 hltPrev (by omega) }
+            rw [upd_other _ _ hneMod]; exact h.outcomesMatchWindow id hge1 hltPrev (by omega) }
   | finishShutdownComplete _ _ _ _ _ hact _ _ hinc _ _ _ _ _ _ =>
     refine
       { h with
@@ -3633,45 +3061,31 @@ theorem step_preserves_inv {s s' : LifeState} (h : Inv s) (hstep : Step s s') : 
         actPhaseStep2Budget := by simp [hact]
         actPhaseStep3Limits := by simp [hact] }
   | finishShutdownCommitOutcome incId st hcm hst =>
-    have hcv := h.committingValid incId st hcm
-    have hact : s.actPhase = .none := hcv.2.1
-    refine
+    have hcv := h.committingValid incId st hcm; have hact : s.actPhase = .none := hcv.2.1; refine
       { h with
         activeIncNotTerminal := fun hpos => by
-          dsimp at hpos
-          have ha0 : s.activeIncId = 0 := h.offNoActiveInc hcv.1
-          omega
+          dsimp at hpos; have ha0 : s.activeIncId = 0 := h.offNoActiveInc hcv.1; omega
         terminalLtNext := fun id hne => by
-          by_cases heq : id = incId
-          · subst heq; dsimp; have := hcv.2.2.2.1; omega
-          · dsimp at hne; rw [upd_other _ _ heq] at hne; exact h.terminalLtNext id hne
+          by_cases heq : id = incId; . subst heq; dsimp; have := hcv.2.2.2.1; omega
+          . dsimp at hne; rw [upd_other _ _ heq] at hne; exact h.terminalLtNext id hne
         terminalStatusValid := fun id s0 hs0 => by
-          by_cases heq : id = incId
-          · subst heq; dsimp at hs0; rw [upd_same] at hs0; cases hs0; exact hst
-          · dsimp at hs0; rw [upd_other _ _ heq] at hs0; exact h.terminalStatusValid id s0 hs0
+          by_cases heq : id = incId; . subst heq; dsimp at hs0; rw [upd_same] at hs0; cases hs0; exact hst
+          . dsimp at hs0; rw [upd_other _ _ heq] at hs0; exact h.terminalStatusValid id s0 hs0
         committingValid := fun _ _ hc => by cases hc
         actPhaseQuiescent := fun hne => absurd hact hne
         actPhaseEpoch := fun _ _ _ _ _ _ hc => by rcases hc with h1 | h2 <;> rw [hact] at * <;> cases ‹_›
         actPhaseStep2Budget := fun _ _ _ _ _ _ hc => by rw [hact] at hc; cases hc
         actPhaseStep3Limits := fun _ _ _ _ _ hc => by rw [hact] at hc; cases hc
         outcomesMatchWindow := fun id hge1 hlt hwin => by
-          dsimp at hlt hwin ⊢
-          by_cases heq : id = incId
-          · subst heq
-            rw [upd_same]
-            unfold desiredOutcome; dsimp; rw [upd_same]
-          · have hincEq : incId + 1 = s.nextIncId := hcv.2.2.2.1
-            have hlt1 : id < incId := by omega
+          dsimp at hlt hwin |-; by_cases heq : id = incId
+          . subst heq; rw [upd_same]; unfold desiredOutcome; dsimp; rw [upd_same]
+          . have hincEq : incId + 1 = s.nextIncId := hcv.2.2.2.1; have hlt1 : id < incId := by omega
             have hneMod : id % OUTCOME_TABLE_LEN ≠ incId % OUTCOME_TABLE_LEN :=
               outcome_64_consecutive_no_collision hlt1 (by omega)
-            rw [upd_other _ _ hneMod]
-            unfold desiredOutcome; dsimp; rw [upd_other _ _ heq]
+            rw [upd_other _ _ hneMod]; unfold desiredOutcome; dsimp; rw [upd_other _ _ heq]
             exact h.outcomesMatchWindow id hge1 hlt hwin }
-
 theorem reachable_inv {init s : LifeState} (h0 : Inv init) (hr : Reachable init s) : Inv s := by
-  induction hr with
-  | refl => exact h0
-  | step _ hstep ih => exact step_preserves_inv ih hstep
+  induction hr with | refl => exact h0 | step _ hstep ih => exact step_preserves_inv ih hstep
 
 /-- Wrapped modular discard theorem: a retired shard whose 64-bit cursors wrapped across
     `head = 2^64 - 1, tail = 0` has `step1Discarded = 1 > 0` (NOT `0` from saturating subtraction),
@@ -3693,11 +3107,8 @@ theorem begin_shutdown_idempotent_s15_1 {s : LifeState}
     (hmode : s.mode = .shuttingDown) (hact : s.actPhase = .none)
     (hnc : s.committingShutdown = none) :
     Step s s ∧ s.mode = .shuttingDown := by
-  have hs : { s with mode := .shuttingDown } = s := by
-    cases s; simp at hmode ⊢; exact hmode.symm
-  have hstep := Step.beginShutdown s (Or.inr hmode) hact hnc
-  rw [hs] at hstep
-  exact ⟨hstep, hmode⟩
+  have hs : { s with mode := .shuttingDown } = s := by cases s; simp at hmode |-; exact hmode.symm
+  have hstep := Step.beginShutdown s (Or.inr hmode) hact hnc; rw [hs] at hstep; exact .intro hstep hmode
 
 /-- Step 1 never clears `ready[i]` or modifies any field of any `ACTIVE` shard. -/
 theorem step1_preserves_active_shards (unmapOk : Bool) (sh : ShardSlot)
@@ -3712,9 +3123,7 @@ theorem step1_empty_retired_reclaim_bumps_gen (sh : ShardSlot)
     (step1Shard true sh).gen = sh.gen + 1 ∧
     (step1Shard true sh).st = .empty ∧
     step1Discarded sh = 0 := by
-  unfold step1Shard step1Discarded
-  rw [hret, hempty, u64Sub_self]
-  exact ⟨rfl, rfl, rfl⟩
+  unfold step1Shard step1Discarded; rw [hret, hempty, u64Sub_self]; exact .intro rfl (.intro rfl rfl)
 
 /-- `S15-2`: Phase 3a publishes ALL 4 global admission limits strictly under `activeSpans == 0`
     (with zero in-flight reservations `inFlightRes == 0` and all shards within new budgets)
@@ -3745,17 +3154,13 @@ theorem step3_publishes_limits_before_active_s15_2 {s sPub sAct : LifeState}
     sPub.perShardSlots = newPS ∧ sPub.perShardByteCap = newPB ∧
     totalSlots sPub.shards ≤ newS ∧ totalBytes sPub.shards ≤ newB ∧
     sAct.mode = .active ∧ sAct.maxTotalSlots = newS ∧ sAct.maxRingBytes = newB := by
-  have hq := h.actPhaseQuiescent (by rw [hph]; simp)
-  have hnr : s.inFlightRes = 0 := h.zeroActiveNoInFlightRes hq.1
+  (have hq := h.actPhaseQuiescent (by rw [hph]; simp)); have hnr : s.inFlightRes = 0 := h.zeroActiveNoInFlightRes hq.1
   have hs1 : Step s sPub := by
     rw [hsPub]; exact Step.activateStep3PublishLimits s unmapOk newS newB newPS newPB startEp eb hph hq.1 hq.2.1
-  have hInvPub : Inv sPub := step_preserves_inv h hs1
-  have hs2 : Step sPub sAct := by
+  have hInvPub : Inv sPub := step_preserves_inv h hs1; have hs2 : Step sPub sAct := by
     rw [hsAct]; exact Step.activateStep3Activate sPub newS newB newPS newPB startEp (by rw [hsPub]) (by rw [hsPub]; exact hq.1) (by rw [hsPub]; exact hq.2.1)
-  have hsb := hInvPub.slotsBounded
-  have hbb := hInvPub.bytesBounded
-  have hmS : sPub.maxTotalSlots = newS := by rw [hsPub]
-  have hmB : sPub.maxRingBytes = newB := by rw [hsPub]
+  have hsb := hInvPub.slotsBounded; have hbb := hInvPub.bytesBounded
+  (have hmS : sPub.maxTotalSlots = newS := by rw [hsPub]); have hmB : sPub.maxRingBytes = newB := by rw [hsPub]
   rw [hmS] at hsb; rw [hmB] at hbb
   exact ⟨hs1, hs2, hq.1, hnr, by rw [hsPub]; exact hq.2.1,
     hmS, hmB, by rw [hsPub], by rw [hsPub], hsb, hbb,
@@ -3769,19 +3174,12 @@ theorem activation_bumps_provider_epoch_at_most_once {s s' : LifeState} (h : Inv
         s'.actPhase = .none → s'.providerEpoch = startEp + 1) ∧
       (∀ eb, s.actPhase = .step1Done newS newB newPS newPB startEp eb →
         s'.actPhase = .none → s'.providerEpoch ≤ startEp + 1) := by
-  intro newS newB newPS newPB startEp
-  constructor
-  · intro hph hdone
-    have hl := h.actPhaseStep3Limits newS newB newPS newPB startEp hph
-    cases hstep with
-    | activateStep3Activate _ _ _ _ _ hph' _ _ =>
-      rw [hph] at hph'; cases hph'; exact hl.1
-    | retireShard _ _ _ => rw [hph] at hdone; cases hdone
-    | beginShutdown _ hact _ => rw [hph] at hact; cases hact
-    | spanAcquire _ hact _ => rw [hph] at hact; cases hact
-    | spanDischarge _ _ hact _ => rw [hph] at hact; cases hact
-    | prodPush _ _ hmode _ _ =>
-      exfalso; exact (h.actPhaseQuiescent (by rw [hph]; simp)).2.1 hmode
+  intro newS newB newPS newPB startEp; constructor
+  . intro hph hdone; have hl := h.actPhaseStep3Limits newS newB newPS newPB startEp hph; cases hstep with
+    | activateStep3Activate _ _ _ _ _ hph' _ _ => rw [hph] at hph'; cases hph'; exact hl.1
+    | retireShard _ _ _ => rw [hph] at hdone; cases hdone | beginShutdown _ hact _ => rw [hph] at hact; cases hact
+    | spanAcquire _ hact _ => rw [hph] at hact; cases hact | spanDischarge _ _ hact _ => rw [hph] at hact; cases hact
+    | prodPush _ _ hmode _ _ => exfalso; exact (h.actPhaseQuiescent (by rw [hph]; simp)).2.1 hmode
     | setPendingExport _ hact _ => rw [hph] at hact; cases hact
     | activateStep1 _ _ _ _ _ _ _ hact _ _ _ => rw [hph] at hact; cases hact
     | activateStep2Reject _ _ _ _ _ _ hph' _ => rw [hph] at hph'; cases hph'
@@ -3789,28 +3187,21 @@ theorem activation_bumps_provider_epoch_at_most_once {s s' : LifeState} (h : Inv
     | activateStep3PublishLimits _ _ _ _ _ _ _ hph' _ _ => rw [hph] at hph'; cases hph'
     | finishShutdownComplete _ _ _ _ _ hact _ _ _ _ _ _ _ _ _ => rw [hph] at hact; cases hact
     | finishShutdownIncompleteSettle _ _ hact _ _ _ => rw [hph] at hact; cases hact
-    | finishShutdownCommitOutcome _ _ hcm _ =>
-      have hcv := h.committingValid _ _ hcm; rw [hph] at hcv; cases hcv.2.1
-  · intro eb hph hdone
-    have hep := (h.actPhaseEpoch newS newB newPS newPB startEp eb (Or.inl hph)).1
-    cases hstep with
+    | finishShutdownCommitOutcome _ _ hcm _ => have hcv := h.committingValid _ _ hcm; rw [hph] at hcv; cases hcv.2.1
+  . intro eb hph hdone; have hep := (h.actPhaseEpoch newS newB newPS newPB startEp eb (Or.inl hph)).1; cases hstep with
     | activateStep2Reject _ _ _ _ _ _ hph' _ =>
       rw [hph] at hph'; cases hph'; dsimp; cases eb <;> simp at hep ⊢ <;> omega
-    | activateStep2Accept _ _ _ _ _ _ _ _ _ => cases hdone
-    | retireShard _ _ _ => rw [hph] at hdone; cases hdone
-    | beginShutdown _ hact _ => rw [hph] at hact; cases hact
-    | spanAcquire _ hact _ => rw [hph] at hact; cases hact
+    | activateStep2Accept _ _ _ _ _ _ _ _ _ => cases hdone | retireShard _ _ _ => rw [hph] at hdone; cases hdone
+    | beginShutdown _ hact _ => rw [hph] at hact; cases hact | spanAcquire _ hact _ => rw [hph] at hact; cases hact
     | spanDischarge _ _ hact _ => rw [hph] at hact; cases hact
-    | prodPush _ _ hmode _ _ =>
-      exfalso; exact (h.actPhaseQuiescent (by rw [hph]; simp)).2.1 hmode
+    | prodPush _ _ hmode _ _ => exfalso; exact (h.actPhaseQuiescent (by rw [hph]; simp)).2.1 hmode
     | setPendingExport _ hact _ => rw [hph] at hact; cases hact
     | activateStep1 _ _ _ _ _ _ _ hact _ _ _ => rw [hph] at hact; cases hact
     | activateStep3PublishLimits _ _ _ _ _ _ _ hph' _ _ => rw [hph] at hph'; cases hph'
     | activateStep3Activate _ _ _ _ _ hph' _ _ => rw [hph] at hph'; cases hph'
     | finishShutdownComplete _ _ _ _ _ hact _ _ _ _ _ _ _ _ _ => rw [hph] at hact; cases hact
     | finishShutdownIncompleteSettle _ _ hact _ _ _ => rw [hph] at hact; cases hact
-    | finishShutdownCommitOutcome _ _ hcm _ =>
-      have hcv := h.committingValid _ _ hcm; rw [hph] at hcv; cases hcv.2.1
+    | finishShutdownCommitOutcome _ _ hcm _ => have hcv := h.committingValid _ _ hcm; rw [hph] at hcv; cases hcv.2.1
 
 /-- Step 3 dual-cursor sweep empties every surviving shard and lowers `effSlotCap`/`effByteCap`
     on `ACTIVE` shards. -/
@@ -3820,8 +3211,7 @@ theorem step3_dual_cursor_empties_every_shard (unmapOk : Bool) (nps npb : Nat) (
     (step3Shard unmapOk nps npb sh).byteHead = (step3Shard unmapOk nps npb sh).byteTail ∧
     (sh.st = .active → (step3Shard unmapOk nps npb sh).effSlotCap ≤ nps ∧
                        (step3Shard unmapOk nps npb sh).effByteCap ≤ npb) := by
-  unfold step3Shard
-  cases hst : sh.st with
+  unfold step3Shard; cases hst : sh.st with
   | empty => exact absurd hst hne
   | active => exact ⟨rfl, rfl, fun _ => ⟨Nat.min_le_right _ _, Nat.min_le_right _ _⟩⟩
   | retired => cases unmapOk <;> exact ⟨rfl, rfl, fun h => by cases h⟩
@@ -3848,14 +3238,11 @@ theorem finish_shutdown_complete_requires_zero_pending_and_quiescence {s s' : Li
     (hnc : s.committingShutdown = none) (hstep : Step s s')
     (hcomp : ∃ id, s'.committingShutdown = some (id, 1)) :
     s.pendingExport = 0 ∧ s.activeSpans = 0 ∧ allShardsEmpty s.shards ∧ s'.mode = .off := by
-  rcases hcomp with ⟨id, hcm⟩
-  cases hstep with
+  cases hcomp; rename_i id hcm; cases hstep with
   | finishShutdownComplete _ _ _ _ _ _ _ _ _ hzero hempty hnoPend _ _ _ =>
     exact ⟨hnoPend, hzero, hempty, rfl⟩
-  | finishShutdownIncompleteSettle _ _ _ _ _ _ =>
-    dsimp at hcm; cases hcm
-  | finishShutdownCommitOutcome _ _ h0 _ =>
-    rw [hnc] at h0; cases h0
+  | finishShutdownIncompleteSettle _ _ _ _ _ _ => dsimp at hcm; cases hcm
+  | finishShutdownCommitOutcome _ _ h0 _ => rw [hnc] at h0; cases h0
   | beginShutdown _ _ _ => dsimp at hcm; rw [hnc] at hcm; cases hcm
   | spanAcquire _ _ _ => dsimp at hcm; rw [hnc] at hcm; cases hcm
   | spanDischarge _ _ _ _ => dsimp at hcm; rw [hnc] at hcm; cases hcm
@@ -3881,13 +3268,10 @@ theorem query_outcome_distinguishes_all_four_states (tbl : Nat → Nat) (incId :
   · unfold queryOutcome; rw [upd_same]; have h := outcome_pack_unpack_exact (incId := incId) (status := 0) (by decide); simp [h.1, h.2]
   · unfold queryOutcome; rw [upd_same]; have h := outcome_pack_unpack_exact (incId := incId) (status := 1) (by decide); simp [h.1, h.2]
   · unfold queryOutcome; rw [upd_same]; have h := outcome_pack_unpack_exact (incId := incId) (status := 2) (by decide); simp [h.1, h.2]
-  · unfold queryOutcome
-    have hmod : (incId + OUTCOME_TABLE_LEN) % OUTCOME_TABLE_LEN = incId % OUTCOME_TABLE_LEN :=
+  . unfold queryOutcome; have hmod : (incId + OUTCOME_TABLE_LEN) % OUTCOME_TABLE_LEN = incId % OUTCOME_TABLE_LEN :=
       Nat.add_mod_right incId OUTCOME_TABLE_LEN
-    rw [hmod, upd_same]
-    dsimp
-    have h := outcome_pack_unpack_exact (incId := incId + OUTCOME_TABLE_LEN) (status := 1) (by decide)
-    rw [h.1]
+    rw [hmod, upd_same]; dsimp
+    (have h := outcome_pack_unpack_exact (incId := incId + OUTCOME_TABLE_LEN) (status := 1) (by decide)); rw [h.1]
     simp [OUTCOME_TABLE_LEN]
 
 /-- Direct immutability of `rt_otel_proc_outcomes[64]`: for every incarnation `id` whose terminal
@@ -3904,44 +3288,29 @@ theorem proc_outcomes_immutable_in_64_window {init s : LifeState} {id st : Nat}
       (s'.nextIncId ≤ id + OUTCOME_TABLE_LEN →
         s'.procOutcomes (id % OUTCOME_TABLE_LEN) = s.procOutcomes (id % OUTCOME_TABLE_LEN) ∧
         queryOutcome s'.procOutcomes id = st)) := by
-  have hi := reachable_inv h0 hr
-  have hlt : id < s.nextIncId := hi.terminalLtNext id (by rw [ht]; simp)
+  have hi := reachable_inv h0 hr; have hlt : id < s.nextIncId := hi.terminalLtNext id (by rw [ht]; simp)
   have hstV : st = 1 ∨ st = 2 := hi.terminalStatusValid id st ht
   have hst4 : st < 4 := by rcases hstV with rfl | rfl <;> omega
-  have hmatch := hi.outcomesMatchWindow id hge1 hlt hwin
-  unfold desiredOutcome at hmatch
-  rw [ht] at hmatch
+  have hmatch := hi.outcomesMatchWindow id hge1 hlt hwin; unfold desiredOutcome at hmatch; rw [ht] at hmatch
   have hq : queryOutcome s.procOutcomes id = st := by
-    unfold queryOutcome
-    rw [hmatch]
-    have hp := outcome_pack_unpack_exact (incId := id) (status := st) hst4
+    unfold queryOutcome; rw [hmatch]; have hp := outcome_pack_unpack_exact (incId := id) (status := st) hst4
     simp [hp.1, hp.2]
   have hu64 : packOutcome id st < U64_MOD :=
     outcome_word_fits_u64 (by have := hi.nextIncBound; omega) hst4
-  refine ⟨hq, hu64, ?_⟩
-  intro s' hstep
-  have hterm' : s'.terminalStatus id = some st := by
+  refine .intro hq (.intro hu64 ?_); intro s' hstep; have hterm' : s'.terminalStatus id = some st := by
     cases hstep with
     | finishShutdownCommitOutcome incId _ hcm _ =>
       have hcv := hi.committingValid incId _ hcm
-      have hne : id ≠ incId := by
-        intro heq; subst heq; rw [ht] at hcv; cases hcv.2.2.2.2.1
+      have hne : Ne id incId := by intro heq; subst heq; rw [ht] at hcv; cases hcv.2.2.2.2.1
       dsimp; rw [upd_other _ _ hne]; exact ht
     | _ => exact ht
-  refine ⟨hterm', ?_⟩
-  intro hwin'
-  have hi' := step_preserves_inv hi hstep
+  refine .intro hterm' ?_; intro hwin'; have hi' := step_preserves_inv hi hstep
   have hlt' : id < s'.nextIncId := hi'.terminalLtNext id (by rw [hterm']; simp)
-  have hmatch' := hi'.outcomesMatchWindow id hge1 hlt' hwin'
-  unfold desiredOutcome at hmatch'
-  rw [hterm'] at hmatch'
+  have hmatch' := hi'.outcomesMatchWindow id hge1 hlt' hwin'; unfold desiredOutcome at hmatch'; rw [hterm'] at hmatch'
   have hq' : queryOutcome s'.procOutcomes id = st := by
-    unfold queryOutcome
-    rw [hmatch']
-    have hp := outcome_pack_unpack_exact (incId := id) (status := st) hst4
+    unfold queryOutcome; rw [hmatch']; have hp := outcome_pack_unpack_exact (incId := id) (status := st) hst4
     simp [hp.1, hp.2]
   exact ⟨hmatch'.trans hmatch.symm, hq'⟩
-
 private def lifeWitnessInit : LifeState :=
   let emptySh : ShardSlot :=
     { st := .empty, gen := 0, ready := false, head := 0, tail := 0,
@@ -3963,25 +3332,17 @@ private def lifeWitnessInit : LifeState :=
     shards := upd (upd (fun _ => emptySh) 0 retWrapSh) 1 actSh,
     procOutcomes := fun _ => 0, terminalStatus := fun _ => none,
     committingShutdown := none, actPhase := .none }
-
-private theorem lifeWitnessInit_totals :
-    totalSlots lifeWitnessInit.shards = 48 ∧
-    totalBytes lifeWitnessInit.shards = 12288 ∧
-    step1DiscTotal lifeWitnessInit.shards = 1 := by
+private theorem lifeWitnessInit_totals : totalSlots lifeWitnessInit.shards = 48 /\ totalBytes lifeWitnessInit.shards =
+    12288 /\ step1DiscTotal lifeWitnessInit.shards = 1 := by
   have h0lt : 0 < MAX_SHARDS := by unfold MAX_SHARDS; omega
-  have h1lt : 1 < MAX_SHARDS := by unfold MAX_SHARDS; omega
-  have h1ne0 : (1 : Nat) ≠ 0 := by omega
+  (have h1lt : 1 < MAX_SHARDS := by unfold MAX_SHARDS; omega); have h1ne0 : Ne (1 : Nat) 0 := by omega
   have hsum2 : ∀ (v0 v1 : Nat) (f : Nat → Nat),
       f 0 = v0 → f 1 = v1 → (∀ j, j ≠ 0 → j ≠ 1 → f j = 0) →
       sumRange MAX_SHARDS f = v0 + v1 := by
     intro v0 v1 f hf0 hf1 hrest
     have hfn : f = upd (upd (fun _ => 0) 0 v0) 1 v1 := by
-      funext j
-      by_cases h1 : j = 1
-      · subst h1; simp [hf1]
-      · by_cases h0 : j = 0
-        · subst h0; simp [hf0]
-        · simp [upd_other _ _ h1, upd_other _ _ h0, hrest j h0 h1]
+      funext j; by_cases h1 : j = 1; . subst h1; simp [hf1]
+      . by_cases h0 : j = 0; (. subst h0; simp [hf0]); . simp [upd_other _ _ h1, upd_other _ _ h0, hrest j h0 h1]
     rw [hfn]
     have e1 := sumRange_upd_eq MAX_SHARDS (upd (fun _ => 0) 0 v0) h1lt v1
     have e0 := sumRange_upd_eq MAX_SHARDS (fun _ => 0) h0lt v0
@@ -3989,20 +3350,17 @@ private theorem lifeWitnessInit_totals :
     simp at e1 e0
     omega
   refine ⟨?_, ?_, ?_⟩
-  · apply hsum2 16 32
-    · dsimp [lifeWitnessInit]; rw [upd_other _ _ (Ne.symm h1ne0), upd_same]
-    · dsimp [lifeWitnessInit]; rw [upd_same]
-    · intro j hj0 hj1; dsimp [lifeWitnessInit]; rw [upd_other _ _ hj1, upd_other _ _ hj0]
-  · apply hsum2 4096 8192
-    · dsimp [lifeWitnessInit]; rw [upd_other _ _ (Ne.symm h1ne0), upd_same]
-    · dsimp [lifeWitnessInit]; rw [upd_same]
-    · intro j hj0 hj1; dsimp [lifeWitnessInit]; rw [upd_other _ _ hj1, upd_other _ _ hj0]
-  · apply hsum2 1 0
-    · dsimp [lifeWitnessInit]; rw [upd_other _ _ (Ne.symm h1ne0), upd_same]
+  . apply hsum2 16 32; . dsimp [lifeWitnessInit]; rw [upd_other _ _ (Ne.symm h1ne0), upd_same]
+    . dsimp [lifeWitnessInit]; rw [upd_same]
+    . intro j hj0 hj1; dsimp [lifeWitnessInit]; rw [upd_other _ _ hj1, upd_other _ _ hj0]
+  . apply hsum2 4096 8192; . dsimp [lifeWitnessInit]; rw [upd_other _ _ (Ne.symm h1ne0), upd_same]
+    . dsimp [lifeWitnessInit]; rw [upd_same]
+    . intro j hj0 hj1; dsimp [lifeWitnessInit]; rw [upd_other _ _ hj1, upd_other _ _ hj0]
+  . apply hsum2 1 0
+    . dsimp [lifeWitnessInit]; rw [upd_other _ _ (Ne.symm h1ne0), upd_same]
       unfold step1Discarded u64Sub U64_MOD; decide
-    · dsimp [lifeWitnessInit]; rw [upd_same]; rfl
-    · intro j hj0 hj1; dsimp [lifeWitnessInit]; rw [upd_other _ _ hj1, upd_other _ _ hj0]; rfl
-
+    . dsimp [lifeWitnessInit]; rw [upd_same]; rfl
+    . intro j hj0 hj1; dsimp [lifeWitnessInit]; rw [upd_other _ _ hj1, upd_other _ _ hj0]; rfl
 private theorem lifeWitnessInit_inv : Inv lifeWitnessInit :=
   { nextIncPos := Nat.le_refl _
     nextIncBound := by decide
@@ -4016,12 +3374,10 @@ private theorem lifeWitnessInit_inv : Inv lifeWitnessInit :=
     committingValid := fun _ _ h => by cases h
     zeroActiveNoInFlightRes := fun _ => rfl
     publishedGenGeOne := fun j _ hne => by
-      by_cases h1 : j = 1
-      · subst h1; dsimp [lifeWitnessInit]; rw [upd_same]; exact Nat.le_refl _
-      · by_cases h0 : j = 0
-        · subst h0; dsimp [lifeWitnessInit]; rw [upd_other _ _ (by decide), upd_same]; exact Nat.le_refl _
-        · dsimp [lifeWitnessInit] at hne; rw [upd_other _ _ h1, upd_other _ _ h0] at hne
-          exact absurd rfl hne
+      by_cases h1 : j = 1; . subst h1; dsimp [lifeWitnessInit]; rw [upd_same]; exact Nat.le_refl _
+      . by_cases h0 : j = 0
+        . subst h0; dsimp [lifeWitnessInit]; rw [upd_other _ _ (by decide), upd_same]; exact Nat.le_refl _
+        . dsimp [lifeWitnessInit] at hne; rw [upd_other _ _ h1, upd_other _ _ h0] at hne; exact absurd rfl hne
     slotsBounded := by rw [lifeWitnessInit_totals.1]; dsimp [lifeWitnessInit]; omega
     bytesBounded := by rw [lifeWitnessInit_totals.2.1]; dsimp [lifeWitnessInit]; omega
     actPhaseQuiescent := fun h => absurd rfl h
@@ -4044,9 +3400,7 @@ theorem lifecycle_wrapped_discard_step3_split_and_outcome_witness :
       Reachable sPub sAct ∧ sAct.mode = .active ∧ sAct.activeIncId = 1 ∧ sAct.providerEpoch = 1 ∧
       Reachable sAct sEnd ∧ sEnd.mode = .off ∧ sEnd.pendingExport = 0 ∧
       sEnd.sinkExportLost = 5 ∧ queryOutcome sEnd.procOutcomes 1 = 2 := by
-  have hS := lifeWitnessInit_totals.1
-  have hB := lifeWitnessInit_totals.2.1
-  have hD := lifeWitnessInit_totals.2.2
+  have hS := lifeWitnessInit_totals.1; have hB := lifeWitnessInit_totals.2.1; have hD := lifeWitnessInit_totals.2.2
   have h1 : 1 < MAX_SHARDS := by decide
   have hE : lifeWitnessInit.providerEpoch = 0 /\ lifeWitnessInit.shutdownDiscarded = 0 := And.intro rfl rfl
   refine .intro lifeWitnessInit <| .intro _ <| .intro _ <| .intro _ <| .intro _ <| .intro lifeWitnessInit_inv <|
@@ -4132,56 +3486,45 @@ structure RegInv (s : RegState) : Prop where
   headLt : ∀ i, i < MAX_SHARDS → (s.slots i).head < U64_MOD
   tailLt : ∀ i, i < MAX_SHARDS → (s.slots i).tail < U64_MOD
   unreadLtHalf : ∀ i, i < MAX_SHARDS → u64Sub (s.slots i).tail (s.slots i).head < U64_HALF
-
 theorem regStep_preserves_inv {s s' : RegState} (h : RegInv s) (hstep : RegStep s s') : RegInv s' := by
   cases hstep with
   | publishSlot i ptr hi _ hptr _ =>
     refine
       { slotValValid := fun j hj => by
           by_cases hji : j = i
-          · subst hji; simp; right; right; exact hptr
-          · simp [upd_other _ _ hji]; exact h.slotValValid j hj
+          . subst hji; simp; right; right; exact hptr
+          . simp [upd_other _ _ hji]; exact h.slotValValid j hj
         publishedGenGeOne := fun j hj hp => by
-          by_cases hji : j = i
-          · subst hji; simp
-          · simp [upd_other _ _ hji] at hp ⊢; exact h.publishedGenGeOne j hj hp
+          by_cases hji : j = i; . subst hji; simp
+          . simp [upd_other _ _ hji] at hp |-; exact h.publishedGenGeOne j hj hp
         headLt := fun j hj => by
-          by_cases hji : j = i
-          · subst hji; simp [U64_MOD]
-          · simp [upd_other _ _ hji]; exact h.headLt j hj
+          by_cases hji : j = i; (. subst hji; simp [U64_MOD]); . simp [upd_other _ _ hji]; exact h.headLt j hj
         tailLt := fun j hj => by
-          by_cases hji : j = i
-          · subst hji; simp [U64_MOD]
-          · simp [upd_other _ _ hji]; exact h.tailLt j hj
+          by_cases hji : j = i; (. subst hji; simp [U64_MOD]); . simp [upd_other _ _ hji]; exact h.tailLt j hj
         unreadLtHalf := fun j hj => by
-          by_cases hji : j = i
-          · subst hji; simp [u64Sub_self, U64_HALF]
-          · simp [upd_other _ _ hji]; exact h.unreadLtHalf j hj }
+          by_cases hji : j = i; . subst hji; simp [u64Sub_self, U64_HALF]
+          . simp [upd_other _ _ hji]; exact h.unreadLtHalf j hj }
   | prodPush i hi _ hcap =>
     refine
       { slotValValid := fun j hj => by
           by_cases hji : j = i
-          · subst hji; simp; exact h.slotValValid j hj
-          · simp [upd_other _ _ hji]; exact h.slotValValid j hj
+          . subst hji; simp; exact h.slotValValid j hj
+          . simp [upd_other _ _ hji]; exact h.slotValValid j hj
         publishedGenGeOne := fun j hj hp => by
-          by_cases hji : j = i
-          · subst hji; simp at hp ⊢; exact h.publishedGenGeOne j hj hp
-          · simp [upd_other _ _ hji] at hp ⊢; exact h.publishedGenGeOne j hj hp
+          by_cases hji : j = i; . subst hji; simp at hp |-; exact h.publishedGenGeOne j hj hp
+          . simp [upd_other _ _ hji] at hp |-; exact h.publishedGenGeOne j hj hp
         headLt := fun j hj => by
-          by_cases hji : j = i
-          · subst hji; simp; exact h.headLt j hj
-          · simp [upd_other _ _ hji]; exact h.headLt j hj
+          by_cases hji : j = i; . subst hji; simp; exact h.headLt j hj
+          . simp [upd_other _ _ hji]; exact h.headLt j hj
         tailLt := fun j hj => by
-          by_cases hji : j = i
-          · subst hji; simp; exact u64Add_lt _ _
-          · simp [upd_other _ _ hji]; exact h.tailLt j hj
+          by_cases hji : j = i; . subst hji; simp; exact u64Add_lt _ _
+          . simp [upd_other _ _ hji]; exact h.tailLt j hj
         unreadLtHalf := fun j hj => by
           by_cases hji : j = i
-          · subst hji; simp
-            have hfit : u64Sub (s.slots j).tail (s.slots j).head + 1 < U64_MOD := by
+          . subst hji; simp; have hfit : u64Sub (s.slots j).tail (s.slots j).head + 1 < U64_MOD := by
               unfold U64_MOD; unfold U64_HALF at hcap; omega
             rw [u64Sub_u64Add_right (h.tailLt j hj) (h.headLt j hj) hfit]; exact hcap
-          · simp [upd_other _ _ hji]; exact h.unreadLtHalf j hj }
+          . simp [upd_other _ _ hji]; exact h.unreadLtHalf j hj }
   | consPop i hi _ hne =>
     have hpos : 1 ≤ u64Sub (s.slots i).tail (s.slots i).head := by
       have hz : u64Sub (s.slots i).tail (s.slots i).head ≠ 0 := fun h0 =>
@@ -4190,109 +3533,76 @@ theorem regStep_preserves_inv {s s' : RegState} (h : RegInv s) (hstep : RegStep 
     refine
       { slotValValid := fun j hj => by
           by_cases hji : j = i
-          · subst hji; simp; exact h.slotValValid j hj
-          · simp [upd_other _ _ hji]; exact h.slotValValid j hj
+          . subst hji; simp; exact h.slotValValid j hj
+          . simp [upd_other _ _ hji]; exact h.slotValValid j hj
         publishedGenGeOne := fun j hj hp => by
-          by_cases hji : j = i
-          · subst hji; simp at hp ⊢; exact h.publishedGenGeOne j hj hp
-          · simp [upd_other _ _ hji] at hp ⊢; exact h.publishedGenGeOne j hj hp
+          by_cases hji : j = i; . subst hji; simp at hp |-; exact h.publishedGenGeOne j hj hp
+          . simp [upd_other _ _ hji] at hp |-; exact h.publishedGenGeOne j hj hp
         headLt := fun j hj => by
-          by_cases hji : j = i
-          · subst hji; simp; exact u64Add_lt _ _
-          · simp [upd_other _ _ hji]; exact h.headLt j hj
+          by_cases hji : j = i; . subst hji; simp; exact u64Add_lt _ _
+          . simp [upd_other _ _ hji]; exact h.headLt j hj
         tailLt := fun j hj => by
-          by_cases hji : j = i
-          · subst hji; simp; exact h.tailLt j hj
-          · simp [upd_other _ _ hji]; exact h.tailLt j hj
+          by_cases hji : j = i; . subst hji; simp; exact h.tailLt j hj
+          . simp [upd_other _ _ hji]; exact h.tailLt j hj
         unreadLtHalf := fun j hj => by
           by_cases hji : j = i
-          · subst hji; simp
-            rw [u64Sub_u64Add_left (h.tailLt j hj) (h.headLt j hj) hpos]
+          . subst hji; simp; rw [u64Sub_u64Add_left (h.tailLt j hj) (h.headLt j hj) hpos]
             have := h.unreadLtHalf j hj; omega
-          · simp [upd_other _ _ hji]; exact h.unreadLtHalf j hj }
+          . simp [upd_other _ _ hji]; exact h.unreadLtHalf j hj }
   | reclaimDrainedSlot i hi _ _ =>
     refine
       { slotValValid := fun j hj => by
           by_cases hji : j = i
-          · subst hji; simp
-          · simp [upd_other _ _ hji]; exact h.slotValValid j hj
+          . subst hji; simp
+          . simp [upd_other _ _ hji]; exact h.slotValValid j hj
         publishedGenGeOne := fun j hj hp => by
-          by_cases hji : j = i
-          · subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hp
-          · simp [upd_other _ _ hji] at hp ⊢; exact h.publishedGenGeOne j hj hp
+          by_cases hji : j = i; . subst hji; simp [SHARD_SLOT_EMPTY, SHARD_PTR_MIN] at hp
+          . simp [upd_other _ _ hji] at hp |-; exact h.publishedGenGeOne j hj hp
         headLt := fun j hj => by
-          by_cases hji : j = i
-          · subst hji; simp [U64_MOD]
-          · simp [upd_other _ _ hji]; exact h.headLt j hj
+          by_cases hji : j = i; (. subst hji; simp [U64_MOD]); . simp [upd_other _ _ hji]; exact h.headLt j hj
         tailLt := fun j hj => by
-          by_cases hji : j = i
-          · subst hji; simp [U64_MOD]
-          · simp [upd_other _ _ hji]; exact h.tailLt j hj
+          by_cases hji : j = i; (. subst hji; simp [U64_MOD]); . simp [upd_other _ _ hji]; exact h.tailLt j hj
         unreadLtHalf := fun j hj => by
-          by_cases hji : j = i
-          · subst hji; simp [u64Sub_self, U64_HALF]
-          · simp [upd_other _ _ hji]; exact h.unreadLtHalf j hj }
+          by_cases hji : j = i; . subst hji; simp [u64Sub_self, U64_HALF]
+          . simp [upd_other _ _ hji]; exact h.unreadLtHalf j hj }
   | capRevoke => exact { h with }
   | bumpEpoch => exact { h with }
   | recordMatLost _ _ => exact { h with }
-
 theorem regReachable_inv {init s : RegState} (h0 : RegInv init) (hr : RegReachable init s) :
     RegInv s := by
-  induction hr with
-  | refl => exact h0
-  | step _ hs ih => exact regStep_preserves_inv ih hs
-
+  induction hr with | refl => exact h0 | step _ hs ih => exact regStep_preserves_inv ih hs
 theorem regStep_gen_monotone {s s' : RegState} (hstep : RegStep s s') (i : Nat) :
     (s.slots i).gen ≤ (s'.slots i).gen := by
   cases hstep with
-  | publishSlot j _ _ _ _ _ =>
-    by_cases h : i = j <;> simp [h, upd_other]
-  | reclaimDrainedSlot j _ _ _ =>
-    by_cases h : i = j <;> simp [h, upd_other]
-  | prodPush j _ _ _ =>
-    by_cases h : i = j <;> simp [h, upd_other]
-  | consPop j _ _ _ =>
-    by_cases h : i = j <;> simp [h, upd_other]
-  | _ => exact Nat.le_refl _
-
+  | publishSlot j _ _ _ _ _ => by_cases h : i = j <;> simp [h, upd_other]
+  | reclaimDrainedSlot j _ _ _ => by_cases h : i = j <;> simp [h, upd_other]
+  | prodPush j _ _ _ => by_cases h : i = j <;> simp [h, upd_other]
+  | consPop j _ _ _ => by_cases h : i = j <;> simp [h, upd_other] | _ => exact Nat.le_refl _
 private theorem regReachable_gen_monotone {a b : RegState} (hr : RegReachable a b) (i : Nat) :
     (a.slots i).gen ≤ (b.slots i).gen := by
-  induction hr with
-  | refl => exact Nat.le_refl _
-  | step _ hs ih => exact Nat.le_trans ih (regStep_gen_monotone hs i)
-
+  induction hr with | refl => exact Nat.le_refl _ | step _ hs ih => exact Nat.le_trans ih (regStep_gen_monotone hs i)
 theorem regReachable_same_gen_implies_published {init s : RegState}
     (hr : RegReachable init s) {i : Nat}
     (hpub0 : (init.slots i).slotVal ≥ SHARD_PTR_MIN)
     (hsame : (s.slots i).gen = (init.slots i).gen) :
     (s.slots i).slotVal ≥ SHARD_PTR_MIN := by
   induction hr with
-  | refl => exact hpub0
-  | step hrPrev hstep ih =>
-    rename_i sPrev sNext
-    have hmon1 : (init.slots i).gen ≤ (sPrev.slots i).gen := regReachable_gen_monotone hrPrev i
+  | refl => exact hpub0 | step hrPrev hstep ih =>
+    rename_i sPrev sNext; have hmon1 : (init.slots i).gen <= (sPrev.slots i).gen := regReachable_gen_monotone hrPrev i
     have hmon2 : (sPrev.slots i).gen ≤ (sNext.slots i).gen := regStep_gen_monotone hstep i
     have heqPrev : (sPrev.slots i).gen = (init.slots i).gen := by omega
-    have hpubPrev : (sPrev.slots i).slotVal ≥ SHARD_PTR_MIN := ih heqPrev
-    cases hstep with
+    have hpubPrev : (sPrev.slots i).slotVal >= SHARD_PTR_MIN := ih heqPrev; cases hstep with
     | publishSlot j _ _ hempty _ _ =>
       by_cases hji : i = j
-      · subst hji; rw [hempty] at hpubPrev; unfold SHARD_SLOT_EMPTY SHARD_PTR_MIN at hpubPrev; omega
-      · simp [upd_other _ _ hji]; exact hpubPrev
+      . subst hji; rw [hempty] at hpubPrev; unfold SHARD_SLOT_EMPTY SHARD_PTR_MIN at hpubPrev; omega
+      . simp [upd_other _ _ hji]; exact hpubPrev
     | reclaimDrainedSlot j _ _ _ =>
-      by_cases hji : i = j
-      · subst hji; simp at hsame; omega
-      · simp [upd_other _ _ hji]; exact hpubPrev
+      by_cases hji : i = j; (. subst hji; simp at hsame; omega); . simp [upd_other _ _ hji]; exact hpubPrev
     | prodPush j _ _ _ =>
-      by_cases hji : i = j
-      · subst hji; simp; exact hpubPrev
-      · simp [upd_other _ _ hji]; exact hpubPrev
+      by_cases hji : i = j; (. subst hji; simp; exact hpubPrev); . simp [upd_other _ _ hji]; exact hpubPrev
     | consPop j _ _ _ =>
-      by_cases hji : i = j
-      · subst hji; simp; exact hpubPrev
-      · simp [upd_other _ _ hji]; exact hpubPrev
-    | capRevoke => exact hpubPrev
-    | bumpEpoch => exact hpubPrev
+      by_cases hji : i = j; (. subst hji; simp; exact hpubPrev); . simp [upd_other _ _ hji]; exact hpubPrev
+    | capRevoke => exact hpubPrev | bumpEpoch => exact hpubPrev
     | recordMatLost _ _ => exact hpubPrev
 
 structure Fence where
@@ -4344,29 +3654,19 @@ def fenceSatisfied (f : Fence) (cur : RegState) : Prop :=
     `slotVal <= 1` (so `0` never collides with any published shard's generation). -/
 theorem fenceBegin_zero_iff_absent {s : RegState} (h : RegInv s) {i : Nat} (hi : i < MAX_SHARDS) :
     (fenceBegin s).fenceGen i = 0 ↔ (s.slots i).slotVal ≤ 1 := by
-  unfold fenceBegin
-  dsimp
-  by_cases hle : (s.slots i).slotVal ≤ 1
-  · simp [hle]
-  · simp [hle]
-    have hptr : (s.slots i).slotVal ≥ SHARD_PTR_MIN := by
-      rcases h.slotValValid i hi with h0 | h1 | hp
-      · unfold SHARD_SLOT_EMPTY at h0; omega
-      · unfold SHARD_SLOT_RESERVED at h1; omega
-      · exact hp
-    have hg := h.publishedGenGeOne i hi hptr
-    omega
-
+  unfold fenceBegin; dsimp; by_cases hle : (s.slots i).slotVal <= 1; . simp [hle]
+  . simp [hle]; have hptr : (s.slots i).slotVal >= SHARD_PTR_MIN := by
+      (rcases h.slotValValid i hi with h0 | h1 | hp); . unfold SHARD_SLOT_EMPTY at h0; omega
+      (. unfold SHARD_SLOT_RESERVED at h1; omega); . exact hp
+    have hg := h.publishedGenGeOne i hi hptr; omega
 theorem fence_rejects_cap_gen_mismatch {f : Fence} {cur : RegState}
     (hne : cur.capGen ≠ f.capGen) :
     ¬ fenceSatisfied f cur := by
   intro h; exact hne h.1
-
 theorem fence_rejects_provider_epoch_mismatch {f : Fence} {cur : RegState}
     (hne : cur.providerEpoch ≠ f.providerEpoch) :
     ¬ fenceSatisfied f cur := by
   intro h; exact hne h.2.1
-
 theorem fence_rejects_materialization_loss {f : Fence} {cur : RegState}
     (hgt : cur.matLost > f.startMatLost) :
     ¬ fenceSatisfied f cur := by
@@ -4384,33 +3684,21 @@ theorem fence_guarded_deref_soundness_s14_3 {s0 s1 : RegState} (h0 : RegInv s0)
       evalSlotCheck f s1 i = .noDerefGenMismatch ∧ slotSatisfied f s1 i) ∧
     (∀ b, evalSlotCheck f s1 i = .derefHeadChecked b →
       (s1.slots i).slotVal ≥ SHARD_PTR_MIN) := by
-  dsimp only
-  constructor
-  · intro hnz hne
-    have hev : evalSlotCheck (fenceBegin s0) s1 i = .noDerefGenMismatch := by
-      unfold evalSlotCheck; simp [hnz, hne]
+  dsimp only; constructor
+  . intro hnz hne
+    have hev : evalSlotCheck (fenceBegin s0) s1 i = .noDerefGenMismatch := by unfold evalSlotCheck; simp [hnz, hne]
     exact ⟨hev, Or.inr (Or.inl hev)⟩
-  · intro b hev
-    unfold evalSlotCheck at hev
-    by_cases hz : (fenceBegin s0).fenceGen i = 0
-    · simp [hz] at hev
-    · by_cases hne : (s1.slots i).gen ≠ (fenceBegin s0).fenceGen i
-      · simp [hz, hne] at hev
+  . intro b hev; unfold evalSlotCheck at hev; by_cases hz : (fenceBegin s0).fenceGen i = 0; . simp [hz] at hev
+    . by_cases hne : Ne ((s1.slots i).gen) ((fenceBegin s0).fenceGen i); . simp [hz, hne] at hev
       · have hsame : (s1.slots i).gen = (fenceBegin s0).fenceGen i := by
           cases hdec : decide ((s1.slots i).gen = (fenceBegin s0).fenceGen i)
-          · exfalso; exact hne (of_decide_eq_false hdec)
-          · exact of_decide_eq_true hdec
-        have hnotLe : ¬ ((s0.slots i).slotVal ≤ 1) :=
-          fun hle => hz ((fenceBegin_zero_iff_absent h0 hi).mpr hle)
+          (. exfalso; exact hne (of_decide_eq_false hdec)); . exact of_decide_eq_true hdec
+        have hnotLe : Not ((s0.slots i).slotVal <= 1) := fun hle => hz ((fenceBegin_zero_iff_absent h0 hi).mpr hle)
         have hpub0 : (s0.slots i).slotVal ≥ SHARD_PTR_MIN := by
-          rcases h0.slotValValid i hi with h1 | h2 | hp
-          · unfold SHARD_SLOT_EMPTY at h1; omega
-          · unfold SHARD_SLOT_RESERVED at h2; omega
-          · exact hp
-        have hfg : (fenceBegin s0).fenceGen i = (s0.slots i).gen := by
-          unfold fenceBegin; simp [hnotLe]
-        rw [hfg] at hsame
-        exact regReachable_same_gen_implies_published hr hpub0 hsame
+          (rcases h0.slotValValid i hi with h1 | h2 | hp); . unfold SHARD_SLOT_EMPTY at h1; omega
+          (. unfold SHARD_SLOT_RESERVED at h2; omega); . exact hp
+        have hfg : (fenceBegin s0).fenceGen i = (s0.slots i).gen := by unfold fenceBegin; simp [hnotLe]
+        rw [hfg] at hsame; exact regReachable_same_gen_implies_published hr hpub0 hsame
 
 /-- End-to-end flush fence soundness: if `fenceBegin s0` passes at reachable `s1`, then for EVERY
     shard published at `s0`, either its generation strictly advanced (it was drained & reclaimed)
@@ -4423,28 +3711,20 @@ theorem fence_end_to_end_soundness {s0 s1 : RegState} (h0 : RegInv s0) (hr : Reg
   have hnotLe : ¬ ((s0.slots i).slotVal ≤ 1) := by unfold SHARD_PTR_MIN at hpub0; omega
   have hfg : (fenceBegin s0).fenceGen i = (s0.slots i).gen := by unfold fenceBegin; simp [hnotLe]
   have hft : (fenceBegin s0).fenceTail i = (s0.slots i).tail := by unfold fenceBegin; simp [hnotLe]
-  have hnz : (fenceBegin s0).fenceGen i ≠ 0 := by
-    rw [hfg]; have := h0.publishedGenGeOne i hi hpub0; omega
-  have hsat := hpass.2.2.2 i hi
-  have hmon : (s0.slots i).gen ≤ (s1.slots i).gen := regReachable_gen_monotone hr i
-  unfold slotSatisfied evalSlotCheck at hsat
-  simp [hnz] at hsat
-  by_cases hne : (s1.slots i).gen ≠ (s0.slots i).gen
-  · left; omega
-  · have hsame : (s1.slots i).gen = (s0.slots i).gen := by omega
-    simp [hfg, hsame, hft] at hsat
-    right; exact hsat
+  have hnz : Ne ((fenceBegin s0).fenceGen i) 0 := by rw [hfg]; have := h0.publishedGenGeOne i hi hpub0; omega
+  have hsat := hpass.2.2.2 i hi; have hmon : (s0.slots i).gen <= (s1.slots i).gen := regReachable_gen_monotone hr i
+  unfold slotSatisfied evalSlotCheck at hsat; simp [hnz] at hsat
+  by_cases hne : Ne ((s1.slots i).gen) ((s0.slots i).gen); . left; omega
+  . (have hsame : (s1.slots i).gen = (s0.slots i).gen := by omega); simp [hfg, hsame, hft] at hsat; right; exact hsat
 
 /-- Wraparound soundness: if consumer advances `head` by `d < 2^63` past `fenceTail` modulo `2^64`,
     then `signedGe64 head fenceTail` holds even when `head` wrapped past `2^64 - 1 -> 0`. -/
 theorem fence_signed_ge_wraparound_sound {fenceTail d : Nat}
     (hf : fenceTail < U64_MOD) (hd : d < U64_HALF) :
     signedGe64 (u64Add fenceTail d) fenceTail := by
-  unfold signedGe64
-  have hfit : u64Sub fenceTail fenceTail + d < U64_MOD := by
+  unfold signedGe64; have hfit : u64Sub fenceTail fenceTail + d < U64_MOD := by
     rw [u64Sub_self]; unfold U64_MOD; unfold U64_HALF at hd; omega
-  rw [u64Sub_u64Add_right hf hf hfit, u64Sub_self]
-  omega
+  rw [u64Sub_u64Add_right hf hf hfit, u64Sub_self]; omega
 
 /-- Concrete non-vacuity witness for `FlushFence`: slot 0 published -> push 1 -> `fenceBegin` ->
     pop 1 -> reclaim slot 0 (`gen 1 -> 2`, `slotVal = 0`) -> fence passes via `.noDerefGenMismatch`
@@ -4457,8 +3737,7 @@ theorem fence_end_to_end_and_wraparound_witness :
       (s2.slots 0).slotVal = SHARD_SLOT_EMPTY ∧
       evalSlotCheck (fenceBegin s1) s2 0 = .noDerefGenMismatch ∧
       fenceSatisfied (fenceBegin s1) s2 := by
-  have h0 : 0 < MAX_SHARDS := by decide
-  refine .intro (by unfold signedGe64; decide) <|
+  (have h0 : 0 < MAX_SHARDS := by decide); refine .intro (by unfold signedGe64; decide) <|
     .intro { capGen := 1, providerEpoch := 1, matLost := 0, slots := fun _ => .mk 0 0 0 0 } <| .intro _ <| .intro _ <|
     .intro (.mk (fun _ _ => .inl rfl) (fun _ _ hp => absurd hp (by decide : Not (0 >= SHARD_PTR_MIN)))
       (fun _ _ => Nat.two_pow_pos 64) (fun _ _ => Nat.two_pow_pos 64)
@@ -4468,8 +3747,7 @@ theorem fence_end_to_end_and_wraparound_witness :
     .intro (.step (.step .refl (.consPop _ 0 h0 (by decide) (by decide)))
       (.reclaimDrainedSlot _ 0 h0 (by decide) rfl)) <|
     .intro rfl <| .intro rfl <| .intro rfl (.intro rfl <| .intro rfl <| .intro (Nat.le_refl _) fun j _ => ?_)
-  by_cases hj0 : j = 0
-  . subst hj0; exact .inr (.inl rfl)
+  by_cases hj0 : j = 0; . subst hj0; exact .inr (.inl rfl)
   . left; simp [evalSlotCheck, fenceBegin, upd_other _ _ hj0]
 
 end FlushFence
@@ -4589,24 +3867,18 @@ structure SeqInv (s : SeqState) : Prop where
     s1 % 2 = 0 ∧ s1 ≤ s.seq ∧ (s.seq = s1 → got = s.committed s1)
   acceptedSound : ∀ s1 got, s.readerPC = .accepted s1 got →
     s1 % 2 = 0 ∧ s1 ≤ s.seq ∧ got = s.committed s1
-
 private theorem seq_even_mem {s : SeqState} (h : SeqInv s) {s1 : Nat}
     (hev : s1 % 2 = 0) (hsame : s.seq = s1) : s.mem = s.committed s1 := by
   have hwa : s.writerActive = false := by
-    cases hw : s.writerActive
-    · rfl
-    · exfalso; have h1 := h.oddIffWriter.mpr hw; rw [hsame] at h1; omega
-  have hm := h.evenMemCommitted hwa
-  rwa [hsame] at hm
-
+    cases hw : s.writerActive; (. rfl); . exfalso; have h1 := h.oddIffWriter.mpr hw; rw [hsame] at h1; omega
+  have hm := h.evenMemCommitted hwa; rwa [hsame] at hm
 theorem seq_step_preserves_inv {s s' : SeqState} (h : SeqInv s) (hstep : SeqStep s s') :
     SeqInv s' := by
   cases hstep with
   | writerBegin target hidle =>
     have hev : s.seq % 2 = 0 := by
-      by_cases hodd : s.seq % 2 = 1
-      · exfalso; have h1 := h.oddIffWriter.mp hodd; rw [hidle] at h1; cases h1
-      · omega
+      by_cases hodd : s.seq % 2 = 1; . exfalso; have h1 := h.oddIffWriter.mp hodd; rw [hidle] at h1; cases h1
+      . omega
     refine
       { oddIffWriter := by dsimp; constructor <;> intro _ <;> first | rfl | omega
         evenMemCommitted := fun hno => by cases hno
@@ -4625,8 +3897,7 @@ theorem seq_step_preserves_inv {s s' : SeqState} (h : SeqInv s) (hstep : SeqStep
   | writerStoreSinkLost hact =>
     refine { h with evenMemCommitted := fun hno => by dsimp at hno; rw [hact] at hno; cases hno }
   | writerCommit hact hdone =>
-    have hodd : s.seq % 2 = 1 := h.oddIffWriter.mpr hact
-    refine
+    have hodd : s.seq % 2 = 1 := h.oddIffWriter.mpr hact; refine
       { oddIffWriter := by dsimp; constructor <;> intro hc <;> first | omega | cases hc
         evenMemCommitted := fun _ => by dsimp; rw [upd_same, hdone]
         readS1Bound := fun s1 hr => by have hb := h.readS1Bound s1 hr; dsimp; omega
@@ -4635,8 +3906,7 @@ theorem seq_step_preserves_inv {s s' : SeqState} (h : SeqInv s) (hstep : SeqStep
         readF2Sound := fun s1 d0 d1 d2 hr => by have hb := h.readF2Sound s1 d0 d1 d2 hr; dsimp; exact ⟨hb.1, by omega, fun h0 => by omega⟩
         readingSound := fun s1 got hr => by have hb := h.readingSound s1 got hr; dsimp; exact ⟨hb.1, by omega, fun h0 => by omega⟩
         acceptedSound := fun s1 got hr => by
-          have hb := h.acceptedSound s1 got hr
-          have hne : s1 ≠ s.seq + 1 := by omega
+          have hb := h.acceptedSound s1 got hr; have hne : Ne s1 (s.seq + 1) := by omega
           dsimp; rw [upd_other _ _ hne]; exact ⟨hb.1, by omega, hb.2.2⟩ }
   | readerLoadS1Even _ heven =>
     refine
@@ -4645,10 +3915,8 @@ theorem seq_step_preserves_inv {s s' : SeqState} (h : SeqInv s) (hstep : SeqStep
         readS1Bound := fun s1 hr => by cases hr; exact ⟨heven, Nat.le_refl _⟩
         }
     all_goals (intros; contradiction)
-  | readerLoadS1OddRetry _ _ => exact h
-  | readerLoadF0 s1 hr =>
-    have hb := h.readS1Bound s1 hr
-    refine
+  | readerLoadS1OddRetry _ _ => exact h | readerLoadF0 s1 hr =>
+    have hb := h.readS1Bound s1 hr; refine
       { h with
         readS1Bound := ?_, readF1Sound := ?_, readF2Sound := ?_, readingSound := ?_, acceptedSound := ?_
         readF0Sound := fun _ _ hreq => by
@@ -4656,8 +3924,7 @@ theorem seq_step_preserves_inv {s s' : SeqState} (h : SeqInv s) (hstep : SeqStep
         }
     all_goals (intros; contradiction)
   | readerLoadF1 s1 d0 hr =>
-    have hb := h.readF0Sound s1 d0 hr
-    refine
+    have hb := h.readF0Sound s1 d0 hr; refine
       { h with
         readS1Bound := ?_, readF0Sound := ?_, readF2Sound := ?_, readingSound := ?_, acceptedSound := ?_
         readF1Sound := fun _ _ _ hreq => by
@@ -4665,8 +3932,7 @@ theorem seq_step_preserves_inv {s s' : SeqState} (h : SeqInv s) (hstep : SeqStep
         }
     all_goals (intros; contradiction)
   | readerLoadF2 s1 d0 d1 hr =>
-    have hb := h.readF1Sound s1 d0 d1 hr
-    refine
+    have hb := h.readF1Sound s1 d0 d1 hr; refine
       { h with
         readS1Bound := ?_, readF0Sound := ?_, readF1Sound := ?_, readingSound := ?_, acceptedSound := ?_
         readF2Sound := fun _ _ _ _ hreq => by
@@ -4675,24 +3941,17 @@ theorem seq_step_preserves_inv {s s' : SeqState} (h : SeqInv s) (hstep : SeqStep
         }
     all_goals (intros; contradiction)
   | readerLoadF3 s1 d0 d1 d2 hr =>
-    have hb := h.readF2Sound s1 d0 d1 d2 hr
-    refine
+    have hb := h.readF2Sound s1 d0 d1 d2 hr; refine
       { h with
         readS1Bound := ?_, readF0Sound := ?_, readF1Sound := ?_, readF2Sound := ?_, acceptedSound := ?_
         readingSound := fun _ _ hreq => by
-          cases hreq
-          refine ⟨hb.1, hb.2.1, fun hs => ?_⟩
-          have h3 := hb.2.2 hs
-          have hm := seq_even_mem h hb.1 hs
-          cases hc : s.committed s1
-          rw [hc] at h3 hm
-          dsimp at h3
+          cases hreq; (refine .intro hb.1 (.intro hb.2.1 (fun hs => ?_))); have h3 := hb.2.2 hs
+          have hm := seq_even_mem h hb.1 hs; cases hc : s.committed s1; rw [hc] at h3 hm; dsimp at h3
           rw [hm]; dsimp; rw [h3.1, h3.2.1, h3.2.2]
         }
     all_goals (intros; contradiction)
   | readerLoadS2Accept s1 got hr hmatch =>
-    have hb := h.readingSound s1 got hr
-    refine
+    have hb := h.readingSound s1 got hr; refine
       { h with
         readS1Bound := ?_, readF0Sound := ?_, readF1Sound := ?_, readF2Sound := ?_, readingSound := ?_
         acceptedSound := fun _ _ hreq => by cases hreq; exact ⟨hb.1, hb.2.1, hb.2.2 hmatch⟩ }
@@ -4704,12 +3963,9 @@ theorem seq_step_preserves_inv {s s' : SeqState} (h : SeqInv s) (hstep : SeqStep
         readingSound := ?_, acceptedSound := ?_
         }
     all_goals (intros; contradiction)
-
 theorem seq_reachable_inv {init s : SeqState} (h0 : SeqInv init) (hr : SeqReachable init s) :
     SeqInv s := by
-  induction hr with
-  | refl => exact h0
-  | step _ hstep ih => exact seq_step_preserves_inv ih hstep
+  induction hr with | refl => exact h0 | step _ hstep ih => exact seq_step_preserves_inv ih hstep
 
 /-- Fenced consumer seqlock soundness with per-field loads: odd seq <-> active writer, and every
     accepted reader snapshot with matching even `s1 == s2` has ALL 4 separately-loaded fields equal
@@ -4718,8 +3974,7 @@ theorem seqlock_consistent_snapshot {init s : SeqState} {s1 : Nat} {got : Counte
     (h0 : SeqInv init) (hr : SeqReachable init s) (hacc : s.readerPC = .accepted s1 got) :
     (s.seq % 2 = 1 ↔ s.writerActive = true) ∧
     s1 % 2 = 0 ∧ got = s.committed s1 := by
-  have hi := seq_reachable_inv h0 hr
-  have ha := hi.acceptedSound s1 got hacc
+  have hi := seq_reachable_inv h0 hr; have ha := hi.acceptedSound s1 got hacc
   exact ⟨hi.oddIffWriter, ha.1, ha.2.2⟩
 
 /-- If a writer advances `seq > s1` while the reader is reading `s1`, no single step can accept `s1`
@@ -4733,12 +3988,9 @@ theorem seqlock_writer_interference_prevents_accept {s s' : SeqState} {s1 : Nat}
   | writerStoreDiscarded _ => dsimp; rw [hr]; intro hno; cases hno
   | writerStoreMatLost _ => dsimp; rw [hr]; intro hno; cases hno
   | writerStoreSinkLost _ => dsimp; rw [hr]; intro hno; cases hno
-  | writerCommit _ _ => dsimp; rw [hr]; intro hno; cases hno
-  | readerLoadS1Even h0 _ => rw [hr] at h0; cases h0
-  | readerLoadS1OddRetry h0 _ => rw [hr] at h0; cases h0
-  | readerLoadF0 _ h0 => rw [hr] at h0; cases h0
-  | readerLoadF1 _ _ h0 => rw [hr] at h0; cases h0
-  | readerLoadF2 _ _ _ h0 => rw [hr] at h0; cases h0
+  | writerCommit _ _ => dsimp; rw [hr]; intro hno; cases hno | readerLoadS1Even h0 _ => rw [hr] at h0; cases h0
+  | readerLoadS1OddRetry h0 _ => rw [hr] at h0; cases h0 | readerLoadF0 _ h0 => rw [hr] at h0; cases h0
+  | readerLoadF1 _ _ h0 => rw [hr] at h0; cases h0 | readerLoadF2 _ _ _ h0 => rw [hr] at h0; cases h0
   | readerLoadF3 _ _ _ _ h0 => rw [hr] at h0; cases h0
   | readerLoadS2Accept _ _ h0 hmatch => rw [hr] at h0; cases h0; omega
   | readerLoadS2Retry _ _ _ _ => dsimp; intro hno; cases hno
@@ -4756,8 +4008,7 @@ theorem seqlock_torn_read_rejected_and_retry_accepts_witness :
       SeqReachable sTorn sRetry ∧ sRetry.readerPC = .idle ∧
       SeqReachable sRetry sAcc ∧
       sAcc.readerPC = .accepted 2 { drained := 10, discarded := 20, matLost := 30, sinkLost := 40 } := by
-  let c0 : Counters := .mk 0 0 0 0
-  let c2 : Counters := .mk 10 20 30 40
+  let c0 : Counters := .mk 0 0 0 0; let c2 : Counters := .mk 10 20 30 40
   have hInv : SeqInv (.mk 0 c0 (fun _ => c0) false c0 .idle) := .mk (by simp) (fun _ => rfl) (fun _ h => by cases h)
     (fun _ _ h => by cases h) (fun _ _ _ h => by cases h) (fun _ _ _ _ h => by cases h) (fun _ _ h => by cases h)
     (fun _ _ h => by cases h)
@@ -4822,7 +4073,6 @@ structure RetInv (s : RetState) : Prop where
     s.retired = true ∧ t2 = s.tail ∧ s.finalTail = some t2
   reclaimedAllDrained : s.reclaimed = true →
     s.retired = true ∧ s.head = s.tail ∧ s.drainedCount = s.tail
-
 theorem ret_step_preserves_inv {s s' : RetState} (h : RetInv s) (hstep : RetStep s s') :
     RetInv s' := by
   cases hstep with
@@ -4831,52 +4081,41 @@ theorem ret_step_preserves_inv {s s' : RetState} (h : RetInv s) (hstep : RetStep
       { h with
         headLeTail := by dsimp; have := h.headLeTail; omega
         retiredTailFrozen := fun hno => by dsimp at hno; rw [hact] at hno; cases hno
-        reloadedEqFinal := fun t2 hr => by
-          have := (h.reloadedEqFinal t2 hr).1; rw [hact] at this; cases this
-        reclaimedAllDrained := fun hrec => by
-          have := (h.reclaimedAllDrained hrec).1; rw [hact] at this; cases this }
+        reloadedEqFinal := fun t2 hr => by have := (h.reloadedEqFinal t2 hr).1; rw [hact] at this; cases this
+        reclaimedAllDrained := fun hrec => by have := (h.reclaimedAllDrained hrec).1; rw [hact] at this; cases this }
   | prodPublishRetired _ =>
     refine
       { h with
         retiredTailFrozen := fun _ => rfl
         obsImpliesRetired := fun _ => rfl
         reloadedEqFinal := fun t2 hr => by
-          have h1 := h.reloadedEqFinal t2 hr
-          exact ⟨rfl, h1.2.1, by dsimp; rw [h1.2.1]⟩
+          have h1 := h.reloadedEqFinal t2 hr; exact .intro rfl (.intro h1.2.1 (by dsimp; rw [h1.2.1]))
         reclaimedAllDrained := fun hrec => by
-          have h1 := h.reclaimedAllDrained hrec
-          exact ⟨rfl, h1.2.1, h1.2.2⟩ }
+          have h1 := h.reclaimedAllDrained hrec; exact (.intro rfl (.intro h1.2.1 h1.2.2)) }
   | consDrain k _ hle =>
     refine
       { h with
         headLeTail := hle
         drainedEqHead := by dsimp; rw [h.drainedEqHead]
         reclaimedAllDrained := fun hrec => by
-          have h1 := h.reclaimedAllDrained hrec
-          have h2 := h.drainedEqHead
+          have h1 := h.reclaimedAllDrained hrec; have h2 := h.drainedEqHead
           dsimp; exact ⟨h1.1, by omega, by omega⟩ }
   | consObserveRetired hret _ =>
     refine
       { h with
         obsImpliesRetired := fun _ => hret }
   | consReloadTail hobs _ =>
-    have hret := h.obsImpliesRetired hobs
-    refine
+    have hret := h.obsImpliesRetired hobs; refine
       { h with
-        reloadedEqFinal := fun t2 heq => by
-          cases heq; exact And.intro hret (And.intro rfl (h.retiredTailFrozen hret)) }
+        reloadedEqFinal := fun t2 heq => by cases heq; exact And.intro hret (And.intro rfl (h.retiredTailFrozen hret)) }
   | consReclaim t2 hrel hdone _ =>
-    have h1 := h.reloadedEqFinal t2 hrel
-    refine
+    have h1 := h.reloadedEqFinal t2 hrel; refine
       { h with
         reclaimedAllDrained := fun _ =>
           ⟨h1.1, hdone.trans h1.2.1, h.drainedEqHead.trans (hdone.trans h1.2.1)⟩ }
-
 theorem ret_reachable_inv {init s : RetState} (h0 : RetInv init) (hr : RetReachable init s) :
     RetInv s := by
-  induction hr with
-  | refl => exact h0
-  | step _ hstep ih => exact ret_step_preserves_inv ih hstep
+  induction hr with | refl => exact h0 | step _ hstep ih => exact ret_step_preserves_inv ih hstep
 
 /-- Acquire-`RETIRED`-then-reload-`tail` no-lost-record theorem: whenever a retired shard is
     reclaimed, 100% of records pushed before retirement have been drained (`drainedCount == tail`). -/
@@ -4967,22 +4206,18 @@ inductive DischargePhase where
   | pendingPathB -- full-ring/unsharded drop already recorded; awaiting committed frame pop + active_spans -= 1
   | pendingPathC -- provisional abort already recorded; awaiting provisional frame pop + active_spans -= 1
   deriving DecidableEq, Repr
-
 def holdsAdmission : FrameKind → Bool
   | .provisional => true
   | .committed => true
   | .dropFrame => false
   | .ctxOnly => false
-
 def countAdmitted : List FrameKind → Nat
   | [] => 0
   | fk :: rest => (if holdsAdmission fk then 1 else 0) + countAdmitted rest
-
 def countProvisional : List FrameKind → Nat
   | [] => 0
   | .provisional :: rest => 1 + countProvisional rest
   | _ :: rest => countProvisional rest
-
 def hasProvisional (fs : List FrameKind) : Bool :=
   decide (countProvisional fs > 0)
 
@@ -5149,31 +4384,24 @@ inductive UnwindUnit : FrameState → FrameState → Prop where
       (heq : s.logicalDepth = s.realDepth)
       (htop : s.frames = .ctxOnly :: rest) :
       UnwindUnit s { s with logicalDepth := s.logicalDepth - 1, realDepth := s.realDepth - 1, frames := rest }
-
 theorem unwindUnit_reachable {init s s' : FrameState} (hr : Reachable init s) (hu : UnwindUnit s s') :
     Reachable init s' := by
   cases hu with
-  | skipSuppressed newDepth hnd hge hlt =>
-    exact Reachable.step hr (Step.popSuppressedSkip s newDepth hnd hge hlt)
+  | skipSuppressed newDepth hnd hge hlt => exact Reachable.step hr (Step.popSuppressedSkip s newDepth hnd hge hlt)
   | popPathA s1 _ rest hnd heq htop hs1 hs2 =>
-    subst hs1; subst hs2
-    exact Reachable.step
+    subst hs1; subst hs2; exact Reachable.step
       (Reachable.step hr (Step.beginPathAPublish s rest hnd heq htop))
       (Step.finishAdmittedPop _ .committed rest heq htop (Or.inl ⟨Or.inl rfl, rfl⟩))
   | popPathB s1 _ rest hnd heq htop hs1 hs2 =>
-    subst hs1; subst hs2
-    exact Reachable.step
+    subst hs1; subst hs2; exact Reachable.step
       (Reachable.step hr (Step.beginPathBDrop s rest hnd heq htop))
       (Step.finishAdmittedPop _ .committed rest heq htop (Or.inl ⟨Or.inr rfl, rfl⟩))
   | popPathC s1 _ rest hnd heq htop hs1 hs2 =>
-    subst hs1; subst hs2
-    exact Reachable.step
+    subst hs1; subst hs2; exact Reachable.step
       (Reachable.step hr (Step.beginPathCAbort s rest hnd heq htop))
       (Step.finishAdmittedPop _ .provisional rest heq htop (Or.inr ⟨rfl, rfl⟩))
-  | popDrop rest hnd heq htop =>
-    exact Reachable.step hr (Step.popDropFrame s rest hnd heq htop)
-  | popCtx rest hnd heq htop =>
-    exact Reachable.step hr (Step.popCtxOnly s rest hnd heq htop)
+  | popDrop rest hnd heq htop => exact Reachable.step hr (Step.popDropFrame s rest hnd heq htop)
+  | popCtx rest hnd heq htop => exact Reachable.step hr (Step.popCtxOnly s rest hnd heq htop)
 
 /-- Multi-step LIFO unwind `rt_otel_unwind_to_depth(targetDepth)` with O(1) suppressed-suffix skip
     and step-by-step LIFO pop of real frames down to `targetDepth`. -/
@@ -5198,7 +4426,6 @@ structure Inv (s : FrameState) : Prop where
   threePathConservation :
     s.totalAdmitted + (if s.dischargePhase = .none then 0 else 1) =
       s.activeSpans + s.ringTailPublished + s.dropRecorded + s.provisionalAbortsRecorded
-
 theorem step_preserves_inv {s s' : FrameState} (h : Inv s) (hstep : Step s s') : Inv s' := by
   cases hstep with
   | enterProvisional hnp hnd heq hcap =>
@@ -5210,8 +4437,7 @@ theorem step_preserves_inv {s s' : FrameState} (h : Inv s) (hstep : Step s s') :
         noStackedProvisional := by dsimp [countProvisional]; omega
         provisionalOnlyAtTop := fun _ => ⟨by dsimp; omega, s.frames, rfl, hnp⟩
         activeEqCount := by dsimp [countAdmitted, holdsAdmission]; rw [h.activeEqCount]; omega
-        threePathConservation := by
-          have hc := h.threePathConservation; dsimp; simp [hnd] at hc ⊢; omega }
+        threePathConservation := by have hc := h.threePathConservation; dsimp; simp [hnd] at hc |-; omega }
   | commitTop rest hnd _ htop =>
     have hrest0 : countProvisional rest = 0 := by
       have h1 := h.noStackedProvisional; rw [htop] at h1; dsimp [countProvisional] at h1; omega
@@ -5251,13 +4477,9 @@ theorem step_preserves_inv {s s' : FrameState} (h : Inv s) (hstep : Step s s') :
   | popSuppressedSkip newDepth _ hge hlt =>
     have hnp : countProvisional s.frames = 0 := by
       cases hc : countProvisional s.frames with
-      | zero => rfl
-      | succ k =>
-        have hle := h.noStackedProvisional; rw [hc] at hle
-        have hk0 : k = 0 := by omega
-        subst hk0
-        have heq := (h.provisionalOnlyAtTop hc).1
-        omega
+      | zero => rfl | succ k =>
+        have hle := h.noStackedProvisional; rw [hc] at hle; (have hk0 : k = 0 := by omega); subst hk0
+        have heq := (h.provisionalOnlyAtTop hc).1; omega
     refine
       { h with
         realLeLogical := hge
@@ -5266,21 +4488,17 @@ theorem step_preserves_inv {s s' : FrameState} (h : Inv s) (hstep : Step s s') :
   | beginPathAPublish _ hnd _ _ =>
     refine
       { h with
-        threePathConservation := by
-          have hc := h.threePathConservation; rw [hnd] at hc; dsimp; simp at hc ⊢; omega }
+        threePathConservation := by have hc := h.threePathConservation; rw [hnd] at hc; dsimp; simp at hc |-; omega }
   | beginPathBDrop _ hnd _ _ =>
     refine
       { h with
-        threePathConservation := by
-          have hc := h.threePathConservation; rw [hnd] at hc; dsimp; simp at hc ⊢; omega }
+        threePathConservation := by have hc := h.threePathConservation; rw [hnd] at hc; dsimp; simp at hc |-; omega }
   | beginPathCAbort _ hnd _ _ =>
     refine
       { h with
-        threePathConservation := by
-          have hc := h.threePathConservation; rw [hnd] at hc; dsimp; simp at hc ⊢; omega }
+        threePathConservation := by have hc := h.threePathConservation; rw [hnd] at hc; dsimp; simp at hc |-; omega }
   | finishAdmittedPop fk rest heq htop hmatch =>
-    have hlen : rest.length + 1 = s.realDepth := by
-      have hc := h.framesContiguous; rw [htop] at hc; simpa using hc
+    have hlen : rest.length + 1 = s.realDepth := by have hc := h.framesContiguous; rw [htop] at hc; simpa using hc
     have hneNone : s.dischargePhase ≠ .none := by
       rcases hmatch with ⟨h1 | h2, _⟩ | ⟨h3, _⟩ <;> rw [‹s.dischargePhase = _›] <;> simp
     have hact : s.activeSpans = 1 + countAdmitted rest := by
@@ -5288,15 +4506,13 @@ theorem step_preserves_inv {s s' : FrameState} (h : Inv s) (hstep : Step s s') :
       rcases hmatch with ⟨_, rfl⟩ | ⟨_, rfl⟩ <;> simpa [countAdmitted, holdsAdmission] using ha
     have hcpRest : countProvisional rest = 0 := by
       rcases hmatch with ⟨_, rfl⟩ | ⟨_, rfl⟩
-      · have hle := h.noStackedProvisional; rw [htop] at hle; dsimp [countProvisional] at hle
+      . have hle := h.noStackedProvisional; rw [htop] at hle; dsimp [countProvisional] at hle
         cases hc : countProvisional rest with
-        | zero => rfl
-        | succ k =>
-          have hk0 : k = 0 := by omega
-          subst hk0
+        | zero => rfl | succ k =>
+          (have hk0 : k = 0 := by omega); subst hk0
           have htopP := (h.provisionalOnlyAtTop (by rw [htop]; dsimp [countProvisional]; exact hc)).2
           rcases htopP with ⟨_, hbad, _⟩; rw [htop] at hbad; cases hbad
-      · have hle := h.noStackedProvisional; rw [htop] at hle; dsimp [countProvisional] at hle; omega
+      . have hle := h.noStackedProvisional; rw [htop] at hle; dsimp [countProvisional] at hle; omega
     refine
       { realDepthBound := by dsimp; have := h.realDepthBound; omega
         realLeLogical := by dsimp; omega
@@ -5305,22 +4521,16 @@ theorem step_preserves_inv {s s' : FrameState} (h : Inv s) (hstep : Step s s') :
         noStackedProvisional := by dsimp; omega
         provisionalOnlyAtTop := fun h1 => by dsimp at h1; omega
         activeEqCount := by dsimp; omega
-        threePathConservation := by
-          have hc := h.threePathConservation
-          simp [hneNone] at hc
-          dsimp; omega }
+        threePathConservation := by have hc := h.threePathConservation; simp [hneNone] at hc; dsimp; omega }
   | popDropFrame rest _ heq htop =>
-    have hlen : rest.length + 1 = s.realDepth := by
-      have hc := h.framesContiguous; rw [htop] at hc; simpa using hc
+    have hlen : rest.length + 1 = s.realDepth := by have hc := h.framesContiguous; rw [htop] at hc; simpa using hc
     have hact : s.activeSpans = countAdmitted rest := by
       have ha := h.activeEqCount; rw [htop] at ha; simpa [countAdmitted, holdsAdmission] using ha
     have hcpRest : countProvisional rest = 0 := by
       have hle := h.noStackedProvisional; rw [htop] at hle; dsimp [countProvisional] at hle
       cases hc : countProvisional rest with
-      | zero => rfl
-      | succ k =>
-        have hk0 : k = 0 := by omega
-        subst hk0
+      | zero => rfl | succ k =>
+        (have hk0 : k = 0 := by omega); subst hk0
         have htopP := (h.provisionalOnlyAtTop (by rw [htop]; dsimp [countProvisional]; exact hc)).2
         rcases htopP with ⟨_, hbad, _⟩; rw [htop] at hbad; cases hbad
     refine
@@ -5333,17 +4543,14 @@ theorem step_preserves_inv {s s' : FrameState} (h : Inv s) (hstep : Step s s') :
         provisionalOnlyAtTop := fun h1 => by dsimp at h1; omega
         activeEqCount := hact }
   | popCtxOnly rest _ heq htop =>
-    have hlen : rest.length + 1 = s.realDepth := by
-      have hc := h.framesContiguous; rw [htop] at hc; simpa using hc
+    have hlen : rest.length + 1 = s.realDepth := by have hc := h.framesContiguous; rw [htop] at hc; simpa using hc
     have hact : s.activeSpans = countAdmitted rest := by
       have ha := h.activeEqCount; rw [htop] at ha; simpa [countAdmitted, holdsAdmission] using ha
     have hcpRest : countProvisional rest = 0 := by
       have hle := h.noStackedProvisional; rw [htop] at hle; dsimp [countProvisional] at hle
       cases hc : countProvisional rest with
-      | zero => rfl
-      | succ k =>
-        have hk0 : k = 0 := by omega
-        subst hk0
+      | zero => rfl | succ k =>
+        (have hk0 : k = 0 := by omega); subst hk0
         have htopP := (h.provisionalOnlyAtTop (by rw [htop]; dsimp [countProvisional]; exact hc)).2
         rcases htopP with ⟨_, hbad, _⟩; rw [htop] at hbad; cases hbad
     refine
@@ -5355,18 +4562,12 @@ theorem step_preserves_inv {s s' : FrameState} (h : Inv s) (hstep : Step s s') :
         noStackedProvisional := by dsimp; omega
         provisionalOnlyAtTop := fun h1 => by dsimp at h1; omega
         activeEqCount := hact }
-
 theorem reachable_inv {init s : FrameState} (h0 : Inv init) (hr : Reachable init s) : Inv s := by
-  induction hr with
-  | refl => exact h0
-  | step _ hstep ih => exact step_preserves_inv ih hstep
-
+  induction hr with | refl => exact h0 | step _ hstep ih => exact step_preserves_inv ih hstep
 theorem unwind_reachable {init s s' : FrameState} {targetDepth : Nat}
     (hr : Reachable init s) (hu : UnwindTo targetDepth s s') :
     Reachable init s' := by
-  induction hu with
-  | done _ _ => exact hr
-  | step _ _ hunit _ ih => exact ih (unwindUnit_reachable hr hunit)
+  induction hu with | done _ _ => exact hr | step _ _ hunit _ ih => exact ih (unwindUnit_reachable hr hunit)
 
 /-- No stacked provisional frames: at most one `.provisional` frame can ever exist on the stack,
     and it is strictly at the top (never beneath any child span, ctx, or suppressed frame). -/
@@ -5385,16 +4586,11 @@ theorem side_effect_precedes_active_spans_decrement {s s' : FrameState} (hstep :
   | finishAdmittedPop _ _ _ _ hmatch =>
     refine ⟨?_, rfl⟩
     rcases hmatch with ⟨h1 | h2, _⟩ | ⟨h3, _⟩ <;> rw [‹s.dischargePhase = _›] <;> simp
-  | enterProvisional _ _ _ _ => dsimp at hdec; omega
-  | commitTop _ _ _ _ => dsimp at hdec; omega
-  | enterDrop _ _ _ _ => dsimp at hdec; omega
-  | enterCtxOnly _ _ _ _ => dsimp at hdec; omega
-  | enterSuppressed _ _ _ => dsimp at hdec; omega
-  | popSuppressedSkip _ _ _ _ => dsimp at hdec; omega
-  | beginPathAPublish _ _ _ _ => dsimp at hdec; omega
-  | beginPathBDrop _ _ _ _ => dsimp at hdec; omega
-  | beginPathCAbort _ _ _ _ => dsimp at hdec; omega
-  | popDropFrame _ _ _ _ => dsimp at hdec; omega
+  | enterProvisional _ _ _ _ => dsimp at hdec; omega | commitTop _ _ _ _ => dsimp at hdec; omega
+  | enterDrop _ _ _ _ => dsimp at hdec; omega | enterCtxOnly _ _ _ _ => dsimp at hdec; omega
+  | enterSuppressed _ _ _ => dsimp at hdec; omega | popSuppressedSkip _ _ _ _ => dsimp at hdec; omega
+  | beginPathAPublish _ _ _ _ => dsimp at hdec; omega | beginPathBDrop _ _ _ _ => dsimp at hdec; omega
+  | beginPathCAbort _ _ _ _ => dsimp at hdec; omega | popDropFrame _ _ _ _ => dsimp at hdec; omega
   | popCtxOnly _ _ _ _ => dsimp at hdec; omega
 
 /-- `DROP` and `ctxOnly` frames never acquire or decrement `active_spans` or touch Path A/B/C. -/
@@ -5431,17 +4627,12 @@ theorem depth_zero_exact_three_path_discharge {init s : FrameState}
     (hnd : s.dischargePhase = .none) :
     s.realDepth = 0 ∧ s.frames = [] ∧ s.activeSpans = 0 ∧
     s.totalAdmitted = s.ringTailPublished + s.dropRecorded + s.provisionalAbortsRecorded := by
-  have hi := reachable_inv h0 hr
-  have hr0 : s.realDepth = 0 := by have := hi.realLeLogical; omega
+  have hi := reachable_inv h0 hr; have hr0 : s.realDepth = 0 := by have := hi.realLeLogical; omega
   have hnil : s.frames = [] := by
     have hc := hi.framesContiguous; rw [hr0] at hc
-    cases hf : s.frames with
-    | nil => rfl
-    | cons _ _ => rw [hf] at hc; simp at hc
-  have ha0 : s.activeSpans = 0 := by rw [hi.activeEqCount, hnil]; rfl
-  have hcons := hi.threePathConservation
-  rw [hnd, ha0] at hcons; simp at hcons
-  exact ⟨hr0, hnil, ha0, by omega⟩
+    cases hf : s.frames with | nil => rfl | cons _ _ => rw [hf] at hc; simp at hc
+  (have ha0 : s.activeSpans = 0 := by rw [hi.activeEqCount, hnil]; rfl); have hcons := hi.threePathConservation
+  rw [hnd, ha0] at hcons; simp at hcons; exact .intro hr0 (.intro hnil (.intro ha0 (by omega)))
 
 /-- Hole-free contiguous `real_depth = min(old_real_depth, target_depth)` LIFO unwind theorem
     (holding across both O(1) suppressed-suffix skips and 2-step Path A/B/C real-frame pops). -/
@@ -5451,33 +4642,19 @@ theorem unwind_real_depth_eq_min {s s' : FrameState} {targetDepth : Nat}
     s'.logicalDepth = min s.logicalDepth targetDepth ∧
     s'.frames.length = s'.realDepth := by
   induction hu with
-  | done s hle =>
-    have hrl := h.realLeLogical
-    exact ⟨by omega, by omega, h.framesContiguous⟩
+  | done s hle => have hrl := h.realLeLogical; exact .intro (by omega) (.intro (by omega) h.framesContiguous)
   | step hgt hge hunit hrest ih =>
-    rename_i s0 s1 s2
-    have hr1 : Reachable s0 s1 := unwindUnit_reachable Reachable.refl hunit
-    have h1 : Inv s1 := reachable_inv h hr1
-    have hrec := ih h1
-    cases hunit with
-    | skipSuppressed newDepth _ hgeR hltL =>
-      dsimp at hrec hge ⊢
-      exact ⟨by omega, by omega, hrec.2.2⟩
+    rename_i s0 s1 s2; have hr1 : Reachable s0 s1 := unwindUnit_reachable Reachable.refl hunit
+    have h1 : Inv s1 := reachable_inv h hr1; have hrec := ih h1; cases hunit with
+    | skipSuppressed newDepth _ hgeR hltL => dsimp at hrec hge |-; exact .intro (by omega) (.intro (by omega) hrec.2.2)
     | popPathA sMid _ rest _ heq _ hs1 hs2 =>
-      subst hs1; subst hs2; dsimp at hrec hge ⊢
-      exact ⟨by omega, by omega, hrec.2.2⟩
+      subst hs1; subst hs2; dsimp at hrec hge |-; exact .intro (by omega) (.intro (by omega) hrec.2.2)
     | popPathB sMid _ rest _ heq _ hs1 hs2 =>
-      subst hs1; subst hs2; dsimp at hrec hge ⊢
-      exact ⟨by omega, by omega, hrec.2.2⟩
+      subst hs1; subst hs2; dsimp at hrec hge |-; exact .intro (by omega) (.intro (by omega) hrec.2.2)
     | popPathC sMid _ rest _ heq _ hs1 hs2 =>
-      subst hs1; subst hs2; dsimp at hrec hge ⊢
-      exact ⟨by omega, by omega, hrec.2.2⟩
-    | popDrop rest _ heq _ =>
-      dsimp at hrec hge ⊢
-      exact ⟨by omega, by omega, hrec.2.2⟩
-    | popCtx rest _ heq _ =>
-      dsimp at hrec hge ⊢
-      exact ⟨by omega, by omega, hrec.2.2⟩
+      subst hs1; subst hs2; dsimp at hrec hge |-; exact .intro (by omega) (.intro (by omega) hrec.2.2)
+    | popDrop rest _ heq _ => dsimp at hrec hge |-; exact .intro (by omega) (.intro (by omega) hrec.2.2)
+    | popCtx rest _ heq _ => dsimp at hrec hge |-; exact .intro (by omega) (.intro (by omega) hrec.2.2)
 
 /-- Explicit suppressed-unwind theorem (`66 -> 65`): unwinding from `logicalDepth = 66` to
     `targetDepth = 65` when `realDepth = 64` drops `logicalDepth` to `65` in O(1) while leaving
@@ -5486,23 +4663,14 @@ theorem suppressed_unwind_66_to_65_preserves_real_depth_64 {s s' : FrameState}
     (h : Inv s) (hl : s.logicalDepth = 66) (hr : s.realDepth = 64)
     (hu : UnwindTo 65 s s') :
     s'.logicalDepth = 65 ∧ s'.realDepth = 64 ∧ s'.frames.length = 64 := by
-  have hm := unwind_real_depth_eq_min h hu
-  rw [hr, hl] at hm
-  exact ⟨by omega, by omega, by omega⟩
-
-private theorem reach_push_committed_n (init s : FrameState) (n : Nat)
-    (hr : Reachable init s) (hnp : countProvisional s.frames = 0)
-    (hnd : s.dischargePhase = .none) (heq : s.logicalDepth = s.realDepth)
-    (hcap : s.realDepth + n ≤ MAX_REAL_DEPTH) :
-    ∃ s', Reachable init s' ∧
-      s'.logicalDepth = s.logicalDepth + n ∧
-      s'.realDepth = s.realDepth + n ∧
-      s'.dischargePhase = .none ∧
-      countProvisional s'.frames = 0 ∧
-      s'.frames = List.replicate n .committed ++ s.frames := by
+  have hm := unwind_real_depth_eq_min h hu; rw [hr, hl] at hm; exact .intro (by omega) (.intro (by omega) (by omega))
+private theorem reach_push_committed_n (init s : FrameState) (n : Nat) (hr : Reachable init s)
+    (hnp : countProvisional s.frames = 0) (hnd : s.dischargePhase = .none) (heq : s.logicalDepth = s.realDepth)
+    (hcap : s.realDepth + n <= MAX_REAL_DEPTH) : exists s', Reachable init s' /\ s'.logicalDepth = s.logicalDepth + n /\
+    s'.realDepth = s.realDepth + n /\ s'.dischargePhase = .none /\ countProvisional s'.frames = 0 /\ s'.frames =
+    List.replicate n .committed ++ s.frames := by
   induction n generalizing s with
-  | zero => exact ⟨s, hr, rfl, rfl, hnd, hnp, rfl⟩
-  | succ k ih =>
+  | zero => exact .intro s (.intro hr (.intro rfl (.intro rfl (.intro hnd (.intro hnp rfl))))) | succ k ih =>
     have hlt : s.realDepth < MAX_REAL_DEPTH := by omega
     let s1 := { s with logicalDepth := s.logicalDepth + 1, realDepth := s.realDepth + 1,
                        frames := .provisional :: s.frames, activeSpans := s.activeSpans + 1,
@@ -5513,53 +4681,35 @@ private theorem reach_push_committed_n (init s : FrameState) (n : Nat)
     rcases ih s2 hr2 (by dsimp [s2, countProvisional]; exact hnp) hnd (by dsimp [s2, s1]; omega)
         (by dsimp [s2, s1]; omega) with ⟨s', hr', h1, h2, h3, h4, h5⟩
     refine ⟨s', hr', by dsimp [s2, s1] at h1; omega, by dsimp [s2, s1] at h2; omega, h3, h4, ?_⟩
-    rw [h5]; dsimp [s2]
-    have hrep : List.replicate (k + 1) FrameKind.committed =
+    rw [h5]; dsimp [s2]; have hrep : List.replicate (k + 1) FrameKind.committed =
         List.replicate k FrameKind.committed ++ [.committed] := List.replicate_succ'
     rw [hrep, List.append_assoc]; rfl
-
-private theorem reach_push_suppressed_n (init s : FrameState) (n : Nat)
-    (hr : Reachable init s) (hnp : countProvisional s.frames = 0)
-    (hnd : s.dischargePhase = .none) (hcap : s.logicalDepth + n ≤ MAX_LOGICAL_DEPTH) :
-    ∃ s', Reachable init s' ∧
-      s'.logicalDepth = s.logicalDepth + n ∧
-      s'.realDepth = s.realDepth ∧
-      s'.frames = s.frames ∧
-      s'.dischargePhase = .none ∧
-      countProvisional s'.frames = 0 := by
+private theorem reach_push_suppressed_n (init s : FrameState) (n : Nat) (hr : Reachable init s)
+    (hnp : countProvisional s.frames = 0) (hnd : s.dischargePhase = .none)
+    (hcap : s.logicalDepth + n <= MAX_LOGICAL_DEPTH) : exists s', Reachable init s' /\ s'.logicalDepth = s.logicalDepth
+    + n /\ s'.realDepth = s.realDepth /\ s'.frames = s.frames /\ s'.dischargePhase = .none /\ countProvisional s'.frames
+    = 0 := by
   induction n generalizing s with
-  | zero => exact ⟨s, hr, rfl, rfl, rfl, hnd, hnp⟩
-  | succ k ih =>
+  | zero => exact .intro s (.intro hr (.intro rfl (.intro rfl (.intro rfl (.intro hnd hnp))))) | succ k ih =>
     let s1 := { s with logicalDepth := s.logicalDepth + 1 }
     have hr1 : Reachable init s1 := Reachable.step hr (Step.enterSuppressed s hnp hnd (by omega))
     rcases ih s1 hr1 hnp hnd (by dsimp [s1]; omega) with ⟨s', hr', h1, h2, h3, h4, h5⟩
     exact ⟨s', hr', by dsimp [s1] at h1; omega, h2, h3, h4, h5⟩
-
 private theorem frame_reachable_trans {a b c : FrameState}
     (h1 : Reachable a b) (h2 : Reachable b c) : Reachable a c := by
-  induction h2 with
-  | refl => exact h1
-  | step _ hs ih => exact Reachable.step ih hs
-
+  induction h2 with | refl => exact h1 | step _ hs ih => exact Reachable.step ih hs
 private theorem list_replicate_append (m n : Nat) (x : FrameKind) :
     List.replicate m x ++ List.replicate n x = List.replicate (m + n) x := by
   induction m with
-  | zero => simp
-  | succ k ih =>
+  | zero => simp | succ k ih =>
     have h1 : k + 1 + n = (k + n) + 1 := by omega
     rw [h1, List.replicate_succ, List.replicate_succ, List.cons_append, ih]
-
 private theorem unwind_committed_pathA_n (s : FrameState) (n : Nat) (base : List FrameKind)
     (hnd : s.dischargePhase = .none) (heq : s.logicalDepth = s.realDepth)
-    (hf : s.frames = List.replicate n FrameKind.committed ++ base) (hle : n ≤ s.realDepth) :
-    ∃ s', UnwindTo (s.realDepth - n) s s' ∧
-      s'.logicalDepth = s.realDepth - n ∧
-      s'.realDepth = s.realDepth - n ∧
-      s'.frames = base ∧
-      s'.dischargePhase = .none ∧
-      s'.ringTailPublished = s.ringTailPublished + n ∧
-      s'.dropRecorded = s.dropRecorded ∧
-      s'.provisionalAbortsRecorded = s.provisionalAbortsRecorded := by
+    (hf : s.frames = List.replicate n FrameKind.committed ++ base) (hle : n <= s.realDepth) : exists s', UnwindTo
+    (s.realDepth - n) s s' /\ s'.logicalDepth = s.realDepth - n /\ s'.realDepth = s.realDepth - n /\ s'.frames = base /\
+    s'.dischargePhase = .none /\ s'.ringTailPublished = s.ringTailPublished + n /\ s'.dropRecorded = s.dropRecorded /\
+    s'.provisionalAbortsRecorded = s.provisionalAbortsRecorded := by
   induction n generalizing s with
   | zero =>
     simp at hf
@@ -5574,8 +4724,7 @@ private theorem unwind_committed_pathA_n (s : FrameState) (n : Nat) (base : List
     have hu : UnwindUnit s s2 := UnwindUnit.popPathA s s1 s2 _ hnd heq hf' rfl rfl
     rcases ih s2 rfl (by dsimp [s2, s1]; omega) rfl (by dsimp [s2, s1]; omega) with
       ⟨s', hu', hl', hr', hfr', hnd', hpA', hpB', hpC'⟩
-    have hsub : s2.realDepth - k = s.realDepth - (k + 1) := by dsimp [s2, s1]; omega
-    rw [hsub] at hu' hl' hr'
+    (have hsub : s2.realDepth - k = s.realDepth - (k + 1) := by dsimp [s2, s1]; omega); rw [hsub] at hu' hl' hr'
     exact ⟨s', UnwindTo.step (by omega) (by dsimp [s2, s1]; omega) hu hu',
       hl', hr', hfr', hnd', by dsimp [s2, s1] at hpA'; omega, hpB', hpC'⟩
 
@@ -5625,33 +4774,27 @@ theorem deep_nesting_0_8_64_1024_and_66_to_65_witness :
       (Step.enterProvisional b4 rfl rfl rfl (by dsimp [b4]; unfold MAX_REAL_DEPTH; omega)))
       (Step.commitTop b5 _ rfl rfl rfl)
   -- Push 4 committed frames -> depth 8, then 56 committed frames -> depth 64!
-  have hsBaseL : sBase.logicalDepth = 4 := rfl
-  have hsBaseR : sBase.realDepth = 4 := rfl
+  have hsBaseL : sBase.logicalDepth = 4 := rfl; have hsBaseR : sBase.realDepth = 4 := rfl
   rcases reach_push_committed_n init sBase 4 hrBase rfl rfl rfl (by rw [hsBaseR]; unfold MAX_REAL_DEPTH; omega) with
     ⟨s8, hr8, h8l, h8r, h8nd, h8np, h8f⟩
   rw [hsBaseL] at h8l; rw [hsBaseR] at h8r
   rcases reach_push_committed_n init s8 56 hr8 h8np h8nd (by omega) (by unfold MAX_REAL_DEPTH; omega) with
     ⟨s64, hr64, h64l, h64r, h64nd, h64np, h64f⟩
-  have h64l' : s64.logicalDepth = 64 := by omega
-  have h64r' : s64.realDepth = 64 := by omega
+  (have h64l' : s64.logicalDepth = 64 := by omega); have h64r' : s64.realDepth = 64 := by omega
   have h64f' : s64.frames = List.replicate 60 FrameKind.committed ++ sBase.frames := by
     rw [h64f, h8f, ← List.append_assoc, list_replicate_append]
   -- Push 960 suppressed frames -> depth 1024 (realDepth stays 64)!
   rcases reach_push_suppressed_n init s64 960 hr64 h64np h64nd (by unfold MAX_LOGICAL_DEPTH; omega) with
     ⟨s1024, hr1024, h1024l, h1024r, h1024f, h1024nd, h1024np⟩
-  have h1024l' : s1024.logicalDepth = 1024 := by omega
-  have h1024r' : s1024.realDepth = 64 := by omega
+  (have h1024l' : s1024.logicalDepth = 1024 := by omega); have h1024r' : s1024.realDepth = 64 := by omega
   -- O(1) suppressed-suffix skips: 1024 -> 66 -> 65 -> 64 (each in 1 step, keeping realDepth = 64)!
-  let s66 := { s1024 with logicalDepth := 66 }
-  have hu66 : UnwindTo 66 s1024 s66 :=
+  (let s66 := { s1024 with logicalDepth := 66 }); have hu66 : UnwindTo 66 s1024 s66 :=
     UnwindTo.step (by omega) (Nat.le_refl _) (UnwindUnit.skipSuppressed s1024 66 h1024nd (by omega) (by omega))
       (UnwindTo.done s66 (Nat.le_refl _))
-  let s65 := { s66 with logicalDepth := 65 }
-  have hu65 : UnwindTo 65 s66 s65 :=
+  (let s65 := { s66 with logicalDepth := 65 }); have hu65 : UnwindTo 65 s66 s65 :=
     UnwindTo.step (by dsimp [s66]; omega) (Nat.le_refl _) (UnwindUnit.skipSuppressed s66 65 h1024nd (by dsimp [s66]; omega) (by dsimp [s66]; omega))
       (UnwindTo.done s65 (Nat.le_refl _))
-  let s64b := { s65 with logicalDepth := 64 }
-  have hu64b : UnwindTo 64 s65 s64b :=
+  (let s64b := { s65 with logicalDepth := 64 }); have hu64b : UnwindTo 64 s65 s64b :=
     UnwindTo.step (by dsimp [s65]; omega) (Nat.le_refl _) (UnwindUnit.skipSuppressed s65 64 h1024nd (by dsimp [s65, s66]; omega) (by dsimp [s65]; omega))
       (UnwindTo.done s64b (Nat.le_refl _))
   -- Unwind 60 committed frames via Path A down to sBase's 4 mixed frames (depth 4)!
@@ -5689,8 +4832,7 @@ theorem deep_nesting_0_8_64_1024_and_66_to_65_witness :
                        frames := [], activeSpans := m4a.activeSpans - 1, dischargePhase := .none }
   have h4c2f : s4c2.frames = [.committed, .ctxOnly, .dropFrame, .committed] := h4f
   have h4c2l : s4c2.logicalDepth = 4 := by dsimp [s4c2, s4c1, s4p]; omega
-  have h4c2r : s4c2.realDepth = 4 := by dsimp [s4c2, s4c1, s4p]; omega
-  have hr64bTo0 : Reachable s64b s0 :=
+  (have h4c2r : s4c2.realDepth = 4 := by dsimp [s4c2, s4c1, s4p]; omega); have hr64bTo0 : Reachable s64b s0 :=
     Reachable.step (Reachable.step (Reachable.step (Reachable.step (Reachable.step (Reachable.step hr4c2
       (Step.beginPathBDrop s4c2 _ rfl (by omega) h4c2f))
       (Step.finishAdmittedPop m1a .committed _ (by dsimp [m1a]; omega) h4c2f (Or.inl ⟨Or.inr rfl, rfl⟩)))

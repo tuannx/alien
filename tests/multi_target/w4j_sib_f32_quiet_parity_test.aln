@@ -1,0 +1,358 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/w4j_sib_f32_quiet_parity_test.aln -- Wave-4J Commit 2 multi-target differential & codegen gate.
+;;; Verifies:
+;;;   1) Exact IEEE-754 RN-even `addss -0.0f` quiet `f32` copy (`xa-air-opt-l-f32-quiet-copy-fn`) across raw unquieted
+;;;      sNaN (`0x7f800001`, `0xff800001`, `0x7fbfffff`), qNaN payloads (`0x7fc12345`, `0xffc54321`), `+0.0`, `-0.0`,
+;;;      subnormals (`0x00000001`, `0x80000001`, `0x007fffff`, `0x807fffff`), `+Inf`, `-Inf`, normals,
+;;;      non-entry block-param relay, and negative mixed-edge non-narrowing.
+;;;   2) Direct SIB `movsd`/`movss` stores (`op 211 k=9/10`) and signed `l.loadx`/`l.storex` disp32 folding
+;;;      (both negative and positive displacements, exercising REX registers).
+;;;   3) Differential parity across x86-64 (-O1, -O2), `alien-eval`, AArch64 (`--target aarch64-linux`), Wasm32, and `alien-ir-verify`.
+
+(import str :as s)
+(import sh :as sh)
+
+;; Return env var value when non-empty, else fallback.
+(def- env-or ((name str) (fallback str)) -> str !exec
+  (let ((v (sh/getenv name))) (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Print PASS/FAIL line and return 0 on pass, 1 on fail.
+(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
+  (progn
+    (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
+    (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 400 "..."))))
+    (if ok 0 1)))
+
+;; Locate an external tool via env override or `sh/which`.
+(def- find-tool ((env-name str) (bin-name str)) -> (? str) (!fs-ro !exec)
+  (let ((ov (sh/getenv env-name)))
+    (if (and (stringp ov) (fx> (len ov) 0) (sh/safe-exe-p ov)) ov (sh/which bin-name))))
+
+;; Concatenate all disassembled sections whose header matches `<name>:`, `<name.lambda*>`, or `<name__*>`.
+(def- extract-fn-dis-all ((dis str) (name str) (pos i64) (acc (list str))) -> str
+  (let* ((pfx (cat "<" name))
+         (i (string-find dis pfx pos)))
+    (if (fx< i 0) (string-join (reverse acc) "\n")
+      (let* ((nl (string-find dis "\n" i))
+             (ok-hdr (and (fx>= nl 2) (equal (sub dis (fx- nl 2) nl) ">:")
+                          (let ((after (sub dis (fx+ i (len pfx)) (fx- nl 2))))
+                            (or (fx= (len after) 0) (s/starts-with after ".lambda") (s/starts-with after "__")))))
+             (p1 (if ok-hdr (string-find dis "\n\n" i) -1))
+             (chunk (if (and ok-hdr (fx> p1 i)) (sub dis i p1) "")))
+        (extract-fn-dis-all dis name (if (fx> p1 i) (fx+ p1 2) (fx+ i 1))
+          (if (fx> (len chunk) 0) (cons chunk acc) acc))))))
+
+;; Extract concatenated disassembly chunks for function `name` (and any lambda/specialization clones) from `dis`.
+(def- extract-fn-dis ((dis str) (name str)) -> str
+  (extract-fn-dis-all dis name 0 nil))
+
+;; Count lines in `ls` matching predicate `pred`.
+(def- count-lines-p ((ls (list str)) (pred any) (acc i64)) -> i64
+  (if (null ls) acc
+    (count-lines-p (cdr ls) pred (if (funcall pred (car ls)) (fx+ acc 1) acc))))
+
+;; Return index of SIB scaled-index suffix (`,1)`, `,2)`, `,4)`, or `,8)`) in `ln`, or -1.
+(def- find-sib-sc ((ln str)) -> i64
+  (let ((p1 (string-find ln ",1)" 0)))
+    (if (fx>= p1 0) p1
+      (let ((p2 (string-find ln ",2)" 0)))
+        (if (fx>= p2 0) p2
+          (let ((p4 (string-find ln ",4)" 0)))
+            (if (fx>= p4 0) p4 (string-find ln ",8)" 0))))))))
+
+;; True when disassembly line `ln` is a direct SIB `movsd` store (`movsd %xmmN, disp(base,idx,sc)` in AT&T syntax).
+(def- sib-movsd-st-p ((ln str)) -> bool
+  (let ((px (string-find ln "%xmm" 0)) (ps (find-sib-sc ln)))
+    (and (s/contains ln "movsd") (fx>= px 0) (fx> ps px))))
+
+;; True when disassembly line `ln` is a direct SIB `movss` store (`movss %xmmN, disp(base,idx,sc)` in AT&T syntax).
+(def- sib-movss-st-p ((ln str)) -> bool
+  (let ((px (string-find ln "%xmm" 0)) (ps (find-sib-sc ln)))
+    (and (s/contains ln "movss") (fx>= px 0) (fx> ps px))))
+
+;; True when disassembly line `ln` is an `addss` instruction.
+(def- addss-line-p ((ln str)) -> bool
+  (or (s/contains ln "\taddss") (s/contains ln " addss")))
+
+;; True when disassembly line `ln` is a `cvtss2sd` instruction.
+(def- cvtss2sd-line-p ((ln str)) -> bool
+  (s/contains ln "cvtss2sd"))
+
+;; Generate the self-contained differential test fixture for Commit 2.
+(def- fixture-src () -> str
+  (string-join
+    (list
+      ";; Pack an `i64-vec` of 32-bit IEEE binary32 bit patterns into a raw little-endian `bytes` string"
+      ";; (preserves unquieted sNaN patterns like `0x7f800001` byte-for-byte in memory!)."
+      "(def- pack-u32-bytes ((ps &i64-vec) (i i64) (n i64) (sb strbuf)) -> str"
+      "  (if (fx>= i n) (strbuf-to-str sb)"
+      "    (pack-u32-bytes ps (fx+ i 1) n (strbuf-push-u32! sb (i64-vec-ref ps i)))))"
+      ""
+      ";; Call-free quiet-copy loop on `f32-vec` (triggers `addss -0.0f` and eliminates `cvtss2sd`)."
+      "(def f32-quiet-bits-loop ((v &f32-vec) (i i64) (n i64) (acc i64)) -> i64"
+      "  (if (fx>= i n) acc"
+      "    (f32-quiet-bits-loop v (fx+ i 1) n (fxxor acc (f64->f32-bits (f32-vec-ref v i))))))"
+      ""
+      ";; Call-free block-param relay loop on `f32-vec` (narrows diamond `f64 -> f32` param + emits `addss -0.0f`)."
+      "(def f32-relay-bits-loop ((va &f32-vec) (vb &f32-vec) (i i64) (n i64) (acc i64)) -> i64"
+      "  (if (fx>= i n) acc"
+      "    (let ((x (if (fx= (fxand i 1) 0) (f32-vec-ref va i) (f32-vec-ref vb i))))"
+      "      (f32-relay-bits-loop va vb (fx+ i 1) n (fxxor acc (f64->f32-bits x))))))"
+      ""
+      ";; Raw unquieted bytes copy loop: exercises real unquieted sNaN `0x7f800001` in memory."
+      "(def f32-quiet-copy-loop ((raw str) (dst !f32-vec) (i i64) (n i64)) -> f32-vec"
+      "  (if (fx>= i n) dst"
+      "    (f32-quiet-copy-loop raw (f32-vec-set dst i (bytes-f32-at raw (fx* i 4))) (fx+ i 1) n)))"
+      ""
+      ";; Block-param relay loop: diamond selects between two raw `bytes-f32-at` sources -> narrows param `f64 -> f32`."
+      "(def f32-relay-copy-loop ((raw-a str) (raw-b str) (dst !f32-vec) (i i64) (n i64)) -> f32-vec"
+      "  (if (fx>= i n) dst"
+      "    (let ((v (if (fx= (fxand i 1) 0) (bytes-f32-at raw-a (fx* i 4)) (bytes-f32-at raw-b (fx* i 4)))))"
+      "      (f32-relay-copy-loop raw-a raw-b (f32-vec-set dst i v) (fx+ i 1) n))))"
+      ""
+      ";; Negative mixed-edge loop: diamond mixes `bytes-f32-at` with computed `f64` (must NOT wrongly narrow!)."
+      "(def f32-mixed-edge-loop ((raw str) (dst !f32-vec) (i i64) (n i64)) -> f32-vec"
+      "  (if (fx>= i n) dst"
+      "    (let ((v (if (fx= (fxand i 1) 0) (bytes-f32-at raw (fx* i 4)) (f64+ 1.5 (f64 i)))))"
+      "      (f32-mixed-edge-loop raw (f32-vec-set dst i v) (fx+ i 1) n))))"
+      ""
+      ";; Signed SIB disp32 folding + direct SIB `movsd` stores (negative `-3/-1` and positive `+1/+40` offsets + REX pressure)."
+      "(def sib-f64-stencil ((src &f64-vec) (dst !f64-vec) (i i64) (hi i64)) -> f64-vec"
+      "  (if (fx>= i hi) dst"
+      "    (let* ((a (f64-vec-ref src (fx- i 3))) (b (f64-vec-ref src (fx- i 1)))"
+      "           (c (f64-vec-ref src i)) (d (f64-vec-ref src (fx+ i 1)))"
+      "           (e (f64-vec-ref src (fx+ i 40))) (s0 (f64+ a b)) (s1 (f64+ c d))"
+      "           ((d1 !f64-vec) (f64-vec-set dst (fx- i 3) (f64+ s0 e)))"
+      "           ((d2 !f64-vec) (f64-vec-set d1 (fx- i 1) (f64- s1 a)))"
+      "           ((d3 !f64-vec) (f64-vec-set d2 i (f64+ s0 s1)))"
+      "           ((d4 !f64-vec) (f64-vec-set d3 (fx+ i 40) (f64+ e c))))"
+      "      (sib-f64-stencil src d4 (fx+ i 1) hi))))"
+      ""
+      ";; Signed SIB disp32 folding + direct SIB `movss` stores (negative `-2` and positive `+2/+40` offsets)."
+      "(def sib-f32-stencil ((src &f32-vec) (dst !f32-vec) (i i64) (hi i64)) -> f32-vec"
+      "  (if (fx>= i hi) dst"
+      "    (let* ((a (f32-vec-ref src (fx- i 2))) (b (f32-vec-ref src i))"
+      "           (c (f32-vec-ref src (fx+ i 2))) (e (f32-vec-ref src (fx+ i 40)))"
+      "           ((d1 !f32-vec) (f32-vec-set dst (fx- i 2) (f64+ a b)))"
+      "           ((d2 !f32-vec) (f32-vec-set d1 i (f64- b c)))"
+      "           ((d3 !f32-vec) (f32-vec-set d2 (fx+ i 40) (f64+ c e))))"
+      "      (sib-f32-stencil src d3 (fx+ i 1) hi))))"
+      ""
+      "(def- dump-f32-bits ((v &f32-vec) (i i64) (n i64) (acc (list str))) -> str"
+      "  (if (fx>= i n) (string-join (reverse acc) \",\")"
+      "    (dump-f32-bits v (fx+ i 1) n (cons (str (f64->f32-bits (f32-vec-ref v i))) acc))))"
+      ""
+      "(def- init-f64 ((v !f64-vec) (i i64) (n i64)) -> f64-vec"
+      "  (if (fx>= i n) v (init-f64 (f64-vec-set v i (f64* (f64 (fx+ i 1)) 0.25)) (fx+ i 1) n)))"
+      ""
+      "(def- init-f32 ((v !f32-vec) (i i64) (n i64)) -> f32-vec"
+      "  (if (fx>= i n) v (init-f32 (f32-vec-set v i (f64* (f64 (fx+ i 1)) 0.5)) (fx+ i 1) n)))"
+      ""
+      "(def- fill-pats ((ls (list i64)) (idx i64) (v !i64-vec)) -> i64-vec"
+      "  (if (null ls) v (fill-pats (cdr ls) (fx+ idx 1) (i64-vec-set v idx (car ls)))))"
+      ""
+      "(def- mk-pats () -> i64-vec"
+      "  (let ((xs (list 0 2147483648 1 2147483649 8388607 2155872255"
+      "                  2139095040 4286578688 1069547520 3226468352"
+      "                  2139095041 4286578689 2143289343 2143363909 4291117857 1065353216)))"
+      "    (fill-pats xs 0 (i64-vec-make (len xs) 0))))"
+      ""
+      "(def- run-all () -> str"
+      "  (let* ((pa (mk-pats))"
+      "         (n (i64-vec-len pa))"
+      "         (raw-a (pack-u32-bytes pa 0 n (strbuf-new 64)))"
+      "         (raw-b (pack-u32-bytes pa 0 n (strbuf-new 64)))"
+      "         (qc (f32-quiet-copy-loop raw-a (f32-vec-make n 0.0) 0 n))"
+      "         (rl (f32-relay-copy-loop raw-a raw-b (f32-vec-make n 0.0) 0 n))"
+      "         (mx (f32-mixed-edge-loop raw-a (f32-vec-make n 0.0) 0 n))"
+      "         (qb (f32-quiet-bits-loop qc 0 n 0))"
+      "         (rb (f32-relay-bits-loop qc rl 0 n 0))"
+      "         (s64 (init-f64 (f64-vec-make 64 0.0) 0 64))"
+      "         (d64 (sib-f64-stencil s64 (f64-vec-make 64 0.0) 4 20))"
+      "         (s32 (init-f32 (f32-vec-make 64 0.0) 0 64))"
+      "         (d32 (sib-f32-stencil s32 (f32-vec-make 64 0.0) 4 20)))"
+      "    (string-join"
+      "      (list (cat \"qc=\" (dump-f32-bits qc 0 n nil))"
+      "            (cat \"rl=\" (dump-f32-bits rl 0 n nil))"
+      "            (cat \"mx=\" (dump-f32-bits mx 0 n nil))"
+      "            (cat \"qbrb=\" (cat (str qb) (cat \",\" (str rb))))"
+      "            (cat \"d64=\" (string-join (list (str (f64->bits (f64-vec-ref d64 1)))"
+      "                                           (str (f64->bits (f64-vec-ref d64 10)))"
+      "                                           (str (f64->bits (f64-vec-ref d64 55)))) \",\"))"
+      "            (cat \"d32=\" (string-join (list (str (f64->f32-bits (f32-vec-ref d32 2)))"
+      "                                           (str (f64->f32-bits (f32-vec-ref d32 10)))"
+      "                                           (str (f64->f32-bits (f32-vec-ref d32 55)))) \",\")))"
+      "      \"\\n\")))"
+      ""
+      "(def xa-cli-main () -> i64 !io (progn (print (run-all)) 0))")
+    "\n"))
+
+;; Verify a module with an `ffi-callback` (and NO `export-c`) stamps `ffi-lib` and skips `addss -0.0f` on its internal helper.
+(def- check-cb-no-addss ((alien str) (dir str) (objd (? str))) -> i64 (!io !fs !exec)
+  (if (null objd)
+    (progn (print "[SKIP] x86-64 objdump ffi-callback no-addss gate: objdump not found") 0)
+    (let* ((cb-src (sh/path-join dir "w4j_c2_cb.aln"))
+           (cb-obj (sh/path-join dir "w4j_c2_cb.o"))
+           (_w (write-file cb-src
+                 (string-join
+                   (list
+                     "(extern-c c_reg_cb \"c_reg_cb\" ((cb c-ptr)) -> void)"
+                     "(def f32-cb-helper ((src &f32-vec) (n i64) (i i64) (acc i64)) -> i64"
+                     "  (if (fx>= i n) acc"
+                     "    (f32-cb-helper src n (fx+ i 1) (fxxor acc (f64->f32-bits (f32-vec-ref src i))))))"
+                     "(def cb-entry ((n i64)) -> i64"
+                     "  (let ((v (f32-vec-make (if (fx> n 0) n 4) 0.0)))"
+                     "    (f32-cb-helper v (f32-vec-len v) 0 0)))"
+                     "(def xa-cli-main () -> i64 (!io !ffi)"
+                     "  (progn (c_reg_cb (ffi-callback cb-entry ((n i64)) -> i64)) 0))")
+                   "\n")))
+           (cc (sys-exec (list alien "--target" "x86-64-linux" "--file" cb-src "-O2" "-g" "--out-obj" cb-obj) ""))
+           (dr (if (fx= (nth 0 cc) 0) (sys-exec (list objd "-d" cb-obj) "") (list 1 "" (nth 2 cc))))
+           (fh (extract-fn-dis (nth 1 dr) "f32-cb-helper"))
+           (lns (s/split-lines fh))
+           (n-add (count-lines-p lns addss-line-p 0))
+           (n-cvt (count-lines-p lns cvtss2sd-line-p 0)))
+      (ck (and (fx= (nth 0 cc) 0) (fx= (nth 0 dr) 0) (fx> (len fh) 0) (fx= n-add 0) (fx>= n-cvt 1))
+          "x86-64 -O2 ffi-callback-only module (no export-c) stamps ffi-lib & skips `addss -0.0f` on internal helper"
+          (cat "rc=" (cat (str (nth 0 cc)) (cat " addss=" (cat (str n-add) (cat " cvt=" (cat (str n-cvt) (cat " err=" (nth 2 cc))))))))))))
+
+;; Verify x86-64 -O2 disassembly pins: `addss` in f32 quiet-copy & relay loops, and direct SIB `movsd`/`movss` stores.
+(def- check-x64-disasm ((alien str) (src str) (dir str) (objd (? str))) -> i64 (!io !fs !exec)
+  (if (null objd)
+    (progn (print "[SKIP] x86-64 objdump Commit 2 disassembly pins: objdump not found") 0)
+    (let* ((bg (sh/path-join dir "w4j_c2_o2_g"))
+           (cg (sys-exec (list alien "--target" "x86-64-linux" "--file" src "-O2" "-g" "--bin" bg) ""))
+           (dr (if (fx= (nth 0 cg) 0) (sys-exec (list objd "-d" bg) "") (list 1 "" (nth 2 cg))))
+           (dis (nth 1 dr))
+           (f-qc (extract-fn-dis dis "f32-quiet-bits-loop"))
+           (f-rl (extract-fn-dis dis "f32-relay-bits-loop"))
+           (f-s64 (extract-fn-dis dis "sib-f64-stencil"))
+           (f-s32 (extract-fn-dis dis "sib-f32-stencil"))
+           (ln-qc (s/split-lines f-qc))
+           (ln-rl (s/split-lines f-rl))
+           (n-add-qc (count-lines-p ln-qc addss-line-p 0))
+           (n-cvt-qc (count-lines-p ln-qc cvtss2sd-line-p 0))
+           (n-add-rl (count-lines-p ln-rl addss-line-p 0))
+           (n-cvt-rl (count-lines-p ln-rl cvtss2sd-line-p 0))
+           (n-sd (count-lines-p (s/split-lines f-s64) sib-movsd-st-p 0))
+           (n-ss (count-lines-p (s/split-lines f-s32) sib-movss-st-p 0)))
+      (fx+ (ck (and (fx= (nth 0 cg) 0) (fx= (nth 0 dr) 0)
+                    (fx>= n-add-qc 1) (fx= n-cvt-qc 0) (fx>= n-add-rl 1) (fx= n-cvt-rl 0))
+               "x86-64 -O2 f32 quiet-copy & block-param relay loops emit `addss -0.0f` with 0 `cvtss2sd`"
+               (cat "qc=" (cat (str n-add-qc) (cat "/" (cat (str n-cvt-qc) (cat " rl=" (cat (str n-add-rl) (cat "/" (str n-cvt-rl)))))))))
+           (fx+ (ck (fx>= n-sd 2)
+                    "x86-64 -O2 sib-f64-stencil emits direct SIB `movsd [b+i*8+disp], xmm` stores"
+                    (cat "sib_movsd=" (str n-sd)))
+                (fx+ (ck (fx>= n-ss 2)
+                         "x86-64 -O2 sib-f32-stencil emits direct SIB `movss [b+i*4+disp], xmm` stores"
+                         (cat "sib_movss=" (str n-ss)))
+                     (check-cb-no-addss alien dir objd)))))))
+
+;; Compare one comma-separated binary32 bit-pattern list `got` against `want`:
+;; non-NaN bit patterns must match bit-for-bit; NaN bit patterns (`(u & 0x7fffffff) > 0x7f800000`) must remain quiet NaN
+;; (`(u & 0x7fc00000) == 0x7fc00000`), cleanly accounting for engine-defined Wasm NaN canonicalization.
+(def- f32-bits-list-wasm-ok-p ((gs (list str)) (ws (list str))) -> bool
+  (cond
+    ((and (null gs) (null ws)) t)
+    ((or (null gs) (null ws)) nil)
+    (t (let* ((g (car gs)) (w (car ws))
+              (ok (if (equal g w) t
+                    (let ((gu (s/parse-uint g)) (wu (s/parse-uint w)))
+                      (and (not (null gu)) (not (null wu))
+                           (fx> (fxand wu 2147483647) 2139095040)
+                           (fx> (fxand gu 2147483647) 2139095040)
+                           (fx= (fxand gu 2143289344) 2143289344))))))
+         (if ok (f32-bits-list-wasm-ok-p (cdr gs) (cdr ws)) nil)))))
+
+;; Extract value after `pfx` from line list `ls`, or "".
+(def- find-kv-line ((ls (list str)) (pfx str)) -> str
+  (cond
+    ((null ls) "")
+    ((s/starts-with (car ls) pfx) (sub (car ls) (len pfx) (len (car ls))))
+    (t (find-kv-line (cdr ls) pfx))))
+
+;; Verify Wasm32 runtime output `got` matches `want`: exact equality on `d64`/`d32`, and exact bit equality on all
+;; non-NaN entries + quiet-NaN check on NaN entries of `qc`/`rl`/`mx`.
+(def- wasm-output-ok-p ((got str) (want str)) -> bool
+  (let* ((gl (s/split-lines got)) (wl (s/split-lines want))
+         (gd64 (find-kv-line gl "d64=")) (wd64 (find-kv-line wl "d64="))
+         (gd32 (find-kv-line gl "d32=")) (wd32 (find-kv-line wl "d32="))
+         (gqc (find-kv-line gl "qc=")) (wqc (find-kv-line wl "qc="))
+         (grl (find-kv-line gl "rl=")) (wrl (find-kv-line wl "rl="))
+         (gmx (find-kv-line gl "mx=")) (wmx (find-kv-line wl "mx=")))
+    (and (fx> (len gd64) 0) (equal gd64 wd64)
+         (fx> (len gd32) 0) (equal gd32 wd32)
+         (fx> (len gqc) 0) (f32-bits-list-wasm-ok-p (s/split-str gqc ",") (s/split-str wqc ","))
+         (fx> (len grl) 0) (f32-bits-list-wasm-ok-p (s/split-str grl ",") (s/split-str wrl ","))
+         (fx> (len gmx) 0) (f32-bits-list-wasm-ok-p (s/split-str gmx ",") (s/split-str wmx ",")))))
+
+;; Run cross-target checks (AArch64 build + qemu-aarch64, Wasm32 build + live Node exec, and `alien-ir-verify`).
+(def- check-cross-targets ((alien str) (irv str) (src str) (dir str) (want str)) -> i64 (!io !fs !exec)
+  (let* ((a64-b (sh/path-join dir "w4j_c2_a64"))
+         (a64-c (sys-exec (list alien "--target" "aarch64-linux" "--file" src "-O2" "--bin" a64-b) ""))
+         (qemu (find-tool "QEMU_AARCH64" "qemu-aarch64"))
+         (a64-r (if (and (fx= (nth 0 a64-c) 0) (not (null qemu))) (sys-exec (list qemu a64-b) "") nil))
+         (w32-src (sh/path-join dir "w4j_c2_wasm.aln"))
+         (_ws (write-file w32-src (cat (fixture-src) "\n(xa-cli-main)\n")))
+         (w32-o (sh/path-join dir "w4j_c2.wasm"))
+         (w32-c (sys-exec (list alien "--target" "wasm32-unknown-unknown" "--wasm-no-eh" "--wasm-no-tail-call"
+                                "--file" w32-src "-O2" "--out-obj" w32-o) ""))
+         (node (find-tool "NODE" "node"))
+         (w32-js (sh/path-join dir "w4j_c2_run.cjs"))
+         (_wj (write-file w32-js
+                (cat "const fs=require('node:fs');\n"
+                     "const {exports:e}=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2])),{});\n"
+                     "if(Number(e.main())!==0) throw Error('wasm main failed');\n"
+                     "fs.writeSync(1,new Uint8Array(e.memory.buffer,e.alien_out_ptr(),e.alien_out_len()));\n")))
+         (w32-r (if (and (fx= (nth 0 w32-c) 0) (not (null node))) (sys-exec (list node w32-js w32-o) "") nil))
+         (irv-r (if (sh/file-p irv) (sys-exec (list irv "--file" src) "") nil)))
+    (fx+ (ck (fx= (nth 0 a64-c) 0) "AArch64 -O2 compile succeeded" (nth 2 a64-c))
+         (fx+ (if (null a64-r)
+                (progn (print "[SKIP] AArch64 runtime parity: qemu-aarch64 not found") 0)
+                (ck (and (fx= (nth 0 a64-r) 0) (equal (s/trim (nth 1 a64-r)) want))
+                    "AArch64 -O2 runtime output matches x86-64 & eval" (nth 1 a64-r)))
+              (fx+ (ck (fx= (nth 0 w32-c) 0) "Wasm32 -O2 compile succeeded" (nth 2 w32-c))
+                   (fx+ (if (null w32-r)
+                          (progn (print "[SKIP] Wasm32 live Node runtime parity: node not found") 0)
+                          (ck (and (fx= (nth 0 w32-r) 0) (wasm-output-ok-p (s/trim (nth 1 w32-r)) want))
+                              "Wasm32 -O2 live Node execution matches non-NaN bits, quiet NaNs, and d64/d32 stencils"
+                              (cat (nth 1 w32-r) (nth 2 w32-r))))
+                        (if (null irv-r)
+                          (progn (print "[SKIP] alien-ir-verify: binary not found") 0)
+                          (ck (fx= (nth 0 irv-r) 0) "alien-ir-verify -O1/-O2 on Wave-4J Commit 2 fixture"
+                              (cat (nth 1 irv-r) (nth 2 irv-r))))))))))
+
+;; Entry point: verify -O1 == -O2 == eval == AArch64 across all IEEE f32 & SIB edge cases + disasm + ir-verify.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
+  (let* ((alien (env-or "ALIEN" "./build/alien"))
+         (evalb (env-or "ALIEN_EVAL" "./build/alien-eval"))
+         (irv (env-or "ALIEN_IR_VERIFY" "./build/alien-ir-verify"))
+         (objd (find-tool "OBJDUMP" "objdump"))
+         (dir (sh/mktemp-dir "w4j_c2"))
+         (src (sh/path-join dir "w4j_c2_fixture.aln"))
+         (_w (write-file src (fixture-src)))
+         (b1 (sh/path-join dir "w4j_c2_o1"))
+         (b2 (sh/path-join dir "w4j_c2_o2"))
+         (c1 (sys-exec (list alien "--file" src "-O1" "--bin" b1) ""))
+         (c2 (sys-exec (list alien "--file" src "-O2" "--bin" b2) ""))
+         (r1 (if (fx= (nth 0 c1) 0) (sys-exec (list b1) "") (list 1 "" (nth 2 c1))))
+         (r2 (if (fx= (nth 0 c2) 0) (sys-exec (list b2) "") (list 1 "" (nth 2 c2))))
+         (re (if (sh/file-p evalb) (sys-exec (list evalb "--eval-file" src "--call" "run-all" "--raw") "") nil))
+         (o1 (s/trim (nth 1 r1)))
+         (o2 (s/trim (nth 1 r2)))
+         ;; Expected quieted f32 bits: +0.0=0, -0.0=2147483648, subnormals preserved, +/-Inf preserved,
+         ;; sNaNs 0x7f800001 -> 0x7fc00001 (2143289345), 0xff800001 -> 0xffc00001 (4290772993),
+         ;; 0x7fbfffff -> 0x7fffffff (2147483647), qNaN payloads 2143363909 / 4291117857 preserved!
+         (want-qc "qc=0,2147483648,1,2147483649,8388607,2155872255,2139095040,4286578688,1069547520,3226468352,2143289345,4290772993,2147483647,2143363909,4291117857,1065353216")
+         (want-rl "rl=0,2147483648,1,2147483649,8388607,2155872255,2139095040,4286578688,1069547520,3226468352,2143289345,4290772993,2147483647,2143363909,4291117857,1065353216")
+         (f0 (fx+ (ck (and (fx= (nth 0 c1) 0) (fx= (nth 0 r1) 0) (fx= (nth 0 c2) 0) (fx= (nth 0 r2) 0)
+                           (equal o1 o2) (s/contains o2 want-qc) (s/contains o2 want-rl))
+                      "x86-64 -O1 == -O2 exact IEEE-754 sNaN/qNaN/-0/+0/subnormal & signed SIB stencil parity"
+                      (cat "O1=" (cat o1 (cat " | O2=" o2))))
+                  (fx+ (if (null re) 0
+                         (ck (and (fx= (nth 0 re) 0) (equal (s/trim (nth 1 re)) o2))
+                             "alien-eval matches x86-64 -O2" (cat (nth 1 re) (nth 2 re))))
+                       (fx+ (check-x64-disasm alien src dir objd)
+                            (check-cross-targets alien irv src dir o2)))))
+         (_rm (sh/rm-rf dir)))
+    (if (fx= f0 0) (progn (print "w4j_sib_f32_quiet_parity_test: ALL PASSED") 0) 1)))

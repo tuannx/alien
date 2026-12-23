@@ -4,7 +4,7 @@
 (def xa-be-x64-emit-loadx (dst-xloc args dty loc-map vmap fr data-map st)
   (xa-be-x64-emit-loadx-ex dst-xloc args dty nil loc-map vmap fr data-map st))
 
-;; Lower indexed l.storex using direct x86-64 SIB stores (scales 1/4/8) when legal, else clean address calc.
+;; Lower indexed l.storex using direct x86-64 SIB stores (scales 1/2/4/8, including scalar f32/f64 movss/movsd) when legal, else clean address calc.
 (def xa-be-x64-emit-storex (args valtbl loc-map vmap fr data-map st)
   (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
          (rem (if has-ty (cdr args) args))
@@ -19,6 +19,7 @@
          (v-var-p (eq (xa-air-v-op-tag op-val) 'var))
          (v-xloc (if v-var-p (xa-be-x64-vreg-loc (xa-air-v-op-arg1 op-val) loc-map vmap fr) nil))
          (vg (if v-var-p (xa-be-x64-op-gpr-id v-xloc) -1))
+         (vx (if v-var-p (xa-be-x64-op-xmm-id v-xloc) -1))
          (bg (if (eq (xa-air-v-op-tag op-base) 'var)
                (xa-be-x64-op-gpr-id (xa-be-x64-vreg-loc (xa-air-v-op-arg1 op-base) loc-map vmap fr))
                -1))
@@ -52,7 +53,7 @@
             (xa-be-x64-load-op-gpr op-base 11 loc-map vmap fr nil data-map)
             (xa-be-x64-emit (if (fx= disp-val 0) (list sib-op 11 ig vg) (list sib-op 11 ig vg disp-val)))))
          (sib-load-both
-          (let* ((areg (xa-be-x64-pick-gpr-temp (list vg))) (tmp0 (xa-be-x64-fr-tmp0 fr)))
+          (let* ((areg (xa-be-x64-pick-gpr-temp-fr (list vg) fr)) (tmp0 (xa-be-x64-fr-tmp0 fr)))
             (->> st
               (xa-be-x64-emit (list 3 5 tmp0 areg))
               (xa-be-x64-load-op-gpr op-base areg loc-map vmap fr nil data-map)
@@ -65,6 +66,20 @@
           (->> st
             (xa-be-x64-load-op-gpr op-val 11 loc-map vmap fr nil data-map)
             (xa-be-x64-emit (if (fx= disp-val 0) (list sib-op bg ig 11) (list sib-op bg ig 11 disp-val)))))))
+      ;; Direct SSE SIB movsd/movss store (op 211 kind 9/10): one instruction [b+i*sc+d], xmm with zero address lea.
+      ((and (or (equal mty "f64") (equal mty "f32")) (fx>= vx 0) (not (null disp-val))
+            (or (fx= sc-val 1) (fx= sc-val 2) (fx= sc-val 4) (fx= sc-val 8))
+            (or sib-both (and (fx>= bg 0) (not (fx= bg 11)) (fx< ig 0))
+                (and (fx< bg 0) (fx>= ig 0) (not (fx= ig 11)) (not (fx= ig 4)))))
+       (let ((sl (cond ((fx= sc-val 1) 0) ((fx= sc-val 2) 1) ((fx= sc-val 4) 2) (t 3)))
+             (vk (if (equal mty "f64") 9 10)))
+         (cond
+           (sib-both (xa-be-x64-emit (list 211 bg ig vx disp-val sl vk) st))
+           ((fx>= bg 0)
+            (->> st (xa-be-x64-load-op-gpr op-idx 11 loc-map vmap fr nil data-map)
+              (xa-be-x64-emit (list 211 bg 11 vx disp-val sl vk))))
+           (t (->> st (xa-be-x64-load-op-gpr op-base 11 loc-map vmap fr nil data-map)
+                (xa-be-x64-emit (list 211 11 ig vx disp-val sl vk)))))))
       ((and (or (equal mty "f64") (equal mty "f32")) v-var-p (fx< vg 0) sib-both
             (not (null disp-val)) (xa-be-x64-lea-scale-p sc-val))
        (xa-be-x64-store-to-mem mty 11 disp-val op-val nil loc-map vmap fr data-map
@@ -80,7 +95,7 @@
        (xa-be-x64-store-to-mem mty 11 disp-val op-val nil loc-map vmap fr data-map
          (xa-be-x64-emit-lea-scaled bg ig sc-val st)))
       (t
-       (let* ((areg (xa-be-x64-pick-gpr-temp (if (fx>= vg 0) (list vg) nil)))
+       (let* ((areg (xa-be-x64-pick-gpr-temp-fr (if (fx>= vg 0) (list vg) nil) fr))
               (tmp0 (xa-be-x64-fr-tmp0 fr)))
          (->> st
            (xa-be-x64-emit (list 3 5 tmp0 areg))
@@ -209,10 +224,11 @@
 ;; (the RA save plan at `ipos`) are stored before its argument setup and reloaded after its results are received.
 (def xa-be-x64-lower-inst-op-c (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
   (let* ((saves (xa-be-x64-csp-saves ctx ipos))
+         (cargs (xa-be-x64-pa-call-args ctx ipos opstr args))
          (st0 (if (null saves) st (xa-be-x64-emit-csp-saves-in nil saves fr st)))
          (st-call (if (and (or (equal opstr "call") (equal opstr "call.u")) (not (null (xa-air-int-abi-attr ins))))
-                    (xa-be-x64-lower-abi-call ins ctx st0 args dsts data-map loc-map vmap fr valtbl)
-                    (xa-be-x64-lower-call-op ins air-fn ctx st0 opstr args dsts data-map loc-map vmap fr valtbl)))
+                    (xa-be-x64-lower-abi-call ins ctx st0 cargs dsts data-map loc-map vmap fr valtbl)
+                    (xa-be-x64-lower-call-op ins air-fn ctx st0 opstr cargs dsts data-map loc-map vmap fr valtbl)))
          (st1 (if (null saves) st-call (xa-be-x64-emit-csp-restores-in nil saves fr st-call)))
          (cdm (if (fx> (vec-len ctx) 19) (at ctx 19) nil))
          (slocs (if (null cdm) nil (get cdm ipos))))
@@ -2002,14 +2018,6 @@
                         (xa-be-x64-emit (list 71 70056 11))
                         (xa-be-x64-emit (list 11 4 16)))))
             (xa-be-x64-emit-recv-c-ret dsts loc-map vmap fr st4)))))))
-
-;; `l.fmin` / `l.fmax` (exact `(a < b) ? a : b` / `(a > b) ? a : b`, the branchless f64 select the AIR-L pass
-;; xa-air-opt-l-fminmax-fn fuses) as scalar `minsd` / `maxsd` (MIR 184 / 185) with `a` in the destination: SSE2
-;; returns the second operand on NaN and on equal (signed-zero) operands, which is that select bit-for-bit. Not
-;; commutative, so a `b` living in the destination register goes through a temp (xa-be-x64-emit-xmm-binop-ex).
-(def xa-be-x64-emit-fminmax (opstr d0-xloc args loc-map vmap fr data-map st)
-  (xa-be-x64-emit-xmm-binop-ex (if (equal opstr "l.fmin") 184 185) d0-xloc (nth 0 args) (nth 1 args)
-    loc-map vmap fr data-map st "f64" nil nil))
 
 ;; ============================================================================
 ;; Strided Byte-Store Loop Pointer-IV Strength Reduction (`xa-be-x64-lsr-strided-store`)

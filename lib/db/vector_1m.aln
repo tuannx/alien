@@ -128,6 +128,7 @@
     (f64-vec-make (if (or (fx< n 0) (fx> n 33554432)) 0 n) 0.0))
 
   ;; Fill reusable augmented query form dst in-place for vector q under metric mc.
+  ;; @opt-hot
   (def- qform-loop ((q f32-vec) (dim i64) (rw i64) (ns f64) (mds f64) (i i64) (dst !f32-vec)) -> !f32-vec
     (cond
       ((fx>= i rw) dst)
@@ -183,34 +184,32 @@
       (init-crows tr dim rw (fx- c 1)
         (cons (row-bytes 0 (vec-ref tr (fxmod (fx* c 7919) (len tr))) dim rw) acc))))
 
-  ;; Assign all vectors in vs[i..m-1] to nearest centroid, writing out[i].
-  (def- assign-vec-loop ((s !f64-vec) (cents f32-vec) (nl i64) (dim i64) (rw i64) (vs (vec f32-vec))
+  ;; Assign all vectors in vs[i..m-1] to nearest centroid, writing out[i] and reusing qf.
+  (def- assign-vec-loop ((s !f64-vec) (qf !f32-vec) (cents f32-vec) (nl i64) (dim i64) (rw i64) (vs (vec f32-vec))
                          (i i64) (m i64) (ei i32-vec) (eu u8-vec) (out !i32-vec)) -> i32-vec
     (if (fx>= i m) out
-      (let* ((qf (compact-qform-vec 0 (vec-ref vs i) dim rw))
+      (let* (((qf1 !f32-vec) (qform-loop (vec-ref vs i) dim rw 1.0 -2.0 0 qf))
              (bo (fx+ nl 4))
-             ((s1 !f64-vec) (f32-vec-dot-rows qf cents rw rw 0 nl s))
+             ((s1 !f64-vec) (f32-vec-dot-rows qf1 cents rw rw 0 nl s))
              ((s2 !f64-vec) (f64-beam-merge (f64-beam-reset s1 bo 1 0) 0 ei 0 nl bo eu))
              (cid (_cu/imax 0 (_cu/imin (fx- nl 1) (f64->int (f64-vec-ref s2 (fx+ bo 5)))))))
-        (assign-vec-loop s2 cents nl dim rw vs (fx+ i 1) m ei eu (i32-vec-set out i cid)))))
+        (assign-vec-loop s2 qf1 cents nl dim rw vs (fx+ i 1) m ei eu (i32-vec-set out i cid)))))
 
   ;; Add vector v into sums[c*dim .. (c+1)*dim).
+  ;; @opt-hot
   (def- acc-vec ((sums !f64-vec) (v f32-vec) (off i64) (dim i64) (d i64)) -> !f64-vec
     (if (fx>= d dim) sums
       (let* ((o (fx+ off d))
              (cur (f64-vec-ref sums o)))
         (acc-vec (f64-vec-set sums o (f64+ cur (f32-vec-ref v d))) v off dim (fx+ d 1)))))
 
-  ;; Accumulate sums and counts for training sample tr using assignments asg.
-  (def- km-acc ((sums !f64-vec) (cnt !i64-vec) (tr (vec f32-vec)) (asg i32-vec) (dim i64) (i i64))
-      -> (pair f64-vec i64-vec)
-    (if (fx>= i (len tr)) (cons sums cnt)
-      (let* ((c (i32-vec-ref asg i))
-             (oldc (i64-vec-ref cnt c)))
-        (km-acc (acc-vec sums (vec-ref tr i) (fx* c dim) dim 0)
-          (i64-vec-set cnt c (fx+ oldc 1)) tr asg dim (fx+ i 1)))))
+  ;; Accumulate cluster sums for training sample tr using assignments asg.
+  (def- km-acc-sums ((sums !f64-vec) (tr (vec f32-vec)) (asg i32-vec) (dim i64) (i i64)) -> f64-vec
+    (if (fx>= i (len tr)) sums
+      (km-acc-sums (acc-vec sums (vec-ref tr i) (fx* (i32-vec-ref asg i) dim) dim 0) tr asg dim (fx+ i 1))))
 
   ;; Scale sums[off..off+dim) by inv into an f32-vec.
+  ;; @opt-hot
   (def- mean-of ((sums f64-vec) (off i64) (dim i64) (inv f64) (d i64) (acc !f32-vec)) -> f32-vec
     (if (fx>= d dim) acc
       (mean-of sums off dim inv (fx+ d 1) (f32-vec-set acc d (f64* inv (f64-vec-ref sums (fx+ off d)))))))
@@ -225,13 +224,20 @@
                     (mean-of sums (fx* c dim) dim (f64/ 1.0 (f64 n)) 0 (f32-vec-make dim 0.0)))))
         (mean-rows old sums cnt dim rw (fx- c 1) (cons (row-bytes 0 row dim rw) acc)))))
 
+  ;; Validate query-form width once and assign all vectors in vs[0..m-1] to nearest centroid.
+  (def- assign-vecs ((cents f32-vec) (nl i64) (dim i64) (rw i64) (vs (vec f32-vec))) -> i32-vec
+    (let* ((m (len vs))
+           ((qf !f32-vec) (f32-vec-make (if (or (fx< dim 0) (fx< rw (fx+ dim 1)) (fx> rw 33554432)) 0 rw) 0.0)))
+      (assign-vec-loop (compact-f64-zeros (fx+ nl 16)) qf cents nl dim rw vs 0 m
+        (i32-vec-make 0 0) (u8-vec-make 0 0) (i32-vec-make m 0))))
+
   ;; Lloyd iterations over training sample tr for nl coarse centroids.
   (def- km-lloyd ((cents f32-vec) (tr (vec f32-vec)) (nl i64) (dim i64) (rw i64) (iters i64)) -> f32-vec
     (if (fx<= iters 0) cents
-      (let* ((asg (assign-vec-loop (compact-f64-zeros (fx+ nl 16)) cents nl dim rw tr 0 (len tr)
-                    (i32-vec-make 0 0) (u8-vec-make 0 0) (i32-vec-make (len tr) 0)))
-             (sc (km-acc (compact-f64-zeros (fx* nl dim)) (i64-vec-make nl 0) tr asg dim 0))
-             (rows (mean-rows cents (car sc) (cdr sc) dim rw (fx- nl 1) nil)))
+      (let* ((asg (assign-vecs cents nl dim rw tr))
+             (cnt (count-lists asg 0 (len tr) (i64-vec-make nl 0)))
+             (sums (km-acc-sums (compact-f64-zeros (fx* nl dim)) tr asg dim 0))
+             (rows (mean-rows cents sums cnt dim rw (fx- nl 1) nil)))
         (km-lloyd (bytes-to-f32-vec (bytes-concat rows) 0 (fx* nl rw)) tr nl dim rw (fx- iters 1)))))
 
   ;; Train nl coarse centroids on sample tr (up to 10 Lloyd rounds).
@@ -240,21 +246,20 @@
       (let* ((init (bytes-to-f32-vec (bytes-concat (init-crows tr dim rw (fx- nl 1) nil)) 0 (fx* nl rw))))
         (if (fx<= nl 1) (km-lloyd init tr 1 dim rw 1) (km-lloyd init tr nl dim rw 10)))))
 
-  ;; Update per-dimension min/max arrays with vector v.
-  (def- sq-minmax-vec ((v f32-vec) (dim i64) (d i64) (lo !f32-vec) (hi !f32-vec)) -> (pair f32-vec f32-vec)
-    (if (fx>= d dim) (cons lo hi)
+  ;; Update per-dimension min (is-max=nil) or max (is-max=t) array dst in-place with vector v.
+  ;; @opt-hot
+  (def- sq-extrema-vec ((v f32-vec) (dim i64) (d i64) (is-max bool) (dst !f32-vec)) -> !f32-vec
+    (if (fx>= d dim) dst
       (let* ((x (f32-vec-ref v d))
-             (l (f32-vec-ref lo d))
-             (h (f32-vec-ref hi d)))
-        (sq-minmax-vec v dim (fx+ d 1)
-          (if (f64< x l) (f32-vec-set lo d x) lo)
-          (if (f64> x h) (f32-vec-set hi d x) hi)))))
+             (cur (f32-vec-ref dst d)))
+        (sq-extrema-vec v dim (fx+ d 1) is-max
+          (if (if is-max (f64> x cur) (f64< x cur)) (f32-vec-set dst d x) dst)))))
 
-  ;; Compute per-dimension (lo . hi) for SQ8 quantization from sample tr.
-  (def- sq-bounds-loop ((tr (vec f32-vec)) (dim i64) (i i64) (lo f32-vec) (hi f32-vec)) -> (pair f32-vec f32-vec)
+  ;; Compute per-dimension (lo . hi) for SQ8 quantization from sample tr in-place.
+  (def- sq-bounds-loop ((tr (vec f32-vec)) (dim i64) (i i64) (lo !f32-vec) (hi !f32-vec)) -> (pair f32-vec f32-vec)
     (if (fx>= i (len tr)) (cons lo hi)
-      (let* ((pr (sq-minmax-vec (vec-ref tr i) dim 0 (f32-vec-scale lo 1.0) (f32-vec-scale hi 1.0))))
-        (sq-bounds-loop tr dim (fx+ i 1) (car pr) (cdr pr)))))
+      (let* ((v (vec-ref tr i)))
+        (sq-bounds-loop tr dim (fx+ i 1) (sq-extrema-vec v dim 0 nil lo) (sq-extrema-vec v dim 0 t hi)))))
 
   ;; Convert (lo . hi) into (lo . step) where step[d] = max((hi[d]-lo[d])/255, 1e-6).
   (def- sq-steps ((lo f32-vec) (hi f32-vec) (dim i64) (d i64) (dst !f32-vec)) -> f32-vec
@@ -263,30 +268,36 @@
              (st (if (f64> span 1.0e-5) (f64/ span 255.0) 1.0e-6)))
         (sq-steps lo hi dim (fx+ d 1) (f32-vec-set dst d st)))))
 
-  ;; Train per-dim SQ8 bounds (lo . step) from sample tr.
+  ;; Train per-dim SQ8 bounds (lo . step) from sample tr (preserves singleton row verbatim).
   (def compact-train-sq8 ((tr (vec f32-vec)) (dim i64)) -> (pair f32-vec f32-vec)
-    (if (fx= (len tr) 0) (cons (f32-vec-make dim 0.0) (f32-vec-make dim 1.0))
-      (let* ((v0 (vec-ref tr 0))
-             (lh (sq-bounds-loop tr dim 1 v0 v0)))
-        (cons (car lh) (sq-steps (car lh) (cdr lh) dim 0 (f32-vec-make dim 1.0))))))
+    (let ((n (len tr)))
+      (if (fx= n 0) (cons (f32-vec-make dim 0.0) (f32-vec-make dim 1.0))
+        (let* ((v0 (vec-ref tr 0))
+               (lh (if (fx= n 1) (cons v0 v0)
+                     (sq-bounds-loop tr dim 1 (f32-vec-scale v0 1.0) (f32-vec-scale v0 1.0)))))
+          (cons (car lh) (sq-steps (car lh) (cdr lh) dim 0 (f32-vec-make dim 1.0)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. BQ1, SQ2, and SQ8 encoding into affine code slabs
   ;; ---------------------------------------------------------------------------
 
-  ;; Byte j of BQ1 residual code of v against centroid at coff in cents.
-  (def- bq1-byte-at ((v f32-vec) (cents f32-vec) (coff i64) (dim i64) (j i64) (b i64) (acc i64)) -> i64
-    (let* ((d (fx+ (fx* 8 j) b)))
-      (if (or (fx>= b 8) (fx>= d dim)) acc
-        (bq1-byte-at v cents coff dim j (fx+ b 1)
-          (if (f64> (f32-vec-ref v d) (f32-vec-ref cents (fx+ coff d))) (fxor acc (fxshl 1 b)) acc)))))
+  ;; Byte j of BQ1 residual code of v against centroid at coff in cents (d starts at 8*j, end = min(dim, 8*j+8)).
+  ;; @opt-hot
+  (def- bq1-byte-at ((v f32-vec) (cents f32-vec) (coff i64) (d i64) (end i64) (acc i64)) -> i64
+    (if (fx>= d end) acc
+      (bq1-byte-at v cents coff (fx+ d 1) end
+        (if (f64> (f32-vec-ref v d) (f32-vec-ref cents (fx+ coff d)))
+          (fxor acc (fxshl 1 (fxand d 7))) acc))))
 
   ;; Write nb BQ1 code bytes of v against centroid at coff into out at byte offset off.
+  ;; @opt-hot
   (def compact-bq1-encode-at ((v f32-vec) (cents f32-vec) (coff i64) (dim i64) (nb i64) (j i64) (off i64)
                               (out !u8-vec)) -> !u8-vec
     (if (fx>= j nb) out
-      (compact-bq1-encode-at v cents coff dim nb (fx+ j 1) off
-        (u8-vec-set out (fx+ off j) (bq1-byte-at v cents coff dim j 0 0)))))
+      (let* ((base (fxshl j 3))
+             (end (_cu/imin dim (fx+ base 8))))
+        (compact-bq1-encode-at v cents coff dim nb (fx+ j 1) off
+          (u8-vec-set out (fx+ off j) (bq1-byte-at v cents coff base end 0))))))
 
   ;; Element-wise vector subtraction a - b.
   (def compact-vec-sub ((a f32-vec) (b f32-vec)) -> f32-vec
@@ -304,6 +315,7 @@
         (cons (compact-vec-sub (vec-ref tr i) (compact-cent-vec cents (i32-vec-ref asg i) dim rw)) acc))))
 
   ;; Accumulate per-dim sum of |r[d]| into acc[0..dim).
+  ;; @opt-hot
   (def- acc-abs ((v f32-vec) (dim i64) (d i64) (acc !f64-vec)) -> !f64-vec
     (if (fx>= d dim) acc
       (let* ((x (f32-vec-ref v d))
@@ -330,9 +342,7 @@
   ;; Train robust per-dim residual SQ2 bounds (lo . step) via L1 mean-absolute-deviation (immune to outliers).
   (def compact-train-sq2 ((tr (vec f32-vec)) (cents f32-vec) (nl i64) (dim i64) (rw i64)) -> (pair f32-vec f32-vec)
     (if (fx= (len tr) 0) (cons (f32-vec-make dim 0.0) (f32-vec-make dim 1.0))
-      (let* ((asg (if (fx<= nl 1) (i32-vec-make (len tr) 0)
-                    (assign-vec-loop (compact-f64-zeros (fx+ nl 16)) cents nl dim rw tr 0 (len tr)
-                      (i32-vec-make 0 0) (u8-vec-make 0 0) (i32-vec-make (len tr) 0))))
+      (let* ((asg (if (fx<= nl 1) (i32-vec-make (len tr) 0) (assign-vecs cents nl dim rw tr)))
              (rtr (res-vecs tr asg cents dim rw (fx- (len tr) 1) nil))
              (sabs (sum-abs-loop rtr dim 0 (compact-f64-zeros dim))))
         (sq2-mad-bounds sabs (f64/ 1.0 (f64 (len rtr))) dim 0 (f32-vec-make dim 0.0) (f32-vec-make dim 1.0)))))
@@ -360,6 +370,7 @@
           (t (f64->int q))))))
 
   ;; Write ceil(dim/4) packed 2-bit residual SQ2 bytes (4 dims/byte) of residual r into out at off.
+  ;; @opt-hot
   (def compact-sq2-encode-at ((r f32-vec) (lo f32-vec) (st f32-vec) (dim i64) (nb i64) (j i64) (off i64)
                               (out !u8-vec)) -> !u8-vec
     (if (fx>= j nb) out
@@ -373,6 +384,7 @@
         (compact-sq2-encode-at r lo st dim nb (fx+ j 1) off (u8-vec-set out (fx+ off j) b)))))
 
   ;; Write dim SQ8 bytes of slab[voff..voff+dim) directly into out at byte offset off (zero allocations).
+  ;; @opt-hot
   (def compact-sq8-encode-slab ((slab f32-vec) (voff i64) (lo f32-vec) (step f32-vec) (dim i64) (d i64) (off i64)
                                 (out !u8-vec)) -> !u8-vec
     (if (fx>= d dim) out
@@ -385,13 +397,14 @@
     (compact-sq8-encode-slab v 0 lo step dim d off out))
 
   ;; Count list sizes from i32-vec assignments.
+  ;; @opt-hot
   (def- count-lists ((asg i32-vec) (i i64) (n i64) (cnt !i64-vec)) -> i64-vec
     (if (fx>= i n) cnt
-      (let* ((c (i32-vec-ref asg i))
-             (old (i64-vec-ref cnt c)))
-        (count-lists asg (fx+ i 1) n (i64-vec-set cnt c (fx+ old 1))))))
+      (let* ((c (i32-vec-ref asg i)))
+        (count-lists asg (fx+ i 1) n (i64-vec-set cnt c (fx+ (i64-vec-ref cnt c) 1))))))
 
   ;; Exclusive prefix sums of list counts plus total n.
+  ;; @opt-hot
   (def compact-prefix-offs ((cnt i64-vec) (c i64) (acc i64) (offs !i64-vec)) -> i64-vec
     (if (fx>= c (i64-vec-len cnt)) (i64-vec-set offs c acc)
       (compact-prefix-offs cnt (fx+ c 1) (fx+ acc (i64-vec-ref cnt c)) (i64-vec-set offs c acc))))
@@ -409,16 +422,25 @@
   (def- prep-all ((mc i64) (vs (vec f32-vec)) (i i64) (acc (list f32-vec))) -> (vec f32-vec)
     (if (fx< i 0) (apply vec acc) (prep-all mc vs (fx- i 1) (cons (compact-prep mc (vec-ref vs i)) acc))))
 
-  ;; Result of pass-2 placement: IVF-ordered external ids, disk row indices, and quantized codes.
-  (struct Placed (ids i64-vec) (rows i32-vec) (codes u8-vec))
-
-  ;; Encode in-memory vectors vs[i..n-1] directly into IVF-ordered codes, ids, disk-rows.
-  (def- build-place-loop ((vs (vec f32-vec)) (asg i32-vec) (in-ids i64-vec) (mode-c i64) (cents f32-vec)
-                          (sq-lo f32-vec) (sq-step f32-vec) (dim i64) (cb i64) (rw i64) (i i64) (n i64)
-                          (cur !i64-vec) (out-ids !i64-vec) (out-rows !i32-vec) (codes !u8-vec)) -> Placed
-    (if (fx>= i n) (make-placed out-ids out-rows codes)
+  ;; Place IVF-ordered external ids and disk row indices using list cursors cur[c].
+  ;; @opt-hot
+  (def- place-meta-loop ((asg i32-vec) (in-ids i64-vec) (i i64) (n i64)
+                         (cur !i64-vec) (out-ids !i64-vec) (out-rows !i32-vec)) -> (pair i64-vec i32-vec)
+    (if (fx>= i n) (cons out-ids out-rows)
       (let* ((c (i32-vec-ref asg i))
-             (p (i64-vec-ref cur c))
+             (p (fx+ (i64-vec-ref cur c) 0)))
+        (place-meta-loop asg in-ids (fx+ i 1) n
+          (i64-vec-set cur c (fx+ p 1))
+          (i64-vec-set out-ids p (i64-vec-ref in-ids i))
+          (i32-vec-set out-rows p i)))))
+
+  ;; Encode IVF-ordered vectors vs[rows[p]] sequentially into quantized code slab codes[0..n*cb).
+  (def- encode-codes-loop ((vs (vec f32-vec)) (asg i32-vec) (rows i32-vec) (mode-c i64) (cents f32-vec)
+                           (sq-lo f32-vec) (sq-step f32-vec) (dim i64) (cb i64) (rw i64) (p i64) (n i64)
+                           (codes !u8-vec)) -> u8-vec
+    (if (fx>= p n) codes
+      (let* ((i (i32-vec-ref rows p))
+             (c (i32-vec-ref asg i))
              (v (vec-ref vs i))
              ((codes1 !u8-vec)
               (cond
@@ -426,11 +448,7 @@
                 ((fx= mode-c 1) (compact-sq8-encode-at v sq-lo sq-step dim 0 (fx* p cb) codes))
                 (t (compact-sq2-encode-at (compact-vec-sub v (compact-cent-vec cents c dim rw))
                      sq-lo sq-step dim cb 0 (fx* p cb) codes)))))
-        (build-place-loop vs asg in-ids mode-c cents sq-lo sq-step dim cb rw (fx+ i 1) n
-          (i64-vec-set cur c (fx+ p 1))
-          (i64-vec-set out-ids p (i64-vec-ref in-ids i))
-          (i32-vec-set out-rows p i)
-          codes1))))
+        (encode-codes-loop vs asg rows mode-c cents sq-lo sq-step dim cb rw (fx+ p 1) n codes1))))
 
   ;; Build a CompactVecIndex in memory (100% pure): fails closed with DbErrRange on invalid dim, params, vector
   ;; lengths, or non-empty ids with (len ids) != (len data). Empty ids defaults to 0..n-1; external IDs should be unique.
@@ -468,16 +486,16 @@
                             (or (not (finite-vec-p (car sqp)))
                                 (not (pos-finite-f32-p (cdr sqp) 0 dim)))))
                  (res/Err (dbt/DbErrRange "compact-build: non-finite trained centroids or quantizer bounds"))
-                 (let* ((asg (if (fx= nl 1) (i32-vec-make n 0)
-                               (assign-vec-loop (compact-f64-zeros (fx+ nl 16)) cents nl dim rw vs 0 n
-                                 (i32-vec-make 0 0) (u8-vec-make 0 0) (i32-vec-make n 0))))
+                 (let* ((asg (if (fx= nl 1) (i32-vec-make n 0) (assign-vecs cents nl dim rw vs)))
                         (offs (compact-prefix-offs (count-lists asg 0 n (i64-vec-make nl 0)) 0 0 (i64-vec-make (fx+ nl 1) 0)))
                         (in-ids (if (fx= id-len n) ids (i64-range n 0 (i64-vec-make n 0))))
-                        (placed (build-place-loop vs asg in-ids mode-c cents (car sqp) (cdr sqp) dim cb rw 0 n
-                                  (compact-copy-i64 offs 0 (i64-vec-make (fx+ nl 1) 0))
-                                  (i64-vec-make n 0) (i32-vec-make n 0) (u8-vec-make (fx* n cb) 0))))
+                        (meta (place-meta-loop asg in-ids 0 n
+                                (compact-copy-i64 offs 0 (i64-vec-make (fx+ nl 1) 0))
+                                (i64-vec-make n 0) (i32-vec-make n 0)))
+                        (codes (encode-codes-loop vs asg (cdr meta) mode-c cents (car sqp) (cdr sqp) dim cb rw 0 n
+                                 (u8-vec-make (fx* n cb) 0))))
                    (res/Ok (make-compactvecindex metric mc mode mode-c dim cb n nl (_cu/imax 1 (_cu/imin nprobe nl))
-                             (_cu/imax 1 rerank-k) rw cents offs (placed-ids placed) (placed-rows placed) (placed-codes placed)
+                             (_cu/imax 1 rerank-k) rw cents offs (car meta) (cdr meta) codes
                              (car sqp) (cdr sqp) 0 (u8-vec-make 0 0))))))))))))
 
   ;; ---------------------------------------------------------------------------
@@ -558,6 +576,7 @@
 
   ;; Build 256-entry SQ8 ADC LUT for dimension d into lut[d*256 .. (d+1)*256) honoring L2, Cosine, and IP.
   ;; For Cosine (unit-normalized q, x), 1 - <q,x> = 0.5*||q-x||^2 avoids radial norm quantization bias.
+  ;; @opt-hot
   (def- sq8-lut-dim ((mc i64) (qd f64) (lo f64) (st f64) (base i64) (b i64) (lut !f64-vec)) -> !f64-vec
     (if (fx>= b 256) lut
       (let* ((x (f64+ lo (f64* (f64 b) st)))
@@ -585,13 +604,15 @@
         (t (f64- 0.0 (f64* qd (f64+ cd rhat)))))))
 
   ;; Fill 256-entry SQ2 LUT for packed byte j (4 dims d0..d3) from precomputed 4x4 term table t16.
-  (def- sq2-fill-256 ((t16 f64-vec) (base i64) (b i64) (lut !f64-vec)) -> !f64-vec
+  ;; @opt-hot
+  (def- sq2-fill-256 ((t16 &f64-vec) (base i64) (b i64) (lut !f64-vec)) -> !f64-vec
     (if (fx>= b 256) lut
       (let* ((v (f64+ (f64+ (f64-vec-ref t16 (fxshr b 6)) (f64-vec-ref t16 (fx+ 4 (fxand (fxshr b 4) 3))))
                       (f64+ (f64-vec-ref t16 (fx+ 8 (fxand (fxshr b 2) 3))) (f64-vec-ref t16 (fx+ 12 (fxand b 3)))))))
         (sq2-fill-256 t16 base (fx+ b 1) (f64-vec-set lut (fx+ base b) v)))))
 
   ;; Fill 4 levels of dim d into t16[slot*4 .. slot*4+3] for centroid offset coff in cents under metric mc.
+  ;; @opt-hot
   (def- sq2-t4 ((mc i64) (q f32-vec) (cents f32-vec) (coff i64) (lo f32-vec) (st f32-vec)
                 (dim i64) (d i64) (slot i64) (l i64) (t16 !f64-vec)) -> !f64-vec
     (if (fx>= l 4) t16
@@ -602,7 +623,7 @@
         (sq2-t4 mc q cents coff lo st dim d slot (fx+ l 1) (f64-vec-set t16 (fx+ (fxshl slot 2) l) v)))))
 
   ;; Build ceil(dim/4)*256 residual SQ2 ADC LUT for prepared query q against centroid c (honors L2, Cosine, IP).
-  (def- sq2-build-lut ((ix CompactVecIndex) (q f32-vec) (coff i64) (j i64) (lut !f64-vec)) -> !f64-vec
+  (def- sq2-build-lut ((ix CompactVecIndex) (q f32-vec) (coff i64) (j i64) (t16 !f64-vec) (lut !f64-vec)) -> !f64-vec
     (let* ((nb (compactvecindex-cb ix))
            (dim (compactvecindex-dim ix)))
       (if (fx>= j nb) lut
@@ -611,11 +632,12 @@
                (cents (compactvecindex-cents ix))
                (lo (compactvecindex-sq-lo ix))
                (st (compactvecindex-sq-step ix))
-               ((t0 !f64-vec) (sq2-t4 mc q cents coff lo st dim d0 0 0 (compact-f64-zeros 16)))
+               ((t0 !f64-vec) (sq2-t4 mc q cents coff lo st dim d0 0 0 t16))
                ((t1 !f64-vec) (sq2-t4 mc q cents coff lo st dim (fx+ d0 1) 1 0 t0))
                ((t2 !f64-vec) (sq2-t4 mc q cents coff lo st dim (fx+ d0 2) 2 0 t1))
-               (t3 (sq2-t4 mc q cents coff lo st dim (fx+ d0 3) 3 0 t2)))
-          (sq2-build-lut ix q coff (fx+ j 1) (sq2-fill-256 t3 (fx* j 256) 0 lut))))))
+               ((t3 !f64-vec) (sq2-t4 mc q cents coff lo st dim (fx+ d0 3) 3 0 t2))
+               ((lut1 !f64-vec) (sq2-fill-256 t3 (fx* j 256) 0 lut)))
+          (sq2-build-lut ix q coff (fx+ j 1) t3 lut1)))))
 
   ;; Build ADC LUT for SQ8 (empty for BQ1 and SQ2, since SQ2 builds a per-list residual LUT).
   (def- build-lut ((ix CompactVecIndex) (q f32-vec)) -> f64-vec
@@ -669,7 +691,7 @@
                (probe-lists s1 ix q lut bo pb (fx+ j 1) np ei)))
             (t
              (let* ((plut (sq2-build-lut ix q (fx* c (compactvecindex-rw ix)) 0
-                            (compact-f64-zeros (fx* (compactvecindex-cb ix) 256))))
+                            (compact-f64-zeros 16) (compact-f64-zeros (fx* (compactvecindex-cb ix) 256))))
                     ((s1 !f64-vec) (scan-adc s (compactvecindex-codes ix) (compactvecindex-cb ix) plut lo hi bo ei del)))
                (probe-lists s1 ix q lut bo pb (fx+ j 1) np ei))))))))
 
@@ -691,7 +713,8 @@
                    (scan-adc s0 (compactvecindex-codes ix) (compactvecindex-cb ix) lut 0
                      (compactvecindex-n ix) bo ei del))
                   (t
-                   (let* ((plut (sq2-build-lut ix q 0 0 (compact-f64-zeros (fx* (compactvecindex-cb ix) 256)))))
+                   (let* ((plut (sq2-build-lut ix q 0 0 (compact-f64-zeros 16)
+                                  (compact-f64-zeros (fx* (compactvecindex-cb ix) 256)))))
                      (scan-adc s0 (compactvecindex-codes ix) (compactvecindex-cb ix) plut 0
                        (compactvecindex-n ix) bo ei del))))))
           (f64-beam-sort s1 bo r))
@@ -751,6 +774,7 @@
           (emit-one-pos s1 bo 0 rr (i32-vec-make r0 -1))))))
 
   ;; Copy top-k external ids from sorted coarse beam at bo (borrowing s) into out[i*k..].
+  ;; @opt-hot
   (def- emit-ids-row ((ids i64-vec) (k i64) (kk i64) (bo i64) (i i64) (j i64) (s &f64-vec) (out !i64-vec)) -> !i64-vec
     (let* ((o (fx+ bo (fx+ 4 (fx* 2 j)))))
       (if (or (fx>= j kk) (not (f64< (f64-vec-ref s o) 1.0e299)))
@@ -793,6 +817,7 @@
             (i32-vec-make 0 0) (u8-vec-make 0 0) (i64-vec-make lanes -1))))))
 
   ;; Copy top-r candidate positions from sorted coarse beam at bo (borrowing s) into out[i*r..].
+  ;; @opt-hot
   (def- emit-pos-row ((r i64) (rr i64) (bo i64) (i i64) (j i64) (s &f64-vec) (out !i32-vec)) -> !i32-vec
     (let* ((o (fx+ bo (fx+ 4 (fx* 2 j)))))
       (if (or (fx>= j rr) (not (f64< (f64-vec-ref s o) 1.0e299)))

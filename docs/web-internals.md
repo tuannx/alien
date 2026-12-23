@@ -45,13 +45,13 @@ PATH="$PWD/build:$PATH" ./bench/verify/run_verify.aln --verify-acr-file bench/ve
 
 The gate checks the file, runs Lean with warnings treated as errors, and audits axiom reports. A missing Lean binary is not a pass.
 
-Additional Lean 4 proof suites across [`bench/verify/web/`](../bench/verify/web/) bring the total to **925 public / 1,167 total** theorems (`0 sorry`, zero skipped proof steps inside Lean):
+Additional Lean 4 proof suites across [`bench/verify/web/`](../bench/verify/web/) bring the total to **925 public / 1,170 total** theorems (`0 sorry`, zero skipped proof steps inside Lean):
 
 - **Production-battery models ([`AlienWebWave6Safety.lean`](../bench/verify/web/AlienWebWave6Safety.lean), `make verify-wave6`):** **194** public theorems covering SSRF classification, webhook dual-key replay, telemetry cardinality, mail header CRLF safety, upload key containment, drain termination, and unified nonce allocation ([design](designs/web/alien-web-wave6-design.md)).
-- **Compression, cache & rate-limit models ([`AlienWebWave7Safety.lean`](../bench/verify/web/AlienWebWave7Safety.lean), `make verify-wave7`):** **235** public (**381** total) theorems covering BREACH-safe compression and conditional responses, GCRA rate limiting, bounded S3-FIFO/TTL cache eviction, and OpenAPI secret exclusion ([design](designs/web/alien-web-wave7-design.md)).
+- **Compression, cache & rate-limit models ([`AlienWebWave7Safety.lean`](../bench/verify/web/AlienWebWave7Safety.lean), `make verify-wave7`):** **235** public (**382** total) theorems covering BREACH-safe compression and conditional responses, GCRA rate limiting, bounded S3-FIFO/TTL cache eviction, and OpenAPI secret exclusion ([design](designs/web/alien-web-wave7-design.md)).
 - **Transport & range conformance models ([`AlienWebWave75Safety.lean`](../bench/verify/web/AlienWebWave75Safety.lean), `make verify-wave75`):** **49** public (**50** total) theorems covering RFC 9110 §8.6 `HEAD` framing across H1/H2/H3, RFC 9110 §14 byte ranges / `If-Range` / bounded pread slicing across LocalFs/Memory/S3, and RFC 8297 `103 Early Hints`.
 - **Live, auth, admin, client & Brotli models ([`AlienWebWave8Safety.lean`](../bench/verify/web/AlienWebWave8Safety.lean), `make verify-wave8`):**
-  - **294** public (**379** total) theorems across `LivePatchSafety`, `AuthReplaySafety`, `AdminDisclosureSafety`, `ClientRedirectSafety`, and `BrotliStreamSafety` ([design](designs/web/alien-web-wave8-design.md)).
+  - **294** public (**380** total) theorems across `LivePatchSafety`, `AuthReplaySafety`, `AdminDisclosureSafety`, `ClientRedirectSafety`, and `BrotliStreamSafety` ([design](designs/web/alien-web-wave8-design.md)).
   - Includes 44 kernel-checked vectors from [`tests/web/w8_vectors.sexp`](../tests/web/w8_vectors.sexp) and whole-prefix SHA-256 pinning in [`AlienWebWave8Safety.pins`](../bench/verify/web/AlienWebWave8Safety.pins).
 
 ## Test Suites

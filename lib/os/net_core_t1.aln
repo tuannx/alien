@@ -1,0 +1,935 @@
+;;; lib/os/net_core_t1.aln -- AlienNet T1 Synchronous UDP Send Transaction, Port Allocator & RX Hold.
+;;;
+;;; Pure (--caps none --strict-types), imports ONLY os.net_abi, os.net_access, os.net_url,
+;;; os.net_profiles, os.net_l2l3, os.net_core_state, os.net_core, os.net_core_ifc, and result.
+;;; Linked on T1 and native profiles only (keeps T2 host and T3-Wasm closures free of os.net_l2l3).
+;;; Specification: docs/ALIEN-OS-NETWORKING-DESIGN.md Sections 2.3, 2.4, 4.2, 6.6, Appendix A.6.
+
+(module os.net_core_t1
+  (export
+    T1-MAX-ENDPOINTS T1-PORT-BASE T1-PORT-STRIDE T1-RX-HOLD-MS T1-TX-CREDITS-MAX
+    T1EndpointSlot make-t1endpointslot t1endpointslot-p
+    t1endpointslot-idx t1endpointslot-in-use t1endpointslot-handle t1endpointslot-handle-gen
+    t1endpointslot-op-id t1endpointslot-conn-id t1endpointslot-conn-gen
+    t1endpointslot-port-cursor t1endpointslot-local-port t1endpointslot-next-open-not-before
+    t1endpointslot-outstanding-posts t1endpointslot-drain-bound-ms t1endpointslot-stored-terminal
+    T1RxHold make-t1rxhold t1rxhold-p
+    t1rxhold-present t1rxhold-ep-idx t1rxhold-ep-gen t1rxhold-payload t1rxhold-arrived-ms
+    T1State make-t1state t1state-p
+    t1state-ifc-id t1state-link t1state-clock t1state-arp t1state-icmp-rate
+    t1state-tx-free-credits t1state-endpoints t1state-rx-hold t1state-next-ip-id
+    T1CallResult make-t1callresult t1callresult-p
+    t1callresult-trap-err t1callresult-broker t1callresult-t1 t1callresult-outcome
+    t1callresult-bytes t1callresult-posted-frame
+    net-t1-state-new net-t1-check-clock net-t1-open net-t1-send
+    net-t1-rx-deliver net-t1-recv net-t1-poll net-t1-close
+    net-t1-tx-complete net-t1-tx-complete-broker)
+
+  (import os.net_abi :as abi)
+  (import os.net_access :as acc)
+  (import os.net_url :as url)
+  (import os.net_profiles :as prof)
+  (import os.net_l2l3 :as l2)
+  (import os.net_core_state :as cs)
+  (import os.net_core :as core)
+  (import os.net_core_ifc :as ifc)
+  (import result :as res)
+
+  ;; Convert boolean to 0/1 scalar for os.net_access roots.
+  (def- b01 ((b bool)) -> i64 (if b 1 0))
+
+  ;; T1 maximum simultaneous UDP endpoints (Section 6.6, Appendix A.6).
+  (def T1-MAX-ENDPOINTS () -> i64 4)
+  ;; T1 deterministic port base (Section 6.6).
+  (def T1-PORT-BASE () -> i64 49152)
+  ;; T1 deterministic port stride per endpoint index (Section 6.6).
+  (def T1-PORT-STRIDE () -> i64 4096)
+  ;; T1 single private RX hold expiry in ms (Section 6.6).
+  (def T1-RX-HOLD-MS () -> i64 100)
+  ;; T1 static TX credit count (Section 4.3, Appendix A.6).
+  (def T1-TX-CREDITS-MAX () -> i64 3)
+
+  ;; One of the 4 static T1 endpoint slots (Section 6.6, Appendix A.6).
+  (struct T1EndpointSlot
+    (idx i64) (in-use bool) (handle i64) (handle-gen i64)
+    (op-id i64) (conn-id i64) (conn-gen i64)
+    (port-cursor i64) (local-port i64) (next-open-not-before i64)
+    (outstanding-posts i64) (drain-bound-ms i64)
+    (stored-terminal (? abi/NetOutcome)))
+
+  ;; Single private T1 RX datagram hold bound to (ep-idx, ep-gen) with 100 ms expiry (Section 6.6).
+  (struct T1RxHold
+    (present bool) (ep-idx i64) (ep-gen i64) (payload str) (arrived-ms i64))
+
+  ;; Static T1 native UDP runtime state (Section 6.6, Appendix A.6).
+  (struct T1State
+    (ifc-id i64) (link l2/LinkFacts) (clock l2/T1Clock) (arp l2/ArpCache) (icmp-rate l2/RateWindow)
+    (tx-free-credits i64) (endpoints (map i64 T1EndpointSlot))
+    (rx-hold T1RxHold) (next-ip-id i64))
+
+  ;; Result of a T1 synchronous service call (Section 6.6).
+  (struct T1CallResult
+    (trap-err str) (broker cs/NetBrokerState) (t1 T1State)
+    (outcome abi/NetOutcome) (bytes str) (posted-frame (? abi/FrameCmd)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. T1 Synchronous UDP Send Transaction, Port Allocator & RX Hold (Section 6.6)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build the 4 initial empty T1 endpoint slots (indices 0..3).
+  (def- t1-init-slots-loop ((i i64) (drain-ms i64) (m (map i64 T1EndpointSlot))) -> (map i64 T1EndpointSlot)
+    (if (fx>= i (T1-MAX-ENDPOINTS))
+      m
+      (t1-init-slots-loop
+        (fx+ i 1) drain-ms
+        (put m i (make-t1endpointslot i nil 0 0 0 0 0 0 0 0 0 drain-ms nil)))))
+
+  ;; Create a fresh static T1 runtime state for ifc-id (Section 6.6, Appendix A.6).
+  (def net-t1-state-new ((ifc-id i64) (link l2/LinkFacts) (now-ms i64)
+                         (drain-bound-ms i64)) -> T1State
+    (make-t1state ifc-id link (l2/l2l3-t1-clock-new now-ms)
+                  (l2/l2l3-arp-cache-new t (l2/linkfacts-ifc-epoch link) now-ms)
+                  (l2/l2l3-rate-window-new now-ms (l2/ICMP-MAX-ECHO-PER-SEC))
+                  (T1-TX-CREDITS-MAX) (t1-init-slots-loop 0 drain-bound-ms (map))
+                  (make-t1rxhold nil -1 0 "" 0) 1))
+
+  ;; Run T1 full-width clock discontinuity check; flushes ARP, RX hold, and rate windows if > 2^30 ms.
+  (def net-t1-check-clock ((t1 T1State) (now-ms i64)) -> T1State
+    (let* ((step (l2/l2l3-t1-service-clock (t1state-clock t1) (t1state-arp t1)
+                                           (t1state-icmp-rate t1)
+                                           (t1rxhold-present (t1state-rx-hold t1)) now-ms))
+           (rxh (if (l2/t1clockstep-rx-hold-present step)
+                  (t1state-rx-hold t1)
+                  (make-t1rxhold nil -1 0 "" 0))))
+      (make-t1state (t1state-ifc-id t1) (t1state-link t1) (l2/t1clockstep-clock step)
+                    (l2/t1clockstep-arp-cache step) (l2/t1clockstep-icmp-rate step)
+                    (t1state-tx-free-credits t1) (t1state-endpoints t1) rxh (t1state-next-ip-id t1))))
+
+  ;; Verify caller owns (handle, handle-gen) in broker handle table with matching boot-id (Section 4.1).
+  (def- t1-handle-owned-p ((st cs/NetBrokerState) (caller cs/NetCaller)
+                           (handle i64) (handle-gen i64)) -> bool
+    (if (not (has (cs/netbrokerstate-handles st) handle))
+      nil
+      (let ((he (get (cs/netbrokerstate-handles st) handle)))
+        (and (fx= (cs/nethandleentry-handle-gen he) handle-gen)
+             (fx= (cs/nethandleentry-owner-dom he) (cs/netcaller-dom-id caller))
+             (fx= (cs/nethandleentry-owner-gen he) (cs/netcaller-domain-gen caller))
+             (fx= (cs/nethandleentry-boot-id he) (cs/netcaller-boot-id caller))
+             (fx= (cs/nethandleentry-boot-id he) (cs/netbrokerstate-boot-id st))))))
+
+  ;; Find T1 endpoint index owning (handle, handle-gen), or -1 if absent.
+  (def- t1-find-ep-loop ((i i64) (eps (map i64 T1EndpointSlot)) (h i64) (hgen i64)) -> i64
+    (if (fx>= i (T1-MAX-ENDPOINTS))
+      -1
+      (let ((e (get eps i)))
+        (if (and (t1endpointslot-in-use e)
+                 (fx= (t1endpointslot-handle e) h)
+                 (fx= (t1endpointslot-handle-gen e) hgen))
+          i
+          (t1-find-ep-loop (fx+ i 1) eps h hgen)))))
+
+  ;; Find first free T1 endpoint index ready for open (outstanding-posts = 0 and now >= next_open_not_before).
+  (def- t1-find-free-ep-loop ((i i64) (eps (map i64 T1EndpointSlot)) (now-ms i64)) -> i64
+    (if (fx>= i (T1-MAX-ENDPOINTS))
+      -1
+      (let ((e (get eps i)))
+        (if (and (not (t1endpointslot-in-use e))
+                 (fx= (t1endpointslot-outstanding-posts e) 0)
+                 (fx>= now-ms (t1endpointslot-next-open-not-before e)))
+          i
+          (t1-find-free-ep-loop (fx+ i 1) eps now-ms)))))
+
+  ;; Update one endpoint slot in T1State.
+  (def- t1-put-ep ((t1 T1State) (idx i64) (ep T1EndpointSlot)) -> T1State
+    (make-t1state (t1state-ifc-id t1) (t1state-link t1) (t1state-clock t1)
+                  (t1state-arp t1) (t1state-icmp-rate t1) (t1state-tx-free-credits t1)
+                  (put (t1state-endpoints t1) idx ep) (t1state-rx-hold t1) (t1state-next-ip-id t1)))
+
+  ;; Build a T1CallResult for a trap-level failure (ERR_ARG / ERR_PERM; nothing touched).
+  (def- t1-trap-fail ((st cs/NetBrokerState) (t1 T1State) (err str)) -> T1CallResult
+    (make-t1callresult err st t1 (cs/net-outcome-clean err (core/net-quarantined-p st)) "" nil))
+
+  ;; Evaluate ESTABLISHED permit for a T1 endpoint (Section 4.1, 6.6).
+  (def- t1-established-ok-p ((st cs/NetBrokerState) (t1 T1State) (ep T1EndpointSlot)) -> bool
+    (let ((oid (t1endpointslot-op-id ep)))
+      (if (not (has (cs/netbrokerstate-ops st) oid))
+        nil
+        (let ((op (get (cs/netbrokerstate-ops st) oid)))
+          (and (l2/linkfacts-link-up (t1state-link t1))
+               (core/net-source-live-p
+                 st oid (cs/oprecord-slot-id op) (cs/oprecord-slot-epoch op)
+                 (t1endpointslot-conn-id ep) (t1endpointslot-conn-gen ep)
+                 (t1state-ifc-id t1) (l2/linkfacts-ifc-epoch (t1state-link t1))
+                 (cs/CONN-STATE-READY)))))))
+
+  ;; Merge op.deps into caller principal; returns Ok(new-broker) or Err(quarantined-broker) (Section 4.1).
+  (def- t1-prepare-merge ((st cs/NetBrokerState) (op cs/OpRecord) (dom i64)) -> (res/Result cs/NetBrokerState cs/NetBrokerState)
+    (let ((deps (cs/oprecord-deps op)))
+      (if (or (fx= deps 0) (not (has (cs/netbrokerstate-principals st) dom)))
+        (res/Ok st)
+        (let* ((p (get (cs/netbrokerstate-principals st) dom))
+               (need-ing (not (fx= (fxand deps (fxor (cs/DEP-RESOLVER) (cs/DEP-PEER))) 0))))
+          (if (not need-ing)
+            (res/Ok st)
+            (let ((m (core/net-merge-element
+                       (cs/netprincipal-hwm-cls p) (cs/netprincipal-foreign-hwm p)
+                       (cs/netprincipal-sinks-ceil p)
+                       (cs/oprecord-ing-hwm op) (cs/oprecord-ing-fhwm op) (cs/oprecord-ing-sinks op)
+                       dom)))
+              (if (fx< m 0)
+                (let* ((lr (core/net-quarantine-latch st "t1_merge_fail"))
+                       (stq (core/net-quarantine-finalize (cs/netquarlatchresult-state lr) lr)))
+                  (res/Err stq))
+                (let* ((h (fxand m 15))
+                       (f (fxand (fxshr m 4) 15))
+                       (s (fxand (fxshr m 8) 63))
+                       (frz (or (fx>= h 2) (not (fx= s 63))))
+                       (p2 (cs/net-principal-with-prov p h f s frz)))
+                  (res/Ok (cs/net-broker-with-principals
+                            st (put (cs/netbrokerstate-principals st) dom p2)
+                            (cs/netbrokerstate-next-gen st)))))))))))
+
+  ;; Finalize an invalidated T1 endpoint (Step 1 failure): CLOSING, store compact terminal, apply merge.
+  (def- t1-finalize-ep ((st cs/NetBrokerState) (t1 T1State) (idx i64)
+                        (reason str)) -> T1CallResult
+    (let* ((ep (get (t1state-endpoints t1) idx))
+           (oid (t1endpointslot-op-id ep))
+           (op (get (cs/netbrokerstate-ops st) oid))
+           (ms (cs/oprecord-milestone op))
+           (rk (if (fx>= ms 2) (abi/NetErrIndeterminate) (abi/NetErrReset)))
+           (st-cl (cs/net-close-op-records st oid)))
+      (match (t1-prepare-merge st-cl op (cs/oprecord-owner-dom op))
+        ((res/Err stq)
+         (let* ((fxo (cs/net-outcome-fixed-merge-fail (t1endpointslot-handle ep)
+                                                      (t1endpointslot-handle-gen ep)))
+                (ep2 (make-t1endpointslot
+                       (t1endpointslot-idx ep) (t1endpointslot-in-use ep)
+                       (t1endpointslot-handle ep) (t1endpointslot-handle-gen ep)
+                       oid (t1endpointslot-conn-id ep) (t1endpointslot-conn-gen ep)
+                       (t1endpointslot-port-cursor ep) (t1endpointslot-local-port ep)
+                       (t1endpointslot-next-open-not-before ep) (t1endpointslot-outstanding-posts ep)
+                       (t1endpointslot-drain-bound-ms ep) fxo)))
+           (make-t1callresult "" stq (t1-put-ep t1 idx ep2) fxo "" nil)))
+        ((res/Ok st1)
+         (let* ((out (abi/make-netoutcome rk reason ms 0 (cs/oprecord-payload-claimed op)
+                                          (cs/oprecord-payload-delivered op) ""
+                                          (t1endpointslot-handle ep) (t1endpointslot-handle-gen ep)
+                                          (core/net-quarantined-p st1)))
+                (ep2 (make-t1endpointslot
+                       (t1endpointslot-idx ep) (t1endpointslot-in-use ep)
+                       (t1endpointslot-handle ep) (t1endpointslot-handle-gen ep)
+                       oid (t1endpointslot-conn-id ep) (t1endpointslot-conn-gen ep)
+                       (t1endpointslot-port-cursor ep) (t1endpointslot-local-port ep)
+                       (t1endpointslot-next-open-not-before ep) (t1endpointslot-outstanding-posts ep)
+                       (t1endpointslot-drain-bound-ms ep) out)))
+           (make-t1callresult "" st1 (t1-put-ep t1 idx ep2) out "" nil))))))
+
+  ;; T1 direct-result selector: re-check ESTABLISHED permit (incl. quarantine pending) before any NetErrCall;
+  ;; invalidation takes precedence over nonterminal results (Section 6.6).
+  (def- t1-select-call-err ((st cs/NetBrokerState) (t1 T1State) (idx i64)
+                            (err-code str)) -> T1CallResult
+    (let* ((ep (get (t1state-endpoints t1) idx))
+           (oid (t1endpointslot-op-id ep))
+           (op (get (cs/netbrokerstate-ops st) oid)))
+      (if (not (t1-established-ok-p st t1 ep))
+        (t1-finalize-ep st t1 idx
+                        (core/net-source-invalidation-reason
+                          st oid (cs/oprecord-slot-id op)
+                          (t1state-ifc-id t1) (l2/linkfacts-ifc-epoch (t1state-link t1))))
+        (match (t1-prepare-merge st op (cs/oprecord-owner-dom op))
+          ((res/Err stq)
+           (t1-finalize-ep stq t1 idx "quarantined"))
+          ((res/Ok st1)
+           (make-t1callresult
+             "" st1 t1
+             (abi/make-netoutcome (abi/NetErrCall) err-code (cs/oprecord-milestone op) 0
+                                  (cs/oprecord-payload-claimed op)
+                                  (cs/oprecord-payload-delivered op) ""
+                                  (t1endpointslot-handle ep) (t1endpointslot-handle-gen ep)
+                                  (core/net-quarantined-p st1))
+             "" nil))))))
+
+  ;; Scan certified host map for host and return its first IPv4 address.
+  (def- t1-find-hm-loop ((hm (list prof/NetHostMapEntry)) (host str)) -> (res/Result str str)
+    (cond
+      ((null hm) (res/Err "ERR_ENOENT"))
+      ((equal (prof/nethostmapentry-host (car hm)) host)
+       (let ((addrs (prof/nethostmapentry-addrs (car hm))))
+         (if (null addrs)
+           (res/Err "ERR_ENOENT")
+           (res/Ok (prof/netaddr-bytes (car addrs))))))
+      (t (t1-find-hm-loop (cdr hm) host))))
+
+  ;; Resolve a T1 host string to 4-byte IPv4 (IP literal or certified host map; no DNS on T1).
+  (def- t1-resolve-host-v4 ((pol prof/NetPolicy) (pu url/ParsedUrl)) -> (res/Result str str)
+    (if (url/parsedurl-host-ip pu)
+      (url/os-net-ipv4-to-bytes (url/parsedurl-host pu))
+      (t1-find-hm-loop (prof/netpolicy-hostmap pol) (url/parsedurl-host pu))))
+
+  ;; True iff a NetResult indicates S0 admission succeeded (NetPending or T1-direct NetOk).
+  (def- is-net-admitted-p ((r abi/NetResult)) -> bool
+    (match r
+      ((abi/NetPending) t)
+      ((abi/NetOk) t)
+      ((abi/NetErrCall) nil)
+      ((abi/NetErrClean) nil)
+      ((abi/NetErrReset) nil)
+      ((abi/NetErrIndeterminate) nil)))
+
+  ;; True iff a NetResult is NetErrCall (nonterminal call-level failure).
+  (def- is-net-err-call-p ((r abi/NetResult)) -> bool
+    (match r
+      ((abi/NetErrCall) t)
+      ((abi/NetPending) nil)
+      ((abi/NetOk) nil)
+      ((abi/NetErrClean) nil)
+      ((abi/NetErrReset) nil)
+      ((abi/NetErrIndeterminate) nil)))
+
+  ;; Evaluate dial + AlienFS egress admission for net-t1-open (Section 6.6).
+  (def- t1-open-dial-ok-p ((st1 cs/NetBrokerState) (t1a T1State) (caller cs/NetCaller)
+                           (slot-id i64) (pu url/ParsedUrl) (peer-ip str)
+                           (eff-room i64) (now-ms i64) (q bool)) -> bool
+    (let* ((slot (get (cs/netbrokerstate-slots st1) slot-id))
+           (p (get (cs/netbrokerstate-principals st1) (cs/netcaller-dom-id caller)))
+           (link (t1state-link t1a)))
+      (and (l2/l2l3-ipv4-on-link-unicast-non-deny-p peer-ip link)
+           (acc/os-net-dial-allowed-core
+             (b01 (cs/netcaprecord-active slot))
+             (core/net-slot-anc-alive st1 slot)
+             (cs/netcaprecord-boot-id slot) (cs/netbrokerstate-boot-id st1)
+             (cs/netcaprecord-owner-dom slot) (cs/netcaller-dom-id caller)
+             (cs/netcaprecord-owner-gen slot) (cs/netcaller-domain-gen caller)
+             (cs/netcaprecord-net-epoch slot) (cs/netbrokerstate-net-epoch st1)
+             (cs/netcaprecord-slot-epoch slot) (cs/netcaprecord-slot-epoch slot)
+             now-ms (cs/netcaprecord-lease-exp slot) (b01 q)
+             (b01 (cs/netprincipal-untrusted p))
+             (cs/netprincipal-hwm-cls p) (cs/netprincipal-foreign-hwm p)
+             (cs/netprincipal-sinks-ceil p)
+             (cs/netcaprecord-cap-kind slot) (cs/netcaprecord-op-mask slot)
+             (cs/netcaprecord-flags slot) (cs/netcaprecord-sink-mask slot)
+             (cs/netcaprecord-zone-mask slot) (cs/netcaprecord-scheme-mask slot)
+             (cs/netcaprecord-tls-mode slot)
+             (cs/netcaprecord-port-min slot) (cs/netcaprecord-port-max slot)
+             1 (url/parsedurl-scheme-bit pu) (url/parsedurl-port pu) 2
+             (b01 (url/os-net-host-match-p (cs/netcaprecord-host-pattern slot)
+                                           (url/parsedurl-host pu)))
+             (b01 (url/parsedurl-host-ip pu)) 0 eff-room)
+           (ifc/net-check-fs-egress st1 slot (cs/netcaprecord-slot-epoch slot)
+                                    0 0 (cs/netcaller-dom-id caller)
+                                    (cs/netcaller-domain-gen caller) 16))))
+
+  ;; Bind a T1 endpoint slot with deterministic local port and return NetOk (Section 6.6).
+  (def- t1-open-bind-slot ((st cs/NetBrokerState) (t1a T1State) (idx i64) (h i64) (hgen i64)
+                           (oid i64) (cid i64) (cgen i64)) -> T1CallResult
+    (let* ((old-ep (get (t1state-endpoints t1a) idx))
+           (cur (t1endpointslot-port-cursor old-ep))
+           (lport (fx+ (fx+ (T1-PORT-BASE) (fx* (T1-PORT-STRIDE) idx)) cur))
+           (nxt-cur (fxand (fx+ cur 1) 4095))
+           (ep2 (make-t1endpointslot
+                  idx t h hgen oid cid cgen nxt-cur lport
+                  (t1endpointslot-next-open-not-before old-ep) 0
+                  (t1endpointslot-drain-bound-ms old-ep) nil))
+           (t1b (t1-put-ep t1a idx ep2)))
+      (make-t1callresult "" st t1b (cs/net-outcome-ok "" 1 0 0 0 "" h hgen nil) "" nil)))
+
+  ;; Finalize connection attachment for net-t1-open after dial checks pass (Section 6.6).
+  (def- t1-open-commit-conn ((st1 cs/NetBrokerState) (t1a T1State) (caller cs/NetCaller)
+                             (slot-id i64) (h i64) (hgen i64) (oid i64) (idx i64)
+                             (pu url/ParsedUrl) (peer-ip str) (q bool)) -> T1CallResult
+    (let* ((slot (get (cs/netbrokerstate-slots st1) slot-id))
+           (link (t1state-link t1a))
+           (op-now (get (cs/netbrokerstate-ops st1) oid))
+           (pre-cid (cs/oprecord-conn-id op-now))
+           (pre-cgen (cs/oprecord-conn-gen op-now)))
+      (if (fx> pre-cid 0)
+        (let* ((old-c (get (cs/netbrokerstate-conns st1) pre-cid))
+               (new-c (cs/make-connrecord
+                        pre-cid pre-cgen oid 1 (cs/CONN-STATE-READY) slot-id
+                        (cs/connrecord-slot-epoch old-c) 0
+                        (cs/connrecord-boot-id old-c) (cs/connrecord-owner-dom old-c)
+                        (cs/connrecord-owner-gen old-c) (cs/connrecord-net-epoch old-c)
+                        (t1state-ifc-id t1a) (l2/linkfacts-ifc-epoch link)
+                        peer-ip (l2/linkfacts-ipv4 link) pre-cid peer-ip
+                        (url/parsedurl-port pu) 2 16 (url/parsedurl-host pu) 32
+                        0 0 0 0 (cs/connrecord-max-req-bytes old-c)
+                        (cs/connrecord-max-resp-bytes old-c)
+                        (cs/connrecord-ingress-cls old-c)
+                        (cs/connrecord-ingress-sinks old-c)
+                        (cs/connrecord-lease-exp old-c) (cs/connrecord-anc-slots old-c)
+                        0 (abi/make-flowsnapshot "" 0 0 0 0 0 0 "" 0 "")
+                        0 0 63 "" 0 0 nil 1))
+               (st4 (cs/net-broker-with-conns-resolves
+                      st1 (put (cs/netbrokerstate-conns st1) pre-cid new-c)
+                      (cs/netbrokerstate-resolves st1))))
+          (t1-open-bind-slot st4 t1a idx h hgen oid pre-cid pre-cgen))
+        (let* ((cid (cs/netbrokerstate-next-rec-id st1))
+               (cgen (cs/netbrokerstate-next-gen st1))
+               (conn (cs/make-connrecord
+                       cid cgen oid 1 (cs/CONN-STATE-READY) slot-id
+                       (cs/netcaprecord-slot-epoch slot) 0
+                       (cs/netbrokerstate-boot-id st1)
+                       (cs/netcaller-dom-id caller) (cs/netcaller-domain-gen caller)
+                       (cs/netbrokerstate-net-epoch st1) (t1state-ifc-id t1a)
+                       (l2/linkfacts-ifc-epoch link) peer-ip (l2/linkfacts-ipv4 link)
+                       cid peer-ip (url/parsedurl-port pu) 2 16
+                       (url/parsedurl-host pu) 32 0 0 0 0
+                       (cs/netcaprecord-max-req-bytes slot)
+                       (cs/netcaprecord-max-resp-bytes slot)
+                       (cs/netcaprecord-ingress-cls slot)
+                       (cs/netcaprecord-ingress-sinks slot)
+                       (cs/netcaprecord-lease-exp slot) nil 0
+                       (abi/make-flowsnapshot "" 0 0 0 0 0 0 "" 0 "")
+                       0 0 63 "" 0 0 nil 1))
+               (st2b (cs/net-broker-with-ops-handles
+                       st1 (cs/netbrokerstate-ops st1) (cs/netbrokerstate-handles st1)
+                       (cs/netbrokerstate-staged st1) cid
+                       (cs/netbrokerstate-next-handle-id st1) (fx+ cgen 1)
+                       (cs/netbrokerstate-total-ops st1))))
+          (match (core/net-attach-conn st2b conn)
+            ((res/Err ec2)
+             (make-t1callresult "" (cs/netcallresult-state (core/net-close st1 caller h hgen))
+                                t1a (cs/net-outcome-clean ec2 q) "" nil))
+            ((res/Ok st3)
+             (t1-open-bind-slot (core/net-op-record-progress st3 oid 1 0 0)
+                                t1a idx h hgen oid cid cgen)))))))
+
+  ;; Roll back a pre-admitted T1 handle and any pre-attached ConnRecord/K7 ledger entry on open failure.
+  (def- t1-open-abort ((st1 cs/NetBrokerState) (t1a T1State) (caller cs/NetCaller)
+                      (h i64) (hgen i64) (oid i64) (code str) (q bool)) -> T1CallResult
+    (let* ((pre-cid (if (has (cs/netbrokerstate-ops st1) oid)
+                      (cs/oprecord-conn-id (get (cs/netbrokerstate-ops st1) oid))
+                      0))
+           (stc (cs/netcallresult-state (core/net-close st1 caller h hgen)))
+           (stc2 (if (fx> pre-cid 0) (core/net-conn-retire stc pre-cid) stc)))
+      (make-t1callresult "" stc2 t1a (cs/net-outcome-clean code q) "" nil)))
+
+  ;; Open a T1 synchronous native UDP endpoint with deterministic port allocation (Sections 4.2, 6.6).
+  (def net-t1-open ((st cs/NetBrokerState) (t1 T1State) (caller cs/NetCaller)
+                    (slot-id i64) (url-str str)) -> T1CallResult
+    (let* ((now-ms (cs/netbrokerstate-now-ms st))
+           (t1a (net-t1-check-clock t1 now-ms))
+           (q (core/net-quarantined-p st)))
+      (cond
+        ((not (cs/net-principal-live-p st caller))
+         (t1-trap-fail st t1a "ERR_STALE"))
+        ((not (fx= (cs/netcaller-boot-id caller) (cs/netbrokerstate-boot-id st)))
+         (t1-trap-fail st t1a "ERR_PRINCIPAL"))
+        (t
+         (let ((cr (core/net-open st caller slot-id url-str)))
+           (if (not (is-net-admitted-p (abi/netoutcome-res (cs/netcallresult-outcome cr))))
+             (make-t1callresult "" (cs/netcallresult-state cr) t1a (cs/netcallresult-outcome cr) "" nil)
+             (let* ((st1 (cs/netcallresult-state cr))
+                    (out1 (cs/netcallresult-outcome cr))
+                    (h (abi/netoutcome-handle out1))
+                    (hgen (abi/netoutcome-handle-gen out1))
+                    (he (get (cs/netbrokerstate-handles st1) h))
+                    (oid (cs/nethandleentry-op-id he))
+                    (idx (t1-find-free-ep-loop 0 (t1state-endpoints t1a) now-ms)))
+               (if (fx< idx 0)
+                 (t1-open-abort st1 t1a caller h hgen oid "ERR_LIMIT" q)
+                 (match (url/os-net-url-parse url-str)
+                   ((res/Err _)
+                    (t1-open-abort st1 t1a caller h hgen oid "ERR_ARG" q))
+                   ((res/Ok pu)
+                    (match (t1-resolve-host-v4 (cs/netbrokerstate-policy st1) pu)
+                      ((res/Err ec)
+                       (t1-open-abort st1 t1a caller h hgen oid ec q))
+                      ((res/Ok peer-ip)
+                       (let* ((pre-cid (cs/oprecord-conn-id (get (cs/netbrokerstate-ops st1) oid)))
+                              (eff-room (if (fx> pre-cid 0) 1 (core/net-ledger-conn-room st1 slot-id))))
+                         (if (not (t1-open-dial-ok-p st1 t1a caller slot-id pu peer-ip eff-room now-ms q))
+                           (t1-open-abort st1 t1a caller h hgen oid "ERR_RIGHTS" q)
+                           (t1-open-commit-conn st1 t1a caller slot-id h hgen oid idx pu peer-ip q)))))))))))))))
+
+  ;; Step 2 of T1 send: evaluate S8 (os-net-tx-chunk-ok + AlienFS egress) without charging (Section 6.6).
+  (def- t1-send-step2-check ((st cs/NetBrokerState) (t1 T1State) (caller cs/NetCaller)
+                             (ep T1EndpointSlot) (plen i64)) -> str
+    (let* ((c (get (cs/netbrokerstate-conns st) (t1endpointslot-conn-id ep)))
+           (s (get (cs/netbrokerstate-slots st) (cs/connrecord-slot-id c)))
+           (p (get (cs/netbrokerstate-principals st) (cs/netcaller-dom-id caller)))
+           (link (t1state-link t1))
+           (anc (core/net-slot-anc-alive st s))
+           (s-one (core/net-k14-s-oneshot s (cs/connrecord-conn-id c) (cs/connrecord-conn-gen c)
+                                          (cs/connrecord-slot-epoch c)))
+           (tx-ok (acc/os-net-tx-chunk-ok
+                    anc s-one (b01 (cs/netcaprecord-active s))
+                    (cs/connrecord-slot-epoch c) (cs/netcaprecord-slot-epoch s)
+                    (cs/connrecord-boot-id c) (cs/netbrokerstate-boot-id st)
+                    (cs/connrecord-owner-dom c) (cs/netcaller-dom-id caller)
+                    (cs/connrecord-owner-gen c) (cs/netcaller-domain-gen caller)
+                    (cs/connrecord-net-epoch c) (cs/netbrokerstate-net-epoch st)
+                    (cs/connrecord-ifc-epoch c) (l2/linkfacts-ifc-epoch link)
+                    (b01 (l2/linkfacts-link-up link)) 1
+                    (cs/netbrokerstate-now-ms st) (cs/connrecord-lease-exp c)
+                    (b01 (core/net-quarantined-p st))
+                    (cs/netprincipal-hwm-cls p) (cs/netprincipal-foreign-hwm p)
+                    (cs/netprincipal-sinks-ceil p) 16
+                    (cs/connrecord-payload-sent c) plen (cs/connrecord-max-req-bytes c)))
+           (fs-ok (ifc/net-check-fs-egress st s (cs/connrecord-slot-epoch c)
+                                       (cs/connrecord-conn-id c) (cs/connrecord-conn-gen c)
+                                       (cs/netcaller-dom-id caller) (cs/netcaller-domain-gen caller) 16)))
+      (cond
+        ((and tx-ok fs-ok) "")
+        ((and fs-ok
+              (acc/os-net-prov-ok (cs/netprincipal-hwm-cls p) (cs/netprincipal-foreign-hwm p)
+                                  (cs/netprincipal-sinks-ceil p) 16)
+              (not (acc/os-net-chunk-admit (cs/connrecord-payload-sent c) plen (cs/connrecord-max-req-bytes c))))
+         "ERR_QUOTA")
+        (t "ERR_RIGHTS"))))
+
+  ;; Update payload-recv on a T1 ConnRecord (Section 6.6).
+  (def- t1-conn-charge-rx ((c cs/ConnRecord) (plen i64)) -> cs/ConnRecord
+    (cs/make-connrecord
+      (cs/connrecord-conn-id c) (cs/connrecord-conn-gen c) (cs/connrecord-op-id c)
+      (cs/connrecord-mode c) (cs/connrecord-state c) (cs/connrecord-slot-id c)
+      (cs/connrecord-slot-epoch c) (cs/connrecord-oneshot c) (cs/connrecord-boot-id c)
+      (cs/connrecord-owner-dom c) (cs/connrecord-owner-gen c) (cs/connrecord-net-epoch c)
+      (cs/connrecord-ifc-id c) (cs/connrecord-ifc-epoch c) (cs/connrecord-next-hop c)
+      (cs/connrecord-src-addr c) (cs/connrecord-transport-id c) (cs/connrecord-peer-literal c)
+      (cs/connrecord-peer-port c) (cs/connrecord-peer-zone c) (cs/connrecord-sink c)
+      (cs/connrecord-sni c) (cs/connrecord-scheme c)
+      (cs/connrecord-payload-sent c) (fx+ (cs/connrecord-payload-recv c) plen)
+      (cs/connrecord-framing-sent c) (cs/connrecord-framing-recv c)
+      (cs/connrecord-max-req-bytes c) (cs/connrecord-max-resp-bytes c)
+      (cs/connrecord-ingress-cls c) (cs/connrecord-ingress-sinks c)
+      (cs/connrecord-lease-exp c) (cs/connrecord-anc-slots c) (cs/connrecord-flow-stream-id c)
+      (cs/connrecord-flow-snapshot c) (cs/connrecord-flow-hwm c) (cs/connrecord-flow-fhwm c)
+      (cs/connrecord-flow-sinks c) (cs/connrecord-idem-key c) (cs/connrecord-read-token c)
+      (cs/connrecord-write-token c) (cs/connrecord-refunded c) (cs/connrecord-milestone c)))
+
+  ;; Update payload-sent and milestone on a T1 ConnRecord.
+  (def- t1-conn-charge-tx ((c cs/ConnRecord) (plen i64)) -> cs/ConnRecord
+    (cs/make-connrecord
+      (cs/connrecord-conn-id c) (cs/connrecord-conn-gen c) (cs/connrecord-op-id c)
+      (cs/connrecord-mode c) (cs/connrecord-state c) (cs/connrecord-slot-id c)
+      (cs/connrecord-slot-epoch c) (cs/connrecord-oneshot c) (cs/connrecord-boot-id c)
+      (cs/connrecord-owner-dom c) (cs/connrecord-owner-gen c) (cs/connrecord-net-epoch c)
+      (cs/connrecord-ifc-id c) (cs/connrecord-ifc-epoch c) (cs/connrecord-next-hop c)
+      (cs/connrecord-src-addr c) (cs/connrecord-transport-id c) (cs/connrecord-peer-literal c)
+      (cs/connrecord-peer-port c) (cs/connrecord-peer-zone c) (cs/connrecord-sink c)
+      (cs/connrecord-sni c) (cs/connrecord-scheme c)
+      (fx+ (cs/connrecord-payload-sent c) plen) (cs/connrecord-payload-recv c)
+      (cs/connrecord-framing-sent c) (cs/connrecord-framing-recv c)
+      (cs/connrecord-max-req-bytes c) (cs/connrecord-max-resp-bytes c)
+      (cs/connrecord-ingress-cls c) (cs/connrecord-ingress-sinks c)
+      (cs/connrecord-lease-exp c) (cs/connrecord-anc-slots c) (cs/connrecord-flow-stream-id c)
+      (cs/connrecord-flow-snapshot c) (cs/connrecord-flow-hwm c) (cs/connrecord-flow-fhwm c)
+      (cs/connrecord-flow-sinks c) (cs/connrecord-idem-key c) (cs/connrecord-read-token c)
+      (cs/connrecord-write-token c) (cs/connrecord-refunded c) 2))
+
+  ;; Steps 4 and 5 of T1 send: charge ledger, prepare merge, re-check ESTABLISHED, post frame, commit.
+  (def- t1-send-steps45 ((st cs/NetBrokerState) (t1 T1State) (idx i64)
+                         (dst-hw str) (payload str)) -> T1CallResult
+    (let* ((ep (get (t1state-endpoints t1) idx))
+           (oid (t1endpointslot-op-id ep))
+           (cid (t1endpointslot-conn-id ep))
+           (c (get (cs/netbrokerstate-conns st) cid))
+           (op (get (cs/netbrokerstate-ops st) oid))
+           (plen (len payload)))
+      ;; Step 4: prepare merge; on failure emit nothing, release credit, finalize.
+      (match (t1-prepare-merge st op (cs/oprecord-owner-dom op))
+        ((res/Err stq) (t1-finalize-ep stq t1 idx "quarantined"))
+        ((res/Ok st-merged)
+         ;; Step 5: re-check FULL ESTABLISHED permit (re-reading quarantine pending) before post!
+         (if (not (t1-established-ok-p st t1 ep))
+           (t1-finalize-ep st t1 idx
+                           (core/net-source-invalidation-reason
+                             st oid (cs/oprecord-slot-id op)
+                             (t1state-ifc-id t1) (l2/linkfacts-ifc-epoch (t1state-link t1))))
+           (let* ((link (t1state-link t1))
+                  (ipid (t1state-next-ip-id t1))
+                  (frame-res (l2/l2l3-udp-build-eth-frame
+                               dst-hw (l2/linkfacts-mac link) (l2/linkfacts-ipv4 link)
+                               (cs/connrecord-peer-literal c) (t1endpointslot-local-port ep)
+                               (cs/connrecord-peer-port c) ipid payload (l2/linkfacts-mtu link)))
+                  (cmd (match frame-res
+                         ((res/Err _) nil)
+                         ((res/Ok fr)
+                          (match (l2/l2l3-make-post-tx link 0 (cs/connrecord-conn-gen c) fr)
+                            ((res/Ok fc) fc)
+                            ((res/Err _) nil))))))
+             (if (null cmd)
+               (t1-select-call-err st-merged t1 idx "ERR_ARG")
+               (let* ((c2 (t1-conn-charge-tx c plen))
+                      (st1 (cs/net-broker-with-conns-resolves
+                             st-merged (put (cs/netbrokerstate-conns st-merged) cid c2)
+                             (cs/netbrokerstate-resolves st-merged)))
+                      (st2 (core/net-op-record-progress
+                             st1 oid 2 (fx+ (cs/oprecord-payload-claimed op) plen)
+                             (cs/oprecord-payload-delivered op)))
+                      (op2 (get (cs/netbrokerstate-ops st2) oid))
+                      (ep2 (make-t1endpointslot
+                             idx t (t1endpointslot-handle ep) (t1endpointslot-handle-gen ep)
+                             oid cid (t1endpointslot-conn-gen ep)
+                             (t1endpointslot-port-cursor ep) (t1endpointslot-local-port ep)
+                             (t1endpointslot-next-open-not-before ep)
+                             (fx+ (t1endpointslot-outstanding-posts ep) 1)
+                             (t1endpointslot-drain-bound-ms ep) nil))
+                      (t1b (make-t1state
+                             (t1state-ifc-id t1) link (t1state-clock t1) (t1state-arp t1)
+                             (t1state-icmp-rate t1) (fx- (t1state-tx-free-credits t1) 1)
+                             (put (t1state-endpoints t1) idx ep2) (t1state-rx-hold t1)
+                             (fxand (fx+ ipid 1) 65535))))
+                 (make-t1callresult "" st2 t1b
+                                    (cs/net-outcome-ok "" 2 0 (cs/oprecord-payload-claimed op2)
+                                                       (cs/oprecord-payload-delivered op2) ""
+                                                       (t1endpointslot-handle ep)
+                                                       (t1endpointslot-handle-gen ep) nil)
+                                    "" cmd)))))))))
+
+  ;; T1 synchronous UDP net-send transaction executing exact Steps 0..5 (Section 6.6).
+  (def net-t1-send ((st cs/NetBrokerState) (t1 T1State) (caller cs/NetCaller)
+                    (handle i64) (handle-gen i64) (payload str)
+                    (input-private-frozen bool)) -> T1CallResult
+    (let* ((now-ms (cs/netbrokerstate-now-ms st))
+           (mtu (l2/linkfacts-mtu (t1state-link t1)))
+           (plen (len payload))
+           (max-udp (fx- mtu 28)))
+      (cond
+        ((not (fx= (cs/netcaller-boot-id caller) (cs/netbrokerstate-boot-id st)))
+         (t1-trap-fail st t1 "ERR_PERM"))
+        ((not (cs/net-principal-live-p st caller))
+         (t1-trap-fail st t1 "ERR_STALE"))
+        ;; Step 0: trap-level immutable-input & shape check BEFORE endpoint/ARP/stored-terminal!
+        ((or (not input-private-frozen) (fx< plen 1) (fx> plen max-udp))
+         (t1-trap-fail st t1 "ERR_ARG"))
+        ((not (t1-handle-owned-p st caller handle handle-gen))
+         (t1-trap-fail st t1 "ERR_PERM"))
+        (t
+         (let ((idx (t1-find-ep-loop 0 (t1state-endpoints t1) handle handle-gen)))
+           (if (fx< idx 0)
+             (t1-trap-fail st t1 "ERR_PERM")
+             (let* ((t1a (net-t1-check-clock t1 now-ms))
+                    (ep (get (t1state-endpoints t1a) idx))
+                    (stored (t1endpointslot-stored-terminal ep))
+                    (oid (t1endpointslot-op-id ep))
+                    (op (get (cs/netbrokerstate-ops st) oid)))
+               (cond
+                 ;; Step 1: stored terminal result or ESTABLISHED permit check.
+                 ((not (null stored))
+                  (make-t1callresult "" st t1a stored "" nil))
+                 ((not (t1-established-ok-p st t1a ep))
+                  (t1-finalize-ep st t1a idx
+                                  (core/net-source-invalidation-reason
+                                    st oid (cs/oprecord-slot-id op)
+                                    (t1state-ifc-id t1a) (l2/linkfacts-ifc-epoch (t1state-link t1a)))))
+                 (t
+                  ;; Step 2: S8 check without charging.
+                  (let ((s2-err (t1-send-step2-check st t1a caller ep plen)))
+                    (if (not (equal s2-err ""))
+                      (t1-select-call-err st t1a idx s2-err)
+                      ;; Step 3: ARP lookup ALWAYS adds PEER to op.deps (hit OR miss).
+                      (let* ((st-p (core/net-op-add-dep-ingress st oid (cs/DEP-PEER)))
+                             (c (get (cs/netbrokerstate-conns st-p) (t1endpointslot-conn-id ep)))
+                             (nh (cs/connrecord-next-hop c))
+                             (lk (l2/l2l3-arp-cache-lookup (t1state-arp t1a) nh now-ms))
+                             (t1-lk (make-t1state (t1state-ifc-id t1a) (t1state-link t1a)
+                                                  (t1state-clock t1a) (car lk)
+                                                  (t1state-icmp-rate t1a) (t1state-tx-free-credits t1a)
+                                                  (t1state-endpoints t1a) (t1state-rx-hold t1a)
+                                                  (t1state-next-ip-id t1a))))
+                        (match (cdr lk)
+                          ((res/Some hw-addr)
+                           ;; ARP HIT: reserve TX credit or ERR_LIMIT.
+                           (if (fx<= (t1state-tx-free-credits t1-lk) 0)
+                             (t1-select-call-err st-p t1-lk idx "ERR_LIMIT")
+                             (t1-send-steps45 st-p t1-lk idx hw-addr payload)))
+                          ((res/None)
+                           ;; ARP MISS: send ARP request only if BOTH rate credit and TX credit free,
+                           ;; and ESTABLISHED + merge succeed (never post ARP after quarantine!).
+                           (if (fx<= (t1state-tx-free-credits t1-lk) 0)
+                             (t1-select-call-err st-p t1-lk idx "ERR_LIMIT")
+                             (match (l2/l2l3-arp-try-request (t1state-arp t1-lk) (t1state-link t1-lk) nh now-ms)
+                               ((res/Err _) (t1-select-call-err st-p t1-lk idx "ERR_LIMIT"))
+                               ((res/Ok ar)
+                                (let ((res-err (t1-select-call-err st-p t1-lk idx "ERR_LIMIT")))
+                                  (if (not (is-net-err-call-p (abi/netoutcome-res (t1callresult-outcome res-err))))
+                                    res-err
+                                    (match (l2/l2l3-make-post-tx (t1state-link t1-lk) 0 1 (cdr ar))
+                                      ((res/Err _) res-err)
+                                      ((res/Ok fc)
+                                       (let* ((t1r (t1callresult-t1 res-err))
+                                              (t1b (make-t1state
+                                                     (t1state-ifc-id t1r) (t1state-link t1r) (t1state-clock t1r)
+                                                     (car ar) (t1state-icmp-rate t1r)
+                                                     (fx- (t1state-tx-free-credits t1r) 1)
+                                                     (t1state-endpoints t1r) (t1state-rx-hold t1r)
+                                                     (t1state-next-ip-id t1r))))
+                                         (make-t1callresult
+                                           "" (t1callresult-broker res-err) t1b
+                                           (t1callresult-outcome res-err) "" fc)))))))))))))))))))))))
+
+  ;; Deliver one inbound UDP datagram into T1's single private RX hold (100 ms expiry, Section 6.6).
+  (def net-t1-rx-deliver ((st cs/NetBrokerState) (t1 T1State) (ep-idx i64)
+                          (payload str)) -> (pair cs/NetBrokerState T1State)
+    (let* ((now-ms (cs/netbrokerstate-now-ms st))
+           (t1a (net-t1-check-clock t1 now-ms))
+           (rxh (t1state-rx-hold t1a))
+           (hold-expired (and (t1rxhold-present rxh)
+                              (fx>= (fx- now-ms (t1rxhold-arrived-ms rxh)) (T1-RX-HOLD-MS))))
+           (slot-free (or (not (t1rxhold-present rxh)) hold-expired)))
+      (if (or (not slot-free) (fx< ep-idx 0) (fx>= ep-idx (T1-MAX-ENDPOINTS)) (fx<= (len payload) 0))
+        (cons st t1a)
+        (let ((ep (get (t1state-endpoints t1a) ep-idx)))
+          (if (or (not (t1endpointslot-in-use ep)) (not (t1-established-ok-p st t1a ep)))
+            (cons st t1a)
+            (let* ((st1 (core/net-op-add-dep-ingress st (t1endpointslot-op-id ep) (cs/DEP-PEER)))
+                   (rxh2 (make-t1rxhold t ep-idx (t1endpointslot-conn-gen ep) payload now-ms))
+                   (t1b (make-t1state (t1state-ifc-id t1a) (t1state-link t1a) (t1state-clock t1a)
+                                      (t1state-arp t1a) (t1state-icmp-rate t1a)
+                                      (t1state-tx-free-credits t1a) (t1state-endpoints t1a)
+                                      rxh2 (t1state-next-ip-id t1a))))
+              (cons st1 t1b)))))))
+
+  ;; T1 synchronous net-recv: enforces ownership, Step 1, 100 ms hold, ERR_SIZE, and max_resp_bytes quota.
+  (def net-t1-recv ((st cs/NetBrokerState) (t1 T1State) (caller cs/NetCaller)
+                    (handle i64) (handle-gen i64) (max-bytes i64)) -> T1CallResult
+    (let ((now-ms (cs/netbrokerstate-now-ms st)))
+      (cond
+        ((not (fx= (cs/netcaller-boot-id caller) (cs/netbrokerstate-boot-id st)))
+         (t1-trap-fail st t1 "ERR_PERM"))
+        ((not (cs/net-principal-live-p st caller))
+         (t1-trap-fail st t1 "ERR_STALE"))
+        ((fx<= max-bytes 0) (t1-trap-fail st t1 "ERR_ARG"))
+        ((not (t1-handle-owned-p st caller handle handle-gen))
+         (t1-trap-fail st t1 "ERR_PERM"))
+        (t
+         (let ((idx (t1-find-ep-loop 0 (t1state-endpoints t1) handle handle-gen)))
+           (if (fx< idx 0)
+             (t1-trap-fail st t1 "ERR_PERM")
+             (let* ((t1a (net-t1-check-clock t1 now-ms))
+                    (ep (get (t1state-endpoints t1a) idx))
+                    (stored (t1endpointslot-stored-terminal ep))
+                    (oid (t1endpointslot-op-id ep))
+                    (op (get (cs/netbrokerstate-ops st) oid)))
+               (cond
+                 ((not (null stored))
+                  (make-t1callresult "" st t1a stored "" nil))
+                 ((not (t1-established-ok-p st t1a ep))
+                  (t1-finalize-ep st t1a idx
+                                  (core/net-source-invalidation-reason
+                                    st oid (cs/oprecord-slot-id op)
+                                    (t1state-ifc-id t1a) (l2/linkfacts-ifc-epoch (t1state-link t1a)))))
+                 (t
+                  (let* ((rxh (t1state-rx-hold t1a))
+                         (expired (and (t1rxhold-present rxh)
+                                       (fx>= (fx- now-ms (t1rxhold-arrived-ms rxh)) (T1-RX-HOLD-MS))))
+                         (t1b (if expired
+                                (make-t1state (t1state-ifc-id t1a) (t1state-link t1a) (t1state-clock t1a)
+                                              (t1state-arp t1a) (t1state-icmp-rate t1a)
+                                              (t1state-tx-free-credits t1a) (t1state-endpoints t1a)
+                                              (make-t1rxhold nil -1 0 "" 0) (t1state-next-ip-id t1a))
+                                t1a))
+                         (rxh2 (t1state-rx-hold t1b)))
+                    (if (or (not (t1rxhold-present rxh2))
+                            (not (fx= (t1rxhold-ep-idx rxh2) idx))
+                            (not (fx= (t1rxhold-ep-gen rxh2) (t1endpointslot-conn-gen ep))))
+                      (make-t1callresult "" st t1b
+                                         (abi/make-netoutcome (abi/NetPending) "pending"
+                                                              (cs/oprecord-milestone op) 0
+                                                              (cs/oprecord-payload-claimed op)
+                                                              (cs/oprecord-payload-delivered op) ""
+                                                              handle handle-gen nil)
+                                         "" nil)
+                      (let* ((pay (t1rxhold-payload rxh2))
+                             (plen (len pay))
+                             (cid (t1endpointslot-conn-id ep))
+                             (c (get (cs/netbrokerstate-conns st) cid))
+                             (t1-drop (make-t1state (t1state-ifc-id t1b) (t1state-link t1b)
+                                                    (t1state-clock t1b) (t1state-arp t1b)
+                                                    (t1state-icmp-rate t1b) (t1state-tx-free-credits t1b)
+                                                    (t1state-endpoints t1b)
+                                                    (make-t1rxhold nil -1 0 "" 0)
+                                                    (t1state-next-ip-id t1b))))
+                        (cond
+                          ((fx< max-bytes plen)
+                           ;; Undersize buffer: NetErrCall(ERR_SIZE) merged with PEER, datagram KEPT!
+                           (t1-select-call-err st t1b idx "ERR_SIZE"))
+                          ((not (acc/os-net-chunk-admit (cs/connrecord-payload-recv c) plen
+                                                        (cs/connrecord-max-resp-bytes c)))
+                           ;; Over max_resp_bytes quota: drop datagram without delivering, return ERR_QUOTA!
+                           (t1-select-call-err st t1-drop idx "ERR_QUOTA"))
+                          (t
+                           (match (t1-prepare-merge st op (cs/oprecord-owner-dom op))
+                             ((res/Err stq) (t1-finalize-ep stq t1b idx "quarantined"))
+                             ((res/Ok st1)
+                              (let* ((c2 (t1-conn-charge-rx c plen))
+                                     (st1b (cs/net-broker-with-conns-resolves
+                                             st1 (put (cs/netbrokerstate-conns st1) cid c2)
+                                             (cs/netbrokerstate-resolves st1)))
+                                     (st2 (core/net-op-record-progress
+                                            st1b oid (cs/oprecord-milestone op)
+                                            (cs/oprecord-payload-claimed op)
+                                            (fx+ (cs/oprecord-payload-delivered op) plen)))
+                                     (op2 (get (cs/netbrokerstate-ops st2) oid)))
+                                (make-t1callresult "" st2 t1-drop
+                                                   (cs/net-outcome-ok "" (cs/oprecord-milestone op2) 0
+                                                                      (cs/oprecord-payload-claimed op2)
+                                                                      (cs/oprecord-payload-delivered op2) ""
+                                                                      handle handle-gen nil)
+                                                   pay nil))))))))))))))))))
+
+  ;; T1 net-poll: runs Step 1 result selection and FINALIZES an invalidated endpoint (Section 4.2, 6.6).
+  (def net-t1-poll ((st cs/NetBrokerState) (t1 T1State) (caller cs/NetCaller)
+                    (handle i64) (handle-gen i64)) -> T1CallResult
+    (cond
+      ((not (fx= (cs/netcaller-boot-id caller) (cs/netbrokerstate-boot-id st)))
+       (t1-trap-fail st t1 "ERR_PERM"))
+      ((not (cs/net-principal-live-p st caller))
+       (t1-trap-fail st t1 "ERR_STALE"))
+      ((not (t1-handle-owned-p st caller handle handle-gen))
+       (t1-trap-fail st t1 "ERR_PERM"))
+      (t
+       (let ((idx (t1-find-ep-loop 0 (t1state-endpoints t1) handle handle-gen)))
+         (if (fx< idx 0)
+           (t1-trap-fail st t1 "ERR_PERM")
+           (let* ((t1a (net-t1-check-clock t1 (cs/netbrokerstate-now-ms st)))
+                  (ep (get (t1state-endpoints t1a) idx))
+                  (stored (t1endpointslot-stored-terminal ep))
+                  (oid (t1endpointslot-op-id ep))
+                  (op (get (cs/netbrokerstate-ops st) oid)))
+             (cond
+               ((not (null stored))
+                (make-t1callresult "" st t1a stored "" nil))
+               ((not (t1-established-ok-p st t1a ep))
+                (t1-finalize-ep st t1a idx
+                                (if (not (l2/linkfacts-link-up (t1state-link t1a)))
+                                  "ifc_reset"
+                                  (core/net-source-invalidation-reason
+                                    st oid (cs/oprecord-slot-id op)
+                                    (t1state-ifc-id t1a) (l2/linkfacts-ifc-epoch (t1state-link t1a))))))
+               (t
+                (make-t1callresult "" st t1a
+                                   (cs/net-outcome-ok "" (cs/oprecord-milestone op) 0
+                                                      (cs/oprecord-payload-claimed op)
+                                                      (cs/oprecord-payload-delivered op) ""
+                                                      handle handle-gen nil)
+                                   "" nil)))))))))
+
+  ;; T1 net-close: enforces ownership, runs Step 1 selection, drops RX hold, refunds ledgers, updates next_open_not_before.
+  (def net-t1-close ((st cs/NetBrokerState) (t1 T1State) (caller cs/NetCaller)
+                     (handle i64) (handle-gen i64)) -> T1CallResult
+    (cond
+      ((not (fx= (cs/netcaller-boot-id caller) (cs/netbrokerstate-boot-id st)))
+       (t1-trap-fail st t1 "ERR_PERM"))
+      ((not (cs/net-principal-live-p st caller))
+       (t1-trap-fail st t1 "ERR_STALE"))
+      ((not (t1-handle-owned-p st caller handle handle-gen))
+       (t1-trap-fail st t1 "ERR_PERM"))
+      (t
+       (let ((idx (t1-find-ep-loop 0 (t1state-endpoints t1) handle handle-gen)))
+         (if (fx< idx 0)
+           (t1-trap-fail st t1 "ERR_PERM")
+           (let* ((now-ms (cs/netbrokerstate-now-ms st))
+                  (t1a (net-t1-check-clock t1 now-ms))
+                  (ep (get (t1state-endpoints t1a) idx))
+                  (stored (t1endpointslot-stored-terminal ep))
+                  (oid (t1endpointslot-op-id ep))
+                  (op (get (cs/netbrokerstate-ops st) oid))
+                  (reason (if (not (l2/linkfacts-link-up (t1state-link t1a)))
+                            "ifc_reset"
+                            (core/net-source-invalidation-reason
+                              st oid (cs/oprecord-slot-id op)
+                              (t1state-ifc-id t1a)
+                              (l2/linkfacts-ifc-epoch (t1state-link t1a)))))
+                  (s1-fin (if (and (null stored) (not (t1-established-ok-p st t1a ep)))
+                            (t1-finalize-ep st t1a idx reason)
+                            nil))
+                  (st-pre (if (null s1-fin) st (t1callresult-broker s1-fin)))
+                  (t1-pre (if (null s1-fin) t1a (t1callresult-t1 s1-fin)))
+                  (cr (core/net-close st-pre caller handle handle-gen))
+                  (cid (t1endpointslot-conn-id ep))
+                  (cgen (t1endpointslot-conn-gen ep))
+                  (st1a (core/net-ledger-refund (cs/netcallresult-state cr) cid))
+                  (has-posts (fx> (t1endpointslot-outstanding-posts ep) 0))
+                  ;; Retire ConnRecord + OpRecord immediately when idle (no outstanding TX posts).
+                  (st1 (if (and (not has-posts) (fx> cid 0)) (core/net-conn-retire st1a cid) st1a))
+                  (out
+                    (cond
+                      ((not (null stored)) stored)
+                      ((not (null s1-fin)) (t1callresult-outcome s1-fin))
+                      ((and (not has-posts) (not (core/net-quarantined-p st1)))
+                       (cs/net-outcome-ok "" (cs/oprecord-milestone op) 0
+                                          (cs/oprecord-payload-claimed op)
+                                          (cs/oprecord-payload-delivered op) ""
+                                          handle handle-gen nil))
+                      (t (cs/netcallresult-outcome cr))))
+                  (dl (sat-add-ms (sat-add-ms now-ms (t1endpointslot-drain-bound-ms ep)) (ifc/TUPLE-HOLD-MS)))
+                  (nb (if (fx> dl (t1endpointslot-next-open-not-before ep))
+                        dl
+                        (t1endpointslot-next-open-not-before ep)))
+                  (ep2 (make-t1endpointslot
+                         idx nil 0 0 0 (if has-posts cid 0) (if has-posts cgen 0)
+                         (t1endpointslot-port-cursor ep) 0 nb
+                         (t1endpointslot-outstanding-posts ep) (t1endpointslot-drain-bound-ms ep) nil))
+                  (rxh (t1state-rx-hold t1-pre))
+                  (rxh2 (if (and (t1rxhold-present rxh) (fx= (t1rxhold-ep-idx rxh) idx))
+                          (make-t1rxhold nil -1 0 "" 0)
+                          rxh))
+                  (t1b (make-t1state (t1state-ifc-id t1-pre) (t1state-link t1-pre) (t1state-clock t1-pre)
+                                     (t1state-arp t1-pre) (t1state-icmp-rate t1-pre)
+                                     (t1state-tx-free-credits t1-pre)
+                                     (put (t1state-endpoints t1-pre) idx ep2)
+                                     rxh2 (t1state-next-ip-id t1-pre))))
+             (make-t1callresult "" st1 t1b out "" nil)))))))
+
+  ;; Saturating non-negative millisecond addition (prevents 61-bit fixnum wraparound).
+  (def- sat-add-ms ((base-ms i64) (delta-ms i64)) -> i64
+    (let ((hi 1152921504606846975))
+      (cond ((fx<= delta-ms 0) base-ms)
+            ((fx> base-ms (fx- hi delta-ms)) hi)
+            (t (fx+ base-ms delta-ms)))))
+
+  ;; Account for a TX completion on T1; returns TX credit and moves monotone next_open_not_before if closed.
+  (def net-t1-tx-complete ((t1 T1State) (ep-idx i64) (is-arp bool) (now-ms i64)) -> T1State
+    (let* ((cr2 (if (fx< (t1state-tx-free-credits t1) (T1-TX-CREDITS-MAX))
+                  (fx+ (t1state-tx-free-credits t1) 1)
+                  (T1-TX-CREDITS-MAX)))
+           (eps2 (if (or is-arp (fx< ep-idx 0) (fx>= ep-idx (T1-MAX-ENDPOINTS)))
+                   (t1state-endpoints t1)
+                   (let* ((ep (get (t1state-endpoints t1) ep-idx))
+                          (rem (if (fx> (t1endpointslot-outstanding-posts ep) 0)
+                                 (fx- (t1endpointslot-outstanding-posts ep) 1)
+                                 0))
+                          (dl (sat-add-ms (sat-add-ms now-ms (t1endpointslot-drain-bound-ms ep)) (ifc/TUPLE-HOLD-MS)))
+                          (nb (if (and (not (t1endpointslot-in-use ep))
+                                       (fx> dl (t1endpointslot-next-open-not-before ep)))
+                                dl
+                                (t1endpointslot-next-open-not-before ep)))
+                          (ep2 (make-t1endpointslot
+                                 ep-idx (t1endpointslot-in-use ep)
+                                 (t1endpointslot-handle ep) (t1endpointslot-handle-gen ep)
+                                 (t1endpointslot-op-id ep) (t1endpointslot-conn-id ep)
+                                 (t1endpointslot-conn-gen ep) (t1endpointslot-port-cursor ep)
+                                 (t1endpointslot-local-port ep) nb rem
+                                 (t1endpointslot-drain-bound-ms ep)
+                                 (t1endpointslot-stored-terminal ep))))
+                     (put (t1state-endpoints t1) ep-idx ep2)))))
+      (make-t1state (t1state-ifc-id t1) (t1state-link t1) (t1state-clock t1)
+                    (t1state-arp t1) (t1state-icmp-rate t1) cr2 eps2
+                    (t1state-rx-hold t1) (t1state-next-ip-id t1))))
+
+  ;; Account for a TX completion on T1 and retire any drained closed endpoint's ConnRecord/OpRecord.
+  (def net-t1-tx-complete-broker ((st cs/NetBrokerState) (t1 T1State) (ep-idx i64)
+                                  (is-arp bool) (now-ms i64)) -> (pair cs/NetBrokerState T1State)
+    (let ((t1a (net-t1-tx-complete t1 ep-idx is-arp now-ms)))
+      (if (or is-arp (fx< ep-idx 0) (fx>= ep-idx (T1-MAX-ENDPOINTS)))
+        (cons st t1a)
+        (let* ((ep (get (t1state-endpoints t1a) ep-idx))
+               (cid (t1endpointslot-conn-id ep)))
+          (if (and (not (t1endpointslot-in-use ep))
+                   (fx= (t1endpointslot-outstanding-posts ep) 0)
+                   (fx> cid 0))
+            (let* ((st2 (core/net-conn-retire st cid))
+                   (ep2 (make-t1endpointslot
+                          ep-idx nil 0 0 0 0 0 (t1endpointslot-port-cursor ep) 0
+                          (t1endpointslot-next-open-not-before ep) 0
+                          (t1endpointslot-drain-bound-ms ep) nil))
+                   (t1b (make-t1state (t1state-ifc-id t1a) (t1state-link t1a) (t1state-clock t1a)
+                                      (t1state-arp t1a) (t1state-icmp-rate t1a)
+                                      (t1state-tx-free-credits t1a)
+                                      (put (t1state-endpoints t1a) ep-idx ep2)
+                                      (t1state-rx-hold t1a) (t1state-next-ip-id t1a))))
+              (cons st2 t1b))
+            (cons st t1a)))))))

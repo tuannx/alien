@@ -1,0 +1,427 @@
+;;; Internal to jsonpath. RFC 9535 literal and name scanning, numeric comparison, and slice arithmetic.
+
+(module jtools.jsonpath_lex
+  (export fix-max all-digits? digits-val digit?
+          big-text-ok? int-digits-ok? f64-finite? gen-cmp flip
+          f64-cmp int-f64-cmp Pr slice-none clamp-opt
+          byte-in? byte-is? name-char-len name-end blank?
+          parse-opt-int parse-int scan-number parse-string cmp-op-at
+          fn-result fn-name-end fn-id fn-params slice-norm
+          utf8-count POk PFail)
+  (import json_scan :as scan)
+  (import common_util :as _cu)
+
+  ;; Largest fixnum; exact integers beyond +-this bound are JBig.
+  (def- fix-max () -> i64
+    1152921504606846975)
+
+  ;; Erases a value's static type without touching its representation, so classified raw JSON values and BigInts
+  ;; never meet a narrowing parameter guard.
+  (def- (cast a b) ((x a)) -> b
+    (let ((k 1)) (vec-ref (vec 0 x) k)))
+
+  ;; True when every byte of s in [i, n) is an ASCII digit (strictly bounded 8-byte u64 SWAR, O(1) stack).
+  (def- all-digits? ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx<= (fx+ i 8) n)
+       (if (u64= (u64-xor (scan/swar8-range (bytes-u64-at s i) 48 57) (scan/swar8-u64 128)) (u64 0))
+         (all-digits? s (fx+ i 8) n)
+         nil))
+      ((fx>= i n) t)
+      ((digit? (byte s i)) (all-digits? s (fx+ i 1) n))
+      (t nil)))
+
+  ;; Decimal value of the digits s[i, n) added to acc (callers bound the digit count).
+  (def- digits-val ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc (digits-val s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+
+  ;; True for an ASCII decimal digit byte.
+  (def- digit? ((b i64)) -> bool
+    (and (fx>= b 48) (fx<= b 57)))
+
+  ;; True for canonical decimal integer text (optional "-", no leading zeros, 1 to 4300 digits).
+  (def- big-text-ok? ((d str)) -> bool
+    (let* ((n (len d))
+           (s (if (and (fx> n 0) (fx= (byte d 0) 45)) 1 0))
+           (nd (fx- n s)))
+      (and (fx> nd 0) (fx<= nd 4300) (or (fx= nd 1) (not (fx= (byte d s) 48))) (all-digits? d s n))))
+
+  ;; True when the exact integer n has at most 4300 decimal digits (the json literal limit), checking magnitude
+  ;; against 2^128 before building 10^4300.
+  (def- (int-digits-ok? a) ((n a)) -> bool
+    (let ((v (int n)))
+      (or (and (> v -340282366920938463463374607431768211456) (< v 340282366920938463463374607431768211456))
+          (let ((bound (int (pow10-loop 4300 (cast 1) (cast 10)))))
+            (and (> v (- 0 bound)) (< v bound))))))
+
+  ;; acc times base^e by binary squaring (exact integers of any size).
+  (def- (pow10-loop r) ((e i64) (acc r) (base r)) -> r
+    (cond
+      ((fx<= e 0) acc)
+      ((fx= (fxand e 1) 1) (pow10-loop (fxshr e 1) (cast (* (int acc) (int base))) (cast (* (int base) (int base)))))
+      (t (pow10-loop (fxshr e 1) acc (cast (* (int base) (int base)))))))
+
+  ;; True when x is neither infinite nor NaN.
+  (def- f64-finite? ((x f64)) -> bool
+    (let ((d (f64- x x))) (f64= d d)))
+
+  ;; Three-way comparison of two exact integers of any size.
+  (def- (gen-cmp a b) ((x a) (y b)) -> i64
+    (let ((p (int x))
+          (q (int y)))
+      (cond
+        ((< p q) -1)
+        ((> p q) 1)
+        (t 0))))
+
+  ;; Negates a three-way result, keeping 2 (unordered).
+  (def- flip ((c i64)) -> i64
+    (if (fx= c 2) 2 (fx- 0 c)))
+
+  ;; Three-way comparison of doubles, or 2 when either is NaN.
+  (def- f64-cmp ((x f64) (y f64)) -> i64
+    (cond
+      ((f64< x y) -1)
+      ((f64> x y) 1)
+      ((f64= x y) 0)
+      (t 2)))
+
+  ;; Orders exact integer n against double x by exact value (-1, 0 or 1), or 2 when x is NaN.
+  (def- (int-f64-cmp a) ((n a) (x f64)) -> i64
+    (cond
+      ((not (f64= x x)) 2)
+      ((f64> x 1.7976931348623157e308) -1)
+      ((f64< x -1.7976931348623157e308) 1)
+      (t
+       (let ((m (int n))
+             (fl (int (f64-floor-exact x))))
+         (cond
+           ((< m fl) -1)
+           ((> m fl) 1)
+           ((f64-integral? x) 0)
+           (t -1))))))
+
+  ;; True when finite x has no fractional part.
+  (def- f64-integral? ((x f64)) -> bool
+    (or (f64> x 9007199254740991.0) (f64< x -9007199254740991.0) (f64= (f64 (f64->int x)) x)))
+
+  ;; Exact integer floor of finite x (a BigInt from 2^62 up, rebuilt from x's significand and exponent).
+  (def- (f64-floor-exact r) ((x f64)) -> r
+    (if (and (f64< x 4.611686018427388e18) (f64> x -4.611686018427388e18))
+      (let ((t0 (f64->int x)))
+        (if (and (f64< x 0.0) (not (f64= (f64 t0) x))) (cast (- t0 1)) (cast t0)))
+      (let ((neg (f64< x 0.0)))
+        (f64-big-loop (if neg (f64* x -1.0) x) 0 neg))))
+
+  ;; Halves y exactly until it fits 53 bits, then scales the integer significand back by 2^e.
+  (def- (f64-big-loop r) ((y f64) (e i64) (neg bool)) -> r
+    (if (f64< y 9007199254740992.0)
+      (let ((mag (* (f64->int y) (int (pow10-loop e (cast 1) (cast 2))))))
+        (cast (if neg (- 0 mag) mag)))
+      (f64-big-loop (f64/ y 2.0) (fx+ e 1) neg)))
+
+  ;; Parse outcome with the position after the parsed text, or a message and the failing position.
+  (data (Pr a)
+    (POk (v a) (pos i64))
+    (PFail (msg str) (pos i64)))
+
+  ;; Sentinel for an omitted slice part (outside the I-JSON range that every written integer must fit).
+  (def- slice-none () -> i64
+    1152921504606846975)
+
+  ;; Largest magnitude of an index or slice integer (2^53 - 1, the I-JSON range).
+  (def- ijson-max () -> i64
+    9007199254740991)
+
+  ;; Clamps a 64-bit option into [0, hi] with generic comparisons, so BigInt-sized values never meet a fixnum guard.
+  (def- (clamp-opt a) ((x a) (hi i64)) -> i64
+    (let ((v (int x)))
+      (cond
+        ((< v 0) 0)
+        ((> v hi) hi)
+        (t v))))
+
+  ;; True when byte i of s exists and lies in [lo, hi].
+  (def- byte-in? ((s str) (i i64) (n i64) (lo i64) (hi i64)) -> bool
+    (and (fx< i n) (let ((b (byte s i))) (and (fx>= b lo) (fx<= b hi)))))
+
+  ;; True when byte i of s is b.
+  (def- byte-is? ((s str) (i i64) (n i64) (b i64)) -> bool
+    (and (fx< i n) (fx= (byte s i) b)))
+
+  ;; Bytes taken by a member-name character at i (letters, "_", any non-ASCII scalar, and digits unless first), or 0.
+  (def- name-char-len ((s str) (i i64) (n i64) (first bool)) -> i64
+    (if (fx>= i n)
+      0
+      (let ((b (byte s i)))
+        (cond
+          ((or (_cu/ascii-alpha? b) (fx= b 95)) 1)
+          ((digit? b) (if first 0 1))
+          ((fx>= b 128) (scan/utf8-len s i n))
+          (t 0)))))
+
+  ;; End of the member-name characters starting at i using strictly bounded 8-byte u64 SWAR over [A-Za-z0-9_],
+  ;; delegating non-ASCII (>= 128) bytes to scan/utf8-len (borrow/carry-free; O(1) Wasm32 stack).
+  (def- name-end ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx<= (fx+ i 8) n)
+       (let* ((w (bytes-u64-at s i))
+              (wl (u64-or w (scan/swar8-u64 32)))
+              (alpha (u64-and (scan/swar8-range wl 97 122) (u64-not w)))
+              (ok (u64-or alpha (u64-or (scan/swar8-range w 48 57) (scan/swar8-eq w 95))))
+              (bad (u64-xor ok (scan/swar8-u64 128))))
+         (if (u64= bad (u64 0))
+           (name-end s (fx+ i 8) n)
+           (let ((j (fx+ i (scan/swar8-hit bad))))
+             (if (fx>= (byte s j) 128)
+               (let ((k (scan/utf8-len s j n)))
+                 (if (fx= k 0) j (name-end s (fx+ j k) n)))
+               j)))))
+      (t (let ((k (name-char-len s i n nil)))
+           (if (fx= k 0) i (name-end s (fx+ i k) n))))))
+
+  ;; True for a blank byte (space, tab, line feed, carriage return).
+  (def- blank? ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+
+  ;; Parses an integer at i when one starts there, else yields slice-none without consuming anything.
+  (def- parse-opt-int ((s str) (i i64) (n i64)) -> (Pr i64)
+    (if (or (byte-is? s i n 45) (byte-in? s i n 48 57)) (parse-int s i n) (POk (slice-none) i)))
+
+  ;; Parses an RFC 9535 int ("0" or an optionally negative decimal without leading zeros) within +-(2^53 - 1).
+  (def- parse-int ((s str) (i i64) (n i64)) -> (Pr i64)
+    (let* ((neg (byte-is? s i n 45))
+           (d (if neg (fx+ i 1) i)))
+      (cond
+        ((not (byte-in? s d n 48 57)) (PFail "expected an integer" d))
+        ((fx= (byte s d) 48)
+         (cond
+           (neg (PFail "negative zero is not a valid integer" i))
+           ((byte-in? s (fx+ d 1) n 48 57) (PFail "leading zeros are not allowed" i))
+           (t (POk 0 (fx+ d 1)))))
+        (t
+         (let ((e (digit-run s d n)))
+           (if (fx> (fx- e d) 16)
+             (PFail "integer outside the I-JSON range" i)
+             (let ((v (digits-val s d e 0)))
+               (if (fx> v (ijson-max)) (PFail "integer outside the I-JSON range" i) (POk (if neg (fx- 0 v) v) e)))))))))
+
+  ;; Scans a JSON number token, returning the end or error position, whether it represents a float, and an optional error.
+  (def- scan-number ((s str) (i i64) (n i64)) -> (values i64 bool (? str))
+    (let* ((d (if (byte-is? s i n 45) (fx+ i 1) i)))
+      (cond
+        ((not (byte-in? s d n 48 57)) (values i nil "invalid number literal"))
+        ((and (fx= (byte s d) 48) (byte-in? s (fx+ d 1) n 48 57)) (values i nil "leading zeros are not allowed"))
+        (t
+         (let* ((e1 (digit-run s d n))
+                (frac (byte-is? s e1 n 46))
+                (e2 (if frac (digit-run s (fx+ e1 1) n) e1)))
+           (if (and frac (fx= e2 (fx+ e1 1)))
+             (values e2 nil "fraction needs digits")
+             (let* ((ex (or (byte-is? s e2 n 101) (byte-is? s e2 n 69)))
+                    (es (if (and ex (or (byte-is? s (fx+ e2 1) n 43) (byte-is? s (fx+ e2 1) n 45))) (fx+ e2 2) (fx+ e2 1)))
+                    (e3 (if ex (digit-run s es n) e2)))
+               (cond
+                 ((and ex (fx= e3 es)) (values e3 nil "exponent needs digits"))
+                 ((or frac ex) (values e3 t nil))
+                 ((fx> (fx- e1 d) 4300) (values i nil "integer literal exceeds 4300 digits"))
+                 (t (values e1 nil nil))))))))))
+
+  ;; End of the run of ASCII digits starting at i using strictly bounded 8-byte u64 SWAR (O(1) stack).
+  (def- digit-run ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx<= (fx+ i 8) n)
+       (let ((bad (u64-xor (scan/swar8-range (bytes-u64-at s i) 48 57) (scan/swar8-u64 128))))
+         (if (u64= bad (u64 0)) (digit-run s (fx+ i 8) n) (fx+ i (scan/swar8-hit bad)))))
+      ((byte-in? s i n 48 57) (digit-run s (fx+ i 1) n))
+      (t i)))
+
+  ;; Value of the four hex digits at i, or -1.
+  (def- hex4 ((s str) (i i64) (n i64)) -> i64
+    (if (fx> (fx+ i 4) n)
+      -1
+      (let ((a (_cu/hex-val (byte s i)))
+            (b (_cu/hex-val (byte s (fx+ i 1))))
+            (c (_cu/hex-val (byte s (fx+ i 2))))
+            (e (_cu/hex-val (byte s (fx+ i 3)))))
+        (if (or (fx< a 0) (fx< b 0) (fx< c 0) (fx< e 0)) -1 (fx+ (fx* a 4096) (fx+ (fx* b 256) (fx+ (fx* c 16) e)))))))
+
+  ;; UTF-8 encoding of a Unicode scalar value.
+  (def- utf8-encode ((cp i64)) -> str
+    (cond
+      ((fx< cp 128) (bytes-byte cp))
+      ((fx< cp 2048) (cat (bytes-byte (fx+ 192 (fxshr cp 6))) (bytes-byte (fx+ 128 (fxand cp 63)))))
+      ((fx< cp 65536)
+       (cat (bytes-byte (fx+ 224 (fxshr cp 12))) (bytes-byte (fx+ 128 (fxand (fxshr cp 6) 63)))
+            (bytes-byte (fx+ 128 (fxand cp 63)))))
+      (t
+       (cat (bytes-byte (fx+ 240 (fxshr cp 18))) (bytes-byte (fx+ 128 (fxand (fxshr cp 12) 63)))
+            (bytes-byte (fx+ 128 (fxand (fxshr cp 6) 63))) (bytes-byte (fx+ 128 (fxand cp 63)))))))
+
+  ;; Parses a single- or double-quoted string literal at i into its decoded UTF-8 text.
+  (def- parse-string ((s str) (i i64) (n i64)) -> (Pr str)
+    (str-loop s (byte s i) (fx+ i 1) (fx+ i 1) n))
+
+  ;; Strictly bounded 8-byte u64 SWAR scanner for JSONPath string body runs stopping on quote q, backslash (92),
+  ;; control bytes (< 32), or EOF; validates multi-byte UTF-8 inline and returns (-1 - pos) on invalid UTF-8.
+  ;; Borrow/carry-free across all 256 byte values; strictly self-tail-recursive (O(1) Wasm32 stack).
+  (def- str-scan-run ((s str) (q i64) (j i64) (n i64)) -> i64
+    (cond
+      ((fx<= (fx+ j 8) n)
+       (let* ((w (bytes-u64-at s j))
+              (h (scan/swar8-u64 128))
+              (ctrl-hi (u64-and (u64-or (u64-not (u64- (u64-or w h) (scan/swar8-u64 32))) w) h))
+              (spec (u64-or ctrl-hi (u64-or (scan/swar8-eq w q) (scan/swar8-eq w 92)))))
+         (if (u64= spec (u64 0))
+           (str-scan-run s q (fx+ j 8) n)
+           (let* ((p (fx+ j (scan/swar8-hit spec))) (c (byte s p)))
+             (cond
+               ((fx= c q) p)
+               ((fx>= c 128)
+                (let ((k (scan/utf8-len s p n)))
+                  (if (fx= k 0) (fx- -1 p) (str-scan-run s q (fx+ p k) n))))
+               (t p))))))
+      ((fx>= j n) j)
+      (t (let ((c (byte s j)))
+           (cond
+             ((or (fx= c q) (fx= c 92) (fx< c 32)) j)
+             ((fx< c 128) (str-scan-run s q (fx+ j 1) n))
+             (t (let ((k (scan/utf8-len s j n)))
+                  (if (fx= k 0) (fx- -1 j) (str-scan-run s q (fx+ j k) n)))))))))
+
+  ;; Appends Unicode scalar cp as UTF-8 bytes directly into out.
+  (def- push-cp ((out !strbuf) (cp i64)) -> !strbuf
+    (if (fx< cp 128) (strbuf-push-byte! out cp) (strbuf-push-str! out (utf8-encode cp))))
+
+  ;; Scans an escape-free literal body (begun at st) up to the closing quote q and returns it as one slice; the
+  ;; first backslash moves decoding into one growing buffer, so escapes cost no list cells (16 MB held 784 MB live).
+  (def- str-loop ((s str) (q i64) (st i64) (j0 i64) (n i64)) -> (Pr str)
+    (let ((j (str-scan-run s q j0 n)))
+      (cond
+        ((fx< j 0) (PFail "invalid UTF-8 in string literal" (fx- -1 j)))
+        ((fx>= j n) (PFail "unterminated string literal" j))
+        (t (let ((c (byte s j)))
+             (cond
+               ((fx= c q) (POk (sub s st j) (fx+ j 1)))
+               ((fx= c 92)
+                (bind ((nxt i64) (cp i64) (err str)) (decode-escape s q j n)
+                  (if (fx< nxt 0)
+                    (PFail err (fx- -1 nxt))
+                    (str-buf-loop s q nxt n (push-cp (strbuf-push-slice! (strbuf-new 64) s st j) cp)))))
+               (t (PFail "control character in string literal" j))))))))
+
+  ;; Continues a literal after an escape (self-tail-recursive for O(1) Wasm32 stack): out holds decoded text before st.
+  (def- str-buf-loop ((s str) (q i64) (st i64) (n i64) (out !strbuf)) -> (Pr str)
+    (let ((j (str-scan-run s q st n)))
+      (cond
+        ((fx< j 0) (PFail "invalid UTF-8 in string literal" (fx- -1 j)))
+        ((fx>= j n) (PFail "unterminated string literal" j))
+        (t (let ((c (byte s j)))
+             (cond
+               ((fx= c q) (POk (strbuf-to-str (strbuf-push-slice! out s st j)) (fx+ j 1)))
+               ((fx= c 92)
+                (bind ((nxt i64) (cp i64) (err str)) (decode-escape s q j n)
+                  (if (fx< nxt 0)
+                    (PFail err (fx- -1 nxt))
+                    (str-buf-loop s q nxt n (push-cp (strbuf-push-slice! out s st j) cp)))))
+               (t (PFail "control character in string literal" j))))))))
+
+  ;; Decodes a one-byte escape, or returns -1 when it needs Unicode decoding or rejection.
+  (def- short-escape-byte ((e i64) (q i64)) -> i64
+    (if (fx= e q)
+      q
+      (case e
+        ((98) 8)
+        ((102) 12)
+        ((110) 10)
+        ((114) 13)
+        ((116) 9)
+        ((47 92) e)
+        (else -1))))
+
+  ;; Decodes the escape sequence at j (a backslash) inside a string quoted by q, returning (values next-pos cp err)
+  ;; where next-pos < 0 encodes failure at (-1 - next-pos).
+  (def- decode-escape ((s str) (q i64) (j i64) (n i64)) -> (values i64 i64 str)
+    (if (fx>= (fx+ j 1) n)
+      (values (fx- -1 j) 0 "unterminated string literal")
+      (let* ((e (byte s (fx+ j 1)))
+             (k (fx+ j 2))
+             (b (short-escape-byte e q)))
+        (cond
+          ((fx>= b 0) (values k b ""))
+          ((fx= e 117)
+           (let ((u (hex4 s k n)))
+             (cond
+               ((fx< u 0) (values (fx- -1 j) 0 "invalid \\u escape"))
+               ((and (fx>= u 56320) (fx<= u 57343)) (values (fx- -1 j) 0 "unpaired low surrogate escape"))
+               ((and (fx>= u 55296) (fx<= u 56319))
+                (let ((lo (if (and (byte-is? s (fx+ k 4) n 92) (byte-is? s (fx+ k 5) n 117)) (hex4 s (fx+ k 6) n) -1)))
+                  (if (and (fx>= lo 56320) (fx<= lo 57343))
+                    (values (fx+ k 10) (fx+ 65536 (fx+ (fx* (fx- u 55296) 1024) (fx- lo 56320))) "")
+                    (values (fx- -1 j) 0 "unpaired high surrogate escape"))))
+               (t (values (fx+ k 4) u "")))))
+          (t (values (fx- -1 j) 0 "invalid escape in string literal"))))))
+
+  ;; Comparison operator code and length at q (op codes as in ExCmp), or (values -1 0).
+  (def- cmp-op-at ((s str) (q i64) (n i64)) -> (values i64 i64)
+    (let ((eq2 (byte-is? s (fx+ q 1) n 61)))
+      (cond
+        ((and (byte-is? s q n 61) eq2) (values 0 2))
+        ((and (byte-is? s q n 33) eq2) (values 1 2))
+        ((byte-is? s q n 60) (if eq2 (values 3 2) (values 2 1)))
+        ((byte-is? s q n 62) (if eq2 (values 5 2) (values 4 1)))
+        (t (values -1 0)))))
+
+  ;; Function result type: 0 ValueType, 1 LogicalType, 2 NodesType.
+  (def- fn-result ((id i64)) -> i64
+    (if (fx< id 3) 0 1))
+
+  ;; End of the function-name characters (a-z, 0-9, "_") from i using strictly bounded 8-byte u64 SWAR (O(1) stack).
+  (def- fn-name-end ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx<= (fx+ i 8) n)
+       (let* ((w (bytes-u64-at s i))
+              (ok (u64-or (scan/swar8-range w 97 122) (u64-or (scan/swar8-range w 48 57) (scan/swar8-eq w 95))))
+              (bad (u64-xor ok (scan/swar8-u64 128))))
+         (if (u64= bad (u64 0)) (fn-name-end s (fx+ i 8) n) (fx+ i (scan/swar8-hit bad)))))
+      ((or (byte-in? s i n 97 122) (byte-in? s i n 48 57) (byte-is? s i n 95)) (fn-name-end s (fx+ i 1) n))
+      (t i)))
+
+  ;; Function id of a supported function extension name, or -1.
+  (def- fn-id ((w str)) -> i64
+    (cond
+      ((equal w "length") 0)
+      ((equal w "count") 1)
+      ((equal w "value") 2)
+      (t -1)))
+
+  ;; Parameter types of a function: 0 ValueType, 1 LogicalType, 2 NodesType.
+  (def- fn-params ((id i64)) -> (list i64)
+    (if (fx= id 0) (list 0) (list 2)))
+
+  ;; Normalizes an RFC 9535 slice (section 2.3.4.2.2) over length n into (values step from to): defaults, negative
+  ;; indices and bounds applied; elements from, from+step, ... strictly before to are selected (none when step is 0).
+  (def- slice-norm ((n i64) (st i64) (en i64) (sp i64)) -> (values i64 i64 i64)
+    (let* ((step (if (fx= sp (slice-none)) 1 sp))
+           (start (cond
+                    ((not (fx= st (slice-none))) (if (fx< st 0) (fx+ n st) st))
+                    ((fx>= step 0) 0)
+                    (t (fx- n 1))))
+           (end (cond
+                  ((not (fx= en (slice-none))) (if (fx< en 0) (fx+ n en) en))
+                  ((fx>= step 0) n)
+                  (t (fx- -1 n)))))
+      (if (fx>= step 0)
+        (values step (_cu/clampi start 0 n) (_cu/clampi end 0 n))
+        (values step (_cu/clampi start -1 (fx- n 1)) (_cu/clampi end -1 (fx- n 1))))))
+
+  ;; Number of Unicode scalar values in UTF-8 text s (non-continuation bytes) via bounded 8-byte u64 SWAR + i64-popcnt.
+  ;; Bit 7 of (w & ~(w << 1)) & 0x8080...80 is 1 iff byte k is 0x80..0xbf (exact across all 256 byte values, O(1) stack).
+  (def- utf8-count ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (cond
+      ((fx<= (fx+ i 8) n)
+       (let* ((w (bytes-u64-at s i))
+              (cont (u64-and (u64-and w (u64-not (u64-shl w 1))) (scan/swar8-u64 128))))
+         (utf8-count s (fx+ i 8) n (fx+ acc (fx- 8 (i64-popcnt cont))))))
+      ((fx>= i n) acc)
+      (t (utf8-count s (fx+ i 1) n (if (fx= (fxand (byte s i) 192) 128) acc (fx+ acc 1)))))))

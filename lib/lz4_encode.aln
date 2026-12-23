@@ -6,21 +6,10 @@
   (import result :as res)
   (import compress_bytes :as b)
 
-  ;; Multiplies the low 40 bits (5 bytes) of w64 by liblz4's prime5bytes constant (889523592379).
-  (defmacro hash5-mul (w64)
-    `(u64* (u64-shl ,w64 24) 889523592379))
-
-  ;; Extracts a low masked fixnum field from a u64.
-  (defmacro u64-fx (x mask)
-    `(let ((m# (u64-and ,x ,mask))) (if (fixnump m#) m# 0)))
-
-  ;; Byte offset (0..16380, stride 4) of the 12-bit L1-resident hash slot.
-  (defmacro hash5-off (hm)
-    `(u64-fx (u64-shr ,hm 50) 16380))
-
-  ;; Packs bit-31 sentinel (2147483648) | 5-bit collision tag (bits 26..30) | 26-bit ip in pure unboxed u64.
-  (defmacro hash5-ent-u64 (hm ip)
-    `(u64-or (u64-or (u64-and (u64-shr ,hm 21) 2080374784) 2147483648) (u64 ,ip)))
+  ;; Exact liblz4 64-bit 5-byte 11-bit L1-resident u16 hash byte offset (0..4094, stride 2 -> 4096 B = K <= 4096 ipa-ub 0-BCE!).
+  (defmacro hash5-off16 (w64)
+    `(let ((m# (u64-and (u64-shr (u64* (u64-shl ,w64 24) 889523592379) 51) 4094)))
+       (if (fixnump m#) m# 0)))
 
   ;; Index (0..7) of the lowest nonzero byte in a nonzero 64-bit XOR word via hardware CTZ.
   (defmacro ctz-byte (x)
@@ -31,20 +20,12 @@
   (def- freeze-u8! ((buf !u8-vec) (op i64)) -> str
     (if (fx= op 0) "" (bytes-from-tvec buf 0 op)))
 
-  ;; Fast 16-byte unrolled forward match extender for cold/long matches in scan-outer.
+  ;; Compact 8-byte XOR+CTZ forward match extender for cold/long matches in emit-cold-step!.
   (def- match-end ((s str) (a i64) (c i64) (end i64)) -> i64
     (cond
-      ((fx<= (fx+ c 16) end)
-       (let ((x0 (u64-xor (bytes-u64-at s a) (bytes-u64-at s c))))
-         (if (not (u64= x0 0)) (fx+ c (ctz-byte x0))
-           (let ((x1 (u64-xor (bytes-u64-at s (fx+ a 8)) (bytes-u64-at s (fx+ c 8)))))
-             (if (u64= x1 0) (match-end s (fx+ a 16) (fx+ c 16) end) (fx+ (fx+ c 8) (ctz-byte x1)))))))
       ((fx<= (fx+ c 8) end)
        (let ((x (u64-xor (bytes-u64-at s a) (bytes-u64-at s c))))
          (if (u64= x 0) (match-end s (fx+ a 8) (fx+ c 8) end) (fx+ c (ctz-byte x)))))
-      ((fx<= (fx+ c 4) end)
-       (let ((x (fxxor (bytes-u32-at s a) (bytes-u32-at s c))))
-         (if (fx= x 0) (match-end s (fx+ a 4) (fx+ c 4) end) (fx+ c (ctz-byte x)))))
       ((and (fx< c end) (fx= (byte s a) (byte s c))) (match-end s (fx+ a 1) (fx+ c 1) end))
       (t c)))
 
@@ -57,40 +38,31 @@
   ;; Accounts for an LZ4 length extension before any bytes are written.
   (def- ext-size ((n i64)) -> i64 (if (fx< n 15) 0 (fx+ 1 (fx/ (fx- n 15) 255))))
 
-  ;; Ensures buf has output capacity >= need at buf[0..cap) (physical len = cap + 16464, preserving hash table at cap+64).
+  ;; Ensures buf has output capacity >= need at buf[0..cap) (physical len = cap + 4224: 112B slack + 16B trailer + 4096B u16 hash table at u-4096).
   (def- ensure-buf! ((buf !u8-vec) (op i64) (need i64)) -> !u8-vec
-    (let ((cur (fx- (u8-vec-len buf) 16464)))
+    (let ((cur (fx- (u8-vec-len buf) 4224)))
       (cond
         ((fx> need 67108864) (u8-vec-make 0 0))
         ((fx<= need cur) buf)
         (t (let* ((d2 (fxshl cur 1))
                   (nc0 (if (fx> need d2) need d2))
                   (nc (b/min-size 67108864 nc0))
-                  ((nb !u8-vec) (u8-vec-make (fx+ nc 16464) 0))
+                  ((nb !u8-vec) (u8-vec-make (fx+ nc 4224) 0))
                   ((nb1 !u8-vec) (if (fx= op 0) nb (u8-vec-copy nb 0 buf 0 op))))
-             (u8-vec-copy nb1 (fx+ nc 64) buf (fx+ cur 64) 16384))))))
+             (u8-vec-copy nb1 (fx+ nc 128) buf (fx+ cur 128) 4096))))))
 
-  ;; Writes an LZ4 length extension (n >= 0 after subtracting 15) into buf at op using u64 0xFF bursts.
+  ;; Writes an LZ4 length extension (n >= 0 after subtracting 15) into buf at op.
   (def- write-ext! ((buf !u8-vec) (op i64) (n i64)) -> !u8-vec
-    (cond
-      ((fx>= n 2040) (write-ext! (u8-vec-set-u64 buf op (u64 -1)) (fx+ op 8) (fx- n 2040)))
-      ((fx>= n 1020) (write-ext! (u8-vec-set-u32 buf op 4294967295) (fx+ op 4) (fx- n 1020)))
-      ((fx>= n 255) (write-ext! (u8-vec-set buf op 255) (fx+ op 1) (fx- n 255)))
-      (t (u8-vec-set buf op n))))
+    (if (fx>= n 255)
+      (write-ext! (u8-vec-set buf op 255) (fx+ op 1) (fx- n 255))
+      (u8-vec-set buf op n)))
 
-  ;; Copies exact slice s[p..end) into buf[op..) using bulk u8-vec-copy-str for >= 256 B and u64/u32 below.
+  ;; Copies exact slice s[p..end) into buf[op..) using bulk u8-vec-copy-str for >= 256 B and u64/u8 below.
   (def- copy-lits! ((buf !u8-vec) (op i64) (s str) (p i64) (end i64)) -> !u8-vec
     (cond
       ((fx>= (fx- end p) 256) (u8-vec-copy-str buf op (sub s p end)))
-      ((fx<= (fx+ p 32) end)
-       (let* (((o0 !u8-vec) (u8-vec-set-u64 buf op (bytes-u64-at s p)))
-              ((o1 !u8-vec) (u8-vec-set-u64 o0 (fx+ op 8) (bytes-u64-at s (fx+ p 8))))
-              ((o2 !u8-vec) (u8-vec-set-u64 o1 (fx+ op 16) (bytes-u64-at s (fx+ p 16)))))
-         (copy-lits! (u8-vec-set-u64 o2 (fx+ op 24) (bytes-u64-at s (fx+ p 24))) (fx+ op 32) s (fx+ p 32) end)))
       ((fx<= (fx+ p 8) end)
        (copy-lits! (u8-vec-set-u64 buf op (bytes-u64-at s p)) (fx+ op 8) s (fx+ p 8) end))
-      ((fx<= (fx+ p 4) end)
-       (copy-lits! (u8-vec-set-u32 buf op (bytes-u32-at s p)) (fx+ op 4) s (fx+ p 4) end))
       ((fx< p end)
        (copy-lits! (u8-vec-set buf op (byte s p)) (fx+ op 1) s (fx+ p 1) end))
       (t buf)))
@@ -108,15 +80,7 @@
                ((b3 !u8-vec) (copy-lits! b2 (fx+ op (fx+ 1 ex)) s anchor (len s))))
           (res/Ok (freeze-u8! b3 tot))))))
 
-  ;; Stores (ip, anchor, op, dist) in the 16-byte trailer buf[u-16..u) on exit from scan-fast!.
-  (def- exit-enc! ((buf !u8-vec) (ip i64) (anchor i64) (op i64) (dist i64)) -> !u8-vec
-    (let* ((u (u8-vec-len buf))
-           ((b1 !u8-vec) (u8-vec-set-u32 buf (fx- u 16) ip))
-           ((b2 !u8-vec) (u8-vec-set-u32 b1 (fx- u 12) anchor))
-           ((b3 !u8-vec) (u8-vec-set-u32 b2 (fx- u 8) op)))
-      (u8-vec-set-u32 b3 (fx- u 4) dist)))
-
-  ;; Inline 32-byte XOR+CTZ forward match extension (zero calls so scan-fast! keeps all 14 GP regs & uiv2 unboxed!).
+  ;; Inline 32-byte XOR+CTZ forward match extension using already-computed x0 = s[ref..+8) ^ s[ip..+8).
   (defmacro ext-in32 (s ref ip x0)
     `(if (not (u64= ,x0 0))
        (fx- (ctz-byte ,x0) 4)
@@ -129,43 +93,55 @@
                (let ((x3# (u64-xor (bytes-u64-at ,s (fx+ ,ref 24)) (bytes-u64-at ,s (fx+ ,ip 24)))))
                  (if (not (u64= x3# 0)) (fx+ 20 (ctz-byte x3#)) -1))))))))
 
-  ;; Leaf PWF-hoisted inner greedy LZ4 encoder over unified !u8-vec buf (output [0..olim), 16 KiB hash table at olim+64).
-  (def- scan-fast! ((s str) (ip i64) (anchor i64) (snb i64) (flim i64) (olim i64)
+  ;; Stores (ip, anchor, op, dist) in the 16-byte trailer buf[tbase-16..tbase) on exit from scan-fast!.
+  (def- exit-enc! ((buf !u8-vec) (ip i64) (anchor i64) (op i64) (dist i64)) -> !u8-vec
+    (let* ((tb (fx- (u8-vec-len buf) 4096))
+           ((b1 !u8-vec) (u8-vec-set-u32 buf (fx- tb 16) ip))
+           ((b2 !u8-vec) (u8-vec-set-u32 b1 (fx- tb 12) anchor))
+           ((b3 !u8-vec) (u8-vec-set-u32 b2 (fx- tb 8) op)))
+      (u8-vec-set-u32 b3 (fx- tb 4) dist)))
+
+  ;; Leaf 0-BCE PWF-hoisted inner greedy LZ4 encoder over unified !u8-vec buf (output [0..tbase-128), 4 KiB u16 hash table at [tbase..tbase+4096)).
+  ;; Exact liblz4 5-byte hash into compact 4 KiB u16 table (K = 4096 <= 4096 -> ipa-ub 0-BCE, 34% fewer L1D misses!), inline lits <= 32.
+  (def- scan-fast! ((s str) (ip i64) (anchor i64) (snb i64) (flim i64) (tbase i64)
                     (op i64) (buf !u8-vec)) -> !u8-vec
-    (if (fx> ip flim)
+    (if (or (fx< ip 0) (fx> ip flim))
       (exit-enc! buf ip anchor op 0)
       (let* ((w64 (bytes-u64-at s ip))
-             (hm (hash5-mul w64))
-             (tbase (fx+ olim 64))
-             (toff (fx+ tbase (hash5-off hm)))
-             (ent-u (hash5-ent-u64 hm ip))
-             (old-u (u64 (u8-vec-u32-at buf toff)))
-             ((b1 !u8-vec) (u8-vec-set-u32 buf toff (u64-fx ent-u 4294967295)))
-             (d-u (u64- ent-u old-u))
-             (d (u64-fx d-u 65535))
-             (ref (fx- ip d))
-             (hit (and (u64< (u64- d-u 1) 65535) (fx>= ref 0) (fx<= ref flim))))
-        (if (not hit)
-          (scan-fast! s (fx+ ip (fxshr snb 6)) anchor (fx+ snb 1) flim olim op b1)
+             (toff (fx+ tbase (hash5-off16 w64)))
+             (old16 (u8-vec-u16-at buf toff))
+             ((b1 !u8-vec) (u8-vec-set-u16 buf toff (fxand ip 65535)))
+             (d (fxand (fx- ip old16) 65535))
+             (ref (fx- ip d)))
+        (if (or (fx= d 0) (fx< ref 0))
+          (scan-fast! s (fx+ ip (fxshr snb 6)) anchor (fx+ snb 1) flim tbase op b1)
           (let ((x0 (u64-xor (bytes-u64-at s ref) w64)))
             (if (not (u64= (u64-and x0 4294967295) 0))
-              (scan-fast! s (fx+ ip (fxshr snb 6)) anchor (fx+ snb 1) flim olim op b1)
+              (scan-fast! s (fx+ ip (fxshr snb 6)) anchor (fx+ snb 1) flim tbase op b1)
               (let* ((start (if (and (fx> ip anchor) (fx> ref 0) (fx= (byte s (fx- ip 1)) (byte s (fx- ref 1))))
                               (back s (fx- ip 1) (fx- ref 1) anchor)
                               ip))
                      (lits (fx- start anchor))
                      (raw-ex (ext-in32 s ref ip x0))
-                     (extra (fx+ raw-ex (fx- ip start))))
-                (if (or (fx< raw-ex 0) (fx>= lits 15) (fx>= extra 270) (fx> op olim) (fx> anchor flim))
+                     (extra (fx+ raw-ex (fx- ip start)))
+                     (olim (fx- tbase 128)))
+                (if (or (fx< raw-ex 0) (fx> lits 32) (fx>= extra 270) (fx< op 0) (fx> op olim) (fx< anchor 0) (fx> anchor flim))
                   (exit-enc! b1 ip anchor op d)
                   (let* ((lo (if (fx< extra 15) extra 15))
-                         (tok (fxor (fxshl lits 4) lo))
-                         (lit0 (bytes-u64-at s anchor))
-                         ((b2 !u8-vec) (u8-vec-set-u64 b1 op (u64-or (u64 tok) (u64-shl lit0 8))))
                          ((b3 !u8-vec)
-                          (if (fx<= lits 7) b2
-                            (u8-vec-set-u64 b2 (fx+ op 8) (bytes-u64-at s (fx+ anchor 7)))))
-                         (op-off (fx+ (fx+ op 1) lits))
+                          (if (fx< lits 15)
+                            (let* ((tok (fxor (fxshl lits 4) lo))
+                                   ((b2 !u8-vec) (u8-vec-set-u64 b1 op (u64-or tok (u64-shl (bytes-u64-at s anchor) 8)))))
+                              (if (fx<= lits 7) b2
+                                (u8-vec-set-u64 b2 (fx+ op 8) (bytes-u64-at s (fx+ anchor 7)))))
+                            (let* ((tok (fxor 240 lo))
+                                   ((b2a !u8-vec) (u8-vec-set-u16 b1 op (fxor tok (fxshl (fx- lits 15) 8))))
+                                   (p0 (fx+ op 2))
+                                   ((c0 !u8-vec) (u8-vec-set-u64 b2a p0 (bytes-u64-at s anchor)))
+                                   ((c1 !u8-vec) (u8-vec-set-u64 c0 (fx+ p0 8) (bytes-u64-at s (fx+ anchor 8))))
+                                   ((c2 !u8-vec) (u8-vec-set-u64 c1 (fx+ p0 16) (bytes-u64-at s (fx+ anchor 16)))))
+                              (u8-vec-set-u64 c2 (fx+ p0 24) (bytes-u64-at s (fx+ anchor 24))))))
+                         (op-off (fx+ (fx+ op (if (fx< lits 15) 1 2)) lits))
                          (de-word (fxor d (fxshl (fxand (fx- extra 15) 255) 16)))
                          ((b4 !u8-vec) (u8-vec-set-u32 b3 op-off de-word))
                          (op-n (fx+ op-off (if (fx< extra 15) 2 3)))
@@ -173,22 +149,32 @@
                     (if (or (fx> mend flim) (fx> op-n olim))
                       (exit-enc! b4 mend mend op-n 0)
                       (let* ((hp (fx- mend 2))
-                             (hm2 (hash5-mul (bytes-u64-at s hp)))
-                             (toff2 (fx+ tbase (hash5-off hm2)))
-                             ((b5 !u8-vec) (u8-vec-set-u32 b4 toff2 (u64-fx (hash5-ent-u64 hm2 hp) 4294967295))))
-                        (scan-fast! s mend mend 64 flim olim op-n b5))))))))))))
+                             (toff2 (fx+ tbase (hash5-off16 (bytes-u64-at s hp))))
+                             ((b5 !u8-vec) (u8-vec-set-u16 b4 toff2 (fxand hp 65535))))
+                        (scan-fast! s mend mend 64 flim tbase op-n b5))))))))))))
 
-  ;; Non-recursive entry wrapper establishing direct SSA ipa-ub bounds on s (flim <= len-37) and buf (olim <= len-16464).
-  (def- enter-scan-fast! ((s str) (ip i64) (anchor i64) (flim i64) (olim i64)
+  ;; Non-recursive entry wrapper proving full ipa-ub bounds (K <= 4096!) on s (flim <= len-37) and buf (tbase <= len-4096).
+  (def- enter-scan-fast! ((s str) (ip i64) (anchor i64) (flim i64) (tbase i64)
                           (op i64) (buf !u8-vec)) -> !u8-vec
-    (if (and (fx<= flim (fx- (len s) 37)) (fx<= olim (fx- (u8-vec-len buf) 16464))
-             (fx>= ip 0) (fx<= ip flim) (fx>= anchor 0) (fx<= anchor flim) (fx>= op 0) (fx<= op olim))
-      (scan-fast! s ip anchor 64 flim olim op buf)
-      (exit-enc! buf ip anchor op 0)))
+    (let ((sn (len s)) (un (u8-vec-len buf)))
+      (if (and (fx>= sn 37) (fx>= un 4224)
+               (fx>= flim 0) (fx< flim 268435456) (fx<= flim (fx- sn 37))
+               (fx>= tbase 128) (fx< tbase 268435456) (fx<= tbase (fx- un 4096))
+               (fx>= ip 0) (fx<= ip flim) (fx>= anchor 0) (fx<= anchor flim) (fx>= op 0) (fx<= op (fx- tbase 128)))
+        (scan-fast! s ip anchor 64 flim tbase op buf)
+        (exit-enc! buf ip anchor op 0))))
 
-  ;; Writes one cold/long match into buf (growing if needed).
-  (def- write-cold-match! ((s str) (anchor i64) (start i64) (dist i64) (extra i64) (op i64) (buf !u8-vec)) -> !u8-vec
-    (let* ((lits (fx- start anchor))
+  ;; Shared non-recursive cold-match emitter: extends match, writes match (growing buf if needed), updates hash at mend-2,
+  ;; and packs (mend, tot, long-flag) into the 16B trailer buf[tb-16..tb) for O(1) Wasm32 stack & compact code size.
+  (def- emit-cold-step! ((s str) (ip i64) (anchor i64) (d i64) (lim12 i64) (lim5 i64)
+                         (op i64) (buf !u8-vec)) -> !u8-vec
+    (let* ((ref (fx- ip d))
+           (start (if (and (fx> ip anchor) (fx> ref 0) (fx= (byte s (fx- ip 1)) (byte s (fx- ref 1))))
+                    (back s (fx- ip 1) (fx- ref 1) anchor)
+                    ip))
+           (mend (match-end s (fx+ ref 4) (fx+ ip 4) lim5))
+           (lits (fx- start anchor))
+           (extra (fx- (fx- mend start) 4))
            (lex (ext-size lits))
            (mex (ext-size extra))
            (tot (fx+ op (fx+ 3 (fx+ lex (fx+ lits mex)))))
@@ -200,77 +186,65 @@
                (p-lit (fx+ op (fx+ 1 lex)))
                ((b3 !u8-vec) (if (fx= lits 0) b2 (copy-lits! b2 p-lit s anchor start)))
                (p-off (fx+ p-lit lits))
-               ((b4 !u8-vec) (u8-vec-set-u16 b3 p-off dist)))
-          (if (fx< extra 15) b4 (write-ext! b4 (fx+ p-off 2) (fx- extra 15)))))))
+               ((b4 !u8-vec) (u8-vec-set-u16 b3 p-off d))
+               ((b5 !u8-vec) (if (fx< extra 15) b4 (write-ext! b4 (fx+ p-off 2) (fx- extra 15))))
+               (tb2 (fx- (u8-vec-len b5) 4096))
+               ((b6 !u8-vec)
+                (if (fx> mend lim12) b5
+                  (let ((hp (fx- mend 2)))
+                    (u8-vec-set-u16 b5 (fx+ tb2 (hash5-off16 (bytes-u64-at s hp))) (fxand hp 65535)))))
+               ((b7 !u8-vec) (u8-vec-set-u32 b6 (fx- tb2 16) mend))
+               ((b8 !u8-vec) (u8-vec-set-u32 b7 (fx- tb2 8) tot)))
+          (u8-vec-set-u32 b8 (fx- tb2 4) (if (fx>= extra 28) 1 0))))))
 
-  ;; Outer strictly self-tail-recursive encoder driver (O(1) Wasm32 stack): runs zero-call scan-fast! in normal
-  ;; mode (long-p = nil) and stays in a tight direct long-match loop (long-p = t) during >= 32B match streaks (json_4m).
+  ;; Outer strictly self-tail-recursive encoder driver (O(1) Wasm32 stack): runs leaf 0-BCE scan-fast! in normal mode
+  ;; and stays in a tight direct long-match loop (long-p = t) during >= 32B match streaks (json_4m).
   (def- scan-outer ((s str) (ip i64) (anchor i64) (lim12 i64) (lim5 i64) (flim i64)
                     (op i64) (long-p bool) (buf !u8-vec)) -> (res/Result str str)
     (cond
       ((fx> ip lim12) (emit-final s anchor op buf))
       (long-p
-       (let* ((tb (fx- (u8-vec-len buf) 16400))
+       (let* ((tb (fx- (u8-vec-len buf) 4096))
               (w64 (bytes-u64-at s ip))
-              (hm (hash5-mul w64))
-              (toff (fx+ tb (hash5-off hm)))
-              (ent-u (hash5-ent-u64 hm ip))
-              (old-u (u64 (u8-vec-u32-at buf toff)))
-              ((b1 !u8-vec) (u8-vec-set-u32 buf toff (u64-fx ent-u 4294967295)))
-              (d-u (u64- ent-u old-u)))
-         (if (and (u64< (u64- d-u 1) 65535)
-                  (fx= (bytes-u32-at s (fx- ip (u64-fx d-u 65535))) (u64-fx w64 4294967295)))
-           (let* ((d (u64-fx d-u 65535))
-                  (ref (fx- ip d))
-                  (start (if (and (fx> ip anchor) (fx> ref 0) (fx= (byte s (fx- ip 1)) (byte s (fx- ref 1))))
-                           (back s (fx- ip 1) (fx- ref 1) anchor)
-                           ip))
-                  (mend (match-end s (fx+ ref 4) (fx+ ip 4) lim5))
-                  (lits (fx- start anchor))
-                  (extra (fx- (fx- mend start) 4))
-                  (tot (fx+ op (fx+ 3 (fx+ lits (fx+ (ext-size lits) (ext-size extra))))))
-                  ((b2 !u8-vec) (write-cold-match! s anchor start d extra op b1)))
-             (cond
-               ((fx= (u8-vec-len b2) 0) (res/Err (b/limit-message 67108864)))
-               ((fx> mend lim12) (emit-final s mend tot b2))
-               (t
-                (let* ((hp (fx- mend 2))
-                       (hm2 (hash5-mul (bytes-u64-at s hp)))
-                       (tb2 (fx- (u8-vec-len b2) 16400))
-                       ((b3 !u8-vec) (u8-vec-set-u32 b2 (fx+ tb2 (hash5-off hm2)) (u64-fx (hash5-ent-u64 hm2 hp) 4294967295))))
-                  (scan-outer s mend mend lim12 lim5 flim tot (fx>= extra 28) b3)))))
+              (toff (fx+ tb (hash5-off16 w64)))
+              (old16 (u8-vec-u16-at buf toff))
+              ((b1 !u8-vec) (u8-vec-set-u16 buf toff (fxand ip 65535)))
+              (d (fxand (fx- ip old16) 65535))
+              (ref (fx- ip d)))
+         (if (and (fx> d 0) (fx>= ref 0) (fx= (bytes-u32-at s ref) (bytes-u32-at s ip)))
+           (let (((b2 !u8-vec) (emit-cold-step! s ip anchor d lim12 lim5 op b1)))
+             (if (fx= (u8-vec-len b2) 0)
+               (res/Err (b/limit-message 67108864))
+               (let* ((tb2 (fx- (u8-vec-len b2) 4096))
+                      (mend (u8-vec-u32-at b2 (fx- tb2 16)))
+                      (tot (u8-vec-u32-at b2 (fx- tb2 8)))
+                      (lp2 (fx> (u8-vec-u32-at b2 (fx- tb2 4)) 0)))
+                 (if (fx> mend lim12) (emit-final s mend tot b2)
+                   (scan-outer s mend mend lim12 lim5 flim tot lp2 b2)))))
            (scan-outer s (fx+ ip 1) anchor lim12 lim5 flim op (or (fx> ip flim) (fx< (fx- ip anchor) 12)) b1))))
       (t
-       (let* ((olim (fx- (u8-vec-len buf) 16464))
+       (let* ((tb (fx- (u8-vec-len buf) 4096))
+              (olim (fx- tb 128))
               ((b1 !u8-vec) (if (and (fx<= ip flim) (fx<= op olim))
-                              (enter-scan-fast! s ip anchor flim olim op buf)
+                              (enter-scan-fast! s ip anchor flim tb op buf)
                               (exit-enc! buf ip anchor op 0)))
-              (u (u8-vec-len b1))
-              (ip1 (u8-vec-u32-at b1 (fx- u 16)))
-              (anc1 (u8-vec-u32-at b1 (fx- u 12)))
-              (op1 (u8-vec-u32-at b1 (fx- u 8)))
-              (d1 (u8-vec-u32-at b1 (fx- u 4))))
+              (tb1 (fx- (u8-vec-len b1) 4096))
+              (ip1 (u8-vec-u32-at b1 (fx- tb1 16)))
+              (anc1 (u8-vec-u32-at b1 (fx- tb1 12)))
+              (op1 (u8-vec-u32-at b1 (fx- tb1 8)))
+              (d1 (u8-vec-u32-at b1 (fx- tb1 4))))
          (cond
            ((fx> ip1 lim12) (emit-final s anc1 op1 b1))
            ((fx> d1 0)
-            (let* ((ref (fx- ip1 d1))
-                   (start (if (and (fx> ip1 anc1) (fx> ref 0) (fx= (byte s (fx- ip1 1)) (byte s (fx- ref 1))))
-                            (back s (fx- ip1 1) (fx- ref 1) anc1)
-                            ip1))
-                   (mend (match-end s (fx+ ref 4) (fx+ ip1 4) lim5))
-                   (lits (fx- start anc1))
-                   (extra (fx- (fx- mend start) 4))
-                   (tot (fx+ op1 (fx+ 3 (fx+ lits (fx+ (ext-size lits) (ext-size extra))))))
-                   ((b2 !u8-vec) (write-cold-match! s anc1 start d1 extra op1 b1)))
-              (cond
-                ((fx= (u8-vec-len b2) 0) (res/Err (b/limit-message 67108864)))
-                ((fx> mend lim12) (emit-final s mend tot b2))
-                (t
-                 (let* ((hp (fx- mend 2))
-                        (hm (hash5-mul (bytes-u64-at s hp)))
-                        (tb (fx- (u8-vec-len b2) 16400))
-                        ((b3 !u8-vec) (u8-vec-set-u32 b2 (fx+ tb (hash5-off hm)) (u64-fx (hash5-ent-u64 hm hp) 4294967295))))
-                   (scan-outer s mend mend lim12 lim5 flim tot (fx>= extra 28) b3))))))
+            (let (((b2 !u8-vec) (emit-cold-step! s ip1 anc1 d1 lim12 lim5 op1 b1)))
+              (if (fx= (u8-vec-len b2) 0)
+                (res/Err (b/limit-message 67108864))
+                (let* ((tb2 (fx- (u8-vec-len b2) 4096))
+                       (mend (u8-vec-u32-at b2 (fx- tb2 16)))
+                       (tot (u8-vec-u32-at b2 (fx- tb2 8)))
+                       (lp2 (fx> (u8-vec-u32-at b2 (fx- tb2 4)) 0)))
+                  (if (fx> mend lim12) (emit-final s mend tot b2)
+                    (scan-outer s mend mend lim12 lim5 flim tot lp2 b2))))))
            ((fx> op1 67108864) (res/Err (b/limit-message 67108864)))
            ((fx> op1 olim)
             (let (((b2 !u8-vec) (ensure-buf! b1 op1 (b/min-size 67108864 (fx+ op1 65536)))))
@@ -287,8 +261,6 @@
         ((fx< n 15) (res/Ok (cat (bytes-byte (fxshl n 4)) s)))
         (t
          (let* ((init (if (fx<= n 4096) (fx+ 32 (fx+ n (fxshr n 8)))
-                        (b/min-size 16777216 (fx+ 64 (fx+ (fxshr n 2) (fx+ (fxshr n 3) (fxshr n 5)))))))
-                ((buf0 !u8-vec) (u8-vec-make (fx+ init 16464) 0))
-                (hm0 (hash5-mul (bytes-u64-at s 0)))
-                ((buf1 !u8-vec) (u8-vec-set-u32 buf0 (fx+ (fx+ init 64) (hash5-off hm0)) (u64-fx (hash5-ent-u64 hm0 0) 4294967295))))
-           (scan-outer s 1 0 (fx- n 12) (fx- n 5) (fx- n 37) 0 nil buf1)))))))
+                        (b/min-size 16777216 (fx+ 64 (fx+ (fxshr n 1) (fxshr n 3))))))
+                ((buf0 !u8-vec) (u8-vec-make (fx+ init 4224) 0)))
+           (scan-outer s 1 0 (fx- n 12) (fx- n 5) (fx- n 37) 0 nil buf0)))))))

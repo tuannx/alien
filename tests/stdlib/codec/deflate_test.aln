@@ -2690,14 +2690,13 @@
          ((s2 !strbuf) (strbuf-push-str! s1 (cat (unhex "0300") (bytes-u32 crc) (bytes-u32 (fxand tot 4294967295))))))
     (strbuf-to-str s2)))
 
-;; Shared bounded-heap zlib mixed-stream gate builder: kt * 512 KiB ~12x text + kr * 64 KiB stored random at cap bytes.
-(def- oom-zm-run-cap ((kt i64) (kr i64) (cap i64) (label str)) -> str
-  (let* ((t512 (oom-make-12x 0 524288 7001 (strbuf-new 524400)))
-         (ct (r8-dyn-prefix t512))
-         (r65 (sparse-binary-fixture 65532 0 7002 (strbuf-new 65532)))
+;; Builds and checks a bounded-heap zlib stream of compressed text then stored random blocks.
+(def- oom-mixed-zlib ((text str) (kt i64) (seed i64) (kr i64) (cap i64) (label str)) -> str
+  (let* ((ct (r8-dyn-prefix text))
+         (r65 (sparse-binary-fixture 65532 0 seed (strbuf-new 65532)))
          (br-nf (nonfinal-stored-blk r65))
          (br-fin (cat (bytes-byte 1) (sub br-nf 1 (len br-nf))))
-         (a1 (oom-adler-k 1 t512 kt))
+         (a1 (oom-adler-k 1 text kt))
          (a2 (oom-adler-k a1 r65 kr))
          (want-len (fx+ (fx* 524288 kt) (fx* 65532 kr)))
          (zlen (fx+ 6 (fx+ (fx* (len ct) kt) (fx+ (fx* (len br-nf) (fx- kr 1)) (len br-fin)))))
@@ -2709,6 +2708,10 @@
     (match (z/zlib-decompress-limit zl cap)
       ((res/Ok o) (if (fx= (len o) want-len) (cat "OOM_GATE_OK " label) (cat "FAIL len=" (str (len o)))))
       ((res/Err m) (cat "FAIL err=" m)))))
+
+;; Supplies the ~12x text block and original random seed for the mixed-stream gates.
+(def- oom-zm-run-cap ((kt i64) (kr i64) (cap i64) (label str)) -> str
+  (oom-mixed-zlib (oom-make-12x 0 524288 7001 (strbuf-new 524400)) kt 7002 kr cap label))
 
 ;; Shared bounded-heap zlib mixed-stream gate builder at max-out = 64 MiB.
 (def- oom-zm-run ((kt i64) (kr i64) (label str)) -> str (oom-zm-run-cap kt kr 67108864 label))
@@ -2722,25 +2725,9 @@
 ;; Automated ALIEN_MAX_HEAP=50000000 gate #7 (Opus H1): (48,64) = 24 MiB text + 4 MiB stored random (28 MiB) at max-out = 64 MiB.
 (def oom-zm-48-64 () -> str (oom-zm-run 48 64 "zm_48_64"))
 
-;; Shared bounded-heap JSON-first + stored-random zlib builder: kj * 512 KiB ~24x JSON + kr * 64 KiB stored random at cap bytes.
+;; Supplies the ~24x JSON block and original random seed for the mixed-stream gates.
 (def- oom-jr-run ((kj i64) (kr i64) (cap i64) (label str)) -> str
-  (let* ((j512 (oom-make-24x 524288 7021 (strbuf-new 524500)))
-         (cj (r8-dyn-prefix j512))
-         (r65 (sparse-binary-fixture 65532 0 7022 (strbuf-new 65532)))
-         (br-nf (nonfinal-stored-blk r65))
-         (br-fin (cat (bytes-byte 1) (sub br-nf 1 (len br-nf))))
-         (a1 (oom-adler-k 1 j512 kj))
-         (a2 (oom-adler-k a1 r65 kr))
-         (want-len (fx+ (fx* 524288 kj) (fx* 65532 kr)))
-         (zlen (fx+ 6 (fx+ (fx* (len cj) kj) (fx+ (fx* (len br-nf) (fx- kr 1)) (len br-fin)))))
-         ((s0 !strbuf) (strbuf-push-str! (strbuf-new zlen) (unhex "789c")))
-         ((s1 !strbuf) (oom-push-k s0 cj kj))
-         ((s2 !strbuf) (oom-push-k s1 br-nf (fx- kr 1)))
-         ((s3 !strbuf) (strbuf-push-str! (strbuf-push-str! s2 br-fin) (oom-be32 a2)))
-         (zl (strbuf-to-str s3)))
-    (match (z/zlib-decompress-limit zl cap)
-      ((res/Ok o) (if (fx= (len o) want-len) (cat "OOM_GATE_OK " label) (cat "FAIL len=" (str (len o)))))
-      ((res/Err m) (cat "FAIL err=" m)))))
+  (oom-mixed-zlib (oom-make-24x 524288 7021 (strbuf-new 524500)) kj 7022 kr cap label))
 
 ;; Automated ALIEN_MAX_HEAP=50000000 gate #8 (Opus H1): 8 MiB ~24x JSON + 3 MiB stored random at max-out = 64 MiB.
 (def oom-j8-r3 () -> str (oom-jr-run 16 48 67108864 "j8_r3"))
@@ -3770,25 +3757,17 @@
          (st (u8-vec-u32-at res (fx+ (fx- (u8-vec-len res) 40) 20))))
     (fx= st 7)))
 
+;; Runs the same fused round trip for each (distance . length) in order, stopping at the first failure.
+(def- w8-edges-ok? ((edges (list (pair i64 i64))) (reps i64) (gap i64)) -> bool
+  (or (null edges)
+      (and (w8-rt-ok? (w8-edge-buf (car (car edges)) (cdr (car edges)) reps gap))
+           (w8-edges-ok? (cdr edges) reps gap))))
+
 ;; Wave-8B-Inf regressions: Mode-0 1x32B ymm ln<=min(31,dist) & overlap boundaries (all >= 512 B compressed -> fused entry),
 ;; Mode-1 10-bit 0-and shrx + db 17..64 clamp + 64/128/144/145/192/193/258B zmm copies, multi-block transitions, & e0==0 reject.
 (def- t-fused-inf-w8-regress ((tl Tally)) -> Tally
-  (let* ((ok-m0-edge (and (w8-rt-ok? (w8-edge-buf 3 3 120 4))
-                          (w8-rt-ok? (w8-edge-buf 3 4 120 4))
-                          (w8-rt-ok? (w8-edge-buf 17 17 120 4))
-                          (w8-rt-ok? (w8-edge-buf 17 18 120 4))
-                          (w8-rt-ok? (w8-edge-buf 25 25 120 4))
-                          (w8-rt-ok? (w8-edge-buf 31 31 120 4))
-                          (w8-rt-ok? (w8-edge-buf 31 32 120 4))))
-         (ok-m1-zmm (and (w8-rt-ok? (w8-edge-buf 40 40 60 1))
-                         (w8-rt-ok? (w8-edge-buf 40 130 60 1))
-                         (w8-rt-ok? (w8-edge-buf 65 64 60 1))
-                         (w8-rt-ok? (w8-edge-buf 65 128 60 1))
-                         (w8-rt-ok? (w8-edge-buf 65 144 60 1))
-                         (w8-rt-ok? (w8-edge-buf 65 145 60 1))
-                         (w8-rt-ok? (w8-edge-buf 65 192 60 1))
-                         (w8-rt-ok? (w8-edge-buf 65 193 60 1))
-                         (w8-rt-ok? (w8-edge-buf 65 258 60 1))))
+  (let* ((ok-m0-edge (w8-edges-ok? '((3 . 3) (3 . 4) (17 . 17) (17 . 18) (25 . 25) (31 . 31) (31 . 32)) 120 4))
+         (ok-m1-zmm (w8-edges-ok? '((40 . 40) (40 . 130) (65 . 64) (65 . 128) (65 . 144) (65 . 145) (65 . 192) (65 . 193) (65 . 258)) 60 1))
          (ok-mix (w8-rt-ok? (cat (w8-edge-buf 250 18 1800 12) (w8-edge-buf 200 144 350 1) (w8-edge-buf 6 6 2000 1))))
          (ok-e0 (w8-e0-zero-reject?))
          (ok-l6-eof (w8-l6-eof-match-ok? 40 56))

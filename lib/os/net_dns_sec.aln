@@ -1,0 +1,536 @@
+;;; lib/os/net_dns_sec.aln -- Pure RFC 8484 DoH & RFC 7858 DoT wire framing, strict HTTP Age & ticket composition.
+;;;
+;;; Pure (--caps none --strict-types), imports ONLY os.net_abi, os.net_access, os.net_dns,
+;;; os.net_http1_codec, os.net_h2, os.net_core_route, result (ZERO crypto imports).
+;;; Specification: docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Sections 1.1, 6.3.
+
+(module os.net_dns_sec
+  (export
+    ;; Constants (RFC 8484, RFC 7858, v3 Section 6.3)
+    DNS-SEC-DOH-PORT DNS-SEC-DOT-PORT DNS-SEC-MAX-DOT-INFLIGHT
+    DNS-SEC-DOT-MIN-MSG DNS-SEC-DOT-MAX-MSG DNS-SEC-DOH-MAX-BODY
+    ;; Structs & ADTs
+    DohValidatedResp make-dohvalidatedresp dohvalidatedresp-p
+    dohvalidatedresp-outcome dohvalidatedresp-age-s dohvalidatedresp-age-verdict
+    dohvalidatedresp-evidence dohvalidatedresp-addrs dohvalidatedresp-capped-ttl-s
+    dohvalidatedresp-eligible-zero-claim
+    DotFrameStep DotFrameNeedMore DotFrameOk DotFrameErr
+    DotPendingQuery make-dotpendingquery dotpendingquery-p
+    dotpendingquery-txid dotpendingquery-qname dotpendingquery-qtype
+    dotpendingquery-resolver-id dotpendingquery-conn-gen dotpendingquery-query-net-ep
+    dotpendingquery-ifc-id dotpendingquery-query-ifc-epoch
+    DotConnState make-dotconnstate dotconnstate-p
+    dotconnstate-resolver-id dotconnstate-conn-gen dotconnstate-query-net-ep
+    dotconnstate-ifc-id dotconnstate-query-ifc-epoch dotconnstate-pending
+    dotconnstate-rx-buf dotconnstate-closed
+    DotValidatedResp make-dotvalidatedresp dotvalidatedresp-p
+    dotvalidatedresp-txid dotvalidatedresp-qname dotvalidatedresp-qtype
+    dotvalidatedresp-outcome dotvalidatedresp-age-verdict dotvalidatedresp-evidence
+    dotvalidatedresp-addrs dotvalidatedresp-capped-ttl-s dotvalidatedresp-eligible-zero-claim
+    ;; Strict HTTP Age parser (RFC 8484 Section 5.1)
+    os-net-dns-sec-parse-http-age
+    ;; Pure RFC 8484 DoH framing & validation
+    os-net-dns-sec-doh-build-post-wire os-net-dns-sec-doh-build-h2-headers
+    os-net-dns-sec-doh-build-get-path os-net-dns-sec-doh-validate-resp
+    ;; Pure RFC 7858 DoT framing & pipelined in-flight validator
+    os-net-dns-sec-dot-encode-frame os-net-dns-sec-dot-decode-frame
+    os-net-dns-sec-dot-new os-net-dns-sec-dot-enqueue
+    os-net-dns-sec-dot-on-msg os-net-dns-sec-dot-feed
+    ;; 9-field DnsSourceTicket & joint A + AAAA deadline composition
+    os-net-dns-sec-build-ticket)
+
+  (import os.net_abi :as abi)
+  (import os.net_access :as acc)
+  (import os.net_dns :as ndns)
+  (import os.net_http1_codec :as h1c)
+  (import os.net_h2 :as h2)
+  (import os.net_core_route :as route)
+  (import result :as res)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants, Structs & ADTs (Section 6.3)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Standard RFC 8484 DoH HTTPS port.
+  (def DNS-SEC-DOH-PORT () -> i64 443)
+  ;; Standard RFC 7858 DoT TLS port.
+  (def DNS-SEC-DOT-PORT () -> i64 853)
+  ;; Maximum pipelined in-flight queries on one DoT TLS connection (Section 6.3).
+  (def DNS-SEC-MAX-DOT-INFLIGHT () -> i64 4)
+  ;; Minimum valid DNS wire message size (12-byte header).
+  (def DNS-SEC-DOT-MIN-MSG () -> i64 12)
+  ;; Maximum valid DoT/DoH DNS wire message size (4,096 B).
+  (def DNS-SEC-DOT-MAX-MSG () -> i64 4096)
+  ;; Maximum DoH HTTP response body size (4,096 B).
+  (def DNS-SEC-DOH-MAX-BODY () -> i64 4096)
+
+  ;; Validated RFC 8484 DoH response with per-RR TTL evidence and RFC 8484 Section 5.1 Age verdict.
+  (struct DohValidatedResp
+    (outcome ndns/DnsQueryOutcome)
+    (age-s i64)
+    (age-verdict ndns/DnsAgeVerdict)
+    (evidence ndns/DnsChainTtlEvidence)
+    (addrs (list str))
+    (capped-ttl-s i64)
+    (eligible-zero-claim bool))
+
+  ;; Incremental decode step for a 2-byte big-endian length-prefixed RFC 7858 DoT frame.
+  (data DotFrameStep
+    (DotFrameNeedMore)
+    (DotFrameOk (msg str) (next-off i64))
+    (DotFrameErr (code str)))
+
+  ;; One in-flight pipelined DoT query bound to its exact transport incarnation and query-time epoch.
+  (struct DotPendingQuery
+    (txid i64)
+    (qname str)
+    (qtype i64)
+    (resolver-id i64)
+    (conn-gen i64)
+    (query-net-ep i64)
+    (ifc-id i64)
+    (query-ifc-epoch i64))
+
+  ;; Pure sans-I/O RFC 7858 DoT connection state (<= 4 pipelined queries, unique TXIDs).
+  (struct DotConnState
+    (resolver-id i64)
+    (conn-gen i64)
+    (query-net-ep i64)
+    (ifc-id i64)
+    (query-ifc-epoch i64)
+    (pending (list DotPendingQuery))
+    (rx-buf str)
+    (closed bool))
+
+  ;; Validated RFC 7858 DoT response matched strictly against its pending (txid, qname, qtype).
+  (struct DotValidatedResp
+    (txid i64)
+    (qname str)
+    (qtype i64)
+    (outcome ndns/DnsQueryOutcome)
+    (age-verdict ndns/DnsAgeVerdict)
+    (evidence ndns/DnsChainTtlEvidence)
+    (addrs (list str))
+    (capped-ttl-s i64)
+    (eligible-zero-claim bool))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. ASCII, Base64url & Strict HTTP Age Header Parser (RFC 8484 Section 5.1)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Lowercase an ASCII string for case-insensitive header name matching.
+  (def- ascii-lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let* ((b (byte s i))
+             (lb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))
+        (ascii-lower-loop s (fx+ i 1) n (strbuf-push-byte! sb lb)))))
+
+  ;; Return an ASCII-lowercased copy of s.
+  (def- ascii-lower ((s str)) -> str
+    (let ((n (len s)))
+      (strbuf-to-str (ascii-lower-loop s 0 n (strbuf-new n)))))
+
+  ;; Advance i past leading ASCII OWS (SP 32, HTAB 9).
+  (def- skip-ows-left ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (let ((b (byte s i))) (or (fx= b 32) (fx= b 9))))
+      (skip-ows-left s (fx+ i 1) n)
+      i))
+
+  ;; Retreat j past trailing ASCII OWS (SP 32, HTAB 9).
+  (def- skip-ows-right ((s str) (lo i64) (hi i64)) -> i64
+    (if (and (fx> hi lo) (let ((b (byte s (fx- hi 1)))) (or (fx= b 32) (fx= b 9))))
+      (skip-ows-right s lo (fx- hi 1))
+      hi))
+
+  ;; Parse a strict non-negative ASCII base-10 integer in [0, 2^31 - 1], returning -1 on any invalid byte/overflow.
+  (def- parse-age-digits ((s str) (i i64) (hi i64) (acc i64)) -> i64
+    (if (fx>= i hi)
+      acc
+      (let ((b (byte s i)))
+        (if (or (fx< b 48) (fx> b 57))
+          -1
+          (let ((acc2 (fx+ (fx* acc 10) (fx- b 48))))
+            (if (fx> acc2 2147483647)
+              -1
+              (parse-age-digits s (fx+ i 1) hi acc2)))))))
+
+  ;; Parse one trimmed HTTP Age header value strictly as non-negative integer seconds; -1 on failure.
+  (def- parse-one-age-val ((val str)) -> i64
+    (let* ((n (len val))
+           (lo (skip-ows-left val 0 n))
+           (hi (skip-ows-right val lo n)))
+      (if (fx>= lo hi)
+        -1
+        (parse-age-digits val lo hi 0))))
+
+  ;; Scan all response headers for Age, failing closed on malformed, negative, non-ASCII, or conflicting duplicates.
+  (def- scan-age-headers ((hdrs (list (pair str str))) (seen bool) (age-val i64)) -> (res/Result i64 str)
+    (if (null hdrs)
+      (res/Ok (if seen age-val 0))
+      (let* ((h (car hdrs))
+             (nm (ascii-lower (car h))))
+        (if (not (equal nm "age"))
+          (scan-age-headers (cdr hdrs) seen age-val)
+          (let ((v (parse-one-age-val (cdr h))))
+            (cond
+              ((fx< v 0) (res/Err (abi/net-err-proto)))
+              ((and seen (not (fx= v age-val))) (res/Err (abi/net-err-proto)))
+              (t (scan-age-headers (cdr hdrs) t v))))))))
+
+  ;; Parse RFC 8484 Section 5.1 HTTP Age header from response headers:
+  ;; absent -> Ok(0); valid non-negative integer -> Ok(age_s); malformed/negative/conflicting -> Err(ERR_NET_PROTO).
+  (def os-net-dns-sec-parse-http-age ((headers (list (pair str str)))) -> (res/Result i64 str)
+    (scan-age-headers headers nil 0))
+
+  ;; True iff s contains only printable non-whitespace ASCII bytes (0x21..0x7E) without CR/LF/NUL/space.
+  (def- wire-token-safe-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((let ((b (byte s i))) (or (fx<= b 32) (fx>= b 127))) nil)
+      (t (wire-token-safe-p s (fx+ i 1) n))))
+
+  ;; True iff DoH GET path starts with '/' and omits CR/LF/NUL/space, '?', and '#'.
+  (def- doh-get-path-safe-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((let ((b (byte s i))) (or (fx<= b 32) (fx>= b 127) (fx= b 35) (fx= b 63))) nil)
+      (t (doh-get-path-safe-p s (fx+ i 1) n))))
+
+  ;; True iff every Content-Type header (and at least one) matches application/dns-message (no conflicting duplicates).
+  (def- doh-content-type-headers-ok-p ((hdrs (list (pair str str))) (seen bool)) -> bool
+    (if (null hdrs)
+      seen
+      (let ((h (car hdrs)))
+        (cond
+          ((not (equal (ascii-lower (car h)) "content-type"))
+           (doh-content-type-headers-ok-p (cdr hdrs) seen))
+          ((doh-content-type-ok-p (cdr h))
+           (doh-content-type-headers-ok-p (cdr hdrs) t))
+          (t nil)))))
+
+  ;; True iff DnsChainTtlEvidence recorded at least one RR (e.g. a CNAME chain leading to NXDOMAIN/NODATA).
+  (def- ttl-ev-nonempty-p ((ev ndns/DnsChainTtlEvidence)) -> bool
+    (or (ndns/dnschainttlevidence-has-literal-zero ev)
+        (ndns/dnschainttlevidence-has-topbit-norm-zero ev)
+        (fx> (ndns/dnschainttlevidence-min-pos-ttl-s ev) 0)
+        (not (null (ndns/dnschainttlevidence-all-rr-pos-ttls ev)))))
+
+  ;; True iff Content-Type matches application/dns-message (case-insensitive, optional OWS).
+  (def- doh-content-type-ok-p ((ctype str)) -> bool
+    (let* ((n (len ctype))
+           (lo (skip-ows-left ctype 0 n))
+           (hi (skip-ows-right ctype lo n))
+           (trimmed (if (fx< lo hi) (ascii-lower (sub ctype lo hi)) "")))
+      (equal trimmed (ndns/os-net-dns-doh-content-type))))
+
+  ;; RFC 4648 Section 5 base64url alphabet (no padding).
+  (def- b64url-char ((idx i64)) -> i64
+    (byte "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_" idx))
+
+  ;; Encode raw bytes s[off..n) into unpadded RFC 4648 base64url inside sb.
+  (def- b64url-loop ((s str) (off i64) (n i64) (sb !strbuf)) -> !strbuf
+    (let ((rem (fx- n off)))
+      (cond
+        ((fx<= rem 0) sb)
+        ((fx>= rem 3)
+         (let* ((b0 (byte s off)) (b1 (byte s (fx+ off 1))) (b2 (byte s (fx+ off 2)))
+                (v (fxor (fxshl b0 16) (fxor (fxshl b1 8) b2)))
+                ((sb !strbuf) (strbuf-push-byte! sb (b64url-char (fxand (fxshr v 18) 63))))
+                ((sb !strbuf) (strbuf-push-byte! sb (b64url-char (fxand (fxshr v 12) 63))))
+                ((sb !strbuf) (strbuf-push-byte! sb (b64url-char (fxand (fxshr v 6) 63))))
+                ((sb !strbuf) (strbuf-push-byte! sb (b64url-char (fxand v 63)))))
+           (b64url-loop s (fx+ off 3) n sb)))
+        ((fx= rem 2)
+         (let* ((b0 (byte s off)) (b1 (byte s (fx+ off 1)))
+                (v (fxor (fxshl b0 16) (fxshl b1 8)))
+                ((sb !strbuf) (strbuf-push-byte! sb (b64url-char (fxand (fxshr v 18) 63))))
+                ((sb !strbuf) (strbuf-push-byte! sb (b64url-char (fxand (fxshr v 12) 63))))
+                ((sb !strbuf) (strbuf-push-byte! sb (b64url-char (fxand (fxshr v 6) 63)))))
+           sb))
+        (t
+         (let* ((b0 (byte s off))
+                (v (fxshl b0 16))
+                ((sb !strbuf) (strbuf-push-byte! sb (b64url-char (fxand (fxshr v 18) 63))))
+                ((sb !strbuf) (strbuf-push-byte! sb (b64url-char (fxand (fxshr v 12) 63)))))
+           sb)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Pure RFC 8484 DoH Framing & Validation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build a raw HTTP/1.1 POST request wire block for RFC 8484 DoH (application/dns-message).
+  (def os-net-dns-sec-doh-build-post-wire ((host str) (port i64) (path str) (qwire str))
+    -> (res/Result str str)
+    (let ((qlen (len qwire)))
+      (cond
+        ((or (fx= (len host) 0) (fx= (len path) 0) (fx< port 1) (fx> port 65535)
+             (not (fx= (byte path 0) 47))
+             (not (wire-token-safe-p host 0 (len host)))
+             (not (wire-token-safe-p path 0 (len path))))
+         (res/Err "ERR_ARG"))
+        ((or (fx< qlen (DNS-SEC-DOT-MIN-MSG)) (fx> qlen (DNS-SEC-DOH-MAX-BODY))) (res/Err "ERR_SIZE"))
+        (t
+         (let* ((host-hdr (if (fx= port 443) host (cat host ":" (str port))))
+                (ct (ndns/os-net-dns-doh-content-type))
+                (head (cat "POST " path " HTTP/1.1\r\n"
+                           "Host: " host-hdr "\r\n"
+                           "Content-Type: " ct "\r\n"
+                           "Accept: " ct "\r\n"
+                           "Content-Length: " (str qlen) "\r\n"
+                           "Connection: close\r\n\r\n")))
+           (if (fx> (len head) (h1c/HTTP1-TX-FRAMING-MAX-BYTES))
+             (res/Err "ERR_SIZE")
+             (res/Ok (cat head qwire))))))))
+
+  ;; Build HTTP/2 request headers for an RFC 8484 DoH POST exchange via os.net_h2.
+  (def os-net-dns-sec-doh-build-h2-headers ((qwire str)) -> (res/Result (list (pair str str)) str)
+    (let ((qlen (len qwire)))
+      (if (or (fx< qlen (DNS-SEC-DOT-MIN-MSG)) (fx> qlen (DNS-SEC-DOH-MAX-BODY)))
+        (res/Err "ERR_SIZE")
+        (let ((ct (ndns/os-net-dns-doh-content-type)))
+          (res/Ok (list (cons "content-type" ct)
+                        (cons "accept" ct)
+                        (cons "content-length" (str qlen))))))))
+
+  ;; Build an RFC 8484 Section 4.1 GET request target path "<path>?dns=<base64url(qwire)>".
+  (def os-net-dns-sec-doh-build-get-path ((path str) (qwire str)) -> (res/Result str str)
+    (let ((qlen (len qwire)))
+      (cond
+        ((or (fx= (len path) 0) (not (fx= (byte path 0) 47)) (not (doh-get-path-safe-p path 0 (len path))))
+         (res/Err "ERR_ARG"))
+        ((or (fx< qlen (DNS-SEC-DOT-MIN-MSG)) (fx> qlen (DNS-SEC-DOH-MAX-BODY))) (res/Err "ERR_SIZE"))
+        (t
+         (let ((b64 (strbuf-to-str (b64url-loop qwire 0 qlen (strbuf-new (fx* qlen 2))))))
+           (res/Ok (cat path "?dns=" b64)))))))
+
+  ;; Validate an RFC 8484 DoH HTTP response: HTTP 200, application/dns-message, <= 4,096 B,
+  ;; strict HTTP Age parsing, per-RR DNS/CNAME TTL evidence, and RFC 8484 Section 5.1 Age deduction
+  ;; BEFORE issuing any ZeroTtlClaims.
+  (def os-net-dns-sec-doh-validate-resp ((status i64) (headers (list (pair str str))) (body str)
+                                         (qname str) (qtype i64) (v6-norm-fn (? (fn (str) i64))))
+    -> (res/Result DohValidatedResp str)
+    (cond
+      ((not (fx= status 200)) (res/Err (abi/net-err-proto)))
+      ((not (doh-content-type-headers-ok-p headers nil)) (res/Err (abi/net-err-proto)))
+      ((or (fx< (len body) (DNS-SEC-DOT-MIN-MSG)) (fx> (len body) (DNS-SEC-DOH-MAX-BODY)))
+       (res/Err (abi/net-err-proto)))
+      (t
+       (match (os-net-dns-sec-parse-http-age headers)
+         ((res/Err e) (res/Err e))
+         ((res/Ok age-s)
+          (match (ndns/os-net-dns-validate-doh-with-ev body qname qtype v6-norm-fn)
+            ((res/Err e) (res/Err e))
+            ((res/Ok ov)
+             (let ((out (car ov)) (ev (cdr ov)))
+               (match out
+                 ((ndns/DnsAnsPositive _fn addrs _et _ct _hops)
+                  (let ((av (ndns/os-net-dns-apply-http-age ev age-s)))
+                    (if (not (ndns/dnsageverdict-ok av))
+                      (res/Err (ndns/dnsageverdict-code av))
+                      (res/Ok (make-dohvalidatedresp
+                                out age-s av ev addrs
+                                (ndns/dnsageverdict-capped-ttl-s av)
+                                (ndns/dnsageverdict-eligible-zero-claim av))))))
+                 (_
+                  (if (ttl-ev-nonempty-p ev)
+                    (let ((av (ndns/os-net-dns-apply-http-age ev age-s)))
+                      (if (not (ndns/dnsageverdict-ok av))
+                        (res/Err (ndns/dnsageverdict-code av))
+                        (res/Ok (make-dohvalidatedresp out age-s av ev nil 0 nil))))
+                    (res/Ok (make-dohvalidatedresp
+                              out age-s (ndns/make-dnsageverdict t "ok" 0 nil) ev nil 0 nil)))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Pure RFC 7858 DoT (Port 853) Framing & Pipelined In-Flight Validator
+  ;; ---------------------------------------------------------------------------
+
+  ;; Encode one DNS wire message as RFC 7858 2-byte big-endian length-prefixed frame (12..4,096 B).
+  (def os-net-dns-sec-dot-encode-frame ((dns-wire str)) -> (res/Result str str)
+    (let ((n (len dns-wire)))
+      (if (or (fx< n (DNS-SEC-DOT-MIN-MSG)) (fx> n (DNS-SEC-DOT-MAX-MSG)))
+        (res/Err "ERR_SIZE")
+        (let* (((sb !strbuf) (strbuf-new (fx+ 2 n)))
+               ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr n 8) 255)))
+               ((sb !strbuf) (strbuf-push-byte! sb (fxand n 255)))
+               ((sb !strbuf) (strbuf-push-str! sb dns-wire)))
+          (res/Ok (strbuf-to-str sb))))))
+
+  ;; Decode one RFC 7858 2-byte big-endian length-prefixed DNS message from buf starting at off.
+  (def os-net-dns-sec-dot-decode-frame ((buf str) (off i64)) -> DotFrameStep
+    (if (or (fx< off 0) (fx> off (len buf)))
+      (DotFrameErr (abi/net-err-proto))
+      (let ((avail (fx- (len buf) off)))
+        (if (fx< avail 2)
+          (DotFrameNeedMore)
+          (let ((mlen (fxor (fxshl (byte buf off) 8) (byte buf (fx+ off 1)))))
+            (cond
+              ((or (fx< mlen (DNS-SEC-DOT-MIN-MSG)) (fx> mlen (DNS-SEC-DOT-MAX-MSG)))
+               (DotFrameErr (abi/net-err-proto)))
+              ((fx< avail (fx+ 2 mlen)) (DotFrameNeedMore))
+              (t (DotFrameOk (sub buf (fx+ off 2) (fx+ (fx+ off 2) mlen)) (fx+ (fx+ off 2) mlen)))))))))
+
+  ;; Create a new DoT connection state bound to resolver-id, conn-gen, query-net-ep, and interface epoch.
+  (def os-net-dns-sec-dot-new ((resolver-id i64) (conn-gen i64) (query-net-ep i64)
+                               (ifc-id i64) (query-ifc-epoch i64)) -> DotConnState
+    (make-dotconnstate resolver-id conn-gen query-net-ep ifc-id query-ifc-epoch nil "" nil))
+
+  ;; True iff txid is already in use by any pending DoT query on this connection.
+  (def- dot-txid-in-use-p ((qs (list DotPendingQuery)) (txid i64)) -> bool
+    (cond
+      ((null qs) nil)
+      ((fx= (dotpendingquery-txid (car qs)) txid) t)
+      (t (dot-txid-in-use-p (cdr qs) txid))))
+
+  ;; Enqueue one pipelined DoT query (<= 4 in-flight, strict unique 16-bit TXID) and return (state . frame).
+  (def os-net-dns-sec-dot-enqueue ((st DotConnState) (txid i64) (qname str) (qtype i64))
+    -> (res/Result (pair DotConnState str) str)
+    (let ((pend (dotconnstate-pending st)))
+      (cond
+        ((dotconnstate-closed st) (res/Err "ERR_STATE"))
+        ((fx>= (len pend) (DNS-SEC-MAX-DOT-INFLIGHT)) (res/Err "ERR_LIMIT"))
+        ((or (fx< txid 0) (fx> txid 65535) (dot-txid-in-use-p pend txid)) (res/Err "ERR_ARG"))
+        ((and (not (fx= qtype 1)) (not (fx= qtype 28))) (res/Err "ERR_ARG"))
+        (t
+         (let ((qres (if (fx= qtype 1)
+                       (ndns/os-net-dns-build-udp-query txid qname)
+                       (ndns/os-net-dns-build-udp-query-aaaa txid qname))))
+           (match qres
+             ((res/Err e) (res/Err e))
+             ((res/Ok qwire)
+              (match (os-net-dns-sec-dot-encode-frame qwire)
+                ((res/Err e) (res/Err e))
+                ((res/Ok frame)
+                 (let* ((pq (make-dotpendingquery
+                              txid qname qtype
+                              (dotconnstate-resolver-id st)
+                              (dotconnstate-conn-gen st)
+                              (dotconnstate-query-net-ep st)
+                              (dotconnstate-ifc-id st)
+                              (dotconnstate-query-ifc-epoch st)))
+                        (st2 (dotconnstate-with-pending st (cons pq pend))))
+                   (res/Ok (cons st2 frame))))))))))))
+
+  ;; Remove the matching DotPendingQuery by txid, returning (found-or-nil . remaining-list).
+  (def- dot-take-pending ((qs (list DotPendingQuery)) (txid i64) (acc (list DotPendingQuery)))
+    -> (pair (? DotPendingQuery) (list DotPendingQuery))
+    (cond
+      ((null qs) (cons nil (reverse acc)))
+      ((fx= (dotpendingquery-txid (car qs)) txid)
+       (cons (car qs) (append (reverse acc) (cdr qs))))
+      (t (dot-take-pending (cdr qs) txid (cons (car qs) acc)))))
+
+  ;; Return a closed DotConnState with all pending queries and rx-buf cleared.
+  (def- dotconnstate-close ((st DotConnState)) -> DotConnState
+    (make-dotconnstate
+      (dotconnstate-resolver-id st) (dotconnstate-conn-gen st) (dotconnstate-query-net-ep st)
+      (dotconnstate-ifc-id st) (dotconnstate-query-ifc-epoch st) nil "" t))
+
+  ;; Validate one received RFC 7858 DoT DNS message against the exact pending (txid, qname, qtype)
+  ;; and live (net-epoch, ifc-epoch), returning a closed DotConnState on any validation failure.
+  (def os-net-dns-sec-dot-on-msg ((st DotConnState) (msg-wire str) (live-net-ep i64)
+                                  (live-ifc-epoch i64) (v6-norm-fn (? (fn (str) i64))))
+    -> (res/Result (pair DotConnState DotValidatedResp) (pair DotConnState str))
+    (let ((st-closed (dotconnstate-close st)))
+      (cond
+        ((dotconnstate-closed st) (res/Err (cons st-closed "ERR_STATE")))
+        ((or (fx< (len msg-wire) (DNS-SEC-DOT-MIN-MSG)) (fx> (len msg-wire) (DNS-SEC-DOT-MAX-MSG)))
+         (res/Err (cons st-closed (abi/net-err-proto))))
+        (t
+         (let* ((rx-txid (fxor (fxshl (byte msg-wire 0) 8) (byte msg-wire 1)))
+                (taken (dot-take-pending (dotconnstate-pending st) rx-txid nil))
+                (pq (car taken))
+                (rem (cdr taken)))
+           (cond
+             ((null pq) (res/Err (cons st-closed (abi/net-err-proto))))
+             ((or (not (fx= (dotpendingquery-query-net-ep pq) live-net-ep))
+                  (not (fx= (dotpendingquery-query-ifc-epoch pq) live-ifc-epoch)))
+              (res/Err (cons st-closed "ERR_NET_DNS_STALE")))
+             (t
+              (match (ndns/os-net-dns-validate-outcome-with-ev-v3
+                       msg-wire (dotpendingquery-qname pq) (dotpendingquery-qtype pq)
+                       t rx-txid (DNS-SEC-DOT-MAX-MSG) v6-norm-fn)
+                ((res/Err e) (res/Err (cons st-closed e)))
+                ((res/Ok ov)
+                 (let ((out (car ov))
+                       (ev (cdr ov))
+                       (st2 (dotconnstate-with-pending st rem)))
+                   (match out
+                     ((ndns/DnsAnsPositive _fn addrs _et _ct _hops)
+                      (let ((av (ndns/os-net-dns-apply-http-age ev 0)))
+                        (if (not (ndns/dnsageverdict-ok av))
+                          (res/Err (cons st-closed (ndns/dnsageverdict-code av)))
+                          (res/Ok (cons st2
+                                        (make-dotvalidatedresp
+                                          rx-txid (dotpendingquery-qname pq) (dotpendingquery-qtype pq)
+                                          out av ev addrs
+                                          (ndns/dnsageverdict-capped-ttl-s av)
+                                          (ndns/dnsageverdict-eligible-zero-claim av)))))))
+                     (_
+                      (if (ttl-ev-nonempty-p ev)
+                        (let ((av (ndns/os-net-dns-apply-http-age ev 0)))
+                          (if (not (ndns/dnsageverdict-ok av))
+                            (res/Err (cons st-closed (ndns/dnsageverdict-code av)))
+                            (res/Ok (cons st2
+                                          (make-dotvalidatedresp
+                                            rx-txid (dotpendingquery-qname pq) (dotpendingquery-qtype pq)
+                                            out av ev nil 0 nil)))))
+                        (res/Ok (cons st2
+                                      (make-dotvalidatedresp
+                                        rx-txid (dotpendingquery-qname pq) (dotpendingquery-qtype pq)
+                                        out (ndns/make-dnsageverdict t "ok" 0 nil) ev nil 0 nil))))))))))))))))
+
+  ;; Loop decoding all complete RFC 7858 DoT frames from buf starting at off.
+  (def- dot-feed-loop ((st DotConnState) (buf str) (off i64) (live-net-ep i64)
+                       (live-ifc-epoch i64) (v6-norm-fn (? (fn (str) i64)))
+                       (acc (list DotValidatedResp)))
+    -> (res/Result (pair DotConnState (list DotValidatedResp)) (pair DotConnState str))
+    (match (os-net-dns-sec-dot-decode-frame buf off)
+      ((DotFrameNeedMore)
+       (let ((rem (if (fx= off 0) buf (sub buf off (len buf)))))
+         (res/Ok (cons (dotconnstate-with-rx-buf st rem) (reverse acc)))))
+      ((DotFrameErr e) (res/Err (cons (dotconnstate-close st) e)))
+      ((DotFrameOk msg next-off)
+       (match (os-net-dns-sec-dot-on-msg st msg live-net-ep live-ifc-epoch v6-norm-fn)
+         ((res/Err ep) (res/Err ep))
+         ((res/Ok step)
+          (dot-feed-loop (car step) buf next-off live-net-ep live-ifc-epoch v6-norm-fn
+                         (cons (cdr step) acc)))))))
+
+  ;; Feed raw TLS bytes into DotConnState, decoding and validating all complete DoT responses
+  ;; while enforcing the bounded DoT receive buffer ceiling (4 pipelined max-size frames = 16,392 B).
+  (def os-net-dns-sec-dot-feed ((st DotConnState) (chunk str) (live-net-ep i64)
+                                (live-ifc-epoch i64) (v6-norm-fn (? (fn (str) i64))))
+    -> (res/Result (pair DotConnState (list DotValidatedResp)) (pair DotConnState str))
+    (let ((max-buf (fx* (DNS-SEC-MAX-DOT-INFLIGHT) (fx+ 2 (DNS-SEC-DOT-MAX-MSG)))))
+      (cond
+        ((dotconnstate-closed st)
+         (res/Err (cons st "ERR_STATE")))
+        ((fx> (fx+ (len (dotconnstate-rx-buf st)) (len chunk)) max-buf)
+         (res/Err (cons (dotconnstate-close st) (abi/net-err-proto))))
+        (t
+         (let ((buf (if (fx= (len (dotconnstate-rx-buf st)) 0) chunk (cat (dotconnstate-rx-buf st) chunk))))
+           (dot-feed-loop (dotconnstate-with-rx-buf st "") buf 0 live-net-ep live-ifc-epoch v6-norm-fn nil))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Immutable 9-Field DnsSourceTicket & Joint Deadline Composition (Section 6.3)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build an immutable 9-field DnsSourceTicket from per-answer (ans_recv_ms . capped_ttl_s) pairs
+  ;; and eligible-zero-claim flag, returning (ticket . is-zero-claim).
+  ;; Positive-TTL deadlines contribute joint_expires_ms = min(positive_ttl_deadlines);
+  ;; op-id/hop-seq/s3-res-id are populated ONLY when any-zero-claim is true (eligible for ZeroTtlClaims).
+  (def os-net-dns-sec-build-ticket ((source-kind i64) (resolver-id i64) (ifc-id i64) (ifc-epoch i64)
+                                    (query-net-ep i64) (op-id i64) (hop-seq i64) (s3-res-id i64)
+                                    (recv-ttl-pairs (list (pair i64 i64))) (any-zero-claim bool))
+    -> (pair route/DnsSourceTicket bool)
+    (let* ((je (route/os-net-dns-joint-expiry recv-ttl-pairs))
+           (exp-ms (car je))
+           (is-zero (or any-zero-claim (cdr je)))
+           (tkt-op (if is-zero op-id 0))
+           (tkt-hop (if is-zero hop-seq 0))
+           (tkt-s3 (if is-zero s3-res-id 0))
+           (tkt (route/make-dnssourceticket
+                  source-kind resolver-id ifc-id ifc-epoch query-net-ep
+                  exp-ms tkt-op tkt-hop tkt-s3)))
+      (cons tkt is-zero))))

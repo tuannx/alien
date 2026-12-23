@@ -25,7 +25,66 @@
  *     portable FP32-widened path in rt_ops.h / scalar HSTU helpers here.
  * ------------------------------------------------------------------------- */
 
+#if !defined(__x86_64__) && !defined(__SSE__)
+#include <fenv.h>
+#endif
 #include <float.h>
+
+#ifndef ALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES
+#error "ext/ml/rt_cpu_bf16.h requires -DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES + rt_cpu_bf16_ffi_leaves.o"
+#endif
+
+typedef struct { int64_t r0, r1; } RtBf16Range;
+typedef struct { int64_t m0, m1, n0, n1; } RtBf16Shard;
+typedef struct {
+    int64_t mode, kc, kcp, npcb, npan, ngrp, a_bytes, b_bytes, acc_bytes, total_bytes, nt;
+} RtBf16PpSetup;
+typedef struct {
+    int64_t tc, tr, m0, m1, p0, p1, pack_p0, pack_p1, need_barrier, np_blk, live;
+} RtBf16DirectaPlan;
+typedef struct {
+    int64_t kp, abytes, bf_kc, np, gt, chunk, fuse_cvt, strips64, strips32;
+} RtBf16WpbPlan;
+
+#define BF16_F(T, f, o) (offsetof(T, f) == (o))
+_Static_assert(sizeof(RtBf16Range) == 16 && BF16_F(RtBf16Range, r0, 0) && BF16_F(RtBf16Range, r1, 8), "Bf16Range ABI");
+_Static_assert(sizeof(RtBf16Shard) == 32 && BF16_F(RtBf16Shard, m0, 0) && BF16_F(RtBf16Shard, m1, 8) &&
+                   BF16_F(RtBf16Shard, n0, 16) && BF16_F(RtBf16Shard, n1, 24), "Bf16Shard ABI");
+_Static_assert(sizeof(RtBf16PpSetup) == 88 && BF16_F(RtBf16PpSetup, mode, 0) && BF16_F(RtBf16PpSetup, kc, 8) &&
+                   BF16_F(RtBf16PpSetup, kcp, 16) && BF16_F(RtBf16PpSetup, npcb, 24) &&
+                   BF16_F(RtBf16PpSetup, npan, 32) && BF16_F(RtBf16PpSetup, ngrp, 40) &&
+                   BF16_F(RtBf16PpSetup, a_bytes, 48) && BF16_F(RtBf16PpSetup, b_bytes, 56) &&
+                   BF16_F(RtBf16PpSetup, acc_bytes, 64) && BF16_F(RtBf16PpSetup, total_bytes, 72) &&
+                   BF16_F(RtBf16PpSetup, nt, 80), "Bf16PpSetup ABI");
+_Static_assert(sizeof(RtBf16DirectaPlan) == 88 && BF16_F(RtBf16DirectaPlan, tc, 0) &&
+                   BF16_F(RtBf16DirectaPlan, tr, 8) && BF16_F(RtBf16DirectaPlan, m0, 16) &&
+                   BF16_F(RtBf16DirectaPlan, m1, 24) && BF16_F(RtBf16DirectaPlan, p0, 32) &&
+                   BF16_F(RtBf16DirectaPlan, p1, 40) && BF16_F(RtBf16DirectaPlan, pack_p0, 48) &&
+                   BF16_F(RtBf16DirectaPlan, pack_p1, 56) && BF16_F(RtBf16DirectaPlan, need_barrier, 64) &&
+                   BF16_F(RtBf16DirectaPlan, np_blk, 72) && BF16_F(RtBf16DirectaPlan, live, 80), "Bf16DirectaPlan ABI");
+_Static_assert(sizeof(RtBf16WpbPlan) == 72 && BF16_F(RtBf16WpbPlan, kp, 0) && BF16_F(RtBf16WpbPlan, abytes, 8) &&
+                   BF16_F(RtBf16WpbPlan, bf_kc, 16) && BF16_F(RtBf16WpbPlan, np, 24) &&
+                   BF16_F(RtBf16WpbPlan, gt, 32) && BF16_F(RtBf16WpbPlan, chunk, 40) &&
+                   BF16_F(RtBf16WpbPlan, fuse_cvt, 48) && BF16_F(RtBf16WpbPlan, strips64, 56) &&
+                   BF16_F(RtBf16WpbPlan, strips32, 64), "Bf16WpbPlan ABI");
+#undef BF16_F
+
+extern int64_t bf16ffi_as_ws_round_page(int64_t);
+extern int64_t bf16ffi_as_scratch_grow_cap(int64_t);
+extern int64_t bf16ffi_as_hugepage_span(int64_t, int64_t, int64_t, uint8_t *, int64_t);
+extern int64_t bf16ffi_as_wpack_bf16_bytes(int64_t, int64_t, uint8_t *, int64_t);
+extern int64_t bf16ffi_as_wp_decode_cap(int64_t, int64_t, int64_t);
+extern int64_t bf16ffi_as_work_range(int64_t, int64_t, int64_t, uint8_t *, int64_t);
+extern int64_t bf16ffi_as_hstu_rhs_nonfinite(const uint8_t *, int64_t, int64_t, int64_t, int64_t);
+extern int64_t bf16ffi_as_pool_workers(int64_t, int64_t, int64_t);
+extern int64_t bf16ffi_as_pp_setup(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);
+extern int64_t bf16ffi_as_pp_shard(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);
+extern int64_t bf16ffi_as_pp_directa_plan(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+                                          uint8_t *, int64_t);
+extern int64_t bf16ffi_as_gemv_slice(int64_t, int64_t, int64_t, uint8_t *, int64_t);
+extern int64_t bf16ffi_as_gemv_dispatch_cap(int64_t, int64_t, int64_t);
+extern int64_t bf16ffi_as_wpb_gemm_plan(int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);
+extern int64_t bf16ffi_as_wpb_worker_range(int64_t, int64_t, int64_t, uint8_t *, int64_t);
 
 #if defined(__AVX512F__) || defined(__AVX2__)
 #include <immintrin.h>
@@ -57,8 +116,8 @@ RT_MAYBE_UNUSED static void *rt_bf16_ws_acquire(RtState *st, size_t bytes, bool 
         if (fail_above != 0 && bytes > fail_above) return NULL;
     }
 #endif
-    size_t c = (bytes + 4095u) & ~(size_t)4095u;
-    if (c < bytes) return NULL;
+    size_t c = (size_t)bf16ffi_as_ws_round_page((int64_t)bytes);
+    if (c == 0) return NULL;
     if (st && atomic_exchange_explicit(&st->bf16_ws_busy, 1, memory_order_acquire) == 0) {
         if (c <= st->bf16_ws_cap) return st->bf16_ws;
         void *p = aligned_alloc(64, c);
@@ -157,6 +216,39 @@ static const uint16_t RT_BF16_PERM_HI[32] = {
     24, 56, 25, 57, 26, 58, 27, 59, 28, 60, 29, 61, 30, 62, 31, 63};
 #endif
 
+static inline int64_t rt_bf16_pp_mr(int64_t rem) {
+    return (rem >= 12) ? 12 : (rem >= 8) ? 8 : (rem >= 4) ? 4 : rem;
+}
+
+/* 8x8 u32 (bf16-pair) AVX2 transpose from row-major B_src[8][ldb] into dst[8][dst_stride]. */
+static inline void rt_bf16_transpose8x8_u32(const uint16_t * __restrict__ src, int64_t ldb,
+                                            uint32_t * __restrict__ dst, int64_t dst_stride) {
+    __m256i r0 = _mm256_loadu_si256((const __m256i *)(const void *)(src + 0 * ldb));
+    __m256i r1 = _mm256_loadu_si256((const __m256i *)(const void *)(src + 1 * ldb));
+    __m256i r2 = _mm256_loadu_si256((const __m256i *)(const void *)(src + 2 * ldb));
+    __m256i r3 = _mm256_loadu_si256((const __m256i *)(const void *)(src + 3 * ldb));
+    __m256i r4 = _mm256_loadu_si256((const __m256i *)(const void *)(src + 4 * ldb));
+    __m256i r5 = _mm256_loadu_si256((const __m256i *)(const void *)(src + 5 * ldb));
+    __m256i r6 = _mm256_loadu_si256((const __m256i *)(const void *)(src + 6 * ldb));
+    __m256i r7 = _mm256_loadu_si256((const __m256i *)(const void *)(src + 7 * ldb));
+    __m256i t0 = _mm256_unpacklo_epi32(r0, r1), t1 = _mm256_unpackhi_epi32(r0, r1);
+    __m256i t2 = _mm256_unpacklo_epi32(r2, r3), t3 = _mm256_unpackhi_epi32(r2, r3);
+    __m256i t4 = _mm256_unpacklo_epi32(r4, r5), t5 = _mm256_unpackhi_epi32(r4, r5);
+    __m256i t6 = _mm256_unpacklo_epi32(r6, r7), t7 = _mm256_unpackhi_epi32(r6, r7);
+    __m256i u0 = _mm256_unpacklo_epi64(t0, t2), u1 = _mm256_unpackhi_epi64(t0, t2);
+    __m256i u2 = _mm256_unpacklo_epi64(t1, t3), u3 = _mm256_unpackhi_epi64(t1, t3);
+    __m256i u4 = _mm256_unpacklo_epi64(t4, t6), u5 = _mm256_unpackhi_epi64(t4, t6);
+    __m256i u6 = _mm256_unpacklo_epi64(t5, t7), u7 = _mm256_unpackhi_epi64(t5, t7);
+    _mm256_storeu_si256((__m256i *)(void *)(dst + 0 * dst_stride), _mm256_permute2x128_si256(u0, u4, 0x20));
+    _mm256_storeu_si256((__m256i *)(void *)(dst + 1 * dst_stride), _mm256_permute2x128_si256(u1, u5, 0x20));
+    _mm256_storeu_si256((__m256i *)(void *)(dst + 2 * dst_stride), _mm256_permute2x128_si256(u2, u6, 0x20));
+    _mm256_storeu_si256((__m256i *)(void *)(dst + 3 * dst_stride), _mm256_permute2x128_si256(u3, u7, 0x20));
+    _mm256_storeu_si256((__m256i *)(void *)(dst + 4 * dst_stride), _mm256_permute2x128_si256(u0, u4, 0x31));
+    _mm256_storeu_si256((__m256i *)(void *)(dst + 5 * dst_stride), _mm256_permute2x128_si256(u1, u5, 0x31));
+    _mm256_storeu_si256((__m256i *)(void *)(dst + 6 * dst_stride), _mm256_permute2x128_si256(u2, u6, 0x31));
+    _mm256_storeu_si256((__m256i *)(void *)(dst + 7 * dst_stride), _mm256_permute2x128_si256(u3, u7, 0x31));
+}
+
 static inline uint32_t rt_bf16_load_pair_u32(const uint16_t *p) {
     uint32_t v;
     memcpy(&v, p, sizeof(v));
@@ -241,43 +333,8 @@ static void rt_bf16_pack_b_nr32(const uint16_t * __restrict__ B_src, int64_t ldb
     int64_t j = 0;
     for (; j + 8 <= nc; j += 8) {
         int64_t kp = 0;
-        for (; kp + 8 <= full_pairs; kp += 8) {
-            __m256i r0 = _mm256_loadu_si256((const __m256i *)(const void *)(B_src + (j + 0) * ldb + 2 * kp));
-            __m256i r1 = _mm256_loadu_si256((const __m256i *)(const void *)(B_src + (j + 1) * ldb + 2 * kp));
-            __m256i r2 = _mm256_loadu_si256((const __m256i *)(const void *)(B_src + (j + 2) * ldb + 2 * kp));
-            __m256i r3 = _mm256_loadu_si256((const __m256i *)(const void *)(B_src + (j + 3) * ldb + 2 * kp));
-            __m256i r4 = _mm256_loadu_si256((const __m256i *)(const void *)(B_src + (j + 4) * ldb + 2 * kp));
-            __m256i r5 = _mm256_loadu_si256((const __m256i *)(const void *)(B_src + (j + 5) * ldb + 2 * kp));
-            __m256i r6 = _mm256_loadu_si256((const __m256i *)(const void *)(B_src + (j + 6) * ldb + 2 * kp));
-            __m256i r7 = _mm256_loadu_si256((const __m256i *)(const void *)(B_src + (j + 7) * ldb + 2 * kp));
-
-            __m256i t0 = _mm256_unpacklo_epi32(r0, r1);
-            __m256i t1 = _mm256_unpackhi_epi32(r0, r1);
-            __m256i t2 = _mm256_unpacklo_epi32(r2, r3);
-            __m256i t3 = _mm256_unpackhi_epi32(r2, r3);
-            __m256i t4 = _mm256_unpacklo_epi32(r4, r5);
-            __m256i t5 = _mm256_unpackhi_epi32(r4, r5);
-            __m256i t6 = _mm256_unpacklo_epi32(r6, r7);
-            __m256i t7 = _mm256_unpackhi_epi32(r6, r7);
-
-            __m256i u0 = _mm256_unpacklo_epi64(t0, t2);
-            __m256i u1 = _mm256_unpackhi_epi64(t0, t2);
-            __m256i u2 = _mm256_unpacklo_epi64(t1, t3);
-            __m256i u3 = _mm256_unpackhi_epi64(t1, t3);
-            __m256i u4 = _mm256_unpacklo_epi64(t4, t6);
-            __m256i u5 = _mm256_unpackhi_epi64(t4, t6);
-            __m256i u6 = _mm256_unpacklo_epi64(t5, t7);
-            __m256i u7 = _mm256_unpackhi_epi64(t5, t7);
-
-            _mm256_storeu_si256((__m256i *)(void *)(dst + (kp + 0) * 32 + j), _mm256_permute2x128_si256(u0, u4, 0x20));
-            _mm256_storeu_si256((__m256i *)(void *)(dst + (kp + 1) * 32 + j), _mm256_permute2x128_si256(u1, u5, 0x20));
-            _mm256_storeu_si256((__m256i *)(void *)(dst + (kp + 2) * 32 + j), _mm256_permute2x128_si256(u2, u6, 0x20));
-            _mm256_storeu_si256((__m256i *)(void *)(dst + (kp + 3) * 32 + j), _mm256_permute2x128_si256(u3, u7, 0x20));
-            _mm256_storeu_si256((__m256i *)(void *)(dst + (kp + 4) * 32 + j), _mm256_permute2x128_si256(u0, u4, 0x31));
-            _mm256_storeu_si256((__m256i *)(void *)(dst + (kp + 5) * 32 + j), _mm256_permute2x128_si256(u1, u5, 0x31));
-            _mm256_storeu_si256((__m256i *)(void *)(dst + (kp + 6) * 32 + j), _mm256_permute2x128_si256(u2, u6, 0x31));
-            _mm256_storeu_si256((__m256i *)(void *)(dst + (kp + 7) * 32 + j), _mm256_permute2x128_si256(u3, u7, 0x31));
-        }
+        for (; kp + 8 <= full_pairs; kp += 8)
+            rt_bf16_transpose8x8_u32(B_src + j * ldb + 2 * kp, ldb, dst + kp * 32 + j, 32);
         for (; kp < full_pairs; ++kp) {
             for (int r = 0; r < 8; ++r) {
                 dst[kp * 32 + j + r] = rt_bf16_load_pair_u32(B_src + (j + r) * ldb + 2 * kp);
@@ -632,11 +689,23 @@ enum {
     SK_NC = 256,  /* 8 * 32 */
     SK_KC = 512,  /* 256 pairs */
     SK_NR = 32,
-    BF16_MC = 264,  /* 22 * 12: covers full 256-row 8T shards of M=2048 with 0 B repacking */
-    BF16_NC = 256,  /* 8 * 32: evenly divides 256/512/1024/4096 */
-    BF16_KC = 512,  /* 256 pairs: halves accC reload/store traffic vs KC=256 */
+    BF16_MC = 264, /* 22 * 12: covers full 256-row 8T shards of M=2048 with 0 B repacking */
+    BF16_NC = 256, /* 8 * 32: evenly divides 256/512/1024/4096 */
+    BF16_KC = 512, /* 256 pairs: halves accC reload/store traffic vs KC=256 */
     BF16_NR = 32
 };
+_Static_assert(SK_MC == 96 && SK_NC == 256 && SK_KC == 512 && SK_NR == 32 &&
+                   BF16_MC == 264 && BF16_NC == 256 && BF16_KC == 512 && BF16_NR == 32 &&
+                   BF16_MC * BF16_NC == 67584, "BF16 blocking constants pinned to W9A leaves");
+
+static inline void rt_bf16_ukernel_dispatch(const uint32_t *ap, const uint32_t *bp, float *acc,
+                                            int64_t ld_acc, uint16_t *C, int64_t ldc, int64_t mr,
+                                            int64_t kc_pairs, int nc_valid, bool first_k, bool last_k) {
+    if (mr == 12) rt_bf16_ukernel_12x32(ap, bp, acc, ld_acc, C, ldc, kc_pairs, nc_valid, first_k, last_k);
+    else if (mr == 8) rt_bf16_ukernel_8x32(ap, bp, acc, ld_acc, C, ldc, kc_pairs, nc_valid, first_k, last_k);
+    else if (mr == 4) rt_bf16_ukernel_4x32(ap, bp, acc, ld_acc, C, ldc, kc_pairs, nc_valid, first_k, last_k);
+    else rt_bf16_ukernel_mx32(ap, bp, acc, ld_acc, C, ldc, (int)mr, kc_pairs, nc_valid, first_k, last_k);
+}
 
 /* One aligned workspace per participating worker, owned by the operation.
  * Keeping the panels off stack also keeps small pthread stacks usable. */
@@ -656,9 +725,7 @@ union RtBf16GemmScratch {
 static int rt_bf16_pool_workers(RtPool *pool, int max_t) {
     if (max_t <= 1) return 1;
     if (!pool->initialized) rt_pool_init(pool);
-    int nt = max_t < pool->nthreads ? max_t : pool->nthreads;
-    if (nt > RT_POOL_MAX_THREADS) nt = RT_POOL_MAX_THREADS;
-    return nt < 1 ? 1 : nt;
+    return (int)bf16ffi_as_pool_workers(max_t, pool->nthreads, RT_POOL_MAX_THREADS);
 }
 
 /* Reserves per-worker scratch from the session workspace for the threads rt_pool_run can use.
@@ -699,8 +766,7 @@ static void rt_cpu_bf16_gemm_tile_singlek(const uint16_t *A, const uint16_t *B, 
             const int64_t mc = (m_end - ic < SK_MC) ? (m_end - ic) : SK_MC;
             int64_t a_off = 0;
             for (int64_t ir = 0; ir < mc; ) {
-                int64_t rem = mc - ir;
-                int64_t mr = (rem >= 12) ? 12 : (rem >= 8) ? 8 : (rem >= 4) ? 4 : rem;
+                int64_t mr = rt_bf16_pp_mr(mc - ir);
                 const uint16_t *asrc = trans_a ? (A + (ic + ir)) : (A + (ic + ir) * K);
                 const int64_t lda = trans_a ? M : K;
                 rt_bf16_pack_a_strip(asrc, lda, packA + a_off, mr, K, trans_a);
@@ -713,23 +779,10 @@ static void rt_cpu_bf16_gemm_tile_singlek(const uint16_t *A, const uint16_t *B, 
                 const uint32_t *bp = packB + np * (kc_pairs * SK_NR);
                 int64_t ap_off = 0;
                 for (int64_t ir = 0; ir < mc; ) {
-                    int64_t rem = mc - ir;
-                    int64_t mr = (rem >= 12) ? 12 : (rem >= 8) ? 8 : (rem >= 4) ? 4 : rem;
+                    int64_t mr = rt_bf16_pp_mr(mc - ir);
                     const uint32_t *ap = packA + ap_off;
                     uint16_t *c_ptr = C + (ic + ir) * N + (jc + j_rel);
-                    if (mr == 12) {
-                        rt_bf16_ukernel_12x32(ap, bp, NULL, 0, c_ptr, N,
-                                              kc_pairs, jlen, true, true);
-                    } else if (mr == 8) {
-                        rt_bf16_ukernel_8x32(ap, bp, NULL, 0, c_ptr, N,
-                                             kc_pairs, jlen, true, true);
-                    } else if (mr == 4) {
-                        rt_bf16_ukernel_4x32(ap, bp, NULL, 0, c_ptr, N,
-                                             kc_pairs, jlen, true, true);
-                    } else {
-                        rt_bf16_ukernel_mx32(ap, bp, NULL, 0, c_ptr, N,
-                                             (int)mr, kc_pairs, jlen, true, true);
-                    }
+                    rt_bf16_ukernel_dispatch(ap, bp, NULL, 0, c_ptr, N, mr, kc_pairs, jlen, true, true);
                     ap_off += kc_pairs * mr;
                     ir += mr;
                 }
@@ -773,8 +826,7 @@ static void rt_cpu_bf16_gemm_tile_multik(const uint16_t *A, const uint16_t *B, u
 
                 int64_t a_off = 0;
                 for (int64_t ir = 0; ir < mc; ) {
-                    int64_t rem = mc - ir;
-                    int64_t mr = (rem >= 12) ? 12 : (rem >= 8) ? 8 : (rem >= 4) ? 4 : rem;
+                    int64_t mr = rt_bf16_pp_mr(mc - ir);
                     const uint16_t *asrc = trans_a ? (A + pc * M + (ic + ir)) : (A + (ic + ir) * K + pc);
                     const int64_t lda = trans_a ? M : K;
                     rt_bf16_pack_a_strip(asrc, lda, packA + a_off, mr, kc, trans_a);
@@ -788,24 +840,12 @@ static void rt_cpu_bf16_gemm_tile_multik(const uint16_t *A, const uint16_t *B, u
                     const uint32_t *bp = packB + np * (kc_pairs * BF16_NR);
                     int64_t ap_off = 0;
                     for (int64_t ir = 0; ir < mc; ) {
-                        int64_t rem = mc - ir;
-                        int64_t mr = (rem >= 12) ? 12 : (rem >= 8) ? 8 : (rem >= 4) ? 4 : rem;
+                        int64_t mr = rt_bf16_pp_mr(mc - ir);
                         const uint32_t *ap = packA + ap_off;
                         float *acc_ptr = accC + ir * BF16_NC + j_rel;
                         uint16_t *c_ptr = C + (ic + ir) * N + (jc + j_rel);
-                        if (mr == 12) {
-                            rt_bf16_ukernel_12x32(ap, bp, acc_ptr, BF16_NC, c_ptr, N,
-                                                  kc_pairs, jlen, first_k, last_k);
-                        } else if (mr == 8) {
-                            rt_bf16_ukernel_8x32(ap, bp, acc_ptr, BF16_NC, c_ptr, N,
-                                                 kc_pairs, jlen, first_k, last_k);
-                        } else if (mr == 4) {
-                            rt_bf16_ukernel_4x32(ap, bp, acc_ptr, BF16_NC, c_ptr, N,
-                                                 kc_pairs, jlen, first_k, last_k);
-                        } else {
-                            rt_bf16_ukernel_mx32(ap, bp, acc_ptr, BF16_NC, c_ptr, N,
-                                                 (int)mr, kc_pairs, jlen, first_k, last_k);
-                        }
+                        rt_bf16_ukernel_dispatch(ap, bp, acc_ptr, BF16_NC, c_ptr, N, mr, kc_pairs, jlen,
+                                                 first_k, last_k);
                         ap_off += kc_pairs * mr;
                         ir += mr;
                     }
@@ -857,6 +897,31 @@ static void rt_cpu_bf16_gemm_tile(const uint16_t *A, const uint16_t *B, uint16_t
 #define RT_BF16_PREPACK_MIN_MACS 268435456.0
 #endif
 
+/* Shared one-shot spin+futex barrier used by prepacked GEMM and fused A-convert WPack GEMM. */
+typedef struct {
+    _Alignas(64) _Atomic uint32_t arrived;
+    _Alignas(64) _Atomic uint32_t gen;
+    _Atomic uint32_t waiters;
+} RtBf16Barrier;
+
+static void rt_bf16_barrier_wait(RtBf16Barrier *b, int nt) {
+    if (nt <= 1) return;
+    if (atomic_fetch_add_explicit(&b->arrived, 1u, memory_order_acq_rel) == (uint32_t)nt - 1u) {
+        atomic_store_explicit(&b->gen, 1u, memory_order_seq_cst);
+        if (atomic_load_explicit(&b->waiters, memory_order_seq_cst) != 0u)
+            rt_pool_futex_wake(&b->gen, INT_MAX);
+        return;
+    }
+    for (int spin = 0; spin < 8192; ++spin) {
+        if (atomic_load_explicit(&b->gen, memory_order_acquire) != 0u) return;
+        rt_cpu_relax();
+    }
+    atomic_fetch_add_explicit(&b->waiters, 1u, memory_order_seq_cst);
+    while (atomic_load_explicit(&b->gen, memory_order_seq_cst) == 0u)
+        rt_pool_futex_wait(&b->gen, 0u);
+    atomic_fetch_sub_explicit(&b->waiters, 1u, memory_order_relaxed);
+}
+
 typedef struct {
     const uint16_t *A, *B;
     uint16_t *C;
@@ -867,53 +932,18 @@ typedef struct {
     int64_t npcb, npan, ngrp;    /* K blocks, 32-column panels, 12-row A strip groups */
     uint32_t *pA, *pB;
     float *acc;                  /* per-worker BF16_MC x BF16_NC accumulators (multi-K only) */
-    _Alignas(64) _Atomic uint32_t bar_arrived;
-    _Alignas(64) _Atomic uint32_t bar_gen;
-    _Atomic uint32_t bar_waiters;
+    RtBf16Barrier bar;
 } RtBf16PpCtx;
-
-/* Rows of the microkernel strip that starts with rem rows left in its MC block. */
-static inline int64_t rt_bf16_pp_mr(int64_t rem) {
-    return (rem >= 12) ? 12 : (rem >= 8) ? 8 : (rem >= 4) ? 4 : rem;
-}
-
-/* One-shot barrier between the pack and compute phases (spin, then futex park). */
-static void rt_bf16_pp_barrier(RtBf16PpCtx *c, int nt) {
-    if (nt <= 1) return;
-    if (atomic_fetch_add_explicit(&c->bar_arrived, 1u, memory_order_acq_rel) == (uint32_t)nt - 1u) {
-        atomic_store_explicit(&c->bar_gen, 1u, memory_order_seq_cst);
-        if (atomic_load_explicit(&c->bar_waiters, memory_order_seq_cst) != 0u)
-            rt_pool_futex_wake(&c->bar_gen, INT_MAX);
-        return;
-    }
-    for (int spin = 0; spin < 8192; ++spin) {
-        if (atomic_load_explicit(&c->bar_gen, memory_order_acquire) != 0u) return;
-        rt_cpu_relax();
-    }
-    atomic_fetch_add_explicit(&c->bar_waiters, 1u, memory_order_seq_cst);
-    while (atomic_load_explicit(&c->bar_gen, memory_order_seq_cst) == 0u)
-        rt_pool_futex_wait(&c->bar_gen, 0u);
-    atomic_fetch_sub_explicit(&c->bar_waiters, 1u, memory_order_relaxed);
-}
 
 /* Shard of worker tid: rows [m0, m1) x columns [n0, n1), split exactly as rt_gemm_pool_task. */
 static bool rt_bf16_pp_shard(const RtBf16PpCtx *c, int tid, int nt,
                              int64_t *m0, int64_t *m1, int64_t *n0, int64_t *n1) {
-    *m0 = 0; *m1 = c->M; *n0 = 0; *n1 = c->N;
-    if (c->col) {
-        int64_t base = c->npan / nt, rem = c->npan % nt;
-        int64_t u0 = (int64_t)tid * base + (tid < rem ? tid : rem);
-        *n0 = u0 * BF16_NR;
-        *n1 = (u0 + base + (tid < rem ? 1 : 0)) * BF16_NR;
-        if (*n1 > c->N) *n1 = c->N;
-    } else {
-        int64_t chunk = (c->M + nt - 1) / nt;
-        if (c->M >= 8 * (int64_t)nt) chunk = (chunk + 7) & ~7LL;
-        else if (c->M >= 4 * (int64_t)nt) chunk = (chunk + 3) & ~3LL;
-        *m0 = (int64_t)tid * chunk;
-        *m1 = (*m0 + chunk < c->M) ? *m0 + chunk : c->M;
-    }
-    return *m0 < *m1 && *n0 < *n1;
+    RtBf16Shard sh = {0, 0, 0, 0};
+    int64_t rc = bf16ffi_as_pp_shard(c->M, c->N, c->npan, c->col ? 1 : 0, tid, nt,
+                                     (uint8_t *)&sh, (int64_t)sizeof(sh));
+    if (rc < 0) return false;
+    *m0 = sh.m0; *m1 = sh.m1; *n0 = sh.n0; *n1 = sh.n1;
+    return rc == 1;
 }
 
 /* Packs the A strips of rows [r0, r1) (split into MC blocks, then 12/8/4/<4-row strips) of K block p. */
@@ -958,15 +988,7 @@ static void rt_bf16_pp_block(const RtBf16PpCtx *c, float *acc, int64_t ic, int64
                 const uint32_t *ap = abase + (ic + ir) * kcp;
                 float *acc_ptr = acc ? acc + ir * BF16_NC + j_rel : NULL;
                 uint16_t *c_ptr = c->C + (ic + ir) * c->N + (jc + j_rel);
-                if (mr == 12)
-                    rt_bf16_ukernel_12x32(ap, bp, acc_ptr, BF16_NC, c_ptr, c->N, kcp, jlen, first_k, last_k);
-                else if (mr == 8)
-                    rt_bf16_ukernel_8x32(ap, bp, acc_ptr, BF16_NC, c_ptr, c->N, kcp, jlen, first_k, last_k);
-                else if (mr == 4)
-                    rt_bf16_ukernel_4x32(ap, bp, acc_ptr, BF16_NC, c_ptr, c->N, kcp, jlen, first_k, last_k);
-                else
-                    rt_bf16_ukernel_mx32(ap, bp, acc_ptr, BF16_NC, c_ptr, c->N, (int)mr, kcp, jlen,
-                                         first_k, last_k);
+                rt_bf16_ukernel_dispatch(ap, bp, acc_ptr, BF16_NC, c_ptr, c->N, mr, kcp, jlen, first_k, last_k);
                 ir += mr;
             }
         }
@@ -983,19 +1005,23 @@ static void rt_bf16_pp_task(void *ctx, int tid, int nt) {
     if (c->col) {
         for (int64_t np = live ? n0 / BF16_NR : 0, e = live ? (n1 + BF16_NR - 1) / BF16_NR : 0; np < e; ++np)
             for (int64_t p = 0; p < c->npcb; ++p) rt_bf16_pp_pack_b(c, np, p);
-        const int64_t na = c->ngrp * c->npcb;
-        for (int64_t i = na * tid / nt, e = na * (tid + 1) / nt; i < e; ++i) {
-            const int64_t g = i / c->npcb, r0 = g * 12;
-            rt_bf16_pp_pack_a(c, r0, (r0 + 12 < c->M) ? r0 + 12 : c->M, i % c->npcb);
+        RtBf16Range wr = {0, 0};
+        if (bf16ffi_as_work_range(c->ngrp * c->npcb, tid, nt, (uint8_t *)&wr, (int64_t)sizeof(wr)) == 0) {
+            for (int64_t i = wr.r0; i < wr.r1; ++i) {
+                const int64_t g = i / c->npcb, r0 = g * 12;
+                rt_bf16_pp_pack_a(c, r0, (r0 + 12 < c->M) ? r0 + 12 : c->M, i % c->npcb);
+            }
         }
     } else {
         if (live)
             for (int64_t p = 0; p < c->npcb; ++p) rt_bf16_pp_pack_a(c, m0, m1, p);
-        const int64_t nb = c->npan * c->npcb;
-        for (int64_t i = nb * tid / nt, e = nb * (tid + 1) / nt; i < e; ++i)
-            rt_bf16_pp_pack_b(c, i / c->npcb, i % c->npcb);
+        RtBf16Range wr = {0, 0};
+        if (bf16ffi_as_work_range(c->npan * c->npcb, tid, nt, (uint8_t *)&wr, (int64_t)sizeof(wr)) == 0) {
+            for (int64_t i = wr.r0; i < wr.r1; ++i)
+                rt_bf16_pp_pack_b(c, i / c->npcb, i % c->npcb);
+        }
     }
-    rt_bf16_pp_barrier(c, nt);
+    rt_bf16_barrier_wait(&c->bar, nt);
     if (!live) return;
     float *acc = (c->npcb > 1) ? c->acc + (size_t)tid * (BF16_MC * BF16_NC) : NULL;
     for (int64_t jc = n0; jc < n1; jc += BF16_NC) {
@@ -1053,32 +1079,8 @@ static void rt_bf16_pack_b_nr64(const uint16_t * __restrict__ B_src, int64_t ldb
     int64_t j = 0;
     for (; j + 8 <= nc; j += 8) {
         int64_t kp = 0;
-        for (; kp + 8 <= kcp; kp += 8) {
-            __m256i r0 = _mm256_loadu_si256((const __m256i *)(const void *)(B_src + (j + 0) * ldb + 2 * kp));
-            __m256i r1 = _mm256_loadu_si256((const __m256i *)(const void *)(B_src + (j + 1) * ldb + 2 * kp));
-            __m256i r2 = _mm256_loadu_si256((const __m256i *)(const void *)(B_src + (j + 2) * ldb + 2 * kp));
-            __m256i r3 = _mm256_loadu_si256((const __m256i *)(const void *)(B_src + (j + 3) * ldb + 2 * kp));
-            __m256i r4 = _mm256_loadu_si256((const __m256i *)(const void *)(B_src + (j + 4) * ldb + 2 * kp));
-            __m256i r5 = _mm256_loadu_si256((const __m256i *)(const void *)(B_src + (j + 5) * ldb + 2 * kp));
-            __m256i r6 = _mm256_loadu_si256((const __m256i *)(const void *)(B_src + (j + 6) * ldb + 2 * kp));
-            __m256i r7 = _mm256_loadu_si256((const __m256i *)(const void *)(B_src + (j + 7) * ldb + 2 * kp));
-            __m256i t0 = _mm256_unpacklo_epi32(r0, r1), t1 = _mm256_unpackhi_epi32(r0, r1);
-            __m256i t2 = _mm256_unpacklo_epi32(r2, r3), t3 = _mm256_unpackhi_epi32(r2, r3);
-            __m256i t4 = _mm256_unpacklo_epi32(r4, r5), t5 = _mm256_unpackhi_epi32(r4, r5);
-            __m256i t6 = _mm256_unpacklo_epi32(r6, r7), t7 = _mm256_unpackhi_epi32(r6, r7);
-            __m256i u0 = _mm256_unpacklo_epi64(t0, t2), u1 = _mm256_unpackhi_epi64(t0, t2);
-            __m256i u2 = _mm256_unpacklo_epi64(t1, t3), u3 = _mm256_unpackhi_epi64(t1, t3);
-            __m256i u4 = _mm256_unpacklo_epi64(t4, t6), u5 = _mm256_unpackhi_epi64(t4, t6);
-            __m256i u6 = _mm256_unpacklo_epi64(t5, t7), u7 = _mm256_unpackhi_epi64(t5, t7);
-            _mm256_storeu_si256((__m256i *)(void *)(dst + (kp + 0) * 64 + j), _mm256_permute2x128_si256(u0, u4, 0x20));
-            _mm256_storeu_si256((__m256i *)(void *)(dst + (kp + 1) * 64 + j), _mm256_permute2x128_si256(u1, u5, 0x20));
-            _mm256_storeu_si256((__m256i *)(void *)(dst + (kp + 2) * 64 + j), _mm256_permute2x128_si256(u2, u6, 0x20));
-            _mm256_storeu_si256((__m256i *)(void *)(dst + (kp + 3) * 64 + j), _mm256_permute2x128_si256(u3, u7, 0x20));
-            _mm256_storeu_si256((__m256i *)(void *)(dst + (kp + 4) * 64 + j), _mm256_permute2x128_si256(u0, u4, 0x31));
-            _mm256_storeu_si256((__m256i *)(void *)(dst + (kp + 5) * 64 + j), _mm256_permute2x128_si256(u1, u5, 0x31));
-            _mm256_storeu_si256((__m256i *)(void *)(dst + (kp + 6) * 64 + j), _mm256_permute2x128_si256(u2, u6, 0x31));
-            _mm256_storeu_si256((__m256i *)(void *)(dst + (kp + 7) * 64 + j), _mm256_permute2x128_si256(u3, u7, 0x31));
-        }
+        for (; kp + 8 <= kcp; kp += 8)
+            rt_bf16_transpose8x8_u32(B_src + j * ldb + 2 * kp, ldb, dst + kp * 64 + j, 64);
         for (; kp < kcp; ++kp)
             for (int r = 0; r < 8; ++r)
                 dst[kp * 64 + j + r] = rt_bf16_load_pair_u32(B_src + (j + r) * ldb + 2 * kp);
@@ -1195,67 +1197,43 @@ static RT_BF16_NOINLINE void rt_bf16_ukernel_mx64_directa(const uint16_t * __res
     }
 }
 
-/* Direct-A prepacked worker: cooperatively packs contiguous 64-col B panels (no packA, no accC),
- * then computes a 2D (tr x tc) shard of C using 6x64 microkernels so each worker streams only
- * 1/tc of pB (keeping pB L2-resident on square shapes like 1024^3 and cutting L3 traffic 4x on 2048^3). */
+/* Maps active IEEE-754 rounding mode for Direct-A positive-cost planning (0=RNE, 1=UP, 2=DOWN/TZ).
+ * Reads SSE MXCSR directly on x86-64/SSE so SSE double arithmetic stays exact even when x87 FCW differs. */
+static inline int64_t rt_bf16_fenv_rm(void) {
+#if defined(__x86_64__) || defined(__SSE__)
+    unsigned int mxcsr = 0;
+    __asm__ volatile("stmxcsr %0" : "=m"(mxcsr));
+    unsigned int rc = (mxcsr >> 13) & 3u; /* 0=RN, 1=RD, 2=RU, 3=RZ */
+    return rc == 0u ? 0 : (rc == 2u ? 1 : 2);
+#else
+    int r = fegetround();
+    if (r == FE_TONEAREST) return 0;
+    if (r == FE_UPWARD) return 1;
+    return 2;
+#endif
+}
+
+/* Direct-A prepacked worker: cooperatively packs contiguous 64-col B panels (zero-barrier when tr == 1),
+ * then computes a 2D (tr x tc) shard in L2-sized panel blocks in exact ascending-K vdpbf16ps order. */
 static void rt_bf16_pp_directa_task(void *ctx, int tid, int nt) {
     RtBf16PpCtx *c = (RtBf16PpCtx *)ctx;
-    const int64_t np64 = c->npan; /* 64-col panels */
     const int64_t pstride = c->kcp * 64;
-    /* Choose 2D grid (tr rows x tc cols) with tr * tc == nt to minimize aggregate L3 read traffic
-     * on pB across workers while keeping per-worker A shards <= 4 MiB. */
-    int tc = 1, tr = nt;
-    if (c->col) {
-        tc = nt; tr = 1;
-    } else if (nt >= 4 && np64 >= 4) {
-        const double a_row_bytes = (double)c->K * 2.0;
-        double best_cost = 1e30;
-        for (int d = 1; d <= nt; ++d) {
-            if ((nt % d) != 0 || d > np64) continue;
-            int r_d = nt / d;
-            if (r_d > c->M / 6) continue;
-            double m_shard = (double)c->M / (double)r_d;
-            double a_bytes = m_shard * a_row_bytes;
-            if (d > 1 && a_bytes > 4194304.0) continue;
-            double cost = m_shard * 0.75 + (double)c->N / (double)d;
-            if (cost < best_cost) { best_cost = cost; tc = d; tr = r_d; }
-        }
+    RtBf16DirectaPlan pl = {0};
+    int64_t live = bf16ffi_as_pp_directa_plan(c->M, c->N, c->K, c->npan, c->col ? 1 : 0, tid, nt,
+                                              rt_bf16_fenv_rm(), (uint8_t *)&pl, (int64_t)sizeof(pl));
+    if (live < 0) return;
+    for (int64_t np = pl.pack_p0; np < pl.pack_p1; ++np) {
+        const int64_t j0 = np * 64;
+        const int64_t jlen = (c->N - j0 < 64) ? (c->N - j0) : 64;
+        const uint16_t *bsrc = c->trans_b ? (c->B + j0 * c->K) : (c->B + j0);
+        rt_bf16_pack_b_nr64(bsrc, c->trans_b ? c->K : c->N, c->pB + np * pstride, c->K, jlen, c->trans_b);
     }
-    const int my_r = tid / tc;
-    const int my_c = tid % tc;
-    const int64_t p0 = np64 * my_c / tc;
-    const int64_t p1 = np64 * (my_c + 1) / tc;
-    const int64_t m0 = c->M * my_r / tr;
-    const int64_t m1 = c->M * (my_r + 1) / tr;
-
-    if (tr == 1) {
-        /* Each worker owns its column panels exclusively -> zero barrier needed! */
-        for (int64_t np = p0; np < p1; ++np) {
-            const int64_t j0 = np * 64;
-            const int64_t jlen = (c->N - j0 < 64) ? (c->N - j0) : 64;
-            const uint16_t *bsrc = c->trans_b ? (c->B + j0 * c->K) : (c->B + j0);
-            rt_bf16_pack_b_nr64(bsrc, c->trans_b ? c->K : c->N, c->pB + np * pstride, c->K, jlen, c->trans_b);
-        }
-    } else {
-        for (int64_t np = np64 * tid / nt, e = np64 * (tid + 1) / nt; np < e; ++np) {
-            const int64_t j0 = np * 64;
-            const int64_t jlen = (c->N - j0 < 64) ? (c->N - j0) : 64;
-            const uint16_t *bsrc = c->trans_b ? (c->B + j0 * c->K) : (c->B + j0);
-            rt_bf16_pack_b_nr64(bsrc, c->trans_b ? c->K : c->N, c->pB + np * pstride, c->K, jlen, c->trans_b);
-        }
-        rt_bf16_pp_barrier(c, nt);
-    }
-    if (m0 >= m1 || p0 >= p1) return;
-    /* Block B panels to fit ~512 KiB in private 1 MiB L2 so each 6-row strip of A (12-24 KiB,
-     * L1D-resident) is reused across consecutive 64-col B panels without evicting pB from L2. */
-    const int64_t panel_bytes = c->kcp * 64 * 4;
-    int64_t np_blk = panel_bytes > 0 ? (524288 / panel_bytes) : 1;
-    if (np_blk < 1) np_blk = 1;
-    if (np_blk > 4) np_blk = 4;
-    for (int64_t pb = p0; pb < p1; pb += np_blk) {
-        const int64_t pe = (p1 - pb < np_blk) ? p1 : (pb + np_blk);
-        int64_t r = m0;
-        for (; r + 6 <= m1; r += 6) {
+    if (pl.need_barrier) rt_bf16_barrier_wait(&c->bar, nt);
+    if (!live) return;
+    for (int64_t pb = pl.p0; pb < pl.p1; pb += pl.np_blk) {
+        const int64_t pe = (pl.p1 - pb < pl.np_blk) ? pl.p1 : (pb + pl.np_blk);
+        int64_t r = pl.m0;
+        for (; r + 6 <= pl.m1; r += 6) {
             const uint16_t *ar = c->A + r * c->K;
             uint16_t *cr = c->C + r * c->N;
             for (int64_t np = pb; np < pe; ++np) {
@@ -1264,10 +1242,10 @@ static void rt_bf16_pp_directa_task(void *ctx, int tid, int nt) {
                 rt_bf16_ukernel_6x64_directa(ar, c->K, c->pB + np * pstride, cr + j0, c->N, c->kcp, nc);
             }
         }
-        if (r < m1) {
+        if (r < pl.m1) {
             const uint16_t *ar = c->A + r * c->K;
             uint16_t *cr = c->C + r * c->N;
-            const int mr = (int)(m1 - r);
+            const int mr = (int)(pl.m1 - r);
             for (int64_t np = pb; np < pe; ++np) {
                 const int64_t j0 = np * 64;
                 const int nc = (int)((c->N - j0 < 64) ? (c->N - j0) : 64);
@@ -1285,47 +1263,27 @@ static int rt_cpu_bf16_gemm_prepacked(RtState *st, const uint16_t *A, const uint
                                       bool col, int max_t) {
     if (M < 2 || N < 1 || K < 1) return 0;
     const int nt = rt_bf16_pool_workers(&st->pool, max_t);
-    RtBf16PpCtx ctx;
-    RtBf16PpCtx *c = &ctx;
-    memset(c, 0, sizeof(*c));
-    c->A = A; c->B = B; c->C = C; c->M = M; c->N = N; c->K = K;
-    c->trans_a = trans_a; c->trans_b = trans_b; c->col = col;
-    /* Fast direct-A full-K path when A is row-major with even K <= 2048: packs contiguous 64-col B
-     * panels only (no packA, no accC) while keeping the exact ascending-K vdpbf16ps sequence. */
-    if (!trans_a && (K & 1) == 0 && K <= 2048) {
-        c->kc = K;
-        c->kcp = K / 2;
-        c->npcb = 1;
-        c->npan = (N + 63) / 64;
-        const double b_words = (double)c->npan * (double)c->kcp * 64.0;
-        if (4.0 * b_words + 64.0 > (double)RT_BF16_PREPACK_MAX_BYTES) return 0;
-        const size_t b_bytes = ((size_t)b_words * 4u + 63u) & ~(size_t)63u;
-        bool owned = false;
-        uint8_t *ws = (uint8_t *)rt_bf16_ws_acquire(st, b_bytes, &owned);
-        if (!ws) return 0;
-        c->pB = (uint32_t *)ws;
-        rt_pool_run(&st->pool, nt, rt_bf16_pp_directa_task, c);
-        rt_bf16_ws_release(st, ws, owned);
-        return 1;
-    }
-    c->npan = (N + BF16_NR - 1) / BF16_NR;
-    c->kc = (K <= SK_KC) ? K : BF16_KC;
-    c->kcp = (c->kc + 1) / 2;
-    c->npcb = (K + c->kc - 1) / c->kc;
-    c->ngrp = (M + 11) / 12;
-    const double a_words = (double)c->npcb * (double)M * (double)c->kcp;
-    const double b_words = (double)c->npcb * (double)c->npan * (double)c->kcp * BF16_NR;
-    const double acc_floats = c->npcb > 1 ? (double)nt * BF16_MC * BF16_NC : 0.0;
-    if (4.0 * (a_words + b_words + acc_floats) + 128.0 > (double)RT_BF16_PREPACK_MAX_BYTES) return 0;
-    const size_t a_bytes = ((size_t)a_words * 4u + 63u) & ~(size_t)63u;
-    const size_t b_bytes = ((size_t)b_words * 4u + 63u) & ~(size_t)63u;
+    RtBf16PpSetup s = {0};
+    int64_t mode = bf16ffi_as_pp_setup(M, N, K, trans_a ? 1 : 0, nt, (int64_t)RT_BF16_PREPACK_MAX_BYTES,
+                                       (uint8_t *)&s, (int64_t)sizeof(s));
+    if (mode <= 0) return 0;
     bool owned = false;
-    uint8_t *ws = (uint8_t *)rt_bf16_ws_acquire(st, a_bytes + b_bytes + (size_t)acc_floats * 4u, &owned);
+    uint8_t *ws = (uint8_t *)rt_bf16_ws_acquire(st, (size_t)s.total_bytes, &owned);
     if (!ws) return 0;
-    c->pA = (uint32_t *)ws;
-    c->pB = (uint32_t *)(ws + a_bytes);
-    c->acc = c->npcb > 1 ? (float *)(ws + a_bytes + b_bytes) : NULL;
-    rt_pool_run(&st->pool, nt, rt_bf16_pp_task, c);
+    RtBf16PpCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.A = A; ctx.B = B; ctx.C = C; ctx.M = M; ctx.N = N; ctx.K = K;
+    ctx.trans_a = trans_a; ctx.trans_b = trans_b; ctx.col = col;
+    ctx.kc = s.kc; ctx.kcp = s.kcp; ctx.npcb = s.npcb; ctx.npan = s.npan; ctx.ngrp = s.ngrp;
+    if (mode == 1) {
+        ctx.pB = (uint32_t *)ws;
+        rt_pool_run(&st->pool, nt, rt_bf16_pp_directa_task, &ctx);
+    } else {
+        ctx.pA = (uint32_t *)ws;
+        ctx.pB = (uint32_t *)(ws + (size_t)s.a_bytes);
+        ctx.acc = s.acc_bytes > 0 ? (float *)(ws + (size_t)s.a_bytes + (size_t)s.b_bytes) : NULL;
+        rt_pool_run(&st->pool, nt, rt_bf16_pp_task, &ctx);
+    }
     rt_bf16_ws_release(st, ws, owned);
     return 1;
 }
@@ -1670,29 +1628,19 @@ typedef struct {
     bool trans_b;
 } RtGemvBf16PoolCtx;
 
+/* Splits only at 16-col boundaries (multiple of 4 & 16) for thread-count-invariant reductions. */
 static void rt_cpu_bf16_gemv_pool_task(void *ctx, int tid, int nthreads) {
     RtGemvBf16PoolCtx *c = (RtGemvBf16PoolCtx *)ctx;
-    /* Split only at 16-column boundaries (multiple of both 4 and 16), keeping
-     * reduction grouping bit-identical for any thread count. */
-    const int64_t unit = 16;
-    int64_t units = (c->N + unit - 1) / unit;
-    int64_t base = units / nthreads, rem = units % nthreads;
-    int64_t u0 = (int64_t)tid * base + (tid < rem ? tid : rem);
-    int64_t n0 = u0 * unit;
-    int64_t n1 = (u0 + base + (tid < rem ? 1 : 0)) * unit;
-    if (n1 > c->N) n1 = c->N;
-    if (n0 >= n1) return;
-    rt_cpu_bf16_gemv_nrange(c->A, c->B, c->C, c->N, c->K, c->trans_b, n0, n1);
+    RtBf16Range nr = {0, 0};
+    if (bf16ffi_as_gemv_slice(c->N, tid, nthreads, (uint8_t *)&nr, (int64_t)sizeof(nr)) != 1) return;
+    rt_cpu_bf16_gemv_nrange(c->A, c->B, c->C, c->N, c->K, c->trans_b, nr.r0, nr.r1);
 }
 
 static void rt_cpu_bf16_gemv_dispatch(RtState *st, const uint16_t *A, const uint16_t *B,
                                       uint16_t *C, int64_t N, int64_t K, bool trans_b) {
-    double work = N >= 64 ? (double)N * (double)K : 0.0;
-    if (work >= 262144.0) {
-        int64_t strips = (N + 15) / 16;
-        int cap = strips < RT_POOL_MAX_THREADS ? (int)strips : RT_POOL_MAX_THREADS;
-        /* BF16 reads half the weight bytes per MAC, so double the wakeup budget. */
-        int max_t = rt_pool_gemv_workers(&st->pool, cap, work, 262144.0);
+    int cap = (int)bf16ffi_as_gemv_dispatch_cap(N, K, RT_POOL_MAX_THREADS);
+    if (cap > 1) {
+        int max_t = rt_pool_gemv_workers(&st->pool, cap, (double)N * (double)K, 262144.0);
         if (max_t > 1) {
             RtGemvBf16PoolCtx vctx = { A, B, C, N, K, trans_b };
             rt_pool_run(&st->pool, max_t, rt_cpu_bf16_gemv_pool_task, &vctx);
@@ -2070,22 +2018,41 @@ static void rt_hstu_qk_tile_causal_bf16(const uint16_t *A_base, const uint16_t *
 #endif
 }
 
+/* Validates row-strided byte bounds and invokes the SWAR freestanding BF16 non-finite scanner. */
+static bool rt_hstu_bf16_rhs_nonfinite_leaf(const uint16_t *rhs, int64_t stride, int rows, int64_t d_rem) {
+    int64_t last = 0, elems = 0, bytes = 0;
+    if (!rhs || (rows > 1 && stride < 0)) return true;
+    if (rows > 1 && (__builtin_mul_overflow((int64_t)(rows - 1), stride, &last) ||
+                     __builtin_add_overflow(last, d_rem, &elems)))
+        return true;
+    if (rows == 1) elems = d_rem;
+    if (__builtin_mul_overflow(elems, 2, &bytes)) return true;
+    return bf16ffi_as_hstu_rhs_nonfinite((const uint8_t *)rhs, bytes, stride, rows, d_rem) != 0;
+}
+
 /* Only diagonal causal tiles need an explicit mask for non-finite RHS values.
- * Test bf16 exponent bits directly, skipping the scalar scan for full vectors. */
-static bool rt_hstu_bf16_rhs_nonfinite(const uint16_t *rhs, int64_t stride, int rows, int64_t d) {
-    for (int r = 0; r < rows; ++r) {
-        const uint16_t *row = rhs + r * stride;
-        int64_t j = 0;
+ * Scans full 32-element vectors with AVX-512BW when available, delegating any <32 tail
+ * (and non-AVX-512BW builds) to the SWAR freestanding Alien-S leaf. */
+static inline bool rt_hstu_bf16_rhs_nonfinite(const uint16_t *rhs, int64_t stride, int rows, int64_t d) {
+    if (rows <= 0 || d <= 0) return false;
 #if defined(__AVX512F__) && defined(__AVX512BW__)
-        __m512i exponent = _mm512_set1_epi16(0x7f80);
-        for (; j + 32 <= d; j += 32) {
-            __m512i bits = _mm512_loadu_si512((const void *)(row + j));
-            if (_mm512_cmpeq_epi16_mask(_mm512_and_si512(bits, exponent), exponent)) return true;
+    if (!rhs) return true;
+    const __m512i exponent = _mm512_set1_epi16(0x7f80);
+    const int64_t d32 = d & ~31LL;
+    if (d32 > 0) {
+        for (int r = 0; r < rows; ++r) {
+            const uint16_t *row = rhs + (int64_t)r * stride;
+            for (int64_t j = 0; j < d32; j += 32) {
+                __m512i bits = _mm512_loadu_si512((const void *)(row + j));
+                if (_mm512_cmpeq_epi16_mask(_mm512_and_si512(bits, exponent), exponent)) return true;
+            }
         }
-#endif
-        for (; j < d; ++j) if ((row[j] & 0x7f80u) == 0x7f80u) return true;
     }
-    return false;
+    if (d32 >= d) return false;
+    return rt_hstu_bf16_rhs_nonfinite_leaf(rhs + d32, stride, rows, d - d32);
+#else
+    return rt_hstu_bf16_rhs_nonfinite_leaf(rhs, stride, rows, d);
+#endif
 }
 
 /* Accumulate a clipped causal range. An odd K must supply a zero high
@@ -2144,7 +2111,7 @@ static inline void rt_hstu_transpose_bf16_tile32(const uint16_t *src, uint16_t *
     for (int c = 0; c < cols; ++c) {
         uint16_t *drow = dst + c * 32;
         for (int r = 0; r < rows; ++r) drow[r] = src[r * 32 + c];
-        for (int r = rows; r < 32; ++r) drow[r] = 0u;
+        for (int r = rows; r < 32; ++r) drow[r] = 0;
     }
 }
 
@@ -2163,38 +2130,33 @@ static inline void rt_hstu_transpose_bf16_tile32(const uint16_t *src, uint16_t *
  * ------------------------------------------------------------------------- */
 
 #define RT_WPB_NR 32
+_Static_assert(RT_WPB_NR == 32, "RT_WPB_NR pinned to W9A leaves");
 
-/* Optional fused epilogue of a packed product: called by the worker that owns columns [c0, c1)
- * once their last K chunk is stored, over all m rows, while that column block is still cache-hot.
- * GEMM_EPI (rt_cpu_fused_ops.h) passes its bias / residual / activation tile pass here so packed
- * weights keep the exact unfused GEMM -> add -> act bits with no extra pass over C. */
+/* Optional fused epilogue of a packed product: runs on the worker owning [c0, c1) after its
+ * last K chunk while cache-hot; GEMM_EPI (rt_cpu_fused_ops.h) keeps exact unfused add/act bits. */
 typedef void (*RtWpEpiFn)(const void *ctx, int64_t m, int64_t c0, int64_t c1);
 
-/* Asks the kernel to back a freshly allocated, not yet written weight pack with transparent huge
- * pages (MADV_HUGEPAGE; a no-op where THP is "never" or off Linux). Decode GEMVs stream every pack
- * once per token: on 4 KiB pages each page boundary stops the hardware streamer and costs a page
- * walk, which held M = 1 Q8_0 / BF16 decode about 35% below DRAM bandwidth on Genoa hosts whose THP
- * mode is "madvise". Only the page-aligned interior of weight packs of at least 4 MiB is advised,
- * so small buffers never split mappings; the hint changes placement only, never contents. */
+/* Advises page-aligned interior (>= 4 MiB) for MADV_HUGEPAGE (placement-only THP hint on Genoa). */
 #define RT_WP_HUGE_MIN_BYTES ((size_t)4 << 20)
+_Static_assert(RT_WP_HUGE_MIN_BYTES == 4194304u, "RT_WP_HUGE_MIN_BYTES pinned to W9A leaves");
 static void rt_wp_hugepage_hint(void *p, size_t bytes) {
+    size_t pg = 4096u;
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
-    if (!p || bytes < RT_WP_HUGE_MIN_BYTES || bytes > UINTPTR_MAX - (uintptr_t)p) return;
     static _Atomic size_t cached_pg = 0;
-    size_t pg = atomic_load_explicit(&cached_pg, memory_order_relaxed);
+    pg = atomic_load_explicit(&cached_pg, memory_order_relaxed);
     if (pg == 0) {
         long r = sysconf(_SC_PAGESIZE);
-        pg = (r > 0 && (size_t)r <= RT_WP_HUGE_MIN_BYTES && (((size_t)r & ((size_t)r - 1u)) == 0))
-            ? (size_t)r
-            : 4096u;
+        pg = (r > 0 && (size_t)r <= RT_WP_HUGE_MIN_BYTES) ? (size_t)r : 4096u;
         atomic_store_explicit(&cached_pg, pg, memory_order_relaxed);
     }
-    uintptr_t mask = (uintptr_t)(pg - 1u);
-    uintptr_t lo = ((uintptr_t)p + mask) & ~mask, hi = ((uintptr_t)p + bytes) & ~mask;
-    if (hi > lo) (void)madvise((void *)lo, (size_t)(hi - lo), MADV_HUGEPAGE);
-#else
-    (void)p; (void)bytes;
 #endif
+    RtBf16Range sp = {0, 0};
+    if (bf16ffi_as_hugepage_span((int64_t)(uintptr_t)p, (int64_t)bytes, (int64_t)pg,
+                                 (uint8_t *)&sp, (int64_t)sizeof(sp)) == 1) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        (void)madvise((void *)(uintptr_t)sp.r0, (size_t)sp.r1, MADV_HUGEPAGE);
+#endif
+    }
 }
 
 /* Per-thread grow-only scratch for packed-kernel activation staging (bf16 rows, int8 rows and
@@ -2225,8 +2187,8 @@ static inline void *rt_wp_scratch(size_t bytes) {
     }
     if (bytes == 0) bytes = 1;
     if (bytes <= s->cap) return s->ptr;
-    if (bytes > SIZE_MAX / 2u) return NULL;
-    size_t cap = (bytes + bytes / 4u + 4095u) & ~(size_t)4095u;
+    size_t cap = (size_t)bf16ffi_as_scratch_grow_cap((int64_t)bytes);
+    if (cap == 0) return NULL;
     void *p = NULL;
     if (posix_memalign(&p, 64, cap) != 0 || !p) return NULL;
     free(s->ptr);
@@ -2240,23 +2202,17 @@ static inline int64_t rt_wp_ceil(int64_t n, int64_t d) { return n <= 0 ? 0 : (n 
 
 static inline int64_t rt_wpb_panels(int64_t n) { return rt_wp_ceil(n, RT_WPB_NR); }
 
-/* Decode-sized packed products (M <= 4) are bandwidth bound, and a worker streaming only a
- * small slice of the weight costs more in pool wake-up and barrier time than it saves. Caps the
- * worker count at one per RT_WP_DECODE_BYTES of weight (at least one), so tiny K/V projections
- * stop fanning out across every pool thread; prefill-sized products keep every worker. */
+/* Caps bandwidth-bound decode (M <= 4) at 1 worker per 256 KiB of weights to avoid pool overhead. */
 #define RT_WP_DECODE_BYTES 262144.0
 static inline int rt_wp_decode_cap(int nt, int64_t m, double weight_bytes) {
-    if (m > 4 || nt <= 1) return nt;
-    double cap = weight_bytes / RT_WP_DECODE_BYTES;
-    if (cap < 1.0) return 1;
-    return cap < (double)nt ? (int)cap : nt;
+    uint64_t wb = 0;
+    memcpy(&wb, &weight_bytes, sizeof(wb));
+    return (int)bf16ffi_as_wp_decode_cap(nt, m, (int64_t)wb);
 }
 
 /* Bytes of a bf16 pack: panels x ceil(K / 2) pairs x 32 columns x 4 bytes. */
 static bool rt_wpack_bf16_bytes(int64_t n, int64_t k, int64_t *out) {
-    int64_t t = 0;
-    return k > 0 && n > 0 && !__builtin_mul_overflow(rt_wpb_panels(n), rt_wp_ceil(k, 2), &t) &&
-           !__builtin_mul_overflow(t, (int64_t)(RT_WPB_NR * 4), out);
+    return out && bf16ffi_as_wpack_bf16_bytes(n, k, (uint8_t *)out, (int64_t)sizeof(*out)) == 1;
 }
 
 /* True when this build and this CPU can run the packed bf16 kernels. */
@@ -2285,8 +2241,9 @@ typedef struct {
 static void rt_wpb_pack_task(void *ctx, int tid, int nt) {
     const RtWpbPackJob *j = (const RtWpbPackJob *)ctx;
     int64_t np = rt_wpb_panels(j->n), kp = (j->k + 1) / 2;
-    int64_t p0 = np * tid / nt, p1 = np * (tid + 1) / nt;
-    for (int64_t p = p0; p < p1; ++p) {
+    RtBf16Range pr = {0, 0};
+    if (bf16ffi_as_work_range(np, tid, nt, (uint8_t *)&pr, (int64_t)sizeof(pr)) != 0) return;
+    for (int64_t p = pr.r0; p < pr.r1; ++p) {
         uint16_t *dst = j->dst + (size_t)p * (size_t)kp * RT_WPB_NR * 2u;
         int64_t r0 = p * RT_WPB_NR;
         for (int64_t r = 0; r < RT_WPB_NR; ++r) {
@@ -2537,32 +2494,12 @@ typedef struct {
     int64_t m, n, k, kp, kc;
     RtWpEpiFn epi;
     const void *epi_ctx;
+    int64_t np, strips64, strips32;
     int64_t chunk;        /* > 0: decode-sized product whose panels workers claim in chunks of this size */
     _Atomic int64_t next; /* first unclaimed panel when chunk > 0 */
     bool fuse_cvt;        /* convert A -> abf inside the GEMM pool run before a one-shot barrier */
-    _Alignas(64) _Atomic uint32_t bar_arrived;
-    _Alignas(64) _Atomic uint32_t bar_gen;
-    _Atomic uint32_t bar_waiters;
+    RtBf16Barrier bar;
 } RtWpbGemm;
-
-/* One-shot barrier between fused A conversion and GEMM compute (spin, then futex park). */
-static void rt_wpb_barrier(RtWpbGemm *g, int nt) {
-    if (nt <= 1) return;
-    if (atomic_fetch_add_explicit(&g->bar_arrived, 1u, memory_order_acq_rel) == (uint32_t)nt - 1u) {
-        atomic_store_explicit(&g->bar_gen, 1u, memory_order_seq_cst);
-        if (atomic_load_explicit(&g->bar_waiters, memory_order_seq_cst) != 0u)
-            rt_pool_futex_wake(&g->bar_gen, INT_MAX);
-        return;
-    }
-    for (int spin = 0; spin < 8192; ++spin) {
-        if (atomic_load_explicit(&g->bar_gen, memory_order_acquire) != 0u) return;
-        rt_cpu_relax();
-    }
-    atomic_fetch_add_explicit(&g->bar_waiters, 1u, memory_order_seq_cst);
-    while (atomic_load_explicit(&g->bar_gen, memory_order_seq_cst) == 0u)
-        rt_pool_futex_wait(&g->bar_gen, 0u);
-    atomic_fetch_sub_explicit(&g->bar_waiters, 1u, memory_order_relaxed);
-}
 
 /* Rounds rows [r0, r1) of A to bf16 pairs (zero pad at odd K). */
 static void rt_wpb_cvt_rows(const RtWpbGemm *g, int64_t r0, int64_t r1) {
@@ -2642,33 +2579,24 @@ static void rt_wpb_range_kc(const RtWpbGemm *g, int64_t p0, int64_t p1, int64_t 
 static void rt_wpb_gemm_task(void *ctx, int tid, int nt) {
     RtWpbGemm *g = (RtWpbGemm *)ctx;
     if (g->fuse_cvt) {
-        rt_wpb_cvt_rows(g, g->m * tid / nt, g->m * (tid + 1) / nt);
-        rt_wpb_barrier(g, nt);
+        RtBf16Range rr = {0, 0};
+        if (bf16ffi_as_work_range(g->m, tid, nt, (uint8_t *)&rr, (int64_t)sizeof(rr)) == 0)
+            rt_wpb_cvt_rows(g, rr.r0, rr.r1);
+        rt_bf16_barrier_wait(&g->bar, nt);
     }
-    int64_t np = rt_wpb_panels(g->n);
-    int64_t strips64 = (g->m + 5) / 6;
-    int64_t strips32 = (g->m + 11) / 12;
     if (g->chunk > 0) {
         for (;;) {
             int64_t p0 = atomic_fetch_add_explicit(&g->next, g->chunk, memory_order_relaxed);
-            if (p0 >= np) return;
-            int64_t p1 = np - p0 < g->chunk ? np : p0 + g->chunk;
-            rt_wpb_range_kc(g, p0, p1, 0, g->kp, strips64, strips32);
+            if (p0 >= g->np) return;
+            int64_t p1 = g->np - p0 < g->chunk ? g->np : p0 + g->chunk;
+            rt_wpb_range_kc(g, p0, p1, 0, g->kp, g->strips64, g->strips32);
         }
     }
-    int64_t p0, p1;
-    if (np >= 2 * (int64_t)nt) {
-        int64_t nu = (np + 1) / 2;
-        int64_t u0 = nu * tid / nt, u1 = nu * (tid + 1) / nt;
-        p0 = u0 * 2;
-        p1 = u1 * 2 < np ? u1 * 2 : np;
-    } else {
-        p0 = np * tid / nt;
-        p1 = np * (tid + 1) / nt;
-    }
+    RtBf16Range pr = {0, 0};
+    if (bf16ffi_as_wpb_worker_range(g->np, tid, nt, (uint8_t *)&pr, (int64_t)sizeof(pr)) != 0) return;
     for (int64_t k0 = 0; k0 < g->kp; k0 += g->kc) {
         int64_t kc = g->kp - k0 < g->kc ? g->kp - k0 : g->kc;
-        rt_wpb_range_kc(g, p0, p1, k0, kc, strips64, strips32);
+        rt_wpb_range_kc(g, pr.r0, pr.r1, k0, kc, g->strips64, g->strips32);
     }
 }
 #endif
@@ -2679,47 +2607,40 @@ static bool rt_wp_bf16_gemm_epi(RtState *st, const float *a, const uint8_t *wp, 
                                 int64_t m, int64_t n, int64_t k, RtWpEpiFn epi, const void *epi_ctx) {
 #if RT_CPU_HAS_AVX512_BF16
     if (!rt_wpack_bf16_supported()) return false;
-    int64_t kp = rt_wp_ceil(k, 2);
-    size_t abytes = (size_t)m * (size_t)kp * 4u;
-    uint16_t *abf = (uint16_t *)rt_wp_scratch(abytes);
-    if (!abf) return false;
-    /* Adaptive KC: keep A data (M * KC * 2 bytes per element) under 256 KB for L2 reuse. */
-    int64_t bf_kc = kp;
-    if (m > 12) {
-        bf_kc = 262144 / (m * 2);
-        bf_kc = (bf_kc / 64) * 64;
-        if (bf_kc < 128) bf_kc = 128;
-        if (bf_kc > kp) bf_kc = kp;
+    /* Tiny single-worker decode fast path (m*n*k < 262144, gt == 1, bf_kc == kp) avoids planner FFI overhead. */
+    if (m > 0 && n > 0 && k > 0 && n <= 4096 && k <= 4096 &&
+        (m <= 12 || (m <= 256 && k <= 256)) && m * n * k < 262144) {
+        int64_t kp = (k + 1) >> 1, np = (n + 31) >> 5;
+        uint16_t *abf = (uint16_t *)rt_wp_scratch((size_t)m * (size_t)kp * 4u);
+        if (!abf) return false;
+        RtWpbGemm g = { .a32 = a, .abf = abf, .wp = (const uint16_t *)(const void *)wp, .c = c,
+                        .m = m, .n = n, .k = k, .kp = kp, .kc = kp, .epi = epi, .epi_ctx = epi_ctx,
+                        .np = np, .strips64 = (m + 5) / 6, .strips32 = (m + 11) / 12 };
+        rt_wpb_cvt_rows(&g, 0, m);
+        rt_wpb_range_kc(&g, 0, np, 0, kp, g.strips64, g.strips32);
+        return true;
     }
+    rt_pool_init(&st->pool);
+    RtBf16WpbPlan pl = {0};
+    if (bf16ffi_as_wpb_gemm_plan(m, n, k, st->pool.nthreads, (uint8_t *)&pl, (int64_t)sizeof(pl)) != 0)
+        return false;
+    uint16_t *abf = (uint16_t *)rt_wp_scratch((size_t)pl.abytes);
+    if (!abf) return false;
     RtWpbGemm g;
     memset(&g, 0, sizeof(g));
     g.a32 = a; g.abf = abf; g.wp = (const uint16_t *)(const void *)wp; g.c = c;
-    g.m = m; g.n = n; g.k = k; g.kp = kp; g.kc = bf_kc;
-    g.epi = epi; g.epi_ctx = epi_ctx;
-    rt_pool_init(&st->pool);
-    int nt = st->pool.nthreads > 1 ? st->pool.nthreads : 1;
-    double work = (double)m * (double)n * (double)k;
-    int64_t np = rt_wpb_panels(n);
-    int gt = work < 262144.0 ? 1 : rt_wp_decode_cap(np < nt ? (int)np : nt, m, 2.0 * (double)n * (double)k);
-    if (gt > 1 && m <= 12) {
-        int64_t ch = np / ((int64_t)gt * 4);
-        if (m == 4) {
-            /* Align chunk to multiples of 3 panels so 4x96 runs across full chunks. */
-            ch = ((ch + 2) / 3) * 3;
-            g.chunk = ch < 3 ? 3 : ch > 9 ? 9 : ch;
-        } else {
-            g.chunk = ch < 2 ? 2 : ch > 8 ? 8 : ch;
-        }
-        atomic_store_explicit(&g.next, 0, memory_order_relaxed);
-    }
-    if (gt > 1 && (double)m * (double)k >= 65536.0) {
-        /* Fuse A->bf16 conversion into the same pool dispatch to eliminate a second pool barrier. */
+    g.m = m; g.n = n; g.k = k; g.kp = pl.kp; g.kc = pl.bf_kc;
+    g.epi = epi; g.epi_ctx = epi_ctx; g.np = pl.np; g.strips64 = pl.strips64;
+    g.strips32 = pl.strips32; g.chunk = pl.chunk;
+    if (pl.chunk > 0) atomic_store_explicit(&g.next, 0, memory_order_relaxed);
+    if (pl.fuse_cvt) {
         g.fuse_cvt = true;
-        rt_pool_run(&st->pool, gt, rt_wpb_gemm_task, &g);
+        rt_pool_run(&st->pool, (int)pl.gt, rt_wpb_gemm_task, &g);
     } else {
         rt_wpb_cvt_rows(&g, 0, m);
-        if (gt > 1) rt_pool_run(&st->pool, gt, rt_wpb_gemm_task, &g);
-        else rt_wpb_gemm_task(&g, 0, 1);
+        if (pl.gt > 1) rt_pool_run(&st->pool, (int)pl.gt, rt_wpb_gemm_task, &g);
+        else for (int64_t k0 = 0; k0 < g.kp; k0 += g.kc)
+            rt_wpb_range_kc(&g, 0, g.np, k0, g.kp - k0 < g.kc ? g.kp - k0 : g.kc, g.strips64, g.strips32);
     }
     return true;
 #else

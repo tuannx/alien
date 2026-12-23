@@ -253,8 +253,10 @@
                (equal (xa-air-v-op-type (nth 3 args) valtbl) "val"))
           'f64-set)
          ((xa-air-h2l-word-pushf-p cname args valtbl (nth 0 (car dsts))) 'f64-push)
-         ;; `f64->bits` reads its one f64 operand (argument 1) exactly as `f64sqrt` does.
-         ((xa-air-h2l-word-f2b-p cname args valtbl (nth 0 (car dsts))) 'sqrt)
+         ;; `f64->bits` and `f32->f16-bits` read their one f64 operand (argument 1) exactly as `f64sqrt` does.
+         ((or (xa-air-h2l-word-f2b-p cname args valtbl (nth 0 (car dsts)))
+              (and (equal cname "rt_b_f32_to_f16_bits") (fx= (xa-list-len args) 2)
+                   (equal (xa-air-v-op-type (nth 1 args) valtbl) "val"))) 'sqrt)
          ;; So do `f64->int` and `int` (xa-air-h2l-emit-f64-to-int).
          ((xa-air-h2l-f2i-p cname args valtbl (nth 0 (car dsts))) 'sqrt)
          ((and (or (not (null (xa-air-h2l-f64-bin-lop cname)))
@@ -295,6 +297,8 @@
               t)
              ((not (null ca)) nil)
              ((xa-air-h2l-fma-inline-p cname args orig-args kmap) t)
+             ((and (equal cname "rt_b_f16_bits_to_f32") (fx= (xa-list-len args) 2)
+                   (equal (xa-air-v-op-type (nth 1 args) valtbl) "val")) t)
              ((and (not (null (xa-air-h2l-f64-bin-lop cname))) (fx= (xa-list-len args) 3)
                    (equal (xa-air-v-op-type (nth 1 args) valtbl) "val")
                    (equal (xa-air-v-op-type (nth 2 args) valtbl) "val"))
@@ -605,7 +609,7 @@
     bad))
 ;; Scan one block's instructions: candidates are fine as inline f64 consumer operands, bad anywhere else (a refinement
 ;; the H->L substitution collapses is no use; a narrowing one stays an instruction reading the box).
-(def- xa-air-h2l-fp-scan-insts (insts i n subst valtbl cands kmap bad)
+(def- xa-air-h2l-fp-scan-insts (insts i n subst valtbl cands kmap df-set bad)
   (if (fx>= i n)
     bad
     (let* ((ins (vec-ref insts i))
@@ -622,7 +626,7 @@
                   'skip)
                  ((not (equal op "h.refine"))
                   (xa-air-h2l-is-f64-consumer-op-p op args (xa-air-inst-dsts ins) (xa-air-inst-attrs ins) valtbl))
-                 ((xa-air-h2l-refine-narrows-p orig-args kmap) nil)
+                 ((xa-air-h2l-refine-narrows-p orig-args kmap df-set) nil)
                  (t 'skip)))
            (nbad (cond
                    ((or (eq ck 'skip) (eq ck 'unbox) (eq ck 'sqrt) (eq ck 'f64-to-str)) bad)
@@ -637,7 +641,7 @@
                     (xa-air-h2l-fp-bin-opnd (nth 1 args) (nth 0 args) (nth 0 orig-args) cands kmap
                       (xa-air-h2l-fp-bin-opnd (nth 0 args) (nth 1 args) (nth 1 orig-args) cands kmap bad)))
                    (t (xa-air-h2l-fp-bad-ops args cands bad)))))
-      (xa-air-h2l-fp-scan-insts insts (fx+ i 1) n subst valtbl cands kmap nbad))))
+      (xa-air-h2l-fp-scan-insts insts (fx+ i 1) n subst valtbl cands kmap df-set nbad))))
 ;; Record the edge uses of one `blk-ref`: a candidate passed to a candidate parameter depends on it, to anything
 ;; else it is bad. Returns `(bad . deps)`.
 (def- xa-air-h2l-fp-edge-uses (args qs cands bad deps)
@@ -678,7 +682,7 @@
      (xa-air-h2l-fp-term-succs (cons (nth 2 (car ops)) (cdr ops)) acc))
     (t (xa-air-h2l-fp-term-succs (cdr ops) acc))))
 ;; Successor names of a block (its terminator's branch targets).
-(def- xa-air-h2l-fp-blk-succs (blk)
+(def xa-air-h2l-fp-blk-succs (blk)
   (let ((term (xa-air-blk-term blk)))
     (if (null term) nil (xa-air-h2l-fp-term-succs (xa-air-term-args term) nil))))
 ;; One backward pass adding to the final region `er` each block that leaves the function or (unless `exits-only`)
@@ -696,76 +700,121 @@
                                (or (equal top "jump") (equal top "br") (equal top "switch"))
                                (xa-air-h2l-fp-all-in-p (xa-air-h2l-fp-blk-succs blk) er))))))
       (xa-air-h2l-fp-er-pass blocks (fx- b 1) exits-only (if in-p (xa-sb-put bname t er) er) (or changed in-p)))))
-;; Final region: the blocks from which every path leaves the function without re-entering a cycle (least fixpoint of
-;; `xa-air-h2l-fp-er-pass`), so each runs at most once per call. With instruction-level edges (`irefs`: `h.case` arms)
-;; the terminators miss successors, so only the exit blocks themselves qualify.
+;; Register unique successors `ss` of block `bname` into reverse-edge map `preds`, returning `(count . preds)`.
+(def- xa-air-h2l-fp-er-add-ss (ss bname seen cnt preds)
+  (if (null ss)
+    (cons cnt preds)
+    (let ((s (car ss)))
+      (if (xa-sb-has-p s seen)
+        (xa-air-h2l-fp-er-add-ss (cdr ss) bname seen cnt preds)
+        (xa-air-h2l-fp-er-add-ss (cdr ss) bname (xa-sb-put s t seen) (fx+ cnt 1)
+          (xa-sb-put s (cons bname (xa-sb-get-val s preds)) preds))))))
+
+;; Single `O(B + E)` pass seeding exit blocks `er`/`wl`, remaining successor counts `rem`, and `preds`.
+(def- xa-air-h2l-fp-er-seed (blocks b nb er wl rem preds)
+  (if (fx>= b nb)
+    (list er wl rem preds)
+    (let* ((blk (vec-ref blocks b))
+           (bname (xa-air-blk-name blk))
+           (term (xa-air-blk-term blk))
+           (top (if (null term) "" (str (xa-air-term-op term)))))
+      (cond
+        ((null term) (xa-air-h2l-fp-er-seed blocks (fx+ b 1) nb er wl rem preds))
+        ((xa-air-h2l-fp-exit-op-p top)
+         (xa-air-h2l-fp-er-seed blocks (fx+ b 1) nb (xa-sb-put bname t er) (cons bname wl) rem preds))
+        ((or (equal top "jump") (equal top "br") (equal top "switch"))
+         (let ((r (xa-air-h2l-fp-er-add-ss (xa-air-h2l-fp-blk-succs blk) bname (map) 0 preds)))
+           (if (fx= (car r) 0)
+             (xa-air-h2l-fp-er-seed blocks (fx+ b 1) nb (xa-sb-put bname t er) (cons bname wl) rem (cdr r))
+             (xa-air-h2l-fp-er-seed blocks (fx+ b 1) nb er wl (xa-sb-put bname (car r) rem) (cdr r)))))
+        (t (xa-air-h2l-fp-er-seed blocks (fx+ b 1) nb er wl rem preds))))))
+
+;; Drain Kahn worklist `wl` backwards through `preds`, adding each block to `er` once all its successors enter `er`.
+(def- xa-air-h2l-fp-er-drain (wl preds rem er)
+  (if (null wl)
+    er
+    (xa-air-h2l-fp-er-dec (xa-sb-get-val (car wl) preds) (cdr wl) preds rem er)))
+
+;; Decrement remaining non-`er` successor count for each predecessor `p` in `ps`.
+(def- xa-air-h2l-fp-er-dec (ps wl preds rem er)
+  (if (null ps)
+    (xa-air-h2l-fp-er-drain wl preds rem er)
+    (let* ((p (car ps)) (c (xa-sb-get-val p rem)))
+      (if (or (null c) (xa-sb-has-p p er))
+        (xa-air-h2l-fp-er-dec (cdr ps) wl preds rem er)
+        (let ((nc (fx- c 1)))
+          (if (fx<= nc 0)
+            (xa-air-h2l-fp-er-dec (cdr ps) (cons p wl) preds (xa-sb-put p 0 rem) (xa-sb-put p t er))
+            (xa-air-h2l-fp-er-dec (cdr ps) wl preds (xa-sb-put p nc rem) er)))))))
+
+;; Final region: the blocks from which every path leaves the function without re-entering a cycle (`O(B + E)` Kahn
+;; worklist), so each runs at most once per call. With instruction-level edges (`irefs`: `h.case` arms) the
+;; terminators miss successors, so only the exit blocks themselves qualify.
 (def xa-air-h2l-fp-er (blocks nb irefs er)
-  (let ((r (xa-air-h2l-fp-er-pass blocks (fx- nb 1) (fx> (map-len irefs) 0) er nil)))
-    (if (and (cdr r) (fx= (map-len irefs) 0)) (xa-air-h2l-fp-er blocks nb irefs (car r)) (car r))))
-;; The final-region blocks reachable from the names of `stk`, as a set.
-(def- xa-air-h2l-fp-er-reach (stk blocks bidx er seen)
-  (cond
-    ((null stk) seen)
-    ((or (xa-sb-has-p (car stk) seen) (not (xa-sb-has-p (car stk) er)) (null (get bidx (car stk))))
-     (xa-air-h2l-fp-er-reach (cdr stk) blocks bidx er seen))
-    (t
-     (xa-air-h2l-fp-er-reach (xa-rev-prepend (xa-air-h2l-fp-blk-succs (vec-ref blocks (get bidx (car stk)))) (cdr stk))
-       blocks bidx er (xa-sb-put (car stk) t seen)))))
+  (if (fx> (map-len irefs) 0)
+    (car (xa-air-h2l-fp-er-pass blocks (fx- nb 1) t er nil))
+    (let ((sd (xa-air-h2l-fp-er-seed blocks 0 nb er nil (map) (map))))
+      (xa-air-h2l-fp-er-drain (nth 1 sd) (nth 3 sd) (nth 2 sd) (nth 0 sd)))))
 ;; Box events of block `b`: the candidates its top re-boxes (`mat`) and the candidate its single-value `ret` returns
 ;; (`r1`). Each event boxes its value afresh when the value's memo is `nil` (its box was elided).
-(def- xa-air-h2l-fp-evs (b mat r1)
+(def xa-air-h2l-fp-evs (b mat r1)
   (let ((ms (xa-sb-get-val b mat)) (rv (xa-sb-get-val b r1)))
     (if (or (null rv) (xa-air-dual-str-mem-p rv ms)) ms (cons rv ms))))
-;; Box events of every block of `bs`, prepended to `acc`.
-(def xa-air-h2l-fp-evs-of (bs mat r1 acc)
-  (if (null bs) acc (xa-air-h2l-fp-evs-of (cdr bs) mat r1 (xa-append-fast (xa-air-h2l-fp-evs (car bs) mat r1) acc))))
-;; Keep one box per value on every path: resolve each two box events of one path (two of one block, or one of block
-;; `u` and one of a final-region block `u` reaches; `us` are the event blocks) that may box one elided value. `anc`
-;; maps each event candidate to its final-region ancestry and `al` holds the loop-region may-alias facts. Returns
-;; `acc`, `(bad . mbox)`.
-(def xa-air-h2l-fp-mat-bad (us mat r1 anc al cands ercs blocks bidx er acc)
-  (if (null us)
+;; Inner loop collecting deduplicated cross-candidate clash pairs `(nv[i] . nv[j])` (`j in [j0, hi)` within chunk `cj`).
+(def- xa-air-h2l-fp-er-pairs-j ((i i64) (j i64) (lo i64) (hi i64) (mi i64) (bi i64) cm-ci nv prs)
+  (if (fx>= j hi)
+    prs
+    (let ((hit (or (not (fx= (fxand mi (fxshl 1 (fx- j lo))) 0)) (not (fx= (fxand (i64-vec-ref cm-ci j) bi) 0)))))
+      (xa-air-h2l-fp-er-pairs-j i (fx+ j 1) lo hi mi bi cm-ci nv
+        (if hit (cons (cons (vec-ref nv i) (vec-ref nv j)) prs) prs)))))
+;; Chunk loop for candidate `i` scanning target chunks `cj .. nc-1` (`lo = cj * 60`) for pairs `(i, j)` with `i < j < k`.
+(def- xa-air-h2l-fp-er-pairs-c ((i i64) (cj i64) (nc i64) (k i64) (bi i64) cm-ci cms nv prs)
+  (if (fx>= cj nc)
+    prs
+    (let* ((lo (fx* cj 60))
+           (hi (if (fx< (fx+ lo 60) k) (fx+ lo 60) k))
+           (j0 (if (fx> (fx+ i 1) lo) (fx+ i 1) lo))
+           (mi (i64-vec-ref (vec-ref cms cj) i)))
+      (xa-air-h2l-fp-er-pairs-c i (fx+ cj 1) nc k bi cm-ci cms nv
+        (xa-air-h2l-fp-er-pairs-j i j0 lo hi mi bi cm-ci nv prs)))))
+;; Extract `(self-bad . cross-pairs)` from chunked 60-bit clash vectors `cms`, adding self-clashes to `bad`.
+(def xa-air-h2l-fp-er-pairs ((i i64) (k i64) (nc i64) cms nv bad prs)
+  (if (fx>= i k)
+    (cons bad prs)
+    (let* ((ci (fx/ i 60))
+           (bi (fxshl 1 (fx- i (fx* ci 60))))
+           (cm-ci (vec-ref cms ci))
+           (b1 (if (fx= (fxand (i64-vec-ref cm-ci i) bi) 0) bad (xa-sb-put (vec-ref nv i) t bad)))
+           (p1 (xa-air-h2l-fp-er-pairs-c i ci nc k bi cm-ci cms nv prs)))
+      (xa-air-h2l-fp-er-pairs (fx+ i 1) k nc cms nv b1 p1))))
+;; Resolve each deduplicated cross-candidate clash pair `(p . q)` in `prs`, returning `(bad . mbox)`.
+(def xa-air-h2l-fp-clash-pairs (prs anc al cands ercs acc)
+  (if (null prs)
     acc
-    (let ((evs (xa-air-h2l-fp-evs (car us) mat r1))
-          (rs (map-keys (xa-air-h2l-fp-er-reach (xa-air-h2l-fp-blk-succs (vec-ref blocks (get bidx (car us))))
-                          blocks bidx er (map)))))
-      (xa-air-h2l-fp-mat-bad (cdr us) mat r1 anc al cands ercs blocks bidx er
-        (xa-air-h2l-fp-pair-bad evs evs (xa-air-h2l-fp-evs-of rs mat r1 nil) anc al cands ercs acc)))))
-;; Resolve each event of `ps` against every other event of its block (`evs`) and every event of a later block
-;; (`later`, where the same candidate counts too).
-(def- xa-air-h2l-fp-pair-bad (ps evs later anc al cands ercs acc)
-  (if (null ps)
-    acc
-    (xa-air-h2l-fp-pair-bad (cdr ps) evs later anc al cands ercs
-      (xa-air-h2l-fp-clash-all (car ps) (xa-air-h2l-fp-drop-name (car ps) evs later) anc al cands ercs acc))))
-;; Resolve the events of `p` and of each name of `qs`.
-(def- xa-air-h2l-fp-clash-all (p qs anc al cands ercs acc)
-  (if (null qs)
-    acc
-    (xa-air-h2l-fp-clash-all p (cdr qs) anc al cands ercs (xa-air-h2l-fp-clash p (car qs) anc al cands ercs acc))))
-;; Resolve two box events of `p` and `q`: when `q` is `p` the candidate stays boxed (`bad`, as before), else the
-;; shared final-region ancestry and the origins of each loop-region alias between an ancestor of each keep their box
-;; (`xa-air-h2l-fp-resolve`).
+    (xa-air-h2l-fp-clash-pairs (cdr prs) anc al cands ercs
+      (xa-air-h2l-fp-clash (car (car prs)) (cdr (car prs)) anc al cands ercs acc))))
+;; Unordered `O(|m|)` key list of map `m` (zero `map-keys` sort).
+(def- xa-air-h2l-fp-mkeys (m)
+  (map-fold (lambda (acc k _v) (cons k acc)) nil m))
+;; Resolve two distinct box events `p` and `q`: the shared final-region ancestry and the origins of each loop-region
+;; alias between an ancestor of each keep their box (`xa-air-h2l-fp-resolve`).
 (def- xa-air-h2l-fp-clash (p q anc al cands ercs acc)
   (let* ((pm (xa-sb-get-val p anc))
-         (ap (if (null pm) (list p) (map-keys pm)))
+         (ap (if (null pm) (list p) (xa-air-h2l-fp-mkeys pm)))
          (aq (if (null (xa-sb-get-val q anc)) (xa-sb-put q t (map)) (xa-sb-get-val q anc))))
-    (if (equal p q)
-      (cons (xa-sb-put p t (car acc)) (cdr acc))
-      (xa-air-h2l-fp-al-clash ap (map-keys aq) al cands ercs
-        (xa-air-h2l-fp-resolve (xa-air-h2l-fp-inter ap aq nil) cands ercs acc)))))
-;; Resolve the origins of each loop-region alias between a name of `us` and a name of `vs`.
-(def- xa-air-h2l-fp-al-clash (us vs al cands ercs acc)
-  (if (null us)
+    (xa-air-h2l-fp-al-clash ap aq al cands ercs
+      (xa-air-h2l-fp-resolve (xa-air-h2l-fp-inter ap aq nil) cands ercs acc))))
+;; Resolve the origins of each loop-region alias between a name of `us` and a name in set `aq`
+;; (skipping empty `al` and ancestors with no alias facts, visiting only stored alias neighbors).
+(def- xa-air-h2l-fp-al-clash (us aq al cands ercs acc)
+  (if (or (null us) (fx= (map-len al) 0))
     acc
-    (xa-air-h2l-fp-al-clash (cdr us) vs al cands ercs (xa-air-h2l-fp-al-clash1 (car us) vs al cands ercs acc))))
-;; Resolve the origins of each loop-region alias between `u` and a name of `vs`.
-(def- xa-air-h2l-fp-al-clash1 (u vs al cands ercs acc)
-  (if (null vs)
-    acc
-    (let ((os (xa-air-h2l-fp-al-get al u (car vs))))
-      (xa-air-h2l-fp-al-clash1 u (cdr vs) al cands ercs
-        (if (null os) acc (xa-air-h2l-fp-resolve (map-keys os) cands ercs acc))))))
+    (let ((um (xa-sb-get-val (car us) al)))
+      (xa-air-h2l-fp-al-clash (cdr us) aq al cands ercs
+        (if (null um)
+          acc
+          (map-fold (lambda (a v os) (if (xa-sb-has-p v aq) (xa-air-h2l-fp-resolve (xa-air-h2l-fp-mkeys os) cands ercs a) a))
+            acc um))))))
 ;; Give a box to each possible origin of a shared elided value among `xs`: a box producer keeps its box (`mbox`) and
 ;; a candidate defined outside the final region stays boxed (`bad`); a final-region candidate needs nothing, since
 ;; its own origins are among `xs` and it then carries their box as its memo. `acc` is `(bad . mbox)`.
@@ -782,12 +831,6 @@
     ((null xs) acc)
     ((xa-sb-has-p (car xs) m) (xa-air-h2l-fp-inter (cdr xs) m (cons (car xs) acc)))
     (t (xa-air-h2l-fp-inter (cdr xs) m acc))))
-;; The names of `xs` other than `p`, prepended to `acc`.
-(def- xa-air-h2l-fp-drop-name (p xs acc)
-  (cond
-    ((null xs) acc)
-    ((equal p (car xs)) (xa-air-h2l-fp-drop-name p (cdr xs) acc))
-    (t (xa-air-h2l-fp-drop-name p (cdr xs) (cons (car xs) acc)))))
 ;; Map each name of `ps` to its ancestor set along the reverse nil-flow edges `rdeps` (itself included).
 (def xa-air-h2l-fp-anc-map (ps rdeps acc)
   (cond
@@ -930,24 +973,26 @@
      (xa-air-h2l-fp-cand-blk-ps (cdr ps) b in-er cands (xa-sb-put (nth 0 (car ps)) b dmap)
        (if in-er (xa-sb-put (nth 0 (car ps)) t ercs) ercs)))
     (t (xa-air-h2l-fp-cand-blk-ps (cdr ps) b in-er cands dmap ercs))))
-;; Resolve the box events of the event blocks `us` (`xa-air-h2l-fp-mat-bad`); `pdef` maps each elidable box producer to
-;; its block. Returns `(bad . mbox)`: `bad` extended with the candidates that stay boxed, and the producers that keep
-;; their box.
+;; Resolve the box events of the event blocks `us` via chunked 60-bit DAG DP (`xa-air-h2l-fp-er-clashes`); `pdef`
+;; maps each elidable box producer to its block. Returns `(bad . mbox)`.
 (def- xa-air-h2l-fp-ev-bad (us mat r1 blocks nb blkidx bpm er subst cands pdef bad)
-  (let* ((es (xa-air-h2l-fp-edges blocks 0 nb subst nil))
-         (ncap (xa-air-l-rcc-name-set (map-keys pdef) (xa-air-l-rcc-name-set (map-keys cands) (map))))
-         (cb (xa-air-h2l-fp-cand-blks blocks 0 nb cands er (xa-air-h2l-merge-maps (map-keys pdef) pdef (map)) (map)))
-         (anc (xa-air-h2l-fp-anc-map (xa-air-h2l-fp-evs-of us mat r1 nil) (xa-air-h2l-fp-rdeps es bpm er cands ncap mat (map))
-                (map)))
-         (id0 (nth 2 (xa-air-opt-blks-pri blocks blkidx)))
-         (dom (if (and (fx> nb 4) (mapp id0)) (xa-air-v-dom-euler id0 nb) id0))
-         (al (xa-air-h2l-fp-al-fix es bpm er cands ncap (car cb) blkidx dom (map))))
-    (xa-air-h2l-fp-mat-bad us mat r1 anc al cands (cdr cb) blocks blkidx er (cons bad (map)))))
+  (let ((cl (xa-air-h2l-fp-er-clashes us mat r1 blocks blkidx er bad)))
+    (if (null (nth 2 cl))
+      (cons (nth 1 cl) (map))
+      (let* ((es (xa-air-h2l-fp-edges blocks 0 nb subst nil))
+             (ncap (map-fold (lambda (a k _v) (xa-sb-put k t a))
+                     (map-fold (lambda (a k _v) (xa-sb-put k t a)) (map) cands) pdef))
+             (cb (xa-air-h2l-fp-cand-blks blocks 0 nb cands er pdef (map)))
+             (anc (xa-air-h2l-fp-anc-map (nth 0 cl) (xa-air-h2l-fp-rdeps es bpm er cands ncap mat (map)) (map)))
+             (id0 (nth 2 (xa-air-opt-blks-pri blocks blkidx)))
+             (dom (if (and (fx> nb 4) (mapp id0)) (xa-air-v-dom-euler id0 nb) id0))
+             (al (xa-air-h2l-fp-al-fix es bpm er cands ncap (car cb) blkidx dom (map))))
+        (xa-air-h2l-fp-clash-pairs (nth 2 cl) anc al cands (cdr cb) (cons (nth 1 cl) (map)))))))
 ;; Scan every block for candidate uses, returning `(bad deps rets mat r1)`: `rets` holds the candidates a single-value
 ;; `ret` returns, `r1` maps each such block to the candidate it returns, and `mat` maps each final-region (`er`) block
 ;; to the candidates it uses boxed. Such a block runs at most once per call, so it re-boxes the raw value there (once,
 ;; reusing the memo) instead of keeping the parameter boxed on every iteration.
-(def- xa-air-h2l-fp-scan-blks (blocks b nb subst valtbl cands kmap bpm er bad deps rets mat r1)
+(def- xa-air-h2l-fp-scan-blks (blocks b nb subst valtbl cands kmap bpm er bad deps rets mat r1 df-set)
   (if (fx>= b nb)
     (list bad deps rets mat r1)
     (let* ((blk (vec-ref blocks b))
@@ -956,7 +1001,7 @@
            (targs (if (null term) nil (xa-air-h2l-subst-ops (xa-air-term-args term) subst)))
            (top (if (null term) "" (str (xa-air-term-op term))))
            (exit-p (xa-sb-has-p (xa-air-blk-name blk) er))
-           (bad1 (xa-air-h2l-fp-scan-insts insts 0 (vec-len insts) subst valtbl cands kmap (if exit-p (map) bad)))
+           (bad1 (xa-air-h2l-fp-scan-insts insts 0 (vec-len insts) subst valtbl cands kmap df-set (if exit-p (map) bad)))
            (ret1 (and (equal top "ret") (pairp targs) (null (cdr targs)) (eq (xa-air-v-op-tag (car targs)) 'var)))
            (rv (if ret1 (xa-air-v-op-arg1 (car targs)) nil))
            (r (cond
@@ -969,7 +1014,7 @@
       (xa-air-h2l-fp-scan-blks blocks (fx+ b 1) nb subst valtbl cands kmap bpm er (if exit-p bad (car r)) (cdr r)
         (if ret1 (xa-sb-put rv t rets) rets)
         (if (or (null bm) (fx= (map-len bm) 0)) mat (xa-sb-put (xa-air-blk-name blk) (map-keys bm) mat))
-        (if (and ret1 (xa-sb-has-p rv cands)) (xa-sb-put (xa-air-blk-name blk) rv r1) r1)))))
+        (if (and ret1 (xa-sb-has-p rv cands)) (xa-sb-put (xa-air-blk-name blk) rv r1) r1) df-set))))
 ;; Add every candidate some exit block re-boxes to the set `acc` (those parameters carry a memo).
 (def xa-air-h2l-fp-mat-cands (ks mat acc)
   (if (null ks)
@@ -1020,13 +1065,13 @@
 ;; block-parameter index, the exit-block re-box map and the box producers that must keep their box (see
 ;; `xa-air-h2l-fp-mat-bad`; `pdef` maps each elidable producer to its block). Build the index only when at least one
 ;; candidate needs edge-use analysis, and run the box-event analysis only when some block boxes a candidate (`us`).
-(def- xa-air-h2l-fp-select (blocks nb blkidx escan kmap subst valtbl pdef)
+(def- xa-air-h2l-fp-select (blocks nb blkidx escan kmap subst valtbl pdef df-set)
   (let ((cands (xa-air-h2l-fp-cands blocks 1 nb (car escan) (cdr escan) kmap (map))))
     (if (fx= (map-len cands) 0)
       (list cands (map) nil (map) (map))
       (let* ((bpm (xa-air-h2l-fp-bparams blocks 0 nb (map)))
              (er (xa-air-h2l-fp-er blocks nb (cdr escan) (map)))
-             (r (xa-air-h2l-fp-scan-blks blocks 0 nb subst valtbl cands kmap bpm er (map) (map) (map) (map) (map)))
+             (r (xa-air-h2l-fp-scan-blks blocks 0 nb subst valtbl cands kmap bpm er (map) (map) (map) (map) (map) df-set))
              (deps (nth 1 r))
              (mat (nth 3 r))
              (r1 (nth 4 r))
@@ -2738,8 +2783,11 @@
 ;; (xa-air-sbf-fn), peel small block-0 u64 loops when Pass B unboxes at least one param, seed kinds/substs,
 ;; compute f64/u64 box elision, lower all blocks, and rebuild indices.
 (def xa-air-h2l-fn-with-data (fn0 data-map)
-  (let* ((fn-base (xa-air-sbf-fn (xa-air-wproof-gate fn0 data-map)))
-         (fn-peeled (xa-word-u64-peel-entry fn-base data-map)))
+  (let* ((fn-sbf (xa-air-sbf-fn (xa-air-wproof-gate fn0 data-map)))
+         (at (xa-air-fn-attrs fn-sbf))
+         (sz-p (xa-air-v-has-attr-p at "opt-size"))
+         (fn-base (if (and (not sz-p) (xa-air-opt-loop-enabled-p fn-sbf)) (xa-air-h-fold-int-guards-fn fn-sbf data-map) fn-sbf))
+         (fn-peeled (if sz-p fn-base (xa-word-u64-peel-entry fn-base data-map))))
     (xa-air-h2l-fn-core fn-peeled fn-base data-map)))
 
 ;; Core AIR-H to AIR-L function lowering driver after entry `u64` loop peeling.
@@ -2749,7 +2797,9 @@
          (nb (vec-len blocks))
          (valtbl (xa-air-fn-valtbl fn))
          (blkidx (xa-air-fn-blkidx fn))
-         (sr (xa-air-h2l-seed-blks-u blocks 0 nb fparams nil 0 0 (map) (map) nil (map) 0 data-map))
+         (no-u64 (and (not (null data-map)) (xa-sb-has-p "$no-u64" data-map)))
+         (sr (xa-air-h2l-seed-blks-u blocks 0 nb fparams nil 0 0 (map) (map) nil (map) (if no-u64 16 0) data-map nil))
+         (df-set (nth 8 sr))
          (meta (xa-air-h2l-scan-meta-u blocks 0 nb nil 0 0 (car sr) valtbl (map) (map) nil 'none))
          (escan (car meta))
          (kmap1 (if (fx<= nb 1)
@@ -2771,7 +2821,7 @@
                   (xa-air-h2l-f64-sites (reverse (nth 2 sr)) valtbl blocks subst0 kmap1 fs-p (map) nil (map))))
          (fsel (if (or has-reg (not has-f64) (fx<= nb 1))
                  (list em0 em0 nil em0 em0)
-                 (xa-air-h2l-fp-select blocks nb blkidx escan kmap1 subst0 valtbl (car finfo))))
+                 (xa-air-h2l-fp-select blocks nb blkidx escan kmap1 subst0 valtbl (car finfo) df-set)))
          (conv0 (car fsel))
          (bpm (nth 2 fsel))
          (pbox (nth 2 finfo))
@@ -2815,10 +2865,12 @@
          (fpn (if (fx= (map-len conv0) 0) nil (xa-air-h2l-fp-names (map-keys conv0) (nth 1 fsel) (map) (map) st0b)))
          (fp (if (null fpn) nil (list (car (car fpn)) (cdr (car fpn)) bpm (nth 3 fsel))))
          (st0f (if (null fpn) st0b (cdr fpn)))
-         (ur (xa-word-u64-init blocks nb blkidx escan kmap1 subst0 valtbl data-map has-reg conv0 st0f))
+         (rc-self (xa-air-u64-rcc-of (xa-air-fn-name fn) data-map))
+         (has-u64 (and (not no-u64) (nth 9 sr)))
+         (ur (xa-word-u64-init blocks nb blkidx escan kmap1 subst0 valtbl data-map has-reg conv0 rc-self fparams has-u64 st0f))
          (up (car ur))
          (st0 (cdr ur)))
-    (if (and (null up) (not (eq fn fn-base)))
+    (if (and (not (eq fn fn-base)) (or (null up) (not (nth 4 up))))
       (xa-air-h2l-fn-core fn-base fn-base data-map)
       (let* ((seed (cond
                      ((fx= (map-len pbox) 0) (if (null fp) em0 (nth 1 fp)))
@@ -2829,12 +2881,17 @@
              (st2 (if (pairp tt) (xa-air-h2l-emit-shared-trap-blks tt st1) st1))
              (rblks0 (reverse (xa-air-h2l-st-fblks st2)))
              (raw-blks (if has-claim (xa-air-wproof-strip-raw rblks0) rblks0))
-             (bi (xa-air-l-build-blks-loop raw-blks 0 nil nil nil em0 nil 0 em0)))
+             (bi (xa-air-l-build-blks-loop raw-blks 0 nil nil nil em0 nil 0 em0))
+             (fps1 (if has-claim (xa-air-wproof-strip-ps fparams) fparams))
+             (fps2 (if (null rc-self) fps1 (xa-air-u64-rcc-fparams fps1 0 (nth 0 rc-self) nil)))
+             (rets2 (if (and (not (null rc-self)) (nth 1 rc-self)) '("i64") (xa-air-fn-rets fn)))
+             (ats1 (xa-dws-h2l-remap-locals (xa-air-fn-attrs fn) (xa-air-h2l-st-f64map st2)))
+             (ats2 (if (null rc-self) ats1 (xa-air-w13b-add-flag (xa-air-w13b-add-flag ats1 "closed-world") "raw-mv"))))
         (xa-air-h2l-contract-fn
-          (xa-air-mk-fn (xa-air-fn-name fn) (if has-claim (xa-air-wproof-strip-ps fparams) fparams) (xa-air-fn-rets fn)
+          (xa-air-mk-fn (xa-air-fn-name fn) fps2 rets2
             (xa-air-fn-effects fn) (xa-air-fn-caps fn)
             (xa-air-list-to-vec (nth 0 bi))
-            (nth 1 bi) (nth 2 bi) (nth 3 bi) (xa-dws-h2l-remap-locals (xa-air-fn-attrs fn) (xa-air-h2l-st-f64map st2))))))))
+            (nth 1 bi) (nth 2 bi) (nth 3 bi) ats2))))))
 ;; Legalize every function in a module from AIR-H to AIR-L in order.
 (def- xa-air-h2l-fns-loop (fns data-map acc)
   (if (null fns)

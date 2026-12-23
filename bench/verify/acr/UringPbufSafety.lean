@@ -70,6 +70,12 @@ theorem upd_other {α : Type} (f : Nat → α) (k x : Nat) (v : α) (h : x ≠ k
     upd f k v x = f x := by
   simp [upd, h]
 
+private theorem take_drop_app (k : Nat) (xs ys : List Nat) : xs.take k ++ (xs.drop k ++ ys) = xs ++ ys := by
+  rw [<- List.append_assoc, List.take_append_drop]
+
+private theorem ff {P : Prop} {b : Bool} (h1 : b = false) (h2 : b = true) : P :=
+  absurd (h1.symm.trans h2) Bool.false_ne_true
+
 /-! ============================================================================
     STAGE 1: Provided Buffer Ring Conservation, Non-Overwrite & Disposal (`PbufRing`)
     ============================================================================ -/
@@ -210,22 +216,8 @@ private theorem filter_partition_len (xs : List Nat) (loc : Nat → BufLoc) :
   induction xs with
   | nil => simp
   | cons x tl ih =>
-    cases h : loc x
-    · have hk : isKernel (loc x) = true := by rw [h]; rfl
-      have hs : isStash (loc x) = false := by rw [h]; rfl
-      have hd : isDraining (loc x) = false := by rw [h]; rfl
-      simp only [List.filter_cons, hk, hs, hd, ↓reduceIte, Bool.false_eq_true, List.length_cons]
-      omega
-    · have hk : isKernel (loc x) = false := by rw [h]; rfl
-      have hs : isStash (loc x) = true := by rw [h]; rfl
-      have hd : isDraining (loc x) = false := by rw [h]; rfl
-      simp only [List.filter_cons, hk, hs, hd, ↓reduceIte, Bool.false_eq_true, List.length_cons]
-      omega
-    · have hk : isKernel (loc x) = false := by rw [h]; rfl
-      have hs : isStash (loc x) = false := by rw [h]; rfl
-      have hd : isDraining (loc x) = true := by rw [h]; rfl
-      simp only [List.filter_cons, hk, hs, hd, ↓reduceIte, Bool.false_eq_true, List.length_cons]
-      omega
+    cases h : loc x <;> simp only [List.filter_cons, h, isKernel, isStash, isDraining, reduceIte,
+      Bool.false_eq_true, List.length_cons] at ih |- <;> omega
 
 private theorem filter_upd_len_of_not_mem (xs : List Nat) (f : Nat → Bool) (k : Nat) (v : Bool)
     (hNot : k ∉ xs) :
@@ -261,74 +253,51 @@ private theorem filter_range_upd_len (n k : Nat) (f : Nat → Bool) (v : Bool) (
 
 private theorem outCount_eq_filter_not_kernel (n : Nat) (loc : Nat → BufLoc) :
     outCount n loc = ((List.range n).filter (fun i => !isKernel (loc i))).length := by
-  have h1 := filter_partition_len (List.range n) loc
-  have h2 : ∀ xs : List Nat,
-      (xs.filter (fun i => isKernel (loc i))).length +
-      (xs.filter (fun i => !isKernel (loc i))).length = xs.length := by
-    intro xs
-    induction xs with
-    | nil => simp
-    | cons x tl ih =>
-      cases h : isKernel (loc x) <;> simp [h] <;> omega
-  have h2' := h2 (List.range n)
   unfold outCount stashIds drainingIds
-  omega
+  generalize List.range n = xs
+  induction xs with
+  | nil => rfl
+  | cons x tl ih =>
+    cases h : loc x <;> simp only [List.filter_cons, h, isKernel, isStash, isDraining, Bool.not_true,
+      Bool.not_false, reduceIte, Bool.false_eq_true, List.length_cons] at ih |- <;> omega
 
-private theorem outCount_upd_to_out (n bid : Nat) (loc : Nat → BufLoc) (v : BufLoc)
+private theorem outCount_upd (n bid : Nat) (loc : Nat -> BufLoc) (v : BufLoc) (hBid : bid < n) :
+    outCount n (upd loc bid v) + (if !isKernel (loc bid) then 1 else 0) =
+      outCount n loc + (if !isKernel v then 1 else 0) := by
+  rw [outCount_eq_filter_not_kernel, outCount_eq_filter_not_kernel]
+  have hfn : (fun i => !isKernel (upd loc bid v i)) =
+      (fun i => if i = bid then !isKernel v else !isKernel (loc i)) := by
+    funext i
+    by_cases hi : i = bid <;> simp [upd, hi]
+  rw [hfn]
+  exact filter_range_upd_len n bid (fun i => !isKernel (loc i)) (!isKernel v) hBid
+
+private theorem outCount_upd_to_out (n bid : Nat) (loc : Nat -> BufLoc) (v : BufLoc)
     (hBid : bid < n) (hOld : loc bid = .kernelOwned) (hNew : isKernel v = false) :
     outCount n (upd loc bid v) = outCount n loc + 1 := by
-  rw [outCount_eq_filter_not_kernel, outCount_eq_filter_not_kernel]
-  have hfn : (fun i => !isKernel (upd loc bid v i)) =
-      (fun i => if i = bid then true else !isKernel (loc i)) := by
-    funext i
-    by_cases hi : i = bid
-    · subst hi; simp [upd, hNew]
-    · simp [upd, hi]
-  rw [hfn]
-  have h := filter_range_upd_len n bid (fun i => !isKernel (loc i)) true hBid
-  have hfk : (!isKernel (loc bid)) = false := by rw [hOld]; rfl
-  simp only [hfk, Bool.false_eq_true, ↓reduceIte] at h
+  have h := outCount_upd n bid loc v hBid
+  rw [hOld, hNew] at h
+  simp only [isKernel, Bool.not_true, Bool.not_false, reduceIte, Bool.false_eq_true] at h
   omega
 
-private theorem outCount_upd_keep_out (n bid : Nat) (loc : Nat → BufLoc) (v : BufLoc)
+private theorem outCount_upd_keep_out (n bid : Nat) (loc : Nat -> BufLoc) (v : BufLoc)
     (hBid : bid < n) (hOld : isKernel (loc bid) = false) (hNew : isKernel v = false) :
     outCount n (upd loc bid v) = outCount n loc := by
-  rw [outCount_eq_filter_not_kernel, outCount_eq_filter_not_kernel]
-  have hfn : (fun i => !isKernel (upd loc bid v i)) =
-      (fun i => if i = bid then true else !isKernel (loc i)) := by
-    funext i
-    by_cases hi : i = bid
-    · subst hi; simp [upd, hNew]
-    · simp [upd, hi]
-  rw [hfn]
-  have h := filter_range_upd_len n bid (fun i => !isKernel (loc i)) true hBid
-  have hfk : (!isKernel (loc bid)) = true := by rw [hOld]; rfl
-  simp only [hfk, ↓reduceIte] at h
-  omega
+  have h := outCount_upd n bid loc v hBid
+  rw [hOld, hNew] at h
+  simpa using h
 
-private theorem outCount_upd_to_kernel (n bid : Nat) (loc : Nat → BufLoc)
+private theorem outCount_upd_to_kernel (n bid : Nat) (loc : Nat -> BufLoc)
     (hBid : bid < n) (hOld : isKernel (loc bid) = false) :
     outCount n (upd loc bid .kernelOwned) + 1 = outCount n loc := by
-  rw [outCount_eq_filter_not_kernel, outCount_eq_filter_not_kernel]
-  have hfn : (fun i => !isKernel (upd loc bid .kernelOwned i)) =
-      (fun i => if i = bid then false else !isKernel (loc i)) := by
-    funext i
-    by_cases hi : i = bid
-    · subst hi; simp [upd, isKernel]
-    · simp [upd, hi]
-  rw [hfn]
-  have h := filter_range_upd_len n bid (fun i => !isKernel (loc i)) false hBid
-  have hfk : (!isKernel (loc bid)) = true := by rw [hOld]; rfl
-  simp only [hfk, Bool.false_eq_true, ↓reduceIte] at h
-  omega
+  have h := outCount_upd n bid loc .kernelOwned hBid
+  rw [hOld] at h
+  simpa [isKernel] using h
 
 private theorem outCount_init (n : Nat) :
     outCount n (fun _ => .kernelOwned) = 0 := by
   rw [outCount_eq_filter_not_kernel]
-  have h : (fun (_ : Nat) => !isKernel .kernelOwned) = fun _ => false := by
-    funext _; rfl
-  rw [h]
-  simp
+  simp [isKernel]
 
 private theorem outCount_pos_of_draining (n bid : Nat) (loc : Nat → BufLoc)
     (hBid : bid < n) (hDrain : loc bid = .draining) :
@@ -343,30 +312,14 @@ private theorem outCount_pos_of_draining (n bid : Nat) (loc : Nat → BufLoc)
 private theorem mod_ne_of_lt_diff {a b n : Nat} (hLt : a < b) (hDiff : b - a < n) :
     a % n ≠ b % n := by
   intro hEq
-  have hq : a / n ≤ b / n := Nat.div_le_div_right (Nat.le_of_lt hLt)
-  have hda := Nat.div_add_mod a n
-  have hdb := Nat.div_add_mod b n
-  rw [hEq] at hda
-  by_cases hSame : a / n = b / n
-  · rw [hSame] at hda
-    omega
-  · have hGe : a / n + 1 ≤ b / n := by omega
-    have hMul : n * (a / n + 1) ≤ n * (b / n) := Nat.mul_le_mul_left n hGe
-    have hDist : n * (a / n + 1) = n * (a / n) + n := Nat.mul_succ n (a / n)
-    have hStep : n * (a / n) + n ≤ n * (b / n) := by rw [← hDist]; exact hMul
-    omega
+  have h := Nat.le_of_dvd (by omega) (Nat.dvd_of_mod_eq_zero (Nat.sub_mod_eq_zero_of_mod_eq hEq.symm))
+  omega
 
-private theorem pow2_le_65536_dvd (p : Nat) (hLe : 2 ^ p ≤ 65536) : 2 ^ p ∣ 65536 := by
-  have hp : p ≤ 16 := by
-    by_cases h : p ≤ 16
-    · exact h
-    · have h17 : 17 ≤ p := by omega
-      have hPow : 2 ^ 17 ≤ 2 ^ p := Nat.pow_le_pow_right (by omega) h17
-      have h131072 : (2 : Nat) ^ 17 = 131072 := by decide
-      omega
-  have hdvd : 2 ^ p ∣ 2 ^ 16 := Nat.pow_dvd_pow 2 hp
-  have h65536 : (2 : Nat) ^ 16 = 65536 := by decide
-  rwa [h65536] at hdvd
+private theorem pow2_le_65536_dvd (p : Nat) (hLe : 2 ^ p <= 65536) : Dvd.dvd (2 ^ p) 65536 := by
+  have hp : p <= 16 := Nat.le_of_not_lt fun h => by
+    have := Nat.pow_le_pow_right (show 0 < 2 by omega) h
+    omega
+  exact Nat.pow_dvd_pow 2 hp
 
 private theorem mod_65536_mod_cap {x n : Nat} (hCap : isValidRingCap n) :
     (x % 65536) % n = x % n := by
@@ -405,10 +358,7 @@ theorem partition_complete (n : Nat) (loc : Nat → BufLoc) (b : Nat) (hb : b < 
     b ∈ kernelIds n loc ∨ b ∈ stashIds n loc ∨ b ∈ drainingIds n loc := by
   unfold kernelIds stashIds drainingIds
   simp only [List.mem_filter, List.mem_range]
-  cases h : loc b
-  · exact Or.inl ⟨hb, by simp [isKernel]⟩
-  · exact Or.inr (Or.inl ⟨hb, by simp [isStash]⟩)
-  · exact Or.inr (Or.inr ⟨hb, by simp [isDraining]⟩)
+  cases h : loc b <;> simp [hb, isKernel, isStash, isDraining]
 
 theorem init_inv (n : Nat) : Inv (init n) := by
   refine ⟨rfl, Nat.mod_lt _ (by omega), ?_, ?_, ?_⟩
@@ -416,95 +366,48 @@ theorem init_inv (n : Nat) : Inv (init n) := by
   · intro b _ off len h; simp [init] at h
   · intro h; simp [init] at h
 
+private theorem stash_upd {n bid : Nat} {loc : Nat -> BufLoc} {v : BufLoc}
+    (h : forall b, b < n -> forall off len, loc b = .fdStash off len -> off < len)
+    (hv : forall off len, v = .fdStash off len -> off < len) :
+    forall b, b < n -> forall off len, upd loc bid v b = .fdStash off len -> off < len := by
+  intro b hb off len hl
+  unfold upd at hl
+  split at hl
+  . exact hv off len hl
+  . exact h b hb off len hl
+
+private theorem inv_loc {s : State} {bid r : Nat} {v : BufLoc} (hInv : Inv s)
+    (hv : forall off len, v = .fdStash off len -> off < len)
+    (hAcc : outCount s.n (upd s.loc bid v) + s.returned = r) :
+    Inv { s with loc := upd s.loc bid v, received := r } :=
+  And.intro hInv.1 (And.intro hInv.2.1 (And.intro hAcc (And.intro (stash_upd hInv.2.2.2.1 hv) hInv.2.2.2.2)))
+
 theorem step_inv {s s' : State} (hInv : Inv s) (hStep : Step s s') : Inv s' := by
-  rcases hInv with ⟨hTail, hTailLt, hAcc, hStash, hFreed⟩
+  have hAcc := hInv.2.2.1
   cases hStep with
-  | cqeRecvBuf bid len hNotRet hBid hLen hOwn =>
-    refine ⟨hTail, hTailLt, ?_, ?_, hFreed⟩
-    · dsimp only
-      have hout := outCount_upd_to_out s.n bid s.loc (.fdStash 0 len) hBid hOwn rfl
-      omega
-    · intro b hb off l hloc
-      dsimp only at hloc
-      by_cases hbeq : b = bid
-      · subst hbeq
-        rw [upd_same] at hloc
-        injection hloc with h1 h2
-        omega
-      · rw [upd_other _ _ _ _ hbeq] at hloc
-        exact hStash b hb off l hloc
-  | cqeLateOrZeroBuf bid hNotRet hBid hOwn =>
-    refine ⟨hTail, hTailLt, ?_, ?_, hFreed⟩
-    · dsimp only
-      have hout := outCount_upd_to_out s.n bid s.loc .draining hBid hOwn rfl
-      omega
-    · intro b hb off l hloc
-      dsimp only at hloc
-      by_cases hbeq : b = bid
-      · subst hbeq; rw [upd_same] at hloc; contradiction
-      · rw [upd_other _ _ _ _ hbeq] at hloc
-        exact hStash b hb off l hloc
-  | partialRead bid off len k hNotRet hBid hLoc _ hRem =>
-    refine ⟨hTail, hTailLt, ?_, ?_, hFreed⟩
-    · dsimp only
-      have hOld : isKernel (s.loc bid) = false := by rw [hLoc]; rfl
-      have hout := outCount_upd_keep_out s.n bid s.loc (.fdStash (off + k) len) hBid hOld rfl
-      omega
-    · intro b hb off' l' hloc
-      dsimp only at hloc
-      by_cases hbeq : b = bid
-      · subst hbeq
-        rw [upd_same] at hloc
-        injection hloc with h1 h2
-        omega
-      · rw [upd_other _ _ _ _ hbeq] at hloc
-        exact hStash b hb off' l' hloc
-  | finishRead bid off len hNotRet hBid hLoc =>
-    refine ⟨hTail, hTailLt, ?_, ?_, hFreed⟩
-    · dsimp only
-      have hOld : isKernel (s.loc bid) = false := by rw [hLoc]; rfl
-      have hout := outCount_upd_keep_out s.n bid s.loc .draining hBid hOld rfl
-      omega
-    · intro b hb off' l' hloc
-      dsimp only at hloc
-      by_cases hbeq : b = bid
-      · subst hbeq; rw [upd_same] at hloc; contradiction
-      · rw [upd_other _ _ _ _ hbeq] at hloc
-        exact hStash b hb off' l' hloc
-  | returnBuf bid hNotRet hBid hLoc =>
-    refine ⟨?_, Nat.mod_lt _ (by omega), ?_, ?_, hFreed⟩
-    · dsimp only
-      rw [hTail]
-      have : (s.n + s.returned) % 65536 + 1 = (s.n + s.returned) % 65536 + 1 % 65536 := by rfl
-      rw [this, ← Nat.add_mod]
-      have : s.n + s.returned + 1 = s.n + (s.returned + 1) := by omega
-      rw [this]
-    · dsimp only
-      have hOld : isKernel (s.loc bid) = false := by rw [hLoc]; rfl
-      have hout := outCount_upd_to_kernel s.n bid s.loc hBid hOld
-      omega
-    · intro b hb off' l' hloc
-      dsimp only at hloc
-      by_cases hbeq : b = bid
-      · subst hbeq; rw [upd_same] at hloc; contradiction
-      · rw [upd_other _ _ _ _ hbeq] at hloc
-        exact hStash b hb off' l' hloc
-  | forgetBuf bid off len hNotRet hBid hLoc =>
-    refine ⟨hTail, hTailLt, ?_, ?_, hFreed⟩
-    · dsimp only
-      have hOld : isKernel (s.loc bid) = false := by rw [hLoc]; rfl
-      have hout := outCount_upd_keep_out s.n bid s.loc .draining hBid hOld rfl
-      omega
-    · intro b hb off' l' hloc
-      dsimp only at hloc
-      by_cases hbeq : b = bid
-      · subst hbeq; rw [upd_same] at hloc; contradiction
-      · rw [upd_other _ _ _ _ hbeq] at hloc
-        exact hStash b hb off' l' hloc
+  | cqeRecvBuf bid len _ hBid hLen hOwn =>
+    have h := outCount_upd_to_out s.n bid s.loc (.fdStash 0 len) hBid hOwn rfl
+    exact inv_loc hInv (fun _ _ h => by injection h; omega) (by omega)
+  | cqeLateOrZeroBuf bid _ hBid hOwn =>
+    have h := outCount_upd_to_out s.n bid s.loc .draining hBid hOwn rfl
+    exact inv_loc hInv nofun (by omega)
+  | partialRead bid off len k _ hBid hLoc _ hRem =>
+    have h := outCount_upd_keep_out s.n bid s.loc (.fdStash (off + k) len) hBid (by rw [hLoc]; rfl) rfl
+    exact inv_loc hInv (fun _ _ h => by injection h; omega) (by omega)
+  | finishRead bid off len _ hBid hLoc | forgetBuf bid off len _ hBid hLoc =>
+    have h := outCount_upd_keep_out s.n bid s.loc .draining hBid (by rw [hLoc]; rfl) rfl
+    exact inv_loc hInv nofun (by omega)
+  | returnBuf bid _ hBid hLoc =>
+    have h := outCount_upd_to_kernel s.n bid s.loc hBid (by rw [hLoc]; rfl)
+    have hTail := hInv.1
+    refine And.intro (by dsimp only; omega) (And.intro (Nat.mod_lt _ (by omega)) (And.intro ?_
+      (And.intro (stash_upd hInv.2.2.2.1 nofun) hInv.2.2.2.2)))
+    dsimp only
+    omega
   | retireRing _ =>
-    exact ⟨hTail, hTailLt, hAcc, hStash, fun _ => rfl⟩
+    exact And.intro hInv.1 (And.intro hInv.2.1 (And.intro hAcc (And.intro hInv.2.2.2.1 fun _ => rfl)))
   | disposeRing hRet _ =>
-    exact ⟨hTail, hTailLt, hAcc, hStash, fun _ => hRet⟩
+    exact And.intro hInv.1 (And.intro hInv.2.1 (And.intro hAcc (And.intro hInv.2.2.2.1 fun _ => hRet)))
 
 private theorem reachable_n_eq {n : Nat} {s : State} (h : Reachable n s) : s.n = n := by
   induction h with
@@ -556,31 +459,18 @@ theorem ring_no_overwrite_on_return {n : Nat} {s : State} (bid : Nat)
     (∀ j, s.received ≤ j → j < s.n + s.returned → j % n ≠ s.tail % n) ∧
     (kernelIds s'.n s'.loc).length ≤ n ∧
     bid ∈ kernelIds s'.n s'.loc := by
-  have hStep : Step s { s with
-      loc := upd s.loc bid .kernelOwned
-      tail := (s.tail + 1) % 65536
-      returned := s.returned + 1 } :=
-    Step.returnBuf s bid hNotRet hBid hDrain
-  have hReach' : Reachable n { s with
-      loc := upd s.loc bid .kernelOwned
-      tail := (s.tail + 1) % 65536
-      returned := s.returned + 1 } :=
-    Reachable.step hReach hStep
+  have hStep := Step.returnBuf s bid hNotRet hBid hDrain
   have hBound := ring_capacity_bound hReach
-  have hBound' := ring_capacity_bound hReach'
+  have hBound' := ring_capacity_bound (Reachable.step hReach hStep)
   have hOutPos := outCount_pos_of_draining s.n bid s.loc hBid hDrain
   have hPart := partition_count s.n s.loc
   have hn := reachable_n_eq hReach
   unfold outCount at hOutPos
   have hStrict : (s.n + s.returned) - s.received < n := by omega
-  have hTailMod : s.tail % n = (s.n + s.returned) % n := by
-    rw [hBound.2.2.2]
-    exact mod_65536_mod_cap hCap
+  have hTailMod : s.tail % n = (s.n + s.returned) % n := by rw [hBound.2.2.2]; exact mod_65536_mod_cap hCap
   refine ⟨hStep, hTailMod, hStrict, ?_, hBound'.2.2.1, ?_⟩
-  · intro j hjLo hjHi
-    rw [hTailMod]
-    have hDiff : (s.n + s.returned) - j < n := by omega
-    exact mod_ne_of_lt_diff hjHi hDiff
+  . intro j hjLo hjHi
+    rw [hTailMod]; exact mod_ne_of_lt_diff hjHi (by omega)
   · unfold kernelIds
     simp [List.mem_filter, List.mem_range, hBid, upd_same, isKernel]
 
@@ -614,20 +504,17 @@ theorem return_blocks_immediate_double_return {n : Nat} {s : State} (bid : Nat)
   refine ⟨hReach', ?_, ?_⟩
   · unfold drainingIds
     simp [List.mem_filter, upd_same, isDraining]
-  · intro s'' hStep2 hRetInc
+  . intro s'' hStep2 hRetInc
     cases hStep2 with
-    | cqeRecvBuf _ _ _ _ _ _ => simp at hRetInc
-    | cqeLateOrZeroBuf _ _ _ _ => simp at hRetInc
-    | partialRead _ _ _ _ _ _ _ _ _ => simp at hRetInc
-    | finishRead _ _ _ _ _ _ => simp at hRetInc
-    | forgetBuf _ _ _ _ _ _ => simp at hRetInc
-    | retireRing _ => simp at hRetInc
-    | disposeRing _ _ => simp at hRetInc
     | returnBuf bid2 _ _ hDrain2 =>
-      refine ⟨bid2, ?_, hDrain2⟩
-      intro hEq
-      subst hEq
-      simp [upd_same] at hDrain2
+      exact Exists.intro bid2 (And.intro (fun hEq => by subst hEq; simp [upd_same] at hDrain2) hDrain2)
+    | _ => simp at hRetInc
+
+private theorem step_of_retired {s s' : State} (hRet : s.retired = true) (h : Step s s') :
+    s.ringFreed = false /\ s' = { s with ringFreed := true } := by
+  cases h <;> first
+    | exact And.intro (by assumption) rfl
+    | exact ff (by assumption) hRet
 
 /-- Clean teardown: when all stashed and draining buffers are recycled before retirement
     (`outCount = 0`), every buffer ID is back in `kernelIds`, `returned = received`, and
@@ -639,26 +526,14 @@ theorem clean_teardown_zero_unreturned {n : Nat} {s : State}
     drainingIds s.n s.loc = [] ∧
     s.returned = s.received ∧
     (∀ s', Step s s' → s'.ringFreed = true) := by
-  have hInv := reachable_inv h
+  have hAcc := (reachable_inv h).2.2.1
   have hpart := partition_count s.n s.loc
   have hn := reachable_n_eq h
+  rw [hEmpty] at hAcc
   unfold outCount at hEmpty
-  have hs0 : (stashIds s.n s.loc).length = 0 := by omega
-  have hd0 : (drainingIds s.n s.loc).length = 0 := by omega
-  refine ⟨by omega, List.eq_nil_of_length_eq_zero hs0, List.eq_nil_of_length_eq_zero hd0, ?_, ?_⟩
-  · have hAcc := hInv.2.2.1
-    unfold outCount at hAcc
-    omega
-  · intro s' hStep
-    cases hStep with
-    | cqeRecvBuf _ _ hNotRet _ _ _ => rw [hRet] at hNotRet; contradiction
-    | cqeLateOrZeroBuf _ hNotRet _ _ => rw [hRet] at hNotRet; contradiction
-    | partialRead _ _ _ _ hNotRet _ _ _ _ => rw [hRet] at hNotRet; contradiction
-    | finishRead _ _ _ hNotRet _ _ => rw [hRet] at hNotRet; contradiction
-    | returnBuf _ hNotRet _ _ => rw [hRet] at hNotRet; contradiction
-    | forgetBuf _ _ _ hNotRet _ _ => rw [hRet] at hNotRet; contradiction
-    | retireRing hNotRet => rw [hRet] at hNotRet; contradiction
-    | disposeRing _ _ => rfl
+  exact And.intro (by omega) (And.intro (List.eq_nil_of_length_eq_zero (by omega))
+    (And.intro (List.eq_nil_of_length_eq_zero (by omega)) (And.intro (by omega)
+      fun _ hStep => by rw [(step_of_retired hRet hStep).2])))
 
 /-- General disposal reclamation (including `oomLost` / unowned-fd retirement):
     once `rt_acr_uring_dispose` frees the ring pool (`ringFreed = true`), the ring is
@@ -675,16 +550,7 @@ theorem dispose_reclaims_all_N_including_oom {n : Nat} {s : State}
   have hPart := partition_count s.n s.loc
   have hn := reachable_n_eq h
   refine ⟨hRet, by unfold outCount; omega, ?_⟩
-  intro s' hStep
-  cases hStep with
-  | cqeRecvBuf _ _ hNotRet _ _ _ => rw [hRet] at hNotRet; contradiction
-  | cqeLateOrZeroBuf _ hNotRet _ _ => rw [hRet] at hNotRet; contradiction
-  | partialRead _ _ _ _ hNotRet _ _ _ _ => rw [hRet] at hNotRet; contradiction
-  | finishRead _ _ _ hNotRet _ _ => rw [hRet] at hNotRet; contradiction
-  | returnBuf _ hNotRet _ _ => rw [hRet] at hNotRet; contradiction
-  | forgetBuf _ _ _ hNotRet _ _ => rw [hRet] at hNotRet; contradiction
-  | retireRing hNotRet => rw [hRet] at hNotRet; contradiction
-  | disposeRing _ hNotFreed => rw [hFreed] at hNotFreed; contradiction
+  exact fun _ hStep => Bool.false_ne_true ((step_of_retired hRet hStep).1.symm.trans hFreed)
 
 /-- Non-vacuity witness: `retire_locked` can retire a ring while `oomLost` / unowned fds
     still hold unrecycled stashed buffers (`outCount > 0`), and `disposeRing` then unmaps
@@ -692,21 +558,11 @@ theorem dispose_reclaims_all_N_including_oom {n : Nat} {s : State}
 theorem retire_with_oom_unrecycled_reachable :
     ∃ s : State,
       Reachable 4 s ∧ s.retired = true ∧ s.ringFreed = true ∧ outCount s.n s.loc = 1 := by
-  let s0 := init 4
-  let s1 : State := { s0 with loc := upd s0.loc 0 (.fdStash 0 64), received := 1 }
-  let s2 : State := { s1 with retired := true }
-  let s3 : State := { s2 with ringFreed := true }
-  have h1 : Step s0 s1 := Step.cqeRecvBuf s0 0 64 rfl (by simp [s0, init]) (by omega) rfl
-  have h2 : Step s1 s2 := Step.retireRing s1 rfl
-  have h3 : Step s2 s3 := Step.disposeRing s2 rfl rfl
-  have hr3 : Reachable 4 s3 :=
-    Reachable.step (Reachable.step (Reachable.step Reachable.refl h1) h2) h3
-  refine ⟨s3, hr3, rfl, rfl, ?_⟩
-  have hOut : outCount 4 (upd (fun _ => .kernelOwned) 0 (.fdStash 0 64)) =
-      outCount 4 (fun _ => .kernelOwned) + 1 :=
-    outCount_upd_to_out 4 0 (fun _ => .kernelOwned) (.fdStash 0 64) (by omega) rfl rfl
+  have hOut := outCount_upd_to_out 4 0 (fun _ => .kernelOwned) (.fdStash 0 64) (by omega) rfl rfl
   rw [outCount_init] at hOut
-  exact hOut
+  exact Exists.intro _ (And.intro (Reachable.step (Reachable.step (Reachable.step Reachable.refl
+    (Step.cqeRecvBuf _ 0 64 rfl (by decide) (by omega) rfl)) (Step.retireRing _ rfl)) (Step.disposeRing _ rfl rfl))
+    (And.intro rfl (And.intro rfl hOut)))
 
 end PbufRing
 
@@ -876,10 +732,6 @@ inductive Reachable (orig : List Nat) (kEnd : EndKind) : State → Prop where
   | refl : Reachable orig kEnd (init orig kEnd)
   | step {s s' : State} : Reachable orig kEnd s → Step s s' → Reachable orig kEnd s'
 
-private theorem take_append_drop (xs : List Nat) (k : Nat) :
-    xs.take k ++ xs.drop k = xs :=
-  List.take_append_drop k xs
-
 private theorem spillBytes_mk (bs : List Nat) (em : EndKind) :
     spillBytes (if bs = [] ∧ em = .none then .empty else .bytes bs em) = bs := by
   by_cases h : bs = [] ∧ em = .none
@@ -891,94 +743,39 @@ theorem init_inv (orig : List Nat) (kEnd : EndKind) : Inv orig (init orig kEnd) 
   · intro _; simp [init, streamOf, spillBytes]
   · intro h; simp [init] at h
 
+private theorem ne_oom {s : State} {x : SpillState} (h : s.spill = x) (hx : Not (x = .oomLost)) :
+    Not (s.spill = .oomLost) := by
+  rw [h]; exact hx
+
 theorem step_inv {orig : List Nat} {s s' : State} (hInv : Inv orig s) (hStep : Step s s') :
     Inv orig s' := by
   rcases hInv with ⟨hStream, hRet⟩
   cases hStep with
   | recvCqe k hLive _ _ =>
-    refine ⟨?_, ?_⟩
-    · intro hNotOom
-      have hs := hStream hNotOom
-      unfold streamOf at hs ⊢
-      dsimp only
-      rw [← hs]
-      simp only [List.append_assoc, take_append_drop]
-    · intro h; rw [hLive] at h; contradiction
-  | recvCqeEnd hLive _ _ _ =>
-    refine ⟨?_, ?_⟩
-    · intro hNotOom; exact hStream hNotOom
-    · intro h; rw [hLive] at h; contradiction
-  | readFromSpill bs em k hSpill _ _ =>
-    refine ⟨?_, ?_⟩
-    · intro _
-      have hNotOom : s.spill ≠ .oomLost := by rw [hSpill]; intro h; contradiction
-      have hs := hStream hNotOom
-      unfold streamOf at hs ⊢
-      dsimp only
-      by_cases hEmp : bs.drop k = [] ∧ em = .none
-      · simp only [hEmp, and_self, ↓reduceIte, spillBytes]
-        rw [← hs, hSpill]
-        simp only [spillBytes, List.append_assoc]
-        have htk : bs.take k = bs := by
-          have := take_append_drop bs k
-          rw [hEmp.1, List.append_nil] at this
-          exact this
-        rw [htk, List.nil_append]
-      · simp only [hEmp, ↓reduceIte, spillBytes]
-        rw [← hs, hSpill]
-        simp only [spillBytes, List.append_assoc, take_append_drop]
-    · intro hF; exact hRet hF
-  | readSpillEnd em hSpill _ =>
-    refine ⟨?_, ?_⟩
-    · intro _
-      have hNotOom : s.spill ≠ .oomLost := by rw [hSpill]; intro h; contradiction
-      have hs := hStream hNotOom
-      unfold streamOf at hs ⊢
-      dsimp only
-      rw [← hs, hSpill]
-      simp [spillBytes]
-    · intro hF; exact hRet hF
-  | readSpillOom hOom =>
-    refine ⟨?_, ?_⟩
-    · intro hNotOom; exact absurd hOom hNotOom
-    · intro hF; exact hRet hF
+    refine And.intro (fun hNO => ?_) (fun h => ff h hLive)
+    rw [<- hStream hNO]
+    simp only [streamOf, List.append_assoc, List.take_append_drop]
+  | recvCqeEnd hLive _ _ _ | readStashEnd _ hLive _ _ =>
+    exact And.intro hStream (fun h => ff h hLive)
+  | readFromSpill _ _ _ hSpill _ _ | readSpillEnd _ hSpill _ =>
+    refine And.intro (fun _ => ?_) hRet
+    rw [<- hStream (ne_oom hSpill nofun)]
+    simp only [streamOf, spillBytes_mk]
+    simp only [hSpill, spillBytes, List.append_assoc, take_drop_app]
+  | readSpillOom hOom => exact And.intro (fun hNotOom => absurd hOom hNotOom) hRet
   | readFromStash k hSpill hLive _ _ =>
-    refine ⟨?_, ?_⟩
-    · intro _
-      have hNotOom : s.spill ≠ .oomLost := by rw [hSpill]; intro h; contradiction
-      have hs := hStream hNotOom
-      unfold streamOf at hs ⊢
-      dsimp only
-      rw [← hs, hSpill]
-      simp only [spillBytes, List.append_nil, List.append_assoc, take_append_drop]
-    · intro h; rw [hLive] at h; contradiction
-  | readStashEnd _ hLive _ _ =>
-    refine ⟨?_, ?_⟩
-    · intro hNotOom; exact hStream hNotOom
-    · intro h; rw [hLive] at h; contradiction
+    refine And.intro (fun _ => ?_) (fun h => ff h hLive)
+    rw [<- hStream (ne_oom hSpill nofun)]
+    simp only [streamOf, hSpill, spillBytes, List.append_nil, List.append_assoc, take_drop_app]
   | readFallbackEpoll k hSpill _ hStash _ _ =>
-    refine ⟨?_, ?_⟩
-    · intro _
-      have hNotOom : s.spill ≠ .oomLost := by rw [hSpill]; intro h; contradiction
-      have hs := hStream hNotOom
-      unfold streamOf at hs ⊢
-      dsimp only
-      rw [← hs, hSpill, hStash]
-      simp only [spillBytes, List.append_nil, List.append_assoc, take_append_drop]
-    · intro hF; exact hRet hF
+    refine And.intro (fun _ => ?_) hRet
+    rw [<- hStream (ne_oom hSpill nofun)]
+    simp only [streamOf, hSpill, hStash, spillBytes, List.append_nil, List.append_assoc, List.take_append_drop]
   | retireSpillOk _ hNotOom =>
-    refine ⟨?_, ?_⟩
-    · intro _
-      have hs := hStream hNotOom
-      unfold streamOf at hs ⊢
-      dsimp only
-      rw [spillBytes_mk, ← hs]
-      simp only [List.append_nil, List.append_assoc]
-    · intro _; exact ⟨rfl, rfl⟩
-  | retireSpillOom _ _ =>
-    refine ⟨?_, ?_⟩
-    · intro hNotOom; dsimp only at hNotOom; exact absurd rfl hNotOom
-    · intro _; exact ⟨rfl, rfl⟩
+    refine And.intro (fun _ => ?_) (fun _ => And.intro rfl rfl)
+    rw [<- hStream hNotOom]
+    simp only [streamOf, spillBytes_mk, List.append_nil, List.append_assoc]
+  | retireSpillOom _ _ => exact And.intro (fun h => absurd rfl h) (fun _ => And.intro rfl rfl)
 
 theorem reachable_inv {orig : List Nat} {kEnd : EndKind} {s : State}
     (h : Reachable orig kEnd s) : Inv orig s := by
@@ -1012,8 +809,6 @@ theorem tcp_read_drains_spill_before_stash {s s' : State} {bs : List Nat} {em : 
     (∃ k, 0 < k ∧ s'.delivered = s.delivered ++ bs.take k ∧
       s'.lastOutcome = some (.data (bs.take k))) := by
   cases hStep with
-  | recvCqe _ _ _ _ => simp at hRead
-  | recvCqeEnd _ _ _ _ => simp at hRead
   | readFromSpill bs2 em2 k hSpill2 hPos _ =>
     rw [hSpill] at hSpill2
     injection hSpill2 with hBsEq _
@@ -1023,27 +818,13 @@ theorem tcp_read_drains_spill_before_stash {s s' : State} {bs : List Nat} {em : 
     rw [hSpill] at hSpill2
     injection hSpill2 with hBsEq _
     exact absurd hBsEq hBs
-  | readSpillOom hOom => rw [hSpill] at hOom; contradiction
-  | readFromStash _ hEmpty _ _ _ => rw [hSpill] at hEmpty; contradiction
-  | readStashEnd hEmpty _ _ _ => rw [hSpill] at hEmpty; contradiction
-  | readFallbackEpoll _ hEmpty _ _ _ _ => rw [hSpill] at hEmpty; contradiction
-  | retireSpillOk _ _ => simp at hRead
-  | retireSpillOom _ _ => simp at hRead
+  | recvCqe _ _ _ _ | recvCqeEnd _ _ _ _ | retireSpillOk _ _ | retireSpillOom _ _ => simp at hRead
+  | _ => simp_all
 
 theorem oom_blocks_silent_skip_to_stash {s s' : State}
     (hOom : s.spill = .oomLost) (hStep : Step s s') :
     s'.delivered = s.delivered := by
-  cases hStep with
-  | recvCqe _ _ _ _ => rfl
-  | recvCqeEnd _ _ _ _ => rfl
-  | readFromSpill _ _ _ hSpill _ _ => rw [hOom] at hSpill; contradiction
-  | readSpillEnd _ _ _ => rfl
-  | readSpillOom _ => rfl
-  | readFromStash _ hSpill _ _ _ => rw [hOom] at hSpill; contradiction
-  | readStashEnd _ _ _ _ => rfl
-  | readFallbackEpoll _ hSpill _ _ _ _ => rw [hOom] at hSpill; contradiction
-  | retireSpillOk _ hNotOom => exact absurd hOom hNotOom
-  | retireSpillOom _ _ => rfl
+  cases hStep <;> first | rfl | simp_all
 
 theorem oom_next_read_returns_error (s : State) (hOom : s.spill = .oomLost) :
     let s' := { s with lastOutcome := some (.err 5) }
@@ -1053,17 +834,7 @@ theorem oom_next_read_returns_error (s : State) (hOom : s.spill = .oomLost) :
 theorem oom_sticky_across_steps {s s' : State}
     (hOom : s.spill = .oomLost) (hStep : Step s s') :
     s'.spill = .oomLost := by
-  cases hStep with
-  | recvCqe _ _ _ _ => exact hOom
-  | recvCqeEnd _ _ _ _ => exact hOom
-  | readFromSpill _ _ _ hSpill _ _ => rw [hOom] at hSpill; contradiction
-  | readSpillEnd _ hSpill _ => rw [hOom] at hSpill; contradiction
-  | readSpillOom _ => exact hOom
-  | readFromStash _ hSpill _ _ _ => rw [hOom] at hSpill; contradiction
-  | readStashEnd hSpill _ _ _ => rw [hOom] at hSpill; contradiction
-  | readFallbackEpoll _ hSpill _ _ _ _ => rw [hOom] at hSpill; contradiction
-  | retireSpillOk _ hNotOom => exact absurd hOom hNotOom
-  | retireSpillOom _ _ => rfl
+  cases hStep <;> first | exact hOom | rfl | simp_all
 
 theorem retire_ok_preserves_exact_stream (s : State)
     (hLive : s.ringLive = true) (hNotOom : s.spill ≠ .oomLost) :
@@ -1085,23 +856,15 @@ theorem retire_ok_preserves_exact_stream (s : State)
 theorem fallback_recheck_safe {orig : List Nat} {kEnd : EndKind} {s : State}
     (h : Reachable orig kEnd s) (hRet : s.ringLive = false) (hSpill : s.spill = .empty) :
     s.delivered ++ s.kernelBuf = orig := by
-  have hInv := reachable_inv h
-  have hNotOom : s.spill ≠ .oomLost := by rw [hSpill]; intro hc; contradiction
-  have hs := hInv.1 hNotOom
-  have hst := (hInv.2 hRet).1
-  unfold streamOf at hs
-  rw [hSpill, hst] at hs
-  simpa [spillBytes] using hs
+  have hs := (reachable_inv h).1 (ne_oom hSpill nofun)
+  simpa [streamOf, hSpill, (reachable_inv h |>.2 hRet).1, spillBytes] using hs
 
 theorem complete_drain_equals_orig {orig : List Nat} {kEnd : EndKind} {s : State}
     (h : Reachable orig kEnd s) (hSpill : s.spill = .empty)
     (hStash : s.stash = []) (hKernel : s.kernelBuf = []) :
     s.delivered = orig := by
-  have hNotOom : s.spill ≠ .oomLost := by rw [hSpill]; intro hc; contradiction
-  have hs := fifo_stream_preserved_no_oom h hNotOom
-  unfold streamOf at hs
-  rw [hSpill, hStash, hKernel] at hs
-  simpa [spillBytes] using hs
+  have hs := fifo_stream_preserved_no_oom h (ne_oom hSpill nofun)
+  simpa [streamOf, hSpill, hStash, hKernel, spillBytes] using hs
 
 /-- Constructive counterexample: round-0 unspilled retirement (discarding `stash` on ring
     retirement instead of spilling to `slot +32`) silently truncates mid-stream bytes. -/
@@ -1268,54 +1031,23 @@ theorem step_inv {origDst origSpill origStash origKern : List Nat} {s s' : State
     Inv origDst origSpill origStash origKern s' := by
   rcases hInv with ⟨hLin, hPre⟩
   cases hStep with
-  | relaySpill k hNoSplice _ _ _ =>
-    refine ⟨?_, ?_⟩
-    · unfold totalStream remStream at hLin ⊢
-      dsimp only
-      rw [← hLin]
-      simp only [List.append_assoc]
-      rw [← List.append_assoc (List.take k s.spill), List.take_append_drop]
-    · intro h; dsimp only at h; rw [hNoSplice] at h; contradiction
+  | relaySpill _ hNoSplice _ _ _ | lateCqe _ hNoSplice _ _ _ | retireSpill hNoSplice =>
+    refine And.intro ?_ (ff hNoSplice)
+    rw [<- hLin]
+    simp only [totalStream, remStream, List.append_nil, List.append_assoc, List.take_append_drop, take_drop_app]
   | relayStash k hNoSplice hSpill _ _ _ =>
-    refine ⟨?_, ?_⟩
-    · unfold totalStream remStream at hLin ⊢
-      dsimp only
-      rw [← hLin, hSpill]
-      simp only [List.nil_append, List.append_assoc]
-      rw [← List.append_assoc (List.take k s.stash), List.take_append_drop]
-    · intro h; dsimp only at h; rw [hNoSplice] at h; contradiction
-  | lateCqe k hNoSplice _ _ _ =>
-    refine ⟨?_, ?_⟩
-    · unfold totalStream remStream at hLin ⊢
-      dsimp only
-      rw [← hLin]
-      simp only [List.append_assoc, List.take_append_drop]
-    · intro h; dsimp only at h; rw [hNoSplice] at h; contradiction
-  | requestCancel hNoSplice _ _ _ =>
-    refine ⟨hLin, ?_⟩
-    intro h; dsimp only at h; rw [hNoSplice] at h; contradiction
-  | cancelComplete hNoSplice _ _ =>
-    refine ⟨hLin, ?_⟩
-    intro h; dsimp only at h; rw [hNoSplice] at h; contradiction
-  | rearmRecv hNoSplice _ =>
-    refine ⟨hLin, ?_⟩
-    intro h; dsimp only at h; rw [hNoSplice] at h; contradiction
-  | retireSpill hNoSplice =>
-    refine ⟨?_, ?_⟩
-    · unfold totalStream remStream at hLin ⊢
-      dsimp only
-      rw [← hLin]
-      simp only [List.append_nil, List.append_assoc]
-    · intro h; dsimp only at h; rw [hNoSplice] at h; contradiction
+    refine And.intro ?_ (ff hNoSplice)
+    rw [<- hLin]
+    simp only [totalStream, remStream, hSpill, List.nil_append, List.append_assoc, take_drop_app]
+  | requestCancel hNoSplice _ _ _ | cancelComplete hNoSplice _ _ | rearmRecv hNoSplice _ =>
+    exact And.intro hLin (ff hNoSplice)
   | enterSplice _ hDisarmed hSpill hStash =>
     refine ⟨hLin, fun _ => ⟨hDisarmed, hSpill, hStash⟩⟩
   | spliceKernel k hSplice _ _ _ =>
     have ⟨hDisarmed, hSpill, hStash⟩ := hPre hSplice
     refine ⟨?_, fun _ => ⟨hDisarmed, hSpill, hStash⟩⟩
-    unfold totalStream remStream at hLin ⊢
-    dsimp only
-    rw [← hLin, hSpill, hStash]
-    simp only [List.nil_append, List.append_assoc, List.take_append_drop]
+    rw [<- hLin]
+    simp only [totalStream, remStream, hSpill, hStash, List.nil_append, List.append_assoc, List.take_append_drop]
   | exitSplice _ =>
     refine ⟨hLin, ?_⟩
     intro h; simp at h
@@ -1352,16 +1084,9 @@ theorem splice_active_preserves_disarmed_and_empty {origDst origSpill origStash 
     s'.recvArmed = false ∧ s'.spill = [] ∧ s'.stash = [] := by
   have ⟨hDis, hSp, hSt⟩ := splice_precondition_disarmed_and_empty h hSplice
   cases hStep with
-  | relaySpill _ hNo _ _ _ => rw [hSplice] at hNo; contradiction
-  | relayStash _ hNo _ _ _ _ => rw [hSplice] at hNo; contradiction
-  | lateCqe _ hNo _ _ _ => rw [hSplice] at hNo; contradiction
-  | requestCancel hNo _ _ _ => rw [hSplice] at hNo; contradiction
-  | cancelComplete hNo _ _ => rw [hSplice] at hNo; contradiction
-  | rearmRecv hNo _ => rw [hSplice] at hNo; contradiction
-  | retireSpill hNo => rw [hSplice] at hNo; contradiction
-  | enterSplice hNo _ _ _ => rw [hSplice] at hNo; contradiction
   | spliceKernel _ _ _ _ _ => exact ⟨hDis, hSp, hSt⟩
   | exitSplice _ => exact ⟨hDis, hSp, hSt⟩
+  | _ => exact ff (by assumption) hSplice
 
 /-- Fast path: when `0 < count <= spill.length + stash.length`, `rt_acr_upb_splice_pre`
     relays `count` non-empty bytes from `spill` and/or `stash` directly without disarming
@@ -1377,58 +1102,29 @@ theorem buffered_count_relays_without_disarm
       s'.dst ++ remStream s' = origDst ++ origSpill ++ origStash ++ origKern := by
   let s0 := init origDst origSpill origStash origKern true (some count)
   by_cases hSpillZero : origSpill.length = 0
-  · have hSpillNil : origSpill = [] := List.eq_nil_of_length_eq_zero hSpillZero
-    let s1 : State := { s0 with
-      dst       := s0.dst ++ s0.stash.take count
-      stash     := s0.stash.drop count
-      remTarget := subBudget s0.remTarget count }
-    have hStep1 : Step s0 s1 :=
-      Step.relayStash s0 count rfl hSpillNil hPos (by simp [s0, init]; omega)
-        (by simp [s0, init, budgetOk])
-    have hr1 : Reachable origDst origSpill origStash origKern true (some count) s1 :=
-      Reachable.step Reachable.refl hStep1
-    refine ⟨s1, hr1, ?_, rfl, rfl, ?_, byte_stream_linearizable hr1⟩
-    · simp [s1, s0, init, List.length_append, List.length_take]
-      omega
-    · simp [s1, s0, init, subBudget]
-  · by_cases hSpillEnough : count ≤ origSpill.length
-    · let s1 : State := { s0 with
-        dst       := s0.dst ++ s0.spill.take count
-        spill     := s0.spill.drop count
-        remTarget := subBudget s0.remTarget count }
-      have hStep1 : Step s0 s1 :=
-        Step.relaySpill s0 count rfl hPos (by simp [s0, init]; omega)
-          (by simp [s0, init, budgetOk])
-      have hr1 : Reachable origDst origSpill origStash origKern true (some count) s1 :=
-        Reachable.step Reachable.refl hStep1
-      refine ⟨s1, hr1, ?_, rfl, rfl, ?_, byte_stream_linearizable hr1⟩
-      · simp [s1, s0, init, List.length_append, List.length_take]
-        omega
-      · simp [s1, s0, init, subBudget]
-    · let k1 := origSpill.length
+  . have hr1 := Reachable.step Reachable.refl (Step.relayStash s0 count rfl
+      (List.eq_nil_of_length_eq_zero hSpillZero) hPos (by simp [s0, init]; omega) (by simp [s0, init, budgetOk]))
+    refine Exists.intro _ (And.intro hr1 (And.intro ?_ (And.intro rfl (And.intro rfl
+      (And.intro ?_ (byte_stream_linearizable hr1))))))
+    . simp [s0, init, List.length_append, List.length_take]; omega
+    . simp [s0, init, subBudget]
+  . by_cases hSpillEnough : count <= origSpill.length
+    . have hr1 := Reachable.step Reachable.refl (Step.relaySpill s0 count rfl hPos
+        (by simp [s0, init]; omega) (by simp [s0, init, budgetOk]))
+      refine Exists.intro _ (And.intro hr1 (And.intro ?_ (And.intro rfl (And.intro rfl
+        (And.intro ?_ (byte_stream_linearizable hr1))))))
+      . simp [s0, init, List.length_append, List.length_take]; omega
+      . simp [s0, init, subBudget]
+    . let k1 := origSpill.length
       let k2 := count - k1
-      let s1 : State := { s0 with
-        dst       := s0.dst ++ s0.spill.take k1
-        spill     := s0.spill.drop k1
-        remTarget := subBudget s0.remTarget k1 }
-      have hStep1 : Step s0 s1 :=
-        Step.relaySpill s0 k1 rfl (by omega) (by simp [s0, init, k1])
-          (by simp [s0, init, budgetOk, k1]; omega)
-      have hSpillEmpty : s1.spill = [] := by simp [s1, s0, init, k1]
-      let s2 : State := { s1 with
-        dst       := s1.dst ++ s1.stash.take k2
-        stash     := s1.stash.drop k2
-        remTarget := subBudget s1.remTarget k2 }
-      have hStep2 : Step s1 s2 :=
-        Step.relayStash s1 k2 rfl hSpillEmpty (by omega)
-          (by simp [s1, s0, init, k2, k1]; omega)
-          (by simp [s1, s0, init, subBudget, budgetOk, k2, k1])
-      have hr2 : Reachable origDst origSpill origStash origKern true (some count) s2 :=
-        Reachable.step (Reachable.step Reachable.refl hStep1) hStep2
-      refine ⟨s2, hr2, ?_, rfl, rfl, ?_, byte_stream_linearizable hr2⟩
-      · simp [s2, s1, s0, init, List.length_append, List.length_take, k1, k2]
-        omega
-      · simp [s2, s1, s0, init, subBudget, k1, k2]
+      have hr2 := Reachable.step (Reachable.step Reachable.refl (Step.relaySpill s0 k1 rfl (by omega)
+        (by simp [s0, init, k1]) (by simp [s0, init, budgetOk, k1]; omega))) (Step.relayStash _ k2 rfl
+        (by simp [s0, init, k1]) (by omega) (by simp [s0, init, k2, k1]; omega)
+        (by simp [s0, init, subBudget, budgetOk, k2, k1]))
+      refine Exists.intro _ (And.intro hr2 (And.intro ?_ (And.intro rfl (And.intro rfl
+        (And.intro ?_ (byte_stream_linearizable hr2))))))
+      . simp [s0, init, List.length_append, List.length_take, k1, k2]; omega
+      . simp [s0, init, subBudget, k1, k2]
 
 theorem splice_step_preserves_linearizability {origDst origSpill origStash origKern : List Nat}
     {armed : Bool} {target : Option Nat} {s s' : State}
@@ -1444,9 +1140,8 @@ theorem cancel_then_late_cqe_blocks_enter_splice {s : State} (k : Nat)
     Step s s1 ∧ s1.stash ≠ [] := by
   refine ⟨Step.lateCqe s k hNoSplice hArmed hPos hLe, ?_⟩
   intro hNil
-  have hTakeNil : s.kernelBuf.take k = [] := (List.append_eq_nil_iff.mp hNil).2
-  have hLen : (s.kernelBuf.take k).length = 0 := by rw [hTakeNil]; rfl
-  rw [List.length_take] at hLen
+  have h := congrArg List.length (List.append_eq_nil_iff.mp hNil).2
+  simp only [List.length_take, List.length_nil] at h
   omega
 
 theorem full_splice_matches_source {origDst origSpill origStash origKern : List Nat}
@@ -1467,25 +1162,12 @@ theorem splice_rearm_cycle_reachable :
       Reachable [] [] [] [1, 2, 3, 4] true Option.none s ∧
       s.recvArmed = true ∧ s.spliceActive = false ∧
       s.dst = [1, 2] ∧ s.stash = [3] ∧ s.kernelBuf = [4] := by
-  let s0 := init [] [] [] [1, 2, 3, 4] true Option.none
-  let s1 := { s0 with cancelSent := true }
-  let s2 := { s1 with recvArmed := false }
-  let s3 := { s2 with spliceActive := true }
-  let s4 := { s3 with dst := s3.dst ++ s3.kernelBuf.take 2, kernelBuf := s3.kernelBuf.drop 2 }
-  let s5 := { s4 with spliceActive := false }
-  let s6 := { s5 with recvArmed := true, cancelSent := false }
-  let s7 := { s6 with stash := s6.stash ++ s6.kernelBuf.take 1, kernelBuf := s6.kernelBuf.drop 1 }
-  have h1 : Step s0 s1 := Step.requestCancel s0 rfl rfl rfl rfl
-  have h2 : Step s1 s2 := Step.cancelComplete s1 rfl rfl rfl
-  have h3 : Step s2 s3 := Step.enterSplice s2 rfl rfl rfl rfl
-  have h4 : Step s3 s4 := Step.spliceKernel s3 2 rfl (by omega) (by decide) trivial
-  have h5 : Step s4 s5 := Step.exitSplice s4 rfl
-  have h6 : Step s5 s6 := Step.rearmRecv s5 rfl rfl
-  have h7 : Step s6 s7 := Step.lateCqe s6 1 rfl rfl (by omega) (by decide)
-  have hr : Reachable [] [] [] [1, 2, 3, 4] true Option.none s7 :=
-    Reachable.step (Reachable.step (Reachable.step (Reachable.step
-      (Reachable.step (Reachable.step (Reachable.step Reachable.refl h1) h2) h3) h4) h5) h6) h7
-  exact ⟨s7, hr, rfl, rfl, rfl, rfl, rfl⟩
+  exact Exists.intro _ (And.intro (Reachable.step (Reachable.step (Reachable.step (Reachable.step
+    (Reachable.step (Reachable.step (Reachable.step Reachable.refl (Step.requestCancel _ rfl rfl rfl rfl))
+      (Step.cancelComplete _ rfl rfl rfl)) (Step.enterSplice _ rfl rfl rfl rfl))
+      (Step.spliceKernel _ 2 rfl (by omega) (by decide) trivial)) (Step.exitSplice _ rfl))
+      (Step.rearmRecv _ rfl rfl)) (Step.lateCqe _ 1 rfl rfl (by omega) (by decide)))
+    (And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl rfl)))))
 
 /-- Constructive counterexample: round-0 `splice(2)` bypassing `rt_acr_upb_splice_pre`
     reads `kernelBuf` directly while `stash` still holds earlier bytes, reordering the stream. -/
@@ -1598,61 +1280,33 @@ theorem send_init_inv (orig : List (List Nat)) : SendInv orig (sendInit orig) :=
   refine ⟨?_, rfl⟩
   simp [sendInit, sendStream, activeBytes]
 
+private theorem activeBytes_mk (xs : List Nat) : activeBytes (if xs = [] then Option.none else some xs) = xs := by
+  by_cases h : xs = [] <;> simp [h, activeBytes]
+
 theorem send_step_inv {orig : List (List Nat)} {s s' : SendState}
     (hInv : SendInv orig s) (hStep : SendStep s s') : SendInv orig s' := by
   rcases hInv with ⟨hStream, hCnt⟩
   cases hStep with
   | opportunisticSendto msg rest k hGate hIdle hPend hPos hLe =>
-    rw [hIdle] at hCnt
-    by_cases hDrop : msg.drop k = []
-    · refine ⟨?_, ?_⟩
-      · unfold sendStream at hStream ⊢
-        dsimp only
-        simp only [hDrop, ↓reduceIte, activeBytes]
-        rw [← hStream, hIdle, hPend]
-        have htk : msg.take k = msg := by
-          have := List.take_append_drop k msg
-          rw [hDrop, List.append_nil] at this
-          exact this
-        simp [activeBytes, htk, List.append_assoc]
-      · simp [hDrop, hGate]
-    · refine ⟨?_, ?_⟩
-      · unfold sendStream at hStream ⊢
-        dsimp only
-        simp only [hDrop, ↓reduceIte, activeBytes]
-        rw [← hStream, hIdle, hPend]
-        simp only [activeBytes, List.append_nil, List.flatten_cons, List.append_assoc]
-        rw [← List.append_assoc (List.take k msg), List.take_append_drop]
-      · simp [hDrop, hGate]
+    refine And.intro ?_ (by by_cases hDrop : msg.drop k = [] <;> simp [hDrop, hGate])
+    rw [<- hStream]
+    simp only [sendStream, activeBytes_mk]
+    simp only [hIdle, hPend, activeBytes, List.flatten_cons, List.append_nil, List.append_assoc, take_drop_app]
   | startAsyncSend msg rest hIdle hPend hNonEmpty =>
     rw [hIdle] at hCnt
-    refine ⟨?_, ?_⟩
-    · unfold sendStream at hStream ⊢
-      dsimp only
-      rw [← hStream, hIdle, hPend]
-      simp [activeBytes, List.append_assoc]
-    · dsimp only
-      exact ⟨by omega, hNonEmpty⟩
+    refine And.intro ?_ (And.intro (by dsimp only; omega) hNonEmpty)
+    rw [<- hStream]
+    simp only [sendStream, hIdle, hPend, activeBytes, List.flatten_cons, List.append_nil, List.append_assoc]
   | completeSendPartial rem k hAct hPos hLt =>
     rw [hAct] at hCnt
-    have hDropNe : rem.drop k ≠ [] := by
-      intro hNil
-      have hLen : (rem.drop k).length = 0 := by rw [hNil]; rfl
-      rw [List.length_drop] at hLen
-      omega
-    refine ⟨?_, ⟨hCnt.1, hDropNe⟩⟩
-    unfold sendStream at hStream ⊢
-    dsimp only
-    rw [← hStream, hAct]
-    simp only [activeBytes, List.append_assoc]
-    rw [← List.append_assoc (List.take k rem), List.take_append_drop]
+    refine And.intro ?_ (And.intro hCnt.1 fun h => by rw [List.drop_eq_nil_iff] at h; omega)
+    rw [<- hStream]
+    simp only [sendStream, hAct, activeBytes, List.append_assoc, take_drop_app]
   | completeSendFull rem hAct _ =>
     rw [hAct] at hCnt
-    refine ⟨?_, by dsimp only; omega⟩
-    unfold sendStream at hStream ⊢
-    dsimp only
-    rw [← hStream, hAct]
-    simp [activeBytes, List.append_assoc]
+    refine And.intro ?_ (by dsimp only; omega)
+    rw [<- hStream]
+    simp only [sendStream, hAct, activeBytes, List.append_assoc, List.nil_append]
 
 theorem send_reachable_inv {orig : List (List Nat)} {s : SendState}
     (h : SendReachable orig s) : SendInv orig s := by
@@ -1672,16 +1326,12 @@ theorem inflight_pos_across_send_loop {orig : List (List Nat)} {s : SendState} {
     (h : SendReachable orig s) (hAct : s.active = some rem) :
     0 < s.inFlight ∧
     (∀ s', SendStep s s' → s'.pending = s.pending) := by
-  have hInv := send_reachable_inv h
-  have hCnt := hInv.2
+  have hCnt := (send_reachable_inv h).2
   rw [hAct] at hCnt
-  refine ⟨by omega, ?_⟩
-  intro s' hStep
+  refine And.intro (by omega) fun s' hStep => ?_
   cases hStep with
-  | opportunisticSendto _ _ _ _ hIdle _ _ _ => rw [hAct] at hIdle; contradiction
-  | startAsyncSend _ _ hIdle _ _ => rw [hAct] at hIdle; contradiction
-  | completeSendPartial _ _ _ _ _ => rfl
-  | completeSendFull _ _ _ => rfl
+  | opportunisticSendto _ _ _ _ hIdle _ _ _ | startAsyncSend _ _ hIdle _ _ => rw [hAct] at hIdle; contradiction
+  | completeSendPartial _ _ _ _ _ | completeSendFull _ _ _ => rfl
 
 /-- Non-vacuity witness: an async SEND with two partial completions keeps `slot +40 = 1`
     throughout the loop, decrements to `0` on final completion, and only then permits
@@ -1837,26 +1487,12 @@ theorem dispose_step_inv {s s' : DisposeState} (hInv : DisposeInv s) (hStep : Di
     DisposeInv s' := by
   rcases hInv with ⟨hOpenInv, hBaseInv, hStInv⟩
   cases hStep with
-  | unregPbufRing _ _ _ => exact ⟨hOpenInv, hBaseInv, hStInv⟩
-  | munmapSqCq _ => exact ⟨hOpenInv, hBaseInv, hStInv⟩
-  | closeRingFd _ _ =>
-    refine ⟨?_, ?_, ?_⟩
-    · intro h; simp at h
-    · intro _; exact ⟨rfl, rfl⟩
-    · intro _; exact ⟨rfl, rfl⟩
-  | munmapPbufBase hClosed hDet _ =>
-    refine ⟨?_, ?_, ?_⟩
-    · intro h; dsimp only at h; rw [hClosed] at h; contradiction
-    · intro _; exact ⟨hClosed, hDet⟩
-    · intro h; exact hStInv h
+  | unregPbufRing _ _ _ | munmapSqCq _ => exact And.intro hOpenInv (And.intro hBaseInv hStInv)
+  | closeRingFd _ _ => exact And.intro (ff rfl) (And.intro (fun _ => And.intro rfl rfl) fun _ => And.intro rfl rfl)
+  | munmapPbufBase hClosed hDet _ => exact And.intro (ff hClosed) (And.intro (fun _ => And.intro hClosed hDet) hStInv)
   | munmapPbufState hClosed hDet _ _ =>
-    refine ⟨?_, ?_, ?_⟩
-    · intro h; dsimp only at h; rw [hClosed] at h; contradiction
-    · intro h; exact hBaseInv h
-    · intro _; exact ⟨hClosed, hDet⟩
-  | munmapRingHeader hClosed _ _ _ =>
-    refine ⟨?_, hBaseInv, hStInv⟩
-    intro h; dsimp only at h; rw [hClosed] at h; contradiction
+    exact And.intro (ff hClosed) (And.intro hBaseInv fun _ => And.intro hClosed hDet)
+  | munmapRingHeader hClosed _ _ _ => exact And.intro (ff hClosed) (And.intro hBaseInv hStInv)
 
 theorem dispose_reachable_inv {s : DisposeState} (h : DisposeReachable s) : DisposeInv s := by
   induction h with
@@ -1870,11 +1506,7 @@ theorem dispose_reachable_inv {s : DisposeState} (h : DisposeReachable s) : Disp
 theorem dispose_munmap_requires_closed_fd {s : DisposeState} (h : DisposeReachable s) :
     (s.pbufMapped = false ∨ s.pbufStateMap = false) →
     s.ringFdOpen = false ∧ s.kernelDetached = true := by
-  have hInv := dispose_reachable_inv h
-  intro hUn
-  cases hUn with
-  | inl hb => exact hInv.2.1 hb
-  | inr hs => exact hInv.2.2 hs
+  exact fun hUn => hUn.elim (dispose_reachable_inv h).2.1 (dispose_reachable_inv h).2.2
 
 /-- Both the `rc = 0` unreg path (`unregDone = true`) and the foreign-retirer `-EEXIST`
     (`rc = -17`, `unregDone = false`) path cleanly close `ring_fd` and unmap all regions. -/
@@ -1885,33 +1517,12 @@ theorem dispose_both_unreg_outcomes_reachable :
     (∃ s : DisposeState, DisposeReachable s ∧
       s.unregDone = false ∧ s.ringFdOpen = false ∧ s.kernelDetached = true ∧
       s.pbufMapped = false ∧ s.pbufStateMap = false ∧ s.ringHdrMapped = false) := by
-  have mkTrace : ∀ rc : Int,
-      let s1 := { disposeInit with unregAttempted := true, unregDone := (rc == 0) }
-      let s2 := { s1 with sqCqMapped := false }
-      let s3 := { s2 with ringFdOpen := false, kernelDetached := true }
-      let s4 := { s3 with pbufMapped := false }
-      let s5 := { s4 with pbufStateMap := false }
-      let s6 := { s5 with ringHdrMapped := false }
-      DisposeReachable s6 := by
-    intro rc
-    let s1 := { disposeInit with unregAttempted := true, unregDone := (rc == 0) }
-    let s2 := { s1 with sqCqMapped := false }
-    let s3 := { s2 with ringFdOpen := false, kernelDetached := true }
-    let s4 := { s3 with pbufMapped := false }
-    let s5 := { s4 with pbufStateMap := false }
-    let s6 := { s5 with ringHdrMapped := false }
-    exact DisposeReachable.step
-      (DisposeReachable.step
-        (DisposeReachable.step
-          (DisposeReachable.step
-            (DisposeReachable.step
-              (DisposeReachable.step DisposeReachable.refl
-                (DisposeStep.unregPbufRing disposeInit rc rfl rfl))
-              (DisposeStep.munmapSqCq s1 rfl))
-            (DisposeStep.closeRingFd s2 rfl rfl))
-          (DisposeStep.munmapPbufBase s3 rfl rfl rfl))
-        (DisposeStep.munmapPbufState s4 rfl rfl rfl rfl))
-      (DisposeStep.munmapRingHeader s5 rfl rfl rfl rfl)
+  have mkTrace (rc : Int) :=
+    DisposeReachable.step (DisposeReachable.step (DisposeReachable.step (DisposeReachable.step
+      (DisposeReachable.step (DisposeReachable.step DisposeReachable.refl
+        (DisposeStep.unregPbufRing _ rc rfl rfl)) (DisposeStep.munmapSqCq _ rfl)) (DisposeStep.closeRingFd _ rfl rfl))
+      (DisposeStep.munmapPbufBase _ rfl rfl rfl)) (DisposeStep.munmapPbufState _ rfl rfl rfl rfl))
+      (DisposeStep.munmapRingHeader _ rfl rfl rfl rfl)
   refine ⟨⟨_, mkTrace 0, rfl, rfl, rfl, rfl, rfl, rfl⟩,
           ⟨_, mkTrace (-17), rfl, rfl, rfl, rfl, rfl, rfl⟩⟩
 

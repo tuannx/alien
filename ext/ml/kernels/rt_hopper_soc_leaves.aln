@@ -1,22 +1,21 @@
 ;;; ext/ml/kernels/rt_hopper_soc_leaves.aln -- Zero-UND --lib --freestanding C-ABI
-;;; validation, env parsing, and TMA/dispatch planning leaves for ext/ml/rt_cuda_hopper_soc.c
-;;; (zero GC, zero libc, zero TC; safe on any OS thread).
+;;; validation, env parsing, state bookkeeping, error formatting, and TMA/dispatch
+;;; planning leaves for ext/ml/rt_cuda_hopper_soc.c (zero GC, zero libc, zero TC).
 
 ;; HsocRmsPlan flat layout (12 bytes, 4-byte aligned; pinned by _Static_assert in rt_cuda_hopper_soc.c):
 ;;   +0: block_x   (u32)
 ;;   +4: width     (i32)
 ;;   +8: invD_bits (u32)
 ;;
-;; HsocFa3Plan flat layout (200 bytes, 8-byte aligned; pinned by _Static_assert in rt_cuda_hopper_soc.c):
-;;   +0:   gdim_q[4] (u64)   +32:  gstr_q[3] (u64)   +56:  gdim_k[4] (u64)
-;;   +88:  gstr_k[3] (u64)   +112: gstr_o[3] (u64)   +136: box_q[4]  (u32)
-;;   +152: box_kv[4] (u32)   +168: estr[4]   (u32)
-;;   +184: dt_in (i32)       +188: swz_qk (i32)      +192: swz_v (i32)     +196: can_tma_o (i32)
+;; HsocTmapDesc flat layout (96 bytes, 8-byte aligned; pinned by _Static_assert in rt_cuda_hopper_soc.c):
+;;   +0:  gdim[4] (u64)   +32: gstr[3] (u64)   +56: addr (u64)
+;;   +64: box[4]  (u32)   +80: rank (u32)      +84: dt (i32)   +88: swz (i32)   +92: pad_ (i32)
 ;;
-;; HsocDenseFp8Plan flat layout (136 bytes, 8-byte aligned; pinned by _Static_assert in rt_cuda_hopper_soc.c):
-;;   +0:   gdx[2] (u64)   +16: gsx[1] (u64)   +24: gdw[3] (u64)   +48: gsw[2] (u64)
-;;   +64:  gdo[2] (u64)   +80: gso[1] (u64)   +88: bx[2]  (u32)   +96: bw[3]  (u32)
-;;   +108: bo[2]  (u32)   +116: e3[3] (u32)   +128: flags (i32)   +132: pad_  (i32)
+;; RtHopperSoc90a flat layout (48 bytes, 8-byte aligned; pinned by _Static_assert):
+;;   +0:mod +8:fn_gg_bf16_c1 +16:fn_gg_fp8_c1 +24:fn_fa3_bf16_s2q2 +32:fn_fa3_fp8_bc128 +40:ready(u8)
+;;
+;; RMS host state block inside RtState.cu (25 bytes starting at hsoc_rms_mod):
+;;   +0:hsoc_rms_mod +8:hsoc_rms_d8192 +16:hsoc_rms_gen +24:hsoc_rms_state(i8)
 
 ;; Returns 0 iff C string e equals "1" (disabled), else 1 (enabled).
 (def hsoc-fs-env-enabled ((e int)) -> i64 !ffi
@@ -29,11 +28,11 @@
 ;; C-ABI export: hsoc_fs_env_enabled.
 (export-c "hsoc_fs_env_enabled" hsoc-fs-env-enabled ((e c-ptr)) -> i32)
 
-;; Returns 1 iff IEEE-754 binary32 bit pattern u is finite (exponent != 255).
+;; Returns true iff IEEE-754 binary32 bit pattern u is finite (exponent != 255).
 (def- f32-finite-p ((u i64)) -> bool
   (not (fx= (fxand u 2139095040) 2139095040)))
 
-;; Returns 1 iff IEEE-754 binary32 bit pattern u is finite and >= 0.0f (including -0.0f).
+;; Returns true iff IEEE-754 binary32 bit pattern u is finite and >= 0.0f (including -0.0f).
 (def- f32-finite-nonneg-p ((u i64)) -> bool
   (and (f32-finite-p u)
        (or (fx= (fxand u 2147483648) 0)
@@ -60,6 +59,107 @@
 (export-c "hsoc_fs_rms_gate" hsoc-fs-rms-gate
   ((st-ok i32) (rms-state i32) (dis-env c-ptr) (has-fns i32)) -> i32)
 
+;; Evaluates post-CC-probe RMSNorm gate: 0=mark ineligible (-1), 1=transient capture skip, 2=load PTX.
+(def hsoc-fs-rms-cc-step ((cc-ok i64) (maj i64) (min-cc i64) (cap-any i64)) -> i64
+  (cond
+    ((or (fx= cc-ok 0) (fx= (hsoc-fs-is-sm90 maj min-cc) 0)) 0)
+    ((not (fx= cap-any 0)) 1)
+    (t 2)))
+
+;; C-ABI export: hsoc_fs_rms_cc_step.
+(export-c "hsoc_fs_rms_cc_step" hsoc-fs-rms-cc-step
+  ((cc-ok i32) (maj i32) (min-cc i32) (cap-any i32)) -> i32)
+
+;; Commits (when mod != 0) or reads cached (when mod == 0) Hopper RMSNorm handles in rms-blk; returns 1 iff both fns non-null.
+(def hsoc-fs-rms-commit ((rms-blk int) (mod int) (f8 int) (fg int) (out8 int) (outg int)) -> i64 !ffi
+  (if (u64= rms-blk 0)
+    0
+    (let* ((a8 (if (not (u64= mod 0))
+                 (progn
+                   (ffi-write-u64 rms-blk 0 mod)
+                   (ffi-write-u64 rms-blk 8 f8)
+                   (ffi-write-u64 rms-blk 16 fg)
+                   (ffi-write-u8 rms-blk 24 1)
+                   f8)
+                 (ffi-read-u64 rms-blk 8)))
+           (ag (if (not (u64= mod 0)) fg (ffi-read-u64 rms-blk 16))))
+      (if (not (u64= out8 0)) (ffi-write-u64 out8 0 a8) 0)
+      (if (not (u64= outg 0)) (ffi-write-u64 outg 0 ag) 0)
+      (if (and (not (u64= a8 0)) (not (u64= ag 0))) 1 0))))
+
+;; C-ABI export: hsoc_fs_rms_commit.
+(export-c "hsoc_fs_rms_commit" hsoc-fs-rms-commit
+  ((rms-blk c-ptr) (mod u64) (f8 u64) (fg u64) (out8 c-ptr) (outg c-ptr)) -> i32)
+
+;; Writes byte b into dst[pos] if pos < lim, returning next pos.
+(def- put-ch! ((dst int) (pos i64) (lim i64) (b i64)) -> i64 !ffi
+  (if (fx< pos lim) (progn (ffi-write-u8 dst pos b) (fx+ pos 1)) pos))
+
+;; Appends 8-byte packed little-endian ASCII chunk w (n bytes, 1..8) into dst[pos..lim).
+(def- put-w64! ((dst int) (pos i64) (lim i64) (lo i64) (hi i64) (n i64) (i i64)) -> i64 !ffi
+  (if (fx>= i n)
+    pos
+    (let* ((w (if (fx< i 4) lo hi))
+           (sh (fx* (fxand i 3) 8))
+           (b (fxand (fxshr w sh) 255)))
+      (put-w64! dst (put-ch! dst pos lim b) lim lo hi n (fx+ i 1)))))
+
+;; Computes largest power of 10 <= mag (for mag >= 1, mag <= 2147483648).
+(def- dec-div10 ((mag i64) (div i64)) -> i64
+  (if (fx<= div (fx/ mag 10))
+    (dec-div10 mag (fx* div 10))
+    div))
+
+;; Emits decimal digits of mag MSB-to-LSB using power-of-10 divisor div into dst[pos..lim).
+(def- put-udec-msb! ((dst int) (pos i64) (lim i64) (mag i64) (div i64)) -> i64 !ffi
+  (if (or (fx<= div 0) (fx>= pos lim))
+    pos
+    (let* ((d (fx/ mag div))
+           (rem (fx- mag (fx* d div))))
+      (put-udec-msb! dst (put-ch! dst pos lim (fx+ 48 d)) lim rem (fx/ div 10)))))
+
+;; Appends signed 32-bit decimal integer v into dst[pos..lim) MSB-to-LSB, matching snprintf truncation.
+(def- put-i32-dec! ((dst int) (pos i64) (lim i64) (v i64)) -> i64 !ffi
+  (let* ((neg (fx< v 0))
+         (p0 (if neg (put-ch! dst pos lim 45) pos))
+         (mag (if neg (fx- 0 v) v)))
+    (if (fx= mag 0)
+      (put-ch! dst p0 lim 48)
+      (put-udec-msb! dst p0 lim mag (dec-div10 mag 1)))))
+
+;; Narrows a guaranteed bounded u64 (< 2^59) to i64 without arena allocation.
+(def- u64->fx ((v int)) -> i64
+  (let ((x (u64->i64 v)))
+    (if (fixnump x) x 0)))
+
+;; Formats "ERR_CUDA" into errcode and "hopper_soc residual_rmsnorm launch failed: <cr>" into errbuf[0..errsz).
+(def hsoc-fs-rms-err ((cr i64) (errcode int) (errbuf int) (errsz int)) -> i64 !ffi
+  (if (not (u64= errcode 0))
+    (progn
+      ;; "ERR_CUDA\0": lo="ERR_" (1599230533), hi="CUDA" (1094997315)
+      (ffi-write-i32 errcode 0 1599230533)
+      (ffi-write-i32 errcode 4 1094997315)
+      (ffi-write-u8 errcode 8 0)
+      0)
+    0)
+  (if (and (not (u64= errbuf 0)) (u64> errsz 0))
+    (let* ((lim (if (u64> errsz 256) 255 (fx- (u64->fx errsz) 1)))
+           ;; "hopper_soc residual_rmsnorm launch failed: " (43 bytes)
+           (p0 (put-w64! errbuf 0 lim 1886416744 1935635045 8 0))   ; "hopper_s"
+           (p1 (put-w64! errbuf p0 lim 1914725231 1684632421 8 0))  ; "oc resid"
+           (p2 (put-w64! errbuf p1 lim 1600938357 1853058418 8 0))  ; "ual_rmsn"
+           (p3 (put-w64! errbuf p2 lim 544043631 1853186412 8 0))   ; "orm laun"
+           (p4 (put-w64! errbuf p3 lim 1713399907 1701603681 8 0))  ; "ch faile"
+           (p5 (put-w64! errbuf p4 lim 2112100 0 3 0))              ; "d: "
+           (p6 (put-i32-dec! errbuf p5 lim cr)))
+      (ffi-write-u8 errbuf p6 0)
+      p6)
+    0))
+
+;; C-ABI export: hsoc_fs_rms_err.
+(export-c "hsoc_fs_rms_err" hsoc-fs-rms-err
+  ((cr i32) (errcode c-ptr) (errbuf c-ptr) (errsz u64)) -> i32)
+
 ;; Decides module release action for rt_hopper_soc_90a_free_ex:
 ;; returns 0=noop, 1=unload now, 2=defer to out_defer_mod.
 (def hsoc-fs-free-action ((has-mod i64) (can-unload i64) (cap-blocked i64) (has-defer-out i64)) -> i64
@@ -73,12 +173,40 @@
 (export-c "hsoc_fs_free_action" hsoc-fs-free-action
   ((has-mod i32) (can-unload i32) (cap-blocked i32) (has-defer-out i32)) -> i32)
 
-;; Validates Hopper sm_90a residual RMSNorm arguments (ptrs={px,pr,pw,pxs,py}) and fills HsocRmsPlan.
-;; Returns 0 if ineligible, 1 for d8192 fast path (512T), or 2 for general path (256T).
-(def hsoc-fs-plan-rms ((ptrs int) (m i64) (d i64) (eps-bits i64) (plan int)) -> i64 !ffi
-  (if (or (u64= ptrs 0) (u64= plan 0))
+;; Zeroes RtHopperSoc90a (48B) and validates init preconditions (st_ok != 0 and fns[0..2] non-null).
+(def hsoc-fs-init-guard ((s int) (st-ok i64) (fns int)) -> i64 !ffi
+  (if (u64= s 0)
     0
-    (let* ((px (ffi-read-u64 ptrs 0))
+    (progn
+      (ffi-memset s 0 48)
+      (if (and (not (fx= st-ok 0)) (not (u64= fns 0))
+               (not (u64= (ffi-read-u64 fns 0) 0))
+               (not (u64= (ffi-read-u64 fns 8) 0))
+               (not (u64= (ffi-read-u64 fns 16) 0)))
+        1
+        0))))
+
+;; C-ABI export: hsoc_fs_init_guard.
+(export-c "hsoc_fs_init_guard" hsoc-fs-init-guard ((s c-ptr) (st-ok i32) (fns c-ptr)) -> i32)
+
+;; Finalizes RtHopperSoc90a init: commits mod + ready=1 when ok!=0 && mod!=0, else zeroes s (48B).
+(def hsoc-fs-init-finish ((s int) (mod int) (ok i64)) -> i64 !ffi
+  (cond
+    ((u64= s 0) 0)
+    ((and (not (fx= ok 0)) (not (u64= mod 0)))
+     (progn (ffi-write-u64 s 0 mod) (ffi-write-u8 s 40 1) 1))
+    (t (progn (ffi-memset s 0 48) 0))))
+
+;; C-ABI export: hsoc_fs_init_finish.
+(export-c "hsoc_fs_init_finish" hsoc-fs-init-finish ((s c-ptr) (mod u64) (ok i32)) -> i32)
+
+;; Validates Hopper sm_90a residual RMSNorm arguments (ptrs={px,pr,pw,pxs,py}, *eps_ptr) and fills HsocRmsPlan.
+;; Returns 0 if ineligible, 1 for d8192 fast path (512T), or 2 for general path (256T).
+(def hsoc-fs-plan-rms ((ptrs int) (m i64) (d i64) (eps-ptr int) (plan int)) -> i64 !ffi
+  (if (or (u64= ptrs 0) (u64= eps-ptr 0) (u64= plan 0))
+    0
+    (let* ((eps-bits (ffi-read-u32 eps-ptr 0))
+           (px (ffi-read-u64 ptrs 0))
            (pr (ffi-read-u64 ptrs 8))
            (pw (ffi-read-u64 ptrs 16))
            (pxs (ffi-read-u64 ptrs 24))
@@ -100,28 +228,45 @@
 
 ;; C-ABI export: hsoc_fs_plan_rms.
 (export-c "hsoc_fs_plan_rms" hsoc-fs-plan-rms
-  ((ptrs c-ptr) (m i32) (d i32) (eps-bits u32) (plan c-ptr)) -> i32)
+  ((ptrs c-ptr) (m i32) (d i32) (eps-ptr c-ptr) (plan c-ptr)) -> i32)
 
-;; Validates 8 non-null launch pointers (st, hsoc, fn, cu_launch, t0..t3), ready != 0, and gx != 0.
-(def hsoc-fs-launch-guard ((ptrs int) (ready i64) (gx i64)) -> i64 !ffi
-  (if (or (u64= ptrs 0) (fx= ready 0) (fx= gx 0)
-          (u64= (ffi-read-u64 ptrs 0) 0)
-          (u64= (ffi-read-u64 ptrs 8) 0)
-          (u64= (ffi-read-u64 ptrs 16) 0)
-          (u64= (ffi-read-u64 ptrs 24) 0)
-          (u64= (ffi-read-u64 ptrs 32) 0)
-          (u64= (ffi-read-u64 ptrs 40) 0)
-          (u64= (ffi-read-u64 ptrs 48) 0)
-          (u64= (ffi-read-u64 ptrs 56) 0))
+;; Validates launch guards and selects CUfunction slot kind (0=gg_bf16, 1=gg_fp8, 2=fa3_bf16, 3=fa3_fp8) into *fn_out.
+(def hsoc-fs-select-launch ((st-ptr int) (cu-launch int) (hsoc int) (kind i64)
+                            (t0 int) (t1 int) (t2 int) (t3 int) (gx i64) (fn-out int)) -> i64 !ffi
+  (if (or (u64= st-ptr 0) (u64= cu-launch 0) (u64= hsoc 0) (u64= fn-out 0)
+          (fx< kind 0) (fx> kind 3) (fx= gx 0)
+          (u64= t0 0) (u64= t1 0) (u64= t2 0) (u64= t3 0)
+          (fx= (ffi-read-u8 hsoc 40) 0))
     0
-    1))
+    (let ((fn (ffi-read-u64 hsoc (fx+ 8 (fx* kind 8)))))
+      (if (u64= fn 0)
+        0
+        (progn (ffi-write-u64 fn-out 0 fn) 1)))))
 
-;; C-ABI export: hsoc_fs_launch_guard.
-(export-c "hsoc_fs_launch_guard" hsoc-fs-launch-guard ((ptrs c-ptr) (ready i32) (gx u32)) -> i32)
+;; C-ABI export: hsoc_fs_select_launch.
+(export-c "hsoc_fs_select_launch" hsoc-fs-select-launch
+  ((st-ptr u64) (cu-launch u64) (hsoc c-ptr) (kind i32)
+   (t0 u64) (t1 u64) (t2 u64) (t3 u64) (gx u32) (fn-out c-ptr)) -> i32)
 
-;; Computes all 4D TMA descriptor geometries and swizzle/dtype fields for Hopper FA3 into HsocFa3Plan.
-(def hsoc-fs-plan-fa3-4d ((is-fp8 i64) (out-ptr int) (b int) (sq int) (sk int) (h int) (h-kv int) (plan int)) -> i64 !ffi
-  (if (u64= plan 0)
+;; Writes one 96-byte HsocTmapDesc at dst.
+(def- write-tmap! ((dst int) (g0 int) (g1 int) (g2 int) (g3 int)
+                   (s0 int) (s1 int) (s2 int) (addr int)
+                   (b0 i64) (b1 i64) (b2 i64) (b3 i64)
+                   (rank i64) (dt i64) (swz i64)) -> i64 !ffi
+  (ffi-write-u64 dst 0 g0)  (ffi-write-u64 dst 8 g1)
+  (ffi-write-u64 dst 16 g2) (ffi-write-u64 dst 24 g3)
+  (ffi-write-u64 dst 32 s0) (ffi-write-u64 dst 40 s1) (ffi-write-u64 dst 48 s2)
+  (ffi-write-u64 dst 56 addr)
+  (ffi-write-i32 dst 64 b0) (ffi-write-i32 dst 68 b1)
+  (ffi-write-i32 dst 72 b2) (ffi-write-i32 dst 76 b3)
+  (ffi-write-i32 dst 80 rank) (ffi-write-i32 dst 84 dt)
+  (ffi-write-i32 dst 88 swz)  (ffi-write-i32 dst 92 0)
+  0)
+
+;; Packs 4D TMA descriptors (Q, K, V, O) into reqs[4] (4 x 96B) for Hopper FA3; returns 0=bad, 1=no-tma-o, 2=can-tma-o.
+(def hsoc-fs-plan-fa3-4d ((is-fp8 i64) (ptrs int) (b int) (sq int) (sk int)
+                          (h int) (h-kv int) (reqs int)) -> i64 !ffi
+  (if (or (u64= ptrs 0) (u64= reqs 0))
     0
     (let* ((fp8 (not (fx= is-fp8 0)))
            (eb (if fp8 1 2))
@@ -132,49 +277,37 @@
            (sk2 (u64* sk1 sk))
            (so1 (u64* 256 h))
            (so2 (u64* so1 sq))
-           (can-o (if (and (u64= (u64-and out-ptr 15) 0) (u64= (u64-and sq 63) 0)) 1 0)))
-      ;; gdim_q[4] at +0
-      (ffi-write-u64 plan 0 128) (ffi-write-u64 plan 8 h)
-      (ffi-write-u64 plan 16 sq) (ffi-write-u64 plan 24 b)
-      ;; gstr_q[3] at +32
-      (ffi-write-u64 plan 32 s0) (ffi-write-u64 plan 40 sq1) (ffi-write-u64 plan 48 sq2)
-      ;; gdim_k[4] at +56
-      (ffi-write-u64 plan 56 128) (ffi-write-u64 plan 64 h-kv)
-      (ffi-write-u64 plan 72 sk)  (ffi-write-u64 plan 80 b)
-      ;; gstr_k[3] at +88
-      (ffi-write-u64 plan 88 s0) (ffi-write-u64 plan 96 sk1) (ffi-write-u64 plan 104 sk2)
-      ;; gstr_o[3] at +112
-      (ffi-write-u64 plan 112 256) (ffi-write-u64 plan 120 so1) (ffi-write-u64 plan 128 so2)
-      ;; box_q[4] at +136: {64, 1, 64, 1}
-      (ffi-write-i32 plan 136 64) (ffi-write-i32 plan 140 1)
-      (ffi-write-i32 plan 144 64) (ffi-write-i32 plan 148 1)
-      ;; box_kv[4] at +152: {64, 1, 128, 1}
-      (ffi-write-i32 plan 152 64)  (ffi-write-i32 plan 156 1)
-      (ffi-write-i32 plan 160 128) (ffi-write-i32 plan 164 1)
-      ;; estr[4] at +168: {1, 1, 1, 1}
-      (ffi-write-i32 plan 168 1) (ffi-write-i32 plan 172 1)
-      (ffi-write-i32 plan 176 1) (ffi-write-i32 plan 180 1)
-      ;; dt_in, swz_qk, swz_v, can_tma_o at +184..+196
-      (ffi-write-i32 plan 184 (if fp8 0 9))
-      (ffi-write-i32 plan 188 (if fp8 2 3))
-      (ffi-write-i32 plan 192 (if fp8 0 3))
-      (ffi-write-i32 plan 196 can-o)
-      1)))
+           (qp (ffi-read-u64 ptrs 0))
+           (kp (ffi-read-u64 ptrs 8))
+           (vp (ffi-read-u64 ptrs 16))
+           (op (ffi-read-u64 ptrs 24))
+           (dt (if fp8 0 9))
+           (sw-qk (if fp8 2 3))
+           (sw-v (if fp8 0 3)))
+      (write-tmap! reqs 128 h sq b s0 sq1 sq2 qp 64 1 64 1 4 dt sw-qk)
+      (write-tmap! (u64+ reqs 96) 128 h-kv sk b s0 sk1 sk2 kp 64 1 128 1 4 dt sw-qk)
+      (write-tmap! (u64+ reqs 192) 128 h-kv sk b s0 sk1 sk2 vp 64 1 128 1 4 dt sw-v)
+      (write-tmap! (u64+ reqs 288) 128 h sq b 256 so1 so2 op 64 1 64 1 4 9 3)
+      (if (and (u64= (u64-and op 15) 0) (u64= (u64-and sq 63) 0)) 2 1))))
 
 ;; C-ABI export: hsoc_fs_plan_fa3_4d.
 (export-c "hsoc_fs_plan_fa3_4d" hsoc-fs-plan-fa3-4d
-  ((is-fp8 i32) (out-ptr u64) (b u64) (sq u64) (sk u64) (h u64) (h-kv u64) (plan c-ptr)) -> i32)
+  ((is-fp8 i32) (ptrs c-ptr) (b u64) (sq u64) (sk u64) (h u64) (h-kv u64) (reqs c-ptr)) -> i32)
 
-;; Validates Hopper dense FP8 GEMM eligibility (ptrs={a,b,d,sc_a,sc_b}) and fills HsocDenseFp8Plan.
-;; Returns 1 if eligible, 0 if ineligible.
-(def hsoc-fs-plan-dense-fp8 ((dis-gg int) (ptrs int) (m int) (n int) (k int) (alpha-bits i64) (plan int)) -> i64 !ffi
-  (if (or (u64= ptrs 0) (u64= plan 0) (fx= (hsoc-fs-env-enabled dis-gg) 0))
+;; Validates Hopper dense FP8 GEMM eligibility (hsoc, env, ptrs={a,b,d,sc_a,sc_b}, *alpha_ptr) and packs reqs[3] (3 x 96B).
+;; Returns 0 if ineligible, else launch flags (1 or 3).
+(def hsoc-fs-plan-dense-fp8 ((dis-gg int) (hsoc int) (ptrs int) (m int) (n int) (k int)
+                             (alpha-ptr int) (reqs int)) -> i64 !ffi
+  (if (or (u64= hsoc 0) (u64= ptrs 0) (u64= alpha-ptr 0) (u64= reqs 0)
+          (fx= (ffi-read-u8 hsoc 40) 0) (u64= (ffi-read-u64 hsoc 16) 0)
+          (fx= (hsoc-fs-env-enabled dis-gg) 0))
     0
     (let* ((ap (ffi-read-u64 ptrs 0))
            (bp (ffi-read-u64 ptrs 8))
            (dp (ffi-read-u64 ptrs 16))
            (sap (ffi-read-u64 ptrs 24))
            (sbp (ffi-read-u64 ptrs 32))
+           (alpha-bits (ffi-read-u32 alpha-ptr 0))
            (dims-ok (and (u64>= m 2048) (u64>= n 2048) (u64>= k 2048)
                          (u64<= m 2147483647) (u64<= n 2147483647) (u64<= k 2147483647)
                          (u64= (u64-and k 127) 0) (u64= (u64-and n 63) 0)))
@@ -187,23 +320,11 @@
           (if (u64> kn 1099511627775)
             0
             (progn
-              ;; gdx[2] at +0, gsx[1] at +16
-              (ffi-write-u64 plan 0 k) (ffi-write-u64 plan 8 m) (ffi-write-u64 plan 16 k)
-              ;; gdw[3] at +24, gsw[2] at +48
-              (ffi-write-u64 plan 24 k) (ffi-write-u64 plan 32 n) (ffi-write-u64 plan 40 1)
-              (ffi-write-u64 plan 48 k) (ffi-write-u64 plan 56 kn)
-              ;; gdo[2] at +64, gso[1] at +80
-              (ffi-write-u64 plan 64 n) (ffi-write-u64 plan 72 m) (ffi-write-u64 plan 80 (u64* n 2))
-              ;; bx[2] at +88, bw[3] at +96, bo[2] at +108, e3[3] at +116
-              (ffi-write-i32 plan 88 128) (ffi-write-i32 plan 92 128)
-              (ffi-write-i32 plan 96 128) (ffi-write-i32 plan 100 128) (ffi-write-i32 plan 104 1)
-              (ffi-write-i32 plan 108 64) (ffi-write-i32 plan 112 64)
-              (ffi-write-i32 plan 116 1)  (ffi-write-i32 plan 120 1) (ffi-write-i32 plan 124 1)
-              ;; flags at +128, pad at +132
-              (ffi-write-i32 plan 128 (if (u64> n 8192) 3 1))
-              (ffi-write-i32 plan 132 0)
-              1)))))))
+              (write-tmap! reqs k m 0 0 k 0 0 ap 128 128 0 0 2 0 3)
+              (write-tmap! (u64+ reqs 96) k n 1 0 k kn 0 bp 128 128 1 0 3 0 3)
+              (write-tmap! (u64+ reqs 192) n m 0 0 (u64* n 2) 0 0 dp 64 64 0 0 2 9 3)
+              (if (u64> n 8192) 3 1))))))))
 
 ;; C-ABI export: hsoc_fs_plan_dense_fp8.
 (export-c "hsoc_fs_plan_dense_fp8" hsoc-fs-plan-dense-fp8
-  ((dis-gg c-ptr) (ptrs c-ptr) (m u64) (n u64) (k u64) (alpha-bits u32) (plan c-ptr)) -> i32)
+  ((dis-gg c-ptr) (hsoc c-ptr) (ptrs c-ptr) (m u64) (n u64) (k u64) (alpha-ptr c-ptr) (reqs c-ptr)) -> i32)

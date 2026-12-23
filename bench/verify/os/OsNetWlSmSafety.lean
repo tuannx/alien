@@ -7,13 +7,13 @@
        exhaustion, admitted close-token underflow guard, Path A reopen preconditions).
     2. BLE 5.x ble_handle_word odd/even monotonicity, single-use odd_enc_armed_once
        (including across Command Status failure), bound 0x59 promotion, and sticky
-       ble_tx_gate_word TX_GATE_EXHAUSTED (lib/os_net_ble_hci.aln).
+       ble_tx_gate_word TX_GATE_EXHAUSTED (lib/os/net_ble_hci.aln).
     3. IEEE 802.15.4 / 6LoWPAN 256-wide durable TX counter block reservation & reboot
        restore (exact WPAN_TX_FC_MAX = 0xFFFFFFFE, WPAN_RX_FC_MAX = 0xFFFFFFFF), plus
-       MIC-gated durable RX floor replay rejection (lib/os_net_wpan.aln).
+       MIC-gated durable RX floor replay rejection (lib/os/net_wpan.aln).
     4. WWAN LTE/5G MBIM boot-lifetime session_id purge with strictly monotonic drain
        epoch, single-use WwandCutToken consumption (delta >= 1, 4-epoch binding), and
-       consumed-set RX completion replay defense (sdu_seq >= 1) (lib/os_net_wwand.aln).
+       consumed-set RX completion replay defense (sdu_seq >= 1) (lib/os/net_wwand.aln).
 
   Zero sorry, zero axiom, zero native_decide, 100% #print axioms audited.
   Specification: docs/ALIEN-OS-WIRELESS-DESIGN.md Sections 0.2, 4.1, 4.2, 4.3, 6.2.
@@ -27,7 +27,7 @@ set_option linter.unusedVariables false
 -- 1. RadioGateWord & PubCommitWord State Machine (Section 6.2)
 -- =============================================================================
 
-/-- Bounded constants matching lib/os_net_wl_abi.aln. -/
+/-- Bounded constants matching lib/os/net_wl_abi.aln. -/
 def GATE_EPOCH_MAX : Nat := 8388607
 def PENDING_CLOSES_MAX : Nat := 127
 def PUB_SEQ_MAX : Nat := 576460752303423487
@@ -190,7 +190,7 @@ theorem WSM7_gate_enter_exit_balanced (g g1 : RadioGate) (fatal : Bool)
 -- 2. BLE 5.x ble_handle_word & ble_tx_gate_word Monotonicity (Section 4.1)
 -- =============================================================================
 
-/-- Bounded constants matching lib/os_net_wl_abi.aln. -/
+/-- Bounded constants matching lib/os/net_wl_abi.aln. -/
 def BLE_HANDLE_EPOCH_MAX : Nat := 1073741822
 def BLE_TX_GATE_EPOCH_MAX : Nat := 1073741823
 
@@ -361,7 +361,7 @@ theorem WSM13_ble_tx_gate_saturation_blocks_rearm (tg : BleTxGate)
 -- 3. IEEE 802.15.4 / 6LoWPAN CCM* Durable Counter & RX Floor (Section 4.2)
 -- =============================================================================
 
-/-- Exact constants matching lib/os_net_wpan.aln (WPAN-TX-FC-MAX = 0xFFFFFFFE, RX max = 0xFFFFFFFF). -/
+/-- Exact constants matching lib/os/net_wpan.aln (WPAN-TX-FC-MAX = 0xFFFFFFFE, RX max = 0xFFFFFFFF). -/
 def WPAN_TX_FC_MAX : Nat := 4294967294
 def WPAN_RX_FC_MAX : Nat := 4294967295
 def WPAN_TX_BLOCK : Nat := 256
@@ -511,7 +511,7 @@ def wwanCutCommit (st : WwanState) (cutSeq tokRf tokReg tokPdn tokIfc delta : Na
     some { st with usedBytes := st.usedBytes + delta,
                    outstandingCuts := st.outstandingCuts.filter (fun x => x != cutSeq) }
 
-/-- One-use consumed-set RX completion consumption matching lib/os_net_wwand.aln (sdu_seq >= 1 and unseen). -/
+/-- One-use consumed-set RX completion consumption matching lib/os/net_wwand.aln (sdu_seq >= 1 and unseen). -/
 def wwanRxConsume (st : WwanState) (sduSeq : Nat) : Option WwanState :=
   if sduSeq == 0 || st.consumedRxSeqs.contains sduSeq then
     none

@@ -1,0 +1,384 @@
+;;; lib/os/hal_otp.aln -- Freestanding OTP thermometer counters, anchor slots, and sticky locks
+;;;
+;;; Pure (--caps none) OTP fuse-bank model and operations (docs/ALIEN-OS-HW-HAL-DESIGN.md Section 5.5
+;;; and Appendix B.5):
+;;;   1. Thermometer-coded OTP counters (1 SVN, 2 RECOVERY-SVN, 3 TRUST-EPOCH, 4 WIPE-EPOCH, 5 OWNER-SVN)
+;;;      with monotone bit-setting burns, bounded verify retries, and cut/weak-bit fault simulation.
+;;;   2. Canonical OTP anchor-slot rows (payload || u16 LE zeros(payload), 4 <= payload <= 8,191 B),
+;;;      offered exclusively on boards with a hardware program lock, enforcing fixed board row size
+;;;      and strictly increasing embedded u32 anchor epochs across valid rows.
+;;;   3. Sticky OTP program lock (per-bank or global) and sticky UDS read lock (disabling hardware UDS KDF).
+;;; Security invariant: otp-uds-read-once is NEVER defined here (it lives exclusively in os/hal_stage1.aln).
+;;; Imports result and os.hal_types only; zero anonymous lambdas.
+
+(module os.hal_otp
+  (export
+    ;; Counter IDs and slot bounds
+    OTP-CTR-SVN OTP-CTR-RECOVERY-SVN OTP-CTR-TRUST-EPOCH OTP-CTR-WIPE-EPOCH OTP-CTR-OWNER-SVN
+    OTP-SLOT-MAX-PAYLOAD OTP-CTR-MAX-CAP
+    otp-counter-id-valid-p
+    ;; OTP bank state and accessors
+    OtpBank otpbank-p otpbank-has-prog-lock otpbank-per-bank-lock otpbank-global-locked
+    otpbank-locked-banks otpbank-has-uds otpbank-has-uds-lock otpbank-uds-locked otpbank-uds-kdf-disabled
+    otpbank-uds-consumed otp-bank-consume-uds otp-bank-with-raw-slots
+    otpbank-ctr-caps otpbank-ctr-vals otpbank-slot-payload-bytes otpbank-slots otpbank-max-verify-retries
+    otp-bank-make
+    ;; Counter operations
+    otp-counter-capacity otp-counter-read otp-counter-advance otp-counter-advance-sim
+    ;; Anchor-slot operations (Appendix B.5)
+    otp-zero-bits otp-all-zero-p otp-slot-epoch otp-slot-encode otp-slot-verify otp-slot-verify-sized
+    otp-slot-count otp-slot-read otp-slot-select-active otp-slot-next-fresh
+    otp-slot-burn otp-slot-burn-sim
+    ;; Program lock and UDS sticky read lock
+    otp-program-lock otp-uds-lock otp-bank-locked-p otp-all-locked-p otp-owner-counter-available-p)
+
+  (import result :as res)
+  (import os.hal_types :as ht)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants and OTP Bank State
+  ;; ---------------------------------------------------------------------------
+
+  ;; Counter ID 1: firmware/kernel SVN.
+  (def OTP-CTR-SVN () -> i64 1)
+  ;; Counter ID 2: recovery SVN.
+  (def OTP-CTR-RECOVERY-SVN () -> i64 2)
+  ;; Counter ID 3: trust epoch.
+  (def OTP-CTR-TRUST-EPOCH () -> i64 3)
+  ;; Counter ID 4: wipe epoch.
+  (def OTP-CTR-WIPE-EPOCH () -> i64 4)
+  ;; Counter ID 5: owner-scoped SVN (unavailable after global lock).
+  (def OTP-CTR-OWNER-SVN () -> i64 5)
+  ;; Maximum anchor-slot payload size in bytes (8,191 * 8 = 65,528 <= 65,535).
+  (def OTP-SLOT-MAX-PAYLOAD () -> i64 8191)
+  ;; Maximum thermometer counter fused capacity (Root 26).
+  (def OTP-CTR-MAX-CAP () -> i64 65535)
+
+  ;; True iff id is one of the five normative OTP counter IDs (1..5).
+  (def otp-counter-id-valid-p ((id i64)) -> bool
+    (and (fx>= id 1) (fx<= id 5)))
+
+  ;; Freestanding OTP fuse bank state (never stores UDS secret material).
+  (struct OtpBank
+    (has-prog-lock bool)
+    (per-bank-lock bool)
+    (global-locked bool)
+    (locked-banks (list i64))
+    (has-uds bool)
+    (has-uds-lock bool)
+    (uds-locked bool)
+    (uds-kdf-disabled bool)
+    (uds-consumed bool)
+    (ctr-caps (map i64 i64))
+    (ctr-vals (map i64 i64))
+    (slot-payload-bytes i64)
+    (slots (vec str))
+    (max-verify-retries i64))
+
+  ;; Build a zero byte string of length n.
+  (def- zero-bytes ((n i64) (acc (list str))) -> str
+    (if (fx<= n 0) (bytes-concat acc)
+      (zero-bytes (fx- n 1) (cons (bytes-byte 0) acc))))
+
+  ;; Initialize counter values to 0 for every key in ctr-caps.
+  (def- init-ctr-vals ((ks (list i64)) (m (map i64 i64))) -> (map i64 i64)
+    (if (null ks) m
+      (init-ctr-vals (cdr ks) (put m (car ks) 0))))
+
+  ;; Construct a fresh OTP bank with given lock capabilities, counter capacities, and anchor-slot geometry.
+  (def otp-bank-make ((has-prog-lock bool) (per-bank-lock bool) (has-uds bool) (has-uds-lock bool)
+                      (ctr-caps (map i64 i64)) (slot-cnt i64) (slot-payload-bytes i64)
+                      (max-verify-retries i64)) -> OtpBank
+    (let* ((pbytes (if (and has-prog-lock (fx>= slot-payload-bytes 4) (fx<= slot-payload-bytes (OTP-SLOT-MAX-PAYLOAD)))
+                     slot-payload-bytes
+                     0))
+           (scnt (cond ((or (fx<= pbytes 0) (fx<= slot-cnt 0)) 0) ((fx> slot-cnt 4096) 4096) (t slot-cnt)))
+           (row (if (fx> scnt 0) (zero-bytes (fx+ pbytes 2) nil) ""))
+           (retries (cond ((fx< max-verify-retries 1) 1) ((fx> max-verify-retries 16) 16) (t max-verify-retries))))
+      (make-otpbank has-prog-lock per-bank-lock nil nil has-uds has-uds-lock nil nil nil
+                    ctr-caps (init-ctr-vals (map-keys ctr-caps) (map)) pbytes (vec-make scnt row) retries)))
+
+  ;; Monotonically mark the per-boot UDS as consumed (cannot be reset to nil once t); ERR_RO if locked or consumed.
+  (def otp-bank-consume-uds ((b OtpBank)) -> (res/Result OtpBank str)
+    (cond
+      ((or (not (otpbank-has-uds b)) (not (otpbank-has-uds-lock b)))
+       (res/Err "ERR_NOSYS"))
+      ((or (otpbank-uds-locked b) (otpbank-uds-consumed b))
+       (res/Err "ERR_RO"))
+      (t (res/Ok (otpbank-with-uds-consumed b t)))))
+
+  ;; Construct an OTP bank loaded with raw anchor-slot rows (never grants UDS access; uds-consumed is always t).
+  (def otp-bank-with-raw-slots ((has-prog-lock bool) (ctr-caps (map i64 i64)) (slot-payload-bytes i64)
+                                (slots (vec str))) -> OtpBank
+    (let ((pbytes (if (and has-prog-lock (fx>= slot-payload-bytes 4) (fx<= slot-payload-bytes (OTP-SLOT-MAX-PAYLOAD)))
+                    slot-payload-bytes
+                    0)))
+      (make-otpbank has-prog-lock nil nil nil nil nil t t t
+                    ctr-caps (init-ctr-vals (map-keys ctr-caps) (map)) pbytes slots 3)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Program Lock and Sticky UDS Read Lock
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff integer x appears in xs.
+  (def- int-mem ((x i64) (xs (list i64))) -> bool
+    (cond ((null xs) nil) ((fx= x (car xs)) t) (t (int-mem x (cdr xs)))))
+
+  ;; True iff lock-bank-id is currently program-locked (either globally or per-bank).
+  (def otp-bank-locked-p ((b OtpBank) (lock-bank-id i64)) -> bool
+    (or (otpbank-global-locked b) (int-mem lock-bank-id (otpbank-locked-banks b))))
+
+  ;; True iff every OTP bank on b is program-locked (required by Stage 1 before hand-off).
+  (def otp-all-locked-p ((b OtpBank)) -> bool
+    (cond ((not (otpbank-has-prog-lock b)) nil)
+          ((otpbank-global-locked b) t)
+          ((not (otpbank-per-bank-lock b)) nil)
+          (t (all-ctrs-locked-p b (map-keys (otpbank-ctr-caps b))))))
+
+  ;; True iff every counter bank id in ks (plus bank 0 for anchor slots) is locked.
+  (def- all-ctrs-locked-p ((b OtpBank) (ks (list i64))) -> bool
+    (if (null ks) (otp-bank-locked-p b 0)
+      (and (otp-bank-locked-p b (car ks)) (all-ctrs-locked-p b (cdr ks)))))
+
+  ;; True iff the owner-scoped counter (5 OWNER-SVN) is still available (false after global lock).
+  (def otp-owner-counter-available-p ((b OtpBank)) -> bool
+    (and (has (otpbank-ctr-caps b) (OTP-CTR-OWNER-SVN))
+         (not (otpbank-global-locked b))))
+
+  ;; Set the SoC fuse write lock until reset (per-bank when supported, else global); ERR_NOSYS if lockless.
+  (def otp-program-lock ((b OtpBank) (lock-bank-id i64)) -> (pair OtpBank ht/DevOutcome)
+    (cond
+      ((not (otpbank-has-prog-lock b))
+       (cons b (ht/DevErrClean "ERR_NOSYS" 0)))
+      ((otpbank-per-bank-lock b)
+       (if (fx< lock-bank-id 0)
+         (cons b (ht/DevErrClean "ERR_ARG" 0))
+         (let ((lbs (if (int-mem lock-bank-id (otpbank-locked-banks b))
+                      (otpbank-locked-banks b)
+                      (cons lock-bank-id (otpbank-locked-banks b)))))
+           (cons (otpbank-with-locked-banks b lbs) (ht/DevOk (ht/DvNone) 0)))))
+      (t (cons (otpbank-with-global-locked b t) (ht/DevOk (ht/DvNone) 0)))))
+
+  ;; Set the sticky UDS read lock until reset and disable hardware UDS KDF; ERR_NOSYS if unsupported.
+  (def otp-uds-lock ((b OtpBank)) -> (pair OtpBank ht/DevOutcome)
+    (if (or (not (otpbank-has-uds b)) (not (otpbank-has-uds-lock b)))
+      (cons b (ht/DevErrClean "ERR_NOSYS" 0))
+      (cons (otpbank-with-uds-kdf-disabled (otpbank-with-uds-locked b t) t)
+            (ht/DevOk (ht/DvNone) 0))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Thermometer-Coded OTP Counters
+  ;; ---------------------------------------------------------------------------
+
+  ;; Return the fused bit capacity (1..65535) of counter id, or Err ERR_ARG.
+  (def otp-counter-capacity ((b OtpBank) (id i64)) -> (res/Result i64 str)
+    (if (or (not (otp-counter-id-valid-p id)) (not (has (otpbank-ctr-caps b) id)))
+      (res/Err "ERR_ARG")
+      (let ((cap (get (otpbank-ctr-caps b) id)))
+        (if (and (fx>= cap 1) (fx<= cap (OTP-CTR-MAX-CAP)))
+          (res/Ok cap)
+          (res/Err "ERR_ARG")))))
+
+  ;; Read the current monotone thermometer value of counter id, or Err ERR_ARG.
+  (def otp-counter-read ((b OtpBank) (id i64)) -> (res/Result i64 str)
+    (if (or (not (otp-counter-id-valid-p id)) (not (has (otpbank-ctr-vals b) id)))
+      (res/Err "ERR_ARG")
+      (res/Ok (get (otpbank-ctr-vals b) id))))
+
+  ;; Burn thermometer counter bits from bit-i up to target with bounded verify retries and fault injection.
+  (def- burn-ctr-bits ((b OtpBank) (id i64) (bit-i i64) (target i64)
+                       (cut-bit i64) (weak-bit i64) (weak-fails i64)) -> (pair OtpBank ht/DevOutcome)
+    (cond
+      ((fx>= bit-i target)
+       (if (fx= cut-bit target)
+         (cons (otpbank-with-ctr-vals b (put (otpbank-ctr-vals b) id target))
+               (ht/DevErrIndeterminate "ERR_DEV_FAULT" target))
+         (cons (otpbank-with-ctr-vals b (put (otpbank-ctr-vals b) id target))
+               (ht/DevOk (ht/DvInt target) 0))))
+      ((fx= bit-i cut-bit)
+       (cons (otpbank-with-ctr-vals b (put (otpbank-ctr-vals b) id bit-i))
+             (ht/DevErrIndeterminate "ERR_DEV_FAULT" bit-i)))
+      ((and (fx= bit-i weak-bit) (fx>= weak-fails (otpbank-max-verify-retries b)))
+       (cons (otpbank-with-ctr-vals b (put (otpbank-ctr-vals b) id bit-i))
+             (ht/DevErrIndeterminate "ERR_DEV_FAULT" bit-i)))
+      (t (burn-ctr-bits b id (fx+ bit-i 1) target cut-bit weak-bit weak-fails))))
+
+  ;; Advance thermometer counter id to target with optional cut-bit (-1 none) and weak-bit (-1 none) faults.
+  ;; Enforces counter validity, program lock (ERR_RO), monotonicity (ERR_ARG), and capacity (ERR_LIMIT).
+  (def otp-counter-advance-sim ((b OtpBank) (id i64) (target i64)
+                                (cut-bit i64) (weak-bit i64) (weak-fails i64)) -> (pair OtpBank ht/DevOutcome)
+    (match (otp-counter-capacity b id)
+      ((res/Err code) (cons b (ht/DevErrClean code 0)))
+      ((res/Ok cap)
+       (if (not (has (otpbank-ctr-vals b) id))
+         (cons b (ht/DevErrClean "ERR_ARG" id))
+         (let ((cur (get (otpbank-ctr-vals b) id)))
+           (cond
+             ((or (fx< cur 0) (fx> cur cap)) (cons b (ht/DevErrClean "ERR_STATE" id)))
+             ((otp-bank-locked-p b id) (cons b (ht/DevErrClean "ERR_RO" id)))
+             ((fx> target cap) (cons b (ht/DevErrClean "ERR_LIMIT" cap)))
+             ((fx< target cur) (cons b (ht/DevErrClean "ERR_ARG" cur)))
+             ((fx= target cur) (cons b (ht/DevOk (ht/DvInt cur) 0)))
+             (t (burn-ctr-bits b id cur target cut-bit weak-bit weak-fails))))))))
+
+  ;; Advance thermometer counter id to target without fault injection.
+  (def otp-counter-advance ((b OtpBank) (id i64) (target i64)) -> (pair OtpBank ht/DevOutcome)
+    (otp-counter-advance-sim b id target -1 -1 0))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. OTP Anchor-Slot Rows (Appendix B.5)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Count 1-bits in an 8-bit unsigned byte x.
+  (def- popcnt8 ((x i64) (bit i64) (acc i64)) -> i64
+    (if (fx>= bit 8) acc
+      (popcnt8 x (fx+ bit 1) (fx+ acc (fxand (fxshr x bit) 1)))))
+
+  ;; Count zero bits across byte string s starting at index i.
+  (def- zero-bits-loop ((s str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len s)) acc
+      (zero-bits-loop s (fx+ i 1) (fx+ acc (fx- 8 (popcnt8 (byte s i) 0 0))))))
+
+  ;; Exact number of zero bits in payload.
+  (def otp-zero-bits ((payload str)) -> i64
+    (zero-bits-loop payload 0 0))
+
+  ;; True iff every byte of b from i on is 0.
+  (def- all-zero-loop ((b str) (i i64)) -> bool
+    (cond ((fx>= i (len b)) t)
+          ((not (fx= (byte b i) 0)) nil)
+          (t (all-zero-loop b (fx+ i 1)))))
+
+  ;; True iff every byte of b is 0x00.
+  (def otp-all-zero-p ((b str)) -> bool
+    (all-zero-loop b 0))
+
+  ;; Read the embedded 32-bit big-endian anchor epoch at payload offset 0, or -1 if payload < 4 bytes.
+  (def otp-slot-epoch ((payload str)) -> i64
+    (if (fx< (len payload) 4)
+      -1
+      (fxor (fxshl (byte payload 0) 24)
+            (fxor (fxshl (byte payload 1) 16)
+                  (fxor (fxshl (byte payload 2) 8) (byte payload 3))))))
+
+  ;; Encode an anchor-slot payload as canonical Appendix B.5 row: payload || u16 LE zeros(payload).
+  (def otp-slot-encode ((payload str)) -> (res/Result str str)
+    (let ((plen (len payload)))
+      (if (or (fx< plen 4) (fx> plen (OTP-SLOT-MAX-PAYLOAD)) (fx< (otp-slot-epoch payload) 1))
+        (res/Err "ERR_ARG")
+        (let ((z (otp-zero-bits payload)))
+          (res/Ok (bytes-concat (list payload
+                                      (bytes-byte (fxand z 255))
+                                      (bytes-byte (fxand (fxshr z 8) 255)))))))))
+
+  ;; Verify a canonical Appendix B.5 anchor-slot row: non-all-zero and stored u16 LE == zeros(payload).
+  (def otp-slot-verify ((row str)) -> bool
+    (let ((rlen (len row)))
+      (if (or (fx< rlen 6) (fx> rlen (fx+ (OTP-SLOT-MAX-PAYLOAD) 2)) (otp-all-zero-p row))
+        nil
+        (let* ((plen (fx- rlen 2))
+               (stored (fxor (byte row plen) (fxshl (byte row (fx+ plen 1)) 8)))
+               (calc (otp-zero-bits (sub row 0 plen))))
+          (fx= stored calc)))))
+
+  ;; Verify an anchor-slot row against fixed board payload geometry expected-payload-bytes.
+  (def otp-slot-verify-sized ((row str) (expected-payload-bytes i64)) -> bool
+    (and (fx>= expected-payload-bytes 4)
+         (fx= (len row) (fx+ expected-payload-bytes 2))
+         (otp-slot-verify row)))
+
+  ;; Number of anchor slots offered by b (always 0 on boards without a hardware program lock).
+  (def otp-slot-count ((b OtpBank)) -> i64
+    (if (not (otpbank-has-prog-lock b)) 0 (len (otpbank-slots b))))
+
+  ;; Read raw anchor-slot row idx; refuses with ERR_NOSYS on lockless boards and ERR_ARG out of bounds.
+  (def otp-slot-read ((b OtpBank) (idx i64)) -> ht/DevOutcome
+    (cond
+      ((not (otpbank-has-prog-lock b)) (ht/DevErrClean "ERR_NOSYS" 0))
+      ((or (fx< idx 0) (fx>= idx (len (otpbank-slots b)))) (ht/DevErrClean "ERR_ARG" idx))
+      (t (ht/DevOk (ht/DvBytes (at (otpbank-slots b) idx)) 0))))
+
+  ;; Scan slots upward from i verifying fixed board row size and strictly increasing anchor epoch.
+  ;; Skips all-zero and torn rows; returns Err ERR_CORRUPT if a valid row breaks strict epoch order.
+  (def- select-active-scan ((slots (vec str)) (pbytes i64) (i i64) (prev-ep i64)
+                            (best-idx i64) (best-pay str)) -> (res/Result (pair i64 str) str)
+    (if (fx>= i (len slots))
+      (if (fx< best-idx 0) (res/Err "ERR_NOT_FOUND") (res/Ok (cons best-idx best-pay)))
+      (let ((row (at slots i)))
+        (cond
+          ((otp-all-zero-p row)
+           (select-active-scan slots pbytes (fx+ i 1) prev-ep best-idx best-pay))
+          ((not (otp-slot-verify-sized row pbytes))
+           (select-active-scan slots pbytes (fx+ i 1) prev-ep best-idx best-pay))
+          (t (let* ((pay (sub row 0 pbytes)) (ep (otp-slot-epoch pay)))
+               (if (or (fx< ep 1) (fx<= ep prev-ep))
+                 (res/Err "ERR_CORRUPT")
+                 (select-active-scan slots pbytes (fx+ i 1) ep i pay))))))))
+
+  ;; Select the active anchor (highest-index valid row), enforcing fixed board row size and strictly
+  ;; increasing embedded anchor epoch across all valid rows while skipping partly burned rows.
+  (def otp-slot-select-active ((b OtpBank)) -> (res/Result (pair i64 str) str)
+    (if (not (otpbank-has-prog-lock b))
+      (res/Err "ERR_NOSYS")
+      (select-active-scan (otpbank-slots b) (otpbank-slot-payload-bytes b) 0 0 -1 "")))
+
+  ;; Find the highest index in slots that is non-all-zero, or -1 if all slots are fresh.
+  (def- highest-nonzero-slot ((slots (vec str)) (idx i64)) -> i64
+    (cond ((fx< idx 0) -1)
+          ((not (otp-all-zero-p (at slots idx))) idx)
+          (t (highest-nonzero-slot slots (fx- idx 1)))))
+
+  ;; Return the next fresh all-zero slot index strictly above every burned or partly burned row.
+  (def otp-slot-next-fresh ((b OtpBank)) -> (res/Option i64)
+    (if (not (otpbank-has-prog-lock b))
+      (res/None)
+      (let* ((slots (otpbank-slots b)) (nx (fx+ (highest-nonzero-slot slots (fx- (len slots) 1)) 1)))
+        (if (fx< nx (len slots)) (res/Some nx) (res/None)))))
+
+  ;; Build a partial-burn prefix of row containing only the first n-bits (in LSB-first bit order).
+  (def- partial-burn-bytes ((row str) (n-bits i64) (i i64) (acc (list str))) -> str
+    (if (fx>= i (len row))
+      (bytes-concat (reverse acc))
+      (let* ((bit-start (fx* i 8))
+             (rem (fx- n-bits bit-start))
+             (b (byte row i))
+             (out-b (cond ((fx<= rem 0) 0)
+                          ((fx>= rem 8) b)
+                          (t (fxand b (fx- (fxshl 1 rem) 1))))))
+        (partial-burn-bytes row n-bits (fx+ i 1) (cons (bytes-byte out-b) acc)))))
+
+  ;; Return the current active anchor epoch in b (0 if none), or -1 if existing rows are corrupt.
+  (def- active-epoch-or-zero ((b OtpBank)) -> i64
+    (match (otp-slot-select-active b)
+      ((res/Ok p) (otp-slot-epoch (cdr p)))
+      ((res/Err code) (if (equal code "ERR_NOT_FOUND") 0 -1))))
+
+  ;; Burn anchor slot idx with payload, optionally stopping after cut-bit (-1 for full burn).
+  ;; Enforces program lock, fixed board row size, strictly increasing anchor epoch, and fresh ordering.
+  (def otp-slot-burn-sim ((b OtpBank) (idx i64) (payload str) (cut-bit i64)) -> (pair OtpBank ht/DevOutcome)
+    (let* ((slots (otpbank-slots b)) (ep (otp-slot-epoch payload)) (prev-ep (active-epoch-or-zero b)))
+      (cond
+        ((not (otpbank-has-prog-lock b)) (cons b (ht/DevErrClean "ERR_NOSYS" 0)))
+        ((otp-bank-locked-p b 0) (cons b (ht/DevErrClean "ERR_RO" 0)))
+        ((or (fx< idx 0) (fx>= idx (len slots))
+             (not (fx= (len payload) (otpbank-slot-payload-bytes b)))
+             (fx< ep 1) (fx< prev-ep 0) (fx<= ep prev-ep))
+         (cons b (ht/DevErrClean "ERR_ARG" ep)))
+        ((or (not (otp-all-zero-p (at slots idx)))
+             (fx> (highest-nonzero-slot slots (fx- (len slots) 1)) idx))
+         (cons b (ht/DevErrClean "ERR_STATE" idx)))
+        (t (match (otp-slot-encode payload)
+             ((res/Err code) (cons b (ht/DevErrClean code 0)))
+             ((res/Ok row)
+              (let* ((total-bits (fx* (len row) 8))
+                     (burned (if (and (fx>= cut-bit 0) (fx< cut-bit total-bits))
+                               (partial-burn-bytes row cut-bit 0 nil)
+                               row))
+                     (b2 (otpbank-with-slots b (vec-set slots idx burned))))
+                (if (equal burned row)
+                  (cons b2 (ht/DevOk (ht/DvInt idx) 0))
+                  (cons b2 (ht/DevErrIndeterminate "ERR_DEV_FAULT" cut-bit))))))))))
+
+  ;; Burn anchor slot idx with payload without fault injection; returns DevOk only on exact readback.
+  (def otp-slot-burn ((b OtpBank) (idx i64) (payload str)) -> (pair OtpBank ht/DevOutcome)
+    (otp-slot-burn-sim b idx payload -1)))

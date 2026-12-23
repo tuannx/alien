@@ -1,6 +1,6 @@
 -- @alien-proof: extracted
 -- Lean 4.36.0 (Init-only, axiom-audited) extracted runtime-guard proofs for
--- lib/os_hal_flash_ej.aln bridging OsFsFlashJournalTypedExtracted (AlienNative + AVal)
+-- lib/os/hal_flash_ej.aln bridging OsFsFlashJournalTypedExtracted (AlienNative + AVal)
 -- directly to OsFsFlashJournalSafety (AOSEJ2 v2.6).
 import Init
 import AlienPrelude

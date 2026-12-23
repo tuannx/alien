@@ -24,9 +24,14 @@
   ;; Internal character and string helpers
   ;; ---------------------------------------------------------------------------
 
-  ;; Checks byte-by-byte for ASCII NUL (0), returning true if found or nil at end of string.
+  ;; Scans 4 bytes per step via fixnum SWAR for ASCII NUL (0) in s[i..n), then scalar tail.
   (def- has-nul-loop ((s str) (i i64) (n i64)) -> bool
     (cond
+      ((fx<= (fx+ i 4) n)
+       (let ((w (bytes-u32-at s i)))
+         (if (fx= (fxand (fxand (fx- w 16843009) (fxxor w -1)) 2155905152) 0)
+           (has-nul-loop s (fx+ i 4) n)
+           t)))
       ((fx>= i n) nil)
       ((fx= (char-code-at s i) 0) t)
       (t (has-nul-loop s (fx+ i 1) n))))
@@ -35,28 +40,32 @@
   (def has-nul-p ((s str)) -> bool
     (has-nul-loop s 0 (len s)))
 
+  ;; Compares s[si..si+rem) against prefix[pi..pi+rem) 4 bytes per step without allocating.
+  (def- prefix-eq ((s str) (si i64) (prefix str) (pi i64) (rem i64)) -> bool
+    (cond
+      ((fx>= rem 4)
+       (if (fx= (bytes-u32-at s si) (bytes-u32-at prefix pi))
+         (prefix-eq s (fx+ si 4) prefix (fx+ pi 4) (fx- rem 4))
+         nil))
+      ((fx<= rem 0) t)
+      ((fx= (char-code-at s si) (char-code-at prefix pi))
+       (prefix-eq s (fx+ si 1) prefix (fx+ pi 1) (fx- rem 1)))
+      (t nil)))
+
   ;; Tests whether string begins with exact prefix string without copying characters.
   (def starts-with-p ((s str) (prefix str)) -> bool
     (let ((ns (len s))
           (np (len prefix)))
-      (if (fx> np ns)
-        nil
-        (equal (sub s 0 np) prefix))))
+      (and (fx<= np ns) (prefix-eq s 0 prefix 0 np))))
 
-  ;; Concatenates adjacent pairs of strings with the delimiter, halving the list for the next join pass.
-  (def- join-pass ((parts SegList) (sep str) (acc SegList)) -> SegList
+  ;; Copies slice p[i..end) into sb 4 bytes per step via Lean-modelled bytes-u32-at/strbuf-push-u32!.
+  (def- push-span! ((sb !strbuf) (p str) (i i64) (end i64)) -> !strbuf
     (cond
-      ((null parts) (reverse acc))
-      ((null (cdr parts)) (reverse (cons (car parts) acc)))
-      (t (join-pass (cddr parts) sep (cons (cat (car parts) sep (cadr parts)) acc)))))
-
-  ;; Joins path segment strings with a delimiter by balanced pairwise passes: O(L log N) bytes copied instead
-  ;; of the O(L*N) left fold, using only Lean-modelled ops (the builtin string-join is not extractable).
-  (def- join-parts ((parts SegList) (sep str)) -> str
-    (cond
-      ((null parts) "")
-      ((null (cdr parts)) (car parts))
-      (t (join-parts (join-pass parts sep nil) sep))))
+      ((fx<= (fx+ i 4) end)
+       (push-span! (strbuf-push-u32! sb (bytes-u32-at p i)) p (fx+ i 4) end))
+      ((fx< i end)
+       (push-span! (strbuf-push-byte! sb (char-code-at p i)) p (fx+ i 1) end))
+      (t sb)))
 
   ;; ---------------------------------------------------------------------------
   ;; Pure lexical path operations
@@ -77,60 +86,131 @@
         ""
         (strip-slash-loop p n))))
 
-  ;; Scans path string and accumulates non-empty segment substrings separated by '/'.
-  (def- split-segs-loop ((s str) (i i64) (n i64) (start i64) (acc SegList)) -> SegList
+  ;; Scans for '/' (47) in p[i..n) 4 bytes per step via fixnum SWAR + i64-ctz, then scalar tail.
+  (def- segment-end ((p str) (i i64) (n i64)) -> i64
     (cond
-      ((fx>= i n)
-       (if (fx> i start)
-         (reverse (cons (sub s start i) acc))
-         (reverse acc)))
-      ((fx= (char-code-at s i) 47)
-       (let ((nacc (if (fx> i start) (cons (sub s start i) acc) acc)))
-         (split-segs-loop s (fx+ i 1) n (fx+ i 1) nacc)))
-      (t (split-segs-loop s (fx+ i 1) n start acc))))
+      ((fx<= (fx+ i 4) n)
+       (let* ((x (fxxor (bytes-u32-at p i) 791621423))
+              (m (fxand (fxand (fx- x 16843009) (fxxor x -1)) 2155905152)))
+         (if (fx= m 0)
+           (segment-end p (fx+ i 4) n)
+           (fx+ i (fxshr (i64-ctz m) 3)))))
+      ((or (fx>= i n) (fx= (char-code-at p i) 47)) i)
+      (t (segment-end p (fx+ i 1) n))))
+
+  ;; Scans path string with SWAR segment-end and accumulates non-empty segment substrings separated by '/'.
+  (def- split-segs-loop ((s str) (start i64) (n i64) (acc SegList)) -> SegList
+    (if (fx>= start n)
+      (reverse acc)
+      (let ((end (segment-end s start n)))
+        (split-segs-loop s (fx+ end 1) n (if (fx> end start) (cons (sub s start end) acc) acc)))))
 
   ;; Splits a path string into a list of non-empty segment strings separated by slashes.
   (def split-segments ((p str)) -> SegList
-    (split-segs-loop p 0 (len p) 0 nil))
+    (split-segs-loop p 0 (len p) nil))
 
-  ;; Scans to the next separator or end so normalization can consume segments without a temporary list.
-  (def- segment-end ((p str) (i i64) (n i64)) -> i64
-    (if (or (fx>= i n) (fx= (char-code-at p i) 47))
-      i
-      (segment-end p (fx+ i 1) n)))
-
-  ;; Normalizes segments directly onto the stack, allocating strings only for components that need them.
-  (def- norm-loop ((p str) (start i64) (n i64) (is-abs bool) (stack SegList)) -> SegList
+  ;; True when every segment in p[start..n) is non-empty, not ".", and not ".." (except leading ".." when allow-dd).
+  (def- clean-segs-p ((p str) (start i64) (n i64) (allow-dd bool)) -> bool
     (if (fx>= start n)
-      (reverse stack)
+      nil
+      (let* ((end (segment-end p start n))
+             (w (fx- end start)))
+        (cond
+          ((fx= w 0) nil)
+          ((and (fx= w 1) (fx= (char-code-at p start) 46)) nil)
+          ((and (fx= w 2) (fx= (char-code-at p start) 46) (fx= (char-code-at p (fx+ start 1)) 46))
+           (if allow-dd
+             (if (fx= end n) t (clean-segs-p p (fx+ end 1) n t))
+             nil))
+          ((fx= end n) t)
+          (t (clean-segs-p p (fx+ end 1) n nil))))))
+
+  ;; True when p is already lexically canonical so normalize-lexical can return p without allocating.
+  (def- clean-path-p ((p str) (n i64) (is-abs bool)) -> bool
+    (cond
+      ((fx= n 0) nil)
+      (is-abs (or (fx= n 1) (clean-segs-p p 1 n nil)))
+      ((and (fx= n 1) (fx= (char-code-at p 0) 46)) t)
+      (t (clean-segs-p p 0 n t))))
+
+  ;; True when packed span (start << 30 | end) references the two-byte segment ".." inside p.
+  (def- span-dotdot-p ((p str) (sp i64)) -> bool
+    (let ((s (fxshr sp 30))
+          (e (fxand sp 1073741823)))
+      (and (fx= (fx- e s) 2) (fx= (char-code-at p s) 46) (fx= (char-code-at p (fx+ s 1)) 46))))
+
+  ;; Collects surviving segment spans as packed 60-bit fixnums (start << 30 | end) without substring allocations.
+  (def- norm-spans ((p str) (start i64) (n i64) (is-abs bool) (stack (list i64))) -> (list i64)
+    (if (fx>= start n)
+      stack
       (let* ((end (segment-end p start n))
              (width (fx- end start))
              (next (fx+ end 1)))
         (cond
-          ((fx= width 0) (norm-loop p next n is-abs stack))
+          ((fx= width 0) (norm-spans p next n is-abs stack))
           ((and (fx= width 1) (fx= (char-code-at p start) 46))
-           (norm-loop p next n is-abs stack))
+           (norm-spans p next n is-abs stack))
           ((and (fx= width 2) (fx= (char-code-at p start) 46) (fx= (char-code-at p (fx+ start 1)) 46))
            (cond
-             (is-abs (norm-loop p next n is-abs (if (null stack) stack (cdr stack))))
-             ((equal (list-head-or stack "..") "..") (norm-loop p next n is-abs (cons ".." stack)))
-             (t (norm-loop p next n is-abs (cdr stack)))))
-          (t (norm-loop p next n is-abs (cons (sub p start end) stack)))))))
+             (is-abs (norm-spans p next n is-abs (if (null stack) stack (cdr stack))))
+             ((or (null stack) (span-dotdot-p p (car stack)))
+              (norm-spans p next n is-abs (cons (fxor (fxshl start 30) end) stack)))
+             (t (norm-spans p next n is-abs (cdr stack)))))
+          (t (norm-spans p next n is-abs (cons (fxor (fxshl start 30) end) stack)))))))
+
+  ;; Reverses packed spans while coalescing adjacent single-slash spans and computing total output length.
+  (def- coalesce-spans ((rev (list i64)) (cur-s i64) (cur-e i64) (acc (list i64)) (tot i64)) -> (pair (list i64) i64)
+    (if (null rev)
+      (cons (cons (fxor (fxshl cur-s 30) cur-e) acc) tot)
+      (let* ((sp (car rev))
+             (ps (fxshr sp 30))
+             (pe (fxand sp 1073741823)))
+        (if (fx= (fx+ pe 1) cur-s)
+          (coalesce-spans (cdr rev) ps cur-e acc (fx+ tot (fx- cur-s ps)))
+          (coalesce-spans (cdr rev) ps pe (cons (fxor (fxshl cur-s 30) cur-e) acc)
+                          (fx+ tot (fx+ 1 (fx- pe ps))))))))
+
+  ;; Appends forward coalesced spans from p into sb separated by '/'.
+  (def- emit-spans! ((sb !strbuf) (p str) (spans (list i64)) (first bool)) -> str
+    (if (null spans)
+      (strbuf-to-str sb)
+      (let* ((sp (car spans))
+             (s (fxshr sp 30))
+             (e (fxand sp 1073741823))
+             ((sb1 !strbuf) (if first sb (strbuf-push-byte! sb 47))))
+        (emit-spans! (push-span! sb1 p s e) p (cdr spans) nil))))
+
+  ;; Renders surviving reversed spans of p with one substring copy or one pre-sized !strbuf.
+  (def- render-spans ((p str) (is-abs bool) (rev (list i64))) -> str
+    (if (null rev)
+      (if is-abs "/" ".")
+      (let* ((sp0 (car rev))
+             (s0 (fxshr sp0 30))
+             (e0 (fxand sp0 1073741823))
+             (cp (coalesce-spans (cdr rev) s0 e0 nil (fx- e0 s0)))
+             (spans (car cp))
+             (tot (cdr cp)))
+        (if (null (cdr spans))
+          (let* ((only (car spans))
+                 (os (fxshr only 30))
+                 (oe (fxand only 1073741823)))
+            (cond
+              ((not is-abs) (sub p os oe))
+              ((fx= os 1) (sub p 0 oe))
+              (t (cat "/" (sub p os oe)))))
+          (let* (((sb0 !strbuf) (strbuf-new (if is-abs (fx+ tot 1) tot)))
+                 ((sb1 !strbuf) (if is-abs (strbuf-push-byte! sb0 47) sb0)))
+            (emit-spans! sb1 p spans t))))))
 
   ;; Lexically canonicalizes a path, collapsing '.', '..', and duplicate slashes without I/O.
   (def normalize-lexical ((p str)) -> str
     (let ((n (len p)))
       (if (fx= n 0)
         "."
-        (let* ((is-abs (fx= (char-code-at p 0) 47))
-               (res-segs (norm-loop p (if is-abs 1 0) n is-abs nil)))
-          (cond
-            (is-abs
-             (if (null res-segs)
-               "/"
-               (cat "/" (join-parts res-segs "/"))))
-            ((null res-segs) ".")
-            (t (join-parts res-segs "/")))))))
+        (let ((is-abs (fx= (char-code-at p 0) 47)))
+          (if (clean-path-p p n is-abs)
+            p
+            (render-spans p is-abs (norm-spans p (if is-abs 1 0) n is-abs nil)))))))
 
   ;; Cancels descendants before spending the initial depth, so a child at the largest depth cannot overflow it.
   (def- segs-safe-loop ((segs SegList) (depth i64) (children i64)) -> bool
@@ -156,18 +236,31 @@
   (def segs-safe-root-p ((segs SegList)) -> bool
     (segs-safe-p segs 0))
 
-  ;; Tests whether normalized path p lies inside normalized workspace ws: equal to it, or beneath it without climbing
-  ;; back out (a workspace made only of ".." segments, such as "../..", can be followed by more ".." segments), or
-  ;; (for ".") any relative path that does not climb above the starting directory.
+  ;; True when p starts with normalized directory prefix ws + "/" (or "/" for root) without allocating.
+  (def- starts-with-dir-p ((p str) (ws str)) -> bool
+    (let ((np (len p))
+          (nws (len ws)))
+      (if (equal ws "/")
+        (and (fx> np 0) (fx= (char-code-at p 0) 47))
+        (and (fx> np nws) (fx= (char-code-at p nws) 47) (prefix-eq p 0 ws 0 nws)))))
+
+  ;; True when suffix p[r0..np) equals ".." or starts with "../".
+  (def- rest-dotdot-p ((p str) (r0 i64) (np i64)) -> bool
+    (let ((rlen (fx- np r0)))
+      (and (fx>= rlen 2)
+           (fx= (char-code-at p r0) 46)
+           (fx= (char-code-at p (fx+ r0 1)) 46)
+           (or (fx= rlen 2) (fx= (char-code-at p (fx+ r0 2)) 47)))))
+
+  ;; Tests whether normalized path p lies inside normalized workspace ws without allocating.
   (def- inside-ws-p ((p str) (ws str)) -> bool
     (cond
       ((equal p ws) t)
       ((equal ws "/") (fx= (char-code-at p 0) 47))
       ((equal ws ".")
-       (not (or (fx= (char-code-at p 0) 47) (equal p "..") (starts-with-p p "../"))))
-      ((starts-with-p p (cat ws "/"))
-       (let ((rest (sub p (fx+ (len ws) 1) (len p))))
-         (not (or (equal rest "..") (starts-with-p rest "../")))))
+       (not (or (fx= (char-code-at p 0) 47) (rest-dotdot-p p 0 (len p)))))
+      ((starts-with-dir-p p ws)
+       (not (rest-dotdot-p p (fx+ (len ws) 1) (len p))))
       (t nil)))
 
   ;; Confines raw-path to workspace lexically (no I/O): joins, normalizes '.'/'..'/'//', then checks containment,
@@ -187,17 +280,25 @@
          (cons nil "path contains NUL byte"))
         (t
          (let* ((ws (normalize-lexical ws-stripped))
-                (prefix (if (equal ws "/") "/" (cat ws "/")))
-                (is-abs (fx= (char-code-at raw-path 0) 47))
-                (joined (cond
-                          (is-abs raw-path)
-                          ((equal ws "/") (cat "/" raw-path))
-                          (t (cat ws "/" raw-path))))
-                (norm (normalize-lexical joined)))
+                (is-abs (fx= (char-code-at raw-path 0) 47)))
            (cond
-             ((inside-ws-p norm ws)
-              (cons t norm))
-             ((and is-abs (not (equal raw-path ws)) (not (starts-with-p raw-path prefix)))
-              (cons nil (cat "path outside workspace: " raw-path)))
+             ((and (not is-abs) (clean-segs-p raw-path 0 n nil))
+              (cons t (cond
+                        ((equal ws "/") (cat "/" raw-path))
+                        ((equal ws ".") raw-path)
+                        (t (cat ws "/" raw-path)))))
+             ((and (not is-abs) (fx= n 1) (fx= (char-code-at raw-path 0) 46))
+              (cons t ws))
              (t
-              (cons nil (cat "path escapes workspace: " raw-path))))))))))
+              (let ((norm (if is-abs
+                            (normalize-lexical raw-path)
+                            (normalize-lexical (if (equal ws "/")
+                                                 (cat "/" raw-path)
+                                                 (cat ws "/" raw-path))))))
+                (cond
+                  ((inside-ws-p norm ws)
+                   (cons t norm))
+                  ((and is-abs (not (equal raw-path ws)) (not (starts-with-dir-p raw-path ws)))
+                   (cons nil (cat "path outside workspace: " raw-path)))
+                  (t
+                   (cons nil (cat "path escapes workspace: " raw-path)))))))))))))

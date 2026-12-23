@@ -1,0 +1,137 @@
+;;; lib/os/vault_v2_sm.aln -- Mechanically Extracted Stateful Transition Kernel for AlienKey v2.
+;;;
+;;; Pure zero-import scalar transition functions extracted by `alien-lean` into
+;;; `bench/verify/vault/OsVaultV2SmExtracted.lean` and proved inductively in
+;;; `bench/verify/vault/OsVaultV2StateSafety.lean` (VS1..VS8: epoch monotonicity,
+;;; binding EPOCH-ACK non-equivocation, causal tombstone floor monotonicity, post-restore
+;;; outbound lock, irreversible HW factor revocation & counter monotonicity, and bounded
+;;; 192-entry pool + 32-frame outbox preservation).
+;;;
+;;; Specification: docs/ALIEN-OS-VAULT-V2-DESIGN.md (Approved v6.1, Sections 3, 4.2, 4.3).
+
+(module os.vault_v2_sm
+  (export
+    os-vlt-v2-sm-can-emit
+    os-vlt-v2-sm-can-sign-ack
+    os-vlt-v2-sm-can-compact
+    os-vlt-v2-sm-hw-unlock-ok
+    os-vlt-v2-sm-next-ep
+    os-vlt-v2-sm-next-fin
+    os-vlt-v2-sm-next-ack-sent
+    os-vlt-v2-sm-next-ack-dig
+    os-vlt-v2-sm-next-floor
+    os-vlt-v2-sm-next-rec-pend
+    os-vlt-v2-sm-next-enrolled
+    os-vlt-v2-sm-next-hw-act
+    os-vlt-v2-sm-next-hw-vmk
+    os-vlt-v2-sm-next-hw-sc
+    os-vlt-v2-sm-next-live
+    os-vlt-v2-sm-next-tomb
+    os-vlt-v2-sm-next-ob)
+
+  ;; Operation codes:
+  ;;  1 = EMIT_UPSERT, 2 = EMIT_TOMB, 3 = COMPACT_TOMB, 4 = RESTORE_BACKUP,
+  ;;  5 = SIGN_BINDING_ACK, 6 = ADVANCE_EPOCH, 7 = FINALIZE_CERT,
+  ;;  8 = HW_UNLOCK, 9 = HW_REVOKE, 10 = ACK_OUTBOX
+
+  (def os-vlt-v2-sm-can-emit ((enrolled i64) (rec-pend i64) (ob i64)) -> bool
+    (and (fx= enrolled 1) (fx= rec-pend 0) (fx>= ob 0) (fx< ob 32)))
+
+  (def os-vlt-v2-sm-can-sign-ack ((enrolled i64) (fin i64) (ack-sent i64) (cand-dig i64)) -> bool
+    (and (fx= enrolled 1) (fx= fin 0) (fx= ack-sent 0) (fx>= cand-dig 1) (fx<= cand-dig 4503599627370495)))
+
+  (def os-vlt-v2-sm-can-compact ((fin i64) (floor-ms i64) (new-floor i64) (tomb i64)) -> bool
+    (and (fx= fin 1) (fx>= floor-ms 0) (fx>= new-floor floor-ms)
+         (fx<= new-floor 4503599627370495) (fx>= tomb 1)))
+
+  (def os-vlt-v2-sm-hw-unlock-ok ((hw-act i64) (hw-vmk i64) (hw-sc i64) (sc-new i64)) -> bool
+    (and (fx= hw-act 1) (fx= hw-vmk 48) (fx>= hw-sc 0) (fx> sc-new hw-sc) (fx<= sc-new 4294967295)))
+
+  ;; Next epoch: advances by +1 strictly on op=6 when fin==1 and ep < MAX_ID; never decreases.
+  (def os-vlt-v2-sm-next-ep ((op i64) (ep i64) (fin i64)) -> i64
+    (if (and (fx= op 6) (fx= fin 1) (fx>= ep 0) (fx< ep 4503599627370495))
+      (fx+ ep 1) ep))
+
+  ;; Next finalized bit: 0 on op=6 (new epoch), 1 on op=7 (cert-verified finalize), unchanged otherwise.
+  (def os-vlt-v2-sm-next-fin ((op i64) (ep i64) (fin i64) (cert-ok i64)) -> i64
+    (cond
+      ((and (fx= op 6) (fx= fin 1) (fx>= ep 0) (fx< ep 4503599627370495)) 0)
+      ((and (fx= op 7) (fx= fin 0) (fx= cert-ok 1)) 1)
+      (t fin)))
+
+  ;; Next binding ack_sent bit: 0 on op=6 (new epoch), 1 on op=5 (single-vote), NEVER reset within same epoch!
+  (def os-vlt-v2-sm-next-ack-sent ((op i64) (ep i64) (fin i64) (enrolled i64) (ack-sent i64) (cand-dig i64)) -> i64
+    (cond
+      ((and (fx= op 6) (fx= fin 1) (fx>= ep 0) (fx< ep 4503599627370495)) 0)
+      ((and (fx= op 5) (os-vlt-v2-sm-can-sign-ack enrolled fin ack-sent cand-dig)) 1)
+      (t ack-sent)))
+
+  ;; Next binding ack_dig: 0 on op=6 (new epoch), cand-dig on op=5 (ONLY when ack-sent==0!), immutable thereafter in ep!
+  (def os-vlt-v2-sm-next-ack-dig ((op i64) (ep i64) (fin i64) (enrolled i64) (ack-sent i64)
+                                  (ack-dig i64) (cand-dig i64)) -> i64
+    (cond
+      ((and (fx= op 6) (fx= fin 1) (fx>= ep 0) (fx< ep 4503599627370495)) 0)
+      ((and (fx= op 5) (os-vlt-v2-sm-can-sign-ack enrolled fin ack-sent cand-dig)) cand-dig)
+      (t ack-dig)))
+
+  ;; Next tombstone_floor_hlc.ms: monotonically non-decreasing (advances only on op=3 when new-floor >= floor-ms).
+  (def os-vlt-v2-sm-next-floor ((op i64) (fin i64) (floor-ms i64) (new-floor i64) (tomb i64)) -> i64
+    (if (and (fx= op 3) (os-vlt-v2-sm-can-compact fin floor-ms new-floor tomb))
+      new-floor floor-ms))
+
+  ;; Next reconcile_pending bit: latched to 1 on op=4 (restore); NEVER cleared by epoch control (op=6/7)!
+  (def os-vlt-v2-sm-next-rec-pend ((op i64) (rec-pend i64)) -> i64
+    (if (fx= op 4) 1 rec-pend))
+
+  ;; Next enrolled bit: cleared to 0 on op=4 (restore); unchanged otherwise.
+  (def os-vlt-v2-sm-next-enrolled ((op i64) (enrolled i64)) -> i64
+    (if (fx= op 4) 0 enrolled))
+
+  ;; Next HW factor active bit: permanently 0 on op=9 (revocation); never re-activated!
+  (def os-vlt-v2-sm-next-hw-act ((op i64) (hw-act i64)) -> i64
+    (if (fx= op 9) 0 hw-act))
+
+  ;; Next HW factor wrapped_vmk length: zeroized to 0 on op=9; never restored!
+  (def os-vlt-v2-sm-next-hw-vmk ((op i64) (hw-vmk i64)) -> i64
+    (if (fx= op 9) 0 hw-vmk))
+
+  ;; Next HW sign_count: strictly increases on op=8 when active & valid; never decreases!
+  (def os-vlt-v2-sm-next-hw-sc ((op i64) (hw-act i64) (hw-vmk i64) (hw-sc i64) (sc-new i64)) -> i64
+    (if (and (fx= op 8) (os-vlt-v2-sm-hw-unlock-ok hw-act hw-vmk hw-sc sc-new))
+      sc-new hw-sc))
+
+  ;; Next live entry count: +1 on op=1 (if live+tomb < 192), -1 on op=2 (if live >= 1).
+  (def os-vlt-v2-sm-next-live ((op i64) (enrolled i64) (rec-pend i64) (ob i64) (live i64) (tomb i64)) -> i64
+    (cond
+      ((and (fx= op 1) (os-vlt-v2-sm-can-emit enrolled rec-pend ob)
+            (fx>= live 0) (fx>= tomb 0) (fx< (fx+ live tomb) 192))
+       (fx+ live 1))
+      ((and (fx= op 2) (os-vlt-v2-sm-can-emit enrolled rec-pend ob)
+            (fx>= live 1) (fx>= tomb 0) (fx< tomb 256))
+       (fx- live 1))
+      (t live)))
+
+  ;; Next uncompacted tombstone count: +1 on op=2 (live->tomb), -1 on op=3 (causal compaction).
+  (def os-vlt-v2-sm-next-tomb ((op i64) (enrolled i64) (rec-pend i64) (fin i64) (ob i64)
+                               (floor-ms i64) (new-floor i64) (live i64) (tomb i64)) -> i64
+    (cond
+      ((and (fx= op 2) (os-vlt-v2-sm-can-emit enrolled rec-pend ob)
+            (fx>= live 1) (fx>= tomb 0) (fx< tomb 256))
+       (fx+ tomb 1))
+      ((and (fx= op 3) (os-vlt-v2-sm-can-compact fin floor-ms new-floor tomb))
+       (fx- tomb 1))
+      (t tomb)))
+
+  ;; Next durable outbox length: +1 on op=1/2 (capped at 32!), 0 on op=4 (restore), -1 on op=10 (finalized ACK prune).
+  (def os-vlt-v2-sm-next-ob ((op i64) (enrolled i64) (rec-pend i64) (fin i64) (ob i64) (live i64) (tomb i64)) -> i64
+    (cond
+      ((and (fx= op 1) (os-vlt-v2-sm-can-emit enrolled rec-pend ob)
+            (fx>= live 0) (fx>= tomb 0) (fx< (fx+ live tomb) 192))
+       (fx+ ob 1))
+      ((and (fx= op 2) (os-vlt-v2-sm-can-emit enrolled rec-pend ob)
+            (fx>= live 1) (fx>= tomb 0) (fx< tomb 256))
+       (fx+ ob 1))
+      ((fx= op 4) 0)
+      ((and (fx= op 10) (fx= fin 1) (fx>= ob 1)) (fx- ob 1))
+      (t ob)))
+)

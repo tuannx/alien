@@ -2607,3 +2607,369 @@
 
 ;; Block index of block name nm in analysis state st, or nil.
 (def xa-be-leaf-iv-bidx (st nm) (let ((bi (get (get st "cfg") "bidx"))) (if (has bi nm) (get bi nm) nil)))
+
+;; Build `(vec d2s sc ds slot-ds reg-ds)` in one O(P log P) pass for worklist parallel-copy scheduling (`P > 8`).
+(def- xa-air-ra-pcwl-init (rem d2s sc ds slot-ds reg-ds want-slot-p want-reg-p)
+  (if (null rem)
+    (vec d2s sc (reverse ds) (reverse slot-ds) (reverse reg-ds))
+    (let* ((p (car rem))
+           (d (car p))
+           (s (cdr p))
+           (c0 (get sc s))
+           (sc1 (put sc s (fx+ (if (null c0) 0 c0) 1)))
+           (sd1 (if (and want-slot-p (xa-air-ra-parcopy-slot-p d)) (cons d slot-ds) slot-ds))
+           (rd1 (if (and want-reg-p (stringp d) (xa-air-ra-parcopy-fp-simd-p d)) (cons d reg-ds) reg-ds)))
+      (xa-air-ra-pcwl-init (cdr rem) (put d2s d s) sc1 (cons d ds) sd1 rd1 want-slot-p want-reg-p))))
+
+;; Seed initial ready queue with every destination in `ds` having zero active source readers in `sc`.
+(def- xa-air-ra-pcwl-seed (ds sc acc)
+  (if (null ds)
+    (reverse acc)
+    (let ((d (car ds)))
+      (xa-air-ra-pcwl-seed (cdr ds) sc (if (null (get sc d)) (cons d acc) acc)))))
+
+;; Drain all acyclic ready moves in O(P log P) using incremental source counts and a ready worklist.
+(def- xa-air-ra-pcwl-drain (d2s sc ready mem-tmp acc)
+  (if (null ready)
+    (vec d2s sc acc)
+    (let ((d (car ready)) (rest (cdr ready)))
+      (if (not (has d2s d))
+        (xa-air-ra-pcwl-drain d2s sc rest mem-tmp acc)
+        (let* ((s (get d2s d))
+               (d2s1 (del d2s d))
+               (acc1 (xa-air-ra-parcopy-emit-mov d s mem-tmp acc))
+               (c0 (get sc s))
+               (c1 (fx- (if (null c0) 1 c0) 1))
+               (sc1 (if (fx<= c1 0) (del sc s) (put sc s c1)))
+               (r1 (if (and (fx<= c1 0) (has d2s1 s)) (cons s rest) rest)))
+          (xa-air-ra-pcwl-drain d2s1 sc1 r1 mem-tmp acc1))))))
+
+;; Advance candidate list `xs` past destinations already emitted (absent from `d2s`), returning remaining tail or nil.
+(def- xa-air-ra-pcwl-pop-live (xs d2s)
+  (cond
+    ((null xs) nil)
+    ((has d2s (car xs)) xs)
+    (t (xa-air-ra-pcwl-pop-live (cdr xs) d2s))))
+
+;; True when simple cycle `d0 -> d2s[d0] -> ... -> d0` contains any slot-to-slot move (or fails to close in `k` steps).
+(def- xa-air-ra-pcwl-cycle-m2m-p (d2s d0 cur k)
+  (let ((nx (get d2s cur)))
+    (cond
+      ((or (null nx) (fx<= k 0)) t)
+      ((and (xa-air-ra-parcopy-slot-p cur) (xa-air-ra-parcopy-slot-p nx)) t)
+      ((equal nx d0) nil)
+      (t (xa-air-ra-pcwl-cycle-m2m-p d2s d0 nx (fx- k 1))))))
+
+;; Pick the first eligible register temporary in `rtmps` to break the simple cycle through `d0`.
+(def- xa-air-ra-pcwl-pick-rtmp (d2s d0 rtmps m2m)
+  (cond
+    ((null rtmps) nil)
+    ((cdr (car rtmps)) (car (car rtmps)))
+    ((eq m2m 'unknown)
+     (xa-air-ra-pcwl-pick-rtmp d2s d0 rtmps (xa-air-ra-pcwl-cycle-m2m-p d2s d0 d0 (map-len d2s))))
+    ((not m2m) (car (car rtmps)))
+    (t (xa-air-ra-pcwl-pick-rtmp d2s d0 (cdr rtmps) m2m))))
+
+;; Emit every move of one simple cycle `d0 -> d2s[d0] -> ... -> d0` in O(cycle_len) after saving `ctmp <- d0`.
+(def- xa-air-ra-pcwl-emit-cycle (d2s sc d0 u ctmp mem-tmp acc)
+  (let* ((v (get d2s u))
+         (d2s1 (del d2s u))
+         (sc1 (del sc v)))
+    (if (equal v d0)
+      (vec d2s1 sc1 (xa-air-ra-parcopy-emit-mov u ctmp mem-tmp acc))
+      (xa-air-ra-pcwl-emit-cycle d2s1 sc1 d0 v ctmp mem-tmp (xa-air-ra-parcopy-emit-mov u v mem-tmp acc)))))
+
+;; Break and emit all remaining disjoint simple cycles in `d2s` in O(P log P) total work.
+(def- xa-air-ra-pcwl-cycles (d2s sc ds slot-ds reg-ds cycle-tmp mem-tmp slot-cycle-tmp rtmps pref-reg-p acc)
+  (if (fx= (map-len d2s) 0)
+    (reverse acc)
+    (let* ((sp (if (null slot-cycle-tmp) nil (xa-air-ra-pcwl-pop-live slot-ds d2s)))
+           (dp (if (not (null sp)) nil (xa-air-ra-pcwl-pop-live ds d2s)))
+           (p0-init (if (not (null sp)) (car sp) (car dp)))
+           (rt-init (xa-air-ra-pcwl-pick-rtmp d2s p0-init rtmps 'unknown))
+           (rp (if (and pref-reg-p (null sp) (null rt-init)) (xa-air-ra-pcwl-pop-live reg-ds d2s) nil))
+           (d0 (if (not (null rp)) (car rp) p0-init))
+           (rt (if (not (null rp)) (xa-air-ra-pcwl-pick-rtmp d2s d0 rtmps 'unknown) rt-init))
+           (ctmp (cond ((not (null rt)) rt) ((not (null sp)) slot-cycle-tmp) (t cycle-tmp)))
+           (acc0 (xa-air-ra-parcopy-emit-mov ctmp d0 mem-tmp acc))
+           (cr (xa-air-ra-pcwl-emit-cycle d2s sc d0 d0 ctmp mem-tmp acc0))
+           (next-ds (cond ((null dp) ds) ((not (null rp)) dp) (t (cdr dp))))
+           (next-sd (if (not (null sp)) (cdr sp) slot-ds))
+           (next-rd (if (not (null rp)) (cdr rp) reg-ds)))
+      (xa-air-ra-pcwl-cycles (at cr 0) (at cr 1) next-ds next-sd next-rd
+        cycle-tmp mem-tmp slot-cycle-tmp rtmps pref-reg-p (at cr 2)))))
+
+;; O(P log P) worklist + simple-cycle parallel-copy scheduler for wide edges (`P > 8`).
+(def xa-air-ra-parcopy-wl (part cycle-tmp mem-tmp slot-cycle-tmp rtmps pref-reg-p)
+  (let* ((st0 (xa-air-ra-pcwl-init part (map) (map) nil nil nil (not (null slot-cycle-tmp)) pref-reg-p))
+         (d2s (at st0 0))
+         (sc (at st0 1))
+         (ready (xa-air-ra-pcwl-seed (at st0 2) sc nil))
+         (dr (xa-air-ra-pcwl-drain d2s sc ready mem-tmp nil)))
+    (xa-air-ra-pcwl-cycles (at dr 0) (at dr 1) (at st0 2) (at st0 3) (at st0 4)
+      cycle-tmp mem-tmp slot-cycle-tmp rtmps pref-reg-p (at dr 2))))
+
+;; Record edge record `ent = #(eidx bid sbid pairs)` under raw-slot vreg `vid` in `v2e` (O(1) dedup via monotonic `eidx`).
+(def- xa-air-ra-v2e-add (v2e vid ent)
+  (let ((cur (get v2e vid)))
+    (if (and (pairp cur) (fx= (at (car cur) 0) (at ent 0)))
+      v2e
+      (put v2e vid (cons ent cur)))))
+
+;; Map `(dst-vid . src-vid)` pairs to locations while recording `raw-slot` vreg -> edge incidence in `v2e` in one pass.
+(def- xa-air-ra-map-ec-pairs-idx (pairs loc-map vrep-m ent acc v2e)
+  (if (null pairs)
+    (cons (reverse acc) v2e)
+    (let* ((p (car pairs)) (dvid (car p)) (svid (cdr p))
+           (dloc (get loc-map dvid)) (sloc (get loc-map svid)))
+      (if (and (not (null dloc)) (not (null sloc)))
+        (let* ((v1 (if (xa-air-ra-raw-slot-p dloc) (xa-air-ra-v2e-add v2e dvid ent) v2e))
+               (v2 (if (xa-air-ra-raw-slot-p sloc) (xa-air-ra-v2e-add v1 svid ent) v1)))
+          (xa-air-ra-map-ec-pairs-idx (cdr pairs) loc-map vrep-m ent
+            (cons (cons (xa-air-ra-parcopy-tag-loc dvid dloc vrep-m)
+                        (xa-air-ra-parcopy-tag-loc svid sloc vrep-m)) acc) v2))
+        (xa-air-ra-map-ec-pairs-idx (cdr pairs) loc-map vrep-m ent acc v2e)))))
+
+;; Resolve outgoing edge copies of block `bid`, tracking monotonic edge index `eidx` and raw-slot incidence `v2e`.
+(def- xa-air-ra-resolve-blk-ecs-idx (ecs bid loc-map vrep-m tmp-reg eidx acc v2e)
+  (if (null ecs)
+    (vec eidx acc v2e)
+    (let* ((e (car ecs)) (sbid (nth 0 e)) (pairs (nth 1 e))
+           (ent (vec eidx bid sbid pairs))
+           (mr (xa-air-ra-map-ec-pairs-idx pairs loc-map vrep-m ent nil v2e))
+           (movs (xa-air-ra-resolve-parcopy (car mr) tmp-reg)))
+      (xa-air-ra-resolve-blk-ecs-idx (cdr ecs) bid loc-map vrep-m tmp-reg (fx+ eidx 1)
+        (cons (list bid sbid movs) acc) (cdr mr)))))
+
+(def- xa-air-ra-resolve-all-pcs-loop (ord blks loc-map vrep-m tmp-reg eidx acc v2e)
+  (if (null ord)
+    (cons (reverse acc) v2e)
+    (let* ((bid (car ord))
+           (r (xa-air-ra-resolve-blk-ecs-idx (vec-ref (vec-ref blks bid) 6) bid loc-map vrep-m tmp-reg eidx acc v2e)))
+      (xa-air-ra-resolve-all-pcs-loop (cdr ord) blks loc-map vrep-m tmp-reg (at r 0) (at r 1) (at r 2)))))
+
+;; Resolve all CFG edge copies in RPO order and return `(cons parcopies raw-v2e-map)` in one pass for O(1) retarget skips.
+(def xa-air-ra-resolve-all-parcopies-idx (ord blks loc-map vrep-m tmp-reg)
+  (xa-air-ra-resolve-all-pcs-loop ord blks loc-map vrep-m tmp-reg 0 nil (map)))
+
+(def- xa-air-ra-add-aff-ents (ents aff)
+  (if (null ents)
+    aff
+    (let ((e (car ents)))
+      (xa-air-ra-add-aff-ents (cdr ents) (put aff (at e 0) e)))))
+
+;; Collect affected edge index map `eidx -> #(eidx bid sbid pairs)` in O(|repl| + |affected-edges|) from `v2e`.
+(def- xa-air-ra-collect-aff (repl v2e)
+  (map-fold
+    (lambda (aff vid _off)
+      (let ((ents (get v2e vid)))
+        (if (null ents) aff (xa-air-ra-add-aff-ents ents aff))))
+    (map) repl))
+
+;; Walk resolved `pcs`, skipping every untouched edge in O(1) (zero pair visits, `eq`-preserved) and re-resolving only `aff`.
+(def- xa-air-ra-retarget-pcs-by-aff (pcs idx aff lm vrep-m tmp-reg acc)
+  (if (null pcs)
+    (reverse acc)
+    (let ((ent (get aff idx)))
+      (if (null ent)
+        (xa-air-ra-retarget-pcs-by-aff (cdr pcs) (fx+ idx 1) aff lm vrep-m tmp-reg (cons (car pcs) acc))
+        (let ((movs (xa-air-ra-resolve-parcopy (xa-air-ra-map-ec-pairs (at ent 3) lm vrep-m nil) tmp-reg)))
+          (xa-air-ra-retarget-pcs-by-aff (cdr pcs) (fx+ idx 1) aff lm vrep-m tmp-reg
+            (cons (list (at ent 1) (at ent 2) movs) acc)))))))
+
+;; True when any `(dst-vid . src-vid)` edge copy touches a rematerialized vreg in `repl` (fallback for unindexed `ra-res`).
+(def- xa-air-ra-ec-touches-repl-p (pairs repl)
+  (cond
+    ((null pairs) nil)
+    ((or (has repl (car (car pairs))) (has repl (cdr (car pairs)))) t)
+    (t (xa-air-ra-ec-touches-repl-p (cdr pairs) repl))))
+
+;; Walk one block's outgoing edge copies in lockstep with existing resolved `pcs-cur`, preserving unaffected edges by
+;; pointer identity (`eq`) and lazily building `vrep-m` only on the first affected edge.
+(def- xa-air-ra-retarget-blk-ecs (ecs bid pcs-cur lm repl vregs vrep-m tmp-reg chg acc)
+  (if (null ecs)
+    (vec pcs-cur vrep-m chg acc)
+    (let* ((e (car ecs))
+           (sbid (nth 0 e))
+           (pairs (nth 1 e))
+           (old-e (if (and (pairp pcs-cur) (fx= (nth 0 (car pcs-cur)) bid) (fx= (nth 1 (car pcs-cur)) sbid))
+                    (car pcs-cur)
+                    nil))
+           (next-pcs (if (null old-e) pcs-cur (cdr pcs-cur))))
+      (if (and (not (null old-e)) (not (xa-air-ra-ec-touches-repl-p pairs repl)))
+        (xa-air-ra-retarget-blk-ecs (cdr ecs) bid next-pcs lm repl vregs vrep-m tmp-reg chg (cons old-e acc))
+        (let* ((vm (if (null vrep-m) (xa-air-ra-build-simd-vrep-map vregs 0 (vec-len vregs) (map)) vrep-m))
+               (movs (xa-air-ra-resolve-parcopy (xa-air-ra-map-ec-pairs pairs lm vm nil) tmp-reg)))
+          (xa-air-ra-retarget-blk-ecs (cdr ecs) bid next-pcs lm repl vregs vm tmp-reg t
+            (cons (list bid sbid movs) acc)))))))
+
+;; Walk blocks in `ord`, selectively re-resolving ONLY edges referencing a vreg in `repl` (fallback for unindexed `ra-res`).
+(def- xa-air-ra-retarget-ord (ord blks pcs-cur lm repl vregs vrep-m tmp-reg chg acc)
+  (if (null ord)
+    (cons chg (reverse acc))
+    (let* ((bid (car ord))
+           (blk (vec-ref blks bid))
+           (r (xa-air-ra-retarget-blk-ecs (vec-ref blk 6) bid pcs-cur lm repl vregs vrep-m tmp-reg chg acc)))
+      (xa-air-ra-retarget-ord (cdr ord) blks (at r 0) lm repl vregs (at r 1) tmp-reg (at r 2) (at r 3)))))
+
+;; Re-resolve ONLY edge parallel copies referencing rematerialized vregs in `repl`: uses precomputed raw-slot `v2e`
+;; incidence (slot 19) for O(1) untouched-edge skips (zero copy-pair scans, O(|repl|) no-op return) preserving `eq`.
+(def xa-air-ra-retarget-parcopies-sel (ra-res mfn lm repl target)
+  (let ((pcs (xa-air-ra-res-parcopies ra-res)))
+    (if (or (null pcs) (null repl) (fx= (map-len repl) 0))
+      pcs
+      (let* ((resv (xa-air-ra-tgt-reserved target))
+             (tmp-reg (if (null resv) "r11" (car resv)))
+             (v2e (if (fx> (vec-len ra-res) 19) (vec-ref ra-res 19) nil)))
+        (if (mapp v2e)
+          (let ((aff (xa-air-ra-collect-aff repl v2e)))
+            (if (fx= (map-len aff) 0)
+              pcs
+              (let* ((vregs (xa-air-ra-mfn-vregs mfn))
+                     (vrep-m (xa-air-ra-build-simd-vrep-map vregs 0 (vec-len vregs) (map))))
+                (xa-air-ra-retarget-pcs-by-aff pcs 0 aff lm vrep-m tmp-reg nil))))
+          (let ((r (xa-air-ra-retarget-ord (xa-air-ra-res-order ra-res) (xa-air-ra-mfn-blks mfn)
+                     pcs lm repl (xa-air-ra-mfn-vregs mfn) nil tmp-reg nil nil)))
+            (if (car r) (cdr r) pcs)))))))
+
+;; Pick a temporary caller-saved GPR avoiding `forbid`, live `l.alloca` base GPRs (`'xa-al-gprs`), call-argument
+;; frame-pointer GPRs (`'xa-cfp-gprs`), and (when possible) bounded unsigned index GPRs (`'xa-ub-gprs`); never picks
+;; `r10` (`10`) so externally callable entries never emit an uninitialized entry-`r10` save.
+(def xa-be-x64-pick-gpr-temp-fr (forbid fr) -> i64
+  (let* ((am (if (vecp fr) (xa-be-x64-fr-alloca-map fr) nil))
+         (ag (if (mapp am) (get am 'xa-al-gprs) nil))
+         (cg (if (mapp am) (get am 'xa-cfp-gprs) nil))
+         (ug (if (mapp am) (get am 'xa-ub-gprs) nil))
+         (cands '(0 1 2 8 9 6 7)))
+    (if (and (not (pairp ag)) (not (pairp cg)) (not (pairp ug)))
+      (xa-be-x64-pick-gpr-temp forbid)
+      (let* ((f0 (if (pairp ag) (xa-rev-prepend forbid ag) forbid))
+             (f1 (if (pairp cg) (xa-rev-prepend f0 cg) f0))
+             (f2 (if (pairp ug) (xa-rev-prepend f1 ug) f1))
+             (r2 (xa-be-x64-pick-temp-loop cands f2)))
+        (if (not (xa-be-x64-in-list-p r2 f2))
+          r2
+          (let ((r1 (xa-be-x64-pick-temp-loop cands f1)))
+            (if (not (xa-be-x64-in-list-p r1 f1))
+              r1
+              (let ((r0 (xa-be-x64-pick-temp-loop cands f0)))
+                (if (not (xa-be-x64-in-list-p r0 f0))
+                  r0
+                  (xa-be-x64-pick-temp-loop cands forbid))))))))))
+
+;; Lower an indexed non-SC store through a rematerialized `l.alloca` base (`eff-off`) and offset `op-off`/`og` via a
+;; direct SIB store (`41`/`389`/`248`/`188`), handling both GPR and spilled offsets without `add r11, idx`.
+(def xa-be-x64-emit-store-alloca-sib (mty eff-off op-off og op-val vg loc-map vmap fr data-map st)
+  (let ((opc (cond ((equal mty "i8") 41) ((equal mty "i16") 389) ((equal mty "i32") 248) (t 188))))
+    (cond
+      ((and (fx>= og 0) (not (fx= og 4)) (not (fx= og 11)))
+       (if (and (fx>= vg 0) (not (fx= vg 11)))
+         (->> st (xa-be-x64-load-alloca-gpr 11 eff-off) (xa-be-x64-emit (list opc 11 og vg)))
+         (let ((vreg (xa-be-x64-pick-gpr-temp-fr (list og) fr)) (tmp0 (xa-be-x64-fr-tmp0 fr)))
+           (->> st
+             (xa-be-x64-emit (list 3 5 tmp0 vreg))
+             (xa-be-x64-load-op-gpr op-val vreg loc-map vmap fr nil data-map)
+             (xa-be-x64-load-alloca-gpr 11 eff-off)
+             (xa-be-x64-emit (list opc 11 og vreg))
+             (xa-be-x64-emit (list 2 vreg 5 tmp0))))))
+      ((and (fx>= vg 0) (not (fx= vg 11)))
+       (let ((ireg (xa-be-x64-pick-gpr-temp-fr (list vg) fr)) (tmp0 (xa-be-x64-fr-tmp0 fr)))
+         (->> st
+           (xa-be-x64-emit (list 3 5 tmp0 ireg))
+           (xa-be-x64-load-op-gpr op-off ireg loc-map vmap fr nil data-map)
+           (xa-be-x64-load-alloca-gpr 11 eff-off)
+           (xa-be-x64-emit (list opc 11 ireg vg))
+           (xa-be-x64-emit (list 2 ireg 5 tmp0)))))
+      (t
+       (let* ((ireg (xa-be-x64-pick-gpr-temp-fr nil fr))
+              (vreg (xa-be-x64-pick-gpr-temp-fr (list ireg) fr))
+              (tmp0 (xa-be-x64-fr-tmp0 fr))
+              (tmp1 (xa-be-x64-fr-tmp1 fr)))
+         (->> st
+           (xa-be-x64-emit (list 3 5 tmp0 ireg))
+           (xa-be-x64-emit (list 3 5 tmp1 vreg))
+           (xa-be-x64-load-op-gpr op-off ireg loc-map vmap fr nil data-map)
+           (xa-be-x64-load-op-gpr op-val vreg loc-map vmap fr nil data-map)
+           (xa-be-x64-load-alloca-gpr 11 eff-off)
+           (xa-be-x64-emit (list opc 11 ireg vreg))
+           (xa-be-x64-emit (list 2 vreg 5 tmp1))
+           (xa-be-x64-emit (list 2 ireg 5 tmp0))))))))
+
+;; Lower an indexed load through a rematerialized `l.alloca` base (`eff-off`) and offset `op-off`/`og` via a direct
+;; SIB load (`40`/`246`/`247`/`187`), handling both GPR and spilled offsets and sign-extending when `(not zext-p)`.
+(def xa-be-x64-emit-load-alloca-sib (dst-xloc mty eff-off op-off og zext-p loc-map vmap fr data-map st)
+  (let* ((opc (cond ((equal mty "i8") 40) ((equal mty "i16") 246) ((equal mty "i32") 247) (t 187)))
+         (sext-p (and (not zext-p) (or (equal mty "i8") (equal mty "i16") (equal mty "i32"))))
+         (dg (xa-be-x64-op-gpr-id dst-xloc))
+         (rd (if (fx>= dg 0) dg 11)))
+    (if (and (fx>= og 0) (not (fx= og 4)) (not (fx= og 11)))
+      (let* ((s1 (->> st (xa-be-x64-load-alloca-gpr 11 eff-off) (xa-be-x64-emit (list opc rd 11 og))))
+             (s2 (if sext-p (xa-be-x64-wrap-reg-width rd mty t s1) s1)))
+        (if (fx>= dg 0) s2 (xa-be-x64-store-gpr dst-xloc 11 s2)))
+      (let* ((ireg (xa-be-x64-pick-gpr-temp-fr (if (fx>= dg 0) (list dg) nil) fr))
+             (tmp0 (xa-be-x64-fr-tmp0 fr))
+             (s1 (->> st
+                   (xa-be-x64-emit (list 3 5 tmp0 ireg))
+                   (xa-be-x64-load-op-gpr op-off ireg loc-map vmap fr nil data-map)
+                   (xa-be-x64-load-alloca-gpr 11 eff-off)
+                   (xa-be-x64-emit (list opc rd 11 ireg))))
+             (s2 (if sext-p (xa-be-x64-wrap-reg-width rd mty t s1) s1))
+             (s3 (if (fx>= dg 0) s2 (xa-be-x64-store-gpr dst-xloc 11 s2))))
+        (xa-be-x64-emit (list 2 ireg 5 tmp0) s3)))))
+
+;; True when GPR `g` is recorded in `fr[22]['xa-al-gprs]` as holding a live frame-derived `l.alloca` base pointer.
+(def xa-be-x64-al-gpr-p ((g i64) fr) -> bool
+  (let* ((am (if (vecp fr) (xa-be-x64-fr-alloca-map fr) nil))
+         (ag (if (mapp am) (get am 'xa-al-gprs) nil)))
+    (and (pairp ag) (xa-be-x64-in-list-p g ag))))
+
+;; Lower an indexed non-SC store through GPR alloca base `bg` and spilled offset `op-off` via `(opc bg 11 vg/vreg)`
+;; (keeping `bg` in the SIB base slot so frame-derived bases are never swapped into the SIB index slot or added to r11).
+(def xa-be-x64-emit-store-gpr-sib-sp (mty bg op-off op-val vg loc-map vmap fr data-map st)
+  (let ((opc (cond ((equal mty "i8") 41) ((equal mty "i16") 389) ((equal mty "i32") 248) (t 188))))
+    (if (and (fx>= vg 0) (not (fx= vg 11)))
+      (->> st (xa-be-x64-load-op-gpr op-off 11 loc-map vmap fr nil data-map) (xa-be-x64-emit (list opc bg 11 vg)))
+      (let ((vreg (xa-be-x64-pick-gpr-temp-fr (list bg) fr)) (tmp0 (xa-be-x64-fr-tmp0 fr)))
+        (->> st
+          (xa-be-x64-emit (list 3 5 tmp0 vreg))
+          (xa-be-x64-load-op-gpr op-val vreg loc-map vmap fr nil data-map)
+          (xa-be-x64-load-op-gpr op-off 11 loc-map vmap fr nil data-map)
+          (xa-be-x64-emit (list opc bg 11 vreg))
+          (xa-be-x64-emit (list 2 vreg 5 tmp0)))))))
+
+;; Materialize a rematerialized `l.alloca` frame offset `off` into x86-64 GPR `reg` via `lea` (zero stack reload).
+(def xa-be-x64-load-alloca-gpr (reg off st)
+  (if (xa-be-x64-i32-fits off)
+    (xa-be-x64-emit (list 14 reg 5 off) st)
+    (->> st (xa-be-x64-emit (list 4 reg off)) (xa-be-x64-emit (list 23 reg 5)))))
+
+;; Collect SysV GPR argument IDs `(7 6 2 1 8 9)` receiving a frame-derived pointer in `fpm` across call operand list `cargs`.
+(def xa-be-remat-call-fp-gprs (cargs valtbl fpm (gi i64) gacc)
+  (if (or (null cargs) (fx>= gi 6))
+    gacc
+    (let* ((op (car cargs))
+           (oty (if (null valtbl) nil (xa-air-v-op-type op valtbl)))
+           (rk (if (null oty) 'gpr (xa-air-ra-rep-kind (xa-air-ra-norm-rep oty)))))
+      (if (or (eq rk 'fp) (eq rk 'simd))
+        (xa-be-remat-call-fp-gprs (cdr cargs) valtbl fpm gi gacc)
+        (let* ((hit (and (eq (xa-air-v-op-tag op) 'var) (has fpm (str (xa-air-v-op-arg1 op)))))
+               (gid (case gi (0 7) (1 6) (2 2) (3 1) (4 8) (else 9)))
+               (gacc1 (if (and hit (not (xa-be-x64-in-list-p gid gacc))) (cons gid gacc) gacc)))
+          (xa-be-remat-call-fp-gprs (cdr cargs) valtbl fpm (fx+ gi 1) gacc1))))))
+
+;; Propagate `fpm` variable names across one outgoing edge's `(dst-vid . src-vid)` copies so RPO successors see them.
+(def- xa-be-remat-fpm-ec-pairs (pairs vregs nv fpm)
+  (if (null pairs)
+    fpm
+    (let* ((p (car pairs)) (dv (car p)) (sv (cdr p))
+           (fpm1 (if (and (fx>= sv 0) (fx< sv nv) (fx>= dv 0) (fx< dv nv)
+                          (has fpm (str (xa-air-ra-vreg-name (vec-ref vregs sv)))))
+                   (put fpm (str (xa-air-ra-vreg-name (vec-ref vregs dv))) t)
+                   fpm)))
+      (xa-be-remat-fpm-ec-pairs (cdr pairs) vregs nv fpm1))))
+
+;; Propagate `fpm` variable names across all outgoing edges `ecs` of a block in RPO.
+(def xa-be-remat-fpm-ecs (ecs vregs nv fpm)
+  (if (null ecs)
+    fpm
+    (xa-be-remat-fpm-ecs (cdr ecs) vregs nv (xa-be-remat-fpm-ec-pairs (nth 1 (car ecs)) vregs nv fpm))))

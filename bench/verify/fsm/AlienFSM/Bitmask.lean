@@ -249,8 +249,7 @@ theorem classifyStepByte_equiv (G : PdaGrammar)
       | shiftPush target ret =>
         rw [hT] at hCls
         by_cases hlt : istk.length < basePushCap
-        · simp only [hlt, ↓reduceIte, Option.some.injEq, Sum.inr.injEq, Prod.mk.injEq] at hCls
-          rcases hCls with ⟨rfl, rfl, rfl, rfl⟩
+        . simp only [hlt, reduceIte] at hCls; cases hCls
           refine ⟨Nat.le_max_left _ _, Nat.le_max_right _ _, by simp only [List.length_cons]; omega, ?_⟩
           intro hDepth
           have hLen : (istk ++ caller).length < maxDepth := by
@@ -303,7 +302,7 @@ theorem classifyStepByte_equiv (G : PdaGrammar)
           rw [hT] at hNone
           by_cases hlt : istk.length < basePushCap
           · simp only [hlt, ↓reduceIte] at hNone
-            · simp only [stepByteFuel, hT]
+            . simp only []
               split
               · exact (ih target (G.startState target) (⟨r, ret⟩ :: istk) (max peak (istk.length + 1))
                          (Nat.le_max_right _ _) (by omega)).2 f2' hNone
@@ -333,57 +332,35 @@ theorem classifyBytes_sound_complete (G : PdaGrammar)
   induction bs generalizing r s istk peak with
   | nil =>
     constructor
-    · intro peak' h; cases h; exact ⟨Nat.le_refl _, hPeakCap, fun _ => rfl⟩
-    · intro h; cases h
+    . intro peak' h; cases h; exact .intro (Nat.le_refl _) (.intro hPeakCap fun _ => rfl)
+    . intro h; cases h
   | cons b rest ih =>
-    constructor
-    · intro peak' hCls
-      simp only [classifyBytes] at hCls
-      cases hStep : classifyStepByte G basePushCap (basePushCap + G.pMax + 1) r s istk peak b with
-      | none => rw [hStep] at hCls; cases hCls
-      | some res =>
-        rw [hStep] at hCls
-        cases res with
-        | inl _ => cases hCls
-        | inr quad =>
-          rcases quad with ⟨r1, s1, istk1, peak1⟩
-          have h1 := (classifyStepByte_equiv G basePushCap maxDepth (basePushCap + G.pMax + 1)
-                        r s istk caller peak b hPeakInit hPeakCap).1 r1 s1 istk1 peak1 hStep
-          rcases h1 with ⟨hp1, hi1, hc1, hstep1⟩
-          have h2 := (ih r1 s1 istk1 peak1 hi1 hc1).1 peak' hCls
-          rcases h2 with ⟨hp2, hc2, hstep2⟩
-          refine ⟨Nat.le_trans hp1 hp2, hc2, ?_⟩
-          intro hDepth
-          have hD1 : caller.length + peak1 ≤ maxDepth := by omega
-          have hSB : stepByte G maxDepth r s (istk ++ caller) b = some (r1, s1, istk1 ++ caller) := by
+    simp only [classifyBytes]
+    have hEq := classifyStepByte_equiv G basePushCap maxDepth (basePushCap + G.pMax + 1)
+      r s istk caller peak b hPeakInit hPeakCap
+    cases hStep : classifyStepByte G basePushCap (basePushCap + G.pMax + 1) r s istk peak b with
+    | none =>
+      refine .intro (fun _ hCls => by cases hCls) fun _ _ => ?_
+      simp [stepBytes, stepByte, hEq.2 (maxDepth + G.pMax + 1) hStep]
+    | some res =>
+      cases res with
+      | inl _ => exact .intro (fun _ h => by cases h) fun h => by cases h
+      | inr quad =>
+        match quad with
+        | (r1, s1, istk1, peak1) =>
+          have .intro hp1 (.intro hi1 (.intro hc1 hstep1)) := hEq.1 r1 s1 istk1 peak1 hStep
+          have hSB : caller.length + peak1 <= maxDepth ->
+              stepByte G maxDepth r s (istk ++ caller) b = some (r1, s1, istk1 ++ caller) := fun hD1 => by
             unfold stepByte
             exact stepByteFuel_mono G maxDepth (basePushCap + G.pMax + 1) (maxDepth + G.pMax + 1)
-                    r s (istk ++ caller) b (r1, s1, istk1 ++ caller) (by omega) (hstep1 hD1)
-          simp only [stepBytes, hSB]
-          exact hstep2 hDepth
-    · intro hDead hRoom
-      simp only [classifyBytes] at hDead
-      cases hStep : classifyStepByte G basePushCap (basePushCap + G.pMax + 1) r s istk peak b with
-      | none =>
-        have hNone := (classifyStepByte_equiv G basePushCap maxDepth (basePushCap + G.pMax + 1)
-                         r s istk caller peak b hPeakInit hPeakCap).2 (maxDepth + G.pMax + 1) hStep
-        simp [stepBytes, stepByte, hNone]
-      | some res =>
-        rw [hStep] at hDead
-        cases res with
-        | inl _ => cases hDead
-        | inr quad =>
-          rcases quad with ⟨r1, s1, istk1, peak1⟩
-          have h1 := (classifyStepByte_equiv G basePushCap maxDepth (basePushCap + G.pMax + 1)
-                        r s istk caller peak b hPeakInit hPeakCap).1 r1 s1 istk1 peak1 hStep
-          rcases h1 with ⟨_, hi1, hc1, hstep1⟩
-          have hD1 : caller.length + peak1 ≤ maxDepth := by omega
-          have hSB : stepByte G maxDepth r s (istk ++ caller) b = some (r1, s1, istk1 ++ caller) := by
-            unfold stepByte
-            exact stepByteFuel_mono G maxDepth (basePushCap + G.pMax + 1) (maxDepth + G.pMax + 1)
-                    r s (istk ++ caller) b (r1, s1, istk1 ++ caller) (by omega) (hstep1 hD1)
-          simp only [stepBytes, hSB]
-          exact (ih r1 s1 istk1 peak1 hi1 hc1).2 hDead hRoom
+              r s (istk ++ caller) b (r1, s1, istk1 ++ caller) (by omega) (hstep1 hD1)
+          refine .intro (fun peak' hCls => ?_) fun hDead hRoom => ?_
+          . have .intro hp2 (.intro hc2 hstep2) := (ih r1 s1 istk1 peak1 hi1 hc1).1 peak' hCls
+            refine .intro (Nat.le_trans hp1 hp2) (.intro hc2 fun hDepth => ?_)
+            simp only [stepBytes, hSB (by omega)]
+            exact hstep2 hDepth
+          . simp only [stepBytes, hSB (by omega)]
+            exact (ih r1 s1 istk1 peak1 hi1 hc1).2 hDead hRoom
 
 /-! ## 3. Concrete Two-Tier `fillBitmask` + Soundness, Language Soundness, and Completeness -/
 
@@ -480,7 +457,7 @@ theorem fillBitmaskTwoTier_iff (G : PdaGrammar) (V : Vocab)
             · simp [hNotGe, hEos, hSpec] at hCls
             · by_cases hEmp : (V.bytesOf tok).isEmpty = true
               · simp [hNotGe, hEos, hSpec, hEmp] at hCls
-              · simp only [hNotGe, hEos, hSpec, hEmp, decide_false, Bool.false_or, ↓reduceIte] at hCls
+              . simp only [hNotGe, hEos, hSpec, hEmp, decide_false, Bool.false_or] at hCls
                 cases hCB : classifyBytes G basePushCap cfg.rule cfg.state [] 0 (V.bytesOf tok) with
                 | dead => rw [hCB] at hCls; cases hCls
                 | uncertain => rw [hCB] at hCls; cases hCls
@@ -505,7 +482,7 @@ theorem fillBitmaskTwoTier_iff (G : PdaGrammar) (V : Vocab)
           | false => rw [hAcc] at hLegal; simp at hLegal
           | true =>
             left
-            simp only [hAcc, ↓reduceIte, List.mem_filter, mem_allTokens]
+            simp only [reduceIte, List.mem_filter, mem_allTokens]
             exact ⟨hLt, hEos⟩
         · simp only [hEos, Bool.false_eq_true, ↓reduceIte] at hLegal
           by_cases hBad : (V.isSpecial tok || (V.bytesOf tok).isEmpty) = true
@@ -521,12 +498,12 @@ theorem fillBitmaskTwoTier_iff (G : PdaGrammar) (V : Vocab)
             | base pk =>
               right; right
               simp only [List.mem_filter, mem_allTokens, classifyToken, hNotGe, hEos, hSpec, hEmp,
-                         decide_false, Bool.false_or, ↓reduceIte, hCB]
+                         decide_false, Bool.false_or, hCB]
               exact ⟨hLt, rfl⟩
             | uncertain =>
               right; left
               simp only [List.mem_filter, mem_allTokens, classifyToken, hNotGe, hEos, hSpec, hEmp,
-                         decide_false, Bool.false_or, ↓reduceIte, hCB]
+                         decide_false, Bool.false_or, hCB]
               refine ⟨⟨hLt, rfl⟩, ?_⟩
               unfold stepToken
               simp only [hTerm, hNotGe, hEos, hSpec, hEmp, Bool.false_eq_true, ↓reduceIte, Bool.or_self]
@@ -577,6 +554,7 @@ theorem accepted_seq_sound (G : PdaGrammar) (V : Vocab)
       stepBytes G maxDepth 0 (G.startState 0) [] (traceBytes V ts) = some (cfgEnd.rule, cfgEnd.state, cfgEnd.stack)) ∧
     (cfgEnd.terminated = true ->
       InLanguage G maxDepth (traceBytes V ts)) := by
+  have _ := hCapLe
   have hGen : ∀ cfgStart ts cfgEnd,
       MaskedTrace G V basePushCap maxDepth cfgStart ts cfgEnd ->
       cfgStart.terminated = false ->
@@ -697,6 +675,54 @@ def simBytesSummary (G : PdaGrammar) (maxDepth : Nat) (r : RuleId) (s : StateId)
         go r' s' cur' lowW' emp' cap' peakA' rest
   go r s stk origSp false false 0 bs
 
+private theorem stepByteTrack_mono (G : PdaGrammar) (maxDepth origSp fuel : Nat)
+    (r : RuleId) (s : StateId) (stk : List StackFrame) (lw : Nat) (e c : Bool) (pa : Nat) (b : Byte) :
+    (forall r1 s1 stk1' lw1 e1 c1 pa1,
+      stepByteTrack G maxDepth origSp fuel r s stk lw e c pa b = Sum.inl (some (r1, s1, stk1', lw1, e1, c1, pa1)) ->
+      lw1 <= lw /\ (e = true -> e1 = true) /\ (c = true -> c1 = true) /\ pa <= pa1) /\
+    (forall lw1 e1 c1 pa1,
+      stepByteTrack G maxDepth origSp fuel r s stk lw e c pa b = Sum.inr (lw1, e1, c1, pa1) ->
+      lw1 <= lw /\ (e = true -> e1 = true) /\ (c = true -> c1 = true) /\ pa <= pa1) := by
+  induction fuel generalizing r s stk lw e c pa with
+  | zero =>
+    refine .intro (fun _ _ _ _ _ _ _ h0 => by simp [stepByteTrack] at h0) fun _ _ _ _ h0 => ?_
+    cases h0; exact .intro (Nat.le_refl _) (.intro id (.intro id (Nat.le_refl _)))
+  | succ f ih =>
+    constructor
+    . intro r1 s1 stk1' lw1 e1 c1 pa1 h0
+      simp only [stepByteTrack] at h0
+      cases hT : G.trans r s b <;> rw [hT] at h0 <;> simp only [] at h0
+      . cases h0
+      . cases h0; exact .intro (Nat.le_refl _) (.intro id (.intro id (Nat.le_refl _)))
+      . split at h0
+        . have hm := (ih _ _ _ _ _ _ _).1 _ _ _ _ _ _ _ h0
+          exact .intro hm.1 (.intro hm.2.1 (.intro hm.2.2.1 (Nat.le_trans (Nat.le_max_left _ _) hm.2.2.2)))
+        . cases h0
+      . split at h0
+        . cases h0; exact .intro (Nat.le_refl _) (.intro id (.intro id (Nat.le_max_left _ _)))
+        . cases h0
+      . cases stk with
+        | nil => cases h0
+        | cons fh ft =>
+          have hm := (ih _ _ _ _ _ _ _).1 _ _ _ _ _ _ _ h0
+          exact .intro (Nat.le_trans hm.1 (Nat.min_le_left _ _)) hm.2
+    . intro lw1 e1 c1 pa1 h0
+      simp only [stepByteTrack] at h0
+      cases hT : G.trans r s b <;> rw [hT] at h0 <;> simp only [] at h0
+      . cases h0; exact .intro (Nat.le_refl _) (.intro id (.intro id (Nat.le_refl _)))
+      . cases h0
+      . split at h0
+        . have hm := (ih _ _ _ _ _ _ _).2 _ _ _ _ h0
+          exact .intro hm.1 (.intro hm.2.1 (.intro hm.2.2.1 (Nat.le_trans (Nat.le_max_left _ _) hm.2.2.2)))
+        . cases h0; exact .intro (Nat.le_refl _) (.intro id (.intro (fun _ => rfl) (Nat.le_refl _)))
+      . split at h0
+        . cases h0
+        . cases h0; exact .intro (Nat.le_refl _) (.intro id (.intro (fun _ => rfl) (Nat.le_refl _)))
+      . cases stk with
+        | nil => cases h0; exact .intro (Nat.le_refl _) (.intro (fun _ => rfl) (.intro id (Nat.le_refl _)))
+        | cons fh ft =>
+          have hm := (ih _ _ _ _ _ _ _).2 _ _ _ _ h0
+          exact .intro (Nat.le_trans hm.1 (Nat.min_le_left _ _)) hm.2
 /-- Clean 2-stack prefix invariance for `stepByteTrack`!
     If `stk1 = p ++ tail1` and `stk2 = p ++ tail2` (sharing the exact same top `p`),
     and the execution NEVER pops into `tail1` (`tail1.length ≤ lowW'`), NEVER hits `maxDepth` (`cap' = false`),
@@ -730,8 +756,7 @@ theorem stepByteTrack_prefix_inv (G : PdaGrammar) (maxDepth origSp fuel : Nat)
     constructor
     · intro _ _ _ _ _ _ _ h; simp [stepByteTrack] at h
     · intro lowW' emp' cap' peakA' h
-      simp only [stepByteTrack, Sum.inr.injEq, Prod.mk.injEq] at h
-      rcases h with ⟨rfl, rfl, rfl, rfl⟩
+      simp only [stepByteTrack] at h; cases h
       exact ⟨Nat.le_refl _, Nat.le_refl _, id, id, fun _ _ _ _ => rfl⟩
   | succ f' ih =>
     constructor
@@ -741,14 +766,12 @@ theorem stepByteTrack_prefix_inv (G : PdaGrammar) (maxDepth origSp fuel : Nat)
       | dead => rw [hT] at hTr; cases hTr
       | shift ns =>
         rw [hT] at hTr
-        simp only [Sum.inl.injEq, Option.some.injEq, Prod.mk.injEq] at hTr
-        rcases hTr with ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+        cases hTr
         exact ⟨Nat.le_refl _, Nat.le_refl _, id, id, fun _ _ _ _ => ⟨p, rfl, by simp [stepByteFuel, hT]⟩⟩
       | shiftPush target ret =>
         rw [hT] at hTr
         by_cases hlt : (p ++ tail1).length < maxDepth
-        · simp only [hlt, ↓reduceIte, Sum.inl.injEq, Option.some.injEq, Prod.mk.injEq] at hTr
-          rcases hTr with ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+        . simp only [hlt, reduceIte] at hTr; cases hTr
           refine ⟨Nat.le_refl _, Nat.le_max_left _ _, id, id, ?_⟩
           intro _ _ _ hRoom
           have hLen2 : (p ++ tail2).length < maxDepth := by
@@ -794,47 +817,10 @@ theorem stepByteTrack_prefix_inv (G : PdaGrammar) (maxDepth origSp fuel : Nat)
           cases tail1 with
           | nil => simp at hTr
           | cons t1 t1Rest =>
-            have hRec := (ih t1.rule t1.retState [] (min lowW t1Rest.length) emp cap peakA).1
-            -- We popped `t1` from `tail1`, so `lowW' ≤ min lowW t1Rest.length ≤ t1Rest.length < (t1 :: t1Rest).length`!
-            -- Prove directly using a helper on `lowW` monotonicity:
-            have hLowDec : ∀ f r s stk lw e c pa r' s' stk' lw' e' c' pa',
-                stepByteTrack G maxDepth origSp f r s stk lw e c pa b = Sum.inl (some (r', s', stk', lw', e', c', pa')) ->
-                lw' ≤ lw ∧ pa ≤ pa' ∧ (e = true -> e' = true) ∧ (c = true -> c' = true) := by
-              intro f
-              induction f with
-              | zero => intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ h; simp [stepByteTrack] at h
-              | succ f'' ihf =>
-                intro r s stk lw e c pa r' s' stk' lw' e' c' pa' h
-                simp only [stepByteTrack] at h
-                cases hT2 : G.trans r s b with
-                | dead => rw [hT2] at h; cases h
-                | shift ns =>
-                  rw [hT2] at h; simp only [Sum.inl.injEq, Option.some.injEq, Prod.mk.injEq] at h
-                  rcases h with ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩; exact ⟨Nat.le_refl _, Nat.le_refl _, id, id⟩
-                | shiftPush target ret =>
-                  rw [hT2] at h
-                  by_cases hlt2 : stk.length < maxDepth
-                  · simp only [hlt2, ↓reduceIte, Sum.inl.injEq, Option.some.injEq, Prod.mk.injEq] at h
-                    rcases h with ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩; exact ⟨Nat.le_refl _, Nat.le_max_left _ _, id, id⟩
-                  · simp [hlt2] at h
-                | push target ret =>
-                  rw [hT2] at h
-                  by_cases hlt2 : stk.length < maxDepth
-                  · simp only [hlt2, ↓reduceIte] at h
-                    have hr := ihf target (G.startState target) (⟨r, ret⟩ :: stk) lw e c (max pa ((⟨r, ret⟩ :: stk).length - origSp))
-                                 r' s' stk' lw' e' c' pa' h
-                    exact ⟨hr.1, Nat.le_trans (Nat.le_max_left _ _) hr.2.1, hr.2.2.1, hr.2.2.2⟩
-                  · simp [hlt2] at h
-                | pop =>
-                  rw [hT2] at h
-                  cases stk with
-                  | nil => simp at h
-                  | cons fh ft =>
-                    have hr := ihf fh.rule fh.retState ft (min lw ft.length) e c pa r' s' stk' lw' e' c' pa' h
-                    exact ⟨Nat.le_trans hr.1 (Nat.min_le_left _ _), hr.2.1, hr.2.2.1, hr.2.2.2⟩
-            have hM := hLowDec f' t1.rule t1.retState t1Rest (min lowW t1Rest.length) emp cap peakA
-                         r' s' stk' lowW' emp' cap' peakA' hTr
-            refine ⟨Nat.le_trans hM.1 (Nat.min_le_left _ _), hM.2.1, hM.2.2.1, hM.2.2.2, ?_⟩
+            have hM := (stepByteTrack_mono G maxDepth origSp f' t1.rule t1.retState t1Rest (min lowW t1Rest.length)
+              emp cap peakA b).1 r' s' stk' lowW' emp' cap' peakA' hTr
+            refine .intro (Nat.le_trans hM.1 (Nat.min_le_left _ _))
+              (.intro hM.2.2.2 (.intro hM.2.1 (.intro hM.2.2.1 ?_)))
             intro hLow
             have hBad : lowW' ≤ t1Rest.length := Nat.le_trans hM.1 (Nat.min_le_right _ _)
             simp at hLow; omega
@@ -843,16 +829,14 @@ theorem stepByteTrack_prefix_inv (G : PdaGrammar) (maxDepth origSp fuel : Nat)
       cases hT : G.trans r s b with
       | dead =>
         rw [hT] at hTr
-        simp only [Sum.inr.injEq, Prod.mk.injEq] at hTr
-        rcases hTr with ⟨rfl, rfl, rfl, rfl⟩
+        cases hTr
         exact ⟨Nat.le_refl _, Nat.le_refl _, id, id, fun _ _ _ _ => by simp [stepByteFuel, hT]⟩
       | shift ns => rw [hT] at hTr; cases hTr
       | shiftPush target ret =>
         rw [hT] at hTr
         by_cases hlt : (p ++ tail1).length < maxDepth
         · simp only [hlt, ↓reduceIte] at hTr; cases hTr
-        · simp only [hlt, ↓reduceIte, Sum.inr.injEq, Prod.mk.injEq] at hTr
-          rcases hTr with ⟨rfl, rfl, rfl, rfl⟩
+        . simp only [hlt, reduceIte] at hTr; cases hTr
           exact ⟨Nat.le_refl _, Nat.le_refl _, id, fun _ => rfl, fun _ _ hCap _ => by cases hCap⟩
       | push target ret =>
         rw [hT] at hTr
@@ -871,8 +855,7 @@ theorem stepByteTrack_prefix_inv (G : PdaGrammar) (maxDepth origSp fuel : Nat)
             omega
           simp only [stepByteFuel, hT, hLen2, ↓reduceIte]
           exact hstep hLow hEmp hCap hRoom
-        · simp only [hlt, ↓reduceIte, Sum.inr.injEq, Prod.mk.injEq] at hTr
-          rcases hTr with ⟨rfl, rfl, rfl, rfl⟩
+        . simp only [hlt, reduceIte] at hTr; cases hTr
           exact ⟨Nat.le_refl _, Nat.le_refl _, id, fun _ => rfl, fun _ _ hCap _ => by cases hCap⟩
       | pop =>
         rw [hT] at hTr
@@ -891,58 +874,17 @@ theorem stepByteTrack_prefix_inv (G : PdaGrammar) (maxDepth origSp fuel : Nat)
           simp only [List.nil_append] at hTr ⊢
           cases tail1 with
           | nil =>
-            simp only [Sum.inr.injEq, Prod.mk.injEq] at hTr
-            rcases hTr with ⟨rfl, rfl, rfl, rfl⟩
+            cases hTr
             refine ⟨Nat.le_refl _, Nat.le_refl _, fun _ => rfl, id, ?_⟩
             intro _ hEmp _ _
             rcases hEmp with hF | rfl
             · cases hF
             · simp [stepByteFuel, hT]
           | cons t1 t1Rest =>
-            have hLowDec2 : ∀ f r s stk lw e c pa lw' e' c' pa',
-                stepByteTrack G maxDepth origSp f r s stk lw e c pa b = Sum.inr (lw', e', c', pa') ->
-                lw' ≤ lw ∧ pa ≤ pa' ∧ (e = true -> e' = true) ∧ (c = true -> c' = true) := by
-              intro f
-              induction f with
-              | zero =>
-                intro _ _ _ _ _ _ _ _ _ _ _ h
-                simp only [stepByteTrack, Sum.inr.injEq, Prod.mk.injEq] at h
-                rcases h with ⟨rfl, rfl, rfl, rfl⟩; exact ⟨Nat.le_refl _, Nat.le_refl _, id, id⟩
-              | succ f'' ihf =>
-                intro r s stk lw e c pa lw' e' c' pa' h
-                simp only [stepByteTrack] at h
-                cases hT2 : G.trans r s b with
-                | dead =>
-                  rw [hT2] at h; simp only [Sum.inr.injEq, Prod.mk.injEq] at h
-                  rcases h with ⟨rfl, rfl, rfl, rfl⟩; exact ⟨Nat.le_refl _, Nat.le_refl _, id, id⟩
-                | shift ns => rw [hT2] at h; cases h
-                | shiftPush target ret =>
-                  rw [hT2] at h
-                  by_cases hlt2 : stk.length < maxDepth
-                  · simp [hlt2] at h
-                  · simp only [hlt2, ↓reduceIte, Sum.inr.injEq, Prod.mk.injEq] at h
-                    rcases h with ⟨rfl, rfl, rfl, rfl⟩; exact ⟨Nat.le_refl _, Nat.le_refl _, id, fun _ => rfl⟩
-                | push target ret =>
-                  rw [hT2] at h
-                  by_cases hlt2 : stk.length < maxDepth
-                  · simp only [hlt2, ↓reduceIte] at h
-                    have hr := ihf target (G.startState target) (⟨r, ret⟩ :: stk) lw e c (max pa ((⟨r, ret⟩ :: stk).length - origSp))
-                                 lw' e' c' pa' h
-                    exact ⟨hr.1, Nat.le_trans (Nat.le_max_left _ _) hr.2.1, hr.2.2.1, hr.2.2.2⟩
-                  · simp only [hlt2, ↓reduceIte, Sum.inr.injEq, Prod.mk.injEq] at h
-                    rcases h with ⟨rfl, rfl, rfl, rfl⟩; exact ⟨Nat.le_refl _, Nat.le_refl _, id, fun _ => rfl⟩
-                | pop =>
-                  rw [hT2] at h
-                  cases stk with
-                  | nil =>
-                    simp only [Sum.inr.injEq, Prod.mk.injEq] at h
-                    rcases h with ⟨rfl, rfl, rfl, rfl⟩; exact ⟨Nat.le_refl _, Nat.le_refl _, fun _ => rfl, id⟩
-                  | cons fh ft =>
-                    have hr := ihf fh.rule fh.retState ft (min lw ft.length) e c pa lw' e' c' pa' h
-                    exact ⟨Nat.le_trans hr.1 (Nat.min_le_left _ _), hr.2.1, hr.2.2.1, hr.2.2.2⟩
-            have hM := hLowDec2 f' t1.rule t1.retState t1Rest (min lowW t1Rest.length) emp cap peakA
-                         lowW' emp' cap' peakA' hTr
-            refine ⟨Nat.le_trans hM.1 (Nat.min_le_left _ _), hM.2.1, hM.2.2.1, hM.2.2.2, ?_⟩
+            have hM := (stepByteTrack_mono G maxDepth origSp f' t1.rule t1.retState t1Rest (min lowW t1Rest.length)
+              emp cap peakA b).2 lowW' emp' cap' peakA' hTr
+            refine .intro (Nat.le_trans hM.1 (Nat.min_le_left _ _))
+              (.intro hM.2.2.2 (.intro hM.2.1 (.intro hM.2.2.1 ?_)))
             intro hLow
             have hBad : lowW' ≤ t1Rest.length := Nat.le_trans hM.1 (Nat.min_le_right _ _)
             simp at hLow; omega
@@ -965,62 +907,6 @@ private theorem stepByteTrack_no_none (G : PdaGrammar) (maxDepth origSp fuel : N
     · cases stk with
       | nil => cases h
       | cons fh ft => exact ih _ _ _ _ _ _ _ h
-
-private theorem stepByteTrack_mono (G : PdaGrammar) (maxDepth origSp fuel : Nat)
-    (r : RuleId) (s : StateId) (stk : List StackFrame) (lw : Nat) (e c : Bool) (pa : Nat) (b : Byte) :
-    (∀ r1 s1 stk1' lw1 e1 c1 pa1,
-      stepByteTrack G maxDepth origSp fuel r s stk lw e c pa b = Sum.inl (some (r1, s1, stk1', lw1, e1, c1, pa1)) ->
-      lw1 ≤ lw ∧ (e = true -> e1 = true) ∧ (c = true -> c1 = true) ∧ pa ≤ pa1) ∧
-    (∀ lw1 e1 c1 pa1,
-      stepByteTrack G maxDepth origSp fuel r s stk lw e c pa b = Sum.inr (lw1, e1, c1, pa1) ->
-      lw1 ≤ lw ∧ (e = true -> e1 = true) ∧ (c = true -> c1 = true) ∧ pa ≤ pa1) := by
-  induction fuel generalizing r s stk lw e c pa with
-  | zero =>
-    exact ⟨fun _ _ _ _ _ _ _ h0 => by simp [stepByteTrack] at h0,
-           fun _ _ _ _ h0 => by simp only [stepByteTrack, Sum.inr.injEq, Prod.mk.injEq] at h0; rcases h0 with ⟨rfl, rfl, rfl, rfl⟩; exact ⟨Nat.le_refl _, id, id, Nat.le_refl _⟩⟩
-  | succ f ih =>
-    constructor
-    · intro r1 s1 stk1' lw1 e1 c1 pa1 h0; simp only [stepByteTrack] at h0
-      cases hT : G.trans r s b <;> rw [hT] at h0 <;> simp only [] at h0
-      · cases h0
-      · simp only [Sum.inl.injEq, Option.some.injEq, Prod.mk.injEq] at h0
-        rcases h0 with ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩; exact ⟨Nat.le_refl _, id, id, Nat.le_refl _⟩
-      · by_cases hlt : stk.length < maxDepth
-        · simp only [hlt, ↓reduceIte] at h0
-          have hm := (ih _ _ _ _ _ _ _).1 _ _ _ _ _ _ _ h0
-          exact ⟨hm.1, hm.2.1, hm.2.2.1, Nat.le_trans (Nat.le_max_left _ _) hm.2.2.2⟩
-        · simp only [hlt, ↓reduceIte] at h0; cases h0
-      · by_cases hlt : stk.length < maxDepth
-        · simp only [hlt, ↓reduceIte, Sum.inl.injEq, Option.some.injEq, Prod.mk.injEq] at h0
-          rcases h0 with ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩; exact ⟨Nat.le_refl _, id, id, Nat.le_max_left _ _⟩
-        · simp only [hlt, ↓reduceIte] at h0; cases h0
-      · cases stk with
-        | nil => cases h0
-        | cons fh ft =>
-          have hm := (ih _ _ _ _ _ _ _).1 _ _ _ _ _ _ _ h0
-          exact ⟨Nat.le_trans hm.1 (Nat.min_le_left _ _), hm.2.1, hm.2.2.1, hm.2.2.2⟩
-    · intro lw1 e1 c1 pa1 h0; simp only [stepByteTrack] at h0
-      cases hT : G.trans r s b <;> rw [hT] at h0 <;> simp only [] at h0
-      · simp only [Sum.inr.injEq, Prod.mk.injEq] at h0
-        rcases h0 with ⟨rfl, rfl, rfl, rfl⟩; exact ⟨Nat.le_refl _, id, id, Nat.le_refl _⟩
-      · cases h0
-      · by_cases hlt : stk.length < maxDepth
-        · simp only [hlt, ↓reduceIte] at h0
-          have hm := (ih _ _ _ _ _ _ _).2 _ _ _ _ h0
-          exact ⟨hm.1, hm.2.1, hm.2.2.1, Nat.le_trans (Nat.le_max_left _ _) hm.2.2.2⟩
-        · simp only [hlt, ↓reduceIte, Sum.inr.injEq, Prod.mk.injEq] at h0
-          rcases h0 with ⟨rfl, rfl, rfl, rfl⟩; exact ⟨Nat.le_refl _, id, fun _ => rfl, Nat.le_refl _⟩
-      · by_cases hlt : stk.length < maxDepth
-        · simp only [hlt, ↓reduceIte] at h0; cases h0
-        · simp only [hlt, ↓reduceIte, Sum.inr.injEq, Prod.mk.injEq] at h0
-          rcases h0 with ⟨rfl, rfl, rfl, rfl⟩; exact ⟨Nat.le_refl _, id, fun _ => rfl, Nat.le_refl _⟩
-      · cases stk with
-        | nil =>
-          simp only [Sum.inr.injEq, Prod.mk.injEq] at h0
-          rcases h0 with ⟨rfl, rfl, rfl, rfl⟩; exact ⟨Nat.le_refl _, fun _ => rfl, id, Nat.le_refl _⟩
-        | cons fh ft =>
-          have hm := (ih _ _ _ _ _ _ _).2 _ _ _ _ h0
-          exact ⟨Nat.le_trans hm.1 (Nat.min_le_left _ _), hm.2.1, hm.2.2.1, hm.2.2.2⟩
 
 private theorem simBytesSummary_go_mono (G : PdaGrammar) (maxDepth origSp : Nat)
     (r : RuleId) (s : StateId) (stk : List StackFrame) (lw : Nat) (e c : Bool) (pa : Nat)
@@ -1177,15 +1063,13 @@ theorem simBytesSummary_emp_eq_len (G : PdaGrammar) (maxDepth : Nat)
       · intro r' s' cur' lw' e' c' pa' h; simp only [stepByteTrack] at h
         cases hT : G.trans r s b <;> rw [hT] at h <;> simp only [] at h
         · cases h
-        · simp only [Sum.inl.injEq, Option.some.injEq, Prod.mk.injEq] at h
-          rcases h with ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩; exact ⟨hlw, he⟩
+        . cases h; exact (.intro hlw he)
         · by_cases hlt : cur.length < maxDepth
           · simp only [hlt, ↓reduceIte] at h
             exact (ih _ _ (⟨r, _⟩ :: cur) lw e c _ b (by simp; omega) he).1 _ _ _ _ _ _ _ h
           · simp only [hlt, ↓reduceIte] at h; cases h
         · by_cases hlt : cur.length < maxDepth
-          · simp only [hlt, ↓reduceIte, Sum.inl.injEq, Option.some.injEq, Prod.mk.injEq] at h
-            rcases h with ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩; exact ⟨by simp; omega, he⟩
+          . simp only [hlt, reduceIte] at h; cases h; exact (.intro (by simp; omega) he)
           · simp only [hlt, ↓reduceIte] at h; cases h
         · cases cur with
           | nil => cases h
@@ -1300,8 +1184,7 @@ theorem delta_cache_insert_lookup_equiv (G : PdaGrammar) (V : Vocab) (maxDepth :
             simp [h3]
         simp only [List.filter_cons, hNotLeg, Bool.false_eq_true, ↓reduceIte]
         exact ih hRestNE acc kR eR cR pR hRec hHitK hHitTop hHitEmp hHitCap hHitRoom
-      · simp only [hBad, Bool.false_eq_true, ↓reduceIte, Prod.mk.injEq] at hInsert
-        rcases hInsert with ⟨rfl, rfl, rfl, rfl, rfl⟩
+      . simp only [hBad, Bool.false_eq_true, reduceIte] at hInsert; cases hInsert
         have hSmEmpLen := simBytesSummary_emp_eq_len G maxDepth r s stk1 (V.bytesOf t)
         generalize hSmDef : simBytesSummary G maxDepth r s stk1 (V.bytesOf t) = sm at hHitK hHitTop hHitEmp hHitCap hHitRoom hSmEmpLen ⊢
         have hKRLe : kR ≤ stk1.length := by

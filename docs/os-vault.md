@@ -1,4 +1,5 @@
-# AlienKey Credential Vault (`os_vault_*`)
+<a id="alienkey-credential-vault-os_vault_"></a>
+# AlienKey Credential Vault (`os.vault_*`)
 
 > **Related docs:** [AlienOS Guide](os.md) · [AlienOS Desktop](os-desktop.md) · [Cryptography](cryptography.md) · [Verification & Security](verification-and-security.md) · [Historical Design Specs](designs/os/alien-os-vault-v2-pq-design.md)
 
@@ -12,7 +13,7 @@ AlienKey (`vaultd` domain `18`, `alien-key` domain `19`, TCB consent overlays do
   - TOTP seeds are never revealed in plaintext via `VLT-OP-REVEAL` (returning only the current-step code).
 - **Container Formats (`AOSVLT1` / `AOSVLT2`) & Desktop Footprint:**
   - `AOSVLT2` separates pre-unlock hardware factor metadata (`v2_hdr_unwrapped`), core encrypted records, and post-unlock sync state (`v2_ext_ct`), authenticated atomically with a trailing `header_tag` and digest-bound A/B CAS persistence.
-  - Supports COSE-verified hardware `UV = 1` unlock (`lib/os_vault_hw_uv.aln`, tested via synthetic CTAP fixtures on desktop), emergency recovery kits (`AOSVLT-RK1`), and compact Wasm32 desktop bundles (`vaultd.wasm` `115.6 KiB` gz9, PQ variant `126.6 KiB` gz9, `alien_key.wasm` `6.1 KiB` gz9 per [`bench/alien_os/alienvault_results.json`](../bench/alien_os/alienvault_results.json)).
+  - Supports COSE-verified hardware `UV = 1` unlock (`lib/os/vault_hw_uv.aln`, tested via synthetic CTAP fixtures on desktop), emergency recovery kits (`AOSVLT-RK1`), and compact Wasm32 desktop bundles (`vaultd.wasm` `115.6 KiB` gz9, PQ variant `126.6 KiB` gz9, `alien_key.wasm` `6.1 KiB` gz9 per [`bench/alien_os/alienvault_results.json`](../bench/alien_os/alienvault_results.json)).
 - **Post-Quantum Hybrid Multi-Device Sync (`AOSVLTSYNC2`):**
   - Combines ephemeral `X25519` and FIPS 203 `ML-KEM-768` via dual-PRF HKDF + `AES-256-GCM-SIV` epoch wrapping, plus dual-signed `Ed25519 + ML-DSA-65` membership quorum finality.
   - Fresh v2.1 vaults start at `MIG-2` (`pq_enforced = 1`) from genesis; transitioning v2.0 vaults use a single-epoch classical-signed Step A bridge (`MIG-0 -> MIG-1`) before latching `pq_enforced = 1` (`MIG-2`) irreversibly.

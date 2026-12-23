@@ -135,6 +135,7 @@ static inline bool rt_dg_drain_active(void);
 #define RT_DIST_OP_GRAPH_COMMIT 22 /* C4: post-replay commit of a multi-group graph (rt_dist_graph_run) */
 #define RT_DGRAPH_MAX_COLLS (1u << 20)
 #define RT_DGRAPH_MAX_REPEAT 4096
+#define RT_DG_MAX_MARK_STRIDE 65536u
 #define RT_CU_EVENT_RECORD_EXTERNAL 1u
 #define RT_DG_COLL_PG_MASK 0x7fu
 #define RT_DG_COLL_SPARSE  0x80u /* coll_pg[i] flag: collective i is an unmarked sparse NCCL collective */
@@ -218,13 +219,15 @@ static void rt_dg_resolve(RtState *st) {
     const char *e = getenv("ALIEN_ML_DIST_GRAPH");
     g_dg.env = e && strcmp(e, "1") == 0;
     if (st->cu.dl_handle && !st->cu.is_mock) {
-        void *s = dlsym(st->cu.dl_handle, "cuEventRecordWithFlags");
-        if (s) memcpy(&g_dg.cuEventRecordWithFlags, &s, sizeof(s));
-        void *g = dlsym(st->cu.dl_handle, "cuStreamGetCaptureInfo_v2");
-        void *u = dlsym(st->cu.dl_handle, "cuStreamUpdateCaptureDependencies");
-        if (g && u) {
-            memcpy(&g_dg.cuStreamGetCaptureInfo_v2, &g, sizeof(g));
-            memcpy(&g_dg.cuStreamUpdateCaptureDependencies, &u, sizeof(u));
+        const RtDistDlSym syms[3] = {
+            { &g_dg.cuEventRecordWithFlags, "cuEventRecordWithFlags", NULL },
+            { &g_dg.cuStreamGetCaptureInfo_v2, "cuStreamGetCaptureInfo_v2", NULL },
+            { &g_dg.cuStreamUpdateCaptureDependencies, "cuStreamUpdateCaptureDependencies", NULL }
+        };
+        uint64_t m = rt_dist_dl_load(st->cu.dl_handle, syms, 3);
+        if ((m & 6ull) != 6ull) {
+            g_dg.cuStreamGetCaptureInfo_v2 = NULL;
+            g_dg.cuStreamUpdateCaptureDependencies = NULL;
         }
     }
 }
@@ -265,6 +268,49 @@ extern int64_t dg_as_prologue_check(int64_t flags, int64_t dg_pg, int64_t pg_id,
 extern int64_t dg_as_os_chan_tick(uint8_t *prog, int64_t pn, int64_t en, int64_t dn, int64_t now, int64_t lim_ms);
 extern int64_t dg_as_capture_mode(int64_t numel, int64_t os_nomark, int64_t mstride, int64_t cur_n);
 extern int64_t dg_as_wait_select_watch(uint8_t *st, int64_t stn, const uint8_t *tmo, int64_t tn);
+
+#ifndef ALIEN_ML_HAVE_W8C_DIST_LEAVES
+#error "ext/ml/rt_dist_graph.h requires -DALIEN_ML_HAVE_W8C_DIST_LEAVES and rt_w8c_dist_leaves_{a,b,c}.o"
+#endif
+
+typedef struct { int64_t pg_id, op, seq, numel, dtype, meta, rec_kind, multi_n, aux, close_gen, sparse_unmarked, sparse_lw; } W8cDgCommitIn;
+typedef struct { int64_t oe, os_exp, tail_live, pre_done, span_start, ci, ci_pg, cpg, async_err, timeout, tmo_cpg, os_tmo_ms; } W8cDgDiagIn;
+typedef struct { int64_t ecode_id, why_id, where_id, after_ms, multi; } W8cDgDiagOut;
+
+_Static_assert(sizeof(RtDistGraph) == 256 && offsetof(RtDistGraph, pg) == 0 && offsetof(RtDistGraph, gen) == 8 &&
+               offsetof(RtDistGraph, declared) == 16 && offsetof(RtDistGraph, n) == 20 &&
+               offsetof(RtDistGraph, hash) == 24 && offsetof(RtDistGraph, used) == 56 &&
+               offsetof(RtDistGraph, used_gen) == 64 && offsetof(RtDistGraph, try_pg) == 192 &&
+               offsetof(RtDistGraph, try_gen) == 200 && offsetof(RtDistGraph, one_sided) == 225 &&
+               offsetof(RtDistGraph, sparse_tail) == 228 && offsetof(RtDistGraph, sparse_any) == 229 &&
+               offsetof(RtDistGraph, has_replay_marks) == 230 && offsetof(RtDistGraph, sparse_tail_pg) == 232 &&
+               offsetof(RtDistGraph, sparse_tail_mask) == 236 && offsetof(RtDistGraph, sparse_lw) == 240 &&
+               sizeof(W8cDgCommitIn) == 96 && offsetof(W8cDgCommitIn, pg_id) == 0 && offsetof(W8cDgCommitIn, op) == 8 &&
+               offsetof(W8cDgCommitIn, seq) == 16 && offsetof(W8cDgCommitIn, numel) == 24 &&
+               offsetof(W8cDgCommitIn, dtype) == 32 && offsetof(W8cDgCommitIn, meta) == 40 &&
+               offsetof(W8cDgCommitIn, rec_kind) == 48 && offsetof(W8cDgCommitIn, multi_n) == 56 &&
+               offsetof(W8cDgCommitIn, aux) == 64 && offsetof(W8cDgCommitIn, close_gen) == 72 &&
+               offsetof(W8cDgCommitIn, sparse_unmarked) == 80 && offsetof(W8cDgCommitIn, sparse_lw) == 88 &&
+               sizeof(W8cDgDiagIn) == 96 && offsetof(W8cDgDiagIn, oe) == 0 && offsetof(W8cDgDiagIn, os_exp) == 8 &&
+               offsetof(W8cDgDiagIn, tail_live) == 16 && offsetof(W8cDgDiagIn, pre_done) == 24 &&
+               offsetof(W8cDgDiagIn, span_start) == 32 && offsetof(W8cDgDiagIn, ci) == 40 &&
+               offsetof(W8cDgDiagIn, ci_pg) == 48 && offsetof(W8cDgDiagIn, cpg) == 56 &&
+               offsetof(W8cDgDiagIn, async_err) == 64 && offsetof(W8cDgDiagIn, timeout) == 72 &&
+               offsetof(W8cDgDiagIn, tmo_cpg) == 80 && offsetof(W8cDgDiagIn, os_tmo_ms) == 88 &&
+               sizeof(W8cDgDiagOut) == 40 && offsetof(W8cDgDiagOut, ecode_id) == 0 &&
+               offsetof(W8cDgDiagOut, why_id) == 8 && offsetof(W8cDgDiagOut, where_id) == 16 &&
+               offsetof(W8cDgDiagOut, after_ms) == 24 && offsetof(W8cDgDiagOut, multi) == 32 &&
+               RT_DGRAPH_MAX_REPEAT == 4096 && RT_DG_MAX_MARK_STRIDE == 65536u && RT_DG_COLL_SPARSE == 0x80u &&
+               RT_DIST_OP_GRAPH_RUN == 20 && RT_DIST_OP_GRAPH_CAPTURE == 21 && RT_DIST_OP_GRAPH_COMMIT == 22,
+               "W8C dist_graph ABI layouts and constants must match rt_w8c_dist_leaves_c.aln");
+
+extern int64_t w8c_dg_parse_verb(const uint8_t *v, int64_t vn, const uint8_t *b, int64_t bn, const uint8_t *sp, int64_t spn, int64_t nt, uint8_t *out, int64_t on);
+extern int64_t w8c_dg_commit_state(uint8_t *dg, int64_t dgn, uint8_t *rec, int64_t rn, const uint8_t *in, int64_t inn);
+extern int64_t w8c_dg_check_used_live(const uint8_t *dg, int64_t dgn, const uint8_t *cg, int64_t cgn, int64_t masks);
+extern int64_t w8c_dg_wait_init(uint8_t *es, int64_t esn, uint8_t *op, int64_t opn, int64_t osm, const uint8_t *ot, int64_t otn, int64_t nw);
+extern int64_t w8c_dg_wait_async_step(uint8_t *es, int64_t esn, int64_t masks, int64_t now);
+extern int64_t w8c_dg_wait_diag_plan(const uint8_t *in, int64_t inn, int64_t amask, uint8_t *out, int64_t on);
+extern int64_t w8c_dg_abort_stuck_collect(uint8_t *dg, int64_t dgn, uint8_t *out, int64_t on);
 
 /* This rank's advertised opt-in for pg (RtFxHdr.graph_req): 1 iff opted in (verb or env) and the
  * driver can capture event-record nodes (the per-collective replay marks). */
@@ -352,24 +398,12 @@ static void rt_dist_graph_abort_pg_stuck(int pg_id, uint64_t gen) {
 
 static void rt_dist_graph_abort_stuck(int gid) {
     if (gid <= 0 || gid >= RT_MAX_CGRAPHS) return;
-    RtDistGraph *dg = &g_dgraph[gid];
-    if (dg->pg >= 0 && (dg->n > 0 || dg->declared)) {
-        rt_dist_graph_abort_pg_stuck(dg->pg, dg->gen);
+    int64_t pairs[18 * 2];
+    int64_t cnt = w8c_dg_abort_stuck_collect((uint8_t *)&g_dgraph[gid], (int64_t)sizeof(RtDistGraph),
+                                             (uint8_t *)pairs, (int64_t)sizeof(pairs));
+    for (int64_t i = 0; i < cnt; ++i) {
+        rt_dist_graph_abort_pg_stuck((int)pairs[2 * i], (uint64_t)pairs[2 * i + 1]);
     }
-    if (dg->try_pg >= 0) {
-        rt_dist_graph_abort_pg_stuck(dg->try_pg, dg->try_gen);
-    }
-    for (int g = 0; g < RT_MAX_DIST_GROUPS; ++g) {
-        if (dg->used & (1u << g)) {
-            rt_dist_graph_abort_pg_stuck(g, dg->used_gen[g]);
-        }
-    }
-    dg->pg = -1;
-    dg->try_pg = -1;
-    dg->declared = false;
-    dg->n = 0;
-    dg->used = 0;
-    dg->has_replay_marks = false;
 }
 
 /* C4 (review MEDIUM-2): true for a collective (or comm-lane) verb issued while an aborted capture's peers are still
@@ -399,6 +433,11 @@ static void rt_dist_graph_declare(int gid, int pg_id) {
  * next CGRAPH_END (no capture open) joins that verification poisoned. */
 static void rt_dist_graph_note_begin_fail(int pg_id) {
     if (pg_id >= 0 && pg_id < RT_MAX_DIST_GROUPS) rt_dg_set_pending(pg_id, g_dist_close_gen[pg_id]);
+}
+
+static void rt_dg_sleep_ns(long ns) {
+    struct timespec sl = { 0, ns };
+    nanosleep(&sl, NULL);
 }
 
 /* Destroys the graph's marks (after its exec is gone) and clears its record. */
@@ -445,26 +484,36 @@ static bool rt_dg_reserve_marks(RtDistGraph *dg) {
     return true;
 }
 
-/* Creates the two marks of the next collective (relaxed capture mode: event creation mid-capture). */
-static bool rt_dg_new_marks(RtState *st, RtDistGraph *dg, CUevent *pre, CUevent *post) {
-    if (!rt_dg_reserve_marks(dg)) return false;
+/* Creates n DISABLE_TIMING events in relaxed capture mode (safe mid-capture). */
+static bool rt_dg_create_events_relaxed(RtState *st, CUevent *evs, int n) {
+    if (!st->cu.cuEventCreate) return false;
     CUstreamCaptureMode mode = CU_STREAM_CAPTURE_MODE_RELAXED;
     bool relaxed = st->cu.cuThreadExchangeStreamCaptureMode &&
                    st->cu.cuThreadExchangeStreamCaptureMode(&mode) == CUDA_SUCCESS;
-    CUevent a = NULL, b = NULL;
-    bool ok = st->cu.cuEventCreate(&a, 2u /* DISABLE_TIMING */) == CUDA_SUCCESS && a &&
-              st->cu.cuEventCreate(&b, 2u) == CUDA_SUCCESS && b;
+    bool ok = true;
+    for (int i = 0; i < n; ++i) {
+        evs[i] = NULL;
+        if (ok && (st->cu.cuEventCreate(&evs[i], 2u /* DISABLE_TIMING */) != CUDA_SUCCESS || !evs[i])) ok = false;
+    }
     if (relaxed) (void)st->cu.cuThreadExchangeStreamCaptureMode(&mode);
     if (!ok) {
-        if (a) (void)st->cu.cuEventDestroy_v2(a);
-        if (b) (void)st->cu.cuEventDestroy_v2(b);
-        return false;
+        for (int i = 0; i < n; ++i) {
+            if (evs[i] && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(evs[i]);
+            evs[i] = NULL;
+        }
     }
-    dg->marks[dg->n_marks++] = a;
-    dg->marks[dg->n_marks++] = b;
+    return ok;
+}
+
+/* Creates the two marks of the next collective (relaxed capture mode: event creation mid-capture). */
+static bool rt_dg_new_marks(RtState *st, RtDistGraph *dg, CUevent *pre, CUevent *post) {
+    CUevent evs[2] = { NULL, NULL };
+    if (!rt_dg_reserve_marks(dg) || !rt_dg_create_events_relaxed(st, evs, 2)) return false;
+    dg->marks[dg->n_marks++] = evs[0];
+    dg->marks[dg->n_marks++] = evs[1];
     dg->has_replay_marks = true;
-    *pre = a;
-    *post = b;
+    *pre = evs[0];
+    *post = evs[1];
     dg->sparse_tail = false; /* every marked collective (all-reduce, gather / scatter / broadcast, multi) ends a sparse tail */
     dg->sparse_tail_mask = 0u;
     return true;
@@ -482,7 +531,6 @@ static bool rt_dg_new_marks(RtState *st, RtDistGraph *dg, CUevent *pre, CUevent 
  * instead of timeout; it also requires every stretch of N collectives plus the compute between them to finish within
  * the launch-wait bound, so the policy is refused (stride 1 kept) when ALIEN_ML_NCCL_LAUNCH_WAIT_MS is 0 or when
  * ALIEN_ML_DIST_ONESHOT_MARKS=1 forces full marks. Default stride 1 = the C3/C4 marks unchanged. */
-#define RT_DG_MAX_MARK_STRIDE 65536u
 static uint32_t g_dg_mark_stride[RT_MAX_DIST_GROUPS]; /* 0 = follow the env (default 1) */
 static uint64_t g_dg_mark_gen[RT_MAX_DIST_GROUPS];    /* g_dist_close_gen[pg] when the verb set it */
 
@@ -547,9 +595,10 @@ typedef struct {
     int32_t kind, n;    /* kind: rt_dg_enqueue_allreduce transport (0 = NCCL); n: multi tensor count */
     uint64_t aux;       /* multi: 64-bit FNV of the per-tensor sizes */
 } RtDgRec;
-_Static_assert(sizeof(RtDgRec) == 48 && offsetof(RtDgRec, seq) == 8 && offsetof(RtDgRec, numel) == 16 &&
-               offsetof(RtDgRec, dtype) == 24 && offsetof(RtDgRec, kind) == 32 && offsetof(RtDgRec, aux) == 40,
-               "RtDgRec layout must match DgRec");
+_Static_assert(sizeof(RtDgRec) == 48 && offsetof(RtDgRec, pg) == 0 && offsetof(RtDgRec, op) == 4 &&
+               offsetof(RtDgRec, seq) == 8 && offsetof(RtDgRec, numel) == 16 && offsetof(RtDgRec, dtype) == 24 &&
+               offsetof(RtDgRec, meta) == 28 && offsetof(RtDgRec, kind) == 32 && offsetof(RtDgRec, n) == 36 &&
+               offsetof(RtDgRec, aux) == 40, "RtDgRec layout must match DgRec");
 
 static int32_t rt_dg_rec_kind(const RtDistGraph *dg, int pg_id, int kind) {
     return (int32_t)dg_as_rec_kind((int64_t)dg->pg, (int64_t)pg_id, (int64_t)kind);
@@ -559,18 +608,27 @@ static int32_t rt_dg_rec_kind(const RtDistGraph *dg, int pg_id, int kind) {
 /* Stream being captured by the collective in flight (set by rt_dg_capture_prologue). */
 static CUstream g_dg_cap_s;
 
+/* Queries current capture dependencies on stream s (returns NULL on absence/failure). */
+static void *const *rt_dg_get_cap_deps(CUstream s, size_t *nd_out) {
+    *nd_out = 0;
+    if (!g_dg.cuStreamGetCaptureInfo_v2 || !s) return NULL;
+    int status = 0;
+    uint64_t id = 0;
+    void *graph = NULL, *const *deps = NULL;
+    if (g_dg.cuStreamGetCaptureInfo_v2(s, &status, &id, &graph, &deps, nd_out) != CUDA_SUCCESS || !deps) {
+        *nd_out = 0;
+        return NULL;
+    }
+    return deps;
+}
+
 /* Saves the capture dependencies right after a captured collective (the anchor of the final one-shot barrier). A failed
  * query only falls back to a barrier at the end of the graph (tail_ok = false). */
 static void rt_dg_save_tail(RtDistGraph *dg) {
     dg->tail_ok = false;
-    if (!g_dg.cuStreamGetCaptureInfo_v2 || !g_dg_cap_s) return;
-    int status = 0;
-    uint64_t id = 0;
-    void *graph = NULL;
-    void *const *deps = NULL;
     size_t nd = 0;
-    if (g_dg.cuStreamGetCaptureInfo_v2(g_dg_cap_s, &status, &id, &graph, &deps, &nd) != CUDA_SUCCESS || nd == 0 ||
-        nd > 64 || !deps) return;
+    void *const *deps = rt_dg_get_cap_deps(g_dg_cap_s, &nd);
+    if (!deps || nd == 0 || nd > 64) return;
     if (nd > dg->tail_cap || !dg->tail) {
         void **nt = (void **)realloc(dg->tail, nd * sizeof(void *));
         if (!nt) return;
@@ -582,21 +640,23 @@ static void rt_dg_save_tail(RtDistGraph *dg) {
     dg->tail_ok = true;
 }
 
-static void rt_dg_capture_commit(RtDistGraph *dg, int pg_id, const RtDgRec *rec) {
+static void rt_dg_capture_commit_ex(RtDistGraph *dg, int pg_id, const RtDgRec *rec, bool sparse_unmarked, int64_t lw_ms) {
     rt_dg_save_tail(dg);
-    if (rec->op == 2 || rec->op == 3 || rec->op == 4) dg->one_sided = true;
-    if (dg->pg < 0) {
-        dg->pg = pg_id;
-        dg->gen = g_dist_close_gen[pg_id];
-    }
-    if (!(dg->used & (1u << pg_id))) {
-        dg->used |= 1u << pg_id;
-        dg->used_gen[pg_id] = g_dist_close_gen[pg_id];
-    }
-    dg->coll_pg[dg->n] = (uint8_t)pg_id;
-    dg->hash = (uint64_t)dg_as_fold_rec((const uint8_t *)rec, (int64_t)sizeof(*rec), (int64_t)dg->hash);
-    dg->n++;
+    uint32_t idx = dg->n;
+    RtDgRec out_rec;
+    W8cDgCommitIn cin = {
+        pg_id, rec->op, rec->seq, rec->numel, rec->dtype, rec->meta, rec->kind, rec->n, (int64_t)rec->aux,
+        (int64_t)g_dist_close_gen[pg_id], sparse_unmarked ? 1 : 0, lw_ms
+    };
+    int64_t cpg = w8c_dg_commit_state((uint8_t *)dg, (int64_t)sizeof(*dg), (uint8_t *)&out_rec, (int64_t)sizeof(out_rec),
+                                      (const uint8_t *)&cin, (int64_t)sizeof(cin));
+    if (cpg >= 0) dg->coll_pg[idx] = (uint8_t)cpg;
+    dg->hash = (uint64_t)dg_as_fold_rec((const uint8_t *)&out_rec, (int64_t)sizeof(out_rec), (int64_t)dg->hash);
     g_dg.n_captured++;
+}
+
+static void rt_dg_capture_commit(RtDistGraph *dg, int pg_id, const RtDgRec *rec) {
+    rt_dg_capture_commit_ex(dg, pg_id, rec, false, 0);
 }
 
 #define RT_DG_FAIL(code, ...) do { strcpy(errcode, code); snprintf(errbuf, errsz, __VA_ARGS__); return false; } while (0)
@@ -620,11 +680,16 @@ static RtDistGroup *rt_dg_capture_prologue(RtState *st, int pg_id, const char *w
                      (g_dg.cuEventRecordWithFlags ? 16 : 0) | (dg->declared ? 32 : 0) |
                      ((dg->pg >= 0 && rt_dist_group_within(pg_id, dg->pg)) ? 64 : 0);
     int64_t prc = dg_as_prologue_check(pflags, (int64_t)dg->pg, (int64_t)pg_id, (int64_t)dg->n);
-    if (prc == -1) RT_DG_FAILN("ERR_INVALID_ARG", "dist operations cannot run during CUDA Graph capture (graph-captured collectives need an NCCL process group; pg %d is not)", pg_id);
-    if (prc == -2) RT_DG_FAILN("ERR_INVALID_ARG", "dist operations cannot run during CUDA Graph capture: graph collectives need the fast schedule exchange (ALIEN_ML_DIST_FAST_EXCHANGE=0 is set)");
-    if (prc == -3) RT_DG_FAILN("ERR_INVALID_ARG", "dist operations cannot run during CUDA Graph capture unless graph collectives are negotiated on pg %d (DIST_GRAPH_ENABLE %d 1 or ALIEN_ML_DIST_GRAPH=1 on every rank, then one eager verified collective on the group)", pg_id, pg_id);
-    if (prc == -4) RT_DG_FAILN("ERR_INVALID_ARG", "a CUDA Graph may capture collectives of one process group only (graph %d already captured pg %d); declare a group containing every captured group with CGRAPH_BEGIN <pg>", gid, dg->pg);
-    if (prc == -5) RT_DG_FAILN("ERR_INVALID_ARG", "graph-captured %s on pg %d refused: pg %d is not contained in the group %d declared by CGRAPH_BEGIN (a graph's declared group must contain every group it captures)", what, pg_id, pg_id, dg->pg);
+    if (prc >= -5 && prc <= -1) {
+        static const char *const perrs[5] = {
+            "dist operations cannot run during CUDA Graph capture (needs an NCCL process group)",
+            "dist operations cannot run during CUDA Graph capture (ALIEN_ML_DIST_FAST_EXCHANGE=0)",
+            "dist operations cannot run during CUDA Graph capture unless graph collectives are negotiated on pg",
+            "a CUDA Graph may capture collectives of one process group only; declare a containing group with CGRAPH_BEGIN <pg>",
+            "graph-captured collective refused: pg is not contained in the group declared by CGRAPH_BEGIN"
+        };
+        RT_DG_FAILN("ERR_INVALID_ARG", "%s (%s on pg %d, graph %d)", perrs[-prc - 1], what, pg_id, gid);
+    }
     if (dg->pg < 0) {
         dg->try_pg = pg_id;
         dg->try_gen = g_dist_close_gen[pg_id];
@@ -676,10 +741,6 @@ static RtSlot *rt_dg_capture_in(RtState *st, uint64_t in_h, ncclDataType_t *ndt,
     return in;
 }
 
-static int rt_dg_parse_redop(const char *op_str, bool allow_max) {
-    return op_str ? (int)dg_as_parse_redop((const uint8_t *)op_str, (int64_t)strlen(op_str), allow_max ? 1 : 0) : -1;
-}
-
 /* Enqueues the NCCL op of one captured collective between its two marks (op: 2 allgather, 3 reducescatter,
  * 4 broadcast; count = NCCL count). Returns false on any enqueue failure (nothing ran: capture only). */
 static bool rt_dg_enqueue_marked(RtState *st, RtDistGraph *dg, RtDistGroup *pg, int op, const void *sb, void *rb,
@@ -715,28 +776,13 @@ static bool rt_dg_capture_allreduce_core(RtState *st, RtDistGraph *dg, RtDistGro
     const uint32_t mstride = os_nomark ? 1u : rt_dg_mark_stride(pg_id);
     const int64_t cap_mode = dg_as_capture_mode(numel, os_nomark ? 1 : 0, (int64_t)mstride, (int64_t)dg->n);
     bool sparse_unmarked = false;
-    if (cap_mode == 0) {
-        if (!rt_dg_null_marks(dg)) {
-            RT_DG_FAIL("ERR_OOM", "could not grow the replay mark table of a graph-captured collective");
-        }
+    if (cap_mode == 0 || cap_mode == 1) {
+        /* cap_mode 0 = one-shot (self-bounded); cap_mode 1 = sparse marks (bounded by next mark / sparse tail). */
+        if (!rt_dg_null_marks(dg)) RT_DG_FAIL("ERR_OOM", "could not grow the replay mark table of a graph-captured collective");
         kind = rt_dg_enqueue_allreduce(st, pg, (const void *)(uintptr_t)in_p, (void *)(uintptr_t)out_p,
                                        (size_t)numel, ndt, (int)dtype, red_op, s);
-        if (kind != 1 && kind != 2) kind = -1; /* unmarked must be one-/two-shot (self-bounded), never unclocked NCCL */
-    } else if (cap_mode == 1) {
-        /* Sparse marks: bounded by the next marked collective or by the sparse tail rule (see above). */
-        if (!rt_dg_null_marks(dg)) {
-            RT_DG_FAIL("ERR_OOM", "could not grow the replay mark table of a graph-captured collective");
-        }
-        kind = rt_dg_enqueue_allreduce(st, pg, (const void *)(uintptr_t)in_p, (void *)(uintptr_t)out_p,
-                                       (size_t)numel, ndt, (int)dtype, red_op, s);
-        if (kind == 0) {
-            if (!dg->sparse_any) dg->sparse_lw = rt_nccl_launch_wait_ms(); /* > 0: rt_dg_mark_stride refuses otherwise */
-            dg->sparse_any = true;
-            dg->sparse_tail = true;
-            dg->sparse_tail_pg = pg_id;
-            dg->sparse_tail_mask |= (1u << pg_id);
-            sparse_unmarked = true;
-        }
+        if (cap_mode == 0 && kind != 1 && kind != 2) kind = -1; /* unmarked must be one-/two-shot, never unclocked NCCL */
+        if (cap_mode == 1 && kind == 0) sparse_unmarked = true;
     } else {
         if (!rt_dg_new_marks(st, dg, &pre, &post)) {
             RT_DG_FAIL("ERR_OOM", "could not create the replay marks of a graph-captured collective");
@@ -752,38 +798,72 @@ static bool rt_dg_capture_allreduce_core(RtState *st, RtDistGraph *dg, RtDistGro
         RT_DG_FAIL("ERR_DIST_NCCL", "enqueueing the all-reduce (%s) into the CUDA Graph capture failed",
                    os_nomark ? "one-shot" : "NCCL");
     }
-    RtDgRec rec;
-    memset(&rec, 0, sizeof(rec));
-    rec.pg = pg_id; rec.op = 1; rec.seq = seq_num; rec.numel = numel; rec.dtype = (int32_t)dtype;
-    rec.meta = red_op; rec.kind = rt_dg_rec_kind(dg, pg_id, kind);
-    if (kind == 2 && st->cu.ts_cap) rec.aux = st->cu.ts_cap; /* W7 R2: a narrowed two-shot grid is part of the schedule */
-    rt_dg_capture_commit(dg, pg_id, &rec);
-    if (sparse_unmarked) dg->coll_pg[dg->n - 1u] |= RT_DG_COLL_SPARSE;
+    /* W7 R2: a narrowed two-shot grid is part of the schedule; sparse_lw > 0 when sparse_unmarked. */
+    RtDgRec rec = {
+        pg_id, 1, seq_num, numel, (int32_t)dtype, red_op, rt_dg_rec_kind(dg, pg_id, kind), 0,
+        (kind == 2 && st->cu.ts_cap) ? st->cu.ts_cap : 0u
+    };
+    rt_dg_capture_commit_ex(dg, pg_id, &rec, sparse_unmarked, sparse_unmarked ? rt_nccl_launch_wait_ms() : 0);
     return true;
 }
 
-/* DIST_ALLREDUCE during capture (see the header comment). */
+/* Unified slot capture path for DIST_ALLREDUCE (1), DIST_ALLGATHER (2), DIST_REDUCESCATTER (3), DIST_BROADCAST (4). */
+static bool rt_dg_capture_slot_op(RtState *st, int op, int pg_id, int64_t seq_num, const char *op_str,
+                                  int src_rank, uint64_t in_h, uint64_t into_h, uint64_t *out_h,
+                                  char *errcode, char *errbuf, size_t errsz) {
+    static const char *const whats[4] = { "DIST_ALLREDUCE", "DIST_ALLGATHER", "DIST_REDUCESCATTER", "DIST_BROADCAST" };
+    const char *what = whats[op - 1];
+    RtDistGraph *dg = NULL;
+    RtDistGroup *pg = rt_dg_capture_prologue(st, pg_id, what, &dg, errcode, errbuf, errsz);
+    if (!pg) return false;
+    int meta = 0;
+    if (op == 1 || op == 3) {
+        meta = op_str ? (int)dg_as_parse_redop((const uint8_t *)op_str, (int64_t)strlen(op_str), 1) : -1;
+        if (meta < 0) RT_DG_FAIL("ERR_INVALID_ARG", "unsupported %s op: %s", what, op_str);
+    } else if (op == 4) {
+        if (src_rank < 0 || src_rank >= pg->world_size) RT_DG_FAIL("ERR_INVALID_ARG", "invalid src_rank %d", src_rank);
+        meta = src_rank;
+    }
+    ncclDataType_t ndt = ncclFloat32;
+    RtSlot *in = rt_dg_capture_in(st, in_h, &ndt, what, errcode, errbuf, errsz);
+    if (!in) return false;
+    int64_t want = in->numel, count = in->numel;
+    if (op == 2) {
+        want = dg_as_allgather_total(in->numel, (int64_t)pg->world_size);
+        if (want < 0) RT_DG_FAIL("ERR_INVALID_ARG", "allgather output size overflow");
+    } else if (op == 3) {
+        want = dg_as_reducescatter_chunk(in->numel, (int64_t)pg->world_size);
+        if (want < 0) {
+            RT_DG_FAIL("ERR_INVALID_ARG", "an uneven DIST_REDUCESCATTER (numel %" PRId64 " %% world_size %d != 0: floor shards "
+                       "via grouped ncclReduce) cannot be captured into a CUDA Graph; pad the input", in->numel, pg->world_size);
+        }
+        count = want;
+    }
+    int out_slot = -1;
+    RtSlot *out = rt_dg_capture_out(st, in_h, &in, into_h, want, out_h, &out_slot, what, errcode, errbuf, errsz);
+    if (!out) return false;
+    if (op == 1) {
+        if (!rt_dg_capture_allreduce_core(st, dg, pg, pg_id, seq_num, meta, in->dev_ptr, out->dev_ptr,
+                                          in->numel, in->dtype, ndt, errcode, errbuf, errsz)) {
+            rt_free_slot_idx(st, out_slot);
+            return false;
+        }
+        return true;
+    }
+    if (!rt_dg_enqueue_marked(st, dg, pg, op, (const void *)(uintptr_t)in->dev_ptr, (void *)(uintptr_t)out->dev_ptr,
+                              (size_t)count, ndt, op == 3 ? meta : 0, op == 4 ? meta : 0)) {
+        rt_free_slot_idx(st, out_slot);
+        RT_DG_FAIL("ERR_DIST_NCCL", "enqueueing the NCCL %s into the CUDA Graph capture failed", what);
+    }
+    RtDgRec rec = { pg_id, op, seq_num, in->numel, (int32_t)in->dtype, meta, 0, 0, 0 };
+    rt_dg_capture_commit(dg, pg_id, &rec);
+    return true;
+}
+
 static bool rt_dist_graph_capture_allreduce(RtState *st, int pg_id, int64_t seq_num, const char *op_str,
                                             uint64_t in_h, uint64_t into_h, uint64_t *out_h,
                                             char *errcode, char *errbuf, size_t errsz) {
-    RtDistGraph *dg = NULL;
-    RtDistGroup *pg = rt_dg_capture_prologue(st, pg_id, "DIST_ALLREDUCE", &dg, errcode, errbuf, errsz);
-    if (!pg) return false;
-    int red_op = rt_dg_parse_redop(op_str, true);
-    if (red_op < 0) RT_DG_FAIL("ERR_INVALID_ARG", "unsupported allreduce op: %s", op_str);
-    ncclDataType_t ndt = ncclFloat32;
-    RtSlot *in = rt_dg_capture_in(st, in_h, &ndt, "DIST_ALLREDUCE", errcode, errbuf, errsz);
-    if (!in) return false;
-    int out_slot = -1;
-    RtSlot *out = rt_dg_capture_out(st, in_h, &in, into_h, in->numel, out_h, &out_slot, "DIST_ALLREDUCE",
-                                    errcode, errbuf, errsz);
-    if (!out) return false;
-    if (!rt_dg_capture_allreduce_core(st, dg, pg, pg_id, seq_num, red_op, in->dev_ptr, out->dev_ptr, in->numel,
-                                      in->dtype, ndt, errcode, errbuf, errsz)) {
-        rt_free_slot_idx(st, out_slot);
-        return false;
-    }
-    return true;
+    return rt_dg_capture_slot_op(st, 1, pg_id, seq_num, op_str, 0, in_h, into_h, out_h, errcode, errbuf, errsz);
 }
 
 /* persist-dist C5: pointer-level capture entry points for engines that own raw device buffers instead of slots
@@ -797,9 +877,9 @@ static bool rt_dist_graph_capture_allreduce_ptr(RtState *st, int pg_id, int64_t 
                                                 CUdeviceptr out_p, int64_t numel, RtDtype dtype,
                                                 char *errcode, char *errbuf, size_t errsz) {
     RtDistGraph *dg = NULL;
+    ncclDataType_t ndt = ncclFloat32;
     RtDistGroup *pg = rt_dg_capture_prologue(st, pg_id, "DIST_ALLREDUCE", &dg, errcode, errbuf, errsz);
     if (!pg) return false;
-    ncclDataType_t ndt = ncclFloat32;
     if (red_op < 0 || red_op > 2 || numel < 0 || !in_p || !out_p || !rt_dtype_to_nccl(dtype, &ndt)) {
         RT_DG_FAIL("ERR_INVALID_ARG", "graph-captured all-reduce needs device buffers, an NCCL dtype and sum / mean / max");
     }
@@ -812,9 +892,9 @@ static bool rt_dist_graph_capture_allgather_ptr(RtState *st, int pg_id, int64_t 
                                                 CUdeviceptr out_p, int64_t numel, RtDtype dtype,
                                                 char *errcode, char *errbuf, size_t errsz) {
     RtDistGraph *dg = NULL;
+    ncclDataType_t ndt = ncclFloat32;
     RtDistGroup *pg = rt_dg_capture_prologue(st, pg_id, "DIST_ALLGATHER", &dg, errcode, errbuf, errsz);
     if (!pg) return false;
-    ncclDataType_t ndt = ncclFloat32;
     if (numel < 0 || !in_p || !out_p || !rt_dtype_to_nccl(dtype, &ndt)) {
         RT_DG_FAIL("ERR_INVALID_ARG", "graph-captured all-gather needs device buffers and an NCCL dtype");
     }
@@ -822,101 +902,24 @@ static bool rt_dist_graph_capture_allgather_ptr(RtState *st, int pg_id, int64_t 
                               (size_t)numel, ndt, 0, 0)) {
         RT_DG_FAIL("ERR_DIST_NCCL", "enqueueing the NCCL all-gather into the CUDA Graph capture failed");
     }
-    RtDgRec rec;
-    memset(&rec, 0, sizeof(rec));
-    rec.pg = pg_id; rec.op = 2; rec.seq = seq_num; rec.numel = numel; rec.dtype = (int32_t)dtype;
+    RtDgRec rec = { pg_id, 2, seq_num, numel, (int32_t)dtype, 0, 0, 0, 0 };
     rt_dg_capture_commit(dg, pg_id, &rec);
     return true;
 }
 
-/* DIST_ALLGATHER during capture (C4): equal counts, out = W x in.numel (given or allocated). */
 static bool rt_dist_graph_capture_allgather(RtState *st, int pg_id, int64_t seq_num, uint64_t in_h, uint64_t into_h,
                                             uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
-    RtDistGraph *dg = NULL;
-    RtDistGroup *pg = rt_dg_capture_prologue(st, pg_id, "DIST_ALLGATHER", &dg, errcode, errbuf, errsz);
-    if (!pg) return false;
-    ncclDataType_t ndt = ncclFloat32;
-    RtSlot *in = rt_dg_capture_in(st, in_h, &ndt, "DIST_ALLGATHER", errcode, errbuf, errsz);
-    if (!in) return false;
-    int64_t total = dg_as_allgather_total(in->numel, (int64_t)pg->world_size);
-    if (total < 0) {
-        RT_DG_FAIL("ERR_INVALID_ARG", "allgather output size overflow");
-    }
-    int out_slot = -1;
-    RtSlot *out = rt_dg_capture_out(st, in_h, &in, into_h, total, out_h, &out_slot,
-                                    "DIST_ALLGATHER (equal counts: world_size x input numel)", errcode, errbuf, errsz);
-    if (!out) return false;
-    if (!rt_dg_enqueue_marked(st, dg, pg, 2, (const void *)(uintptr_t)in->dev_ptr, (void *)(uintptr_t)out->dev_ptr,
-                              (size_t)in->numel, ndt, 0, 0)) {
-        rt_free_slot_idx(st, out_slot);
-        RT_DG_FAIL("ERR_DIST_NCCL", "enqueueing the NCCL all-gather into the CUDA Graph capture failed");
-    }
-    RtDgRec rec;
-    memset(&rec, 0, sizeof(rec));
-    rec.pg = pg_id; rec.op = 2; rec.seq = seq_num; rec.numel = in->numel; rec.dtype = (int32_t)in->dtype;
-    rt_dg_capture_commit(dg, pg_id, &rec);
-    return true;
+    return rt_dg_capture_slot_op(st, 2, pg_id, seq_num, NULL, 0, in_h, into_h, out_h, errcode, errbuf, errsz);
 }
 
-/* DIST_BROADCAST during capture (C4): in place (out = in), into out, or allocated; the root is in the record. */
 static bool rt_dist_graph_capture_broadcast(RtState *st, int pg_id, int64_t seq_num, int src_rank, uint64_t in_h,
                                             uint64_t into_h, uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
-    RtDistGraph *dg = NULL;
-    RtDistGroup *pg = rt_dg_capture_prologue(st, pg_id, "DIST_BROADCAST", &dg, errcode, errbuf, errsz);
-    if (!pg) return false;
-    if (src_rank < 0 || src_rank >= pg->world_size) RT_DG_FAIL("ERR_INVALID_ARG", "invalid src_rank %d", src_rank);
-    ncclDataType_t ndt = ncclFloat32;
-    RtSlot *in = rt_dg_capture_in(st, in_h, &ndt, "DIST_BROADCAST", errcode, errbuf, errsz);
-    if (!in) return false;
-    int out_slot = -1;
-    RtSlot *out = rt_dg_capture_out(st, in_h, &in, into_h, in->numel, out_h, &out_slot, "DIST_BROADCAST",
-                                    errcode, errbuf, errsz);
-    if (!out) return false;
-    if (!rt_dg_enqueue_marked(st, dg, pg, 4, (const void *)(uintptr_t)in->dev_ptr, (void *)(uintptr_t)out->dev_ptr,
-                              (size_t)in->numel, ndt, 0, src_rank)) {
-        rt_free_slot_idx(st, out_slot);
-        RT_DG_FAIL("ERR_DIST_NCCL", "enqueueing the NCCL broadcast into the CUDA Graph capture failed");
-    }
-    RtDgRec rec;
-    memset(&rec, 0, sizeof(rec));
-    rec.pg = pg_id; rec.op = 4; rec.seq = seq_num; rec.numel = in->numel; rec.dtype = (int32_t)in->dtype;
-    rec.meta = src_rank;
-    rt_dg_capture_commit(dg, pg_id, &rec);
-    return true;
+    return rt_dg_capture_slot_op(st, 4, pg_id, seq_num, NULL, src_rank, in_h, into_h, out_h, errcode, errbuf, errsz);
 }
 
-/* DIST_REDUCESCATTER during capture (C4): sum / mean / max, numel % W == 0, out = numel / W (given or allocated). */
 static bool rt_dist_graph_capture_reducescatter(RtState *st, int pg_id, int64_t seq_num, const char *op_str, uint64_t in_h,
                                                 uint64_t into_h, uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
-    RtDistGraph *dg = NULL;
-    RtDistGroup *pg = rt_dg_capture_prologue(st, pg_id, "DIST_REDUCESCATTER", &dg, errcode, errbuf, errsz);
-    if (!pg) return false;
-    int red_op = rt_dg_parse_redop(op_str, true);
-    if (red_op < 0) RT_DG_FAIL("ERR_INVALID_ARG", "unsupported reducescatter op: %s", op_str);
-    ncclDataType_t ndt = ncclFloat32;
-    RtSlot *in = rt_dg_capture_in(st, in_h, &ndt, "DIST_REDUCESCATTER", errcode, errbuf, errsz);
-    if (!in) return false;
-    int W = pg->world_size;
-    int64_t chunk = dg_as_reducescatter_chunk(in->numel, (int64_t)W);
-    if (chunk < 0) {
-        RT_DG_FAIL("ERR_INVALID_ARG", "an uneven DIST_REDUCESCATTER (numel %" PRId64 " %% world_size %d != 0: floor shards "
-                   "via grouped ncclReduce) cannot be captured into a CUDA Graph; pad the input", in->numel, W);
-    }
-    int out_slot = -1;
-    RtSlot *out = rt_dg_capture_out(st, in_h, &in, into_h, chunk, out_h, &out_slot,
-                                    "DIST_REDUCESCATTER (numel / world_size)", errcode, errbuf, errsz);
-    if (!out) return false;
-    if (!rt_dg_enqueue_marked(st, dg, pg, 3, (const void *)(uintptr_t)in->dev_ptr, (void *)(uintptr_t)out->dev_ptr,
-                              (size_t)chunk, ndt, red_op, 0)) {
-        rt_free_slot_idx(st, out_slot);
-        RT_DG_FAIL("ERR_DIST_NCCL", "enqueueing the NCCL reduce-scatter into the CUDA Graph capture failed");
-    }
-    RtDgRec rec;
-    memset(&rec, 0, sizeof(rec));
-    rec.pg = pg_id; rec.op = 3; rec.seq = seq_num; rec.numel = in->numel; rec.dtype = (int32_t)in->dtype;
-    rec.meta = red_op;
-    rt_dg_capture_commit(dg, pg_id, &rec);
-    return true;
+    return rt_dg_capture_slot_op(st, 3, pg_id, seq_num, op_str, 0, in_h, into_h, out_h, errcode, errbuf, errsz);
 }
 
 /* Resolves the live verification group of a graph, or fails locally (destroyed / re-created / aborted). */
@@ -925,30 +928,44 @@ static RtDistGroup *rt_dg_group(int gid, char *errcode, char *errbuf, size_t err
     if (dg->pg < 0 || dg->pg >= RT_MAX_DIST_GROUPS) return NULL;
     RtDistGroup *pg = &g_dist_groups[dg->pg];
     if (!pg->active || g_dist_close_gen[dg->pg] != dg->gen) {
-        strcpy(errcode, "ERR_DIST_GROUP_ABORTED");
-        snprintf(errbuf, errsz, "CUDA Graph %d captured collectives of process group %d, which was destroyed since; "
-                 "CGRAPH_FREE it and re-capture", gid, dg->pg);
+        rt_op_errf(errcode, errbuf, errsz, "ERR_DIST_GROUP_ABORTED",
+                   "CUDA Graph %d captured collectives of process group %d, which was destroyed since; CGRAPH_FREE it and re-capture",
+                   gid, dg->pg);
         return NULL;
     }
-    if (pg->aborted || !pg->nccl_comm) { rt_op_errf(errcode, errbuf, errsz, "ERR_DIST_GROUP_ABORTED", "CUDA Graph %d: process group %d is aborted", gid, dg->pg); return NULL; }
+    if (pg->aborted || !pg->nccl_comm) {
+        rt_op_errf(errcode, errbuf, errsz, "ERR_DIST_GROUP_ABORTED", "CUDA Graph %d: process group %d is aborted", gid, dg->pg);
+        return NULL;
+    }
     return pg;
+}
+
+static bool rt_dg_preflight_exchange(RtState *st, RtDistGroup *pg, int op, uint64_t hash, int64_t extra,
+                                     uint32_t n_colls, bool local_ok, char *ec, char *eb, size_t ebsz) {
+    DistPreflight rec = {
+        pg->pg_id, local_ok ? op : -1, pg->graph_seq,
+        (hash || extra) ? (int64_t)rt_dg_hash63(hash, extra) : 0, -1, (int32_t)n_colls
+    };
+    return dist_nccl_preflight(st, pg, &rec, true, NULL, ec, eb, ebsz);
 }
 
 /* C4: every OTHER group with captured collectives is still the live group the graph captured. */
 static bool rt_dg_used_live(int gid, char *errcode, char *errbuf, size_t errsz) {
     const RtDistGraph *dg = &g_dgraph[gid];
+    int64_t act_m = 0, ab_m = 0, cm_m = 0;
     for (int g = 0; g < RT_MAX_DIST_GROUPS; ++g) {
-        if (!(dg->used & (1u << g)) || g == dg->pg) continue;
-        const RtDistGroup *G = &g_dist_groups[g];
-        if (!G->active || g_dist_close_gen[g] != dg->used_gen[g] || G->aborted || !G->nccl_comm) {
-            strcpy(errcode, "ERR_DIST_GROUP_ABORTED");
-            snprintf(errbuf, errsz, "CUDA Graph %d captured collectives of process group %d, which is %s since; "
-                     "CGRAPH_FREE it and re-capture", gid, g, (!G->active || g_dist_close_gen[g] != dg->used_gen[g])
-                                                             ? "destroyed" : "aborted");
-            return false;
-        }
+        if (g_dist_groups[g].active) act_m |= (INT64_C(1) << g);
+        if (g_dist_groups[g].aborted) ab_m |= (INT64_C(1) << g);
+        if (g_dist_groups[g].nccl_comm) cm_m |= (INT64_C(1) << g);
     }
-    return true;
+    int64_t rc = w8c_dg_check_used_live((const uint8_t *)dg, (int64_t)sizeof(*dg),
+                                        (const uint8_t *)g_dist_close_gen, (int64_t)sizeof(g_dist_close_gen),
+                                        act_m | (ab_m << 16) | (cm_m << 32));
+    if (rc < 0) return true;
+    int g = (int)(rc & 0xff);
+    return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_GROUP_ABORTED",
+                        "CUDA Graph %d captured collectives of process group %d, which is %s since; "
+                        "CGRAPH_FREE it and re-capture", gid, g, (rc >> 8) ? "destroyed" : "aborted");
 }
 
 /* CGRAPH_END hook: verifies a graph with collectives (or a declared group) across its verification group. local_ok =
@@ -961,25 +978,19 @@ static bool rt_dist_graph_end_verify(RtState *st, int gid, bool local_ok, char *
     char gc[64] = {0}, gb[256] = {0};
     RtDistGroup *pg = rt_dg_group(gid, gc, gb, sizeof(gb));
     if (!pg) {
-        if (local_ok) {
-            strcpy(errcode, gc);
-            snprintf(errbuf, errsz, "%s", gb);
-        }
+        if (local_ok) rt_op_errf(errcode, errbuf, errsz, gc, "%s", gb);
         return false;
     }
     if (local_ok && !rt_dg_used_live(gid, errcode, errbuf, errsz)) local_ok = false; /* joins poisoned below */
-    DistPreflight rec = { dg->pg, local_ok ? RT_DIST_OP_GRAPH_CAPTURE : -1, pg->graph_seq,
-                          (int64_t)rt_dg_hash63(dg->hash, 0), -1, (int32_t)dg->n };
     char ec[64] = {0}, eb[256] = {0};
-    bool ok = dist_nccl_preflight(st, pg, &rec, true, NULL, ec, eb, sizeof(eb));
+    bool ok = rt_dg_preflight_exchange(st, pg, RT_DIST_OP_GRAPH_CAPTURE, dg->hash, 0, dg->n, local_ok, ec, eb, sizeof(eb));
     if (!local_ok) return false;
     if (!ok) {
-        strcpy(errcode, ec[0] ? ec : "ERR_INTERNAL");
-        snprintf(errbuf, errsz, "CGRAPH_END capture verification (%u collectives, verified on pg %d): %s%s", dg->n, dg->pg, eb,
-                 strcmp(errcode, "ERR_DIST_SCHEDULE_MISMATCH") == 0
-                     ? " (the ranks captured different collectives: count, order, group, root, op, dtype or size; a captured "
-                       "all-gather needs equal counts)" : "");
-        return false;
+        const char *code = ec[0] ? ec : "ERR_INTERNAL";
+        return rt_dist_errf(errcode, errbuf, errsz, code,
+                            "CGRAPH_END capture verification (%u collectives, verified on pg %d): %s%s", dg->n, dg->pg, eb,
+                            strcmp(code, "ERR_DIST_SCHEDULE_MISMATCH") == 0
+                                ? " (ranks captured different collectives: count, order, group, root, op, dtype or size)" : "");
     }
     pg->graph_seq++;
     return true;
@@ -995,18 +1006,16 @@ static void rt_dist_graph_join_pending(RtState *st, char *errbuf, size_t errsz) 
     RtDistGraphPending pd = g_dg_pending;
     g_dg_pending.on = false;
     const char *rt_env = getenv("ALIEN_ML_DIST_REJECT_TOGETHER");
-    if (!st || st->poisoned || (rt_env && strcmp(rt_env, "0") == 0)) return;
-    if (pd.pg < 0 || pd.pg >= RT_MAX_DIST_GROUPS) return;
+    if (!st || st->poisoned || (rt_env && strcmp(rt_env, "0") == 0) || pd.pg < 0 || pd.pg >= RT_MAX_DIST_GROUPS) return;
     RtDistGroup *pg = &g_dist_groups[pd.pg];
     if (!pg->active || pg->aborted || !pg->nccl_comm || g_dist_close_gen[pd.pg] != pd.gen) return;
-    DistPreflight rec = { pd.pg, -1, pg->graph_seq, 0, -1, 0 };
     char ec[64] = {0}, eb[256] = {0};
-    (void)dist_nccl_preflight(st, pg, &rec, true, NULL, ec, eb, sizeof(eb));
+    (void)rt_dg_preflight_exchange(st, pg, -1, 0, 0, 0, false, ec, eb, sizeof(eb));
     if (errbuf && errsz > 0) {
         size_t used = strlen(errbuf);
         if (used < errsz) {
-            snprintf(errbuf + used, errsz - used, " (the capture was aborted by an earlier failure; its group pg %d "
-                     "verifies at CGRAPH_END: joined that verification rejected, so the peers fail together: %s)",
+            snprintf(errbuf + used, errsz - used,
+                     " (capture aborted by earlier failure; joined pg %d CGRAPH_END verification rejected: %s)",
                      pd.pg, ec[0] ? ec : "ok");
         }
     }
@@ -1081,8 +1090,7 @@ static double rt_dg_os_abort(RtState *st, uint32_t mask, bool measure) {
     }
     if (!measure) return -1.0; /* review D L-4: only the final barrier is one-shot; NCCL kernels never drain in 50 ms */
     while (g_nccl_p2p.cuStreamQuery(st->cu.stream) == RT_CUDA_ERROR_NOT_READY && rt_fx_now_ns() - ta < 50000000LL) {
-        struct timespec sl = { 0, 20000L }; /* review A LOW-5: no 50 ms busy spin */
-        nanosleep(&sl, NULL);
+        rt_dg_sleep_ns(20000L); /* review A LOW-5: no 50 ms busy spin */
     }
     double us = g_nccl_p2p.cuStreamQuery(st->cu.stream) == CUDA_SUCCESS ? (double)(rt_fx_now_ns() - ta) / 1e3 : -1.0;
     g_osg.n_errors++;
@@ -1093,15 +1101,22 @@ static double rt_dg_os_abort(RtState *st, uint32_t mask, bool measure) {
 /* Checks NCCL async error across err_mask; returns true if a group faulted (setting *cpg_io). */
 static bool rt_dg_wait_poll_async(uint32_t err_mask, int64_t now, bool expired,
                                   int64_t err_since[RT_MAX_DIST_GROUPS], int *cpg_io) {
+    int64_t g_err_mask = 0;
     for (int g = 0; g < RT_MAX_DIST_GROUPS; ++g) {
-        if (!(err_mask & (1u << g))) { err_since[g] = -1; continue; }
+        if (!(err_mask & (1u << g))) continue;
         RtDistGroup *eg = &g_dist_groups[g];
         ncclResult_t ae = ncclSuccess;
-        bool g_err = eg->nccl_comm && g_nccl_p2p.ncclCommGetAsyncError &&
-                     g_nccl_p2p.ncclCommGetAsyncError(eg->nccl_comm, &ae) == ncclSuccess && ae != ncclSuccess;
-        if (!g_err) { err_since[g] = -1; continue; }
-        if (err_since[g] < 0) err_since[g] = now;
-        if (now - err_since[g] >= 1000 || expired) { *cpg_io = g; return true; }
+        if (eg->nccl_comm && g_nccl_p2p.ncclCommGetAsyncError &&
+            g_nccl_p2p.ncclCommGetAsyncError(eg->nccl_comm, &ae) == ncclSuccess && ae != ncclSuccess) {
+            g_err_mask |= (INT64_C(1) << g);
+        }
+    }
+    int64_t hit = w8c_dg_wait_async_step((uint8_t *)err_since, (int64_t)(RT_MAX_DIST_GROUPS * sizeof(int64_t)),
+                                         (int64_t)err_mask | (g_err_mask << 16) | (expired ? (INT64_C(1) << 32) : 0),
+                                         now);
+    if (hit >= 0) {
+        *cpg_io = (int)hit;
+        return true;
     }
     return false;
 }
@@ -1117,11 +1132,20 @@ static bool rt_dg_wait_report_fail(RtState *st, RtDistGraph *dg, int gid, int re
     RtDistGroup *pg = &g_dist_groups[cpg];
     double drain_us = rt_dg_os_abort(st, osm, g_os_gcolls[gid] > 0);
     if (os && oe == 0) oe = rt_dg_os_error(osm, &oe_pg);
-    const char *ecode = (async_err && oe == 0) ? "ERR_DIST_NCCL" : "ERR_DIST_TIMEOUT";
-    const char *why = oe == 2u ? "hit the one-shot device deadline"
-                               : (async_err ? "hit an NCCL async error" : "timed out (peer never matched)");
-    const int64_t after = oe == 2u ? (int64_t)(rt_os_tmo_ns(pg) / 1000000ull) : (async_err ? tmo_of[cpg] : timeout);
-    char osb[128] = "";
+    W8cDgDiagIn din = {
+        (int64_t)oe, os_exp, tail_live ? 1 : 0, pre_done ? 1 : 0, (int64_t)span_start, (int64_t)ci,
+        (int64_t)rt_dg_coll_pg(dg, ci), cpg, async_err ? 1 : 0, timeout, tmo_of[cpg],
+        (int64_t)(rt_os_tmo_ns(pg) / 1000000ull)
+    };
+    W8cDgDiagOut dout;
+    (void)w8c_dg_wait_diag_plan((const uint8_t *)&din, (int64_t)sizeof(din), (int64_t)rt_dg_abort_set(dg),
+                                (uint8_t *)&dout, (int64_t)sizeof(dout));
+    static const char *const ecodes[2] = { "ERR_DIST_TIMEOUT", "ERR_DIST_NCCL" };
+    static const char *const whys[3] = {
+        "hit the one-shot device deadline", "hit an NCCL async error", "timed out (peer never matched)"
+    };
+    const char *ecode = ecodes[dout.ecode_id & 1], *why = whys[dout.why_id % 3];
+    char osb[128] = "", where[48];
     if (os) {
         char dr_s[24];
         if (drain_us >= 0) snprintf(dr_s, sizeof(dr_s), "%.0f us", drain_us > 1e9 ? 1e9 : drain_us);
@@ -1129,42 +1153,39 @@ static bool rt_dg_wait_report_fail(RtState *st, RtDistGraph *dg, int gid, int re
         snprintf(osb, sizeof(osb), " (one-shot channel: %s; one-shot drain %s)",
                  oe != 0 ? rt_os_errname(oe) : "host abort raised", dr_s);
     }
-    char where[48];
-    if (oe != 0 || os_exp >= 0) snprintf(where, sizeof(where), "a one-shot collective or the final barrier");
-    else if (tail_live) {
-        if (span_start == 0) snprintf(where, sizeof(where), "an unmarked tail collective (of %u)", n);
-        else snprintf(where, sizeof(where), "an unmarked collective after %u/%u", span_start - 1u, n);
-    } else if (!pre_done && cpg != rt_dg_coll_pg(dg, ci)) {
-        snprintf(where, sizeof(where), "an unmarked collective before %u/%u", ci, n);
-    } else snprintf(where, sizeof(where), "collective %u/%u", ci, n);
-    const bool multi = (rt_dg_abort_set(dg) & ~(1u << cpg)) != 0;
+    if (dout.where_id == 0) snprintf(where, sizeof(where), "a one-shot collective or the final barrier");
+    else if (dout.where_id == 1) snprintf(where, sizeof(where), "an unmarked tail collective (of %u)", n);
+    else if (dout.where_id == 2) snprintf(where, sizeof(where), "an unmarked collective after %u/%u", span_start - 1u, n);
+    else if (dout.where_id == 3) snprintf(where, sizeof(where), "an unmarked collective before %u/%u", ci, n);
+    else snprintf(where, sizeof(where), "collective %u/%u", ci, n);
+    const bool multi = dout.multi != 0;
     const char *ae_env = getenv("ALIEN_ML_DIST_GRAPH_DRAIN_ASYNC");
+    const char *tail_msg = "";
+    bool poisoned = st->poisoned;
     if (!(ae_env && strcmp(ae_env, "0") == 0) && rt_dg_abort_async(st, multi ? rt_dg_abort_set(dg) : (1u << cpg), gid)) {
         int dw = rt_dg_drain_wait(st, 0);
-        strcpy(errcode, dw < 0 ? "ERR_SESSION_POISONED" : ecode);
-        int wn = snprintf(errbuf, errsz, "CUDA Graph %d replay %d: %s on pg %d %s after %" PRId64
-                          " ms%s; %s aborted%s", gid, rep, where, cpg, why, after, osb,
-                          multi ? "every captured group" : "communicator",
-                          dw > 0 ? "" : "; draining in the background (later RPCs wait or get ERR_DIST_DRAINING)");
-        (void)wn;
-        return false;
+        poisoned = (dw < 0);
+        tail_msg = (dw > 0) ? "" : "; draining in the background (later RPCs wait or get ERR_DIST_DRAINING)";
+    } else {
+        rt_dg_abort_replay(st, dg, pg);
+        int64_t drain_dl = dist_now_ms() + 10000;
+        CUresult dr = RT_CUDA_ERROR_NOT_READY;
+        while (!st->poisoned && (dr = g_nccl_p2p.cuStreamQuery(st->cu.stream)) == RT_CUDA_ERROR_NOT_READY &&
+               dist_now_ms() < drain_dl) {
+            rt_dg_sleep_ns(100000L);
+        }
+        if (dr != CUDA_SUCCESS) st->poisoned = true;
+        poisoned = st->poisoned;
+        if (poisoned) tail_msg = " (stream did not drain: session poisoned)";
     }
-    rt_dg_abort_replay(st, dg, pg);
-    int64_t drain_dl = dist_now_ms() + 10000;
-    CUresult dr = RT_CUDA_ERROR_NOT_READY;
-    while (!st->poisoned && (dr = g_nccl_p2p.cuStreamQuery(st->cu.stream)) == RT_CUDA_ERROR_NOT_READY &&
-           dist_now_ms() < drain_dl) {
-        struct timespec sl = { 0, 100000L };
-        nanosleep(&sl, NULL);
-    }
-    if (dr != CUDA_SUCCESS) st->poisoned = true;
-    strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : ecode);
-    int wn = snprintf(errbuf, errsz, "CUDA Graph %d replay %d: %s on pg %d %s after %" PRId64 " ms%s; "
-                      "communicator%s aborted%s", gid, rep, where, cpg, why, after, osb,
-                      multi ? "s of every captured group" : "",
-                      st->poisoned ? " (stream did not drain: session poisoned)" : "");
-    (void)wn;
-    return false;
+    return rt_dist_errf(errcode, errbuf, errsz, poisoned ? "ERR_SESSION_POISONED" : ecode,
+                        "CUDA Graph %d replay %d: %s on pg %d %s after %" PRId64 " ms%s; %s aborted%s",
+                        gid, rep, where, cpg, why, dout.after_ms, osb,
+                        multi ? "every captured group" : "communicator", tail_msg);
+}
+
+static inline bool rt_dg_mark_done(CUevent ev) {
+    return ev == NULL || g_nccl_p2p.cuEventQuery(ev) == CUDA_SUCCESS;
 }
 
 /* Bounded wait for one launched replay (see the header comment). */
@@ -1186,8 +1207,6 @@ static bool rt_dist_graph_wait(RtState *st, int gid, int rep, char *errcode, cha
         }
         return true;
     }
-    int64_t tmo_of[RT_MAX_DIST_GROUPS];
-    for (int g = 0; g < RT_MAX_DIST_GROUPS; ++g) tmo_of[g] = (dg->used & (1u << g)) ? rt_dg_timeout_ms(&g_dist_groups[g]) : 0;
     const int64_t lw_env = rt_nccl_launch_wait_ms();
     const int64_t lw = (dg->sparse_any && lw_env <= 0) ? dg->sparse_lw : lw_env;
     const uint32_t n = dg->n;
@@ -1195,23 +1214,24 @@ static bool rt_dist_graph_wait(RtState *st, int gid, int rep, char *errcode, cha
     const RtDistGroup *vpg = (dg->pg >= 0 && dg->pg < RT_MAX_DIST_GROUPS) ? &g_dist_groups[dg->pg] : NULL;
     const bool nowatch = os && vpg && rt_dist_fault_take(RT_DIST_FAULT_ONESHOT_NOWATCH, vpg->rank);
     if (os && vpg && rt_dist_fault_take(RT_DIST_FAULT_ONESHOT_DIE, vpg->rank)) {
-        struct timespec dz = { 0, 30000000L };
-        nanosleep(&dz, NULL);
+        rt_dg_sleep_ns(30000000L);
         kill(getpid(), SIGKILL);
     }
-    int64_t nowatch_ms = 0;
-    for (int g = 0; nowatch && g < RT_MAX_DIST_GROUPS; ++g) {
-        int64_t t = (osm & (1u << g)) ? (int64_t)(rt_os_tmo_ns(&g_dist_groups[g]) / 1000000ull) + 5000 : 0;
-        if (t > nowatch_ms) nowatch_ms = t;
+    int64_t tmo_of[RT_MAX_DIST_GROUPS];
+    uint64_t os_tmos[RT_MAX_DIST_GROUPS];
+    for (int g = 0; g < RT_MAX_DIST_GROUPS; ++g) {
+        tmo_of[g] = (dg->used & (1u << g)) ? rt_dg_timeout_ms(&g_dist_groups[g]) : 0;
+        os_tmos[g] = (nowatch && (osm & (1u << g))) ? rt_os_tmo_ns(&g_dist_groups[g]) : 0ull;
     }
     uint32_t oe = 0, cur = 0, span_start = 0, span_mask = 0;
     int oe_pg = -1;
     bool pre_done = false;
     int64_t now = dist_now_ms(), clk = -1, phase0 = now;
     int64_t err_since[RT_MAX_DIST_GROUPS], os_prog[RT_MAX_DIST_GROUPS][3];
-    for (int g = 0; g < RT_MAX_DIST_GROUPS; ++g) {
-        err_since[g] = -1; os_prog[g][0] = -1; os_prog[g][1] = 0; os_prog[g][2] = 0;
-    }
+    int64_t nowatch_ms = w8c_dg_wait_init((uint8_t *)err_since, (int64_t)sizeof(err_since),
+                                          (uint8_t *)os_prog, (int64_t)sizeof(os_prog),
+                                          (int64_t)osm, (const uint8_t *)os_tmos, (int64_t)sizeof(os_tmos),
+                                          nowatch ? 1 : 0);
     for (uint64_t it = 0;; ++it) {
         CUresult r = g_nccl_p2p.cuStreamQuery(st->cu.stream);
         if (r == CUDA_SUCCESS && os && (oe = rt_dg_os_error(osm, &oe_pg)) != 0) {
@@ -1225,12 +1245,11 @@ static bool rt_dist_graph_wait(RtState *st, int gid, int rep, char *errcode, cha
             RT_DG_FAIL("ERR_SESSION_POISONED", "CUDA stream fault (%d) during CUDA Graph %d replay", (int)r, gid);
         }
         if ((it & 31) != 31) {
-            if (it > 4096) { struct timespec sl = { 0, 20000L }; nanosleep(&sl, NULL); }
+            if (it > 4096) rt_dg_sleep_ns(20000L);
             continue;
         }
         now = dist_now_ms();
-        while (cur < n && (dg->marks[2u * cur + 1u] == NULL ||
-                           g_nccl_p2p.cuEventQuery(dg->marks[2u * cur + 1u]) == CUDA_SUCCESS)) {
+        while (cur < n && rt_dg_mark_done(dg->marks[2u * cur + 1u])) {
             if (dg->marks[2u * cur + 1u] != NULL) { span_start = cur + 1u; span_mask = 0u; }
             else if (dg->coll_pg[cur] & 0x80u) span_mask |= (1u << (dg->coll_pg[cur] & 0x7fu));
             cur++;
@@ -1248,16 +1267,18 @@ static bool rt_dist_graph_wait(RtState *st, int gid, int rep, char *errcode, cha
         if (os && oe == 0) oe = rt_dg_os_error(osm, &oe_pg);
         bool tail_live = false;
         if (cur >= n && oe == 0 && os_exp < 0) {
-            if (!dg->sparse_tail || lw <= 0) continue;
-            if (dg->tail_mark && g_nccl_p2p.cuEventQuery(dg->tail_mark) == CUDA_SUCCESS) continue;
+            if (!dg->sparse_tail || lw <= 0 || (dg->tail_mark && rt_dg_mark_done(dg->tail_mark))) continue;
             tail_live = true;
             if (clk < 0 && now - phase0 >= lw) clk = now;
         }
         const uint32_t ci = cur >= n ? n - 1u : cur;
         if (!tail_live && oe == 0 && os_exp < 0) {
-            if (!pre_done && (dg->marks[2u * ci] == NULL || g_nccl_p2p.cuEventQuery(dg->marks[2u * ci]) == CUDA_SUCCESS)) {
-                pre_done = true; clk = now;
-            } else if (clk < 0 && lw > 0 && now - phase0 >= lw) clk = now;
+            if (!pre_done && rt_dg_mark_done(dg->marks[2u * ci])) {
+                pre_done = true;
+                clk = now;
+            } else if (clk < 0 && lw > 0 && now - phase0 >= lw) {
+                clk = now;
+            }
         }
         DgWaitState ws = { (int64_t)(n > 0 ? rt_dg_coll_pg(dg, ci) : 0), (int64_t)span_mask, (int64_t)span_start,
                            pre_done ? 1 : 0, dg->sparse_any ? 1 : 0, dg->sparse_tail ? 1 : 0,
@@ -1306,34 +1327,32 @@ static bool rt_dist_graph_run(RtState *st, int gid, int repeat, bool profile, co
     if (!pg) return false;
     char lc[64] = {0}, lb[256] = {0};
     if (local_code && local_code[0]) {
-        snprintf(lc, sizeof(lc), "%s", local_code);
-        snprintf(lb, sizeof(lb), "%s", local_msg ? local_msg : "");
+        rt_op_errf(lc, lb, sizeof(lb), local_code, "%s", local_msg ? local_msg : "");
     } else if (repeat > RT_DGRAPH_MAX_REPEAT) {
-        strcpy(lc, "ERR_INVALID_ARG");
-        snprintf(lb, sizeof(lb), "CUDA Graph %d has collectives: repeat %d > %d", gid, repeat, RT_DGRAPH_MAX_REPEAT);
+        rt_op_errf(lc, lb, sizeof(lb), "ERR_INVALID_ARG", "CUDA Graph %d has collectives: repeat %d > %d",
+                   gid, repeat, RT_DGRAPH_MAX_REPEAT);
     } else if (!rt_dg_used_live(gid, lc, lb, sizeof(lb))) {
         /* C4: a captured group other than the verification group is gone: reject together on V. */
     } else if ((dg->used & (dg->used - 1u)) != 0 && (rt_dg_streams_ensure(st), st->streams_state == NULL)) {
-        /* C4 (review MEDIUM-1): without the streams state a multi-group abort would be inline and sequential, i.e. one
-         * group's device-synchronizing teardown could wait forever behind another group's captured kernel. */
-        strcpy(lc, "ERR_UNSUPPORTED");
-        snprintf(lb, sizeof(lb), "CUDA Graph %d captured several groups but no streams state could be created for "
-                 "bounded concurrent aborts", gid);
+        /* C4 (review MEDIUM-1): without the streams state a multi-group abort would be inline and sequential. */
+        rt_op_errf(lc, lb, sizeof(lb), "ERR_UNSUPPORTED",
+                   "CUDA Graph %d captured several groups but no streams state could be created for bounded concurrent aborts", gid);
     } else if (rt_dist_fault_take(RT_DIST_FAULT_GRAPH_REJECT, pg->rank)) {
-        strcpy(lc, "ERR_DIST_FAULT_INJECTED");
-        snprintf(lb, sizeof(lb), "injected local rejection of CUDA Graph %d replay (DIST_FAULT graph_reject)", gid);
+        rt_op_errf(lc, lb, sizeof(lb), "ERR_DIST_FAULT_INJECTED",
+                   "injected local rejection of CUDA Graph %d replay (DIST_FAULT graph_reject)", gid);
     } else if (!rt_optim_cgraph_check_and_note(st, &st->cgraphs[gid], repeat, false, lc, lb, sizeof(lb))) {
         /* optimizer step ceiling check failed locally: join collective preflight poisoned */
     }
     if (repeat < 1) repeat = 1;
     bool local_ok = lc[0] == '\0';
     int64_t t0 = rt_fx_now_ns();
-    DistPreflight rec = { dg->pg, local_ok ? RT_DIST_OP_GRAPH_RUN : -1, pg->graph_seq,
-                          (int64_t)rt_dg_hash63(dg->hash, repeat), -1, (int32_t)dg->n };
     char ec[64] = {0}, eb[256] = {0};
-    bool ok = dist_nccl_preflight(st, pg, &rec, true, NULL, ec, eb, sizeof(eb));
+    bool ok = rt_dg_preflight_exchange(st, pg, RT_DIST_OP_GRAPH_RUN, dg->hash, repeat, dg->n, local_ok, ec, eb, sizeof(eb));
     if (!local_ok) return rt_dist_errf(errcode, errbuf, errsz, lc, "%s", lb);
-    if (!ok) return rt_dist_errf(errcode, errbuf, errsz, ec[0] ? ec : "ERR_INTERNAL", "CUDA Graph %d replay header (%u collectives, verified on pg %d): %s", gid, dg->n, dg->pg, eb);
+    if (!ok) {
+        return rt_dist_errf(errcode, errbuf, errsz, ec[0] ? ec : "ERR_INTERNAL",
+                            "CUDA Graph %d replay header (%u collectives, verified on pg %d): %s", gid, dg->n, dg->pg, eb);
+    }
     pg->graph_seq++;
     rt_dg_streams_ensure(st); /* any abort below must be the bounded helper-thread one (review H1) */
     RtDistGroup *first = &g_dist_groups[rt_dg_coll_pg(dg, 0)];
@@ -1370,24 +1389,15 @@ static bool rt_dist_graph_run(RtState *st, int gid, int repeat, bool profile, co
         it = chunk_end;
     }
     if (rt_dg_needs_commit(dg) || dg->fin_commit) {
-        /* C4: multi-group commit (see rt_dg_needs_commit), or the final step of a single-group graph with one-sided /
-         * one-shot collectives and no one-shot channel for the barrier (rt_dist_graph_pre_end). Every rank's replay completed without a local error; only
-         * an all-ok exchange on V lets any rank report success. A peer whose replay failed never joins (it aborted V),
-         * so this fails within V's timeout; then abort the same set the failed ranks aborted (the stream is idle). */
-        DistPreflight crec = { dg->pg, RT_DIST_OP_GRAPH_COMMIT, pg->graph_seq,
-                               (int64_t)rt_dg_hash63(dg->hash, repeat), -1, (int32_t)dg->n };
+        /* C4: multi-group commit (see rt_dg_needs_commit), or final commit of a single-group graph without a one-shot
+         * barrier (rt_dist_graph_pre_end). A peer whose replay failed aborted V, so this fails within V's timeout. */
         char cc[64] = {0}, cb[256] = {0};
-        if (!dist_nccl_preflight(st, pg, &crec, true, NULL, cc, cb, sizeof(cb))) {
+        if (!rt_dg_preflight_exchange(st, pg, RT_DIST_OP_GRAPH_COMMIT, dg->hash, repeat, dg->n, true, cc, cb, sizeof(cb))) {
             rt_dg_abort_mask(st, rt_dg_abort_set(dg));
-            strcpy(errcode, (st->poisoned || cc[0] == '\0') ? (st->poisoned ? "ERR_SESSION_POISONED" : "ERR_INTERNAL") : cc);
-            if (rt_dg_needs_commit(dg)) {
-                snprintf(errbuf, errsz, "CUDA Graph %d replay commit on pg %d failed (a peer's replay of this multi-group "
-                         "graph failed; every captured group and pg %d aborted): %s", gid, dg->pg, dg->pg, cb);
-            } else { /* review D L-3: the final commit of a single-group graph without a one-shot channel */
-                snprintf(errbuf, errsz, "CUDA Graph %d replay commit on pg %d failed (a peer's replay failed; pg %d "
-                         "aborted): %s", gid, dg->pg, dg->pg, cb);
-            }
-            return false;
+            const char *code = st->poisoned ? "ERR_SESSION_POISONED" : (cc[0] ? cc : "ERR_INTERNAL");
+            return rt_dist_errf(errcode, errbuf, errsz, code,
+                                "CUDA Graph %d replay commit on pg %d failed (peer replay failed; %s aborted): %s",
+                                gid, dg->pg, rt_dg_needs_commit(dg) ? "every captured group and pg" : "pg", cb);
         }
         pg->graph_seq++;
     }
@@ -1410,38 +1420,54 @@ static bool rt_dist_graph_run(RtState *st, int gid, int repeat, bool profile, co
 static int rt_dist_graph_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
                                       char *payload, size_t payload_sz,
                                       char *errcode, char *errbuf, size_t errsz) {
-    if (strcmp(verb, "DIST_GRAPH_DRAIN") == 0) {
+    if (strncmp(verb, "DIST_GRAPH_", 11) != 0) return 0;
+    char tbuf[512];
+    char *pbuf = tbuf;
+    size_t tlen = 0;
+    uint32_t spans[8] = {0};
+    bool packed = rt_w8c_pack_toks(toks, ntoks, tbuf, sizeof(tbuf), &pbuf, &tlen, spans, 4);
+    W8cVerbCmd cmd;
+    int64_t vid = w8c_dg_parse_verb((const uint8_t *)verb, (int64_t)strlen(verb),
+                                    (const uint8_t *)pbuf, (int64_t)tlen,
+                                    (const uint8_t *)spans, (int64_t)sizeof(spans),
+                                    packed ? ntoks : -1,
+                                    (uint8_t *)&cmd, (int64_t)sizeof(cmd));
+    if (pbuf != tbuf) free(pbuf);
+    if (vid == 0) return 0;
+    if (vid < 0) {
+        static const char *const errs[3] = {
+            "DIST_GRAPH_DRAIN expects [wait_ms]",
+            "DIST_GRAPH_MARKS expects pg stride (1..65536)",
+            "DIST_GRAPH_ENABLE expects pg 0|1"
+        };
+        rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "%s", errs[-vid - 1]);
+        return -1;
+    }
+    if (vid == 1) {
         /* DIST_GRAPH_DRAIN [wait_ms] (C4 B3): waits up to wait_ms (default 0, max 25000) for an aborted replay's
          * background drain. Payload "draining=<0|1>". Host-only, so it is never gated. */
-        int wait_ms = 0;
-        if ((ntoks != 3 && ntoks != 4) || (ntoks == 4 && (!rt_parse_int(toks[3], &wait_ms) || wait_ms < 0))) { rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "DIST_GRAPH_DRAIN expects [wait_ms]"); return -1; }
-        if (wait_ms > 25000) wait_ms = 25000;
-        int dw = rt_dg_drain_wait(st, wait_ms);
-        if (dw < 0 || st->poisoned) { rt_op_errf(errcode, errbuf, errsz, "ERR_SESSION_POISONED", "an aborted CUDA Graph replay did not drain within its bound: session poisoned"); return -1; }
+        int dw = rt_dg_drain_wait(st, (int)cmd.a0);
+        if (dw < 0 || st->poisoned) {
+            rt_op_errf(errcode, errbuf, errsz, "ERR_SESSION_POISONED",
+                       "an aborted CUDA Graph replay did not drain within its bound: session poisoned");
+            return -1;
+        }
         snprintf(payload, payload_sz, "draining=%d", dw > 0 ? 0 : 1);
         return 1;
     }
-    if (strcmp(verb, "DIST_GRAPH_MARKS") == 0) {
-        /* DIST_GRAPH_MARKS <pg> <stride>: this rank's replay-mark stride for NCCL all-reduces captured on pg
-         * (1 = mark every collective, the default). Local only (marks are not part of the schedule record). Payload
-         * "mark_stride=<effective>" (1 when ALIEN_ML_NCCL_LAUNCH_WAIT_MS=0 refuses sparse marks). */
-        int pg_id = 0, stride = 0;
-        if (ntoks != 5 || !rt_parse_int(toks[3], &pg_id) || !rt_parse_int(toks[4], &stride) || stride < 1 ||
-            (uint32_t)stride > RT_DG_MAX_MARK_STRIDE) {
-            rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "DIST_GRAPH_MARKS expects pg stride (1..%u)", RT_DG_MAX_MARK_STRIDE); return -1;
-        }
-        if (!rt_dist_group_live(pg_id)) { rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid or inactive pg_id %d", pg_id); return -1; }
-        g_dg_mark_stride[pg_id] = (uint32_t)stride;
+    int pg_id = (int)cmd.pg_id;
+    if (!rt_dist_group_live(pg_id)) {
+        rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid or inactive pg_id %d", pg_id);
+        return -1;
+    }
+    if (vid == 2) {
+        g_dg_mark_stride[pg_id] = (uint32_t)cmd.a0;
         g_dg_mark_gen[pg_id] = g_dist_close_gen[pg_id];
         snprintf(payload, payload_sz, "mark_stride=%u", rt_dg_mark_stride(pg_id));
         return 1;
     }
-    if (strcmp(verb, "DIST_GRAPH_ENABLE") != 0) return 0;
-    int pg_id = 0, on = 0;
-    if (ntoks != 5 || !rt_parse_int(toks[3], &pg_id) || !rt_parse_int(toks[4], &on) || (on != 0 && on != 1)) { rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "DIST_GRAPH_ENABLE expects pg 0|1"); return -1; }
-    if (!rt_dist_group_live(pg_id)) { rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid or inactive pg_id %d", pg_id); return -1; }
     RtDistGroup *pg = &g_dist_groups[pg_id];
-    pg->graph_req = on ? (int8_t)1 : (int8_t)-1; /* explicit: overrides ALIEN_ML_DIST_GRAPH either way */
+    pg->graph_req = cmd.a0 ? (int8_t)1 : (int8_t)-1; /* explicit: overrides ALIEN_ML_DIST_GRAPH either way */
     uint32_t req = rt_dist_graph_req(st, pg);
     snprintf(payload, payload_sz, "graph_req=%u graph_ok=%u", req, pg->world_size <= 1 ? req : pg->fx_graph_ok);
     return 1;
@@ -1456,16 +1482,9 @@ static int rt_dist_graph_try_dispatch(RtState *st, const char *verb, char **toks
 static bool rt_dg_anchor_begin(RtDistGraph *dg, CUstream s, void **tip, size_t tip_cap, size_t *ntip, bool *ok) {
     *ntip = 0;
     *ok = true;
-    if (!(dg->tail_ok && dg->tail_n > 0 && tip_cap >= 2 && g_dg.cuStreamGetCaptureInfo_v2 &&
-          g_dg.cuStreamUpdateCaptureDependencies)) {
-        return false;
-    }
-    int status = 0;
-    uint64_t id = 0;
-    void *graph = NULL;
-    void *const *deps = NULL;
-    if (g_dg.cuStreamGetCaptureInfo_v2(s, &status, &id, &graph, &deps, ntip) != CUDA_SUCCESS || *ntip == 0 ||
-        *ntip >= tip_cap || !deps) {
+    if (!(dg->tail_ok && dg->tail_n > 0 && tip_cap >= 2 && g_dg.cuStreamUpdateCaptureDependencies)) return false;
+    void *const *deps = rt_dg_get_cap_deps(s, ntip);
+    if (!deps || *ntip == 0 || *ntip >= tip_cap) {
         *ntip = 0;
         return false;
     }
@@ -1475,14 +1494,23 @@ static bool rt_dg_anchor_begin(RtDistGraph *dg, CUstream s, void **tip, size_t t
 }
 
 static bool rt_dg_anchor_end(CUstream s, void **tip, size_t ntip) {
-    int status = 0;
-    uint64_t id = 0;
-    void *graph = NULL;
-    void *const *deps = NULL;
     size_t nb = 0;
-    if (g_dg.cuStreamGetCaptureInfo_v2(s, &status, &id, &graph, &deps, &nb) != CUDA_SUCCESS || nb != 1 || !deps) return false;
+    void *const *deps = rt_dg_get_cap_deps(s, &nb);
+    if (!deps || nb != 1) return false;
     tip[ntip++] = deps[0];
     return g_dg.cuStreamUpdateCaptureDependencies(s, tip, ntip, 1u /* SET: tip + the anchored node */) == CUDA_SUCCESS;
+}
+
+/* Executes an anchored capture op (mark ev when ev!=NULL, else one-shot barrier on c) right after the last collective. */
+static bool rt_dg_capture_anchored(RtState *st, RtDistGraph *dg, const RtDistGroup *pg, RtOsChan *c, CUevent ev) {
+    CUstream s = st->cu.stream;
+    void *tip[66];
+    size_t ntip = 0;
+    bool ok = true;
+    const bool anchored = rt_dg_anchor_begin(dg, s, tip, 66, &ntip, &ok);
+    ok = ok && (ev ? rt_dg_mark(ev, s) : rt_os_launch(st, pg, c, 0, 0, 0, (int)DT_F32, 0, s));
+    if (ok && anchored) ok = rt_dg_anchor_end(s, tip, ntip);
+    return ok;
 }
 
 /* Sparse marks: closes an unmarked NCCL tail with ONE event recorded right after the last captured collective (a branch
@@ -1492,22 +1520,10 @@ static bool rt_dg_anchor_end(CUstream s, void **tip, size_t ntip) {
  * trailing compute then counts against the launch-wait bound. No event when the last collective was marked. */
 static bool rt_dg_close_sparse_tail(RtState *st, RtDistGraph *dg) {
     if (!dg->sparse_tail || dg->tail_mark) return true;
-    if (!st->cu.cuEventCreate) return false;
-    CUstreamCaptureMode mode = CU_STREAM_CAPTURE_MODE_RELAXED;
-    bool relaxed = st->cu.cuThreadExchangeStreamCaptureMode && st->cu.cuThreadExchangeStreamCaptureMode(&mode) == CUDA_SUCCESS;
     CUevent ev = NULL;
-    bool made = st->cu.cuEventCreate(&ev, 2u /* DISABLE_TIMING */) == CUDA_SUCCESS && ev;
-    if (relaxed) (void)st->cu.cuThreadExchangeStreamCaptureMode(&mode);
-    if (!made) return false;
+    if (!rt_dg_create_events_relaxed(st, &ev, 1)) return false;
     dg->tail_mark = ev; /* owned by the graph from here on (rt_dist_graph_release) */
-    CUstream s = st->cu.stream;
-    void *tip[66];
-    size_t ntip = 0;
-    bool ok = true;
-    const bool anchored = rt_dg_anchor_begin(dg, s, tip, 66, &ntip, &ok);
-    ok = ok && rt_dg_mark(ev, s);
-    if (ok && anchored) ok = rt_dg_anchor_end(s, tip, ntip);
-    return ok;
+    return rt_dg_capture_anchored(st, dg, NULL, NULL, ev);
 }
 
 /* CGRAPH_END hook BEFORE the capture ends (review A CRITICAL-1). One-shot collectives are publish-then-leave: a rank posts
@@ -1539,14 +1555,10 @@ static bool rt_dist_graph_pre_end(RtState *st, int gid, char *errcode, char *err
     /* Re-review C MEDIUM-1: anchor the barrier right after the last captured collective (a branch off the capture
      * dependencies saved there, re-joined with the current tip), so compute after the last collective never sits in
      * front of it and is never blamed on a peer. Without the driver entry points it goes at the end. */
-    CUstream s = st->cu.stream;
-    void *tip[66];
-    size_t ntip = 0;
-    bool ok = true;
-    const bool anchored = rt_dg_anchor_begin(dg, s, tip, 66, &ntip, &ok);
-    ok = ok && rt_os_launch(st, pg, c, 0, 0, 0, (int)DT_F32, 0, s);
-    if (ok && anchored) ok = rt_dg_anchor_end(s, tip, ntip);
-    if (!ok) return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_NCCL", "CUDA Graph %d: enqueueing the final one-shot barrier into the capture failed", gid);
+    if (!rt_dg_capture_anchored(st, dg, pg, c, NULL)) {
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_NCCL",
+                            "CUDA Graph %d: enqueueing the final one-shot barrier into the capture failed", gid);
+    }
     dg->fin_barrier = true;
     return true;
 }
@@ -1555,9 +1567,9 @@ static bool rt_dist_graph_pre_end(RtState *st, int gid, char *errcode, char *err
  * pending (review B LOW-3): its replay header would be matched against the peers' CGRAPH_END verification. */
 static bool rt_dist_graph_run_refused(int gid, char *errcode, char *errbuf, size_t errsz) {
     if (!g_dg_pending.on || !rt_dist_graph_has(gid)) return false;
-    strcpy(errcode, "ERR_CAPTURE_ABORTED");
-    snprintf(errbuf, errsz, "this rank's CUDA Graph capture was aborted while its peers are still capturing: call "
-             "CGRAPH_END (every rank then fails together) before replaying graph %d, which has collectives", gid);
+    rt_op_errf(errcode, errbuf, errsz, "ERR_CAPTURE_ABORTED",
+               "this rank's CUDA Graph capture was aborted while peers are still capturing: call CGRAPH_END before replaying graph %d",
+               gid);
     return true;
 }
 

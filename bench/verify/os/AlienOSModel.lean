@@ -8,8 +8,8 @@
   zero custom axioms) mirroring the Layer-0 kernel primitives in:
     - `tests/alien_s_os_selftest.aln` (Typed Alien-S bitmap frame allocator, 64-bit PTE codec,
       ObjectTable/CapSlot capability attenuation and O(1) epoch revocation, power-of-2 IPC ring)
-    - `lib/os_ref.aln`, `lib/os_ref_ipc.aln`, `lib/os_ref_life.aln`,
-      `lib/os_sys.aln` (8-bit rights mask, linear frame transfer with ERR_MOVED tombstones,
+    - `lib/os/ref.aln`, `lib/os/ref_ipc.aln`, `lib/os/ref_life.aln`,
+      `lib/os/sys.aln` (8-bit rights mask, linear frame transfer with ERR_MOVED tombstones,
       domain crash/kill cleanup and isolation)
 
   Subsystems modeled here and proved across modular files:
@@ -43,7 +43,7 @@ abbrev CapWord := BitVec 64
 abbrev PteWord := BitVec 64
 abbrev Pfn     := BitVec 40
 
-/-- Canonical 8-bit capability right bitmasks pinned to `lib/os_sys.aln` (`os-right-*`) via `AlienOSModel.pins`. -/
+/-- Canonical 8-bit capability right bitmasks pinned to `lib/os/sys.aln` (`os-right-*`) via `AlienOSModel.pins`. -/
 def RIGHT_R_NAT : Nat := 1
 def RIGHT_W_NAT : Nat := 2
 def RIGHT_X_NAT : Nat := 4
@@ -53,7 +53,7 @@ def RIGHT_G_NAT : Nat := 32
 def RIGHT_K_NAT : Nat := 64
 def RIGHT_I_NAT : Nat := 128
 
-/-- Read right (bit 0), matching `os-right-r` in `lib/os_sys.aln`. -/
+/-- Read right (bit 0), matching `os-right-r` in `lib/os/sys.aln`. -/
 def RIGHT_R : Rights := BitVec.ofNat 8 RIGHT_R_NAT
 /-- Write right (bit 1), matching `os-right-w`. -/
 def RIGHT_W : Rights := BitVec.ofNat 8 RIGHT_W_NAT

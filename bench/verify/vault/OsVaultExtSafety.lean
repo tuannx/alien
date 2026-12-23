@@ -1,7 +1,7 @@
 -- @alien-proof: extracted
 /-
   OsVaultExtSafety: universal Lean 4.36.0 safety theorems (EXT1..EXT15) for the AlienKey Extended
-  Surfaces (`lib/os_vault_ext_access.aln`, strictly additive with zero edits to frozen AOSW2/AOSW3/AOSW4
+  Surfaces (`lib/os/vault_ext_access.aln`, strictly additive with zero edits to frozen AOSW2/AOSW3/AOSW4
   kernels `os_vault_access`, `os_vault_v2_access`, and `os_vault_pq_access`), proved directly over
   the `_typed` companions of the mechanically extracted `OsVaultExtExtracted`:
     - EXT1..EXT5  : Blind SSH Agent (EXT-1): vaultd-only caller (dom=18, never AI agent dom=13),

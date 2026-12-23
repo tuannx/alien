@@ -10,29 +10,31 @@
   (def- bucket ((rgb i64)) -> i64
     (fxor (fxand (fxshr rgb 4) 15) (fxor (fxand (fxshr rgb 8) 240) (fxand (fxshr rgb 12) 3840))))
 
-  ;; Flushes a contiguous run of identical RGBA32 pixels into hist (preserving first exact RGB per bucket).
-  (def- flush-run ((hist !i64-vec) (lpx i64) (run i64)) -> !i64-vec
-    (if (fx< (fxshr lpx 24) 128)
-      (i64-vec-set hist 4096 1)
-      (let* ((rgb (fxand lpx 16777215)) (k (bucket rgb)) (old (i64-vec-ref hist k)))
-        (i64-vec-set hist k (fx+ (fxshl run 24) (if (fx= old 0) rgb old))))))
-
-  ;; Counts opaque samples by bucket directly from u8-vec via inline 32-bit loads with run-length coalescing.
-  (def- histogram ((s u8-vec) (i i64) (n i64) (lpx i64) (run i64) (hist !i64-vec)) -> !i64-vec
+  ;; Counts opaque samples directly into packed i32-vec hist ([0..4096)=counts up to < 2^31 pixels/bucket, [4096..8192)=first RGB, [8192]=trans).
+  ;; Zero i64-vec boxing checks -> 100% inline loads/stores + proven-writable FBIP!
+  (def- histogram ((s u8-vec) (i i64) (n i64) (hist !i32-vec)) -> !i32-vec
     (if (fx>= i n)
-      (if (fx> run 0) (flush-run hist lpx run) hist)
+      hist
       (let ((px (u8-vec-u32-at s i)))
-        (cond
-          ((fx= px lpx) (histogram s (fx+ i 4) n lpx (fx+ run 1) hist))
-          ((fx> run 0) (histogram s (fx+ i 4) n px 1 (flush-run hist lpx run)))
-          (t (histogram s (fx+ i 4) n px 1 hist))))))
+        (if (fx< (fxshr px 24) 128)
+          (histogram s (fx+ i 4) n (i32-vec-set hist 8192 1))
+          (let* ((k (fxor (fxand (fxshr px 4) 15) (fxor (fxand (fxshr px 8) 240) (fxand (fxshr px 12) 3840))))
+                 (c (i32-vec-ref hist k))
+                 ((h1 !i32-vec) (i32-vec-set hist k (fx+ c 1))))
+            (if (fx= c 0)
+              (histogram s (fx+ i 4) n (i32-vec-set h1 (fx+ k 4096) (fxand px 16777215)))
+              (histogram s (fx+ i 4) n h1)))))))
 
-  ;; Compacts occupied histogram buckets into a dense prefix before running palette selection.
-  (def- compact-select ((hist !i64-vec) (i i64) (m i64) (first i64)) -> (values i64-vec i64)
-    (if (fx= i 4096) (select hist m (i64-vec-make 256 0) first)
-      (let ((v (i64-vec-ref hist i)))
-        (if (fx= v 0) (compact-select hist (fx+ i 1) m first)
-          (compact-select (i64-vec-set hist m v) (fx+ i 1) (fx+ m 1) first)))))
+  ;; Compacts occupied histogram buckets into dense i64-vec dense[0..m) while recording bucket keys in occ[0..m).
+  (def- compact-occ ((hist i32-vec) (dense !i64-vec) (occ !i32-vec) (i i64) (m i64) (first i64)) -> (values i64-vec i64 i32-vec i64)
+    (if (fx= i 4096)
+      (bind ((pal i64-vec) (npal i64)) (select dense m (i64-vec-make 256 0) first)
+        (values pal npal occ m))
+      (let ((c (i32-vec-ref hist i)))
+        (if (fx= c 0)
+          (compact-occ hist dense occ (fx+ i 1) m first)
+          (compact-occ hist (i64-vec-set dense m (fxor (fxshl c 24) (i32-vec-ref hist (fx+ i 4096))))
+                       (i32-vec-set occ m i) (fx+ i 1) (fx+ m 1) first)))))
 
   ;; Finds the most-populated remaining bucket by count (RGB and ascending bin break ties), returning (values best v).
   (def- popular ((hist &i64-vec) (m i64) (i i64) (best i64) (v i64)) -> (values i64 i64)
@@ -119,24 +121,44 @@
     (if (fx< i first) tab
       (seed-reps pal (fx- i 1) first (i32-vec-set tab (bucket (i64-vec-ref pal i)) i))))
 
-  ;; Maps each source sample directly through the lazy palette LUT using inline u8-vec 32-bit loads + 1-entry run cache.
-  (def- direct ((s u8-vec) (spal i64-vec) (sn i64) (first i64) (tab !i32-vec)
-                (i i64) (n i64) (lpx i64) (lidx i64) (out !u8-vec)) -> u8-vec
-    (if (fx= i n)
+  ;; Pre-populates tab[k] for all occupied RGB444 buckets occ[0..m) so direct mapping has zero branches/calls.
+  (def- fill-occ-tab ((occ i32-vec) (j i64) (m i64) (spal i64-vec) (sn i64) (first i64) (tab !i32-vec)) -> i32-vec
+    (if (fx>= j m)
+      tab
+      (let* ((k (i32-vec-ref occ j))
+             (e (i32-vec-ref tab k)))
+        (if (fx>= e 0)
+          (fill-occ-tab occ (fx+ j 1) m spal sn first tab)
+          (fill-occ-tab occ (fx+ j 1) m spal sn first (i32-vec-set tab k (nearest-bin spal sn k first)))))))
+
+  ;; Inline RGB444 bucket lookup from packed RGBA32 word px.
+  (defmacro px-bucket (px)
+    `(let ((__p ,px))
+       (fxor (fxand (fxshr __p 4) 15) (fxor (fxand (fxshr __p 8) 240) (fxand (fxshr __p 12) 3840)))))
+
+  ;; Fast 4x-unrolled opaque direct LUT mapper (5 register params, zero alpha/miss checks, 1 u32 store per 4 px).
+  (def- direct-opaque ((s u8-vec) (tab i32-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((off (fxshl i 2))
+              (e0 (i32-vec-ref tab (px-bucket (u8-vec-u32-at s off))))
+              (e1 (i32-vec-ref tab (px-bucket (u8-vec-u32-at s (fx+ off 4)))))
+              (e2 (i32-vec-ref tab (px-bucket (u8-vec-u32-at s (fx+ off 8)))))
+              (e3 (i32-vec-ref tab (px-bucket (u8-vec-u32-at s (fx+ off 12)))))
+              (w (fxor e0 (fxor (fxshl e1 8) (fxor (fxshl e2 16) (fxshl e3 24))))))
+         (direct-opaque s tab (fx+ i 4) n (u8-vec-set-u32 out i w))))
+      ((fx< i n)
+       (direct-opaque s tab (fx+ i 1) n (u8-vec-set out i (i32-vec-ref tab (px-bucket (u8-vec-u32-at s (fxshl i 2)))))))
+      (t out)))
+
+  ;; Direct LUT mapper for images with transparent pixels (5 register params, pre-filled LUT, zero nearest-bin calls).
+  (def- direct-trans ((s u8-vec) (tab i32-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= i n)
       out
       (let ((px (u8-vec-u32-at s (fxshl i 2))))
-        (cond
-          ((fx= px lpx)
-           (direct s spal sn first tab (fx+ i 1) n lpx lidx (u8-vec-set out i lidx)))
-          ((fx< (fxshr px 24) 128)
-           (direct s spal sn first tab (fx+ i 1) n px 0 (u8-vec-set out i 0)))
-          (t
-           (let* ((k (bucket (fxand px 16777215)))
-                  (e (i32-vec-ref tab k)))
-             (if (fx>= e 0)
-               (direct s spal sn first tab (fx+ i 1) n px e (u8-vec-set out i e))
-               (let ((idx (nearest-bin spal sn k first)))
-                 (direct s spal sn first (i32-vec-set tab k idx) (fx+ i 1) n px idx (u8-vec-set out i idx))))))))))
+        (if (fx< (fxshr px 24) 128)
+          (direct-trans s tab (fx+ i 1) n (u8-vec-set out i 0))
+          (direct-trans s tab (fx+ i 1) n (u8-vec-set out i (i32-vec-ref tab (px-bucket px))))))))
 
   ;; Inline 3x17-bit lane addition without cross-lane carries (middle=0x1FFFF<<17, ends=0x1FFFF|(0x1FFFF<<34)).
   (defmacro err-add-inl (a b)
@@ -198,9 +220,9 @@
   (def quantize ((s u8-vec) (w i64) (diffuse bool)) -> Quant
     (let* ((n (fxshr (u8-vec-len s) 2))
            (aligned (fxshl n 2))
-           ((hist !i64-vec) (histogram s 0 aligned -1 0 (i64-vec-make 4097 0)))
-           (trans (fx= (i64-vec-ref hist 4096) 1)) (first (if trans 1 0)))
-      (bind ((pal i64-vec) (npal i64)) (compact-select hist 0 0 first)
+           (hist (histogram s 0 aligned (i32-vec-make 8193 0)))
+           (trans (fx= (i32-vec-ref hist 8192) 1)) (first (if trans 1 0)))
+      (bind ((pal i64-vec) (npal i64) (occ i32-vec) (m i64)) (compact-occ hist (i64-vec-make 4096 0) (i32-vec-make 4096 0) 0 0 first)
         (let* ((sn (fx- npal first))
                (spal (if (fx> sn 0) (build-sorted-pal pal first npal first (i64-vec-make sn 0)) (i64-vec-make 0 0)))
                ((tab !i32-vec) (seed-reps pal (fx- npal 1) first (i32-vec-make 4096 -1)))
@@ -208,5 +230,8 @@
                (idx (if can-dither
                       (dither (make-ditherctx s pal spal sn first n w) tab 0 1 0 0 0
                               (i64-vec-make (fx+ w 2) 0) (i64-vec-make (fx+ w 2) 0) (u8-vec-make n 0))
-                      (direct s spal sn first tab 0 n -1 0 (u8-vec-make n 0)))))
+                      (let ((ftab (fill-occ-tab occ 0 m spal sn first tab)))
+                        (if trans
+                          (direct-trans s ftab 0 n (u8-vec-make n 0))
+                          (direct-opaque s ftab 0 n (u8-vec-make n 0)))))))
           (make-quant pal idx trans))))))

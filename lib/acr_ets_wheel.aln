@@ -147,11 +147,17 @@
            ((fx< d 33554432) (fx+ 128 (fxand (fxshr exp 20) 31)))
            (t (w-bkt-ovf)))))))
 
-  ;; Copy n words from src into dst in place.
+  ;; Copy n words from src into dst in place (4x-unrolled).
   (def- copy-words ((src &i64-vec) (dst !i64-vec) (i i64) (n i64)) -> !i64-vec
-    (if (fx>= i n)
-      dst
-      (copy-words src (i64-vec-set dst i (i64-vec-ref src i)) (fx+ i 1) n)))
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((i1 (fx+ i 1)) (i2 (fx+ i 2)) (i3 (fx+ i 3))
+              ((d1 !i64-vec) (i64-vec-set dst i (i64-vec-ref src i)))
+              ((d2 !i64-vec) (i64-vec-set d1 i1 (i64-vec-ref src i1)))
+              ((d3 !i64-vec) (i64-vec-set d2 i2 (i64-vec-ref src i2))))
+         (copy-words src (i64-vec-set d3 i3 (i64-vec-ref src i3)) (fx+ i 4) n)))
+      ((fx< i n) (copy-words src (i64-vec-set dst i (i64-vec-ref src i)) (fx+ i 1) n))
+      (t dst)))
 
   ;; Double the timing-wheel node pool capacity while preserving all live bucket links and indices.
   (def- wheel-grow ((w !i64-vec)) -> !i64-vec
@@ -242,12 +248,15 @@
       (i64-vec-set (i64-vec-set w2 (w-off-exp-cnt) (if (fx> ec 0) (fx- ec 1) 0))
                    (fx+ nb 3) (pack-meta (w-bkt-none) (meta-ht meta)))))
 
-  ;; Schedule or refresh a TTL for ht-slot; returns new/reused nid in wheel-ret0.
+  ;; Schedule or refresh a TTL for ht-slot; returns new/reused nid in wheel-ret0 (O(1) same-bucket update fast path).
   (def wheel-schedule ((w !i64-vec) (old-nid i64) (ht i64) (exp i64)) -> !i64-vec
     (let* ((cur (i64-vec-ref w (w-off-cur)))
            (bkt (bucket-for cur exp))
            (obkt (if (valid-nid-p w old-nid) (meta-bkt (i64-vec-ref w (fx+ (node-base old-nid) 3))) (w-bkt-none))))
       (cond
+        ((fx= obkt bkt)
+         (let ((nb (node-base old-nid)))
+           (i64-vec-set (i64-vec-set (i64-vec-set w nb exp) (fx+ nb 3) (pack-meta bkt ht)) (w-off-ret0) old-nid)))
         ((fx< obkt 161)
          (let* (((w1 !i64-vec) (wheel-unlink w old-nid))
                 ((w2 !i64-vec) (wheel-link w1 old-nid bkt ht exp)))
@@ -286,29 +295,30 @@
              (lo-mask (fx- (fxshl 1 (fx+ hi 1)) 1)))
         (fxor hi-mask lo-mask))))
 
-  ;; Walk a detached bucket chain: queue exp <= now nodes on doubly-linked W-EXP-HEAD and re-insert survivors at now.
-  (def- drain-chain ((w !i64-vec) (nid i64) (now i64)) -> !i64-vec
+  ;; Walk a detached bucket chain with register-hoisted (eh, ec, live), writing header counters once at chain end.
+  (def- drain-chain-loop ((w !i64-vec) (nid i64) (now i64) (eh i64) (ec i64) (live i64)) -> !i64-vec
     (if (fx< nid 0)
-      w
+      (i64-vec-set (i64-vec-set (i64-vec-set w (w-off-exp-head) eh) (w-off-exp-cnt) ec) (w-off-live) live)
       (let* ((nb (node-base nid))
              (exp (i64-vec-ref w nb))
              (nxt (i64-vec-ref w (fx+ nb 2)))
              (ht (meta-ht (i64-vec-ref w (fx+ nb 3)))))
         (if (fx<= exp now)
-          (let* ((eh (i64-vec-ref w (w-off-exp-head)))
-                 (ec (i64-vec-ref w (w-off-exp-cnt)))
-                 (live (i64-vec-ref w (w-off-live)))
-                 ((w1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set w (fx+ nb 1) -1)
+          (let* (((w1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set w (fx+ nb 1) -1)
                                                           (fx+ nb 2) eh)
                                              (fx+ nb 3) (pack-meta (w-bkt-exp) ht)))
-                 ((w1b !i64-vec) (if (fx>= eh 0) (i64-vec-set w1 (fx+ (node-base eh) 1) nid) w1))
-                 ((w2 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set w1b (w-off-exp-head) nid)
-                                                          (w-off-exp-cnt) (fx+ ec 1))
-                                             (w-off-live) (if (fx> live 0) (fx- live 1) 0))))
-            (drain-chain w2 nxt now))
+                 ((w1b !i64-vec) (if (fx>= eh 0) (i64-vec-set w1 (fx+ (node-base eh) 1) nid) w1)))
+            (drain-chain-loop w1b nxt now nid (fx+ ec 1) (if (fx> live 0) (fx- live 1) 0)))
           (let* ((bkt (bucket-for now exp))
                  ((w1 !i64-vec) (wheel-link w nid bkt ht exp)))
-            (drain-chain w1 nxt now))))))
+            (drain-chain-loop w1 nxt now eh ec live))))))
+
+  ;; Walk a detached bucket chain: queue exp <= now nodes on doubly-linked W-EXP-HEAD and re-insert survivors at now.
+  (def- drain-chain ((w !i64-vec) (nid i64) (now i64)) -> !i64-vec
+    (let ((eh (i64-vec-ref w (w-off-exp-head)))
+          (ec (i64-vec-ref w (w-off-exp-cnt)))
+          (live (i64-vec-ref w (w-off-live))))
+      (drain-chain-loop w nid now eh ec live)))
 
   ;; Drain all non-empty buckets indicated by bitmask todo within wheel level lvl.
   (def- sweep-mask ((w !i64-vec) (lvl i64) (todo i64) (now i64)) -> !i64-vec

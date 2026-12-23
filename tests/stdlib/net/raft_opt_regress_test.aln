@@ -1,0 +1,492 @@
+;;; raft_opt_regress_test -- Regression, boundary, and Wasm32 O(1)-stack suite for
+;;; 32-entry columnar LogChunk + const-term tail O(1) term lookup, O(chunks) conf/restart scans,
+;;; introselect quorum (expected O(k), worst-case O(k log k)), u56 60-bit fixnum decoding,
+;;; dc==0 try-append parity, and coalesced GF(2) wire codec.
+;;; Pure (--strict-types --caps none).
+(import result :as r)
+(import store.raft_log :as rl)
+(import store.raft :as rf)
+
+;; Build deterministic 16-byte command payload for index k.
+(def- mk-cmd16 ((k i64)) -> str
+  (let* ((lo (fxand (fx* k 2654435761) 4294967295))
+         (hi (fxand (fx* (fxxor k 3735928559) 2246822519) 4294967295)))
+    (strbuf-to-str
+      (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-str! (strbuf-new 16) "CMD:") k) lo) hi))))
+
+;; Build deterministic payload of arbitrary length sz for index k.
+(def- mk-payload ((k i64) (sz i64) (sb !strbuf)) -> str
+  (if (fx<= sz 0) (strbuf-to-str sb)
+    (mk-payload (fx+ k 13) (fx- sz 1) (strbuf-push-byte! sb (fxand k 255)))))
+
+;; Append entries [i..end] of uniform 16-byte EntryNormal payloads via raft-log-propose-one.
+(def- propose-u16-range ((lg rl/RaftLog) (tm i64) (i i64) (end i64)) -> rl/RaftLog
+  (if (fx> i end) lg
+    (bind ((lg2 rl/RaftLog) (_e rl/LogEntry) (_ol i64) (_ot i64))
+      (rl/raft-log-propose-one lg tm (mk-cmd16 i))
+      (propose-u16-range lg2 tm (fx+ i 1) end))))
+
+;; Append 16-byte EntryNormal records with explicit indices [i..end] via raft-log-append-one.
+(def- append-u16-idx-range ((lg rl/RaftLog) (tm i64) (i i64) (end i64)) -> rl/RaftLog
+  (if (fx> i end) lg
+    (append-u16-idx-range
+      (rl/raft-log-append-one lg (rl/make-logentry tm i (rl/EntryNormal) (mk-cmd16 i)))
+      tm (fx+ i 1) end)))
+
+;; Verify entries [i..end] have exact term tm and payload (mk-cmd16 i).
+(def- verify-u16-range ((lg rl/RaftLog) (tm i64) (i i64) (end i64)) -> bool
+  (if (fx> i end) t
+    (match (rl/raft-log-entry lg i)
+      ((r/Some e)
+       (if (and (fx= (rl/raft-log-term lg i) tm) (fx= (rl/logentry-index e) i)
+                (fx= (rl/logentry-term e) tm) (equal (rl/logentry-data e) (mk-cmd16 i)))
+         (verify-u16-range lg tm (fx+ i 1) end)
+         nil))
+      (_ nil))))
+
+;; Verify that restarting node 1 from non-contiguous log lg fails validation and returns Err.
+(def- restart-rejects-log-p ((lg rl/RaftLog) (tm i64) (cfg rf/RaftConfig)) -> bool
+  (and (not (rl/raft-log-valid-for-restart-p lg tm))
+       (match (rf/raft-restart (rl/make-persistentstate 1 tm 0 lg) cfg 17)
+         ((r/Err _) t)
+         (_ nil))))
+
+;; Test 1: 32-entry chunk and 1,024-entry block boundaries, truncation, compaction, and fu=1 index contiguity.
+(def- test-chunk32-boundaries () -> bool
+  (let* ((ps (list 1 2 3))
+         (cfg (rf/make-raftconfig 10 20 3 64 nil nil (rl/raft-default-limits)))
+         (lg0 (rl/raft-log-append-one (rl/raft-log-empty ps) (rl/make-logentry 1 1 (rl/EntryNoop) "")))
+         (lg1 (propose-u16-range lg0 1 2 2120))
+         (ok-full (and (fx= (rl/raft-log-last-index lg1) 2120)
+                       (fx= (rl/raft-log-last-term lg1) 1)
+                       (rl/raft-log-valid-for-restart-p lg1 1)
+                       (verify-u16-range lg1 1 2 66)
+                       (verify-u16-range lg1 1 1020 1030)
+                       (verify-u16-range lg1 1 2044 2120)))
+         (t1 (rl/raft-log-truncate-from lg1 2080))
+         (t2 (rl/raft-log-truncate-from t1 2049))
+         (t3 (rl/raft-log-truncate-from t2 1050))
+         (t4 (rl/raft-log-truncate-from t3 1025))
+         (t5 (rl/raft-log-truncate-from t4 41))
+         (ow (propose-u16-range t5 2 41 1100))
+         (ok-trunc (and (fx= (rl/raft-log-last-index t1) 2079) (fx= (rl/raft-log-last-index t2) 2048)
+                        (fx= (rl/raft-log-last-index t3) 1049) (fx= (rl/raft-log-last-index t4) 1024)
+                        (fx= (rl/raft-log-last-index t5) 40) (fx= (rl/raft-log-last-index ow) 1100)
+                        (rl/raft-log-valid-for-restart-p ow 2)
+                        (fx= (rl/raft-log-find-first-term ow 1100 2) 41)
+                        (fx= (rl/raft-log-find-last-term ow 1) 40)
+                        (verify-u16-range ow 1 2 40) (verify-u16-range ow 2 41 130)
+                        (verify-u16-range ow 2 1020 1100)))
+         (c1 (rl/raft-log-compact ow 64 2 "S64" ps))
+         (c2 (rl/raft-log-compact ow 65 2 "S65" ps))
+         (c3 (rl/raft-log-compact ow 1030 2 "S1030" ps))
+         (ok-comp (and (fx= (rl/raftlog-snap-index c1) 64) (fx= (rl/raft-log-last-index c1) 1100)
+                       (rl/raft-log-valid-for-restart-p c1 2) (verify-u16-range c1 2 65 135)
+                       (fx= (rl/raftlog-snap-index c2) 65) (verify-u16-range c2 2 66 135)
+                       (fx= (rl/raftlog-snap-index c3) 1030) (verify-u16-range c3 2 1031 1100)))
+         ;; Non-contiguous 16-byte EntryNormal appends: flush-boundary gap, mid-tail gap/jump, shifted-index, and snap-shifted chunks.
+         (gap-fl (rl/raft-log-append-one (append-u16-idx-range (rl/raft-log-empty ps) 1 1 31)
+                                         (rl/make-logentry 1 33 (rl/EntryNormal) (mk-cmd16 33))))
+         (gap-md (append-u16-idx-range (append-u16-idx-range (rl/raft-log-empty ps) 1 1 15) 1 17 33))
+         (jmp-md (append-u16-idx-range
+                   (rl/raft-log-append-one (append-u16-idx-range (rl/raft-log-empty ps) 1 1 15)
+                                           (rl/make-logentry 1 99 (rl/EntryNormal) (mk-cmd16 99)))
+                   1 17 32))
+         (shf-0 (append-u16-idx-range (rl/raft-log-empty ps) 1 0 31))
+         (shf-2 (append-u16-idx-range (rl/raft-log-empty ps) 1 2 33))
+         (shf-32 (append-u16-idx-range (rl/raft-log-empty ps) 1 101 132))
+         (shf-64 (append-u16-idx-range (rl/raft-log-empty ps) 1 101 164))
+         (sn10-0 (rl/raft-log-compact (propose-u16-range (rl/raft-log-empty ps) 1 1 10) 10 1 "S10" ps))
+         (sn10-dn (append-u16-idx-range sn10-0 1 1 32))
+         (ok-gap (and (match (rl/raft-log-entry gap-fl 32) ((r/Some e) (fx= (rl/logentry-index e) 33)) (_ nil))
+                      (restart-rejects-log-p gap-fl 1 cfg)
+                      (match (rl/raft-log-entry gap-md 16) ((r/Some e) (fx= (rl/logentry-index e) 17)) (_ nil))
+                      (restart-rejects-log-p gap-md 1 cfg)
+                      (match (rl/raft-log-entry jmp-md 16) ((r/Some e) (fx= (rl/logentry-index e) 99)) (_ nil))
+                      (restart-rejects-log-p jmp-md 1 cfg)
+                      (restart-rejects-log-p shf-0 1 cfg)
+                      (restart-rejects-log-p shf-2 1 cfg)
+                      (match (rl/raft-log-entry shf-32 1) ((r/Some e) (fx= (rl/logentry-index e) 101)) (_ nil))
+                      (restart-rejects-log-p shf-32 1 cfg)
+                      (match (rl/raft-log-entry shf-64 64) ((r/Some e) (fx= (rl/logentry-index e) 164)) (_ nil))
+                      (restart-rejects-log-p shf-64 1 cfg)
+                      (match (rl/raft-log-entry sn10-dn 11) ((r/Some e) (fx= (rl/logentry-index e) 1)) (_ nil))
+                      (restart-rejects-log-p sn10-dn 1 cfg))))
+    (and ok-full ok-trunc ok-comp ok-gap)))
+
+;; Test 2: O(chunks) conf/restart scans, tail ConfChange boundaries, decreasing terms, mixed chunks, and fu=3 transitions.
+(def- test-conf-and-restart-fast-scans () -> bool
+  (let* ((ps (list 1 2 3))
+         (cc-add4 (match (rl/raft-encode-conf-change (rl/make-confchange (rl/ConfAddNode) 4)) ((r/Ok b) b) (_ "")))
+         (cc-add5 (match (rl/raft-encode-conf-change (rl/make-confchange (rl/ConfAddNode) 5)) ((r/Ok b) b) (_ "")))
+         (cc-rem2 (match (rl/raft-encode-conf-change (rl/make-confchange (rl/ConfRemoveNode) 2)) ((r/Ok b) b) (_ "")))
+         ;; ConfChanges at index 1 (chunk 0), index 128 (chunk 3 slot 31), index 1025 (block 1), and tail index 1035.
+         (lg0 (rl/raft-log-append-one (rl/raft-log-empty ps) (rl/make-logentry 1 1 (rl/EntryConfChange) cc-add4)))
+         (lg1 (propose-u16-range lg0 1 2 127))
+         (lg2 (rl/raft-log-append-one lg1 (rl/make-logentry 2 128 (rl/EntryConfChange) cc-add5)))
+         (lg3 (propose-u16-range lg2 2 129 1024))
+         (lg4 (rl/raft-log-append-one lg3 (rl/make-logentry 3 1025 (rl/EntryConfChange) cc-rem2)))
+         (lg5 (propose-u16-range lg4 3 1026 1050))
+         ;; ConfChange at chunk-end slot 31 (index 32) followed by uniform 16B chunk (33..64): last-conf-index must land on 32.
+         (cc32-a (rl/raft-log-append-one (propose-u16-range (rl/raft-log-empty ps) 1 1 31)
+                                         (rl/make-logentry 1 32 (rl/EntryConfChange) cc-add4)))
+         (cc32-b (propose-u16-range cc32-a 1 33 64))
+         ;; Tail ConfChange at index 38 with 2 trailing entries (39..40); up-to-idx=37 must exclude AddNode 4.
+         (m6-a (propose-u16-range (rl/raft-log-empty ps) 1 1 37))
+         (m6-b (rl/raft-log-append-one m6-a (rl/make-logentry 1 38 (rl/EntryConfChange) cc-add4)))
+         (m6-c (propose-u16-range m6-b 1 39 40))
+         ;; Decreasing term across chunk->tail, snap->tail, chunk0->chunk1, plus mixed-chunk and uniform-chunk > term.
+         (uni32 (propose-u16-range (rl/raft-log-empty ps) 3 1 32))
+         (bad-ch-tl (rl/raft-log-append-one (rl/raft-log-append-one uni32 (rl/make-logentry 2 33 (rl/EntryNormal) "x"))
+                                            (rl/make-logentry 3 34 (rl/EntryNormal) "y")))
+         (bad-ch-ch (propose-u16-range uni32 2 33 64))
+         (sn10 (rl/raft-log-compact (propose-u16-range (rl/raft-log-empty ps) 3 1 10) 10 3 "S10" ps))
+         (bad-sn-tl (rl/raft-log-append-one sn10 (rl/make-logentry 2 11 (rl/EntryNormal) "z")))
+         (mix31 (propose-u16-range (rl/raft-log-append-one (rl/raft-log-empty ps) (rl/make-logentry 2 1 (rl/EntryNormal) "a")) 2 2 31))
+         (bad-mix32 (rl/raft-log-append-one mix31 (rl/make-logentry 1 32 (rl/EntryNormal) "b")))
+         (bad-tail (rl/raft-log-append-one lg5 (rl/make-logentry 2 1051 (rl/EntryNormal) "bad")))
+         ;; 64-entry mixed-term chunks (chunk 0: term 1..2, chunk 1: term 2..3) must fail restart at term-1=2.
+         (mx64-a (rl/raft-log-append-one (propose-u16-range (rl/raft-log-empty ps) 1 1 31) (rl/make-logentry 2 32 (rl/EntryNormal) "m1")))
+         (mx64-b (rl/raft-log-append-one (propose-u16-range mx64-a 2 33 63) (rl/make-logentry 3 64 (rl/EntryNormal) "m2")))
+         ;; Mixed-term raft-log-propose-one on fu=3 tail (both 16B and non-16B) preserves term 1 at index 1.
+         (fu3-0 (rl/raft-log-append-one (rl/raft-log-empty ps) (rl/make-logentry 1 1 (rl/EntryNormal) "short")))
+         (fu3-ok (bind ((lg-a rl/RaftLog) (_ea rl/LogEntry) (_la i64) (_ta i64))
+                   (rl/raft-log-propose-one fu3-0 2 (mk-cmd16 2))
+                   (bind ((lg-b rl/RaftLog) (_eb rl/LogEntry) (_lb i64) (_tb i64))
+                     (rl/raft-log-propose-one fu3-0 2 "tiny")
+                     (and (fx= (rl/raft-log-term lg-a 1) 1) (fx= (rl/raft-log-term lg-a 2) 2)
+                          (fx= (rl/raft-log-term lg-b 1) 1) (fx= (rl/raft-log-term lg-b 2) 2)
+                          (rl/raft-log-valid-for-restart-p lg-a 2) (rl/raft-log-valid-for-restart-p lg-b 2))))))
+    (and (rl/raft-log-valid-for-restart-p lg5 3)
+         (rl/raft-log-valid-for-restart-p uni32 3)
+         (rl/raft-log-valid-for-restart-p mx64-b 3)
+         (not (rl/raft-log-valid-for-restart-p mx64-b 2))
+         fu3-ok
+         (not (rl/raft-log-valid-for-restart-p lg5 2))
+         (not (rl/raft-log-valid-for-restart-p uni32 2))
+         (not (rl/raft-log-valid-for-restart-p bad-ch-tl 3))
+         (not (rl/raft-log-valid-for-restart-p bad-ch-ch 3))
+         (not (rl/raft-log-valid-for-restart-p bad-sn-tl 3))
+         (not (rl/raft-log-valid-for-restart-p bad-mix32 3))
+         (not (rl/raft-log-valid-for-restart-p bad-tail 3))
+         (fx= (rl/raft-log-last-conf-index lg1) 1)
+         (fx= (rl/raft-log-last-conf-index lg2) 128)
+         (fx= (rl/raft-log-last-conf-index lg5) 1025)
+         (fx= (rl/raft-log-last-conf-index cc32-b) 32)
+         (fx= (rl/raft-log-last-conf-index m6-c) 38)
+         (match (rl/raft-log-recompute-peers lg5 64 16) ((r/Ok x) (equal x (list 1 2 3 4))) (_ nil))
+         (match (rl/raft-log-recompute-peers lg5 128 16) ((r/Ok x) (equal x (list 1 2 3 4 5))) (_ nil))
+         (match (rl/raft-log-recompute-peers lg5 1050 16) ((r/Ok x) (equal x (list 1 3 4 5))) (_ nil))
+         (match (rl/raft-log-recompute-peers m6-c 37 16) ((r/Ok x) (equal x (list 1 2 3))) (_ nil))
+         (match (rl/raft-log-recompute-peers m6-c 38 16) ((r/Ok x) (equal x (list 1 2 3 4))) (_ nil)))))
+
+;; Round-trip an RPC through encode + independent CRC-32 check + decode and verify exact field equality.
+(def- rpc-rt-ok ((rpc rl/RaftRpc) (lim rl/RaftLimits)) -> bool
+  (match (rl/raft-encode-rpc rpc lim)
+    ((r/Ok bs)
+     (let ((n (len bs)))
+       (and (fx>= n 28)
+            (fx= (bytes-u32-at bs (fx- n 4)) (crc32-ieee-str 0 bs 0 (fx- n 4)))
+            (match (rl/raft-decode-rpc bs lim)
+              ((r/Ok rpc2) (equal rpc rpc2))
+              (_ nil)))))
+    (_ nil)))
+
+;; Verify flipping bit 0 at every byte offset [i..n) of frame causes a decode error.
+(def- verify-bitflips ((bs str) (i i64) (n i64) (lim rl/RaftLimits)) -> bool
+  (if (fx>= i n) t
+    (let ((mut (cat (sub bs 0 i) (bytes-byte (fxxor (byte bs i) 1)) (sub bs (fx+ i 1) n))))
+      (match (rl/raft-decode-rpc mut lim)
+        ((r/Err _) (verify-bitflips bs (fx+ i 1) n lim))
+        (_ nil)))))
+
+;; Patch byte at off to val and recompute trailing IEEE CRC-32 so CRC passes while field high byte is forged.
+(def- patch-byte-fix-crc ((bs str) (off i64) (val i64)) -> str
+  (let* ((n (len bs))
+         (body (cat (sub bs 0 off) (bytes-byte val) (sub bs (fx+ off 1) (fx- n 4))))
+         (crc (crc32-ieee-str 0 body 0 (fx- n 4))))
+    (cat body (bytes-u32 crc))))
+
+;; Test 3: Coalesced GF(2) wire codec across carry boundaries, dl=0..65536, forged high bytes, mi>=65536, and 60-bit u64.
+(def- test-wire-codec-boundaries () -> bool
+  (let* ((lim (rl/raft-default-limits))
+         (d16 (mk-cmd16 42))
+         (r-254 (rl/make-raftrpc 1 2 (rl/BodyAppendReq (rl/make-appendreq 1 1 254 1 254 255 (list (rl/make-logentry 1 255 (rl/EntryNormal) d16))))))
+         (r-255 (rl/make-raftrpc 1 2 (rl/BodyAppendReq (rl/make-appendreq 1 1 255 1 255 256 (list (rl/make-logentry 1 256 (rl/EntryNormal) d16))))))
+         (r-256 (rl/make-raftrpc 1 2 (rl/BodyAppendReq (rl/make-appendreq 1 1 256 1 256 257 (list (rl/make-logentry 1 257 (rl/EntryNormal) d16))))))
+         (r-seq (rl/make-raftrpc 1 2 (rl/BodyAppendReq (rl/make-appendreq 1 1 100 1 100 999 (list (rl/make-logentry 1 101 (rl/EntryNormal) d16))))))
+         (r-big (rl/make-raftrpc 1 2 (rl/BodyAppendReq (rl/make-appendreq 1 1 16777215 1 16777215 16777216 (list (rl/make-logentry 1 16777216 (rl/EntryNormal) d16))))))
+         (r-0b  (rl/make-raftrpc 1 2 (rl/BodyAppendReq (rl/make-appendreq 1 1 10 1 10 11 (list (rl/make-logentry 1 11 (rl/EntryNormal) ""))))))
+         (r-1b  (rl/make-raftrpc 1 2 (rl/BodyAppendReq (rl/make-appendreq 1 1 10 1 10 11 (list (rl/make-logentry 1 11 (rl/EntryNormal) "x"))))))
+         (r-8b  (rl/make-raftrpc 1 2 (rl/BodyAppendReq (rl/make-appendreq 1 1 10 1 10 11 (list (rl/make-logentry 1 11 (rl/EntryNormal) "12345678"))))))
+         (r-17b (rl/make-raftrpc 1 2 (rl/BodyAppendReq (rl/make-appendreq 1 1 10 1 10 11 (list (rl/make-logentry 1 11 (rl/EntryNormal) (mk-payload 1 17 (strbuf-new 17))))))))
+         (r-64b (rl/make-raftrpc 1 2 (rl/BodyAppendReq (rl/make-appendreq 1 1 10 1 10 11 (list (rl/make-logentry 1 11 (rl/EntryNormal) (mk-payload 1 64 (strbuf-new 64))))))))
+         (r-257 (rl/make-raftrpc 257 2 (rl/BodyAppendReq (rl/make-appendreq 257 257 254 257 254 255 (list (rl/make-logentry 257 255 (rl/EntryNormal) d16))))))
+         ;; 16B payload with high seq (> 65535) and 65536B payload at the GF(2) length ceiling.
+         (r-hi-seq (rl/make-raftrpc 1 2 (rl/BodyAppendReq (rl/make-appendreq 1 1 100 1 100 70000 (list (rl/make-logentry 1 101 (rl/EntryNormal) d16))))))
+         (r-64k (rl/make-raftrpc 1 2 (rl/BodyAppendReq (rl/make-appendreq 1 1 10 1 10 11 (list (rl/make-logentry 1 11 (rl/EntryNormal) (mk-payload 1 65536 (strbuf-new 65536))))))))
+         ;; AppendResp with mi >= 65536 (both seq==mi and seq!=mi), from=257, and high term/mi.
+         (p-eq  (rl/make-raftrpc 2 1 (rl/BodyAppendResp (rl/make-appendresp 1 t 500 0 0 500))))
+         (p-ne  (rl/make-raftrpc 2 1 (rl/BodyAppendResp (rl/make-appendresp 1 t 70000 0 0 70005))))
+         (p-m19 (rl/make-raftrpc 2 1 (rl/BodyAppendResp (rl/make-appendresp 1 t 70000 0 0 70000))))
+         (p-hi  (rl/make-raftrpc 257 1 (rl/BodyAppendResp (rl/make-appendresp 300 t 16777216 0 0 16777216))))
+         (bs-req (match (rl/raft-encode-rpc r-254 lim) ((r/Ok b) b) (_ "")))
+         (bs-256 (match (rl/raft-encode-rpc r-256 lim) ((r/Ok b) b) (_ "")))
+         (bs-resp (match (rl/raft-encode-rpc p-m19 lim) ((r/Ok b) b) (_ "")))
+         ;; CRC-fixed AppendReq frames with forged high bytes in lid (33), plt (49, at pli=254 and pli=256), and etm (77).
+         (f-plt (rl/raft-decode-rpc (patch-byte-fix-crc bs-req 49 1) lim))
+         (f-p256 (rl/raft-decode-rpc (patch-byte-fix-crc bs-256 49 1) lim))
+         (f-etm (rl/raft-decode-rpc (patch-byte-fix-crc bs-req 77 1) lim))
+         (f-lid (rl/raft-decode-rpc (patch-byte-fix-crc bs-req 33 1) lim))
+         (forged-ok (and (match f-plt ((r/Err _) t) (_ nil))
+                         (match f-p256 ((r/Err _) t) (_ nil))
+                         (match f-etm ((r/Err _) t) (_ nil))
+                         (match f-lid ((r/Ok r2) (match (rl/raftrpc-body r2)
+                                                   ((rl/BodyAppendReq ar) (fx= (rl/appendreq-leader-id ar) 257))
+                                                   (_ nil)))
+                           (_ nil))))
+         ;; 60-bit fixnum boundary in ConfChange (b7=15 max valid < 2^60, b7=16 and b7=32 rejected).
+         (id-hi (fx- (rl/raft-fixnum-max) 7))
+         (cc-ok (match (rl/raft-encode-conf-change (rl/make-confchange (rl/ConfAddNode) id-hi))
+                  ((r/Ok b) (match (rl/raft-decode-conf-change b) ((r/Ok c) (fx= (rl/confchange-node-id c) id-hi)) (_ nil)))
+                  (_ nil)))
+         (cc-ovf (strbuf-to-str (strbuf-push-byte! (strbuf-push-u56! (strbuf-push-byte! (strbuf-new 9) 1) 0) 16)))
+         (cc-o32 (strbuf-to-str (strbuf-push-byte! (strbuf-push-u56! (strbuf-push-byte! (strbuf-new 9) 1) 0) 32)))
+         (cc-rej (and (match (rl/raft-decode-conf-change cc-ovf) ((r/Err e) (equal e "raft: integer exceeds fixnum range")) (_ nil))
+                      (match (rl/raft-decode-conf-change cc-o32) ((r/Err e) (equal e "raft: integer exceeds fixnum range")) (_ nil)))))
+    (and (rpc-rt-ok r-254 lim) (rpc-rt-ok r-255 lim) (rpc-rt-ok r-256 lim)
+         (rpc-rt-ok r-seq lim) (rpc-rt-ok r-big lim) (rpc-rt-ok r-257 lim)
+         (rpc-rt-ok r-hi-seq lim) (rpc-rt-ok r-64k lim)
+         (rpc-rt-ok r-0b lim) (rpc-rt-ok r-1b lim) (rpc-rt-ok r-8b lim)
+         (rpc-rt-ok r-17b lim) (rpc-rt-ok r-64b lim)
+         (rpc-rt-ok p-eq lim) (rpc-rt-ok p-ne lim) (rpc-rt-ok p-m19 lim) (rpc-rt-ok p-hi lim)
+         (fx= (len bs-req) 117) (fx= (len bs-resp) 69)
+         (verify-bitflips bs-req 0 (len bs-req) lim)
+         (verify-bitflips bs-resp 0 (len bs-resp) lim)
+         forged-ok cc-ok cc-rej)))
+
+;; Fail-closed RPC encode/decode round-trip helper (raises on Err or decoded RPC mismatch).
+(def- wire-rt ((rpc rl/RaftRpc) (lim rl/RaftLimits)) -> rl/RaftRpc
+  (match (rl/raft-encode-rpc rpc lim)
+    ((r/Err e) (error (cat "wire-rt encode failed: " e)))
+    ((r/Ok bs)
+     (match (rl/raft-decode-rpc bs lim)
+       ((r/Err e) (error (cat "wire-rt decode failed: " e)))
+       ((r/Ok r2) (if (equal rpc r2) r2 (error "wire-rt rpc mismatch")))))))
+
+;; Find RPC addressed to target.
+(def- find-to ((rs (list rl/RaftRpc)) (to i64)) -> rl/RaftRpc
+  (cond ((null rs) (error "find-to: missing rpc"))
+        ((fx= (rl/raftrpc-to (car rs)) to) (car rs))
+        (t (find-to (cdr rs) to))))
+
+;; Verify entries [i..end] match expected payload (17B when (i-1)%64==17 to test width transitions, 16B otherwise).
+(def- verify-mixed17-range ((lg rl/RaftLog) (i i64) (end i64)) -> bool
+  (if (fx> i end) t
+    (let* ((k (fx- i 1))
+           (exp (if (fx= (fxand k 63) 17) (cat (mk-cmd16 i) "X") (mk-cmd16 i))))
+      (match (rl/raft-log-entry lg i)
+        ((r/Some e) (if (and (fx= (rl/logentry-term e) 1) (equal (rl/logentry-data e) exp))
+                      (verify-mixed17-range lg (fx+ i 1) end) nil))
+        (_ nil)))))
+
+;; Commit n entries through 3-node cluster + fail-closed wire-rt in O(1) stack (includes periodic 17B entries).
+(def- cluster-commit-loop ((k i64) (n i64) (lim rl/RaftLimits) (n1 rf/RaftNode) (n2 rf/RaftNode) (n3 rf/RaftNode)) -> bool
+  (if (fx> k n)
+    (and (fx= (rf/raftnode-commit-index n1) (fx+ n 1))
+         (fx= (rf/raft-last-index n2) (fx+ n 1))
+         (fx= (rf/raft-last-index n3) (fx+ n 1))
+         (rl/raft-log-valid-for-restart-p (rf/raftnode-log n1) (rf/raftnode-current-term n1))
+         (rl/raft-log-valid-for-restart-p (rf/raftnode-log n2) (rf/raftnode-current-term n2))
+         (verify-mixed17-range (rf/raftnode-log n1) 2 (fx+ n 1))
+         (verify-mixed17-range (rf/raftnode-log n2) 2 (fx+ n 1))
+         (verify-mixed17-range (rf/raftnode-log n3) 2 (fx+ n 1)))
+    (let ((cmd (if (fx= (fxand k 63) 17) (cat (mk-cmd16 (fx+ k 1)) "X") (mk-cmd16 (fx+ k 1)))))
+      (bind ((n1a rf/RaftNode) (ars (list rl/RaftRpc)) (_r0 (list rf/ReadyItem)) (_p0 (list rf/PersistAction)))
+        (rf/raft-step n1 (rf/InPropose cmd))
+        (if (not (fx= (rf/raftnode-commit-index n1a) k))
+          nil
+          (let ((ae2 (wire-rt (find-to ars 2) lim)) (ae3 (wire-rt (find-to ars 3) lim)))
+            (bind ((n2a rf/RaftNode) (ra2 (list rl/RaftRpc)) (_r2 (list rf/ReadyItem)) (_p2 (list rf/PersistAction)))
+              (rf/raft-step n2 (rf/InRpc ae2))
+              (bind ((n3a rf/RaftNode) (ra3 (list rl/RaftRpc)) (_r3 (list rf/ReadyItem)) (_p3 (list rf/PersistAction)))
+                (rf/raft-step n3 (rf/InRpc ae3))
+                (bind ((n1b rf/RaftNode) (_o1 (list rl/RaftRpc)) (_r1a (list rf/ReadyItem)) (_p1a (list rf/PersistAction)))
+                  (rf/raft-step n1a (rf/InRpc (wire-rt (car ra2) lim)))
+                  (bind ((n1c rf/RaftNode) (_o2 (list rl/RaftRpc)) (_r1b (list rf/ReadyItem)) (_p1b (list rf/PersistAction)))
+                    (rf/raft-step n1b (rf/InRpc (wire-rt (car ra3) lim)))
+                    (cluster-commit-loop (fx+ k 1) n lim n1c n2a n3a)))))))))))
+
+;; Test 4: Deep O(1)-stack 3-node cluster commit loop (2,200 entries with 17B transitions, Wasm32 compact safe).
+(def- test-o1-stack-cluster () -> bool
+  (let* ((lim (rl/raft-default-limits))
+         (cfg (rf/make-raftconfig 10 20 3 64 nil nil lim))
+         (peers (list 1 2 3))
+         (n1 (match (rf/raft-new 1 peers cfg 11) ((r/Ok x) x) (_ (error "n1"))))
+         (n2 (match (rf/raft-new 2 peers cfg 22) ((r/Ok x) x) (_ (error "n2"))))
+         (n3 (match (rf/raft-new 3 peers cfg 33) ((r/Ok x) x) (_ (error "n3")))))
+    (bind ((n1a rf/RaftNode) (vrs (list rl/RaftRpc)) (_r0 (list rf/ReadyItem)) (_p0 (list rf/PersistAction)))
+      (rf/raft-step n1 (rf/InRpc (rl/make-raftrpc 2 1 (rl/BodyTimeoutNow (rl/make-timeoutnow 0 2)))))
+      (bind ((n2a rf/RaftNode) (rv2 (list rl/RaftRpc)) (_a (list rf/ReadyItem)) (_b (list rf/PersistAction)))
+        (rf/raft-step n2 (rf/InRpc (wire-rt (find-to vrs 2) lim)))
+        (bind ((n3a rf/RaftNode) (rv3 (list rl/RaftRpc)) (_c (list rf/ReadyItem)) (_d (list rf/PersistAction)))
+          (rf/raft-step n3 (rf/InRpc (wire-rt (find-to vrs 3) lim)))
+          (bind ((n1b rf/RaftNode) (ars (list rl/RaftRpc)) (_e (list rf/ReadyItem)) (_f (list rf/PersistAction)))
+            (rf/raft-step n1a (rf/InRpc (wire-rt (car rv2) lim)))
+            (bind ((n1c rf/RaftNode) (_x (list rl/RaftRpc)) (_y (list rf/ReadyItem)) (_z (list rf/PersistAction)))
+              (rf/raft-step n1b (rf/InRpc (wire-rt (car rv3) lim)))
+              (bind ((n2b rf/RaftNode) (ra2 (list rl/RaftRpc)) (_r2 (list rf/ReadyItem)) (_p2 (list rf/PersistAction)))
+                (rf/raft-step n2a (rf/InRpc (wire-rt (find-to ars 2) lim)))
+                (bind ((n3b rf/RaftNode) (ra3 (list rl/RaftRpc)) (_r3 (list rf/ReadyItem)) (_p3 (list rf/PersistAction)))
+                  (rf/raft-step n3a (rf/InRpc (wire-rt (find-to ars 3) lim)))
+                  (bind ((n1d rf/RaftNode) (_o1 (list rl/RaftRpc)) (_r1a (list rf/ReadyItem)) (_p1a (list rf/PersistAction)))
+                    (rf/raft-step n1c (rf/InRpc (wire-rt (car ra2) lim)))
+                    (bind ((n1e rf/RaftNode) (_o2 (list rl/RaftRpc)) (_r1b (list rf/ReadyItem)) (_p1b (list rf/PersistAction)))
+                      (rf/raft-step n1d (rf/InRpc (wire-rt (car ra3) lim)))
+                      (cluster-commit-loop 1 2200 lim n1e n2b n3b))))))))))))
+
+;; Feed a list of AppendResp acks into leader node 1 and return resulting leader.
+(def- feed-acks ((l rf/RaftNode) (acks (list (pair i64 i64))) (tm i64)) -> rf/RaftNode
+  (feed-acks-to l 1 acks tm))
+
+;; Elect node 1 as Leader for arbitrary peer list (5, 7, 11 nodes) by delivering granted VoteResps.
+(def- elect-leader-for ((peers (list i64)) (voters (list i64))) -> rf/RaftNode
+  (let* ((lim (rl/raft-default-limits))
+         (cfg (rf/make-raftconfig 10 20 3 64 nil nil lim))
+         (n0 (match (rf/raft-new 1 peers cfg 77) ((r/Ok x) x) (_ (error "n0")))))
+    (bind ((n1 rf/RaftNode) (_v (list rl/RaftRpc)) (_r (list rf/ReadyItem)) (_p (list rf/PersistAction)))
+      (rf/raft-step n0 (rf/InRpc (rl/make-raftrpc 2 1 (rl/BodyTimeoutNow (rl/make-timeoutnow 0 2)))))
+      (deliver-votes n1 voters 1))))
+
+;; Deliver granted VoteResp RPCs from voter list vs into candidate node n (self-id).
+(def- deliver-votes-to ((n rf/RaftNode) (self-id i64) (vs (list i64)) (tm i64)) -> rf/RaftNode
+  (if (null vs) n
+    (bind ((n2 rf/RaftNode) (_o (list rl/RaftRpc)) (_r (list rf/ReadyItem)) (_p (list rf/PersistAction)))
+      (rf/raft-step n (rf/InRpc (rl/make-raftrpc (car vs) self-id (rl/BodyVoteResp (rl/make-voteresp tm t)))))
+      (deliver-votes-to n2 self-id (cdr vs) tm))))
+
+;; Deliver granted VoteResp RPCs from voter list vs into candidate node 1.
+(def- deliver-votes ((n rf/RaftNode) (vs (list i64)) (tm i64)) -> rf/RaftNode
+  (deliver-votes-to n 1 vs tm))
+
+;; Feed a list of AppendResp acks addressed to leader self-id.
+(def- feed-acks-to ((l rf/RaftNode) (self-id i64) (acks (list (pair i64 i64))) (tm i64)) -> rf/RaftNode
+  (if (null acks) l
+    (let* ((a (car acks)) (rpc (rl/make-raftrpc (car a) self-id (rl/BodyAppendResp (rl/make-appendresp tm t (cdr a) 0 0 (cdr a))))))
+      (bind ((l2 rf/RaftNode) (_o (list rl/RaftRpc)) (_r (list rf/ReadyItem)) (_p (list rf/PersistAction)))
+        (rf/raft-step l (rf/InRpc rpc))
+        (feed-acks-to l2 self-id (cdr acks) tm)))))
+
+;; Build ascending integer list [lo..hi].
+(def- range-list ((lo i64) (hi i64) (acc (list i64))) -> (list i64)
+  (if (fx< hi lo) acc (range-list lo (fx- hi 1) (cons hi acc))))
+
+;; Build 101-peer anti-quicksort median-of-3 killer [2,4,..,100,101,99,97,..,1] (leader=51, peer 50=100 last).
+(def- anti-qsort-acks ((i i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (cond ((fx> i 101) (reverse (cons (cons 50 100) acc)))
+        ((or (fx= i 50) (fx= i 51)) (anti-qsort-acks (fx+ i 1) acc))
+        ((fx< i 50) (anti-qsort-acks (fx+ i 1) (cons (cons i (fxshl i 1)) acc)))
+        (t (anti-qsort-acks (fx+ i 1) (cons (cons i (fx- 203 (fxshl i 1))) acc)))))
+
+;; Build 101-peer high-side anti-quicksort killer [100,98,..,2,1,3,..,99,101] with leader at slot 50 (node 51):
+;; med3(100, 101, 99) = 100 puts 101 at slot 0, then recurses right with lo > 0 into descending/ascending killer so
+;; heap-kth-desc runs on a subrange with lo > 0 and non-trivial heap-build index (m/2 - 1).
+(def- anti-qsort-hi-acks ((i i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (cond ((fx> i 101) (reverse (cons (cons 1 100) acc)))
+        ((or (fx= i 1) (fx= i 51)) (anti-qsort-hi-acks (fx+ i 1) acc))
+        ((fx<= i 50) (anti-qsort-hi-acks (fx+ i 1) (cons (cons i (fx- 102 (fxshl i 1))) acc)))
+        (t (anti-qsort-hi-acks (fx+ i 1) (cons (cons i (fx- (fxshl (fx- i 51) 1) 1)) acc)))))
+
+;; Test 6: Exported raft-log-try-append-one & raft-log-try-append-rpc dc==0 empty-log & caught-up-log parity.
+(def- test-try-append-dc0-parity () -> bool
+  (let* ((lg0 (rl/raft-log-empty (list 1 2 3)))
+         (e1 (rl/make-logentry 1 1 (rl/EntryNormal) (mk-cmd16 1)))
+         (req-e0 (rl/make-appendreq 1 1 0 0 0 1 (list e1)))
+         (req-e1 (rl/make-appendreq 1 1 0 0 1 1 (list e1)))
+         (lg5 (propose-u16-range lg0 1 1 5))
+         (e6 (rl/make-logentry 1 6 (rl/EntryNormal) (mk-cmd16 6)))
+         (req-c0 (rl/make-appendreq 1 1 5 1 5 6 (list e6)))
+         (req-c1 (rl/make-appendreq 1 1 5 1 6 6 (list e6)))
+         (hp-dc0 (fxor (fxshl 2 8) (fxor (fxshl 1 20) (fxshl 4095 44))))
+         (ok-empty-0 (bind ((lg-a rl/RaftLog) (ci i64) (_ce rl/LogEntry) (_es (list rl/LogEntry)) (resp rl/AppendResp))
+                       (rl/raft-log-try-append-one lg0 req-e0 1 1 0 4095)
+                       (and (fx= ci 0) (fx= (rl/raft-log-last-index lg-a) 1) (rl/appendresp-success resp))))
+         (ok-empty-1 (bind ((lg-a rl/RaftLog) (ci i64) (_ce rl/LogEntry) (_es (list rl/LogEntry)) (resp rl/AppendResp))
+                       (rl/raft-log-try-append-one lg0 req-e1 1 1 0 4095)
+                       (and (fx= ci 1) (fx= (rl/raft-log-last-index lg-a) 1) (rl/appendresp-success resp))))
+         (ok-cu-0 (bind ((lg-a rl/RaftLog) (ci i64) (_ce rl/LogEntry) (_es (list rl/LogEntry)) (_resp rl/AppendResp))
+                    (rl/raft-log-try-append-one lg5 req-c0 1 1 5 4095)
+                    (and (fx= ci 5) (fx= (rl/raft-log-last-index lg-a) 6))))
+         (ok-cu-1 (bind ((lg-a rl/RaftLog) (ci i64) (_ce rl/LogEntry) (_es (list rl/LogEntry)) (_resp rl/AppendResp))
+                    (rl/raft-log-try-append-one lg5 req-c1 1 1 5 4095)
+                    (and (fx= ci 6) (fx= (rl/raft-log-last-index lg-a) 6))))
+         (ok-rpc-0 (bind ((lg-a rl/RaftLog) (res i64) (_ce rl/LogEntry) (_rpc rl/RaftRpc))
+                     (rl/raft-log-try-append-rpc lg0 req-e0 1 hp-dc0)
+                     (and (fx= res 0) (fx= (rl/raft-log-last-index lg-a) 1))))
+         (ok-rpc-1 (bind ((lg-a rl/RaftLog) (res i64) (_ce rl/LogEntry) (_rpc rl/RaftRpc))
+                     (rl/raft-log-try-append-rpc lg0 req-e1 1 hp-dc0)
+                     (and (fx= res 1) (fx= (rl/raft-log-last-index lg-a) 1)))))
+    (and ok-empty-0 ok-empty-1 ok-cu-0 ok-cu-1 ok-rpc-0 ok-rpc-1)))
+
+;; Propose n entries on leader without waiting for acks.
+(def- propose-k ((l rf/RaftNode) (k i64)) -> rf/RaftNode
+  (if (fx<= k 0) l
+    (bind ((l2 rf/RaftNode) (_o (list rl/RaftRpc)) (_r (list rf/ReadyItem)) (_p (list rf/PersistAction)))
+      (rf/raft-step l (rf/InPropose (mk-cmd16 k)))
+      (propose-k l2 (fx- k 1)))))
+
+;; Elect leader node 51 in a 101-node cluster and propose 100 entries (last-index=101).
+(def- mk-leader-101 () -> rf/RaftNode
+  (let* ((lim101 (rl/make-raftlimits 4096 65536 262144 1048576 1048576 128 256))
+         (cfg101 (rf/make-raftconfig 10 20 3 64 nil nil lim101))
+         (n101-0 (match (rf/raft-new 51 (range-list 1 101 nil) cfg101 101) ((r/Ok x) x) (_ (error "n101")))))
+    (bind ((c rf/RaftNode) (_v (list rl/RaftRpc)) (_r (list rf/ReadyItem)) (_p (list rf/PersistAction)))
+      (rf/raft-step n101-0 (rf/InRpc (rl/make-raftrpc 1 51 (rl/BodyTimeoutNow (rl/make-timeoutnow 0 1)))))
+      (propose-k (deliver-votes-to c 51 (range-list 1 50 nil) 1) 100))))
+
+;; Test 5: 5/7/11-node out-of-order/stale/duplicate acks + 101-peer low-side & high-side anti-quicksort introselect tests.
+(def- test-multinode-quorum-select () -> bool
+  (let* (;; 7-node leader (quorum=4, self at 10): out-of-order acks -> sorted desc [10,9,8,7,6,5,3] -> 4th=7.
+         (l7a (propose-k (elect-leader-for (list 1 2 3 4 5 6 7) (list 2 3 4)) 9))
+         (l7b (feed-acks l7a (list (cons 7 3) (cons 2 9) (cons 6 5) (cons 3 8) (cons 5 6) (cons 4 7)) 1))
+         ;; Stale ack (peer 2 reports old match 2 < commit 7) must not regress commit-index.
+         (l7c (feed-acks l7b (list (cons 2 2) (cons 7 10)) 1))
+         ;; 11-node leader (quorum=6, self at 12): out-of-order with duplicates -> [12,11,10,9,9,8,7,6,5,4,3] -> 6th=8.
+         (l11a (propose-k (elect-leader-for (list 1 2 3 4 5 6 7 8 9 10 11) (list 2 3 4 5 6)) 11))
+         (l11b (feed-acks l11a (list (cons 11 3) (cons 2 11) (cons 10 4) (cons 3 10) (cons 9 5)
+                                     (cons 4 9) (cons 8 6) (cons 5 9) (cons 7 7) (cons 6 8)) 1))
+         ;; 5-node leader (quorum=3, self at 6): stale & out-of-order -> [6,5,4,2,1] -> 3rd=4.
+         (l5a (propose-k (elect-leader-for (list 1 2 3 4 5) (list 2 3)) 5))
+         (l5b (feed-acks l5a (list (cons 5 1) (cons 2 5) (cons 4 2) (cons 3 4) (cons 2 1)) 1))
+         ;; 101-node anti-quicksort median-of-3 killers (lo==0 and lo>0 subranges): 51st largest of 1..101 is 51.
+         (l101-base (mk-leader-101))
+         (l101-lo (feed-acks-to l101-base 51 (anti-qsort-acks 1 nil) 1))
+         (l101-hi (feed-acks-to l101-base 51 (anti-qsort-hi-acks 1 nil) 1))
+         ;; 17-node leader at node 9 (slot 8 = 17): perturbed median-of-3 killer [2,4,6,8,16,12,14,10,17,15,13,11,9,7,5,3,1] -> 9th=9.
+         (cfg17 (rf/make-raftconfig 10 20 3 64 nil nil (rl/raft-default-limits)))
+         (n17-0 (match (rf/raft-new 9 (range-list 1 17 nil) cfg17 17) ((r/Ok x) x) (_ (error "n17"))))
+         (l17-a (bind ((c rf/RaftNode) (_v (list rl/RaftRpc)) (_r (list rf/ReadyItem)) (_p (list rf/PersistAction)))
+                  (rf/raft-step n17-0 (rf/InRpc (rl/make-raftrpc 1 9 (rl/BodyTimeoutNow (rl/make-timeoutnow 0 1)))))
+                  (propose-k (deliver-votes-to c 9 (range-list 1 8 nil) 1) 16)))
+         (l17-b (feed-acks-to l17-a 9
+                  (list (cons 1 2) (cons 2 4) (cons 3 6) (cons 4 8) (cons 6 12) (cons 7 14) (cons 8 10)
+                        (cons 10 15) (cons 11 13) (cons 12 11) (cons 13 9) (cons 14 7) (cons 15 5)
+                        (cons 16 3) (cons 17 1) (cons 5 16)) 1)))
+    (and (fx= (rf/raftnode-commit-index l7b) 7)
+         (fx= (rf/raftnode-commit-index l7c) 8)
+         (fx= (rf/raftnode-commit-index l11b) 8)
+         (fx= (rf/raftnode-commit-index l5b) 4)
+         (fx= (rf/raftnode-commit-index l101-lo) 51)
+         (fx= (rf/raftnode-commit-index l101-hi) 51)
+         (fx= (rf/raftnode-commit-index l17-b) 9))))
+
+;; Entry point: raises on any failure (so Wasm32 WASI fails closed) and returns marker when all 6 suites pass.
+(def main () -> str
+  (cond
+    ((not (test-chunk32-boundaries)) (error "FAIL: chunk32 boundaries"))
+    ((not (test-conf-and-restart-fast-scans)) (error "FAIL: conf/restart fast scans"))
+    ((not (test-wire-codec-boundaries)) (error "FAIL: wire codec boundaries"))
+    ((not (test-o1-stack-cluster)) (error "FAIL: o1 stack cluster"))
+    ((not (test-multinode-quorum-select)) (error "FAIL: multinode quorum select"))
+    ((not (test-try-append-dc0-parity)) (error "FAIL: try-append dc==0 parity"))
+    (t "RAFT_OPT_REGRESS_OK ALL_TESTS_PASSED")))

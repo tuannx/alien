@@ -1,0 +1,757 @@
+;;; lib/os/hal_spinor.aln -- Read-only v1 SPI-NOR discovery, SFDP, supported-part table and read transducers
+;;;
+;;; Pure (--caps none) control-plane transducers (DrvState, DevEvent) -> DrvStep layered over os.hal_spi.
+;;; Implements only the read side per Section 6.2 (raw flash is read-only in v1): JEDEC ID (0x9F), multi-step
+;;; SFDP header + BFPT + 4BAIT parsing at arbitrary 24-bit pointers (0x5A), per-part factory unique-ID read,
+;;; WIP polling with WaitEvent and max-read-us deadline (0x05), and 3-byte (0x03) / dedicated 4-byte (0x13)
+;;; reads. Every emitted SPI command frame is checked against the read-only opcode allowlist (spinor-ro-op-p).
+;;; Read and FlashChip entry points require a qualified SpinorBound attachment produced from discovery.
+;;; Specification: docs/ALIEN-OS-HW-HAL-DESIGN.md (Sections 3.2, 3.3, 4.2, 6.2, 6.3, A.1).
+
+(module os.hal_spinor
+  (export
+    SPINOR-OP-RDID SPINOR-OP-RDSR SPINOR-OP-RDSFDP SPINOR-OP-RDUID
+    SPINOR-OP-READ-3B SPINOR-OP-READ-4B
+    SPINOR-LIMIT-3B SPINOR-MAX-READ SPINOR-CHUNK-SZ SPINOR-SR-WIP
+    SpinorPart make-spinorpart spinorpart-p spinorpart-jedec-id spinorpart-density
+    spinorpart-eblk spinorpart-ppage spinorpart-addr-bytes spinorpart-has-4b-ops
+    spinorpart-part-flags spinorpart-max-read-us spinorpart-uid-op
+    spinorpart-uid-dummy spinorpart-uid-len
+    SpinorSfdp make-spinorsfdp spinorsfdp-p spinorsfdp-rev-major spinorsfdp-rev-minor
+    spinorsfdp-density spinorsfdp-addr-mode spinorsfdp-has-4k spinorsfdp-has-4b-read
+    spinorsfdp-has-4b-fast
+    SpinorBound spinorbound-p spinorbound-part spinorbound-addr-bytes
+    spinorbound-has-4b-ops spinorbound-uid spinorbound-cfg spinorbound-attach-id
+    spinorbound-gen spinorbound-qualified
+    spinor-ro-op-p spinor-supported-parts spinor-lookup-part spinor-part-allowed-p
+    spinor-parse-sfdp spinor-bind-from-id spinor-bound-ok-p
+    spinor-status-begin spinor-id-begin spinor-read-begin spinor-make-flashchip spinor-step)
+
+  (import result :as res)
+  (import os.hal_core :as core)
+  (import os.hal_types :as ht)
+  (import os.hal_spi :as spi)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants, read-only opcode allowlist, part table and SFDP parser
+  ;; ---------------------------------------------------------------------------
+
+  ;; SPI-NOR Read JEDEC ID opcode (0x9F).
+  (def SPINOR-OP-RDID () -> i64 159)
+  ;; SPI-NOR Read Status Register 1 opcode (0x05).
+  (def SPINOR-OP-RDSR () -> i64 5)
+  ;; SPI-NOR Read SFDP opcode (0x5A).
+  (def SPINOR-OP-RDSFDP () -> i64 90)
+  ;; SPI-NOR Winbond/GigaDevice Read Unique ID opcode (0x4B).
+  (def SPINOR-OP-RDUID () -> i64 75)
+  ;; SPI-NOR 3-byte address Read opcode (0x03).
+  (def SPINOR-OP-READ-3B () -> i64 3)
+  ;; SPI-NOR dedicated 4-byte address Read opcode (0x13).
+  (def SPINOR-OP-READ-4B () -> i64 19)
+  ;; Maximum density addressable with 3-byte commands (16 MiB).
+  (def SPINOR-LIMIT-3B () -> i64 16777216)
+  ;; Maximum byte count per single read operation (64 KiB).
+  (def SPINOR-MAX-READ () -> i64 65536)
+  ;; Data bytes read per SPI frame chunk.
+  (def SPINOR-CHUNK-SZ () -> i64 256)
+  ;; Status register bit 0: Write In Progress (WIP).
+  (def SPINOR-SR-WIP () -> i64 1)
+
+  ;; True iff op is in the strict v1 read-only SPI-NOR opcode allowlist.
+  (def spinor-ro-op-p ((op i64)) -> bool
+    (or (fx= op (SPINOR-OP-RDID))
+        (fx= op (SPINOR-OP-RDSR))
+        (fx= op (SPINOR-OP-RDSFDP))
+        (fx= op (SPINOR-OP-RDUID))
+        (fx= op (SPINOR-OP-READ-3B))
+        (fx= op (SPINOR-OP-READ-4B))))
+
+  ;; Supported SPI-NOR part descriptor keyed by 24-bit JEDEC ID; part-flags is 0 in v1 (read-only).
+  (struct SpinorPart
+    (jedec-id i64) (density i64) (eblk i64) (ppage i64) (addr-bytes i64)
+    (has-4b-ops bool) (part-flags i64) (max-read-us i64)
+    (uid-op i64) (uid-dummy i64) (uid-len i64))
+
+  ;; Parsed SFDP summary (Basic Flash Parameter Table and optional 4-Byte Address Instruction Table).
+  (struct SpinorSfdp
+    (rev-major i64) (rev-minor i64) (density i64) (addr-mode i64)
+    (has-4k bool) (has-4b-read bool) (has-4b-fast bool))
+
+  ;; Qualified SPI-NOR attachment produced exclusively from discovery (RDID + SFDP + per-part UID)
+  ;; and bound to exact SpiCfg equality, attachment id and live generation.
+  (struct SpinorBound
+    (part SpinorPart) (addr-bytes i64) (has-4b-ops bool) (uid str)
+    (cfg spi/SpiCfg) (attach-id i64) (gen i64) (qualified bool))
+
+  ;; Encode signed 64-bit integer x into 8 exact little-endian bytes.
+  (def- enc-u64 ((x i64)) -> str
+    (cat (bytes-u32 (fxand x 4294967295)) (bytes-u32 (fxand (fxshr x 32) 4294967295))))
+
+  ;; Decode 8 exact little-endian bytes at off into a 64-bit integer.
+  (def- dec-u64 ((bs str) (off i64)) -> i64
+    (fxor (bytes-u32-at bs off) (fxshl (bytes-u32-at bs (fx+ off 4)) 32)))
+
+  ;; Serialize 16-word SpiCfg slice ws[base..base+15] into 64 exact LE bytes (uncolliding).
+  (def- cfg-ws-to-bytes ((ws (vec i64)) (base i64) (i i64) (acc str)) -> str
+    (if (fx>= i 16)
+      acc
+      (cfg-ws-to-bytes ws base (fx+ i 1) (cat acc (bytes-u32 (at ws (fx+ base i)))))))
+
+  ;; Parse 64 exact LE bytes at off into a 16-word vector and reconstruct SpiCfg.
+  (def- bytes-to-cfg ((bs str) (off i64)) -> spi/SpiCfg
+    (let ((w (vec (bytes-u32-at bs off) (bytes-u32-at bs (fx+ off 4)) (bytes-u32-at bs (fx+ off 8))
+                  (bytes-u32-at bs (fx+ off 12)) (bytes-u32-at bs (fx+ off 16)) (bytes-u32-at bs (fx+ off 20))
+                  (bytes-u32-at bs (fx+ off 24)) (bytes-u32-at bs (fx+ off 28)) (bytes-u32-at bs (fx+ off 32))
+                  (bytes-u32-at bs (fx+ off 36)) (bytes-u32-at bs (fx+ off 40)) (bytes-u32-at bs (fx+ off 44))
+                  (bytes-u32-at bs (fx+ off 48)) (bytes-u32-at bs (fx+ off 52)) (bytes-u32-at bs (fx+ off 56))
+                  (bytes-u32-at bs (fx+ off 60)))))
+      (spi/spi-words-to-cfg w 0)))
+
+  ;; Supported-part table for v1 SPI-NOR devices; journal flags cleared (0); UID opcode/len per part.
+  (def spinor-supported-parts () -> (list SpinorPart)
+    (list (make-spinorpart 15679512 16777216 4096 256 3 nil 0 50000 75 4 8)
+          (make-spinorpart 15679513 33554432 4096 256 4 t 0 50000 75 4 8)
+          (make-spinorpart 12722199 8388608 4096 256 3 nil 0 50000 0 0 0)
+          (make-spinorpart 2144793 33554432 4096 256 4 t 0 50000 0 0 0)
+          (make-spinorpart 13123608 16777216 4096 256 3 nil 0 50000 75 4 8)))
+
+  ;; Search supported-part list for exact 24-bit jedec-id.
+  (def- lookup-loop ((jid i64) (ps (list SpinorPart))) -> (res/Option SpinorPart)
+    (cond
+      ((null ps) (res/None))
+      ((fx= (spinorpart-jedec-id (car ps)) jid) (res/Some (car ps)))
+      (t (lookup-loop jid (cdr ps)))))
+
+  ;; Look up a 24-bit JEDEC ID in the supported-part table.
+  (def spinor-lookup-part ((jedec-id i64)) -> (res/Option SpinorPart)
+    (lookup-loop jedec-id (spinor-supported-parts)))
+
+  ;; True iff x is a positive power of two.
+  (def- pow2-p ((x i64)) -> bool
+    (and (fx>= x 1) (fx= (fxand x (fx- x 1)) 0)))
+
+  ;; Validate part geometry and enforce Section 6.3: >16 MiB requires dedicated 4-byte opcodes.
+  (def spinor-part-allowed-p ((part SpinorPart)) -> (res/Result bool str)
+    (let ((den (spinorpart-density part)) (eb (spinorpart-eblk part))
+          (pp (spinorpart-ppage part)) (ab (spinorpart-addr-bytes part))
+          (h4 (spinorpart-has-4b-ops part)) (uop (spinorpart-uid-op part))
+          (ulen (spinorpart-uid-len part)))
+      (cond
+        ((or (fx<= (spinorpart-jedec-id part) 0) (fx> (spinorpart-jedec-id part) 16777215))
+         (res/Err "ERR_ARG"))
+        ((or (not (pow2-p den)) (fx< den 65536) (not (fx= eb 4096)) (not (pow2-p pp)) (fx> pp eb))
+         (res/Err "ERR_ARG"))
+        ((not (or (fx= ab 3) (fx= ab 4))) (res/Err "ERR_ARG"))
+        ((and (fx> den (SPINOR-LIMIT-3B)) (not (and (fx= ab 4) h4))) (res/Err "ERR_KIND"))
+        ((and (fx= ab 4) (not h4)) (res/Err "ERR_KIND"))
+        ((or (not (fx= (spinorpart-part-flags part) 0))
+             (fx<= (spinorpart-max-read-us part) 0)
+             (fx> (spinorpart-max-read-us part) 60000000))
+         (res/Err "ERR_ARG"))
+        ((and (not (fx= uop 0))
+              (or (not (spinor-ro-op-p uop)) (fx< (spinorpart-uid-dummy part) 0)
+                  (fx> (spinorpart-uid-dummy part) 16) (fx<= ulen 0) (fx> ulen 16)))
+         (res/Err "ERR_ARG"))
+        (t (res/Ok t)))))
+
+  ;; Decode SFDP BFPT DW2 density field into byte count (0 if invalid).
+  (def- decode-sfdp-density ((dw2 i64)) -> i64
+    (if (fx= (fxand dw2 2147483648) 0)
+      (fxshr (fx+ dw2 1) 3)
+      (let ((exp (fxand dw2 2147483647)))
+        (if (or (fx< exp 19) (fx> exp 48)) 0 (fxshl 1 (fx- exp 3))))))
+
+  ;; Scan SFDP parameter headers; requires major rev == 1 and DW11 span (>= 11 DWORDs) for BFPT rev >= 1.5.
+  (def- scan-sfdp-hdrs ((buf str) (idx i64) (nph i64) (bo i64) (bdw i64)
+                        (t4o i64) (t4dw i64)) -> (vec i64)
+    (if (fx>= idx nph)
+      (vec bo bdw t4o t4dw 0)
+      (let* ((ho (fx+ 8 (fx* idx 8)))
+             (id-lo (byte buf ho))
+             (rev-min (byte buf (fx+ ho 1)))
+             (rev-maj (byte buf (fx+ ho 2)))
+             (dwlen (byte buf (fx+ ho 3)))
+             (ptr (fxor (byte buf (fx+ ho 4))
+                        (fxor (fxshl (byte buf (fx+ ho 5)) 8) (fxshl (byte buf (fx+ ho 6)) 16))))
+             (id-hi (byte buf (fx+ ho 7))))
+        (cond
+          ((not (fx= rev-maj 1)) (vec -1 0 -1 0 1))
+          ((and (fx= id-lo 0) (fx= id-hi 255))
+           (if (or (fx< dwlen 9) (and (fx>= rev-min 5) (fx< dwlen 11)))
+             (vec -1 0 -1 0 1)
+             (scan-sfdp-hdrs buf (fx+ idx 1) nph ptr dwlen t4o t4dw)))
+          ((and (fx= id-lo 132) (fx= id-hi 255))
+           (if (fx< dwlen 2)
+             (vec -1 0 -1 0 1)
+             (scan-sfdp-hdrs buf (fx+ idx 1) nph bo bdw ptr dwlen)))
+          (t (scan-sfdp-hdrs buf (fx+ idx 1) nph bo bdw t4o t4dw))))))
+
+  ;; True iff BFPT address-mode field amode (0=3B, 1=3B/4B, 2=4B-only) is valid for density den.
+  (def- sfdp-amode-ok-p ((den i64) (amode i64)) -> bool
+    (if (fx> den (SPINOR-LIMIT-3B))
+      (or (fx= amode 1) (fx= amode 2))
+      (or (fx= amode 0) (fx= amode 1))))
+
+  ;; True iff 4BAIT DWORD1 is neither erased (0xFFFFFFFF) nor empty and advertises dedicated 0x13 4B READ.
+  (def- sfdp-4bait-read-p ((t4w1 i64)) -> bool
+    (let ((u (fxand t4w1 4294967295)))
+      (and (not (fx= u 0)) (not (fx= u 4294967295)) (not (fx= (fxand u 1) 0)))))
+
+  ;; True iff two non-empty byte ranges [a, a + la) and [b, b + lb) do not overlap (overflow-free).
+  (def- disjoint-p ((a i64) (la i64) (b i64) (lb i64)) -> bool
+    (or (fx<= la 0)
+      (fx<= lb 0)
+      (cond
+        ((fx>= a b)
+         (if (and (fx>= a 0) (fx< b 0)) (or (fx>= a lb) (fx<= b (fx- a lb))) (fx>= (fx- a b) lb)))
+        ((and (fx>= b 0) (fx< a 0)) (or (fx>= b la) (fx<= a (fx- b la))))
+        (t (fx>= (fx- b a) la)))))
+
+  ;; Validate BFPT DWORDs (DW1 4K+opcode+amode, DW2 density, DW8 erase geometry, DW11 page size).
+  ;; Shared by spinor-parse-sfdp and staged discovery; rejects missing/zero DW11 page exponent and DW1/DW8 mismatch.
+  (def- bfpt-validate ((bbuf str) (bdw i64) (exp-den i64) (exp-eblk i64) (exp-ppage i64)) -> (res/Result (vec i64) str)
+    (if (or (fx< bdw 9) (fx< (len bbuf) 36))
+      (res/Err "ERR_CORRUPT")
+      (let* ((dw1 (bytes-u32-at bbuf 0)) (dw2 (bytes-u32-at bbuf 4)) (dw8 (bytes-u32-at bbuf 28))
+             (den (decode-sfdp-density dw2)) (amode (fxand (fxshr dw1 17) 3))
+             (has4k (fx= (fxand dw1 3) 1)) (op4k (fxand (fxshr dw1 8) 255))
+             (sz1 (fxand dw8 255)) (op1 (fxand (fxshr dw8 8) 255))
+             (erase-cons (or (not (fx= sz1 12)) (fx= op1 op4k)))
+             (pg-ok (if (fx>= bdw 11)
+                      (and (fx>= (len bbuf) 44)
+                           (let ((psz (fxand (fxshr (bytes-u32-at bbuf 40) 4) 15)))
+                             (and (fx>= psz 6) (fx<= psz 12)
+                                  (or (fx= exp-ppage 0) (fx= (fxshl 1 psz) exp-ppage)))))
+                      t)))
+        (if (and has4k (not (fx= op4k 0)) (not (fx= op4k 255))
+                 (fx> den 0) (pow2-p den) (sfdp-amode-ok-p den amode)
+                 (or (fx= exp-den 0) (fx= den exp-den))
+                 (fx>= sz1 12) (fx<= sz1 20) (not (fx= op1 0)) (not (fx= op1 255)) erase-cons
+                 (or (fx= exp-eblk 0) (fx= (fxshl 1 sz1) exp-eblk))
+                 pg-ok)
+          (res/Ok (vec den amode))
+          (res/Err "ERR_CORRUPT")))))
+
+  ;; Parse a complete SFDP buffer (rev major == 1, BFPT >= 9 DWORDs with erase/page geometry, optional 4BAIT).
+  (def spinor-parse-sfdp ((buf str)) -> (res/Result SpinorSfdp str)
+    (cond
+      ((fx< (len buf) 16) (res/Err "ERR_CORRUPT"))
+      ((not (and (fx= (byte buf 0) 83) (fx= (byte buf 1) 70)
+                 (fx= (byte buf 2) 68) (fx= (byte buf 3) 80)))
+       (res/Err "ERR_CORRUPT"))
+      (t
+       (let* ((rmin (byte buf 4)) (rmaj (byte buf 5)) (nph (fx+ (byte buf 6) 1))
+              (hdr-end (fx+ 8 (fx* nph 8))))
+         (if (or (not (fx= rmaj 1)) (fx> nph 8) (fx< (len buf) hdr-end))
+           (res/Err "ERR_CORRUPT")
+           (let* ((hs (scan-sfdp-hdrs buf 0 nph -1 0 -1 0))
+                  (bo (at hs 0)) (bdw (at hs 1)) (t4o (at hs 2)) (t4dw (at hs 3)) (herr (at hs 4)))
+             (if (or (not (fx= herr 0)) (fx< bo hdr-end) (fx< bdw 9)
+                     (fx> bo (len buf)) (fx> (fx* bdw 4) (fx- (len buf) bo)))
+               (res/Err "ERR_CORRUPT")
+               (match (bfpt-validate (sub buf bo (fx+ bo (fx* bdw 4))) bdw 0 0 0)
+                 ((res/Err tok) (res/Err tok))
+                 ((res/Ok da)
+                  (let* ((den (at da 0)) (amode (at da 1))
+                         (t4-present (fx>= t4o 0))
+                         (t4-fit (and t4-present (fx>= t4o hdr-end) (fx>= t4dw 2)
+                                      (fx<= t4o (len buf)) (fx<= (fx* t4dw 4) (fx- (len buf) t4o))
+                                      (disjoint-p bo (fx* bdw 4) t4o (fx* t4dw 4)))))
+                    (if (and t4-present (not t4-fit))
+                      (res/Err "ERR_CORRUPT")
+                      (let* ((t4w1 (if t4-fit (bytes-u32-at buf t4o) 0))
+                             (t4-erased (and t4-fit (fx= (fxand t4w1 4294967295) 4294967295)))
+                             (h4r (and t4-fit (sfdp-4bait-read-p t4w1)))
+                             (h4f (and t4-fit (not t4-erased) (not (fx= (fxand t4w1 2) 0)))))
+                        (cond
+                          (t4-erased (res/Err "ERR_CORRUPT"))
+                          ((and (not h4r) (or (fx> den (SPINOR-LIMIT-3B)) (not (fx= amode 0))))
+                           (res/Err "ERR_KIND"))
+                          (t (res/Ok (make-spinorsfdp rmaj rmin den amode t h4r h4f))))))))))))))))
+
+  ;; Verify that bound is a qualified discovery attachment bound to healthy port, exact SpiCfg, attach-id and gen.
+  (def spinor-bound-ok-p ((port spi/SpiPort) (bound SpinorBound) (attach-id i64) (gen i64)) -> bool
+    (let ((cfg (spi/spiport-cfg port)))
+      (if (or (spi/spiport-dirty port) (not (spi/spi-cfg-ok-p cfg))
+              (not (spinorbound-qualified bound)) (fx<= attach-id 0) (fx<= gen 0)
+              (not (fx= (spinorbound-attach-id bound) attach-id))
+              (not (fx= (spinorbound-gen bound) gen))
+              (not (equal (spinorbound-cfg bound) cfg)))
+        nil
+        (let ((p (spinorbound-part bound)) (ab (spinorbound-addr-bytes bound))
+              (h4 (spinorbound-has-4b-ops bound)) (uid (spinorbound-uid bound)))
+          (match (spinor-lookup-part (spinorpart-jedec-id p))
+            ((res/None) nil)
+            ((res/Some lp)
+             (and (fx= (spinorpart-density p) (spinorpart-density lp))
+                  (fx= (spinorpart-eblk p) (spinorpart-eblk lp))
+                  (fx= (spinorpart-ppage p) (spinorpart-ppage lp))
+                  (fx= (spinorpart-part-flags p) (spinorpart-part-flags lp))
+                  (fx= (spinorpart-max-read-us p) (spinorpart-max-read-us lp))
+                  (fx= (spinorpart-uid-op p) (spinorpart-uid-op lp))
+                  (fx= (spinorpart-uid-dummy p) (spinorpart-uid-dummy lp))
+                  (fx= (len uid) (spinorpart-uid-len lp))
+                  (fx= ab (spinorpart-addr-bytes lp))
+                  (if h4 (spinorpart-has-4b-ops lp) (not (spinorpart-has-4b-ops lp)))
+                  (or (fx= ab 3) (and (fx= ab 4) h4))
+                  (or (fx<= (spinorpart-density lp) (SPINOR-LIMIT-3B)) (and (fx= ab 4) h4)))))))))
+
+  ;; Build a qualified SpinorBound from a successful spinor-id-begin DevOutcome matching exact port cfg, 64-bit attach-id and gen.
+  (def spinor-bind-from-id ((port spi/SpiPort) (out ht/DevOutcome) (attach-id i64) (gen i64)) -> (res/Result SpinorBound str)
+    (let ((cfg (spi/spiport-cfg port)))
+      (if (or (spi/spiport-dirty port) (not (spi/spi-cfg-ok-p cfg))
+              (fx<= attach-id 0) (fx<= gen 0) (not (fx= (ht/dev-outcome-tag out) 0)))
+        (res/Err "ERR_ARG")
+        (match (ht/dev-outcome-value out)
+          ((ht/DvBytes bs)
+           (if (fx< (len bs) 87)
+             (res/Err "ERR_CORRUPT")
+             (let* ((jid (bytes-u32-at bs 0)) (ab (byte bs 4)) (h4 (fx= (byte bs 5) 1))
+                    (ul (byte bs 6)) (aid (dec-u64 bs 7)) (pgen (dec-u64 bs 15))
+                    (pcfg (bytes-to-cfg bs 23)))
+               (cond
+                 ((not (fx= (len bs) (fx+ 87 ul))) (res/Err "ERR_CORRUPT"))
+                 ((or (not (fx= aid attach-id)) (not (fx= pgen gen)) (not (equal pcfg cfg)))
+                  (res/Err "ERR_RIGHTS"))
+                 (t
+                  (match (spinor-lookup-part jid)
+                    ((res/None) (res/Err "ERR_KIND"))
+                    ((res/Some part)
+                     (let ((b (make-spinorbound part ab h4 (sub bs 87 (len bs)) cfg attach-id gen t)))
+                       (if (spinor-bound-ok-p port b attach-id gen) (res/Ok b) (res/Err "ERR_KIND"))))))))))
+          (_ (res/Err "ERR_ARG"))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Read-only frame builders and inner SPI delegation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Fill n zero bytes into an affine strbuf.
+  (def- zero-pad-loop ((n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (zero-pad-loop (fx- n 1) (strbuf-push-byte! sb 0))))
+
+  ;; Build a string of n zero dummy bytes in O(n) via one pre-sized affine strbuf.
+  (def- zero-pad ((n i64)) -> str
+    (if (fx<= n 0) "" (zero-pad-loop n (strbuf-new n))))
+
+  ;; Build a 3-byte or 4-byte big-endian address read command frame followed by dlen dummy bytes.
+  (def- read-cmd-frame ((use-4b bool) (off i64) (dlen i64)) -> str
+    (let ((hdr (if use-4b
+                 (cat (bytes-byte (SPINOR-OP-READ-4B))
+                      (bytes-byte (fxand (fxshr off 24) 255))
+                      (bytes-byte (fxand (fxshr off 16) 255))
+                      (bytes-byte (fxand (fxshr off 8) 255))
+                      (bytes-byte (fxand off 255)))
+                 (cat (bytes-byte (SPINOR-OP-READ-3B))
+                      (bytes-byte (fxand (fxshr off 16) 255))
+                      (bytes-byte (fxand (fxshr off 8) 255))
+                      (bytes-byte (fxand off 255))))))
+      (cat hdr (zero-pad dlen))))
+
+  ;; Build an RDSFDP command frame at 24-bit addr with 1 dummy byte and dlen data bytes.
+  (def- sfdp-at-frame ((addr i64) (dlen i64)) -> str
+    (cat (bytes-byte (SPINOR-OP-RDSFDP))
+         (bytes-byte (fxand (fxshr addr 16) 255))
+         (bytes-byte (fxand (fxshr addr 8) 255))
+         (bytes-byte (fxand addr 255))
+         (bytes-byte 0)
+         (zero-pad dlen)))
+
+  ;; Build a per-part unique-ID read frame (uid-op + uid-dummy + uid-len).
+  (def- uid-cmd-frame ((uop i64) (udum i64) (ulen i64)) -> str
+    (cat (bytes-byte uop) (zero-pad (fx+ udum ulen))))
+
+  ;; Build outer 30-word state vector: [0]=op [1..16]=spi-cfg [17]=sph [18]=sip [19]=stlen
+  ;; [20]=set [21]=sec [22]=alen [23..27]=a..e (flash scratch) [28]=attach-id [29]=gen.
+  (def- pack-st ((ph i64) (ws (vec i64)) (sph i64) (sip i64) (stlen i64) (set0 i64) (sec0 i64)
+                 (alen i64) (a i64) (b i64) (c i64) (d i64) (e i64) (bs str)) -> ht/DrvState
+    (ht/make-drvstate ph
+                      (vec (at ws 0) (at ws 1) (at ws 2) (at ws 3) (at ws 4) (at ws 5) (at ws 6)
+                           (at ws 7) (at ws 8) (at ws 9) (at ws 10) (at ws 11) (at ws 12) (at ws 13)
+                           (at ws 14) (at ws 15) (at ws 16) sph sip stlen set0 sec0 alen a b c d e
+                           (at ws 28) (at ws 29))
+                      bs))
+
+  ;; Start a sub-SPI transfer frame after enforcing spinor-ro-op-p on byte 0 (port already checked at *-begin).
+  (def- start-spi ((next-ph i64) (ws (vec i64)) (a i64) (b i64) (c i64) (d i64) (e i64)
+                   (fbuf str) (frame str)) -> ht/DrvStep
+    (let* ((n (len frame))
+           (dw-nat (and (fx= (at ws 1) (spi/SPI-KIND-DW)) (fx= (at ws 9) 0))))
+      (cond
+        ((or (fx<= n 0) (not (spinor-ro-op-p (byte frame 0))))
+         (ht/drv-finish (pack-st 99 ws 0 0 0 0 0 0 a b c d e "") (core/hal-err 1 "ERR_RIGHTS" 0)))
+        ((or (fx> n (spi/SPI-MAX-XFER)) (and dw-nat (fx> n (at ws 8))))
+         (ht/drv-finish (pack-st 99 ws 0 0 0 0 0 0 a b c d e "") (core/hal-err 1 "ERR_LIMIT" n)))
+        (t
+         (let* ((iws0 (vec 3 (at ws 1) (at ws 2) (at ws 3) (at ws 4) (at ws 5) (at ws 6) (at ws 7) (at ws 8)
+                           (at ws 9) (at ws 10) (at ws 11) (at ws 12) (at ws 13) (at ws 14) (at ws 15) (at ws 16)
+                           0 0 n 0 0))
+                (r (spi/spi-step (ht/make-drvstate 0 iws0 frame) (ht/EvStart)))
+                (st2 (ht/drvstep-state r)) (iws (ht/drvstate-words st2)))
+           (if (ht/drvstep-done r)
+             (ht/drv-finish (pack-st 99 ws 0 0 0 0 0 0 a b c d e "") (core/hal-err 1 "ERR_DEV_FAULT" 0))
+             (ht/drv-continue
+               (pack-st next-ph ws (ht/drvstate-phase st2) (at iws 18) (at iws 19) (at iws 20) (at iws 21)
+                        (len fbuf) a b c d e (cat fbuf (ht/drvstate-bytes st2)))
+               (ht/drvstep-ops r))))))))
+
+  ;; Reconstruct inner SPI DrvState from outer state and advance it by one DevEvent.
+  (def- step-inner-spi ((st ht/DrvState) (ws (vec i64)) (ev ht/DevEvent)) -> ht/DrvStep
+    (let* ((alen (at ws 22)) (bs (ht/drvstate-bytes st))
+           (sbs (sub bs alen (len bs)))
+           (iws (vec 3 (at ws 1) (at ws 2) (at ws 3) (at ws 4) (at ws 5) (at ws 6) (at ws 7) (at ws 8)
+                     (at ws 9) (at ws 10) (at ws 11) (at ws 12) (at ws 13) (at ws 14) (at ws 15) (at ws 16)
+                     0 (at ws 18) (at ws 19) (at ws 20) (at ws 21)))
+           (ist (ht/make-drvstate (at ws 17) iws sbs)))
+      (spi/spi-step ist ev)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. State constructors (*-begin) and FlashChip builder
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build a refused initial state (code-id 1 ERR_ARG, 2 ERR_KIND, 3 ERR_STATE).
+  (def- bad-state ((code-id i64)) -> ht/DrvState
+    (ht/make-drvstate 0 (vec 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 code-id 0 0 0 0 0 0) ""))
+
+  ;; Construct initial outer DrvState words for op, cfg, attach-id and gen.
+  (def- init-ws ((op i64) (cfg spi/SpiCfg) (a i64) (b i64) (c i64) (d i64) (e i64) (aid i64) (gen i64)) -> ht/DrvState
+    (let ((cw (spi/spi-cfg-to-words cfg)))
+      (ht/make-drvstate 0
+                        (vec op (at cw 0) (at cw 1) (at cw 2) (at cw 3) (at cw 4) (at cw 5) (at cw 6)
+                             (at cw 7) (at cw 8) (at cw 9) (at cw 10) (at cw 11) (at cw 12) (at cw 13)
+                             (at cw 14) (at cw 15) 0 0 0 0 0 0 a b c d e aid gen)
+                        "")))
+
+  ;; Begin a status register read (RDSR 0x05) on healthy port, returning DvInt sr1.
+  (def spinor-status-begin ((port spi/SpiPort)) -> ht/DrvState
+    (let ((cfg (spi/spiport-cfg port)))
+      (cond ((spi/spiport-dirty port) (bad-state 3))
+            ((not (spi/spi-cfg-ok-p cfg)) (bad-state 1))
+            (t (init-ws 1 cfg 0 0 0 0 0 0 0)))))
+
+  ;; Begin SPI-NOR discovery bound to healthy port, attach-id and live gen (RDID, SFDP, per-part UID).
+  (def spinor-id-begin ((port spi/SpiPort) (attach-id i64) (gen i64)) -> ht/DrvState
+    (let ((cfg (spi/spiport-cfg port)))
+      (cond ((spi/spiport-dirty port) (bad-state 3))
+            ((or (not (spi/spi-cfg-ok-p cfg)) (fx<= attach-id 0) (fx<= gen 0)) (bad-state 1))
+            (t (init-ws 2 cfg 0 0 0 0 0 attach-id gen)))))
+
+  ;; Begin a read-only SPI-NOR range read using a healthy port and qualified SpinorBound for attach-id and gen.
+  (def spinor-read-begin ((port spi/SpiPort) (bound SpinorBound) (attach-id i64) (gen i64) (off i64) (rlen i64)) -> ht/DrvState
+    (let ((cfg (spi/spiport-cfg port)))
+      (cond
+        ((spi/spiport-dirty port) (bad-state 3))
+        ((not (spi/spi-cfg-ok-p cfg)) (bad-state 1))
+        ((not (spinor-bound-ok-p port bound attach-id gen)) (bad-state 2))
+        (t
+         (let* ((part (spinorbound-part bound))
+                (den (spinorpart-density part))
+                (u4 (and (fx= (spinorbound-addr-bytes bound) 4) (spinorbound-has-4b-ops bound)))
+                (addr-cap
+                  (cond (u4 den) ((fx< den (SPINOR-LIMIT-3B)) den) (t (SPINOR-LIMIT-3B)))))
+           (if (or (fx< off 0) (fx<= rlen 0) (fx> rlen (SPINOR-MAX-READ))
+                   (fx> off addr-cap) (fx> rlen (fx- addr-cap off)))
+             (bad-state 1)
+             (init-ws 3 cfg off rlen (if u4 1 0) (spinorpart-max-read-us part) 0 attach-id gen)))))))
+
+  ;; Build a read-only FlashChip from a qualified SpinorBound; port-fn and gen-fn are consulted live on every read.
+  (def spinor-make-flashchip ((port-fn (fn () spi/SpiPort)) (bound SpinorBound) (attach-id i64)
+                              (gen-fn (fn () i64))) -> (res/Result ht/FlashChip str)
+    (let ((port (funcall port-fn)) (gen (funcall gen-fn)))
+      (cond
+        ((spi/spiport-dirty port) (res/Err "ERR_STATE"))
+        ((not (spi/spi-cfg-ok-p (spi/spiport-cfg port))) (res/Err "ERR_ARG"))
+        ((not (spinor-bound-ok-p port bound attach-id gen)) (res/Err "ERR_KIND"))
+        ((fx<= (len (spinorbound-uid bound)) 0) (res/Err "ERR_KIND"))
+        (t
+         (let* ((part (spinorbound-part bound))
+                (raw-u (spinorbound-uid bound))
+                (uid16 (cat raw-u (zero-pad (fx- 16 (len raw-u)))))
+                (fc (ht/make-flashchip
+                      1 (spinorpart-jedec-id part) (spinorpart-density part) (spinorpart-eblk part)
+                      1 (spinorpart-ppage part) (spinorbound-addr-bytes bound)
+                      (spinorbound-has-4b-ops bound) 0 0
+                      (spinorpart-max-read-us part) uid16 t
+                      (lambda () (spinor-id-begin (funcall port-fn) attach-id (funcall gen-fn)))
+                      (lambda (o l) (spinor-read-begin (funcall port-fn) bound attach-id (funcall gen-fn) o l))
+                      spinor-step)))
+           (if (core/hal-flash-ok-p fc) (res/Ok fc) (res/Err "ERR_ARG")))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Transducer step handlers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Extract rx bytes from a completed inner SPI DevOutcome.
+  (def- spi-rx-bytes ((o ht/DevOutcome)) -> str
+    (match (ht/dev-outcome-value o) ((ht/DvBytes b) b) (_ "")))
+
+  ;; Propagate a failed inner SPI outcome preserving indeterminate (tag 3) controller faults.
+  (def- read-fail ((st ht/DrvState) (o ht/DevOutcome)) -> ht/DrvStep
+    (let ((tg (ht/dev-outcome-tag o)))
+      (ht/drv-finish st (core/hal-err (if (fx= tg 3) 3 1) (ht/dev-outcome-token o) (ht/dev-outcome-diag o)))))
+
+  ;; Sum WaitEvent durations in ops so inner SPI waits are charged against outer max-read-us deadlines.
+  (def- sum-wait-us ((ops (list ht/BusOp)) (acc i64)) -> i64
+    (if (null ops)
+      acc
+      (let ((add (match (car ops) ((ht/WaitEvent _ us) us) ((ht/DelayUs us) us) (_ 0))))
+        (sum-wait-us (cdr ops) (fx+ acc add)))))
+
+  ;; Continue an active inner SPI transfer, reserving current frame wire time against outer max-read-us.
+  (def- cont-inner ((st ht/DrvState) (ws (vec i64)) (r ht/DrvStep)) -> ht/DrvStep
+    (let* ((st2 (ht/drvstep-state r)) (iws (ht/drvstate-words st2))
+           (alen (at ws 22)) (fbuf (sub (ht/drvstate-bytes st) 0 alen))
+           (wus (sum-wait-us (ht/drvstep-ops r) 0))
+           (fw (if (fx= (at ws 0) 3) (frame-wire-us ws (at iws 19)) 0))
+           (e2 (if (fx= (at ws 0) 3) (fx+ (at ws 27) wus) (at ws 27))))
+      (if (and (fx= (at ws 0) 3) (fx> wus 0) (fx< (ht/drvstate-phase st2) 18) (fx>= (fx+ e2 fw) (at ws 26)))
+        (let ((r2 (spi/spi-step st2 (ht/EvTimeout 0))))
+          (if (ht/drvstep-done r2)
+            (read-fail st (ht/drvstep-out r2))
+            (let* ((st3 (ht/drvstep-state r2)) (iws3 (ht/drvstate-words st3)))
+              (ht/drv-continue
+                (pack-st (ht/drvstate-phase st) ws (ht/drvstate-phase st3) (at iws3 18) (at iws3 19)
+                         (at iws3 20) (at iws3 21) alen (at ws 23) (at ws 24) (at ws 25) (at ws 26) e2
+                         (cat fbuf (ht/drvstate-bytes st3)))
+                (ht/drvstep-ops r2)))))
+        (ht/drv-continue
+          (pack-st (ht/drvstate-phase st) ws (ht/drvstate-phase st2) (at iws 18) (at iws 19)
+                   (at iws 20) (at iws 21) alen (at ws 23) (at ws 24) (at ws 25) (at ws 26) e2
+                   (cat fbuf (ht/drvstate-bytes st2)))
+          (ht/drvstep-ops r)))))
+
+  ;; Step RDSR (op 1).
+  (def- step-status ((st ht/DrvState) (ws (vec i64)) (ev ht/DevEvent)) -> ht/DrvStep
+    (let ((ph (ht/drvstate-phase st)))
+      (if (fx= ph 0)
+        (match ev
+          ((ht/EvStart) (start-spi 10 ws 0 0 0 0 0 "" (cat (bytes-byte (SPINOR-OP-RDSR)) (bytes-byte 0))))
+          (_ (ht/drv-finish st (core/hal-err 1 "ERR_STATE" ph))))
+        (let ((r (step-inner-spi st ws ev)))
+          (if (not (ht/drvstep-done r))
+            (cont-inner st ws r)
+            (let ((o (ht/drvstep-out r)))
+              (if (not (fx= (ht/dev-outcome-tag o) 0))
+                (read-fail st o)
+                (let ((rx (spi-rx-bytes o)))
+                  (if (fx< (len rx) 2)
+                    (ht/drv-finish st (core/hal-err 1 "ERR_DEV_FAULT" 0))
+                    (ht/drv-finish (pack-st 99 ws 0 0 0 0 0 0 0 0 0 0 0 "")
+                                   (core/hal-ok (ht/DvInt (byte rx 1)) 0)))))))))))
+
+  ;; Finish discovery after SFDP (+ optional 4BAIT) by checking part agreement and reading per-part UID.
+  (def- id-finish-or-uid ((ws (vec i64)) (jid i64) (ab i64) (h4 i64)) -> ht/DrvStep
+    (match (spinor-lookup-part jid)
+      ((res/None) (ht/drv-finish (pack-st 99 ws 0 0 0 0 0 0 0 0 0 0 0 "") (core/hal-err 1 "ERR_KIND" jid)))
+      ((res/Some part)
+        (let ((p-h4 (if (spinorpart-has-4b-ops part) 1 0))
+              (uop (spinorpart-uid-op part))
+              (udum (spinorpart-uid-dummy part))
+              (ulen (spinorpart-uid-len part)))
+          (cond
+            ((or (not (fx= ab (spinorpart-addr-bytes part))) (not (fx= h4 p-h4)))
+             (ht/drv-finish (pack-st 99 ws 0 0 0 0 0 0 0 0 0 0 0 "") (core/hal-err 1 "ERR_KIND" jid)))
+            ((fx= uop 0)
+             (let ((out (cat (bytes-u32 jid) (bytes-byte ab) (bytes-byte h4) (bytes-byte 0)
+                             (enc-u64 (at ws 28)) (enc-u64 (at ws 29)) (cfg-ws-to-bytes ws 1 0 ""))))
+               (ht/drv-finish (pack-st 99 ws 0 0 0 0 0 0 0 0 0 0 0 "") (core/hal-ok (ht/DvBytes out) 0))))
+            (t
+             (start-spi 24 ws jid ab h4 udum ulen "" (uid-cmd-frame uop udum ulen))))))))
+
+  ;; Handle completed sub-SPI frame during discovery (op 2: RDID -> SFDP hdr -> BFPT -> 4BAIT -> UID).
+  (def- id-done ((st ht/DrvState) (ws (vec i64)) (ph i64) (rx str)) -> ht/DrvStep
+    (cond
+      ((fx= ph 20)
+       (if (fx< (len rx) 4)
+         (ht/drv-finish st (core/hal-err 1 "ERR_DEV_FAULT" 0))
+         (let ((jid (fxor (fxshl (byte rx 1) 16) (fxor (fxshl (byte rx 2) 8) (byte rx 3)))))
+           (match (spinor-lookup-part jid)
+             ((res/None) (ht/drv-finish st (core/hal-err 1 "ERR_KIND" jid)))
+             ((res/Some part)
+              (match (spinor-part-allowed-p part)
+                ((res/Err tok) (ht/drv-finish st (core/hal-err 1 tok jid)))
+                ((res/Ok _) (start-spi 21 ws jid (spinorpart-density part) 0 0 0 "" (sfdp-at-frame 0 72)))))))))
+      ((fx= ph 21)
+       (if (fx< (len rx) 77)
+         (ht/drv-finish st (core/hal-err 1 "ERR_DEV_FAULT" 0))
+         (let* ((hbuf (sub rx 5 (len rx))) (nph (fx+ (byte hbuf 6) 1)) (hdr-end (fx+ 8 (fx* nph 8))))
+           (if (not (and (fx= (byte hbuf 0) 83) (fx= (byte hbuf 1) 70)
+                         (fx= (byte hbuf 2) 68) (fx= (byte hbuf 3) 80)
+                         (fx= (byte hbuf 5) 1) (fx<= nph 8)))
+             (ht/drv-finish st (core/hal-err 1 "ERR_CORRUPT" (at ws 23)))
+             (let* ((hs (scan-sfdp-hdrs hbuf 0 nph -1 0 -1 0))
+                    (bo (at hs 0)) (bdw (at hs 1)) (t4o (at hs 2)) (t4dw (at hs 3)) (herr (at hs 4)))
+               (if (or (not (fx= herr 0)) (fx< bo hdr-end) (fx< bdw 9)
+                       (fx> (fx+ bo (fx* bdw 4)) 16777216)
+                       (and (fx>= t4o 0)
+                            (or (fx< t4o hdr-end) (fx< t4dw 2)
+                                (fx> (fx+ t4o (fx* t4dw 4)) 16777216)
+                                (not (disjoint-p bo (fx* bdw 4) t4o (fx* t4dw 4))))))
+                 (ht/drv-finish st (core/hal-err 1 "ERR_CORRUPT" (at ws 23)))
+                 (let ((blen (if (fx> bdw 16) 64 (fx* bdw 4))))
+                   (start-spi 22 ws (at ws 23) (at ws 24) t4o blen bdw "" (sfdp-at-frame bo blen)))))))))
+      ((fx= ph 22)
+       (let ((blen (at ws 26)) (t4o (at ws 25)) (bdw (at ws 27)))
+         (if (fx< (len rx) (fx+ 5 blen))
+           (ht/drv-finish st (core/hal-err 1 "ERR_DEV_FAULT" 0))
+           (match (spinor-lookup-part (at ws 23))
+             ((res/None) (ht/drv-finish st (core/hal-err 1 "ERR_KIND" (at ws 23))))
+             ((res/Some part)
+              (match (bfpt-validate (sub rx 5 (fx+ 5 blen)) bdw (spinorpart-density part)
+                                    (spinorpart-eblk part) (spinorpart-ppage part))
+                ((res/Err tok) (ht/drv-finish st (core/hal-err 1 tok (at ws 23))))
+                ((res/Ok da)
+                 (let ((den (at da 0)) (amode (at da 1)))
+                   (cond
+                     ((fx>= t4o 8)
+                      (start-spi 23 ws (at ws 23) den amode 0 0 "" (sfdp-at-frame t4o 8)))
+                     ((or (fx> den (SPINOR-LIMIT-3B)) (not (fx= amode 0)))
+                      (ht/drv-finish st (core/hal-err 1 "ERR_KIND" (at ws 23))))
+                     (t (id-finish-or-uid ws (at ws 23) 3 0)))))))))))
+      ((fx= ph 23)
+       (if (fx< (len rx) 13)
+         (ht/drv-finish st (core/hal-err 1 "ERR_DEV_FAULT" 0))
+         (let* ((t4w1 (bytes-u32-at (sub rx 5 13) 0))
+                (t4-erased (fx= (fxand t4w1 4294967295) 4294967295))
+                (h4r (sfdp-4bait-read-p t4w1))
+                (den (at ws 24)) (amode (at ws 25)))
+           (cond
+             (t4-erased (ht/drv-finish st (core/hal-err 1 "ERR_CORRUPT" (at ws 23))))
+             ((and (not h4r) (or (fx> den (SPINOR-LIMIT-3B)) (not (fx= amode 0))))
+              (ht/drv-finish st (core/hal-err 1 "ERR_KIND" (at ws 23))))
+             (t (id-finish-or-uid ws (at ws 23) (if h4r 4 3) (if h4r 1 0)))))))
+      ((fx= ph 24)
+       (let ((udum (at ws 26)) (ulen (at ws 27)))
+         (if (fx< (len rx) (fx+ (fx+ 1 udum) ulen))
+           (ht/drv-finish st (core/hal-err 1 "ERR_DEV_FAULT" 0))
+           (let* ((u0 (fx+ 1 udum))
+                  (out (cat (bytes-u32 (at ws 23)) (bytes-byte (at ws 24))
+                            (bytes-byte (at ws 25)) (bytes-byte ulen)
+                            (enc-u64 (at ws 28)) (enc-u64 (at ws 29))
+                            (cfg-ws-to-bytes ws 1 0 "") (sub rx u0 (fx+ u0 ulen)))))
+             (ht/drv-finish (pack-st 99 ws 0 0 0 0 0 0 0 0 0 0 0 "") (core/hal-ok (ht/DvBytes out) 0))))))
+      (t (ht/drv-finish st (core/hal-err 1 "ERR_STATE" ph)))))
+
+  ;; Step discovery (op 2).
+  (def- step-id ((st ht/DrvState) (ws (vec i64)) (ev ht/DevEvent)) -> ht/DrvStep
+    (let ((ph (ht/drvstate-phase st)))
+      (if (fx= ph 0)
+        (match ev
+          ((ht/EvStart)
+           (start-spi 20 ws 0 0 0 0 0 "" (cat (bytes-byte (SPINOR-OP-RDID)) (zero-pad 3))))
+          (_ (ht/drv-finish st (core/hal-err 1 "ERR_STATE" ph))))
+        (let ((r (step-inner-spi st ws ev)))
+          (if (not (ht/drvstep-done r))
+            (cont-inner st ws r)
+            (let ((o (ht/drvstep-out r)))
+              (if (not (fx= (ht/dev-outcome-tag o) 0))
+                (read-fail st o)
+                (id-done st ws ph (spi-rx-bytes o)))))))))
+
+  ;; Wire time in microseconds for an n-byte SPI frame at the configured SPI clock rate (ws[16] / ws[5]).
+  (def- frame-wire-us ((ws (vec i64)) (n i64)) -> i64
+    (spi/spi-wire-us (at ws 16) (at ws 5) n))
+
+  ;; Handle completed sub-SPI frame during range read (op 3): cumulative rate-based deadline before issue and ok.
+  ;; Words [23]=off [24]=rem [25]=u4 [26]=deadline-us [27]=elapsed-us
+  (def- read-done ((st ht/DrvState) (ws (vec i64)) (ph i64) (rx str)) -> ht/DrvStep
+    (let* ((alen (at ws 22)) (fbuf (sub (ht/drvstate-bytes st) 0 alen))
+           (off (at ws 23)) (rem (at ws 24)) (u4 (at ws 25)) (dl (at ws 26))
+           (el (fx+ (at ws 27) (frame-wire-us ws (len rx)))))
+      (cond
+        ((fx>= el dl) (ht/drv-finish st (core/hal-err 1 "ERR_DEV_TIMEOUT" el)))
+        ((fx= ph 30)
+         (cond
+           ((fx< (len rx) 2) (ht/drv-finish st (core/hal-err 1 "ERR_DEV_FAULT" 0)))
+           ((fx= (fxand (byte rx 1) (SPINOR-SR-WIP)) 0)
+            (let* ((chunk (if (fx> rem (SPINOR-CHUNK-SZ)) (SPINOR-CHUNK-SZ) rem))
+                   (fr (read-cmd-frame (fx= u4 1) off chunk)))
+              (if (fx>= (fx+ el (frame-wire-us ws (len fr))) dl)
+                (ht/drv-finish st (core/hal-err 1 "ERR_DEV_TIMEOUT" el))
+                (start-spi 31 ws off rem u4 dl el fbuf fr))))
+           (t
+            (let* ((pu (at ws 6)) (rem-us (fx- dl el))
+                   (sl (if (fx< rem-us pu) (if (fx< rem-us 1) 1 rem-us) pu))
+                   (el2 (fx+ el sl)))
+              (if (fx>= (fx+ el2 (frame-wire-us ws 2)) dl)
+                (ht/drv-finish st (core/hal-err 1 "ERR_DEV_TIMEOUT" el2))
+                (let ((step2 (start-spi 30 ws off rem u4 dl el2 fbuf
+                                        (cat (bytes-byte (SPINOR-OP-RDSR)) (bytes-byte 0)))))
+                  (if (ht/drvstep-done step2)
+                    step2
+                    (ht/drv-continue (ht/drvstep-state step2)
+                                     (cons (ht/WaitEvent (ht/WAIT-POLL) sl) (ht/drvstep-ops step2))))))))))
+        ((fx= ph 31)
+         (let* ((hlen (if (fx= u4 1) 5 4))
+                (chunk (if (fx> rem (SPINOR-CHUNK-SZ)) (SPINOR-CHUNK-SZ) rem)))
+           (if (fx< (len rx) (fx+ hlen chunk))
+             (ht/drv-finish st (core/hal-err 1 "ERR_DEV_FAULT" 0))
+             (let ((nfbuf (cat fbuf (sub rx hlen (fx+ hlen chunk))))
+                   (noff (fx+ off chunk)) (nrem (fx- rem chunk)))
+               (if (fx<= nrem 0)
+                 (ht/drv-finish (pack-st 99 ws 0 0 0 0 0 0 0 0 0 0 0 "") (core/hal-ok (ht/DvBytes nfbuf) 0))
+                 (let* ((nch (if (fx> nrem (SPINOR-CHUNK-SZ)) (SPINOR-CHUNK-SZ) nrem))
+                        (fr (read-cmd-frame (fx= u4 1) noff nch)))
+                   (if (fx>= (fx+ el (frame-wire-us ws (len fr))) dl)
+                     (ht/drv-finish st (core/hal-err 1 "ERR_DEV_TIMEOUT" el))
+                     (start-spi 31 ws noff nrem u4 dl el nfbuf fr))))))))
+        (t (ht/drv-finish st (core/hal-err 1 "ERR_STATE" ph))))))
+
+  ;; Step range read (op 3).
+  (def- step-read ((st ht/DrvState) (ws (vec i64)) (ev ht/DevEvent)) -> ht/DrvStep
+    (let ((ph (ht/drvstate-phase st)))
+      (if (fx= ph 0)
+        (match ev
+          ((ht/EvStart)
+           (if (fx>= (frame-wire-us ws 2) (at ws 26))
+             (ht/drv-finish st (core/hal-err 1 "ERR_DEV_TIMEOUT" 0))
+             (start-spi 30 ws (at ws 23) (at ws 24) (at ws 25) (at ws 26) 0 ""
+                        (cat (bytes-byte (SPINOR-OP-RDSR)) (bytes-byte 0)))))
+          (_ (ht/drv-finish st (core/hal-err 1 "ERR_STATE" ph))))
+        (let ((r (step-inner-spi st ws ev)))
+          (if (not (ht/drvstep-done r))
+            (cont-inner st ws r)
+            (let ((o (ht/drvstep-out r)))
+              (if (not (fx= (ht/dev-outcome-tag o) 0))
+                (read-fail st o)
+                (read-done st ws ph (spi-rx-bytes o)))))))))
+
+  ;; O(1) entry guard validating SPI-NOR state words and slice bounds against forged DrvState traps/wrap.
+  (def- spinor-ws-ok-p ((st ht/DrvState) (ws (vec i64)) (op i64)) -> bool
+    (let ((ph (ht/drvstate-phase st)) (blen (len (ht/drvstate-bytes st))) (alen (at ws 22))
+          (k (at ws 1)) (w (at ws 2)) (dv (at ws 5)) (pu (at ws 6)) (mp (at ws 7)) (clk (at ws 16)))
+      (and (fx>= k 1) (fx<= k 3) (fx>= w 0) (fx<= w 5) (fx>= dv 2) (fx<= dv 65534)
+           (fx>= pu 1) (fx<= pu 1000000) (fx>= mp 1) (fx<= mp (spi/SPI-POLL-MAX))
+           (fx>= clk 200000) (fx<= clk 1000000000)
+           (or (fx= ph 0) (and (fx>= alen 0) (fx<= alen blen)))
+           (cond
+             ((fx= op 2)
+              (cond ((fx= ph 22) (and (fx>= (at ws 26) 36) (fx<= (at ws 26) 64)))
+                    ((fx= ph 24) (and (fx>= (at ws 26) 0) (fx<= (at ws 26) 16) (fx>= (at ws 27) 1) (fx<= (at ws 27) 16)))
+                    (t t)))
+             ((fx= op 3)
+              (let ((dl (at ws 26)) (el (at ws 27)))
+                (and (fx>= (at ws 23) 0) (fx>= (at ws 24) 1) (fx<= (at ws 24) (SPINOR-MAX-READ))
+                     (or (fx= (at ws 25) 0) (fx= (at ws 25) 1))
+                     (fx>= dl 1) (fx<= dl 60000000) (fx>= el 0) (fx<= el dl))))
+             (t t)))))
+
+  ;; Total read-only SPI-NOR control-plane transducer (DrvState, DevEvent) -> DrvStep.
+  (def spinor-step ((st ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
+    (let ((ws (ht/drvstate-words st)))
+      (if (fx< (len ws) 30)
+        (ht/drv-finish st (core/hal-err 1 "ERR_STATE" 0))
+        (let ((op (at ws 0)))
+          (cond
+            ((fx= op 0)
+             (let ((cid (at ws 23)))
+               (ht/drv-finish st
+                              (core/hal-err 1
+                                            (cond ((fx= cid 2) "ERR_KIND")
+                                                  ((fx= cid 3) "ERR_STATE")
+                                                  (t "ERR_ARG"))
+                                            0))))
+            ((not (spinor-ws-ok-p st ws op)) (ht/drv-finish st (core/hal-err 1 "ERR_STATE" op)))
+            ((fx= op 1) (step-status st ws ev))
+            ((fx= op 2) (step-id st ws ev))
+            ((fx= op 3) (step-read st ws ev))
+            (t (ht/drv-finish st (core/hal-err 1 "ERR_STATE" op)))))))))

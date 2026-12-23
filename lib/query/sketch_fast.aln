@@ -1,0 +1,1419 @@
+;;; Specialized zero-alloc packed-vector kernels for HLL++, Count-Min, and Bloom sketches.
+;;; Internal unchecked fast-path kernels for lib/query/sketch.aln (not a public API).
+;;; Callers MUST validate all headers, dimensions, and lane invariants before invoking these entrypoints.
+
+(module query.sketch_fast
+  ;; Export bloom-from-i64 and bloom-add7-i64-fast alongside existing fast kernels.
+  (export hll-range-dense hll-range-pigeon hll-batch-i64-dense hll-batch-i64-pigeon hll-dense-merge hll-dense-sums
+          cms-add-range-fast cms-add-batch-i32-fast cms-sum-range-fast
+          bloom-to-u8 bloom-from-u8 bloom-to-i64 bloom-from-i64 bloom-union
+          bloom-keys-u8-run bloom-add7-i64-fast bloom-qry-i64-run)
+  (import internal_util :only (u64->fx))
+
+  ;; Precompute the MurmurHash64A 8-byte seeded state from 32-bit seed limbs.
+  (defmacro mm-seed (sl sh)
+    `(u64-xor (u64-or (u64 ,sl) (u64-shl (u64 ,sh) 32)) 3829533694005038248))
+
+  ;; Complete MurmurHash64A from a pre-multiplied k0 = (u64* key M) and hoisted seed sd.
+  (defmacro mm-finish (k0 sd)
+    `(let* ((mm--k0 ,k0)
+            (mm--k1 (u64* (u64-xor mm--k0 (u64-shr mm--k0 47)) 14313749767032793493))
+            (mm--h0 (u64* (u64-xor ,sd mm--k1) 14313749767032793493))
+            (mm--h1 (u64* (u64-xor mm--h0 (u64-shr mm--h0 47)) 14313749767032793493)))
+       (u64-xor mm--h1 (u64-shr mm--h1 47))))
+
+  ;; Complete MurmurHash64A from k0 and hoisted seed sd, binding out in body.
+  (defmacro with-mm-from-k0 (k0 sd out body)
+    `(let ((,out (mm-finish ,k0 ,sd))) ,body))
+
+  ;; Interleaved 2-way MurmurHash64A from pre-multiplied a0, b0 and hoisted seed sd.
+  (defmacro with-mm-2x (a0 b0 sd h0 h1 body)
+    `(let* ((m2--a0 ,a0) (m2--b0 ,b0)
+            (m2--a1 (u64* (u64-xor m2--a0 (u64-shr m2--a0 47)) 14313749767032793493))
+            (m2--b1 (u64* (u64-xor m2--b0 (u64-shr m2--b0 47)) 14313749767032793493))
+            (m2--a2 (u64* (u64-xor ,sd m2--a1) 14313749767032793493))
+            (m2--b2 (u64* (u64-xor ,sd m2--b1) 14313749767032793493))
+            (m2--a3 (u64* (u64-xor m2--a2 (u64-shr m2--a2 47)) 14313749767032793493))
+            (m2--b3 (u64* (u64-xor m2--b2 (u64-shr m2--b2 47)) 14313749767032793493))
+            (,h0 (u64-xor m2--a3 (u64-shr m2--a3 47)))
+            (,h1 (u64-xor m2--b3 (u64-shr m2--b3 47))))
+       ,body))
+
+  ;; Interleaved 2-way MurmurHash64A using a hoisted multiplier register mm (zero movabs inside loop).
+  (defmacro with-mm-2x-m (a0 b0 sd mm h0 h1 body)
+    `(let* ((m2--a0 ,a0) (m2--b0 ,b0)
+            (m2--a1 (u64* (u64-xor m2--a0 (u64-shr m2--a0 47)) ,mm))
+            (m2--b1 (u64* (u64-xor m2--b0 (u64-shr m2--b0 47)) ,mm))
+            (m2--a2 (u64* (u64-xor ,sd m2--a1) ,mm))
+            (m2--b2 (u64* (u64-xor ,sd m2--b1) ,mm))
+            (m2--a3 (u64* (u64-xor m2--a2 (u64-shr m2--a2 47)) ,mm))
+            (m2--b3 (u64* (u64-xor m2--b2 (u64-shr m2--b2 47)) ,mm))
+            (,h0 (u64-xor m2--a3 (u64-shr m2--a3 47)))
+            (,h1 (u64-xor m2--b3 (u64-shr m2--b3 47))))
+       ,body))
+
+  ;; Interleaved 4-way MurmurHash64A using a hoisted multiplier register mm (zero movabs inside loop).
+  (defmacro with-mm-4x-m (a0 b0 c0 d0 sd mm h0 h1 h2 h3 body)
+    `(let* ((m4--a0 ,a0) (m4--b0 ,b0) (m4--c0 ,c0) (m4--d0 ,d0)
+            (m4--a1 (u64* (u64-xor m4--a0 (u64-shr m4--a0 47)) ,mm))
+            (m4--b1 (u64* (u64-xor m4--b0 (u64-shr m4--b0 47)) ,mm))
+            (m4--c1 (u64* (u64-xor m4--c0 (u64-shr m4--c0 47)) ,mm))
+            (m4--d1 (u64* (u64-xor m4--d0 (u64-shr m4--d0 47)) ,mm))
+            (m4--a2 (u64* (u64-xor ,sd m4--a1) ,mm))
+            (m4--b2 (u64* (u64-xor ,sd m4--b1) ,mm))
+            (m4--c2 (u64* (u64-xor ,sd m4--c1) ,mm))
+            (m4--d2 (u64* (u64-xor ,sd m4--d1) ,mm))
+            (m4--a3 (u64* (u64-xor m4--a2 (u64-shr m4--a2 47)) ,mm))
+            (m4--b3 (u64* (u64-xor m4--b2 (u64-shr m4--b2 47)) ,mm))
+            (m4--c3 (u64* (u64-xor m4--c2 (u64-shr m4--c2 47)) ,mm))
+            (m4--d3 (u64* (u64-xor m4--d2 (u64-shr m4--d2 47)) ,mm))
+            (,h0 (u64-xor m4--a3 (u64-shr m4--a3 47)))
+            (,h1 (u64-xor m4--b3 (u64-shr m4--b3 47)))
+            (,h2 (u64-xor m4--c3 (u64-shr m4--c3 47)))
+            (,h3 (u64-xor m4--d3 (u64-shr m4--d3 47))))
+       ,body))
+
+  ;; Batch-compute 8 consecutive MurmurHash64A hashes from k0 with hoisted mm, binding k7 for zero-imul 16x/32x chaining.
+  (defmacro with-mm-8x-mk (k0 sd mm k7out h0 h1 h2 h3 h4 h5 h6 h7 body)
+    `(let* ((m8--k0 ,k0) (m8--k1 (u64+ m8--k0 ,mm))
+            (m8--k2 (u64+ m8--k1 ,mm)) (m8--k3 (u64+ m8--k2 ,mm)))
+       (with-mm-4x-m m8--k0 m8--k1 m8--k2 m8--k3 ,sd ,mm ,h0 ,h1 ,h2 ,h3
+         (let* ((m8--k4 (u64+ m8--k3 ,mm)) (m8--k5 (u64+ m8--k4 ,mm))
+                (m8--k6 (u64+ m8--k5 ,mm)) (,k7out (u64+ m8--k6 ,mm)))
+           (with-mm-4x-m m8--k4 m8--k5 m8--k6 ,k7out ,sd ,mm ,h4 ,h5 ,h6 ,h7 ,body)))))
+
+  ;; Fill n-lane pre-multiplied iota vector [(0*M)..((n-1)*M)] so 8-wide ZMM range hashing uses 3 vpmullq instead of 4.
+  (def- fill-iota-m ((v !i64-vec) (i i64) (n i64) (cur int)) -> !i64-vec
+    (if (fx>= i n) v
+      (fill-iota-m (i64-vec-set v i (u64->i64 cur)) (fx+ i 1) n (u64+ cur 14313749767032793493))))
+
+  ;; 8-wide AVX-512 EVEX ZMM fused range MurmurHash64A over [base..base+n) via pre-multiplied iota_m (3 vpmullq, 14 ZMM insns!).
+  (def- mm-range-zmm-loop! ((hbuf !i64-vec) (iota &i64-vec) (i i64) (n i64)
+                            (bmlo i64) (bmhi i64) (sdlo i64) (sdhi i64)) -> !i64-vec
+    (if (fx>= i n) hbuf
+      (let* ((z0 (u64-shr (u64 sdlo) 32))
+             (m0 (u64-or (u64-or (u64 1540483477) z0) (u64-shl (u64 3332679571) 32)))
+             (sd (u64-or (u64 sdlo) (u64-shl (u64 sdhi) 32)))
+             (bm (u64-or (u64 bmlo) (u64-shl (u64 bmhi) 32)))
+             (k0 (u64+ (i64-vec-ref iota i) bm))
+             (k1 (u64* (u64-xor k0 (u64-shr k0 47)) m0))
+             (h0 (u64* (u64-xor sd k1) m0))
+             (h1 (u64* (u64-xor h0 (u64-shr h0 47)) m0))
+             (h  (u64-xor h1 (u64-shr h1 47))))
+        (mm-range-zmm-loop! (i64-vec-set hbuf i (u64->i64 h)) iota (fx+ i 1) n bmlo bmhi sdlo sdhi))))
+
+  ;; 8-wide AVX-512 EVEX ZMM MurmurHash64A over keys[base..base+n) (hoisted SSA m0 -> 15 ZMM insns!).
+  (def- mm-keys6-zmm! ((hbuf !i64-vec) (keys &i64-vec) (i i64) (n i64) (sdlo i64) (bsh i64)) -> !i64-vec
+    (if (fx>= i n) hbuf
+      (let* ((base (fxand bsh 33554431))
+             (sdhi (fxshr bsh 25))
+             (z0 (u64-shr (u64 sdlo) 32))
+             (m0 (u64-or (u64-or (u64 1540483477) z0) (u64-shl (u64 3332679571) 32)))
+             (sd (u64-or (u64 sdlo) (u64-shl (u64 sdhi) 32)))
+             (k0 (u64* (i64-vec-ref keys (fx+ base i)) m0))
+             (k1 (u64* (u64-xor k0 (u64-shr k0 47)) m0))
+             (h0 (u64* (u64-xor sd k1) m0))
+             (h1 (u64* (u64-xor h0 (u64-shr h0 47)) m0))
+             (h  (u64-xor h1 (u64-shr h1 47))))
+        (mm-keys6-zmm! (i64-vec-set hbuf i (u64->i64 h)) keys (fx+ i 1) n sdlo bsh))))
+
+  ;; Wrapper for 8-wide ZMM MurmurHash64A over keys[base..base+n) (base <= 16777216 < 2^25; masks sl/sh to u32).
+  (def- mm-keys-zmm! ((hbuf !i64-vec) (keys &i64-vec) (base i64) (n i64) (sl i64) (sh i64)) -> !i64-vec
+    (mm-keys6-zmm! hbuf keys 0 n
+      (fxxor (fxand sl 4294967295) 3733933224)
+      (fxor (fxshl (fxxor (fxand sh 4294967295) 891632794) 25) (fxand base 33554431))))
+
+  ;; Wrapper for 8-wide ZMM MurmurHash64A over range [base..base+n) via pre-multiplied iota_m (masks sl/sh to u32).
+  (def- mm-range-zmm! ((hbuf !i64-vec) (iota &i64-vec) (base i64) (n i64) (sl i64) (sh i64)) -> !i64-vec
+    (let ((bm (u64* (u64 base) 14313749767032793493)))
+      (mm-range-zmm-loop! hbuf iota 0 n
+        (u64->fx (u64-and bm 4294967295))
+        (u64->fx (u64-shr bm 32))
+        (fxxor (fxand sl 4294967295) 3733933224)
+        (fxxor (fxand sh 4294967295) 891632794))))
+
+  ;; 8-wide AVX-512 EVEX ZMM fused in-place 3-row CMS Murmur3 column packer (1 pass, ALL 3 rows <= depth 18 -> EVEX ZMM!):
+  ;; overwrites hbuf[i] in-place with c2 | (c0 << 16) | (c1 << 32) using zero-shift bit-32..40 extraction for c1.
+  (def- cms-col3-pack-zmm! ((hbuf !i64-vec) (i i64) (n i64) (uw i64)) -> !i64-vec
+    (if (fx>= i n) hbuf
+      (let* ((m32 (u64-shl (u64-or (u64 511) (u64-shr (u64 uw) 32)) 32))
+             (h  (i64-vec-ref hbuf i))
+             (x0 (u64-and h 4294967295))
+             (st (u64-or (u64-shr h 32) 1))
+             (a0 (u64-and (u64* (u64-xor x0 (u64-shr x0 16)) 2246822507) 4294967295))
+             (b0 (u64-and (u64* (u64-xor a0 (u64-shr a0 13)) 3266489909) 4294967295))
+             (c0 (u64-shl (u64-shr (u64* uw (u64-xor b0 (u64-shr b0 16))) 32) 16))
+             (x1 (u64-and (u64+ x0 st) 4294967295))
+             (a1 (u64-and (u64* (u64-xor x1 (u64-shr x1 16)) 2246822507) 4294967295))
+             (b1 (u64-and (u64* (u64-xor a1 (u64-shr a1 13)) 3266489909) 4294967295))
+             (c1 (u64-and (u64* uw (u64-xor b1 (u64-shr b1 16))) m32))
+             (x2 (u64-and (u64+ h (u64-shl st 1)) 4294967295))
+             (a2 (u64-and (u64* (u64-xor x2 (u64-shr x2 16)) 2246822507) 4294967295))
+             (b2 (u64-and (u64* (u64-xor a2 (u64-shr a2 13)) 3266489909) 4294967295))
+             (c2 (u64-shr (u64* uw (u64-xor b2 (u64-shr b2 16))) 32)))
+        (cms-col3-pack-zmm! (i64-vec-set hbuf i (u64->i64 (u64-or c2 (u64-or c0 c1))))
+          (fx+ i 1) n uw))))
+
+  ;; 8-wide AVX-512 EVEX ZMM fused in-place Barrett mod packing p0 | (st << 32) for Bloom (m >= 262176, r48 = ceil(2^48/m)).
+  (def- bloom-p0st-zmm! ((hbuf !i64-vec) (i i64) (n i64) (um i64) (r48 i64)) -> !i64-vec
+    (if (fx>= i n) hbuf
+      (let* ((h (i64-vec-ref hbuf i))
+             (lo (u64-and h 4294967295))
+             (rem0 (u64- lo (u64* (u64-shr (u64* lo r48) 48) um)))
+             (p0 (u64+ rem0 (u64-and um (u64-sar rem0 63))))
+             (hi (u64-or (u64-shr h 32) 1))
+             (rem1 (u64- hi (u64* (u64-shr (u64* hi r48) 48) um)))
+             (st (u64+ rem1 (u64-and um (u64-sar rem1 63)))))
+        (bloom-p0st-zmm! (i64-vec-set hbuf i (u64->i64 (u64-or p0 (u64-shl st 32)))) (fx+ i 1) n um r48))))
+
+  ;; 8-wide AVX-512 EVEX ZMM packer: out[i] = p1 | (p2 << 32) from pk[i] = p0 | (st << 32) (1 pass for 2 probes!).
+  (def- bloom-p12-zmm! ((out !i64-vec) (pk &i64-vec) (i i64) (n i64) (um i64)) -> !i64-vec
+    (if (fx>= i n) out
+      (let* ((x (i64-vec-ref pk i))
+             (p0 (u64-and x 4294967295))
+             (st (u64-shr x 32))
+             (d1 (u64- (u64+ p0 st) um))
+             (p1 (u64+ d1 (u64-and um (u64-sar d1 63))))
+             (d2 (u64- (u64+ p1 st) um))
+             (p2 (u64+ d2 (u64-and um (u64-sar d2 63)))))
+        (bloom-p12-zmm! (i64-vec-set out i (u64->i64 (u64-or p1 (u64-shl p2 32)))) pk (fx+ i 1) n um))))
+
+  ;; 8-wide AVX-512 EVEX ZMM in-place 2-probe advance: pbuf[i] = next(hi(pbuf[i])) | (next2 << 32) using st = hi(pk[i]).
+  (def- bloom-step2-zmm! ((pbuf !i64-vec) (pk &i64-vec) (i i64) (n i64) (um i64)) -> !i64-vec
+    (if (fx>= i n) pbuf
+      (let* ((prev (u64-shr (i64-vec-ref pbuf i) 32))
+             (st (u64-shr (i64-vec-ref pk i) 32))
+             (d1 (u64- (u64+ prev st) um))
+             (p1 (u64+ d1 (u64-and um (u64-sar d1 63))))
+             (d2 (u64- (u64+ p1 st) um))
+             (p2 (u64+ d2 (u64-and um (u64-sar d2 63)))))
+        (bloom-step2-zmm! (i64-vec-set pbuf i (u64->i64 (u64-or p1 (u64-shl p2 32)))) pk (fx+ i 1) n um))))
+
+  ;; 8-wide AVX-512 EVEX ZMM bitwise-OR reduction over v[i..n) for O(N/8) word validation and empty detection.
+  (def- u64-or-all ((v &i64-vec) (i i64) (n i64) (acc int)) -> int
+    (if (fx>= i n) (u64->i64 acc)
+      (u64-or-all v (fx+ i 1) n (u64-or acc (i64-vec-ref v i)))))
+
+  ;; 8-wide AVX-512 EVEX ZMM bitwise-OR map out[i] = left[i] | right[i] over [i..n).
+  (def- bloom-union-or! ((out !i64-vec) (left &i64-vec) (right &i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n) out
+      (bloom-union-or! (i64-vec-set out i (u64->i64 (u64-or (i64-vec-ref left i) (i64-vec-ref right i))))
+        left right (fx+ i 1) n)))
+
+  ;; 8-wide AVX-512 EVEX ZMM signed max map out[5+i] = max(x[5+i], y[5+i]) over [0..m) (vpmaxsq!).
+  (def- hll-merge-max! ((out !i64-vec) (x &i64-vec) (y &i64-vec) (i i64) (m i64)) -> !i64-vec
+    (if (fx>= i m) out
+      (let* ((k (fx+ 5 i)) (a (i64-vec-ref x k)) (b (i64-vec-ref y k)))
+        (hll-merge-max! (i64-vec-set out k (if (fx> a b) a b)) x y (fx+ i 1) m))))
+
+  ;; 8-wide AVX-512 EVEX ZMM signed max reduction over v[i..n) (chk61 replays on forged BigInts).
+  (def- i64-max-red ((v &i64-vec) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let ((x (i64-vec-ref v i)))
+        (i64-max-red v (fx+ i 1) n (if (fx> x acc) x acc)))))
+
+  ;; --- HLL++ dense kernels ---
+
+  ;; Branchless 0/1 nonzero flag of a register byte in 0..127.
+  (defmacro hll-nz01 (x) `(fxshr (fx+ ,x 127) 7))
+
+  ;; Merge biased fresh u8 ranks into validated dense src registers: dst = max(src, rank) (untagged u64, cmov).
+  (def- hll-merge-u8-loop ((dst !i64-vec) (src i64-vec) (u u8-vec) (i i64) (m i64) (off i64)) -> !i64-vec
+    (if (fx= i m) dst
+      (let* ((b (u64 (u8-vec-ref u i)))
+             (r (u64- b (u64-and (u64 off) (u64- (u64 0) (u64-shr (u64+ b 127) 7)))))
+             (o (u64-and (u64 (i64-vec-ref src (fx+ 5 i))) 127)))
+        (hll-merge-u8-loop (put dst (fx+ 5 i) (u64->fx (u64-and (if (u64> r o) r o) 127))) src u (fx+ i 1) m off))))
+
+  ;; Single-backedge 6-reg 4x-unrolled copy of biased u8 registers into dst (m = 1<<p >= 16 is divisible by 4); lane 2 = -1 iff nz > m/2.
+  (def- hll-from-u8-pigeon-loop ((dst !i64-vec) (src u8-vec) (i i64) (m i64) (nz i64) (off i64)) -> !i64-vec
+    (if (fx>= i m)
+      (put dst 2 (if (fx> nz (fxshr m 1)) -1 nz))
+      (let* ((b0 (u8-vec-ref src i)) (f0 (hll-nz01 b0))
+             (b1 (u8-vec-ref src (fx+ i 1))) (f1 (hll-nz01 b1))
+             (b2 (u8-vec-ref src (fx+ i 2))) (f2 (hll-nz01 b2))
+             (b3 (u8-vec-ref src (fx+ i 3))) (f3 (hll-nz01 b3))
+             ((dst !i64-vec) (put dst (fx+ 5 i) (fx- b0 (fxand off (fx- 0 f0)))))
+             ((dst !i64-vec) (put dst (fx+ 6 i) (fx- b1 (fxand off (fx- 0 f1)))))
+             ((dst !i64-vec) (put dst (fx+ 7 i) (fx- b2 (fxand off (fx- 0 f2)))))
+             ((dst !i64-vec) (put dst (fx+ 8 i) (fx- b3 (fxand off (fx- 0 f3))))))
+        (hll-from-u8-pigeon-loop dst src (fx+ i 4) m (fx+ nz (fx+ (fx+ f0 f1) (fx+ f2 f3))) off))))
+
+  ;; Branchless p=14 dense HLL register update on !u8-vec via mask50 CLZ (exact 13+rank in 14..64, LUT-BCE + __pwf!).
+  (defmacro hll-u8-p14-step! (u h m50)
+    `(let* ((hp--h ,h)
+            (hp--j (u64->fx (u64-and (u64-shr hp--h 50) 16383)))
+            (hp--r (u64 (i64-clz (u64-and hp--h ,m50))))
+            (hp--o (u64 (u8-vec-ref ,u hp--j)))
+            (hp--m (if (u64> hp--r hp--o) hp--r hp--o)))
+       (put ,u hp--j (u64->fx (u64-and hp--m 127)))))
+
+  ;; Branchless general-p (4..18) dense HLL register update on !u8-vec via suffix-mask CLZ (exact (p-1)+rank in p..64).
+  (defmacro hll-u8-gen-step! (u h w mask)
+    `(let* ((hg--h ,h)
+            (hg--j (u64->fx (u64-and (u64-shr hg--h ,w) 262143)))
+            (hg--r (u64 (i64-clz (u64-and hg--h ,mask))))
+            (hg--o (u64 (u8-vec-ref ,u hg--j)))
+            (hg--m (if (u64> hg--r hg--o) hg--r hg--o)))
+       (put ,u hg--j (u64->fx (u64-and hg--m 127)))))
+
+  ;; Tail loop for remaining 0..15 keys of p=14 dense HLL range updates (nogc).
+  (def- hll-u8-p14-tail ((u !u8-vec) (i i64) (end i64) (sl i64) (sh i64)) -> !u8-vec
+    (let ((sd (mm-seed sl sh))
+          (m50 (u64-xor (u64-shr (u64 sl) 63) 1125899906842623)))
+      (if (fx>= i end) u
+        (with-mm-from-k0 (u64* (u64 i) 14313749767032793493) sd h
+          (hll-u8-p14-tail (hll-u8-p14-step! u h m50) (fx+ i 1) end sl sh)))))
+
+  ;; Apply 4 consecutive p=14 HLL steps on !u8-vec via with-mm-4x-m (100% imul port, nogc 13-reg, zero spills!).
+  (defmacro hll-p14-4step! (u k0 sd mm m50 k3 body)
+    `(let* ((h4--a0 ,k0) (h4--b0 (u64+ h4--a0 ,mm))
+            (h4--c0 (u64+ h4--b0 ,mm)) (,k3 (u64+ h4--c0 ,mm)))
+       (with-mm-4x-m h4--a0 h4--b0 h4--c0 ,k3 ,sd ,mm hh--0 hh--1 hh--2 hh--3
+         (let* (((,u !u8-vec) (hll-u8-p14-step! ,u hh--0 ,m50))
+                ((,u !u8-vec) (hll-u8-p14-step! ,u hh--1 ,m50))
+                ((,u !u8-vec) (hll-u8-p14-step! ,u hh--2 ,m50))
+                ((,u !u8-vec) (hll-u8-p14-step! ,u hh--3 ,m50)))
+           ,body))))
+
+  ;; Single-backedge 16x (4 x 4x with k-carry) p=14 dense HLL loop (nogc 13-reg, hoisted mm/m50, zero movabs/spills!).
+  (def- hll-u8-p14 ((u !u8-vec) (i i64) (end i64) (sl i64) (sh i64)) -> !u8-vec
+    (let* ((sd (mm-seed sl sh))
+           (z0 (u64-shr (u64 sl) 63))
+           (mm (u64-xor z0 14313749767032793493))
+           (m50 (u64-xor z0 1125899906842623))
+           (lim (fx- end 15)))
+      (if (fx>= i lim)
+        (hll-u8-p14-tail u i end sl sh)
+        (hll-p14-4step! u (u64* (u64 i) mm) sd mm m50 k3
+          (hll-p14-4step! u (u64+ k3 mm) sd mm m50 k7
+            (hll-p14-4step! u (u64+ k7 mm) sd mm m50 k11
+              (hll-p14-4step! u (u64+ k11 mm) sd mm m50 k15
+                (hll-u8-p14 u (fx+ i 16) end sl sh))))))))
+
+  ;; Tail scatter of remaining 0..15 pre-hashed p=14 HLL keys from hbuf into (!u8-vec 16384) (ZERO BCE!).
+  (def- hll-u8-p14-scatter-tail ((u (!u8-vec 16384)) (hbuf &i64-vec) (i i64) (n i64)) -> (!u8-vec 16384)
+    (let ((m50 (u64 1125899906842623)))
+      (if (fx>= i n) u
+        (hll-u8-p14-scatter-tail (hll-u8-p14-step! u (u64 (i64-vec-ref hbuf i)) m50) hbuf (fx+ i 1) n))))
+
+  ;; Compile-time k-way flat let* unroller for unique-container scatter loops (0 source duplication, flat AST!).
+  (defmacro scatter-unroll! (v ty step buf i n extra body)
+    (let ((go (lambda (me k acc)
+                (if (= k n) (list 'let* (reverse acc) body)
+                  (let ((idx (if (= k 0) i (list 'fx+ i k))))
+                    (me me (+ k 1)
+                        (cons (list (list v ty) (cons step (cons v (cons (list 'u64 (list 'i64-vec-ref buf idx)) extra))))
+                              acc)))))))
+      (go go 0 nil)))
+
+  ;; Single-backedge 16x-unrolled scatter of pre-hashed p=14 HLL keys into (!u8-vec 16384) (ZERO per-key BCE!).
+  (def- hll-u8-p14-scatter-16x ((u (!u8-vec 16384)) (hbuf &i64-vec) (i i64) (lim i64)) -> (!u8-vec 16384)
+    (let ((m50 (u64 1125899906842623)))
+      (if (fx>= i lim) u
+        (scatter-unroll! u (!u8-vec 16384) hll-u8-p14-step! hbuf i 16 (m50)
+          (hll-u8-p14-scatter-16x u hbuf (fx+ i 16) lim)))))
+
+  ;; Chunked 8-wide ZMM p=14 dense HLL range update using 8 KB L1-resident hbuf + pre-multiplied iota_m.
+  (def- hll-u8-p14-zmm ((u (!u8-vec 16384)) (hbuf !i64-vec) (iota &i64-vec) (i i64) (end i64) (sl i64) (sh i64)) -> (!u8-vec 16384)
+    (if (fx>= i end) u
+      (let* ((rem (fx- end i))
+             (cnt (if (fx> rem 1024) 1024 rem))
+             (lim (fxand cnt -16))
+             ((hb !i64-vec) (mm-range-zmm! hbuf iota i cnt sl sh))
+             ((u0 (!u8-vec 16384)) (hll-u8-p14-scatter-16x u hb 0 lim))
+             ((u1 (!u8-vec 16384)) (if (fx< lim cnt) (hll-u8-p14-scatter-tail u0 hb lim cnt) u0)))
+        (hll-u8-p14-zmm u1 hb iota (fx+ i cnt) end sl sh))))
+
+  ;; Forward p=14 dense HLL range updates to 8-wide ZMM chunked kernel (or scalar for tiny ranges < 64).
+  (def- hll-u8-p14-run ((u (!u8-vec 16384)) (i i64) (end i64) (sl i64) (sh i64)) -> !u8-vec
+    (if (fx>= (fx- end i) 64)
+      (let ((sz (if (fx> (fx- end i) 1024) 1024 (fx- end i))))
+        (hll-u8-p14-zmm u (i64-vec-make sz 0) (fill-iota-m (i64-vec-make sz 0) 0 sz 0) i end sl sh))
+      (hll-u8-p14 u i end sl sh)))
+
+  ;; Tail loop for remaining 0..1 keys of general-p dense HLL range updates.
+  (def- hll-u8-gen-tail ((u !u8-vec) (i i64) (end i64) (sl i64) (sh i64) (p i64)) -> !u8-vec
+    (let* ((sd (mm-seed sl sh)) (w (fx- 64 p)) (mask (u64- (u64-shl (u64 1) w) 1)))
+      (if (fx>= i end) u
+        (with-mm-from-k0 (u64* (u64 i) 14313749767032793493) sd h
+          (hll-u8-gen-tail (hll-u8-gen-step! u h w mask) (fx+ i 1) end sl sh p)))))
+
+  ;; Single-backedge 2x-ILP general-p (4..18) dense HLL range loop; tailcalls tail for __pwf chaining.
+  (def- hll-u8-gen ((u !u8-vec) (i i64) (end i64) (sl i64) (sh i64) (p i64)) -> !u8-vec
+    (let* ((sd (mm-seed sl sh)) (w (fx- 64 p)) (mask (u64- (u64-shl (u64 1) w) 1)) (lim (fx- end 1)))
+      (if (fx>= i lim)
+        (hll-u8-gen-tail u i end sl sh p)
+        (let* ((a0 (u64* (u64 i) 14313749767032793493))
+               (b0 (u64+ a0 14313749767032793493)))
+          (with-mm-2x a0 b0 sd h0 h1
+            (let* (((u !u8-vec) (hll-u8-gen-step! u h0 w mask))
+                   ((u !u8-vec) (hll-u8-gen-step! u h1 w mask)))
+              (hll-u8-gen u (fx+ i 2) end sl sh p)))))))
+
+  ;; Dense HLL range update from validated dense src into fresh owned dst.
+  (def hll-range-dense ((dst !i64-vec) (src i64-vec) (i i64) (end i64) (sl i64) (sh i64) (p i64)) -> !i64-vec
+    (let ((m (fxshl 1 p)))
+      (hll-merge-u8-loop dst src (if (fx= p 14) (hll-u8-p14-run (u8-vec-make 16384 0) i end sl sh)
+                                   (hll-u8-gen (u8-vec-make m 0) i end sl sh p))
+        0 m (fx- p 1))))
+
+  ;; Pigeonhole dense HLL range update from empty sketch into fresh owned dst (lane 2 = -1 iff nz > m/2).
+  (def hll-range-pigeon ((dst !i64-vec) (i i64) (end i64) (sl i64) (sh i64) (p i64)) -> !i64-vec
+    (let* ((m (fxshl 1 p)) (off (fx- p 1))
+           (u2 (if (fx= p 14) (hll-u8-p14-run (u8-vec-make 16384 0) i end sl sh)
+                 (hll-u8-gen (u8-vec-make m 0) i end sl sh p))))
+      (hll-from-u8-pigeon-loop dst u2 0 m 0 off)))
+
+  ;; Tail loop for remaining 0..3 keys of p=14 dense HLL i64-vec batch updates (closed-world len-is 16384).
+  (def- hll-u8-batch-p14-tail ((u !u8-vec) (keys i64-vec) (i i64) (n i64) (sl i64) (sh i64)) -> !u8-vec
+    (let ((sd (mm-seed sl sh))
+          (m50 (u64-xor (u64-shr (u64 sl) 63) 1125899906842623)))
+      (if (fx>= i n) u
+        (with-mm-from-k0 (u64* (u64 (i64-vec-ref keys i)) 14313749767032793493) sd h
+          (hll-u8-batch-p14-tail (hll-u8-p14-step! u h m50) keys (fx+ i 1) n sl sh)))))
+
+  ;; Single-backedge 4x-ILP p=14 dense HLL i64-vec batch loop (closed-world len-is 16384 -> nogc 13-reg + ZERO BCE!).
+  (def- hll-u8-batch-p14 ((u !u8-vec) (keys i64-vec) (i i64) (n i64) (sl i64) (sh i64)) -> !u8-vec
+    (let* ((sd (mm-seed sl sh))
+           (z0 (u64-shr (u64 sl) 63))
+           (mm (u64-xor z0 14313749767032793493))
+           (m50 (u64-xor z0 1125899906842623))
+           (lim (fx- n 3)))
+      (if (fx>= i lim)
+        (hll-u8-batch-p14-tail u keys i n sl sh)
+        (let* ((a0 (u64* (u64 (i64-vec-ref keys i)) mm))
+               (b0 (u64* (u64 (i64-vec-ref keys (fx+ i 1))) mm))
+               (c0 (u64* (u64 (i64-vec-ref keys (fx+ i 2))) mm))
+               (d0 (u64* (u64 (i64-vec-ref keys (fx+ i 3))) mm)))
+          (with-mm-4x-m a0 b0 c0 d0 sd mm h0 h1 h2 h3
+            (let* (((u !u8-vec) (hll-u8-p14-step! u h0 m50))
+                   ((u !u8-vec) (hll-u8-p14-step! u h1 m50))
+                   ((u !u8-vec) (hll-u8-p14-step! u h2 m50))
+                   ((u !u8-vec) (hll-u8-p14-step! u h3 m50)))
+              (hll-u8-batch-p14 u keys (fx+ i 4) n sl sh)))))))
+
+  ;; Chunked 8-wide ZMM p=14 dense HLL batch update using 8 KB L1-resident hbuf.
+  (def- hll-u8-batch-p14-zmm ((u (!u8-vec 16384)) (hbuf !i64-vec) (keys &i64-vec) (i i64) (n i64) (sl i64) (sh i64)) -> (!u8-vec 16384)
+    (if (fx>= i n) u
+      (let* ((rem (fx- n i))
+             (cnt (if (fx> rem 1024) 1024 rem))
+             (lim (fxand cnt -16))
+             ((hb !i64-vec) (mm-keys-zmm! hbuf keys i cnt sl sh))
+             ((u0 (!u8-vec 16384)) (hll-u8-p14-scatter-16x u hb 0 lim))
+             ((u1 (!u8-vec 16384)) (if (fx< lim cnt) (hll-u8-p14-scatter-tail u0 hb lim cnt) u0)))
+        (hll-u8-batch-p14-zmm u1 hb keys (fx+ i cnt) n sl sh))))
+
+  ;; Single-entry length guard dispatching p=14 dense HLL batch updates to 8-wide ZMM chunked kernel.
+  (def- hll-u8-batch-p14-run ((u (!u8-vec 16384)) (keys i64-vec) (i i64) (n i64) (sl i64) (sh i64)) -> !u8-vec
+    (if (fx>= (fx- n i) 64)
+      (hll-u8-batch-p14-zmm u (i64-vec-make 1024 0) keys i n sl sh)
+      (hll-u8-batch-p14 u keys i n sl sh)))
+
+  ;; Spill-free 2x-ILP general-p dense HLL i64-vec batch loop (p packed in np=(n<<5)|p for 6-reg ABI).
+  (def- hll-u8-batch-gen ((u !u8-vec) (keys i64-vec) (i i64) (np i64) (sl i64) (sh i64)) -> !u8-vec
+    (let* ((p (fxand np 31)) (n (fxshr np 5)) (sd (mm-seed sl sh))
+           (w (fx- 64 p)) (mask (u64- (u64-shl (u64 1) w) 1)))
+      (cond
+        ((fx<= (fx+ i 2) n)
+         (let* ((a0 (u64* (u64 (i64-vec-ref keys i)) 14313749767032793493))
+                (b0 (u64* (u64 (i64-vec-ref keys (fx+ i 1))) 14313749767032793493)))
+           (with-mm-2x a0 b0 sd h0 h1
+             (let* (((u !u8-vec) (hll-u8-gen-step! u h0 w mask))
+                    ((u !u8-vec) (hll-u8-gen-step! u h1 w mask)))
+               (hll-u8-batch-gen u keys (fx+ i 2) np sl sh)))))
+        ((fx= i n) u)
+        (t (with-mm-from-k0 (u64* (u64 (i64-vec-ref keys i)) 14313749767032793493) sd h
+             (hll-u8-batch-gen (hll-u8-gen-step! u h w mask) keys (fx+ i 1) np sl sh))))))
+
+  ;; Dense HLL i64-vec batch update from validated dense src into fresh owned dst.
+  (def hll-batch-i64-dense ((dst !i64-vec) (src i64-vec) (keys i64-vec) (n i64) (sl i64) (sh i64) (p i64)) -> !i64-vec
+    (let ((m (fxshl 1 p)))
+      (hll-merge-u8-loop dst src (if (fx= p 14) (hll-u8-batch-p14-run (u8-vec-make 16384 0) keys 0 n sl sh)
+                                   (hll-u8-batch-gen (u8-vec-make m 0) keys 0 (fxor (fxshl n 5) p) sl sh))
+        0 m (fx- p 1))))
+
+  ;; Pigeonhole dense HLL i64-vec batch update from empty sketch into fresh owned dst.
+  (def hll-batch-i64-pigeon ((dst !i64-vec) (keys i64-vec) (n i64) (sl i64) (sh i64) (p i64)) -> !i64-vec
+    (let* ((m (fxshl 1 p)) (off (fx- p 1))
+           (u2 (if (fx= p 14) (hll-u8-batch-p14-run (u8-vec-make 16384 0) keys 0 n sl sh)
+                 (hll-u8-batch-gen (u8-vec-make m 0) keys 0 (fxor (fxshl n 5) p) sl sh))))
+      (hll-from-u8-pigeon-loop dst u2 0 m 0 off)))
+
+  ;; Entrypoint for 8-wide ZMM dense HLL merge (validates unsigned range <= 63 via u64-or-all, merges, then 1 max-red on out).
+  (def hll-dense-merge ((out !i64-vec) (x i64-vec) (y i64-vec) (max-r i64)) -> !i64-vec
+    (let* ((n (len y))
+           (ox (u64-or-all x 5 n 0))
+           (oy (u64-or-all y 5 n 0)))
+      (if (u64> (u64-or ox oy) 63)
+        (put out 0 0)
+        (let (((o1 !i64-vec) (hll-merge-max! out x y 0 (fx- n 5))))
+          (if (and (fx< max-r 63) (fx> (i64-max-red o1 5 n 0) max-r))
+            (put o1 0 0)
+            o1)))))
+
+  ;; Populate a 128-entry fixed-length unboxed f64-vec of exact IEEE-754 2^-r values (power-of-2 len -> zero BCE!).
+  (def- hll-fill-inv2 ((lut (!f64-vec 128)) (i i64) (val f64)) -> (f64-vec 128)
+    (if (fx= i 65) (let (((done (f64-vec 128)) lut)) done)
+      (hll-fill-inv2 (put lut i val) (fx+ i 1) (f64* val 0.5))))
+
+  ;; 4x-unrolled fused 1-pass dense HLL validation and zero-BCE (f64-vec 128) harmonic sum (exact left-to-right IEEE-754 order).
+  (def- hll-dense-sums-loop ((v i64-vec) (lut (f64-vec 128)) (i i64) (n i64) (max-r i64) (z i64) (sum f64)) -> (values i64 f64)
+    (let ((umax (u64 max-r)))
+      (cond
+        ((fx< i (fx- n 3))
+         (let* ((u0 (u64 (i64-vec-ref v i))) (u1 (u64 (i64-vec-ref v (fx+ i 1))))
+                (u2 (u64 (i64-vec-ref v (fx+ i 2)))) (u3 (u64 (i64-vec-ref v (fx+ i 3))))
+                (hi0 (if (u64< u0 u1) u1 u0)) (hi1 (if (u64< u2 u3) u3 u2)))
+           (if (u64> (if (u64< hi0 hi1) hi1 hi0) umax) (values -1 0.0)
+             (let* ((r0 (u64->fx (u64-and u0 127))) (r1 (u64->fx (u64-and u1 127)))
+                    (r2 (u64->fx (u64-and u2 127))) (r3 (u64->fx (u64-and u3 127)))
+                    (z1 (fx+ (if (fx= r0 0) 1 0) (if (fx= r1 0) 1 0)))
+                    (z2 (fx+ (if (fx= r2 0) 1 0) (if (fx= r3 0) 1 0)))
+                    (s0 (f64+ sum (f64-vec-ref lut r0)))
+                    (s1 (f64+ s0 (f64-vec-ref lut r1)))
+                    (s2 (f64+ s1 (f64-vec-ref lut r2))))
+               (hll-dense-sums-loop v lut (fx+ i 4) n max-r (fx+ z (fx+ z1 z2))
+                                    (f64+ s2 (f64-vec-ref lut r3)))))))
+        ((fx= i n) (values z sum))
+        (t (let ((ur (u64 (i64-vec-ref v i))))
+             (if (u64> ur umax) (values -1 0.0)
+               (let ((r (u64->fx (u64-and ur 127))))
+                 (hll-dense-sums-loop v lut (fx+ i 1) n max-r (if (fx= r 0) (fx+ z 1) z) (f64+ sum (f64-vec-ref lut r))))))))))
+
+  ;; Entrypoint for fused 1-pass dense HLL register validation and harmonic summation.
+  (def hll-dense-sums ((v i64-vec) (max-r i64)) -> (values i64 f64)
+    (let ((lut (hll-fill-inv2 (f64-vec-make 128 0.0) 0 1.0)))
+      (hll-dense-sums-loop v lut 5 (len v) max-r 0 0.0)))
+
+  ;; --- Count-Min Sketch kernels (signed imm32 Murmur3 + fixed-stride 516/1032 disp folding + zero-spill 2x-chained ILP!) ---
+
+  ;; Raw u64 Count-Min column index in 0..w-1 using signed imm32 Murmur3 constants (mod 2^32 identical).
+  (defmacro cms-col-raw! (h uw)
+    `(let* ((cc--h ,h)
+            (cc--x (u64-and (u64* (u64-xor cc--h (u64-shr cc--h 16)) -2048144789) 4294967295))
+            (cc--y (u64-and (u64* (u64-xor cc--x (u64-shr cc--x 13)) -1028477387) 4294967295)))
+       (u64-shr (u64* ,uw (u64-xor cc--y (u64-shr cc--y 16))) 32)))
+
+  ;; 3-row column mix with signed imm32 imul (-2048144789 == 2246822507, -1028477387 == 3266489909 mod 2^32)
+  ;; and fixed-stride 516/1032 offsets that fold into x86-64 memory displacements (zero c1/c2/uw2 regs, zero lea!).
+  (defmacro with-cms-col3-516 (h uw c0 c1 c2 body)
+    `(let* ((c3--h ,h) (c3--x0 (u64-and c3--h 4294967295)) (c3--st (u64-or (u64-shr c3--h 32) 1))
+            (c3--x1 (u64-and (u64+ c3--x0 c3--st) 4294967295))
+            (c3--x2 (u64-and (u64+ c3--x0 (u64-shl c3--st 1)) 4294967295))
+            (c3--a0 (u64-and (u64* (u64-xor c3--x0 (u64-shr c3--x0 16)) -2048144789) 4294967295))
+            (c3--a1 (u64-and (u64* (u64-xor c3--x1 (u64-shr c3--x1 16)) -2048144789) 4294967295))
+            (c3--a2 (u64-and (u64* (u64-xor c3--x2 (u64-shr c3--x2 16)) -2048144789) 4294967295))
+            (c3--b0 (u64-and (u64* (u64-xor c3--a0 (u64-shr c3--a0 13)) -1028477387) 4294967295))
+            (c3--b1 (u64-and (u64* (u64-xor c3--a1 (u64-shr c3--a1 13)) -1028477387) 4294967295))
+            (c3--b2 (u64-and (u64* (u64-xor c3--a2 (u64-shr c3--a2 13)) -1028477387) 4294967295))
+            (,c0 (u64->fx (u64-and (u64-shr (u64* ,uw (u64-xor c3--b0 (u64-shr c3--b0 16))) 32) 511)))
+            (,c1 (u64->fx (u64-and (u64+ (u64 516) (u64-shr (u64* ,uw (u64-xor c3--b1 (u64-shr c3--b1 16))) 32)) 2047)))
+            (,c2 (u64->fx (u64-and (u64+ (u64 1032) (u64-shr (u64* ,uw (u64-xor c3--b2 (u64-shr c3--b2 16))) 32)) 2047))))
+       ,body))
+
+  ;; 3-row column mix for wide tables (w > 511) using signed imm32 Murmur3 constants.
+  (defmacro with-cms-col3-wide (h uw uw2 c0 c1 c2 body)
+    `(let* ((c3--h ,h) (c3--x0 (u64-and c3--h 4294967295)) (c3--st (u64-or (u64-shr c3--h 32) 1))
+            (c3--x1 (u64-and (u64+ c3--x0 c3--st) 4294967295))
+            (c3--x2 (u64-and (u64+ c3--x1 c3--st) 4294967295))
+            (c3--a0 (u64-and (u64* (u64-xor c3--x0 (u64-shr c3--x0 16)) -2048144789) 4294967295))
+            (c3--a1 (u64-and (u64* (u64-xor c3--x1 (u64-shr c3--x1 16)) -2048144789) 4294967295))
+            (c3--a2 (u64-and (u64* (u64-xor c3--x2 (u64-shr c3--x2 16)) -2048144789) 4294967295))
+            (c3--b0 (u64-and (u64* (u64-xor c3--a0 (u64-shr c3--a0 13)) -1028477387) 4294967295))
+            (c3--b1 (u64-and (u64* (u64-xor c3--a1 (u64-shr c3--a1 13)) -1028477387) 4294967295))
+            (c3--b2 (u64-and (u64* (u64-xor c3--a2 (u64-shr c3--a2 13)) -1028477387) 4294967295))
+            (,c0 (u64->fx (u64-and (u64-shr (u64* ,uw (u64-xor c3--b0 (u64-shr c3--b0 16))) 32) 524287)))
+            (,c1 (u64->fx (u64-and (u64+ ,uw (u64-shr (u64* ,uw (u64-xor c3--b1 (u64-shr c3--b1 16))) 32)) 524287)))
+            (,c2 (u64->fx (u64-and (u64+ ,uw2 (u64-shr (u64* ,uw (u64-xor c3--b2 (u64-shr c3--b2 16))) 32)) 524287))))
+       ,body))
+
+  ;; Branchless (!i32-vec 2048) increment on fixed-stride 516/1032 layout (parallel 3-row load + disp 0x81b/0x102b folding).
+  (defmacro cms-i32-a1-516! (v h uw)
+    `(with-cms-col3-516 ,h ,uw ca--c0 ca--c1 ca--c2
+       (let* ((ca--v0 (fxand (fx+ (i32-vec-ref ,v ca--c0) 1) 2147483647))
+              (ca--v1 (fxand (fx+ (i32-vec-ref ,v ca--c1) 1) 2147483647))
+              (ca--v2 (fxand (fx+ (i32-vec-ref ,v ca--c2) 1) 2147483647))
+              ((,v (!i32-vec 2048)) (put ,v ca--c0 ca--v0))
+              ((,v (!i32-vec 2048)) (put ,v ca--c1 ca--v1)))
+         (put ,v ca--c2 ca--v2))))
+
+  ;; Branchless !i32-vec increment for wide tables (w > 511).
+  (defmacro cms-i32-a1-wide! (v h uw uw2)
+    `(with-cms-col3-wide ,h ,uw ,uw2 ca--c0 ca--c1 ca--c2
+       (let* (((,v !i32-vec) (put ,v ca--c0 (fxand (fx+ (i32-vec-ref ,v ca--c0) 1) 2147483647)))
+              ((,v !i32-vec) (put ,v ca--c1 (fxand (fx+ (i32-vec-ref ,v ca--c1) 1) 2147483647))))
+         (put ,v ca--c2 (fxand (fx+ (i32-vec-ref ,v ca--c2) 1) 2147483647)))))
+
+  ;; Branchless untagged u64 minimum lookup on fixed-stride 516/1032 i32-vec (hoisted LUT-BCE + disp 0x81b/0x102b + cmovb).
+  (defmacro cms-i32-q1-516! (v h uw)
+    `(with-cms-col3-516 ,h ,uw cq--c0 cq--c1 cq--c2
+       (let* ((cq--p0 (u64 (i32-vec-ref ,v cq--c0)))
+              (cq--p1 (u64 (i32-vec-ref ,v cq--c1)))
+              (cq--m01 (if (u64< cq--p1 cq--p0) cq--p1 cq--p0))
+              (cq--p2 (u64 (i32-vec-ref ,v cq--c2))))
+         (if (u64< cq--p2 cq--m01) cq--p2 cq--m01))))
+
+  ;; Branchless untagged u64 minimum lookup for wide tables (w > 511).
+  (defmacro cms-i32-q1-wide! (v h uw uw2)
+    `(with-cms-col3-wide ,h ,uw ,uw2 cq--c0 cq--c1 cq--c2
+       (let* ((cq--p0 (u64 (i32-vec-ref ,v cq--c0)))
+              (cq--p1 (u64 (i32-vec-ref ,v cq--c1)))
+              (cq--m01 (if (u64< cq--p1 cq--p0) cq--p1 cq--p0))
+              (cq--p2 (u64 (i32-vec-ref ,v cq--c2))))
+         (if (u64< cq--p2 cq--m01) cq--p2 cq--m01))))
+
+  ;; Validate an all-zero CMS table (total == 0) in one pass without redundant stores into zero-filled dst.
+  (def- cms-zero-valid? ((src i64-vec) (i i64) (end i64)) -> bool
+    (if (fx= i end) t
+      (and (u64= (u64 (i64-vec-ref src i)) 0) (cms-zero-valid? src (fx+ i 1) end))))
+
+  ;; Validate one CMS row of w cells and unpack into (!i32-vec 2048) at base offset; sets dst[0]=-1 on corrupt cell/sum.
+  (def- cms-unpack-row-2k ((dst (!i32-vec 2048)) (src i64-vec) (src-base i64) (dst-base i64) (c i64) (w i64) (acc i64) (tot i64)) -> (!i32-vec 2048)
+    (if (fx= c w)
+      (if (fx= acc tot) dst (put dst 0 -1))
+      (let ((uc (u64 (i64-vec-ref src (fx+ src-base c)))))
+        (if (u64> uc (u64 tot))
+          (put dst 0 -1)
+          (let* ((v0 (u64->fx (u64-and uc 2147483647))) (sum (fx+ acc v0)))
+            (if (fx> sum tot)
+              (put dst 0 -1)
+              (cms-unpack-row-2k (put dst (fx+ dst-base c) v0) src src-base dst-base (fx+ c 1) w sum tot)))))))
+
+  ;; Validate all 3 CMS rows and unpack into fixed-stride 0/516/1032 (!i32-vec 2048); sets dst[0]=-1 on invalid state.
+  (def- cms-to-i32-516 ((dst (!i32-vec 2048)) (src i64-vec) (w i64) (tot i64)) -> (!i32-vec 2048)
+    (let (((d0 (!i32-vec 2048)) (cms-unpack-row-2k dst src 6 0 0 w 0 tot)))
+      (if (fx< (i32-vec-ref d0 0) 0) d0
+        (let (((d1 (!i32-vec 2048)) (cms-unpack-row-2k d0 src (fx+ 6 w) 516 0 w 0 tot)))
+          (if (fx< (i32-vec-ref d1 0) 0) d1
+            (cms-unpack-row-2k d1 src (fx+ 6 (fxshl w 1)) 1032 0 w 0 tot))))))
+
+  ;; Pack fixed-stride 0/516/1032 i32-vec back into canonical contiguous i64-vec CMS state (all 3 rows in 1 pass!).
+  (def- cms-from-i32-516 ((dst !i64-vec) (src i32-vec) (c i64) (w i64) (b1 i64) (b2 i64)) -> !i64-vec
+    (if (fx= c w) dst
+      (let* (((dst !i64-vec) (put dst (fx+ 6 c) (i32-vec-ref src c)))
+             ((dst !i64-vec) (put dst (fx+ b1 c) (i32-vec-ref src (fx+ 516 c))))
+             ((dst !i64-vec) (put dst (fx+ b2 c) (i32-vec-ref src (fx+ 1032 c)))))
+        (cms-from-i32-516 dst src (fx+ c 1) w b1 b2))))
+
+  ;; General row-sum validator + unpack into arbitrary-size !i32-vec (dst[0]=-1 on corrupt cell).
+  (def- cms-to-i32-loop ((dst !i32-vec) (src i64-vec) (i i64) (nc i64) (acc i64) (w i64) (tot i64) (row-end i64)) -> !i32-vec
+    (if (fx= i nc)
+      (if (fx= acc 0) dst (put dst 0 -1))
+      (let ((uc (u64 (i64-vec-ref src (fx+ 6 i)))))
+        (if (u64> uc (u64 tot))
+          (put dst 0 -1)
+          (let* ((c (u64->fx (u64-and uc 2147483647)))
+                 (sum (fx+ acc c))
+                 (next (fx+ i 1)))
+            (cond
+              ((fx> sum tot) (put dst 0 -1))
+              ((fx= next row-end)
+               (if (fx= sum tot)
+                 (cms-to-i32-loop (put dst i c) src next nc 0 w tot (fx+ row-end w))
+                 (put dst 0 -1)))
+              (t
+               (cms-to-i32-loop (put dst i c) src next nc sum w tot row-end))))))))
+
+  ;; Copy updated i32-vec CMS counters back into an owned i64-vec CMS state.
+  (def- cms-from-i32-loop ((dst !i64-vec) (src i32-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx= i n) dst
+      (cms-from-i32-loop (put dst (fx+ 6 i) (i32-vec-ref src i)) src (fx+ i 1) n)))
+
+  ;; Apply 8 consecutive fixed-stride (!i32-vec 2048) CMS increments via with-mm-8x-mk, chaining k7 for 32x loops.
+  (defmacro cms-add8-step! (v k0 sd mm uw k7 body)
+    `(with-mm-8x-mk ,k0 ,sd ,mm ,k7 ah--0 ah--1 ah--2 ah--3 ah--4 ah--5 ah--6 ah--7
+       (let* (((,v (!i32-vec 2048)) (cms-i32-a1-516! ,v ah--0 ,uw)) ((,v (!i32-vec 2048)) (cms-i32-a1-516! ,v ah--1 ,uw))
+              ((,v (!i32-vec 2048)) (cms-i32-a1-516! ,v ah--2 ,uw)) ((,v (!i32-vec 2048)) (cms-i32-a1-516! ,v ah--3 ,uw))
+              ((,v (!i32-vec 2048)) (cms-i32-a1-516! ,v ah--4 ,uw)) ((,v (!i32-vec 2048)) (cms-i32-a1-516! ,v ah--5 ,uw))
+              ((,v (!i32-vec 2048)) (cms-i32-a1-516! ,v ah--6 ,uw)) ((,v (!i32-vec 2048)) (cms-i32-a1-516! ,v ah--7 ,uw)))
+         ,body)))
+
+  ;; Tail loop for remaining 0..31 keys of (!i32-vec 2048) fixed-stride 3-row CMS range update.
+  (def- cms-add3-small-tail ((v (!i32-vec 2048)) (i i64) (end i64) (w0 i64) (sl i64) (sh i64)) -> (!i32-vec 2048)
+    (let* ((sd (mm-seed sl sh)) (w (fxand w0 511)) (uw (u64 w)))
+      (if (fx>= i end) v
+        (with-mm-from-k0 (u64* (u64 i) 14313749767032793493) sd h
+          (cms-add3-small-tail (cms-i32-a1-516! v h uw) (fx+ i 1) end w0 sl sh)))))
+
+  ;; Single-backedge 32x (4 x B=8 with k-carry) (!i32-vec 2048) CMS add returning v directly (low spills, disp 0x81b/0x102b).
+  (def- cms-add3-small-main ((v (!i32-vec 2048)) (i i64) (lim i64) (w0 i64) (sl i64) (sh i64)) -> (!i32-vec 2048)
+    (let* ((sd (mm-seed sl sh)) (w (fxand w0 511)) (uw (u64 w))
+           (mm (u64-xor (u64-shr (u64 w0) 63) 14313749767032793493)))
+      (if (fx>= i lim) v
+        (cms-add8-step! v (u64* (u64 i) mm) sd mm uw k7
+          (cms-add8-step! v (u64+ k7 mm) sd mm uw k15
+            (cms-add8-step! v (u64+ k15 mm) sd mm uw k23
+              (cms-add8-step! v (u64+ k23 mm) sd mm uw k31
+                (cms-add3-small-main v (fx+ i 32) lim w0 sl sh))))))))
+
+  ;; Increment all 3 disjoint fixed-stride CMS rows in (!i32-vec 2048) from packed cbuf[k] = c2 | (c0<<16) | (c1<<32) (ZERO BCE!).
+  (defmacro cms-inc3-pk! (v pk)
+    `(let* ((ci--p ,pk)
+            (ci--c0 (u64->fx (u64-and (u64-shr ci--p 16) 511)))
+            (ci--c1 (u64->fx (u64-and (u64+ 516 (u64-and (u64-shr ci--p 32) 511)) 2047)))
+            (ci--c2 (u64->fx (u64-and (u64+ 1032 (u64-and ci--p 511)) 2047)))
+            (ci--v0 (fxand (fx+ (i32-vec-ref ,v ci--c0) 1) 2147483647))
+            (ci--v1 (fxand (fx+ (i32-vec-ref ,v ci--c1) 1) 2147483647))
+            (ci--v2 (fxand (fx+ (i32-vec-ref ,v ci--c2) 1) 2147483647))
+            ((,v (!i32-vec 2048)) (put ,v ci--c0 ci--v0))
+            ((,v (!i32-vec 2048)) (put ,v ci--c1 ci--v1)))
+       (put ,v ci--c2 ci--v2)))
+
+  ;; Single-backedge tail increment of 0..7 packed 3-row CMS keys from cbuf into (!i32-vec 2048) (ZERO BCE!).
+  (def- cms-inc-cbuf-tail ((v (!i32-vec 2048)) (cbuf &i64-vec) (i i64) (n i64)) -> (!i32-vec 2048)
+    (if (fx>= i n) v
+      (cms-inc-cbuf-tail (cms-inc3-pk! v (u64 (i64-vec-ref cbuf i))) cbuf (fx+ i 1) n)))
+
+  ;; Single-backedge 8x-unrolled L1d scatter increment from packed 3-row cbuf into (!i32-vec 2048) (ZERO BCE, disp 0x81b/0x102b!).
+  (def- cms-inc-cbuf ((v (!i32-vec 2048)) (cbuf &i64-vec) (i i64) (lim i64)) -> (!i32-vec 2048)
+    (if (fx>= i lim) v
+      (scatter-unroll! v (!i32-vec 2048) cms-inc3-pk! cbuf i 8 ()
+        (cms-inc-cbuf v cbuf (fx+ i 8) lim))))
+
+  ;; Chunked 8-wide ZMM MurmurHash64A + in-place 8-wide ZMM 3-row column packer + 1-pass L1d scatter increment.
+  (def- cms-add3-zmm ((v (!i32-vec 2048)) (hbuf !i64-vec) (iota &i64-vec)
+                     (i i64) (end i64) (w i64) (sl i64) (sh i64)) -> (!i32-vec 2048)
+    (if (fx>= i end) v
+      (let* ((rem (fx- end i))
+             (cnt (if (fx> rem 1024) 1024 rem))
+             (lim (fxand cnt -8))
+             ((hb !i64-vec) (mm-range-zmm! hbuf iota i cnt sl sh))
+             ((cb !i64-vec) (cms-col3-pack-zmm! hb 0 cnt w))
+             ((v0 (!i32-vec 2048)) (cms-inc-cbuf v cb 0 lim))
+             ((v1 (!i32-vec 2048)) (if (fx< lim cnt) (cms-inc-cbuf-tail v0 cb lim cnt) v0)))
+        (cms-add3-zmm v1 cb iota (fx+ i cnt) end w sl sh))))
+
+  ;; Run 8-wide ZMM fixed-stride 3-row CMS range update (or scalar tail for tiny ranges < 64).
+  (def- cms-add3-i32-small ((v (!i32-vec 2048)) (i i64) (end i64) (w0 i64) (sl i64) (sh i64)) -> !i32-vec
+    (if (fx>= (fx- end i) 64)
+      (let ((sz (if (fx> (fx- end i) 1024) 1024 (fx- end i))))
+        (cms-add3-zmm v (i64-vec-make sz 0) (fill-iota-m (i64-vec-make sz 0) 0 sz 0)
+          i end (fxand w0 511) sl sh))
+      (let* ((lim (fx+ i (fxand (fx- end i) -32)))
+             ((v1 (!i32-vec 2048)) (cms-add3-small-main v i lim w0 sl sh)))
+        (cms-add3-small-tail v1 lim end w0 sl sh))))
+
+  ;; Tail loop for wide (w > 511) 3-row CMS range update.
+  (def- cms-add3-wide-tail ((v !i32-vec) (i i64) (end i64) (w i64) (sl i64) (sh i64)) -> !i32-vec
+    (let* ((sd (mm-seed sl sh)) (uw (u64 w)) (uw2 (u64-shl uw 1)))
+      (if (fx>= i end) v
+        (with-mm-from-k0 (u64* (u64 i) 14313749767032793493) sd h
+          (cms-add3-wide-tail (cms-i32-a1-wide! v h uw uw2) (fx+ i 1) end w sl sh)))))
+
+  ;; Single-backedge 2x-ILP 3-row CMS range update for wide tables (w > 511).
+  (def- cms-add3-i32-wide ((v !i32-vec) (i i64) (end i64) (w i64) (sl i64) (sh i64)) -> !i32-vec
+    (let* ((sd (mm-seed sl sh)) (uw (u64 w)) (uw2 (u64-shl uw 1)) (lim (fx- end 1)))
+      (if (fx>= i lim)
+        (cms-add3-wide-tail v i end w sl sh)
+        (let* ((a0 (u64* (u64 i) 14313749767032793493))
+               (b0 (u64+ a0 14313749767032793493)))
+          (with-mm-2x a0 b0 sd h0 h1
+            (let* (((v !i32-vec) (cms-i32-a1-wide! v h0 uw uw2))
+                   ((v !i32-vec) (cms-i32-a1-wide! v h1 uw uw2)))
+              (cms-add3-i32-wide v (fx+ i 2) end w sl sh)))))))
+
+  ;; Arbitrary-row unit increment on !i32-vec CMS table.
+  (def- cms-i32-bump-gen ((v !i32-vec) (row i64) (end i64) (w i64) (h i64) (step i64)) -> !i32-vec
+    (let ((uw (u64 w)))
+      (if (fx= row end) v
+        (let* ((cell (fx+ row (u64->fx (cms-col-raw! (u64 h) uw))))
+               (v0 (fxand (fx+ (i32-vec-ref v cell) 1) 2147483647)))
+          (cms-i32-bump-gen (put v cell v0) (fx+ row w) end w (fxand (fx+ h step) 4294967295) step)))))
+
+  ;; Arbitrary-row CMS range update on !i32-vec for any d >= 1.
+  (def- cms-add-i32-gen ((v !i32-vec) (i i64) (end i64) (w i64) (sl i64) (sh i64)) -> !i32-vec
+    (let ((sd (mm-seed sl sh)) (nv (len v)))
+      (if (fx= i end) v
+        (with-mm-from-k0 (u64* (u64 i) 14313749767032793493) sd h
+          (let* ((lo (u64->fx (u64-and h 4294967295))) (st (fxor (u64->fx (u64-shr h 32)) 1))
+                 ((v !i32-vec) (cms-i32-bump-gen v 0 nv w lo st)))
+            (cms-add-i32-gen v (fx+ i 1) end w sl sh))))))
+
+  ;; Full fast CMS range update using fixed-stride (!i32-vec 2048) 32x (4x8) kernel for d=3, w<=511.
+  (def cms-add-range-fast ((dst !i64-vec) (src i64-vec) (i i64) (end i64) (w i64) (d i64) (sl i64) (sh i64) (old-tot i64)) -> !i64-vec
+    (let ((nc (fx* d w)))
+      (if (and (fx= d 3) (fx<= w 511))
+        (if (fx= old-tot 0)
+          (if (not (cms-zero-valid? src 6 (fx+ 6 nc)))
+            (put dst 0 0)
+            (cms-from-i32-516 dst (cms-add3-i32-small (i32-vec-make 2048 0) i end w sl sh) 0 w (fx+ 6 w) (fx+ 6 (fxshl w 1))))
+          (let (((c32 (!i32-vec 2048)) (cms-to-i32-516 (i32-vec-make 2048 0) src w old-tot)))
+            (if (fx< (i32-vec-ref c32 0) 0)
+              (put dst 0 0)
+              (cms-from-i32-516 dst (cms-add3-i32-small c32 i end w sl sh) 0 w (fx+ 6 w) (fx+ 6 (fxshl w 1))))))
+        (let (((c32 !i32-vec) (if (fx= old-tot 0)
+                                (if (cms-zero-valid? src 6 (fx+ 6 nc)) (i32-vec-make nc 0) (put (i32-vec-make 1 0) 0 -1))
+                                (cms-to-i32-loop (i32-vec-make nc 0) src 0 nc 0 w old-tot w))))
+          (if (fx< (i32-vec-ref c32 0) 0)
+            (put dst 0 0)
+            (let ((c32b (if (fx= d 3) (cms-add3-i32-wide c32 i end w sl sh) (cms-add-i32-gen c32 i end w sl sh))))
+              (cms-from-i32-loop dst c32b 0 nc)))))))
+
+  ;; Sequential read-modify-write variant of cms-i32-a1-516! kept for the 4x-unrolled batch kernel (lower register pressure).
+  (defmacro cms-i32-a1-516-seq! (v h uw)
+    `(with-cms-col3-516 ,h ,uw ca--c0 ca--c1 ca--c2
+       (let* (((,v (!i32-vec 2048)) (put ,v ca--c0 (fxand (fx+ (i32-vec-ref ,v ca--c0) 1) 2147483647)))
+              ((,v (!i32-vec 2048)) (put ,v ca--c1 (fxand (fx+ (i32-vec-ref ,v ca--c1) 1) 2147483647))))
+         (put ,v ca--c2 (fxand (fx+ (i32-vec-ref ,v ca--c2) 1) 2147483647)))))
+
+  ;; Tail loop for (!i32-vec 2048) fixed-stride 3-row CMS i64-vec batch update.
+  (def- cms-add3-batch-tail ((v (!i32-vec 2048)) (keys i64-vec) (i i64) (n i64) (wsl i64) (sh i64)) -> (!i32-vec 2048)
+    (let* ((w (fxand wsl 511)) (sl (fxshr wsl 18)) (sd (mm-seed sl sh)) (uw (u64 w)))
+      (if (fx>= i n) v
+        (with-mm-from-k0 (u64* (u64 (i64-vec-ref keys i)) 14313749767032793493) sd h
+          (cms-add3-batch-tail (cms-i32-a1-516-seq! v h uw) keys (fx+ i 1) n wsl sh)))))
+
+  ;; Chunked 8-wide ZMM MurmurHash64A + in-place 8-wide ZMM 3-row column packer + 1-pass L1d scatter batch update.
+  (def- cms-add3-batch-zmm ((v (!i32-vec 2048)) (hbuf !i64-vec) (keys &i64-vec)
+                           (i i64) (n i64) (w i64) (sl i64) (sh i64)) -> (!i32-vec 2048)
+    (if (fx>= i n) v
+      (let* ((rem (fx- n i))
+             (cnt (if (fx> rem 1024) 1024 rem))
+             (lim (fxand cnt -8))
+             ((hb !i64-vec) (mm-keys-zmm! hbuf keys i cnt sl sh))
+             ((cb !i64-vec) (cms-col3-pack-zmm! hb 0 cnt w))
+             ((v0 (!i32-vec 2048)) (cms-inc-cbuf v cb 0 lim))
+             ((v1 (!i32-vec 2048)) (if (fx< lim cnt) (cms-inc-cbuf-tail v0 cb lim cnt) v0)))
+        (cms-add3-batch-zmm v1 cb keys (fx+ i cnt) n w sl sh))))
+
+  ;; Single-entry dispatch for (!i32-vec 2048) fixed-stride 3-row CMS i64-vec batch update via 8-wide ZMM.
+  (def- cms-add3-i32-batch-small ((v (!i32-vec 2048)) (keys i64-vec) (i i64) (n i64) (wsl i64) (sh i64)) -> !i32-vec
+    (let ((w (fxand wsl 511)) (sl (fxshr wsl 18)))
+      (if (fx>= (fx- n i) 64)
+        (cms-add3-batch-zmm v (i64-vec-make 1024 0) keys i n w sl sh)
+        (cms-add3-batch-tail v keys i n wsl sh))))
+
+  ;; Arbitrary-row CMS i64-vec batch update on !i32-vec (wsl=(sl<<18)|w).
+  (def- cms-add-i32-batch-gen ((v !i32-vec) (keys i64-vec) (i i64) (n i64) (wsl i64) (sh i64)) -> !i32-vec
+    (let* ((w (fxand wsl 262143)) (sl (fxshr wsl 18)) (sd (mm-seed sl sh)) (nv (len v)))
+      (if (fx= i n) v
+        (with-mm-from-k0 (u64* (u64 (i64-vec-ref keys i)) 14313749767032793493) sd h
+          (let* ((lo (u64->fx (u64-and h 4294967295))) (st (fxor (u64->fx (u64-shr h 32)) 1))
+                 ((v !i32-vec) (cms-i32-bump-gen v 0 nv w lo st)))
+            (cms-add-i32-batch-gen v keys (fx+ i 1) n wsl sh))))))
+
+  ;; Full fast CMS i64-vec batch update; writes 0 to dst[0] if src fails row-sum validation.
+  (def cms-add-batch-i32-fast ((dst !i64-vec) (src i64-vec) (keys i64-vec) (kn i64) (w i64) (d i64) (sl i64) (sh i64) (old-tot i64)) -> !i64-vec
+    (let ((nc (fx* d w)) (wsl (fxor (fxshl sl 18) w)))
+      (if (and (fx= d 3) (fx<= w 511))
+        (if (fx= old-tot 0)
+          (if (not (cms-zero-valid? src 6 (fx+ 6 nc)))
+            (put dst 0 0)
+            (cms-from-i32-516 dst (cms-add3-i32-batch-small (i32-vec-make 2048 0) keys 0 kn wsl sh) 0 w (fx+ 6 w) (fx+ 6 (fxshl w 1))))
+          (let (((c32 (!i32-vec 2048)) (cms-to-i32-516 (i32-vec-make 2048 0) src w old-tot)))
+            (if (fx< (i32-vec-ref c32 0) 0)
+              (put dst 0 0)
+              (cms-from-i32-516 dst (cms-add3-i32-batch-small c32 keys 0 kn wsl sh) 0 w (fx+ 6 w) (fx+ 6 (fxshl w 1))))))
+        (let (((c32 !i32-vec) (if (fx= old-tot 0)
+                                (if (cms-zero-valid? src 6 (fx+ 6 nc)) (i32-vec-make nc 0) (put (i32-vec-make 1 0) 0 -1))
+                                (cms-to-i32-loop (i32-vec-make nc 0) src 0 nc 0 w old-tot w))))
+          (if (fx< (i32-vec-ref c32 0) 0) (put dst 0 0)
+            (cms-from-i32-loop dst (cms-add-i32-batch-gen c32 keys 0 kn wsl sh) 0 nc))))))
+
+  ;; Same as with-cms-col3-516 using (u64-or h 4294967296) for st so intra-block imm64 CSE skips 4294967295
+  ;; and every 32-bit mask lowers to zero-cycle mov r32,r32 (used on keys 0..1 only so the constant reg dies early).
+  (defmacro with-cms-col3-516-b32 (h uw c0 c1 c2 body)
+    `(let* ((c3--h ,h) (c3--st (u64-shr (u64-or c3--h 4294967296) 32)) (c3--x0 (u64-and c3--h 4294967295))
+            (c3--x1 (u64-and (u64+ c3--x0 c3--st) 4294967295))
+            (c3--x2 (u64-and (u64+ c3--x0 (u64-shl c3--st 1)) 4294967295))
+            (c3--a0 (u64-and (u64* (u64-xor c3--x0 (u64-shr c3--x0 16)) -2048144789) 4294967295))
+            (c3--a1 (u64-and (u64* (u64-xor c3--x1 (u64-shr c3--x1 16)) -2048144789) 4294967295))
+            (c3--a2 (u64-and (u64* (u64-xor c3--x2 (u64-shr c3--x2 16)) -2048144789) 4294967295))
+            (c3--b0 (u64-and (u64* (u64-xor c3--a0 (u64-shr c3--a0 13)) -1028477387) 4294967295))
+            (c3--b1 (u64-and (u64* (u64-xor c3--a1 (u64-shr c3--a1 13)) -1028477387) 4294967295))
+            (c3--b2 (u64-and (u64* (u64-xor c3--a2 (u64-shr c3--a2 13)) -1028477387) 4294967295))
+            (,c0 (u64->fx (u64-and (u64-shr (u64* ,uw (u64-xor c3--b0 (u64-shr c3--b0 16))) 32) 511)))
+            (,c1 (u64->fx (u64-and (u64+ (u64 516) (u64-shr (u64* ,uw (u64-xor c3--b1 (u64-shr c3--b1 16))) 32)) 2047)))
+            (,c2 (u64->fx (u64-and (u64+ (u64 1032) (u64-shr (u64* ,uw (u64-xor c3--b2 (u64-shr c3--b2 16))) 32)) 2047))))
+       ,body))
+
+  ;; Branchless untagged u64 minimum lookup on fixed-stride 0/516/1032 i32-vec using with-cms-col3-516-b32.
+  (defmacro cms-i32-q1-516-b32! (v h uw)
+    `(with-cms-col3-516-b32 ,h ,uw cq--c0 cq--c1 cq--c2
+       (let* ((cq--p0 (u64 (i32-vec-ref ,v cq--c0)))
+              (cq--p1 (u64 (i32-vec-ref ,v cq--c1)))
+              (cq--m01 (if (u64< cq--p1 cq--p0) cq--p1 cq--p0))
+              (cq--p2 (u64 (i32-vec-ref ,v cq--c2))))
+         (if (u64< cq--p2 cq--m01) cq--p2 cq--m01))))
+
+  ;; First 8-key fixed-stride CMS query step using b32 on keys 0..1 and balanced tree-sum reduction.
+  (defmacro cms-qry8-first! (v k0 sd mm uw s-in k7 s-out body)
+    `(with-mm-8x-mk ,k0 ,sd ,mm ,k7 qh--0 qh--1 qh--2 qh--3 qh--4 qh--5 qh--6 qh--7
+       (let* ((q01 (u64+ (cms-i32-q1-516-b32! ,v qh--0 ,uw) (cms-i32-q1-516-b32! ,v qh--1 ,uw)))
+              (q23 (u64+ (cms-i32-q1-516! ,v qh--2 ,uw) (cms-i32-q1-516! ,v qh--3 ,uw)))
+              (q45 (u64+ (cms-i32-q1-516! ,v qh--4 ,uw) (cms-i32-q1-516! ,v qh--5 ,uw)))
+              (q67 (u64+ (cms-i32-q1-516! ,v qh--6 ,uw) (cms-i32-q1-516! ,v qh--7 ,uw)))
+              (,s-out (u64+ ,s-in (u64+ (u64+ q01 q23) (u64+ q45 q67)))))
+         ,body)))
+
+  ;; Accumulate 8 consecutive fixed-stride i32-vec CMS queries via with-mm-8x-mk with hoisted mm and tree-sum reduction.
+  (defmacro cms-qry8-step! (v k0 sd mm uw s-in k7 s-out body)
+    `(with-mm-8x-mk ,k0 ,sd ,mm ,k7 qh--0 qh--1 qh--2 qh--3 qh--4 qh--5 qh--6 qh--7
+       (let* ((q01 (u64+ (cms-i32-q1-516! ,v qh--0 ,uw) (cms-i32-q1-516! ,v qh--1 ,uw)))
+              (q23 (u64+ (cms-i32-q1-516! ,v qh--2 ,uw) (cms-i32-q1-516! ,v qh--3 ,uw)))
+              (q45 (u64+ (cms-i32-q1-516! ,v qh--4 ,uw) (cms-i32-q1-516! ,v qh--5 ,uw)))
+              (q67 (u64+ (cms-i32-q1-516! ,v qh--6 ,uw) (cms-i32-q1-516! ,v qh--7 ,uw)))
+              (,s-out (u64+ ,s-in (u64+ (u64+ q01 q23) (u64+ q45 q67)))))
+         ,body)))
+
+  ;; Tail loop for remaining 0..31 keys of fixed-stride 3-row CMS range sum.
+  (def- cms-sum3-small-tail ((v i32-vec) (i i64) (end i64) (wsl i64) (sh i64) (acc i64)) -> i64
+    (let* ((w (fxand wsl 511)) (sl (fxshr wsl 18)) (sd (mm-seed sl sh)) (uw (u64 w)))
+      (if (fx>= i end) acc
+        (with-mm-from-k0 (u64* (u64 i) 14313749767032793493) sd h
+          (cms-sum3-small-tail v (fx+ i 1) end wsl sh
+            (fx+ acc (u64->fx (u64-and (cms-i32-q1-516! v h uw) 2147483647))))))))
+
+  ;; Single-backedge 32x (4 x B=8 with k-carry) 3-row CMS range sum (LUT-BCE hoisted, zero-cycle mov32 masks).
+  (def- cms-sum3-small-main ((v i32-vec) (i i64) (lim i64) (wsl i64) (sh i64) (acc i64)) -> i64
+    (let* ((w (fxand wsl 511)) (sl (fxshr wsl 18)) (sd (mm-seed sl sh)) (uw (u64 w))
+           (mm (u64-xor (u64-shr (u64 wsl) 63) 14313749767032793493)))
+      (if (fx>= i lim) acc
+        (let ((a0 (u64-and (u64 acc) 1152921504606846975)))
+          (cms-qry8-first! v (u64* (u64 i) mm) sd mm uw a0 k7 s7
+            (cms-qry8-step! v (u64+ k7 mm) sd mm uw s7 k15 s15
+              (cms-qry8-step! v (u64+ k15 mm) sd mm uw s15 k23 s23
+                (cms-qry8-step! v (u64+ k23 mm) sd mm uw s23 k31 s31
+                  (cms-sum3-small-main v (fx+ i 32) lim wsl sh
+                    (u64->fx (u64-and s31 1152921504606846975)))))))))))
+
+  ;; Branchless 3-row minimum lookup from packed cbuf[k] = c2 | (c0<<16) | (c1<<32) (disp 0x81b/0x102b, LUT-BCE!).
+  (defmacro cms-min3-pk! (v pk)
+    `(let* ((cm--pk ,pk)
+            (cm--p0 (u64 (i32-vec-ref ,v (u64->fx (u64-and (u64-shr cm--pk 16) 511)))))
+            (cm--p1 (u64 (i32-vec-ref ,v (u64->fx (u64-and (u64+ 516 (u64-and (u64-shr cm--pk 32) 511)) 2047)))))
+            (cm--m01 (if (u64< cm--p1 cm--p0) cm--p1 cm--p0))
+            (cm--p2 (u64 (i32-vec-ref ,v (u64->fx (u64-and (u64+ 1032 (u64-and cm--pk 511)) 2047))))))
+       (if (u64< cm--p2 cm--m01) cm--p2 cm--m01)))
+
+  ;; Single-backedge tail gather-min for 0..7 packed CMS keys from cbuf (len-is 2048 -> ZERO BCE!).
+  (def- cms-sum3-cbuf-tail ((v (i32-vec 2048)) (cbuf &i64-vec) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (cms-sum3-cbuf-tail v cbuf (fx+ i 1) n
+        (fx+ acc (u64->fx (u64-and (cms-min3-pk! v (u64 (i64-vec-ref cbuf i))) 2147483647))))))
+
+  ;; Balanced 4-key gather-min sum macro for cms-sum3-cbuf.
+  (defmacro cms-sum-4x! (v cbuf i)
+    `(u64+ (u64+ (cms-min3-pk! ,v (u64 (i64-vec-ref ,cbuf ,i))) (cms-min3-pk! ,v (u64 (i64-vec-ref ,cbuf (fx+ ,i 1)))))
+           (u64+ (cms-min3-pk! ,v (u64 (i64-vec-ref ,cbuf (fx+ ,i 2)))) (cms-min3-pk! ,v (u64 (i64-vec-ref ,cbuf (fx+ ,i 3)))))))
+
+  ;; Single-backedge 8x-unrolled L1d gather-min sum over packed 3-row cbuf (1 load/key, disp 0x81b/0x102b, ZERO BCE!).
+  (def- cms-sum3-cbuf ((v (i32-vec 2048)) (cbuf &i64-vec) (i i64) (lim i64) (acc i64)) -> i64
+    (if (fx>= i lim) acc
+      (let* ((a0 (u64-and (u64 acc) 1152921504606846975))
+             (q03 (cms-sum-4x! v cbuf i))
+             (q47 (cms-sum-4x! v cbuf (fx+ i 4))))
+        (cms-sum3-cbuf v cbuf (fx+ i 8) lim
+          (u64->fx (u64-and (u64+ a0 (u64+ q03 q47)) 1152921504606846975))))))
+
+  ;; Chunked 8-wide ZMM MurmurHash64A + in-place 8-wide ZMM 3-row column packer + L1d gather-min sum.
+  (def- cms-sum3-zmm ((v (i32-vec 2048)) (hbuf !i64-vec) (iota &i64-vec)
+                     (i i64) (end i64) (w i64) (sl i64) (sh i64) (acc i64)) -> i64
+    (if (fx>= i end) acc
+      (let* ((rem (fx- end i))
+             (cnt (if (fx> rem 1024) 1024 rem))
+             (lim (fxand cnt -8))
+             ((hb !i64-vec) (mm-range-zmm! hbuf iota i cnt sl sh))
+             ((cb !i64-vec) (cms-col3-pack-zmm! hb 0 cnt w))
+             (acc1 (cms-sum3-cbuf v cb 0 lim acc))
+             (acc2 (if (fx< lim cnt) (cms-sum3-cbuf-tail v cb lim cnt acc1) acc1)))
+        (cms-sum3-zmm v cb iota (fx+ i cnt) end w sl sh acc2))))
+
+  ;; Run small 3-row CMS range sum via 8-wide ZMM chunked kernel (or scalar for tiny ranges < 64).
+  (def- cms-sum3-i32-small ((v (i32-vec 2048)) (i i64) (end i64) (wsl i64) (sh i64)) -> i64
+    (if (fx>= (fx- end i) 64)
+      (let ((sz (if (fx> (fx- end i) 1024) 1024 (fx- end i))))
+        (cms-sum3-zmm v (i64-vec-make sz 0) (fill-iota-m (i64-vec-make sz 0) 0 sz 0)
+          i end (fxand wsl 511) (fxshr wsl 18) sh 0))
+      (let* ((lim (fx+ i (fxand (fx- end i) -32)))
+             (acc (cms-sum3-small-main v i lim wsl sh 0)))
+        (cms-sum3-small-tail v lim end wsl sh acc))))
+
+  ;; Spill-free 2x-ILP 3-row CMS range sum for wide tables (w > 511; branchless u64 cmovb).
+  (def- cms-sum3-i32-wide ((v i32-vec) (i i64) (end i64) (wsl i64) (sh i64) (acc i64)) -> i64
+    (let* ((w (fxand wsl 262143)) (sl (fxshr wsl 18)) (sd (mm-seed sl sh)) (uw (u64 w)) (uw2 (u64-shl uw 1)))
+      (cond
+        ((fx<= (fx+ i 2) end)
+         (let* ((a0 (u64* (u64 i) 14313749767032793493))
+                (b0 (u64+ a0 14313749767032793493)))
+           (with-mm-2x a0 b0 sd h0 h1
+             (let* ((acc1 (fx+ acc (u64->fx (u64-and (cms-i32-q1-wide! v h0 uw uw2) 2147483647))))
+                    (acc2 (fx+ acc1 (u64->fx (u64-and (cms-i32-q1-wide! v h1 uw uw2) 2147483647)))))
+               (cms-sum3-i32-wide v (fx+ i 2) end wsl sh acc2)))))
+        ((fx= i end) acc)
+        (t (with-mm-from-k0 (u64* (u64 i) 14313749767032793493) sd h
+             (cms-sum3-i32-wide v (fx+ i 1) end wsl sh
+               (fx+ acc (u64->fx (u64-and (cms-i32-q1-wide! v h uw uw2) 2147483647)))))))))
+
+  ;; Arbitrary-row cmov minimum lookup on i32-vec CMS table.
+  (def- cms-i32-min-gen ((v i32-vec) (row i64) (end i64) (w i64) (h i64) (step i64) (best i64)) -> i64
+    (let ((uw (u64 w)))
+      (if (fx= row end) best
+        (let ((c (i32-vec-ref v (fx+ row (u64->fx (cms-col-raw! (u64 h) uw))))))
+          (cms-i32-min-gen v (fx+ row w) end w (fxand (fx+ h step) 4294967295) step (if (fx< c best) c best))))))
+
+  ;; Arbitrary-row CMS range sum on i32-vec for any d >= 1.
+  (def- cms-sum-i32-gen ((v i32-vec) (i i64) (end i64) (wsl i64) (sh i64) (acc i64)) -> i64
+    (let* ((w (fxand wsl 262143)) (sl (fxshr wsl 18)) (sd (mm-seed sl sh)) (nv (len v)))
+      (if (fx= i end) acc
+        (with-mm-from-k0 (u64* (u64 i) 14313749767032793493) sd h
+          (let* ((lo (u64->fx (u64-and h 4294967295))) (st (fxor (u64->fx (u64-shr h 32)) 1))
+                 (est (cms-i32-min-gen v 0 nv w lo st 2147483647)))
+            (cms-sum-i32-gen v (fx+ i 1) end wsl sh (fx+ acc est)))))))
+
+  ;; Full fast CMS range sum; returns -1 on invalid src table.
+  (def cms-sum-range-fast ((src i64-vec) (i i64) (end i64) (w i64) (d i64) (sl i64) (sh i64) (tot i64)) -> i64
+    (let ((nc (fx* d w))
+          (wsl (fxor (fxshl sl 18) w)))
+      (cond
+        ((fx= tot 0) (if (cms-zero-valid? src 6 (fx+ 6 nc)) 0 -1))
+        ((and (fx= d 3) (fx<= w 511))
+         (let ((c32 (cms-to-i32-516 (i32-vec-make 2048 0) src w tot)))
+           (if (fx< (i32-vec-ref c32 0) 0) -1 (cms-sum3-i32-small c32 i end wsl sh))))
+        (t
+         (let ((c32 (cms-to-i32-loop (i32-vec-make nc 0) src 0 nc 0 w tot w)))
+           (cond
+             ((fx< (i32-vec-ref c32 0) 0) -1)
+             ((fx= d 3) (cms-sum3-i32-wide c32 i end wsl sh 0))
+             (t (cms-sum-i32-gen c32 i end wsl sh 0))))))))
+
+  ;; --- Bloom Filter kernels (!u8-vec __pwf 4x insert, 64-bit i64-vec lut-bce 4x 4-then-3 query, 4x pack/unpack) ---
+
+  ;; Precompute exact fixnum reciprocal floor(2^64/m) + 1 <= 2^59 + 1 < 2^60 outside hot loops (zero udiv in loop).
+  (def- bloom-recip-fx ((m i64)) -> i64
+    (let ((um (u64 m)))
+      (u64->fx (u64-and (u64+ (u64-div (u64- (u64 0) um) um) 2) 1152921504606846975))))
+
+  ;; Exact 3-instruction untagged u64 modulo for 0 <= x < 2^32 and 32 <= m <= 2^24.
+  (defmacro bloom-mod-u64! (x um recip)
+    `(let ((bm--x ,x))
+       (u64- bm--x (u64* (u64-mulhi bm--x ,recip) ,um))))
+
+  ;; Branchless untagged u64 double-hash step mod um (precomputes wrapped value so if lowers to cmovae).
+  (defmacro bloom-next-u64! (p s um)
+    `(let* ((bn--t (u64+ ,p ,s)) (bn--w (u64- bn--t ,um)))
+       (if (u64>= bn--t ,um) bn--w bn--t)))
+
+  ;; Set one bit at untagged u64 bit position pos in an owned !u8-vec.
+  (defmacro bloom-u8-set1! (u pos)
+    `(let* ((bu--p ,pos) (bu--bi (u64->fx (u64-and (u64-shr bu--p 3) 4194303)))
+            (bu--cur (u8-vec-ref ,u bu--bi)))
+       (put ,u bu--bi (u64->fx (u64-and (u64-or (u64 bu--cur) (u64-shl (u64 1) (u64-and bu--p 7))) 255)))))
+
+  ;; Read shifted 64-bit word (bit 0 holds the probed bit) at untagged u64 bit position pos (zero shift mask).
+  (defmacro bloom-i64-bit-raw! (b pos)
+    `(let ((bb--p ,pos))
+       (u64-shr (u64 (i64-vec-ref ,b (u64->fx (u64-and (u64-shr bb--p 6) 262143)))) bb--p)))
+
+  ;; 4x-unrolled Bloom word validator + unpack into !u8-vec (skips all stores on empty filters; dst[4*w]=1 on error).
+  (def- bloom-to-u8-loop ((dst !u8-vec) (src i64-vec) (i i64) (w i64)) -> !u8-vec
+    (cond
+      ((fx<= (fx+ i 4) w)
+       (let* ((u0 (u64 (i64-vec-ref src (fx+ 5 i)))) (u1 (u64 (i64-vec-ref src (fx+ 6 i))))
+              (u2 (u64 (i64-vec-ref src (fx+ 7 i)))) (u3 (u64 (i64-vec-ref src (fx+ 8 i))))
+              (all (u64-or (u64-or u0 u1) (u64-or u2 u3))))
+         (cond
+           ((u64> all 4294967295) (put dst (fxshl w 2) 1))
+           ((u64= all 0) (bloom-to-u8-loop dst src (fx+ i 4) w))
+           (t (let* ((off (fxshl i 2))
+                     ((dst !u8-vec) (u8-vec-set-u32 dst off (u64->fx (u64-and u0 4294967295))))
+                     ((dst !u8-vec) (u8-vec-set-u32 dst (fx+ off 4) (u64->fx (u64-and u1 4294967295))))
+                     ((dst !u8-vec) (u8-vec-set-u32 dst (fx+ off 8) (u64->fx (u64-and u2 4294967295))))
+                     ((dst !u8-vec) (u8-vec-set-u32 dst (fx+ off 12) (u64->fx (u64-and u3 4294967295)))))
+                (bloom-to-u8-loop dst src (fx+ i 4) w))))))
+      ((fx= i w) dst)
+      (t (let ((uw (u64 (i64-vec-ref src (fx+ 5 i)))))
+           (cond
+             ((u64> uw 4294967295) (put dst (fxshl w 2) 1))
+             ((u64= uw 0) (bloom-to-u8-loop dst src (fx+ i 1) w))
+             (t (bloom-to-u8-loop (u8-vec-set-u32 dst (fxshl i 2) (u64->fx (u64-and uw 4294967295))) src (fx+ i 1) w)))))))
+
+  ;; Entrypoint validating and unpacking w Bloom u32 words into !u8-vec (dst must have length 4*w + 1).
+  (def bloom-to-u8 ((dst !u8-vec) (src i64-vec) (w i64)) -> !u8-vec
+    (bloom-to-u8-loop dst src 0 w))
+
+  ;; 4x-unrolled pack of compact u8-vec bitset back into owned i64-vec Bloom storage via 32-bit word loads.
+  (def- bloom-from-u8-loop ((dst !i64-vec) (src u8-vec) (i i64) (w i64)) -> !i64-vec
+    (cond
+      ((fx<= (fx+ i 4) w)
+       (let* ((off (fxshl i 2))
+              ((dst !i64-vec) (i64-vec-set dst (fx+ 5 i) (u8-vec-u32-at src off)))
+              ((dst !i64-vec) (i64-vec-set dst (fx+ 6 i) (u8-vec-u32-at src (fx+ off 4))))
+              ((dst !i64-vec) (i64-vec-set dst (fx+ 7 i) (u8-vec-u32-at src (fx+ off 8))))
+              ((dst !i64-vec) (i64-vec-set dst (fx+ 8 i) (u8-vec-u32-at src (fx+ off 12)))))
+         (bloom-from-u8-loop dst src (fx+ i 4) w)))
+      ((fx= i w) dst)
+      (t (bloom-from-u8-loop (i64-vec-set dst (fx+ 5 i) (u8-vec-u32-at src (fxshl i 2))) src (fx+ i 1) w))))
+
+  ;; Entrypoint packing w Bloom words from u8-vec back into owned i64-vec storage.
+  (def bloom-from-u8 ((dst !i64-vec) (src u8-vec) (w i64)) -> !i64-vec
+    (bloom-from-u8-loop dst src 0 w))
+
+  ;; Single-backedge tail validator + pack for remaining 0..3 Bloom u32 words into 64-bit !i64-vec.
+  (def- bloom-to-i64-tail ((dst !i64-vec) (src i64-vec) (j i64) (w i64) (sent i64)) -> !i64-vec
+    (cond
+      ((fx<= (fx+ j 2) w)
+       (let* ((u0 (u64 (i64-vec-ref src (fx+ 5 j)))) (u1 (u64 (i64-vec-ref src (fx+ 6 j)))) (both (u64-or u0 u1)))
+         (cond
+           ((u64> both 4294967295) (put dst sent 1))
+           ((u64= both 0) (bloom-to-i64-tail dst src (fx+ j 2) w sent))
+           (t (bloom-to-i64-tail (i64-vec-set dst (fxshr j 1) (u64->i64 (u64-or u0 (u64-shl u1 32))))
+                src (fx+ j 2) w sent)))))
+      ((fx= j w) dst)
+      (t (let ((u0 (u64 (i64-vec-ref src (fx+ 5 j)))))
+           (cond
+             ((u64> u0 4294967295) (put dst sent 1))
+             ((u64= u0 0) dst)
+             (t (i64-vec-set dst (fxshr j 1) (u64->i64 u0))))))))
+
+  ;; Single-backedge 4x-unrolled Bloom word validator + pack of 2 u32 words per 64-bit lane (#505 loop-BCE + __pwf!).
+  (def- bloom-to-i64-4x ((dst !i64-vec) (src i64-vec) (j i64) (lim i64) (sent i64)) -> !i64-vec
+    (if (fx>= j lim) dst
+      (let* ((u0 (u64 (i64-vec-ref src (fx+ 5 j)))) (u1 (u64 (i64-vec-ref src (fx+ 6 j))))
+             (u2 (u64 (i64-vec-ref src (fx+ 7 j)))) (u3 (u64 (i64-vec-ref src (fx+ 8 j))))
+             (all (u64-or (u64-or u0 u1) (u64-or u2 u3))))
+        (if (u64> all 4294967295)
+          (put dst sent 1)
+          (let* ((k (fxshr j 1))
+                 ((dst !i64-vec) (i64-vec-set dst k (u64->i64 (u64-or u0 (u64-shl u1 32)))))
+                 ((dst !i64-vec) (i64-vec-set dst (fx+ k 1) (u64->i64 (u64-or u2 (u64-shl u3 32))))))
+            (bloom-to-i64-4x dst src (fx+ j 4) lim sent))))))
+
+  ;; Entrypoint validating and packing w Bloom u32 words into 64-bit-word !i64-vec (sentinel at index sent).
+  (def bloom-to-i64 ((dst !i64-vec) (src i64-vec) (w i64) (sent i64)) -> !i64-vec
+    (if (fx<= w 0) dst
+      (let* ((lim (fxand w -4))
+             ((d0 !i64-vec) (bloom-to-i64-4x dst src 0 lim sent)))
+        (if (or (fx>= lim w) (not (fx= (i64-vec-ref d0 sent) 0))) d0 (bloom-to-i64-tail d0 src lim w sent)))))
+
+  ;; Single-backedge tail unpack for remaining 0..3 Bloom u32 words from 64-bit-word i64-vec.
+  (def- bloom-from-i64-tail ((dst !i64-vec) (src i64-vec) (j i64) (w i64)) -> !i64-vec
+    (cond
+      ((fx<= (fx+ j 2) w)
+       (let* ((q0 (u64 (i64-vec-ref src (fxshr j 1))))
+              ((dst !i64-vec) (i64-vec-set dst (fx+ 5 j) (u64->i64 (u64-and q0 4294967295))))
+              ((dst !i64-vec) (i64-vec-set dst (fx+ 6 j) (u64->i64 (u64-shr q0 32)))))
+         (bloom-from-i64-tail dst src (fx+ j 2) w)))
+      ((fx= j w) dst)
+      (t (i64-vec-set dst (fx+ 5 j) (u64->i64 (u64-and (u64 (i64-vec-ref src (fxshr j 1))) 4294967295))))))
+
+  ;; Single-backedge 4x-unrolled unpack of 64-bit-word Bloom bitset into canonical u32-per-lane i64-vec (#505 loop-BCE!).
+  (def- bloom-from-i64-4x ((dst !i64-vec) (src i64-vec) (j i64) (lim i64)) -> !i64-vec
+    (if (fx>= j lim) dst
+      (let* ((k (fxshr j 1))
+             (q0 (u64 (i64-vec-ref src k)))
+             (q1 (u64 (i64-vec-ref src (fx+ k 1))))
+             ((dst !i64-vec) (i64-vec-set dst (fx+ 5 j) (u64->i64 (u64-and q0 4294967295))))
+             ((dst !i64-vec) (i64-vec-set dst (fx+ 6 j) (u64->i64 (u64-shr q0 32))))
+             ((dst !i64-vec) (i64-vec-set dst (fx+ 7 j) (u64->i64 (u64-and q1 4294967295))))
+             ((dst !i64-vec) (i64-vec-set dst (fx+ 8 j) (u64->i64 (u64-shr q1 32)))))
+        (bloom-from-i64-4x dst src (fx+ j 4) lim))))
+
+  ;; Entrypoint unpacking w Bloom u32 words from 64-bit-word i64-vec back into owned i64-vec storage.
+  (def bloom-from-i64 ((dst !i64-vec) (src i64-vec) (w i64)) -> !i64-vec
+    (if (fx<= w 0) dst
+      (let* ((lim (fxand w -4))
+             ((d0 !i64-vec) (bloom-from-i64-4x dst src 0 lim)))
+        (if (fx< lim w) (bloom-from-i64-tail d0 src lim w) d0))))
+
+  ;; Entrypoint for 8-wide ZMM Bloom validation and bitwise-OR union; lane 0 becomes 0 if any word exceeds u32 range.
+  (def bloom-union ((out !i64-vec) (left i64-vec) (right i64-vec) (n i64)) -> !i64-vec
+    (let (((o1 !i64-vec) (bloom-union-or! out left right 5 n)))
+      (if (u64> (u64-or-all o1 5 n 0) 4294967295) (put o1 0 0) o1)))
+
+  ;; Set k probes in !u8-vec for arbitrary k >= 1 using pure untagged u64 stepping.
+  (def- bloom-u8-set-gen ((u !u8-vec) (p0 i64) (s0 i64) (m i64) (k i64)) -> !u8-vec
+    (let ((um (u64 m)))
+      (if (fx<= k 0) u
+        (let ((p (u64 p0)) (s (u64 s0)))
+          (bloom-u8-set-gen (bloom-u8-set1! u p) (u64->fx (u64-and (bloom-next-u64! p s um) 33554431)) s0 m (fx- k 1))))))
+
+  ;; Set 7 probes for one hash h in !u8-vec with untagged u64 modulo and branchless cmovae stepping.
+  (defmacro bloom-u8-set7-1! (u h um recip)
+    `(let* ((b7--h ,h)
+            (b7--p0 (bloom-mod-u64! (u64-and b7--h 4294967295) ,um ,recip))
+            (b7--st (bloom-mod-u64! (u64-or (u64-shr b7--h 32) 1) ,um ,recip))
+            ((,u !u8-vec) (bloom-u8-set1! ,u b7--p0))
+            (b7--p1 (bloom-next-u64! b7--p0 b7--st ,um))
+            ((,u !u8-vec) (bloom-u8-set1! ,u b7--p1))
+            (b7--p2 (bloom-next-u64! b7--p1 b7--st ,um))
+            ((,u !u8-vec) (bloom-u8-set1! ,u b7--p2))
+            (b7--p3 (bloom-next-u64! b7--p2 b7--st ,um))
+            ((,u !u8-vec) (bloom-u8-set1! ,u b7--p3))
+            (b7--p4 (bloom-next-u64! b7--p3 b7--st ,um))
+            ((,u !u8-vec) (bloom-u8-set1! ,u b7--p4))
+            (b7--p5 (bloom-next-u64! b7--p4 b7--st ,um))
+            ((,u !u8-vec) (bloom-u8-set1! ,u b7--p5))
+            (b7--p6 (bloom-next-u64! b7--p5 b7--st ,um)))
+       (bloom-u8-set1! ,u b7--p6)))
+
+  ;; Tail loop for remaining 0..3 keys of 7-probe !u8-vec Bloom batch insert.
+  (def- bloom-keys7-tail ((u !u8-vec) (keys i64-vec) (i i64) (end i64) (msl i64) (sh i64) (rfx i64)) -> !u8-vec
+    (let* ((m (fxand msl 33554431)) (sl (fxshr msl 25)) (sd (mm-seed sl sh))
+           (um (u64 m)) (recip (u64 rfx)))
+      (if (fx>= i end) u
+        (with-mm-from-k0 (u64* (u64 (i64-vec-ref keys i)) 14313749767032793493) sd h
+          (bloom-keys7-tail (bloom-u8-set7-1! u h um recip) keys (fx+ i 1) end msl sh rfx)))))
+
+  ;; Single-backedge 4x-unrolled (2 x with-mm-2x-m) 7-probe Bloom batch insert on !u8-vec (zero movabs in loop, __pwf!).
+  (def- bloom-keys7-u8 ((u !u8-vec) (keys i64-vec) (i i64) (end i64) (msl i64) (sh i64) (rfx i64)) -> !u8-vec
+    (let* ((m (fxand msl 33554431)) (sl (fxshr msl 25)) (sd (mm-seed sl sh))
+           (um (u64 m)) (recip (u64 rfx)) (mm (u64-xor (u64-shr recip 63) 14313749767032793493)) (lim (fx- end 3)))
+      (if (fx>= i lim)
+        (bloom-keys7-tail u keys i end msl sh rfx)
+        (let* ((a0 (u64* (u64 (i64-vec-ref keys i)) mm))
+               (b0 (u64* (u64 (i64-vec-ref keys (fx+ i 1))) mm)))
+          (with-mm-2x-m a0 b0 sd mm h0 h1
+            (let* (((u !u8-vec) (bloom-u8-set7-1! u h0 um recip))
+                   ((u !u8-vec) (bloom-u8-set7-1! u h1 um recip))
+                   (c0 (u64* (u64 (i64-vec-ref keys (fx+ i 2))) mm))
+                   (d0 (u64* (u64 (i64-vec-ref keys (fx+ i 3))) mm)))
+              (with-mm-2x-m c0 d0 sd mm h2 h3
+                (let* (((u !u8-vec) (bloom-u8-set7-1! u h2 um recip))
+                       ((u !u8-vec) (bloom-u8-set7-1! u h3 um recip)))
+                  (bloom-keys7-u8 u keys (fx+ i 4) end msl sh rfx)))))))))
+
+  ;; Arbitrary-k Bloom i64-vec batch insert on !u8-vec (mk=(k<<25)|m, hoisted rfx).
+  (def- bloom-keys-u8-gen ((u !u8-vec) (keys i64-vec) (i i64) (end i64) (mk i64) (sl i64) (sh i64) (rfx i64)) -> !u8-vec
+    (let* ((m (fxand mk 33554431)) (k (fxshr mk 25)) (sd (mm-seed sl sh))
+           (um (u64 m)) (recip (u64 rfx)))
+      (if (fx= i end) u
+        (with-mm-from-k0 (u64* (u64 (i64-vec-ref keys i)) 14313749767032793493) sd h
+          (let ((p0 (u64->fx (u64-and (bloom-mod-u64! (u64-and h 4294967295) um recip) 33554431)))
+                (st (u64->fx (u64-and (bloom-mod-u64! (u64-or (u64-shr h 32) 1) um recip) 33554431))))
+            (bloom-keys-u8-gen (bloom-u8-set-gen u p0 st m k) keys (fx+ i 1) end mk sl sh rfx))))))
+
+  ;; Dispatch Bloom !u8-vec batch inserts (computes reciprocal once outside loop, chains __pwf).
+  (def bloom-keys-u8-run ((u !u8-vec) (keys i64-vec) (kn i64) (m i64) (k i64) (sl i64) (sh i64)) -> !u8-vec
+    (let ((rfx (bloom-recip-fx m)))
+      (if (fx= k 7)
+        (bloom-keys7-u8 u keys 0 kn (fxor (fxshl sl 25) m) sh rfx)
+        (bloom-keys-u8-gen u keys 0 kn (fxor (fxshl k 25) m) sl sh rfx))))
+
+  ;; Set one bit at untagged u64 bit position pos in (!i64-vec 262145) (compute mask BEFORE load -> ZERO spills, ZERO BCE!).
+  (defmacro bloom-i64-set1! (b pos)
+    `(let* ((bi--p ,pos)
+            (bi--m (u64-shl (u64 1) bi--p))
+            (bi--w (u64->fx (u64-and (u64-shr bi--p 6) 262143))))
+       (i64-vec-set ,b bi--w (u64->i64 (u64-or bi--m (u64 (i64-vec-ref ,b bi--w)))))))
+
+  ;; Set two packed probes (lo | hi<<32) from one 64-bit word into (!i64-vec 262145) (no lo mask needed: bits 0..23 only!).
+  (defmacro bloom-i64-set2! (b pair)
+    `(let* ((b2--x ,pair)
+            ((,b (!i64-vec 262145)) (bloom-i64-set1! ,b b2--x)))
+       (bloom-i64-set1! ,b (u64-shr b2--x 32))))
+
+  ;; Exact Barrett r48 = ceil(2^48 / m) < 2^30 for m in [262176, 16777216] (fits positive fixnum).
+  (def- bloom-r48 ((m i64)) -> i64
+    (let ((um (u64 m)))
+      (u64->fx (u64-and (u64-div (u64+ 281474976710656 (u64- um 1)) um) 1152921504606846975))))
+
+  ;; Tail scatter of remaining 0..7 single low-32 probes from pk into (!i64-vec 262145).
+  (def- bloom-set1-tail ((b (!i64-vec 262145)) (pbuf &i64-vec) (i i64) (n i64)) -> (!i64-vec 262145)
+    (if (fx>= i n) b
+      (bloom-set1-tail (bloom-i64-set1! b (u64 (i64-vec-ref pbuf i))) pbuf (fx+ i 1) n)))
+
+  ;; 8x-unrolled scatter of 1 low-32 probe per key from pk into (!i64-vec 262145) (compact Wasm32, ZERO BCE!).
+  (def- bloom-set1-8x ((b (!i64-vec 262145)) (pbuf &i64-vec) (i i64) (lim i64)) -> (!i64-vec 262145)
+    (if (fx>= i lim) b
+      (scatter-unroll! b (!i64-vec 262145) bloom-i64-set1! pbuf i 8 ()
+        (bloom-set1-8x b pbuf (fx+ i 8) lim))))
+
+  ;; Tail scatter of remaining 0..7 packed 2-probe words from pbuf into (!i64-vec 262145).
+  (def- bloom-set2-tail ((b (!i64-vec 262145)) (pbuf &i64-vec) (i i64) (n i64)) -> (!i64-vec 262145)
+    (if (fx>= i n) b
+      (bloom-set2-tail (bloom-i64-set2! b (u64 (i64-vec-ref pbuf i))) pbuf (fx+ i 1) n)))
+
+  ;; 8x-unrolled scatter of 2 packed probes per key (16 bit-sets/iter, compact Wasm32, ZERO BCE!).
+  (def- bloom-set2-8x ((b (!i64-vec 262145)) (pbuf &i64-vec) (i i64) (lim i64)) -> (!i64-vec 262145)
+    (if (fx>= i lim) b
+      (scatter-unroll! b (!i64-vec 262145) bloom-i64-set2! pbuf i 8 ()
+        (bloom-set2-8x b pbuf (fx+ i 8) lim))))
+
+  ;; Scatter all cnt packed 2-probe entries from pbuf into (!i64-vec 262145).
+  (def- bloom-set2-chunk ((b (!i64-vec 262145)) (pbuf &i64-vec) (cnt i64)) -> (!i64-vec 262145)
+    (let* ((lim (fxand cnt -8))
+           ((b0 (!i64-vec 262145)) (bloom-set2-8x b pbuf 0 lim)))
+      (if (fx< lim cnt) (bloom-set2-tail b0 pbuf lim cnt) b0)))
+
+  ;; 4x-unrolled validator + pack of w Bloom u32 words into fixed-length (!i64-vec 262145); dst[262144]=1 on error.
+  (def- bloom-to-i64-262k ((dst (!i64-vec 262145)) (src i64-vec) (j i64) (w4 i64) (w i64)) -> (!i64-vec 262145)
+    (cond
+      ((fx< j w4)
+       (let* ((u0 (u64 (i64-vec-ref src (fx+ 5 j)))) (u1 (u64 (i64-vec-ref src (fx+ 6 j))))
+              (u2 (u64 (i64-vec-ref src (fx+ 7 j)))) (u3 (u64 (i64-vec-ref src (fx+ 8 j))))
+              (all (u64-or (u64-or u0 u1) (u64-or u2 u3))))
+         (cond
+           ((u64> all 4294967295) (put dst 262144 1))
+           ((u64= all 0) (bloom-to-i64-262k dst src (fx+ j 4) w4 w))
+           (t (let* ((k (fxshr j 1))
+                     ((dst (!i64-vec 262145)) (i64-vec-set dst k (u64->i64 (u64-or u0 (u64-shl u1 32)))))
+                     ((dst (!i64-vec 262145)) (i64-vec-set dst (fx+ k 1) (u64->i64 (u64-or u2 (u64-shl u3 32))))))
+                (bloom-to-i64-262k dst src (fx+ j 4) w4 w))))))
+      ((fx<= (fx+ j 2) w)
+       (let* ((u0 (u64 (i64-vec-ref src (fx+ 5 j)))) (u1 (u64 (i64-vec-ref src (fx+ 6 j)))) (both (u64-or u0 u1)))
+         (cond
+           ((u64> both 4294967295) (put dst 262144 1))
+           ((u64= both 0) (bloom-to-i64-262k dst src (fx+ j 2) w4 w))
+           (t (bloom-to-i64-262k (i64-vec-set dst (fxshr j 1) (u64->i64 (u64-or u0 (u64-shl u1 32))))
+                src (fx+ j 2) w4 w)))))
+      ((fx= j w) dst)
+      (t (let ((u0 (u64 (i64-vec-ref src (fx+ 5 j)))))
+           (cond
+             ((u64> u0 4294967295) (put dst 262144 1))
+             ((u64= u0 0) dst)
+             (t (i64-vec-set dst (fxshr j 1) (u64->i64 u0))))))))
+
+  ;; Chunked 8-wide ZMM packed-pair 7-probe Bloom batch insert into (!i64-vec 262145): 4 ZMM passes + compact scatters!
+  (def- bloom-keys7-i64-zmm ((b (!i64-vec 262145)) (hbuf !i64-vec) (pbuf !i64-vec) (keys &i64-vec)
+                             (i i64) (end i64) (m i64) (r48 i64) (sl i64) (sh i64)) -> (!i64-vec 262145)
+    (if (fx>= i end) b
+      (let* ((rem (fx- end i))
+             (cnt (if (fx> rem 512) 512 rem))
+             (lim (fxand cnt -8))
+             ((hb !i64-vec) (mm-keys-zmm! hbuf keys i cnt sl sh))
+             ((pk !i64-vec) (bloom-p0st-zmm! hb 0 cnt m r48))
+             ((b0a (!i64-vec 262145)) (bloom-set1-8x b pk 0 lim))
+             ((b0 (!i64-vec 262145)) (if (fx< lim cnt) (bloom-set1-tail b0a pk lim cnt) b0a))
+             ((p12 !i64-vec) (bloom-p12-zmm! pbuf pk 0 cnt m))
+             ((b1 (!i64-vec 262145)) (bloom-set2-chunk b0 p12 cnt))
+             ((p34 !i64-vec) (bloom-step2-zmm! p12 pk 0 cnt m))
+             ((b2 (!i64-vec 262145)) (bloom-set2-chunk b1 p34 cnt))
+             ((p56 !i64-vec) (bloom-step2-zmm! p34 pk 0 cnt m))
+             ((b3 (!i64-vec 262145)) (bloom-set2-chunk b2 p56 cnt)))
+        (bloom-keys7-i64-zmm b3 pk p56 keys (fx+ i cnt) end m r48 sl sh))))
+
+  ;; Validate via 8-wide ZMM u64-or-all (skipping pack on empty filter!), run packed-pair ZMM 7-probe inserts, unpack dst.
+  (def bloom-add7-i64-fast ((src i64-vec) (keys i64-vec) (kn i64) (w i64) (sl i64) (sh i64)) -> !i64-vec
+    (let* ((m (fxshl w 5))
+           (all (u64-or-all src 5 (fx+ 5 w) 0)))
+      (if (u64> all 4294967295)
+        (i64-vec-make 1 0)
+        (let* (((b0 (!i64-vec 262145)) (i64-vec-make 262145 0))
+               ((b (!i64-vec 262145)) (if (u64= all 0) b0 (bloom-to-i64-262k b0 src 0 (fx- w 3) w)))
+               (b2 (bloom-keys7-i64-zmm b (i64-vec-make 512 0) (i64-vec-make 512 0) keys 0 kn m (bloom-r48 m) sl sh))
+               ((dst !i64-vec) (i64-vec-make (fx+ 5 w) 0))
+               ((dst !i64-vec) (put dst 0 4344909))
+               ((dst !i64-vec) (put dst 1 w))
+               ((dst !i64-vec) (put dst 2 7))
+               ((dst !i64-vec) (put dst 3 sl))
+               ((dst !i64-vec) (put dst 4 sh)))
+          (bloom-from-i64 dst b2 w)))))
+
+  ;; Zero-spill 3-then-4 7-probe Bloom query from pre-computed pk = p0 | (st << 32) (used for small scalar ranges).
+  (defmacro bloom-i64-qry7-pk! (b pk um)
+    `(let* ((qp--k ,pk)
+            (qp--p0 (u64-and qp--k 4294967295))
+            (qp--st (u64-shr qp--k 32))
+            (qp--m0 (bloom-i64-bit-raw! ,b qp--p0))
+            (qp--p1 (bloom-next-u64! qp--p0 qp--st ,um))
+            (qp--m1 (u64-and qp--m0 (bloom-i64-bit-raw! ,b qp--p1)))
+            (qp--p2 (bloom-next-u64! qp--p1 qp--st ,um))
+            (qp--ok3 (u64-and (u64-and qp--m1 (bloom-i64-bit-raw! ,b qp--p2)) 1)))
+       (if (u64= qp--ok3 0)
+         0
+         (let* ((qp--p3 (bloom-next-u64! qp--p2 qp--st ,um))
+                (qp--m3 (bloom-i64-bit-raw! ,b qp--p3))
+                (qp--p4 (bloom-next-u64! qp--p3 qp--st ,um))
+                (qp--m4 (u64-and qp--m3 (bloom-i64-bit-raw! ,b qp--p4)))
+                (qp--p5 (bloom-next-u64! qp--p4 qp--st ,um))
+                (qp--m5 (u64-and qp--m4 (bloom-i64-bit-raw! ,b qp--p5)))
+                (qp--p6 (bloom-next-u64! qp--p5 qp--st ,um)))
+           (u64->fx (u64-and (u64-and qp--m5 (bloom-i64-bit-raw! ,b qp--p6)) 1))))))
+
+  ;; Zero-spill 3-then-4 7-probe Bloom query from ZMM-precomputed pk[k] = p0|(st<<32) and p12[k] = p1|(p2<<32) (no lo mask!).
+  (defmacro bloom-i64-qry7-2b! (b pk p12 k um)
+    `(let* ((q2--12 (u64 (i64-vec-ref ,p12 ,k)))
+            (q2--m1 (bloom-i64-bit-raw! ,b q2--12))
+            (q2--p2 (u64-shr q2--12 32))
+            (q2--m2 (u64-and q2--m1 (bloom-i64-bit-raw! ,b q2--p2)))
+            (q2--pk (u64 (i64-vec-ref ,pk ,k)))
+            (q2--ok3 (u64-and (u64-and q2--m2 (bloom-i64-bit-raw! ,b q2--pk)) 1)))
+       (if (u64= q2--ok3 0)
+         0
+         (let* ((q2--st (u64-shr q2--pk 32))
+                (q2--p3 (bloom-next-u64! q2--p2 q2--st ,um))
+                (q2--m3 (bloom-i64-bit-raw! ,b q2--p3))
+                (q2--p4 (bloom-next-u64! q2--p3 q2--st ,um))
+                (q2--m4 (u64-and q2--m3 (bloom-i64-bit-raw! ,b q2--p4)))
+                (q2--p5 (bloom-next-u64! q2--p4 q2--st ,um))
+                (q2--m5 (u64-and q2--m4 (bloom-i64-bit-raw! ,b q2--p5)))
+                (q2--p6 (bloom-next-u64! q2--p5 q2--st ,um)))
+           (u64->fx (u64-and (u64-and q2--m5 (bloom-i64-bit-raw! ,b q2--p6)) 1))))))
+
+  ;; Single-backedge zero-spill 3-then-4 gather over ZMM-precomputed pk/p12 (LUT-BCE hoisted, ZERO spills!).
+  (def- bloom-qry7-2buf ((b i64-vec) (pk &i64-vec) (p12 &i64-vec) (i i64) (n i64) (m i64) (acc i64)) -> i64
+    (let ((um (u64 m)))
+      (if (fx>= i n) acc
+        (bloom-qry7-2buf b pk p12 (fx+ i 1) n m
+          (fx+ acc (bloom-i64-qry7-2b! b pk p12 i um))))))
+
+  ;; Chunked 8-wide ZMM 7-probe Bloom range query using 3 ZMM passes (mm-range + p0st + p12) in 512-key L1d buffers.
+  (def- bloom-qry7-i64-zmm ((b i64-vec) (hbuf !i64-vec) (pbuf !i64-vec) (iota &i64-vec)
+                             (i i64) (end i64) (m i64) (r48 i64) (sl i64) (sh i64) (acc i64)) -> i64
+    (if (fx>= i end) acc
+      (let* ((rem (fx- end i))
+             (cnt (if (fx> rem 512) 512 rem))
+             ((hb !i64-vec) (mm-range-zmm! hbuf iota i cnt sl sh))
+             ((pk !i64-vec) (bloom-p0st-zmm! hb 0 cnt m r48))
+             ((p12 !i64-vec) (bloom-p12-zmm! pbuf pk 0 cnt m))
+             (acc1 (bloom-qry7-2buf b pk p12 0 cnt m acc)))
+        (bloom-qry7-i64-zmm b pk p12 iota (fx+ i cnt) end m r48 sl sh acc1))))
+
+  ;; Fast 7-probe scalar range query for small filters (m <= 262144) or short ranges (n < 64) using exact reciprocal mod.
+  (def- bloom-qry7-i64-sm ((b i64-vec) (i i64) (end i64) (msl i64) (sh i64) (rfx i64) (acc i64)) -> i64
+    (let* ((m (fxand msl 33554431)) (sl (fxshr msl 25)) (sd (mm-seed sl sh)) (um (u64 m)) (recip (u64 rfx)))
+      (cond
+        ((fx<= (fx+ i 4) end)
+         (with-mm-4x-m (u64* (u64 i) 14313749767032793493) (u64* (u64 (fx+ i 1)) 14313749767032793493)
+           (u64* (u64 (fx+ i 2)) 14313749767032793493) (u64* (u64 (fx+ i 3)) 14313749767032793493) sd 14313749767032793493 h0 h1 h2 h3
+           (let* ((q0 (bloom-i64-qry7-pk! b (u64-or (bloom-mod-u64! (u64-and h0 4294967295) um recip)
+                                              (u64-shl (bloom-mod-u64! (u64-or (u64-shr h0 32) 1) um recip) 32)) um))
+                  (q1 (bloom-i64-qry7-pk! b (u64-or (bloom-mod-u64! (u64-and h1 4294967295) um recip)
+                                              (u64-shl (bloom-mod-u64! (u64-or (u64-shr h1 32) 1) um recip) 32)) um))
+                  (q2 (bloom-i64-qry7-pk! b (u64-or (bloom-mod-u64! (u64-and h2 4294967295) um recip)
+                                              (u64-shl (bloom-mod-u64! (u64-or (u64-shr h2 32) 1) um recip) 32)) um))
+                  (q3 (bloom-i64-qry7-pk! b (u64-or (bloom-mod-u64! (u64-and h3 4294967295) um recip)
+                                              (u64-shl (bloom-mod-u64! (u64-or (u64-shr h3 32) 1) um recip) 32)) um)))
+             (bloom-qry7-i64-sm b (fx+ i 4) end msl sh rfx (fx+ acc (fx+ (fx+ q0 q1) (fx+ q2 q3)))))))
+        ((fx< i end)
+         (with-mm-from-k0 (u64* (u64 i) 14313749767032793493) sd h
+           (let ((q (bloom-i64-qry7-pk! b (u64-or (bloom-mod-u64! (u64-and h 4294967295) um recip)
+                                            (u64-shl (bloom-mod-u64! (u64-or (u64-shr h 32) 1) um recip) 32)) um)))
+             (bloom-qry7-i64-sm b (fx+ i 1) end msl sh rfx (fx+ acc q)))))
+        (t acc))))
+
+  ;; Run 8-wide ZMM 7-probe Bloom range query for large filters (m >= 262176, n >= 64, len(b) == 262145), else scalar loop.
+  (def- bloom-qry7-i64 ((b i64-vec) (i i64) (end i64) (msl i64) (sh i64) (rfx i64)) -> i64
+    (let ((m (fxand msl 33554431)) (sl (fxshr msl 25)) (n (fx- end i)))
+      (if (and (fx>= m 262176) (fx>= n 64))
+        (let ((sz (if (fx> n 512) 512 n)))
+          (bloom-qry7-i64-zmm b (i64-vec-make sz 0) (i64-vec-make sz 0) (fill-iota-m (i64-vec-make sz 0) 0 sz 0)
+            i end m (bloom-r48 m) sl sh 0))
+        (bloom-qry7-i64-sm b i end msl sh rfx 0))))
+
+  ;; Probe k bits in 64-bit-word i64-vec for arbitrary k >= 1.
+  (def- bloom-i64-probe-gen ((b i64-vec) (p0 i64) (s0 i64) (m i64) (k i64)) -> i64
+    (let ((um (u64 m)))
+      (cond
+        ((fx<= k 0) 1)
+        ((u64= (u64-and (bloom-i64-bit-raw! b (u64 p0)) 1) 0) 0)
+        (t (bloom-i64-probe-gen b (u64->fx (u64-and (bloom-next-u64! (u64 p0) (u64 s0) um) 33554431)) s0 m (fx- k 1))))))
+
+  ;; Arbitrary-k Bloom range hit counter on 64-bit-word i64-vec (mk=(k<<25)|m, hoisted rfx).
+  (def- bloom-qry-i64-gen ((b i64-vec) (i i64) (end i64) (mk i64) (sl i64) (sh i64) (rfx i64) (acc i64)) -> i64
+    (let* ((m (fxand mk 33554431)) (k (fxshr mk 25)) (sd (mm-seed sl sh))
+           (um (u64 m)) (recip (u64 rfx)))
+      (if (fx= i end) acc
+        (with-mm-from-k0 (u64* (u64 i) 14313749767032793493) sd h
+          (let ((p0 (u64->fx (u64-and (bloom-mod-u64! (u64-and h 4294967295) um recip) 33554431)))
+                (st (u64->fx (u64-and (bloom-mod-u64! (u64-or (u64-shr h 32) 1) um recip) 33554431))))
+            (bloom-qry-i64-gen b (fx+ i 1) end mk sl sh rfx (fx+ acc (bloom-i64-probe-gen b p0 st m k))))))))
+
+  ;; Dispatch Bloom 64-bit-word i64-vec range queries (computes reciprocal once outside loop).
+  (def bloom-qry-i64-run ((b i64-vec) (i i64) (end i64) (m i64) (k i64) (sl i64) (sh i64)) -> i64
+    (let ((rfx (bloom-recip-fx m)))
+      (if (fx= k 7)
+        (bloom-qry7-i64 b i end (fxor (fxshl sl 25) m) sh rfx)
+        (bloom-qry-i64-gen b i end (fxor (fxshl k 25) m) sl sh rfx 0)))))

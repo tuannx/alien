@@ -7,17 +7,16 @@
 ;;; write path, M3 out-of-range engine options, and L1 constant-time appends to a long head.
 ;;; Usage: build/alien -O2 --strict-types --caps io,try --lib-dir lib --file tests/stdlib/data/tsdb_regress_test.aln
 ;;;        --run main [check-name]   (no name: every check)
-(import tsdb :as db)
-(import tsdb_bits :as tb)
-(import tsdb_gorilla :as g)
-(import tsdb_index :as ix)
-(import tsdb_query :as q)
+(import store.tsdb :as db)
+(import store.tsdb_bits :as tb)
+(import store.tsdb_gorilla :as g)
+(import store.tsdb_index :as ix)
+(import store.tsdb_query :as q)
 (import crypto :as sha)
 (import result :as r)
+(import data_test_helpers :as th)
 
-;; ---------------------------------------------------------------------------
 ;; Helpers
-;; ---------------------------------------------------------------------------
 
 ;; NaN, +Inf and -Inf.
 (def- nan () -> f64 (f64- (f64/ 1.0 0.0) (f64/ 1.0 0.0)))
@@ -39,10 +38,6 @@
     ((r/Ok d) d)
     (_ nil)))
 
-;; True when a query result is an Err whose message contains text.
-(def- err-has ((x (r/Result (list db/SeriesData) str)) (text str)) -> bool
-  (match x ((r/Err e) (fx>= (string-find e text 0) 0)) (_ nil)))
-
 ;; The samples of the only series of a query result, or nil.
 (def- only ((x (r/Result (list db/SeriesData) str))) -> (? g/Samples)
   (match x ((r/Ok ds) (if (and (pairp ds) (null (cdr ds))) (db/seriesdata-samples (car ds)) nil)) (_ nil)))
@@ -57,10 +52,6 @@
 (def- sm-of ((ts (list int)) (vs (list f64))) -> g/Samples
   (g/make-samples (i64-vec-from-list ts) (f64-vec-from-list vs)))
 
-;; k copies of s concatenated through a builder.
-(def- rep-str ((sb !strbuf) (s str) (k i64)) -> str
-  (if (fx<= k 0) (strbuf-to-str sb) (rep-str (strbuf-push-str! sb s) s (fx- k 1))))
-
 ;; Appends k zero words to sb.
 (def- zero-words ((sb !strbuf) (k i64)) -> str
   (if (fx<= k 0) (strbuf-to-str sb) (zero-words (strbuf-push-u64! sb 0) (fx- k 1))))
@@ -70,18 +61,16 @@
   (let ((d (f64- x y)) (m (if (f64< y 0.0) (f64- 0.0 y) y)))
     (and (f64< d (f64* m 1.0e-12)) (f64> d (f64* m -1.0e-12)))))
 
-;; ---------------------------------------------------------------------------
 ;; C1: evaluation-step amplification
-;; ---------------------------------------------------------------------------
 
 ;; rate, increase and irate refuse 10^12 steps at once; max-steps - 1 steps are evaluated; 1M + 1 are refused.
 (def- c1-step-cap () -> bool
   (let ((d (store (db/default-options) "b" (list 10 20) (list 1.0 2.0))))
     (and (not (null d))
-         (err-has (db/tsdb-rate d nil 0 1000000000000 1 1000) "too many evaluation steps")
-         (err-has (db/tsdb-increase d nil 0 1000000000000 1 1000) "too many evaluation steps")
-         (err-has (db/tsdb-irate d nil 0 1000000000000 1 1000) "too many evaluation steps")
-         (err-has (db/tsdb-rate d nil 0 1048576 1 1000) "too many evaluation steps")
+         (th/err-contains? (db/tsdb-rate d nil 0 1000000000000 1 1000) "too many evaluation steps")
+         (th/err-contains? (db/tsdb-increase d nil 0 1000000000000 1 1000) "too many evaluation steps")
+         (th/err-contains? (db/tsdb-irate d nil 0 1000000000000 1 1000) "too many evaluation steps")
+         (th/err-contains? (db/tsdb-rate d nil 0 1048576 1 1000) "too many evaluation steps")
          (match (db/tsdb-rate d nil 0 1048575 1 1000) ((r/Ok ds) (fx= (length ds) 1)) (_ nil)))))
 
 ;; Direct eval-steps calls: a zero or negative step is refused (it divided by zero or never terminated), an
@@ -93,9 +82,7 @@
          (let ((x (run-steps one 0 1048575 1 10 2))) (and (car x) (fx= (q/samples-len (cdr x)) 0)))
          (let ((x (run-steps sm 0 40 10 25 0))) (and (car x) (fx= (q/samples-len (cdr x)) 3))))))
 
-;; ---------------------------------------------------------------------------
 ;; C2: inputs past the 64 MiB ceiling of cat
-;; ---------------------------------------------------------------------------
 
 ;; A 65 MiB chunk (within the 256 MiB byte limit) decodes to a clean Err on both APIs instead of raising.
 (def- c2-big-chunk () -> bool
@@ -117,7 +104,7 @@
 ;; A valid 72 MB snapshot (300 series of 240 KB of labels) encodes and decodes back; a smaller byte limit is
 ;; reported as an Err before anything is written.
 (def- c2-big-snapshot () -> bool
-  (let ((d (wide-store (db/tsdb-new) 0 300 (rep-str (strbuf-new 4000) "v" 4000))))
+  (let ((d (wide-store (db/tsdb-new) 0 300 (th/rep-str "v" 4000 (strbuf-new 4000)))))
     (and (not (null d))
          (match (db/tsdb-encode d)
            ((r/Ok snap) (and (fx> (len snap) 67108864)
@@ -125,7 +112,7 @@
            (_ nil))
          (let ((small (db/make-tsdboptions 512 7200000 (g/make-tsdblimits 16777216 67108864 1048576 1048576 64 4096 1000000) 0)))
            (match (db/tsdb-append (db/tsdb-new-with small) (wide-labels 0 0 "x" nil) 1 1.0)
-             ((r/Ok d1) (let ((d2 (wide-store d1 1 300 (rep-str (strbuf-new 4000) "v" 4000))))
+             ((r/Ok d1) (let ((d2 (wide-store d1 1 300 (th/rep-str "v" 4000 (strbuf-new 4000)))))
                           (and (not (null d2)) (match (db/tsdb-encode d2) ((r/Err e) (fx>= (string-find e "byte limit" 0) 0)) (_ nil)))))
              (_ nil))))))
 
@@ -134,9 +121,7 @@
   (let ((b (g/f64-vec-bits (f64-vec-make (g/vec-cap) 0.0))))
     (fx= (len b) (fx* 8 (g/vec-cap)))))
 
-;; ---------------------------------------------------------------------------
 ;; C3: rollup buckets at INT64_MIN
-;; ---------------------------------------------------------------------------
 
 ;; Buckets that begin before INT64_MIN report INT64_MIN as their start and keep the exact alignment of the
 ;; following buckets (the first 60,000-unit bucket of INT64_MIN ends at INT64_MIN + 55,808).
@@ -149,9 +134,7 @@
          (same (f64-vec-ref (g/samples-vals sm) 0) 43.0) (same (f64-vec-ref (g/samples-vals sm) 1) 7.0)
          (let ((bs (q/bucket-bounds (sm-of (list m) (list 1.0)) 60000))) (and (fx= (length bs) 1) (= (car (car bs)) m))))))
 
-;; ---------------------------------------------------------------------------
 ;; C4: step spans beyond the fixnum range
-;; ---------------------------------------------------------------------------
 
 ;; Seven steps from -6e17 to 6e17 (a span of 1.2e18 > 2^60) evaluate; the step at 0 sees both samples.
 (def- c4-wide-span () -> bool
@@ -161,9 +144,7 @@
          (let ((x (run-steps (sm-of (list -500 -100) (list 1.0 2.0)) -600000000000000000 600000000000000000 200000000000000000 1000 1)))
            (and (car x) (fx= (q/samples-len (cdr x)) 1))))))
 
-;; ---------------------------------------------------------------------------
 ;; H1: dot-all regex matchers
-;; ---------------------------------------------------------------------------
 
 ;; Matchers parsed from s.
 (def- sel ((s str)) -> (list ix/Matcher)
@@ -178,9 +159,7 @@
          (ix/matchers-match-p (sel "up{host=~\"web-.1\"}") xs) (not (ix/matchers-match-p (sel "up{host!~\"web-.1\"}") xs))
          (match (ix/parse-selector "up{host=~\"a)(b\"}") ((r/Err _) t) (_ nil)))))
 
-;; ---------------------------------------------------------------------------
 ;; H2: rate precision
-;; ---------------------------------------------------------------------------
 
 ;; Nanosecond timestamps 50 ns apart give the exact Prometheus rate (2.0 per second here), and coinciding
 ;; window timestamps give no rate or increase value.
@@ -202,9 +181,7 @@
          (ext (f64+ (f64+ sampled (if (f64< dstart thr) dstart (f64/ sampled 2.0))) 0.0)))
     (f64/ (f64* 10.0 (f64/ ext sampled)) (f64/ 10000.0 1000.0))))
 
-;; ---------------------------------------------------------------------------
 ;; H3: quantiles
-;; ---------------------------------------------------------------------------
 
 ;; Exact-rank quantiles return the ranked value (infinities included), interpolation is unchanged, and q
 ;; outside [0, 1] follows PromQL (NaN, -Inf, +Inf) without raising.
@@ -220,9 +197,7 @@
            (and (not (null sm)) (fx= (q/samples-len sm) 3) (same (f64-vec-ref (g/samples-vals sm) 0) 2.0)
                 (same (f64-vec-ref (g/samples-vals sm) 1) (inf)) (same (f64-vec-ref (g/samples-vals sm) 2) 4.0))))))
 
-;; ---------------------------------------------------------------------------
 ;; M1: standard deviation range
-;; ---------------------------------------------------------------------------
 
 ;; The rolling standard deviation of 1e200-scale values is finite and exact, a 17-sigma jump is flagged, the
 ;; deviation of 1e-200-scale values does not underflow to 0, means near the f64 maximum do not overflow, and
@@ -253,9 +228,7 @@
            ((r/Ok an) (and (fx= (length an) 1) (= (q/anomaly-ts (car an)) 4) (near (q/anomaly-z (car an)) -1.4142135623730951)))
            (_ nil)))))
 
-;; ---------------------------------------------------------------------------
 ;; M2: the chunk limit on every write path
-;; ---------------------------------------------------------------------------
 
 ;; Options with chunk-samples cs and a two-chunk limit.
 (def- two-chunks ((cs i64)) -> db/TsdbOptions
@@ -300,9 +273,7 @@
     ((r/Ok s) (match (db/tsdb-decode s o) ((r/Ok d2) (fx= (db/tsdb-sample-count d2) (db/tsdb-sample-count d))) (_ nil)))
     (_ nil)))
 
-;; ---------------------------------------------------------------------------
 ;; M3: engine options out of range
-;; ---------------------------------------------------------------------------
 
 ;; A zero or negative chunk span, zero or negative chunk sizes, a chunk size of 2^60 - 1 and a negative par-min
 ;; are brought into range: appends and ingests succeed and every sample reads back.
@@ -322,9 +293,7 @@
                   (_ -1)))
       (_ -1))))
 
-;; ---------------------------------------------------------------------------
 ;; L1: constant-time appends
-;; ---------------------------------------------------------------------------
 
 ;; 200,000 appends into one open head (each one checks the partition of the oldest head sample); the driver
 ;; bounds this check to 10 seconds, which walking the head on every append (quadratic time) far exceeded.
@@ -377,7 +346,7 @@
          (tiny-sd (f64-vec-ref (g/samples-vals (q/roll-stddev tiny-sm 40)) 0))
          (nan-out (g/samples-vals (q/roll-stddev nan-sm 40)))
          (bad-sm (g/make-samples (i64-vec-make 1 100) (f64-vec-make 10 1.0)))
-         (bad-lim (forge-tsdb (vec '__struct_tsdb_gorilla/tsdblimits "bad" 1 1 1 1 1 1)))
+         (bad-lim (forge-tsdb (vec '__struct_store.tsdb_gorilla/tsdblimits "bad" 1 1 1 1 1 1)))
          (v0 (f64-vec-ref (g/samples-vals rs) 0)))
     (and (fx= (i64-vec-len (g/samples-ts rs)) 10001)
          (near v0 1.0)
@@ -405,9 +374,7 @@
          (r/err-p (g/int-encode ts bad-lim))
          (r/err-p (g/int-decode "TSI1\0\0" bad-lim)))))
 
-;; ---------------------------------------------------------------------------
 ;; Driver
-;; ---------------------------------------------------------------------------
 
 ;; Runs check f named name under xa-try: t when it returns t within its time bound (10 s for l1-head-appends);
 ;; a raise, nil or overrun prints a FAIL line.
@@ -527,9 +494,9 @@
 ;; Builds a randomized test series of len n with optional gaps, resets, and small/large starting values.
 (def- mk-rand-series ((i i64) (n i64) (tcur i64) (vcur f64) (seed i64) (ts !i64-vec) (vs !f64-vec)) -> g/Samples
   (if (fx>= i n) (g/make-samples ts vs)
-    (let* ((s1 (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))
+    (let* ((s1 (th/lcg31 seed))
            (dt (fx* (fx+ 1 (fxand (fxshr s1 8) 7)) 1000))
-           (s2 (fxand (fx+ (fx* s1 1103515245) 12345) 2147483647))
+           (s2 (th/lcg31 s1))
            (dv (f64/ (f64 (fxand (fxshr s2 6) 255)) 4.0))
            (nv (if (fx= (fxand s2 15) 0) (f64/ (f64 (fxand (fxshr s2 14) 63)) 4.0) (f64+ vcur dv))))
       (mk-rand-series (fx+ i 1) n (fx+ tcur dt) nv s2 (i64-vec-set ts i tcur) (f64-vec-set vs i vcur)))))
@@ -694,8 +661,8 @@
 ;; Builds an incompressible n-sample stress series (huge random timestamps + full 64-bit value bits) exceeding 3*n+80 B.
 (def- mk-incomp ((i i64) (n i64) (s i64) (ts !i64-vec) (sb !strbuf)) -> (pair i64-vec str)
   (if (fx>= i n) (cons ts (strbuf-to-str sb))
-    (let* ((s1 (fxand (fx+ (fx* s 25214903917) 11) 281474976710655))
-           (s2 (fxand (fx+ (fx* s1 25214903917) 11) 281474976710655))
+    (let* ((s1 (th/lcg48 s))
+           (s2 (th/lcg48 s1))
            (tv (fx* (if (fx= (fxand i 1) 0) 1 -1) (fx+ 5000000000 (fxshl (fxand s1 16777215) 16))))
            (vw (u64-or (u64-shl (u64 s1) 17) (u64 s2))))
       (mk-incomp (fx+ i 1) n s2 (i64-vec-set ts i tv) (strbuf-push-u64! sb vw)))))
@@ -703,7 +670,7 @@
 ;; Builds deterministic mixed telemetry covering all dd buckets, m<=28 & m=57 pairs, sig=61..64, and bc=0..63 tails.
 (def- mk-mixed-u8 ((i i64) (n i64) (tv i64) (pd i64) (s i64) (ts !i64-vec) (vs !f64-vec)) -> (pair i64-vec f64-vec)
   (if (fx>= i n) (cons ts vs)
-    (let* ((s1 (fxand (fx+ (fx* s 25214903917) 11) 281474976710655))
+    (let* ((s1 (th/lcg48 s))
            (u (fxshr s1 16))
            (dd (cond
                  ((fx= (fxand u 31) 0) (fx- (fxand (fxshr u 5) 127) 63))
@@ -809,8 +776,8 @@
 ;; 875..1199 switch to incompressible 100-bit timestamps + full-64-bit floats (>10 KB total, forcing a 2nd grow past cap=3680).
 (def- mk-two-grow ((i i64) (n i64) (s i64) (ts !i64-vec) (vs !f64-vec)) -> (pair i64-vec f64-vec)
   (if (fx>= i n) (cons ts vs)
-    (let* ((s1 (fxand (fx+ (fx* s 25214903917) 11) 281474976710655))
-           (s2 (fxand (fx+ (fx* s1 25214903917) 11) 281474976710655)))
+    (let* ((s1 (th/lcg48 s))
+           (s2 (th/lcg48 s1)))
       (if (fx< i 875)
         (let ((v (f64+ 50.0 (f64/ (f64 (fxand (fxshr s1 16) 1073741823)) 1073741824.0))))
           (mk-two-grow (fx+ i 1) n s1 (i64-vec-set ts i (fx+ 1700000000000 (fx* i 10000))) (f64-vec-set vs i v)))
@@ -822,7 +789,7 @@
 ;; Builds a 512-sample series with a 64-bit XOR window (sig = 64 via sign+LSB flip) and dense repeated values (x == 0).
 (def- mk-rep64-512 ((i i64) (n i64) (s i64) (prev f64) (ts !i64-vec) (vs !f64-vec)) -> (pair i64-vec f64-vec)
   (if (fx>= i n) (cons ts vs)
-    (let* ((s1 (fxand (fx+ (fx* s 25214903917) 11) 281474976710655))
+    (let* ((s1 (th/lcg48 s))
            (v (cond
                 ((fx= i 0) 0.0)
                 ((fx= i 1) (tb/raw-bits-f64 13830554455654793217))
@@ -835,7 +802,7 @@
 ;; Fills a 512-sample noisy gauge chunk of kind (1: 50+r/2^30, 2: (5000+r&255)/100, 3: (r&1023)*1.000001).
 (def- mk-noisy-512 ((kind i64) (i i64) (s i64) (ts !i64-vec) (vs !f64-vec)) -> (pair i64-vec f64-vec)
   (if (fx>= i 512) (cons ts vs)
-    (let* ((s1 (fxand (fx+ (fx* s 25214903917) 11) 281474976710655))
+    (let* ((s1 (th/lcg48 s))
            (u (fxshr s1 16))
            (v (cond
                 ((fx= kind 1) (f64+ 50.0 (f64/ (f64 (fxand u 1073741823)) 1073741824.0)))
@@ -887,8 +854,8 @@
 ;; Fills an incompressible series of n samples (~19.1 B/sample) to exercise > 64 MiB chunk encoding.
 (def- mk-gt64m ((i i64) (n i64) (s i64) (ts !i64-vec) (vs !f64-vec)) -> (pair i64-vec f64-vec)
   (if (fx>= i n) (cons ts vs)
-    (let* ((s1 (fxand (fx+ (fx* s 25214903917) 11) 281474976710655))
-           (s2 (fxand (fx+ (fx* s1 25214903917) 11) 281474976710655))
+    (let* ((s1 (th/lcg48 s))
+           (s2 (th/lcg48 s1))
            (tv (fx* (if (fx= (fxand i 1) 0) 1 -1) (fx+ 5000000000 (fxshl (fxand s1 16777215) 16))))
            (vw (u64-or (u64-shl (u64 (fxand s1 1048575)) 32) (u64 (fxand s2 4294967295))))
            (fv (tb/raw-bits-f64 (u64-or (u64 4607182418800017408) (u64-and vw 4503599627370495)))))

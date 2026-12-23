@@ -93,19 +93,10 @@ def dotSum (f : Nat → Int) : Nat → Int
 theorem zero_padded_dot_conserved (f : Nat → Int)
     (hpad : ∀ k, 3420 ≤ k → k < 3424 → f k = 0) :
     dotSum f 3424 = dotSum f 3420 := by
-  have h0 := hpad 3420 (by omega) (by omega)
-  have h1 := hpad 3421 (by omega) (by omega)
-  have h2 := hpad 3422 (by omega) (by omega)
-  have h3 := hpad 3423 (by omega) (by omega)
-  have s1 : dotSum f 3421 = dotSum f 3420 := by
-    change dotSum f 3420 + f 3420 = dotSum f 3420; rw [h0, Int.add_zero]
-  have s2 : dotSum f 3422 = dotSum f 3421 := by
-    change dotSum f 3421 + f 3421 = dotSum f 3421; rw [h1, Int.add_zero]
-  have s3 : dotSum f 3423 = dotSum f 3422 := by
-    change dotSum f 3422 + f 3422 = dotSum f 3422; rw [h2, Int.add_zero]
-  have s4 : dotSum f 3424 = dotSum f 3423 := by
-    change dotSum f 3423 + f 3423 = dotSum f 3423; rw [h3, Int.add_zero]
-  rw [s4, s3, s2, s1]
+  rw [show dotSum f 3424 = dotSum f 3420 + f 3420 + f 3421 + f 3422 + f 3423 from rfl,
+    hpad 3420 (by omega) (by omega), hpad 3421 (by omega) (by omega), hpad 3422 (by omega) (by omega),
+    hpad 3423 (by omega) (by omega)]
+  simp
 
 /-! ## 3. 2D Vision RoPE & 3D M-RoPE Section Partition -/
 
@@ -175,13 +166,10 @@ theorem scatter_pair_capacity_safe {totalPairs sumS maxPrefill : Nat}
 theorem decode_dual_output_bounds {b B maxBatch k replaySteps maxGen : Nat}
     (hb : b < B) (hB : B ≤ maxBatch) (hk : k < replaySteps) (hr : replaySteps ≤ maxGen) :
     b * maxGen + k < maxBatch * maxGen ∧ b * replaySteps + k < B * replaySteps := by
-  constructor
-  · have hmul : (b + 1) * maxGen ≤ maxBatch * maxGen := Nat.mul_le_mul_right maxGen (by omega)
-    rw [Nat.add_mul, Nat.one_mul] at hmul
-    omega
-  · have hmul : (b + 1) * replaySteps ≤ B * replaySteps := Nat.mul_le_mul_right replaySteps (by omega)
-    rw [Nat.add_mul, Nat.one_mul] at hmul
-    omega
+  have h1 := Nat.mul_le_mul_right maxGen (Nat.succ_le_of_lt (Nat.lt_of_lt_of_le hb hB))
+  have h2 := Nat.mul_le_mul_right replaySteps (Nat.succ_le_of_lt hb)
+  rw [Nat.succ_mul] at h1 h2
+  exact .intro (by omega) (by omega)
 
 /-! ## 6. Per-Engine Sequence Registry & Eager KV Page-Allocator Conservation -/
 

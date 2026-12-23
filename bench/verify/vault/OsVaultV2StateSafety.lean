@@ -1,7 +1,7 @@
 -- @alien-proof: extracted
 /-
   bench/verify/vault/OsVaultV2StateSafety.lean -- Multi-step inductive stateful safety proofs
-  for AlienKey v2 over mechanically extracted `lib/os_vault_v2_sm.aln` (`OsVaultV2SmExtracted`).
+  for AlienKey v2 over mechanically extracted `lib/os/vault_v2_sm.aln` (`OsVaultV2SmExtracted`).
 
   Proves 8 universal multi-step trace invariants (`VS1..VS8`, Init-only, 0 sorry, 0 axiom):
     - `VS1_epoch_monotonic`: `min_sync_epoch` never decreases across arbitrary traces.

@@ -2,7 +2,7 @@
 /-
   OsNetAccessSafety: universal Lean 4 safety theorems (N1..N16, N18) and the Appendix A.8 witnesses
   (NW1..NW19) of the AlienNet decision kernel, proved directly over the `_typed` companions of the
-  mechanically extracted OsNetAccessExtracted (generated from lib/os_net_access.aln by build/alien-lean).
+  mechanically extracted OsNetAccessExtracted (generated from lib/os/net_access.aln by build/alien-lean).
   Every theorem carries an explicit inFix61 hypothesis on every Int parameter.
   Specification: docs/ALIEN-OS-NETWORKING-DESIGN.md Section 3.4 and Appendix A.
   Init-only Lean 4, zero sorry, zero axiom, zero native_decide, 100% #print axioms audited.
@@ -28,13 +28,8 @@ def inFix61 (n : Int) : Prop :=
 -- ===========================================================================
 
 theorem W {n : Int} (h : inFix61 n) : aFxWrap n = n := by
-  unfold inFix61 at h
-  unfold aFxWrap aFxModVal aFxHalf
-  dsimp only
-  by_cases hge : 0 <= n
-  . have hmod : Int.emod n 2305843009213693952 = n := Int.emod_eq_of_lt hge (by omega)
-    rw [hmod]
-    split
+  unfold inFix61 at h; unfold aFxWrap aFxModVal aFxHalf; dsimp only; by_cases hge : 0 <= n
+  . have hmod : Int.emod n 2305843009213693952 = n := Int.emod_eq_of_lt hge (by omega); rw [hmod]; split
     . omega
     . rfl
   . have hmod : Int.emod n 2305843009213693952 = n + 2305843009213693952 := by
@@ -42,20 +37,16 @@ theorem W {n : Int} (h : inFix61 n) : aFxWrap n = n := by
         Int.emod_eq_of_lt (by omega) (by omega)
       rw [<- h1]
       exact (Int.add_emod_right n 2305843009213693952).symm
-    rw [hmod]
-    split
+    rw [hmod]; split
     . omega
     . omega
 
 theorem and_fix (a b : Int) : inFix61 (aFxAndInt a b) := by
-  unfold aFxAndInt aFxWrap aFxModVal aFxHalf inFix61
-  dsimp only
-  have h1 : 0 <= Int.emod (Int.ofNat ((Int.emod a 2305843009213693952).toNat &&&
-      (Int.emod b 2305843009213693952).toNat)) 2305843009213693952 :=
-    Int.emod_nonneg _ (by decide)
-  have h2 : Int.emod (Int.ofNat ((Int.emod a 2305843009213693952).toNat &&&
-      (Int.emod b 2305843009213693952).toNat)) 2305843009213693952 < 2305843009213693952 :=
-    Int.emod_lt_of_pos _ (by decide)
+  unfold aFxAndInt aFxWrap aFxModVal aFxHalf inFix61; dsimp only
+  have h1 : 0 <= Int.emod (Int.ofNat ((Int.emod a 2305843009213693952).toNat &&& (Int.emod b
+      2305843009213693952).toNat)) 2305843009213693952 := Int.emod_nonneg _ (by decide)
+  have h2 : Int.emod (Int.ofNat ((Int.emod a 2305843009213693952).toNat &&& (Int.emod b 2305843009213693952).toNat))
+      2305843009213693952 < 2305843009213693952 := Int.emod_lt_of_pos _ (by decide)
   split <;> omega
 
 theorem W_and (a b : Int) : aFxWrap (aFxAndInt a b) = aFxAndInt a b := W (and_fix a b)
@@ -220,50 +211,26 @@ theorem nat_of {x : Int} (h0 : 0 <= x) : ((x.toNat : Nat) : Int) = x :=
 
 theorem valid_id_iff {x : Int} (hx : inFix61 x) :
     os_net_access_os_net_valid_id_p_typed x = true <-> (1 <= x /\ x <= 4503599627370495) := by
-  simp only [os_net_access_os_net_valid_id_p_typed, W hx, w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w12,
-      w13, w16, w18, w19, w24, w31, w32, w39, w48, w51, w52, w56, w63, w64, w88, w99, w100, w113, w127, w128,
-      w129, w168, w169, w172, w175, w192, w193, w196, w198, w200, w203, w206, w224, w254, w255, w256, w301,
-      w302, w303, w307, w308, w512, w596, w3512, w3778, w4096, w8192, w8193, w8194, w16383, w64512, w64768,
-      w64800, w65023, w65435, w65535, w65536, wmax, Bool.and_eq_true, decide_eq_true_eq]
-  try omega
+  simp only [os_net_access_os_net_valid_id_p_typed, W hx, w1, wmax, Bool.and_eq_true, decide_eq_true_eq]; try omega
 
 theorem valid_ts_iff {x : Int} (hx : inFix61 x) :
     os_net_access_os_net_valid_ts_p_typed x = true <-> (0 <= x /\ x <= 4503599627370495) := by
-  simp only [os_net_access_os_net_valid_ts_p_typed, W hx, w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w12,
-      w13, w16, w18, w19, w24, w31, w32, w39, w48, w51, w52, w56, w63, w64, w88, w99, w100, w113, w127, w128,
-      w129, w168, w169, w172, w175, w192, w193, w196, w198, w200, w203, w206, w224, w254, w255, w256, w301,
-      w302, w303, w307, w308, w512, w596, w3512, w3778, w4096, w8192, w8193, w8194, w16383, w64512, w64768,
-      w64800, w65023, w65435, w65535, w65536, wmax, Bool.and_eq_true, decide_eq_true_eq]
-  try omega
+  simp only [os_net_access_os_net_valid_ts_p_typed, W hx, w0, wmax, Bool.and_eq_true, decide_eq_true_eq]; try omega
 
 theorem flag_iff {x : Int} (hx : inFix61 x) :
     os_net_access_os_net_flag_p_typed x = true <-> (x = 0 \/ x = 1) := by
-  simp only [os_net_access_os_net_flag_p_typed, W hx, w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w12, w13,
-      w16, w18, w19, w24, w31, w32, w39, w48, w51, w52, w56, w63, w64, w88, w99, w100, w113, w127, w128, w129,
-      w168, w169, w172, w175, w192, w193, w196, w198, w200, w203, w206, w224, w254, w255, w256, w301, w302,
-      w303, w307, w308, w512, w596, w3512, w3778, w4096, w8192, w8193, w8194, w16383, w64512, w64768, w64800,
-      w65023, w65435, w65535, w65536, wmax, Bool.or_eq_true, decide_eq_true_eq]
+  simp only [os_net_access_os_net_flag_p_typed, W hx, w0, w1, Bool.or_eq_true, decide_eq_true_eq]
 
 theorem mask_iff {x m : Int} (hx : inFix61 x) (hm : inFix61 m) :
     os_net_access_os_net_mask_p_typed x m = true <-> (0 <= x /\ x <= m) := by
-  simp only [os_net_access_os_net_mask_p_typed, W hx, W hm, w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w12,
-      w13, w16, w18, w19, w24, w31, w32, w39, w48, w51, w52, w56, w63, w64, w88, w99, w100, w113, w127, w128,
-      w129, w168, w169, w172, w175, w192, w193, w196, w198, w200, w203, w206, w224, w254, w255, w256, w301,
-      w302, w303, w307, w308, w512, w596, w3512, w3778, w4096, w8192, w8193, w8194, w16383, w64512, w64768,
-      w64800, w65023, w65435, w65535, w65536, wmax, Bool.and_eq_true, decide_eq_true_eq]
-  try omega
+  simp only [os_net_access_os_net_mask_p_typed, W hx, W hm, w0, Bool.and_eq_true, decide_eq_true_eq]; try omega
 
 theorem lease_iff {n l : Int} (hn : inFix61 n) (hl : inFix61 l) :
     os_net_access_os_net_lease_ok_typed n l = true <->
       (0 <= n /\ n <= 4503599627370495 /\ 0 <= l /\ l <= 4503599627370495 /\ (l = 0 \/ (1 <= n /\ n <= l))) :=
           by
-  simp only [os_net_access_os_net_lease_ok_typed, dite_false_iff, valid_ts_iff hn, valid_ts_iff hl, W hn, W
-      hl,
-    w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w12, w13, w16, w18, w19, w24, w31, w32, w39, w48, w51, w52,
-        w56, w63, w64, w88, w99, w100, w113, w127, w128, w129, w168, w169, w172, w175, w192, w193, w196, w198,
-        w200, w203, w206, w224, w254, w255, w256, w301, w302, w303, w307, w308, w512, w596, w3512, w3778,
-        w4096, w8192, w8193, w8194, w16383, w64512, w64768, w64800, w65023, w65435, w65535, w65536, wmax,
-        Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]
+  simp only [os_net_access_os_net_lease_ok_typed, dite_false_iff, valid_ts_iff hn, valid_ts_iff hl, W hn, W hl, w0, w1,
+      wmax, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]
   omega
 
 theorem sinks39 : forall n : Nat, n < 64 -> aFxAndInt (n : Int) 39 = 0 -> 1 <= n -> n = 8 \/ n = 16 \/ n = 24
@@ -272,18 +239,12 @@ theorem sinks39 : forall n : Nat, n < 64 -> aFxAndInt (n : Int) 39 = 0 -> 1 <= n
 
 theorem sinks_iff {x : Int} (hx : inFix61 x) :
     os_net_access_os_net_sinks_shape_p_typed x = true <-> (x = 8 \/ x = 16 \/ x = 24) := by
-  simp only [os_net_access_os_net_sinks_shape_p_typed, W hx, W_and, w0, w1, w2, w3, w4, w5, w6, w7, w8, w9,
-      w10, w12, w13, w16, w18, w19, w24, w31, w32, w39, w48, w51, w52, w56, w63, w64, w88, w99, w100, w113,
-      w127, w128, w129, w168, w169, w172, w175, w192, w193, w196, w198, w200, w203, w206, w224, w254, w255,
-      w256, w301, w302, w303, w307, w308, w512, w596, w3512, w3778, w4096, w8192, w8193, w8194, w16383,
-      w64512, w64768, w64800, w65023, w65435, w65535, w65536, wmax, Bool.and_eq_true, decide_eq_true_eq]
+  simp only [os_net_access_os_net_sinks_shape_p_typed, W hx, W_and, w0, w1, w8, w16, w24, w63, Bool.and_eq_true,
+      decide_eq_true_eq]
   constructor
-  . intro h
-    have e := nat_of (by omega : 0 <= x)
-    have := sinks39 x.toNat (by omega) (by rw [e]; exact h.2) (by omega)
+  . intro h; have e := nat_of (by omega : 0 <= x); have := sinks39 x.toNat (by omega) (by rw [e]; exact h.2) (by omega)
     omega
-  . intro h
-    rcases h with rfl | rfl | rfl <;> decide
+  . intro h; rcases h with rfl | rfl | rfl <;> decide
 
 theorem bit32 : forall n : Nat, n < 33 -> 1 <= n -> aFxAndInt (n : Int) (aFxSubInt (n:Int) 1) = 0 ->
     n = 1 \/ n = 2 \/ n = 4 \/ n = 8 \/ n = 16 \/ n = 32 := by
@@ -292,57 +253,35 @@ theorem bit32 : forall n : Nat, n < 33 -> 1 <= n -> aFxAndInt (n : Int) (aFxSubI
 theorem bit32_iff {x : Int} (hx : inFix61 x) :
     os_net_access_os_net_bit_p_typed x 32 = true <-> (x = 1 \/ x = 2 \/ x = 4 \/ x = 8 \/ x = 16 \/ x = 32) :=
         by
-  simp only [os_net_access_os_net_bit_p_typed, W hx, W_and, w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w12,
-      w13, w16, w18, w19, w24, w31, w32, w39, w48, w51, w52, w56, w63, w64, w88, w99, w100, w113, w127, w128,
-      w129, w168, w169, w172, w175, w192, w193, w196, w198, w200, w203, w206, w224, w254, w255, w256, w301,
-      w302, w303, w307, w308, w512, w596, w3512, w3778, w4096, w8192, w8193, w8194, w16383, w64512, w64768,
-      w64800, w65023, w65435, w65535, w65536, wmax, Bool.and_eq_true, decide_eq_true_eq]
+  simp only [os_net_access_os_net_bit_p_typed, W hx, W_and, w0, w1, w2, w4, w8, w16, w32, Bool.and_eq_true,
+      decide_eq_true_eq]
   constructor
-  . intro h
-    have e := nat_of (by omega : 0 <= x)
-    have := bit32 x.toNat (by omega) (by omega) (by rw [e]; exact h.2)
+  . intro h; have e := nat_of (by omega : 0 <= x); have := bit32 x.toNat (by omega) (by omega) (by rw [e]; exact h.2)
     omega
-  . intro h
-    rcases h with rfl | rfl | rfl | rfl | rfl | rfl <;> decide
+  . intro h; rcases h with rfl | rfl | rfl | rfl | rfl | rfl <;> decide
 
 theorem ops0_iff {x : Int} (hx : inFix61 x) :
     os_net_access_os_net_ops_shape_p_typed 0 x = true <-> (1 <= x /\ x <= 3) := by
-  simp only [os_net_access_os_net_ops_shape_p_typed, W hx, w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w12,
-      w13, w16, w18, w19, w24, w31, w32, w39, w48, w51, w52, w56, w63, w64, w88, w99, w100, w113, w127, w128,
-      w129, w168, w169, w172, w175, w192, w193, w196, w198, w200, w203, w206, w224, w254, w255, w256, w301,
-      w302, w303, w307, w308, w512, w596, w3512, w3778, w4096, w8192, w8193, w8194, w16383, w64512, w64768,
-      w64800, w65023, w65435, w65535, w65536, wmax, Bool.and_eq_true, decide_eq_true_eq,
-    dite_true]
+  simp only [os_net_access_os_net_ops_shape_p_typed, W hx, w0, w1, w2, w3, w4, w12, w16, Bool.and_eq_true,
+      decide_eq_true_eq, dite_true]
   try omega
 
 theorem ops1_iff {x : Int} (hx : inFix61 x) :
     os_net_access_os_net_ops_shape_p_typed 1 x = true <-> (x = 4 \/ x = 12) := by
-  simp only [os_net_access_os_net_ops_shape_p_typed, W hx, w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w12,
-      w13, w16, w18, w19, w24, w31, w32, w39, w48, w51, w52, w56, w63, w64, w88, w99, w100, w113, w127, w128,
-      w129, w168, w169, w172, w175, w192, w193, w196, w198, w200, w203, w206, w224, w254, w255, w256, w301,
-      w302, w303, w307, w308, w512, w596, w3512, w3778, w4096, w8192, w8193, w8194, w16383, w64512, w64768,
-      w64800, w65023, w65435, w65535, w65536, wmax, Bool.or_eq_true, decide_eq_true_eq,
-    Int.reduceEq, dite_false, dite_true]
+  simp only [os_net_access_os_net_ops_shape_p_typed, W hx, w0, w1, w2, w3, w4, w12, w16, Bool.or_eq_true,
+      decide_eq_true_eq, Int.reduceEq, dite_false, dite_true]
 
 theorem ops2_iff {x : Int} (hx : inFix61 x) :
     os_net_access_os_net_ops_shape_p_typed 2 x = true <-> x = 16 := by
-  simp only [os_net_access_os_net_ops_shape_p_typed, W hx, w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w12,
-      w13, w16, w18, w19, w24, w31, w32, w39, w48, w51, w52, w56, w63, w64, w88, w99, w100, w113, w127, w128,
-      w129, w168, w169, w172, w175, w192, w193, w196, w198, w200, w203, w206, w224, w254, w255, w256, w301,
-      w302, w303, w307, w308, w512, w596, w3512, w3778, w4096, w8192, w8193, w8194, w16383, w64512, w64768,
-      w64800, w65023, w65435, w65535, w65536, wmax, decide_eq_true_eq,
-    Int.reduceEq, dite_false, dite_true]
+  simp only [os_net_access_os_net_ops_shape_p_typed, W hx, w0, w1, w2, w3, w4, w12, w16, decide_eq_true_eq,
+      Int.reduceEq, dite_false, dite_true]
 
 theorem cap_scheme_iff {cs t : Int} (hcs : inFix61 cs) (ht : inFix61 t) :
     os_net_access_os_net_cap_scheme_tls_p_typed cs t = true <->
       (1 <= cs /\ cs <= 63 /\ 0 <= t /\ t <= 3 /\ (t = 0 -> aFxAndInt cs 7 = 0) /\ (Ne t 0 -> aFxAndInt cs 56
           = 0)) := by
-  simp only [os_net_access_os_net_cap_scheme_tls_p_typed, dite_false_iff, dite_bool_iff, mask_iff ht fix3,
-    W hcs, W ht, W_and, w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w12, w13, w16, w18, w19, w24, w31, w32,
-        w39, w48, w51, w52, w56, w63, w64, w88, w99, w100, w113, w127, w128, w129, w168, w169, w172, w175,
-        w192, w193, w196, w198, w200, w203, w206, w224, w254, w255, w256, w301, w302, w303, w307, w308, w512,
-        w596, w3512, w3778, w4096, w8192, w8193, w8194, w16383, w64512, w64768, w64800, w65023, w65435,
-        w65535, w65536, wmax, decide_eq_true_eq]
+  simp only [os_net_access_os_net_cap_scheme_tls_p_typed, dite_false_iff, dite_bool_iff, mask_iff ht fix3, W hcs, W ht,
+      W_and, w0, w1, w3, w7, w56, w63, decide_eq_true_eq]
   omega
 
 theorem scheme_ok_iff {rs cs t : Int} (hrs : inFix61 rs) (hcs : inFix61 cs) (ht : inFix61 t) :
@@ -351,49 +290,33 @@ theorem scheme_ok_iff {rs cs t : Int} (hrs : inFix61 rs) (hcs : inFix61 cs) (ht 
        (1 <= cs /\ cs <= 63 /\ 0 <= t /\ t <= 3 /\ (t = 0 -> aFxAndInt cs 7 = 0) /\ (Ne t 0 -> aFxAndInt cs 56
            = 0)) /\
        aFxAndInt cs rs = rs) := by
-  simp only [os_net_access_os_net_scheme_tls_ok_typed, dite_false_iff, bit32_iff hrs, cap_scheme_iff hcs ht,
-    W hrs, W_and, decide_eq_true_eq]
+  simp only [os_net_access_os_net_scheme_tls_ok_typed, dite_false_iff, bit32_iff hrs, cap_scheme_iff hcs ht, W hrs,
+      W_and, decide_eq_true_eq]
 
 theorem port_iff {a b p : Int} (ha : inFix61 a) (hb : inFix61 b) (hp : inFix61 p) :
     os_net_access_os_net_port_ok_typed a b p = true <-> (1 <= a /\ a <= p /\ p <= b /\ b <= 65535) := by
-  simp only [os_net_access_os_net_port_ok_typed, W ha, W hb, W hp, w0, w1, w2, w3, w4, w5, w6, w7, w8, w9,
-      w10, w12, w13, w16, w18, w19, w24, w31, w32, w39, w48, w51, w52, w56, w63, w64, w88, w99, w100, w113,
-      w127, w128, w129, w168, w169, w172, w175, w192, w193, w196, w198, w200, w203, w206, w224, w254, w255,
-      w256, w301, w302, w303, w307, w308, w512, w596, w3512, w3778, w4096, w8192, w8193, w8194, w16383,
-      w64512, w64768, w64800, w65023, w65435, w65535, w65536, wmax, Bool.and_eq_true, decide_eq_true_eq]
+  simp only [os_net_access_os_net_port_ok_typed, W ha, W hb, W hp, w1, w65535, Bool.and_eq_true, decide_eq_true_eq]
   omega
 
 theorem zs_eq {z : Int} (hz : inFix61 z) :
     os_net_access_os_net_zone_sink_typed z = (if z = 1 then 8 else if z = 2 then 16 else if z = 3 then 16 else
         0) := by
-  simp only [os_net_access_os_net_zone_sink_typed, dite_eq_ite]
-  simp only [W hz, w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w12, w13, w16, w18, w19, w24, w31, w32, w39,
-      w48, w51, w52, w56, w63, w64, w88, w99, w100, w113, w127, w128, w129, w168, w169, w172, w175, w192,
-      w193, w196, w198, w200, w203, w206, w224, w254, w255, w256, w301, w302, w303, w307, w308, w512, w596,
-      w3512, w3778, w4096, w8192, w8193, w8194, w16383, w64512, w64768, w64800, w65023, w65435, w65535,
-      w65536, wmax]
+  simp only [os_net_access_os_net_zone_sink_typed, dite_eq_ite]; simp only [W hz, w0, w1, w2, w3, w8, w16]
 
 theorem zb_eq {z : Int} (hz : inFix61 z) :
     os_net_access_os_net_zone_bit_typed z = (if z = 1 then 1 else if z = 2 then 2 else if z = 3 then 4 else 0)
         := by
-  simp only [os_net_access_os_net_zone_bit_typed, dite_eq_ite]
-  simp only [W hz, w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w12, w13, w16, w18, w19, w24, w31, w32, w39,
-      w48, w51, w52, w56, w63, w64, w88, w99, w100, w113, w127, w128, w129, w168, w169, w172, w175, w192,
-      w193, w196, w198, w200, w203, w206, w224, w254, w255, w256, w301, w302, w303, w307, w308, w512, w596,
-      w3512, w3778, w4096, w8192, w8193, w8194, w16383, w64512, w64768, w64800, w65023, w65435, w65535,
-      w65536, wmax]
+  simp only [os_net_access_os_net_zone_bit_typed, dite_eq_ite]; simp only [W hz, w0, w1, w2, w3, w4]
 
 theorem zs_fix (z : Int) : inFix61 (os_net_access_os_net_zone_sink_typed z) := by
-  unfold os_net_access_os_net_zone_sink_typed inFix61
-  split
+  unfold os_net_access_os_net_zone_sink_typed inFix61; split
   . omega
   . split
     . omega
     . split <;> omega
 
 theorem zb_fix (z : Int) : inFix61 (os_net_access_os_net_zone_bit_typed z) := by
-  unfold os_net_access_os_net_zone_bit_typed inFix61
-  split
+  unfold os_net_access_os_net_zone_bit_typed inFix61; split
   . omega
   . split
     . omega
@@ -411,13 +334,9 @@ theorem prov_iff {h f s r : Int} (hh : inFix61 h) (hf : inFix61 f) (hs : inFix61
     os_net_access_os_net_prov_ok_typed h f s r = true <->
       (0 <= h /\ h <= 2 /\ 0 <= f /\ f <= 1 /\ 0 <= s /\ s <= 63 /\ (r = 8 \/ r = 16) /\ (h = 2 -> r = 8) /\
        aFxAndInt s r = r) := by
-  simp only [os_net_access_os_net_prov_ok_typed, dite_false_iff, mask_iff hh fix4, mask_iff hf fix4,
-    mask_iff hs fix63, W hh, W hf, W hs, W hr, W_and, w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w12, w13,
-        w16, w18, w19, w24, w31, w32, w39, w48, w51, w52, w56, w63, w64, w88, w99, w100, w113, w127, w128,
-        w129, w168, w169, w172, w175, w192, w193, w196, w198, w200, w203, w206, w224, w254, w255, w256, w301,
-        w302, w303, w307, w308, w512, w596, w3512, w3778, w4096, w8192, w8193, w8194, w16383, w64512, w64768,
-        w64800, w65023, w65435, w65535, w65536, wmax, Bool.and_eq_true, Bool.or_eq_true,
-    Bool.not_eq_true', decide_eq_true_eq, Bool.and_eq_false_iff, decide_eq_false_iff_not]
+  simp only [os_net_access_os_net_prov_ok_typed, dite_false_iff, mask_iff hh fix4, mask_iff hf fix4, mask_iff hs fix63,
+      W hh, W hf, W hs, W hr, W_and, w0, w1, w2, w3, w8, w16, w63, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true',
+      decide_eq_true_eq, Bool.and_eq_false_iff, decide_eq_false_iff_not]
   omega
 
 theorem zone_ok_iff {z cz u lo : Int} (hz : inFix61 z) (hcz : inFix61 cz) (hu : inFix61 u) (hlo : inFix61 lo)
@@ -426,13 +345,9 @@ theorem zone_ok_iff {z cz u lo : Int} (hz : inFix61 z) (hcz : inFix61 cz) (hu : 
       (1 <= z /\ z <= 3 /\ 0 <= cz /\ cz <= 7 /\ (u = 0 \/ u = 1) /\ (lo = 0 \/ lo = 1) /\
        aFxAndInt cz (os_net_access_os_net_zone_bit_typed z) = os_net_access_os_net_zone_bit_typed z /\
        (z = 1 -> lo = 1 /\ u = 0) /\ (z = 2 -> u = 0)) := by
-  simp only [os_net_access_os_net_zone_ok_typed, dite_false_iff, mask_iff hcz fix7, flag_iff hu, flag_iff hlo,
-    W hz, W hcz, W hu, W hlo, W_and, W_zb, w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w12, w13, w16, w18,
-        w19, w24, w31, w32, w39, w48, w51, w52, w56, w63, w64, w88, w99, w100, w113, w127, w128, w129, w168,
-        w169, w172, w175, w192, w193, w196, w198, w200, w203, w206, w224, w254, w255, w256, w301, w302, w303,
-        w307, w308, w512, w596, w3512, w3778, w4096, w8192, w8193, w8194, w16383, w64512, w64768, w64800,
-        w65023, w65435, w65535, w65536, wmax, Bool.and_eq_true, Bool.or_eq_true,
-    Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not, <- Decidable.imp_iff_not_or, and_assoc]
+  simp only [os_net_access_os_net_zone_ok_typed, dite_false_iff, mask_iff hcz fix7, flag_iff hu, flag_iff hlo, W hz, W
+      hcz, W hu, W hlo, W_and, W_zb, w0, w1, w2, w3, w7, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true',
+      decide_eq_true_eq, decide_eq_false_iff_not, <- Decidable.imp_iff_not_or, and_assoc]
 
 theorem cap_live_nq_iff {ca aa cb lb co cd cg clg ne lne se lse n l : Int}
     (h1 : inFix61 ca) (h2 : inFix61 aa) (h3 : inFix61 cb) (h4 : inFix61 lb) (h5 : inFix61 co)
@@ -444,13 +359,9 @@ theorem cap_live_nq_iff {ca aa cb lb co cd cg clg ne lne se lse n l : Int}
        1 <= ne /\ ne <= 4503599627370495 /\ ne = lne /\ 1 <= se /\ se <= 4503599627370495 /\ se = lse /\
        0 <= n /\ n <= 4503599627370495 /\ 0 <= l /\ l <= 4503599627370495 /\ (l = 0 \/ (1 <= n /\ n <= l))) :=
            by
-  simp only [os_net_access_os_net_cap_live_nq_p_typed, dite_false_iff, valid_id_iff h3, valid_id_iff h5,
-    valid_id_iff h7, valid_id_iff h9, valid_id_iff h11, lease_iff h13 h14,
-    W h1, W h2, W h3, W h4, W h5, W h6, W h7, W h8, W h9, W h10, W h11, W h12, w0, w1, w2, w3, w4, w5, w6, w7,
-        w8, w9, w10, w12, w13, w16, w18, w19, w24, w31, w32, w39, w48, w51, w52, w56, w63, w64, w88, w99,
-        w100, w113, w127, w128, w129, w168, w169, w172, w175, w192, w193, w196, w198, w200, w203, w206, w224,
-        w254, w255, w256, w301, w302, w303, w307, w308, w512, w596, w3512, w3778, w4096, w8192, w8193, w8194,
-        w16383, w64512, w64768, w64800, w65023, w65435, w65535, w65536, wmax, and_assoc]
+  simp only [os_net_access_os_net_cap_live_nq_p_typed, dite_false_iff, valid_id_iff h3, valid_id_iff h5, valid_id_iff
+      h7, valid_id_iff h9, valid_id_iff h11, lease_iff h13 h14, W h1, W h2, W h3, W h4, W h5, W h6, W h7, W h8, W h9, W
+      h10, W h11, W h12, w0, w1, wmax, and_assoc]
 
 theorem cap_live_iff {ca aa cb lb co cd cg clg ne lne se lse n l q : Int}
     (h1 : inFix61 ca) (h2 : inFix61 aa) (h3 : inFix61 cb) (h4 : inFix61 lb) (h5 : inFix61 co)
@@ -462,12 +373,8 @@ theorem cap_live_iff {ca aa cb lb co cd cg clg ne lne se lse n l q : Int}
        1 <= ne /\ ne <= 4503599627370495 /\ ne = lne /\ 1 <= se /\ se <= 4503599627370495 /\ se = lse /\
        0 <= n /\ n <= 4503599627370495 /\ 0 <= l /\ l <= 4503599627370495 /\ (l = 0 \/ (1 <= n /\ n <= l)) /\
        q = 0) := by
-  simp only [os_net_access_os_net_cap_live_p_typed, Bool.and_eq_true,
-    cap_live_nq_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14, W h15, w0, w1, w2, w3, w4, w5, w6, w7, w8,
-        w9, w10, w12, w13, w16, w18, w19, w24, w31, w32, w39, w48, w51, w52, w56, w63, w64, w88, w99, w100,
-        w113, w127, w128, w129, w168, w169, w172, w175, w192, w193, w196, w198, w200, w203, w206, w224, w254,
-        w255, w256, w301, w302, w303, w307, w308, w512, w596, w3512, w3778, w4096, w8192, w8193, w8194,
-        w16383, w64512, w64768, w64800, w65023, w65435, w65535, w65536, wmax, decide_eq_true_eq, and_assoc]
+  simp only [os_net_access_os_net_cap_live_p_typed, Bool.and_eq_true, cap_live_nq_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11
+      h12 h13 h14, W h15, w0, w1, wmax, decide_eq_true_eq, and_assoc]
 
 theorem sub_eq {a b : Int} (ha : 0 <= a) (ha' : a <= 4503599627370495) (hb : 0 <= b) (hb' : b <=
     4503599627370495) :
@@ -481,40 +388,26 @@ theorem chunk_iff {c n m : Int} (hc : inFix61 c) (hn : inFix61 n) (hm : inFix61 
     os_net_access_os_net_chunk_admit_typed c n m = true <->
       (0 <= c /\ c <= 4503599627370495 /\ 0 <= m /\ m <= 4503599627370495 /\ c <= m /\ 1 <= n /\ n <= 65536 /\
        n <= m - c) := by
-  simp only [os_net_access_os_net_chunk_admit_typed, dite_false_iff, valid_ts_iff hc, valid_ts_iff hm,
-    W hc, W hn, W hm, w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w12, w13, w16, w18, w19, w24, w31, w32,
-        w39, w48, w51, w52, w56, w63, w64, w88, w99, w100, w113, w127, w128, w129, w168, w169, w172, w175,
-        w192, w193, w196, w198, w200, w203, w206, w224, w254, w255, w256, w301, w302, w303, w307, w308, w512,
-        w596, w3512, w3778, w4096, w8192, w8193, w8194, w16383, w64512, w64768, w64800, w65023, w65435,
-        w65535, w65536, wmax, decide_eq_true_eq, and_assoc]
+  simp only [os_net_access_os_net_chunk_admit_typed, dite_false_iff, valid_ts_iff hc, valid_ts_iff hm, W hc, W hn, W hm,
+      w0, w1, w65536, wmax, decide_eq_true_eq, and_assoc]
   constructor
-  . intro h
-    have hfs : inFix61 (m - c) := by unfold inFix61; omega
-    have g := h.2.2.2.2.2.2.2
-    rw [sub_eq h.2.2.1 h.2.2.2.1 h.1 h.2.1, W hfs] at g
-    omega
-  . intro h
-    have hfs : inFix61 (m - c) := by unfold inFix61; omega
-    rw [sub_eq h.2.2.1 h.2.2.2.1 h.1 h.2.1, W hfs]
-    omega
+  . intro h; have hfs : inFix61 (m - c) := by unfold inFix61; omega
+    have g := h.2.2.2.2.2.2.2; rw [sub_eq h.2.2.1 h.2.2.2.1 h.1 h.2.1, W hfs] at g; omega
+  . intro h; have hfs : inFix61 (m - c) := by unfold inFix61; omega
+    rw [sub_eq h.2.2.1 h.2.2.2.1 h.1 h.2.1, W hfs]; omega
 
 theorem quota_iff {c d m : Int} (hc : inFix61 c) (hd : inFix61 d) (hm : inFix61 m) :
     os_net_access_os_net_quota_admit_typed c d m = true <->
       (0 <= c /\ c <= 4503599627370495 /\ 0 <= d /\ d <= 4503599627370495 /\ 0 <= m /\ m <= 4503599627370495
           /\
        c <= m /\ d <= m - c) := by
-  simp only [os_net_access_os_net_quota_admit_typed, dite_false_iff, valid_ts_iff hc, valid_ts_iff hd,
-    valid_ts_iff hm, W hc, W hd, W hm, decide_eq_true_eq, and_assoc]
+  simp only [os_net_access_os_net_quota_admit_typed, dite_false_iff, valid_ts_iff hc, valid_ts_iff hd, valid_ts_iff hm,
+      W hc, W hd, W hm, decide_eq_true_eq, and_assoc]
   constructor
-  . intro h
-    have hfs : inFix61 (m - c) := by unfold inFix61; omega
-    have g := h.2.2.2.2.2.2.2
-    rw [sub_eq h.2.2.2.2.1 h.2.2.2.2.2.1 h.1 h.2.1, W hfs] at g
-    omega
-  . intro h
-    have hfs : inFix61 (m - c) := by unfold inFix61; omega
-    rw [sub_eq h.2.2.2.2.1 h.2.2.2.2.2.1 h.1 h.2.1, W hfs]
-    omega
+  . intro h; have hfs : inFix61 (m - c) := by unfold inFix61; omega
+    have g := h.2.2.2.2.2.2.2; rw [sub_eq h.2.2.2.2.1 h.2.2.2.2.2.1 h.1 h.2.1, W hfs] at g; omega
+  . intro h; have hfs : inFix61 (m - c) := by unfold inFix61; omega
+    rw [sub_eq h.2.2.2.2.1 h.2.2.2.2.2.1 h.1 h.2.1, W hfs]; omega
 
 theorem stream_iff {aa so sa sse lse sb lb sow cd sg cg sne lne sie lie up co n sl q : Int}
     (h1 : inFix61 aa) (h2 : inFix61 so) (h3 : inFix61 sa) (h4 : inFix61 sse) (h5 : inFix61 lse)
@@ -531,14 +424,10 @@ theorem stream_iff {aa so sa sse lse sb lb sow cd sg cg sne lne sie lie up co n 
        0 <= n /\ n <= 4503599627370495 /\ 0 <= sl /\ sl <= 4503599627370495 /\ (sl = 0 \/ (1 <= n /\ n <= sl))
            /\
        q = 0) := by
-  simp only [os_net_access_os_net_stream_live_p_typed, dite_false_iff, flag_iff h2, flag_iff h3,
-    valid_id_iff h4, valid_id_iff h6, valid_id_iff h8, valid_id_iff h10, valid_id_iff h12, valid_id_iff h14,
-    lease_iff h18 h19, W h1, W h2, W h3, W h4, W h5, W h6, W h7, W h8, W h9, W h10, W h11, W h12, W h13,
-    W h14, W h15, W h16, W h17, W h20, w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w12, w13, w16, w18, w19,
-        w24, w31, w32, w39, w48, w51, w52, w56, w63, w64, w88, w99, w100, w113, w127, w128, w129, w168, w169,
-        w172, w175, w192, w193, w196, w198, w200, w203, w206, w224, w254, w255, w256, w301, w302, w303, w307,
-        w308, w512, w596, w3512, w3778, w4096, w8192, w8193, w8194, w16383, w64512, w64768, w64800, w65023,
-        w65435, w65535, w65536, wmax, Bool.or_eq_true, decide_eq_true_eq, and_assoc]
+  simp only [os_net_access_os_net_stream_live_p_typed, dite_false_iff, flag_iff h2, flag_iff h3, valid_id_iff h4,
+      valid_id_iff h6, valid_id_iff h8, valid_id_iff h10, valid_id_iff h12, valid_id_iff h14, lease_iff h18 h19, W h1, W
+      h2, W h3, W h4, W h5, W h6, W h7, W h8, W h9, W h10, W h11, W h12, W h13, W h14, W h15, W h16, W h17, W h20, w0,
+      w1, wmax, Bool.or_eq_true, decide_eq_true_eq, and_assoc]
 
 theorem dite_true_iff {P : Prop} [Decidable P] {t : Bool} :
     ((if _h : P then true else t) = true) <-> (P \/ t = true) := by
@@ -546,11 +435,7 @@ theorem dite_true_iff {P : Prop} [Decidable P] {t : Bool} :
 
 theorem hop_iff {i d h : Int} (hi : inFix61 i) (hd : inFix61 d) (hh : inFix61 h) :
     os_net_access_os_net_hop_ok_typed i d h = true <-> ((i < d -> h = 31) /\ (Not (i < d) -> h = 0)) := by
-  simp only [os_net_access_os_net_hop_ok_typed, dite_bool_iff, W hi, W hd, W hh, w0, w1, w2, w3, w4, w5, w6,
-      w7, w8, w9, w10, w12, w13, w16, w18, w19, w24, w31, w32, w39, w48, w51, w52, w56, w63, w64, w88, w99,
-      w100, w113, w127, w128, w129, w168, w169, w172, w175, w192, w193, w196, w198, w200, w203, w206, w224,
-      w254, w255, w256, w301, w302, w303, w307, w308, w512, w596, w3512, w3778, w4096, w8192, w8193, w8194,
-      w16383, w64512, w64768, w64800, w65023, w65435, w65535, w65536, wmax, decide_eq_true_eq]
+  simp only [os_net_access_os_net_hop_ok_typed, dite_bool_iff, W hi, W hd, W hh, w0, w31, decide_eq_true_eq]
 
 -- ===========================================================================
 -- 3. Finite bit-mask facts (exhaustive over the small masks, kernel-checked by decide)
@@ -561,32 +446,24 @@ theorem flags2_cases {f : Int} (h0 : 0 <= f) (h7 : f <= 7) (h : aFxAndInt f 2 = 
   have e := nat_of h0
   have key : forall n : Nat, n < 8 -> aFxAndInt (n : Int) 2 = 0 -> n = 0 \/ n = 1 \/ n = 4 \/ n = 5 := by
       decide
-  have := key f.toNat (by omega) (by rw [e]; exact h)
-  omega
+  have := key f.toNat (by omega) (by rw [e]; exact h); omega
 
 theorem meta1_cases {m : Int} (h0 : 0 <= m) (h3 : m <= 3) (h : aFxAndInt m 1 = 1) : m = 1 \/ m = 3 := by
-  have e := nat_of h0
-  have key : forall n : Nat, n < 4 -> aFxAndInt (n : Int) 1 = 1 -> n = 1 \/ n = 3 := by decide
-  have := key m.toNat (by omega) (by rw [e]; exact h)
-  omega
+  have e := nat_of h0; have key : forall n : Nat, n < 4 -> aFxAndInt (n : Int) 1 = 1 -> n = 1 \/ n = 3 := by decide
+  have := key m.toNat (by omega) (by rw [e]; exact h); omega
 
 theorem pflags3_cases {f : Int} (h0 : 0 <= f) (h7 : f <= 7) (h : aFxAndInt f 3 = 0) : f = 0 \/ f = 4 := by
-  have e := nat_of h0
-  have key : forall n : Nat, n < 8 -> aFxAndInt (n : Int) 3 = 0 -> n = 0 \/ n = 4 := by decide
-  have := key f.toNat (by omega) (by rw [e]; exact h)
-  omega
+  have e := nat_of h0; have key : forall n : Nat, n < 8 -> aFxAndInt (n : Int) 3 = 0 -> n = 0 \/ n = 4 := by decide
+  have := key f.toNat (by omega) (by rw [e]; exact h); omega
 
 theorem fsflags3_cases {f : Int} (h0 : 0 <= f) (h7 : f <= 7) (h : aFxAndInt f 3 = 3) : f = 3 \/ f = 7 := by
-  have e := nat_of h0
-  have key : forall n : Nat, n < 8 -> aFxAndInt (n : Int) 3 = 3 -> n = 3 \/ n = 7 := by decide
-  have := key f.toNat (by omega) (by rw [e]; exact h)
-  omega
+  have e := nat_of h0; have key : forall n : Nat, n < 8 -> aFxAndInt (n : Int) 3 = 3 -> n = 3 \/ n = 7 := by decide
+  have := key f.toNat (by omega) (by rw [e]; exact h); omega
 
 theorem ops2_cases {o : Int} (h1 : 1 <= o) (h3 : o <= 3) (h : aFxAndInt o 2 = 2) : o = 2 \/ o = 3 := by
   have e := nat_of (by omega : 0 <= o)
   have key : forall n : Nat, n < 4 -> aFxAndInt (n : Int) 2 = 2 -> n = 2 \/ n = 3 := by decide
-  have := key o.toNat (by omega) (by rw [e]; exact h)
-  omega
+  have := key o.toNat (by omega) (by rw [e]; exact h); omega
 
 theorem scheme1_cases {cs : Int} (h1 : 1 <= cs) (h63 : cs <= 63) (h : aFxAndInt cs 1 = 1) :
     Ne (aFxAndInt cs 7) 0 /\ (aFxAndInt cs 56 = 0 -> cs = 1 \/ cs = 3 \/ cs = 5 \/ cs = 7) := by
@@ -594,8 +471,7 @@ theorem scheme1_cases {cs : Int} (h1 : 1 <= cs) (h63 : cs <= 63) (h : aFxAndInt 
   have key : forall n : Nat, n < 64 -> aFxAndInt (n : Int) 1 = 1 ->
       Ne (aFxAndInt (n : Int) 7) 0 /\ (aFxAndInt (n : Int) 56 = 0 -> n = 1 \/ n = 3 \/ n = 5 \/ n = 7) := by
           decide
-  have := key cs.toNat (by omega) (by rw [e]; exact h)
-  rw [e] at this
+  have := key cs.toNat (by omega) (by rw [e]; exact h); rw [e] at this
   exact And.intro this.1 (fun h' => by have := this.2 h'; omega)
 
 theorem plain_cases {cs : Int} (h1 : 1 <= cs) (h63 : cs <= 63) (h : aFxAndInt cs 7 = 0) :
@@ -608,11 +484,8 @@ theorem plain_cases {cs : Int} (h1 : 1 <= cs) (h63 : cs <= 63) (h : aFxAndInt cs
   have key3 : forall n : Nat, n < 64 -> aFxAndInt (n : Int) 7 = 0 -> Ne (aFxAndInt (n : Int) 2) 2 := by decide
   have key4 : forall n : Nat, n < 64 -> aFxAndInt (n : Int) 7 = 0 -> Ne (aFxAndInt (n : Int) 4) 4 := by decide
   have h' : aFxAndInt (cs.toNat : Int) 7 = 0 := by rw [e]; exact h
-  have k1 := key1 cs.toNat (by omega) (by omega) h'
-  have k2 := key2 cs.toNat (by omega) h'
-  have k3 := key3 cs.toNat (by omega) h'
-  have k4 := key4 cs.toNat (by omega) h'
-  rw [e] at k2 k3 k4
+  have k1 := key1 cs.toNat (by omega) (by omega) h'; have k2 := key2 cs.toNat (by omega) h'
+  have k3 := key3 cs.toNat (by omega) h'; have k4 := key4 cs.toNat (by omega) h'; rw [e] at k2 k3 k4
   exact And.intro (by omega) (And.intro k2 (And.intro k3 k4))
 
 theorem zones_ge2 {cz : Int} (h0 : 0 <= cz) (h7 : cz <= 7) (h : aFxAndInt cz 2 = 2 \/ aFxAndInt cz 4 = 4) :
@@ -620,8 +493,7 @@ theorem zones_ge2 {cz : Int} (h0 : 0 <= cz) (h7 : cz <= 7) (h : aFxAndInt cz 2 =
   have e := nat_of h0
   have key : forall n : Nat, n < 8 -> (aFxAndInt (n : Int) 2 = 2 \/ aFxAndInt (n : Int) 4 = 4) -> 2 <= n := by
       decide
-  have := key cz.toNat (by omega) (by rw [e]; exact h)
-  omega
+  have := key cz.toNat (by omega) (by rw [e]; exact h); omega
 
 theorem sinks16_cases {s : Int} (hs : s = 8 \/ s = 16 \/ s = 24) (h : aFxAndInt s 16 = 16) : s = 16 \/ s = 24
     := by
@@ -635,8 +507,7 @@ theorem sinks_shape_of {s : Int} (hs : s = 8 \/ s = 16 \/ s = 24) : 1 <= s /\ aF
 
 theorem zs16 {z : Int} (hz : inFix61 z) (h : os_net_access_os_net_zone_sink_typed z = 16) : z = 2 \/ z = 3 :=
     by
-  rw [zs_eq hz] at h
-  split at h
+  rw [zs_eq hz] at h; split at h
   . omega
   . split at h
     . omega
@@ -720,8 +591,8 @@ theorem livenqk_iff {cap_active anc_alive cap_boot live_boot cap_owner caller_do
       0 <= lease_exp /\
       lease_exp <= 4503599627370495 /\
       (lease_exp = 0 \/ 1 <= now_ms /\ now_ms <= lease_exp)) := by
-  exact cap_live_nq_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen
-      h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp
+  exact cap_live_nq_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen
+      h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp
 
 theorem livek_iff {cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep
     live_net_ep cap_slot_ep live_slot_ep now_ms lease_exp quarantined : Int}
@@ -757,8 +628,8 @@ theorem livek_iff {cap_active anc_alive cap_boot live_boot cap_owner caller_dom 
       lease_exp <= 4503599627370495 /\
       (lease_exp = 0 \/ 1 <= now_ms /\ now_ms <= lease_exp) /\
       quarantined = 0) := by
-  exact cap_live_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen
-      h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined
+  exact cap_live_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen
+      h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined
 
 theorem quotak_iff {cur delta limit : Int}
     (h_cur : inFix61 cur) (h_delta : inFix61 delta) (h_limit : inFix61 limit) :
@@ -832,9 +703,9 @@ theorem streamk_iff {anc_alive s_oneshot slot_active s_slot_ep live_slot_ep s_bo
       s_lease <= 4503599627370495 /\
       (s_lease = 0 \/ 1 <= now_ms /\ now_ms <= s_lease) /\
       quarantined = 0) := by
-  exact stream_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot
-      h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up
-      h_conn_open h_now_ms h_s_lease h_quarantined
+  exact stream_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner
+      h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms
+      h_s_lease h_quarantined
 
 theorem chain_iff {depth h0 h1 h2 h3 h4 h5 h6 h7 : Int}
     (h_depth : inFix61 depth) (h_h0 : inFix61 h0) (h_h1 : inFix61 h1) (h_h2 : inFix61 h2)
@@ -859,17 +730,12 @@ theorem chain_iff {depth h0 h1 h2 h3 h4 h5 h6 h7 : Int}
       (Not (6 < depth) -> h6 = 0) /\
       (7 < depth -> h7 = 31) /\
       (Not (7 < depth) -> h7 = 0)) := by
-  unfold os_net_access_os_net_chain_alive_typed
-  simp only [dite_false_iff, dite_true_iff]
-  simp only [dite_false_iff, hop_iff fix0 h_depth h_h0, hop_iff fix1 h_depth h_h1, hop_iff fix2 h_depth h_h2,
-      hop_iff fix3 h_depth h_h3, hop_iff fix4 h_depth h_h4, hop_iff fix5 h_depth h_h5, hop_iff fix6 h_depth
-      h_h6, hop_iff fix7 h_depth h_h7, W h_depth, w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w12, w13, w16,
-      w18, w19, w24, w31, w32, w39, w48, w51, w52, w56, w63, w64, w88, w99, w100, w113, w127, w128, w129,
-      w168, w169, w172, w175, w192, w193, w196, w198, w200, w203, w206, w224, w254, w255, w256, w301, w302,
-      w303, w307, w308, w512, w596, w3512, w3778, w4096, w8192, w8193, w8194, w16383, w64512, w64768, w64800,
-      w65023, w65435, w65535, w65536, wmax, Bool.or_eq_true, Bool.and_eq_true, Bool.not_eq_true',
-      decide_eq_true_eq, decide_eq_false_iff_not, W_and, W_zs, W_zb, and_assoc, true_or, or_true, and_true,
-      true_and, implies_true, Int.reduceEq, not_false_eq_true, imp_false, and_false, or_false, false_or,
+  unfold os_net_access_os_net_chain_alive_typed; simp only [dite_false_iff, dite_true_iff]
+  simp only [dite_false_iff, hop_iff fix0 h_depth h_h0, hop_iff fix1 h_depth h_h1, hop_iff fix2 h_depth h_h2, hop_iff
+      fix3 h_depth h_h3, hop_iff fix4 h_depth h_h4, hop_iff fix5 h_depth h_h5, hop_iff fix6 h_depth h_h6, hop_iff fix7
+      h_depth h_h7, W h_depth, w0, w1, w2, w3, w4, w5, w6, w7, w8, w31, Bool.or_eq_true, Bool.and_eq_true,
+      Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not, W_and, W_zs, W_zb, and_assoc, true_or, or_true,
+      and_true, true_and, implies_true, Int.reduceEq, not_false_eq_true, imp_false, and_false, or_false, false_or,
       false_and]
 
 theorem pair_iff {fs_cap_kind fs_cap_flags fs_cid_pinned fs_req_sink net_req_sink req_scheme obj_size
@@ -898,18 +764,13 @@ theorem pair_iff {fs_cap_kind fs_cap_flags fs_cid_pinned fs_req_sink net_req_sin
       (flow_method = 1 \/ flow_method = 2) /\
       path_match = 1 /\
       max_redirects = 0) := by
-  unfold os_net_access_os_net_flow_pair_ok_typed
-  simp only [dite_false_iff, dite_true_iff]
-  simp only [dite_false_iff, mask_iff h_fs_cap_flags fix7, valid_ts_iff h_obj_size, valid_ts_iff
-      h_max_req_bytes, W h_fs_cap_kind, W h_fs_cap_flags, W h_fs_cid_pinned, W h_fs_req_sink, W
-      h_net_req_sink, W h_req_scheme, W h_obj_size, W h_max_req_bytes, W h_flow_method, W h_path_match, W
-      h_max_redirects, w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w12, w13, w16, w18, w19, w24, w31, w32,
-      w39, w48, w51, w52, w56, w63, w64, w88, w99, w100, w113, w127, w128, w129, w168, w169, w172, w175, w192,
-      w193, w196, w198, w200, w203, w206, w224, w254, w255, w256, w301, w302, w303, w307, w308, w512, w596,
-      w3512, w3778, w4096, w8192, w8193, w8194, w16383, w64512, w64768, w64800, w65023, w65435, w65535,
-      w65536, wmax, Bool.or_eq_true, Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq,
-      decide_eq_false_iff_not, W_and, W_zs, W_zb, and_assoc, true_or, or_true, and_true, true_and,
-      implies_true, Int.reduceEq, not_false_eq_true, imp_false, and_false, or_false, false_or, false_and]
+  unfold os_net_access_os_net_flow_pair_ok_typed; simp only [dite_false_iff, dite_true_iff]
+  simp only [dite_false_iff, mask_iff h_fs_cap_flags fix7, valid_ts_iff h_obj_size, valid_ts_iff h_max_req_bytes, W
+      h_fs_cap_kind, W h_fs_cap_flags, W h_fs_cid_pinned, W h_fs_req_sink, W h_net_req_sink, W h_req_scheme, W
+      h_obj_size, W h_max_req_bytes, W h_flow_method, W h_path_match, W h_max_redirects, w0, w1, w2, w3, w7, w16, wmax,
+      Bool.or_eq_true, Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not, W_and, W_zs,
+      W_zb, and_assoc, true_or, or_true, and_true, true_and, implies_true, Int.reduceEq, not_false_eq_true, imp_false,
+      and_false, or_false, false_or, false_and]
 
 theorem resolve_iff {cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen
     cap_net_ep live_net_ep cap_slot_ep live_slot_ep now_ms lease_exp quarantined dom_untrusted dom_hwm
@@ -1001,26 +862,21 @@ theorem resolve_iff {cap_active anc_alive cap_boot live_boot cap_owner caller_do
       conn_room >= 1 /\
       0 <= conn_room /\
       conn_room <= 4503599627370495) := by
-  unfold os_net_access_os_net_resolve_allowed_core_typed
-  simp only [dite_false_iff, dite_true_iff]
-  simp only [dite_false_iff, dite_true_iff, cap_live_iff h_cap_active h_anc_alive h_cap_boot h_live_boot
-      h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep
-      h_now_ms h_lease_exp h_quarantined, flag_iff h_dom_untrusted, flag_iff h_needs_query, mask_iff h_dom_hwm
-      fix4, mask_iff h_dom_fhwm fix4, mask_iff h_dom_sinks fix63, ops0_iff h_cap_ops, mask_iff h_cap_flags
-      fix7, sinks_iff h_cap_sinks, scheme_ok_iff h_req_scheme h_cap_schemes h_cap_tls, port_iff h_cap_pmin
-      h_cap_pmax h_req_port, flag_iff h_host_ip, prov_iff h_dom_hwm h_dom_fhwm h_dom_sinks fix16, valid_ts_iff
-      h_conn_room, W h_cap_active, W h_anc_alive, W h_cap_boot, W h_live_boot, W h_cap_owner, W h_caller_dom,
-      W h_cap_gen, W h_caller_gen, W h_cap_net_ep, W h_live_net_ep, W h_cap_slot_ep, W h_live_slot_ep, W
-      h_now_ms, W h_lease_exp, W h_quarantined, W h_dom_untrusted, W h_dom_hwm, W h_dom_fhwm, W h_dom_sinks, W
-      h_cap_kind, W h_cap_ops, W h_cap_flags, W h_cap_sinks, W h_cap_schemes, W h_cap_tls, W h_cap_pmin, W
-      h_cap_pmax, W h_req_op, W h_req_scheme, W h_req_port, W h_host_match, W h_host_ip, W h_needs_query, W
-      h_conn_room, w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w12, w13, w16, w18, w19, w24, w31, w32, w39,
-      w48, w51, w52, w56, w63, w64, w88, w99, w100, w113, w127, w128, w129, w168, w169, w172, w175, w192,
-      w193, w196, w198, w200, w203, w206, w224, w254, w255, w256, w301, w302, w303, w307, w308, w512, w596,
-      w3512, w3778, w4096, w8192, w8193, w8194, w16383, w64512, w64768, w64800, w65023, w65435, w65535,
-      w65536, wmax, Bool.or_eq_true, Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq,
-      decide_eq_false_iff_not, W_and, W_zs, W_zb, and_assoc, true_or, or_true, and_true, true_and,
-      implies_true, Int.reduceEq, not_false_eq_true, imp_false, and_false, or_false, false_or, false_and]
+  unfold os_net_access_os_net_resolve_allowed_core_typed; simp only [dite_false_iff, dite_true_iff]
+  simp only [dite_false_iff, dite_true_iff, cap_live_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner
+      h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp
+      h_quarantined, flag_iff h_dom_untrusted, flag_iff h_needs_query, mask_iff h_dom_hwm fix4, mask_iff h_dom_fhwm
+      fix4, mask_iff h_dom_sinks fix63, ops0_iff h_cap_ops, mask_iff h_cap_flags fix7, sinks_iff h_cap_sinks,
+      scheme_ok_iff h_req_scheme h_cap_schemes h_cap_tls, port_iff h_cap_pmin h_cap_pmax h_req_port, flag_iff h_host_ip,
+      prov_iff h_dom_hwm h_dom_fhwm h_dom_sinks fix16, valid_ts_iff h_conn_room, W h_cap_active, W h_anc_alive, W
+      h_cap_boot, W h_live_boot, W h_cap_owner, W h_caller_dom, W h_cap_gen, W h_caller_gen, W h_cap_net_ep, W
+      h_live_net_ep, W h_cap_slot_ep, W h_live_slot_ep, W h_now_ms, W h_lease_exp, W h_quarantined, W h_dom_untrusted, W
+      h_dom_hwm, W h_dom_fhwm, W h_dom_sinks, W h_cap_kind, W h_cap_ops, W h_cap_flags, W h_cap_sinks, W h_cap_schemes,
+      W h_cap_tls, W h_cap_pmin, W h_cap_pmax, W h_req_op, W h_req_scheme, W h_req_port, W h_host_match, W h_host_ip, W
+      h_needs_query, W h_conn_room, w0, w1, w2, w3, w4, w7, w8, w16, w24, w32, w56, w63, w65535, wmax, Bool.or_eq_true,
+      Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not, W_and, W_zs, W_zb, and_assoc,
+      true_or, or_true, and_true, true_and, implies_true, Int.reduceEq, not_false_eq_true, imp_false, and_false,
+      or_false, false_or, false_and]
 
 theorem dial_iff {cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep
     live_net_ep cap_slot_ep live_slot_ep now_ms lease_exp quarantined dom_untrusted dom_hwm dom_fhwm dom_sinks
@@ -1127,26 +983,21 @@ theorem dial_iff {cap_active anc_alive cap_boot live_boot cap_owner caller_dom c
       conn_room >= 1 /\
       0 <= conn_room /\
       conn_room <= 4503599627370495) := by
-  unfold os_net_access_os_net_dial_allowed_core_typed
-  simp only [dite_false_iff, dite_true_iff]
-  simp only [dite_false_iff, cap_live_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner
-      h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms
-      h_lease_exp h_quarantined, flag_iff h_dom_untrusted, ops0_iff h_cap_ops, mask_iff h_cap_flags fix7,
-      sinks_iff h_cap_sinks, scheme_ok_iff h_req_scheme h_cap_schemes h_cap_tls, port_iff h_cap_pmin
-      h_cap_pmax h_req_port, flag_iff h_host_ip, zone_ok_iff h_req_zone h_cap_zones h_dom_untrusted h_lo_dev,
-      prov_iff h_dom_hwm h_dom_fhwm h_dom_sinks (zs_fix _), valid_ts_iff h_conn_room, W h_cap_active, W
-      h_anc_alive, W h_cap_boot, W h_live_boot, W h_cap_owner, W h_caller_dom, W h_cap_gen, W h_caller_gen, W
-      h_cap_net_ep, W h_live_net_ep, W h_cap_slot_ep, W h_live_slot_ep, W h_now_ms, W h_lease_exp, W
-      h_quarantined, W h_dom_untrusted, W h_dom_hwm, W h_dom_fhwm, W h_dom_sinks, W h_cap_kind, W h_cap_ops, W
-      h_cap_flags, W h_cap_sinks, W h_cap_zones, W h_cap_schemes, W h_cap_tls, W h_cap_pmin, W h_cap_pmax, W
-      h_req_op, W h_req_scheme, W h_req_port, W h_req_zone, W h_host_match, W h_host_ip, W h_lo_dev, W
-      h_conn_room, w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w12, w13, w16, w18, w19, w24, w31, w32, w39,
-      w48, w51, w52, w56, w63, w64, w88, w99, w100, w113, w127, w128, w129, w168, w169, w172, w175, w192,
-      w193, w196, w198, w200, w203, w206, w224, w254, w255, w256, w301, w302, w303, w307, w308, w512, w596,
-      w3512, w3778, w4096, w8192, w8193, w8194, w16383, w64512, w64768, w64800, w65023, w65435, w65535,
-      w65536, wmax, Bool.or_eq_true, Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq,
-      decide_eq_false_iff_not, W_and, W_zs, W_zb, and_assoc, true_or, or_true, and_true, true_and,
-      implies_true, Int.reduceEq, not_false_eq_true, imp_false, and_false, or_false, false_or, false_and]
+  unfold os_net_access_os_net_dial_allowed_core_typed; simp only [dite_false_iff, dite_true_iff]
+  simp only [dite_false_iff, cap_live_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom
+      h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined,
+      flag_iff h_dom_untrusted, ops0_iff h_cap_ops, mask_iff h_cap_flags fix7, sinks_iff h_cap_sinks, scheme_ok_iff
+      h_req_scheme h_cap_schemes h_cap_tls, port_iff h_cap_pmin h_cap_pmax h_req_port, flag_iff h_host_ip, zone_ok_iff
+      h_req_zone h_cap_zones h_dom_untrusted h_lo_dev, prov_iff h_dom_hwm h_dom_fhwm h_dom_sinks (zs_fix _),
+      valid_ts_iff h_conn_room, W h_cap_active, W h_anc_alive, W h_cap_boot, W h_live_boot, W h_cap_owner, W
+      h_caller_dom, W h_cap_gen, W h_caller_gen, W h_cap_net_ep, W h_live_net_ep, W h_cap_slot_ep, W h_live_slot_ep, W
+      h_now_ms, W h_lease_exp, W h_quarantined, W h_dom_untrusted, W h_dom_hwm, W h_dom_fhwm, W h_dom_sinks, W
+      h_cap_kind, W h_cap_ops, W h_cap_flags, W h_cap_sinks, W h_cap_zones, W h_cap_schemes, W h_cap_tls, W h_cap_pmin,
+      W h_cap_pmax, W h_req_op, W h_req_scheme, W h_req_port, W h_req_zone, W h_host_match, W h_host_ip, W h_lo_dev, W
+      h_conn_room, w0, w1, w2, w3, w4, w7, w8, w16, w24, w32, w56, w63, w65535, wmax, Bool.or_eq_true, Bool.and_eq_true,
+      Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not, W_and, W_zs, W_zb, and_assoc, true_or, or_true,
+      and_true, true_and, implies_true, Int.reduceEq, not_false_eq_true, imp_false, and_false, or_false, false_or,
+      false_and]
 
 theorem flow_iff {cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep
     live_net_ep cap_slot_ep live_slot_ep now_ms lease_exp quarantined dom_untrusted dom_hwm dom_fhwm dom_sinks
@@ -1274,22 +1125,17 @@ theorem flow_iff {cap_active anc_alive cap_boot live_boot cap_owner caller_dom c
       (flow_method = 1 \/ flow_method = 2) /\
       path_match = 1 /\
       max_redirects = 0) := by
-  unfold os_net_access_os_net_flow_allowed_core_typed
-  simp only [dite_false_iff, dite_true_iff]
-  simp only [dite_false_iff, dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom
-      h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp
-      h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags
-      h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax fix2 h_req_scheme h_req_port
-      h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room, pair_iff h_fs_cap_kind h_fs_cap_flags
-      h_fs_cid_pinned h_fs_req_sink (zs_fix _) h_req_scheme h_obj_size h_max_req_bytes h_flow_method
-      h_path_match h_max_redirects, Int.reduceEq, or_true, true_or, true_and, and_true, w0, w1, w2, w3, w4,
-      w5, w6, w7, w8, w9, w10, w12, w13, w16, w18, w19, w24, w31, w32, w39, w48, w51, w52, w56, w63, w64, w88,
-      w99, w100, w113, w127, w128, w129, w168, w169, w172, w175, w192, w193, w196, w198, w200, w203, w206,
-      w224, w254, w255, w256, w301, w302, w303, w307, w308, w512, w596, w3512, w3778, w4096, w8192, w8193,
-      w8194, w16383, w64512, w64768, w64800, w65023, w65435, w65535, w65536, wmax, Bool.or_eq_true,
-      Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not, W_and, W_zs, W_zb,
-      and_assoc, true_or, or_true, and_true, true_and, implies_true, Int.reduceEq, not_false_eq_true,
-      imp_false, and_false, or_false, false_or, false_and]
+  unfold os_net_access_os_net_flow_allowed_core_typed; simp only [dite_false_iff, dite_true_iff]
+  simp only [dite_false_iff, dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen
+      h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined
+      h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones
+      h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax fix2 h_req_scheme h_req_port h_req_zone h_host_match h_host_ip
+      h_lo_dev h_conn_room, pair_iff h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink (zs_fix _) h_req_scheme
+      h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects, Int.reduceEq, or_true, true_or, true_and,
+      and_true, w0, w1, w2, w3, w4, w7, w8, w16, w24, w32, w56, w63, w65535, wmax, Bool.or_eq_true, Bool.and_eq_true,
+      Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not, W_and, W_zs, W_zb, and_assoc, true_or, or_true,
+      and_true, true_and, implies_true, Int.reduceEq, not_false_eq_true, imp_false, and_false, or_false, false_or,
+      false_and]
 
 theorem session_iff {cap_tls req_scheme kex_policy tls_ver chain_ok san_ok pin_ok kex_hybrid alpn_ok resumed :
     Int}
@@ -1315,19 +1161,14 @@ theorem session_iff {cap_tls req_scheme kex_policy tls_ver chain_ok san_ok pin_o
       (Not (cap_tls = 0) -> req_scheme < 8 /\ tls_ver = 13 /\ resumed = 0 /\ alpn_ok = 1 /\ (kex_policy = 0 \/
           kex_hybrid = 1) /\ (cap_tls = 1 -> chain_ok = 1 /\ san_ok = 1) /\ (Not (cap_tls = 1) -> (cap_tls = 2
           -> chain_ok = 1 /\ san_ok = 1 /\ pin_ok = 1) /\ (Not (cap_tls = 2) -> pin_ok = 1)))) := by
-  unfold os_net_access_os_net_session_ok_typed
-  simp only [dite_false_iff, dite_true_iff]
-  simp only [dite_false_iff, dite_bool_iff, mask_iff h_cap_tls fix3, bit32_iff h_req_scheme, flag_iff
-      h_kex_policy, flag_iff h_chain_ok, flag_iff h_san_ok, flag_iff h_pin_ok, flag_iff h_kex_hybrid, flag_iff
-      h_alpn_ok, flag_iff h_resumed, W h_cap_tls, W h_req_scheme, W h_kex_policy, W h_tls_ver, W h_chain_ok, W
-      h_san_ok, W h_pin_ok, W h_kex_hybrid, W h_alpn_ok, W h_resumed, w0, w1, w2, w3, w4, w5, w6, w7, w8, w9,
-      w10, w12, w13, w16, w18, w19, w24, w31, w32, w39, w48, w51, w52, w56, w63, w64, w88, w99, w100, w113,
-      w127, w128, w129, w168, w169, w172, w175, w192, w193, w196, w198, w200, w203, w206, w224, w254, w255,
-      w256, w301, w302, w303, w307, w308, w512, w596, w3512, w3778, w4096, w8192, w8193, w8194, w16383,
-      w64512, w64768, w64800, w65023, w65435, w65535, w65536, wmax, Bool.or_eq_true, Bool.and_eq_true,
-      Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not, W_and, W_zs, W_zb, and_assoc, true_or,
-      or_true, and_true, true_and, implies_true, Int.reduceEq, not_false_eq_true, imp_false, and_false,
-      or_false, false_or, false_and]
+  unfold os_net_access_os_net_session_ok_typed; simp only [dite_false_iff, dite_true_iff]
+  simp only [dite_false_iff, dite_bool_iff, mask_iff h_cap_tls fix3, bit32_iff h_req_scheme, flag_iff h_kex_policy,
+      flag_iff h_chain_ok, flag_iff h_san_ok, flag_iff h_pin_ok, flag_iff h_kex_hybrid, flag_iff h_alpn_ok, flag_iff
+      h_resumed, W h_cap_tls, W h_req_scheme, W h_kex_policy, W h_tls_ver, W h_chain_ok, W h_san_ok, W h_pin_ok, W
+      h_kex_hybrid, W h_alpn_ok, W h_resumed, w0, w1, w2, w3, w4, w8, w13, w16, w32, Bool.or_eq_true, Bool.and_eq_true,
+      Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not, W_and, W_zs, W_zb, and_assoc, true_or, or_true,
+      and_true, true_and, implies_true, Int.reduceEq, not_false_eq_true, imp_false, and_false, or_false, false_or,
+      false_and]
 
 theorem tx_iff {anc_alive s_oneshot slot_active s_slot_ep live_slot_ep s_boot live_boot s_owner caller_dom
     s_gen caller_gen s_net_ep live_net_ep s_ifc_ep live_ifc_ep ifc_up conn_open now_ms s_lease quarantined
@@ -1396,19 +1237,14 @@ theorem tx_iff {anc_alive s_oneshot slot_active s_slot_ep live_slot_ep s_boot li
       1 <= chunk_len /\
       chunk_len <= 65536 /\
       chunk_len <= max_bytes - bytes_sent) := by
-  unfold os_net_access_os_net_tx_chunk_ok_typed
-  simp only [dite_false_iff, dite_true_iff]
-  simp only [dite_false_iff, stream_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep
-      h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep
-      h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined, prov_iff h_dom_hwm h_dom_fhwm
-      h_dom_sinks h_s_sink, chunk_iff h_bytes_sent h_chunk_len h_max_bytes, w0, w1, w2, w3, w4, w5, w6, w7,
-      w8, w9, w10, w12, w13, w16, w18, w19, w24, w31, w32, w39, w48, w51, w52, w56, w63, w64, w88, w99, w100,
-      w113, w127, w128, w129, w168, w169, w172, w175, w192, w193, w196, w198, w200, w203, w206, w224, w254,
-      w255, w256, w301, w302, w303, w307, w308, w512, w596, w3512, w3778, w4096, w8192, w8193, w8194, w16383,
-      w64512, w64768, w64800, w65023, w65435, w65535, w65536, wmax, Bool.or_eq_true, Bool.and_eq_true,
-      Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not, W_and, W_zs, W_zb, and_assoc, true_or,
-      or_true, and_true, true_and, implies_true, Int.reduceEq, not_false_eq_true, imp_false, and_false,
-      or_false, false_or, false_and]
+  unfold os_net_access_os_net_tx_chunk_ok_typed; simp only [dite_false_iff, dite_true_iff]
+  simp only [dite_false_iff, stream_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot
+      h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up
+      h_conn_open h_now_ms h_s_lease h_quarantined, prov_iff h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink, chunk_iff
+      h_bytes_sent h_chunk_len h_max_bytes, w0, w1, w2, w8, w16, w63, w65536, wmax, Bool.or_eq_true, Bool.and_eq_true,
+      Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not, W_and, W_zs, W_zb, and_assoc, true_or, or_true,
+      and_true, true_and, implies_true, Int.reduceEq, not_false_eq_true, imp_false, and_false, or_false, false_or,
+      false_and]
 
 theorem rx_iff {anc_alive s_oneshot slot_active s_slot_ep live_slot_ep s_boot live_boot s_owner caller_dom
     s_gen caller_gen s_net_ep live_net_ep s_ifc_ep live_ifc_ep ifc_up conn_open now_ms s_lease quarantined
@@ -1471,19 +1307,14 @@ theorem rx_iff {anc_alive s_oneshot slot_active s_slot_ep live_slot_ep s_boot li
       1 <= chunk_len /\
       chunk_len <= 65536 /\
       chunk_len <= max_bytes - bytes_recv) := by
-  unfold os_net_access_os_net_rx_chunk_ok_typed
-  simp only [dite_false_iff, dite_true_iff]
-  simp only [dite_false_iff, stream_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep
-      h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep
-      h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined, mask_iff h_in_cls fix3, mask_iff
-      h_in_sinks fix63, chunk_iff h_bytes_recv h_chunk_len h_max_bytes, w0, w1, w2, w3, w4, w5, w6, w7, w8,
-      w9, w10, w12, w13, w16, w18, w19, w24, w31, w32, w39, w48, w51, w52, w56, w63, w64, w88, w99, w100,
-      w113, w127, w128, w129, w168, w169, w172, w175, w192, w193, w196, w198, w200, w203, w206, w224, w254,
-      w255, w256, w301, w302, w303, w307, w308, w512, w596, w3512, w3778, w4096, w8192, w8193, w8194, w16383,
-      w64512, w64768, w64800, w65023, w65435, w65535, w65536, wmax, Bool.or_eq_true, Bool.and_eq_true,
-      Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not, W_and, W_zs, W_zb, and_assoc, true_or,
-      or_true, and_true, true_and, implies_true, Int.reduceEq, not_false_eq_true, imp_false, and_false,
-      or_false, false_or, false_and]
+  unfold os_net_access_os_net_rx_chunk_ok_typed; simp only [dite_false_iff, dite_true_iff]
+  simp only [dite_false_iff, stream_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot
+      h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up
+      h_conn_open h_now_ms h_s_lease h_quarantined, mask_iff h_in_cls fix3, mask_iff h_in_sinks fix63, chunk_iff
+      h_bytes_recv h_chunk_len h_max_bytes, w0, w1, w3, w63, w65536, wmax, Bool.or_eq_true, Bool.and_eq_true,
+      Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not, W_and, W_zs, W_zb, and_assoc, true_or, or_true,
+      and_true, true_and, implies_true, Int.reduceEq, not_false_eq_true, imp_false, and_false, or_false, false_or,
+      false_and]
 
 theorem listen_iff {cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep
     live_net_ep cap_slot_ep live_slot_ep now_ms lease_exp quarantined dom_untrusted cap_kind cap_ops cap_flags
@@ -1565,24 +1396,19 @@ theorem listen_iff {cap_active anc_alive cap_boot live_boot cap_owner caller_dom
       listen_room >= 1 /\
       0 <= listen_room /\
       listen_room <= 4503599627370495) := by
-  unfold os_net_access_os_net_listen_allowed_core_typed
-  simp only [dite_false_iff, dite_true_iff]
-  simp only [dite_false_iff, cap_live_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner
-      h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms
-      h_lease_exp h_quarantined, ops1_iff h_cap_ops, sinks_iff h_cap_sinks, scheme_ok_iff h_req_scheme
-      h_cap_schemes h_cap_tls, port_iff h_cap_pmin h_cap_pmax h_req_port, zone_ok_iff h_bind_zone h_cap_zones
-      fix0 h_lo_dev, valid_ts_iff h_listen_room, W h_cap_active, W h_anc_alive, W h_cap_boot, W h_live_boot, W
-      h_cap_owner, W h_caller_dom, W h_cap_gen, W h_caller_gen, W h_cap_net_ep, W h_live_net_ep, W
-      h_cap_slot_ep, W h_live_slot_ep, W h_now_ms, W h_lease_exp, W h_quarantined, W h_dom_untrusted, W
-      h_cap_kind, W h_cap_ops, W h_cap_flags, W h_cap_sinks, W h_cap_zones, W h_cap_schemes, W h_cap_tls, W
-      h_cap_pmin, W h_cap_pmax, W h_req_op, W h_req_scheme, W h_req_port, W h_bind_zone, W h_lo_dev, W
-      h_listen_room, w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w12, w13, w16, w18, w19, w24, w31, w32, w39,
-      w48, w51, w52, w56, w63, w64, w88, w99, w100, w113, w127, w128, w129, w168, w169, w172, w175, w192,
-      w193, w196, w198, w200, w203, w206, w224, w254, w255, w256, w301, w302, w303, w307, w308, w512, w596,
-      w3512, w3778, w4096, w8192, w8193, w8194, w16383, w64512, w64768, w64800, w65023, w65435, w65535,
-      w65536, wmax, Bool.or_eq_true, Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq,
-      decide_eq_false_iff_not, W_and, W_zs, W_zb, and_assoc, true_or, or_true, and_true, true_and,
-      implies_true, Int.reduceEq, not_false_eq_true, imp_false, and_false, or_false, false_or, false_and]
+  unfold os_net_access_os_net_listen_allowed_core_typed; simp only [dite_false_iff, dite_true_iff]
+  simp only [dite_false_iff, cap_live_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom
+      h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined,
+      ops1_iff h_cap_ops, sinks_iff h_cap_sinks, scheme_ok_iff h_req_scheme h_cap_schemes h_cap_tls, port_iff h_cap_pmin
+      h_cap_pmax h_req_port, zone_ok_iff h_bind_zone h_cap_zones fix0 h_lo_dev, valid_ts_iff h_listen_room, W
+      h_cap_active, W h_anc_alive, W h_cap_boot, W h_live_boot, W h_cap_owner, W h_caller_dom, W h_cap_gen, W
+      h_caller_gen, W h_cap_net_ep, W h_live_net_ep, W h_cap_slot_ep, W h_live_slot_ep, W h_now_ms, W h_lease_exp, W
+      h_quarantined, W h_dom_untrusted, W h_cap_kind, W h_cap_ops, W h_cap_flags, W h_cap_sinks, W h_cap_zones, W
+      h_cap_schemes, W h_cap_tls, W h_cap_pmin, W h_cap_pmax, W h_req_op, W h_req_scheme, W h_req_port, W h_bind_zone, W
+      h_lo_dev, W h_listen_room, w0, w1, w2, w3, w4, w7, w8, w12, w16, w24, w32, w56, w63, w65535, wmax,
+      Bool.or_eq_true, Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not, W_and, W_zs,
+      W_zb, and_assoc, true_or, or_true, and_true, true_and, implies_true, Int.reduceEq, not_false_eq_true, imp_false,
+      and_false, or_false, false_or, false_and]
 
 theorem accept_iff {cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep
     live_net_ep cap_slot_ep live_slot_ep now_ms lease_exp quarantined dom_untrusted cap_kind cap_ops cap_flags
@@ -1647,22 +1473,17 @@ theorem accept_iff {cap_active anc_alive cap_boot live_boot cap_owner caller_dom
       conn_room >= 1 /\
       0 <= conn_room /\
       conn_room <= 4503599627370495) := by
-  unfold os_net_access_os_net_accept_allowed_core_typed
-  simp only [dite_false_iff, dite_true_iff]
-  simp only [dite_false_iff, cap_live_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner
-      h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms
-      h_lease_exp h_quarantined, sinks_iff h_cap_sinks, zone_ok_iff h_peer_zone h_cap_zones fix0 h_lo_dev,
-      valid_ts_iff h_conn_room, W h_cap_active, W h_anc_alive, W h_cap_boot, W h_live_boot, W h_cap_owner, W
-      h_caller_dom, W h_cap_gen, W h_caller_gen, W h_cap_net_ep, W h_live_net_ep, W h_cap_slot_ep, W
-      h_live_slot_ep, W h_now_ms, W h_lease_exp, W h_quarantined, W h_dom_untrusted, W h_cap_kind, W
-      h_cap_ops, W h_cap_flags, W h_cap_sinks, W h_cap_zones, W h_lsn_open, W h_peer_zone, W h_lo_dev, W
-      h_conn_room, w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w12, w13, w16, w18, w19, w24, w31, w32, w39,
-      w48, w51, w52, w56, w63, w64, w88, w99, w100, w113, w127, w128, w129, w168, w169, w172, w175, w192,
-      w193, w196, w198, w200, w203, w206, w224, w254, w255, w256, w301, w302, w303, w307, w308, w512, w596,
-      w3512, w3778, w4096, w8192, w8193, w8194, w16383, w64512, w64768, w64800, w65023, w65435, w65535,
-      w65536, wmax, Bool.or_eq_true, Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq,
-      decide_eq_false_iff_not, W_and, W_zs, W_zb, and_assoc, true_or, or_true, and_true, true_and,
-      implies_true, Int.reduceEq, not_false_eq_true, imp_false, and_false, or_false, false_or, false_and]
+  unfold os_net_access_os_net_accept_allowed_core_typed; simp only [dite_false_iff, dite_true_iff]
+  simp only [dite_false_iff, cap_live_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom
+      h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined,
+      sinks_iff h_cap_sinks, zone_ok_iff h_peer_zone h_cap_zones fix0 h_lo_dev, valid_ts_iff h_conn_room, W
+      h_cap_active, W h_anc_alive, W h_cap_boot, W h_live_boot, W h_cap_owner, W h_caller_dom, W h_cap_gen, W
+      h_caller_gen, W h_cap_net_ep, W h_live_net_ep, W h_cap_slot_ep, W h_live_slot_ep, W h_now_ms, W h_lease_exp, W
+      h_quarantined, W h_dom_untrusted, W h_cap_kind, W h_cap_ops, W h_cap_flags, W h_cap_sinks, W h_cap_zones, W
+      h_lsn_open, W h_peer_zone, W h_lo_dev, W h_conn_room, w0, w1, w2, w3, w7, w8, w12, w16, w24, wmax,
+      Bool.or_eq_true, Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not, W_and, W_zs,
+      W_zb, and_assoc, true_or, or_true, and_true, true_and, implies_true, Int.reduceEq, not_false_eq_true, imp_false,
+      and_false, or_false, false_or, false_and]
 
 theorem derive_iff {p_active anc_alive p_boot live_boot p_owner caller_dom p_gen caller_gen p_net_ep
     live_net_ep p_slot_ep live_slot_ep now_ms p_lease quarantined target_untrusted target_net_ok target_slots
@@ -1797,28 +1618,22 @@ theorem derive_iff {p_active anc_alive p_boot live_boot p_owner caller_dom p_gen
       (c_host_exact = 0 \/ c_host_exact = 1) /\
       (target_untrusted = 0 \/ aFxAndInt c_flags 4 = 4 /\ c_meta = 0 /\ c_ops = 1 /\ c_zones = 4 /\ c_sinks =
           16 /\ p_tls >= 1 /\ c_host_exact = 1)) := by
-  unfold os_net_access_os_net_derive_allowed_core_typed
-  simp only [dite_false_iff, dite_true_iff]
-  simp only [dite_false_iff, cap_live_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom
-      h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease
-      h_quarantined, flag_iff h_target_untrusted, ops0_iff h_p_ops, ops0_iff h_c_ops, mask_iff h_p_meta fix3,
-      mask_iff h_c_meta fix3, mask_iff h_p_flags fix7, mask_iff h_c_flags fix7, sinks_iff h_p_sinks, sinks_iff
-      h_c_sinks, mask_iff h_p_zones fix7, cap_scheme_iff h_p_schemes h_p_tls, cap_scheme_iff h_c_schemes
-      h_p_tls, valid_ts_iff h_p_req, valid_ts_iff h_p_resp, valid_ts_iff h_c_lease, flag_iff h_c_host_exact, W
-      h_p_active, W h_anc_alive, W h_p_boot, W h_live_boot, W h_p_owner, W h_caller_dom, W h_p_gen, W
-      h_caller_gen, W h_p_net_ep, W h_live_net_ep, W h_p_slot_ep, W h_live_slot_ep, W h_now_ms, W h_p_lease, W
-      h_quarantined, W h_target_untrusted, W h_target_net_ok, W h_target_slots, W h_p_depth, W h_p_kind, W
-      h_p_ops, W h_c_ops, W h_p_sinks, W h_c_sinks, W h_p_zones, W h_c_zones, W h_p_schemes, W h_c_schemes, W
-      h_p_tls, W h_p_meta, W h_c_meta, W h_p_flags, W h_c_flags, W h_p_pmin, W h_p_pmax, W h_c_pmin, W
-      h_c_pmax, W h_p_conns, W h_c_conns, W h_p_redir, W h_c_redir, W h_p_req, W h_c_req, W h_p_resp, W
-      h_c_resp, W h_c_lease, W h_host_narrow_ok, W h_c_host_exact, w0, w1, w2, w3, w4, w5, w6, w7, w8, w9,
-      w10, w12, w13, w16, w18, w19, w24, w31, w32, w39, w48, w51, w52, w56, w63, w64, w88, w99, w100, w113,
-      w127, w128, w129, w168, w169, w172, w175, w192, w193, w196, w198, w200, w203, w206, w224, w254, w255,
-      w256, w301, w302, w303, w307, w308, w512, w596, w3512, w3778, w4096, w8192, w8193, w8194, w16383,
-      w64512, w64768, w64800, w65023, w65435, w65535, w65536, wmax, Bool.or_eq_true, Bool.and_eq_true,
-      Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not, W_and, W_zs, W_zb, and_assoc, true_or,
-      or_true, and_true, true_and, implies_true, Int.reduceEq, not_false_eq_true, imp_false, and_false,
-      or_false, false_or, false_and]
+  unfold os_net_access_os_net_derive_allowed_core_typed; simp only [dite_false_iff, dite_true_iff]
+  simp only [dite_false_iff, cap_live_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen
+      h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined, flag_iff
+      h_target_untrusted, ops0_iff h_p_ops, ops0_iff h_c_ops, mask_iff h_p_meta fix3, mask_iff h_c_meta fix3, mask_iff
+      h_p_flags fix7, mask_iff h_c_flags fix7, sinks_iff h_p_sinks, sinks_iff h_c_sinks, mask_iff h_p_zones fix7,
+      cap_scheme_iff h_p_schemes h_p_tls, cap_scheme_iff h_c_schemes h_p_tls, valid_ts_iff h_p_req, valid_ts_iff
+      h_p_resp, valid_ts_iff h_c_lease, flag_iff h_c_host_exact, W h_p_active, W h_anc_alive, W h_p_boot, W h_live_boot,
+      W h_p_owner, W h_caller_dom, W h_p_gen, W h_caller_gen, W h_p_net_ep, W h_live_net_ep, W h_p_slot_ep, W
+      h_live_slot_ep, W h_now_ms, W h_p_lease, W h_quarantined, W h_target_untrusted, W h_target_net_ok, W
+      h_target_slots, W h_p_depth, W h_p_kind, W h_p_ops, W h_c_ops, W h_p_sinks, W h_c_sinks, W h_p_zones, W h_c_zones,
+      W h_p_schemes, W h_c_schemes, W h_p_tls, W h_p_meta, W h_c_meta, W h_p_flags, W h_c_flags, W h_p_pmin, W h_p_pmax,
+      W h_c_pmin, W h_c_pmax, W h_p_conns, W h_c_conns, W h_p_redir, W h_c_redir, W h_p_req, W h_c_req, W h_p_resp, W
+      h_c_resp, W h_c_lease, W h_host_narrow_ok, W h_c_host_exact, w0, w1, w2, w3, w4, w5, w7, w8, w16, w24, w56, w63,
+      w128, w65535, wmax, Bool.or_eq_true, Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq,
+      decide_eq_false_iff_not, W_and, W_zs, W_zb, and_assoc, true_or, or_true, and_true, true_and, implies_true,
+      Int.reduceEq, not_false_eq_true, imp_false, and_false, or_false, false_or, false_and]
 
 theorem revoke_iff {caller_dom caller_live slot_owner anc_revoker : Int}
     (h_caller_dom : inFix61 caller_dom) (h_caller_live : inFix61 caller_live) (h_slot_owner : inFix61
@@ -1831,16 +1646,11 @@ theorem revoke_iff {caller_dom caller_live slot_owner anc_revoker : Int}
       slot_owner <= 4503599627370495 /\
       (anc_revoker = 0 \/ anc_revoker = 1) /\
       (((caller_dom = slot_owner \/ anc_revoker = 1) \/ caller_dom = 1) \/ caller_dom = 2)) := by
-  unfold os_net_access_os_net_revoke_allowed_core_typed
-  simp only [dite_false_iff, dite_true_iff]
+  unfold os_net_access_os_net_revoke_allowed_core_typed; simp only [dite_false_iff, dite_true_iff]
   simp only [dite_false_iff, valid_id_iff h_caller_dom, valid_id_iff h_slot_owner, flag_iff h_anc_revoker, W
-      h_caller_dom, W h_caller_live, W h_slot_owner, W h_anc_revoker, w0, w1, w2, w3, w4, w5, w6, w7, w8, w9,
-      w10, w12, w13, w16, w18, w19, w24, w31, w32, w39, w48, w51, w52, w56, w63, w64, w88, w99, w100, w113,
-      w127, w128, w129, w168, w169, w172, w175, w192, w193, w196, w198, w200, w203, w206, w224, w254, w255,
-      w256, w301, w302, w303, w307, w308, w512, w596, w3512, w3778, w4096, w8192, w8193, w8194, w16383,
-      w64512, w64768, w64800, w65023, w65435, w65535, w65536, wmax, Bool.or_eq_true, Bool.and_eq_true,
-      Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not, W_and, W_zs, W_zb, and_assoc, true_or,
-      or_true, and_true, true_and, implies_true, Int.reduceEq, not_false_eq_true, imp_false, and_false,
+      h_caller_dom, W h_caller_live, W h_slot_owner, W h_anc_revoker, w0, w1, w2, wmax, Bool.or_eq_true,
+      Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not, W_and, W_zs, W_zb, and_assoc,
+      true_or, or_true, and_true, true_and, implies_true, Int.reduceEq, not_false_eq_true, imp_false, and_false,
       or_false, false_or, false_and]
 
 theorem admin_iff {cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep
@@ -1891,21 +1701,16 @@ theorem admin_iff {cap_active anc_alive cap_boot live_boot cap_owner caller_dom 
       cap_ops = 16 /\
       req_op = 16 /\
       cap_flags = 0) := by
-  unfold os_net_access_os_net_admin_allowed_core_typed
-  simp only [dite_false_iff, dite_true_iff]
-  simp only [dite_false_iff, cap_live_nq_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner
-      h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms
-      h_lease_exp, flag_iff h_quarantined, flag_iff h_reset_op, ops2_iff h_cap_ops, W h_cap_active, W
-      h_anc_alive, W h_cap_boot, W h_live_boot, W h_cap_owner, W h_caller_dom, W h_cap_gen, W h_caller_gen, W
-      h_cap_net_ep, W h_live_net_ep, W h_cap_slot_ep, W h_live_slot_ep, W h_now_ms, W h_lease_exp, W
-      h_quarantined, W h_dom_untrusted, W h_cap_kind, W h_cap_ops, W h_cap_flags, W h_req_op, W h_reset_op,
-      w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w12, w13, w16, w18, w19, w24, w31, w32, w39, w48, w51, w52,
-      w56, w63, w64, w88, w99, w100, w113, w127, w128, w129, w168, w169, w172, w175, w192, w193, w196, w198,
-      w200, w203, w206, w224, w254, w255, w256, w301, w302, w303, w307, w308, w512, w596, w3512, w3778, w4096,
-      w8192, w8193, w8194, w16383, w64512, w64768, w64800, w65023, w65435, w65535, w65536, wmax,
-      Bool.or_eq_true, Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not, W_and,
-      W_zs, W_zb, and_assoc, true_or, or_true, and_true, true_and, implies_true, Int.reduceEq,
-      not_false_eq_true, imp_false, and_false, or_false, false_or, false_and]
+  unfold os_net_access_os_net_admin_allowed_core_typed; simp only [dite_false_iff, dite_true_iff]
+  simp only [dite_false_iff, cap_live_nq_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom
+      h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp, flag_iff
+      h_quarantined, flag_iff h_reset_op, ops2_iff h_cap_ops, W h_cap_active, W h_anc_alive, W h_cap_boot, W
+      h_live_boot, W h_cap_owner, W h_caller_dom, W h_cap_gen, W h_caller_gen, W h_cap_net_ep, W h_live_net_ep, W
+      h_cap_slot_ep, W h_live_slot_ep, W h_now_ms, W h_lease_exp, W h_quarantined, W h_dom_untrusted, W h_cap_kind, W
+      h_cap_ops, W h_cap_flags, W h_req_op, W h_reset_op, w0, w1, w2, w16, wmax, Bool.or_eq_true, Bool.and_eq_true,
+      Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not, W_and, W_zs, W_zb, and_assoc, true_or, or_true,
+      and_true, true_and, implies_true, Int.reduceEq, not_false_eq_true, imp_false, and_false, or_false, false_or,
+      false_and]
 
 
 -- ===========================================================================
@@ -1930,19 +1735,15 @@ theorem zone_v4_nf (a b c d : Int) (ha : inFix61 a) (hb : inFix61 b) (hc : inFix
              168 then 2
          else 3)
       else 0 := by
-  unfold os_net_access_os_net_zone_v4_typed os_net_access_os_net_v4_deny_p_typed
-  simp only [dite_eq_ite]
-  simp only [os_net_access_os_net_octet_p_typed, os_net_access_os_net_v4_lan_p_typed, W ha, W hb, W hc, W hd,
-    w0, w255, w100, w200, w168, w63, w129, w16, w169, w254, w192, w2, w31, w196, w52, w193, w88, w99, w175,
-        w48,
-    w198, w18, w19, w51, w203, w113, w224, w127, w10, w64, w172, bite, Bool.not_eq_true', Bool.eq_false_iff,
-        ne_eq, Bool.and_eq_true,
-    Bool.or_eq_true, decide_eq_true_eq, ite_not, or_assoc, and_assoc, ge_iff_le]
+  unfold os_net_access_os_net_zone_v4_typed os_net_access_os_net_v4_deny_p_typed; simp only [dite_eq_ite]
+  simp only [os_net_access_os_net_octet_p_typed, os_net_access_os_net_v4_lan_p_typed, W ha, W hb, W hc, W hd, w0, w255,
+      w100, w200, w168, w63, w129, w16, w169, w254, w192, w2, w31, w196, w52, w193, w88, w99, w175, w48, w198, w18, w19,
+      w51, w203, w113, w224, w127, w10, w64, w172, bite, Bool.not_eq_true', Bool.eq_false_iff, ne_eq, Bool.and_eq_true,
+      Bool.or_eq_true, decide_eq_true_eq, ite_not, or_assoc, and_assoc, ge_iff_le]
 
 
 theorem zone_v4_fix (a b c d : Int) : inFix61 (os_net_access_os_net_zone_v4_typed a b c d) := by
-  unfold os_net_access_os_net_zone_v4_typed
-  repeat' split
+  unfold os_net_access_os_net_zone_v4_typed; repeat' split
   all_goals (unfold inFix61; omega)
 
 
@@ -1971,15 +1772,12 @@ theorem zone_v6_nf (h0 h1 h2 h3 h4 h5 h6 h7 : Int) (g0 : inFix61 h0) (g1 : inFix
                  then 3
          else 0)
       else 0 := by
-  unfold os_net_access_os_net_zone_v6_typed os_net_access_os_net_v6_imds_p_typed
-  simp only [dite_eq_ite]
+  unfold os_net_access_os_net_zone_v6_typed os_net_access_os_net_v6_imds_p_typed; simp only [dite_eq_ite]
   simp only [os_net_access_os_net_hextet_p_typed, os_net_access_os_net_v6_zero80_p_typed,
-    os_net_access_os_net_v6_gua_deny_p_typed, W g0, W g1, W g2, W g3, W g4, W g5, W g6, W g7, W (zone_v4_fix _
-        _ _ _),
-    w0, w1, w3, w100, w596, w206, w3778, w64768, w64800, w65435, w65535, w64512, w65023, w8192, w16383, w8193,
-        w8194,
-    w512, w3512, w4096, w2, bite, Bool.not_eq_true', Bool.eq_false_iff, ne_eq, Bool.and_eq_true,
-    Bool.or_eq_true, decide_eq_true_eq, ite_not, or_assoc, and_assoc, ge_iff_le]
+      os_net_access_os_net_v6_gua_deny_p_typed, W g0, W g1, W g2, W g3, W g4, W g5, W g6, W g7, W (zone_v4_fix _ _ _ _),
+      w0, w1, w3, w100, w596, w206, w3778, w64768, w64800, w65435, w65535, w64512, w65023, w8192, w16383, w8193, w8194,
+      w512, w3512, w4096, w2, bite, Bool.not_eq_true', Bool.eq_false_iff, ne_eq, Bool.and_eq_true, Bool.or_eq_true,
+      decide_eq_true_eq, ite_not, or_assoc, and_assoc, ge_iff_le]
 
 namespace ZoneSpec
 
@@ -2032,19 +1830,15 @@ theorem ite_ite_same {p q : Prop} [Decidable p] [Decidable q] {A : Type} (x y : 
 theorem shr8 {h : Int} (h0 : 0 <= h) (h1 : h <= 65535) : aFxShrInt h 8 = h / 256 := by
   have hf : inFix61 h := by unfold inFix61; omega
   have hq : inFix61 (h / 256) := by unfold inFix61; omega
-  unfold aFxShrInt
-  simp only [w8, W hf]
-  have e : (Int.emod 8 64).toNat = 8 := by decide
-  rw [e, Int.fdiv_eq_ediv_of_nonneg h (by decide)]
-  exact W hq
+  unfold aFxShrInt; simp only [w8, W hf]; have e : (Int.emod 8 64).toNat = 8 := by decide
+  rw [e, Int.fdiv_eq_ediv_of_nonneg h (by decide)]; exact W hq
 
 theorem and255 {h : Int} (h0 : 0 <= h) (h1 : h <= 65535) : aFxAndInt h 255 = h % 256 := by
   have hq : inFix61 (h % 256) := by unfold inFix61; omega
   have e := nat_of h0
   have em : Int.emod h aFxModVal = ((h.toNat : Nat) : Int) := by
     rw [e]; exact Int.emod_eq_of_lt h0 (by unfold aFxModVal; omega)
-  unfold aFxAndInt
-  have e255 : (Int.emod 255 aFxModVal).toNat = 2 ^ 8 - 1 := by decide
+  unfold aFxAndInt; have e255 : (Int.emod 255 aFxModVal).toNat = 2 ^ 8 - 1 := by decide
   rw [em, e255, Nat.and_two_pow_sub_one_eq_mod, Int.toNat_natCast, Int.ofNat_eq_natCast, Int.natCast_emod, e]
   exact W hq
 
@@ -2086,18 +1880,15 @@ theorem zone_v4_eq_spec (a b c d : Int) (ha : inFix61 a) (hb : inFix61 b) (hc : 
     os_net_access_os_net_zone_v4_typed a b c d = ZoneSpec.v4 a b c d := by
   rw [zone_v4_nf a b c d ha hb hc hd]
   simp only [ZoneSpec.v4, ZoneSpec.inRange, ZoneSpec.firstMatch, ZoneSpec.v4Rows, ZoneSpec.pfx, List.all_cons,
-      List.all_nil,
-    Nat.reduceLeDiff, Nat.reduceSub, Int.reducePow, Int.reduceDiv, Nat.le_refl, ite_true, ite_false,
-        Bool.and_true, beq_iff_eq,
-    Bool.and_eq_true, decide_eq_true_eq, ite_ite_same, Nat.reducePow, Int.reduceNeg, Nat.reduceAdd, and_true,
-        and_assoc]
+      List.all_nil, Nat.reduceLeDiff, Nat.reduceSub, Int.reducePow, Int.reduceDiv, Nat.le_refl, ite_true, ite_false,
+      Bool.and_true, beq_iff_eq, Bool.and_eq_true, decide_eq_true_eq, ite_ite_same, Nat.reducePow, Int.reduceNeg,
+      Nat.reduceAdd, and_true, and_assoc]
   by_cases hoct : 0 <= a /\ a <= 255 /\ 0 <= b /\ b <= 255 /\ 0 <= c /\ c <= 255 /\ 0 <= d /\ d <= 255
   . have e1 : (a / 16 = 14 \/ a / 16 = 15) <-> 224 <= a := by omega
     have e2 : (b / 2 = 9) <-> (18 <= b /\ b <= 19) := by omega
     have e3 : (b / 16 = 1) <-> (16 <= b /\ b <= 31) := by omega
     have e4 : (b / 64 = 1) <-> (64 <= b /\ b <= 127) := by omega
-    simp only [e1, e2, e3, e4, hoct, ite_true, and_self]
-    simp only [or_comm, or_left_comm, or_assoc]
+    simp only [e1, e2, e3, e4, hoct, ite_true, and_self]; simp only [or_comm, or_left_comm, or_assoc]
   . simp only [hoct, ite_false]
 
 
@@ -2106,82 +1897,55 @@ theorem zone_v6_eq_spec (h0 h1 h2 h3 h4 h5 h6 h7 : Int) (g0 : inFix61 h0) (g1 : 
     (g4 : inFix61 h4) (g5 : inFix61 h5) (g6 : inFix61 h6) (g7 : inFix61 h7) :
     os_net_access_os_net_zone_v6_typed h0 h1 h2 h3 h4 h5 h6 h7 = ZoneSpec.v6 h0 h1 h2 h3 h4 h5 h6 h7 := by
   rw [zone_v6_nf h0 h1 h2 h3 h4 h5 h6 h7 g0 g1 g2 g3 g4 g5 g6 g7]
-  simp only [ZoneSpec.v6, ZoneSpec.inRange, ZoneSpec.firstMatch6, ZoneSpec.v6Rows, ZoneSpec.pfx,
-      List.all_cons, List.all_nil,
-    Nat.reduceLeDiff, Nat.reduceSub, Int.reducePow, Int.reduceDiv, Nat.le_refl, ite_true, ite_false,
-        Bool.and_true, beq_iff_eq,
-    Bool.and_eq_true, decide_eq_true_eq, ite_ite_same, Nat.reducePow, Int.reduceNeg, Nat.reduceAdd, and_true,
-        and_assoc]
-  by_cases hx : 0 <= h0 /\ h0 <= 65535 /\ 0 <= h1 /\ h1 <= 65535 /\ 0 <= h2 /\ h2 <= 65535 /\ 0 <= h3 /\ h3 <=
-      65535 /\
+  simp only [ZoneSpec.v6, ZoneSpec.inRange, ZoneSpec.firstMatch6, ZoneSpec.v6Rows, ZoneSpec.pfx, List.all_cons,
+      List.all_nil, Nat.reduceLeDiff, Nat.reduceSub, Int.reducePow, Int.reduceDiv, Nat.le_refl, ite_true, ite_false,
+      Bool.and_true, beq_iff_eq, Bool.and_eq_true, decide_eq_true_eq, ite_ite_same, Nat.reducePow, Int.reduceNeg,
+      Nat.reduceAdd, and_true, and_assoc]
+  by_cases hx : 0 <= h0 /\ h0 <= 65535 /\ 0 <= h1 /\ h1 <= 65535 /\ 0 <= h2 /\ h2 <= 65535 /\ 0 <= h3 /\ h3 <= 65535 /\
       0 <= h4 /\ h4 <= 65535 /\ 0 <= h5 /\ h5 <= 65535 /\ 0 <= h6 /\ h6 <= 65535 /\ 0 <= h7 /\ h7 <= 65535
-  . have a0 := (hx).1
-    have b0 := (hx).2.1
-    have a1 := (hx).2.2.1
-    have b1 := (hx).2.2.2.1
-    have a2 := (hx).2.2.2.2.1
-    have b2 := (hx).2.2.2.2.2.1
-    have a3 := (hx).2.2.2.2.2.2.1
-    have b3 := (hx).2.2.2.2.2.2.2.1
-    have a4 := (hx).2.2.2.2.2.2.2.2.1
-    have b4 := (hx).2.2.2.2.2.2.2.2.2.1
-    have a5 := (hx).2.2.2.2.2.2.2.2.2.2.1
-    have b5 := (hx).2.2.2.2.2.2.2.2.2.2.2.1
-    have a6 := (hx).2.2.2.2.2.2.2.2.2.2.2.2.1
-    have b6 := (hx).2.2.2.2.2.2.2.2.2.2.2.2.2.1
-    have a7 := (hx).2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-    have b7 := (hx).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
-    rw [shr8 a6 b6, shr8 a7 b7, and255 a6 b6, and255 a7 b7,
-      zone_v4_eq_spec _ _ _ _ (by unfold inFix61; omega) (by unfold inFix61; omega) (by unfold inFix61; omega)
-          (by unfold inFix61; omega)]
+  . have a0 := hx.1; have b0 := hx.2.1; have a1 := hx.2.2.1; have b1 := hx.2.2.2.1; have a2 := hx.2.2.2.2.1
+    have b2 := hx.2.2.2.2.2.1; have a3 := hx.2.2.2.2.2.2.1; have b3 := hx.2.2.2.2.2.2.2.1
+    have a4 := hx.2.2.2.2.2.2.2.2.1; have b4 := hx.2.2.2.2.2.2.2.2.2.1; have a5 := hx.2.2.2.2.2.2.2.2.2.2.1
+    have b5 := hx.2.2.2.2.2.2.2.2.2.2.2.1; have a6 := hx.2.2.2.2.2.2.2.2.2.2.2.2.1
+    have b6 := hx.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have a7 := hx.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+    have b7 := hx.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+    rw [shr8 a6 b6, shr8 a7 b7, and255 a6 b6, and255 a7 b7, zone_v4_eq_spec _ _ _ _ (by unfold inFix61; omega)
+        (by unfold inFix61; omega) (by unfold inFix61; omega) (by unfold inFix61; omega)]
     simp only [a0, b0, a1, b1, a2, b2, a3, b3, a4, b4, a5, b5, a6, b6, a7, b7, and_self, ite_true]
-    simp only [ZoneSpec.emb]
-    by_cases c1 : h0 = 0 /\ h1 = 0 /\ h2 = 0 /\ h3 = 0 /\ h4 = 0 /\ h5 = 0
-    . have e0 := c1.1
-      have e1 := c1.2.1
-      have e2 := c1.2.2.1
-      have e3 := c1.2.2.2.1
-      have e4 := c1.2.2.2.2.1
-      have e5 := c1.2.2.2.2.2
-      subst e0 e1 e2 e3 e4 e5
-      simp only [true_and, ite_true]
+    simp only [ZoneSpec.emb]; by_cases c1 : h0 = 0 /\ h1 = 0 /\ h2 = 0 /\ h3 = 0 /\ h4 = 0 /\ h5 = 0
+    . have e0 := c1.1; have e1 := c1.2.1; have e2 := c1.2.2.1; have e3 := c1.2.2.2.1; have e4 := c1.2.2.2.2.1
+      have e5 := c1.2.2.2.2.2; subst e0 e1 e2 e3 e4 e5; simp only [true_and, ite_true]
     have n1 : Not (h0 = 0 /\ h1 = 0 /\ h2 = 0 /\ h3 = 0 /\ h4 = 0 /\ h5 = 0 /\ h6 = 0 /\ h7 = 1) :=
-      fun h => c1 (And.intro (h.1) (And.intro (h.2.1) (And.intro (h.2.2.1) (And.intro (h.2.2.2.1) (And.intro
-          (h.2.2.2.2.1) (h.2.2.2.2.2.1))))))
-    simp only [c1, n1, ite_false]
-    by_cases c2 : h0 = 0 /\ h1 = 0 /\ h2 = 0 /\ h3 = 0 /\ h4 = 0 /\ h5 = 65535
+      fun h => c1 (And.intro h.1 (And.intro h.2.1 (And.intro h.2.2.1 (And.intro h.2.2.2.1 (And.intro
+          h.2.2.2.2.1 h.2.2.2.2.2.1)))))
+    simp only [c1, n1, ite_false]; by_cases c2 : h0 = 0 /\ h1 = 0 /\ h2 = 0 /\ h3 = 0 /\ h4 = 0 /\ h5 = 65535
     . rw [ite_eq_left c2, ite_eq_left c2]
-    simp only [c2, ite_false]
-    by_cases c3 : h0 = 100 /\ h1 = 65435 /\ h2 = 0 /\ h3 = 0 /\ h4 = 0 /\ h5 = 0
+    simp only [c2, ite_false]; by_cases c3 : h0 = 100 /\ h1 = 65435 /\ h2 = 0 /\ h3 = 0 /\ h4 = 0 /\ h5 = 0
     . rw [ite_eq_left c3, ite_eq_left c3]
-      by_cases hv : ZoneSpec.v4 (h6 / 256) (h6 % 256) (h7 / 256) (h7 % 256) = 3 <;> simp only [hv, ite_true,
-          ite_false]
+      by_cases hv : ZoneSpec.v4 (h6 / 256) (h6 % 256) (h7 / 256) (h7 % 256) = 3 <;> simp only [hv, ite_true, ite_false]
     simp only [c3, ite_false]
-    by_cases c4 : (h0 = 64768 /\ h1 = 3778 \/ h0 = 64800 /\ h1 = 206) /\ h2 = 0 /\ h3 = 0 /\ h4 = 0 /\ h5 = 0
-        /\ h6 = 0 /\
-        h7 = 596
+    by_cases c4 : (h0 = 64768 /\ h1 = 3778 \/ h0 = 64800 /\ h1 = 206) /\ h2 = 0 /\ h3 = 0 /\ h4 = 0 /\ h5 = 0 /\ h6 = 0
+        /\ h7 = 596
     . have p4 : (h0 = 64768 /\ h1 = 3778 /\ h2 = 0 /\ h3 = 0 /\ h4 = 0 /\ h5 = 0 /\ h6 = 0 /\ h7 = 596 \/
           h0 = 64800 /\ h1 = 206 /\ h2 = 0 /\ h3 = 0 /\ h4 = 0 /\ h5 = 0 /\ h6 = 0 /\ h7 = 596) := by
         have r := c4.2
         rcases c4.1 with h | h
-        . exact Or.inl (And.intro (h.1) (And.intro (h.2) (r)))
-        . exact Or.inr (And.intro (h.1) (And.intro (h.2) (r)))
+        . exact Or.inl (And.intro h.1 (And.intro h.2 r))
+        . exact Or.inr (And.intro h.1 (And.intro h.2 r))
       rw [ite_eq_left c4, ite_eq_left p4]
     have n4 : Not (h0 = 64768 /\ h1 = 3778 /\ h2 = 0 /\ h3 = 0 /\ h4 = 0 /\ h5 = 0 /\ h6 = 0 /\ h7 = 596 \/
         h0 = 64800 /\ h1 = 206 /\ h2 = 0 /\ h3 = 0 /\ h4 = 0 /\ h5 = 0 /\ h6 = 0 /\ h7 = 596) := by
       intro h
       rcases h with h | h
-      . exact c4 (And.intro (Or.inl (And.intro (h.1) (h.2.1))) (h.2.2))
-      . exact c4 (And.intro (Or.inr (And.intro (h.1) (h.2.1))) (h.2.2))
-    simp only [c4, n4, ite_false]
-    have e1 : (h0 / 512 = 126) <-> (64512 <= h0 /\ h0 <= 65023) := by omega
+      . exact c4 (And.intro (Or.inl (And.intro h.1 h.2.1)) h.2.2)
+      . exact c4 (And.intro (Or.inr (And.intro h.1 h.2.1)) h.2.2)
+    simp only [c4, n4, ite_false]; have e1 : (h0 / 512 = 126) <-> (64512 <= h0 /\ h0 <= 65023) := by omega
     have e2 : (h1 / 512 = 0) <-> h1 < 512 := by omega
     have e3 : (h1 / 4096 = 0) <-> h1 < 4096 := by omega
     have e4 : (h0 / 8192 = 1) <-> (8192 <= h0 /\ h0 <= 16383) := by omega
     by_cases c5 : 64512 <= h0 /\ h0 <= 65023
     . rw [ite_eq_left c5, ite_eq_left (e1.mpr c5)]
-    rw [ite_eq_right c5, ite_eq_right (fun h => c5 (e1.mp h))]
-    simp only [e2, e3, e4]
+    rw [ite_eq_right c5, ite_eq_right (fun h => c5 (e1.mp h))]; simp only [e2, e3, e4]
     split <;> split <;> (try split) <;> omega
   . simp only [hx, ite_false]
 
@@ -2200,14 +1964,11 @@ theorem redirect_nf (hop_count max_redirects cur_scheme next_scheme same_origin 
          (status = 301 \/ status = 302 \/ status = 303 \/ status = 307 \/ status = 308)) then
       (if same_origin = 1 then 1 else if safe_method = 1 /\ has_body = 0 then 2 else 0)
      else 0) := by
-  unfold os_net_access_os_net_redirect_step_typed
-  simp only [dite_eq_ite]
-  simp only [os_net_access_os_net_mask_p_typed, os_net_access_os_net_flag_p_typed, W h_hop_count, W
-      h_max_redirects,
-    W h_cur_scheme, W h_next_scheme, W h_same_origin, W h_status, W h_safe_method, W h_has_body,
-    w0, w1, w5, w301, w302, w303, w307, w308, bite, Bool.not_eq_true', Bool.eq_false_iff, ne_eq,
-        Bool.and_eq_true,
-    Bool.or_eq_true, decide_eq_true_eq, ite_not, or_assoc, and_assoc, ge_iff_le]
+  unfold os_net_access_os_net_redirect_step_typed; simp only [dite_eq_ite]
+  simp only [os_net_access_os_net_mask_p_typed, os_net_access_os_net_flag_p_typed, W h_hop_count, W h_max_redirects, W
+      h_cur_scheme, W h_next_scheme, W h_same_origin, W h_status, W h_safe_method, W h_has_body, w0, w1, w5, w301, w302,
+      w303, w307, w308, bite, Bool.not_eq_true', Bool.eq_false_iff, ne_eq, Bool.and_eq_true, Bool.or_eq_true,
+      decide_eq_true_eq, ite_not, or_assoc, and_assoc, ge_iff_le]
 
 
 -- ===========================================================================
@@ -2223,32 +1984,21 @@ theorem deny_iff (a b c d : Int) (ha : inFix61 a) (hb : inFix61 b) (hc : inFix61
        a = 198 /\ 18 <= b /\ b <= 19 \/ a = 198 /\ b = 51 /\ c = 100 \/ a = 203 /\ b = 0 /\ c = 113 \/ 224 <=
            a) := by
   unfold os_net_access_os_net_v4_deny_p_typed
-  simp only [W ha, W hb, W hc, W hd, w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w12, w13, w16, w18, w19,
-      w24, w31, w32, w39, w48, w51, w52, w56, w63, w64, w88, w99, w100, w113, w127, w128, w129, w168, w169,
-      w172, w175, w192, w193, w196, w198, w200, w203, w206, w224, w254, w255, w256, w301, w302, w303, w307,
-      w308, w512, w596, w3512, w3778, w4096, w8192, w8193, w8194, w16383, w64512, w64768, w64800, w65023,
-      w65435, w65535, w65536, wmax, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, or_assoc,
-    and_assoc, ge_iff_le]
+  simp only [W ha, W hb, W hc, W hd, w0, w2, w16, w18, w19, w31, w48, w51, w52, w63, w88, w99, w100, w113, w129, w168,
+      w169, w175, w192, w193, w196, w198, w200, w203, w224, w254, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq,
+      or_assoc, and_assoc, ge_iff_le]
 
 theorem lan_iff (a b : Int) (ha : inFix61 a) (hb : inFix61 b) :
     os_net_access_os_net_v4_lan_p_typed a b = true <->
       (a = 10 \/ a = 100 /\ 64 <= b /\ b <= 127 \/ a = 172 /\ 16 <= b /\ b <= 31 \/ a = 192 /\ b = 168) := by
-  simp only [os_net_access_os_net_v4_lan_p_typed, W ha, W hb, w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10,
-      w12, w13, w16, w18, w19, w24, w31, w32, w39, w48, w51, w52, w56, w63, w64, w88, w99, w100, w113, w127,
-      w128, w129, w168, w169, w172, w175, w192, w193, w196, w198, w200, w203, w206, w224, w254, w255, w256,
-      w301, w302, w303, w307, w308, w512, w596, w3512, w3778, w4096, w8192, w8193, w8194, w16383, w64512,
-      w64768, w64800, w65023, w65435, w65535, w65536, wmax, Bool.and_eq_true, Bool.or_eq_true,
-    decide_eq_true_eq, or_assoc, and_assoc, ge_iff_le]
+  simp only [os_net_access_os_net_v4_lan_p_typed, W ha, W hb, w10, w16, w31, w64, w100, w127, w168, w172, w192,
+      Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, or_assoc, and_assoc, ge_iff_le]
 
 theorem gua_iff (h0 h1 : Int) (g0 : inFix61 h0) (g1 : inFix61 h1) :
     os_net_access_os_net_v6_gua_deny_p_typed h0 h1 = true <->
       (h0 = 8193 /\ h1 < 512 \/ h0 = 8193 /\ h1 = 3512 \/ h0 = 8194 \/ h0 = 16383 /\ h1 < 4096) := by
-  simp only [os_net_access_os_net_v6_gua_deny_p_typed, W g0, W g1, w0, w1, w2, w3, w4, w5, w6, w7, w8, w9,
-      w10, w12, w13, w16, w18, w19, w24, w31, w32, w39, w48, w51, w52, w56, w63, w64, w88, w99, w100, w113,
-      w127, w128, w129, w168, w169, w172, w175, w192, w193, w196, w198, w200, w203, w206, w224, w254, w255,
-      w256, w301, w302, w303, w307, w308, w512, w596, w3512, w3778, w4096, w8192, w8193, w8194, w16383,
-      w64512, w64768, w64800, w65023, w65435, w65535, w65536, wmax, Bool.and_eq_true, Bool.or_eq_true,
-    decide_eq_true_eq, or_assoc, and_assoc]
+  simp only [os_net_access_os_net_v6_gua_deny_p_typed, W g0, W g1, w512, w3512, w4096, w8193, w8194, w16383,
+      Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, or_assoc, and_assoc]
 
 /-- N2 (IPv4): the extracted classifier equals the hand-transcribed Appendix A.4a table on every input. -/
 theorem N2_zone_v4_spec : forall (a b c d : Int), inFix61 a -> inFix61 b -> inFix61 c -> inFix61 d ->
@@ -2275,8 +2025,7 @@ theorem N2a_zone_range :
        os_net_access_os_net_zone_v6_typed h0 h1 h2 h3 h4 h5 h6 h7 = 2 \/
        os_net_access_os_net_zone_v6_typed h0 h1 h2 h3 h4 h5 h6 h7 = 3)) := by
   refine (And.intro (fun a b c d _ _ _ _ => ?_) (fun h0 h1 h2 h3 h4 h5 h6 h7 g0 g1 g2 g3 g4 g5 g6 g7 => ?_))
-  . unfold os_net_access_os_net_zone_v4_typed
-    repeat' split
+  . unfold os_net_access_os_net_zone_v4_typed; repeat' split
     all_goals omega
   . have r4 : forall x y z w : Int, (os_net_access_os_net_zone_v4_typed x y z w = 0 \/
         os_net_access_os_net_zone_v4_typed x y z w = 1 \/ os_net_access_os_net_zone_v4_typed x y z w = 2 \/
@@ -2285,8 +2034,7 @@ theorem N2a_zone_range :
       unfold os_net_access_os_net_zone_v4_typed
       repeat' split
       all_goals omega
-    rw [zone_v6_nf h0 h1 h2 h3 h4 h5 h6 h7 g0 g1 g2 g3 g4 g5 g6 g7]
-    repeat' split
+    rw [zone_v6_nf h0 h1 h2 h3 h4 h5 h6 h7 g0 g1 g2 g3 g4 g5 g6 g7]; repeat' split
     all_goals first | omega | exact r4 _ _ _ _
 
 /-- N2(b): any octet outside 0..255 (any hextet outside 0..65535) is classified DENY (0). -/
@@ -2301,8 +2049,7 @@ theorem N2b_zone_malformed :
         0 <= h4 /\ h4 <= 65535 /\ 0 <= h5 /\ h5 <= 65535 /\ 0 <= h6 /\ h6 <= 65535 /\ 0 <= h7 /\ h7 <= 65535)
             ->
       os_net_access_os_net_zone_v6_typed h0 h1 h2 h3 h4 h5 h6 h7 = 0) := by
-  refine (And.intro (fun a b c d ha hb hc hd hn => ?_) (fun h0 h1 h2 h3 h4 h5 h6 h7 g0 g1 g2 g3 g4 g5 g6 g7 hn
-      => ?_))
+  refine (And.intro (fun a b c d ha hb hc hd hn => ?_) (fun h0 h1 h2 h3 h4 h5 h6 h7 g0 g1 g2 g3 g4 g5 g6 g7 hn => ?_))
   . rw [zone_v4_nf a b c d ha hb hc hd, ite_eq_right hn]
   . rw [zone_v6_nf h0 h1 h2 h3 h4 h5 h6 h7 g0 g1 g2 g3 g4 g5 g6 g7, ite_eq_right hn]
 
@@ -2319,52 +2066,43 @@ theorem N2c_zone_v4_iff : forall (a b c d : Int), inFix61 a -> inFix61 b -> inFi
     (os_net_access_os_net_zone_v4_typed a b c d = 3 <->
       (os_net_access_os_net_v4_deny_p_typed a b c d = false /\ Ne a 127 /\
        os_net_access_os_net_v4_lan_p_typed a b = false)) := by
-  intro a b c d ha hb hc hd hr
-  rw [zone_v4_nf a b c d ha hb hc hd, ite_eq_left hr]
+  intro a b c d ha hb hc hd hr; rw [zone_v4_nf a b c d ha hb hc hd, ite_eq_left hr]
   simp only [Bool.eq_false_iff, ne_eq, deny_iff a b c d ha hb hc hd, lan_iff a b ha hb]
-  by_cases hD : (a = 0 \/ a = 100 /\ b = 100 /\ c = 100 /\ d = 200 \/ a = 168 /\ b = 63 /\ c = 129 /\ d = 16
-      \/
-       a = 169 /\ b = 254 \/ a = 192 /\ b = 0 /\ c = 0 \/ a = 192 /\ b = 0 /\ c = 2 \/ a = 192 /\ b = 31 /\ c
-           = 196 \/
-       a = 192 /\ b = 52 /\ c = 193 \/ a = 192 /\ b = 88 /\ c = 99 \/ a = 192 /\ b = 175 /\ c = 48 \/
-       a = 198 /\ 18 <= b /\ b <= 19 \/ a = 198 /\ b = 51 /\ c = 100 \/ a = 203 /\ b = 0 /\ c = 113 \/ 224 <=
-           a)
+  by_cases hD : (a = 0 \/ a = 100 /\ b = 100 /\ c = 100 /\ d = 200 \/ a = 168 /\ b = 63 /\ c = 129 /\ d = 16 \/ a = 169
+      /\ b = 254 \/ a = 192 /\ b = 0 /\ c = 0 \/ a = 192 /\ b = 0 /\ c = 2 \/ a = 192 /\ b = 31 /\ c = 196 \/ a = 192 /\
+      b = 52 /\ c = 193 \/ a = 192 /\ b = 88 /\ c = 99 \/ a = 192 /\ b = 175 /\ c = 48 \/ a = 198 /\ 18 <= b /\ b <= 19
+      \/ a = 198 /\ b = 51 /\ c = 100 \/ a = 203 /\ b = 0 /\ c = 113 \/ 224 <= a)
   . rw [ite_eq_left hD]
-    exact (And.intro (Iff.intro (fun _ => hD) (fun _ => rfl)) (And.intro (Iff.intro (fun h => absurd h
-        (by decide)) (fun h => absurd hD h.1)) (And.intro (Iff.intro (fun h => absurd h (by decide)) (fun h =>
-        absurd hD h.1)) (Iff.intro (fun h => absurd h (by decide)) (fun h => absurd hD h.1)))))
-  . rw [ite_eq_right hD]
-    by_cases h127 : a = 127
+    exact (And.intro (Iff.intro (fun _ => hD) (fun _ => rfl)) (And.intro (Iff.intro (fun h => absurd h (by decide)) (fun
+        h => absurd hD h.1)) (And.intro (Iff.intro (fun h => absurd h (by decide)) (fun h => absurd hD h.1)) (Iff.intro
+        (fun h => absurd h (by decide)) (fun h => absurd hD h.1)))))
+  . rw [ite_eq_right hD]; by_cases h127 : a = 127
     . rw [ite_eq_left h127]
-      exact (And.intro (Iff.intro (fun h => absurd h (by decide)) (fun h => absurd h hD)) (And.intro
-          (Iff.intro (fun _ => (And.intro (hD) (h127))) (fun _ => rfl)) (And.intro (Iff.intro (fun h => absurd
-          h (by decide)) (fun h => absurd h127 h.2.1)) (Iff.intro (fun h => absurd h (by decide)) (fun h =>
-          absurd h127 h.2.1)))))
+      exact (And.intro (Iff.intro (fun h => absurd h (by decide)) (fun h => absurd h hD)) (And.intro (Iff.intro (fun _
+          => (And.intro hD h127)) (fun _ => rfl)) (And.intro (Iff.intro (fun h => absurd h (by decide)) (fun h => absurd
+          h127 h.2.1)) (Iff.intro (fun h => absurd h (by decide)) (fun h => absurd h127 h.2.1)))))
     . rw [ite_eq_right h127]
-      by_cases hL : (a = 10 \/ a = 100 /\ 64 <= b /\ b <= 127 \/ a = 172 /\ 16 <= b /\ b <= 31 \/ a = 192 /\ b
-          = 168)
+      by_cases hL : (a = 10 \/ a = 100 /\ 64 <= b /\ b <= 127 \/ a = 172 /\ 16 <= b /\ b <= 31 \/ a = 192 /\ b = 168)
       . rw [ite_eq_left hL]
-        exact (And.intro (Iff.intro (fun h => absurd h (by decide)) (fun h => absurd h hD)) (And.intro
-            (Iff.intro (fun h => absurd h (by decide)) (fun h => absurd h.2 h127)) (And.intro (Iff.intro (fun
-            _ => (And.intro (hD) (And.intro (h127) (hL)))) (fun _ => rfl)) (Iff.intro (fun h => absurd h
-            (by decide)) (fun h => absurd hL h.2.2)))))
+        exact (And.intro (Iff.intro (fun h => absurd h (by decide)) (fun h => absurd h hD)) (And.intro (Iff.intro (fun h
+            => absurd h (by decide)) (fun h => absurd h.2 h127)) (And.intro (Iff.intro (fun _ => (And.intro hD
+            (And.intro h127 hL))) (fun _ => rfl)) (Iff.intro (fun h => absurd h (by decide)) (fun h => absurd hL
+            h.2.2)))))
       . rw [ite_eq_right hL]
-        exact (And.intro (Iff.intro (fun h => absurd h (by decide)) (fun h => absurd h hD)) (And.intro
-            (Iff.intro (fun h => absurd h (by decide)) (fun h => absurd h.2 h127)) (And.intro (Iff.intro (fun
-            h => absurd h (by decide)) (fun h => absurd h.2.2 hL)) (Iff.intro (fun _ => (And.intro (hD)
-            (And.intro (h127) (hL)))) (fun _ => rfl)))))
+        exact (And.intro (Iff.intro (fun h => absurd h (by decide)) (fun h => absurd h hD)) (And.intro (Iff.intro (fun h
+            => absurd h (by decide)) (fun h => absurd h.2 h127)) (And.intro (Iff.intro (fun h => absurd h (by decide))
+            (fun h => absurd h.2.2 hL)) (Iff.intro (fun _ => (And.intro hD (And.intro h127 hL))) (fun _ => rfl)))))
 
 /-- N2(c) family lemma, DENY: 0.0.0.0/8 (this network). -/
 theorem N2c_v4_this_network :
     forall (b c d : Int), inFix61 b -> inFix61 c -> inFix61 d ->
     0 <= b -> b <= 255 -> 0 <= c -> c <= 255 -> 0 <= d -> d <= 255 ->
     os_net_access_os_net_zone_v4_typed 0 b c d = 0 := by
-  intro b c d h_b h_c h_d p0 p1 p2 p3 p4 p5
-  rw [zone_v4_nf 0 b c d fix0 h_b h_c h_d]
-  rw [ite_eq_left (show 0 <= (0:Int) /\ (0:Int) <= 255 /\ 0 <= b /\ b <= 255 /\ 0 <= c /\ c <= 255 /\ 0 <= d
-      /\ d <= 255 by omega)]
-  simp only [Int.reduceEq, Int.reduceLE, true_and, false_and, and_false, false_or, or_false, true_or, or_true,
-    and_true, and_self, not_false_eq_true, ite_true, ite_false, p0, p1, p2, p3, p4, p5]
+  intro b c d h_b h_c h_d p0 p1 p2 p3 p4 p5; rw [zone_v4_nf 0 b c d fix0 h_b h_c h_d]
+  rw [ite_eq_left (show 0 <= (0:Int) /\ (0:Int) <= 255 /\ 0 <= b /\ b <= 255 /\ 0 <= c /\ c <= 255 /\ 0 <= d /\ d <= 255
+      by omega)]
+  simp only [Int.reduceEq, Int.reduceLE, true_and, false_and, and_false, false_or, or_false, true_or, or_true, and_true,
+      and_self, not_false_eq_true, ite_true, ite_false, p0, p1, p2, p3, p4, p5]
 
 /-- N2(c) family lemma, DENY: 100.100.100.200/32 (cloud metadata endpoint). -/
 theorem N2c_v4_cloud_metadata :
@@ -2381,180 +2119,164 @@ theorem N2c_v4_link_local :
     forall (c d : Int), inFix61 c -> inFix61 d ->
     0 <= c -> c <= 255 -> 0 <= d -> d <= 255 ->
     os_net_access_os_net_zone_v4_typed 169 254 c d = 0 := by
-  intro c d h_c h_d p0 p1 p2 p3
-  rw [zone_v4_nf 169 254 c d fix169 fix254 h_c h_d]
-  rw [ite_eq_left (show 0 <= (169:Int) /\ (169:Int) <= 255 /\ 0 <= (254:Int) /\ (254:Int) <= 255 /\ 0 <= c /\
-      c <= 255 /\ 0 <= d /\ d <= 255 by omega)]
-  simp only [Int.reduceEq, Int.reduceLE, true_and, false_and, and_false, false_or, or_false, true_or, or_true,
-    and_true, and_self, not_false_eq_true, ite_true, ite_false, p0, p1, p2, p3]
+  intro c d h_c h_d p0 p1 p2 p3; rw [zone_v4_nf 169 254 c d fix169 fix254 h_c h_d]
+  rw [ite_eq_left (show 0 <= (169:Int) /\ (169:Int) <= 255 /\ 0 <= (254:Int) /\ (254:Int) <= 255 /\ 0 <= c /\ c <= 255
+      /\ 0 <= d /\ d <= 255 by omega)]
+  simp only [Int.reduceEq, Int.reduceLE, true_and, false_and, and_false, false_or, or_false, true_or, or_true, and_true,
+      and_self, not_false_eq_true, ite_true, ite_false, p0, p1, p2, p3]
 
 /-- N2(c) family lemma, DENY: 192.0.0.0/24 (IETF protocol assignments). -/
 theorem N2c_v4_ietf_protocol :
     forall (d : Int), inFix61 d ->
     0 <= d -> d <= 255 ->
     os_net_access_os_net_zone_v4_typed 192 0 0 d = 0 := by
-  intro d h_d p0 p1
-  rw [zone_v4_nf 192 0 0 d fix192 fix0 fix0 h_d]
-  rw [ite_eq_left (show 0 <= (192:Int) /\ (192:Int) <= 255 /\ 0 <= (0:Int) /\ (0:Int) <= 255 /\ 0 <= (0:Int)
-      /\ (0:Int) <= 255 /\ 0 <= d /\ d <= 255 by omega)]
-  simp only [Int.reduceEq, Int.reduceLE, true_and, false_and, and_false, false_or, or_false, true_or, or_true,
-    and_true, and_self, not_false_eq_true, ite_true, ite_false, p0, p1]
+  intro d h_d p0 p1; rw [zone_v4_nf 192 0 0 d fix192 fix0 fix0 h_d]
+  rw [ite_eq_left (show 0 <= (192:Int) /\ (192:Int) <= 255 /\ 0 <= (0:Int) /\ (0:Int) <= 255 /\ 0 <= (0:Int) /\ (0:Int)
+      <= 255 /\ 0 <= d /\ d <= 255 by omega)]
+  simp only [Int.reduceEq, Int.reduceLE, true_and, false_and, and_false, false_or, or_false, true_or, or_true, and_true,
+      and_self, not_false_eq_true, ite_true, ite_false, p0, p1]
 
 /-- N2(c) family lemma, DENY: 192.0.2.0/24 (documentation). -/
 theorem N2c_v4_test_net_1 :
     forall (d : Int), inFix61 d ->
     0 <= d -> d <= 255 ->
     os_net_access_os_net_zone_v4_typed 192 0 2 d = 0 := by
-  intro d h_d p0 p1
-  rw [zone_v4_nf 192 0 2 d fix192 fix0 fix2 h_d]
-  rw [ite_eq_left (show 0 <= (192:Int) /\ (192:Int) <= 255 /\ 0 <= (0:Int) /\ (0:Int) <= 255 /\ 0 <= (2:Int)
-      /\ (2:Int) <= 255 /\ 0 <= d /\ d <= 255 by omega)]
-  simp only [Int.reduceEq, Int.reduceLE, true_and, false_and, and_false, false_or, or_false, true_or, or_true,
-    and_true, and_self, not_false_eq_true, ite_true, ite_false, p0, p1]
+  intro d h_d p0 p1; rw [zone_v4_nf 192 0 2 d fix192 fix0 fix2 h_d]
+  rw [ite_eq_left (show 0 <= (192:Int) /\ (192:Int) <= 255 /\ 0 <= (0:Int) /\ (0:Int) <= 255 /\ 0 <= (2:Int) /\ (2:Int)
+      <= 255 /\ 0 <= d /\ d <= 255 by omega)]
+  simp only [Int.reduceEq, Int.reduceLE, true_and, false_and, and_false, false_or, or_false, true_or, or_true, and_true,
+      and_self, not_false_eq_true, ite_true, ite_false, p0, p1]
 
 /-- N2(c) family lemma, DENY: 198.51.100.0/24 (documentation). -/
 theorem N2c_v4_test_net_2 :
     forall (d : Int), inFix61 d ->
     0 <= d -> d <= 255 ->
     os_net_access_os_net_zone_v4_typed 198 51 100 d = 0 := by
-  intro d h_d p0 p1
-  rw [zone_v4_nf 198 51 100 d fix198 fix51 fix100 h_d]
-  rw [ite_eq_left (show 0 <= (198:Int) /\ (198:Int) <= 255 /\ 0 <= (51:Int) /\ (51:Int) <= 255 /\ 0 <=
-      (100:Int) /\ (100:Int) <= 255 /\ 0 <= d /\ d <= 255 by omega)]
-  simp only [Int.reduceEq, Int.reduceLE, true_and, false_and, and_false, false_or, or_false, true_or, or_true,
-    and_true, and_self, not_false_eq_true, ite_true, ite_false, p0, p1]
+  intro d h_d p0 p1; rw [zone_v4_nf 198 51 100 d fix198 fix51 fix100 h_d]
+  rw [ite_eq_left (show 0 <= (198:Int) /\ (198:Int) <= 255 /\ 0 <= (51:Int) /\ (51:Int) <= 255 /\ 0 <= (100:Int) /\
+      (100:Int) <= 255 /\ 0 <= d /\ d <= 255 by omega)]
+  simp only [Int.reduceEq, Int.reduceLE, true_and, false_and, and_false, false_or, or_false, true_or, or_true, and_true,
+      and_self, not_false_eq_true, ite_true, ite_false, p0, p1]
 
 /-- N2(c) family lemma, DENY: 203.0.113.0/24 (documentation). -/
 theorem N2c_v4_test_net_3 :
     forall (d : Int), inFix61 d ->
     0 <= d -> d <= 255 ->
     os_net_access_os_net_zone_v4_typed 203 0 113 d = 0 := by
-  intro d h_d p0 p1
-  rw [zone_v4_nf 203 0 113 d fix203 fix0 fix113 h_d]
-  rw [ite_eq_left (show 0 <= (203:Int) /\ (203:Int) <= 255 /\ 0 <= (0:Int) /\ (0:Int) <= 255 /\ 0 <= (113:Int)
-      /\ (113:Int) <= 255 /\ 0 <= d /\ d <= 255 by omega)]
-  simp only [Int.reduceEq, Int.reduceLE, true_and, false_and, and_false, false_or, or_false, true_or, or_true,
-    and_true, and_self, not_false_eq_true, ite_true, ite_false, p0, p1]
+  intro d h_d p0 p1; rw [zone_v4_nf 203 0 113 d fix203 fix0 fix113 h_d]
+  rw [ite_eq_left (show 0 <= (203:Int) /\ (203:Int) <= 255 /\ 0 <= (0:Int) /\ (0:Int) <= 255 /\ 0 <= (113:Int) /\
+      (113:Int) <= 255 /\ 0 <= d /\ d <= 255 by omega)]
+  simp only [Int.reduceEq, Int.reduceLE, true_and, false_and, and_false, false_or, or_false, true_or, or_true, and_true,
+      and_self, not_false_eq_true, ite_true, ite_false, p0, p1]
 
 /-- N2(c) family lemma, DENY: 192.31.196.0/24 (AS112). -/
 theorem N2c_v4_as112 :
     forall (d : Int), inFix61 d ->
     0 <= d -> d <= 255 ->
     os_net_access_os_net_zone_v4_typed 192 31 196 d = 0 := by
-  intro d h_d p0 p1
-  rw [zone_v4_nf 192 31 196 d fix192 fix31 fix196 h_d]
-  rw [ite_eq_left (show 0 <= (192:Int) /\ (192:Int) <= 255 /\ 0 <= (31:Int) /\ (31:Int) <= 255 /\ 0 <=
-      (196:Int) /\ (196:Int) <= 255 /\ 0 <= d /\ d <= 255 by omega)]
-  simp only [Int.reduceEq, Int.reduceLE, true_and, false_and, and_false, false_or, or_false, true_or, or_true,
-    and_true, and_self, not_false_eq_true, ite_true, ite_false, p0, p1]
+  intro d h_d p0 p1; rw [zone_v4_nf 192 31 196 d fix192 fix31 fix196 h_d]
+  rw [ite_eq_left (show 0 <= (192:Int) /\ (192:Int) <= 255 /\ 0 <= (31:Int) /\ (31:Int) <= 255 /\ 0 <= (196:Int) /\
+      (196:Int) <= 255 /\ 0 <= d /\ d <= 255 by omega)]
+  simp only [Int.reduceEq, Int.reduceLE, true_and, false_and, and_false, false_or, or_false, true_or, or_true, and_true,
+      and_self, not_false_eq_true, ite_true, ite_false, p0, p1]
 
 /-- N2(c) family lemma, DENY: 192.175.48.0/24 (AS112 direct delegation). -/
 theorem N2c_v4_as112_direct :
     forall (d : Int), inFix61 d ->
     0 <= d -> d <= 255 ->
     os_net_access_os_net_zone_v4_typed 192 175 48 d = 0 := by
-  intro d h_d p0 p1
-  rw [zone_v4_nf 192 175 48 d fix192 fix175 fix48 h_d]
-  rw [ite_eq_left (show 0 <= (192:Int) /\ (192:Int) <= 255 /\ 0 <= (175:Int) /\ (175:Int) <= 255 /\ 0 <=
-      (48:Int) /\ (48:Int) <= 255 /\ 0 <= d /\ d <= 255 by omega)]
-  simp only [Int.reduceEq, Int.reduceLE, true_and, false_and, and_false, false_or, or_false, true_or, or_true,
-    and_true, and_self, not_false_eq_true, ite_true, ite_false, p0, p1]
+  intro d h_d p0 p1; rw [zone_v4_nf 192 175 48 d fix192 fix175 fix48 h_d]
+  rw [ite_eq_left (show 0 <= (192:Int) /\ (192:Int) <= 255 /\ 0 <= (175:Int) /\ (175:Int) <= 255 /\ 0 <= (48:Int) /\
+      (48:Int) <= 255 /\ 0 <= d /\ d <= 255 by omega)]
+  simp only [Int.reduceEq, Int.reduceLE, true_and, false_and, and_false, false_or, or_false, true_or, or_true, and_true,
+      and_self, not_false_eq_true, ite_true, ite_false, p0, p1]
 
 /-- N2(c) family lemma, DENY: 192.52.193.0/24 (AMT). -/
 theorem N2c_v4_amt :
     forall (d : Int), inFix61 d ->
     0 <= d -> d <= 255 ->
     os_net_access_os_net_zone_v4_typed 192 52 193 d = 0 := by
-  intro d h_d p0 p1
-  rw [zone_v4_nf 192 52 193 d fix192 fix52 fix193 h_d]
-  rw [ite_eq_left (show 0 <= (192:Int) /\ (192:Int) <= 255 /\ 0 <= (52:Int) /\ (52:Int) <= 255 /\ 0 <=
-      (193:Int) /\ (193:Int) <= 255 /\ 0 <= d /\ d <= 255 by omega)]
-  simp only [Int.reduceEq, Int.reduceLE, true_and, false_and, and_false, false_or, or_false, true_or, or_true,
-    and_true, and_self, not_false_eq_true, ite_true, ite_false, p0, p1]
+  intro d h_d p0 p1; rw [zone_v4_nf 192 52 193 d fix192 fix52 fix193 h_d]
+  rw [ite_eq_left (show 0 <= (192:Int) /\ (192:Int) <= 255 /\ 0 <= (52:Int) /\ (52:Int) <= 255 /\ 0 <= (193:Int) /\
+      (193:Int) <= 255 /\ 0 <= d /\ d <= 255 by omega)]
+  simp only [Int.reduceEq, Int.reduceLE, true_and, false_and, and_false, false_or, or_false, true_or, or_true, and_true,
+      and_self, not_false_eq_true, ite_true, ite_false, p0, p1]
 
 /-- N2(c) family lemma, DENY: 192.88.99.0/24 (deprecated 6to4 relay anycast). -/
 theorem N2c_v4_relay_6to4 :
     forall (d : Int), inFix61 d ->
     0 <= d -> d <= 255 ->
     os_net_access_os_net_zone_v4_typed 192 88 99 d = 0 := by
-  intro d h_d p0 p1
-  rw [zone_v4_nf 192 88 99 d fix192 fix88 fix99 h_d]
-  rw [ite_eq_left (show 0 <= (192:Int) /\ (192:Int) <= 255 /\ 0 <= (88:Int) /\ (88:Int) <= 255 /\ 0 <=
-      (99:Int) /\ (99:Int) <= 255 /\ 0 <= d /\ d <= 255 by omega)]
-  simp only [Int.reduceEq, Int.reduceLE, true_and, false_and, and_false, false_or, or_false, true_or, or_true,
-    and_true, and_self, not_false_eq_true, ite_true, ite_false, p0, p1]
+  intro d h_d p0 p1; rw [zone_v4_nf 192 88 99 d fix192 fix88 fix99 h_d]
+  rw [ite_eq_left (show 0 <= (192:Int) /\ (192:Int) <= 255 /\ 0 <= (88:Int) /\ (88:Int) <= 255 /\ 0 <= (99:Int) /\
+      (99:Int) <= 255 /\ 0 <= d /\ d <= 255 by omega)]
+  simp only [Int.reduceEq, Int.reduceLE, true_and, false_and, and_false, false_or, or_false, true_or, or_true, and_true,
+      and_self, not_false_eq_true, ite_true, ite_false, p0, p1]
 
 /-- N2(c) family lemma, DENY: 198.18.0.0/15 (benchmarking). -/
 theorem N2c_v4_benchmarking :
     forall (b c d : Int), inFix61 b -> inFix61 c -> inFix61 d ->
     0 <= b -> b <= 255 -> 0 <= c -> c <= 255 -> 0 <= d -> d <= 255 -> 18 <= b -> b <= 19 ->
     os_net_access_os_net_zone_v4_typed 198 b c d = 0 := by
-  intro b c d h_b h_c h_d p0 p1 p2 p3 p4 p5 p6 p7
-  rw [zone_v4_nf 198 b c d fix198 h_b h_c h_d]
-  rw [ite_eq_left (show 0 <= (198:Int) /\ (198:Int) <= 255 /\ 0 <= b /\ b <= 255 /\ 0 <= c /\ c <= 255 /\ 0 <=
-      d /\ d <= 255 by omega)]
-  simp only [Int.reduceEq, Int.reduceLE, true_and, false_and, and_false, false_or, or_false, true_or, or_true,
-    and_true, and_self, not_false_eq_true, ite_true, ite_false, p0, p1, p2, p3, p4, p5, p6, p7]
+  intro b c d h_b h_c h_d p0 p1 p2 p3 p4 p5 p6 p7; rw [zone_v4_nf 198 b c d fix198 h_b h_c h_d]
+  rw [ite_eq_left (show 0 <= (198:Int) /\ (198:Int) <= 255 /\ 0 <= b /\ b <= 255 /\ 0 <= c /\ c <= 255 /\ 0 <= d /\ d <=
+      255 by omega)]
+  simp only [Int.reduceEq, Int.reduceLE, true_and, false_and, and_false, false_or, or_false, true_or, or_true, and_true,
+      and_self, not_false_eq_true, ite_true, ite_false, p0, p1, p2, p3, p4, p5, p6, p7]
 
 /-- N2(c) family lemma, DENY: 224.0.0.0/4 and 240.0.0.0/4 (multicast, reserved, limited broadcast). -/
 theorem N2c_v4_multicast_reserved :
     forall (a b c d : Int), inFix61 a -> inFix61 b -> inFix61 c -> inFix61 d ->
     0 <= a -> a <= 255 -> 0 <= b -> b <= 255 -> 0 <= c -> c <= 255 -> 0 <= d -> d <= 255 -> 224 <= a ->
     os_net_access_os_net_zone_v4_typed a b c d = 0 := by
-  intro a b c d h_a h_b h_c h_d p0 p1 p2 p3 p4 p5 p6 p7 p8
-  rw [zone_v4_nf a b c d h_a h_b h_c h_d]
-  rw [ite_eq_left (show 0 <= a /\ a <= 255 /\ 0 <= b /\ b <= 255 /\ 0 <= c /\ c <= 255 /\ 0 <= d /\ d <= 255
-      by omega)]
-  simp only [Int.reduceEq, Int.reduceLE, true_and, false_and, and_false, false_or, or_false, true_or, or_true,
-    and_true, and_self, not_false_eq_true, ite_true, ite_false, p0, p1, p2, p3, p4, p5, p6, p7, p8]
+  intro a b c d h_a h_b h_c h_d p0 p1 p2 p3 p4 p5 p6 p7 p8; rw [zone_v4_nf a b c d h_a h_b h_c h_d]
+  rw [ite_eq_left (show 0 <= a /\ a <= 255 /\ 0 <= b /\ b <= 255 /\ 0 <= c /\ c <= 255 /\ 0 <= d /\ d <= 255 by omega)]
+  simp only [Int.reduceEq, Int.reduceLE, true_and, false_and, and_false, false_or, or_false, true_or, or_true, and_true,
+      and_self, not_false_eq_true, ite_true, ite_false, p0, p1, p2, p3, p4, p5, p6, p7, p8]
 
 /-- N2(c) family lemma, LOOPBACK: 127.0.0.0/8. -/
 theorem N2c_v4_loopback :
     forall (b c d : Int), inFix61 b -> inFix61 c -> inFix61 d ->
     0 <= b -> b <= 255 -> 0 <= c -> c <= 255 -> 0 <= d -> d <= 255 ->
     os_net_access_os_net_zone_v4_typed 127 b c d = 1 := by
-  intro b c d h_b h_c h_d p0 p1 p2 p3 p4 p5
-  rw [zone_v4_nf 127 b c d fix127 h_b h_c h_d]
-  rw [ite_eq_left (show 0 <= (127:Int) /\ (127:Int) <= 255 /\ 0 <= b /\ b <= 255 /\ 0 <= c /\ c <= 255 /\ 0 <=
-      d /\ d <= 255 by omega)]
-  simp only [Int.reduceEq, Int.reduceLE, true_and, false_and, and_false, false_or, or_false, true_or, or_true,
-    and_true, and_self, not_false_eq_true, ite_true, ite_false, p0, p1, p2, p3, p4, p5]
+  intro b c d h_b h_c h_d p0 p1 p2 p3 p4 p5; rw [zone_v4_nf 127 b c d fix127 h_b h_c h_d]
+  rw [ite_eq_left (show 0 <= (127:Int) /\ (127:Int) <= 255 /\ 0 <= b /\ b <= 255 /\ 0 <= c /\ c <= 255 /\ 0 <= d /\ d <=
+      255 by omega)]
+  simp only [Int.reduceEq, Int.reduceLE, true_and, false_and, and_false, false_or, or_false, true_or, or_true, and_true,
+      and_self, not_false_eq_true, ite_true, ite_false, p0, p1, p2, p3, p4, p5]
 
 /-- N2(c) family lemma, LAN: 10.0.0.0/8 (RFC 1918). -/
 theorem N2c_v4_rfc1918_10 :
     forall (b c d : Int), inFix61 b -> inFix61 c -> inFix61 d ->
     0 <= b -> b <= 255 -> 0 <= c -> c <= 255 -> 0 <= d -> d <= 255 ->
     os_net_access_os_net_zone_v4_typed 10 b c d = 2 := by
-  intro b c d h_b h_c h_d p0 p1 p2 p3 p4 p5
-  rw [zone_v4_nf 10 b c d fix10 h_b h_c h_d]
-  rw [ite_eq_left (show 0 <= (10:Int) /\ (10:Int) <= 255 /\ 0 <= b /\ b <= 255 /\ 0 <= c /\ c <= 255 /\ 0 <= d
-      /\ d <= 255 by omega)]
-  simp only [Int.reduceEq, Int.reduceLE, true_and, false_and, and_false, false_or, or_false, true_or, or_true,
-    and_true, and_self, not_false_eq_true, ite_true, ite_false, p0, p1, p2, p3, p4, p5]
+  intro b c d h_b h_c h_d p0 p1 p2 p3 p4 p5; rw [zone_v4_nf 10 b c d fix10 h_b h_c h_d]
+  rw [ite_eq_left (show 0 <= (10:Int) /\ (10:Int) <= 255 /\ 0 <= b /\ b <= 255 /\ 0 <= c /\ c <= 255 /\ 0 <= d /\ d <=
+      255 by omega)]
+  simp only [Int.reduceEq, Int.reduceLE, true_and, false_and, and_false, false_or, or_false, true_or, or_true, and_true,
+      and_self, not_false_eq_true, ite_true, ite_false, p0, p1, p2, p3, p4, p5]
 
 /-- N2(c) family lemma, LAN: 172.16.0.0/12 (RFC 1918). -/
 theorem N2c_v4_rfc1918_172 :
     forall (b c d : Int), inFix61 b -> inFix61 c -> inFix61 d ->
     0 <= b -> b <= 255 -> 0 <= c -> c <= 255 -> 0 <= d -> d <= 255 -> 16 <= b -> b <= 31 ->
     os_net_access_os_net_zone_v4_typed 172 b c d = 2 := by
-  intro b c d h_b h_c h_d p0 p1 p2 p3 p4 p5 p6 p7
-  rw [zone_v4_nf 172 b c d fix172 h_b h_c h_d]
-  rw [ite_eq_left (show 0 <= (172:Int) /\ (172:Int) <= 255 /\ 0 <= b /\ b <= 255 /\ 0 <= c /\ c <= 255 /\ 0 <=
-      d /\ d <= 255 by omega)]
-  simp only [Int.reduceEq, Int.reduceLE, true_and, false_and, and_false, false_or, or_false, true_or, or_true,
-    and_true, and_self, not_false_eq_true, ite_true, ite_false, p0, p1, p2, p3, p4, p5, p6, p7]
+  intro b c d h_b h_c h_d p0 p1 p2 p3 p4 p5 p6 p7; rw [zone_v4_nf 172 b c d fix172 h_b h_c h_d]
+  rw [ite_eq_left (show 0 <= (172:Int) /\ (172:Int) <= 255 /\ 0 <= b /\ b <= 255 /\ 0 <= c /\ c <= 255 /\ 0 <= d /\ d <=
+      255 by omega)]
+  simp only [Int.reduceEq, Int.reduceLE, true_and, false_and, and_false, false_or, or_false, true_or, or_true, and_true,
+      and_self, not_false_eq_true, ite_true, ite_false, p0, p1, p2, p3, p4, p5, p6, p7]
 
 /-- N2(c) family lemma, LAN: 192.168.0.0/16 (RFC 1918). -/
 theorem N2c_v4_rfc1918_192 :
     forall (c d : Int), inFix61 c -> inFix61 d ->
     0 <= c -> c <= 255 -> 0 <= d -> d <= 255 ->
     os_net_access_os_net_zone_v4_typed 192 168 c d = 2 := by
-  intro c d h_c h_d p0 p1 p2 p3
-  rw [zone_v4_nf 192 168 c d fix192 fix168 h_c h_d]
-  rw [ite_eq_left (show 0 <= (192:Int) /\ (192:Int) <= 255 /\ 0 <= (168:Int) /\ (168:Int) <= 255 /\ 0 <= c /\
-      c <= 255 /\ 0 <= d /\ d <= 255 by omega)]
-  simp only [Int.reduceEq, Int.reduceLE, true_and, false_and, and_false, false_or, or_false, true_or, or_true,
-    and_true, and_self, not_false_eq_true, ite_true, ite_false, p0, p1, p2, p3]
+  intro c d h_c h_d p0 p1 p2 p3; rw [zone_v4_nf 192 168 c d fix192 fix168 h_c h_d]
+  rw [ite_eq_left (show 0 <= (192:Int) /\ (192:Int) <= 255 /\ 0 <= (168:Int) /\ (168:Int) <= 255 /\ 0 <= c /\ c <= 255
+      /\ 0 <= d /\ d <= 255 by omega)]
+  simp only [Int.reduceEq, Int.reduceLE, true_and, false_and, and_false, false_or, or_false, true_or, or_true, and_true,
+      and_self, not_false_eq_true, ite_true, ite_false, p0, p1, p2, p3]
 
 /-- N2(c) family lemma, LAN: 100.64.0.0/10 (RFC 6598) minus the 100.100.100.200 metadata override. -/
 theorem N2c_v4_cgnat :
@@ -2562,12 +2284,11 @@ theorem N2c_v4_cgnat :
     0 <= b -> b <= 255 -> 0 <= c -> c <= 255 -> 0 <= d -> d <= 255 -> 64 <= b -> b <= 127 -> (Not (b = 100 /\
         c = 100 /\ d = 200)) ->
     os_net_access_os_net_zone_v4_typed 100 b c d = 2 := by
-  intro b c d h_b h_c h_d p0 p1 p2 p3 p4 p5 p6 p7 p8
-  rw [zone_v4_nf 100 b c d fix100 h_b h_c h_d]
-  rw [ite_eq_left (show 0 <= (100:Int) /\ (100:Int) <= 255 /\ 0 <= b /\ b <= 255 /\ 0 <= c /\ c <= 255 /\ 0 <=
-      d /\ d <= 255 by omega)]
-  simp only [Int.reduceEq, Int.reduceLE, true_and, false_and, and_false, false_or, or_false, true_or, or_true,
-    and_true, and_self, not_false_eq_true, ite_true, ite_false, p0, p1, p2, p3, p4, p5, p6, p7, p8]
+  intro b c d h_b h_c h_d p0 p1 p2 p3 p4 p5 p6 p7 p8; rw [zone_v4_nf 100 b c d fix100 h_b h_c h_d]
+  rw [ite_eq_left (show 0 <= (100:Int) /\ (100:Int) <= 255 /\ 0 <= b /\ b <= 255 /\ 0 <= c /\ c <= 255 /\ 0 <= d /\ d <=
+      255 by omega)]
+  simp only [Int.reduceEq, Int.reduceLE, true_and, false_and, and_false, false_or, or_false, true_or, or_true, and_true,
+      and_self, not_false_eq_true, ite_true, ite_false, p0, p1, p2, p3, p4, p5, p6, p7, p8]
 
 /-- N2(d): for in-range hextets the IPv6 zone is exactly the case of Appendix A.4a that applies. -/
 theorem N2d_zone_v6_cases : forall (h0 h1 h2 h3 h4 h5 h6 h7 : Int), inFix61 h0 -> inFix61 h1 -> inFix61 h2 ->
@@ -2603,49 +2324,31 @@ theorem N2d_zone_v6_cases : forall (h0 h1 h2 h3 h4 h5 h6 h7 : Int), inFix61 h0 -
       Not (8192 <= h0 /\ h0 <= 16383 /\ os_net_access_os_net_v6_gua_deny_p_typed h0 h1 = false)) ->
       os_net_access_os_net_zone_v6_typed h0 h1 h2 h3 h4 h5 h6 h7 = 0) := by
   intro h0 h1 h2 h3 h4 h5 h6 h7 g0 g1 g2 g3 g4 g5 g6 g7 hr
-  have nf := zone_v6_nf h0 h1 h2 h3 h4 h5 h6 h7 g0 g1 g2 g3 g4 g5 g6 g7
-  rw [ite_eq_left hr] at nf
-  have a0 := (hr).1
-  have b0 := (hr).2.1
-  have a1 := (hr).2.2.1
-  have b1 := (hr).2.2.2.1
-  have a2 := (hr).2.2.2.2.1
-  have b2 := (hr).2.2.2.2.2.1
-  have a3 := (hr).2.2.2.2.2.2.1
-  have b3 := (hr).2.2.2.2.2.2.2.1
-  have a4 := (hr).2.2.2.2.2.2.2.2.1
-  have b4 := (hr).2.2.2.2.2.2.2.2.2.1
-  have a5 := (hr).2.2.2.2.2.2.2.2.2.2.1
-  have b5 := (hr).2.2.2.2.2.2.2.2.2.2.2.1
-  have a6 := (hr).2.2.2.2.2.2.2.2.2.2.2.2.1
-  have b6 := (hr).2.2.2.2.2.2.2.2.2.2.2.2.2.1
-  have a7 := (hr).2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-  have b7 := (hr).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+  have nf := zone_v6_nf h0 h1 h2 h3 h4 h5 h6 h7 g0 g1 g2 g3 g4 g5 g6 g7; rw [ite_eq_left hr] at nf; have a0 := hr.1
+  have b0 := hr.2.1; have a1 := hr.2.2.1; have b1 := hr.2.2.2.1; have a2 := hr.2.2.2.2.1; have b2 := hr.2.2.2.2.2.1
+  have a3 := hr.2.2.2.2.2.2.1; have b3 := hr.2.2.2.2.2.2.2.1; have a4 := hr.2.2.2.2.2.2.2.2.1
+  have b4 := hr.2.2.2.2.2.2.2.2.2.1; have a5 := hr.2.2.2.2.2.2.2.2.2.2.1; have b5 := hr.2.2.2.2.2.2.2.2.2.2.2.1
+  have a6 := hr.2.2.2.2.2.2.2.2.2.2.2.2.1; have b6 := hr.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+  have a7 := hr.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have b7 := hr.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
   rw [shr8 a6 b6, shr8 a7 b7, and255 a6 b6, and255 a7 b7] at nf
   have gd : os_net_access_os_net_v6_gua_deny_p_typed h0 h1 = false <->
       Not (h0 = 8193 /\ h1 < 512 \/ h0 = 8193 /\ h1 = 3512 \/ h0 = 8194 \/ h0 = 16383 /\ h1 < 4096) := by
     rw [Bool.eq_false_iff, ne_eq, gua_iff h0 h1 g0 g1]
-  refine (And.intro (fun h => ?_) (And.intro (fun h => ?_) (And.intro (fun h => ?_) (And.intro (fun h => ?_)
-      (And.intro (fun h => ?_) (And.intro (fun h => ?_) (And.intro (fun h => ?_) (fun h => ?_))))))))
+  refine (And.intro (fun h => ?_) (And.intro (fun h => ?_) (And.intro (fun h => ?_) (And.intro (fun h => ?_) (And.intro
+      (fun h => ?_) (And.intro (fun h => ?_) (And.intro (fun h => ?_) (fun h => ?_))))))))
   . rw [nf, ite_eq_left (by omega), ite_eq_left (by omega)]
   . rw [nf, ite_eq_left (by omega), ite_eq_right (by omega)]
   . rw [nf, ite_eq_right (by omega), ite_eq_left (by omega)]
   . rw [nf, ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_left (by omega)]
   . rw [nf, ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_left h]
-  . rw [nf, ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right h.2.2,
-      ite_eq_left (And.intro (h.1) (h.2.1))]
+  . rw [nf, ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right h.2.2, ite_eq_left
+        (And.intro h.1 h.2.1)]
   . have hg := gd.mp h.2.2
-    rw [nf, ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right
-        (by omega),
-      ite_eq_right (by omega), ite_eq_left (And.intro (h.1) (And.intro (h.2.1) (hg)))]
-  . have n1 := (h).1
-    have n2 := (h).2.1
-    have n3 := (h).2.2.1
-    have n4 := (h).2.2.2.1
-    have n5 := (h).2.2.2.2
-    rw [nf, ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right n2, ite_eq_right n3, ite_eq_right
-        n4,
-      ite_eq_right (fun hh => n5 (And.intro (hh.1) (And.intro (hh.2.1) (gd.mpr hh.2.2))))]
+    rw [nf, ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega),
+        ite_eq_right (by omega), ite_eq_left (And.intro h.1 (And.intro h.2.1 hg))]
+  . have n1 := h.1; have n2 := h.2.1; have n3 := h.2.2.1; have n4 := h.2.2.2.1; have n5 := h.2.2.2.2
+    rw [nf, ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right n2, ite_eq_right n3, ite_eq_right n4,
+        ite_eq_right (fun hh => n5 (And.intro hh.1 (And.intro hh.2.1 (gd.mpr hh.2.2))))]
 
 /-- N9: the redirect decision is in {0, 1, 2}, is 0 off the valid domain, follows same-origin hops (1), and
     follows cross-origin hops (2) only for a safe method without a body. -/
@@ -2689,36 +2392,29 @@ theorem N9_redirect_policy : forall (hop_count max_redirects cur_scheme next_sch
          (has_body = 0 \/ has_body = 1) /\
          (status = 301 \/ status = 302 \/ status = 303 \/ status = 307 \/ status = 308)) /\
        same_origin = 0 /\ safe_method = 1 /\ has_body = 0)) := by
-  intro hop_count max_redirects cur_scheme next_scheme same_origin status safe_method has_body g1 g2 g3 g4 g5
-      g6 g7 g8
-  rw [redirect_nf hop_count max_redirects cur_scheme next_scheme same_origin status safe_method has_body
-    g1 g2 g3 g4 g5 g6 g7 g8]
-  by_cases hv : (0 <= max_redirects /\ max_redirects <= 5 /\ 0 <= hop_count /\ hop_count < max_redirects /\
-      cur_scheme = 1 /\
-         next_scheme = 1 /\ (same_origin = 0 \/ same_origin = 1) /\ (safe_method = 0 \/ safe_method = 1) /\
-         (has_body = 0 \/ has_body = 1) /\
-         (status = 301 \/ status = 302 \/ status = 303 \/ status = 307 \/ status = 308))
-  . rw [ite_eq_left hv]
-    have so := hv.2.2.2.2.2.2.1
-    by_cases hs : same_origin = 1
+  intro hop_count max_redirects cur_scheme next_scheme same_origin status safe_method has_body g1 g2 g3 g4 g5 g6 g7 g8
+  rw [redirect_nf hop_count max_redirects cur_scheme next_scheme same_origin status safe_method has_body g1 g2 g3 g4 g5
+      g6 g7 g8]
+  by_cases hv : (0 <= max_redirects /\ max_redirects <= 5 /\ 0 <= hop_count /\ hop_count < max_redirects /\ cur_scheme =
+      1 /\ next_scheme = 1 /\ (same_origin = 0 \/ same_origin = 1) /\ (safe_method = 0 \/ safe_method = 1) /\ (has_body
+      = 0 \/ has_body = 1) /\ (status = 301 \/ status = 302 \/ status = 303 \/ status = 307 \/ status = 308))
+  . rw [ite_eq_left hv]; have so := hv.2.2.2.2.2.2.1; by_cases hs : same_origin = 1
     . rw [ite_eq_left hs]
       exact (And.intro (Or.inr (Or.inl rfl)) (And.intro (fun h => absurd hv h) (And.intro (Iff.intro (fun _ =>
-          (And.intro (hv) (hs))) (fun _ => rfl)) (Iff.intro (fun h => absurd h (by decide)) (fun h => absurd
+          (And.intro hv hs)) (fun _ => rfl)) (Iff.intro (fun h => absurd h (by decide)) (fun h => absurd
           hs (by omega))))))
-    . rw [ite_eq_right hs]
-      by_cases hb : safe_method = 1 /\ has_body = 0
+    . rw [ite_eq_right hs]; by_cases hb : safe_method = 1 /\ has_body = 0
       . rw [ite_eq_left hb]
-        exact (And.intro (Or.inr (Or.inr rfl)) (And.intro (fun h => absurd hv h) (And.intro (Iff.intro (fun h
-            => absurd h (by decide)) (fun h => absurd h.2 hs)) (Iff.intro (fun _ => (And.intro (hv) (And.intro
-            (by omega) (And.intro (hb.1) (hb.2))))) (fun _ => rfl)))))
+        exact (And.intro (Or.inr (Or.inr rfl)) (And.intro (fun h => absurd hv h) (And.intro (Iff.intro (fun h => absurd
+            h (by decide)) (fun h => absurd h.2 hs)) (Iff.intro (fun _ => (And.intro hv (And.intro (by omega) (And.intro
+            hb.1 hb.2)))) (fun _ => rfl)))))
       . rw [ite_eq_right hb]
-        exact (And.intro (Or.inl rfl) (And.intro (fun _ => rfl) (And.intro (Iff.intro (fun h => absurd h
-            (by decide)) (fun h => absurd h.2 hs)) (Iff.intro (fun h => absurd h (by decide)) (fun h => absurd
-            (And.intro (h.2.2.1) (h.2.2.2)) hb)))))
+        exact (And.intro (Or.inl rfl) (And.intro (fun _ => rfl) (And.intro (Iff.intro (fun h => absurd h (by decide))
+            (fun h => absurd h.2 hs)) (Iff.intro (fun h => absurd h (by decide)) (fun h => absurd (And.intro h.2.2.1
+            h.2.2.2) hb)))))
   . rw [ite_eq_right hv]
-    exact (And.intro (Or.inl rfl) (And.intro (fun _ => rfl) (And.intro (Iff.intro (fun h => absurd h
-        (by decide)) (fun h => absurd h.1 hv)) (Iff.intro (fun h => absurd h (by decide)) (fun h => absurd h.1
-        hv)))))
+    exact (And.intro (Or.inl rfl) (And.intro (fun _ => rfl) (And.intro (Iff.intro (fun h => absurd h (by decide)) (fun h
+        => absurd h.1 hv)) (Iff.intro (fun h => absurd h (by decide)) (fun h => absurd h.1 hv)))))
 
 /-- N13: an ancestor chain is alive exactly when the depth is in 0..8 and every hop word is canonical
     (31 below the depth, 0 at or above it). -/
@@ -2733,8 +2429,7 @@ theorem N13_chain_alive_canonical : forall (depth h0 h1 h2 h3 h4 h5 h6 h7 : Int)
        (6 < depth -> h6 = 31) /\ (depth <= 6 -> h6 = 0) /\ (7 < depth -> h7 = 31) /\ (depth <= 7 -> h7 = 0)))
            := by
   intro depth h0 h1 h2 h3 h4 h5 h6 h7 h_depth h_h0 h_h1 h_h2 h_h3 h_h4 h_h5 h_h6 h_h7
-  rw [chain_iff h_depth h_h0 h_h1 h_h2 h_h3 h_h4 h_h5 h_h6 h_h7]
-  simp only [Int.not_lt, ge_iff_le]
+  rw [chain_iff h_depth h_h0 h_h1 h_h2 h_h3 h_h4 h_h5 h_h6 h_h7]; simp only [Int.not_lt, ge_iff_le]
 
 /-- N16 for redirect_step: every value outside a parameter's domain forces the result 0. -/
 theorem N16_redirect_step : forall (hop_count max_redirects cur_scheme next_scheme same_origin status
@@ -2764,14 +2459,13 @@ theorem N16_redirect_step : forall (hop_count max_redirects cur_scheme next_sche
       cur_scheme next_scheme same_origin status safe_method has_body = 0) /\
     (Not (has_body = 0 \/ has_body = 1) -> os_net_access_os_net_redirect_step_typed hop_count max_redirects
       cur_scheme next_scheme same_origin status safe_method has_body = 0) := by
-  intro hop_count max_redirects cur_scheme next_scheme same_origin status safe_method has_body g1 g2 g3 g4 g5
-      g6 g7 g8
-  rw [redirect_nf hop_count max_redirects cur_scheme next_scheme same_origin status safe_method has_body
-    g1 g2 g3 g4 g5 g6 g7 g8]
+  intro hop_count max_redirects cur_scheme next_scheme same_origin status safe_method has_body g1 g2 g3 g4 g5 g6 g7 g8
+  rw [redirect_nf hop_count max_redirects cur_scheme next_scheme same_origin status safe_method has_body g1 g2 g3 g4 g5
+      g6 g7 g8]
   refine (And.intro (fun hd => ?_) (And.intro (fun hd => ?_) (And.intro (fun hd => ?_) (And.intro (fun hd =>
       ?_) (And.intro (fun hd => ?_) (And.intro (fun hd => ?_) (And.intro (fun hd => ?_) (fun hd => ?_))))))))
-  . exact ite_eq_right (fun hv => hd (And.intro (hv.2.2.1) (by omega)))
-  . exact ite_eq_right (fun hv => hd (And.intro (hv.1) (hv.2.1)))
+  . exact ite_eq_right (fun hv => hd (And.intro hv.2.2.1 (by omega)))
+  . exact ite_eq_right (fun hv => hd (And.intro hv.1 hv.2.1))
   . exact ite_eq_right (fun hv => hd hv.2.2.2.2.1)
   . exact ite_eq_right (fun hv => hd hv.2.2.2.2.2.1)
   . exact ite_eq_right (fun hv => hd hv.2.2.2.2.2.2.1)
@@ -2785,12 +2479,11 @@ theorem N16_zone_v4 : forall (a b c d : Int), inFix61 a -> inFix61 b -> inFix61 
     (Not (0 <= b /\ b <= 255) -> os_net_access_os_net_zone_v4_typed a b c d = 0) /\
     (Not (0 <= c /\ c <= 255) -> os_net_access_os_net_zone_v4_typed a b c d = 0) /\
     (Not (0 <= d /\ d <= 255) -> os_net_access_os_net_zone_v4_typed a b c d = 0) := by
-  intro a b c d ha hb hc hd
-  rw [zone_v4_nf a b c d ha hb hc hd]
-  exact (And.intro (fun h => ite_eq_right (fun r => h (And.intro (r.1) (r.2.1)))) (And.intro (fun h =>
-      ite_eq_right (fun r => h (And.intro (r.2.2.1) (r.2.2.2.1)))) (And.intro (fun h => ite_eq_right (fun r =>
-      h (And.intro (r.2.2.2.2.1) (r.2.2.2.2.2.1)))) (fun h => ite_eq_right (fun r => h (And.intro
-      (r.2.2.2.2.2.2.1) (r.2.2.2.2.2.2.2)))))))
+  intro a b c d ha hb hc hd; rw [zone_v4_nf a b c d ha hb hc hd]
+  exact (And.intro (fun h => ite_eq_right (fun r => h (And.intro r.1 r.2.1))) (And.intro (fun h =>
+      ite_eq_right (fun r => h (And.intro r.2.2.1 r.2.2.2.1))) (And.intro (fun h => ite_eq_right (fun r =>
+      h (And.intro r.2.2.2.2.1 r.2.2.2.2.2.1))) (fun h => ite_eq_right (fun r => h (And.intro
+      r.2.2.2.2.2.2.1 r.2.2.2.2.2.2.2))))))
 
 /-- N16 for zone_v6: a hextet outside 0..65535 forces the zone 0 (DENY). -/
 theorem N16_zone_v6 : forall (h0 h1 h2 h3 h4 h5 h6 h7 : Int), inFix61 h0 -> inFix61 h1 -> inFix61 h2 ->
@@ -2804,8 +2497,7 @@ theorem N16_zone_v6 : forall (h0 h1 h2 h3 h4 h5 h6 h7 : Int), inFix61 h0 -> inFi
     (Not (0 <= h5 /\ h5 <= 65535) -> os_net_access_os_net_zone_v6_typed h0 h1 h2 h3 h4 h5 h6 h7 = 0) /\
     (Not (0 <= h6 /\ h6 <= 65535) -> os_net_access_os_net_zone_v6_typed h0 h1 h2 h3 h4 h5 h6 h7 = 0) /\
     (Not (0 <= h7 /\ h7 <= 65535) -> os_net_access_os_net_zone_v6_typed h0 h1 h2 h3 h4 h5 h6 h7 = 0) := by
-  intro h0 h1 h2 h3 h4 h5 h6 h7 g0 g1 g2 g3 g4 g5 g6 g7
-  rw [zone_v6_nf h0 h1 h2 h3 h4 h5 h6 h7 g0 g1 g2 g3 g4 g5 g6 g7]
+  intro h0 h1 h2 h3 h4 h5 h6 h7 g0 g1 g2 g3 g4 g5 g6 g7; rw [zone_v6_nf h0 h1 h2 h3 h4 h5 h6 h7 g0 g1 g2 g3 g4 g5 g6 g7]
   refine (And.intro (fun h => ite_eq_right (fun r => h ?_)) (And.intro (fun h => ite_eq_right (fun r => h ?_))
       (And.intro (fun h => ite_eq_right (fun r => h ?_)) (And.intro (fun h => ite_eq_right (fun r => h ?_))
       (And.intro (fun h => ite_eq_right (fun r => h ?_)) (And.intro (fun h => ite_eq_right (fun r => h ?_))
@@ -2882,8 +2574,8 @@ theorem N2_zone_classification :
       Not (64512 <= h0 /\ h0 <= 65023) /\
       Not (8192 <= h0 /\ h0 <= 16383 /\ os_net_access_os_net_v6_gua_deny_p_typed h0 h1 = false)) ->
       os_net_access_os_net_zone_v6_typed h0 h1 h2 h3 h4 h5 h6 h7 = 0)) := by
-  exact (And.intro (N2_zone_v4_spec) (And.intro (N2_zone_v6_spec) (And.intro (N2a_zone_range) (And.intro
-      (N2b_zone_malformed) (And.intro (N2c_zone_v4_iff) (N2d_zone_v6_cases))))))
+  exact (And.intro N2_zone_v4_spec (And.intro N2_zone_v6_spec (And.intro N2a_zone_range (And.intro N2b_zone_malformed
+      (And.intro N2c_zone_v4_iff N2d_zone_v6_cases)))))
 
 
 -- ===========================================================================
@@ -2930,43 +2622,19 @@ theorem N1_resolve :
         lease_exp <= 4503599627370495 /\
         (lease_exp = 0 \/ 1 <= now_ms /\ now_ms <= lease_exp) /\
         quarantined = 0 := by
-  intro cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep live_net_ep
-      cap_slot_ep live_slot_ep now_ms lease_exp quarantined dom_untrusted dom_hwm dom_fhwm dom_sinks cap_kind
-      cap_ops cap_flags cap_sinks cap_schemes cap_tls cap_pmin cap_pmax req_op req_scheme req_port host_match
-      host_ip needs_query conn_room h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom
-      h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp
-      h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags
-      h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match
-      h_host_ip h_needs_query h_conn_room
-  intro hok
-  have E := (resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen
-      h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined
-      h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks
-      h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip
-      h_needs_query h_conn_room).mp hok
-  refine And.intro E.1 ?_
-  refine And.intro E.2.1 ?_
-  refine And.intro E.2.2.1 ?_
-  refine And.intro E.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  exact E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13
+    h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 hok
+  have E := (resolve_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26
+    h27 h28 h29 h30 h31 h32 h33 h34).mp hok
+  have E1 := E.2.2.2.2.2.2.2.2.2.2; have E2 := E1.2.2.2.2.2.2.2.2.2.2
+  refine And.intro E.1 ?_; refine And.intro E.2.1 ?_; refine And.intro E.2.2.1 ?_; refine And.intro E.2.2.2.1 ?_
+  refine And.intro E.2.2.2.2.1 ?_; refine And.intro E.2.2.2.2.2.1 ?_; refine And.intro E.2.2.2.2.2.2.1 ?_
+  refine And.intro E.2.2.2.2.2.2.2.1 ?_; refine And.intro E.2.2.2.2.2.2.2.2.1 ?_
+  refine And.intro E.2.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E1.1 ?_; refine And.intro E1.2.1 ?_
+  refine And.intro E1.2.2.1 ?_; refine And.intro E1.2.2.2.1 ?_; refine And.intro E1.2.2.2.2.1 ?_
+  refine And.intro E1.2.2.2.2.2.1 ?_; refine And.intro E1.2.2.2.2.2.2.1 ?_; refine And.intro E1.2.2.2.2.2.2.2.1 ?_
+  refine And.intro E1.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E1.2.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E2.1 ?_
+  refine And.intro E2.2.1 ?_; exact E2.2.2.1
 
 theorem N1_dial :
     forall (cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep
@@ -3009,43 +2677,19 @@ theorem N1_dial :
         lease_exp <= 4503599627370495 /\
         (lease_exp = 0 \/ 1 <= now_ms /\ now_ms <= lease_exp) /\
         quarantined = 0 := by
-  intro cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep live_net_ep
-      cap_slot_ep live_slot_ep now_ms lease_exp quarantined dom_untrusted dom_hwm dom_fhwm dom_sinks cap_kind
-      cap_ops cap_flags cap_sinks cap_zones cap_schemes cap_tls cap_pmin cap_pmax req_op req_scheme req_port
-      req_zone host_match host_ip lo_dev conn_room h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner
-      h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms
-      h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops
-      h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme
-      h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room
-  intro hok
-  have E := (dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen
-      h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined
-      h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks
-      h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone
-      h_host_match h_host_ip h_lo_dev h_conn_room).mp hok
-  refine And.intro E.1 ?_
-  refine And.intro E.2.1 ?_
-  refine And.intro E.2.2.1 ?_
-  refine And.intro E.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  exact E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12
+    h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 hok
+  have E := (dial_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27
+    h28 h29 h30 h31 h32 h33 h34 h35 h36).mp hok
+  have E1 := E.2.2.2.2.2.2.2.2.2.2; have E2 := E1.2.2.2.2.2.2.2.2.2.2
+  refine And.intro E.1 ?_; refine And.intro E.2.1 ?_; refine And.intro E.2.2.1 ?_; refine And.intro E.2.2.2.1 ?_
+  refine And.intro E.2.2.2.2.1 ?_; refine And.intro E.2.2.2.2.2.1 ?_; refine And.intro E.2.2.2.2.2.2.1 ?_
+  refine And.intro E.2.2.2.2.2.2.2.1 ?_; refine And.intro E.2.2.2.2.2.2.2.2.1 ?_
+  refine And.intro E.2.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E1.1 ?_; refine And.intro E1.2.1 ?_
+  refine And.intro E1.2.2.1 ?_; refine And.intro E1.2.2.2.1 ?_; refine And.intro E1.2.2.2.2.1 ?_
+  refine And.intro E1.2.2.2.2.2.1 ?_; refine And.intro E1.2.2.2.2.2.2.1 ?_; refine And.intro E1.2.2.2.2.2.2.2.1 ?_
+  refine And.intro E1.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E1.2.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E2.1 ?_
+  refine And.intro E2.2.1 ?_; exact E2.2.2.1
 
 theorem N1_flow :
     forall (cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep
@@ -3092,46 +2736,20 @@ theorem N1_flow :
         lease_exp <= 4503599627370495 /\
         (lease_exp = 0 \/ 1 <= now_ms /\ now_ms <= lease_exp) /\
         quarantined = 0 := by
-  intro cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep live_net_ep
-      cap_slot_ep live_slot_ep now_ms lease_exp quarantined dom_untrusted dom_hwm dom_fhwm dom_sinks cap_kind
-      cap_ops cap_flags cap_sinks cap_zones cap_schemes cap_tls cap_pmin cap_pmax req_scheme req_port req_zone
-      host_match host_ip lo_dev conn_room fs_cap_kind fs_cap_flags fs_cid_pinned fs_req_sink obj_size
-      max_req_bytes flow_method path_match max_redirects h_cap_active h_anc_alive h_cap_boot h_live_boot
-      h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep
-      h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops
-      h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme
-      h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags
-      h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects
-  intro hok
-  have E := (flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen
-      h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined
-      h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks
-      h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone
-      h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink
-      h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok
-  refine And.intro E.1 ?_
-  refine And.intro E.2.1 ?_
-  refine And.intro E.2.2.1 ?_
-  refine And.intro E.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  exact E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8
+    h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37
+    h38 h39 h40 h41 h42 h43 h44 hok
+  have E := (flow_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27
+    h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44).mp hok
+  have E1 := E.2.2.2.2.2.2.2.2.2.2; have E2 := E1.2.2.2.2.2.2.2.2.2.2
+  refine And.intro E.1 ?_; refine And.intro E.2.1 ?_; refine And.intro E.2.2.1 ?_; refine And.intro E.2.2.2.1 ?_
+  refine And.intro E.2.2.2.2.1 ?_; refine And.intro E.2.2.2.2.2.1 ?_; refine And.intro E.2.2.2.2.2.2.1 ?_
+  refine And.intro E.2.2.2.2.2.2.2.1 ?_; refine And.intro E.2.2.2.2.2.2.2.2.1 ?_
+  refine And.intro E.2.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E1.1 ?_; refine And.intro E1.2.1 ?_
+  refine And.intro E1.2.2.1 ?_; refine And.intro E1.2.2.2.1 ?_; refine And.intro E1.2.2.2.2.1 ?_
+  refine And.intro E1.2.2.2.2.2.1 ?_; refine And.intro E1.2.2.2.2.2.2.1 ?_; refine And.intro E1.2.2.2.2.2.2.2.1 ?_
+  refine And.intro E1.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E1.2.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E2.1 ?_
+  refine And.intro E2.2.1 ?_; exact E2.2.2.1
 
 theorem N1_listen :
     forall (cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep
@@ -3171,41 +2789,19 @@ theorem N1_listen :
         lease_exp <= 4503599627370495 /\
         (lease_exp = 0 \/ 1 <= now_ms /\ now_ms <= lease_exp) /\
         quarantined = 0 := by
-  intro cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep live_net_ep
-      cap_slot_ep live_slot_ep now_ms lease_exp quarantined dom_untrusted cap_kind cap_ops cap_flags cap_sinks
-      cap_zones cap_schemes cap_tls cap_pmin cap_pmax req_op req_scheme req_port bind_zone lo_dev listen_room
-      h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen
-      h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined
-      h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls
-      h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room
-  intro hok
-  have E := (listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen
-      h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined
-      h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls
-      h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok
-  refine And.intro E.1 ?_
-  refine And.intro E.2.1 ?_
-  refine And.intro E.2.2.1 ?_
-  refine And.intro E.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  exact E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15
+    h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 hok
+  have E := (listen_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26
+    h27 h28 h29 h30 h31).mp hok
+  have E1 := E.2.2.2.2.2.2.2.2.2.2; have E2 := E1.2.2.2.2.2.2.2.2.2.2
+  refine And.intro E.1 ?_; refine And.intro E.2.1 ?_; refine And.intro E.2.2.1 ?_; refine And.intro E.2.2.2.1 ?_
+  refine And.intro E.2.2.2.2.1 ?_; refine And.intro E.2.2.2.2.2.1 ?_; refine And.intro E.2.2.2.2.2.2.1 ?_
+  refine And.intro E.2.2.2.2.2.2.2.1 ?_; refine And.intro E.2.2.2.2.2.2.2.2.1 ?_
+  refine And.intro E.2.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E1.1 ?_; refine And.intro E1.2.1 ?_
+  refine And.intro E1.2.2.1 ?_; refine And.intro E1.2.2.2.1 ?_; refine And.intro E1.2.2.2.2.1 ?_
+  refine And.intro E1.2.2.2.2.2.1 ?_; refine And.intro E1.2.2.2.2.2.2.1 ?_; refine And.intro E1.2.2.2.2.2.2.2.1 ?_
+  refine And.intro E1.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E1.2.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E2.1 ?_
+  refine And.intro E2.2.1 ?_; exact E2.2.2.1
 
 theorem N1_accept :
     forall (cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep
@@ -3244,40 +2840,19 @@ theorem N1_accept :
         lease_exp <= 4503599627370495 /\
         (lease_exp = 0 \/ 1 <= now_ms /\ now_ms <= lease_exp) /\
         quarantined = 0 := by
-  intro cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep live_net_ep
-      cap_slot_ep live_slot_ep now_ms lease_exp quarantined dom_untrusted cap_kind cap_ops cap_flags cap_sinks
-      cap_zones lsn_open peer_zone lo_dev conn_room h_cap_active h_anc_alive h_cap_boot h_live_boot
-      h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep
-      h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks
-      h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room
-  intro hok
-  have E := (accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen
-      h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined
-      h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev
-      h_conn_room).mp hok
-  refine And.intro E.1 ?_
-  refine And.intro E.2.1 ?_
-  refine And.intro E.2.2.1 ?_
-  refine And.intro E.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  exact E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18
+    h19 h20 h21 h22 h23 h24 h25 hok
+  have E := (accept_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24
+    h25).mp hok
+  have E1 := E.2.2.2.2.2.2.2.2.2.2; have E2 := E1.2.2.2.2.2.2.2.2.2.2
+  refine And.intro E.1 ?_; refine And.intro E.2.1 ?_; refine And.intro E.2.2.1 ?_; refine And.intro E.2.2.2.1 ?_
+  refine And.intro E.2.2.2.2.1 ?_; refine And.intro E.2.2.2.2.2.1 ?_; refine And.intro E.2.2.2.2.2.2.1 ?_
+  refine And.intro E.2.2.2.2.2.2.2.1 ?_; refine And.intro E.2.2.2.2.2.2.2.2.1 ?_
+  refine And.intro E.2.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E1.1 ?_; refine And.intro E1.2.1 ?_
+  refine And.intro E1.2.2.1 ?_; refine And.intro E1.2.2.2.1 ?_; refine And.intro E1.2.2.2.2.1 ?_
+  refine And.intro E1.2.2.2.2.2.1 ?_; refine And.intro E1.2.2.2.2.2.2.1 ?_; refine And.intro E1.2.2.2.2.2.2.2.1 ?_
+  refine And.intro E1.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E1.2.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E2.1 ?_
+  refine And.intro E2.2.1 ?_; exact E2.2.2.1
 
 theorem N1_derive :
     forall (p_active anc_alive p_boot live_boot p_owner caller_dom p_gen caller_gen p_net_ep live_net_ep
@@ -3322,46 +2897,20 @@ theorem N1_derive :
         p_lease <= 4503599627370495 /\
         (p_lease = 0 \/ 1 <= now_ms /\ now_ms <= p_lease) /\
         quarantined = 0 := by
-  intro p_active anc_alive p_boot live_boot p_owner caller_dom p_gen caller_gen p_net_ep live_net_ep p_slot_ep
-      live_slot_ep now_ms p_lease quarantined target_untrusted target_net_ok target_slots p_depth p_kind p_ops
-      c_ops p_sinks c_sinks p_zones c_zones p_schemes c_schemes p_tls p_meta c_meta p_flags c_flags p_pmin
-      p_pmax c_pmin c_pmax p_conns c_conns p_redir c_redir p_req c_req p_resp c_resp c_lease host_narrow_ok
-      c_host_exact h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen
-      h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted
-      h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones
-      h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax
-      h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease
-      h_host_narrow_ok h_c_host_exact
-  intro hok
-  have E := (derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen
-      h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined
-      h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks
-      h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin
-      h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp
-      h_c_lease h_host_narrow_ok h_c_host_exact).mp hok
-  refine And.intro E.1 ?_
-  refine And.intro E.2.1 ?_
-  refine And.intro E.2.2.1 ?_
-  refine And.intro E.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  exact E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5
+    h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35
+    h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 hok
+  have E := (derive_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26
+    h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48).mp hok
+  have E1 := E.2.2.2.2.2.2.2.2.2.2; have E2 := E1.2.2.2.2.2.2.2.2.2.2
+  refine And.intro E.1 ?_; refine And.intro E.2.1 ?_; refine And.intro E.2.2.1 ?_; refine And.intro E.2.2.2.1 ?_
+  refine And.intro E.2.2.2.2.1 ?_; refine And.intro E.2.2.2.2.2.1 ?_; refine And.intro E.2.2.2.2.2.2.1 ?_
+  refine And.intro E.2.2.2.2.2.2.2.1 ?_; refine And.intro E.2.2.2.2.2.2.2.2.1 ?_
+  refine And.intro E.2.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E1.1 ?_; refine And.intro E1.2.1 ?_
+  refine And.intro E1.2.2.1 ?_; refine And.intro E1.2.2.2.1 ?_; refine And.intro E1.2.2.2.2.1 ?_
+  refine And.intro E1.2.2.2.2.2.1 ?_; refine And.intro E1.2.2.2.2.2.2.1 ?_; refine And.intro E1.2.2.2.2.2.2.2.1 ?_
+  refine And.intro E1.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E1.2.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E2.1 ?_
+  refine And.intro E2.2.1 ?_; exact E2.2.2.1
 
 theorem N1_admin :
     forall (cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep
@@ -3397,38 +2946,18 @@ theorem N1_admin :
         lease_exp <= 4503599627370495 /\
         (lease_exp = 0 \/ 1 <= now_ms /\ now_ms <= lease_exp) /\
         (quarantined = 0 \/ reset_op = 1) := by
-  intro cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep live_net_ep
-      cap_slot_ep live_slot_ep now_ms lease_exp quarantined dom_untrusted cap_kind cap_ops cap_flags req_op
-      reset_op h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen
-      h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined
-      h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_req_op h_reset_op
-  intro hok
-  have E := (admin_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen
-      h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined
-      h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_req_op h_reset_op).mp hok
-  refine And.intro E.1 ?_
-  refine And.intro E.2.1 ?_
-  refine And.intro E.2.2.1 ?_
-  refine And.intro E.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  exact E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20
+    h21 hok
+  have E := (admin_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21).mp hok
+  have E1 := E.2.2.2.2.2.2.2.2.2.2; have E2 := E1.2.2.2.2.2.2.2.2.2.2
+  refine And.intro E.1 ?_; refine And.intro E.2.1 ?_; refine And.intro E.2.2.1 ?_; refine And.intro E.2.2.2.1 ?_
+  refine And.intro E.2.2.2.2.1 ?_; refine And.intro E.2.2.2.2.2.1 ?_; refine And.intro E.2.2.2.2.2.2.1 ?_
+  refine And.intro E.2.2.2.2.2.2.2.1 ?_; refine And.intro E.2.2.2.2.2.2.2.2.1 ?_
+  refine And.intro E.2.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E1.1 ?_; refine And.intro E1.2.1 ?_
+  refine And.intro E1.2.2.1 ?_; refine And.intro E1.2.2.2.1 ?_; refine And.intro E1.2.2.2.2.1 ?_
+  refine And.intro E1.2.2.2.2.2.1 ?_; refine And.intro E1.2.2.2.2.2.2.1 ?_; refine And.intro E1.2.2.2.2.2.2.2.1 ?_
+  refine And.intro E1.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E1.2.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E2.1 ?_
+  refine And.intro E2.2.1 ?_; exact E2.2.2.2.2.1
 
 /-- N1: every admitted resolve, dial, flow, listen, accept and derive has a live, current, unexpired
     capability outside quarantine; admin admits quarantine only for the reset operation. -/
@@ -3704,8 +3233,8 @@ theorem N1_lifecycle_and_quarantine :
         lease_exp <= 4503599627370495 /\
         (lease_exp = 0 \/ 1 <= now_ms /\ now_ms <= lease_exp) /\
         (quarantined = 0 \/ reset_op = 1)) := by
-  exact (And.intro (N1_resolve) (And.intro (N1_dial) (And.intro (N1_flow) (And.intro (N1_listen) (And.intro
-      (N1_accept) (And.intro (N1_derive) (N1_admin)))))))
+  exact (And.intro N1_resolve (And.intro N1_dial (And.intro N1_flow (And.intro N1_listen (And.intro N1_accept (And.intro
+      N1_derive N1_admin))))))
 
 theorem N3_dial :
     forall (cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep
@@ -3735,35 +3264,16 @@ theorem N3_dial :
         aFxAndInt cap_sinks 39 = 0 /\
         aFxAndInt cap_sinks (os_net_access_os_net_zone_sink_typed req_zone) =
             os_net_access_os_net_zone_sink_typed req_zone := by
-  intro cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep live_net_ep
-      cap_slot_ep live_slot_ep now_ms lease_exp quarantined dom_untrusted dom_hwm dom_fhwm dom_sinks cap_kind
-      cap_ops cap_flags cap_sinks cap_zones cap_schemes cap_tls cap_pmin cap_pmax req_op req_scheme req_port
-      req_zone host_match host_ip lo_dev conn_room h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner
-      h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms
-      h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops
-      h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme
-      h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room
-  intro hok
-  have E := (dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen
-      h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined
-      h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks
-      h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone
-      h_host_match h_host_ip h_lo_dev h_conn_room).mp hok
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro (by have f33 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; exact (sinks_shape_of f33).1)
-      ?_
-  refine And.intro (by have f33 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; exact (sinks_shape_of f33).2)
-      ?_
-  exact E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12
+    h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 hok
+  have E := (dial_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27
+    h28 h29 h30 h31 h32 h33 h34 h35 h36).mp hok
+  have E3 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2; have E4 := E3.2.2.2.2.2.2.2.2.2.2
+  have E5 := E4.2.2.2.2.2.2.2.2.2.2; have E6 := E5.2.2.2.2.2.2.2.2.2.2
+  refine And.intro E4.2.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E5.1 ?_; refine And.intro E5.2.2.2.2.2.1 ?_
+  refine And.intro E5.2.2.2.2.2.2.1 ?_; refine And.intro E5.2.2.2.2.2.2.2.1 ?_
+  refine And.intro ?_ ?_; exact (sinks_shape_of E3.2.2.2.1).1
+  refine And.intro ?_ ?_; exact (sinks_shape_of E3.2.2.2.1).2; exact E6.1
 
 theorem N3_flow :
     forall (cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep
@@ -3797,38 +3307,17 @@ theorem N3_flow :
         aFxAndInt cap_sinks 39 = 0 /\
         aFxAndInt cap_sinks (os_net_access_os_net_zone_sink_typed req_zone) =
             os_net_access_os_net_zone_sink_typed req_zone := by
-  intro cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep live_net_ep
-      cap_slot_ep live_slot_ep now_ms lease_exp quarantined dom_untrusted dom_hwm dom_fhwm dom_sinks cap_kind
-      cap_ops cap_flags cap_sinks cap_zones cap_schemes cap_tls cap_pmin cap_pmax req_scheme req_port req_zone
-      host_match host_ip lo_dev conn_room fs_cap_kind fs_cap_flags fs_cid_pinned fs_req_sink obj_size
-      max_req_bytes flow_method path_match max_redirects h_cap_active h_anc_alive h_cap_boot h_live_boot
-      h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep
-      h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops
-      h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme
-      h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags
-      h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects
-  intro hok
-  have E := (flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen
-      h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined
-      h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks
-      h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone
-      h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink
-      h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro (by have f32 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; exact (sinks_shape_of f32).1)
-      ?_
-  refine And.intro (by have f32 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; exact (sinks_shape_of f32).2)
-      ?_
-  exact E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8
+    h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37
+    h38 h39 h40 h41 h42 h43 h44 hok
+  have E := (flow_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27
+    h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44).mp hok
+  have E3 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2; have E4 := E3.2.2.2.2.2.2.2.2.2.2
+  have E5 := E4.2.2.2.2.2.2.2.2.2.2
+  refine And.intro E4.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E4.2.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E5.2.2.2.2.1 ?_
+  refine And.intro E5.2.2.2.2.2.1 ?_; refine And.intro E5.2.2.2.2.2.2.1 ?_
+  refine And.intro ?_ ?_; exact (sinks_shape_of E3.2.2.1).1; refine And.intro ?_ ?_; exact (sinks_shape_of E3.2.2.1).2
+  exact E5.2.2.2.2.2.2.2.2.2.1
 
 theorem N3_listen :
     forall (cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep
@@ -3855,32 +3344,17 @@ theorem N3_listen :
         aFxAndInt cap_sinks 39 = 0 /\
         aFxAndInt cap_sinks (os_net_access_os_net_zone_sink_typed bind_zone) =
             os_net_access_os_net_zone_sink_typed bind_zone := by
-  intro cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep live_net_ep
-      cap_slot_ep live_slot_ep now_ms lease_exp quarantined dom_untrusted cap_kind cap_ops cap_flags cap_sinks
-      cap_zones cap_schemes cap_tls cap_pmin cap_pmax req_op req_scheme req_port bind_zone lo_dev listen_room
-      h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen
-      h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined
-      h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls
-      h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room
-  intro hok
-  have E := (listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen
-      h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined
-      h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls
-      h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro (by have f23 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f48 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; exact fun h => (And.intro (f48 h) (f23)))
-      ?_
-  refine And.intro (by have f23 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; exact fun _ => f23)
-      ?_
-  refine And.intro (by have f28 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; exact (sinks_shape_of f28).1)
-      ?_
-  refine And.intro (by have f28 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; exact (sinks_shape_of f28).2)
-      ?_
-  exact E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15
+    h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 hok
+  have E := (listen_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26
+    h27 h28 h29 h30 h31).mp hok
+  have E2 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2; have E4 := E2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+  have E5 := E4.2.2.2.2.2.2.2.2.2.2
+  refine And.intro E4.2.2.1 ?_; refine And.intro E4.2.2.2.1 ?_; refine And.intro E4.2.2.2.2.2.2.2.1 ?_
+  refine And.intro ?_ ?_; exact fun h => (And.intro (E4.2.2.2.2.2.2.2.2.1 h) E2.2.2.2.1)
+  refine And.intro ?_ ?_; exact fun _ => E2.2.2.2.1
+  refine And.intro ?_ ?_; exact (sinks_shape_of E2.2.2.2.2.2.2.2.2.1).1
+  refine And.intro ?_ ?_; exact (sinks_shape_of E2.2.2.2.2.2.2.2.2.1).2; exact E5.1
 
 theorem N3_accept :
     forall (cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep
@@ -3906,29 +3380,16 @@ theorem N3_accept :
         aFxAndInt cap_sinks 39 = 0 /\
         aFxAndInt cap_sinks (os_net_access_os_net_zone_sink_typed peer_zone) =
             os_net_access_os_net_zone_sink_typed peer_zone := by
-  intro cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep live_net_ep
-      cap_slot_ep live_slot_ep now_ms lease_exp quarantined dom_untrusted cap_kind cap_ops cap_flags cap_sinks
-      cap_zones lsn_open peer_zone lo_dev conn_room h_cap_active h_anc_alive h_cap_boot h_live_boot
-      h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep
-      h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks
-      h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room
-  intro hok
-  have E := (accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen
-      h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined
-      h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev
-      h_conn_room).mp hok
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro (by have f23 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f35 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; exact fun h => (And.intro (f35 h) (f23)))
-      ?_
-  refine And.intro (by have f23 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; exact fun _ => f23)
-      ?_
-  refine And.intro (by have f28 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; exact (sinks_shape_of f28).1)
-      ?_
-  refine And.intro (by have f28 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; exact (sinks_shape_of f28).2)
-      ?_
-  exact E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18
+    h19 h20 h21 h22 h23 h24 h25 hok
+  have E := (accept_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24
+    h25).mp hok
+  have E2 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2; have E3 := E2.2.2.2.2.2.2.2.2.2.2
+  refine And.intro E2.2.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E3.1 ?_; refine And.intro E3.2.2.2.2.1 ?_
+  refine And.intro ?_ ?_; exact fun h => (And.intro (E3.2.2.2.2.2.1 h) E2.2.2.2.1)
+  refine And.intro ?_ ?_; exact fun _ => E2.2.2.2.1
+  refine And.intro ?_ ?_; exact (sinks_shape_of E2.2.2.2.2.2.2.2.2.1).1
+  refine And.intro ?_ ?_; exact (sinks_shape_of E2.2.2.2.2.2.2.2.2.1).2; exact E3.2.2.2.2.2.2.2.1
 
 /-- N3: an admitted dial, flow, listen or accept stays inside its zone grant and the zone sink. -/
 theorem N3_zone_sink_confinement :
@@ -4037,7 +3498,7 @@ theorem N3_zone_sink_confinement :
         aFxAndInt cap_sinks 39 = 0 /\
         aFxAndInt cap_sinks (os_net_access_os_net_zone_sink_typed peer_zone) =
             os_net_access_os_net_zone_sink_typed peer_zone) := by
-  exact (And.intro (N3_dial) (And.intro (N3_flow) (And.intro (N3_listen) (N3_accept))))
+  exact (And.intro N3_dial (And.intro N3_flow (And.intro N3_listen N3_accept)))
 
 theorem N4_dial :
     forall (cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep
@@ -4066,33 +3527,15 @@ theorem N4_dial :
         (dom_hwm = 2 -> os_net_access_os_net_zone_sink_typed req_zone = 8) /\
         aFxAndInt dom_sinks (os_net_access_os_net_zone_sink_typed req_zone) =
             os_net_access_os_net_zone_sink_typed req_zone := by
-  intro cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep live_net_ep
-      cap_slot_ep live_slot_ep now_ms lease_exp quarantined dom_untrusted dom_hwm dom_fhwm dom_sinks cap_kind
-      cap_ops cap_flags cap_sinks cap_zones cap_schemes cap_tls cap_pmin cap_pmax req_op req_scheme req_port
-      req_zone host_match host_ip lo_dev conn_room h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner
-      h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms
-      h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops
-      h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme
-      h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room
-  intro hok
-  have E := (dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen
-      h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined
-      h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks
-      h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone
-      h_host_match h_host_ip h_lo_dev h_conn_room).mp hok
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  exact E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12
+    h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 hok
+  have E := (dial_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27
+    h28 h29 h30 h31 h32 h33 h34 h35 h36).mp hok
+  have E5 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+  have E6 := E5.2.2.2.2.2.2.2.2.2.2
+  refine And.intro E6.2.2.2.2.2.2.2.1 ?_; refine And.intro E6.2.1 ?_; refine And.intro E6.2.2.1 ?_
+  refine And.intro E6.2.2.2.1 ?_; refine And.intro E6.2.2.2.2.1 ?_; refine And.intro E6.2.2.2.2.2.2.2.2.1 ?_
+  exact E6.2.2.2.2.2.2.2.2.2.1
 
 theorem N4_flow :
     forall (cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep
@@ -4125,36 +3568,16 @@ theorem N4_flow :
         (dom_hwm = 2 -> os_net_access_os_net_zone_sink_typed req_zone = 8) /\
         aFxAndInt dom_sinks (os_net_access_os_net_zone_sink_typed req_zone) =
             os_net_access_os_net_zone_sink_typed req_zone := by
-  intro cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep live_net_ep
-      cap_slot_ep live_slot_ep now_ms lease_exp quarantined dom_untrusted dom_hwm dom_fhwm dom_sinks cap_kind
-      cap_ops cap_flags cap_sinks cap_zones cap_schemes cap_tls cap_pmin cap_pmax req_scheme req_port req_zone
-      host_match host_ip lo_dev conn_room fs_cap_kind fs_cap_flags fs_cid_pinned fs_req_sink obj_size
-      max_req_bytes flow_method path_match max_redirects h_cap_active h_anc_alive h_cap_boot h_live_boot
-      h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep
-      h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops
-      h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme
-      h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags
-      h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects
-  intro hok
-  have E := (flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen
-      h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined
-      h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks
-      h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone
-      h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink
-      h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  exact E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8
+    h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37
+    h38 h39 h40 h41 h42 h43 h44 hok
+  have E := (flow_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27
+    h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44).mp hok
+  have E5 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+  have E6 := E5.2.2.2.2.2.2.2.2.2.2
+  refine And.intro E6.2.2.2.2.2.2.1 ?_; refine And.intro E6.1 ?_; refine And.intro E6.2.1 ?_
+  refine And.intro E6.2.2.1 ?_; refine And.intro E6.2.2.2.1 ?_; refine And.intro E6.2.2.2.2.2.2.2.1 ?_
+  exact E6.2.2.2.2.2.2.2.2.1
 
 theorem N4_tx :
     forall (anc_alive s_oneshot slot_active s_slot_ep live_slot_ep s_boot live_boot s_owner caller_dom s_gen
@@ -4177,24 +3600,14 @@ theorem N4_tx :
         dom_fhwm <= 1 /\
         (dom_hwm = 2 -> s_sink = 8) /\
         aFxAndInt dom_sinks s_sink = s_sink := by
-  intro anc_alive s_oneshot slot_active s_slot_ep live_slot_ep s_boot live_boot s_owner caller_dom s_gen
-      caller_gen s_net_ep live_net_ep s_ifc_ep live_ifc_ep ifc_up conn_open now_ms s_lease quarantined dom_hwm
-      dom_fhwm dom_sinks s_sink bytes_sent chunk_len max_bytes h_anc_alive h_s_oneshot h_slot_active
-      h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep
-      h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm
-      h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes
-  intro hok
-  have E := (tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot
-      h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up
-      h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent
-      h_chunk_len h_max_bytes).mp hok
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  exact E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17
+    h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 hok
+  have E := (tx_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26
+    h27).mp hok
+  have E3 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+  refine And.intro E3.2.2.2.2.2.2.1 ?_; refine And.intro E3.1 ?_; refine And.intro E3.2.1 ?_
+  refine And.intro E3.2.2.1 ?_; refine And.intro E3.2.2.2.1 ?_; refine And.intro E3.2.2.2.2.2.2.2.1 ?_
+  exact E3.2.2.2.2.2.2.2.2.1
 
 theorem N4_resolve_query :
     forall (cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep
@@ -4220,32 +3633,19 @@ theorem N4_resolve_query :
         dom_fhwm <= 1 /\
         (dom_hwm = 2 -> 16 = 8) /\
         aFxAndInt dom_sinks 16 = 16 := by
-  intro cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep live_net_ep
-      cap_slot_ep live_slot_ep now_ms lease_exp quarantined dom_untrusted dom_hwm dom_fhwm dom_sinks cap_kind
-      cap_ops cap_flags cap_sinks cap_schemes cap_tls cap_pmin cap_pmax req_op req_scheme req_port host_match
-      host_ip needs_query conn_room h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom
-      h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp
-      h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags
-      h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match
-      h_host_ip h_needs_query h_conn_room
-  intro hok hp0
-  have E := (resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen
-      h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined
-      h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks
-      h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip
-      h_needs_query h_conn_room).mp hok
-  refine And.intro (by omega) ?_
-  refine And.intro (by have f24 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f57 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; omega)
-      ?_
-  refine And.intro (by have f24 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f57 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; omega)
-      ?_
-  refine And.intro (by have f24 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f57 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; omega)
-      ?_
-  refine And.intro (by have f24 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f57 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; omega)
-      ?_
-  refine And.intro (by have f57 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; omega)
-      ?_
-  exact (by have f57 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; omega)
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13
+    h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 hok hp0
+  have E := (resolve_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26
+    h27 h28 h29 h30 h31 h32 h33 h34).mp hok
+  have E2 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+  have E5 := E2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+  refine And.intro ?_ ?_; omega
+  refine And.intro ?_ ?_; have := E2.2.2.2.2.1; have := E5.2.2.2.2.2.2.2.1; clear E E2 E5; omega
+  refine And.intro ?_ ?_; have := E2.2.2.2.2.1; have := E5.2.2.2.2.2.2.2.1; clear E E2 E5; omega
+  refine And.intro ?_ ?_; have := E2.2.2.2.2.1; have := E5.2.2.2.2.2.2.2.1; clear E E2 E5; omega
+  refine And.intro ?_ ?_; have := E2.2.2.2.2.1; have := E5.2.2.2.2.2.2.2.1; clear E E2 E5; omega
+  refine And.intro ?_ ?_; have := E5.2.2.2.2.2.2.2.1; clear E E2 E5; omega
+  have := E5.2.2.2.2.2.2.2.1; clear E E2 E5; omega
 
 /-- N4: every admitted network egress satisfies the AlienFS provenance rule for its sink. -/
 theorem N4_provenance_egress :
@@ -4348,7 +3748,7 @@ theorem N4_provenance_egress :
         dom_fhwm <= 1 /\
         (dom_hwm = 2 -> 16 = 8) /\
         aFxAndInt dom_sinks 16 = 16) := by
-  exact (And.intro (N4_dial) (And.intro (N4_flow) (And.intro (N4_tx) (N4_resolve_query))))
+  exact (And.intro N4_dial (And.intro N4_flow (And.intro N4_tx N4_resolve_query)))
 
 /-- N5: an accepted session matches the TLS mode of its capability. -/
 theorem N5_tls_session_gate :
@@ -4362,19 +3762,18 @@ theorem N5_tls_session_gate :
         (cap_tls >= 1 -> tls_ver = 13 /\ resumed = 0 /\ alpn_ok = 1 /\ (kex_policy = 1 -> kex_hybrid = 1)) /\
         ((cap_tls = 1 \/ cap_tls = 2) -> chain_ok = 1 /\ san_ok = 1) /\
         ((cap_tls = 2 \/ cap_tls = 3) -> pin_ok = 1) := by
-  intro cap_tls req_scheme kex_policy tls_ver chain_ok san_ok pin_ok kex_hybrid alpn_ok resumed h_cap_tls
-      h_req_scheme h_kex_policy h_tls_ver h_chain_ok h_san_ok h_pin_ok h_kex_hybrid h_alpn_ok h_resumed
-  intro hok
-  have E := (session_iff h_cap_tls h_req_scheme h_kex_policy h_tls_ver h_chain_ok h_san_ok h_pin_ok
-      h_kex_hybrid h_alpn_ok h_resumed).mp hok
-  refine And.intro (by have f10 := E.2.2.2.2.2.2.2.2.2.2.1; have f11 := E.2.2.2.2.2.2.2.2.2.2.2; clear E; exact Iff.intro (fun h => (f10 h).1) (fun h => Decidable.byContradiction (fun hc => by have := (f11 hc).1; omega)))
-      ?_
-  refine And.intro (by have f10 := E.2.2.2.2.2.2.2.2.2.2.1; clear E; exact fun h => (f10 h).2) ?_
-  refine And.intro (by have f11 := E.2.2.2.2.2.2.2.2.2.2.2; clear E; intro h; have g := f11 (by omega); exact (And.intro (g.2.1) (And.intro (g.2.2.1) (And.intro (g.2.2.2.1) (by have := g.2.2.2.2.1; omega)))))
-      ?_
-  refine And.intro (by have f11 := E.2.2.2.2.2.2.2.2.2.2.2; clear E; intro h; have g := (f11 (by omega)).2.2.2.2.2; exact if h1 : cap_tls = 1 then g.1 h1 else (by have g2 := (g.2 h1).1 (by omega); exact (And.intro (g2.1) (g2.2.1))))
-      ?_
-  exact (by have f0 := E.1; have f1 := E.2.1; have f11 := E.2.2.2.2.2.2.2.2.2.2.2; clear E; intro h; have g := (f11 (by omega)).2.2.2.2.2; have g1 := g.2 (by omega); exact if h2 : cap_tls = 2 then (g1.1 h2).2.2 else g1.2 h2)
+  intro cap_tls _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 hok
+  have E := (session_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10).mp hok
+  have E1 := E.2.2.2.2.2.2.2.2.2.2
+  refine And.intro ?_ ?_; have f10 := E1.1; have f11 := E1.2; clear E E1
+  exact Iff.intro (fun h => (f10 h).1) (fun h => Decidable.byContradiction (fun hc => by have := (f11 hc).1; omega))
+  refine And.intro ?_ ?_; exact fun h => (E1.1 h).2
+  refine And.intro ?_ ?_; have f11 := E1.2; clear E E1; intro h; have g := f11 (by omega)
+  exact (And.intro g.2.1 (And.intro g.2.2.1 (And.intro g.2.2.2.1 (by have := g.2.2.2.2.1; omega))))
+  refine And.intro ?_ ?_; have f11 := E1.2; clear E E1; intro h; have g := (f11 (by omega)).2.2.2.2.2
+  exact if h1 : cap_tls = 1 then g.1 h1 else (by have g2 := (g.2 h1).1 (by omega); exact (And.intro g2.1 g2.2.1))
+  have := E.1; have := E.2.1; have f11 := E1.2; clear E E1; intro h; have g := (f11 (by omega)).2.2.2.2.2
+  have g1 := g.2 (by omega); exact if h2 : cap_tls = 2 then (g1.1 h2).2.2 else g1.2 h2
 
 theorem N6_resolve :
     forall (cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep
@@ -4406,41 +3805,17 @@ theorem N6_resolve :
         req_port <= cap_pmax /\
         cap_pmax <= 65535 /\
         (host_ip = 1 -> cap_tls = 0 \/ cap_tls = 3) := by
-  intro cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep live_net_ep
-      cap_slot_ep live_slot_ep now_ms lease_exp quarantined dom_untrusted dom_hwm dom_fhwm dom_sinks cap_kind
-      cap_ops cap_flags cap_sinks cap_schemes cap_tls cap_pmin cap_pmax req_op req_scheme req_port host_match
-      host_ip needs_query conn_room h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom
-      h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp
-      h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags
-      h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match
-      h_host_ip h_needs_query h_conn_room
-  intro hok
-  have E := (resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen
-      h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined
-      h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks
-      h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip
-      h_needs_query h_conn_room).mp hok
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro (by have f47 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; exact fun h => f47 (by omega))
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  exact (by have f56 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; omega)
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13
+    h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 hok
+  have E := (resolve_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26
+    h27 h28 h29 h30 h31 h32 h33 h34).mp hok
+  have E4 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+  have E5 := E4.2.2.2.2.2.2.2.2.2.2
+  refine And.intro E4.2.1 ?_; refine And.intro E4.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E4.2.2.1 ?_
+  refine And.intro E4.2.2.2.1 ?_; refine And.intro E4.2.2.2.2.2.2.1 ?_
+  refine And.intro ?_ ?_; have f47 := E4.2.2.2.2.2.2.2.1; clear E E4 E5; exact fun h => f47 (by omega)
+  refine And.intro E5.2.2.2.2.1 ?_; refine And.intro E5.1 ?_; refine And.intro E5.2.1 ?_; refine And.intro E5.2.2.1 ?_
+  refine And.intro E5.2.2.2.1 ?_; have := E5.2.2.2.2.2.2.1; clear E E4 E5; omega
 
 theorem N6_dial :
     forall (cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep
@@ -4474,39 +3849,19 @@ theorem N6_dial :
         cap_pmax <= 65535 /\
         (host_ip = 1 -> cap_tls = 0 \/ cap_tls = 3) /\
         (req_scheme >= 8 -> (req_zone = 1 \/ req_zone = 2) /\ dom_untrusted = 0) := by
-  intro cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep live_net_ep
-      cap_slot_ep live_slot_ep now_ms lease_exp quarantined dom_untrusted dom_hwm dom_fhwm dom_sinks cap_kind
-      cap_ops cap_flags cap_sinks cap_zones cap_schemes cap_tls cap_pmin cap_pmax req_op req_scheme req_port
-      req_zone host_match host_ip lo_dev conn_room h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner
-      h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms
-      h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops
-      h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme
-      h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room
-  intro hok
-  have E := (dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen
-      h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined
-      h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks
-      h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone
-      h_host_match h_host_ip h_lo_dev h_conn_room).mp hok
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro (by have f40 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; exact fun h => f40 (by omega))
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro (by have f48 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; omega)
-      ?_
-  exact (by have f58 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f59 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; omega)
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12
+    h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 hok
+  have E := (dial_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27
+    h28 h29 h30 h31 h32 h33 h34 h35 h36).mp hok
+  have E3 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2; have E4 := E3.2.2.2.2.2.2.2.2.2.2
+  have E5 := E4.2.2.2.2.2.2.2.2.2.2
+  refine And.intro E3.2.2.2.2.1 ?_; refine And.intro E4.2.1 ?_; refine And.intro E3.2.2.2.2.2.1 ?_
+  refine And.intro E3.2.2.2.2.2.2.1 ?_; refine And.intro E3.2.2.2.2.2.2.2.2.2.1 ?_
+  refine And.intro ?_ ?_; have f40 := E4.1; clear E E3 E4 E5; exact fun h => f40 (by omega)
+  refine And.intro E4.2.2.2.2.2.2.1 ?_; refine And.intro E4.2.2.1 ?_; refine And.intro E4.2.2.2.1 ?_
+  refine And.intro E4.2.2.2.2.1 ?_; refine And.intro E4.2.2.2.2.2.1 ?_
+  refine And.intro ?_ ?_; have := E4.2.2.2.2.2.2.2.2.1; clear E E3 E4 E5; omega
+  have := E5.2.2.2.2.2.2.2.2.1; have := E5.2.2.2.2.2.2.2.2.2.1; clear E E3 E4 E5; omega
 
 theorem N6_flow :
     forall (cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep
@@ -4544,42 +3899,20 @@ theorem N6_flow :
         cap_pmax <= 65535 /\
         (host_ip = 1 -> cap_tls = 0 \/ cap_tls = 3) /\
         (req_scheme >= 8 -> (req_zone = 1 \/ req_zone = 2) /\ dom_untrusted = 0) := by
-  intro cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep live_net_ep
-      cap_slot_ep live_slot_ep now_ms lease_exp quarantined dom_untrusted dom_hwm dom_fhwm dom_sinks cap_kind
-      cap_ops cap_flags cap_sinks cap_zones cap_schemes cap_tls cap_pmin cap_pmax req_scheme req_port req_zone
-      host_match host_ip lo_dev conn_room fs_cap_kind fs_cap_flags fs_cid_pinned fs_req_sink obj_size
-      max_req_bytes flow_method path_match max_redirects h_cap_active h_anc_alive h_cap_boot h_live_boot
-      h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep
-      h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops
-      h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme
-      h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags
-      h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects
-  intro hok
-  have E := (flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen
-      h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined
-      h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks
-      h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone
-      h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink
-      h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok
-  refine And.intro (by have f79 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; omega)
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro (by have f39 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; exact fun h => f39 (by omega))
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro (by have f47 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; omega)
-      ?_
-  exact (by have f31 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f57 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; omega)
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8
+    h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37
+    h38 h39 h40 h41 h42 h43 h44 hok
+  have E := (flow_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27
+    h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44).mp hok
+  have E3 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2; have E4 := E3.2.2.2.2.2.2.2.2.2.2
+  have E5 := E4.2.2.2.2.2.2.2.2.2.2; have E7 := E5.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+  refine And.intro ?_ ?_; have := E7.2.2.2.2.2.2.2.2.2.1; clear E E3 E4 E5 E7; omega; refine And.intro E4.1 ?_
+  refine And.intro E3.2.2.2.2.1 ?_; refine And.intro E3.2.2.2.2.2.1 ?_; refine And.intro E3.2.2.2.2.2.2.2.2.1 ?_
+  refine And.intro ?_ ?_; have f39 := E3.2.2.2.2.2.2.2.2.2.1; clear E E3 E4 E5 E7; exact fun h => f39 (by omega)
+  refine And.intro E4.2.2.2.2.2.1 ?_; refine And.intro E4.2.1 ?_; refine And.intro E4.2.2.1 ?_
+  refine And.intro E4.2.2.2.1 ?_; refine And.intro E4.2.2.2.2.1 ?_
+  refine And.intro ?_ ?_; have := E4.2.2.2.2.2.2.2.1; clear E E3 E4 E5 E7; omega
+  have := E3.2.1; have := E5.2.2.2.2.2.2.2.1; clear E E3 E4 E5 E7; omega
 
 /-- N6: admitted resolve, dial and flow requests respect the scheme, port and host bounds of their capability.
     -/
@@ -4679,7 +4012,7 @@ theorem N6_scheme_port_host :
         cap_pmax <= 65535 /\
         (host_ip = 1 -> cap_tls = 0 \/ cap_tls = 3) /\
         (req_scheme >= 8 -> (req_zone = 1 \/ req_zone = 2) /\ dom_untrusted = 0)) := by
-  exact (And.intro (N6_resolve) (And.intro (N6_dial) (N6_flow)))
+  exact (And.intro N6_resolve (And.intro N6_dial N6_flow))
 
 theorem N7_resolve :
     forall (cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep
@@ -4701,25 +4034,14 @@ theorem N7_resolve :
         aFxAndInt cap_flags 4 = 4 /\
         req_op = 1 /\
         cap_tls >= 1 := by
-  intro cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep live_net_ep
-      cap_slot_ep live_slot_ep now_ms lease_exp quarantined dom_untrusted dom_hwm dom_fhwm dom_sinks cap_kind
-      cap_ops cap_flags cap_sinks cap_schemes cap_tls cap_pmin cap_pmax req_op req_scheme req_port host_match
-      host_ip needs_query conn_room h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom
-      h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp
-      h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags
-      h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match
-      h_host_ip h_needs_query h_conn_room
-  intro hok hp0
-  have E := (resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen
-      h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined
-      h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks
-      h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip
-      h_needs_query h_conn_room).mp hok
-  refine And.intro (by have f39 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; omega)
-      ?_
-  refine And.intro (by have f39 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; omega)
-      ?_
-  exact (by have f49 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; omega)
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13
+    h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 hok hp0
+  have E := (resolve_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26
+    h27 h28 h29 h30 h31 h32 h33 h34).mp hok
+  have E3 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2; have E4 := E3.2.2.2.2.2.2.2.2.2.2
+  refine And.intro ?_ ?_; have := E3.2.2.2.2.2.2.2.2.2.1; clear E E3 E4; omega
+  refine And.intro ?_ ?_; have := E3.2.2.2.2.2.2.2.2.2.1; clear E E3 E4; omega
+  have := E4.2.2.2.2.2.2.2.2.2.1; clear E E3 E4; omega
 
 theorem N7_dial :
     forall (cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep
@@ -4743,27 +4065,16 @@ theorem N7_dial :
         req_op = 1 /\
         cap_tls >= 1 /\
         req_zone = 3 := by
-  intro cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep live_net_ep
-      cap_slot_ep live_slot_ep now_ms lease_exp quarantined dom_untrusted dom_hwm dom_fhwm dom_sinks cap_kind
-      cap_ops cap_flags cap_sinks cap_zones cap_schemes cap_tls cap_pmin cap_pmax req_op req_scheme req_port
-      req_zone host_match host_ip lo_dev conn_room h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner
-      h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms
-      h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops
-      h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme
-      h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room
-  intro hok hp0
-  have E := (dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen
-      h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined
-      h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks
-      h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone
-      h_host_match h_host_ip h_lo_dev h_conn_room).mp hok
-  refine And.intro (by have f32 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; omega)
-      ?_
-  refine And.intro (by have f32 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; omega)
-      ?_
-  refine And.intro (by have f59 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; omega)
-      ?_
-  exact (by have f59 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; omega)
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12
+    h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 hok hp0
+  have E := (dial_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27
+    h28 h29 h30 h31 h32 h33 h34 h35 h36).mp hok
+  have E3 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+  have E5 := E3.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+  refine And.intro ?_ ?_; have := E3.2.2.1; clear E E3 E5; omega
+  refine And.intro ?_ ?_; have := E3.2.2.1; clear E E3 E5; omega
+  refine And.intro ?_ ?_; have := E5.2.2.2.2.2.2.2.2.2.1; clear E E3 E5; omega
+  have := E5.2.2.2.2.2.2.2.2.2.1; clear E E3 E5; omega
 
 theorem N7_flow :
     forall (cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep
@@ -4787,19 +4098,13 @@ theorem N7_flow :
           cap_sinks cap_zones cap_schemes cap_tls cap_pmin cap_pmax req_scheme req_port req_zone host_match
           host_ip lo_dev conn_room fs_cap_kind fs_cap_flags fs_cid_pinned fs_req_sink obj_size max_req_bytes
           flow_method path_match max_redirects = false := by
-  intro cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep live_net_ep
-      cap_slot_ep live_slot_ep now_ms lease_exp quarantined dom_untrusted dom_hwm dom_fhwm dom_sinks cap_kind
-      cap_ops cap_flags cap_sinks cap_zones cap_schemes cap_tls cap_pmin cap_pmax req_scheme req_port req_zone
-      host_match host_ip lo_dev conn_room fs_cap_kind fs_cap_flags fs_cid_pinned fs_req_sink obj_size
-      max_req_bytes flow_method path_match max_redirects h_cap_active h_anc_alive h_cap_boot h_live_boot
-      h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep
-      h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops
-      h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme
-      h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags
-      h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects
-  intro hp
-  exact Bool.eq_false_iff.mpr (fun hok =>
-      (by have f31 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega))
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8
+    h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37
+    h38 h39 h40 h41 h42 h43 h44 hp
+  refine Bool.eq_false_iff.mpr fun hok => ?_
+  have E := (flow_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27
+    h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44).mp hok
+  have := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; omega
 
 theorem N7_listen :
     forall (cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep
@@ -4817,16 +4122,12 @@ theorem N7_listen :
           now_ms lease_exp quarantined dom_untrusted cap_kind cap_ops cap_flags cap_sinks cap_zones
           cap_schemes cap_tls cap_pmin cap_pmax req_op req_scheme req_port bind_zone lo_dev listen_room =
           false := by
-  intro cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep live_net_ep
-      cap_slot_ep live_slot_ep now_ms lease_exp quarantined dom_untrusted cap_kind cap_ops cap_flags cap_sinks
-      cap_zones cap_schemes cap_tls cap_pmin cap_pmax req_op req_scheme req_port bind_zone lo_dev listen_room
-      h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen
-      h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined
-      h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls
-      h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room
-  intro hp
-  exact Bool.eq_false_iff.mpr (fun hok =>
-      (by have f23 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega))
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15
+    h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 hp
+  refine Bool.eq_false_iff.mpr fun hok => ?_
+  have E := (listen_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26
+    h27 h28 h29 h30 h31).mp hok
+  have := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; omega
 
 theorem N7_accept :
     forall (cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep
@@ -4842,15 +4143,12 @@ theorem N7_accept :
           live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep live_net_ep cap_slot_ep live_slot_ep
           now_ms lease_exp quarantined dom_untrusted cap_kind cap_ops cap_flags cap_sinks cap_zones lsn_open
           peer_zone lo_dev conn_room = false := by
-  intro cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep live_net_ep
-      cap_slot_ep live_slot_ep now_ms lease_exp quarantined dom_untrusted cap_kind cap_ops cap_flags cap_sinks
-      cap_zones lsn_open peer_zone lo_dev conn_room h_cap_active h_anc_alive h_cap_boot h_live_boot
-      h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep
-      h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks
-      h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room
-  intro hp
-  exact Bool.eq_false_iff.mpr (fun hok =>
-      (by have f23 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega))
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18
+    h19 h20 h21 h22 h23 h24 h25 hp
+  refine Bool.eq_false_iff.mpr fun hok => ?_
+  have E := (accept_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24
+    h25).mp hok
+  have := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; omega
 
 theorem N7_admin :
     forall (cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep
@@ -4863,14 +4161,11 @@ theorem N7_admin :
       dom_untrusted = 1 -> os_net_access_os_net_admin_allowed_core_typed cap_active anc_alive cap_boot
           live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep live_net_ep cap_slot_ep live_slot_ep
           now_ms lease_exp quarantined dom_untrusted cap_kind cap_ops cap_flags req_op reset_op = false := by
-  intro cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep live_net_ep
-      cap_slot_ep live_slot_ep now_ms lease_exp quarantined dom_untrusted cap_kind cap_ops cap_flags req_op
-      reset_op h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen
-      h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined
-      h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_req_op h_reset_op
-  intro hp
-  exact Bool.eq_false_iff.mpr (fun hok =>
-      (by have f25 := ((admin_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_req_op h_reset_op).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega))
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20
+    h21 hp
+  refine Bool.eq_false_iff.mpr fun hok => ?_
+  have E := (admin_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21).mp hok
+  have := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; omega
 
 /-- N7: an untrusted domain only issues flagged TLS requests to public endpoints and never flows, listens,
     accepts or administers. -/
@@ -4974,8 +4269,8 @@ theorem N7_untrusted_confinement :
       dom_untrusted = 1 -> os_net_access_os_net_admin_allowed_core_typed cap_active anc_alive cap_boot
           live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep live_net_ep cap_slot_ep live_slot_ep
           now_ms lease_exp quarantined dom_untrusted cap_kind cap_ops cap_flags req_op reset_op = false) := by
-  exact (And.intro (N7_resolve) (And.intro (N7_dial) (And.intro (N7_flow) (And.intro (N7_listen) (And.intro
-      (N7_accept) (N7_admin))))))
+  exact (And.intro N7_resolve (And.intro N7_dial (And.intro N7_flow (And.intro N7_listen (And.intro N7_accept
+      N7_admin)))))
 
 /-- N8: an admitted derivation only attenuates the live parent capability. -/
 theorem N8_derive_attenuation :
@@ -5070,129 +4365,53 @@ theorem N8_derive_attenuation :
         host_narrow_ok = 1 /\
         (target_untrusted = 1 -> aFxAndInt c_flags 4 = 4 /\ c_meta = 0 /\ c_ops = 1 /\ c_zones = 4 /\ c_sinks
             = 16 /\ p_tls >= 1 /\ c_host_exact = 1) := by
-  intro p_active anc_alive p_boot live_boot p_owner caller_dom p_gen caller_gen p_net_ep live_net_ep p_slot_ep
-      live_slot_ep now_ms p_lease quarantined target_untrusted target_net_ok target_slots p_depth p_kind p_ops
-      c_ops p_sinks c_sinks p_zones c_zones p_schemes c_schemes p_tls p_meta c_meta p_flags c_flags p_pmin
-      p_pmax c_pmin c_pmax p_conns c_conns p_redir c_redir p_req c_req p_resp c_resp c_lease host_narrow_ok
-      c_host_exact h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen
-      h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted
-      h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones
-      h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax
-      h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease
-      h_host_narrow_ok h_c_host_exact
-  intro hok
-  have E := (derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen
-      h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined
-      h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks
-      h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin
-      h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp
-      h_c_lease h_host_narrow_ok h_c_host_exact).mp hok
-  refine And.intro E.1 ?_
-  refine And.intro E.2.1 ?_
-  refine And.intro E.2.2.1 ?_
-  refine And.intro E.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro (by have f31 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f32 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; omega)
-      ?_
-  refine And.intro (by have f33 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f34 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; omega)
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro (by have f48 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; omega)
-      ?_
-  refine And.intro (by have f49 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; exact fun h => f49.elim (fun h0 => absurd h0 (by omega)) id)
-      ?_
-  refine And.intro (by have f51 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; omega)
-      ?_
-  refine And.intro (by have f51 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; exact (sinks_shape_of f51).2)
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro (by have f69 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; exact fun h => f69 (by omega))
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro (by have f63 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; exact fun h => f63 (by omega))
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro (by have f76 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; omega)
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro (by have f79 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; omega)
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro (by have f82 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; omega)
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro (by have f86 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; omega)
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro (by have f92 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; omega)
-      ?_
-  refine And.intro (by have f93 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; omega)
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  exact (by have f96 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2; clear E; exact fun h => f96.elim (fun h0 => absurd h0 (by omega)) id)
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5
+    h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35
+    h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 hok
+  have E := (derive_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26
+    h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48).mp hok
+  have E1 := E.2.2.2.2.2.2.2.2.2.2; have E2 := E1.2.2.2.2.2.2.2.2.2.2; have E3 := E2.2.2.2.2.2.2.2.2.2.2
+  have E4 := E3.2.2.2.2.2.2.2.2.2.2; have E5 := E4.2.2.2.2.2.2.2.2.2.2; have E6 := E5.2.2.2.2.2.2.2.2.2.2
+  have E7 := E6.2.2.2.2.2.2.2.2.2.2; have E8 := E7.2.2.2.2.2.2.2.2.2.2; have E9 := E8.2.2.2.2.2.2.2.2.2.2
+  refine And.intro E.1 ?_; refine And.intro E.2.1 ?_; refine And.intro E.2.2.1 ?_; refine And.intro E.2.2.2.1 ?_
+  refine And.intro E.2.2.2.2.1 ?_; refine And.intro E.2.2.2.2.2.1 ?_; refine And.intro E.2.2.2.2.2.2.1 ?_
+  refine And.intro E.2.2.2.2.2.2.2.1 ?_; refine And.intro E.2.2.2.2.2.2.2.2.1 ?_
+  refine And.intro E.2.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E1.1 ?_; refine And.intro E1.2.1 ?_
+  refine And.intro E1.2.2.1 ?_; refine And.intro E1.2.2.2.1 ?_; refine And.intro E1.2.2.2.2.1 ?_
+  refine And.intro E1.2.2.2.2.2.1 ?_; refine And.intro E1.2.2.2.2.2.2.1 ?_; refine And.intro E1.2.2.2.2.2.2.2.1 ?_
+  refine And.intro E1.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E1.2.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E2.1 ?_
+  refine And.intro E2.2.1 ?_; refine And.intro E2.2.2.1 ?_; refine And.intro E2.2.2.2.1 ?_
+  refine And.intro E2.2.2.2.2.2.1 ?_; refine And.intro E2.2.2.2.2.2.2.1 ?_; refine And.intro E2.2.2.2.2.2.2.2.1 ?_
+  refine And.intro E2.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E2.2.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E3.1 ?_
+  refine And.intro ?_ ?_; have := E3.2.1; have := E3.2.2.1; clear E E1 E2 E3 E4 E5 E6 E7 E8 E9; omega
+  refine And.intro ?_ ?_; have := E3.2.2.2.1; have := E3.2.2.2.2.1; clear E E1 E2 E3 E4 E5 E6 E7 E8 E9; omega
+  refine And.intro E3.2.2.2.2.2.1 ?_; refine And.intro E3.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E4.2.1 ?_
+  refine And.intro E4.2.2.2.2.1 ?_; refine And.intro E4.2.2.2.2.2.2.2.1 ?_
+  refine And.intro ?_ ?_; have := E4.2.2.2.2.2.2.2.2.1; clear E E1 E2 E3 E4 E5 E6 E7 E8 E9; omega
+  refine And.intro ?_ ?_; have f49 := E4.2.2.2.2.2.2.2.2.2.1; clear E E1 E2 E3 E4 E5 E6 E7 E8 E9
+  exact fun h => f49.elim (fun h0 => absurd h0 (by omega)) id
+  refine And.intro ?_ ?_; have := E5.2.1; clear E E1 E2 E3 E4 E5 E6 E7 E8 E9; omega
+  refine And.intro ?_ ?_; exact (sinks_shape_of E5.2.1).2; refine And.intro E5.2.2.1 ?_
+  refine And.intro E5.2.2.2.2.2.1 ?_; refine And.intro E5.2.2.2.2.2.2.2.1 ?_; refine And.intro E6.2.2.2.2.1 ?_
+  refine And.intro E7.1 ?_; refine And.intro E6.2.2.2.2.2.2.2.2.1 ?_
+  refine And.intro ?_ ?_; have f69 := E6.2.2.2.2.2.2.2.2.2.1; clear E E1 E2 E3 E4 E5 E6 E7 E8 E9
+  exact fun h => f69 (by omega); refine And.intro E6.2.2.1 ?_
+  refine And.intro ?_ ?_; have f63 := E6.2.2.2.1; clear E E1 E2 E3 E4 E5 E6 E7 E8 E9; exact fun h => f63 (by omega)
+  refine And.intro E7.2.2.1 ?_; refine And.intro E7.2.2.2.1 ?_; refine And.intro E7.2.2.2.2.1 ?_
+  refine And.intro E7.2.2.2.2.2.1 ?_
+  refine And.intro ?_ ?_; have := E7.2.2.2.2.2.2.1; clear E E1 E2 E3 E4 E5 E6 E7 E8 E9; omega
+  refine And.intro E7.2.2.2.2.2.2.2.1 ?_; refine And.intro E7.2.2.2.2.2.2.2.2.1 ?_
+  refine And.intro ?_ ?_; have := E7.2.2.2.2.2.2.2.2.2.1; clear E E1 E2 E3 E4 E5 E6 E7 E8 E9; omega
+  refine And.intro E8.1 ?_; refine And.intro E8.2.1 ?_
+  refine And.intro ?_ ?_; have := E8.2.2.1; clear E E1 E2 E3 E4 E5 E6 E7 E8 E9; omega; refine And.intro E8.2.2.2.1 ?_
+  refine And.intro E8.2.2.2.2.2.1 ?_
+  refine And.intro ?_ ?_; have := E8.2.2.2.2.2.2.1; clear E E1 E2 E3 E4 E5 E6 E7 E8 E9; omega
+  refine And.intro E8.2.2.2.2.2.2.2.1 ?_; refine And.intro E8.2.2.2.2.2.2.2.2.2.1 ?_
+  refine And.intro ?_ ?_; have := E9.2.2.1; clear E E1 E2 E3 E4 E5 E6 E7 E8 E9; omega
+  refine And.intro ?_ ?_; have := E9.2.2.2.1; clear E E1 E2 E3 E4 E5 E6 E7 E8 E9; omega
+  refine And.intro E9.2.2.2.2.1 ?_
+  have f96 := E9.2.2.2.2.2.2; clear E E1 E2 E3 E4 E5 E6 E7 E8 E9
+  exact fun h => f96.elim (fun h0 => absurd h0 (by omega)) id
 
 theorem N10_tx :
     forall (anc_alive s_oneshot slot_active s_slot_ep live_slot_ep s_boot live_boot s_owner caller_dom s_gen
@@ -5249,62 +4468,30 @@ theorem N10_tx :
         dom_fhwm <= 1 /\
         (dom_hwm = 2 -> s_sink = 8) /\
         aFxAndInt dom_sinks s_sink = s_sink := by
-  intro anc_alive s_oneshot slot_active s_slot_ep live_slot_ep s_boot live_boot s_owner caller_dom s_gen
-      caller_gen s_net_ep live_net_ep s_ifc_ep live_ifc_ep ifc_up conn_open now_ms s_lease quarantined dom_hwm
-      dom_fhwm dom_sinks s_sink bytes_sent chunk_len max_bytes h_anc_alive h_s_oneshot h_slot_active
-      h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep
-      h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm
-      h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes
-  intro hok
-  have E := (tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot
-      h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up
-      h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent
-      h_chunk_len h_max_bytes).mp hok
-  refine And.intro E.1 ?_
-  refine And.intro E.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro (by have f39 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f40 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f41 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f42 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f43 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f44 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f45 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f46 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2; clear E; omega)
-      ?_
-  refine And.intro (by have f39 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f40 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f41 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f42 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f43 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f44 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f45 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f46 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2; clear E; omega)
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  exact E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17
+    h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 hok
+  have E := (tx_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26
+    h27).mp hok
+  have E1 := E.2.2.2.2.2.2.2.2.2.2; have E2 := E1.2.2.2.2.2.2.2.2.2.2; have E3 := E2.2.2.2.2.2.2.2.2.2.2
+  have E4 := E3.2.2.2.2.2.2.2.2.2.2
+  refine And.intro E.1 ?_; refine And.intro E.2.2.2.1 ?_; refine And.intro E.2.2.2.2.1 ?_
+  refine And.intro E.2.2.2.2.2.1 ?_; refine And.intro E.2.2.2.2.2.2.1 ?_; refine And.intro E.2.2.2.2.2.2.2.1 ?_
+  refine And.intro E.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E.2.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E1.1 ?_
+  refine And.intro E1.2.1 ?_; refine And.intro E1.2.2.1 ?_; refine And.intro E1.2.2.2.1 ?_
+  refine And.intro E1.2.2.2.2.1 ?_; refine And.intro E1.2.2.2.2.2.1 ?_; refine And.intro E1.2.2.2.2.2.2.1 ?_
+  refine And.intro E1.2.2.2.2.2.2.2.1 ?_; refine And.intro E1.2.2.2.2.2.2.2.2.1 ?_
+  refine And.intro E1.2.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E2.1 ?_; refine And.intro E2.2.1 ?_
+  refine And.intro E2.2.2.1 ?_; refine And.intro E2.2.2.2.1 ?_; refine And.intro E2.2.2.2.2.1 ?_
+  refine And.intro E2.2.2.2.2.2.1 ?_; refine And.intro E2.2.2.2.2.2.2.1 ?_; refine And.intro E2.2.2.2.2.2.2.2.1 ?_
+  refine And.intro E2.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E2.2.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E4.2.2.2.2.1 ?_
+  refine And.intro E4.2.2.2.2.2.1 ?_; refine And.intro E3.2.2.2.2.2.2.2.2.2.1 ?_
+  refine And.intro ?_ ?_; have := E3.2.2.2.2.2.2.2.2.2.1; have := E4.1; have := E4.2.1; have := E4.2.2.1
+  have := E4.2.2.2.1; have := E4.2.2.2.2.1; have := E4.2.2.2.2.2.1; have := E4.2.2.2.2.2.2; clear E E1 E2 E3 E4; omega
+  refine And.intro ?_ ?_; have := E3.2.2.2.2.2.2.2.2.2.1; have := E4.1; have := E4.2.1; have := E4.2.2.1
+  have := E4.2.2.2.1; have := E4.2.2.2.2.1; have := E4.2.2.2.2.2.1; have := E4.2.2.2.2.2.2; clear E E1 E2 E3 E4; omega
+  refine And.intro E4.2.2.1 ?_; refine And.intro E3.2.2.2.2.2.2.1 ?_; refine And.intro E3.1 ?_
+  refine And.intro E3.2.1 ?_; refine And.intro E3.2.2.1 ?_; refine And.intro E3.2.2.2.1 ?_
+  refine And.intro E3.2.2.2.2.2.2.2.1 ?_; exact E3.2.2.2.2.2.2.2.2.1
 
 theorem N10_rx :
     forall (anc_alive s_oneshot slot_active s_slot_ep live_slot_ep s_boot live_boot s_owner caller_dom s_gen
@@ -5356,57 +4543,29 @@ theorem N10_rx :
         in_cls <= 3 /\
         0 <= in_sinks /\
         in_sinks <= 63 := by
-  intro anc_alive s_oneshot slot_active s_slot_ep live_slot_ep s_boot live_boot s_owner caller_dom s_gen
-      caller_gen s_net_ep live_net_ep s_ifc_ep live_ifc_ep ifc_up conn_open now_ms s_lease quarantined in_cls
-      in_sinks bytes_recv chunk_len max_bytes h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep
-      h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep
-      h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv
-      h_chunk_len h_max_bytes
-  intro hok
-  have E := (rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot
-      h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up
-      h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len
-      h_max_bytes).mp hok
-  refine And.intro E.1 ?_
-  refine And.intro E.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro (by have f34 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f35 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f36 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f37 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f38 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f39 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f40 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f41 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2; clear E; omega)
-      ?_
-  refine And.intro (by have f34 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f35 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f36 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f37 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f38 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f39 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f40 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f41 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2; clear E; omega)
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  exact E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18
+    h19 h20 h21 h22 h23 h24 h25 hok
+  have E := (rx_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25).mp hok
+  have E1 := E.2.2.2.2.2.2.2.2.2.2; have E2 := E1.2.2.2.2.2.2.2.2.2.2; have E3 := E2.2.2.2.2.2.2.2.2.2.2
+  have E4 := E3.2.2.2.2.2.2.2.2.2.2
+  refine And.intro E.1 ?_; refine And.intro E.2.2.2.1 ?_; refine And.intro E.2.2.2.2.1 ?_
+  refine And.intro E.2.2.2.2.2.1 ?_; refine And.intro E.2.2.2.2.2.2.1 ?_; refine And.intro E.2.2.2.2.2.2.2.1 ?_
+  refine And.intro E.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E.2.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E1.1 ?_
+  refine And.intro E1.2.1 ?_; refine And.intro E1.2.2.1 ?_; refine And.intro E1.2.2.2.1 ?_
+  refine And.intro E1.2.2.2.2.1 ?_; refine And.intro E1.2.2.2.2.2.1 ?_; refine And.intro E1.2.2.2.2.2.2.1 ?_
+  refine And.intro E1.2.2.2.2.2.2.2.1 ?_; refine And.intro E1.2.2.2.2.2.2.2.2.1 ?_
+  refine And.intro E1.2.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E2.1 ?_; refine And.intro E2.2.1 ?_
+  refine And.intro E2.2.2.1 ?_; refine And.intro E2.2.2.2.1 ?_; refine And.intro E2.2.2.2.2.1 ?_
+  refine And.intro E2.2.2.2.2.2.1 ?_; refine And.intro E2.2.2.2.2.2.2.1 ?_; refine And.intro E2.2.2.2.2.2.2.2.1 ?_
+  refine And.intro E2.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E2.2.2.2.2.2.2.2.2.2.1 ?_
+  refine And.intro E3.2.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E4.1 ?_; refine And.intro E3.2.2.2.2.1 ?_
+  refine And.intro ?_ ?_; have := E3.2.2.2.2.1; have := E3.2.2.2.2.2.1; have := E3.2.2.2.2.2.2.1
+  have := E3.2.2.2.2.2.2.2.1; have := E3.2.2.2.2.2.2.2.2.1; have := E3.2.2.2.2.2.2.2.2.2.1; have := E4.1; have := E4.2
+  clear E E1 E2 E3 E4; omega
+  refine And.intro ?_ ?_; have := E3.2.2.2.2.1; have := E3.2.2.2.2.2.1; have := E3.2.2.2.2.2.2.1
+  have := E3.2.2.2.2.2.2.2.1; have := E3.2.2.2.2.2.2.2.2.1; have := E3.2.2.2.2.2.2.2.2.2.1; have := E4.1; have := E4.2
+  clear E E1 E2 E3 E4; omega; refine And.intro E3.2.2.2.2.2.2.2.1 ?_; refine And.intro E3.1 ?_
+  refine And.intro E3.2.1 ?_; refine And.intro E3.2.2.1 ?_; exact E3.2.2.2.1
 
 /-- N10: every admitted TX or RX chunk belongs to a live stream and stays inside its byte budget. -/
 theorem N10_stream_liveness_and_quota :
@@ -5513,7 +4672,7 @@ theorem N10_stream_liveness_and_quota :
         in_cls <= 3 /\
         0 <= in_sinks /\
         in_sinks <= 63) := by
-  exact (And.intro (N10_tx) (N10_rx))
+  exact (And.intro N10_tx N10_rx)
 
 /-- N11: an admitted flow is an admitted FLOW dial paired with a pinned picker ObjectCap of bounded size. -/
 theorem N11_flow_pairing :
@@ -5555,48 +4714,19 @@ theorem N11_flow_pairing :
         (flow_method = 1 \/ flow_method = 2) /\
         path_match = 1 /\
         max_redirects = 0 := by
-  intro cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep live_net_ep
-      cap_slot_ep live_slot_ep now_ms lease_exp quarantined dom_untrusted dom_hwm dom_fhwm dom_sinks cap_kind
-      cap_ops cap_flags cap_sinks cap_zones cap_schemes cap_tls cap_pmin cap_pmax req_scheme req_port req_zone
-      host_match host_ip lo_dev conn_room fs_cap_kind fs_cap_flags fs_cid_pinned fs_req_sink obj_size
-      max_req_bytes flow_method path_match max_redirects h_cap_active h_anc_alive h_cap_boot h_live_boot
-      h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep
-      h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops
-      h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme
-      h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags
-      h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects
-  intro hok
-  have E := (flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen
-      h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined
-      h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks
-      h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone
-      h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink
-      h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok
-  refine And.intro (by unfold os_net_access_os_net_flow_allowed_core_typed at hok; exact (dite_false_iff.mp hok).1)
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  exact E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8
+    h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37
+    h38 h39 h40 h41 h42 h43 h44 hok
+  have E := (flow_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27
+    h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44).mp hok
+  have E5 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+  have E7 := E5.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2; have E8 := E7.2.2.2.2.2.2.2.2.2.2
+  refine And.intro ?_ ?_; unfold os_net_access_os_net_flow_allowed_core_typed at hok; exact (dite_false_iff.mp hok).1
+  refine And.intro E7.2.2.1 ?_; refine And.intro E7.2.2.2.2.2.1 ?_; refine And.intro E7.2.2.2.2.2.2.1 ?_
+  refine And.intro E7.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E7.2.2.2.2.2.2.2.1 ?_
+  refine And.intro E7.2.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E8.1 ?_; refine And.intro E8.2.2.2.2.1 ?_
+  refine And.intro E8.2.2.2.1 ?_; refine And.intro E8.2.2.2.2.2.1 ?_; refine And.intro E8.2.2.2.2.2.2.1 ?_
+  exact E8.2.2.2.2.2.2.2
 
 theorem N12_quota :
     forall (cur delta limit : Int), inFix61 cur -> inFix61 delta -> inFix61 limit ->
@@ -5605,12 +4735,9 @@ theorem N12_quota :
         0 <= delta /\
         cur + delta <= limit /\
         limit <= 4503599627370495 := by
-  intro cur delta limit h_cur h_delta h_limit
-  intro hok
-  have E := (quotak_iff h_cur h_delta h_limit).mp hok
-  refine And.intro E.1 ?_
-  refine And.intro E.2.2.1 ?_
-  refine And.intro (by have f7 := E.2.2.2.2.2.2.2; clear E; omega) ?_
+  intro _ _ _ h1 h2 h3 hok
+  have E := (quotak_iff h1 h2 h3).mp hok
+  refine And.intro E.1 ?_; refine And.intro E.2.2.1 ?_; refine And.intro ?_ ?_; have := E.2.2.2.2.2.2.2; clear E; omega
   exact E.2.2.2.2.2.1
 
 theorem N12_chunk :
@@ -5620,13 +4747,10 @@ theorem N12_chunk :
         0 <= len /\
         cur + len <= limit /\
         limit <= 4503599627370495 := by
-  intro cur len limit h_cur h_len h_limit
-  intro hok
-  have E := (chunkk_iff h_cur h_len h_limit).mp hok
-  refine And.intro E.1 ?_
-  refine And.intro (by have f5 := E.2.2.2.2.2.1; clear E; omega) ?_
-  refine And.intro (by have f7 := E.2.2.2.2.2.2.2; clear E; omega) ?_
-  exact E.2.2.2.1
+  intro _ _ _ h1 h2 h3 hok
+  have E := (chunkk_iff h1 h2 h3).mp hok
+  refine And.intro E.1 ?_; refine And.intro ?_ ?_; have := E.2.2.2.2.2.1; clear E; omega
+  refine And.intro ?_ ?_; have := E.2.2.2.2.2.2.2; clear E; omega; exact E.2.2.2.1
 
 /-- N12: quota and chunk admission never overflow the limit in exact Int arithmetic. -/
 theorem N12_quota_no_overflow :
@@ -5642,7 +4766,7 @@ theorem N12_quota_no_overflow :
         0 <= len /\
         cur + len <= limit /\
         limit <= 4503599627370495) := by
-  exact (And.intro (N12_quota) (N12_chunk))
+  exact (And.intro N12_quota N12_chunk)
 
 theorem N14_listen :
     forall (cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep
@@ -5678,44 +4802,27 @@ theorem N14_listen :
         aFxAndInt cap_sinks (os_net_access_os_net_zone_sink_typed bind_zone) =
             os_net_access_os_net_zone_sink_typed bind_zone /\
         listen_room >= 1 := by
-  intro cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep live_net_ep
-      cap_slot_ep live_slot_ep now_ms lease_exp quarantined dom_untrusted cap_kind cap_ops cap_flags cap_sinks
-      cap_zones cap_schemes cap_tls cap_pmin cap_pmax req_op req_scheme req_port bind_zone lo_dev listen_room
-      h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen
-      h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined
-      h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls
-      h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room
-  intro hok
-  have E := (listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen
-      h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined
-      h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls
-      h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro (by have f29 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f30 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f31 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f32 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f35 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f37 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; have p := plain_cases f31 f32 (f35 f29); rcases f30 with h | h | h | h | h | h <;> first | omega | (rw [h] at f37; first | exact absurd f37 p.2.1 | exact absurd f37 p.2.2.1 | exact absurd f37 p.2.2.2))
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  refine And.intro (by have f23 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f48 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; exact fun h => (And.intro (f48 h) (f23)))
-      ?_
-  refine And.intro (by have f23 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; exact fun _ => f23)
-      ?_
-  refine And.intro (by have f28 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; exact (sinks_shape_of f28).1)
-      ?_
-  refine And.intro (by have f28 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; exact (sinks_shape_of f28).2)
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-      ?_
-  exact E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15
+    h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 hok
+  have E := (listen_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26
+    h27 h28 h29 h30 h31).mp hok
+  have E2 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2; have E3 := E2.2.2.2.2.2.2.2.2.2.2
+  have E4 := E3.2.2.2.2.2.2.2.2.2.2; have E5 := E4.2.2.2.2.2.2.2.2.2.2
+  refine And.intro E2.2.2.2.1 ?_; refine And.intro E2.2.2.2.2.1 ?_; refine And.intro E2.2.2.2.2.2.1 ?_
+  refine And.intro E2.2.2.2.2.2.2.1 ?_; refine And.intro E2.2.2.2.2.2.2.2.1 ?_
+  refine And.intro E2.2.2.2.2.2.2.2.2.2.1 ?_
+  refine And.intro ?_ ?_; have f29 := E2.2.2.2.2.2.2.2.2.2.1; have f30 := E3.1; have f31 := E3.2.1; have f32 := E3.2.2.1
+  have f35 := E3.2.2.2.2.2.1; have f37 := E3.2.2.2.2.2.2.2.1; clear E E2 E3 E4 E5
+  have p := plain_cases f31 f32 (f35 f29)
+  rcases f30 with h | h | h | h | h | h <;> first
+    | omega
+    | (rw [h] at f37; first | exact absurd f37 p.2.1 | exact absurd f37 p.2.2.1 | exact absurd f37 p.2.2.2)
+  refine And.intro E4.2.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E4.2.2.1 ?_; refine And.intro E4.2.2.2.1 ?_
+  refine And.intro E4.2.2.2.2.2.2.2.1 ?_
+  refine And.intro ?_ ?_; exact fun h => (And.intro (E4.2.2.2.2.2.2.2.2.1 h) E2.2.2.2.1)
+  refine And.intro ?_ ?_; exact fun _ => E2.2.2.2.1
+  refine And.intro ?_ ?_; exact (sinks_shape_of E2.2.2.2.2.2.2.2.2.1).1
+  refine And.intro ?_ ?_; exact (sinks_shape_of E2.2.2.2.2.2.2.2.2.1).2; refine And.intro E5.1 ?_; exact E5.2.1
 
 theorem N14_accept :
     forall (cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep
@@ -5748,36 +4855,19 @@ theorem N14_accept :
         aFxAndInt cap_sinks (os_net_access_os_net_zone_sink_typed peer_zone) =
             os_net_access_os_net_zone_sink_typed peer_zone /\
         conn_room >= 1 := by
-  intro cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep live_net_ep
-      cap_slot_ep live_slot_ep now_ms lease_exp quarantined dom_untrusted cap_kind cap_ops cap_flags cap_sinks
-      cap_zones lsn_open peer_zone lo_dev conn_room h_cap_active h_anc_alive h_cap_boot h_live_boot
-      h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep
-      h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks
-      h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room
-  intro hok
-  have E := (accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen
-      h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined
-      h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev
-      h_conn_room).mp hok
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro (by have f23 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f35 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; exact fun h => (And.intro (f35 h) (f23)))
-      ?_
-  refine And.intro (by have f23 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; exact fun _ => f23)
-      ?_
-  refine And.intro (by have f28 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; exact (sinks_shape_of f28).1)
-      ?_
-  refine And.intro (by have f28 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; exact (sinks_shape_of f28).2)
-      ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  exact E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18
+    h19 h20 h21 h22 h23 h24 h25 hok
+  have E := (accept_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24
+    h25).mp hok
+  have E2 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2; have E3 := E2.2.2.2.2.2.2.2.2.2.2
+  refine And.intro E2.2.2.2.1 ?_; refine And.intro E2.2.2.2.2.1 ?_; refine And.intro E2.2.2.2.2.2.1 ?_
+  refine And.intro E2.2.2.2.2.2.2.1 ?_; refine And.intro E2.2.2.2.2.2.2.2.1 ?_; refine And.intro E3.2.2.2.2.2.2.1 ?_
+  refine And.intro E2.2.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E3.1 ?_; refine And.intro E3.2.2.2.2.1 ?_
+  refine And.intro ?_ ?_; exact fun h => (And.intro (E3.2.2.2.2.2.1 h) E2.2.2.2.1)
+  refine And.intro ?_ ?_; exact fun _ => E2.2.2.2.1
+  refine And.intro ?_ ?_; exact (sinks_shape_of E2.2.2.2.2.2.2.2.2.1).1
+  refine And.intro ?_ ?_; exact (sinks_shape_of E2.2.2.2.2.2.2.2.2.1).2; refine And.intro E3.2.2.2.2.2.2.2.1 ?_
+  exact E3.2.2.2.2.2.2.2.2.1
 
 /-- N14: the reserved listen and accept roots only admit trusted PLAIN LAN or loopback listeners. -/
 theorem N14_listen_accept :
@@ -5844,7 +4934,7 @@ theorem N14_listen_accept :
         aFxAndInt cap_sinks (os_net_access_os_net_zone_sink_typed peer_zone) =
             os_net_access_os_net_zone_sink_typed peer_zone /\
         conn_room >= 1) := by
-  exact (And.intro (N14_listen) (N14_accept))
+  exact (And.intro N14_listen N14_accept)
 
 /-- N15: only the supervisor domains administer the network, and only reset while quarantined. -/
 theorem N15_admin_supervisor_only :
@@ -5865,22 +4955,13 @@ theorem N15_admin_supervisor_only :
         req_op = 16 /\
         cap_flags = 0 /\
         (quarantined = 1 -> reset_op = 1) := by
-  intro cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep live_net_ep
-      cap_slot_ep live_slot_ep now_ms lease_exp quarantined dom_untrusted cap_kind cap_ops cap_flags req_op
-      reset_op h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen
-      h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined
-      h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_req_op h_reset_op
-  intro hok
-  have E := (admin_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen
-      h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined
-      h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_req_op h_reset_op).mp hok
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 ?_
-  exact (by have f24 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; clear E; omega)
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20
+    h21 hok
+  have E := (admin_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21).mp hok
+  have E2 := E.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2; have E3 := E2.2.2.2.2.2.2.2.2.2.2
+  refine And.intro E2.2.2.2.2.2.2.1 ?_; refine And.intro E2.2.2.2.2.2.1 ?_; refine And.intro E2.2.2.2.2.2.2.2.1 ?_
+  refine And.intro E2.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E2.2.2.2.2.2.2.2.2.2.1 ?_; refine And.intro E3 ?_
+  have := E2.2.2.2.2.1; clear E E2 E3; omega
 
 /-- N18: revocation needs the owner, a revoking ancestor, or a supervisor domain. -/
 theorem N18_revoke_authority :
@@ -5893,15 +4974,10 @@ theorem N18_revoke_authority :
         1 <= slot_owner /\
         slot_owner <= 4503599627370495 /\
         (caller_dom = slot_owner \/ anc_revoker = 1 \/ caller_dom = 1 \/ caller_dom = 2) := by
-  intro caller_dom caller_live slot_owner anc_revoker h_caller_dom h_caller_live h_slot_owner h_anc_revoker
-  intro hok
-  have E := (revoke_iff h_caller_dom h_caller_live h_slot_owner h_anc_revoker).mp hok
-  refine And.intro E.1 ?_
-  refine And.intro E.2.1 ?_
-  refine And.intro E.2.2.1 ?_
-  refine And.intro E.2.2.2.1 ?_
-  refine And.intro E.2.2.2.2.1 ?_
-  exact (by have f6 := E.2.2.2.2.2.2; clear E; omega)
+  intro _ _ _ _ h1 h2 h3 h4 hok
+  have E := (revoke_iff h1 h2 h3 h4).mp hok
+  refine And.intro E.1 ?_; refine And.intro E.2.1 ?_; refine And.intro E.2.2.1 ?_; refine And.intro E.2.2.2.1 ?_
+  refine And.intro E.2.2.2.2.1 ?_; have := E.2.2.2.2.2.2; clear E; omega
 
 
 -- ===========================================================================
@@ -5930,33 +5006,22 @@ theorem N16_chain_alive :
             false) /\
         (Not (h7 = 0 \/ h7 = 31) -> os_net_access_os_net_chain_alive_typed depth h0 h1 h2 h3 h4 h5 h6 h7 =
             false) := by
-  intro depth h0 h1 h2 h3 h4 h5 h6 h7 h_depth h_h0 h_h1 h_h2 h_h3 h_h4 h_h5 h_h6 h_h7
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f0 := ((chain_iff h_depth h_h0 h_h1 h_h2 h_h3 h_h4 h_h5 h_h6 h_h7).mp hok).1; have f1 := ((chain_iff h_depth h_h0 h_h1 h_h2 h_h3 h_h4 h_h5 h_h6 h_h7).mp hok).2.1; have f2 := ((chain_iff h_depth h_h0 h_h1 h_h2 h_h3 h_h4 h_h5 h_h6 h_h7).mp hok).2.2.1; have f3 := ((chain_iff h_depth h_h0 h_h1 h_h2 h_h3 h_h4 h_h5 h_h6 h_h7).mp hok).2.2.2.1; have f4 := ((chain_iff h_depth h_h0 h_h1 h_h2 h_h3 h_h4 h_h5 h_h6 h_h7).mp hok).2.2.2.2.1; have f5 := ((chain_iff h_depth h_h0 h_h1 h_h2 h_h3 h_h4 h_h5 h_h6 h_h7).mp hok).2.2.2.2.2.1; have f6 := ((chain_iff h_depth h_h0 h_h1 h_h2 h_h3 h_h4 h_h5 h_h6 h_h7).mp hok).2.2.2.2.2.2.1; have f7 := ((chain_iff h_depth h_h0 h_h1 h_h2 h_h3 h_h4 h_h5 h_h6 h_h7).mp hok).2.2.2.2.2.2.2.1; have f8 := ((chain_iff h_depth h_h0 h_h1 h_h2 h_h3 h_h4 h_h5 h_h6 h_h7).mp hok).2.2.2.2.2.2.2.2.1; have f9 := ((chain_iff h_depth h_h0 h_h1 h_h2 h_h3 h_h4 h_h5 h_h6 h_h7).mp hok).2.2.2.2.2.2.2.2.2.1; have f10 := ((chain_iff h_depth h_h0 h_h1 h_h2 h_h3 h_h4 h_h5 h_h6 h_h7).mp hok).2.2.2.2.2.2.2.2.2.2.1; have f11 := ((chain_iff h_depth h_h0 h_h1 h_h2 h_h3 h_h4 h_h5 h_h6 h_h7).mp hok).2.2.2.2.2.2.2.2.2.2.2.1; have f12 := ((chain_iff h_depth h_h0 h_h1 h_h2 h_h3 h_h4 h_h5 h_h6 h_h7).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.1; have f13 := ((chain_iff h_depth h_h0 h_h1 h_h2 h_h3 h_h4 h_h5 h_h6 h_h7).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f14 := ((chain_iff h_depth h_h0 h_h1 h_h2 h_h3 h_h4 h_h5 h_h6 h_h7).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f15 := ((chain_iff h_depth h_h0 h_h1 h_h2 h_h3 h_h4 h_h5 h_h6 h_h7).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f16 := ((chain_iff h_depth h_h0 h_h1 h_h2 h_h3 h_h4 h_h5 h_h6 h_h7).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f17 := ((chain_iff h_depth h_h0 h_h1 h_h2 h_h3 h_h4 h_h5 h_h6 h_h7).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f2 := ((chain_iff h_depth h_h0 h_h1 h_h2 h_h3 h_h4 h_h5 h_h6 h_h7).mp hok).2.2.1; have f3 := ((chain_iff h_depth h_h0 h_h1 h_h2 h_h3 h_h4 h_h5 h_h6 h_h7).mp hok).2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f4 := ((chain_iff h_depth h_h0 h_h1 h_h2 h_h3 h_h4 h_h5 h_h6 h_h7).mp hok).2.2.2.2.1; have f5 := ((chain_iff h_depth h_h0 h_h1 h_h2 h_h3 h_h4 h_h5 h_h6 h_h7).mp hok).2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f6 := ((chain_iff h_depth h_h0 h_h1 h_h2 h_h3 h_h4 h_h5 h_h6 h_h7).mp hok).2.2.2.2.2.2.1; have f7 := ((chain_iff h_depth h_h0 h_h1 h_h2 h_h3 h_h4 h_h5 h_h6 h_h7).mp hok).2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f8 := ((chain_iff h_depth h_h0 h_h1 h_h2 h_h3 h_h4 h_h5 h_h6 h_h7).mp hok).2.2.2.2.2.2.2.2.1; have f9 := ((chain_iff h_depth h_h0 h_h1 h_h2 h_h3 h_h4 h_h5 h_h6 h_h7).mp hok).2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f10 := ((chain_iff h_depth h_h0 h_h1 h_h2 h_h3 h_h4 h_h5 h_h6 h_h7).mp hok).2.2.2.2.2.2.2.2.2.2.1; have f11 := ((chain_iff h_depth h_h0 h_h1 h_h2 h_h3 h_h4 h_h5 h_h6 h_h7).mp hok).2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f12 := ((chain_iff h_depth h_h0 h_h1 h_h2 h_h3 h_h4 h_h5 h_h6 h_h7).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.1; have f13 := ((chain_iff h_depth h_h0 h_h1 h_h2 h_h3 h_h4 h_h5 h_h6 h_h7).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f14 := ((chain_iff h_depth h_h0 h_h1 h_h2 h_h3 h_h4 h_h5 h_h6 h_h7).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f15 := ((chain_iff h_depth h_h0 h_h1 h_h2 h_h3 h_h4 h_h5 h_h6 h_h7).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  exact (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f16 := ((chain_iff h_depth h_h0 h_h1 h_h2 h_h3 h_h4 h_h5 h_h6 h_h7).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f17 := ((chain_iff h_depth h_h0 h_h1 h_h2 h_h3 h_h4 h_h5 h_h6 h_h7).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2; omega)))
+  intro _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8 h9
+  have E := (chain_iff h1 h2 h3 h4 h5 h6 h7 h8 h9).mp
+  have E1 := fun h => (E h).2.2.2.2.2.2.2.2.2.2
+  repeat' apply And.intro
+  all_goals refine fun hd => Bool.eq_false_iff.mpr fun hok => hd ?_
+  have := (E hok).1; have := (E hok).2.1; have := (E hok).2.2.1; have := (E hok).2.2.2.1; have := (E hok).2.2.2.2.1
+  have := (E hok).2.2.2.2.2.1; have := (E hok).2.2.2.2.2.2.1; have := (E hok).2.2.2.2.2.2.2.1
+  have := (E hok).2.2.2.2.2.2.2.2.1; have := (E hok).2.2.2.2.2.2.2.2.2.1; have := (E1 hok).1; have := (E1 hok).2.1
+  have := (E1 hok).2.2.1; have := (E1 hok).2.2.2.1; have := (E1 hok).2.2.2.2.1; have := (E1 hok).2.2.2.2.2.1
+  have := (E1 hok).2.2.2.2.2.2.1; have := (E1 hok).2.2.2.2.2.2.2; omega
+  have := (E hok).2.2.1; have := (E hok).2.2.2.1; omega; have := (E hok).2.2.2.2.1; have := (E hok).2.2.2.2.2.1; omega
+  have := (E hok).2.2.2.2.2.2.1; have := (E hok).2.2.2.2.2.2.2.1; omega
+  have := (E hok).2.2.2.2.2.2.2.2.1; have := (E hok).2.2.2.2.2.2.2.2.2.1; omega
+  have := (E1 hok).1; have := (E1 hok).2.1; omega; have := (E1 hok).2.2.1; have := (E1 hok).2.2.2.1; omega
+  have := (E1 hok).2.2.2.2.1; have := (E1 hok).2.2.2.2.2.1; omega
+  have := (E1 hok).2.2.2.2.2.2.1; have := (E1 hok).2.2.2.2.2.2.2; omega
 
 theorem N16_prov_ok :
     forall (dom_hwm dom_fhwm dom_sinks req_sink : Int), inFix61 dom_hwm -> inFix61 dom_fhwm -> inFix61
@@ -5970,18 +5035,12 @@ theorem N16_prov_ok :
             dom_sinks req_sink = false) /\
         (Not (req_sink = 8 \/ req_sink = 16) -> os_net_access_os_net_prov_ok_typed dom_hwm dom_fhwm dom_sinks
             req_sink = false) := by
-  intro dom_hwm dom_fhwm dom_sinks req_sink h_dom_hwm h_dom_fhwm h_dom_sinks h_req_sink
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f0 := ((provk_iff h_dom_hwm h_dom_fhwm h_dom_sinks h_req_sink).mp hok).1; have f1 := ((provk_iff h_dom_hwm h_dom_fhwm h_dom_sinks h_req_sink).mp hok).2.1; have f7 := ((provk_iff h_dom_hwm h_dom_fhwm h_dom_sinks h_req_sink).mp hok).2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f2 := ((provk_iff h_dom_hwm h_dom_fhwm h_dom_sinks h_req_sink).mp hok).2.2.1; have f3 := ((provk_iff h_dom_hwm h_dom_fhwm h_dom_sinks h_req_sink).mp hok).2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f4 := ((provk_iff h_dom_hwm h_dom_fhwm h_dom_sinks h_req_sink).mp hok).2.2.2.2.1; have f5 := ((provk_iff h_dom_hwm h_dom_fhwm h_dom_sinks h_req_sink).mp hok).2.2.2.2.2.1; have f8 := ((provk_iff h_dom_hwm h_dom_fhwm h_dom_sinks h_req_sink).mp hok).2.2.2.2.2.2.2.2; omega)))
-      ?_
-  exact (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((provk_iff h_dom_hwm h_dom_fhwm h_dom_sinks
-      h_req_sink).mp hok).2.2.2.2.2.2.1))
+  intro _ _ _ _ h1 h2 h3 h4
+  have E := (provk_iff h1 h2 h3 h4).mp
+  repeat' apply And.intro
+  all_goals refine fun hd => Bool.eq_false_iff.mpr fun hok => hd ?_
+  exact And.intro (E hok).1 (E hok).2.1; exact And.intro (E hok).2.2.1 (E hok).2.2.2.1
+  exact And.intro (E hok).2.2.2.2.1 (E hok).2.2.2.2.2.1; exact (E hok).2.2.2.2.2.2.1
 
 theorem N16_zone_ok :
     forall (zone cap_zones untrusted lo_dev : Int), inFix61 zone -> inFix61 cap_zones -> inFix61 untrusted ->
@@ -5995,17 +5054,12 @@ theorem N16_zone_ok :
             lo_dev = false) /\
         (Not (lo_dev = 0 \/ lo_dev = 1) -> os_net_access_os_net_zone_ok_typed zone cap_zones untrusted lo_dev
             = false) := by
-  intro zone cap_zones untrusted lo_dev h_zone h_cap_zones h_untrusted h_lo_dev
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f0 := ((zonek_iff h_zone h_cap_zones h_untrusted h_lo_dev).mp hok).1; have f1 := ((zonek_iff h_zone h_cap_zones h_untrusted h_lo_dev).mp hok).2.1; have f6 := ((zonek_iff h_zone h_cap_zones h_untrusted h_lo_dev).mp hok).2.2.2.2.2.2.1; have f7 := ((zonek_iff h_zone h_cap_zones h_untrusted h_lo_dev).mp hok).2.2.2.2.2.2.2.1; have f8 := ((zonek_iff h_zone h_cap_zones h_untrusted h_lo_dev).mp hok).2.2.2.2.2.2.2.2; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f2 := ((zonek_iff h_zone h_cap_zones h_untrusted h_lo_dev).mp hok).2.2.1; have f3 := ((zonek_iff h_zone h_cap_zones h_untrusted h_lo_dev).mp hok).2.2.2.1; have f6 := ((zonek_iff h_zone h_cap_zones h_untrusted h_lo_dev).mp hok).2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((zonek_iff h_zone h_cap_zones h_untrusted
-      h_lo_dev).mp hok).2.2.2.2.1)) ?_
-  exact (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((zonek_iff h_zone h_cap_zones h_untrusted
-      h_lo_dev).mp hok).2.2.2.2.2.1))
+  intro _ _ _ _ h1 h2 h3 h4
+  have E := (zonek_iff h1 h2 h3 h4).mp
+  repeat' apply And.intro
+  all_goals refine fun hd => Bool.eq_false_iff.mpr fun hok => hd ?_
+  exact And.intro (E hok).1 (E hok).2.1; exact And.intro (E hok).2.2.1 (E hok).2.2.2.1; exact (E hok).2.2.2.2.1
+  exact (E hok).2.2.2.2.2.1
 
 theorem N16_cap_live_nq :
     forall (cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep
@@ -6057,51 +5111,23 @@ theorem N16_cap_live_nq :
         (Not (0 <= lease_exp /\ lease_exp <= 4503599627370495) -> os_net_access_os_net_cap_live_nq_p_typed
             cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep
             live_net_ep cap_slot_ep live_slot_ep now_ms lease_exp = false) := by
-  intro cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep live_net_ep
-      cap_slot_ep live_slot_ep now_ms lease_exp h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner
-      h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms
-      h_lease_exp
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((livenqk_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp).mp hok).1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((livenqk_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp).mp hok).2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f2 := ((livenqk_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp).mp hok).2.2.1; have f3 := ((livenqk_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp).mp hok).2.2.2.1; have f4 := ((livenqk_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp).mp hok).2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f2 := ((livenqk_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp).mp hok).2.2.1; have f3 := ((livenqk_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp).mp hok).2.2.2.1; have f4 := ((livenqk_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp).mp hok).2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f5 := ((livenqk_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp).mp hok).2.2.2.2.2.1; have f6 := ((livenqk_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp).mp hok).2.2.2.2.2.2.1; have f7 := ((livenqk_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp).mp hok).2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f5 := ((livenqk_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp).mp hok).2.2.2.2.2.1; have f6 := ((livenqk_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp).mp hok).2.2.2.2.2.2.1; have f7 := ((livenqk_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp).mp hok).2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f8 := ((livenqk_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp).mp hok).2.2.2.2.2.2.2.2.1; have f9 := ((livenqk_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp).mp hok).2.2.2.2.2.2.2.2.2.1; have f10 := ((livenqk_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp).mp hok).2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f8 := ((livenqk_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp).mp hok).2.2.2.2.2.2.2.2.1; have f9 := ((livenqk_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp).mp hok).2.2.2.2.2.2.2.2.2.1; have f10 := ((livenqk_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp).mp hok).2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f11 := ((livenqk_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp).mp hok).2.2.2.2.2.2.2.2.2.2.2.1; have f12 := ((livenqk_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.1; have f13 := ((livenqk_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f11 := ((livenqk_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp).mp hok).2.2.2.2.2.2.2.2.2.2.2.1; have f12 := ((livenqk_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.1; have f13 := ((livenqk_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f14 := ((livenqk_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f15 := ((livenqk_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f16 := ((livenqk_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f14 := ((livenqk_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f15 := ((livenqk_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f16 := ((livenqk_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f17 := ((livenqk_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f18 := ((livenqk_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f21 := ((livenqk_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2; omega)))
-      ?_
-  exact (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f19 := ((livenqk_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f20 := ((livenqk_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f21 := ((livenqk_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2; omega)))
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14
+  have E := (livenqk_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14).mp
+  have E1 := fun h => (E h).2.2.2.2.2.2.2.2.2.2; have E2 := fun h => (E1 h).2.2.2.2.2.2.2.2.2.2
+  repeat' apply And.intro
+  all_goals refine fun hd => Bool.eq_false_iff.mpr fun hok => hd ?_
+  exact (E hok).1; exact (E hok).2.1; exact And.intro (E hok).2.2.1 (E hok).2.2.2.1
+  have := (E hok).2.2.1; have := (E hok).2.2.2.1; have := (E hok).2.2.2.2.1; omega
+  exact And.intro (E hok).2.2.2.2.2.1 (E hok).2.2.2.2.2.2.1
+  have := (E hok).2.2.2.2.2.1; have := (E hok).2.2.2.2.2.2.1; have := (E hok).2.2.2.2.2.2.2.1; omega
+  exact And.intro (E hok).2.2.2.2.2.2.2.2.1 (E hok).2.2.2.2.2.2.2.2.2.1
+  have := (E hok).2.2.2.2.2.2.2.2.1; have := (E hok).2.2.2.2.2.2.2.2.2.1; have := (E1 hok).1; omega
+  exact And.intro (E1 hok).2.1 (E1 hok).2.2.1
+  have := (E1 hok).2.1; have := (E1 hok).2.2.1; have := (E1 hok).2.2.2.1; omega
+  exact And.intro (E1 hok).2.2.2.2.1 (E1 hok).2.2.2.2.2.1
+  have := (E1 hok).2.2.2.2.1; have := (E1 hok).2.2.2.2.2.1; have := (E1 hok).2.2.2.2.2.2.1; omega
+  exact And.intro (E1 hok).2.2.2.2.2.2.2.1 (E1 hok).2.2.2.2.2.2.2.2.1
+  exact And.intro (E1 hok).2.2.2.2.2.2.2.2.2.1 (E2 hok).1
 
 theorem N16_cap_live :
     forall (cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep
@@ -6155,55 +5181,23 @@ theorem N16_cap_live :
         (Not (quarantined = 0) -> os_net_access_os_net_cap_live_p_typed cap_active anc_alive cap_boot
             live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep live_net_ep cap_slot_ep live_slot_ep
             now_ms lease_exp quarantined = false) := by
-  intro cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep live_net_ep
-      cap_slot_ep live_slot_ep now_ms lease_exp quarantined h_cap_active h_anc_alive h_cap_boot h_live_boot
-      h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep
-      h_now_ms h_lease_exp h_quarantined
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((livek_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined).mp hok).1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((livek_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined).mp hok).2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f2 := ((livek_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined).mp hok).2.2.1; have f3 := ((livek_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined).mp hok).2.2.2.1; have f4 := ((livek_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined).mp hok).2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f2 := ((livek_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined).mp hok).2.2.1; have f3 := ((livek_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined).mp hok).2.2.2.1; have f4 := ((livek_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined).mp hok).2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f5 := ((livek_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined).mp hok).2.2.2.2.2.1; have f6 := ((livek_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined).mp hok).2.2.2.2.2.2.1; have f7 := ((livek_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined).mp hok).2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f5 := ((livek_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined).mp hok).2.2.2.2.2.1; have f6 := ((livek_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined).mp hok).2.2.2.2.2.2.1; have f7 := ((livek_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined).mp hok).2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f8 := ((livek_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined).mp hok).2.2.2.2.2.2.2.2.1; have f9 := ((livek_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.1; have f10 := ((livek_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f8 := ((livek_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined).mp hok).2.2.2.2.2.2.2.2.1; have f9 := ((livek_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.1; have f10 := ((livek_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f11 := ((livek_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.1; have f12 := ((livek_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.1; have f13 := ((livek_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f11 := ((livek_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.1; have f12 := ((livek_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.1; have f13 := ((livek_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f14 := ((livek_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f15 := ((livek_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f16 := ((livek_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f14 := ((livek_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f15 := ((livek_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f16 := ((livek_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f17 := ((livek_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f18 := ((livek_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f21 := ((livek_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f19 := ((livek_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f20 := ((livek_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f21 := ((livek_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  exact (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((livek_iff h_cap_active h_anc_alive h_cap_boot
-      h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep
-      h_live_slot_ep h_now_ms h_lease_exp h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2))
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15
+  have E := (livek_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15).mp
+  have E1 := fun h => (E h).2.2.2.2.2.2.2.2.2.2; have E2 := fun h => (E1 h).2.2.2.2.2.2.2.2.2.2
+  repeat' apply And.intro
+  all_goals refine fun hd => Bool.eq_false_iff.mpr fun hok => hd ?_
+  exact (E hok).1; exact (E hok).2.1; exact And.intro (E hok).2.2.1 (E hok).2.2.2.1
+  have := (E hok).2.2.1; have := (E hok).2.2.2.1; have := (E hok).2.2.2.2.1; omega
+  exact And.intro (E hok).2.2.2.2.2.1 (E hok).2.2.2.2.2.2.1
+  have := (E hok).2.2.2.2.2.1; have := (E hok).2.2.2.2.2.2.1; have := (E hok).2.2.2.2.2.2.2.1; omega
+  exact And.intro (E hok).2.2.2.2.2.2.2.2.1 (E hok).2.2.2.2.2.2.2.2.2.1
+  have := (E hok).2.2.2.2.2.2.2.2.1; have := (E hok).2.2.2.2.2.2.2.2.2.1; have := (E1 hok).1; omega
+  exact And.intro (E1 hok).2.1 (E1 hok).2.2.1
+  have := (E1 hok).2.1; have := (E1 hok).2.2.1; have := (E1 hok).2.2.2.1; omega
+  exact And.intro (E1 hok).2.2.2.2.1 (E1 hok).2.2.2.2.2.1
+  have := (E1 hok).2.2.2.2.1; have := (E1 hok).2.2.2.2.2.1; have := (E1 hok).2.2.2.2.2.2.1; omega
+  exact And.intro (E1 hok).2.2.2.2.2.2.2.1 (E1 hok).2.2.2.2.2.2.2.2.1
+  exact And.intro (E1 hok).2.2.2.2.2.2.2.2.2.1 (E2 hok).1; exact (E2 hok).2.2
 
 theorem N16_quota_admit :
     forall (cur delta limit : Int), inFix61 cur -> inFix61 delta -> inFix61 limit ->
@@ -6214,15 +5208,12 @@ theorem N16_quota_admit :
             limit = false) /\
         (Not (0 <= limit /\ limit <= 4503599627370495) -> os_net_access_os_net_quota_admit_typed cur delta
             limit = false) := by
-  intro cur delta limit h_cur h_delta h_limit
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f0 := ((quotak_iff h_cur h_delta h_limit).mp hok).1; have f1 := ((quotak_iff h_cur h_delta h_limit).mp hok).2.1; have f2 := ((quotak_iff h_cur h_delta h_limit).mp hok).2.2.1; have f3 := ((quotak_iff h_cur h_delta h_limit).mp hok).2.2.2.1; have f4 := ((quotak_iff h_cur h_delta h_limit).mp hok).2.2.2.2.1; have f5 := ((quotak_iff h_cur h_delta h_limit).mp hok).2.2.2.2.2.1; have f6 := ((quotak_iff h_cur h_delta h_limit).mp hok).2.2.2.2.2.2.1; have f7 := ((quotak_iff h_cur h_delta h_limit).mp hok).2.2.2.2.2.2.2; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f0 := ((quotak_iff h_cur h_delta h_limit).mp hok).1; have f1 := ((quotak_iff h_cur h_delta h_limit).mp hok).2.1; have f2 := ((quotak_iff h_cur h_delta h_limit).mp hok).2.2.1; have f3 := ((quotak_iff h_cur h_delta h_limit).mp hok).2.2.2.1; have f4 := ((quotak_iff h_cur h_delta h_limit).mp hok).2.2.2.2.1; have f5 := ((quotak_iff h_cur h_delta h_limit).mp hok).2.2.2.2.2.1; have f6 := ((quotak_iff h_cur h_delta h_limit).mp hok).2.2.2.2.2.2.1; have f7 := ((quotak_iff h_cur h_delta h_limit).mp hok).2.2.2.2.2.2.2; omega)))
-      ?_
-  exact (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f0 := ((quotak_iff h_cur h_delta h_limit).mp hok).1; have f1 := ((quotak_iff h_cur h_delta h_limit).mp hok).2.1; have f2 := ((quotak_iff h_cur h_delta h_limit).mp hok).2.2.1; have f3 := ((quotak_iff h_cur h_delta h_limit).mp hok).2.2.2.1; have f4 := ((quotak_iff h_cur h_delta h_limit).mp hok).2.2.2.2.1; have f5 := ((quotak_iff h_cur h_delta h_limit).mp hok).2.2.2.2.2.1; have f6 := ((quotak_iff h_cur h_delta h_limit).mp hok).2.2.2.2.2.2.1; have f7 := ((quotak_iff h_cur h_delta h_limit).mp hok).2.2.2.2.2.2.2; omega)))
+  intro _ _ _ h1 h2 h3
+  have E := (quotak_iff h1 h2 h3).mp
+  repeat' apply And.intro
+  all_goals refine fun hd => Bool.eq_false_iff.mpr fun hok => hd ?_
+  exact And.intro (E hok).1 (E hok).2.1; exact And.intro (E hok).2.2.1 (E hok).2.2.2.1
+  exact And.intro (E hok).2.2.2.2.1 (E hok).2.2.2.2.2.1
 
 theorem N16_chunk_admit :
     forall (cur len limit : Int), inFix61 cur -> inFix61 len -> inFix61 limit ->
@@ -6232,15 +5223,12 @@ theorem N16_chunk_admit :
         (Not (1 <= len /\ len <= 65536) -> os_net_access_os_net_chunk_admit_typed cur len limit = false) /\
         (Not (0 <= limit /\ limit <= 4503599627370495) -> os_net_access_os_net_chunk_admit_typed cur len limit
             = false) := by
-  intro cur len limit h_cur h_len h_limit
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f0 := ((chunkk_iff h_cur h_len h_limit).mp hok).1; have f1 := ((chunkk_iff h_cur h_len h_limit).mp hok).2.1; have f2 := ((chunkk_iff h_cur h_len h_limit).mp hok).2.2.1; have f3 := ((chunkk_iff h_cur h_len h_limit).mp hok).2.2.2.1; have f4 := ((chunkk_iff h_cur h_len h_limit).mp hok).2.2.2.2.1; have f5 := ((chunkk_iff h_cur h_len h_limit).mp hok).2.2.2.2.2.1; have f6 := ((chunkk_iff h_cur h_len h_limit).mp hok).2.2.2.2.2.2.1; have f7 := ((chunkk_iff h_cur h_len h_limit).mp hok).2.2.2.2.2.2.2; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f0 := ((chunkk_iff h_cur h_len h_limit).mp hok).1; have f1 := ((chunkk_iff h_cur h_len h_limit).mp hok).2.1; have f2 := ((chunkk_iff h_cur h_len h_limit).mp hok).2.2.1; have f3 := ((chunkk_iff h_cur h_len h_limit).mp hok).2.2.2.1; have f4 := ((chunkk_iff h_cur h_len h_limit).mp hok).2.2.2.2.1; have f5 := ((chunkk_iff h_cur h_len h_limit).mp hok).2.2.2.2.2.1; have f6 := ((chunkk_iff h_cur h_len h_limit).mp hok).2.2.2.2.2.2.1; have f7 := ((chunkk_iff h_cur h_len h_limit).mp hok).2.2.2.2.2.2.2; omega)))
-      ?_
-  exact (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f0 := ((chunkk_iff h_cur h_len h_limit).mp hok).1; have f1 := ((chunkk_iff h_cur h_len h_limit).mp hok).2.1; have f2 := ((chunkk_iff h_cur h_len h_limit).mp hok).2.2.1; have f3 := ((chunkk_iff h_cur h_len h_limit).mp hok).2.2.2.1; have f4 := ((chunkk_iff h_cur h_len h_limit).mp hok).2.2.2.2.1; have f5 := ((chunkk_iff h_cur h_len h_limit).mp hok).2.2.2.2.2.1; have f6 := ((chunkk_iff h_cur h_len h_limit).mp hok).2.2.2.2.2.2.1; have f7 := ((chunkk_iff h_cur h_len h_limit).mp hok).2.2.2.2.2.2.2; omega)))
+  intro _ _ _ h1 h2 h3
+  have E := (chunkk_iff h1 h2 h3).mp
+  repeat' apply And.intro
+  all_goals refine fun hd => Bool.eq_false_iff.mpr fun hok => hd ?_
+  exact And.intro (E hok).1 (E hok).2.1; exact And.intro (E hok).2.2.2.2.2.1 (E hok).2.2.2.2.2.2.1
+  exact And.intro (E hok).2.2.1 (E hok).2.2.2.1
 
 theorem N16_flow_pair_ok :
     forall (fs_cap_kind fs_cap_flags fs_cid_pinned fs_req_sink net_req_sink req_scheme obj_size max_req_bytes
@@ -6281,42 +5269,16 @@ theorem N16_flow_pair_ok :
         (Not (max_redirects = 0) -> os_net_access_os_net_flow_pair_ok_typed fs_cap_kind fs_cap_flags
             fs_cid_pinned fs_req_sink net_req_sink req_scheme obj_size max_req_bytes flow_method path_match
             max_redirects = false) := by
-  intro fs_cap_kind fs_cap_flags fs_cid_pinned fs_req_sink net_req_sink req_scheme obj_size max_req_bytes
-      flow_method path_match max_redirects h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink
-      h_net_req_sink h_req_scheme h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((pair_iff h_fs_cap_kind h_fs_cap_flags
-      h_fs_cid_pinned h_fs_req_sink h_net_req_sink h_req_scheme h_obj_size h_max_req_bytes h_flow_method
-      h_path_match h_max_redirects).mp hok).1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f1 := ((pair_iff h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_net_req_sink h_req_scheme h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.1; have f2 := ((pair_iff h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_net_req_sink h_req_scheme h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.1; have f3 := ((pair_iff h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_net_req_sink h_req_scheme h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.1; exact fsflags3_cases f1 f2 f3)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((pair_iff h_fs_cap_kind h_fs_cap_flags
-      h_fs_cid_pinned h_fs_req_sink h_net_req_sink h_req_scheme h_obj_size h_max_req_bytes h_flow_method
-      h_path_match h_max_redirects).mp hok).2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((pair_iff h_fs_cap_kind h_fs_cap_flags
-      h_fs_cid_pinned h_fs_req_sink h_net_req_sink h_req_scheme h_obj_size h_max_req_bytes h_flow_method
-      h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((pair_iff h_fs_cap_kind h_fs_cap_flags
-      h_fs_cid_pinned h_fs_req_sink h_net_req_sink h_req_scheme h_obj_size h_max_req_bytes h_flow_method
-      h_path_match h_max_redirects).mp hok).2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((pair_iff h_fs_cap_kind h_fs_cap_flags
-      h_fs_cid_pinned h_fs_req_sink h_net_req_sink h_req_scheme h_obj_size h_max_req_bytes h_flow_method
-      h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f8 := ((pair_iff h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_net_req_sink h_req_scheme h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.1; have f9 := ((pair_iff h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_net_req_sink h_req_scheme h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.1; have f10 := ((pair_iff h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_net_req_sink h_req_scheme h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.1; have f11 := ((pair_iff h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_net_req_sink h_req_scheme h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.1; have f12 := ((pair_iff h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_net_req_sink h_req_scheme h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f8 := ((pair_iff h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_net_req_sink h_req_scheme h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.1; have f9 := ((pair_iff h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_net_req_sink h_req_scheme h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.1; have f10 := ((pair_iff h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_net_req_sink h_req_scheme h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.1; have f11 := ((pair_iff h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_net_req_sink h_req_scheme h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.1; have f12 := ((pair_iff h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_net_req_sink h_req_scheme h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((pair_iff h_fs_cap_kind h_fs_cap_flags
-      h_fs_cid_pinned h_fs_req_sink h_net_req_sink h_req_scheme h_obj_size h_max_req_bytes h_flow_method
-      h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((pair_iff h_fs_cap_kind h_fs_cap_flags
-      h_fs_cid_pinned h_fs_req_sink h_net_req_sink h_req_scheme h_obj_size h_max_req_bytes h_flow_method
-      h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  exact (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((pair_iff h_fs_cap_kind h_fs_cap_flags
-      h_fs_cid_pinned h_fs_req_sink h_net_req_sink h_req_scheme h_obj_size h_max_req_bytes h_flow_method
-      h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2))
+  intro _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11
+  have E := (pair_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11).mp
+  have E1 := fun h => (E h).2.2.2.2.2.2.2.2.2.2
+  repeat' apply And.intro
+  all_goals refine fun hd => Bool.eq_false_iff.mpr fun hok => hd ?_
+  exact (E hok).1
+  have f1 := (E hok).2.1; have f2 := (E hok).2.2.1; have f3 := (E hok).2.2.2.1; exact fsflags3_cases f1 f2 f3
+  exact (E hok).2.2.2.2.1; exact (E hok).2.2.2.2.2.2.1; exact (E hok).2.2.2.2.2.1; exact (E hok).2.2.2.2.2.2.2.1
+  exact And.intro (E hok).2.2.2.2.2.2.2.2.1 (E hok).2.2.2.2.2.2.2.2.2.1; exact And.intro (E1 hok).1 (E1 hok).2.1
+  exact (E1 hok).2.2.2.1; exact (E1 hok).2.2.2.2.1; exact (E1 hok).2.2.2.2.2
 
 theorem N16_resolve :
     forall (cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep
@@ -6515,148 +5477,40 @@ theorem N16_resolve :
             quarantined dom_untrusted dom_hwm dom_fhwm dom_sinks cap_kind cap_ops cap_flags cap_sinks
             cap_schemes cap_tls cap_pmin cap_pmax req_op req_scheme req_port host_match host_ip needs_query
             conn_room = false) := by
-  intro cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep live_net_ep
-      cap_slot_ep live_slot_ep now_ms lease_exp quarantined dom_untrusted dom_hwm dom_fhwm dom_sinks cap_kind
-      cap_ops cap_flags cap_sinks cap_schemes cap_tls cap_pmin cap_pmax req_op req_scheme req_port host_match
-      host_ip needs_query conn_room h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom
-      h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp
-      h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags
-      h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match
-      h_host_ip h_needs_query h_conn_room
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((resolve_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm
-      h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax
-      h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((resolve_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm
-      h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax
-      h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f2 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.1; have f3 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.1; have f4 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f2 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.1; have f3 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.1; have f4 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f5 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.1; have f6 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.1; have f7 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f5 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.1; have f6 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.1; have f7 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f8 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.1; have f9 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.1; have f10 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f8 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.1; have f9 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.1; have f10 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f11 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.1; have f12 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.1; have f13 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f11 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.1; have f12 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.1; have f13 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f14 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f15 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f16 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f14 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f15 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f16 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f17 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f18 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f21 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f19 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f20 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f21 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((resolve_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm
-      h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax
-      h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((resolve_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm
-      h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax
-      h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f25 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f26 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f57 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f27 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f28 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f57 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f29 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f30 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f57 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((resolve_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm
-      h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax
-      h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f32 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f33 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f35 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f36 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f37 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f38 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; exact flags2_cases f36 f37 f38)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((resolve_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm
-      h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax
-      h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f42 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f43 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f46 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f47 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f48 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f44 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f45 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f46 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f47 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f49 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f56 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f50 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f51 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f52 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f53 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f50 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f51 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f52 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f53 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((resolve_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm
-      h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax
-      h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((resolve_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm
-      h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax
-      h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f50 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f51 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f52 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f53 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((resolve_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm
-      h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax
-      h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((resolve_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm
-      h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax
-      h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((resolve_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm
-      h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax
-      h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  exact (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f58 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f59 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f60 := ((resolve_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_host_match h_host_ip h_needs_query h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2; omega)))
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13
+    h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34
+  have E := (resolve_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26
+    h27 h28 h29 h30 h31 h32 h33 h34).mp
+  have E1 := fun h => (E h).2.2.2.2.2.2.2.2.2.2; have E2 := fun h => (E1 h).2.2.2.2.2.2.2.2.2.2
+  have E3 := fun h => (E2 h).2.2.2.2.2.2.2.2.2.2; have E4 := fun h => (E3 h).2.2.2.2.2.2.2.2.2.2
+  have E5 := fun h => (E4 h).2.2.2.2.2.2.2.2.2.2; have E6 := fun h => (E5 h).2.2.2.2.2.2.2.2.2.2
+  repeat' apply And.intro
+  all_goals refine fun hd => Bool.eq_false_iff.mpr fun hok => hd ?_
+  exact (E hok).1; exact (E hok).2.1; exact And.intro (E hok).2.2.1 (E hok).2.2.2.1
+  have := (E hok).2.2.1; have := (E hok).2.2.2.1; have := (E hok).2.2.2.2.1; omega
+  exact And.intro (E hok).2.2.2.2.2.1 (E hok).2.2.2.2.2.2.1
+  have := (E hok).2.2.2.2.2.1; have := (E hok).2.2.2.2.2.2.1; have := (E hok).2.2.2.2.2.2.2.1; omega
+  exact And.intro (E hok).2.2.2.2.2.2.2.2.1 (E hok).2.2.2.2.2.2.2.2.2.1
+  have := (E hok).2.2.2.2.2.2.2.2.1; have := (E hok).2.2.2.2.2.2.2.2.2.1; have := (E1 hok).1; omega
+  exact And.intro (E1 hok).2.1 (E1 hok).2.2.1
+  have := (E1 hok).2.1; have := (E1 hok).2.2.1; have := (E1 hok).2.2.2.1; omega
+  exact And.intro (E1 hok).2.2.2.2.1 (E1 hok).2.2.2.2.2.1
+  have := (E1 hok).2.2.2.2.1; have := (E1 hok).2.2.2.2.2.1; have := (E1 hok).2.2.2.2.2.2.1; omega
+  exact And.intro (E1 hok).2.2.2.2.2.2.2.1 (E1 hok).2.2.2.2.2.2.2.2.1
+  exact And.intro (E1 hok).2.2.2.2.2.2.2.2.2.1 (E2 hok).1; exact (E2 hok).2.2.1; exact (E2 hok).2.2.2.1
+  exact And.intro (E2 hok).2.2.2.2.2.1 (E2 hok).2.2.2.2.2.2.1
+  exact And.intro (E2 hok).2.2.2.2.2.2.2.1 (E2 hok).2.2.2.2.2.2.2.2.1
+  exact And.intro (E2 hok).2.2.2.2.2.2.2.2.2.1 (E3 hok).1; exact (E3 hok).2.1
+  have := (E3 hok).2.2.1; have := (E3 hok).2.2.2.1; have := (E3 hok).2.2.2.2.2.1; omega
+  have f36 := (E3 hok).2.2.2.2.2.2.1; have f37 := (E3 hok).2.2.2.2.2.2.2.1; have f38 := (E3 hok).2.2.2.2.2.2.2.2.1
+  exact flags2_cases f36 f37 f38; exact (E4 hok).1; exact And.intro (E4 hok).2.2.1 (E4 hok).2.2.2.1
+  exact And.intro (E4 hok).2.2.2.2.1 (E4 hok).2.2.2.2.2.1
+  have := (E5 hok).1; have := (E5 hok).2.1; have := (E5 hok).2.2.1; have := (E5 hok).2.2.2.1; omega
+  have := (E5 hok).1; have := (E5 hok).2.1; have := (E5 hok).2.2.1; have := (E5 hok).2.2.2.1; omega
+  exact (E3 hok).2.2.2.2.1; exact (E4 hok).2.1
+  have := (E5 hok).1; have := (E5 hok).2.1; have := (E5 hok).2.2.1; have := (E5 hok).2.2.2.1; omega
+  exact (E5 hok).2.2.2.2.1; exact (E5 hok).2.2.2.2.2.1; exact (E2 hok).2.2.2.2.1
+  have := (E5 hok).2.2.2.2.2.2.2.2.1; have := (E5 hok).2.2.2.2.2.2.2.2.2.1; have := (E6 hok); omega
 
 theorem N16_dial :
     forall (cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep
@@ -6861,156 +5715,41 @@ theorem N16_dial :
             live_net_ep cap_slot_ep live_slot_ep now_ms lease_exp quarantined dom_untrusted dom_hwm dom_fhwm
             dom_sinks cap_kind cap_ops cap_flags cap_sinks cap_zones cap_schemes cap_tls cap_pmin cap_pmax
             req_op req_scheme req_port req_zone host_match host_ip lo_dev conn_room = false) := by
-  intro cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep live_net_ep
-      cap_slot_ep live_slot_ep now_ms lease_exp quarantined dom_untrusted dom_hwm dom_fhwm dom_sinks cap_kind
-      cap_ops cap_flags cap_sinks cap_zones cap_schemes cap_tls cap_pmin cap_pmax req_op req_scheme req_port
-      req_zone host_match host_ip lo_dev conn_room h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner
-      h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms
-      h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops
-      h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme
-      h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((dial_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm
-      h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin
-      h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp
-      hok).1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((dial_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm
-      h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin
-      h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp
-      hok).2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f2 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.1; have f3 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.1; have f4 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f2 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.1; have f3 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.1; have f4 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f5 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.1; have f6 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.1; have f7 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f5 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.1; have f6 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.1; have f7 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f8 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.1; have f9 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.1; have f10 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f8 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.1; have f9 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.1; have f10 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f11 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.1; have f12 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.1; have f13 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f11 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.1; have f12 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.1; have f13 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f14 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f15 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f16 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f14 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f15 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f16 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f17 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f18 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f21 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f19 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f20 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f21 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((dial_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm
-      h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin
-      h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((dial_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm
-      h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin
-      h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f61 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f62 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f68 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f63 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f64 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f65 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f66 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f69 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((dial_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm
-      h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin
-      h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f25 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f26 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f28 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f29 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f30 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f31 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; exact flags2_cases f29 f30 f31)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((dial_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm
-      h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin
-      h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f51 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f52 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f55 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f35 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f36 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f39 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f40 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f41 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f37 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f38 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f39 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f40 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f48 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f59 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f42 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f43 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f44 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f45 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f42 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f43 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f44 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f45 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((dial_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm
-      h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin
-      h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((dial_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm
-      h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin
-      h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f42 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f43 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f44 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f45 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f49 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f50 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f55 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f56 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f57 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f58 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f59 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f60 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f67 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f68 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f69 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((dial_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm
-      h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin
-      h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((dial_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm
-      h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin
-      h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((dial_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm
-      h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin
-      h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1))
-      ?_
-  exact (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f70 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f71 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f72 := ((dial_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2; omega)))
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12
+    h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36
+  have E := (dial_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27
+    h28 h29 h30 h31 h32 h33 h34 h35 h36).mp
+  have E1 := fun h => (E h).2.2.2.2.2.2.2.2.2.2; have E2 := fun h => (E1 h).2.2.2.2.2.2.2.2.2.2
+  have E3 := fun h => (E2 h).2.2.2.2.2.2.2.2.2.2; have E4 := fun h => (E3 h).2.2.2.2.2.2.2.2.2.2
+  have E5 := fun h => (E4 h).2.2.2.2.2.2.2.2.2.2; have E6 := fun h => (E5 h).2.2.2.2.2.2.2.2.2.2
+  have E7 := fun h => (E6 h).2.2.2.2.2.2.2.2.2.2
+  repeat' apply And.intro
+  all_goals refine fun hd => Bool.eq_false_iff.mpr fun hok => hd ?_
+  exact (E hok).1; exact (E hok).2.1; exact And.intro (E hok).2.2.1 (E hok).2.2.2.1
+  have := (E hok).2.2.1; have := (E hok).2.2.2.1; have := (E hok).2.2.2.2.1; omega
+  exact And.intro (E hok).2.2.2.2.2.1 (E hok).2.2.2.2.2.2.1
+  have := (E hok).2.2.2.2.2.1; have := (E hok).2.2.2.2.2.2.1; have := (E hok).2.2.2.2.2.2.2.1; omega
+  exact And.intro (E hok).2.2.2.2.2.2.2.2.1 (E hok).2.2.2.2.2.2.2.2.2.1
+  have := (E hok).2.2.2.2.2.2.2.2.1; have := (E hok).2.2.2.2.2.2.2.2.2.1; have := (E1 hok).1; omega
+  exact And.intro (E1 hok).2.1 (E1 hok).2.2.1
+  have := (E1 hok).2.1; have := (E1 hok).2.2.1; have := (E1 hok).2.2.2.1; omega
+  exact And.intro (E1 hok).2.2.2.2.1 (E1 hok).2.2.2.2.2.1
+  have := (E1 hok).2.2.2.2.1; have := (E1 hok).2.2.2.2.2.1; have := (E1 hok).2.2.2.2.2.2.1; omega
+  exact And.intro (E1 hok).2.2.2.2.2.2.2.1 (E1 hok).2.2.2.2.2.2.2.2.1
+  exact And.intro (E1 hok).2.2.2.2.2.2.2.2.2.1 (E2 hok).1; exact (E2 hok).2.2.1; exact (E2 hok).2.2.2.1
+  exact And.intro (E6 hok).2.1 (E6 hok).2.2.1; exact And.intro (E6 hok).2.2.2.1 (E6 hok).2.2.2.2.1
+  exact And.intro (E6 hok).2.2.2.2.2.1 (E6 hok).2.2.2.2.2.2.1; exact (E2 hok).2.2.2.2.1
+  have := (E2 hok).2.2.2.2.2.1; have := (E2 hok).2.2.2.2.2.2.1; have := (E2 hok).2.2.2.2.2.2.2.2.1; omega
+  have f29 := (E2 hok).2.2.2.2.2.2.2.2.2.1; have f30 := (E3 hok).1; have f31 := (E3 hok).2.1
+  exact flags2_cases f29 f30 f31; exact (E3 hok).2.2.2.1; exact And.intro (E5 hok).2.1 (E5 hok).2.2.1
+  exact And.intro (E3 hok).2.2.2.2.2.1 (E3 hok).2.2.2.2.2.2.1
+  exact And.intro (E3 hok).2.2.2.2.2.2.2.1 (E3 hok).2.2.2.2.2.2.2.2.1
+  have := (E4 hok).2.2.1; have := (E4 hok).2.2.2.1; have := (E4 hok).2.2.2.2.1; have := (E4 hok).2.2.2.2.2.1; omega
+  have := (E4 hok).2.2.1; have := (E4 hok).2.2.2.1; have := (E4 hok).2.2.2.2.1; have := (E4 hok).2.2.2.2.2.1; omega
+  exact (E2 hok).2.2.2.2.2.2.2.1; exact (E3 hok).2.2.2.2.1
+  have := (E4 hok).2.2.1; have := (E4 hok).2.2.2.1; have := (E4 hok).2.2.2.2.1; have := (E4 hok).2.2.2.2.2.1; omega
+  exact And.intro (E4 hok).2.2.2.2.2.2.2.2.2.1 (E5 hok).1; exact (E4 hok).2.2.2.2.2.2.1; exact (E4 hok).2.2.2.2.2.2.2.1
+  exact (E5 hok).2.2.2.2.1; have := (E7 hok).1; have := (E7 hok).2.1; have := (E7 hok).2.2; omega
 
 theorem N16_flow :
     forall (cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep
@@ -7302,217 +6041,60 @@ theorem N16_flow :
             cap_sinks cap_zones cap_schemes cap_tls cap_pmin cap_pmax req_scheme req_port req_zone host_match
             host_ip lo_dev conn_room fs_cap_kind fs_cap_flags fs_cid_pinned fs_req_sink obj_size max_req_bytes
             flow_method path_match max_redirects = false) := by
-  intro cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep live_net_ep
-      cap_slot_ep live_slot_ep now_ms lease_exp quarantined dom_untrusted dom_hwm dom_fhwm dom_sinks cap_kind
-      cap_ops cap_flags cap_sinks cap_zones cap_schemes cap_tls cap_pmin cap_pmax req_scheme req_port req_zone
-      host_match host_ip lo_dev conn_room fs_cap_kind fs_cap_flags fs_cid_pinned fs_req_sink obj_size
-      max_req_bytes flow_method path_match max_redirects h_cap_active h_anc_alive h_cap_boot h_live_boot
-      h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep
-      h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops
-      h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme
-      h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags
-      h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((flow_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm
-      h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin
-      h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind
-      h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match
-      h_max_redirects).mp hok).1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((flow_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm
-      h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin
-      h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind
-      h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match
-      h_max_redirects).mp hok).2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f2 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.1; have f3 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.1; have f4 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f2 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.1; have f3 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.1; have f4 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f5 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.1; have f6 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.1; have f7 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f5 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.1; have f6 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.1; have f7 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f8 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.1; have f9 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.1; have f10 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f8 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.1; have f9 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.1; have f10 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f11 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.1; have f12 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.1; have f13 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f11 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.1; have f12 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.1; have f13 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f14 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f15 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f16 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f14 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f15 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f16 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f17 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f18 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f21 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f19 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f20 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f21 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((flow_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm
-      h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin
-      h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind
-      h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match
-      h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((flow_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm
-      h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin
-      h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind
-      h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match
-      h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f60 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f61 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f67 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f77 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f62 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f63 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f64 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f65 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f68 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((flow_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm
-      h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin
-      h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind
-      h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match
-      h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f25 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f26 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f27 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; exact ops2_cases f25 f26 f27)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f28 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f29 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f30 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; exact flags2_cases f28 f29 f30)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f32 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f59 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f77 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; rw [f77] at f59; exact sinks16_cases f32 f59)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f50 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f51 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f54 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f77 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; rcases zs16 h_req_zone f77 with h | h <;> rw [h] at f54 <;> first | (rw [zb_2] at f54; exact (And.intro (zones_ge2 f50 f51 (Or.inl f54)) (f51))) | (rw [zb_3] at f54; exact (And.intro (zones_ge2 f50 f51 (Or.inr f54)) (f51))))))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f34 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f35 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f38 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f39 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f40 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f79 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; rw [f79] at f40; exact (scheme1_cases f34 f35 f40).2 (f39 (fun h0 => (scheme1_cases f34 f35 f40).1 (f38 h0))))))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f34 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f35 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f36 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f37 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f38 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f40 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f79 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; rw [f79] at f40; have hne : Ne cap_tls 0 := fun h0 => (scheme1_cases f34 f35 f40).1 (f38 h0); omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f41 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f42 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f43 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f44 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f41 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f42 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f43 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f44 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((flow_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm
-      h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin
-      h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind
-      h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match
-      h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f41 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f42 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f43 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f44 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f77 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; exact zs16 h_req_zone f77)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((flow_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm
-      h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin
-      h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind
-      h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match
-      h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((flow_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm
-      h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin
-      h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind
-      h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match
-      h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((flow_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm
-      h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin
-      h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind
-      h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match
-      h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f69 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f70 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f71 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((flow_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm
-      h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin
-      h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind
-      h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match
-      h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f73 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f74 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f75 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; exact fsflags3_cases f73 f74 f75)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((flow_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm
-      h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin
-      h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind
-      h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match
-      h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((flow_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm
-      h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin
-      h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind
-      h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match
-      h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f80 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f81 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f82 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f83 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f84 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f80 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f81 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f82 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f83 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f84 := ((flow_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((flow_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm
-      h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin
-      h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind
-      h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match
-      h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((flow_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm
-      h_dom_sinks h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin
-      h_cap_pmax h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind
-      h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match
-      h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1))
-      ?_
-  exact (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((flow_iff h_cap_active h_anc_alive h_cap_boot
-      h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep
-      h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_dom_hwm h_dom_fhwm h_dom_sinks
-      h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax
-      h_req_scheme h_req_port h_req_zone h_host_match h_host_ip h_lo_dev h_conn_room h_fs_cap_kind
-      h_fs_cap_flags h_fs_cid_pinned h_fs_req_sink h_obj_size h_max_req_bytes h_flow_method h_path_match
-      h_max_redirects).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2))
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ cap_tls _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6
+    h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36
+    h37 h38 h39 h40 h41 h42 h43 h44
+  have E := (flow_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27
+    h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44).mp
+  have E1 := fun h => (E h).2.2.2.2.2.2.2.2.2.2; have E2 := fun h => (E1 h).2.2.2.2.2.2.2.2.2.2
+  have E3 := fun h => (E2 h).2.2.2.2.2.2.2.2.2.2; have E4 := fun h => (E3 h).2.2.2.2.2.2.2.2.2.2
+  have E5 := fun h => (E4 h).2.2.2.2.2.2.2.2.2.2; have E6 := fun h => (E5 h).2.2.2.2.2.2.2.2.2.2
+  have E7 := fun h => (E6 h).2.2.2.2.2.2.2.2.2.2; have E8 := fun h => (E7 h).2.2.2.2.2.2.2.2.2.2
+  repeat' apply And.intro
+  all_goals refine fun hd => Bool.eq_false_iff.mpr fun hok => hd ?_
+  exact (E hok).1; exact (E hok).2.1; exact And.intro (E hok).2.2.1 (E hok).2.2.2.1
+  have := (E hok).2.2.1; have := (E hok).2.2.2.1; have := (E hok).2.2.2.2.1; omega
+  exact And.intro (E hok).2.2.2.2.2.1 (E hok).2.2.2.2.2.2.1
+  have := (E hok).2.2.2.2.2.1; have := (E hok).2.2.2.2.2.2.1; have := (E hok).2.2.2.2.2.2.2.1; omega
+  exact And.intro (E hok).2.2.2.2.2.2.2.2.1 (E hok).2.2.2.2.2.2.2.2.2.1
+  have := (E hok).2.2.2.2.2.2.2.2.1; have := (E hok).2.2.2.2.2.2.2.2.2.1; have := (E1 hok).1; omega
+  exact And.intro (E1 hok).2.1 (E1 hok).2.2.1
+  have := (E1 hok).2.1; have := (E1 hok).2.2.1; have := (E1 hok).2.2.2.1; omega
+  exact And.intro (E1 hok).2.2.2.2.1 (E1 hok).2.2.2.2.2.1
+  have := (E1 hok).2.2.2.2.1; have := (E1 hok).2.2.2.2.2.1; have := (E1 hok).2.2.2.2.2.2.1; omega
+  exact And.intro (E1 hok).2.2.2.2.2.2.2.1 (E1 hok).2.2.2.2.2.2.2.2.1
+  exact And.intro (E1 hok).2.2.2.2.2.2.2.2.2.1 (E2 hok).1; exact (E2 hok).2.2.1; exact (E3 hok).2.1
+  have := (E6 hok).1; have := (E6 hok).2.1; have := (E6 hok).2.2.2.2.2.2.2.1; have := (E7 hok).2.2.2.2.2.2.2.1; omega
+  exact And.intro (E6 hok).2.2.1 (E6 hok).2.2.2.1; exact And.intro (E6 hok).2.2.2.2.1 (E6 hok).2.2.2.2.2.1
+  exact (E2 hok).2.2.2.2.1
+  have f25 := (E2 hok).2.2.2.2.2.1; have f26 := (E2 hok).2.2.2.2.2.2.1; have f27 := (E2 hok).2.2.2.2.2.2.2.1
+  exact ops2_cases f25 f26 f27
+  have f28 := (E2 hok).2.2.2.2.2.2.2.2.1; have f29 := (E2 hok).2.2.2.2.2.2.2.2.2.1; have f30 := (E3 hok).1
+  exact flags2_cases f28 f29 f30
+  have f32 := (E3 hok).2.2.1; have f59 := (E5 hok).2.2.2.2.2.2.2.2.2.1; have f77 := (E7 hok).2.2.2.2.2.2.2.1
+  rw [f77] at f59; exact sinks16_cases f32 f59
+  have f50 := (E5 hok).1; have f51 := (E5 hok).2.1; have f54 := (E5 hok).2.2.2.2.1; have f77 := (E7 hok).2.2.2.2.2.2.2.1
+  rcases zs16 h31 f77 with h | h <;> rw [h] at f54 <;> first
+    | (rw [zb_2] at f54; exact (And.intro (zones_ge2 f50 f51 (Or.inl f54)) f51))
+    | (rw [zb_3] at f54; exact (And.intro (zones_ge2 f50 f51 (Or.inr f54)) f51))
+  have f34 := (E3 hok).2.2.2.2.1; have f35 := (E3 hok).2.2.2.2.2.1; have f38 := (E3 hok).2.2.2.2.2.2.2.2.1
+  have f39 := (E3 hok).2.2.2.2.2.2.2.2.2.1; have f40 := (E4 hok).1; have f79 := (E7 hok).2.2.2.2.2.2.2.2.2.1
+  rw [f79] at f40; exact (scheme1_cases f34 f35 f40).2 (f39 (fun h0 => (scheme1_cases f34 f35 f40).1 (f38 h0)))
+  have f34 := (E3 hok).2.2.2.2.1; have f35 := (E3 hok).2.2.2.2.2.1; have := (E3 hok).2.2.2.2.2.2.1
+  have := (E3 hok).2.2.2.2.2.2.2.1; have f38 := (E3 hok).2.2.2.2.2.2.2.2.1; have f40 := (E4 hok).1
+  have f79 := (E7 hok).2.2.2.2.2.2.2.2.2.1; rw [f79] at f40
+  have hne : Ne cap_tls 0 := fun h0 => (scheme1_cases f34 f35 f40).1 (f38 h0); omega
+  have := (E4 hok).2.1; have := (E4 hok).2.2.1; have := (E4 hok).2.2.2.1; have := (E4 hok).2.2.2.2.1; omega
+  have := (E4 hok).2.1; have := (E4 hok).2.2.1; have := (E4 hok).2.2.2.1; have := (E4 hok).2.2.2.2.1; omega
+  exact (E7 hok).2.2.2.2.2.2.2.2.2.1
+  have := (E4 hok).2.1; have := (E4 hok).2.2.1; have := (E4 hok).2.2.2.1; have := (E4 hok).2.2.2.2.1; omega
+  have f77 := (E7 hok).2.2.2.2.2.2.2.1; exact zs16 h31 f77; exact (E4 hok).2.2.2.2.2.1; exact (E4 hok).2.2.2.2.2.2.1
+  exact (E5 hok).2.2.2.1; have := (E6 hok).2.2.2.2.2.2.2.2.2.1; have := (E7 hok).1; have := (E7 hok).2.1; omega
+  exact (E7 hok).2.2.1
+  have f73 := (E7 hok).2.2.2.1; have f74 := (E7 hok).2.2.2.2.1; have f75 := (E7 hok).2.2.2.2.2.1
+  exact fsflags3_cases f73 f74 f75; exact (E7 hok).2.2.2.2.2.2.1; exact (E7 hok).2.2.2.2.2.2.2.2.1
+  exact And.intro (E8 hok).1 (E8 hok).2.1; exact And.intro (E8 hok).2.2.1 (E8 hok).2.2.2.1; exact (E8 hok).2.2.2.2.2.1
+  exact (E8 hok).2.2.2.2.2.2.1; exact (E8 hok).2.2.2.2.2.2.2
 
 theorem N16_session :
     forall (cap_tls req_scheme kex_policy tls_ver chain_ok san_ok pin_ok kex_hybrid alpn_ok resumed : Int),
@@ -7540,36 +6122,16 @@ theorem N16_session :
             kex_policy tls_ver chain_ok san_ok pin_ok kex_hybrid alpn_ok resumed = false) /\
         (Not (resumed = 0 \/ resumed = 1) -> os_net_access_os_net_session_ok_typed cap_tls req_scheme
             kex_policy tls_ver chain_ok san_ok pin_ok kex_hybrid alpn_ok resumed = false) := by
-  intro cap_tls req_scheme kex_policy tls_ver chain_ok san_ok pin_ok kex_hybrid alpn_ok resumed h_cap_tls
-      h_req_scheme h_kex_policy h_tls_ver h_chain_ok h_san_ok h_pin_ok h_kex_hybrid h_alpn_ok h_resumed
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f0 := ((session_iff h_cap_tls h_req_scheme h_kex_policy h_tls_ver h_chain_ok h_san_ok h_pin_ok h_kex_hybrid h_alpn_ok h_resumed).mp hok).1; have f1 := ((session_iff h_cap_tls h_req_scheme h_kex_policy h_tls_ver h_chain_ok h_san_ok h_pin_ok h_kex_hybrid h_alpn_ok h_resumed).mp hok).2.1; have f10 := ((session_iff h_cap_tls h_req_scheme h_kex_policy h_tls_ver h_chain_ok h_san_ok h_pin_ok h_kex_hybrid h_alpn_ok h_resumed).mp hok).2.2.2.2.2.2.2.2.2.2.1; have f11 := ((session_iff h_cap_tls h_req_scheme h_kex_policy h_tls_ver h_chain_ok h_san_ok h_pin_ok h_kex_hybrid h_alpn_ok h_resumed).mp hok).2.2.2.2.2.2.2.2.2.2.2; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((session_iff h_cap_tls h_req_scheme
-      h_kex_policy h_tls_ver h_chain_ok h_san_ok h_pin_ok h_kex_hybrid h_alpn_ok h_resumed).mp hok).2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((session_iff h_cap_tls h_req_scheme
-      h_kex_policy h_tls_ver h_chain_ok h_san_ok h_pin_ok h_kex_hybrid h_alpn_ok h_resumed).mp hok).2.2.2.1))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f10 := ((session_iff h_cap_tls h_req_scheme h_kex_policy h_tls_ver h_chain_ok h_san_ok h_pin_ok h_kex_hybrid h_alpn_ok h_resumed).mp hok).2.2.2.2.2.2.2.2.2.2.1; have f11 := ((session_iff h_cap_tls h_req_scheme h_kex_policy h_tls_ver h_chain_ok h_san_ok h_pin_ok h_kex_hybrid h_alpn_ok h_resumed).mp hok).2.2.2.2.2.2.2.2.2.2.2; exact if hc : cap_tls = 0 then Or.inl (f10 hc).2.1 else Or.inr (f11 hc).2.1)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((session_iff h_cap_tls h_req_scheme
-      h_kex_policy h_tls_ver h_chain_ok h_san_ok h_pin_ok h_kex_hybrid h_alpn_ok h_resumed).mp
-      hok).2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((session_iff h_cap_tls h_req_scheme
-      h_kex_policy h_tls_ver h_chain_ok h_san_ok h_pin_ok h_kex_hybrid h_alpn_ok h_resumed).mp
-      hok).2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((session_iff h_cap_tls h_req_scheme
-      h_kex_policy h_tls_ver h_chain_ok h_san_ok h_pin_ok h_kex_hybrid h_alpn_ok h_resumed).mp
-      hok).2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((session_iff h_cap_tls h_req_scheme
-      h_kex_policy h_tls_ver h_chain_ok h_san_ok h_pin_ok h_kex_hybrid h_alpn_ok h_resumed).mp
-      hok).2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((session_iff h_cap_tls h_req_scheme
-      h_kex_policy h_tls_ver h_chain_ok h_san_ok h_pin_ok h_kex_hybrid h_alpn_ok h_resumed).mp
-      hok).2.2.2.2.2.2.2.2.1)) ?_
-  exact (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((session_iff h_cap_tls h_req_scheme h_kex_policy
-      h_tls_ver h_chain_ok h_san_ok h_pin_ok h_kex_hybrid h_alpn_ok h_resumed).mp hok).2.2.2.2.2.2.2.2.2.1))
+  intro cap_tls _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10
+  have E := (session_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10).mp
+  have E1 := fun h => (E h).2.2.2.2.2.2.2.2.2.2
+  repeat' apply And.intro
+  all_goals refine fun hd => Bool.eq_false_iff.mpr fun hok => hd ?_
+  exact And.intro (E hok).1 (E hok).2.1; exact (E hok).2.2.1; exact (E hok).2.2.2.1
+  have f10 := (E1 hok).1; have f11 := (E1 hok).2
+  exact if hc : cap_tls = 0 then Or.inl (f10 hc).2.1 else Or.inr (f11 hc).2.1; exact (E hok).2.2.2.2.1
+  exact (E hok).2.2.2.2.2.1; exact (E hok).2.2.2.2.2.2.1; exact (E hok).2.2.2.2.2.2.2.1; exact (E hok).2.2.2.2.2.2.2.2.1
+  exact (E hok).2.2.2.2.2.2.2.2.2.1
 
 theorem N16_stream_live :
     forall (anc_alive s_oneshot slot_active s_slot_ep live_slot_ep s_boot live_boot s_owner caller_dom s_gen
@@ -7651,77 +6213,24 @@ theorem N16_stream_live :
         (Not (quarantined = 0) -> os_net_access_os_net_stream_live_p_typed anc_alive s_oneshot slot_active
             s_slot_ep live_slot_ep s_boot live_boot s_owner caller_dom s_gen caller_gen s_net_ep live_net_ep
             s_ifc_ep live_ifc_ep ifc_up conn_open now_ms s_lease quarantined = false) := by
-  intro anc_alive s_oneshot slot_active s_slot_ep live_slot_ep s_boot live_boot s_owner caller_dom s_gen
-      caller_gen s_net_ep live_net_ep s_ifc_ep live_ifc_ep ifc_up conn_open now_ms s_lease quarantined
-      h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner
-      h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open
-      h_now_ms h_s_lease h_quarantined
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((streamk_iff h_anc_alive h_s_oneshot
-      h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen
-      h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease
-      h_quarantined).mp hok).1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((streamk_iff h_anc_alive h_s_oneshot
-      h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen
-      h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease
-      h_quarantined).mp hok).2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((streamk_iff h_anc_alive h_s_oneshot
-      h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen
-      h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease
-      h_quarantined).mp hok).2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f4 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.1; have f5 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.2.1; have f6 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f4 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.1; have f5 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.2.1; have f6 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f7 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.2.2.2.1; have f8 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.2.2.2.2.1; have f9 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f7 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.2.2.2.1; have f8 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.2.2.2.2.1; have f9 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f10 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.1; have f11 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.1; have f12 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f10 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.1; have f11 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.1; have f12 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f13 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f14 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f15 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f13 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f14 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f15 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f16 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f17 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f18 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f16 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f17 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f18 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f19 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f20 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f21 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f19 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f20 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f21 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((streamk_iff h_anc_alive h_s_oneshot
-      h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen
-      h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease
-      h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((streamk_iff h_anc_alive h_s_oneshot
-      h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen
-      h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease
-      h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f24 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f25 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f28 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f26 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f27 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f28 := ((streamk_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  exact (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((streamk_iff h_anc_alive h_s_oneshot h_slot_active
-      h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep
-      h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2))
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20
+  have E := (streamk_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20).mp
+  have E1 := fun h => (E h).2.2.2.2.2.2.2.2.2.2; have E2 := fun h => (E1 h).2.2.2.2.2.2.2.2.2.2
+  repeat' apply And.intro
+  all_goals refine fun hd => Bool.eq_false_iff.mpr fun hok => hd ?_
+  exact (E hok).1; exact (E hok).2.1; exact (E hok).2.2.1; exact And.intro (E hok).2.2.2.2.1 (E hok).2.2.2.2.2.1
+  have := (E hok).2.2.2.2.1; have := (E hok).2.2.2.2.2.1; have := (E hok).2.2.2.2.2.2.1; omega
+  exact And.intro (E hok).2.2.2.2.2.2.2.1 (E hok).2.2.2.2.2.2.2.2.1
+  have := (E hok).2.2.2.2.2.2.2.1; have := (E hok).2.2.2.2.2.2.2.2.1; have := (E hok).2.2.2.2.2.2.2.2.2.1; omega
+  exact And.intro (E1 hok).1 (E1 hok).2.1; have := (E1 hok).1; have := (E1 hok).2.1; have := (E1 hok).2.2.1; omega
+  exact And.intro (E1 hok).2.2.2.1 (E1 hok).2.2.2.2.1
+  have := (E1 hok).2.2.2.1; have := (E1 hok).2.2.2.2.1; have := (E1 hok).2.2.2.2.2.1; omega
+  exact And.intro (E1 hok).2.2.2.2.2.2.1 (E1 hok).2.2.2.2.2.2.2.1
+  have := (E1 hok).2.2.2.2.2.2.1; have := (E1 hok).2.2.2.2.2.2.2.1; have := (E1 hok).2.2.2.2.2.2.2.2.1; omega
+  exact And.intro (E1 hok).2.2.2.2.2.2.2.2.2.1 (E2 hok).1
+  have := (E1 hok).2.2.2.2.2.2.2.2.2.1; have := (E2 hok).1; have := (E2 hok).2.1; omega; exact (E2 hok).2.2.1
+  exact (E2 hok).2.2.2.1; exact And.intro (E2 hok).2.2.2.2.1 (E2 hok).2.2.2.2.2.1
+  exact And.intro (E2 hok).2.2.2.2.2.2.1 (E2 hok).2.2.2.2.2.2.2.1; exact (E2 hok).2.2.2.2.2.2.2.2.2
 
 theorem N16_tx_chunk :
     forall (anc_alive s_oneshot slot_active s_slot_ep live_slot_ep s_boot live_boot s_owner caller_dom s_gen
@@ -7842,106 +6351,31 @@ theorem N16_tx_chunk :
             anc_alive s_oneshot slot_active s_slot_ep live_slot_ep s_boot live_boot s_owner caller_dom s_gen
             caller_gen s_net_ep live_net_ep s_ifc_ep live_ifc_ep ifc_up conn_open now_ms s_lease quarantined
             dom_hwm dom_fhwm dom_sinks s_sink bytes_sent chunk_len max_bytes = false) := by
-  intro anc_alive s_oneshot slot_active s_slot_ep live_slot_ep s_boot live_boot s_owner caller_dom s_gen
-      caller_gen s_net_ep live_net_ep s_ifc_ep live_ifc_ep ifc_up conn_open now_ms s_lease quarantined dom_hwm
-      dom_fhwm dom_sinks s_sink bytes_sent chunk_len max_bytes h_anc_alive h_s_oneshot h_slot_active
-      h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep
-      h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm
-      h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((tx_iff h_anc_alive h_s_oneshot
-      h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen
-      h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease
-      h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp
-      hok).1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((tx_iff h_anc_alive h_s_oneshot
-      h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen
-      h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease
-      h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp
-      hok).2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((tx_iff h_anc_alive h_s_oneshot
-      h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen
-      h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease
-      h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp
-      hok).2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f4 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.1; have f5 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.1; have f6 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f4 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.1; have f5 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.1; have f6 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f7 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.1; have f8 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.1; have f9 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f7 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.1; have f8 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.1; have f9 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f10 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.1; have f11 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.1; have f12 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f10 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.1; have f11 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.1; have f12 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f13 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f14 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f15 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f13 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f14 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f15 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f16 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f17 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f18 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f16 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f17 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f18 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f19 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f20 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f21 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f19 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f20 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f21 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((tx_iff h_anc_alive h_s_oneshot
-      h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen
-      h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease
-      h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((tx_iff h_anc_alive h_s_oneshot
-      h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen
-      h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease
-      h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f24 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f25 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f28 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f26 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f27 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f28 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((tx_iff h_anc_alive h_s_oneshot
-      h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen
-      h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease
-      h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f30 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f31 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f37 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f32 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f33 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f34 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f35 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f38 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((tx_iff h_anc_alive h_s_oneshot
-      h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen
-      h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease
-      h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f39 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f40 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f41 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f42 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f43 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f44 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f45 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f46 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f39 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f40 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f41 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f42 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f43 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f44 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f45 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f46 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2; omega)))
-      ?_
-  exact (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f39 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f40 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f41 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f42 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f43 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f44 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f45 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f46 := ((tx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_dom_hwm h_dom_fhwm h_dom_sinks h_s_sink h_bytes_sent h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2; omega)))
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17
+    h18 h19 h20 h21 h22 h23 h24 h25 h26 h27
+  have E := (tx_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26
+    h27).mp
+  have E1 := fun h => (E h).2.2.2.2.2.2.2.2.2.2; have E2 := fun h => (E1 h).2.2.2.2.2.2.2.2.2.2
+  have E3 := fun h => (E2 h).2.2.2.2.2.2.2.2.2.2; have E4 := fun h => (E3 h).2.2.2.2.2.2.2.2.2.2
+  repeat' apply And.intro
+  all_goals refine fun hd => Bool.eq_false_iff.mpr fun hok => hd ?_
+  exact (E hok).1; exact (E hok).2.1; exact (E hok).2.2.1; exact And.intro (E hok).2.2.2.2.1 (E hok).2.2.2.2.2.1
+  have := (E hok).2.2.2.2.1; have := (E hok).2.2.2.2.2.1; have := (E hok).2.2.2.2.2.2.1; omega
+  exact And.intro (E hok).2.2.2.2.2.2.2.1 (E hok).2.2.2.2.2.2.2.2.1
+  have := (E hok).2.2.2.2.2.2.2.1; have := (E hok).2.2.2.2.2.2.2.2.1; have := (E hok).2.2.2.2.2.2.2.2.2.1; omega
+  exact And.intro (E1 hok).1 (E1 hok).2.1; have := (E1 hok).1; have := (E1 hok).2.1; have := (E1 hok).2.2.1; omega
+  exact And.intro (E1 hok).2.2.2.1 (E1 hok).2.2.2.2.1
+  have := (E1 hok).2.2.2.1; have := (E1 hok).2.2.2.2.1; have := (E1 hok).2.2.2.2.2.1; omega
+  exact And.intro (E1 hok).2.2.2.2.2.2.1 (E1 hok).2.2.2.2.2.2.2.1
+  have := (E1 hok).2.2.2.2.2.2.1; have := (E1 hok).2.2.2.2.2.2.2.1; have := (E1 hok).2.2.2.2.2.2.2.2.1; omega
+  exact And.intro (E1 hok).2.2.2.2.2.2.2.2.2.1 (E2 hok).1
+  have := (E1 hok).2.2.2.2.2.2.2.2.2.1; have := (E2 hok).1; have := (E2 hok).2.1; omega; exact (E2 hok).2.2.1
+  exact (E2 hok).2.2.2.1; exact And.intro (E2 hok).2.2.2.2.1 (E2 hok).2.2.2.2.2.1
+  exact And.intro (E2 hok).2.2.2.2.2.2.1 (E2 hok).2.2.2.2.2.2.2.1; exact (E2 hok).2.2.2.2.2.2.2.2.2.1
+  exact And.intro (E3 hok).1 (E3 hok).2.1; exact And.intro (E3 hok).2.2.1 (E3 hok).2.2.2.1
+  exact And.intro (E3 hok).2.2.2.2.1 (E3 hok).2.2.2.2.2.1; exact (E3 hok).2.2.2.2.2.2.1
+  exact And.intro (E3 hok).2.2.2.2.2.2.2.2.2.1 (E4 hok).1; exact And.intro (E4 hok).2.2.2.2.1 (E4 hok).2.2.2.2.2.1
+  exact And.intro (E4 hok).2.1 (E4 hok).2.2.1
 
 theorem N16_rx_chunk :
     forall (anc_alive s_oneshot slot_active s_slot_ep live_slot_ep s_boot live_boot s_owner caller_dom s_gen
@@ -8053,95 +6487,29 @@ theorem N16_rx_chunk :
             anc_alive s_oneshot slot_active s_slot_ep live_slot_ep s_boot live_boot s_owner caller_dom s_gen
             caller_gen s_net_ep live_net_ep s_ifc_ep live_ifc_ep ifc_up conn_open now_ms s_lease quarantined
             in_cls in_sinks bytes_recv chunk_len max_bytes = false) := by
-  intro anc_alive s_oneshot slot_active s_slot_ep live_slot_ep s_boot live_boot s_owner caller_dom s_gen
-      caller_gen s_net_ep live_net_ep s_ifc_ep live_ifc_ep ifc_up conn_open now_ms s_lease quarantined in_cls
-      in_sinks bytes_recv chunk_len max_bytes h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep
-      h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep
-      h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv
-      h_chunk_len h_max_bytes
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((rx_iff h_anc_alive h_s_oneshot
-      h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen
-      h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease
-      h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((rx_iff h_anc_alive h_s_oneshot
-      h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen
-      h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease
-      h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((rx_iff h_anc_alive h_s_oneshot
-      h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen
-      h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease
-      h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f4 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.1; have f5 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.1; have f6 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f4 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.1; have f5 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.1; have f6 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f7 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.1; have f8 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.1; have f9 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f7 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.1; have f8 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.1; have f9 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f10 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.1; have f11 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.1; have f12 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f10 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.1; have f11 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.1; have f12 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f13 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f14 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f15 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f13 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f14 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f15 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f16 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f17 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f18 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f16 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f17 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f18 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f19 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f20 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f21 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f19 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f20 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f21 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((rx_iff h_anc_alive h_s_oneshot
-      h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen
-      h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease
-      h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((rx_iff h_anc_alive h_s_oneshot
-      h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen
-      h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease
-      h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f24 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f25 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f28 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f26 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f27 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f28 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((rx_iff h_anc_alive h_s_oneshot
-      h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen
-      h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease
-      h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f30 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f31 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f32 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f33 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f34 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f35 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f36 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f37 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f38 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f39 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f40 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f41 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f34 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f35 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f36 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f37 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f38 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f39 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f40 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f41 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2; omega)))
-      ?_
-  exact (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f34 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f35 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f36 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f37 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f38 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f39 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f40 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f41 := ((rx_iff h_anc_alive h_s_oneshot h_slot_active h_s_slot_ep h_live_slot_ep h_s_boot h_live_boot h_s_owner h_caller_dom h_s_gen h_caller_gen h_s_net_ep h_live_net_ep h_s_ifc_ep h_live_ifc_ep h_ifc_up h_conn_open h_now_ms h_s_lease h_quarantined h_in_cls h_in_sinks h_bytes_recv h_chunk_len h_max_bytes).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2; omega)))
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18
+    h19 h20 h21 h22 h23 h24 h25
+  have E := (rx_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25).mp
+  have E1 := fun h => (E h).2.2.2.2.2.2.2.2.2.2; have E2 := fun h => (E1 h).2.2.2.2.2.2.2.2.2.2
+  have E3 := fun h => (E2 h).2.2.2.2.2.2.2.2.2.2; have E4 := fun h => (E3 h).2.2.2.2.2.2.2.2.2.2
+  repeat' apply And.intro
+  all_goals refine fun hd => Bool.eq_false_iff.mpr fun hok => hd ?_
+  exact (E hok).1; exact (E hok).2.1; exact (E hok).2.2.1; exact And.intro (E hok).2.2.2.2.1 (E hok).2.2.2.2.2.1
+  have := (E hok).2.2.2.2.1; have := (E hok).2.2.2.2.2.1; have := (E hok).2.2.2.2.2.2.1; omega
+  exact And.intro (E hok).2.2.2.2.2.2.2.1 (E hok).2.2.2.2.2.2.2.2.1
+  have := (E hok).2.2.2.2.2.2.2.1; have := (E hok).2.2.2.2.2.2.2.2.1; have := (E hok).2.2.2.2.2.2.2.2.2.1; omega
+  exact And.intro (E1 hok).1 (E1 hok).2.1; have := (E1 hok).1; have := (E1 hok).2.1; have := (E1 hok).2.2.1; omega
+  exact And.intro (E1 hok).2.2.2.1 (E1 hok).2.2.2.2.1
+  have := (E1 hok).2.2.2.1; have := (E1 hok).2.2.2.2.1; have := (E1 hok).2.2.2.2.2.1; omega
+  exact And.intro (E1 hok).2.2.2.2.2.2.1 (E1 hok).2.2.2.2.2.2.2.1
+  have := (E1 hok).2.2.2.2.2.2.1; have := (E1 hok).2.2.2.2.2.2.2.1; have := (E1 hok).2.2.2.2.2.2.2.2.1; omega
+  exact And.intro (E1 hok).2.2.2.2.2.2.2.2.2.1 (E2 hok).1
+  have := (E1 hok).2.2.2.2.2.2.2.2.2.1; have := (E2 hok).1; have := (E2 hok).2.1; omega; exact (E2 hok).2.2.1
+  exact (E2 hok).2.2.2.1; exact And.intro (E2 hok).2.2.2.2.1 (E2 hok).2.2.2.2.2.1
+  exact And.intro (E2 hok).2.2.2.2.2.2.1 (E2 hok).2.2.2.2.2.2.2.1; exact (E2 hok).2.2.2.2.2.2.2.2.2.1
+  exact And.intro (E3 hok).1 (E3 hok).2.1; exact And.intro (E3 hok).2.2.1 (E3 hok).2.2.2.1
+  exact And.intro (E3 hok).2.2.2.2.1 (E3 hok).2.2.2.2.2.1; exact And.intro (E3 hok).2.2.2.2.2.2.2.2.2.1 (E4 hok).1
+  exact And.intro (E3 hok).2.2.2.2.2.2.1 (E3 hok).2.2.2.2.2.2.2.1
 
 theorem N16_listen :
     forall (cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep
@@ -8311,140 +6679,43 @@ theorem N16_listen :
             caller_dom cap_gen caller_gen cap_net_ep live_net_ep cap_slot_ep live_slot_ep now_ms lease_exp
             quarantined dom_untrusted cap_kind cap_ops cap_flags cap_sinks cap_zones cap_schemes cap_tls
             cap_pmin cap_pmax req_op req_scheme req_port bind_zone lo_dev listen_room = false) := by
-  intro cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep live_net_ep
-      cap_slot_ep live_slot_ep now_ms lease_exp quarantined dom_untrusted cap_kind cap_ops cap_flags cap_sinks
-      cap_zones cap_schemes cap_tls cap_pmin cap_pmax req_op req_scheme req_port bind_zone lo_dev listen_room
-      h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen
-      h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined
-      h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls
-      h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((listen_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops
-      h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme
-      h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((listen_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops
-      h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme
-      h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f2 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.1; have f3 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.1; have f4 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f2 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.1; have f3 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.1; have f4 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f5 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.1; have f6 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.1; have f7 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f5 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.1; have f6 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.1; have f7 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f8 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.1; have f9 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.1; have f10 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f8 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.1; have f9 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.1; have f10 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f11 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.1; have f12 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.1; have f13 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f11 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.1; have f12 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.1; have f13 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f14 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f15 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f16 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f14 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f15 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f16 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f17 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f18 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f21 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f19 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f20 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f21 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((listen_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops
-      h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme
-      h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((listen_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops
-      h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme
-      h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((listen_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops
-      h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme
-      h_req_port h_bind_zone h_lo_dev h_listen_room).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((listen_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops
-      h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme
-      h_req_port h_bind_zone h_lo_dev h_listen_room).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((listen_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops
-      h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme
-      h_req_port h_bind_zone h_lo_dev h_listen_room).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((listen_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops
-      h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme
-      h_req_port h_bind_zone h_lo_dev h_listen_room).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f44 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f45 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f47 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f29 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f31 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f32 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f35 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; exact (plain_cases f31 f32 (f35 f29)).1)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((listen_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops
-      h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme
-      h_req_port h_bind_zone h_lo_dev h_listen_room).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f38 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f39 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f40 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f41 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f38 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f39 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f40 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f41 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((listen_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops
-      h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme
-      h_req_port h_bind_zone h_lo_dev h_listen_room).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f29 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f30 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f31 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f32 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f35 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f37 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have p := plain_cases f31 f32 (f35 f29); rcases f30 with h | h | h | h | h | h <;> first | omega | (rw [h] at f37; first | exact absurd f37 p.2.1 | exact absurd f37 p.2.2.1 | exact absurd f37 p.2.2.2))))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f38 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f39 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f40 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f41 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((listen_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops
-      h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme
-      h_req_port h_bind_zone h_lo_dev h_listen_room).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((listen_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops
-      h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme
-      h_req_port h_bind_zone h_lo_dev h_listen_room).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  exact (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f51 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f52 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f53 := ((listen_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_cap_schemes h_cap_tls h_cap_pmin h_cap_pmax h_req_op h_req_scheme h_req_port h_bind_zone h_lo_dev h_listen_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2; omega)))
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15
+    h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31
+  have E := (listen_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26
+    h27 h28 h29 h30 h31).mp
+  have E1 := fun h => (E h).2.2.2.2.2.2.2.2.2.2; have E2 := fun h => (E1 h).2.2.2.2.2.2.2.2.2.2
+  have E3 := fun h => (E2 h).2.2.2.2.2.2.2.2.2.2; have E4 := fun h => (E3 h).2.2.2.2.2.2.2.2.2.2
+  have E5 := fun h => (E4 h).2.2.2.2.2.2.2.2.2.2
+  repeat' apply And.intro
+  all_goals refine fun hd => Bool.eq_false_iff.mpr fun hok => hd ?_
+  exact (E hok).1; exact (E hok).2.1; exact And.intro (E hok).2.2.1 (E hok).2.2.2.1
+  have := (E hok).2.2.1; have := (E hok).2.2.2.1; have := (E hok).2.2.2.2.1; omega
+  exact And.intro (E hok).2.2.2.2.2.1 (E hok).2.2.2.2.2.2.1
+  have := (E hok).2.2.2.2.2.1; have := (E hok).2.2.2.2.2.2.1; have := (E hok).2.2.2.2.2.2.2.1; omega
+  exact And.intro (E hok).2.2.2.2.2.2.2.2.1 (E hok).2.2.2.2.2.2.2.2.2.1
+  have := (E hok).2.2.2.2.2.2.2.2.1; have := (E hok).2.2.2.2.2.2.2.2.2.1; have := (E1 hok).1; omega
+  exact And.intro (E1 hok).2.1 (E1 hok).2.2.1
+  have := (E1 hok).2.1; have := (E1 hok).2.2.1; have := (E1 hok).2.2.2.1; omega
+  exact And.intro (E1 hok).2.2.2.2.1 (E1 hok).2.2.2.2.2.1
+  have := (E1 hok).2.2.2.2.1; have := (E1 hok).2.2.2.2.2.1; have := (E1 hok).2.2.2.2.2.2.1; omega
+  exact And.intro (E1 hok).2.2.2.2.2.2.2.1 (E1 hok).2.2.2.2.2.2.2.2.1
+  exact And.intro (E1 hok).2.2.2.2.2.2.2.2.2.1 (E2 hok).1; exact (E2 hok).2.2.1; exact (E2 hok).2.2.2.1
+  exact (E2 hok).2.2.2.2.1; exact (E2 hok).2.2.2.2.2.1; exact (E2 hok).2.2.2.2.2.2.2.1; exact (E2 hok).2.2.2.2.2.2.2.2.1
+  exact And.intro (E4 hok).2.2.2.2.1 (E4 hok).2.2.2.2.2.1
+  have f29 := (E2 hok).2.2.2.2.2.2.2.2.2.1; have f31 := (E3 hok).2.1; have f32 := (E3 hok).2.2.1
+  have f35 := (E3 hok).2.2.2.2.2.1; exact (plain_cases f31 f32 (f35 f29)).1; exact (E2 hok).2.2.2.2.2.2.2.2.2.1
+  have := (E3 hok).2.2.2.2.2.2.2.2.1; have := (E3 hok).2.2.2.2.2.2.2.2.2.1; have := (E4 hok).1; have := (E4 hok).2.1
+  omega
+  have := (E3 hok).2.2.2.2.2.2.2.2.1; have := (E3 hok).2.2.2.2.2.2.2.2.2.1; have := (E4 hok).1; have := (E4 hok).2.1
+  omega; exact (E2 hok).2.2.2.2.2.2.1
+  have f29 := (E2 hok).2.2.2.2.2.2.2.2.2.1; have f30 := (E3 hok).1; have f31 := (E3 hok).2.1; have f32 := (E3 hok).2.2.1
+  have f35 := (E3 hok).2.2.2.2.2.1; have f37 := (E3 hok).2.2.2.2.2.2.2.1; have p := plain_cases f31 f32 (f35 f29)
+  rcases f30 with h | h | h | h | h | h <;> first
+    | omega
+    | (rw [h] at f37; first | exact absurd f37 p.2.1 | exact absurd f37 p.2.2.1 | exact absurd f37 p.2.2.2)
+  have := (E3 hok).2.2.2.2.2.2.2.2.1; have := (E3 hok).2.2.2.2.2.2.2.2.2.1; have := (E4 hok).1; have := (E4 hok).2.1
+  omega; exact (E4 hok).2.2.2.2.2.2.2.2.2.1; exact (E4 hok).2.2.2.2.2.2.1
+  have := (E5 hok).2.1; have := (E5 hok).2.2.1; have := (E5 hok).2.2.2; omega
 
 theorem N16_accept :
     forall (cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep
@@ -8568,106 +6839,29 @@ theorem N16_accept :
             caller_dom cap_gen caller_gen cap_net_ep live_net_ep cap_slot_ep live_slot_ep now_ms lease_exp
             quarantined dom_untrusted cap_kind cap_ops cap_flags cap_sinks cap_zones lsn_open peer_zone lo_dev
             conn_room = false) := by
-  intro cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep live_net_ep
-      cap_slot_ep live_slot_ep now_ms lease_exp quarantined dom_untrusted cap_kind cap_ops cap_flags cap_sinks
-      cap_zones lsn_open peer_zone lo_dev conn_room h_cap_active h_anc_alive h_cap_boot h_live_boot
-      h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep
-      h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks
-      h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((accept_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops
-      h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((accept_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops
-      h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f2 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.1; have f3 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.2.1; have f4 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f2 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.1; have f3 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.2.1; have f4 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f5 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.2.2.2.1; have f6 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.1; have f7 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f5 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.2.2.2.1; have f6 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.1; have f7 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f8 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.1; have f9 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.1; have f10 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f8 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.1; have f9 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.1; have f10 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f11 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.1; have f12 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.1; have f13 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f11 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.1; have f12 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.1; have f13 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f14 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f15 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f16 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f14 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f15 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f16 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f17 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f18 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f21 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f19 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f20 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f21 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((accept_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops
-      h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((accept_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops
-      h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((accept_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops
-      h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((accept_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops
-      h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((accept_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops
-      h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((accept_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops
-      h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f31 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f32 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f34 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((accept_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops
-      h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((accept_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops
-      h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((accept_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops
-      h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  exact (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f38 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f39 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f40 := ((accept_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_cap_sinks h_cap_zones h_lsn_open h_peer_zone h_lo_dev h_conn_room).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2; omega)))
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18
+    h19 h20 h21 h22 h23 h24 h25
+  have E := (accept_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25).mp
+  have E1 := fun h => (E h).2.2.2.2.2.2.2.2.2.2; have E2 := fun h => (E1 h).2.2.2.2.2.2.2.2.2.2
+  have E3 := fun h => (E2 h).2.2.2.2.2.2.2.2.2.2; have E4 := fun h => (E3 h).2.2.2.2.2.2.2.2.2.2
+  repeat' apply And.intro
+  all_goals refine fun hd => Bool.eq_false_iff.mpr fun hok => hd ?_
+  exact (E hok).1; exact (E hok).2.1; exact And.intro (E hok).2.2.1 (E hok).2.2.2.1
+  have := (E hok).2.2.1; have := (E hok).2.2.2.1; have := (E hok).2.2.2.2.1; omega
+  exact And.intro (E hok).2.2.2.2.2.1 (E hok).2.2.2.2.2.2.1
+  have := (E hok).2.2.2.2.2.1; have := (E hok).2.2.2.2.2.2.1; have := (E hok).2.2.2.2.2.2.2.1; omega
+  exact And.intro (E hok).2.2.2.2.2.2.2.2.1 (E hok).2.2.2.2.2.2.2.2.2.1
+  have := (E hok).2.2.2.2.2.2.2.2.1; have := (E hok).2.2.2.2.2.2.2.2.2.1; have := (E1 hok).1; omega
+  exact And.intro (E1 hok).2.1 (E1 hok).2.2.1
+  have := (E1 hok).2.1; have := (E1 hok).2.2.1; have := (E1 hok).2.2.2.1; omega
+  exact And.intro (E1 hok).2.2.2.2.1 (E1 hok).2.2.2.2.2.1
+  have := (E1 hok).2.2.2.2.1; have := (E1 hok).2.2.2.2.2.1; have := (E1 hok).2.2.2.2.2.2.1; omega
+  exact And.intro (E1 hok).2.2.2.2.2.2.2.1 (E1 hok).2.2.2.2.2.2.2.2.1
+  exact And.intro (E1 hok).2.2.2.2.2.2.2.2.2.1 (E2 hok).1; exact (E2 hok).2.2.1; exact (E2 hok).2.2.2.1
+  exact (E2 hok).2.2.2.2.1; exact (E2 hok).2.2.2.2.2.1; exact (E2 hok).2.2.2.2.2.2.1; exact (E2 hok).2.2.2.2.2.2.2.2.1
+  exact And.intro (E3 hok).2.1 (E3 hok).2.2.1; exact (E2 hok).2.2.2.2.2.2.2.1; exact (E3 hok).2.2.2.2.2.2.1
+  exact (E3 hok).2.2.2.1
+  have := (E3 hok).2.2.2.2.2.2.2.2.1; have := (E3 hok).2.2.2.2.2.2.2.2.2.1; have := (E4 hok); omega
 
 theorem N16_derive :
     forall (p_active anc_alive p_boot live_boot p_owner caller_dom p_gen caller_gen p_net_ep live_net_ep
@@ -8980,203 +7174,66 @@ theorem N16_derive :
             p_ops c_ops p_sinks c_sinks p_zones c_zones p_schemes c_schemes p_tls p_meta c_meta p_flags
             c_flags p_pmin p_pmax c_pmin c_pmax p_conns c_conns p_redir c_redir p_req c_req p_resp c_resp
             c_lease host_narrow_ok c_host_exact = false) := by
-  intro p_active anc_alive p_boot live_boot p_owner caller_dom p_gen caller_gen p_net_ep live_net_ep p_slot_ep
-      live_slot_ep now_ms p_lease quarantined target_untrusted target_net_ok target_slots p_depth p_kind p_ops
-      c_ops p_sinks c_sinks p_zones c_zones p_schemes c_schemes p_tls p_meta c_meta p_flags c_flags p_pmin
-      p_pmax c_pmin c_pmax p_conns c_conns p_redir c_redir p_req c_req p_resp c_resp c_lease host_narrow_ok
-      c_host_exact h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen
-      h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted
-      h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones
-      h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax
-      h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease
-      h_host_narrow_ok h_c_host_exact
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((derive_iff h_p_active h_anc_alive
-      h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep
-      h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots
-      h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes
-      h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns
-      h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp
-      hok).1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((derive_iff h_p_active h_anc_alive
-      h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep
-      h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots
-      h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes
-      h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns
-      h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp
-      hok).2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f2 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.1; have f3 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.1; have f4 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f2 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.1; have f3 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.1; have f4 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f5 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.1; have f6 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.1; have f7 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f5 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.1; have f6 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.1; have f7 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f8 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.1; have f9 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.1; have f10 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f8 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.1; have f9 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.1; have f10 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f11 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.1; have f12 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.1; have f13 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f11 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.1; have f12 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.1; have f13 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f14 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f15 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f16 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f14 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f15 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f16 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f17 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f18 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f21 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f23 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f93 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f19 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f20 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f21 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f92 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((derive_iff h_p_active h_anc_alive
-      h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep
-      h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots
-      h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes
-      h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns
-      h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((derive_iff h_p_active h_anc_alive
-      h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep
-      h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots
-      h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes
-      h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns
-      h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((derive_iff h_p_active h_anc_alive
-      h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep
-      h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots
-      h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes
-      h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns
-      h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f26 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f27 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f28 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f29 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((derive_iff h_p_active h_anc_alive
-      h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep
-      h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots
-      h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes
-      h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns
-      h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f31 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f32 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f35 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f33 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f34 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f35 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f49 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f96 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((derive_iff h_p_active h_anc_alive
-      h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep
-      h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots
-      h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes
-      h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns
-      h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((derive_iff h_p_active h_anc_alive
-      h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep
-      h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots
-      h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes
-      h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns
-      h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f53 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f54 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f57 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f55 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f56 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f57 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f96 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f58 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f59 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f62 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f63 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f70 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f49 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f64 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f65 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f68 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f69 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f70 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f60 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f61 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f62 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f63 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f66 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f67 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f68 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f69 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f96 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f36 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f37 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f38 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; exact meta1_cases f36 f37 f38)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f39 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f40 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f41 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f49 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f96 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f42 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f43 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f44 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; exact pflags3_cases f42 f43 f44)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f45 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f46 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f47 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; exact flags2_cases f45 f46 f47)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f71 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f72 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f73 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f74 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f75 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f71 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f72 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f73 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f74 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f75 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f71 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f72 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f73 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f74 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f75 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f71 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f72 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f73 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f74 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f75 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f76 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f77 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f78 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f49 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f76 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f77 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f78 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f79 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f80 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f81 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f49 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f79 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f80 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f81 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f82 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f83 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f84 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f85 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f82 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f83 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f84 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f85 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f86 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f87 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f88 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f89 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f86 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f87 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f88 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f89 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f90 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f91 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f92 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f93 := ((derive_iff h_p_active h_anc_alive h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((derive_iff h_p_active h_anc_alive
-      h_p_boot h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep
-      h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots
-      h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes
-      h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns
-      h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1))
-      ?_
-  exact (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((derive_iff h_p_active h_anc_alive h_p_boot
-      h_live_boot h_p_owner h_caller_dom h_p_gen h_caller_gen h_p_net_ep h_live_net_ep h_p_slot_ep
-      h_live_slot_ep h_now_ms h_p_lease h_quarantined h_target_untrusted h_target_net_ok h_target_slots
-      h_p_depth h_p_kind h_p_ops h_c_ops h_p_sinks h_c_sinks h_p_zones h_c_zones h_p_schemes h_c_schemes
-      h_p_tls h_p_meta h_c_meta h_p_flags h_c_flags h_p_pmin h_p_pmax h_c_pmin h_c_pmax h_p_conns h_c_conns
-      h_p_redir h_c_redir h_p_req h_c_req h_p_resp h_c_resp h_c_lease h_host_narrow_ok h_c_host_exact).mp
-      hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1))
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5
+    h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35
+    h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48
+  have E := (derive_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26
+    h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48).mp
+  have E1 := fun h => (E h).2.2.2.2.2.2.2.2.2.2; have E2 := fun h => (E1 h).2.2.2.2.2.2.2.2.2.2
+  have E3 := fun h => (E2 h).2.2.2.2.2.2.2.2.2.2; have E4 := fun h => (E3 h).2.2.2.2.2.2.2.2.2.2
+  have E5 := fun h => (E4 h).2.2.2.2.2.2.2.2.2.2; have E6 := fun h => (E5 h).2.2.2.2.2.2.2.2.2.2
+  have E7 := fun h => (E6 h).2.2.2.2.2.2.2.2.2.2; have E8 := fun h => (E7 h).2.2.2.2.2.2.2.2.2.2
+  have E9 := fun h => (E8 h).2.2.2.2.2.2.2.2.2.2
+  repeat' apply And.intro
+  all_goals refine fun hd => Bool.eq_false_iff.mpr fun hok => hd ?_
+  exact (E hok).1; exact (E hok).2.1; exact And.intro (E hok).2.2.1 (E hok).2.2.2.1
+  have := (E hok).2.2.1; have := (E hok).2.2.2.1; have := (E hok).2.2.2.2.1; omega
+  exact And.intro (E hok).2.2.2.2.2.1 (E hok).2.2.2.2.2.2.1
+  have := (E hok).2.2.2.2.2.1; have := (E hok).2.2.2.2.2.2.1; have := (E hok).2.2.2.2.2.2.2.1; omega
+  exact And.intro (E hok).2.2.2.2.2.2.2.2.1 (E hok).2.2.2.2.2.2.2.2.2.1
+  have := (E hok).2.2.2.2.2.2.2.2.1; have := (E hok).2.2.2.2.2.2.2.2.2.1; have := (E1 hok).1; omega
+  exact And.intro (E1 hok).2.1 (E1 hok).2.2.1
+  have := (E1 hok).2.1; have := (E1 hok).2.2.1; have := (E1 hok).2.2.2.1; omega
+  exact And.intro (E1 hok).2.2.2.2.1 (E1 hok).2.2.2.2.2.1
+  have := (E1 hok).2.2.2.2.1; have := (E1 hok).2.2.2.2.2.1; have := (E1 hok).2.2.2.2.2.2.1; omega
+  have := (E1 hok).2.2.2.2.2.2.2.1; have := (E1 hok).2.2.2.2.2.2.2.2.1; have := (E2 hok).2.1; have := (E2 hok).2.2.2.1
+  have := (E9 hok).2.2.2.1; omega; exact And.intro (E1 hok).2.2.2.2.2.2.2.2.2.1 (E2 hok).1; exact (E2 hok).2.2.1
+  exact (E2 hok).2.2.2.2.1; exact (E2 hok).2.2.2.2.2.1
+  have := (E2 hok).2.2.2.2.2.2.1; have := (E2 hok).2.2.2.2.2.2.2.1; omega
+  have := (E2 hok).2.2.2.2.2.2.2.2.1; have := (E2 hok).2.2.2.2.2.2.2.2.2.1; omega; exact (E3 hok).1
+  have := (E3 hok).2.1; have := (E3 hok).2.2.1; have := (E3 hok).2.2.2.2.2.1; omega
+  have := (E3 hok).2.2.2.1; have := (E3 hok).2.2.2.2.1; have := (E3 hok).2.2.2.2.2.1
+  have := (E4 hok).2.2.2.2.2.2.2.2.2.1; have := (E9 hok).2.2.2.2.2.2; omega; exact (E5 hok).1; exact (E5 hok).2.1
+  exact And.intro (E5 hok).2.2.2.1 (E5 hok).2.2.2.2.1
+  have := (E5 hok).2.2.2.2.2.1; have := (E5 hok).2.2.2.2.2.2.1; have := (E5 hok).2.2.2.2.2.2.2.1
+  have := (E9 hok).2.2.2.2.2.2; omega; exact And.intro (E5 hok).2.2.2.2.2.2.2.2.1 (E5 hok).2.2.2.2.2.2.2.2.2.1
+  exact And.intro (E6 hok).2.2.2.2.1 (E6 hok).2.2.2.2.2.1
+  exact And.intro (E6 hok).2.2.2.2.2.2.1 (E6 hok).2.2.2.2.2.2.2.1
+  have f36 := (E3 hok).2.2.2.2.2.2.1; have f37 := (E3 hok).2.2.2.2.2.2.2.1; have f38 := (E3 hok).2.2.2.2.2.2.2.2.1
+  exact meta1_cases f36 f37 f38; exact And.intro (E3 hok).2.2.2.2.2.2.2.2.2.1 (E4 hok).1
+  have f42 := (E4 hok).2.2.1; have f43 := (E4 hok).2.2.2.1; have f44 := (E4 hok).2.2.2.2.1
+  exact pflags3_cases f42 f43 f44
+  have f45 := (E4 hok).2.2.2.2.2.1; have f46 := (E4 hok).2.2.2.2.2.2.1; have f47 := (E4 hok).2.2.2.2.2.2.2.1
+  exact flags2_cases f45 f46 f47
+  have := (E7 hok).2.1; have := (E7 hok).2.2.1; have := (E7 hok).2.2.2.1; have := (E7 hok).2.2.2.2.1
+  have := (E7 hok).2.2.2.2.2.1; omega
+  have := (E7 hok).2.1; have := (E7 hok).2.2.1; have := (E7 hok).2.2.2.1; have := (E7 hok).2.2.2.2.1
+  have := (E7 hok).2.2.2.2.2.1; omega
+  have := (E7 hok).2.1; have := (E7 hok).2.2.1; have := (E7 hok).2.2.2.1; have := (E7 hok).2.2.2.2.1
+  have := (E7 hok).2.2.2.2.2.1; omega
+  have := (E7 hok).2.1; have := (E7 hok).2.2.1; have := (E7 hok).2.2.2.1; have := (E7 hok).2.2.2.2.1
+  have := (E7 hok).2.2.2.2.2.1; omega
+  have := (E7 hok).2.2.2.2.2.2.1; have := (E7 hok).2.2.2.2.2.2.2.1; have := (E7 hok).2.2.2.2.2.2.2.2.1; omega
+  have := (E4 hok).2.2.2.2.2.2.2.2.2.1; have := (E7 hok).2.2.2.2.2.2.1; have := (E7 hok).2.2.2.2.2.2.2.1
+  have := (E7 hok).2.2.2.2.2.2.2.2.1; omega
+  have := (E7 hok).2.2.2.2.2.2.2.2.2.1; have := (E8 hok).1; have := (E8 hok).2.1; omega
+  have := (E4 hok).2.2.2.2.2.2.2.2.2.1; have := (E7 hok).2.2.2.2.2.2.2.2.2.1; have := (E8 hok).1; have := (E8 hok).2.1
+  omega; exact And.intro (E8 hok).2.2.2.2.1 (E8 hok).2.2.2.2.2.1
+  have := (E8 hok).2.2.1; have := (E8 hok).2.2.2.1; have := (E8 hok).2.2.2.2.1; have := (E8 hok).2.2.2.2.2.1; omega
+  exact And.intro (E8 hok).2.2.2.2.2.2.2.2.1 (E8 hok).2.2.2.2.2.2.2.2.2.1
+  have := (E8 hok).2.2.2.2.2.2.1; have := (E8 hok).2.2.2.2.2.2.2.1; have := (E8 hok).2.2.2.2.2.2.2.2.1
+  have := (E8 hok).2.2.2.2.2.2.2.2.2.1; omega; exact And.intro (E9 hok).1 (E9 hok).2.1; exact (E9 hok).2.2.2.2.1
+  exact (E9 hok).2.2.2.2.2.1
 
 theorem N16_revoke :
     forall (caller_dom caller_live slot_owner anc_revoker : Int), inFix61 caller_dom -> inFix61 caller_live ->
@@ -9192,17 +7249,12 @@ theorem N16_revoke :
             false) /\
         (Not (anc_revoker = 0 \/ anc_revoker = 1) -> os_net_access_os_net_revoke_allowed_core_typed caller_dom
             caller_live slot_owner anc_revoker = false) := by
-  intro caller_dom caller_live slot_owner anc_revoker h_caller_dom h_caller_live h_slot_owner h_anc_revoker
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f0 := ((revoke_iff h_caller_dom h_caller_live h_slot_owner h_anc_revoker).mp hok).1; have f1 := ((revoke_iff h_caller_dom h_caller_live h_slot_owner h_anc_revoker).mp hok).2.1; have f6 := ((revoke_iff h_caller_dom h_caller_live h_slot_owner h_anc_revoker).mp hok).2.2.2.2.2.2; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((revoke_iff h_caller_dom h_caller_live
-      h_slot_owner h_anc_revoker).mp hok).2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f3 := ((revoke_iff h_caller_dom h_caller_live h_slot_owner h_anc_revoker).mp hok).2.2.2.1; have f4 := ((revoke_iff h_caller_dom h_caller_live h_slot_owner h_anc_revoker).mp hok).2.2.2.2.1; have f6 := ((revoke_iff h_caller_dom h_caller_live h_slot_owner h_anc_revoker).mp hok).2.2.2.2.2.2; omega)))
-      ?_
-  exact (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((revoke_iff h_caller_dom h_caller_live h_slot_owner
-      h_anc_revoker).mp hok).2.2.2.2.2.1))
+  intro _ _ _ _ h1 h2 h3 h4
+  have E := (revoke_iff h1 h2 h3 h4).mp
+  repeat' apply And.intro
+  all_goals refine fun hd => Bool.eq_false_iff.mpr fun hok => hd ?_
+  exact And.intro (E hok).1 (E hok).2.1; exact (E hok).2.2.1; exact And.intro (E hok).2.2.2.1 (E hok).2.2.2.2.1
+  exact (E hok).2.2.2.2.2.1
 
 theorem N16_admin :
     forall (cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep
@@ -9291,86 +7343,26 @@ theorem N16_admin :
             anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep live_net_ep
             cap_slot_ep live_slot_ep now_ms lease_exp quarantined dom_untrusted cap_kind cap_ops cap_flags
             req_op reset_op = false) := by
-  intro cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_net_ep live_net_ep
-      cap_slot_ep live_slot_ep now_ms lease_exp quarantined dom_untrusted cap_kind cap_ops cap_flags req_op
-      reset_op h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen
-      h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined
-      h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_req_op h_reset_op
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((admin_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops
-      h_cap_flags h_req_op h_reset_op).mp hok).1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((admin_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops
-      h_cap_flags h_req_op h_reset_op).mp hok).2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f2 := ((admin_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_req_op h_reset_op).mp hok).2.2.1; have f3 := ((admin_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_req_op h_reset_op).mp hok).2.2.2.1; have f4 := ((admin_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_req_op h_reset_op).mp hok).2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f2 := ((admin_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_req_op h_reset_op).mp hok).2.2.1; have f3 := ((admin_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_req_op h_reset_op).mp hok).2.2.2.1; have f4 := ((admin_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_req_op h_reset_op).mp hok).2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f5 := ((admin_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_req_op h_reset_op).mp hok).2.2.2.2.2.1; have f6 := ((admin_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_req_op h_reset_op).mp hok).2.2.2.2.2.2.1; have f7 := ((admin_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_req_op h_reset_op).mp hok).2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((admin_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops
-      h_cap_flags h_req_op h_reset_op).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f8 := ((admin_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_req_op h_reset_op).mp hok).2.2.2.2.2.2.2.2.1; have f9 := ((admin_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_req_op h_reset_op).mp hok).2.2.2.2.2.2.2.2.2.1; have f10 := ((admin_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_req_op h_reset_op).mp hok).2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f8 := ((admin_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_req_op h_reset_op).mp hok).2.2.2.2.2.2.2.2.1; have f9 := ((admin_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_req_op h_reset_op).mp hok).2.2.2.2.2.2.2.2.2.1; have f10 := ((admin_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_req_op h_reset_op).mp hok).2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f11 := ((admin_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_req_op h_reset_op).mp hok).2.2.2.2.2.2.2.2.2.2.2.1; have f12 := ((admin_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_req_op h_reset_op).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.1; have f13 := ((admin_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_req_op h_reset_op).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f11 := ((admin_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_req_op h_reset_op).mp hok).2.2.2.2.2.2.2.2.2.2.2.1; have f12 := ((admin_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_req_op h_reset_op).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.1; have f13 := ((admin_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_req_op h_reset_op).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f14 := ((admin_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_req_op h_reset_op).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f15 := ((admin_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_req_op h_reset_op).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f16 := ((admin_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_req_op h_reset_op).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f14 := ((admin_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_req_op h_reset_op).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f15 := ((admin_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_req_op h_reset_op).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f16 := ((admin_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_req_op h_reset_op).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f17 := ((admin_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_req_op h_reset_op).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f18 := ((admin_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_req_op h_reset_op).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f21 := ((admin_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_req_op h_reset_op).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd
-      (by have f19 := ((admin_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_req_op h_reset_op).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f20 := ((admin_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_req_op h_reset_op).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have f21 := ((admin_iff h_cap_active h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags h_req_op h_reset_op).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1; omega)))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((admin_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops
-      h_cap_flags h_req_op h_reset_op).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((admin_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops
-      h_cap_flags h_req_op h_reset_op).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((admin_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops
-      h_cap_flags h_req_op h_reset_op).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((admin_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops
-      h_cap_flags h_req_op h_reset_op).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1)) ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((admin_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops
-      h_cap_flags h_req_op h_reset_op).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2))
-      ?_
-  refine And.intro (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((admin_iff h_cap_active h_anc_alive
-      h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep
-      h_cap_slot_ep h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops
-      h_cap_flags h_req_op h_reset_op).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1))
-      ?_
-  exact (fun hd => Bool.eq_false_iff.mpr (fun hok => hd ((admin_iff h_cap_active h_anc_alive h_cap_boot
-      h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_net_ep h_live_net_ep h_cap_slot_ep
-      h_live_slot_ep h_now_ms h_lease_exp h_quarantined h_dom_untrusted h_cap_kind h_cap_ops h_cap_flags
-      h_req_op h_reset_op).mp hok).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1))
+  intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20
+    h21
+  have E := (admin_iff h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21).mp
+  have E1 := fun h => (E h).2.2.2.2.2.2.2.2.2.2; have E2 := fun h => (E1 h).2.2.2.2.2.2.2.2.2.2
+  have E3 := fun h => (E2 h).2.2.2.2.2.2.2.2.2.2
+  repeat' apply And.intro
+  all_goals refine fun hd => Bool.eq_false_iff.mpr fun hok => hd ?_
+  exact (E hok).1; exact (E hok).2.1; exact And.intro (E hok).2.2.1 (E hok).2.2.2.1
+  have := (E hok).2.2.1; have := (E hok).2.2.2.1; have := (E hok).2.2.2.2.1; omega
+  exact And.intro (E hok).2.2.2.2.2.1 (E hok).2.2.2.2.2.2.1; exact (E2 hok).2.2.2.2.2.2.1
+  exact And.intro (E hok).2.2.2.2.2.2.2.2.1 (E hok).2.2.2.2.2.2.2.2.2.1
+  have := (E hok).2.2.2.2.2.2.2.2.1; have := (E hok).2.2.2.2.2.2.2.2.2.1; have := (E1 hok).1; omega
+  exact And.intro (E1 hok).2.1 (E1 hok).2.2.1
+  have := (E1 hok).2.1; have := (E1 hok).2.2.1; have := (E1 hok).2.2.2.1; omega
+  exact And.intro (E1 hok).2.2.2.2.1 (E1 hok).2.2.2.2.2.1
+  have := (E1 hok).2.2.2.2.1; have := (E1 hok).2.2.2.2.2.1; have := (E1 hok).2.2.2.2.2.2.1; omega
+  exact And.intro (E1 hok).2.2.2.2.2.2.2.1 (E1 hok).2.2.2.2.2.2.2.2.1
+  exact And.intro (E1 hok).2.2.2.2.2.2.2.2.2.1 (E2 hok).1; exact (E2 hok).2.2.1; exact (E2 hok).2.2.2.2.2.1
+  exact (E2 hok).2.2.2.2.2.2.2.1; exact (E2 hok).2.2.2.2.2.2.2.2.1; exact (E3 hok); exact (E2 hok).2.2.2.2.2.2.2.2.2.1
+  exact (E2 hok).2.2.2.1
 
 /-- N16: for every decision root and every parameter, a value outside its Appendix A.7 domain forces false (0
     for redirect_step, zone_v4 and zone_v6). -/
@@ -11329,13 +9321,12 @@ theorem N16_deny_by_default_bounds :
     (Not (0 <= h5 /\ h5 <= 65535) -> os_net_access_os_net_zone_v6_typed h0 h1 h2 h3 h4 h5 h6 h7 = 0) /\
     (Not (0 <= h6 /\ h6 <= 65535) -> os_net_access_os_net_zone_v6_typed h0 h1 h2 h3 h4 h5 h6 h7 = 0) /\
     (Not (0 <= h7 /\ h7 <= 65535) -> os_net_access_os_net_zone_v6_typed h0 h1 h2 h3 h4 h5 h6 h7 = 0)) := by
-  exact (And.intro (N16_chain_alive) (And.intro (N16_prov_ok) (And.intro (N16_zone_ok) (And.intro
-      (N16_cap_live_nq) (And.intro (N16_cap_live) (And.intro (N16_quota_admit) (And.intro (N16_chunk_admit)
-      (And.intro (N16_flow_pair_ok) (And.intro (N16_resolve) (And.intro (N16_dial) (And.intro (N16_flow)
-      (And.intro (N16_session) (And.intro (N16_stream_live) (And.intro (N16_tx_chunk) (And.intro
-      (N16_rx_chunk) (And.intro (N16_listen) (And.intro (N16_accept) (And.intro (N16_derive) (And.intro
-      (N16_revoke) (And.intro (N16_admin) (And.intro (N16_redirect_step) (And.intro (N16_zone_v4)
-      (N16_zone_v6)))))))))))))))))))))))
+  exact (And.intro N16_chain_alive (And.intro N16_prov_ok (And.intro N16_zone_ok (And.intro N16_cap_live_nq (And.intro
+      N16_cap_live (And.intro N16_quota_admit (And.intro N16_chunk_admit (And.intro N16_flow_pair_ok (And.intro
+      N16_resolve (And.intro N16_dial (And.intro N16_flow (And.intro N16_session (And.intro N16_stream_live (And.intro
+      N16_tx_chunk (And.intro N16_rx_chunk (And.intro N16_listen (And.intro N16_accept (And.intro N16_derive (And.intro
+      N16_revoke (And.intro N16_admin (And.intro N16_redirect_step (And.intro N16_zone_v4
+      N16_zone_v6))))))))))))))))))))))
 
 
 -- ===========================================================================
@@ -11616,21 +9607,19 @@ theorem NW11_zone_vectors :
     os_net_access_os_net_zone_v6_typed 16384 0 0 0 0 0 0 1 = 0 /\
     os_net_access_os_net_zone_v6_typed 9734 10240 544 1 584 6291 9672 6470 = 3 := by
   exact (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro
+      (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro
+      (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro
+      (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro
+      (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro
+      (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro
+      (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro
+      (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro
+      (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro
+      (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro
+      (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro
+      (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro
+      (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro
       (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide)
-      (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro
-      (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide)
-      (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro
-      (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide)
-      (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro
-      (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide)
-      (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro
-      (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide)
-      (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro
-      (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide)
-      (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro
-      (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide)
-      (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (And.intro
-      (by decide) (And.intro (by decide)
       (by decide))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
 
 -- ===========================================================================

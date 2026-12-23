@@ -42,48 +42,10 @@
     (syms (list oe/ObjSym))
     (rels (list oe/ObjReloc)))
 
-  ;; Round `v` up to a multiple of 16.
-  (def- align16 ((v i64)) -> i64 (fxand (fx+ v 15) -16))
-
-  ;; Build `delay-region-name -> delay-index` map.
-  (def- build-delay-map ((ds (list sc/DelaySpec)) (i i64) (acc (map str i64))) -> (map str i64)
-    (if (null ds) acc (build-delay-map (cdr ds) (fx+ i 1) (map-put acc (sc/delayspec-region (car ds)) i))))
-
   ;; Count `SKBlock` steps in `sts`.
   (def- count-blocks ((sts (list ir/Step)) (acc i64)) -> i64
     (if (null sts) acc
       (count-blocks (cdr sts) (match (ir/step-kind (car sts)) ((ir/SKBlock _) (fx+ acc 1)) (_ acc)))))
-
-  ;; True when `ows` are strictly direct 1-to-1 `WireOut 0 0 .. co-1`.
-  (def- direct-outs-p ((ows (list sc/Wire)) (ch i64) (co i64)) -> bool
-    (cond
-      ((null ows) (fx= ch co))
-      (t (match (car ows)
-           ((sc/WireOut si pt) (and (fx= si 0) (fx= pt ch) (direct-outs-p (cdr ows) (fx+ ch 1) co)))
-           (_ nil)))))
-
-  ;; Try matching single-step independent-group `SFor` interchange for `p`.
-  (def- try-sfi ((p sc/Program)) -> (? (pair (list ir/Stmt) opt/SForInterPlan))
-    (let* ((k (sc/program-kernel p))
-           (sts (ir/kernel-steps k))
-           (ci (ir/kernel-chans-in k))
-           (co (ir/kernel-chans-out k)))
-      (if (and (fx= (len sts) 1) (fx= ci 0) (fx>= co 1)
-               (null (sc/program-delays p)) (null (sc/program-banks p))
-               (equal (ir/step-kind (car sts)) (ir/SKFrame))
-               (direct-outs-p (sc/program-out-wires p) 0 co))
-        (let* ((sp (car (opt/step-split-licm-budget k (car sts) 512)))
-               (pl (opt/step-match-sfor-interchange k co (car sp) (cdr sp))))
-          (if (null pl) nil (cons (car sp) pl)))
-        nil)))
-
-  ;; Lookup block buffer region names for step `si`.
-  (def- find-blk-rns ((bs (list (pair i64 (list str)))) (si i64)) -> (list str)
-    (cond ((null bs) nil) ((fx= (car (car bs)) si) (cdr (car bs))) (t (find-blk-rns (cdr bs) si))))
-
-  ;; Collect all delay-line region names for `step-promote-kstate` exclusion.
-  (def- delay-rns ((ds (list sc/DelaySpec)) (acc (list str))) -> (list str)
-    (if (null ds) acc (delay-rns (cdr ds) (cons (sc/delayspec-region (car ds)) acc))))
 
   ;; True when statement list `ss` defines any SIMD vector `SLet`.
   (def- stmts-has-vec-p ((ss (list ir/Stmt))) -> bool
@@ -96,11 +58,6 @@
          ((ir/SLoopExit _ _ _ body) (stmts-has-vec-p body))
          (_ nil)) t)
       (t (stmts-has-vec-p (cdr ss)))))
-
-  ;; Count `SKFrame` steps in `sts`.
-  (def- count-frame-steps ((sts (list ir/Step)) (acc i64)) -> i64
-    (if (null sts) acc
-      (count-frame-steps (cdr sts) (if (equal (ir/step-kind (car sts)) (ir/SKFrame)) (fx+ acc 1) acc))))
 
   ;; Count scalar/vector `KState` elements accessed in `p` (excluding large delay lines).
   (def- count-kstate-elems ((rs (list ir/Region)) (acc i64)) -> i64
@@ -122,8 +79,8 @@
   ;; Unlocks for SFI kernels (W3), multi-step pipelines (W6), and heavy `KState`/SIMD kernels (W1, W2).
   (def- prog-pin-safe32-p ((p sc/Program) (sts (list ir/Step))) -> bool
     (let ((ks (count-kstate-elems (ir/kernel-regions (sc/program-kernel p)) 0)))
-      (if (or (not (null (try-sfi p)))
-              (fx> (count-frame-steps sts 0) 1)
+      (if (or (not (null (es/match-single-frame-sfi p t -1)))
+              (fx> (es/count-frame-steps sts 0) 1)
               (fx>= ks 8)
               (steps-high-vec-p sts ks))
         nil t)))
@@ -164,7 +121,7 @@
 
   ;; True when `_process` for `p` uses 256-bit YMM slots (`slot-stride = 32`).
   (def- prog-uses-ymm-p ((p sc/Program)) -> bool
-    (let ((sfi (try-sfi p))
+    (let ((sfi (es/match-single-frame-sfi p t -1))
           (sts (ir/kernel-steps (sc/program-kernel p))))
       (or (and (not (null sfi)) (not (null (vec/sfi-widen-ymm (car sfi) (cdr sfi)))))
           (not (null (vec/x64-try-cascade p)))
@@ -230,7 +187,7 @@
                              ((fx> inner-pk 11) 11)
                              (t inner-pk)))
                   ;; Pre-plan `KState` promotion first so we know exact state register demand before sizing `hcap`!
-                  (excl (opt/excl-kstate-rns k si (delay-rns (sc/program-delays p) nil)))
+                  (excl (opt/excl-kstate-rns k si (es/delay-regions (sc/program-delays p) nil)))
                   (free-v0 (ra/lp-free-vregs-cap lp vcap))
                   (free-g0 (ra/lp-free-gregs lp))
                   (ks-res0 (cond ((fx> n-fr 1) 4) ((fx<= inner-pk 3) 2) (has-loop (if (fx> inner-pk 8) 8 inner-pk)) (t need-in)))
@@ -539,7 +496,7 @@
           ((ir/SKBlock per)
            (if (all-wire-in-p (car sws))
              (let* ((coff (fx+ soff (fx* (fx+ 1 (fx+ nd bi)) 4)))
-                    (rns (find-blk-rns (sc/program-block-bufs p) si))
+                    (rns (es/block-buffer-regions (sc/program-block-bufs p) si))
                     (b1 (emit-clamp-ctr (enc/x-mov-rm b 0 (enc/RCX) (enc/RBX) coff) per))
                     (b2 (enc/x-mov-rr b1 0 (enc/R8) (enc/RCX)))
                     (b3 (enc/x-mov-rm b2 0 (enc/R9) (enc/RSP) (fx+ tmp-off 48)))
@@ -567,7 +524,7 @@
            (if (all-wire-in-p (car sws))
              (emit-per-frame-periodic b p ctx (cdr sts) (cdr sws) (fx+ si 1) (fx+ bi 1) ci nb)
              (let* ((coff (fx+ soff (fx* (fx+ 1 (fx+ nd bi)) 4)))
-                    (rns (find-blk-rns (sc/program-block-bufs p) si))
+                    (rns (es/block-buffer-regions (sc/program-block-bufs p) si))
                     (b1 (emit-clamp-ctr (enc/x-mov-rm b 0 (enc/RCX) (enc/RBX) coff) per))
                     (b2 (emit-blk-push-chans b1 p ctx rns (car sws)))
                     (b3 (enc/x-mov-mr (enc/x-alu-ri b2 0 0 (enc/RCX) 1) 0 (enc/RBX) coff (enc/RCX))))
@@ -593,7 +550,7 @@
                  (coff (fx+ soff (fx* slot 4)))
                  (lsk-p (enc/buf-new-lbl b)) (l-sk (car lsk-p)) (b1 (cdr lsk-p))
                  (b2 (enc/x-jcc (enc/x-alu-ri (enc/x-mov-rm b1 0 (enc/RAX) (enc/RBX) coff) 7 0 (enc/RAX) per) (enc/CC-B) l-sk))
-                 (rns (find-blk-rns (sc/program-block-bufs p) si))
+                 (rns (es/block-buffer-regions (sc/program-block-bufs p) si))
                  (ctx (ex/stepctx-with-stride
                         (ex/stepctx-with-r15
                           (ex/stepctx-with-pin
@@ -901,7 +858,7 @@
                       (eval-base i64) (loc-base i64) (out-base i64) (tmp-off i64)
                       (out-map (map i64 i64)) (xf-map (map i64 i64)) (dmap (map str i64))
                       (ctx-io ex/StepCtx) (lp ex/LocPool) (stride i64) (pin-p bool)) -> (pair enc/X64Buf ex/LocPool)
-    (let* ((n-fr (count-frame-steps sts 0))
+    (let* ((n-fr (es/count-frame-steps sts 0))
            (dir-io-si (direct-io-step-idx p sts))
            (base-nn (ec/prog-base-nn p))
            (hr (emit-seg-hoist b p sts 0 n-fr 2048 eval-base loc-base out-base out-map dmap lp stride pin-p base-nn nil))
@@ -939,7 +896,7 @@
                            (loc-base i64) (out-map (map i64 i64)) (xf-map (map i64 i64))
                            (dmap (map str i64)) (ctx-io ex/StepCtx) (lp ex/LocPool) (stride i64)
                            (l-slab i64) (l-arg i64) (l-ret i64)) -> (pair enc/X64Buf ex/LocPool)
-    (let* ((sfi-hit (try-sfi p))
+    (let* ((sfi-hit (es/match-single-frame-sfi p t -1))
            (cas-hit (if (null sfi-hit) (vec/x64-try-cascade p) nil))
            (ro-hit (if (and (null sfi-hit) (null cas-hit)) (vec/try-bulk-readout p) nil))
            (direct-blk-io (and (not interleaved) (not (null ro-hit))))
@@ -1068,7 +1025,7 @@
            (co (ir/kernel-chans-out k))
            (sts (ir/kernel-steps k))
            (esoff (es/slab-off "emit_x64" p (sc/program-event-stage p)))
-           (dmap (build-delay-map (sc/program-delays p) 0 (map)))
+           (dmap (es/build-delay-map (sc/program-delays p) 0 (map)))
            (osp (es/build-out-slots p sts 0 0 (map) (map)))
            (out-map (car osp)) (xf-map (car (cdr osp))) (n-outs (cdr (cdr osp)))
            ;; SysV protected [0..47], tmp-off=48, out-base=144;
@@ -1076,7 +1033,7 @@
            (tmp-off (if w64 224 48))
            (out-base (if w64 320 144))
            (stride (if (prog-uses-ymm-p p) 32 16))
-           (eval-base (fx+ out-base (align16 (fx* n-outs 4))))
+           (eval-base (fx+ out-base (es/align16 (fx* n-outs 4))))
            (max-dep (fx+ (es/max-prog-eval-depth ops/stmts-eval-depth p sts 2048 1) 2))
            (eval-bytes (fx* max-dep stride))
            (loc-base (fx+ eval-base eval-bytes))
@@ -1091,7 +1048,7 @@
                                    tmp-off out-base eval-base loc-base out-map xf-map dmap ctx-io lp0 stride
                                    dl-slab dl-arg dl-ret))
            (max-sp (ex/lp-max-spills (cdr dry)))
-           (frame-sz (align16 (fx+ loc-base (fx* (if (fx< max-sp 1) 1 max-sp) stride)))))
+           (frame-sz (es/align16 (fx+ loc-base (fx* (if (fx< max-sp 1) 1 max-sp) stride)))))
       (if (fx> frame-sz 4080)
         (res/Err (cat "emit_x64: stack frame " (str frame-sz) " bytes exceeds 4080-byte limit"))
         (let* ((bp0 (if w64 (rt/emit-win64-fp-prologue (enc/buf-new) frame-sz)

@@ -1,0 +1,499 @@
+;;; lib/os/hal_sensor.aln -- Sensors, Privacy Indicators, AOSCP1 Capture Permits & Speaker Flush
+;;;
+;;; Pure (--caps none, zero anonymous lambdas) sensor broker, AOSCP1 capture-permit page codec and
+;;; single-writer seqlock model, Root 27 enforcement under PermitLock, autonomous power-off / PowerLost,
+;;; 20 ms sensor-lane retransmission, power-resync / power-state frontier checks, speaker-flush, and
+;;; synthetic sensor/speaker SensorOps records (docs/ALIEN-OS-HW-HAL-DESIGN.md Sections 4.3, 5.6, 11, B.4).
+;;; Imports result, os.dev_access, os.hal_core and os.hal_types only.
+
+(module os.hal_sensor
+  (export
+    AOSCP1-MAGIC AOSCP1-VERSION AOSCP1-HEADER-SIZE AOSCP1-MAX-RETRIES AOSCP1-SEQ-MAX
+    SENSOR-KIND-SENSOR SENSOR-KIND-SPEAKER LED-NONE LED-SOFTWARE LED-HARDWIRED
+    SENSOR-FLAG-CAPTURE-CUT SENSOR-FLAG-IND-TAKEOVER SENSOR-FLAG-OUT-CONFINED
+    PWR-OFF PWR-ON PWR-STOPPING PWR-UNKNOWN
+    POWER-OFF-DEADMAN POWER-OFF-EXPIRED POWER-OFF-FAULT POWER-OFF-RAIL SENSOR-RETX-US LANE-BODY-ACK LANE-BODY-OFF-OBS
+    SPK-FLUSHED SPK-FAILED SPK-UNKNOWN
+    SensorPermit make-sensorpermit sensorpermit-p sensorpermit-seq sensorpermit-boot-id sensorpermit-sensor
+    sensorpermit-sess-id sensorpermit-sess-epoch sensorpermit-power-epoch sensorpermit-display-epoch
+    sensorpermit-expires-ms PermitPageSlot make-permitpageslot permitpageslot-p permitpageslot-seq
+    permitpageslot-bytes permitpageslot-retired permitpageslot-in-update
+    CaptureTicket make-captureticket captureticket-p captureticket-power-epoch captureticket-permit-gen
+    captureticket-qualified
+    sensor-permit-encode sensor-permit-decode sensor-permit-slot-init sensor-permit-begin-write
+    sensor-permit-finish-write sensor-permit-publish sensor-permit-revoke sensor-permit-on-epoch-change
+    sensor-permit-read-once sensor-permit-read-with-trace
+    PowerLostMsg make-powerlostmsg powerlostmsg-p powerlostmsg-boot-id powerlostmsg-attachment
+    powerlostmsg-sess-id powerlostmsg-prior-epoch powerlostmsg-resulting-epoch powerlostmsg-cause
+    powerlostmsg-observed-off-us SensorLaneEnv make-sensorlaneenv sensorlaneenv-p sensorlaneenv-sensor
+    sensorlaneenv-boot-id sensorlaneenv-attachment sensorlaneenv-producer-inc sensorlaneenv-lane-seq
+    sensorlaneenv-body-kind sensorlaneenv-cmd-id sensorlaneenv-cause sensorlaneenv-last-tx-us
+    PowerStateMsg make-powerstatemsg powerstatemsg-p powerstatemsg-sensor powerstatemsg-boot-id
+    powerstatemsg-attachment powerstatemsg-producer-inc powerstatemsg-resync-gen powerstatemsg-covers-lane-seq
+    powerstatemsg-cmd-frontier powerstatemsg-power-epoch powerstatemsg-state
+    SensorKernelState make-sensorkernelstate sensorkernelstate-p sensorkernelstate-boot-id
+    sensorkernelstate-sensor-id sensorkernelstate-attachment sensorkernelstate-sess-id
+    sensorkernelstate-sess-epoch sensorkernelstate-display-epoch sensorkernelstate-power-epoch
+    sensorkernelstate-pwr-state sensorkernelstate-permit-gen sensorkernelstate-producer-inc
+    sensorkernelstate-channel-alive sensorkernelstate-led-class sensorkernelstate-led-readback
+    sensorkernelstate-ui-indicator sensorkernelstate-flags sensorkernelstate-last-cmd-id
+    sensorkernelstate-pending-cmd-id sensorkernelstate-pending-cmd-on sensorkernelstate-pending-off-cause
+    sensorkernelstate-cum-lane-ack sensorkernelstate-resync-gen sensorkernelstate-permit-slot sensorkernelstate-permit
+    sensorkernelstate-power-lost-log sensorkernelstate-led-lit sensorkernelstate-with-led-readback
+    sensorkernelstate-with-ui-indicator sensorkernelstate-with-producer-inc sensorkernelstate-with-cum-lane-ack
+    SensorStepRes make-sensorstepres sensorstepres-p sensorstepres-state sensorstepres-ok sensorstepres-code
+    sensorstepres-needs-fresh-off sensor-kernel-init sensor-powered-p sensor-capture-cut-qualified-p
+    sensor-check-root27 sensor-update-permit sensor-revoke-permit sensor-bump-epochs sensor-check-expiry
+    sensor-issue-power-cmd sensor-handle-power-ack sensor-handle-power-off-observed sensor-channel-died
+    sensor-admit-capture sensor-deliver-frame sensor-lane-retransmit sensor-check-power-state
+    SpeakerState make-speakerstate speakerstate-p speakerstate-boot-id speakerstate-incarnation speakerstate-gen
+    speakerstate-qualified speakerstate-output-confined speakerstate-inflight-older-gen speakerstate-period-credits
+    speakerstate-flush-confirmed
+    SpeakerFlushReply make-speakerflushreply speakerflushreply-p speakerflushreply-boot-id
+    speakerflushreply-incarnation speakerflushreply-gen speakerflushreply-cmd-id speakerflushreply-state
+    speaker-init speaker-handle-flush sensor-synth-power-on sensor-synth-power-off sensor-synth-capture
+    sensor-synth-led-set sensor-synth-led-readback sensor-synth-step sensor-synthetic-ops speaker-synthetic-ops)
+
+  (import result :as res)
+  (import os.dev_access :as acc)
+  (import os.hal_core :as hc)
+  (import os.hal_types :as ht)
+
+  ;; 1. Constants and binary helpers (Appendix B.4)
+  ;; AOSCP1 wire constants (Appendix B.4): magic, version, 72 B header, max retries, max even seq.
+  (def AOSCP1-MAGIC () -> str "AOCP")
+  ;; AOSCP1 wire version 1.
+  (def AOSCP1-VERSION () -> i64 1)
+  ;; Canonical AOSCP1 active header size in bytes (72 B).
+  (def AOSCP1-HEADER-SIZE () -> i64 72)
+  ;; Maximum reader retry count on odd/changing seqlock before failing closed.
+  (def AOSCP1-MAX-RETRIES () -> i64 64)
+  ;; Maximum safe even seqlock value before retiring the permit page.
+  (def AOSCP1-SEQ-MAX () -> i64 4503599627370492)
+  ;; SensorOps kind 1: capture sensor.
+  (def SENSOR-KIND-SENSOR () -> i64 1)
+  ;; SensorOps kind 2: audio output speaker.
+  (def SENSOR-KIND-SPEAKER () -> i64 2)
+  ;; Privacy indicator classes: 0 NONE, 1 SOFTWARE, 2 HARDWIRED.
+  (def LED-NONE () -> i64 0)
+  ;; Software-controlled LED (requires lit readback).
+  (def LED-SOFTWARE () -> i64 1)
+  ;; Hardwired LED tied to sensor power rail.
+  (def LED-HARDWIRED () -> i64 2)
+  ;; Sensor flag bit 0: hardware capture-admission cut qualified.
+  (def SENSOR-FLAG-CAPTURE-CUT () -> i64 1)
+  ;; Sensor flag bit 1: indicator takeover qualified.
+  (def SENSOR-FLAG-IND-TAKEOVER () -> i64 2)
+  ;; Speaker flag bit 2: output_confined_qualified (speakers only).
+  (def SENSOR-FLAG-OUT-CONFINED () -> i64 4)
+  ;; Sensor power states: 0 OFF, 1 ON, 2 STOPPING (off pending), 3 UNKNOWN (uncertain).
+  (def PWR-OFF () -> i64 0)
+  ;; Sensor power state 1: confirmed powered on.
+  (def PWR-ON () -> i64 1)
+  ;; Sensor power state 2: forced off issued, awaiting physical off confirmation.
+  (def PWR-STOPPING () -> i64 2)
+  ;; Sensor power state 3: uncertain hardware state, requires fresh off command.
+  (def PWR-UNKNOWN () -> i64 3)
+  ;; Autonomous power-off causes: 1 dead-man, 2 permit expired, 3 fault, 4 kernel rail.
+  (def POWER-OFF-DEADMAN () -> i64 1)
+  ;; Cause 2: capture permit expired.
+  (def POWER-OFF-EXPIRED () -> i64 2)
+  ;; Cause 3: device or driver fault.
+  (def POWER-OFF-FAULT () -> i64 3)
+  ;; Cause 4: kernel forced power rail off.
+  (def POWER-OFF-RAIL () -> i64 4)
+  ;; Sensor lane retransmission period in microseconds (20 ms).
+  (def SENSOR-RETX-US () -> i64 20000)
+  ;; Lane envelope body kinds: 1 power ack, 2 power-off-observed.
+  (def LANE-BODY-ACK () -> i64 1)
+  ;; Lane envelope body kind 2: power-off-observed report.
+  (def LANE-BODY-OFF-OBS () -> i64 2)
+  ;; Speaker flush states: 1 FLUSHED, 2 FAILED, 3 UNKNOWN.
+  (def SPK-FLUSHED () -> i64 1)
+  ;; Speaker flush state 2: failed, wrong generation, or unconfirmed drain.
+  (def SPK-FAILED () -> i64 2)
+  ;; Speaker flush state 3: unqualified or unconfined backend.
+  (def SPK-UNKNOWN () -> i64 3)
+  ;; Exact 52-bit non-negative value.
+  (def- natp ((x i64)) -> bool (and (fx>= x 0) (fx<= x (acc/os-dev-max))))
+  ;; Exact 52-bit positive identifier.
+  (def- idp ((x i64)) -> bool (and (fx>= x 1) (fx<= x (acc/os-dev-max))))
+  ;; Value in [lo, hi].
+  (def- inr ((x i64) (lo i64) (hi i64)) -> bool (and (fx>= x lo) (fx<= x hi)))
+  ;; Push a little-endian u32 into sb.
+  (def- push-u32-le ((sb !strbuf) (v i64)) -> !strbuf
+    (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (fxand v 255))
+      (fxand (fxshr v 8) 255)) (fxand (fxshr v 16) 255)) (fxand (fxshr v 24) 255)))
+  ;; Push a little-endian u64 (52-bit non-negative) into sb.
+  (def- push-u64-le ((sb !strbuf) (v i64)) -> !strbuf
+    (push-u32-le (push-u32-le sb (fxand v 4294967295)) (fxand (fxshr v 32) 4294967295)))
+  ;; Read a little-endian u32 from buf at off.
+  (def- read-u32-le ((buf str) (off i64)) -> i64
+    (fxor (fxor (byte buf off) (fxshl (byte buf (fx+ off 1)) 8))
+          (fxor (fxshl (byte buf (fx+ off 2)) 16) (fxshl (byte buf (fx+ off 3)) 24))))
+  ;; Read a little-endian u64 (checked within 52 bits) from buf at off, or -1 on overflow.
+  (def- read-u64-le ((buf str) (off i64)) -> i64
+    (let ((lo (read-u32-le buf off)) (hi (read-u32-le buf (fx+ off 4))))
+      (if (fx>= hi 1048576) -1 (fxor lo (fxshl hi 32)))))
+
+  ;; 2. AOSCP1 capture-permit page codec & seqlock (Appendix B.4)
+  ;; Decoded AOSCP1 capture-permit record.
+  (struct SensorPermit
+    (seq i64) (boot-id i64) (sensor i64) (sess-id i64)
+    (sess-epoch i64) (power-epoch i64) (display-epoch i64) (expires-ms i64))
+  ;; Single-writer kernel seqlock slot backing one sensor's AOSCP1 page.
+  (struct PermitPageSlot (seq i64) (bytes str) (retired bool) (in-update bool))
+  ;; Admitted capture ticket bound to (power-epoch, permit-gen) so revoked captures never revive on renewal.
+  (struct CaptureTicket (power-epoch i64) (permit-gen i64) (qualified bool))
+  ;; True iff every field of permit p lies inside its Appendix B.4 range.
+  (def- permit-valid-p ((p SensorPermit)) -> bool
+    (and (natp (sensorpermit-seq p)) (natp (sensorpermit-boot-id p)) (natp (sensorpermit-sensor p))
+         (natp (sensorpermit-sess-id p)) (natp (sensorpermit-sess-epoch p)) (natp (sensorpermit-power-epoch p))
+         (natp (sensorpermit-display-epoch p)) (natp (sensorpermit-expires-ms p))))
+  ;; Encode SensorPermit p into its canonical 72-byte AOSCP1 little-endian layout.
+  (def sensor-permit-encode ((p SensorPermit)) -> (res/Result str str)
+    (if (not (permit-valid-p p)) (res/Err "ERR_ARG")
+      (res/Ok (strbuf-to-str (push-u64-le (push-u64-le (push-u64-le (push-u64-le
+        (push-u64-le (push-u64-le (push-u64-le (push-u64-le
+          (push-u32-le (strbuf-push-str! (strbuf-new 72) (AOSCP1-MAGIC)) (AOSCP1-VERSION))
+          (sensorpermit-seq p)) (sensorpermit-boot-id p)) (sensorpermit-sensor p)) (sensorpermit-sess-id p))
+        (sensorpermit-sess-epoch p)) (sensorpermit-power-epoch p)) (sensorpermit-display-epoch p))
+        (sensorpermit-expires-ms p))))))
+  ;; Decode a canonical AOSCP1 page buffer (at least 72 bytes); rejects bad magic, version or overflow.
+  (def sensor-permit-decode ((buf str)) -> (res/Result SensorPermit str)
+    (if (fx< (len buf) (AOSCP1-HEADER-SIZE)) (res/Err "ERR_CORRUPT")
+      (let* ((mg (sub buf 0 4)) (ver (read-u32-le buf 4)) (sq (read-u64-le buf 8)) (bid (read-u64-le buf 16))
+             (sid (read-u64-le buf 24)) (sess (read-u64-le buf 32)) (sep (read-u64-le buf 40))
+             (pep (read-u64-le buf 48)) (dep (read-u64-le buf 56)) (exp (read-u64-le buf 64)))
+        (if (and (equal mg (AOSCP1-MAGIC)) (fx= ver (AOSCP1-VERSION)) (fx>= sq 0) (fx>= bid 0)
+                 (fx>= sid 0) (fx>= sess 0) (fx>= sep 0) (fx>= pep 0) (fx>= dep 0) (fx>= exp 0))
+          (res/Ok (make-sensorpermit sq bid sid sess sep pep dep exp))
+          (res/Err "ERR_CORRUPT")))))
+  ;; Initialize an empty non-retired PermitPageSlot at even seq 0.
+  (def sensor-permit-slot-init () -> PermitPageSlot (make-permitpageslot 0 "" nil nil))
+  ;; True iff sensor st is currently confirmed powered on.
+  (def sensor-powered-p ((st SensorKernelState)) -> bool (fx= (sensorkernelstate-pwr-state st) (PWR-ON)))
+  ;; True iff the sensor's signed flags qualify a hardware capture-admission cut (else delivery-only).
+  (def sensor-capture-cut-qualified-p ((st SensorKernelState)) -> bool
+    (fx= (fxand (sensorkernelstate-flags st) (SENSOR-FLAG-CAPTURE-CUT)) (SENSOR-FLAG-CAPTURE-CUT)))
+  ;; Begin a single-writer seqlock update (sets even seq odd); retires slot on overflow, refuses odd/negative seq.
+  (def sensor-permit-begin-write ((sl PermitPageSlot)) -> PermitPageSlot
+    (let ((sq (permitpageslot-seq sl)))
+      (cond ((or (permitpageslot-retired sl) (permitpageslot-in-update sl) (fx< sq 0) (not (fx= (fxand sq 1) 0))) sl)
+            ((fx>= sq (AOSCP1-SEQ-MAX)) (make-permitpageslot sq "" t nil))
+            (t (make-permitpageslot (fx+ sq 1) (permitpageslot-bytes sl) nil t)))))
+  ;; Finish a single-writer seqlock update, encoding permit p at the new even seq (requires in-update and odd seq in [1, SEQ-MAX)).
+  (def sensor-permit-finish-write ((sl PermitPageSlot) (p SensorPermit)) -> (res/Result PermitPageSlot str)
+    (let ((sq (permitpageslot-seq sl)))
+      (if (or (permitpageslot-retired sl) (not (permitpageslot-in-update sl)) (fx< sq 1)
+              (fx>= sq (AOSCP1-SEQ-MAX)) (not (fx= (fxand sq 1) 1)))
+        (res/Err "ERR_STATE")
+        (let ((even-seq (fx+ sq 1)))
+          (match (sensor-permit-encode (sensorpermit-with-seq p even-seq))
+            ((res/Ok bs) (res/Ok (make-permitpageslot even-seq bs nil nil))) ((res/Err e) (res/Err e)))))))
+  ;; Atomically publish permit p into slot sl under PermitLock (odd -> write -> even).
+  (def sensor-permit-publish ((sl PermitPageSlot) (p SensorPermit)) -> (res/Result PermitPageSlot str)
+    (let ((sl1 (sensor-permit-begin-write sl)))
+      (if (permitpageslot-retired sl1) (res/Err "ERR_STALE") (sensor-permit-finish-write sl1 p))))
+  ;; Synchronously revoke a capture permit under PermitLock by writing expires_ms = 0.
+  (def sensor-permit-revoke ((sl PermitPageSlot) (p SensorPermit)) -> (res/Result PermitPageSlot str)
+    (sensor-permit-publish sl (sensorpermit-with-expires-ms p 0)))
+  ;; Rewrite expires_ms = 0 in the same transition whenever sess_epoch or display_epoch changes.
+  (def sensor-permit-on-epoch-change ((sl PermitPageSlot) (p SensorPermit)
+                                      (new-sess-ep i64) (new-disp-ep i64)) -> (res/Result PermitPageSlot str)
+    (let* ((changed (or (not (fx= new-sess-ep (sensorpermit-sess-epoch p)))
+                        (not (fx= new-disp-ep (sensorpermit-display-epoch p)))))
+           (p1 (sensorpermit-with-expires-ms
+                 (sensorpermit-with-display-epoch (sensorpermit-with-sess-epoch p new-sess-ep) new-disp-ep)
+                 (if changed 0 (sensorpermit-expires-ms p)))))
+      (sensor-permit-publish sl p1)))
+  ;; Single-attempt seqlock read: accepts only a non-retired, non-updating slot with identical even seq >= 0.
+  (def sensor-permit-read-once ((s-before PermitPageSlot) (s-after PermitPageSlot)) -> (res/Result SensorPermit str)
+    (let ((sq1 (permitpageslot-seq s-before)) (sq2 (permitpageslot-seq s-after)))
+      (cond ((or (permitpageslot-retired s-before) (permitpageslot-retired s-after)
+                 (permitpageslot-in-update s-before) (permitpageslot-in-update s-after)) (res/Err "ERR_STALE"))
+            ((or (fx< sq1 0) (not (fx= (fxand sq1 1) 0)) (not (fx= sq1 sq2))) (res/Err "ERR_STALE"))
+            (t (match (sensor-permit-decode (permitpageslot-bytes s-before))
+                 ((res/Ok p) (if (fx= (sensorpermit-seq p) sq1) (res/Ok p) (res/Err "ERR_CORRUPT")))
+                 ((res/Err e) (res/Err e)))))))
+  ;; Retry seqlock reads over a trace of (before . after) snapshots (at most 64 retries, fails closed).
+  (def sensor-permit-read-with-trace ((trace (list (pair PermitPageSlot PermitPageSlot))) (tries i64)) -> (res/Result SensorPermit str)
+    (if (or (null trace) (fx< tries 0) (fx>= tries (AOSCP1-MAX-RETRIES))) (res/Err "ERR_STALE")
+      (match (sensor-permit-read-once (car (car trace)) (cdr (car trace)))
+        ((res/Ok p) (res/Ok p)) ((res/Err _) (sensor-permit-read-with-trace (cdr trace) (fx+ tries 1))))))
+
+  ;; 3. Sensor kernel state, Root 27, power commands, PowerLost & lane resync
+  ;; Kernel PowerLost notification emitted to dom=16 once per power_epoch change.
+  (struct PowerLostMsg
+    (boot-id i64) (attachment i64) (sess-id i64) (prior-epoch i64)
+    (resulting-epoch i64) (cause i64) (observed-off-us i64))
+  ;; Tagged sensor-lane envelope for power acks and power-off-observed reports.
+  (struct SensorLaneEnv
+    (sensor i64) (boot-id i64) (attachment i64) (producer-inc i64) (lane-seq i64)
+    (body-kind i64) (cmd-id i64) (cause i64) (last-tx-us i64))
+  ;; Out-of-band power-state reply to a kernel power-resync request (state: 0 off, 1 on, 2 unknown).
+  (struct PowerStateMsg
+    (sensor i64) (boot-id i64) (attachment i64) (producer-inc i64) (resync-gen i64)
+    (covers-lane-seq i64) (cmd-frontier i64) (power-epoch i64) (state i64))
+  ;; Kernel-side state for one sensor endpoint, serialized under PermitLock.
+  (struct SensorKernelState
+    (boot-id i64) (sensor-id i64) (attachment i64) (sess-id i64)
+    (sess-epoch i64) (display-epoch i64) (power-epoch i64) (pwr-state i64)
+    (permit-gen i64) (producer-inc i64) (channel-alive bool) (led-class i64)
+    (led-readback bool) (ui-indicator bool) (flags i64) (last-cmd-id i64)
+    (pending-cmd-id i64) (pending-cmd-on bool) (pending-off-cause i64) (cum-lane-ack i64) (resync-gen i64)
+    (permit-slot PermitPageSlot) (permit SensorPermit) (power-lost-log (list PowerLostMsg)) (led-lit bool))
+  ;; Result of one sensor kernel transition.
+  (struct SensorStepRes (state SensorKernelState) (ok bool) (code str) (needs-fresh-off bool))
+  ;; Initialize a powered-off sensor kernel state at power_epoch = 1, permit_gen = 1, producer_inc = 1.
+  (def sensor-kernel-init ((boot-id i64) (sensor-id i64) (att i64) (sess-id i64)
+                           (led-class i64) (flags i64)) -> SensorKernelState
+    (let* ((p0 (make-sensorpermit 0 boot-id sensor-id sess-id 1 1 1 0))
+           (sl0 (match (sensor-permit-publish (sensor-permit-slot-init) p0)
+                  ((res/Ok s) s) ((res/Err _) (sensor-permit-slot-init)))))
+      (make-sensorkernelstate boot-id sensor-id att sess-id 1 1 1 (PWR-OFF) 1 1 t led-class nil nil flags
+                              0 0 nil 0 0 0 sl0 p0 nil nil)))
+  ;; Evaluate Root 27 (os-sensor-on-ok) against live state st, decoded permit p and monotonic now-ms.
+  (def sensor-check-root27 ((st SensorKernelState) (p SensorPermit) (now-ms i64)) -> bool
+    (acc/os-sensor-on-ok
+      (if (sensorkernelstate-channel-alive st) 1 0) (sensorkernelstate-led-class st)
+      (if (sensorkernelstate-led-readback st) 1 0) (if (sensorkernelstate-ui-indicator st) 1 0)
+      (sensorpermit-boot-id p) (sensorkernelstate-boot-id st)
+      (sensorpermit-sensor p) (sensorkernelstate-sensor-id st)
+      (sensorpermit-sess-id p) (sensorkernelstate-sess-id st)
+      (sensorpermit-power-epoch p) (sensorkernelstate-power-epoch st)
+      now-ms (sensorpermit-expires-ms p)))
+  ;; Retire a PermitPageSlot in place (clears payload bytes, latches retired = t).
+  (def- slot-retire ((sl PermitPageSlot)) -> PermitPageSlot (make-permitpageslot (permitpageslot-seq sl) "" t nil))
+  ;; Increment permit_gen monotonically within 52-bit idp bounds (saturating at 2^52 - 1).
+  (def- gen-next ((g i64)) -> i64 (if (idp (fx+ g 1)) (fx+ g 1) g))
+  ;; Apply a completed power/permit transition atomically, clearing pending command fields.
+  (def- commit-pwr-state ((st SensorKernelState) (ep i64) (pwr i64) (alive bool) (sl PermitPageSlot)
+                          (p SensorPermit) (g i64) (log (list PowerLostMsg)) (lit bool)) -> SensorKernelState
+    (sensorkernelstate-with-led-lit (sensorkernelstate-with-power-lost-log (sensorkernelstate-with-permit-gen
+      (sensorkernelstate-with-permit (sensorkernelstate-with-permit-slot (sensorkernelstate-with-pending-off-cause
+        (sensorkernelstate-with-pending-cmd-on (sensorkernelstate-with-pending-cmd-id
+          (sensorkernelstate-with-channel-alive (sensorkernelstate-with-pwr-state
+            (sensorkernelstate-with-power-epoch st ep) pwr) alive) 0) nil) 0) sl) p) g) log) lit))
+  ;; Helper: publish permit p1 into st's AOSCP1 slot; fails closed by retiring slot on exhaustion or revocation error.
+  (def- publish-st-permit ((st SensorKernelState) (p1 SensorPermit) (bump-gen bool)) -> SensorStepRes
+    (let ((sl0 (sensorkernelstate-permit-slot st)))
+      (match (sensor-permit-publish sl0 p1)
+        ((res/Ok sl1)
+         (let ((g1 (if bump-gen (gen-next (sensorkernelstate-permit-gen st)) (sensorkernelstate-permit-gen st))))
+           (make-sensorstepres (sensorkernelstate-with-permit-gen
+             (sensorkernelstate-with-permit (sensorkernelstate-with-permit-slot st sl1) p1) g1) t "" nil)))
+        ((res/Err e)
+         (let* ((sl1 (if (or bump-gen (fx>= (permitpageslot-seq sl0) (AOSCP1-SEQ-MAX))) (slot-retire sl0) sl0))
+                (st1 (sensorkernelstate-with-permit-slot st sl1))
+                (st2 (if bump-gen (sensorkernelstate-with-permit-gen
+                       (sensorkernelstate-with-permit st1 (sensorpermit-with-expires-ms p1 0))
+                       (gen-next (sensorkernelstate-permit-gen st1))) st1)))
+           (make-sensorstepres st2 nil e nil))))))
+  ;; Publish a renewed permit into AOSCP1 under PermitLock; expired while PWR-ON forces PWR-STOPPING (cause 2).
+  (def sensor-update-permit ((st SensorKernelState) (expires-ms i64) (now-ms i64)) -> SensorStepRes
+    (let* ((p0 (sensorkernelstate-permit st)) (prev-exp (sensorpermit-expires-ms p0))
+           (was-exp (and (fx> prev-exp 0) (fx>= now-ms prev-exp))) (pwr (sensorkernelstate-pwr-state st)))
+      (cond ((and (fx> expires-ms 0) was-exp (fx= pwr (PWR-ON)))
+             (make-sensorstepres (sensorstepres-state (force-autonomous-off st (POWER-OFF-EXPIRED))) nil "ERR_REVOKED" t))
+            ((and (fx> expires-ms 0) (fx= pwr (PWR-STOPPING))) (make-sensorstepres st nil "ERR_STATE" t))
+            (t (publish-st-permit st (sensorpermit-with-expires-ms
+                 (sensorpermit-with-power-epoch p0 (sensorkernelstate-power-epoch st)) expires-ms)
+                 (or (fx= expires-ms 0) was-exp))))))
+  ;; Synchronously revoke the sensor's AOSCP1 permit (expires_ms = 0) and bump permit-gen under PermitLock.
+  (def sensor-revoke-permit ((st SensorKernelState)) -> SensorStepRes (sensor-update-permit st 0 0))
+  ;; Update sess_epoch and display_epoch, synchronously revoking (expires_ms = 0, bumping permit-gen) on change.
+  (def sensor-bump-epochs ((st SensorKernelState) (new-sess-ep i64) (new-disp-ep i64)) -> SensorStepRes
+    (let* ((p (sensorkernelstate-permit st))
+           (changed (or (not (fx= new-sess-ep (sensorkernelstate-sess-epoch st)))
+                        (not (fx= new-disp-ep (sensorkernelstate-display-epoch st)))))
+           (p1 (sensorpermit-with-expires-ms
+                 (sensorpermit-with-display-epoch (sensorpermit-with-sess-epoch p new-sess-ep) new-disp-ep)
+                 (if changed 0 (sensorpermit-expires-ms p))))
+           (st0 (sensorkernelstate-with-display-epoch (sensorkernelstate-with-sess-epoch st new-sess-ep) new-disp-ep)))
+      (publish-st-permit st0 p1 changed)))
+  ;; Issue sensor-power(on/off, cmd_id): requires monotonic cmd_id; power-on checks AOSCP1 + Root 27.
+  (def sensor-issue-power-cmd ((st SensorKernelState) (on bool) (cmd-id i64) (now-ms i64)) -> SensorStepRes
+    (let ((pwr (sensorkernelstate-pwr-state st)))
+      (cond ((not (and (idp cmd-id) (fx> cmd-id (sensorkernelstate-last-cmd-id st))))
+             (make-sensorstepres st nil "ERR_STALE" nil))
+            ((and on (or (fx= pwr (PWR-UNKNOWN)) (fx= pwr (PWR-STOPPING))))
+             (make-sensorstepres st nil "ERR_STATE" t))
+            ((and on (match (sensor-permit-read-once (sensorkernelstate-permit-slot st) (sensorkernelstate-permit-slot st))
+                       ((res/Ok p) (not (sensor-check-root27 st p now-ms))) ((res/Err _) t)))
+             (make-sensorstepres st nil "ERR_RIGHTS" nil))
+            (t (make-sensorstepres
+                 (sensorkernelstate-with-pending-off-cause (sensorkernelstate-with-pwr-state
+                   (sensorkernelstate-with-led-lit (sensorkernelstate-with-pending-cmd-on
+                     (sensorkernelstate-with-pending-cmd-id (sensorkernelstate-with-last-cmd-id st cmd-id) cmd-id) on)
+                     (if on t (sensorkernelstate-led-lit st)))
+                   (if on pwr (if (fx= pwr (PWR-OFF)) (PWR-OFF) (PWR-STOPPING))))
+                   (if on 0 (sensorkernelstate-pending-off-cause st))) t "" nil)))))
+  ;; Accept one power command ack for the pending cmd_id; emits ONE PowerLost on autonomous off (cause > 0).
+  (def sensor-handle-power-ack ((st SensorKernelState) (boot-id i64) (att i64) (sess-id i64)
+                                (cmd-id i64) (prior-ep i64) (res-ep i64) (on-state bool)) -> SensorStepRes
+    (let* ((want-on (sensorkernelstate-pending-cmd-on st)) (exp-ep (if want-on prior-ep (fx+ prior-ep 1))))
+      (if (and (fx= (sensorkernelstate-pending-cmd-id st) cmd-id) (idp cmd-id) (idp res-ep)
+               (fx= boot-id (sensorkernelstate-boot-id st)) (fx= att (sensorkernelstate-attachment st))
+               (fx= sess-id (sensorkernelstate-sess-id st)) (fx= prior-ep (sensorkernelstate-power-epoch st))
+               (fx= res-ep exp-ep) (eq on-state want-on))
+        (let* ((p0 (sensorkernelstate-permit st)) (cause (sensorkernelstate-pending-off-cause st))
+               (sl0 (sensorkernelstate-permit-slot st))
+               (p1 (sensorpermit-with-expires-ms (sensorpermit-with-power-epoch p0 res-ep)
+                                                 (if want-on (sensorpermit-expires-ms p0) 0)))
+               (pub (sensor-permit-publish sl0 p1)))
+          (if (and want-on (res/err-p pub))
+            (make-sensorstepres (sensorkernelstate-with-permit-slot st (slot-retire sl0)) nil (res/err-err pub) nil)
+            (let* ((sl1 (match pub ((res/Ok s) s) ((res/Err _) (slot-retire sl0))))
+                   (g1 (if want-on (sensorkernelstate-permit-gen st) (gen-next (sensorkernelstate-permit-gen st))))
+                   (log1 (if (and (not want-on) (fx> cause 0))
+                           (append (sensorkernelstate-power-lost-log st)
+                                   (list (make-powerlostmsg boot-id att sess-id prior-ep res-ep cause 0)))
+                           (sensorkernelstate-power-lost-log st))))
+              (make-sensorstepres (commit-pwr-state st res-ep (if want-on (PWR-ON) (PWR-OFF))
+                (sensorkernelstate-channel-alive st) sl1 p1 g1 log1 want-on) t "" nil))))
+        (make-sensorstepres st nil "ERR_STALE" nil))))
+  ;; Handle physical power-off-observed (causes 1..4): advances power_epoch, retires/revokes permit, emits PowerLost.
+  (def sensor-handle-power-off-observed ((st SensorKernelState) (boot-id i64) (att i64) (sess-id i64)
+                                         (prior-ep i64) (cause i64) (obs-us i64)) -> SensorStepRes
+    (let ((alive (if (fx= cause (POWER-OFF-DEADMAN)) nil (sensorkernelstate-channel-alive st)))
+          (sl0 (sensorkernelstate-permit-slot st)) (g1 (gen-next (sensorkernelstate-permit-gen st))))
+      (cond ((not (and (inr cause 1 4) (natp obs-us)
+                       (fx= boot-id (sensorkernelstate-boot-id st)) (fx= att (sensorkernelstate-attachment st))
+                       (fx= sess-id (sensorkernelstate-sess-id st)) (fx= prior-ep (sensorkernelstate-power-epoch st))))
+             (make-sensorstepres st nil "ERR_STALE" nil))
+            ((and (fx= (sensorkernelstate-pwr-state st) (PWR-OFF)) (fx= (sensorkernelstate-pending-cmd-id st) 0))
+             (make-sensorstepres st nil "ERR_STATE" nil))
+            ((not (idp (fx+ prior-ep 1)))
+             (make-sensorstepres (commit-pwr-state st prior-ep (PWR-OFF) alive (slot-retire sl0)
+               (sensorpermit-with-expires-ms (sensorkernelstate-permit st) 0) g1
+               (sensorkernelstate-power-lost-log st) nil) nil "ERR_LIMIT" nil))
+            (t (let* ((new-ep (fx+ prior-ep 1))
+                      (p1 (sensorpermit-with-expires-ms (sensorpermit-with-power-epoch (sensorkernelstate-permit st) new-ep) 0))
+                      (sl1 (match (sensor-permit-publish sl0 p1) ((res/Ok s) s) ((res/Err _) (slot-retire sl0))))
+                      (log1 (append (sensorkernelstate-power-lost-log st)
+                                    (list (make-powerlostmsg boot-id att sess-id prior-ep new-ep cause obs-us)))))
+                 (make-sensorstepres (commit-pwr-state st new-ep (PWR-OFF) alive sl1 p1 g1 log1 nil) t "" nil))))))
+  ;; Helper: revoke permit (bumping permit_gen) and, if active, issue a forced off into PWR-STOPPING.
+  (def- force-autonomous-off ((st SensorKernelState) (cause i64)) -> SensorStepRes
+    (let* ((rev (sensor-revoke-permit st)) (st1 (sensorstepres-state rev)))
+      (cond ((and (fx= (sensorkernelstate-pwr-state st1) (PWR-OFF)) (fx= (sensorkernelstate-pending-cmd-id st1) 0))
+             (make-sensorstepres st1 (sensorstepres-ok rev) (sensorstepres-code rev) nil))
+            ((and (fx= (sensorkernelstate-pwr-state st1) (PWR-STOPPING))
+                  (fx> (sensorkernelstate-pending-cmd-id st1) 0) (not (sensorkernelstate-pending-cmd-on st1)))
+             (make-sensorstepres (sensorkernelstate-with-pending-off-cause st1
+               (if (fx> (sensorkernelstate-pending-off-cause st1) 0) (sensorkernelstate-pending-off-cause st1) cause)) t "" t))
+            (t (let ((off-id (fx+ (sensorkernelstate-last-cmd-id st1) 1)))
+                 (if (not (idp off-id))
+                   (make-sensorstepres (sensorkernelstate-with-pending-off-cause
+                     (sensorkernelstate-with-pwr-state st1 (PWR-STOPPING)) cause) nil "ERR_LIMIT" t)
+                   (make-sensorstepres (sensorkernelstate-with-pending-off-cause (sensorkernelstate-with-pwr-state
+                     (sensorkernelstate-with-pending-cmd-on (sensorkernelstate-with-pending-cmd-id
+                       (sensorkernelstate-with-last-cmd-id st1 off-id) off-id) nil) (PWR-STOPPING)) cause) t "" t)))))))
+  ;; Dead-man switch: revokes delivery and issues forced off (cause 1) into PWR-STOPPING; keeps led-lit = t.
+  (def sensor-channel-died ((st SensorKernelState) (now-us i64)) -> SensorStepRes
+    (force-autonomous-off (sensorkernelstate-with-channel-alive st nil) (POWER-OFF-DEADMAN)))
+  ;; Expiry check: on now-ms < 0 or now-ms >= expires_ms, revokes permit (fencing old tickets) and drives PWR-STOPPING (cause 2).
+  (def sensor-check-expiry ((st SensorKernelState) (now-ms i64)) -> SensorStepRes
+    (if (and (fx>= now-ms 0) (fx< now-ms (sensorpermit-expires-ms (sensorkernelstate-permit st))))
+      (make-sensorstepres st t "" nil) (force-autonomous-off st (POWER-OFF-EXPIRED))))
+  ;; Evaluate Root 27 at the capture-admission cut, returning a CaptureTicket bound to (power-epoch, permit-gen).
+  (def sensor-admit-capture ((st SensorKernelState) (now-ms i64)) -> (res/Result CaptureTicket str)
+    (if (not (sensor-powered-p st)) (res/Err "ERR_STATE")
+      (match (sensor-permit-read-once (sensorkernelstate-permit-slot st) (sensorkernelstate-permit-slot st))
+        ((res/Ok p)
+         (if (sensor-check-root27 st p now-ms)
+           (res/Ok (make-captureticket (sensorkernelstate-power-epoch st)
+                                       (sensorkernelstate-permit-gen st) (sensor-capture-cut-qualified-p st)))
+           (res/Err "ERR_REVOKED")))
+        ((res/Err _) (res/Err "ERR_REVOKED")))))
+  ;; Evaluate Root 27 at frame delivery under PermitLock; rejects superseded (power-epoch, permit-gen).
+  (def sensor-deliver-frame ((st SensorKernelState) (cap-power-ep i64) (cap-permit-gen i64) (now-ms i64)) -> (res/Result bool str)
+    (if (not (and (sensor-powered-p st) (fx= cap-power-ep (sensorkernelstate-power-epoch st))
+                  (fx= cap-permit-gen (sensorkernelstate-permit-gen st))))
+      (res/Err "ERR_REVOKED")
+      (match (sensor-permit-read-once (sensorkernelstate-permit-slot st) (sensorkernelstate-permit-slot st))
+        ((res/Ok p) (if (sensor-check-root27 st p now-ms) (res/Ok t) (res/Err "ERR_REVOKED")))
+        ((res/Err _) (res/Err "ERR_REVOKED")))))
+  ;; Tail-recursive O(1)-stack loop behind sensor-lane-retransmit (overflow-safe elapsed check).
+  (def- retx-loop ((q (list SensorLaneEnv)) (cum-ack i64) (now-us i64)
+                   (due-rev (list SensorLaneEnv)) (keep-rev (list SensorLaneEnv))) -> (pair (list SensorLaneEnv) (list SensorLaneEnv))
+    (if (null q) (cons (reverse due-rev) (reverse keep-rev))
+      (let* ((e (car q)) (ltx (sensorlaneenv-last-tx-us e)) (unacked (fx> (sensorlaneenv-lane-seq e) cum-ack))
+             (due (and unacked (fx>= now-us ltx)
+                       (if (and (fx< ltx 0) (fx>= now-us (SENSOR-RETX-US))) t (fx>= (fx- now-us ltx) (SENSOR-RETX-US))))))
+        (cond (due (let ((e1 (sensorlaneenv-with-last-tx-us e now-us)))
+                     (retx-loop (cdr q) cum-ack now-us (cons e1 due-rev) (cons e1 keep-rev))))
+              (unacked (retx-loop (cdr q) cum-ack now-us due-rev (cons e keep-rev)))
+              (t (retx-loop (cdr q) cum-ack now-us due-rev keep-rev))))))
+  ;; Collect unacknowledged lane envelopes whose 20 ms timer expired, advancing last-tx-us = now-us on resend.
+  (def sensor-lane-retransmit ((q (list SensorLaneEnv)) (cum-ack i64) (now-us i64)) -> (pair (list SensorLaneEnv) (list SensorLaneEnv))
+    (retx-loop q cum-ack now-us nil nil))
+  ;; Validate power-state reply against identity, resync-gen, covers-lane-seq, power-epoch & cmd-frontier.
+  (def sensor-check-power-state ((st SensorKernelState) (ps PowerStateMsg) (req-resync-gen i64) (req-frontier i64)) -> SensorStepRes
+    (let ((pstate (powerstatemsg-state ps)))
+      (if (and (fx= (powerstatemsg-sensor ps) (sensorkernelstate-sensor-id st))
+               (fx= (powerstatemsg-boot-id ps) (sensorkernelstate-boot-id st))
+               (fx= (powerstatemsg-attachment ps) (sensorkernelstate-attachment st))
+               (fx= (powerstatemsg-producer-inc ps) (sensorkernelstate-producer-inc st))
+               (fx= (powerstatemsg-resync-gen ps) req-resync-gen)
+               (fx>= (powerstatemsg-covers-lane-seq ps) (sensorkernelstate-cum-lane-ack st))
+               (fx= (powerstatemsg-power-epoch ps) (sensorkernelstate-power-epoch st))
+               (fx>= (powerstatemsg-cmd-frontier ps) req-frontier) (inr pstate 0 2))
+        (cond ((fx= pstate 2) (make-sensorstepres (sensorkernelstate-with-pwr-state st (PWR-UNKNOWN)) t "" t))
+              ((fx= pstate 0) (make-sensorstepres st t "" t))
+              (t (make-sensorstepres st t "" nil)))
+        (make-sensorstepres st nil "ERR_STALE" nil))))
+  ;; 4. Speaker flush & synthetic SensorOps records (Section 5.6)
+  ;; Kernel/endpoint model of one audio speaker endpoint.
+  (struct SpeakerState (boot-id i64) (incarnation i64) (gen i64) (qualified bool) (output-confined bool)
+    (inflight-older-gen i64) (period-credits i64) (flush-confirmed bool))
+  ;; Certified reply to a speaker-flush command.
+  (struct SpeakerFlushReply (boot-id i64) (incarnation i64) (gen i64) (cmd-id i64) (state i64))
+  ;; Initialize a speaker endpoint model.
+  (def speaker-init ((boot-id i64) (inc i64) (gen i64) (qualified bool) (confined bool)
+                     (inflight-old i64) (credits i64) (flush-confirmed bool)) -> SpeakerState
+    (make-speakerstate boot-id inc gen qualified confined inflight-old credits flush-confirmed))
+  ;; Handle speaker-flush: FLUSHED only when qualified, confined, credits <= 1, matching gen & confirmed drain.
+  (def speaker-handle-flush ((sp SpeakerState) (boot-id i64) (inc i64) (gen i64) (cmd-id i64)) -> SpeakerFlushReply
+    (let ((state (cond ((or (not (fx= boot-id (speakerstate-boot-id sp)))
+                            (not (fx= inc (speakerstate-incarnation sp))) (not (idp cmd-id))) (SPK-FAILED))
+                       ((or (not (speakerstate-qualified sp)) (not (speakerstate-output-confined sp))
+                            (fx> (speakerstate-period-credits sp) 1)) (SPK-UNKNOWN))
+                       ((and (fx= gen (speakerstate-gen sp)) (fx= (speakerstate-inflight-older-gen sp) 0)
+                             (speakerstate-flush-confirmed sp)) (SPK-FLUSHED))
+                       (t (SPK-FAILED)))))
+      (make-speakerflushreply boot-id inc gen cmd-id state)))
+  ;; Synthetic SensorOps begin: power-on(sess-id, power-epoch).
+  (def sensor-synth-power-on ((sess-id i64) (power-ep i64)) -> ht/DrvState (ht/make-drvstate 1 (vec sess-id power-ep) ""))
+  ;; Synthetic SensorOps begin: power-off(cause).
+  (def sensor-synth-power-off ((cause i64)) -> ht/DrvState (ht/make-drvstate 2 (vec cause) ""))
+  ;; Synthetic SensorOps begin: capture(cmd-id).
+  (def sensor-synth-capture ((cmd-id i64)) -> ht/DrvState (ht/make-drvstate 3 (vec cmd-id) ""))
+  ;; Synthetic SensorOps begin: led-set(on 0/1).
+  (def sensor-synth-led-set ((on i64)) -> ht/DrvState (ht/make-drvstate 4 (vec on) ""))
+  ;; Synthetic SensorOps begin: led-readback().
+  (def sensor-synth-led-readback () -> ht/DrvState (ht/make-drvstate 5 (vec) ""))
+  ;; Shared pure transducer step for synthetic sensor and speaker SensorOps records.
+  (def sensor-synth-step ((st ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
+    (match ev
+      ((ht/EvFault c) (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_FAULT" c)))
+      ((ht/EvStart)
+       (let ((ph (ht/drvstate-phase st)))
+         (cond ((fx= ph 1) (ht/drv-finish st (hc/hal-ok (ht/DvInt 1) 0)))
+               ((fx= ph 2) (ht/drv-finish st (hc/hal-ok (ht/DvInt 0) 0)))
+               ((fx= ph 3) (ht/drv-finish st (hc/hal-ok (ht/DvBytes "SYNTH-FRAME") 0)))
+               ((fx= ph 4)
+                (let ((ws (ht/drvstate-words st)))
+                  (ht/drv-finish st (if (fx> (len ws) 0) (hc/hal-ok (ht/DvInt (at ws 0)) 0) (hc/hal-err 1 "ERR_STATE" 0)))))
+               ((fx= ph 5) (ht/drv-finish st (hc/hal-ok (ht/DvInt 1) 0)))
+               (t (ht/drv-finish st (hc/hal-err 1 "ERR_ARG" 0))))))
+      (_ (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" 0)))))
+  ;; Build a synthetic sensor SensorOps record passing hal-sensor-ok-p (output_confined bit masked off).
+  (def sensor-synthetic-ops ((sensor-id i64) (led-class i64) (flags i64)) -> ht/SensorOps
+    (ht/make-sensorops sensor-id (SENSOR-KIND-SENSOR) led-class (fxand flags 3) sensor-synth-power-on
+                       sensor-synth-power-off sensor-synth-capture sensor-synth-led-set sensor-synth-led-readback sensor-synth-step))
+  ;; Build a synthetic speaker SensorOps record passing hal-sensor-ok-p (kind SPEAKER, LED NONE).
+  (def speaker-synthetic-ops ((sensor-id i64) (flags i64)) -> ht/SensorOps
+    (ht/make-sensorops sensor-id (SENSOR-KIND-SPEAKER) (LED-NONE) (fxand flags 7) sensor-synth-power-on
+                       sensor-synth-power-off sensor-synth-capture sensor-synth-led-set sensor-synth-led-readback sensor-synth-step)))

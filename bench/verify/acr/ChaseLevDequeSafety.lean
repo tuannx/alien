@@ -521,419 +521,221 @@ private theorem ringSlice_pop_top_eq (buf : Nat → Nat) (top bot : Nat) (hlt : 
   have hsub : bot - top - 1 = bot - (top + 1) := by omega
   rw [hsub]
 
+private theorem CLInv.live_ne {s : SysState} (hinv : CLInv s) {i j : Nat} (hi1 : s.cl.top <= i)
+    (hi2 : i < s.cl.bot) (hj1 : s.cl.top <= j) (hj2 : j < s.cl.bot) (hij : Not (i = j)) :
+    Not (s.cl.buf (i % clCap) = s.cl.buf (j % clCap)) := by
+  rcases Nat.lt_or_gt_of_ne hij with h | h
+  . exact hinv.live_inj i j hi1 h hj2
+  . exact fun e => hinv.live_inj j i hj1 h hi2 e.symm
+
+-- Removing one live slot `p` (bottom or top) from the live range.
+private theorem inv_pop {s : SysState} (hinv : CLInv s) (t' b' p ct sp : Nat) (absQ' : List Nat)
+    (ths : List ThiefSnap) (hp1 : s.cl.top <= p) (hp2 : p < s.cl.bot) (ht : s.cl.top <= t')
+    (hb : b' <= s.cl.bot) (hout : p < t' \/ b' <= p) (hlen : b' - t' + 1 = s.cl.bot - s.cl.top)
+    (hct : ct <= t') (hts : t' <= sp) (hsb : sp <= b')
+    (habs : absQ' = ringSlice s.cl.buf t' (b' - t'))
+    (hth : forall th, List.Mem th ths -> th.tSnap <= t' /\ (th.tSnap = t' -> th.tSnap < sp)) :
+    CLInv { cl := { s.cl with
+      top := t', split := sp, bot := b', cachedTop := ct,
+      popped := s.cl.buf (p % clCap) :: s.cl.popped, absQ := absQ' }, thieves := ths } := by
+  have hc := hinv.total_conserved
+  have hcap := hinv.cap_bound
+  refine CLInv.mk hct hts hsb (by show b' - t' <= clCap; omega) habs
+    (fun i (h1 : t' <= i) (h2 : i < b') => hinv.live_lt i (by omega) (by omega))
+    (fun i j (h1 : t' <= i) h2 (h3 : j < b') => hinv.live_inj i j (by omega) h2 (by omega))
+    hinv.ovf_lt hinv.ovf_nodup
+    (fun i (h1 : t' <= i) (h2 : i < b') => hinv.live_disj_ovf i (by omega) (by omega))
+    (fun x hx => ?_) (listNodup_cons (hinv.pop_disj_live p hp1 hp2) hinv.pop_nodup)
+    (fun i (h1 : t' <= i) (h2 : i < b') hm => ?_) (fun x hx hm => ?_)
+    (by show (s.cl.buf (p % clCap) :: s.cl.popped).length + (b' - t') + s.cl.ovf.length = _
+        simp only [List.length_cons]; omega) hth
+  . rcases List.mem_cons.mp hx with e | hx
+    . rw [e]; exact hinv.live_lt p hp1 hp2
+    . exact hinv.pop_lt x hx
+  . rcases List.mem_cons.mp hm with e | hm
+    . exact hinv.live_ne (by omega) (by omega) hp1 hp2 (by omega) e
+    . exact hinv.pop_disj_live i (by omega) (by omega) hm
+  . rcases List.mem_cons.mp hm with e | hm
+    . rw [e] at hx; exact hinv.live_disj_ovf p hp1 hp2 hx
+    . exact hinv.pop_disj_ovf x hx hm
+
+-- Writing token `x` into slot `bot` (owner push or overflow drain).
+private theorem inv_push_buf {s : SysState} (hinv : CLInv s) (x sp nid : Nat) (ovf' : List Nat)
+    (hroom : s.cl.bot - s.cl.top < clCap) (hsp_lo : s.cl.split <= sp) (hsp_hi : sp <= s.cl.bot + 1)
+    (hnid : s.cl.nextId <= nid) (hx : x < nid) (hxo : Not (List.Mem x ovf'))
+    (hxp : Not (List.Mem x s.cl.popped))
+    (hxl : forall i, s.cl.top <= i -> i < s.cl.bot -> Not (s.cl.buf (i % clCap) = x))
+    (hol : forall y, List.Mem y ovf' -> y < nid) (hond : listNodup ovf')
+    (hodl : forall i, s.cl.top <= i -> i < s.cl.bot -> Not (List.Mem (s.cl.buf (i % clCap)) ovf'))
+    (hodp : forall y, List.Mem y ovf' -> Not (List.Mem y s.cl.popped))
+    (hcons : s.cl.popped.length + (s.cl.bot - s.cl.top) + 1 + ovf'.length = nid) :
+    CLInv { s with cl := { s.cl with
+      split := sp, bot := s.cl.bot + 1, buf := bufWrite s.cl.buf (s.cl.bot % clCap) x,
+      nextId := nid, ovf := ovf', absQ := s.cl.absQ ++ [x] } } := by
+  have hle : s.cl.top <= s.cl.bot := Nat.le_trans hinv.top_le_split hinv.split_le_bot
+  have hw : forall i, s.cl.top <= i -> i < s.cl.bot + 1 ->
+      (i = s.cl.bot /\ bufWrite s.cl.buf (s.cl.bot % clCap) x (i % clCap) = x) \/
+      (i < s.cl.bot /\ bufWrite s.cl.buf (s.cl.bot % clCap) x (i % clCap) = s.cl.buf (i % clCap)) := by
+    intro i h1 h2
+    by_cases heq : i = s.cl.bot
+    . subst heq; exact Or.inl (And.intro rfl (bufWrite_eq _ _ _))
+    . exact Or.inr (And.intro (by omega) (bufWrite_ne _ _ _ _ (buf_slot_distinct (by omega) (by omega))))
+  refine CLInv.mk hinv.ct_le_top (Nat.le_trans hinv.top_le_split hsp_lo) hsp_hi
+    (by show s.cl.bot + 1 - s.cl.top <= clCap; omega)
+    (by show _ ++ _ = _; rw [hinv.absQ_eq, ringSlice_push_eq s.cl.buf s.cl.top s.cl.bot x hle hroom])
+    (fun i (h1 : s.cl.top <= i) (h2 : i < s.cl.bot + 1) => ?_)
+    (fun i j (h1 : s.cl.top <= i) h2 (h3 : j < s.cl.bot + 1) => ?_) hol hond
+    (fun i (h1 : s.cl.top <= i) (h2 : i < s.cl.bot + 1) => ?_) (fun y hy => ?_) hinv.pop_nodup
+    (fun i (h1 : s.cl.top <= i) (h2 : i < s.cl.bot + 1) => ?_) hodp ?_
+    (fun th hm => And.intro (hinv.thief_bound th hm).1
+      (fun e => Nat.lt_of_lt_of_le ((hinv.thief_bound th hm).2 e) hsp_lo))
+  all_goals dsimp only
+  . rcases hw i h1 h2 with h | h <;> rw [h.2]
+    . exact hx
+    . exact Nat.lt_of_lt_of_le (hinv.live_lt i h1 h.1) hnid
+  . rcases hw j (by omega) h3 with h | h <;> rw [h.2] <;>
+      rcases hw i h1 (by omega) with h' | h' <;> rw [h'.2]
+    . omega
+    . exact hxl i h1 h'.1
+    . omega
+    . exact hinv.live_inj i j h1 h2 h.1
+  . rcases hw i h1 h2 with h | h <;> rw [h.2]
+    . exact hxo
+    . exact hodl i h1 h.1
+  . exact Nat.lt_of_lt_of_le (hinv.pop_lt y hy) hnid
+  . rcases hw i h1 h2 with h | h <;> rw [h.2]
+    . exact hxp
+    . exact hinv.pop_disj_live i h1 h.1
+  . omega
+
+private theorem inv_push_ovf {s : SysState} (hinv : CLInv s) :
+    CLInv { s with cl := { s.cl with
+      nextId := s.cl.nextId + 1, ovf := s.cl.ovf ++ [s.cl.nextId] } } := by
+  have hnot_pop : Not (List.Mem s.cl.nextId s.cl.popped) :=
+    fun hm => Nat.lt_irrefl _ (hinv.pop_lt _ hm)
+  have hnd := listNodup_append_singleton hinv.ovf_nodup (fun hm => Nat.lt_irrefl _ (hinv.ovf_lt _ hm))
+  refine { hinv with
+    live_lt := fun i h1 h2 => Nat.lt_succ_of_lt (hinv.live_lt i h1 h2),
+    ovf_lt := fun x hx => ?_, ovf_nodup := hnd, live_disj_ovf := fun i h1 h2 hm => ?_,
+    pop_lt := fun x hx => Nat.lt_succ_of_lt (hinv.pop_lt x hx),
+    pop_disj_ovf := fun x hx hm => ?_, total_conserved := ?_ }
+  . rcases List.mem_append.mp hx with h | h
+    . exact Nat.lt_succ_of_lt (hinv.ovf_lt x h)
+    . rw [List.mem_singleton.mp h]; exact Nat.lt_succ_self _
+  . rcases List.mem_append.mp hm with h | h
+    . exact hinv.live_disj_ovf i h1 h2 h
+    . exact Nat.ne_of_lt (hinv.live_lt i h1 h2) (List.mem_singleton.mp h)
+  . rcases List.mem_append.mp hx with h | h
+    . exact hinv.pop_disj_ovf x h hm
+    . rw [List.mem_singleton.mp h] at hm; exact hnot_pop hm
+  . have hc := hinv.total_conserved
+    show _ + _ + (s.cl.ovf ++ [s.cl.nextId]).length = _
+    simp only [List.length_append, List.length_singleton]; omega
+
 theorem step_preserves_inv {s s' : SysState} (hinv : CLInv s) (hstep : CLStep s s') :
     CLInv s' := by
+  have hc := hinv.total_conserved
+  have h1 := hinv.ct_le_top
+  have h2 := hinv.top_le_split
+  have h3 := hinv.split_le_bot
   cases hstep with
-  | refreshCachedTop =>
-    exact ⟨Nat.le_refl _, hinv.top_le_split, hinv.split_le_bot, hinv.cap_bound, hinv.absQ_eq,
-           hinv.live_lt, hinv.live_inj, hinv.ovf_lt, hinv.ovf_nodup, hinv.live_disj_ovf,
-           hinv.pop_lt, hinv.pop_nodup, hinv.pop_disj_live, hinv.pop_disj_ovf,
-           hinv.total_conserved, hinv.thief_bound⟩
+  | refreshCachedTop => exact { hinv with ct_le_top := Nat.le_refl _ }
+  | ownerReclaimEmpty _ _ => exact { hinv with ct_le_top := Nat.le_refl _ }
   | ownerPush newSplit hroom hsp_lo hsp_hi =>
-    have hle : s.cl.top ≤ s.cl.bot := Nat.le_trans hinv.top_le_split hinv.split_le_bot
-    refine ⟨hinv.ct_le_top, Nat.le_trans hinv.top_le_split hsp_lo, hsp_hi, by dsimp only; omega, ?_,
-            ?_, ?_, ?_, hinv.ovf_nodup, ?_, ?_, hinv.pop_nodup, ?_, hinv.pop_disj_ovf, ?_, ?_⟩
-    · dsimp only
-      rw [hinv.absQ_eq, ringSlice_push_eq s.cl.buf s.cl.top s.cl.bot s.cl.nextId hle hroom]
-    · intro i hlo hhi
-      dsimp only at hlo hhi ⊢
-      by_cases heq : i = s.cl.bot
-      · subst heq; rw [bufWrite_eq]; exact Nat.lt_succ_self _
-      · have hlt : i < s.cl.bot := by omega
-        rw [bufWrite_ne _ _ _ _ (buf_slot_distinct hlt (by omega))]
-        exact Nat.lt_succ_of_lt (hinv.live_lt i hlo hlt)
-    · intro i j hlo hij hhi
-      dsimp only at hlo hhi ⊢
-      by_cases hj : j = s.cl.bot
-      · subst hj
-        rw [bufWrite_eq, bufWrite_ne _ _ _ _ (buf_slot_distinct hij (by omega))]
-        exact Nat.ne_of_lt (hinv.live_lt i hlo hij)
-      · have hjlt : j < s.cl.bot := by omega
-        have hilt : i < s.cl.bot := by omega
-        rw [bufWrite_ne _ _ _ _ (buf_slot_distinct hilt (by omega)),
-            bufWrite_ne _ _ _ _ (buf_slot_distinct hjlt (by omega))]
-        exact hinv.live_inj i j hlo hij hjlt
-    · intro x hx
-      dsimp only at hx ⊢
-      exact Nat.lt_succ_of_lt (hinv.ovf_lt x hx)
-    · intro i hlo hhi hm
-      dsimp only at hlo hhi hm
-      by_cases heq : i = s.cl.bot
-      · subst heq; rw [bufWrite_eq] at hm; exact Nat.lt_irrefl _ (hinv.ovf_lt _ hm)
-      · have hlt : i < s.cl.bot := by omega
-        rw [bufWrite_ne _ _ _ _ (buf_slot_distinct hlt (by omega))] at hm
-        exact hinv.live_disj_ovf i hlo hlt hm
-    · intro x hx
-      dsimp only at hx ⊢
-      exact Nat.lt_succ_of_lt (hinv.pop_lt x hx)
-    · intro i hlo hhi hm
-      dsimp only at hlo hhi hm
-      by_cases heq : i = s.cl.bot
-      · subst heq; rw [bufWrite_eq] at hm; exact Nat.lt_irrefl _ (hinv.pop_lt _ hm)
-      · have hlt : i < s.cl.bot := by omega
-        rw [bufWrite_ne _ _ _ _ (buf_slot_distinct hlt (by omega))] at hm
-        exact hinv.pop_disj_live i hlo hlt hm
-    · dsimp only; have hc := hinv.total_conserved; omega
-    · intro th hm
-      dsimp only at hm ⊢
-      have ⟨h1, h2⟩ := hinv.thief_bound th hm
-      exact ⟨h1, fun heq => Nat.lt_of_lt_of_le (h2 heq) hsp_lo⟩
-  | ownerPushOverflow hfull =>
-    have hnot_ovf : s.cl.nextId ∉ s.cl.ovf := fun hm => Nat.lt_irrefl _ (hinv.ovf_lt _ hm)
-    have hnot_pop : s.cl.nextId ∉ s.cl.popped := fun hm => Nat.lt_irrefl _ (hinv.pop_lt _ hm)
-    refine ⟨hinv.ct_le_top, hinv.top_le_split, hinv.split_le_bot, hinv.cap_bound, hinv.absQ_eq,
-            ?_, hinv.live_inj, ?_, listNodup_append_singleton hinv.ovf_nodup hnot_ovf, ?_, ?_,
-            hinv.pop_nodup, hinv.pop_disj_live, ?_, ?_, hinv.thief_bound⟩
-    · intro i h1 h2; dsimp only at h1 h2 ⊢; exact Nat.lt_succ_of_lt (hinv.live_lt i h1 h2)
-    · intro x hx
-      dsimp only at hx ⊢
-      rcases List.mem_append.mp hx with h1 | h2
-      · exact Nat.lt_succ_of_lt (hinv.ovf_lt x h1)
-      · rcases List.mem_cons.mp h2 with heq | hnil
-        · subst heq; exact Nat.lt_succ_self _
-        · cases hnil
-    · intro i h1 h2 hm
-      dsimp only at h1 h2 hm
-      rcases List.mem_append.mp hm with h_old | h_new
-      · exact hinv.live_disj_ovf i h1 h2 h_old
-      · rcases List.mem_cons.mp h_new with heq | hnil
-        · exact Nat.ne_of_lt (hinv.live_lt i h1 h2) heq
-        · cases hnil
-    · intro x hx; dsimp only at hx ⊢; exact Nat.lt_succ_of_lt (hinv.pop_lt x hx)
-    · intro x hx hm
-      dsimp only at hx hm
-      rcases List.mem_append.mp hx with h_old | h_new
-      · exact hinv.pop_disj_ovf x h_old hm
-      · rcases List.mem_cons.mp h_new with heq | hnil
-        · subst heq; exact hnot_pop hm
-        · cases hnil
-    · dsimp only; have hc := hinv.total_conserved; simp [List.length_append]; omega
-  | remotePushOverflow =>
-    have hnot_ovf : s.cl.nextId ∉ s.cl.ovf := fun hm => Nat.lt_irrefl _ (hinv.ovf_lt _ hm)
-    have hnot_pop : s.cl.nextId ∉ s.cl.popped := fun hm => Nat.lt_irrefl _ (hinv.pop_lt _ hm)
-    refine ⟨hinv.ct_le_top, hinv.top_le_split, hinv.split_le_bot, hinv.cap_bound, hinv.absQ_eq,
-            ?_, hinv.live_inj, ?_, listNodup_append_singleton hinv.ovf_nodup hnot_ovf, ?_, ?_,
-            hinv.pop_nodup, hinv.pop_disj_live, ?_, ?_, hinv.thief_bound⟩
-    · intro i h1 h2; dsimp only at h1 h2 ⊢; exact Nat.lt_succ_of_lt (hinv.live_lt i h1 h2)
-    · intro x hx
-      dsimp only at hx ⊢
-      rcases List.mem_append.mp hx with h1 | h2
-      · exact Nat.lt_succ_of_lt (hinv.ovf_lt x h1)
-      · rcases List.mem_cons.mp h2 with heq | hnil
-        · subst heq; exact Nat.lt_succ_self _
-        · cases hnil
-    · intro i h1 h2 hm
-      dsimp only at h1 h2 hm
-      rcases List.mem_append.mp hm with h_old | h_new
-      · exact hinv.live_disj_ovf i h1 h2 h_old
-      · rcases List.mem_cons.mp h_new with heq | hnil
-        · exact Nat.ne_of_lt (hinv.live_lt i h1 h2) heq
-        · cases hnil
-    · intro x hx; dsimp only at hx ⊢; exact Nat.lt_succ_of_lt (hinv.pop_lt x hx)
-    · intro x hx hm
-      dsimp only at hx hm
-      rcases List.mem_append.mp hx with h_old | h_new
-      · exact hinv.pop_disj_ovf x h_old hm
-      · rcases List.mem_cons.mp h_new with heq | hnil
-        · subst heq; exact hnot_pop hm
-        · cases hnil
-    · dsimp only; have hc := hinv.total_conserved; simp [List.length_append]; omega
+    exact inv_push_buf hinv s.cl.nextId newSplit (s.cl.nextId + 1) s.cl.ovf hroom hsp_lo hsp_hi
+      (Nat.le_succ _) (Nat.lt_succ_self _) (fun hm => Nat.lt_irrefl _ (hinv.ovf_lt _ hm))
+      (fun hm => Nat.lt_irrefl _ (hinv.pop_lt _ hm)) (fun i h1 h2 => Nat.ne_of_lt (hinv.live_lt i h1 h2))
+      (fun y hy => Nat.lt_succ_of_lt (hinv.ovf_lt y hy)) hinv.ovf_nodup hinv.live_disj_ovf
+      hinv.pop_disj_ovf (by omega)
+  | ownerPushOverflow _ => exact inv_push_ovf hinv
+  | remotePushOverflow => exact inv_push_ovf hinv
   | popOverflow v rest hovf =>
-    have hv_in : v ∈ s.cl.ovf := hovf ▸ List.Mem.head _
+    have hv_in : List.Mem v s.cl.ovf := by rw [hovf]; exact List.Mem.head _
+    have hin : forall y, List.Mem y rest -> List.Mem y s.cl.ovf :=
+      fun y hy => by rw [hovf]; exact List.Mem.tail _ hy
     have hnd_ovf := hinv.ovf_nodup
-    rw [hovf] at hnd_ovf
-    have hv_not_rest : v ∉ rest := hnd_ovf.1
-    have hrest_nd : listNodup rest := hnd_ovf.2
-    have hv_not_pop : v ∉ s.cl.popped := hinv.pop_disj_ovf v hv_in
-    refine ⟨hinv.ct_le_top, hinv.top_le_split, hinv.split_le_bot, hinv.cap_bound, hinv.absQ_eq,
-            hinv.live_lt, hinv.live_inj, ?_, hrest_nd, ?_, ?_,
-            listNodup_cons hv_not_pop hinv.pop_nodup, ?_, ?_, ?_, hinv.thief_bound⟩
-    · intro x hx; exact hinv.ovf_lt x (hovf ▸ List.Mem.tail _ hx)
-    · intro i h1 h2 hm; exact hinv.live_disj_ovf i h1 h2 (hovf ▸ List.Mem.tail _ hm)
-    · intro x hx
-      dsimp only at hx
-      rcases List.mem_cons.mp hx with heq | htl
-      · rw [heq]; exact hinv.ovf_lt v hv_in
-      · exact hinv.pop_lt x htl
-    · intro i h1 h2 hm
-      dsimp only at h1 h2 hm
-      rcases List.mem_cons.mp hm with heq | htl
-      · exact hinv.live_disj_ovf i h1 h2 (heq ▸ hv_in)
-      · exact hinv.pop_disj_live i h1 h2 htl
-    · intro x hx hm
-      dsimp only at hx hm
-      rcases List.mem_cons.mp hm with heq | htl
-      · subst heq; exact hv_not_rest hx
-      · exact hinv.pop_disj_ovf x (hovf ▸ List.Mem.tail _ hx) htl
-    · dsimp only; have hc := hinv.total_conserved; rw [hovf] at hc; simp at hc ⊢; omega
+    rw [hovf] at hnd_ovf hc
+    refine { hinv with
+      ovf_lt := fun x hx => hinv.ovf_lt x (hin x hx), ovf_nodup := hnd_ovf.2,
+      live_disj_ovf := fun i h1 h2 hm => hinv.live_disj_ovf i h1 h2 (hin _ hm),
+      pop_lt := fun x hx => ?_, pop_nodup := listNodup_cons (hinv.pop_disj_ovf v hv_in) hinv.pop_nodup,
+      pop_disj_live := fun i h1 h2 hm => ?_, pop_disj_ovf := fun x hx hm => ?_, total_conserved := ?_ }
+    . rcases List.mem_cons.mp hx with e | e
+      . rw [e]; exact hinv.ovf_lt v hv_in
+      . exact hinv.pop_lt x e
+    . rcases List.mem_cons.mp hm with e | e
+      . exact hinv.live_disj_ovf i h1 h2 (by rw [e]; exact hv_in)
+      . exact hinv.pop_disj_live i h1 h2 e
+    . rcases List.mem_cons.mp hm with e | e
+      . subst e; exact hnd_ovf.1 hx
+      . exact hinv.pop_disj_ovf x (hin x hx) e
+    . show List.length (v :: s.cl.popped) + _ + rest.length = _
+      simp only [List.length_cons] at hc |-; omega
   | drainOverflowToCL v rest newSplit hovf hroom hsp_lo hsp_hi =>
-    have hle : s.cl.top ≤ s.cl.bot := Nat.le_trans hinv.top_le_split hinv.split_le_bot
-    have hv_in : v ∈ s.cl.ovf := hovf ▸ List.Mem.head _
+    have hv_in : List.Mem v s.cl.ovf := by rw [hovf]; exact List.Mem.head _
+    have hin : forall y, List.Mem y rest -> List.Mem y s.cl.ovf :=
+      fun y hy => by rw [hovf]; exact List.Mem.tail _ hy
     have hnd_ovf := hinv.ovf_nodup
-    rw [hovf] at hnd_ovf
-    have hv_not_rest : v ∉ rest := hnd_ovf.1
-    have hrest_nd : listNodup rest := hnd_ovf.2
-    refine ⟨hinv.ct_le_top, Nat.le_trans hinv.top_le_split hsp_lo, hsp_hi, by dsimp only; omega, ?_,
-            ?_, ?_, ?_, hrest_nd, ?_, hinv.pop_lt, hinv.pop_nodup, ?_, ?_, ?_, ?_⟩
-    · dsimp only
-      rw [hinv.absQ_eq, ringSlice_push_eq s.cl.buf s.cl.top s.cl.bot v hle hroom]
-    · intro i hlo hhi
-      dsimp only at hlo hhi ⊢
-      by_cases heq : i = s.cl.bot
-      · subst heq; rw [bufWrite_eq]; exact hinv.ovf_lt v hv_in
-      · have hlt : i < s.cl.bot := by omega
-        rw [bufWrite_ne _ _ _ _ (buf_slot_distinct hlt (by omega))]
-        exact hinv.live_lt i hlo hlt
-    · intro i j hlo hij hhi
-      dsimp only at hlo hhi ⊢
-      by_cases hj : j = s.cl.bot
-      · subst hj
-        rw [bufWrite_eq, bufWrite_ne _ _ _ _ (buf_slot_distinct hij (by omega))]
-        intro heq
-        exact hinv.live_disj_ovf i hlo hij (heq ▸ hv_in)
-      · have hjlt : j < s.cl.bot := by omega
-        have hilt : i < s.cl.bot := by omega
-        rw [bufWrite_ne _ _ _ _ (buf_slot_distinct hilt (by omega)),
-            bufWrite_ne _ _ _ _ (buf_slot_distinct hjlt (by omega))]
-        exact hinv.live_inj i j hlo hij hjlt
-    · intro x hx; exact hinv.ovf_lt x (hovf ▸ List.Mem.tail _ hx)
-    · intro i hlo hhi hm
-      dsimp only at hlo hhi hm
-      by_cases heq : i = s.cl.bot
-      · subst heq; rw [bufWrite_eq] at hm; exact hv_not_rest hm
-      · have hlt : i < s.cl.bot := by omega
-        rw [bufWrite_ne _ _ _ _ (buf_slot_distinct hlt (by omega))] at hm
-        exact hinv.live_disj_ovf i hlo hlt (hovf ▸ List.Mem.tail _ hm)
-    · intro i hlo hhi hm
-      dsimp only at hlo hhi hm
-      by_cases heq : i = s.cl.bot
-      · subst heq; rw [bufWrite_eq] at hm; exact hinv.pop_disj_ovf v hv_in hm
-      · have hlt : i < s.cl.bot := by omega
-        rw [bufWrite_ne _ _ _ _ (buf_slot_distinct hlt (by omega))] at hm
-        exact hinv.pop_disj_live i hlo hlt hm
-    · intro x hx; exact hinv.pop_disj_ovf x (hovf ▸ List.Mem.tail _ hx)
-    · dsimp only; have hc := hinv.total_conserved; rw [hovf] at hc; simp at hc ⊢; omega
-    · intro th hm
-      dsimp only at hm ⊢
-      have ⟨h1, h2⟩ := hinv.thief_bound th hm
-      exact ⟨h1, fun heq => Nat.lt_of_lt_of_le (h2 heq) hsp_lo⟩
+    rw [hovf] at hnd_ovf hc
+    exact inv_push_buf hinv v newSplit s.cl.nextId rest hroom hsp_lo hsp_hi (Nat.le_refl _)
+      (hinv.ovf_lt v hv_in) hnd_ovf.1 (hinv.pop_disj_ovf v hv_in)
+      (fun i h1 h2 e => hinv.live_disj_ovf i h1 h2 (by rw [e]; exact hv_in))
+      (fun y hy => hinv.ovf_lt y (hin y hy)) hnd_ovf.2
+      (fun i h1 h2 hm => hinv.live_disj_ovf i h1 h2 (hin _ hm))
+      (fun y hy => hinv.pop_disj_ovf y (hin y hy)) (by simp only [List.length_cons] at hc; omega)
   | ownerPublishSplit newSplit hlo hhi =>
-    refine ⟨hinv.ct_le_top, Nat.le_trans hinv.top_le_split hlo, hhi, hinv.cap_bound, hinv.absQ_eq,
-            hinv.live_lt, hinv.live_inj, hinv.ovf_lt, hinv.ovf_nodup, hinv.live_disj_ovf,
-            hinv.pop_lt, hinv.pop_nodup, hinv.pop_disj_live, hinv.pop_disj_ovf,
-            hinv.total_conserved, ?_⟩
-    intro th hm
-    dsimp only at hm ⊢
-    have ⟨h1, h2⟩ := hinv.thief_bound th hm
-    exact ⟨h1, fun heq => Nat.lt_of_lt_of_le (h2 heq) hlo⟩
+    exact { hinv with
+      top_le_split := Nat.le_trans hinv.top_le_split hlo, split_le_bot := hhi,
+      thief_bound := fun th hm => And.intro (hinv.thief_bound th hm).1
+        (fun e => Nat.lt_of_lt_of_le ((hinv.thief_bound th hm).2 e) hlo) }
   | ownerPopPrivate hpriv =>
-    have hlt_tb : s.cl.top < s.cl.bot := Nat.lt_of_le_of_lt hinv.top_le_split hpriv
-    have hlast_ge : s.cl.top ≤ s.cl.bot - 1 := by omega
-    have hlast_lt : s.cl.bot - 1 < s.cl.bot := by omega
-    refine ⟨hinv.ct_le_top, hinv.top_le_split, by dsimp only; omega, by dsimp only; have := hinv.cap_bound; omega, ?_,
-            ?_, ?_, hinv.ovf_lt, hinv.ovf_nodup, ?_, ?_,
-            listNodup_cons (hinv.pop_disj_live _ hlast_ge hlast_lt) hinv.pop_nodup,
-            ?_, ?_, ?_, hinv.thief_bound⟩
-    · dsimp only; rw [hinv.absQ_eq, ringSlice_pop_bot_eq s.cl.buf s.cl.top s.cl.bot hlt_tb]
-    · intro i h1 h2; dsimp only at h1 h2 ⊢; exact hinv.live_lt i h1 (by omega)
-    · intro i j h1 h2 h3; dsimp only at h1 h2 h3 ⊢; exact hinv.live_inj i j h1 h2 (by omega)
-    · intro i h1 h2; dsimp only at h1 h2 ⊢; exact hinv.live_disj_ovf i h1 (by omega)
-    · intro x hx
-      dsimp only at hx
-      rcases List.mem_cons.mp hx with heq | htl
-      · subst heq; exact hinv.live_lt _ hlast_ge hlast_lt
-      · exact hinv.pop_lt x htl
-    · intro i h1 h2 hm
-      dsimp only at h1 h2 hm
-      rcases List.mem_cons.mp hm with heq | htl
-      · exact hinv.live_inj i (s.cl.bot - 1) h1 h2 hlast_lt heq
-      · exact hinv.pop_disj_live i h1 (by omega) htl
-    · intro x hx hm
-      dsimp only at hx hm
-      rcases List.mem_cons.mp hm with heq | htl
-      · subst heq; exact hinv.live_disj_ovf _ hlast_ge hlast_lt hx
-      · exact hinv.pop_disj_ovf x hx htl
-    · dsimp only; have hc := hinv.total_conserved; simp; omega
+    exact inv_pop hinv s.cl.top (s.cl.bot - 1) (s.cl.bot - 1) s.cl.cachedTop s.cl.split _ s.thieves
+      (by omega) (by omega) (Nat.le_refl _) (by omega) (Or.inr (Nat.le_refl _)) (by omega) h1 h2
+      (by omega) (by rw [hinv.absQ_eq, ringSlice_pop_bot_eq _ _ _ (by omega)]) hinv.thief_bound
   | ownerReclaimCase1 newSplit hpriv_empty hns_lt ht_lt =>
-    have hlt_tb : s.cl.top < s.cl.bot := by omega
-    have hlast_ge : s.cl.top ≤ s.cl.split - 1 := by omega
-    have hlast_lt : s.cl.split - 1 < s.cl.bot := by omega
-    refine ⟨Nat.le_refl _, Nat.le_of_lt ht_lt, by dsimp only; omega, by dsimp only; have := hinv.cap_bound; omega, ?_,
-            ?_, ?_, hinv.ovf_lt, hinv.ovf_nodup, ?_, ?_,
-            listNodup_cons (hinv.pop_disj_live _ hlast_ge hlast_lt) hinv.pop_nodup,
-            ?_, ?_, ?_, ?_⟩
-    · dsimp only; rw [hinv.absQ_eq, ringSlice_pop_bot_eq s.cl.buf s.cl.top s.cl.bot hlt_tb, hpriv_empty]
-    · intro i h1 h2; dsimp only at h1 h2 ⊢; exact hinv.live_lt i h1 (by omega)
-    · intro i j h1 h2 h3; dsimp only at h1 h2 h3 ⊢; exact hinv.live_inj i j h1 h2 (by omega)
-    · intro i h1 h2; dsimp only at h1 h2 ⊢; exact hinv.live_disj_ovf i h1 (by omega)
-    · intro x hx
-      dsimp only at hx
-      rcases List.mem_cons.mp hx with heq | htl
-      · subst heq; exact hinv.live_lt _ hlast_ge hlast_lt
-      · exact hinv.pop_lt x htl
-    · intro i h1 h2 hm
-      dsimp only at h1 h2 hm
-      rcases List.mem_cons.mp hm with heq | htl
-      · exact hinv.live_inj i (s.cl.split - 1) h1 h2 hlast_lt heq
-      · exact hinv.pop_disj_live i h1 (by omega) htl
-    · intro x hx hm
-      dsimp only at hx hm
-      rcases List.mem_cons.mp hm with heq | htl
-      · subst heq; exact hinv.live_disj_ovf _ hlast_ge hlast_lt hx
-      · exact hinv.pop_disj_ovf x hx htl
-    · dsimp only; have hc := hinv.total_conserved; simp; omega
-    · intro th hm
-      dsimp only at hm ⊢
-      have ⟨h1, _⟩ := hinv.thief_bound th hm
-      exact ⟨h1, fun heq => heq ▸ ht_lt⟩
+    exact inv_pop hinv s.cl.top (s.cl.split - 1) (s.cl.split - 1) s.cl.top newSplit _ s.thieves
+      (by omega) (by omega) (Nat.le_refl _) (by omega) (Or.inr (Nat.le_refl _)) (by omega)
+      (Nat.le_refl _) (by omega) (by omega)
+      (by rw [hinv.absQ_eq, ringSlice_pop_bot_eq _ _ _ (by omega), hpriv_empty])
+      (fun th hm => And.intro (hinv.thief_bound th hm).1 (fun e => by omega))
   | ownerReclaimCase2 newSplit hpriv_empty hns_le ht_lt =>
-    have hlt_tb : s.cl.top < s.cl.bot := by omega
-    have hlast_ge : s.cl.top ≤ s.cl.split - 1 := by omega
-    have hlast_lt : s.cl.split - 1 < s.cl.bot := by omega
-    refine ⟨Nat.le_refl _, by dsimp only; omega, by dsimp only; omega, by dsimp only; have := hinv.cap_bound; omega, ?_,
-            ?_, ?_, hinv.ovf_lt, hinv.ovf_nodup, ?_, ?_,
-            listNodup_cons (hinv.pop_disj_live _ hlast_ge hlast_lt) hinv.pop_nodup,
-            ?_, ?_, ?_, ?_⟩
-    · dsimp only; rw [hinv.absQ_eq, ringSlice_pop_bot_eq s.cl.buf s.cl.top s.cl.bot hlt_tb, hpriv_empty]
-    · intro i h1 h2; dsimp only at h1 h2 ⊢; exact hinv.live_lt i h1 (by omega)
-    · intro i j h1 h2 h3; dsimp only at h1 h2 h3 ⊢; exact hinv.live_inj i j h1 h2 (by omega)
-    · intro i h1 h2; dsimp only at h1 h2 ⊢; exact hinv.live_disj_ovf i h1 (by omega)
-    · intro x hx
-      dsimp only at hx
-      rcases List.mem_cons.mp hx with heq | htl
-      · subst heq; exact hinv.live_lt _ hlast_ge hlast_lt
-      · exact hinv.pop_lt x htl
-    · intro i h1 h2 hm
-      dsimp only at h1 h2 hm
-      rcases List.mem_cons.mp hm with heq | htl
-      · exact hinv.live_inj i (s.cl.split - 1) h1 h2 hlast_lt heq
-      · exact hinv.pop_disj_live i h1 (by omega) htl
-    · intro x hx hm
-      dsimp only at hx hm
-      rcases List.mem_cons.mp hm with heq | htl
-      · subst heq; exact hinv.live_disj_ovf _ hlast_ge hlast_lt hx
-      · exact hinv.pop_disj_ovf x hx htl
-    · dsimp only; have hc := hinv.total_conserved; simp; omega
-    · intro th hm
-      dsimp only at hm ⊢
-      have ⟨h1, _⟩ := hinv.thief_bound th hm
-      exact ⟨h1, fun heq => by omega⟩
+    exact inv_pop hinv s.cl.top (s.cl.split - 1) (s.cl.split - 1) s.cl.top (s.cl.top + 1) _
+      s.thieves (by omega) (by omega) (Nat.le_refl _) (by omega) (Or.inr (Nat.le_refl _))
+      (by omega) (Nat.le_refl _) (by omega) (by omega)
+      (by rw [hinv.absQ_eq, ringSlice_pop_bot_eq _ _ _ (by omega), hpriv_empty])
+      (fun th hm => And.intro (hinv.thief_bound th hm).1 (fun e => by omega))
   | ownerReclaimCase3Win hpriv_empty hlast =>
-    have hlt_tb : s.cl.top < s.cl.bot := by omega
-    refine ⟨Nat.le_refl _, Nat.le_refl _, Nat.le_refl _, by dsimp only; omega, ?_,
-            ?_, ?_, hinv.ovf_lt, hinv.ovf_nodup, ?_, ?_,
-            listNodup_cons (hinv.pop_disj_live s.cl.top (Nat.le_refl _) hlt_tb) hinv.pop_nodup,
-            ?_, ?_, ?_, ?_⟩
-    · dsimp only
-      rw [hinv.absQ_eq, ringSlice_pop_bot_eq s.cl.buf s.cl.top s.cl.bot hlt_tb]
-      have hz1 : s.cl.bot - 1 - s.cl.top = 0 := by omega
-      have hz2 : s.cl.top + 1 - (s.cl.top + 1) = 0 := by omega
-      rw [hz1, hz2]; rfl
-    · intro i h1 h2; dsimp only at h1 h2; omega
-    · intro i j h1 h2 h3; dsimp only at h1 h2 h3; omega
-    · intro i h1 h2; dsimp only at h1 h2; omega
-    · intro x hx
-      dsimp only at hx
-      rcases List.mem_cons.mp hx with heq | htl
-      · subst heq; exact hinv.live_lt s.cl.top (Nat.le_refl _) hlt_tb
-      · exact hinv.pop_lt x htl
-    · intro i h1 h2; dsimp only at h1 h2; omega
-    · intro x hx hm
-      dsimp only at hx hm
-      rcases List.mem_cons.mp hm with heq | htl
-      · subst heq; exact hinv.live_disj_ovf s.cl.top (Nat.le_refl _) hlt_tb hx
-      · exact hinv.pop_disj_ovf x hx htl
-    · dsimp only; have hc := hinv.total_conserved; simp; omega
-    · intro th hm
-      dsimp only at hm ⊢
-      have ⟨h1, _⟩ := hinv.thief_bound th hm
-      exact ⟨Nat.le_succ_of_le h1, fun heq => by omega⟩
-  | ownerReclaimEmpty hempty hpriv_empty =>
-    exact ⟨Nat.le_refl _, hinv.top_le_split, hinv.split_le_bot, hinv.cap_bound, hinv.absQ_eq,
-           hinv.live_lt, hinv.live_inj, hinv.ovf_lt, hinv.ovf_nodup, hinv.live_disj_ovf,
-           hinv.pop_lt, hinv.pop_nodup, hinv.pop_disj_live, hinv.pop_disj_ovf,
-           hinv.total_conserved, hinv.thief_bound⟩
+    refine inv_pop hinv (s.cl.top + 1) (s.cl.top + 1) s.cl.top (s.cl.top + 1) (s.cl.top + 1) _
+      s.thieves (Nat.le_refl _) (by omega) (by omega) (by omega) (Or.inl (by omega)) (by omega)
+      (Nat.le_refl _) (Nat.le_refl _) (Nat.le_refl _) ?_
+      (fun th hm => And.intro (Nat.le_succ_of_le (hinv.thief_bound th hm).1)
+        (fun e => by have := (hinv.thief_bound th hm).1; omega))
+    rw [hinv.absQ_eq, ringSlice_pop_bot_eq _ _ _ (by omega)]
+    have hz1 : s.cl.bot - 1 - s.cl.top = 0 := by omega
+    rw [hz1, Nat.sub_self]; rfl
   | ownerPopTop hpub =>
-    have hlt_tb : s.cl.top < s.cl.bot := Nat.lt_of_lt_of_le hpub hinv.split_le_bot
-    refine ⟨Nat.le_refl _, hpub, hinv.split_le_bot, by dsimp only; have := hinv.cap_bound; omega, ?_,
-            ?_, ?_, hinv.ovf_lt, hinv.ovf_nodup, ?_, ?_,
-            listNodup_cons (hinv.pop_disj_live s.cl.top (Nat.le_refl _) hlt_tb) hinv.pop_nodup,
-            ?_, ?_, ?_, ?_⟩
-    · dsimp only; rw [hinv.absQ_eq, ringSlice_pop_top_eq s.cl.buf s.cl.top s.cl.bot hlt_tb]
-    · intro i h1 h2; dsimp only at h1 h2 ⊢; exact hinv.live_lt i (by omega) h2
-    · intro i j h1 h2 h3; dsimp only at h1 h2 h3 ⊢; exact hinv.live_inj i j (by omega) h2 h3
-    · intro i h1 h2; dsimp only at h1 h2 ⊢; exact hinv.live_disj_ovf i (by omega) h2
-    · intro x hx
-      dsimp only at hx
-      rcases List.mem_cons.mp hx with heq | htl
-      · subst heq; exact hinv.live_lt s.cl.top (Nat.le_refl _) hlt_tb
-      · exact hinv.pop_lt x htl
-    · intro i h1 h2 hm
-      dsimp only at h1 h2 hm
-      rcases List.mem_cons.mp hm with heq | htl
-      · exact hinv.live_inj s.cl.top i (Nat.le_refl _) h1 h2 heq.symm
-      · exact hinv.pop_disj_live i (by omega) h2 htl
-    · intro x hx hm
-      dsimp only at hx hm
-      rcases List.mem_cons.mp hm with heq | htl
-      · subst heq; exact hinv.live_disj_ovf s.cl.top (Nat.le_refl _) hlt_tb hx
-      · exact hinv.pop_disj_ovf x hx htl
-    · dsimp only; have hc := hinv.total_conserved; simp; omega
-    · intro th hm
-      dsimp only at hm ⊢
-      have ⟨h1, _⟩ := hinv.thief_bound th hm
-      exact ⟨Nat.le_succ_of_le h1, fun heq => by omega⟩
+    exact inv_pop hinv (s.cl.top + 1) s.cl.bot s.cl.top (s.cl.top + 1) s.cl.split _ s.thieves
+      (Nat.le_refl _) (by omega) (by omega) (Nat.le_refl _) (Or.inl (by omega)) (by omega)
+      (Nat.le_refl _) hpub h3 (by rw [hinv.absQ_eq, ringSlice_pop_top_eq _ _ _ (by omega)])
+      (fun th hm => And.intro (Nat.le_succ_of_le (hinv.thief_bound th hm).1)
+        (fun e => by have := (hinv.thief_bound th hm).1; omega))
   | thiefSnapshot hpub =>
-    refine ⟨hinv.ct_le_top, hinv.top_le_split, hinv.split_le_bot, hinv.cap_bound, hinv.absQ_eq,
-            hinv.live_lt, hinv.live_inj, hinv.ovf_lt, hinv.ovf_nodup, hinv.live_disj_ovf,
-            hinv.pop_lt, hinv.pop_nodup, hinv.pop_disj_live, hinv.pop_disj_ovf,
-            hinv.total_conserved, ?_⟩
-    intro th hm
-    dsimp only at hm ⊢
+    refine { hinv with thief_bound := fun th hm => ?_ }
     rcases List.mem_cons.mp hm with heq | htl
-    · subst heq; exact ⟨Nat.le_refl _, fun _ => hpub⟩
-    · exact hinv.thief_bound th htl
+    . rw [heq]; exact And.intro (Nat.le_refl _) (fun _ => hpub)
+    . exact hinv.thief_bound th htl
   | thiefStealWin pre post th hmem hcas =>
-    have hth_in : th ∈ s.thieves := hmem ▸ mem_split_mid
+    have hth_in : List.Mem th s.thieves := by rw [hmem]; exact mem_split_mid
     have hpub : s.cl.top < s.cl.split := hcas ▸ (hinv.thief_bound th hth_in).2 hcas
-    have hlt_tb : s.cl.top < s.cl.bot := Nat.lt_of_lt_of_le hpub hinv.split_le_bot
-    refine ⟨Nat.le_succ_of_le hinv.ct_le_top, hpub, hinv.split_le_bot, by dsimp only; have := hinv.cap_bound; omega, ?_,
-            ?_, ?_, hinv.ovf_lt, hinv.ovf_nodup, ?_, ?_,
-            listNodup_cons (hcas ▸ hinv.pop_disj_live s.cl.top (Nat.le_refl _) hlt_tb) hinv.pop_nodup,
-            ?_, ?_, ?_, ?_⟩
-    · dsimp only; rw [hinv.absQ_eq, ringSlice_pop_top_eq s.cl.buf s.cl.top s.cl.bot hlt_tb]
-    · intro i h1 h2; dsimp only at h1 h2 ⊢; exact hinv.live_lt i (by omega) h2
-    · intro i j h1 h2 h3; dsimp only at h1 h2 h3 ⊢; exact hinv.live_inj i j (by omega) h2 h3
-    · intro i h1 h2; dsimp only at h1 h2 ⊢; exact hinv.live_disj_ovf i (by omega) h2
-    · intro x hx
-      dsimp only at hx
-      rcases List.mem_cons.mp hx with heq | htl
-      · subst heq; rw [hcas]; exact hinv.live_lt s.cl.top (Nat.le_refl _) hlt_tb
-      · exact hinv.pop_lt x htl
-    · intro i h1 h2 hm
-      dsimp only at h1 h2 hm
-      rcases List.mem_cons.mp hm with heq | htl
-      · rw [hcas] at heq
-        exact hinv.live_inj s.cl.top i (Nat.le_refl _) h1 h2 heq.symm
-      · exact hinv.pop_disj_live i (by omega) h2 htl
-    · intro x hx hm
-      dsimp only at hx hm
-      rcases List.mem_cons.mp hm with heq | htl
-      · subst heq; rw [hcas] at hx; exact hinv.live_disj_ovf s.cl.top (Nat.le_refl _) hlt_tb hx
-      · exact hinv.pop_disj_ovf x hx htl
-    · dsimp only; have hc := hinv.total_conserved; simp; omega
-    · intro th2 hm2
-      dsimp only at hm2 ⊢
-      have hth2_in : th2 ∈ s.thieves := hmem ▸ mem_of_mem_remove hm2
-      have ⟨h1, _⟩ := hinv.thief_bound th2 hth2_in
-      exact ⟨Nat.le_succ_of_le h1, fun heq => by omega⟩
+    exact inv_pop hinv (s.cl.top + 1) s.cl.bot th.tSnap s.cl.cachedTop s.cl.split _ (pre ++ post)
+      (by omega) (by omega) (by omega) (Nat.le_refl _) (Or.inl (by omega)) (by omega)
+      (by omega) hpub h3 (by rw [hinv.absQ_eq, ringSlice_pop_top_eq _ _ _ (by omega)])
+      (fun th2 hm2 => by
+        have := (hinv.thief_bound th2 (by rw [hmem]; exact mem_of_mem_remove hm2)).1
+        exact And.intro (Nat.le_succ_of_le this) (fun e => by omega))
   | thiefStealAbort pre post th hmem _ =>
-    refine ⟨hinv.ct_le_top, hinv.top_le_split, hinv.split_le_bot, hinv.cap_bound, hinv.absQ_eq,
-            hinv.live_lt, hinv.live_inj, hinv.ovf_lt, hinv.ovf_nodup, hinv.live_disj_ovf,
-            hinv.pop_lt, hinv.pop_nodup, hinv.pop_disj_live, hinv.pop_disj_ovf,
-            hinv.total_conserved, ?_⟩
-    intro th2 hm2
-    exact hinv.thief_bound th2 (hmem ▸ mem_of_mem_remove hm2)
+    exact { hinv with
+      thief_bound := fun th2 hm2 => hinv.thief_bound th2 (by rw [hmem]; exact mem_of_mem_remove hm2) }
 
 -- ============================================================================
 -- Section 4: Master Safety, Conservation, Linearizability & Fast-Empty Corollaries
@@ -1103,59 +905,32 @@ theorem dek_init_inv {s : DekState} (hi : DekInit s) : DekInv s := by
 
 theorem dek_step_preserves_inv {s s' : DekState} (hinv : DekInv s) (hst : DekStep s s') :
     DekInv s' := by
+  have h1 := hinv.top_le_split
+  have h2 := hinv.split_le_bot
+  have hp := hinv.pub_vis
+  have hz := hinv.zero_probe_safe
   cases hst with
-  | ownerPushAndPublish h =>
-    have h1 := hinv.top_le_split
-    have h2 := hinv.split_le_bot
-    refine ⟨by dsimp only; omega, Nat.le_refl _, ?_, ?_⟩
-    · intro _; dsimp only; omega
-    · intro _; exact Or.inr (Or.inl rfl)
-  | ownerPublishPending h hpriv =>
-    have h1 := hinv.top_le_split
-    refine ⟨by dsimp only; omega, Nat.le_refl _, ?_, ?_⟩
-    · intro _; dsimp only; omega
-    · intro _; exact Or.inr (Or.inl rfl)
+  | ownerPushAndPublish _ | ownerPublishPending _ _ =>
+    exact DekInv.mk (by dsimp only; omega) (Nat.le_refl _) (fun _ => by dsimp only; omega)
+      (fun _ => Or.inr (Or.inl rfl))
   | ownerCheckSleepers h =>
-    refine ⟨hinv.top_le_split, hinv.split_le_bot, ?_, ?_⟩
-    · intro _; exact hinv.pub_vis (by rw [h]; intro hc; cases hc)
-    · intro hbad
-      dsimp only at hbad ⊢
-      have hsl : 0 < s.sleepers := by
-        rcases hbad with hs | hs <;> simp [DekState.sleepers, hs] <;> omega
-      have hd : decide (0 < s.sleepers) = true := decide_eq_true hsl
-      rw [hd, Bool.or_true]
-      exact Or.inr (Or.inr rfl)
-  | sleeperRegister h =>
-    refine ⟨hinv.top_le_split, hinv.split_le_bot, hinv.pub_vis, ?_⟩
-    intro hbad; dsimp only at hbad; rcases hbad with h1 | h1 <;> cases h1
-  | sleeperProbe h =>
-    refine ⟨hinv.top_le_split, hinv.split_le_bot, hinv.pub_vis, ?_⟩
-    intro hbad
-    dsimp only at hbad ⊢
-    rcases hbad with hzero | hbad2
-    · injection hzero with hdiff
+    refine DekInv.mk h1 h2 (fun _ => hp (by rw [h]; intro hc; cases hc)) (fun hbad => ?_)
+    dsimp only at hbad |-
+    have hsl : 0 < s.sleepers := by
+      rcases hbad with hs | hs <;> simp [DekState.sleepers, hs] <;> omega
+    exact Or.inr (Or.inr (by simp [hsl]))
+  | sleeperProbe _ =>
+    refine DekInv.mk h1 h2 hp (fun hbad => ?_)
+    rcases hbad with e | e <;> dsimp only at e
+    . injection e with e
       cases ho : s.ownerPC with
       | idle => exact Or.inl rfl
-      | published =>
-        have hlt := hinv.pub_vis (by rw [ho]; intro hc; cases hc)
-        omega
-      | done =>
-        have hlt := hinv.pub_vis (by rw [ho]; intro hc; cases hc)
-        omega
-    · cases hbad2
-  | sleeperCommitSleep h =>
-    refine ⟨hinv.top_le_split, hinv.split_le_bot, hinv.pub_vis, ?_⟩
-    intro _; exact hinv.zero_probe_safe (Or.inl h)
-  | sleeperAbortSleep n h =>
-    refine ⟨hinv.top_le_split, hinv.split_le_bot, hinv.pub_vis, ?_⟩
-    intro hbad; dsimp only at hbad; rcases hbad with h1 | h1 <;> cases h1
-  | sleeperWake h hsig =>
-    refine ⟨hinv.top_le_split, hinv.split_le_bot, hinv.pub_vis, ?_⟩
-    intro hbad; dsimp only at hbad; rcases hbad with h1 | h1 <;> cases h1
-  | extraSleeperJoin =>
-    exact ⟨hinv.top_le_split, hinv.split_le_bot, hinv.pub_vis, hinv.zero_probe_safe⟩
-  | extraSleeperLeave h =>
-    exact ⟨hinv.top_le_split, hinv.split_le_bot, hinv.pub_vis, hinv.zero_probe_safe⟩
+      | published | done => have hlt := hp (by rw [ho]; intro hc; cases hc); omega
+    . cases e
+  | sleeperRegister _ | sleeperAbortSleep _ _ | sleeperWake _ _ =>
+    exact DekInv.mk h1 h2 hp (fun hbad => by rcases hbad with e | e <;> cases e)
+  | sleeperCommitSleep h => exact DekInv.mk h1 h2 hp (fun _ => hz (Or.inl h))
+  | extraSleeperJoin | extraSleeperLeave _ => exact DekInv.mk h1 h2 hp hz
 
 theorem dek_reachable_inv {s : DekState} (hr : DekReach s) : DekInv s := by
   induction hr with
@@ -1412,180 +1187,75 @@ theorem napper_dek_init_inv {s : NapperDekState} (hi : NapperDekInit s) : Napper
     · rcases hbad with h | h <;> rw [hact] at h <;> cases h
     · rcases hbad with h | h <;> rw [hnap] at h <;> cases h
 
+private theorem nd_goal {s : NapperDekState} (hinv : NapperDekInv s) {P : Prop}
+    (hpub : s.top < s.split -> P) : s.ownerPC = .idle \/ s.ownerPC = .published \/ P := by
+  cases ho : s.ownerPC with
+  | idle => exact Or.inl rfl
+  | published => exact Or.inr (Or.inl rfl)
+  | readNappers _ | done => exact Or.inr (Or.inr (hpub (hinv.pub_vis (by rw [ho]; intro hc; cases hc))))
+
+private theorem nd_sl {s : NapperDekState} (h : s.sleeperPC = .probed 0 \/ s.sleeperPC = .sleeping) :
+    0 < s.sleepers /\ s.nappers = s.extraNappers := by
+  rcases h with h | h <;> simp [NapperDekState.sleepers, NapperDekState.nappers, h] <;> omega
+
 theorem napper_dek_step_preserves_inv {s s' : NapperDekState}
     (hinv : NapperDekInv s) (hst : NapperDekStep s s') : NapperDekInv s' := by
+  have h1 := hinv.top_le_split
+  have h2 := hinv.split_le_bot
+  have hp := hinv.pub_vis
+  have hz := hinv.zero_probe_safe
   cases hst with
-  | ownerPushAndPublish h =>
-    have h1 := hinv.top_le_split
-    have h2 := hinv.split_le_bot
-    refine ⟨by dsimp only; omega, Nat.le_refl _, ?_, ?_⟩
-    · intro _; dsimp only; omega
-    · intro _; exact Or.inr (Or.inl rfl)
-  | ownerPublishPending h hpriv =>
-    have h1 := hinv.top_le_split
-    refine ⟨by dsimp only; omega, Nat.le_refl _, ?_, ?_⟩
-    · intro _; dsimp only; omega
-    · intro _; exact Or.inr (Or.inl rfl)
+  | ownerPushAndPublish _ | ownerPublishPending _ _ =>
+    exact NapperDekInv.mk (by dsimp only; omega) (Nat.le_refl _) (fun _ => by dsimp only; omega)
+      (fun _ => Or.inr (Or.inl rfl))
   | ownerReadNappers h =>
-    refine ⟨hinv.top_le_split, hinv.split_le_bot, ?_, ?_⟩
-    · intro _; exact hinv.pub_vis (by rw [h]; intro hc; cases hc)
-    · intro _
-      dsimp only
-      cases hn : s.nappers with
-      | zero => exact Or.inr (Or.inr (Or.inl rfl))
-      | succ k => exact Or.inr (Or.inr (Or.inr (Or.inr (by dsimp [NapperDekState.nappers] at hn ⊢; omega))))
+    refine NapperDekInv.mk h1 h2 (fun _ => hp (by rw [h]; intro hc; cases hc)) (fun _ => ?_)
+    cases hn : s.nappers with
+    | zero => exact Or.inr (Or.inr (Or.inl rfl))
+    | succ k => exact Or.inr (Or.inr (Or.inr (Or.inr (show 0 < s.nappers by omega))))
   | ownerReadSleepers n h =>
-    refine ⟨hinv.top_le_split, hinv.split_le_bot, ?_, ?_⟩
-    · intro _; exact hinv.pub_vis (by rw [h]; intro hc; cases hc)
-    · intro hbad
-      dsimp only at hbad ⊢
-      have hsafe := hinv.zero_probe_safe hbad
-      rcases hsafe with hi | hp | hr0 | hsig | hnap
-      · rw [h] at hi; cases hi
-      · rw [h] at hp; cases hp
-      · rw [h] at hr0
-        injection hr0 with hn0
-        subst hn0
-        have hsl : 0 < s.sleepers := by
-          rcases hbad with hs | hs <;> simp [NapperDekState.sleepers, hs] <;> omega
-        have hd1 : decide (0 = 0) = true := rfl
-        have hd2 : decide (0 < s.sleepers) = true := decide_eq_true hsl
-        rw [hd1, hd2]
-        exact Or.inr (Or.inr (Or.inr (Or.inl (by simp))))
-      · rw [hsig]
-        exact Or.inr (Or.inr (Or.inr (Or.inl (by simp))))
-      · exact Or.inr (Or.inr (Or.inr (Or.inr hnap)))
-  | sleeperActiveRegister h =>
-    refine ⟨hinv.top_le_split, hinv.split_le_bot, hinv.pub_vis, ?_⟩
-    intro hbad; dsimp only at hbad; rcases hbad with h1 | h1 <;> cases h1
-  | sleeperNapperIncSleepers h =>
-    refine ⟨hinv.top_le_split, hinv.split_le_bot, hinv.pub_vis, ?_⟩
-    intro hbad; dsimp only at hbad; rcases hbad with h1 | h1 <;> cases h1
-  | sleeperNapperDecNappers h =>
-    refine ⟨hinv.top_le_split, hinv.split_le_bot, hinv.pub_vis, ?_⟩
-    intro hbad; dsimp only at hbad; rcases hbad with h1 | h1 <;> cases h1
-  | sleeperProbeCl h =>
-    refine ⟨hinv.top_le_split, hinv.split_le_bot, hinv.pub_vis, ?_⟩
-    intro hbad
-    dsimp only at hbad ⊢
-    rcases hbad with hzero | hbad2
-    · injection hzero with hdiff
-      cases ho : s.ownerPC with
-      | idle => exact Or.inl rfl
-      | published =>
-        have hlt := hinv.pub_vis (by rw [ho]; intro hc; cases hc)
-        omega
-      | readNappers m =>
-        have hlt := hinv.pub_vis (by rw [ho]; intro hc; cases hc)
-        omega
-      | done =>
-        have hlt := hinv.pub_vis (by rw [ho]; intro hc; cases hc)
-        omega
-    · cases hbad2
+    refine NapperDekInv.mk h1 h2 (fun _ => hp (by rw [h]; intro hc; cases hc)) (fun hbad => ?_)
+    rcases hz hbad with hi | hi | hi | hi | hi
+    any_goals (rw [h] at hi; cases hi)
+    . exact Or.inr (Or.inr (Or.inr (Or.inl (by simp [(nd_sl (s := s) hbad).1]))))
+    . exact Or.inr (Or.inr (Or.inr (Or.inl (by simp [hi]))))
+    . exact Or.inr (Or.inr (Or.inr (Or.inr hi)))
+  | sleeperActiveRegister _ | sleeperNapperIncSleepers _ | sleeperNapperDecNappers _
+  | sleeperAbortToWatch _ _ | sleeperNapperLeaveToRun _ | sleeperWake _ _ =>
+    exact NapperDekInv.mk h1 h2 hp (fun hbad => by rcases hbad with e | e <;> cases e)
+  | sleeperProbeCl _ =>
+    refine NapperDekInv.mk h1 h2 hp (fun hbad => ?_)
+    rcases hbad with e | e <;> dsimp only at e
+    . injection e with e
+      exact nd_goal hinv (fun hlt => by omega)
+    . cases e
   | sleeperCommitSleep h =>
-    refine ⟨hinv.top_le_split, hinv.split_le_bot, hinv.pub_vis, ?_⟩
-    intro _
-    have hsafe := hinv.zero_probe_safe (Or.inl h)
-    simpa [NapperDekState.nappers, h] using hsafe
-  | sleeperAbortToWatch k h =>
-    refine ⟨hinv.top_le_split, hinv.split_le_bot, hinv.pub_vis, ?_⟩
-    intro hbad; dsimp only at hbad; rcases hbad with h1 | h1 <;> cases h1
-  | sleeperNapperLeaveToRun h =>
-    refine ⟨hinv.top_le_split, hinv.split_le_bot, hinv.pub_vis, ?_⟩
-    intro hbad; dsimp only at hbad; rcases hbad with h1 | h1 <;> cases h1
-  | sleeperWake h hsig =>
-    refine ⟨hinv.top_le_split, hinv.split_le_bot, hinv.pub_vis, ?_⟩
-    intro hbad; dsimp only at hbad; rcases hbad with h1 | h1 <;> cases h1
+    exact NapperDekInv.mk h1 h2 hp (fun _ => by simpa [NapperDekState.nappers, h] using hz (Or.inl h))
   | napperJoin =>
-    refine ⟨hinv.top_le_split, hinv.split_le_bot, hinv.pub_vis, ?_⟩
-    intro _
-    exact Or.inr (Or.inr (Or.inr (Or.inr (by dsimp [NapperDekState.nappers]; omega))))
+    exact NapperDekInv.mk h1 h2 hp
+      (fun _ => Or.inr (Or.inr (Or.inr (Or.inr (by dsimp [NapperDekState.nappers]; omega)))))
   | napperLeaveToRun hn =>
-    refine ⟨hinv.top_le_split, hinv.split_le_bot, hinv.pub_vis, ?_⟩
-    intro hbad
-    dsimp only at hbad ⊢
-    have hsafe := hinv.zero_probe_safe hbad
-    rcases hsafe with hi | hp | hr0 | hsig | hnap
-    · exact Or.inl hi
-    · exact Or.inr (Or.inl hp)
-    · exact Or.inr (Or.inr (Or.inl hr0))
-    · rw [hsig]; exact Or.inr (Or.inr (Or.inr (Or.inl (by simp))))
-    · have hnap_eq : s.nappers = s.extraNappers := by
-        rcases hbad with hs | hs <;> simp [NapperDekState.nappers, hs]
-      cases hne : s.ownerPC with
-      | idle => exact Or.inl rfl
-      | published => exact Or.inr (Or.inl rfl)
-      | readNappers m =>
-        by_cases h1 : s.extraNappers = 1
-        · have hsl : 0 < s.sleepers := by
-            rcases hbad with hs | hs <;> simp [NapperDekState.sleepers, hs] <;> omega
-          have hpub : s.top < s.split := hinv.pub_vis (by rw [hne]; intro hc; cases hc)
-          have hd1 : decide (s.nappers = 1) = true := decide_eq_true (by omega)
-          have hd2 : decide (0 < s.sleepers) = true := decide_eq_true hsl
-          have hd3 : decide (s.top < s.split) = true := decide_eq_true hpub
-          rw [hd1, hd2, hd3]
-          exact Or.inr (Or.inr (Or.inr (Or.inl (by simp))))
-        · exact Or.inr (Or.inr (Or.inr (Or.inr (by dsimp [NapperDekState.nappers]; omega))))
-      | done =>
-        by_cases h1 : s.extraNappers = 1
-        · have hsl : 0 < s.sleepers := by
-            rcases hbad with hs | hs <;> simp [NapperDekState.sleepers, hs] <;> omega
-          have hpub : s.top < s.split := hinv.pub_vis (by rw [hne]; intro hc; cases hc)
-          have hd1 : decide (s.nappers = 1) = true := decide_eq_true (by omega)
-          have hd2 : decide (0 < s.sleepers) = true := decide_eq_true hsl
-          have hd3 : decide (s.top < s.split) = true := decide_eq_true hpub
-          rw [hd1, hd2, hd3]
-          exact Or.inr (Or.inr (Or.inr (Or.inl (by simp))))
-        · exact Or.inr (Or.inr (Or.inr (Or.inr (by dsimp [NapperDekState.nappers]; omega))))
-  | idleDispatchPassOn hsig =>
-    refine ⟨hinv.top_le_split, hinv.split_le_bot, hinv.pub_vis, ?_⟩
-    intro hbad
-    dsimp only at hbad ⊢
-    cases ho : s.ownerPC with
-    | idle => exact Or.inl rfl
-    | published => exact Or.inr (Or.inl rfl)
-    | readNappers m =>
-      have hpub : s.top < s.split := hinv.pub_vis (by rw [ho]; intro hc; cases hc)
-      have hsl : 0 < s.sleepers := by
-        rcases hbad with hs | hs <;> simp [NapperDekState.sleepers, hs] <;> omega
-      cases hnap : s.nappers with
-      | zero =>
-        have hd2 : decide (0 < s.sleepers) = true := decide_eq_true hsl
-        have hd3 : decide (s.top < s.split) = true := decide_eq_true hpub
-        rw [hd2, hd3]
-        exact Or.inr (Or.inr (Or.inr (Or.inl rfl)))
-      | succ k =>
-        exact Or.inr (Or.inr (Or.inr (Or.inr (by dsimp [NapperDekState.nappers] at hnap ⊢; omega))))
-    | done =>
-      have hpub : s.top < s.split := hinv.pub_vis (by rw [ho]; intro hc; cases hc)
-      have hsl : 0 < s.sleepers := by
-        rcases hbad with hs | hs <;> simp [NapperDekState.sleepers, hs] <;> omega
-      cases hnap : s.nappers with
-      | zero =>
-        have hd2 : decide (0 < s.sleepers) = true := decide_eq_true hsl
-        have hd3 : decide (s.top < s.split) = true := decide_eq_true hpub
-        rw [hd2, hd3]
-        exact Or.inr (Or.inr (Or.inr (Or.inl rfl)))
-      | succ k =>
-        exact Or.inr (Or.inr (Or.inr (Or.inr (by dsimp [NapperDekState.nappers] at hnap ⊢; omega))))
-  | napperLeaveToSleep hn hempty =>
-    refine ⟨hinv.top_le_split, hinv.split_le_bot, hinv.pub_vis, ?_⟩
-    intro _
-    cases ho : s.ownerPC with
-    | idle => exact Or.inl rfl
-    | published =>
-      have hlt := hinv.pub_vis (by rw [ho]; intro hc; cases hc)
-      omega
-    | readNappers m =>
-      have hlt := hinv.pub_vis (by rw [ho]; intro hc; cases hc)
-      omega
-    | done =>
-      have hlt := hinv.pub_vis (by rw [ho]; intro hc; cases hc)
-      omega
-  | extraSleeperJoin =>
-    exact ⟨hinv.top_le_split, hinv.split_le_bot, hinv.pub_vis, hinv.zero_probe_safe⟩
-  | extraSleeperLeave hs =>
-    exact ⟨hinv.top_le_split, hinv.split_le_bot, hinv.pub_vis, hinv.zero_probe_safe⟩
+    refine NapperDekInv.mk h1 h2 hp (fun hbad => ?_)
+    have hsl := (nd_sl (s := s) hbad).1
+    have hne := (nd_sl (s := s) hbad).2
+    rcases hz hbad with hi | hi | hi | hi | hi
+    . exact Or.inl hi
+    . exact Or.inr (Or.inl hi)
+    . exact Or.inr (Or.inr (Or.inl hi))
+    . exact Or.inr (Or.inr (Or.inr (Or.inl (by simp [hi]))))
+    . refine nd_goal hinv (fun hpub => ?_)
+      by_cases he : s.extraNappers = 1
+      . exact Or.inr (Or.inl (by simp [hsl, hpub, he, hne]))
+      . exact Or.inr (Or.inr (by dsimp [NapperDekState.nappers]; omega))
+  | idleDispatchPassOn _ =>
+    refine NapperDekInv.mk h1 h2 hp (fun hbad => nd_goal hinv (fun hpub => ?_))
+    rcases Nat.eq_zero_or_pos s.nappers with hn | hn
+    . exact Or.inr (Or.inl (by simp [hn, (nd_sl (s := s) hbad).1, hpub]))
+    . exact Or.inr (Or.inr hn)
+  | napperLeaveToSleep _ hempty =>
+    exact NapperDekInv.mk h1 h2 hp (fun _ => nd_goal hinv (fun hlt => by omega))
+  | extraSleeperJoin | extraSleeperLeave _ =>
+    exact NapperDekInv.mk h1 h2 hp hz
 
 theorem napper_dek_reachable_inv {s : NapperDekState} (hr : NapperDekReach s) : NapperDekInv s := by
   induction hr with
@@ -1812,54 +1482,27 @@ def execNapperTrace (withClScan : Bool) : NapperDekState → List NapperOp → O
     | Option.none => Option.none
     | Option.some s' => execNapperTrace withClScan s' ops
 
+private theorem nd_ite {c : Prop} {d : Decidable c} {t s' : NapperDekState} {P : NapperDekState -> Prop}
+    (h : @ite _ c d (Option.some t) Option.none = Option.some s') (hp : c -> P t) : P s' := by
+  cases d with
+  | isFalse _ => have h' : Option.none = Option.some s' := h; cases h'
+  | isTrue hc => cases Option.some.inj h; exact hp hc
+
 theorem execNapperOp_true_sound {s s' : NapperDekState} {op : NapperOp}
     (h : execNapperOp true s op = Option.some s') : NapperDekStep s s' := by
   cases op with
-  | opPushPub =>
-    simp only [execNapperOp] at h
-    split at h
-    · injection h with hs; subst hs; exact NapperDekStep.ownerPushAndPublish s ‹_›
-    · cases h
-  | opPubPend =>
-    simp only [execNapperOp] at h
-    split at h
-    · rename_i hcond
-      injection h with hs; subst hs; exact NapperDekStep.ownerPublishPending s hcond.1 hcond.2
-    · cases h
-  | opOwnerReadNappers =>
-    simp only [execNapperOp] at h
-    split at h
-    · injection h with hs; subst hs; exact NapperDekStep.ownerReadNappers s ‹_›
-    · cases h
+  | opPushPub => exact nd_ite h (NapperDekStep.ownerPushAndPublish s)
+  | opPubPend => exact nd_ite h (fun hc => NapperDekStep.ownerPublishPending s hc.1 hc.2)
+  | opOwnerReadNappers => exact nd_ite h (NapperDekStep.ownerReadNappers s)
   | opOwnerReadSleepers =>
     simp only [execNapperOp] at h
     cases ho : s.ownerPC <;> simp [ho] at h
     subst h; exact NapperDekStep.ownerReadSleepers s _ ho
-  | opActiveReg =>
-    simp only [execNapperOp] at h
-    split at h
-    · injection h with hs; subst hs; exact NapperDekStep.sleeperActiveRegister s ‹_›
-    · cases h
-  | opNapperIncSl =>
-    simp only [execNapperOp] at h
-    split at h
-    · injection h with hs; subst hs; exact NapperDekStep.sleeperNapperIncSleepers s ‹_›
-    · cases h
-  | opNapperDecNap =>
-    simp only [execNapperOp] at h
-    split at h
-    · injection h with hs; subst hs; exact NapperDekStep.sleeperNapperDecNappers s ‹_›
-    · cases h
-  | opProbeCl =>
-    simp only [execNapperOp] at h
-    split at h
-    · injection h with hs; subst hs; exact NapperDekStep.sleeperProbeCl s ‹_›
-    · cases h
-  | opCommitSleep =>
-    simp only [execNapperOp] at h
-    split at h
-    · injection h with hs; subst hs; exact NapperDekStep.sleeperCommitSleep s ‹_›
-    · cases h
+  | opActiveReg => exact nd_ite h (NapperDekStep.sleeperActiveRegister s)
+  | opNapperIncSl => exact nd_ite h (NapperDekStep.sleeperNapperIncSleepers s)
+  | opNapperDecNap => exact nd_ite h (NapperDekStep.sleeperNapperDecNappers s)
+  | opProbeCl => exact nd_ite h (NapperDekStep.sleeperProbeCl s)
+  | opCommitSleep => exact nd_ite h (NapperDekStep.sleeperCommitSleep s)
   | opAbortWatch =>
     simp only [execNapperOp] at h
     cases hs : s.sleeperPC with
@@ -1868,72 +1511,23 @@ theorem execNapperOp_true_sound {s s' : NapperDekState} {op : NapperOp}
       | zero => simp [hs] at h
       | succ k => simp [hs] at h; subst h; exact NapperDekStep.sleeperAbortToWatch s k hs
     | _ => simp [hs] at h
-  | opTrackedNapperRun =>
-    simp only [execNapperOp] at h
-    split at h
-    · injection h with hs; subst hs; exact NapperDekStep.sleeperNapperLeaveToRun s ‹_›
-    · cases h
-  | opWake =>
-    simp only [execNapperOp] at h
-    split at h
-    · rename_i hcond
-      injection h with hs; subst hs; exact NapperDekStep.sleeperWake s hcond.1 hcond.2
-    · cases h
-  | opNapperJoin =>
-    simp only [execNapperOp] at h; injection h with hs; subst hs; exact NapperDekStep.napperJoin s
-  | opNapperRun =>
-    simp only [execNapperOp, ↓reduceIte] at h
-    split at h
-    · injection h with hs; subst hs; exact NapperDekStep.napperLeaveToRun s ‹_›
-    · cases h
-  | opIdlePassOn =>
-    simp only [execNapperOp, ↓reduceIte] at h
-    split at h
-    · injection h with hs; subst hs; exact NapperDekStep.idleDispatchPassOn s ‹_›
-    · cases h
-  | opNapperSleep =>
-    simp only [execNapperOp] at h
-    split at h
-    · rename_i hcond
-      injection h with hs; subst hs; exact NapperDekStep.napperLeaveToSleep s hcond.1 hcond.2
-    · cases h
-  | opExtraSlJoin =>
-    simp only [execNapperOp] at h; injection h with hs; subst hs; exact NapperDekStep.extraSleeperJoin s
-  | opExtraSlLeave =>
-    simp only [execNapperOp] at h
-    split at h
-    · injection h with hs; subst hs; exact NapperDekStep.extraSleeperLeave s ‹_›
-    · cases h
+  | opTrackedNapperRun => exact nd_ite h (NapperDekStep.sleeperNapperLeaveToRun s)
+  | opWake => exact nd_ite h (fun hc => NapperDekStep.sleeperWake s hc.1 hc.2)
+  | opNapperJoin => cases Option.some.inj h; exact NapperDekStep.napperJoin s
+  | opNapperRun => exact nd_ite h (NapperDekStep.napperLeaveToRun s)
+  | opIdlePassOn => exact nd_ite h (NapperDekStep.idleDispatchPassOn s)
+  | opNapperSleep => exact nd_ite h (fun hc => NapperDekStep.napperLeaveToSleep s hc.1 hc.2)
+  | opExtraSlJoin => cases Option.some.inj h; exact NapperDekStep.extraSleeperJoin s
+  | opExtraSlLeave => exact nd_ite h (NapperDekStep.extraSleeperLeave s)
 
 theorem execNapperOp_false_sound {s s' : NapperDekState} {op : NapperOp}
     (h : execNapperOp false s op = Option.some s') : MutNapperNoClScanStep s s' := by
-  cases op with
-  | opNapperRun =>
-    simp only [execNapperOp, Bool.false_eq_true, ↓reduceIte] at h
-    split at h
-    · injection h with hs; subst hs; exact MutNapperNoClScanStep.napperLeaveWithoutClScan s ‹_›
-    · cases h
-  | opIdlePassOn =>
-    simp only [execNapperOp, Bool.false_eq_true, ↓reduceIte] at h
-    split at h
-    · injection h with hs; subst hs; exact MutNapperNoClScanStep.idleDispatchWithoutClScan s ‹_›
-    · cases h
-  | opPushPub => exact MutNapperNoClScanStep.normal (execNapperOp_true_sound (op := .opPushPub) h)
-  | opPubPend => exact MutNapperNoClScanStep.normal (execNapperOp_true_sound (op := .opPubPend) h)
-  | opOwnerReadNappers => exact MutNapperNoClScanStep.normal (execNapperOp_true_sound (op := .opOwnerReadNappers) h)
-  | opOwnerReadSleepers => exact MutNapperNoClScanStep.normal (execNapperOp_true_sound (op := .opOwnerReadSleepers) h)
-  | opActiveReg => exact MutNapperNoClScanStep.normal (execNapperOp_true_sound (op := .opActiveReg) h)
-  | opNapperIncSl => exact MutNapperNoClScanStep.normal (execNapperOp_true_sound (op := .opNapperIncSl) h)
-  | opNapperDecNap => exact MutNapperNoClScanStep.normal (execNapperOp_true_sound (op := .opNapperDecNap) h)
-  | opProbeCl => exact MutNapperNoClScanStep.normal (execNapperOp_true_sound (op := .opProbeCl) h)
-  | opCommitSleep => exact MutNapperNoClScanStep.normal (execNapperOp_true_sound (op := .opCommitSleep) h)
-  | opAbortWatch => exact MutNapperNoClScanStep.normal (execNapperOp_true_sound (op := .opAbortWatch) h)
-  | opTrackedNapperRun => exact MutNapperNoClScanStep.normal (execNapperOp_true_sound (op := .opTrackedNapperRun) h)
-  | opWake => exact MutNapperNoClScanStep.normal (execNapperOp_true_sound (op := .opWake) h)
-  | opNapperJoin => exact MutNapperNoClScanStep.normal (execNapperOp_true_sound (op := .opNapperJoin) h)
-  | opNapperSleep => exact MutNapperNoClScanStep.normal (execNapperOp_true_sound (op := .opNapperSleep) h)
-  | opExtraSlJoin => exact MutNapperNoClScanStep.normal (execNapperOp_true_sound (op := .opExtraSlJoin) h)
-  | opExtraSlLeave => exact MutNapperNoClScanStep.normal (execNapperOp_true_sound (op := .opExtraSlLeave) h)
+  have e : op = .opNapperRun \/ op = .opIdlePassOn \/ execNapperOp false s op = execNapperOp true s op := by
+    cases op <;> first | exact Or.inl rfl | exact Or.inr (Or.inl rfl) | exact Or.inr (Or.inr rfl)
+  rcases e with e | e | e
+  . subst e; exact nd_ite h (MutNapperNoClScanStep.napperLeaveWithoutClScan s)
+  . subst e; exact nd_ite h (MutNapperNoClScanStep.idleDispatchWithoutClScan s)
+  . rw [e] at h; exact MutNapperNoClScanStep.normal (execNapperOp_true_sound h)
 
 theorem execNapperTrace_true_sound {s s' : NapperDekState} {ops : List NapperOp}
     (hr : NapperDekReach s) (h : execNapperTrace true s ops = Option.some s') :

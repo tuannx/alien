@@ -28,18 +28,7 @@ def hexNibbleByte (v : Nat) : Nat :=
 
 theorem lowerHexVal_hexNibbleByte (v : Nat) (hv : v < 16) :
     lowerHexVal (hexNibbleByte v) = some v := by
-  unfold lowerHexVal hexNibbleByte
-  by_cases h10 : v < 10
-  · simp only [h10, ↓reduceIte]
-    split
-    · congr 1; omega
-    · omega
-  · simp only [h10, ↓reduceIte]
-    split
-    · omega
-    · split
-      · congr 1; omega
-      · omega
+  grind [hexNibbleByte, lowerHexVal]
 
 theorem hexNibbleByte_lowerHexVal (b v : Nat) (h : lowerHexVal b = some v) :
     hexNibbleByte v = b ∧ v < 16 := by
@@ -466,54 +455,32 @@ theorem parseTraceparent_preserves_8bit_flags (ver flags : Nat) (tid sid tail : 
       exact parseTraceparent_formatTraceparent_roundtrip _ htp
     | inr hlong =>
       obtain ⟨htl, ht0, htvis⟩ := hlong
-      obtain ⟨hblen, bv0, bv1, bd0, bd1, bd2, bf0, bf1, _btid, _bsid⟩ :=
-        format_fields_at ⟨ver, tid, sid, flags⟩ htlen hslen
-      have hlen : (formatTraceparent ⟨ver, tid, sid, flags⟩ ++ tail).length ≥ 55 := by
-        rw [List.length_append, hblen]; omega
-      have hv0 : (formatTraceparent ⟨ver, tid, sid, flags⟩ ++ tail)[0]! = (byteToHex2 ver).1 := by
-        rw [getElemBang_append_left _ _ 0 (by omega)]; exact bv0
-      have hv1 : (formatTraceparent ⟨ver, tid, sid, flags⟩ ++ tail)[1]! = (byteToHex2 ver).2 := by
-        rw [getElemBang_append_left _ _ 1 (by omega)]; exact bv1
-      have hd0 : (formatTraceparent ⟨ver, tid, sid, flags⟩ ++ tail)[2]! = 45 := by
-        rw [getElemBang_append_left _ _ 2 (by omega)]; exact bd0
-      have hd1 : (formatTraceparent ⟨ver, tid, sid, flags⟩ ++ tail)[35]! = 45 := by
-        rw [getElemBang_append_left _ _ 35 (by omega)]; exact bd1
-      have hd2 : (formatTraceparent ⟨ver, tid, sid, flags⟩ ++ tail)[52]! = 45 := by
-        rw [getElemBang_append_left _ _ 52 (by omega)]; exact bd2
-      have hf0 : (formatTraceparent ⟨ver, tid, sid, flags⟩ ++ tail)[53]! = (byteToHex2 flags).1 := by
-        rw [getElemBang_append_left _ _ 53 (by omega)]; exact bf0
-      have hf1 : (formatTraceparent ⟨ver, tid, sid, flags⟩ ++ tail)[54]! = (byteToHex2 flags).2 := by
-        rw [getElemBang_append_left _ _ 54 (by omega)]; exact bf1
-      have htid : ((formatTraceparent ⟨ver, tid, sid, flags⟩ ++ tail).drop 3).take 32 = tid := by
-        simp [formatTraceparent, List.append_assoc, htlen]
-      have hsid : ((formatTraceparent ⟨ver, tid, sid, flags⟩ ++ tail).drop 36).take 16 = sid := by
-        have hsp : formatTraceparent ⟨ver, tid, sid, flags⟩ ++ tail =
-            ([(byteToHex2 ver).1, (byteToHex2 ver).2, 45] ++ tid ++ [45]) ++
-            (sid ++ [45, (byteToHex2 flags).1, (byteToHex2 flags).2] ++ tail) := by
-          simp [formatTraceparent, List.append_assoc]
-        have hl : ([(byteToHex2 ver).1, (byteToHex2 ver).2, 45] ++ tid ++ [45]).length = 36 := by
-          simp [List.length_append, htlen]
-        rw [hsp, List.drop_append, hl, Nat.sub_self, List.drop_zero]
-        have hnil : ([(byteToHex2 ver).1, (byteToHex2 ver).2, 45] ++ tid ++ [45]).drop 36 = [] := by
-          rw [List.drop_eq_nil_iff, hl]; exact Nat.le_refl 36
-        rw [hnil, List.nil_append]; simp [hslen]
-      have htdrop : (formatTraceparent ⟨ver, tid, sid, flags⟩ ++ tail).drop 55 = tail := by
-        rw [List.drop_append, hblen, Nat.sub_self, List.drop_zero]
-        have hnil : (formatTraceparent ⟨ver, tid, sid, flags⟩).drop 55 = [] := by
-          rw [List.drop_eq_nil_iff, hblen]; exact Nat.le_refl 55
-        rw [hnil, List.nil_append]
+      have .intro hblen (.intro bv0 (.intro bv1 (.intro bd0 (.intro bd1 (.intro bd2 (.intro bf0 (.intro bf1
+        (.intro btid bsid)))))))) := format_fields_at (Traceparent.mk ver tid sid flags) htlen hslen
+      have hga : forall i, i < 55 -> (formatTraceparent (Traceparent.mk ver tid sid flags) ++ tail)[i]! =
+          (formatTraceparent (Traceparent.mk ver tid sid flags))[i]! :=
+        fun i hi => getElemBang_append_left _ _ i (by omega)
+      have htid : ((formatTraceparent (Traceparent.mk ver tid sid flags) ++ tail).drop 3).take 32 = tid := by
+        rw [List.drop_append_of_le_length (by omega), List.take_append_of_le_length (by simp; omega)]; exact btid
+      have hsid : ((formatTraceparent (Traceparent.mk ver tid sid flags) ++ tail).drop 36).take 16 = sid := by
+        rw [List.drop_append_of_le_length (by omega), List.take_append_of_le_length (by simp; omega)]; exact bsid
+      have htdrop : (formatTraceparent (Traceparent.mk ver tid sid flags) ++ tail).drop 55 = tail := by
+        rw [List.drop_append_of_le_length (by omega), List.drop_eq_nil_of_le (by omega), List.nil_append]
       have hvrt : hex2ToByte (byteToHex2 ver).1 (byteToHex2 ver).2 = some ver := hex2_roundtrip ver (by omega)
       have hfrt : hex2ToByte (byteToHex2 flags).1 (byteToHex2 flags).2 = some flags := hex2_roundtrip flags hfl
       have hnotff : (ver == 255) = false := beq_false_of_ne (by omega)
       have hnot0 : (ver == 0) = false := beq_false_of_ne hne0
-      have hnotlt : ¬ ((formatTraceparent ⟨ver, tid, sid, flags⟩ ++ tail).length < 55) := by omega
-      have hlenok : (tail.isEmpty || (decide (tail.length ≥ 2) && (tail[0]! == 45) && allVisibleAscii (tail.drop 1))) = true := by
+      have hnotlt : Not ((formatTraceparent (Traceparent.mk ver tid sid flags) ++ tail).length < 55) := by
+        rw [List.length_append, hblen]; omega
+      have hlenok : (tail.isEmpty || (decide (tail.length >= 2) && (tail[0]! == 45) &&
+          allVisibleAscii (tail.drop 1))) = true := by
         rw [htvis, ht0]; simp [htl]
-      refine ⟨⟨ver, tid, sid, flags⟩, ?_, rfl, rfl⟩
+      refine .intro (Traceparent.mk ver tid sid flags) (.intro ?_ (.intro rfl rfl))
       dsimp only [parseTraceparent]
-      simp only [hnotlt, ↓reduceIte, hv0, hv1, hd0, hd1, hd2, hf0, hf1, htid, hsid, htdrop,
-                 hvrt, hfrt, hnotff, hnot0, bne_self_eq_false, Bool.or_self, Bool.false_eq_true,
-                 hlenok, Bool.not_true, hthex, htnz, hshex, hsnz, Bool.and_self]
+      simp only [hnotlt, reduceIte, hga 0 (by decide), hga 1 (by decide), hga 2 (by decide), hga 35 (by decide),
+        hga 52 (by decide), hga 53 (by decide), hga 54 (by decide), bv0, bv1, bd0, bd1, bd2, bf0, bf1, htid, hsid,
+        htdrop, hvrt, hfrt, hnotff, hnot0, bne_self_eq_false, Bool.or_self, Bool.false_eq_true,
+        hlenok, Bool.not_true, hthex, htnz, hshex, hsnz, Bool.and_self]
 
 /-! ## 4. W3C `tracestate` Section 3.3.1.4 Truncation & `baggage` Bounds -/
 

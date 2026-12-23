@@ -35,31 +35,9 @@
     (syms (list oe/ObjSym))
     (rels (list oe/ObjReloc)))
 
-  ;; Round `v` up to multiple of 16.
-  (def- align16 ((v i64)) -> i64 (fxand (fx+ v 15) -16))
-
-  ;; Build `delay-region-name -> delay-index` map.
-  (def- build-delay-map ((ds (list sc/DelaySpec)) (i i64) (acc (map str i64))) -> (map str i64)
-    (if (null ds) acc
-      (build-delay-map (cdr ds) (fx+ i 1) (map-put acc (sc/delayspec-region (car ds)) i))))
-
-  ;; Try matching single-step independent-group `SFor` interchange for `p`.
+  ;; Keep group-inner emission for deep recurrences on wide ARM cores.
   (def- a64-try-sfi ((p sc/Program)) -> (? (pair (list ir/Stmt) opt/SForInterPlan))
-    (let* ((k (sc/program-kernel p))
-           (sts (ir/kernel-steps k))
-           (ci (ir/kernel-chans-in k))
-           (co (ir/kernel-chans-out k)))
-      (if (and (fx= (len sts) 1) (fx= ci 0) (fx>= co 1)
-               (null (sc/program-delays p)) (null (sc/program-banks p))
-               (equal (ir/step-kind (car sts)) (ir/SKFrame))
-               (es/ro-direct-outs-p (sc/program-out-wires p) 0 0 co))
-        (let* ((sp (car (opt/step-split-licm-budget k (car sts) 512)))
-               (pl (opt/step-match-sfor-interchange k co (car sp) (cdr sp))))
-          ;; Deep >=4-state vector recurrences (e.g. W3_synth64) run 2x faster group-inner on wide-OoO
-          ;; ARM64 cores (Apple M-series) where inter-group ILP hides fdiv/FMA latency; keep SFor
-          ;; interchange on <=3-state loops.
-          (if (or (null pl) (fx> (len (opt/sfi-vg-flush pl)) 3)) nil (cons (car sp) pl)))
-        nil)))
+    (es/match-single-frame-sfi p t 3))
 
   ;; Compute exact maximum GPR eval-stack slot depth needed across all steps of `p` (including LICM-unrolled bodies).
   (def- max-prog-gpr-eval-depth ((p sc/Program) (sts (list ir/Step)) (rem-b i64) (acc i64)) -> i64
@@ -78,18 +56,7 @@
              (max-prog-gpr-eval-depth p (cdr sts) rem1 db)))
           (_ (max-prog-gpr-eval-depth p (cdr sts) rem-b d1))))))
 
-  ;; Lookup `assoc` list `(list (pair i64 (list str)))` for block buffer region names of step `si`.
-  (def- find-blk-rns ((bs (list (pair i64 (list str)))) (si i64)) -> (list str)
-    (cond
-      ((null bs) nil)
-      ((fx= (car (car bs)) si) (cdr (car bs)))
-      (t (find-blk-rns (cdr bs) si))))
-
   ;; ---- Segment-level LICM hoisting & inner frame step emission ----
-
-  ;; Collect all delay-line region names for `step-promote-kstate` exclusion.
-  (def- a64-delay-rns ((ds (list sc/DelaySpec)) (acc (list str))) -> (list str)
-    (if (null ds) acc (a64-delay-rns (cdr ds) (cons (sc/delayspec-region (car ds)) acc))))
 
   ;; Compute exact maximum eval-stack depth of post-LICM frame bodies + periodic steps (excluding pre-loop hoists).
   (def- max-body-eval-depth ((p sc/Program) (sts (list ir/Step)) (rem-b i64) (acc i64)) -> i64
@@ -104,11 +71,6 @@
                   (db (ex/stmts-eval-depth (cdr sp) acc)))
              (max-body-eval-depth p (cdr sts) rem1 db)))
           (_ (max-body-eval-depth p (cdr sts) rem-b (ex/stmts-eval-depth (ir/step-body st) acc)))))))
-
-  ;; Count `SKFrame` steps in `sts`.
-  (def- count-frame-steps ((sts (list ir/Step)) (acc i64)) -> i64
-    (if (null sts) acc
-      (count-frame-steps (cdr sts) (if (equal (ir/step-kind (car sts)) (ir/SKFrame)) (fx+ acc 1) acc))))
 
   ;; Convert eval-depth `edep` into safe NEON pool limit (`20..25`, using caller-saved `v7..v3` strictly above `edep`).
   (def- vlim-of-edep ((p sc/Program) (edep i64)) -> i64
@@ -152,7 +114,7 @@
                   (henv1 (cdr (cdr hr)))
                   (free-v (ra/lp-free-vregs lp1))
                   (free-g (ra/lp-free-gregs lp1))
-                  (excl (opt/excl-kstate-rns k si (a64-delay-rns (sc/program-delays p) nil)))
+                  (excl (opt/excl-kstate-rns k si (es/delay-regions (sc/program-delays p) nil)))
                   (cand-cap (if (and (fx> free-v 5) (fx> free-g 2))
                               (let ((c (fx- free-v 5))) (if (fx> c 8) 8 c))
                               0))
@@ -512,7 +474,7 @@
         (match (ir/step-kind (car sts))
           ((ir/SKBlock per)
            (let* ((coff (fx+ soff (fx* (fx+ 1 (fx+ nd bi)) 4)))
-                  (rns (find-blk-rns (sc/program-block-bufs p) si))
+                  (rns (es/block-buffer-regions (sc/program-block-bufs p) si))
                   (b1 (emit-clamp-ctr (buf/b-ldr-mem b 0 0 19 coff 16) per))
                   (b2 (emit-blk-push-chans b1 p ctx rns (car sws)))
                   (b3 (buf/b-str-mem (buf/buf-emit b2 (enc/enc-add-imm 0 0 0 1 0)) 0 0 19 coff 16)))
@@ -543,7 +505,7 @@
                  (b2 (buf/b-ldr-mem b1 0 0 19 coff 16))
                  (b3 (buf/buf-bcond (buf/buf-emit (buf/b-mov-u32 b2 0 1 per) (enc/enc-subs-reg 0 (enc/REG-ZR) 0 1))
                                     (enc/CC-CC) l-sk))
-                 (rns (find-blk-rns (sc/program-block-bufs p) si))
+                 (rns (es/block-buffer-regions (sc/program-block-bufs p) si))
                  (ctx (ex/make-stepctx p eval-base loc-base out-base nil -1 0 0 -1 (map) out-map rns dmap))
                  (sedep (ex/stmts-eval-depth (ir/step-body st) 0))
                  (lp-st (ex/lp-with-lims lp (vlim-of-edep p sedep) (glim-of-prog p)))
@@ -690,7 +652,7 @@
            (co (ir/kernel-chans-out k))
            (sts (ir/kernel-steps k))
            (esoff (es/slab-off "emit_a64" p (sc/program-event-stage p)))
-           (dmap (build-delay-map (sc/program-delays p) 0 (map)))
+           (dmap (es/build-delay-map (sc/program-delays p) 0 (map)))
            (osp (es/build-out-slots p sts 0 0 (map) (map)))
            (out-map (car osp))
            (xf-map (car (cdr osp)))
@@ -705,7 +667,7 @@
            (fpcr-off 208)
            (fpsr-off 216)
            (out-base 224)
-           (eval-base (fx+ out-base (align16 (fx* n-outs 4))))
+           (eval-base (fx+ out-base (es/align16 (fx* n-outs 4))))
            (max-v-dep (es/max-prog-eval-depth ex/stmts-eval-depth p sts 2048 1))
            (max-gpr-dep (max-prog-gpr-eval-depth p sts 2048 1))
            (max-dep (if (fx> max-v-dep max-gpr-dep) max-v-dep max-gpr-dep))
@@ -716,7 +678,7 @@
            (dry (emit-process-core (buf/buf-new) p interleaved ci co maxf sts esoff
                                    tmp-off out-base eval-base loc-base out-map xf-map dmap ctx-io lp0 0 1 2))
            (max-sp (ex/lp-max-spills (cdr dry)))
-           (frame-sz (align16 (fx+ loc-base (fx* (if (fx< max-sp 1) 1 max-sp) 16)))))
+           (frame-sz (es/align16 (fx+ loc-base (fx* (if (fx< max-sp 1) 1 max-sp) 16)))))
       (if (fx> frame-sz 4096)
         (res/Err (cat "emit_a64: entry stack frame " (str frame-sz) " bytes exceeds section 6.1 4096-byte limit"))
         (let* ((bp0 (buf/b-sub-sp (buf/buf-new) frame-sz))
@@ -880,38 +842,6 @@
       (cons b26 (ex/lp-reset-to lp (cdr rt)))))
 
   ;; ---- 0-ULP Cascade-Stage Interchange + 4-Stage Diagonal Wavefront NEON Emitter ----
-
-  ;; True when `ws` are strictly direct 1-to-1 `WireIn 0 .. ci-1`.
-  (def- a64-direct-ins-p ((ws (list sc/Wire)) (ch i64) (ci i64)) -> bool
-    (cond
-      ((null ws) (fx= ch ci))
-      (t (match (car ws)
-           ((sc/WireIn c) (and (fx= c ch) (a64-direct-ins-p (cdr ws) (fx+ ch 1) ci)))
-           (_ nil)))))
-
-  ;; True when every bank in `bs` other than `xf-id` has `fade_len <= 0`.
-  (def- a64-other-banks-noxf-p ((bs (list sc/BankSpec)) (xf-id i64)) -> bool
-    (if (null bs) t
-      (let ((b (car bs)))
-        (and (or (fx= (sc/bankspec-id b) xf-id) (fx<= (sc/bankspec-fade-len b) 0))
-             (a64-other-banks-noxf-p (cdr bs) xf-id)))))
-
-  ;; Try matching single-step multi-channel cascade-stage interchange for `p` (e.g., W1 `biquad8`).
-  (def- a64-try-cascade ((p sc/Program)) -> (? opt/CascadePlan)
-    (let* ((k (sc/program-kernel p))
-           (sts (ir/kernel-steps k))
-           (ci (ir/kernel-chans-in k))
-           (co (ir/kernel-chans-out k))
-           (xb (sc/step-xf-bank p 0))
-           (xf-id (if (null xb) -1 (sc/bankspec-id xb))))
-      (if (and (fx= (len sts) 1) (fx>= ci 1) (fx>= co 1)
-               (null (sc/program-delays p))
-               (a64-other-banks-noxf-p (sc/program-banks p) xf-id)
-               (equal (ir/step-kind (car sts)) (ir/SKFrame))
-               (a64-direct-ins-p (car (sc/program-step-wires p)) 0 ci)
-               (es/ro-direct-outs-p (sc/program-out-wires p) 0 0 co))
-        (opt/step-match-cascade-interchange k ci co (ir/step-body (car sts)))
-        nil)))
 
   ;; True when any channel in `cs` reads input port `c`.
   (def- cas-has-in-port-p ((cs (list opt/CascadeChan)) (c i64)) -> bool
@@ -1419,7 +1349,7 @@
   ;; Single-frame-step kernels safely use body-only eval-depth (hoist runs before `v7..v3` are unlocked);
   ;; multi-frame-step kernels use full `max-prog-eval-depth` so later step hoists stay disjoint.
   (def- a64-seg-vlim ((p sc/Program) (sts (list ir/Step)) (ubudget i64)) -> i64
-    (if (fx= (count-frame-steps sts 0) 1)
+    (if (fx= (es/count-frame-steps sts 0) 1)
       (vlim-of-edep p (max-body-eval-depth p sts ubudget 0))
       (vlim-of-edep p (es/max-prog-eval-depth ex/stmts-eval-depth p sts ubudget 0))))
 
@@ -1558,7 +1488,7 @@
            (b27 (xf/emit-seg-min-xf b26 p (sc/program-banks p)))
            ;; 3+4. Exact 0-ULP interchanged (`sfi` or `cascade`), bulk NEON readout, OR general hoisted + frame-loop segment
            (sfi-hit (a64-try-sfi p))
-           (cas-hit (if (null sfi-hit) (a64-try-cascade p) nil))
+           (cas-hit (if (null sfi-hit) (es/match-single-frame-cascade p) nil))
            (ro-hit (if (and (null sfi-hit) (null cas-hit)) (vec/try-bulk-readout p) nil))
            (rseg
              (cond

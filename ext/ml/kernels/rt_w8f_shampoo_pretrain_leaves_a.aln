@@ -1,0 +1,357 @@
+;;; ext/ml/kernels/rt_w8f_shampoo_pretrain_leaves_a.aln -- Freestanding Typed Alien-S leaves for
+;;; ext/ml/rt_ffi_shampoo.h and ext/ml/rt_ffi_swish_ln.h (Wave 8F Module A, 19 hidden w8f_* exports).
+;;;
+;;; Implements session-table growth and compaction, Shampoo state-table lookup/alloc/publish/sweep,
+;;; session/tensor/driver-API flag validation, AdamClippy V1/V3 + Shampoo option packing and launch
+;;; counting, SwishLN retired-scratch growth and scratch resize planning, CPU reference mode/buffer
+;;; planning, amax clamping/merging, and SwishLN backward CUDA dispatch planning.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden).
+
+;; Shared flat C-ABI struct layouts (pinned with _Static_assert in rt_ffi_shampoo.h and rt_ffi_swish_ln.h).
+(def xa-w8fa-layout-src ()
+  '(
+    ;; Exact mirror of FfiShampooStateEntry (56 bytes).
+    (struct-layout W8fShStateEntry
+      (in_use u8) (is_cuda u8) (_p0 u16) (_p1 u32)
+      (sid u64) (gen u64)
+      (rows u32) (cols u32) (block u32) (rank u32) (world u32) (_p2 u32)
+      (state u64))
+
+    ;; Reusable 64-byte flat input/output parameter struct (8 x i64).
+    (struct-layout W8fIo8
+      (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64) (v5 i64) (v6 i64) (v7 i64))))
+
+;; Session-keyed registry growth/compaction and Shampoo state-table lifecycle leaves (rt_ffi_shampoo.h).
+(def xa-w8fa-sh-state-src ()
+  '(
+    ;; Computes next FfiSidTable capacity with overflow checks (0=fits, >0=new_cap, -1=overflow/invalid).
+    (def w8f_sh_sid_grow_plan ((cur_len i64) (cur_cap i64) (stride i64)) -> i64
+      (if (or (< cur_len 0) (< cur_cap 0) (> cur_len cur_cap) (<= stride 0)) (return -1))
+      (if (< cur_len cur_cap) (return 0))
+      (let ((nc i64 (if (> cur_cap 0) (* cur_cap 2) 4)))
+        (if (or (<= nc cur_cap) (!= (umulh nc stride) 0)) (return -1))
+        (if (< (* nc stride) 0) (return -1))
+        (return nc)))
+
+    ;; Compacts FfiSidTable in place, removing entries whose leading u64 sid matches target sid.
+    ;; If extract_off >= 0 and extract_off + 8 <= stride, writes extracted u64s at out_rem[8..] and count at out_rem[0..8),
+    ;; preserving any overflow matches in tbl so chunked callers never drop or leak entries.
+    ;; Returns new table length (>= 0) or -1 on invalid bounds.
+    (def w8f_sh_sid_compact ((tbl (slice u8 mut)) (count i64) (stride i64) (sid i64)
+                             (extract_off i64) (out_rem (slice u8 mut))) -> i64
+      (if (or (< count 0) (< stride 8) (< (len out_rem) 0) (!= (umulh count stride) 0)) (return -1))
+      (let ((tot i64 (* count stride)))
+        (if (or (< tot 0) (< (len tbl) tot)) (return -1))
+        (let* ((do_ext i64 (if (and (>= extract_off 0) (<= extract_off (- stride 8))) 1 0))
+               (olen i64 (len out_rem))
+               (cap_ext i64 (if (and (!= do_ext 0) (>= olen 8)) (shr (- olen 8) 3) 0))
+               (keep i64 0)
+               (n_rem i64 0)
+               (i i64 0))
+          (if (and (!= do_ext 0) (< olen 8)) (return -1))
+          (while (< i count)
+            (let ((src_off i64 (* i stride)))
+              (if (and (= (load-u64 tbl src_off) sid) (or (= do_ext 0) (< n_rem cap_ext)))
+                (progn
+                  (if (!= do_ext 0)
+                    (put-u64! out_rem (+ 8 (shl n_rem 3)) (load-u64 tbl (+ src_off extract_off))))
+                  (set! n_rem (+ n_rem 1)))
+                (progn
+                  (if (!= keep i)
+                    (let ((dst_off i64 (* keep stride)) (k i64 0))
+                      (while (<= k (- stride 8))
+                        (put-u64! tbl (+ dst_off k) (load-u64 tbl (+ src_off k)))
+                        (set! k (+ k 8)))
+                      (while (< k stride)
+                        (put! tbl (+ dst_off k) (at tbl (+ src_off k)))
+                        (set! k (+ k 1)))))
+                  (set! keep (+ keep 1)))))
+            (set! i (+ i 1)))
+          (if (!= do_ext 0) (put-u64! out_rem 0 n_rem))
+          (return keep))))
+
+    ;; Validates decoded Shampoo state index idx against FfiShampooStateEntry[cap], sid, and handle h.
+    ;; Returns idx if live and owned by sid, else -1.
+    (def w8f_sh_state_lookup ((states (slice u8)) (cap i64) (idx i64) (sid i64) (h i64)) -> i64
+      (if (or (<= cap 0) (< idx 0) (>= idx cap) (!= (umulh cap 56) 0)) (return -1))
+      (let ((tot i64 (* cap 56)))
+        (if (or (< tot 0) (< (len states) tot)) (return -1))
+        (let* ((off i64 (* idx 56))
+               (in_use i64 (field-get W8fShStateEntry in_use states off))
+               (gen i64 (field-get W8fShStateEntry gen states off))
+               (esid i64 (field-get W8fShStateEntry sid states off))
+               (st_p i64 (field-get W8fShStateEntry state states off))
+               (h_gen i64 (shr h 16)))
+          (if (or (= in_use 0) (!= gen h_gen) (!= esid sid) (= st_p 0)) (return -1))
+          (return idx))))
+
+    ;; Plans Shampoo state slot allocation: checks gen < (2^40 - 1), scans for a free slot, or computes next cap.
+    ;; Returns: >=0 existing free slot idx, -(ncap + 16) grow to ncap in [16..4096], -1 table full, -2 gen exhausted, -3 bad bounds.
+    (def w8f_sh_state_alloc_plan ((states (slice u8)) (cap i64) (next_gen i64)) -> i64
+      (if (or (< cap 0) (!= (umulh cap 56) 0)) (return -3))
+      (let ((tot i64 (* cap 56)))
+        (if (or (< tot 0) (< (len states) tot)) (return -3))
+        (if (or (< next_gen 0) (u>= next_gen 1099511627775)) (return -2))
+        (let ((i i64 0))
+          (while (< i cap)
+            (if (= (field-get W8fShStateEntry in_use states (* i 56)) 0) (return i))
+            (set! i (+ i 1))))
+        (if (>= cap 4096) (return -1))
+        (let* ((nc0 i64 (if (> cap 0) (* cap 2) 16))
+               (nc i64 (if (> nc0 4096) 4096 nc0)))
+          (return (- 0 (+ nc 16))))))
+
+    ;; Publishes a live FfiShampooStateEntry at states[idx] from init (56 B), forcing in_use = 1.
+    ;; Returns 0 on success, -1 on bounds error.
+    (def w8f_sh_state_publish ((states (slice u8 mut)) (cap i64) (idx i64) (init (slice u8))) -> i64
+      (if (or (<= cap 0) (< idx 0) (>= idx cap) (< (len init) 56) (!= (umulh cap 56) 0)) (return -1))
+      (let ((tot i64 (* cap 56)))
+        (if (or (< tot 0) (< (len states) tot)) (return -1))
+        (let ((off i64 (* idx 56)) (k i64 0))
+          (while (< k 56)
+            (put-u64! states (+ off k) (load-u64 init k))
+            (set! k (+ k 8)))
+          (field-put! W8fShStateEntry in_use states off 1)
+          (return 0))))
+
+    ;; Chunked zero-malloc linear-time sweep of FfiShampooStateEntry[start_idx..cap) owned by sid.
+    ;; Clears matching entries and writes n_cleared at out_ptrs[0..8), continuation next_idx at out_ptrs[8..16),
+    ;; and non-null state pointers at out_ptrs[16..].
+    ;; Returns number of non-null pointers emitted in this chunk (>= 0), or -1 on bad bounds.
+    (def w8f_sh_state_sweep ((states (slice u8 mut)) (cap i64) (start_idx i64) (sid i64)
+                             (out_ptrs (slice u8 mut))) -> i64
+      (if (or (< cap 0) (< start_idx 0) (> start_idx cap) (< (len out_ptrs) 16) (!= (umulh cap 56) 0)) (return -1))
+      (let ((tot i64 (* cap 56)))
+        (if (or (< tot 0) (< (len states) tot)) (return -1))
+        (let ((max_out i64 (shr (- (len out_ptrs) 16) 3))
+              (n_ptrs i64 0)
+              (n_cleared i64 0)
+              (i i64 start_idx))
+          (while (< i cap)
+            (let* ((off i64 (* i 56))
+                   (iu i64 (field-get W8fShStateEntry in_use states off))
+                   (esid i64 (field-get W8fShStateEntry sid states off)))
+              (if (and (!= iu 0) (= esid sid))
+                (let ((sp i64 (field-get W8fShStateEntry state states off)))
+                  (if (or (= sp 0) (< n_ptrs max_out))
+                    (progn
+                      (if (!= sp 0)
+                        (progn
+                          (put-u64! out_ptrs (+ 16 (shl n_ptrs 3)) sp)
+                          (set! n_ptrs (+ n_ptrs 1))))
+                      (field-put! W8fShStateEntry state states off 0)
+                      (field-put! W8fShStateEntry in_use states off 0)
+                      (field-put! W8fShStateEntry sid states off 0)
+                      (set! n_cleared (+ n_cleared 1)))
+                    (break)))))
+            (set! i (+ i 1)))
+          (put-u64! out_ptrs 0 n_cleared)
+          (put-u64! out_ptrs 8 i)
+          (return n_ptrs))))))
+
+;; Shampoo session, tensor, driver-API, options-packing, and launch-count leaves (rt_ffi_shampoo.h).
+(def xa-w8fa-sh-ops-src ()
+  '(
+    ;; Validates Shampoo session backend and capture state: 0=ok, 1=Metal, 2=CUDA not loaded, 3=capturing.
+    (def w8f_sh_check_session ((is_metal i64) (is_cuda i64) (cu_loaded i64) (is_capturing i64)) -> i64
+      (if (!= is_metal 0) (return 1))
+      (if (!= is_cuda 0)
+        (progn
+          (if (= cu_loaded 0) (return 2))
+          (if (!= is_capturing 0) (return 3))))
+      (return 0))
+
+    ;; Validates Shampoo tensor slot flags (bit0=mmap, bit1=kv_pool, bit2=metal, bit3=is_cuda, bit4=readonly).
+    ;; Returns 0=ok, 1=mmap, 2=kv_pool, 3=metal, 4=backend mismatch, 5=readonly, 6=bad dtype.
+    (def w8f_sh_check_tensor_flags ((flags i64) (st_is_cuda i64) (mutable_slot i64) (dt_size i64)) -> i64
+      (if (!= (bit-and flags 1) 0) (return 1))
+      (if (!= (bit-and flags 2) 0) (return 2))
+      (if (!= (bit-and flags 4) 0) (return 3))
+      (let ((s_cu i64 (bit-and (shr flags 3) 1))
+            (want_cu i64 (if (!= st_is_cuda 0) 1 0)))
+        (if (!= s_cu want_cu) (return 4)))
+      (if (and (!= mutable_slot 0) (!= (bit-and flags 16) 0)) (return 5))
+      (if (<= dt_size 0) (return 6))
+      (return 0))
+
+    ;; Packs RtFfiAdamClippyOpts (is_v3=0, 40 B) or RtFfiAdamClippyV3Opts (is_v3!=0, 48 B) into rt_adam_clippy_v3_options_t (48 B).
+    (def w8f_sh_pack_adam_opts ((src (slice u8)) (is_v3 i64) (dst (slice u8 mut))) -> i64
+      (let ((need i64 (if (!= is_v3 0) 48 40)))
+        (if (or (< (len src) need) (< (len dst) 48)) (return -1))
+        (let ((k i64 0))
+          (while (< k 40)
+            (put-u64! dst k (load-u64 src k))
+            (set! k (+ k 8))))
+        (if (!= is_v3 0)
+          (put-u64! dst 40 (load-u64 src 40))
+          (put-u64! dst 40 0))
+        (return 0)))
+
+    ;; Computes CUDA launch count increment for AdamClippy V3 (0 when count==0, 1 non-tensorwise, 2 or 3 tensorwise).
+    (def w8f_sh_adam_launch_count ((count i64) (flags i64)) -> i64
+      (let ((cnt i64 (bit-and count 4294967295)))
+        (if (= cnt 0) (return 0))
+        (if (= (bit-and flags 1) 0) (return 1))
+        (let* ((g0 i64 (+ (shr cnt 8) (if (!= (bit-and cnt 255) 0) 1 0)))
+               (grid i64 (if (> g0 1024) 1024 g0)))
+          (return (if (> grid 1) 3 2)))))
+
+    ;; Packs RtFfiShampooOpts (28 B) into rt_shampoo_options_t (28 B).
+    (def w8f_sh_pack_shampoo_opts ((src (slice u8)) (dst (slice u8 mut))) -> i64
+      (if (or (< (len src) 28) (< (len dst) 28)) (return -1))
+      (let ((k i64 0))
+        (while (< k 28)
+          (put-u32! dst k (load-u32 src k))
+          (set! k (+ k 4))))
+      (return 0))
+
+    ;; Validates CUDA driver availability, 11 required driver entry-point mask bits, and sm_80+ compute capability.
+    ;; Pass check_major == 0 for pre-query check; check_major != 0 requires major >= 8 (so major = -1 fails).
+    ;; Returns 0=ok, 1=driver not loaded, 2=missing entry points, 3=sm < 80.
+    (def w8f_sh_cu_ensure_check ((is_cuda i64) (loaded i64) (has_dl i64) (api_mask i64)
+                                 (check_major i64) (major i64)) -> i64
+      (if (or (= is_cuda 0) (= loaded 0) (= has_dl 0)) (return 1))
+      (if (!= (bit-and api_mask 2047) 2047) (return 2))
+      (if (and (!= check_major 0) (< major 8)) (return 3))
+      (return 0))))
+
+;; SwishLN scratch lifecycle, slot flags, CPU ref planner, amax helpers, and CUDA backward planner (rt_ffi_swish_ln.h).
+(def xa-w8fa-swl-src ()
+  '(
+    ;; Computes next retired_scratch pointer capacity with overflow checks (0=fits, >0=new_cap, -1=overflow/invalid).
+    (def w8f_swl_retired_grow_plan ((cur_len i64) (cur_cap i64) (add_count i64)) -> i64
+      (if (or (< cur_len 0) (< cur_cap 0) (< add_count 0)) (return -1))
+      (if (> add_count (- 9223372036854775807 cur_len)) (return -1))
+      (let ((need i64 (+ cur_len add_count)))
+        (if (<= need cur_cap) (return 0))
+        ;; Max pointer array count bounded by INT64_MAX / 8 = 1152921504606846975.
+        (if (> need 1152921504606846975) (return -1))
+        (let ((nc i64 (if (> cur_cap 0) cur_cap 4)))
+          (while (< nc need)
+            (if (> nc 576460752303423487)
+              (set! nc need)
+              (set! nc (* nc 2))))
+          (return nc))))
+
+    ;; Plans session dwdb partial-reduction scratch reuse/allocation/retirement.
+    ;; in: v0=part_cap_elems, v1=has_dg, v2=has_db, v3=need_elems, v4=capturing, v5=has_alloc_apis, v6=pinned_by_cap.
+    ;; out: v0=bytes, v1=retire_old, v2=sync_free_old.
+    ;; Returns: 0=reuse/noop, 1=alloc, -1=capture refused, -2=missing alloc APIs, -3=size overflow/bad slice.
+    (def w8f_swl_scratch_plan ((in (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len in) (sizeof W8fIo8)) (< (len out) (sizeof W8fIo8))) (return -3))
+      (let* ((cap i64 (field-get W8fIo8 v0 in 0))
+             (hdg i64 (field-get W8fIo8 v1 in 0))
+             (hdb i64 (field-get W8fIo8 v2 in 0))
+             (need i64 (field-get W8fIo8 v3 in 0))
+             (capp i64 (field-get W8fIo8 v4 in 0))
+             (hapi i64 (field-get W8fIo8 v5 in 0))
+             (pin i64 (field-get W8fIo8 v6 in 0)))
+        (if (<= need 0) (return 0))
+        (if (and (>= cap need) (!= hdg 0) (!= hdb 0)) (return 0))
+        (if (!= capp 0) (return -1))
+        (if (= hapi 0) (return -2))
+        (if (!= (umulh need 4) 0) (return -3))
+        (let ((bytes i64 (shl need 2)))
+          (if (< bytes 0) (return -3))
+          (let* ((has_old i64 (if (or (!= hdg 0) (!= hdb 0)) 1 0))
+                 (retire i64 (if (and (!= pin 0) (!= has_old 0)) 1 0))
+                 (sfree i64 (if (and (= retire 0) (!= has_old 0)) 1 0)))
+            (field-put! W8fIo8 v0 out 0 bytes)
+            (field-put! W8fIo8 v1 out 0 retire)
+            (field-put! W8fIo8 v2 out 0 sfree)
+            (return 1)))))
+
+    ;; Validates ffi_common_lookup_slot flags (bit0=mmap, bit1=readonly, bit2=kv_pool, bit3=metal, bit4=is_cuda).
+    ;; Returns 0=ok, 1=forbidden tensor kind, 2=backend mismatch.
+    (def w8f_swl_slot_check_flags ((flags i64) (st_is_cuda i64)) -> i64
+      (if (!= (bit-and flags 15) 0) (return 1))
+      (let ((s_cu i64 (bit-and (shr flags 4) 1))
+            (want_cu i64 (if (!= st_is_cuda 0) 1 0)))
+        (if (!= s_cu want_cu) (return 2))
+        (return 0)))
+
+    ;; Plans CPU reference execution for SwishLN fwd (is_bwd=0) and bwd (is_bwd!=0).
+    ;; in: v0=is_bwd, v1=M, v2=D, v3=mode, v4=fp8_inv_scale_u32, v5=out_mask.
+    ;; out: v0=flags (b0=gated, b1=rms, b2=dyn, b3=need_dx_pass, b4=need_row, b5=need_dg, b6=need_db), v1=row_bytes, v2=acc_bytes.
+    ;; Returns: 0=run, 1=early noop, 2=bwd M==0 zero-only, -1=bad dims/slice, -2=row buf overflow, -3=acc buf overflow.
+    (def w8f_swl_cpu_plan ((in (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len in) (sizeof W8fIo8)) (< (len out) (sizeof W8fIo8))) (return -1))
+      (let* ((bwd i64 (field-get W8fIo8 v0 in 0))
+             (M i64 (field-get W8fIo8 v1 in 0))
+             (D i64 (field-get W8fIo8 v2 in 0))
+             (mode i64 (field-get W8fIo8 v3 in 0))
+             (fsc i64 (bit-and (field-get W8fIo8 v4 in 0) 4294967295))
+             (om i64 (field-get W8fIo8 v5 in 0)))
+        (if (or (< M 0) (< D 0)) (return -1))
+        (if (= D 0) (return 1))
+        (if (= M 0) (return (if (!= bwd 0) 2 1)))
+        (let* ((mag i64 (bit-and fsc 2147483647))
+               (sgn i64 (shr fsc 31))
+               ;; IEEE-754 f32 <= 0.0f: +0.0f, -0.0f, or negative finite/-inf (never NaN).
+               (is_dyn i64 (if (or (= mag 0) (and (!= sgn 0) (<= mag 2139095040))) 1 0))
+               (is_gated i64 (bit-and mode 1))
+               (is_rms i64 (bit-and (shr mode 1) 1))
+               (need_dx i64 (if (and (!= bwd 0) (!= (bit-and om 15) 0)) 1 0))
+               (need_row i64 (if (!= bwd 0)
+                               (if (and (!= is_dyn 0) (!= (bit-and om 2) 0)) 1 0)
+                               (if (and (!= is_dyn 0) (!= (bit-and om 1) 0)) 1 0)))
+               (need_dg i64 (if (and (!= bwd 0) (!= (bit-and om 16) 0)) 1 0))
+               (need_db i64 (if (and (!= bwd 0) (!= (bit-and om 32) 0)) 1 0)))
+          (if (and (!= need_row 0) (or (!= (umulh D 4) 0) (< (shl D 2) 0))) (return -2))
+          (if (and (or (!= need_dg 0) (!= need_db 0)) (or (!= (umulh D 8) 0) (< (shl D 3) 0))) (return -3))
+          (let ((fl i64 (bit-or is_gated
+                          (bit-or (shl is_rms 1)
+                            (bit-or (shl is_dyn 2)
+                              (bit-or (shl need_dx 3)
+                                (bit-or (shl need_row 4)
+                                  (bit-or (shl need_dg 5) (shl need_db 6)))))))))
+            (field-put! W8fIo8 v0 out 0 fl)
+            (field-put! W8fIo8 v1 out 0 (if (!= need_row 0) (shl D 2) 0))
+            (field-put! W8fIo8 v2 out 0 (if (or (!= need_dg 0) (!= need_db 0)) (shl D 3) 0))
+            (return 0)))))
+
+    ;; Merges unsigned 32-bit batch_amax_u32 into 4-byte host global_amax slot in place; returns 1 if updated, 0 else, -1 bad slice.
+    (def w8f_swl_amax_merge ((cur_buf (slice u8 mut)) (batch_amax_u32 i64)) -> i64
+      (if (< (len cur_buf) 4) (return -1))
+      (let ((ba i64 (bit-and batch_amax_u32 4294967295))
+            (cur i64 (load-u32 cur_buf 0)))
+        (if (u> ba cur)
+          (progn (put-u32! cur_buf 0 ba) (return 1)))
+        (return 0)))
+
+    ;; Clamps unsigned 32-bit f32 amax bits to FLT_MAX (0x7f7fffff = 2139095039).
+    (def w8f_swl_clamp_amax_u32 ((amax_u32 i64)) -> i64
+      (let ((u i64 (bit-and amax_u32 4294967295)))
+        (return (if (u< u 2139095039) u 2139095039))))
+
+    ;; Plans CUDA dispatch for alien_ml_ffi_swish_ln_bwd.
+    ;; in: v0=M, v1=D, v2=need_dx, v3=need_dwdb, v4=dwdb_grid_ok, v5=has_dg, v6=has_db, v7=bits(b0=pdg,b1=pdb,b2=memset).
+    ;; out: v0=need_internal (or zero_dg for M==0), v1=zero_db (for M==0).
+    ;; Returns: 0=noop, 1=M==0 memset path, 2=CUDA launch path, -1=missing cuMemsetD8Async, -2=D grid limit, -3=bad slice.
+    (def w8f_swl_bwd_cuda_plan ((in (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len in) (sizeof W8fIo8)) (< (len out) (sizeof W8fIo8))) (return -3))
+      (let* ((M i64 (field-get W8fIo8 v0 in 0))
+             (D i64 (field-get W8fIo8 v1 in 0))
+             (ndx i64 (field-get W8fIo8 v2 in 0))
+             (ndw i64 (field-get W8fIo8 v3 in 0))
+             (gok i64 (field-get W8fIo8 v4 in 0))
+             (hdg i64 (field-get W8fIo8 v5 in 0))
+             (hdb i64 (field-get W8fIo8 v6 in 0))
+             (bits i64 (field-get W8fIo8 v7 in 0)))
+        (if (or (< M 0) (< D 0)) (return -3))
+        (if (or (= D 0) (and (= ndx 0) (= ndw 0))) (return 0))
+        (if (= M 0)
+          (progn
+            (if (= ndw 0) (return 0))
+            (if (= (bit-and bits 4) 0) (return -1))
+            (field-put! W8fIo8 v0 out 0 (if (!= hdg 0) 1 0))
+            (field-put! W8fIo8 v1 out 0 (if (!= hdb 0) 1 0))
+            (return 1)))
+        (if (and (!= ndw 0) (= gok 0)) (return -2))
+        (let ((need_int i64 (if (and (!= ndw 0)
+                                     (or (and (!= hdg 0) (= (bit-and bits 1) 0))
+                                         (and (!= hdb 0) (= (bit-and bits 2) 0))))
+                              1 0)))
+          (field-put! W8fIo8 v0 out 0 need_int)
+          (field-put! W8fIo8 v1 out 0 0)
+          (return 2))))))

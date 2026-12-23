@@ -300,7 +300,7 @@ fi
 endef
 endif
 
-.PHONY: all test-tutorial check deps compiler compiler-fast stdlib-cache tools render-src render-examples test test-quick test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-surface test-acr test-acr-a64 verify-acr verify-tv test-tv verify-mvc verify-os verify-os-typed-extract verify-os-extract verify-os-unified-extract verify-alien-s-extract verify-hw-leaves verify-os-capstone test-alienfs test-alienfs-hw-storage test-alienfs-hw-storage-release test-alienfs-modularity test-alienfs-extensions test-alienfs-desktop-sync test-os-desktop-browser bench-alienfs verify-alienfs verify-aliennet test-aliennet bench-aliennet verify-alienboot bench-alienboot verify-alienhal test-os-hal bench-alienhal test-os-unified test-os-capstone test-os-capstone-v21 test-os-capstone-pq test-os-capstone-aosw1 test-os-capstone-aosw3 test-os-capstone-aosw4 test-os-capstone-dyn-pkg test-os-uk-web verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs record-bench-history check-bench-regressions sync-doc-links bootstrap stage0-smoke stage0-verify assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene check-lean-extraction check-pre-push install-hooks check-perf-guard check-perf-guard-quick check-perf-guard-diff score-tradeoff bisect-perf-guard setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-game verify-game games-site test-dw test-touch test-touch-kit test-touch-native-codegen test-browser test-ml-cpu test-ml-serve test-ml-train test-ml-dw-gpu test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-db-mobile verify-media verify-dw verify-playground verify-touch verify-touch-kit verify-browser verify-contracts verify-domains verify-zstd verify-codec verify-f32-math verify-swiss-map verify-wire-checked verify-dns-checked verify-ws-checked verify-asn1-checked verify-quic-checked verify-tls13-checked verify-http2-checked verify-cbor-checked verify-proto-checked verify-msgpack-checked verify-jwt-checked verify-http1-checked verify-uri-checked verify-pem-checked verify-x509-checked verify-cose-checked verify-multipart-checked verify-ssh-checked verify-elf-checked verify-png-checked verify-tar-checked verify-zip-checked verify-gzip-checked verify-xaoa-checked verify-gif-checked verify-wav-checked verify-bmp-checked verify-webp-checked verify-zstd-checked verify-lz4-checked verify-flac-checked verify-jpeg-checked verify-bzip2-checked verify-xz-checked verify-ttf-checked verify-pe-checked verify-snappy-checked verify-macho-checked verify-sqlite-checked verify-ogg-checked verify-mp4-checked verify-pcap-checked verify-tv-x86 test-tv-x86 verify-tv-validators verify-fsm verify-os-ui test-os-desktop test-media bench-media test-os-unified-a64 test-os-wasm verify-os-whole-access test-os-whole-access verify-alienvault test-os-vault test-otel-compiler test-otel-runtime test-otel test-pgo verify-otel verify-train verify-vlm verify-moe verify-dw-gpu verify-typed-support verify-typed-pilot verify-provenance test-moe bench-moe deploy-oss-playground check-oss-playground-drift
+.PHONY: all test-tutorial check deps compiler compiler-fast stdlib-cache tools render-src render-examples test test-quick test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-surface test-acr test-acr-a64 verify-acr verify-tv test-tv verify-mvc verify-os verify-os-typed-extract verify-os-extract verify-os-unified-extract verify-alien-s-extract verify-hw-leaves verify-os-capstone test-alienfs test-alienfs-hw-storage test-alienfs-hw-storage-release test-alienfs-modularity test-alienfs-extensions test-alienfs-desktop-sync test-os-desktop-browser bench-alienfs verify-alienfs verify-aliennet test-aliennet bench-aliennet verify-alienboot bench-alienboot verify-alienhal test-os-hal bench-alienhal test-os-unified test-os-capstone test-os-capstone-v21 test-os-capstone-pq test-os-capstone-aosw1 test-os-capstone-aosw3 test-os-capstone-aosw4 test-os-capstone-dyn-pkg test-os-uk-web verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs record-bench-history check-bench-regressions sync-doc-links bootstrap stage0-smoke stage0-verify assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene check-lean-extraction check-pre-push install-hooks check-perf-guard check-perf-guard-quick check-perf-guard-diff score-tradeoff bisect-perf-guard setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-game verify-game games-site test-dw test-touch test-touch-kit test-touch-native-codegen test-browser test-ml-cpu test-ml-serve test-ml-train test-ml-dw-gpu test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-db-mobile verify-media verify-dw verify-playground verify-touch verify-touch-kit verify-browser verify-contracts verify-domains verify-zstd verify-codec verify-f32-math verify-swiss-map verify-wire-checked verify-dns-checked verify-ws-checked verify-asn1-checked verify-quic-checked verify-tls13-checked verify-http2-checked verify-cbor-checked verify-proto-checked verify-msgpack-checked verify-jwt-checked verify-http1-checked verify-uri-checked verify-pem-checked verify-x509-checked verify-cose-checked verify-multipart-checked verify-ssh-checked verify-elf-checked verify-png-checked verify-tar-checked verify-zip-checked verify-gzip-checked verify-xaoa-checked verify-gif-checked verify-wav-checked verify-bmp-checked verify-webp-checked verify-zstd-checked verify-lz4-checked verify-flac-checked verify-jpeg-checked verify-bzip2-checked verify-xz-checked verify-ttf-checked verify-pe-checked verify-snappy-checked verify-macho-checked verify-sqlite-checked verify-ogg-checked verify-mp4-checked verify-pcap-checked verify-net-pkt-checked verify-tv-x86 test-tv-x86 verify-tv-validators verify-fsm verify-os-ui test-os-desktop test-media bench-media test-os-unified-a64 test-os-wasm verify-os-whole-access test-os-whole-access verify-alienvault test-os-vault test-otel-compiler test-otel-runtime test-otel test-pgo verify-otel verify-train verify-vlm verify-moe verify-dw-gpu verify-typed-support verify-typed-pilot verify-provenance test-moe bench-moe deploy-oss-playground check-oss-playground-drift
 
 all: build/alien-compiler tools
 ifeq ($(NO_RENDER),0)
@@ -723,10 +723,10 @@ PKG_CLI_SRCS := tools/scripts/alien-pkg.aln tools/scripts/alien_pkg_m5.aln lib/s
 	lib/argon2.aln lib/crypto.aln lib/crypto_safe.aln lib/crypto_aes_ct.aln lib/crypto_hash.aln \
 	lib/crypto_field25519.aln lib/crypto_scalar25519.aln lib/crypto_sha3.aln lib/crypto_ecc_vm.aln \
 	lib/crypto_hpke.aln lib/crypto_mldsa.aln lib/crypto_mldsa_ntt.aln lib/crypto_mlkem.aln lib/crypto_mlkem_ntt.aln \
-	lib/os_sys.aln lib/os_access.aln lib/os_access_profiles.aln lib/os_access_cert.aln \
-	lib/os_boot_access.aln lib/os_boot_sm.aln lib/os_boot_m5_sm.aln lib/os_boot_codec.aln lib/os_boot_blob.aln \
-	lib/os_boot_sig.aln lib/os_boot_kdf.aln lib/os_boot_ctl.aln lib/os_boot_policy.aln lib/os_boot_policy_wire.aln \
-	lib/os_keystore_be.aln lib/os_keystore.aln lib/os_keystore_user.aln lib/os_pkg_install.aln lib/os_boot_ops_v2.aln
+	lib/os/sys.aln lib/os/access.aln lib/os/access_profiles.aln lib/os/access_cert.aln \
+	lib/os/boot_access.aln lib/os/boot_sm.aln lib/os/boot_m5_sm.aln lib/os/boot_codec.aln lib/os/boot_blob.aln \
+	lib/os/boot_sig.aln lib/os/boot_kdf.aln lib/os/boot_ctl.aln lib/os/boot_policy.aln lib/os/boot_policy_wire.aln \
+	lib/os/keystore_be.aln lib/os/keystore.aln lib/os/keystore_user.aln lib/os/pkg_install.aln lib/os/boot_ops_v2.aln
 build/alien-pkg: $(PKG_CLI_SRCS) build/alien $(compiler-prereq) Makefile | build
 	@$(call cached-tool,alien-pkg,$(PKG_CLI_SRCS) build/alien Makefile,\
 		CC="$(if $(DARWIN_HOST),$(DARWIN_CC),$(CC))" build/alien --shake --lib-dir lib --compiler "$(COMPILER)" -O2 --file "$<" --bin "$$staging/tool")
@@ -1075,11 +1075,14 @@ ML_W7C_ISTFT_LEAVES_O := $(ML_RT_BUILD)/rt_cpu_pr1_istft_leaves.o
 ML_W7C_LEAVES_OBJS := $(ML_W7C_PR1_LEAVES_O) $(ML_W7C_ISTFT_LEAVES_O)
 ML_W9B_CUDA_KV_LEAVES_O := $(ML_RT_BUILD)/rt_cuda_kv_leaves.o
 ML_W9B_LEAVES_OBJS := $(ML_W9B_CUDA_KV_LEAVES_O)
+ML_W9A_CPU_BF16_FFI_LEAVES_O := $(ML_RT_BUILD)/rt_cpu_bf16_ffi_leaves.o
+ML_W9A_LEAVES_OBJS := $(ML_W9A_CPU_BF16_FFI_LEAVES_O)
 ML_W6_PLAN_PARSE_LEAVES_O := $(ML_RT_BUILD)/rt_plan_leaves_parse.o
 ML_W6_PLAN_GRAPH_LEAVES_O := $(ML_RT_BUILD)/rt_plan_leaves_graph.o
 ML_W6_PLAN_VALID_LEAVES_O := $(ML_RT_BUILD)/rt_plan_leaves_valid.o
 ML_W6_PLAN_EXEC_LEAVES_O := $(ML_RT_BUILD)/rt_plan_leaves_exec.o
-ML_W6_PLAN_LEAVES_OBJS := $(ML_W6_PLAN_PARSE_LEAVES_O) $(ML_W6_PLAN_GRAPH_LEAVES_O) $(ML_W6_PLAN_VALID_LEAVES_O) $(ML_W6_PLAN_EXEC_LEAVES_O)
+ML_W6_PLAN_MULTI_LEAVES_O := $(ML_RT_BUILD)/rt_plan_multi_leaves.o
+ML_W6_PLAN_LEAVES_OBJS := $(ML_W6_PLAN_PARSE_LEAVES_O) $(ML_W6_PLAN_GRAPH_LEAVES_O) $(ML_W6_PLAN_VALID_LEAVES_O) $(ML_W6_PLAN_EXEC_LEAVES_O) $(ML_W6_PLAN_MULTI_LEAVES_O)
 ML_W7_CF_CORE_LEAVES_O := $(ML_RT_BUILD)/rt_w7_cpufused_core_leaves.o
 ML_W7_CF_WPACK_LEAVES_O := $(ML_RT_BUILD)/rt_w7_cpufused_wpack_leaves.o
 ML_W7_CF_LLAMA_LEAVES_O := $(ML_RT_BUILD)/rt_w7_cpufused_llama_leaves.o
@@ -1099,11 +1102,32 @@ ML_W7_TBE_B_LEAVES_O := $(ML_RT_BUILD)/rt_w7_tbe_leaves_b.o
 ML_W7_ANN_A_LEAVES_O := $(ML_RT_BUILD)/rt_w7_ann_leaves_a.o
 ML_W7_ANN_B_LEAVES_O := $(ML_RT_BUILD)/rt_w7_ann_leaves_b.o
 ML_W7_TBE_ANN_LEAVES_OBJS := $(ML_W7_TBE_A_LEAVES_O) $(ML_W7_TBE_B_LEAVES_O) $(ML_W7_ANN_A_LEAVES_O) $(ML_W7_ANN_B_LEAVES_O)
+ML_W9C_CUDA_RECSYS_FAST_LEAVES_O := $(ML_RT_BUILD)/rt_cuda_recsys_fast_leaves.o
+ML_W9C_LEAVES_OBJS := $(ML_W9C_CUDA_RECSYS_FAST_LEAVES_O)
+ML_W8B_A_LEAVES_O := $(ML_RT_BUILD)/rt_w8b_cuda_core_leaves_a.o
+ML_W8B_B_LEAVES_O := $(ML_RT_BUILD)/rt_w8b_cuda_core_leaves_b.o
+ML_W8B_C_LEAVES_O := $(ML_RT_BUILD)/rt_w8b_cuda_core_leaves_c.o
+ML_W8B_CUDA_CORE_LEAVES_OBJS := $(ML_W8B_A_LEAVES_O) $(ML_W8B_B_LEAVES_O) $(ML_W8B_C_LEAVES_O)
+ML_W8A_CUBLAS_A_LEAVES_O := $(ML_RT_BUILD)/rt_w8a_cublas_leaves_a.o
+ML_W8A_CUBLAS_B_LEAVES_O := $(ML_RT_BUILD)/rt_w8a_cublas_leaves_b.o
+ML_W8A_CUBLAS_C_LEAVES_O := $(ML_RT_BUILD)/rt_w8a_cublas_leaves_c.o
+ML_W8A_CUBLAS_LEAVES_OBJS := $(ML_W8A_CUBLAS_A_LEAVES_O) $(ML_W8A_CUBLAS_B_LEAVES_O) $(ML_W8A_CUBLAS_C_LEAVES_O)
+ML_W8C_DIST_A_LEAVES_O := $(ML_RT_BUILD)/rt_w8c_dist_leaves_a.o
+ML_W8C_DIST_B_LEAVES_O := $(ML_RT_BUILD)/rt_w8c_dist_leaves_b.o
+ML_W8C_DIST_C_LEAVES_O := $(ML_RT_BUILD)/rt_w8c_dist_leaves_c.o
+ML_W8C_DIST_LEAVES_OBJS := $(ML_W8C_DIST_A_LEAVES_O) $(ML_W8C_DIST_B_LEAVES_O) $(ML_W8C_DIST_C_LEAVES_O)
+ML_DIST_LLM_LEAVES_O := $(ML_RT_BUILD)/rt_dist_llm_leaves.o
+ML_DIST_LLM_LEAVES_OBJS := $(ML_DIST_LLM_LEAVES_O)
+ML_W8F_A_LEAVES_O := $(ML_RT_BUILD)/rt_w8f_shampoo_pretrain_leaves_a.o
+ML_W8F_B_LEAVES_O := $(ML_RT_BUILD)/rt_w8f_shampoo_pretrain_leaves_b.o
+ML_W8F_C_LEAVES_O := $(ML_RT_BUILD)/rt_w8f_shampoo_pretrain_leaves_c.o
+ML_W8F_SHAMPOO_PRETRAIN_RT_OBJS := $(ML_W8F_B_LEAVES_O) $(ML_W8F_C_LEAVES_O)
+ML_W8F_SHAMPOO_PRETRAIN_LEAVES_OBJS := $(ML_W8F_A_LEAVES_O) $(ML_W8F_B_LEAVES_O) $(ML_W8F_C_LEAVES_O)
 ML_MSL_ALN_SRCS := lib/common_util.aln lib/sh.aln $(ML_RT_DIR)/kernels/emit_metal_msl.aln $(ML_RT_DIR)/kernels/emit_ml_ptx.aln
 ML_GEN_MSL_HEADER := $(ML_RT_BUILD)/rt_metal_msl_gen.h
 ML_RT_HEADERS := $(wildcard $(ML_RT_DIR)/*.h)
 ML_RT_CFLAGS ?= -O2
-ML_RT_FLAGS := -std=c11 $(ML_RT_CFLAGS) -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -DALIEN_ML_WITH_VULKAN -DALIEN_ML_WITH_HOPPER_SOC -DALIEN_ML_HAVE_NEON_GEMM_LEAVES -DALIEN_ML_HAVE_QDECODE_LEAVES -DALIEN_ML_HAVE_W2C_LEAVES -DALIEN_ML_HAVE_W2D_LEAVES -DALIEN_ML_HAVE_W2G_LEAVES -DALIEN_ML_HAVE_W2E_LEAVES -DALIEN_ML_HAVE_W2F_LEAVES -DALIEN_ML_HAVE_W2H_LEAVES -DALIEN_ML_HAVE_W5A_LEAVES -DALIEN_ML_HAVE_W3A_LEAVES -DALIEN_ML_HAVE_W3B_LEAVES -DALIEN_ML_HAVE_W3C_LEAVES -DALIEN_ML_HAVE_W3D_LEAVES -DALIEN_ML_HAVE_W4A_LEAVES -DALIEN_ML_HAVE_W4B_LEAVES -DALIEN_ML_HAVE_W4C_LEAVES -DALIEN_ML_HAVE_W4D_LEAVES -DALIEN_ML_HAVE_W4E_LEAVES -DALIEN_ML_HAVE_W7A_LEAVES -DALIEN_ML_HAVE_W7C_LEAVES -DALIEN_ML_HAVE_CUDA_KV_LEAVES -DALIEN_ML_HAVE_W6_PLAN_LEAVES -DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES -DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES -DALIEN_ML_HAVE_W7_RT_LEAVES -DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES
+ML_RT_FLAGS := -std=c11 $(ML_RT_CFLAGS) -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -DALIEN_ML_WITH_VULKAN -DALIEN_ML_WITH_HOPPER_SOC -DALIEN_ML_HAVE_NEON_GEMM_LEAVES -DALIEN_ML_HAVE_QDECODE_LEAVES -DALIEN_ML_HAVE_W2C_LEAVES -DALIEN_ML_HAVE_W2D_LEAVES -DALIEN_ML_HAVE_W2G_LEAVES -DALIEN_ML_HAVE_W2E_LEAVES -DALIEN_ML_HAVE_W2F_LEAVES -DALIEN_ML_HAVE_W2H_LEAVES -DALIEN_ML_HAVE_W5A_LEAVES -DALIEN_ML_HAVE_W3A_LEAVES -DALIEN_ML_HAVE_W3B_LEAVES -DALIEN_ML_HAVE_W3C_LEAVES -DALIEN_ML_HAVE_W3D_LEAVES -DALIEN_ML_HAVE_W4A_LEAVES -DALIEN_ML_HAVE_W4B_LEAVES -DALIEN_ML_HAVE_W4C_LEAVES -DALIEN_ML_HAVE_W4D_LEAVES -DALIEN_ML_HAVE_W4E_LEAVES -DALIEN_ML_HAVE_W7A_LEAVES -DALIEN_ML_HAVE_W7C_LEAVES -DALIEN_ML_HAVE_CUDA_KV_LEAVES -DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES -DALIEN_ML_HAVE_W6_PLAN_LEAVES -DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES -DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES -DALIEN_ML_HAVE_W7_RT_LEAVES -DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES -DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES -DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES -DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES -DALIEN_ML_HAVE_W8C_DIST_LEAVES -DALIEN_ML_HAVE_DIST_LLM_LEAVES -DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES
 ML_RT_LIBS := -pthread -ldl -lm
 ML_RT_SHARED := -shared
 # Build-time PTX packing (tools/scripts/pack-ptx.aln, docs/cli-and-tooling.md): the runtime is compiled from a
@@ -1274,6 +1298,15 @@ alien-serve: build/alien-serve
 build/alien-serve: tools/ml/alien_serve.aln lib/ml/openai_server.aln build/alien
 	build/alien --acr -O2 --lib-dir lib --file tools/ml/alien_serve.aln --out-elf $@
 
+.PHONY: alien-dev test-dev-studio
+alien-dev: build/alien-dev
+DEV_STUDIO_DEPS := tools/alien_dev.aln $(wildcard lib/*.aln lib/touch/*.aln lib/game/*.aln lib/browser/*.aln lib/db_mobile/*.aln lib/ml/*.aln) build/alien build/alien-compiler
+build/alien-dev: $(DEV_STUDIO_DEPS)
+	build/alien --acr -O2 --lib-dir lib --file tools/alien_dev.aln --out-elf $@
+
+test-dev-studio: build/alien build/alien-run build/alien-dev
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/tooling/dev_studio_test.aln
+
 test-ml-serve: build/alien build/alien-run build/alien-ir-verify $(ML_DLPACK_LIVE_DEP)
 	@set -eu; bdir=$$(mktemp -d build/.ml-serve-test.XXXXXX); \
 	trap 'rm -rf -- "$$bdir"' EXIT; \
@@ -1289,7 +1322,7 @@ test-ml-serve: build/alien build/alien-run build/alien-ir-verify $(ML_DLPACK_LIV
 		printf '[SKIP] test-ml-serve: %s%s not found; skipping live libalien_ml_rt.so DLPack integration\n' "$${P#OK:}" '$(if $(DARWIN_HOST),, or ar)'; \
 		CC=$(ML_CC_Q) ALIEN_ML_RT_SKIP_LIVE=1 PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/ffi/m18_wave5_dlpack_fs_test.aln; \
 	fi
-	build/alien --acr -O2 --lib-dir lib --file tests/ml/alien_serve_e2e_test.aln --run main
+	build/alien --acr -O2 --lib-dir lib --file tests/ml/llm/alien_serve_e2e_test.aln --run main
 
 test-ml-train: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
@@ -1332,8 +1365,8 @@ ML_CHECK_NO_SYMLINK_BUILD_SH = for p in ext ext/ml; do if [ -L "$$p" ]; then ech
 ML_CHECK_GEN_PTX_HEADERS_SH = $(ML_CHECK_NO_SYMLINK_BUILD_SH); if [ "$(ML_GEN_PTX)" = 1 ]; then for _h in $(ML_GEN_PTX_HEADERS); do if [ -L "$$_h" ] || [ ! -f "$$_h" ]; then echo "ERROR: generated PTX header missing or symlinked: $$_h" >&2; exit 1; fi; done; fi; if [ "$(ML_GEN_SPIRV)" = 1 ]; then if [ -L "$(ML_GEN_SPIRV_HEADER)" ] || [ ! -f "$(ML_GEN_SPIRV_HEADER)" ]; then echo "ERROR: generated SPIR-V header missing or symlinked: $(ML_GEN_SPIRV_HEADER)" >&2; exit 1; fi; fi; if [ "$(ML_GEN_MSL)" = 1 ]; then if [ -L "$(ML_GEN_MSL_HEADER)" ] || [ ! -f "$(ML_GEN_MSL_HEADER)" ]; then echo "ERROR: generated MSL header missing or symlinked: $(ML_GEN_MSL_HEADER)" >&2; exit 1; fi; fi
 ML_CHECK_STAGE_INPUTS_SH = $(ML_CHECK_GEN_PTX_HEADERS_SH); for _f in $(ML_RT_DIR)/*.h $(ML_RT_DIR)/*.c $(ML_RT_DIR)/*.m; do [ -e "$$_f" ] || [ -L "$$_f" ] || continue; if [ -L "$$_f" ] || [ ! -f "$$_f" ]; then echo "ERROR: runtime source input symlinked or non-regular: $$_f" >&2; exit 1; fi; done; if [ "$(ML_HSOC_GEN_PTX)" = 1 ]; then if [ -L "$(ML_HSOC_PTX_C)" ] || [ ! -f "$(ML_HSOC_PTX_C)" ]; then echo "ERROR: Hopper SoC PTX source missing or symlinked: $(ML_HSOC_PTX_C)" >&2; exit 1; fi; fi
 ML_W4_VERIFY_ONE_SH = if [ -L "$$1" ] || [ ! -f "$$1" ] || [ -L "$$1.sha256" ] || [ ! -f "$$1.sha256" ]; then echo "ERROR: missing or symlinked leaf or sidecar: $$1" >&2; exit 1; fi; _exp=$$(cut -s -d: -f2 < "$$1.sha256"); _line=$$(if command -v sha256sum >/dev/null 2>&1; then sha256sum -- "$$1"; else shasum -a 256 -- "$$1"; fi); _got=$${_line%%[[:space:]]*}; if [ -z "$$_got" ] || [ "$$_exp" != "$$_got" ]; then echo "ERROR: tampered leaf object detected: $$1" >&2; exit 1; fi
-ML_W4_VERIFY_SH = $(ML_CHECK_NO_SYMLINK_BUILD_SH); for _w in $(ML_W4_LEAVES_OBJS) $(ML_W7A_LEAVES_OBJS) $(ML_W7C_LEAVES_OBJS) $(ML_W9B_LEAVES_OBJS) $(ML_W6_PLAN_LEAVES_OBJS) $(ML_W7_CPUFUSED_LEAVES_OBJS) $(ML_W7_CUDA_OPS_LEAVES_OBJS) $(ML_W7_RT_LEAVES_OBJS) $(ML_W7_TBE_ANN_LEAVES_OBJS); do if command -v flock >/dev/null 2>&1; then if [ -L "$$_w.lock" ] || ( [ -e "$$_w.lock" ] && [ ! -f "$$_w.lock" ] ); then echo "ERROR: symlinked or non-regular leaf lock: $$_w.lock" >&2; exit 1; fi; flock -s "$$_w.lock" sh -eu -c '$(ML_W4_VERIFY_ONE_SH)' w4verify "$$_w"; else sh -eu -c '$(ML_W4_VERIFY_ONE_SH)' w4verify "$$_w"; fi; done
-ML_CHECK_CONSUMED_SRCS_SH = $(ML_CHECK_GEN_PTX_HEADERS_SH); for _o in $(ML_RT_METAL) $(ML_GEN_SPIRV_OBJ) $(ML_RT_PACK_OBJ) $(ML_HSOC_LEAVES_O) $(ML_W2_LEAVES_OBJS) $(ML_W3_LEAVES_OBJS) $(ML_W4_LEAVES_OBJS) $(ML_W7A_LEAVES_OBJS) $(ML_W7C_LEAVES_OBJS) $(ML_W9B_LEAVES_OBJS) $(ML_W6_PLAN_LEAVES_OBJS) $(ML_W7_CPUFUSED_LEAVES_OBJS) $(ML_W7_CUDA_OPS_LEAVES_OBJS) $(ML_W7_RT_LEAVES_OBJS) $(ML_W7_TBE_ANN_LEAVES_OBJS); do if [ -L "$$_o" ] || [ ! -f "$$_o" ]; then echo "ERROR: consumed object symlinked or missing: $$_o" >&2; exit 1; fi; done; $(ML_W4_VERIFY_SH); if [ -L "$(ML_RT_SRC_DIR)" ] || [ ! -d "$(ML_RT_SRC_DIR)" ]; then echo "ERROR: consumed source dir missing or symlinked: $(ML_RT_SRC_DIR)" >&2; exit 1; fi; for _f in "$(ML_RT_SRC_DIR)"/*.c "$(ML_RT_SRC_DIR)"/*.h; do [ -e "$$_f" ] || [ -L "$$_f" ] || continue; if [ -L "$$_f" ] || [ ! -f "$$_f" ]; then echo "ERROR: consumed runtime source symlinked or non-regular: $$_f" >&2; exit 1; fi; done
+ML_W4_VERIFY_SH = $(ML_CHECK_NO_SYMLINK_BUILD_SH); for _w in $(ML_W4_LEAVES_OBJS) $(ML_W7A_LEAVES_OBJS) $(ML_W7C_LEAVES_OBJS) $(ML_W9B_LEAVES_OBJS) $(ML_W9A_LEAVES_OBJS) $(ML_W6_PLAN_LEAVES_OBJS) $(ML_W7_CPUFUSED_LEAVES_OBJS) $(ML_W7_CUDA_OPS_LEAVES_OBJS) $(ML_W7_RT_LEAVES_OBJS) $(ML_W7_TBE_ANN_LEAVES_OBJS) $(ML_W9C_LEAVES_OBJS) $(ML_W8B_CUDA_CORE_LEAVES_OBJS) $(ML_W8A_CUBLAS_LEAVES_OBJS) $(ML_W8C_DIST_LEAVES_OBJS) $(ML_DIST_LLM_LEAVES_OBJS) $(ML_W8F_SHAMPOO_PRETRAIN_LEAVES_OBJS); do if command -v flock >/dev/null 2>&1; then if [ -L "$$_w.lock" ] || ( [ -e "$$_w.lock" ] && [ ! -f "$$_w.lock" ] ); then echo "ERROR: symlinked or non-regular leaf lock: $$_w.lock" >&2; exit 1; fi; flock -s "$$_w.lock" sh -eu -c '$(ML_W4_VERIFY_ONE_SH)' w4verify "$$_w"; else sh -eu -c '$(ML_W4_VERIFY_ONE_SH)' w4verify "$$_w"; fi; done
+ML_CHECK_CONSUMED_SRCS_SH = $(ML_CHECK_GEN_PTX_HEADERS_SH); for _o in $(ML_RT_METAL) $(ML_GEN_SPIRV_OBJ) $(ML_RT_PACK_OBJ) $(ML_HSOC_LEAVES_O) $(ML_W2_LEAVES_OBJS) $(ML_W3_LEAVES_OBJS) $(ML_W4_LEAVES_OBJS) $(ML_W7A_LEAVES_OBJS) $(ML_W7C_LEAVES_OBJS) $(ML_W9B_LEAVES_OBJS) $(ML_W9A_LEAVES_OBJS) $(ML_W6_PLAN_LEAVES_OBJS) $(ML_W7_CPUFUSED_LEAVES_OBJS) $(ML_W7_CUDA_OPS_LEAVES_OBJS) $(ML_W7_RT_LEAVES_OBJS) $(ML_W7_TBE_ANN_LEAVES_OBJS) $(ML_W9C_LEAVES_OBJS) $(ML_W8B_CUDA_CORE_LEAVES_OBJS) $(ML_W8A_CUBLAS_LEAVES_OBJS) $(ML_W8C_DIST_LEAVES_OBJS) $(ML_DIST_LLM_LEAVES_OBJS) $(ML_W8F_SHAMPOO_PRETRAIN_LEAVES_OBJS); do if [ -L "$$_o" ] || [ ! -f "$$_o" ]; then echo "ERROR: consumed object symlinked or missing: $$_o" >&2; exit 1; fi; done; $(ML_W4_VERIFY_SH); if [ -L "$(ML_RT_SRC_DIR)" ] || [ ! -d "$(ML_RT_SRC_DIR)" ]; then echo "ERROR: consumed source dir missing or symlinked: $(ML_RT_SRC_DIR)" >&2; exit 1; fi; for _f in "$(ML_RT_SRC_DIR)"/*.c "$(ML_RT_SRC_DIR)"/*.h; do [ -e "$$_f" ] || [ -L "$$_f" ] || continue; if [ -L "$$_f" ] || [ ! -f "$$_f" ]; then echo "ERROR: consumed runtime source symlinked or non-regular: $$_f" >&2; exit 1; fi; done
 
 # Emits Hopper sm_90a PTX from Pure-Alien emitters (zero checked-in PTX dumps, zero nvcc).
 $(ML_HSOC_PTX_C): $(ML_HSOC_ALN_SRCS) Makefile | build/alien build/alien-run
@@ -1623,7 +1656,7 @@ define ML_BUILD_FS_LEAF_CMD
 	mkdir -p $(ML_RT_BUILD); \
 	$(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib \
 		$(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln \
-		--src $< --quoted-def $(subst $(ML_SPACE),$(ML_COMMA),$(strip $(1))) --visibility hidden --cache \
+		--src $< --quoted-def $(subst $(ML_SPACE),$(ML_COMMA),$(strip $(1))) --visibility hidden --cache $(2) \
 		$(if $(DARWIN_HOST),--platform macos --minos $(MACOS_MINOS),) \
 		--out $@ --alien build/alien --compiler build/alien-compiler --verifier build/alien-ir-verify; \
 	touch -c -h -- "$@"
@@ -1769,6 +1802,10 @@ $(ML_W7C_ISTFT_LEAVES_O): $(ML_RT_DIR)/kernels/rt_cpu_pr1_istft_leaves.aln $(ML_
 $(ML_W9B_CUDA_KV_LEAVES_O): $(ML_RT_DIR)/kernels/rt_cuda_kv_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,auto)
 
+# Freestanding Typed Alien-S Wave 9A leaves (CPU BF16 planning/sharding/bit-scan, 15 hidden bf16ffi_as_* symbols, standalone).
+$(ML_W9A_CPU_BF16_FFI_LEAVES_O): $(ML_RT_DIR)/kernels/rt_cpu_bf16_ffi_leaves.aln $(ML_FS_LEAF_DEPS)
+	$(call ML_BUILD_FS_LEAF_CMD,auto)
+
 # Freestanding Typed Alien-S Wave W6-Plan leaves (ext/ml/rt_plan.h, 66 hidden globals, --strict-unpriv, 0 UND).
 $(ML_W6_PLAN_PARSE_LEAVES_O): $(ML_RT_DIR)/kernels/rt_plan_leaves_parse.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,xa-w6p-layout-src xa-w6p-prim-src xa-w6p-hdr-src xa-w6p-fused-src xa-w6p-ops-a-src xa-w6p-ops-b-src xa-w6p-ops-c-src)
@@ -1778,6 +1815,16 @@ $(ML_W6_PLAN_VALID_LEAVES_O): $(ML_RT_DIR)/kernels/rt_plan_leaves_valid.aln $(ML
 	$(call ML_BUILD_FS_LEAF_CMD,xa-w6v-layout-src xa-w6v-alias-src xa-w6v-adamw-src xa-w6v-plan-src)
 $(ML_W6_PLAN_EXEC_LEAVES_O): $(ML_RT_DIR)/kernels/rt_plan_leaves_exec.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,xa-w6e-layout-src xa-w6e-exec-src xa-w6e-ops-src xa-w6e-plan-src)
+# Freestanding Typed Alien-S Wave 8A leaves (rt_cublas.h, rt_cublaslt.h, rt_cublaslt_fp8.h, rt_cublaslt_fp4.h).
+$(ML_W8A_CUBLAS_A_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8a_cublas_leaves_a.aln $(ML_FS_LEAF_DEPS)
+	$(call ML_BUILD_FS_LEAF_CMD,xa-w8a-a-layout-src xa-w8a-a-cb-src xa-w8a-a-lease-util-src xa-w8a-a-lease-reap-src xa-w8a-a-lease-claim-src xa-w8a-a-lease-misc-src)
+$(ML_W8A_CUBLAS_B_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8a_cublas_leaves_b.aln $(ML_FS_LEAF_DEPS)
+	$(call ML_BUILD_FS_LEAF_CMD,xa-w8a-b-layout-src xa-w8a-b-heur-a-src xa-w8a-b-heur-b-src xa-w8a-b-heur-c-src xa-w8a-b-fam-src xa-w8a-b-verb-src)
+$(ML_W8A_CUBLAS_C_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8a_cublas_leaves_c.aln $(ML_FS_LEAF_DEPS)
+	$(call ML_BUILD_FS_LEAF_CMD,xa-w8a-c-layout-src xa-w8a-c-fp8-util-src xa-w8a-c-fp8-pool-src xa-w8a-c-fp8-ws-src xa-w8a-c-fp8-desc-a-src xa-w8a-c-fp8-desc-b-src xa-w8a-c-fp4-a-src xa-w8a-c-fp4-b-src)
+# Multi-tensor Muon plan leaves (validation, blob/table sizing, launch list, CPU step; --allow-fp-simd).
+$(ML_W6_PLAN_MULTI_LEAVES_O): $(ML_RT_DIR)/kernels/rt_plan_multi_leaves.aln $(ML_FS_LEAF_DEPS)
+	$(call ML_BUILD_FS_LEAF_CMD,xa-pml-muon-src xa-pml-port-src,--allow-fp-simd)
 
 # Freestanding Typed Alien-S Wave 7-CPU-Fused leaves (ext/ml/rt_cpu_fused_{ops,verbs}.h, 53 hidden globals, --strict-unpriv, 0 UND).
 $(ML_W7_CF_CORE_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w7_cpufused_core_leaves.aln $(ML_FS_LEAF_DEPS)
@@ -1789,7 +1836,7 @@ $(ML_W7_CF_LLAMA_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w7_cpufused_llama_leaves.aln
 $(ML_W7_CF_VERBS_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w7_cpufused_verbs_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,auto)
 
-# Freestanding Typed Alien-S Wave 7-PostPTX-CUDA leaves (rt_cuda_elastic_tbe, rt_cuda_optim, rt_cuda_plan_ops, 70 hidden globals, --strict-unpriv, 0 UND).
+# Freestanding Typed Alien-S Wave 7-PostPTX-CUDA leaves (rt_cuda_elastic_tbe, rt_cuda_optim, rt_cuda_plan_ops, 66 hidden globals, --strict-unpriv, 0 UND).
 $(ML_W7_ETBE_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w7_etbe_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,auto)
 $(ML_W7_OPTIM_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w7_optim_leaves.aln $(ML_FS_LEAF_DEPS)
@@ -1817,24 +1864,61 @@ $(ML_W7_ANN_A_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w7_ann_leaves_a.aln $(ML_FS_LEA
 $(ML_W7_ANN_B_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w7_ann_leaves_b.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,auto)
 
+# Freestanding Typed Alien-S Wave 9C leaves (rt_cuda_{hstu_fast,tbe_fast,recsys,topk_fast}.h, 10 hidden globals).
+$(ML_W9C_CUDA_RECSYS_FAST_LEAVES_O): $(ML_RT_DIR)/kernels/rt_cuda_recsys_fast_leaves.aln $(ML_FS_LEAF_DEPS)
+	$(call ML_BUILD_FS_LEAF_CMD,auto)
+
+# Freestanding Typed Alien-S Wave 8B leaves (rt_cuda_kernels.h / rt_cuda_streams.h / rt_cuda_graph.h, 38 hidden globals, --strict-unpriv, 0 UND).
+$(ML_W8B_A_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8b_cuda_core_leaves_a.aln $(ML_FS_LEAF_DEPS)
+	$(call ML_BUILD_FS_LEAF_CMD,xa-w8b-ck-layout-src xa-w8b-ck-prim-src xa-w8b-ck-hwcaps-src xa-w8b-ck-path-a-src xa-w8b-ck-path-b-src xa-w8b-ck-dir-a-src xa-w8b-ck-dir-b-src xa-w8b-ck-life-src xa-w8b-ck-life-b-src xa-w8b-ck-pool-a-src xa-w8b-ck-pool-b-src xa-w8b-ck-cache-src xa-w8b-ck-kslot-a-src xa-w8b-ck-kslot-b-src xa-w8b-ck-launch-a-src xa-w8b-ck-launch-b-src)
+$(ML_W8B_B_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8b_cuda_core_leaves_b.aln $(ML_FS_LEAF_DEPS)
+	$(call ML_BUILD_FS_LEAF_CMD,xa-w8b-stm-layout-src xa-w8b-stm-prim-src xa-w8b-stm-pool-src xa-w8b-stm-shut-src xa-w8b-stm-coll-src xa-w8b-stm-disp-src)
+$(ML_W8B_C_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8b_cuda_core_leaves_c.aln $(ML_FS_LEAF_DEPS)
+	$(call ML_BUILD_FS_LEAF_CMD,xa-w8b-cg-layout-src xa-w8b-cg-table-src xa-w8b-cg-life-src)
+
+# Freestanding Typed Alien-S Wave 8C distributed-suite leaves (50 hidden globals, --strict-unpriv, 0 UND, 0 relocs).
+$(ML_W8C_DIST_A_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8c_dist_leaves_a.aln $(ML_W3_LEAF_DEPS)
+	$(call ML_BUILD_W3_LEAF_CMD,auto)
+$(ML_W8C_DIST_B_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8c_dist_leaves_b.aln $(ML_W3_LEAF_DEPS)
+	$(call ML_BUILD_W3_LEAF_CMD,auto)
+$(ML_W8C_DIST_C_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8c_dist_leaves_c.aln $(ML_W3_LEAF_DEPS)
+	$(call ML_BUILD_W3_LEAF_CMD,auto)
+# Freestanding Typed Alien-S Wave 9D leaves (rt_dist_fast.h + rt_nccl_opt.h + rt_cuda_grammar.h + rt_cuda_llama3_pp.h).
+$(ML_DIST_LLM_LEAVES_O): $(ML_RT_DIR)/kernels/rt_dist_llm_leaves.aln $(ML_FS_LEAF_DEPS)
+	$(call ML_BUILD_FS_LEAF_CMD,auto)
+
+# Freestanding Typed Alien-S Wave 8F leaves (Shampoo/SwishLN/Skinny-GEMM/Pretrain/AWQ-GPTQ, 42 hidden globals).
+$(ML_W8F_A_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8f_shampoo_pretrain_leaves_a.aln $(ML_FS_LEAF_DEPS)
+	$(call ML_BUILD_FS_LEAF_CMD,auto)
+$(ML_W8F_B_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8f_shampoo_pretrain_leaves_b.aln $(ML_FS_LEAF_DEPS)
+	$(call ML_BUILD_FS_LEAF_CMD,auto)
+$(ML_W8F_C_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8f_shampoo_pretrain_leaves_c.aln $(ML_FS_LEAF_DEPS)
+	$(call ML_BUILD_FS_LEAF_CMD,auto)
+
 ml-w2-leaves: $(ML_W2_LEAVES_OBJS)
 ml-w3-leaves: $(ML_W3_LEAVES_OBJS)
 ml-w4-leaves: $(ML_W4_LEAVES_OBJS)
-.PHONY: ml-w7c-leaves ml-w9b-leaves ml-w6-plan-leaves ml-w7-cpufused-leaves ml-w7-cuda-ops-leaves ml-w7-rt-leaves ml-w7-tbe-ann-leaves
+.PHONY: ml-w7c-leaves ml-w9b-leaves ml-w9a-leaves ml-w6-plan-leaves ml-w7-cpufused-leaves ml-w7-cuda-ops-leaves ml-w7-rt-leaves ml-w7-tbe-ann-leaves ml-w9c-leaves ml-w8b-cuda-core-leaves ml-w8a-cublas-leaves ml-w8c-dist-leaves ml-dist-llm-leaves ml-w8f-leaves
 ml-w7c-leaves: $(ML_W7C_LEAVES_OBJS)
 ml-w9b-leaves: $(ML_W9B_LEAVES_OBJS)
+ml-w9a-leaves: $(ML_W9A_LEAVES_OBJS)
 ml-w6-plan-leaves: $(ML_W6_PLAN_LEAVES_OBJS)
 ml-w7-cpufused-leaves: $(ML_W7_CPUFUSED_LEAVES_OBJS)
 ml-w7-cuda-ops-leaves: $(ML_W7_CUDA_OPS_LEAVES_OBJS)
 ml-w7-rt-leaves: $(ML_W7_RT_LEAVES_OBJS)
 ml-w7-tbe-ann-leaves: $(ML_W7_TBE_ANN_LEAVES_OBJS)
+ml-w9c-leaves: $(ML_W9C_LEAVES_OBJS)
+ml-w8b-cuda-core-leaves: $(ML_W8B_CUDA_CORE_LEAVES_OBJS)
+ml-w8a-cublas-leaves: $(ML_W8A_CUBLAS_LEAVES_OBJS)
+ml-w8c-dist-leaves: $(ML_W8C_DIST_LEAVES_OBJS) $(ML_DIST_LLM_LEAVES_OBJS)
+ml-w8f-leaves: $(ML_W8F_SHAMPOO_PRETRAIN_LEAVES_OBJS)
 
-# Content-verified Wave 4D + 4E + 7A + 7C + 9B + W6-Plan + W7-CPU-Fused + W7-PostPTX-CUDA + W7-RT + W7-TBE-ANN + RecSys leaf .o integrity (rebuilds tampered .o even with restored mtime or changed MACOS_MINOS).
+# Content-verified Wave 4D + 4E + 7A + 7C + 9B + 9A + W6-Plan + W7-CPU-Fused + W7-PostPTX-CUDA + W7-RT + W7-TBE-ANN + W9C + W8B + W8A + W8C-Dist + W9D + W8F + RecSys leaf .o integrity (rebuilds tampered .o even with restored mtime or changed MACOS_MINOS).
 .PHONY: ml-w4-leaf-force
 ml-w4-leaf-force:
 
-ML_W4_LEAF_STALE := $(if $(wildcard $(ML_W4_LEAVES_OBJS) $(ML_W7A_LEAVES_OBJS) $(ML_W7C_LEAVES_OBJS) $(ML_W9B_LEAVES_OBJS) $(ML_W6_PLAN_LEAVES_OBJS) $(ML_W7_CPUFUSED_LEAVES_OBJS) $(ML_W7_CUDA_OPS_LEAVES_OBJS) $(ML_W7_RT_LEAVES_OBJS) $(ML_W7_TBE_ANN_LEAVES_OBJS) $(ML_RT_BUILD)/rt_recsys_e2e_leaves.o),$(strip $(shell \
-	for o in $(ML_W4_LEAVES_OBJS) $(ML_W7A_LEAVES_OBJS) $(ML_W7C_LEAVES_OBJS) $(ML_W9B_LEAVES_OBJS) $(ML_W6_PLAN_LEAVES_OBJS) $(ML_W7_CPUFUSED_LEAVES_OBJS) $(ML_W7_CUDA_OPS_LEAVES_OBJS) $(ML_W7_RT_LEAVES_OBJS) $(ML_W7_TBE_ANN_LEAVES_OBJS) $(ML_RT_BUILD)/rt_recsys_e2e_leaves.o; do \
+ML_W4_LEAF_STALE := $(if $(wildcard $(ML_W4_LEAVES_OBJS) $(ML_W7A_LEAVES_OBJS) $(ML_W7C_LEAVES_OBJS) $(ML_W9B_LEAVES_OBJS) $(ML_W9A_LEAVES_OBJS) $(ML_W6_PLAN_LEAVES_OBJS) $(ML_W7_CPUFUSED_LEAVES_OBJS) $(ML_W7_CUDA_OPS_LEAVES_OBJS) $(ML_W7_RT_LEAVES_OBJS) $(ML_W7_TBE_ANN_LEAVES_OBJS) $(ML_W9C_LEAVES_OBJS) $(ML_W8B_CUDA_CORE_LEAVES_OBJS) $(ML_W8A_CUBLAS_LEAVES_OBJS) $(ML_W8C_DIST_LEAVES_OBJS) $(ML_DIST_LLM_LEAVES_OBJS) $(ML_W8F_SHAMPOO_PRETRAIN_LEAVES_OBJS) $(ML_RT_BUILD)/rt_recsys_e2e_leaves.o),$(strip $(shell \
+	for o in $(ML_W4_LEAVES_OBJS) $(ML_W7A_LEAVES_OBJS) $(ML_W7C_LEAVES_OBJS) $(ML_W9B_LEAVES_OBJS) $(ML_W9A_LEAVES_OBJS) $(ML_W6_PLAN_LEAVES_OBJS) $(ML_W7_CPUFUSED_LEAVES_OBJS) $(ML_W7_CUDA_OPS_LEAVES_OBJS) $(ML_W7_RT_LEAVES_OBJS) $(ML_W7_TBE_ANN_LEAVES_OBJS) $(ML_W9C_LEAVES_OBJS) $(ML_W8B_CUDA_CORE_LEAVES_OBJS) $(ML_W8A_CUBLAS_LEAVES_OBJS) $(ML_W8C_DIST_LEAVES_OBJS) $(ML_DIST_LLM_LEAVES_OBJS) $(ML_W8F_SHAMPOO_PRETRAIN_LEAVES_OBJS) $(ML_RT_BUILD)/rt_recsys_e2e_leaves.o; do \
 		[ -e "$$o" ] || [ -L "$$o" ] || continue; \
 		d="$$(dirname "$$o")"; bad=0; while [ "$$d" != "." ] && [ "$$d" != "/" ]; do [ -L "$$d" ] && { bad=1; break; }; d="$$(dirname "$$d")"; done; \
 		if [ "$$bad" -eq 1 ]; then printf '%s ' "$$o"; continue; fi; \
@@ -1858,10 +1942,12 @@ $(ML_W7A_PQA_LEAVES_O): $(if $(filter $(ML_W7A_PQA_LEAVES_O),$(ML_W4_LEAF_STALE)
 $(ML_W7C_PR1_LEAVES_O): $(if $(filter $(ML_W7C_PR1_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
 $(ML_W7C_ISTFT_LEAVES_O): $(if $(filter $(ML_W7C_ISTFT_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
 $(ML_W9B_CUDA_KV_LEAVES_O): $(if $(filter $(ML_W9B_CUDA_KV_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
+$(ML_W9A_CPU_BF16_FFI_LEAVES_O): $(if $(filter $(ML_W9A_CPU_BF16_FFI_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
 $(ML_W6_PLAN_PARSE_LEAVES_O): $(if $(filter $(ML_W6_PLAN_PARSE_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
 $(ML_W6_PLAN_GRAPH_LEAVES_O): $(if $(filter $(ML_W6_PLAN_GRAPH_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
 $(ML_W6_PLAN_VALID_LEAVES_O): $(if $(filter $(ML_W6_PLAN_VALID_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
 $(ML_W6_PLAN_EXEC_LEAVES_O): $(if $(filter $(ML_W6_PLAN_EXEC_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
+$(ML_W6_PLAN_MULTI_LEAVES_O): $(if $(filter $(ML_W6_PLAN_MULTI_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
 $(ML_W7_CF_CORE_LEAVES_O): $(if $(filter $(ML_W7_CF_CORE_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
 $(ML_W7_CF_WPACK_LEAVES_O): $(if $(filter $(ML_W7_CF_WPACK_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
 $(ML_W7_CF_LLAMA_LEAVES_O): $(if $(filter $(ML_W7_CF_LLAMA_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
@@ -1877,6 +1963,20 @@ $(ML_W7_TBE_A_LEAVES_O): $(if $(filter $(ML_W7_TBE_A_LEAVES_O),$(ML_W4_LEAF_STAL
 $(ML_W7_TBE_B_LEAVES_O): $(if $(filter $(ML_W7_TBE_B_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
 $(ML_W7_ANN_A_LEAVES_O): $(if $(filter $(ML_W7_ANN_A_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
 $(ML_W7_ANN_B_LEAVES_O): $(if $(filter $(ML_W7_ANN_B_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
+$(ML_W9C_CUDA_RECSYS_FAST_LEAVES_O): $(if $(filter $(ML_W9C_CUDA_RECSYS_FAST_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
+$(ML_W8B_A_LEAVES_O): $(if $(filter $(ML_W8B_A_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
+$(ML_W8B_B_LEAVES_O): $(if $(filter $(ML_W8B_B_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
+$(ML_W8B_C_LEAVES_O): $(if $(filter $(ML_W8B_C_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
+$(ML_W8A_CUBLAS_A_LEAVES_O): $(if $(filter $(ML_W8A_CUBLAS_A_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
+$(ML_W8A_CUBLAS_B_LEAVES_O): $(if $(filter $(ML_W8A_CUBLAS_B_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
+$(ML_W8A_CUBLAS_C_LEAVES_O): $(if $(filter $(ML_W8A_CUBLAS_C_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
+$(ML_W8C_DIST_A_LEAVES_O): $(if $(filter $(ML_W8C_DIST_A_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
+$(ML_W8C_DIST_B_LEAVES_O): $(if $(filter $(ML_W8C_DIST_B_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
+$(ML_W8C_DIST_C_LEAVES_O): $(if $(filter $(ML_W8C_DIST_C_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
+$(ML_DIST_LLM_LEAVES_O): $(if $(filter $(ML_DIST_LLM_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
+$(ML_W8F_A_LEAVES_O): $(if $(filter $(ML_W8F_A_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
+$(ML_W8F_B_LEAVES_O): $(if $(filter $(ML_W8F_B_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
+$(ML_W8F_C_LEAVES_O): $(if $(filter $(ML_W8F_C_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
 $(ML_RT_BUILD)/rt_recsys_e2e_leaves.o: $(if $(filter $(ML_RT_BUILD)/rt_recsys_e2e_leaves.o,$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
 endif
 
@@ -1899,23 +1999,23 @@ $(ML_W7A_PQW_LEAVES_O): $(ML_RT_DIR)/kernels/rt_parquet_wire_leaves.aln $(ML_W3_
 $(ML_W7A_PQA_LEAVES_O): $(ML_RT_DIR)/kernels/rt_parquet_arrow_leaves.aln $(ML_W3_LEAF_DEPS)
 	$(call ML_BUILD_W3_LEAF_CMD,xa-pqa-layout-src xa-pqa-fb-a-src xa-pqa-fb-b-src xa-pqa-fb-c-src xa-pqa-views-a-src xa-pqa-views-b-src xa-pqa-hash-src xa-pqa-proj-a-src xa-pqa-proj-b-src)
 
-$(ML_RT_BUILD)/alien-ml-rt: $(ML_RT_DIR)/alien_ml_rt.c $(ML_VULKAN_SRCS) $(ML_HOPPER_SOC_SRCS) $(ML_HSOC_LEAVES_O) $(ML_HSOC_PTX_DEP) $(ML_GEN_PTX_DEP) $(ML_GEN_SPIRV_DEP) $(ML_GEN_MSL_DEP) $(ML_W2_LEAVES_OBJS) $(ML_W3_LEAVES_OBJS) $(ML_W4_LEAVES_OBJS) $(ML_W7A_LEAVES_OBJS) $(ML_W7C_LEAVES_OBJS) $(ML_W9B_LEAVES_OBJS) $(ML_W6_PLAN_LEAVES_OBJS) $(ML_W7_CPUFUSED_LEAVES_OBJS) $(ML_W7_CUDA_OPS_LEAVES_OBJS) $(ML_W7_RT_LEAVES_OBJS) $(ML_W7_TBE_ANN_LEAVES_OBJS) $(ML_RT_HEADERS) $(ML_RT_METAL) $(ML_RT_PACK_DEP) $(ML_RT_PACK_MODE) Makefile
+$(ML_RT_BUILD)/alien-ml-rt: $(ML_RT_DIR)/alien_ml_rt.c $(ML_VULKAN_SRCS) $(ML_HOPPER_SOC_SRCS) $(ML_HSOC_LEAVES_O) $(ML_HSOC_PTX_DEP) $(ML_GEN_PTX_DEP) $(ML_GEN_SPIRV_DEP) $(ML_GEN_MSL_DEP) $(ML_W2_LEAVES_OBJS) $(ML_W3_LEAVES_OBJS) $(ML_W4_LEAVES_OBJS) $(ML_W7A_LEAVES_OBJS) $(ML_W7C_LEAVES_OBJS) $(ML_W9B_LEAVES_OBJS) $(ML_W9A_LEAVES_OBJS) $(ML_W6_PLAN_LEAVES_OBJS) $(ML_W7_CPUFUSED_LEAVES_OBJS) $(ML_W7_CUDA_OPS_LEAVES_OBJS) $(ML_W7_RT_LEAVES_OBJS) $(ML_W7_TBE_ANN_LEAVES_OBJS) $(ML_W9C_LEAVES_OBJS) $(ML_W8B_CUDA_CORE_LEAVES_OBJS) $(ML_W8A_CUBLAS_LEAVES_OBJS) $(ML_W8C_DIST_LEAVES_OBJS) $(ML_DIST_LLM_LEAVES_OBJS) $(ML_W8F_SHAMPOO_PRETRAIN_LEAVES_OBJS) $(ML_RT_HEADERS) $(ML_RT_METAL) $(ML_RT_PACK_DEP) $(ML_RT_PACK_MODE) Makefile
 	mkdir -p $(ML_RT_BUILD)
 	rm -f $(ML_RT_BUILD)/.rt_src.sha256
 	@set -eu; $(ML_CHECK_CONSUMED_SRCS_SH)
-	$(CC) $(ML_RT_FLAGS) -I$(ML_RT_BUILD) $(ML_RT_PACK_INC) $(ML_RT_SRC_DIR)/alien_ml_rt.c $(ML_RT_VULKAN_BUILD_SRCS) $(ML_RT_HOPPER_SOC_BUILD_SRCS) $(ML_RT_METAL) $(ML_GEN_SPIRV_OBJ) $(ML_RT_PACK_OBJ) $(ML_HSOC_LEAVES_O) $(ML_W2_RT_OBJS) $(ML_W3_LEAVES_OBJS) $(ML_W4_LEAVES_OBJS) $(ML_W7A_LEAVES_OBJS) $(ML_W7C_LEAVES_OBJS) $(ML_W9B_LEAVES_OBJS) $(ML_W6_PLAN_LEAVES_OBJS) $(ML_W7_CPUFUSED_LEAVES_OBJS) $(ML_W7_CUDA_OPS_LEAVES_OBJS) $(ML_W7_RT_LEAVES_OBJS) $(ML_W7_TBE_ANN_LEAVES_OBJS) -o $@ $(ML_RT_LIBS)
+	$(CC) $(ML_RT_FLAGS) -I$(ML_RT_BUILD) $(ML_RT_PACK_INC) $(ML_RT_SRC_DIR)/alien_ml_rt.c $(ML_RT_VULKAN_BUILD_SRCS) $(ML_RT_HOPPER_SOC_BUILD_SRCS) $(ML_RT_METAL) $(ML_GEN_SPIRV_OBJ) $(ML_RT_PACK_OBJ) $(ML_HSOC_LEAVES_O) $(ML_W2_RT_OBJS) $(ML_W3_LEAVES_OBJS) $(ML_W4_LEAVES_OBJS) $(ML_W7A_LEAVES_OBJS) $(ML_W7C_LEAVES_OBJS) $(ML_W9B_LEAVES_OBJS) $(ML_W9A_LEAVES_OBJS) $(ML_W6_PLAN_LEAVES_OBJS) $(ML_W7_CPUFUSED_LEAVES_OBJS) $(ML_W7_CUDA_OPS_LEAVES_OBJS) $(ML_W7_RT_LEAVES_OBJS) $(ML_W7_TBE_ANN_LEAVES_OBJS) $(ML_W9C_LEAVES_OBJS) $(ML_W8B_CUDA_CORE_LEAVES_OBJS) $(ML_W8A_CUBLAS_LEAVES_OBJS) $(ML_W8C_DIST_LEAVES_OBJS) $(ML_DIST_LLM_LEAVES_OBJS) $(ML_W8F_SHAMPOO_PRETRAIN_RT_OBJS) -o $@ $(ML_RT_LIBS)
 
-$(ML_RT_BUILD)/libalien_ml_rt.so: $(ML_RT_DIR)/alien_ml_rt_lib.c $(ML_RT_DIR)/alien_ml_dlpack.c $(ML_RT_DIR)/alien_ml_rt.c $(ML_RT_DIR)/rt_dw_stream.c $(ML_DLPACK_LEAVES_O) $(ML_DW_LEAVES_O) $(ML_VULKAN_SRCS) $(ML_HOPPER_SOC_SRCS) $(ML_HSOC_LEAVES_O) $(ML_HSOC_PTX_DEP) $(ML_GEN_PTX_DEP) $(ML_GEN_SPIRV_DEP) $(ML_GEN_MSL_DEP) $(ML_W2_LEAVES_OBJS) $(ML_W3_LEAVES_OBJS) $(ML_W4_LEAVES_OBJS) $(ML_W7A_LEAVES_OBJS) $(ML_W7C_LEAVES_OBJS) $(ML_W9B_LEAVES_OBJS) $(ML_W6_PLAN_LEAVES_OBJS) $(ML_W7_CPUFUSED_LEAVES_OBJS) $(ML_W7_CUDA_OPS_LEAVES_OBJS) $(ML_W7_RT_LEAVES_OBJS) $(ML_W7_TBE_ANN_LEAVES_OBJS) $(ML_RT_HEADERS) $(ML_RT_METAL) $(ML_RT_PACK_DEP) $(ML_RT_PACK_MODE) Makefile
+$(ML_RT_BUILD)/libalien_ml_rt.so: $(ML_RT_DIR)/alien_ml_rt_lib.c $(ML_RT_DIR)/alien_ml_dlpack.c $(ML_RT_DIR)/alien_ml_rt.c $(ML_RT_DIR)/rt_dw_stream.c $(ML_DLPACK_LEAVES_O) $(ML_DW_LEAVES_O) $(ML_VULKAN_SRCS) $(ML_HOPPER_SOC_SRCS) $(ML_HSOC_LEAVES_O) $(ML_HSOC_PTX_DEP) $(ML_GEN_PTX_DEP) $(ML_GEN_SPIRV_DEP) $(ML_GEN_MSL_DEP) $(ML_W2_LEAVES_OBJS) $(ML_W3_LEAVES_OBJS) $(ML_W4_LEAVES_OBJS) $(ML_W7A_LEAVES_OBJS) $(ML_W7C_LEAVES_OBJS) $(ML_W9B_LEAVES_OBJS) $(ML_W9A_LEAVES_OBJS) $(ML_W6_PLAN_LEAVES_OBJS) $(ML_W7_CPUFUSED_LEAVES_OBJS) $(ML_W7_CUDA_OPS_LEAVES_OBJS) $(ML_W7_RT_LEAVES_OBJS) $(ML_W7_TBE_ANN_LEAVES_OBJS) $(ML_W9C_LEAVES_OBJS) $(ML_W8B_CUDA_CORE_LEAVES_OBJS) $(ML_W8A_CUBLAS_LEAVES_OBJS) $(ML_W8C_DIST_LEAVES_OBJS) $(ML_DIST_LLM_LEAVES_OBJS) $(ML_W8F_SHAMPOO_PRETRAIN_LEAVES_OBJS) $(ML_RT_HEADERS) $(ML_RT_METAL) $(ML_RT_PACK_DEP) $(ML_RT_PACK_MODE) Makefile
 	mkdir -p $(ML_RT_BUILD)
 	@set -eu; $(ML_CHECK_CONSUMED_SRCS_SH); \
 	for _o in $(ML_DLPACK_LEAVES_O) $(ML_DW_LEAVES_O); do if [ -L "$$_o" ] || [ ! -f "$$_o" ]; then echo "ERROR: consumed leaf object symlinked or missing: $$_o" >&2; exit 1; fi; done; \
 	if [ -L "$@" ] || [ -d "$@" ]; then echo "ERROR: symlinked or directory target refused: $@" >&2; exit 1; fi; \
 	tmp_dir=$$(mktemp -d "$(ML_RT_BUILD)/.ml-rt-lib.XXXXXX"); trap 'rm -rf -- "$$tmp_dir"' EXIT; \
 	so_tmp="$$tmp_dir/libalien_ml_rt.so"; \
-	leaf_objs="$(strip $(ML_DLPACK_LEAVES_O) $(ML_DW_LEAVES_O) $(ML_HSOC_LEAVES_O) $(ML_GEN_SPIRV_OBJ) $(ML_RT_PACK_OBJ) $(ML_W2_LEAVES_OBJS) $(ML_W3_LEAVES_OBJS) $(ML_W4_LEAVES_OBJS) $(ML_W7A_LEAVES_OBJS) $(ML_W7C_LEAVES_OBJS) $(ML_W9B_LEAVES_OBJS) $(ML_W6_PLAN_LEAVES_OBJS) $(ML_W7_CPUFUSED_LEAVES_OBJS) $(ML_W7_CUDA_OPS_LEAVES_OBJS) $(ML_W7_RT_LEAVES_OBJS) $(ML_W7_TBE_ANN_LEAVES_OBJS))"; \
+	leaf_objs="$(strip $(ML_DLPACK_LEAVES_O) $(ML_DW_LEAVES_O) $(ML_HSOC_LEAVES_O) $(ML_GEN_SPIRV_OBJ) $(ML_RT_PACK_OBJ) $(ML_W2_LEAVES_OBJS) $(ML_W3_LEAVES_OBJS) $(ML_W4_LEAVES_OBJS) $(ML_W7A_LEAVES_OBJS) $(ML_W7C_LEAVES_OBJS) $(ML_W9B_LEAVES_OBJS) $(ML_W9A_LEAVES_OBJS) $(ML_W6_PLAN_LEAVES_OBJS) $(ML_W7_CPUFUSED_LEAVES_OBJS) $(ML_W7_CUDA_OPS_LEAVES_OBJS) $(ML_W7_RT_LEAVES_OBJS) $(ML_W7_TBE_ANN_LEAVES_OBJS) $(ML_W9C_LEAVES_OBJS) $(ML_W8B_CUDA_CORE_LEAVES_OBJS) $(ML_W8A_CUBLAS_LEAVES_OBJS) $(ML_W8C_DIST_LEAVES_OBJS) $(ML_DIST_LLM_LEAVES_OBJS) $(ML_W8F_SHAMPOO_PRETRAIN_LEAVES_OBJS))"; \
 	if [ -n "$$leaf_objs" ]; then \
 		if [ "$(DARWIN_HOST)" != "" ]; then \
-			$(CC) $(ML_RT_FLAGS) -I$(ML_RT_BUILD) $(ML_RT_PACK_INC) -fPIC $(ML_RT_SHARED) -fvisibility=hidden $(ML_RT_SRC_DIR)/alien_ml_rt_lib.c $(ML_RT_VULKAN_BUILD_SRCS) $(ML_RT_HOPPER_SOC_BUILD_SRCS) $(ML_RT_METAL) $$leaf_objs -Wl,-unexported_symbol,_dlp_as_* -Wl,-unexported_symbol,_dw_fs_* -Wl,-unexported_symbol,_hsoc_fs_* -Wl,-unexported_symbol,_ptxz_* -Wl,-unexported_symbol,_spv_as_* -Wl,-unexported_symbol,_gemm_* -Wl,-unexported_symbol,_gm_* -Wl,-unexported_symbol,_neon_* -Wl,-unexported_symbol,_nn_* -Wl,-unexported_symbol,_qd_* -Wl,-unexported_symbol,_qdl_* -Wl,-unexported_symbol,_pg_* -Wl,-unexported_symbol,_dw_* -Wl,-unexported_symbol,_fp8_* -Wl,-unexported_symbol,_ckpt_* -Wl,-unexported_symbol,_rse_* -Wl,-unexported_symbol,_ck_* -Wl,-unexported_symbol,_xf_* -Wl,-unexported_symbol,_w2gf_* -Wl,-unexported_symbol,_w2gm_* -Wl,-unexported_symbol,_w2gp_* -Wl,-unexported_symbol,_w2ga_* -Wl,-unexported_symbol,_vd_as_* -Wl,-unexported_symbol,_jag_as_* -Wl,-unexported_symbol,_dn_as_* -Wl,-unexported_symbol,_nv_as_* -Wl,-unexported_symbol,_tts_as_* -Wl,-unexported_symbol,_flx_as_* -Wl,-unexported_symbol,_vit_as_* -Wl,-unexported_symbol,_qs_as_* -Wl,-unexported_symbol,_cmn_as_* -Wl,-unexported_symbol,_dist_as_* -Wl,-unexported_symbol,_dma_as_* -Wl,-unexported_symbol,_dg_as_* -Wl,-unexported_symbol,_w5a_cp_* -Wl,-unexported_symbol,_w5a_ld_* -Wl,-unexported_symbol,_w5a_md_* $(ML_W3_DARWIN_HIDE) -Wl,-unexported_symbol,_w4a_* -Wl,-unexported_symbol,_w4b_* -Wl,-unexported_symbol,_w4c_* -Wl,-unexported_symbol,_w4d_* -Wl,-unexported_symbol,_w4e_* -Wl,-unexported_symbol,_de_as_* -Wl,-unexported_symbol,_pq_as_* -Wl,-unexported_symbol,_pqa_as_* -Wl,-unexported_symbol,_pr1_as_* -Wl,-unexported_symbol,_kv_as_* -Wl,-unexported_symbol,_w6p_* -Wl,-unexported_symbol,_w6g_* -Wl,-unexported_symbol,_w6v_* -Wl,-unexported_symbol,_w6e_* -Wl,-unexported_symbol,_w7cf_* -Wl,-unexported_symbol,_w7_* -Wl,-unexported_symbol,_w7rt_* -Wl,-unexported_symbol,_w7_tbe_* -Wl,-unexported_symbol,_w7_ann_* -o "$$so_tmp" $(ML_RT_LIBS); \
+			$(CC) $(ML_RT_FLAGS) -I$(ML_RT_BUILD) $(ML_RT_PACK_INC) -fPIC $(ML_RT_SHARED) -fvisibility=hidden $(ML_RT_SRC_DIR)/alien_ml_rt_lib.c $(ML_RT_VULKAN_BUILD_SRCS) $(ML_RT_HOPPER_SOC_BUILD_SRCS) $(ML_RT_METAL) $$leaf_objs -Wl,-unexported_symbol,_dlp_as_* -Wl,-unexported_symbol,_dw_fs_* -Wl,-unexported_symbol,_hsoc_fs_* -Wl,-unexported_symbol,_ptxz_* -Wl,-unexported_symbol,_spv_as_* -Wl,-unexported_symbol,_gemm_* -Wl,-unexported_symbol,_gm_* -Wl,-unexported_symbol,_neon_* -Wl,-unexported_symbol,_nn_* -Wl,-unexported_symbol,_qd_* -Wl,-unexported_symbol,_qdl_* -Wl,-unexported_symbol,_pg_* -Wl,-unexported_symbol,_dw_* -Wl,-unexported_symbol,_fp8_* -Wl,-unexported_symbol,_ckpt_* -Wl,-unexported_symbol,_rse_* -Wl,-unexported_symbol,_ck_* -Wl,-unexported_symbol,_xf_* -Wl,-unexported_symbol,_w2gf_* -Wl,-unexported_symbol,_w2gm_* -Wl,-unexported_symbol,_w2gp_* -Wl,-unexported_symbol,_w2ga_* -Wl,-unexported_symbol,_vd_as_* -Wl,-unexported_symbol,_jag_as_* -Wl,-unexported_symbol,_dn_as_* -Wl,-unexported_symbol,_nv_as_* -Wl,-unexported_symbol,_tts_as_* -Wl,-unexported_symbol,_flx_as_* -Wl,-unexported_symbol,_vit_as_* -Wl,-unexported_symbol,_qs_as_* -Wl,-unexported_symbol,_cmn_as_* -Wl,-unexported_symbol,_dist_as_* -Wl,-unexported_symbol,_dma_as_* -Wl,-unexported_symbol,_dg_as_* -Wl,-unexported_symbol,_w5a_cp_* -Wl,-unexported_symbol,_w5a_ld_* -Wl,-unexported_symbol,_w5a_md_* $(ML_W3_DARWIN_HIDE) -Wl,-unexported_symbol,_w4a_* -Wl,-unexported_symbol,_w4b_* -Wl,-unexported_symbol,_w4c_* -Wl,-unexported_symbol,_w4d_* -Wl,-unexported_symbol,_w4e_* -Wl,-unexported_symbol,_de_as_* -Wl,-unexported_symbol,_pq_as_* -Wl,-unexported_symbol,_pqa_as_* -Wl,-unexported_symbol,_pr1_as_* -Wl,-unexported_symbol,_kv_as_* -Wl,-unexported_symbol,_bf16ffi_as_* -Wl,-unexported_symbol,_w6p_* -Wl,-unexported_symbol,_w6g_* -Wl,-unexported_symbol,_w6v_* -Wl,-unexported_symbol,_w6e_* -Wl,-unexported_symbol,_w7cf_* -Wl,-unexported_symbol,_w7_* -Wl,-unexported_symbol,_w7rt_* -Wl,-unexported_symbol,_w7_tbe_* -Wl,-unexported_symbol,_w7_ann_* -Wl,-unexported_symbol,_rcf_as_* -Wl,-unexported_symbol,_w8b_* -Wl,-unexported_symbol,_w8a_* -Wl,-unexported_symbol,_w8c_* -Wl,-unexported_symbol,_dllm_as_* -Wl,-unexported_symbol,_w8f_* -o "$$so_tmp" $(ML_RT_LIBS); \
 		else \
 			leaf_a="$$tmp_dir/libml_fs_leaves.a"; \
 			ar rcs "$$leaf_a" $$leaf_objs; \
@@ -3416,6 +3516,28 @@ verify-pcap-checked: build/alien-compiler build/alien build/alien-lean build/ali
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/pcap_checked/PcapCheckedProof.lean; \
 	./bench/verify/pcap_checked/test-pcap-mutants.aln --lean "$$LEAN_BIN" --jobs $(PCAP_MUTANT_JOBS) --fuzz-iters 500000
 
+# Checked Ethernet II / 802.1Q VLAN / IPv4 / IPv6 / TCP / UDP / ICMPv4 / ICMPv6 anti-CVE codec Lean 4.36.0 files (51-root mechanical alien-lean --typed extraction + network packet proofs; referenced by verify-net-pkt-checked).
+NET_PKT_CHECKED_LEAN_FILES := bench/verify/net_pkt_checked/NetPktCheckedExtracted.lean bench/verify/net_pkt_checked/NetPktCheckedProof.lean
+
+# Verify lib/net_pkt_checked Lean 4.36.0 proofs (zero-drift 51-root extraction + universal flags/meta/RFC-1071-checksum/Ethernet/VLAN/IPv4/IPv6/RH0/fragment/order/TCP/UDP/ICMP/NoNext/payload-bounds/encoder-roundtrip theorems + 3 concrete witnesses + 100 real-production mutants + 500K fuzz).
+NET_PKT_MUTANT_JOBS ?= 16
+verify-net-pkt-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	LEAN_BIN="$${LEAN_BIN:-}"; \
+	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
+		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
+	fi; \
+	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
+	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-net-pkt-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
+	for req in $(NET_PKT_CHECKED_LEAN_FILES) bench/verify/net_pkt_checked/net_pkt_roots.txt bench/verify/net_pkt_checked/check-net-pkt-extraction.aln bench/verify/net_pkt_checked/test-net-pkt-mutants.aln; do \
+		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
+	done; \
+	./bench/verify/net_pkt_checked/check-net-pkt-extraction.aln --check; \
+	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/net_pkt_checked/NetPktCheckedExtracted.lean; \
+	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/net_pkt_checked/NetPktCheckedProof.lean; \
+	./bench/verify/net_pkt_checked/test-net-pkt-mutants.aln --lean "$$LEAN_BIN" --jobs $(NET_PKT_MUTANT_JOBS) --fuzz-iters 500000
+
 # Alien TV Stage-3 x86-64 subset semantics & packed ELF64 Lean 4.36.0 files (referenced by verify-tv-x86 and check-test-hygiene).
 TV_X86_LEAN_FILES := bench/verify/tv/x86/X64Syntax.lean bench/verify/tv/x86/X64Decode.lean \
 	bench/verify/tv/x86/X64Encode.lean bench/verify/tv/x86/X64Sem.lean \
@@ -3640,11 +3762,11 @@ verify-domains: build/alien-compiler build/alien build/alien-verify build/alien-
 	./build/alien-run --lib-dir lib tests/browser/verify_browser_proofs.aln --require-lean --extracted-only --lean "$$LEAN_BIN"; \
 	printf '%s\n' $(VERIFY_DOMAIN_FILES) | LEAN_BIN="$$LEAN_BIN" xargs -d '\n' -P "$(VERIFY_JOBS)" -I{} sh -c 'echo "[verify-domains] $$1"; ./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file "$$1" || { echo "ERROR: proof gate rejected $$1" >&2; exit 255; }' _ {}
 
-OS_TYPED_EXTRACT_LEAN_FILES := bench/verify/os/typed_extract/OsRefKernelTypedExtracted.lean bench/verify/os/typed_extract/OsRefKernelTypedProofs.lean bench/verify/os/typed_extract/OsSpecTypedExtracted.lean bench/verify/os/typed_extract/OsSpecTypedProofs.lean bench/verify/os/typed_extract/OsFsFlashJournalTypedExtracted.lean bench/verify/os/typed_extract/OsFsFlashJournalTypedProofs.lean
+OS_TYPED_EXTRACT_LEAN_FILES := bench/verify/os/typed_extract/OsRefKernelTypedExtracted.lean bench/verify/os/typed_extract/OsRefKernelTypedProofs.lean bench/verify/os/typed_extract/OsSpecTypedExtracted.lean bench/verify/os/typed_extract/OsSpecTypedProofs.lean bench/verify/os/typed_extract/OsIpcCapTypedExtracted.lean bench/verify/os/typed_extract/OsIpcCapTypedProofs.lean bench/verify/os/typed_extract/OsFsFlashJournalTypedExtracted.lean bench/verify/os/typed_extract/OsFsFlashJournalTypedProofs.lean bench/verify/os/typed_extract/OsFsWireTypedExtracted.lean bench/verify/os/typed_extract/OsFsWireTypedProofs.lean bench/verify/os/typed_extract/OsBootKeystoreTypedExtracted.lean bench/verify/os/typed_extract/OsBootKeystoreTypedProofs.lean bench/verify/os/typed_extract/OsNetHardeningTypedExtracted.lean bench/verify/os/typed_extract/OsNetHardeningTypedProofs.lean
 
 # Verify the AlienOS Layer-0 microkernel Lean 4 formal proofs in bench/verify/os/ (Init-only, 0 sorry,
 # 0 custom axioms, 100% #print axioms audited), the pure-Alien --verify extraction of os_spec_extract.aln,
-# and the --typed extracted OsRefKernelTyped / OsSpecTyped refinement proof suites in parallel.
+# and the --typed extracted OsRefKernelTyped / OsSpecTyped / OsIpcCapTyped refinement proof suites in parallel.
 # FAILS, exit 1, if lean is missing from PATH.
 verify-os: build/alien-compiler build/alien build/alien-lean build/alien-verify build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
@@ -3652,10 +3774,10 @@ verify-os: build/alien-compiler build/alien build/alien-lean build/alien-verify 
 	build/alien-run --lib-dir lib tests/run_os_formal_test.aln --require-lean; \
 	build/alien-run --lib-dir lib bench/verify/os/typed_extract/run_os_typed_verify.aln --only os --jobs "$(VERIFY_JOBS)"
 
-# Verify all 3 AlienOS --typed extracted Lean 4 proof suites in parallel (OsRefKernelTyped, OsSpecTyped,
-# OsFsFlashJournalTyped: 0-drift re-extraction from lib/os_sys.aln, lib/os_vfs.aln,
-# bench/verify/os/os_spec_extract.aln, and lib/os_hal_flash_ej.aln; pinned Lean 4.36.0;
-# Init-only lean -DwarningAsError=true; 100% #print axioms audited + missing-import negative self-test).
+# Verify all 7 AlienOS --typed extracted Lean 4 proof suites in parallel (OsRefKernelTyped, OsSpecTyped,
+# OsIpcCapTyped, OsFsFlashJournalTyped, OsFsWireTyped, OsBootKeystoreTyped, OsNetHardeningTyped:
+# 0-drift re-extraction from canonical lib/os/*.aln + os_spec_extract.aln; pinned Lean 4.36.0;
+# Init-only lean -DwarningAsError=true; 100% #print axioms audited + negative fail-closed self-tests).
 verify-os-typed-extract: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
@@ -3704,7 +3826,7 @@ verify-os-capstone: build/alien-compiler build/alien build/alien-run
 	build/alien-run --lib-dir lib tests/os/run_os_capstone_verify_test.aln --require-lean
 
 # Verify the AlienFS Proven Access Lean 4 proofs (bench/verify/os/{OsAccessExtracted,OsAccessSafety,
-# OsAccessObligations,AlienOsAccessCert}.lean: 0-drift re-extraction from lib/os_access.aln, byte-exact
+# OsAccessObligations,AlienOsAccessCert}.lean: 0-drift re-extraction from lib/os/access.aln, byte-exact
 # cert freshness, static gate, lean -DwarningAsError=true, 100% #print axioms, negative mutation tests,
 # plus A1..A16 and AOSP1/AOSBS1 runtime parity). FAILS, exit 1, if lean is missing from PATH.
 # Run standalone native AlienFS runtime, crash-consistency, fast-log, GC & AlienPic demo suite (no Lean required).
@@ -3779,7 +3901,7 @@ verify-alienfs: build/alien-compiler build/alien build/alien-lean build/alien-ru
 
 # Verify the AlienOS whole-OS composed Proven Access layer (bench/verify/os/{OsWholeSystemExtracted,
 # OsWholeSystemSafety,OsWholeSystemObligations,AlienOsWholeSystemCert}.lean: 0-drift re-extraction from
-# lib/os_whole_access.aln, byte-exact cert freshness, static gate, exact Lean 4.36.0, -DwarningAsError=true,
+# lib/os/whole_access.aln, byte-exact cert freshness, static gate, exact Lean 4.36.0, -DwarningAsError=true,
 # 100% #print axioms, mutation tests, scalar parity, AOSW1 negative manifests, T0/T1/T1-Enc 0 B modularity).
 # FAILS, exit 1, if lean is missing.
 # AlienKey Vault Lean 4 files (bench/verify/vault/*; zero edits in bench/verify/os/).
@@ -3833,24 +3955,24 @@ test-os-whole-access: build/alien-compiler build/alien build/alien-run
 
 # Verify the AlienOS boot, package and keystore Lean 4 proofs (bench/verify/os/{OsBootAccessExtracted,
 # OsBootAccessSafety,OsBootAccessObligations,AlienOsBootCert}.lean: frozen companion inventory and 0-drift
-# re-extraction from lib/os_boot_access.aln, byte-exact cert emission from lib/os_boot_cert.aln, static gate,
+# re-extraction from lib/os/boot_access.aln, byte-exact cert emission from lib/os/boot_cert.aln, static gate,
 # lean -DwarningAsError=true, 100% #print axioms, byte-exact Appendix D witnesses, runtime mutation gate, B0
 # bounds and B4/B15/B16/B22 sequences, negative tests), then tests/os/run_os_bpk_codec_test.aln (the boot-pkg codecs,
 # BlobRef streaming, SIG-HYBRID-1, the boot KDF, the os_init policy checks and tools/scripts/alien-pkg.aln against
-# every Appendix C vector they own), then tests/os/run_os_vboot_test.aln (lib/os_boot_ctl.aln AOSC codec, selection,
+# every Appendix C vector they own), then tests/os/run_os_vboot_test.aln (lib/os/boot_ctl.aln AOSC codec, selection,
 # transitions, BootBackend execution over the shared AlienFS NOR SimMedia fixture, FloorPort sequencing, anchor-copy
-# planner, and lib/os_keystore_be.aln + lib/os_keystore_sim.aln), then tests/os/run_os_keystore_tpm_s1_test.aln
-# (lib/os_keystore_tpm_wire.aln and lib/os_keystore_tpm_s1.aln Appendix B.12 conformance vectors, CS-7 ct-eq,
+# planner, and lib/os/keystore_be.aln + lib/os/keystore_sim.aln), then tests/os/run_os_keystore_tpm_s1_test.aln
+# (lib/os/keystore_tpm_wire.aln and lib/os/keystore_tpm_s1.aln Appendix B.12 conformance vectors, CS-7 ct-eq,
 # creation checks, Section 6.2 (i)-(v) verification, 10-step PROVISION and crash cuts over an in-process TCG TPM 2.0
 # emulator; external reference TPM simulator hostile-transport validation remains pending), then
 # tests/os/run_os_stage1_commit_test.aln (Appendix B.13 BootHandoff and secret-page wire codecs, Section 6.5 static
-# ET_EXEC ELF64 admission across 13 negative classes, lib/os_boot_commit.aln StoreStatusWord/HealthToken/C2..C6/R0/
+# ET_EXEC ELF64 admission across 13 negative classes, lib/os/boot_commit.aln StoreStatusWord/HealthToken/C2..C6/R0/
 # phase-2 formatter, and examples/alien_os/boot_stage1/{stage1.aln,stage1_test.aln} Steps 0..10 end to end), then
-# tests/os/run_os_keystore_tpm_test.aln and tests/os/run_os_keystore_test.aln (lib/os_keystore_tpm.aln runtime TPM 2.0
-# MODE-VENDOR sessions/pacing/hostile-transport/os_hal_rot_drv bridge and lib/os_keystore.aln KeystoreCap broker,
+# tests/os/run_os_keystore_tpm_test.aln and tests/os/run_os_keystore_test.aln (lib/os/keystore_tpm.aln runtime TPM 2.0
+# MODE-VENDOR sessions/pacing/hostile-transport/os_hal_rot_drv bridge and lib/os/keystore.aln KeystoreCap broker,
 # opaque crypto_safe key hierarchy, Root 21/ONESHOT, BootOutcome & Section 8.6 AoskAnchor/genesis), then
-# tests/os/run_os_init_test.aln (lib/os_boot_policy.aln + lib/os_boot_policy_wire.aln companion decoders, lib/os_init.aln
-# supervisor core, lib/os_init_pkg.aln verified launch gate/X19-M13/X19-M7/resource broker, and alien-pkg companion/
+# tests/os/run_os_init_test.aln (lib/os/boot_policy.aln + lib/os/boot_policy_wire.aln companion decoders, lib/os/init.aln
+# supervisor core, lib/os/init_pkg.aln verified launch gate/X19-M13/X19-M7/resource broker, and alien-pkg companion/
 # strict-runtime CLI), then tests/os/run_os_bpk_modularity_test.aln (Section 2.1/2.2/2.3 module LOC caps, One-Reader AST
 # closure rules across all 9 profiles & 17 negative probes, recursive dotted shadow scan, 10 ELF64 -g .symtab extent
 # probes incl. real stage1.aln & T2-native-noTPM, Stage 1 binary tree-shaken trap/module audit, byte-exact Wasm32
@@ -3871,6 +3993,7 @@ verify-alienboot: build/alien-compiler build/alien build/alien-lean build/alien-
 	build/alien-run --lib-dir lib tests/os/run_os_boot_access_test.aln --require-lean; \
 	build/alien-run --lib-dir lib tests/os/run_os_boot_sm_test.aln --require-lean; \
 	build/alien-run --lib-dir lib tests/os/run_os_boot_m5_sm_test.aln --require-lean; \
+	build/alien-run --lib-dir lib bench/verify/os/typed_extract/run_os_typed_verify.aln --only boot --jobs "$(VERIFY_JOBS)"; \
 	build/alien-run --lib-dir lib bench/verify/os/run_boot_protocol_model_check.aln --check; \
 	build/alien-run --lib-dir lib tests/os/run_os_bpk_codec_test.aln; \
 	build/alien-run --lib-dir lib tests/os/run_os_bpk_fuzz_test.aln; \
@@ -3901,7 +4024,7 @@ bench-alienboot: build/alien-compiler build/alien build/alien-run build/alien-ir
 	build/alien-run --lib-dir lib bench/alien_os/run_bpk_bench.aln
 
 # Verify the HW-HAL Proven Device Access Lean 4 proofs (bench/verify/os/{OsDevAccessExtracted,OsDevAccessSafety}.lean:
-# 0-drift re-extraction from lib/os_dev_access.aln, H1..H27 inventory, static gate, lean -DwarningAsError=true,
+# 0-drift re-extraction from lib/os/dev_access.aln, H1..H27 inventory, static gate, lean -DwarningAsError=true,
 # 100% #print axioms, 11 negative mutation tests, plus runtime parity of all 28 roots and Root 1 parity with
 # AlienFS os-acc-chain-alive). FAILS, exit 1, if lean is missing from PATH.
 verify-alienhal: build/alien-compiler build/alien build/alien-lean build/alien-run build/alien-ir-verify
@@ -3969,7 +4092,7 @@ test-os-wasm: build/alien-compiler build/alien build/alien-run
 
 # Verify the AlienNet decision-kernel Lean 4 proofs (bench/verify/os/{OsNetAccessExtracted,OsNetAccessSafety,
 # OsNetAccessObligations,AlienOsNetCert,OsNetAccessBridge}.lean, bench/verify/os/OsNetWlV4CompExtracted.lean,
-# bench/verify/os/OsNetWlV4CompSafety.lean: 0-drift re-extraction from lib/os_net_access.aln and lib/os_whole_wl_v4_access.aln,
+# bench/verify/os/OsNetWlV4CompSafety.lean: 0-drift re-extraction from lib/os/net_access.aln and lib/os/whole_wl_v4_access.aln,
 # byte-exact certificate freshness, N17 AlienFS provenance bridge, lean -DwarningAsError=true, 100% #print axioms,
 # mutation tests, constant-time lib/crypto_wl.aln --ct-check-all, plus the runtime kernel, URL, AOSN1, ABI, L2/L3/UDP,
 # DNS, NetBroker core, pipeline, FLOW, HTTP/1.1, host TLS/TCP, T2 host-loop, and modularity checks). FAILS, exit 1, if lean is missing.
@@ -3986,6 +4109,7 @@ verify-aliennet: build/alien-compiler build/alien build/alien-lean build/alien-r
 	build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file bench/verify/os_net_extract/OsNetWlSmExtractionProofs.lean; \
 	build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file bench/verify/os_net_extract/OsNetWlV4SmExtracted.lean; \
 	build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file bench/verify/os_net_extract/OsNetWlV4SmExtractionProofs.lean; \
+	build/alien-run --lib-dir lib bench/verify/os/typed_extract/run_os_typed_verify.aln --only net --jobs "$(VERIFY_JOBS)"; \
 	build/alien-run --lib-dir lib tests/os/net/run_os_net_wl_access_test.aln --require-lean; \
 	build/alien-run --lib-dir lib tests/os/net/run_os_net_wl_v4_access_test.aln --require-lean; \
 	build/alien-run --lib-dir lib tests/os/net/run_os_net_wl_v4_composition_test.aln --require-lean; \
@@ -4075,48 +4199,48 @@ bench-aliennet: build/alien-compiler build/alien build/alien-run
 	build/alien-run --lib-dir lib bench/os_net/run_bench.aln --check
 
 # Run the HW-HAL core API suites (docs/designs/os/alien-os-hw-hal-design.md Sections 3 and 11): the strict pure build of
-# lib/os_hal_types.aln, the pure builds of lib/os_hal_leaf.aln and lib/os_hal_core.aln, the os_hal_types/
+# lib/os/hal_types.aln, the pure builds of lib/os/hal_leaf.aln and lib/os/hal_core.aln, the os.hal_types/
 # os_hal_core unit and adversarial suite, the layer-1 Typed Alien-S leaf verification and execution suite, the
 # modularity suite (profile manifests, import closures, forbidden-import probes, build_hal.aln linked deltas,
 # zero-crypto-edit), and the firmware-table parser suite.
 test-os-hal: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
-	build/alien --caps none --strict-types --lib-dir lib --file lib/os_hal_types.aln --bin "$$tmp/os_hal_types.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os_hal_leaf.aln --bin "$$tmp/os_hal_leaf.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os_hal_core.aln --bin "$$tmp/os_hal_core.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os_hal_uart.aln --bin "$$tmp/os_hal_uart.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os_hal_gpio.aln --bin "$$tmp/os_hal_gpio.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os_hal_spi.aln --bin "$$tmp/os_hal_spi.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os_hal_i2c.aln --bin "$$tmp/os_hal_i2c.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os_hal_dma.aln --bin "$$tmp/os_hal_dma.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os_hal_spinor.aln --bin "$$tmp/os_hal_spinor.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os_hal_spinand.aln --bin "$$tmp/os_hal_spinand.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os_hal_sim_bus.aln --bin "$$tmp/os_hal_sim_bus.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os_hal_fdt.aln --bin "$$tmp/os_hal_fdt.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os_hal_acpi.aln --bin "$$tmp/os_hal_acpi.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os_hal_pci.aln --bin "$$tmp/os_hal_pci.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os_hal_iommu.aln --bin "$$tmp/os_hal_iommu.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os_hal_sim_plat.aln --bin "$$tmp/os_hal_sim_plat.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os_hal_gic.aln --bin "$$tmp/os_hal_gic.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os_hal_psci.aln --bin "$$tmp/os_hal_psci.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os_hal_tpm.aln --bin "$$tmp/os_hal_tpm.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os_hal_otp.aln --bin "$$tmp/os_hal_otp.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os_hal_stage1.aln --bin "$$tmp/os_hal_stage1.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os_hal_rot_drv.aln --bin "$$tmp/os_hal_rot_drv.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os_time.aln --bin "$$tmp/os_time.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os_time_auth.aln --bin "$$tmp/os_time_auth.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os_rng.aln --bin "$$tmp/os_rng.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os_power.aln --bin "$$tmp/os_power.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os_power_xn.aln --bin "$$tmp/os_power_xn.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os_hal_flash_ro.aln --bin "$$tmp/os_hal_flash_ro.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os_hal_flash.aln --bin "$$tmp/os_hal_flash.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os_hal_sim_flash.aln --bin "$$tmp/os_hal_sim_flash.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os_hal_nvme.aln --bin "$$tmp/os_hal_nvme.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os_hal_sim_dev.aln --bin "$$tmp/os_hal_sim_dev.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os_hal_xhci.aln --bin "$$tmp/os_hal_xhci.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os_hal_hid.aln --bin "$$tmp/os_hal_hid.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os_hal_inputd.aln --bin "$$tmp/os_hal_inputd.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os_hal_sensor.aln --bin "$$tmp/os_hal_sensor.bin"; \
+	build/alien --caps none --strict-types --lib-dir lib --file lib/os/hal_types.aln --bin "$$tmp/os_hal_types.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_leaf.aln --bin "$$tmp/os_hal_leaf.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_core.aln --bin "$$tmp/os_hal_core.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_uart.aln --bin "$$tmp/os_hal_uart.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_gpio.aln --bin "$$tmp/os_hal_gpio.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_spi.aln --bin "$$tmp/os_hal_spi.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_i2c.aln --bin "$$tmp/os_hal_i2c.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_dma.aln --bin "$$tmp/os_hal_dma.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_spinor.aln --bin "$$tmp/os_hal_spinor.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_spinand.aln --bin "$$tmp/os_hal_spinand.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_sim_bus.aln --bin "$$tmp/os_hal_sim_bus.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_fdt.aln --bin "$$tmp/os_hal_fdt.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_acpi.aln --bin "$$tmp/os_hal_acpi.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_pci.aln --bin "$$tmp/os_hal_pci.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_iommu.aln --bin "$$tmp/os_hal_iommu.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_sim_plat.aln --bin "$$tmp/os_hal_sim_plat.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_gic.aln --bin "$$tmp/os_hal_gic.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_psci.aln --bin "$$tmp/os_hal_psci.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_tpm.aln --bin "$$tmp/os_hal_tpm.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_otp.aln --bin "$$tmp/os_hal_otp.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_stage1.aln --bin "$$tmp/os_hal_stage1.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_rot_drv.aln --bin "$$tmp/os_hal_rot_drv.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/time.aln --bin "$$tmp/os_time.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/time_auth.aln --bin "$$tmp/os_time_auth.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/rng.aln --bin "$$tmp/os_rng.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/power.aln --bin "$$tmp/os_power.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/power_xn.aln --bin "$$tmp/os_power_xn.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_flash_ro.aln --bin "$$tmp/os_hal_flash_ro.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_flash.aln --bin "$$tmp/os_hal_flash.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_sim_flash.aln --bin "$$tmp/os_hal_sim_flash.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_nvme.aln --bin "$$tmp/os_hal_nvme.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_sim_dev.aln --bin "$$tmp/os_hal_sim_dev.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_xhci.aln --bin "$$tmp/os_hal_xhci.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_hid.aln --bin "$$tmp/os_hal_hid.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_inputd.aln --bin "$$tmp/os_hal_inputd.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os/hal_sensor.aln --bin "$$tmp/os_hal_sensor.bin"; \
 	build/alien-run --lib-dir lib tests/run_os_hal_core_test.aln; \
 	build/alien-run --lib-dir lib tests/os/run_os_hal_leaf_test.aln; \
 	build/alien-run --lib-dir lib tests/os/run_os_hal_modularity_test.aln; \
@@ -4287,7 +4411,7 @@ check: all $(SELFTEST_COMPILER_DEP) stage0-smoke
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/gen-w8-vectors.aln --check
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" UPDATE_BENCH_DOCS=0 CC="$(CC)" MAKE="$(MAKE)" build/alien-runner all
 	@$(MAKE) --no-print-directory test-db-mobile test-alienfs-desktop-sync check-diffusion
-	@UPDATE_BENCH_DOCS=0 $(MAKE) --no-print-directory verify-acr verify-tv verify-ml verify-crypto verify-mvc verify-domains verify-zstd verify-codec verify-f32-math verify-swiss-map verify-wire-checked verify-dns-checked verify-ws-checked verify-asn1-checked verify-quic-checked verify-tls13-checked verify-http2-checked verify-cbor-checked verify-proto-checked verify-msgpack-checked verify-jwt-checked verify-http1-checked verify-uri-checked verify-pem-checked verify-x509-checked verify-cose-checked verify-multipart-checked verify-ssh-checked verify-elf-checked verify-png-checked verify-tar-checked verify-zip-checked verify-gzip-checked verify-xaoa-checked verify-gif-checked verify-wav-checked verify-bmp-checked verify-webp-checked verify-zstd-checked verify-lz4-checked verify-flac-checked verify-jpeg-checked verify-bzip2-checked verify-xz-checked verify-ttf-checked verify-pe-checked verify-snappy-checked verify-macho-checked verify-sqlite-checked verify-ogg-checked verify-mp4-checked verify-pcap-checked verify-tv-x86 verify-tv-validators verify-fsm verify-os verify-os-extract verify-os-unified-extract verify-os-capstone verify-alienboot verify-os-ui verify-audio-rt verify-game verify-ml-mobile verify-diffusion verify-alienfs verify-os-whole-access verify-alienvault verify-otel
+	@UPDATE_BENCH_DOCS=0 $(MAKE) --no-print-directory verify-acr verify-tv verify-ml verify-crypto verify-mvc verify-domains verify-zstd verify-codec verify-f32-math verify-swiss-map verify-wire-checked verify-dns-checked verify-ws-checked verify-asn1-checked verify-quic-checked verify-tls13-checked verify-http2-checked verify-cbor-checked verify-proto-checked verify-msgpack-checked verify-jwt-checked verify-http1-checked verify-uri-checked verify-pem-checked verify-x509-checked verify-cose-checked verify-multipart-checked verify-ssh-checked verify-elf-checked verify-png-checked verify-tar-checked verify-zip-checked verify-gzip-checked verify-xaoa-checked verify-gif-checked verify-wav-checked verify-bmp-checked verify-webp-checked verify-zstd-checked verify-lz4-checked verify-flac-checked verify-jpeg-checked verify-bzip2-checked verify-xz-checked verify-ttf-checked verify-pe-checked verify-snappy-checked verify-macho-checked verify-sqlite-checked verify-ogg-checked verify-mp4-checked verify-pcap-checked verify-net-pkt-checked verify-tv-x86 verify-tv-validators verify-fsm verify-os verify-os-extract verify-os-unified-extract verify-os-capstone verify-alienboot verify-os-ui verify-audio-rt verify-game verify-ml-mobile verify-diffusion verify-alienfs verify-os-whole-access verify-alienvault verify-otel
 	@set -eu; _miss=""; \
 	for _t in as ld objdump qemu-aarch64 node; do \
 		PATH="$$PATH:$$HOME/bin:/usr/local/bin" command -v "$$_t" >/dev/null 2>&1 || _miss="$$_miss $$_t"; \
@@ -4615,7 +4739,7 @@ verify-provenance: build/alien-compiler build/alien build/alien-run
 	build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-audit; \
 	build/alien-run --lib-dir lib tests/tooling/lean_provenance_test.aln
 
-verify: all verify-acr verify-tv verify-ml verify-moe verify-crypto verify-mvc verify-domains verify-zstd verify-codec verify-f32-math verify-swiss-map verify-wire-checked verify-dns-checked verify-ws-checked verify-asn1-checked verify-quic-checked verify-tls13-checked verify-http2-checked verify-cbor-checked verify-proto-checked verify-msgpack-checked verify-jwt-checked verify-http1-checked verify-uri-checked verify-pem-checked verify-x509-checked verify-cose-checked verify-multipart-checked verify-ssh-checked verify-elf-checked verify-png-checked verify-tar-checked verify-zip-checked verify-gzip-checked verify-xaoa-checked verify-gif-checked verify-wav-checked verify-bmp-checked verify-webp-checked verify-zstd-checked verify-lz4-checked verify-flac-checked verify-jpeg-checked verify-bzip2-checked verify-xz-checked verify-ttf-checked verify-pe-checked verify-snappy-checked verify-macho-checked verify-sqlite-checked verify-ogg-checked verify-mp4-checked verify-pcap-checked verify-tv-x86 verify-tv-validators verify-fsm verify-os verify-os-extract verify-os-unified-extract verify-alien-s-extract verify-os-capstone verify-alienfs verify-aliennet verify-alienboot verify-alienhal verify-os-ui verify-interlock verify-audio-rt verify-game verify-ml-mobile verify-diffusion verify-os-whole-access verify-alienvault verify-otel verify-train verify-vlm verify-dw-gpu verify-typed-support verify-typed-pilot verify-provenance
+verify: all verify-acr verify-tv verify-ml verify-moe verify-crypto verify-mvc verify-domains verify-zstd verify-codec verify-f32-math verify-swiss-map verify-wire-checked verify-dns-checked verify-ws-checked verify-asn1-checked verify-quic-checked verify-tls13-checked verify-http2-checked verify-cbor-checked verify-proto-checked verify-msgpack-checked verify-jwt-checked verify-http1-checked verify-uri-checked verify-pem-checked verify-x509-checked verify-cose-checked verify-multipart-checked verify-ssh-checked verify-elf-checked verify-png-checked verify-tar-checked verify-zip-checked verify-gzip-checked verify-xaoa-checked verify-gif-checked verify-wav-checked verify-bmp-checked verify-webp-checked verify-zstd-checked verify-lz4-checked verify-flac-checked verify-jpeg-checked verify-bzip2-checked verify-xz-checked verify-ttf-checked verify-pe-checked verify-snappy-checked verify-macho-checked verify-sqlite-checked verify-ogg-checked verify-mp4-checked verify-pcap-checked verify-net-pkt-checked verify-tv-x86 verify-tv-validators verify-fsm verify-os verify-os-extract verify-os-unified-extract verify-alien-s-extract verify-os-capstone verify-alienfs verify-aliennet verify-alienboot verify-alienhal verify-os-ui verify-interlock verify-audio-rt verify-game verify-ml-mobile verify-diffusion verify-os-whole-access verify-alienvault verify-otel verify-train verify-vlm verify-dw-gpu verify-typed-support verify-typed-pilot verify-provenance
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-runner deps
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" UPDATE_BENCH_DOCS="$${UPDATE_BENCH_DOCS:-1}" ./bench/verify/run_verify.aln
 

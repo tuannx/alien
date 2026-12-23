@@ -759,25 +759,34 @@
                     (return 1)))
                 (return -5)))))))
 
-    ;; Validates ADAMW_MULTI_STEP (4*K) or ADAMW_AMP_MULTI_STEP (5*K, bit1 of is_cuda) refs inside W6pAdamwIo / W6pAdamwAmpIo.
+    ;; Validates ADAMW_MULTI_STEP (4*K) or ADAMW_AMP_MULTI_STEP (5*K, bit1 of is_cuda) refs inside W6pAdamwIo /
+    ;; W6pAdamwAmpIo, or MUON_GNS_MULTI_STEP (bit2 of is_cuda, W6pAdamwAmpIo): K <= 427 tuples <master> <grad> <buf>
+    ;; <model> <rows> <cols>,
+    ;; optional state ("none" unless flags need it), flags within 237, and rows/cols in [1, 2^30] stored as one 16 B
+    ;; {rows, cols} entry per tensor right after the 4*K refs (refs[4K + t]).
     ;; [0..48) W6pRefCoreIo (caller sets n_inputs@8, cur_op@16);
-    ;; [48..96) ntoks, is_cuda|(is_amp<<1), k_out, flags_out, has_in_out, pad;
+    ;; [48..96) ntoks, is_cuda|(is_amp<<1)|(is_muon<<2), k_out, flags_out, has_in_out, pad;
     ;; [96..112) state_ref; [112..128) pad2;
     ;; is_amp=0: spans[2060]@128..16608, refs[2048]@16608..49376; is_amp=1: spans[2572]@128..20704, refs[2560]@20704..61664.
     (def w6p_parse_adamw_multi_refs ((line (slice u8)) (last_use (slice u8 mut)) (io (slice u8 mut))) -> i64
       (let ((ln i64 (len line)) (lun i64 (len last_use)) (ion i64 (len io)))
-        (if (or (< ln 0) (> ln 2147483647) (< lun 0) (< ion 49376)) (return -1))
+        (if (or (< ln 0) (> ln 2147483647) (< lun 0) (< ion 49376) (slice-null? io)
+                (and (slice-null? line) (!= ln 0)) (and (slice-null? last_use) (!= lun 0)))
+          (return -1))
         (let* ((ntoks i64 (load-u64 io 48)) (raw_isc i64 (load-u64 io 56))
                (is_cuda i64 (bit-and raw_isc 1)) (is_amp i64 (bit-and (shr raw_isc 1) 1))
-               (arity i64 (if (!= is_amp 0) 5 4)) (max_nt i64 (if (!= is_amp 0) 2572 2060))
-               (refs_base i64 (if (!= is_amp 0) 20704 16608)) (min_ion i64 (if (!= is_amp 0) 61664 49376))
+               (mu i64 (bit-and (shr raw_isc 2) 1)) (wide i64 (bit-or is_amp mu))
+               (arity i64 (if (!= is_amp 0) 5 4)) (stride i64 (if (!= mu 0) 6 arity))
+               (max_nt i64 (if (!= wide 0) 2572 2060))
+               (refs_base i64 (if (!= wide 0) 20704 16608)) (min_ion i64 (if (!= wide 0) 61664 49376))
                (ni i64 (field-get W6pRefCoreIo n_inputs io 0))
                (cop i64 (field-get W6pRefCoreIo cur_op io 0)))
-          (if (or (< ion min_ion) (< ntoks (+ 9 arity)) (> ntoks max_nt) (< ni 0) (> ni 4096) (< cop 0) (> cop 16384))
+          (if (or (< ion min_ion) (< ntoks (+ 9 stride)) (> ntoks max_nt) (< ni 0) (> ni 4096) (< cop 0) (> cop 16384)
+                  (and (!= is_amp 0) (!= mu 0)))
             (return -1))
           (let ((s1pk i64 (bit-or (shl (field-get W6pSpan off io 136) 32)
                                   (field-get W6pSpan slen io 136))))
-            (field-put! W6pRefCoreIo off_k io 0 s1pk) (field-put! W6pRefCoreIo opt_flag io 0 0)
+            (field-put! W6pRefCoreIo off_k io 0 s1pk) (field-put! W6pRefCoreIo opt_flag io 0 mu)
             (if (= (call-leaf w6p_parse_ref_core line last_use io) 0) (return -2)))
           (put-u64! io 96 (load-u64 io 32)) (put-u64! io 104 (load-u64 io 40))
           (let ((s7pk i64 (bit-or (shl (field-get W6pSpan off io 184) 32)
@@ -788,18 +797,23 @@
                     (= (call-leaf w6p_parse_i64_sub line s8pk io 64) 0))
               (return -2)))
           (let ((k i64 (load-u64 io 64)) (flags64 i64 (load-u64 io 72)))
-            (if (or (< k 1) (> k 512) (!= ntoks (+ 9 (* k arity))) (u> flags64 4294967295)) (return -2))
-            (if (or (!= (bit-and flags64 (bit-xor 111 -1)) 0)
-                    (and (!= (bit-and flags64 2) 0) (= (bit-and flags64 1) 0)))
+            (if (or (< k 1) (> k (if (!= mu 0) 427 512)) (!= ntoks (+ 9 (* k stride))) (u> flags64 4294967295))
+              (return -2))
+            (if (if (!= mu 0)
+                  (!= (bit-and flags64 (bit-xor 237 -1)) 0)
+                  (or (!= (bit-and flags64 (bit-xor 111 -1)) 0)
+                      (and (!= (bit-and flags64 2) 0) (= (bit-and flags64 1) 0))))
               (return -2))
             (let ((sk i64 (field-get W6pRef kind io 96)))
-              (if (or (= sk 2) (and (!= is_cuda 0) (!= sk 3))) (return -3)))
+              (if (or (= sk 2) (and (!= is_cuda 0) (!= sk 3) (or (= mu 0) (!= sk 0)))
+                      (and (= sk 0) (or (= mu 0) (!= (bit-and flags64 33) 0))))
+                (return -3)))
             (let ((zg i64 (if (!= (bit-and flags64 8) 0) 1 0)) (has_in i64 0) (ti i64 0))
               (while (< ti k)
                 (let ((j i64 0))
                   (while (< j arity)
                     (let* ((ri i64 (+ (* ti arity) j))
-                           (so i64 (+ 128 (shl (+ 9 ri) 3)))
+                           (so i64 (+ 128 (shl (+ (+ 9 (* ti stride)) j) 3)))
                            (ro i64 (+ refs_base (shl ri 4)))
                            (spk i64 (bit-or (shl (field-get W6pSpan off io so) 32)
                                             (field-get W6pSpan slen io so))))
@@ -810,7 +824,16 @@
                         (progn
                           (if (or (!= j 1) (!= zg 0)) (return -4))
                           (set! has_in 1))))
-                    (set! j (+ j 1))))
+                    (set! j (+ j 1)))
+                  (if (!= mu 0)
+                    (let ((d i64 0))
+                      (while (< d 2)
+                        (let* ((so i64 (+ 128 (shl (+ (+ 13 (* ti 6)) d) 3)))
+                               (spk i64 (bit-or (shl (field-get W6pSpan off io so) 32) (field-get W6pSpan slen io so)))
+                               (doff i64 (+ (+ refs_base (shl (+ (shl k 2) ti) 4)) (shl d 3))))
+                          (if (= (call-leaf w6p_parse_i64_sub line spk io doff) 0) (return -2))
+                          (if (or (< (load-u64 io doff) 1) (> (load-u64 io doff) 1073741824)) (return -2)))
+                        (set! d (+ d 1))))))
                 (set! ti (+ ti 1)))
               (put-u64! io 80 has_in)
               (return 1))))))))

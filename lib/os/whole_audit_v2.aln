@@ -1,0 +1,466 @@
+;;; lib/os/whole_audit_v2.aln -- AOSW2 manifest parser, inventory-driven 7-subsystem auditor & V2 cert emitter
+;;;
+;;; Pure (--caps none --strict-types), ZERO crypto imports (uses os.whole_access, os.whole_ceilings,
+;;; os.net_wl_access, os.vault_access, os.vault_profiles and runtime builtin sha256 only).
+;;; Strictly opt-in for tools/os_whole_audit.aln (0 B impact on T0, T1, T1-Enc, Stage-1, Browser-Cold).
+;;; Specification: docs/ALIEN-OS-WHOLE-ACCESS-V2-DESIGN.md Section 6.
+
+(module os.whole_audit_v2
+  (export
+    V2Finding make-v2finding v2finding-dom v2finding-code v2finding-detail
+    V2Spec make-v2spec v2spec-wl-flags v2spec-wl-drivers v2spec-wl-caps
+    v2spec-vlt-prof v2spec-vlt-caps v2spec-vlt-space v2spec-vlt-ui-dom
+    v2spec-aoswl1 v2spec-aosvp1
+    v2-parse-spec v2-audit-inventory v2-canonical-cert-thms v2-manifest-cert-thms v2-spec-digest-hex v2-canonical-aosvp1-hex)
+
+  (import result :as res)
+  (import str :as s)
+  (import os.whole_access :as wc)
+  (import os.whole_ceilings :as ceil)
+  (import os.net_wl_access :as wl)
+  (import os.vault_access :as vlt)
+  (import os.vault_profiles :as vprof)
+
+  ;; One V2 finding carrying affected dom (0 if manifest-global), stable ERR_WOS_* code, and detail text.
+  (struct V2Finding (dom i64) (code str) (detail str))
+
+  ;; Parsed V2 policy & grant declarations of an AOSW2 manifest.
+  (struct V2Spec
+    (wl-flags i64)
+    (wl-drivers (list (list i64)))
+    (wl-caps (list (list i64)))
+    (vlt-prof (list i64))
+    (vlt-caps (list (list i64)))
+    (vlt-space (list i64))
+    (vlt-ui-dom (? i64))
+    (aoswl1 (? str))
+    (aosvp1 (? str)))
+
+  ;; True iff x lies in [lo..hi].
+  (def- in-p ((x i64) (lo i64) (hi i64)) -> bool (and (fx>= x lo) (fx<= x hi)))
+
+  ;; True iff every byte of h from i is lowercase ASCII hex [0-9a-f].
+  (def- hex-loop ((h str) (i i64)) -> bool
+    (or (fx>= i (len h))
+        (let ((c (byte h i)))
+          (and (or (in-p c 48 57) (in-p c 97 102)) (hex-loop h (fx+ i 1))))))
+
+  ;; True iff h is a canonical non-zero lowercase 64-hex SHA-256 digest.
+  (def- nonzero-hex64-p ((h str)) -> bool
+    (and (fx= (len h) 64) (hex-loop h 0)
+         (not (equal h "0000000000000000000000000000000000000000000000000000000000000000"))))
+
+  ;; Extract integer scalar from a 1-element key body (v) in an S-expression entry list.
+  (def- kv-int ((items any) (key str)) -> (res/Result i64 str)
+    (cond
+      ((null items) (res/Err (cat "missing key " key)))
+      ((not (pairp items)) (res/Err "malformed list"))
+      (t
+       (let ((it (car items)))
+         (if (and (pairp it) (symbolp (car it)) (equal (str (car it)) key))
+           (if (and (pairp (cdr it)) (null (cdr (cdr it))) (fixnump (car (cdr it))))
+             (res/Ok (car (cdr it)))
+             (res/Err (cat "expected integer for " key)))
+           (kv-int (cdr items) key))))))
+
+  ;; Collect all integer fields ks in order from an S-expression entry list.
+  (def- kv-ints ((items any) (ks (list str)) (acc (list i64))) -> (res/Result (list i64) str)
+    (if (null ks)
+      (res/Ok (reverse acc))
+      (let ((r (kv-int items (car ks))))
+        (if (res/err-p r) (res/Err (res/err-err r)) (kv-ints items (cdr ks) (cons (res/ok-val r) acc))))))
+
+  ;; Check that every entry key inside an S-expression row belongs to allowed keys and has no duplicates.
+  (def- check-row-keys ((items any) (allowed (list str)) (seen (map str bool))) -> (res/Result bool str)
+    (cond
+      ((null items) (res/Ok t))
+      ((not (pairp items)) (res/Err "malformed row"))
+      (t
+       (let ((it (car items)))
+         (if (not (and (pairp it) (symbolp (car it))))
+           (res/Err "row entry must be (key val)")
+           (let ((k (str (car it))))
+             (cond
+               ((null (member k allowed)) (res/Err (cat "unknown key " k)))
+               ((has seen k) (res/Err (cat "duplicate key " k)))
+               (t (check-row-keys (cdr items) allowed (put seen k t))))))))))
+
+  ;; Parse a single typed integer row with strict key allowlist.
+  (def- parse-irow ((items any) (ks (list str))) -> (res/Result (list i64) str)
+    (let ((ck (check-row-keys items ks (map))))
+      (if (res/err-p ck) (res/Err (res/err-err ck)) (kv-ints items ks nil))))
+
+  ;; Parse a list of repeated typed integer rows.
+  (def- parse-irows ((xs (list any)) (ks (list str)) (acc (list (list i64)))) -> (res/Result (list (list i64)) str)
+    (if (null xs)
+      (res/Ok (reverse acc))
+      (let ((r (parse-irow (car xs) ks)))
+        (if (res/err-p r) (res/Err (res/err-err r)) (parse-irows (cdr xs) ks (cons (res/ok-val r) acc))))))
+
+  ;; Extract optional string bind entry k from a bind S-expression list.
+  (def- opt-bind-str ((items any) (key str)) -> (res/Result (? str) str)
+    (cond
+      ((null items) (res/Ok nil))
+      ((not (pairp items)) (res/Err "malformed bind"))
+      (t
+       (let ((it (car items)))
+         (if (and (pairp it) (symbolp (car it)) (equal (str (car it)) key))
+           (if (and (pairp (cdr it)) (null (cdr (cdr it))) (stringp (car (cdr it))))
+             (res/Ok (car (cdr it)))
+             (res/Err (cat "expected string for bind " key)))
+           (opt-bind-str (cdr items) key))))))
+
+  ;; Parse V2 directives from top-level AOSW2 keyed map (wl-profile, wl-driver, wlcap, vault-profile, vltcap, vault-space, vault-ui, bind).
+  (def v2-parse-spec ((m (map str any))) -> (res/Result V2Spec str)
+    (let* ((wlp (if (has m "wl-profile") (parse-irow (get m "wl-profile") (list "wl-flags")) (res/Err "ERR_WOS_WL_MATRIX: missing wl-profile")))
+           (vp (if (has m "vault-profile")
+                 (parse-irow (get m "vault-profile") (list "has-vault-mod" "has-net-grant-vaultd" "tpm-backed" "wasm-disclosed"))
+                 (res/Err "ERR_WOS_VLT_MATRIX: missing vault-profile")))
+           (wld (parse-irows (get-or m "wl-driver" nil) (list "dom" "net-recv-ok" "single-iso-grp") nil))
+           (wlc (parse-irows (get-or m "wlcap" nil) (list "dom" "bit") nil))
+           (vlc (parse-irows (get-or m "vltcap" nil) (list "dom" "bit") nil))
+           (vs (if (has m "vault-space")
+                 (parse-irow (get m "vault-space") (list "owner-dom" "space-id" "min-cls" "max-cls" "sinks-mask"))
+                 (res/Ok nil)))
+           (vu (if (has m "vault-ui") (parse-irow (get m "vault-ui") (list "dom")) (res/Ok nil)))
+           (b-items (get-or m "bind" nil))
+           (bwl (opt-bind-str b-items "aoswl1"))
+           (bvp (opt-bind-str b-items "aosvp1")))
+      (cond
+        ((res/err-p wlp) (res/Err (res/err-err wlp)))
+        ((res/err-p vp) (res/Err (res/err-err vp)))
+        ((res/err-p wld) (res/Err (res/err-err wld)))
+        ((res/err-p wlc) (res/Err (res/err-err wlc)))
+        ((res/err-p vlc) (res/Err (res/err-err vlc)))
+        ((res/err-p vs) (res/Err (res/err-err vs)))
+        ((res/err-p vu) (res/Err (res/err-err vu)))
+        ((res/err-p bwl) (res/Err (res/err-err bwl)))
+        ((res/err-p bvp) (res/Err (res/err-err bvp)))
+        (t
+         (res/Ok (make-v2spec (car (res/ok-val wlp)) (res/ok-val wld) (res/ok-val wlc)
+                              (res/ok-val vp) (res/ok-val vlc) (res/ok-val vs)
+                              (if (null (res/ok-val vu)) nil (car (res/ok-val vu)))
+                              (res/ok-val bwl) (res/ok-val bvp)))))))
+
+  ;; Return the nth element of xs (0 if out of range).
+  (def- nth-i ((xs (list i64)) (i i64)) -> i64
+    (cond ((null xs) 0) ((fx= i 0) (car xs)) (t (nth-i (cdr xs) (fx- i 1)))))
+
+  ;; Fold WLCAP rows into per-dom derived held-v2 map while checking declared doms, bit allowlists, feature flags, and duplicates.
+  (def- fold-wl-caps ((rows (list (list i64))) (decl (map i64 bool)) (wl-flags i64) (held (map i64 i64))
+                      (seen (map str bool)) (acc (list V2Finding))) -> (pair (map i64 i64) (list V2Finding))
+    (if (null rows)
+      (cons held (reverse acc))
+      (let* ((r (car rows)) (d (nth-i r 0)) (b (nth-i r 1))
+             (k (cat (str d) ":" (str b)))
+             (valid-bit (or (fx= b 262144) (fx= b 524288) (fx= b 1048576)))
+             (feat-ok (cond
+                        ((fx= wl-flags 0) nil)
+                        ((fx= b 524288) (fx= (fxand wl-flags 1) 1))
+                        ((fx= b 1048576) (fx= (fxand wl-flags 2) 2))
+                        (t t))))
+        (cond
+          ((not (has decl d))
+           (fold-wl-caps (cdr rows) decl wl-flags held seen (cons (make-v2finding d "ERR_WOS_WL_CAP" "wlcap targets undeclared dom") acc)))
+          ((not (wl/os-wl-valid-id-p d))
+           (fold-wl-caps (cdr rows) decl wl-flags held seen (cons (make-v2finding d "ERR_WOS_WL_CAP" "invalid wlcap dom") acc)))
+          ((not valid-bit)
+           (fold-wl-caps (cdr rows) decl wl-flags held seen (cons (make-v2finding d "ERR_WOS_WL_CAP" "unknown wlcap bit") acc)))
+          ((has seen k)
+           (fold-wl-caps (cdr rows) decl wl-flags held seen (cons (make-v2finding d "ERR_WOS_WL_CAP" "duplicate wlcap") acc)))
+          ((and (fx= b 262144) (or (fx< d 33) (fx> d 48) (fx= d 43)))
+           (fold-wl-caps (cdr rows) decl wl-flags held (put seen k t)
+                         (cons (make-v2finding d "ERR_WOS_WL_CAP" "WL-RADIO bit restricted to HW-HAL wireless driver doms 33..48 excluding 43") acc)))
+          ((not feat-ok)
+           (fold-wl-caps (cdr rows) decl wl-flags held (put seen k t)
+                         (cons (make-v2finding d "ERR_WOS_WL_CAP" "wlcap bit requires enabled wireless feature flag") acc)))
+          (t
+           (fold-wl-caps (cdr rows) decl wl-flags (put held d (fxor (get-or held d 0) b)) (put seen k t) acc))))))
+
+  ;; Fold VLTCAP rows into per-dom derived held-v2 map while checking declared doms, bit allowlists, has-vault-mod, and duplicates.
+  (def- fold-vlt-caps ((rows (list (list i64))) (decl (map i64 bool)) (has-vlt i64) (held (map i64 i64))
+                       (seen (map str bool)) (acc (list V2Finding))) -> (pair (map i64 i64) (list V2Finding))
+    (if (null rows)
+      (cons held (reverse acc))
+      (let* ((r (car rows)) (d (nth-i r 0)) (b (nth-i r 1))
+             (k (cat (str d) ":" (str b)))
+             (valid-bit (or (fx= b 2097152) (fx= b 4194304) (fx= b 8388608))))
+        (cond
+          ((not (has decl d))
+           (fold-vlt-caps (cdr rows) decl has-vlt held seen (cons (make-v2finding d "ERR_WOS_VLT_CAP" "vltcap targets undeclared dom") acc)))
+          ((not (vlt/os-vlt-valid-id-p d))
+           (fold-vlt-caps (cdr rows) decl has-vlt held seen (cons (make-v2finding d "ERR_WOS_VLT_CAP" "invalid vltcap dom") acc)))
+          ((not valid-bit)
+           (fold-vlt-caps (cdr rows) decl has-vlt held seen (cons (make-v2finding d "ERR_WOS_VLT_CAP" "unknown vltcap bit") acc)))
+          ((has seen k)
+           (fold-vlt-caps (cdr rows) decl has-vlt held seen (cons (make-v2finding d "ERR_WOS_VLT_CAP" "duplicate vltcap") acc)))
+          ((not (fx= has-vlt 1))
+           (fold-vlt-caps (cdr rows) decl has-vlt held (put seen k t)
+                          (cons (make-v2finding d "ERR_WOS_VLT_CAP" "vltcap forbidden when has_vault_mod=0") acc)))
+          (t
+           (fold-vlt-caps (cdr rows) decl has-vlt (put held d (fxor (get-or held d 0) b)) (put seen k t) acc))))))
+
+  ;; Validate every WL_DRIVER row against declared doms and Root 21 using derived held-v2 and check no duplicates / disabled wl-flags.
+  (def- check-wl-drivers ((rows (list (list i64))) (decl (map i64 bool)) (wl-flags i64) (held (map i64 i64))
+                          (seen (map i64 bool)) (acc (list V2Finding))) -> (pair (map i64 bool) (list V2Finding))
+    (if (null rows)
+      (cons seen (reverse acc))
+      (let* ((r (car rows)) (d (nth-i r 0)) (nr (nth-i r 1)) (iso (nth-i r 2)) (hv (get-or held d 0)))
+        (cond
+          ((not (has decl d))
+           (check-wl-drivers (cdr rows) decl wl-flags held (put seen d t)
+                             (cons (make-v2finding d "ERR_WOS_WL_DRIVER" "wl-driver targets undeclared dom") acc)))
+          ((fx= wl-flags 0)
+           (check-wl-drivers (cdr rows) decl wl-flags held (put seen d t)
+                             (cons (make-v2finding d "ERR_WOS_WL_DRIVER" "wl-driver forbidden when wl_flags=0") acc)))
+          ((has seen d)
+           (check-wl-drivers (cdr rows) decl wl-flags held seen
+                             (cons (make-v2finding d "ERR_WOS_WL_DRIVER" "duplicate wl-driver") acc)))
+          ((not (wc/os-wc-wl-driver-containment-ok d hv nr iso))
+           (check-wl-drivers (cdr rows) decl wl-flags held (put seen d t)
+                             (cons (make-v2finding d "ERR_WOS_WL_DRIVER" "driver fails Root 21 containment against derived held-v2") acc)))
+          (t (check-wl-drivers (cdr rows) decl wl-flags held (put seen d t) acc))))))
+
+  ;; Check every domain holding WC-HELD-WL-RADIO (262144) has a matching WL_DRIVER declaration.
+  (def- check-radio-holders ((doms (list i64)) (held (map i64 i64)) (drv-seen (map i64 bool))
+                             (acc (list V2Finding))) -> (list V2Finding)
+    (if (null doms)
+      (reverse acc)
+      (let* ((d (car doms)) (hv (get-or held d 0)))
+        (if (and (fx= (fxand hv 262144) 262144) (not (has drv-seen d)))
+          (check-radio-holders (cdr doms) held drv-seen
+                               (cons (make-v2finding d "ERR_WOS_WL_DRIVER" "WL-RADIO holder lacks WL_DRIVER declaration") acc))
+          (check-radio-holders (cdr doms) held drv-seen acc)))))
+
+  ;; Check global reserved-role exclusivity and VLT-LEASE holder confinement across every domain in held.
+  (def- check-vlt-holders ((doms (list i64)) (held (map i64 i64)) (has-vlt i64)
+                           (acc (list V2Finding))) -> (list V2Finding)
+    (if (null doms)
+      (reverse acc)
+      (let* ((d (car doms)) (hv (get-or held d 0))
+             (a1 (if (and (fx= (fxand hv 2097152) 2097152) (not (fx= d 18)))
+                   (cons (make-v2finding d "ERR_WOS_VLT_SPACE" "non-vaultd domain holds WC-HELD-VAULT-SECRET") acc) acc))
+             (a2 (if (and (fx= (fxand hv 4194304) 4194304) (not (fx= d 19)))
+                   (cons (make-v2finding d "ERR_WOS_VLT_UI" "non-alien-key domain holds WC-HELD-VLT-UI") a1) a1))
+             (a3 (if (and (fx= (fxand hv 8388608) 8388608)
+                          (or (not (wc/os-wc-blind-agent-dom-p d)) (not (fx= (fxand hv 6746144) 0))))
+                   (cons (make-v2finding d "ERR_WOS_VLT_CAP" "VLT-LEASE holder fails blind-agent domain or zero-priv rule") a2) a2))
+             (a4 (if (and (fx= has-vlt 0) (fx= d 18) (not (fx= hv 0)))
+                   (cons (make-v2finding 18 "ERR_WOS_VLT_SPACE" "dom 18 holds grants when has_vault_mod=0") a3) a3))
+             (a5 (if (and (fx= has-vlt 0) (fx= d 19) (not (fx= hv 0)))
+                   (cons (make-v2finding 19 "ERR_WOS_VLT_UI" "dom 19 holds grants when has_vault_mod=0") a4) a4)))
+        (check-vlt-holders (cdr doms) held has-vlt a5))))
+
+  ;; Unconditional Space-4 and dom 18/19 FS/KS inventory scan across all (dom space-id) FS rows and (dom ks-ops) rows.
+  (def- check-fs-space4-scan ((fs-rows (list (pair i64 i64))) (has-vlt i64) (acc (list V2Finding))) -> (list V2Finding)
+    (if (null fs-rows)
+      (reverse acc)
+      (let* ((d (car (car fs-rows))) (sid (cdr (car fs-rows))))
+        (cond
+          ((and (fx= has-vlt 0) (fx= sid 4))
+           (check-fs-space4-scan (cdr fs-rows) has-vlt
+             (cons (make-v2finding d "ERR_WOS_VLT_SPACE" "FS grant/ceiling references reserved space_id=4 with has_vault_mod=0") acc)))
+          ((and (fx= has-vlt 0) (fx= d 18))
+           (check-fs-space4-scan (cdr fs-rows) has-vlt
+             (cons (make-v2finding 18 "ERR_WOS_VLT_SPACE" "dom 18 has FS grant/ceiling with has_vault_mod=0") acc)))
+          ((and (fx= has-vlt 0) (fx= d 19))
+           (check-fs-space4-scan (cdr fs-rows) has-vlt
+             (cons (make-v2finding 19 "ERR_WOS_VLT_UI" "dom 19 has FS grant/ceiling with has_vault_mod=0") acc)))
+          ((and (fx= has-vlt 1) (fx= sid 4) (not (fx= d 18)))
+           (check-fs-space4-scan (cdr fs-rows) has-vlt
+             (cons (make-v2finding d "ERR_WOS_VLT_SPACE" "non-vaultd domain references reserved user_vault space_id=4") acc)))
+          ((and (fx= has-vlt 1) (fx= d 18) (not (fx= sid 4)))
+           (check-fs-space4-scan (cdr fs-rows) has-vlt
+             (cons (make-v2finding 18 "ERR_WOS_VLT_SPACE" "vaultd dom 18 FS grant/ceiling targets non-vault Space") acc)))
+          (t (check-fs-space4-scan (cdr fs-rows) has-vlt acc))))))
+
+  ;; Check no dom 18 Keystore cap carries supervisor ops (ops & 56 != 0).
+  (def- check-dom18-ks ((ks-rows (list (pair i64 i64))) (has-vlt i64) (acc (list V2Finding))) -> (list V2Finding)
+    (if (null ks-rows)
+      (reverse acc)
+      (let ((d (car (car ks-rows))) (ops (cdr (car ks-rows))))
+        (cond
+          ((and (fx= d 18) (fx= has-vlt 0))
+           (check-dom18-ks (cdr ks-rows) has-vlt
+             (cons (make-v2finding 18 "ERR_WOS_VLT_SPACE" "dom 18 has KSCAP when has_vault_mod=0") acc)))
+          ((and (fx= d 18) (not (fx= (fxand ops 56) 0)))
+           (check-dom18-ks (cdr ks-rows) has-vlt
+             (cons (make-v2finding 18 "ERR_WOS_VLT_SPACE" "vaultd dom 18 holds supervisor Keystore ops (KS-PRIV)") acc)))
+          (t (check-dom18-ks (cdr ks-rows) has-vlt acc))))))
+
+  ;; Check full dom 18 FSCAP rows against Root 27 ceiling (kind=0, space=4, sinks=1, meta=0, max-cls=3).
+  (def- check-dom18-fscaps ((rows (list (list i64))) (has-vlt i64) (acc (list V2Finding))) -> (list V2Finding)
+    (if (null rows)
+      (reverse acc)
+      (let* ((r (car rows)) (d (nth-i r 0)) (k (nth-i r 1)) (sid (nth-i r 2))
+             (ops (nth-i r 3)) (tys (nth-i r 4)) (sinks (nth-i r 5)) (meta (nth-i r 6)) (mcls (nth-i r 7)))
+        (if (and (fx= has-vlt 1) (fx= d 18)
+                 (not (and (fx= k 0) (fx= sid 4) (fx= sinks 1) (fx= meta 0) (fx= mcls 3)
+                           (wc/os-wc-fs-within-p k sid ops tys sinks meta mcls 4 1 63 4095 1 0 3))))
+          (check-dom18-fscaps (cdr rows) has-vlt
+            (cons (make-v2finding 18 "ERR_WOS_VLT_SPACE" "dom 18 Space 4 FSCAP violates Root 27 (kind=0, sinks=1, meta=0, max-cls=3)") acc))
+          (check-dom18-fscaps (cdr rows) has-vlt acc)))))
+
+  ;; Check full dom 18 FS-CEIL rows (dom space kinds ops types sinks meta max-cls) against Root 27 (kinds=1, sinks=1, meta=0, max-cls=3).
+  (def- check-dom18-fsceils ((rows (list (list i64))) (has-vlt i64) (acc (list V2Finding))) -> (list V2Finding)
+    (if (null rows)
+      (reverse acc)
+      (let* ((r (car rows)) (d (nth-i r 0)) (sid (nth-i r 1)) (kinds (nth-i r 2))
+             (sinks (nth-i r 5)) (meta (nth-i r 6)) (mcls (nth-i r 7)))
+        (if (and (fx= has-vlt 1) (fx= d 18)
+                 (not (and (fx= sid 4) (fx= kinds 1) (fx= sinks 1) (fx= meta 0) (fx= mcls 3))))
+          (check-dom18-fsceils (cdr rows) has-vlt
+            (cons (make-v2finding 18 "ERR_WOS_VLT_SPACE" "dom 18 Space 4 FS-CEIL violates Root 27 (kinds=1, sinks=1, meta=0, max-cls=3)") acc))
+          (check-dom18-fsceils (cdr rows) has-vlt acc)))))
+
+  ;; Run the full AOSW2 inventory-driven audit over tier, declared doms, V1 derived held map, FS (dom . space),
+  ;; full FSCAP + FS-CEIL rows, KS (dom . ops), dom18-has-net flag, and parsed V2Spec.
+  (def v2-audit-inventory ((tier i64) (decl-doms (map i64 bool)) (v1-held (map i64 i64)) (fs-rows (list (pair i64 i64)))
+                           (fscap-rows (list (list i64))) (fsceil-rows (list (list i64))) (ks-rows (list (pair i64 i64)))
+                           (dom18-has-net bool) (sp V2Spec)) -> (list V2Finding)
+    (let* ((wlf (v2spec-wl-flags sp))
+           (vp (v2spec-vlt-prof sp))
+           (hvlt (nth-i vp 0))
+           (hnet-decl (nth-i vp 1))
+           (hnet-eff (if dom18-has-net 1 hnet-decl))
+           (tpm (nth-i vp 2))
+           (wd (nth-i vp 3))
+           (fwlm (if (wl/os-wl-profile-matrix-ok (wc/os-wc-tier-wl-profile tier) wlf) nil
+                   (list (make-v2finding 0 "ERR_WOS_WL_MATRIX" "WL_PROFILE violates tier-bound os-wl-profile-matrix-ok"))))
+           (fvlm (if (vlt/os-vlt-profile-matrix-ok (wc/os-wc-tier-vlt-profile tier) hvlt hnet-eff tpm wd) nil
+                   (list (make-v2finding 0 "ERR_WOS_VLT_MATRIX" "VAULT_PROFILE violates tier-bound os-vlt-profile-matrix-ok or dom 18 has NETCAP"))))
+           (p-wlc (fold-wl-caps (v2spec-wl-caps sp) decl-doms wlf v1-held (map) nil))
+           (p-vlc (fold-vlt-caps (v2spec-vlt-caps sp) decl-doms hvlt (car p-wlc) (map) nil))
+           (held2 (car p-vlc))
+           (p-drv (check-wl-drivers (v2spec-wl-drivers sp) decl-doms wlf held2 (map) nil))
+           (all-doms (map-keys held2))
+           (f-rad (check-radio-holders all-doms held2 (car p-drv) nil))
+           (f-vh (check-vlt-holders all-doms held2 hvlt nil))
+           (f-fs4 (check-fs-space4-scan fs-rows hvlt nil))
+           (f-fs18 (append (check-dom18-fscaps fscap-rows hvlt nil) (check-dom18-fsceils fsceil-rows hvlt nil)))
+           (f-ks18 (check-dom18-ks ks-rows hvlt nil))
+           ;; VAULT_SPACE checks (including declared dom 18 requirement when has_vault_mod=1)
+           (vs (v2spec-vlt-space sp))
+           (h18 (get-or held2 18 0))
+           (f-vsp
+             (cond
+               ((and (fx= hvlt 0) (not (null vs)))
+                (list (make-v2finding 18 "ERR_WOS_VLT_SPACE" "vault-space forbidden when has_vault_mod=0")))
+               ((and (fx= hvlt 1) (not (has decl-doms 18)))
+                (list (make-v2finding 18 "ERR_WOS_VLT_SPACE" "dom 18 vaultd must be declared in manifest when has_vault_mod=1")))
+               ((and (fx= hvlt 1) (null vs))
+                (list (make-v2finding 18 "ERR_WOS_VLT_SPACE" "missing vault-space when has_vault_mod=1")))
+               ((fx= hvlt 1)
+                (if (and (fx= (nth-i vs 0) 18) (fx= (nth-i vs 1) 4) (fx= (nth-i vs 2) 3)
+                         (fx= (nth-i vs 3) 3) (fx= (nth-i vs 4) 1)
+                         (fx= (fxand h18 2097152) 2097152) (fx= (fxand h18 14614520) 0))
+                  nil
+                  (list (make-v2finding 18 "ERR_WOS_VLT_SPACE" "vault-space violates dom 18, space 4, cls 3, sinks 1 or WC-HELD-VLT-SPC-FORBID"))))
+               (t nil)))
+           ;; VAULT_UI checks (nullable (? i64) + declared dom 19 requirement when has_vault_mod=1)
+           (vu (v2spec-vlt-ui-dom sp))
+           (h19 (get-or held2 19 0))
+           (f-vui
+             (cond
+               ((and (fx= hvlt 0) (not (null vu)))
+                (list (make-v2finding 19 "ERR_WOS_VLT_UI" "vault-ui forbidden when has_vault_mod=0")))
+               ((and (fx= hvlt 1) (not (has decl-doms 19)))
+                (list (make-v2finding 19 "ERR_WOS_VLT_UI" "dom 19 alien-key must be declared in manifest when has_vault_mod=1")))
+               ((and (fx= hvlt 1) (null vu))
+                (list (make-v2finding 19 "ERR_WOS_VLT_UI" "missing vault-ui when has_vault_mod=1")))
+               ((and (fx= hvlt 1) (not (null vu)))
+                (if (and (fx= vu 19) (has decl-doms vu) (fx= (fxand h19 4194304) 4194304) (fx= (fxand h19 12578879) 0))
+                  nil
+                  (list (make-v2finding 19 "ERR_WOS_VLT_UI" "vault-ui violates dom 19 or WC-HELD-VLT-UI-FORBID"))))
+               (t nil)))
+           ;; Bind digest checks
+           (bwl (v2spec-aoswl1 sp))
+           (f-bwl
+             (cond
+               ((and (fx= wlf 0) (not (null bwl)))
+                (list (make-v2finding 0 "ERR_WOS_WL_BIND" "bind aoswl1 forbidden when wl_flags=0")))
+               ((and (not (fx= wlf 0)) (or (null bwl) (not (nonzero-hex64-p bwl))))
+                (list (make-v2finding 0 "ERR_WOS_WL_BIND" "missing or malformed 64-hex bind aoswl1")))
+               (t nil)))
+           (bvp (v2spec-aosvp1 sp))
+           (f-bvp
+             (cond
+               ((and (fx= hvlt 0) (not (null bvp)))
+                (list (make-v2finding 0 "ERR_WOS_VLT_BIND" "bind aosvp1 forbidden when has_vault_mod=0")))
+               ((and (fx= hvlt 1) (or (null bvp) (not (nonzero-hex64-p bvp))))
+                (list (make-v2finding 0 "ERR_WOS_VLT_BIND" "missing or malformed 64-hex bind aosvp1")))
+               (t nil))))
+      (append fwlm fvlm (cdr p-wlc) (cdr p-vlc) (cdr p-drv) f-rad f-vh f-fs4 f-fs18 f-ks18 f-vsp f-vui f-bwl f-bvp)))
+
+  ;; Append comma-terminated integer list into sb (O(1) stack on Wasm32).
+  (def- i64s-canon-into! ((xs (list i64)) (sb !strbuf)) -> !strbuf
+    (if (null xs) sb (i64s-canon-into! (cdr xs) (strbuf-push-byte! (strbuf-push-str! sb (str (car xs))) 44))))
+
+  ;; Format integer list cleanly for canonical AOSW2 digest hashing.
+  (def- i64s-canon ((xs (list i64))) -> str
+    (strbuf-to-str (i64s-canon-into! xs (strbuf-new 64))))
+
+  ;; Append bracketed integer rows into sb (O(1) stack on Wasm32).
+  (def- irows-canon-into! ((rs (list (list i64))) (sb !strbuf)) -> !strbuf
+    (if (null rs) sb
+      (let* (((s1 !strbuf) (strbuf-push-byte! sb 91))
+             ((s2 !strbuf) (i64s-canon-into! (car rs) s1))
+             ((s3 !strbuf) (strbuf-push-str! s2 "];")))
+        (irows-canon-into! (cdr rs) s3))))
+
+  ;; Format list of integer rows cleanly for canonical AOSW2 digest hashing.
+  (def- irows-canon ((rs (list (list i64)))) -> str
+    (strbuf-to-str (irows-canon-into! rs (strbuf-new 128))))
+
+  ;; Deterministic SHA-256 hex digest covering V1 aosw1-digest plus every AOSW2 V2Spec field.
+  (def v2-spec-digest-hex ((v1-dig str) (sp V2Spec)) -> str
+    (let ((vu (v2spec-vlt-ui-dom sp)) (bw (v2spec-aoswl1 sp)) (bv (v2spec-aosvp1 sp)))
+      (s/bytes-to-hex
+        (sha256
+          (cat "AOSW2|" v1-dig "|wl=" (str (v2spec-wl-flags sp))
+               "|drv=" (irows-canon (v2spec-wl-drivers sp))
+               "|wlc=" (irows-canon (v2spec-wl-caps sp))
+               "|vp=" (i64s-canon (v2spec-vlt-prof sp))
+               "|vlc=" (irows-canon (v2spec-vlt-caps sp))
+               "|vs=" (i64s-canon (v2spec-vlt-space sp))
+               "|vu=" (if (null vu) "-" (str vu))
+               "|bwl=" (if (null bw) "-" bw)
+               "|bvp=" (if (null bv) "-" bv))))))
+
+  ;; Canonical AOSVP1 SHA-256 hex digest for a canonical tier computed via crypto-free os.vault_profiles (fails closed on Err).
+  (def v2-canonical-aosvp1-hex ((tier i64)) -> str
+    (let ((r (cond
+               ((fx= tier 4) (vprof/vlt-policy-digest-hex (vprof/vlt-demo-policy-t2-testbed)))
+               ((fx= tier 5) (vprof/vlt-policy-digest-hex (vprof/vlt-demo-policy-t3-wasm)))
+               ((fx= tier 6) (vprof/vlt-policy-digest-hex (vprof/vlt-demo-policy-t3-hw)))
+               (t (vprof/vlt-policy-digest-hex (vprof/vlt-demo-policy-t0-empty))))))
+      (if (res/ok-p r) (res/ok-val r) (error (cat "v2-canonical-aosvp1-hex failed: " (res/err-err r))))))
+
+  ;; Emit deterministic Lean 4 V2 theorems (Wireless + AlienKey Vault matrix & pinned canonical digests).
+  (def v2-canonical-cert-thms ((tier i64)) -> str
+    (let* ((wlf (ceil/os-whole-wl-flags tier))
+           (vf (ceil/os-whole-vault-flags tier))
+           (hv (nth-i vf 0)) (hn (nth-i vf 1)) (tp (nth-i vf 2)) (wd (nth-i vf 3))
+           (wl-dig (if (fx= wlf 0) "" (ceil/os-whole-aoswl1-t3hw-digest)))
+           (vp-dig (if (fx= hv 0) "" (v2-canonical-aosvp1-hex tier))))
+      (cat "def aoswl1Digest : String := \"" wl-dig "\"\n"
+           "def aosvp1Digest : String := \"" vp-dig "\"\n\n"
+           "theorem wos_v2_wl_profile_matrix_ok :\n"
+           "    os_net_wl_access_os_wl_profile_matrix_ok_typed (os_whole_access_os_wc_tier_wl_profile_typed " (str tier) ") "
+           (str wlf) " = true /\\ aoswl1Digest.length = " (str (len wl-dig)) " := by\n  decide\n\n"
+           "theorem wos_v2_vlt_profile_matrix_ok :\n"
+           "    os_vault_access_os_vlt_profile_matrix_ok_typed (os_whole_access_os_wc_tier_vlt_profile_typed " (str tier) ") "
+           (str hv) " " (str hn) " " (str tp) " " (str wd) " = true /\\ aosvp1Digest.length = " (str (len vp-dig)) " := by\n  decide\n\n")))
+
+  ;; Emit Lean 4 V2 theorems for a manifest-mode AOSW2 certificate.
+  (def v2-manifest-cert-thms ((tier i64) (sp V2Spec)) -> str
+    (let* ((wlf (v2spec-wl-flags sp))
+           (vp (v2spec-vlt-prof sp))
+           (hv (nth-i vp 0)) (hn (nth-i vp 1)) (tp (nth-i vp 2)) (wd (nth-i vp 3)))
+      (cat "theorem wos_v2_wl_profile_matrix_ok :\n"
+           "    os_net_wl_access_os_wl_profile_matrix_ok_typed (os_whole_access_os_wc_tier_wl_profile_typed " (str tier) ") "
+           (str wlf) " = true := by\n  decide\n\n"
+           "theorem wos_v2_vlt_profile_matrix_ok :\n"
+           "    os_vault_access_os_vlt_profile_matrix_ok_typed (os_whole_access_os_wc_tier_vlt_profile_typed " (str tier) ") "
+           (str hv) " " (str hn) " " (str tp) " " (str wd) " = true := by\n  decide\n\n")))
+)

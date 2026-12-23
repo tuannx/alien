@@ -1,6 +1,6 @@
 # Persistent Rope & RGA CRDT Benchmark (`bench/rope_crdt/`)
 
-Pinned, rotated, interleaved five-language benchmark comparing Alien (`lib/text/rope.aln` and `lib/crdt_rga.aln`, `-O2 --strict-types`) against C11 (`-O3 -march=native`, verified clean under ASan + UBSan + LSan with leak detection enabled), Go, Node.js, and Python across two text-editing workloads with exact final-document SHA-256 parity:
+Pinned, rotated, interleaved five-language benchmark comparing Alien (`lib/text/rope.aln` and `lib/store/crdt_rga.aln`, `-O2 --strict-types`) against C11 (`-O3 -march=native`, verified clean under ASan + UBSan + LSan with leak detection enabled), Go, Node.js, and Python across two text-editing workloads with exact final-document SHA-256 parity:
 
 - **`rope`:** 100,000 random edits (45% inserts, 45% deletes, 10% line fetches, persistent snapshot every 10,000 ops) on a ~1 MiB UTF-8 document.
 - **`rga`:** 50,000 collaborative edits across 3 RGA replicas exchanging ops one round late in shuffled order, then converging.

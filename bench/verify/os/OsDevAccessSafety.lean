@@ -1,7 +1,7 @@
 -- @alien-proof: extracted
 /-
   OsDevAccessSafety: universal Lean 4 safety theorems (H1..H27) over the mechanically extracted
-  HW-HAL Proven Device Access roots OsDevAccessExtracted (generated from lib/os_dev_access.aln by
+  HW-HAL Proven Device Access roots OsDevAccessExtracted (generated from lib/os/dev_access.aln by
   build/alien-lean). Every theorem carries inFix61 hypotheses on every Int parameter and is stated
   over the extracted _typed functions. Init-only Lean 4, zero sorry, zero axiom, zero native_decide.
 -/

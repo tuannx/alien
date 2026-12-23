@@ -20,7 +20,7 @@ static int cmp_u64(const void *a, const void *b) {
   return (x > y) - (x < y);
 }
 
-/* Exact 95-entry 5x8->8x16 glyph bitmap table from lib/os_ui_font.aln (ASCII 0x20..0x7e). */
+/* Exact 95-entry 5x8->8x16 glyph bitmap table from lib/os/ui_font.aln (ASCII 0x20..0x7e). */
 static const uint64_t k_font_bits[95] = {
   0ULL, 141872464000ULL, 354334801920ULL, 377229770048ULL, 154231044224ULL,
   887049440352ULL, 432068479392ULL, 141733920768ULL, 73291534400ULL, 279242150144ULL,
@@ -112,7 +112,7 @@ static void draw_text_clipped(uint8_t *fb, int fw, int fh, int x, int y, const c
   }
 }
 
-/* Exact match of lib/os_display_paint.aln os-paint-strip-scratch(1280, 40, st-strip, "12:00"). */
+/* Exact match of lib/os/display_paint.aln os-paint-strip-scratch(1280, 40, st-strip, "12:00"). */
 static void render_strip_matched(uint8_t *buf, int w, int sh) {
   const int btn_w = 40;
   const int slot_w = 136;
@@ -151,7 +151,7 @@ static inline void fill_row_span(uint8_t *row, int x0, int count, const uint8_t 
   for (int i = 0; i < count; i++) memcpy(dst + (size_t)i * 4, px, 4);
 }
 
-/* Delta-skipping 1-row glyph overwriter matching lib/os_display_paint.aln (draw-row-ow-full! + write-glyph-delta!).
+/* Delta-skipping 1-row glyph overwriter matching lib/os/display_paint.aln (draw-row-ow-full! + write-glyph-delta!).
  * Each 5x8 glyph is < 2^40, so (packed >> (sh + 5)) is 0 on row 0 and the prior row's 5-bit mask on rows 1..7. */
 static inline void draw_text_delta_1row(uint8_t *row, int x, const char *s, int sh,
                                         const uint8_t fg[4], const uint8_t bg[4]) {
@@ -172,7 +172,7 @@ static inline void draw_text_delta_1row(uint8_t *row, int x, const char *s, int 
   }
 }
 
-/* Algorithm-matched 1-row L1 scratch strip verifier mirroring lib/os_display_paint.aln (os-paint-strip-verify).
+/* Algorithm-matched 1-row L1 scratch strip verifier mirroring lib/os/display_paint.aln (os-paint-strip-verify).
  * Rasterizes every row 0..sh-1 into caller-owned w*4-byte scratch row and compares all w*sh*4 bytes via memcmp. */
 #if defined(__GNUC__) && !defined(__clang__)
 __attribute__((noinline, noipa))
@@ -284,7 +284,7 @@ static void blit_opaque_2d(uint8_t *dst, int dw, int dx, int dy, const uint8_t *
 
 static volatile uint64_t g_sink = 0;
 
-/* Algorithm-matched 29-argument Root 6 predicate from lib/os_ui_access.aln (os-ui-commit-allowed-core),
+/* Algorithm-matched 29-argument Root 6 predicate from lib/os/ui_access.aln (os-ui-commit-allowed-core),
  * using the identical branchless 64-bit bitwise range/equality fold (uint64_t arithmetic avoids signed
  * overflow UB in C11). Non-static + noinline/noipa prevents GCC IPA-CP from cloning
  * root6_commit_ok.constprop.0 and folding 23 of the 29 arguments into constants across the benchmark call site. */

@@ -37,7 +37,8 @@ _Static_assert(DT_F32 == 0 && DT_F64 == 1 && DT_I32 == 2 && DT_U32 == 3 && DT_I6
                POP_TBE_FWD == 26 && POP_TBE_BWD_ADAGRAD == 27 && POP_TBE_QUANT_FWD == 28 &&
                POP_INTERACT_DOT_FWD == 29 && POP_INTERACT_DOT_BWD == 30 && POP_GEMM_EPI == 32 &&
                POP_ALLOC == 40 && POP_TOPK_F32 == 41 && POP_LT_GEMM == 43 && POP_ADAMW_MULTI == 50 && POP_ADAMW_AMP_MULTI == 51 &&
-               POP_GRAD_NORM_MULTI == 52 && POP_EMB_BAG_MULTI == 54 && POP_EMB_BAG_BWD_MULTI == 55 && POP_RWAD_MULTI == 56, "RtDtype/RtPlanOpKind pin mismatch");
+               POP_GRAD_NORM_MULTI == 52 && POP_EMB_BAG_MULTI == 54 && POP_EMB_BAG_BWD_MULTI == 55 &&
+               POP_RWAD_MULTI == 56 && POP_MUON_GNS_MULTI == 57, "RtDtype/RtPlanOpKind pin mismatch");
 
 /* Freestanding Typed Alien-S leaves (ext/ml/kernels/rt_dlpack_leaves.aln -> rt_dlpack_leaves.o). */
 extern int32_t dlp_as_ptr_aligned(uint64_t addr, uint64_t nbytes, uint64_t elem_size);

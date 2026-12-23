@@ -45,23 +45,16 @@ theorem alignUp64_mod (n : Nat) : alignUp64 n % 64 = 0 := by
   unfold alignUp64; exact Nat.mul_mod_left _ _
 
 theorem alignUp64_ge (n : Nat) : n ≤ alignUp64 n := by
-  unfold alignUp64
-  have := Nat.div_add_mod (n + 63) 64
-  have := Nat.mod_lt (n + 63) (show 0 < 64 by omega)
-  rw [Nat.mul_comm] at *; omega
+  unfold alignUp64; omega
 
 theorem alignUp64_lt (n : Nat) : alignUp64 n < n + 64 := by
-  unfold alignUp64
-  have := Nat.div_add_mod (n + 63) 64
-  rw [Nat.mul_comm] at *; omega
+  unfold alignUp64; omega
 
 theorem alignUp64_mono (a b : Nat) (h : a ≤ b) : alignUp64 a ≤ alignUp64 b := by
-  unfold alignUp64
-  exact Nat.mul_le_mul_right 64 (Nat.div_le_div_right (by omega))
+  unfold alignUp64; exact Nat.mul_le_mul_right 64 (Nat.div_le_div_right (by omega))
 
 theorem alignUp64_of_aligned (n : Nat) (h : n % 64 = 0) : alignUp64 n = n := by
-  have h1 := alignUp64_ge n; have h2 := alignUp64_lt n; have h3 := alignUp64_mod n
-  omega
+  unfold alignUp64; omega
 
 theorem alignUp64_idem (n : Nat) : alignUp64 (alignUp64 n) = alignUp64 n :=
   alignUp64_of_aligned _ (alignUp64_mod n)
@@ -69,60 +62,35 @@ theorem alignUp64_idem (n : Nat) : alignUp64 (alignUp64 n) = alignUp64 n :=
 /-- The C mask `x & ~(size_t)63` on a 64-bit value rounds down to a multiple of 64. -/
 theorem mask_eq_round_down (x : Nat) (hx : x < 2 ^ 64) :
     x &&& (2 ^ 64 - 64) = x / 64 * 64 := by
-  apply Nat.eq_of_testBit_eq
-  intro i
-  rw [Nat.testBit_and]
-  by_cases hi : i < 6
-  · have hm : (2 ^ 64 - 64).testBit i = false := by
-      have : (2 ^ 64 - 64) = 2 ^ 6 * (2 ^ 58 - 1) := by decide
-      rw [this, Nat.testBit_two_pow_mul]; simp; omega
-    have hr : (x / 64 * 64).testBit i = false := by
-      rw [show x / 64 * 64 = 2 ^ 6 * (x / 2 ^ 6) by rw [Nat.mul_comm], Nat.testBit_two_pow_mul]
-      simp; omega
-    rw [hm, hr]; simp
-  · by_cases hi2 : i < 64
-    · have hm : (2 ^ 64 - 64).testBit i = true := by
-        have : (2 ^ 64 - 64) = 2 ^ 6 * (2 ^ 58 - 1) := by decide
-        rw [this, Nat.testBit_two_pow_mul]
-        simp only [Bool.and_eq_true, decide_eq_true_eq]
-        refine ⟨by omega, ?_⟩
-        rw [Nat.testBit_two_pow_sub_one]; simp; omega
-      have hr : (x / 64 * 64).testBit i = x.testBit i := by
-        rw [show x / 64 * 64 = 2 ^ 6 * (x / 2 ^ 6) by rw [Nat.mul_comm], Nat.testBit_two_pow_mul,
-          Nat.testBit_div_two_pow]
-        simp only [show 6 ≤ i by omega, decide_true, Bool.true_and]
-        congr 1; omega
-      rw [hm, hr]; simp
-    · have hx' : x.testBit i = false :=
-        Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hx (Nat.pow_le_pow_right (by omega) (by omega)))
-      have hr : (x / 64 * 64).testBit i = false := by
-        apply Nat.testBit_lt_two_pow
-        have : x / 64 * 64 ≤ x := Nat.div_mul_le_self x 64
-        exact Nat.lt_of_le_of_lt this (Nat.lt_of_lt_of_le hx (Nat.pow_le_pow_right (by omega) (by omega)))
-      rw [hx', hr]; simp
+  apply Nat.eq_of_testBit_eq; intro i
+  rw [Nat.testBit_and, show 2 ^ 64 - 64 = 2 ^ 6 * (2 ^ 58 - 1) by decide,
+    show x / 64 * 64 = 2 ^ 6 * (x / 2 ^ 6) by rw [Nat.mul_comm], Nat.testBit_two_pow_mul,
+    Nat.testBit_two_pow_mul, Nat.testBit_two_pow_sub_one, Nat.testBit_div_two_pow]
+  by_cases hi : 6 <= i
+  . by_cases h2 : i < 64
+    . simp [hi, Nat.sub_add_cancel hi, show i - 6 < 58 by omega]
+    . simp [hi, Nat.sub_add_cancel hi, show Not (i - 6 < 58) by omega, Nat.testBit_lt_two_pow
+        (Nat.lt_of_lt_of_le hx (Nat.pow_le_pow_right (by omega) (Nat.le_of_not_lt h2)))]
+  . simp [hi]
 
 /-- With a 64-multiple redzone (`0` or ASan's `64`), block sizes are 64-multiples. -/
 theorem blockBytes_mod (rz n : Nat) (hrz : rz % 64 = 0) : blockBytes rz n % 64 = 0 := by
-  unfold blockBytes; have := alignUp64_mod n
-  simp only; split <;> omega
+  simp only [blockBytes]; have := alignUp64_mod n; split <;> omega
 
 /-- The raw `rec_nbytes` plus the trailing redzone fit inside the block. -/
 theorem blockBytes_fits (rz n : Nat) : n + rz ≤ blockBytes rz n := by
-  unfold blockBytes; have := alignUp64_ge n
-  simp only; split <;> omega
+  simp only [blockBytes]; have := alignUp64_ge n; split <;> omega
 
 /-- Every block is at least one cache line plus the redzone. -/
 theorem blockBytes_min (rz n : Nat) : 64 + rz ≤ blockBytes rz n := by
-  unfold blockBytes; simp only; split <;> omega
+  simp only [blockBytes]; split <;> omega
 
 /-- Padding waste is below one cache line for non-empty buffers. -/
 theorem blockBytes_tight (rz n : Nat) (hn : 1 ≤ n) : blockBytes rz n < n + 64 + rz := by
-  unfold blockBytes; have := alignUp64_lt n
-  simp only; split <;> omega
+  simp only [blockBytes]; have := alignUp64_lt n; split <;> omega
 
 theorem blockBytes_mono (rz a b : Nat) (h : a ≤ b) : blockBytes rz a ≤ blockBytes rz b := by
-  unfold blockBytes; have := alignUp64_mono a b h
-  simp only; split <;> split <;> omega
+  simp only [blockBytes]; have := alignUp64_mono a b h; split <;> split <;> omega
 
 /-! ## 2. The best-fit gap scan of `rt_plan_arena_build` -/
 
@@ -181,85 +149,28 @@ theorem scanL_spec (sz s e : Nat) :
       (∀ b, (Q b ∨ b ∈ l) → overlapT b s e → b.off + b.size ≤ (scanL sz s e l pe best).1) ∧
       (∀ g o, (scanL sz s e l pe best).2 = some (g, o) →
         ∀ b, (Q b ∨ b ∈ l) → overlapT b s e → bytesDisjoint o sz b.off b.size) := by
-  intro l
-  induction l with
+  intro l; induction l with
   | nil =>
-    intro pe best Q _ h1 h2
-    simp only [scanL, List.not_mem_nil, or_false]
-    exact ⟨h1, fun g o hb b hq ho => (h2 g o hb).1 b hq ho⟩
+    intro pe best Q _ h1 h2; simp only [scanL, List.not_mem_nil, or_false]
+    exact .intro h1 fun g o hb => (h2 g o hb).1
   | cons x xs ih =>
     intro pe best Q hs h1 h2
-    have hsx : ∀ b ∈ xs, x.off ≤ b.off := (List.pairwise_cons.mp hs).1
-    have hs' : SortedOff xs := (List.pairwise_cons.mp hs).2
-    simp only [scanL]
-    by_cases hov : overlapT x s e
-    · simp only [hov, ite_true]
-      let Q' : Blk → Prop := fun b => Q b ∨ b = x
-      have r := ih (if x.off + x.size > pe then x.off + x.size else pe)
-        (if better sz pe x best then some (x.off - pe, pe) else best) Q' hs'
-        (by
-          intro b hb hob
-          rcases hb with hb | hb
-          · have := h1 b hb hob; split <;> omega
-          · subst hb; split <;> omega)
-        (by
-          intro g o hbo
-          by_cases hbt : better sz pe x best = true
-          · simp only [hbt, ite_true, Option.some.injEq, Prod.mk.injEq] at hbo
-            obtain ⟨_, rfl⟩ := hbo
-            simp only [better, Bool.and_eq_true, decide_eq_true_eq] at hbt
-            obtain ⟨⟨hpe, hsz⟩, _⟩ := hbt
-            refine ⟨?_, ?_⟩
-            · intro b hb hob
-              rcases hb with hb | hb
-              · exact Or.inr (h1 b hb hob)
-              · subst hb; left; omega
-            · intro b hb; have := hsx b hb; omega
-          · simp only [hbt, Bool.false_eq_true, ite_false] at hbo
-            obtain ⟨hq, hl⟩ := h2 g o hbo
-            refine ⟨?_, fun b hb => hl b (List.mem_cons_of_mem _ hb)⟩
-            intro b hb hob
-            rcases hb with hb | hb
-            · exact hq b hb hob
-            · subst hb; left; exact hl _ List.mem_cons_self)
-      refine ⟨fun b hb hob => r.1 b ?_ hob, fun g o hr b hb hob => r.2 g o hr b ?_ hob⟩
-      · rcases hb with hb | hb
-        · exact Or.inl (Or.inl hb)
-        · rcases List.mem_cons.mp hb with hb | hb
-          · exact Or.inl (Or.inr hb)
-          · exact Or.inr hb
-      · rcases hb with hb | hb
-        · exact Or.inl (Or.inl hb)
-        · rcases List.mem_cons.mp hb with hb | hb
-          · exact Or.inl (Or.inr hb)
-          · exact Or.inr hb
-    · simp only [hov, ite_false]
-      let Q' : Blk → Prop := fun b => Q b ∨ b = x
-      have r := ih pe best Q' hs'
-        (by
-          intro b hb hob
-          rcases hb with hb | hb
-          · exact h1 b hb hob
-          · subst hb; exact absurd hob hov)
-        (by
-          intro g o hbo
-          obtain ⟨hq, hl⟩ := h2 g o hbo
-          refine ⟨?_, fun b hb => hl b (List.mem_cons_of_mem _ hb)⟩
-          intro b hb hob
-          rcases hb with hb | hb
-          · exact hq b hb hob
-          · subst hb; exact absurd hob hov)
-      refine ⟨fun b hb hob => r.1 b ?_ hob, fun g o hr b hb hob => r.2 g o hr b ?_ hob⟩
-      · rcases hb with hb | hb
-        · exact Or.inl (Or.inl hb)
-        · rcases List.mem_cons.mp hb with hb | hb
-          · exact Or.inl (Or.inr hb)
-          · exact Or.inr hb
-      · rcases hb with hb | hb
-        · exact Or.inl (Or.inl hb)
-        · rcases List.mem_cons.mp hb with hb | hb
-          · exact Or.inl (Or.inr hb)
-          · exact Or.inr hb
+    have hsx := (List.pairwise_cons.mp hs).1
+    simp only [scanL, List.mem_cons, <- or_assoc]
+    by_cases hov : overlapT x s e <;> simp only [hov, ite_true, ite_false] <;>
+      refine ih _ _ (fun b => Q b \/ b = x) (List.pairwise_cons.mp hs).2 (fun b hb hob => ?_)
+        (fun g o hbo => ?_) <;> try split at hbo
+    all_goals first
+      | rcases hb with hb | rfl <;> (try have := h1 b hb hob) <;> (try split) <;>
+          first | omega | exact absurd hob hov
+      | have h2' := h2 g o hbo
+        refine And.intro (fun b hb hob => ?_) (fun b hb => h2'.2 b (List.mem_cons_of_mem _ hb))
+        rcases hb with hb | rfl; exact h2'.1 b hb hob; exact Or.inl (h2'.2 _ List.mem_cons_self)
+      | rename_i hbt
+        simp only [Option.some.injEq, Prod.mk.injEq] at hbo
+        simp only [better, Bool.and_eq_true, decide_eq_true_eq] at hbt
+        refine And.intro (fun b hb hob => ?_) (fun b hb => by have := hsx b hb; omega)
+        rcases hb with hb | rfl; exact Or.inr (by have := h1 b hb hob; omega); exact Or.inl (by omega)
 
 /-- Core non-aliasing: the chosen offset is byte-disjoint from every placed
     block whose live interval overlaps the candidate's `[s, e]`. -/
@@ -267,12 +178,9 @@ theorem chosen_disjoint (rz sz s e : Nat) (placed : List Blk) (hs : SortedOff pl
     ∀ b ∈ placed, overlapT b s e → bytesDisjoint (chosen rz sz s e placed) sz b.off b.size := by
   have r := scanL_spec sz s e placed rz none (fun _ => False) hs
     (fun b hb _ => absurd hb id) (fun g o h => by cases h)
-  intro b hb hob
-  unfold chosen
-  split
-  · rename_i g o heq
-    exact r.2 g o heq b (Or.inr hb) hob
-  · exact Or.inr (r.1 b (Or.inr hb) hob)
+  intro b hb hob; unfold chosen; split
+  . rename_i heq; exact r.2 _ _ heq b (Or.inr hb) hob
+  . exact Or.inr (r.1 b (Or.inr hb) hob)
 
 /-- `prev_end` never drops below its start and every best offset is a past `prev_end`. -/
 theorem scanL_lower (sz s e lo : Nat) :
@@ -280,27 +188,18 @@ theorem scanL_lower (sz s e lo : Nat) :
       lo ≤ pe → (∀ g o, best = some (g, o) → lo ≤ o) →
       lo ≤ (scanL sz s e l pe best).1 ∧
       (∀ g o, (scanL sz s e l pe best).2 = some (g, o) → lo ≤ o) := by
-  intro l
-  induction l with
-  | nil => intro pe best h1 h2; exact ⟨h1, h2⟩
+  intro l; induction l with
+  | nil => exact fun _ _ h1 h2 => And.intro h1 h2
   | cons x xs ih =>
-    intro pe best h1 h2
-    simp only [scanL]
-    split
-    · apply ih
-      · split <;> omega
-      · intro g o hb
-        split at hb
-        · simp only [Option.some.injEq, Prod.mk.injEq] at hb; omega
-        · exact h2 g o hb
-    · exact ih pe best h1 h2
+    intro pe best h1 h2; simp only [scanL]; split
+    . refine ih _ _ (by split <;> omega) (fun g o hb => ?_)
+      split at hb; (simp only [Option.some.injEq, Prod.mk.injEq] at hb; omega); exact h2 g o hb
+    . exact ih pe best h1 h2
 
 /-- Leading redzone: no block starts below `RT_ARENA_REDZONE`. -/
 theorem chosen_ge_rz (rz sz s e : Nat) (placed : List Blk) : rz ≤ chosen rz sz s e placed := by
   have r := scanL_lower sz s e rz placed rz none (Nat.le_refl _) (fun g o h => by cases h)
-  unfold chosen; split
-  · rename_i g o heq; exact r.2 g o heq
-  · exact r.1
+  unfold chosen; split; (rename_i heq; exact r.2 _ _ heq); exact r.1
 
 /-- Alignment is preserved by the scan when all offsets and sizes are aligned. -/
 theorem scanL_aligned (sz s e : Nat) :
@@ -309,31 +208,22 @@ theorem scanL_aligned (sz s e : Nat) :
       (∀ g o, best = some (g, o) → o % 64 = 0) →
       (scanL sz s e l pe best).1 % 64 = 0 ∧
       (∀ g o, (scanL sz s e l pe best).2 = some (g, o) → o % 64 = 0) := by
-  intro l
-  induction l with
-  | nil => intro pe best _ h1 h2; exact ⟨h1, h2⟩
+  intro l; induction l with
+  | nil => exact fun _ _ _ h1 h2 => And.intro h1 h2
   | cons x xs ih =>
     intro pe best ha h1 h2
     have hx := ha x List.mem_cons_self
-    have ha' : ∀ b ∈ xs, b.off % 64 = 0 ∧ b.size % 64 = 0 :=
-      fun b hb => ha b (List.mem_cons_of_mem _ hb)
-    simp only [scanL]
-    split
-    · apply ih _ _ ha'
-      · split <;> omega
-      · intro g o hb
-        split at hb
-        · simp only [Option.some.injEq, Prod.mk.injEq] at hb; omega
-        · exact h2 g o hb
-    · exact ih pe best ha' h1 h2
+    have ha' := fun b hb => ha b (List.mem_cons_of_mem x hb)
+    simp only [scanL]; split
+    . refine ih _ _ ha' (by split <;> omega) (fun g o hb => ?_)
+      split at hb; (simp only [Option.some.injEq, Prod.mk.injEq] at hb; omega); exact h2 g o hb
+    . exact ih pe best ha' h1 h2
 
 theorem chosen_aligned (rz sz s e : Nat) (placed : List Blk)
     (ha : ∀ b ∈ placed, b.off % 64 = 0 ∧ b.size % 64 = 0) (hrz : rz % 64 = 0) :
     chosen rz sz s e placed % 64 = 0 := by
   have r := scanL_aligned sz s e placed rz none ha hrz (fun g o h => by cases h)
-  unfold chosen; split
-  · rename_i g o heq; exact r.2 g o heq
-  · exact r.1
+  unfold chosen; split; (rename_i heq; exact r.2 _ _ heq); exact r.1
 
 /-! ## 3. The whole build: insertion, non-aliasing, alignment and bounds -/
 
@@ -346,32 +236,18 @@ def insertOff (b : Blk) : List Blk → List Blk
 theorem mem_insertOff (b x : Blk) (l : List Blk) : x ∈ insertOff b l ↔ x = b ∨ x ∈ l := by
   induction l with
   | nil => simp [insertOff]
-  | cons y ys ih =>
-    simp only [insertOff]
-    split
-    · simp
-    · simp only [List.mem_cons, ih]; constructor <;> intro h <;> rcases h with h | h | h <;> simp [h]
+  | cons y ys ih => simp only [insertOff]; split <;> simp [ih, or_left_comm]
 
 theorem insertOff_sorted (b : Blk) (l : List Blk) (hs : SortedOff l) : SortedOff (insertOff b l) := by
   induction l with
   | nil => simp [insertOff, SortedOff]
   | cons y ys ih =>
-    have hy : ∀ z ∈ ys, y.off ≤ z.off := (List.pairwise_cons.mp hs).1
-    have hys : SortedOff ys := (List.pairwise_cons.mp hs).2
-    simp only [insertOff]
-    split
-    · rename_i hgt
-      refine List.Pairwise.cons ?_ hs
-      intro z hz
-      rcases List.mem_cons.mp hz with hz | hz
-      · subst hz; omega
-      · have := hy z hz; omega
-    · rename_i hle
-      refine List.Pairwise.cons ?_ (ih hys)
-      intro z hz
-      rcases (mem_insertOff b z ys).mp hz with hz | hz
-      · subst hz; omega
-      · exact hy z hz
+    have hy := (List.pairwise_cons.mp hs).1
+    simp only [insertOff]; split
+    . refine List.Pairwise.cons (fun z hz => ?_) hs
+      rcases List.mem_cons.mp hz with rfl | hz; omega; have := hy z hz; omega
+    . refine List.Pairwise.cons (fun z hz => ?_) (ih (List.pairwise_cons.mp hs).2)
+      rcases (mem_insertOff b z ys).mp hz with rfl | hz; omega; exact hy z hz
 
 /-- A plan intermediate to place: `op_idx`, `last_use[op_idx]`, aligned bytes. -/
 structure Cand where
@@ -409,37 +285,21 @@ theorem build_inv (rz maxB : Nat) :
     ∀ (cs : List Cand) (placed : List Blk) (total : Nat) (res : List Blk × Nat),
       BuildInv rz maxB placed total → build rz maxB cs placed total = some res →
       BuildInv rz maxB res.1 res.2 := by
-  intro cs
-  induction cs with
+  intro cs; induction cs with
   | nil => intro placed total res h hb; simp [build] at hb; subst hb; exact h
   | cons c cs ih =>
-    intro placed total res h hb
-    simp only [build] at hb
-    split at hb
-    · cases hb
-    · rename_i hmax
-      apply ih _ _ res _ hb
-      obtain ⟨hs, hd, hr, ht⟩ := h
-      let nb : Blk := ⟨chosen rz c.sz c.s c.e placed, c.sz, c.s, c.e⟩
-      have hnew : ∀ b ∈ placed, overlapT b c.s c.e →
-          bytesDisjoint nb.off nb.size b.off b.size :=
-        chosen_disjoint rz c.sz c.s c.e placed hs
-      refine ⟨insertOff_sorted _ _ hs, ?_, ?_, ?_⟩
-      · intro a ha b hb' hne hov
-        rcases (mem_insertOff _ a placed).mp ha with ha | ha <;>
-        rcases (mem_insertOff _ b placed).mp hb' with hb' | hb'
-        · subst ha hb'; exact absurd rfl hne
-        · subst ha
-          exact hnew b hb' ⟨hov.2, hov.1⟩
-        · subst hb'
-          exact bytesDisjoint_symm _ _ _ _ (hnew a ha ⟨hov.1, hov.2⟩)
-        · exact hd a ha b hb' hne hov
-      · intro a ha
-        rcases (mem_insertOff _ a placed).mp ha with ha | ha
-        · subst ha
-          exact ⟨chosen_ge_rz rz c.sz c.s c.e placed, by simp only; split <;> omega⟩
-        · have := hr a ha; exact ⟨this.1, by split <;> omega⟩
-      · split <;> omega
+    intro placed total res h hb; simp only [build] at hb; split at hb; cases hb
+    have ht := h.2.2.2
+    refine ih _ _ res (And.intro (insertOff_sorted _ _ h.1) (And.intro ?_ (And.intro ?_ (by split <;> omega)))) hb
+    . intro a ha b hb' hne hov
+      have hnew := chosen_disjoint rz c.sz c.s c.e placed h.1
+      rcases (mem_insertOff _ _ _).mp ha with rfl | ha <;> rcases (mem_insertOff _ _ _).mp hb' with rfl | hb' <;>
+        first | exact absurd rfl hne | exact hnew b hb' (And.intro hov.2 hov.1)
+              | exact bytesDisjoint_symm _ _ _ _ (hnew a ha hov) | exact h.2.1 a ha b hb' hne hov
+    . intro a ha
+      rcases (mem_insertOff _ a placed).mp ha with rfl | ha
+      . exact And.intro (chosen_ge_rz rz c.sz c.s c.e placed) (by simp only; split <;> omega)
+      . exact And.intro (h.2.2.1 a ha).1 (by have := (h.2.2.1 a ha).2; split <;> omega)
 
 /-- Every successfully built arena satisfies the invariant. -/
 theorem build_sound (rz maxB : Nat) (cs : List Cand) (res : List Blk × Nat)
@@ -460,12 +320,8 @@ theorem build_sharing_needs_disjoint_lifetimes (rz maxB : Nat) (cs : List Cand)
     (a b : Blk) (ha : a ∈ res.1) (hb' : b ∈ res.1) (hne : a.s ≠ b.s)
     (hshare : ¬ bytesDisjoint a.off a.size b.off b.size) : a.e < b.s ∨ b.e < a.s := by
   have := build_disjoint rz maxB cs res hb a ha b hb' hne
-  unfold liveOverlap at this
-  by_cases h1 : a.s ≤ b.e <;> by_cases h2 : b.s ≤ a.e
-  · exact absurd (this ⟨h1, h2⟩) hshare
-  · omega
-  · omega
-  · omega
+  by_cases h1 : a.s <= b.e <;> by_cases h2 : b.s <= a.e <;>
+    first | omega | exact absurd (this (And.intro h1 h2)) hshare
 
 /-- Blocks live at the same op `t` never alias (the arena is safe while op `t` runs). -/
 theorem build_live_at_same_op (rz maxB : Nat) (cs : List Cand) (res : List Blk × Nat)
@@ -495,19 +351,15 @@ theorem build_sizes (rz maxB : Nat) :
     ∀ (cs : List Cand) (placed : List Blk) (total : Nat) (res : List Blk × Nat),
       build rz maxB cs placed total = some res →
       ∀ a ∈ res.1, a ∈ placed ∨ ∃ c ∈ cs, a.size = c.sz ∧ a.s = c.s ∧ a.e = c.e := by
-  intro cs
-  induction cs with
+  intro cs; induction cs with
   | nil => intro placed total res hb a ha; simp [build] at hb; subst hb; exact Or.inl ha
   | cons c cs ih =>
-    intro placed total res hb a ha
-    simp only [build] at hb
-    split at hb
-    · cases hb
-    · rcases ih _ _ res hb a ha with h | ⟨c', hc', h'⟩
-      · rcases (mem_insertOff _ a placed).mp h with h | h
-        · subst h; exact Or.inr ⟨c, List.mem_cons_self, rfl, rfl, rfl⟩
-        · exact Or.inl h
-      · exact Or.inr ⟨c', List.mem_cons_of_mem _ hc', h'⟩
+    intro placed total res hb a ha; simp only [build] at hb; split at hb; cases hb
+    rcases ih _ _ res hb a ha with h | h
+    . rcases (mem_insertOff _ a placed).mp h with rfl | h
+      . exact Or.inr (.intro c (.intro List.mem_cons_self (.intro rfl (.intro rfl rfl))))
+      . exact Or.inl h
+    . exact h.elim fun c' h => Or.inr (.intro c' (.intro (List.mem_cons_of_mem _ h.1) h.2))
 
 /-- Alignment: with 64-multiple sizes and redzone, every offset is 64-aligned. -/
 theorem build_aligned (rz maxB : Nat) (hrz : rz % 64 = 0) :
@@ -516,20 +368,14 @@ theorem build_aligned (rz maxB : Nat) (hrz : rz % 64 = 0) :
       (∀ b ∈ placed, b.off % 64 = 0 ∧ b.size % 64 = 0) →
       build rz maxB cs placed total = some res →
       ∀ a ∈ res.1, a.off % 64 = 0 ∧ a.size % 64 = 0 := by
-  intro cs
-  induction cs with
+  intro cs; induction cs with
   | nil => intro placed total res _ hp hb; simp [build] at hb; subst hb; exact hp
   | cons c cs ih =>
-    intro placed total res hc hp hb
-    simp only [build] at hb
-    split at hb
-    · cases hb
-    · apply ih _ _ res (fun c' hc' => hc c' (List.mem_cons_of_mem _ hc')) _ hb
-      intro b hb'
-      rcases (mem_insertOff _ b placed).mp hb' with h | h
-      · subst h
-        exact ⟨chosen_aligned rz c.sz c.s c.e placed hp hrz, hc c List.mem_cons_self⟩
-      · exact hp b h
+    intro placed total res hc hp hb; simp only [build] at hb; split at hb; cases hb
+    refine ih _ _ res (fun c' hc' => hc c' (List.mem_cons_of_mem _ hc')) (fun b hb' => ?_) hb
+    rcases (mem_insertOff _ b placed).mp hb' with rfl | h
+    . exact And.intro (chosen_aligned rz c.sz c.s c.e placed hp hrz) (hc c List.mem_cons_self)
+    . exact hp b h
 
 /-- Redzone separation: if each block holds `raw` data bytes with
     `raw + rz ≤ size` (`blockBytes_fits`), the data of two simultaneously live
@@ -580,128 +426,77 @@ def RInv (before : Nat → Bool) (st : RS) : Prop :=
   (∀ j, st.written ≤ j → st.reg j = 0)
 
 theorem rinv_init (before : Nat → Bool) : RInv before ⟨before, fun _ => 0, 0⟩ := by
-  refine ⟨?_, ?_, ?_, ?_⟩
-  · intro h; simp
-  · intro j hj; exact absurd rfl hj
-  · intro j k hj; exact absurd rfl hj
-  · intro j _; rfl
+  exact And.intro (fun _ => by simp) (And.intro (fun _ hj => absurd rfl hj)
+    (And.intro (fun _ _ hj => absurd rfl hj) (fun _ _ => rfl)))
 
 theorem rinv_alloc (before : Nat → Bool) (st : RS) (h : Nat) (hi : RInv before st)
     (h0 : h ≠ 0) (hf : st.live h = false) : RInv before (allocS st h) := by
   obtain ⟨hl, hb, hu, hw⟩ := hi
-  have hnb : before h = false := by
-    cases hbh : before h
-    · rfl
-    · have := (hl h).mpr (Or.inl hbh); rw [hf] at this; cases this
-  have hnr : ∀ j, st.reg j ≠ h := by
-    intro j hj
-    by_cases hjw : st.written ≤ j
-    · rw [hw j hjw] at hj; exact h0 hj.symm
-    · have := (hl h).mpr (Or.inr ⟨j, by omega, hj, h0⟩); rw [hf] at this; cases this
-  refine ⟨?_, ?_, ?_, ?_⟩
-  · intro x
-    simp only [allocS, upd]
+  have hn : Not (before h = true \/ exists j, j < st.written /\ st.reg j = h /\ Not (h = 0)) :=
+    fun p => by have := (hl h).mpr p; rw [hf] at this; cases this
+  have hnr : forall j, Not (st.reg j = h) := fun j hj => if hjw : st.written <= j then
+    h0 (hj.symm.trans (hw j hjw)) else hn (Or.inr (.intro j (.intro (by omega) (.intro hj h0))))
+  refine And.intro (fun x => ?_) (And.intro (fun j hj => ?_) (And.intro (fun j k hj hjk => ?_) (fun j hj => ?_)))
+  . simp only [allocS, upd]
     by_cases hx : x = h
-    · subst hx; simp only [ite_true, true_iff]
-      exact Or.inr ⟨st.written, by omega, by simp, h0⟩
-    · simp only [hx, ite_false]
-      rw [hl x]
-      constructor
-      · rintro (hx' | ⟨j, hj, hr, hn⟩)
-        · exact Or.inl hx'
-        · refine Or.inr ⟨j, by omega, ?_, hn⟩
-          have : j ≠ st.written := by intro e; subst e; exact hn (hr ▸ hw _ (Nat.le_refl _))
-          simp [this, hr]
-      · rintro (hx' | ⟨j, hj, hr, hn⟩)
-        · exact Or.inl hx'
-        · by_cases hjw : j = st.written
-          · subst hjw; simp at hr; exact absurd hr.symm hx
-          · simp only [hjw, ite_false] at hr
-            exact Or.inr ⟨j, by omega, hr, hn⟩
-  · intro j hj
-    simp only [allocS, upd] at hj ⊢
-    by_cases hjw : j = st.written
-    · simp only [hjw, ite_true]; exact hnb
-    · simp only [hjw, ite_false] at hj ⊢; exact hb j hj
-  · intro j k hj hjk
-    simp only [allocS, upd] at hj hjk
-    by_cases hjw : j = st.written <;> by_cases hkw : k = st.written
-    · omega
-    · simp only [hjw, hkw, ite_true, ite_false] at hjk; exact absurd hjk.symm (hnr k)
-    · simp only [hjw, hkw, ite_true, ite_false] at hjk; exact absurd hjk (hnr j)
-    · simp only [hjw, hkw, ite_false] at hj hjk; exact hu j k hj hjk
-  · intro j hj
-    simp only [allocS, upd]
-    have : j ≠ st.written := by simp only [allocS] at hj; omega
-    simp only [this, ite_false]; exact hw j (by simp only [allocS] at hj; omega)
+    . subst hx; simp only [ite_true, true_iff]
+      exact Or.inr (.intro st.written (.intro (by omega) (.intro (ite_eq_left rfl) h0)))
+    . simp only [hx, ite_false]; rw [hl x]
+      refine Iff.intro (Or.imp_right fun p => ?_) (Or.imp_right fun p => ?_) <;> cases p <;> rename_i j p <;>
+        by_cases hjw : j = st.written
+      . subst hjw; exact absurd (p.2.1.symm.trans (hw _ (Nat.le_refl _))) p.2.2
+      . exact .intro j (.intro (by omega) (.intro (by rw [ite_eq_right hjw]; exact p.2.1) p.2.2))
+      . subst hjw; rw [ite_eq_left rfl] at p; exact absurd p.2.1.symm hx
+      . rw [ite_eq_right hjw] at p; exact .intro j (.intro (by omega) p.2)
+  . simp only [allocS, upd] at hj |-
+    split <;> rename_i hjw; exact Bool.eq_false_iff.mpr fun e => hn (Or.inl e)
+    rw [ite_eq_right hjw] at hj; exact hb j hj
+  . simp only [allocS, upd] at hj hjk
+    by_cases hjw : j = st.written <;> by_cases hkw : k = st.written <;>
+      simp only [hjw, hkw, ite_true, ite_false] at hj hjk <;>
+      first | exact hu j k hj hjk | exact absurd hjk.symm (hnr k) | exact absurd hjk (hnr j) | omega
+  . simp only [allocS] at hj
+    simp only [allocS, upd, show Not (j = st.written) by omega, ite_false]; exact hw j (by omega)
 
 theorem rinv_noResult (before : Nat → Bool) (st : RS) (hi : RInv before st) :
     RInv before (noResultS st) := by
   obtain ⟨hl, hb, hu, hw⟩ := hi
-  refine ⟨?_, hb, hu, ?_⟩
-  · intro x
-    simp only [noResultS]
-    rw [hl x]
-    constructor
-    · rintro (h | ⟨j, hj, hr, hn⟩)
-      · exact Or.inl h
-      · exact Or.inr ⟨j, by omega, hr, hn⟩
-    · rintro (h | ⟨j, hj, hr, hn⟩)
-      · exact Or.inl h
-      · by_cases hjw : j = st.written
-        · subst hjw; rw [hw _ (Nat.le_refl _)] at hr; exact absurd hr.symm hn
-        · exact Or.inr ⟨j, by omega, hr, hn⟩
-  · intro j hj; simp only [noResultS] at hj; exact hw j (by omega)
+  refine And.intro (fun x => ?_) (And.intro hb (And.intro hu fun j hj => hw j (by simp only [noResultS] at hj; omega)))
+  simp only [noResultS]; rw [hl x]
+  refine Iff.intro (Or.imp_right fun p => ?_) (Or.imp_right fun p => ?_) <;> cases p <;> rename_i j p <;>
+    refine .intro j (.intro ?_ p.2)
+  . omega
+  . have : Not (j = st.written) := fun e => p.2.2 (by subst e; exact p.2.1.symm.trans (hw _ (Nat.le_refl _)))
+    omega
 
 theorem rinv_expire (before : Nat → Bool) (st : RS) (j : Nat) (hi : RInv before st) :
     RInv before (expireS st j) := by
   unfold expireS
   split
-  · rename_i hj0
+  . rename_i hj0
     obtain ⟨hl, hb, hu, hw⟩ := hi
-    refine ⟨?_, ?_, ?_, ?_⟩
-    · intro x
-      simp only [upd]
+    refine And.intro (fun x => ?_) (And.intro (fun k hk => ?_) (And.intro (fun a b ha hab => ?_) (fun k hk => ?_)))
+    . simp only [upd]
       by_cases hx : x = st.reg j
-      · subst hx
-        simp only [ite_true, Bool.false_eq_true, false_iff]
-        rintro (h | ⟨k, _, hr, hn⟩)
-        · rw [hb j hj0] at h; cases h
-        · by_cases hkj : k = j
-          · simp [hkj] at hr; exact hn hr.symm
-          · simp only [hkj, ite_false] at hr
-            exact hkj (hu j k hj0 hr.symm).symm
-      · simp only [hx, ite_false]
-        rw [hl x]
-        constructor
-        · rintro (h | ⟨k, hk, hr, hn⟩)
-          · exact Or.inl h
-          · refine Or.inr ⟨k, hk, ?_, hn⟩
-            have : k ≠ j := by intro e; subst e; exact hx hr.symm
-            simp [this, hr]
-        · rintro (h | ⟨k, hk, hr, hn⟩)
-          · exact Or.inl h
-          · by_cases hkj : k = j
-            · simp [hkj] at hr; exact absurd hr.symm hn
-            · simp only [hkj, ite_false] at hr; exact Or.inr ⟨k, hk, hr, hn⟩
-    · intro k hk
-      simp only [upd] at hk ⊢
-      by_cases hkj : k = j
-      · simp [hkj] at hk
-      · simp only [hkj, ite_false] at hk ⊢; exact hb k hk
-    · intro a b ha hab
-      simp only [upd] at ha hab
-      by_cases haj : a = j <;> by_cases hbj : b = j
-      · omega
-      · simp [haj] at ha
-      · simp only [haj, hbj, ite_true, ite_false] at ha hab; exact absurd hab ha
-      · simp only [haj, hbj, ite_false] at ha hab; exact hu a b ha hab
-    · intro k hk
-      simp only [upd]
-      by_cases hkj : k = j
-      · simp [hkj]
-      · simp only [hkj, ite_false]; exact hw k hk
-  · exact hi
+      . subst hx; simp only [ite_true, Bool.false_eq_true, false_iff]
+        refine fun p => p.elim (fun h => by rw [hb j hj0] at h; cases h) fun p => ?_
+        cases p; rename_i k p; by_cases hkj : k = j
+        . subst hkj; rw [ite_eq_left rfl] at p; exact p.2.2 p.2.1.symm
+        . rw [ite_eq_right hkj] at p; exact hkj (hu j k hj0 p.2.1.symm).symm
+      . simp only [hx, ite_false]; rw [hl x]
+        refine Iff.intro (Or.imp_right fun p => ?_) (Or.imp_right fun p => ?_) <;> cases p <;> rename_i k p <;>
+          refine .intro k (.intro p.1 (.intro ?_ p.2.2)) <;> by_cases hkj : k = j
+        . subst hkj; exact absurd p.2.1.symm hx
+        . rw [ite_eq_right hkj]; exact p.2.1
+        . subst hkj; rw [ite_eq_left rfl] at p; exact absurd p.2.1.symm p.2.2
+        . rw [ite_eq_right hkj] at p; exact p.2.1
+    . simp only [upd] at hk |-
+      split at hk <;> rename_i hkj; exact absurd rfl hk; rw [ite_eq_right hkj]; exact hb k hk
+    . simp only [upd] at ha hab
+      by_cases haj : a = j <;> by_cases hbj : b = j <;> simp only [haj, hbj, ite_true, ite_false] at ha hab <;>
+        first | exact hu a b ha hab | exact absurd hab ha | exact absurd rfl ha | omega
+    . simp only [upd]; split; rfl; exact hw k hk
+  . exact hi
 
 /-- Every reachable `plan_exec` state satisfies the invariant. -/
 theorem reach_inv (before : Nat → Bool) (st : RS) (h : Reach before st) : RInv before st := by
@@ -721,52 +516,24 @@ theorem cleanup_spec (live : Nat → Bool) (reg : Nat → Nat) (n h : Nat) :
   induction n with
   | zero => simp [cleanup]
   | succ n ih =>
-    simp only [cleanup]
-    split
-    · rename_i hn
-      simp only [upd]
-      by_cases hx : h = reg n
-      · subst hx; simp only [ite_true, Bool.false_eq_true, false_iff, not_and, Classical.not_not]
-        intro _; exact ⟨n, by omega, rfl, hn⟩
-      · simp only [hx, ite_false, ih]
-        constructor
-        · rintro ⟨h1, h2⟩
-          refine ⟨h1, ?_⟩
-          rintro ⟨j, hj, hr, hne⟩
-          by_cases hjn : j = n
-          · subst hjn; exact hx hr.symm
-          · exact h2 ⟨j, by omega, hr, hne⟩
-        · rintro ⟨h1, h2⟩
-          exact ⟨h1, fun ⟨j, hj, hr, hne⟩ => h2 ⟨j, by omega, hr, hne⟩⟩
-    · rename_i hn
-      rw [ih]
-      constructor
-      · rintro ⟨h1, h2⟩
-        refine ⟨h1, ?_⟩
-        rintro ⟨j, hj, hr, hne⟩
-        by_cases hjn : j = n
-        · subst hjn; exact hne (hr ▸ (Classical.not_not.mp hn))
-        · exact h2 ⟨j, by omega, hr, hne⟩
-      · rintro ⟨h1, h2⟩
-        exact ⟨h1, fun ⟨j, hj, hr, hne⟩ => h2 ⟨j, by omega, hr, hne⟩⟩
+    simp only [cleanup, Nat.lt_succ_iff_lt_or_eq, or_and_right, exists_or, exists_eq_left, not_or]
+    rw [<- and_assoc, <- ih]
+    split <;> rename_i hn
+    . simp only [upd]; split <;> rename_i hx
+      . subst hx; simp only [Bool.false_eq_true, false_iff]; exact fun p => p.2 (.intro trivial hn)
+      . exact (and_iff_left fun p => hx p.1.symm).symm
+    . exact (and_iff_left fun p => hn (by rw [p.1]; exact p.2)).symm
 
 /-- Rollback conservation: after any failure, the live-handle set is exactly
     the caller's: `live_handles_after_error = live_handles_before`. -/
 theorem rollback_restores_live (before : Nat → Bool) (st : RS) (h : Reach before st) :
     cleanup st.live st.reg st.written = before := by
-  obtain ⟨hl, hb, _, _⟩ := reach_inv before st h
+  have hi := reach_inv before st h
   funext x
   apply Bool.eq_iff_iff.mpr
-  rw [cleanup_spec, hl x]
-  constructor
-  · rintro ⟨h1 | ⟨j, hj, hr, hn⟩, h2⟩
-    · exact h1
-    · exact absurd ⟨j, hj, hr, hn⟩ h2
-  · intro h1
-    refine ⟨Or.inl h1, ?_⟩
-    rintro ⟨j, _, hr, hn⟩
-    have := hb j (by rw [hr]; exact hn)
-    rw [hr, h1] at this; cases this
+  rw [cleanup_spec, hi.1 x]
+  refine Iff.intro (fun p => p.1.resolve_right p.2) fun h1 => .intro (Or.inl h1) fun p => ?_
+  cases p; rename_i j p; have := hi.2.1 j (by rw [p.2.1]; exact p.2.2); rw [p.2.1, h1] at this; cases this
 
 /-- Count form over any handle universe `[0, N)`. -/
 def liveCount (live : Nat → Bool) (N : Nat) : Nat := ((List.range N).filter live).length
@@ -784,12 +551,10 @@ theorem rollback_never_frees_caller (before : Nat → Bool) (st : RS) (h : Reach
 theorem rollback_no_double_free (before : Nat → Bool) (st : RS) (h : Reach before st)
     (j : Nat) (hj : j < st.written) (h0 : st.reg j ≠ 0) :
     cleanup st.live st.reg j (st.reg j) = true := by
-  obtain ⟨hl, _, hu, _⟩ := reach_inv before st h
+  have hi := reach_inv before st h
   rw [cleanup_spec]
-  refine ⟨(hl _).mpr (Or.inr ⟨j, hj, rfl, h0⟩), ?_⟩
-  rintro ⟨k, hk, hr, _⟩
-  have := hu j k h0 hr.symm
-  omega
+  refine And.intro ((hi.1 _).mpr (Or.inr (.intro j (.intro hj (.intro rfl h0))))) fun p => ?_
+  cases p; rename_i k p; have := hi.2.2.1 j k h0 p.2.1.symm; omega
 
 /-- Every handle a reachable state holds in a register is live, so the
     rollback frees only live slots. -/

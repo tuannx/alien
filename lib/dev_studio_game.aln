@@ -1,0 +1,1250 @@
+;;; lib/dev_studio_game.aln -- Pure-Alien AlienGame 2D hot-reload simulation engine.
+;;; Integrates lib/game/{agdl_frame,agin_frame,agst_frame,draw,core,studio_replay_guard}
+;;; with sub-stepped 60Hz 2D platformer/arcade physics, moving-platform carry, coyote time,
+;;; jump buffering, stable coin IDs, exact 60Hz timebase, checked AGDL v1 draw-list emission,
+;;; 8 named telemetry slots, 30-snapshot ring, and sub-ms state-preserving hot reload.
+;;; 100% pure (--caps none --strict-types), zero !dyn.
+
+(module dev_studio_game
+  (import result :as res)
+  (import touch.fe_sexpr :as sx)
+  (import game.core :as gcore)
+  (import game.draw :as gdraw)
+  (import game.studio_replay_guard :as srg)
+  (import touch.devtools :as dt)
+  (import dev_studio_lint :as lint)
+  (import dev_studio_render :as ru)
+  (export GamePlat GameHazard GameCoin GameHudBox GameSpec
+          GameSnap GameRt gamert-p gamert-vw gamert-vh gamert-tick gamert-clock-ms gamert-score
+          gamert-goal-reached gamert-seq gamert-diffs gamert-step-us gamert-agdl-bytes
+          game-rt-init game-rt-reload game-rt-key game-rt-tap game-rt-resize
+          game-rt-step game-rt-step-ms game-rt-snapshot game-rt-restore game-rt-ring-restore
+          game-rt-with-measured-us game-rt-state-hash game-rt-inspect game-rt-render-rgba)
+
+  ;; Fixed 60 Hz simulation timestep in seconds (1/60 s).
+  (def- FIXED-DT-S () -> f64 0.016666666666666666)
+  ;; Bounded timeline ring capacity (verified by g15-snap-ring-cap-ok <= 30).
+  (def- RING-MAX () -> i64 30)
+  ;; Maximum concurrent held keys accepted in keys-down map.
+  (def- MAX-KEYS () -> i64 32)
+  ;; Maximum entities accepted per game spec.
+  (def- MAX-ENTITIES () -> i64 512)
+
+  ;; Static or oscillating moving 2D platform.
+  (struct GamePlat
+    (name str)
+    (x f64) (y f64) (w f64) (h f64)
+    (move-x f64) (move-y f64) (speed f64) (phase f64)
+    (rgba i64))
+
+  ;; Static hazard rectangle that resets player or damages HP on AABB contact.
+  (struct GameHazard
+    (name str)
+    (x f64) (y f64) (w f64) (h f64)
+    (rgba i64))
+
+  ;; Collectible coin pickup with stable unique ID preserved across coin list edits.
+  (struct GameCoin
+    (id str)
+    (x f64) (y f64) (rad f64)
+    (rgba i64))
+
+  ;; Declarative HUD overlay widget inspected by the layout linter.
+  (struct GameHudBox
+    (key str)
+    (x i64) (y i64) (w i64) (h i64)
+    (bg-rgba i64) (fg-rgba i64) (font-px i64)
+    (interactive bool) (text str))
+
+  ;; Parsed declarative 2D game specification hot-patched on reload.
+  (struct GameSpec
+    (title str)
+    (vw i64) (vh i64) (bg-rgba i64)
+    (params (map str f64))
+    (spawn-x f64) (spawn-y f64) (pw f64) (ph f64) (player-rgba i64)
+    (goal-x f64) (goal-y f64) (goal-w f64) (goal-h f64) (goal-rgba i64)
+    (plats (list GamePlat))
+    (hazards (list GameHazard))
+    (coins (list GameCoin))
+    (hud (list GameHudBox)))
+
+  ;; Live simulation state preserved across hot-reloads and saved in snapshots (with viewport & fractional ms).
+  (struct GameSnap
+    (tick i64)
+    (rem-ms i64)
+    (vw i64) (vh i64)
+    (px f64) (py f64) (vx f64) (vy f64)
+    (grounded bool)
+    (coyote i64)
+    (jump-buf i64)
+    (score i64)
+    (hp i64)
+    (deaths i64)
+    (collected (map str bool))
+    (goal-reached bool)
+    (keys-down (map str bool))
+    (pulse-key str)
+    (particles i64)
+    (min-clear-y f64)
+    (max-x-reached f64))
+
+  ;; Complete immutable AlienGame 2D interactive dev runtime.
+  (struct GameRt
+    (app str)
+    (spec GameSpec)
+    (sim GameSnap)
+    (ring (list GameSnap))
+    (vw i64) (vh i64)
+    (seq i64)
+    (reload-mode str)
+    (measured-us i64)
+    (est-frame-us i64)
+    (agdl-bytes i64)
+    (diffs (list dt/DevStateDiff)))
+
+  ;; Exact 60 Hz clock derivation in milliseconds from tick count + numerator remainder in [0..999].
+  ;; Since 1 tick = 1000/60 ms and 1 ms = 60/1000 ticks, total ms = (tick * 1000 + rem-num) / 60.
+  (def- snap-clock-ms ((s GameSnap)) -> i64
+    (fx/ (fx+ (fx* (gamesnap-tick s) 1000) (gamesnap-rem-ms s)) 60))
+
+  ;; Return current 60 Hz simulation tick of GameRt.
+  (def gamert-tick ((rt GameRt)) -> i64 (gamesnap-tick (gamert-sim rt)))
+
+  ;; Return exact 60 Hz simulation clock in ms (additive across 17+17+17 = 51ms steps).
+  (def gamert-clock-ms ((rt GameRt)) -> i64 (snap-clock-ms (gamert-sim rt)))
+
+  ;; Return current player score of GameRt.
+  (def gamert-score ((rt GameRt)) -> i64 (gamesnap-score (gamert-sim rt)))
+
+  ;; Return true iff the player has reached the level goal.
+  (def gamert-goal-reached ((rt GameRt)) -> bool (gamesnap-goal-reached (gamert-sim rt)))
+
+  ;; Return single-frame budget estimate in us (kept strictly separate from verb op_us).
+  (def gamert-step-us ((rt GameRt)) -> i64 (gamert-est-frame-us rt))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Strictly-typed S-expression game spec parser with checked numeric domain
+  ;; ---------------------------------------------------------------------------
+
+  ;; Strictly parse decimal digits after optional sign/dot; returns (res/None) on trailing junk.
+  (def- parse-dec-strict-go ((s str) (i i64) (n i64) (int-part f64) (frac f64)
+                             (scale f64) (in-frac bool) (saw-dig bool)) -> (res/Option f64)
+    (if (fx>= i n)
+      (if saw-dig (res/Some (f64+ int-part frac)) (res/None))
+      (let ((b (byte s i)))
+        (cond
+          ((and (fx= b 46) (not in-frac))
+           (parse-dec-strict-go s (fx+ i 1) n int-part frac 0.1 t saw-dig))
+          ((and (fx>= b 48) (fx<= b 57))
+           (let ((d (gcore/ag-i64->f64 (fx- b 48))))
+             (if in-frac
+               (parse-dec-strict-go s (fx+ i 1) n int-part (f64+ frac (f64* d scale)) (f64* scale 0.1) t t)
+               (parse-dec-strict-go s (fx+ i 1) n (f64+ (f64* int-part 10.0) d) frac scale nil t))))
+          (t (res/None))))))
+
+  ;; Strictly parse decimal float string (e.g. "-420.5") to (res/Option f64).
+  (def- parse-dec-f64-strict ((s str)) -> (res/Option f64)
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) (res/None))
+        ((fx= (byte s 0) 45)
+         (match (parse-dec-strict-go s 1 n 0.0 0.0 1.0 nil nil)
+           ((res/Some v) (res/Some (f64- 0.0 v)))
+           ((res/None) (res/None))))
+        ((fx= (byte s 0) 43) (parse-dec-strict-go s 1 n 0.0 0.0 1.0 nil nil))
+        (t (parse-dec-strict-go s 0 n 0.0 0.0 1.0 nil nil)))))
+
+  ;; Convert typed SExpr number atom to checked f64.
+  (def- sx->f64-checked ((v sx/SExpr)) -> (res/Option f64)
+    (match v
+      ((sx/SInt n) (res/Some (gcore/ag-i64->f64 n)))
+      ((sx/SFloat raw) (parse-dec-f64-strict raw))
+      (_ (res/None))))
+
+  ;; Convert typed SExpr number atom to f64 with default fallback.
+  (def- sx->f64 ((v sx/SExpr) (dflt f64)) -> f64
+    (match (sx->f64-checked v) ((res/Some x) x) ((res/None) dflt)))
+
+  ;; Convert typed SExpr integer/float atom to i64 with default fallback.
+  (def- sx->i64 ((v sx/SExpr) (dflt i64)) -> i64
+    (match v
+      ((sx/SInt n) n)
+      ((sx/SFloat raw) (match (parse-dec-f64-strict raw) ((res/Some x) (int x)) ((res/None) dflt)))
+      (_ dflt)))
+
+  ;; Convert typed SExpr string or symbol atom to str with default fallback.
+  (def- sx->str ((v sx/SExpr) (dflt str)) -> str
+    (match v
+      ((sx/SStr s) s)
+      ((sx/SSym nm) nm)
+      ((sx/SInt n) (str n))
+      (_ dflt)))
+
+  ;; True when SExpr is an SList starting with symbol name head.
+  (def- head-eq? ((form sx/SExpr) (head str)) -> bool
+    (match form
+      ((sx/SList xs)
+       (if (null xs) nil (match (car xs) ((sx/SSym nm) (equal nm head)) (_ nil))))
+      (_ nil)))
+
+  ;; Return tail items of an SList, or nil for non-lists.
+  (def- list-tail ((form sx/SExpr)) -> (list sx/SExpr)
+    (match form ((sx/SList xs) (if (null xs) nil (cdr xs))) (_ nil)))
+
+  ;; Look up keyword option `:key val` inside a flat SExpr list.
+  (def- kw-opt ((xs (list sx/SExpr)) (kw str)) -> (res/Option sx/SExpr)
+    (cond
+      ((or (null xs) (null (cdr xs))) (res/None))
+      (t (match (car xs)
+           ((sx/SSym nm) (if (equal nm kw) (res/Some (cadr xs)) (kw-opt (cdr xs) kw)))
+           (_ (kw-opt (cdr xs) kw))))))
+
+  ;; Read optional keyword f64 value with default.
+  (def- kw-f64 ((xs (list sx/SExpr)) (kw str) (dflt f64)) -> f64
+    (match (kw-opt xs kw) ((res/Some v) (sx->f64 v dflt)) ((res/None) dflt)))
+
+  ;; Read optional keyword i64 value with default.
+  (def- kw-i64 ((xs (list sx/SExpr)) (kw str) (dflt i64)) -> i64
+    (match (kw-opt xs kw) ((res/Some v) (sx->i64 v dflt)) ((res/None) dflt)))
+
+  ;; Read optional keyword str value with default.
+  (def- kw-str ((xs (list sx/SExpr)) (kw str) (dflt str)) -> str
+    (match (kw-opt xs kw) ((res/Some v) (sx->str v dflt)) ((res/None) dflt)))
+
+  ;; Read optional keyword bool value with default.
+  (def- kw-bool ((xs (list sx/SExpr)) (kw str) (dflt bool)) -> bool
+    (match (kw-opt xs kw)
+      ((res/Some v)
+       (match v
+         ((sx/SBool b) b)
+         ((sx/SNil) nil)
+         ((sx/SSym nm) (not (or (equal nm "nil") (equal nm "false"))))
+         ((sx/SInt n) (not (fx= n 0)))
+         (_ t)))
+      ((res/None) dflt)))
+
+  ;; Default physics parameter map for 2D platformer/arcade games.
+  (def- default-params () -> (map str f64)
+    (put (put (put (put (put (put (put (put (put (put (map)
+      "gravity" 980.0)
+      "jump-vel" -420.0)
+      "coyote-frames" 6.0)
+      "jump-buffer-frames" 5.0)
+      "move-speed" 220.0)
+      "ground-accel" 2400.0)
+      "air-accel" 1400.0)
+      "friction" 1800.0)
+      "max-fall" 640.0)
+      "particle-burst" 12.0))
+
+  ;; Parse `(params (k v) ...)` entries strictly rejecting non-numeric parameter values.
+  (def- parse-params-list ((xs (list sx/SExpr)) (m (map str f64))) -> (res/Result (map str f64) str)
+    (if (null xs)
+      (res/Ok m)
+      (match (car xs)
+        ((sx/SList kv)
+         (if (fx< (len kv) 2)
+           (res/Err "malformed param entry: expected (name value)")
+           (match (sx->f64-checked (cadr kv))
+             ((res/None) (res/Err (cat "invalid numeric value for param: " (sx->str (car kv) "?"))))
+             ((res/Some fv) (parse-params-list (cdr xs) (put m (sx->str (car kv) "") fv))))))
+        (_ (res/Err "malformed param entry: expected list")))))
+
+  ;; Return true iff coordinate/size float is finite and within [-100000, 100000].
+  (def- coord-ok? ((v f64)) -> bool
+    (and (f64= v v) (not (f64< v -100000.0)) (not (f64> v 100000.0))))
+
+  ;; Parse one `(plat name x y w h :move-x ...)` form with positive bounded dimension checks.
+  (def- parse-plat ((it sx/SExpr)) -> (res/Result GamePlat str)
+    (if (not (head-eq? it "plat"))
+      (res/Err "expected (plat ...)")
+      (let ((args (list-tail it)))
+        (if (fx< (len args) 5)
+          (res/Err "plat requires name x y w h")
+          (let* ((x (sx->f64 (nth 1 args) 0.0))
+                 (y (sx->f64 (nth 2 args) 0.0))
+                 (w (sx->f64 (nth 3 args) 0.0))
+                 (h (sx->f64 (nth 4 args) 0.0))
+                 (rest (cdr (cdr (cdr (cdr (cdr args))))))
+                 (mx (kw-f64 rest ":move-x" 0.0))
+                 (my (kw-f64 rest ":move-y" 0.0))
+                 (spd (kw-f64 rest ":speed" 0.0))
+                 (amx (if (f64< mx 0.0) (f64- 0.0 mx) mx))
+                 (amy (if (f64< my 0.0) (f64- 0.0 my) my))
+                 (asp (if (f64< spd 0.0) (f64- 0.0 spd) spd))
+                 (lin-spd (f64* (f64+ amx amy) asp)))
+            (cond
+              ((or (not (coord-ok? x)) (not (coord-ok? y))
+                   (not (f64> w 0.0)) (not (f64> h 0.0)) (f64> w 100000.0) (f64> h 100000.0))
+               (res/Err "plat geometry out of bounded positive range"))
+              ((or (not (f64= lin-spd lin-spd)) (f64> lin-spd 2400.0))
+               (res/Err "moving platform speed exceeds safe 2400 px/s anti-tunneling envelope"))
+              (t
+               (res/Ok
+                 (make-gameplat
+                   (sx->str (nth 0 args) "plat") x y w h mx my spd
+                   (kw-f64 rest ":phase" 0.0)
+                   (kw-i64 rest ":rgba" 600159231))))))))))
+
+  ;; Parse list of platform forms in O(N) carrying scalar count against MAX-ENTITIES.
+  (def- parse-plats ((xs (list sx/SExpr)) (cnt i64) (acc (list GamePlat))) -> (res/Result (list GamePlat) str)
+    (cond
+      ((null xs) (res/Ok (reverse acc)))
+      ((fx>= cnt (MAX-ENTITIES))
+       (res/Err "too many platforms (max 512)"))
+      (t
+       (match (parse-plat (car xs))
+         ((res/Err e) (res/Err e))
+         ((res/Ok p0) (parse-plats (cdr xs) (fx+ cnt 1) (cons p0 acc)))))))
+
+  ;; Parse list of `(hazard name x y w h :rgba ...)` forms bounded by MAX-ENTITIES.
+  (def- parse-hazards ((xs (list sx/SExpr)) (cnt i64) (acc (list GameHazard))) -> (res/Result (list GameHazard) str)
+    (cond
+      ((null xs) (res/Ok (reverse acc)))
+      ((fx>= cnt (MAX-ENTITIES)) (res/Err "too many hazards (max 512)"))
+      (t
+       (let ((it (car xs)))
+         (if (not (head-eq? it "hazard"))
+           (res/Err "expected (hazard ...)")
+           (let ((a (list-tail it)))
+             (if (fx< (len a) 5)
+               (res/Err "hazard requires name x y w h")
+               (let ((x (sx->f64 (nth 1 a) 0.0)) (y (sx->f64 (nth 2 a) 0.0))
+                     (w (sx->f64 (nth 3 a) 0.0)) (h (sx->f64 (nth 4 a) 0.0))
+                     (rest (cdr (cdr (cdr (cdr (cdr a)))))))
+                 (if (or (not (coord-ok? x)) (not (coord-ok? y))
+                         (not (f64> w 0.0)) (not (f64> h 0.0)) (f64> w 100000.0) (f64> h 100000.0))
+                   (res/Err "hazard geometry out of bounded positive range")
+                   (parse-hazards (cdr xs) (fx+ cnt 1)
+                     (cons (make-gamehazard (sx->str (nth 0 a) "haz") x y w h (kw-i64 rest ":rgba" 4166118399))
+                           acc)))))))))))
+
+  ;; Parse list of `(coin name x y rad :rgba ...)` forms enforcing unique IDs, bounded radius, and MAX-ENTITIES.
+  (def- parse-coins ((xs (list sx/SExpr)) (seen (map str bool)) (cnt i64) (acc (list GameCoin)))
+      -> (res/Result (list GameCoin) str)
+    (cond
+      ((null xs) (res/Ok (reverse acc)))
+      ((fx>= cnt (MAX-ENTITIES)) (res/Err "too many coins (max 512)"))
+      (t
+       (let ((it (car xs)))
+         (if (not (head-eq? it "coin"))
+           (res/Err "expected (coin ...)")
+           (let ((a (list-tail it)))
+             (if (fx< (len a) 4)
+               (res/Err "coin requires name x y rad")
+               (let* ((raw-nm (sx->str (nth 0 a) ""))
+                      (x (sx->f64 (nth 1 a) 0.0)) (y (sx->f64 (nth 2 a) 0.0))
+                      (rad (sx->f64 (nth 3 a) 0.0))
+                      (cid (if (fx> (len raw-nm) 0) raw-nm (cat "coin@" (str (int x)) "," (str (int y)))))
+                      (rest (cdr (cdr (cdr (cdr a))))))
+                 (cond
+                   ((or (not (coord-ok? x)) (not (coord-ok? y)))
+                    (res/Err "coin position out of bounded range"))
+                   ((or (not (f64= rad rad)) (not (f64> rad 0.0)) (f64> rad 4096.0))
+                    (res/Err "coin radius must be finite in (0, 4096]"))
+                   ((has seen cid)
+                    (res/Err (cat "duplicate coin id: " cid)))
+                   (t
+                    (parse-coins (cdr xs) (put seen cid t) (fx+ cnt 1)
+                      (cons (make-gamecoin cid x y rad (kw-i64 rest ":rgba" 4291611903)) acc))))))))))))
+
+  ;; Parse list of `(box key :x ... :y ... :w ... :h ...)` HUD forms bounded by MAX-ENTITIES.
+  (def- parse-hud ((xs (list sx/SExpr)) (cnt i64) (acc (list GameHudBox))) -> (res/Result (list GameHudBox) str)
+    (cond
+      ((null xs) (res/Ok (reverse acc)))
+      ((fx>= cnt (MAX-ENTITIES)) (res/Err "too many hud boxes (max 512)"))
+      (t
+       (let ((it (car xs)))
+         (if (not (head-eq? it "box"))
+           (res/Err "expected (box ...) inside (hud ...)")
+           (let ((a (list-tail it)))
+             (if (null a)
+               (res/Err "hud box missing key")
+               (let ((key (sx->str (car a) "hud")) (rest (cdr a)))
+                 (parse-hud (cdr xs) (fx+ cnt 1)
+                   (cons (make-gamehudbox key
+                           (kw-i64 rest ":x" 8) (kw-i64 rest ":y" 8)
+                           (kw-i64 rest ":w" 120) (kw-i64 rest ":h" 44)
+                           (kw-i64 rest ":bg" 370877183) (kw-i64 rest ":fg" 3874354175)
+                           (kw-i64 rest ":font" 14) (kw-bool rest ":interactive" nil)
+                           (kw-str rest ":text" ""))
+                         acc))))))))))
+
+  ;; Apply one validated top-level clause inside `(game title ...)` onto GameSpec (rejecting unknown clauses).
+  (def- apply-game-clause ((sp GameSpec) (cl sx/SExpr)) -> (res/Result GameSpec str)
+    (let ((r (list-tail cl)))
+      (cond
+        ((and (head-eq? cl "viewport") (fx>= (len r) 2))
+         (let ((w (sx->i64 (nth 0 r) 0)) (h (sx->i64 (nth 1 r) 0)))
+           (if (not (lint/valid-viewport? w h))
+             (res/Err "game viewport out of allowed bounds [64..4096]")
+             (res/Ok (make-gamespec (gamespec-title sp) w h
+                       (kw-i64 (cddr r) ":bg" (gamespec-bg-rgba sp))
+                       (gamespec-params sp) (gamespec-spawn-x sp) (gamespec-spawn-y sp)
+                       (gamespec-pw sp) (gamespec-ph sp) (gamespec-player-rgba sp)
+                       (gamespec-goal-x sp) (gamespec-goal-y sp) (gamespec-goal-w sp)
+                       (gamespec-goal-h sp) (gamespec-goal-rgba sp)
+                       (gamespec-plats sp) (gamespec-hazards sp) (gamespec-coins sp) (gamespec-hud sp))))))
+        ((head-eq? cl "params")
+         (match (parse-params-list r (gamespec-params sp))
+           ((res/Err e) (res/Err e))
+           ((res/Ok pm)
+            (res/Ok (make-gamespec (gamespec-title sp) (gamespec-vw sp) (gamespec-vh sp) (gamespec-bg-rgba sp)
+                      pm (gamespec-spawn-x sp) (gamespec-spawn-y sp) (gamespec-pw sp) (gamespec-ph sp)
+                      (gamespec-player-rgba sp) (gamespec-goal-x sp) (gamespec-goal-y sp) (gamespec-goal-w sp)
+                      (gamespec-goal-h sp) (gamespec-goal-rgba sp) (gamespec-plats sp) (gamespec-hazards sp)
+                      (gamespec-coins sp) (gamespec-hud sp))))))
+        ((head-eq? cl "player")
+         (let ((pw (kw-f64 r ":w" (gamespec-pw sp))) (ph (kw-f64 r ":h" (gamespec-ph sp))))
+           (if (or (not (f64> pw 0.0)) (not (f64> ph 0.0)))
+             (res/Err "player dimensions must be positive")
+             (res/Ok (make-gamespec (gamespec-title sp) (gamespec-vw sp) (gamespec-vh sp) (gamespec-bg-rgba sp)
+                       (gamespec-params sp) (kw-f64 r ":x" (gamespec-spawn-x sp)) (kw-f64 r ":y" (gamespec-spawn-y sp))
+                       pw ph (kw-i64 r ":rgba" (gamespec-player-rgba sp))
+                       (gamespec-goal-x sp) (gamespec-goal-y sp) (gamespec-goal-w sp) (gamespec-goal-h sp)
+                       (gamespec-goal-rgba sp) (gamespec-plats sp) (gamespec-hazards sp)
+                       (gamespec-coins sp) (gamespec-hud sp))))))
+        ((head-eq? cl "goal")
+         (res/Ok (make-gamespec (gamespec-title sp) (gamespec-vw sp) (gamespec-vh sp) (gamespec-bg-rgba sp)
+                   (gamespec-params sp) (gamespec-spawn-x sp) (gamespec-spawn-y sp)
+                   (gamespec-pw sp) (gamespec-ph sp) (gamespec-player-rgba sp)
+                   (kw-f64 r ":x" (gamespec-goal-x sp)) (kw-f64 r ":y" (gamespec-goal-y sp))
+                   (kw-f64 r ":w" (gamespec-goal-w sp)) (kw-f64 r ":h" (gamespec-goal-h sp))
+                   (kw-i64 r ":rgba" (gamespec-goal-rgba sp))
+                   (gamespec-plats sp) (gamespec-hazards sp) (gamespec-coins sp) (gamespec-hud sp))))
+        ((head-eq? cl "platforms")
+         (match (parse-plats r 0 nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok ps)
+            (res/Ok (make-gamespec (gamespec-title sp) (gamespec-vw sp) (gamespec-vh sp) (gamespec-bg-rgba sp)
+                      (gamespec-params sp) (gamespec-spawn-x sp) (gamespec-spawn-y sp)
+                      (gamespec-pw sp) (gamespec-ph sp) (gamespec-player-rgba sp)
+                      (gamespec-goal-x sp) (gamespec-goal-y sp) (gamespec-goal-w sp)
+                      (gamespec-goal-h sp) (gamespec-goal-rgba sp)
+                      ps (gamespec-hazards sp) (gamespec-coins sp) (gamespec-hud sp))))))
+        ((head-eq? cl "hazards")
+         (match (parse-hazards r 0 nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok hs)
+            (res/Ok (make-gamespec (gamespec-title sp) (gamespec-vw sp) (gamespec-vh sp) (gamespec-bg-rgba sp)
+                      (gamespec-params sp) (gamespec-spawn-x sp) (gamespec-spawn-y sp)
+                      (gamespec-pw sp) (gamespec-ph sp) (gamespec-player-rgba sp)
+                      (gamespec-goal-x sp) (gamespec-goal-y sp) (gamespec-goal-w sp)
+                      (gamespec-goal-h sp) (gamespec-goal-rgba sp)
+                      (gamespec-plats sp) hs (gamespec-coins sp) (gamespec-hud sp))))))
+        ((head-eq? cl "coins")
+         (match (parse-coins r (map) 0 nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok cs)
+            (res/Ok (make-gamespec (gamespec-title sp) (gamespec-vw sp) (gamespec-vh sp) (gamespec-bg-rgba sp)
+                      (gamespec-params sp) (gamespec-spawn-x sp) (gamespec-spawn-y sp)
+                      (gamespec-pw sp) (gamespec-ph sp) (gamespec-player-rgba sp)
+                      (gamespec-goal-x sp) (gamespec-goal-y sp) (gamespec-goal-w sp)
+                      (gamespec-goal-h sp) (gamespec-goal-rgba sp)
+                      (gamespec-plats sp) (gamespec-hazards sp) cs (gamespec-hud sp))))))
+        ((head-eq? cl "hud")
+         (match (parse-hud r 0 nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok hs)
+            (res/Ok (make-gamespec (gamespec-title sp) (gamespec-vw sp) (gamespec-vh sp) (gamespec-bg-rgba sp)
+                      (gamespec-params sp) (gamespec-spawn-x sp) (gamespec-spawn-y sp)
+                      (gamespec-pw sp) (gamespec-ph sp) (gamespec-player-rgba sp)
+                      (gamespec-goal-x sp) (gamespec-goal-y sp) (gamespec-goal-w sp)
+                      (gamespec-goal-h sp) (gamespec-goal-rgba sp)
+                      (gamespec-plats sp) (gamespec-hazards sp) (gamespec-coins sp) hs)))))
+        (t (res/Err "unknown or malformed clause inside (game ...)")))))
+
+  ;; Fold all validated clauses inside `(game title clauses...)`.
+  (def- fold-game-clauses ((cls (list sx/SExpr)) (sp GameSpec)) -> (res/Result GameSpec str)
+    (if (null cls)
+      (res/Ok sp)
+      (match (apply-game-clause sp (car cls))
+        ((res/Err e) (res/Err e))
+        ((res/Ok sp1) (fold-game-clauses (cdr cls) sp1)))))
+
+  ;; Find top-level `(game ...)` form in parsed .aln source forms.
+  (def- find-game-form ((forms (list sx/SExpr))) -> (res/Option sx/SExpr)
+    (cond
+      ((null forms) (res/None))
+      ((head-eq? (car forms) "game") (res/Some (car forms)))
+      (t (find-game-form (cdr forms)))))
+
+  ;; Parse a Pure-Alien 2D game .aln file into checked GameSpec.
+  (def- parse-game-src ((src str)) -> (res/Result GameSpec str)
+    (match (sx/parse-source-forms src)
+      ((res/Err e) (res/Err (cat "game parse error: " e)))
+      ((res/Ok forms)
+       (match (find-game-form forms)
+         ((res/None) (res/Err "game source missing top-level (game \"title\" ...) form"))
+         ((res/Some gf)
+          (let* ((items (list-tail gf))
+                 (title (if (null items) "game" (sx->str (car items) "game")))
+                 (cls (if (null items) nil (cdr items)))
+                 (base (make-gamespec title 640 360 236000767 (default-params)
+                                      40.0 240.0 24.0 32.0 1487339519
+                                      560.0 220.0 36.0 48.0 1069109503
+                                      nil nil nil nil)))
+            (fold-game-clauses cls base)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Sub-stepped 60Hz 2D physics (order-independent earliest contact + carry)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Read named physics parameter with fallback.
+  (def- param ((sp GameSpec) (nm str) (dflt f64)) -> f64
+    (get-or (gamespec-params sp) nm dflt))
+
+  ;; Compute moving platform position (x . y) at fractional simulation time t-s.
+  (def- plat-pos-t ((pl GamePlat) (t-s f64)) -> (pair f64 f64)
+    (let* ((ang (f64+ (f64* t-s (gameplat-speed pl)) (gameplat-phase pl)))
+           (s (gcore/ag-sin ang)))
+      (cons (f64+ (gameplat-x pl) (f64* (gameplat-move-x pl) s))
+            (f64+ (gameplat-y pl) (f64* (gameplat-move-y pl) s)))))
+
+  ;; Compute moving platform position (x . y) at integer simulation tick t.
+  (def- plat-pos ((pl GamePlat) (tick i64)) -> (pair f64 f64)
+    (plat-pos-t pl (f64* (gcore/ag-i64->f64 tick) (FIXED-DT-S))))
+
+  ;; True when two axis-aligned bounding boxes overlap strictly.
+  (def- aabb-hit? ((ax f64) (ay f64) (aw f64) (ah f64) (bx f64) (by f64) (bw f64) (bh f64)) -> bool
+    (and (f64< ax (f64+ bx bw)) (f64> (f64+ ax aw) bx)
+         (f64< ay (f64+ by bh)) (f64> (f64+ ay ah) by)))
+
+  ;; Compute horizontal/vertical platform carry delta if player was standing on a moving platform at tick-1.
+  (def- platform-carry ((pls (list GamePlat)) (px f64) (py f64) (pw f64) (ph f64) (tick i64)) -> (pair f64 f64)
+    (if (null pls)
+      (cons 0.0 0.0)
+      (let* ((pl (car pls))
+             (p0 (plat-pos pl (if (fx> tick 0) (fx- tick 1) 0)))
+             (x0 (car p0)) (y0 (cdr p0))
+             (feet (f64+ py ph))
+             (on-top (and (f64> (f64+ px pw) x0) (f64< px (f64+ x0 (gameplat-w pl)))
+                          (not (f64< feet (f64- y0 3.0))) (not (f64> feet (f64+ y0 6.0))))))
+        (if on-top
+          (let ((p1 (plat-pos pl tick)))
+            (cons (f64- (car p1) x0) (f64- (cdr p1) y0)))
+          (platform-carry (cdr pls) px py pw ph tick)))))
+
+  ;; Swept order-independent vertical platform contact: selects earliest landing/ceiling contact.
+  (def- resolve-plats-y ((pls (list GamePlat)) (px f64) (old-y f64) (best-y f64) (vy f64)
+                         (pw f64) (ph f64) (t-s f64) (hit bool) (gnd bool)) -> (tuple f64 f64 bool)
+    (if (null pls)
+      (vec best-y (if hit 0.0 vy) gnd)
+      (let* ((pl (car pls))
+             (pos (plat-pos-t pl t-s))
+             (plx (car pos)) (ply (cdr pos))
+             (plw (gameplat-w pl)) (plh (gameplat-h pl)))
+        (if (and (f64< px (f64+ plx plw)) (f64> (f64+ px pw) plx))
+          (cond
+            ((and (not (f64< vy 0.0))
+                  (not (f64> (f64+ old-y ph) (f64+ ply 8.0)))
+                  (not (f64< (f64+ best-y ph) ply)))
+             (let ((cand (f64- ply ph)))
+               (if (or (not hit) (f64< cand best-y))
+                 (resolve-plats-y (cdr pls) px old-y cand vy pw ph t-s t t)
+                 (resolve-plats-y (cdr pls) px old-y best-y vy pw ph t-s hit gnd))))
+            ((and (f64< vy 0.0)
+                  (not (f64< old-y (f64- (f64+ ply plh) 8.0)))
+                  (f64< best-y (f64+ ply plh)))
+             (let ((cand (f64+ ply plh)))
+               (if (or (not hit) (f64> cand best-y))
+                 (resolve-plats-y (cdr pls) px old-y cand vy pw ph t-s t gnd)
+                 (resolve-plats-y (cdr pls) px old-y best-y vy pw ph t-s hit gnd))))
+            (t (resolve-plats-y (cdr pls) px old-y best-y vy pw ph t-s hit gnd)))
+          (resolve-plats-y (cdr pls) px old-y best-y vy pw ph t-s hit gnd)))))
+
+  ;; Swept relative horizontal solid wall contact (handles both moving player AND moving platform pushing stationary player!).
+  (def- resolve-plats-x ((pls (list GamePlat)) (old-x f64) (best-x f64) (y f64) (vx f64)
+                         (pw f64) (ph f64) (t-prev f64) (t-s f64) (sub-dt f64) (hit bool) (hit-vx f64))
+      -> (pair f64 f64)
+    (if (null pls)
+      (cons best-x (if hit hit-vx vx))
+      (let* ((pl (car pls))
+             (p0 (plat-pos-t pl t-prev)) (p1 (plat-pos-t pl t-s))
+             (plx0 (car p0)) (plx1 (car p1)) (ply (cdr p1))
+             (plw (gameplat-w pl)) (plh (gameplat-h pl))
+             (pvx (if (f64> sub-dt 0.0) (f64/ (f64- plx1 plx0) sub-dt) 0.0))
+             (rel-vx (f64- vx pvx)))
+        (if (and (f64< (f64+ y 2.0) (f64+ ply plh)) (f64> (f64+ y (f64- ph 2.0)) ply))
+          (cond
+            ((and (f64> rel-vx 0.0)
+                  (not (f64> (f64+ old-x pw) (f64+ plx0 4.0)))
+                  (f64> (f64+ best-x pw) plx1))
+             (let ((cand (f64- plx1 pw)))
+               (if (or (not hit) (f64< cand best-x))
+                 (resolve-plats-x (cdr pls) old-x cand y vx pw ph t-prev t-s sub-dt t (if (f64< vx pvx) vx pvx))
+                 (resolve-plats-x (cdr pls) old-x best-x y vx pw ph t-prev t-s sub-dt hit hit-vx))))
+            ((and (f64< rel-vx 0.0)
+                  (not (f64< old-x (f64- (f64+ plx0 plw) 4.0)))
+                  (f64< best-x (f64+ plx1 plw)))
+             (let ((cand (f64+ plx1 plw)))
+               (if (or (not hit) (f64> cand best-x))
+                 (resolve-plats-x (cdr pls) old-x cand y vx pw ph t-prev t-s sub-dt t (if (f64> vx pvx) vx pvx))
+                 (resolve-plats-x (cdr pls) old-x best-x y vx pw ph t-prev t-s sub-dt hit hit-vx))))
+            (t (resolve-plats-x (cdr pls) old-x best-x y vx pw ph t-prev t-s sub-dt hit hit-vx)))
+          (resolve-plats-x (cdr pls) old-x best-x y vx pw ph t-prev t-s sub-dt hit hit-vx)))))
+
+  ;; Return true iff a <= b for f64.
+  (def- f64le? ((a f64) (b f64)) -> bool (not (f64> a b)))
+
+  ;; Return true iff a >= b for f64.
+  (def- f64ge? ((a f64) (b f64)) -> bool (not (f64< a b)))
+
+  ;; Earliest normalized contact time t in [0.0, 1.0] for 1D swept interval [p0 -> p1] of width s against [b0, b1], else 2.0.
+  (def- sweep-1d-t ((p0 f64) (p1 f64) (s f64) (b0 f64) (b1 f64)) -> f64
+    (cond
+      ((and (f64> (f64+ p0 s) b0) (f64< p0 b1)) 0.0)
+      ((f64> p1 p0)
+       (if (and (f64le? (f64+ p0 s) b0) (f64> (f64+ p1 s) b0))
+         (f64/ (f64- b0 (f64+ p0 s)) (f64- p1 p0))
+         2.0))
+      ((f64< p1 p0)
+       (if (and (f64ge? p0 b1) (f64< p1 b1))
+         (f64/ (f64- p0 b1) (f64- p0 p1))
+         2.0))
+      (t 2.0)))
+
+  ;; Earliest contact time t in [0.0, 1.0] for horizontal sweep (px -> nx, fixed py) against AABB (bx, by, bw, bh), else 2.0.
+  (def- sweep-box-tx ((px f64) (nx f64) (py f64) (pw f64) (ph f64)
+                      (bx f64) (by f64) (bw f64) (bh f64)) -> f64
+    (if (and (f64> (f64+ py ph) by) (f64< py (f64+ by bh)))
+      (sweep-1d-t px nx pw bx (f64+ bx bw))
+      2.0))
+
+  ;; Earliest contact time t in [0.0, 1.0] for vertical sweep (py -> ny, fixed nx) against AABB (bx, by, bw, bh), else 2.0.
+  (def- sweep-box-ty ((nx f64) (py f64) (ny f64) (pw f64) (ph f64)
+                      (bx f64) (by f64) (bw f64) (bh f64)) -> f64
+    (if (and (f64> (f64+ nx pw) bx) (f64< nx (f64+ bx bw)))
+      (sweep-1d-t py ny ph by (f64+ by bh))
+      2.0))
+
+  ;; Earliest horizontal lethal hazard contact time in [0.0, 1.0] (or 2.0 if none hit).
+  (def- earliest-haz-tx ((hs (list GameHazard)) (px f64) (nx f64) (py f64) (pw f64) (ph f64) (best f64)) -> f64
+    (if (null hs)
+      best
+      (let* ((h (car hs))
+             (th (sweep-box-tx px nx py pw ph (gamehazard-x h) (gamehazard-y h) (gamehazard-w h) (gamehazard-h h))))
+        (earliest-haz-tx (cdr hs) px nx py pw ph (if (f64< th best) th best)))))
+
+  ;; Earliest vertical lethal hazard contact time in [0.0, 1.0] (or 2.0 if none hit).
+  (def- earliest-haz-ty ((hs (list GameHazard)) (nx f64) (py f64) (ny f64) (pw f64) (ph f64) (best f64)) -> f64
+    (if (null hs)
+      best
+      (let* ((h (car hs))
+             (th (sweep-box-ty nx py ny pw ph (gamehazard-x h) (gamehazard-y h) (gamehazard-w h) (gamehazard-h h))))
+        (earliest-haz-ty (cdr hs) nx py ny pw ph (if (f64< th best) th best)))))
+
+  ;; Collect coins contacted strictly before lethal time t-lim on horizontal sweep (px -> nx, fixed py).
+  (def- check-coins-tx ((cs (list GameCoin)) (px f64) (nx f64) (py f64) (pw f64) (ph f64)
+                        (t-lim f64) (col (map str bool)) (score i64)) -> (pair (map str bool) i64)
+    (if (null cs)
+      (cons col score)
+      (let* ((c (car cs)) (cid (gamecoin-id c)) (r (gamecoin-rad c))
+             (tc (if (has col cid)
+                   2.0
+                   (sweep-box-tx px nx py pw ph (f64- (gamecoin-x c) r) (f64- (gamecoin-y c) r)
+                                 (f64* r 2.0) (f64* r 2.0))))
+             (hit (and (f64le? tc 1.0) (f64< tc t-lim))))
+        (check-coins-tx (cdr cs) px nx py pw ph t-lim
+                        (if hit (put col cid t) col)
+                        (if hit (fx+ score 100) score)))))
+
+  ;; Collect coins contacted strictly before lethal time t-lim on vertical sweep (py -> ny, fixed nx).
+  (def- check-coins-ty ((cs (list GameCoin)) (nx f64) (py f64) (ny f64) (pw f64) (ph f64)
+                        (t-lim f64) (col (map str bool)) (score i64)) -> (pair (map str bool) i64)
+    (if (null cs)
+      (cons col score)
+      (let* ((c (car cs)) (cid (gamecoin-id c)) (r (gamecoin-rad c))
+             (tc (if (has col cid)
+                   2.0
+                   (sweep-box-ty nx py ny pw ph (f64- (gamecoin-x c) r) (f64- (gamecoin-y c) r)
+                                 (f64* r 2.0) (f64* r 2.0))))
+             (hit (and (f64le? tc 1.0) (f64< tc t-lim))))
+        (check-coins-ty (cdr cs) nx py ny pw ph t-lim
+                        (if hit (put col cid t) col)
+                        (if hit (fx+ score 100) score)))))
+
+  ;; Execute k continuous anti-tunneling substeps across one 60 Hz frame with exact first-contact time ordering.
+  (def- substep-move ((sp GameSpec) (px f64) (py f64) (vx f64) (vy f64) (gnd bool)
+                      (col (map str bool)) (score i64) (dead bool) (goal bool)
+                      (t0 f64) (sub-dt f64) (cdx f64) (cdy f64) (i i64) (n i64) (world-w f64) (world-h f64))
+      -> (tuple f64 f64 f64 f64 bool (map str bool) i64 bool bool)
+    (if (or (fx>= i n) dead)
+      (vec px py vx vy gnd col score dead goal)
+      (let* ((pw (gamespec-pw sp)) (ph (gamespec-ph sp))
+             (bot-y (f64+ world-h 60.0))
+             (t-prev (f64+ t0 (f64* (gcore/ag-i64->f64 i) sub-dt)))
+             (ts (f64+ t0 (f64* (gcore/ag-i64->f64 (fx+ i 1)) sub-dt)))
+             (rx (resolve-plats-x (gamespec-plats sp) px (f64+ px (f64+ (f64* vx sub-dt) cdx)) py vx
+                                  pw ph t-prev ts sub-dt nil 0.0))
+             (nx (gcore/ag-f64-clamp (car rx) 0.0 (f64- world-w pw)))
+             (nvx (cdr rx))
+             ;; Exact horizontal sweep: compare coin/goal entry time strictly against earliest lethal hazard/bottom time.
+             (t-hx (earliest-haz-tx (gamespec-hazards sp) px nx py pw ph (if (f64> py bot-y) 0.0 2.0)))
+             (d-h (f64le? t-hx 1.0))
+             (cp1 (check-coins-tx (gamespec-coins sp) px nx py pw ph t-hx col score))
+             (t-gx (sweep-box-tx px nx py pw ph (gamespec-goal-x sp) (gamespec-goal-y sp)
+                                 (gamespec-goal-w sp) (gamespec-goal-h sp)))
+             (g-h (or goal (and (f64le? t-gx 1.0) (f64< t-gx t-hx)))))
+        (if d-h
+          (vec nx py nvx vy gnd (car cp1) (cdr cp1) t g-h)
+          (let* ((ry (resolve-plats-y (gamespec-plats sp) nx py (f64+ py (f64+ (f64* vy sub-dt) cdy)) vy
+                                      pw ph ts nil nil))
+                 (ny (at ry 0)) (nvy (at ry 1)) (ngnd (at ry 2))
+                 ;; Exact vertical sweep: test world-bottom plane against furthest downward y (max(py, ny)) + exact contact t.
+                 (t-bot (cond
+                          ((f64> py bot-y) 0.0)
+                          ((f64> ny bot-y) (if (f64> ny py) (f64/ (f64- bot-y py) (f64- ny py)) 0.0))
+                          (t 2.0)))
+                 (t-hy (earliest-haz-ty (gamespec-hazards sp) nx py ny pw ph t-bot))
+                 (d-v (f64le? t-hy 1.0))
+                 (cp2 (check-coins-ty (gamespec-coins sp) nx py ny pw ph t-hy (car cp1) (cdr cp1)))
+                 (t-gy (sweep-box-ty nx py ny pw ph (gamespec-goal-x sp) (gamespec-goal-y sp)
+                                     (gamespec-goal-w sp) (gamespec-goal-h sp)))
+                 (g-v (or g-h (and (f64le? t-gy 1.0) (f64< t-gy t-hy)))))
+            (substep-move sp nx ny nvx nvy ngnd (car cp2) (cdr cp2) d-v g-v t0 sub-dt cdx cdy
+                          (fx+ i 1) n world-w world-h))))))
+
+  ;; Maximum platform linear speed across all moving platforms for relative anti-tunneling substeps.
+  (def- max-plat-speed ((pls (list GamePlat)) (acc f64)) -> f64
+    (if (null pls)
+      acc
+      (let* ((pl (car pls))
+             (sp (let ((v (gameplat-speed pl))) (if (f64< v 0.0) (f64- 0.0 v) v)))
+             (mx (let ((v (gameplat-move-x pl))) (if (f64< v 0.0) (f64- 0.0 v) v)))
+             (my (let ((v (gameplat-move-y pl))) (if (f64< v 0.0) (f64- 0.0 v) v)))
+             (cand (f64* (f64+ mx my) sp)))
+        (max-plat-speed (cdr pls) (if (f64> cand acc) cand acc)))))
+
+  ;; Execute exactly one deterministic 60Hz physics tick (preserving live fractional rem-ms across whole-frame steps!).
+  (def- step-one-tick ((sp GameSpec) (s GameSnap) (vw i64) (vh i64)) -> GameSnap
+    (let* ((dt (FIXED-DT-S))
+           (ntick (fx+ (gamesnap-tick s) 1))
+           (ks0 (gamesnap-keys-down s))
+           (pk (gamesnap-pulse-key s))
+           (ks (if (fx> (len pk) 0) (put ks0 pk t) ks0))
+           (left? (get-or ks "left" nil))
+           (right? (get-or ks "right" nil))
+           (jump? (or (get-or ks "jump" nil) (get-or ks "up" nil) (get-or ks "space" nil)))
+           ;; Safe speed envelope (<= 2400 px/s player + <= 2400 px/s platform -> <= 4.0 px/substep within 32 substeps!).
+           (ms (gcore/ag-f64-clamp (param sp "move-speed" 220.0) 0.0 2400.0))
+           (grav (gcore/ag-f64-clamp (param sp "gravity" 980.0) -8000.0 8000.0))
+           (jvel (gcore/ag-f64-clamp (param sp "jump-vel" -420.0) -2400.0 2400.0))
+           (coy-max (int (param sp "coyote-frames" 6.0)))
+           (jbuf-max (int (param sp "jump-buffer-frames" 5.0)))
+           (acc (gcore/ag-f64-clamp (if (gamesnap-grounded s) (param sp "ground-accel" 2400.0) (param sp "air-accel" 1400.0)) 0.0 24000.0))
+           (fric (gcore/ag-f64-clamp (param sp "friction" 1800.0) 0.0 24000.0))
+           (maxf (gcore/ag-f64-clamp (param sp "max-fall" 640.0) 0.0 2400.0))
+           (pburst (int (param sp "particle-burst" 12.0)))
+           (dir (cond ((and right? (not left?)) 1.0) ((and left? (not right?)) -1.0) (t 0.0)))
+           (vx0 (gamesnap-vx s))
+           (vx1 (if (not (f64= dir 0.0))
+                  (gcore/ag-f64-clamp (f64+ vx0 (f64* (f64* dir acc) dt)) (f64- 0.0 ms) ms)
+                  (let ((dv (f64* fric dt)))
+                    (cond ((f64> vx0 dv) (f64- vx0 dv))
+                          ((f64< vx0 (f64- 0.0 dv)) (f64+ vx0 dv))
+                          (t 0.0)))))
+           (coy1 (cond ((gamesnap-grounded s) coy-max)
+                       ((fx> (gamesnap-coyote s) 0) (fx- (gamesnap-coyote s) 1))
+                       (t 0)))
+           (jbuf1 (cond (jump? jbuf-max)
+                        ((fx> (gamesnap-jump-buf s) 0) (fx- (gamesnap-jump-buf s) 1))
+                        (t 0)))
+           (do-jump (and (fx> jbuf1 0) (fx> coy1 0)))
+           (vy1 (gcore/ag-f64-clamp (if do-jump jvel (gcore/ag-f64-min maxf (f64+ (gamesnap-vy s) (f64* grav dt)))) -2400.0 2400.0))
+           (coy2 (if do-jump 0 coy1))
+           (jbuf2 (if do-jump 0 jbuf1))
+           (carry (if (gamesnap-grounded s)
+                    (platform-carry (gamespec-plats sp) (gamesnap-px s) (gamesnap-py s)
+                                    (gamespec-pw sp) (gamespec-ph sp) ntick)
+                    (cons 0.0 0.0)))
+           (cx (car carry)) (cy (cdr carry))
+           (max-disp (let ((ax (let ((v (f64+ (f64* vx1 dt) cx))) (if (f64< v 0.0) (f64- 0.0 v) v)))
+                           (ay (let ((v (f64+ (f64* vy1 dt) cy))) (if (f64< v 0.0) (f64- 0.0 v) v)))
+                           (pdisp (f64* (max-plat-speed (gamespec-plats sp) 0.0) dt)))
+                       (f64+ (if (f64> ax ay) ax ay) pdisp)))
+           ;; Dynamic anti-tunneling substep count keeping displacement <= 4 px per substep (up to 32 substeps).
+           (nsub (let ((k (fx+ (int (f64/ max-disp 4.0)) 1)))
+                   (cond ((fx< k 1) 1) ((fx> k 32) 32) (t k))))
+           (t0 (f64* (gcore/ag-i64->f64 (gamesnap-tick s)) dt))
+           (sub-dt (f64/ dt (gcore/ag-i64->f64 nsub)))
+           (cdx (f64/ cx (gcore/ag-i64->f64 nsub)))
+           (cdy (f64/ cy (gcore/ag-i64->f64 nsub)))
+           (world-w (gcore/ag-i64->f64 (if (fx> vw (gamespec-vw sp)) vw (gamespec-vw sp))))
+           (world-h (gcore/ag-i64->f64 (if (fx> vh (gamespec-vh sp)) vh (gamespec-vh sp))))
+           (mv (substep-move sp (gamesnap-px s) (gamesnap-py s) vx1 vy1 nil (gamesnap-collected s) (gamesnap-score s)
+                             nil (gamesnap-goal-reached s) t0 sub-dt cdx cdy 0 nsub world-w world-h))
+           (nx (at mv 0))
+           (ny (at mv 1))
+           (nvx (at mv 2))
+           (nvy (at mv 3))
+           (ngnd (at mv 4))
+           (col1 (at mv 5))
+           (sc1 (at mv 6))
+           (dead? (at mv 7))
+           (goal? (at mv 8))
+           (pts1 (let ((p0 (if do-jump (fx+ (gamesnap-particles s) pburst) (gamesnap-particles s))))
+                   (if (fx> p0 0) (fx- p0 1) 0)))
+           (max-x (if (f64> nx (gamesnap-max-x-reached s)) nx (gamesnap-max-x-reached s)))
+           (min-y (if (f64< ny (gamesnap-min-clear-y s)) ny (gamesnap-min-clear-y s))))
+      (if dead?
+        (make-gamesnap ntick (gamesnap-rem-ms s) vw vh
+                       (gamespec-spawn-x sp) (gamespec-spawn-y sp) 0.0 0.0 nil 0 0
+                       sc1 (if (fx> (gamesnap-hp s) 1) (fx- (gamesnap-hp s) 1) 0)
+                       (fx+ (gamesnap-deaths s) 1) col1 goal? ks0 "" 0 min-y max-x)
+        (make-gamesnap ntick (gamesnap-rem-ms s) vw vh
+                       nx ny nvx nvy ngnd coy2 jbuf2 sc1 (gamesnap-hp s)
+                       (gamesnap-deaths s) col1 goal? ks0 "" pts1 min-y max-x))))
+
+  ;; Keep first k items of list.
+  (def- take-n ((xs (list GameSnap)) (k i64) (acc (list GameSnap))) -> (list GameSnap)
+    (if (or (null xs) (fx<= k 0)) (reverse acc) (take-n (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+  ;; Push tick-aligned snapshot (rem-ms = 0) onto bounded 30-entry timeline ring validated by studio_replay_guard.
+  (def- ring-push ((ring (list GameSnap)) (sn GameSnap)) -> (list GameSnap)
+    (let* ((aligned (make-gamesnap (gamesnap-tick sn) 0 (gamesnap-vw sn) (gamesnap-vh sn)
+                                   (gamesnap-px sn) (gamesnap-py sn) (gamesnap-vx sn) (gamesnap-vy sn)
+                                   (gamesnap-grounded sn) (gamesnap-coyote sn) (gamesnap-jump-buf sn)
+                                   (gamesnap-score sn) (gamesnap-hp sn) (gamesnap-deaths sn)
+                                   (gamesnap-collected sn) (gamesnap-goal-reached sn)
+                                   (gamesnap-keys-down sn) (gamesnap-pulse-key sn)
+                                   (gamesnap-particles sn) (gamesnap-min-clear-y sn) (gamesnap-max-x-reached sn)))
+           (r1 (cons aligned ring)))
+      (if (fx= (srg/g15-snap-ring-cap-ok (len r1)) 1) r1 (take-n r1 (RING-MAX) nil))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Checked AGDL v1 binary draw-list emission & modeled frame budget
+  ;; ---------------------------------------------------------------------------
+
+  ;; Append platforms to AGDL draw buffer.
+  (def- agdl-add-plats ((db gdraw/AgDrawBuf) (pls (list GamePlat)) (tick i64)) -> gdraw/AgDrawBuf
+    (if (null pls)
+      db
+      (let* ((pl (car pls)) (pos (plat-pos pl tick)))
+        (agdl-add-plats
+          (gdraw/agdl-rect db 0 0 (car pos) (cdr pos) (gameplat-w pl) (gameplat-h pl)
+                           (gameplat-rgba pl) 0)
+          (cdr pls) tick))))
+
+  ;; Append hazards to AGDL draw buffer.
+  (def- agdl-add-hazards ((db gdraw/AgDrawBuf) (hs (list GameHazard))) -> gdraw/AgDrawBuf
+    (if (null hs)
+      db
+      (let ((h (car hs)))
+        (agdl-add-hazards
+          (gdraw/agdl-rect db 0 0 (gamehazard-x h) (gamehazard-y h) (gamehazard-w h) (gamehazard-h h)
+                           (gamehazard-rgba h) 0)
+          (cdr hs)))))
+
+  ;; Append uncollected coins (keyed by stable coin ID) to AGDL draw buffer.
+  (def- agdl-add-coins ((db gdraw/AgDrawBuf) (cs (list GameCoin)) (col (map str bool))) -> gdraw/AgDrawBuf
+    (if (null cs)
+      db
+      (let ((c (car cs)))
+        (agdl-add-coins
+          (if (has col (gamecoin-id c))
+            db
+            (gdraw/agdl-circle db 0 (gamecoin-x c) (gamecoin-y c) (gamecoin-rad c) (gamecoin-rgba c) 0))
+          (cdr cs) col))))
+
+  ;; Build validated AGDL v1 binary draw list, failing closed if draw-list encoding overflows.
+  (def- build-agdl-frame ((sp GameSpec) (s GameSnap) (vw i64) (vh i64) (seq i64)) -> (res/Result str str)
+    (let* ((d0 (gdraw/agdl-begin vw vh 65535 (gamesnap-tick s) seq 0 4096))
+           (d1 (gdraw/agdl-clear d0 (gamespec-bg-rgba sp)))
+           (d2 (agdl-add-plats d1 (gamespec-plats sp) (gamesnap-tick s)))
+           (d3 (agdl-add-hazards d2 (gamespec-hazards sp)))
+           (d4 (agdl-add-coins d3 (gamespec-coins sp) (gamesnap-collected s)))
+           (d5 (gdraw/agdl-rect d4 0 0 (gamespec-goal-x sp) (gamespec-goal-y sp)
+                                (gamespec-goal-w sp) (gamespec-goal-h sp) (gamespec-goal-rgba sp) 0))
+           (d6 (gdraw/agdl-rect d5 0 0 (gamesnap-px s) (gamesnap-py s)
+                                (gamespec-pw sp) (gamespec-ph sp) (gamespec-player-rgba sp) 0))
+           (out (gdraw/agdl-finish d6)))
+      (if (fx<= (len out) 0)
+        (res/Err "AGDL v1 draw-list encoding overflowed capacity")
+        (res/Ok out))))
+
+  ;; Estimate modeled frame step cost in us (particle burst overdraw cost for 120Hz budget lint).
+  (def- estimate-step-us ((sp GameSpec) (s GameSnap)) -> i64
+    (let* ((ents (fx+ (len (gamespec-plats sp)) (fx+ (len (gamespec-hazards sp)) (len (gamespec-coins sp)))))
+           (pburst (int (param sp "particle-burst" 12.0)))
+           (p-cost (fx* (fx+ (gamesnap-particles s) (if (fx> pburst 80) pburst 0)) 95)))
+      (fx+ 180 (fx+ (fx* ents 15) p-cost))))
+
+  ;; Diff old vs new GameSpec params emitting PRESERVED, CHANGED, DEFAULTED, and DROPPED entries.
+  (def- diff-game-params ((old-m (map str f64)) (new-m (map str f64)) (ks (list str))
+                          (acc (list dt/DevStateDiff))) -> (list dt/DevStateDiff)
+    (if (null ks)
+      acc
+      (let* ((k (car ks)) (nv (get-or new-m k 0.0)))
+        (if (has old-m k)
+          (let ((ov (get-or old-m k 0.0)))
+            (diff-game-params old-m new-m (cdr ks)
+              (cons (dt/make-devstatediff k (str (int (f64* ov 100.0))) (str (int (f64* nv 100.0)))
+                                          (if (f64= ov nv) (dt/DEV-STATE-PRESERVED) (dt/DEV-STATE-CHANGED)))
+                    acc)))
+          (diff-game-params old-m new-m (cdr ks)
+            (cons (dt/make-devstatediff k "" (str (int (f64* nv 100.0))) (dt/DEV-STATE-DEFAULTED)) acc))))))
+
+  ;; Append DROPPED diffs for params removed from GameSpec.
+  (def- diff-dropped-params ((old-m (map str f64)) (new-m (map str f64)) (old-ks (list str))
+                             (acc (list dt/DevStateDiff))) -> (list dt/DevStateDiff)
+    (if (null old-ks)
+      acc
+      (let ((k (car old-ks)))
+        (diff-dropped-params old-m new-m (cdr old-ks)
+          (if (has new-m k)
+            acc
+            (cons (dt/make-devstatediff k (str (int (f64* (get-or old-m k 0.0) 100.0))) ""
+                                        (dt/DEV-STATE-DROPPED))
+                  acc))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Public GameRt lifecycle & interactive verbs
+  ;; ---------------------------------------------------------------------------
+
+  ;; Initialize GameRt from Pure-Alien 2D game .aln source (vw<=0 uses spec viewport default).
+  (def game-rt-init ((app str) (src str) (vw i64) (vh i64)) -> (res/Result GameRt str)
+    (match (parse-game-src src)
+      ((res/Err e) (res/Err e))
+      ((res/Ok sp)
+       (let ((w (if (fx> vw 0) vw (gamespec-vw sp)))
+             (h (if (fx> vh 0) vh (gamespec-vh sp))))
+         (if (not (lint/valid-viewport? w h))
+           (res/Err "viewport dimensions out of allowed bounds [64..4096]")
+           (let ((sim0 (make-gamesnap 0 0 w h (gamespec-spawn-x sp) (gamespec-spawn-y sp)
+                                      0.0 0.0 nil 0 0 0 3 0 (map) nil (map) "" 0
+                                      (gamespec-spawn-y sp) (gamespec-spawn-x sp))))
+             (match (build-agdl-frame sp sim0 w h 1)
+               ((res/Err e) (res/Err e))
+               ((res/Ok agdl)
+                (res/Ok (make-gamert app sp sim0 (list sim0) w h 1 "cold" 0
+                                     (estimate-step-us sp sim0) (len agdl) nil))))))))))
+
+  ;; Hot-reload GameSpec from edited .aln source preserving live simulation state & stable coin IDs.
+  (def game-rt-reload ((rt GameRt) (src str) (elapsed-us i64)) -> (res/Result GameRt str)
+    (match (parse-game-src src)
+      ((res/Err e) (res/Err e))
+      ((res/Ok sp2)
+       (let* ((old-p (gamespec-params (gamert-spec rt)))
+              (new-p (gamespec-params sp2))
+              (sim (gamert-sim rt))
+              (p1 (diff-game-params old-p new-p (map-keys new-p) nil))
+              (pdiffs (diff-dropped-params old-p new-p (map-keys old-p) p1))
+              (sdiffs (cons (dt/make-devstatediff "tick" (str (gamesnap-tick sim)) (str (gamesnap-tick sim))
+                                                  (dt/DEV-STATE-PRESERVED))
+                            (cons (dt/make-devstatediff "player_pos"
+                                                        (cat (str (int (gamesnap-px sim))) "," (str (int (gamesnap-py sim))))
+                                                        (cat (str (int (gamesnap-px sim))) "," (str (int (gamesnap-py sim))))
+                                                        (dt/DEV-STATE-PRESERVED))
+                                  pdiffs)))
+              (nseq (fx+ (gamert-seq rt) 1)))
+         (match (build-agdl-frame sp2 sim (gamert-vw rt) (gamert-vh rt) nseq)
+           ((res/Err e) (res/Err e))
+           ((res/Ok agdl)
+            (res/Ok (make-gamert (gamert-app rt) sp2 sim (gamert-ring rt) (gamert-vw rt) (gamert-vh rt)
+                                 nseq "hot-patch" (if (fx> elapsed-us 0) elapsed-us 0)
+                                 (estimate-step-us sp2 sim) (len agdl) sdiffs))))))))
+
+  ;; Set, release, or clear held key state ("right", "left", "jump", "release:right", "clear").
+  ;; Parses release/clear BEFORE quota check, deletes released keys cleanly, and preserves pending tap pulse.
+  (def game-rt-key ((rt GameRt) (k str)) -> (res/Result GameRt str)
+    (let* ((s (gamert-sim rt))
+           (ks0 (gamesnap-keys-down s))
+           (is-clear (equal k "clear"))
+           (is-rel (and (fx> (len k) 8) (equal (sub k 0 8) "release:")))
+           (rel-k (if is-rel (sub k 8 (len k)) "")))
+      (cond
+        (is-clear
+         (let ((s1 (make-gamesnap (gamesnap-tick s) (gamesnap-rem-ms s) (gamesnap-vw s) (gamesnap-vh s)
+                                  (gamesnap-px s) (gamesnap-py s) (gamesnap-vx s) (gamesnap-vy s)
+                                  (gamesnap-grounded s) (gamesnap-coyote s) (gamesnap-jump-buf s)
+                                  (gamesnap-score s) (gamesnap-hp s) (gamesnap-deaths s)
+                                  (gamesnap-collected s) (gamesnap-goal-reached s) (map) ""
+                                  (gamesnap-particles s) (gamesnap-min-clear-y s) (gamesnap-max-x-reached s))))
+           (res/Ok (make-gamert (gamert-app rt) (gamert-spec rt) s1 (gamert-ring rt)
+                                (gamert-vw rt) (gamert-vh rt) (fx+ (gamert-seq rt) 1)
+                                (gamert-reload-mode rt) (gamert-measured-us rt) (gamert-est-frame-us rt)
+                                (gamert-agdl-bytes rt) (gamert-diffs rt)))))
+        (is-rel
+         (let* ((ks1 (del ks0 rel-k))
+                (pk (if (equal (gamesnap-pulse-key s) rel-k) "" (gamesnap-pulse-key s)))
+                (s1 (make-gamesnap (gamesnap-tick s) (gamesnap-rem-ms s) (gamesnap-vw s) (gamesnap-vh s)
+                                   (gamesnap-px s) (gamesnap-py s) (gamesnap-vx s) (gamesnap-vy s)
+                                   (gamesnap-grounded s) (gamesnap-coyote s) (gamesnap-jump-buf s)
+                                   (gamesnap-score s) (gamesnap-hp s) (gamesnap-deaths s)
+                                   (gamesnap-collected s) (gamesnap-goal-reached s) ks1 pk
+                                   (gamesnap-particles s) (gamesnap-min-clear-y s) (gamesnap-max-x-reached s))))
+           (res/Ok (make-gamert (gamert-app rt) (gamert-spec rt) s1 (gamert-ring rt)
+                                (gamert-vw rt) (gamert-vh rt) (fx+ (gamert-seq rt) 1)
+                                (gamert-reload-mode rt) (gamert-measured-us rt) (gamert-est-frame-us rt)
+                                (gamert-agdl-bytes rt) (gamert-diffs rt)))))
+        ((and (not (has ks0 k)) (fx>= (len ks0) (MAX-KEYS)))
+         (res/Err "too many concurrent held keys (max 32)"))
+        (t
+         (let ((s1 (make-gamesnap (gamesnap-tick s) (gamesnap-rem-ms s) (gamesnap-vw s) (gamesnap-vh s)
+                                  (gamesnap-px s) (gamesnap-py s) (gamesnap-vx s) (gamesnap-vy s)
+                                  (gamesnap-grounded s) (gamesnap-coyote s) (gamesnap-jump-buf s)
+                                  (gamesnap-score s) (gamesnap-hp s) (gamesnap-deaths s)
+                                  (gamesnap-collected s) (gamesnap-goal-reached s) (put ks0 k t)
+                                  (gamesnap-pulse-key s)
+                                  (gamesnap-particles s) (gamesnap-min-clear-y s) (gamesnap-max-x-reached s))))
+           (res/Ok (make-gamert (gamert-app rt) (gamert-spec rt) s1 (gamert-ring rt)
+                                (gamert-vw rt) (gamert-vh rt) (fx+ (gamert-seq rt) 1)
+                                (gamert-reload-mode rt) (gamert-measured-us rt) (gamert-est-frame-us rt)
+                                (gamert-agdl-bytes rt) (gamert-diffs rt))))))))
+
+  ;; Handle pointer tap at (x, y) as a single-tick directional/jump pulse (never sticks keys).
+  (def game-rt-tap ((rt GameRt) (x i64) (y i64)) -> (res/Result GameRt str)
+    (let* ((key (cond
+                  ((fx< y (fxshr (gamert-vh rt) 1)) "jump")
+                  ((fx>= x (fxshr (gamert-vw rt) 1)) "right")
+                  (t "left")))
+           (s (gamert-sim rt))
+           (s1 (make-gamesnap (gamesnap-tick s) (gamesnap-rem-ms s) (gamesnap-vw s) (gamesnap-vh s)
+                              (gamesnap-px s) (gamesnap-py s) (gamesnap-vx s) (gamesnap-vy s)
+                              (gamesnap-grounded s) (gamesnap-coyote s) (gamesnap-jump-buf s)
+                              (gamesnap-score s) (gamesnap-hp s) (gamesnap-deaths s)
+                              (gamesnap-collected s) (gamesnap-goal-reached s)
+                              (gamesnap-keys-down s) key
+                              (gamesnap-particles s) (gamesnap-min-clear-y s) (gamesnap-max-x-reached s))))
+      (res/Ok (make-gamert (gamert-app rt) (gamert-spec rt) s1 (gamert-ring rt)
+                           (gamert-vw rt) (gamert-vh rt) (fx+ (gamert-seq rt) 1)
+                           (gamert-reload-mode rt) (gamert-measured-us rt) (gamert-est-frame-us rt)
+                           (gamert-agdl-bytes rt) (gamert-diffs rt)))))
+
+  ;; Resize game viewport (validated strictly against [64..4096], synced into live snap & AGDL).
+  (def game-rt-resize ((rt GameRt) (vw i64) (vh i64)) -> (res/Result GameRt str)
+    (if (not (lint/valid-viewport? vw vh))
+      (res/Err "viewport dimensions out of allowed bounds [64..4096]")
+      (let* ((s (gamert-sim rt))
+             (s1 (make-gamesnap (gamesnap-tick s) (gamesnap-rem-ms s) vw vh
+                                (gamesnap-px s) (gamesnap-py s) (gamesnap-vx s) (gamesnap-vy s)
+                                (gamesnap-grounded s) (gamesnap-coyote s) (gamesnap-jump-buf s)
+                                (gamesnap-score s) (gamesnap-hp s) (gamesnap-deaths s)
+                                (gamesnap-collected s) (gamesnap-goal-reached s)
+                                (gamesnap-keys-down s) (gamesnap-pulse-key s)
+                                (gamesnap-particles s) (gamesnap-min-clear-y s) (gamesnap-max-x-reached s)))
+             (nseq (fx+ (gamert-seq rt) 1)))
+        (match (build-agdl-frame (gamert-spec rt) s1 vw vh nseq)
+          ((res/Err e) (res/Err e))
+          ((res/Ok agdl)
+           (res/Ok (make-gamert (gamert-app rt) (gamert-spec rt) s1 (gamert-ring rt)
+                                vw vh nseq (gamert-reload-mode rt) (gamert-measured-us rt)
+                                (gamert-est-frame-us rt) (len agdl) (gamert-diffs rt))))))))
+
+  ;; Step simulation deterministically by n frames (pushing periodic ring snapshots every 5 ticks).
+  (def- step-n ((sp GameSpec) (s GameSnap) (ring (list GameSnap)) (vw i64) (vh i64) (n i64))
+      -> (pair GameSnap (list GameSnap))
+    (if (fx<= n 0)
+      (cons s ring)
+      (let* ((s1 (step-one-tick sp s vw vh))
+             (r1 (if (fx= (mod (gamesnap-tick s1) 5) 0) (ring-push ring s1) ring)))
+        (step-n sp s1 r1 vw vh (fx- n 1)))))
+
+  ;; Advance deterministic 60Hz game simulation by n-frames (rejecting out-of-range counts).
+  (def game-rt-step ((rt GameRt) (n-frames i64)) -> (res/Result GameRt str)
+    (if (or (fx< n-frames 1) (fx> n-frames 600))
+      (res/Err "game step frame count must be in [1..600]")
+      (let* ((res1 (step-n (gamert-spec rt) (gamert-sim rt) (gamert-ring rt)
+                           (gamert-vw rt) (gamert-vh rt) n-frames))
+             (s1 (car res1)) (r1 (cdr res1))
+             (nseq (fx+ (gamert-seq rt) 1)))
+        (match (build-agdl-frame (gamert-spec rt) s1 (gamert-vw rt) (gamert-vh rt) nseq)
+          ((res/Err e) (res/Err e))
+          ((res/Ok agdl)
+           (res/Ok (make-gamert (gamert-app rt) (gamert-spec rt) s1 r1 (gamert-vw rt) (gamert-vh rt)
+                                nseq (gamert-reload-mode rt) (gamert-measured-us rt)
+                                (estimate-step-us (gamert-spec rt) s1) (len agdl) (gamert-diffs rt))))))))
+
+  ;; Advance game simulation by dt-ms retaining exact 60Hz numerator remainder in [0..999].
+  ;; Periodic ring snapshots record rem-ms = 0 (tick-aligned boundary), while current snap holds exact rem-num.
+  (def game-rt-step-ms ((rt GameRt) (dt-ms i64)) -> (res/Result GameRt str)
+    (if (or (fx< dt-ms 1) (fx> dt-ms 10000))
+      (res/Err "game step ms must be in [1..10000]")
+      (let* ((s (gamert-sim rt))
+             (tot-num (fx+ (gamesnap-rem-ms s) (fx* dt-ms 60)))
+             (nf (fx/ tot-num 1000))
+             (rem (mod tot-num 1000))
+             (res1 (step-n (gamert-spec rt) s (gamert-ring rt) (gamert-vw rt) (gamert-vh rt) nf))
+             (s0 (car res1)) (r1 (cdr res1))
+             (s1 (make-gamesnap (gamesnap-tick s0) rem (gamesnap-vw s0) (gamesnap-vh s0)
+                                (gamesnap-px s0) (gamesnap-py s0) (gamesnap-vx s0) (gamesnap-vy s0)
+                                (gamesnap-grounded s0) (gamesnap-coyote s0) (gamesnap-jump-buf s0)
+                                (gamesnap-score s0) (gamesnap-hp s0) (gamesnap-deaths s0)
+                                (gamesnap-collected s0) (gamesnap-goal-reached s0)
+                                (gamesnap-keys-down s0) (gamesnap-pulse-key s0)
+                                (gamesnap-particles s0) (gamesnap-min-clear-y s0) (gamesnap-max-x-reached s0)))
+             (nseq (fx+ (gamert-seq rt) 1)))
+        (match (build-agdl-frame (gamert-spec rt) s1 (gamert-vw rt) (gamert-vh rt) nseq)
+          ((res/Err e) (res/Err e))
+          ((res/Ok agdl)
+           (res/Ok (make-gamert (gamert-app rt) (gamert-spec rt) s1 r1 (gamert-vw rt) (gamert-vh rt)
+                                nseq (gamert-reload-mode rt) (gamert-measured-us rt)
+                                (estimate-step-us (gamert-spec rt) s1) (len agdl) (gamert-diffs rt))))))))
+
+  ;; Attach real wall-clock measured step latency in microseconds from the impure shell.
+  (def game-rt-with-measured-us ((rt GameRt) (us i64)) -> GameRt
+    (make-gamert (gamert-app rt) (gamert-spec rt) (gamert-sim rt) (gamert-ring rt)
+                 (gamert-vw rt) (gamert-vh rt) (gamert-seq rt) (gamert-reload-mode rt)
+                 (if (fx> us 0) us 0) (gamert-est-frame-us rt) (gamert-agdl-bytes rt)
+                 (gamert-diffs rt)))
+
+  ;; Capture labeled GameSnap (including viewport) for time-travel save/restore.
+  (def game-rt-snapshot ((rt GameRt)) -> GameSnap (gamert-sim rt))
+
+  ;; Restore simulation state & viewport from saved GameSnap (keeping hot-reloaded GameSpec).
+  (def game-rt-restore ((rt GameRt) (sn GameSnap)) -> (res/Result GameRt str)
+    (let* ((w (gamesnap-vw sn)) (h (gamesnap-vh sn))
+           (nseq (fx+ (gamert-seq rt) 1)))
+      (match (build-agdl-frame (gamert-spec rt) sn w h nseq)
+        ((res/Err e) (res/Err e))
+        ((res/Ok agdl)
+         (res/Ok (make-gamert (gamert-app rt) (gamert-spec rt) sn (gamert-ring rt)
+                              w h nseq "snapshot-restore" (gamert-measured-us rt)
+                              (estimate-step-us (gamert-spec rt) sn) (len agdl) nil))))))
+
+  ;; Scrub to clamped timeline ring index (0 = newest, validated via g15-scrub-idx-clamp).
+  (def game-rt-ring-restore ((rt GameRt) (idx i64)) -> (res/Result GameRt str)
+    (let* ((r (gamert-ring rt))
+           (ci (srg/g15-scrub-idx-clamp idx (len r))))
+      (if (null r) (res/Err "timeline ring empty") (game-rt-restore rt (nth ci r)))))
+
+  ;; Convert GameHudBox entries into StudioBox list (parent-id = 200, z = 10 so HUD overlaps lint cleanly).
+  (def- hud->boxes ((hs (list GameHudBox)) (vw i64) (vh i64) (id i64)
+                    (acc (list lint/StudioBox))) -> (list lint/StudioBox)
+    (if (null hs)
+      (reverse acc)
+      (let* ((h (car hs))
+             (b (lint/make-studiobox-basic id "HUD" (gamehudbox-key h) (gamehudbox-text h)
+                  (gamehudbox-x h) (gamehudbox-y h) (gamehudbox-w h) (gamehudbox-h h)
+                  10 (gamehudbox-interactive h) (if (gamehudbox-interactive h) id 0) 200
+                  (gamehudbox-font-px h) (gamehudbox-fg-rgba h) (gamehudbox-bg-rgba h)
+                  0 0 vw vh id nil)))
+        (hud->boxes (cdr hs) vw vh (fx+ id 1) (cons b acc)))))
+
+  ;; Convert HUD boxes + player (z=2) + goal (z=1) into StudioBox list (distinct z avoids false win overlap).
+  (def- game-boxes ((sp GameSpec) (s GameSnap) (vw i64) (vh i64)) -> (list lint/StudioBox)
+    (let* ((hud-bs (hud->boxes (gamespec-hud sp) vw vh 10 nil))
+           (pbox (lint/make-studiobox-basic 1 "PLAYER" "player" ""
+                   (int (gamesnap-px s)) (int (gamesnap-py s))
+                   (int (gamespec-pw sp)) (int (gamespec-ph sp))
+                   2 nil 0 1 12 3874354175 (gamespec-player-rgba sp) 0 0 vw vh 1 nil))
+           (gbox (lint/make-studiobox-basic 2 "GOAL" "goal" "GOAL"
+                   (int (gamespec-goal-x sp)) (int (gamespec-goal-y sp))
+                   (int (gamespec-goal-w sp)) (int (gamespec-goal-h sp))
+                   1 nil 0 1 12 236000767 (gamespec-goal-rgba sp) 0 0 vw vh 2 nil)))
+      (cons pbox (cons gbox hud-bs))))
+
+  ;; Build InspectPayload with 8 named telemetry slots, AGDL metadata, measured/modeled timing, and lints.
+  (def game-rt-inspect ((rt GameRt) (snaps (list str))) -> lint/InspectPayload
+    (let* ((sp (gamert-spec rt)) (s (gamert-sim rt))
+           (vw (gamert-vw rt)) (vh (gamert-vh rt))
+           (bs (game-boxes sp s vw vh))
+           (us (gamert-step-us rt))
+           (ws (lint/lint-boxes-bg bs vw vh us 8333 (gamespec-bg-rgba sp)))
+           (tel (list (lint/make-telslot "tick" (str (gamesnap-tick s)))
+                      (lint/make-telslot "player_x" (str (int (gamesnap-px s))))
+                      (lint/make-telslot "player_y" (str (int (gamesnap-py s))))
+                      (lint/make-telslot "player_vy" (str (int (gamesnap-vy s))))
+                      (lint/make-telslot "grounded" (if (gamesnap-grounded s) "1" "0"))
+                      (lint/make-telslot "score" (str (gamesnap-score s)))
+                      (lint/make-telslot "coins" (str (len (gamesnap-collected s))))
+                      (lint/make-telslot "goal_reached" (if (gamesnap-goal-reached s) "1" "0"))))
+           (sfs (list (lint/make-statefield "tick" (str (gamesnap-tick s)))
+                      (lint/make-statefield "px" (str (int (gamesnap-px s))))
+                      (lint/make-statefield "py" (str (int (gamesnap-py s))))
+                      (lint/make-statefield "vy" (str (int (gamesnap-vy s))))
+                      (lint/make-statefield "grounded" (if (gamesnap-grounded s) "true" "false"))
+                      (lint/make-statefield "score" (str (gamesnap-score s)))
+                      (lint/make-statefield "hp" (str (gamesnap-hp s)))
+                      (lint/make-statefield "deaths" (str (gamesnap-deaths s)))
+                      (lint/make-statefield "goal_reached" (if (gamesnap-goal-reached s) "true" "false"))
+                      (lint/make-statefield "max_x" (str (int (gamesnap-max-x-reached s))))
+                      (lint/make-statefield "agdl_bytes" (str (gamert-agdl-bytes rt)))
+                      (lint/make-statefield "ring_len" (str (len (gamert-ring rt)))))))
+      (lint/make-inspectpayload "game" (gamert-app rt) (gamert-seq rt) (gamesnap-tick s)
+                                (snap-clock-ms s) vw vh us (gamert-measured-us rt)
+                                (gamert-est-frame-us rt) (gamert-reload-mode rt) 0 0
+                                sfs (gamert-diffs rt) bs ws tel snaps "")))
+
+  ;; Rasterize platforms onto RGBA framebuffer.
+  (def- draw-plats! ((buf !u8-vec) (w i64) (h i64) (pls (list GamePlat)) (tick i64)) -> !u8-vec
+    (if (null pls)
+      buf
+      (let* ((pl (car pls)) (pos (plat-pos pl tick))
+             ((b1 !u8-vec) (ru/rgba-fill-rect! buf w h (int (car pos)) (int (cdr pos))
+                             (int (gameplat-w pl)) (int (gameplat-h pl)) (gameplat-rgba pl))))
+        (draw-plats! b1 w h (cdr pls) tick))))
+
+  ;; Rasterize hazards onto RGBA framebuffer.
+  (def- draw-hazards! ((buf !u8-vec) (w i64) (h i64) (hs (list GameHazard))) -> !u8-vec
+    (if (null hs)
+      buf
+      (let* ((hz (car hs))
+             ((b1 !u8-vec) (ru/rgba-fill-rect! buf w h (int (gamehazard-x hz)) (int (gamehazard-y hz))
+                             (int (gamehazard-w hz)) (int (gamehazard-h hz)) (gamehazard-rgba hz))))
+        (draw-hazards! b1 w h (cdr hs)))))
+
+  ;; Rasterize uncollected coins (keyed by stable coin ID) onto RGBA framebuffer.
+  (def- draw-coins! ((buf !u8-vec) (w i64) (h i64) (cs (list GameCoin)) (col (map str bool))) -> !u8-vec
+    (if (null cs)
+      buf
+      (let ((c (car cs)))
+        (if (has col (gamecoin-id c))
+          (draw-coins! buf w h (cdr cs) col)
+          (draw-coins! (ru/rgba-fill-circle! buf w h (int (gamecoin-x c)) (int (gamecoin-y c))
+                                             (int (gamecoin-rad c)) (gamecoin-rgba c))
+                       w h (cdr cs) col)))))
+
+  ;; Rasterize HUD boxes onto RGBA framebuffer strictly clipping text inside each HUD box rect.
+  (def- draw-hud! ((buf !u8-vec) (w i64) (h i64) (hs (list GameHudBox))) -> !u8-vec
+    (if (null hs)
+      buf
+      (let* ((hb (car hs))
+             (hx (gamehudbox-x hb)) (hy (gamehudbox-y hb))
+             (hw (gamehudbox-w hb)) (hh (gamehudbox-h hb))
+             ((b1 !u8-vec) (ru/rgba-fill-rect! buf w h hx hy hw hh (gamehudbox-bg-rgba hb)))
+             (sc (lint/text-glyph-scale (gamehudbox-font-px hb)))
+             (ty (fx+ hy (if (fx> (fx- hh (fx* 7 sc)) 4) (fxshr (fx- hh (fx* 7 sc)) 1) 2)))
+             ((b2 !u8-vec) (ru/rgba-draw-text-clipped! b1 w h (gamehudbox-text hb)
+                             (fx+ hx 6) ty (gamehudbox-font-px hb) (gamehudbox-fg-rgba hb)
+                             hx hy (fx+ hx (if (fx> hw 4) (fx- hw 4) 0)) (fx+ hy hh))))
+        (draw-hud! b2 w h (cdr hs)))))
+
+  ;; Hash sorted string key list into rolling 61-bit FNV-1a state hash.
+  (def- hash-str-list ((ks (list str)) (h i64)) -> i64
+    (if (null ks) h (hash-str-list (cdr ks) (lint/hash-str h (car ks)))))
+
+  ;; Export bit-exact canonical typed GameSnap state fingerprint for lossless export-test verification.
+  (def game-rt-state-hash ((rt GameRt)) -> i64
+    (let* ((s (gamert-sim rt)) (sp (gamert-spec rt))
+           (h0 (lint/hash-mix (lint/hash-mix (lint/hash-mix 2166136261 (gamesnap-tick s)) (gamesnap-rem-ms s))
+                              (lint/hash-mix (gamesnap-vw s) (gamesnap-vh s))))
+           (h1 (lint/hash-f64 (lint/hash-f64 (lint/hash-f64 (lint/hash-f64 h0 (gamesnap-px s)) (gamesnap-py s))
+                                             (gamesnap-vx s)) (gamesnap-vy s)))
+           (h2 (lint/hash-f64 (lint/hash-f64 h1 (gamesnap-min-clear-y s)) (gamesnap-max-x-reached s)))
+           (h3 (lint/hash-f64 (lint/hash-f64 (lint/hash-f64 (lint/hash-f64 h2 (gamespec-spawn-x sp)) (gamespec-spawn-y sp))
+                                             (gamespec-pw sp)) (gamespec-ph sp)))
+           (h4 (lint/hash-mix (lint/hash-mix (lint/hash-mix h3 (if (gamesnap-grounded s) 1 0))
+                                             (gamesnap-coyote s)) (gamesnap-jump-buf s)))
+           (h5 (lint/hash-mix (lint/hash-mix (lint/hash-mix h4 (gamesnap-hp s)) (gamesnap-score s))
+                              (gamesnap-deaths s)))
+           (h6 (lint/hash-mix (lint/hash-mix h5 (if (gamesnap-goal-reached s) 1 0)) (gamesnap-particles s)))
+           (h7 (hash-str-list (lint/sort-str-list (map-keys (gamesnap-collected s))) h6)))
+      (hash-str-list (lint/sort-str-list (map-keys (gamesnap-keys-down s)))
+                     (lint/hash-str h7 (gamesnap-pulse-key s)))))
+
+  ;; Render current 2D game world, entities, goal, player, and HUD to RGBA8 u8-vec.
+  (def game-rt-render-rgba ((rt GameRt)) -> u8-vec
+    (let* ((sp (gamert-spec rt)) (s (gamert-sim rt))
+           (w (gamert-vw rt)) (h (gamert-vh rt))
+           ((b0 !u8-vec) (ru/rgba-fill! (ru/rgba-new w h) w h (gamespec-bg-rgba sp)))
+           ((b1 !u8-vec) (draw-plats! b0 w h (gamespec-plats sp) (gamesnap-tick s)))
+           ((b2 !u8-vec) (draw-hazards! b1 w h (gamespec-hazards sp)))
+           ((b3 !u8-vec) (draw-coins! b2 w h (gamespec-coins sp) (gamesnap-collected s)))
+           ((b4 !u8-vec) (ru/rgba-fill-rect! b3 w h (int (gamespec-goal-x sp)) (int (gamespec-goal-y sp))
+                           (int (gamespec-goal-w sp)) (int (gamespec-goal-h sp)) (gamespec-goal-rgba sp)))
+           ((b5 !u8-vec) (ru/rgba-fill-rect! b4 w h (int (gamesnap-px s)) (int (gamesnap-py s))
+                           (int (gamespec-pw sp)) (int (gamespec-ph sp)) (gamespec-player-rgba sp)))
+           ((b6 !u8-vec) (draw-hud! b5 w h (gamespec-hud sp))))
+      b6)))

@@ -57,15 +57,11 @@ theorem whole_token_chunking_bounds (K : Nat) (hLo : 1 ≤ K) (hHi : K ≤ 16) :
     chunkSlots K ≤ 512 ∧
     512 - K < chunkSlots K := by
   unfold chunkSlots chunkTokens
-  have hdiv : (512 / K) * K + 512 % K = 512 := by
-    rw [Nat.mul_comm]; exact Nat.div_add_mod 512 K
+  have hdiv := Nat.div_add_mod 512 K
   have hmod : 512 % K < K := Nat.mod_lt 512 (by omega)
-  have hct : 32 ≤ 512 / K := by
-    have : 32 * K ≤ 512 := by omega
-    exact (Nat.le_div_iff_mul_le (by omega : 0 < K)).mpr this
-  have hcsLo : K ≤ (512 / K) * K := by
-    have : 1 * K ≤ (512 / K) * K := Nat.mul_le_mul_right K (by omega)
-    omega
+  have hct : 32 <= 512 / K := (Nat.le_div_iff_mul_le (by omega)).mpr (by omega)
+  have hcsLo := Nat.mul_le_mul_right K (by omega : 1 <= 512 / K)
+  rw [Nat.mul_comm] at hdiv
   omega
 
 /-- For power-of-two `K in {1, 2, 4, 8}`, `CS` is exact `512` (hence in `[504, 512]`). -/
@@ -103,13 +99,11 @@ theorem countPrefix_mono (route : Nat → Nat) (e : Nat) :
     ∀ a b, a ≤ b → countPrefix route e a ≤ countPrefix route e b := by
   intro a b hab
   induction b with
-  | zero => have ha0 : a = 0 := by omega
-            rw [ha0]; exact Nat.le_refl _
+  | zero => simp [Nat.le_zero.mp hab]
   | succ b ih =>
-    by_cases h : a = b + 1
-    · subst h; exact Nat.le_refl _
-    · have := ih (by omega)
-      simp only [countPrefix]; split <;> omega
+    rcases Nat.lt_or_eq_of_le hab with h | h
+    . have := ih (by omega); simp only [countPrefix]; split <;> omega
+    . simp [h]
 
 theorem countPrefix_strict_at_hit (route : Nat → Nat) (i n : Nat)
     (hi : i < n) :
@@ -123,13 +117,11 @@ theorem offsets_mono (M : Nat) (route : Nat → Nat) :
     ∀ e1 e2, e1 ≤ e2 → offsets M route e1 ≤ offsets M route e2 := by
   intro e1 e2 hle
   induction e2 with
-  | zero => have he0 : e1 = 0 := by omega
-            rw [he0]; exact Nat.le_refl _
+  | zero => simp [Nat.le_zero.mp hle]
   | succ e2 ih =>
-    by_cases h : e1 = e2 + 1
-    · subst h; exact Nat.le_refl _
-    · have := ih (by omega)
-      simp only [offsets]; omega
+    rcases Nat.lt_or_eq_of_le hle with h | h
+    . have := ih (by omega); simp only [offsets]; omega
+    . simp [h]
 
 theorem offsets_add_step (route : Nat → Nat) (M : Nat) :
     ∀ E, offsets (M + 1) route E =
@@ -199,15 +191,9 @@ theorem expert_intervals_disjoint (M : Nat) (route : Nat → Nat) (e1 e2 : Nat)
     (hne : e1 ≠ e2) :
     offsets M route e1 + counts M route e1 ≤ offsets M route e2 ∨
     offsets M route e2 + counts M route e2 ≤ offsets M route e1 := by
-  by_cases hlt : e1 < e2
-  · left
-    have h1 : offsets M route (e1 + 1) = offsets M route e1 + counts M route e1 := rfl
-    have h2 := offsets_mono M route (e1 + 1) e2 (by omega)
-    omega
-  · right
-    have h1 : offsets M route (e2 + 1) = offsets M route e2 + counts M route e2 := rfl
-    have h2 := offsets_mono M route (e2 + 1) e1 (by omega)
-    omega
+  rcases Nat.lt_or_ge e1 e2 with hlt | hge
+  . exact Or.inl (offsets_mono M route (e1 + 1) e2 (by omega))
+  . exact Or.inr (offsets_mono M route (e2 + 1) e1 (by omega))
 
 /-- Conservation `sum_{e < E} counts[e] = B * K` over all-valid routes. -/
 theorem counts_conservation (B K E : Nat) (route : Nat → Nat)
@@ -320,19 +306,14 @@ theorem slotMap_injective (M : Nat) (route : Nat → Nat) (i1 i2 : Nat)
     countPrefix_strict_at_hit route i2 M h2
   have hsame : route i1 = route i2 := by
     by_cases hne : route i1 = route i2
-    · exact hne
-    · rcases expert_intervals_disjoint M route (route i1) (route i2) hne with h | h <;> omega
+    . exact hne
+    . rcases expert_intervals_disjoint M route (route i1) (route i2) hne with h | h <;> omega
   rw [hsame] at heq
-  have hrEq : countPrefix route (route i2) i1 = countPrefix route (route i2) i2 := by omega
-  by_cases hlt : i1 < i2
-  · have hlt1 : countPrefix route (route i2) i1 < countPrefix route (route i2) i2 := by
-      have := countPrefix_strict_at_hit route i1 i2 hlt
-      rw [hsame] at this; exact this
-    omega
-  · by_cases hgt : i2 < i1
-    · have hgt1 := countPrefix_strict_at_hit route i2 i1 hgt
-      omega
-    · omega
+  rcases Nat.lt_trichotomy i1 i2 with hlt | heq' | hgt
+  . have := countPrefix_strict_at_hit route i1 i2 hlt
+    rw [hsame] at this; omega
+  . exact heq'
+  . have := countPrefix_strict_at_hit route i2 i1 hgt; omega
 
 /-- Every expert `e` and rank `r < countPrefix route e n` has a unique preimage `i < n`
     with `route i = e` and `countPrefix route e i = r`. -/
@@ -408,49 +389,33 @@ theorem slotMap_bijection (M E : Nat) (route : Nat → Nat)
     (∀ s < M, invSlotMap M route s < M ∧ slotMap M route (invSlotMap M route s) = s) := by
   have htot : offsets M route E = M := by
     rw [offsets_total_eq_validCount, validCount, validCountPrefix_all_valid E route M hvalid]
-  have hin : ∀ i < M, slotMap M route i < M := by
-    intro i hi
-    have hlt := slotMap_in_bounds M E route i hi (hvalid i hi)
-    omega
-  have hsurj : ∀ s < M, ∃ i < M, slotMap M route i = s := by
+  have hin : forall i, i < M -> slotMap M route i < M := fun i hi => by
+    have := slotMap_in_bounds M E route i hi (hvalid i hi); omega
+  have hright : forall s, s < M -> invSlotMap M route s < M /\ slotMap M route (invSlotMap M route s) = s := by
     intro s hs
-    rw [← htot] at hs
-    obtain ⟨e, _, hlo, hhi⟩ := exists_expert_for_slot M route E s hs
+    rw [<- htot] at hs
+    have .intro e (.intro _ (.intro hlo hhi)) := exists_expert_for_slot M route E s hs
     unfold counts at hhi
-    obtain ⟨i, hi, hri, hci⟩ := exists_index_for_rank route e M (s - offsets M route e) (by omega)
-    refine ⟨i, hi, ?_⟩
-    unfold slotMap globalRank
-    rw [hri, hci]; omega
-  have hright : ∀ s < M, invSlotMap M route s < M ∧ slotMap M route (invSlotMap M route s) = s := by
-    intro s hs
-    obtain ⟨i0, hi0, hsm0⟩ := hsurj s hs
+    have .intro i0 (.intro hi0 (.intro hri hci)) :=
+      exists_index_for_rank route e M (s - offsets M route e) (by omega)
+    have hsm0 : slotMap M route i0 = s := by unfold slotMap globalRank; rw [hri, hci]; omega
     unfold invSlotMap
     cases hf : findPreimage M route s M with
-    | none =>
-      exact absurd hsm0 (findPreimage_none M route s M hf i0 hi0)
-    | some j =>
-      exact findPreimage_some M route s M j hf
-  have hleft : ∀ i < M, invSlotMap M route (slotMap M route i) = i := by
-    intro i hi
-    obtain ⟨hjM, hjsm⟩ := hright (slotMap M route i) (hin i hi)
-    exact slotMap_injective M route _ i hjM hi hjsm
-  exact ⟨hin, hleft, hright⟩
+    | none => exact absurd hsm0 (findPreimage_none M route s M hf i0 hi0)
+    | some j => exact findPreimage_some M route s M j hf
+  refine .intro hin (.intro (fun i hi => ?_) hright)
+  have .intro hjM hjsm := hright (slotMap M route i) (hin i hi)
+  exact slotMap_injective M route _ i hjM hi hjsm
 
 /-- Gather slot and `slot_to_token` bounds for `(B, K, E)`. -/
 theorem gather_slot_in_bounds (B K E : Nat) (hK : 0 < K) (route : Nat → Nat)
     (hvalid : ∀ i < B * K, route i < E) :
     (∀ t < B, ∀ k < K, slotMap (B * K) route (t * K + k) < B * K) ∧
     (∀ s < B * K, invSlotMap (B * K) route s / K < B) := by
-  obtain ⟨hin, _, hright⟩ := slotMap_bijection (B * K) E route hvalid
-  constructor
-  · intro t ht k hk
-    have hlt : t * K + k < B * K := by
-      have : (t + 1) * K ≤ B * K := Nat.mul_le_mul_right K (by omega)
-      rw [Nat.add_mul, Nat.one_mul] at this; omega
-    exact hin (t * K + k) hlt
-  · intro s hs
-    have hi : invSlotMap (B * K) route s < B * K := (hright s hs).1
-    exact (Nat.div_lt_iff_lt_mul hK).mpr hi
+  have .intro hin (.intro _ hright) := slotMap_bijection (B * K) E route hvalid
+  refine .intro (fun t ht k hk => hin (t * K + k) ?_) fun s hs => (Nat.div_lt_iff_lt_mul hK).mpr (hright s hs).1
+  have := Nat.mul_le_mul_right K (Nat.succ_le_of_lt ht)
+  rw [Nat.succ_mul] at this; omega
 
 /-! ## 5. Pre-routed out-of-bounds fault safety -/
 
@@ -493,29 +458,28 @@ theorem pre_routed_oob_fault_safe (M E : Nat) (route : Nat → Nat) :
     (∀ i1 < M, ∀ i2 < M, ∀ s,
       guardedSlotMap M E route i1 = some s →
       guardedSlotMap M E route i2 = some s → i1 = i2) := by
-  refine ⟨chunkFaultPrefix_true_iff E route M, ?_, ?_, ?_⟩
-  · intro i _ hge
-    unfold guardedSlotMap
-    have : ¬(route i < E) := by omega
-    simp [this]
-  · intro i hi s hs
+  refine .intro (chunkFaultPrefix_true_iff E route M) (.intro ?_ (.intro ?_ ?_))
+  . intro i _ hge
+    have : Not (route i < E) := by omega
+    simp [guardedSlotMap, this]
+  . intro i hi s hs
     unfold guardedSlotMap at hs
     by_cases hlt : route i < E
-    · simp only [hlt, ite_true, Option.some.injEq] at hs
+    . simp only [hlt, ite_true, Option.some.injEq] at hs
       subst hs
       have h1 := slotMap_in_bounds M E route i hi hlt
       rw [offsets_total_eq_validCount] at h1
-      have h2 : validCount M E route ≤ M := validCountPrefix_le E route M
-      exact ⟨hlt, h1, by omega⟩
-    · simp [hlt] at hs
-  · intro i1 h1 i2 h2 s hs1 hs2
+      have h2 : validCount M E route <= M := validCountPrefix_le E route M
+      exact .intro hlt (.intro h1 (by omega))
+    . simp [hlt] at hs
+  . intro i1 h1 i2 h2 s hs1 hs2
     unfold guardedSlotMap at hs1 hs2
-    by_cases hlt1 : route i1 < E <;> by_cases hlt2 : route i2 < E
-    · simp only [hlt1, hlt2, ite_true, Option.some.injEq] at hs1 hs2
-      exact slotMap_injective M route i1 i2 h1 h2 (hs1.trans hs2.symm)
-    · simp [hlt2] at hs2
-    · simp [hlt1] at hs1
-    · simp [hlt1] at hs1
+    by_cases hlt1 : route i1 < E
+    . by_cases hlt2 : route i2 < E
+      . simp only [hlt1, hlt2, ite_true, Option.some.injEq] at hs1 hs2
+        exact slotMap_injective M route i1 i2 h1 h2 (hs1.trans hs2.symm)
+      . simp [hlt2] at hs2
+    . simp [hlt1] at hs1
 
 /-! ## 6. Permute/Combine correspondence and exact token mass conservation -/
 
@@ -543,20 +507,19 @@ theorem weight_route_correspondence (B K E : Nat) (hK : 0 < K)
     s < offsets M route (route idx) + counts M route (route idx) := by
   intro M idx s
   have hidx : idx < M := by
-    have : (t + 1) * K ≤ B * K := Nat.mul_le_mul_right K (by omega)
-    rw [Nat.add_mul, Nat.one_mul] at this; omega
-  obtain ⟨_, hleft, _⟩ := slotMap_bijection M E route hvalid
-  have hinv : invSlotMap M route s = idx := hleft idx hidx
+    have := Nat.mul_le_mul_right K (Nat.succ_le_of_lt ht)
+    rw [Nat.succ_mul] at this; omega
+  have hinv : invSlotMap M route s = idx := (slotMap_bijection M E route hvalid).2.1 idx hidx
   have hdiv : idx / K = t := by
     show (t * K + k) / K = t
     rw [Nat.mul_comm, Nat.mul_add_div hK, Nat.div_eq_of_lt hk, Nat.add_zero]
   have hr : globalRank route idx < counts M route (route idx) :=
     countPrefix_strict_at_hit route idx M hidx
-  refine ⟨hinv, ?_, ?_, ?_, ?_⟩
-  · unfold xPerm; rw [hinv, hdiv]
-  · unfold wPerm; rw [hinv]
-  · unfold s slotMap; omega
-  · unfold s slotMap; omega
+  refine .intro hinv (.intro ?_ (.intro ?_ (.intro ?_ ?_)))
+  . unfold xPerm; rw [hinv, hdiv]
+  . unfold wPerm; rw [hinv]
+  . unfold s slotMap; omega
+  . unfold s slotMap; omega
 
 /-- Fixed ascending-`k` integer summation over `k in [0, n)`. -/
 def sumInt (f : Nat → Int) : Nat → Int
@@ -712,25 +675,17 @@ theorem shflUpStep_win (v : Nat → Nat) (m : Nat) (u : Nat → Nat)
     (hu : ∀ l, u l = scanWin v m l) (lane : Nat) :
     shflUpStep m u lane = scanWin v (2 * m) lane := by
   unfold shflUpStep
-  by_cases hge : lane ≥ m
-  · simp only [hge, ite_true, hu]
+  by_cases hge : lane >= m
+  . simp only [hge, ite_true, hu]
     unfold scanWin
-    have hminR : min (lane + 1) m = m := by omega
-    have hlen : min (lane - m + 1) m + m = min (lane + 1) (2 * m) := by omega
-    have hloL : (lane - m + 1 - min (lane - m + 1) m) + min (lane - m + 1) m = lane + 1 - m := by
-      omega
-    have hlo2 : lane + 1 - min (lane + 1) (2 * m) = lane - m + 1 - min (lane - m + 1) m := by
-      omega
-    simp only [hminR]
-    rw [Nat.add_comm, ← hloL]
-    have hadd := (sumNatRange_add v (lane - m + 1 - min (lane - m + 1) m)
-      (min (lane - m + 1) m) m).symm
-    rw [hadd, hlen, hlo2]
-  · simp only [hge, ite_false, hu]
+    have hloL : (lane - m + 1 - min (lane - m + 1) m) + min (lane - m + 1) m = lane + 1 - m := by omega
+    simp only [(by omega : min (lane + 1) m = m)]
+    rw [Nat.add_comm, <- hloL, (sumNatRange_add v (lane - m + 1 - min (lane - m + 1) m) (min (lane - m + 1) m) m).symm,
+      (by omega : min (lane - m + 1) m + m = min (lane + 1) (2 * m)),
+      (by omega : lane + 1 - min (lane + 1) (2 * m) = lane - m + 1 - min (lane - m + 1) m)]
+  . simp only [hge, ite_false, hu]
     unfold scanWin
-    have hmin1 : min (lane + 1) m = lane + 1 := by omega
-    have hmin2 : min (lane + 1) (2 * m) = lane + 1 := by omega
-    simp only [hmin1, hmin2]
+    simp only [(by omega : min (lane + 1) m = lane + 1), (by omega : min (lane + 1) (2 * m) = lane + 1)]
 
 theorem shflUpScan_eq (v : Nat → Nat) (lane : Nat) (hlane : lane < 32) :
     shflUpScan v lane = sumNatRange v 0 (lane + 1) := by
@@ -797,37 +752,22 @@ theorem dispatch_c1_4warp_scan_eq_serial (E : Nat) (hE : E ≤ 512) (f : Nat →
     intro k hk
     simp only [Nat.zero_add, paddedVal, show k < E by omega, ite_true]
   constructor
-  · intro e he
+  . intro e he
     unfold c1ScanExcl
     dsimp only
     rw [c1BlockExcl_eq_range, c1WarpIncl_eq_range _ _ _ _ (by omega)]
-    have hsplit : (e / 4 % 32 + 1) * 4 = (e / 4 % 32) * 4 + 4 := by omega
-    rw [hsplit, sumNatRange_add]
     have htidEq : e / 4 / 32 * 128 + e / 4 % 32 * 4 = e / 4 * 4 := by omega
-    have hsub :
-        sumNatRange (paddedVal E f) (e / 4 / 32 * 128) (e / 4 % 32 * 4) +
-        sumNatRange (paddedVal E f) (e / 4 / 32 * 128 + e / 4 % 32 * 4) 4 -
-        c1ThreadSum E f (e / 4) =
-        sumNatRange (paddedVal E f) (e / 4 / 32 * 128) (e / 4 % 32 * 4) := by
-      unfold c1ThreadSum
-      rw [htidEq]
-      omega
-    rw [hsub]
-    have h1 := (sumNatRange_add (paddedVal E f) 0 (e / 4 / 32 * 128) (e / 4 % 32 * 4)).symm
-    simp only [Nat.zero_add] at h1
-    rw [h1, htidEq]
-    have h2 := (sumNatRange_add (paddedVal E f) 0 (e / 4 * 4) (e % 4)).symm
-    simp only [Nat.zero_add] at h2
-    rw [h2]
-    have hdiv : e / 4 * 4 + e % 4 = e := by omega
-    rw [hdiv, hSame e (by omega)]
-  · unfold c1ScanTotal
+    have h1 := sumNatRange_add (paddedVal E f) 0 (e / 4 / 32 * 128) (e / 4 % 32 * 4)
+    have h2 := sumNatRange_add (paddedVal E f) 0 (e / 4 * 4) (e % 4)
+    simp only [Nat.zero_add, htidEq] at h1 h2
+    rw [(by omega : (e / 4 % 32 + 1) * 4 = (e / 4 % 32) * 4 + 4), sumNatRange_add, htidEq]
+    unfold c1ThreadSum
+    rw [Nat.add_sub_cancel, <- h1, <- h2, (by omega : e / 4 * 4 + e % 4 = e), hSame e (by omega)]
+  . unfold c1ScanTotal
     rw [c1BlockExcl_eq_range, c1WarpIncl_eq_range _ _ _ _ (by omega)]
     have h1 := (sumNatRange_add (paddedVal E f) 0 (3 * 128) ((31 + 1) * 4)).symm
     simp only [Nat.zero_add] at h1
-    rw [h1]
-    have h512 : 3 * 128 + (31 + 1) * 4 = E + (512 - E) := by omega
-    rw [h512, sumNatRange_add, Nat.zero_add, sumNatRange_zero_tail E f E (Nat.le_refl _),
-        Nat.add_zero, hSame E (Nat.le_refl _)]
+    rw [h1, (by omega : 3 * 128 + (31 + 1) * 4 = E + (512 - E)), sumNatRange_add, Nat.zero_add,
+      sumNatRange_zero_tail E f E (Nat.le_refl _), Nat.add_zero, hSame E (Nat.le_refl _)]
 
 end AlienMoE.Dispatch

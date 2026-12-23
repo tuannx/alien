@@ -2,7 +2,7 @@
 /-
   OsNetIpv6Safety: universal Lean 4 safety theorems V6_1..V6_6 for the zero-import
   AlienNet v3 scalar IPv6 & NDP decision kernel
-  (lib/os_net_ipv6_access.aln -> bench/verify/os/OsNetIpv6Extracted.lean).
+  (lib/os/net_ipv6_access.aln -> bench/verify/os/OsNetIpv6Extracted.lean).
   Specification: docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Section 7.1.
   Init-only Lean 4, zero sorry, zero axiom, zero native_decide, 100% #print axioms audited.
 -/

@@ -14,6 +14,8 @@
 (import text.search :as srch)
 (import ml.math_pure :as mp)
 (import ml.bin_codec :as bc)
+(import text_test_helpers :as th)
+(import macros :only (let-result))
 
 ;; ---------------------------------------------------------------------------
 ;; Independent naive Okapi BM25 reference oracle (for <= 1e-12 exact verification)
@@ -173,12 +175,11 @@
 
 ;; Verifies bm25-search-bmw and bm25-search-exhaustive produce identical top-k lists.
 (def- bmw-eq-k? ((idx bm25/Bm25Index) (q str) (k i64)) -> bool
-  (match (bm25/bm25-search-bmw idx q k)
-    ((res/Err _e) nil)
-    ((res/Ok h-bmw)
-     (match (bm25/bm25-search-exhaustive idx q k)
-       ((res/Err _e) nil)
-       ((res/Ok h-exh) (bm25-hits-eq? h-bmw h-exh))))))
+  (res/result-unwrap-or
+    (let-result ((h-bmw (bm25/bm25-search-bmw idx q k))
+                 (h-exh (bm25/bm25-search-exhaustive idx q k)))
+      (res/Ok (bm25-hits-eq? h-bmw h-exh)))
+    nil))
 
 ;; Runs 220 multi-term queries (lengths 1..8) verifying exact BMW == Exhaustive parity.
 (def- check-bmw-queries ((idx bm25/Bm25Index) (vocab (vec str)) (vlen i64) (i i64) (nq i64) (s i64)) -> bool
@@ -221,13 +222,17 @@
 (def- bm25-ids ((xs (list bm25/Bm25Hit)) (acc (list i64))) -> (list i64)
   (if (null xs) (reverse acc) (bm25-ids (cdr xs) (cons (bm25/bm25hit-id (car xs)) acc))))
 
+;; Requires exact document IDs in rank order, and rejects search errors.
+(def- bm25-ids? ((x (res/Result (list bm25/Bm25Hit) str)) (want (list i64))) -> bool
+  (match x ((res/Ok hits) (equal (bm25-ids hits nil) want)) (_ nil)))
+
 ;; Tests Unicode folding, stemming, stopwords, phrase, boolean, prefix, fuzzy, tie-breaking, and binary round-trip.
 (def- test-bm25-features? () -> bool
   (let* ((docs (vec
                  "The quick brown fox jumps over the lazy dog"
                  "brown quick fox is out of order here"
                  "Algorithms and algebraic structures for search engines"
-                 "Straße in München and CAFÉ in Москва"
+                 (cat "Stra" (th/fixture-bytes (list 195 159)) "e in M" (th/fixture-bytes (list 195 188)) "nchen and CAF" (th/fixture-bytes (list 195 137)) " in " (th/fixture-bytes (list 208 156 208 190 209 129 208 186 208 178 208 176)))
                  "Exact tie test alpha beta"
                  "Exact tie test alpha beta"
                  "Fast approximate nearest neighbor algorithm for vectors")))
@@ -235,40 +240,24 @@
       ((res/Err _e) nil)
       ((res/Ok idx)
        (let* (;; Exact phrase matches doc 0 only (not doc 1 where words are reordered)
-              (ph-ok (match (bm25/bm25-search-phrase idx "quick brown fox" 10)
-                       ((res/Ok hs) (equal (bm25-ids hs nil) (list 0)))
-                       (_ nil)))
+              (ph-ok (bm25-ids? (bm25/bm25-search-phrase idx "quick brown fox" 10) (list 0)))
               ;; Boolean AND requires both terms
-              (and-ok (match (bm25/bm25-search-and idx "algorithm vectors" 10)
-                        ((res/Ok hs) (equal (bm25-ids hs nil) (list 6)))
-                        (_ nil)))
+              (and-ok (bm25-ids? (bm25/bm25-search-and idx "algorithm vectors" 10) (list 6)))
               ;; Boolean NOT excludes doc 1
-              (not-ok (match (bm25/bm25-search-not idx "quick fox" "order" 10)
-                        ((res/Ok hs) (equal (bm25-ids hs nil) (list 0)))
-                        (_ nil)))
+              (not-ok (bm25-ids? (bm25/bm25-search-not idx "quick fox" "order" 10) (list 0)))
               ;; Query parser DSL: phrase, prefix*, fuzzy~1, AND, OR, NOT, parens
               (dsl-ok (and
-                        (match (bm25/bm25-query idx "\"quick brown\" AND NOT order" 10)
-                          ((res/Ok hs) (equal (bm25-ids hs nil) (list 0)))
-                          (_ nil))
-                        (match (bm25/bm25-query idx "alg*" 10)
-                          ((res/Ok hs) (fx= (len hs) 2))
-                          (_ nil))
+                        (bm25-ids? (bm25/bm25-query idx "\"quick brown\" AND NOT order" 10) (list 0))
+                        (th/ok-count? (bm25/bm25-query idx "alg*" 10) 2)
                         (match (bm25/bm25-query idx "algoritm~1" 10)
                           ((res/Ok hs) (fx>= (len hs) 1))
                           (_ nil))))
-              ;; Unicode 16.0 case folding (Straße <-> STRASSE, CAFÉ <-> café, Москва <-> МОСКВА)
+              ;; Unicode 16.0 case folding (Strasse <-> STRASSE, CAFE <-> cafe, Moscow <-> MOSCOW)
               (uni-ok (and
-                        (match (bm25/bm25-search idx "STRASSE" 5)
-                          ((res/Ok hs) (equal (bm25-ids hs nil) (list 3)))
-                          (_ nil))
-                        (match (bm25/bm25-search idx "café МОСКВА" 5)
-                          ((res/Ok hs) (equal (bm25-ids hs nil) (list 3)))
-                          (_ nil))))
+                        (bm25-ids? (bm25/bm25-search idx "STRASSE" 5) (list 3))
+                        (bm25-ids? (bm25/bm25-search idx (cat "caf" (th/fixture-bytes (list 195 169)) " " (th/fixture-bytes (list 208 156 208 158 208 161 208 154 208 146 208 144))) 5) (list 3))))
               ;; Deterministic tie-breaking: identical docs 4 and 5 must return (4 5) in doc-id asc order
-              (tie-ok (match (bm25/bm25-search idx "alpha beta" 10)
-                        ((res/Ok hs) (equal (bm25-ids hs nil) (list 4 5)))
-                        (_ nil)))
+              (tie-ok (bm25-ids? (bm25/bm25-search idx "alpha beta" 10) (list 4 5)))
               ;; Edit distance oracle
               (ed-ok (and (fx= (bm25/edit-distance-bounded "kitten" "sitting" 3) 3)
                           (fx= (bm25/edit-distance-bounded "kitten" "sitting" 2) 3)
@@ -278,25 +267,17 @@
               (stem-ok (match (bm25/bm25-build-cfg (vec "The runners were running fast" "A dog jumps quickly")
                                                    (bm25/bm25-config 1.2 0.75 (bm25/english-tok-opts)))
                          ((res/Ok sidx)
-                          (and (match (bm25/bm25-search sidx "the" 5) ((res/Ok hs) (null hs)) (_ nil))
-                               (match (bm25/bm25-search sidx "runner" 5)
-                                 ((res/Ok hs) (equal (bm25-ids hs nil) (list 0)))
-                                 (_ nil))))
+                          (and (th/ok-empty? (bm25/bm25-search sidx "the" 5))
+                               (bm25-ids? (bm25/bm25-search sidx "runner" 5) (list 0))))
                          (_ nil)))
               ;; Binary encode / decode round-trip (with positions AND without positions)
-              (codec-ok (match (bm25/bm25-encode idx)
-                          ((res/Err _e) nil)
-                          ((res/Ok wire)
-                           (match (bm25/bm25-decode wire)
-                             ((res/Err _e) nil)
-                             ((res/Ok idx2)
-                              (and (match (bm25/bm25-encode idx2) ((res/Ok w2) (equal wire w2)) (_ nil))
-                                   (match (bm25/bm25-search-phrase idx2 "quick brown fox" 5)
-                                     ((res/Ok hs) (equal (bm25-ids hs nil) (list 0)))
-                                     (_ nil))
-                                   (match (bm25/bm25-search idx2 "STRASSE" 5)
-                                     ((res/Ok hs) (equal (bm25-ids hs nil) (list 3)))
-                                     (_ nil)))))))))
+              (codec-ok (res/result-unwrap-or
+                          (let-result ((wire (bm25/bm25-encode idx))
+                                       (idx2 (bm25/bm25-decode wire)))
+                            (res/Ok (and (match (bm25/bm25-encode idx2) ((res/Ok w2) (equal wire w2)) (_ nil))
+                                   (bm25-ids? (bm25/bm25-search-phrase idx2 "quick brown fox" 5) (list 0))
+                                   (bm25-ids? (bm25/bm25-search idx2 "STRASSE" 5) (list 3)))))
+                          nil)))
          (and ph-ok and-ok not-ok dsl-ok uni-ok tie-ok ed-ok stem-ok codec-ok))))))
 
 ;; ---------------------------------------------------------------------------
@@ -378,25 +359,17 @@
 (def- verify-hnsw-metric ((base (vec f32-vec)) (qs (vec f32-vec)) (met hnsw/HnswMetric)
                           (m i64) (efc i64) (efs i64) (k i64) (min-rec f64)) -> (res/Result (pair f64 i64) str)
   (let ((cfg (hnsw/hnsw-config met m efc efs 424242)))
-    (match (hnsw/hnsw-build-cfg base cfg)
-      ((res/Err e) (res/Err e))
-      ((res/Ok idx)
-       (match (hnsw/hnsw-search-batch idx qs k efs)
-         ((res/Err e) (res/Err e))
-         ((res/Ok b1)
-          (match (hnsw/hnsw-search-batch-par idx qs k efs 4)
-            ((res/Err e) (res/Err e))
-            ((res/Ok bp)
-             (match (hnsw/flat-search-batch-par idx qs k 4)
-               ((res/Err e) (res/Err e))
-               ((res/Ok exact)
-                (let* ((h1 (hash-batch b1 0 (vec-len b1) 146959810393466560))
-                       (hp (hash-batch bp 0 (vec-len bp) 146959810393466560))
-                       (rec (hnsw/hnsw-recall-at-k b1 exact k)))
-                  (cond
-                    ((not (fx= h1 hp)) (res/Err "hnsw: batch vs batch-par parity mismatch"))
-                    ((f64< rec min-rec) (res/Err (cat "hnsw: recall below threshold: " (f64->str rec))))
-                    (t (res/Ok (cons rec h1)))))))))))))))
+    (let-result ((idx (hnsw/hnsw-build-cfg base cfg))
+                 (b1 (hnsw/hnsw-search-batch idx qs k efs))
+                 (bp (hnsw/hnsw-search-batch-par idx qs k efs 4))
+                 (exact (hnsw/flat-search-batch-par idx qs k 4)))
+      (let* ((h1 (hash-batch b1 0 (vec-len b1) 146959810393466560))
+             (hp (hash-batch bp 0 (vec-len bp) 146959810393466560))
+             (rec (hnsw/hnsw-recall-at-k b1 exact k)))
+        (cond
+          ((not (fx= h1 hp)) (res/Err "hnsw: batch vs batch-par parity mismatch"))
+          ((f64< rec min-rec) (res/Err (cat "hnsw: recall below threshold: " (f64->str rec))))
+          (t (res/Ok (cons rec h1))))))))
 
 ;; Tests HNSW features: Cosine/IP/L2 recall, codec round-trip, filtered search, hnsw-insert, exact flat-search parity.
 (def- test-hnsw-core? () -> (res/Result i64 str)
@@ -413,35 +386,27 @@
             ((res/Err e) (res/Err e))
             ((res/Ok rl)
              ;; Test binary encode/decode round-trip + filtered search + incremental insert
-             (match (hnsw/hnsw-build-cfg base (hnsw/hnsw-config 'cosine 16 100 64 424242))
-               ((res/Err e) (res/Err e))
-               ((res/Ok idx)
-                (match (hnsw/hnsw-encode idx)
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok wire)
-                   (match (hnsw/hnsw-decode wire)
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok idx2)
-                      (match (hnsw/hnsw-search-batch idx2 qs 10 64)
-                        ((res/Err e) (res/Err e))
-                        ((res/Ok b2)
-                         (let* ((h2 (hash-batch b2 0 (vec-len b2) 146959810393466560))
-                                (odd-p (lambda ((id i64)) -> bool (fx= (fxand id 1) 1)))
-                                (filt-ok (match (hnsw/hnsw-search-filter idx2 (vec-ref qs 0) 10 64 odd-p)
-                                           ((res/Ok fh) (and (fx= (len fh) 10) (all-odd-hnsw? fh)))
-                                           (_ nil)))
-                                (ins-ok (match (hnsw/hnsw-insert idx2 (vec-ref qs 0))
-                                          ((res/Ok idx3)
-                                           (and (fx= (hnsw/hnswindex-n idx3) 601)
-                                                (match (hnsw/hnsw-search idx3 (vec-ref qs 0) 1)
-                                                  ((res/Ok hs) (and (pairp hs) (fx= (hnsw/hnswhit-id (car hs)) 600)))
-                                                  (_ nil))))
-                                          (_ nil))))
-                           (cond
-                             ((not (fx= h2 (cdr rc))) (res/Err "hnsw: snapshot decode changed search results"))
-                             ((not filt-ok) (res/Err "hnsw: filtered search failed"))
-                             ((not ins-ok) (res/Err "hnsw: incremental insert failed"))
-                             (t (res/Ok (mix-i64 (mix-i64 (cdr rc) (cdr ri)) (cdr rl))))))))))))))))))))))
+             (let-result ((idx (hnsw/hnsw-build-cfg base (hnsw/hnsw-config 'cosine 16 100 64 424242)))
+                          (wire (hnsw/hnsw-encode idx))
+                          (idx2 (hnsw/hnsw-decode wire))
+                          (b2 (hnsw/hnsw-search-batch idx2 qs 10 64)))
+               (let* ((h2 (hash-batch b2 0 (vec-len b2) 146959810393466560))
+                      (odd-p (lambda ((id i64)) -> bool (fx= (fxand id 1) 1)))
+                      (filt-ok (match (hnsw/hnsw-search-filter idx2 (vec-ref qs 0) 10 64 odd-p)
+                                 ((res/Ok fh) (and (fx= (len fh) 10) (all-odd-hnsw? fh)))
+                                 (_ nil)))
+                      (ins-ok (match (hnsw/hnsw-insert idx2 (vec-ref qs 0))
+                                ((res/Ok idx3)
+                                 (and (fx= (hnsw/hnswindex-n idx3) 601)
+                                      (match (hnsw/hnsw-search idx3 (vec-ref qs 0) 1)
+                                        ((res/Ok hs) (and (pairp hs) (fx= (hnsw/hnswhit-id (car hs)) 600)))
+                                        (_ nil))))
+                                (_ nil))))
+                 (cond
+                   ((not (fx= h2 (cdr rc))) (res/Err "hnsw: snapshot decode changed search results"))
+                   ((not filt-ok) (res/Err "hnsw: filtered search failed"))
+                   ((not ins-ok) (res/Err "hnsw: incremental insert failed"))
+                   (t (res/Ok (mix-i64 (mix-i64 (cdr rc) (cdr ri)) (cdr rl)))))))))))))))
 
 ;; True iff every HnswHit has an odd doc-id.
 (def- all-odd-hnsw? ((xs (list hnsw/HnswHit))) -> bool
@@ -572,23 +537,13 @@
                                        (i32-vec-make nd 10) dnorms "aabb" toffs (bcore/bm25index-ht-slots base-idx)
                                        idfs ik1s tmax tpo pdocs ptfs (i32-vec-make 401 0) (i32-vec-make 0 0)
                                        tbo bdoc (i32-vec-make nblks 20) (lim/f64-vec-zeros nblks) bq tmq)))
-       (match (bm25/bm25-search idx "aa bb" 10)
-         ((res/Err _e) nil)
-         ((res/Ok bmw)
-          (match (bm25/bm25-search-exhaustive idx "aa bb" 10)
-            ((res/Err _e) nil)
-            ((res/Ok exh)
-             (and (fx= (len bmw) 10)
+       (res/result-unwrap-or
+         (let-result ((bmw (bm25/bm25-search idx "aa bb" 10))
+                      (exh (bm25/bm25-search-exhaustive idx "aa bb" 10)))
+           (res/Ok (and (fx= (len bmw) 10)
                   (fx= (bm25/bm25hit-id (car bmw)) 150)
-                  (bm25-hits-eq? bmw exh))))))))))
-
-;; Builds a list repeating string s n times.
-(def- rep-str-list ((s str) (n i64) (acc (list str))) -> (list str)
-  (if (fx<= n 0) acc (rep-str-list s (fx- n 1) (cons s acc))))
-
-;; Builds a list repeating vector v n times.
-(def- rep-f32v-list ((v f32-vec) (n i64) (acc (list f32-vec))) -> (list f32-vec)
-  (if (fx<= n 0) acc (rep-f32v-list v (fx- n 1) (cons v acc))))
+                  (bm25-hits-eq? bmw exh))))
+         nil)))))
 
 ;; Builds a synthetic space-separated string of n distinct tokens with prefix pfx starting at i.
 (def- gen-tok-line ((pfx str) (i i64) (end i64) (sb !strbuf)) -> str
@@ -602,13 +557,13 @@
     (reverse acc)
     (let ((d (cond
                ((fx= i 0)
-                (cat "A x1 abcd term0123 superlongtokenalpha café " (gen-tok-line "bigw" 0 310 (strbuf-new 2400)) "bigw10 bigw11 bigw10"))
+                (cat (cat "A x1 abcd term0123 superlongtokenalpha caf" (th/fixture-bytes (list 195 169)) " ") (gen-tok-line "bigw" 0 310 (strbuf-new 2400)) "bigw10 bigw11 bigw10"))
                ((fx= i 1)
                 (cat "a X1 ABCD TERM0123 SUPERLONGTOKENALPHA " (gen-tok-line "rehashk" 0 700 (strbuf-new 7000))))
                ((fx= (fxand i 3) 0)
                 (cat "A abcd term0123 term0123 superlongtokenalpha w" (str (fxmod i 17))))
                ((fx= (fxand i 3) 1)
-                (cat "x1 term0123 café w" (str (fxmod i 17)) " w" (str (fxmod (fx+ i 3) 17))))
+                (cat (cat "x1 term0123 caf" (th/fixture-bytes (list 195 169)) " w") (str (fxmod i 17)) " w" (str (fxmod (fx+ i 3) 17))))
                (t
                 (cat "abcd w" (str (fxmod i 17)) " rarehit" (str (fxmod i 11)))))))
       (gen-fastpath-docs (fx+ i 1) n (cons d acc)))))
@@ -627,18 +582,15 @@
     t
     (let* ((q (car qs))
            (ev (lambda ((d i64)) -> bool (fx= (fxand d 1) 0)))
-           (ok1 (match (bm25/bm25-search-bmw idx q 1)
-                  ((res/Ok b) (match (bm25/bm25-search-exhaustive idx q 1) ((res/Ok e) (bm25-hits-eq? b e)) (_ nil)))
-                  (_ nil)))
-           (ok5 (match (bm25/bm25-search-bmw idx q 5)
-                  ((res/Ok b) (match (bm25/bm25-search-exhaustive idx q 5) ((res/Ok e) (bm25-hits-eq? b e)) (_ nil)))
-                  (_ nil)))
-           (okf (match (bm25/bm25-search-filter idx q 10 ev)
-                  ((res/Ok b)
-                   (match (bm25/bm25-search-exhaustive idx q 180)
-                     ((res/Ok e) (bm25-hits-eq? b (filter-even-hits e 10 nil)))
-                     (_ nil)))
-                  (_ nil))))
+           (ok1 (res/result-unwrap-or (let-result ((b (bm25/bm25-search-bmw idx q 1))
+                                                (e (bm25/bm25-search-exhaustive idx q 1))) (res/Ok (bm25-hits-eq? b e))) nil))
+           (ok5 (res/result-unwrap-or (let-result ((b (bm25/bm25-search-bmw idx q 5))
+                                                (e (bm25/bm25-search-exhaustive idx q 5))) (res/Ok (bm25-hits-eq? b e))) nil))
+           (okf (res/result-unwrap-or
+                  (let-result ((b (bm25/bm25-search-filter idx q 10 ev))
+                               (e (bm25/bm25-search-exhaustive idx q 180)))
+                    (res/Ok (bm25-hits-eq? b (filter-even-hits e 10 nil))))
+                  nil)))
       (and ok1 ok5 okf (check-bmw2-parity? idx (cdr qs))))))
 
 ;; Regression test for SWAR hash-short, rehash across ASCII/Unicode, >256-tok work buffer, high-tf positions, and BMW2.
@@ -650,7 +602,7 @@
        (let* ((tid-a (bm25/bm25-lookup-term idx "a"))
               (tid-x1 (bm25/bm25-lookup-term idx "x1"))
               (tid-long (bm25/bm25-lookup-term idx "superlongtokenalpha"))
-              (tid-uni (bm25/bm25-lookup-term idx "café"))
+              (tid-uni (bm25/bm25-lookup-term idx (cat "caf" (th/fixture-bytes (list 195 169)))))
               (tid-rehash (bm25/bm25-lookup-term idx "rehashk699"))
               (vocab-ok (and (fx>= tid-a 0) (fx>= tid-x1 0) (fx>= tid-long 0) (fx>= tid-uni 0) (fx>= tid-rehash 0)
                              (fx= (bm25/bm25-term-df idx tid-rehash) 1)
@@ -659,7 +611,7 @@
                         ((res/Ok hs) (and (fx= (len hs) 1) (fx= (bm25/bm25hit-id (car hs)) 0)))
                         (_ nil)))
               (qs (list "a abcd" "term0123 superlongtokenalpha" "rehashk699 term0123"
-                        "term0123 term0123 x1" "w0 w3" "rarehit2 abcd" "café a")))
+                        "term0123 term0123 x1" "w0 w3" "rarehit2 abcd" (cat "caf" (th/fixture-bytes (list 195 169)) " a"))))
          (and vocab-ok phr-ok (check-bmw2-parity? idx qs)))))))
 
 ;; Verifies minmax-fuse, zscore-fuse, and rrf-fuse-weighted resist NaN/Inf poisoning and finite-extreme overflow.
@@ -716,20 +668,14 @@
                      (fx= (lim/grow-cap-clamped 100700000 100700003 (lim/i32-vec-limit)) (lim/i32-vec-limit))))
          ;; M6: hybrid-query with k=1100 on 5000 docs clamps ef to max-ef instead of returning Err
          (v1 (f32-vec-make 1 1.0))
-         (vs5k (apply vec (rep-f32v-list v1 5000 nil)))
-         (ds5k (apply vec (rep-str-list "alpha beta" 5000 nil)))
-         (m6-ok (match (bm25/bm25-build ds5k)
-                  ((res/Err _e) nil)
-                  ((res/Ok b5)
-                   (match (hnsw/hnsw-build-cfg vs5k (hnsw/hnsw-config 'l2 4 8 16 7))
-                     ((res/Err _e) nil)
-                     ((res/Ok h5)
-                      (match (srch/hybrid-from-parts b5 h5)
-                        ((res/Err _e) nil)
-                        ((res/Ok hy)
-                         (match (srch/hybrid-query hy "alpha" v1 1100)
-                           ((res/Ok hs) (fx= (len hs) 1100))
-                           (_ nil)))))))))
+         (vs5k (apply vec (th/rep-list v1 5000 nil)))
+         (ds5k (apply vec (th/rep-list "alpha beta" 5000 nil)))
+         (m6-ok (res/result-unwrap-or
+                  (let-result ((b5 (bm25/bm25-build ds5k))
+                               (h5 (hnsw/hnsw-build-cfg vs5k (hnsw/hnsw-config 'l2 4 8 16 7)))
+                               (hy (srch/hybrid-from-parts b5 h5)))
+                    (res/Ok (th/ok-count? (srch/hybrid-query hy "alpha" v1 1100) 1100)))
+                  nil))
          ;; L1: huge k1=1e308 rejected cleanly
          (l1-ok (match (bm25/bm25-build-cfg (vec "a b" "a")
                                             (bm25/make-bm25config 1e308 1.0 (bm25/default-tok-opts) t (lim/default-search-limits)))
@@ -739,15 +685,12 @@
          (l3-ok (and (fx= (bm25/edit-distance-bounded "abc" "xyz" -1) 1)
                      (fx= (bm25/edit-distance-bounded "abc" "abc" -5) 1)))
          ;; L4: negative HNSW seed round-trips bit-exact through encode/decode
-         (l4-ok (match (hnsw/hnsw-build-cfg (vec v1) (hnsw/hnsw-config 'l2 2 4 4 -7))
-                  ((res/Err _e) nil)
-                  ((res/Ok hn)
-                   (match (hnsw/hnsw-encode hn)
-                     ((res/Err _e) nil)
-                     ((res/Ok w)
-                      (match (hnsw/hnsw-decode w)
-                        ((res/Ok hd) (fx= (hnsw/hnswconfig-seed (hnsw/hnswindex-cfg hd)) -7))
-                        (_ nil))))))))
+         (l4-ok (res/result-unwrap-or
+                  (let-result ((hn (hnsw/hnsw-build-cfg (vec v1) (hnsw/hnsw-config 'l2 2 4 4 -7)))
+                               (w (hnsw/hnsw-encode hn))
+                               (hd (hnsw/hnsw-decode w)))
+                    (res/Ok (fx= (hnsw/hnswconfig-seed (hnsw/hnswindex-cfg hd)) -7)))
+                  nil)))
     (and c1-ok fp-ok fn-ok m5-ok m6-ok l1-ok l3-ok l4-ok)))
 
 ;; Builds a space-separated query string containing n distinct tokens "q0 q1 ... q{n-1}".
@@ -759,15 +702,12 @@
 ;; Verifies 256-term BMW parity, exact blk-max-score for tf>=2, and multi-doc >256-token lwork reuse + growth.
 (def- test-bm25-audit-regressions? () -> bool
   (let* ((q256 (build-qterms 0 256 (strbuf-new 2048)))
-         (q256-ok (match (bm25/bm25-build (vec q256 (cat q256 " extra") "q0 q255"))
-                    ((res/Err _) nil)
-                    ((res/Ok idx)
-                     (match (bm25/bm25-search-bmw idx q256 3)
-                       ((res/Ok hb)
-                        (match (bm25/bm25-search-exhaustive idx q256 3)
-                          ((res/Ok he) (and (fx= (len hb) 3) (bm25-hits-eq? hb he)))
-                          (_ nil)))
-                       (_ nil)))))
+         (q256-ok (res/result-unwrap-or
+                    (let-result ((idx (bm25/bm25-build (vec q256 (cat q256 " extra") "q0 q255")))
+                                 (hb (bm25/bm25-search-bmw idx q256 3))
+                                 (he (bm25/bm25-search-exhaustive idx q256 3)))
+                      (res/Ok (and (fx= (len hb) 3) (bm25-hits-eq? hb he))))
+                    nil))
          (bmax-ok (match (bm25/bm25-build (vec "x x x x x x x y y" "y y y" "z"))
                     ((res/Err _) nil)
                     ((res/Ok idx)
@@ -781,15 +721,13 @@
                          (_ nil))))))
          (d300 (build-qterms 0 300 (strbuf-new 2400)))
          (d600 (build-qterms 0 600 (strbuf-new 4800)))
-         (lwork-ok (match (bm25/bm25-build (vec d300 "q0 q1" (cat d300 " q0") d600 (cat d600 " q0 q599")))
-                     ((res/Err _) nil)
-                     ((res/Ok idx)
-                      (match (bm25/bm25-search-phrase idx "q0 q1" 5)
-                        ((res/Ok ph)
-                         (and (fx= (bcore/bm25index-num-docs idx) 5)
+         (lwork-ok (res/result-unwrap-or
+                     (let-result ((idx (bm25/bm25-build (vec d300 "q0 q1" (cat d300 " q0") d600 (cat d600 " q0 q599"))))
+                                  (ph (bm25/bm25-search-phrase idx "q0 q1" 5)))
+                       (res/Ok (and (fx= (bcore/bm25index-num-docs idx) 5)
                               (fx= (bcore/bm25index-num-terms idx) 600)
-                              (fx= (len ph) 5)))
-                        (_ nil))))))
+                              (fx= (len ph) 5))))
+                     nil)))
     (and q256-ok bmax-ok lwork-ok)))
 
 ;; ---------------------------------------------------------------------------
@@ -858,12 +796,8 @@
          (b-ok (match (bm25/bm25-build (mk-bm25-stack-docs 0 6000 (vec-make 6000 "")))
                  ((res/Err _) nil)
                  ((res/Ok bidx)
-                  (and (match (bm25/bm25-search-exhaustive bidx "alpha beta" 5)
-                         ((res/Ok hs) (fx= (len hs) 5))
-                         (_ nil))
-                       (match (bm25/bm25-search-bmw bidx "alpha" 5)
-                         ((res/Ok hs) (fx= (len hs) 5))
-                         (_ nil))))))
+                  (and (th/ok-count? (bm25/bm25-search-exhaustive bidx "alpha beta" 5) 5)
+                       (th/ok-count? (bm25/bm25-search-bmw bidx "alpha" 5) 5)))))
          (lev-ok (let* ((la (mk-rep-byte 97 6000 (strbuf-new 6000)))
                         (lb (cat (mk-rep-byte 97 5999 (strbuf-new 6000)) "b")))
                    (fx= (bm25/edit-distance-bounded la lb 2) 1)))
@@ -873,9 +807,7 @@
                                             (bm25/bm25config-with-limits (bm25/default-bm25-config) qt-sl))
                   ((res/Err _) nil)
                   ((res/Ok qidx)
-                   (match (bm25/bm25-search qidx qt-doc 5)
-                     ((res/Ok hs) (fx= (len hs) 2))
-                     (_ nil)))))
+                   (th/ok-count? (bm25/bm25-search qidx qt-doc 5) 2))))
          (inf-cfg (bcore/make-bm25config 1e304 1.0 (bm25/default-tok-opts) nil (bm25/default-search-limits)))
          (inf-idx (bcore/build-derived-index inf-cfg 2 1 1001 (i32-vec-from-list '(1 1000))
                                              "a" (i32-vec-from-list '(0 1)) (i32-vec-from-list '(0 2))
@@ -910,12 +842,8 @@
          (hq-ok (match (srch/hybrid-build docs vecs)
                   ((res/Err _) nil)
                   ((res/Ok hidx)
-                   (and (match (srch/hybrid-query hidx "alpha" (f32-vec-make 4 1.0) fixmax)
-                          ((res/Ok hs) (fx= (len hs) 70))
-                          (_ nil))
-                        (match (srch/hybrid-query hidx "alpha" (f32-vec-make 4 1.0) 288230376151711744)
-                          ((res/Ok hs) (fx= (len hs) 70))
-                          (_ nil)))))))
+                   (and (th/ok-count? (srch/hybrid-query hidx "alpha" (f32-vec-make 4 1.0) fixmax) 70)
+                        (th/ok-count? (srch/hybrid-query hidx "alpha" (f32-vec-make 4 1.0) 288230376151711744) 70))))))
     (and ed-ok hq-ok)))
 ;; Generates n docs with tie groups spanning multiple 64-posting blocks plus rare/high-tf docs for BMW tie tests.
 (def- gen-tie-docs ((i i64) (n i64) (acc (list str))) -> (vec str)
@@ -985,8 +913,8 @@
          (div-docs (vec ""
                         "   ---   !!!   "
                         "A ab ABC abcd AbCdE abcdef ABCDEFG AbCdEfGh superlongtokennine extraverysuperlongtoken25"
-                        "rbok rbok café"
-                        "gluedwordé eightchr\xc3\xa9 rbok"
+                        (cat "rbok rbok caf" (th/fixture-bytes (list 195 169)))
+                        (cat "gluedword" (th/fixture-bytes (list 195 169)) " eightchr\xc3\xa9 rbok")
                         "m1 m2 m2 m1 m3 m1 m2"
                         d-256
                         d-260
@@ -1011,25 +939,20 @@
                                         (equal (doc-term-positions didx "lateanchor" 8) (list 1050))
                                         (equal (doc-term-positions didx "latephrase" 8) (list 1051))))
                            ;; Phrase search checks (interleaved repeats + pos >= 1024 + negative phrase).
-                           (phr-ok (and (match (bm25/bm25-search-phrase didx "m2 m2 m1" 5)
-                                          ((res/Ok hs) (equal (bm25-ids hs nil) (list 5))) (_ nil))
-                                        (match (bm25/bm25-search-phrase didx "m1 m3 m1" 5)
-                                          ((res/Ok hs) (equal (bm25-ids hs nil) (list 5))) (_ nil))
-                                        (match (bm25/bm25-search-phrase didx "m1 m1" 5)
-                                          ((res/Ok hs) (null hs)) (_ nil))
-                                        (match (bm25/bm25-search-phrase didx "lateanchor latephrase" 5)
-                                          ((res/Ok hs) (equal (bm25-ids hs nil) (list 8))) (_ nil))
-                                        (match (bm25/bm25-search-phrase didx "q254 q255" 5)
-                                          ((res/Ok hs) (fx= (len hs) 3)) (_ nil))))
+                           (phr-ok (and (bm25-ids? (bm25/bm25-search-phrase didx "m2 m2 m1" 5) (list 5))
+                                        (bm25-ids? (bm25/bm25-search-phrase didx "m1 m3 m1" 5) (list 5))
+                                        (th/ok-empty? (bm25/bm25-search-phrase didx "m1 m1" 5))
+                                        (bm25-ids? (bm25/bm25-search-phrase didx "lateanchor latephrase" 5) (list 8))
+                                        (th/ok-count? (bm25/bm25-search-phrase didx "q254 q255" 5) 3)))
                            ;; BMW vs Exhaustive parity across diverse queries.
                            (eq-ok (check-bmw-qs-all-k? didx
                                     (list "a" "ab" "abc" "abcd" "abcde" "abcdef" "abcdefg" "abcdefgh"
                                           "superlongtokennine" "abcdefgh superlongtokennine"
-                                          "rbok café" "m1 m2" "m1 m2 m3" "hot hot abcdefgh"
+                                          (cat "rbok caf" (th/fixture-bytes (list 195 169))) "m1 m2" "m1 m2 m3" "hot hot abcdefgh"
                                           "q0 q255" "lateanchor latephrase q0")))
                            ;; Full codec encode->decode validation (checks every post-pos-off and post-pos invariant!).
                            (dec-ok (match (bm25/bm25-encode didx)
-                                     ((res/Ok wire) (match (bm25/bm25-decode wire) ((res/Ok _) t) (_ nil)))
+                                     ((res/Ok wire) (res/ok-p (bm25/bm25-decode wire)))
                                      (_ nil))))
                       (and rb-ok pos-ok phr-ok eq-ok dec-ok)))))
          ;; 3) Exact-tie dnorm-cut-tf1 boundary check (k1=1.2, b=0.0 equal norms and near-equal lengths across 2-term fast paths).
@@ -1067,18 +990,12 @@
          (arc24 (mk-arc-vecs 0 24 nil))
          (big-sl (hnsw/make-searchlimits 67108864 2000000 2000000 16000000 16000000 65536 256 4096 512 32 4096))
          (hi-m-cfg (hnsw/make-hnswconfig 'cosine 260 32 32 19 big-sl))
-         (hi-m-ok (match (hnsw/hnsw-build-cfg arc24 hi-m-cfg)
-                    ((res/Ok idx)
-                     (match (hnsw/hnsw-encode idx)
-                       ((res/Ok wire)
-                        (match (hnsw/hnsw-decode-limits wire big-sl)
-                          ((res/Ok idx2)
-                           (match (hnsw/hnsw-search idx2 (f32-vec-from-list (list 12.0 13.0)) 5)
-                             ((res/Ok hs) (fx= (len hs) 5))
-                             (_ nil)))
-                          (_ nil)))
-                       (_ nil)))
-                    (_ nil)))
+         (hi-m-ok (res/result-unwrap-or
+                    (let-result ((idx (hnsw/hnsw-build-cfg arc24 hi-m-cfg))
+                                 (wire (hnsw/hnsw-encode idx))
+                                 (idx2 (hnsw/hnsw-decode-limits wire big-sl)))
+                      (res/Ok (th/ok-count? (hnsw/hnsw-search idx2 (f32-vec-from-list (list 12.0 13.0)) 5) 5)))
+                    nil))
          (ray-ok (match (hnsw/hnsw-build-cfg ray24 (hnsw/hnsw-config 'l2 4 16 16 77))
                    ((res/Ok idx)
                     (let ((q (f32-vec-from-list (list 10.0 0.0))))
@@ -1092,12 +1009,11 @@
          (ext-ip-vs (vec (f32-vec-from-list (list 1.0e16 0.0))
                          (f32-vec-from-list (list 2.0e16 0.0))
                          (f32-vec-from-list (list 3.0e16 0.0))))
-         (ext-ip-ok (match (hnsw/hnsw-build-cfg ext-ip-vs (hnsw/hnsw-config 'ip 2 8 8 11))
-                      ((res/Ok idx)
-                       (match (hnsw/hnsw-search idx (f32-vec-from-list (list 1.0e16 0.0)) 3)
-                         ((res/Ok hs) (and (fx= (len hs) 3) (fx= (hnsw/hnswhit-id (car hs)) 2)))
-                         (_ nil)))
-                      (_ nil)))
+         (ext-ip-ok (res/result-unwrap-or
+                      (let-result ((idx (hnsw/hnsw-build-cfg ext-ip-vs (hnsw/hnsw-config 'ip 2 8 8 11)))
+                                   (hs (hnsw/hnsw-search idx (f32-vec-from-list (list 1.0e16 0.0)) 3)))
+                        (res/Ok (and (fx= (len hs) 3) (fx= (hnsw/hnswhit-id (car hs)) 2))))
+                      nil))
          (off-l2-vs (vec (f32-vec-from-list (list 10000.0 0.001))
                          (f32-vec-from-list (list 10000.0 0.002))
                          (f32-vec-from-list (list 10000.0 0.01))))
@@ -1112,16 +1028,12 @@
                                       (fx= (hnsw/hnswhit-id (cadr hs)) 1)
                                       (f64= (hnsw/hnswhit-dist (car hs)) 0.0)))
                                 (_ nil))
-                              (match (hnsw/hnsw-search idx qbig 3)
-                                ((res/Ok hs) (fx= (len hs) 3))
-                                (_ nil)))))
+                              (th/ok-count? (hnsw/hnsw-search idx qbig 3) 3))))
                       (_ nil)))
          (filt-ok (match (hnsw/hnsw-build-cfg arc24 (hnsw/hnsw-config 'cosine 4 16 16 29))
                     ((res/Ok idx)
                      (let ((q (f32-vec-from-list (list 12.0 13.0))))
-                       (and (match (hnsw/hnsw-search-filter idx q 5 16 (lambda ((_id i64)) -> bool nil))
-                              ((res/Ok hs) (null hs))
-                              (_ nil))
+                       (and (th/ok-empty? (hnsw/hnsw-search-filter idx q 5 16 (lambda ((_id i64)) -> bool nil)))
                             (match (hnsw/hnsw-search-filter idx q 4 16 (lambda ((id i64)) -> bool (fx= (fxmod id 7) 0)))
                               ((res/Ok hs) (and (fx= (len hs) 4) (all-div-hnsw? hs 7)))
                               (_ nil)))))
@@ -1169,12 +1081,11 @@
 
 ;; Checks flat-search tie-breaking returns exact (dist asc, id asc) ids on metric met.
 (def- check-flat-tie-met? ((vs (vec f32-vec)) (q f32-vec) (met hnsw/HnswMetric) (k i64) (exp (list i64))) -> bool
-  (match (hnsw/hnsw-build-cfg vs (hnsw/hnsw-config met 2 16 16 42))
-    ((res/Ok idx)
-     (match (hnsw/flat-search idx q k)
-       ((res/Ok hs) (equal (hnsw-ids hs nil) exp))
-       (_ nil)))
-    (_ nil)))
+  (res/result-unwrap-or
+    (let-result ((idx (hnsw/hnsw-build-cfg vs (hnsw/hnsw-config met 2 16 16 42)))
+                 (hs (hnsw/flat-search idx q k)))
+      (res/Ok (equal (hnsw-ids hs nil) exp)))
+    nil))
 
 ;; Verifies HNSW exact tie-breaking (flat-search, flat-search-filter, hnsw-search-filter) and slab precision guards
 ;; (L2 outlier & multi-cluster cancellation, IP mixed-scale f32 underflow, Cosine antipodal & zero-diluted cones).
@@ -1221,14 +1132,10 @@
          (cn (mk-cloud-loop en0 100 64 1.0e-5 (car cp) nil))
          (q-cos (apply vec (cdr (mk-cloud-loop e0 15 64 1.0e-5 (car cn) nil))))
          (b-anti (apply vec (cat-f32v-lists (cdr cp) (cdr cn))))
-         (b-zd (apply vec (cat-f32v-lists (cdr cp) (rep-f32v-list (f32-vec-make 64 0.0) 30 nil))))
+         (b-zd (apply vec (cat-f32v-lists (cdr cp) (th/rep-list (f32-vec-make 64 0.0) 30 nil))))
          (cos-ok (and (res/ok-p (verify-hnsw-metric b-anti q-cos 'cosine 16 64 32 10 0.98))
                       (res/ok-p (verify-hnsw-metric b-zd q-cos 'cosine 16 64 32 10 0.98)))))
     (and tie-ok l2-out-ok l2-2c-ok ip-ok cos-ok)))
-;; Repeats string s n times into sb.
-(def- rep-qstr ((s str) (n i64) (sb !strbuf)) -> str
-  (if (fx<= n 0) (strbuf-to-str sb) (rep-qstr s (fx- n 1) (strbuf-push-str! sb s))))
-
 ;; Verifies bm25-query and bm25-search-bool enforce SearchLimits.max-query-terms across QTerm/QFuzzy/QPrefix clauses.
 (def- test-bm25-bool-max-terms? () -> bool
   (let* ((sl (lim/searchlimits-with-max-query-terms (lim/default-search-limits) 16))
@@ -1236,18 +1143,14 @@
     (match (bm25/bm25-build-cfg (vec "alpha beta gamma" "beta delta" "alpha gamma") cfg)
       ((res/Err _) nil)
       ((res/Ok idx)
-       (let ((ok-16 (match (bm25/bm25-query idx (rep-qstr "alpha " 16 (strbuf-new 128)) 5)
-                      ((res/Ok hs) (fx= (len hs) 2))
-                      ((res/Err _) nil)))
-             (rej-17 (match (bm25/bm25-query idx (rep-qstr "alpha " 17 (strbuf-new 128)) 5)
+       (let ((ok-16 (th/ok-count? (bm25/bm25-query idx (th/rep-into "alpha " 16 (strbuf-new 128)) 5) 2))
+             (rej-17 (match (bm25/bm25-query idx (th/rep-into "alpha " 17 (strbuf-new 128)) 5)
                        ((res/Err _) t)
                        ((res/Ok _) nil)))
-             (rej-fuzzy (match (bm25/bm25-query idx (rep-qstr "alpha~2 " 32 (strbuf-new 256)) 5)
+             (rej-fuzzy (match (bm25/bm25-query idx (th/rep-into "alpha~2 " 32 (strbuf-new 256)) 5)
                           ((res/Err _) t)
                           ((res/Ok _) nil)))
-             (ok-empty (match (bm25/bm25-query idx "" 5)
-                         ((res/Ok hs) (null hs))
-                         ((res/Err _) nil))))
+             (ok-empty (th/ok-empty? (bm25/bm25-query idx "" 5))))
          (and ok-16 rej-17 rej-fuzzy ok-empty))))))
 
 ;; Main entry point verifying BM25 oracle, 220-query BMW parity, BM25 features, HNSW core + bit-exact digest, and Hybrid search.

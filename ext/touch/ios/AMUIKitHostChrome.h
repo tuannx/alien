@@ -30,16 +30,13 @@ static NSDictionary<NSAttributedStringKey, id> *measureAttrsFor(AMUIKitViewContr
 static void applyFont(AMUIKitViewController *vc, AMUIKitNode *n) {
   UIFont *f = measureAttrsFor(vc, 0, PS_VAL(n, AM_PROP_FONT_WEIGHT),
                               PS_VAL(n, AM_PROP_FONT_SIZE_Q4))[NSFontAttributeName];
-  if (n.kind == AM_VIEW_TEXT) {
-    UILabel *lbl = (UILabel *)n.view;
-    if (lbl.font != f) lbl.font = f;
-  } else if (n.kind == AM_VIEW_BUTTON) {
-    UILabel *tl = ((UIButton *)n.view).titleLabel;
-    if (tl.font != f) tl.font = f;
-  } else if (n.kind == AM_VIEW_TEXT_FIELD) {
-    UITextField *tf = (UITextField *)n.view;
-    if (tf.font != f) tf.font = f;
-  }
+  int64_t s = am_uikit_s_view_slot(n.kind, 0, 3); /* Typed Alien-S: 1 button title label, 2 label, 3 text field */
+  UILabel *lb = s == 2 ? (UILabel *)n.view : s == 1 ? ((UIButton *)n.view).titleLabel : nil;
+  UITextField *tf = s == 3 ? (UITextField *)n.view : nil;
+  if (lb && lb.font != f)
+    lb.font = f;
+  if (tf && tf.font != f)
+    tf.font = f;
 }
 
 static NSCache<NSString *, UIImage *> *photoAssetCache(void) {
@@ -165,24 +162,28 @@ static UIColor *activeTintedChromeColorForNode(AMUIKitNode *n) {
   return chromeTintFor(cur);
 }
 
-static void tintIOSDescendants(AMUIKitViewController *vc, UIView *v, UIColor *c, BOOL setTextColor);
+static void tintIOSDescendants(AMUIKitViewController *vc, UIView *v, UIColor *c);
 
-static void applyTintedChromeColor(AMUIKitViewController *vc, AMUIKitNode *n, UIColor *c) {
-  if (n.kind == AM_VIEW_BUTTON) {
+/* Writes c (mode 0 AM_PROP_FG_RGBA: tinted chrome color ?: fgColor, walked for slots 1, 2, 4 only; 1 tint; 2
+ * restore) to n's am_uikit_s_view_slot: 1 button title, 2 label, 3 field fgColor, 4 / 5 icon tint c / nil; -> slot. */
+static int64_t setNodeFg(AMUIKitNode *n, UIColor *c, int64_t mode) {
+  int64_t s = am_uikit_s_view_slot(n.kind, n.isIcon, mode);
+  c = mode == 0 && (s == 1 || s == 2 || s == 4) ? activeTintedChromeColorForNode(n) ?: n.fgColor : c;
+  if (s == 1)
     [(UIButton *)n.view setTitleColor:c forState:UIControlStateNormal];
-    return;
-  }
-  if (n.kind == AM_VIEW_TEXT) {
+  else if (s == 2)
     ((UILabel *)n.view).textColor = c;
-    return;
-  }
-  if (n.kind == AM_VIEW_IMAGE) {
-    if (n.isIcon) {
-      n.view.tintColor = c;
-    }
-    return;
-  }
-  tintIOSDescendants(vc, n.view, c, YES);
+  else if (s == 3)
+    ((UITextField *)n.view).textColor = n.fgColor;
+  else if (s == 4 || s == 5)
+    ((UIImageView *)n.view).tintColor = s == 4 ? c : nil;
+  return s;
+}
+
+/* Tinted chrome color on n itself (images: icons only), else on its subview tree. */
+static void applyTintedChromeColor(AMUIKitViewController *vc, AMUIKitNode *n, UIColor *c) {
+  if (setNodeFg(n, c, 1) == 0)
+    tintIOSDescendants(vc, n.view, c);
 }
 
 static void syncChromeLayout(AMUIKitViewController *vc, AMUIKitNode *n) {
@@ -213,39 +214,27 @@ static void syncChromeLayout(AMUIKitViewController *vc, AMUIKitNode *n) {
 }
 
 
-static void tintIOSDescendants(AMUIKitViewController *vc, UIView *v, UIColor *c, BOOL setTextColor) {
+static void tintIOSDescendants(AMUIKitViewController *vc, UIView *v, UIColor *c) {
   for (UIView *sub in v.subviews) {
     AMUIKitNode *cn = nodeForView(vc, sub);
-    if (cn && (cn.chromeBits & AMC_TINTED)) {
+    if (cn && (cn.chromeBits & AMC_TINTED))
       continue;
-    }
     if ([sub isKindOfClass:[UIButton class]]) {
-      if (setTextColor) {
-        [(UIButton *)sub setTitleColor:c forState:UIControlStateNormal];
-      }
+      [(UIButton *)sub setTitleColor:c forState:UIControlStateNormal];
       continue;
     }
     if ([sub isKindOfClass:[UIImageView class]] && (!cn || cn.isIcon)) {
       sub.tintColor = c;
-    } else if (setTextColor && [sub isKindOfClass:[UILabel class]]) {
+    } else if ([sub isKindOfClass:[UILabel class]]) {
       ((UILabel *)sub).textColor = c;
     }
-    tintIOSDescendants(vc, sub, c, setTextColor);
+    tintIOSDescendants(vc, sub, c);
   }
 }
 
 /* Restore n's own committed fg color (button title, label text, icon tint); NO for non-colored kinds. */
 static BOOL restoreNodeColor(AMUIKitNode *n) {
-  UIColor *fg = PS_HAS(n, AM_PROP_FG_RGBA) ? n.fgColor : UIColor.labelColor;
-  if (n.kind == AM_VIEW_BUTTON)
-    [(UIButton *)n.view setTitleColor:fg forState:UIControlStateNormal];
-  else if (n.kind == AM_VIEW_TEXT)
-    ((UILabel *)n.view).textColor = fg;
-  else if (n.kind == AM_VIEW_IMAGE)
-    ((UIImageView *)n.view).tintColor = n.isIcon ? fg : nil;
-  else
-    return NO;
-  return YES;
+  return setNodeFg(n, PS_HAS(n, AM_PROP_FG_RGBA) ? n.fgColor : UIColor.labelColor, 2) != 0;
 }
 
 static void restoreIOSDescendantColors(AMUIKitViewController *vc, UIView *v) {

@@ -39,12 +39,12 @@
 ### 1.1 Goals
 
 1. **No ambient authority.** An application receives everything it may touch in one injected context. There is no global filesystem, environment, clock, console or network.
-2. **Two tiers.** Tier 1 (`os`) is the application API. Tier 2 (`os_sys`) is the typed system and driver API over the 15 Layer-0 syscalls plus named service calls.
+2. **Two tiers.** Tier 1 (`os`) is the application API. Tier 2 (`os.sys`) is the typed system and driver API over the 15 Layer-0 syscalls plus named service calls.
 3. **Pluggable drivers.** The same unmodified application runs on three backends:
-   - The portable reference microkernel `os_ref` (pure; native and `wasm32-web`).
+   - The portable reference microkernel `os.ref` (pure; native and `wasm32-web`).
    - The AlienOS Layer-1 demo kernel in `examples/alien_os/` (pure; native and `wasm32-web`).
-   - The host adapter `os_host` over a scoped host directory on Linux and macOS.
-4. **Multi-domain hosts.** A stateful kernel service (`os_service`) with a declarative boot manifest lets any multi-domain application suite describe its topology as data and drive the kernel through a bounded, retry-safe request ABI.
+   - The host adapter `os.host` over a scoped host directory on Linux and macOS.
+4. **Multi-domain hosts.** A stateful kernel service (`os.service`) with a declarative boot manifest lets any multi-domain application suite describe its topology as data and drive the kernel through a bounded, retry-safe request ABI.
 
 ### 1.2 Non-Goals
 
@@ -52,7 +52,7 @@ POSIX compatibility, file descriptors, `fork`, signals, blocking I/O, and hardwa
 
 ### 1.3 Trust Model
 
-- **Kernel driver (`os_ref`, the demo driver)**:
+- **Kernel driver (`os.ref`, the demo driver)**:
   - *Trusted for*: All authorization decisions.
   - *Holds kernel state*: Yes (it is the state).
 - **Tier 1 scheduler (`os-run` in `os`)**:
@@ -207,7 +207,8 @@ Scheduler enforcement is trusted because the scheduler, not the app, holds the r
 
 ---
 
-## 5. Tier 2: System & Driver API (`os_sys`)
+<a id="5-tier-2-system--driver-api-os_sys"></a>
+## 5. Tier 2: System & Driver API (`os.sys`)
 
 ### 5.1 The 15 Layer-0 Syscalls
 
@@ -235,7 +236,7 @@ Typed wrapper `sys-<name>`; positional arguments. Rights are checked on the name
 - **Staged IPC**: `ipc_reserve_move slot handle dst`, `ipc_commit_detach xfer`, `ipc_abort_move xfer`, `ipc_release_frame handle`.
 - **Lifecycle & service**: `domain_begin_crash dom`, `domain_begin_recovery dom`, `domain_finish_respawn dom`, `domain_fail dom`, `latch_ro`, `reboot boot_id` (service only), `snapshot slot table after` (service only).
 - **Device (HW-HAL Tier-2):** `dev_mmio_map slot map_off map_len perm`, `dev_dma_map slot frame iova len perm`, `dev_dma_unmap slot iova len`, `dev_dma_lend slot frame iova len perm` (kernel lender only), `dev_reset slot`.
-  - Each returns a `DevOutcome` payload `(tag error_token value diag)`. Typed wrappers live in [`lib/os_dev.aln`](../lib/os_dev.aln); drivers without these services return `ERR_NOSYS` ([HW-HAL design](designs/os/alien-os-hw-hal-design.md) Sections 4.2 and 7.3).
+  - Each returns a `DevOutcome` payload `(tag error_token value diag)`. Typed wrappers live in [`lib/os/dev.aln`](../lib/os/dev.aln); drivers without these services return `ERR_NOSYS` ([HW-HAL design](designs/os/alien-os-hw-hal-design.md) Sections 4.2 and 7.3).
 
 ### 5.3 Slots, Validity, Derivation & One-Shot Caps
 
@@ -348,7 +349,8 @@ When a domain begins crashing:
 
 ---
 
-## 7. Canonical Capability-Gated VFS (`os_vfs`)
+<a id="7-canonical-capability-gated-vfs-os_vfs"></a>
+## 7. Canonical Capability-Gated VFS (`os.vfs`)
 
 ### 7.1 Canonical Paths
 
@@ -421,7 +423,7 @@ Apps import only `os` and `str`. The test suite checks the import list and compi
 
 ## Building Capability-Isolated AlienOS Apps with AlienMVC (`mvc.os`)
 
-Rather than hand-writing raw `OsProg` plumbing for stateful or graphical AlienOS applications, you can build them with **[Universal AlienMVC (`mvc.os`)](mvc.md#95-alienos-capability-isolated-domains-mvcos)** directly on top of `os` and `os_ref`:
+Rather than hand-writing raw `OsProg` plumbing for stateful or graphical AlienOS applications, you can build them with **[Universal AlienMVC (`mvc.os`)](mvc.md#95-alienos-capability-isolated-domains-mvcos)** directly on top of `os` and `os.ref`:
 
 - **Disjoint 2-domain isolation**:
   - `os-mvc-run-app` and `os-mvc-run-compositor` launch the untrusted `app` domain (`rights = 3` R|W on `/app`, zero `G`/`K` revoke rights, send-only `TxCap` to `compositor`) and the `compositor` domain (recv-only `RxCap`, zero VFS access) in **separate `os-run` calls**.
@@ -437,11 +439,11 @@ See the **[AlienMVC User Guide](mvc.md)**, **[Alien App Builder Guide](app-build
 
 ## 15. Desktop Service Calls (`ui_*`, Profile Bit 128)
 
-Applications running on the `T3` desktop profile call the composite desktop driver ([`lib/os_ui_svc.aln`](../lib/os_ui_svc.aln), profile `127 | 128 = 255`) through Tier 2 typed wrappers in [`lib/os_ui_sys.aln`](../lib/os_ui_sys.aln) (`OS-PROFILE-DESKTOP = 128`; [`lib/os_sys.aln`](../lib/os_sys.aln) and `os-profile-all = 127` stay unchanged). Stateful JSON transport over `os_k_boot` / `os_k_exec` / `os_k_read` (`ui_version = 1`) lives in [`lib/os_ui_service.aln`](../lib/os_ui_service.aln) without modifying [`lib/os_service.aln`](../lib/os_service.aln). Full protocol semantics and error precedence live in [AlienOS Desktop Shell Specification](designs/os/alien-os-desktop-shell-design.md) Sections 3.3-3.5 and Appendix C.
+Applications running on the `T3` desktop profile call the composite desktop driver ([`lib/os/ui_svc.aln`](../lib/os/ui_svc.aln), profile `127 | 128 = 255`) through Tier 2 typed wrappers in [`lib/os/ui_sys.aln`](../lib/os/ui_sys.aln) (`OS-PROFILE-DESKTOP = 128`; [`lib/os/sys.aln`](../lib/os/sys.aln) and `os-profile-all = 127` stay unchanged). Stateful JSON transport over `os_k_boot` / `os_k_exec` / `os_k_read` (`ui_version = 1`) lives in [`lib/os/ui_service.aln`](../lib/os/ui_service.aln) without modifying [`lib/os/service.aln`](../lib/os/service.aln). Full protocol semantics and error precedence live in [AlienOS Desktop Shell Specification](designs/os/alien-os-desktop-shell-design.md) Sections 3.3-3.5 and Appendix C.
 
 - **Surfaces & buffers:** `svc-ui-surface-create`, `svc-ui-buf-reserve` (`FRAME` or `AUDIO` transfer primitive), `svc-ui-commit` (`FMT-COMPACT` or reserved `FMT-PIXEL` with seqlock `DisplayCopySlot` publication), `svc-ui-surface-geometry`, `svc-ui-surface-reserve-rects`, `svc-ui-surface-derive` (fenced cross-domain derivation with recipient provenance merge), `svc-ui-surface-destroy`, `svc-ui-surface-revoke`, `svc-ui-configure-ack`, and `svc-ui-object-tile` (in-sink `dom=17` decode without exposing pixels).
 - **Input & focus:** `svc-ui-input-recv` (cursor-retiring transient read over `ev_seq`, exempt from replay and reset-generation checks) and `svc-ui-focus-request` (gesture-gated Root 9).
-- **Consent & Photo Picker:** `svc-ui-consent-request` (two-stage Root 12 admission with TCB disclosure fit check), `svc-ui-consent-poll` (non-destructive outcome read; `ERR_PERM` for foreign handles before global fence checks), `svc-ui-result-read` (full result read for minimal fallback records), `svc-ui-tile-export` (owner-only candidate export gated by AlienFS `A14` sink `16`), `svc-ui-consent-complete` (owner Root 13 completion arming the `P4` publication ticket), and `svc-ui-sys-confirm-request` (`os_init` only).
+- **Consent & Photo Picker:** `svc-ui-consent-request` (two-stage Root 12 admission with TCB disclosure fit check), `svc-ui-consent-poll` (non-destructive outcome read; `ERR_PERM` for foreign handles before global fence checks), `svc-ui-result-read` (full result read for minimal fallback records), `svc-ui-tile-export` (owner-only candidate export gated by AlienFS `A14` sink `16`), `svc-ui-consent-complete` (owner Root 13 completion arming the `P4` publication ticket), and `svc-ui-sys-confirm-request` (`os.init` only).
 - **Media & speaker:** `svc-ui-media-place` (protected camera preview bound to requester window), `svc-ui-media-recv` (Root 14 + `AOSCP1` capture permit + DMA freeze + atomic `os-acc-hwm-recv` merge), `svc-ui-media-close` (power-off and indicator linger), and `svc-ui-audio-play` (48 kHz 16-bit PCM with per-source queue isolation and generation-fenced flush).
 - **Inspector & confinement:** `svc-ui-inspect` (cursor-paginated `< 8 KiB` redacted metadata for `dom=11` only), `svc-ui-inspect-revoke` (TCB-confirmed single-target revocation request), `svc-ui-clock-now`, and `svc-ui-sched-yield`. Domains `11` (Inspector) and `17` (`ui-decode`) enforce permanent confinement; `T0..T2` profiles link `0 B` of desktop modules.
 
@@ -451,6 +453,6 @@ Applications running on the `T3` desktop profile call the composite desktop driv
 
 Low-level module layouts, `framed_ro` conformance rules, stateful kernel-service wire ABIs, and host adapter plumbing live in **[`docs/os-internals.md`](os-internals.md)**:
 
-- **[Module Architecture & Common `os_sys` Conventions](os-internals.md#2-module-architecture)**
-- **[`framed_ro`, Effects, Retention & Stateful `os_service` ABI](os-internals.md#9-framed_ro-effects-retention--conformance)**
+- **[Module Architecture & Common `os.sys` Conventions](os-internals.md#2-module-architecture)**
+- **[`framed_ro`, Effects, Retention & Stateful `os.service` ABI](os-internals.md#9-framed_ro-effects-retention--conformance)**
 - **[Drivers, Host Adapter, File Plan, Verification & Risks](os-internals.md#11-drivers-host-adapter--shell-integration)**

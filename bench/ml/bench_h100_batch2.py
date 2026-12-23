@@ -7,7 +7,7 @@ post-replay CUDA Graph parity checks on both Alien and PyTorch, and interleaved
 256 MiB L2-evicted counterbalanced A-B-B-A timing:
   1. m40_moe_gate_dispatch       -> results_h100_m40_moe_gate_dispatch.json
   2. embed (Zero-KV varlen)      -> embed/results_h100.json
-  3. w4a16_llama3_8b_oss         -> results_h100_w4a16_llama3_8b_oss.json
+  3. w4a16_llama3_8b_oss         -> results_h100_w4a16_llama3_8b_oss_legacy_batch2.json (canonical writer cut over to Pure-Alien bench_h100_w4a16_collect_pure_aln.aln)
   4. oss_frameworks (1B/3B/8B)   -> results_h100_oss_frameworks.json
 """
 import argparse
@@ -1433,7 +1433,7 @@ def run_suite_w4a16_llama3_8b(lib1, lib2, l2_buf, prov, compile_ok: bool, out_di
         "summary_vs_pytorch_strongest_cg": tally_strong,
         "comparisons": comps,
     }
-    p = os.path.join(out_dir, "results_h100_w4a16_llama3_8b_oss.json" if compile_ok else "results_h100_w4a16_llama3_8b_oss_no_compile_partial.json")
+    p = os.path.join(out_dir, "results_h100_w4a16_llama3_8b_oss_legacy_batch2.json" if compile_ok else "results_h100_w4a16_llama3_8b_oss_no_compile_partial.json")
     with open(p, "w") as f:
         json.dump(out_obj, f, indent=2)
     print(f"Wrote {p} (int4pack={tally}, strongest={tally_strong})", flush=True)

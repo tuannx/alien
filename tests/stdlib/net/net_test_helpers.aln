@@ -1,0 +1,142 @@
+;;; Shared, pure fixture and assertion helpers for the stdlib network suites.
+
+(module net_test_helpers
+  (import result :as res)
+  (import hpack :as hp)
+  (import http2 :as h2)
+  (import http2_frame :as fr)
+  (export rep rep-str byte-string append-failure Tally make-tally tally-n tally-fails ck join-fails
+          assert-true assert-false assert-equal err-contains? frames-of goaway-code goaway-in
+          rst-code rst-in conn-err conn-code? conn-clean? feed-conn feed-out blk get-req hdrs srv-with srv0)
+
+  ;; Builds a repeated byte string in O(n) total copying and O(log k) stack, including embedded NULs.
+  (def rep ((s str) (k i64)) -> str
+    (cond
+      ((fx<= k 0) "")
+      ((fx= k 1) s)
+      (t (let ((h (rep s (fxshr k 1))))
+           (if (fx= (fxand k 1) 0) (cat h h) (cat h h s))))))
+
+  ;; Extends a preallocated fixture buffer, then freezes it to a string.
+  (def rep-str ((s str) (n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (rep-str s (fx- n 1) (strbuf-push-str! sb s))))
+
+  ;; Converts each byte to a string fragment without interpreting it as a code point.
+  (def- byte-fragments ((xs (list i64)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc)
+      (byte-fragments (cdr xs) (cons (bytes-byte (car xs)) acc))))
+
+  ;; Builds exact byte fixtures from ASCII integer literals.
+  (def byte-string ((xs (list i64))) -> str
+    (bytes-concat (byte-fragments xs nil)))
+
+  ;; Accumulates failed labels without changing their eventual report order.
+  (def append-failure ((label str) (ok bool) (fails (list str))) -> (list str)
+    (if ok fails (cons label fails)))
+
+  ;; Tracks total assertions and the failed descriptions in reverse order.
+  (struct Tally (n i64) (fails (list str)))
+
+  ;; Records exactly one assertion and leaves failure reporting to the caller.
+  (def ck ((label str) (ok bool) (tl Tally)) -> Tally
+    (make-tally (fx+ (tally-n tl) 1) (append-failure label ok (tally-fails tl))))
+
+  ;; Writes failures in input order without adding a final newline.
+  (def- join-fails-into ((xs (list str)) (out !strbuf)) -> str
+    (cond
+      ((null xs) (strbuf-to-str out))
+      ((null (cdr xs)) (strbuf-to-str (strbuf-push-str! out (car xs))))
+      (t (join-fails-into (cdr xs) (strbuf-push-byte! (strbuf-push-str! out (car xs)) 10)))))
+
+  ;; Joins failure descriptions without rebuilding the accumulated suffix at each step.
+  (def join-fails ((xs (list str))) -> str
+    (join-fails-into xs (strbuf-new 64)))
+
+  ;; Reports the fixture name when a value is false or nil.
+  (def (assert-true a) ((name str) (condition a)) -> bool
+    (if condition t (error (cat "ASSERTION FAILED (expected true): " name))))
+
+  ;; Reports the fixture name when a value is truthy.
+  (def (assert-false a) ((name str) (condition a)) -> bool
+    (if (not condition) t (error (cat "ASSERTION FAILED (expected false): " name))))
+
+  ;; Uses structural equality and preserves both values in the failure diagnostic.
+  (def (assert-equal a b) ((name str) (expected a) (actual b)) -> bool
+    (if (equal expected actual) t
+      (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected) " but got " (format-sexp actual)))))
+
+  ;; Matches a library error by substring, without treating successful results as failures.
+  (def (err-contains? a) ((r (res/Result a str)) (needle str)) -> bool
+    (match r ((res/Ok _) nil) ((res/Err e) (fx>= (string-find e needle 0) 0))))
+
+  ;; Parses complete frames in wire order, stopping at the first incomplete or invalid frame.
+  (def frames-of ((s str) (off i64) (acc (list fr/H2Frame))) -> (list fr/H2Frame)
+    (match (fr/h2-frame-parse s off 16777215)
+      ((fr/H2Got f next) (frames-of s next (cons f acc)))
+      (_ (reverse acc))))
+
+  ;; Reads the first GOAWAY error code, or -1 if no GOAWAY is present.
+  (def goaway-in ((fs (list fr/H2Frame))) -> i64
+    (if (null fs) -1 (match (car fs) ((fr/FGoaway _ code _) code) (_ (goaway-in (cdr fs))))))
+
+  ;; Reads the first GOAWAY error code in outbound wire bytes.
+  (def goaway-code ((out str)) -> i64
+    (goaway-in (frames-of out 0 nil)))
+
+  ;; Reads the first RST_STREAM code for the requested stream, or -1 when absent.
+  (def rst-in ((fs (list fr/H2Frame)) (sid i64)) -> i64
+    (if (null fs) -1
+      (match (car fs)
+        ((fr/FRstStream s code) (if (fx= s sid) code (rst-in (cdr fs) sid)))
+        (_ (rst-in (cdr fs) sid)))))
+
+  ;; Reads a stream reset code by stream ID in outbound wire bytes.
+  (def rst-code ((out str) (sid i64)) -> i64
+    (rst-in (frames-of out 0 nil) sid))
+
+  ;; Reads the first connection-error event code, or -1 when absent.
+  (def conn-err ((evs (list h2/H2Event))) -> i64
+    (if (null evs) -1 (match (car evs) ((h2/EvConnError c _) c) (_ (conn-err (cdr evs))))))
+
+  ;; Checks both the event and wire reports for the same connection code.
+  (def conn-code? ((events (list h2/H2Event)) (out str) (code i64)) -> bool
+    (and (fx= (conn-err events) code) (fx= (goaway-code out) code)))
+
+  ;; A clean feed leaves the connection open and reports no connection error.
+  (def conn-clean? ((conn h2/H2Conn) (events (list h2/H2Event)) (out str)) -> bool
+    (and (not (h2/h2-conn-closed conn)) (conn-code? events out -1)))
+
+  ;; Retrieves the next connection when a fixture does not inspect events or output.
+  (def feed-conn ((conn h2/H2Conn) (wire str)) -> h2/H2Conn
+    (bind ((next h2/H2Conn) (_events (list h2/H2Event)) (_out str)) (h2/h2-conn-feed conn wire) next))
+
+  ;; Retrieves only the outbound bytes when a fixture inspects the wire response.
+  (def feed-out ((conn h2/H2Conn) (wire str)) -> str
+    (bind ((_next h2/H2Conn) (_events (list h2/H2Event)) (out str)) (h2/h2-conn-feed conn wire) out))
+
+  ;; Uses literals without indexing so the peer's dynamic table is untouched.
+  (def- without ((ps (list (pair str str)))) -> (list hp/HpackField)
+    (if (null ps) nil (cons (hp/hpack-field-rep (car (car ps)) (cdr (car ps)) 2) (without (cdr ps)))))
+
+  ;; Encodes an isolated header block with a fresh encoder.
+  (def blk ((ps (list (pair str str)))) -> str
+    (bind ((_e hp/HpackEncoder) (b str)) (hp/hpack-encode (hp/hpack-encoder-new-opts 4096 4096 0) (without ps)) b))
+
+  ;; Supplies the common, valid example.com request.
+  (def get-req () -> (list (pair str str))
+    (list (cons ":method" "GET") (cons ":scheme" "https") (cons ":path" "/") (cons ":authority" "example.com")))
+
+  ;; Encodes a single END_HEADERS frame, optionally ending the stream.
+  (def hdrs ((sid i64) (ps (list (pair str str))) (es bool)) -> str
+    (fr/h2-encode-headers sid (blk ps) es t -1 16 nil))
+
+  ;; Creates a fixture server with the preface, empty SETTINGS and ACK already received.
+  (def srv-with ((st h2/H2Settings) (lim h2/H2Limits)) -> h2/H2Conn
+    (bind ((s h2/H2Conn) (_hello str)) (h2/h2-conn-new t st lim)
+      (bind ((s2 h2/H2Conn) (_ev (list h2/H2Event)) (_out str))
+            (h2/h2-conn-feed s (cat (fr/h2-preface) (fr/h2-encode-settings nil) (fr/h2-encode-settings-ack)))
+        s2)))
+
+  ;; Creates a handshaken server with default settings and limits.
+  (def srv0 () -> h2/H2Conn
+    (srv-with (h2/h2-settings-default) (h2/h2-limits-default))))

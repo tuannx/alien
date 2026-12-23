@@ -87,9 +87,7 @@ theorem foldMerge_merge_init (a b : α) (xs : List α) :
     foldMerge (JoinSemilattice.merge a b) xs = JoinSemilattice.merge a (foldMerge b xs) := by
   induction xs generalizing b with
   | nil => rfl
-  | cons x xs ih =>
-    simp only [foldMerge]
-    rw [JoinSemilattice.merge_assoc, ih]
+  | cons x xs ih => simp only [foldMerge]; rw [JoinSemilattice.merge_assoc, ih]
 
 /-- SEC Delivery-Order Independence: swapping any two consecutive updates produces identical state. -/
 theorem sec_swap_updates (init u1 u2 : α) (rest : List α) :
@@ -110,9 +108,8 @@ theorem sec_reverse_updates (init : α) (xs : List α) :
   | nil => rfl
   | cons x xs ih =>
     simp only [List.reverse_cons, foldMerge_append, foldMerge]
-    rw [ih]
-    rw [foldMerge_merge_init, JoinSemilattice.merge_comm (foldMerge init xs) x]
-    rw [← foldMerge_merge_init, JoinSemilattice.merge_comm x init]
+    rw [ih, foldMerge_merge_init, JoinSemilattice.merge_comm (foldMerge init xs) x, <- foldMerge_merge_init,
+      JoinSemilattice.merge_comm x init]
     exact foldMerge_merge_init init x xs
 
 end SemilatticeLaws
@@ -147,24 +144,19 @@ def sumUpTo {n : Nat} (f : Fin n → Nat) : (k : Nat) → k ≤ n → Nat
 def value {n : Nat} (c : GCounter n) : Nat :=
   sumUpTo c.counts n (Nat.le_refl n)
 
+-- Two G-Counters with the same slots are equal.
+private theorem gc_ext {n : Nat} {a b : GCounter n} (h : forall i, a.counts i = b.counts i) : a = b := by
+  cases a; cases b; exact congrArg _ (funext h)
+
 theorem merge_comm {n : Nat} (a b : GCounter n) : merge a b = merge b a := by
-  cases a; cases b
-  simp only [merge, GCounter.mk.injEq]
-  funext i
-  exact Nat.max_comm _ _
+  exact gc_ext fun _ => Nat.max_comm _ _
 
 theorem merge_assoc {n : Nat} (a b c : GCounter n) :
     merge (merge a b) c = merge a (merge b c) := by
-  cases a; cases b; cases c
-  simp only [merge, GCounter.mk.injEq]
-  funext i
-  exact Nat.max_assoc _ _ _
+  exact gc_ext fun _ => Nat.max_assoc _ _ _
 
 theorem merge_idem {n : Nat} (a : GCounter n) : merge a a = a := by
-  cases a
-  simp only [merge, GCounter.mk.injEq]
-  funext i
-  exact Nat.max_self _
+  exact gc_ext fun _ => Nat.max_self _
 
 instance {n : Nat} : JoinSemilattice (GCounter n) where
   merge := GCounter.merge
@@ -177,20 +169,14 @@ private theorem sumUpTo_mono {n : Nat} (f g : Fin n → Nat)
     ∀ (k : Nat) (hk : k ≤ n), sumUpTo f k hk ≤ sumUpTo g k hk := by
   intro k
   induction k with
-  | zero =>
-    intro _
-    exact Nat.le_refl 0
+  | zero => intro _; exact Nat.le_refl 0
   | succ k ih =>
-    intro hk
-    simp only [sumUpTo]
-    exact Nat.add_le_add (ih (Nat.le_of_succ_le hk)) (h ⟨k, hk⟩)
+    intro hk; simp only [sumUpTo]; exact Nat.add_le_add (ih (Nat.le_of_succ_le hk)) (h (Fin.mk k hk))
 
 /-- Monotonicity of G-Counter merge: `value a ≤ value (merge a b)`. -/
 theorem value_mono_left {n : Nat} (a b : GCounter n) :
     a.value ≤ (merge a b).value := by
-  apply sumUpTo_mono
-  intro i
-  exact Nat.le_max_left (a.counts i) (b.counts i)
+  exact sumUpTo_mono _ _ (fun i => Nat.le_max_left (a.counts i) (b.counts i)) _ _
 
 /-- Symmetric monotonicity: `value b ≤ value (merge a b)`. -/
 theorem value_mono_right {n : Nat} (a b : GCounter n) :
@@ -202,11 +188,9 @@ theorem value_mono_right {n : Nat} (a b : GCounter n) :
 theorem value_inc_mono {n : Nat} (c : GCounter n) (r : Fin n) (delta : Nat) :
     c.value ≤ (inc c r delta).value := by
   apply sumUpTo_mono
-  intro i
-  simp only [inc]
-  split
-  · exact Nat.le_add_right _ _
-  · exact Nat.le_refl _
+  intro i; simp only [inc]; split
+  . exact Nat.le_add_right _ _
+  . exact Nat.le_refl _
 
 end GCounter
 
@@ -235,20 +219,14 @@ def merge {n : Nat} (a b : PNCounter n) : PNCounter n :=
   ⟨GCounter.merge a.pos b.pos, GCounter.merge a.neg b.neg⟩
 
 theorem merge_comm {n : Nat} (a b : PNCounter n) : merge a b = merge b a := by
-  cases a; cases b
-  simp only [merge, PNCounter.mk.injEq]
-  exact ⟨GCounter.merge_comm _ _, GCounter.merge_comm _ _⟩
+  simp only [merge, GCounter.merge_comm a.pos, GCounter.merge_comm a.neg]
 
 theorem merge_assoc {n : Nat} (a b c : PNCounter n) :
     merge (merge a b) c = merge a (merge b c) := by
-  cases a; cases b; cases c
-  simp only [merge, PNCounter.mk.injEq]
-  exact ⟨GCounter.merge_assoc _ _ _, GCounter.merge_assoc _ _ _⟩
+  simp only [merge, GCounter.merge_assoc]
 
 theorem merge_idem {n : Nat} (a : PNCounter n) : merge a a = a := by
-  cases a
-  simp only [merge, PNCounter.mk.injEq]
-  exact ⟨GCounter.merge_idem _, GCounter.merge_idem _⟩
+  simp only [merge, GCounter.merge_idem]
 
 instance {n : Nat} : JoinSemilattice (PNCounter n) where
   merge := PNCounter.merge
@@ -327,11 +305,7 @@ instance instDecidableListLt {α : Type} [StrictTotalOrder α] [DecidableEq α] 
 
 theorem listLt_irrefl {α : Type} [StrictTotalOrder α] : ∀ xs : List α, ¬ listLt xs xs
   | [] => by simp [listLt]
-  | x :: xs => by
-    intro h
-    rcases h with hlt | ⟨_, hxs⟩
-    · exact StrictTotalOrder.lt_irrefl x hlt
-    · exact listLt_irrefl xs hxs
+  | x :: xs => fun h => Or.elim h (StrictTotalOrder.lt_irrefl x) fun h => listLt_irrefl xs h.2
 
 theorem listLt_trans {α : Type} [StrictTotalOrder α] :
     ∀ xs ys zs : List α, listLt xs ys → listLt ys zs → listLt xs zs
@@ -341,13 +315,11 @@ theorem listLt_trans {α : Type} [StrictTotalOrder α] :
   | _ :: _, [], _, h1, _ => False.elim h1
   | _ :: _, _ :: _, [], _, h2 => False.elim h2
   | x :: xs, y :: ys, z :: zs, h1, h2 => by
-    rcases h1 with hxy | ⟨rfl, hxs⟩
-    · rcases h2 with hyz | ⟨rfl, _⟩
-      · exact Or.inl (StrictTotalOrder.lt_trans x y z hxy hyz)
-      · exact Or.inl hxy
-    · rcases h2 with hyz | ⟨rfl, hys⟩
-      · exact Or.inl hyz
-      · exact Or.inr ⟨rfl, listLt_trans xs ys zs hxs hys⟩
+    rcases h1 with hxy | h1 <;> rcases h2 with hyz | h2
+    . exact Or.inl (StrictTotalOrder.lt_trans x y z hxy hyz)
+    . rw [<- h2.1]; exact Or.inl hxy
+    . rw [h1.1]; exact Or.inl hyz
+    . exact Or.inr (And.intro (h1.1.trans h2.1) (listLt_trans xs ys zs h1.2 h2.2))
 
 theorem listLt_trichotomy {α : Type} [StrictTotalOrder α] :
     ∀ xs ys : List α, listLt xs ys ∨ xs = ys ∨ listLt ys xs
@@ -393,46 +365,38 @@ instance {R V : Type} [StrictTotalOrder R] [StrictTotalOrder V] [DecidableEq R] 
 
 theorem lt_irrefl {R V : Type} [StrictTotalOrder R] [StrictTotalOrder V]
     (a : LWWRegister R V) : ¬ lt a a := by
-  intro h
-  rcases h with hts | ⟨_, hr⟩ | ⟨_, _, hv⟩
-  · exact Int.lt_irrefl a.ts hts
-  · exact StrictTotalOrder.lt_irrefl a.replica hr
-  · exact StrictTotalOrder.lt_irrefl a.val hv
+  exact fun h => Or.elim h (Int.lt_irrefl _) fun h =>
+    Or.elim h (fun h => StrictTotalOrder.lt_irrefl _ h.2) fun h => StrictTotalOrder.lt_irrefl _ h.2.2
 
 theorem lt_trans {R V : Type} [StrictTotalOrder R] [StrictTotalOrder V]
     (a b c : LWWRegister R V) (hab : lt a b) (hbc : lt b c) : lt a c := by
   unfold lt
-  rcases hab with hts1 | ⟨hts1, hr1⟩ | ⟨hts1, hr1, hv1⟩
-  · rcases hbc with hts2 | ⟨hts2, _⟩ | ⟨hts2, _, _⟩
-    · exact Or.inl (Int.lt_trans hts1 hts2)
-    · rw [← hts2]; exact Or.inl hts1
-    · rw [← hts2]; exact Or.inl hts1
-  · rcases hbc with hts2 | ⟨hts2, hr2⟩ | ⟨hts2, hr2, _⟩
-    · rw [hts1]; exact Or.inl hts2
-    · exact Or.inr (Or.inl ⟨hts1.trans hts2, StrictTotalOrder.lt_trans _ _ _ hr1 hr2⟩)
-    · rw [← hr2]; exact Or.inr (Or.inl ⟨hts1.trans hts2, hr1⟩)
-  · rcases hbc with hts2 | ⟨hts2, hr2⟩ | ⟨hts2, hr2, hv2⟩
-    · rw [hts1]; exact Or.inl hts2
-    · rw [hr1]; exact Or.inr (Or.inl ⟨hts1.trans hts2, hr2⟩)
-    · exact Or.inr (Or.inr ⟨hts1.trans hts2, hr1.trans hr2, StrictTotalOrder.lt_trans _ _ _ hv1 hv2⟩)
+  rcases hab with h1 | h1 | h1 <;> rcases hbc with h2 | h2 | h2
+  . exact Or.inl (Int.lt_trans h1 h2)
+  . rw [<- h2.1]; exact Or.inl h1
+  . rw [<- h2.1]; exact Or.inl h1
+  . rw [h1.1]; exact Or.inl h2
+  . exact Or.inr (Or.inl (And.intro (h1.1.trans h2.1) (StrictTotalOrder.lt_trans _ _ _ h1.2 h2.2)))
+  . rw [<- h2.2.1]; exact Or.inr (Or.inl (And.intro (h1.1.trans h2.1) h1.2))
+  . rw [h1.1]; exact Or.inl h2
+  . rw [h1.2.1]; exact Or.inr (Or.inl (And.intro (h1.1.trans h2.1) h2.2))
+  . exact Or.inr (Or.inr (And.intro (h1.1.trans h2.1) (And.intro (h1.2.1.trans h2.2.1)
+      (StrictTotalOrder.lt_trans _ _ _ h1.2.2 h2.2.2))))
 
 theorem lt_trichotomy {R V : Type} [StrictTotalOrder R] [StrictTotalOrder V]
     (a b : LWWRegister R V) : lt a b ∨ a = b ∨ lt b a := by
   cases a with | mk va ta ra =>
   cases b with | mk vb tb rb =>
-  rcases Int.lt_trichotomy ta tb with hts | hts | hts
-  · exact Or.inl (Or.inl hts)
-  · subst hts
-    rcases StrictTotalOrder.lt_trichotomy ra rb with hr | hr | hr
-    · exact Or.inl (Or.inr (Or.inl ⟨rfl, hr⟩))
-    · subst hr
-      rcases StrictTotalOrder.lt_trichotomy va vb with hv | hv | hv
-      · exact Or.inl (Or.inr (Or.inr ⟨rfl, rfl, hv⟩))
-      · subst hv
-        exact Or.inr (Or.inl rfl)
-      · exact Or.inr (Or.inr (Or.inr (Or.inr ⟨rfl, rfl, hv⟩)))
-    · exact Or.inr (Or.inr (Or.inr (Or.inl ⟨rfl, hr⟩)))
-  · exact Or.inr (Or.inr (Or.inl hts))
+  rcases Int.lt_trichotomy ta tb with hts | rfl | hts
+  . exact Or.inl (Or.inl hts)
+  . rcases StrictTotalOrder.lt_trichotomy ra rb with hr | rfl | hr
+    . exact Or.inl (Or.inr (Or.inl (And.intro rfl hr)))
+    . rcases StrictTotalOrder.lt_trichotomy va vb with hv | rfl | hv
+      . exact Or.inl (Or.inr (Or.inr (And.intro rfl (And.intro rfl hv))))
+      . exact Or.inr (Or.inl rfl)
+      . exact Or.inr (Or.inr (Or.inr (Or.inr (And.intro rfl (And.intro rfl hv)))))
+    . exact Or.inr (Or.inr (Or.inr (Or.inl (And.intro rfl hr))))
+  . exact Or.inr (Or.inr (Or.inl hts))
 
 theorem lt_asymm {R V : Type} [StrictTotalOrder R] [StrictTotalOrder V]
     {a b : LWWRegister R V} (h : lt a b) : ¬ lt b a :=
@@ -454,24 +418,16 @@ theorem merge_comm {R V : Type} [StrictTotalOrder R] [StrictTotalOrder V] [Decid
 theorem merge_assoc {R V : Type} [StrictTotalOrder R] [StrictTotalOrder V] [DecidableEq R]
     (a b c : LWWRegister R V) : merge (merge a b) c = merge a (merge b c) := by
   unfold merge
-  by_cases hab : lt a b
-  · by_cases hbc : lt b c
-    · simp [hab, hbc, lt_trans a b c hab hbc]
-    · simp [hab, hbc]
-  · by_cases hbc : lt b c
-    · simp [hab, hbc]
-    · have hnac : ¬ lt a c := by
-        intro hac
-        rcases lt_trichotomy a b with h1 | h1 | h1
-        · exact hab h1
-        · subst h1
-          exact hbc hac
-        · rcases lt_trichotomy b c with h2 | h2 | h2
-          · exact hbc h2
-          · subst h2
-            exact lt_irrefl a (lt_trans a b a hac h1)
-          · exact lt_irrefl a (lt_trans a c a hac (lt_trans c b a h2 h1))
-      simp [hab, hbc, hnac]
+  by_cases hab : lt a b <;> by_cases hbc : lt b c
+  . simp [hab, hbc, lt_trans a b c hab hbc]
+  . simp [hab, hbc]
+  . simp [hab, hbc]
+  . have hnac : Not (lt a c) := fun hac => by
+      rcases lt_trichotomy a b with h1 | h1 | h1
+      . exact hab h1
+      . subst h1; exact hbc hac
+      . exact hbc (lt_trans b a c h1 hac)
+    simp [hab, hbc, hnac]
 
 theorem merge_idem {R V : Type} [StrictTotalOrder R] [StrictTotalOrder V] [DecidableEq R]
     (a : LWWRegister R V) : merge a a = a := by
@@ -490,9 +446,8 @@ theorem tie_breaker_replica {R V : Type} [StrictTotalOrder R] [StrictTotalOrder 
     (a b : LWWRegister R V) (hts : a.ts = b.ts) (hr : StrictTotalOrder.lt a.replica b.replica) :
     merge a b = b ∧ merge b a = b := by
   have hab : lt a b := Or.inr (Or.inl ⟨hts, hr⟩)
-  constructor
-  · unfold merge; simp [hab]
-  · rw [merge_comm]; unfold merge; simp [hab]
+  have h1 : merge a b = b := by unfold merge; simp [hab]
+  exact And.intro h1 (by rw [merge_comm]; exact h1)
 
 end LWWRegister
 
@@ -533,27 +488,20 @@ def merge {E R : Type} (a b : ORSet E R) : ORSet E R :=
   ⟨fun e d => a.adds e d || b.adds e d,
    fun d => a.tombstones d || b.tombstones d⟩
 
+-- Two OR-Sets with the same adds and tombstones are equal.
+private theorem orset_ext {E R : Type} {a b : ORSet E R} (h1 : forall e d, a.adds e d = b.adds e d)
+    (h2 : forall d, a.tombstones d = b.tombstones d) : a = b := by
+  cases a; cases b; simp only [ORSet.mk.injEq]; exact And.intro (funext fun e => funext (h1 e)) (funext h2)
+
 theorem merge_comm {E R : Type} (a b : ORSet E R) : merge a b = merge b a := by
-  cases a; cases b
-  simp only [merge, ORSet.mk.injEq]
-  constructor
-  · funext e d; exact Bool.or_comm _ _
-  · funext d; exact Bool.or_comm _ _
+  exact orset_ext (fun _ _ => Bool.or_comm _ _) fun _ => Bool.or_comm _ _
 
 theorem merge_assoc {E R : Type} (a b c : ORSet E R) :
     merge (merge a b) c = merge a (merge b c) := by
-  cases a; cases b; cases c
-  simp only [merge, ORSet.mk.injEq]
-  constructor
-  · funext e d; exact Bool.or_assoc _ _ _
-  · funext d; exact Bool.or_assoc _ _ _
+  exact orset_ext (fun _ _ => Bool.or_assoc _ _ _) fun _ => Bool.or_assoc _ _ _
 
 theorem merge_idem {E R : Type} (a : ORSet E R) : merge a a = a := by
-  cases a
-  simp only [merge, ORSet.mk.injEq]
-  constructor
-  · funext e d; exact Bool.or_self _
-  · funext d; exact Bool.or_self _
+  exact orset_ext (fun _ _ => Bool.or_self _) fun _ => Bool.or_self _
 
 instance {E R : Type} : JoinSemilattice (ORSet E R) where
   merge := ORSet.merge
@@ -576,14 +524,9 @@ theorem add_wins_over_concurrent_remove {E R : Type} [DecidableEq E] [DecidableE
     (hfresh_tomb : s.tombstones d = false) :
     ((s.add e d).merge (s.remove e)).contains e ∧
     ((s.remove e).merge (s.add e d)).contains e := by
-  have h1 : ((s.add e d).merge (s.remove e)).contains e := by
-    refine ⟨d, ?_, ?_⟩
-    · simp only [merge, add, remove, and_self, ↓reduceIte, Bool.true_or]
-    · simp only [merge, add, remove, hfresh_tomb, hfresh_add, Bool.or_false]
-  constructor
-  · exact h1
-  · rw [merge_comm]
-    exact h1
+  have h1 : ((s.add e d).merge (s.remove e)).contains e :=
+    Exists.intro d (And.intro (by simp [merge, add, remove]) (by simp [merge, add, remove, hfresh_tomb, hfresh_add]))
+  exact And.intro h1 (by rw [merge_comm]; exact h1)
 
 end ORSet
 
@@ -631,30 +574,22 @@ def merge {E R : Type} (a b : ORSetC E R) : ORSetC E R :=
 def contains {E R : Type} (s : ORSetC E R) (e : E) : Prop :=
   ∃ d : Dot R, s.adds e d = true ∧ s.tombstones d = false
 
+-- Two clock-tracking OR-Sets with the same adds, tombstones and clocks are equal.
+private theorem orsetc_ext {E R : Type} {a b : ORSetC E R} (h1 : forall e d, a.adds e d = b.adds e d)
+    (h2 : forall d, a.tombstones d = b.tombstones d) (h3 : forall r, a.clocks r = b.clocks r) : a = b := by
+  cases a; cases b; simp only [ORSetC.mk.injEq]
+  exact And.intro (funext fun e => funext (h1 e)) (And.intro (funext h2) (funext h3))
+
 theorem merge_comm {E R : Type} (a b : ORSetC E R) : merge a b = merge b a := by
-  cases a; cases b
-  simp only [merge, ORSetC.mk.injEq]
-  refine ⟨?_, ?_, ?_⟩
-  · funext e d; exact Bool.or_comm _ _
-  · funext d; exact Bool.or_comm _ _
-  · funext r; exact Nat.max_comm _ _
+  exact orsetc_ext (fun _ _ => Bool.or_comm _ _) (fun _ => Bool.or_comm _ _) fun _ => Nat.max_comm _ _
 
 theorem merge_assoc {E R : Type} (a b c : ORSetC E R) :
     merge (merge a b) c = merge a (merge b c) := by
-  cases a; cases b; cases c
-  simp only [merge, ORSetC.mk.injEq]
-  refine ⟨?_, ?_, ?_⟩
-  · funext e d; exact Bool.or_assoc _ _ _
-  · funext d; exact Bool.or_assoc _ _ _
-  · funext r; exact Nat.max_assoc _ _ _
+  exact orsetc_ext (fun _ _ => Bool.or_assoc _ _ _) (fun _ => Bool.or_assoc _ _ _)
+    fun _ => Nat.max_assoc _ _ _
 
 theorem merge_idem {E R : Type} (a : ORSetC E R) : merge a a = a := by
-  cases a
-  simp only [merge, ORSetC.mk.injEq]
-  refine ⟨?_, ?_, ?_⟩
-  · funext e d; exact Bool.or_self _
-  · funext d; exact Bool.or_self _
-  · funext r; exact Nat.max_self _
+  exact orsetc_ext (fun _ _ => Bool.or_self _) (fun _ => Bool.or_self _) fun _ => Nat.max_self _
 
 instance {E R : Type} : JoinSemilattice (ORSetC E R) where
   merge := ORSetC.merge
@@ -664,81 +599,53 @@ instance {E R : Type} : JoinSemilattice (ORSetC E R) where
 
 /-- The empty set satisfies the clock invariant. -/
 theorem empty_inv (E R : Type) : ClockInv (empty E R) := by
-  constructor
-  · intro _ _ h; simp [empty] at h
-  · intro _ h; simp [empty] at h
+  exact And.intro (fun _ _ h => by simp [empty] at h) fun _ h => by simp [empty] at h
 
 /-- Under the clock invariant the minted dot is not yet attached to any element. -/
 theorem freshDot_not_added {E R : Type} {s : ORSetC E R} (h : ClockInv s) (r : R) (e : E) :
     s.adds e (s.freshDot r) = false := by
-  cases hb : s.adds e (s.freshDot r) with
-  | false => rfl
-  | true =>
-    have hle := h.1 e (s.freshDot r) hb
-    simp only [freshDot] at hle
-    omega
+  exact Bool.eq_false_iff.mpr fun hb => by have := h.1 e _ hb; simp only [freshDot] at this; omega
 
 /-- Under the clock invariant the minted dot is not tombstoned. -/
 theorem freshDot_not_tombstoned {E R : Type} {s : ORSetC E R} (h : ClockInv s) (r : R) :
     s.tombstones (s.freshDot r) = false := by
-  cases hb : s.tombstones (s.freshDot r) with
-  | false => rfl
-  | true =>
-    have hle := h.2 (s.freshDot r) hb
-    simp only [freshDot] at hle
-    omega
+  exact Bool.eq_false_iff.mpr fun hb => by have := h.2 _ hb; simp only [freshDot] at this; omega
 
 /-- Freshness w.r.t. all existing state: the minted dot is in no element's dot set and no tombstone. -/
 theorem freshDot_fresh {E R : Type} {s : ORSetC E R} (h : ClockInv s) (r : R) :
     (∀ e, s.adds e (s.freshDot r) = false) ∧ s.tombstones (s.freshDot r) = false :=
   ⟨fun e => freshDot_not_added h r e, freshDot_not_tombstoned h r⟩
 
+-- Advancing replica `r`'s clock never lowers any clock.
+private theorem bump_ge {R : Type} [DecidableEq R] (c : R -> Nat) (r x : R) :
+    c x <= (if x = r then c r + 1 else c x) := by
+  split <;> simp_all
+
 /-- `orset-add` preserves the clock invariant. -/
 theorem add_inv {E R : Type} [DecidableEq E] [DecidableEq R]
     {s : ORSetC E R} (h : ClockInv s) (r : R) (e : E) : ClockInv (s.add r e) := by
   constructor
-  · intro e' d' hd
-    simp only [add] at hd ⊢
-    by_cases hc : e' = e ∧ d' = s.freshDot r
-    · obtain ⟨_, rfl⟩ := hc
-      simp [freshDot]
-    · simp only [hc, ↓reduceIte] at hd
-      have hle := h.1 e' d' hd
-      split
-      · next heq => rw [heq] at hle; omega
-      · exact hle
-  · intro d hd
-    simp only [add] at hd ⊢
-    have hle := h.2 d hd
-    split
-    · next heq => rw [heq] at hle; omega
-    · exact hle
+  . intro e' d' hd; simp only [add] at hd
+    by_cases hc : e' = e /\ d' = s.freshDot r
+    . rw [hc.2]; simp [add, freshDot]
+    . simp only [hc, ite_false] at hd; exact Nat.le_trans (h.1 e' d' hd) (bump_ge _ _ _)
+  . intro d hd; exact Nat.le_trans (h.2 d hd) (bump_ge _ _ _)
 
 /-- `orset-remove` preserves the clock invariant (tombstones are observed dots). -/
 theorem remove_inv {E R : Type} {s : ORSetC E R} (h : ClockInv s) (e : E) : ClockInv (s.remove e) := by
-  constructor
-  · intro e' d hd
-    exact h.1 e' d hd
-  · intro d hd
-    simp only [remove, Bool.or_eq_true] at hd
-    rcases hd with ht | ha
-    · exact h.2 d ht
-    · exact h.1 e d ha
+  refine And.intro h.1 fun d hd => ?_
+  simp only [remove, Bool.or_eq_true] at hd; exact hd.elim (h.2 d) (h.1 e d)
 
 /-- `orset-merge` preserves the clock invariant. -/
 theorem merge_inv {E R : Type} {a b : ORSetC E R} (ha : ClockInv a) (hb : ClockInv b) :
     ClockInv (a.merge b) := by
   constructor
-  · intro e d hd
-    simp only [merge, Bool.or_eq_true] at hd ⊢
-    rcases hd with h1 | h2
-    · exact Nat.le_trans (ha.1 e d h1) (Nat.le_max_left _ _)
-    · exact Nat.le_trans (hb.1 e d h2) (Nat.le_max_right _ _)
-  · intro d hd
-    simp only [merge, Bool.or_eq_true] at hd ⊢
-    rcases hd with h1 | h2
-    · exact Nat.le_trans (ha.2 d h1) (Nat.le_max_left _ _)
-    · exact Nat.le_trans (hb.2 d h2) (Nat.le_max_right _ _)
+  . intro e d hd; simp only [merge, Bool.or_eq_true] at hd |-
+    exact hd.elim (fun h1 => Nat.le_trans (ha.1 e d h1) (Nat.le_max_left _ _))
+      fun h2 => Nat.le_trans (hb.1 e d h2) (Nat.le_max_right _ _)
+  . intro d hd; simp only [merge, Bool.or_eq_true] at hd |-
+    exact hd.elim (fun h1 => Nat.le_trans (ha.2 d h1) (Nat.le_max_left _ _))
+      fun h2 => Nat.le_trans (hb.2 d h2) (Nat.le_max_right _ _)
 
 /-- A local `orset-add` is always visible: no accepted state can pre-tombstone the minted dot. -/
 theorem add_contains {E R : Type} [DecidableEq E] [DecidableEq R]

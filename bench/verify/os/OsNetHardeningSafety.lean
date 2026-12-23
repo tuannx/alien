@@ -4,14 +4,14 @@
   OsNetHardeningSafety: Init-only Lean 4.36.0 universal safety proofs (NH1..NH18) for
   AlienNet post-v3 security hardening and pure RFC codecs:
     1. QUIC v1 bounded non-overlapping sorted OOO STREAM/CRYPTO interval-geometry
-       reassembly & PTO clamp (lib/os_net_quic_reasm.aln, NH1..NH6; payload conflict
+       reassembly & PTO clamp (lib/os/net_quic_reasm.aln, NH1..NH6; payload conflict
        rejection ERR_PROTO is enforced at the byte-comparison layer in os_net_quic_reasm).
     2. RFC 7541 Appendix B HPACK Huffman strict Section 5.2 EOS-padding / max-out caps
        and RFC 9113 strict request header / whole-entry FIFO dynamic-table invariants
-       (lib/os_net_h2.aln & lib/os_net_h2_huff.aln, NH7..NH12).
+       (lib/os/net_h2.aln & lib/os/net_h2_huff.aln, NH7..NH12).
     3. TCP server M1 S5 automatic 60 s / 120 s idle expiry, backward-clock invalidation,
        and two-stage capacity-triggered SYN-cookie secret-epoch rotation guaranteeing
-       strict post-recovery ledger headroom (lib/os_net_tcp_srv.aln, NH13..NH18).
+       strict post-recovery ledger headroom (lib/os/net_tcp_srv.aln, NH13..NH18).
 
   Init-only Lean 4.36.0, zero sorry, zero axiom, zero native_decide, 100% #print axioms audited.
 -/
@@ -183,7 +183,7 @@ structure ReasmOut where
   ooo : List Seg
   deriving DecidableEq, Repr
 
-/-- Exact pure model of `os-net-quic-reasm-step` (lib/os_net_quic_reasm.aln). -/
+/-- Exact pure model of `os-net-quic-reasm-step` (lib/os/net_quic_reasm.aln). -/
 def reasmStep (curOff highestOff : Nat) (ooo : List Seg)
     (off dlen cap : Nat) : Option ReasmOut :=
   if highestOff < curOff || curOff > cap || highestOff > cap || off > cap || dlen > cap - off then
@@ -368,7 +368,7 @@ theorem NH5_reasm_stale_or_empty_is_noop
   simp only [hbad, Bool.false_eq_true, ↓reduceIte, hn]
   exact ⟨if off + dlen > highestOff then off + dlen else highestOff, rfl⟩
 
-/-- Pure model of `os-net-quic-compute-pto-from-rtt` (lib/os_net_quic_reasm.aln). -/
+/-- Pure model of `os-net-quic-compute-pto-from-rtt` (lib/os/net_quic_reasm.aln). -/
 def computePtoFromRtt (srtt rvar probes maxPtoMs : Int) : Int :=
   if maxPtoMs < 1 then 1
   else
@@ -529,7 +529,7 @@ structure DynTbl where
   maxSize : Nat
   deriving DecidableEq, Repr
 
-/-- Exact whole-entry oldest-first FIFO eviction matching `dyn-evict` in `lib/os_net_h2.aln`. -/
+/-- Exact whole-entry oldest-first FIFO eviction matching `dyn-evict` in `lib/os/net_h2.aln`. -/
 def dynEvictOldest (es : List Nat) (budget : Nat) : List Nat :=
   if dynTotalSize es <= budget then es
   else match hrev : es.reverse with
@@ -598,7 +598,7 @@ theorem NH12_h2_hpack_reset_sync_preserves_dyn_cap (tbl : DynTbl) (esz newMax : 
 def SRV_COOKIE_ROTATE_MS : Nat := 60000
 def SRV_MAX_CONSUMED_COOKIES : Nat := 256
 
-/-- Minimal listener SYN-cookie state modeling `maybe-auto-rotate-cookie` (lib/os_net_tcp_srv.aln). -/
+/-- Minimal listener SYN-cookie state modeling `maybe-auto-rotate-cookie` (lib/os/net_tcp_srv.aln). -/
 structure CookieState where
   requireSynCookie : Bool
   curEpoch : Nat
@@ -625,7 +625,7 @@ def rotateOnce (st : CookieState) (nowMs : Nat) : CookieState :=
     consumed := pruneCookies st.consumed newCur newPrev
     lastRotateMs := nowMs }
 
-/-- Two-stage full-ledger recovery matching `lib/os_net_tcp_srv.aln:444`: rotate once, and if the
+/-- Two-stage full-ledger recovery matching `lib/os/net_tcp_srv.aln:444`: rotate once, and if the
     pruned ledger is still at cap (`>= 256`), advance epoch again and clear `consumed = []`. -/
 def recoverFullLedger (st1 : CookieState) (nowMs : Nat) : CookieState :=
   if st1.consumed.length < SRV_MAX_CONSUMED_COOKIES then st1
@@ -634,7 +634,7 @@ def recoverFullLedger (st1 : CookieState) (nowMs : Nat) : CookieState :=
     if st2.consumed.length < SRV_MAX_CONSUMED_COOKIES then st2
     else { st2 with curEpoch := st2.curEpoch + 1, prevEpoch := 0, consumed := [], lastRotateMs := nowMs }
 
-/-- Pure model of M1 S5 `maybe-auto-rotate-cookie` (lib/os_net_tcp_srv.aln, unbounded epoch Nat;
+/-- Pure model of M1 S5 `maybe-auto-rotate-cookie` (lib/os/net_tcp_srv.aln, unbounded epoch Nat;
     runtime additionally saturates at ACC_MAX_ID = 2^52 - 1). -/
 def maybeAutoRotate (st : CookieState) (nowMs : Nat) (onSyn : Bool) : CookieState :=
   if !st.requireSynCookie then st

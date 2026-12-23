@@ -1,0 +1,310 @@
+;;; lib/os/net_wpan_drv.aln -- Untrusted IEEE 802.15.4 WPAN RX-scheduling adapter (dom = 38).
+;;;
+;;; Effectful (!io) RX-only 802.15.4 SPI/UART adapter with ZERO TX authority (unconditionally
+;;; rejects any TX attempt with ERR_RIGHTS), ZERO crypto/WPAN protocol imports, monotonic
+;;; one-use RX descriptor slots, explicit transceiver RX_FIFO_FLUSH tracking across fault
+;;; revocations, and live (rf_power_epoch, ifc_epoch) intake stamping onto WlRxCompletion.
+;;; Direct imports: os.sys, os.hal_types, os.hal_core, os.hal_spi, os.hal_uart, os.net_wl_abi, result.
+;;; Specification: docs/ALIEN-OS-WIRELESS-DESIGN.md Sections 2.1, 5.1.
+
+(module os.net_wpan_drv
+  (export
+    ;; Constants
+    WPAN-DRV-MAX-PHY-BYTES WPAN-DRV-MAX-RX-RING WPAN-BUS-SPI WPAN-BUS-UART
+    ;; Structs (raw make-wpandrvstate & make-wpanfifoflushproof are private)
+    WpanRxSlot make-wpanrxslot wpanrxslot-p
+    wpanrxslot-buf-id wpanrxslot-gen wpanrxslot-armed
+    WpanFifoFlushProof wpanfifoflushproof-p
+    wpanfifoflushproof-radio-id wpanfifoflushproof-att-gen
+    wpanfifoflushproof-reset-inc wpanfifoflushproof-flush-count
+    WpanDrvState wpandrvstate-p
+    wpandrvstate-boot-id wpandrvstate-radio-id wpandrvstate-att-gen wpandrvstate-dom-id
+    wpandrvstate-bus-kind wpandrvstate-bus-revoked
+    wpandrvstate-rf-power-epoch wpandrvstate-ifc-epoch
+    wpandrvstate-rx-slots wpandrvstate-last-slot-gen
+    wpandrvstate-hw-rx-fifo wpandrvstate-rx-fifo-flushed-count
+    wpandrvstate-revoked-at-flush-count wpandrvstate-dropped-oversize
+    ;; Lifecycle, TX rejection & RX slice control
+    wpan-drv-new wpan-drv-reject-tx wpan-drv-revoke-rx-slice wpan-drv-grant-rx-slice
+    ;; Transceiver hardware RX FIFO simulation & explicit kernel RX_FIFO_FLUSH
+    wpan-drv-hw-fifo-inject wpan-drv-hw-fifo-flush
+    ;; One-use RX descriptor scheduling & live-epoch intake
+    wpan-drv-repost-rx wpan-drv-intake-from-hw-fifo
+    ;; Read-only SPI/UART bus probe
+    wpan-drv-probe-bus)
+
+  (import os.sys :as sys)
+  (import os.hal_types :as ht)
+  (import os.hal_core :as hc)
+  (import os.hal_spi :as hspi)
+  (import os.hal_uart :as huart)
+  (import os.net_wl_abi :as abi)
+  (import result :as res)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants & Structs
+  ;; ---------------------------------------------------------------------------
+
+  ;; Maximum IEEE 802.15.4 PHY frame length in bytes (aMaxPHYPacketSize).
+  (def WPAN-DRV-MAX-PHY-BYTES () -> i64 127)
+
+  ;; Maximum number of WPAN RX descriptor ring slots (0..31).
+  (def WPAN-DRV-MAX-RX-RING () -> i64 32)
+
+  ;; Bus kind selector: polled SPI transceiver attachment.
+  (def WPAN-BUS-SPI () -> i64 1)
+
+  ;; Bus kind selector: polled UART transceiver attachment.
+  (def WPAN-BUS-UART () -> i64 2)
+
+  ;; One-use RX descriptor slot armed by wpan-drv-repost-rx.
+  (struct WpanRxSlot
+    (buf-id i64)
+    (gen i64)
+    (armed bool))
+
+  ;; Unforgeable proof minted exclusively by wpan-drv-hw-fifo-flush (private constructor).
+  (struct WpanFifoFlushProof
+    (radio-id i64)
+    (att-gen i64)
+    (reset-inc i64)
+    (flush-count i64))
+
+  ;; Untrusted 802.15.4 RX-scheduling adapter state; starts bus-revoked until REQUAL-INIT completes.
+  (struct WpanDrvState
+    (boot-id i64)
+    (radio-id i64)
+    (att-gen i64)
+    (dom-id i64)
+    (bus-kind i64)
+    (bus-revoked bool)
+    (rf-power-epoch i64)
+    (ifc-epoch i64)
+    (rx-slots (map i64 WpanRxSlot))
+    (last-slot-gen (map i64 i64))
+    (hw-rx-fifo (list str))
+    (rx-fifo-flushed-count i64)
+    (revoked-at-flush-count i64)
+    (dropped-oversize i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Internal Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff x lies within the positive 52-bit identity range [1, WL-ACC-MAX-ID].
+  (def- valid-id-p ((x i64)) -> bool
+    (and (fx>= x 1) (fx<= x (abi/WL-ACC-MAX-ID))))
+
+  ;; True iff bus-kind selects one of the supported WPAN host buses (SPI or UART).
+  (def- valid-bus-kind-p ((bus-kind i64)) -> bool
+    (or (fx= bus-kind (WPAN-BUS-SPI)) (fx= bus-kind (WPAN-BUS-UART))))
+
+  ;; True iff buf-id is a valid RX ring index in 0..31.
+  (def- valid-buf-id-p ((buf-id i64)) -> bool
+    (and (fx>= buf-id 0) (fx< buf-id (WPAN-DRV-MAX-RX-RING))))
+
+  ;; True iff gen is negative or non-increasing relative to the highest generation armed for buf-id.
+  (def- slot-gen-reused-p ((lgen (map i64 i64)) (buf-id i64) (gen i64)) -> bool
+    (match (res/map-get-opt lgen buf-id)
+      ((res/None) (fx< gen 0))
+      ((res/Some prev) (fx<= gen prev))))
+
+  ;; True iff buf-id currently holds an armed one-use slot matching exact (buf-id, gen).
+  (def- slot-armed-match-p ((slots (map i64 WpanRxSlot)) (buf-id i64) (gen i64)) -> bool
+    (match (res/map-get-opt slots buf-id)
+      ((res/None) nil)
+      ((res/Some slot)
+       (and (wpanrxslot-armed slot)
+            (fx= (wpanrxslot-buf-id slot) buf-id)
+            (fx= (wpanrxslot-gen slot) gen)))))
+
+  ;; Clone WpanDrvState replacing rx-slots and last-slot-gen while preserving all other fields.
+  (def- with-rx-slots ((st WpanDrvState) (slots (map i64 WpanRxSlot))
+                       (lgen (map i64 i64))) -> WpanDrvState
+    (make-wpandrvstate
+      (wpandrvstate-boot-id st) (wpandrvstate-radio-id st) (wpandrvstate-att-gen st)
+      (wpandrvstate-dom-id st) (wpandrvstate-bus-kind st) (wpandrvstate-bus-revoked st)
+      (wpandrvstate-rf-power-epoch st) (wpandrvstate-ifc-epoch st)
+      slots lgen
+      (wpandrvstate-hw-rx-fifo st) (wpandrvstate-rx-fifo-flushed-count st)
+      (wpandrvstate-revoked-at-flush-count st) (wpandrvstate-dropped-oversize st)))
+
+  ;; Clone WpanDrvState replacing rx-slots, hw-rx-fifo, and dropped-oversize after intake.
+  (def- with-intake-update ((st WpanDrvState) (slots (map i64 WpanRxSlot))
+                            (fifo (list str)) (dropped i64)) -> WpanDrvState
+    (make-wpandrvstate
+      (wpandrvstate-boot-id st) (wpandrvstate-radio-id st) (wpandrvstate-att-gen st)
+      (wpandrvstate-dom-id st) (wpandrvstate-bus-kind st) (wpandrvstate-bus-revoked st)
+      (wpandrvstate-rf-power-epoch st) (wpandrvstate-ifc-epoch st)
+      slots (wpandrvstate-last-slot-gen st)
+      fifo (wpandrvstate-rx-fifo-flushed-count st)
+      (wpandrvstate-revoked-at-flush-count st) dropped))
+
+  ;; Stamp an immutable WlRxCompletion with live WPAN intake epochs and zeroed non-WPAN fields.
+  (def- stamp-wpan-completion ((st WpanDrvState) (payload str)) -> abi/WlRxCompletion
+    (abi/make-wlrxcompletion
+      (wpandrvstate-boot-id st) (wpandrvstate-radio-id st) (wpandrvstate-att-gen st)
+      (wpandrvstate-rf-power-epoch st)
+      0 0 0 0 0
+      0 0 0 0 0
+      0 0 (wpandrvstate-ifc-epoch st) payload))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Lifecycle, Unconditional TX Rejection & RX Slice Control
+  ;; ---------------------------------------------------------------------------
+
+  ;; Initialize an untrusted WPAN RX adapter starting bus-revoked (dom = DOM-WPAN-DRV = 38).
+  (def wpan-drv-new ((boot-id i64) (radio-id i64) (att-gen i64) (bus-kind i64))
+      -> (res/Result WpanDrvState str)
+    (cond
+      ((not (and (valid-id-p boot-id) (valid-id-p radio-id) (valid-id-p att-gen)))
+       (res/Err (sys/os-err "ERR_ARG" "wpan_drv identity field out of 52-bit range")))
+      ((not (valid-bus-kind-p bus-kind))
+       (res/Err (sys/os-err "ERR_ARG" "wpan_drv bus-kind must be WPAN-BUS-SPI (1) or WPAN-BUS-UART (2)")))
+      (t
+       (res/Ok (make-wpandrvstate
+                 boot-id radio-id att-gen (abi/DOM-WPAN-DRV) bus-kind t
+                 0 0 (map) (map) nil 0 -1 0)))))
+
+  ;; Unconditionally reject any TX attempt: wpan_drv has strictly zero TX authority.
+  (def wpan-drv-reject-tx ((st WpanDrvState) (payload str)) -> (res/Result WpanDrvState str)
+    (let ((_r (wpandrvstate-radio-id st))
+          (_n (len payload)))
+      (res/Err "ERR_RIGHTS: wpan_drv has zero TX authority")))
+
+  ;; Revoke RX slice access, record revoked-at-flush-count, and preserve hw-rx-fifo until flush.
+  (def wpan-drv-revoke-rx-slice ((st WpanDrvState)) -> WpanDrvState
+    (make-wpandrvstate
+      (wpandrvstate-boot-id st) (wpandrvstate-radio-id st) (wpandrvstate-att-gen st)
+      (wpandrvstate-dom-id st) (wpandrvstate-bus-kind st) t
+      (wpandrvstate-rf-power-epoch st) (wpandrvstate-ifc-epoch st)
+      (map) (wpandrvstate-last-slot-gen st)
+      (wpandrvstate-hw-rx-fifo st) (wpandrvstate-rx-fifo-flushed-count st)
+      (wpandrvstate-rx-fifo-flushed-count st) (wpandrvstate-dropped-oversize st)))
+
+  ;; Grant RX-only slice access with live monotonic (rf-ep, ifc-ep); requires empty FIFO and post-revoke RX_FIFO_FLUSH.
+  (def wpan-drv-grant-rx-slice ((st WpanDrvState) (rf-ep i64) (ifc-ep i64))
+      -> (res/Result WpanDrvState str)
+    (let ((rev-cnt (wpandrvstate-revoked-at-flush-count st)))
+      (cond
+        ((not (and (valid-id-p rf-ep) (valid-id-p ifc-ep)))
+         (res/Err (sys/os-err "ERR_ARG" "wpan_drv grant epochs out of positive 52-bit range")))
+        ((or (fx< rf-ep (wpandrvstate-rf-power-epoch st))
+             (fx< ifc-ep (wpandrvstate-ifc-epoch st)))
+         (res/Err (sys/os-err "ERR_STALE" "wpan_drv grant epoch regression rejected")))
+        ((or (not (null (wpandrvstate-hw-rx-fifo st)))
+             (and (fx>= rev-cnt 0)
+                  (not (fx> (wpandrvstate-rx-fifo-flushed-count st) rev-cnt))))
+         (res/Err "ERR_STATE: wpan_fifo_not_flushed"))
+        (t
+         (res/Ok (make-wpandrvstate
+                   (wpandrvstate-boot-id st) (wpandrvstate-radio-id st) (wpandrvstate-att-gen st)
+                   (wpandrvstate-dom-id st) (wpandrvstate-bus-kind st) nil
+                   rf-ep ifc-ep
+                   (map) (wpandrvstate-last-slot-gen st)
+                   (wpandrvstate-hw-rx-fifo st) (wpandrvstate-rx-fifo-flushed-count st)
+                   -1 (wpandrvstate-dropped-oversize st)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Transceiver Hardware RX FIFO Simulation & Explicit RX_FIFO_FLUSH
+  ;; ---------------------------------------------------------------------------
+
+  ;; Append a raw PHY frame to the simulated transceiver hardware RX FIFO.
+  (def wpan-drv-hw-fifo-inject ((st WpanDrvState) (raw-phy str)) -> WpanDrvState
+    (make-wpandrvstate
+      (wpandrvstate-boot-id st) (wpandrvstate-radio-id st) (wpandrvstate-att-gen st)
+      (wpandrvstate-dom-id st) (wpandrvstate-bus-kind st) (wpandrvstate-bus-revoked st)
+      (wpandrvstate-rf-power-epoch st) (wpandrvstate-ifc-epoch st)
+      (wpandrvstate-rx-slots st) (wpandrvstate-last-slot-gen st)
+      (append (wpandrvstate-hw-rx-fifo st) (list raw-phy))
+      (wpandrvstate-rx-fifo-flushed-count st)
+      (wpandrvstate-revoked-at-flush-count st) (wpandrvstate-dropped-oversize st)))
+
+  ;; Execute kernel RX_FIFO_FLUSH: purge unread FIFO frames, bump flush count, and mint flush proof.
+  (def wpan-drv-hw-fifo-flush ((st WpanDrvState) (reset-inc i64))
+      -> (pair WpanDrvState WpanFifoFlushProof)
+    (let* ((nxt-cnt (fx+ (wpandrvstate-rx-fifo-flushed-count st) 1))
+           (st2 (make-wpandrvstate
+                  (wpandrvstate-boot-id st) (wpandrvstate-radio-id st) (wpandrvstate-att-gen st)
+                  (wpandrvstate-dom-id st) (wpandrvstate-bus-kind st) (wpandrvstate-bus-revoked st)
+                  (wpandrvstate-rf-power-epoch st) (wpandrvstate-ifc-epoch st)
+                  (wpandrvstate-rx-slots st) (wpandrvstate-last-slot-gen st)
+                  nil nxt-cnt
+                  (wpandrvstate-revoked-at-flush-count st) (wpandrvstate-dropped-oversize st)))
+           (proof (make-wpanfifoflushproof (wpandrvstate-radio-id st) (wpandrvstate-att-gen st)
+                                           reset-inc nxt-cnt)))
+      (cons st2 proof)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. One-Use RX Descriptor Scheduling & Live-Epoch Intake
+  ;; ---------------------------------------------------------------------------
+
+  ;; Arm an RX ring slot enforcing strictly monotonic generation per buf-id (ERR_STALE on reuse).
+  (def wpan-drv-repost-rx ((st WpanDrvState) (buf-id i64) (gen i64))
+      -> (res/Result WpanDrvState str)
+    (cond
+      ((wpandrvstate-bus-revoked st)
+       (res/Err (sys/os-err "ERR_STATE" "WPAN RX slice is revoked")))
+      ((not (valid-buf-id-p buf-id))
+       (res/Err (sys/os-err "ERR_LIMIT" "WPAN RX buf-id out of 0..31")))
+      ((slot-gen-reused-p (wpandrvstate-last-slot-gen st) buf-id gen)
+       (res/Err (sys/os-err "ERR_STALE" "WPAN RX slot (buf-id, gen) reused or non-increasing")))
+      (t
+       (let* ((slot (make-wpanrxslot buf-id gen t))
+              (slots2 (put (wpandrvstate-rx-slots st) buf-id slot))
+              (lgen2 (put (wpandrvstate-last-slot-gen st) buf-id gen)))
+         (res/Ok (with-rx-slots st slots2 lgen2))))))
+
+  ;; Pop head of hw-rx-fifo using one-use armed (buf-id, gen), drop 0B/>127B, and stamp live epochs.
+  (def wpan-drv-intake-from-hw-fifo ((st WpanDrvState) (buf-id i64) (gen i64))
+      -> (res/Result (pair WpanDrvState (? abi/WlRxCompletion)) str)
+    (cond
+      ((wpandrvstate-bus-revoked st)
+       (res/Err (sys/os-err "ERR_STATE" "WPAN RX slice is revoked")))
+      ((not (valid-buf-id-p buf-id))
+       (res/Err (sys/os-err "ERR_LIMIT" "WPAN RX buf-id out of 0..31")))
+      ((not (slot-armed-match-p (wpandrvstate-rx-slots st) buf-id gen))
+       (res/Err (sys/os-err "ERR_STALE" "WPAN RX slot (buf-id, gen) not armed or mismatched")))
+      (t
+       (let ((fifo (wpandrvstate-hw-rx-fifo st)))
+         (if (null fifo)
+           (res/Ok (cons st nil))
+           (let* ((frame (car fifo))
+                  (rest (cdr fifo))
+                  (flen (len frame))
+                  (slots2 (del (wpandrvstate-rx-slots st) buf-id)))
+             (if (or (fx<= flen 0) (fx> flen (WPAN-DRV-MAX-PHY-BYTES)))
+               (let ((st2 (with-intake-update st slots2 rest
+                                              (fx+ (wpandrvstate-dropped-oversize st) 1))))
+                 (res/Ok (cons st2 nil)))
+               (let ((st2 (with-intake-update st slots2 rest (wpandrvstate-dropped-oversize st)))
+                     (comp (stamp-wpan-completion st frame)))
+                 (res/Ok (cons st2 comp))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Read-Only SPI / UART Bus Probe (!io, Zero TX Writes)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Verify the read-only HAL status register descriptor for the configured WPAN bus kind.
+  (def- probe-bus-ro-ok-p ((bus-kind i64)) -> bool
+    (cond
+      ((fx= bus-kind (WPAN-BUS-SPI))
+       (and (not (null (hspi/spi-reg-table (hspi/SPI-KIND-PL022))))
+            (ht/bus-op-valid-p (ht/MmioRd 0 (hspi/PL022-SR) 4 1))))
+      ((fx= bus-kind (WPAN-BUS-UART))
+       (and (not (null (huart/uart-reg-table (huart/UART-KIND-PL011) 4)))
+            (ht/bus-op-valid-p (ht/MmioRd 0 (huart/PL011-FR) 4 1))))
+      (t nil)))
+
+  ;; Perform a read-only SPI or UART status register probe (!io) with zero TX or MMIO write ops.
+  (def wpan-drv-probe-bus ((st WpanDrvState)) -> (res/Result bool str) !io
+    (cond
+      ((wpandrvstate-bus-revoked st)
+       (res/Err (sys/os-err "ERR_STATE" "cannot probe WPAN bus while RX slice is revoked")))
+      ((not (probe-bus-ro-ok-p (wpandrvstate-bus-kind st)))
+       (res/Err (sys/os-err "ERR_STATE" "read-only WPAN bus status probe failed")))
+      (t
+       (let ((out (hc/hal-ok (ht/DvInt (wpandrvstate-dom-id st)) 0)))
+         (if (hc/hal-outcome-valid-p out)
+           (res/Ok t)
+           (res/Err (sys/os-err "ERR_STATE" "invalid HAL probe outcome"))))))))

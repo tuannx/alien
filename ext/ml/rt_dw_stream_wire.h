@@ -1,29 +1,9 @@
 #ifndef ALIEN_ML_RT_DW_STREAM_WIRE_H
 #define ALIEN_ML_RT_DW_STREAM_WIRE_H
 
-/* Sources and wire decoding for rt_dw_stream.c. */
+/* Sources and wire framing for rt_dw_stream.c (frame/mem logic in rt_dw_stream_leaves.aln). */
 _Static_assert(sizeof(rt_dw_shard_hdr_t) == RT_DW_HEADER_BYTES &&
                offsetof(rt_dw_shard_hdr_t, offsets) == 64, "ALDW v1 layout");
-
-static uint64_t dw_le(const uint8_t *p, unsigned width) {
-    if (width == 4) return rt_device_le32(p);
-    return rt_device_le32(p) | ((uint64_t)rt_device_le32(p + 4) << 32);
-}
-
-static bool dw_little_endian(void) {
-    const uint32_t one = 1;
-    return *(const unsigned char *)&one == 1;
-}
-
-static int dw_frame_size(const uint8_t *p, size_t cap, size_t *n) {
-    if (dw_le(p, 4) != RT_DW_MAGIC || dw_le(p + 4, 4) != RT_DW_VERSION ||
-        dw_le(p + 8, 4) != RT_DW_HEADER_BYTES) return RT_DW_FORMAT;
-    uint64_t bytes = dw_le(p + 56, 8);
-    if (bytes < RT_DW_HEADER_BYTES) return RT_DW_FORMAT;
-    if (bytes > cap) return RT_DW_LIMIT;
-    *n = (size_t)bytes;
-    return RT_DW_OK;
-}
 
 typedef struct {
     int fd, kind;
@@ -32,6 +12,7 @@ typedef struct {
     size_t at, len;
 } DwSource;
 enum { DW_FILE, DW_FD, DW_SOCKET, DW_MEM };
+_Static_assert(DW_FILE == 0, "DW_FILE must match rt_dw_stream_leaves.aln");
 
 /* Poll a cancellation descriptor alongside the stream, including while
  * waiting for the last bytes of a partial frame. */
@@ -45,17 +26,16 @@ static int dw_read_exact(DwSource *s, int stop, uint8_t *p, size_t len, bool bou
         if (fds[0].revents) return RT_DW_STOPPED;
         if (fds[1].revents & POLLNVAL) return RT_DW_IO;
         if (s->kind != DW_FILE && !fds[1].revents) continue;
-        size_t want = len - done;
-        if (want > (size_t)SSIZE_MAX) want = (size_t)SSIZE_MAX;
+        uint64_t want = 0;
+        int wrc = dw_fs_read_want(s->kind, len, done, (uint64_t)s->pos, (uint64_t)s->end,
+                                  (uint64_t)SSIZE_MAX, boundary ? 1 : 0, &want);
+        if (wrc != RT_DW_OK) return wrc;
         ssize_t n;
         if (s->kind == DW_FILE) {
-            off_t left = s->end - s->pos;
-            if (!left) return boundary && !done ? RT_DW_EOF : RT_DW_FORMAT;
-            if ((uintmax_t)left < want) want = (size_t)left;
-            n = pread(s->fd, p + done, want, s->pos);
+            n = pread(s->fd, p + done, (size_t)want, s->pos);
             if (n == 0) return RT_DW_FORMAT; /* File was shortened. */
-        } else if (s->kind == DW_SOCKET) n = recv(s->fd, p + done, want, MSG_DONTWAIT);
-        else n = read(s->fd, p + done, want);
+        } else if (s->kind == DW_SOCKET) n = recv(s->fd, p + done, (size_t)want, MSG_DONTWAIT);
+        else n = read(s->fd, p + done, (size_t)want);
         if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
         if (n < 0) return RT_DW_IO;
         if (!n) return boundary && !done ? RT_DW_EOF : RT_DW_FORMAT;
@@ -68,24 +48,11 @@ static int dw_read_exact(DwSource *s, int stop, uint8_t *p, size_t len, bool bou
 static int dw_read_batch(void *ctx, uint8_t *scratch, size_t cap, int stop,
                          const uint8_t **frame, size_t *len) {
     DwSource *s = ctx;
-    if (s->kind == DW_MEM) {
-        if (s->at == s->len) return RT_DW_EOF;
-        size_t remaining = s->len - s->at;
-        if (remaining < RT_DW_HEADER_BYTES) return RT_DW_FORMAT;
-        const uint8_t *p = s->memory + s->at;
-        int rc = dw_frame_size(p, cap, len);
-        if (rc != RT_DW_OK) return rc;
-        if (*len > remaining) return RT_DW_FORMAT;
-        *frame = p;
-        s->at += *len;
-        return RT_DW_OK;
-    }
+    if (s->kind == DW_MEM) return dw_fs_mem_next(s->memory, s->len, &s->at, cap, frame, len);
     if (cap < RT_DW_HEADER_BYTES) return RT_DW_LIMIT;
     int rc = dw_read_exact(s, stop, scratch, RT_DW_HEADER_BYTES, true);
-    if (rc != RT_DW_OK) return rc;
-    rc = dw_frame_size(scratch, cap, len);
-    if (rc != RT_DW_OK) return rc;
-    rc = dw_read_exact(s, stop, scratch + RT_DW_HEADER_BYTES, *len - RT_DW_HEADER_BYTES, false);
+    if (rc == RT_DW_OK) rc = dw_fs_frame_size(scratch, cap, len);
+    if (rc == RT_DW_OK) rc = dw_read_exact(s, stop, scratch + RT_DW_HEADER_BYTES, *len - RT_DW_HEADER_BYTES, false);
     if (rc == RT_DW_OK) *frame = scratch;
     return rc;
 }
@@ -145,7 +112,7 @@ rt_dw_source_t rt_dw_source_fd_open(int fd) {
 }
 
 rt_dw_source_t rt_dw_source_mem_open(const void *buf, size_t len) {
-    if ((!buf && len) || len > (size_t)PTRDIFF_MAX) { errno = EINVAL; return (rt_dw_source_t){0}; }
+    if (!dw_fs_mem_open_ok(buf, len)) { errno = EINVAL; return (rt_dw_source_t){0}; }
     return dw_source_open((DwSource){.fd = -1, .kind = DW_MEM, .memory = buf, .len = len});
 }
 

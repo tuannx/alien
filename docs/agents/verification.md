@@ -18,7 +18,7 @@ Every Lean proof file must fit one of three provenance tiers (preferring Tier 1 
 
 ## 3. Reusable Checked Wire Codecs & Checked-Emitter Proof-Split Pattern
 
-- **Reuse All 42 Verified Checked Wire, Web, Auth, PKI, SSHv2, ELF64, PE32/PE32+, Mach-O, PCAP/PCAPNG, Media, Archive, Compression, Audio, Font & Database Codecs First:** Before authoring any network, wire, web, binary, auth, PKI, SSHv2, ELF64, PE32/PE32+, Mach-O, PCAP/PCAPNG, media, archive, compression, audio, font, or database parser/validator, reuse Alien's Lean-4.36.0-extracted checked codecs (and any newly landed `lib/*_checked.aln`), preferring allocation-free APIs such as `-into` where provided at untrusted boundaries:
+- **Reuse All 43 Verified Checked Wire, Network Packet, Web, Auth, PKI, SSHv2, ELF64, PE32/PE32+, Mach-O, PCAP/PCAPNG, Media, Archive, Compression, Audio, Font & Database Codecs First:** Before authoring any network, wire, web, binary, auth, PKI, SSHv2, ELF64, PE32/PE32+, Mach-O, PCAP/PCAPNG, media, archive, compression, audio, font, or database parser/validator, reuse Alien's Lean-4.36.0-extracted checked codecs (and any newly landed `lib/*_checked.aln`), preferring allocation-free APIs such as `-into` where provided at untrusted boundaries:
   - `lib/wasm_checked.aln` & `lib/hpack_checked.aln` (`make verify-wire-checked`, [`bench/verify/wire_checked/`](../../bench/verify/wire_checked/))
   - `lib/dns_checked.aln` (`make verify-dns-checked`, [`bench/verify/dns_checked/`](../../bench/verify/dns_checked/))
   - `lib/ws_checked.aln` (`make verify-ws-checked`, [`bench/verify/ws_checked/`](../../bench/verify/ws_checked/))
@@ -60,6 +60,7 @@ Every Lean proof file must fit one of three provenance tiers (preferring Tier 1 
   - `lib/ogg_checked.aln` (`make verify-ogg-checked`, [`bench/verify/ogg_checked/`](../../bench/verify/ogg_checked/))
   - `lib/mp4_checked.aln` (`make verify-mp4-checked`, [`bench/verify/mp4_checked/`](../../bench/verify/mp4_checked/))
   - `lib/pcap_checked.aln` (`make verify-pcap-checked`, [`bench/verify/pcap_checked/`](../../bench/verify/pcap_checked/))
+  - `lib/net_pkt_checked.aln` (`make verify-net-pkt-checked`, [`bench/verify/net_pkt_checked/`](../../bench/verify/net_pkt_checked/))
 - **Checked Codec Emitter & Proof-Split Pattern ([`lib/codec_emit.aln`](../../lib/codec_emit.aln), [`bench/verify/codec/`](../../bench/verify/codec/), `make verify-codec`):** Follow [`docs/designs/compiler/alien-vec-tails-alias-design.md`](../designs/compiler/alien-vec-tails-alias-design.md) when designing new verified wire or compression encoders. `bench/verify/codec/` proves the full LZ4 block round-trip and Zstd repeat-offset invariants over extracted `lib/codec_emit.aln`, while checked wire modules (`dns_checked`, `tls13_checked`, `ws_checked`) reuse its checked span helper (`codec_emit/check-lit-span`). Pair every new security-critical wire validator with mechanical `alien-lean` extraction (`@alien-proof: extracted`), exact error-code / round-trip theorems, and a real-production planted-fault mutant suite (`test-*-mutants.aln`).
 
 ## 4. Hardware Leaves, Translation Validation, Crypto CT & Trust Oracles

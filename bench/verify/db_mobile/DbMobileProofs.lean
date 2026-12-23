@@ -114,8 +114,7 @@ private theorem regver_le_trans {a b c : RegVer} (hab : a.le b) (hbc : b.le c) :
 private theorem regver_bottom_le (v : RegVer) : RegVer.bottom.le v := by
   cases v with | mk h r =>
   unfold RegVer.le RegVer.lt RegVer.bottom
-  simp only [RegVer.mk.injEq]
-  omega
+  simp only [RegVer.mk.injEq]; omega
 
 /-- Liveness state: `deleted` has rank 1 > `alive` rank 0 (section 9.5). -/
 inductive Liveness where
@@ -161,8 +160,7 @@ instance : DecidableRel OrdReg.lt := fun _ _ => by unfold OrdReg.lt; infer_insta
 instance : DecidableRel OrdReg.le := fun _ _ => by unfold OrdReg.le; infer_instance
 
 private theorem ordreg_lt_irrefl (a : OrdReg) : ¬ a.lt a := by
-  unfold OrdReg.lt
-  intro h
+  unfold OrdReg.lt; intro h
   rcases h with h1 | ⟨_, h2⟩
   · exact regver_lt_irrefl a.ver h1
   · omega
@@ -191,14 +189,12 @@ private theorem ordreg_trichotomy (a b : OrdReg) : a.lt b ∨ a = b ∨ b.lt a :
   cases b with | mk vb rb cb =>
   rcases regver_lt_trichotomy va vb with hlt | heq | hgt
   · exact Or.inl (Or.inl hlt)
-  · subst heq
-    by_cases hr : ra < rb
+  . subst heq; by_cases hr : ra < rb
     · exact Or.inl (Or.inr ⟨rfl, Or.inl hr⟩)
     · by_cases hr2 : rb < ra
       · exact Or.inr (Or.inr (Or.inr ⟨rfl, Or.inl hr2⟩))
       · have hreq : ra = rb := by omega
-        subst hreq
-        by_cases hc : ca < cb
+        subst hreq; by_cases hc : ca < cb
         · exact Or.inl (Or.inr ⟨rfl, Or.inr ⟨rfl, hc⟩⟩)
         · by_cases hc2 : cb < ca
           · exact Or.inr (Or.inr (Or.inr ⟨rfl, Or.inr ⟨rfl, hc2⟩⟩))
@@ -216,15 +212,13 @@ theorem p1_ordreg_join_lattice (a b c : OrdReg) :
     OrdReg.join (OrdReg.join a b) c = OrdReg.join a (OrdReg.join b c) ∧
     OrdReg.join a a = a := by
   refine ⟨?_, ?_, ?_⟩
-  · unfold OrdReg.join
-    rcases ordreg_trichotomy a b with hab | rfl | hba
+  . unfold OrdReg.join; rcases ordreg_trichotomy a b with hab | rfl | hba
     · have hnba : ¬ b.lt a := fun h => ordreg_lt_irrefl a (ordreg_lt_trans hab h)
       simp [hab, hnba]
     · simp [ordreg_lt_irrefl]
     · have hnab : ¬ a.lt b := fun h => ordreg_lt_irrefl a (ordreg_lt_trans h hba)
       simp [hba, hnab]
-  · unfold OrdReg.join
-    by_cases hab : a.lt b <;> by_cases hbc : b.lt c <;> by_cases hac : a.lt c
+  . unfold OrdReg.join; by_cases hab : a.lt b <;> by_cases hbc : b.lt c <;> by_cases hac : a.lt c
     · simp [hab, hbc, hac]
     · exact False.elim (hac (ordreg_lt_trans hab hbc))
     · simp [hab, hbc]
@@ -249,8 +243,7 @@ private theorem ordreg_join_idem (a : OrdReg) : OrdReg.join a a = a :=
   (p1_ordreg_join_lattice a a a).2.2
 
 private theorem ordreg_join_ge_left (a b : OrdReg) : a.le (OrdReg.join a b) := by
-  unfold OrdReg.join OrdReg.le
-  by_cases h : a.lt b <;> simp [h]
+  unfold OrdReg.join OrdReg.le; by_cases h : a.lt b <;> simp [h]
 
 private theorem ordreg_join_ge_right (a b : OrdReg) : b.le (OrdReg.join a b) := by
   rw [ordreg_join_comm]; exact ordreg_join_ge_left b a
@@ -272,13 +265,10 @@ private theorem livereg_toOrd_inj {a b : LiveReg} (h : a.toOrd = b.toOrd) : a = 
   unfold LiveReg.toOrd at h
   have hv : va = vb := by injection h
   have hr : sa.rank = sb.rank := by injection h
-  subst hv
-  cases sa <;> cases sb <;> simp [Liveness.rank] at hr <;> rfl
+  subst hv; cases sa <;> cases sb <;> simp [Liveness.rank] at hr <;> rfl
 
-private theorem livereg_join_toOrd (a b : LiveReg) :
-    (LiveReg.join a b).toOrd = OrdReg.join a.toOrd b.toOrd := by
-  unfold LiveReg.join OrdReg.join
-  by_cases h : a.toOrd.lt b.toOrd <;> simp [h]
+private theorem livereg_join_toOrd (a b : LiveReg) : (LiveReg.join a b).toOrd = OrdReg.join a.toOrd b.toOrd := by
+  unfold LiveReg.join OrdReg.join; by_cases h : a.toOrd.lt b.toOrd <;> simp [h]
 
 /-- Concrete cell register with ERASED-dominant join. -/
 structure CellReg where
@@ -301,15 +291,12 @@ private theorem cellreg_toOrd_inj {a b : CellReg} (h : a.toOrd = b.toOrd) : a = 
   have hv : va = vb := by injection h
   have hr : xa.rank = xb.rank := by injection h
   have hc : xa.code = xb.code := by injection h
-  subst hv
-  cases xa <;> cases xb <;> simp [CellVal.rank, CellVal.code] at hr hc
+  subst hv; cases xa <;> cases xb <;> simp [CellVal.rank, CellVal.code] at hr hc
   · subst hc; rfl
   · rfl
 
-private theorem cellreg_join_toOrd (a b : CellReg) :
-    (CellReg.join a b).toOrd = OrdReg.join a.toOrd b.toOrd := by
-  unfold CellReg.join OrdReg.join
-  by_cases h : a.toOrd.lt b.toOrd <;> simp [h]
+private theorem cellreg_join_toOrd (a b : CellReg) : (CellReg.join a b).toOrd = OrdReg.join a.toOrd b.toOrd := by
+  unfold CellReg.join OrdReg.join; by_cases h : a.toOrd.lt b.toOrd <;> simp [h]
 
 /-- Column schema specifying nullability and domain validity predicate (section 6.9 / 9.9). -/
 structure ColSchema where
@@ -355,8 +342,7 @@ theorem p1_cellrow_join_lattice (a b c : CellRow) :
       LiveReg.join x y = LiveReg.join y x ∧
       LiveReg.join (LiveReg.join x y) z = LiveReg.join x (LiveReg.join y z) ∧
       LiveReg.join x x = x := by
-    intro x y z
-    refine ⟨?_, ?_, ?_⟩
+    intro x y z; refine .intro ?_ (.intro ?_ ?_)
     · apply livereg_toOrd_inj; simp [livereg_join_toOrd, ordreg_join_comm]
     · apply livereg_toOrd_inj; simp [livereg_join_toOrd, ordreg_join_assoc]
     · apply livereg_toOrd_inj; simp [livereg_join_toOrd, ordreg_join_idem]
@@ -364,8 +350,7 @@ theorem p1_cellrow_join_lattice (a b c : CellRow) :
       CellReg.join x y = CellReg.join y x ∧
       CellReg.join (CellReg.join x y) z = CellReg.join x (CellReg.join y z) ∧
       CellReg.join x x = x := by
-    intro x y z
-    refine ⟨?_, ?_, ?_⟩
+    intro x y z; refine .intro ?_ (.intro ?_ ?_)
     · apply cellreg_toOrd_inj; simp [cellreg_join_toOrd, ordreg_join_comm]
     · apply cellreg_toOrd_inj; simp [cellreg_join_toOrd, ordreg_join_assoc]
     · apply cellreg_toOrd_inj; simp [cellreg_join_toOrd, ordreg_join_idem]
@@ -416,18 +401,13 @@ theorem p1_cellrow_valid_preserved {sch : Nat → ColSchema} {r1 r2 : CellRow}
     rw [livereg_join_toOrd]; exact ordreg_join_ge_right _ _
   constructor
   · -- Liveness version remains strictly above bottom
-    dsimp only [CellRow.join]
-    rcases extract_live_ver hlv1 with hlt | heq
+    dsimp only [CellRow.join]; rcases extract_live_ver hlv1 with hlt | heq
     · exact regver_lt_trans hv1.1 hlt
     · rw [← heq]; exact hv1.1
-  · intro j
-    have ⟨hdom1, her1, hnn1⟩ := hv1.2 j
-    have ⟨hdom2, her2, hnn2⟩ := hv2.2 j
-    refine ⟨?_, ?_, ?_⟩
+  . intro j; have (.intro hdom1 (.intro her1 hnn1)) := hv1.2 j; have (.intro hdom2 (.intro her2 hnn2)) := hv2.2 j
+    refine .intro ?_ (.intro ?_ ?_)
     · -- 1. Domain validity preserved
-      intro v hne hval
-      dsimp only [CellRow.join] at hne hval
-      unfold CellReg.join at hne hval
+      intro v hne hval; dsimp only [CellRow.join] at hne hval; unfold CellReg.join at hne hval
       by_cases hlt : (r1.cols j).toOrd.lt (r2.cols j).toOrd
       · simp [hlt] at hne hval; exact hdom2 v hne hval
       · simp [hlt] at hne hval; exact hdom1 v hne hval
@@ -444,21 +424,15 @@ theorem p1_cellrow_valid_preserved {sch : Nat → ColSchema} {r1 r2 : CellRow}
           match (LiveReg.join r1.live r2.live).state with
           | .alive => (rx.cols j).ver.lt (LiveReg.join r1.live r2.live).ver
           | .deleted => (rx.cols j).ver.le (LiveReg.join r1.live r2.live).ver := by
-        intro rx hrx hxe hle_lv
-        have hcx := hrx hxe
-        cases hst_j : (LiveReg.join r1.live r2.live).state
+        intro rx hrx hxe hle_lv; have hcx := hrx hxe; cases hst_j : (LiveReg.join r1.live r2.live).state
         · cases hst_x : rx.live.state
-          · rw [hst_x] at hcx
-            rcases extract_live_ver hle_lv with hlt | heq
+          . rw [hst_x] at hcx; rcases extract_live_ver hle_lv with hlt | heq
             · exact regver_lt_trans hcx hlt
             · rw [← heq]; exact hcx
-          · rw [hst_x] at hcx
-            have hlt := extract_del_beats_alive hle_lv hst_x hst_j
-            rcases hcx with hc1 | hc2
+          . rw [hst_x] at hcx; have hlt := extract_del_beats_alive hle_lv hst_x hst_j; rcases hcx with hc1 | hc2
             · exact regver_lt_trans hc1 hlt
             · rw [hc2]; exact hlt
-        · have hvl := extract_live_ver hle_lv
-          cases hst_x : rx.live.state
+        . have hvl := extract_live_ver hle_lv; cases hst_x : rx.live.state
           · rw [hst_x] at hcx; exact regver_le_trans (Or.inl hcx) hvl
           · rw [hst_x] at hcx; exact regver_le_trans hcx hvl
       unfold CellReg.join at her ⊢
@@ -521,24 +495,18 @@ theorem p1_local_ops_and_migration_valid {sch : Nat → ColSchema} {v : RegVer}
   refine ⟨?_, ?_, ?_, ?_, ?_⟩
   · constructor
     · exact hv
-    · intro j
-      refine ⟨?_, ?_, ?_⟩
+    . intro j; refine .intro ?_ (.intro ?_ ?_)
       · intro x _ hx; injection hx with heq; subst heq; exact hvals j
       · intro her; cases her
       · intro _ _; exact Or.inr rfl
   · constructor
     · exact hrow.1
-    · intro j
-      by_cases hj : j = updCol
-      · subst hj
-        refine ⟨?_, ?_, ?_⟩
-        · intro x _ hx
-          simp only [cellLocalUpdate, ite_true] at hx
-          injection hx with heq; subst heq; exact hupd
+    . intro j; by_cases hj : j = updCol
+      . subst hj; refine .intro ?_ (.intro ?_ ?_)
+        . intro x _ hx; simp only [cellLocalUpdate, ite_true] at hx; injection hx with heq; subst heq; exact hupd
         · intro her; simp only [cellLocalUpdate, ite_true] at her; cases her
         · intro _ _; simp only [cellLocalUpdate, ite_true]; exact hupdVer
-      · have ⟨hd, he, hn⟩ := hrow.2 j
-        refine ⟨?_, ?_, ?_⟩
+      . have (.intro hd (.intro he hn)) := hrow.2 j; refine .intro ?_ (.intro ?_ ?_)
         · intro x hne hval
           simp only [cellLocalUpdate, hj, ite_false] at hne hval ⊢
           exact hd x hne hval
@@ -550,22 +518,18 @@ theorem p1_local_ops_and_migration_valid {sch : Nat → ColSchema} {v : RegVer}
           exact hn hal hnn
   · constructor
     · exact hv
-    · intro j
-      refine ⟨?_, ?_, ?_⟩
+    . intro j; refine .intro ?_ (.intro ?_ ?_)
       · intro _ _ hx; cases hx
       · intro _; exact Or.inr rfl
       · intro halive; cases halive
   · constructor
     · exact hrow.1
-    · intro j
-      by_cases hj : j = newCol
-      · subst hj
-        refine ⟨?_, ?_, ?_⟩
+    . intro j; by_cases hj : j = newCol
+      . subst hj; refine .intro ?_ (.intro ?_ ?_)
         · intro _ hne; simp [migrateRowAddCol, CellReg.absent] at hne
         · intro her; simp [migrateRowAddCol, CellReg.absent] at her
         · intro _ hnn; simp [migrateAddNullableCol] at hnn
-      · have ⟨hd, he, hn⟩ := hrow.2 j
-        refine ⟨?_, ?_, ?_⟩
+      . have (.intro hd (.intro he hn)) := hrow.2 j; refine .intro ?_ (.intro ?_ ?_)
         · intro x hne hval
           simp only [migrateAddNullableCol, migrateRowAddCol, hj, ite_false] at hne hval ⊢
           exact hd x hne hval
@@ -575,12 +539,9 @@ theorem p1_local_ops_and_migration_valid {sch : Nat → ColSchema} {v : RegVer}
         · intro hal hnn
           simp only [migrateAddNullableCol, migrateRowAddCol, hj, ite_false] at hnn ⊢
           exact hn hal hnn
-  · unfold readVisibleCol migrateRowAddCol CellReg.absent
-    simp only [ite_true]
+  . unfold readVisibleCol migrateRowAddCol CellReg.absent; simp only [ite_true]
     have hnot : ¬ row.live.ver.le RegVer.bottom := by
-      intro hle
-      have hpos := hrow.1
-      rcases hle with hlt | heq
+      intro hle; have hpos := hrow.1; rcases hle with hlt | heq
       · exact regver_lt_irrefl _ (regver_lt_trans hpos hlt)
       · rw [heq] at hpos; exact regver_lt_irrefl _ hpos
     simp [hnot]
@@ -595,29 +556,21 @@ theorem p1_visible_row_reads_validated_or_nullable_null {sch : Nat → ColSchema
     | some (.user v) => (sch j).validVal v
     | some .erased => False
     | none => (sch j).nullable = true := by
-  have hvj := p1_cellrow_valid_preserved hv1 hv2
-  have ⟨hdom, her, hnn⟩ := hvj.2 j
-  unfold readVisibleCol
+  have hvj := p1_cellrow_valid_preserved hv1 hv2; have (.intro hdom (.intro her hnn)) := hvj.2 j; unfold readVisibleCol
   by_cases hle : (CellRow.join r1 r2).live.ver.le ((CellRow.join r1 r2).cols j).ver
   · simp only [hle, ite_true]
     cases hval : ((CellRow.join r1 r2).cols j).val with
     | user v =>
       have hne : ((CellRow.join r1 r2).cols j).ver ≠ RegVer.bottom := by
-        intro heq
-        rw [heq] at hle
-        have hpos := hvj.1
-        rcases hle with hlt | heq2
+        intro heq; rw [heq] at hle; have hpos := hvj.1; rcases hle with hlt | heq2
         · exact regver_lt_irrefl _ (regver_lt_trans hpos hlt)
         · rw [heq2] at hpos; exact regver_lt_irrefl _ hpos
       exact hdom v hne hval
     | erased =>
-      have hlt := her hval
-      rw [halive] at hlt
-      rcases hle with h1 | h2
+      have hlt := her hval; rw [halive] at hlt; rcases hle with h1 | h2
       · exact regver_lt_irrefl _ (regver_lt_trans hlt h1)
       · rw [h2] at hlt; exact regver_lt_irrefl _ hlt
-  · simp only [hle, ite_false]
-    cases hnb : (sch j).nullable
+  . simp only [hle, ite_false]; cases hnb : (sch j).nullable
     · exact False.elim (hle (hnn halive hnb))
     · rfl
 
@@ -629,22 +582,16 @@ def optNatLt : Option Nat → Option Nat → Bool
   | some a, some b => decide (a < b)
 
 private theorem optNatLt_irrefl (x : Option Nat) : optNatLt x x = false := by
-  cases x with
-  | none => rfl
-  | some a => simp [optNatLt]
+  cases x with | none => rfl | some a => simp [optNatLt]
 
 private theorem optNatLt_trans {x y z : Option Nat}
     (hxy : optNatLt x y = true) (hyz : optNatLt y z = true) : optNatLt x z = true := by
   cases x <;> cases y <;> cases z <;> simp [optNatLt] at hxy hyz ⊢
   omega
 
-private theorem optNatLt_trichotomy (x y : Option Nat) :
-    optNatLt x y = true ∨ x = y ∨ optNatLt y x = true := by
+private theorem optNatLt_trichotomy (x y : Option Nat) : optNatLt x y = true \/ x = y \/ optNatLt y x = true := by
   cases x with
-  | none =>
-    cases y with
-    | none => exact Or.inr (Or.inl rfl)
-    | some _ => exact Or.inl rfl
+  | none => cases y with | none => exact Or.inr (Or.inl rfl) | some _ => exact Or.inl rfl
   | some a =>
     cases y with
     | none => exact Or.inr (Or.inr rfl)
@@ -670,9 +617,7 @@ def valsLt : List (Option Nat) → List (Option Nat) → Bool
     else false
 
 private theorem valsLt_irrefl (xs : List (Option Nat)) : valsLt xs xs = false := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih => simp [valsLt, optNatLt_irrefl, ih]
+  induction xs with | nil => rfl | cons x xs ih => simp [valsLt, optNatLt_irrefl, ih]
 
 private theorem valsLt_trans {xs ys zs : List (Option Nat)}
     (hxy : valsLt xs ys = true) (hyz : valsLt ys zs = true) : valsLt xs zs = true := by
@@ -680,10 +625,7 @@ private theorem valsLt_trans {xs ys zs : List (Option Nat)}
   | nil =>
     cases ys with
     | nil => cases hxy
-    | cons _ _ =>
-      cases zs with
-      | nil => cases hyz
-      | cons _ _ => rfl
+    | cons _ _ => cases zs with | nil => cases hyz | cons _ _ => rfl
   | cons x xs ih =>
     cases ys with
     | nil => cases hxy
@@ -693,10 +635,8 @@ private theorem valsLt_trans {xs ys zs : List (Option Nat)}
       | cons z zs =>
         unfold valsLt at hxy hyz ⊢
         cases h1 : optNatLt x y
-        · simp only [h1, Bool.false_eq_true, ite_false] at hxy
-          split at hxy
-          · rename_i hxeq; subst hxeq
-            cases h2 : optNatLt x z
+        . simp only [h1, Bool.false_eq_true, ite_false] at hxy; split at hxy
+          . rename_i hxeq; subst hxeq; cases h2 : optNatLt x z
             · simp only [h2, Bool.false_eq_true, ite_false] at hyz ⊢
               split at hyz
               · rename_i hzeq; subst hzeq; simp only [ite_true]; exact ih hxy hyz
@@ -704,8 +644,7 @@ private theorem valsLt_trans {xs ys zs : List (Option Nat)}
             · simp
           · cases hxy
         · cases h2 : optNatLt y z
-          · simp only [h2, Bool.false_eq_true, ite_false] at hyz
-            split at hyz
+          . simp only [h2, Bool.false_eq_true, ite_false] at hyz; split at hyz
             · rename_i hyeq; subst hyeq; simp [h1]
             · cases hyz
           · simp [optNatLt_trans h1 h2]
@@ -713,18 +652,14 @@ private theorem valsLt_trans {xs ys zs : List (Option Nat)}
 private theorem valsLt_trichotomy (xs ys : List (Option Nat)) :
     valsLt xs ys = true ∨ xs = ys ∨ valsLt ys xs = true := by
   induction xs generalizing ys with
-  | nil =>
-    cases ys with
-    | nil => exact Or.inr (Or.inl rfl)
-    | cons _ _ => exact Or.inl rfl
+  | nil => cases ys with | nil => exact Or.inr (Or.inl rfl) | cons _ _ => exact Or.inl rfl
   | cons x xs ih =>
     cases ys with
     | nil => exact Or.inr (Or.inr rfl)
     | cons y ys =>
       rcases optNatLt_trichotomy x y with hlt | heq | hgt
       · exact Or.inl (by simp [valsLt, hlt])
-      · subst heq
-        rcases ih ys with h1 | h2 | h3
+      . subst heq; rcases ih ys with h1 | h2 | h3
         · exact Or.inl (by simp [valsLt, optNatLt_irrefl, h1])
         · subst h2; exact Or.inr (Or.inl rfl)
         · exact Or.inr (Or.inr (by simp [valsLt, optNatLt_irrefl, h3]))
@@ -791,8 +726,7 @@ private theorem rowgran_trichotomy (a b : RowGranRow) : a.lt b ∨ a = b ∨ b.l
       | inl hreq =>
         rcases valsLt_trichotomy a.vals b.vals with hl1 | hleq | hl2
         · exact Or.inl (Or.inr (Or.inr ⟨hveq, hreq, hl1⟩))
-        · cases a; cases b; dsimp only at hveq hreq hleq
-          have hs := liveness_rank_inj hreq
+        . cases a; cases b; dsimp only at hveq hreq hleq; have hs := liveness_rank_inj hreq
           subst hveq; subst hs; subst hleq; exact Or.inr (Or.inl rfl)
         · exact Or.inr (Or.inr (Or.inr (Or.inr ⟨hveq.symm, hreq.symm, hl2⟩)))
       | inr hr2 => exact Or.inr (Or.inr (Or.inr (Or.inl ⟨hveq.symm, hr2⟩)))
@@ -835,18 +769,15 @@ theorem p1_rowgran_join_valid_and_visible {sch : Nat → ColSchema} (a b c : Row
       | some v => (sch j).validVal v
       | none => (sch j).nullable = true) := by
   have hval_j : RowGranValid sch (RowGranRow.join a b) := by
-    unfold RowGranRow.join
-    by_cases h : a.lt b <;> simp [h, hva, hvb]
+    unfold RowGranRow.join; by_cases h : a.lt b <;> simp [h, hva, hvb]
   refine ⟨?_, ?_, ?_, hval_j, ?_⟩
-  · unfold RowGranRow.join
-    rcases rowgran_trichotomy a b with h1 | heq | h2
+  . unfold RowGranRow.join; rcases rowgran_trichotomy a b with h1 | heq | h2
     · have hnot : ¬ b.lt a := fun hba => rowgran_lt_irrefl a (rowgran_lt_trans h1 hba)
       simp [h1, hnot]
     · subst heq; simp [rowgran_lt_irrefl]
     · have hnot : ¬ a.lt b := fun hab => rowgran_lt_irrefl b (rowgran_lt_trans h2 hab)
       simp [h2, hnot]
-  · unfold RowGranRow.join
-    by_cases hab : a.lt b <;> by_cases hbc : b.lt c
+  . unfold RowGranRow.join; by_cases hab : a.lt b <;> by_cases hbc : b.lt c
     · have hac := rowgran_lt_trans hab hbc; simp [hab, hbc, hac]
     · by_cases hac : a.lt c
       · simp [hab, hbc]
@@ -855,8 +786,7 @@ theorem p1_rowgran_join_valid_and_visible {sch : Nat → ColSchema} (a b c : Row
       · simp [hab, hbc, hac]
       · simp [hab, hbc, hac]
     · have hnot : ¬ a.lt c := by
-        intro hac
-        rcases rowgran_trichotomy b a with hba | rfl | hab2
+        intro hac; rcases rowgran_trichotomy b a with hba | rfl | hab2
         · rcases rowgran_trichotomy c b with hcb | rfl | hbc2
           · exact rowgran_lt_irrefl a (rowgran_lt_trans hac (rowgran_lt_trans hcb hba))
           · exact rowgran_lt_irrefl a (rowgran_lt_trans hac hba)
@@ -865,20 +795,14 @@ theorem p1_rowgran_join_valid_and_visible {sch : Nat → ColSchema} (a b c : Row
         · exact hab hab2
       simp [hab, hbc, hnot]
   · unfold RowGranRow.join; simp [rowgran_lt_irrefl]
-  · intro hal j
-    have ⟨hdom, hnull⟩ := hval_j hal
+  . intro hal j; have (.intro hdom hnull) := hval_j hal
     cases hr : rowGranReadCol (RowGranRow.join a b) j with
     | none => exact hnull j hr
     | some v =>
       unfold rowGranReadCol at hr
       cases hv : (RowGranRow.join a b).vals[j]? with
       | none => simp [hv] at hr
-      | some o =>
-        cases o with
-        | none => simp [hv] at hr
-        | some w =>
-          simp [hv] at hr; subst hr
-          exact hdom j w hv
+      | some o => cases o with | none => simp [hv] at hr | some w => simp [hv] at hr; subst hr; exact hdom j w hv
 
 /-- Multi-table replicated database state covering BOTH cell-granularity and row-granularity tables. -/
 structure DbState where
@@ -926,53 +850,42 @@ theorem p2_merge_msg_monotone (schCell schRow : Nat → Nat → ColSchema)
     (DbStateValid schCell schRow st → SyncMsgValid schCell schRow msg →
       DbStateValid schCell schRow (mergeSyncMsg st msg)) := by
   induction msg generalizing st with
-  | nil =>
-    exact ⟨ordreg_le_refl _, ordreg_le_refl _, rowgran_le_refl _, fun h _ => h⟩
+  | nil => exact .intro (ordreg_le_refl _) (.intro (ordreg_le_refl _) (.intro (rowgran_le_refl _) (fun h _ => h)))
   | cons it rest ih =>
     dsimp only [mergeSyncMsg]
     have hstep_l : (st.cells tid pk).live.toOrd.le ((mergeItemIntoDb st it).cells tid pk).live.toOrd := by
       cases it with
       | cell t0 k0 r0 =>
-        unfold mergeItemIntoDb; dsimp only
-        by_cases h : tid = t0 ∧ pk = k0
-        · simp only [h, and_self, ite_true, CellRow.join]
-          rw [livereg_join_toOrd]; exact ordreg_join_ge_left _ _
+        unfold mergeItemIntoDb; dsimp only; by_cases h : tid = t0 /\ pk = k0
+        . simp only [h, and_self, ite_true, CellRow.join]; rw [livereg_join_toOrd]; exact ordreg_join_ge_left _ _
         · simp only [h, ite_false]; exact ordreg_le_refl _
       | rowGran _ _ _ => exact ordreg_le_refl _
     have hstep_c : ((st.cells tid pk).cols j).toOrd.le (((mergeItemIntoDb st it).cells tid pk).cols j).toOrd := by
       cases it with
       | cell t0 k0 r0 =>
-        unfold mergeItemIntoDb; dsimp only
-        by_cases h : tid = t0 ∧ pk = k0
-        · simp only [h, and_self, ite_true, CellRow.join]
-          rw [cellreg_join_toOrd]; exact ordreg_join_ge_left _ _
+        unfold mergeItemIntoDb; dsimp only; by_cases h : tid = t0 /\ pk = k0
+        . simp only [h, and_self, ite_true, CellRow.join]; rw [cellreg_join_toOrd]; exact ordreg_join_ge_left _ _
         · simp only [h, ite_false]; exact ordreg_le_refl _
       | rowGran _ _ _ => exact ordreg_le_refl _
     have hstep_r : (st.rows tid pk).le ((mergeItemIntoDb st it).rows tid pk) := by
       cases it with
       | cell _ _ _ => exact rowgran_le_refl _
       | rowGran t0 k0 r0 =>
-        unfold mergeItemIntoDb; dsimp only
-        by_cases h : tid = t0 ∧ pk = k0
+        unfold mergeItemIntoDb; dsimp only; by_cases h : tid = t0 /\ pk = k0
         · simp only [h, and_self, ite_true]; exact rowgran_join_ge_left _ _
         · simp only [h, ite_false]; exact rowgran_le_refl _
     have ⟨hl, hc, hr, hv⟩ := ih (mergeItemIntoDb st it)
     refine ⟨ordreg_le_trans hstep_l hl, ordreg_le_trans hstep_c hc, rowgran_le_trans hstep_r hr, ?_⟩
-    intro hst hmv
-    apply hv
+    intro hst hmv; apply hv
     · have hit := hmv it (List.Mem.head _)
       cases it with
       | cell t0 k0 r0 =>
-        refine ⟨fun t k => ?_, hst.2⟩
-        unfold mergeItemIntoDb; dsimp only
-        by_cases h : t = t0 ∧ k = k0
+        refine .intro (fun t k => ?_) hst.2; unfold mergeItemIntoDb; dsimp only; by_cases h : t = t0 /\ k = k0
         · rcases h with ⟨rfl, rfl⟩; simp only [and_self, ite_true]
           exact p1_cellrow_valid_preserved (hst.1 t k) hit
         · simp only [h, ite_false]; exact hst.1 t k
       | rowGran t0 k0 r0 =>
-        refine ⟨hst.1, fun t k => ?_⟩
-        unfold mergeItemIntoDb; dsimp only
-        by_cases h : t = t0 ∧ k = k0
+        refine .intro hst.1 (fun t k => ?_); unfold mergeItemIntoDb; dsimp only; by_cases h : t = t0 /\ k = k0
         · rcases h with ⟨rfl, rfl⟩; simp only [and_self, ite_true]
           exact (p1_rowgran_join_valid_and_visible (st.rows t k) r0 r0 (hst.2 t k) hit).2.2.2.1
         · simp only [h, ite_false]; exact hst.2 t k
@@ -1007,14 +920,12 @@ def childNibble (mk d : Nat) : Nat :=
 def RadixPrefix.contains (p : RadixPrefix) (mk : Nat) : Prop :=
   keyPrefixAt mk p.depth = p
 
-private theorem pow2_nibble_step {d : Nat} (hd : d < 16) :
-    2 ^ ((16 - d) * 4) = 2 ^ ((15 - d) * 4) * 16 := by
+private theorem pow2_nibble_step {d : Nat} (hd : d < 16) : 2 ^ ((16 - d) * 4) = 2 ^ ((15 - d) * 4) * 16 := by
   have heq : (16 - d) * 4 = (15 - d) * 4 + 4 := by omega
   rw [heq, Nat.pow_add]
 
-private theorem child_contains_of_parent {p : RadixPrefix} {mk : Nat}
-    (hd : p.depth < 16) (hc : p.contains mk) :
-    (p.child (childNibble mk p.depth)).contains mk ∧ childNibble mk p.depth < 16 := by
+private theorem child_contains_of_parent {p : RadixPrefix} {mk : Nat} (hd : p.depth < 16) (hc : p.contains mk) :
+    (p.child (childNibble mk p.depth)).contains mk /\ childNibble mk p.depth < 16 := by
   unfold RadixPrefix.contains keyPrefixAt RadixPrefix.child childNibble at *
   have hbits : mk / 2 ^ ((16 - p.depth) * 4) = p.bits := congrArg RadixPrefix.bits hc
   have hsub : 16 - (p.depth + 1) = 15 - p.depth := by omega
@@ -1026,8 +937,7 @@ private theorem child_contains_of_parent {p : RadixPrefix} {mk : Nat}
       omega
     have hq : mk / 2 ^ ((15 - p.depth) * 4) / 16 = mk / 2 ^ ((16 - p.depth) * 4) := by
       rw [Nat.div_div_eq_div_mul, ← pow2_nibble_step hd]
-    rw [hq, hbits] at hdiv
-    exact congrArg (RadixPrefix.mk (p.depth + 1)) hdiv
+    rw [hq, hbits] at hdiv; exact congrArg (RadixPrefix.mk (p.depth + 1)) hdiv
   · exact Nat.mod_lt _ (by decide)
 
 private theorem root_contains_all {mk : Nat} (hk : mk < 2 ^ 61) : RadixPrefix.root.contains mk := by
@@ -1043,24 +953,18 @@ def RadixPrefix.isPrefixOf (a b : RadixPrefix) : Prop :=
   a.depth ≤ b.depth ∧ b.bits / (16 ^ (b.depth - a.depth)) = a.bits
 
 private theorem isPrefixOf_refl (a : RadixPrefix) : a.isPrefixOf a := by
-  unfold RadixPrefix.isPrefixOf
-  simp
+  unfold RadixPrefix.isPrefixOf; simp
 
 private theorem isPrefixOf_trans {a b c : RadixPrefix}
     (hab : a.isPrefixOf b) (hbc : b.isPrefixOf c) : a.isPrefixOf c := by
-  have h1 := hab.1; have h2 := hbc.1
-  refine ⟨Nat.le_trans h1 h2, ?_⟩
+  have h1 := hab.1; have h2 := hbc.1; refine .intro (Nat.le_trans h1 h2) ?_
   have hsub : c.depth - a.depth = (c.depth - b.depth) + (b.depth - a.depth) := by omega
   rw [hsub, Nat.pow_add, ← Nat.div_div_eq_div_mul, hbc.2, hab.2]
 
-private theorem isPrefixOf_child (p : RadixPrefix) {nib : Nat} (hn : nib < 16) :
-    p.isPrefixOf (p.child nib) := by
-  unfold RadixPrefix.isPrefixOf RadixPrefix.child
-  dsimp only
-  refine ⟨by omega, ?_⟩
+private theorem isPrefixOf_child (p : RadixPrefix) {nib : Nat} (hn : nib < 16) : p.isPrefixOf (p.child nib) := by
+  unfold RadixPrefix.isPrefixOf RadixPrefix.child; dsimp only; refine .intro (by omega) ?_
   have hsub : p.depth + 1 - p.depth = 1 := by omega
-  rw [hsub, Nat.pow_one]
-  omega
+  rw [hsub, Nat.pow_one]; omega
 
 private theorem child_eq_of_isPrefixOf_same_depth {a b : RadixPrefix}
     (hpref : a.isPrefixOf b) (hd : a.depth = b.depth) : a = b := by
@@ -1068,37 +972,23 @@ private theorem child_eq_of_isPrefixOf_same_depth {a b : RadixPrefix}
   | mk da ba =>
     cases b with
     | mk db bb =>
-      dsimp only at hd
-      subst hd
-      have hb : bb = ba := by
-        have h := hpref.2
-        simp at h
-        exact h
+      dsimp only at hd; subst hd; have hb : bb = ba := by have h := hpref.2; simp at h; exact h
       rw [hb]
 
 private theorem child_not_isPrefixOf_child {p : RadixPrefix} {n1 n2 : Nat}
     (_h1 : n1 < 16) (_h2 : n2 < 16) (hne : n1 ≠ n2) :
     ¬ (p.child n1).isPrefixOf (p.child n2) := by
-  intro hpref
-  have heq := child_eq_of_isPrefixOf_same_depth hpref rfl
-  unfold RadixPrefix.child at heq
-  injection heq with _ hbits
-  omega
+  intro hpref; have heq := child_eq_of_isPrefixOf_same_depth hpref rfl; unfold RadixPrefix.child at heq
+  injection heq with _ hbits; omega
 
 private theorem isPrefixOf_parent_of_isPrefixOf_child {a p : RadixPrefix} {nib : Nat}
-    (hn : nib < 16) (hpref : a.isPrefixOf (p.child nib)) :
-    a.isPrefixOf p ∨ a = p.child nib := by
+    (hn : nib < 16) (hpref : a.isPrefixOf (p.child nib)) : a.isPrefixOf p \/ a = p.child nib := by
   by_cases hle : a.depth ≤ p.depth
-  · left
-    refine ⟨hle, ?_⟩
-    have hsub : p.depth + 1 - a.depth = 1 + (p.depth - a.depth) := by omega
-    have h := hpref.2
-    unfold RadixPrefix.child at h
-    dsimp only at h
-    rw [hsub, Nat.pow_add, Nat.pow_one, ← Nat.div_div_eq_div_mul] at h
+  . left; refine .intro hle ?_; have hsub : p.depth + 1 - a.depth = 1 + (p.depth - a.depth) := by omega
+    have h := hpref.2; unfold RadixPrefix.child at h; dsimp only at h
+    rw [hsub, Nat.pow_add, Nat.pow_one, <- Nat.div_div_eq_div_mul] at h
     have hdiv : (p.bits * 16 + nib) / 16 = p.bits := by omega
-    rw [hdiv] at h
-    exact h
+    rw [hdiv] at h; exact h
   · right
     have hd : a.depth = (p.child nib).depth := by
       unfold RadixPrefix.child at hpref ⊢
@@ -1121,11 +1011,8 @@ private theorem nodup_subset_length_le {α : Type} [DecidableEq α] :
       exact (List.mem_erase_of_ne hne).mpr (hsub z (List.Mem.tail _ hz))
     have hrec := nodup_subset_length_le hnd_xs hsub_erase
     have herase_len : (ys.erase x).length + 1 = ys.length := by
-      rw [List.length_erase_of_mem hx_in]
-      have hpos : 0 < ys.length := List.length_pos_of_mem hx_in
-      omega
-    simp only [List.length_cons]
-    omega
+      rw [List.length_erase_of_mem hx_in]; have hpos : 0 < ys.length := List.length_pos_of_mem hx_in; omega
+    simp only [List.length_cons]; omega
 
 /-- All 17 ancestor prefixes of key `mk` at depths `0, 1, ..., 16`. -/
 def keyAncestors (mk : Nat) : List RadixPrefix :=
@@ -1138,8 +1025,7 @@ def diffAncestors : List Nat → List RadixPrefix
 
 private theorem mem_keyAncestors {mk d : Nat} (hd : d ≤ 16) :
     keyPrefixAt mk d ∈ keyAncestors mk := by
-  unfold keyAncestors
-  exact List.mem_map.mpr ⟨d, List.mem_range.mpr (by omega), rfl⟩
+  unfold keyAncestors; exact List.mem_map.mpr (.intro d (.intro (List.mem_range.mpr (by omega)) rfl))
 
 private theorem mem_diffAncestors {k : Nat} {diffs : List Nat} {p : RadixPrefix}
     (hk : k ∈ diffs) (hd : p.depth ≤ 16) (hc : p.contains k) :
@@ -1149,12 +1035,8 @@ private theorem mem_diffAncestors {k : Nat} {diffs : List Nat} {p : RadixPrefix}
   | cons a rest ih =>
     unfold diffAncestors
     cases hk with
-    | head =>
-      apply List.mem_append_left
-      rw [← hc]
-      exact mem_keyAncestors hd
-    | tail _ hmem =>
-      exact List.mem_append_right _ (ih hmem)
+    | head => apply List.mem_append_left; rw [<- hc]; exact mem_keyAncestors hd
+    | tail _ hmem => exact List.mem_append_right _ (ih hmem)
 
 /-- P3(a) Prefix-Tree Cost Bound: `d` differing keys lie under at most `17 * d` ancestor prefixes
     across depths `0..16`, and EVERY prefix of depth `<= 16` containing any differing key `k ∈ diffs`
@@ -1166,8 +1048,7 @@ theorem p3_diff_ancestors_bound (diffs : List Nat) :
   induction diffs with
   | nil => simp [diffAncestors]
   | cons k ks ih =>
-    simp only [diffAncestors, List.length_append, keyAncestors, List.length_map, List.length_range,
-      List.length_cons]
+    simp only [diffAncestors, List.length_append, keyAncestors, List.length_map, List.length_range, List.length_cons]
     omega
 
 /-- Abstract replicated single-table state mapping mixed key `Nat` to `OrdReg`. -/
@@ -1251,9 +1132,7 @@ private theorem prodLex_wf {α β : Type} {ra : α → α → Prop} {rb : β →
     induction hb.apply b with
     | intro b _ ihb =>
       refine Acc.intro (a, b) fun ⟨a', b'⟩ hlex => ?_
-      cases hlex with
-      | left _ _ hlt => exact iha a' hlt b'
-      | right _ hlt => exact ihb b' hlt
+      cases hlex with | left _ _ hlt => exact iha a' hlt b' | right _ hlt => exact ihb b' hlt
 
 private theorem nat2Lex_wf : WellFounded nat2Lex :=
   prodLex_wf Nat.lt_wfRel.wf Nat.lt_wfRel.wf
@@ -1264,24 +1143,10 @@ private theorem nat4Lex_wf : WellFounded nat4Lex :=
 private theorem passRankLt_to_lex {p' p : ReconPass} (h : passRankLt p' p) :
     nat4Lex (passRankKey p') (passRankKey p) := by
   rcases h with ⟨hd1, hd0⟩ | ⟨hd, hr1, hr0⟩ | ⟨hd, hr, hfw⟩ | ⟨hd, hr, hfw, hpk⟩
-  · unfold passRankKey
-    apply Prod.Lex.left
-    apply Prod.Lex.left
-    simp [hd1, hd0]
-  · unfold passRankKey
-    apply Prod.Lex.left
-    rw [hd]
-    apply Prod.Lex.right
-    simp [hr1, hr0]
-  · unfold passRankKey
-    rw [hd, hr]
-    apply Prod.Lex.right
-    exact Prod.Lex.left _ _ hfw
-  · unfold passRankKey
-    rw [hd, hr]
-    apply Prod.Lex.right
-    rw [hfw]
-    exact Prod.Lex.right _ hpk
+  . unfold passRankKey; apply Prod.Lex.left; apply Prod.Lex.left; simp [hd1, hd0]
+  . unfold passRankKey; apply Prod.Lex.left; rw [hd]; apply Prod.Lex.right; simp [hr1, hr0]
+  . unfold passRankKey; rw [hd, hr]; apply Prod.Lex.right; exact Prod.Lex.left _ _ hfw
+  . unfold passRankKey; rw [hd, hr]; apply Prod.Lex.right; rw [hfw]; exact Prod.Lex.right _ hpk
 
 /-- Well-foundedness of `passRankLt`: NO infinite sequence of active reconciliation steps can exist! -/
 private theorem passRankLt_wf : WellFounded passRankLt :=
@@ -1300,8 +1165,7 @@ private theorem frontierDisjoint_append {a b : List FrontierEntry}
   induction a with
   | nil => exact hb
   | cons x xs ih =>
-    refine ⟨?_, ih ha.2 (fun u hu v hv => hab u (List.Mem.tail _ hu) v hv)⟩
-    intro f hf
+    refine .intro ?_ (ih ha.2 (fun u hu v hv => hab u (List.Mem.tail _ hu) v hv)); intro f hf
     rcases List.mem_append.mp hf with hxs | hbm
     · exact ha.1 f hxs
     · exact hab x (List.Mem.head _) f hbm
@@ -1318,9 +1182,7 @@ def PassDisjoint (p : ReconPass) : Prop :=
 
 private theorem frontierWork_append (a b : List FrontierEntry) :
     frontierWork (a ++ b) = frontierWork a + frontierWork b := by
-  induction a with
-  | nil => simp [frontierWork]
-  | cons x xs ih => simp [frontierWork, ih, Nat.add_assoc]
+  induction a with | nil => simp [frontierWork] | cons x xs ih => simp [frontierWork, ih, Nat.add_assoc]
 
 private theorem frontierWork_children_le {xs : List FrontierEntry} {d : Nat}
     (hall : ∀ e ∈ xs, e.pref.depth = d) :
@@ -1328,8 +1190,7 @@ private theorem frontierWork_children_le {xs : List FrontierEntry} {d : Nat}
   induction xs with
   | nil => simp [frontierWork]
   | cons x xs ih =>
-    have hx : x.pref.depth = d := hall x (List.Mem.head _)
-    have hrest := ih (fun e he => hall e (List.Mem.tail _ he))
+    have hx : x.pref.depth = d := hall x (List.Mem.head _); have hrest := ih (fun e he => hall e (List.Mem.tail _ he))
     simp only [frontierWork, entryWork, hx, List.length_cons, Nat.add_mul, Nat.one_mul]
     cases x.forceChildren <;> simp only [Bool.false_eq_true, ite_false, ite_true] <;> omega
 
@@ -1387,23 +1248,20 @@ def diffChildrenOf {Summary : Type} [DecidableEq Summary]
 private theorem diffChildrenOf_length_le {Summary : Type} [DecidableEq Summary]
     (summary : TableMap → RadixPrefix → Summary) (reqPub respPub : TableMap) (pref : RadixPrefix) :
     (diffChildrenOf summary reqPub respPub pref).length ≤ 16 := by
-  unfold diffChildrenOf
-  rw [List.length_map]
+  unfold diffChildrenOf; rw [List.length_map]
   have h1 := List.length_filter_le (fun c => decide (summary reqPub c ≠ summary respPub c))
                ((List.range 16).map pref.child)
-  simp only [List.length_map, List.length_range] at h1
-  exact h1
+  simp only [List.length_map, List.length_range] at h1; exact h1
 
 private theorem diffChildrenOf_mem_props {Summary : Type} [DecidableEq Summary]
     (summary : TableMap → RadixPrefix → Summary) (reqPub respPub : TableMap) (pref : RadixPrefix)
     (e : FrontierEntry) (he : e ∈ diffChildrenOf summary reqPub respPub pref) :
     (∃ nib < 16, e.pref = pref.child nib) ∧
     e.pref.depth = pref.depth + 1 ∧ summary reqPub e.pref ≠ summary respPub e.pref := by
-  unfold diffChildrenOf at he
-  rcases List.mem_map.mp he with ⟨c, hc, rfl⟩
-  have ⟨hm, hf⟩ := List.mem_filter.mp hc
-  rcases List.mem_map.mp hm with ⟨nib, hnib, rfl⟩
-  exact ⟨⟨nib, List.mem_range.mp hnib, rfl⟩, rfl, of_decide_eq_true hf⟩
+  unfold diffChildrenOf at he; cases (List.mem_map.mp he); rename_i c h2_; cases h2_; rename_i hc h1_; subst h1_
+  have (.intro hm hf) := List.mem_filter.mp hc
+  cases (List.mem_map.mp hm); rename_i nib h2_; cases h2_; rename_i hnib h1_; subst h1_
+  exact .intro (.intro nib (.intro (List.mem_range.mp hnib) rfl)) (.intro rfl (of_decide_eq_true hf))
 
 private theorem diffChildrenOf_disjoint_list {Summary : Type} [DecidableEq Summary]
     (summary : TableMap → RadixPrefix → Summary) (reqPub respPub : TableMap) (pref : RadixPrefix) :
@@ -1415,17 +1273,13 @@ private theorem diffChildrenOf_disjoint_list {Summary : Type} [DecidableEq Summa
     induction ns with
     | nil => simp [FrontierDisjoint]
     | cons a rest ih =>
-      have ⟨hanot, hnd_r⟩ := List.nodup_cons.mp hnd
-      have ha16 : a < 16 := hlt a (List.Mem.head _)
+      have (.intro hanot hnd_r) := List.nodup_cons.mp hnd; have ha16 : a < 16 := hlt a (List.Mem.head _)
       have hlt_r : ∀ n ∈ rest, n < 16 := fun n hn => hlt n (List.Mem.tail _ hn)
-      simp only [List.map_cons, List.filter_cons]
-      split
-      · simp only [List.map_cons, FrontierDisjoint]
-        refine ⟨?_, ih hnd_r hlt_r⟩
-        intro f hf
-        rcases List.mem_map.mp hf with ⟨c, hc, rfl⟩
-        have ⟨hm, _⟩ := List.mem_filter.mp hc
-        rcases List.mem_map.mp hm with ⟨b, hb, rfl⟩
+      simp only [List.map_cons, List.filter_cons]; split
+      . simp only [List.map_cons, FrontierDisjoint]; refine .intro ?_ (ih hnd_r hlt_r); intro f hf
+        cases (List.mem_map.mp hf); rename_i c h2_; cases h2_; rename_i hc h1_; subst h1_
+        have (.intro hm _) := List.mem_filter.mp hc
+        cases (List.mem_map.mp hm); rename_i b h2_; cases h2_; rename_i hb h1_; subst h1_
         have hne : a ≠ b := fun heq => hanot (heq ▸ hb)
         exact ⟨child_not_isPrefixOf_child ha16 (hlt_r b hb) hne,
                child_not_isPrefixOf_child (hlt_r b hb) ha16 (Ne.symm hne)⟩
@@ -1515,14 +1369,8 @@ private theorem mem_diffAncestors_of_local_diff {Summary : Type}
     {pref : RadixPrefix} (hd : pref.depth ≤ 16) (hne : summary req pref ≠ summary resp pref) :
     pref ∈ diffAncestors diffs := by
   have hex : ∃ k, k < 2 ^ 61 ∧ pref.contains k ∧ req k ≠ resp k := by
-    apply Classical.byContradiction
-    intro hno
-    apply hne
-    apply hloc
-    intro k hk hc
-    apply Classical.byContradiction
-    intro hkd
-    exact hno ⟨k, hk, hc, hkd⟩
+    apply Classical.byContradiction; intro hno; apply hne; apply hloc; intro k hk hc; apply Classical.byContradiction
+    intro hkd; exact hno (.intro k (.intro hk (.intro hc hkd)))
   rcases hex with ⟨k, hk, hc, hkd⟩
   exact mem_diffAncestors (hdiffs k hk hkd) hd hc
 
@@ -1611,8 +1459,7 @@ theorem p3_coverage_chain {Summary : Type} [DecidableEq Summary]
     have h2 := Nat.le_trans (nodup_subset_length_le hdisj.2.2.2.1 hanc.2.2) (p3_diff_ancestors_bound diffs).1
     exact ⟨h1, h2, by omega⟩
   · -- 1. Initial stepRecvRoots
-    intro hnp hnd hnr hpid hseq
-    dsimp only; unfold stepRecvRoots
+    intro hnp hnd hnr hpid hseq; dsimp only; unfold stepRecvRoots
     have hok : ¬ (replyPid ≠ p.passId ∨ replySeq ≠ p.reqSeq ∨ p.paused = true ∨ p.done = true) := by
       simp [hnp, hnd, hpid, hseq]
     simp only [hok, ite_false, hnr, Bool.not_false, ite_true]
@@ -1637,16 +1484,14 @@ theorem p3_coverage_chain {Summary : Type} [DecidableEq Summary]
                List.nodup_nil, (fun _ h => by cases h)⟩,
               Or.inr (Or.inl ⟨hnd.symm, rfl, hnr⟩)⟩
   · -- 2. stepRecvChildren
-    intro e rest hfr hnp hnd hrd hpid hseq hlt hcap hb hcov hpend hanc hdisj
-    dsimp only; unfold stepRecvChildren
+    intro e rest hfr hnp hnd hrd hpid hseq hlt hcap hb hcov hpend hanc hdisj; dsimp only; unfold stepRecvChildren
     have hok : ¬ (replyPid ≠ p.passId ∨ replySeq ≠ p.reqSeq ∨ p.paused = true ∨ p.done = true ∨
                   (!p.rootsDone) = true) := by simp [hnp, hnd, hrd, hpid, hseq]
     have hnge : ¬ (e.pref.depth ≥ 16) := by omega
     have hncap : ¬ ((diffChildrenOf summary reqPub respPub e.pref).length + rest.length > 4096) := by omega
     simp only [hok, ite_false, hfr, hnge, hncap]
     have hfw : frontierWork (diffChildrenOf summary reqPub respPub e.pref ++ rest) < frontierWork p.frontier := by
-      rw [hfr, frontierWork_append]
-      have hlen16 := diffChildrenOf_length_le summary reqPub respPub e.pref
+      rw [hfr, frontierWork_append]; have hlen16 := diffChildrenOf_length_le summary reqPub respPub e.pref
       have hkids_w := frontierWork_children_le (d := e.pref.depth + 1)
         (fun c hc => (diffChildrenOf_mem_props summary reqPub respPub e.pref c hc).2.1)
       simp only [frontierWork, entryWork]
@@ -1682,8 +1527,7 @@ theorem p3_coverage_chain {Summary : Type} [DecidableEq Summary]
                  ⟨List.mem_map.mpr ⟨childNibble k e.pref.depth, List.mem_range.mpr hnib, rfl⟩, by simp [hdiff_c]⟩,
                rfl⟩
           exact Or.inr ⟨⟨e.pref.child (childNibble k e.pref.depth), false⟩, List.mem_append_left _ hmem_k, hcc⟩
-        | tail _ hrm =>
-          exact Or.inr ⟨q, List.mem_append_right _ hrm, hqc⟩
+        | tail _ hrm => exact Or.inr (.intro q (.intro (List.mem_append_right _ hrm) hqc))
     · refine ⟨fun q hq => ?_, fun q hq => ?_, hanc.2.2⟩
       · rcases List.mem_append.mp hq with hkid | hr
         · have ⟨_, hd, hsd⟩ := diffChildrenOf_mem_props summary reqPub respPub e.pref q hkid
@@ -1702,9 +1546,8 @@ theorem p3_coverage_chain {Summary : Type} [DecidableEq Summary]
         intro kid hkid f hf
         rcases (diffChildrenOf_mem_props summary reqPub respPub e.pref kid hkid).1 with ⟨nib, hnib, hkeq⟩
         have he_child : e.pref.isPrefixOf kid.pref := hkeq ▸ isPrefixOf_child e.pref hnib
-        have ⟨hne_ef, hne_fe⟩ := hfd.1 f hf
-        refine ⟨fun hkf => hne_ef (isPrefixOf_trans he_child hkf), fun hfk => ?_⟩
-        rw [hkeq] at hfk
+        have (.intro hne_ef hne_fe) := hfd.1 f hf
+        refine .intro (fun hkf => hne_ef (isPrefixOf_trans he_child hkf)) (fun hfk => ?_); rw [hkeq] at hfk
         rcases isPrefixOf_parent_of_isPrefixOf_child hnib hfk with hfp | hfeq
         · exact hne_fe hfp
         · exact hne_ef (hfeq ▸ isPrefixOf_child e.pref hnib)
@@ -1730,8 +1573,7 @@ theorem p3_coverage_chain {Summary : Type} [DecidableEq Summary]
           | head => exact Or.inl (hfeq ▸ List.Mem.head _)
           | tail _ hrm => exact Or.inr ⟨f, List.mem_append_right _ hrm, hfeq, hffc⟩
   · -- 3. stepRecvKeys (tooMany = true)
-    intro e rest hfr hnp hnd hrd hpid hseq hnf hlt hb hcov hpend hanc hdisj
-    dsimp only; unfold stepRecvKeys
+    intro e rest hfr hnp hnd hrd hpid hseq hnf hlt hb hcov hpend hanc hdisj; dsimp only; unfold stepRecvKeys
     have hok : ¬ (replyPid ≠ p.passId ∨ replySeq ≠ p.reqSeq ∨ p.paused = true ∨ p.done = true ∨
                   (!p.rootsDone) = true) := by simp [hnp, hnd, hrd, hpid, hseq]
     have hok2 : ¬ (e.forceChildren = true ∨ e.pref.depth ≥ 16) := by simp [hnf]; omega
@@ -1740,9 +1582,8 @@ theorem p3_coverage_chain {Summary : Type} [DecidableEq Summary]
       rw [hfr]; simp only [frontierWork, entryWork, hnf, Bool.false_eq_true, ite_false, ite_true]; omega
     have hfw_lt : frontierWork ({ e with forceChildren := true } :: rest) < frontierWork p.frontier := by omega
     refine ⟨?_, ?_, hpend, ?_, ?_, hfr ▸ hfw_eq, Or.inr (Or.inr (Or.inl ⟨rfl, rfl, hfr ▸ hfw_lt⟩))⟩
-    · rcases hb with ⟨hb1, hb2, hb3⟩
-      rw [hfr] at hb1
-      refine ⟨by simp only [List.length_cons] at hb1 ⊢; exact hb1, hb2, fun q hq => ?_⟩
+    . cases hb; rename_i hb1 h1_; cases h1_; rename_i hb2 hb3; rw [hfr] at hb1
+      refine .intro (by simp only [List.length_cons] at hb1 |-; exact hb1) (.intro hb2 (fun q hq => ?_))
       cases hq with
       | head => exact hb3 e (by rw [hfr]; exact List.Mem.head _)
       | tail _ hr => exact hb3 q (by rw [hfr]; exact List.Mem.tail _ hr)
@@ -1791,8 +1632,7 @@ theorem p3_coverage_chain {Summary : Type} [DecidableEq Summary]
     have hncap : ¬ (leafDiffs.length > 64 ∨ p.pendingKeys.length + leafDiffs.length > 1024) := by omega
     simp only [hok, ite_false, hfr, Bool.false_eq_true, hncap]
     have hfw : frontierWork rest < frontierWork p.frontier := by
-      rw [hfr]; simp only [frontierWork, entryWork]
-      have hpos : 0 < 33 ^ (16 - e.pref.depth) := Nat.pow_pos (by decide)
+      rw [hfr]; simp only [frontierWork, entryWork]; have hpos : 0 < 33 ^ (16 - e.pref.depth) := Nat.pow_pos (by decide)
       cases e.forceChildren <;> simp only [Bool.false_eq_true, ite_false, ite_true] <;> omega
     refine ⟨?_, ?_, ?_, ?_, ?_, hfr ▸ hfw, Or.inr (Or.inr (Or.inl ⟨rfl, rfl, hfr ▸ hfw⟩))⟩
     · rcases hb with ⟨hb1, _, hb3⟩
@@ -1805,14 +1645,11 @@ theorem p3_coverage_chain {Summary : Type} [DecidableEq Summary]
         cases hq with
         | head => exact Or.inl (List.mem_append_right _ (hleaf k hk hqc hne))
         | tail _ hrm => exact Or.inr ⟨q, hrm, hqc⟩
-    · intro k hk
-      rcases List.mem_append.mp hk with h1 | h2
+    . intro k hk; rcases List.mem_append.mp hk with h1 | h2
       · exact hpend k h1
       · exact hleafDiff k h2
     · refine ⟨fun q hq => hanc.1 q (by rw [hfr]; exact List.Mem.tail _ hq), fun q hq => ?_, hanc.2.2⟩
-      cases hq with
-      | head => exact hanc.1 e (by rw [hfr]; exact List.Mem.head _)
-      | tail _ hrm => exact hanc.2.1 q hrm
+      cases hq with | head => exact hanc.1 e (by rw [hfr]; exact List.Mem.head _) | tail _ hrm => exact hanc.2.1 q hrm
     · rcases hdisj with ⟨hndExp, hfd, hnoAnc, hndTm, htmCov⟩
       rw [hfr] at hfd
       have he_not_in : e.pref ∉ p.expanded := fun hm =>
@@ -1870,21 +1707,15 @@ theorem p3_completeness_and_stale_guard {Summary : Type} [DecidableEq Summary]
     · unfold stepRecvChildren; simp only [hst5, ite_true]
     · unfold stepRecvKeys; simp only [hst5, ite_true]
     · unfold stepRecvTransfer; simp only [hst7, ite_true]
-  · intro hrd hne
-    unfold stepRecvRoots
-    split
+  . intro hrd hne; unfold stepRecvRoots; split
     · rfl
     · simp only [hrd, Bool.not_true, Bool.false_eq_true, ite_false]
       have hne_emp : ¬ (p.frontier.isEmpty = true ∧ p.pendingKeys.isEmpty = true) := by
-        cases hfr : p.frontier with
-        | nil => exact False.elim (hne hfr)
-        | cons _ _ => simp
+        cases hfr : p.frontier with | nil => exact False.elim (hne hfr) | cons _ _ => simp
       simp only [hne_emp, ite_false]
-  · intro hnd hdone k hk61
-    unfold stepRecvRoots at hdone
+  . intro hnd hdone k hk61; unfold stepRecvRoots at hdone
     by_cases hst : replyPid ≠ p.passId ∨ replySeq ≠ p.reqSeq ∨ p.paused = true ∨ p.done = true
-    · simp only [hst, ite_true] at hdone
-      rw [hnd] at hdone; cases hdone
+    . simp only [hst, ite_true] at hdone; rw [hnd] at hdone; cases hdone
     · simp only [hst, ite_false] at hdone
       cases hrd : p.rootsDone with
       | false =>
@@ -1942,53 +1773,40 @@ theorem p3_split_transfer_progress_domination
   · intro hnp hnd hrd hb hpid hseq hc1 hcle
     have hcond : ¬ (replyPid ≠ p.passId ∨ replySeq ≠ p.reqSeq ∨ p.paused = true ∨ p.done = true ∨
                     (!p.rootsDone) = true ∨ c = 0 ∨ p.pendingKeys.length < c) := by
-      simp only [hnp, hnd, hrd, hpid, hseq, ne_eq, not_true_eq_false, Bool.false_eq_true, Bool.not_true,
-        false_or]
+      simp only [hnp, hnd, hrd, hpid, hseq, ne_eq, not_true_eq_false, Bool.false_eq_true, Bool.not_true, false_or]
       omega
-    dsimp only
-    unfold stepRecvTransfer
-    simp only [hcond, ite_false]
-    have hlt_pk : (p.pendingKeys.drop c).length < p.pendingKeys.length := by
-      simp only [List.length_drop]; omega
+    dsimp only; unfold stepRecvTransfer; simp only [hcond, ite_false]
+    have hlt_pk : (p.pendingKeys.drop c).length < p.pendingKeys.length := by simp only [List.length_drop]; omega
     refine ⟨?_, ?_, hlt_pk, Or.inr (Or.inr (Or.inr ⟨rfl, rfl, rfl, hlt_pk⟩)), ?_, ?_⟩
     · rcases hb with ⟨hb1, hb2, hb3⟩
       refine ⟨hb1, by simp only [List.length_drop]; omega, hb3⟩
     · simp only [List.length_drop]; omega
-    · intro k hk
-      unfold mergeKeySlice
-      simp only [hk, ite_true]
+    . intro k hk; unfold mergeKeySlice; simp only [hk, ite_true]
       have hresp_dom_req : (reqPub k).le (OrdReg.join (respOut k) (reqPub k)) := ordreg_join_ge_right _ _
       have hresp_dom_resp : (respPub k).le (OrdReg.join (respOut k) (reqPub k)) :=
         ordreg_le_trans (hmonoResp k) (ordreg_join_ge_left _ _)
       refine ⟨ordreg_le_trans (hmonoReq k) (ordreg_join_ge_left _ _),
               ordreg_le_trans hresp_dom_resp (ordreg_join_ge_right _ _),
               hresp_dom_req, hresp_dom_resp⟩
-    · intro hreqEq hrespEq
-      rw [hreqEq, hrespEq]
+    . intro hreqEq hrespEq; rw [hreqEq, hrespEq]
       have heq_cov : ∀ k, k ∈ p.pendingKeys.take c →
           mergeKeySlice reqPub (mergeKeySlice respPub reqPub (p.pendingKeys.take c)) (p.pendingKeys.take c) k =
             OrdReg.join (reqPub k) (respPub k) ∧
           mergeKeySlice reqPub (mergeKeySlice respPub reqPub (p.pendingKeys.take c)) (p.pendingKeys.take c) k =
             mergeKeySlice respPub reqPub (p.pendingKeys.take c) k := by
-        intro k hk
-        unfold mergeKeySlice
-        simp only [hk, ite_true]
-        rw [ordreg_join_comm (respPub k) (reqPub k), ← ordreg_join_assoc, ordreg_join_idem]
-        exact ⟨rfl, rfl⟩
+        intro k hk; unfold mergeKeySlice; simp only [hk, ite_true]
+        rw [ordreg_join_comm (respPub k) (reqPub k), <- ordreg_join_assoc, ordreg_join_idem]; exact .intro rfl rfl
       refine ⟨heq_cov, ?_, ?_⟩
       · intro hpend
         match hpk : p.pendingKeys with
         | [] => rw [hpk] at hcle; simp at hcle; omega
         | k0 :: kt =>
           have hk0_take : k0 ∈ (k0 :: kt).take c := by
-            cases hc : c with
-            | zero => omega
-            | succ c' => simp
+            cases hc : c with | zero => omega | succ c' => simp
           have hk0_p : k0 ∈ p.pendingKeys.take c := by rw [hpk]; exact hk0_take
           have hk0_pend : k0 ∈ p.pendingKeys := by rw [hpk]; exact List.Mem.head _
-          have hcov0 := heq_cov k0 hk0_p
-          rw [hpk] at hcov0
-          exact ⟨k0, hk0_take, hpend k0 hk0_pend, hcov0.1, hcov0.2⟩
+          have hcov0 := heq_cov k0 hk0_p; rw [hpk] at hcov0
+          exact .intro k0 (.intro hk0_take (.intro (hpend k0 hk0_pend) (.intro hcov0.1 hcov0.2)))
       · intro hcov k hk hne
         by_cases hct : k ∈ p.pendingKeys.take c
         · exact False.elim (hne (heq_cov k hct).2)
@@ -1997,8 +1815,7 @@ theorem p3_split_transfer_progress_domination
           rcases hcov k hk hne0 with hmem | hfr
           · have hsplit : p.pendingKeys = p.pendingKeys.take c ++ p.pendingKeys.drop c :=
               (List.take_append_drop c p.pendingKeys).symm
-            rw [hsplit] at hmem
-            rcases List.mem_append.mp hmem with h1 | h2
+            rw [hsplit] at hmem; rcases List.mem_append.mp hmem with h1 | h2
             · exact False.elim (hct h1)
             · exact Or.inl h2
           · exact Or.inr hfr
@@ -2015,10 +1832,7 @@ private theorem joinReplicas_dominates {rs : List TableMap} {r : TableMap} (hr :
   | nil => cases hr
   | cons a rest ih =>
     cases rest with
-    | nil =>
-      cases hr with
-      | head => exact ordreg_le_refl _
-      | tail _ h => cases h
+    | nil => cases hr with | head => exact ordreg_le_refl _ | tail _ h => cases h
     | cons b bs =>
       unfold joinReplicas
       cases hr with
@@ -2032,10 +1846,8 @@ private theorem ordreg_le_antisymm {a b : OrdReg} (hab : a.le b) (hba : b.le a) 
     · exact heq2.symm
   · exact heq1
 
-private theorem ordreg_join_lub {a b u : OrdReg} (ha : a.le u) (hb : b.le u) :
-    (OrdReg.join a b).le u := by
-  unfold OrdReg.join
-  split
+private theorem ordreg_join_lub {a b u : OrdReg} (ha : a.le u) (hb : b.le u) : (OrdReg.join a b).le u := by
+  unfold OrdReg.join; split
   · exact hb
   · exact ha
 
@@ -2072,27 +1884,20 @@ theorem p3_pause_resume_and_convergence {Summary : Type} [DecidableEq Summary]
     (fleet1 ≠ [] → fleet2 ≠ [] → (∀ r, r ∈ fleet1 ↔ r ∈ fleet2) →
       ∀ k, joinReplicas fleet1 k = joinReplicas fleet2 k) := by
   refine ⟨?_, (fun r hr k => joinReplicas_dominates hr k), ?_⟩
-  · intro hfr hpk
-    refine ⟨?_, ?_⟩
-    · intro k hk
-      by_cases heq : req k = resp k
+  . intro hfr hpk; refine .intro ?_ ?_
+    . intro k hk; by_cases heq : req k = resp k
       · exact heq
       · rcases hcov k hk heq with hm | ⟨pref, hp, _⟩
         · rw [hpk] at hm; cases hm
         · rw [hfr] at hp; cases hp
-    · intro hnp hnd hsum
-      dsimp only; unfold stepRecvRoots
+    . intro hnp hnd hsum; dsimp only; unfold stepRecvRoots
       simp only [ne_eq, not_true_eq_false, hnp, hnd, Bool.false_eq_true, or_self, ite_false]
       cases hrd : p.rootsDone with
-      | false =>
-        simp only [Bool.not_false, ite_true, hsum]
-        exact ⟨trivial, Or.inl ⟨rfl, hnd⟩⟩
+      | false => simp only [Bool.not_false, ite_true, hsum]; exact .intro trivial (Or.inl (.intro rfl hnd))
       | true =>
-        simp only [Bool.not_true, Bool.false_eq_true, ite_false, hfr, hpk, List.isEmpty_nil, and_self,
-          ite_true, hsum]
+        simp only [Bool.not_true, Bool.false_eq_true, ite_false, hfr, hpk, List.isEmpty_nil, and_self, ite_true, hsum]
         exact ⟨trivial, Or.inl ⟨rfl, hnd⟩⟩
-  · intro hne1 hne2 hiff k
-    apply ordreg_le_antisymm
+  . intro hne1 hne2 hiff k; apply ordreg_le_antisymm
     · exact joinReplicas_lub hne1 k (fun r hr => joinReplicas_dominates ((hiff r).mp hr) k)
     · exact joinReplicas_lub hne2 k (fun r hr => joinReplicas_dominates ((hiff r).mpr hr) k)
 
@@ -2236,8 +2041,7 @@ theorem p4_hlc_succ_valid_and_gt {h h' : Hlc} (hv : h.valid) (hs : hlcSucc h = s
 /-- P4(b): `hlcLocalEvent` produces a strictly greater, valid stamp `< C`. -/
 theorem p4_hlc_local_event_monotone {l l' : Hlc} {pt : Nat} (hv : l.valid)
     (he : hlcLocalEvent l pt = some l') : l'.valid ∧ l.lt l' := by
-  unfold hlcLocalEvent at he
-  split at he
+  unfold hlcLocalEvent at he; split at he
   · split at he
     · injection he with heq; subst heq
       unfold Hlc.valid Hlc.lt Hlc.packed HLC_MAX_COUNTER at *
@@ -2256,24 +2060,18 @@ theorem p4_hlc_receive_monotone_and_dominates (l r : Hlc) (pt skew : Nat)
     (r.ms > pt + skew → res = (l, true)) ∧
     (r.ms ≤ pt + skew → max (max l.ms r.ms) pt + 1 < HLC_CEILING_MS →
       res.2 = false ∧ l.lt res.1 ∧ r.lt res.1) := by
-  dsimp only
-  unfold hlcReceive
-  split
-  · rename_i hq
-    refine ⟨hl, Nat.le_refl _, fun _ => rfl, fun hle => False.elim (by omega)⟩
-  · rename_i hnq
-    dsimp only
-    let l' := max (max l.ms r.ms) pt
-    have hl_le : l.ms ≤ l' := Nat.le_trans (Nat.le_max_left _ _) (Nat.le_max_left _ _)
-    have hr_le : r.ms ≤ l' := Nat.le_trans (Nat.le_max_right _ _) (Nat.le_max_left _ _)
+  dsimp only; unfold hlcReceive; split
+  . rename_i hq; refine .intro hl (.intro (Nat.le_refl _) (.intro (fun _ => rfl) (fun hle => False.elim (by omega))))
+  . rename_i hnq; dsimp only; let l' := max (max l.ms r.ms) pt
+    have hl_le : l.ms <= l' := Nat.le_trans (Nat.le_max_left _ _) (Nat.le_max_left _ _)
+    have hr_le : r.ms <= l' := Nat.le_trans (Nat.le_max_right _ _) (Nat.le_max_left _ _)
     have hopt_prop : ∀ h,
         (if l' = l.ms ∧ l' = r.ms then hlcSucc ⟨l', max l.ctr r.ctr⟩
          else if l' = l.ms then hlcSucc l
          else if l' = r.ms then hlcSucc r
          else if l' < HLC_CEILING_MS then some ⟨l', 0⟩ else none) = some h →
         h.valid ∧ l.lt h ∧ r.lt h := by
-      intro h heq
-      split at heq
+      intro h heq; split at heq
       · rename_i hboth
         have hmv : (Hlc.mk l' (max l.ctr r.ctr)).valid := by
           exact ⟨by rw [hboth.1]; exact hl.1, Nat.max_le.mpr ⟨hl.2, hr.2⟩⟩
@@ -2285,36 +2083,27 @@ theorem p4_hlc_receive_monotone_and_dominates (l r : Hlc) (pt skew : Nat)
         unfold Hlc.lt at hgt ⊢
         exact ⟨hv, by omega, by omega⟩
       · split at heq
-        · rename_i hnb hlm
-          have ⟨hv, hgt⟩ := p4_hlc_succ_valid_and_gt hl heq
+        . rename_i hnb hlm; have (.intro hv hgt) := p4_hlc_succ_valid_and_gt hl heq
           have hrm_lt : r.ms < l.ms := by omega
-          have hrc : r.ctr ≤ 65535 := hr.2
-          have hr_lt_l : r.packed < l.packed := by unfold Hlc.packed; omega
+          have hrc : r.ctr <= 65535 := hr.2; have hr_lt_l : r.packed < l.packed := by unfold Hlc.packed; omega
           unfold Hlc.lt at hgt ⊢
           exact ⟨hv, hgt, by omega⟩
         · split at heq
-          · rename_i hnb hnlm hrm
-            have ⟨hv, hgt⟩ := p4_hlc_succ_valid_and_gt hr heq
+          . rename_i hnb hnlm hrm; have (.intro hv hgt) := p4_hlc_succ_valid_and_gt hr heq
             have hlm_lt : l.ms < r.ms := by omega
-            have hlc : l.ctr ≤ 65535 := hl.2
-            have hl_lt_r : l.packed < r.packed := by unfold Hlc.packed; omega
+            have hlc : l.ctr <= 65535 := hl.2; have hl_lt_r : l.packed < r.packed := by unfold Hlc.packed; omega
             unfold Hlc.lt at hgt ⊢
             exact ⟨hv, by omega, hgt⟩
           · split at heq
-            · rename_i hnb hnlm hnrm hltc
-              injection heq with hmk; subst hmk
-              have hlm_lt : l.ms < l' := by omega
+            . rename_i hnb hnlm hnrm hltc; injection heq with hmk; subst hmk; have hlm_lt : l.ms < l' := by omega
               have hrm_lt : r.ms < l' := by omega
-              have hlc : l.ctr ≤ 65535 := hl.2
-              have hrc : r.ctr ≤ 65535 := hr.2
-              refine ⟨⟨hltc, Nat.zero_le _⟩, ?_, ?_⟩
+              have hlc : l.ctr <= 65535 := hl.2; have hrc : r.ctr <= 65535 := hr.2
+              refine .intro (.intro hltc (Nat.zero_le _)) (.intro ?_ ?_)
               · unfold Hlc.lt Hlc.packed; dsimp only; omega
               · unfold Hlc.lt Hlc.packed; dsimp only; omega
             · cases heq
     have hsucc_some : ∀ x : Hlc, x.ms + 1 < HLC_CEILING_MS → ∃ y, hlcSucc x = some y := by
-      intro x hxm
-      unfold hlcSucc
-      by_cases hc : x.ctr < HLC_MAX_COUNTER
+      intro x hxm; unfold hlcSucc; by_cases hc : x.ctr < HLC_MAX_COUNTER
       · have hxlt : x.ms < HLC_CEILING_MS := by omega
         simp [hc, hxlt]
       · simp [hc, hxm]
@@ -2328,24 +2117,16 @@ theorem p4_hlc_receive_monotone_and_dominates (l r : Hlc) (pt skew : Nat)
           (match opt with | some h => (h, false) | none => (l, false)).2 = false ∧
           l.lt (match opt with | some h => (h, false) | none => (l, false)).1 ∧
           r.lt (match opt with | some h => (h, false) | none => (l, false)).1) := by
-      intro opt hp hex
-      refine ⟨?_, ?_, fun hq => False.elim (hnq hq), ?_⟩
+      intro opt hp hex; refine .intro ?_ (.intro ?_ (.intro (fun hq => False.elim (hnq hq)) ?_))
       · cases opt with
         | none => exact hl
         | some h => exact (hp h rfl).1
       · cases opt with
         | none => exact Nat.le_refl _
-        | some h =>
-          dsimp only
-          have hlt := (hp h rfl).2.1
-          unfold Hlc.le Hlc.lt at *; omega
-      · intro _ hroom
-        obtain ⟨h, hsome⟩ := hex hroom
-        rw [hsome]
-        exact ⟨rfl, (hp h hsome).2.1, (hp h hsome).2.2⟩
-    apply hmain _ hopt_prop
-    intro hroom
-    split
+        | some h => dsimp only; have hlt := (hp h rfl).2.1; unfold Hlc.le Hlc.lt at *; omega
+      . intro _ hroom; cases (hex hroom); rename_i h hsome; rw [hsome]
+        exact .intro rfl (.intro ((hp h hsome).2.1) ((hp h hsome).2.2))
+    apply hmain _ hopt_prop; intro hroom; split
     · exact hsucc_some ⟨l', max l.ctr r.ctr⟩ hroom
     · split
       · rename_i _ hlm; exact hsucc_some l (by omega)
@@ -2375,32 +2156,24 @@ theorem p4_ceiling_stamp_both_modes (mode : ClockMode) (l r : Hlc) (pt skew : Na
   have hrm_ok : ¬ (HLC_CEILING_MS - 1 ≥ HLC_CEILING_MS ∨ HLC_MAX_COUNTER > HLC_MAX_COUNTER) := by
     unfold HLC_CEILING_MS HLC_MAX_COUNTER; omega
   refine ⟨?_, ?_, ?_, ?_, ?_⟩
-  · intro hinv
-    unfold hlcMergeReceive
-    have hbad : r.ms ≥ HLC_CEILING_MS ∨ r.ctr > HLC_MAX_COUNTER := by
-      unfold Hlc.valid at hinv; omega
+  . intro hinv; unfold hlcMergeReceive
+    have hbad : r.ms >= HLC_CEILING_MS \/ r.ctr > HLC_MAX_COUNTER := by unfold Hlc.valid at hinv; omega
     simp [hbad]
-  · intro hrv
-    unfold hlcMergeReceive
-    have hgood : ¬ (r.ms ≥ HLC_CEILING_MS ∨ r.ctr > HLC_MAX_COUNTER) := by
-      unfold Hlc.valid at hrv; omega
+  . intro hrv; unfold hlcMergeReceive
+    have hgood : Not (r.ms >= HLC_CEILING_MS \/ r.ctr > HLC_MAX_COUNTER) := by unfold Hlc.valid at hrv; omega
     simp [hgood]
-  · unfold hlcMergeReceive
-    simp only [hrm_ok, ite_false]
+  . unfold hlcMergeReceive; simp only [hrm_ok, ite_false]
     cases changed with
     | false => exact ⟨(l, false), rfl, hl⟩
     | true =>
       simp only [Bool.not_true, Bool.false_eq_true, ite_false, reduceCtorEq, false_and]
       exact ⟨hlcReceive l _ pt skew, rfl, (p4_hlc_receive_monotone_and_dominates l _ pt skew hl hrm_v).1⟩
-  · intro hsk
-    unfold hlcMergeReceive
-    simp only [hrm_ok, ite_false]
+  . intro hsk; unfold hlcMergeReceive; simp only [hrm_ok, ite_false]
     cases changed with
     | false => exact ⟨(l, false), rfl, hl⟩
     | true =>
       have hnsk : ¬ (HLC_CEILING_MS - 1 > pt + skew) := by omega
-      simp [hnsk]
-      exact (p4_hlc_receive_monotone_and_dominates l _ pt skew hl hrm_v).1
+      simp [hnsk]; exact (p4_hlc_receive_monotone_and_dominates l _ pt skew hl hrm_v).1
   · unfold hlcWriteForRegs
     cases hlcLocalEvent l pt with
     | none => rfl
@@ -2409,15 +2182,10 @@ theorem p4_ceiling_stamp_both_modes (mode : ClockMode) (l r : Hlc) (pt skew : Na
           some ⟨HLC_CEILING_MS - 1, HLC_MAX_COUNTER⟩ := rfl
       have hnone : hlcSucc ⟨HLC_CEILING_MS - 1, HLC_MAX_COUNTER⟩ = none := by
         unfold hlcSucc HLC_CEILING_MS HLC_MAX_COUNTER; decide
-      dsimp only
-      rw [hml]; dsimp only; rw [hnone]
+      dsimp only; rw [hml]; dsimp only; rw [hnone]
 
 private theorem maxHlcList_eq_none {xs : List Hlc} (h : maxHlcList xs = none) : xs = [] := by
-  cases xs with
-  | nil => rfl
-  | cons a as =>
-    unfold maxHlcList at h
-    cases h2 : maxHlcList as <;> simp [h2] at h
+  cases xs with | nil => rfl | cons a as => unfold maxHlcList at h; cases h2 : maxHlcList as <;> simp [h2] at h
 
 private theorem maxHlcList_mem {xs : List Hlc} {m : Hlc} (hm : maxHlcList xs = some m) :
     m ∈ xs ∧ ∀ x ∈ xs, x.packed ≤ m.packed := by
@@ -2427,24 +2195,15 @@ private theorem maxHlcList_mem {xs : List Hlc} {m : Hlc} (hm : maxHlcList xs = s
     unfold maxHlcList at hm
     cases hrest : maxHlcList rest with
     | none =>
-      rw [hrest] at hm; injection hm with heq; subst heq
-      have hnil := maxHlcList_eq_none hrest
-      subst hnil
-      exact ⟨List.Mem.head _, fun x hx => by cases hx with | head => exact Nat.le_refl _ | tail _ h => cases h⟩
+      rw [hrest] at hm; injection hm with heq; subst heq; have hnil := maxHlcList_eq_none hrest; subst hnil
+      exact .intro (List.Mem.head _) (fun x hx => by cases hx with | head => exact Nat.le_refl _ | tail _ h => cases h)
     | some m0 =>
-      rw [hrest] at hm; injection hm with heq; subst heq
-      have ⟨hmem0, hge0⟩ := ih hrest
-      by_cases hcmp : a.packed ≥ m0.packed
-      · simp only [hcmp, ite_true]
-        refine ⟨List.Mem.head _, fun x hx => ?_⟩
-        cases hx with
-        | head => exact Nat.le_refl _
-        | tail _ hxt => have := hge0 x hxt; omega
-      · simp only [hcmp, ite_false]
-        refine ⟨List.Mem.tail _ hmem0, fun x hx => ?_⟩
-        cases hx with
-        | head => omega
-        | tail _ hxt => exact hge0 x hxt
+      rw [hrest] at hm; injection hm with heq; subst heq; have (.intro hmem0 hge0) := ih hrest
+      by_cases hcmp : a.packed >= m0.packed
+      . simp only [hcmp, ite_true]; refine .intro (List.Mem.head _) (fun x hx => ?_)
+        cases hx with | head => exact Nat.le_refl _ | tail _ hxt => have := hge0 x hxt; omega
+      . simp only [hcmp, ite_false]; refine .intro (List.Mem.tail _ hmem0) (fun x hx => ?_)
+        cases hx with | head => omega | tail _ hxt => exact hge0 x hxt
 
 /-- P4(e) Register-Set Write Dominance (both empty and non-empty overwritten sets):
     `hlcWriteForRegs` returns `(ev, wv)` where `ev` equals `hlcLocalEvent` (untouched by quarantined
@@ -2459,35 +2218,24 @@ theorem p4_write_exceeds_register_set {l ev wv : Hlc} {pt : Nat} {overwritten : 
   cases hev : hlcLocalEvent l pt with
   | none => rw [hev] at hw; cases hw
   | some ev0 =>
-    rw [hev] at hw; dsimp only at hw
-    have ⟨hev_v, hlt_ev⟩ := p4_hlc_local_event_monotone hl hev
+    rw [hev] at hw; dsimp only at hw; have (.intro hev_v hlt_ev) := p4_hlc_local_event_monotone hl hev
     cases hmax : maxHlcList overwritten with
     | none =>
-      rw [hmax] at hw; injection hw with hp
-      have h1 : ev0 = ev := congrArg Prod.fst hp
-      have h2 : ev0 = wv := congrArg Prod.snd hp
-      subst h1; subst h2
-      have hnil := maxHlcList_eq_none hmax
-      subst hnil
-      refine ⟨hev_v, hev_v, hlt_ev, hlt_ev, ?_, rfl⟩
-      intro _ hr; cases hr
+      rw [hmax] at hw; injection hw with hp; have h1 : ev0 = ev := congrArg Prod.fst hp
+      have h2 : ev0 = wv := congrArg Prod.snd hp; subst h1; subst h2; have hnil := maxHlcList_eq_none hmax; subst hnil
+      refine .intro hev_v (.intro hev_v (.intro hlt_ev (.intro hlt_ev (.intro ?_ rfl)))); intro _ hr; cases hr
     | some ho =>
-      rw [hmax] at hw; dsimp only at hw
-      have ⟨hho_mem, hho_max⟩ := maxHlcList_mem hmax
+      rw [hmax] at hw; dsimp only at hw; have (.intro hho_mem hho_max) := maxHlcList_mem hmax
       have hho_v := hregs ho hho_mem
       cases hsh : hlcSucc ho with
       | none => rw [hsh] at hw; cases hw
       | some sh0 =>
-        rw [hsh] at hw; injection hw with hp
-        have h1 : ev0 = ev := congrArg Prod.fst hp
-        have h2 : (if ev0.packed ≥ sh0.packed then ev0 else sh0) = wv := congrArg Prod.snd hp
-        subst h1
-        have ⟨hsh_v, hlt_sh⟩ := p4_hlc_succ_valid_and_gt hho_v hsh
-        by_cases hcmp : ev0.packed ≥ sh0.packed
-        · simp only [hcmp, ite_true] at h2; subst h2
-          refine ⟨hev_v, hev_v, hlt_ev, hlt_ev, fun r hr => ?_, rfl⟩
-          have hrm := hho_max r hr
-          unfold Hlc.lt at hlt_sh ⊢; omega
+        rw [hsh] at hw; injection hw with hp; have h1 : ev0 = ev := congrArg Prod.fst hp
+        have h2 : (if ev0.packed >= sh0.packed then ev0 else sh0) = wv := congrArg Prod.snd hp; subst h1
+        have (.intro hsh_v hlt_sh) := p4_hlc_succ_valid_and_gt hho_v hsh; by_cases hcmp : ev0.packed >= sh0.packed
+        . simp only [hcmp, ite_true] at h2; subst h2
+          refine .intro hev_v (.intro hev_v (.intro hlt_ev (.intro hlt_ev (.intro (fun r hr => ?_) rfl))))
+          have hrm := hho_max r hr; unfold Hlc.lt at hlt_sh |-; omega
         · simp only [hcmp, ite_false] at h2; subst h2
           refine ⟨hev_v, hsh_v, hlt_ev, ?_, fun r hr => ?_, rfl⟩
           · unfold Hlc.lt at hlt_ev ⊢; omega
@@ -2517,20 +2265,16 @@ theorem p4_recover_clock_ignores_quarantined_and_continues
   dsimp only
   have hfilt : filterPersistedClocks (pre ++ .quarantinedReg q :: post) =
       filterPersistedClocks (pre ++ post) := by
-    rw [filterPersistedClocks_append, filterPersistedClocks_append]
-    rfl
+    rw [filterPersistedClocks_append, filterPersistedClocks_append]; rfl
   refine ⟨?_, ?_, ?_, ?_⟩
   · unfold recoverLocalClock; rw [hfilt]
   · unfold recoverLocalClock
     cases hmax : maxHlcList (filterPersistedClocks (pre ++ post)) with
     | none => unfold Hlc.valid HLC_CEILING_MS HLC_MAX_COUNTER; dsimp only; omega
     | some m => exact hvalid m (maxHlcList_mem hmax).1
-  · intro r hr
-    unfold recoverLocalClock
+  . intro r hr; unfold recoverLocalClock
     cases hmax : maxHlcList (filterPersistedClocks (pre ++ post)) with
-    | none =>
-      have hnil := maxHlcList_eq_none hmax
-      rw [hnil] at hr; cases hr
+    | none => have hnil := maxHlcList_eq_none hmax; rw [hnil] at hr; cases hr
     | some m => exact (maxHlcList_mem hmax).2 r hr
   · intro hctr
     have hv : (recoverLocalClock (pre ++ post)).valid := by
@@ -2540,8 +2284,7 @@ theorem p4_recover_clock_ignores_quarantined_and_continues
       | some m => exact hvalid m (maxHlcList_mem hmax).1
     unfold hlcLocalEvent hlcSucc
     have hnotgt : ¬ (recoverLocalClock (pre ++ post)).ms > (recoverLocalClock (pre ++ post)).ms := by omega
-    have hms_lt : (recoverLocalClock (pre ++ post)).ms < HLC_CEILING_MS := hv.1
-    simp [hnotgt, hctr, hms_lt]
+    have hms_lt : (recoverLocalClock (pre ++ post)).ms < HLC_CEILING_MS := hv.1; simp [hnotgt, hctr, hms_lt]
 
 -- ===========================================================================
 -- P5: Executable Read-Tracing Binary Decoders & Explicit CRC32C Bridge
@@ -2627,41 +2370,34 @@ def readU60LE (buf : List UInt8) (off : Nat) : Option (Nat × ReadOp) :=
   else
     none
 
-private theorem allReads_append {n : Nat} {a b : List ReadOp}
-    (ha : AllReadsInBounds n a) (hb : AllReadsInBounds n b) :
+private theorem allReads_append {n : Nat} {a b : List ReadOp} (ha : AllReadsInBounds n a) (hb : AllReadsInBounds n b) :
     AllReadsInBounds n (a ++ b) := by
-  intro op hop
-  rcases List.mem_append.mp hop with h1 | h2
+  intro op hop; rcases List.mem_append.mp hop with h1 | h2
   · exact ha op h1
   · exact hb op h2
 
 private theorem readU8_in_bounds {buf : List UInt8} {off v : Nat} {op : ReadOp}
     (h : readU8 buf off = some (v, op)) : op.off + op.len ≤ buf.length := by
-  unfold readU8 at h
-  split at h
+  unfold readU8 at h; split at h
   · injection h with hp; have := congrArg Prod.snd hp; subst this; dsimp only; omega
   · cases h
 
 private theorem readU16LE_in_bounds {buf : List UInt8} {off v : Nat} {op : ReadOp}
     (h : readU16LE buf off = some (v, op)) : op.off + op.len ≤ buf.length := by
-  unfold readU16LE at h
-  split at h
+  unfold readU16LE at h; split at h
   · injection h with hp; have := congrArg Prod.snd hp; subst this; dsimp only; omega
   · cases h
 
 private theorem readU32LE_in_bounds {buf : List UInt8} {off v : Nat} {op : ReadOp}
     (h : readU32LE buf off = some (v, op)) : op.off + op.len ≤ buf.length := by
-  unfold readU32LE at h
-  split at h
+  unfold readU32LE at h; split at h
   · injection h with hp; have := congrArg Prod.snd hp; subst this; dsimp only; omega
   · cases h
 
 private theorem readU60LE_in_bounds {buf : List UInt8} {off v : Nat} {op : ReadOp}
     (h : readU60LE buf off = some (v, op)) : op.off + op.len ≤ buf.length := by
-  unfold readU60LE at h
-  split at h
-  · dsimp only at h
-    split at h
+  unfold readU60LE at h; split at h
+  . dsimp only at h; split at h
     · injection h with hp; have := congrArg Prod.snd hp; subst this; dsimp only; omega
     · cases h
   · cases h
@@ -2727,8 +2463,7 @@ private theorem readAttemptU32LE_op (buf : List UInt8) (off : Nat) :
 
 private theorem readAttemptU60LE_op (buf : List UInt8) (off : Nat) :
     (readAttemptU60LE buf off).2 = ⟨off, 8⟩ := by
-  unfold readAttemptU60LE
-  split
+  unfold readAttemptU60LE; split
   · dsimp only; split <;> rfl
   · rfl
 
@@ -2742,15 +2477,13 @@ private theorem readAttemptU32LE_some {buf : List UInt8} {off : Nat} (h : off + 
 
 private theorem readAttemptU8_val {buf : List UInt8} {off v : Nat}
     (h : (readAttemptU8 buf off).1 = some v) : v = byteAt buf off ∧ off + 1 ≤ buf.length := by
-  unfold readAttemptU8 at h
-  split at h
+  unfold readAttemptU8 at h; split at h
   · injection h with heq; exact ⟨heq.symm, by omega⟩
   · cases h
 
 private theorem readAttemptU32LE_val {buf : List UInt8} {off v : Nat}
     (h : (readAttemptU32LE buf off).1 = some v) : v = readU32Val buf off ∧ off + 4 ≤ buf.length := by
-  unfold readAttemptU32LE at h
-  split at h
+  unfold readAttemptU32LE at h; split at h
   · injection h with heq; exact ⟨heq.symm, by omega⟩
   · cases h
 
@@ -2921,15 +2654,11 @@ def readSpan (buf : List UInt8) (off len endOff : Nat) : Option (Nat × ReadOp) 
     none
 
 private theorem readSpan_in_bounds {buf : List UInt8} {off len endOff nextOff : Nat} {op : ReadOp}
-    (h : readSpan buf off len endOff = some (nextOff, op)) :
-    op.off + op.len ≤ buf.length := by
-  unfold readSpan at h
-  split at h
+    (h : readSpan buf off len endOff = some (nextOff, op)) : op.off + op.len <= buf.length := by
+  unfold readSpan at h; split at h
   · injection h with hp
     have := congrArg Prod.snd hp
-    subst this
-    dsimp only
-    omega
+    subst this; dsimp only; omega
   · cases h
 
 /-- Byte-driven `ADMC` v1 `DbVal` decoder matching `lib/db_mobile/sync_codec.aln` (`read-dbval`):
@@ -3306,14 +3035,12 @@ def decAdmcEnvelope (crc : CrcOracle) (buf : List UInt8) : Bool × List ReadOp :
 theorem p5_adml_header_decoder_safe (crc : CrcOracle) (buf : List UInt8) :
     let r := decAdmlHeader crc buf
     AllReadsInBounds buf.length r.2 ∧ (r.1 = true → crc 0 32 = true) := by
-  dsimp only; unfold decAdmlHeader AllReadsInBounds ADML_HEADER_BYTES
-  split
+  dsimp only; unfold decAdmlHeader AllReadsInBounds ADML_HEADER_BYTES; split
   · constructor
     · intro op hop; cases hop
     · intro h; cases h
   · constructor
-    · intro op hop
-      simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
+    . intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
       rcases hop with rfl | rfl <;> dsimp only <;> omega
     · intro h; exact h
 
@@ -3328,8 +3055,7 @@ theorem p5_adml_frame_decoder_safe (crc : SaltedFrameCrcOracle) (salt : Nat)
       readU32LE buf off = some (payLen, ⟨off, 4⟩) ∧
       crc salt off 16 0 0 = true ∧
       crc salt off 16 (off + ADML_FRAME_HDR_BYTES) payLen = true) := by
-  dsimp only; unfold decAdmlFrame ADML_FRAME_HDR_BYTES ADML_FRAME_TRL_BYTES
-  split
+  dsimp only; unfold decAdmlFrame ADML_FRAME_HDR_BYTES ADML_FRAME_TRL_BYTES; split
   · exact ⟨(fun _ h => by cases h), (fun h => by cases h)⟩
   · rename_i hge
     cases hlen : readU32LE buf off with
@@ -3338,36 +3064,27 @@ theorem p5_adml_frame_decoder_safe (crc : SaltedFrameCrcOracle) (salt : Nat)
       cases hop : readU32LE buf (off + 4) with
       | none => exact ⟨(fun _ h => by cases h), (fun h => by cases h)⟩
       | some pOp =>
-        rcases pLen with ⟨payLen, lenOp⟩; rcases pOp with ⟨_, opOp⟩
-        dsimp only
-        have hlen_ib := readU32LE_in_bounds hlen
-        have hop_ib := readU32LE_in_bounds hop
+        cases pLen; rename_i payLen lenOp; cases pOp; rename_i _ opOp; dsimp only
+        have hlen_ib := readU32LE_in_bounds hlen; have hop_ib := readU32LE_in_bounds hop
         have hlen_op : lenOp = ⟨off, 4⟩ := by
-          unfold readU32LE at hlen
-          split at hlen
+          unfold readU32LE at hlen; split at hlen
           · injection hlen with hp; exact (congrArg Prod.snd hp).symm
           · cases hlen
         split
-        · refine ⟨?_, (fun h => by cases h)⟩
-          intro op hmem
-          simp only [List.mem_cons, List.not_mem_nil, or_false] at hmem
-          rcases hmem with rfl | rfl | rfl | rfl
+        . refine .intro ?_ (fun h => by cases h); intro op hmem
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at hmem; rcases hmem with rfl | rfl | rfl | rfl
           · exact hlen_ib
           · exact hop_ib
           · dsimp only; omega
           · dsimp only; omega
-        · rename_i hgood
-          split
-          · refine ⟨?_, (fun h => by cases h)⟩
-            intro op hmem
-            simp only [List.mem_cons, List.not_mem_nil, or_false] at hmem
-            rcases hmem with rfl | rfl | rfl | rfl
+        . rename_i hgood; split
+          . refine .intro ?_ (fun h => by cases h); intro op hmem
+            simp only [List.mem_cons, List.not_mem_nil, or_false] at hmem; rcases hmem with rfl | rfl | rfl | rfl
             · exact hlen_ib
             · exact hop_ib
             · dsimp only; omega
             · dsimp only; omega
-          · rename_i hpay_ge
-            refine ⟨?_, ?_⟩
+          . rename_i hpay_ge; refine .intro ?_ ?_
             · intro op hmem
               simp only [List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at hmem
               rcases hmem with rfl | rfl | rfl | rfl | rfl | rfl
@@ -3377,8 +3094,7 @@ theorem p5_adml_frame_decoder_safe (crc : SaltedFrameCrcOracle) (salt : Nat)
               · dsimp only; omega
               · dsimp only; omega
               · dsimp only; omega
-            · intro hok
-              refine ⟨payLen, ?_, ?_, hok⟩
+            . intro hok; refine .intro payLen (.intro ?_ (.intro ?_ hok))
               · rw [← hlen_op]
               · cases hc : crc salt off 16 0 0
                 · rw [hc] at hgood; exact False.elim (hgood rfl)
@@ -3393,38 +3109,29 @@ theorem p5_adms_segment_decoder_safe (crc : CrcOracle) (buf : List UInt8) :
       readU60LE buf 64 = some (payLen, ⟨64, 8⟩) ∧
       ADMS_HEADER_BYTES + payLen + ADMS_CRC_BYTES = buf.length ∧
       crc 0 (ADMS_HEADER_BYTES + payLen) = true) := by
-  dsimp only; unfold decAdmsSegment ADMS_HEADER_BYTES ADMS_CRC_BYTES
-  split
+  dsimp only; unfold decAdmsSegment ADMS_HEADER_BYTES ADMS_CRC_BYTES; split
   · exact ⟨(fun _ h => by cases h), (fun h => by cases h)⟩
   · rename_i hge
     have h0 : AllReadsInBounds buf.length [⟨0, 80⟩] := by
-      intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
-      rcases hop with rfl; dsimp only; omega
+      intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop; rcases hop with rfl; dsimp only; omega
     cases hlen : readU60LE buf 64 with
     | none => exact ⟨h0, (fun h => by cases h)⟩
     | some pair =>
-      rcases pair with ⟨payLen, lenOp⟩
-      dsimp only
-      have hlen_ib := readU60LE_in_bounds hlen
+      cases pair; rename_i payLen lenOp; dsimp only; have hlen_ib := readU60LE_in_bounds hlen
       have hlen_op : lenOp = ⟨64, 8⟩ := by
-        unfold readU60LE at hlen
-        split at hlen
-        · dsimp only at hlen
-          split at hlen
+        unfold readU60LE at hlen; split at hlen
+        . dsimp only at hlen; split at hlen
           · injection hlen with hp; exact (congrArg Prod.snd hp).symm
           · cases hlen
         · cases hlen
       have hops2 : AllReadsInBounds buf.length ([⟨0, 80⟩] ++ [lenOp]) := by
-        apply allReads_append h0
-        intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
+        apply allReads_append h0; intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
         rcases hop with rfl; exact hlen_ib
       split
       · exact ⟨hops2, (fun h => by cases h)⟩
-      · rename_i heq
-        have hsum : 80 + payLen + 4 = buf.length := by omega
+      . rename_i heq; have hsum : 80 + payLen + 4 = buf.length := by omega
         refine ⟨allReads_append hops2 ?_, fun hok => ⟨payLen, ?_, hsum, hok⟩⟩
-        · intro op hop
-          simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
+        . intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
           rcases hop with rfl | rfl <;> dsimp only <;> omega
         · rw [← hlen_op]
 
@@ -3434,15 +3141,12 @@ theorem p5_admn_slot_decoder_safe (crc : CrcOracle) (buf : List UInt8) :
     let r := decAdmnSlot crc buf
     AllReadsInBounds buf.length r.2 ∧ (r.1 = true → crc 0 ADMN_CRC_OFFSET = true) := by
   dsimp only
-  unfold decAdmnSlot ADMN_SLOT_BYTES ADMN_HEADER_BYTES ADMN_CRC_OFFSET
-    ADMN_MAX_STRUCTS ADMN_MAX_SEGS ADMN_MAX_LOGS
+  unfold decAdmnSlot ADMN_SLOT_BYTES ADMN_HEADER_BYTES ADMN_CRC_OFFSET ADMN_MAX_STRUCTS ADMN_MAX_SEGS ADMN_MAX_LOGS
   split
   · exact ⟨(fun _ h => by cases h), (fun h => by cases h)⟩
-  · rename_i hsz
-    have hbuf : buf.length = 65536 := by omega
+  . rename_i hsz; have hbuf : buf.length = 65536 := by omega
     have hops1 : AllReadsInBounds buf.length [⟨0, 96⟩, ⟨65532, 4⟩] := by
-      intro op hop
-      simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
+      intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
       rcases hop with rfl | rfl <;> dsimp only <;> omega
     split
     · exact ⟨hops1, (fun h => by cases h)⟩
@@ -3457,21 +3161,16 @@ theorem p5_admn_slot_decoder_safe (crc : CrcOracle) (buf : List UInt8) :
           cases hl : readU16LE buf 92 with
           | none => exact ⟨hops1, (fun h => by cases h)⟩
           | some pL =>
-            rcases pS with ⟨ns, opS⟩; rcases pG with ⟨ng, opG⟩; rcases pL with ⟨nl, opL⟩
-            dsimp only
+            cases pS; rename_i ns opS; cases pG; rename_i ng opG; cases pL; rename_i nl opL; dsimp only
             have hops2 : AllReadsInBounds buf.length ([⟨0, 96⟩, ⟨65532, 4⟩] ++ [opS, opG, opL]) := by
-              apply allReads_append hops1
-              intro op hop
-              simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
+              apply allReads_append hops1; intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
               rcases hop with rfl | rfl | rfl
               · exact readU16LE_in_bounds hs
               · exact readU16LE_in_bounds hg
               · exact readU16LE_in_bounds hl
             split
             · exact ⟨hops2, (fun h => by cases h)⟩
-            · rename_i hcaps
-              refine ⟨allReads_append hops2 ?_, fun _ => hcrc_t⟩
-              intro op hop
+            . rename_i hcaps; refine .intro (allReads_append hops2 ?_) (fun _ => hcrc_t); intro op hop
               simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
               rcases hop with rfl | rfl | rfl | rfl <;> dsimp only <;> omega
 
@@ -3482,67 +3181,47 @@ private theorem decAdmqItems_in_bounds (remDepth count : Nat) (buf : List UInt8)
     induction count generalizing off with
     | zero => intro op hop; simp [decAdmqItems] at hop
     | succ c ihc =>
-      unfold decAdmqItems
-      split
+      unfold decAdmqItems; split
       · intro op hop; cases hop
       · rename_i hok
         cases ht : readU8 buf off with
         | none => intro op hop; cases hop
         | some pt =>
-          rcases pt with ⟨tag, opTag⟩
-          have htag_ib := readU8_in_bounds ht
-          dsimp only
-          split
+          cases pt; rename_i tag opTag; have htag_ib := readU8_in_bounds ht; dsimp only; split
           · intro op hop; cases hop with | head => exact htag_ib | tail _ h => exact ihc _ op h
           · split
             · split
               · intro op hop; cases hop with | head => exact htag_ib | tail _ h => cases h
-              · rename_i _ _ h8
-                intro op hop
+              . rename_i _ _ h8; intro op hop
                 cases hop with
                 | head => exact htag_ib
-                | tail _ h =>
-                  cases h with
-                  | head => dsimp only; omega
-                  | tail _ h2 => exact ihc _ op h2
+                | tail _ h => cases h with | head => dsimp only; omega | tail _ h2 => exact ihc _ op h2
             · split
               · split
                 · intro op hop; cases hop with | head => exact htag_ib | tail _ h => cases h
                 · cases hl : readU32LE buf (off + 1) with
                   | none => intro op hop; cases hop with | head => exact htag_ib | tail _ h => cases h
                   | some pl =>
-                    rcases pl with ⟨slen, opLen⟩
-                    have hlen_ib := readU32LE_in_bounds hl
-                    dsimp only
-                    split
-                    · intro op hop
-                      simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
+                    cases pl; rename_i slen opLen; have hlen_ib := readU32LE_in_bounds hl; dsimp only; split
+                    . intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
                       rcases hop with rfl | rfl
                       · exact htag_ib
                       · exact hlen_ib
-                    · rename_i hfit
-                      intro op hop
+                    . rename_i hfit; intro op hop
                       cases hop with
                       | head => exact htag_ib
                       | tail _ h =>
                         cases h with
                         | head => exact hlen_ib
-                        | tail _ h2 =>
-                          cases h2 with
-                          | head => dsimp only; omega
-                          | tail _ h3 => exact ihc _ op h3
+                        | tail _ h2 => cases h2 with | head => dsimp only; omega | tail _ h3 => exact ihc _ op h3
               · split
                 · split
                   · intro op hop; cases hop with | head => exact htag_ib | tail _ h => cases h
                   · cases hc : readU32LE buf (off + 1) with
                     | none => intro op hop; cases hop with | head => exact htag_ib | tail _ h => cases h
                     | some pc =>
-                      rcases pc with ⟨nSub, opCnt⟩
-                      have hcnt_ib := readU32LE_in_bounds hc
-                      dsimp only
-                      split
-                      · intro op hop
-                        simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
+                      cases pc; rename_i nSub opCnt; have hcnt_ib := readU32LE_in_bounds hc; dsimp only; split
+                      . intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
                         rcases hop with rfl | rfl
                         · exact htag_ib
                         · exact hcnt_ib
@@ -3550,12 +3229,8 @@ private theorem decAdmqItems_in_bounds (remDepth count : Nat) (buf : List UInt8)
                         · intro op hop
                           cases hop with
                           | head => exact htag_ib
-                          | tail _ h =>
-                            cases h with
-                            | head => exact hcnt_ib
-                            | tail _ h2 => exact ihc _ op h2
-                        · intro op hop
-                          simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
+                          | tail _ h => cases h with | head => exact hcnt_ib | tail _ h2 => exact ihc _ op h2
+                        . intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
                           rcases hop with rfl | rfl
                           · exact htag_ib
                           · exact hcnt_ib
@@ -3564,67 +3239,47 @@ private theorem decAdmqItems_in_bounds (remDepth count : Nat) (buf : List UInt8)
     induction count generalizing off with
     | zero => intro op hop; simp [decAdmqItems] at hop
     | succ c ihc =>
-      unfold decAdmqItems
-      split
+      unfold decAdmqItems; split
       · intro op hop; cases hop
       · rename_i hok
         cases ht : readU8 buf off with
         | none => intro op hop; cases hop
         | some pt =>
-          rcases pt with ⟨tag, opTag⟩
-          have htag_ib := readU8_in_bounds ht
-          dsimp only
-          split
+          cases pt; rename_i tag opTag; have htag_ib := readU8_in_bounds ht; dsimp only; split
           · intro op hop; cases hop with | head => exact htag_ib | tail _ h => exact ihc _ op h
           · split
             · split
               · intro op hop; cases hop with | head => exact htag_ib | tail _ h => cases h
-              · rename_i _ _ h8
-                intro op hop
+              . rename_i _ _ h8; intro op hop
                 cases hop with
                 | head => exact htag_ib
-                | tail _ h =>
-                  cases h with
-                  | head => dsimp only; omega
-                  | tail _ h2 => exact ihc _ op h2
+                | tail _ h => cases h with | head => dsimp only; omega | tail _ h2 => exact ihc _ op h2
             · split
               · split
                 · intro op hop; cases hop with | head => exact htag_ib | tail _ h => cases h
                 · cases hl : readU32LE buf (off + 1) with
                   | none => intro op hop; cases hop with | head => exact htag_ib | tail _ h => cases h
                   | some pl =>
-                    rcases pl with ⟨slen, opLen⟩
-                    have hlen_ib := readU32LE_in_bounds hl
-                    dsimp only
-                    split
-                    · intro op hop
-                      simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
+                    cases pl; rename_i slen opLen; have hlen_ib := readU32LE_in_bounds hl; dsimp only; split
+                    . intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
                       rcases hop with rfl | rfl
                       · exact htag_ib
                       · exact hlen_ib
-                    · rename_i hfit
-                      intro op hop
+                    . rename_i hfit; intro op hop
                       cases hop with
                       | head => exact htag_ib
                       | tail _ h =>
                         cases h with
                         | head => exact hlen_ib
-                        | tail _ h2 =>
-                          cases h2 with
-                          | head => dsimp only; omega
-                          | tail _ h3 => exact ihc _ op h3
+                        | tail _ h2 => cases h2 with | head => dsimp only; omega | tail _ h3 => exact ihc _ op h3
               · split
                 · split
                   · intro op hop; cases hop with | head => exact htag_ib | tail _ h => cases h
                   · cases hc : readU32LE buf (off + 1) with
                     | none => intro op hop; cases hop with | head => exact htag_ib | tail _ h => cases h
                     | some pc =>
-                      rcases pc with ⟨nSub, opCnt⟩
-                      have hcnt_ib := readU32LE_in_bounds hc
-                      dsimp only
-                      split
-                      · intro op hop
-                        simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
+                      cases pc; rename_i nSub opCnt; have hcnt_ib := readU32LE_in_bounds hc; dsimp only; split
+                      . intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
                         rcases hop with rfl | rfl
                         · exact htag_ib
                         · exact hcnt_ib
@@ -3632,10 +3287,7 @@ private theorem decAdmqItems_in_bounds (remDepth count : Nat) (buf : List UInt8)
                         · intro op hop
                           cases hop with
                           | head => exact htag_ib
-                          | tail _ h =>
-                            cases h with
-                            | head => exact hcnt_ib
-                            | tail _ h2 => exact ihc _ op h2
+                          | tail _ h => cases h with | head => exact hcnt_ib | tail _ h2 => exact ihc _ op h2
                         · have hsub_ib := ihd nSub (off + 1 + 4)
                           cases hsub : decAdmqItems d nSub buf (off + 1 + 4) endOff with
                           | mk subRes subOps =>
@@ -3645,10 +3297,7 @@ private theorem decAdmqItems_in_bounds (remDepth count : Nat) (buf : List UInt8)
                               intro op hop
                               cases hop with
                               | head => exact htag_ib
-                              | tail _ h =>
-                                cases h with
-                                | head => exact hcnt_ib
-                                | tail _ h2 => exact hsub_ib op h2
+                              | tail _ h => cases h with | head => exact hcnt_ib | tail _ h2 => exact hsub_ib op h2
                             | some nextOff =>
                               intro op hop
                               cases hop with
@@ -3670,23 +3319,18 @@ theorem p5_cursor_decoder_safe (crc : CrcOracle) (buf : List UInt8) :
       ADMQ_MIN_BYTES ≤ buf.length ∧
       crc 0 (buf.length - 4) = true ∧
       (decAdmqItems (ADMQ_MAX_DEPTH - 1) 1 buf ADMQ_HEADER_BYTES (buf.length - 4)).1 = some (buf.length - 4)) := by
-  dsimp only; unfold decAdmqEnvelope ADMQ_MIN_BYTES ADMQ_HEADER_BYTES
-  by_cases hlt : buf.length < 21
-  · simp only [hlt, ite_true]
-    exact ⟨(fun _ h => by cases h), (fun h => by cases h)⟩
+  dsimp only; unfold decAdmqEnvelope ADMQ_MIN_BYTES ADMQ_HEADER_BYTES; by_cases hlt : buf.length < 21
+  . simp only [hlt, ite_true]; exact .intro (fun _ h => by cases h) (fun h => by cases h)
   · simp only [hlt, ite_false]
     have hops1 : AllReadsInBounds buf.length [⟨0, 16⟩, ⟨buf.length - 4, 4⟩] := by
-      intro op hop
-      simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
+      intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
       rcases hop with rfl | rfl <;> dsimp only <;> omega
     cases htot : readU32LE buf 8 with
     | none => exact ⟨hops1, (fun h => by cases h)⟩
     | some ptot =>
-      rcases ptot with ⟨totLen, opTot⟩
-      dsimp only
+      cases ptot; rename_i totLen opTot; dsimp only
       have hops2 : AllReadsInBounds buf.length ([⟨0, 16⟩, ⟨buf.length - 4, 4⟩] ++ [opTot]) := by
-        apply allReads_append hops1
-        intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
+        apply allReads_append hops1; intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
         rcases hop with rfl; exact readU32LE_in_bounds htot
       split
       · exact ⟨hops2, (fun h => by cases h)⟩
@@ -3700,35 +3344,25 @@ theorem p5_cursor_decoder_safe (crc : CrcOracle) (buf : List UInt8) :
           have hit_ib := decAdmqItems_in_bounds (ADMQ_MAX_DEPTH - 1) 1 buf 16 (buf.length - 4)
           cases hdec : decAdmqItems (ADMQ_MAX_DEPTH - 1) 1 buf 16 (buf.length - 4) with
           | mk res itemOps =>
-            rw [hdec] at hit_ib
-            have hall := allReads_append hops2 hit_ib
+            rw [hdec] at hit_ib; have hall := allReads_append hops2 hit_ib
             cases res with
             | none => exact ⟨hall, (fun h => by cases h)⟩
             | some finalOff =>
-              refine ⟨hall, fun hacc => ?_⟩
-              have hfin : finalOff = buf.length - 4 := of_decide_eq_true hacc
-              exact ⟨by omega, hcrc_t, by rw [hfin]⟩
+              refine .intro hall (fun hacc => ?_); have hfin : finalOff = buf.length - 4 := of_decide_eq_true hacc
+              exact .intro (by omega) (.intro hcrc_t (by rw [hfin]))
 
 private theorem allReads_cons {n : Nat} {op : ReadOp} {ops : List ReadOp}
-    (h1 : op.off + op.len ≤ n) (h2 : AllReadsInBounds n ops) :
-    AllReadsInBounds n (op :: ops) := by
-  intro x hx
-  cases hx with
-  | head => exact h1
-  | tail _ h => exact h2 x h
+    (h1 : op.off + op.len <= n) (h2 : AllReadsInBounds n ops) : AllReadsInBounds n (op :: ops) := by
+  intro x hx; cases hx with | head => exact h1 | tail _ h => exact h2 x h
 
 private theorem decAdmcDbVal_in_bounds (buf : List UInt8) (off endOff : Nat) :
     AllReadsInBounds buf.length (decAdmcDbVal buf off endOff).2 := by
-  unfold decAdmcDbVal
-  split
+  unfold decAdmcDbVal; split
   · intro _ h; cases h
   · cases ht : readU8 buf off with
     | none => intro _ h; cases h
     | some pt =>
-      rcases pt with ⟨tag, opT⟩
-      have hT := readU8_in_bounds ht
-      dsimp only
-      split
+      cases pt; rename_i tag opT; have hT := readU8_in_bounds ht; dsimp only; split
       · exact allReads_cons hT (fun _ h => by cases h)
       · split
         · cases hs : readSpan buf (off + 1) 1 endOff with
@@ -3744,9 +3378,7 @@ private theorem decAdmcDbVal_in_bounds (buf : List UInt8) (off endOff : Nat) :
               · cases hl : readU32LE buf (off + 1) with
                 | none => exact allReads_cons hT (fun _ h => by cases h)
                 | some pl =>
-                  rcases pl with ⟨slen, opL⟩
-                  have hL := readU32LE_in_bounds hl
-                  dsimp only
+                  cases pl; rename_i slen opL; have hL := readU32LE_in_bounds hl; dsimp only
                   cases hs : readSpan buf (off + 1 + 4) slen endOff with
                   | none => exact allReads_cons hT (allReads_cons hL (fun _ h => by cases h))
                   | some p =>
@@ -3763,18 +3395,12 @@ private theorem decAdmcCellCols_in_bounds (nc : Nat) (buf : List UInt8) (off end
     cases hs : readSpan buf off 20 endOff with
     | none => intro _ h; cases h
     | some p =>
-      rcases p with ⟨oTag, opH⟩
-      have hH := readSpan_in_bounds hs
-      dsimp only
-      split
+      cases p; rename_i oTag opH; have hH := readSpan_in_bounds hs; dsimp only; split
       · exact allReads_cons hH (fun _ h => by cases h)
       · cases ht : readU8 buf oTag with
         | none => exact allReads_cons hH (fun _ h => by cases h)
         | some pt =>
-          rcases pt with ⟨vtag, opT⟩
-          have hT := readU8_in_bounds ht
-          dsimp only
-          split
+          cases pt; rename_i vtag opT; have hT := readU8_in_bounds ht; dsimp only; split
           · exact allReads_cons hH (allReads_cons hT (ih (oTag + 1)))
           · split
             · have hv_ib := decAdmcDbVal_in_bounds buf (oTag + 1) endOff
@@ -3791,60 +3417,40 @@ private theorem decAdmcVecVals_in_bounds (nv : Nat) (buf : List UInt8) (off endO
   induction nv generalizing off with
   | zero => intro _ h; simp [decAdmcVecVals] at h
   | succ k ih =>
-    unfold decAdmcVecVals
-    have hv_ib := decAdmcDbVal_in_bounds buf off endOff
+    unfold decAdmcVecVals; have hv_ib := decAdmcDbVal_in_bounds buf off endOff
     cases hv : decAdmcDbVal buf off endOff with
     | mk vRes vOps =>
-      rw [hv] at hv_ib
-      cases vRes with
-      | none => exact hv_ib
-      | some nx => exact allReads_append hv_ib (ih nx)
+      rw [hv] at hv_ib; cases vRes with | none => exact hv_ib | some nx => exact allReads_append hv_ib (ih nx)
 
 private theorem decAdmcSyncRow_in_bounds (buf : List UInt8) (off endOff : Nat) :
     AllReadsInBounds buf.length (decAdmcSyncRow buf off endOff).2 := by
-  unfold decAdmcSyncRow
-  split
+  unfold decAdmcSyncRow; split
   · intro _ h; cases h
   · cases ht : readU8 buf off with
     | none => intro _ h; cases h
     | some pt =>
-      rcases pt with ⟨tag, opT⟩
-      have hT := readU8_in_bounds ht
-      dsimp only
-      split
+      cases pt; rename_i tag opT; have hT := readU8_in_bounds ht; dsimp only; split
       · cases hs : readSpan buf (off + 1) 25 endOff with
         | none => exact allReads_cons hT (fun _ h => by cases h)
         | some pf =>
-          rcases pf with ⟨oNc, opFixed⟩
-          have hF := readSpan_in_bounds hs
-          dsimp only
-          split
+          cases pf; rename_i oNc opFixed; have hF := readSpan_in_bounds hs; dsimp only; split
           · exact allReads_cons hT (allReads_cons hF (fun _ h => by cases h))
           · cases hnc : readU16LE buf oNc with
             | none => exact allReads_cons hT (allReads_cons hF (fun _ h => by cases h))
             | some pnc =>
-              rcases pnc with ⟨nc, opNc⟩
-              have hNc := readU16LE_in_bounds hnc
-              dsimp only
-              split
+              cases pnc; rename_i nc opNc; have hNc := readU16LE_in_bounds hnc; dsimp only; split
               · exact allReads_cons hT (allReads_cons hF (allReads_cons hNc (fun _ h => by cases h)))
               · exact allReads_cons hT (allReads_cons hF (allReads_cons hNc (decAdmcCellCols_in_bounds nc buf (oNc + 2) endOff)))
       · split
         · cases hs : readSpan buf (off + 1) 24 endOff with
           | none => exact allReads_cons hT (fun _ h => by cases h)
           | some pf =>
-            rcases pf with ⟨oAl, opFixed⟩
-            have hF := readSpan_in_bounds hs
-            dsimp only
-            split
+            cases pf; rename_i oAl opFixed; have hF := readSpan_in_bounds hs; dsimp only; split
             · exact allReads_cons hT (allReads_cons hF (fun _ h => by cases h))
             · cases hal : readU8 buf oAl with
               | none => exact allReads_cons hT (allReads_cons hF (fun _ h => by cases h))
               | some pal =>
-                rcases pal with ⟨al, opAl⟩
-                have hAl := readU8_in_bounds hal
-                dsimp only
-                split
+                cases pal; rename_i al opAl; have hAl := readU8_in_bounds hal; dsimp only; split
                 · exact allReads_cons hT (allReads_cons hF (allReads_cons hAl (fun _ h => by cases h)))
                 · split
                   · split
@@ -3852,10 +3458,7 @@ private theorem decAdmcSyncRow_in_bounds (buf : List UInt8) (off endOff : Nat) :
                     · cases hnv : readU16LE buf (oAl + 1) with
                       | none => exact allReads_cons hT (allReads_cons hF (allReads_cons hAl (fun _ h => by cases h)))
                       | some pnv =>
-                        rcases pnv with ⟨nv, opNv⟩
-                        have hNv := readU16LE_in_bounds hnv
-                        dsimp only
-                        split
+                        cases pnv; rename_i nv opNv; have hNv := readU16LE_in_bounds hnv; dsimp only; split
                         · exact allReads_cons hT (allReads_cons hF (allReads_cons hAl (allReads_cons hNv (fun _ h => by cases h))))
                         · exact allReads_cons hT (allReads_cons hF (allReads_cons hAl (allReads_cons hNv (decAdmcVecVals_in_bounds nv buf (oAl + 1 + 2) endOff))))
                   · exact allReads_cons hT (allReads_cons hF (allReads_cons hAl (fun _ h => by cases h)))
@@ -3866,30 +3469,22 @@ private theorem decAdmcSyncRows_in_bounds (nr : Nat) (buf : List UInt8) (off end
   induction nr generalizing off with
   | zero => intro _ h; simp [decAdmcSyncRows] at h
   | succ k ih =>
-    unfold decAdmcSyncRows
-    have hr_ib := decAdmcSyncRow_in_bounds buf off endOff
+    unfold decAdmcSyncRows; have hr_ib := decAdmcSyncRow_in_bounds buf off endOff
     cases hr : decAdmcSyncRow buf off endOff with
     | mk rRes rOps =>
-      rw [hr] at hr_ib
-      cases rRes with
-      | none => exact hr_ib
-      | some nx => exact allReads_append hr_ib (ih nx)
+      rw [hr] at hr_ib; cases rRes with | none => exact hr_ib | some nx => exact allReads_append hr_ib (ih nx)
 
 private theorem decAdmcRowsForItems_in_bounds (ni : Nat) (buf : List UInt8) (off endOff : Nat) :
     AllReadsInBounds buf.length (decAdmcRowsForItems ni buf off endOff).2 := by
   induction ni generalizing off with
   | zero => intro _ h; simp [decAdmcRowsForItems] at h
   | succ k ih =>
-    unfold decAdmcRowsForItems
-    split
+    unfold decAdmcRowsForItems; split
     · intro _ h; cases h
     · cases ht : readU8 buf off with
       | none => intro _ h; cases h
       | some pt =>
-        rcases pt with ⟨tag, opT⟩
-        have hT := readU8_in_bounds ht
-        dsimp only
-        split
+        cases pt; rename_i tag opT; have hT := readU8_in_bounds ht; dsimp only; split
         · cases hs : readSpan buf (off + 1) 8 endOff with
           | none => exact allReads_cons hT (fun _ h => by cases h)
           | some pp => exact allReads_cons hT (allReads_cons (readSpan_in_bounds hs) (ih pp.1))
@@ -3908,16 +3503,12 @@ private theorem decAdmcReqItems_in_bounds (n : Nat) (buf : List UInt8) (off endO
   induction n generalizing off with
   | zero => intro _ h; simp [decAdmcReqItems] at h
   | succ k ih =>
-    unfold decAdmcReqItems
-    split
+    unfold decAdmcReqItems; split
     · intro _ h; cases h
     · cases ht : readU8 buf off with
       | none => intro _ h; cases h
       | some pt =>
-        rcases pt with ⟨tag, opT⟩
-        have hT := readU8_in_bounds ht
-        dsimp only
-        split
+        cases pt; rename_i tag opT; have hT := readU8_in_bounds ht; dsimp only; split
         · exact allReads_cons hT (ih (off + 1))
         · split
           · cases hs : readSpan buf (off + 1) 13 endOff with
@@ -3927,18 +3518,12 @@ private theorem decAdmcReqItems_in_bounds (n : Nat) (buf : List UInt8) (off endO
             · cases hs : readSpan buf (off + 1) 13 endOff with
               | none => exact allReads_cons hT (fun _ h => by cases h)
               | some pp =>
-                rcases pp with ⟨oHas, opP⟩
-                have hP := readSpan_in_bounds hs
-                dsimp only
-                split
+                cases pp; rename_i oHas opP; have hP := readSpan_in_bounds hs; dsimp only; split
                 · exact allReads_cons hT (allReads_cons hP (fun _ h => by cases h))
                 · cases hh : readU8 buf oHas with
                   | none => exact allReads_cons hT (allReads_cons hP (fun _ h => by cases h))
                   | some ph =>
-                    rcases ph with ⟨hasA, opH⟩
-                    have hH := readU8_in_bounds hh
-                    dsimp only
-                    split
+                    cases ph; rename_i hasA opH; have hH := readU8_in_bounds hh; dsimp only; split
                     · exact allReads_cons hT (allReads_cons hP (allReads_cons hH (ih (oHas + 1))))
                     · split
                       · cases hm : readSpan buf (oHas + 1) 8 endOff with
@@ -3949,18 +3534,12 @@ private theorem decAdmcReqItems_in_bounds (n : Nat) (buf : List UInt8) (off endO
               · cases hs : readSpan buf (off + 1) 4 endOff with
                 | none => exact allReads_cons hT (fun _ h => by cases h)
                 | some pp =>
-                  rcases pp with ⟨oNk, opTid⟩
-                  have hTid := readSpan_in_bounds hs
-                  dsimp only
-                  split
+                  cases pp; rename_i oNk opTid; have hTid := readSpan_in_bounds hs; dsimp only; split
                   · exact allReads_cons hT (allReads_cons hTid (fun _ h => by cases h))
                   · cases hnk : readU16LE buf oNk with
                     | none => exact allReads_cons hT (allReads_cons hTid (fun _ h => by cases h))
                     | some pnk =>
-                      rcases pnk with ⟨nk, opNk⟩
-                      have hNk := readU16LE_in_bounds hnk
-                      dsimp only
-                      split
+                      cases pnk; rename_i nk opNk; have hNk := readU16LE_in_bounds hnk; dsimp only; split
                       · exact allReads_cons hT (allReads_cons hTid (allReads_cons hNk (fun _ h => by cases h)))
                       · cases hpks : readSpan buf (oNk + 2) (nk * 8) endOff with
                         | none => exact allReads_cons hT (allReads_cons hTid (allReads_cons hNk (fun _ h => by cases h)))
@@ -3969,18 +3548,12 @@ private theorem decAdmcReqItems_in_bounds (n : Nat) (buf : List UInt8) (off endO
                 · cases hs : readSpan buf (off + 1) 4 endOff with
                   | none => exact allReads_cons hT (fun _ h => by cases h)
                   | some pp =>
-                    rcases pp with ⟨oNr, opTid⟩
-                    have hTid := readSpan_in_bounds hs
-                    dsimp only
-                    split
+                    cases pp; rename_i oNr opTid; have hTid := readSpan_in_bounds hs; dsimp only; split
                     · exact allReads_cons hT (allReads_cons hTid (fun _ h => by cases h))
                     · cases hnr : readU16LE buf oNr with
                       | none => exact allReads_cons hT (allReads_cons hTid (fun _ h => by cases h))
                       | some pnr =>
-                        rcases pnr with ⟨nr, opNr⟩
-                        have hNr := readU16LE_in_bounds hnr
-                        dsimp only
-                        split
+                        cases pnr; rename_i nr opNr; have hNr := readU16LE_in_bounds hnr; dsimp only; split
                         · exact allReads_cons hT (allReads_cons hTid (allReads_cons hNr (fun _ h => by cases h)))
                         · have hr_ib := decAdmcSyncRows_in_bounds nr buf (oNr + 2) endOff
                           cases hr : decAdmcSyncRows nr buf (oNr + 2) endOff with
@@ -3996,25 +3569,18 @@ private theorem decAdmcRespItems_in_bounds (n : Nat) (buf : List UInt8) (off end
   induction n generalizing off with
   | zero => intro _ h; simp [decAdmcRespItems] at h
   | succ k ih =>
-    unfold decAdmcRespItems
-    split
+    unfold decAdmcRespItems; split
     · intro _ h; cases h
     · cases ht : readU8 buf off with
       | none => intro _ h; cases h
       | some pt =>
-        rcases pt with ⟨tag, opT⟩
-        have hT := readU8_in_bounds ht
-        dsimp only
-        split
+        cases pt; rename_i tag opT; have hT := readU8_in_bounds ht; dsimp only; split
         · split
           · exact allReads_cons hT (fun _ h => by cases h)
           · cases hnr : readU16LE buf (off + 1) with
             | none => exact allReads_cons hT (fun _ h => by cases h)
             | some pnr =>
-              rcases pnr with ⟨nr, opNr⟩
-              have hNr := readU16LE_in_bounds hnr
-              dsimp only
-              split
+              cases pnr; rename_i nr opNr; have hNr := readU16LE_in_bounds hnr; dsimp only; split
               · exact allReads_cons hT (allReads_cons hNr (fun _ h => by cases h))
               · cases hs : readSpan buf (off + 1 + 2) (nr * 28) endOff with
                 | none => exact allReads_cons hT (allReads_cons hNr (fun _ h => by cases h))
@@ -4023,18 +3589,12 @@ private theorem decAdmcRespItems_in_bounds (n : Nat) (buf : List UInt8) (off end
           · cases hs : readSpan buf (off + 1) 13 endOff with
             | none => exact allReads_cons hT (fun _ h => by cases h)
             | some pp =>
-              rcases pp with ⟨oNc, opP⟩
-              have hP := readSpan_in_bounds hs
-              dsimp only
-              split
+              cases pp; rename_i oNc opP; have hP := readSpan_in_bounds hs; dsimp only; split
               · exact allReads_cons hT (allReads_cons hP (fun _ h => by cases h))
               · cases hnc : readU8 buf oNc with
                 | none => exact allReads_cons hT (allReads_cons hP (fun _ h => by cases h))
                 | some pnc =>
-                  rcases pnc with ⟨nc, opNc⟩
-                  have hNc := readU8_in_bounds hnc
-                  dsimp only
-                  split
+                  cases pnc; rename_i nc opNc; have hNc := readU8_in_bounds hnc; dsimp only; split
                   · exact allReads_cons hT (allReads_cons hP (allReads_cons hNc (fun _ h => by cases h)))
                   · cases hs2 : readSpan buf (oNc + 1) (nc * 24) endOff with
                     | none => exact allReads_cons hT (allReads_cons hP (allReads_cons hNc (fun _ h => by cases h)))
@@ -4043,18 +3603,12 @@ private theorem decAdmcRespItems_in_bounds (n : Nat) (buf : List UInt8) (off end
             · cases hs : readSpan buf (off + 1) 14 endOff with
               | none => exact allReads_cons hT (fun _ h => by cases h)
               | some pp =>
-                rcases pp with ⟨oNe, opP⟩
-                have hP := readSpan_in_bounds hs
-                dsimp only
-                split
+                cases pp; rename_i oNe opP; have hP := readSpan_in_bounds hs; dsimp only; split
                 · exact allReads_cons hT (allReads_cons hP (fun _ h => by cases h))
                 · cases hne : readU16LE buf oNe with
                   | none => exact allReads_cons hT (allReads_cons hP (fun _ h => by cases h))
                   | some pne =>
-                    rcases pne with ⟨ne, opNe⟩
-                    have hNe := readU16LE_in_bounds hne
-                    dsimp only
-                    split
+                    cases pne; rename_i ne opNe; have hNe := readU16LE_in_bounds hne; dsimp only; split
                     · exact allReads_cons hT (allReads_cons hP (allReads_cons hNe (fun _ h => by cases h)))
                     · cases hs2 : readSpan buf (oNe + 2) (ne * 32) endOff with
                       | none => exact allReads_cons hT (allReads_cons hP (allReads_cons hNe (fun _ h => by cases h)))
@@ -4063,18 +3617,12 @@ private theorem decAdmcRespItems_in_bounds (n : Nat) (buf : List UInt8) (off end
               · cases hs : readSpan buf (off + 1) 14 endOff with
                 | none => exact allReads_cons hT (fun _ h => by cases h)
                 | some pp =>
-                  rcases pp with ⟨oNr, opP⟩
-                  have hP := readSpan_in_bounds hs
-                  dsimp only
-                  split
+                  cases pp; rename_i oNr opP; have hP := readSpan_in_bounds hs; dsimp only; split
                   · exact allReads_cons hT (allReads_cons hP (fun _ h => by cases h))
                   · cases hnr : readU16LE buf oNr with
                     | none => exact allReads_cons hT (allReads_cons hP (fun _ h => by cases h))
                     | some pnr =>
-                      rcases pnr with ⟨nr, opNr⟩
-                      have hNr := readU16LE_in_bounds hnr
-                      dsimp only
-                      split
+                      cases pnr; rename_i nr opNr; have hNr := readU16LE_in_bounds hnr; dsimp only; split
                       · exact allReads_cons hT (allReads_cons hP (allReads_cons hNr (fun _ h => by cases h)))
                       · have hr_ib := decAdmcSyncRows_in_bounds nr buf (oNr + 2) endOff
                         cases hr : decAdmcSyncRows nr buf (oNr + 2) endOff with
@@ -4087,18 +3635,12 @@ private theorem decAdmcRespItems_in_bounds (n : Nat) (buf : List UInt8) (off end
                 · cases hs : readSpan buf (off + 1) 5 endOff with
                   | none => exact allReads_cons hT (fun _ h => by cases h)
                   | some pp =>
-                    rcases pp with ⟨oNi, opP⟩
-                    have hP := readSpan_in_bounds hs
-                    dsimp only
-                    split
+                    cases pp; rename_i oNi opP; have hP := readSpan_in_bounds hs; dsimp only; split
                     · exact allReads_cons hT (allReads_cons hP (fun _ h => by cases h))
                     · cases hni : readU16LE buf oNi with
                       | none => exact allReads_cons hT (allReads_cons hP (fun _ h => by cases h))
                       | some pni =>
-                        rcases pni with ⟨ni, opNi⟩
-                        have hNi := readU16LE_in_bounds hni
-                        dsimp only
-                        split
+                        cases pni; rename_i ni opNi; have hNi := readU16LE_in_bounds hni; dsimp only; split
                         · exact allReads_cons hT (allReads_cons hP (allReads_cons hNi (fun _ h => by cases h)))
                         · have hi_ib := decAdmcRowsForItems_in_bounds ni buf (oNi + 2) endOff
                           cases hi : decAdmcRowsForItems ni buf (oNi + 2) endOff with
@@ -4131,17 +3673,13 @@ theorem p5_admc_envelope_decoder_safe (crc : CrcOracle) (buf : List UInt8) :
       crc 0 (buf.length - 4) = true) := by
   dsimp only; unfold decAdmcEnvelope ADMC_HEADER_BYTES ADMC_MAX_MSG_BYTES ADMC_MAX_ITEMS
   by_cases hsz : buf.length > 3670016 ∨ buf.length < 64 + 6
-  · simp only [hsz, ite_true]
-    exact ⟨(fun _ h => by cases h), (fun h => by cases h)⟩
+  . simp only [hsz, ite_true]; exact .intro (fun _ h => by cases h) (fun h => by cases h)
   · simp only [hsz, ite_false]
     have hops1 : AllReadsInBounds buf.length [⟨0, 64⟩, ⟨buf.length - 4, 4⟩] := by
-      intro op hop
-      simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
+      intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
       rcases hop with rfl | rfl <;> dsimp only <;> omega
     cases hcrc : crc 0 (buf.length - 4) with
-    | false =>
-      simp only [Bool.not_false, ite_true]
-      exact ⟨hops1, (fun h => by cases h)⟩
+    | false => simp only [Bool.not_false, ite_true]; exact .intro hops1 (fun h => by cases h)
     | true =>
       simp only [Bool.not_true, Bool.false_eq_true, ite_false]
       cases hk : readU8 buf 5 with
@@ -4150,25 +3688,20 @@ theorem p5_admc_envelope_decoder_safe (crc : CrcOracle) (buf : List UInt8) :
         cases hst : readU16LE buf 6 with
         | none => exact ⟨hops1, (fun h => by cases h)⟩
         | some pst =>
-          rcases pk with ⟨kind, opK⟩; rcases pst with ⟨status, opSt⟩
-          dsimp only
+          cases pk; rename_i kind opK; cases pst; rename_i status opSt; dsimp only
           have hops2 : AllReadsInBounds buf.length ([⟨0, 64⟩, ⟨buf.length - 4, 4⟩] ++ [opK, opSt]) := by
-            apply allReads_append hops1
-            intro op hop
-            simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
+            apply allReads_append hops1; intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
             rcases hop with rfl | rfl
             · exact readU8_in_bounds hk
             · exact readU16LE_in_bounds hst
           by_cases hks : (kind = 1 ∧ status = 0) ∨ (kind = 2 ∧ status ≤ 9)
           · simp only [hks, ite_true]
             by_cases hfit : (if kind = 2 ∧ status = 4 then 64 + 32 else 64) + 2 > buf.length - 4
-            · simp only [hfit, ite_true]
-              exact ⟨hops2, (fun h => by cases h)⟩
+            . simp only [hfit, ite_true]; exact .intro hops2 (fun h => by cases h)
             · simp only [hfit, ite_false]
               have hfp_ib : AllReadsInBounds buf.length (if kind = 2 ∧ status = 4 then [⟨64, 32⟩] else []) := by
                 split
-                · rename_i hfp
-                  have hlen96 : 64 + 32 + 2 ≤ buf.length - 4 := by simp [hfp] at hfit; omega
+                . rename_i hfp; have hlen96 : 64 + 32 + 2 <= buf.length - 4 := by simp [hfp] at hfit; omega
                   intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
                   rcases hop with rfl; dsimp only; omega
                 · intro op hop; cases hop
@@ -4176,8 +3709,7 @@ theorem p5_admc_envelope_decoder_safe (crc : CrcOracle) (buf : List UInt8) :
               cases hcnt : readU16LE buf (if kind = 2 ∧ status = 4 then 64 + 32 else 64) with
               | none => exact ⟨hops2b, (fun h => by cases h)⟩
               | some pcnt =>
-                rcases pcnt with ⟨nItems, opCnt⟩
-                dsimp only
+                cases pcnt; rename_i nItems opCnt; dsimp only
                 have hops3 : AllReadsInBounds buf.length
                     (([⟨0, 64⟩, ⟨buf.length - 4, 4⟩] ++ [opK, opSt]) ++
                       (if kind = 2 ∧ status = 4 then [⟨64, 32⟩] else []) ++ [opCnt]) := by
@@ -4185,8 +3717,7 @@ theorem p5_admc_envelope_decoder_safe (crc : CrcOracle) (buf : List UInt8) :
                   intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
                   rcases hop with rfl; exact readU16LE_in_bounds hcnt
                 by_cases hni : nItems > 4096 ∨ (kind = 2 ∧ status ≠ 0 ∧ nItems > 0)
-                · simp only [hni, ite_true]
-                  exact ⟨hops3, (fun h => by cases h)⟩
+                . simp only [hni, ite_true]; exact .intro hops3 (fun h => by cases h)
                 · simp only [hni, ite_false]
                   have hit_ib : AllReadsInBounds buf.length
                       (if kind = 1 then decAdmcReqItems nItems buf ((if kind = 2 ∧ status = 4 then 64 + 32 else 64) + 2) (buf.length - 4)
@@ -4197,13 +3728,11 @@ theorem p5_admc_envelope_decoder_safe (crc : CrcOracle) (buf : List UInt8) :
                   cases hdec : (if kind = 1 then decAdmcReqItems nItems buf ((if kind = 2 ∧ status = 4 then 64 + 32 else 64) + 2) (buf.length - 4)
                                 else decAdmcRespItems nItems buf ((if kind = 2 ∧ status = 4 then 64 + 32 else 64) + 2) (buf.length - 4)) with
                   | mk iRes iOps =>
-                    rw [hdec] at hit_ib
-                    have hall := allReads_append hops3 hit_ib
+                    rw [hdec] at hit_ib; have hall := allReads_append hops3 hit_ib
                     cases iRes with
                     | none => exact ⟨hall, (fun h => by cases h)⟩
                     | some _ => exact ⟨hall, fun _ => ⟨by omega, by omega, trivial⟩⟩
-          · simp only [hks, ite_false]
-            exact ⟨hops2, (fun h => by cases h)⟩
+          . simp only [hks, ite_false]; exact .intro hops2 (fun h => by cases h)
 
 -- ===========================================================================
 -- P6: Concrete Two-Layer Engine + S1-S9 Adapter Transitions & Crash Recovery
@@ -4278,20 +3807,15 @@ private theorem indexBatch_bounds {Tx : Type} (base : Nat) (xs : List Tx) :
     intro p hp
     cases hp with
     | head => simp only [List.length_cons]; omega
-    | tail _ hmem =>
-      have ⟨h1, h2⟩ := ih (base + 1) p hmem
-      simp only [List.length_cons]
-      omega
+    | tail _ hmem => have (.intro h1 h2) := ih (base + 1) p hmem; simp only [List.length_cons]; omega
 
 private theorem indexBatch_filter_ge_all {Tx : Type} {base cut : Nat} (hle : cut ≤ base) (xs : List Tx) :
     ((indexBatch base xs).filter (fun p => decide (p.1 ≥ cut))).map Prod.snd = xs := by
   induction xs generalizing base with
   | nil => rfl
   | cons x xs ih =>
-    simp only [indexBatch, List.filter_cons, ge_iff_le]
-    have hdec : decide (cut ≤ base) = true := decide_eq_true hle
-    simp only [hdec]
-    exact congrArg (List.cons x) (ih (by omega))
+    simp only [indexBatch, List.filter_cons, ge_iff_le]; have hdec : decide (cut <= base) = true := decide_eq_true hle
+    simp only [hdec]; exact congrArg (List.cons x) (ih (by omega))
 
 private theorem list_filter_ge_none {Tx : Type} {xs : List (Nat × Tx)} {cut : Nat}
     (hlt : ∀ p ∈ xs, p.1 < cut) :
@@ -4300,8 +3824,7 @@ private theorem list_filter_ge_none {Tx : Type} {xs : List (Nat × Tx)} {cut : N
   | nil => rfl
   | cons a rest ih =>
     have ha : a.1 < cut := hlt a (List.Mem.head _)
-    have hdec : decide (a.1 ≥ cut) = false := decide_eq_false (by omega)
-    simp only [List.filter_cons, hdec]
+    have hdec : decide (a.1 >= cut) = false := decide_eq_false (by omega); simp only [List.filter_cons, hdec]
     exact ih (fun p hp => hlt p (List.Mem.tail _ hp))
 
 /-- Read the chronological flushed transactions with LSN `>= cut` across ONLY the logs listed in manifest `m`
@@ -4362,12 +3885,9 @@ def applyTxs {State Tx : Type} (step : State → Tx → State) (s : State) : Lis
   | [] => s
   | t :: ts => applyTxs step (step s t) ts
 
-private theorem applyTxs_append {State Tx : Type} (step : State → Tx → State)
-    (s : State) (xs ys : List Tx) :
+private theorem applyTxs_append {State Tx : Type} (step : State -> Tx -> State) (s : State) (xs ys : List Tx) :
     applyTxs step s (xs ++ ys) = applyTxs step (applyTxs step s xs) ys := by
-  induction xs generalizing s with
-  | nil => rfl
-  | cons x xs ih => exact ih (step s x)
+  induction xs generalizing s with | nil => rfl | cons x xs ih => exact ih (step s x)
 
 /-- Explicit S1-S9 engine + storage-adapter invariant (TRUE Invariant M + per-log LSN-tagged storage + ADMN log cap):
     1. `genesisPresent = true` (`genesis.adms` is never deleted),
@@ -4609,27 +4129,23 @@ private theorem activeManifest_inactive_update {State : Type}
     cases m1 with
     | none => simp [activeManifest] at hact
     | some s1 =>
-      simp only [activeManifest] at hact; injection hact with heq; subst s1
-      dsimp only; unfold activeManifest
-      have hnot : ¬ (cur.gen > newSlot.gen) := by omega
+      simp only [activeManifest] at hact; injection hact with heq; subst s1; dsimp only; unfold activeManifest
+      have hnot : Not (cur.gen > newSlot.gen) := by omega
       simp [hnot]
   | some s0 =>
     cases m1 with
     | none =>
-      simp only [activeManifest] at hact; injection hact with heq; subst s0
-      dsimp only; unfold activeManifest
+      simp only [activeManifest] at hact; injection hact with heq; subst s0; dsimp only; unfold activeManifest
       have hgt : newSlot.gen > cur.gen := by omega
       simp [hgt]
     | some s1 =>
-      unfold activeManifest at hact
-      by_cases h10 : s1.gen > s0.gen
+      unfold activeManifest at hact; by_cases h10 : s1.gen > s0.gen
       · simp only [h10, ite_true] at hact; injection hact with heq; subst s1
         dsimp only; simp only [h10, ite_true]; unfold activeManifest
         have hnot : ¬ (cur.gen > newSlot.gen) := by omega
         simp [hnot]
-      · simp only [h10, ite_false] at hact; injection hact with heq; subst s0
-        dsimp only; simp only [h10, ite_false]; unfold activeManifest
-        have hgt : newSlot.gen > cur.gen := by omega
+      . simp only [h10, ite_false] at hact; injection hact with heq; subst s0
+        dsimp only; simp only [h10, ite_false]; unfold activeManifest; have hgt : newSlot.gen > cur.gen := by omega
         simp [hgt]
 
 private theorem readListedFlushedAfter_appendActive {Tx : Type} (fl : Nat → List (Nat × Tx))
@@ -4639,13 +4155,10 @@ private theorem readListedFlushedAfter_appendActive {Tx : Type} (fl : Nat → Li
   rw [readListedFlushedAfter_cons, readListedFlushedAfter_cons]
   have hcongr : readListedFlushedAfter (appendActiveLog fl aseq base batch) older cut =
       readListedFlushedAfter fl older cut := by
-    apply readListedFlushedAfter_congr
-    intro s hs
-    unfold appendActiveLog
+    apply readListedFlushedAfter_congr; intro s hs; unfold appendActiveLog
     have hne : s ≠ aseq := fun heq => hnot (heq ▸ hs)
     simp [hne]
-  rw [hcongr]
-  unfold appendActiveLog
+  rw [hcongr]; unfold appendActiveLog
   simp only [ite_true, List.filter_append, List.map_append, indexBatch_filter_ge_all hcut, List.append_assoc]
 
 /-- Simulate a torn write to the newly written inactive manifest slot (corrupting it to `none` so only the
@@ -4663,20 +4176,14 @@ private theorem tearNewlyWrittenSlot_flushedLogs {State Tx : Type} (dOrig dNew :
   unfold tearNewlyWrittenSlot
   cases dOrig.manifest0 with
   | none => cases dOrig.manifest1 <;> rfl
-  | some s0 =>
-    cases dOrig.manifest1 with
-    | none => rfl
-    | some s1 => dsimp only; split <;> rfl
+  | some s0 => cases dOrig.manifest1 with | none => rfl | some s1 => dsimp only; split <;> rfl
 
 private theorem tearNewlyWrittenSlot_pending {State Tx : Type} (dOrig dNew : EngineDisk State Tx) :
     (tearNewlyWrittenSlot dOrig dNew).pending = dNew.pending := by
   unfold tearNewlyWrittenSlot
   cases dOrig.manifest0 with
   | none => cases dOrig.manifest1 <;> rfl
-  | some s0 =>
-    cases dOrig.manifest1 with
-    | none => rfl
-    | some s1 => dsimp only; split <;> rfl
+  | some s0 => cases dOrig.manifest1 with | none => rfl | some s1 => dsimp only; split <;> rfl
 
 private theorem activeManifest_tearNewlyWrittenSlot {State Tx : Type}
     {dOrig dNew : EngineDisk State Tx} {cur newSlot : ManifestSlot State}
@@ -4691,27 +4198,19 @@ private theorem activeManifest_tearNewlyWrittenSlot {State Tx : Type}
     cases h1 : dOrig.manifest1 with
     | none => rw [h0, h1] at hact; simp [activeManifest] at hact
     | some s1 =>
-      rw [h0, h1] at hact hm0 hm1
-      simp only [activeManifest] at hact; injection hact with heq; subst s1
-      simp only [writeInactiveManifest] at hm1
-      dsimp only; rw [hm1]; rfl
+      rw [h0, h1] at hact hm0 hm1; simp only [activeManifest] at hact; injection hact with heq; subst s1
+      simp only [writeInactiveManifest] at hm1; dsimp only; rw [hm1]; rfl
   | some s0 =>
     cases h1 : dOrig.manifest1 with
     | none =>
-      rw [h0, h1] at hact hm0 hm1
-      simp only [activeManifest] at hact; injection hact with heq; subst s0
-      simp only [writeInactiveManifest] at hm0
-      dsimp only; rw [hm0]; rfl
+      rw [h0, h1] at hact hm0 hm1; simp only [activeManifest] at hact; injection hact with heq; subst s0
+      simp only [writeInactiveManifest] at hm0; dsimp only; rw [hm0]; rfl
     | some s1 =>
-      rw [h0, h1] at hact hm0 hm1
-      unfold activeManifest at hact
-      by_cases h10 : s1.gen > s0.gen
-      · simp only [h10, ite_true] at hact ⊢; injection hact with heq; subst s1
-        simp only [writeInactiveManifest, h10, ite_true] at hm1
-        rw [hm1]; rfl
-      · simp only [h10, ite_false] at hact ⊢; injection hact with heq; subst s0
-        simp only [writeInactiveManifest, h10, ite_false] at hm0
-        rw [hm0]; rfl
+      rw [h0, h1] at hact hm0 hm1; unfold activeManifest at hact; by_cases h10 : s1.gen > s0.gen
+      . simp only [h10, ite_true] at hact |-; injection hact with heq; subst s1
+        simp only [writeInactiveManifest, h10, ite_true] at hm1; rw [hm1]; rfl
+      . simp only [h10, ite_false] at hact |-; injection hact with heq; subst s0
+        simp only [writeInactiveManifest, h10, ite_false] at hm0; rw [hm0]; rfl
 
 /-- P6(a) Full S1-S9 Transition Safety, Section 6.8 Non-Sticky Open Gate, Operational 12-Log & ADMN 16-Log
     Caps, `engine.aln`-Faithful Publication Fence & Checkpoint (keeping `activeLogSeq`), ACTUAL Torn-Manifest
@@ -4987,9 +4486,7 @@ theorem p6_transitions_preserve_inv {State Tx : Type} (step : State → Tx → S
           exact hlsn_append d.pending s hin p hp
       · intro s hs hmem
         dsimp only at hs hmem
-        cases hmem with
-        | head => have hle := le_maxSeq_of_mem hs; omega
-        | tail _ hin => exact hdisj s hs hin
+        cases hmem with | head => have hle := le_maxSeq_of_mem hs; omega | tail _ hin => exact hdisj s hs hin
       · unfold opCommit; simp
       · simp
       · unfold opCheckpoint; simp
@@ -5027,10 +4524,8 @@ theorem p6_transitions_preserve_inv {State Tx : Type} (step : State → Tx → S
       have ⟨hnewAct, _⟩ := activeManifest_inactive_update hmAct (newSlot := newSlot) rfl
       have haseq_in : d.activeLogSeq ∈ d.listedLogSeqs := by rw [hold]; exact List.Mem.head _
       have haseq_not_obs : d.activeLogSeq ∉ (d.listedLogSeqs.filter (fun s => decide (s ≠ d.activeLogSeq)) ++ d.obsoleteSeqs) := by
-        intro hmem
-        rcases List.mem_append.mp hmem with hret | hold_o
-        · have ⟨_, hne⟩ := List.mem_filter.mp hret
-          simp at hne
+        intro hmem; rcases List.mem_append.mp hmem with hret | hold_o
+        . have (.intro _ hne) := List.mem_filter.mp hret; simp at hne
         · exact hdisj d.activeLogSeq hold_o haseq_in
       let dCkpt : EngineDisk State Tx :=
         { d with
@@ -5049,22 +4544,14 @@ theorem p6_transitions_preserve_inv {State Tx : Type} (step : State → Tx → S
             rw [← hcat, List.take_append_of_le_length hcut]
           rw [h1, List.take_append_drop]
         rw [htake_fl, hck, ← applyTxs_append, ← hsplit]
-      · dsimp only [newSlot, dCkpt]
-        rw [readListedFlushedAfter_cons]
+      . dsimp only [newSlot, dCkpt]; rw [readListedFlushedAfter_cons]
         simp only [readListedFlushedAfter, List.reverse_nil, List.map_nil, List.flatten_nil, List.filter_nil,
           List.nil_append, List.drop_length]
-        rw [list_filter_ge_none (hlsnBnd d.activeLogSeq haseq_in)]
-        rfl
-      · intro s hs p hp
-        dsimp only [dCkpt] at hs hp
-        simp only [List.mem_cons, List.not_mem_nil, or_false] at hs
-        subst hs
-        exact hlsnBnd d.activeLogSeq haseq_in p hp
-      · intro s hs hmem
-        dsimp only [dCkpt] at hs hmem
-        simp only [List.mem_cons, List.not_mem_nil, or_false] at hmem
-        subst hmem
-        exact haseq_not_obs hs
+        rw [list_filter_ge_none (hlsnBnd d.activeLogSeq haseq_in)]; rfl
+      . intro s hs p hp; dsimp only [dCkpt] at hs hp; simp only [List.mem_cons, List.not_mem_nil, or_false] at hs
+        subst hs; exact hlsnBnd d.activeLogSeq haseq_in p hp
+      . intro s hs hmem; dsimp only [dCkpt] at hs hmem; simp only [List.mem_cons, List.not_mem_nil, or_false] at hmem
+        subst hmem; exact haseq_not_obs hs
       · unfold opCommit; simp [dCkpt]
       · unfold opRotate; simp [dCkpt]
       · simp [dCkpt]
@@ -5072,11 +4559,9 @@ theorem p6_transitions_preserve_inv {State Tx : Type} (step : State → Tx → S
       · -- Torn-manifest recovery after opCheckpoint: recovers IDENTICAL state to `recoverReplay step d k`!
         unfold recoverReplay
         have htear := activeManifest_tearNewlyWrittenSlot (dOrig := d) (dNew := dCkpt) (newSlot := newSlot) hmAct rfl rfl
-        rw [htear, hmAct]
-        rw [tearNewlyWrittenSlot_flushedLogs, tearNewlyWrittenSlot_pending]
+        rw [htear, hmAct]; rw [tearNewlyWrittenSlot_flushedLogs, tearNewlyWrittenSlot_pending]
     · -- opDeleteObsolete (permitted ONLY when nonMutating = false AND manifestDurable = true!)
-      intro hnm
-      exact hdel_helper d hgen hmAct hmList rfl rfl rfl rfl rfl rfl rfl rfl hnm hmdur
+      intro hnm; exact hdel_helper d hgen hmAct hmList rfl rfl rfl rfl rfl rfl rfl rfl hnm hmdur
 
 /-- P6(b) Exact Prefix State Replay & Mode Guarantees under F1-F3 (reading STRICTLY from `activeManifest`
     + its `listedLogSeqs` files + surviving pending tail!):
@@ -5096,9 +4581,8 @@ theorem p6_recovery_exact_state_and_mode_bounds {State Tx : Type} (step : State 
   rcases hinv with ⟨_, ⟨m, hmAct, _, hcut, hck, hflRead⟩, _, hcat, hfull, hnorm, _, _, _⟩
   dsimp only
   have hsurv_eq : crashSurvivingLog d k = d.txLog.take (crashSurvivingLog d k).length := by
-    unfold crashSurvivingLog
-    rw [← hcat, List.length_append, List.length_take, List.take_append]
-    have hfl_le : d.flushed.length ≤ d.flushed.length + min k d.pending.length := by omega
+    unfold crashSurvivingLog; rw [<- hcat, List.length_append, List.length_take, List.take_append]
+    have hfl_le : d.flushed.length <= d.flushed.length + min k d.pending.length := by omega
     have hsub : d.flushed.length + min k d.pending.length - d.flushed.length = min k d.pending.length := by omega
     rw [List.take_of_length_le hfl_le, hsub]
     cases Nat.le_total k d.pending.length with
@@ -5106,18 +4590,14 @@ theorem p6_recovery_exact_state_and_mode_bounds {State Tx : Type} (step : State 
     | inr hge => rw [Nat.min_eq_right hge, List.take_of_length_le hge, List.take_length]
   have hlen : (crashSurvivingLog d k).length = d.flushed.length + min k d.pending.length := by
     unfold crashSurvivingLog; simp [List.length_append, List.length_take]
-  have htot : d.txLog.length = d.flushed.length + d.pending.length := by
-    rw [← hcat, List.length_append]
+  have htot : d.txLog.length = d.flushed.length + d.pending.length := by rw [<- hcat, List.length_append]
   refine ⟨?_, ?_, ?_, ?_, ?_⟩
-  · unfold recoverReplay; rw [hmAct]; dsimp only
-    apply congrArg some
-    rw [hflRead, hck, ← applyTxs_append]
+  . unfold recoverReplay; rw [hmAct]; dsimp only; apply congrArg some; rw [hflRead, hck, <- applyTxs_append]
     have hdrop_surv : (crashSurvivingLog d k).drop m.ckptCut =
         d.flushed.drop m.ckptCut ++ d.pending.take k := by
       unfold crashSurvivingLog; exact List.drop_append_of_le_length hcut
     have htake_eq : d.txLog.take m.ckptCut = (crashSurvivingLog d k).take m.ckptCut := by
-      unfold crashSurvivingLog
-      rw [← hcat, List.take_append_of_le_length hcut, List.take_append_of_le_length hcut]
+      unfold crashSurvivingLog; rw [<- hcat, List.take_append_of_le_length hcut, List.take_append_of_le_length hcut]
     rw [← hdrop_surv, htake_eq, List.take_append_drop, ← hsurv_eq]
   · omega
   · omega
@@ -5198,8 +4678,7 @@ theorem p6_second_crash_before_and_after_stabilization {State Tx : Type}
                by simp only [stab, newListed, List.length_cons]; omega⟩, ?_⟩
       · dsimp only [stab, newSlot, surv]
         rw [hck, ← hcat, List.take_append_of_le_length hcut, List.take_append_of_le_length hcut]
-      · dsimp only [stab, newSlot, newListed, surv]
-        rw [readListedFlushedAfter_cons]
+      . dsimp only [stab, newSlot, newListed, surv]; rw [readListedFlushedAfter_cons]
         simp only [ite_true, List.filter_nil, List.map_nil, List.append_nil]
         have hcongr : readListedFlushedAfter
             (fun s => if s = fresh then [] else appendActiveLog d.flushedLogs d.activeLogSeq d.flushed.length tail s)
@@ -5210,27 +4689,20 @@ theorem p6_second_crash_before_and_after_stabilization {State Tx : Type}
           intro s hs; have hne : s ≠ fresh := fun heq => hfreshNotListed (heq ▸ hs); simp [hne]
         rw [hcongr, hold, readListedFlushedAfter_appendActive d.flushedLogs hnotIn hcut tail,
             ← hold, ← hmList, hflRead, List.drop_append_of_le_length hcut]
-      · intro s hs p hp
-        dsimp only [stab, newListed] at hs hp
+      . intro s hs p hp; dsimp only [stab, newListed] at hs hp
         cases hs with
         | head => simp only [ite_true] at hp; cases hp
         | tail _ hin =>
           have hne : s ≠ fresh := fun heq => hfreshNotListed (heq ▸ hin)
-          simp only [hne, ite_false] at hp
-          unfold appendActiveLog at hp
-          by_cases hsa : s = d.activeLogSeq
-          · simp only [hsa, ite_true] at hp
-            rcases List.mem_append.mp hp with h1 | h2
+          simp only [hne, ite_false] at hp; unfold appendActiveLog at hp; by_cases hsa : s = d.activeLogSeq
+          . simp only [hsa, ite_true] at hp; rcases List.mem_append.mp hp with h1 | h2
             · have := hlsnBnd s hin p (hsa ▸ h1); simp only [stab, surv, List.length_append]; omega
             · have ⟨_, hhi⟩ := indexBatch_bounds d.flushed.length tail p h2
               simp only [stab, surv, List.length_append]; omega
           · simp only [hsa, ite_false] at hp
             have := hlsnBnd s hin p hp; simp only [stab, surv, List.length_append]; omega
-      · intro s hs hmem
-        dsimp only [stab, newListed] at hs hmem
-        cases hmem with
-        | head => have := le_maxSeq_of_mem hs; omega
-        | tail _ hin => exact hdisj s hs hin
+      . intro s hs hmem; dsimp only [stab, newListed] at hs hmem
+        cases hmem with | head => have := le_maxSeq_of_mem hs; omega | tail _ hin => exact hdisj s hs hin
     have hsync_inv : EngineInv step s0 stabSync := hstab_inv
     have ⟨afterCommit, hcommEq, hcomm_inv, _⟩ :=
       (p6_transitions_preserve_inv step s0 stabSync hsync_inv d.mode d.recordedClass d.recordedClass false tx2 k3).2.2.2.2.2.2 rfl rfl |>.1
@@ -5238,8 +4710,7 @@ theorem p6_second_crash_before_and_after_stabilization {State Tx : Type}
     have hfl_and_tx :
         (crashSurvivingLog d k1).length ≤ afterCommit.flushed.length ∧
         afterCommit.txLog.length = (crashSurvivingLog d k1).length + 1 := by
-      unfold opCommit at hcommEq
-      dsimp only [stabSync, stab] at hcommEq
+      unfold opCommit at hcommEq; dsimp only [stabSync, stab] at hcommEq
       simp only [Bool.false_eq_true, Bool.not_true, or_self, ite_false] at hcommEq
       cases hdm : d.mode with
       | full =>
@@ -5248,8 +4719,7 @@ theorem p6_second_crash_before_and_after_stabilization {State Tx : Type}
         simp only [surv, tail, crashSurvivingLog, List.append_nil, List.length_append, List.length_cons, List.length_nil]
         exact ⟨by omega, trivial⟩
       | normal =>
-        simp only [hdm] at hcommEq
-        split at hcommEq
+        simp only [hdm] at hcommEq; split at hcommEq
         · injection hcommEq with heq; subst heq
           simp only [surv, tail, crashSurvivingLog, List.length_append, List.length_cons, List.length_nil]
           exact ⟨Nat.le_refl _, trivial⟩
@@ -5316,10 +4786,8 @@ def readI61LE (buf : List UInt8) (off : Nat) : Option (Int × ReadOp) :=
 
 private theorem readI61LE_in_bounds {buf : List UInt8} {off : Nat} {v : Int} {op : ReadOp}
     (h : readI61LE buf off = some (v, op)) : op.off + op.len ≤ buf.length := by
-  unfold readI61LE at h
-  split at h
-  · dsimp only at h
-    split at h
+  unfold readI61LE at h; split at h
+  . dsimp only at h; split at h
     · injection h with hp; have := congrArg Prod.snd hp; subst this; dsimp only; omega
     · split at h
       · injection h with hp; have := congrArg Prod.snd hp; subst this; dsimp only; omega
@@ -5340,8 +4808,7 @@ def scanPksStrictAsc (buf : List UInt8) (pkOff : Nat) :
         let r := scanPksStrictAsc buf pkOff rem (i + 1) true pk
         (r.1, op :: r.2)
 
-private theorem scanPksStrictAsc_in_bounds (buf : List UInt8) (pkOff rem i : Nat)
-    (hasPrev : Bool) (prevPk : Int) :
+private theorem scanPksStrictAsc_in_bounds (buf : List UInt8) (pkOff rem i : Nat) (hasPrev : Bool) (prevPk : Int) :
     AllReadsInBounds buf.length (scanPksStrictAsc buf pkOff rem i hasPrev prevPk).2 := by
   induction rem generalizing i hasPrev prevPk with
   | zero => intro _ h; cases h
@@ -5350,14 +4817,9 @@ private theorem scanPksStrictAsc_in_bounds (buf : List UInt8) (pkOff rem i : Nat
     cases h : readI61LE buf (pkOff + i * 8) with
     | none => intro _ hm; cases hm
     | some p =>
-      rcases p with ⟨pk, op⟩
-      have hop := readI61LE_in_bounds h
-      dsimp only
-      split
-      · intro x hx; simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
-        rcases hx with rfl; exact hop
-      · intro x hx; simp only [List.mem_cons] at hx
-        rcases hx with rfl | hrest
+      cases p; rename_i pk op; have hop := readI61LE_in_bounds h; dsimp only; split
+      . intro x hx; simp only [List.mem_cons, List.not_mem_nil, or_false] at hx; rcases hx with rfl; exact hop
+      . intro x hx; simp only [List.mem_cons] at hx; rcases hx with rfl | hrest
         · exact hop
         · exact ih (i + 1) true pk x hrest
 
@@ -5384,14 +4846,9 @@ private theorem scanOffsMono_in_bounds (buf : List UInt8) (offsOff endOff rem i 
     cases h : readU32LE buf (offsOff + i * 4) with
     | none => intro _ hm; cases hm
     | some p =>
-      rcases p with ⟨oi, op⟩
-      have hop := readU32LE_in_bounds h
-      dsimp only
-      split
-      · intro x hx; simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
-        rcases hx with rfl; exact hop
-      · intro x hx; simp only [List.mem_cons] at hx
-        rcases hx with rfl | hrest
+      cases p; rename_i oi op; have hop := readU32LE_in_bounds h; dsimp only; split
+      . intro x hx; simp only [List.mem_cons, List.not_mem_nil, or_false] at hx; rcases hx with rfl; exact hop
+      . intro x hx; simp only [List.mem_cons] at hx; rcases hx with rfl | hrest
         · exact hop
         · exact ih (i + 1) oi x hrest
 
@@ -5433,13 +4890,11 @@ private theorem decAdrsV2DirEntry_safe (buf : List UInt8) (rowsOff prevEnd eoff 
     let r := decAdrsV2DirEntry buf rowsOff prevEnd eoff
     AllReadsInBounds buf.length r.2 ∧
     (∀ td, r.1 = some td → td.pkOff = prevEnd ∧ RowSegDirValid buf.length td) := by
-  dsimp only; unfold decAdrsV2DirEntry ADRS_V2_DIR_ENTRY_BYTES
-  split
+  dsimp only; unfold decAdrsV2DirEntry ADRS_V2_DIR_ENTRY_BYTES; split
   · exact ⟨(fun _ h => by cases h), (fun _ h => by cases h)⟩
   · rename_i heLe
     have hDirOp : AllReadsInBounds buf.length [⟨eoff, 24⟩] := by
-      intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
-      rcases hop with rfl; dsimp only; omega
+      intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop; rcases hop with rfl; dsimp only; omega
     dsimp only
     cases hNr : readU32LE buf (eoff + 8) with
     | none => exact ⟨hDirOp, (fun _ h => by cases h)⟩
@@ -5458,16 +4913,14 @@ private theorem decAdrsV2DirEntry_safe (buf : List UInt8) (rowsOff prevEnd eoff 
           | some pEn =>
             rcases pEn with ⟨endOff, opEn⟩
             have hops1 : AllReadsInBounds buf.length [⟨eoff, 24⟩, opNr, opPk, opOf, opEn] := by
-              intro op hop
-              simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
+              intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
               rcases hop with rfl | rfl | rfl | rfl | rfl
               · dsimp only; omega
               · exact readU32LE_in_bounds hNr
               · exact readU32LE_in_bounds hPk
               · exact readU32LE_in_bounds hOf
               · exact readU32LE_in_bounds hEn
-            dsimp only
-            split
+            dsimp only; split
             · exact ⟨hops1, (fun _ h => by cases h)⟩
             · rename_i hReg
               cases hO0 : readU32LE buf offsOff with
@@ -5480,14 +4933,11 @@ private theorem decAdrsV2DirEntry_safe (buf : List UInt8) (rowsOff prevEnd eoff 
                   rcases pON with ⟨oN, opON⟩
                   have hops2 : AllReadsInBounds buf.length
                       ([⟨eoff, 24⟩, opNr, opPk, opOf, opEn] ++ [opO0, opON]) := by
-                    apply allReads_append hops1
-                    intro op hop
-                    simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
-                    rcases hop with rfl | rfl
+                    apply allReads_append hops1; intro op hop
+                    simp only [List.mem_cons, List.not_mem_nil, or_false] at hop; rcases hop with rfl | rfl
                     · exact readU32LE_in_bounds hO0
                     · exact readU32LE_in_bounds hON
-                  dsimp only
-                  split
+                  dsimp only; split
                   · exact ⟨hops2, (fun _ h => by cases h)⟩
                   · rename_i hOffs
                     have hops3 : AllReadsInBounds buf.length
@@ -5528,11 +4978,8 @@ private theorem decAdrsV2DirLoop_safe (buf : List UInt8) (dirOff rowsOff rem i p
     (∀ tds, r.1 = some tds → RowSegDirsContiguous prevEnd buf.length tds) := by
   induction rem generalizing i prevEnd with
   | zero =>
-    dsimp only; unfold decAdrsV2DirLoop
-    split
-    · rename_i heq
-      refine ⟨(fun _ h => by cases h), fun tds htds => ?_⟩
-      injection htds with hnil; subst hnil
+    dsimp only; unfold decAdrsV2DirLoop; split
+    . rename_i heq; refine .intro (fun _ h => by cases h) (fun tds htds => ?_); injection htds with hnil; subst hnil
       simp only [beq_iff_eq] at heq; exact heq
     · exact ⟨(fun _ h => by cases h), (fun _ h => by cases h)⟩
   | succ k ih =>
@@ -5540,23 +4987,15 @@ private theorem decAdrsV2DirLoop_safe (buf : List UInt8) (dirOff rowsOff rem i p
     have hEntry := decAdrsV2DirEntry_safe buf rowsOff prevEnd (dirOff + i * ADRS_V2_DIR_ENTRY_BYTES)
     rcases hEntry with ⟨hRead, hVal⟩
     cases h1 : (decAdrsV2DirEntry buf rowsOff prevEnd (dirOff + i * ADRS_V2_DIR_ENTRY_BYTES)).1 with
-    | none =>
-      dsimp only
-      exact ⟨hRead, (fun _ h => by cases h)⟩
+    | none => dsimp only; exact .intro hRead (fun _ h => by cases h)
     | some td =>
-      dsimp only
-      have hTd := hVal td h1
-      have hTail := ih (i + 1) td.rowsEndOff
-      rcases hTail with ⟨hTailRead, hTailCont⟩
+      dsimp only; have hTd := hVal td h1; have hTail := ih (i + 1) td.rowsEndOff
+      cases hTail; rename_i hTailRead hTailCont
       cases h2 : (decAdrsV2DirLoop buf dirOff rowsOff k (i + 1) td.rowsEndOff).1 with
-      | none =>
-        dsimp only
-        exact ⟨allReads_append hRead hTailRead, (fun _ h => by cases h)⟩
+      | none => dsimp only; exact .intro (allReads_append hRead hTailRead) (fun _ h => by cases h)
       | some rest =>
-        dsimp only
-        refine ⟨allReads_append hRead hTailRead, fun tds htds => ?_⟩
-        injection htds with hcons; subst hcons
-        exact ⟨hTd.1, hTd.2, hTailCont rest h2⟩
+        dsimp only; refine .intro (allReads_append hRead hTailRead) (fun tds htds => ?_)
+        injection htds with hcons; subst hcons; exact .intro hTd.1 (.intro hTd.2 (hTailCont rest h2))
 
 /-- Full multi-table `ADRS` v2 open validator matching `row-seg-open-view`. -/
 def decAdrsV2Open (buf : List UInt8) : Option (Nat × List RowSegDirModel) × List ReadOp :=
@@ -5583,9 +5022,7 @@ private theorem contiguous_all_valid {s n : Nat} {tds : List RowSegDirModel}
   induction tds generalizing s with
   | nil => intro _ hm; cases hm
   | cons x xs ih =>
-    rcases hc with ⟨_, hv, hrest⟩
-    intro td hm
-    simp only [List.mem_cons] at hm
+    cases hc; rename_i _ h1_; cases h1_; rename_i hv hrest; intro td hm; simp only [List.mem_cons] at hm
     rcases hm with rfl | hmem
     · exact hv
     · exact ih hrest td hmem
@@ -5634,18 +5071,13 @@ theorem p5_row_seg_view_open_safe (buf : List UInt8) :
             dsimp only
             split
             · exact ⟨hops0, (fun _ _ h => by cases h)⟩
-            · have hLoop := decAdrsV2DirLoop_safe buf dirOff rowsOff nt 0 rowsOff
-              rcases hLoop with ⟨hLRead, hLCont⟩
+            . have hLoop := decAdrsV2DirLoop_safe buf dirOff rowsOff nt 0 rowsOff; cases hLoop; rename_i hLRead hLCont
               cases hL : (decAdrsV2DirLoop buf dirOff rowsOff nt 0 rowsOff).1 with
               | none => exact ⟨allReads_append hops0 hLRead, (fun _ _ h => by cases h)⟩
               | some tds =>
-                refine ⟨allReads_append hops0 hLRead, fun ro ts heq => ?_⟩
-                injection heq with hp
-                have hro : rowsOff = ro := congrArg Prod.fst hp
-                have hts : tds = ts := congrArg Prod.snd hp
-                subst hro; subst hts
-                have hc := hLCont tds hL
-                exact ⟨hc, contiguous_all_valid hc⟩
+                refine .intro (allReads_append hops0 hLRead) (fun ro ts heq => ?_); injection heq with hp
+                have hro : rowsOff = ro := congrArg Prod.fst hp; have hts : tds = ts := congrArg Prod.snd hp
+                subst hro; subst hts; have hc := hLCont tds hL; exact .intro hc (contiguous_all_valid hc)
 
 /-- P5(h): Direct raw-byte in-bounds proof from `RowSegDirValid` (NOT vacuously via `Option`-returning readers!):
     For any validated `ADRS` v2 directory entry `td`, every PK read (`pkOff + idx * 8 + 8`), every offset-pair read
@@ -5665,17 +5097,12 @@ theorem p5_row_seg_view_lookup_safe (bufLen : Nat) (td : RowSegDirModel)
       o0 + (o1 - o0) ≤ td.rowsEndOff ∧ td.rowsEndOff ≤ bufLen) := by
   rcases hv with ⟨hPkEnd, hDstart, hDsDe, hDeEnd, hEndBuf⟩
   refine ⟨?_, ?_, ?_⟩
-  · intro hlt
-    have h8 : (idx + 1) * 8 ≤ td.nrows * 8 := Nat.mul_le_mul_right 8 hlt
-    have h4 : (idx + 2) * 4 ≤ (td.nrows + 1) * 4 := Nat.mul_le_mul_right 4 (Nat.succ_le_succ hlt)
-    omega
-  · intro hle hhi
-    dsimp only
-    have hmid : lo + (hi - lo) / 2 < td.nrows := by omega
+  . intro hlt; have h8 : (idx + 1) * 8 <= td.nrows * 8 := Nat.mul_le_mul_right 8 hlt
+    have h4 : (idx + 2) * 4 <= (td.nrows + 1) * 4 := Nat.mul_le_mul_right 4 (Nat.succ_le_succ hlt); omega
+  . intro hle hhi; dsimp only; have hmid : lo + (hi - lo) / 2 < td.nrows := by omega
     have h8 : (lo + (hi - lo) / 2 + 1) * 8 ≤ td.nrows * 8 := Nat.mul_le_mul_right 8 hmid
     exact ⟨hmid, by omega, by omega⟩
-  · intro ho0 ho01 ho1
-    exact ⟨by omega, hEndBuf⟩
+  . intro ho0 ho01 ho1; exact .intro (by omega) hEndBuf
 
 /-- 8-byte alignment helper matching `doc-stride` (`(fx+ 24 (fxand (fx+ nf 7) -8))`) in `search_attach.aln:166`. -/
 def admfAlign8 (nf : Nat) : Nat := ((nf + 7) / 8) * 8
@@ -5842,34 +5269,29 @@ def admfBadTidFixture : List UInt8 :=
 
 private theorem admf_chunk_fixture_len (c0 c1 : List UInt8) (h0 : c0.length = 52) (h1 : c1.length = 52) :
     (c0 ++ c1 ++ admfLiveChunk2 ++ admfLiveChunk3).length = 208 := by
-  have h2 : admfLiveChunk2.length = 52 := rfl
-  have h3 : admfLiveChunk3.length = 52 := rfl
+  have h2 : admfLiveChunk2.length = 52 := rfl; have h3 : admfLiveChunk3.length = 52 := rfl
   simp only [List.length_append, h0, h1, h2, h3]
 
 private theorem admf_chunk_fixture_byteAt_lo (c0 c1 : List UInt8) (h0 : c0.length = 52) (h1 : c1.length = 52)
-    (i : Nat) (hi : i < 104) :
-    byteAt (c0 ++ c1 ++ admfLiveChunk2 ++ admfLiveChunk3) i = byteAt (c0 ++ c1) i := by
+    (i : Nat) (hi : i < 104) : byteAt (c0 ++ c1 ++ admfLiveChunk2 ++ admfLiveChunk3) i = byteAt (c0 ++ c1) i := by
   have hlen : (c0 ++ c1).length = 104 := by simp only [List.length_append, h0, h1]
   have heq : c0 ++ c1 ++ admfLiveChunk2 ++ admfLiveChunk3 = (c0 ++ c1) ++ (admfLiveChunk2 ++ admfLiveChunk3) := by
     simp only [List.append_assoc]
-  unfold byteAt
-  rw [heq, List.getElem?_append_left (by omega)]
+  unfold byteAt; rw [heq, List.getElem?_append_left (by omega)]
 
 private theorem admf_chunk_fixture_byteAt_hi (c0 c1 : List UInt8) (h0 : c0.length = 52) (h1 : c1.length = 52)
     (i : Nat) (hi : 156 ≤ i) :
     byteAt (c0 ++ c1 ++ admfLiveChunk2 ++ admfLiveChunk3) i = byteAt admfLiveChunk3 (i - 156) := by
   have h2 : admfLiveChunk2.length = 52 := rfl
   have hlen : (c0 ++ c1 ++ admfLiveChunk2).length = 156 := by simp only [List.length_append, h0, h1, h2]
-  unfold byteAt
-  rw [List.getElem?_append_right (by omega), hlen]
+  unfold byteAt; rw [List.getElem?_append_right (by omega), hlen]
 
 private theorem admf_chunk_readU32_lo (c0 c1 : List UInt8) (h0 : c0.length = 52) (h1 : c1.length = 52)
     (off : Nat) (hoff : off + 4 ≤ 104) :
     readAttemptU32LE (c0 ++ c1 ++ admfLiveChunk2 ++ admfLiveChunk3) off =
       (some (readU32Val (c0 ++ c1) off), ⟨off, 4⟩) := by
   unfold readAttemptU32LE readU32Val
-  rw [admf_chunk_fixture_len c0 c1 h0 h1,
-      admf_chunk_fixture_byteAt_lo c0 c1 h0 h1 off (by omega),
+  rw [admf_chunk_fixture_len c0 c1 h0 h1, admf_chunk_fixture_byteAt_lo c0 c1 h0 h1 off (by omega),
       admf_chunk_fixture_byteAt_lo c0 c1 h0 h1 (off + 1) (by omega),
       admf_chunk_fixture_byteAt_lo c0 c1 h0 h1 (off + 2) (by omega),
       admf_chunk_fixture_byteAt_lo c0 c1 h0 h1 (off + 3) (by omega)]
@@ -5883,8 +5305,7 @@ private theorem admf_chunk_readU60_lo (c0 c1 : List UInt8) (h0 : c0.length = 52)
        let hi := readU32Val (c0 ++ c1) (off + 4)
        if hi / 268435456 = 0 then (some (lo + hi * 4294967296), ⟨off, 8⟩) else (none, ⟨off, 8⟩)) := by
   unfold readAttemptU60LE readU32Val
-  rw [admf_chunk_fixture_len c0 c1 h0 h1,
-      admf_chunk_fixture_byteAt_lo c0 c1 h0 h1 off (by omega),
+  rw [admf_chunk_fixture_len c0 c1 h0 h1, admf_chunk_fixture_byteAt_lo c0 c1 h0 h1 off (by omega),
       admf_chunk_fixture_byteAt_lo c0 c1 h0 h1 (off + 1) (by omega),
       admf_chunk_fixture_byteAt_lo c0 c1 h0 h1 (off + 2) (by omega),
       admf_chunk_fixture_byteAt_lo c0 c1 h0 h1 (off + 3) (by omega),
@@ -5899,100 +5320,59 @@ private theorem admf_chunk_readCrc (c0 c1 : List UInt8) (h0 : c0.length = 52) (h
     readAttemptU32LE (c0 ++ c1 ++ admfLiveChunk2 ++ admfLiveChunk3) 204 =
       (some (readU32Val admfLiveChunk3 48), ⟨204, 4⟩) := by
   unfold readAttemptU32LE readU32Val
-  rw [admf_chunk_fixture_len c0 c1 h0 h1,
-      admf_chunk_fixture_byteAt_hi c0 c1 h0 h1 204 (by omega),
-      admf_chunk_fixture_byteAt_hi c0 c1 h0 h1 205 (by omega),
-      admf_chunk_fixture_byteAt_hi c0 c1 h0 h1 206 (by omega),
+  rw [admf_chunk_fixture_len c0 c1 h0 h1, admf_chunk_fixture_byteAt_hi c0 c1 h0 h1 204 (by omega),
+      admf_chunk_fixture_byteAt_hi c0 c1 h0 h1 205 (by omega), admf_chunk_fixture_byteAt_hi c0 c1 h0 h1 206 (by omega),
       admf_chunk_fixture_byteAt_hi c0 c1 h0 h1 207 (by omega)]
   rfl
 
 private theorem admf_live_fixture_passes_model :
     (decAdmfOpenView admfCanonicalLiveFixture).1 =
       some ⟨1, 0, 1, 1, 1, 2, 32, 88, 120, 128, 140, 144, 200, 7, 1, 1, 204⟩ := by
-  unfold decAdmfOpenView admfCanonicalLiveFixture
-  have h0 : admfLiveChunk0.length = 52 := rfl
+  unfold decAdmfOpenView admfCanonicalLiveFixture; have h0 : admfLiveChunk0.length = 52 := rfl
   have h1 : admfLiveChunk1.length = 52 := rfl
-  rw [admf_chunk_fixture_len _ _ h0 h1,
-      admf_chunk_readU32_lo _ _ h0 h1 0 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 4 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 8 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 12 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 16 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 20 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 24 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 28 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 32 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 36 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 40 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 44 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 48 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 52 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 56 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 60 (by omega),
-      admf_chunk_readU60_lo _ _ h0 h1 64 (by omega),
-      admf_chunk_readU60_lo _ _ h0 h1 72 (by omega),
-      admf_chunk_readU60_lo _ _ h0 h1 80 (by omega)]
-  dsimp only
-  rw [admf_chunk_readCrc _ _ h0 h1]
-  rfl
+  rw [admf_chunk_fixture_len _ _ h0 h1, admf_chunk_readU32_lo _ _ h0 h1 0 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 4 (by omega), admf_chunk_readU32_lo _ _ h0 h1 8 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 12 (by omega), admf_chunk_readU32_lo _ _ h0 h1 16 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 20 (by omega), admf_chunk_readU32_lo _ _ h0 h1 24 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 28 (by omega), admf_chunk_readU32_lo _ _ h0 h1 32 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 36 (by omega), admf_chunk_readU32_lo _ _ h0 h1 40 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 44 (by omega), admf_chunk_readU32_lo _ _ h0 h1 48 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 52 (by omega), admf_chunk_readU32_lo _ _ h0 h1 56 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 60 (by omega), admf_chunk_readU60_lo _ _ h0 h1 64 (by omega),
+      admf_chunk_readU60_lo _ _ h0 h1 72 (by omega), admf_chunk_readU60_lo _ _ h0 h1 80 (by omega)]
+  dsimp only; rw [admf_chunk_readCrc _ _ h0 h1]; rfl
 
 private theorem admf_bad_flags_rejected :
     (decAdmfOpenView admfBadFlagsFixture).1 = none := by
-  unfold decAdmfOpenView admfBadFlagsFixture
-  have h0 : admfBadFlagsChunk0.length = 52 := rfl
+  unfold decAdmfOpenView admfBadFlagsFixture; have h0 : admfBadFlagsChunk0.length = 52 := rfl
   have h1 : admfLiveChunk1.length = 52 := rfl
-  rw [admf_chunk_fixture_len _ _ h0 h1,
-      admf_chunk_readU32_lo _ _ h0 h1 0 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 4 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 8 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 12 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 16 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 20 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 24 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 28 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 32 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 36 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 40 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 44 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 48 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 52 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 56 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 60 (by omega),
-      admf_chunk_readU60_lo _ _ h0 h1 64 (by omega),
-      admf_chunk_readU60_lo _ _ h0 h1 72 (by omega),
-      admf_chunk_readU60_lo _ _ h0 h1 80 (by omega)]
-  dsimp only
-  rw [admf_chunk_readCrc _ _ h0 h1]
-  rfl
+  rw [admf_chunk_fixture_len _ _ h0 h1, admf_chunk_readU32_lo _ _ h0 h1 0 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 4 (by omega), admf_chunk_readU32_lo _ _ h0 h1 8 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 12 (by omega), admf_chunk_readU32_lo _ _ h0 h1 16 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 20 (by omega), admf_chunk_readU32_lo _ _ h0 h1 24 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 28 (by omega), admf_chunk_readU32_lo _ _ h0 h1 32 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 36 (by omega), admf_chunk_readU32_lo _ _ h0 h1 40 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 44 (by omega), admf_chunk_readU32_lo _ _ h0 h1 48 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 52 (by omega), admf_chunk_readU32_lo _ _ h0 h1 56 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 60 (by omega), admf_chunk_readU60_lo _ _ h0 h1 64 (by omega),
+      admf_chunk_readU60_lo _ _ h0 h1 72 (by omega), admf_chunk_readU60_lo _ _ h0 h1 80 (by omega)]
+  dsimp only; rw [admf_chunk_readCrc _ _ h0 h1]; rfl
 
 private theorem admf_bad_tid_rejected :
     (decAdmfOpenView admfBadTidFixture).1 = none := by
-  unfold decAdmfOpenView admfBadTidFixture
-  have h0 : admfLiveChunk0.length = 52 := rfl
+  unfold decAdmfOpenView admfBadTidFixture; have h0 : admfLiveChunk0.length = 52 := rfl
   have h1 : admfBadTidChunk1.length = 52 := rfl
-  rw [admf_chunk_fixture_len _ _ h0 h1,
-      admf_chunk_readU32_lo _ _ h0 h1 0 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 4 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 8 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 12 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 16 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 20 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 24 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 28 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 32 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 36 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 40 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 44 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 48 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 52 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 56 (by omega),
-      admf_chunk_readU32_lo _ _ h0 h1 60 (by omega),
-      admf_chunk_readU60_lo _ _ h0 h1 64 (by omega),
-      admf_chunk_readU60_lo _ _ h0 h1 72 (by omega),
-      admf_chunk_readU60_lo _ _ h0 h1 80 (by omega)]
-  dsimp only
-  rw [admf_chunk_readCrc _ _ h0 h1]
-  rfl
+  rw [admf_chunk_fixture_len _ _ h0 h1, admf_chunk_readU32_lo _ _ h0 h1 0 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 4 (by omega), admf_chunk_readU32_lo _ _ h0 h1 8 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 12 (by omega), admf_chunk_readU32_lo _ _ h0 h1 16 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 20 (by omega), admf_chunk_readU32_lo _ _ h0 h1 24 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 28 (by omega), admf_chunk_readU32_lo _ _ h0 h1 32 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 36 (by omega), admf_chunk_readU32_lo _ _ h0 h1 40 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 44 (by omega), admf_chunk_readU32_lo _ _ h0 h1 48 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 52 (by omega), admf_chunk_readU32_lo _ _ h0 h1 56 (by omega),
+      admf_chunk_readU32_lo _ _ h0 h1 60 (by omega), admf_chunk_readU60_lo _ _ h0 h1 64 (by omega),
+      admf_chunk_readU60_lo _ _ h0 h1 72 (by omega), admf_chunk_readU60_lo _ _ h0 h1 80 (by omega)]
+  dsimp only; rw [admf_chunk_readCrc _ _ h0 h1]; rfl
 
 /-- P5(i): `decAdmfOpenView` (aligned to live `search_attach.aln:166,603-655` using unconditional
     attempt-recording readers) NEVER reads out of bounds on ANY raw `ADMF` byte buffer, checks
@@ -6008,11 +5388,9 @@ theorem p5_search_seg_view_open_safe (buf : List UInt8) :
     (decAdmfOpenView admfBadFlagsFixture).1 = none ∧
     (decAdmfOpenView admfBadTidFixture).1 = none := by
   refine ⟨?_, ?_, admf_live_fixture_passes_model, admf_bad_flags_rejected, admf_bad_tid_rejected⟩
-  · unfold decAdmfOpenView
-    split
+  . unfold decAdmfOpenView; split
     · exact fun _ h => by cases h
-    · rename_i hge
-      simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hge
+    . rename_i hge; simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hge
       have hops : AllReadsInBounds buf.length
           [⟨0, 88⟩, ⟨0, buf.length - 4⟩,
            (readAttemptU32LE buf 0).2, (readAttemptU32LE buf 4).2, (readAttemptU32LE buf 8).2,
@@ -6032,32 +5410,23 @@ theorem p5_search_seg_view_open_safe (buf : List UInt8) :
         rcases hop with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
                         rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
           (dsimp only; omega)
-      dsimp only
-      split
+      dsimp only; split
       · split <;> exact hops
       · exact hops
-  · unfold decAdmfOpenView
-    split
+  . unfold decAdmfOpenView; split
     · exact fun _ h => by cases h
-    · rename_i hge
-      simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hge
-      dsimp only
-      split
+    . rename_i hge; simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hge; dsimp only; split
       · rename_i magic ver nf flags nd nt nb np12 oDoc oTb oBi oPo oPi oPd res0 tot tid dver sid _crc _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
         split
         · exact fun _ h => by cases h
-        · rename_i hOk
-          intro v hv
-          injection hv with heq; subst heq
+        . rename_i hOk; intro v hv; injection hv with heq; subst heq
           simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne, beq_iff_eq,
                      ne_eq, not_or, not_and] at hOk
-          unfold SearchSegViewValid
-          dsimp only
+          unfold SearchSegViewValid; dsimp only
           refine ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega, ?_,
                   by omega, ?_, rfl, by omega, by omega, by omega, by omega, by omega,
                   by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega⟩
-          · unfold admfExpNb at hOk
-            by_cases hnt0 : nt = 0
+          . unfold admfExpNb at hOk; by_cases hnt0 : nt = 0
             · simp [hnt0] at hOk ⊢; omega
             · simp [hnt0] at hOk ⊢; omega
           · constructor
@@ -6066,8 +5435,7 @@ theorem p5_search_seg_view_open_safe (buf : List UInt8) :
                 intro hc; exact hOk.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.2 hc.1 hc.2
               omega
             · intro hnp0
-              have : ¬ (nt > 0 ∧ np12 = 0) := by
-                intro hc; exact hOk.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.2 hc.1 hc.2
+              have : Not (nt > 0 /\ np12 = 0) := by intro hc; exact hOk.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.2 hc.1 hc.2
               omega
       · exact fun _ h => by cases h
 
@@ -6100,30 +5468,25 @@ theorem p5_search_seg_view_accessors_safe (buf : List UInt8) (v : SearchSegViewM
   have hv : SearchSegViewValid buf.length v := (p5_search_seg_view_open_safe buf).2.1 v hopen
   rcases hv with ⟨_, _, _, _, _, _, _, _, _, _, _, _, hDoc, hTb, hTbBi, hBiEnd, _, hPo, hPoPi, hPiEnd, _, hPd, hPdEnd, _, _, _, hEnd⟩
   refine ⟨?_, ?_, ?_, ?_⟩
-  · intro op hop; unfold ssegDocSlice at hop
-    split at hop
+  . intro op hop; unfold ssegDocSlice at hop; split at hop
     · rename_i hlt; injection hop with heq; subst heq; dsimp only
       have hmul : (docIdx + 1) * v.stride ≤ v.nd * v.stride := Nat.mul_le_mul_right v.stride hlt
       have : docIdx * v.stride + v.stride = (docIdx + 1) * v.stride := by rw [Nat.succ_mul]
       omega
     · cases hop
-  · intro op hop; unfold ssegTermBlockIdxSlice at hop
-    split at hop
+  . intro op hop; unfold ssegTermBlockIdxSlice at hop; split at hop
     · rename_i hlt; injection hop with heq; subst heq; dsimp only
       have hmul : (bi + 1) * 12 ≤ v.nb * 12 := Nat.mul_le_mul_right 12 hlt
       have : bi * 12 + 12 = (bi + 1) * 12 := by rw [Nat.succ_mul]
       omega
     · cases hop
-  · intro op hop; unfold ssegPostingSlice at hop
-    split at hop
+  . intro op hop; unfold ssegPostingSlice at hop; split at hop
     · rename_i hle; injection hop with heq; subst heq; dsimp only; omega
     · cases hop
-  · unfold ssegPref12Slices
-    apply allReads_append
+  . unfold ssegPref12Slices; apply allReads_append
     · split
-      · rename_i hlt; intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
-        rcases hop with rfl; dsimp only
-        have hmul : (p + 1) * 28 ≤ v.np12 * 28 := Nat.mul_le_mul_right 28 hlt
+      . rename_i hlt; intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
+        rcases hop with rfl; dsimp only; have hmul : (p + 1) * 28 <= v.np12 * 28 := Nat.mul_le_mul_right 28 hlt
         have : p * 28 + 28 = (p + 1) * 28 := by rw [Nat.succ_mul]
         omega
       · intro _ h; cases h
@@ -6163,14 +5526,10 @@ theorem ext_bytes_bounds_u64_no_overflow
         off2 ≤ n - n2 →
         off.toNat + off2.toNat + n2.toNat ≤ byte_len.toNat ∧
         base.toNat + sub_off.toNat + off.toNat + off2.toNat + n2.toNat < UInt64.size)) := by
-  have hsz : UInt64.size = 2 ^ 64 := rfl
-  refine ⟨?_, ?_⟩
-  · intro W off _ hW hoff
-    have hW_le : W.toNat ≤ byte_len.toNat := hW
+  have hsz : UInt64.size = 2 ^ 64 := rfl; refine .intro ?_ ?_
+  . intro W off _ hW hoff; have hW_le : W.toNat <= byte_len.toNat := hW
     have hsub : (byte_len - W).toNat = byte_len.toNat - W.toNat := UInt64.toNat_sub_of_le byte_len W hW
-    have hoff_le : off.toNat ≤ byte_len.toNat - W.toNat := by
-      have : off.toNat ≤ (byte_len - W).toNat := hoff
-      omega
+    have hoff_le : off.toNat <= byte_len.toNat - W.toNat := by have : off.toNat <= (byte_len - W).toNat := hoff; omega
     have h1 : off.toNat + W.toNat ≤ byte_len.toNat := by omega
     have h2 : base.toNat + sub_off.toNat + off.toNat + W.toNat < UInt64.size := by omega
     have h_bs : (base + sub_off).toNat = base.toNat + sub_off.toNat := by
@@ -6178,25 +5537,19 @@ theorem ext_bytes_bounds_u64_no_overflow
     have h_bso : (base + sub_off + off).toNat = base.toNat + sub_off.toNat + off.toNat := by
       rw [UInt64.toNat_add, h_bs]; exact Nat.mod_eq_of_lt (by omega)
     exact ⟨h1, h2, by omega⟩
-  · intro off n hn hoff
-    have hn_le : n.toNat ≤ byte_len.toNat := hn
+  . intro off n hn hoff; have hn_le : n.toNat <= byte_len.toNat := hn
     have hsub : (byte_len - n).toNat = byte_len.toNat - n.toNat := UInt64.toNat_sub_of_le byte_len n hn
-    have hoff_le : off.toNat ≤ byte_len.toNat - n.toNat := by
-      have : off.toNat ≤ (byte_len - n).toNat := hoff
-      omega
+    have hoff_le : off.toNat <= byte_len.toNat - n.toNat := by have : off.toNat <= (byte_len - n).toNat := hoff; omega
     have h1 : off.toNat + n.toNat ≤ byte_len.toNat := by omega
     have h2 : base.toNat + sub_off.toNat + off.toNat + n.toNat < UInt64.size := by omega
     have h_bs : (base + sub_off).toNat = base.toNat + sub_off.toNat := by
       rw [UInt64.toNat_add]; exact Nat.mod_eq_of_lt (by omega)
     have h_bso : (base + sub_off + off).toNat = base.toNat + sub_off.toNat + off.toNat := by
       rw [UInt64.toNat_add, h_bs]; exact Nat.mod_eq_of_lt (by omega)
-    refine ⟨h1, h2, by omega, ?_⟩
-    intro off2 n2 hn2 hoff2
-    have hn2_le : n2.toNat ≤ n.toNat := hn2
+    refine .intro h1 (.intro h2 (.intro (by omega) ?_)); intro off2 n2 hn2 hoff2
+    have hn2_le : n2.toNat <= n.toNat := hn2
     have hsub2 : (n - n2).toNat = n.toNat - n2.toNat := UInt64.toNat_sub_of_le n n2 hn2
-    have hoff2_le : off2.toNat ≤ n.toNat - n2.toNat := by
-      have : off2.toNat ≤ (n - n2).toNat := hoff2
-      omega
+    have hoff2_le : off2.toNat <= n.toNat - n2.toNat := by have : off2.toNat <= (n - n2).toNat := hoff2; omega
     exact ⟨by omega, by omega⟩
 
 inductive EbUnmapMode where
@@ -6321,36 +5674,27 @@ def ebInv (s : EbSysState) : Prop :=
 
 private theorem ebSumRes_remove (r : EbResEntry) (rs1 rs2 : List EbResEntry) :
     ebSumRes (rs1 ++ r :: rs2) = r.rounded + ebSumRes (rs1 ++ rs2) := by
-  induction rs1 with
-  | nil => simp [ebSumRes]
-  | cons x xs ih => simp [ebSumRes, ih]; omega
+  induction rs1 with | nil => simp [ebSumRes] | cons x xs ih => simp [ebSumRes, ih]; omega
 
 private theorem ebSumFoot_remove (f : EbFootEntry) (fs1 fs2 : List EbFootEntry) :
     ebSumFoot (fs1 ++ f :: fs2) = f.vaCharged + ebSumFoot (fs1 ++ fs2) := by
-  induction fs1 with
-  | nil => simp [ebSumFoot]
-  | cons x xs ih => simp [ebSumFoot, ih]; omega
+  induction fs1 with | nil => simp [ebSumFoot] | cons x xs ih => simp [ebSumFoot, ih]; omega
 
 private theorem ebResIdsNodup_remove (r : EbResEntry) (rs1 rs2 : List EbResEntry)
     (h : ebResIdsNodup (rs1 ++ r :: rs2)) :
     ebResIdsNodup (rs1 ++ rs2) ∧ (∀ x ∈ rs1 ++ rs2, x.resId ≠ r.resId) := by
   induction rs1 with
-  | nil =>
-    exact ⟨h.2, h.1⟩
+  | nil => exact .intro h.2 h.1
   | cons x xs ih =>
     simp only [List.cons_append] at h ⊢
     have hxr : r.resId ≠ x.resId := h.1 r (by simp)
-    have ⟨hnd, hnot⟩ := ih h.2
-    refine ⟨⟨?_, hnd⟩, ?_⟩
-    · intro y hy
-      apply h.1 y
+    have (.intro hnd hnot) := ih h.2; refine .intro (.intro ?_ hnd) ?_
+    . intro y hy; apply h.1 y
       simp only [List.mem_append, List.mem_cons] at hy ⊢
       rcases hy with h1 | h2
       · exact Or.inl h1
       · exact Or.inr (Or.inr h2)
-    · intro y hy
-      simp only [List.mem_cons] at hy
-      rcases hy with rfl | hrest
+    . intro y hy; simp only [List.mem_cons] at hy; rcases hy with rfl | hrest
       · exact fun heq => hxr heq.symm
       · exact hnot y hrest
 
@@ -6363,30 +5707,21 @@ private theorem ebPairwiseCompat_remove (f : EbFootEntry) (fs1 fs2 : List EbFoot
     refine ⟨?_, ih h.2⟩
     intro y hy
     have hmem : y ∈ xs ++ f :: fs2 := by
-      simp only [List.mem_append] at hy
-      simp only [List.mem_append, List.mem_cons]
-      rcases hy with h1 | h2
+      simp only [List.mem_append] at hy; simp only [List.mem_append, List.mem_cons]; rcases hy with h1 | h2
       · exact Or.inl h1
       · exact Or.inr (Or.inr h2)
     exact h.1 y hmem
 
 private theorem ebPairwiseCompat_replace_state (fs1 fs2 : List EbFootEntry) (f f' : EbFootEntry)
-    (h : ebPairwiseCompat (fs1 ++ f :: fs2))
-    (hlo : f'.footLo = f.footLo) (hhi : f'.footHi = f.footHi)
-    (hmon : ∀ y, ebFootCompat f y → ebFootCompat f' y)
-    (hmonR : ∀ x, ebFootCompat x f → ebFootCompat x f') :
+    (h : ebPairwiseCompat (fs1 ++ f :: fs2)) (hlo : f'.footLo = f.footLo) (hhi : f'.footHi = f.footHi)
+    (hmon : forall y, ebFootCompat f y -> ebFootCompat f' y) (hmonR : forall x, ebFootCompat x f -> ebFootCompat x f') :
     ebPairwiseCompat (fs1 ++ f' :: fs2) := by
   induction fs1 with
-  | nil =>
-    refine ⟨?_, h.2⟩
-    intro y hy
-    exact hmon y (h.1 y hy)
+  | nil => refine .intro ?_ h.2; intro y hy; exact hmon y (h.1 y hy)
   | cons x xs ih =>
     simp only [List.cons_append] at h ⊢
     refine ⟨?_, ih h.2⟩
-    intro y hy
-    simp only [List.mem_append, List.mem_cons] at hy
-    rcases hy with h1 | h2
+    intro y hy; simp only [List.mem_append, List.mem_cons] at hy; rcases hy with h1 | h2
     · exact h.1 y (by simp only [List.mem_append, List.mem_cons]; exact Or.inl h1)
     · rcases h2 with rfl | h3
       · exact hmonR x (h.1 f (by simp))
@@ -6397,17 +5732,13 @@ private theorem ebFootCompat_non_quar (f : EbFootEntry) (newSt : EbFootState)
     (∀ y, ebFootCompat f y → ebFootCompat { f with state := newSt } y) ∧
     (∀ x, ebFootCompat x f → ebFootCompat x { f with state := newSt }) := by
   constructor
-  · intro y h hcond
-    apply h
-    rcases hcond with h1 | h2 | h3 | h4 | h5
+  . intro y h hcond; apply h; rcases hcond with h1 | h2 | h3 | h4 | h5
     · exact Or.inl h1
     · exact Or.inr (Or.inl h2)
     · exact False.elim (hnq h3)
     · exact Or.inr (Or.inr (Or.inr (Or.inl h4)))
     · exact Or.inr (Or.inr (Or.inr (Or.inr h5)))
-  · intro x h hcond
-    apply h
-    rcases hcond with h1 | h2 | h3 | h4 | h5
+  . intro x h hcond; apply h; rcases hcond with h1 | h2 | h3 | h4 | h5
     · exact Or.inl h1
     · exact Or.inr (Or.inl h2)
     · exact Or.inr (Or.inr (Or.inl h3))
@@ -6573,8 +5904,7 @@ theorem ext_bytes_owner_epoch_safety :
       exact hne hown
   -- (2) Zero token ABA
   · intro s tcId d ⟨_, _, _, _, _, hsm, _, _, _⟩ ⟨_, sl, hsl, _, hlive, hgen⟩
-    have ⟨_, hlt, _⟩ := hsm tcId sl hsl hlive
-    rw [← hgen]; exact ⟨hlt, by omega⟩
+    have (.intro _ (.intro hlt _)) := hsm tcId sl hsl hlive; rw [<- hgen]; exact .intro hlt (by omega)
   -- (3) set_va_cap
   · intro s newCap hinv; exact hinv
   -- (4) va_reserve
@@ -6582,15 +5912,10 @@ theorem ext_bytes_owner_epoch_safety :
     refine ⟨⟨?_, ?_, hpw, ?_, ?_, hsm, ho, hg, ?_⟩, ?_⟩
     · dsimp only; simp only [List.length_cons]; omega
     · dsimp only; simp only [ebSumRes]; omega
-    · intro r hm
-      dsimp only at hm ⊢; simp only [List.mem_cons] at hm
-      rcases hm with rfl | hrest
+    . intro r hm; dsimp only at hm |-; simp only [List.mem_cons] at hm; rcases hm with rfl | hrest
       · dsimp only; exact ⟨hr, by omega⟩
       · have ⟨h1, h2⟩ := hrf r hrest; exact ⟨h1, by omega⟩
-    · refine ⟨?_, hnd⟩
-      intro x hx
-      dsimp only
-      have ⟨_, hlt⟩ := hrf x hx; omega
+    . refine .intro ?_ hnd; intro x hx; dsimp only; have (.intro _ hlt) := hrf x hx; omega
     · dsimp only; omega
     · dsimp only; exact hvle
   -- (5) va_release
@@ -6618,9 +5943,8 @@ theorem ext_bytes_owner_epoch_safety :
       rcases hx with h1 | h2
       · exact Or.inl h1
       · exact Or.inr (Or.inr h2)
-    · intro k sl hsl hlive
-      have ⟨h1, h2, f, hf, hrest⟩ := hsm k sl hsl hlive
-      exact ⟨h1, h2, f, List.mem_cons_of_mem _ hf, hrest⟩
+    . intro k sl hsl hlive; have (.intro h1 (.intro h2 (.intro f (.intro hf hrest)))) := hsm k sl hsl hlive
+      exact .intro h1 (.intro h2 (.intro f (.intro (List.mem_cons_of_mem _ hf) hrest)))
   -- (7) register(MUNMAP)
   · intro s r rs1 rs2 ownerId slotIdx ownerTag footLo footHi
       ⟨hcap, hva, hpw, hrf, hnd, hsm, ho, hg, hr⟩ hreq _ hdisj
@@ -6641,9 +5965,8 @@ theorem ext_bytes_owner_epoch_safety :
       · simp only [hk, ↓reduceIte, List.mem_cons] at hsl'
         rcases hsl' with rfl | hprev
         · refine ⟨hg, by dsimp only; omega, _, List.mem_cons_self, hk.symm, rfl, rfl, rfl, rfl⟩
-        · rw [← hk] at hprev
-          have ⟨h1, h2, f, hf, hrest⟩ := hsm k sl' hprev hlive'
-          exact ⟨h1, by omega, f, List.mem_cons_of_mem _ hf, hrest⟩
+        . rw [<- hk] at hprev; have (.intro h1 (.intro h2 (.intro f (.intro hf hrest)))) := hsm k sl' hprev hlive'
+          exact .intro h1 (.intro (by omega) (.intro f (.intro (List.mem_cons_of_mem _ hf) hrest)))
       · simp only [hk, ↓reduceIte] at hsl'
         have ⟨h1, h2, f, hf, hrest⟩ := hsm k sl' hsl' hlive'
         exact ⟨h1, by omega, f, List.mem_cons_of_mem _ hf, hrest⟩
@@ -6660,19 +5983,16 @@ theorem ext_bytes_owner_epoch_safety :
       · simp only [hk, ↓reduceIte, List.mem_cons] at hsl'
         rcases hsl' with rfl | hprev
         · refine ⟨hg, by dsimp only; omega, fe, List.mem_cons_self, hk.symm, rfl, rfl, rfl, rfl⟩
-        · rw [← hk] at hprev
-          have ⟨h1, h2, f, hf, hrest⟩ := hsm k sl' hprev hlive'
-          exact ⟨h1, by omega, f, List.mem_cons_of_mem _ hf, hrest⟩
+        . rw [<- hk] at hprev; have (.intro h1 (.intro h2 (.intro f (.intro hf hrest)))) := hsm k sl' hprev hlive'
+          exact .intro h1 (.intro (by omega) (.intro f (.intro (List.mem_cons_of_mem _ hf) hrest)))
       · simp only [hk, ↓reduceIte] at hsl'
         have ⟨h1, h2, f, hf, hrest⟩ := hsm k sl' hsl' hlive'
         exact ⟨h1, by omega, f, List.mem_cons_of_mem _ hf, hrest⟩
     · dsimp only; omega
   -- (9) pin / unpin
   · intro s tcId sl ss1 ss2 newPin ⟨hcap, hva, hpw, hrf, hnd, hsm, ho, hg, hr⟩ hseq
-    refine ⟨hcap, hva, hpw, hrf, hnd, ?_, ho, hg, hr⟩
-    intro k sl' hsl' hlive'
-    dsimp only [ebUpdateTcSlots] at hsl'
-    by_cases hk : k = tcId
+    refine .intro hcap (.intro hva (.intro hpw (.intro hrf (.intro hnd (.intro ?_ (.intro ho (.intro hg hr)))))))
+    intro k sl' hsl' hlive'; dsimp only [ebUpdateTcSlots] at hsl'; by_cases hk : k = tcId
     · simp only [hk, ↓reduceIte, List.mem_append, List.mem_cons] at hsl'
       rcases hsl' with h1 | rfl | h2
       · exact hsm k sl' (by rw [hk, hseq]; simp [h1]) hlive'
@@ -6688,11 +6008,9 @@ theorem ext_bytes_owner_epoch_safety :
     · dsimp only; rw [hfeq, ebSumFoot_remove] at hva; rw [ebSumFoot_remove]; exact hva
     · dsimp only; rw [hfeq] at hpw
       exact ebPairwiseCompat_replace_state fs1 fs2 f { f with state := EbFootState.revoked } hpw rfl rfl hm1 hm2
-    · intro k sl' hsl' hlive'
-      have hne := hdisjSl k sl' hsl' hlive'
+    . intro k sl' hsl' hlive'; have hne := hdisjSl k sl' hsl' hlive'
       have hmemOld : sl' ∈ s.tcSlots k := by
-        dsimp only [ebUpdateTcSlots] at hsl'
-        by_cases hk : k = tcId
+        dsimp only [ebUpdateTcSlots] at hsl'; by_cases hk : k = tcId
         · simp only [hk, ↓reduceIte, List.mem_append, List.mem_cons] at hsl'
           rcases hsl' with h1 | rfl | h2
           · rw [hk, hseq]; simp [h1]
@@ -6700,9 +6018,7 @@ theorem ext_bytes_owner_epoch_safety :
           · rw [hk, hseq]; simp [h2]
         · simp only [hk, ↓reduceIte] at hsl'; exact hsl'
       have ⟨h1, h2, f0, hf0, hfo, hfi, hlo, hhi, hfl⟩ := hsm k sl' hmemOld hlive'
-      rw [hfeq] at hf0
-      simp only [List.mem_append, List.mem_cons] at hf0
-      rcases hf0 with h1f | rfl | h2f
+      rw [hfeq] at hf0; simp only [List.mem_append, List.mem_cons] at hf0; rcases hf0 with h1f | rfl | h2f
       · exact ⟨h1, h2, f0, by simp [h1f], hfo, hfi, hlo, hhi, hfl⟩
       · exact False.elim (hne ⟨hfo.symm, hfi.symm⟩)
       · exact ⟨h1, h2, f0, by simp [h2f], hfo, hfi, hlo, hhi, hfl⟩
@@ -6714,18 +6030,14 @@ theorem ext_bytes_owner_epoch_safety :
     · rw [hfeq] at hpw; exact ebPairwiseCompat_remove f fs1 fs2 hpw
     · intro k sl' hsl' hlive'
       have hmemOld : sl' ∈ s.tcSlots k := by
-        dsimp only [ebUpdateTcSlots] at hsl'
-        by_cases hk : k = tcId
+        dsimp only [ebUpdateTcSlots] at hsl'; by_cases hk : k = tcId
         · simp only [hk, ↓reduceIte, List.mem_append] at hsl'
-          rw [hk, hseq]
-          rcases hsl' with h1 | h2
+          rw [hk, hseq]; rcases hsl' with h1 | h2
           · simp [h1]
           · simp [h2]
         · simp only [hk, ↓reduceIte] at hsl'; exact hsl'
       have ⟨h1, h2, f0, hf0, hfo, hfi, hlo, hhi, hfl⟩ := hsm k sl' hmemOld hlive'
-      rw [hfeq] at hf0
-      simp only [List.mem_append, List.mem_cons] at hf0
-      rcases hf0 with h1f | rfl | h2f
+      rw [hfeq] at hf0; simp only [List.mem_append, List.mem_cons] at hf0; rcases hf0 with h1f | rfl | h2f
       · exact ⟨h1, h2, f0, by simp [h1f], hfo, hfi, hlo, hhi, hfl⟩
       · exact False.elim (hfnl hfl)
       · exact ⟨h1, h2, f0, by simp [h2f], hfo, hfi, hlo, hhi, hfl⟩
@@ -6740,8 +6052,7 @@ theorem ext_bytes_owner_epoch_safety :
       exact ebPairwiseCompat_replace_state fs1 fs2 f { f with state := newFSt } hpw rfl rfl hm1 hm2
     · intro k sl' hsl' hlive'
       have hmemOld : sl' ∈ s.tcSlots k := by
-        dsimp only [ebUpdateTcSlots] at hsl'
-        by_cases hk : k = tcId
+        dsimp only [ebUpdateTcSlots] at hsl'; by_cases hk : k = tcId
         · simp only [hk, ↓reduceIte, List.mem_append, List.mem_cons] at hsl'
           rcases hsl' with h1 | rfl | h2
           · rw [hk, hseq]; simp [h1]
@@ -6749,9 +6060,7 @@ theorem ext_bytes_owner_epoch_safety :
           · rw [hk, hseq]; simp [h2]
         · simp only [hk, ↓reduceIte] at hsl'; exact hsl'
       have ⟨h1, h2, f0, hf0, hfo, hfi, hlo, hhi, hfl⟩ := hsm k sl' hmemOld hlive'
-      rw [hfeq] at hf0
-      simp only [List.mem_append, List.mem_cons] at hf0
-      rcases hf0 with h1f | rfl | h2f
+      rw [hfeq] at hf0; simp only [List.mem_append, List.mem_cons] at hf0; rcases hf0 with h1f | rfl | h2f
       · exact ⟨h1, h2, f0, by simp [h1f], hfo, hfi, hlo, hhi, hfl⟩
       · exact False.elim (hfnl hfl)
       · exact ⟨h1, h2, f0, by simp [h2f], hfo, hfi, hlo, hhi, hfl⟩
@@ -6766,18 +6075,14 @@ theorem ext_bytes_owner_epoch_safety :
         { f with ownerId := 0, slotIdx := 0, state := EbFootState.quarantined } hpw rfl rfl hm1 hm2
     · intro k sl' hsl' hlive'
       have hmemOld : sl' ∈ s.tcSlots k := by
-        dsimp only [ebUpdateTcSlots] at hsl'
-        by_cases hk : k = tcId
+        dsimp only [ebUpdateTcSlots] at hsl'; by_cases hk : k = tcId
         · simp only [hk, ↓reduceIte, List.mem_append] at hsl'
-          rw [hk, hseq]
-          rcases hsl' with h1 | h2
+          rw [hk, hseq]; rcases hsl' with h1 | h2
           · simp [h1]
           · simp [h2]
         · simp only [hk, ↓reduceIte] at hsl'; exact hsl'
       have ⟨h1, h2, f0, hf0, hfo, hfi, hlo, hhi, hfl⟩ := hsm k sl' hmemOld hlive'
-      rw [hfeq] at hf0
-      simp only [List.mem_append, List.mem_cons] at hf0
-      rcases hf0 with h1f | rfl | h2f
+      rw [hfeq] at hf0; simp only [List.mem_append, List.mem_cons] at hf0; rcases hf0 with h1f | rfl | h2f
       · exact ⟨h1, h2, f0, by simp [h1f], hfo, hfi, hlo, hhi, hfl⟩
       · exact False.elim (hfnl hfl)
       · exact ⟨h1, h2, f0, by simp [h2f], hfo, hfi, hlo, hhi, hfl⟩
@@ -6807,16 +6112,13 @@ private theorem admhLevelPrefixSum_mono (buf : List UInt8) (graphOff : Nat) {a b
   induction b with
   | zero =>
     have ha0 : a = 0 := by omega
-    rw [ha0]
-    exact Nat.le_refl _
+    rw [ha0]; exact Nat.le_refl _
   | succ k ih =>
     by_cases hak : a ≤ k
-    · have h1 := ih hak
-      change admhLevelPrefixSum buf graphOff a ≤ admhLevelPrefixSum buf graphOff k + byteAt buf (graphOff + k)
-      omega
+    . have h1 := ih hak
+      change admhLevelPrefixSum buf graphOff a <= admhLevelPrefixSum buf graphOff k + byteAt buf (graphOff + k); omega
     · have haEq : a = k + 1 := by omega
-      rw [haEq]
-      exact Nat.le_refl _
+      rw [haEq]; exact Nat.le_refl _
 
 /-- Check that padding span `[off, off + len)` contains all zero bytes, logging every attempted 1-byte read. -/
 def admhCheckZeroSpan (buf : List UInt8) (off : Nat) : Nat → Bool × List ReadOp
@@ -6837,23 +6139,16 @@ private theorem admhCheckZeroSpan_in_bounds (buf : List UInt8) :
   induction n with
   | zero => intro off _ op hop; cases hop
   | succ k ih =>
-    intro off hle
-    unfold admhCheckZeroSpan
-    dsimp only
+    intro off hle; unfold admhCheckZeroSpan; dsimp only
     have hop1 : (readAttemptU8 buf off).2.off + (readAttemptU8 buf off).2.len ≤ buf.length := by
       rw [readAttemptU8_op]; dsimp only; omega
     cases hr : (readAttemptU8 buf off).1 with
     | none =>
-      intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
-      rcases hop with rfl; exact hop1
+      intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop; rcases hop with rfl; exact hop1
     | some b =>
-      dsimp only
-      split
-      · intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
-        rcases hop with rfl; exact hop1
-      · have hrest := ih (off + 1) (by omega)
-        intro op hop; simp only [List.mem_cons] at hop
-        rcases hop with rfl | htl
+      dsimp only; split
+      . intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop; rcases hop with rfl; exact hop1
+      . have hrest := ih (off + 1) (by omega); intro op hop; simp only [List.mem_cons] at hop; rcases hop with rfl | htl
         · exact hop1
         · exact hrest op htl
 
@@ -6886,42 +6181,32 @@ private theorem admhCheckLevels_safe (buf : List UInt8) (graphOff maxLevel nNode
   intro rem
   induction rem with
   | zero =>
-    intro i acc hiLe hrem
-    have hiEq : i = nNodes := by omega
-    subst hiEq
-    have hge : ¬ (i < i) := by omega
+    intro i acc hiLe hrem; have hiEq : i = nNodes := by omega
+    subst hiEq; have hge : Not (i < i) := by omega
     unfold admhCheckLevels
     simp only [hge, ↓reduceDIte]
-    refine ⟨(fun _ h => by cases h), fun tot htot => ?_⟩
-    injection htot with heq; subst heq
-    exact ⟨fun w hw1 hw2 => by omega, rfl⟩
+    refine .intro (fun _ h => by cases h) (fun tot htot => ?_); injection htot with heq; subst heq
+    exact .intro (fun w hw1 hw2 => by omega) rfl
   | succ k ih =>
-    intro i acc hiLe hrem
-    have hlt : i < nNodes := by omega
+    intro i acc hiLe hrem; have hlt : i < nNodes := by omega
     unfold admhCheckLevels
     simp only [hlt, ↓reduceDIte]
     have hop1 : (readAttemptU8 buf (graphOff + i)).2.off + (readAttemptU8 buf (graphOff + i)).2.len ≤ buf.length := by
       rw [readAttemptU8_op]; dsimp only; omega
     have hSome : (readAttemptU8 buf (graphOff + i)).1 = some (byteAt buf (graphOff + i)) :=
       readAttemptU8_some (by omega)
-    rw [hSome]
-    dsimp only
-    split
-    · refine ⟨?_, fun _ h => by cases h⟩
-      intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
-      rcases hop with rfl; exact hop1
-    · rename_i hLvLe
-      have hrec := ih (i + 1) (acc + byteAt buf (graphOff + i)) (by omega) (by omega)
-      refine ⟨?_, fun tot htot => ?_⟩
-      · intro op hop; simp only [List.mem_cons] at hop
-        rcases hop with rfl | htl
+    rw [hSome]; dsimp only; split
+    . refine .intro ?_ (fun _ h => by cases h)
+      intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop; rcases hop with rfl; exact hop1
+    . rename_i hLvLe; have hrec := ih (i + 1) (acc + byteAt buf (graphOff + i)) (by omega) (by omega)
+      refine .intro ?_ (fun tot htot => ?_)
+      . intro op hop; simp only [List.mem_cons] at hop; rcases hop with rfl | htl
         · exact hop1
         · exact hrec.1 op htl
       · have ⟨hAll, hSum⟩ := hrec.2 tot htot
         have hStep : admhLevelPrefixSum buf graphOff (i + 1) =
             admhLevelPrefixSum buf graphOff i + byteAt buf (graphOff + i) := rfl
-        refine ⟨fun w hw1 hw2 => ?_, by omega⟩
-        by_cases hwi : w = i
+        refine .intro (fun w hw1 hw2 => ?_) (by omega); by_cases hwi : w = i
         · subst hwi; omega
         · exact hAll w (by omega) hw2
 
@@ -7136,44 +6421,33 @@ private theorem admh_one_node_len : admhOneNodeFixture.length = 149 := by
 
 private theorem admh_one_node_byteAt_lo (i : Nat) (hi : i < 80) :
     byteAt admhOneNodeFixture i = byteAt admhOneNodeHdr i := by
-  have h0 : admhOneNodeHdr.length = 80 := rfl
-  unfold byteAt admhOneNodeFixture
+  have h0 : admhOneNodeHdr.length = 80 := rfl; unfold byteAt admhOneNodeFixture
   rw [List.getElem?_append_left (by omega)]
 
-private theorem admh_one_node_byteAt_hi (i : Nat) (hi : 80 ≤ i) :
-    byteAt admhOneNodeFixture i = 0 := by
-  have h0 : admhOneNodeHdr.length = 80 := rfl
-  unfold byteAt admhOneNodeFixture
-  rw [List.getElem?_append_right (by omega), h0]
-  by_cases hlt : i - 80 < 69
+private theorem admh_one_node_byteAt_hi (i : Nat) (hi : 80 <= i) : byteAt admhOneNodeFixture i = 0 := by
+  have h0 : admhOneNodeHdr.length = 80 := rfl; unfold byteAt admhOneNodeFixture
+  rw [List.getElem?_append_right (by omega), h0]; by_cases hlt : i - 80 < 69
   · rw [List.getElem?_replicate]; simp [hlt]
   · rw [List.getElem?_replicate]; simp [hlt]
 
 private theorem admh_one_node_readU32_lo (off : Nat) (hoff : off + 4 ≤ 80) :
     readAttemptU32LE admhOneNodeFixture off = (some (readU32Val admhOneNodeHdr off), ⟨off, 4⟩) := by
   unfold readAttemptU32LE readU32Val
-  rw [admh_one_node_len,
-      admh_one_node_byteAt_lo off (by omega),
-      admh_one_node_byteAt_lo (off + 1) (by omega),
-      admh_one_node_byteAt_lo (off + 2) (by omega),
-      admh_one_node_byteAt_lo (off + 3) (by omega)]
+  rw [admh_one_node_len, admh_one_node_byteAt_lo off (by omega), admh_one_node_byteAt_lo (off + 1) (by omega),
+      admh_one_node_byteAt_lo (off + 2) (by omega), admh_one_node_byteAt_lo (off + 3) (by omega)]
   have hle : off + 4 ≤ 149 := by omega
   simp only [hle, ↓reduceIte]
 
 private theorem admh_one_node_readU32_hi (off : Nat) (h1 : 80 ≤ off) (h2 : off + 4 ≤ 149) :
     readAttemptU32LE admhOneNodeFixture off = (some 0, ⟨off, 4⟩) := by
   unfold readAttemptU32LE readU32Val
-  rw [admh_one_node_len,
-      admh_one_node_byteAt_hi off (by omega),
-      admh_one_node_byteAt_hi (off + 1) (by omega),
-      admh_one_node_byteAt_hi (off + 2) (by omega),
-      admh_one_node_byteAt_hi (off + 3) (by omega)]
+  rw [admh_one_node_len, admh_one_node_byteAt_hi off (by omega), admh_one_node_byteAt_hi (off + 1) (by omega),
+      admh_one_node_byteAt_hi (off + 2) (by omega), admh_one_node_byteAt_hi (off + 3) (by omega)]
   simp only [h2, ↓reduceIte]
 
 private theorem admh_one_node_readU8_hi (off : Nat) (h1 : 80 ≤ off) (h2 : off + 1 ≤ 149) :
     readAttemptU8 admhOneNodeFixture off = (some 0, ⟨off, 1⟩) := by
-  unfold readAttemptU8
-  rw [admh_one_node_len, admh_one_node_byteAt_hi off (by omega)]
+  unfold readAttemptU8; rw [admh_one_node_len, admh_one_node_byteAt_hi off (by omega)]
   simp only [h2, ↓reduceIte]
 
 private theorem admh_one_node_zeros (off n : Nat) (h1 : 80 ≤ off) (h2 : off + n ≤ 149) :
@@ -7181,8 +6455,7 @@ private theorem admh_one_node_zeros (off n : Nat) (h1 : 80 ≤ off) (h2 : off + 
   induction n generalizing off with
   | zero => rfl
   | succ k ih =>
-    unfold admhCheckZeroSpan
-    rw [admh_one_node_readU8_hi off h1 (by omega)]
+    unfold admhCheckZeroSpan; rw [admh_one_node_readU8_hi off h1 (by omega)]
     simp only [bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
     exact ih (off + 1) (by omega) (by omega)
 
@@ -7202,28 +6475,18 @@ private theorem admh_one_node_open_eq :
        [⟨104, 36⟩] ++
        (admhCheckZeroSpan admhOneNodeFixture 140 4).2 ++
        [⟨144, 1⟩]) := by
-  unfold decAdmhOpenView
-  rw [admh_one_node_len]
+  unfold decAdmhOpenView; rw [admh_one_node_len]
   have hLenF : (149 < ADMH_MIN_BYTES || 149 > ADMH_MAX_FILE_BYTES) = false := rfl
   simp only [hLenF, Bool.false_eq_true, ↓reduceIte]
-  rw [admh_one_node_readU32_lo 0 (by omega),
-      admh_one_node_readU32_lo 4 (by omega),
-      admh_one_node_readU32_hi 145 (by omega) (by omega),
-      admh_one_node_readU32_lo 16 (by omega),
-      admh_one_node_readU32_lo 20 (by omega),
-      admh_one_node_readU32_lo 24 (by omega),
-      admh_one_node_readU32_lo 28 (by omega),
-      admh_one_node_readU32_lo 32 (by omega),
-      admh_one_node_readU32_lo 36 (by omega),
-      admh_one_node_readU32_lo 40 (by omega),
-      admh_one_node_readU32_lo 44 (by omega),
-      admh_one_node_readU32_lo 48 (by omega),
-      admh_one_node_readU32_lo 52 (by omega),
-      admh_one_node_readU32_lo 56 (by omega),
-      admh_one_node_readU32_lo 60 (by omega),
-      admh_one_node_readU32_lo 64 (by omega),
-      admh_one_node_readU32_lo 72 (by omega),
-      admh_one_node_readU32_lo 76 (by omega)]
+  rw [admh_one_node_readU32_lo 0 (by omega), admh_one_node_readU32_lo 4 (by omega),
+      admh_one_node_readU32_hi 145 (by omega) (by omega), admh_one_node_readU32_lo 16 (by omega),
+      admh_one_node_readU32_lo 20 (by omega), admh_one_node_readU32_lo 24 (by omega),
+      admh_one_node_readU32_lo 28 (by omega), admh_one_node_readU32_lo 32 (by omega),
+      admh_one_node_readU32_lo 36 (by omega), admh_one_node_readU32_lo 40 (by omega),
+      admh_one_node_readU32_lo 44 (by omega), admh_one_node_readU32_lo 48 (by omega),
+      admh_one_node_readU32_lo 52 (by omega), admh_one_node_readU32_lo 56 (by omega),
+      admh_one_node_readU32_lo 60 (by omega), admh_one_node_readU32_lo 64 (by omega),
+      admh_one_node_readU32_lo 72 (by omega), admh_one_node_readU32_lo 76 (by omega)]
   have hVals :
       readU32Val admhOneNodeHdr 0 = 1213023297 ∧
       readU32Val admhOneNodeHdr 4 = 1 ∧
@@ -7266,9 +6529,7 @@ private theorem admh_one_node_open_eq :
     admh_one_node_zeros 140 4 (by omega) (by omega)
   have hLvl : (admhCheckLevels admhOneNodeFixture 88 0 0 1 0).1 = some 0 := by
     unfold admhCheckLevels; simp only [Nat.zero_lt_one, ↓reduceDIte]
-    rw [admh_one_node_readU8_hi 88 (by omega) (by omega)]
-    dsimp only
-    unfold admhCheckLevels; simp
+    rw [admh_one_node_readU8_hi 88 (by omega) (by omega)]; dsimp only; unfold admhCheckLevels; simp
   have hR88 : readAttemptU8 admhOneNodeFixture (88 + 0) = (some 0, ⟨88, 1⟩) :=
     admh_one_node_readU8_hi 88 (by omega) (by omega)
   have hR92 : readAttemptU32LE admhOneNodeFixture (88 + admhAlign4 1) = (some 0, ⟨92, 4⟩) :=
@@ -7279,24 +6540,20 @@ private theorem admh_one_node_open_eq :
     admh_one_node_readU32_hi 100 (by omega) (by omega)
   have hR100b : readAttemptU32LE admhOneNodeFixture (88 + admhAlign4 1 + (1 + 1) * 4 + 0 * 4 + 0 * 4) = (some 0, ⟨100, 4⟩) :=
     admh_one_node_readU32_hi 100 (by omega) (by omega)
-  rw [hLvl, hR88, hR92, hR96, hZ1, hZ2]
-  dsimp only
+  rw [hLvl, hR88, hR92, hR96, hZ1, hZ2]; dsimp only
   have hF4 : (!true || !true || 0 != 0 || 0 != 0 || 0 != 0 || 0 > 1 * (2 * 2) ||
               88 + admhAlign4 1 + (1 + 1) * 4 + 0 * 4 + (0 + 1) * 4 > 104) = false := rfl
   simp only [hF4, Bool.false_eq_true, ↓reduceIte]
-  rw [hR100a]
-  dsimp only
+  rw [hR100a]; dsimp only
   have hF5 : (0 != 0 || 0 > 0 * 2 ||
               admhAlign8 (88 + admhAlign4 1 + (1 + 1) * 4 + 0 * 4 + (0 + 1) * 4 + 0 * 4) != 104) = false := rfl
   simp only [hF5, Bool.false_eq_true, ↓reduceIte]
-  rw [hZ3, hZ4]
-  rfl
+  rw [hZ3, hZ4]; rfl
 
 private theorem admh_one_node_fixture_accepted :
     let r := decAdmhOpenView (fun _ _ _ => 0) admhOneNodeFixture
     (∃ v, r.1 = some v ∧ v.nNodes = 1 ∧ v.bodyLen = 145 ∧ v.bodyLen % 4 = 1 ∧ ⟨145, 4⟩ ∈ r.2) := by
-  dsimp only
-  rw [admh_one_node_open_eq]
+  dsimp only; rw [admh_one_node_open_eq]
   refine ⟨⟨1, 0, 2, 8, 0, 0, 1, 1, 0, 4, 0, 80, 88, 92, 100, 0, 100, 104, 0, 104, 144, 1, 145, 0⟩,
           rfl, rfl, rfl, by decide, ?_⟩
   dsimp only
@@ -7375,24 +6632,15 @@ theorem admh_mmap_section_bounds_no_overflow
         rw [readAttemptU32LE_op (off := buf.length - 4)]
         exact List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ List.mem_cons_self)))
       dsimp only
-      rw [readAttemptU32LE_some (off := 0) (by omega),
-          readAttemptU32LE_some (off := 4) (by omega),
-          readAttemptU32LE_some (off := buf.length - 4) (by omega),
-          readAttemptU32LE_some (off := 16) (by omega),
-          readAttemptU32LE_some (off := 20) (by omega),
-          readAttemptU32LE_some (off := 24) (by omega),
-          readAttemptU32LE_some (off := 28) (by omega),
-          readAttemptU32LE_some (off := 32) (by omega),
-          readAttemptU32LE_some (off := 36) (by omega),
-          readAttemptU32LE_some (off := 40) (by omega),
-          readAttemptU32LE_some (off := 44) (by omega),
-          readAttemptU32LE_some (off := 48) (by omega),
-          readAttemptU32LE_some (off := 52) (by omega),
-          readAttemptU32LE_some (off := 56) (by omega),
-          readAttemptU32LE_some (off := 60) (by omega),
-          readAttemptU32LE_some (off := 64) (by omega),
-          readAttemptU32LE_some (off := 72) (by omega),
-          readAttemptU32LE_some (off := 76) (by omega)]
+      rw [readAttemptU32LE_some (off := 0) (by omega), readAttemptU32LE_some (off := 4) (by omega),
+          readAttemptU32LE_some (off := buf.length - 4) (by omega), readAttemptU32LE_some (off := 16) (by omega),
+          readAttemptU32LE_some (off := 20) (by omega), readAttemptU32LE_some (off := 24) (by omega),
+          readAttemptU32LE_some (off := 28) (by omega), readAttemptU32LE_some (off := 32) (by omega),
+          readAttemptU32LE_some (off := 36) (by omega), readAttemptU32LE_some (off := 40) (by omega),
+          readAttemptU32LE_some (off := 44) (by omega), readAttemptU32LE_some (off := 48) (by omega),
+          readAttemptU32LE_some (off := 52) (by omega), readAttemptU32LE_some (off := 56) (by omega),
+          readAttemptU32LE_some (off := 60) (by omega), readAttemptU32LE_some (off := 64) (by omega),
+          readAttemptU32LE_some (off := 72) (by omega), readAttemptU32LE_some (off := 76) (by omega)]
       dsimp only
       let magic := readU32Val buf 0
       let ver := readU32Val buf 4
@@ -7493,10 +6741,9 @@ theorem admh_mmap_section_bounds_no_overflow
                   (graphOff - (80 + nNodes * dim * admhLaneBytes flags))).2 :=
               admhCheckZeroSpan_in_bounds buf _ _ (by dsimp only [nNodes, dim, flags, graphOff]; omega)
             have hLvlSafe := admhCheckLevels_safe buf graphOff maxLevel nNodes (by dsimp only [nNodes, graphOff]; omega) nNodes 0 0 (Nat.zero_le _) (by omega)
-            have hPadLvlIb : AllReadsInBounds buf.length
-                (admhCheckZeroSpan buf (graphOff + nNodes)
-                  (graphOff + admhAlign4 nNodes - (graphOff + nNodes))).2 :=
-              admhCheckZeroSpan_in_bounds buf _ _ (by dsimp only [nNodes, graphOff]; omega)
+            have hPadLvlIb : AllReadsInBounds buf.length (admhCheckZeroSpan buf (graphOff + nNodes)
+                (graphOff + admhAlign4 nNodes - (graphOff + nNodes))).2 :=
+                admhCheckZeroSpan_in_bounds buf _ _ (by dsimp only [nNodes, graphOff]; omega)
             have hops1 : AllReadsInBounds buf.length
                 ([⟨0, 80⟩, ⟨0, buf.length - 4⟩,
                   (readAttemptU32LE buf 0).2, (readAttemptU32LE buf 4).2, (readAttemptU32LE buf (buf.length - 4)).2,
@@ -7509,8 +6756,7 @@ theorem admh_mmap_section_bounds_no_overflow
                    (graphOff - (80 + nNodes * dim * admhLaneBytes flags))).2 ++
                  (admhCheckLevels buf graphOff maxLevel 0 nNodes 0).2 ++
                  [(readAttemptU8 buf (graphOff + entryPoint)).2] ++
-                 (admhCheckZeroSpan buf (graphOff + nNodes)
-                   (graphOff + admhAlign4 nNodes - (graphOff + nNodes))).2 ++
+                 (admhCheckZeroSpan buf (graphOff + nNodes) (graphOff + admhAlign4 nNodes - (graphOff + nNodes))).2 ++
                  [(readAttemptU32LE buf (graphOff + admhAlign4 nNodes)).2,
                   (readAttemptU32LE buf (graphOff + admhAlign4 nNodes + nNodes * 4)).2]) := by
               apply allReads_append
@@ -7530,9 +6776,7 @@ theorem admh_mmap_section_bounds_no_overflow
             cases hLvlSome : (admhCheckLevels buf graphOff maxLevel 0 nNodes 0).1 with
             | none => exact ⟨hops1, hLift _ hops1, (fun _ h => by cases h)⟩
             | some lvlSum =>
-              dsimp only
-              let e0 := readU32Val buf (graphOff + admhAlign4 nNodes + nNodes * 4)
-              split
+              dsimp only; let e0 := readU32Val buf (graphOff + admhAlign4 nNodes + nNodes * 4); split
               · exact ⟨hops1, hLift _ hops1, (fun _ h => by cases h)⟩
               · rename_i hL0
                 simp only [Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, bne_iff_ne, ne_eq, not_or] at hL0
@@ -7564,8 +6808,7 @@ theorem admh_mmap_section_bounds_no_overflow
                 let eu := readU32Val buf (graphOff + admhAlign4 nNodes + (nNodes + 1) * 4 + e0 * 4 + totalUpper * 4)
                 split
                 · exact ⟨hops2, hLift _ hops2, (fun _ h => by cases h)⟩
-                · rename_i hUp
-                  simp only [Bool.or_eq_true, decide_eq_true_eq, bne_iff_ne, ne_eq, not_or] at hUp
+                . rename_i hUp; simp only [Bool.or_eq_true, decide_eq_true_eq, bne_iff_ne, ne_eq, not_or] at hUp
                   dsimp only [nNodes, graphOff, pkOff, totalUpper, e0, eu] at hUp
                   have hA8u := admh_align8_ge
                     (readU32Val buf 52 + admhAlign4 (readU32Val buf 40) + (readU32Val buf 40 + 1) * 4 +
@@ -7616,9 +6859,8 @@ theorem admh_mmap_section_bounds_no_overflow
                       rcases hop with rfl; dsimp only [nNodes, tombOff]; omega
                   split
                   · exact ⟨hops3, hLift _ hops3, (fun _ h => by cases h)⟩
-                  · refine ⟨hops3, hLift _ hops3, fun v hv => ?_⟩
-                    injection hv with heq; subst heq
-                    have ⟨hLvlBound, hLvlSum⟩ := hLvlSafe.2 lvlSum hLvlSome
+                  . refine .intro hops3 (.intro (hLift _ hops3) (fun v hv => ?_)); injection hv with heq; subst heq
+                    have (.intro hLvlBound hLvlSum) := hLvlSafe.2 lvlSum hLvlSome
                     have hPref0 : admhLevelPrefixSum buf graphOff 0 = 0 := rfl
                     have hCrcMem : ⟨tombOff + (nNodes + 7) / 8, 4⟩ ∈
                         ((([⟨0, 80⟩, ⟨0, buf.length - 4⟩,
@@ -7648,8 +6890,7 @@ theorem admh_mmap_section_bounds_no_overflow
                       rw [hbe]
                       simp only [List.mem_append]
                       exact Or.inl (Or.inl (Or.inl (Or.inl (Or.inl (Or.inl (Or.inl (Or.inl (Or.inl (Or.inl hCrcInOps0)))))))))
-                    refine ⟨?_, hCrcMem⟩
-                    unfold AdmhViewValid ADMH_MIN_BYTES ADMH_MAX_FILE_BYTES
+                    refine .intro ?_ hCrcMem; unfold AdmhViewValid ADMH_MIN_BYTES ADMH_MAX_FILE_BYTES
                     dsimp only [magic, ver, storedCrc, dim, metric, m, efCon, maxLevel, entryPoint,
                                 nNodes, nLive, vecOff, graphOff, pkOff, tombOff, flags, totalUpper,
                                 reserved, e0, eu] at hA8u hLvlBound hLvlSum hPref0 ⊢
@@ -7665,32 +6906,21 @@ theorem admh_mmap_section_bounds_no_overflow
                                       by omega,
                                       by omega⟩⟩
   refine ⟨hMain.1, fun v hv => (hMain.2.2 v hv).1, ?_, ?_, admh_one_node_fixture_accepted⟩
-  · intro op hop
-    have hib : op.off + op.len ≤ buf.length := hMain.1 op hop
-    have hmax : op.off + op.len ≤ ADMH_MAX_FILE_BYTES := hMain.2.1 op hop
-    have hi61 : op.off + op.len ≤ ADMH_I61_MAX := by
-      unfold ADMH_MAX_FILE_BYTES at hmax; unfold ADMH_I61_MAX; omega
+  . intro op hop; have hib : op.off + op.len <= buf.length := hMain.1 op hop
+    have hmax : op.off + op.len <= ADMH_MAX_FILE_BYTES := hMain.2.1 op hop
+    have hi61 : op.off + op.len <= ADMH_I61_MAX := by unfold ADMH_MAX_FILE_BYTES at hmax; unfold ADMH_I61_MAX; omega
     refine ⟨hmax, hi61, ?_, ?_⟩
-    · intro h64
-      have hlt : op.off < 2 ^ 64 := by
-        have : UInt64.size = 2 ^ 64 := rfl
-        omega
+    . intro h64; have hlt : op.off < 2 ^ 64 := by have : UInt64.size = 2 ^ 64 := rfl; omega
       have hadd : (base64 + UInt64.ofNat op.off).toNat = base64.toNat + op.off := by
-        rw [UInt64.toNat_add, UInt64.toNat_ofNat', Nat.mod_eq_of_lt hlt]
-        have : UInt64.size = 2 ^ 64 := rfl
+        rw [UInt64.toNat_add, UInt64.toNat_ofNat', Nat.mod_eq_of_lt hlt]; have : UInt64.size = 2 ^ 64 := rfl
         exact Nat.mod_eq_of_lt (by omega)
       exact ⟨by omega, by rw [hadd]; omega⟩
-    · intro h32
-      have hlt : op.off < 2 ^ 32 := by
-        have : UInt32.size = 2 ^ 32 := rfl
-        omega
+    . intro h32; have hlt : op.off < 2 ^ 32 := by have : UInt32.size = 2 ^ 32 := rfl; omega
       have hadd : (base32 + UInt32.ofNat op.off).toNat = base32.toNat + op.off := by
-        rw [UInt32.toNat_add, UInt32.toNat_ofNat', Nat.mod_eq_of_lt hlt]
-        have : UInt32.size = 2 ^ 32 := rfl
+        rw [UInt32.toNat_add, UInt32.toNat_ofNat', Nat.mod_eq_of_lt hlt]; have : UInt32.size = 2 ^ 32 := rfl
         exact Nat.mod_eq_of_lt (by omega)
       exact ⟨by omega, by rw [hadd]; omega⟩
-  · intro v hv hn1
-    have ⟨hval, hmem⟩ := hMain.2.2 v hv
+  . intro v hv hn1; have (.intro hval hmem) := hMain.2.2 v hv
     rcases hval with ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _,
                       _, _, _, _, _, _, _, _, hTomb8, hTbytes, hBody, hEnd, _, _⟩
     exact ⟨by omega, hmem, hEnd⟩
@@ -7782,13 +7012,9 @@ private theorem admh_list_contains_false_not_mem (seen : List Nat) (w : Nat)
   induction seen with
   | nil => intro h; cases h
   | cons x xs ih =>
-    simp only [List.contains, List.elem] at hc
-    split at hc
+    simp only [List.contains, List.elem] at hc; split at hc
     · cases hc
-    · rename_i hne
-      intro hmem
-      simp only [List.mem_cons] at hmem
-      rcases hmem with rfl | hrest
+    . rename_i hne; intro hmem; simp only [List.mem_cons] at hmem; rcases hmem with rfl | hrest
       · simp at hne
       · exact ih hc hrest
 
@@ -7807,16 +7033,13 @@ private theorem admhScanNbrs_safe (buf : List UInt8) (nbrBase endK nNodes u : Na
   intro rem
   induction rem with
   | zero =>
-    intro k seen hrem
-    have hge : ¬ (k < endK) := by omega
+    intro k seen hrem; have hge : Not (k < endK) := by omega
     unfold admhScanNbrs
     simp only [hge, ↓reduceDIte]
-    refine ⟨(fun _ h => by cases h), fun ws hws => ?_⟩
-    injection hws with heq; subst heq
-    exact ⟨by simp only [List.length_nil]; omega, List.nodup_nil, (fun _ h => by cases h)⟩
+    refine .intro (fun _ h => by cases h) (fun ws hws => ?_); injection hws with heq; subst heq
+    exact .intro (by simp only [List.length_nil]; omega) (.intro List.nodup_nil (fun _ h => by cases h))
   | succ m ih =>
-    intro k seen hrem
-    have hlt : k < endK := by omega
+    intro k seen hrem; have hlt : k < endK := by omega
     unfold admhScanNbrs
     simp only [hlt, ↓reduceDIte]
     have hopW : (readAttemptU32LE buf (nbrBase + k * 4)).2.off +
@@ -7824,96 +7047,65 @@ private theorem admhScanNbrs_safe (buf : List UInt8) (nbrBase endK nNodes u : Na
       rw [readAttemptU32LE_op]; dsimp only; omega
     have hWsome : (readAttemptU32LE buf (nbrBase + k * 4)).1 = some (readU32Val buf (nbrBase + k * 4)) :=
       readAttemptU32LE_some (by omega)
-    rw [hWsome]
-    dsimp only
-    let w := readU32Val buf (nbrBase + k * 4)
-    split
-    · refine ⟨?_, (fun _ h => by cases h)⟩
-      intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
-      rcases hop with rfl; exact hopW
-    · rename_i hOk
-      simp only [Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq, not_or] at hOk
+    rw [hWsome]; dsimp only; let w := readU32Val buf (nbrBase + k * 4); split
+    . refine .intro ?_ (fun _ h => by cases h)
+      intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop; rcases hop with rfl; exact hopW
+    . rename_i hOk; simp only [Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq, not_or] at hOk
       have hNotSeen : w ∉ seen := by
-        apply admh_list_contains_false_not_mem
-        cases hc : seen.contains w
+        apply admh_list_contains_false_not_mem; cases hc : seen.contains w
         · rfl
         · exact False.elim (hOk.2 hc)
       cases hlg : lvlGuard with
       | none =>
-        have hrec := ih (k + 1) (w :: seen) (by omega)
-        rw [hlg] at hrec
-        dsimp only
+        have hrec := ih (k + 1) (w :: seen) (by omega); rw [hlg] at hrec; dsimp only
         cases hrest : (admhScanNbrs buf nbrBase (k + 1) endK nNodes u none (w :: seen)).1 with
         | none =>
-          refine ⟨?_, (fun _ h => by cases h)⟩
-          intro op hop; simp only [List.mem_cons] at hop
+          refine .intro ?_ (fun _ h => by cases h); intro op hop; simp only [List.mem_cons] at hop
           rcases hop with rfl | htl
           · exact hopW
           · exact hrec.1 op htl
         | some ws =>
-          have ⟨hlen, hnd, hmem⟩ := hrec.2 ws hrest
-          refine ⟨?_, fun out hout => ?_⟩
-          · intro op hop; simp only [List.mem_cons] at hop
-            rcases hop with rfl | htl
+          have (.intro hlen (.intro hnd hmem)) := hrec.2 ws hrest; refine .intro ?_ (fun out hout => ?_)
+          . intro op hop; simp only [List.mem_cons] at hop; rcases hop with rfl | htl
             · exact hopW
             · exact hrec.1 op htl
-          · injection hout with heq; subst heq
-            refine ⟨by simp only [List.length_cons]; omega, ?_, ?_⟩
-            · refine List.nodup_cons.mpr ⟨?_, hnd⟩
-              intro hwin
-              exact (hmem w hwin).2.2.1 List.mem_cons_self
-            · intro x hx; simp only [List.mem_cons] at hx
-              rcases hx with rfl | htail
+          . injection hout with heq; subst heq; refine .intro (by simp only [List.length_cons]; omega) (.intro ?_ ?_)
+            . refine List.nodup_cons.mpr (.intro ?_ hnd); intro hwin; exact (hmem w hwin).2.2.1 List.mem_cons_self
+            . intro x hx; simp only [List.mem_cons] at hx; rcases hx with rfl | htail
               · exact ⟨by omega, hOk.1.2, hNotSeen, fun _ _ hc => by cases hc⟩
               · have ⟨h1, h2, h3, h4⟩ := hmem x htail
                 exact ⟨h1, h2, fun hxs => h3 (List.mem_cons_of_mem w hxs), h4⟩
       | some gl =>
-        rcases gl with ⟨gOff, layer⟩
-        have hgSpan : gOff + nNodes ≤ buf.length := hLvlSpan gOff layer hlg
+        cases gl; rename_i gOff layer; have hgSpan : gOff + nNodes <= buf.length := hLvlSpan gOff layer hlg
         have hopL : (readAttemptU8 buf (gOff + w)).2.off + (readAttemptU8 buf (gOff + w)).2.len ≤ buf.length := by
           rw [readAttemptU8_op]; dsimp only; omega
-        have hLsome : (readAttemptU8 buf (gOff + w)).1 = some (byteAt buf (gOff + w)) :=
-          readAttemptU8_some (by omega)
-        dsimp only
-        rw [hLsome]
-        dsimp only
-        split
-        · refine ⟨?_, (fun _ h => by cases h)⟩
-          intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
-          rcases hop with rfl | rfl
+        have hLsome : (readAttemptU8 buf (gOff + w)).1 = some (byteAt buf (gOff + w)) := readAttemptU8_some (by omega)
+        dsimp only; rw [hLsome]; dsimp only; split
+        . refine .intro ?_ (fun _ h => by cases h)
+          intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop; rcases hop with rfl | rfl
           · exact hopW
           · exact hopL
-        · rename_i hLvGe
-          have hrec := ih (k + 1) (w :: seen) (by omega)
-          rw [hlg] at hrec
+        . rename_i hLvGe; have hrec := ih (k + 1) (w :: seen) (by omega); rw [hlg] at hrec
           cases hrest : (admhScanNbrs buf nbrBase (k + 1) endK nNodes u (some (gOff, layer)) (w :: seen)).1 with
           | none =>
-            refine ⟨?_, (fun _ h => by cases h)⟩
-            intro op hop; simp only [List.mem_cons] at hop
+            refine .intro ?_ (fun _ h => by cases h); intro op hop; simp only [List.mem_cons] at hop
             rcases hop with rfl | rfl | htl
             · exact hopW
             · exact hopL
             · exact hrec.1 op htl
           | some ws =>
-            have ⟨hlen, hnd, hmem⟩ := hrec.2 ws hrest
-            refine ⟨?_, fun out hout => ?_⟩
-            · intro op hop; simp only [List.mem_cons] at hop
-              rcases hop with rfl | rfl | htl
+            have (.intro hlen (.intro hnd hmem)) := hrec.2 ws hrest; refine .intro ?_ (fun out hout => ?_)
+            . intro op hop; simp only [List.mem_cons] at hop; rcases hop with rfl | rfl | htl
               · exact hopW
               · exact hopL
               · exact hrec.1 op htl
-            · injection hout with heq; subst heq
-              refine ⟨by simp only [List.length_cons]; omega, ?_, ?_⟩
-              · refine List.nodup_cons.mpr ⟨?_, hnd⟩
-                intro hwin
-                exact (hmem w hwin).2.2.1 List.mem_cons_self
-              · intro x hx; simp only [List.mem_cons] at hx
-                rcases hx with rfl | htail
-                · refine ⟨by omega, hOk.1.2, hNotSeen, fun g' l' hEq => ?_⟩
-                  injection hEq with hPair
-                  have hge : g' = gOff := (congrArg Prod.fst hPair).symm
+            . injection hout with heq; subst heq; refine .intro (by simp only [List.length_cons]; omega) (.intro ?_ ?_)
+              . refine List.nodup_cons.mpr (.intro ?_ hnd); intro hwin; exact (hmem w hwin).2.2.1 List.mem_cons_self
+              . intro x hx; simp only [List.mem_cons] at hx; rcases hx with rfl | htail
+                . refine .intro (by omega) (.intro hOk.1.2 (.intro hNotSeen (fun g' l' hEq => ?_)))
+                  injection hEq with hPair; have hge : g' = gOff := (congrArg Prod.fst hPair).symm
                   have hle' : l' = layer := (congrArg Prod.snd hPair).symm
-                  rw [hge, hle']; dsimp only [w] at hLvGe ⊢; omega
+                  rw [hge, hle']; dsimp only [w] at hLvGe |-; omega
                 · have ⟨h1, h2, h3, h4⟩ := hmem x htail
                   exact ⟨h1, h2, fun hxs => h3 (List.mem_cons_of_mem w hxs), h4⟩
 
@@ -7925,23 +7117,18 @@ private theorem admh_csr_l0_safe (crcFn : List UInt8 → Nat → Nat → Nat)
   rcases hv with ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _,
                   _, _, hL0Nbr, _, _, hUpOff, _, hUpNbr, _, _, hUpPk, _, _, hPkTomb, _, _,
                   _, hBody, hEnd, _, _⟩
-  unfold admhReadL0Slice
-  split
+  unfold admhReadL0Slice; split
   · exact ⟨(fun _ h => by cases h), (fun _ h => by cases h)⟩
   · rename_i huLt
     have hops : AllReadsInBounds buf.length
         [(readAttemptU32LE buf (v.l0OffPos + u * 4)).2,
          (readAttemptU32LE buf (v.l0OffPos + (u + 1) * 4)).2] := by
       intro op hop; repeat rw [readAttemptU32LE_op] at hop
-      simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
-      rcases hop with rfl | rfl <;> (dsimp only; omega)
-    dsimp only
-    split
-    · rename_i o0 o1 _ _
-      split
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hop; rcases hop with rfl | rfl <;> (dsimp only; omega)
+    dsimp only; split
+    . rename_i o0 o1 _ _; split
       · exact ⟨hops, (fun _ h => by cases h)⟩
-      · rename_i hDeg
-        simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hDeg
+      . rename_i hDeg; simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hDeg
         have hsc := admhScanNbrs_safe buf v.l0NbrPos o1 v.nNodes u none (by omega)
           (fun _ _ hc => by cases hc) (o1 - o0) o0 [] rfl
         refine ⟨allReads_append hops hsc.1, fun nbrs hnbrs => ?_⟩
@@ -7958,38 +7145,29 @@ private theorem admh_csr_up_safe (crcFn : List UInt8 → Nat → Nat → Nat)
   rcases hv with ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hGraphL0,
                   _, _, hL0Nbr, _, _, hUpOff, _, hUpNbr, _, _, hUpPk, _, _, hPkTomb, _, _,
                   _, hBody, hEnd, _, _⟩
-  unfold admhReadUpSlice
-  split
+  unfold admhReadUpSlice; split
   · exact ⟨(fun _ h => by cases h), (fun _ h => by cases h)⟩
-  · rename_i huL
-    simp only [Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq, not_or] at huL
+  . rename_i huL; simp only [Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq, not_or] at huL
     have hopU : AllReadsInBounds buf.length [(readAttemptU8 buf (v.graphOff + u)).2] := by
-      intro op hop; rw [readAttemptU8_op] at hop
-      simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
+      intro op hop; rw [readAttemptU8_op] at hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
       rcases hop with rfl; dsimp only; omega
-    dsimp only
-    split
+    dsimp only; split
     · exact ⟨hopU, (fun _ h => by cases h)⟩
-    · rename_i uLvl _
-      split
+    . rename_i uLvl _; split
       · exact ⟨hopU, (fun _ h => by cases h)⟩
-      · rename_i hBlk
-        simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hBlk
+      . rename_i hBlk; simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hBlk
         let blk := admhLevelPrefixSum buf v.graphOff u + (layer - 1)
         have hops : AllReadsInBounds buf.length
             [(readAttemptU8 buf (v.graphOff + u)).2,
              (readAttemptU32LE buf (v.upOffPos + blk * 4)).2,
              (readAttemptU32LE buf (v.upOffPos + (blk + 1) * 4)).2] := by
-          intro op hop
-          rw [readAttemptU8_op] at hop; repeat rw [readAttemptU32LE_op] at hop
+          intro op hop; rw [readAttemptU8_op] at hop; repeat rw [readAttemptU32LE_op] at hop
           simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
           rcases hop with rfl | rfl | rfl <;> (dsimp only; omega)
         split
-        · rename_i o0 o1 _ _
-          split
+        . rename_i o0 o1 _ _; split
           · exact ⟨hops, (fun _ h => by cases h)⟩
-          · rename_i hDeg
-            simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hDeg
+          . rename_i hDeg; simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hDeg
             have hsc := admhScanNbrs_safe buf v.upNbrPos o1 v.nNodes u (some (v.graphOff, layer))
               (by omega) (fun gOff _ hEq => by
                 injection hEq with hP; have := congrArg Prod.fst hP; subst this; omega)
@@ -8053,15 +7231,13 @@ theorem admh_csr_neighbor_in_bounds (crcFn : List UInt8 → Nat → Nat → Nat)
       v.tombOff + w / 8 + 1 ≤ v.bodyLen ∧
       v.bodyLen + 4 = buf.length) := by
   have hv : AdmhViewValid crcFn buf v := (admh_mmap_section_bounds_no_overflow crcFn buf 0 0).2.1 v hopen
-  have hL0 := admh_csr_l0_safe crcFn buf v hv u
-  have hUp := admh_csr_up_safe crcFn buf v hv u layer
+  have hL0 := admh_csr_l0_safe crcFn buf v hv u; have hUp := admh_csr_up_safe crcFn buf v hv u layer
   rcases hv with ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hVecLe, _, _, hGraphL0,
                   _, _, hL0Nbr, _, _, hUpOff, _, hUpNbr, _, _, hUpPk, _, _, hPkTomb, _, _,
                   hTbytes, hBody, hEnd, _, hPosLvl⟩
   have hUpBaseAny : ∀ x l, x < v.nNodes → 1 ≤ l → l ≤ byteAt buf (v.graphOff + x) →
       admhLevelPrefixSum buf v.graphOff x + (l - 1) < v.totalUpper := by
-    intro x l hx hL1 hLLe
-    have ⟨_, _, _, _, _, hSum⟩ := hPosLvl (by omega)
+    intro x l hx hL1 hLLe; have (.intro _ (.intro _ (.intro _ (.intro _ (.intro _ hSum))))) := hPosLvl (by omega)
     have hMono := admhLevelPrefixSum_mono buf v.graphOff (a := x + 1) (b := v.nNodes) (by omega)
     have hStep : admhLevelPrefixSum buf v.graphOff (x + 1) =
         admhLevelPrefixSum buf v.graphOff x + byteAt buf (v.graphOff + x) := rfl
@@ -8097,19 +7273,15 @@ theorem admh_csr_neighbor_in_bounds (crcFn : List UInt8 → Nat → Nat → Nat)
     exact ⟨⟨_, readAttemptU32LE_some hUp1⟩,
            ⟨_, readAttemptU32LE_some hUp2⟩,
            fun k hk => ⟨_, readAttemptU32LE_some (by
-             have h1 : k + 1 ≤ v.eu := hk
-             have h2 := Nat.mul_le_mul_right 4 h1
+             have h1 : k + 1 <= v.eu := hk; have h2 := Nat.mul_le_mul_right 4 h1
              have h3 : k * 4 + 4 = (k + 1) * 4 := by rw [Nat.succ_mul]
              omega)⟩⟩
-  · intro hnPos hMlPos
-    have ⟨_, hEpLt, _, _, hEpEq, _⟩ := hPosLvl hnPos
-    exact ⟨hEpLt, hEpEq, hUpBaseAny v.entryPoint v.maxLevel hEpLt hMlPos (by omega)⟩
-  · intro nbrs hnbrs w hw layer' hL1 hLLe
-    have ⟨hwLt, _, hwLvl⟩ := (hUp.2 nbrs hnbrs).2.2 w hw
-    exact ⟨by omega, hUpBaseAny w layer' hwLt hL1 (by omega)⟩
-  · intro w hw
-    clear hL0 hUp hUpBaseAny hUpBaseBound hPosLvl
-    have hPk1 : v.pkOff + w * 24 + 24 ≤ v.tombOff := by clear hVecLe; omega
+  . intro hnPos hMlPos; have (.intro _ (.intro hEpLt (.intro _ (.intro _ (.intro hEpEq _))))) := hPosLvl hnPos
+    exact .intro hEpLt (.intro hEpEq (hUpBaseAny v.entryPoint v.maxLevel hEpLt hMlPos (by omega)))
+  . intro nbrs hnbrs w hw layer' hL1 hLLe; have (.intro hwLt (.intro _ hwLvl)) := (hUp.2 nbrs hnbrs).2.2 w hw
+    exact .intro (by omega) (hUpBaseAny w layer' hwLt hL1 (by omega))
+  . intro w hw; clear hL0 hUp hUpBaseAny hUpBaseBound hPosLvl
+    have hPk1 : v.pkOff + w * 24 + 24 <= v.tombOff := by clear hVecLe; omega
     have hPk2 : v.pkOff + v.nNodes * 24 + w * 12 + 12 ≤ v.tombOff := by clear hVecLe; omega
     have hTmb : v.tombOff + w / 8 + 1 ≤ v.bodyLen := by clear hVecLe; omega
     have hGraphLe : v.graphOff ≤ buf.length := by clear hVecLe; omega
@@ -8118,14 +7290,11 @@ theorem admh_csr_neighbor_in_bounds (crcFn : List UInt8 → Nat → Nat → Nat)
       Nat.mul_le_mul_right (v.dim * v.laneBytes) hw
     have hRowStep : w * (v.dim * v.laneBytes) + v.dim * v.laneBytes = (w + 1) * (v.dim * v.laneBytes) := by
       rw [Nat.succ_mul]
-    have hAssoc : v.nNodes * (v.dim * v.laneBytes) = v.nNodes * v.dim * v.laneBytes := by
-      rw [Nat.mul_assoc]
+    have hAssoc : v.nNodes * (v.dim * v.laneBytes) = v.nNodes * v.dim * v.laneBytes := by rw [Nat.mul_assoc]
     have hVecRow : 80 + w * (v.dim * v.laneBytes) + v.dim * v.laneBytes ≤ v.graphOff := by
       have h1 : 80 + (w + 1) * (v.dim * v.laneBytes) ≤ 80 + v.nNodes * (v.dim * v.laneBytes) :=
         Nat.add_le_add_left hRowMul 80
-      rw [hAssoc] at h1
-      rw [Nat.add_assoc, hRowStep]
-      exact Nat.le_trans h1 hVecLe
+      rw [hAssoc] at h1; rw [Nat.add_assoc, hRowStep]; exact Nat.le_trans h1 hVecLe
     exact ⟨hVecRow, hLvlW, hGraphLe, hPk1, hPk2, hTmb, hEnd⟩
 
 -- ---------------------------------------------------------------------------
@@ -8288,12 +7457,10 @@ theorem p5_adms_v2_segment_decoder_safe (crcChain : List UInt8 → List UInt8 �
     (decAdmsV2Segment (fun _ _ => 1012324907) (some 1012324907) admsV2CanonicalLiveFixture).1 =
       some ⟨2, 1, 4, 1, 84, 100, 1012324907⟩ ∧
     (decAdmsV2Segment (fun _ _ => 1012324907) none admsV2BadCidFixture).1 = none := by
-  dsimp only; unfold decAdmsV2Segment
-  split
+  dsimp only; unfold decAdmsV2Segment; split
   · exact ⟨(fun _ h => by cases h), (fun _ h => by cases h),
            adms_v2_canonical_live_accepted, adms_v2_bad_cid_rejected⟩
-  · rename_i hLen
-    simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hLen
+  . rename_i hLen; simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hLen
     unfold ADMS_V2_MIN_BYTES ADMS_V2_MAX_FILE_BYTES at hLen
     have hops1 : AllReadsInBounds buf.length
         [⟨0, 80⟩, (readAttemptU32LE buf 0).2, (readAttemptU32LE buf 4).2,
@@ -8307,14 +7474,10 @@ theorem p5_adms_v2_segment_decoder_safe (crcChain : List UInt8 → List UInt8 �
       rcases hop with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
         (dsimp only; omega)
     dsimp only
-    rw [readAttemptU32LE_some (off := 0) (by omega),
-        readAttemptU32LE_some (off := 4) (by omega),
-        readAttemptU8_some (off := 8) (by omega),
-        readAttemptU8_some (off := 9) (by omega),
-        readAttemptU8_some (off := 10) (by omega),
-        readAttemptU8_some (off := 11) (by omega),
-        readAttemptU32LE_some (off := 44) (by omega),
-        readAttemptU32LE_some (off := 48) (by omega),
+    rw [readAttemptU32LE_some (off := 0) (by omega), readAttemptU32LE_some (off := 4) (by omega),
+        readAttemptU8_some (off := 8) (by omega), readAttemptU8_some (off := 9) (by omega),
+        readAttemptU8_some (off := 10) (by omega), readAttemptU8_some (off := 11) (by omega),
+        readAttemptU32LE_some (off := 44) (by omega), readAttemptU32LE_some (off := 48) (by omega),
         readAttemptU32LE_some (off := 52) (by omega)]
     cases hCut : (readAttemptU60LE buf 56).1 with
     | none => exact ⟨hops1, (fun _ h => by cases h), adms_v2_canonical_live_accepted, adms_v2_bad_cid_rejected⟩
@@ -8325,11 +7488,9 @@ theorem p5_adms_v2_segment_decoder_safe (crcChain : List UInt8 → List UInt8 �
         cases hCid : (readAttemptU60LE buf 72).1 with
         | none => exact ⟨hops1, (fun _ h => by cases h), adms_v2_canonical_live_accepted, adms_v2_bad_cid_rejected⟩
         | some cid =>
-          dsimp only
-          split
+          dsimp only; split
           · exact ⟨hops1, (fun _ h => by cases h), adms_v2_canonical_live_accepted, adms_v2_bad_cid_rejected⟩
-          · rename_i hHdr
-            simp only [Bool.or_eq_true, not_or] at hHdr
+          . rename_i hHdr; simp only [Bool.or_eq_true, not_or] at hHdr
             simp only [decide_eq_true_eq, bne_iff_ne, ne_eq] at hHdr
             unfold ADMS_V2_VERSION ADMS_V2_SEG_KIND_ROWS ADMS_V2_MAX_PAYLOAD at hHdr
             have hops2 : AllReadsInBounds buf.length
@@ -8344,9 +7505,7 @@ theorem p5_adms_v2_segment_decoder_safe (crcChain : List UInt8 → List UInt8 �
                   (readAttemptU32LE buf (80 + payLen + 12)).2,
                   ⟨80 + payLen, 16 + 4 * admsV2NumBlocks payLen⟩,
                   (readAttemptU32LE buf (buf.length - 4)).2]) := by
-              apply allReads_append hops1
-              intro op hop
-              repeat rw [readAttemptU32LE_op] at hop
+              apply allReads_append hops1; intro op hop; repeat rw [readAttemptU32LE_op] at hop
               simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
               rcases hop with rfl | rfl | rfl | rfl | rfl | rfl <;> (dsimp only; omega)
             rw [readAttemptU32LE_some (off := 80 + payLen) (by omega),
@@ -8375,17 +7534,14 @@ theorem p5_adms_v2_segment_decoder_safe (crcChain : List UInt8 → List UInt8 �
               refine ⟨hops2, fun m hm => ?_, adms_v2_canonical_live_accepted, adms_v2_bad_cid_rejected⟩
               injection hm with heq; subst heq
               have hManOk : ∀ want, expManifestCrc = some want → readU32Val buf (buf.length - 4) = want := by
-                intro want hExp
-                rw [hExp] at hManF
-                cases hEq : (readU32Val buf (buf.length - 4) == want)
+                intro want hExp; rw [hExp] at hManF; cases hEq : (readU32Val buf (buf.length - 4) == want)
                 · exact False.elim (hManF (by simp [hEq]))
                 · simpa using hEq
               have hCrcMatch : crcChain (sliceBytes buf 0 80) (sliceBytes buf (80 + payLen) (16 + 4 * admsV2NumBlocks payLen)) = readU32Val buf (buf.length - 4) := by
                 cases Decidable.em (crcChain (sliceBytes buf 0 80) (sliceBytes buf (80 + payLen) (16 + 4 * admsV2NumBlocks payLen)) = readU32Val buf (buf.length - 4)) with
                 | inl h => exact h
                 | inr h => exact False.elim (hCrcF h)
-              unfold ADMS_V2_MIN_BYTES ADMS_V2_MAX_FILE_BYTES ADMS_V2_VERSION
-                     ADMS_V2_SEG_KIND_ROWS ADMS_V2_MAX_PAYLOAD
+              unfold ADMS_V2_MIN_BYTES ADMS_V2_MAX_FILE_BYTES ADMS_V2_VERSION ADMS_V2_SEG_KIND_ROWS ADMS_V2_MAX_PAYLOAD
               unfold admsV2NumBlocks at hHdr hNbF hCrcMatch ⊢
               dsimp only
               exact ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega,
@@ -8424,47 +7580,35 @@ theorem adms_v2_block_range_cover_sound (crcChain : List UInt8 → List UInt8 �
   unfold ADMS_V2_BLOCK_SIZE ADMS_V2_MAX_PAYLOAD ADMS_V2_MAX_FILE_BYTES at *
   have hBLe : off / 65536 ≤ (off + len - 1) / 65536 := Nat.div_le_div_right (by omega)
   have hBHi : (off + len - 1) / 65536 < m.nBlocks := by
-    rw [hNBlk]
-    have h1 : off + len - 1 + 65536 ≤ m.payLen + 65535 := by omega
+    rw [hNBlk]; have h1 : off + len - 1 + 65536 <= m.payLen + 65535 := by omega
     have h2 : (off + len - 1) / 65536 + 1 = (off + len - 1 + 65536) / 65536 := by
       rw [Nat.add_div_right _ (by decide : 0 < 65536)]
-    have h3 : (off + len - 1 + 65536) / 65536 ≤ (m.payLen + 65535) / 65536 := Nat.div_le_div_right h1
-    omega
+    have h3 : (off + len - 1 + 65536) / 65536 <= (m.payLen + 65535) / 65536 := Nat.div_le_div_right h1; omega
   refine ⟨hBLe, hBHi, ?_, ?_⟩
-  · intro p hp1 hp2
-    have hBp1 : off / 65536 ≤ p / 65536 := Nat.div_le_div_right hp1
-    have hBp2 : p / 65536 ≤ (off + len - 1) / 65536 := Nat.div_le_div_right (by omega)
-    refine ⟨p / 65536, hBp1, hBp2, by omega, ?_⟩
-    dsimp only
-    have hDiv := Nat.div_add_mod p 65536
-    have hMod := Nat.mod_lt p (by decide : 0 < 65536)
+  . intro p hp1 hp2; have hBp1 : off / 65536 <= p / 65536 := Nat.div_le_div_right hp1
+    have hBp2 : p / 65536 <= (off + len - 1) / 65536 := Nat.div_le_div_right (by omega)
+    refine .intro (p / 65536) (.intro hBp1 (.intro hBp2 (.intro (by omega) ?_))); dsimp only
+    have hDiv := Nat.div_add_mod p 65536; have hMod := Nat.mod_lt p (by decide : 0 < 65536)
     have hMulComm : 65536 * (p / 65536) = p / 65536 * 65536 := Nat.mul_comm _ _
-    have hBlkOffLe : p / 65536 * 65536 ≤ p := by omega
+    have hBlkOffLe : p / 65536 * 65536 <= p := by omega
     have hPLtBlk : p < p / 65536 * 65536 + 65536 := by omega
     have hPLtPay : p < m.payLen := by omega
     have hEndPay : p / 65536 * 65536 + min 65536 (m.payLen - p / 65536 * 65536) ≤ m.payLen := by
       have h1 := Nat.add_le_add_left (Nat.min_le_right 65536 (m.payLen - p / 65536 * 65536)) (p / 65536 * 65536)
-      rw [Nat.add_sub_of_le (Nat.le_trans hBlkOffLe (Nat.le_of_lt hPLtPay))] at h1
-      exact h1
+      rw [Nat.add_sub_of_le (Nat.le_trans hBlkOffLe (Nat.le_of_lt hPLtPay))] at h1; exact h1
     have hEndFoot : 80 + p / 65536 * 65536 + min 65536 (m.payLen - p / 65536 * 65536) ≤ m.footerOff := by
-      have h1 := Nat.add_le_add_left hEndPay 80
-      rw [← Nat.add_assoc, ← hFootOff] at h1
-      exact h1
+      have h1 := Nat.add_le_add_left hEndPay 80; rw [<- Nat.add_assoc, <- hFootOff] at h1; exact h1
     have hEndBuf : 80 + p / 65536 * 65536 + min 65536 (m.payLen - p / 65536 * 65536) ≤ buf.length :=
       Nat.le_trans hEndFoot (by omega)
     refine ⟨?_, Nat.min_le_left _ _, hBlkOffLe, ?_, hEndPay, hEndFoot, hEndBuf⟩
     · exact Nat.le_min.mpr ⟨by decide, by omega⟩
     · by_cases hmin : 65536 ≤ m.payLen - p / 65536 * 65536
       · rw [Nat.min_eq_left hmin]; exact hPLtBlk
-      · rw [Nat.min_eq_right (Nat.le_of_lt (Nat.lt_of_not_ge hmin))]
-        rw [Nat.add_sub_of_le (Nat.le_trans hBlkOffLe (Nat.le_of_lt hPLtPay))]
-        exact hPLtPay
-  · intro b hb1 hb2
-    have hBLt : b < m.nBlocks := by omega
+      . rw [Nat.min_eq_right (Nat.le_of_lt (Nat.lt_of_not_ge hmin))]
+        rw [Nat.add_sub_of_le (Nat.le_trans hBlkOffLe (Nat.le_of_lt hPLtPay))]; exact hPLtPay
+  . intro b hb1 hb2; have hBLt : b < m.nBlocks := by omega
     have hFEnd : m.footerOff + 16 + b * 4 + 4 ≤ buf.length - 4 := by omega
-    refine ⟨hFEnd, hBufMax, ?_⟩
-    unfold admsV2FooterBlockCrc
-    exact readAttemptU32LE_some (by omega)
+    refine .intro hFEnd (.intro hBufMax ?_); unfold admsV2FooterBlockCrc; exact readAttemptU32LE_some (by omega)
 
 -- ---------------------------------------------------------------------------
 -- R2-P2 Theorem 5: Unforgeable Opaque VerifiedView & VerifiedCache Domination
@@ -8671,35 +7815,26 @@ private def vvCacheEntryInv (crcBytes : List UInt8 → Nat) (crcChain : List UIn
       m.payLen = e.entryPayLen ∧ m.footerOff = e.entryFooterOff ∧ m.metaCrc = id.metaCrc) ∧
     vvBmValid crcBytes e.entryRaw e.entryPayLen e.entryFooterOff e.bm
 
-private theorem vvEnsureBlocks_sound (crcBytes : List UInt8 → Nat) (raw : VvBacking)
-    (payLen footerOff bHi : Nat)
-    (hbHiLt : bHi < admsV2NumBlocks payLen) :
-    ∀ (rem bCur : Nat) (bm bm' : Nat → Bool),
-      bHi + 1 - bCur = rem →
-      vvBmValid crcBytes raw payLen footerOff bm →
-      vvEnsureBlocks crcBytes raw payLen footerOff bm bCur bHi = some bm' →
-      vvBmValid crcBytes raw payLen footerOff bm' ∧
-      (∀ k, bm k = true → bm' k = true) ∧
-      (∀ k, bCur ≤ k → k ≤ bHi → bm' k = true) := by
+private theorem vvEnsureBlocks_sound (crcBytes : List UInt8 -> Nat) (raw : VvBacking) (payLen footerOff bHi : Nat)
+    (hbHiLt : bHi < admsV2NumBlocks payLen) : forall (rem bCur : Nat) (bm bm' : Nat -> Bool), bHi + 1 - bCur = rem ->
+    vvBmValid crcBytes raw payLen footerOff bm -> vvEnsureBlocks crcBytes raw payLen footerOff bm bCur bHi = some bm' ->
+    vvBmValid crcBytes raw payLen footerOff bm' /\ (forall k, bm k = true -> bm' k = true) /\
+    (forall k, bCur <= k -> k <= bHi -> bm' k = true) := by
   intro rem
   induction rem with
   | zero =>
-    intro bCur bm bm' hrem hInv hEq
-    have hgt : ¬ (bCur ≤ bHi) := by omega
+    intro bCur bm bm' hrem hInv hEq; have hgt : Not (bCur <= bHi) := by omega
     unfold vvEnsureBlocks at hEq
     simp only [hgt, ↓reduceDIte] at hEq
-    injection hEq with hbm; subst hbm
-    exact ⟨hInv, fun _ h => h, fun k hk1 hk2 => by omega⟩
+    injection hEq with hbm; subst hbm; exact .intro hInv (.intro (fun _ h => h) (fun k hk1 hk2 => by omega))
   | succ m ih =>
-    intro bCur bm bm' hrem hInv hEq
-    have hle : bCur ≤ bHi := by omega
+    intro bCur bm bm' hrem hInv hEq; have hle : bCur <= bHi := by omega
     unfold vvEnsureBlocks at hEq
     simp only [hle, ↓reduceDIte] at hEq
     by_cases hbm : bm bCur = true
     · simp only [hbm, ↓reduceIte] at hEq
-      have ⟨h1, h2, h3⟩ := ih (bCur + 1) bm bm' (by omega) hInv hEq
-      refine ⟨h1, h2, fun k hk1 hk2 => ?_⟩
-      by_cases hke : k = bCur
+      have (.intro h1 (.intro h2 h3)) := ih (bCur + 1) bm bm' (by omega) hInv hEq
+      refine .intro h1 (.intro h2 (fun k hk1 hk2 => ?_)); by_cases hke : k = bCur
       · rw [hke]; exact h2 bCur hbm
       · exact h3 k (by omega) hk2
     · simp only [hbm, Bool.false_eq_true, ↓reduceIte] at hEq
@@ -8710,18 +7845,14 @@ private theorem vvEnsureBlocks_sound (crcBytes : List UInt8 → Nat) (raw : VvBa
             admsV2FooterBlockCrc raw.bytes footerOff bCur := by simpa using hCrc
         let bm1 : Nat → Bool := fun k => if k == bCur then true else bm k
         have hInv1 : vvBmValid crcBytes raw payLen footerOff bm1 := by
-          intro k hk
-          dsimp only [bm1] at hk
-          by_cases hkb : (k == bCur) = true
+          intro k hk; dsimp only [bm1] at hk; by_cases hkb : (k == bCur) = true
           · have hke : k = bCur := by simpa using hkb
             rw [hke]; exact ⟨by omega, hCrcEq⟩
           · simp only [hkb, Bool.false_eq_true, ↓reduceIte] at hk
             exact hInv k hk
         have ⟨h1, h2, h3⟩ := ih (bCur + 1) bm1 bm' (by omega) hInv1 hEq
         refine ⟨h1, fun k hk => ?_, fun k hk1 hk2 => ?_⟩
-        · apply h2 k
-          dsimp only [bm1]
-          split
+        . apply h2 k; dsimp only [bm1]; split
           · rfl
           · exact hk
         · by_cases hke : k = bCur
@@ -8736,36 +7867,26 @@ private theorem vvLookup_evict_sub (entries : List (VvSegId × VvEntry)) (segKey
   induction entries with
   | nil => simp [vvEvictSegKey, vvLookup] at h
   | cons p rest ih =>
-    rcases p with ⟨k, v⟩
-    unfold vvEvictSegKey at h
-    simp only [List.filter_cons] at h
+    cases p; rename_i k v; unfold vvEvictSegKey at h; simp only [List.filter_cons] at h
     by_cases hkeep : (k.segKey != segKey) = true
     · simp only [hkeep, ↓reduceIte, vvLookup] at h
-      unfold vvLookup
-      by_cases hki : (k == id) = true
+      unfold vvLookup; by_cases hki : (k == id) = true
       · simp only [hki, ↓reduceIte] at h ⊢; exact h
       · simp only [hki, Bool.false_eq_true, ↓reduceIte] at h ⊢; exact ih h
     · simp only [hkeep, Bool.false_eq_true, ↓reduceIte] at h
-      have hsub := ih h
-      unfold vvLookup
-      by_cases hki : (k == id) = true
-      · exfalso
-        have hkEq : k = id := by simpa using hki
+      have hsub := ih h; unfold vvLookup; by_cases hki : (k == id) = true
+      . exfalso; have hkEq : k = id := by simpa using hki
         subst hkEq
         have hsegEq : k.segKey = segKey := by
           simp only [bne_iff_ne, ne_eq] at hkeep
-          cases Decidable.em (k.segKey = segKey) with
-          | inl he => exact he
-          | inr hne => exact False.elim (hkeep hne)
+          cases Decidable.em (k.segKey = segKey) with | inl he => exact he | inr hne => exact False.elim (hkeep hne)
         have hno : ∀ xs : List (VvSegId × VvEntry),
             vvLookup (xs.filter (fun p => p.1.segKey != segKey)) k = none := by
           intro xs; induction xs with
           | nil => rfl
           | cons q qs ihq =>
-            simp only [List.filter_cons]
-            split
-            · rename_i hq
-              unfold vvLookup
+            simp only [List.filter_cons]; split
+            . rename_i hq; unfold vvLookup
               have hne : (q.1 == k) = false := by
                 cases hqk : (q.1 == k)
                 · rfl
@@ -8780,8 +7901,7 @@ private theorem vvCacheReach_inv {crcBytes : List UInt8 → Nat}
     {crcChain : List UInt8 → List UInt8 → Nat} {c : VvCache}
     (h : VvCacheReach crcBytes crcChain c) : vvCacheEntryInv crcBytes crcChain c := by
   induction h with
-  | cache_new ownerId =>
-    intro id e hl; simp [vvCacheNew, vvLookup] at hl
+  | cache_new ownerId => intro id e hl; simp [vvCacheNew, vvLookup] at hl
   | open_lazy c segKey manifestCrc raw v c' _ hOpen ih =>
     unfold vvOpenLazy at hOpen
     cases hDec : (decAdmsV2Segment crcChain (some manifestCrc) raw.bytes).1 with
@@ -8808,8 +7928,7 @@ private theorem vvCacheReach_inv {crcBytes : List UInt8 → Nat}
         have ⟨h1, h2, h3, h4⟩ := ih id e hl
         exact ⟨h1, by dsimp only; omega, h3, h4⟩
   | ensure_range c v off len c' _ hEns ih =>
-    unfold vvEnsureRange at hEns
-    by_cases hgt : off + len > v.payLen
+    unfold vvEnsureRange at hEns; by_cases hgt : off + len > v.payLen
     · simp only [hgt, ↓reduceIte] at hEns; cases hEns
     · simp only [hgt, ↓reduceIte] at hEns
       by_cases hlen0 : (len == 0) = true
@@ -8817,11 +7936,9 @@ private theorem vvCacheReach_inv {crcBytes : List UInt8 → Nat}
         injection hEns with heq; subst heq; exact ih
       · simp only [hlen0, Bool.false_eq_true, ↓reduceIte] at hEns
         cases hSpec : v.spec with
-        | none =>
-          rw [hSpec] at hEns; injection hEns with heq; subst heq; exact ih
+        | none => rw [hSpec] at hEns; injection hEns with heq; subst heq; exact ih
         | some sp =>
-          rw [hSpec] at hEns
-          by_cases hOwn : (v.ownerId != c.ownerId) = true
+          rw [hSpec] at hEns; by_cases hOwn : (v.ownerId != c.ownerId) = true
           · simp only [hOwn, ↓reduceIte] at hEns; cases hEns
           · simp only [hOwn, Bool.false_eq_true, ↓reduceIte] at hEns
             cases hLook : vvLookup c.entries sp.segId with
@@ -8848,15 +7965,12 @@ private theorem vvCacheReach_inv {crcBytes : List UInt8 → Nat}
                     (off / ADMS_V2_BLOCK_SIZE) ((off + len - 1) / ADMS_V2_BLOCK_SIZE) with
                 | none => rw [hBlk] at hEns; cases hEns
                 | some bm' =>
-                  rw [hBlk] at hEns
-                  injection hEns with hc'; subst hc'
+                  rw [hBlk] at hEns; injection hEns with hc'; subst hc'
                   have hSnd := vvEnsureBlocks_sound crcBytes e0.entryRaw e0.entryPayLen e0.entryFooterOff
                     ((off + len - 1) / ADMS_V2_BLOCK_SIZE) (by rw [← hNBlkEq]; exact hCov.2.1)
                     ((off + len - 1) / ADMS_V2_BLOCK_SIZE + 1 - off / ADMS_V2_BLOCK_SIZE)
                     (off / ADMS_V2_BLOCK_SIZE) e0.bm bm' rfl hBm0 hBlk
-                  intro id e hl
-                  dsimp only [vvUpsert, vvLookup] at hl
-                  by_cases heq : (sp.segId == id) = true
+                  intro id e hl; dsimp only [vvUpsert, vvLookup] at hl; by_cases heq : (sp.segId == id) = true
                   · simp only [heq, ↓reduceIte] at hl
                     injection hl with he; subst he
                     have hid : id = sp.segId := (by simpa using heq : sp.segId = id).symm
@@ -8864,9 +7978,7 @@ private theorem vvCacheReach_inv {crcBytes : List UInt8 → Nat}
                     exact ⟨h1, h2, ⟨m, hDec, hPayEq, hFootEq, hCrcEq⟩, hSnd.1⟩
                   · simp only [heq, Bool.false_eq_true, ↓reduceIte] at hl
                     exact ih id e hl
-  | evict_key c segKey _ ih =>
-    intro id e hl
-    exact ih id e (vvLookup_evict_sub c.entries segKey id e hl)
+  | evict_key c segKey _ ih => intro id e hl; exact ih id e (vvLookup_evict_sub c.entries segKey id e hl)
 
 /-- R2-P2 Theorem 5: Joint byte-level `VerifiedView` & `VerifiedCache` read domination:
     (a) every eager (`open_eager_v1` / `open_eager_v2`, zero caller-selected CRC oracle!) read stays
@@ -8943,16 +8055,13 @@ theorem adms_v2_verified_view_read_domination
       (off ≤ v.payLen → vvReadSlice crcBytes v c off 0 = some ([], c)) ∧
       (off + len > v.payLen → vvReadSlice crcBytes v c off len = none)) := by
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
-  · intro v c off len out c' hMint hSpec hRead
-    unfold vvReadSlice at hRead
+  . intro v c off len out c' hMint hSpec hRead; unfold vvReadSlice at hRead
     cases hEns : vvEnsureRange crcBytes v c off len with
     | none => rw [hEns] at hRead; cases hRead
     | some c1 =>
       rw [hEns] at hRead; injection hRead with hP
       have hout : out = sliceBytes v.raw.bytes (80 + off) len := (congrArg Prod.fst hP).symm
-      have hc1Eq : c' = c1 := (congrArg Prod.snd hP).symm
-      subst hc1Eq
-      unfold vvEnsureRange at hEns
+      have hc1Eq : c' = c1 := (congrArg Prod.snd hP).symm; subst hc1Eq; unfold vvEnsureRange at hEns
       have hSpanLe : off + len ≤ v.payLen ∧ c' = c := by
         by_cases hgt : off + len > v.payLen
         · simp only [hgt, ↓reduceIte] at hEns; cases hEns
@@ -8964,9 +8073,8 @@ theorem adms_v2_verified_view_read_domination
             injection hEns with hcc; exact ⟨by omega, hcc.symm⟩
       cases hMint with
       | open_eager_v1 raw payLen expCrc hVer =>
-        have hLen : payLen + 84 = raw.bytes.length := hVer.2.1
-        dsimp only
-        exact ⟨hSpanLe.2, hout, hSpanLe.1, by omega, Or.inl ⟨expCrc, hVer⟩⟩
+        have hLen : payLen + 84 = raw.bytes.length := hVer.2.1; dsimp only
+        exact .intro hSpanLe.2 (.intro hout (.intro hSpanLe.1 (.intro (by omega) (Or.inl (.intro expCrc hVer)))))
       | open_eager_v2 raw payLen expCrc hVer =>
         rcases hVer with ⟨m, hDec, hPayEq, hBlks⟩
         have hm := (p5_adms_v2_segment_decoder_safe crcChain expCrc raw.bytes).2.1 m hDec
@@ -8978,18 +8086,14 @@ theorem adms_v2_verified_view_read_domination
         cases hDec : (decAdmsV2Segment crcChain (some mCrc) raw.bytes).1 with
         | none => rw [hDec] at hOpen; cases hOpen
         | some m =>
-          rw [hDec] at hOpen; injection hOpen with hP0
-          have hv0 := congrArg Prod.fst hP0; subst hv0; cases hSpec
-  · intro v sp c off len out c' hMint hSpec hReach hLenPos hRead
-    unfold vvReadSlice at hRead
+          rw [hDec] at hOpen; injection hOpen with hP0; have hv0 := congrArg Prod.fst hP0; subst hv0; cases hSpec
+  . intro v sp c off len out c' hMint hSpec hReach hLenPos hRead; unfold vvReadSlice at hRead
     cases hEns : vvEnsureRange crcBytes v c off len with
     | none => rw [hEns] at hRead; cases hRead
     | some c1 =>
-      rw [hEns] at hRead
-      injection hRead with hP
+      rw [hEns] at hRead; injection hRead with hP
       have hout : out = sliceBytes v.raw.bytes (80 + off) len := (congrArg Prod.fst hP).symm
-      have hc1 : c' = c1 := (congrArg Prod.snd hP).symm
-      subst hc1
+      have hc1 : c' = c1 := (congrArg Prod.snd hP).symm; subst hc1
       have hReach' : VvCacheReach crcBytes crcChain c' := VvCacheReach.ensure_range c v off len c' hReach hEns
       have hNBlkV : sp.nBlocks = admsV2NumBlocks v.payLen := by
         cases hMint with
@@ -9007,11 +8111,10 @@ theorem adms_v2_verified_view_read_domination
             injection hSpec with hsp; subst hsp
             have hm := (p5_adms_v2_segment_decoder_safe crcChain (some mCrc) raw.bytes).2.1 m hDec
             exact hm.2.2.2.2.2.2.2.2.2.2.1
-      unfold vvEnsureRange at hEns
-      by_cases hgt : off + len > v.payLen
+      unfold vvEnsureRange at hEns; by_cases hgt : off + len > v.payLen
       · simp only [hgt, ↓reduceIte] at hEns; cases hEns
       · simp only [hgt, ↓reduceIte] at hEns
-        have hLenNe0 : (len == 0) = false := by cases h : (len == 0) <;> simp_all
+        have hLenNe0 : (len == 0) = false := by simp only [beq_eq_false_iff_ne, ne_eq]; omega
         simp only [hLenNe0, Bool.false_eq_true, ↓reduceIte, hSpec] at hEns
         by_cases hOwnNe : (v.ownerId != c.ownerId) = true
         · simp only [hOwnNe, ↓reduceIte] at hEns; cases hEns
@@ -9058,19 +8161,14 @@ theorem adms_v2_verified_view_read_domination
                                   p / ADMS_V2_BLOCK_SIZE ≤ (off + len - 1) / ADMS_V2_BLOCK_SIZE := by
                     unfold ADMS_V2_BLOCK_SIZE; omega
                   have hBit : bm' (p / ADMS_V2_BLOCK_SIZE) = true := hSnd.2.2 _ hInRange.1 hInRange.2
-                  have ⟨hBLt, hBCrc⟩ := hSnd.1 _ hBit
-                  rw [hNBlkV, ← hPayV]
-                  refine ⟨hBLt, hBit, ?_⟩
-                  rw [← hRawEq, ← hFootV]; exact hBCrc
-  · intro v sp c off len hSpec hNe hLenPos
-    unfold vvReadSlice vvEnsureRange
-    by_cases hgt : off + len > v.payLen
+                  have (.intro hBLt hBCrc) := hSnd.1 _ hBit; rw [hNBlkV, <- hPayV]; refine .intro hBLt (.intro hBit ?_)
+                  rw [<- hRawEq, <- hFootV]; exact hBCrc
+  . intro v sp c off len hSpec hNe hLenPos; unfold vvReadSlice vvEnsureRange; by_cases hgt : off + len > v.payLen
     · simp only [hgt, ↓reduceIte]
-    · have hLenNe0 : (len == 0) = false := by cases h : (len == 0) <;> simp_all
+    . have hLenNe0 : (len == 0) = false := by simp only [beq_eq_false_iff_ne, ne_eq]; omega
       have hBne : (v.ownerId != c.ownerId) = true := by simp [bne_iff_ne, hNe]
       simp only [hgt, ↓reduceIte, hLenNe0, Bool.false_eq_true, hSpec, hBne]
-  · intro c0 segKey manifestCrc raw1 raw2 v1 v2 c1 c2 sp1 sp2 hO1 hO2 hS1 hS2
-    unfold vvOpenLazy at hO1 hO2
+  . intro c0 segKey manifestCrc raw1 raw2 v1 v2 c1 c2 sp1 sp2 hO1 hO2 hS1 hS2; unfold vvOpenLazy at hO1 hO2
     cases hD1 : (decAdmsV2Segment crcChain (some manifestCrc) raw1.bytes).1 with
     | none => rw [hD1] at hO1; cases hO1
     | some m1 =>
@@ -9080,16 +8178,14 @@ theorem adms_v2_verified_view_read_domination
       have hc1 : c1 = ⟨c0.ownerId, c0.nextGenTag + 1,
           vvUpsert c0.entries ⟨c0.ownerId, segKey, m1.metaCrc, c0.nextGenTag⟩ ⟨raw1, m1.payLen, m1.footerOff, fun _ => false⟩⟩ :=
         (congrArg Prod.snd hP1).symm
-      rw [hv1] at hS1; injection hS1 with hsp1; subst hsp1
-      subst hc1
+      rw [hv1] at hS1; injection hS1 with hsp1; subst hsp1; subst hc1
       cases hD2 : (decAdmsV2Segment crcChain (some manifestCrc) raw2.bytes).1 with
       | none => rw [hD2] at hO2; cases hO2
       | some m2 =>
         rw [hD2] at hO2; injection hO2 with hP2
         have hv2 : v2 = ⟨raw2, m2.payLen, some ⟨⟨c0.ownerId, segKey, m2.metaCrc, c0.nextGenTag + 1⟩, m2.nBlocks, m2.footerOff⟩, c0.ownerId⟩ :=
           (congrArg Prod.fst hP2).symm
-        rw [hv2] at hS2; injection hS2 with hsp2; subst hsp2
-        intro hEq; injection hEq with _ _ _ hGen; omega
+        rw [hv2] at hS2; injection hS2 with hsp2; subst hsp2; intro hEq; injection hEq with _ _ _ hGen; omega
   · intro c0 segKey manifestCrc off0 len0 off len rawGood rawBad vGood vBad cGood0 cGood1 cBad0
           spGood spBad hReach0 hRawNe hLenPos hOG hOB hEnsG hSG hSB
     have hRG0 : VvCacheReach crcBytes crcChain cGood0 := VvCacheReach.open_lazy c0 segKey manifestCrc rawGood vGood cGood0 hReach0 hOG
@@ -9115,17 +8211,13 @@ theorem adms_v2_verified_view_read_domination
           (congrArg Prod.fst hPB).symm
         have hmB := (p5_adms_v2_segment_decoder_safe crcChain (some manifestCrc) rawBad.bytes).2.1 mB hDB
         have hCrcB : mB.metaCrc = manifestCrc := hmB.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 manifestCrc rfl
-        rw [hvG] at hSG; injection hSG with hspG; subst hspG
-        rw [hvB] at hSB; injection hSB with hspB; subst hspB
+        rw [hvG] at hSG; injection hSG with hspG; subst hspG; rw [hvB] at hSB; injection hSB with hspB; subst hspB
         have hIdEq : (⟨c0.ownerId, segKey, mG.metaCrc, c0.nextGenTag⟩ : VvSegId) =
                      ⟨c0.ownerId, segKey, mB.metaCrc, c0.nextGenTag⟩ := by rw [hCrcG, hCrcB]
         refine ⟨hRG1, hRB0, hIdEq, ?_⟩
         have hGoodLook : ∃ e1, vvLookup cGood1.entries ⟨c0.ownerId, segKey, mB.metaCrc, c0.nextGenTag⟩ = some e1 ∧
             e1.entryRaw = rawGood := by
-          rw [← hIdEq]
-          unfold vvEnsureRange at hEnsG
-          subst hvG; subst hcG0
-          dsimp only at hEnsG
+          rw [<- hIdEq]; unfold vvEnsureRange at hEnsG; subst hvG; subst hcG0; dsimp only at hEnsG
           by_cases hgt0 : off0 + len0 > mG.payLen
           · simp only [hgt0, ↓reduceIte] at hEnsG; cases hEnsG
           · simp only [hgt0, ↓reduceIte] at hEnsG
@@ -9143,27 +8235,20 @@ theorem adms_v2_verified_view_read_domination
                 rw [hBlks] at hEnsG; injection hEnsG with hc1; subst hc1
                 refine ⟨⟨rawGood, mG.payLen, mG.footerOff, bm1⟩, ?_, rfl⟩
                 dsimp only [vvUpsert, vvLookup]; simp only [beq_self_eq_true, ↓reduceIte]
-        rcases hGoodLook with ⟨e1, hLook1, hRaw1⟩
-        unfold vvReadSlice vvEnsureRange
-        rw [hvB]; dsimp only
-        by_cases hgt : off + len > mB.payLen
+        cases hGoodLook; rename_i e1 h1_; cases h1_; rename_i hLook1 hRaw1; unfold vvReadSlice vvEnsureRange
+        rw [hvB]; dsimp only; by_cases hgt : off + len > mB.payLen
         · simp only [hgt, ↓reduceIte]
-        · have hLenNe0 : (len == 0) = false := by cases h : (len == 0) <;> simp_all
+        . have hLenNe0 : (len == 0) = false := by simp only [beq_eq_false_iff_ne, ne_eq]; omega
           simp only [hgt, ↓reduceIte, hLenNe0, Bool.false_eq_true]
           by_cases hOwnNe : (c0.ownerId != cGood1.ownerId) = true
           · simp only [hOwnNe, ↓reduceIte]
           · simp only [hOwnNe, Bool.false_eq_true, ↓reduceIte, hLook1]
-            have hBneRaw : (e1.entryRaw != rawBad) = true := by
-              rw [hRaw1]; simp [bne_iff_ne, hRawNe]
+            have hBneRaw : (e1.entryRaw != rawBad) = true := by rw [hRaw1]; simp [bne_iff_ne, hRawNe]
             simp only [hBneRaw, Bool.true_or, ↓reduceIte]
-  · intro v c off len
-    constructor
-    · intro hoff
-      unfold vvReadSlice vvEnsureRange
-      have hNotGt : ¬ (off + 0 > v.payLen) := by omega
+  . intro v c off len; constructor
+    . intro hoff; unfold vvReadSlice vvEnsureRange; have hNotGt : Not (off + 0 > v.payLen) := by omega
       simp only [hNotGt, ↓reduceIte, beq_self_eq_true, sliceBytes, List.take_zero]
-    · intro hgt
-      unfold vvReadSlice vvEnsureRange
+    . intro hgt; unfold vvReadSlice vvEnsureRange
       simp only [hgt, ↓reduceIte]
 
 -- ---------------------------------------------------------------------------
@@ -9175,21 +8260,14 @@ private theorem nat_log2_step {w : Nat} (hw : 2 ≤ w) : Nat.log2 w = Nat.log2 (
   simp only [hw, ↓reduceIte]
 
 private theorem nat_log2_mono : ∀ (b a : Nat), a ≤ b → Nat.log2 a ≤ Nat.log2 b := by
-  intro b
-  refine Nat.strongRecOn b (fun n ih a hab => ?_)
-  by_cases ha : 2 ≤ a
+  intro b; refine Nat.strongRecOn b (fun n ih a hab => ?_); by_cases ha : 2 <= a
   · have hn : 2 ≤ n := by omega
-    rw [nat_log2_step ha, nat_log2_step hn]
-    have hrec := ih (n / 2) (by omega) (a / 2) (by omega)
-    omega
+    rw [nat_log2_step ha, nat_log2_step hn]; have hrec := ih (n / 2) (by omega) (a / 2) (by omega); omega
   · have ha0 : Nat.log2 a = 0 := by rw [Nat.log2_def]; simp only [ha, ↓reduceIte]
     omega
 
-private theorem nat_log2_half_lt {w w' : Nat} (hw : 2 ≤ w) (hle : w' ≤ w / 2) :
-    Nat.log2 w' + 1 ≤ Nat.log2 w := by
-  rw [nat_log2_step hw]
-  have hm := nat_log2_mono (w / 2) w' hle
-  omega
+private theorem nat_log2_half_lt {w w' : Nat} (hw : 2 <= w) (hle : w' <= w / 2) : Nat.log2 w' + 1 <= Nat.log2 w := by
+  rw [nat_log2_step hw]; have hm := nat_log2_mono (w / 2) w' hle; omega
 
 /-- Outcome of a lazy P5 bisect: `ok` value, or `err` (`CodecBadPayload`). -/
 inductive LazyBisectRes (α : Type) where
@@ -9244,17 +8322,13 @@ private theorem vvReadPk_sound (crcBytes : List UInt8 → Nat) (crcChain : List 
       vvEnsureRange crcBytes v c (pkOff + idx * 8) 8 = some c') := by
   dsimp only; unfold vvReadPk vvReadSlice
   cases hEns : vvEnsureRange crcBytes v c (pkOff + idx * 8) 8 with
-  | none =>
-    exact ⟨rfl, rfl, (fun _ h => by cases h), (fun _ _ h => by cases h)⟩
+  | none => exact .intro rfl (.intro rfl (.intro (fun _ h => by cases h) (fun _ _ h => by cases h)))
   | some c2 =>
-    dsimp only
-    have hAssoc : 80 + (pkOff + idx * 8) = 80 + pkOff + idx * 8 := by omega
+    dsimp only; have hAssoc : 80 + (pkOff + idx * 8) = 80 + pkOff + idx * 8 := by omega
     cases hDec : decodeI61LE (sliceBytes v.raw.bytes (80 + (pkOff + idx * 8)) 8) with
-    | none =>
-      exact ⟨rfl, rfl, (fun _ h => by cases h), (fun _ _ h => by cases h)⟩
+    | none => exact .intro rfl (.intro rfl (.intro (fun _ h => by cases h) (fun _ _ h => by cases h)))
     | some k0 =>
-      have hPk : vvPkAt v pkOff idx = some k0 := by
-        unfold vvPkAt; rw [← hAssoc]; exact hDec
+      have hPk : vvPkAt v pkOff idx = some k0 := by unfold vvPkAt; rw [<- hAssoc]; exact hDec
       refine ⟨rfl, rfl, ?_, ?_⟩
       · intro k hk; injection hk with heq; subst heq; exact ⟨rfl, hPk⟩
       · intro k c' hSome; injection hSome with hP
@@ -9474,14 +8548,10 @@ private theorem bsearchExactLoop_safe (crcBytes : List UInt8 → Nat)
           lpk < target ∧ checkLoBound tr.finalLoBound (idx - 1) lpk = true) ∧
         (idx + 1 < nrows → ∃ rpk, vvPkAt v pkOff (idx + 1) = some rpk ∧
           target < rpk ∧ checkHiBound tr.finalHiBound (idx + 1) rpk = true)) := by
-  intro w
-  refine Nat.strongRecOn w (fun w ih lo hi c loBound hiBound hHiLt hWPos hWZero => ?_)
-  dsimp only
-  rw [bsearchExactLoop]
-  by_cases hle : lo ≤ hi
+  intro w; refine Nat.strongRecOn w (fun w ih lo hi c loBound hiBound hHiLt hWPos hWZero => ?_); dsimp only
+  rw [bsearchExactLoop]; by_cases hle : lo <= hi
   · simp only [hle, ↓reduceDIte]
-    have hwEq : hi - lo + 1 = w := hWPos hle
-    have hMidLt : lo + (hi - lo) / 2 < nrows := by omega
+    have hwEq : hi - lo + 1 = w := hWPos hle; have hMidLt : lo + (hi - lo) / 2 < nrows := by omega
     have hMidRv : bisectReadValid v pkOff rowOffsOff (vvReadPk crcBytes v c pkOff (lo + (hi - lo) / 2)).2 :=
       bisectReadValid_of_lt crcBytes crcChain v c pkOff nrows rowOffsOff (lo + (hi - lo) / 2) hPkSpan hRowLe hMidLt
     cases hPM : (vvReadPk crcBytes v c pkOff (lo + (hi - lo) / 2)).1 with
@@ -9637,8 +8707,7 @@ private theorem bsearchExactLoop_safe (crcBytes : List UInt8 → Nat)
                       hsub.2.2.1, fun h0 => by omega,
                       fun _ => by have ⟨hp, hc⟩ := hsub.2.2.2.2.1 (by omega); exact ⟨by omega, by omega⟩,
                       fun rv hrv p hp => by
-                        simp only [List.mem_cons] at hp
-                        rcases hp with rfl | htl
+                        simp only [List.mem_cons] at hp; rcases hp with rfl | htl
                         · exact hPivOk
                         · exact hsub.2.2.2.2.2.1 rv hrv p htl,
                       hsub.2.2.2.2.2.2⟩
@@ -9662,8 +8731,7 @@ private theorem bsearchExactLoop_safe (crcBytes : List UInt8 → Nat)
                       hsub.2.2.1, fun h0 => by omega,
                       fun _ => by have ⟨hp, hc⟩ := hsub.2.2.2.2.1 (by omega); exact ⟨by omega, by omega⟩,
                       fun rv hrv p hp => by
-                        simp only [List.mem_cons] at hp
-                        rcases hp with rfl | htl
+                        simp only [List.mem_cons] at hp; rcases hp with rfl | htl
                         · exact hPivOk
                         · exact hsub.2.2.2.2.2.1 rv hrv p htl,
                       hsub.2.2.2.2.2.2⟩
@@ -9693,11 +8761,8 @@ private theorem bsearchLowerLoop_safe (crcBytes : List UInt8 → Nat)
           target ≤ rpk ∧ checkHiBound tr.finalHiBound pos rpk = true) ∧
         (pos > 0 → pos < nrows → ∀ lpk rpk,
           vvPkAt v pkOff (pos - 1) = some lpk → vvPkAt v pkOff pos = some rpk → lpk < rpk)) := by
-  intro w
-  refine Nat.strongRecOn w (fun w ih lo hi c loBound hiBound hLoHi hHiLe hW => ?_)
-  dsimp only
-  rw [bsearchLowerLoop]
-  by_cases hlt : lo < hi
+  intro w; refine Nat.strongRecOn w (fun w ih lo hi c loBound hiBound hLoHi hHiLe hW => ?_); dsimp only
+  rw [bsearchLowerLoop]; by_cases hlt : lo < hi
   · simp only [hlt, ↓reduceDIte]
     have hMidLt : lo + (hi - lo) / 2 < nrows := by omega
     have hMidRv : bisectReadValid v pkOff rowOffsOff (vvReadPk crcBytes v c pkOff (lo + (hi - lo) / 2)).2 :=
@@ -9731,8 +8796,7 @@ private theorem bsearchLowerLoop_safe (crcBytes : List UInt8 → Nat)
           refine ⟨fun r hr => by simp only [List.mem_cons] at hr; rcases hr with rfl | htl; exact hMidRv; exact hsub.1 r htl,
                   fun hR => hsub.2.1 (hMidS.2.2.2.1 hR),
                   hsub.2.2.1, fun h0 => by omega, ?_, fun pos hpos => ?_⟩
-          · intro _
-            by_cases hw'0 : hi - (lo + (hi - lo) / 2 + 1) = 0
+          . intro _; by_cases hw'0 : hi - (lo + (hi - lo) / 2 + 1) = 0
             · have ⟨hp0, hc0⟩ := hsub.2.2.2.1 hw'0; exact ⟨by omega, by omega⟩
             · have hLog := nat_log2_half_lt (by omega : 2 ≤ w) hw'half
               have ⟨hp, hc⟩ := hsub.2.2.2.2.1 (by omega); exact ⟨by omega, by omega⟩
@@ -9746,8 +8810,7 @@ private theorem bsearchLowerLoop_safe (crcBytes : List UInt8 → Nat)
           refine ⟨fun r hr => by simp only [List.mem_cons] at hr; rcases hr with rfl | htl; exact hMidRv; exact hsub.1 r htl,
                   fun hR => hsub.2.1 (hMidS.2.2.2.1 hR),
                   hsub.2.2.1, fun h0 => by omega, ?_, fun pos hpos => ?_⟩
-          · intro _
-            by_cases hw'0 : (lo + (hi - lo) / 2) - lo = 0
+          . intro _; by_cases hw'0 : (lo + (hi - lo) / 2) - lo = 0
             · have ⟨hp0, hc0⟩ := hsub.2.2.2.1 hw'0; exact ⟨by omega, by omega⟩
             · have hLog := nat_log2_half_lt (by omega : 2 ≤ w) hw'half
               have ⟨hp, hc⟩ := hsub.2.2.2.2.1 (by omega); exact ⟨by omega, by omega⟩
@@ -9789,8 +8852,7 @@ private theorem bsearchLowerLoop_safe (crcBytes : List UInt8 → Nat)
               refine ⟨fun r hr => by simp only [List.mem_cons, List.not_mem_nil, or_false] at hr; rcases hr with rfl | rfl <;> assumption,
                       hLS.2.2.2.1, by omega, fun _ => ⟨rfl, rfl⟩, fun h1 => by omega, (fun _ h => by cases h)⟩
             | some pr =>
-              rcases pr with ⟨rpk, c2⟩
-              have hRS := (vvReadPk_sound crcBytes crcChain v c1 pkOff lo).2.2.2 rpk c2 hPR
+              cases pr; rename_i rpk c2; have hRS := (vvReadPk_sound crcBytes crcChain v c1 pkOff lo).2.2.2 rpk c2 hPR
               have hR2 : VvCacheReach crcBytes crcChain c → VvCacheReach crcBytes crcChain c2 :=
                 fun hR => hRS.2.2.2.1 (hLS.2.2.2.1 hR)
               dsimp only
@@ -9804,8 +8866,7 @@ private theorem bsearchLowerLoop_safe (crcBytes : List UInt8 → Nat)
                         fun _ => ⟨lpk, hLS.2.2.1, hLOk.1, hLOk.2⟩,
                         fun _ => ⟨rpk, hRS.2.2.1, hAll.1.1, hAll.1.2⟩,
                         fun _ _ l' r' hl' hr' => ?_⟩
-                rw [hLS.2.2.1] at hl'; injection hl' with hle1
-                rw [hRS.2.2.1] at hr'; injection hr' with hre1
+                rw [hLS.2.2.1] at hl'; injection hl' with hle1; rw [hRS.2.2.1] at hr'; injection hr' with hre1
                 subst hle1; subst hre1; exact hAll.2
               · simp only [hAll, Bool.false_eq_true, ↓reduceIte]
                 refine ⟨fun r hr => by simp only [List.mem_cons, List.not_mem_nil, or_false] at hr; rcases hr with rfl | rfl <;> assumption,
@@ -9889,8 +8950,7 @@ private theorem bisect_inversion_fixtures :
     (bsearchLowerLazy (fun _ => 0) bisectInversionLeftView 0 7 (vvCacheNew 0) 50).res = .err ∧
     (bsearchExactLazy (fun _ => 0) bisectInversionRightView 0 7 (vvCacheNew 0) 10).res = .err ∧
     (bsearchLowerLazy (fun _ => 0) bisectInversionRightView 0 7 (vvCacheNew 0) 15).res = .err := by
-  have h70 : (7 == 0) = false := rfl
-  refine ⟨?_, ?_, ?_, ?_⟩
+  have h70 : (7 == 0) = false := rfl; refine .intro ?_ (.intro ?_ (.intro ?_ ?_))
   · unfold bsearchExactLazy
     rw [h70]; simp only [Bool.false_eq_true, ↓reduceIte, Nat.reduceSub]
     rw [bsearchExactLoop]; simp only [Nat.zero_le, ↓reduceDIte, Nat.sub_zero, Nat.reduceDiv, Nat.zero_add]
@@ -9994,9 +9054,7 @@ theorem adms_v2_lazy_bisect_terminates_and_bounds_safe
      (bsearchLowerLazy (fun _ => 0) bisectInversionLeftView 0 7 (vvCacheNew 0) 50).res = .err ∧
      (bsearchExactLazy (fun _ => 0) bisectInversionRightView 0 7 (vvCacheNew 0) 10).res = .err ∧
      (bsearchLowerLazy (fun _ => 0) bisectInversionRightView 0 7 (vvCacheNew 0) 15).res = .err) := by
-  dsimp only; unfold bsearchExactLazy bsearchLowerLazy
-  have hFix := bisect_inversion_fixtures
-  by_cases hn0 : nrows = 0
+  dsimp only; unfold bsearchExactLazy bsearchLowerLazy; have hFix := bisect_inversion_fixtures; by_cases hn0 : nrows = 0
   · subst hn0
     simp only [beq_self_eq_true, ↓reduceIte]
     refine ⟨(fun _ h => by cases h), (fun _ h => by cases h), fun hR => ⟨hR, hR⟩,
@@ -10009,7 +9067,7 @@ theorem adms_v2_lazy_bisect_terminates_and_bounds_safe
             (fun pos _ hpos _ _ hc => by injection hc with heq; omega),
             (fun pos _ hlt _ _ _ => by omega),
             ⟨hFix.1, hFix.2.1, hFix.2.2.1, hFix.2.2.2⟩⟩
-  · have hne : (nrows == 0) = false := by cases h : (nrows == 0) <;> simp_all
+  . have hne : (nrows == 0) = false := by simp only [beq_eq_false_iff_ne, ne_eq]; omega
     simp only [hne, Bool.false_eq_true, ↓reduceIte]
     have hEx := bsearchExactLoop_safe crcBytes crcChain v pkOff nrows rowOffsOff target hPkSpan hRowLe
       nrows 0 (nrows - 1) c0 none none (by omega) (fun _ => by omega) (fun h => by omega)
@@ -10025,31 +9083,24 @@ theorem adms_v2_lazy_bisect_terminates_and_bounds_safe
     · rintro ⟨p, hp, hBad⟩
       cases hres : (bsearchExactLoop crcBytes v pkOff nrows target 0 (nrows - 1) c0 none none).res with
       | err => rfl
-      | ok rv =>
-        have hGood := hEx.2.2.2.2.2.1 rv hres p hp
-        rw [hGood] at hBad; cases hBad
+      | ok rv => have hGood := hEx.2.2.2.2.2.1 rv hres p hp; rw [hGood] at hBad; cases hBad
     · rintro ⟨p, hp, hBad⟩
       cases hres : (bsearchLowerLoop crcBytes v pkOff nrows target 0 nrows c0 none none).res with
       | err => rfl
-      | ok pos =>
-        have hGood := (hLo.2.2.2.2.2 pos hres).1 p hp
-        rw [hGood] at hBad; cases hBad
-    · intro idx lpk hgt hPk hBad hOk
-      have ⟨l0, hl0, hlt, hcb⟩ := (hEx.2.2.2.2.2.2 idx hOk).2.2.1 hgt
-      rw [hPk] at hl0; injection hl0 with heq; subst heq
-      rcases hBad with hge | hfl
+      | ok pos => have hGood := (hLo.2.2.2.2.2 pos hres).1 p hp; rw [hGood] at hBad; cases hBad
+    . intro idx lpk hgt hPk hBad hOk
+      have (.intro l0 (.intro hl0 (.intro hlt hcb))) := (hEx.2.2.2.2.2.2 idx hOk).2.2.1 hgt
+      rw [hPk] at hl0; injection hl0 with heq; subst heq; rcases hBad with hge | hfl
       · omega
       · rw [hcb] at hfl; cases hfl
-    · intro pos lpk hgt hPk hBad hOk
-      have ⟨l0, hl0, hlt, hcb⟩ := (hLo.2.2.2.2.2 pos hOk).2.2.1 hgt
-      rw [hPk] at hl0; injection hl0 with heq; subst heq
-      rcases hBad with hge | hfl
+    . intro pos lpk hgt hPk hBad hOk
+      have (.intro l0 (.intro hl0 (.intro hlt hcb))) := (hLo.2.2.2.2.2 pos hOk).2.2.1 hgt
+      rw [hPk] at hl0; injection hl0 with heq; subst heq; rcases hBad with hge | hfl
       · omega
       · rw [hcb] at hfl; cases hfl
-    · intro pos rpk hltN hPk hBad hOk
-      have ⟨r0, hr0, hle, hcb⟩ := (hLo.2.2.2.2.2 pos hOk).2.2.2.1 hltN
-      rw [hPk] at hr0; injection hr0 with heq; subst heq
-      rcases hBad with hlt | hfl
+    . intro pos rpk hltN hPk hBad hOk
+      have (.intro r0 (.intro hr0 (.intro hle hcb))) := (hLo.2.2.2.2.2 pos hOk).2.2.2.1 hltN
+      rw [hPk] at hr0; injection hr0 with heq; subst heq; rcases hBad with hlt | hfl
       · omega
       · rw [hcb] at hfl; cases hfl
 
@@ -10302,9 +9353,7 @@ private theorem ebRemoveTok_not_mem (tok : Nat) (xs : List Nat) : tok ∉ ebRemo
     unfold ebRemoveTok at ih ⊢
     simp only [List.filter_cons]
     split
-    · rename_i hne
-      intro hm; simp only [List.mem_cons] at hm
-      rcases hm with rfl | htl
+    . rename_i hne; intro hm; simp only [List.mem_cons] at hm; rcases hm with rfl | htl
       · simp at hne
       · exact ih htl
     · exact ih
@@ -10313,9 +9362,7 @@ private theorem ebRemoveTok_sub {tok x : Nat} {xs : List Nat} (h : x ∈ ebRemov
   induction xs with
   | nil => simp [ebRemoveTok] at h
   | cons y ys ih =>
-    unfold ebRemoveTok at h
-    simp only [List.filter_cons] at h
-    split at h
+    unfold ebRemoveTok at h; simp only [List.filter_cons] at h; split at h
     · simp only [List.mem_cons] at h ⊢
       rcases h with rfl | htl
       · exact Or.inl rfl
@@ -10324,8 +9371,7 @@ private theorem ebRemoveTok_sub {tok x : Nat} {xs : List Nat} (h : x ∈ ebRemov
 
 private theorem ebEvictVerifiedBlocks_mono {tok x : Nat} {r : EbLifeRoots}
     (h : ¬ ebTokenInRoots x r) : ¬ ebTokenInRoots x (ebEvictVerifiedBlocks tok r) := by
-  intro hx
-  apply h
+  intro hx; apply h
   unfold ebTokenInRoots at hx ⊢
   unfold ebEvictVerifiedBlocks at hx
   rcases hx with hcore | hvb
@@ -10334,16 +9380,12 @@ private theorem ebEvictVerifiedBlocks_mono {tok x : Nat} {r : EbLifeRoots}
 
 private theorem ebEvictVerifiedBlocks_clears {tok : Nat} {r : EbLifeRoots}
     (hNoCore : ¬ ebCoreRoots tok r) : ¬ ebTokenInRoots tok (ebEvictVerifiedBlocks tok r) := by
-  intro h
-  unfold ebTokenInRoots ebEvictVerifiedBlocks at h
-  rcases h with hcore | hvb
+  intro h; unfold ebTokenInRoots ebEvictVerifiedBlocks at h; rcases h with hcore | hvb
   · exact hNoCore hcore
   · exact ebRemoveTok_not_mem tok r.verifiedBlocks hvb
 
 private theorem ebEmptyRoots_not_in (tok : Nat) : ¬ ebTokenInRoots tok ebEmptyRoots := by
-  intro h
-  unfold ebTokenInRoots ebCoreRoots ebEmptyRoots at h
-  dsimp only at h
+  intro h; unfold ebTokenInRoots ebCoreRoots ebEmptyRoots at h; dsimp only at h
   rcases h with (h | h | h | h | h | h | h | h | h | h | h) | h <;> cases h
 
 private theorem ebLifeStep_preserves_inv {s1 s2 : EbLifeState}
@@ -10351,10 +9393,7 @@ private theorem ebLifeStep_preserves_inv {s1 s2 : EbLifeState}
   cases hStep with
   | stage_import => exact hInv
   | attach_commit tok importId kind newRoots _ _ hFresh hRootsSub hImp =>
-    intro e he
-    dsimp only at he
-    simp only [List.mem_cons] at he
-    rcases he with rfl | hOld
+    intro e he; dsimp only at he; simp only [List.mem_cons] at he; rcases he with rfl | hOld
     · refine ⟨rfl, ?_, ?_, (fun h => by cases h), (fun _ h => by cases h), (fun h => by cases h)⟩
       · intro hman
         dsimp only at hman ⊢
@@ -10363,8 +9402,7 @@ private theorem ebLifeStep_preserves_inv {s1 s2 : EbLifeState}
     · have ⟨hInc, hMan, hImpOld, hUnm, hFail, hUnl⟩ := hInv e hOld
       have hTokNe : e.tok ≠ tok := hFresh e hOld
       have hNotInNew : ∀ (hOldNot : ¬ ebTokenInRoots e.tok s1.roots), ¬ ebTokenInRoots e.tok newRoots := by
-        intro hOldNot hInNew
-        rcases hRootsSub e.tok hInNew with hInOld | hEq
+        intro hOldNot hInNew; rcases hRootsSub e.tok hInNew with hInOld | hEq
         · exact hOldNot hInOld
         · exact hTokNe hEq
       refine ⟨hInc, hMan, hImpOld,
@@ -10376,8 +9414,7 @@ private theorem ebLifeStep_preserves_inv {s1 s2 : EbLifeState}
   | ffi_enter => exact hInv
   | ffi_exit d _ => exact hInv
   | snapshot_drop_core_roots newRoots hShrink _ =>
-    intro e he
-    have ⟨hInc, hMan, hImp, hUnm, hFail, hUnl⟩ := hInv e he
+    intro e he; have (.intro hInc (.intro hMan (.intro hImp (.intro hUnm (.intro hFail hUnl))))) := hInv e he
     refine ⟨hInc, hMan, hImp,
             fun hu => ⟨(hUnm hu).1, (hUnm hu).2.1, fun hIn => (hUnm hu).2.2 (hShrink e.tok hIn)⟩,
             hFail,
@@ -10385,16 +9422,13 @@ private theorem ebLifeStep_preserves_inv {s1 s2 : EbLifeState}
     have ⟨hk, hu, hr, hret, hnr, hman⟩ := hUnl hl
     exact ⟨hk, hu, hr, hret, fun hIn => hnr (hShrink e.tok hIn), hman⟩
   | publish_manifest_durable newGen _ _ hGenAdv =>
-    intro e he
-    dsimp only at he
-    simp only [List.mem_map] at he
-    rcases he with ⟨e0, h0, rfl⟩
-    have ⟨hInc, hMan, hImp, hUnm, hFail, hUnl⟩ := hInv e0 h0
+    intro e he; dsimp only at he; simp only [List.mem_map] at he
+    cases he; rename_i e0 h2_; cases h2_; rename_i h0 h1_; subst h1_
+    have (.intro hInc (.intro hMan (.intro hImp (.intro hUnm (.intro hFail hUnl))))) := hInv e0 h0
     cases hk0 : e0.kind with
     | manifestRows | manifestSearch =>
       have ⟨g0, hg0, hgle, hrep⟩ := hMan (by rw [hk0]; first | exact Or.inl rfl | exact Or.inr rfl)
-      rw [hg0]; dsimp only
-      split
+      rw [hg0]; dsimp only; split
       · rename_i hlt
         refine ⟨hInc, (fun _ => ⟨g0, rfl, by omega, fun _ => hlt⟩),
                 (fun hi => by dsimp only at hi; rcases hi with h | h <;> cases h),
@@ -10419,10 +9453,7 @@ private theorem ebLifeStep_preserves_inv {s1 s2 : EbLifeState}
         exact ⟨a, b, g1, hg1, by omega⟩⟩
   | publish_manifest_uncertain => exact hInv
   | ordinary_retire e0 es1 es2 heq hNoCore hNotUnl =>
-    intro e he
-    dsimp only at he
-    simp only [List.mem_append, List.mem_cons] at he
-    rcases he with h1 | rfl | h2
+    intro e he; dsimp only at he; simp only [List.mem_append, List.mem_cons] at he; rcases he with h1 | rfl | h2
     · have ⟨hInc, hMan, hImp, hUnm, hFail, hUnl⟩ := hInv e (by rw [heq]; simp [h1])
       refine ⟨hInc, hMan, hImp,
               fun hu => ⟨(hUnm hu).1, (hUnm hu).2.1, ebEvictVerifiedBlocks_mono (hUnm hu).2.2⟩,
@@ -10441,10 +9472,7 @@ private theorem ebLifeStep_preserves_inv {s1 s2 : EbLifeState}
       have ⟨hk, hu, hr, hret, hnr, hman⟩ := hUnl hl
       exact ⟨hk, hu, hr, hret, ebEvictVerifiedBlocks_mono hnr, hman⟩
   | typed_abort e0 es1 es2 heq hNoRoot _ hNotUnl =>
-    intro e he
-    dsimp only at he
-    simp only [List.mem_append, List.mem_cons] at he
-    rcases he with h1 | rfl | h2
+    intro e he; dsimp only at he; simp only [List.mem_append, List.mem_cons] at he; rcases he with h1 | rfl | h2
     · exact hInv e (by rw [heq]; simp [h1])
     · have ⟨hInc, hMan, hImp, hUnm, hFail, _⟩ := hInv e0 (by rw [heq]; simp)
       refine ⟨hInc, hMan, hImp, fun hu => ⟨rfl, (hUnm hu).2.1, hNoRoot⟩, hFail, fun hl => ?_⟩
@@ -10452,51 +9480,38 @@ private theorem ebLifeStep_preserves_inv {s1 s2 : EbLifeState}
     · exact hInv e (by rw [heq]; simp [h2])
   | pre_commit_trap => exact hInv
   | trap_or_failed_open_drain _ _ =>
-    intro e he
-    dsimp only at he
-    simp only [List.mem_map] at he
-    rcases he with ⟨e0, h0, rfl⟩
-    have ⟨hInc, hMan, hImp, hUnm, hFail, hUnl⟩ := hInv e0 h0
+    intro e he; dsimp only at he; simp only [List.mem_map] at he
+    cases he; rename_i e0 h2_; cases h2_; rename_i h0 h1_; subst h1_
+    have (.intro hInc (.intro hMan (.intro hImp (.intro hUnm (.intro hFail hUnl))))) := hInv e0 h0
     refine ⟨hInc, hMan, hImp,
             fun hu => ⟨rfl, (hUnm hu).2.1, ebEmptyRoots_not_in e0.tok⟩,
             hFail, fun hl => ?_⟩
     have ⟨hk, hu, hr, _, _, hman⟩ := hUnl hl
     exact ⟨hk, hu, hr, rfl, ebEmptyRoots_not_in e0.tok, hman⟩
   | terminal_close _ =>
-    intro e he
-    dsimp only at he
-    simp only [List.mem_map] at he
-    rcases he with ⟨e0, h0, rfl⟩
-    have ⟨hInc, hMan, hImp, hUnm, hFail, hUnl⟩ := hInv e0 h0
+    intro e he; dsimp only at he; simp only [List.mem_map] at he
+    cases he; rename_i e0 h2_; cases h2_; rename_i h0 h1_; subst h1_
+    have (.intro hInc (.intro hMan (.intro hImp (.intro hUnm (.intro hFail hUnl))))) := hInv e0 h0
     refine ⟨hInc, hMan, hImp,
             fun hu => ⟨rfl, (hUnm hu).2.1, ebEmptyRoots_not_in e0.tok⟩,
             hFail, fun hl => ?_⟩
     have ⟨hk, hu, hr, _, _, hman⟩ := hUnl hl
     exact ⟨hk, hu, hr, rfl, ebEmptyRoots_not_in e0.tok, hman⟩
-  | reopen_new_incarnation newInc _ _ _ _ =>
-    intro e he; cases he
+  | reopen_new_incarnation newInc _ _ _ _ => intro e he; cases he
   | unmap_attempt e0 es1 es2 rc heq hNotUnm hMay =>
-    unfold ebUnmapNextState
-    by_cases hrc : rc = 0
+    unfold ebUnmapNextState; by_cases hrc : rc = 0
     · simp only [hrc, ↓reduceIte]
-      intro e he
-      dsimp only at he
-      simp only [List.mem_append, List.mem_cons] at he
-      rcases he with h1 | rfl | h2
+      intro e he; dsimp only at he; simp only [List.mem_append, List.mem_cons] at he; rcases he with h1 | rfl | h2
       · exact hInv e (by rw [heq]; simp [h1])
       · have ⟨hInc, hMan, hImp, _, _, hUnl⟩ := hInv e0 (by rw [heq]; simp)
         refine ⟨hInc, hMan, hImp,
                 fun _ => ⟨hMay.2.1, rfl, hMay.2.2.1⟩,
                 fun r' hr' hne => by injection hr' with h0; exact False.elim (hne h0.symm),
                 fun hl => ?_⟩
-        have ⟨hk, hu0, _, _, _, _⟩ := hUnl hl
-        rw [hNotUnm] at hu0; cases hu0
+        have (.intro hk (.intro hu0 (.intro _ (.intro _ (.intro _ _))))) := hUnl hl; rw [hNotUnm] at hu0; cases hu0
       · exact hInv e (by rw [heq]; simp [h2])
     · simp only [hrc, ↓reduceIte]
-      intro e he
-      dsimp only at he
-      simp only [List.mem_append, List.mem_cons] at he
-      rcases he with h1 | rfl | h2
+      intro e he; dsimp only at he; simp only [List.mem_append, List.mem_cons] at he; rcases he with h1 | rfl | h2
       · have ⟨hInc, hMan, hImp, hUnm, hFail, hUnl⟩ := hInv e (by rw [heq]; simp [h1])
         exact ⟨hInc, hMan, hImp, hUnm, fun r' hr' hne => ⟨(hFail r' hr' hne).1, (hFail r' hr' hne).2.1, rfl⟩, hUnl⟩
       · have ⟨hInc, hMan, hImp, _, _, hUnl⟩ := hInv e0 (by rw [heq]; simp)
@@ -10509,15 +9524,11 @@ private theorem ebLifeStep_preserves_inv {s1 s2 : EbLifeState}
       · have ⟨hInc, hMan, hImp, hUnm, hFail, hUnl⟩ := hInv e (by rw [heq]; simp [h2])
         exact ⟨hInc, hMan, hImp, hUnm, fun r' hr' hne => ⟨(hFail r' hr' hne).1, (hFail r' hr' hne).2.1, rfl⟩, hUnl⟩
   | unlink_file e0 es1 es2 heq hMay =>
-    intro e he
-    dsimp only at he
-    simp only [List.mem_append, List.mem_cons] at he
-    rcases he with h1 | rfl | h2
+    intro e he; dsimp only at he; simp only [List.mem_append, List.mem_cons] at he; rcases he with h1 | rfl | h2
     · exact hInv e (by rw [heq]; simp [h1])
     · have ⟨hInc, hMan, hImp, hUnm, hFail, _⟩ := hInv e0 (by rw [heq]; simp)
       cases hkd : e0.kind with
-      | vecImportExternal =>
-        unfold ebMayUnlink at hMay; rw [hkd] at hMay; exact False.elim hMay
+      | vecImportExternal => unfold ebMayUnlink at hMay; rw [hkd] at hMay; exact False.elim hMay
       | vecImportCopy =>
         unfold ebMayUnlink at hMay; rw [hkd] at hMay hMan hImp
         refine ⟨hInc, hMan, hImp, hUnm,
@@ -10526,8 +9537,7 @@ private theorem ebLifeStep_preserves_inv {s1 s2 : EbLifeState}
                 fun _ => ⟨(by intro hc; cases hc), hMay.2.2.1, hMay.2.2.2, hMay.1.2.1, hMay.1.2.2.1,
                           fun hman => by rcases hman with h | h <;> cases h⟩⟩
       | manifestRows =>
-        unfold ebMayUnlink at hMay; rw [hkd] at hMay
-        have ⟨g, hg, _, hrep⟩ := hMan (Or.inl hkd)
+        unfold ebMayUnlink at hMay; rw [hkd] at hMay; have (.intro g (.intro hg (.intro _ hrep))) := hMan (Or.inl hkd)
         rw [hkd] at hMan hImp
         refine ⟨hInc, hMan, hImp, hUnm,
                 (fun r' hr' hne => by
@@ -10535,8 +9545,7 @@ private theorem ebLifeStep_preserves_inv {s1 s2 : EbLifeState}
                 fun _ => ⟨(by intro hc; cases hc), hMay.2.2.1, hMay.2.2.2.1, hMay.1.2.1, hMay.1.2.2.1,
                           fun _ => ⟨hMay.2.2.2.2.1, hMay.2.2.2.2.2.1, g, hg, hrep hMay.2.2.2.2.1⟩⟩⟩
       | manifestSearch =>
-        unfold ebMayUnlink at hMay; rw [hkd] at hMay
-        have ⟨g, hg, _, hrep⟩ := hMan (Or.inr hkd)
+        unfold ebMayUnlink at hMay; rw [hkd] at hMay; have (.intro g (.intro hg (.intro _ hrep))) := hMan (Or.inr hkd)
         rw [hkd] at hMan hImp
         refine ⟨hInc, hMan, hImp, hUnm,
                 (fun r' hr' hne => by
@@ -10547,9 +9556,7 @@ private theorem ebLifeStep_preserves_inv {s1 s2 : EbLifeState}
 
 private theorem ebLifeStar_preserves_inv {s1 s2 : EbLifeState}
     (hInv : ebLifeInv s1) (hStar : EbLifeStar s1 s2) : ebLifeInv s2 := by
-  induction hStar with
-  | refl _ => exact hInv
-  | step h1 _ ih => exact ih (ebLifeStep_preserves_inv hInv h1)
+  induction hStar with | refl _ => exact hInv | step h1 _ ih => exact ih (ebLifeStep_preserves_inv hInv h1)
 
 /-- R2-P2 Theorem 7: Complete non-tautological `ext-bytes` lifecycle safety across `stage_import`,
     constrained `attach_commit` (`newRoots ⊆ roots ∪ {tok}` + `importId` receipt), `snapshot_drop_core_roots`,
@@ -10595,27 +9602,21 @@ theorem ext_bytes_lifecycle_unmap_unlink_safe :
       e.pubUnambiguous = true ∧ ¬ ebTokenInRoots e.tok s.roots ∧
       ∃ g, e.publishedGen = some g ∧ g < s.activeManifestGen) := by
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
-  · intro inc gen0 s hStar
-    exact ebLifeStar_preserves_inv (fun _ h => by cases h) hStar
-  · intro inc gen0 s e hStar he hUnm
-    have hInv := ebLifeStar_preserves_inv (fun _ h => by cases h) hStar e he
-    have ⟨hRet, hRc, hNoRoot⟩ := hInv.2.2.2.1 hUnm
-    exact ⟨hInv.1, hRet, hRc, hNoRoot, fun hvb => hNoRoot (Or.inr hvb)⟩
-  · intro inc gen0 s e rc hStar he hRc hNe
-    have hInv := ebLifeStar_preserves_inv (fun _ h => by cases h) hStar e he
+  . intro inc gen0 s hStar; exact ebLifeStar_preserves_inv (fun _ h => by cases h) hStar
+  . intro inc gen0 s e hStar he hUnm; have hInv := ebLifeStar_preserves_inv (fun _ h => by cases h) hStar e he
+    have (.intro hRet (.intro hRc hNoRoot)) := hInv.2.2.2.1 hUnm
+    exact .intro hInv.1 (.intro hRet (.intro hRc (.intro hNoRoot (fun hvb => hNoRoot (Or.inr hvb)))))
+  . intro inc gen0 s e rc hStar he hRc hNe; have hInv := ebLifeStar_preserves_inv (fun _ h => by cases h) hStar e he
     exact hInv.2.2.2.2.1 rc hRc hNe
-  · intro s e hkd hMay
-    unfold ebMayUnlink at hMay; rw [hkd] at hMay; exact hMay
-  · intro inc gen0 s e hStar he hkd
-    have hInv := ebLifeStar_preserves_inv (fun _ h => by cases h) hStar e he
+  . intro s e hkd hMay; unfold ebMayUnlink at hMay; rw [hkd] at hMay; exact hMay
+  . intro inc gen0 s e hStar he hkd; have hInv := ebLifeStar_preserves_inv (fun _ h => by cases h) hStar e he
     cases hu : e.unlinked
     · rfl
     · exact False.elim ((hInv.2.2.2.2.2 hu).1 hkd)
-  · intro inc gen0 s e hStar he hMan hUnl
-    have hInv := ebLifeStar_preserves_inv (fun _ h => by cases h) hStar e he
-    have ⟨_, hUnm, hRc, _, hNoRoot, hM⟩ := hInv.2.2.2.2.2 hUnl
-    have ⟨hDur, hPub, hGen⟩ := hM hMan
-    exact ⟨hUnm, hRc, hDur, hPub, hNoRoot, hGen⟩
+  . intro inc gen0 s e hStar he hMan hUnl; have hInv := ebLifeStar_preserves_inv (fun _ h => by cases h) hStar e he
+    have (.intro _ (.intro hUnm (.intro hRc (.intro _ (.intro hNoRoot hM))))) := hInv.2.2.2.2.2 hUnl
+    have (.intro hDur (.intro hPub hGen)) := hM hMan
+    exact .intro hUnm (.intro hRc (.intro hDur (.intro hPub (.intro hNoRoot hGen))))
 
 -- ===========================================================================
 -- Wave M4: Wave P2-1b SIMD Certifier & Beam, ADME v1 Online Rekey,
@@ -10640,58 +9641,40 @@ def f32CertifySpecBad (b : UInt32) : Bool :=
     `rt_w1d_f32_certify_slab` with the IEEE-754 binary32 canonical-lane specification across all 2^32 words. -/
 theorem p21b_f32_certify_bit_trick_exact :
     ∀ b : UInt32, f32CertifySimdBad b = f32CertifySpecBad b := by
-  intro b
-  unfold f32CertifySimdBad f32CertifySpecBad i32SignedGt
-  have hb : b.toNat < 4294967296 := b.toBitVec.isLt
+  intro b; unfold f32CertifySimdBad f32CertifySpecBad i32SignedGt; have hb : b.toNat < 4294967296 := b.toBitVec.isLt
   have hxor : (b ^^^ 0x80000000 : UInt32).toNat =
       if b.toNat < 2147483648 then b.toNat + 2147483648 else b.toNat - 2147483648 := by
-    have hv : (b ^^^ (0x80000000 : UInt32)).toNat = b.toNat ^^^ 2147483648 := rfl
-    rw [hv]
+    have hv : (b ^^^ (0x80000000 : UInt32)).toNat = b.toNat ^^^ 2147483648 := rfl; rw [hv]
     have hadd_xor : ∀ x : Nat, x < 2 ^ 31 → x ^^^ 2 ^ 31 = x + 2 ^ 31 := by
-      intro x hlt
-      apply Nat.eq_of_testBit_eq
-      intro i
-      rw [Nat.testBit_xor, Nat.testBit_two_pow]
-      by_cases hi : i = 31
+      intro x hlt; apply Nat.eq_of_testBit_eq; intro i; rw [Nat.testBit_xor, Nat.testBit_two_pow]; by_cases hi : i = 31
       · subst hi
-        have h0 : Nat.testBit x 31 = false := by
-          rw [Nat.testBit_eq_decide_div_mod_eq, Nat.div_eq_of_lt hlt]; rfl
+        have h0 : Nat.testBit x 31 = false := by rw [Nat.testBit_eq_decide_div_mod_eq, Nat.div_eq_of_lt hlt]; rfl
         have h1 : Nat.testBit (x + 2 ^ 31) 31 = true := by
-          rw [Nat.testBit_eq_decide_div_mod_eq]
-          have hq : (x + 2 ^ 31) / 2 ^ 31 = 1 := by omega
+          rw [Nat.testBit_eq_decide_div_mod_eq]; have hq : (x + 2 ^ 31) / 2 ^ 31 = 1 := by omega
           simp [hq]
         simp [h0, h1]
       · have h2 : Nat.testBit (x + 2 ^ 31) i = Nat.testBit x i := by
           by_cases h31 : i < 31
           · rw [Nat.testBit_eq_decide_div_mod_eq, Nat.testBit_eq_decide_div_mod_eq]
             have hdvd : 2 ^ i * 2 ∣ 2 ^ 31 := by
-              rw [← Nat.pow_succ]
-              exact Nat.pow_dvd_pow 2 (by omega)
-            rcases hdvd with ⟨q, hq⟩
-            have hq2 : 2 ^ 31 = (2 * q) * 2 ^ i := by
-              rw [hq, Nat.mul_assoc, Nat.mul_comm]
+              rw [<- Nat.pow_succ]; exact Nat.pow_dvd_pow 2 (by omega)
+            cases hdvd; rename_i q hq; have hq2 : 2 ^ 31 = (2 * q) * 2 ^ i := by rw [hq, Nat.mul_assoc, Nat.mul_comm]
             have hdiv : (x + 2 ^ 31) / 2 ^ i = x / 2 ^ i + 2 * q := by
-              rw [hq2]
-              exact Nat.add_mul_div_right x (2 * q) (Nat.two_pow_pos i)
-            rw [hdiv]
-            have : (x / 2 ^ i + 2 * q) % 2 = (x / 2 ^ i) % 2 := by omega
+              rw [hq2]; exact Nat.add_mul_div_right x (2 * q) (Nat.two_pow_pos i)
+            rw [hdiv]; have : (x / 2 ^ i + 2 * q) % 2 = (x / 2 ^ i) % 2 := by omega
             simp [this]
           · have hge : 32 ≤ i := by omega
-            have hpow : 2 ^ 32 ≤ 2 ^ i := Nat.pow_le_pow_right (by omega) hge
-            have hl : x < 2 ^ i := by omega
+            have hpow : 2 ^ 32 <= 2 ^ i := Nat.pow_le_pow_right (by omega) hge; have hl : x < 2 ^ i := by omega
             have hr : x + 2 ^ 31 < 2 ^ i := by omega
             simp [Nat.testBit_eq_decide_div_mod_eq, Nat.div_eq_of_lt hl, Nat.div_eq_of_lt hr]
-        have hdec : decide (31 = i) = false := by
-          simp; omega
+        have hdec : decide (31 = i) = false := by simp; omega
         simp [hdec, h2]
     by_cases hlt : b.toNat < 2147483648
     · simp only [hlt, ↓reduceIte]
       exact hadd_xor b.toNat hlt
     · simp only [hlt, ↓reduceIte]
       have hsublt : b.toNat - 2 ^ 31 < 2 ^ 31 := by omega
-      have hback : (b.toNat - 2 ^ 31) ^^^ 2 ^ 31 = b.toNat := by
-        have h1 := hadd_xor (b.toNat - 2 ^ 31) hsublt
-        omega
+      have hback : (b.toNat - 2 ^ 31) ^^^ 2 ^ 31 = b.toNat := by have h1 := hadd_xor (b.toNat - 2 ^ 31) hsublt; omega
       have hres : b.toNat ^^^ 2 ^ 31 = b.toNat - 2 ^ 31 := by
         conv => lhs; rw [← hback]
         rw [Nat.xor_assoc, Nat.xor_self, Nat.xor_zero]
@@ -10703,12 +9686,9 @@ theorem p21b_f32_certify_bit_trick_exact :
     constructor
     · intro h; subst h; rfl
     · intro h; exact UInt32.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq h)
-  rw [hxor, hand]
-  by_cases hlt : b.toNat < 2147483648
+  rw [hxor, hand]; by_cases hlt : b.toNat < 2147483648
   · simp only [hlt, ↓reduceIte]
-    have hmod : b.toNat % 2147483648 = b.toNat := Nat.mod_eq_of_lt hlt
-    rw [hmod]
-    by_cases hgt : b.toNat > 1317011456
+    have hmod : b.toNat % 2147483648 = b.toNat := Nat.mod_eq_of_lt hlt; rw [hmod]; by_cases hgt : b.toNat > 1317011456
     · have hl : ((b.toNat + 2147483648) % 4294967296 > (1317011456 + 2147483648) % 4294967296) := by omega
       simp [hl, hgt]
     · have hl1 : ¬((b.toNat + 2147483648) % 4294967296 > (1317011456 + 2147483648) % 4294967296) := by omega
@@ -10718,11 +9698,9 @@ theorem p21b_f32_certify_bit_trick_exact :
       simp [hl1, hl2, hl3, hr]
   · simp only [hlt, ↓reduceIte]
     have hmod : b.toNat % 2147483648 = b.toNat - 2147483648 := by omega
-    rw [hmod]
-    by_cases hneg0 : b.toNat = 2147483648
+    rw [hmod]; by_cases hneg0 : b.toNat = 2147483648
     · have hl3 : ((2147483649 + 2147483648) % 4294967296 > (b.toNat + 2147483648) % 4294967296) := by omega
-      have hr : (b.toNat - 2147483648 > 1317011456 ∨ b = 0x80000000) := Or.inr (heq.mpr hneg0)
-      simp [hl3, hr]
+      have hr : (b.toNat - 2147483648 > 1317011456 \/ b = 0x80000000) := Or.inr (heq.mpr hneg0); simp [hl3, hr]
     · by_cases hgt : b.toNat - 2147483648 > 1317011456
       · have hl2 : ((b.toNat - 2147483648 + 2147483648) % 4294967296 > (1317011456 + 2147483648) % 4294967296) := by omega
         simp [hl2, hgt]
@@ -10780,9 +9758,8 @@ theorem p21b_beam_bounds_udiv_no_overflow
     (_hStride : 0 < stride)
     (hUdiv : n ≤ (blen - off) / stride) :
     off + n * stride ≤ blen := by
-  have h1 : n * stride ≤ ((blen - off) / stride) * stride := Nat.mul_le_mul_right stride hUdiv
-  have h2 : ((blen - off) / stride) * stride ≤ blen - off := Nat.div_mul_le_self (blen - off) stride
-  omega
+  have h1 : n * stride <= ((blen - off) / stride) * stride := Nat.mul_le_mul_right stride hUdiv
+  have h2 : ((blen - off) / stride) * stride <= blen - off := Nat.div_mul_le_self (blen - off) stride; omega
 
 /-- ADME v1 online DEK rotation (`seal-rekey-manifest`) alternate-slot crash safety, WAL-checkpointed
     frontier preservation (`cutLsn = durableFrontier`), and generation dominance once published. -/
@@ -10808,8 +9785,7 @@ theorem adme_rekey_rollback_floor_rejects_old_gen
     let newGen := oldGen + 1
     let minGen' := newGen
     oldGen < minGen' ∧ minGen' ≤ newGen := by
-  dsimp only
-  omega
+  dsimp only; omega
 
 /-- Single-session `VerifiedView` block-cache soundness (`vv-adrs-get-span` / `fast-ensure-blocks`):
     setting bit `b` strictly after verifying `actualCrc b = expectedCrc b` preserves soundness across
@@ -10821,14 +9797,11 @@ theorem adms_v2_single_session_cache_sound
     let bm' := fun k => if k = b then true else bm k
     (∀ k, bm' k = true → actualCrc k = expectedCrc k) ∧
     (∀ k, bm k = true → bm' k = true) := by
-  dsimp only
-  constructor
-  · intro k hk
-    by_cases hkb : k = b
+  dsimp only; constructor
+  . intro k hk; by_cases hkb : k = b
     · subst hkb; exact hOk
     · simp only [hkb, ↓reduceIte] at hk; exact hInv k hk
-  · intro k hk
-    by_cases hkb : k = b
+  . intro k hk; by_cases hkb : k = b
     · simp [hkb]
     · simp [hkb, hk]
 
@@ -10851,20 +9824,14 @@ theorem migration_plan_strict_monotonic_idempotent :
     induction vs generalizing cur with
     | nil => simp [migApplyModel]
     | cons v tl ih =>
-      unfold migApplyModel
-      by_cases hle : v ≤ cur
+      unfold migApplyModel; by_cases hle : v <= cur
       · simp [hle]; exact ih cur
-      · simp [hle]
-        have h1 := ih v
-        omega
+      . simp [hle]; have h1 := ih v; omega
   · intro vs
     induction vs with
     | nil => intro cur _; rfl
     | cons v tl ih =>
-      intro cur hall
-      have hv : v ≤ cur := hall v (List.Mem.head tl)
-      unfold migApplyModel
-      simp [hv]
+      intro cur hall; have hv : v <= cur := hall v (List.Mem.head tl); unfold migApplyModel; simp [hv]
       exact ih cur (fun x hx => hall x (List.Mem.tail v hx))
 
 /-- Relational hash INNER EQUI-JOIN soundness (`join-tables-equi`):
@@ -10887,9 +9854,7 @@ theorem sql_equi_join_null_exclusion_and_key_sound :
     | some a =>
       cases rk with
       | none => simp [equiJoinMatch] at h
-      | some b =>
-        simp [equiJoinMatch] at h
-        exact ⟨a, rfl, by rw [h]⟩
+      | some b => simp [equiJoinMatch] at h; exact .intro a (.intro rfl (by rw [h]))
 
 -- ===========================================================================
 -- Axiom audits (100% of public theorems; Init-only, 0 sorry, 0 custom axioms)

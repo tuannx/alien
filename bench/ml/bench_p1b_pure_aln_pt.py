@@ -40,6 +40,7 @@ CANONICAL_PR1_IDS = [
 ]
 
 CANONICAL_PURE_ALN_SRCS = [
+    "lib/cuda_a100_p1b_opt_ptx.aln",
     "lib/ml/cuda_hstu_sm90a.aln",
     "lib/ml/cuda_pr1_ops.aln",
     "lib/ml/cuda_pr1_ptx_elem.aln",
@@ -54,19 +55,20 @@ CANONICAL_PURE_ALN_SRCS = [
 
 
 def compute_pure_aln_manifest(repo_root: pathlib.Path) -> Dict[str, Any]:
-    files: Dict[str, str] = {}
-    h = hashlib.sha256()
-    for rel in sorted(CANONICAL_PURE_ALN_SRCS):
-        p = repo_root / rel
-        if not p.is_file():
-            raise FileNotFoundError(f"missing Pure-Alien source: {p}")
-        fh = hashlib.sha256(p.read_bytes()).hexdigest()
-        files[rel] = fh
-        h.update(f"{rel}:{fh}\n".encode())
+    def _hs(rels):
+        out, h = {}, hashlib.sha256()
+        for r in sorted(rels):
+            fh = hashlib.sha256((repo_root / r).read_bytes()).hexdigest()
+            out[r] = fh
+            h.update(f"{r}:{fh}\n".encode())
+        return out, h.hexdigest()
+    files, hs = _hs(CANONICAL_SOURCE_FILES)
+    cfiles, hc = _hs(CANONICAL_CLOSURE_FILES)
     return {
-        "source_count": len(files),
-        "source_manifest_sha256": h.hexdigest(),
-        "files": files,
+        "source_count": len(files), "closure_count": len(cfiles),
+        "runner_sha256": cfiles["bench/ml/bench_p1b_pure_aln_pt.py"],
+        "source_manifest_sha256": hs, "closure_manifest_sha256": hc,
+        "files": files, "closure_files": cfiles,
     }
 
 
@@ -798,7 +800,7 @@ def build_combined_doc(
         "cuda": str(torch.version.cuda),
         "provenance": {
             "implementation": "0 non-.aln LOC growth under ext/ml/; custom kernels in Pure-Alien (.aln -> PTX), non-eligible PR1 GEMM/Conv paths via lib/ml/cuda_cublaslt.aln (tagged per row in kernel_backend)",
-            "source_count": manifest["source_count"],
+            "source_count": manifest["source_count"], "closure_count": manifest["closure_count"],
             "source_manifest_sha256": manifest["source_manifest_sha256"],
             "closure_manifest_sha256": manifest["closure_manifest_sha256"],
             "runner_sha256": runner_sha,
@@ -854,18 +856,7 @@ def _shim_env(rt_bin: str, shim_dir: pathlib.Path) -> Dict[str, str]:
     return env
 
 
-CANONICAL_SOURCE_FILES = frozenset({
-    "lib/ml/cuda_hstu_sm90a.aln",
-    "lib/ml/cuda_pr1_ops.aln",
-    "lib/ml/cuda_pr1_ptx_elem.aln",
-    "lib/ml/cuda_pr1_ptx_f32.aln",
-    "lib/ml/cuda_pr1_ptx_sm90a.aln",
-    "lib/ml/cuda_pr1_ptx_tc.aln",
-    "lib/ml/cuda_recsys_adamw_fused.aln",
-    "lib/ml/cuda_recsys_fused_ln.aln",
-    "lib/ml/cuda_recsys_hstu.aln",
-    "lib/ml/cuda_recsys_sparse_emb.aln",
-})
+CANONICAL_SOURCE_FILES = frozenset(CANONICAL_PURE_ALN_SRCS)
 
 CANONICAL_CLOSURE_FILES = frozenset(CANONICAL_SOURCE_FILES | {
     "bench/ml/bench_a100_pr1_ops.aln",
@@ -874,6 +865,7 @@ CANONICAL_CLOSURE_FILES = frozenset(CANONICAL_SOURCE_FILES | {
     "bench/ml/bench_p1b_recsys_pure_aln.aln",
     "bench/ml/test_p1b_pure_aln_cert.aln",
     "tests/ml/m42_pr1_cuda_ops_test.aln",
+    "tests/ml/m45_wip_sweeper_pure_aln_test.aln",
 })
 
 

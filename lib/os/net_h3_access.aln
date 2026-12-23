@@ -1,0 +1,268 @@
+;;; lib/os/net_h3_access.aln -- Zero-import AlienNet v3 scalar HTTP/3 & QPACK decision kernel.
+;;;
+;;; Pure (--caps none --strict-types), zero imports, fx* scalar arithmetic only, so build/alien-lean
+;;; extracts every function into bench/verify/os/OsNetH3Extracted.lean for Lean 4 proofs H3_1..H3_6.
+;;; Specification: docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Sections 1.1, 5.2, 7.1.
+
+(module os.net_h3_access
+  (export
+    ;; Constants
+    H3-VLQ-HI30-MAX H3-VLQ-LO32-MAX H3-VLQ-HI20-MAX H3-MAX-ID
+    H3-VLQ-INVALID H3-VLQ-UNKNOWN-SENTINEL
+    H3-ACC-FRAME-DATA H3-ACC-FRAME-HEADERS H3-ACC-FRAME-CANCEL-PUSH
+    H3-ACC-FRAME-SETTINGS H3-ACC-FRAME-PUSH-PROMISE H3-ACC-FRAME-GOAWAY
+    H3-ACC-STREAM-CTRL H3-ACC-STREAM-REQ
+    H3-ACC-UNI-CONTROL H3-ACC-UNI-PUSH H3-ACC-UNI-QPACK-ENC H3-ACC-UNI-QPACK-DEC
+    H3-ACC-MAX-UNKNOWN-UNI
+    ;; Scalar validators
+    os-net-h3-flag-p os-net-h3-vlq-limbs-ok
+    ;; H3_1: 62-bit VLQ split-limb (hi30, lo32) field-specific projections
+    os-net-h3-vlq-proj-len os-net-h3-vlq-len-ok
+    os-net-h3-vlq-proj-stream-id os-net-h3-vlq-id-ok
+    os-net-h3-vlq-proj-goaway
+    os-net-h3-vlq-proj-type os-net-h3-vlq-frame-type-proj
+    os-net-h3-settings-key-eq
+    ;; H3_2: Singleton critical uni-stream discipline
+    os-net-h3-uni-stream-ok os-net-h3-uni-close-ok os-net-h3-crit-uni-ok
+    ;; H3_3: Monotonic non-increasing GOAWAY stream-ID bounds
+    os-net-h3-goaway-ok os-net-h3-goaway-step-ok os-net-h3-goaway-admit-ok
+    ;; H3_4: Static-only non-Huffman QPACK (RIC == 0 && DeltaBase == 0)
+    os-net-h3-qpack-prefix-ok os-net-h3-qpack-static-ok
+    ;; H3_5: SETTINGS first-frame / duplicate / H2-forbidden & frame-type admission
+    os-net-h3-settings-key-forbidden-p os-net-h3-settings-ok
+    os-net-h3-frame-reserved-acc-p os-net-h3-frame-allowed-ok
+    ;; H3_6: K7 dual-retirement credit hold
+    os-net-h3-k7-credit-ok)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants (RFC 9114 / RFC 9204 & Design Sections 1.1, 7.1)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Maximum unsigned 30-bit upper limb of a 62-bit QUIC VLQ (2^30 - 1).
+  (def H3-VLQ-HI30-MAX () -> i64 1073741823)
+  ;; Maximum unsigned 32-bit lower limb of a 62-bit QUIC VLQ (2^32 - 1).
+  (def H3-VLQ-LO32-MAX () -> i64 4294967295)
+  ;; Maximum upper limb whose combined value fits in [0, 2^52 - 1] (2^20 - 1).
+  (def H3-VLQ-HI20-MAX () -> i64 1048575)
+  ;; Shared 52-bit scalar domain ceiling (2^52 - 1).
+  (def H3-MAX-ID () -> i64 4503599627370495)
+
+  ;; Fail-closed sentinel returned on out-of-domain VLQ lengths, stream IDs, or GOAWAY IDs.
+  (def H3-VLQ-INVALID () -> i64 -1)
+  ;; Sentinel permitted ONLY for ignorable unknown frame/settings types ("out-of-domain-unknown").
+  (def H3-VLQ-UNKNOWN-SENTINEL () -> i64 -2)
+
+  ;; RFC 9114 HTTP/3 frame codepoints.
+  (def H3-ACC-FRAME-DATA () -> i64 0)
+  (def H3-ACC-FRAME-HEADERS () -> i64 1)
+  (def H3-ACC-FRAME-CANCEL-PUSH () -> i64 3)
+  (def H3-ACC-FRAME-SETTINGS () -> i64 4)
+  (def H3-ACC-FRAME-PUSH-PROMISE () -> i64 5)
+  (def H3-ACC-FRAME-GOAWAY () -> i64 7)
+
+  ;; Stream kind 0: HTTP/3 control stream.
+  (def H3-ACC-STREAM-CTRL () -> i64 0)
+  ;; Stream kind 1: HTTP/3 bidirectional request/response stream.
+  (def H3-ACC-STREAM-REQ () -> i64 1)
+
+  ;; RFC 9114 unidirectional stream types.
+  (def H3-ACC-UNI-CONTROL () -> i64 0)
+  (def H3-ACC-UNI-PUSH () -> i64 1)
+  (def H3-ACC-UNI-QPACK-ENC () -> i64 2)
+  (def H3-ACC-UNI-QPACK-DEC () -> i64 3)
+
+  ;; Maximum admitted peer unknown unidirectional streams.
+  (def H3-ACC-MAX-UNKNOWN-UNI () -> i64 4)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Scalar Validators
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff x is a canonical 0/1 scalar flag.
+  (def os-net-h3-flag-p ((x i64)) -> bool
+    (or (fx= x 0) (fx= x 1)))
+
+  ;; True iff (hi30, lo32) is a valid 62-bit VLQ split-limb pair.
+  (def os-net-h3-vlq-limbs-ok ((hi30 i64) (lo32 i64)) -> bool
+    (and (fx>= hi30 0) (fx<= hi30 (H3-VLQ-HI30-MAX))
+         (fx>= lo32 0) (fx<= lo32 (H3-VLQ-LO32-MAX))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. H3_1: 62-Bit VLQ Split-Limb (hi30, lo32) Field-Specific Projections
+  ;; ---------------------------------------------------------------------------
+
+  ;; Project 62-bit VLQ (hi30, lo32) as a bounded frame length <= max-len, or -1 fail-closed.
+  (def os-net-h3-vlq-proj-len ((hi30 i64) (lo32 i64) (max-len i64)) -> i64
+    (cond
+      ((not (os-net-h3-vlq-limbs-ok hi30 lo32)) (H3-VLQ-INVALID))
+      ((or (fx< max-len 0) (fx> max-len (H3-MAX-ID))) (H3-VLQ-INVALID))
+      ((fx> hi30 (H3-VLQ-HI20-MAX)) (H3-VLQ-INVALID))
+      (t
+       (let ((val (fx+ (fx* hi30 4294967296) lo32)))
+         (if (and (fx>= val 0) (fx<= val max-len)) val (H3-VLQ-INVALID))))))
+
+  ;; True iff 62-bit VLQ (hi30, lo32) projects cleanly to a length in [0, max-len].
+  (def os-net-h3-vlq-len-ok ((hi30 i64) (lo32 i64) (max-len i64)) -> bool
+    (fx>= (os-net-h3-vlq-proj-len hi30 lo32 max-len) 0))
+
+  ;; Project 62-bit VLQ (hi30, lo32) as a stream/push ID in [0, 2^52 - 1], or -1 fail-closed.
+  (def os-net-h3-vlq-proj-stream-id ((hi30 i64) (lo32 i64)) -> i64
+    (cond
+      ((not (os-net-h3-vlq-limbs-ok hi30 lo32)) (H3-VLQ-INVALID))
+      ((fx> hi30 (H3-VLQ-HI20-MAX)) (H3-VLQ-INVALID))
+      (t
+       (let ((val (fx+ (fx* hi30 4294967296) lo32)))
+         (if (and (fx>= val 0) (fx<= val (H3-MAX-ID))) val (H3-VLQ-INVALID))))))
+
+  ;; True iff 62-bit VLQ (hi30, lo32) projects cleanly to a stream ID in [0, 2^52 - 1].
+  (def os-net-h3-vlq-id-ok ((hi30 i64) (lo32 i64)) -> bool
+    (fx>= (os-net-h3-vlq-proj-stream-id hi30 lo32) 0))
+
+  ;; Project 62-bit VLQ (hi30, lo32) as a client-bidi GOAWAY stream ID (id % 4 == 0), or -1.
+  (def os-net-h3-vlq-proj-goaway ((hi30 i64) (lo32 i64)) -> i64
+    (let ((val (os-net-h3-vlq-proj-stream-id hi30 lo32)))
+      (if (and (fx>= val 0) (fx= (fxand lo32 3) 0)) val (H3-VLQ-INVALID))))
+
+  ;; Project 62-bit VLQ (hi30, lo32) as an HTTP/3 frame type: exact codepoints 0..9 preserved
+  ;; (so reserved H2 types 2, 6, 8, 9 and PUSH_PROMISE 5 are never masked), ignorable unknown
+  ;; types mapped to -2 ("out-of-domain-unknown"), and invalid limbs fail closed to -1.
+  (def os-net-h3-vlq-proj-type ((hi30 i64) (lo32 i64)) -> i64
+    (cond
+      ((not (os-net-h3-vlq-limbs-ok hi30 lo32)) (H3-VLQ-INVALID))
+      ((and (fx= hi30 0) (fx<= lo32 9)) lo32)
+      (t (H3-VLQ-UNKNOWN-SENTINEL))))
+
+  ;; Exact Section 7.1 alias for frame-type projection (known/reserved 0..9, unknown -> -2, bad -> -1).
+  (def os-net-h3-vlq-frame-type-proj ((hi30 i64) (lo32 i64)) -> i64
+    (os-net-h3-vlq-proj-type hi30 lo32))
+
+  ;; Lossless 62-bit SETTINGS key equality over exact split-limb (hi30, lo32) pairs.
+  (def os-net-h3-settings-key-eq ((a-hi30 i64) (a-lo32 i64) (b-hi30 i64) (b-lo32 i64)) -> bool
+    (and (os-net-h3-vlq-limbs-ok a-hi30 a-lo32)
+         (os-net-h3-vlq-limbs-ok b-hi30 b-lo32)
+         (fx= a-hi30 b-hi30)
+         (fx= a-lo32 b-lo32)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. H3_2: Singleton Critical Uni-Stream Discipline
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff opening a peer unidirectional stream of uni-type is permitted:
+  ;;   0 (Control), 2 (QPACK Enc), 3 (QPACK Dec) require already-seen == 0;
+  ;;   1 (Push) is unconditionally rejected;
+  ;;   other unknown types require unknown-cnt < 4.
+  (def os-net-h3-uni-stream-ok ((uni-type i64) (already-seen i64) (unknown-cnt i64)) -> bool
+    (cond
+      ((not (os-net-h3-flag-p already-seen)) nil)
+      ((or (fx< unknown-cnt 0) (fx> unknown-cnt (H3-ACC-MAX-UNKNOWN-UNI))) nil)
+      ((fx= uni-type (H3-ACC-UNI-PUSH)) nil)
+      ((or (fx= uni-type (H3-ACC-UNI-CONTROL))
+           (fx= uni-type (H3-ACC-UNI-QPACK-ENC))
+           (fx= uni-type (H3-ACC-UNI-QPACK-DEC)))
+       (fx= already-seen 0))
+      ((or (fx>= uni-type 0) (fx= uni-type (H3-VLQ-UNKNOWN-SENTINEL)))
+       (fx< unknown-cnt (H3-ACC-MAX-UNKNOWN-UNI)))
+      (t nil)))
+
+  ;; True iff closing a peer unidirectional stream is permitted (closing any critical stream
+  ;; fails closed -> H3_CLOSED_CRITICAL_STREAM).
+  (def os-net-h3-uni-close-ok ((is-critical i64)) -> bool
+    (fx= is-critical 0))
+
+  ;; Unified critical uni-stream guard for both open (is-close == 0) and close (is-close == 1).
+  (def os-net-h3-crit-uni-ok ((uni-type i64) (already-seen i64) (unknown-cnt i64)
+                              (is-close i64)) -> bool
+    (cond
+      ((not (os-net-h3-flag-p is-close)) nil)
+      ((fx= is-close 1)
+       (if (or (fx= uni-type (H3-ACC-UNI-CONTROL))
+               (fx= uni-type (H3-ACC-UNI-QPACK-ENC))
+               (fx= uni-type (H3-ACC-UNI-QPACK-DEC)))
+         nil
+         t))
+      (t (os-net-h3-uni-stream-ok uni-type already-seen unknown-cnt))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. H3_3: Monotonic Non-Increasing GOAWAY Stream-ID Bounds
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff a peer GOAWAY stream ID is valid client-bidi (id % 4 == 0) and non-increasing
+  ;; relative to prev-id (-1 if no prior GOAWAY received).
+  (def os-net-h3-goaway-ok ((prev-id i64) (new-id i64)) -> bool
+    (and (fx>= new-id 0) (fx<= new-id (H3-MAX-ID))
+         (fx= (fxand new-id 3) 0)
+         (or (fx= prev-id -1)
+             (and (fx>= prev-id 0) (fx<= prev-id (H3-MAX-ID))
+                  (fx= (fxand prev-id 3) 0)
+                  (fx<= new-id prev-id)))))
+
+  ;; True iff a GOAWAY frame on the control stream is admitted (requires SETTINGS seen first).
+  (def os-net-h3-goaway-step-ok ((settings-seen i64) (prev-id i64) (new-id i64)) -> bool
+    (and (fx= settings-seen 1)
+         (os-net-h3-goaway-ok prev-id new-id)))
+
+  ;; True iff a new client bidirectional stream next-stream-id is admitted under goaway-id (-1 = none).
+  (def os-net-h3-goaway-admit-ok ((goaway-id i64) (next-stream-id i64)) -> bool
+    (and (fx>= next-stream-id 0) (fx<= next-stream-id (H3-MAX-ID))
+         (fx= (fxand next-stream-id 3) 0)
+         (or (fx= goaway-id -1)
+             (and (fx>= goaway-id 0) (fx<= goaway-id (H3-MAX-ID))
+                  (fx< next-stream-id goaway-id)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. H3_4: Static-Only Non-Huffman QPACK (RIC == 0 && DeltaBase == 0)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Exact Section 7.1 root: static-only QPACK requires Required Insert Count == 0 and Delta Base == 0.
+  (def os-net-h3-qpack-prefix-ok ((ric i64) (delta-base i64)) -> bool
+    (and (fx= ric 0) (fx= delta-base 0)))
+
+  ;; Full QPACK static-only prefix check including sign bit S == 0.
+  (def os-net-h3-qpack-static-ok ((ric i64) (sign-bit i64) (delta-base i64)) -> bool
+    (and (fx= ric 0) (fx= sign-bit 0) (fx= delta-base 0)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. H3_5: SETTINGS Discipline & Frame-Type Admission
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff a 62-bit SETTINGS identifier (hi30, lo32) is a forbidden HTTP/2 setting (0x02..0x05).
+  (def os-net-h3-settings-key-forbidden-p ((hi30 i64) (lo32 i64)) -> bool
+    (and (fx= hi30 0) (fx>= lo32 2) (fx<= lo32 5)))
+
+  ;; True iff a SETTINGS entry is admitted: SETTINGS must be first on control stream (settings-seen == 0),
+  ;; key must not be duplicate (is-dup == 0), limbs valid, and not a forbidden HTTP/2 setting (0x02..0x05).
+  (def os-net-h3-settings-ok ((settings-seen i64) (is-dup i64) (key-hi30 i64) (key-lo32 i64)) -> bool
+    (and (fx= settings-seen 0)
+         (fx= is-dup 0)
+         (os-net-h3-vlq-limbs-ok key-hi30 key-lo32)
+         (not (os-net-h3-settings-key-forbidden-p key-hi30 key-lo32))))
+
+  ;; True iff projected frame-type is a reserved HTTP/2 frame type forbidden in HTTP/3 (2, 6, 8, 9).
+  (def os-net-h3-frame-reserved-acc-p ((ft i64)) -> bool
+    (or (fx= ft 2) (fx= ft 6) (fx= ft 8) (fx= ft 9)))
+
+  ;; True iff projected frame-type is permitted on stream-kind (0 = CONTROL, 1 = REQUEST).
+  ;; Unconditionally rejects reserved HTTP/2 frames (2, 6, 8, 9), PUSH_PROMISE (5), and invalid (-1).
+  (def os-net-h3-frame-allowed-ok ((stream-kind i64) (frame-type i64)) -> bool
+    (cond
+      ((fx= frame-type (H3-VLQ-INVALID)) nil)
+      ((os-net-h3-frame-reserved-acc-p frame-type) nil)
+      ((fx= frame-type (H3-ACC-FRAME-PUSH-PROMISE)) nil)
+      ((fx= stream-kind (H3-ACC-STREAM-CTRL))
+       (or (fx= frame-type (H3-ACC-FRAME-SETTINGS))
+           (fx= frame-type (H3-ACC-FRAME-GOAWAY))
+           (fx= frame-type (H3-ACC-FRAME-CANCEL-PUSH))
+           (fx= frame-type (H3-VLQ-UNKNOWN-SENTINEL))))
+      ((fx= stream-kind (H3-ACC-STREAM-REQ))
+       (or (fx= frame-type (H3-ACC-FRAME-DATA))
+           (fx= frame-type (H3-ACC-FRAME-HEADERS))
+           (fx= frame-type (H3-VLQ-UNKNOWN-SENTINEL))))
+      (t nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. H3_6: K7 Dual-Retirement Credit Hold
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff K7 stream slot & storage credits may be released: BOTH worker and transport must retire.
+  (def os-net-h3-k7-credit-ok ((worker-done i64) (transport-done i64)) -> bool
+    (and (fx= worker-done 1) (fx= transport-done 1))))

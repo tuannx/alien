@@ -1,0 +1,360 @@
+;;; lib/os/consent_ops.aln -- Consent ticket publication/reclamation, expiry reaping,
+;;; resolution, system DECIDE, receipt-burn, atomic lock/quarantine fences and outcome polling.
+;;;
+;;; 100% pure (--caps none --strict-types).
+
+(module os.consent_ops
+  (export
+    os-consent-ticket-publish os-consent-reclaim-tickets os-consent-reap-expired
+    os-consent-resolve os-consent-decide os-consent-receipt-burn os-consent-cancel
+    os-consent-ledger-enter-locking os-consent-ledger-elect-quarantine
+    os-consent-ledger-bump-lock-evidence os-consent-on-display-restart os-consent-on-unlock-flush
+    os-consent-reap-outcomes os-consent-poll)
+
+  (import os.consent_state :as st)
+  (import result :as res)
+  (import os.access :as acc)
+  (import os.ui_access :as ui)
+  (import os.ui_caps :as caps)
+  (import os.input :as inp)
+  (import os.ui_proto_sm :as psm)
+
+  ;; Kernel atomic ticket-publish compare-and-set (Section 7.1, Opus M2: compares fence_gen!).
+  (def os-consent-ticket-publish ((lg st/UiConsentLedger) (ticket-id i64) (child-ref i64)
+                                  (parent-slot i64) (parent-slot-ep i64) (live-desc-digest str)
+                                  (anc-deadline-ms i64) (req-live bool) (live-req-gen i64)
+                                  (owner-live bool) (live-owner-gen i64) (live-egress-epoch i64)
+                                  (page-visible bool) (now-ms i64)) -> (res/Result st/UiConsentLedger str)
+    (let ((sa (st/uiconsentledger-scanout lg)))
+      (cond
+        ((or (st/os-consent-quarantined-p sa) (st/scanoutauthority-framed-ro sa) (st/os-consent-locked-p sa))
+         (res/Err "ERR_STATE: desktop fenced or locked"))
+        ((or (not (ui/os-ui-valid-id-p ticket-id)) (not (ui/os-ui-valid-id-p child-ref))
+             (not (ui/os-ui-valid-ts-p now-ms)))
+         (res/Err "ERR_ARG: invalid ticket-publish parameters"))
+        ((not (has (st/uiconsentledger-tickets lg) ticket-id))
+         (res/Err "ERR_PERM: unknown or retired ticket_id"))
+        (t
+         (let ((tk (get (st/uiconsentledger-tickets lg) ticket-id)))
+           (cond
+             ((and (fx= (st/consentticket-state tk) (st/TICKET-PUBLISHED)) (fx= (st/consentticket-child-ref tk) child-ref))
+              (res/Ok lg))
+             ((not (fx= (st/consentticket-state tk) (st/TICKET-ARMED))) (res/Err "ERR_STATE: ticket is not ARMED"))
+             ((or (not (fx= (st/consentticket-fence-gen tk) (st/scanoutauthority-fence-gen sa)))
+                  (fx>= now-ms (st/consentticket-expires-ms tk))
+                  (not (ui/os-ui-lease-ok now-ms (st/consentticket-child-lease-exp tk)))
+                  (not (ui/os-ui-lease-ok now-ms anc-deadline-ms))
+                  (not req-live) (not owner-live) (not page-visible)
+                  (not (fx= live-req-gen (st/consentticket-req-gen tk)))
+                  (not (fx= live-owner-gen (st/consentticket-owner-gen tk)))
+                  (not (fx= parent-slot (st/consentticket-parent-space-slot tk)))
+                  (not (fx= parent-slot-ep (st/consentticket-parent-slot-epoch tk)))
+                  (not (equal live-desc-digest (st/consentticket-descriptor-digest tk)))
+                  (not (fx= live-egress-epoch (st/consentticket-egress-epoch tk))))
+              (res/Err "ERR_STATE: ticket-publish guard mismatch, fence changed or expired"))
+             (t
+              (let ((tk1 (st/ticket-set-state tk (st/TICKET-PUBLISHED) child-ref)))
+                (res/Ok (st/lg-set lg 1 (put (st/uiconsentledger-tickets lg) ticket-id tk1)))))))))))
+
+  ;; Cancel one ARMED ticket if still ARMED.
+  (def- cancel-ticket-if-armed ((tm (map i64 st/ConsentTicket)) (tid i64)) -> (map i64 st/ConsentTicket)
+    (if (not (has tm tid)) tm
+      (let ((tk (get tm tid)))
+        (if (not (fx= (st/consentticket-state tk) (st/TICKET-ARMED))) tm
+          (put tm tid (st/ticket-set-state tk (st/TICKET-CANCELLED) 0))))))
+
+  ;; Cancel ALL ARMED tickets in map tm (atomic lock/quarantine fence transition; O(n) unordered fold, zero sort).
+  (def- cancel-all-armed-tickets ((tm (map i64 st/ConsentTicket))) -> (map i64 st/ConsentTicket)
+    (if (fx= (len tm) 0) tm
+      (map-fold (lambda ((acc (map i64 st/ConsentTicket)) (tid i64) (tk st/ConsentTicket)) -> (map i64 st/ConsentTicket)
+                  (if (fx= (st/consentticket-state tk) (st/TICKET-ARMED))
+                    (put acc tid (st/ticket-set-state tk (st/TICKET-CANCELLED) 0)) acc))
+                tm tm)))
+
+  ;; Reclaim retired tickets while NEVER deleting the active record's ticket (Opus M-B / Neon #6).
+  (def- reclaim-tickets-loop ((ks (list i64)) (tm (map i64 st/ConsentTicket)) (active-tid i64) (now-ms i64)) -> (map i64 st/ConsentTicket)
+    (if (null ks) tm
+      (let* ((k (car ks)) (tk (get tm k))
+             (ret (and (not (fx= k active-tid))
+                       (or (fx= (st/consentticket-state tk) (st/TICKET-CANCELLED))
+                           (and (fx= (st/consentticket-state tk) (st/TICKET-PUBLISHED))
+                                (fx> (st/consentticket-child-lease-exp tk) 0)
+                                (fx> now-ms (st/consentticket-child-lease-exp tk)))))))
+        (reclaim-tickets-loop (cdr ks) (if ret (del tm k) tm) active-tid now-ms))))
+
+  ;; Public ticket reclamation (preserves active MINTING ticket).
+  (def os-consent-reclaim-tickets ((lg st/UiConsentLedger) (now-ms i64)) -> st/UiConsentLedger
+    (let* ((rec (st/uiconsentledger-active lg))
+           (atid (if (null rec) 0 (st/consentrecord-ticket-id rec))))
+      (st/lg-set lg 1 (reclaim-tickets-loop (map-keys (st/uiconsentledger-tickets lg))
+                                            (st/uiconsentledger-tickets lg) atid now-ms))))
+
+  ;; Enforce active consent deadlines (PENDING/PRESENTED deadline_ms, CONFIRMED owner timeout, MINTING ticket expiry)
+  ;; before reclaiming tickets and expired outcomes (Opus M-B / Codex #11).
+  (def os-consent-reap-expired ((lg st/UiConsentLedger) (now-ms i64)) -> st/UiConsentLedger
+    (let* ((rec (st/uiconsentledger-active lg))
+           (cb (st/uiconsentledger-cooldown-base-ms lg))
+           (lg1 (cond
+                  ((null rec) lg)
+                  ((fx= (st/consentrecord-state rec) (st/LEDGER-MINTING))
+                   (let* ((tid (st/consentrecord-ticket-id rec))
+                          (tm (st/uiconsentledger-tickets lg))
+                          (exp (if (has tm tid) (fx>= now-ms (st/consentticket-expires-ms (get tm tid))) t)))
+                     (if exp (os-consent-cancel lg now-ms cb) lg)))
+                  ((fx= (st/consentrecord-state rec) (st/LEDGER-CONFIRMED))
+                   (let ((odl (st/min2 (st/consentrecord-deadline-ms rec) (st/add-ts (st/consentrecord-confirm-ms rec) (st/UI-CONSENT-OWNER-MS)))))
+                     (if (fx> now-ms odl) (os-consent-cancel lg now-ms cb) lg)))
+                  ((fx> now-ms (st/consentrecord-deadline-ms rec)) (os-consent-cancel lg now-ms cb))
+                  (t lg))))
+      (os-consent-reap-outcomes (os-consent-reclaim-tickets lg1 now-ms) 0 0 now-ms)))
+
+  ;; Resolve a MINTING PHOTO-PICK record (guarded lookup; Opus M-B / Neon #6).
+  (def os-consent-resolve ((lg st/UiConsentLedger) (now-ms i64) (cooldown-base-ms i64))
+      -> (res/Result st/UiResolveOut str)
+    (let ((rec (st/uiconsentledger-active lg)))
+      (cond
+        ((null rec) (res/Err "ERR_STATE: no active consent"))
+        ((not (fx= (st/consentrecord-state rec) (st/LEDGER-MINTING))) (res/Err "ERR_STATE: active consent is not MINTING"))
+        (t
+         (let* ((tid (st/consentrecord-ticket-id rec))
+                (tm1 (cancel-ticket-if-armed (st/uiconsentledger-tickets lg) tid))
+                (has-tk (has tm1 tid))
+                (pub (and has-tk (fx= (st/consentticket-state (get tm1 tid)) (st/TICKET-PUBLISHED))))
+                (out (if pub (st/OUTCOME-GRANTED) (st/OUTCOME-NOT-GRANTED)))
+                (cref (if pub (st/consentticket-child-ref (get tm1 tid)) 0))
+                (defer (st/os-consent-locked-p (st/uiconsentledger-scanout lg)))
+                (lg0 (st/lg-set lg 1 tm1))
+                (lg1 (st/close-active lg0 rec out cref now-ms cooldown-base-ms defer)))
+           (res/Ok (st/make-uiresolveout lg1 out cref (and pub defer))))))))
+
+  ;; DECIDE for INSTALL(8) or SYSTEM-ACTION(16) (Section 7.7, Root 18).
+  ;; Enforces exact bound sys-consumer-dom and presented-content-digest equality (Opus M9/Neon #9/Codex #14).
+  (def os-consent-decide ((lg st/UiConsentLedger) (source-ok bool) (live-action-digest str)
+                          (live-target-ok bool) (live-consumer-dom i64) (live-consumer-epoch i64)
+                          (page-visible bool) (now-ms i64)) -> (res/Result st/UiDecideOut str)
+    (let ((rec (st/uiconsentledger-active lg))
+          (sa (st/uiconsentledger-scanout lg)))
+      (cond
+        ((null rec) (res/Err "ERR_STATE: no active system confirmation"))
+        ((not (fx= (st/consentrecord-req-class rec) (st/REQ-CLASS-SYSTEM)))
+         (res/Err "ERR_STATE: active consent is not a system confirmation"))
+        ((not (fx= (st/consentrecord-state rec) (st/LEDGER-CONFIRMED)))
+         (res/Err "ERR_STATE: system confirmation is not CONFIRMED"))
+        ((st/consentrecord-confirm-used rec) (res/Err "ERR_STATE: confirmation record already consumed"))
+        (t
+         (let* ((args-ok (if (equal live-action-digest (st/consentrecord-sys-action-digest rec)) 1 0))
+                (pres-ok (if (and (fx> (st/consentrecord-confirm-control-version rec) 0)
+                                  (fx> (st/consentrecord-confirm-evidence-id rec) 0)
+                                  (fx> (len (st/consentrecord-presented-content-digest rec)) 0)
+                                  (equal (st/consentrecord-confirm-content-digest rec)
+                                         (st/consentrecord-presented-content-digest rec))) 1 0))
+                (cons-ok (if (and (fx= live-consumer-dom (st/consentrecord-sys-consumer-dom rec))
+                                  (fx= live-consumer-epoch (st/consentrecord-sys-consumer-epoch rec))) 1 0))
+                (tk (st/consentrecord-sys-target-kind rec))
+                (is-vault (or (fx= tk (st/SYSTGT-VAULT-LEASE)) (fx= tk (st/SYSTGT-VAULT-ACTION))))
+                (rdec (st/consentrecord-sys-row-decisions rec))
+                (vault-allow-ok (or (not is-vault)
+                                    (and (fx>= (len rdec) 1) (fx= (at rdec 0) (st/DECISION-ALLOW)))))
+                (ok18 (and (not (st/os-consent-locked-p sa))
+                           vault-allow-ok
+                           (ui/os-ui-sys-decide-ok-core
+                             (st/consentrecord-kind rec) (st/consentrecord-state rec)
+                             (if source-ok 1 0) args-ok pres-ok (if live-target-ok 1 0)
+                             cons-ok now-ms (st/consentrecord-deadline-ms rec)
+                             (if (st/scanoutauthority-framed-ro sa) 1 0) (if page-visible 1 0)
+                             (if (st/os-consent-quarantined-p sa) 1 0)))))
+           (if (not ok18)
+             (let ((lg1 (st/close-active lg rec (st/OUTCOME-NOT-GRANTED) 0 now-ms (st/uiconsentledger-cooldown-base-ms lg) nil)))
+               (res/Ok (st/make-uidecideout lg1 nil)))
+             (let* ((rid (st/uiconsentledger-next-receipt-id lg))
+                    (rexp (st/add-ts now-ms (st/UI-CONSENT-OWNER-MS)))
+                    (rcpt (st/make-uireceipt
+                            rid (st/uiconsentledger-boot-id lg) (st/consentrecord-consent-id rec)
+                            (st/consentrecord-kind rec) (st/consentrecord-sys-issuing-display-epoch rec)
+                            (st/consentrecord-sys-request-id rec) (st/consentrecord-sys-action-digest rec)
+                            (st/consentrecord-sys-row-decisions rec) (st/consentrecord-sys-target-kind rec)
+                            (st/consentrecord-sys-target-a rec) (st/consentrecord-sys-target-b rec)
+                            (st/consentrecord-sys-target-c rec) (st/consentrecord-sys-target-digest rec)
+                            live-consumer-dom live-consumer-epoch rexp nil nil))
+                    (lg0 (st/lg-set (st/lg-set lg 8 (fx+ rid 1)) 3 (put (st/uiconsentledger-receipts lg) rid rcpt)))
+                    (lg1 (st/close-active lg0 rec (st/OUTCOME-GRANTED) rid now-ms (st/uiconsentledger-cooldown-base-ms lg) nil)))
+               (res/Ok (st/make-uidecideout lg1 rcpt)))))))))
+
+  ;; Kernel receipt-burn transition (Section 7.7, P8): also verifies expected-request-id (Codex #14)
+  ;; and gates every live burn through the Lean-verified os.ui_proto_sm/os-ui-psm-burn-allowed kernel.
+  (def os-consent-receipt-burn ((lg st/UiConsentLedger) (receipt-id i64) (expected-request-id i64)
+                                (consumer-dom i64) (consumer-epoch i64) (expected-action-digest str)
+                                (live-tgt-kind i64) (live-tgt-a i64) (live-tgt-b i64) (live-tgt-c i64)
+                                (live-tgt-digest str) (now-ms i64)) -> (res/Result st/UiConsentLedger str)
+    (let ((sa (st/uiconsentledger-scanout lg)))
+      (cond
+        ((or (st/os-consent-quarantined-p sa) (st/scanoutauthority-framed-ro sa) (st/os-consent-locked-p sa))
+         (res/Err "ERR_STATE: desktop fenced or locked"))
+        ((not (has (st/uiconsentledger-receipts lg) receipt-id)) (res/Err "ERR_PERM: unknown receipt_id"))
+        (t
+         (let* ((rcpt (get (st/uiconsentledger-receipts lg) receipt-id))
+                (unused (if (or (st/uireceipt-burned rcpt) (st/uireceipt-revoked rcpt)) 0 1))
+                (tgt-ok (if (and (fx= (st/uireceipt-boot-id rcpt) (st/uiconsentledger-boot-id lg))
+                                 (fx= (st/uireceipt-request-id rcpt) expected-request-id)
+                                 (fx= (st/uireceipt-consumer-dom rcpt) consumer-dom)
+                                 (equal (st/uireceipt-action-digest rcpt) expected-action-digest)
+                                 (fx= (st/uireceipt-target-kind rcpt) live-tgt-kind)
+                                 (fx= (st/uireceipt-target-a rcpt) live-tgt-a)
+                                 (fx= (st/uireceipt-target-b rcpt) live-tgt-b)
+                                 (fx= (st/uireceipt-target-c rcpt) live-tgt-c)
+                                 (equal (st/uireceipt-target-digest rcpt) live-tgt-digest))
+                          1
+                          0))
+                (lock-ok (if (st/os-consent-locked-p sa) 0 1))
+                (framed-ro (if (st/scanoutauthority-framed-ro sa) 1 0))
+                (seq (st/scanoutauthority-seq sa))
+                (psm-ok (psm/os-ui-psm-burn-allowed
+                          unused tgt-ok (st/uireceipt-consumer-epoch rcpt) consumer-epoch
+                          (st/uireceipt-display-epoch rcpt) (st/uiconsentledger-display-epoch lg)
+                          now-ms (st/uireceipt-expires-ms rcpt) lock-ok framed-ro
+                          (st/scanoutauthority-qstate sa) seq seq)))
+           (cond
+             ((st/uireceipt-burned rcpt) (res/Err "ERR_ONESHOT: receipt already burned"))
+             ((st/uireceipt-revoked rcpt) (res/Err "ERR_REVOKED: receipt revoked"))
+             ((or (not (fx= (st/uireceipt-boot-id rcpt) (st/uiconsentledger-boot-id lg)))
+                  (not (fx= (st/uireceipt-display-epoch rcpt) (st/uiconsentledger-display-epoch lg)))
+                  (not (fx= (st/uireceipt-request-id rcpt) expected-request-id))
+                  (not (fx= (st/uireceipt-consumer-dom rcpt) consumer-dom))
+                  (not (fx= (st/uireceipt-consumer-epoch rcpt) consumer-epoch))
+                  (fx> now-ms (st/uireceipt-expires-ms rcpt)))
+              (res/Err "ERR_STALE: receipt epoch, request_id, consumer or deadline mismatch"))
+             ((or (not (equal (st/uireceipt-action-digest rcpt) expected-action-digest))
+                  (not (fx= (st/uireceipt-target-kind rcpt) live-tgt-kind))
+                  (not (fx= (st/uireceipt-target-a rcpt) live-tgt-a))
+                  (not (fx= (st/uireceipt-target-b rcpt) live-tgt-b))
+                  (not (fx= (st/uireceipt-target-c rcpt) live-tgt-c))
+                  (not (equal (st/uireceipt-target-digest rcpt) live-tgt-digest)))
+              (res/Err "ERR_RIGHTS: receipt target or action digest mismatch"))
+             ((not (fx= psm-ok 1))
+              (res/Err "ERR_STATE: receipt-burn rejected by os_ui_proto_sm P8 gate"))
+             (t
+              (let ((r1 (st/receipt-set-flags rcpt t nil)))
+                (res/Ok (st/lg-set lg 3 (put (st/uiconsentledger-receipts lg) receipt-id r1)))))))))))
+
+  ;; Revoke all unburned receipts in map rm.
+  ;; Revoke all unburned receipts in map rm (O(n) unordered fold, zero map-keys sort).
+  (def- revoke-unburned-receipts ((rm (map i64 st/UiReceipt))) -> (map i64 st/UiReceipt)
+    (if (fx= (len rm) 0) rm
+      (map-fold (lambda ((acc (map i64 st/UiReceipt)) (k i64) (r st/UiReceipt)) -> (map i64 st/UiReceipt)
+                  (if (or (st/uireceipt-burned r) (st/uireceipt-revoked r)) acc
+                    (put acc k (st/receipt-set-flags r nil t))))
+                rm rm)))
+
+  ;; Canonical cancellation of the active record (Section 7.1).
+  (def os-consent-cancel ((lg st/UiConsentLedger) (now-ms i64) (cooldown-base-ms i64)) -> st/UiConsentLedger
+    (let ((rec (st/uiconsentledger-active lg)))
+      (cond
+        ((null rec) lg)
+        ((fx= (st/consentrecord-state rec) (st/LEDGER-MINTING))
+         (let ((rr (os-consent-resolve lg now-ms cooldown-base-ms)))
+           (if (res/ok-p rr) (st/uiresolveout-ledger (res/ok-val rr)) lg)))
+        (t (st/close-active lg rec (st/OUTCOME-NOT-GRANTED) 0 now-ms cooldown-base-ms
+                         (st/os-consent-locked-p (st/uiconsentledger-scanout lg)))))))
+
+  ;; Atomic ledger-level LOCKING entry (Opus M2): enters LOCKING, cancels ALL ARMED tickets,
+  ;; revokes ALL unburned receipts and cancels/resolves any active consent in one transition.
+  (def os-consent-ledger-enter-locking ((lg st/UiConsentLedger) (now-ms i64)) -> st/UiConsentLedger
+    (let* ((sa1 (st/os-consent-enter-locking (st/uiconsentledger-scanout lg)))
+           (tm0 (st/uiconsentledger-tickets lg))
+           (rm0 (st/uiconsentledger-receipts lg))
+           (tm1 (cancel-all-armed-tickets tm0))
+           (rm1 (revoke-unburned-receipts rm0))
+           (lg0 (st/lg-upd-fence lg (st/uiconsentledger-display-epoch lg) tm1 rm1 sa1)))
+      (os-consent-cancel lg0 now-ms (st/uiconsentledger-cooldown-base-ms lg))))
+
+  ;; Atomic ledger-level quarantine election (Opus M2): elects quarantine, cancels ALL ARMED tickets,
+  ;; revokes ALL unburned receipts and cancels/resolves any active consent in one transition.
+  (def os-consent-ledger-elect-quarantine ((lg st/UiConsentLedger) (finisher-token i64) (now-ms i64))
+      -> (res/Result st/UiConsentLedger str)
+    (let ((rq (st/os-consent-elect-quarantine (st/uiconsentledger-scanout lg) finisher-token)))
+      (if (res/err-p rq) (res/Err (res/err-err rq))
+        (let* ((tm0 (st/uiconsentledger-tickets lg))
+               (rm0 (st/uiconsentledger-receipts lg))
+               (tm1 (cancel-all-armed-tickets tm0))
+               (rm1 (revoke-unburned-receipts rm0))
+               (lg0 (st/lg-upd-fence lg (st/uiconsentledger-display-epoch lg) tm1 rm1 (res/ok-val rq))))
+          (res/Ok (os-consent-cancel lg0 now-ms (st/uiconsentledger-cooldown-base-ms lg)))))))
+
+  ;; Ledger-level scheduling-gap invalidation (Opus H3 / Neon #6): bumps lock_evidence_gen and cancels
+  ;; any PRESENTED overlay as NOT-GRANTED.
+  (def os-consent-ledger-bump-lock-evidence ((lg st/UiConsentLedger) (now-ms i64)) -> st/UiConsentLedger
+    (let* ((sa1 (st/os-consent-bump-lock-evidence-gen (st/uiconsentledger-scanout lg)))
+           (lg0 (st/lg-set lg 4 sa1))
+           (rec (st/uiconsentledger-active lg0)))
+      (if (and (not (null rec)) (fx= (st/consentrecord-state rec) (st/LEDGER-PRESENTED)))
+        (os-consent-cancel lg0 now-ms (st/uiconsentledger-cooldown-base-ms lg0))
+        lg0)))
+
+  ;; Handle display restart: bumps display_epoch, cancels ARMED tickets, revokes receipts, cancels active record.
+  (def os-consent-on-display-restart ((lg st/UiConsentLedger) (new-display-epoch i64) (new-sa st/ScanoutAuthority)
+                                      (now-ms i64) (cooldown-base-ms i64)) -> st/UiConsentLedger
+    (let* ((tm0 (st/uiconsentledger-tickets lg))
+           (rm0 (st/uiconsentledger-receipts lg))
+           (tm1 (cancel-all-armed-tickets tm0))
+           (rm1 (revoke-unburned-receipts rm0))
+           (lg0 (st/lg-upd-fence lg new-display-epoch tm1 rm1 new-sa)))
+      (os-consent-cancel lg0 now-ms cooldown-base-ms)))
+
+  ;; Release deferred outcomes when session becomes UNLOCKED (O(n) unordered fold, zero map-keys sort).
+  (def- flush-outcomes-map ((om (map str st/UiOutcomeEntry)) (now-ms i64))
+      -> (map str st/UiOutcomeEntry)
+    (map-fold (lambda ((acc (map str st/UiOutcomeEntry)) (k str) (e st/UiOutcomeEntry)) -> (map str st/UiOutcomeEntry)
+                (if (and (st/uioutcomeentry-closed e) (fx= (st/uioutcomeentry-pollable-ms e) 0))
+                  (put acc k (st/make-uioutcomeentry
+                               (st/uioutcomeentry-handle e) (st/uioutcomeentry-consent-id e)
+                               (st/uioutcomeentry-req-dom e) (st/uioutcomeentry-req-gen e)
+                               (st/uioutcomeentry-outcome e) (st/uioutcomeentry-minted-slot e)
+                               (st/uioutcomeentry-space-id e) (st/uioutcomeentry-obj-id e) now-ms t nil))
+                  acc))
+              om om))
+
+  ;; Flush deferred CapDelivered notices and start pollability clocks at unlock.
+  (def os-consent-on-unlock-flush ((lg st/UiConsentLedger) (new-sa st/ScanoutAuthority) (now-ms i64))
+      -> st/UiConsentLedger
+    (let ((om (st/uiconsentledger-outcomes lg)))
+      (st/lg-set (if (fx= (len om) 0) lg (st/lg-set lg 2 (flush-outcomes-map om now-ms)))
+                 4 new-sa)))
+
+  ;; Reap retired outcome entries past 60s TTL or dead endpoint (O(n) unordered fold, zero map-keys sort).
+  (def- reap-outcomes-map ((om (map str st/UiOutcomeEntry)) (dead-dom i64)
+                           (dead-gen i64) (now-ms i64)) -> (map str st/UiOutcomeEntry)
+    (map-fold (lambda ((acc (map str st/UiOutcomeEntry)) (k str) (e st/UiOutcomeEntry)) -> (map str st/UiOutcomeEntry)
+                (let ((ep-dead (and (fx> dead-dom 0) (fx= (st/uioutcomeentry-req-dom e) dead-dom)
+                                    (fx= (st/uioutcomeentry-req-gen e) dead-gen)))
+                      (expired (and (st/uioutcomeentry-closed e) (fx> (st/uioutcomeentry-pollable-ms e) 0)
+                                    (fx>= now-ms (st/add-ts (st/uioutcomeentry-pollable-ms e) (st/UI-OUTCOME-TTL-MS))))))
+                  (if (or ep-dead expired) (del acc k) acc)))
+              om om))
+
+  ;; Public outcome-pool reaper.
+  (def os-consent-reap-outcomes ((lg st/UiConsentLedger) (dead-dom i64) (dead-gen i64) (now-ms i64))
+      -> st/UiConsentLedger
+    (let ((om (st/uiconsentledger-outcomes lg)))
+      (if (fx= (len om) 0) lg
+        (st/lg-set lg 2 (reap-outcomes-map om dead-dom dead-gen now-ms)))))
+
+  ;; Non-destructive ui_consent_poll(handle) (Section 3.5, Appendix C):
+  ;; ERR_PERM for foreign/unknown handle FIRST (whatever state), then ERR_STATE while fenced,
+  ;; then ERR_STATE if retired past 60s TTL, else Ok(UiOutcomeEntry).
+  (def os-consent-poll ((lg st/UiConsentLedger) (req-dom i64) (req-gen i64) (handle i64) (now-ms i64))
+      -> (res/Result st/UiOutcomeEntry str)
+    (let ((sa (st/uiconsentledger-scanout lg))
+          (rk (st/req-hkey req-dom req-gen handle)))
+      (cond
+        ((not (has (st/uiconsentledger-req-handles lg) rk))
+         (res/Err "ERR_PERM: unknown or foreign consent handle"))
+        ((or (st/os-consent-quarantined-p sa) (st/scanoutauthority-framed-ro sa) (st/os-consent-locked-p sa))
+         (res/Err "ERR_STATE: desktop fenced or locked"))
+        ((not (has (st/uiconsentledger-outcomes lg) rk))
+         (res/Err "ERR_STATE: consent outcome retired"))
+        (t
+         (let ((e (get (st/uiconsentledger-outcomes lg) rk)))
+           (if (and (st/uioutcomeentry-closed e) (fx> (st/uioutcomeentry-pollable-ms e) 0)
+                    (fx>= now-ms (st/add-ts (st/uioutcomeentry-pollable-ms e) (st/UI-OUTCOME-TTL-MS))))
+             (res/Err "ERR_STATE: consent outcome expired")
+             (res/Ok e))))))))

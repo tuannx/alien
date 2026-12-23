@@ -1,0 +1,897 @@
+;;; lib/os/hal_gic.aln -- Pure Arm64 GICv3 & Generic Timer control-plane transducers
+;;;
+;;; Model-first pure control-plane transducers (--caps none, zero anonymous lambdas)
+;;; for Arm64 GICv3 Distributor (GICD_*), Redistributor discovery/wake and SGI/PPI configuration
+;;; (GICR_*), CPU interface (ICC_*) validation and interrupt classification/storm accounting,
+;;; host-side lock-free SPI quarantine stop (GICD_ICENABLER), and Arm64 Generic Timer policy.
+;;; Imports result, os.hal_core and os.hal_types only.
+;;; Specification: docs/ALIEN-OS-HW-HAL-DESIGN.md (Sections 3.3, 7.1, 7.2, 7.6, 7.7, A.1).
+
+(module os.hal_gic
+  (export
+    ;; Windows, register offsets, bits and register table (Section 7.1)
+    GIC-WIN-DIST GIC-WIN-REDIST
+    GICD-CTLR GICD-TYPER GICD-IIDR GICD-IGROUPR GICD-ISENABLER GICD-ICENABLER
+    GICD-ISPENDR GICD-ICPENDR GICD-ISACTIVER GICD-ICACTIVER GICD-IPRIORITYR GICD-ICFGR GICD-IROUTER
+    GICD-CTLR-ENABLE-GRP1NS GICD-CTLR-ARE-NS GICD-CTLR-GRP-MASK GICD-CTLR-RWP
+    GICR-CTLR GICR-IIDR GICR-TYPER GICR-WAKER GICR-SGI-BASE-OFF
+    GICR-IGROUPR0 GICR-ISENABLER0 GICR-ICENABLER0 GICR-ISPENDR0 GICR-ICPENDR0
+    GICR-ISACTIVER0 GICR-ICACTIVER0 GICR-IPRIORITYR GICR-ICFGR0 GICR-ICFGR1
+    GICR-CTLR-RWP GICR-TYPER-VLPIS GICR-TYPER-LAST GICR-WAKER-PROC-SLEEP GICR-WAKER-CHILDREN-ASLEEP
+    GICR-STRIDE-128K GICR-STRIDE-256K
+    GIC-TRIG-LEVEL GIC-TRIG-EDGE
+    GIC-INTID-SGI-MAX GIC-INTID-PPI-MIN GIC-INTID-PPI-MAX GIC-INTID-SPI-MIN GIC-INTID-SPI-MAX
+    GIC-INTID-SPECIAL-MIN GIC-INTID-SPECIAL-MAX GIC-INTID-SPURIOUS
+    ICC-SRE-SRE ICC-PMR-DEFAULT ICC-BPR1-DEFAULT ICC-CTLR-EOIMODE-0 ICC-IGRPEN1-ENABLE
+    IRQ-CLS-SGI IRQ-CLS-PPI IRQ-CLS-SPI IRQ-CLS-SPECIAL IRQ-CLS-INVALID
+    GicRegDesc make-gicregdesc gicregdesc-p gicregdesc-name gicregdesc-win gicregdesc-off
+    gicregdesc-width gicregdesc-attrs gicregdesc-readback gic-reg-table
+    ;; Pure GICv3 helpers
+    gic-max-spi-from-typer gic-spi-valid-p gic-trig-valid-p gic-aff-pack gic-mpidr-aff
+    gic-irouter-lo gic-irouter-hi gic-ipriorityr-word-update gic-icfgr-word-update
+    gic-spi-mask-ops gic-spi-unmask-ops gic-quarantine-stop-spis
+    gic-stop-spis-begin gicd-spi-disable-begin gic-stop-spis-step
+    ;; Distributor init and SPI config transducers
+    gicd-init-begin gicd-init-step
+    gicd-spi-cfg-begin gicd-spi-cfg-step
+    ;; Redistributor discovery/wake and SGI/PPI config transducers
+    gicr-find-wake-begin gicr-find-wake-begin-at gicr-find-wake-step
+    gicr-sgi-ppi-cfg-begin gicr-sgi-ppi-cfg-step
+    ;; CPU interface and interrupt classification / storm accounting
+    GicCpuCfg make-giccpucfg giccpucfg-p giccpucfg-sre giccpucfg-pmr giccpucfg-bpr1
+    giccpucfg-eoimode giccpucfg-igrpen1 gic-cpu-init-cfg gic-cpu-cfg-valid-p
+    GicStormState make-gicstormstate gicstormstate-p gicstormstate-window-ms gicstormstate-count
+    gicstormstate-limit gicstormstate-tripped gic-storm-init
+    GicAckResult make-gicackresult gicackresult-p gicackresult-intid gicackresult-cls
+    gicackresult-should-eoi gicackresult-is-device gicackresult-mask-ops gicackresult-quarantine
+    gic-classify-iar gic-ack-spi
+    ;; Arm64 Generic Timer policy & ClockSource
+    ARM-TIMER-PPI ARM-TIMER-INTID CNTV-CTL-ENABLE CNTV-CTL-IMASK CNTV-CTL-ISTATUS
+    gic-timer-freq gic-timer-deadline gic-timer-ctl-arm gic-timer-ctl-mask
+    gic-timer-ctl-disable gic-timer-istatus-p gic-timer-clocksource)
+
+  (import result :as res)
+  (import os.hal_core :as hc)
+  (import os.hal_types :as ht)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. GICv3 register constants and register table (Section 7.1, 7.6)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Register window index for the GICv3 Distributor (GICD_*).
+  (def GIC-WIN-DIST () -> i64 0)
+  ;; Register window index for the GICv3 Redistributor region (GICR_*).
+  (def GIC-WIN-REDIST () -> i64 1)
+
+  ;; Distributor Control Register offset.
+  (def GICD-CTLR () -> i64 0)
+  ;; Interrupt Controller Type Register offset.
+  (def GICD-TYPER () -> i64 4)
+  ;; Distributor Implementer Identification Register offset.
+  (def GICD-IIDR () -> i64 8)
+  ;; Interrupt Group Registers base offset (0x0080).
+  (def GICD-IGROUPR () -> i64 128)
+  ;; Interrupt Set-Enable Registers base offset (0x0100).
+  (def GICD-ISENABLER () -> i64 256)
+  ;; Interrupt Clear-Enable Registers base offset (0x0180).
+  (def GICD-ICENABLER () -> i64 384)
+  ;; Interrupt Set-Pending Registers base offset (0x0200).
+  (def GICD-ISPENDR () -> i64 512)
+  ;; Interrupt Clear-Pending Registers base offset (0x0280).
+  (def GICD-ICPENDR () -> i64 640)
+  ;; Interrupt Set-Active Registers base offset (0x0300).
+  (def GICD-ISACTIVER () -> i64 768)
+  ;; Interrupt Clear-Active Registers base offset (0x0380).
+  (def GICD-ICACTIVER () -> i64 896)
+  ;; Interrupt Priority Registers base offset (0x0400).
+  (def GICD-IPRIORITYR () -> i64 1024)
+  ;; Interrupt Configuration Registers base offset (0x0C00).
+  (def GICD-ICFGR () -> i64 3072)
+  ;; Interrupt Routing Registers base offset (0x6000; SPI n at 0x6000 + 8*n).
+  (def GICD-IROUTER () -> i64 24576)
+
+  ;; GICD_CTLR bit 1: Enable Non-secure Group 1 interrupts.
+  (def GICD-CTLR-ENABLE-GRP1NS () -> i64 2)
+  ;; GICD_CTLR bit 4: Affinity Routing Enable, Non-secure state.
+  (def GICD-CTLR-ARE-NS () -> i64 16)
+  ;; GICD_CTLR bits [2:0]: group enable bits cleared during distributor init.
+  (def GICD-CTLR-GRP-MASK () -> i64 7)
+  ;; GICD_CTLR bit 31: Register Write Pending (0x80000000).
+  (def GICD-CTLR-RWP () -> i64 2147483648)
+
+  ;; Redistributor Control Register offset in RD_base.
+  (def GICR-CTLR () -> i64 0)
+  ;; Redistributor Implementer Identification Register offset in RD_base.
+  (def GICR-IIDR () -> i64 4)
+  ;; Redistributor Type Register offset in RD_base (64-bit).
+  (def GICR-TYPER () -> i64 8)
+  ;; Redistributor Wake Register offset in RD_base (0x0014).
+  (def GICR-WAKER () -> i64 20)
+  ;; Offset of the SGI_base frame relative to a redistributor's RD_base (64 KiB).
+  (def GICR-SGI-BASE-OFF () -> i64 65536)
+  ;; SGI/PPI Group Register 0 offset relative to SGI_base (0x0080).
+  (def GICR-IGROUPR0 () -> i64 128)
+  ;; SGI/PPI Set-Enable Register 0 offset relative to SGI_base (0x0100).
+  (def GICR-ISENABLER0 () -> i64 256)
+  ;; SGI/PPI Clear-Enable Register 0 offset relative to SGI_base (0x0180).
+  (def GICR-ICENABLER0 () -> i64 384)
+  ;; SGI/PPI Set-Pending Register 0 offset relative to SGI_base (0x0200).
+  (def GICR-ISPENDR0 () -> i64 512)
+  ;; SGI/PPI Clear-Pending Register 0 offset relative to SGI_base (0x0280).
+  (def GICR-ICPENDR0 () -> i64 640)
+  ;; SGI/PPI Set-Active Register 0 offset relative to SGI_base (0x0300).
+  (def GICR-ISACTIVER0 () -> i64 768)
+  ;; SGI/PPI Clear-Active Register 0 offset relative to SGI_base (0x0380).
+  (def GICR-ICACTIVER0 () -> i64 896)
+  ;; SGI/PPI Priority Registers base offset relative to SGI_base (0x0400).
+  (def GICR-IPRIORITYR () -> i64 1024)
+  ;; SGI Configuration Register 0 offset relative to SGI_base (0x0C00).
+  (def GICR-ICFGR0 () -> i64 3072)
+  ;; PPI Configuration Register 1 offset relative to SGI_base (0x0C04).
+  (def GICR-ICFGR1 () -> i64 3076)
+
+  ;; GICR_CTLR bit 3: Register Write Pending.
+  (def GICR-CTLR-RWP () -> i64 8)
+  ;; GICR_TYPER bit 1: Virtual LPIs supported (selects 256 KiB stride when firmware omits stride).
+  (def GICR-TYPER-VLPIS () -> i64 2)
+  ;; GICR_TYPER bit 4: Last redistributor in this series.
+  (def GICR-TYPER-LAST () -> i64 16)
+  ;; GICR_WAKER bit 1: ProcessorSleep.
+  (def GICR-WAKER-PROC-SLEEP () -> i64 2)
+  ;; GICR_WAKER bit 2: ChildrenAsleep.
+  (def GICR-WAKER-CHILDREN-ASLEEP () -> i64 4)
+  ;; Standard GICv3 redistributor frame stride (128 KiB).
+  (def GICR-STRIDE-128K () -> i64 131072)
+  ;; GICv4/VLPIS redistributor frame stride (256 KiB).
+  (def GICR-STRIDE-256K () -> i64 262144)
+
+  ;; Legal 2-bit ICFGR trigger encoding: level-sensitive (0b00).
+  (def GIC-TRIG-LEVEL () -> i64 0)
+  ;; Legal 2-bit ICFGR trigger encoding: edge-triggered (0b10).
+  (def GIC-TRIG-EDGE () -> i64 2)
+
+  ;; Highest SGI INTID (0..15).
+  (def GIC-INTID-SGI-MAX () -> i64 15)
+  ;; Lowest PPI INTID (16..31).
+  (def GIC-INTID-PPI-MIN () -> i64 16)
+  ;; Highest PPI INTID.
+  (def GIC-INTID-PPI-MAX () -> i64 31)
+  ;; Lowest SPI INTID (32..1019).
+  (def GIC-INTID-SPI-MIN () -> i64 32)
+  ;; Architectural maximum SPI INTID.
+  (def GIC-INTID-SPI-MAX () -> i64 1019)
+  ;; Lowest special/spurious INTID (1020..1023, never device interrupts and never EOIed).
+  (def GIC-INTID-SPECIAL-MIN () -> i64 1020)
+  ;; Highest special/spurious INTID.
+  (def GIC-INTID-SPECIAL-MAX () -> i64 1023)
+  ;; Spurious interrupt INTID.
+  (def GIC-INTID-SPURIOUS () -> i64 1023)
+
+  ;; ICC_SRE_EL1.SRE enable value.
+  (def ICC-SRE-SRE () -> i64 1)
+  ;; ICC_PMR_EL1 default priority mask (0xF0).
+  (def ICC-PMR-DEFAULT () -> i64 240)
+  ;; ICC_BPR1_EL1 default binary point (0).
+  (def ICC-BPR1-DEFAULT () -> i64 0)
+  ;; ICC_CTLR_EL1.EOImode = 0 (EOIR drops priority and deactivates).
+  (def ICC-CTLR-EOIMODE-0 () -> i64 0)
+  ;; ICC_IGRPEN1_EL1 enable value (1).
+  (def ICC-IGRPEN1-ENABLE () -> i64 1)
+
+  ;; Interrupt class codes returned by gic-classify-iar.
+  (def IRQ-CLS-SGI () -> i64 1)
+  ;; Interrupt class: Private Peripheral Interrupt (16..31).
+  (def IRQ-CLS-PPI () -> i64 2)
+  ;; Interrupt class: Shared Peripheral Interrupt (32..max_spi).
+  (def IRQ-CLS-SPI () -> i64 3)
+  ;; Interrupt class: Special/spurious INTID (1020..1023).
+  (def IRQ-CLS-SPECIAL () -> i64 4)
+  ;; Interrupt class: Invalid or unimplemented INTID.
+  (def IRQ-CLS-INVALID () -> i64 5)
+
+  ;; Descriptor of one GICv3 MMIO register per the Section 7.1 MMIO contract.
+  (struct GicRegDesc (name str) (win i64) (off i64) (width i64) (attrs str) (readback bool))
+
+  ;; Frozen GICv3 register table documenting window, offset, width, attributes and readback rules.
+  (def gic-reg-table () -> (vec GicRegDesc)
+    (vec
+      (make-gicregdesc "GICD_CTLR" 0 0 4 "RW" t)
+      (make-gicregdesc "GICD_TYPER" 0 4 4 "RO" nil)
+      (make-gicregdesc "GICD_IIDR" 0 8 4 "RO" nil)
+      (make-gicregdesc "GICD_IGROUPR" 0 128 4 "RW" t)
+      (make-gicregdesc "GICD_ISENABLER" 0 256 4 "W1S" t)
+      (make-gicregdesc "GICD_ICENABLER" 0 384 4 "W1C" t)
+      (make-gicregdesc "GICD_ISPENDR" 0 512 4 "W1S" nil)
+      (make-gicregdesc "GICD_ICPENDR" 0 640 4 "W1C" t)
+      (make-gicregdesc "GICD_ISACTIVER" 0 768 4 "W1S" nil)
+      (make-gicregdesc "GICD_ICACTIVER" 0 896 4 "W1C" t)
+      (make-gicregdesc "GICD_IPRIORITYR" 0 1024 4 "RW-BYTE" t)
+      (make-gicregdesc "GICD_ICFGR" 0 3072 4 "RW" t)
+      (make-gicregdesc "GICD_IROUTER" 0 24576 8 "RW" t)
+      (make-gicregdesc "GICR_CTLR" 1 0 4 "RW" t)
+      (make-gicregdesc "GICR_IIDR" 1 4 4 "RO" nil)
+      (make-gicregdesc "GICR_TYPER" 1 8 8 "RO" nil)
+      (make-gicregdesc "GICR_WAKER" 1 20 4 "RW" t)
+      (make-gicregdesc "GICR_IGROUPR0" 1 65664 4 "RW" t)
+      (make-gicregdesc "GICR_ISENABLER0" 1 65792 4 "W1S" t)
+      (make-gicregdesc "GICR_ICENABLER0" 1 65920 4 "W1C" t)
+      (make-gicregdesc "GICR_IPRIORITYR" 1 66560 4 "RW-BYTE" t)
+      (make-gicregdesc "GICR_ICFGR0" 1 68608 4 "RO" nil)
+      (make-gicregdesc "GICR_ICFGR1" 1 68612 4 "RW" t)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Pure GICv3 bitfield, affinity and SPI mask helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff x is inside [lo, hi].
+  (def- inr ((x i64) (lo i64) (hi i64)) -> bool
+    (and (fx>= x lo) (fx<= x hi)))
+
+  ;; Compute maximum implemented SPI INTID from GICD_TYPER: min(1019, 32 * (ITLinesNumber + 1) - 1).
+  ;; Returns 31 when ITLinesNumber == 0 (no SPIs implemented).
+  (def gic-max-spi-from-typer ((typer i64)) -> i64
+    (let* ((it-lines (fxand typer 31))
+           (raw (fx- (fx* 32 (fx+ it-lines 1)) 1)))
+      (if (fx> raw 1019) 1019 raw)))
+
+  ;; True iff intid is a valid implemented SPI (32 <= intid <= max-spi <= 1019).
+  (def gic-spi-valid-p ((intid i64) (max-spi i64)) -> bool
+    (and (inr max-spi 32 1019) (inr intid 32 max-spi)))
+
+  ;; True iff trig is a legal GICv3 ICFGR 2-bit trigger encoding (0 level or 2 edge).
+  (def gic-trig-valid-p ((trig i64)) -> bool
+    (or (fx= trig 0) (fx= trig 2)))
+
+  ;; Pack four 8-bit affinity fields into GICR_TYPER[63:32] layout: Aff3<<24 | Aff2<<16 | Aff1<<8 | Aff0.
+  (def gic-aff-pack ((aff3 i64) (aff2 i64) (aff1 i64) (aff0 i64)) -> i64
+    (fxor (fxshl (fxand aff3 255) 24)
+          (fxor (fxshl (fxand aff2 255) 16)
+                (fxor (fxshl (fxand aff1 255) 8) (fxand aff0 255)))))
+
+  ;; Extract packed GICR_TYPER[63:32] affinity from 64-bit MPIDR_EL1 halves (lo, hi).
+  (def gic-mpidr-aff ((mpidr-lo i64) (mpidr-hi i64)) -> i64
+    (gic-aff-pack (fxand mpidr-hi 255) (fxand (fxshr mpidr-lo 16) 255)
+                  (fxand (fxshr mpidr-lo 8) 255) (fxand mpidr-lo 255)))
+
+  ;; Build low 32-bit half of GICD_IROUTER (IRM = 0, Aff2<<16 | Aff1<<8 | Aff0).
+  (def gic-irouter-lo ((aff2 i64) (aff1 i64) (aff0 i64)) -> i64
+    (fxor (fxshl (fxand aff2 255) 16) (fxor (fxshl (fxand aff1 255) 8) (fxand aff0 255))))
+
+  ;; Build high 32-bit half of GICD_IROUTER (Aff3 in bits [7:0]).
+  (def gic-irouter-hi ((aff3 i64)) -> i64 (fxand aff3 255))
+
+  ;; Update only the target INTID's byte lane inside a 32-bit IPRIORITYR word (caller holds IrqChipLock).
+  (def gic-ipriorityr-word-update ((old-word i64) (intid i64) (prio i64)) -> i64
+    (let* ((shift (fx* (fxand intid 3) 8))
+           (cleared (fxand old-word (fxxor 4294967295 (fxshl 255 shift)))))
+      (fxor cleared (fxshl (fxand prio 255) shift))))
+
+  ;; Update only the target INTID's 2-bit field inside a 32-bit ICFGR word (caller holds IrqChipLock).
+  (def gic-icfgr-word-update ((old-word i64) (intid i64) (trig i64)) -> i64
+    (let* ((shift (fx* (fxand intid 15) 2))
+           (cleared (fxand old-word (fxxor 4294967295 (fxshl 3 shift)))))
+      (fxor cleared (fxshl (fxand trig 3) shift))))
+
+  ;; Return DevErrIndeterminate (tag 3) once hardware mutation started (ph >= mut-ph), else DevErrClean (tag 1).
+  (def- phase-err ((ph i64) (mut-ph i64) (tok str) (diag i64)) -> ht/DevOutcome
+    (hc/hal-err (if (fx>= ph mut-ph) 3 1) tok diag))
+
+  ;; Shared handler for EvTimeout, EvFault and unexpected events with side-effect-aware outcome tag.
+  (def- gic-err-event ((st ht/DrvState) (ph i64) (mut-ph i64) (ev ht/DevEvent)) -> ht/DrvStep
+    (match ev
+      ((ht/EvTimeout k) (ht/drv-finish st (if (fx= ph 0) (hc/hal-err 1 "ERR_STATE" 0) (phase-err ph mut-ph "ERR_DEV_TIMEOUT" k))))
+      ((ht/EvFault c) (ht/drv-finish st (if (fx= ph 0) (hc/hal-err 1 "ERR_STATE" 0) (phase-err ph mut-ph "ERR_DEV_FAULT" c))))
+      (_ (ht/drv-finish st (phase-err ph mut-ph "ERR_STATE" 0)))))
+
+  ;; Shared helper emitting GICD_ICENABLER or GICD_ISENABLER write + readback + full fence for one SPI.
+  (def- spi-en-ops ((intid i64) (max-spi i64) (base i64) (rd-id i64)) -> (res/Result (list ht/BusOp) str)
+    (if (not (gic-spi-valid-p intid max-spi))
+      (res/Err "ERR_ARG")
+      (let ((off (fx+ base (fx* 4 (fxshr intid 5)))) (bit (fxshl 1 (fxand intid 31))))
+        (res/Ok (list (ht/MmioWr (GIC-WIN-DIST) off 4 bit 0)
+                      (ht/MmioRd (GIC-WIN-DIST) off 4 rd-id) (ht/Fence (ht/FENCE-FULL)))))))
+
+  ;; Lock-free host-side GICD_ICENABLER write sequence (confirm RWP == 0 via gicd-spi-disable-begin before EOI).
+  (def gic-spi-mask-ops ((intid i64) (max-spi i64)) -> (res/Result (list ht/BusOp) str)
+    (spi-en-ops intid max-spi (GICD-ICENABLER) 100))
+
+  ;; Emit GICD_ISENABLER write + readback + full fence to unmask one SPI (e.g. after level-triggered ack).
+  (def gic-spi-unmask-ops ((intid i64) (max-spi i64)) -> (res/Result (list ht/BusOp) str)
+    (spi-en-ops intid max-spi (GICD-ISENABLER) 101))
+
+  ;; Accumulate lock-free GICD_ICENABLER mask ops for a list of SPIs during Section 7.7 quarantine in O(n).
+  (def- stop-spis-loop ((spis (list i64)) (max-spi i64) (acc (list ht/BusOp))) -> (res/Result (list ht/BusOp) str)
+    (if (null spis)
+      (res/Ok (reverse (cons (ht/Fence (ht/FENCE-FULL)) acc)))
+      (let ((id (car spis)))
+        (if (not (gic-spi-valid-p id max-spi))
+          (res/Err "ERR_ARG")
+          (let* ((reg-off (fx+ (GICD-ICENABLER) (fx* 4 (fxshr id 5))))
+                 (bit (fxshl 1 (fxand id 31))))
+            (stop-spis-loop (cdr spis) max-spi
+              (cons (ht/MmioRd (GIC-WIN-DIST) reg-off 4 102)
+                    (cons (ht/MmioWr (GIC-WIN-DIST) reg-off 4 bit 0) acc))))))))
+
+  ;; Lock-free host-side GICD_ICENABLER write sequence for Section 7.7 quarantine.
+  ;; Stop is NOT complete until GICD_CTLR.RWP == 0 is confirmed via gic-stop-spis-begin/gic-stop-spis-step.
+  (def gic-quarantine-stop-spis ((spis (list i64)) (max-spi i64)) -> (res/Result (list ht/BusOp) str)
+    (if (null spis) (res/Err "ERR_ARG") (stop-spis-loop spis max-spi nil)))
+
+  ;; Fill pre-allocated !vec [max-spi, max-polls, 0, spi0, ...] in O(n) for gic-stop-spis-begin.
+  (def- fill-spis-vec ((spis (list i64)) (idx i64) (acc (!vec i64))) -> (vec i64)
+    (if (null spis) acc (fill-spis-vec (cdr spis) (fx+ idx 1) (put acc idx (car spis)))))
+
+  ;; Build start state for RWP-confirmed SPI disable/quarantine stop (writes GICD_ICENABLER, fences, polls RWP).
+  ;; DrvState.words = [max-spi, max-polls, polls, spi0, ...].
+  (def gic-stop-spis-begin ((spis (list i64)) (max-spi i64) (max-polls i64)) -> ht/DrvState
+    (let* ((n (length spis))
+           ((v0 (!vec i64)) (vec-make (fx+ 3 n) 0))
+           ((v1 (!vec i64)) (put (put v0 0 max-spi) 1 max-polls)))
+      (ht/make-drvstate 0 (fill-spis-vec spis 3 v1) "")))
+
+  ;; Build start state for RWP-confirmed single-SPI disable (must complete before EOI on level-triggered SPIs).
+  (def gicd-spi-disable-begin ((intid i64) (max-spi i64) (max-polls i64)) -> ht/DrvState
+    (gic-stop-spis-begin (list intid) max-spi max-polls))
+
+  ;; Validate SPI list in ws[idx..] and emit GICD_ICENABLER writes + FENCE-FULL + GICD_CTLR RWP read in O(n).
+  (def- stop-spis-emit ((ws (vec i64)) (idx i64) (max-spi i64) (acc (list ht/BusOp))) -> (res/Result (list ht/BusOp) str)
+    (if (fx>= idx (len ws))
+      (res/Ok (reverse (cons (ht/MmioRd (GIC-WIN-DIST) (GICD-CTLR) 4 40) (cons (ht/Fence (ht/FENCE-FULL)) acc))))
+      (let ((id (at ws idx)))
+        (if (not (gic-spi-valid-p id max-spi))
+          (res/Err "ERR_ARG")
+          (let ((off (fx+ (GICD-ICENABLER) (fx* 4 (fxshr id 5))))
+                (bit (fxshl 1 (fxand id 31))))
+            (stop-spis-emit ws (fx+ idx 1) max-spi
+              (cons (ht/MmioWr (GIC-WIN-DIST) off 4 bit 0) acc)))))))
+
+  ;; Total transducer step for RWP- and enable-readback-confirmed SPI disable/quarantine stop.
+  (def gic-stop-spis-step ((st ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
+    (let ((ph (ht/drvstate-phase st)) (ws (ht/drvstate-words st)))
+      (if (fx< (len ws) 4)
+        (ht/drv-finish st (phase-err ph 1 "ERR_STATE" 0))
+        (match ev
+          ((ht/EvStart)
+           (cond
+             ((not (fx= ph 0)) (ht/drv-finish st (phase-err ph 1 "ERR_STATE" 0)))
+             ((or (not (inr (at ws 0) 32 1019)) (not (inr (at ws 1) 1 100000)))
+              (ht/drv-finish st (hc/hal-err 1 "ERR_ARG" 0)))
+             (t (match (stop-spis-emit ws 3 (at ws 0) nil)
+                  ((res/Ok ops) (ht/drv-continue (ht/make-drvstate 1 (put ws 2 0) "") ops))
+                  ((res/Err e) (ht/drv-finish st (hc/hal-err 1 e 0)))))))
+          ((ht/EvRead rd-id lo _hi)
+            (cond
+              ((and (fx= ph 1) (fx= rd-id 40) (inr (at ws 0) 32 1019) (inr (at ws 1) 1 100000) (inr (at ws 2) 0 (at ws 1)))
+               (cond
+                 ((fx= (fxand lo (GICD-CTLR-RWP)) 0)
+                  (let ((id0 (at ws 3)))
+                    (if (not (gic-spi-valid-p id0 (at ws 0))) (ht/drv-finish st (hc/hal-err 3 "ERR_STATE" id0))
+                      (ht/drv-continue (ht/make-drvstate 2 (put ws 2 3) "")
+                        (list (ht/MmioRd (GIC-WIN-DIST) (fx+ (GICD-ISENABLER) (fx* 4 (fxshr id0 5))) 4 41))))))
+                 ((fx>= (at ws 2) (at ws 1)) (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_TIMEOUT" 1)))
+                 (t (ht/drv-continue (ht/make-drvstate 1 (put ws 2 (fx+ (at ws 2) 1)) "")
+                      (list (ht/DelayUs 1) (ht/MmioRd (GIC-WIN-DIST) (GICD-CTLR) 4 40))))))
+              ((and (fx= ph 2) (fx= rd-id 41) (inr (at ws 0) 32 1019) (inr (at ws 2) 3 (fx- (len ws) 1)))
+               (let* ((idx (at ws 2)) (id (at ws idx)) (bit (fxshl 1 (fxand id 31))))
+                 (cond
+                   ((not (gic-spi-valid-p id (at ws 0))) (ht/drv-finish st (hc/hal-err 3 "ERR_STATE" id)))
+                   ((not (fx= (fxand lo bit) 0)) (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_FAULT" id)))
+                   ((fx>= (fx+ idx 1) (len ws)) (ht/drv-finish st (hc/hal-ok (ht/DvInt (fx- (len ws) 3)) 0)))
+                   (t (let ((nid (at ws (fx+ idx 1))))
+                        (if (not (gic-spi-valid-p nid (at ws 0))) (ht/drv-finish st (hc/hal-err 3 "ERR_STATE" nid))
+                          (ht/drv-continue (ht/make-drvstate 2 (put ws 2 (fx+ idx 1)) "")
+                            (list (ht/MmioRd (GIC-WIN-DIST) (fx+ (GICD-ISENABLER) (fx* 4 (fxshr nid 5))) 4 41)))))))))
+              (t (ht/drv-finish st (phase-err ph 1 "ERR_STATE" rd-id)))))
+          (_ (gic-err-event st ph 1 ev))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. GICv3 Distributor init transducer (Section 7.6)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build start state for GICv3 Distributor initialization with bounded RWP polling (max-polls >= 1).
+  ;; DrvState.words = [max-polls, max-spi, poll-count].
+  (def gicd-init-begin ((max-polls i64)) -> ht/DrvState
+    (ht/make-drvstate 0 (vec max-polls 0 0) ""))
+
+  ;; Poll GICD_CTLR.RWP with readback; returns continue step or DevErrIndeterminate ERR_DEV_TIMEOUT.
+  (def- gicd-rwp-retry ((st ht/DrvState) (phase i64) (max-polls i64) (max-spi i64) (polls i64)
+                        (rd-id i64) (stage i64)) -> ht/DrvStep
+    (if (fx>= polls max-polls)
+      (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_TIMEOUT" stage))
+      (ht/drv-continue (ht/make-drvstate phase (vec max-polls max-spi (fx+ polls 1)) "")
+        (list (ht/DelayUs 1) (ht/MmioRd (GIC-WIN-DIST) (GICD-CTLR) 4 rd-id)))))
+
+  ;; Handle one EvRead in GICv3 Distributor init: read TYPER, clear enables -> RWP, set ARE_NS -> RWP,
+  ;; set EnableGrp1NS -> RWP, then verify readback.
+  (def- gicd-init-read ((st ht/DrvState) (ph i64) (rd-id i64) (lo i64)) -> ht/DrvStep
+    (let* ((ws (ht/drvstate-words st)) (max-polls (at ws 0)) (max-spi (at ws 1)) (polls (at ws 2))
+           (clr-mask (fxxor 4294967295 (GICD-CTLR-GRP-MASK)))
+           (rwp-busy (not (fx= (fxand lo (GICD-CTLR-RWP)) 0))))
+      (cond
+        ((and (fx= ph 1) (fx= rd-id 1))
+         (ht/drv-continue (ht/make-drvstate 2 (vec max-polls (gic-max-spi-from-typer lo) 0) "")
+           (list (ht/MmioRd (GIC-WIN-DIST) (GICD-CTLR) 4 2))))
+        ((and (fx= ph 2) (fx= rd-id 2))
+         (ht/drv-continue (ht/make-drvstate 3 (vec max-polls max-spi 0) "")
+           (list (ht/MmioWr (GIC-WIN-DIST) (GICD-CTLR) 4 (fxand lo clr-mask) 0)
+                 (ht/Fence (ht/FENCE-FULL)) (ht/MmioRd (GIC-WIN-DIST) (GICD-CTLR) 4 3))))
+        ((and (fx= ph 3) (fx= rd-id 3))
+         (cond
+           (rwp-busy (gicd-rwp-retry st 3 max-polls max-spi polls 3 1))
+           ((not (fx= (fxand lo (GICD-CTLR-GRP-MASK)) 0))
+            (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_FAULT" lo)))
+           (t (ht/drv-continue (ht/make-drvstate 4 (vec max-polls max-spi 0) "")
+                (list (ht/MmioWr (GIC-WIN-DIST) (GICD-CTLR) 4 (fxor lo (GICD-CTLR-ARE-NS)) 0)
+                      (ht/Fence (ht/FENCE-FULL)) (ht/MmioRd (GIC-WIN-DIST) (GICD-CTLR) 4 4))))))
+        ((and (fx= ph 4) (fx= rd-id 4))
+         (cond
+           (rwp-busy (gicd-rwp-retry st 4 max-polls max-spi polls 4 2))
+           ((or (not (fx= (fxand lo (GICD-CTLR-ARE-NS)) (GICD-CTLR-ARE-NS)))
+                (not (fx= (fxand lo (GICD-CTLR-GRP-MASK)) 0)))
+            (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_FAULT" lo)))
+           (t (ht/drv-continue (ht/make-drvstate 5 (vec max-polls max-spi 0) "")
+                (list (ht/MmioWr (GIC-WIN-DIST) (GICD-CTLR) 4 (fxor lo (GICD-CTLR-ENABLE-GRP1NS)) 0)
+                      (ht/Fence (ht/FENCE-FULL)) (ht/MmioRd (GIC-WIN-DIST) (GICD-CTLR) 4 5))))))
+        ((and (fx= ph 5) (fx= rd-id 5))
+         (if rwp-busy (gicd-rwp-retry st 5 max-polls max-spi polls 5 3)
+           (let ((want (fxor (GICD-CTLR-ARE-NS) (GICD-CTLR-ENABLE-GRP1NS))))
+             (if (fx= (fxand lo want) want)
+               (ht/drv-finish st (hc/hal-ok (ht/DvInt max-spi) 0))
+               (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_FAULT" lo))))))
+        (t (ht/drv-finish st (phase-err ph 3 "ERR_STATE" rd-id))))))
+
+  ;; Total transducer step for GICv3 Distributor initialization.
+  (def gicd-init-step ((st ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
+    (let ((ph (ht/drvstate-phase st)) (ws (ht/drvstate-words st)))
+      (if (fx< (len ws) 3)
+        (ht/drv-finish st (phase-err ph 3 "ERR_STATE" 0))
+        (match ev
+          ((ht/EvStart)
+           (cond
+             ((not (fx= ph 0)) (ht/drv-finish st (phase-err ph 3 "ERR_STATE" 0)))
+             ((not (inr (at ws 0) 1 100000)) (ht/drv-finish st (hc/hal-err 1 "ERR_ARG" 0)))
+             (t (ht/drv-continue (ht/drvstate-with-phase st 1)
+                  (list (ht/MmioRd (GIC-WIN-DIST) (GICD-TYPER) 4 1))))))
+          ((ht/EvRead rd-id lo _hi)
+           (if (and (inr (at ws 0) 1 100000) (inr (at ws 2) 0 (at ws 0)) (or (fx< ph 2) (inr (at ws 1) 31 1019))) (gicd-init-read st ph rd-id lo) (ht/drv-finish st (phase-err ph 3 "ERR_STATE" rd-id))))
+          (_ (gic-err-event st ph 3 ev))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. GICv3 SPI configuration transducer (Section 7.6)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build start state for configuring one SPI (32..max-spi): group 1 NS, 16-aligned priority (0x00..0xF0),
+  ;; trigger, 64-bit affinity router (IRM=0), and optional enable with readback checks (caller holds IrqChipLock).
+  ;; DrvState.words = [intid, max-spi, prio, trig, aff3, aff2, aff1, aff0, enable, max-polls, polls].
+  (def gicd-spi-cfg-begin ((intid i64) (max-spi i64) (prio i64) (trig i64)
+                           (aff3 i64) (aff2 i64) (aff1 i64) (aff0 i64)
+                           (enable i64) (max-polls i64)) -> ht/DrvState
+    (ht/make-drvstate 0 (vec intid max-spi prio trig aff3 aff2 aff1 aff0 enable max-polls 0) ""))
+
+  ;; Validate SPI configuration parameters packed in ws (prio must be 16-aligned 4-bit GICv3 granularity).
+  (def- spi-cfg-args-ok ((ws (vec i64))) -> bool
+    (and (fx>= (len ws) 11) (gic-spi-valid-p (at ws 0) (at ws 1))
+         (inr (at ws 2) 0 240) (fx= (fxand (at ws 2) 15) 0) (gic-trig-valid-p (at ws 3))
+         (inr (at ws 4) 0 255) (inr (at ws 5) 0 255) (inr (at ws 6) 0 255) (inr (at ws 7) 0 255)
+         (inr (at ws 8) 0 1) (inr (at ws 9) 1 100000)))
+
+  ;; Rebuild SPI config state with new phase and poll counter.
+  (def- spi-cfg-next ((ws (vec i64)) (ph i64) (polls i64)) -> ht/DrvState
+    (ht/make-drvstate ph (put ws 10 polls) ""))
+
+  ;; Handle phases 1, 10, 2..4 of SPI config (disable RWP + disabled-bit verify, IGROUPR + verify, IPRIORITYR).
+  (def- spi-cfg-read-a ((st ht/DrvState) (ph i64) (rd-id i64) (lo i64)) -> ht/DrvStep
+    (let* ((ws (ht/drvstate-words st)) (intid (at ws 0)) (prio (at ws 2))
+           (max-polls (at ws 9)) (polls (at ws 10)) (bit (fxshl 1 (fxand intid 31)))
+           (en-off (fx+ (GICD-ISENABLER) (fx* 4 (fxshr intid 5))))
+           (grp-off (fx+ (GICD-IGROUPR) (fx* 4 (fxshr intid 5))))
+           (prio-off (fx+ (GICD-IPRIORITYR) (fxand intid 4294967292))))
+      (cond
+        ((and (fx= ph 1) (fx= rd-id 10))
+         (if (not (fx= (fxand lo (GICD-CTLR-RWP)) 0))
+           (if (fx>= polls max-polls) (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_TIMEOUT" 1))
+             (ht/drv-continue (spi-cfg-next ws 1 (fx+ polls 1))
+               (list (ht/DelayUs 1) (ht/MmioRd (GIC-WIN-DIST) (GICD-CTLR) 4 10))))
+           (ht/drv-continue (spi-cfg-next ws 10 0) (list (ht/MmioRd (GIC-WIN-DIST) en-off 4 19)))))
+        ((and (fx= ph 10) (fx= rd-id 19))
+         (if (fx= (fxand lo bit) 0)
+           (ht/drv-continue (spi-cfg-next ws 2 0) (list (ht/MmioRd (GIC-WIN-DIST) grp-off 4 11)))
+           (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_FAULT" 19))))
+        ((and (fx= ph 2) (fx= rd-id 11))
+         (ht/drv-continue (spi-cfg-next ws 3 0)
+           (list (ht/MmioWr (GIC-WIN-DIST) grp-off 4 (fxor lo bit) 0) (ht/MmioRd (GIC-WIN-DIST) grp-off 4 12))))
+        ((and (fx= ph 3) (fx= rd-id 12))
+         (if (fx= (fxand lo bit) bit)
+           (ht/drv-continue (spi-cfg-next ws 4 0) (list (ht/MmioRd (GIC-WIN-DIST) prio-off 4 13)))
+           (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_FAULT" 12))))
+        ((and (fx= ph 4) (fx= rd-id 13))
+         (ht/drv-continue (spi-cfg-next ws 5 0)
+           (list (ht/MmioWr (GIC-WIN-DIST) prio-off 4 (gic-ipriorityr-word-update lo intid prio) 0)
+                 (ht/MmioRd (GIC-WIN-DIST) prio-off 4 14))))
+        (t (ht/drv-finish st (phase-err ph 1 "ERR_STATE" rd-id))))))
+
+  ;; Handle phases 5..9 of SPI config (full-byte IPRIORITYR verify, ICFGR + verify, IROUTER64 + verify, ISENABLER).
+  (def- spi-cfg-read-b ((st ht/DrvState) (ph i64) (rd-id i64) (lo i64) (hi i64)) -> ht/DrvStep
+    (let* ((ws (ht/drvstate-words st)) (intid (at ws 0)) (prio (at ws 2)) (trig (at ws 3))
+           (aff3 (at ws 4)) (aff2 (at ws 5)) (aff1 (at ws 6)) (aff0 (at ws 7)) (enable (at ws 8))
+           (bit (fxshl 1 (fxand intid 31))) (cfg-off (fx+ (GICD-ICFGR) (fx* 4 (fxshr intid 4))))
+           (rtr-off (fx+ (GICD-IROUTER) (fx* 8 intid))) (en-off (fx+ (GICD-ISENABLER) (fx* 4 (fxshr intid 5)))))
+      (cond
+        ((and (fx= ph 5) (fx= rd-id 14))
+         (if (fx= (fxand (fxshr lo (fx* (fxand intid 3) 8)) 255) prio)
+           (ht/drv-continue (spi-cfg-next ws 6 0) (list (ht/MmioRd (GIC-WIN-DIST) cfg-off 4 15)))
+           (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_FAULT" 14))))
+        ((and (fx= ph 6) (fx= rd-id 15))
+         (ht/drv-continue (spi-cfg-next ws 7 0)
+           (list (ht/MmioWr (GIC-WIN-DIST) cfg-off 4 (gic-icfgr-word-update lo intid trig) 0)
+                 (ht/MmioRd (GIC-WIN-DIST) cfg-off 4 16))))
+        ((and (fx= ph 7) (fx= rd-id 16))
+         (if (fx= (fxand (fxshr lo (fx* (fxand intid 15) 2)) 3) trig)
+           (ht/drv-continue (spi-cfg-next ws 8 0)
+             (list (ht/MmioWr (GIC-WIN-DIST) rtr-off 8 (gic-irouter-lo aff2 aff1 aff0) (gic-irouter-hi aff3))
+                   (ht/Fence (ht/FENCE-FULL)) (ht/MmioRd (GIC-WIN-DIST) rtr-off 8 17)))
+           (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_FAULT" 16))))
+        ((and (fx= ph 8) (fx= rd-id 17))
+         (cond
+           ((not (and (fx= (fxand lo 2164260863) (gic-irouter-lo aff2 aff1 aff0))
+                      (fx= (fxand hi 255) (gic-irouter-hi aff3))))
+            (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_FAULT" 17)))
+           ((fx= enable 0) (ht/drv-finish st (hc/hal-ok (ht/DvInt intid) 0)))
+           (t (ht/drv-continue (spi-cfg-next ws 9 0)
+                (list (ht/MmioWr (GIC-WIN-DIST) en-off 4 bit 0)
+                      (ht/Fence (ht/FENCE-FULL)) (ht/MmioRd (GIC-WIN-DIST) en-off 4 18))))))
+        ((and (fx= ph 9) (fx= rd-id 18))
+         (if (fx= (fxand lo bit) bit)
+           (ht/drv-finish st (hc/hal-ok (ht/DvInt intid) 0))
+           (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_FAULT" 18))))
+        (t (ht/drv-finish st (phase-err ph 1 "ERR_STATE" rd-id))))))
+
+  ;; Total transducer step for configuring a GICv3 SPI (callers must hold IrqChipLock).
+  (def gicd-spi-cfg-step ((st ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
+    (let ((ph (ht/drvstate-phase st)) (ws (ht/drvstate-words st)))
+      (if (fx< (len ws) 11)
+        (ht/drv-finish st (phase-err ph 1 "ERR_STATE" 0))
+        (match ev
+          ((ht/EvStart)
+           (cond
+             ((not (fx= ph 0)) (ht/drv-finish st (phase-err ph 1 "ERR_STATE" 0)))
+             ((not (spi-cfg-args-ok ws)) (ht/drv-finish st (hc/hal-err 1 "ERR_ARG" 0)))
+             (t (let* ((intid (at ws 0)) (dis-off (fx+ (GICD-ICENABLER) (fx* 4 (fxshr intid 5)))))
+                  (ht/drv-continue (spi-cfg-next ws 1 0)
+                    (list (ht/MmioWr (GIC-WIN-DIST) dis-off 4 (fxshl 1 (fxand intid 31)) 0)
+                          (ht/Fence (ht/FENCE-FULL)) (ht/MmioRd (GIC-WIN-DIST) (GICD-CTLR) 4 10)))))))
+          ((ht/EvRead rd-id lo hi)
+           (cond ((not (and (spi-cfg-args-ok ws) (inr (at ws 10) 0 (at ws 9)))) (ht/drv-finish st (phase-err ph 1 "ERR_STATE" rd-id)))
+                 ((or (fx<= ph 4) (fx= ph 10)) (spi-cfg-read-a st ph rd-id lo))
+                 (t (spi-cfg-read-b st ph rd-id lo hi))))
+          (_ (gic-err-event st ph 1 ev))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. GICv3 Redistributor discovery, wake and SGI/PPI transducers (Section 7.6)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build start state to walk redistributor frames in GIC-WIN-REDIST starting at base-off (64 KiB aligned)
+  ;; within mapped length win-len (<= 2^52-1). Multi-region callers retry per region after clean ERR_DEV_FAULT at Last.
+  ;; DrvState.words = [target-aff, fw-stride, max-frames, max-polls, frame-idx, frame-off, polls, win-len].
+  (def gicr-find-wake-begin-at ((base-off i64) (win-len i64) (target-aff i64) (fw-stride i64)
+                                (max-frames i64) (max-polls i64)) -> ht/DrvState
+    (ht/make-drvstate 0 (vec target-aff fw-stride max-frames max-polls 0 base-off 0 win-len) ""))
+
+  ;; Build start state to walk redistributor frames from offset 0 within win-len matching target-aff and wake it.
+  (def gicr-find-wake-begin ((win-len i64) (target-aff i64) (fw-stride i64) (max-frames i64) (max-polls i64)) -> ht/DrvState
+    (gicr-find-wake-begin-at 0 win-len target-aff fw-stride max-frames max-polls))
+
+  ;; Validate redistributor discovery parameters including 64 KiB aligned base-off and non-overflowing win-len.
+  (def- gicr-find-args-ok ((ws (vec i64))) -> bool
+    (and (fx>= (len ws) 8)
+         (inr (at ws 0) 0 4294967295)
+         (or (fx= (at ws 1) 0) (and (inr (at ws 1) 131072 1048576) (fx= (fxand (at ws 1) 65535) 0)))
+         (inr (at ws 2) 1 4096) (inr (at ws 3) 1 100000)
+         (inr (at ws 7) (GICR-STRIDE-128K) 4503599627370495)
+         (inr (at ws 5) 0 (fx- (at ws 7) (GICR-STRIDE-128K))) (fx= (fxand (at ws 5) 65535) 0)))
+
+  ;; Rebuild redistributor walk state with updated phase, frame index, byte offset and poll count.
+  (def- gicr-find-next ((ws (vec i64)) (ph i64) (fidx i64) (foff i64) (polls i64)) -> ht/DrvState
+    (ht/make-drvstate ph (vec (at ws 0) (at ws 1) (at ws 2) (at ws 3) fidx foff polls (at ws 7)) ""))
+
+  ;; Compute byte stride for the current redistributor frame from firmware stride or GICR_TYPER.VLPIS.
+  (def- gicr-frame-stride ((fw-stride i64) (typer-lo i64)) -> i64
+    (cond
+      ((fx> fw-stride 0) fw-stride)
+      ((not (fx= (fxand typer-lo (GICR-TYPER-VLPIS)) 0)) (GICR-STRIDE-256K))
+      (t (GICR-STRIDE-128K))))
+
+  ;; Handle one EvRead during redistributor frame walk and ARM GICv3 GICR_WAKER wakeup protocol.
+  ;; Phase 3 polls ChildrenAsleep observation-only (from 0x4, tag 1 on timeout); phase 4 is post-write (tag 3).
+  (def- gicr-find-read ((st ht/DrvState) (ph i64) (rd-id i64) (lo i64) (hi i64)) -> ht/DrvStep
+    (let* ((ws (ht/drvstate-words st)) (target-aff (at ws 0)) (fw-stride (at ws 1)) (max-frames (at ws 2))
+           (max-polls (at ws 3)) (fidx (at ws 4)) (foff (at ws 5)) (polls (at ws 6)) (win-len (at ws 7)))
+      (cond
+        ((and (fx= ph 1) (fx= rd-id 20))
+         (cond
+           ((fx= hi target-aff)
+            (ht/drv-continue (gicr-find-next ws 2 fidx foff 0)
+              (list (ht/MmioRd (GIC-WIN-REDIST) (fx+ foff (GICR-WAKER)) 4 21))))
+           ((or (not (fx= (fxand lo (GICR-TYPER-LAST)) 0)) (fx>= (fx+ fidx 1) max-frames))
+            (ht/drv-finish st (hc/hal-err 1 "ERR_DEV_FAULT" fidx)))
+           (t (let ((next-off (fx+ foff (gicr-frame-stride fw-stride lo))))
+                (if (fx> next-off (fx- win-len (GICR-STRIDE-128K)))
+                  (ht/drv-finish st (hc/hal-err 1 "ERR_DEV_FAULT" fidx))
+                  (ht/drv-continue (gicr-find-next ws 1 (fx+ fidx 1) next-off 0)
+                    (list (ht/MmioRd (GIC-WIN-REDIST) (fx+ next-off (GICR-TYPER)) 8 20))))))))
+        ((and (fx= ph 2) (fx= rd-id 21))
+         (let ((ps (not (fx= (fxand lo (GICR-WAKER-PROC-SLEEP)) 0)))
+               (ca (not (fx= (fxand lo (GICR-WAKER-CHILDREN-ASLEEP)) 0))))
+           (cond
+             ((and ps (not ca))
+              (if (fx>= polls max-polls) (ht/drv-finish st (hc/hal-err 1 "ERR_DEV_TIMEOUT" foff))
+                (ht/drv-continue (gicr-find-next ws 2 fidx foff (fx+ polls 1))
+                  (list (ht/DelayUs 1) (ht/MmioRd (GIC-WIN-REDIST) (fx+ foff (GICR-WAKER)) 4 21)))))
+             ((and (not ps) (not ca)) (ht/drv-finish st (hc/hal-ok (ht/DvInt foff) fidx)))
+             ((and (not ps) ca)
+              (ht/drv-continue (gicr-find-next ws 3 fidx foff 0)
+                (list (ht/DelayUs 1) (ht/MmioRd (GIC-WIN-REDIST) (fx+ foff (GICR-WAKER)) 4 22))))
+             (t (let ((nv (fxand lo (fxxor 4294967295 (GICR-WAKER-PROC-SLEEP)))))
+                  (ht/drv-continue (gicr-find-next ws 4 fidx foff 0)
+                    (list (ht/MmioWr (GIC-WIN-REDIST) (fx+ foff (GICR-WAKER)) 4 nv 0)
+                          (ht/Fence (ht/FENCE-FULL)) (ht/MmioRd (GIC-WIN-REDIST) (fx+ foff (GICR-WAKER)) 4 23))))))))
+        ((or (and (fx= ph 3) (fx= rd-id 22)) (and (fx= ph 4) (fx= rd-id 23)))
+         (cond
+           ((fx= (fxand lo 6) 0) (ht/drv-finish st (hc/hal-ok (ht/DvInt foff) fidx)))
+           ((not (fx= (fxand lo (GICR-WAKER-PROC-SLEEP)) 0))
+            (ht/drv-finish st (phase-err ph 4 "ERR_DEV_FAULT" lo)))
+           ((fx>= polls max-polls) (ht/drv-finish st (phase-err ph 4 "ERR_DEV_TIMEOUT" foff)))
+           (t (ht/drv-continue (gicr-find-next ws ph fidx foff (fx+ polls 1))
+                (list (ht/DelayUs 1) (ht/MmioRd (GIC-WIN-REDIST) (fx+ foff (GICR-WAKER)) 4 rd-id))))))
+        (t (ht/drv-finish st (phase-err ph 4 "ERR_STATE" rd-id))))))
+
+  ;; Total transducer step for redistributor discovery and wakeup.
+  (def gicr-find-wake-step ((st ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
+    (let ((ph (ht/drvstate-phase st)) (ws (ht/drvstate-words st)))
+      (if (fx< (len ws) 8)
+        (ht/drv-finish st (phase-err ph 4 "ERR_STATE" 0))
+        (match ev
+          ((ht/EvStart)
+           (cond
+             ((not (fx= ph 0)) (ht/drv-finish st (phase-err ph 4 "ERR_STATE" 0)))
+             ((not (gicr-find-args-ok ws)) (ht/drv-finish st (hc/hal-err 1 "ERR_ARG" 0)))
+             (t (ht/drv-continue (gicr-find-next ws 1 0 (at ws 5) 0)
+                  (list (ht/MmioRd (GIC-WIN-REDIST) (fx+ (at ws 5) (GICR-TYPER)) 8 20))))))
+          ((ht/EvRead rd-id lo hi) (if (and (gicr-find-args-ok ws) (inr (at ws 4) 0 (at ws 2)) (inr (at ws 6) 0 (at ws 3))) (gicr-find-read st ph rd-id lo hi) (ht/drv-finish st (phase-err ph 4 "ERR_STATE" rd-id))))
+          (_ (gic-err-event st ph 4 ev))))))
+
+  ;; Build start state for SGI/PPI configuration (INTID 0..31, 16-aligned prio 0x00..0xF0) in SGI_base.
+  ;; Verifies frame-off + 128 KiB <= win-len before any MMIO. words = [frame-off, intid, prio, trig, enable, max-polls, polls, win-len].
+  (def gicr-sgi-ppi-cfg-begin ((frame-off i64) (win-len i64) (intid i64) (prio i64) (trig i64)
+                               (enable i64) (max-polls i64)) -> ht/DrvState
+    (ht/make-drvstate 0 (vec frame-off intid prio trig enable max-polls 0 win-len) ""))
+
+  ;; Validate SGI/PPI arguments (frame-off + 128 KiB <= win-len <= 2^52-1; prio 16-aligned; SGI edge only).
+  (def- sgi-ppi-args-ok ((ws (vec i64))) -> bool
+    (and (fx>= (len ws) 8)
+         (inr (at ws 7) (GICR-STRIDE-128K) 4503599627370495)
+         (inr (at ws 0) 0 (fx- (at ws 7) (GICR-STRIDE-128K))) (fx= (fxand (at ws 0) 65535) 0)
+         (inr (at ws 1) 0 31) (inr (at ws 2) 0 240) (fx= (fxand (at ws 2) 15) 0)
+         (if (fx< (at ws 1) 16) (fx= (at ws 3) (GIC-TRIG-EDGE)) (gic-trig-valid-p (at ws 3)))
+         (inr (at ws 4) 0 1) (inr (at ws 5) 1 100000)))
+
+  ;; Rebuild SGI/PPI config state with updated phase and poll counter.
+  (def- sgi-ppi-next ((ws (vec i64)) (ph i64) (polls i64)) -> ht/DrvState
+    (ht/make-drvstate ph (put ws 6 polls) ""))
+
+  ;; Emit optional GICR_ISENABLER0 + readback verification or finish when enable == 0.
+  (def- sgi-ppi-finish-or-enable ((st ht/DrvState) (ws (vec i64))) -> ht/DrvStep
+    (let* ((intid (at ws 1)) (en-off (fx+ (fx+ (at ws 0) (GICR-SGI-BASE-OFF)) (GICR-ISENABLER0))))
+      (if (fx= (at ws 4) 0)
+        (ht/drv-finish st (hc/hal-ok (ht/DvInt intid) 0))
+        (ht/drv-continue (sgi-ppi-next ws 7 0)
+          (list (ht/MmioWr (GIC-WIN-REDIST) en-off 4 (fxshl 1 intid) 0)
+                (ht/Fence (ht/FENCE-FULL)) (ht/MmioRd (GIC-WIN-REDIST) en-off 4 37))))))
+
+  ;; Handle one EvRead in SGI/PPI config with disabled-bit, IGROUPR0, full-byte IPRIORITYR, ICFGR1 & ISENABLER0 verify.
+  (def- sgi-ppi-read ((st ht/DrvState) (ph i64) (rd-id i64) (lo i64)) -> ht/DrvStep
+    (let* ((ws (ht/drvstate-words st)) (foff (at ws 0)) (intid (at ws 1)) (prio (at ws 2)) (trig (at ws 3))
+           (max-polls (at ws 5)) (polls (at ws 6)) (bit (fxshl 1 intid))
+           (sgi-base (fx+ foff (GICR-SGI-BASE-OFF))) (grp-off (fx+ sgi-base (GICR-IGROUPR0)))
+           (en-off (fx+ sgi-base (GICR-ISENABLER0))) (icfgr1-off (fx+ sgi-base (GICR-ICFGR1)))
+           (prio-off (fx+ sgi-base (fx+ (GICR-IPRIORITYR) (fxand intid 28)))))
+      (cond
+        ((and (fx= ph 1) (fx= rd-id 30))
+         (if (not (fx= (fxand lo (GICR-CTLR-RWP)) 0))
+           (if (fx>= polls max-polls) (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_TIMEOUT" 1))
+             (ht/drv-continue (sgi-ppi-next ws 1 (fx+ polls 1))
+               (list (ht/DelayUs 1) (ht/MmioRd (GIC-WIN-REDIST) (fx+ foff (GICR-CTLR)) 4 30))))
+           (ht/drv-continue (sgi-ppi-next ws 9 0) (list (ht/MmioRd (GIC-WIN-REDIST) en-off 4 38)))))
+        ((and (fx= ph 9) (fx= rd-id 38))
+         (if (fx= (fxand lo bit) 0)
+           (ht/drv-continue (sgi-ppi-next ws 2 0) (list (ht/MmioRd (GIC-WIN-REDIST) grp-off 4 31)))
+           (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_FAULT" 38))))
+        ((and (fx= ph 2) (fx= rd-id 31))
+         (ht/drv-continue (sgi-ppi-next ws 3 0)
+           (list (ht/MmioWr (GIC-WIN-REDIST) grp-off 4 (fxor lo bit) 0) (ht/MmioRd (GIC-WIN-REDIST) grp-off 4 32))))
+        ((and (fx= ph 3) (fx= rd-id 32))
+         (if (fx= (fxand lo bit) bit)
+           (ht/drv-continue (sgi-ppi-next ws 4 0) (list (ht/MmioRd (GIC-WIN-REDIST) prio-off 4 33)))
+           (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_FAULT" 32))))
+        ((and (fx= ph 4) (fx= rd-id 33))
+         (ht/drv-continue (sgi-ppi-next ws 5 0)
+           (list (ht/MmioWr (GIC-WIN-REDIST) prio-off 4 (gic-ipriorityr-word-update lo intid prio) 0)
+                 (ht/MmioRd (GIC-WIN-REDIST) prio-off 4 34))))
+        ((and (fx= ph 5) (fx= rd-id 34))
+         (cond
+           ((not (fx= (fxand (fxshr lo (fx* (fxand intid 3) 8)) 255) prio))
+            (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_FAULT" 34)))
+           ((fx< intid 16) (sgi-ppi-finish-or-enable st ws))
+           (t (ht/drv-continue (sgi-ppi-next ws 6 0) (list (ht/MmioRd (GIC-WIN-REDIST) icfgr1-off 4 35))))))
+        ((and (fx= ph 6) (fx= rd-id 35))
+         (ht/drv-continue (sgi-ppi-next ws 8 0)
+           (list (ht/MmioWr (GIC-WIN-REDIST) icfgr1-off 4 (gic-icfgr-word-update lo (fx- intid 16) trig) 0)
+                 (ht/MmioRd (GIC-WIN-REDIST) icfgr1-off 4 36))))
+        ((and (fx= ph 8) (fx= rd-id 36))
+         (if (fx= (fxand (fxshr lo (fx* (fx- intid 16) 2)) 3) trig)
+           (sgi-ppi-finish-or-enable st ws)
+           (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_FAULT" 36))))
+        ((and (fx= ph 7) (fx= rd-id 37))
+         (if (fx= (fxand lo bit) bit)
+           (ht/drv-finish st (hc/hal-ok (ht/DvInt intid) 0))
+           (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_FAULT" 37))))
+        (t (ht/drv-finish st (phase-err ph 1 "ERR_STATE" rd-id))))))
+
+  ;; Total transducer step for SGI/PPI configuration in a redistributor's SGI_base frame.
+  (def gicr-sgi-ppi-cfg-step ((st ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
+    (let ((ph (ht/drvstate-phase st)) (ws (ht/drvstate-words st)))
+      (if (fx< (len ws) 8)
+        (ht/drv-finish st (phase-err ph 1 "ERR_STATE" 0))
+        (match ev
+          ((ht/EvStart)
+           (cond
+             ((not (fx= ph 0)) (ht/drv-finish st (phase-err ph 1 "ERR_STATE" 0)))
+             ((not (sgi-ppi-args-ok ws)) (ht/drv-finish st (hc/hal-err 1 "ERR_ARG" 0)))
+             (t (let* ((foff (at ws 0)) (intid (at ws 1)) (sgi-base (fx+ foff (GICR-SGI-BASE-OFF))))
+                  (ht/drv-continue (sgi-ppi-next ws 1 0)
+                    (list (ht/MmioWr (GIC-WIN-REDIST) (fx+ sgi-base (GICR-ICENABLER0)) 4 (fxshl 1 intid) 0)
+                          (ht/Fence (ht/FENCE-FULL)) (ht/MmioRd (GIC-WIN-REDIST) (fx+ foff (GICR-CTLR)) 4 30)))))))
+          ((ht/EvRead rd-id lo _hi) (if (and (sgi-ppi-args-ok ws) (inr (at ws 6) 0 (at ws 5))) (sgi-ppi-read st ph rd-id lo) (ht/drv-finish st (phase-err ph 1 "ERR_STATE" rd-id))))
+          (_ (gic-err-event st ph 1 ev))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. CPU interface, ICC_IAR1_EL1 classification and storm accounting
+  ;; ---------------------------------------------------------------------------
+
+  ;; Pure descriptor of GICv3 CPU interface system-register initialization values.
+  (struct GicCpuCfg (sre i64) (pmr i64) (bpr1 i64) (eoimode i64) (igrpen1 i64))
+
+  ;; Return the normative Section 7.6 CPU interface configuration descriptor.
+  (def gic-cpu-init-cfg () -> GicCpuCfg
+    (make-giccpucfg (ICC-SRE-SRE) (ICC-PMR-DEFAULT) (ICC-BPR1-DEFAULT)
+                    (ICC-CTLR-EOIMODE-0) (ICC-IGRPEN1-ENABLE)))
+
+  ;; True iff cfg matches the Section 7.6 CPU interface contract (SRE=1, PMR=0xF0, BPR1=0, EOImode=0, IGRPEN1=1).
+  (def gic-cpu-cfg-valid-p ((cfg GicCpuCfg)) -> bool
+    (and (fx= (giccpucfg-sre cfg) (ICC-SRE-SRE)) (fx= (giccpucfg-pmr cfg) (ICC-PMR-DEFAULT))
+         (fx= (giccpucfg-bpr1 cfg) (ICC-BPR1-DEFAULT)) (fx= (giccpucfg-eoimode cfg) (ICC-CTLR-EOIMODE-0))
+         (fx= (giccpucfg-igrpen1 cfg) (ICC-IGRPEN1-ENABLE))))
+
+  ;; Per-SPI interrupt storm accounting state bounded by IRQ_STORM_PER_MS (1..65,535).
+  (struct GicStormState (window-ms i64) (count i64) (limit i64) (tripped bool))
+
+  ;; Initialize storm state for an SPI with per-millisecond limit (1..65,535 per Appendix A).
+  (def gic-storm-init ((limit i64)) -> (res/Result GicStormState str)
+    (if (not (inr limit 1 65535)) (res/Err "ERR_ARG") (res/Ok (make-gicstormstate -1 0 limit nil))))
+
+  ;; Outcome of acknowledging ICC_IAR1_EL1: decoded INTID, class, EOI permission, device flag,
+  ;; distributor mask ops (level-triggered mask-until-ack or storm mask) and quarantine signal.
+  (struct GicAckResult
+    (intid i64) (cls i64) (should-eoi bool) (is-device bool)
+    (mask-ops (list ht/BusOp)) (quarantine bool))
+
+  ;; Classify a raw ICC_IAR1_EL1 read value; INTIDs 1020..1023 are special/spurious and NEVER EOIed.
+  ;; Unexpected non-special INTIDs (> max-spi, not 1020..1023) are classified INVALID with should-eoi = t
+  ;; so EOImode=0 drops running priority instead of wedging the CPU interface (never dispatched to a device).
+  (def gic-classify-iar ((iar-val i64) (max-spi i64)) -> GicAckResult
+    (let ((id (fxand iar-val 16777215)))
+      (cond
+        ((fx< iar-val 0) (make-gicackresult id (IRQ-CLS-INVALID) nil nil nil nil))
+        ((inr id 0 (GIC-INTID-SGI-MAX)) (make-gicackresult id (IRQ-CLS-SGI) t nil nil nil))
+        ((inr id (GIC-INTID-PPI-MIN) (GIC-INTID-PPI-MAX)) (make-gicackresult id (IRQ-CLS-PPI) t nil nil nil))
+        ((gic-spi-valid-p id max-spi) (make-gicackresult id (IRQ-CLS-SPI) t t nil nil))
+        ((inr id (GIC-INTID-SPECIAL-MIN) (GIC-INTID-SPECIAL-MAX))
+         (make-gicackresult id (IRQ-CLS-SPECIAL) nil nil nil nil))
+        (t (make-gicackresult id (IRQ-CLS-INVALID) t nil nil nil)))))
+
+  ;; Acknowledge ICC_IAR1_EL1 with per-ms storm accounting and Section 7.2 level-triggered masking.
+  ;; mask-ops is the lock-free write sequence; callers must confirm RWP == 0 via gicd-spi-disable-begin before EOI.
+  (def gic-ack-spi ((iar-val i64) (max-spi i64) (now-ms i64) (storm GicStormState) (level-trig bool))
+      -> (pair GicStormState GicAckResult)
+    (let ((base (gic-classify-iar iar-val max-spi)))
+      (if (not (fx= (gicackresult-cls base) (IRQ-CLS-SPI)))
+        (cons storm base)
+        (let* ((id (gicackresult-intid base)) (lim (gicstormstate-limit storm)) (cnt (gicstormstate-count storm))
+               (bad-st (or (not (inr lim 1 65535)) (fx< cnt 0))) (same-win (fx<= now-ms (gicstormstate-window-ms storm)))
+               (ncount (cond (bad-st 65536) ((not same-win) 1) ((fx>= cnt lim) (fx+ lim 1)) (t (fx+ cnt 1))))
+               (nwin (if same-win (gicstormstate-window-ms storm) now-ms))
+               (tripped (or bad-st (gicstormstate-tripped storm) (fx> ncount lim)))
+               (nstorm (make-gicstormstate nwin ncount (if bad-st 1 lim) tripped))
+               (need-mask (or tripped level-trig))
+               (mops (if need-mask
+                       (match (gic-spi-mask-ops id max-spi) ((res/Ok ops) ops) ((res/Err _e) nil))
+                       nil)))
+          (cons nstorm (make-gicackresult id (IRQ-CLS-SPI) t t mops tripped))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. Arm64 Generic Timer helper & policy (Section 7.6)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Arm64 virtual generic timer PPI number (PPI 11).
+  (def ARM-TIMER-PPI () -> i64 11)
+  ;; Arm64 virtual generic timer GICv3 INTID (16 + 11 = 27).
+  (def ARM-TIMER-INTID () -> i64 27)
+  ;; CNTV_CTL_EL0 bit 0: timer enable.
+  (def CNTV-CTL-ENABLE () -> i64 1)
+  ;; CNTV_CTL_EL0 bit 1: interrupt mask (1 = masked).
+  (def CNTV-CTL-IMASK () -> i64 2)
+  ;; CNTV_CTL_EL0 bit 2: interrupt condition met (read-only).
+  (def CNTV-CTL-ISTATUS () -> i64 4)
+
+  ;; Resolve timer frequency from CNTFRQ_EL0 with DTB clock-frequency fallback when CNTFRQ_EL0 == 0.
+  ;; Refuses 0 from both or values outside [1, 2^40] Hz.
+  (def gic-timer-freq ((cntfrq-el0 i64) (dtb-clock-freq i64)) -> (res/Result i64 str)
+    (let ((f (if (fx= cntfrq-el0 0) dtb-clock-freq cntfrq-el0)))
+      (if (inr f 1 1099511627776) (res/Ok f) (res/Err "ERR_DEV_FAULT"))))
+
+  ;; Compute overflow-safe CNTV_CVAL_EL0 deadline ticks = now-ticks + ceil(delta-us * freq-hz / 1_000_000)
+  ;; bounded inside the 52-bit exact counter domain (0..2^52 - 1).
+  (def gic-timer-deadline ((now-ticks i64) (delta-us i64) (freq-hz i64)) -> (res/Result i64 str)
+    (let ((max-c 4503599627370495))
+      (if (or (not (inr now-ticks 0 max-c)) (fx< delta-us 0) (not (inr freq-hz 1 1099511627776)))
+        (res/Err "ERR_ARG")
+        (let* ((secs (fx/ delta-us 1000000)) (rem-us (fxmod delta-us 1000000)))
+          (if (fx> secs (fx/ max-c freq-hz))
+            (res/Err "ERR_LIMIT")
+            (let* ((sec-ticks (fx* secs freq-hz)) (rem-lo (fx* rem-us (fxmod freq-hz 1000000)))
+                   (rem-ticks (fx+ (fx* rem-us (fx/ freq-hz 1000000))
+                                   (if (fx= rem-lo 0) 0 (fx+ (fx/ (fx- rem-lo 1) 1000000) 1)))))
+              (if (or (fx> rem-ticks (fx- max-c sec-ticks)) (fx> (fx+ sec-ticks rem-ticks) (fx- max-c now-ticks)))
+                (res/Err "ERR_LIMIT")
+                (res/Ok (fx+ now-ticks (fx+ sec-ticks rem-ticks))))))))))
+
+  ;; CNTV_CTL_EL0 value to arm the virtual timer with interrupt unmasked (ENABLE=1, IMASK=0).
+  (def gic-timer-ctl-arm () -> i64 (CNTV-CTL-ENABLE))
+  ;; CNTV_CTL_EL0 value to keep timer enabled with interrupt masked (ENABLE=1, IMASK=1).
+  (def gic-timer-ctl-mask () -> i64 (fxor (CNTV-CTL-ENABLE) (CNTV-CTL-IMASK)))
+  ;; CNTV_CTL_EL0 value to disable the virtual timer (ENABLE=0, IMASK=0).
+  (def gic-timer-ctl-disable () -> i64 0)
+  ;; True iff CNTV_CTL_EL0.ISTATUS (bit 2) is asserted.
+  (def gic-timer-istatus-p ((ctl i64)) -> bool (fx= (fxand ctl (CNTV-CTL-ISTATUS)) (CNTV-CTL-ISTATUS)))
+
+  ;; Named idle start state for the Arm64 Generic Timer ClockSource descriptor.
+  (def- timer-read-begin () -> ht/DrvState (ht/drv-idle-state))
+
+  ;; Named step for the Arm64 Generic Timer ClockSource (leaf must deliver boot-relative 52-bit rebased CNTVCT_EL0).
+  (def- timer-step ((st ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
+    (let ((ph (ht/drvstate-phase st)))
+      (match ev
+        ((ht/EvStart)
+         (if (fx= ph 0)
+           (ht/drv-continue (ht/drvstate-with-phase st 1) (list (ht/Fence (ht/FENCE-READ))))
+           (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" 0))))
+        ((ht/EvComplete v s)
+          (cond
+            ((not (fx= ph 1)) (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" 0)))
+            ((and (inr v 0 4503599627370495) (fx= s 0))
+             (ht/drv-finish st (hc/hal-ok (ht/DvInt v) 0)))
+            (t (ht/drv-finish st (hc/hal-err 1 "ERR_DEV_FAULT" s)))))
+        ((ht/EvRead _tg lo hi)
+          (cond
+            ((not (fx= ph 1)) (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" 0)))
+            ((and (inr lo 0 4294967295) (inr hi 0 1048575))
+             (ht/drv-finish st (hc/hal-ok (ht/DvInt (fxor lo (fxshl hi 32))) 0)))
+            (t (ht/drv-finish st (hc/hal-err 1 "ERR_DEV_FAULT" 0)))))
+        ((ht/EvFault c) (ht/drv-finish st (if (fx= ph 1) (hc/hal-err 1 "ERR_DEV_FAULT" c) (hc/hal-err 1 "ERR_STATE" 0))))
+        (_ (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" 0))))))
+
+  ;; Construct a validated ClockSource (kind 2 ARM-GENERIC, 52-bit boot-relative counter rebased in leaf per Section 3).
+  (def gic-timer-clocksource ((freq-hz i64) (err-us i64) (max-drift-ppm i64) (qualified bool))
+      -> (res/Result ht/ClockSource str)
+    (let ((cs (ht/make-clocksource 2 freq-hz 52 err-us qualified nil 0 max-drift-ppm timer-read-begin timer-step)))
+      (if (hc/hal-clock-ok-p cs) (res/Ok cs) (res/Err "ERR_ARG")))))

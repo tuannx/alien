@@ -1,0 +1,394 @@
+;;; lib/os/fs_sim.aln -- Sparse 4 KiB Paged SimMedia Storage Helpers for AlienFS
+;;;
+;;; Pure (--caps none --strict-types), zero crypto/UI/DB/net/cert imports (T1 embedded-io compliant).
+;;; Represents simulated flash/RAM images as a sparse `(map i64 str)` of 4 KiB pages where absent
+;;; page indices denote virgin/erased all-0xFF bytes, avoiding O(volume_size) string copies per write
+;;; and keeping peak streaming-mount memory O(1) in volume size.
+
+(module os.fs_sim
+  (export
+    os-fs-sim-read-range os-fs-sim-splice-pages os-fs-sim-erase-pages
+    os-fs-sim-blank-p os-fs-sim-all-ff-p os-fs-sim-splice-one-4k os-fs-sim-pages-hash os-fs-sim-with
+    os-fs-sim-make-media os-fs-sim-do-set-fault os-fs-sim-do-clear-fault
+    os-fs-sim-do-corrupt-slice os-fs-sim-do-add-ecc-range os-fs-sim-do-mark-maybe-torn
+    os-fs-sim-do-mark-programmed-ff os-fs-sim-walk-commit-inlines
+    os-fs-sim-active-occ-blks os-fs-sim-active-occ-blks-raw os-fs-sim-tombstone-sync-peers os-fs-sim-apply-policy-floor
+    os-fs-sim-collect-cid-set-ents os-fs-sim-collect-cid-set-snps)
+
+  (import str :as s)
+  (import os.fs_wire)
+
+  ;; Return true iff every byte in s[i..end) equals 0xFF using 56-byte/28-byte u56 SWAR loads and word tails.
+  (def- all-ff-range-p ((s str) (i i64) (end i64)) -> bool
+    (cond
+      ((fx<= (fx+ i 56) end)
+       (if (fx= (fxand (fxand (fxand (bytes-u56-at s i) (bytes-u56-at s (fx+ i 7))) (fxand (bytes-u56-at s (fx+ i 14)) (bytes-u56-at s (fx+ i 21))))
+                       (fxand (fxand (bytes-u56-at s (fx+ i 28)) (bytes-u56-at s (fx+ i 35))) (fxand (bytes-u56-at s (fx+ i 42)) (bytes-u56-at s (fx+ i 49)))))
+                72057594037927935) (all-ff-range-p s (fx+ i 56) end) nil))
+      ((fx<= (fx+ i 28) end)
+       (if (fx= (fxand (fxand (bytes-u56-at s i) (bytes-u56-at s (fx+ i 7))) (fxand (bytes-u56-at s (fx+ i 14)) (bytes-u56-at s (fx+ i 21))))
+                72057594037927935) (all-ff-range-p s (fx+ i 28) end) nil))
+      ((fx<= (fx+ i 14) end) (if (fx= (fxand (bytes-u56-at s i) (bytes-u56-at s (fx+ i 7))) 72057594037927935) (all-ff-range-p s (fx+ i 14) end) nil))
+      ((fx<= (fx+ i 7) end) (if (fx= (bytes-u56-at s i) 72057594037927935) (all-ff-range-p s (fx+ i 7) end) nil))
+      ((fx<= (fx+ i 4) end) (if (fx= (bytes-u32-at s i) 4294967295) (all-ff-range-p s (fx+ i 4) end) nil))
+      ((fx>= i end) t)
+      ((not (fx= (byte s i) 255)) nil)
+      (t (all-ff-range-p s (fx+ i 1) end))))
+
+  ;; Public 56-byte/28-byte u56 SWAR check returning true iff s[lo..hi) is all 0xFF (fails closed on OOB bounds).
+  (def os-fs-sim-all-ff-p ((s str) (lo i64) (hi i64)) -> bool (cond ((or (fx< lo 0) (fx> hi (string-length s))) nil) ((fx>= lo hi) t) (t (all-ff-range-p s lo hi))))
+
+  ;; Splice `data` at offset `lo` into one 4 KiB page (`pg0` or blank 4 KiB), returning `nil` if the result is all-0xFF (safe on empty/OOB).
+  (def os-fs-sim-splice-one-4k ((pg0 (? str)) (lo i64) (data str) (b4k str)) -> (? str)
+    (let ((dlen (string-length data)))
+      (if (or (fx<= dlen 0) (fx< lo 0) (fx> lo 4096) (fx> dlen (fx- 4096 lo))) pg0
+        (let* ((hi (fx+ lo dlen))
+               (new-pg (if (and (fx= lo 0) (fx= dlen 4096)) data
+                         (let* ((cur (if (null pg0) (if (fx= (string-length b4k) 4096) b4k (os-fs-blank-4k)) pg0))
+                                ((sb !strbuf) (strbuf-new 4096))
+                                ((sb !strbuf) (if (fx> lo 0) (strbuf-push-slice! sb cur 0 lo) sb))
+                                ((sb !strbuf) (strbuf-push-str! sb data))
+                                ((sb !strbuf) (if (fx< hi 4096) (strbuf-push-slice! sb cur hi 4096) sb)))
+                           (strbuf-to-str sb)))))
+          (if (and (fx= (byte data 0) 255) (all-ff-range-p data 0 dlen) (all-ff-range-p new-pg 0 4096)) nil new-pg)))))
+
+  ;; Return the logical byte length (1..4096, or 0 past usable) of page index pi.
+  (def- page-len-at ((usable i64) (pi i64)) -> i64
+    (let ((rem (fx- usable (fxshl pi 12))))
+      (cond
+        ((fx<= rem 0) 0)
+        ((fx> rem 4096) 4096)
+        (t rem))))
+
+  ;; Read multi-page range [off..off+rem) into a single pre-sized !strbuf without intermediate substrings.
+  (def- read-multi-loop ((ps (map i64 str)) (usable i64) (pi i64) (off i64) (rem i64) (b4k str) (sb !strbuf)) -> str
+    (if (fx<= rem 0)
+      (strbuf-to-str sb)
+      (let* ((lo (fxand off 4095))
+             (pl (page-len-at usable pi))
+             (take0 (fx- pl lo))
+             (take (if (fx< rem take0) rem take0))
+             (pg (get ps pi))
+             (hp (not (null pg)))
+             (s0 (if hp lo 0)))
+        (if (fx<= take 0)
+          (strbuf-to-str sb)
+          (read-multi-loop
+            ps usable (fx+ pi 1) (fx+ off take) (fx- rem take) b4k
+            (strbuf-push-slice! sb (if hp pg b4k) s0 (fx+ s0 take)))))))
+
+  ;; Read range [off..off+nbytes) clamped to usable bytes, zero-copy on aligned 4 KiB single-page reads.
+  (def os-fs-sim-read-range ((ps (map i64 str)) (usable i64) (off i64) (nbytes i64) (b4k str)) -> str
+    (cond
+      ((or (fx<= nbytes 0) (fx< off 0) (fx>= off usable)) "")
+      ((and (fx= nbytes 4096) (fx= (fxand off 4095) 0) (fx<= 4096 (fx- usable off)))
+       (let ((pg (get ps (fxshr off 12)))) (if (null pg) (if (fx= (string-length b4k) 4096) b4k (os-fs-blank-4k)) pg)))
+      (t (let* ((max-n (fx- usable off)) (n (if (fx> nbytes max-n) max-n nbytes))
+                (p0 (fxshr off 12)) (p1 (fxshr (fx- (fx+ off n) 1) 12)))
+           (if (fx= p0 p1)
+             (let* ((lo (fxand off 4095)) (pl (page-len-at usable p0)) (pg (get ps p0)))
+               (cond ((null pg) (let ((bf (if (fx= (string-length b4k) 4096) b4k (os-fs-blank-4k)))) (if (fx= n 4096) bf (sub bf 0 n))))
+                     ((and (fx= lo 0) (fx= n pl)) pg) (t (sub pg lo (fx+ lo n)))))
+             (read-multi-loop ps usable p0 off n (if (fx= (string-length b4k) 4096) b4k (os-fs-blank-4k)) (strbuf-new n)))))))
+
+  ;; Splice data[doff..doff+rem) into sparse pages starting at off, deleting pages that become all-0xFF.
+  (def- splice-pages-loop ((ps (map i64 str)) (usable i64) (off i64) (data str) (doff i64) (rem i64) (b4k str)) -> (map i64 str)
+    (if (fx<= rem 0) ps
+      (let* ((pi (fxshr off 12)) (lo (fxand off 4095)) (pl (page-len-at usable pi))
+             (take0 (fx- pl lo)) (take (if (fx< rem take0) rem take0)))
+        (if (fx<= take 0) ps
+          (let* ((new-pg
+                   (if (and (fx= lo 0) (fx= take pl))
+                     (if (and (fx= doff 0) (fx= take (len data))) data (sub data doff (fx+ doff take)))
+                     (let* ((pg0 (get ps pi))
+                            (cur (cond ((not (null pg0)) pg0) ((fx= pl 4096) b4k) (t (sub b4k 0 pl))))
+                            ((sb !strbuf) (strbuf-new pl))
+                            ((sb !strbuf) (if (fx> lo 0) (strbuf-push-slice! sb cur 0 lo) sb))
+                            ((sb !strbuf) (strbuf-push-slice! sb data doff (fx+ doff take)))
+                            (hi (fx+ lo take))
+                            ((sb !strbuf) (if (fx< hi pl) (strbuf-push-slice! sb cur hi pl) sb)))
+                       (strbuf-to-str sb))))
+                 (ps1 (if (and (fx= (byte data doff) 255) (all-ff-range-p data doff (fx+ doff take)) (all-ff-range-p new-pg 0 pl))
+                        (del ps pi) (put ps pi new-pg))))
+            (splice-pages-loop ps1 usable (fx+ off take) data (fx+ doff take) (fx- rem take) b4k))))))
+
+  ;; Splice data into sparse SimMedia pages at off, safely clamped within [0..usable] (non-recursive fast path for single 4 KiB page).
+  (def os-fs-sim-splice-pages ((ps (map i64 str)) (usable i64) (off i64) (data str) (b4k str)) -> (map i64 str)
+    (let ((dlen (string-length data)))
+      (if (or (fx<= dlen 0) (fx< off 0) (fx>= off usable)) ps
+        (let* ((lo (fxand off 4095)) (hi (fx+ lo dlen)) (pbase (fxand off -4096)))
+          (if (and (fx<= hi 4096) (fx<= 4096 (fx- usable pbase)))
+            (let* ((pi (fxshr off 12))
+                   (new-pg (if (and (fx= lo 0) (fx= dlen 4096)) data
+                             (let* ((pg0 (get ps pi))
+                                    (cur (if (null pg0) (if (fx= (string-length b4k) 4096) b4k (os-fs-blank-4k)) pg0))
+                                    ((sb !strbuf) (strbuf-new 4096))
+                                    ((sb !strbuf) (if (fx> lo 0) (strbuf-push-slice! sb cur 0 lo) sb))
+                                    ((sb !strbuf) (strbuf-push-str! sb data))
+                                    ((sb !strbuf) (if (fx< hi 4096) (strbuf-push-slice! sb cur hi 4096) sb)))
+                               (strbuf-to-str sb)))))
+              (if (and (fx= (byte data 0) 255) (all-ff-range-p data 0 dlen) (all-ff-range-p new-pg 0 4096)) (del ps pi) (put ps pi new-pg)))
+            (let ((max-n (fx- usable off)))
+              (splice-pages-loop ps usable off data 0 (if (fx> dlen max-n) max-n dlen) (if (fx= (len b4k) 4096) b4k (os-fs-blank-4k)))))))))
+
+  ;; Delete contiguous erased 4 KiB page indices [pi..end-pi) from the sparse map.
+  (def- erase-pages-loop ((ps (map i64 str)) (pi i64) (end-pi i64)) -> (map i64 str)
+    (if (fx>= pi end-pi) ps (erase-pages-loop (del ps pi) (fx+ pi 1) end-pi)))
+
+  ;; Erase [b0..b0+eb) to 0xFF in O(eb/4096) zero-alloc page deletions when 4 KiB-aligned (clamped to usable).
+  (def os-fs-sim-erase-pages ((ps (map i64 str)) (usable i64) (b0 i64) (eb i64) (b4k str)) -> (map i64 str)
+    (cond
+      ((or (fx< b0 0) (fx<= eb 0) (fx>= b0 usable)) ps)
+      ((and (fx<= eb (fx- usable b0)) (fx= (fxand b0 4095) 0) (fx= (fxand eb 4095) 0))
+       (erase-pages-loop ps (fx/ b0 4096) (fx/ (fx+ b0 eb) 4096)))
+      (t (let ((rem (fx- usable b0))) (os-fs-sim-splice-pages ps usable b0 (os-fs-fill-byte 255 (if (fx> eb rem) rem eb)) b4k)))))
+
+  ;; Return true iff every byte in [off..end) (clamped to [0..usable]) is 0xFF (non-recursive fast path for single 4 KiB page).
+  (def os-fs-sim-blank-p ((ps (map i64 str)) (usable i64) (off i64) (end i64)) -> bool
+    (let ((o0 (if (fx< off 0) 0 off)))
+      (if (or (fx>= o0 end) (fx>= o0 usable)) t
+        (let* ((pi (fxshr o0 12)) (p-base (fxshl pi 12)) (p-end (fx+ p-base 4096)))
+          (if (and (fx<= end p-end) (fx<= p-end usable))
+            (let ((pg (get ps pi))) (if (null pg) t (all-ff-range-p pg (fx- o0 p-base) (fx- end p-base))))
+            (let* ((lo (fxand o0 4095)) (pl (page-len-at usable pi)) (pe (fx+ p-base pl))
+                   (hi-abs (if (fx< end pe) end pe)) (hi (fx- hi-abs p-base)) (pg (get ps pi)))
+              (if (or (null pg) (all-ff-range-p pg lo hi)) (os-fs-sim-blank-p ps usable hi-abs end) nil)))))))
+
+  ;; Split list xs into two halves (tail-recursive) for O(K log K) merge sort.
+  (def- split-pis ((xs (list i64)) (a (list i64)) (b (list i64))) -> (pair (list i64) (list i64))
+    (if (null xs)
+      (cons a b)
+      (split-pis (cdr xs) b (cons (car xs) a))))
+
+  ;; Prepend reversed prefix xs onto tail in O(1) stack.
+  (def- rev-append-i64 ((xs (list i64)) (tail (list i64))) -> (list i64)
+    (if (null xs) tail (rev-append-i64 (cdr xs) (cons (car xs) tail))))
+
+  ;; Merge two sorted ascending lists of page indices (tail-recursive).
+  (def- merge-pis ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
+    (cond
+      ((null a) (rev-append-i64 acc b))
+      ((null b) (rev-append-i64 acc a))
+      ((fx<= (car a) (car b)) (merge-pis (cdr a) b (cons (car a) acc)))
+      (t (merge-pis a (cdr b) (cons (car b) acc)))))
+
+  ;; Sort page indices ascending in O(K log K) time and O(log K) stack depth.
+  (def- sort-pis ((xs (list i64))) -> (list i64)
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((pr (split-pis xs nil nil)))
+        (merge-pis (sort-pis (car pr)) (sort-pis (cdr pr)) nil))))
+
+  ;; Push (u64_le(pi) || sha256(page)) for each present non-blank page into sb; skips any present all-0xFF page for canonicality.
+  (def- hash-pages-loop ((pis (list i64)) (ps (map i64 str)) (sb !strbuf)) -> str
+    (if (null pis)
+      (sha256 (strbuf-to-str sb))
+      (let* ((pi (car pis))
+             (pg (get ps pi)))
+        (if (all-ff-range-p pg 0 (len pg))
+          (hash-pages-loop (cdr pis) ps sb)
+          (hash-pages-loop
+            (cdr pis) ps
+            (strbuf-push-str! (strbuf-push-u64! sb pi) (sha256 pg)))))))
+
+  ;; Compute an O(K log K) in non-blank pages canonical SHA-256 over page contents without materializing the full image.
+  ;; Caller (sim-evidence-sig) separately commits ecc-ranges, maybe-torn, torn-faults, pending-erase, and programmed units.
+  (def os-fs-sim-pages-hash ((sm SimMedia)) -> str
+    (let* ((ps (simmedia-pages sm))
+           (pis (sort-pis (map-keys ps))))
+      (hash-pages-loop
+        pis ps
+        (strbuf-push-u64! (strbuf-push-str! (strbuf-new (fx+ 16 (fx* 40 (len pis)))) "AOSSM1") (simmedia-usable sm)))))
+
+  ;; Mark NOR program units [u0..u1) as programmed in pm.
+  (def- mark-prog-units-sim ((pm (map i64 bool)) (u0 i64) (u1 i64)) -> (map i64 bool)
+    (if (fx>= u0 u1) pm (mark-prog-units-sim (put pm u0 t) (fx+ u0 1) u1)))
+
+  ;; Return a copy of SimMedia with updated mutable fields while preserving usable size.
+  (def os-fs-sim-with ((sm SimMedia) (ps (map i64 str)) (pm (map i64 bool)) (mt (list (pair i64 i64)))
+                       (tf (list (pair i64 i64))) (pe (map i64 bool)) (ec (list (pair i64 i64)))
+                       (fo str) (fa i64) (oc i64) (erc i64) (pb i64)
+                       (rt i64) (rw bool) (ep i64) (dg str)) -> SimMedia
+    (make-simmedia ps (simmedia-usable sm) pm mt tf pe ec fo fa oc erc pb rt rw ep dg))
+
+  ;; Construct a fresh all-0xFF sparse paged SimMedia of usable-bytes.
+  (def os-fs-sim-make-media ((usable-bytes i64)) -> SimMedia
+    (make-simmedia (map) usable-bytes (map) nil nil (map) nil "" -1 0 0 0 0 nil 1 ""))
+
+  ;; Configure an injected fault operation and countdown on SimMedia.
+  (def os-fs-sim-do-set-fault ((sm SimMedia) (fault-op str) (after i64)) -> SimMedia
+    (os-fs-sim-with sm (simmedia-pages sm) (simmedia-programmed sm) (simmedia-maybe-torn sm)
+                    (simmedia-torn-faults sm) (simmedia-pending-erase sm) (simmedia-ecc-ranges sm)
+                    fault-op after 0 (simmedia-erase-count sm) (simmedia-prog-bytes sm)
+                    (simmedia-ro-token sm) (simmedia-rw-promoted sm) (simmedia-epoch sm) (simmedia-ro-digest sm)))
+
+  ;; Clear any armed fault injection on SimMedia.
+  (def os-fs-sim-do-clear-fault ((sm SimMedia)) -> SimMedia (os-fs-sim-do-set-fault sm "" -1))
+
+  ;; Overwrite raw bytes at off in SimMedia for crash/corruption testing (clamped to usable).
+  (def os-fs-sim-do-corrupt-slice ((sm SimMedia) (off i64) (data str)) -> SimMedia
+    (os-fs-sim-with sm (os-fs-sim-splice-pages (simmedia-pages sm) (simmedia-usable sm) off data (os-fs-blank-4k))
+                    (simmedia-programmed sm) (simmedia-maybe-torn sm) (simmedia-torn-faults sm)
+                    (simmedia-pending-erase sm) (simmedia-ecc-ranges sm) (simmedia-fault-op sm)
+                    (simmedia-fault-after sm) (simmedia-op-count sm) (simmedia-erase-count sm)
+                    (simmedia-prog-bytes sm) (simmedia-ro-token sm) (simmedia-rw-promoted sm)
+                    (simmedia-epoch sm) (simmedia-ro-digest sm)))
+
+  ;; Register an ECC read-fault byte range on SimMedia (rejects negative/overflow ranges as no-op).
+  (def os-fs-sim-do-add-ecc-range ((sm SimMedia) (off i64) (nbytes i64)) -> SimMedia
+    (if (or (fx< off 0) (fx<= nbytes 0) (fx> nbytes (fx- 4503599627370495 off)))
+      sm
+      (os-fs-sim-with sm (simmedia-pages sm) (simmedia-programmed sm) (simmedia-maybe-torn sm)
+                      (simmedia-torn-faults sm) (simmedia-pending-erase sm)
+                      (cons (cons off (fx+ off nbytes)) (simmedia-ecc-ranges sm))
+                      (simmedia-fault-op sm) (simmedia-fault-after sm) (simmedia-op-count sm)
+                      (simmedia-erase-count sm) (simmedia-prog-bytes sm) (simmedia-ro-token sm)
+                      (simmedia-rw-promoted sm) (simmedia-epoch sm) (simmedia-ro-digest sm))))
+
+  ;; Record a persistent torn-write evidence range on SimMedia until erased (rejects negative/overflow ranges as no-op).
+  (def os-fs-sim-do-mark-maybe-torn ((sm SimMedia) (off i64) (nbytes i64)) -> SimMedia
+    (if (or (fx< off 0) (fx<= nbytes 0) (fx> nbytes (fx- 4503599627370495 off)))
+      sm
+      (os-fs-sim-with sm (simmedia-pages sm) (simmedia-programmed sm) (simmedia-maybe-torn sm)
+                      (cons (cons off (fx+ off nbytes)) (simmedia-torn-faults sm))
+                      (simmedia-pending-erase sm) (simmedia-ecc-ranges sm) (simmedia-fault-op sm)
+                      (simmedia-fault-after sm) (simmedia-op-count sm) (simmedia-erase-count sm)
+                      (simmedia-prog-bytes sm) (simmedia-ro-token sm) (simmedia-rw-promoted sm)
+                      (simmedia-epoch sm) (simmedia-ro-digest sm))))
+
+  ;; Mark NOR program units covering [off..off+nbytes) clamped to [0..usable] as programmed even if bytes remain 0xFF.
+  (def os-fs-sim-do-mark-programmed-ff ((sm SimMedia) (off i64) (nbytes i64) (prog-unit i64)) -> SimMedia
+    (let ((u (simmedia-usable sm)))
+      (if (or (fx<= prog-unit 0) (fx<= nbytes 0) (fx< off 0) (fx>= off u))
+        sm
+        (let* ((rem (fx- u off))
+               (nb (if (fx> nbytes rem) rem nbytes))
+               (u0 (fx/ off prog-unit))
+               (u1 (fx+ (fx/ (fx- (fx+ off nb) 1) prog-unit) 1)))
+          (os-fs-sim-with sm (simmedia-pages sm) (mark-prog-units-sim (simmedia-programmed sm) u0 u1)
+                          (simmedia-maybe-torn sm) (simmedia-torn-faults sm) (simmedia-pending-erase sm)
+                          (simmedia-ecc-ranges sm) (simmedia-fault-op sm) (simmedia-fault-after sm)
+                          (simmedia-op-count sm) (simmedia-erase-count sm) (simmedia-prog-bytes sm)
+                          (simmedia-ro-token sm) (simmedia-rw-promoted sm) (simmedia-epoch sm) (simmedia-ro-digest sm))))))
+
+  ;; Zero-alloc wire skip over cnt u16-length-prefixed strings; returns next offset or -1 on truncation.
+  (def- skip-wire-strs ((pl str) (off i64) (end i64) (cnt i64)) -> i64
+    (cond
+      ((fx<= cnt 0) off)
+      ((fx> (fx+ off 2) end) -1)
+      (t
+       (let ((nxt (fx+ (fx+ off 2) (bytes-u16-at pl off))))
+         (if (fx> nxt end) -1 (skip-wire-strs pl nxt end (fx- cnt 1)))))))
+
+  ;; Shared zero-alloc 2:COMMIT inline-blob scanner for os.fs_log:
+  ;; when `rec-off >= 0`, indexes `(cid -> [abs_off, ilen, 0])` into `locs`; when `rec-off < 0`, records `cid` in `ecm`.
+  ;; Returns `(vec ok map count)` (`ok == nil` on unknown op tag or truncation so callers can fall back to full decode).
+  (def os-fs-sim-walk-commit-inlines ((pl str) (off i64) (end i64) (cnt i64) (rec-off i64)
+                                      (dst any) (n i64)) -> (vec any)
+    (if (or (fx<= cnt 0) (fx>= off end))
+      (vec t dst n)
+      (let ((tag (at pl off)))
+        (cond
+          ((fx= tag 1)
+           (let ((o1 (let* ((m0 (fx+ off 1))
+                            (s1 (if (fx> (fx+ m0 94) end) -1 (skip-wire-strs pl (fx+ m0 94) end 1))))
+                       (if (or (fx< s1 0) (fx> (fx+ s1 2) end)) -1
+                         (let ((s2 (skip-wire-strs pl (fx+ s1 2) end (bytes-u16-at pl s1))))
+                           (if (or (fx< s2 0) (fx> (fx+ s2 2) end)) -1
+                             (skip-wire-strs pl (fx+ s2 2) end (fxshl (bytes-u16-at pl s2) 1))))))))
+             (if (or (fx< o1 0) (fx>= o1 end))
+               (vec nil dst n)
+               (let ((hi (at pl o1)))
+                 (cond
+                   ((fx= hi 0) (os-fs-sim-walk-commit-inlines pl (fx+ o1 1) end (fx- cnt 1) rec-off dst n))
+                   ((or (not (fx= hi 1)) (fx> (fx+ o1 3) end)) (vec nil dst n))
+                   (t
+                    (let* ((ilen (bytes-u16-at pl (fx+ o1 1)))
+                           (i0 (fx+ o1 3))
+                           (nxt (fx+ i0 ilen)))
+                      (if (fx> nxt end)
+                        (vec nil dst n)
+                        (let ((c (sub pl (fx+ off 9) (fx+ off 41))))
+                          (cond
+                            ((fx>= rec-off 0)
+                             (os-fs-sim-walk-commit-inlines pl nxt end (fx- cnt 1) rec-off
+                               (put dst c (vec (fx+ rec-off (fx+ 28 i0)) ilen 0))
+                               (if (has dst c) n (fx+ n 1))))
+                            ((has dst c)
+                             (os-fs-sim-walk-commit-inlines pl nxt end (fx- cnt 1) rec-off dst n))
+                            (t
+                             (os-fs-sim-walk-commit-inlines pl nxt end (fx- cnt 1) rec-off
+                               (put dst c t) (fx+ n 1)))))))))))))
+          ((and (fx= tag 2) (fx<= (fx+ off 9) end))
+           (os-fs-sim-walk-commit-inlines pl (fx+ off 9) end (fx- cnt 1) rec-off dst n))
+          (t (vec nil dst n))))))
+
+  ;; Return the count of erase blocks occupied by the active log ring without allocating a Superblock (zero-idiv for 4 KiB eb).
+  (def os-fs-sim-active-occ-blks-raw ((dseq i64) (ls i64) (rc i64) (rh i64) (rt i64) (eb i64)) -> i64
+    (cond
+      ((fx= dseq 0) 0)
+      ((fx= eb 4096)
+       (let* ((le (fx+ ls rc)) (b-h (fxshr rh 12)) (b-t (fxshr (fx+ rt 4095) 12)))
+         (cond
+           ((fx< rh rt) (fx- b-t b-h))
+           ((fx< b-t b-h) (fx+ (fx- (fxshr le 12) b-h) (fx- b-t (fxshr ls 12))))
+           (t (fxshr rc 12)))))
+      (t
+       (let* ((le (fx+ ls rc)) (tot (fx/ rc eb)) (b-h (fx/ rh eb)) (b-t (fx/ (fx+ rt (fx- eb 1)) eb)))
+         (cond
+           ((fx< rh rt) (fx- b-t b-h))
+           ((fx< b-t b-h) (fx+ (fx- (fx/ le eb) b-h) (fx- b-t (fx/ ls eb))))
+           (t tot))))))
+
+  ;; Return the count of erase blocks currently occupied by the active log ring in `sb`.
+  (def os-fs-sim-active-occ-blks ((sb Superblock) (eb i64)) -> i64
+    (os-fs-sim-active-occ-blks-raw (superblock-durable-seq sb) (superblock-log-start sb)
+                                   (superblock-ring-cap sb) (superblock-ring-head sb)
+                                   (superblock-ring-tail sb) eb))
+
+  ;; Remove erased local object ID `lid` from a peer's remote-ID map and record its tombstone sequence.
+  (def- erase-peer-map ((rids (list i64)) (idm (map i64 i64)) (erm (map i64 i64)) (lid i64) (lseq i64))
+      -> (pair (map i64 i64) (map i64 i64))
+    (if (null rids)
+      (cons idm erm)
+      (let ((rid (car rids)))
+        (if (fx= (get idm rid) lid)
+          (erase-peer-map (cdr rids) (del idm rid) (put erm rid lseq) lid lseq)
+          (erase-peer-map (cdr rids) idm erm lid lseq)))))
+
+  ;; Tombstone erased object ID `oid` across all SyncPeerState entries of a Space.
+  (def os-fs-sim-tombstone-sync-peers ((oid i64) (peers (map str SyncPeerState))) -> (map str SyncPeerState)
+    (map-fold (lambda ((a (map str SyncPeerState)) (k str) (v SyncPeerState)) -> (map str SyncPeerState)
+                (let ((pr (erase-peer-map (map-keys (syncpeerstate-id-map v)) (syncpeerstate-id-map v)
+                                          (syncpeerstate-erased-remote-ids v) oid (syncpeerstate-last-remote-seq v))))
+                  (put a k (make-syncpeerstate (syncpeerstate-peer-id v) (syncpeerstate-remote-space-id v)
+                                               (syncpeerstate-last-remote-seq v) (car pr) (cdr pr)))))
+              peers peers))
+
+  ;; Apply persisted PolicyFloor tightening onto ObjectMeta `om` when present in `flrs`.
+  (def os-fs-sim-apply-policy-floor ((om ObjectMeta) (flrs (map i64 PolicyFloor))) -> ObjectMeta
+    (let ((pf (get-or flrs (objectmeta-obj-id om) nil)))
+      (if (null pf)
+        om
+        (let* ((c0 (objectmeta-conf-cls om)) (s0 (objectmeta-allowed-sinks om))
+               (f0 (objectmeta-origin-foreign om)) (se0 (objectmeta-sealed om)) (p0 (objectmeta-policy-epoch om))
+               (c1 (if (fx> (policyfloor-min-conf-cls pf) c0) (policyfloor-min-conf-cls pf) c0))
+               (s1 (fxand s0 (policyfloor-max-allowed-sinks pf)))
+               (f1 (if (fx> (policyfloor-origin-foreign pf) f0) (policyfloor-origin-foreign pf) f0))
+               (se1 (if (fx> (policyfloor-ever-sealed pf) se0) (policyfloor-ever-sealed pf) se0))
+               (pe1 (if (fx> (policyfloor-max-policy-epoch pf) p0) (policyfloor-max-policy-epoch pf) p0)))
+          (if (and (fx= c1 c0) (fx= s1 s0) (fx= f1 f0) (fx= se1 se0) (fx= pe1 p0))
+            om
+            (make-objectmeta (objectmeta-obj-id om) (objectmeta-cid om) (objectmeta-type-bit om) c1 se1 s1 f1 pe1
+                             (objectmeta-owner-dom om) (objectmeta-size om) (objectmeta-created-ms om)
+                             (objectmeta-updated-ms om) (objectmeta-rev om) (objectmeta-label om)
+                             (objectmeta-tags om) (objectmeta-attrs om)))))))
+
+  ;; Collect all object root CIDs referenced by live entries map `ents`.
+  (def os-fs-sim-collect-cid-set-ents ((ents (map i64 ObjectMeta)) (acc (map str bool))) -> (map str bool)
+    (map-fold (lambda ((a (map str bool)) (k i64) (v ObjectMeta)) -> (map str bool) (put a (objectmeta-cid v) t)) acc ents))
+
+  ;; Collect all object root CIDs referenced across retained snapshots `snps`.
+  (def os-fs-sim-collect-cid-set-snps ((snps (map i64 SnapshotRecord)) (acc (map str bool))) -> (map str bool)
+    (map-fold (lambda ((a (map str bool)) (k i64) (v SnapshotRecord)) -> (map str bool)
+                (os-fs-sim-collect-cid-set-ents (snapshotrecord-entries v) a)) acc snps)))

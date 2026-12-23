@@ -145,13 +145,7 @@ theorem ord32_lt_2pow32 (x : F32Bits) (hx : x.Valid) : ord32 x < 2 ^ 32 := by
   unfold ord32
   have hm := f32_mag_lt x hx
   have hb := f32_toBitsNat_lt x hx
-  cases hnan : x.isNaN
-  · cases hz : x.isZero
-    · cases hs : x.sign
-      · simp [hs, F32Bits.toBitsNat]; omega
-      · simp [hs, F32Bits.toBitsNat]; omega
-    · simp
-  · simp
+  cases x.isNaN <;> cases x.isZero <;> cases hs : x.sign <;> simp [hs, F32Bits.toBitsNat] <;> omega
 
 /-- `+0.0` and `-0.0` both canonicalize to `0x80000000` (`2^31`). -/
 theorem ord32_zero_canon :
@@ -178,43 +172,31 @@ theorem ord32_monotone (a b : F32Bits) (ha : a.Valid) (hb : b.Valid)
   have hzb_iff := f32_mag_zero_iff b hb
   unfold f32Lt at hlt
   cases hza : a.isZero <;> cases hzb : b.isZero
-  · simp only [hza, hzb, Bool.false_eq_true, ite_false] at hlt
-    have hma_pos : 0 < a.mag := by
-      cases hm : a.mag with
-      | zero => rw [hza_iff.mp hm] at hza; cases hza
-      | succ _ => omega
-    have hmb_pos : 0 < b.mag := by
-      cases hm : b.mag with
-      | zero => rw [hzb_iff.mp hm] at hzb; cases hzb
-      | succ _ => omega
+  . simp only [hza, hzb, Bool.false_eq_true, ite_false] at hlt
+    have hma_pos : 0 < a.mag := Nat.pos_of_ne_zero fun hm => by rw [hza_iff.mp hm] at hza; cases hza
+    have hmb_pos : 0 < b.mag := Nat.pos_of_ne_zero fun hm => by rw [hzb_iff.mp hm] at hzb; cases hzb
     cases hsa : a.sign <;> cases hsb : b.sign
-    · simp [hsa, hsb] at hlt
+    . simp [hsa, hsb] at hlt
       rw [ord32_pos_eq a ha hna hza hsa, ord32_pos_eq b hb hnb hzb hsb]
       omega
-    · simp [hsa, hsb] at hlt
-    · rw [ord32_neg_eq a ha hna hza hsa, ord32_pos_eq b hb hnb hzb hsb]
+    . simp [hsa, hsb] at hlt
+    . rw [ord32_neg_eq a ha hna hza hsa, ord32_pos_eq b hb hnb hzb hsb]
       omega
-    · simp [hsa, hsb] at hlt
+    . simp [hsa, hsb] at hlt
       rw [ord32_neg_eq a ha hna hza hsa, ord32_neg_eq b hb hnb hzb hsb]
       omega
-  · simp only [hza, hzb, Bool.false_eq_true, ite_false, ite_true] at hlt
-    have hma_pos : 0 < a.mag := by
-      cases hm : a.mag with
-      | zero => rw [hza_iff.mp hm] at hza; cases hza
-      | succ _ => omega
+  . simp only [hza, hzb, Bool.false_eq_true, ite_false, ite_true] at hlt
+    have hma_pos : 0 < a.mag := Nat.pos_of_ne_zero fun hm => by rw [hza_iff.mp hm] at hza; cases hza
     rw [ord32_neg_eq a ha hna hza hlt]
     have hob : ord32 b = 2 ^ 31 := by simp [ord32, hnb, hzb]
     omega
-  · simp only [hza, hzb, Bool.false_eq_true, ite_true, Bool.not_false, and_true] at hlt
-    have hmb_pos : 0 < b.mag := by
-      cases hm : b.mag with
-      | zero => rw [hzb_iff.mp hm] at hzb; cases hzb
-      | succ _ => omega
-    have hsb : b.sign = false := by cases h : b.sign <;> simp [h] at hlt ⊢
+  . simp only [hza, hzb, Bool.false_eq_true, ite_true, Bool.not_false, and_true] at hlt
+    have hmb_pos : 0 < b.mag := Nat.pos_of_ne_zero fun hm => by rw [hzb_iff.mp hm] at hzb; cases hzb
+    have hsb : b.sign = false := by cases h : b.sign <;> simp [h] at hlt |-
     rw [ord32_pos_eq b hb hnb hzb hsb]
     have hoa : ord32 a = 2 ^ 31 := by simp [ord32, hna, hza]
     omega
-  · simp [hza, hzb] at hlt
+  . simp [hza, hzb] at hlt
 
 /-- Non-strict monotonicity of `ord32` over all valid non-NaN binary32 values. -/
 theorem ord32_monotone_le (a b : F32Bits) (ha : a.Valid) (hb : b.Valid)
@@ -233,32 +215,12 @@ theorem ord32_monotone_le (a b : F32Bits) (ha : a.Valid) (hb : b.Valid)
 /-- Helper: bit `i` of `2^31 + m` for `m < 2^31`. -/
 theorem testBit_pow31_add (m i : Nat) (hm : m < 2 ^ 31) :
     (2 ^ 31 + m).testBit i = (if i = 31 then true else m.testBit i) := by
-  by_cases hi : i < 31
-  · have hne : i ≠ 31 := by omega
-    simp only [hne, ite_false, Nat.testBit, Nat.shiftRight_eq_div_pow]
-    have hpow : 2 ^ 31 = 2 ^ i * 2 ^ (31 - i) := by
-      rw [← Nat.pow_add]; congr 1; omega
-    have hdiv : (2 ^ 31 + m) / 2 ^ i = 2 ^ (31 - i) + m / 2 ^ i := by
-      rw [hpow, Nat.mul_add_div (Nat.two_pow_pos i)]
-    have heven : 2 ^ (31 - i) % 2 = 0 := by
-      have : 2 ^ (31 - i) = 2 * 2 ^ (31 - i - 1) := by
-        rw [Nat.mul_comm, ← Nat.pow_succ]; congr 1; omega
-      rw [this]; omega
-    rw [hdiv, Nat.and_comm 1, Nat.and_comm 1, Nat.and_one_is_mod, Nat.and_one_is_mod]
-    have hmod : (2 ^ (31 - i) + m / 2 ^ i) % 2 = (m / 2 ^ i) % 2 := by omega
-    rw [hmod]
-  · by_cases hi31 : i = 31
-    · subst hi31
-      simp only [ite_true, Nat.testBit, Nat.shiftRight_eq_div_pow]
-      have : (2 ^ 31 + m) / 2 ^ 31 = 1 := by omega
-      rw [this]; rfl
-    · have hgt : 32 ≤ i := by omega
-      have hle : 2 ^ 32 ≤ 2 ^ i := Nat.pow_le_pow_right (by omega) hgt
-      have h1 : (2 ^ 31 + m).testBit i = false :=
-        Nat.testBit_lt_two_pow (by omega : 2 ^ 31 + m < 2 ^ i)
-      have h2 : m.testBit i = false :=
-        Nat.testBit_lt_two_pow (by omega : m < 2 ^ i)
-      simp [hi31, h1, h2]
+  rcases Nat.lt_trichotomy i 31 with hi | rfl | hi
+  . simp [Nat.testBit_two_pow_add_gt hi, Nat.ne_of_lt hi]
+  . rw [Nat.testBit_two_pow_add_eq, Nat.testBit_lt_two_pow hm]; simp
+  . have h1 : 2 ^ 32 <= 2 ^ i := Nat.pow_le_pow_right (by omega) hi
+    simp [Nat.ne_of_gt hi, Nat.testBit_lt_two_pow (by omega : 2 ^ 31 + m < 2 ^ i),
+      Nat.testBit_lt_two_pow (by omega : m < 2 ^ i)]
 
 /-- Bitwise `UInt32` `ord32U32` agrees identically with arithmetic `ord32`. -/
 theorem ord32_u32_eq (x : F32Bits) (hx : x.Valid) :
@@ -271,68 +233,49 @@ theorem ord32_u32_eq (x : F32Bits) (hx : x.Valid) :
     rw [UInt32.toNat_ofNat', Nat.mod_eq_of_lt hb]
   have hmaskNat : (0x80000000 : UInt32).toNat = 2 ^ 31 := rfl
   cases hnan : x.isNaN
-  · cases hz : x.isZero
-    · simp only [Bool.false_eq_true, ite_false]
+  . cases hz : x.isZero
+    . simp only [Bool.false_eq_true, ite_false]
       cases hs : x.sign
-      · have hbits : x.toBitsNat = x.mag := by simp [F32Bits.toBitsNat, hs]
-        have hlt31 : x.toBitsNat < 2 ^ 31 := by omega
+      . have hlt31 : x.toBitsNat < 2 ^ 31 := by simp [F32Bits.toBitsNat, hs]; omega
+        have hx31 := Nat.testBit_lt_two_pow hlt31
         have handNat : (x.toUInt32 &&& (0x80000000 : UInt32)).toNat = 0 := by
           rw [UInt32.toNat_and, htoNat, hmaskNat]
           apply Nat.eq_of_testBit_eq
           intro i
-          rw [Nat.testBit_and, Nat.zero_testBit]
+          rw [Nat.testBit_and, Nat.zero_testBit, Nat.testBit_two_pow]
           by_cases hi : i = 31
-          · subst hi
-            have : x.toBitsNat.testBit 31 = false := Nat.testBit_lt_two_pow hlt31
-            simp [this]
-          · have hne : 31 ≠ i := fun h => hi h.symm
-            have : (2 ^ 31).testBit i = false := by
-              rw [Nat.testBit_two_pow]; simp [hne]
-            simp [this]
+          . subst hi; simp [hx31]
+          . simp [Ne.symm hi]
         have hand : (x.toUInt32 &&& (0x80000000 : UInt32)) = 0 :=
           UInt32.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq handNat)
         simp only [hand, bne_self_eq_false, Bool.false_eq_true, ite_false]
         rw [UInt32.toNat_xor, htoNat, hmaskNat]
         apply Nat.eq_of_testBit_eq
         intro i
-        rw [Nat.testBit_xor, Nat.add_comm x.toBitsNat (2 ^ 31),
-            testBit_pow31_add x.toBitsNat i hlt31]
+        rw [Nat.testBit_xor, Nat.add_comm x.toBitsNat (2 ^ 31), testBit_pow31_add x.toBitsNat i hlt31,
+          Nat.testBit_two_pow]
         by_cases hi31 : i = 31
-        · subst hi31
-          have hx31 : x.toBitsNat.testBit 31 = false := Nat.testBit_lt_two_pow hlt31
-          have h2 : (2 ^ 31).testBit 31 = true := by rw [Nat.testBit_two_pow]; simp
-          simp [hx31, h2]
-        · have hne : 31 ≠ i := fun h => hi31 h.symm
-          have h2 : (2 ^ 31).testBit i = false := by
-            rw [Nat.testBit_two_pow]; simp [hne]
-          simp [hi31, h2]
-      · have hbits : x.toBitsNat = 2 ^ 31 + x.mag := by simp [F32Bits.toBitsNat, hs]
+        . subst hi31; simp [hx31]
+        . simp [hi31, Ne.symm hi31]
+      . have hbits : x.toBitsNat = 2 ^ 31 + x.mag := by simp [F32Bits.toBitsNat, hs]
+        have hnz : (x.toUInt32 &&& (0x80000000 : UInt32)).toNat = 2 ^ 31 := by
+          rw [UInt32.toNat_and, htoNat, hmaskNat, hbits]
+          apply Nat.eq_of_testBit_eq
+          intro i
+          rw [Nat.testBit_and, testBit_pow31_add x.mag i hm, Nat.testBit_two_pow]
+          by_cases hi : i = 31
+          . subst hi; simp
+          . simp [hi, Ne.symm hi]
         have hand : (x.toUInt32 &&& (0x80000000 : UInt32)) != 0 := by
-          have hnz : (x.toUInt32 &&& (0x80000000 : UInt32)).toNat = 2 ^ 31 := by
-            rw [UInt32.toNat_and, htoNat, hmaskNat]
-            apply Nat.eq_of_testBit_eq
-            intro i
-            rw [Nat.testBit_and]
-            by_cases hi : i = 31
-            · subst hi
-              have hx31 : x.toBitsNat.testBit 31 = true := by
-                rw [hbits, testBit_pow31_add x.mag 31 hm]; simp
-              have h2 : (2 ^ 31).testBit 31 = true := by rw [Nat.testBit_two_pow]; simp
-              rw [hx31, h2]; rfl
-            · have hne : 31 ≠ i := fun h => hi h.symm
-              have h2 : (2 ^ 31).testBit i = false := by
-                rw [Nat.testBit_two_pow]; simp [hne]
-              rw [h2]; simp
           simp only [bne_iff_ne, ne_eq]
           intro hzero
           rw [hzero] at hnz
           simp at hnz
         simp only [hand, ite_true]
-        have hnot : (~~~x.toUInt32).toNat = 2 ^ 32 - 1 - x.toUInt32.toNat :=
-          BitVec.toNat_not
+        have hnot : (~~~x.toUInt32).toNat = 2 ^ 32 - 1 - x.toUInt32.toNat := BitVec.toNat_not
         rw [hnot, htoNat]
-    · simp
-  · simp
+    . simp
+  . simp
 
 /-! ## 2. 64-bit total-order `rankKey` -/
 
@@ -395,57 +338,51 @@ theorem argmaxAux_spec (keys : Nat → Nat) :
       (argmaxAux keys n = none → ∀ j < n, keys j = 0) := by
   intro n
   induction n with
-  | zero =>
-    constructor
-    · intro bi bk h; simp [argmaxAux] at h
-    · intro _ j hj; omega
+  | zero => exact .intro (fun bi bk h => by simp [argmaxAux] at h) (fun _ j hj => by omega)
   | succ n ih =>
-    obtain ⟨ihSome, ihNone⟩ := ih
+    have .intro ihSome ihNone := ih
     simp only [argmaxAux]
     cases hprev : argmaxAux keys n with
     | none =>
       have hall0 := ihNone hprev
-      constructor
-      · intro bi bk h
-        by_cases hpos : keys n > 0
-        · simp only [hpos, ite_true, Option.some.injEq, Prod.mk.injEq] at h
-          obtain ⟨rfl, rfl⟩ := h
-          refine ⟨by omega, rfl, hpos, ?_⟩
-          intro j hj
-          by_cases hjn : j = n
-          · subst hjn; exact Nat.le_refl _
-          · have := hall0 j (by omega); omega
-        · simp only [hpos, ite_false] at h; cases h
-      · intro h j hj
-        by_cases hpos : keys n > 0
-        · simp only [hpos, ite_true] at h; cases h
-        · by_cases hjn : j = n
-          · subst hjn; omega
-          · exact hall0 j (by omega)
+      by_cases hpos : keys n > 0
+      . simp only [hpos, reduceIte, Option.some.injEq, Prod.mk.injEq, reduceCtorEq, false_implies, and_true]
+        intro bi bk h
+        have .intro h1 h2 := h
+        subst h1 h2
+        refine .intro (by omega) (.intro rfl (.intro hpos fun j hj => ?_))
+        rcases Nat.lt_or_ge j n with h | h
+        . have := hall0 j h; omega
+        . obtain rfl : j = n := by omega
+          exact Nat.le_refl _
+      . simp only [hpos, reduceIte, reduceCtorEq, false_implies]
+        refine .intro (fun _ _ => trivial) fun _ j hj => ?_
+        rcases Nat.lt_or_ge j n with h | h
+        . exact hall0 j h
+        . obtain rfl : j = n := by omega
+          omega
     | some p =>
-      obtain ⟨bi0, bk0⟩ := p
-      obtain ⟨hbi0, hkb0, hpos0, hmax0⟩ := ihSome bi0 bk0 hprev
-      constructor
-      · intro bi bk h
-        by_cases hgt : keys n > bk0
-        · simp only [hgt, ite_true, Option.some.injEq, Prod.mk.injEq] at h
-          obtain ⟨rfl, rfl⟩ := h
-          refine ⟨by omega, rfl, by omega, ?_⟩
-          intro j hj
-          by_cases hjn : j = n
-          · subst hjn; exact Nat.le_refl _
-          · have := hmax0 j (by omega); omega
-        · simp only [hgt, ite_false, Option.some.injEq, Prod.mk.injEq] at h
-          obtain ⟨rfl, rfl⟩ := h
-          refine ⟨by omega, hkb0, hpos0, ?_⟩
-          intro j hj
-          by_cases hjn : j = n
-          · subst hjn; omega
-          · exact hmax0 j (by omega)
-      · intro h
-        by_cases hgt : keys n > bk0
-        · simp only [hgt, ite_true] at h; cases h
-        · simp only [hgt, ite_false] at h; cases h
+      have .mk bi0 bk0 := p
+      have .intro hbi0 (.intro hkb0 (.intro hpos0 hmax0)) := ihSome bi0 bk0 hprev
+      by_cases hgt : keys n > bk0
+      . simp only [hgt, reduceIte, Option.some.injEq, Prod.mk.injEq, reduceCtorEq, false_implies, and_true]
+        intro bi bk h
+        have .intro h1 h2 := h
+        subst h1 h2
+        refine .intro (by omega) (.intro rfl (.intro (by omega) fun j hj => ?_))
+        rcases Nat.lt_or_ge j n with h | h
+        . have := hmax0 j h; omega
+        . obtain rfl : j = n := by omega
+          exact Nat.le_refl _
+      . simp only [hgt, reduceIte, Option.some.injEq, Prod.mk.injEq, reduceCtorEq, false_implies, and_true]
+        intro bi bk h
+        have .intro h1 h2 := h
+        subst h1 h2
+        refine .intro (by omega) (.intro hkb0 (.intro hpos0 fun j hj => ?_))
+        rcases Nat.lt_or_ge j n with h | h
+        . exact hmax0 j h
+        . obtain rfl : j = n := by omega
+          omega
 
 /-- Count of indices `j < n` with `keys j > 0`. -/
 def countPos (keys : Nat → Nat) : Nat → Nat
@@ -477,23 +414,19 @@ theorem countPos_maskIdx (keys : Nat → Nat) (idx : Nat) (hpos : keys idx > 0) 
     intro hlt
     simp only [countPos, maskIdx]
     by_cases hni : n = idx
-    · subst hni
-      have heq : countPos (maskIdx keys n) n = countPos keys n := by
-        have haux : ∀ k ≤ n, countPos (maskIdx keys n) k = countPos keys k := by
-          intro k
-          induction k with
-          | zero => intro _; rfl
-          | succ k ihk =>
-            intro hk
-            simp only [countPos, maskIdx]
-            have hkne : k ≠ n := by omega
-            simp only [hkne, ite_false]
-            rw [ihk (by omega)]
-        exact haux n (Nat.le_refl _)
-      rw [heq]
+    . subst hni
+      have haux : forall k, k <= n -> countPos (maskIdx keys n) k = countPos keys k := by
+        intro k
+        induction k with
+        | zero => intro _; rfl
+        | succ k ihk =>
+          intro hk
+          have hkne : Not (k = n) := by omega
+          simp only [countPos, maskIdx, hkne, ite_false]
+          rw [ihk (by omega)]
+      rw [haux n (Nat.le_refl _)]
       simp only [ite_true, gt_iff_lt, Nat.lt_irrefl, ite_false, Nat.add_zero, hpos]
-    · have : idx < n := by omega
-      have hsub := ih this
+    . have hsub := ih (by omega)
       simp only [hni, ite_false]
       split <;> omega
 
@@ -584,24 +517,9 @@ theorem topk_distinct_and_sorted (E : Nat) :
             intro heq
             exact hne (hinj b hbE bi hbiE (by omega) heq)
           omega
-        · have hpwUnmask : ∀ (l : List Nat),
-              l.Pairwise (fun a b => maskIdx keys bi b < maskIdx keys bi a) →
-              (∀ x ∈ l, x ≠ bi) →
-              l.Pairwise (fun a b => keys b < keys a) := by
-            intro l
-            induction l with
-            | nil => intro _ _; exact List.Pairwise.nil
-            | cons x xs ihx =>
-              intro hp hne'
-              obtain ⟨hx, hxs⟩ := List.pairwise_cons.mp hp
-              have hxne := hne' x List.mem_cons_self
-              refine List.Pairwise.cons ?_ (ihx hxs fun y hy => hne' y (List.mem_cons_of_mem _ hy))
-              intro b hb
-              have hbne := hne' b (List.mem_cons_of_mem _ hb)
-              have hxb := hx b hb
-              simp only [maskIdx, hxne, hbne, ite_false] at hxb
-              exact hxb
-          exact hpwUnmask _ hpw (fun x hx => (hkey_tail x hx).1)
+        . refine List.Pairwise.imp_of_mem (fun {a b} ha hb h => ?_) hpw
+          rw [(hkey_tail a ha).2, (hkey_tail b hb).2] at h
+          exact h
       · intro e he u hu hnotmem
         have hu_ne_bi : u ≠ bi := fun h => hnotmem (List.mem_cons.mpr (Or.inl h))
         have hu_not_tail : u ∉ topkSelect E (maskIdx keys bi) k :=
@@ -662,22 +580,15 @@ theorem count_mem_range_lt :
   | nil => intro n _; simp
   | cons x xs ih =>
     intro n hnd
-    obtain ⟨hx_not_mem, hnd_xs⟩ := List.nodup_cons.mp hnd
+    have .intro hx_not_mem hnd_xs := List.nodup_cons.mp hnd
     simp only [List.filter_cons, List.mem_cons]
     by_cases hxn : x = n
-    · subst hxn
-      have h1 : decide (x < x + 1) = true := by simp
-      have h2 : decide (x < x) = false := by simp
-      simp only [h1, h2, Bool.false_eq_true, ite_true, ite_false, List.length_cons,
-                 ih x hnd_xs, hx_not_mem, or_false]
-    · have heq_dec : decide (x < n + 1) = decide (x < n) := by
+    . subst hxn
+      simp [ih x hnd_xs, hx_not_mem]
+    . have heq_dec : decide (x < n + 1) = decide (x < n) := by
         apply Bool.eq_iff_iff.mpr; simp; omega
-      have hne_sym : ¬(n = x) := fun h => hxn h.symm
       rw [heq_dec]
-      cases hdec : decide (x < n)
-      · simp only [Bool.false_eq_true, ite_false, ih n hnd_xs, hne_sym, false_or]
-      · simp only [ite_true, List.length_cons, ih n hnd_xs, hne_sym, false_or]
-        omega
+      cases hdec : decide (x < n) <;> simp [ih n hnd_xs, Ne.symm hxn] <;> omega
 
 theorem countPos_group_mask (groupSize : Nat) (hgs : 0 < groupSize)
     (selectedGroups : List Nat) (hnd : selectedGroups.Nodup)
@@ -751,16 +662,14 @@ theorem group_limited_valid
     intro i hi j hj _ heq
     exact (rankKey_injective _ _ i j (by omega) (by omega) heq).2
   have hgCount : countPos groupKeys nGroup = nGroup := by
-    have haux : ∀ m ≤ nGroup, countPos groupKeys m = m := by
+    have haux : forall m, m <= nGroup -> countPos groupKeys m = m := by
       intro m
       induction m with
       | zero => intro _; rfl
       | succ m ihm =>
         intro hm
-        simp only [countPos]
-        rw [ihm (by omega)]
         have hpos : groupKeys m > 0 := rankKey_pos _ _ (by omega)
-        simp [hpos]
+        simp [countPos, ihm (by omega), hpos]
     exact haux nGroup (Nat.le_refl _)
   obtain ⟨hgLen, hgMem, hgNodup, _, _⟩ :=
     topk_distinct_and_sorted nGroup topkGroup groupKeys hgInj (by omega)
@@ -793,24 +702,9 @@ theorem group_limited_valid
     · exact hm
     · simp [hm] at hePos
   refine ⟨hgLen.symm ▸ htgLo, hgLen, hgNodup, hgLt, heLen.symm ▸ hKLo, heLen, heNodup, ?_, heInGroup⟩
-  have hPwAll : ∀ (l : List Nat),
-      l.Pairwise (fun a b => maskedKeys b < maskedKeys a) →
-      (∀ e ∈ l, (e / groupSize) ∈ selGroups) →
-      l.Pairwise (fun a b => rankKey (expertScores b) b < rankKey (expertScores a) a) := by
-    intro l
-    induction l with
-    | nil => intro _ _; exact List.Pairwise.nil
-    | cons x xs ih =>
-      intro hp hmem'
-      obtain ⟨hx, hxs⟩ := List.pairwise_cons.mp hp
-      have hxG := hmem' x List.mem_cons_self
-      refine List.Pairwise.cons ?_ (ih hxs fun y hy => hmem' y (List.mem_cons_of_mem _ hy))
-      intro b hb
-      have hbG := hmem' b (List.mem_cons_of_mem _ hb)
-      have hxb := hx b hb
-      unfold maskedKeys groupMaskKeys at hxb
-      simp only [hxG, hbG, ite_true] at hxb
-      exact hxb
-  exact hPwAll selExperts hePw (fun e he => (heInGroup e he).2)
+  refine List.Pairwise.imp_of_mem (fun {a b} ha hb h => ?_) hePw
+  unfold maskedKeys groupMaskKeys at h
+  simp only [(heInGroup a ha).2, (heInGroup b hb).2, ite_true] at h
+  exact h
 
 end AlienMoE.Router

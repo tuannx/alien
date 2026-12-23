@@ -1,0 +1,372 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/w4i_soft_fma_pa_test.aln -- Verification gate for Wave-4I Commit 3 (Fix A):
+;;; shared module-level preserve-all x86-64 soft-FMA runtime leaves (`rt_fma_soft_*_pa`, RA profitability-gated).
+;;; Exercises all 4 scalar soft-FMA/FMSUB leaves under live GPR + xmm3..xmm15 + live-r11 pressure,
+;;; pins all 4 direct `call <rt_*_pa>` edges, verifies trivial 0-live-across leaf calls base helper directly,
+;;; verifies Win64 cross-compile (`--target x86-64-pc-windows-msvc --out-obj`) emits 0 `_pa` refs,
+;;; verifies `-Os` lifted lambdas with `f64-fma`/`f32-fma` link & run with 0 `_pa` leaves,
+;;; and verifies AVX2 & `ALIEN_NO_AVX2=1` bit-exact parity against `alien-eval` plus `alien-ir-verify --file`.
+;;; Usage: [ALIEN=...] [EVAL=...] [IRV=...] [SELFTEST_COMP=...] ./tests/multi_target/w4i_soft_fma_pa_test.aln [work-dir]
+
+(import sh :as sh)
+(import w4i_harness :as h)
+
+;; Main corpus: live-pressure f32/f64 FMA callers, trivial 0-live-across leaf, `-Os` lambda map, and live-r11 stress.
+(def- corpus () -> str
+  (cat
+    ";; 1-site functions with high live GPR + XMM pressure across scalar FMA ops.\n"
+    "(def one-fma-f32 ((v &f32-vec) (i i64) (a f64) (b f64) (c f64)\n"
+    "                  (x0 f64) (x1 f64) (x2 f64) (x3 f64) (x4 f64) (x5 f64) (x6 f64) (x7 f64)) -> f64\n"
+    "  (let* ((k (fx+ (fx* i 3) 1))\n"
+    "         (r (f32-fma a b c))\n"
+    "         (s (f64+ (f64+ (f64+ x0 x1) (f64+ x2 x3)) (f64+ (f64+ x4 x5) (f64+ x6 x7)))))\n"
+    "    (f64+ (f64+ r s) (f32-vec-ref v (fxand k 15)))))\n"
+    "(def one-fma-f64 ((v &f64-vec) (i i64) (a f64) (b f64) (c f64)\n"
+    "                  (x0 f64) (x1 f64) (x2 f64) (x3 f64) (x4 f64) (x5 f64) (x6 f64) (x7 f64)) -> f64\n"
+    "  (let* ((k (fx+ (fx* i 5) 2))\n"
+    "         (r (f64-fma a b c))\n"
+    "         (s (f64+ (f64+ (f64+ x0 x1) (f64+ x2 x3)) (f64+ (f64+ x4 x5) (f64+ x6 x7)))))\n"
+    "    (f64+ (f64+ r s) (f64-vec-ref v (fxand k 15)))))\n"
+    ";; Under `--fp-contract=fast`, `(f64- c (f64* a b))` contracts to `l.fmsub` -> `rt_fmsub_soft_f64_pa`.\n"
+    "(def one-fmsub-f64 ((v &f64-vec) (i i64) (a f64) (b f64) (c f64)\n"
+    "                    (x0 f64) (x1 f64) (x2 f64) (x3 f64) (x4 f64) (x5 f64) (x6 f64) (x7 f64)) -> f64\n"
+    "  (let* ((k (fx+ (fx* i 9) 4))\n"
+    "         (r (f64- c (f64* a b)))\n"
+    "         (s (f64+ (f64+ (f64+ x0 x1) (f64+ x2 x3)) (f64+ (f64+ x4 x5) (f64+ x6 x7)))))\n"
+    "    (f64+ (f64+ r s) (f64-vec-ref v (fxand k 15)))))\n"
+    ";; Trivial 0-live-across leaf & low-pressure (<4 saves) leaf: RA profitability gate keeps direct `rt_fma_soft_f64`.\n"
+    "(def trivial-fma-f64 ((a f64) (b f64) (c f64)) -> f64 (f64-fma a b c))\n"
+    "(def low-live-fma-f64 ((a f64) (b f64) (c f64) (x0 f64)) -> f64 (f64+ (f64-fma a b c) x0))\n"
+    ";; Exact profitability boundary (`min-k = 4`): data-dependent chains pin exactly 3 vs 4 live `xmm3..xmm6` regs.\n"
+    "(def boundary-3-save-fma-f64 ((a f64) (b f64) (c f64) (x0 f64) (x1 f64) (x2 f64)) -> f64\n"
+    "  (let* ((r (f64-fma a b c)) (t0 (f64* (f64+ r x0) x1))) (f64+ t0 x2)))\n"
+    "(def boundary-4-save-fma-f64 ((a f64) (b f64) (c f64) (x0 f64) (x1 f64) (x2 f64) (x3 f64)) -> f64\n"
+    "  (let* ((r (f64-fma a b c)) (t0 (f64* (f64+ r x0) x1))) (f64* (f64+ t0 x2) x3)))\n"
+    ";; Live-r11 + nil-store + R2 peephole stress across soft-FMA `_pa` calls (exercises post-RA r11 liveness).\n"
+    "(def live-r11-fma ((v &f64-vec) (n i64) (a f64) (b f64) (c f64)\n"
+    "                   (x0 f64) (x1 f64) (x2 f64) (x3 f64) (x4 f64) (x5 f64)) -> f64\n"
+    "  (let* ((p0 (cons nil (cons nil (cons nil (cons nil nil)))))\n"
+    "         (p1 (cons nil (cons nil (cons nil (cons nil p0)))))\n"
+    "         (m (fx+ (fx* n 11) (length p1)))\n"
+    "         (r1 (f64-fma a b c))\n"
+    "         (r2 (f32-fma a b (f64- 0.0 c)))\n"
+    "         (p2 (cons nil (cons nil (cons nil (cons nil p1)))))\n"
+    "         (idx (fxand (fx+ m (length p2)) 15)))\n"
+    "    (f64+ (f64+ (f64+ r1 r2) (f64+ (f64+ (f64+ x0 x1) (f64+ x2 x3)) (f64+ x4 x5))) (f64-vec-ref v idx))))\n"
+    "(def- map-f64s (fn (xs (list f64)) (acc (list f64))) -> (list f64)\n"
+    "  (if (null xs) (reverse acc) (map-f64s fn (cdr xs) (cons (funcall fn (car xs)) acc))))\n"
+    "(def- sum-f64s ((xs (list f64)) (acc f64)) -> f64\n"
+    "  (if (null xs) acc (sum-f64s (cdr xs) (f64+ acc (car xs)))))\n"
+    ";; Demonstrably profitable lifted lambdas (>= 4 live unboxed values across FMA): call `rt_fma_soft_*_pa` at `-O2`\n"
+    ";; and base `rt_fma_soft_*` (0 `_pa` leaves) at `-Os`.\n"
+    "(def lambda-fma-sum ((vf f64-vec) (xs (list f64)) (a f64) (b f64)) -> f64\n"
+    "  (let* ((ys (map-f64s (lambda ((x f64)) -> f64\n"
+    "                         (let* ((u (f64+ x (f64+ a b)))\n"
+    "                                (k0 (f64-vec-ref vf 0)) (k1 (f64-vec-ref vf 1)) (k2 (f64-vec-ref vf 2))\n"
+    "                                (k3 (f64-vec-ref vf 3)) (k4 (f64-vec-ref vf 4)) (k5 (f64-vec-ref vf 5))\n"
+    "                                (p (f64-vec-ref vf 12)) (q (f64-vec-ref vf 13))\n"
+    "                                (r (f64-fma (f64+ u 0.0) p q)))\n"
+    "                           (f64+ r (f64+ (f64+ (f64+ k0 k1) (f64+ k2 k3)) (f64+ k4 k5)))))\n"
+    "                       xs nil))\n"
+    "         (zs (map-f64s (lambda ((x f64)) -> f64\n"
+    "                         (let* ((u (f64+ x (f64- a b)))\n"
+    "                                (k0 (f64-vec-ref vf 6)) (k1 (f64-vec-ref vf 7)) (k2 (f64-vec-ref vf 8))\n"
+    "                                (k3 (f64-vec-ref vf 9)) (k4 (f64-vec-ref vf 10)) (k5 (f64-vec-ref vf 11))\n"
+    "                                (p (f64-vec-ref vf 14)) (q (f64-vec-ref vf 15))\n"
+    "                                (r (f32-fma (f64+ u 0.0) p q)))\n"
+    "                           (f64+ r (f64+ (f64+ (f64+ k0 k1) (f64+ k2 k3)) (f64+ k4 k5)))))\n"
+    "                       ys nil)))\n"
+    "    (sum-f64s zs 0.0)))\n"
+    "(def- fill-f32 ((v !f32-vec) (i i64) (n i64)) -> !f32-vec\n"
+    "  (if (fx>= i n) v (fill-f32 (f32-vec-set v i (f64* (f64 (fx+ i 1)) 0.125)) (fx+ i 1) n)))\n"
+    "(def- fill-f64 ((v !f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx>= i n) v (fill-f64 (f64-vec-set v i (f64* (f64 (fx+ i 1)) 0.3125)) (fx+ i 1) n)))\n"
+    "(def run-main () -> i64 !io\n"
+    "  (let* ((vf32 (fill-f32 (f32-vec-make 16 0.0) 0 16))\n"
+    "         (vf64 (fill-f64 (f64-vec-make 16 0.0) 0 16))\n"
+    "         (r1 (one-fma-f32 vf32 3 1.0000001192092896 1.0000001192092896 -1.0 0.5 1.25 2.5 3.75 4.125 5.625 6.875 7.25))\n"
+    "         (r2 (one-fma-f64 vf64 5 1.0000000000000002 1.0000000000000002 -1.0 0.5 1.25 2.5 3.75 4.125 5.625 6.875 7.25))\n"
+    "         (r4 (one-fmsub-f64 vf64 9 1.0000000000000002 1.0000000000000002 1.0 0.25 1.5 2.75 3.125 4.5 5.25 6.125 7.75))\n"
+    "         (r5 (f64+ (trivial-fma-f64 1.0000000000000002 1.0000000000000002 -1.0)\n"
+    "                   (low-live-fma-f64 1.0000000000000002 1.0000000000000002 -1.0 0.25)))\n"
+    "         (r6 (live-r11-fma vf64 3 1.0000000000000002 1.0000000000000002 -1.0 0.5 1.25 2.5 3.75 4.25 5.5))\n"
+    "         (r7 (lambda-fma-sum vf64 (list 1.25 2.5 3.75) 1.0000001192092896 -0.5))\n"
+    "         (r8 (f64+ (boundary-3-save-fma-f64 1.0000000000000002 1.0000000000000002 -1.0\n"
+    "                     (f64-vec-ref vf64 0) (f64-vec-ref vf64 1) (f64-vec-ref vf64 2))\n"
+    "                   (boundary-4-save-fma-f64 1.0000000000000002 1.0000000000000002 -1.0\n"
+    "                     (f64-vec-ref vf64 3) (f64-vec-ref vf64 4) (f64-vec-ref vf64 5) (f64-vec-ref vf64 6)))))\n"
+    "    (print (cat (str (f64->bits r1)) (cat \":\" (cat (str (f64->bits r2))\n"
+    "      (cat \":\" (cat (str (f64->bits r4)) (cat \":\" (cat (str (f64->bits r5))\n"
+    "      (cat \":\" (cat (str (f64->bits r6)) (cat \":\" (cat (str (f64->bits r7)) (cat \":\" (str (f64->bits r8)))))))))))))))\n"
+    "    0))\n"
+    "(run-main)\n"))
+
+;; Raw AIR-L fixture exercising the 4th leaf `rt_fmsub_soft_f32_pa` under >= 4 live non-xmm0/1/2 saves
+;; (`k1` + `x0..x6`: `20.0 - 3.0*5.0 = 5.0` + `0+0+0+1+14+0+0 = 15.0` + `k1 = 22` -> exit code `42`).
+(def- fmsub32-raw-air () -> str
+  (cat
+    "(air-module m_fms32_pa\n"
+    "  (attrs privileged)\n"
+    "  (func fms32_pa ((k i64) (x0 f64) (x1 f64) (x2 f64) (x3 f64) (x4 f64) (x5 f64) (x6 f64)) -> (i64)\n"
+    "    (attrs loop-opt noguard no-tc)\n"
+    "    (block entry ((k i64) (x0 f64) (x1 f64) (x2 f64) (x3 f64) (x4 f64) (x5 f64) (x6 f64))\n"
+    "      (= (k1 i64) (l.add k (i 7)))\n"
+    "      (= (a f32) (l.cvt.f32.f64 (f #x4008000000000000)))\n"
+    "      (= (b f32) (l.cvt.f32.f64 (f #x4014000000000000)))\n"
+    "      (= (c f32) (l.cvt.f32.f64 (f #x4034000000000000)))\n"
+    "      (= (r f32) (l.fmsub a b c))\n"
+    "      (= (rf f64) (l.cvt.f64.f32 r))\n"
+    "      (= (s0 f64) (l.fadd x0 x1)) (= (s1 f64) (l.fadd x2 x3))\n"
+    "      (= (s2 f64) (l.fadd x4 x5)) (= (s3 f64) (l.fadd x6 rf))\n"
+    "      (= (s01 f64) (l.fadd s0 s1)) (= (s23 f64) (l.fadd s2 s3))\n"
+    "      (= (st f64) (l.fadd s01 s23))\n"
+    "      (= (si i64) (l.cvt.i64.f64 st))\n"
+    "      (= (out i64) (l.add k1 si))\n"
+    "      (ret out))))\n"
+    "((0 \"_start\") (4 0 158) (4 7 4097) (15 6 \"tc_buf\") (53)\n"
+    " (4 7 15) (4 0 0) (79 0 0) (79 1 0) (79 2 0) (79 5 0) (79 6 0)\n"
+    " (4 0 4607182418800017408) (79 3 0) (4 0 4624070917402656768) (79 4 0)\n"
+    " (9 \"xfn_fms32_pa\") (1 7 0) (4 0 60) (53))\n"
+    "((0 \"rt_has_avx2_fma\") (46 0) (0 \"tc_buf\") (49 512))\n"
+    "t\n"))
+
+;; Extract concatenated disassembly of all `<pfx*.lambdaN>:` function definitions in `dtxt` (skipping call sites).
+(def- extract-lambdas-disasm ((dtxt str) (pfx str) (pos i64) (acc str)) -> str
+  (let ((i (string-find dtxt pfx pos)))
+    (if (fx< i 0) acc
+      (let* ((nl (string-find dtxt "\n" i))
+             (hdr (if (fx< nl 0) "" (sub dtxt i nl)))
+             (hl (len hdr))
+             (is-def (and (fx> hl 1) (fx= (byte hdr (fx- hl 1)) 58)))
+             (body (if is-def (h/extract-fn-disasm dtxt hdr) "")))
+        (extract-lambdas-disasm dtxt pfx (if (fx< nl 0) (len dtxt) (fx+ nl 1)) (cat acc body))))))
+
+;; Check direct `call <rt_*_pa>` edges, profitability threshold (<4 vs >=4 saves), and lifted-lambda `-O2` vs `-Os`.
+(def- check-o2-disasm ((dtxt str) (ok-dis bool) (fpc-txt str) (ok-fpc bool) (dos str) (ok-os bool)) -> i64 !io
+  (let* ((has-defs (and ok-dis ok-fpc
+                        (fx>= (string-find dtxt "<rt_fma_soft_f32_pa>:" 0) 0)
+                        (fx>= (string-find dtxt "<rt_fma_soft_f64_pa>:" 0) 0)
+                        (fx>= (string-find fpc-txt "<rt_fmsub_soft_f64_pa>:" 0) 0)
+                        (fx< (string-find dtxt ".Lfpxpa_" 0) 0)
+                        (fx< (string-find fpc-txt ".Lfpxpa_" 0) 0)))
+         (c1 (h/has-line-both dtxt "call" "<rt_fma_soft_f32_pa>"))
+         (c2 (h/has-line-both dtxt "call" "<rt_fma_soft_f64_pa>"))
+         (c4 (h/has-line-both fpc-txt "call" "<rt_fmsub_soft_f64_pa>"))
+         (tdis (h/extract-fn-disasm dtxt "<trivial-fma-f64>:"))
+         (ldis (h/extract-fn-disasm dtxt "<low-live-fma-f64>:"))
+         (b3dis (extract-lambdas-disasm dtxt "<boundary-3-save-fma-f64.lambda" 0 ""))
+         (b4dis (extract-lambdas-disasm dtxt "<boundary-4-save-fma-f64.lambda" 0 ""))
+         (triv-ok (and (fx> (len tdis) 0) (h/has-line-both tdis "call" "<rt_fma_soft_f64>")
+                       (fx< (string-find tdis "rt_fma_soft_f64_pa" 0) 0)
+                       (fx> (len ldis) 0) (h/has-line-both ldis "call" "<rt_fma_soft_f64>")
+                       (fx< (string-find ldis "rt_fma_soft_f64_pa" 0) 0)))
+         (bnd-ok (and (fx> (len b3dis) 0) (h/has-line-both b3dis "call" "<rt_fma_soft_f64>")
+                      (fx< (string-find b3dis "rt_fma_soft_f64_pa" 0) 0)
+                      (h/has-line-both b3dis "movsd" "(%rbp)")
+                      (fx> (len b4dis) 0) (h/has-line-both b4dis "call" "<rt_fma_soft_f64_pa>")
+                      (fx< (string-find b4dis "<rt_fma_soft_f64>" 0) 0)
+                      (fx< (string-find b4dis "movsd" 0) 0)))
+         ;; Demonstrably profitable lifted lambdas: use `_pa` at `-O2`, base helpers (0 `_pa`) at `-Os`.
+         (lam-o2 (extract-lambdas-disasm dtxt "<lambda-fma-sum.lambda" 0 ""))
+         (lam-os (if ok-os (extract-lambdas-disasm dos "<lambda-fma-sum.lambda" 0 "") ""))
+         (lam-ok (and (fx> (len lam-o2) 0) (h/has-line-both lam-o2 "call" "<rt_fma_soft_f64_pa>")
+                      (h/has-line-both lam-o2 "call" "<rt_fma_soft_f32_pa>")
+                      (fx> (len lam-os) 0) (h/has-line-both lam-os "call" "<rt_fma_soft_f64>")
+                      (h/has-line-both lam-os "call" "<rt_fma_soft_f32>")
+                      (fx< (string-find lam-os "rt_fma_soft_f64_pa" 0) 0)
+                      (fx< (string-find lam-os "rt_fma_soft_f32_pa" 0) 0)))
+         (a (h/ck (and has-defs c1 c2 c4) "o2-pins-fma-f32-fma-f64-fmsub-f64-pa-call-edges-zero-thunks"
+                  (cat "defs=" (cat (str has-defs) (cat " edges=" (cat (str c1) (cat "," (cat (str c2) (cat "," (str c4))))))))))
+         (b (h/ck triv-ok "o2-profitability-trivial-and-low-live-call-base-rt-fma-soft-f64" "profitability mismatch"))
+         (b2 (h/ck bnd-ok "o2-profitability-exact-boundary-3-save-base-vs-4-save-pa" "min-k=4 boundary mismatch"))
+         (c (h/ck lam-ok "o2-vs-os-profitable-lifted-lambda-uses-pa-at-o2-and-base-at-os" "lifted lambda -O2/-Os mismatch")))
+    (fx+ a (fx+ b (fx+ b2 c)))))
+
+;; Regression gate (GPT #1): no-FMA JIT-marked ELF `--out-obj` must compile cleanly at BOTH `-O2` and `-Os`
+;; with zero `_pa` leaves and zero dangling `rt_fma_soft_*` / `rt_fmsub_soft_*` references.
+(def- check-nofma-jit-obj ((alien str) (od str) (td str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((jsrc (h/join-path td "nofma_jit.aln"))
+         (jo2 (h/join-path td "nofma_jit_o2.o"))
+         (jos (h/join-path td "nofma_jit_os.o"))
+         (_w (write-file jsrc
+               (cat "(def xa-cli-main () -> i64 (!io !jit)\n"
+                    "  (if (= (len (cli-args)) 999) (progn (xa-jit-sandbox nil nil nil 0 0 0) 0) 0))\n")))
+         (co2 (h/run-cmd (list alien "--lib-dir" "lib" "--file" jsrc "-O2" "--target" "x86-64-linux" "--out-obj" jo2)))
+         (cos (h/run-cmd (list alien "--lib-dir" "lib" "--file" jsrc "-Os" "--target" "x86-64-linux" "--out-obj" jos)))
+         (f0 (h/ck (car co2) "compile-nofma-jit-x64-o2-obj" (cdr co2)))
+         (f1 (h/ck (car cos) "compile-nofma-jit-x64-os-obj" (cdr cos)))
+         (so2 (if (car co2) (h/run-cmd (list od "-t" jo2)) (cons nil "skipped")))
+         (sos (if (car cos) (h/run-cmd (list od "-t" jos)) (cons nil "skipped")))
+         (clean-o2 (and (car so2)
+                        (fx< (string-find (cdr so2) "rt_fma_soft_f32_pa" 0) 0)
+                        (fx< (string-find (cdr so2) "rt_fma_soft_f64_pa" 0) 0)
+                        (fx< (string-find (cdr so2) "rt_fmsub_soft_f32_pa" 0) 0)
+                        (fx< (string-find (cdr so2) "rt_fmsub_soft_f64_pa" 0) 0)
+                        (fx< (string-find (cdr so2) "rt_fmsub_soft_" 0) 0)))
+         (clean-os (and (car sos)
+                        (fx< (string-find (cdr sos) "rt_fma_soft_f32_pa" 0) 0)
+                        (fx< (string-find (cdr sos) "rt_fma_soft_f64_pa" 0) 0)
+                        (fx< (string-find (cdr sos) "rt_fmsub_soft_f32_pa" 0) 0)
+                        (fx< (string-find (cdr sos) "rt_fmsub_soft_f64_pa" 0) 0)
+                        (fx< (string-find (cdr sos) "rt_fmsub_soft_" 0) 0)))
+         (f2 (h/ck (and clean-o2 clean-os) "nofma-jit-obj-o2-and-os-zero-pa-zero-dangling-fmsub"
+                   (cat "o2=" (cat (str clean-o2) (cat " os=" (str clean-os)))))))
+    (fx+ f0 (fx+ f1 f2))))
+
+;; Exercise the 4th leaf `rt_fmsub_soft_f32_pa` + post-RA `r11` unit selftest via `alien-compiler-selftest`.
+(def- check-fmsub32-pa ((sc str) (od str) (td str)) -> i64 (!io !fs-ro !fs !exec)
+  (if (not (sh/exec-p sc))
+    (progn (print "[SKIP] fmsub-f32-pa-raw-air: build/alien-compiler-selftest not found") 0)
+    (let* ((fsrc (h/join-path td "fms32_pa.sexp"))
+           (fbin (h/join-path td "fms32_pa_bin"))
+           (_w (write-file fsrc (fmsub32-raw-air)))
+           (rb (h/run-cmd (list sc "--call" "xa-be-x64-emit-air-raw-elf" "--aln-file-arg" fsrc "--out-elf" fbin)))
+           (f0 (h/ck (car rb) "compile-raw-air-fmsub-f32-pa" (cdr rb)))
+           (rdis (if (car rb) (h/run-cmd (list od "-D" "-b" "binary" "-m" "i386:x86-64" fbin)) (cons nil "skipped")))
+           ;; Raw ELF has no symtab: verify binary embeds the 194B `_pa` prologue (`push %r11; sub $0xd0,%rsp; add $0xd0,%rsp`).
+           (f1 (h/ck (and (car rdis) (fx>= (string-find (cdr rdis) "$0xd0,%rsp" 0) 0)
+                          (fx>= (string-find (cdr rdis) "movdqu %xmm3,(%rsp)" 0) 0))
+                     "raw-air-fmsub-f32-emits-rt-fmsub-soft-f32-pa" "missing 208B _pa stub frame in fms32_pa_bin"))
+           (rr (if (car rb) (sh/exec-cmd (list fbin) "") #(1 "" "skipped")))
+           (f2 (h/ck (fx= (at rr 0) 42) "raw-air-fmsub-f32-pa-live-exec-rc-42" (cat "rc=" (str (at rr 0)))))
+           (r11 (h/run-cmd (list sc "--call" "xa-be-x64-pa-r11-liveness-selftest")))
+           (f3 (h/ck (car r11) "post-ra-r11-liveness-across-pa-unit-selftest" (cdr r11)))
+           (rpa (h/run-cmd (list sc "--call" "xa-be-x64-pa-ra-selftest")))
+           (f4 (h/ck (and (car rpa) (fx>= (string-find (cdr rpa) "(t \"xa-be-x64-pa-ra-selftest\"" 0) 0))
+                     "ra-3-vs-4-and-parse-pa4-unit-selftest" (cdr rpa))))
+      (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 f4)))))))
+
+;; Tail-recursive counter over `ls -1` lines returning `#(pa2-count pa-any-count plain-rt-count)` for `_runtime_*.xao2`.
+(def- scan-xao-rt-files ((txt str) (pos i64) (n i64) (pa2-n i64) (pa-any-n i64) (plain-n i64)) -> vec
+  (if (fx>= pos n)
+    (vec pa2-n pa-any-n plain-n)
+    (let* ((nl0 (string-find txt "\n" pos))
+           (nl (if (fx< nl0 0) n nl0))
+           (ln (sub txt pos nl))
+           (lnl (len ln))
+           (is-rt (and (fx>= lnl 14)
+                       (equal (sub ln 0 9) "_runtime_")
+                       (equal (sub ln (fx- lnl 5) lnl) ".xao2")))
+           (is-pa2 (and is-rt (fx>= lnl 18) (equal (sub ln 0 13) "_runtime_pa2_")))
+           (is-pa (and is-rt (fx>= lnl 16) (equal (sub ln 0 11) "_runtime_pa"))))
+      (scan-xao-rt-files txt (fx+ nl 1) n
+        (if is-pa2 (fx+ pa2-n 1) pa2-n)
+        (if is-pa (fx+ pa-any-n 1) pa-any-n)
+        (if (and is-rt (not is-pa)) (fx+ plain-n 1) plain-n)))))
+
+;; Standalone `-O2` 4-save boundary fixture requiring strictly `rt_fma_soft_f64_pa` (bit 1 -> mask 2).
+(def- xao-pa4-src () -> str
+  (cat "(def boundary-4-save-fma-f64 ((a f64) (b f64) (c f64) (x0 f64) (x1 f64) (x2 f64) (x3 f64)) -> f64\n"
+       "  (let* ((r (f64-fma a b c)) (t0 (f64* (f64+ r x0) x1))) (f64* (f64+ t0 x2) x3)))\n"
+       "(def run-main () -> i64 !io\n"
+       "  (let ((r (boundary-4-save-fma-f64 1.0000000000000002 1.0000000000000002 -1.0 0.5 1.25 2.5 3.75)))\n"
+       "    (print (str (f64->bits r)))\n"
+       "    0))\n"
+       "(run-main)\n"))
+
+;; End-to-end legacy XAO (`--xao-cache`) `-O2` `_pa` runtime selection test: cold 4-save build compiles ONLY
+;; `_runtime_pa2_*.xao2` (zero plain `_runtime_*.xao2`), and cold no-FMA build compiles ONLY plain `_runtime_*.xao2`.
+(def- check-legacy-xao-pa ((alien str) (eval-bin str) (td str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((c-pa (h/join-path td "xao_cache_pa2"))
+         (c-no (h/join-path td "xao_cache_nofma"))
+         (_rm0 (sh/exec-cmd (list "rm" "-rf" c-pa c-no) ""))
+         (s-pa (h/join-path td "xao_pa4.aln"))
+         (s-no (h/join-path td "xao_nofma.aln"))
+         (b-pa (h/join-path td "xao_pa4_bin"))
+         (b-no (h/join-path td "xao_nofma_bin"))
+         (_w1 (write-file s-pa (xao-pa4-src)))
+         (_w2 (write-file s-no "(def run-main () -> i64 !io (progn (print (str (fx+ 19 23))) 0))\n(run-main)\n"))
+         (r-bpa (h/run-cmd (list alien "--lib-dir" "lib" "--file" s-pa "-O2" "--xao-cache" c-pa "--bin" b-pa)))
+         (f0 (h/ck (car r-bpa) "legacy-xao-o2-compile-pa4-boundary" (cdr r-bpa)))
+         (r-ev (h/run-cmd (list eval-bin "--eval-file" s-pa "--call" "run-main")))
+         (ev-out (h/eval-first-line (cdr r-ev)))
+         (r-pa1 (if (car r-bpa) (h/run-cmd (list b-pa)) (cons nil "skipped")))
+         (r-pa2 (if (car r-bpa) (h/run-cmd (list "env" "ALIEN_NO_AVX2=1" b-pa)) (cons nil "skipped")))
+         (f1 (h/ck (and (car r-ev) (car r-pa1) (car r-pa2) (equal (cdr r-pa1) ev-out) (equal (cdr r-pa2) ev-out))
+                   "legacy-xao-o2-pa4-bit-exact-avx2-and-noavx2-parity"
+                   (cat "avx=" (cat (cdr r-pa1) (cat " noavx=" (cat (cdr r-pa2) (cat " eval=" ev-out)))))))
+         (ls-pa (if (car r-bpa) (h/run-cmd (list "ls" "-1" c-pa)) (cons nil "skipped")))
+         (cnt-pa (if (car ls-pa) (scan-xao-rt-files (cdr ls-pa) 0 (len (cdr ls-pa)) 0 0 0) (vec 0 0 0)))
+         (f2 (h/ck (and (car ls-pa) (fx= (at cnt-pa 0) 1) (fx= (at cnt-pa 1) 1) (fx= (at cnt-pa 2) 0))
+                   "legacy-xao-o2-cold-pa4-builds-only-runtime-pa2-zero-plain-rt"
+                   (cat "counts=" (str cnt-pa))))
+         (r-bno (h/run-cmd (list alien "--lib-dir" "lib" "--file" s-no "-O2" "--xao-cache" c-no "--bin" b-no)))
+         (f3 (h/ck (car r-bno) "legacy-xao-o2-compile-nofma" (cdr r-bno)))
+         (r-no (if (car r-bno) (h/run-cmd (list b-no)) (cons nil "skipped")))
+         (f4 (h/ck (and (car r-no) (equal (cdr r-no) "42"))
+                   "legacy-xao-o2-nofma-exact-output" (cdr r-no)))
+         (ls-no (if (car r-bno) (h/run-cmd (list "ls" "-1" c-no)) (cons nil "skipped")))
+         (cnt-no (if (car ls-no) (scan-xao-rt-files (cdr ls-no) 0 (len (cdr ls-no)) 0 0 0) (vec 0 0 0)))
+         (f5 (h/ck (and (car ls-no) (fx= (at cnt-no 2) 1) (fx= (at cnt-no 1) 0))
+                   "legacy-xao-o2-cold-nofma-builds-only-plain-runtime-zero-pa"
+                   (cat "counts=" (str cnt-no))))
+         (_rm1 (sh/exec-cmd (list "rm" "-rf" c-pa c-no) "")))
+    (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5)))))))
+
+;; CLI entrypoint for the Wave-4I Commit 3 preserve-all soft-FMA runtime leaves verification gate.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((args (sys-argv))
+         (alien (h/env-or "ALIEN" "build/alien"))
+         (eval-bin (h/env-or "EVAL" "build/alien-eval"))
+         (irv (h/env-or "IRV" "build/alien-ir-verify"))
+         (sc (h/env-or "SELFTEST_COMP" "build/alien-compiler-selftest"))
+         (od (h/find-objdump))
+         (td (if (and (pairp args) (pairp (cdr args))) (nth 1 args) "build/w4i_soft_fma_pa_test"))
+         (_mk (sh/exec-cmd (list "mkdir" "-p" td) ""))
+         (src (h/join-path td "prog.aln"))
+         (bin-o2 (h/join-path td "prog_o2"))
+         (bin-fpc (h/join-path td "prog_o2_fpc"))
+         (bin-os (h/join-path td "prog_os"))
+         (obj-win (h/join-path td "prog_win64.obj"))
+         (_w (write-file src (corpus)))
+         (r-o2 (h/run-cmd (list alien "--lib-dir" "lib" "--file" src "-O2" "-g" "--bin" bin-o2)))
+         (f0 (h/ck (car r-o2) "compile-o2-x64" (cdr r-o2)))
+         (r-fpc (h/run-cmd (list alien "--lib-dir" "lib" "--file" src "-O2" "--fp-contract=fast" "-g" "--bin" bin-fpc)))
+         (f0c (h/ck (car r-fpc) "compile-o2-fp-contract-x64" (cdr r-fpc)))
+         (r-os (h/run-cmd (list alien "--lib-dir" "lib" "--file" src "-Os" "-g" "--bin" bin-os)))
+         (f1 (h/ck (car r-os) "compile-os-x64-with-fma-lambdas" (cdr r-os)))
+         (r-win (h/run-cmd (list alien "--lib-dir" "lib" "--file" src "-O2" "--target" "x86-64-pc-windows-msvc" "--out-obj" obj-win)))
+         (f1w (h/ck (car r-win) "compile-o2-win64-coff-obj" (cdr r-win)))
+         (r-wsym (if (car r-win) (h/run-cmd (list od "-t" obj-win)) (cons nil "skipped")))
+         (f1ws (h/ck (and (car r-wsym) (fx>= (string-find (cdr r-wsym) "rt_fma_soft_" 0) 0)
+                          (fx< (string-find (cdr r-wsym) "rt_fma_soft_f32_pa" 0) 0)
+                          (fx< (string-find (cdr r-wsym) "rt_fma_soft_f64_pa" 0) 0)
+                          (fx< (string-find (cdr r-wsym) "rt_fmsub_soft_f32_pa" 0) 0)
+                          (fx< (string-find (cdr r-wsym) "rt_fmsub_soft_f64_pa" 0) 0))
+                     "win64-coff-has-base-soft-fma-zero-pa-refs" "missing base rt_fma_soft_* or unexpected _pa in Win64 COFF obj"))
+         (r-dis (if (car r-o2) (h/run-cmd (list od "-d" bin-o2)) (cons nil "skipped")))
+         (r-fdis (if (car r-fpc) (h/run-cmd (list od "-d" bin-fpc)) (cons nil "skipped")))
+         (r-dis-os (if (car r-os) (h/run-cmd (list od "-d" bin-os)) (cons nil "skipped")))
+         (dos (if (car r-dis-os) (cdr r-dis-os) ""))
+         (f2 (check-o2-disasm (if (car r-dis) (cdr r-dis) "") (car r-dis) (if (car r-fdis) (cdr r-fdis) "") (car r-fdis) dos (car r-dis-os)))
+         (f2b (check-fmsub32-pa sc od td))
+         (f2j (check-nofma-jit-obj alien od td))
+         (f2x (check-legacy-xao-pa alien eval-bin td))
+         (f3 (h/ck (and (car r-dis-os)
+                        (fx< (string-find dos "rt_fma_soft_f32_pa" 0) 0)
+                        (fx< (string-find dos "rt_fma_soft_f64_pa" 0) 0)
+                        (fx< (string-find dos "rt_fmsub_soft_f32_pa" 0) 0)
+                        (fx< (string-find dos "rt_fmsub_soft_f64_pa" 0) 0))
+                   "os-omits-all-4-pa-leaves-including-lambdas" "unexpected rt_*_pa in -Os"))
+         (r-ev (h/run-cmd (list eval-bin "--eval-file" src "--call" "run-main")))
+         (ev-out (h/eval-first-line (cdr r-ev)))
+         (r-avx (if (car r-o2) (h/run-cmd (list bin-o2)) (cons nil "skipped")))
+         (f4 (h/ck (and (car r-avx) (car r-ev) (equal (cdr r-avx) ev-out))
+                   "x64-o2-avx2-bit-exact-parity-vs-eval" (cat "avx=" (cat (cdr r-avx) (cat " eval=" ev-out)))))
+         (r-noavx (if (car r-o2) (h/run-cmd (list "env" "ALIEN_NO_AVX2=1" bin-o2)) (cons nil "skipped")))
+         (f5 (h/ck (and (car r-noavx) (car r-ev) (equal (cdr r-noavx) ev-out))
+                   "x64-o2-noavx2-soft-fma-pa-and-live-r11-parity" (cat "noavx=" (cat (cdr r-noavx) (cat " eval=" ev-out)))))
+         (r-fpc-avx (if (car r-fpc) (h/run-cmd (list bin-fpc)) (cons nil "skipped")))
+         (r-fpc-noavx (if (car r-fpc) (h/run-cmd (list "env" "ALIEN_NO_AVX2=1" bin-fpc)) (cons nil "skipped")))
+         (f5b (h/ck (and (car r-fpc-avx) (car r-fpc-noavx) (equal (cdr r-fpc-avx) (cdr r-fpc-noavx)))
+                    "x64-o2-fp-contract-fmsub64-pa-avx2-vs-noavx2-parity"
+                    (cat "avx=" (cat (cdr r-fpc-avx) (cat " noavx=" (cdr r-fpc-noavx))))))
+         (r-run-os (if (car r-os) (h/run-cmd (list bin-os)) (cons nil "skipped")))
+         (f6 (h/ck (and (car r-run-os) (car r-ev) (equal (cdr r-run-os) ev-out))
+                   "x64-os-lambda-fma-bit-exact-parity-vs-eval" (cat "os=" (cat (cdr r-run-os) (cat " eval=" ev-out)))))
+         (r-irv (h/run-cmd (list irv "--file" src)))
+         (f7 (h/ck (car r-irv) "alien-ir-verify-file" (cdr r-irv)))
+         (tot (fx+ f0 (fx+ f0c (fx+ f1 (fx+ f1w (fx+ f1ws (fx+ f2 (fx+ f2b (fx+ f2j (fx+ f2x (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f5b (fx+ f6 f7))))))))))))))))
+    (if (fx= tot 0)
+      (progn (print "w4i_soft_fma_pa_test: PASS") 0)
+      (progn (print (cat "w4i_soft_fma_pa_test: FAIL (" (cat (str tot) " check(s))"))) 1))))

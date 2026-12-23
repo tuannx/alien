@@ -74,15 +74,35 @@
     (if (equal p "") (progn (print (cat "[SKIP] " name ": " tool " not found")) nil)
       (list (make-arm name (cons p args) (version p "--version") nil nil)))))
 
-;; Both Alien arms use the same driver, compiler, optimization and runtime.
-(def- alien-arm ((alien str) (lib str) (src str) (dir str) (name str)) -> Arm !exec
+;; A lib must hold exactly one graph layout: query/graph.aln (nested) or graph.aln (flat). Returns "" when it does,
+;; else the error to report; both present or neither present is fatal.
+(def- layout-error ((lib str)) -> str !fs-ro
+  (let ((nested (sh/file-p (cat lib "/query/graph.aln"))) (flat (sh/file-p (cat lib "/graph.aln")))
+        (want "expected exactly one of query/graph.aln (nested) or graph.aln (flat)"))
+    (cond ((and nested flat) (cat "graphnet: " lib ": " want "; found both"))
+          ((or nested flat) "")
+          (t (cat "graphnet: " lib ": " want "; found neither")))))
+
+;; The driver imports query.graph. For a flat lib, build a scratch copy that imports graph in its own directory;
+;; fail on an ambiguous or missing layout or when the rewrite changes nothing.
+(def- arm-driver ((lib str) (src str) (dir str) (name str)) -> str (!io !fs-ro !fs)
+  (let ((drv (cat src "/driver.aln")) (bad (layout-error lib)))
+    (cond ((not (equal bad "")) (error bad))
+          ((sh/file-p (cat lib "/query/graph.aln")) drv)
+          (t (let* ((text (read-file drv)) (flat (s/replace-all text "(import query.graph " "(import graph "))
+                    (sdir (cat dir "/" name "-src")) (out (cat sdir "/driver.aln")))
+               (if (or (equal flat text) (not (sh/mkdir-p sdir))) (error (cat name ": cannot prepare flat-layout driver"))
+                 (progn (write-file out flat) out)))))))
+
+;; Both Alien arms use the same driver (modulo the graph import path), compiler, optimization and runtime.
+(def- alien-arm ((alien str) (lib str) (src str) (dir str) (name str)) -> Arm (!io !fs-ro !fs !exec)
   (let ((out (cat dir "/" name)))
     (checked (list alien "--lib-dir" lib "--strict-types" "--caps" "io,fs" "-O2"
-                   "--file" (cat src "/driver.aln") "--bin" out) (cat name " build"))
+                   "--file" (arm-driver lib src dir name) "--bin" out) (cat name " build"))
     (make-arm name (list out) "-O2 --strict-types" t nil)))
 
 ;; Build all eligible process arms once, before any measurement.
-(def- arms ((root str) (src str) (dir str) (before str)) -> (list Arm) (!io !fs-ro !exec)
+(def- arms ((root str) (src str) (dir str) (before str)) -> (list Arm) (!io !fs-ro !fs !exec)
   (let ((alien (need (cat root "/build/alien"))))
     (append (list (alien-arm alien before src dir "alien-before") (alien-arm alien (cat root "/lib") src dir "alien-after"))
       (compiled "c" (let ((env-cc (sh/getenv-or "ALIEN_CC" ""))) (if (not (equal env-cc "")) env-cc "gcc")) (cat src "/baseline.c") dir)
@@ -231,19 +251,24 @@
          (src (sh/dirname (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))) (root (sh/dirname (sh/dirname src))))
     (if (not (and (stringp cpu) (numberp (s/parse-uint cpu)) (stringp base) (stringp before) (numberp n) (<= 9 n) (<= n 101)))
       (error "usage: run.aln CPU SCRATCH BASE_LIB_DIR [ROUNDS (9..101)]") nil)
-    (let* ((runner (need (cat root "/build/alien-run")))
-           (tools (list (need "/usr/bin/env") (need "/usr/bin/timeout") (need "/usr/bin/taskset")))
-           (dir (stdout (checked (list (need "mktemp") "-d" (cat (sh/abs-path base) "/run.XXXXXXXX")) "scratch directory")))
-           (timer (cat dir "/timer")) (cc (need "cc")) (uptime (need "uptime")))
-      (checked (list (nth 2 tools) "-c" cpu (need "true")) "CPU affinity")
-      (checked (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" timer (cat src "/../xlang/timer.c")) "wait4 adapter")
-      (checked (list runner "--strict-types" "--caps" "io,fs" (cat src "/fixtures.aln") dir) "fixture generation")
-      (let* ((as (arms root src dir (sh/abs-path before))) (san (sanitizers src dir cpu))
-             (start (stdout (checked (list uptime) "uptime")))
-             (body (suite (works) as dir timer cpu n)) (end (stdout (checked (list uptime) "uptime")))
-             (result (map "cpu" cpu "uptime_start" start "uptime_end" end "rounds" n
-                          "c_asan_ubsan_lsan" san "workloads" (apply vec body)))
-             (out (cat dir "/results.json")))
-        (write-file out (cat (json/encode-pretty result) "\n"))
-        (print (cat "[OK] Wrote " out))
-        0))))
+    (let ((bad (layout-error (sh/abs-path before))))
+      (if (not (equal bad "")) (progn (print-err bad) 1) (run-bench cpu base before n src root)))))
+
+;; Build every arm, verify all digests, then time the interleaved rounds into a fresh run directory.
+(def- run-bench ((cpu str) (base str) (before str) (n i64) (src str) (root str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((runner (need (cat root "/build/alien-run")))
+         (tools (list (need "/usr/bin/env") (need "/usr/bin/timeout") (need "/usr/bin/taskset")))
+         (dir (stdout (checked (list (need "mktemp") "-d" (cat (sh/abs-path base) "/run.XXXXXXXX")) "scratch directory")))
+         (timer (cat dir "/timer")) (cc (need "cc")) (uptime (need "uptime")))
+    (checked (list (nth 2 tools) "-c" cpu (need "true")) "CPU affinity")
+    (checked (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" timer (cat src "/../xlang/timer.c")) "wait4 adapter")
+    (checked (list runner "--strict-types" "--caps" "io,fs" (cat src "/fixtures.aln") dir) "fixture generation")
+    (let* ((as (arms root src dir (sh/abs-path before))) (san (sanitizers src dir cpu))
+           (start (stdout (checked (list uptime) "uptime")))
+           (body (suite (works) as dir timer cpu n)) (end (stdout (checked (list uptime) "uptime")))
+           (result (map "cpu" cpu "uptime_start" start "uptime_end" end "rounds" n
+                        "c_asan_ubsan_lsan" san "workloads" (apply vec body)))
+           (out (cat dir "/results.json")))
+      (write-file out (cat (json/encode-pretty result) "\n"))
+      (print (cat "[OK] Wrote " out))
+      0)))

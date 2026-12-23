@@ -782,23 +782,14 @@
 (def- xa-be-wasm-live-out (succs livein acc)
   (if (null succs) acc (xa-be-wasm-live-out (cdr succs) livein (xa-be-wasm-set-union acc (xa-be-wasm-set-of livein (car succs))))))
 
-;; One backward sweep of live-in recomputation; returns (changed-p . livein-vec).
-(def- xa-be-wasm-live-sweep (infos livein i changed)
-  (if (fx< i 0)
-    (cons changed livein)
-    (let* ((inf (get infos i))
-           (out (xa-be-wasm-live-out (nth 0 inf) livein (map)))
-           (in (xa-be-wasm-set-union (nth 1 inf) (xa-be-wasm-set-diff out (nth 2 inf))))
-           (old (xa-be-wasm-set-of livein i))
-           (same (fx= (map-len in) (map-len old))))
-      (if same
-        (xa-be-wasm-live-sweep infos livein (fx- i 1) changed)
-        (xa-be-wasm-live-sweep infos (put livein i in) (fx- i 1) t)))))
-
-;; Iterate live-in sweeps to a fixed point (sets only grow, so equal sizes mean equal sets).
+;; Compute live-in fixed point via O(E * V_live) backward predecessor delta-worklist (O(1) fast path for acyclic 1-block fns).
 (def xa-be-wasm-live-fix (infos livein n)
-  (let ((r (xa-be-wasm-live-sweep infos livein (fx- n 1) nil)))
-    (if (car r) (xa-be-wasm-live-fix infos (cdr r) n) (cdr r))))
+  (cond
+    ((fx<= n 0) (map))
+    ((and (fx= n 1) (null (nth 0 (get infos 0))))
+     (let* ((g (nth 1 (get infos 0))) (o (get livein 0)) (s (if (null o) g (xa-be-wasm-set-union o g))))
+       (if (fx= (map-len s) 0) (map) (put (map) 0 s))))
+    (t (xa-be-wasm-live-init infos livein 0 n (map) (map) nil))))
 
 ;; Backward walk over one block recording, for each safepoint instruction, the val names live across it.
 (def- xa-be-wasm-across-blk (insts i live valtbl bi ng acc)
@@ -948,35 +939,107 @@
          (and (stringp cn)
               (xa-set-has cn " rt_ffi_i64_to_val rt_ffi_u64_to_val rt_ffi_box_f64 rt_ffi_atomic_load_acq_i64 rt_ffi_atomic_cas_i64 rt_ffi_atomic_xadd_i64 rt_b_cons rt_b_vec_make rt_alloc_vec1_wasm rt_alloc_vec2_wasm rt_alloc_vec3_wasm rt_alloc_vec4_wasm rt_alloc_vec5_wasm rt_alloc_vec6_wasm rt_alloc_vec7_wasm rt_alloc_vec8_wasm rt_b_i64_vec_ref rt_fbip_f64_vec_set rt_fbip_i32_vec_set rt_fbip_u8_vec_set rt_fbip_i64_vec_set ")))))
 
-;; Sync set after instruction ins at across key k with explicit `fn-cmp`: spilling `xs` invalidates any different
-;; variable sharing a slot with `xs` (including on inline `l.alloc` / inline-call slow branches), adds `xs` on
-;; unconditional safepoints, scrubs on arena exit, and kills redefined destinations.
-(def- xa-be-wasm-ssync-step-m (ins k s across slots fn-cmp)
+;; Build `slot -> list-of-synced-names` index for sync set `s` once at block entry in O(|s|).
+(def- xa-be-wasm-ssync-seed-own (s slots)
+  (if (or (null slots) (fx= (map-len s) 0))
+    (map)
+    (map-fold
+      (lambda (m u _v)
+        (let ((sl (get slots u)))
+          (if (null sl) m (put m sl (cons u (if (has m sl) (get m sl) nil))))))
+      (map) s)))
+
+;; Delete every variable in `us` distinct from `keep` from `s`, returning `(cons s' kept-p)`.
+(def- xa-be-wasm-ssync-del-others (us keep s kept)
+  (if (null us)
+    (cons s kept)
+    (let ((u (car us)))
+      (if (equal u keep)
+        (xa-be-wasm-ssync-del-others (cdr us) keep s t)
+        (xa-be-wasm-ssync-del-others (cdr us) keep (del s u) kept)))))
+
+;; Remove `d` from small slot-owner list `us`.
+(def- xa-be-wasm-ssync-rm-u (us d acc)
+  (if (null us)
+    acc
+    (xa-be-wasm-ssync-rm-u (cdr us) d (if (equal (car us) d) acc (cons (car us) acc)))))
+
+;; Add spill list `xs` to `(s, own)` in O(|xs|) without duplicating existing members in `own`.
+(def- xa-be-wasm-ssync-add-xs (xs slots s own)
+  (if (null xs)
+    (cons s own)
+    (let ((x (car xs)))
+      (if (has s x)
+        (xa-be-wasm-ssync-add-xs (cdr xs) slots s own)
+        (let ((sl (if (null slots) nil (get slots x))))
+          (xa-be-wasm-ssync-add-xs (cdr xs) slots (put s x t)
+            (if (null sl) own (put own sl (cons x (if (has own sl) (get own sl) nil))))))))))
+
+;; Kill redefined destinations `ds` from `(s, own)` in O(|ds|).
+(def- xa-be-wasm-ssync-del-dsts (ds slots s own)
+  (if (null ds)
+    (cons s own)
+    (let ((d (car ds)))
+      (if (not (has s d))
+        (xa-be-wasm-ssync-del-dsts (cdr ds) slots s own)
+        (let ((sl (if (null slots) nil (get slots d))))
+          (if (or (null sl) (not (has own sl)))
+            (xa-be-wasm-ssync-del-dsts (cdr ds) slots (del s d) own)
+            (let ((rem (xa-be-wasm-ssync-rm-u (get own sl) d nil)))
+              (xa-be-wasm-ssync-del-dsts (cdr ds) slots (del s d)
+                (if (null rem) (del own sl) (put own sl rem))))))))))
+
+;; O(|xs| + |dsts|) sync-set step maintaining slot-owner index `own` (zero O(|s|) scan per safepoint).
+;; Returns `(cons (cons s' own') probes')` where `probes'` accumulates slot-owner invalidation probes.
+(def- xa-be-wasm-ssync-step-owned (ins k s own across slots fn-cmp (probes i64))
   (let* ((op (str (xa-air-inst-op ins)))
          (xs (get across k))
-         (s0 (if (or (null xs) (null slots) (fx= (map-len s) 0))
-               s
-               (xa-be-wasm-ssync-kill-clob (map-keys s) s slots (xa-be-wasm-ssync-owners xs slots (map)))))
-         (s1 (cond
-               ((equal op "h.arena.exit") (xa-obj-x64-str-set xs (map)))
-               ((and (equal op "l.alloc") (xa-be-wasm-alloc-imm-p (car (xa-air-inst-args ins)))) s0)
-               ((xa-be-wasm-cold-spill-call-p ins fn-cmp) s0)
-               (t (xa-obj-x64-str-set xs s0)))))
-    (xa-be-wasm-set-del-list (xa-be-wasm-dst-names (xa-air-inst-dsts ins) nil) s1)))
+         (inv (if (or (null xs) (null slots) (fx= (map-len s) 0))
+                (cons (cons s own) probes)
+                (let ((owners (xa-be-wasm-ssync-owners xs slots (map))))
+                  (if (fx= (map-len owners) 0)
+                    (cons (cons s own) probes)
+                    (map-fold
+                      (lambda (st sl ow)
+                        (let* ((so (car st)) (s0 (car so)) (o0 (cdr so)) (p1 (fx+ (cdr st) 1)) (cur (get o0 sl)))
+                          (if (null cur)
+                            (cons so p1)
+                            (let ((r (xa-be-wasm-ssync-del-others cur ow s0 nil)))
+                              (cons (cons (car r) (if (cdr r) (put o0 sl (list ow)) (del o0 sl))) p1)))))
+                      (cons (cons s own) probes) owners)))))
+         (s0 (car (car inv)))
+         (o0 (cdr (car inv)))
+         (p1 (cdr inv))
+         (so1 (cond
+                ((equal op "h.arena.exit") (xa-be-wasm-ssync-add-xs xs slots (map) (map)))
+                ((and (equal op "l.alloc") (xa-be-wasm-alloc-imm-p (car (xa-air-inst-args ins)))) (cons s0 o0))
+                ((xa-be-wasm-cold-spill-call-p ins fn-cmp) (cons s0 o0))
+                (t (xa-be-wasm-ssync-add-xs xs slots s0 o0))))
+         (so2 (xa-be-wasm-ssync-del-dsts (xa-be-wasm-dst-names (xa-air-inst-dsts ins) nil) slots (car so1) (cdr so1))))
+    (cons so2 p1)))
 
-;; Public 5-arg entry to `xa-be-wasm-ssync-step-m` (defaults `fn-cmp` to nil).
-(def xa-be-wasm-ssync-step (ins k s across slots) (xa-be-wasm-ssync-step-m ins k s across slots nil))
+;; Public 5-arg entry to `xa-be-wasm-ssync-step-owned` (defaults `fn-cmp` to nil).
+(def xa-be-wasm-ssync-step (ins k s across slots)
+  (car (car (xa-be-wasm-ssync-step-owned ins k s (xa-be-wasm-ssync-seed-own s slots) across slots nil 0))))
 
-;; Walk instructions i..n-1 of block bi from sync set s, returning the exit set; when skip is a map, also record at
-;; each safepoint key the across names whose slot already matches (returns (exit-set . skip) then).
-(def- xa-be-wasm-ssync-insts (insts i n bi s across slots skip fn-cmp)
+;; Inner block-transfer loop threading slot-owner index `own` and probe counter, returning `(list exit-s skip probes)`.
+(def- xa-be-wasm-ssync-insts-loop (insts i n bi s own across slots skip fn-cmp (probes i64))
   (if (fx>= i n)
-    (cons s skip)
+    (list s skip probes)
     (let* ((k (fx+ (fx* bi 100000) i))
            (xs (get across k))
-           (skip1 (if (or (null skip) (null xs)) skip (put skip k (xa-be-wasm-ssync-inter xs s (map))))))
-      (xa-be-wasm-ssync-insts insts (fx+ i 1) n bi (xa-be-wasm-ssync-step-m (xa-air-v-inst-at insts i) k s across slots fn-cmp)
-        across slots skip1 fn-cmp))))
+           (skip1 (if (or (null skip) (null xs)) skip (put skip k (xa-be-wasm-ssync-inter xs s (map)))))
+           (st (xa-be-wasm-ssync-step-owned (xa-air-v-inst-at insts i) k s own across slots fn-cmp probes)))
+      (xa-be-wasm-ssync-insts-loop insts (fx+ i 1) n bi (car (car st)) (cdr (car st)) across slots skip1 fn-cmp (cdr st)))))
+
+;; Walk instructions i..n-1 of block bi from sync set s returning `(list exit-s skip probes)` in O(|s0| + sum(|xs|+|dsts|)).
+(def xa-be-wasm-ssync-insts-stats (insts i n bi s across slots skip fn-cmp)
+  (xa-be-wasm-ssync-insts-loop insts i n bi s (xa-be-wasm-ssync-seed-own s slots) across slots skip fn-cmp 0))
+
+;; Walk instructions i..n-1 of block bi from sync set s, returning `(exit-set . skip)`.
+(def xa-be-wasm-ssync-insts (insts i n bi s across slots skip fn-cmp)
+  (let ((r (xa-be-wasm-ssync-insts-stats insts i n bi s across slots skip fn-cmp)))
+    (cons (nth 0 r) (nth 1 r))))
 
 ;; Set of the names in list ks that set map b holds.
 (def- xa-be-wasm-ssync-inter (ks b acc)
@@ -1009,32 +1072,12 @@
     m
     (xa-be-wasm-ssync-preds infos (fx+ i 1) n (xa-be-wasm-gc-add-callers (nth 0 (get infos i)) i m))))
 
-;; One forward sweep over blocks i..n-1 recomputing exit sets (outs entries are (set)); returns (changed-p . outs).
-;; Sets only shrink once known, so an unchanged size means an unchanged set.
-(def- xa-be-wasm-ssync-sweep (blks i n preds bparams across slots outs changed fn-cmp)
-  (if (fx>= i n)
-    (cons changed outs)
-    (let ((s (xa-be-wasm-ssync-in i preds outs bparams)))
-      (if (null s)
-        (xa-be-wasm-ssync-sweep blks (fx+ i 1) n preds bparams across slots outs changed fn-cmp)
-        (let* ((insts (xa-air-blk-insts (xa-air-v-blk-at blks i)))
-               (out (car (xa-be-wasm-ssync-insts insts 0 (xa-air-v-ninsts insts) i s across slots nil fn-cmp)))
-               (old (get outs i))
-               (same (and (not (null old)) (fx= (map-len (car old)) (map-len out)))))
-          (xa-be-wasm-ssync-sweep blks (fx+ i 1) n preds bparams across slots (if same outs (put outs i (list out)))
-            (or changed (not same)) fn-cmp))))))
-
-;; Iterate sweeps to the greatest fixed point.
-(def- xa-be-wasm-ssync-fix (blks n preds bparams across slots outs fn-cmp)
-  (let ((r (xa-be-wasm-ssync-sweep blks 0 n preds bparams across slots outs nil fn-cmp)))
-    (if (car r) (xa-be-wasm-ssync-fix blks n preds bparams across slots (cdr r) fn-cmp) (cdr r))))
-
-;; Record the skip sets of blocks i..n-1 from the fixed point (a block whose entry stays unknown is unreachable).
-(def- xa-be-wasm-ssync-record (blks i n preds bparams across slots outs skip fn-cmp)
+;; Record the skip sets of blocks i..n-1 from converged entry sets `ins` (blocks absent from `ins` are unreachable).
+(def- xa-be-wasm-ssync-record (blks i n ins across slots skip fn-cmp)
   (if (fx>= i n)
     skip
-    (let ((s (xa-be-wasm-ssync-in i preds outs bparams)))
-      (xa-be-wasm-ssync-record blks (fx+ i 1) n preds bparams across slots outs
+    (let ((s (get ins i)))
+      (xa-be-wasm-ssync-record blks (fx+ i 1) n ins across slots
         (if (null s)
           skip
           (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blks i))))
@@ -1043,11 +1086,15 @@
 
 ;; Map across key -> set of the names whose slot already matches their local at that safepoint, with explicit `fn-cmp`.
 (def xa-be-wasm-ssync-skip-mode (blks infos n across bparams slots fn-cmp)
-  (if (fx= (map-len across) 0)
-    (map)
-    (let* ((preds (xa-be-wasm-ssync-preds infos 0 n (map)))
-           (outs (xa-be-wasm-ssync-fix blks n preds bparams across slots (map) fn-cmp)))
-      (xa-be-wasm-ssync-record blks 0 n preds bparams across slots outs (map) fn-cmp))))
+  (cond
+    ((fx= (map-len across) 0) (map))
+    ((and (fx= n 1) (null (nth 0 (get infos 0))))
+     (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blks 0))))
+       (cdr (xa-be-wasm-ssync-insts insts 0 (xa-air-v-ninsts insts) 0 (map) across slots (map) fn-cmp))))
+    (t
+     (let* ((preds (xa-be-wasm-ssync-preds infos 0 n (map)))
+            (sol (xa-be-wasm-ssync-solve blks infos n preds bparams across slots fn-cmp)))
+       (xa-be-wasm-ssync-record blks 0 n (nth 1 sol) across slots (map) fn-cmp)))))
 
 ;;; ============================================================================
 ;;; 8. Wasm helper routines (Alien-S) and hand-written wasm stubs
@@ -2533,10 +2580,13 @@
 ;; Keep the public export table for label discovery; emission filters to referenced closures via xa-be-wasm-user-data-for.
 (def- xa-be-wasm-user-data (cmod) (xa-be-wasm-user-data-for cmod nil))
 
+;; Runtime `.data` forms of a wasm32 module using a prebuilt `bclo-tbl` (avoids rebuilding the closure table).
+(def xa-be-wasm-rt-data-tbl (bclo-refs bclo-tbl)
+  (xa-append-fast (xa-air-m4b-rt-data-opts-tbl bclo-refs nil bclo-tbl) (xa-air-m4b-rt-data-pal)))
+
 ;; Runtime `.data` forms of a wasm32 module: the portable M4b runtime data plus the PAL-only globals (perm slab head,
 ;; library lifecycle state) that relocatable builds keep out of the static zero-libc table.
-(def xa-be-wasm-rt-data (bclo-refs)
-  (xa-append-fast (xa-air-m4b-rt-data-opts bclo-refs nil) (xa-air-m4b-rt-data-pal)))
+(def xa-be-wasm-rt-data (bclo-refs) (xa-be-wasm-rt-data-tbl bclo-refs nil))
 
 ;; WASI preview1 function imports (module field params results) of a wasm32-wasi module, none for wasm32-web.
 (def- xa-be-wasm-wasi-imports (wasi otel-p)
@@ -2590,13 +2640,13 @@
          (wl-pr (xa-be-wasm-prep-leaf-mod lmod1 exps td cmod fn-lbl-map))
          (lmod2 (xa-be-wasm-spec-f64-mod (xa-be-wasm-spec-print-mod (car wl-pr) data-map) cmod td))
          (bclo-tbl (xa-air-rt-bclo-table))
-         (bclo-refs0 (xa-air-rt-collect-bclo-refs lmod2 cmod))
+         (bclo-refs0 (xa-air-rt-collect-bclo-refs-with lmod2 cmod bclo-tbl))
          (bclo-flbls0 (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))
          (bclo-flbls1 (if (xa-be-wasm-exps-has-ty-p exps "c-bytes") (cons "rt_ffi_cbytes_to_val" bclo-flbls0) bclo-flbls0))
          (bclo-flbls2 (if (xa-be-wasm-exps-has-ty-p exps "c-mut-bytes") (cons "rt_ffi_cmutbytes_to_val" bclo-flbls1) bclo-flbls1))
          (bclo-flbls (if (xa-be-wasm-exps-has-ty-p exps "c-bytes-view") (cons "rt_ffi_cbytes_view_to_val" bclo-flbls2) bclo-flbls2))
          (caps0 (xa-be-wasm-analyze-caps-opts lmod2 data-map exps exts bclo-flbls (xa-wr-td-reloc-p td)))
-         (rt-chk (xa-be-wasm-build-rt-checked td lmod2 cmod data-map bclo-flbls bclo-refs0 exps exts caps0 lib-p))
+         (rt-chk (xa-be-wasm-build-rt-checked td lmod2 cmod data-map bclo-flbls bclo-refs0 bclo-tbl exps exts caps0 lib-p))
          (rt-built (nth 0 rt-chk)) (mcu-ok (nth 1 rt-chk)) (ctc-ok (nth 2 rt-chk))
          (rfns (nth 0 rt-built)) (own-fns (nth 1 rt-built)) (rt-dm (nth 2 rt-built))
          (rt-lbl-map (nth 3 rt-built)) (rt-mod-data (nth 4 rt-built))
@@ -2611,7 +2661,7 @@
          (imports (xa-append-fast wasi-imps (nth 0 ei)))
          (nimp (nth 2 ei))
          (mc00 (->> (map)
-                (xa-be-wasm-mput "cmod" cmod1) (xa-be-wasm-mput "fns" (map)) (xa-be-wasm-mput "thunks" (map)) (xa-be-wasm-mput "thunk-ord" nil) (xa-be-wasm-mput "nthunk" 0)
+                (xa-be-wasm-mput "cmod" cmod1) (xa-be-wasm-mput "bclo-tbl" bclo-tbl) (xa-be-wasm-mput "fns" (map)) (xa-be-wasm-mput "thunks" (map)) (xa-be-wasm-mput "thunk-ord" nil) (xa-be-wasm-mput "nthunk" 0)
                 (xa-be-wasm-mput "raw-lbls" (map)) (xa-be-wasm-mput "f64-lbls" (map)) (xa-be-wasm-mput "caps" caps) (xa-be-wasm-mput "dm" data-map)
                 (xa-be-wasm-mput "wasi" wasi) (xa-be-wasm-mput "lib-p" lib-p) (xa-be-wasm-mput "imports" (nth 1 ei))
                 (xa-be-wasm-mput "types" (put (put (map) (format-sexp (xa-cl3 126 127 127 (list 126))) 0)
@@ -2647,7 +2697,7 @@
          (gen-base (cdr r3))
          (lbl2 (xa-be-wasm-rt-lbl-map rt-lbl-map (map-keys rt-lbl-map)
                  (xa-be-wasm-lbl-map fn-lbl-map (map-keys fn-lbl-map) (put (map) "xa_init_program" "xa_init_program"))))
-         (rtdata0 (xa-norm-insts (xa-be-wasm-rt-data bclo-refs1)))
+         (rtdata0 (xa-norm-insts (xa-be-wasm-rt-data-tbl bclo-refs1 bclo-tbl)))
          (dlbls (xa-be-wasm-data-lbls (xa-be-wasm-user-data cmod1)
                   (xa-be-wasm-data-lbls rtdata0 (xa-be-wasm-data-lbls (xa-be-wasm-own-data) (map)))))
          (dlbls2 (->> dlbls

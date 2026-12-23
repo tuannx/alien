@@ -55,13 +55,7 @@ def initSync (tp : Nat) : RowSyncState tp :=
     flagSlot := fun _ _ _ => 0 }
 
 theorem initSync_inv (tp : Nat) : SyncInv (initSync tp) := by
-  refine ⟨fun _ => by simp [initSync],
-          fun _ _ _ => by simp [initSync],
-          fun _ _ _ => by simp [initSync],
-          fun _ => by simp [initSync],
-          fun _ _ _ => by simp [initSync],
-          fun _ _ _ => by simp [initSync],
-          fun _ _ _ => by simp [initSync]⟩
+  simp_all [SyncInv, initSync]
 
 /-- Phase 1: rank `r` writes payload for epoch `s.done r + 1` into slot `(s.done r + 1) % 2`. -/
 def stepWrite {tp : Nat} (s : RowSyncState tp) (r : Fin tp) : RowSyncState tp :=
@@ -281,53 +275,21 @@ theorem tp2_epoch1_remote_only_trace :
   let s2 := stepWrite s1 r1
   have hs2 : SyncInv s2 := stepWrite_inv s1 r1 hs1 (by simp [s1, s0, stepWrite, initSync, r0, r1])
   let s3 := stepPublishTo s2 r0 r1
-  have hs3 : SyncInv s3 := stepPublishTo_inv s2 r0 r1 hs2 hne01
-    (by simp [s2, s1, s0, stepWrite, initSync, r0, r1])
+  have hs3 : SyncInv s3 := stepPublishTo_inv s2 r0 r1 hs2 hne01 (by decide)
   let s4 := stepPublishTo s3 r1 r0
-  have hs4 : SyncInv s4 := stepPublishTo_inv s3 r1 r0 hs3 hne10
-    (by simp [s3, s2, s1, s0, stepPublishTo, stepWrite, initSync, r0, r1])
-  have hpos0 : 1 ≤ s4.wr r0 := by
-    simp [s4, s3, s2, s1, s0, stepPublishTo, stepWrite, initSync, r0, r1]
-  have hpub0 : ∀ dst, r0 ≠ dst → s4.pubTo dst r0 = s4.wr r0 := by
-    intro dst hne
-    have hdst : dst = r1 := by
-      rcases dst with ⟨v, hv⟩
-      have : v ≠ 0 := fun h0 => hne (Fin.ext (by simpa [r0] using h0.symm))
-      exact Fin.ext (by simp [r1]; omega)
-    subst hdst
-    simp [s4, s3, s2, s1, s0, stepPublishTo, stepWrite, initSync, r0, r1]
-  have hflg0 : ∀ p, p ≠ r0 → s4.wr r0 ≤ s4.flagSlot r0 p (s4.wr r0 % 2) := by
-    intro p hne
-    have hp : p = r1 := by
-      rcases p with ⟨v, hv⟩
-      have : v ≠ 0 := fun h0 => hne (Fin.ext (by simpa [r0] using h0))
-      exact Fin.ext (by simp [r1]; omega)
-    subst hp
-    simp [s4, s3, s2, s1, s0, stepPublishTo, stepWrite, initSync, r0, r1]
+  have hs4 : SyncInv s4 := stepPublishTo_inv s3 r1 r0 hs3 hne10 (by decide)
+  have hpos0 : 1 <= s4.wr r0 := by decide
+  have hpub0 : forall dst, Not (r0 = dst) -> s4.pubTo dst r0 = s4.wr r0 := by decide
+  have hflg0 : forall p, Not (p = r0) -> s4.wr r0 <= s4.flagSlot r0 p (s4.wr r0 % 2) := by decide
   let s5 := stepComplete s4 r0
   have hs5 : SyncInv s5 := stepComplete_from_flags_inv s4 r0 hs4 hpos0 hpub0 hflg0
-  have hpos1 : 1 ≤ s5.wr r1 := by
-    simp [s5, s4, s3, s2, s1, s0, stepComplete, stepPublishTo, stepWrite, initSync, r0, r1]
-  have hpub1 : ∀ dst, r1 ≠ dst → s5.pubTo dst r1 = s5.wr r1 := by
-    intro dst hne
-    have hdst : dst = r0 := by
-      rcases dst with ⟨v, hv⟩
-      have : v ≠ 1 := fun h1 => hne (Fin.ext (by simpa [r1] using h1.symm))
-      exact Fin.ext (by simp [r0]; omega)
-    subst hdst
-    simp [s5, s4, s3, s2, s1, s0, stepComplete, stepPublishTo, stepWrite, initSync, r0, r1]
-  have hflg1 : ∀ p, p ≠ r1 → s5.wr r1 ≤ s5.flagSlot r1 p (s5.wr r1 % 2) := by
-    intro p hne
-    have hp : p = r0 := by
-      rcases p with ⟨v, hv⟩
-      have : v ≠ 1 := fun h1 => hne (Fin.ext (by simpa [r1] using h1))
-      exact Fin.ext (by simp [r0]; omega)
-    subst hp
-    simp [s5, s4, s3, s2, s1, s0, stepComplete, stepPublishTo, stepWrite, initSync, r0, r1]
+  have hpos1 : 1 <= s5.wr r1 := by decide
+  have hpub1 : forall dst, Not (r1 = dst) -> s5.pubTo dst r1 = s5.wr r1 := by decide
+  have hflg1 : forall p, Not (p = r1) -> s5.wr r1 <= s5.flagSlot r1 p (s5.wr r1 % 2) := by decide
   let s6 := stepComplete s5 r1
   have hs6 : SyncInv s6 := stepComplete_from_flags_inv s5 r1 hs5 hpos1 hpub1 hflg1
-  refine ⟨hs4, ⟨hpos0, hpub0, hflg0⟩, hs5, ⟨hpos1, hpub1, hflg1⟩, hs6, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;>
-    simp [stepComplete, stepPublishTo, stepWrite, initSync]
+  exact .intro hs4 (.intro (.intro hpos0 (.intro hpub0 hflg0)) (.intro hs5 (.intro (.intro hpos1 (.intro hpub1 hflg1))
+    (.intro hs6 (by decide)))))
 
 /-! ## 2. Full 32-Bit Modular Epoch Wraparound Soundness (`|obs - target| < 2^31`) -/
 
@@ -536,57 +498,33 @@ theorem tp_mb2_dag_hazard_free {tp : Nat} (L : Nat) (src dst : Fin tp) (s : Site
     HB ⟨L, src, s, m, .Dma⟩ ⟨L + 1, src, s, m, .Dma⟩ := by
   have hraw_dma : HB ⟨L, src, s, m, .Produce⟩ ⟨L, src, s, m, .Dma⟩ :=
     HB.step (DirectHB.proj_ready L src s m)
-  have hraw_con : HB ⟨L, src, s, m, .Produce⟩ ⟨L, src, s, m, .Consume⟩ := by
-    apply comp_hb L L src s s m m .Produce .Consume (by decide) (by decide)
-    cases s <;> cases m <;> simp [ts, opSlot]
   have hwar_dma : HB ⟨L, src, s, m, .Dma⟩ ⟨L + 1, src, s, m, .Produce⟩ :=
     HB.step (DirectHB.src_done L src s m)
-  have hwar_con : HB ⟨L, src, s, m, .Consume⟩ ⟨L + 1, src, s, m, .Produce⟩ := by
-    apply comp_hb L (L + 1) src s s m m .Consume .Produce (by decide) (by decide)
-    cases s <;> cases m <;> simp [ts, opSlot] <;> omega
-  have hraw_recv : src ≠ dst → HB ⟨L, src, s, m, .Dma⟩ ⟨L, dst, s, m, .Consume⟩ :=
-    fun hne => HB.step (DirectHB.peer_flag L src dst s m hne)
-  have hwar_recv : src ≠ dst → HB ⟨L, dst, s, m, .Consume⟩ ⟨L + 1, src, s, m, .Dma⟩ := by
-    intro hne
-    have hne' : dst ≠ src := Ne.symm hne
+  refine .intro hraw_dma (.intro ?_ (.intro hwar_dma (.intro ?_ (.intro (fun hne => HB.step (DirectHB.peer_flag
+    L src dst s m hne)) (.intro ?_ (.intro (HB.trans hraw_dma hwar_dma)
+    (HB.trans hwar_dma (HB.step (DirectHB.proj_ready (L + 1) src s m)))))))))
+  . exact comp_hb L L src s s m m .Produce .Consume (by decide) (by decide)
+      (by cases s <;> cases m <;> simp [ts, opSlot])
+  . exact comp_hb L (L + 1) src s s m m .Consume .Produce (by decide) (by decide)
+      (by cases s <;> cases m <;> simp [ts, opSlot] <;> omega)
+  . intro hne
     cases s with
     | O =>
       -- Consume(dst, O, m, L) -> Produce(dst, D, m, L) -> Dma(dst, D, m, L)
       -- -> Consume(src, D, m, L) -> Produce(src, O, m, L+1) -> Dma(src, O, m, L+1)
-      have e1 : HB ⟨L, dst, .O, m, .Consume⟩ ⟨L, dst, .D, m, .Produce⟩ := by
-        apply comp_hb L L dst .O .D m m .Consume .Produce (by decide) (by decide)
-        cases m <;> simp [ts, opSlot]
-      have e2 : HB ⟨L, dst, .D, m, .Produce⟩ ⟨L, dst, .D, m, .Dma⟩ :=
-        HB.step (DirectHB.proj_ready L dst .D m)
-      have e3 : HB ⟨L, dst, .D, m, .Dma⟩ ⟨L, src, .D, m, .Consume⟩ :=
-        HB.step (DirectHB.peer_flag L dst src .D m hne')
-      have e4 : HB ⟨L, src, .D, m, .Consume⟩ ⟨L + 1, src, .O, m, .Produce⟩ := by
-        apply comp_hb L (L + 1) src .D .O m m .Consume .Produce (by decide) (by decide)
-        cases m <;> simp [ts, opSlot] <;> omega
-      have e5 : HB ⟨L + 1, src, .O, m, .Produce⟩ ⟨L + 1, src, .O, m, .Dma⟩ :=
-        HB.step (DirectHB.proj_ready (L + 1) src .O m)
-      exact HB.trans e1 (HB.trans e2 (HB.trans e3 (HB.trans e4 e5)))
+      exact HB.trans (comp_hb L L dst .O .D m m .Consume .Produce (by decide) (by decide)
+        (by cases m <;> simp [ts, opSlot]))
+        (HB.trans (HB.step (DirectHB.proj_ready L dst .D m)) (HB.trans (HB.step (DirectHB.peer_flag L dst src .D m
+        (Ne.symm hne))) (HB.trans (comp_hb L (L + 1) src .D .O m m .Consume .Produce (by decide) (by decide)
+        (by cases m <;> simp [ts, opSlot] <;> omega)) (HB.step (DirectHB.proj_ready (L + 1) src .O m)))))
     | D =>
       -- Consume(dst, D, m, L) -> Produce(dst, O, m, L+1) -> Dma(dst, O, m, L+1)
       -- -> Consume(src, O, m, L+1) -> Produce(src, D, m, L+1) -> Dma(src, D, m, L+1)
-      have e1 : HB ⟨L, dst, .D, m, .Consume⟩ ⟨L + 1, dst, .O, m, .Produce⟩ := by
-        apply comp_hb L (L + 1) dst .D .O m m .Consume .Produce (by decide) (by decide)
-        cases m <;> simp [ts, opSlot] <;> omega
-      have e2 : HB ⟨L + 1, dst, .O, m, .Produce⟩ ⟨L + 1, dst, .O, m, .Dma⟩ :=
-        HB.step (DirectHB.proj_ready (L + 1) dst .O m)
-      have e3 : HB ⟨L + 1, dst, .O, m, .Dma⟩ ⟨L + 1, src, .O, m, .Consume⟩ :=
-        HB.step (DirectHB.peer_flag (L + 1) dst src .O m hne')
-      have e4 : HB ⟨L + 1, src, .O, m, .Consume⟩ ⟨L + 1, src, .D, m, .Produce⟩ := by
-        apply comp_hb (L + 1) (L + 1) src .O .D m m .Consume .Produce (by decide) (by decide)
-        cases m <;> simp [ts, opSlot]
-      have e5 : HB ⟨L + 1, src, .D, m, .Produce⟩ ⟨L + 1, src, .D, m, .Dma⟩ :=
-        HB.step (DirectHB.proj_ready (L + 1) src .D m)
-      exact HB.trans e1 (HB.trans e2 (HB.trans e3 (HB.trans e4 e5)))
-  have hwaw_src : HB ⟨L, src, s, m, .Produce⟩ ⟨L + 1, src, s, m, .Produce⟩ :=
-    HB.trans hraw_dma hwar_dma
-  have hwaw_recv : HB ⟨L, src, s, m, .Dma⟩ ⟨L + 1, src, s, m, .Dma⟩ :=
-    HB.trans hwar_dma (HB.step (DirectHB.proj_ready (L + 1) src s m))
-  exact ⟨hraw_dma, hraw_con, hwar_dma, hwar_con, hraw_recv, hwar_recv, hwaw_src, hwaw_recv⟩
+      exact HB.trans (comp_hb L (L + 1) dst .D .O m m .Consume .Produce (by decide) (by decide)
+        (by cases m <;> simp [ts, opSlot] <;> omega)) (HB.trans (HB.step (DirectHB.proj_ready (L + 1) dst .O m))
+        (HB.trans (HB.step (DirectHB.peer_flag (L + 1) dst src .O m (Ne.symm hne))) (HB.trans (comp_hb (L + 1) (L + 1)
+        src .O .D m m .Consume .Produce (by decide) (by decide) (by cases m <;> simp [ts, opSlot]))
+        (HB.step (DirectHB.proj_ready (L + 1) src .D m)))))
 
 /-! ### 3.1 Single-Batch (A-Only, Eager / Prefill / Mixed / Overlap-Off) PeerDMA Schedule -/
 
@@ -686,53 +624,32 @@ theorem tp_single_batch_dma_hazard_free {tp : Nat} (L : Nat) (src dst : Fin tp) 
     HBSingle ⟨L, src, s, .Dma⟩ ⟨L + 1, src, s, .Dma⟩ := by
   have hraw_dma : HBSingle ⟨L, src, s, .Produce⟩ ⟨L, src, s, .Dma⟩ :=
     HBSingle.step (DirectHBSingle.proj_ready L src s)
-  have hraw_con : HBSingle ⟨L, src, s, .Produce⟩ ⟨L, src, s, .Consume⟩ := by
-    apply compSingle_hb L L src s s .Produce .Consume (by decide) (by decide)
-    cases s <;> simp [tsSingle, opSlotSingle]
   have hwar_dma : HBSingle ⟨L, src, s, .Dma⟩ ⟨L + 1, src, s, .Produce⟩ :=
     HBSingle.step (DirectHBSingle.src_done L src s)
-  have hwar_con : HBSingle ⟨L, src, s, .Consume⟩ ⟨L + 1, src, s, .Produce⟩ := by
-    apply compSingle_hb L (L + 1) src s s .Consume .Produce (by decide) (by decide)
-    cases s <;> simp [tsSingle, opSlotSingle] <;> omega
-  have hraw_recv : src ≠ dst → HBSingle ⟨L, src, s, .Dma⟩ ⟨L, dst, s, .Consume⟩ :=
-    fun hne => HBSingle.step (DirectHBSingle.peer_flag L src dst s hne)
-  have hwar_recv : src ≠ dst → HBSingle ⟨L, dst, s, .Consume⟩ ⟨L + 1, src, s, .Dma⟩ := by
-    intro hne
-    have hne' : dst ≠ src := Ne.symm hne
+  refine .intro hraw_dma (.intro ?_ (.intro hwar_dma (.intro ?_ (.intro (fun hne => HBSingle.step
+    (DirectHBSingle.peer_flag L src dst s hne)) (.intro ?_ (.intro (HBSingle.trans hraw_dma hwar_dma)
+    (HBSingle.trans hwar_dma (HBSingle.step (DirectHBSingle.proj_ready (L + 1) src s)))))))))
+  . exact compSingle_hb L L src s s .Produce .Consume (by decide) (by decide)
+      (by cases s <;> simp [tsSingle, opSlotSingle])
+  . exact compSingle_hb L (L + 1) src s s .Consume .Produce (by decide) (by decide)
+      (by cases s <;> simp [tsSingle, opSlotSingle] <;> omega)
+  . intro hne
     cases s with
     | O =>
-      have e1 : HBSingle ⟨L, dst, .O, .Consume⟩ ⟨L, dst, .D, .Produce⟩ := by
-        apply compSingle_hb L L dst .O .D .Consume .Produce (by decide) (by decide)
-        simp [tsSingle, opSlotSingle]
-      have e2 : HBSingle ⟨L, dst, .D, .Produce⟩ ⟨L, dst, .D, .Dma⟩ :=
-        HBSingle.step (DirectHBSingle.proj_ready L dst .D)
-      have e3 : HBSingle ⟨L, dst, .D, .Dma⟩ ⟨L, src, .D, .Consume⟩ :=
-        HBSingle.step (DirectHBSingle.peer_flag L dst src .D hne')
-      have e4 : HBSingle ⟨L, src, .D, .Consume⟩ ⟨L + 1, src, .O, .Produce⟩ := by
-        apply compSingle_hb L (L + 1) src .D .O .Consume .Produce (by decide) (by decide)
-        simp [tsSingle, opSlotSingle]; omega
-      have e5 : HBSingle ⟨L + 1, src, .O, .Produce⟩ ⟨L + 1, src, .O, .Dma⟩ :=
-        HBSingle.step (DirectHBSingle.proj_ready (L + 1) src .O)
-      exact HBSingle.trans e1 (HBSingle.trans e2 (HBSingle.trans e3 (HBSingle.trans e4 e5)))
+      exact HBSingle.trans (compSingle_hb L L dst .O .D .Consume .Produce (by decide) (by decide)
+        (by simp [tsSingle, opSlotSingle])) (HBSingle.trans (HBSingle.step (DirectHBSingle.proj_ready L dst .D))
+        (HBSingle.trans (HBSingle.step (DirectHBSingle.peer_flag L dst src .D (Ne.symm hne))) (HBSingle.trans
+        (compSingle_hb L (L + 1) src .D .O .Consume .Produce (by decide) (by decide)
+        (by simp [tsSingle, opSlotSingle]; omega))
+        (HBSingle.step (DirectHBSingle.proj_ready (L + 1) src .O)))))
     | D =>
-      have e1 : HBSingle ⟨L, dst, .D, .Consume⟩ ⟨L + 1, dst, .O, .Produce⟩ := by
-        apply compSingle_hb L (L + 1) dst .D .O .Consume .Produce (by decide) (by decide)
-        simp [tsSingle, opSlotSingle]; omega
-      have e2 : HBSingle ⟨L + 1, dst, .O, .Produce⟩ ⟨L + 1, dst, .O, .Dma⟩ :=
-        HBSingle.step (DirectHBSingle.proj_ready (L + 1) dst .O)
-      have e3 : HBSingle ⟨L + 1, dst, .O, .Dma⟩ ⟨L + 1, src, .O, .Consume⟩ :=
-        HBSingle.step (DirectHBSingle.peer_flag (L + 1) dst src .O hne')
-      have e4 : HBSingle ⟨L + 1, src, .O, .Consume⟩ ⟨L + 1, src, .D, .Produce⟩ := by
-        apply compSingle_hb (L + 1) (L + 1) src .O .D .Consume .Produce (by decide) (by decide)
-        simp [tsSingle, opSlotSingle]
-      have e5 : HBSingle ⟨L + 1, src, .D, .Produce⟩ ⟨L + 1, src, .D, .Dma⟩ :=
-        HBSingle.step (DirectHBSingle.proj_ready (L + 1) src .D)
-      exact HBSingle.trans e1 (HBSingle.trans e2 (HBSingle.trans e3 (HBSingle.trans e4 e5)))
-  have hwaw_src : HBSingle ⟨L, src, s, .Produce⟩ ⟨L + 1, src, s, .Produce⟩ :=
-    HBSingle.trans hraw_dma hwar_dma
-  have hwaw_recv : HBSingle ⟨L, src, s, .Dma⟩ ⟨L + 1, src, s, .Dma⟩ :=
-    HBSingle.trans hwar_dma (HBSingle.step (DirectHBSingle.proj_ready (L + 1) src s))
-  exact ⟨hraw_dma, hraw_con, hwar_dma, hwar_con, hraw_recv, hwar_recv, hwaw_src, hwaw_recv⟩
+      exact HBSingle.trans (compSingle_hb L (L + 1) dst .D .O .Consume .Produce (by decide) (by decide)
+        (by simp [tsSingle, opSlotSingle]; omega))
+        (HBSingle.trans (HBSingle.step (DirectHBSingle.proj_ready (L + 1) dst .O))
+        (HBSingle.trans (HBSingle.step (DirectHBSingle.peer_flag (L + 1) dst src .O (Ne.symm hne))) (HBSingle.trans
+        (compSingle_hb (L + 1) (L + 1) src .O .D .Consume .Produce (by decide) (by decide)
+        (by simp [tsSingle, opSlotSingle]))
+        (HBSingle.step (DirectHBSingle.proj_ready (L + 1) src .D)))))
 
 /-! ### 3.2 Cross-Step CUDA Graph Replay Epoch Monotonicity & Wraparound Stale-Flag Rejection -/
 
@@ -1201,11 +1118,7 @@ theorem tp_admit_rejects_inflight (st : EngineState) (slot : Fin 2)
       · simp [hp, hs] at hok
       · by_cases hprev : needsPrevOut ∧ st.slotLogitsGen (otherSlot slot) = 0
         · simp [hp, hs, hprev] at hok
-        · have hst1_slot : (admitLaunch st slot hasLogits needsPrevOut).1.slots slot = .InFlight := by
-            unfold admitLaunch; simp [hp, hs, hprev]
-          refine ⟨hst1_slot, ?_, ?_⟩
-          · unfold admitLaunch; simp [hp, hs, hprev]
-          · unfold admitLaunch; simp [hp, hs, hprev]
+        . unfold admitLaunch; simp [hp, hs, hprev]
 
 /-- `slot_logits_gen` validation & monotonicity theorem (`R3-04`):
     (1) Launching with `needsPrevOut = true` is rejected whenever `slot_logits_gen[slot ^ 1] = 0`.
@@ -1257,17 +1170,12 @@ theorem tp_admit_slot_logits_gen_safe (st : EngineState) (slot : Fin 2)
       · simp [hp, hs] at hok
       · by_cases hprev : needsPrevOut ∧ st.slotLogitsGen (otherSlot slot) = 0
         · simp [hp, hs, hprev] at hok
-        · have hother_inv : otherSlot (otherSlot slot) = slot := by
-            rcases slot with ⟨v, hv⟩
-            apply Fin.ext
-            simp [otherSlot]
-            omega
+        . have hother_inv : otherSlot (otherSlot slot) = slot := by
+            apply Fin.ext; have := slot.isLt; simp [otherSlot]; omega
           have hzero : (admitLaunch st slot false needsPrevOut).1.slotLogitsGen slot = 0 := by
             unfold admitLaunch; simp [hp, hs, hprev]
-          refine ⟨hzero, ?_⟩
-          have hzero' : (admitLaunch st slot false needsPrevOut).1.slotLogitsGen (otherSlot (otherSlot slot)) = 0 := by
-            rw [hother_inv]; exact hzero
-          exact hrej_zero (admitLaunch st slot false needsPrevOut).1 (otherSlot slot) hzero'
+          refine .intro hzero (hrej_zero _ (otherSlot slot) ?_)
+          rw [hother_inv]; exact hzero
 
 /-- Monotone fail-closed poison theorem cited in Section 7:
     Once `onFailure` runs (from ANY rank abort or launch error):

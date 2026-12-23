@@ -134,6 +134,27 @@
       (set! i (+ i 1)))
     (return 1)))
 
+;; ui_present plan for es[depth] (AmIosPresentation, as am_uikit_s_nav_plan) over the old_n current entries with screen
+;; ids old_ids[0..min(old_n, 8)). flags: 1 host animations on, 2 native sheets eligible (UI v1 profile with a window),
+;; 4 native sheets presented. Returns keep (entries kept in place) | 0x100 append-only AM_PRES_NAV push (keep = old_n,
+;; retag the kept overlays) | 0x200 strict AM_PRES_NAV prefix pop (keep = depth) | 0x400 full rebuild (keep 0), with
+;; route[keep..depth) = 1 nav overlay, 2 native sheet (else an overlay card), 3 overlay card, 0 invalid kind | 4
+;; animate (every push of an append-only push; only the last entry of a deeper rebuild). depth outside 0..8, old_n < 0,
+;; a NULL route or a NULL es with depth > 0 -> -1.
+(def am_uikit_s_pres_plan ((es (ptr u32)) (depth i64) (old_ids (ptr u32)) (old_n i64) (flags i64)
+                           (route (ptr u8 mut))) -> i64
+  (if (or (ptr-null? route) (< depth 0) (> depth 8) (< old_n 0) (and (> depth 0) (ptr-null? es))) (return -1))
+  (let* ((np i64 (call-leaf am_uikit_s_nav_plan es depth old_ids old_n (if (< old_n 8) old_n 8) (bit-and flags 4)))
+         (keep i64 (cond ((= np 1) old_n) ((= np 2) depth) (t 0)))
+         (i i64 keep))
+    (while (< i depth)
+      (let* ((k i64 (bit-and (ptr-load-u32 es (+ (shl i 3) 2)) 255))
+             (r i64 (cond ((= k 1) 1) ((= k 2) (if (= (bit-and flags 2) 0) 3 2)) ((= k 3) 3) (t 0)))
+             (a i64 (if (and (!= (bit-and flags 1) 0) (or (= np 1) (and (= i (- depth 1)) (> depth old_n)))) 4 0)))
+        (ptr-put-u8! route i (bit-or r a)))
+      (set! i (+ i 1)))
+    (return (bit-or keep (cond ((= np 1) 256) ((= np 2) 512) (t 1024))))))
+
 ;; `chrome:*` role -> id (bits 0..7: 1 root .. 11 heart_burst, 0 unknown) | traits: 0x100 owns background,
 ;; 0x200 owns border, 0x400 tinted (tab/chip active), 0x800 never clips, 0x1000 tap pop.
 (def am_uikit_s_chrome_bits ((r (slice u8))) -> i64
@@ -162,14 +183,29 @@
       (if (and (= sl 11) (= w0 8458428003895043432) (= w1 7631730)) (return 11))
       (return 0))))
 
-;; AMEF record cursor: cur[5] = {in/out pos, eid, payload pos, service len, payload len}; record = u32 eid, u8 kind,
-;; u8 pad, u16 plen (LE). Returns 1 for AM_EFF_NATIVE (6) with a "svc\nbody" LF, 0 skip, -1 end/truncated.
+;; Little-endian u32 of b[off..off + 4) (the caller bounds-checks off).
+(def- am_uikit_rd_u32 ((b (slice u8)) (off i64)) -> i64
+  (return (bit-or (bit-or (at b off) (shl (at b (+ off 1)) 8))
+                  (bit-or (shl (at b (+ off 2)) 16) (shl (at b (+ off 3)) 24)))))
+
+;; AMEF record cursor: cur[7] = {in/out pos, eid, payload pos, service len, payload len, records left, code epoch};
+;; pos 0 first reads the 16 B AMEF header (records left = u32 count at +12, code epoch = u32 at +8, pos 16). Each call
+;; spends one record of the count; record = u32 eid, u8 kind, u8 pad, u16 plen (LE). Returns 1 for AM_EFF_NATIVE (6)
+;; with a "svc\nbody" LF, 0 skip, -1 end (no record left) / truncated.
 (def am_uikit_s_amef_next ((b (slice u8)) (cur (ptr i64 mut))) -> i64
   (if (or (slice-null? b) (ptr-null? cur)) (return -1))
   (let ((n i64 (len b)) (pos i64 (ptr-load-i64 cur 0)) (lf i64 0))
+    (if (= pos 0)
+      (progn
+        (if (< n 16) (return -1))
+        (ptr-put-i64! cur 5 (call-leaf am_uikit_rd_u32 b 12))
+        (ptr-put-i64! cur 6 (call-leaf am_uikit_rd_u32 b 8))
+        (ptr-put-i64! cur 0 16)
+        (set! pos 16)))
+    (if (<= (ptr-load-i64 cur 5) 0) (return -1))
+    (ptr-put-i64! cur 5 (- (ptr-load-i64 cur 5) 1))
     (if (or (< pos 0) (> pos n) (> 8 (- n pos))) (return -1))
-    (let* ((eid i64 (bit-or (bit-or (at b pos) (shl (at b (+ pos 1)) 8))
-                            (bit-or (shl (at b (+ pos 2)) 16) (shl (at b (+ pos 3)) 24))))
+    (let* ((eid i64 (call-leaf am_uikit_rd_u32 b pos))
            (kind i64 (at b (+ pos 4)))
            (plen i64 (bit-or (at b (+ pos 6)) (shl (at b (+ pos 7)) 8)))
            (p i64 (+ pos 8)))
@@ -445,7 +481,8 @@
 
 ;; applyFrame bounds + center over io[6]: in {layout x, y, w, h, safe top (0 unless presented)}, out {bounds w, h,
 ;; center x + w / 2, y + h / 2, presented body extent MAX(0, CGRectGetMaxX), MAX(0, CGRectGetMaxY)} after y -= pt(Q4
-;; safe top); CGGeometry standardizes a negative w / h (max x = x). NULL io -> -1.
+;; safe top); CGGeometry standardizes a negative w / h (max x = x). Exact CGRectStandardize equivalence ((x + w) + -w
+;; == x) relies on Q4-exact layout coordinates (pt(q4) sums never round); arbitrary doubles may differ. NULL io -> -1.
 (def am_uikit_s_frame_geom ((io (ptr f64 mut))) -> i64
   (if (ptr-null? io) (return -1))
   (let ((top i64 (call-leaf am_uikit_s_q4 (ptr-load-f64 io 4))))
@@ -631,6 +668,18 @@
     ((or (= k 5) (= k 6)) (return 1))
     ((= k 7) (return 12))
     ((= k 11) (return 6))
+    (t (return 0))))
+
+;; UIKit color / font target of AmViewKind k for mode 0 AM_PROP_FG_RGBA (the text field takes its own fg), 1 tinted
+;; chrome color, 2 committed-fg restore, 3 font: 1 UIButton title, 2 UILabel text, 3 UITextField, 4 icon tint; a
+;; non-icon image -> 5 tint nil (mode 2) / 6 no write (mode 1). 0 = none (mode 1 tints the subviews). Bad mode -> -1.
+(def am_uikit_s_view_slot ((k i64) (icon i64) (mode i64)) -> i64
+  (if (or (< mode 0) (> mode 3)) (return -1))
+  (cond
+    ((= k 5) (return 1))
+    ((= k 4) (return 2))
+    ((= k 6) (return (if (or (= mode 0) (= mode 3)) 3 0)))
+    ((and (= k 7) (!= mode 3)) (return (cond ((!= icon 0) 4) ((= mode 2) 5) ((= mode 1) 6) (t 0))))
     (t (return 0))))
 
 ;; Remote image admission. mode 0 (a = HTTP status): status 200, a 1..4 MiB body and am_uikit_s_img_magic_ok -> 1;
@@ -1137,3 +1186,35 @@ expand=arrow.up.left.and.arrow.down.right
        (ptr-put-f64! o 3 width)
        (ptr-put-f64! o 4 par)
        (return (bit-or (bit-or 1 64) (bit-or 128 (if (= tx 2) 16 0))))))))
+
+;; 1 when s starts with the k (1..8) little-endian ASCII bytes packed in w, else 0 (also when s is shorter than k).
+(def- am_uikit_pfx ((s (slice u8)) (w i64) (k i64)) -> i64
+  (let ((v i64 0) (i i64 0))
+    (if (< (len s) k) (return 0))
+    (while (< i k)
+      (set! v (bit-or v (shl (at s i) (shl i 3))))
+      (set! i (+ i 1)))
+    (return (if (= v w) 1 0))))
+
+;; ui_str image source route of an AM_PROP_ASSET_ID (flags bit 0 clear) or AM_PROP_IMAGE_URI (bit 0) string s; flags
+;; 2 the node shows an icon, 4 am_ios_valid_image_uri(s) (URIs only), 8 AM_PROP_IMAGE_FIT committed with value fit.
+;; Route: 0 keep (empty URI on an icon), 1 `icon:` template, 2 bundled asset id (UIImage imageNamed first), 3 valid
+;; `bundle://` key, 4 placeholder (empty asset id, empty / invalid URI, empty bundle key), 5 valid `https://` fetch;
+;; asset ids add 8 = set the content mode in bits 4..5 (icon 1 aspect fit, else fit ? am_uikit_s_ui_enum(1, fit) : 2
+;; aspect fill) and clip unless an icon; | key offset << 8 (5 icon name, 9 bundle key, else 0). A NULL s with len > 0,
+;; len outside 0..65535 or flags outside 0..15 -> -1.
+(def am_uikit_s_img_src ((s (slice u8)) (flags i64) (fit i64)) -> i64
+  (let ((n i64 (len s)))
+    (if (or (< n 0) (> n 65535) (and (> n 0) (slice-null? s)) (< flags 0) (> flags 15)) (return -1))
+    (if (!= (bit-and flags 1) 0)
+      (return
+        (cond
+          ((= n 0) (if (= (bit-and flags 2) 0) 4 0))
+          ((= (bit-and flags 4) 0) 4)
+          ((and (= (call-leaf am_uikit_pfx s 3403143984647664994 8) 1) (> n 8) (= (at s 8) 47))
+           (if (> n 9) (bit-or 3 (shl 9 8)) 4))
+          ((= (call-leaf am_uikit_pfx s 3400000511170344040 8) 1) 5)
+          (t 4))))
+    (if (= (call-leaf am_uikit_pfx s 250960896873 5) 1) (return (bit-or (bit-or 1 8) (bit-or (shl 1 4) (shl 5 8)))))
+    (return (bit-or (if (= n 0) 12 10)
+                    (shl (if (= (bit-and flags 8) 0) 2 (call-leaf am_uikit_s_ui_enum 1 fit)) 4)))))

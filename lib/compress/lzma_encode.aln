@@ -1,0 +1,511 @@
+;;; Greedy bounded hash-chain LZMA encoder with 6-param register-carried range coding and hardware ctz/clz.
+(module compress.lzma_encode
+  (export lzma-encode lzma-encode-opts lzma2-encode lzma2-encode-opts encode-block)
+  (import compress.lzma_model :as m)
+  (import compress.lzma_chunks :as ch)
+  (import compress.codec_limits :as lim)
+  (import compress_bytes :as b)
+  (import result :as res)
+
+  ;; Four-byte hash into 65,536 buckets (256 KiB hash + 512 KiB chain = 768 KiB, L2-resident).
+  (defmacro hash4-w (word)
+    `(let ((h4-w ,word))
+       (fxand (fxshr (fx* (fxxor h4-w (fxshr h4-w 17)) 252149039) 20) 65535)))
+
+  ;; Converts a signed i32-vec lane into an unsigned 32-bit fixnum.
+  (defmacro as-u32 (w) `(fxand ,w 4294967295))
+
+  ;; Branchlessly converts an unsigned 32-bit fixnum [0, 2^32-1] into a signed 32-bit i32-vec lane.
+  (defmacro as-s32 (w) `(fx- (fxxor ,w 2147483648) 2147483648))
+
+  ;; Maps a match length (>= 2) to its LZMA distance-slot class (0..3).
+  (defmacro len-st (n) `(let ((ls-n ,n)) (if (fx>= ls-n 5) 3 (fx- ls-n 2))))
+
+  ;; Advances the 12-state LZMA context after coding a literal byte.
+  (defmacro lit-st (st) `(let ((lst-s ,st)) (cond ((fx< lst-s 4) 0) ((fx< lst-s 10) (fx- lst-s 3)) (t (fx- lst-s 6)))))
+
+  ;; Advances the 12-state LZMA context after coding a new-distance match.
+  (defmacro mat-st (st) `(if (fx< ,st 7) 7 10))
+
+  ;; Advances the 12-state LZMA context after coding a repeated-distance match.
+  (defmacro rep-st (st) `(if (fx< ,st 7) 8 11))
+
+  ;; Invariant parameters for one range-encoded chunk or stream, keeping encoder loops register-lean.
+  (struct EncPlan (src str) (start i64) (end i64) (window i64) (cmask i64) (cap i64) (alone bool) (split bool))
+
+  ;; Measures forward match length starting at offset n up to max using 8-byte u64 XOR + hardware i64-ctz.
+  (def- match-length ((s str) (p i64) (q i64) (n i64) (max i64)) -> i64
+    (cond
+      ((fx<= (fx+ n 8) max)
+       (let ((x (u64-xor (bytes-u64-at s (fx+ p n)) (bytes-u64-at s (fx+ q n)))))
+         (if (u64= x 0) (match-length s p q (fx+ n 8) max) (fx+ n (fxshr (i64-ctz x) 3)))))
+      ((fx<= (fx+ n 4) max)
+       (let ((x (fxxor (bytes-u32-at s (fx+ p n)) (bytes-u32-at s (fx+ q n)))))
+         (if (fx= x 0) (match-length s p q (fx+ n 4) max) (fx+ n (fxshr (i64-ctz x) 3)))))
+      ((and (fx< n max) (fx= (byte s (fx+ p n)) (byte s (fx+ q n)))) (match-length s p q (fx+ n 1) max))
+      (t n)))
+
+  ;; 6-param register-resident bounded hash-chain search (0 TLS spills, tail-byte rejector, nice-length 128).
+  ;; mqx packs min-q (0..27) | max (28..37) | cmask (38..54); bdl packs best (0..8) | b-best (9..16) | left (17..23) | dist (24..44).
+  (def- search-chain ((s str) (p i64) (q i64) (mqx i64) (bdl i64) (chain &i32-vec)) -> i64
+    (let ((min-q (fxand mqx 268435455)) (max (fxand (fxshr mqx 28) 1023))
+          (best (fxand bdl 511)) (left (fxand (fxshr bdl 17) 127)))
+      (if (or (fx< q min-q) (fx= left 0) (fx>= best 64) (fx= best max))
+        bdl
+        (let* ((cmask (fxshr mqx 38))
+               (next (i32-vec-ref chain (fx+ 65536 (fxand q cmask))))
+               (b-best (fxand (fxshr bdl 9) 255))
+               (hit (and (fx= (byte s (fx+ q best)) b-best)
+                         (fx= (bytes-u32-at s q) (bytes-u32-at s p)))))
+          (if (not hit)
+            (search-chain s p next mqx (fx- bdl 131072) chain)
+            (let ((n (match-length s p q 4 max)))
+              (if (fx> n best)
+                (let ((nb (if (fx< n max) (byte s (fx+ p n)) 0)))
+                  (search-chain s p next mqx
+                                (fxor (fxor n (fxshl nb 9))
+                                      (fxor (fxshl (fx- left 1) 17) (fxshl (fx- p q) 24)))
+                                chain))
+                (search-chain s p next mqx (fx- bdl 131072) chain))))))))
+
+  ;; Finds the best LZMA match at position p (seeding with rep0 and rep1), returning packed (best | dist << 24).
+  (def- find-match ((s str) (p i64) (start i64) (end i64) (win i64) (cmask i64) (rep0 i64) (rep1 i64) (chain &i32-vec)) -> i64
+    (if (fx> (fx+ p 4) end)
+      0
+      (let* ((w0 (bytes-u32-at s p)) (maxm (b/min-size (fx- end p) 273))
+             (rq0 (fx- (fx- p 1) rep0))
+             (rm0 (if (and (fx>= rq0 start) (fx= (bytes-u32-at s rq0) w0)) (match-length s p rq0 4 maxm) 0)))
+        (if (and (fx> rm0 3) (or (fx>= rm0 64) (fx= rm0 maxm)))
+          (fxor rm0 (fxshl (fx+ rep0 1) 24))
+          (let* ((rq1 (fx- (fx- p 1) rep1))
+                 (rm1 (if (and (not (fx= rep1 rep0)) (fx>= rq1 start) (fx= (bytes-u32-at s rq1) w0))
+                        (match-length s p rq1 4 maxm) 0))
+                 (use1 (fx> rm1 rm0))
+                 (rm (if use1 rm1 rm0))
+                 (rd (if use1 (fx+ rep1 1) (fx+ rep0 1))))
+            (if (and (fx> rm 3) (or (fx>= rm 64) (fx= rm maxm)))
+              (fxor rm (fxshl rd 24))
+              (let* ((q0 (i32-vec-ref chain (hash4-w w0)))
+                     (min-q (if (fx> (fx- p win) start) (fx- p win) start))
+                     (b0 (if (fx> rm 3) rm 3))
+                     (d0 (if (fx> rm 3) rd 0))
+                     (bb (if (fx< b0 maxm) (byte s (fx+ p b0)) 0))
+                     (mqx (fxor (fxor min-q (fxshl maxm 28)) (fxshl cmask 38)))
+                     (bdl (fxor (fxor b0 (fxshl bb 9)) (fxor (fxshl 20 17) (fxshl d0 24)))))
+                (search-chain s p q0 mqx bdl chain))))))))
+
+  ;; Inline single-position hash-chain insert for literals and long-match anchors.
+  (defmacro insert-one (s p cmask lim4 chain)
+    `(let ((io-p ,p))
+       (if (fx> io-p ,lim4) ,chain
+         (let* ((io-h (hash4-w (bytes-u32-at ,s io-p)))
+                (io-j (fx+ 65536 (fxand io-p ,cmask)))
+                (io-old (i32-vec-ref ,chain io-h))
+                ((io-c1 !i32-vec) (i32-vec-set ,chain io-j io-old)))
+           (i32-vec-set io-c1 io-h io-p)))))
+
+  ;; Inserts every position in [p, q) into the circular predecessor table (2x unrolled, 6 params).
+  (def- insert ((s str) (p i64) (q i64) (cmask i64) (lim4 i64) (chain !i32-vec)) -> !i32-vec
+    (cond
+      ((and (fx<= (fx+ p 2) q) (fx<= (fx+ p 1) lim4))
+       (let* ((h0 (hash4-w (bytes-u32-at s p))) (j0 (fx+ 65536 (fxand p cmask)))
+              (o0 (i32-vec-ref chain h0))
+              ((c1 !i32-vec) (i32-vec-set (i32-vec-set chain j0 o0) h0 p))
+              (p1 (fx+ p 1)) (h1 (hash4-w (bytes-u32-at s p1)))
+              (j1 (fx+ 65536 (fxand p1 cmask))) (o1 (i32-vec-ref c1 h1))
+              ((c2 !i32-vec) (i32-vec-set (i32-vec-set c1 j1 o1) h1 p1)))
+         (insert s (fx+ p 2) q cmask lim4 c2)))
+      ((or (fx>= p q) (fx> p lim4)) chain)
+      (t (let* ((h (hash4-w (bytes-u32-at s p))) (j (fx+ 65536 (fxand p cmask)))
+                (old (i32-vec-ref chain h))
+                ((c1 !i32-vec) (i32-vec-set chain j old)))
+           (insert s (fx+ p 1) q cmask lim4 (i32-vec-set c1 h p))))))
+
+  ;; Fast match-insert: inserts all positions for short matches (<= 16 B) and anchor positions for long matches.
+  (def- insert-match ((s str) (p i64) (next i64) (cmask i64) (lim4 i64) (chain !i32-vec)) -> !i32-vec
+    (if (fx<= (fx- next p) 16)
+      (insert s p next cmask lim4 chain)
+      (let* (((c1 !i32-vec) (insert-one s p cmask lim4 chain))
+             ((c2 !i32-vec) (insert-one s (fx+ p 1) cmask lim4 c1)))
+        (insert-one s (fx- next 1) cmask lim4 c2))))
+
+  ;; Emits one cached byte plus (left) deferred 0xFF/0x00 carry bytes into out !strbuf.
+  (def- push-deferred ((out !strbuf) (first i64) (rep i64) (left i64)) -> !strbuf
+    (let (((o1 !strbuf) (strbuf-push-byte! out first)))
+      (cond ((fx<= left 0) o1)
+            ((fx= left 1) (strbuf-push-byte! o1 rep))
+            (t (strbuf-push-backref! (strbuf-push-byte! o1 rep) 1 (fx- left 1))))))
+
+  ;; Drains staged range-coder output events from v[8006 .. 8006+nb) into out !strbuf.
+  (def- flush-staged ((v &i32-vec) (i i64) (nb i64) (out !strbuf)) -> !strbuf
+    (if (fx>= i nb) out
+      (let ((w (i32-vec-ref v (fx+ 8006 i))))
+        (if (fx>= w 0)
+          (flush-staged v (fx+ i 1) nb (strbuf-push-byte! out w))
+          (let ((b0 (fx- -1 w)) (rep (i32-vec-ref v (fx+ 8007 i))) (cnt (i32-vec-ref v (fx+ 8008 i))))
+            (flush-staged v (fx+ i 3) nb (push-deferred out b0 rep cnt)))))))
+
+  ;; Saves post-phrase (range, low) once into v[0..2]; cache/csize/olen/nb/cap already live in v[3..7].
+  (defmacro save-rl (v range low)
+    `(let ((sr-lo ,low))
+       (i32-vec-set (i32-vec-set (i32-vec-set ,v 0 (as-s32 ,range))
+                                 1 (as-s32 (fxand sr-lo 4294967295)))
+                    2 (fxshr sr-lo 32))))
+
+  ;; Cold shift-low helper updating v[3..6] (cache, csize, olen, nb) and staging bytes into v[8006..]; called on ~12% of bits.
+  (def- shift-low-v ((v !i32-vec) (l0 i64)) -> !i32-vec
+    (if (or (fx< l0 4278190080) (fx>= l0 4294967296))
+      (let ((olen (i32-vec-ref v 5)) (csize (i32-vec-ref v 4)) (cap (i32-vec-ref v 7))
+            (cache (i32-vec-ref v 3)) (nb (i32-vec-ref v 6)) (nc (fxand (fxshr l0 24) 255)))
+        (if (or (fx< olen 0) (fx> (fx+ olen csize) cap))
+          (i32-vec-set (i32-vec-set (i32-vec-set v 3 nc) 4 1) 5 -1)
+          (let* ((cry (fxshr l0 32)) (b0 (fxand (fx+ cache cry) 255)) (slot (fx+ 8006 nb))
+                 ((v1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set v 3 nc) 4 1) 5 (fx+ olen csize))))
+            (if (fx= csize 1)
+              (i32-vec-set (i32-vec-set v1 6 (fx+ nb 1)) slot b0)
+              (let* ((rep (fxand (fx+ 255 cry) 255))
+                     ((v2 !i32-vec) (i32-vec-set (i32-vec-set v1 6 (fx+ nb 3)) slot (fx- -1 b0))))
+                (i32-vec-set (i32-vec-set v2 (fx+ slot 1) rep) (fx+ slot 2) (fx- csize 1)))))))
+      (i32-vec-set v 4 (fx+ (i32-vec-ref v 4) 1))))
+
+  ;; Branchless single-body adaptive range-encoder bit carrying ONLY (range, low, v): zero bit-value branch mispredicts!
+  (defmacro enc-bit (v idx b range low kr kl kv body)
+    `(let* ((eb-idx ,idx)
+            (eb-pr (i32-vec-ref ,v eb-idx))
+            (eb-sp (fx* (fxshr ,range 11) eb-pr))
+            (eb-m (fx- 0 ,b))
+            (eb-r0 (fx+ eb-sp (fxand eb-m (fx- ,range (fxshl eb-sp 1)))))
+            (eb-l0 (fx+ ,low (fxand eb-m eb-sp)))
+            (eb-np (fxand (fx+ eb-pr (fxshr (fx- (fx+ 2048 (fxand -2017 eb-m)) eb-pr) 5)) 2047))
+            ((eb-v0 !i32-vec) (i32-vec-set ,v eb-idx eb-np))
+            ((,kv !i32-vec) (if (fx>= eb-r0 16777216) eb-v0 (shift-low-v eb-v0 eb-l0))))
+       (bind ((,kr i64) (,kl i64))
+             (if (fx>= eb-r0 16777216)
+               (values eb-r0 eb-l0)
+               (values (fxshl eb-r0 8) (fxand (fxshl eb-l0 8) 4294967295)))
+         ,body)))
+
+  ;; Unrolls a 3-bit forward adaptive tree at base tb for value val in 0..7.
+  (defmacro enc-tree3 (v tb val range low kr kl kv body)
+    `(let* ((et3-b0 (fxand (fxshr ,val 2) 1)) (et3-q1 (fxor 2 et3-b0))
+            (et3-b1 (fxand (fxshr ,val 1) 1)) (et3-q2 (fxor (fxshl et3-q1 1) et3-b1))
+            (et3-b2 (fxand ,val 1)))
+       (enc-bit ,v (fx+ ,tb 1) et3-b0 ,range ,low et3-r1 et3-l1 et3-v1
+         (enc-bit et3-v1 (fx+ ,tb et3-q1) et3-b1 et3-r1 et3-l1 et3-r2 et3-l2 et3-v2
+           (enc-bit et3-v2 (fx+ ,tb et3-q2) et3-b2 et3-r2 et3-l2 ,kr ,kl ,kv ,body)))))
+
+  ;; Unrolls a 4-bit reverse adaptive tree at base tb (alignment bits) for value val in 0..15.
+  (defmacro enc-rev4 (v tb val range low kr kl kv body)
+    `(let* ((er4-b0 (fxand ,val 1)) (er4-q1 (fxor 2 er4-b0))
+            (er4-b1 (fxand (fxshr ,val 1) 1)) (er4-q2 (fxor (fxshl er4-q1 1) er4-b1))
+            (er4-b2 (fxand (fxshr ,val 2) 1)) (er4-q3 (fxor (fxshl er4-q2 1) er4-b2))
+            (er4-b3 (fxand (fxshr ,val 3) 1)))
+       (enc-bit ,v (fx+ ,tb 1) er4-b0 ,range ,low er4-r1 er4-l1 er4-v1
+         (enc-bit er4-v1 (fx+ ,tb er4-q1) er4-b1 er4-r1 er4-l1 er4-r2 er4-l2 er4-v2
+           (enc-bit er4-v2 (fx+ ,tb er4-q2) er4-b2 er4-r2 er4-l2 er4-r3 er4-l3 er4-v3
+             (enc-bit er4-v3 (fx+ ,tb er4-q3) er4-b3 er4-r3 er4-l3 ,kr ,kl ,kv ,body))))))
+
+  ;; Freezes a sealed LZMA range payload in place (zero sibling escapes so AIR emits zero-copy rt_fbip_strbuf_to_str).
+  (def- finish-seal ((p i64) (out !strbuf)) -> (res/Option (pair i64 str))
+    (res/Some (cons p (strbuf-to-str out))))
+
+  ;; Performs one shift-low step on (low, cache, csize, olen, out) for final 5-byte range seal.
+  (def- seal-loop ((left i64) (low i64) (cache i64) (csize i64) (olen i64) (cap i64)
+                   (p i64) (out !strbuf)) -> (res/Option (pair i64 str))
+    (cond
+      ((fx< olen 0) (res/None))
+      ((fx= left 0) (finish-seal p out))
+      (t (let* ((fl (or (fx< low 4278190080) (fx>= low 4294967296)))
+                (cry (if fl (fxshr low 32) 0)))
+           (if (and fl (fx> (fx+ olen csize) cap))
+             (res/None)
+             (let (((o1 !strbuf)
+                    (if fl
+                      (if (fx= csize 1)
+                        (strbuf-push-byte! out (fxand (fx+ cache cry) 255))
+                        (push-deferred out (fxand (fx+ cache cry) 255) (fxand (fx+ 255 cry) 255) (fx- csize 1)))
+                      out)))
+               (seal-loop (fx- left 1) (fxand (fxshl low 8) 4294967295)
+                          (if fl (fxand (fxshr low 24) 255) cache)
+                          (if fl 1 (fx+ csize 1)) (if fl (fx+ olen csize) olen) cap p o1)))))))
+
+  ;; 6-param leaf loop coding remaining unmatched literal bits from (q, bp) down to 0, saving (range, low) into v[0..2].
+  (def- enc-lit-plain ((target i64) (lbase i64) (q i64) (bp i64) (range i64) (low i64) (v !i32-vec)) -> !i32-vec
+    (let ((b (fxand (fxshr target bp) 1)))
+      (enc-bit v (fx+ lbase q) b range low r1 l1 v1
+        (if (fx= bp 0)
+          (save-rl v1 r1 l1)
+          (enc-lit-plain target lbase (fxor (fxshl q 1) b) (fx- bp 1) r1 l1 v1)))))
+
+  ;; 6-param leaf loop coding matched literal bits until mismatch (tp packs target | pred << 8; qbp packs q | bp << 10).
+  (def- enc-lit-match ((tp i64) (lbase i64) (qbp i64) (range i64) (low i64) (v !i32-vec)) -> !i32-vec
+    (let* ((target (fxand tp 255)) (pred (fxshr tp 8))
+           (q (fxand qbp 1023)) (bp (fxshr qbp 10))
+           (b (fxand (fxshr target bp) 1)) (exp (fxand (fxshr pred bp) 1))
+           (idx (fx+ (fx+ lbase q) (fxshl (fx+ 1 exp) 8))))
+      (enc-bit v idx b range low r1 l1 v1
+        (if (fx= bp 0)
+          (save-rl v1 r1 l1)
+          (let ((q1 (fxor (fxshl q 1) b)))
+            (if (fx= b exp)
+              (enc-lit-match tp lbase (fxor q1 (fxshl (fx- bp 1) 10)) r1 l1 v1)
+              (enc-lit-plain target lbase q1 (fx- bp 1) r1 l1 v1)))))))
+
+  ;; Unrolls 4 bits of a forward adaptive tree at base tb starting from q0, passing final q to body.
+  (defmacro enc-tree4-from (v tb q0 val sh range low kr kl kq kv body)
+    `(let* ((e4-b0 (fxand (fxshr ,val (fx+ ,sh 3)) 1)) (e4-q1 (fxor (fxshl ,q0 1) e4-b0))
+            (e4-b1 (fxand (fxshr ,val (fx+ ,sh 2)) 1)) (e4-q2 (fxor (fxshl e4-q1 1) e4-b1))
+            (e4-b2 (fxand (fxshr ,val (fx+ ,sh 1)) 1)) (e4-q3 (fxor (fxshl e4-q2 1) e4-b2))
+            (e4-b3 (fxand (fxshr ,val ,sh) 1)) (,kq (fxor (fxshl e4-q3 1) e4-b3)))
+       (enc-bit ,v (fx+ ,tb ,q0) e4-b0 ,range ,low e4-r1 e4-l1 e4-v1
+         (enc-bit e4-v1 (fx+ ,tb e4-q1) e4-b1 e4-r1 e4-l1 e4-r2 e4-l2 e4-v2
+           (enc-bit e4-v2 (fx+ ,tb e4-q2) e4-b2 e4-r2 e4-l2 e4-r3 e4-l3 e4-v3
+             (enc-bit e4-v3 (fx+ ,tb e4-q3) e4-b3 e4-r3 e4-l3 ,kr ,kl ,kv ,body))))))
+
+  ;; 5-param unrolled 8-bit forward binary tree encoder (high match length), saving (range, low) into v[0..2].
+  (def- enc-tree8 ((tbase i64) (val i64) (range i64) (low i64) (v !i32-vec)) -> !i32-vec
+    (enc-tree4-from v tbase 1 val 4 range low r4 l4 q4 v4
+      (enc-tree4-from v4 tbase q4 val 0 r4 l4 r8 l8 _ v8
+        (save-rl v8 r8 l8))))
+
+  ;; 6-param leaf loop coding a reverse binary tree (1..5 bit short distance suffix), saving (range, low) into v[0..2].
+  (def- enc-tree-rev ((tbase i64) (ql i64) (val i64) (range i64) (low i64) (v !i32-vec)) -> !i32-vec
+    (let* ((q (fxand ql 1023)) (left (fxshr ql 10)) (b (fxand val 1)))
+      (enc-bit v (fx+ tbase q) b range low r1 l1 v1
+        (if (fx<= left 1)
+          (save-rl v1 r1 l1)
+          (enc-tree-rev tbase (fxor (fxor (fxshl q 1) b) (fxshl (fx- left 1) 10)) (fxshr val 1) r1 l1 v1)))))
+
+  ;; 6-param leaf loop coding equiprobable direct bits + unrolled 4-bit align reverse tree, saving into v[0..2].
+  (def- enc-direct-align ((bp i64) (dx i64) (al i64) (range i64) (low i64) (v !i32-vec)) -> !i32-vec
+    (let* ((b (fxand (fxshr dx bp) 1)) (r0 (fxshr range 1)) (l0 (if (fx= b 0) low (fx+ low r0))))
+      (if (fx>= r0 16777216)
+        (if (fx= bp 0)
+          (enc-rev4 v 818 al r0 l0 r2 l2 v2 (save-rl v2 r2 l2))
+          (enc-direct-align (fx- bp 1) dx al r0 l0 v))
+        (let* ((r1 (fxshl r0 8)) (l1 (fxand (fxshl l0 8) 4294967295))
+               ((v1 !i32-vec) (shift-low-v v l0)))
+          (if (fx= bp 0)
+            (enc-rev4 v1 818 al r1 l1 r2 l2 v2 (save-rl v2 r2 l2))
+            (enc-direct-align (fx- bp 1) dx al r1 l1 v1))))))
+
+  ;; 5-param leaf distance encoder: unrolled 6-bit dist-slot + short rev-tree or direct bits + unrolled 4-bit align.
+  (def- enc-dist ((d0 i64) (mlen i64) (range i64) (low i64) (v !i32-vec)) -> !i32-vec
+    (if (fx< (i32-vec-len v) 8272)
+      v
+      (let* ((sbase (fx+ 448 (fxshl (fxand (len-st mlen) 3) 6)))
+             (sb (if (fx< d0 4) 0 (fx- 62 (i64-clz d0))))
+             (slot (if (fx< d0 4) d0 (fxor (fxshl (fx+ sb 1) 1) (fxand (fxshr d0 sb) 1))))
+             (sd (if (fx< d0 4) 0 (fxshl (fxor 2 (fxand slot 1)) sb)))
+             (hi3 (fxand (fxshr slot 3) 7)) (lo3 (fxand slot 7))
+             (q3 (fx+ 8 hi3)) (b3 (fxand (fxshr lo3 2) 1)) (q4 (fxor (fxshl q3 1) b3))
+             (b4 (fxand (fxshr lo3 1) 1)) (q5 (fxor (fxshl q4 1) b4)) (b5 (fxand lo3 1)))
+        (enc-tree3 v sbase hi3 range low r1 l1 v1
+          (enc-bit v1 (fx+ sbase q3) b3 r1 l1 r2 l2 v2
+            (enc-bit v2 (fx+ sbase q4) b4 r2 l2 r3 l3 v3
+              (enc-bit v3 (fx+ sbase q5) b5 r3 l3 r4 l4 v4
+                (cond
+                  ((fx< d0 4) (save-rl v4 r4 l4))
+                  ((fx< slot 14) (enc-tree-rev (fx+ 703 (fx- sd slot)) (fxor 1 (fxshl sb 10)) (fx- d0 sd) r4 l4 v4))
+                  (t (let ((suf (fx- d0 sd)) (dbits (fx- sb 4)))
+                       (if (fx= dbits 0)
+                         (enc-rev4 v4 818 (fxand suf 15) r4 l4 r5 l5 v5 (save-rl v5 r5 l5))
+                         (enc-direct-align (fx- dbits 1) (fxshr suf 4) (fxand suf 15) r4 l4 v4))))))))))))
+
+  ;; 6-param leaf length encoder for rep0 (lbase=1348) and new match (lbase=834); unrolls 3-bit low/mid trees.
+  (def- enc-len ((lbase i64) (mlen i64) (ps i64) (range i64) (low i64) (v !i32-vec)) -> !i32-vec
+    (if (fx< (i32-vec-len v) 8272)
+      v
+      (let ((ps0 (fxand ps 15)))
+        (if (fx< mlen 10)
+          (enc-bit v lbase 0 range low r1 l1 v1
+            (enc-tree3 v1 (fx+ (fx+ lbase 2) (fxshl ps0 3)) (fx- mlen 2) r1 l1 r2 l2 v2 (save-rl v2 r2 l2)))
+          (enc-bit v lbase 1 range low r1 l1 v1
+            (if (fx< mlen 18)
+              (enc-bit v1 (fx+ lbase 1) 0 r1 l1 r2 l2 v2
+                (enc-tree3 v2 (fx+ (fx+ lbase 130) (fxshl ps0 3)) (fx- mlen 10) r2 l2 r3 l3 v3 (save-rl v3 r3 l3)))
+              (enc-bit v1 (fx+ lbase 1) 1 r1 l1 r2 l2 v2
+                (enc-tree8 (fx+ lbase 258) (fx- mlen 18) r2 l2 v2))))))))
+
+  ;; 6-param leaf rep0 match encoder: 4 constant header bits + enc-len (spst packs ps | sp<<4 | state<<12).
+  (def- enc-match-rep0 ((mlen i64) (spst i64) (range i64) (low i64) (v !i32-vec)) -> !i32-vec
+    (let ((ps (fxand spst 15)) (sp (fxand (fxshr spst 4) 255)) (state (fxshr spst 12)))
+      (enc-bit v (fx+ 16 sp) 1 range low r1 l1 v1
+        (enc-bit v1 (fx+ 208 state) 1 r1 l1 r2 l2 v2
+          (enc-bit v2 (fx+ 220 state) 0 r2 l2 r3 l3 v3
+            (enc-bit v3 (fx+ 256 sp) 1 r3 l3 r4 l4 v4
+              (enc-len 1348 mlen ps r4 l4 v4)))))))
+
+  ;; 6-param leaf rep1 match encoder: 4 constant header bits (is-rep=1, g0=1, g1=0) + enc-len (saves ~10 bits vs new match!).
+  (def- enc-match-rep1 ((mlen i64) (spst i64) (range i64) (low i64) (v !i32-vec)) -> !i32-vec
+    (let ((ps (fxand spst 15)) (sp (fxand (fxshr spst 4) 255)) (state (fxshr spst 12)))
+      (enc-bit v (fx+ 16 sp) 1 range low r1 l1 v1
+        (enc-bit v1 (fx+ 208 state) 1 r1 l1 r2 l2 v2
+          (enc-bit v2 (fx+ 220 state) 1 r2 l2 r3 l3 v3
+            (enc-bit v3 (fx+ 232 state) 0 r3 l3 r4 l4 v4
+              (enc-len 1348 mlen ps r4 l4 v4)))))))
+
+  ;; 6-param leaf new-match / end-marker encoder: 2 header bits + enc-len + enc-dist.
+  (def- enc-match-new ((d0 i64) (mlen i64) (spst i64) (range i64) (low i64) (v !i32-vec)) -> !i32-vec
+    (let ((ps (fxand spst 15)) (sp (fxand (fxshr spst 4) 255)) (state (fxshr spst 12)))
+      (enc-bit v (fx+ 16 sp) 1 range low r1 l1 v1
+        (enc-bit v1 (fx+ 208 state) 0 r1 l1 r2 l2 v2
+          (let* (((v3 !i32-vec) (enc-len 834 mlen ps r2 l2 v2))
+                 (r3 (as-u32 (i32-vec-ref v3 0)))
+                 (l3 (fxor (as-u32 (i32-vec-ref v3 1)) (fxshl (i32-vec-ref v3 2) 32))))
+            (enc-dist d0 mlen r3 l3 v3))))))
+
+  ;; 6-param leaf literal encoder: is-match=0 bit + plain or matched 8-bit literal loop.
+  (def- enc-lit ((tp i64) (lbase i64) (sp i64) (range i64) (low i64) (v !i32-vec)) -> !i32-vec
+    (enc-bit v (fx+ 16 sp) 0 range low r1 l1 v1
+      (if (fx< tp 0)
+        (enc-lit-plain (fxand tp 255) lbase 1 7 r1 l1 v1)
+        (enc-lit-match tp lbase 7169 r1 l1 v1))))
+
+  ;; Direct self-tail-recursive LZMA phrase loop (9 params, zero per-bit stage dispatch, batched output staging).
+  (def- phrases ((plan EncPlan) (p i64) (state i64) (rep0 i64) (range i64) (low i64)
+                 (chain !i32-vec) (v !i32-vec) (out !strbuf)) -> (res/Option (pair i64 str))
+    (let ((olen (i32-vec-ref v 5)) (nb (i32-vec-ref v 6)))
+      (cond
+        ((fx< olen 0) (res/None))
+        ((fx>= nb 100)
+         (let (((o1 !strbuf) (flush-staged v 0 nb out)))
+           (phrases plan p state rep0 range low chain (i32-vec-set v 6 0) o1)))
+        ((fx= p (encplan-end plan))
+         (if (not (encplan-alone plan))
+           (seal-loop 5 low (i32-vec-ref v 3) (i32-vec-ref v 4) olen (i32-vec-ref v 7) p (flush-staged v 0 nb out))
+           (let* ((ps (fxand (fx- p (encplan-start plan)) 3)) (sp (fx+ (fxshl state 4) ps))
+                  (spst (fxor (fxor ps (fxshl sp 4)) (fxshl state 12)))
+                  ((v1 !i32-vec) (enc-match-new 4294967295 2 spst range low v))
+                  (l1 (fxor (as-u32 (i32-vec-ref v1 1)) (fxshl (i32-vec-ref v1 2) 32)))
+                  (n1 (i32-vec-ref v1 6)))
+             (seal-loop 5 l1 (i32-vec-ref v1 3) (i32-vec-ref v1 4) (i32-vec-ref v1 5) (i32-vec-ref v1 7)
+                        p (flush-staged v1 0 n1 out)))))
+        ((and (encplan-split plan) (fx>= (fx+ olen (i32-vec-ref v 4)) (fx- (i32-vec-ref v 7) 64)))
+         (seal-loop 5 low (i32-vec-ref v 3) (i32-vec-ref v 4) olen (i32-vec-ref v 7) p (flush-staged v 0 nb out)))
+        (t
+         (let* ((s (encplan-src plan)) (start (encplan-start plan)) (end (encplan-end plan))
+                (cmask (encplan-cmask plan)) (rep1 (i32-vec-ref v 8))
+                (fm (find-match s p start end (encplan-window plan) cmask rep0 rep1 chain))
+                (dist (fxshr fm 24)) (mlen (fxand fm 511))
+                (pos (fx- p start)) (ps (fxand pos 3)) (sp (fx+ (fxshl state 4) ps))
+                (lim4 (fx- end 4)))
+           (if (fx= dist 0)
+             (let* ((prev (if (fx= pos 0) 0 (byte s (fx- p 1))))
+                    (lbase (fx+ 1862 (fx* 768 (fxshr prev 5))))
+                    (tgt (byte s p))
+                    (tp (if (fx< state 7) (fxor tgt -256) (fxor tgt (fxshl (byte s (fx- (fx- p 1) rep0)) 8))))
+                    ((v1 !i32-vec) (enc-lit tp lbase sp range low v))
+                    (r1 (as-u32 (i32-vec-ref v1 0)))
+                    (l1 (fxor (as-u32 (i32-vec-ref v1 1)) (fxshl (i32-vec-ref v1 2) 32))))
+               (phrases plan (fx+ p 1) (lit-st state) rep0 r1 l1 (insert-one s p cmask lim4 chain) v1 out))
+             (let* ((d0 (fx- dist 1)) (next (fx+ p mlen)) (is-r0 (fx= d0 rep0)) (is-r1 (and (not is-r0) (fx= d0 rep1)))
+                    (spst (fxor (fxor ps (fxshl sp 4)) (fxshl state 12)))
+                    ((v0 !i32-vec) (if is-r0 v (i32-vec-set v 8 rep0)))
+                    ((v1 !i32-vec)
+                     (cond
+                       (is-r0 (enc-match-rep0 mlen spst range low v0))
+                       (is-r1 (enc-match-rep1 mlen spst range low v0))
+                       (t (enc-match-new d0 mlen spst range low v0))))
+                    (r1 (as-u32 (i32-vec-ref v1 0)))
+                    (l1 (fxor (as-u32 (i32-vec-ref v1 1)) (fxshl (i32-vec-ref v1 2) 32))))
+               (phrases plan next (if (or is-r0 is-r1) (rep-st state) (mat-st state)) d0 r1 l1
+                        (insert-match s p next cmask lim4 chain) v1 out))))))))
+
+  ;; Selects the smallest power-of-two circular chain ring size (>= 4096, <= 131072) covering n bytes.
+  (def- chain-ring-size ((n i64)) -> i64
+    (cond ((fx<= n 4096) 4096)
+          ((fx<= n 16384) 16384)
+          ((fx<= n 65536) 65536)
+          (t 131072)))
+
+  ;; Matches use an L2-resident 64K hash + power-of-two circular predecessor chain (<= 768 KiB total).
+  (def- range-encode ((s str) (p i64) (end i64) (dict i64) (cap i64) (alone bool) (split bool)) -> (res/Option (pair i64 str))
+    (let* ((csize (chain-ring-size (fx- end p)))
+           (init (b/min-size cap (fx+ 64 (fxshr (fx- end p) 2))))
+           (plan (make-encplan s p end (b/min-size dict csize) (fx- csize 1) cap alone split))
+           ((v0 !i32-vec) (i32-vec-make 8272 1024))
+           ((v1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set v0 3 0) 4 1) 5 0) 6 0) 7 cap) 8 0)))
+      (phrases plan p 0 0 4294967295 0 (i32-vec-make (fx+ 65536 csize) -1) v1 (strbuf-new init))))
+
+  ;; Writes the range-coded chunk with dictionary, model and properties all reset.
+  (def- put-compressed ((dst !strbuf) (size i64) (data str)) -> !strbuf
+    (let* ((raw (fx- size 1)) (packed (fx- (len data) 1))
+           ((dst !strbuf) (strbuf-push-byte! dst (fxor 224 (fxshr raw 16))))
+           ((dst !strbuf) (strbuf-push-byte! dst (fxand (fxshr raw 8) 255)))
+           ((dst !strbuf) (strbuf-push-byte! dst (fxand raw 255)))
+           ((dst !strbuf) (strbuf-push-byte! dst (fxshr packed 8)))
+           ((dst !strbuf) (strbuf-push-byte! dst (fxand packed 255)))
+           ((dst !strbuf) (strbuf-push-byte! dst 93)))
+      (strbuf-push-str! dst data)))
+
+  ;; Stores incompressible data with the smallest legal chunk header.
+  (def- put-raw ((dst !strbuf) (s str) (p i64) (q i64) (first bool)) -> !strbuf
+    (let* ((n (fx- (fx- q p) 1)) ((dst !strbuf) (strbuf-push-byte! dst (if first 1 2)))
+           ((dst !strbuf) (strbuf-push-byte! dst (fxshr n 8)))
+           ((dst !strbuf) (strbuf-push-byte! dst (fxand n 255))))
+      (strbuf-push-slice! dst s p q)))
+
+  ;; Freezes an LZMA2 chunk stream in place (zero sibling escapes so AIR emits zero-copy rt_fbip_strbuf_to_str).
+  (def- finish-lzma2 ((dst !strbuf)) -> (res/Result str str)
+    (res/Ok (strbuf-to-str (strbuf-push-byte! dst 0))))
+
+  ;; Emits long chunks without re-encoding their prefix when the range payload reaches its limit (direct self-tail-recursive).
+  (def- chunks ((s str) (p i64) (end i64) (dict i64) (cap i64) (first bool) (dst !strbuf)) -> (res/Result str str)
+    (if (fx= p end) (finish-lzma2 dst)
+      (let* ((q (b/min-size end (fx+ p 65536))) (long (b/min-size end (fx+ p 2097152)))
+             (room (fx- (fx- cap (strbuf-len dst)) 1)) (packed-cap (b/min-size 65536 (fx- room 6)))
+             (long-trial (if (and (fx> dict 65536) (fx> long q) (fx>= packed-cap 128))
+                           (range-encode s p long dict packed-cap nil t) (res/None)))
+             (use-long
+               (match long-trial
+                 ((res/Some trial)
+                  (let* ((next (car trial)) (coded (cdr trial)) (size (fx- next p)))
+                    (or (fx< (fx+ (len coded) 3) size)
+                        (and (fx> size 0) (fx<= size 65536) (fx<= (fx+ size 3) room)))))
+                 ((res/None) nil))))
+        (if use-long
+          (match long-trial
+            ((res/Some trial)
+             (let* ((next (car trial)) (coded (cdr trial)) (size (fx- next p)))
+               (if (fx< (fx+ (len coded) 3) size)
+                 (chunks s next end dict cap nil (put-compressed dst size coded))
+                 (chunks s next end dict cap nil (put-raw dst s p next first)))))
+            ((res/None) (res/Err "lzma2: unreachable")))
+          (let* ((n (fx- q p)) (comp (b/min-size (fx- n 4) (fx- room 6))))
+            (match (if (fx< comp 5) (res/None) (range-encode s p q dict comp nil nil))
+              ((res/Some trial) (chunks s q end dict cap nil (put-compressed dst n (cdr trial))))
+              ((res/None)
+               (if (fx> (fx+ n 3) room) (res/Err "lzma2: output exceeds limit")
+                 (chunks s q end dict cap nil (put-raw dst s p q first))))))))))
+
+  ;; Produces one self-contained LZMA2 block for a checked source slice, clamping cap to the 64 MiB string limit.
+  (def encode-block ((s str) (p i64) (end i64) (dict i64) (cap i64)) -> (res/Result str str)
+    (cond ((or (fx< p 0) (fx< end p) (fx> end (len s)) (fx< dict 4096)) (res/Err "lzma2: invalid encode parameters"))
+          ((fx< cap 1) (res/Err "lzma2: output exceeds limit"))
+          (t (chunks s p end dict (b/min-size cap 67108864) t (strbuf-new 0)))))
+
+  ;; Encodes raw LZMA2 under the externally advertised dictionary property and caller budgets.
+  (def lzma2-encode-opts ((s str) (prop i64) (options lim/CodecLimits)) -> (res/Result str str)
+    (let ((dict (ch/dictionary-size prop)))
+      (cond ((not (lim/valid-limits? options)) (res/Err "lzma2: invalid codec limits"))
+            ((or (fx< dict 0) (fx> dict (lim/codeclimits-max-dict-bytes options))) (res/Err "lzma2: invalid or oversized dictionary"))
+            ((fx> (len s) (lim/codeclimits-max-block-bytes options)) (res/Err "lzma2: input exceeds block limit"))
+            (t (encode-block s 0 (len s) dict (lim/codeclimits-max-output-bytes options))))))
+
+  ;; Uses a 64 KiB dictionary and the default output budget for raw LZMA2.
+  (def lzma2-encode ((s str)) -> (res/Result str str) (lzma2-encode-opts s 8 (lim/default-limits)))
+
+  ;; Writes LZMA-Alone with an end marker and the standard all-ones unknown-size field.
+  (def lzma-encode-opts ((s str) (prop i64) (options lim/CodecLimits)) -> (res/Result str str)
+    (let ((dict (ch/dictionary-size prop)) (cap (lim/codeclimits-max-output-bytes options)))
+      (cond ((not (lim/valid-limits? options)) (res/Err "lzma: invalid codec limits"))
+            ((or (fx< dict 0) (fx> dict (lim/codeclimits-max-dict-bytes options))) (res/Err "lzma: invalid or oversized dictionary"))
+            ((fx> (len s) (lim/codeclimits-max-block-bytes options)) (res/Err "lzma: input exceeds block limit"))
+            ((fx< cap 18) (res/Err "lzma: output exceeds limit"))
+            (t (match (range-encode s 0 (len s) dict (b/min-size (fx- cap 13) (fx+ 32 (fx* 10 (len s)))) t nil)
+                 ((res/None) (res/Err "lzma: output exceeds limit"))
+                 ((res/Some trial) (res/Ok (cat (bytes-byte 93) (bytes-u32 dict) (bytes-u32 4294967295) (bytes-u32 4294967295) (cdr trial)))))))))
+
+  ;; Writes an LZMA-Alone stream with a 64 KiB advertised dictionary.
+  (def lzma-encode ((s str)) -> (res/Result str str) (lzma-encode-opts s 8 (lim/default-limits))))

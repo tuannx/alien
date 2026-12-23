@@ -511,7 +511,7 @@
 
 ;; Executes one validated column-major GEMM batch slice (a, b, c) with caller-resolved scalars (alpha, beta).
 ;; allow-blk != 0 enables 4-row blocking (only when caller verified A and B do not overlap C).
-(def mock-cublas-fs-exec-batch ((desc int) (a int) (b int) (c int) (alpha f64) (beta f64) (allow-blk i64)) -> i64 !ffi
+(def- mock-cublas-fs-exec-batch ((desc int) (a int) (b int) (c int) (alpha f64) (beta f64) (allow-blk i64)) -> i64 !ffi
   (if (u64= desc 0)
     0
     (let* ((ta (not (fx= (ffi-read-i32 desc 0) 0)))
@@ -542,6 +542,171 @@
              (let ((meta (fxor at (fxor (fxshl bt 8) (fxor (fxshl ct 16) (if ta 16777216 0))))))
                (gemm-ex-cols a b c 0 0 n m k meta tb (fx* lda asz) (fx* ldb bsz) ldc-b alpha beta)))))))))
 
-;; C-ABI export: mock_cublas_fs_exec_batch.
-(export-c "mock_cublas_fs_exec_batch" mock-cublas-fs-exec-batch
-  ((desc c-ptr) (a c-ptr) (b c-ptr) (c c-ptr) (alpha f64) (beta f64) (allow_blk i32)) -> void)
+;; ---------------------------------------------------------------------------
+;; Pass-2 host batch dispatch, span/overlap/slice/scalar & handle helpers
+;; ---------------------------------------------------------------------------
+
+;; Returns byte span of a column-major rows x cols matrix with leading dim ld and element width esz,
+;; or UINT64_MAX on overflow, or 0 when rows <= 0, cols <= 0, or esz <= 0.
+(def- mat-span ((rows i64) (cols i64) (ld i64) (esz i64)) -> int
+  (if (or (fx<= rows 0) (fx<= cols 0) (fx<= esz 0))
+    0
+    (let* ((tail (if (and (fx> cols 1) (fx> ld 0)) (u64* (fx- cols 1) ld) 0))
+           (elems (u64+ tail rows)))
+      (if (or (u64< elems tail) (not (u64= (u64-mulhi elems esz) 0)))
+        (u64- 0 1)
+        (u64* elems esz)))))
+
+;; Returns true iff non-empty address spans [p, p+pn) and [q, q+qn) overlap (overflow => conservative true).
+(def- ranges-overlap-p ((p int) (pn int) (q int) (qn int)) -> bool
+  (let ((umax (u64- 0 1)))
+    (cond
+      ((or (u64= p 0) (u64= q 0) (u64= pn 0) (u64= qn 0)) nil)
+      ((or (u64= pn umax) (u64= qn umax)) t)
+      ((u64< p q) (u64< (u64- q p) pn))
+      (t (u64< (u64- p q) qn)))))
+
+;; Returns 1 iff neither A nor B overlaps C (safe for 4-row register blocking), else 0.
+(def- allow-block-desc ((desc int) (ab int) (bb int) (cb int) (asz i64) (bsz i64) (csz i64)) -> i64 !ffi
+  (let* ((ta (ffi-read-i32 desc 0))
+         (tb (ffi-read-i32 desc 4))
+         (m (ffi-read-i32 desc 8))
+         (n (ffi-read-i32 desc 12))
+         (k (ffi-read-i32 desc 16))
+         (lda (ffi-read-i32 desc 20))
+         (ldb (ffi-read-i32 desc 24))
+         (ldc (ffi-read-i32 desc 28))
+         (ar (if (fx= ta 0) m k))
+         (ac (if (fx= ta 0) k m))
+         (br (if (fx= tb 0) k n))
+         (bc (if (fx= tb 0) n k))
+         (an (mat-span ar ac lda asz))
+         (bn (mat-span br bc ldb bsz))
+         (cn (mat-span m n ldc csz)))
+    (if (and (not (ranges-overlap-p ab an cb cn))
+             (not (ranges-overlap-p bb bn cb cn)))
+      1 0)))
+
+;; Computes batch slice address base + (u64)b * (u64)stride * (u64)esz (matching C wrapping uintptr_t math).
+(def- slice-ptr ((base int) (b i64) (stride int) (esz i64)) -> int
+  (if (or (u64= base 0) (fx= b 0))
+    base
+    (u64+ base (u64* (u64* b stride) esz))))
+
+;; Decodes alpha or beta from ptr (if non-NULL) else from desc+snap-off according to compute_type.
+(def- read-scalar ((ptr int) (desc int) (snap-off i64) (comp i64)) -> f64 !ffi
+  (let ((src (if (u64= ptr 0) (u64+ desc snap-off) ptr)))
+    (if (fx= comp 70)
+      (ffi-read-f64 src 0)
+      (ffi-read-f32 src 0))))
+
+;; Snapshots *alpha_p and *beta_p into desc->alpha_v/beta_v (bit-exact) and clears alpha_p/beta_p.
+(def mock-cublas-fs-snapshot-scalars ((desc int)) -> i64 !ffi
+  (if (u64= desc 0)
+    0
+    (let* ((ap (ffi-read-ptr desc 88))
+           (bp (ffi-read-ptr desc 96))
+           (ssz (if (fx= (ffi-read-i32 desc 48) 70) 8 4)))
+      (if (not (u64= ap 0)) (ffi-memmove (u64+ desc 128) ap ssz) nil)
+      (if (not (u64= bp 0)) (ffi-memmove (u64+ desc 136) bp ssz) nil)
+      (ffi-write-ptr desc 88 0)
+      (ffi-write-ptr desc 96 0)
+      0)))
+
+;; C-ABI export: mock_cublas_fs_snapshot_scalars.
+(export-c "mock_cublas_fs_snapshot_scalars" mock-cublas-fs-snapshot-scalars ((desc c-ptr)) -> void)
+
+;; Executes batch index b of desc (reloading *alpha_p/*beta_p when non-NULL to preserve C aliasing).
+(def mock-cublas-fs-exec-batch-idx ((desc int) (b i64)) -> i64 !ffi
+  (if (or (u64= desc 0) (fx< b 0))
+    0
+    (let* ((asz (cuda-dtype-size (ffi-read-i32 desc 36)))
+           (bsz (cuda-dtype-size (ffi-read-i32 desc 40)))
+           (csz (cuda-dtype-size (ffi-read-i32 desc 44)))
+           (comp (ffi-read-i32 desc 48))
+           (alpha (read-scalar (ffi-read-ptr desc 88) desc 128 comp))
+           (beta (read-scalar (ffi-read-ptr desc 96) desc 136 comp))
+           (k (ffi-read-i32 desc 16))
+           (need-ab (and (fx> k 0) (not (f64= alpha 0.0))))
+           (a-base (ffi-read-ptr desc 104))
+           (b-base (ffi-read-ptr desc 112))
+           (c-base (ffi-read-ptr desc 120))
+           (ab (if need-ab (slice-ptr a-base b (ffi-read-ptr desc 56) asz) a-base))
+           (bb (if need-ab (slice-ptr b-base b (ffi-read-ptr desc 64) bsz) b-base))
+           (cb (slice-ptr c-base b (ffi-read-ptr desc 72) csz))
+           (blk (if need-ab (allow-block-desc desc ab bb cb asz bsz csz) 1)))
+      (mock-cublas-fs-exec-batch desc ab bb cb alpha beta blk))))
+
+;; C-ABI export: mock_cublas_fs_exec_batch_idx.
+(export-c "mock_cublas_fs_exec_batch_idx" mock-cublas-fs-exec-batch-idx ((desc c-ptr) (b i32)) -> void)
+
+;; Loops over all batches b in [0, batch_count) executing desc.
+(def- exec-host-loop ((desc int) (b i64) (bc i64)) -> i64 !ffi
+  (if (fx>= b bc)
+    0
+    (progn
+      (mock-cublas-fs-exec-batch-idx desc b)
+      (exec-host-loop desc (fx+ b 1) bc))))
+
+;; Executes all batches of validated MockGemmDesc desc.
+(def mock-cublas-fs-exec-host ((desc int)) -> i64 !ffi
+  (if (u64= desc 0)
+    0
+    (let ((bc (ffi-read-i32 desc 32))
+          (m (ffi-read-i32 desc 8))
+          (n (ffi-read-i32 desc 12)))
+      (if (or (fx<= bc 0) (fx<= m 0) (fx<= n 0))
+        0
+        (exec-host-loop desc 0 bc)))))
+
+;; C-ABI export: mock_cublas_fs_exec_host.
+(export-c "mock_cublas_fs_exec_host" mock-cublas-fs-exec-host ((desc c-ptr)) -> void)
+
+;; Populates out[0..6] = {ab, bb, cb, asz, bsz, csz, need_ab} for ASan pre-touch on batch b.
+(def mock-cublas-fs-batch-meta ((desc int) (b i64) (out int)) -> i64 !ffi
+  (if (or (u64= desc 0) (u64= out 0))
+    0
+    (let* ((asz (cuda-dtype-size (ffi-read-i32 desc 36)))
+           (bsz (cuda-dtype-size (ffi-read-i32 desc 40)))
+           (csz (cuda-dtype-size (ffi-read-i32 desc 44)))
+           (comp (ffi-read-i32 desc 48))
+           (alpha (read-scalar (ffi-read-ptr desc 88) desc 128 comp))
+           (k (ffi-read-i32 desc 16))
+           (need-ab (and (fx> k 0) (not (f64= alpha 0.0))))
+           (a-base (ffi-read-ptr desc 104))
+           (b-base (ffi-read-ptr desc 112))
+           (c-base (ffi-read-ptr desc 120))
+           (ab (if need-ab (slice-ptr a-base b (ffi-read-ptr desc 56) asz) a-base))
+           (bb (if need-ab (slice-ptr b-base b (ffi-read-ptr desc 64) bsz) b-base))
+           (cb (slice-ptr c-base b (ffi-read-ptr desc 72) csz)))
+      (ffi-write-ptr out 0 ab)
+      (ffi-write-ptr out 8 bb)
+      (ffi-write-ptr out 16 cb)
+      (ffi-write-ptr out 24 asz)
+      (ffi-write-ptr out 32 bsz)
+      (ffi-write-ptr out 40 csz)
+      (ffi-write-ptr out 48 (if need-ab 1 0))
+      0)))
+
+;; C-ABI export: mock_cublas_fs_batch_meta.
+(export-c "mock_cublas_fs_batch_meta" mock-cublas-fs-batch-meta ((desc c-ptr) (b i32) (out c-ptr)) -> void)
+
+;; Validates cublasSetStream_v2 and stores streamId into handle->stream (+0).
+(def mock-cublas-fs-set-stream ((handle int) (stream int)) -> i64 !ffi
+  (if (u64= handle 0)
+    1
+    (progn (ffi-write-ptr handle 0 stream) 0)))
+
+;; C-ABI export: mock_cublas_fs_set_stream.
+(export-c "mock_cublas_fs_set_stream" mock-cublas-fs-set-stream ((handle c-ptr) (stream c-ptr)) -> i32)
+
+;; Validates cublasSetMathMode (CUBLAS_PEDANTIC_MATH=2 and fail_env == NULL).
+(def mock-cublas-fs-set-math-mode ((handle int) (mode i64) (fail-env int)) -> i64 !ffi
+  (cond
+    ((u64= handle 0) 1)
+    ((and (fx= mode 2) (u64= fail-env 0)) 0)
+    (t 7)))
+
+;; C-ABI export: mock_cublas_fs_set_math_mode.
+(export-c "mock_cublas_fs_set_math_mode" mock-cublas-fs-set-math-mode
+  ((handle c-ptr) (mode i32) (fail_env c-ptr)) -> i32)

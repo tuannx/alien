@@ -71,6 +71,14 @@
 #if defined(ALIEN_ML_RT_COMMON_H) && !defined(RT_CUDA_TBE_FAST_BIND_DONE)
 #define RT_CUDA_TBE_FAST_BIND_DONE 1
 
+#ifndef ALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES
+#error "ext/ml/rt_cuda_tbe_fast.h requires -DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES + rt_cuda_recsys_fast_leaves.o"
+#endif
+extern int64_t rcf_as_parse_mode(const uint8_t *s, int64_t n);
+extern int64_t rcf_as_tbe_fwd_plan(const uint8_t *req, int64_t req_n, uint8_t *out, int64_t out_n);
+extern int64_t rcf_as_tbe_bwd_plan(const uint8_t *req, int64_t req_n, uint8_t *out, int64_t out_n);
+extern int64_t rcf_as_silu_plan(int64_t x_ptr, int64_t n, int64_t dt, uint8_t *out, int64_t out_n);
+
 typedef struct RtTbeFastFns {
     CUfunction fwd4, fwd8, owner, keys, hist, scan, scatter, heads, upd4, upd8, long4, long8;
     /* CR8-W3 16-bit tables, [0] bf16 / [1] f16; half is set when all ten resolved. */
@@ -99,10 +107,10 @@ static pthread_mutex_t g_rt_tbe_fast_mu = PTHREAD_MUTEX_INITIALIZER;
  * 2 = like 1 but an eligible call fails instead of silently using the scalar kernels. */
 __attribute__((unused)) static int rt_tbe_fast_mode(void) {
     const char *e = getenv("ALIEN_ML_TBE_FAST");
-    if (!e || !e[0]) return 1;
-    if (e[0] == '0' && !e[1]) return 0;
-    if (e[0] == '2' && !e[1]) return 2;
-    return 1;
+    if (!e) return 1;
+    int64_t n = !e[0] ? 0 : !e[1] ? 1 : !e[2] ? 2 : 3;
+    int64_t m = rcf_as_parse_mode((const uint8_t *)e, n);
+    return m < 0 ? 0 : (int)m;
 }
 
 /* Resolves the fast entries of a freshly loaded plan_recsys module for st (called by
@@ -183,27 +191,43 @@ __attribute__((unused)) static bool rt_tbe_fast_lookup(const RtState *st, RtTbeF
 #if defined(RT_TBE_FAST_HOST) && defined(RT_CUDA_TBE_FAST_BIND_DONE) && !defined(RT_CUDA_TBE_FAST_HOST_DONE)
 #define RT_CUDA_TBE_FAST_HOST_DONE 1
 
-/* log2 of the lanes per bag / row run: nextpow2(D / 4), capped at 32. */
-static inline int rt_tbe_fast_lg(int64_t D) {
-    int64_t nvec = D / 4;
-    int lg = 0;
-    while (lg < 5 && ((int64_t)1 << lg) < nvec) ++lg;
-    return lg;
-}
-
-static inline bool rt_tbe_fast_al16(CUdeviceptr p) { return (p & (CUdeviceptr)15) == 0; }
-
-/* Shape and layout gate shared by both directions: real driver, f32 / bf16 / f16 table with D % 4 == 0 and
- * 4 <= D <= 256, rows addressable as non-negative i32, 16-byte aligned table base. */
-static bool rt_tbe_fast_shape_ok(const RtState *st, const RtSlot *w, int64_t D, int64_t R) {
-    return !st->cu.is_mock && (w->dtype == DT_F32 || w->dtype == DT_BF16 || w->dtype == DT_F16) && D >= 4 &&
-           D <= 256 && (D & 3) == 0 && R >= 1 && R < (int64_t)INT32_MAX && rt_tbe_fast_al16(w->dev_ptr);
-}
-
-/* 16-bit table index (0 bf16, 1 f16) or -1 for f32. */
-static inline int rt_tbe_fast_hidx(const RtSlot *w) {
-    return w->dtype == DT_BF16 ? 0 : w->dtype == DT_F16 ? 1 : -1;
-}
+typedef struct RcfTbeReq {
+    int64_t is_mock, w_dtype, w_numel;
+    uint64_t pw, pout;
+    int64_t nb, nt, nd, nl, nr;
+} RcfTbeReq;
+typedef struct RcfTbeFwdPlan {
+    int64_t nr, hi, lg, ngx, kern_sel;
+} RcfTbeFwdPlan;
+typedef struct RcfTbeBwdPlan {
+    int64_t hi, lg, empty, kern_sel;
+    uint64_t key_a, key_b, val_a, val_b, heads, hist, lng, cnt, total;
+    int64_t ipt, ntiles, passes, nhist, gb, gh, ctas, stage_s, lctas;
+} RcfTbeBwdPlan;
+typedef struct RcfSiluPlan {
+    int64_t dti, gx;
+} RcfSiluPlan;
+#define RCF_O(T, f, o) (offsetof(T, f) == (o))
+_Static_assert(DT_F32 == 0 && DT_F16 == 7 && DT_BF16 == 8 && RT_TBF_LONG_MIN == 128, "TBE const ABI");
+_Static_assert(sizeof(RcfTbeReq) == 80 && RCF_O(RcfTbeReq, is_mock, 0) && RCF_O(RcfTbeReq, w_dtype, 8) &&
+               RCF_O(RcfTbeReq, w_numel, 16) && RCF_O(RcfTbeReq, pw, 24) && RCF_O(RcfTbeReq, pout, 32) &&
+               RCF_O(RcfTbeReq, nb, 40) && RCF_O(RcfTbeReq, nt, 48) && RCF_O(RcfTbeReq, nd, 56) &&
+               RCF_O(RcfTbeReq, nl, 64) && RCF_O(RcfTbeReq, nr, 72), "RcfTbeReq ABI");
+_Static_assert(sizeof(RcfTbeFwdPlan) == 40 && RCF_O(RcfTbeFwdPlan, nr, 0) && RCF_O(RcfTbeFwdPlan, hi, 8) &&
+               RCF_O(RcfTbeFwdPlan, lg, 16) && RCF_O(RcfTbeFwdPlan, ngx, 24) && RCF_O(RcfTbeFwdPlan, kern_sel, 32),
+               "RcfTbeFwdPlan ABI");
+_Static_assert(sizeof(RcfTbeBwdPlan) == 176 && RCF_O(RcfTbeBwdPlan, hi, 0) && RCF_O(RcfTbeBwdPlan, lg, 8) &&
+               RCF_O(RcfTbeBwdPlan, empty, 16) && RCF_O(RcfTbeBwdPlan, kern_sel, 24) &&
+               RCF_O(RcfTbeBwdPlan, key_a, 32) && RCF_O(RcfTbeBwdPlan, key_b, 40) &&
+               RCF_O(RcfTbeBwdPlan, val_a, 48) && RCF_O(RcfTbeBwdPlan, val_b, 56) &&
+               RCF_O(RcfTbeBwdPlan, heads, 64) && RCF_O(RcfTbeBwdPlan, hist, 72) && RCF_O(RcfTbeBwdPlan, lng, 80) &&
+               RCF_O(RcfTbeBwdPlan, cnt, 88) && RCF_O(RcfTbeBwdPlan, total, 96) && RCF_O(RcfTbeBwdPlan, ipt, 104) &&
+               RCF_O(RcfTbeBwdPlan, ntiles, 112) && RCF_O(RcfTbeBwdPlan, passes, 120) &&
+               RCF_O(RcfTbeBwdPlan, nhist, 128) && RCF_O(RcfTbeBwdPlan, gb, 136) && RCF_O(RcfTbeBwdPlan, gh, 144) &&
+               RCF_O(RcfTbeBwdPlan, ctas, 152) && RCF_O(RcfTbeBwdPlan, stage_s, 160) && RCF_O(RcfTbeBwdPlan, lctas, 168),
+               "RcfTbeBwdPlan ABI");
+_Static_assert(sizeof(RcfSiluPlan) == 16 && RCF_O(RcfSiluPlan, dti, 0) && RCF_O(RcfSiluPlan, gx, 8), "RcfSiluPlan ABI");
+#undef RCF_O
 
 /* Resolves the fast functions for an eligible call. Returns 1 (use them), 0 (scalar path) or -1
  * (strict mode: eligible but unavailable, error set). */
@@ -212,7 +236,6 @@ static int rt_tbe_fast_select(RtState *st, bool eligible, bool half, RtTbeFastFn
     int mode = rt_tbe_fast_mode();
     if (mode == 0 || !eligible) return 0;
     if (rt_tbe_fast_lookup(st, fn) && (!half || fn->half)) return 1;
-    /* Miss with a resident module (evicted or stale entry): resolve again, like g_rt_topk_fn / g_rt_bcopy. */
     if (st->cu.plan_recsys_mod && rt_tbe_fast_bind(st, st->cu.plan_recsys_mod, fn) && (!half || fn->half)) return 1;
     if (mode == 2) {
         rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_CUDA", "ALIEN_ML_TBE_FAST=2: fast TBE kernels unavailable");
@@ -221,65 +244,49 @@ static int rt_tbe_fast_select(RtState *st, bool eligible, bool half, RtTbeFastFn
     return 0;
 }
 
+/* Shared RcfTbeReq builder for forward/backward planning leaves. */
+static inline RcfTbeReq rt_tbe_mk_req(const RtState *st, const RtSlot *w, CUdeviceptr pout,
+                                      int64_t B, int64_t T, int64_t D, int64_t L, int64_t R) {
+    return (RcfTbeReq){ st->cu.is_mock ? 1 : 0, (int64_t)w->dtype, w->numel, (uint64_t)w->dev_ptr, (uint64_t)pout,
+                        B, T, D, L, R };
+}
+
 /* Fast TBE_FWD into pout. Returns 1 when launched, 0 when the scalar kernel must run, -1 on error. */
 static int rt_tbe_fast_fwd(RtState *st, const RtSlot *w, const RtSlot *ro, const RtSlot *idx, const RtSlot *bo,
                            const RtSlot *psw, int64_t B, int64_t T, int64_t D, int mode, CUdeviceptr pout,
                            char *errcode, char *errbuf, size_t errsz) {
-    int64_t R = D > 0 ? w->numel / D : 0, tb = 0;
-    bool tb_ok = B > 0 && T > 0 && !__builtin_mul_overflow(B, T, &tb);
-    int lg = rt_tbe_fast_lg(D);
-    uint64_t gpb = 256u >> lg, ngx = tb_ok ? (((uint64_t)tb + gpb - 1) / gpb) : 0u;
-    int hi = rt_tbe_fast_hidx(w);
-    /* 16-bit rows: one 128-bit load covers 8 columns, so the lane group is nextpow2(D / 8) wide. */
-    if (hi >= 0) {
-        lg = rt_tbe_fast_lg(D / 2);
-        gpb = 256u >> lg;
-        ngx = tb_ok ? (((uint64_t)tb + gpb - 1) / gpb) : 0u;
+    RcfTbeReq req = rt_tbe_mk_req(st, w, pout, B, T, D, 0, 0);
+    RcfTbeFwdPlan fp;
+    int64_t frc = rcf_as_tbe_fwd_plan((const uint8_t *)&req, (int64_t)sizeof(req), (uint8_t *)&fp, (int64_t)sizeof(fp));
+    if (frc < 0) {
+        rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "TBE_FWD fast plan failed");
+        return -1;
     }
-    bool eligible = tb_ok && rt_tbe_fast_shape_ok(st, w, D, R) && rt_tbe_fast_al16(pout) &&
-                    ngx >= 1u && ngx <= (uint64_t)INT32_MAX && (hi < 0 || (D & 7) == 0);
     RtTbeFastFns fn;
-    int sel = rt_tbe_fast_select(st, eligible, hi >= 0, &fn, errcode, errbuf, errsz);
+    int sel = rt_tbe_fast_select(st, frc > 0, frc > 0 && fp.hi >= 0, &fn, errcode, errbuf, errsz);
     if (sel <= 0) return sel;
-    int64_t L = idx->numel;
-    int32_t mi = mode, i64 = idx->dtype == DT_I64, ro64 = ro->dtype == DT_I64, bo64 = bo->dtype == DT_I64, lgi = lg;
+    int64_t L = idx->numel, R = fp.nr;
+    int32_t mi = mode, i64 = idx->dtype == DT_I64, ro64 = ro->dtype == DT_I64, bo64 = bo->dtype == DT_I64,
+            lgi = (int32_t)fp.lg;
     CUdeviceptr pw = w->dev_ptr, pro = ro->dev_ptr, pidx = idx->dev_ptr, pbo = bo->dev_ptr,
                 ppsw = psw ? psw->dev_ptr : (CUdeviceptr)0;
     void *params[16] = { &pw, &pro, &pidx, &pbo, &ppsw, &pout, &B, &T, &D, &L, &R, &mi, &i64, &ro64, &bo64, &lgi };
-    CUfunction f = hi >= 0 ? fn.fwdh[hi] : D <= 128 ? fn.fwd4 : fn.fwd8;
-    if (!rt_pr_launch(st, f, (unsigned int)ngx, 1u, 1u, 256u, 1u, 0u, params, "TBE_FWD fast", errcode, errbuf, errsz))
+    CUfunction f = fp.kern_sel == 0 ? fn.fwd4 : fp.kern_sel == 1 ? fn.fwd8 : fn.fwdh[fp.kern_sel - 2];
+    if (!rt_pr_launch(st, f, (unsigned int)fp.ngx, 1u, 1u, 256u, 1u, 0u, params, "TBE_FWD fast", errcode, errbuf, errsz))
         return -1;
     return 1;
 }
 
-/* Device scratch layout of the fast backward (256-byte aligned regions). */
-typedef struct RtTbeFastLayout {
-    size_t key_a, key_b, val_a, val_b, heads, hist, lng, cnt, total;
-    uint32_t ipt, ntiles, passes;
-} RtTbeFastLayout;
+/* Inputs of one fast backward run. */
+typedef RcfTbeBwdPlan RtTbeFastLayout;
 
-static inline size_t rt_tbe_fast_up256(size_t x) { return (x + 255u) & ~(size_t)255u; }
-
-/* Plans the radix passes and the scratch regions for L keys below R. */
-static void rt_tbe_fast_layout(int64_t L, int64_t R, RtTbeFastLayout *lo) {
-    uint32_t bits = 0;
-    while (bits < 31 && ((int64_t)1 << bits) <= R) ++bits;
-    lo->passes = (bits + 7u) / 8u;
-    lo->ipt = 8u; /* tile = 2048 keys: the scatter kernel stages a whole tile in shared memory */
-    size_t n = (size_t)(L > 0 ? L : 1), tile = 256u * lo->ipt;
-    lo->ntiles = (uint32_t)((n + tile - 1) / tile);
-    lo->key_a = 0;
-    lo->key_b = lo->key_a + rt_tbe_fast_up256(n * 4u);
-    lo->val_a = lo->key_b + rt_tbe_fast_up256(n * 4u);
-    lo->val_b = lo->val_a + rt_tbe_fast_up256(n * 8u);
-    lo->heads = lo->val_b + rt_tbe_fast_up256(n * 8u);
-    lo->hist = lo->heads + rt_tbe_fast_up256(n * 8u);
-    lo->lng = lo->hist + rt_tbe_fast_up256((size_t)lo->ntiles * 1024u);
-    lo->cnt = lo->lng + rt_tbe_fast_up256((n / RT_TBF_LONG_MIN + 1u) * 8u);
-    lo->total = lo->cnt + 256u; /* cnt: i64 active rows (direct mode) at +0, u32 long-run count at +8 */
+/* Plans 256B-aligned radix scratch regions for L keys below R via rcf_as_tbe_bwd_plan. */
+__attribute__((unused)) static inline void rt_tbe_fast_layout(int64_t L, int64_t R, RtTbeFastLayout *lo) {
+    RcfTbeReq req = { 0, (int64_t)DT_F32, 0, 0, 0, 1, 1, 32, L, R };
+    if (rcf_as_tbe_bwd_plan((const uint8_t *)&req, (int64_t)sizeof(req), (uint8_t *)lo, (int64_t)sizeof(*lo)) <= 0)
+        memset(lo, 0, sizeof(*lo));
 }
 
-/* Inputs of one fast backward run. */
 typedef struct RtTbeFastBwdArgs {
     RtSlot *w, *acc;
     const RtSlot *dout, *ro, *idx, *bo, *psw;
@@ -293,10 +300,10 @@ static bool rt_tbe_fast_bwd_launch(RtState *st, const RtTbeFastFns *fn, const Rt
                                    const RtTbeFastBwdArgs *a, CUdeviceptr base, CUdeviceptr p_cnt,
                                    bool *mutated, char *errcode, char *errbuf, size_t errsz) {
     int64_t B = a->B, T = a->T, L = a->idx->numel, R = a->R;
-    uint32_t L32 = (uint32_t)L, R32 = (uint32_t)R, D32 = (uint32_t)a->D, ipt = lo->ipt, ntiles = lo->ntiles,
-             nhist = 256u * lo->ntiles;
+    uint32_t L32 = (uint32_t)L, R32 = (uint32_t)R, D32 = (uint32_t)a->D, ipt = (uint32_t)lo->ipt,
+             ntiles = (uint32_t)lo->ntiles, nhist = (uint32_t)lo->nhist, S = (uint32_t)lo->stage_s;
     int32_t mi = a->mode, i64 = a->idx->dtype == DT_I64, ro64 = a->ro->dtype == DT_I64,
-            bo64 = a->bo->dtype == DT_I64, lgi = rt_tbe_fast_lg(a->D);
+            bo64 = a->bo->dtype == DT_I64, lgi = (int32_t)lo->lg;
     float lr = a->lr, eps = a->eps, wd = a->wd, inv_d = a->inv_d;
     CUdeviceptr pro = a->ro->dev_ptr, pidx = a->idx->dev_ptr, pbo = a->bo->dev_ptr,
                 ppsw = a->psw ? a->psw->dev_ptr : (CUdeviceptr)0, pw = a->w->dev_ptr, pacc = a->acc->dev_ptr,
@@ -305,86 +312,65 @@ static bool rt_tbe_fast_bwd_launch(RtState *st, const RtTbeFastFns *fn, const Rt
     /* Position owners live in key_b (free until the first scatter); unowned positions keep the skip key. */
     void *po[9] = { &pro, &pbo, &kout, &B, &T, &L, &R, &ro64, &bo64 };
     void *pk[15] = { &pro, &pidx, &pbo, &ppsw, &kout, &kin, &vin, &B, &T, &L, &R, &mi, &i64, &ro64, &bo64 };
-    unsigned int gb = rt_cuda_grid_1d((uint64_t)(B * T), 8u);
     if (!rt_pr_memset32(st, kout, 0u, (size_t)L, errcode, errbuf, errsz) ||
         !rt_pr_memset32(st, kin, 0xFFFFFFFFu, (size_t)L, errcode, errbuf, errsz) ||
-        !rt_pr_launch(st, fn->owner, gb, 1u, 1u, 256u, 1u, 0u, po, "TBE_BWD fast owner", errcode, errbuf, errsz) ||
-        !rt_pr_launch(st, fn->keys, gb, 1u, 1u, 256u, 1u, 0u, pk, "TBE_BWD fast keys", errcode, errbuf, errsz))
+        !rt_pr_launch(st, fn->owner, (unsigned int)lo->gb, 1u, 1u, 256u, 1u, 0u, po, "TBE_BWD fast owner", errcode, errbuf, errsz) ||
+        !rt_pr_launch(st, fn->keys, (unsigned int)lo->gb, 1u, 1u, 256u, 1u, 0u, pk, "TBE_BWD fast keys", errcode, errbuf, errsz))
         return false;
-    for (uint32_t p = 0; p < lo->passes; ++p) {
+    for (uint32_t p = 0; p < (uint32_t)lo->passes; ++p) {
         uint32_t shift = 8u * p;
         void *ph[5] = { &kin, &hist, &L32, &shift, &ipt };
         void *pn[2] = { &hist, &nhist };
         void *pc[8] = { &kin, &vin, &kout, &vout, &hist, &L32, &shift, &ipt };
         if (!rt_pr_launch(st, fn->hist, ntiles, 1u, 1u, 256u, 1u, 0u, ph, "TBE_BWD fast hist", errcode, errbuf, errsz) ||
             !rt_pr_launch(st, fn->scan, 1u, 1u, 1u, 1024u, 1u, 0u, pn, "TBE_BWD fast scan", errcode, errbuf, errsz) ||
-            !rt_pr_launch(st, fn->scatter, ntiles, 1u, 1u, 256u, 1u, 0u, pc, "TBE_BWD fast scatter",
-                          errcode, errbuf, errsz))
+            !rt_pr_launch(st, fn->scatter, ntiles, 1u, 1u, 256u, 1u, 0u, pc, "TBE_BWD fast scatter", errcode, errbuf, errsz))
             return false;
-        CUdeviceptr tk = kin, tv = vin;
-        kin = kout; vin = vout; kout = tk; vout = tv;
+        CUdeviceptr tk = kin, tv = vin; kin = kout; vin = vout; kout = tk; vout = tv;
     }
     void *pd[5] = { &kin, &heads, &p_cnt, &L32, &R32 };
-    unsigned int gh = rt_cuda_grid_1d((uint64_t)L, 1024u);
-    if (!rt_pr_launch(st, fn->heads, gh, 1u, 1u, 256u, 1u, 0u, pd, "TBE_BWD fast heads", errcode, errbuf, errsz))
+    if (!rt_pr_launch(st, fn->heads, (unsigned int)lo->gh, 1u, 1u, 256u, 1u, 0u, pd, "TBE_BWD fast heads", errcode, errbuf, errsz))
         return false;
-    /* 128-thread CTAs pack the register-heavy update warps more densely; the grid strides over the runs. */
-    uint64_t runs = (uint64_t)(L < R ? L : R), gpb = 128u >> lgi, ctas = (runs + gpb - 1) / gpb;
-    if (ctas > 8192u) ctas = 8192u;
     CUdeviceptr lng = base + lo->lng, nlong = base + lo->cnt + 8u;
-    void *pu[16] = { &pw, &pacc, &kin, &vin, &heads, &p_cnt, &pdout, &L32, &D32, &lr, &eps, &wd, &inv_d, &lgi,
-                     &lng, &nlong };
-    int hi = rt_tbe_fast_hidx(a->w);
-    CUfunction fu = hi >= 0 ? (a->D <= 128 ? fn->upd4h[hi] : fn->upd8h[hi]) : a->D <= 128 ? fn->upd4 : fn->upd8;
-    CUfunction fl = hi >= 0 ? (a->D <= 128 ? fn->long4h[hi] : fn->long8h[hi]) : a->D <= 128 ? fn->long4 : fn->long8;
-    if (!rt_pr_launch(st, fu, (unsigned int)ctas, 1u, 1u, 128u, 1u, 0u, pu, "TBE_BWD fast update", errcode, errbuf, errsz))
+    void *pu[16] = { &pw, &pacc, &kin, &vin, &heads, &p_cnt, &pdout, &L32, &D32, &lr, &eps, &wd, &inv_d, &lgi, &lng, &nlong };
+    CUfunction utab[6] = { fn->upd4, fn->upd8, fn->upd4h[0], fn->upd8h[0], fn->upd4h[1], fn->upd8h[1] };
+    CUfunction ltab[6] = { fn->long4, fn->long8, fn->long4h[0], fn->long8h[0], fn->long4h[1], fn->long8h[1] };
+    if (!rt_pr_launch(st, utab[lo->kern_sel], (unsigned int)lo->ctas, 1u, 1u, 128u, 1u, 0u, pu, "TBE_BWD fast update",
+                      errcode, errbuf, errsz))
         return false;
     if (mutated) *mutated = true;
-    /* Deferred runs of >= RT_TBF_LONG_MIN positions: a CTA per run stages S dout rows at a time (S * D <= 4096). */
-    uint32_t S = (uint32_t)(4096 / a->D);
-    if (S > 64u) S = 64u;
-    uint64_t lctas = (uint64_t)L / RT_TBF_LONG_MIN;
-    if (lctas > 216u) lctas = 216u;
     void *pl[15] = { &pw, &pacc, &kin, &vin, &lng, &nlong, &pdout, &L32, &D32, &lr, &eps, &wd, &inv_d, &lgi, &S };
-    return lctas == 0 || rt_pr_launch(st, fl, (unsigned int)lctas, 1u, 1u, 256u, 1u, 0u, pl, "TBE_BWD fast long runs",
-                                      errcode, errbuf, errsz);
+    return lo->lctas == 0 || rt_pr_launch(st, ltab[lo->kern_sel], (unsigned int)lo->lctas, 1u, 1u, 256u, 1u, 0u, pl,
+                                          "TBE_BWD fast long runs", errcode, errbuf, errsz);
 }
 
-/* Fast TBE_BWD_ADAGRAD (arguments already validated by rt_cuda_op_tbe_bwd_adagrad). Scratch comes from the
- * plan-owned ps (stable addresses for capture) or a temporary slot; cnt_h receives the active-row count.
+/* Fast TBE_BWD_ADAGRAD (arguments already validated by rt_cuda_op_tbe_bwd_adagrad).
  * Returns 1 when handled, 0 when the scalar kernels must run, -1 on error. */
 static int rt_tbe_fast_bwd(RtState *st, const RtTbeFastBwdArgs *a, RtCudaScratch *ps, uint64_t *cnt_h,
                            bool *mutated, char *errcode, char *errbuf, size_t errsz) {
-    int64_t L = a->idx->numel, tb = 0;
-    /* B==0 or T==0 is allowed here (unlike fwd, where out_n==0 returns early) and handled below as an empty no-op. */
-    bool tb_ok = a->B >= 0 && a->T >= 0 && !__builtin_mul_overflow(a->B, a->T, &tb);
-    bool eligible = tb_ok && L >= 0 && rt_tbe_fast_shape_ok(st, a->w, a->D, a->R) &&
-                    rt_tbe_fast_al16(a->dout->dev_ptr) && L < (int64_t)INT32_MAX - 8192 &&
-                    tb <= (int64_t)UINT32_MAX;
-    if (!eligible || rt_tbe_fast_mode() == 0) return 0;
+    RcfTbeReq req = rt_tbe_mk_req(st, a->w, a->dout->dev_ptr, a->B, a->T, a->D, a->idx->numel, a->R);
+    RcfTbeBwdPlan lo;
+    int64_t brc = rcf_as_tbe_bwd_plan((const uint8_t *)&req, (int64_t)sizeof(req), (uint8_t *)&lo, (int64_t)sizeof(lo));
+    if (brc < 0) { rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "TBE_BWD fast plan failed"); return -1; }
+    if (brc == 0 || rt_tbe_fast_mode() == 0) return 0;
     if (!rt_cuda_ensure_plan_recsys_mod(st, errcode, errbuf, errsz)) return -1;
     RtTbeFastFns fn;
-    int sel = rt_tbe_fast_select(st, eligible, rt_tbe_fast_hidx(a->w) >= 0, &fn, errcode, errbuf, errsz);
+    int sel = rt_tbe_fast_select(st, true, lo.hi >= 0, &fn, errcode, errbuf, errsz);
     if (sel <= 0) return sel;
-    RtTbeFastLayout lo;
-    rt_tbe_fast_layout(L, a->R, &lo);
     int cnt_slot = -1, tmp_slot = -1;
     uint64_t tmp_h = 0;
     CUdeviceptr base = 0;
-    /* An empty batch launches nothing: no scratch, memset or stream drain, only the zero row count. */
-    bool empty = tb == 0 || L == 0;
+    /* Empty batch (B*T==0 or L==0): zero active_cnt without allocating scratch. */
+    bool empty = lo.empty != 0;
     if (!empty && ps) {
         bool fresh = false;
-        if (!rt_cuda_scratch_ensure(st, ps, lo.total, &fresh, errcode, errbuf, errsz)) return -1;
+        if (!rt_cuda_scratch_ensure(st, ps, (size_t)lo.total, &fresh, errcode, errbuf, errsz)) return -1;
         base = ps->ptr;
-        /* The scalar kernels assume zeroed gradient rows in this scratch: make them re-zero it. */
+        /* Mark shared plan scratch dirty so scalar clear-on-demand sees writes. */
         ps->dirty = true;
     } else if (!empty) {
         tmp_slot = rt_alloc_slot_ex(st, DT_U8, (int64_t)lo.total, false, &tmp_h, errbuf, errsz);
-        if (tmp_slot < 0) {
-            rt_cuda_plan_err(errcode, NULL, 0, "ERR_OOM", "");
-            return -1;
-        }
+        if (tmp_slot < 0) { rt_cuda_plan_err(errcode, NULL, 0, "ERR_OOM", ""); return -1; }
         base = st->slots[tmp_slot].dev_ptr;
     }
     CUdeviceptr p_cnt = empty ? (CUdeviceptr)0 : base + lo.cnt;
@@ -399,12 +385,10 @@ static int rt_tbe_fast_bwd(RtState *st, const RtTbeFastBwdArgs *a, RtCudaScratch
         p_cnt = st->slots[cnt_slot].dev_ptr;
     }
     if (ok && cnt_slot >= 0) ok = rt_pr_memset32(st, p_cnt, 0u, 2u, errcode, errbuf, errsz);
-    /* The plan's pre-capture warm-up only reserves buffers: the first graph launch applies the update. */
+    /* Warmup dry-run sizes scratch without mutating weights; sync before freeing temp scratch outside capture. */
     if (ok && !st->plan_warmup_dry && !empty)
         ok = rt_tbe_fast_bwd_launch(st, &fn, &lo, a, base, p_cnt, mutated, errcode, errbuf, errsz);
     if (tmp_slot >= 0) {
-        /* A later synchronous upload could reuse the pooled scratch: drain the stream first
-         * (inside a caller's capture the pool is pinned to the graph instead). */
         if (!st->cu.is_capturing) (void)rt_cuda_sync(st);
         rt_free_slot_idx(st, tmp_slot);
     }
@@ -415,28 +399,28 @@ static int rt_tbe_fast_bwd(RtState *st, const RtTbeFastBwdArgs *a, RtCudaScratch
     return 1;
 }
 
-/* CR8-W3: in-place SiLU over n elements of x (dtype dt) on the session stream (capturable once the plan_recsys module
- * is resident). Returns false with the error set when the kernel cannot run. */
+/* CR8-W3: in-place SiLU over n elements of x (dtype dt) on the session stream. */
 static bool rt_cr8_silu_inplace(RtState *st, CUdeviceptr x, int64_t n, RtDtype dt, char *errcode, char *errbuf,
                                 size_t errsz) {
-    if (n <= 0) return true;
-    if (dt != DT_F32 && dt != DT_BF16 && dt != DT_F16)
-        return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "SiLU epilogue needs f32 / bf16 / f16");
-    if ((x & (CUdeviceptr)15) != 0) /* the kernel's 128-bit chunks */
-        return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "SiLU epilogue needs a 16-byte aligned buffer");
+    RcfSiluPlan sp;
+    int64_t sr = rcf_as_silu_plan((int64_t)x, n, (int64_t)dt, (uint8_t *)&sp, (int64_t)sizeof(sp));
+    if (sr == 0) return true;
+    if (sr < 0)
+        return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_INVALID_ARG",
+                                sr == -2 ? "SiLU epilogue needs f32 / bf16 / f16"
+                                         : sr == -3 ? "SiLU epilogue needs a 16-byte aligned buffer"
+                                                    : "SiLU epilogue plan failed");
     if (!rt_cuda_ensure_plan_recsys_mod(st, errcode, errbuf, errsz)) return false;
     RtTbeFastFns fn;
     memset(&fn, 0, sizeof(fn));
     bool have = rt_tbe_fast_lookup(st, &fn) || rt_tbe_fast_bind(st, st->cu.plan_recsys_mod, &fn);
     if (!have || !fn.silu)
         return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_CUDA", "SiLU epilogue kernel unavailable");
-    int32_t dti = dt == DT_F32 ? 0 : dt == DT_BF16 ? 1 : 2;
-    uint64_t nn = (uint64_t)n, chunks = nn / (dt == DT_F32 ? 4u : 8u) + 1u;
-    /* Grid-stride over 16-byte chunks: about one resident wave (1024 x 256 threads), not one thread per element. */
-    unsigned int gx = rt_cuda_grid_1d(chunks, 256u);
-    if (gx > 1024u) gx = 1024u;
+    int32_t dti = (int32_t)sp.dti;
+    uint64_t nn = (uint64_t)n;
     void *params[3] = { &x, &nn, &dti };
-    return rt_pr_launch(st, fn.silu, gx, 1u, 1u, 256u, 1u, 0u, params, "SiLU epilogue", errcode, errbuf, errsz);
+    return rt_pr_launch(st, fn.silu, (unsigned int)sp.gx, 1u, 1u, 256u, 1u, 0u, params, "SiLU epilogue",
+                        errcode, errbuf, errsz);
 }
 
 #endif /* RT_CUDA_TBE_FAST_HOST_DONE */

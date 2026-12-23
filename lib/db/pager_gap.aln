@@ -56,13 +56,16 @@
   ;; Move nw words from src to dst (any overlap): ascending when dst <= src (a forward memmove), else descending, so
   ;; no word is overwritten before it is read. Plain counted loops, which -O2 turns into unrolled leaf loops.
   (def move-block ((st !i64-vec) (dst i64) (src i64) (nw i64)) -> !i64-vec
-    (if (fx> dst src) (down-loop st (fx+ dst (fx- nw 1)) (fx+ src (fx- nw 1)) 0 nw) (up-loop st dst src 0 nw)))
+    (cond
+      ((fx<= nw 0) st)
+      ((fx> dst src) (down-loop st (fx+ dst (fx- nw 1)) (fx+ src (fx- nw 1)) 0 nw))
+      (t (up-loop st dst src 0 nw))))
 
   ;; Ascending copy of words k .. nw-1 from src.. to dst.. (exact when dst <= src or the ranges are disjoint).
   (def move-up ((st !i64-vec) (dst i64) (src i64) (k i64) (nw i64)) -> !i64-vec
     (up-loop st dst src k nw))
 
-  ;; The move-up loop (4-word unrolled; reading 4 words before writing is overlap-safe whenever dst <= src).
+  ;; The move-up loop (4-word unrolled; 2-arm counted loop keeps -O2 BCE/PWF loop hoisting active; overlap-safe when dst <= src).
   (def- up-loop ((st !i64-vec) (dst i64) (src i64) (k i64) (nw i64)) -> !i64-vec
     (cond
       ((fx<= (fx+ k 4) nw)
@@ -72,7 +75,7 @@
       ((fx< k nw) (up-loop (wr st (fx+ dst k) (rd st (fx+ src k))) dst src (fx+ k 1) nw))
       (t st)))
 
-  ;; Descending copy of words dtop - j <- stop - j for j in [j, nw) (4-word unrolled; overlap-safe when dst > src).
+  ;; Descending copy of words dtop - j <- stop - j for j in [j, nw) (4-word unrolled; 2-arm counted loop keeps -O2 BCE/PWF hoisting active).
   (def- down-loop ((st !i64-vec) (dtop i64) (stop i64) (j i64) (nw i64)) -> !i64-vec
     (cond
       ((fx<= (fx+ j 4) nw)
@@ -256,10 +259,10 @@
 
   ;; Probe for pid (stored as pid+1, 0 = empty slot) from slot h; returns the frame index, or -1.
   (def- dir-find-loop ((st &i64-vec) (b i64) (mask i64) (h i64) (key i64)) -> i64
-    (let ((v (rd st (fx+ b (fx* h 2)))))
+    (let* ((i (fx+ b (fxshl h 1))) (v (rd-fx st i)))
       (cond
         ((fx= v 0) -1)
-        ((fx= v key) (rd-fx st (fx+ b (fx+ (fx* h 2) 1))))
+        ((fx= v key) (rd-fx st (fx+ i 1)))
         (t (dir-find-loop st b mask (fxand (fx+ h 1) mask) key)))))
 
   ;; Look pid up in the directory, returning its frame index (or -1) directly in a register (checks home slot inline first).
@@ -268,10 +271,10 @@
       -1
       (let* ((mask (rd-fx st (hx mask))) (b (rd-fx st (hx dirb)))
              (h (dir-home pid mask)) (key (fx+ pid 1))
-             (v (rd st (fx+ b (fx* h 2)))))
+             (i (fx+ b (fxshl h 1))) (v (rd-fx st i)))
         (cond
           ((fx= v 0) -1)
-          ((fx= v key) (rd-fx st (fx+ b (fx+ (fx* h 2) 1))))
+          ((fx= v key) (rd-fx st (fx+ i 1)))
           (t (dir-find-loop st b mask (fxand (fx+ h 1) mask) key))))))
 
   ;; Look pid up in the directory, leaving its frame (or -1) in r2.
@@ -350,10 +353,13 @@
          (if (fx= step 1) g (lb-loop st eb (fx+ lo 1) (fx- step 1) key)))
         (t (lb-down st eb key lo (fxshl step 1))))))
 
-  ;; Lower bound over the n sorted entries at eb seeded by guessed slot g in [0, n): uses rd-fx (zero BigInt checks)
-  ;; and hands straight to branchless-cmov gallop/halving (zero linear-probe mispredicts!).
+  ;; Lower bound over the n sorted entries at eb seeded by guessed slot g in [0, n): exact-hit shortcut before gallop.
   (def- lb-near ((st &i64-vec) (eb i64) (n i64) (key i64) (g i64)) -> i64
-    (if (fx< (rd-fx st (fx+ eb (fxshl g 1))) key) (up-gallop st eb n key g 1) (lb-down st eb key g 1)))
+    (let ((kg (rd-fx st (fx+ eb (fxshl g 1)))))
+      (cond
+        ((fx= kg key) g)
+        ((fx< kg key) (up-gallop st eb n key g 1))
+        (t (lb-down st eb key g 1)))))
 
   ;; Lower bound (first index whose key is >= key) over the n sorted entries at eb, returned directly.
   (def lb-find-ix ((st &i64-vec) (eb i64) (n i64) (key i64)) -> i64
@@ -370,7 +376,7 @@
       (let ((k0 (rd-fx st eb)))
         (if (fx<= key k0)
           0
-          (let ((kl (rd-fx st (fx+ eb (fx* (fx- n 1) 2)))))
+          (let ((kl (rd-fx st (fx+ eb (fxshl (fx- n 1) 1)))))
             (cond
               ((fx> key kl) n)
               ((or (fx< k0 -288230376151711744) (fx> kl 288230376151711744) (fx> (fx- kl k0) 1125899906842624))
@@ -414,30 +420,32 @@
     (let ((x (fxxor (fxxor key (fxshr key 21)) (fxshr key 42))))
       (fxand (fxshr (fx* (fxand x 67108863) 2654435761) 10) mask)))
 
-  ;; Probe the hash at hb from slot h for key; the entry index (or -1) goes to word sb + 3 and its slot to sb + 4.
-  (def- stage-probe ((st !i64-vec) (sb i64) (hb i64) (mask i64) (h i64) (key i64)) -> !i64-vec
-    (let ((v (rd st (fx+ hb h))))
+  ;; Probe the write-buffer hash at hb from slot h for key: returns ((ix + 1) << 28) | slot (ix = -1 when absent).
+  (def- stage-probe-raw ((st &i64-vec) (sb i64) (hb i64) (mask i64) (h i64) (key i64)) -> i64
+    (let ((v (rd-fx st (fx+ hb h))))
       (cond
-        ((fx= v 0) (wr (wr st (fx+ sb 3) -1) (fx+ sb 4) h))
-        ((fx= (rd st (fx+ sb (fx+ 8 (fx* (fx- v 1) 2)))) key) (wr (wr st (fx+ sb 3) (fx- v 1)) (fx+ sb 4) h))
-        (t (stage-probe st sb hb mask (fxand (fx+ h 1) mask) key)))))
+        ((fx= v 0) h)
+        ((fx= (rd-fx st (fx+ sb (fx+ 8 (fxshl (fx- v 1) 1)))) key) (fxor (fxshl v 28) h))
+        (t (stage-probe-raw st sb hb mask (fxand (fx+ h 1) mask) key)))))
 
   ;; Look key up in the write buffer at sb: its entry index (or -1) goes to word sb + 3.
   (def stage-find ((st !i64-vec) (sb i64) (key i64)) -> !i64-vec
-    (let ((s (rd st (fx+ sb 1))) (mask (rd st (fx+ sb 2))))
-      (stage-probe st sb (fx+ sb (fx+ 8 (fx* s 2))) mask (stage-home key mask) key)))
+    (let* ((s (rd-fx st (fx+ sb 1))) (mask (rd-fx st (fx+ sb 2)))
+           (r (stage-probe-raw st sb (fx+ sb (fx+ 8 (fxshl s 1))) mask (stage-home key mask) key)))
+      (wr (wr st (fx+ sb 3) (fx- (fxshr r 28) 1)) (fx+ sb 4) (fxand r 268435455))))
 
-  ;; Upsert key -> v into the write buffer at sb (the caller flushes it once full, so a new key always has room): a
-  ;; buffered key takes the new value in place, a new one is appended and hashed.
+  ;; Upsert key -> v into the write buffer at sb (register-only probe avoids sb+3/sb+4 writes on every put).
   (def stage-add ((st !i64-vec) (sb i64) (key i64) (v i64)) -> !i64-vec
-    (let* (((s1 !i64-vec) (stage-find st sb key))
-           (ix (rd s1 (fx+ sb 3))))
+    (let* ((s (rd-fx st (fx+ sb 1))) (mask (rd-fx st (fx+ sb 2)))
+           (hb (fx+ sb (fx+ 8 (fxshl s 1))))
+           (r (stage-probe-raw st sb hb mask (stage-home key mask) key))
+           (ix (fx- (fxshr r 28) 1)))
       (if (fx>= ix 0)
-        (wr s1 (fx+ sb (fx+ 9 (fx* ix 2))) v)
-        (let* ((n (rd s1 sb))
-               (e (fx+ sb (fx+ 8 (fx* n 2))))
-               (hs (fx+ sb (fx+ 8 (fx+ (fx* (rd s1 (fx+ sb 1)) 2) (rd s1 (fx+ sb 4)))))))
-          (wr (wr (wr (wr s1 e key) (fx+ e 1) v) hs (fx+ n 1)) sb (fx+ n 1))))))
+        (wr st (fx+ sb (fx+ 9 (fxshl ix 1))) v)
+        (let* ((n (rd-fx st sb))
+               (e (fx+ sb (fx+ 8 (fxshl n 1))))
+               (hs (fx+ hb (fxand r 268435455))))
+          (wr (wr (wr (wr st e key) (fx+ e 1) v) hs (fx+ n 1)) sb (fx+ n 1))))))
 
   ;; The keys (k 0) or values (k 1) of the n buffered entries at sb, in arrival order. A borrow of the state.
   (def stage-column ((st &i64-vec) (sb i64) (n i64) (k i64)) -> i64-vec

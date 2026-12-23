@@ -1,0 +1,884 @@
+;;; lib/os/wm.aln -- the AlienOS TCB window manager (dom=14)
+;;;
+;;; Pure (--caps none --strict-types); imports ONLY result, os.ui_access and os.display
+;;; (docs/ALIEN-OS-DESKTOP-SHELL-DESIGN.md Section 2.2 item 9, Section 5.2, Section 9.3, and V2 Section 2.2.1).
+;;; Implements cascade placement, exposure-gated title-bar drag/resize/controls, minimize/maximize/restore/close,
+;;; snap-tiling, work-area reclamp & sub-minimum suspend/restore, split ptr/session fences, ingress/dispatch,
+;;; window cycling, restack-below-focused, and app-owned resize-only ui_surface_geometry requests.
+
+(module os.wm
+  (export
+    WM-DRAG-NONE WM-DRAG-MOVE WM-DRAG-RESIZE
+    WM-SNAP-NONE WM-SNAP-LEFT WM-SNAP-RIGHT WM-SNAP-MAX
+    WM-PTR-MOUSE WM-PTR-TOUCH WM-PTR-PEN
+    WM-EV-DOWN WM-EV-MOVE WM-EV-UP WM-EV-CANCEL WM-EV-RETIRE
+    WM-MAX-CONTACTS WM-RETIRED-CAP
+    UiWmDrag make-uiwmdrag uiwmdrag-p uiwmdrag-surface-id uiwmdrag-mode uiwmdrag-pointer-id uiwmdrag-start-x
+    uiwmdrag-start-y uiwmdrag-orig-x uiwmdrag-orig-y uiwmdrag-orig-w uiwmdrag-orig-h
+    uiwmdrag-button-id uiwmdrag-press-seq uiwmdrag-target-gen uiwmdrag-display-epoch uiwmdrag-ptr-fence-gen
+    UiWmHeldSeq make-uiwmheldseq uiwmheldseq-p uiwmheldseq-btn uiwmheldseq-press-seq
+    UiWmStampedEv make-uiwmstampedev uiwmstampedev-p uiwmstampedev-kind uiwmstampedev-pointer-id
+    uiwmstampedev-ptr-type uiwmstampedev-contact-btn uiwmstampedev-press-seq uiwmstampedev-held-seqs
+    uiwmstampedev-retired-all uiwmstampedev-x uiwmstampedev-y uiwmstampedev-ev-us
+    UiWmIngressOut make-uiwmingressout uiwmingressout-p uiwmingressout-wm uiwmingressout-events
+    uiwmingressout-dropped
+    UiWm make-uiwm uiwm-p uiwm-cascade-n uiwm-saved-geom uiwm-drag uiwm-pending-closes uiwm-focused-sid
+    uiwm-dock-h uiwm-ptr-fence-gen uiwm-ptr-fence-retired-seq uiwm-session-fence-gen
+    uiwm-viewport-suspended uiwm-suspended-sids uiwm-next-press-seq uiwm-ingress-contacts
+    uiwm-overflow-drops uiwm-retired-contacts uiwm-retired-ptrs
+    UiWmStep make-uiwmstep uiwmstep-p uiwmstep-wm uiwmstep-display uiwmstep-exempt uiwmstep-action
+    WM-ACT-NONE WM-ACT-FOCUS WM-ACT-DRAG WM-ACT-MINIMIZE WM-ACT-MAXIMIZE WM-ACT-RESTORE WM-ACT-CLOSE WM-ACT-SNAP
+    os-wm-new os-wm-cascade-pos os-wm-maximized-p os-wm-focus-window os-wm-restack-below-focused
+    os-wm-minimize os-wm-restore os-wm-toggle-maximize os-wm-snap-rect os-wm-snap-tile os-wm-snap-tile-checked
+    os-wm-work-area-change
+    os-wm-request-close os-wm-take-closes os-wm-drag-begin os-wm-drag-move os-wm-drag-end os-wm-titlebar-click
+    os-wm-cycle-next os-wm-app-geometry-req os-wm-on-destroy
+    os-wm-bump-ptr-fence os-wm-bump-session-fence os-wm-contact-retired-p os-wm-ingress-stamp
+    os-wm-dispatch-drain os-wm-dispatch-event os-wm-with-drag)
+
+  (import result :as res)
+  (import os.ui_access :as ui)
+  (import os.display :as disp)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants and records
+  ;; ---------------------------------------------------------------------------
+
+  ;; No active title-bar drag or resize.
+  (def WM-DRAG-NONE () -> i64 0)
+  ;; User is dragging a window by its title bar.
+  (def WM-DRAG-MOVE () -> i64 1)
+  ;; User is resizing a window interactively.
+  (def WM-DRAG-RESIZE () -> i64 2)
+
+  ;; Closed snap-tiling modes (Desktop Shell V2 Section 2.2.1).
+  (def WM-SNAP-NONE () -> i64 0)
+  ;; Snap window to left half of work area (falls back to MAX on narrow viewports).
+  (def WM-SNAP-LEFT () -> i64 1)
+  ;; Snap window to right half of work area (falls back to MAX on narrow viewports).
+  (def WM-SNAP-RIGHT () -> i64 2)
+  ;; Snap window to full work area below the strip and title bar.
+  (def WM-SNAP-MAX () -> i64 3)
+
+  ;; Pointer types for post-normalization ingress contact tracking.
+  (def WM-PTR-MOUSE () -> i64 0)
+  ;; Touch pointer (single primary contact_btn = 0 per pointer_id).
+  (def WM-PTR-TOUCH () -> i64 1)
+  ;; Pen/stylus pointer (single primary contact_btn = 0 per pointer_id).
+  (def WM-PTR-PEN () -> i64 2)
+
+  ;; Post-normalization ingress pointer event kinds.
+  (def WM-EV-DOWN () -> i64 1)
+  ;; Pointer motion event carrying held_seqs snapshot across all pointer types.
+  (def WM-EV-MOVE () -> i64 2)
+  ;; Pointer button/contact release event.
+  (def WM-EV-UP () -> i64 3)
+  ;; Pointer-wide cancellation retiring all active contacts on pointer_id.
+  (def WM-EV-CANCEL () -> i64 4)
+  ;; Pointer-wide retirement (lost capture / fence) retiring all active contacts on pointer_id.
+  (def WM-EV-RETIRE () -> i64 5)
+
+  ;; Maximum concurrent live contacts in the ingress table.
+  (def WM-MAX-CONTACTS () -> i64 16)
+  ;; Minimum retained capacity for the dispatch retired-contact table.
+  (def WM-RETIRED-CAP () -> i64 256)
+
+  ;; Result action tags reported by os-wm-titlebar-click and WM 2.0 dispatch.
+  (def WM-ACT-NONE () -> i64 0)
+  ;; Window raised and focused.
+  (def WM-ACT-FOCUS () -> i64 1)
+  ;; Interactive drag or resize began.
+  (def WM-ACT-DRAG () -> i64 2)
+  ;; Window minimized.
+  (def WM-ACT-MINIMIZE () -> i64 3)
+  ;; Window maximized.
+  (def WM-ACT-MAXIMIZE () -> i64 4)
+  ;; Window restored from maximized or minimized state.
+  (def WM-ACT-RESTORE () -> i64 5)
+  ;; Close request queued for the window's owner domain.
+  (def WM-ACT-CLOSE () -> i64 6)
+  ;; Window snap-tiled into left, right or maximize slot.
+  (def WM-ACT-SNAP () -> i64 7)
+
+  ;; Active interactive drag or resize state bound to (press_seq, pointer_id, button_id, target_sid, target_gen,
+  ;; display_epoch, ptr_fence_gen) per Desktop Shell V2 Section 2.2.1.
+  (struct UiWmDrag
+    (surface-id i64) (mode i64) (pointer-id i64) (start-x i64) (start-y i64)
+    (orig-x i64) (orig-y i64) (orig-w i64) (orig-h i64)
+    (button-id i64) (press-seq i64) (target-gen i64) (display-epoch i64) (ptr-fence-gen i64))
+
+  ;; Snapshot of one held (contact_btn, press_seq) pair stamped onto EV-PTR-MOVE.
+  (struct UiWmHeldSeq
+    (btn i64) (press-seq i64))
+
+  ;; Post-normalization ingress-stamped pointer event queued for ordered dispatch.
+  (struct UiWmStampedEv
+    (kind i64) (pointer-id i64) (ptr-type i64) (contact-btn i64) (press-seq i64)
+    (held-seqs (list UiWmHeldSeq)) (retired-all bool) (x i64) (y i64) (ev-us i64))
+
+  ;; Result of ingress contact stamping: updated WM, zero or more stamped events to enqueue, and drop flag.
+  (struct UiWmIngressOut
+    (wm UiWm) (events (list UiWmStampedEv)) (dropped bool))
+
+  ;; Window manager state: cascade counter, pre-maximize/snap saved geometries, active drag, pending closes,
+  ;; focused window id, dock height, split ptr/session fence counters, sub-minimum viewport suspend state,
+  ;; ingress live-contact table (<= 16), overflow counter, and dispatch retired-contact/pointer tables.
+  (struct UiWm
+    (cascade-n i64) (saved-geom (map i64 (vec i64))) (drag (? UiWmDrag)) (pending-closes (list i64))
+    (focused-sid i64) (dock-h i64) (ptr-fence-gen i64) (ptr-fence-retired-seq i64) (session-fence-gen i64)
+    (viewport-suspended bool) (suspended-sids (list i64)) (next-press-seq i64)
+    (ingress-contacts (map str i64)) (overflow-drops i64)
+    (retired-contacts (map str i64)) (retired-ptrs (map i64 i64)))
+
+  ;; Outcome of a WM operation: updated WM, updated display, exposure-exempt surface list and action tag.
+  (struct UiWmStep
+    (wm UiWm) (display disp/UiDisplay) (exempt (list i64)) (action i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Smaller of two i64 values.
+  (def- min-i ((a i64) (b i64)) -> i64 (if (fx<= a b) a b))
+  ;; Larger of two i64 values.
+  (def- max-i ((a i64) (b i64)) -> i64 (if (fx>= a b) a b))
+  ;; Clamp v to [lo, hi] (returns lo when hi < lo).
+  (def- clamp-i ((v i64) (lo i64) (hi i64)) -> i64 (if (fx< hi lo) lo (min-i hi (max-i lo v))))
+  ;; Construct a fresh WM with reserved bottom dock height dock-h (0..56).
+  (def os-wm-new ((dock-h i64)) -> UiWm
+    (make-uiwm 0 (map) nil nil 0 (clamp-i dock-h 0 56) 1 0 1 nil nil 1 (map) 0 (map) (map)))
+  ;; True when surface sid is currently maximized.
+  (def os-wm-maximized-p ((wm UiWm) (sid i64)) -> bool (has (uiwm-saved-geom wm) sid))
+
+  ;; Fetch live layer-1 WINDOW surface sid from display d, or Err using os.sys registry tokens.
+  (def- get-window ((d disp/UiDisplay) (sid i64)) -> (res/Result disp/Surface str)
+    (let ((ss (disp/uidisplay-surfaces d)))
+      (cond
+        ((not (has ss sid)) (res/Err "ERR_ENOENT: unknown window surface"))
+        ((not (fx= (disp/surface-kind (get ss sid)) (ui/KIND-WINDOW))) (res/Err "ERR_ARG: surface is not a window"))
+        (t (res/Ok (get ss sid))))))
+
+  ;; True when display d and dock-h define a non-wrapping work area >= 320x120.
+  (def- work-area-valid-p ((d disp/UiDisplay) (dock-h i64)) -> bool
+    (let ((fb-w (disp/uidisplay-screen-w d)) (fb-h (disp/uidisplay-screen-h d))
+          (strip-h (disp/uidisplay-strip-h d)) (title-h (disp/UI-TITLE-H)))
+      (and (fx>= fb-w (disp/UI-MIN-WINDOW-W)) (fx>= fb-h 0) (fx>= strip-h 0) (fx>= dock-h 0) (fx<= dock-h fb-h)
+           (let ((bottom (fx- fb-h dock-h)))
+             (and (fx<= strip-h bottom) (fx<= title-h (fx- bottom strip-h))
+                  (fx>= (fx- (fx- bottom strip-h) title-h) (disp/UI-MIN-WINDOW-H)))))))
+
+  ;; Clamp content rectangle (x, y, w, h) into valid work area [0, fb_w] x [min_y, fb_h - dock_h].
+  (def- clamp-rect-to-work-area ((d disp/UiDisplay) (dock-h i64) (x i64) (y i64) (w i64) (h i64)) -> (vec i64)
+    (let* ((fb-w (disp/uidisplay-screen-w d)) (bottom (fx- (disp/uidisplay-screen-h d) dock-h))
+           (min-y (fx+ (disp/uidisplay-strip-h d) (disp/UI-TITLE-H)))
+           (nw (clamp-i w (disp/UI-MIN-WINDOW-W) fb-w))
+           (nh (clamp-i h (disp/UI-MIN-WINDOW-H) (fx- bottom min-y))))
+      (vec (clamp-i x 0 (fx- fb-w nw)) (clamp-i y min-y (fx- bottom nh)) nw nh)))
+
+  ;; Remove all occurrences of sid from integer list xs.
+  (def- remove-id ((xs (list i64)) (sid i64) (acc (list i64))) -> (list i64)
+    (cond ((null xs) (reverse acc))
+          ((fx= (car xs) sid) (remove-id (cdr xs) sid acc))
+          (t (remove-id (cdr xs) sid (cons (car xs) acc)))))
+
+  ;; Apply a 4-element [x, y, w, h] rectangle to window sid on display d.
+  (def- wm-set-geom ((d disp/UiDisplay) (sid i64) (rc (vec i64))) -> (res/Result disp/UiDisplay str)
+    (disp/os-display-set-geometry d sid (vec-ref rc 0) (vec-ref rc 1) (vec-ref rc 2) (vec-ref rc 3)))
+
+  ;; True when 4-element rect rc matches surface s's current geometry.
+  (def- same-rect-p ((s disp/Surface) (rc (vec i64))) -> bool
+    (and (fx= (vec-ref rc 0) (disp/surface-x s)) (fx= (vec-ref rc 1) (disp/surface-y s))
+         (fx= (vec-ref rc 2) (disp/surface-w s)) (fx= (vec-ref rc 3) (disp/surface-h s))))
+
+  ;; Clear drag dr if it targets surface sid.
+  (def- clear-drag-if ((dr (? UiWmDrag)) (sid i64)) -> (? UiWmDrag)
+    (if (and (not (null dr)) (fx= (uiwmdrag-surface-id dr) sid)) nil dr))
+
+  ;; Update ingress contact state (next-press-seq, ingress-contacts, overflow-drops).
+  (def- wm-set-ic ((wm UiWm) (nseq i64) (ic (map str i64)) (odrops i64)) -> UiWm
+    (wm-with-v2 wm (uiwm-drag wm) (uiwm-focused-sid wm) (uiwm-dock-h wm) (uiwm-ptr-fence-gen wm)
+                (uiwm-ptr-fence-retired-seq wm) (uiwm-session-fence-gen wm) (uiwm-viewport-suspended wm)
+                (uiwm-suspended-sids wm) nseq ic odrops (uiwm-retired-contacts wm) (uiwm-retired-ptrs wm)))
+
+  ;; Update drag and dispatch retirement maps (retired-contacts, retired-ptrs).
+  (def- wm-set-ret ((wm UiWm) (dr (? UiWmDrag)) (rc (map str i64)) (rp (map i64 i64))) -> UiWm
+    (wm-with-v2 wm dr (uiwm-focused-sid wm) (uiwm-dock-h wm) (uiwm-ptr-fence-gen wm)
+                (uiwm-ptr-fence-retired-seq wm) (uiwm-session-fence-gen wm) (uiwm-viewport-suspended wm)
+                (uiwm-suspended-sids wm) (uiwm-next-press-seq wm) (uiwm-ingress-contacts wm)
+                (uiwm-overflow-drops wm) rc rp))
+
+  ;; Update work-area / suspend state (drag, focused-sid, dock-h, viewport-suspended, suspended-sids).
+  (def- wm-set-wa ((wm UiWm) (dr (? UiWmDrag)) (foc i64) (dock-h i64) (susp bool) (ssids (list i64))) -> UiWm
+    (wm-with-v2 wm dr foc dock-h (uiwm-ptr-fence-gen wm) (uiwm-ptr-fence-retired-seq wm)
+                (uiwm-session-fence-gen wm) susp ssids (uiwm-next-press-seq wm) (uiwm-ingress-contacts wm)
+                (uiwm-overflow-drops wm) (uiwm-retired-contacts wm) (uiwm-retired-ptrs wm)))
+
+  ;; Clamp window origin (x, y) for dimensions (w, h) so the whole title bar stays on screen below strip_h and
+  ;; content fits within screen bounds above the dock.
+  (def- clamp-win-pos ((d disp/UiDisplay) (dock-h i64) (x i64) (y i64) (w i64) (h i64)) -> (vec i64)
+    (let* ((min-y (fx+ (disp/uidisplay-strip-h d) (disp/UI-TITLE-H)))
+           (max-x (fx- (disp/uidisplay-screen-w d) w))
+           (max-y (fx- (fx- (disp/uidisplay-screen-h d) dock-h) h)))
+      (vec (clamp-i x 0 max-x) (clamp-i y min-y max-y))))
+
+  ;; Replace only the active drag record on UiWm without duplicating the 16-field constructor.
+  (def os-wm-with-drag ((wm UiWm) (dr (? UiWmDrag))) -> UiWm
+    (wm-with wm (uiwm-cascade-n wm) (uiwm-saved-geom wm) dr (uiwm-pending-closes wm) (uiwm-focused-sid wm)))
+  ;; Update saved-geom, drag, and focused-sid on UiWm (preserving cascade-n and pending-closes).
+  (def- wm-set-sdf ((wm UiWm) (saved (map i64 (vec i64))) (dr (? UiWmDrag)) (foc i64)) -> UiWm
+    (wm-with wm (uiwm-cascade-n wm) saved dr (uiwm-pending-closes wm) foc))
+  ;; Update drag and focused-sid on UiWm (preserving cascade-n, saved-geom, and pending-closes).
+  (def- wm-set-df ((wm UiWm) (dr (? UiWmDrag)) (foc i64)) -> UiWm
+    (wm-set-sdf wm (uiwm-saved-geom wm) dr foc))
+  ;; Rebind an existing UiWmDrag with updated button/press-seq/target-gen/display-epoch/ptr-fence-gen.
+  (def- drag-rebind ((dr UiWmDrag) (btn i64) (seq i64) (tgen i64) (dep i64) (pfgen i64)) -> UiWmDrag
+    (make-uiwmdrag (uiwmdrag-surface-id dr) (uiwmdrag-mode dr) (uiwmdrag-pointer-id dr)
+                   (uiwmdrag-start-x dr) (uiwmdrag-start-y dr) (uiwmdrag-orig-x dr) (uiwmdrag-orig-y dr)
+                   (uiwmdrag-orig-w dr) (uiwmdrag-orig-h dr) btn seq tgen dep pfgen))
+  (def- wm-with ((wm UiWm) (casc i64) (saved (map i64 (vec i64))) (dr (? UiWmDrag)) (closes (list i64))
+                 (foc i64)) -> UiWm
+    (make-uiwm casc saved dr closes foc (uiwm-dock-h wm)
+               (uiwm-ptr-fence-gen wm) (uiwm-ptr-fence-retired-seq wm) (uiwm-session-fence-gen wm)
+               (uiwm-viewport-suspended wm) (uiwm-suspended-sids wm) (uiwm-next-press-seq wm)
+               (uiwm-ingress-contacts wm) (uiwm-overflow-drops wm)
+               (uiwm-retired-contacts wm) (uiwm-retired-ptrs wm)))
+
+  ;; Rebuild WM updating V2 fence, suspend, ingress and dispatch retirement fields.
+  (def- wm-with-v2 ((wm UiWm) (dr (? UiWmDrag)) (foc i64) (dock-h i64) (pfgen i64) (pfret i64) (sfgen i64)
+                    (susp bool) (ssids (list i64)) (nseq i64) (ic (map str i64)) (odrops i64)
+                    (rc (map str i64)) (rp (map i64 i64))) -> UiWm
+    (make-uiwm (uiwm-cascade-n wm) (uiwm-saved-geom wm) dr (uiwm-pending-closes wm) foc dock-h
+               pfgen pfret sfgen susp ssids nseq ic odrops rc rp))
+
+  ;; True when topmost presented paint at (x, y) in scene sc is the title-bar decoration of live window s whose
+  ;; presented geom_ep still matches its live geom_ep (Section 5.2, 6.3).
+  (def- presented-decor-ok-p ((sc disp/UiScene) (s disp/Surface) (x i64) (y i64)) -> bool
+    (let ((pt (disp/os-display-paint-at sc x y)) (sid (disp/surface-surface-id s)))
+      (and (not (null pt)) (disp/uipaint-decor pt) (fx= (disp/uipaint-surface-id pt) sid)
+           (has (disp/uiscene-geom-eps sc) sid)
+           (fx= (get (disp/uiscene-geom-eps sc) sid) (disp/surface-geom-ep s)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Cascade placement (Section 9.3)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Compute the next cascade position (x, y) for a new window of size (w, h) on display d. Returns [x, y, next-n].
+  (def os-wm-cascade-pos ((wm UiWm) (d disp/UiDisplay) (w i64) (h i64)) -> (vec i64)
+    (let* ((n (uiwm-cascade-n wm))
+           (slot (fxmod n 8))
+           (base-x (fx+ 40 (fx* slot 32)))
+           (base-y (fx+ (fx+ (disp/uidisplay-strip-h d) (disp/UI-TITLE-H)) (fx+ 24 (fx* slot 32))))
+           (xy (clamp-win-pos d (uiwm-dock-h wm) base-x base-y w h)))
+      (vec (vec-ref xy 0) (vec-ref xy 1) (fx+ n 1))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Focus raising, restacking, minimize, maximize, restore, close
+  ;; ---------------------------------------------------------------------------
+
+  ;; Raise and focus mapped, non-minimized window sid (self-exempt = t only when caused by user input on sid).
+  (def os-wm-focus-window ((wm UiWm) (d disp/UiDisplay) (sid i64) (self-exempt bool)) -> (res/Result UiWmStep str)
+    (if (uiwm-viewport-suspended wm) (res/Err "ERR_STATE: viewport is suspended below 320x120 minimum")
+      (let ((ws (get-window d sid)))
+        (if (res/err-p ws) (res/Err (res/err-err ws))
+          (let ((s (res/ok-val ws)))
+            (if (or (not (disp/surface-mapped s)) (disp/surface-minimized s))
+              (res/Err "ERR_STATE: cannot focus hidden or minimized window")
+              (let ((rd (disp/os-display-raise d sid)))
+                (if (res/err-p rd) (res/Err (res/err-err rd))
+                  (res/Ok (make-uiwmstep (wm-set-df wm (uiwm-drag wm) sid)
+                                         (res/ok-val rd) (if self-exempt (list sid) nil) (WM-ACT-FOCUS)))))))))))
+
+  ;; Section 9.2 fallback when a newly mapped window's launch grant fails Root 9: place sid directly below the
+  ;; currently focused window without bumping the focused window's geom_ep.
+  (def os-wm-restack-below-focused ((wm UiWm) (d disp/UiDisplay) (sid i64)) -> (res/Result UiWmStep str)
+    (let ((foc (uiwm-focused-sid wm)))
+      (if (or (fx= foc 0) (fx= foc sid) (not (has (disp/uidisplay-surfaces d) foc)))
+        (res/Ok (make-uiwmstep wm d nil (WM-ACT-NONE)))
+        (let ((rd (disp/os-display-restack-below d sid foc)))
+          (if (res/err-p rd) (res/Err (res/err-err rd)) (res/Ok (make-uiwmstep wm (res/ok-val rd) nil (WM-ACT-NONE))))))))
+
+  ;; Minimize window sid: hides it, cancels any drag on it, and moves focus to 0 (TCB desktop) if it held focus.
+  (def os-wm-minimize ((wm UiWm) (d disp/UiDisplay) (sid i64)) -> (res/Result UiWmStep str)
+    (let ((ws (get-window d sid)))
+      (if (res/err-p ws) (res/Err (res/err-err ws))
+        (let ((rd (disp/os-display-set-minimized d sid t)))
+          (if (res/err-p rd) (res/Err (res/err-err rd))
+            (let ((dr2 (clear-drag-if (uiwm-drag wm) sid))
+                  (foc (if (fx= (uiwm-focused-sid wm) sid) 0 (uiwm-focused-sid wm))))
+              (res/Ok (make-uiwmstep (wm-set-df wm dr2 foc)
+                                     (res/ok-val rd) nil (WM-ACT-MINIMIZE)))))))))
+
+  ;; Restore a minimized window sid, clamping it into the live work area before un-minimizing and raising.
+  (def os-wm-restore ((wm UiWm) (d disp/UiDisplay) (sid i64)) -> (res/Result UiWmStep str)
+    (cond
+      ((uiwm-viewport-suspended wm) (res/Err "ERR_STATE: viewport is suspended below 320x120 minimum"))
+      ((not (work-area-valid-p d (uiwm-dock-h wm))) (res/Err "ERR_ARG: work area below 320x120 minimum"))
+      (t (let ((ws (get-window d sid)))
+           (if (res/err-p ws) (res/Err (res/err-err ws))
+             (let* ((s (res/ok-val ws))
+                    (rc (clamp-rect-to-work-area d (uiwm-dock-h wm) (disp/surface-x s) (disp/surface-y s)
+                                                 (disp/surface-w s) (disp/surface-h s)))
+                    (r0 (if (same-rect-p s rc) (res/Ok d) (wm-set-geom d sid rc))))
+               (if (res/err-p r0) (res/Err (res/err-err r0))
+                 (let ((r1 (disp/os-display-set-minimized (res/ok-val r0) sid nil)))
+                   (if (res/err-p r1) (res/Err (res/err-err r1))
+                     (let ((r2 (disp/os-display-raise (res/ok-val r1) sid)))
+                       (if (res/err-p r2) (res/Err (res/err-err r2))
+                         (res/Ok (make-uiwmstep (wm-set-df wm (uiwm-drag wm) sid)
+                                                (res/ok-val r2) nil (WM-ACT-RESTORE))))))))))))))
+
+  ;; Toggle maximize / unmaximize on window sid (user-driven: sid is exempt from exposure, neighbors are not).
+  (def os-wm-toggle-maximize ((wm UiWm) (d disp/UiDisplay) (sid i64)) -> (res/Result UiWmStep str)
+    (cond
+      ((uiwm-viewport-suspended wm) (res/Err "ERR_STATE: viewport is suspended below 320x120 minimum"))
+      ((not (work-area-valid-p d (uiwm-dock-h wm))) (res/Err "ERR_ARG: work area below 320x120 minimum"))
+      (t (let ((ws (get-window d sid)))
+           (if (res/err-p ws) (res/Err (res/err-err ws))
+             (let ((s (res/ok-val ws)) (saved (uiwm-saved-geom wm)))
+               (cond
+                 ((or (not (disp/surface-mapped s)) (disp/surface-minimized s))
+                  (res/Err "ERR_STATE: cannot maximize hidden or minimized window"))
+                 ((has saved sid)
+                  (let* ((g (get saved sid))
+                         (rc (clamp-rect-to-work-area d (uiwm-dock-h wm) (vec-ref g 0) (vec-ref g 1)
+                                                      (vec-ref g 2) (vec-ref g 3)))
+                         (rd (wm-set-geom d sid rc)))
+                    (if (res/err-p rd) (res/Err (res/err-err rd))
+                      (res/Ok (make-uiwmstep (wm-set-sdf wm (del saved sid) (clear-drag-if (uiwm-drag wm) sid) (uiwm-focused-sid wm))
+                                             (res/ok-val rd) (list sid) (WM-ACT-RESTORE))))))
+                 (t
+                  (let* ((top-y (fx+ (disp/uidisplay-strip-h d) (disp/UI-TITLE-H)))
+                         (mw (disp/uidisplay-screen-w d))
+                         (mh (max-i (disp/UI-MIN-WINDOW-H) (fx- (fx- (disp/uidisplay-screen-h d) top-y) (uiwm-dock-h wm))))
+                         (rd (disp/os-display-set-geometry d sid 0 top-y mw mh)))
+                    (if (res/err-p rd) (res/Err (res/err-err rd))
+                      (res/Ok (make-uiwmstep
+                                (wm-set-sdf wm (put saved sid (vec (disp/surface-x s) (disp/surface-y s)
+                                                                   (disp/surface-w s) (disp/surface-h s)))
+                                            (clear-drag-if (uiwm-drag wm) sid) (uiwm-focused-sid wm))
+                                (res/ok-val rd) (list sid) (WM-ACT-MAXIMIZE)))))))))))))
+
+  ;; Queue a polite close request for window sid (only init kills a domain, Section 9.3).
+  (def os-wm-request-close ((wm UiWm) (d disp/UiDisplay) (sid i64)) -> (res/Result UiWmStep str)
+    (let ((ws (get-window d sid)))
+      (if (res/err-p ws)
+        (res/Err (res/err-err ws))
+        (res/Ok (make-uiwmstep
+                  (wm-with wm (uiwm-cascade-n wm) (uiwm-saved-geom wm) (uiwm-drag wm)
+                           (append (uiwm-pending-closes wm) (list sid)) (uiwm-focused-sid wm))
+                  d nil (WM-ACT-CLOSE))))))
+
+  ;; Drain pending close requests, returning the cleared WM.
+  (def os-wm-take-closes ((wm UiWm)) -> UiWm
+    (wm-with wm (uiwm-cascade-n wm) (uiwm-saved-geom wm) (uiwm-drag wm) nil (uiwm-focused-sid wm)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Interactive title-bar drag, resize and title-bar button click
+  ;; ---------------------------------------------------------------------------
+
+  ;; Begin a user-driven drag (WM-DRAG-MOVE) or resize (WM-DRAG-RESIZE) on window sid bound to pointer-id:
+  ;; verifies topmost presented decoration hit, matching presented geom_ep, DECOR-TITLE (for drag), and tile
+  ;; exposure stability. Retains saved-geom until an actual drag move occurs.
+  (def os-wm-drag-begin ((wm UiWm) (d disp/UiDisplay) (sc disp/UiScene) (ex (map str i64)) (sid i64) (mode i64)
+                         (pointer-id i64) (x i64) (y i64) (ev-us i64)) -> (res/Result UiWmStep str)
+    (let ((ws (get-window d sid)))
+      (cond
+        ((uiwm-viewport-suspended wm) (res/Err "ERR_STATE: viewport is suspended below 320x120 minimum"))
+        ((not (null (uiwm-drag wm))) (res/Err "ERR_STATE: a drag or resize is already active"))
+        ((res/err-p ws) (res/Err (res/err-err ws)))
+        ((and (not (fx= mode (WM-DRAG-MOVE))) (not (fx= mode (WM-DRAG-RESIZE))))
+         (res/Err "ERR_ARG: invalid drag mode"))
+        ((not (presented-decor-ok-p sc (res/ok-val ws) x y))
+         (res/Err "ERR_STATE: target title bar is occluded, not hit or stale"))
+        ((and (fx= mode (WM-DRAG-MOVE))
+              (not (fx= (disp/os-display-decor-control-at (res/ok-val ws) x y) (disp/DECOR-TITLE))))
+         (res/Err "ERR_ARG: drag must start on the title-bar drag handle"))
+        ((not (disp/os-display-hit-stable sc ex x y ev-us))
+         (res/Err "ERR_STATE: title bar tile is not stable under exposure rule"))
+        (t (let* ((s (res/ok-val ws))
+                  (dr (make-uiwmdrag sid mode pointer-id x y (disp/surface-x s) (disp/surface-y s)
+                                     (disp/surface-w s) (disp/surface-h s)
+                                     0 0 (disp/surface-geom-ep s) 0 (uiwm-ptr-fence-gen wm)))
+                  (rd (disp/os-display-raise d sid)))
+             (if (res/err-p rd)
+               (res/Err (res/err-err rd))
+               (res/Ok (make-uiwmstep
+                         (wm-with wm (uiwm-cascade-n wm) (uiwm-saved-geom wm) dr (uiwm-pending-closes wm) sid)
+                         (res/ok-val rd) (list sid) (WM-ACT-DRAG)))))))))
+
+  ;; Advance an active user-driven drag or resize by matching pointer-id to (x, y): if the effective clamped
+  ;; rectangle equals the window's current rectangle (no-op update), returns unchanged without dropping saved
+  ;; restore geometry or bumping geom_ep; otherwise applies geometry and returns only sid as exposure-exempt.
+  (def os-wm-drag-move ((wm UiWm) (d disp/UiDisplay) (pointer-id i64) (x i64) (y i64)) -> (res/Result UiWmStep str)
+    (let ((dr (uiwm-drag wm)))
+      (cond
+        ((null dr) (res/Err "ERR_STATE: no active drag"))
+        ((not (fx= (uiwmdrag-pointer-id dr) pointer-id)) (res/Err "ERR_PERM: drag owned by another pointer"))
+        (t (let ((ws (get-window d (uiwmdrag-surface-id dr))))
+             (if (res/err-p ws)
+               (res/Err (res/err-err ws))
+               (let* ((s (res/ok-val ws)) (sid (uiwmdrag-surface-id dr))
+                      (cx (clamp-i x 0 (disp/uidisplay-screen-w d)))
+                      (cy (clamp-i y 0 (disp/uidisplay-screen-h d)))
+                      (dx (fx- cx (uiwmdrag-start-x dr))) (dy (fx- cy (uiwmdrag-start-y dr)))
+                      (ox (uiwmdrag-orig-x dr)) (oy (uiwmdrag-orig-y dr))
+                      (ow (uiwmdrag-orig-w dr)) (oh (uiwmdrag-orig-h dr))
+                      (rect (if (fx= (uiwmdrag-mode dr) (WM-DRAG-MOVE))
+                              (let ((xy (clamp-win-pos d (uiwm-dock-h wm) (fx+ ox dx) (fx+ oy dy) ow oh)))
+                                (vec (vec-ref xy 0) (vec-ref xy 1) ow oh))
+                              (let ((nw (clamp-i (fx+ ow dx) (disp/UI-MIN-WINDOW-W) (fx- (disp/uidisplay-screen-w d) ox)))
+                                    (nh (clamp-i (fx+ oh dy) (disp/UI-MIN-WINDOW-H)
+                                                 (fx- (fx- (disp/uidisplay-screen-h d) (uiwm-dock-h wm)) oy))))
+                                (vec ox oy nw nh))))
+                      (nx (vec-ref rect 0)) (ny (vec-ref rect 1)) (nw (vec-ref rect 2)) (nh (vec-ref rect 3)))
+                 (if (and (fx= nx (disp/surface-x s)) (fx= ny (disp/surface-y s))
+                          (fx= nw (disp/surface-w s)) (fx= nh (disp/surface-h s)))
+                   (res/Ok (make-uiwmstep wm d nil (WM-ACT-DRAG)))
+                   (let* ((wm2 (wm-set-sdf wm (del (uiwm-saved-geom wm) sid) dr (uiwm-focused-sid wm)))
+                          (rd (disp/os-display-set-geometry d sid nx ny nw nh)))
+                     (if (res/err-p rd)
+                       (res/Err (res/err-err rd))
+                       (res/Ok (make-uiwmstep wm2 (res/ok-val rd) (list sid) (WM-ACT-DRAG)))))))))))))
+
+  ;; End any active interactive drag or resize.
+  (def os-wm-drag-end ((wm UiWm)) -> UiWm
+    (os-wm-with-drag wm nil))
+
+  ;; Handle a completed user click on a window's title bar at (x, y) at time ev-us: verifies topmost presented
+  ;; decoration ownership, matching presented geom_ep and tile exposure stability (Section 5.2).
+  (def os-wm-titlebar-click ((wm UiWm) (d disp/UiDisplay) (sc disp/UiScene) (ex (map str i64)) (sid i64)
+                             (x i64) (y i64) (ev-us i64)) -> (res/Result UiWmStep str)
+    (let ((ws (get-window d sid)))
+      (cond
+        ((res/err-p ws) (res/Err (res/err-err ws)))
+        ((not (presented-decor-ok-p sc (res/ok-val ws) x y))
+         (res/Err "ERR_STATE: target title bar is occluded, not hit or stale"))
+        ((not (disp/os-display-hit-stable sc ex x y ev-us))
+         (res/Err "ERR_STATE: title bar control tile is not stable under exposure rule"))
+        (t (let ((ctrl (disp/os-display-decor-control-at (res/ok-val ws) x y)))
+             (cond
+               ((fx= ctrl (disp/DECOR-MINIMIZE)) (os-wm-minimize wm d sid))
+               ((fx= ctrl (disp/DECOR-MAXIMIZE)) (os-wm-toggle-maximize wm d sid))
+               ((fx= ctrl (disp/DECOR-CLOSE)) (os-wm-request-close wm d sid))
+               ((fx= ctrl (disp/DECOR-TITLE)) (os-wm-focus-window wm d sid t))
+               (t (res/Err "ERR_ARG: point is not on the window title bar"))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Window cycling, app resize-only requests and destruction cleanup
+  ;; ---------------------------------------------------------------------------
+
+  ;; Collect mapped, non-minimized layer-1 WINDOW surface ids from stack order ids.
+  (def- live-windows ((d disp/UiDisplay) (ids (list i64)) (acc (list i64))) -> (list i64)
+    (if (null ids) (reverse acc)
+      (let ((s (get (disp/uidisplay-surfaces d) (car ids))))
+        (live-windows d (cdr ids)
+                      (if (and (fx= (disp/surface-kind s) (ui/KIND-WINDOW)) (fx= (disp/surface-layer s) (ui/LAYER-APP))
+                               (disp/surface-mapped s) (not (disp/surface-minimized s)))
+                        (cons (car ids) acc) acc)))))
+
+  ;; Pick the bottommost window other than focused-sid for round-robin cycling.
+  (def- pick-cycle-target ((ws (list i64)) (foc i64)) -> i64
+    (cond ((null ws) 0) ((not (fx= (car ws) foc)) (car ws)) ((null (cdr ws)) (car ws)) (t (car (cdr ws)))))
+
+  ;; Cycle focus to the next mapped, non-minimized layer-1 window (Section 9.3, from system menu).
+  (def os-wm-cycle-next ((wm UiWm) (d disp/UiDisplay)) -> (res/Result UiWmStep str)
+    (let ((nxt (pick-cycle-target (live-windows d (disp/os-display-stack-order d) nil) (uiwm-focused-sid wm))))
+      (if (fx= nxt 0) (res/Ok (make-uiwmstep wm d nil (WM-ACT-NONE))) (os-wm-focus-window wm d nxt nil))))
+
+  ;; Section 9.3 and Appendix C app-initiated ui_surface_geometry request (resize w, h only): refuses dom=11
+  ;; Inspector (ERR_RIGHTS), checks ownership before existence/kind (uniform ERR_PERM), enforces GEOMETRY-REQ
+  ;; right, validates non-wrapping work-area bounds, clamps dimensions keeping origin, never grants exemption.
+  (def os-wm-app-geometry-req ((wm UiWm) (d disp/UiDisplay) (caller-dom i64) (has-geom-right bool) (sid i64)
+                               (w i64) (h i64)) -> (res/Result UiWmStep str)
+    (let ((ss (disp/uidisplay-surfaces d)))
+      (cond
+        ((fx= caller-dom 11) (res/Err "ERR_RIGHTS: Inspector may not modify window geometry"))
+        ((or (not (has ss sid)) (not (fx= (disp/surface-owner-dom (get ss sid)) caller-dom)))
+         (res/Err "ERR_PERM: unknown or foreign surface"))
+        ((not has-geom-right) (res/Err "ERR_RIGHTS: missing GEOMETRY-REQ right"))
+        ((not (fx= (disp/surface-kind (get ss sid)) (ui/KIND-WINDOW)))
+         (res/Err "ERR_ARG: only windows resize via ui_surface_geometry"))
+        (t (let* ((s (get ss sid)) (fb-w (disp/uidisplay-screen-w d)) (fb-h (disp/uidisplay-screen-h d))
+                  (dock-h (uiwm-dock-h wm)) (min-y (fx+ (disp/uidisplay-strip-h d) (disp/UI-TITLE-H)))
+                  (sx (disp/surface-x s)) (sy (disp/surface-y s)))
+             (if (or (fx< fb-w (disp/UI-MIN-WINDOW-W)) (fx< fb-h 0) (fx< dock-h 0) (fx> dock-h fb-h))
+               (res/Err "ERR_ARG: invalid framebuffer or dock_h")
+               (let ((bottom (fx- fb-h dock-h)))
+                 (if (or (fx< bottom (fx+ min-y (disp/UI-MIN-WINDOW-H)))
+                         (fx< sx 0) (fx> sx (fx- fb-w (disp/UI-MIN-WINDOW-W)))
+                         (fx< sy min-y) (fx> sy (fx- bottom (disp/UI-MIN-WINDOW-H))))
+                   (res/Err "ERR_ARG: window clamp interval is empty")
+                   (let* ((nw (clamp-i w (disp/UI-MIN-WINDOW-W) (fx- fb-w sx)))
+                          (nh (clamp-i h (disp/UI-MIN-WINDOW-H) (fx- bottom sy)))
+                          (rd (disp/os-display-set-geometry d sid sx sy nw nh)))
+                     (if (res/err-p rd) (res/Err (res/err-err rd))
+                       (res/Ok (make-uiwmstep (wm-set-sdf wm (del (uiwm-saved-geom wm) sid)
+                                                          (clear-drag-if (uiwm-drag wm) sid) (uiwm-focused-sid wm))
+                                              (res/ok-val rd) nil (WM-ACT-NONE)))))))))))))
+
+  ;; Remove all WM tracking for destroyed surface sid (saved maximize state, active drag, focus -> 0, suspended-sids).
+  (def os-wm-on-destroy ((wm UiWm) (sid i64)) -> UiWm
+    (let* ((dr2 (clear-drag-if (uiwm-drag wm) sid))
+           (foc (if (fx= (uiwm-focused-sid wm) sid) 0 (uiwm-focused-sid wm)))
+           (wm1 (wm-set-sdf wm (del (uiwm-saved-geom wm) sid) dr2 foc)))
+      (wm-set-wa wm1 dr2 foc (uiwm-dock-h wm) (uiwm-viewport-suspended wm)
+                 (remove-id (uiwm-suspended-sids wm) sid nil))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. WM 2.0 snap-tiling and work-area reclamp / sub-minimum suspend-restore
+  ;; ---------------------------------------------------------------------------
+
+  ;; Compute authoritative snap-tile content rectangle [x, y, w, h] on V1's content-rectangle model
+  ;; (min_content_y = strip_h + title_h, work_h = fb_h - min_content_y - dock_h): standard wide viewports
+  ;; (fb_w >= 652 && work_h >= 128) tile LEFT/RIGHT/MAX; narrow viewports fall back to MAX when >= 320x120.
+  ;; Validates fb_w >= 0, fb_h >= 0, strip_h >= 0, title_h >= 0, and 0 <= dock_h <= fb_h before any subtraction.
+  (def os-wm-snap-rect ((fb-w i64) (fb-h i64) (strip-h i64) (title-h i64) (dock-h i64) (snap-mode i64))
+    -> (res/Result (vec i64) str)
+    (cond
+      ((or (fx< fb-w 0) (fx< fb-h 0) (fx< strip-h 0) (fx< title-h 0)
+           (fx< dock-h 0) (fx> dock-h fb-h)
+           (fx< snap-mode (WM-SNAP-LEFT)) (fx> snap-mode (WM-SNAP-MAX)))
+       (res/Err "ERR_ARG: invalid snap mode or dock height"))
+      ((or (fx> strip-h fb-h) (fx> title-h (fx- fb-h strip-h)))
+       (res/Err "ERR_ARG: viewport below 320x120 minimum for snap"))
+      (t
+       (let* ((min-y (fx+ strip-h title-h))
+              (avail-h (fx- fb-h min-y)))
+         (if (or (fx< fb-w (disp/UI-MIN-WINDOW-W))
+                 (fx< avail-h dock-h)
+                 (fx< (fx- avail-h dock-h) (disp/UI-MIN-WINDOW-H)))
+           (res/Err "ERR_ARG: viewport below 320x120 minimum for snap")
+           (let ((work-h (fx- avail-h dock-h))
+                 (half (fx/ fb-w 2)))
+             (cond
+               ((or (fx= snap-mode (WM-SNAP-MAX)) (fx< fb-w 652) (fx< work-h 128))
+                (res/Ok (vec 0 min-y fb-w work-h)))
+               ((fx= snap-mode (WM-SNAP-LEFT))
+                (res/Ok (vec 4 (fx+ min-y 4) (fx- half 6) (fx- work-h 8))))
+               (t
+                (res/Ok (vec (fx+ half 2) (fx+ min-y 4) (fx- fb-w (fx+ half 6)) (fx- work-h 8)))))))))))
+
+  ;; Snap-tile mapped, non-minimized layer-1 window sid into WM-SNAP-LEFT/RIGHT/MAX or restore on WM-SNAP-NONE.
+  (def os-wm-snap-tile ((wm UiWm) (d disp/UiDisplay) (sid i64) (snap-mode i64)) -> (res/Result UiWmStep str)
+    (cond
+      ((uiwm-viewport-suspended wm) (res/Err "ERR_STATE: viewport is suspended below 320x120 minimum"))
+      ((not (work-area-valid-p d (uiwm-dock-h wm))) (res/Err "ERR_ARG: work area below 320x120 minimum"))
+      (t
+       (let ((ws (get-window d sid)))
+         (if (res/err-p ws)
+           (res/Err (res/err-err ws))
+           (let* ((s (res/ok-val ws)) (saved (uiwm-saved-geom wm))
+                  (dr (uiwm-drag wm))
+                  (dr2 (if (and (not (null dr)) (fx= (uiwmdrag-surface-id dr) sid)) nil dr)))
+             (cond
+               ((not (fx= (disp/surface-layer s) (ui/LAYER-APP)))
+                (res/Err "ERR_ARG: snap target must be a layer-1 app window"))
+               ((or (not (disp/surface-mapped s)) (disp/surface-minimized s))
+                (res/Err "ERR_STATE: cannot snap hidden or minimized window"))
+               ((fx= snap-mode (WM-SNAP-NONE))
+                (if (not (has saved sid)) (res/Ok (make-uiwmstep wm d nil (WM-ACT-NONE)))
+                  (let* ((g (get saved sid))
+                         (rc (clamp-rect-to-work-area d (uiwm-dock-h wm) (vec-ref g 0) (vec-ref g 1)
+                                                      (vec-ref g 2) (vec-ref g 3)))
+                         (rd (wm-set-geom d sid rc)))
+                    (if (res/err-p rd) (res/Err (res/err-err rd))
+                      (res/Ok (make-uiwmstep (wm-set-sdf wm (del saved sid) dr2 (uiwm-focused-sid wm))
+                                             (res/ok-val rd) (list sid) (WM-ACT-RESTORE)))))))
+               (t
+                (let ((rr (os-wm-snap-rect (disp/uidisplay-screen-w d) (disp/uidisplay-screen-h d)
+                                           (disp/uidisplay-strip-h d) (disp/UI-TITLE-H) (uiwm-dock-h wm) snap-mode)))
+                  (if (res/err-p rr) (res/Err (res/err-err rr))
+                    (let* ((saved2 (if (has saved sid) saved
+                                     (put saved sid (vec (disp/surface-x s) (disp/surface-y s)
+                                                         (disp/surface-w s) (disp/surface-h s)))))
+                           (rd (wm-set-geom d sid (res/ok-val rr))))
+                      (if (res/err-p rd) (res/Err (res/err-err rd))
+                        (res/Ok (make-uiwmstep (wm-set-sdf wm saved2 dr2 (uiwm-focused-sid wm))
+                                               (res/ok-val rd) (list sid) (WM-ACT-SNAP)))))))))))))))
+
+  ;; Exposure- and target-checked snap-tile entry point for live user activation: verifies non-suspended
+  ;; viewport, live layer-1 window, topmost presented decoration hit with matching geom_ep, and tile exposure.
+  (def os-wm-snap-tile-checked ((wm UiWm) (d disp/UiDisplay) (sc disp/UiScene) (ex (map str i64))
+                                (sid i64) (snap-mode i64) (x i64) (y i64) (ev-us i64))
+    -> (res/Result UiWmStep str)
+    (let ((ws (get-window d sid)))
+      (cond
+        ((uiwm-viewport-suspended wm) (res/Err "ERR_STATE: viewport is suspended below 320x120 minimum"))
+        ((res/err-p ws) (res/Err (res/err-err ws)))
+        ((not (fx= (disp/surface-layer (res/ok-val ws)) (ui/LAYER-APP)))
+         (res/Err "ERR_ARG: snap target must be a layer-1 app window"))
+        ((not (presented-decor-ok-p sc (res/ok-val ws) x y))
+         (res/Err "ERR_STATE: snap target decoration is occluded, not hit or stale"))
+        ((not (disp/os-display-hit-stable sc ex x y ev-us))
+         (res/Err "ERR_STATE: snap target tile is not stable under exposure rule"))
+        (t (os-wm-snap-tile wm d sid snap-mode)))))
+
+  ;; Collect all layer-1 WINDOW surface ids (both mapped and minimized) from stack order ids.
+  (def- all-app-windows ((d disp/UiDisplay) (ids (list i64)) (acc (list i64))) -> (list i64)
+    (if (null ids)
+      (reverse acc)
+      (let ((s (get (disp/uidisplay-surfaces d) (car ids))))
+        (if (and (fx= (disp/surface-kind s) (ui/KIND-WINDOW))
+                 (fx= (disp/surface-layer s) (ui/LAYER-APP)))
+          (all-app-windows d (cdr ids) (cons (car ids) acc))
+          (all-app-windows d (cdr ids) acc)))))
+
+  ;; Suspend all mapped, non-minimized layer-1 windows when the viewport drops below 320x120.
+  (def- suspend-wins-loop ((d disp/UiDisplay) (ids (list i64)) (acc (list i64)))
+    -> (pair disp/UiDisplay (list i64))
+    (if (null ids)
+      (cons d (reverse acc))
+      (let ((rd (disp/os-display-set-minimized d (car ids) t)))
+        (if (res/ok-p rd)
+          (suspend-wins-loop (res/ok-val rd) (cdr ids) (cons (car ids) acc))
+          (suspend-wins-loop d (cdr ids) acc)))))
+
+  ;; Restore previously viewport-suspended windows that still exist on display d.
+  (def- restore-wins-loop ((d disp/UiDisplay) (ids (list i64))) -> disp/UiDisplay
+    (if (null ids)
+      d
+      (let ((rd (disp/os-display-set-minimized d (car ids) nil)))
+        (restore-wins-loop (if (res/ok-p rd) (res/ok-val rd) d) (cdr ids)))))
+
+  ;; Reclamp every saved pre-maximize/snap geometry entry into the updated work area.
+  (def- reclamp-saved-loop ((d disp/UiDisplay) (dock-h i64) (saved (map i64 (vec i64))) (ks (list i64)))
+    -> (map i64 (vec i64))
+    (if (null ks)
+      saved
+      (let* ((sid (car ks)) (g (get saved sid))
+             (rc (clamp-rect-to-work-area d dock-h (vec-ref g 0) (vec-ref g 1) (vec-ref g 2) (vec-ref g 3))))
+        (reclamp-saved-loop d dock-h (put saved sid rc) (cdr ks)))))
+
+  ;; Deterministically reclamp all layer-1 windows (mapped and minimized) into [0, fb_w] x [min_y, fb_h - dock_h].
+  ;; If a mapped window cannot be shrunk (e.g. reserved rect), atomically minimizes it and clears focus/grab;
+  ;; if a dragged window's geometry changes, cancels the active drag cleanly.
+  (def- reclamp-wins-loop ((wm UiWm) (d disp/UiDisplay) (dock-h i64) (ids (list i64))) -> (pair UiWm disp/UiDisplay)
+    (if (null ids) (cons wm d)
+      (let* ((sid (car ids)) (ss (disp/uidisplay-surfaces d)))
+        (if (not (has ss sid)) (reclamp-wins-loop wm d dock-h (cdr ids))
+          (let* ((s (get ss sid))
+                 (rc (clamp-rect-to-work-area d dock-h (disp/surface-x s) (disp/surface-y s)
+                                              (disp/surface-w s) (disp/surface-h s))))
+            (if (same-rect-p s rc) (reclamp-wins-loop wm d dock-h (cdr ids))
+              (let ((rd (wm-set-geom d sid rc)) (dr2 (clear-drag-if (uiwm-drag wm) sid)))
+                (cond
+                  ((res/ok-p rd)
+                   (reclamp-wins-loop (os-wm-with-drag wm dr2) (res/ok-val rd) dock-h (cdr ids)))
+                  ((and (disp/surface-mapped s) (not (disp/surface-minimized s)))
+                   (let* ((rm (disp/os-display-set-minimized d sid t))
+                          (foc2 (if (fx= (uiwm-focused-sid wm) sid) 0 (uiwm-focused-sid wm)))
+                          (wm2 (wm-set-df wm dr2 foc2)))
+                     (reclamp-wins-loop wm2 (if (res/ok-p rm) (res/ok-val rm) d) dock-h (cdr ids))))
+                  (t (reclamp-wins-loop wm d dock-h (cdr ids)))))))))))
+
+  ;; Handle work-area change (fb_w, fb_h, new_dock_h): validates fb_w >= 0, fb_h >= 0, 0 <= new_dock_h <= fb_h
+  ;; before any subtraction; reclamps all layer-1 windows (mapped + minimized) and saved-geom when >= 320x120;
+  ;; when sub-minimum, bumps ptr_fence_gen ONLY (never session_fence_gen), clears focus, and suspends windows.
+  (def os-wm-work-area-change ((wm UiWm) (d disp/UiDisplay) (new-dock-h i64)) -> (res/Result UiWmStep str)
+    (let ((fb-w (disp/uidisplay-screen-w d)) (fb-h (disp/uidisplay-screen-h d)))
+      (cond
+        ((or (fx< fb-w 0) (fx< fb-h 0) (fx< new-dock-h 0) (fx> new-dock-h fb-h))
+         (res/Err "ERR_ARG: invalid framebuffer or dock_h"))
+        ((not (work-area-valid-p d new-dock-h))
+         (let* ((wm1 (os-wm-bump-ptr-fence wm))
+                (sr (suspend-wins-loop d (live-windows d (disp/os-display-stack-order d) nil) nil))
+                (ssids (if (uiwm-viewport-suspended wm1) (append (uiwm-suspended-sids wm1) (cdr sr)) (cdr sr))))
+           (res/Ok (make-uiwmstep (wm-set-wa wm1 nil 0 new-dock-h t ssids) (car sr) nil (WM-ACT-MINIMIZE)))))
+        (t
+         (let* ((d1 (if (uiwm-viewport-suspended wm) (restore-wins-loop d (uiwm-suspended-sids wm)) d))
+                (rr (reclamp-wins-loop wm d1 new-dock-h (all-app-windows d1 (disp/os-display-stack-order d1) nil)))
+                (wm1 (car rr)) (d2 (cdr rr))
+                (saved2 (reclamp-saved-loop d2 new-dock-h (uiwm-saved-geom wm1) (map-keys (uiwm-saved-geom wm1))))
+                (wm1s (wm-set-sdf wm1 saved2 (uiwm-drag wm1) (uiwm-focused-sid wm1)))
+                (wm2 (wm-set-wa wm1s (uiwm-drag wm1s) (uiwm-focused-sid wm1s) new-dock-h nil nil)))
+           (res/Ok (make-uiwmstep wm2 d2 nil (if (uiwm-viewport-suspended wm) (WM-ACT-RESTORE) (WM-ACT-NONE)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. Split ptr/session fences, post-normalization ingress table and ordered dispatch
+  ;; ---------------------------------------------------------------------------
+
+  ;; Bump input-only ptr_fence_gen, advance ptr_fence_retired_seq, cancel active grabs and clear live ingress
+  ;; contacts (freeing all 16 ingress slots while keeping queued stamps retired); never modifies session_fence_gen.
+  (def os-wm-bump-ptr-fence ((wm UiWm)) -> UiWm
+    (let ((ret (max-i (uiwm-ptr-fence-retired-seq wm) (fx- (uiwm-next-press-seq wm) 1))))
+      (wm-with-v2 wm nil (uiwm-focused-sid wm) (uiwm-dock-h wm) (fx+ (uiwm-ptr-fence-gen wm) 1) ret
+                  (uiwm-session-fence-gen wm) (uiwm-viewport-suspended wm) (uiwm-suspended-sids wm)
+                  (uiwm-next-press-seq wm) (map) (uiwm-overflow-drops wm)
+                  (uiwm-retired-contacts wm) (uiwm-retired-ptrs wm))))
+
+  ;; Bump V1 session_fence_gen (LOCKING/LOCKED/SAK/QUARANTINE/reboot) and ALSO bump ptr_fence_gen.
+  (def os-wm-bump-session-fence ((wm UiWm)) -> UiWm
+    (let ((w (os-wm-bump-ptr-fence wm)))
+      (wm-with-v2 w nil (uiwm-focused-sid w) (uiwm-dock-h w) (uiwm-ptr-fence-gen w) (uiwm-ptr-fence-retired-seq w)
+                  (fx+ (uiwm-session-fence-gen w) 1) (uiwm-viewport-suspended w) (uiwm-suspended-sids w)
+                  (uiwm-next-press-seq w) (uiwm-ingress-contacts w) (uiwm-overflow-drops w)
+                  (uiwm-retired-contacts w) (uiwm-retired-ptrs w))))
+
+  ;; Contact map key "pid:btn".
+  (def- contact-key ((pid i64) (btn i64)) -> str (cat (str pid) ":" (str btn)))
+  ;; Retired-contact map key "pid:btn:seq".
+  (def- retired-key ((pid i64) (btn i64) (seq i64)) -> str (cat (str pid) ":" (str btn) ":" (str seq)))
+
+  ;; True when contact (pid, btn, seq) has been retired by ptr_fence_retired_seq, dispatch UP or pointer cancel.
+  (def os-wm-contact-retired-p ((wm UiWm) (pid i64) (btn i64) (seq i64)) -> bool
+    (or (fx<= seq (uiwm-ptr-fence-retired-seq wm))
+        (has (uiwm-retired-contacts wm) (retired-key pid btn seq))
+        (and (has (uiwm-retired-ptrs wm) pid) (fx<= seq (get (uiwm-retired-ptrs wm) pid)))))
+
+  ;; Snapshot up to 5 currently held (btn, press_seq) pairs for pointer pid across buttons 0..4.
+  (def- snapshot-held-loop ((contacts (map str i64)) (pid i64) (btn i64) (acc (list UiWmHeldSeq))) -> (list UiWmHeldSeq)
+    (if (fx> btn 4) (reverse acc)
+      (let ((k (contact-key pid btn)))
+        (snapshot-held-loop contacts pid (fx+ btn 1)
+                            (if (has contacts k) (cons (make-uiwmheldseq btn (get contacts k)) acc) acc)))))
+
+  ;; Remove all button entries 0..4 for pointer pid from the ingress contact table.
+  (def- drop-ptr-contacts-loop ((contacts (map str i64)) (pid i64) (btn i64)) -> (map str i64)
+    (if (fx> btn 4) contacts (drop-ptr-contacts-loop (del contacts (contact-key pid btn)) pid (fx+ btn 1))))
+
+  ;; Post-normalization ingress contact stamping (V2 Section 2.2.1): maintains per-(pid, btn) live-contact
+  ;; table (<= 16 contacts; mouse uses raw-btn 0..4, touch/pen uses contact_btn = 0), emits synthetic retire on
+  ;; duplicate DOWN, drops 17th contact incrementing overflow_drops, snapshots held_seqs on MOVE ignoring
+  ;; raw-btn, and NEVER retires contacts for dispatch (retirement occurs strictly in order at dispatch).
+  (def os-wm-ingress-stamp ((wm UiWm) (kind i64) (pid i64) (ptr-type i64) (raw-btn i64)
+                            (x i64) (y i64) (ev-us i64)) -> UiWmIngressOut
+    (if (or (fx< pid 1) (fx> pid 4503599627370495) (fx< ptr-type 0) (fx> ptr-type 2))
+      (make-uiwmingressout wm nil t)
+      (let* ((cbtn (if (fx= ptr-type (WM-PTR-MOUSE)) raw-btn 0))
+             (contacts (uiwm-ingress-contacts wm))
+             (ck (contact-key pid cbtn))
+             (nseq (uiwm-next-press-seq wm)))
+        (cond
+          ((fx= kind (WM-EV-DOWN))
+           (cond
+             ((or (fx< cbtn 0) (fx> cbtn 4)) (make-uiwmingressout wm nil t))
+             ((has contacts ck)
+              (let* ((old-seq (get contacts ck))
+                     (wm2 (wm-set-ic wm (fx+ nseq 1) (put contacts ck nseq) (uiwm-overflow-drops wm)))
+                     (ev-ret (make-uiwmstampedev (WM-EV-UP) pid ptr-type cbtn old-seq nil nil x y ev-us))
+                     (ev-dn (make-uiwmstampedev (WM-EV-DOWN) pid ptr-type cbtn nseq nil nil x y ev-us)))
+                (make-uiwmingressout wm2 (list ev-ret ev-dn) nil)))
+             ((fx>= (map-len contacts) (WM-MAX-CONTACTS))
+              (make-uiwmingressout (wm-set-ic wm nseq contacts (fx+ (uiwm-overflow-drops wm) 1)) nil t))
+             (t
+              (let ((wm2 (wm-set-ic wm (fx+ nseq 1) (put contacts ck nseq) (uiwm-overflow-drops wm)))
+                    (ev-dn (make-uiwmstampedev (WM-EV-DOWN) pid ptr-type cbtn nseq nil nil x y ev-us)))
+                (make-uiwmingressout wm2 (list ev-dn) nil)))))
+          ((fx= kind (WM-EV-UP))
+           (if (not (has contacts ck)) (make-uiwmingressout wm nil t)
+             (let ((wm2 (wm-set-ic wm nseq (del contacts ck) (uiwm-overflow-drops wm)))
+                   (ev-up (make-uiwmstampedev (WM-EV-UP) pid ptr-type cbtn (get contacts ck) nil nil x y ev-us)))
+               (make-uiwmingressout wm2 (list ev-up) nil))))
+          ((fx= kind (WM-EV-MOVE))
+           (let ((held (snapshot-held-loop contacts pid 0 nil)))
+             (make-uiwmingressout wm
+               (list (make-uiwmstampedev (WM-EV-MOVE) pid ptr-type -1 0 held nil x y ev-us)) nil)))
+          ((or (fx= kind (WM-EV-CANCEL)) (fx= kind (WM-EV-RETIRE)))
+           (let ((wm2 (wm-set-ic wm nseq (drop-ptr-contacts-loop contacts pid 0) (uiwm-overflow-drops wm))))
+             (make-uiwmingressout wm2
+               (list (make-uiwmstampedev kind pid ptr-type -1 (fx- nseq 1) nil t x y ev-us)) nil)))
+          (t (make-uiwmingressout wm nil t))))))
+
+  ;; Prune retired-contacts entries whose press_seq is strictly below min-live-seq after queue drain.
+  (def- prune-retired-loop ((rc (map str i64)) (ks (list str)) (min-seq i64)) -> (map str i64)
+    (if (null ks) rc
+      (let ((k (car ks)))
+        (prune-retired-loop (if (fx< (get rc k) min-seq) (del rc k) rc) (cdr ks) min-seq))))
+
+  ;; Prune retired-ptrs entries whose cutoff press_seq is strictly below min-live-seq after queue drain.
+  (def- prune-retired-ptrs-loop ((rp (map i64 i64)) (ks (list i64)) (min-seq i64)) -> (map i64 i64)
+    (if (null ks) rp
+      (let ((k (car ks)))
+        (prune-retired-ptrs-loop (if (fx< (get rp k) min-seq) (del rp k) rp) (cdr ks) min-seq))))
+
+  ;; Advance dispatch retirement pruning once the input queue has drained past min-live-seq.
+  (def os-wm-dispatch-drain ((wm UiWm) (min-live-seq i64)) -> UiWm
+    (let* ((rc (uiwm-retired-contacts wm)) (rp (uiwm-retired-ptrs wm)))
+      (wm-set-ret wm (uiwm-drag wm) (prune-retired-loop rc (map-keys rc) min-live-seq)
+                  (prune-retired-ptrs-loop rp (map-keys rp) min-live-seq))))
+
+  ;; True when (btn, press-seq) is present in held-seqs.
+  (def- held-contains-p ((hs (list UiWmHeldSeq)) (btn i64) (seq i64)) -> bool
+    (and (not (null hs))
+         (or (and (fx= (uiwmheldseq-btn (car hs)) btn) (fx= (uiwmheldseq-press-seq (car hs)) seq))
+             (held-contains-p (cdr hs) btn seq))))
+
+  ;; Dispatch a stamped DOWN event: drops retired contacts, else starts a grab bound to (press_seq, pid, btn,
+  ;; target_sid, target_gen, display_epoch, ptr_fence_gen).
+  (def- dispatch-down ((wm UiWm) (d disp/UiDisplay) (sc disp/UiScene) (ex (map str i64)) (ev UiWmStampedEv)
+                       (sid i64) (mode i64) (display-ep i64)) -> (res/Result UiWmStep str)
+    (let ((pid (uiwmstampedev-pointer-id ev)) (btn (uiwmstampedev-contact-btn ev))
+          (seq (uiwmstampedev-press-seq ev)))
+      (cond
+        ((or (fx<= seq 0) (os-wm-contact-retired-p wm pid btn seq))
+         (res/Ok (make-uiwmstep wm d nil (WM-ACT-NONE))))
+        ((or (fx<= sid 0) (not (null (uiwm-drag wm))))
+         (res/Ok (make-uiwmstep wm d nil (WM-ACT-NONE))))
+        (t (let ((rb (os-wm-drag-begin wm d sc ex sid mode pid
+                                       (uiwmstampedev-x ev) (uiwmstampedev-y ev) (uiwmstampedev-ev-us ev))))
+             (if (res/err-p rb)
+               (res/Err (res/err-err rb))
+               (let* ((st (res/ok-val rb)) (wm1 (uiwmstep-wm st)) (d1 (uiwmstep-display st))
+                      (dr0 (uiwm-drag wm1))
+                      (s1 (get (disp/uidisplay-surfaces d1) sid))
+                      (dr1 (if (null dr0) nil
+                             (drag-rebind dr0 btn seq (disp/surface-geom-ep s1) display-ep (uiwm-ptr-fence-gen wm1)))))
+                 (res/Ok (make-uiwmstep (os-wm-with-drag wm1 dr1) d1 (uiwmstep-exempt st) (WM-ACT-DRAG))))))))))
+
+  ;; Dispatch a stamped MOVE event: clears any dead/stale grab (retired, fence/epoch/target-gen mismatch or
+  ;; destroyed surface) so future drags never wedge, and verifies live (btn, press_seq) in held_seqs.
+  (def- dispatch-move ((wm UiWm) (d disp/UiDisplay) (ev UiWmStampedEv) (display-ep i64))
+    -> (res/Result UiWmStep str)
+    (let ((dr (uiwm-drag wm)) (pid (uiwmstampedev-pointer-id ev)))
+      (cond
+        ((null dr) (res/Ok (make-uiwmstep wm d nil (WM-ACT-NONE))))
+        ((or (os-wm-contact-retired-p wm (uiwmdrag-pointer-id dr) (uiwmdrag-button-id dr) (uiwmdrag-press-seq dr))
+             (not (fx= (uiwmdrag-display-epoch dr) display-ep))
+             (not (fx= (uiwmdrag-ptr-fence-gen dr) (uiwm-ptr-fence-gen wm)))
+             (not (has (disp/uidisplay-surfaces d) (uiwmdrag-surface-id dr)))
+             (not (fx= (disp/surface-geom-ep (get (disp/uidisplay-surfaces d) (uiwmdrag-surface-id dr)))
+                       (uiwmdrag-target-gen dr))))
+         (res/Ok (make-uiwmstep (os-wm-drag-end wm) d nil (WM-ACT-NONE))))
+        ((or (not (fx= (uiwmdrag-pointer-id dr) pid))
+             (not (held-contains-p (uiwmstampedev-held-seqs ev) (uiwmdrag-button-id dr) (uiwmdrag-press-seq dr))))
+         (res/Ok (make-uiwmstep wm d nil (WM-ACT-NONE))))
+        (t
+         (let ((rm (os-wm-drag-move wm d pid (uiwmstampedev-x ev) (uiwmstampedev-y ev))))
+           (if (res/err-p rm)
+             (res/Err (res/err-err rm))
+             (let* ((st (res/ok-val rm)) (wm1 (uiwmstep-wm st)) (d1 (uiwmstep-display st))
+                    (sid (uiwmdrag-surface-id dr))
+                    (new-gen (disp/surface-geom-ep (get (disp/uidisplay-surfaces d1) sid)))
+                    (dr1 (drag-rebind dr (uiwmdrag-button-id dr) (uiwmdrag-press-seq dr)
+                                      new-gen display-ep (uiwmdrag-ptr-fence-gen dr))))
+               (res/Ok (make-uiwmstep (os-wm-with-drag wm1 dr1) d1 (uiwmstep-exempt st) (WM-ACT-DRAG))))))))))
+
+  ;; Ordered dispatch of one ingress-stamped pointer event (V2 Section 2.2.1): enforces fence/secure flags,
+  ;; routes DOWN/MOVE against held_seqs and retired tables, and retires contacts strictly at dispatch on UP or
+  ;; pointer-wide CANCEL/RETIRE.
+  (def os-wm-dispatch-event ((wm UiWm) (d disp/UiDisplay) (sc disp/UiScene) (ex (map str i64)) (ev UiWmStampedEv)
+                             (sid i64) (mode i64) (display-ep i64)
+                             (secure-mode bool) (locked bool) (quarantined bool)) -> (res/Result UiWmStep str)
+    (let ((k (uiwmstampedev-kind ev)) (pid (uiwmstampedev-pointer-id ev)))
+      (cond
+        ((or (uiwmstampedev-retired-all ev) (fx= k (WM-EV-CANCEL)) (fx= k (WM-EV-RETIRE)))
+         (let* ((dr (uiwm-drag wm))
+                (dr2 (if (or (and (not (null dr)) (fx= (uiwmdrag-pointer-id dr) pid))
+                             secure-mode locked quarantined) nil dr))
+                (prev (map-get-or (uiwm-retired-ptrs wm) pid 0))
+                (rp2 (put (uiwm-retired-ptrs wm) pid (max-i prev (uiwmstampedev-press-seq ev)))))
+           (res/Ok (make-uiwmstep (wm-set-ret wm dr2 (uiwm-retired-contacts wm) rp2) d nil (WM-ACT-NONE)))))
+        ((fx= k (WM-EV-UP))
+         (let* ((btn (uiwmstampedev-contact-btn ev)) (seq (uiwmstampedev-press-seq ev))
+                (dr (uiwm-drag wm))
+                (match-dr (and (not (null dr)) (fx= (uiwmdrag-pointer-id dr) pid)
+                               (fx= (uiwmdrag-button-id dr) btn) (fx= (uiwmdrag-press-seq dr) seq)))
+                (dr2 (if (or match-dr secure-mode locked quarantined) nil dr))
+                (rc2 (if (fx> seq 0) (put (uiwm-retired-contacts wm) (retired-key pid btn seq) seq)
+                       (uiwm-retired-contacts wm))))
+           (res/Ok (make-uiwmstep (wm-set-ret wm dr2 rc2 (uiwm-retired-ptrs wm)) d nil (WM-ACT-NONE)))))
+        ((or secure-mode locked quarantined)
+         (res/Ok (make-uiwmstep (os-wm-drag-end wm) d nil (WM-ACT-NONE))))
+        ((fx= k (WM-EV-DOWN)) (dispatch-down wm d sc ex ev sid mode display-ep))
+        ((fx= k (WM-EV-MOVE)) (dispatch-move wm d ev display-ep))
+        (t (res/Ok (make-uiwmstep wm d nil (WM-ACT-NONE))))))))

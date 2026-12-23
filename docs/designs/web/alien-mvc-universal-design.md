@@ -30,7 +30,7 @@ The seam is the compile-time application architecture, never a lowest-common-den
 
 - **Zero `src/` and crypto edits**: crypto stays in `crypto`, `web.{mw,auth}`, `webauth`, `acr_tls*`; non-secret fingerprints and body hashes use built-in `sha256` (`docs/api-reference.md`; as in `lib/web/aml.aln:44`).
 - **Zero breaking changes**: the 18 `lib/mvc/*.aln` modules, `AM_PROFILE_{LEGACY,WAVE3,UI}_V1`, `ext/touch/web/` size gates (`<= 24 KiB` gz-6 and gz-9 in `tests/web/slice_w_host_test.aln`; `<= 24.5 KiB` JS gz-9 and `<= 85 KiB` cold shell in `examples/alienpic/build_web.aln`), `lib/browser/paint.aln`, `lib/os*.aln`, `examples/alienpic/alienpic.aln`, `examples/alienpic/playground/*` stay untouched.
-- **Integer ceiling `SYNC-MAX-SEQ = 4503599627370495` (`2^52 - 1`)**: every synced seq, db generation, `pk`, `actor-id`, and `ParamI64` is in `[0, 4503599627370495]` (`seq`/`db-gen`: `[1, 4503599627370495]`); fits AlienOS `os_sys/os-ctr-max` (`2^52 - 1`), JS `Number.MAX_SAFE_INTEGER` (`2^53 - 1`), `I_MOB` (`2^58 - 1`), Web `i64`.
+- **Integer ceiling `SYNC-MAX-SEQ = 4503599627370495` (`2^52 - 1`)**: every synced seq, db generation, `pk`, `actor-id`, and `ParamI64` is in `[0, 4503599627370495]` (`seq`/`db-gen`: `[1, 4503599627370495]`); fits AlienOS `os.sys/os-ctr-max` (`2^52 - 1`), JS `Number.MAX_SAFE_INTEGER` (`2^53 - 1`), `I_MOB` (`2^58 - 1`), Web `i64`.
 - **Wave R0 and purity**: each new `lib/mvc/*.aln` module `<= 2,000` LOC, functions `<= 150` LOC, `--strict-types`, zero `!dyn`, zero global mutable state, tail-recursive hot loops.
 - **Non-goals**: replacing `SafeHtmlBuilder` pages with fixed-frame Q4 canvas rendering; an implicit `defview -> AML` compiler or MVC WebSocket server rewrite in this phase (WS serving remains staged per `docs/designs/web/alien-mvc-design.md` Phase 4); modifying `examples/alienpic/alienpic.aln`, `examples/alienpic/assets/*`, `examples/alienpic/playground/*`.
 - **Non-goal**: X11/Wayland/AppKit link dependencies in CI; `touch.desktop_host` is a pure `--caps none --strict-types` pluggable-callback host plus headless RGBA/PPM fixture, not a windowed backend.
@@ -211,22 +211,22 @@ Bridges `touch.ui/VNode` onto **unmodified `lib/browser/paint.aln`** with frozen
 
 ### 2.4 AlienOS Capability-Isolated MVC Adapter (`lib/mvc/os.aln`)
 
-Over unmodified `os` + `os_ref` + `os_ref_life`:
+Over unmodified `os` + `os.ref` + `os.ref_life`:
 
 1. **Disjoint `os-run`**: `app` and `compositor` NEVER share a launch map.
    - `os-mvc-run-app` launches ONLY role `"app"` (`/app` `DirCap` `rights = 3`, send-only `o2` `TxCap` `dst = "compositor"`, `ClockCap`, `ConsoleCap`); `(os-switch-role "compositor")` fails with `ERR_ARG: unknown role` (`lib/os.aln:496`). Returns `RunOut` (`runout-kst` = `kst1`).
    - `os-mvc-run-compositor` runs a **separate `os-run`** on `kst1` with ONLY role `"compositor"` (`o2` recv-only `RxCap`, `ConsoleCap`, ZERO VFS caps): `os-recv` -> `os-read-frame` -> `os-release-frame` -> payload via `RunOut`; the trusted host runs `mvc-display-decode-frame` -> `compositor-validate-display-list` -> `compositor-paint-rgba`, yielding `(ValidatedFrame, Canvas, RunOut)`.
-   - Disclosures: `os-recv` returns only `FrameCap`; `(owner-dom = "app", owner-gen)` (with `frame-seq` as `nav-token`) rests on **manifest channel exclusivity** (ONLY `app` holds `S` on `o2`), not sender attestation. `os-run` fuel counts Tier-1 requests, so `os_ref` enforces **authority, capability attenuation, VFS confinement, and linear IPC ownership**; preemption needs Layer-1 MMU domains or Wasm Web Workers (`docs/designs/web/alien-browser-design.md` Section 1.2).
-   - Between turns `os-mvc-step` calls `os_ref_life/ref-drain` (`lib/os_ref_life.aln:167-168`) to clear the 64-entry `effects` queue; each `os-run` starts a fresh 1,024-entry SDK run log.
+   - Disclosures: `os-recv` returns only `FrameCap`; `(owner-dom = "app", owner-gen)` (with `frame-seq` as `nav-token`) rests on **manifest channel exclusivity** (ONLY `app` holds `S` on `o2`), not sender attestation. `os-run` fuel counts Tier-1 requests, so `os.ref` enforces **authority, capability attenuation, VFS confinement, and linear IPC ownership**; preemption needs Layer-1 MMU domains or Wasm Web Workers (`docs/designs/web/alien-browser-design.md` Section 1.2).
+   - Between turns `os-mvc-step` calls `os.ref_life/ref-drain` (`lib/os/ref_life.aln:167-168`) to clear the 64-entry `effects` queue; each `os-run` starts a fresh 1,024-entry SDK run log.
 2. **Two-phase turn (`os-mvc-step`)**: `compositor` holds ONLY `(committed-frame-seq, ValidatedFrame)`. A click `(x-px, y-px)` -> `paint/compositor-hit-test(committed-frame, x-px * 16, y-px * 16)` -> **`(committed-frame-seq, hit-idx)`** (`hitentry-target-idx`) as launch args to the next `os-mvc-run-app`.
    - `app` loads its persisted `(last-frame-seq, hit-bindings)` from `/app/`, requires **`click-frame-seq == last-frame-seq` AND `0 <= hit-idx < len(hit-bindings)`** (never trusting `max-hit-idx`), resolves `(vnode-key, ev-kind, handler-id)`, saves state plus `(frame-seq', hit-bindings')` atomically via `FileCap` CAS, and sends the new frame via `os-send-move`.
    - If the CAS write succeeds but `os-send-move` or compositor decode/validate/paint fails, the host keeps the previous committed frame on screen and sets `needs-repaint = t`; the next turn re-renders from `/app/` state.
-3. **`os-mvc-manifest` (verified against `lib/os_sys.aln:30-45`)**: rights `R=1`, `W=2`, `X=4`, `S=8`, `V=16`, `G=32`, `K=64` (Revoke), `I=128` (no `C` bit; `create-at` requires `W`).
+3. **`os-mvc-manifest` (verified against `lib/os/sys.aln:30-45`)**: rights `R=1`, `W=2`, `X=4`, `S=8`, `V=16`, `G=32`, `K=64` (Revoke), `I=128` (no `C` bit; `create-at` requires `W`).
    - Domains (`<= 64`): `kernel` (`microkernel`), `init` (`supervisor`, sup=`kernel`), `app` (`untrusted`, sup=`init`), `compositor` (`service`, sup=`init`). Objects (`<= 64`): `o1` (`vfs`), `o2` (`ipc-chan`, `allowed_dst = ["compositor"]`), `o3` (`clock`), `o4` (`sysinfo`).
    - Top level: `immutable_prefixes = ["/etc"]`, `quota_file = 65536`, `quota_total = 4194304`, `max_files = 256`.
    - Caps: `app` on `o1` `prefix = "/app"`, **`rights = 3` (`R|W`, ZERO `G`, ZERO `K`)** (only the isolation-proof fixture grants `rights = 35` `R|W|G`, to test `os-attenuate-ro`); `app` on `o2` `rights = 8` (`S`), grant `dst = "compositor"`; `compositor` on `o2` `rights = 16` (`V`), no `o1`.
 4. **Persistence**: `os-mvc-save-state` validates filename `[a-z0-9._-]{1,48}` and **whole snapshot `<= 65,536 B`**, opens/creates `FileCap` via `DirCap`, `os-write(file-cap, bytes)` returns the CAS-updated `FileCap` (`lib/os.aln:320`), surfacing `ERR_CAS`, `ERR_QUOTA`, `ERR_RIGHTS`, `ERR_PATH`, `ERR_RO`.
-   - `os-mvc-submit-frame` handles `ERR_SIZE`, `ERR_DST`, `ERR_LIMIT` and calls `os-release-frame` on send failure. Reference `os_vfs` lives in kernel state; host disk persistence uses `os_host/os-host-run` or `mvc.desktop`.
+   - `os-mvc-submit-frame` handles `ERR_SIZE`, `ERR_DST`, `ERR_LIMIT` and calls `os-release-frame` on send failure. Reference `os.vfs` lives in kernel state; host disk persistence uses `os.host/os-host-run` or `mvc.desktop`.
 
 ### 2.5 Native Desktop Adapter (`lib/mvc/desktop.aln` & `lib/touch/desktop_host.aln`)
 

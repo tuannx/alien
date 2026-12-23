@@ -4,7 +4,7 @@
   and hit-test / paint-order agreement theorems for the AlienOS Desktop Shell Section 5
   compositor kernel.
   Proved directly over the mechanically extracted kernel OsUiCompositorExtracted (generated
-  from lib/os_ui_comp_sm.aln by build/alien-lean).
+  from lib/os/ui_comp_sm.aln by build/alien-lean).
   Init-only Lean 4, zero sorry, zero axiom, zero native_decide, 100% #print axioms audited.
 -/
 

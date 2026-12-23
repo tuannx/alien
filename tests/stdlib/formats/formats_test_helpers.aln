@@ -1,0 +1,137 @@
+;;; Byte-exact fixture builders and Result checks shared by the format suites.
+
+(module formats_test_helpers
+  (export rep rep-strbuf rep-list pack-u32s ok-or-raise ok-or-fail swap-json-quotes hex-bytes
+          nullable-field wrap-struct-field wrap-struct-array arrow-eos raw-record-batch frame-body
+          pdf-object pdf-stream pdf-offset pdf-number-objects pdf-object-offsets pdf-classic-doc join-indexed count-true)
+  (import data.arrow_ipc_meta :as m)
+  (import data.flatbuffers :as fb)
+  (import result :as r)
+
+  ;; Repeat a byte string with linear total copying and logarithmic stack depth.
+  (def rep ((s str) (n i64)) -> str
+    (cond ((fx<= n 0) "") ((fx= n 1) s)
+          (t (let ((h (rep s (fxshr n 1)))) (if (fx= (fxand n 1) 0) (cat h h) (cat h h s))))))
+
+  ;; Append copies to an existing affine builder, preserving the caller's capacity and prefix.
+  (def rep-strbuf ((s str) (n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (rep-strbuf s (fx- n 1) (strbuf-push-str! sb s))))
+
+  ;; Prepend identical values without rebuilding the existing tail.
+  (def (rep-list a) ((x a) (n i64) (tail (list a))) -> (list a)
+    (if (fx<= n 0) tail (rep-list x (fx- n 1) (cons x tail))))
+
+  ;; Pack explicit little-endian offsets, including the malformed values in existing fixtures.
+  (def pack-u32s ((xs (list i64)) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb) (pack-u32s (cdr xs) (strbuf-push-u32! sb (car xs)))))
+
+  ;; Unwrap a fixture builder's result without masking its diagnostic.
+  (def (ok-or-raise a) ((res (r/Result a str))) -> a
+    (match res ((r/Ok x) x) ((r/Err e) (error e))))
+
+  ;; Unwrap a fixture builder's result using the case's explicit failure label.
+  (def (ok-or-fail a b) ((res (r/Result a b)) (label str)) -> a
+    (match res ((r/Ok x) x) (_ (error label))))
+
+  ;; Use single quotes in embedded JSON test vectors without changing any other byte.
+  (def swap-json-quotes ((s str)) -> str
+    (strbuf-to-str (swap-json-quotes-into s 0 (len s) (strbuf-new (len s)))))
+
+  ;; Copy the fixture into an affine builder, mapping ASCII apostrophes to double quotes.
+  (def- swap-json-quotes-into ((s str) (i i64) (n i64) (out !strbuf)) -> !strbuf
+    (if (fx>= i n) out
+      (let ((b (byte s i)))
+        (swap-json-quotes-into s (fx+ i 1) n (strbuf-push-byte! out (if (fx= b 39) 34 b))))))
+
+  ;; Decode ASCII source spellings for fixture bytes that the Alien reader cannot escape.
+  (def hex-bytes ((hex str)) -> str
+    (if (fx= (fxand (len hex) 1) 0)
+      (hex-into hex 0 (strbuf-new (fxshr (len hex) 1)))
+      (error "odd-length hex fixture")))
+
+  ;; Reject typos in the fixture rather than silently changing the expected bytes.
+  (def- hex-nibble ((b i64)) -> i64
+    (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+          ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+          (t (error "expected lowercase hex fixture digit"))))
+
+  ;; Decode pairs of known hexadecimal digits into an affine byte buffer.
+  (def- hex-into ((hex str) (i i64) (out !strbuf)) -> str
+    (if (fx>= i (len hex)) (strbuf-to-str out)
+      (let ((hi (hex-nibble (byte hex i))) (lo (hex-nibble (byte hex (fx+ i 1)))))
+        (hex-into hex (fx+ i 2) (strbuf-push-byte! out (fxor (fxshl hi 4) lo))))))
+
+  ;; Construct the nullable field shape shared by the Arrow stream fixtures.
+  (def nullable-field ((name str) (ty m/DType) (kids (list m/Field))) -> m/Field
+    (m/make-field name t ty nil (apply vec kids) nil))
+
+  ;; Wrap a leaf under the requested number of one-child Arrow Struct fields.
+  (def wrap-struct-field ((f m/Field) (n i64)) -> m/Field
+    (if (fx<= n 0) f (wrap-struct-field (m/make-field "s" t (m/TStruct) nil (vec f) nil) (fx- n 1))))
+
+  ;; Mirror the fixture's nested Struct field shape in its array tree.
+  (def wrap-struct-array ((a m/Array) (rows i64) (n i64)) -> m/Array
+    (if (fx<= n 0) a
+      (wrap-struct-array (m/make-array (m/TStruct) rows 0 (m/empty-buf) (m/empty-buf) (m/empty-buf) (vec a) nil) rows (fx- n 1))))
+
+  ;; Pack exact integer pairs without narrowing values used in parser boundary tests.
+  (def- raw-pairs ((xs (list (pair int int))) (acc (list str))) -> str
+    (if (null xs) (bytes-concat (reverse acc))
+      (raw-pairs (cdr xs) (cons (cat (bytes-u64 (car (car xs))) (bytes-u64 (cdr (car xs)))) acc))))
+
+  ;; Build a test RecordBatch directly so existing invalid counts reach the reader.
+  (def raw-record-batch ((rows int) (nodes (list (pair int int))) (bufs (list (pair int int))) (codec i64)) -> fb/Fb
+    (fb/table-obj (append (list (fb/i64-slot 0 rows) (fb/ref-slot 1 (fb/vec-raw 16 8 (len nodes) (raw-pairs nodes nil)))
+                               (fb/ref-slot 2 (fb/vec-raw 16 8 (len bufs) (raw-pairs bufs nil))))
+                         (if (fx< codec 0) nil (list (fb/ref-slot 3 (fb/table-obj (list (fb/u8-slot 0 codec)))))))))
+
+  ;; Encapsulate a message without imposing padding or changing its declared body length.
+  (def frame-body ((msg fb/Fb) (body str)) -> str
+    (match (fb/finish msg) ((r/Ok b) (cat (bytes-u32 4294967295) (bytes-u32 (len b)) b body)) (_ "")))
+
+  ;; An IPC continuation marker with zero metadata length ends a stream.
+  (def arrow-eos () -> str (cat (bytes-u32 4294967295) (bytes-u32 0)))
+
+  ;; Serialize one of the raw PDF fixture's numbered objects.
+  (def pdf-object ((num i64) (body str)) -> str
+    (cat (str num) " 0 obj\n" body "\nendobj\n"))
+
+  ;; Keep the stream dictionary and payload byte-exact for the reader cases.
+  (def pdf-stream ((entries str) (data str)) -> str
+    (cat "<< " entries " /Length " (str (len data)) " >>\nstream\n" data "\nendstream"))
+
+  ;; Format a classic PDF xref offset as ten digits.
+  (def pdf-offset ((v i64)) -> str (sub (str (fx+ v 10000000000)) 1 11))
+
+  ;; Number consecutive object bodies and return them in file order.
+  (def pdf-number-objects ((bs (list str)) (k i64) (acc (list str))) -> (list str)
+    (if (null bs) (reverse acc)
+      (pdf-number-objects (cdr bs) (fx+ k 1) (cons (pdf-object k (car bs)) acc))))
+
+  ;; Find each object offset from the already encoded object lengths.
+  (def pdf-object-offsets ((objs (list str)) (pos i64) (acc (list i64))) -> (list i64)
+    (if (null objs) (reverse acc)
+      (pdf-object-offsets (cdr objs) (fx+ pos (len (car objs))) (cons pos acc))))
+
+  ;; Write xref rows for a dense range of numbered objects; zero is the free head.
+  (def- pdf-xref-rows ((offs (vec i64)) (i i64) (acc (list str))) -> (list str)
+    (if (fx>= i (len offs)) (reverse acc)
+      (pdf-xref-rows offs (fx+ i 1)
+        (cons (if (fx= i 0) "0000000000 65535 f\r\n" (cat (pdf-offset (at offs i)) " 00000 n\r\n")) acc))))
+
+  ;; Build the exact classic-xref PDF fixture used by both review suites.
+  (def pdf-classic-doc ((bodies (list str))) -> str
+    (let* ((header "%PDF-1.7\n") (objs (pdf-number-objects bodies 1 nil))
+           (offs (apply vec (pdf-object-offsets objs (len header) (list 0))))
+           (body (bytes-concat objs)) (xo (fx+ (len header) (len body))))
+      (cat header body "xref\n0 " (str (len offs)) "\n" (bytes-concat (pdf-xref-rows offs 0 nil)) "trailer\n<< /Size " (str (len offs))
+           " /Root 1 0 R >>\nstartxref\n" (str xo) "\n%%EOF\n")))
+
+  ;; Join fixture chunks produced in ascending index order.
+  (def join-indexed ((f (fn (i64) str)) (k i64) (n i64) (acc (list str))) -> str
+    (if (fx>= k n) (bytes-concat (reverse acc))
+      (join-indexed f (fx+ k 1) n (cons (funcall f k) acc))))
+
+  ;; Count successful checks after every case in the list has run.
+  (def count-true ((xs (list bool)) (acc i64)) -> i64
+    (if (null xs) acc (count-true (cdr xs) (if (car xs) (fx+ acc 1) acc)))))

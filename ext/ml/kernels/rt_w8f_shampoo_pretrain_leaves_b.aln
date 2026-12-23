@@ -1,0 +1,593 @@
+;;; ext/ml/kernels/rt_w8f_shampoo_pretrain_leaves_b.aln -- Freestanding Typed Alien-S leaves for
+;;; ext/ml/rt_cuda_skinny_gemm.h and ext/ml/rt_cuda_pretrain.h (Wave 8F Module B, 13 hidden w8f_* exports).
+;;;
+;;; Implements direct-struct Skinny-GEMM graph/eager scratch pool reclamation & spare planning,
+;;; direct-slot K-major weight cache sweep/eviction & build guard, static-weight plan reset,
+;;; unified prefill tuning/dispatch planning, and Pretrain O(1) verb classification/arity validation,
+;;; unified per-stream partial-buffer reclaim & capture-promotion state machine, cuBLASLt LRU lookup/
+;;; autotune/exact IEEE-754 bit-ordered best-score selection, S9 optimizer state lookup, lazy embedding
+;;; history push state machine, and deterministic launch-grid/scratch offset planning.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden).
+
+;; Shared flat C-ABI struct layouts (pinned with _Static_assert in rt_cuda_skinny_gemm.h and rt_cuda_pretrain.h).
+(def xa-w8fb-layout-src ()
+  '(
+    ;; Reusable 64-byte flat input/output parameter struct (8 x i64).
+    (struct-layout W8fBIo8
+      (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64) (v5 i64) (v6 i64) (v7 i64))
+
+    ;; Exact mirror of RtSkStreamBuf (16 bytes).
+    (struct-layout W8fSkStreamBuf
+      (stream u64) (buf u64))
+
+    ;; Exact mirror of RtSkGraphBuf (40 bytes).
+    (struct-layout W8fSkGraphBuf
+      (gid u32) (_p0 u32) (cap_seq u64) (stream u64) (buf u64) (pinned u8) (_p1 u8) (_p2 u16) (_p3 u32))
+
+    ;; Exact mirror of RtSkKmajor (48 bytes).
+    (struct-layout W8fSkKmajor
+      (slot u32) (_p0 u32) (gen u64) (epoch u64) (w u64) (wt u64) (n u32) (k u32))
+
+    ;; Exact mirror of RtSkPlan (112 bytes; algo[64] opaque).
+    (struct-layout W8fSkPlan
+      (m u32) (n u32) (k u32) (kind u32) (calls u32) (tries u32) (f32_inplace_splitk u32)
+      (tuned u8) (tb u8) (_p0 u16) (dt u32) (_p1 u32)
+      (a0 u64) (a1 u64) (a2 u64) (a3 u64) (a4 u64) (a5 u64) (a6 u64) (a7 u64)
+      (ws u64))
+
+    ;; Exact mirror of RtPtPartEntry (40 bytes).
+    (struct-layout W8fPtPart
+      (stream u64) (ptr u64) (gptr u64) (gfirst u64) (glast u64))))
+
+;; Direct-struct Skinny-GEMM pool reclaim helpers and scratch pool state machine.
+(def xa-w8fb-sk-a-src ()
+  '(
+    ;; Copies n_words x 8 bytes from src_off to dst_off inside buf (non-overlapping entries).
+    (def- w8f_copy_words ((buf (slice u8 mut)) (dst_off i64) (src_off i64) (n_words i64)) -> i64
+      (let ((k i64 0))
+        (while (< k n_words)
+          (let ((o i64 (shl k 3)))
+            (put-u64! buf (+ dst_off o) (load-u64 buf (+ src_off o))))
+          (set! k (+ k 1))))
+      (return 0))
+
+    ;; True (1) iff target stream s is present in live_s[0..n_ls).
+    (def- w8f_stream_in ((live_s (slice u8)) (n_ls i64) (s i64)) -> i64
+      (let ((j i64 0))
+        (while (< j n_ls)
+          (if (= (load-u64 live_s (shl j 3)) s) (return 1))
+          (set! j (+ j 1))))
+      (return 0))
+
+    ;; Direct-struct graph + eager scratch pool reclaim and eager spare trim/bank planner.
+    ;; io in:  v0=n_graph, v1=n_eager, v2=n_spare, v3=n_live_streams, v4=cg_meta(stride|(inuse<<16)|(seq<<32)).
+    ;; io out: v0=n_graph, v1=n_eager, v2=n_spare, v3=g_changed, v4=n_trim, v5=n_bank.
+    (def w8f_sk_reclaim_pools ((gbufs (slice u8 mut)) (gkeys (slice u8 mut))
+                               (ebufs (slice u8 mut)) (estreams (slice u8 mut))
+                               (spares (slice u8 mut)) (cgraphs (slice u8))
+                               (live_s (slice u8)) (io (slice u8 mut))) -> i64
+      (if (< (len io) 64) (return -1))
+      (let* ((ng i64 (field-get W8fBIo8 v0 io 0))
+             (ne i64 (field-get W8fBIo8 v1 io 0))
+             (ns i64 (field-get W8fBIo8 v2 io 0))
+             (nls i64 (field-get W8fBIo8 v3 io 0))
+             (cgm i64 (field-get W8fBIo8 v4 io 0))
+             (cg_st i64 (bit-and cgm 65535))
+             (cg_iu i64 (bit-and (shr cgm 16) 65535))
+             (cg_sq i64 (bit-and (shr cgm 32) 65535)))
+        (if (or (< ng 0) (> ng 128) (< ne 0) (> ne 16) (< ns 0) (> ns 128)
+                (< nls 0) (> nls 32) (< cg_st 16) (>= cg_iu cg_st) (> (+ cg_sq 8) cg_st)
+                (< (len gbufs) (* ng 40)) (< (len gkeys) (* ng 24))
+                (< (len ebufs) (shl ne 4)) (< (len estreams) (shl ne 3))
+                (< (len spares) 1024) (< (len cgraphs) (* 258 cg_st)) (< (len live_s) (shl nls 3)))
+          (return -1))
+        (let ((chg i64 0) (i i64 0))
+          (while (< i ng)
+            (let* ((goff i64 (* i 40))
+                   (gid i64 (field-get W8fSkGraphBuf gid gbufs goff))
+                   (seq i64 (field-get W8fSkGraphBuf cap_seq gbufs goff))
+                   (alive i64 0))
+              (if (and (>= gid 0) (< gid 258))
+                (let ((co i64 (* gid cg_st)))
+                  (if (and (!= (at cgraphs (+ co cg_iu)) 0)
+                           (= (load-u64 cgraphs (+ co cg_sq)) seq))
+                    (set! alive 1))))
+              (if (!= alive 0)
+                (set! i (+ i 1))
+                (let ((pin i64 (field-get W8fSkGraphBuf pinned gbufs goff))
+                      (buf i64 (field-get W8fSkGraphBuf buf gbufs goff)))
+                  (if (and (= pin 0) (< ns 128))
+                    (progn (put-u64! spares (shl ns 3) buf) (set! ns (+ ns 1))))
+                  (set! ng (- ng 1))
+                  (if (!= i ng)
+                    (progn
+                      (call-leaf w8f_copy_words gbufs goff (* ng 40) 5)
+                      (call-leaf w8f_copy_words gkeys (* i 24) (* ng 24) 3)))
+                  (set! chg 1)))))
+          (set! i 0)
+          (while (< i ne)
+            (let ((s i64 (field-get W8fSkStreamBuf stream ebufs (shl i 4))))
+              (if (or (!= (call-leaf w8f_stream_in live_s nls s) 0) (>= (+ ns ng) 128))
+                (set! i (+ i 1))
+                (let ((buf i64 (field-get W8fSkStreamBuf buf ebufs (shl i 4))))
+                  (put-u64! spares (shl ns 3) buf)
+                  (set! ns (+ ns 1))
+                  (set! ne (- ne 1))
+                  (if (!= i ne)
+                    (progn
+                      (call-leaf w8f_copy_words ebufs (shl i 4) (shl ne 4) 2)
+                      (put-u64! estreams (shl i 3) (load-u64 estreams (shl ne 3)))))))))
+          (let* ((ntrim i64 (if (> ns 4) (- ns 4) 0))
+                 (ns1 i64 (if (> ns 4) 4 ns))
+                 (room i64 (if (> 128 (+ ns1 ng)) (- 128 (+ ns1 ng)) 0))
+                 (wadd i64 (if (< ns1 4) (- 4 ns1) 0))
+                 (nbank i64 (if (< wadd room) wadd room)))
+            (field-put! W8fBIo8 v0 io 0 ng)
+            (field-put! W8fBIo8 v1 io 0 ne)
+            (field-put! W8fBIo8 v2 io 0 ns)
+            (field-put! W8fBIo8 v3 io 0 chg)
+            (field-put! W8fBIo8 v4 io 0 ntrim)
+            (field-put! W8fBIo8 v5 io 0 nbank)
+            (return 0)))))))
+
+;; Direct-struct Skinny-GEMM K-major sweep/eviction, static-weight reset, build guard, and prefill planner.
+(def xa-w8fb-sk-b-src ()
+  '(
+    ;; Direct-slot K-major sweep (evict_idx < 0) or single-entry eviction (evict_idx >= 0).
+    ;; Reads RtSlot[32768] directly (stride 224: in_use@0, gen@8, dev_ptr@104).
+    ;; io in:  v0=n_km, v1=static_weights, v2=static_epoch, v3=evict_idx, v4=max_slots.
+    ;; io out: v0=new_n_km, v1=n_freed, v2=changed. Writes freed wt ptrs to out_freed[0..v1).
+    (def w8f_sk_km_sweep_slots ((km (slice u8 mut)) (kkeys (slice u8 mut)) (slots (slice u8))
+                                (out_freed (slice u8 mut)) (io (slice u8 mut))) -> i64
+      (if (< (len io) 64) (return -1))
+      (let* ((nk i64 (field-get W8fBIo8 v0 io 0))
+             (sw i64 (field-get W8fBIo8 v1 io 0))
+             (ep i64 (field-get W8fBIo8 v2 io 0))
+             (ev i64 (field-get W8fBIo8 v3 io 0))
+             (msl i64 (field-get W8fBIo8 v4 io 0)))
+        (if (or (< nk 0) (> nk 512) (< msl 0) (!= (umulh msl 224) 0)
+                (< (len km) (* nk 48)) (< (len kkeys) (* nk 48))
+                (< (len out_freed) (shl nk 3)))
+          (return -1))
+        (let ((stot i64 (* msl 224)))
+          (if (or (< stot 0) (< (len slots) stot)) (return -1)))
+        (let ((nf i64 0) (chg i64 0) (i i64 0))
+          (if (>= ev 0)
+            (if (< ev nk)
+              (let ((off i64 (* ev 48)))
+                (put-u64! out_freed 0 (field-get W8fSkKmajor wt km off))
+                (set! nf 1)
+                (set! nk (- nk 1))
+                (if (!= ev nk)
+                  (progn
+                    (call-leaf w8f_copy_words km off (* nk 48) 6)
+                    (call-leaf w8f_copy_words kkeys off (* nk 48) 6)))
+                (set! chg 1)))
+            (while (< i nk)
+              (let* ((off i64 (* i 48))
+                     (sl i64 (field-get W8fSkKmajor slot km off))
+                     (valid i64 0))
+                (if (and (!= sw 0) (>= sl 0) (< sl msl) (= (field-get W8fSkKmajor epoch km off) ep))
+                  (let ((so i64 (* sl 224)))
+                    (if (and (!= (at slots so) 0)
+                             (= (load-u64 slots (+ so 8)) (field-get W8fSkKmajor gen km off))
+                             (= (load-u64 slots (+ so 104)) (field-get W8fSkKmajor w km off)))
+                      (set! valid 1))))
+                (if (!= valid 0)
+                  (set! i (+ i 1))
+                  (progn
+                    (put-u64! out_freed (shl nf 3) (field-get W8fSkKmajor wt km off))
+                    (set! nf (+ nf 1))
+                    (set! nk (- nk 1))
+                    (if (!= i nk)
+                      (progn
+                        (call-leaf w8f_copy_words km off (* nk 48) 6)
+                        (call-leaf w8f_copy_words kkeys off (* nk 48) 6)))
+                    (set! chg 1))))))
+          (field-put! W8fBIo8 v0 io 0 nk)
+          (field-put! W8fBIo8 v1 io 0 nf)
+          (field-put! W8fBIo8 v2 io 0 chg)
+          (return 0))))
+
+    ;; Resets all K-major cached plans (kind in {3, 5, 6}) in RtSkPlan[n_plans] to SK_PLAN_DEFER.
+    (def w8f_sk_reset_km_plans ((plans (slice u8 mut)) (n_plans i64)) -> i64
+      (if (or (< n_plans 0) (> n_plans 128) (< (len plans) (* n_plans 112))) (return -1))
+      (let ((i i64 0) (cnt i64 0))
+        (while (< i n_plans)
+          (let* ((off i64 (* i 112)) (k i64 (field-get W8fSkPlan kind plans off)))
+            (if (or (= k 3) (= k 5) (= k 6))
+              (progn
+                (field-put! W8fSkPlan kind plans off 0)
+                (field-put! W8fSkPlan tuned plans off 0)
+                (field-put! W8fSkPlan f32_inplace_splitk plans off 0)
+                (field-put! W8fSkPlan calls plans off 0)
+                (field-put! W8fSkPlan ws plans off 0)
+                (set! cnt (+ cnt 1)))))
+          (set! i (+ i 1)))
+        (return cnt)))
+
+    ;; Overflow-safe K-major transpose allocation check (bytes = N*K*4, free_mem >= bytes + 4 GiB).
+    (def w8f_sk_km_build_plan ((is_capturing i64) (n_km i64) (n i64) (k i64) (free_mem i64)
+                               (out (slice u8 mut))) -> i64
+      (if (or (< (len out) 8) (!= is_capturing 0) (< n_km 0) (>= n_km 512) (<= n 0) (<= k 0)) (return 0))
+      (if (!= (umulh n k) 0) (return 0))
+      (let ((nk i64 (* n k)))
+        (if (or (< nk 0) (!= (umulh nk 4) 0)) (return 0))
+        (let ((bytes i64 (shl nk 2)))
+          (if (or (< bytes 0) (u> bytes (- -1 4294967296))) (return 0))
+          (if (u< free_mem (+ bytes 4294967296)) (return 0))
+          (field-put! W8fBIo8 v0 out 0 bytes)
+          (return 1))))
+
+    ;; Unified prefill tuning deadlines, preference/inplace flags, tune trigger, and dispatch action planner.
+    ;; in:  v0=kind, v1=calls, v2=dt, v3=m, v4=wslot, v5=budget_ns,
+    ;;      v6=flags(b0=tuned,b1=cap,b2=sw,b3=prefer_ip,b4=has_pref16,b5=fp32_red).
+    ;; out: v0=should_tune, v1=new_calls, v2=action(0..4), v3=bits(b0=is_km,b1=is_lt,b2=force_ip,b3=use_pref16),
+    ;;      v4=drain_ns, v5=confirm_ns.
+    (def w8f_sk_prefill_plan ((in (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len in) 56) (< (len out) 48)) (return -1))
+      (let* ((kind i64 (field-get W8fBIo8 v0 in 0))
+             (calls i64 (field-get W8fBIo8 v1 in 0))
+             (dt i64 (field-get W8fBIo8 v2 in 0))
+             (m i64 (field-get W8fBIo8 v3 in 0))
+             (wslot i64 (field-get W8fBIo8 v4 in 0))
+             (bns i64 (field-get W8fBIo8 v5 in 0))
+             (fl i64 (field-get W8fBIo8 v6 in 0))
+             (tuned i64 (bit-and fl 1))
+             (cap i64 (bit-and (shr fl 1) 1))
+             (sw i64 (bit-and (shr fl 2) 1))
+             (pip i64 (bit-and (shr fl 3) 1))
+             (hp16 i64 (bit-and (shr fl 4) 1))
+             (fred i64 (bit-and (shr fl 5) 1))
+             (hot i64 (if (and (!= sw 0) (= dt 0)) 1 3))
+             (do_inc i64 (if (and (= tuned 0) (= cap 0)) 1 0))
+             (ncalls i64 (if (and (!= do_inc 0) (< calls 2147483647)) (+ calls 1) calls))
+             (stune i64 (if (and (!= do_inc 0) (>= ncalls hot)) 1 0))
+             (is_km i64 (if (or (= kind 3) (= kind 5) (= kind 6)) 1 0))
+             (is_lt i64 (if (or (= kind 1) (= kind 2) (= kind 5) (= kind 6)) 1 0))
+             (fip i64 (if (and (= dt 0) (>= m 256) (!= pip 0)) 1 0))
+             (u16 i64 (if (and (!= hp16 0) (or (and (= dt 0) (>= m 256)) (and (= dt 8) (= fred 0)))) 1 0))
+             (act i64 (if (= kind 4) 1
+                        (if (= kind 3) (if (and (!= sw 0) (> wslot 0)) 2 0)
+                          (if (or (= kind 5) (= kind 6)) (if (and (!= sw 0) (> wslot 0)) 3 0)
+                            (if (or (= kind 1) (= kind 2)) 4 0)))))
+             (bns0 i64 (if (< bns 0) 0 bns))
+             (drain i64 (if (> bns0 2000000000) (shr bns0 1) 200000000))
+             (confirm i64 (if (> bns0 2000000000) bns0 (shr bns0 2))))
+        (field-put! W8fBIo8 v0 out 0 stune)
+        (field-put! W8fBIo8 v1 out 0 ncalls)
+        (field-put! W8fBIo8 v2 out 0 act)
+        (field-put! W8fBIo8 v3 out 0 (bit-or is_km (bit-or (shl is_lt 1) (bit-or (shl fip 2) (shl u16 3)))))
+        (field-put! W8fBIo8 v4 out 0 drain)
+        (field-put! W8fBIo8 v5 out 0 confirm)
+        (return 0)))))
+
+;; Pretrain O(1) verb classifier and arity validator (rt_cuda_pretrain.h).
+(def xa-w8fb-pt-verb-src ()
+  '(
+    ;; O(1) exact ASCII byte-slice matcher for short uppercase PT_* verb suffixes starting at offset 3.
+    (def- w8f_pt_eq_suffix ((v (slice u8)) (off i64) (w0 i64) (w1 i64) (n_rem i64)) -> i64
+      (if (!= (- (len v) off) n_rem) (return 0))
+      (if (<= n_rem 4)
+        (let ((got i64 0) (k i64 0))
+          (while (< k n_rem) (set! got (bit-or got (shl (at v (+ off k)) (shl k 3)))) (set! k (+ k 1)))
+          (return (if (= got w0) 1 0))))
+      (if (<= n_rem 8)
+        (let ((g0 i64 (load-u32 v off)) (g1 i64 0) (k i64 4))
+          (while (< k n_rem) (set! g1 (bit-or g1 (shl (at v (+ off k)) (shl (- k 4) 3)))) (set! k (+ k 1)))
+          (return (if (and (= g0 w0) (= g1 w1)) 1 0))))
+      (if (!= (load-u64 v off) w0) (return 0))
+      (let ((g1 i64 0) (k i64 8))
+        (while (< k n_rem)
+          (set! g1 (bit-or g1 (shl (at v (+ off k)) (shl (- k 8) 3))))
+          (set! k (+ k 1)))
+        (return (if (= g1 w1) 1 0))))
+
+    ;; Classifies all 23 PT_* verbs and validates ntoks.
+    ;; Returns: 0=not PT_, -1=unknown PT_, -2=bad ntoks, 1..23=verb id (out.v0=id, v1=min_toks, v2=max_toks).
+    (def w8f_pt_classify_verb ((verb (slice u8)) (ntoks i64) (out (slice u8 mut))) -> i64
+      (let ((n i64 (len verb)))
+        (if (or (< n 3) (< (len out) 24)) (return 0))
+        (if (or (!= (at verb 0) 80) (!= (at verb 1) 84) (!= (at verb 2) 95)) (return 0))
+        (let ((rem i64 (- n 3)) (id i64 0) (lo i64 0) (hi i64 0))
+          (if (= rem 4)
+            (let ((w i64 (load-u32 verb 3)))
+              (if (= w 1414090313) (progn (set! id 6) (set! lo 13) (set! hi 13)))
+              (if (= w 1498435395) (progn (set! id 8) (set! lo 6) (set! hi 6)))
+              (if (= w 1414415704) (progn (set! id 10) (set! lo 11) (set! hi 11)))))
+          (if (and (= rem 5) (= (call-leaf w8f_pt_eq_suffix verb 3 1397577043 81 5) 1))
+            (progn (set! id 5) (set! lo 6) (set! hi 6)))
+          (if (and (= rem 6) (= (call-leaf w8f_pt_eq_suffix verb 3 1113542220 17495 6) 1))
+            (progn (set! id 2) (set! lo 14) (set! hi 14)))
+          (if (= rem 7)
+            (progn
+              (if (= (call-leaf w8f_pt_eq_suffix verb 3 1197429836 5066053 7) 1) (progn (set! id 1) (set! lo 16) (set! hi 16)))
+              (if (= (call-leaf w8f_pt_eq_suffix verb 3 1346720336 4543041 7) 1) (progn (set! id 13) (set! lo 3) (set! hi 3)))))
+          (if (= rem 8)
+            (progn
+              (if (= (call-leaf w8f_pt_eq_suffix verb 3 1297239886 1146569311 8) 1) (progn (set! id 9) (set! lo 16) (set! hi 16)))
+              (if (= (call-leaf w8f_pt_eq_suffix verb 3 1381978689 1162300993 8) 1) (progn (set! id 11) (set! lo 8) (set! hi 10)))))
+          (if (and (= rem 9) (= (call-leaf w8f_pt_eq_suffix verb 3 4990923338413196626 83 9) 1))
+            (progn (set! id 12) (set! lo 3) (set! hi 3)))
+          (if (= rem 10)
+            (progn
+              (if (= (call-leaf w8f_pt_eq_suffix verb 3 4774189848150953810 17740 10) 1) (progn (set! id 7) (set! lo 8) (set! hi 8)))
+              (if (= (call-leaf w8f_pt_eq_suffix verb 3 5572435290050678606 22861 10) 1) (progn (set! id 4) (set! lo 6) (set! hi 6)))
+              (if (= (call-leaf w8f_pt_eq_suffix verb 3 6151720558742623315 17747 10) 1) (progn (set! id 15) (set! lo 4) (set! hi 4)))))
+          (if (= rem 11)
+            (progn
+              (if (= (call-leaf w8f_pt_eq_suffix verb 3 5789453596606222158 5526095 11) 1) (progn (set! id 3) (set! lo 5) (set! hi 5)))
+              (if (= (call-leaf w8f_pt_eq_suffix verb 3 5070856648173704275 4936271 11) 1) (progn (set! id 14) (set! lo 3) (set! hi 3)))
+              (if (= (call-leaf w8f_pt_eq_suffix verb 3 5359087024325416019 5130575 11) 1) (progn (set! id 16) (set! lo 3) (set! hi 3)))))
+          (if (= rem 12)
+            (progn
+              (if (= (call-leaf w8f_pt_eq_suffix verb 3 4706621560089235282 1146569311 12) 1) (progn (set! id 18) (set! lo 14) (set! hi 14)))
+              (if (= (call-leaf w8f_pt_eq_suffix verb 3 4706621560089235282 1146570335 12) 1) (progn (set! id 17) (set! lo 14) (set! hi 14)))))
+          (if (= rem 13)
+            (progn
+              (if (= (call-leaf w8f_pt_eq_suffix verb 3 6076280897437584709 310635745375 13) 1) (progn (set! id 19) (set! lo 8) (set! hi 8)))
+              (if (= (call-leaf w8f_pt_eq_suffix verb 3 6438530413551045957 344760537951 13) 1) (progn (set! id 21) (set! lo 20) (set! hi 20)))))
+          (if (= rem 14)
+            (progn
+              (if (= (call-leaf w8f_pt_eq_suffix verb 3 6438530413551045957 79522750547551 14) 1) (progn (set! id 22) (set! lo 16) (set! hi 16)))
+              (if (= (call-leaf w8f_pt_eq_suffix verb 3 6076280897437584709 91604225643359 14) 1) (progn (set! id 23) (set! lo 4) (set! hi 4)))))
+          (if (and (= rem 16) (= (load-u64 verb 3) 6438530413551045957) (= (load-u64 verb 11) 5788612350068212575))
+            (progn (set! id 20) (set! lo 20) (set! hi 20)))
+          (if (= id 0) (return -1))
+          (field-put! W8fBIo8 v0 out 0 id)
+          (field-put! W8fBIo8 v1 out 0 lo)
+          (field-put! W8fBIo8 v2 out 0 hi)
+          (if (or (< ntoks lo) (> ntoks hi)) (return -2))
+          (return id))))))
+
+;; Pretrain direct-struct partial-buffer reclamation and capture-promotion state machine (rt_cuda_pretrain.h).
+(def xa-w8fb-pt-part-src ()
+  '(
+    ;; Direct-struct rt_cgraph_uses_live(cgraphs, first, last): 1 if any live cgraph[1..257] has cap_seq in [first, last].
+    (def- w8f_pt_uses_live ((cgraphs (slice u8)) (cg_st i64) (cg_iu i64) (cg_sq i64)
+                            (ufirst i64) (ulast i64)) -> i64
+      (if (= ufirst 0) (return 0))
+      (let ((i i64 1))
+        (while (< i 258)
+          (let ((co i64 (* i cg_st)))
+            (if (!= (at cgraphs (+ co cg_iu)) 0)
+              (let ((seq i64 (load-u64 cgraphs (+ co cg_sq))))
+                (if (and (u>= seq ufirst) (u<= seq ulast)) (return 1)))))
+          (set! i (+ i 1))))
+      (return 0))
+
+    ;; Unified direct-struct state machine for rt_pt_reclaim + rt_pt_part (capture promotion, dead-graph reclaim,
+    ;; dead-stream retirement, and slot allocation).
+    ;; io in:  v0=n_part, v1=n_gret, v2=cur_stream, v3=is_capturing, v4=cg_meta(stride|(inuse<<16)|(seq<<32)).
+    ;; io out: v0=e, v1=ptr_or_gptr, v2=new_n_part, v3=new_n_gret, v4=n_free.
+    ;; Returns: 1=capture hit, 2=eager reuse, 3=eager alloc, -1=ERR_CAPTURE, -2=ERR_OOM, -3=bad bounds.
+    (def w8f_pt_part_manage ((part (slice u8 mut)) (gret (slice u8 mut)) (gret_uses (slice u8 mut))
+                             (cgraphs (slice u8)) (stream_live (slice u8)) (out_free (slice u8 mut))
+                             (io (slice u8 mut))) -> i64
+      (if (< (len io) 64) (return -3))
+      (let* ((np i64 (field-get W8fBIo8 v0 io 0))
+             (ng i64 (field-get W8fBIo8 v1 io 0))
+             (cur i64 (field-get W8fBIo8 v2 io 0))
+             (cap i64 (field-get W8fBIo8 v3 io 0))
+             (cgm i64 (field-get W8fBIo8 v4 io 0))
+             (cg_st i64 (bit-and cgm 65535))
+             (cg_iu i64 (bit-and (shr cgm 16) 65535))
+             (cg_sq i64 (bit-and (shr cgm 32) 65535)))
+        (if (or (< np 0) (> np 32) (< ng 0) (> ng 32) (< cg_st 16) (>= cg_iu cg_st) (> (+ cg_sq 8) cg_st)
+                (< (len part) 1280) (< (len gret) 256) (< (len gret_uses) 512)
+                (< (len cgraphs) (* 258 cg_st)) (< (len stream_live) np) (< (len out_free) 512))
+          (return -3))
+        (let ((nf i64 0) (e i64 -1) (i i64 0))
+          ;; Step 1: outside capture, reclaim dead gretired and demote/free unreferenced part[].gptr.
+          (if (= cap 0)
+            (progn
+              (while (< i ng)
+                (let ((uf i64 (load-u64 gret_uses (shl i 4)))
+                      (ul i64 (load-u64 gret_uses (+ (shl i 4) 8))))
+                  (if (!= (call-leaf w8f_pt_uses_live cgraphs cg_st cg_iu cg_sq uf ul) 0)
+                    (set! i (+ i 1))
+                    (progn
+                      (put-u64! out_free (shl nf 3) (load-u64 gret (shl i 3)))
+                      (set! nf (+ nf 1))
+                      (set! ng (- ng 1))
+                      (if (!= i ng)
+                        (progn
+                          (put-u64! gret (shl i 3) (load-u64 gret (shl ng 3)))
+                          (call-leaf w8f_copy_words gret_uses (shl i 4) (shl ng 4) 2)))))))
+              (set! i 0)
+              (while (< i np)
+                (let* ((off i64 (* i 40)) (gp i64 (field-get W8fPtPart gptr part off)))
+                  (if (and (!= gp 0)
+                           (= (call-leaf w8f_pt_uses_live cgraphs cg_st cg_iu cg_sq
+                                (field-get W8fPtPart gfirst part off) (field-get W8fPtPart glast part off)) 0))
+                    (progn
+                      (if (!= (field-get W8fPtPart ptr part off) 0)
+                        (progn (put-u64! out_free (shl nf 3) gp) (set! nf (+ nf 1)))
+                        (field-put! W8fPtPart ptr part off gp))
+                      (field-put! W8fPtPart gptr part off 0)
+                      (field-put! W8fPtPart gfirst part off 0)
+                      (field-put! W8fPtPart glast part off 0))))
+                (set! i (+ i 1)))))
+          ;; Step 2: find matching entry for cur stream.
+          (set! i 0)
+          (while (and (< i np) (< e 0))
+            (let ((off i64 (* i 40)))
+              (if (and (or (!= (field-get W8fPtPart ptr part off) 0) (!= (field-get W8fPtPart gptr part off) 0))
+                       (= (field-get W8fPtPart stream part off) cur))
+                (set! e i)))
+            (set! i (+ i 1)))
+          (if (!= cap 0)
+            (progn
+              (if (< e 0) (return -1))
+              (let ((off i64 (* e 40)))
+                (if (= (field-get W8fPtPart gptr part off) 0)
+                  (progn
+                    (field-put! W8fPtPart gptr part off (field-get W8fPtPart ptr part off))
+                    (field-put! W8fPtPart ptr part off 0)
+                    (field-put! W8fPtPart gfirst part off 0)
+                    (field-put! W8fPtPart glast part off 0)))
+                (field-put! W8fBIo8 v0 io 0 e)
+                (field-put! W8fBIo8 v1 io 0 (field-get W8fPtPart gptr part off))
+                (field-put! W8fBIo8 v2 io 0 np)
+                (field-put! W8fBIo8 v3 io 0 ng)
+                (field-put! W8fBIo8 v4 io 0 0)
+                (return 1))))
+          ;; Step 3: eager miss -> recycle empty/dead-stream slot (retiring live gptr if needed) or grow.
+          (if (< e 0)
+            (progn
+              (set! i 0)
+              (while (and (< i np) (< e 0))
+                (let* ((off i64 (* i 40)) (p i64 (field-get W8fPtPart ptr part off))
+                       (gp i64 (field-get W8fPtPart gptr part off)))
+                  (if (and (= p 0) (= gp 0))
+                    (set! e i)
+                    (if (and (= (at stream_live i) 0) (or (= gp 0) (< ng 32)))
+                      (progn
+                        (if (!= gp 0)
+                          (progn
+                            (put-u64! gret (shl ng 3) gp)
+                            (put-u64! gret_uses (shl ng 4) (field-get W8fPtPart gfirst part off))
+                            (put-u64! gret_uses (+ (shl ng 4) 8) (field-get W8fPtPart glast part off))
+                            (set! ng (+ ng 1))
+                            (field-put! W8fPtPart gptr part off 0)
+                            (field-put! W8fPtPart gfirst part off 0)
+                            (field-put! W8fPtPart glast part off 0)))
+                        (set! e i)))))
+                (set! i (+ i 1)))
+              (if (< e 0)
+                (progn
+                  (if (>= np 32)
+                    (progn (field-put! W8fBIo8 v3 io 0 ng) (field-put! W8fBIo8 v4 io 0 nf) (return -2)))
+                  (set! e np)
+                  (set! np (+ np 1))))
+              (field-put! W8fPtPart stream part (* e 40) cur)))
+          (let ((ep i64 (field-get W8fPtPart ptr part (* e 40))))
+            (field-put! W8fBIo8 v0 io 0 e)
+            (field-put! W8fBIo8 v1 io 0 ep)
+            (field-put! W8fBIo8 v2 io 0 np)
+            (field-put! W8fBIo8 v3 io 0 ng)
+            (field-put! W8fBIo8 v4 io 0 nf)
+            (return (if (!= ep 0) 2 3))))))))
+
+;; Pretrain cuBLASLt cache/autotuner, optimizer state lookup, embedding history, and launch-grid leaves.
+(def xa-w8fb-pt-ops-src ()
+  '(
+    ;; Scans RtLtEntry[n_entries] for normalized 48-byte RtLtKey match (+8) and LRU oldest (min u64 used at +0).
+    ;; Normalizes zero query leading dimensions (lda/ldb/ldc == 0) via rt_lt_packed_defaults across all 4 (ta, tb) combos.
+    (def w8f_pt_lt_cache_find ((entries (slice u8)) (n_entries i64) (stride i64)
+                               (key (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (<= n_entries 0) (< stride 56) (< (len key) 48) (< (len out) 16) (!= (umulh n_entries stride) 0))
+        (progn
+          (if (>= (len out) 16) (progn (field-put! W8fBIo8 v0 out 0 -1) (field-put! W8fBIo8 v1 out 0 -1)))
+          (return -1)))
+      (let ((tot i64 (* n_entries stride)))
+        (if (or (< tot 0) (< (len entries) tot))
+          (progn
+            (field-put! W8fBIo8 v0 out 0 -1)
+            (field-put! W8fBIo8 v1 out 0 -1)
+            (return -1)))
+        (let* ((m i64 (load-u32 key 0)) (n i64 (load-u32 key 4)) (k i64 (load-u32 key 8))
+               (ta i64 (load-u32 key 12)) (tb i64 (load-u32 key 16))
+               (lda0 i64 (load-u32 key 20)) (ldb0 i64 (load-u32 key 24)) (ldc0 i64 (load-u32 key 28))
+               (lda i64 (if (!= lda0 0) lda0 (if (!= ta 0) m k)))
+               (ldb i64 (if (!= ldb0 0) ldb0 (if (!= tb 0) k n)))
+               (ldc i64 (if (!= ldc0 0) ldc0 n))
+               (k0 i64 (bit-or m (shl n 32))) (k1 i64 (bit-or k (shl ta 32)))
+               (k2 i64 (bit-or tb (shl lda 32))) (k3 i64 (bit-or ldb (shl ldc 32)))
+               (k4 i64 (load-u64 key 32)) (k5 i64 (load-u64 key 40)))
+          (let ((hit i64 -1) (oldest i64 0) (oldest_u i64 (load-u64 entries 0)) (i i64 0))
+            (while (< i n_entries)
+              (let* ((off i64 (* i stride)) (u i64 (load-u64 entries off)))
+                (if (and (!= u 0)
+                         (= (load-u64 entries (+ off 8)) k0) (= (load-u64 entries (+ off 16)) k1)
+                         (= (load-u64 entries (+ off 24)) k2) (= (load-u64 entries (+ off 32)) k3)
+                         (= (load-u64 entries (+ off 40)) k4) (= (load-u64 entries (+ off 48)) k5))
+                  (progn (set! hit i) (break)))
+                (if (u< u oldest_u) (progn (set! oldest i) (set! oldest_u u))))
+              (set! i (+ i 1)))
+            (field-put! W8fBIo8 v0 out 0 hit)
+            (field-put! W8fBIo8 v1 out 0 oldest)
+            (return 0)))))
+
+    ;; Overflow-safe eligibility and nreps planner for PT_LT_GEMM in-place autotuner (0=skip, 4, or 6).
+    (def w8f_pt_lt_tune_plan ((in (slice u8))) -> i64
+      (if (< (len in) 40) (return 0))
+      (let* ((fl i64 (field-get W8fBIo8 v0 in 0)) (bb i64 (field-get W8fBIo8 v1 in 0))
+             (M i64 (field-get W8fBIo8 v2 in 0)) (N i64 (field-get W8fBIo8 v3 in 0))
+             (K i64 (field-get W8fBIo8 v4 in 0)))
+        (if (or (!= (bit-and fl 31) 12) (!= (bit-and bb 9223372036854775807) 0) (<= M 0) (<= N 0) (<= K 0))
+          (return 0))
+        (if (!= (umulh M N) 0) (return 6))
+        (let ((mn i64 (* M N)))
+          (if (!= (umulh mn K) 0) (return 6))
+          (let ((mnk i64 (* mn K)))
+            (if (u< mnk 100000000) (return 0))
+            (return (if (u>= mnk 100000000000) 6 4))))))
+
+    ;; Exact IEEE-754 order-preserving key for a finite binary32 pattern u.
+    (def- w8f_f32_order_key ((u i64)) -> i64
+      (if (= (bit-and u 2147483647) 0) (return 2147483648))
+      (if (!= (shr u 31) 0) (return (bit-and (bit-xor u 4294967295) 4294967295)))
+      (return (bit-or u 2147483648)))
+
+    ;; Selects index of minimum finite f32 score in scores[0..cnt); returns best index or -1.
+    (def w8f_pt_lt_best_score ((scores (slice u8)) (cnt i64)) -> i64
+      (if (or (<= cnt 0) (!= (umulh cnt 4) 0)) (return -1))
+      (let ((tot i64 (shl cnt 2)))
+        (if (or (< tot 0) (< (len scores) tot)) (return -1))
+        (let ((best i64 -1) (best_k i64 0) (i i64 0))
+          (while (< i cnt)
+            (let ((u i64 (load-u32 scores (shl i 2))))
+              (if (< (bit-and u 2147483647) 2139095040)
+                (let ((k i64 (call-leaf w8f_f32_order_key u)))
+                  (if (or (< best 0) (u< k best_k)) (progn (set! best i) (set! best_k k))))))
+            (set! i (+ i 1)))
+          (return best))))
+
+    ;; Finds registered S9 optimizer state with states[i].h == target_h; returns index or -1.
+    (def w8f_pt_find_optim_state ((states (slice u8)) (n_states i64) (stride i64) (h_off i64) (target_h i64)) -> i64
+      (if (or (<= n_states 0) (< stride 8) (< h_off 0) (> h_off (- stride 8)) (!= (umulh n_states stride) 0))
+        (return -1))
+      (let ((tot i64 (* n_states stride)))
+        (if (or (< tot 0) (< (len states) tot)) (return -1))
+        (let ((i i64 0))
+          (while (< i n_states)
+            (if (= (load-u64 states (+ (* i stride) h_off)) target_h) (return i))
+            (set! i (+ i 1)))
+          (return -1))))
+
+    ;; Validates PT_EMB_HIST_PUSH capture/eager history push limits.
+    (def w8f_pt_emb_hist_push_plan ((in (slice u8)) (max_hist i64) (rel_steps i64)) -> i64
+      (if (or (< (len in) 56) (< max_hist 2)) (return -4))
+      (let* ((cap i64 (field-get W8fBIo8 v0 in 0)) (cp i64 (field-get W8fBIo8 v1 in 0))
+             (chh i64 (field-get W8fBIo8 v2 in 0)) (cth i64 (field-get W8fBIo8 v3 in 0))
+             (cc i64 (field-get W8fBIo8 v4 in 0)) (hh i64 (field-get W8fBIo8 v5 in 0))
+             (th i64 (field-get W8fBIo8 v6 in 0)))
+        (if (!= cap 0)
+          (progn
+            (if (and (> cp 0) (or (!= chh hh) (!= cth th) (!= cc max_hist))) (return -1))
+            (if (or (< cp 0) (>= cp (- max_hist 1))) (return -2))
+            (return 0)))
+        (if (or (< rel_steps 0) (>= rel_steps (- max_hist 1))) (return -3))
+        (return 0)))
+
+    ;; Clamps launch grid and computes dw-reduce grid (kind=0) or deterministic sumsq scratch offsets (kind=1).
+    (def w8f_pt_launch_grid_plan ((kind i64) (a i64) (b i64) (cap i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len out) 24) (<= cap 0) (< b 0)) (return -1))
+      (let* ((gx0 i64 (if (> a cap) cap a)) (gx i64 (if (< gx0 1) 1 gx0)))
+        (if (= kind 0)
+          (progn
+            (if (> b 2147483392) (return -1))
+            (field-put! W8fBIo8 v0 out 0 gx)
+            (field-put! W8fBIo8 v1 out 0 (shr (+ b 255) 8))
+            (return 0)))
+        (if (= kind 1)
+          (progn
+            (if (or (> b 281474976710655) (> cap 1152921504606846975)) (return -1))
+            (let ((psum i64 (shl b 15)) (sc8 i64 (shl cap 3)))
+              (if (> sc8 (- 9223372036854775807 psum)) (return -1))
+              (field-put! W8fBIo8 v0 out 0 gx)
+              (field-put! W8fBIo8 v1 out 0 psum)
+              (field-put! W8fBIo8 v2 out 0 (+ psum sc8))
+              (return 0))))
+        (return -1)))))

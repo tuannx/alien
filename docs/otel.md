@@ -218,7 +218,7 @@ Each adapter is thin and opt-in, compiling cleanly under both `--otel` and `--no
 
 ## Formal Verification (Lean 4)
 
-Four hand-written, Init-only Lean 4 specification models under [`bench/verify/otel/`](../bench/verify/otel/) formally verify the core codecs, sampler arithmetic, protobuf framing, and SPSC ring/lifecycle state machine with **214 public (247 total) theorems**, `0 sorry` and `0 sorryAx` (zero custom axioms; standard Lean foundational axioms only), and 100% `#print axioms` checking via `make verify-otel`:
+Four hand-written, Init-only Lean 4 specification models under [`bench/verify/otel/`](../bench/verify/otel/) formally verify the core codecs, sampler arithmetic, protobuf framing, and SPSC ring/lifecycle state machine with **214 public (248 total) theorems**, `0 sorry` and `0 sorryAx` (zero custom axioms; standard Lean foundational axioms only), and 100% `#print axioms` checking via `make verify-otel`:
 
 - [`bench/verify/otel/OtelContextProofs.lean`](../bench/verify/otel/OtelContextProofs.lean): **28 public theorems** covering `OtelCtx` 26-byte encoding/decoding, traceparent parsing/formatting round-trips, all-zero ID rejection, and W3C flags preservation.
 - [`bench/verify/otel/OtelSamplerProofs.lean`](../bench/verify/otel/OtelSamplerProofs.lean): **25 public theorems** covering single-word 64-bit sampler bit-packing, 50-bit ratio monotonicity and boundary behavior (`0` = always drop, `1_000_000` = always sample), and 5-arm `ParentBased` delegation.

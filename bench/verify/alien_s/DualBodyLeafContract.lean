@@ -40,8 +40,7 @@ def DualBodyLeaf.dispatch {α β : Type} (l : DualBodyLeaf α β)
 theorem dual_body_dispatch_opt_out_is_ref {α β : Type} (l : DualBodyLeaf α β)
     (hwCap : Bool) (x : α) :
     l.dispatch hwCap true x = l.refBody x := by
-  unfold DualBodyLeaf.dispatch
-  cases hwCap <;> rfl
+  unfold DualBodyLeaf.dispatch; cases hwCap <;> rfl
 
 /-- When the hardware capability probe fails, dispatch unconditionally falls back to `refBody`. -/
 theorem dual_body_dispatch_no_cap_is_ref {α β : Type} (l : DualBodyLeaf α β)
@@ -63,8 +62,7 @@ theorem dual_body_dispatch_refines_spec {α β : Type} (l : DualBodyLeaf α β)
     (hab : ∀ x, l.fastBody x = l.refBody x)
     (hwCap optOut : Bool) (x : α) :
     l.dispatch hwCap optOut x = l.spec x := by
-  unfold DualBodyLeaf.dispatch
-  cases hwCap <;> cases optOut <;> simp [hab x, href x]
+  unfold DualBodyLeaf.dispatch; cases hwCap <;> cases optOut <;> simp [hab x, href x]
 
 /-- Observational Invariance: exact A/B parity makes hardware capability and
     opt-out toggles observationally invisible to every caller. -/
@@ -73,9 +71,7 @@ theorem dual_body_dispatch_config_invariant {α β : Type} (l : DualBodyLeaf α 
     (c1 c2 o1 o2 : Bool) (x : α) :
     l.dispatch c1 o1 x = l.dispatch c2 o2 x := by
   have h1 : ∀ c o, l.dispatch c o x = l.refBody x := by
-    intro c o
-    unfold DualBodyLeaf.dispatch
-    cases c <;> cases o <;> simp [hab x]
+    intro c o; unfold DualBodyLeaf.dispatch; cases c <;> cases o <;> simp [hab x]
   rw [h1 c1 o1, h1 c2 o2]
 
 /-- Sequential composition of two independent dual-body leaves refines the
@@ -118,14 +114,12 @@ def tieredDispatch {α β : Type} :
 /-- `allowMask = 0` disables every hardware tier. -/
 theorem maskAllows_zero_allow_false (hwMask need : Nat) :
     maskAllows hwMask 0 need = false := by
-  unfold maskAllows
-  simp; omega
+  unfold maskAllows; simp; omega
 
 /-- `hwMask = 0` disables every hardware tier (fail-closed capability probe). -/
 theorem maskAllows_zero_hw_false (allowMask need : Nat) :
     maskAllows 0 allowMask need = false := by
-  unfold maskAllows
-  simp; omega
+  unfold maskAllows; simp; omega
 
 /-- Full portable opt-out (`allowMask = 0`) always selects `refBody`. -/
 theorem tiered_dispatch_zero_allow_is_ref {α β : Type}
@@ -133,10 +127,7 @@ theorem tiered_dispatch_zero_allow_is_ref {α β : Type}
     tieredDispatch tiers refBody hwMask 0 x = refBody x := by
   induction tiers with
   | nil => rfl
-  | cons t rest ih =>
-      unfold tieredDispatch
-      rw [maskAllows_zero_allow_false]
-      exact ih
+  | cons t rest ih => unfold tieredDispatch; rw [maskAllows_zero_allow_false]; exact ih
 
 /-- Absent hardware capabilities (`hwMask = 0`) always fall back to `refBody`. -/
 theorem tiered_dispatch_zero_hw_is_ref {α β : Type}
@@ -144,10 +135,7 @@ theorem tiered_dispatch_zero_hw_is_ref {α β : Type}
     tieredDispatch tiers refBody 0 allowMask x = refBody x := by
   induction tiers with
   | nil => rfl
-  | cons t rest ih =>
-      unfold tieredDispatch
-      rw [maskAllows_zero_hw_false]
-      exact ih
+  | cons t rest ih => unfold tieredDispatch; rw [maskAllows_zero_hw_false]; exact ih
 
 /-- Multi-Tier Refinement Theorem: if `refBody` refines `spec` and every tier
     body has exact A/B parity with `refBody`, then `tieredDispatch` refines
@@ -161,8 +149,7 @@ theorem tiered_dispatch_refines_spec {α β : Type}
   induction tiers with
   | nil => exact href x
   | cons t rest ih =>
-      unfold tieredDispatch
-      cases maskAllows hwMask allowMask t.needMask <;> simp
+      unfold tieredDispatch; cases maskAllows hwMask allowMask t.needMask <;> simp
       · exact ih (fun u hu => hab u (List.mem_cons_of_mem t hu))
       · rw [hab t (List.mem_cons_self ..) x, href x]
 
@@ -174,8 +161,7 @@ theorem tiered_dispatch_mask_invariant {α β : Type}
     (hw1 al1 hw2 al2 : Nat) (x : α) :
     tieredDispatch tiers refBody hw1 al1 x = tieredDispatch tiers refBody hw2 al2 x := by
   have h1 := tiered_dispatch_refines_spec tiers refBody refBody (fun _ => rfl) hab hw1 al1 x
-  have h2 := tiered_dispatch_refines_spec tiers refBody refBody (fun _ => rfl) hab hw2 al2 x
-  rw [h1, h2]
+  have h2 := tiered_dispatch_refines_spec tiers refBody refBody (fun _ => rfl) hab hw2 al2 x; rw [h1, h2]
 
 -- =============================================================================
 -- Section 3: Precision-Bounded / ULP / Tolerance Dual-Body Refinement
@@ -197,14 +183,10 @@ theorem approx_dual_body_dispatch_bound {α β : Type}
     (hab : ∀ x, M.dist (l.fastBody x) (l.refBody x) ≤ epsAB)
     (hwCap optOut : Bool) (x : α) :
     M.dist (l.dispatch hwCap optOut x) (l.spec x) ≤ epsRef + epsAB := by
-  unfold DualBodyLeaf.dispatch
-  cases hwCap <;> cases optOut <;> simp
+  unfold DualBodyLeaf.dispatch; cases hwCap <;> cases optOut <;> simp
   · have h := href x; omega
   · have h := href x; omega
-  · have htri := M.dist_tri (l.fastBody x) (l.refBody x) (l.spec x)
-    have h1 := hab x
-    have h2 := href x
-    omega
+  . have htri := M.dist_tri (l.fastBody x) (l.refBody x) (l.spec x); have h1 := hab x; have h2 := href x; omega
   · have h := href x; omega
 
 /-- Zero-ULP specialization: exact A/B parity (`fastBody = refBody`) introduces
@@ -228,17 +210,12 @@ theorem approx_tiered_dispatch_bound {α β : Type}
     (hwMask allowMask : Nat) (x : α) :
     M.dist (tieredDispatch tiers refBody hwMask allowMask x) (spec x) ≤ epsRef + epsAB := by
   induction tiers with
-  | nil =>
-      unfold tieredDispatch
-      have h := href x; omega
+  | nil => unfold tieredDispatch; have h := href x; omega
   | cons t rest ih =>
-      unfold tieredDispatch
-      cases maskAllows hwMask allowMask t.needMask <;> simp
+      unfold tieredDispatch; cases maskAllows hwMask allowMask t.needMask <;> simp
       · exact ih (fun u hu => hab u (List.mem_cons_of_mem t hu))
       · have htri := M.dist_tri (t.body x) (refBody x) (spec x)
-        have h1 := hab t (List.mem_cons_self ..) x
-        have h2 := href x
-        omega
+        have h1 := hab t (List.mem_cons_self ..) x; have h2 := href x; omega
 
 -- =============================================================================
 -- Section 4: Fail-Closed Partial-Domain Error & Rejection Parity
@@ -267,8 +244,7 @@ theorem checked_dual_body_rejection_parity {α ε β : Type}
     (hrej : ∀ x, isErr (l.fastBody x) = isErr (l.refBody x))
     (hwCap optOut : Bool) (x : α) :
     isErr (l.dispatch hwCap optOut x) = isErr (l.refBody x) := by
-  unfold DualBodyLeaf.dispatch
-  cases hwCap <;> cases optOut <;> simp [hrej x]
+  unfold DualBodyLeaf.dispatch; cases hwCap <;> cases optOut <;> simp [hrej x]
 
 /-- Multi-tier fail-closed rejection parity across every `(hwMask, allowMask)`. -/
 theorem checked_tiered_rejection_parity {α ε β : Type}
@@ -279,8 +255,7 @@ theorem checked_tiered_rejection_parity {α ε β : Type}
   induction tiers with
   | nil => rfl
   | cons t rest ih =>
-      unfold tieredDispatch
-      cases maskAllows hwMask allowMask t.needMask
+      unfold tieredDispatch; cases maskAllows hwMask allowMask t.needMask
       · exact ih (fun u hu => hrej u (List.mem_cons_of_mem t hu))
       · exact hrej t (List.mem_cons_self ..) x
 

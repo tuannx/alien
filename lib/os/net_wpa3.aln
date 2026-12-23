@@ -1,0 +1,948 @@
+;;; lib/os/net_wpa3.aln -- Pure sans-I/O WPA3-SAE-H2E, IPv6 OWE, EAPOL-Key & KRACK defense state machine.
+;;; Pure (--caps none --strict-types), zero os.sys, zero crypto_secret, zero crypto primitives (CRYPTO_HITS = 0).
+;;; Direct imports: os.net_wl_abi, os.net_wl_access, os.net_abi, crypto, result.
+;;; Specification: docs/ALIEN-OS-WIRELESS-DESIGN.md Section 3.2.
+
+(module os.net_wpa3
+  (export
+    AKM-SAE AKM-OWE CIPHER-CCMP-128 CIPHER-BIP-CMAC-128 SAE-STATUS-H2E SAE-MAX-RETRIES
+    SAE-TIMEOUT-MS EAPOL-DESC-RSN EAPOL-MSG-PTK-M1 EAPOL-MSG-PTK-M3 EAPOL-MSG-GTK-M1
+    Wpa3BssSuite make-wpa3bsssuite wpa3bsssuite-p wpa3bsssuite-akm wpa3bsssuite-pairwise-cipher
+    wpa3bsssuite-group-cipher wpa3bsssuite-mgmt-cipher wpa3bsssuite-mfpr wpa3bsssuite-mfpc
+    wpa3bsssuite-rsnxe-h2e wpa3bsssuite-owe-transition wpa3bsssuite-auth-mode
+    EapolKeyPdu make-eapolkeypdu eapolkeypdu-p eapolkeypdu-ver eapolkeypdu-pdu-type
+    eapolkeypdu-body-len eapolkeypdu-desc-type eapolkeypdu-desc-ver eapolkeypdu-pairwise
+    eapolkeypdu-key-idx eapolkeypdu-install eapolkeypdu-key-ack eapolkeypdu-key-mic
+    eapolkeypdu-secure eapolkeypdu-err-bit eapolkeypdu-req-bit eapolkeypdu-enc-kd
+    eapolkeypdu-smk eapolkeypdu-reserved eapolkeypdu-key-len eapolkeypdu-rc-hi
+    eapolkeypdu-rc-lo eapolkeypdu-anonce eapolkeypdu-key-rsc eapolkeypdu-mic
+    eapolkeypdu-key-data eapolkeypdu-hdr-len-ok eapolkeypdu-key-info-extra-zero
+    EapolRxStepOut make-eapolrxstepout eapolrxstepout-p eapolrxstepout-sess
+    eapolrxstepout-ops eapolrxstepout-reply-wire eapolrxstepout-retx-no-reinstall
+    WlanKeyCmd KeyCmdNone KeyCmdInstallPtk KeyCmdInstallGtk KeyCmdInstallIgtk KeyCmdDisassocWipeAll
+    wlankeycmd-p keycmdnone-p keycmdinstallptk-p keycmdinstallgtk-p keycmdinstalligtk-p
+    keycmddisassocwipeall-p
+    Wpa3KeySlots make-wpa3keyslots wpa3keyslots-p wpa3keyslots-sae-kck-slot wpa3keyslots-pmk-slot
+    wpa3keyslots-ptk-kck-slot wpa3keyslots-ptk-kek-slot wpa3keyslots-ptk-tk-slot
+    wpa3keyslots-ss-slot wpa3keyslots-keyseed-slot wpa3keyslots-kd-slot
+    wpa3keyslots-gtk-slot wpa3keyslots-igtk-slot wpa3keyslots-mic-slot
+    Wpa3SaeState make-wpa3saestate wpa3saestate-p wpa3saestate-retries wpa3saestate-anti-clog-used
+    wpa3saestate-start-ms wpa3saestate-commit-sent wpa3saestate-commit-rx wpa3saestate-confirm-rx
+    wpa3saestate-own-scalar-digest wpa3saestate-own-elem-digest wpa3saestate-anti-clog-token
+    Wpa3Session make-wpa3session wpa3session-p wpa3session-auth-mode wpa3session-phase
+    wpa3session-attempt-id wpa3session-bssid wpa3session-own-mac wpa3session-anonce
+    wpa3session-snonce wpa3session-rsne-bytes wpa3session-has-last-rc wpa3session-last-rc-hi
+    wpa3session-last-rc-lo wpa3session-ptk-installed wpa3session-sae-retries
+    wpa3session-anti-clog-used wpa3session-sae-start-ms wpa3session-own-scalar-digest
+    wpa3session-own-elem-digest wpa3session-sae-commit-sent wpa3session-sae-commit-rx
+    wpa3session-sae-confirm-verified wpa3session-m3-verified wpa3session-gtk-m1-verified
+    wpa3session-pending-install-kind wpa3session-sae-kck-slot wpa3session-pmk-slot
+    wpa3session-ptk-kck-slot wpa3session-ptk-kek-slot wpa3session-ptk-tk-slot
+    wpa3session-ss-slot wpa3session-keyseed-slot wpa3session-kd-slot
+    wpa3session-gtk-slot wpa3session-igtk-slot wpa3session-mic-slot
+    wpa3session-seen-ptk-keys wpa3session-seen-gtk-fps wpa3session-seen-igtk-fps
+    wpa3session-gtk-rsc-floor wpa3session-igtk-ipn-floor
+    wpa3-validate-bss-suite wpa3-sae-session-new wpa3-sae-start-commit wpa3-sae-on-anti-clog
+    wpa3-sae-on-commit-rx wpa3-sae-on-confirm-rx wpa3-owe-start wpa3-owe-on-assoc-resp
+    wpa3-encode-eapol-key wpa3-parse-eapol-key wpa3-eapol-classify-msg wpa3-eapol-rx-step
+    wpa3-commit-key-install WPA3-EAPOL-OUT-BYTES wpa3-eapol-buf-cls wpa3-eapol-buf-kd-len
+    wpa3-parse-eapol-key-buf!)
+
+  (import os.net_wl_abi :as abi)
+  (import os.net_wl_access :as wla)
+  (import os.net_abi :as nabi)
+  (import crypto :as cr)
+  (import result :as res)
+
+  ;; --- 1. Protocol Constants ---
+
+  ;; IEEE 802.11 AKM suite selector 00-0F-AC:8 (WPA3-SAE-H2E).
+  (def AKM-SAE () -> i64 8)
+  ;; IEEE 802.11 AKM suite selector 00-0F-AC:18 (Opportunistic Wireless Encryption).
+  (def AKM-OWE () -> i64 18)
+  ;; IEEE 802.11 cipher suite selector 00-0F-AC:4 (CCMP-128).
+  (def CIPHER-CCMP-128 () -> i64 4)
+  ;; IEEE 802.11 management group cipher selector 00-0F-AC:6 (BIP-CMAC-128).
+  (def CIPHER-BIP-CMAC-128 () -> i64 6)
+  ;; IEEE 802.11 status code 126 indicating SAE Hash-to-Element (H2E).
+  (def SAE-STATUS-H2E () -> i64 126)
+  ;; Maximum permitted SAE-H2E sync retries before aborting the handshake.
+  (def SAE-MAX-RETRIES () -> i64 4)
+  ;; Maximum permitted SAE-H2E handshake wall duration in milliseconds.
+  (def SAE-TIMEOUT-MS () -> i64 2000)
+  ;; IEEE 802.11 EAPOL-Key descriptor type 2 (RSN).
+  (def EAPOL-DESC-RSN () -> i64 2)
+  ;; Classified EAPOL-Key message kind 1: 4-way handshake PTK Message 1.
+  (def EAPOL-MSG-PTK-M1 () -> i64 1)
+  ;; Classified EAPOL-Key message kind 2: 4-way handshake PTK Message 3.
+  (def EAPOL-MSG-PTK-M3 () -> i64 2)
+  ;; Classified EAPOL-Key message kind 3: Group Key Handshake GTK Message 1.
+  (def EAPOL-MSG-GTK-M1 () -> i64 3)
+
+  ;; --- 2. Structs & ADTs ---
+
+  ;; Advertised BSS security suite parameters evaluated against the modern WPA3/OWE floor.
+  (struct Wpa3BssSuite
+    (akm i64) (pairwise-cipher i64) (group-cipher i64) (mgmt-cipher i64)
+    (mfpr i64) (mfpc i64) (rsnxe-h2e i64) (owe-transition i64) (auth-mode i64))
+
+  ;; Parsed IEEE 802.1X EAPOL-Key frame with lossless 64-bit replay counter and grammar flags.
+  (struct EapolKeyPdu
+    (ver i64) (pdu-type i64) (body-len i64) (desc-type i64) (desc-ver i64)
+    (pairwise i64) (key-idx i64) (install i64) (key-ack i64) (key-mic i64)
+    (secure i64) (err-bit i64) (req-bit i64) (enc-kd i64) (smk i64) (reserved i64)
+    (key-len i64) (rc-hi i64) (rc-lo i64) (anonce str) (key-rsc str) (mic str) (key-data str)
+    (hdr-len-ok bool) (key-info-extra-zero bool))
+
+  ;; Structured output of wpa3-eapol-rx-step returning exact wire reply bytes and retx flag.
+  (struct EapolRxStepOut
+    (sess Wpa3Session) (ops (list abi/WlCryptoOp)) (reply-wire str) (retx-no-reinstall bool))
+
+  ;; Pure key-installation or disassociation command emitted to the trusted WLAN broker.
+  (data WlanKeyCmd
+    (KeyCmdNone)
+    (KeyCmdInstallPtk (slot abi/KeySlotId) (key-fp str))
+    (KeyCmdInstallGtk (key-idx i64) (slot abi/KeySlotId) (key-fp str) (rsc str))
+    (KeyCmdInstallIgtk (key-idx i64) (slot abi/KeySlotId) (key-fp str) (ipn str))
+    (KeyCmdDisassocWipeAll (reason str)))
+
+  ;; Dedicated opaque KeySlotId bundle binding all handshake, unwrap, MIC, and installed key slots.
+  (struct Wpa3KeySlots
+    (sae-kck-slot abi/KeySlotId) (pmk-slot abi/KeySlotId)
+    (ptk-kck-slot abi/KeySlotId) (ptk-kek-slot abi/KeySlotId) (ptk-tk-slot abi/KeySlotId)
+    (ss-slot abi/KeySlotId) (keyseed-slot abi/KeySlotId) (kd-slot abi/KeySlotId)
+    (gtk-slot abi/KeySlotId) (igtk-slot abi/KeySlotId) (mic-slot abi/KeySlotId))
+
+  ;; Sub-state tracking SAE-H2E commit/confirm progress and anti-clogging budget.
+  (struct Wpa3SaeState
+    (retries i64) (anti-clog-used i64) (start-ms i64) (commit-sent bool)
+    (commit-rx bool) (confirm-rx bool) (own-scalar-digest str)
+    (own-elem-digest str) (anti-clog-token str))
+
+  ;; Complete pure WPA3-SAE-H2E / OWE and EAPOL-Key session state with KRACK replay history.
+  (struct Wpa3Session
+    (auth-mode i64) (phase i64) (attempt-id i64) (bssid str) (own-mac str)
+    (anonce str) (snonce str) (rsne-bytes str)
+    (has-last-rc bool) (last-rc-hi i64) (last-rc-lo i64) (ptk-installed bool)
+    (sae-retries i64) (anti-clog-used i64) (sae-start-ms i64)
+    (own-scalar-digest str) (own-elem-digest str)
+    (sae-commit-sent bool) (sae-commit-rx bool) (sae-confirm-verified bool)
+    (m3-verified bool) (gtk-m1-verified bool) (pending-install-kind i64)
+    (sae-kck-slot abi/KeySlotId) (pmk-slot abi/KeySlotId)
+    (ptk-kck-slot abi/KeySlotId) (ptk-kek-slot abi/KeySlotId) (ptk-tk-slot abi/KeySlotId)
+    (ss-slot abi/KeySlotId) (keyseed-slot abi/KeySlotId) (kd-slot abi/KeySlotId)
+    (gtk-slot abi/KeySlotId) (igtk-slot abi/KeySlotId) (mic-slot abi/KeySlotId)
+    (seen-ptk-keys (list str)) (seen-gtk-fps (list str)) (seen-igtk-fps (list str))
+    (gtk-rsc-floor str) (igtk-ipn-floor str))
+
+  ;; --- 3. Internal Pure Byte, List & Session Helpers ---
+
+  ;; Build a zero-filled byte string of exact length n.
+  (def- zero-str-loop ((sb !strbuf) (n i64)) -> !strbuf
+    (if (fx<= n 0) sb (zero-str-loop (strbuf-push-byte! sb 0) (fx- n 1))))
+
+  ;; Return a zero-filled byte string of length n.
+  (def- zero-str ((n i64)) -> str
+    (strbuf-to-str (zero-str-loop (strbuf-new n) n)))
+
+  ;; Return true iff every byte in s[i..n) equals 0.
+  (def- all-zero-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (fx= (byte s i) 0)) nil)
+      (t (all-zero-loop s (fx+ i 1) n))))
+
+  ;; Return true iff rsc is 6 bytes and every byte 0..5 equals 0 explicitly (PTK zero-floor check).
+  (def- rsc6-all-zero-p ((rsc str)) -> bool
+    (and (fx= (len rsc) 6)
+         (fx= (byte rsc 0) 0) (fx= (byte rsc 1) 0) (fx= (byte rsc 2) 0)
+         (fx= (byte rsc 3) 0) (fx= (byte rsc 4) 0) (fx= (byte rsc 5) 0)))
+
+  ;; Return true iff two opaque KeySlotId handles name the same (slot-id, gen) pair.
+  (def- slot-eq-p ((a abi/KeySlotId) (b abi/KeySlotId)) -> bool
+    (and (fx= (abi/keyslotid-slot-id a) (abi/keyslotid-slot-id b))
+         (fx= (abi/keyslotid-gen a) (abi/keyslotid-gen b))))
+
+  ;; True iff 0 <= v <= maxv (fits wire bitfield width).
+  (def- fits-p ((v i64) (maxv i64)) -> bool
+    (and (fx>= v 0) (fx<= v maxv)))
+
+  ;; True iff k is an exact RFC 8110 Group 19 public key length (32 B X-only or 64 B X||Y).
+  (def- owe-pubkey-len-ok-p ((k str)) -> bool
+    (let ((n (len k)))
+      (or (fx= n 32) (fx= n 64))))
+
+  ;; Read an unsigned 16-bit big-endian integer from s at offset off.
+  (def- read-u16-be ((s str) (off i64)) -> i64
+    (fxor (fxshl (byte s off) 8) (byte s (fx+ off 1))))
+
+  ;; Append an unsigned 16-bit big-endian integer to sb.
+  (def- push-u16-be ((sb !strbuf) (v i64)) -> !strbuf
+    (let (((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 8) 255))))
+      (strbuf-push-byte! sb (fxand v 255))))
+
+  ;; Append an unsigned 32-bit big-endian integer to sb.
+  (def- push-u32-be ((sb !strbuf) (v i64)) -> !strbuf
+    (let* (((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 24) 255)))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 16) 255)))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 8) 255))))
+      (strbuf-push-byte! sb (fxand v 255))))
+
+  ;; Lexicographically compare equal-length byte strings a and b starting at index i.
+  (def- lex-lt-loop ((a str) (b str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((ba (byte a i))
+            (bb (byte b i)))
+        (cond
+          ((fx< ba bb) t)
+          ((fx> ba bb) nil)
+          (t (lex-lt-loop a b (fx+ i 1) n))))))
+
+  ;; Concatenate min(a, b) followed by max(a, b) for IEEE 802.11 PTK KDF context ordering.
+  (def- ordered-cat ((a str) (b str)) -> str
+    (if (lex-lt-loop a b 0 (len a)) (cat a b) (cat b a)))
+
+  ;; Constant-time list membership check for key fingerprints and PTK tuples.
+  (def- ct-member-p ((needle str) (xs (list str))) -> bool
+    (cond
+      ((null xs) nil)
+      ((cr/ct-eq needle (car xs)) t)
+      (t (ct-member-p needle (cdr xs)))))
+
+  ;; Convert a boolean flag into the canonical access-kernel scalar 1 or 0.
+  (def- b2i ((b bool)) -> i64
+    (if b 1 0))
+
+  ;; Pack EapolKeyPdu Key Information bitfield into a 16-bit big-endian integer.
+  (def- pack-key-info ((p EapolKeyPdu)) -> i64
+    (fxor (fxand (eapolkeypdu-desc-ver p) 7)
+          (fxor (fxshl (fxand (eapolkeypdu-pairwise p) 1) 3)
+                (fxor (fxshl (fxand (eapolkeypdu-key-idx p) 3) 4)
+                      (fxor (fxshl (fxand (eapolkeypdu-install p) 1) 6)
+                            (fxor (fxshl (fxand (eapolkeypdu-key-ack p) 1) 7)
+                                  (fxor (fxshl (fxand (eapolkeypdu-key-mic p) 1) 8)
+                                        (fxor (fxshl (fxand (eapolkeypdu-secure p) 1) 9)
+                                              (fxor (fxshl (fxand (eapolkeypdu-err-bit p) 1) 10)
+                                                    (fxor (fxshl (fxand (eapolkeypdu-req-bit p) 1) 11)
+                                                          (fxor (fxshl (fxand (eapolkeypdu-enc-kd p) 1) 12)
+                                                                (fxor (fxshl (fxand (eapolkeypdu-smk p) 1) 13)
+                                                                      (fxshl (fxand (eapolkeypdu-reserved p) 3) 14)))))))))))))
+
+  ;; Verify all Key Information bitfield widths in p fit their exact wire bit widths.
+  (def- key-info-widths-ok-p ((p EapolKeyPdu)) -> bool
+    (and (fits-p (eapolkeypdu-desc-type p) 255)
+         (fits-p (eapolkeypdu-desc-ver p) 7)
+         (fits-p (eapolkeypdu-pairwise p) 1)
+         (fits-p (eapolkeypdu-key-idx p) 3)
+         (fits-p (eapolkeypdu-install p) 1)
+         (fits-p (eapolkeypdu-key-ack p) 1)
+         (fits-p (eapolkeypdu-key-mic p) 1)
+         (fits-p (eapolkeypdu-secure p) 1)
+         (fits-p (eapolkeypdu-err-bit p) 1)
+         (fits-p (eapolkeypdu-req-bit p) 1)
+         (fits-p (eapolkeypdu-enc-kd p) 1)
+         (fits-p (eapolkeypdu-smk p) 1)
+         (fits-p (eapolkeypdu-reserved p) 3)
+         (fits-p (eapolkeypdu-key-len p) 65535)))
+
+  ;; Build a fresh Wpa3Session for auth-mode (1=SAE-H2E, 2=OWE) with non-aliasing dedicated slots.
+  (def- session-init ((auth-mode i64) (attempt-id i64) (bssid str) (own-mac str) (snonce str)
+                      (rsne-bytes str) (slots Wpa3KeySlots)) -> (res/Result Wpa3Session str)
+    (cond
+      ((not (wla/os-wl-valid-id-p attempt-id))
+       (res/Err "ERR_ARG: attempt-id out of valid range"))
+      ((not (fx= (len bssid) 6))
+       (res/Err "ERR_ARG: bssid must be 6 bytes"))
+      ((not (fx= (len own-mac) 6))
+       (res/Err "ERR_ARG: own-mac must be 6 bytes"))
+      ((not (fx= (len snonce) 32))
+       (res/Err "ERR_ARG: snonce must be 32 bytes"))
+      ((fx< (len rsne-bytes) 2)
+       (res/Err "ERR_ARG: rsne-bytes must be at least 2 bytes"))
+      ((slot-eq-p (wpa3keyslots-mic-slot slots) (wpa3keyslots-ptk-kck-slot slots))
+       (res/Err "ERR_ARG: mic-slot must not alias ptk-kck-slot"))
+      ((slot-eq-p (wpa3keyslots-kd-slot slots) (wpa3keyslots-ptk-tk-slot slots))
+       (res/Err "ERR_ARG: kd-slot must not alias ptk-tk-slot"))
+      (t
+       (let ((z6 (zero-str 6)))
+         (res/Ok (make-wpa3session
+                   auth-mode 0 attempt-id bssid own-mac "" snonce rsne-bytes
+                   nil 0 0 nil 0 0 0 "" ""
+                   nil nil nil nil nil 0
+                   (wpa3keyslots-sae-kck-slot slots) (wpa3keyslots-pmk-slot slots)
+                   (wpa3keyslots-ptk-kck-slot slots) (wpa3keyslots-ptk-kek-slot slots)
+                   (wpa3keyslots-ptk-tk-slot slots) (wpa3keyslots-ss-slot slots)
+                   (wpa3keyslots-keyseed-slot slots) (wpa3keyslots-kd-slot slots)
+                   (wpa3keyslots-gtk-slot slots) (wpa3keyslots-igtk-slot slots)
+                   (wpa3keyslots-mic-slot slots)
+                   nil nil nil z6 z6))))))
+
+  ;; Clone sess with updated EAPOL phase, anonce, replay counter, PTK install, and verify flags.
+  (def- session-with-eapol ((sess Wpa3Session) (phase i64) (anonce str) (has-rc bool)
+                            (rc-hi i64) (rc-lo i64) (ptk-inst bool)
+                            (m3-v bool) (gtk-v bool) (pend-kind i64)) -> Wpa3Session
+    (make-wpa3session
+      (wpa3session-auth-mode sess) phase (wpa3session-attempt-id sess)
+      (wpa3session-bssid sess) (wpa3session-own-mac sess) anonce
+      (wpa3session-snonce sess) (wpa3session-rsne-bytes sess)
+      has-rc rc-hi rc-lo ptk-inst
+      (wpa3session-sae-retries sess) (wpa3session-anti-clog-used sess)
+      (wpa3session-sae-start-ms sess) (wpa3session-own-scalar-digest sess)
+      (wpa3session-own-elem-digest sess)
+      (wpa3session-sae-commit-sent sess) (wpa3session-sae-commit-rx sess)
+      (wpa3session-sae-confirm-verified sess) m3-v gtk-v pend-kind
+      (wpa3session-sae-kck-slot sess) (wpa3session-pmk-slot sess)
+      (wpa3session-ptk-kck-slot sess) (wpa3session-ptk-kek-slot sess)
+      (wpa3session-ptk-tk-slot sess) (wpa3session-ss-slot sess)
+      (wpa3session-keyseed-slot sess) (wpa3session-kd-slot sess)
+      (wpa3session-gtk-slot sess) (wpa3session-igtk-slot sess)
+      (wpa3session-mic-slot sess)
+      (wpa3session-seen-ptk-keys sess) (wpa3session-seen-gtk-fps sess)
+      (wpa3session-seen-igtk-fps sess) (wpa3session-gtk-rsc-floor sess)
+      (wpa3session-igtk-ipn-floor sess)))
+
+  ;; Clone sess with updated SAE handshake progress and state-machine flags.
+  (def- session-with-sae ((sess Wpa3Session) (phase i64) (retries i64) (anti-clog i64)
+                          (start-ms i64) (s-dig str) (e-dig str)
+                          (c-sent bool) (c-rx bool) (cf-ver bool)) -> Wpa3Session
+    (make-wpa3session
+      (wpa3session-auth-mode sess) phase (wpa3session-attempt-id sess)
+      (wpa3session-bssid sess) (wpa3session-own-mac sess) (wpa3session-anonce sess)
+      (wpa3session-snonce sess) (wpa3session-rsne-bytes sess)
+      (wpa3session-has-last-rc sess) (wpa3session-last-rc-hi sess)
+      (wpa3session-last-rc-lo sess) (wpa3session-ptk-installed sess)
+      retries anti-clog start-ms s-dig e-dig
+      c-sent c-rx cf-ver
+      (wpa3session-m3-verified sess) (wpa3session-gtk-m1-verified sess)
+      (wpa3session-pending-install-kind sess)
+      (wpa3session-sae-kck-slot sess) (wpa3session-pmk-slot sess)
+      (wpa3session-ptk-kck-slot sess) (wpa3session-ptk-kek-slot sess)
+      (wpa3session-ptk-tk-slot sess) (wpa3session-ss-slot sess)
+      (wpa3session-keyseed-slot sess) (wpa3session-kd-slot sess)
+      (wpa3session-gtk-slot sess) (wpa3session-igtk-slot sess)
+      (wpa3session-mic-slot sess)
+      (wpa3session-seen-ptk-keys sess) (wpa3session-seen-gtk-fps sess)
+      (wpa3session-seen-igtk-fps sess) (wpa3session-gtk-rsc-floor sess)
+      (wpa3session-igtk-ipn-floor sess)))
+
+  ;; Clone sess with updated installed-key history, floors, phase, and ptk-installed flag.
+  (def- session-with-keys ((sess Wpa3Session) (phase i64) (ptk-inst bool)
+                           (seen-ptk (list str)) (seen-gtk (list str)) (seen-igtk (list str))
+                           (gtk-floor str) (igtk-floor str)) -> Wpa3Session
+    (make-wpa3session
+      (wpa3session-auth-mode sess) phase (wpa3session-attempt-id sess)
+      (wpa3session-bssid sess) (wpa3session-own-mac sess) (wpa3session-anonce sess)
+      (wpa3session-snonce sess) (wpa3session-rsne-bytes sess)
+      (wpa3session-has-last-rc sess) (wpa3session-last-rc-hi sess)
+      (wpa3session-last-rc-lo sess) ptk-inst
+      (wpa3session-sae-retries sess) (wpa3session-anti-clog-used sess)
+      (wpa3session-sae-start-ms sess) (wpa3session-own-scalar-digest sess)
+      (wpa3session-own-elem-digest sess)
+      (wpa3session-sae-commit-sent sess) (wpa3session-sae-commit-rx sess)
+      (wpa3session-sae-confirm-verified sess)
+      (wpa3session-m3-verified sess) (wpa3session-gtk-m1-verified sess)
+      (wpa3session-pending-install-kind sess)
+      (wpa3session-sae-kck-slot sess) (wpa3session-pmk-slot sess)
+      (wpa3session-ptk-kck-slot sess) (wpa3session-ptk-kek-slot sess)
+      (wpa3session-ptk-tk-slot sess) (wpa3session-ss-slot sess)
+      (wpa3session-keyseed-slot sess) (wpa3session-kd-slot sess)
+      (wpa3session-gtk-slot sess) (wpa3session-igtk-slot sess)
+      (wpa3session-mic-slot sess)
+      seen-ptk seen-gtk seen-igtk gtk-floor igtk-floor))
+
+  ;; Select the mode-appropriate EAPOL-Key MIC op (AES-128-CMAC for SAE; HMAC-SHA256 to mic-slot for OWE).
+  (def- eapol-mic-op ((sess Wpa3Session) (msg str)) -> abi/WlCryptoOp
+    (let ((kck (wpa3session-ptk-kck-slot sess)))
+      (if (fx= (wpa3session-auth-mode sess) 1)
+        (abi/WlOpAes128Cmac kck msg 16)
+        (abi/WlOpHmacSha256 kck msg (wpa3session-mic-slot sess)))))
+
+  ;; Encode an outbound EAPOL-Key response PDU (M2, M4, or GTK-M2) with zeroed MIC placeholder.
+  (def- build-eapol-resp ((pairwise i64) (secure i64) (key-len i64) (rc-hi i64) (rc-lo i64)
+                          (nonce str) (kd str)) -> (res/Result str str)
+    (let ((pdu (make-eapolkeypdu
+                 2 3 (fx+ 95 (len kd)) (EAPOL-DESC-RSN) 0
+                 pairwise 0 0 0 1 secure 0 0 0 0 0
+                 key-len rc-hi rc-lo nonce (zero-str 8) (zero-str 16) kd t t)))
+      (wpa3-encode-eapol-key pdu)))
+
+  ;; --- 4. BSS Suite Validation ---
+
+  ;; Validate BSS security suite against the WPA3-SAE-H2E / non-transition OWE + PMF floor.
+  (def wpa3-validate-bss-suite ((s Wpa3BssSuite) (qual-ext-auth i64)
+                                (entropy-ok i64)) -> (res/Result bool str)
+    (let ((mode (wpa3bsssuite-auth-mode s))
+          (akm (wpa3bsssuite-akm s))
+          (pw (wpa3bsssuite-pairwise-cipher s))
+          (grp (wpa3bsssuite-group-cipher s))
+          (bip (wpa3bsssuite-mgmt-cipher s))
+          (mfpr (wpa3bsssuite-mfpr s))
+          (mfpc (wpa3bsssuite-mfpc s))
+          (h2e (wpa3bsssuite-rsnxe-h2e s))
+          (tr (wpa3bsssuite-owe-transition s)))
+      (cond
+        ((not (fx= tr 0))
+         (res/Err "ERR_PERM: OWE transition mode BSS rejected"))
+        ((or (not (fx= mfpr 1)) (not (fx= mfpc 1)))
+         (res/Err "ERR_PERM: mandatory 802.11w PMF (MFPR=1, MFPC=1) required"))
+        ((or (not (fx= pw (CIPHER-CCMP-128))) (not (fx= grp (CIPHER-CCMP-128))))
+         (res/Err "ERR_PERM: only CCMP-128 pairwise and group ciphers are permitted"))
+        ((not (fx= bip (CIPHER-BIP-CMAC-128)))
+         (res/Err "ERR_PERM: only BIP-CMAC-128 management group cipher is permitted"))
+        ((and (fx= mode 1) (or (not (fx= akm (AKM-SAE))) (not (fx= h2e 1))))
+         (res/Err "ERR_PERM: SAE requires AKM 8 and RSNXE H2E bit"))
+        ((and (fx= mode 2) (not (fx= akm (AKM-OWE))))
+         (res/Err "ERR_PERM: OWE requires AKM 18"))
+        ((and (not (fx= mode 1)) (not (fx= mode 2)))
+         (res/Err "ERR_PERM: unsupported Wi-Fi authentication mode"))
+        ((not (wla/os-wl-wifi-auth-ok
+                mode akm h2e (if (fx= mode 1) (SAE-STATUS-H2E) 0)
+                mfpr mfpc pw grp bip tr qual-ext-auth entropy-ok 0 0))
+         (res/Err "ERR_PERM: BSS suite denied by os-wl-wifi-auth-ok"))
+        (t (res/Ok t)))))
+
+  ;; --- 5. SAE-H2E & OWE Handshake State Machine ---
+
+  ;; Create a new WPA3-SAE-H2E session (auth-mode 1, phase 0) bound to dedicated opaque key slots.
+  (def wpa3-sae-session-new ((attempt-id i64) (bssid str) (own-mac str) (snonce str)
+                             (rsne-bytes str) (slots Wpa3KeySlots)) -> (res/Result Wpa3Session str)
+    (session-init 1 attempt-id bssid own-mac snonce rsne-bytes slots))
+
+  ;; Begin/retry SAE-H2E Commit: monotonically increment session sae-retries (<= 4) and emit WlOpSaeH2ePt.
+  (def wpa3-sae-start-commit ((sess Wpa3Session) (now-ms i64) (own-scalar-digest str)
+                              (own-elem-digest str) (pass-slot abi/KeySlotId)
+                              (ssid str) (identifier str) (pt-dst abi/KeySlotId))
+      -> (res/Result (pair Wpa3Session (list abi/WlCryptoOp)) str)
+    (let ((next-retries (fx+ (wpa3session-sae-retries sess) 1)))
+      (cond
+        ((not (and (fx= (wpa3session-auth-mode sess) 1) (fx= (wpa3session-phase sess) 0)))
+         (res/Err "ERR_STATE: SAE commit start requires auth-mode 1 in phase 0"))
+        ((wpa3session-sae-commit-rx sess)
+         (res/Err "ERR_STATE: SAE peer commit already received"))
+        ((fx> next-retries (SAE-MAX-RETRIES))
+         (res/Err "ERR_LIMIT: SAE commit retry count exceeds limit (4)"))
+        ((not (wla/os-wl-valid-ts-p now-ms))
+         (res/Err "ERR_ARG: invalid SAE start timestamp"))
+        ((or (not (fx= (len own-scalar-digest) 32)) (not (fx= (len own-elem-digest) 32)))
+         (res/Err "ERR_ARG: own SAE commit digests must be 32 bytes"))
+        ((or (fx= (len ssid) 0) (fx> (len ssid) 32))
+         (res/Err "ERR_ARG: ssid length must be 1..32 bytes"))
+        (t
+         (let ((s2 (session-with-sae
+                     sess 0 next-retries (wpa3session-anti-clog-used sess)
+                     now-ms own-scalar-digest own-elem-digest t nil nil))
+               (ops (list (abi/WlOpSaeH2ePt pass-slot ssid identifier pt-dst))))
+           (res/Ok (cons s2 ops)))))))
+
+  ;; Process a single SAE anti-clogging token response (max 1 per handshake, commit sent, within timeout).
+  (def wpa3-sae-on-anti-clog ((sess Wpa3Session) (token str) (now-ms i64))
+      -> (res/Result Wpa3Session str)
+    (let ((start-ms (wpa3session-sae-start-ms sess)))
+      (cond
+        ((not (and (fx= (wpa3session-auth-mode sess) 1) (fx= (wpa3session-phase sess) 0)))
+         (res/Err "ERR_STATE: anti-clogging only valid during SAE phase 0"))
+        ((not (wpa3session-sae-commit-sent sess))
+         (res/Err "ERR_STATE: anti-clogging received before SAE commit sent"))
+        ((wpa3session-sae-commit-rx sess)
+         (res/Err "ERR_STATE: anti-clogging invalid after SAE peer commit"))
+        ((fx>= (wpa3session-anti-clog-used sess) 1)
+         (res/Err "ERR_LIMIT: SAE anti-clogging token limit (1) exceeded"))
+        ((fx= (len token) 0)
+         (res/Err "ERR_NET_PROTO: empty SAE anti-clogging token"))
+        ((or (not (wla/os-wl-valid-ts-p now-ms))
+             (fx< now-ms start-ms)
+             (fx> (fx- now-ms start-ms) (SAE-TIMEOUT-MS)))
+         (res/Err "ERR_NET_TIMEOUT: SAE anti-clogging handshake timed out"))
+        (t
+         (res/Ok (session-with-sae
+                   sess 0 (wpa3session-sae-retries sess)
+                   (fx+ (wpa3session-anti-clog-used sess) 1)
+                   start-ms (wpa3session-own-scalar-digest sess)
+                   (wpa3session-own-elem-digest sess) t nil nil))))))
+
+  ;; Process peer SAE-H2E Commit: enforce state/timeout/reflection and emit H2E-PT + ECDH + HMAC + KDF-512.
+  (def wpa3-sae-on-commit-rx ((sess Wpa3Session) (status-code i64) (peer-scalar-digest str)
+                              (peer-elem-digest str) (own-priv-slot abi/KeySlotId)
+                              (peer-elem-pub str) (now-ms i64) (pass-slot abi/KeySlotId)
+                              (ssid str) (identifier str) (pt-dst abi/KeySlotId)
+                              (kdf-salt str) (kdf-ctx str))
+      -> (res/Result (pair Wpa3Session (list abi/WlCryptoOp)) str)
+    (let ((start-ms (wpa3session-sae-start-ms sess)))
+      (cond
+        ((not (and (fx= (wpa3session-auth-mode sess) 1) (fx= (wpa3session-phase sess) 0)))
+         (res/Err "ERR_STATE: SAE commit RX requires auth-mode 1 in phase 0"))
+        ((not (wpa3session-sae-commit-sent sess))
+         (res/Err "ERR_STATE: SAE peer commit received before own commit sent"))
+        ((wpa3session-sae-commit-rx sess)
+         (res/Err "ERR_STATE: duplicate SAE peer commit rejected"))
+        ((fx> (wpa3session-sae-retries sess) (SAE-MAX-RETRIES))
+         (res/Err "ERR_LIMIT: SAE commit retry count exceeds limit (4)"))
+        ((not (fx= status-code (SAE-STATUS-H2E)))
+         (res/Err "ERR_NET_PROTO: SAE peer commit must carry H2E status 126"))
+        ((or (not (wla/os-wl-valid-ts-p now-ms))
+             (fx< now-ms start-ms)
+             (fx> (fx- now-ms start-ms) (SAE-TIMEOUT-MS)))
+         (res/Err "ERR_NET_TIMEOUT: SAE commit timed out (> 2000 ms)"))
+        ((or (not (fx= (len peer-scalar-digest) 32)) (not (fx= (len peer-elem-digest) 32)))
+         (res/Err "ERR_ARG: peer SAE commit digests must be 32 bytes"))
+        ((not (owe-pubkey-len-ok-p peer-elem-pub))
+         (res/Err "ERR_NET_PROTO: peer SAE element public key must be 32 or 64 bytes"))
+        ((and (cr/ct-eq peer-scalar-digest (wpa3session-own-scalar-digest sess))
+              (cr/ct-eq peer-elem-digest (wpa3session-own-elem-digest sess)))
+         (res/Err "ERR_NET_PROTO: SAE reflection attack detected"))
+        (t
+         (let ((s2 (session-with-sae
+                     sess 0 (wpa3session-sae-retries sess)
+                     (wpa3session-anti-clog-used sess) start-ms
+                     (wpa3session-own-scalar-digest sess)
+                     (wpa3session-own-elem-digest sess) t t nil))
+               (ops (list (abi/WlOpSaeH2ePt pass-slot ssid identifier pt-dst)
+                          (abi/WlOpP256Ecdh own-priv-slot peer-elem-pub (wpa3session-ss-slot sess))
+                          (abi/WlOpHmacSha256 (wpa3session-ss-slot sess) kdf-salt
+                                              (wpa3session-keyseed-slot sess))
+                          (abi/WlOpKdfSha256_512
+                            (wpa3session-keyseed-slot sess) "SAE KCK and PMK" kdf-ctx
+                            (wpa3session-sae-kck-slot sess)
+                            (wpa3session-pmk-slot sess)))))
+           (res/Ok (cons s2 ops)))))))
+
+  ;; Process peer SAE-H2E Confirm: verify commit order, timeout, and constant-time tag before phase 1.
+  (def wpa3-sae-on-confirm-rx ((sess Wpa3Session) (send-confirm i64) (peer-confirm str)
+                               (expected-confirm str) (confirm-msg str)
+                               (confirm-dst abi/KeySlotId) (now-ms i64))
+      -> (res/Result (pair Wpa3Session (list abi/WlCryptoOp)) str)
+    (let ((start-ms (wpa3session-sae-start-ms sess)))
+      (cond
+        ((not (and (fx= (wpa3session-auth-mode sess) 1) (fx= (wpa3session-phase sess) 0)))
+         (res/Err "ERR_STATE: SAE confirm RX requires auth-mode 1 in phase 0"))
+        ((not (wpa3session-sae-commit-sent sess))
+         (res/Err "ERR_STATE: SAE confirm received before own commit sent"))
+        ((not (wpa3session-sae-commit-rx sess))
+         (res/Err "ERR_STATE: SAE confirm received before peer commit"))
+        ((fx< send-confirm 1)
+         (res/Err "ERR_NET_PROTO: SAE send-confirm counter must be >= 1"))
+        ((or (not (fx= (len peer-confirm) 32)) (not (fx= (len expected-confirm) 32)))
+         (res/Err "ERR_NET_PROTO: SAE peer and expected confirm tags must be 32 bytes"))
+        ((fx< (len confirm-msg) 2)
+         (res/Err "ERR_ARG: SAE confirm message transcript too short"))
+        ((or (not (wla/os-wl-valid-ts-p now-ms))
+             (fx< now-ms start-ms)
+             (fx> (fx- now-ms start-ms) (SAE-TIMEOUT-MS)))
+         (res/Err "ERR_NET_TIMEOUT: SAE confirm timed out (> 2000 ms)"))
+        ((not (cr/ct-eq peer-confirm expected-confirm))
+         (res/Err "ERR_NET_PROTO: SAE peer confirm tag verification failed"))
+        (t
+         (let ((s2 (session-with-sae
+                     sess 1 (wpa3session-sae-retries sess)
+                     (wpa3session-anti-clog-used sess) start-ms
+                     (wpa3session-own-scalar-digest sess)
+                     (wpa3session-own-elem-digest sess) t t t))
+               (ops (list (abi/WlOpHmacSha256 (wpa3session-sae-kck-slot sess) confirm-msg confirm-dst))))
+           (res/Ok (cons s2 ops)))))))
+
+  ;; Initialize a non-transition IPv6 OWE session (auth-mode 2, phase 0) after validating suite.
+  (def wpa3-owe-start ((attempt-id i64) (bssid str) (own-mac str) (snonce str) (rsne-bytes str)
+                       (suite Wpa3BssSuite) (qual-ext-auth i64) (entropy-ok i64)
+                       (slots Wpa3KeySlots)) -> (res/Result Wpa3Session str)
+    (cond
+      ((not (fx= (wpa3bsssuite-auth-mode suite) 2))
+       (res/Err "ERR_PERM: wpa3-owe-start requires auth-mode 2"))
+      ((not (fx= (wpa3bsssuite-owe-transition suite) 0))
+       (res/Err "ERR_PERM: OWE transition mode rejected"))
+      (t
+       (match (wpa3-validate-bss-suite suite qual-ext-auth entropy-ok)
+         ((res/Err e) (res/Err e))
+         ((res/Ok _)
+          (session-init 2 attempt-id bssid own-mac snonce rsne-bytes slots))))))
+
+  ;; Process OWE Association Response (Group 19 P-256), enforcing exact 32 or 64 B public keys.
+  (def wpa3-owe-on-assoc-resp ((sess Wpa3Session) (dh-group i64) (owe-transition i64)
+                               (own-priv-slot abi/KeySlotId) (own-pub-c str) (peer-pub-a str)
+                               (z-slot abi/KeySlotId) (prk-slot abi/KeySlotId))
+      -> (res/Result (pair Wpa3Session (pair (list abi/WlCryptoOp) str)) str)
+    (cond
+      ((not (and (fx= (wpa3session-auth-mode sess) 2) (fx= (wpa3session-phase sess) 0)))
+       (res/Err "ERR_STATE: OWE assoc response requires auth-mode 2 in phase 0"))
+      ((not (fx= owe-transition 0))
+       (res/Err "ERR_PERM: OWE transition mode rejected"))
+      ((not (fx= dh-group 19))
+       (res/Err "ERR_PERM: OWE requires RFC 8110 Group 19 (NIST P-256)"))
+      ((or (not (owe-pubkey-len-ok-p own-pub-c)) (not (owe-pubkey-len-ok-p peer-pub-a)))
+       (res/Err "ERR_NET_PROTO: OWE Group 19 public key must be exactly 32 or 64 bytes"))
+      ((cr/ct-eq own-pub-c peer-pub-a)
+       (res/Err "ERR_NET_PROTO: OWE peer public key matches own key"))
+      (t
+       (let* ((salt (cat own-pub-c peer-pub-a (bytes-byte 19) (bytes-byte 0)))
+              (pmkid (sub (cr/sha256 (cat own-pub-c peer-pub-a)) 0 16))
+              (s2 (session-with-eapol sess 1 "" nil 0 0 nil nil nil 0))
+              (ops (list (abi/WlOpP256Ecdh own-priv-slot peer-pub-a z-slot)
+                         (abi/WlOpHkdfExtract salt z-slot prk-slot)
+                         (abi/WlOpHkdfExpand prk-slot "OWE Key Generation" 32 (wpa3session-pmk-slot sess)))))
+         (res/Ok (cons s2 (cons ops pmkid)))))))
+
+  ;; --- 6. EAPOL-Key Wire Codec & Classifier ---
+
+  ;; Encode a structured EapolKeyPdu into canonical big-endian IEEE 802.1X wire bytes.
+  (def wpa3-encode-eapol-key ((p EapolKeyPdu)) -> (res/Result str str)
+    (let ((kd (eapolkeypdu-key-data p))
+          (ver (eapolkeypdu-ver p))
+          (rc-hi (eapolkeypdu-rc-hi p))
+          (rc-lo (eapolkeypdu-rc-lo p)))
+      (cond
+        ((or (fx< ver 1) (fx> ver 3))
+         (res/Err "ERR_ARG: EAPOL version must be 1, 2, or 3"))
+        ((not (fx= (eapolkeypdu-pdu-type p) 3))
+         (res/Err "ERR_ARG: EAPOL packet type must be 3 (EAPOL-Key)"))
+        ((not (key-info-widths-ok-p p))
+         (res/Err "ERR_ARG: EAPOL Key Information or key-len field exceeds wire width"))
+        ((not (fx= (len (eapolkeypdu-anonce p)) 32))
+         (res/Err "ERR_ARG: EAPOL nonce must be 32 bytes"))
+        ((not (fx= (len (eapolkeypdu-key-rsc p)) 8))
+         (res/Err "ERR_ARG: EAPOL key-rsc must be 8 bytes"))
+        ((not (fx= (len (eapolkeypdu-mic p)) 16))
+         (res/Err "ERR_ARG: EAPOL MIC must be 16 bytes"))
+        ((or (fx< rc-hi 0) (fx> rc-hi 4294967295) (fx< rc-lo 0) (fx> rc-lo 4294967295))
+         (res/Err "ERR_ARG: EAPOL replay counter halves must be u32"))
+        ((fx> (len kd) 65440)
+         (res/Err "ERR_SIZE: EAPOL key-data exceeds u16 body limit"))
+        (t
+         (let* ((kd-len (len kd))
+                (body-len (fx+ 95 kd-len))
+                (ki (pack-key-info p))
+                ((sb !strbuf) (strbuf-new (fx+ 4 body-len)))
+                ((sb !strbuf) (strbuf-push-byte! sb ver))
+                ((sb !strbuf) (strbuf-push-byte! sb 3))
+                ((sb !strbuf) (push-u16-be sb body-len))
+                ((sb !strbuf) (strbuf-push-byte! sb (fxand (eapolkeypdu-desc-type p) 255)))
+                ((sb !strbuf) (push-u16-be sb ki))
+                ((sb !strbuf) (push-u16-be sb (eapolkeypdu-key-len p)))
+                ((sb !strbuf) (push-u32-be sb rc-hi))
+                ((sb !strbuf) (push-u32-be sb rc-lo))
+                ((sb !strbuf) (strbuf-push-str! sb (eapolkeypdu-anonce p)))
+                ((sb !strbuf) (strbuf-push-str! sb (zero-str 16)))
+                ((sb !strbuf) (strbuf-push-str! sb (eapolkeypdu-key-rsc p)))
+                ((sb !strbuf) (strbuf-push-str! sb (zero-str 8)))
+                ((sb !strbuf) (strbuf-push-str! sb (eapolkeypdu-mic p)))
+                ((sb !strbuf) (push-u16-be sb kd-len))
+                ((sb !strbuf) (strbuf-push-str! sb kd)))
+           (res/Ok (strbuf-to-str sb)))))))
+
+  ;; Parse raw IEEE 802.1X EAPOL-Key wire bytes with strict length, zero-IV/ID, and bitfield checks.
+  (def wpa3-parse-eapol-key ((pdu str)) -> (res/Result EapolKeyPdu str)
+    (let ((n (len pdu)))
+      (if (fx< n 99)
+        (res/Err "ERR_SIZE: EAPOL-Key PDU shorter than 99 bytes")
+        (let* ((ver (byte pdu 0))
+               (ptype (byte pdu 1))
+               (body-len (bytes-u16be-at pdu 2))
+               (kd-len (bytes-u16be-at pdu 97))
+               (ki (bytes-u16be-at pdu 5))
+               (key-len (bytes-u16be-at pdu 7))
+               (pw (fxand (fxshr ki 3) 1))
+               (ekd (fxand (fxshr ki 12) 1))
+               (ekd-ok (or (fx= ekd 0) (and (fx>= kd-len 24) (fx= (fxand kd-len 7) 0))))
+               (iv-or (fxor (fxor (bytes-u32-at pdu 49) (bytes-u32-at pdu 53))
+                            (fxor (bytes-u32-at pdu 57) (bytes-u32-at pdu 61))))
+               (id-or (fxor (bytes-u32-at pdu 73) (bytes-u32-at pdu 77))))
+          (cond
+            ((or (fx< ver 1) (fx> ver 3))
+             (res/Err "ERR_NET_PROTO: EAPOL version must be 1, 2, or 3"))
+            ((not (fx= ptype 3))
+             (res/Err "ERR_NET_PROTO: EAPOL type must be 3 (EAPOL-Key)"))
+            ((not (fx= body-len (fx+ 95 kd-len)))
+             (res/Err "ERR_NET_PROTO: EAPOL body-len mismatch with key-data length"))
+            ((not (fx= n (fx+ 4 body-len)))
+             (res/Err "ERR_NET_PROTO: trailing bytes in EAPOL-Key PDU"))
+            ((not (fx= iv-or 0))
+             (res/Err "ERR_NET_PROTO: EAPOL Key IV (bytes 49..65) must be all zeros"))
+            ((not (fx= id-or 0))
+             (res/Err "ERR_NET_PROTO: EAPOL Key ID/Reserved (bytes 73..81) must be all zeros"))
+            ((and (fx= pw 0) (not (fx= key-len 0)))
+             (res/Err "ERR_NET_PROTO: GTK EAPOL-Key must have key_len == 0"))
+            ((not ekd-ok)
+             (res/Err "ERR_NET_PROTO: encrypted EAPOL key-data must be >= 24 bytes and 8-byte aligned"))
+            (t
+             (let* ((desc-type (byte pdu 4))
+                    (rc-hi (bytes-u32be-at pdu 9))
+                    (rc-lo (bytes-u32be-at pdu 13))
+                    (desc-ver (fxand ki 7))
+                    (kidx (fxand (fxshr ki 4) 3))
+                    (inst (fxand (fxshr ki 6) 1))
+                    (ack (fxand (fxshr ki 7) 1))
+                    (kmic (fxand (fxshr ki 8) 1))
+                    (sec (fxand (fxshr ki 9) 1))
+                    (ebit (fxand (fxshr ki 10) 1))
+                    (rbit (fxand (fxshr ki 11) 1))
+                    (smk (fxand (fxshr ki 13) 1))
+                    (resv (fxand (fxshr ki 14) 3))
+                    (extra-zero (and (fx= kidx 0) (fx= smk 0) (fx= resv 0)))
+                    (klen-ok (if (fx= pw 1) (fx= key-len 16) (fx= key-len 0))))
+               (res/Ok (make-eapolkeypdu
+                         ver ptype body-len desc-type desc-ver pw kidx inst ack kmic sec
+                         ebit rbit ekd smk resv key-len rc-hi rc-lo
+                         (sub pdu 17 49) (sub pdu 65 73) (sub pdu 81 97)
+                         (sub pdu 99 n) klen-ok extra-zero)))))))))
+
+  ;; Classify a parsed EAPOL-Key PDU into PTK-M1 (1), PTK-M3 (2), GTK-M1 (3), or invalid (0).
+  (def wpa3-eapol-classify-msg ((pdu EapolKeyPdu)) -> i64
+    (let ((pw (eapolkeypdu-pairwise pdu))
+          (ack (eapolkeypdu-key-ack pdu))
+          (mic (eapolkeypdu-key-mic pdu))
+          (inst (eapolkeypdu-install pdu))
+          (sec (eapolkeypdu-secure pdu))
+          (enc (eapolkeypdu-enc-kd pdu)))
+      (cond
+        ((and (fx= pw 1) (fx= ack 1) (fx= mic 0) (fx= inst 0) (fx= sec 0) (fx= enc 0))
+         (EAPOL-MSG-PTK-M1))
+        ((and (fx= pw 1) (fx= ack 1) (fx= mic 1) (fx= inst 1) (fx= sec 1) (fx= enc 1))
+         (EAPOL-MSG-PTK-M3))
+        ((and (fx= pw 0) (fx= ack 1) (fx= mic 1) (fx= inst 0) (fx= sec 1) (fx= enc 1))
+         (EAPOL-MSG-GTK-M1))
+        (t 0))))
+
+  ;; --- 7. EAPOL-Key RX Step & Key Installation Commit ---
+
+  ;; Handle validated PTK-M1: record anonce without advancing last-rc, emit KDF-384 + MIC ops, build M2.
+  (def- handle-ptk-m1 ((sess Wpa3Session) (pdu EapolKeyPdu)) -> (res/Result EapolRxStepOut str)
+    (let* ((anonce (eapolkeypdu-anonce pdu))
+           (snonce (wpa3session-snonce sess))
+           (s2 (session-with-eapol
+                 sess 2 anonce (wpa3session-has-last-rc sess)
+                 (wpa3session-last-rc-hi sess) (wpa3session-last-rc-lo sess)
+                 (wpa3session-ptk-installed sess)
+                 (wpa3session-m3-verified sess) (wpa3session-gtk-m1-verified sess)
+                 (wpa3session-pending-install-kind sess))))
+      (match (build-eapol-resp 1 0 16 (eapolkeypdu-rc-hi pdu) (eapolkeypdu-rc-lo pdu)
+                               snonce (wpa3session-rsne-bytes sess))
+        ((res/Err e) (res/Err e))
+        ((res/Ok m2-bytes)
+         (let* ((ctx (cat (ordered-cat (wpa3session-own-mac sess) (wpa3session-bssid sess))
+                          (ordered-cat snonce anonce)))
+                (kdf-op (abi/WlOpKdfSha256_384
+                          (wpa3session-pmk-slot sess) "Pairwise key expansion" ctx
+                          (wpa3session-ptk-kck-slot sess)
+                          (wpa3session-ptk-kek-slot sess)
+                          (wpa3session-ptk-tk-slot sess)))
+                (mic-op (eapol-mic-op s2 m2-bytes)))
+           (res/Ok (make-eapolrxstepout s2 (list kdf-op mic-op) m2-bytes nil)))))))
+
+  ;; Handle validated PTK-M3: unwrap into kd-slot, set m3-verified on first M3, exact M4 bytes on retx.
+  (def- handle-ptk-m3 ((sess Wpa3Session) (pdu EapolKeyPdu)) -> (res/Result EapolRxStepOut str)
+    (let* ((rc-hi (eapolkeypdu-rc-hi pdu))
+           (rc-lo (eapolkeypdu-rc-lo pdu))
+           (retx (wpa3session-ptk-installed sess))
+           (s2 (session-with-eapol
+                 sess (wpa3session-phase sess) (wpa3session-anonce sess)
+                 t rc-hi rc-lo retx
+                 (if retx (wpa3session-m3-verified sess) t)
+                 (wpa3session-gtk-m1-verified sess)
+                 (if retx (wpa3session-pending-install-kind sess) 1))))
+      (match (build-eapol-resp 1 1 0 rc-hi rc-lo (zero-str 32) "")
+        ((res/Err e) (res/Err e))
+        ((res/Ok m4-bytes)
+         (let ((mic-op (eapol-mic-op s2 m4-bytes)))
+           (if retx
+             (res/Ok (make-eapolrxstepout s2 (list mic-op) m4-bytes t))
+             (let ((unwrap-op (abi/WlOpAes128KwUnwrap
+                                (wpa3session-ptk-kek-slot sess)
+                                (eapolkeypdu-key-data pdu)
+                                (wpa3session-kd-slot sess)))
+                   (fp-op (abi/WlOpKeyFingerprint (wpa3session-ptk-tk-slot sess))))
+               (res/Ok (make-eapolrxstepout s2 (list unwrap-op fp-op mic-op) m4-bytes nil)))))))))
+
+  ;; Handle validated GTK-M1: unwrap into kd-slot, set gtk-m1-verified, emit fp + MIC ops, build GTK-M2.
+  (def- handle-gtk-m1 ((sess Wpa3Session) (pdu EapolKeyPdu)) -> (res/Result EapolRxStepOut str)
+    (let* ((rc-hi (eapolkeypdu-rc-hi pdu))
+           (rc-lo (eapolkeypdu-rc-lo pdu))
+           (s2 (session-with-eapol
+                 sess (wpa3session-phase sess) (wpa3session-anonce sess)
+                 t rc-hi rc-lo (wpa3session-ptk-installed sess)
+                 (wpa3session-m3-verified sess) t 2)))
+      (match (build-eapol-resp 0 1 0 rc-hi rc-lo (zero-str 32) "")
+        ((res/Err e) (res/Err e))
+        ((res/Ok m2-bytes)
+         (let ((unwrap-op (abi/WlOpAes128KwUnwrap
+                            (wpa3session-ptk-kek-slot sess)
+                            (eapolkeypdu-key-data pdu)
+                            (wpa3session-kd-slot sess)))
+               (fp-op (abi/WlOpKeyFingerprint (wpa3session-kd-slot sess)))
+               (mic-op (eapol-mic-op s2 m2-bytes)))
+           (res/Ok (make-eapolrxstepout s2 (list unwrap-op fp-op mic-op) m2-bytes nil)))))))
+
+  ;; Parse and gate an incoming EAPOL-Key PDU through os-wl-eapol-rx-ok, returning EapolRxStepOut.
+  (def wpa3-eapol-rx-step ((sess Wpa3Session) (pdu-bytes str) (rx-attempt-id i64)
+                           (mic-ok bool) (kde-valid bool) (rsne-match bool)
+                           (rfkill i64) (quarantined i64)) -> (res/Result EapolRxStepOut str)
+    (match (wpa3-parse-eapol-key pdu-bytes)
+      ((res/Err e) (res/Err e))
+      ((res/Ok pdu)
+       (let* ((msg-kind (wpa3-eapol-classify-msg pdu))
+              (att-eq (b2i (fx= rx-attempt-id (wpa3session-attempt-id sess))))
+              (anonce-eq (b2i (and (fx= (len (wpa3session-anonce sess)) 32)
+                                   (cr/ct-eq (eapolkeypdu-anonce pdu) (wpa3session-anonce sess)))))
+              (ok (wla/os-wl-eapol-rx-ok
+                    msg-kind (wpa3session-phase sess)
+                    (eapolkeypdu-desc-type pdu) (eapolkeypdu-desc-ver pdu)
+                    (eapolkeypdu-req-bit pdu) (eapolkeypdu-err-bit pdu)
+                    (b2i (eapolkeypdu-key-info-extra-zero pdu))
+                    (b2i (eapolkeypdu-hdr-len-ok pdu))
+                    (eapolkeypdu-pairwise pdu) (eapolkeypdu-key-ack pdu)
+                    (eapolkeypdu-key-mic pdu) (eapolkeypdu-install pdu)
+                    (eapolkeypdu-secure pdu) (eapolkeypdu-enc-kd pdu)
+                    att-eq (b2i mic-ok) (b2i rsne-match) anonce-eq (b2i kde-valid)
+                    (b2i (wpa3session-has-last-rc sess))
+                    (eapolkeypdu-rc-hi pdu) (eapolkeypdu-rc-lo pdu)
+                    (wpa3session-last-rc-hi sess) (wpa3session-last-rc-lo sess)
+                    (b2i (wpa3session-ptk-installed sess)) rfkill quarantined)))
+         (cond
+           ((not ok)
+            (res/Err "ERR_NET_PROTO: EAPOL-Key rejected by os-wl-eapol-rx-ok"))
+           ((fx= msg-kind (EAPOL-MSG-PTK-M1)) (handle-ptk-m1 sess pdu))
+           ((fx= msg-kind (EAPOL-MSG-PTK-M3)) (handle-ptk-m3 sess pdu))
+           ((fx= msg-kind (EAPOL-MSG-GTK-M1)) (handle-gtk-m1 sess pdu))
+           (t (res/Err "ERR_NET_PROTO: unclassified EAPOL-Key message")))))))
+
+  ;; Commit a derived PTK/GTK/IGTK install through os-wl-key-install-ok with verified-message gating.
+  (def wpa3-commit-key-install ((sess Wpa3Session) (key-kind i64) (key-idx i64)
+                                (slot abi/KeySlotId) (key-fp str) (key-nonzero bool)
+                                (rsc-bytes str) (rfkill i64) (quarantined i64))
+      -> (res/Result (pair Wpa3Session WlanKeyCmd) str)
+    (cond
+      ((not (or (fx= key-kind 1) (fx= key-kind 2) (fx= key-kind 3)))
+       (res/Err "ERR_ARG: key-kind must be 1 (PTK), 2 (GTK), or 3 (IGTK)"))
+      ((not (fx= (len key-fp) 32))
+       (res/Err "ERR_ARG: key fingerprint must be 32 bytes"))
+      (t
+       (let* ((ptk-key (cat (wpa3session-bssid sess) (wpa3session-anonce sess)
+                            (wpa3session-snonce sess) key-fp))
+              (already (cond
+                         ((fx= key-kind 1) (ct-member-p ptk-key (wpa3session-seen-ptk-keys sess)))
+                         ((fx= key-kind 2) (ct-member-p key-fp (wpa3session-seen-gtk-fps sess)))
+                         (t (ct-member-p key-fp (wpa3session-seen-igtk-fps sess)))))
+              (rsc-ok (cond
+                        ((fx= key-kind 1) (rsc6-all-zero-p rsc-bytes))
+                        (t (fx= (len rsc-bytes) 6))))
+              (m3-v (wpa3session-m3-verified sess))
+              (gtk-v (wpa3session-gtk-m1-verified sess))
+              (verified-ok (cond
+                             ((fx= key-kind 1) (and m3-v (fx>= (wpa3session-phase sess) 2)))
+                             ((fx= key-kind 2) (and (or m3-v gtk-v) (or (fx= key-idx 1) (fx= key-idx 2))))
+                             (t (and (or m3-v gtk-v) (or (fx= key-idx 4) (fx= key-idx 5))))))
+              (allowed (wla/os-wl-key-install-ok
+                         key-kind 16 (b2i key-nonzero) (b2i already)
+                         (b2i rsc-ok) (b2i verified-ok) rfkill quarantined)))
+         (cond
+           ((not key-nonzero)
+            (let ((s-dead (session-with-keys
+                            sess 0 nil (wpa3session-seen-ptk-keys sess)
+                            (wpa3session-seen-gtk-fps sess) (wpa3session-seen-igtk-fps sess)
+                            (wpa3session-gtk-rsc-floor sess) (wpa3session-igtk-ipn-floor sess))))
+              (res/Ok (cons s-dead (KeyCmdDisassocWipeAll "ERR_STATE: all-zero key rejected")))))
+           (already
+            (let ((s-dead (session-with-keys
+                            sess 0 nil (wpa3session-seen-ptk-keys sess)
+                            (wpa3session-seen-gtk-fps sess) (wpa3session-seen-igtk-fps sess)
+                            (wpa3session-gtk-rsc-floor sess) (wpa3session-igtk-ipn-floor sess))))
+              (res/Ok (cons s-dead (KeyCmdDisassocWipeAll "ERR_STATE: KRACK key replay rejected")))))
+           ((not allowed)
+            (res/Err "ERR_STATE: key install rejected by os-wl-key-install-ok"))
+           ((fx= key-kind 1)
+            (let ((s2 (session-with-keys
+                        sess 3 t (cons ptk-key (wpa3session-seen-ptk-keys sess))
+                        (wpa3session-seen-gtk-fps sess) (wpa3session-seen-igtk-fps sess)
+                        (wpa3session-gtk-rsc-floor sess) (wpa3session-igtk-ipn-floor sess))))
+              (res/Ok (cons s2 (KeyCmdInstallPtk slot key-fp)))))
+           ((fx= key-kind 2)
+            (let ((s2 (session-with-keys
+                        sess (wpa3session-phase sess) (wpa3session-ptk-installed sess)
+                        (wpa3session-seen-ptk-keys sess)
+                        (cons key-fp (wpa3session-seen-gtk-fps sess))
+                        (wpa3session-seen-igtk-fps sess)
+                        rsc-bytes (wpa3session-igtk-ipn-floor sess))))
+              (res/Ok (cons s2 (KeyCmdInstallGtk key-idx slot key-fp rsc-bytes)))))
+           (t
+            (let ((s2 (session-with-keys
+                        sess (wpa3session-phase sess) (wpa3session-ptk-installed sess)
+                        (wpa3session-seen-ptk-keys sess)
+                        (wpa3session-seen-gtk-fps sess)
+                        (cons key-fp (wpa3session-seen-igtk-fps sess))
+                        (wpa3session-gtk-rsc-floor sess) rsc-bytes)))
+              (res/Ok (cons s2 (KeyCmdInstallIgtk key-idx slot key-fp rsc-bytes))))))))))
+
+  ;; --- 8. Zero-Alloc Affine Packet-Buffer EAPOL-Key Fast Path ---
+
+  ;; Required byte size of the reusable !u8-vec output buffer for wpa3-parse-eapol-key-buf!.
+  ;; Holds the full validated EAPOL-Key wire frame (up to 163 B for kd_len <= 64):
+  ;; out[4]=desc_type (2 when valid, 0 on error), out[5..7]=key_info, out[9..17]=rc,
+  ;; out[17..49]=anonce, out[65..73]=rsc, out[81..97]=mic, out[97..99]=kd_len (BE), out[99..99+kd_len]=kd.
+  (def WPA3-EAPOL-OUT-BYTES () -> i64 164)
+
+  ;; Classify a validated EAPOL-Key output buffer from wpa3-parse-eapol-key-buf! (0=invalid, 1=M1, 2=M3, 3=GTK-M1).
+  (def wpa3-eapol-buf-cls ((out &u8-vec)) -> i64
+    (if (or (fx< (u8-vec-len out) 164) (not (fx= (u8-vec-ref out 4) 2)))
+      0
+      (let ((ki (u8-vec-u16-at out 5)))
+        (cond
+          ((fx= ki 51219) (EAPOL-MSG-PTK-M3))
+          ((fx= ki 34816) (EAPOL-MSG-PTK-M1))
+          ((fx= ki 32787) (EAPOL-MSG-GTK-M1))
+          (t 0)))))
+
+  ;; Read big-endian key_data length from a validated wpa3-parse-eapol-key-buf! output buffer (0 if invalid).
+  (def wpa3-eapol-buf-kd-len ((out &u8-vec)) -> i64
+    (if (or (fx< (u8-vec-len out) 164) (not (fx= (u8-vec-ref out 4) 2)))
+      0
+      (let ((raw (u8-vec-u16-at out 97)))
+        (fxor (fxshl (fxand raw 255) 8) (fxshr raw 8)))))
+
+  ;; General zero-alloc EAPOL-Key parser handling M1, GTK-M1, variable key-data lengths (<= 64 B), and error cases.
+  ;; On error clears out[4..8) (desc_type/key_info) and out[97..99) (kd_len) so cls and kd-len read 0.
+  (def- wpa3-parse-eapol-key-general! ((pdu &u8-vec) (n i64) (out !u8-vec)) -> !u8-vec
+    (if (or (fx< n 99) (fx> n 163) (fx> n (u8-vec-len pdu)))
+      (u8-vec-set-u16 (u8-vec-set-u32 out 4 0) 97 0)
+      (let* ((kd-len (fx- n 99))
+             (w0 (u8-vec-u32-at pdu 0))
+             (ver (fxand w0 255))
+             (w5 (u8-vec-u32-at pdu 5))
+             (ki-raw (fxand w5 65535))
+             (kl-raw (fxshr w5 16))
+             (cls (cond ((fx= ki-raw 51219) (EAPOL-MSG-PTK-M3))
+                        ((fx= ki-raw 34816) (EAPOL-MSG-PTK-M1))
+                        ((fx= ki-raw 32787) (EAPOL-MSG-GTK-M1))
+                        (t 0))))
+        (if (or (fx= cls 0) (fx< ver 1) (fx> ver 3)
+                (not (fx= (fxshr w0 8) (fxor 3 (fxshl (fx- n 4) 16))))
+                (not (fx= (u8-vec-ref pdu 4) 2))
+                (not (fx= (u8-vec-u16-at pdu 97) (fxshl kd-len 8)))
+                (not (fx= (fxand ki-raw 14316) 0))
+                (not (fx= kl-raw (fxshl (fxand ki-raw 2048) 1)))
+                (and (not (fx= (fxand ki-raw 16) 0))
+                     (or (fx< kd-len 24) (not (fx= (fxand kd-len 7) 0))))
+                (not (fx= (fxor (fxor (fxor (u8-vec-u32-at pdu 49) (u8-vec-u32-at pdu 53))
+                                      (fxor (u8-vec-u32-at pdu 57) (u8-vec-u32-at pdu 61)))
+                                (fxor (u8-vec-u32-at pdu 73) (u8-vec-u32-at pdu 77)))
+                          0)))
+          (u8-vec-set-u16 (u8-vec-set-u32 out 4 0) 97 0)
+          (u8-vec-copy out 0 pdu 0 n)))))
+
+  ;; Parse, validate, extract fields, and classify an EAPOL-Key frame in place without heap allocation.
+  ;; Supports key-data up to 64 B (use wpa3-parse-eapol-key for larger frames). Returns out untouched if len < 164.
+  ;; Checks desc_ver==0, kidx==0, err/req/smk/reserved==0, zero IV/ID, copies validated wire frame into out[0..n)
+  ;; via a single frameless u8-vec-copy (clearing out[4..8) and out[97..99) on error). Callers must check
+  ;; (wpa3-eapol-buf-cls out) > 0 before reading payload offsets.
+  (def wpa3-parse-eapol-key-buf! ((pdu &u8-vec) (n i64) (out !u8-vec)) -> !u8-vec
+    (cond
+      ((fx< (u8-vec-len out) 164) out)
+      ((and (fx= n 123) (fx>= (u8-vec-len pdu) 123))
+       (let* ((z (fxor (fxor (fxor (u8-vec-u32-at pdu 49) (u8-vec-u32-at pdu 53))
+                             (fxor (u8-vec-u32-at pdu 57) (u8-vec-u32-at pdu 61)))
+                       (fxor (u8-vec-u32-at pdu 73) (u8-vec-u32-at pdu 77))))
+              (bad (fxor (fxor (fxxor (u8-vec-u32-at pdu 2) 318928640)
+                               (fxxor (u8-vec-u32-at pdu 5) 268486675))
+                         (fxor (fxxor (u8-vec-u16-at pdu 97) 6144) z)))
+              (w0 (u8-vec-u16-at pdu 0)))
+         (if (and (fx= bad 0) (fx>= w0 769) (fx<= w0 771))
+           (u8-vec-copy out 0 pdu 0 123)
+           (wpa3-parse-eapol-key-general! pdu n out))))
+      (t (wpa3-parse-eapol-key-general! pdu n out)))))

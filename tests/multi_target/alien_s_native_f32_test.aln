@@ -1,0 +1,832 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/alien_s_native_f32_test.aln
+;;; P2 Native Scalar `f32` Codegen + Loop Constant Hoisting (`--alien-s --allow-fp-simd`):
+;;;   1. Disassembly assertions proving ZERO `cvtss2sd`/`cvtsd2ss` on x86-64 and ZERO `fcvt d,s`/`fcvt s,d` on AArch64,
+;;;      positive presence of native single-precision `subss`/`divss`/`sqrtss`/`ucomiss`/`minss`/`maxss` (x86-64)
+;;;      and `fadd s`/`fsub s`/`fmul s`/`fdiv s`/`fsqrt s`/`fneg s`/`fabs s`/`fcmp s`/`fcsel s`/`fmov s, #imm` (AArch64),
+;;;      plus loop-invariant `f32` constant hoisting out of hot loops on both ISAs.
+;;;   2. IEEE-754 edge cases (subnormals, -0.0/+0.0, +/-Inf, NaN payloads, tie-to-even boundaries, all 6 comparisons)
+;;;      and RT audio DSP loops verified bit-for-bit against C `clang -O2 -ffp-contract=off` on BOTH native x86-64
+;;;      AND `qemu-aarch64`.
+;;;   3. Full `--verify-ir` PASS across `x86-64-none`, `aarch64-none`, `aarch64-apple-none` (-O1/-O2/-Os), plus
+;;;      fail-closed IRV negative tests for every newly emitted x86-64 (413..418) and AArch64 (`s`-reg) opcode.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Assert `ok` and print `[PASS]` or fail immediately with `[FAIL]`.
+(def- nf-check ((label str) (ok bool)) -> bool !io
+  (if ok (progn (print (cat "[PASS] " label)) t) (error (cat "[FAIL] " label))))
+
+;; Resolve a repo-relative build binary with optional environment override.
+(def- nf-bin ((env str) (rel str)) -> str (!fs-ro !exec)
+  (let ((v (sh/getenv env))) (if (and (stringp v) (fx> (len v) 0) (sh/file-p v)) v rel)))
+
+;; Run command expecting exit code 0, returning combined output.
+(def- nf-ok ((label str) (argv (list str))) -> str (!io !exec)
+  (let ((r (sys-exec argv "")))
+    (if (fx= (at r 0) 0)
+      (progn (nf-check label t) (cat (at r 1) (at r 2)))
+      (error (cat "[FAIL] " label " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))))))
+
+;; Run command expecting non-zero exit code and substring `need` in output.
+(def- nf-fail ((label str) (need str) (argv (list str))) -> bool (!io !exec)
+  (let* ((r (sys-exec argv "")) (rc (at r 0)) (out (cat (at r 1) (at r 2))))
+    (cond
+      ((fx= rc 0) (error (cat "[FAIL] " label ": expected failure, got rc=0\n" out)))
+      ((and (fx> (len need) 0) (not (s/contains out need)))
+       (error (cat "[FAIL] " label ": expected '" need "' in output, got:\n" out)))
+      (t (nf-check label t)))))
+
+;; Locate `qemu-aarch64` via PATH, `/usr/local/bin`, or `$HOME/bin`.
+(def- nf-find-qemu () -> (? str) (!fs-ro !exec)
+  (let* ((w (sh/which "qemu-aarch64"))
+         (home (sh/getenv-or "HOME" ""))
+         (hb (if (fx> (len home) 0) (sh/path-join home "bin/qemu-aarch64") "")))
+    (cond
+      ((and (stringp w) (sh/exec-p w)) w)
+      ((sh/exec-p "/usr/local/bin/qemu-aarch64") "/usr/local/bin/qemu-aarch64")
+      ((and (fx> (len hb) 0) (sh/exec-p hb)) hb)
+      (t nil))))
+
+;; Locate `ld.lld` via PATH or `$HOME/.rustup` toolchain.
+(def- nf-find-lld () -> (? str) (!fs-ro !exec)
+  (let* ((w (sh/which "ld.lld"))
+         (home (sh/getenv-or "HOME" ""))
+         (rc (if (fx> (len home) 0)
+               (sh/path-join home ".rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld/ld.lld")
+               "")))
+    (cond
+      ((and (stringp w) (sh/exec-p w)) w)
+      ((and (fx> (len rc) 0) (sh/exec-p rc)) rc)
+      (t nil))))
+
+;; Locate `llvm-objdump` or `objdump`.
+(def- nf-find-objdump () -> (? str) (!fs-ro !exec)
+  (let ((lo (sh/which "llvm-objdump")) (od (sh/which "objdump")))
+    (cond ((and (stringp lo) (sh/exec-p lo)) lo) ((and (stringp od) (sh/exec-p od)) od) (t nil))))
+
+;; Little-endian unsigned 16/32/64-bit readers for ELF64 `.text` instruction-word inspection.
+(def- rd-u16 ((b str) (p i64)) -> i64 (fxor (byte b p) (fxshl (byte b (fx+ p 1)) 8)))
+(def- rd-u32 ((b str) (p i64)) -> i64 (fxor (rd-u16 b p) (fxshl (rd-u16 b (fx+ p 2)) 16)))
+(def- rd-u64 ((b str) (p i64)) -> i64 (+ (rd-u32 b p) (* (rd-u32 b (fx+ p 4)) 4294967296)))
+
+;; Read NUL-terminated section name at `off` in `b`.
+(def- cstr-at ((b str) (off i64) (i i64)) -> str
+  (if (or (fx>= i (len b)) (fx= (byte b i) 0)) (sub b off i) (cstr-at b off (fx+ i 1))))
+
+;; Locate `.text` section `(offset size)` in an ELF64 object file `b`.
+(def- elf-find-text ((b str) (shoff i64) (shnum i64) (sho i64) (i i64)) -> (vec i64)
+  (if (fx>= i shnum)
+    (vec 0 0)
+    (let* ((sh (fx+ shoff (fx* i 64)))
+           (nm (cstr-at b (fx+ sho (rd-u32 b sh)) (fx+ sho (rd-u32 b sh)))))
+      (if (equal nm ".text")
+        (vec (rd-u64 b (fx+ sh 24)) (rd-u64 b (fx+ sh 32)))
+        (elf-find-text b shoff shnum sho (fx+ i 1))))))
+
+;; Extract `(offset size)` of `.text` from ELF64 `b`.
+(def- elf-text-span ((b str)) -> (vec i64)
+  (let* ((shoff (rd-u64 b 40)) (shnum (rd-u16 b 60)) (shstr (rd-u16 b 62))
+         (sho (rd-u64 b (fx+ (fx+ shoff (fx* shstr 64)) 24))))
+    (elf-find-text b shoff shnum sho 0)))
+
+;; Count AArch64 32-bit single-precision opcodes and `fcvt` round-trips across `b[off..end)`.
+;; Vector slots: 0=fcvt_ds, 1=fcvt_sd, 2=fadd_s, 3=fsub_s, 4=fmul_s, 5=fdiv_s,
+;;               6=fsqrt_s, 7=fneg_s, 8=fabs_s, 9=fcmp_s, 10=fcsel_s, 11=fmov_si.
+(def- scan-a64-f32-loop ((b str) (off i64) (end i64) (c i64-vec)) -> i64-vec
+  (if (fx>= (fx+ off 4) (fx+ end 1))
+    c
+    (let* ((w (rd-u32 b off))
+           (m10 (fxand w 4294966272))
+           (m20 (fxand w 4292934656))
+           (mfc (fxand w 4292934687))
+           (mcs (fxand w 4292873216))
+           (mfi (fxand w 4292878304))
+           (c1 (cond
+                 ((fx= m10 505593856) (i64-vec-set c 0 (fx+ (i64-vec-ref c 0) 1)))
+                 ((fx= m10 509755392) (i64-vec-set c 1 (fx+ (i64-vec-ref c 1) 1)))
+                 ((fx= m20 505423872) (i64-vec-set c 2 (fx+ (i64-vec-ref c 2) 1)))
+                 ((fx= m20 505427968) (i64-vec-set c 3 (fx+ (i64-vec-ref c 3) 1)))
+                 ((fx= m20 505415680) (i64-vec-set c 4 (fx+ (i64-vec-ref c 4) 1)))
+                 ((fx= m20 505419776) (i64-vec-set c 5 (fx+ (i64-vec-ref c 5) 1)))
+                 ((fx= m10 505528320) (i64-vec-set c 6 (fx+ (i64-vec-ref c 6) 1)))
+                 ((fx= m10 505495552) (i64-vec-set c 7 (fx+ (i64-vec-ref c 7) 1)))
+                 ((fx= m10 505462784) (i64-vec-set c 8 (fx+ (i64-vec-ref c 8) 1)))
+                 ((fx= mfc 505421824) (i64-vec-set c 9 (fx+ (i64-vec-ref c 9) 1)))
+                 ((fx= mcs 505416704) (i64-vec-set c 10 (fx+ (i64-vec-ref c 10) 1)))
+                 ((fx= mfi 505417728) (i64-vec-set c 11 (fx+ (i64-vec-ref c 11) 1)))
+                 (t c))))
+      (scan-a64-f32-loop b (fx+ off 4) end c1))))
+
+;; Scan the first function (`f32_crossfade_div` starting at `off`) for `fmov s, #imm` before vs inside the loop.
+;; Returns `(vec pre-count body-count)` split at the first unconditional forward `b` (`0x14000000`..`0x17ffffff`).
+(def- scan-a64-hoist ((b str) (off i64) (end i64) (in-body bool) (pre i64) (body i64)) -> (vec i64)
+  (if (fx>= (fx+ off 4) (fx+ end 1))
+    (vec pre body)
+    (let* ((w (rd-u32 b off))
+           (is-ret (fx= w 3596551104))
+           (is-b (fx= (fxand w 4227858432) 335544320))
+           (is-fmov-si (fx= (fxand w 4292878304) 505417728)))
+      (cond
+        (is-ret (vec pre body))
+        ((and (not in-body) is-b) (scan-a64-hoist b (fx+ off 4) end t pre body))
+        (is-fmov-si
+         (scan-a64-hoist b (fx+ off 4) end in-body (if in-body pre (fx+ pre 1)) (if in-body (fx+ body 1) body)))
+        (t (scan-a64-hoist b (fx+ off 4) end in-body pre body))))))
+
+;; Scan AArch64 `.text` for backward `b.lt` loop bodies (`(w & 0xff00001f) == 0x5400000b`, negative `imm19`),
+;; returning `(list (cons insn-count snz-in-loop-count) ...)` in function order.
+(def- count-a64-snz-range ((b str) (p i64) (end i64) (acc i64)) -> i64
+  (if (fx>= p end)
+    acc
+    (let* ((w (rd-u32 b p))
+           (hit (or (fx= w 3534749712) (fx= (fxand w 4294966272) 505872384))))
+      (count-a64-snz-range b (fx+ p 4) end (if hit (fx+ acc 1) acc)))))
+
+(def- scan-a64-loops ((b str) (off i64) (end i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (fx>= (fx+ off 4) (fx+ end 1))
+    (reverse acc)
+    (let* ((w (rd-u32 b off))
+           (is-blt (fx= (fxand w 4278190111) 1409286155))
+           (imm19 (fxand (fxshr w 5) 524287)))
+      (if (and is-blt (fx>= imm19 262144))
+        (let* ((nins (fx- 524289 imm19))
+               (lstart (fx- off (fx* (fx- nins 1) 4)))
+               (snz-c (count-a64-snz-range b lstart (fx+ off 4) 0)))
+          (scan-a64-loops b (fx+ off 4) end (cons (cons nins snz-c) acc)))
+        (scan-a64-loops b (fx+ off 4) end acc)))))
+
+;; Extract disassembly lines of one function `<fn_name>:` up to the next function header or blank gap.
+(def- extract-fn-disasm-loop ((lines (list str)) (hdr str) (in-fn bool) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let ((ln (car lines)))
+      (cond
+        ((not in-fn)
+         (if (s/contains ln hdr)
+           (extract-fn-disasm-loop (cdr lines) hdr t (cons ln acc))
+           (extract-fn-disasm-loop (cdr lines) hdr nil acc)))
+        ((and (fx> (len ln) 0) (s/contains ln ">:") (not (s/contains ln hdr)))
+         (reverse acc))
+        (t (extract-fn-disasm-loop (cdr lines) hdr t (cons ln acc)))))))
+
+;; Verify x86-64 loop constant hoisting in `f32_crossfade_div`: 4 `movl $0x3f/bf...` before `jmp` and 0 in loop body.
+(def- check-x64-hoist-loop ((lines (list str)) (in-body bool) (pre i64) (body i64)) -> (vec i64)
+  (if (null lines)
+    (vec pre body)
+    (let* ((ln (car lines))
+           (is-jmp (and (not in-body) (s/contains ln "\tjmp")))
+           (is-ret (s/contains ln "\tret"))
+           (is-k (or (s/contains ln "3fa00000") (s/contains ln "3f000000")
+                     (s/contains ln "bf800000") (s/contains ln "3f800000"))))
+      (cond
+        (is-ret (vec pre body))
+        (is-jmp (check-x64-hoist-loop (cdr lines) t pre body))
+        (is-k (check-x64-hoist-loop (cdr lines) in-body (if in-body pre (fx+ pre 1)) (if in-body (fx+ body 1) body)))
+        (t (check-x64-hoist-loop (cdr lines) in-body pre body))))))
+
+;; Typed Alien-S `--allow-fp-simd` pure-`f32` kernel module (audio DSP loops + all scalar `f32` primitives).
+(def- native-f32-src () -> str
+  (cat
+    "(def f32_crossfade_div ((a (ptr f32)) (b (ptr f32)) (out (ptr f32 mut)) (n i64) (gain f32)) -> f32\n"
+    "  (let ((i i64 0) (acc f32 (f32 0.0)))\n"
+    "    (while (< i n)\n"
+    "      (let* ((x f32 (ptr-load-f32 a i))\n"
+    "             (y f32 (ptr-load-f32 b i))\n"
+    "             (d f32 (f32- x y))\n"
+    "             (q f32 (f32/ d (f32 1.25)))\n"
+    "             (g f32 (f32+ (f32* q gain) (f32 0.5)))\n"
+    "             (c f32 (f32-min (f32-max g (f32 -1.0)) (f32 1.0))))\n"
+    "        (ptr-put-f32! out i c)\n"
+    "        (set! acc (f32+ acc c))\n"
+    "        (set! i (+ i 1))))\n"
+    "    (return acc)))\n"
+    "(def f32_biquad ((inp (ptr f32)) (out (ptr f32 mut)) (n i64) (b0 f32) (b1 f32) (b2 f32) (a1 f32) (a2 f32)) -> f32\n"
+    "  (let ((i i64 0) (x1 f32 (f32 0.0)) (x2 f32 (f32 0.0)) (y1 f32 (f32 0.0)) (y2 f32 (f32 0.0)))\n"
+    "    (while (< i n)\n"
+    "      (let* ((x f32 (ptr-load-f32 inp i))\n"
+    "             (y f32 (f32- (f32- (f32+ (f32+ (f32* b0 x) (f32* b1 x1)) (f32* b2 x2)) (f32* a1 y1)) (f32* a2 y2))))\n"
+    "        (ptr-put-f32! out i y)\n"
+    "        (set! x2 x1) (set! x1 x)\n"
+    "        (set! y2 y1) (set! y1 y)\n"
+    "        (set! i (+ i 1))))\n"
+    "    (return y1)))\n"
+    "(def f32_gain_loop ((a (ptr f32)) (out (ptr f32 mut)) (n i64) (p f32)) -> i64\n"
+    "  (let ((i i64 0))\n"
+    "    (while (< i n)\n"
+    "      (ptr-put-f32! out i (f32* (ptr-load-f32 a i) p))\n"
+    "      (set! i (+ i 1)))\n"
+    "    (return n)))\n"
+    "(def f32_loop_loaded_rhs ((a (ptr f32)) (b (ptr f32)) (out (ptr f32 mut)) (n i64)) -> f32\n"
+    "  (let ((i i64 0) (acc f32 (f32 0.0)))\n"
+    "    (while (< i n)\n"
+    "      (let ((r f32 (f32+ (ptr-load-f32 a i) (ptr-load-f32 b i))))\n"
+    "        (ptr-put-f32! out i r)\n"
+    "        (set! acc (f32+ acc r))\n"
+    "        (set! i (+ i 1))))\n"
+    "    (return acc)))\n"
+    "(def f32_loop_branchy ((a (ptr f32)) (b (ptr f32)) (out (ptr f32 mut)) (n i64) (p f32)) -> i64\n"
+    "  (let ((i i64 0))\n"
+    "    (while (< i n)\n"
+    "      (let ((x f32 (ptr-load-f32 a i)))\n"
+    "        (if (= (bit-and i 1) 0)\n"
+    "          (ptr-put-f32! out i (f32+ x (ptr-load-f32 b i)))\n"
+    "          (ptr-put-f32! out i (f32- x p))))\n"
+    "      (set! i (+ i 1)))\n"
+    "    (return n)))\n"
+    "(def f32_loop_phi_raw ((a (ptr f32)) (b (ptr f32)) (out (ptr f32 mut)) (n i64) (init f32)) -> f32\n"
+    "  (let ((i i64 0) (cur f32 init))\n"
+    "    (while (< i n)\n"
+    "      (ptr-put-f32! out i (f32+ (ptr-load-f32 a i) cur))\n"
+    "      (set! cur (ptr-load-f32 b i))\n"
+    "      (set! i (+ i 1)))\n"
+    "    (return cur)))\n"
+    "(def f32_loop_acc_param ((a (ptr f32)) (out (ptr f32 mut)) (n i64) (init f32)) -> f32\n"
+    "  (let ((i i64 0) (acc f32 init))\n"
+    "    (while (< i n)\n"
+    "      (let ((r f32 (f32+ (ptr-load-f32 a i) acc)))\n"
+    "        (ptr-put-f32! out i r)\n"
+    "        (set! acc r)\n"
+    "        (set! i (+ i 1))))\n"
+    "    (return acc)))\n"
+    "(def f32_neg_abs_rhs ((a (ptr f32)) (b (ptr f32)) (out (ptr f32 mut)) (n i64)) -> i64\n"
+    "  (let ((i i64 0))\n"
+    "    (while (< i n)\n"
+    "      (let ((x f32 (ptr-load-f32 a i)) (y f32 (ptr-load-f32 b i)))\n"
+    "        (ptr-put-f32! out (* i 2) (f32+ x (f32-neg y)))\n"
+    "        (ptr-put-f32! out (+ (* i 2) 1) (f32+ x (f32-abs y))))\n"
+    "      (set! i (+ i 1)))\n"
+    "    (return n)))\n"
+    "(def f32_min_max_sel_rhs ((a (ptr f32)) (b (ptr f32)) (out (ptr f32 mut)) (n i64) (flag i64)) -> i64\n"
+    "  (let ((i i64 0))\n"
+    "    (while (< i n)\n"
+    "      (let ((x f32 (ptr-load-f32 a i)) (y f32 (ptr-load-f32 b i)))\n"
+    "        (ptr-put-f32! out (* i 3) (f32+ x (f32-min (f32 1.0) y)))\n"
+    "        (ptr-put-f32! out (+ (* i 3) 1) (f32+ x (f32-max (f32 1.0) y)))\n"
+    "        (ptr-put-f32! out (+ (* i 3) 2) (f32+ x (if (!= flag 0) (f32 1.0) y))))\n"
+    "      (set! i (+ i 1)))\n"
+    "    (return n)))\n"
+    "(def f32_const_nan_ops ((a f32) (b f32) (out (ptr f32 mut))) -> i64\n"
+    "  (ptr-put-f32! out 0 (f32+ a (bits->f32 2139117176)))\n"
+    "  (ptr-put-f32! out 1 (f32+ (bits->f32 2143293988) b))\n"
+    "  (ptr-put-f32! out 2 (f32* a (bits->f32 2139117176)))\n"
+    "  (ptr-put-f32! out 3 (f32- (bits->f32 2143293988) b))\n"
+    "  (return 4))\n"
+    "(def f32_unary_cmp ((a (ptr f32)) (out (ptr f32 mut)) (n i64)) -> i64\n"
+    "  (let ((i i64 0) (cnt i64 0))\n"
+    "    (while (< i n)\n"
+    "      (let* ((x f32 (ptr-load-f32 a i))\n"
+    "             (ax f32 (f32-abs x))\n"
+    "             (nx f32 (f32-neg (f32-sqrt ax))))\n"
+    "        (ptr-put-f32! out i nx)\n"
+    "        (if (!= (f32-lt nx (f32 -0.5)) 0) (set! cnt (+ cnt 1)))\n"
+    "        (set! i (+ i 1))))\n"
+    "    (return cnt)))\n"
+    "(def f32_add_op ((a f32) (b f32)) -> f32 (return (f32+ a b)))\n"
+    "(def f32_sub_op ((a f32) (b f32)) -> f32 (return (f32- a b)))\n"
+    "(def f32_mul_op ((a f32) (b f32)) -> f32 (return (f32* a b)))\n"
+    "(def f32_div_op ((a f32) (b f32)) -> f32 (return (f32/ a b)))\n"
+    "(def f32_neg_op ((a f32)) -> f32 (return (f32-neg a)))\n"
+    "(def f32_abs_op ((a f32)) -> f32 (return (f32-abs a)))\n"
+    "(def f32_sqrt_op ((a f32)) -> f32 (return (f32-sqrt a)))\n"
+    "(def f32_min_op ((a f32) (b f32)) -> f32 (return (f32-min a b)))\n"
+    "(def f32_max_op ((a f32) (b f32)) -> f32 (return (f32-max a b)))\n"
+    "(def v128_add_lane0 ((a f32) (b f32)) -> f32 (return (v128-f32x4-extract (v128-f32x4-add (v128-splat-f32 a) (v128-splat-f32 b)) 0)))\n"
+    "(def v128_sub_lane0 ((a f32) (b f32)) -> f32 (return (v128-f32x4-extract (v128-f32x4-sub (v128-splat-f32 a) (v128-splat-f32 b)) 0)))\n"
+    "(def v128_mul_lane0 ((a f32) (b f32)) -> f32 (return (v128-f32x4-extract (v128-f32x4-mul (v128-splat-f32 a) (v128-splat-f32 b)) 0)))\n"
+    "(def f32_cmp_all ((a f32) (b f32)) -> i64\n"
+    "  (return (bit-or (f32-eq a b)\n"
+    "          (bit-or (shl (f32-ne a b) 1)\n"
+    "          (bit-or (shl (f32-lt a b) 2)\n"
+    "          (bit-or (shl (f32-le a b) 3)\n"
+    "          (bit-or (shl (f32-gt a b) 4) (shl (f32-ge a b) 5))))))))\n"
+    "(def f32_pin_ret_x1 ((inp (ptr f32)) (out (ptr f32 mut)) (n i64) (q f32)) -> f32\n"
+    "  (let ((i i64 0) (x1 f32 (f32 0.0)))\n"
+    "    (while (< i n)\n"
+    "      (let* ((x f32 (ptr-load-f32 inp i))\n"
+    "             (y f32 (f32+ (f32* q x) (f32* q x1))))\n"
+    "        (ptr-put-f32! out i y)\n"
+    "        (set! x1 x)\n"
+    "        (set! i (+ i 1))))\n"
+    "    (return x1)))\n"
+    "(def f32_pin_st_x1 ((inp (ptr f32)) (out (ptr f32 mut)) (st (ptr f32 mut)) (n i64) (q f32)) -> i64\n"
+    "  (let ((i i64 0) (x1 f32 (f32 0.0)))\n"
+    "    (while (< i n)\n"
+    "      (let* ((x f32 (ptr-load-f32 inp i))\n"
+    "             (y f32 (f32+ (f32* q x) (f32* q x1))))\n"
+    "        (ptr-put-f32! out i y)\n"
+    "        (set! x1 x)\n"
+    "        (set! i (+ i 1))))\n"
+    "    (ptr-put-f32! st 0 x1)\n"
+    "    (return n)))\n"
+    "(def f32_pin_neg_x2 ((inp (ptr f32)) (out (ptr f32 mut)) (st (ptr f32 mut)) (n i64) (q f32)) -> i64\n"
+    "  (let ((i i64 0) (x1 f32 (f32 0.0)) (x2 f32 (f32 0.0)))\n"
+    "    (while (< i n)\n"
+    "      (let* ((x f32 (ptr-load-f32 inp i))\n"
+    "             (y f32 (f32+ (f32+ (f32* q x) (f32* q x1)) (f32* q x2))))\n"
+    "        (ptr-put-f32! out i y)\n"
+    "        (set! x2 x1) (set! x1 x)\n"
+    "        (set! i (+ i 1))))\n"
+    "    (ptr-put-f32! st 0 (f32-neg x2))\n"
+    "    (return n)))\n"
+    "(def f32_pin_max_x ((inp (ptr f32)) (out (ptr f32 mut)) (n i64) (q f32)) -> i64\n"
+    "  (let ((i i64 0) (x1 f32 (f32 0.0)))\n"
+    "    (while (< i n)\n"
+    "      (let* ((x f32 (ptr-load-f32 inp i))\n"
+    "             (y f32 (f32+ (f32* q x) (f32* q x1)))\n"
+    "             (m f32 (f32-max q x)))\n"
+    "        (ptr-put-f32! out (* i 2) y)\n"
+    "        (ptr-put-f32! out (+ (* i 2) 1) m)\n"
+    "        (set! x1 x)\n"
+    "        (set! i (+ i 1))))\n"
+    "    (return n)))\n"
+    "(def f32_pin_chain ((inp (ptr f32)) (out (ptr f32 mut)) (st (ptr f32 mut)) (n i64) (q f32)) -> i64\n"
+    "  (let ((i i64 0) (c1 f32 (f32 0.0)) (c2 f32 (f32 0.0)) (c3 f32 (f32 0.0)))\n"
+    "    (while (< i n)\n"
+    "      (let* ((x f32 (ptr-load-f32 inp i))\n"
+    "             (y f32 (f32* q c2)))\n"
+    "        (ptr-put-f32! out i y)\n"
+    "        (set! c3 c2) (set! c2 c1) (set! c1 x)\n"
+    "        (set! i (+ i 1))))\n"
+    "    (ptr-put-f32! st 0 c3)\n"
+    "    (return n)))\n"
+    "(def trigger_defq_vec_b0_real ((a (ptr f32)) (out (ptr f32 mut)) (n i64) (q0 f32) (q1 f32)) -> f32\n"
+    "  (let ((acc f32 (v128-f32x4-extract (v128-f32x4-add (v128-splat-f32 q0) (v128-splat-f32 q1)) 0))\n"
+    "        (i i64 0) (x1 f32 (f32 0.0)))\n"
+    "    (while (< i n)\n"
+    "      (let* ((x f32 (ptr-load-f32 a i))\n"
+    "             (y f32 (f32+ (f32* q0 x) (f32* q1 x1))))\n"
+    "        (ptr-put-f32! out i y)\n"
+    "        (set! acc (f32+ acc y))\n"
+    "        (set! x1 x)\n"
+    "        (set! i (+ i 1))))\n"
+    "    (return acc)))\n"))
+
+;; Shared C11 IEEE-754 bit-exact parity harness body (works on hosted x86-64 AND freestanding AArch64!).
+(def- c-parity-core () -> str
+  (cat
+    "#include <stdint.h>\n"
+    "extern float f32_crossfade_div(const float *a, const float *b, float *out, int64_t n, float gain);\n"
+    "extern float f32_biquad(const float *inp, float *out, int64_t n, float b0, float b1, float b2, float a1, float a2);\n"
+    "extern int64_t f32_gain_loop(const float *a, float *out, int64_t n, float p);\n"
+    "extern float f32_loop_loaded_rhs(const float *a, const float *b, float *out, int64_t n);\n"
+    "extern int64_t f32_loop_branchy(const float *a, const float *b, float *out, int64_t n, float p);\n"
+    "extern float f32_loop_phi_raw(const float *a, const float *b, float *out, int64_t n, float init);\n"
+    "extern float f32_loop_acc_param(const float *a, float *out, int64_t n, float init);\n"
+    "extern int64_t f32_neg_abs_rhs(const float *a, const float *b, float *out, int64_t n);\n"
+    "extern int64_t f32_min_max_sel_rhs(const float *a, const float *b, float *out, int64_t n, int64_t flag);\n"
+    "extern int64_t f32_const_nan_ops(float a, float b, float *out);\n"
+    "extern int64_t f32_unary_cmp(const float *a, float *out, int64_t n);\n"
+    "extern float f32_add_op(float a, float b);\n"
+    "extern float f32_sub_op(float a, float b);\n"
+    "extern float f32_mul_op(float a, float b);\n"
+    "extern float f32_div_op(float a, float b);\n"
+    "extern float f32_neg_op(float a);\n"
+    "extern float f32_abs_op(float a);\n"
+    "extern float f32_sqrt_op(float a);\n"
+    "extern float f32_min_op(float a, float b);\n"
+    "extern float f32_max_op(float a, float b);\n"
+    "extern float v128_add_lane0(float a, float b);\n"
+    "extern float v128_sub_lane0(float a, float b);\n"
+    "extern float v128_mul_lane0(float a, float b);\n"
+    "extern int64_t f32_cmp_all(float a, float b);\n"
+    "extern float f32_pin_ret_x1(const float *inp, float *out, int64_t n, float q);\n"
+    "extern int64_t f32_pin_st_x1(const float *inp, float *out, float *st, int64_t n, float q);\n"
+    "extern int64_t f32_pin_neg_x2(const float *inp, float *out, float *st, int64_t n, float q);\n"
+    "extern int64_t f32_pin_max_x(const float *inp, float *out, int64_t n, float q);\n"
+    "extern int64_t f32_pin_chain(const float *inp, float *out, float *st, int64_t n, float q);\n"
+    "extern float trigger_defq_vec_b0_real(const float *a, float *out, int64_t n, float q0, float q1);\n"
+    "extern float helper_set_s2(float a, float b, float c);\n"
+    "static uint32_t f2u(float f) { union { float f; uint32_t u; } v; v.f = f; return v.u; }\n"
+    "static float u2f(uint32_t u) { union { float f; uint32_t u; } v; v.u = u; return v.f; }\n"
+    "static int is_nan_u(uint32_t u) { return ((u & 0x7f800000u) == 0x7f800000u) && ((u & 0x007fffffu) != 0u); }\n"
+    "static int eq_bits(float got, float want) {\n"
+    "  uint32_t ug = f2u(got), uw = f2u(want);\n"
+    "  if (is_nan_u(uw)) return is_nan_u(ug);\n"
+    "  return ug == uw;\n"
+    "}\n"
+    "static float c_sqrtf(float x) { return __builtin_sqrtf(x); }\n"
+    "static float c_fabsf(float x) { return u2f(f2u(x) & 0x7fffffffu); }\n"
+    "static float c_fnegf(float x) { return u2f(f2u(x) ^ 0x80000000u); }\n"
+    "static int64_t c_cmp_all(float a, float b) {\n"
+    "  return (int64_t)(a == b) | ((int64_t)(a != b) << 1) | ((int64_t)(a < b) << 2) |\n"
+    "         ((int64_t)(a <= b) << 3) | ((int64_t)(a > b) << 4) | ((int64_t)(a >= b) << 5);\n"
+    "}\n"
+    "static float g_a[256], g_b[256], g_o1[256], g_o2[256];\n"
+    "static int run_all_checks(void) {\n"
+    "  const uint32_t vals[] = {\n"
+    "    0x00000000u, 0x80000000u, 0x00000001u, 0x80000001u, 0x00000003u, 0x00000005u,\n"
+    "    0x007fffffu, 0x00800000u, 0x80800000u, 0x3f000000u, 0xbf000000u, 0x3f800000u,\n"
+    "    0xbf800000u, 0x3f800001u, 0x3f800002u, 0x40000000u, 0x40400000u, 0x40e00000u,\n"
+    "    0x4b800000u, 0x7f7fffffu, 0xff7fffffu, 0x7f800000u, 0xff800000u, 0x7fc01234u, 0xffc05678u\n"
+    "  };\n"
+    "  int nv = (int)(sizeof(vals) / sizeof(vals[0]));\n"
+    "  for (int i = 0; i < nv; i++) {\n"
+    "    volatile float va = u2f(vals[i]); float a = va;\n"
+    "    if (f2u(f32_neg_op(a)) != f2u(c_fnegf(a))) return 10;\n"
+    "    if (f2u(f32_abs_op(a)) != f2u(c_fabsf(a))) return 11;\n"
+    "    if (!eq_bits(f32_sqrt_op(a), c_sqrtf(a))) return 12;\n"
+    "    for (int j = 0; j < nv; j++) {\n"
+    "      volatile float vb = u2f(vals[j]); float b = vb;\n"
+    "      if (!eq_bits(f32_add_op(a, b), a + b)) return 20;\n"
+    "      if (!eq_bits(f32_sub_op(a, b), a - b)) return 21;\n"
+    "      if (!eq_bits(f32_mul_op(a, b), a * b)) return 22;\n"
+    "      if (!eq_bits(f32_div_op(a, b), a / b)) return 23;\n"
+    "      float wmin = (a < b) ? a : b;\n"
+    "      float wmax = (a > b) ? a : b;\n"
+    "      if (f2u(f32_min_op(a, b)) != f2u(wmin)) return 24;\n"
+    "      if (f2u(f32_max_op(a, b)) != f2u(wmax)) return 25;\n"
+    "      if (f32_cmp_all(a, b) != c_cmp_all(a, b)) return 26;\n"
+    "    }\n"
+    "  }\n"
+    "  for (int i = 0; i < 256; i++) {\n"
+    "    g_a[i] = (float)((i % 61) - 30) * 0.03125f + (float)(i & 3) * 1.401298464324817e-45f;\n"
+    "    g_b[i] = (float)((i % 53) - 26) * 0.015625f;\n"
+    "  }\n"
+    "  float r1 = f32_crossfade_div(g_a, g_b, g_o1, 256, 0.75f);\n"
+    "  float acc = 0.0f;\n"
+    "  for (int i = 0; i < 256; i++) {\n"
+    "    float d = g_a[i] - g_b[i];\n"
+    "    float q = d / 1.25f;\n"
+    "    float g = q * 0.75f + 0.5f;\n"
+    "    float m1 = (g > -1.0f) ? g : -1.0f;\n"
+    "    float c = (m1 < 1.0f) ? m1 : 1.0f;\n"
+    "    g_o2[i] = c; acc = acc + c;\n"
+    "  }\n"
+    "  if (f2u(r1) != f2u(acc)) return 30;\n"
+    "  for (int i = 0; i < 256; i++) if (f2u(g_o1[i]) != f2u(g_o2[i])) return 31;\n"
+    "  float r2 = f32_biquad(g_a, g_o1, 256, 0.25f, 0.5f, 0.25f, -0.375f, 0.125f);\n"
+    "  float x1 = 0.0f, x2 = 0.0f, y1 = 0.0f, y2 = 0.0f;\n"
+    "  for (int i = 0; i < 256; i++) {\n"
+    "    float x = g_a[i];\n"
+    "    float y = (((0.25f * x + 0.5f * x1) + 0.25f * x2) - (-0.375f) * y1) - 0.125f * y2;\n"
+    "    g_o2[i] = y; x2 = x1; x1 = x; y2 = y1; y1 = y;\n"
+    "  }\n"
+    "  if (f2u(r2) != f2u(y1)) return 32;\n"
+    "  for (int i = 0; i < 256; i++) if (f2u(g_o1[i]) != f2u(g_o2[i])) return 33;\n"
+    "  int64_t r3 = f32_unary_cmp(g_a, g_o1, 256);\n"
+    "  int64_t cnt = 0;\n"
+    "  for (int i = 0; i < 256; i++) {\n"
+    "    float nx = c_fnegf(c_sqrtf(c_fabsf(g_a[i])));\n"
+    "    g_o2[i] = nx; if (nx < -0.5f) cnt++;\n"
+    "  }\n"
+    "  if (r3 != cnt) return 34;\n"
+    "  for (int i = 0; i < 256; i++) if (f2u(g_o1[i]) != f2u(g_o2[i])) return 35;\n"
+    (c-parity-snan-checks)
+    "  return 0;\n"
+    "}\n"))
+
+;; Mixed sNaN / QNaN raw-bit parity checks across scalar ops, v128 lanes, loops, phis, unary/min-max/select, and consts.
+(def- c-parity-snan-checks () -> str
+  (cat
+    "  /* Exact raw-bit mixed sNaN / QNaN payload parity across x86-64, AArch64, and v128-f32x4 */\n"
+    "  { volatile uint32_t uq1 = 0x7fc01234u, us1 = 0x7f805678u, uq2 = 0x7fc01111u, us2 = 0x7fa02222u;\n"
+    "    volatile uint32_t uns = 0xff802468u, ufin = 0x3fc00000u;\n"
+    "    float q1 = u2f(uq1), s1 = u2f(us1), q2 = u2f(uq2), s2 = u2f(us2), ns = u2f(uns), fin = u2f(ufin);\n"
+    "    if (f2u(f32_add_op(q1, s1)) != 0x7fc01234u) return 40;\n"
+    "    if (f2u(f32_sub_op(q1, s1)) != 0x7fc01234u) return 41;\n"
+    "    if (f2u(f32_mul_op(q1, s1)) != 0x7fc01234u) return 42;\n"
+    "    if (f2u(f32_div_op(q1, s1)) != 0x7fc01234u) return 43;\n"
+    "    if (f2u(f32_add_op(q2, s2)) != 0x7fc01111u) return 44;\n"
+    "    if (f2u(f32_sub_op(q2, s2)) != 0x7fc01111u) return 45;\n"
+    "    if (f2u(f32_mul_op(q2, s2)) != 0x7fc01111u) return 46;\n"
+    "    if (f2u(f32_div_op(q2, s2)) != 0x7fc01111u) return 47;\n"
+    "    if (f2u(v128_add_lane0(q2, s2)) != 0x7fc01111u) return 48;\n"
+    "    if (f2u(v128_sub_lane0(q2, s2)) != 0x7fc01111u) return 49;\n"
+    "    if (f2u(v128_mul_lane0(q2, s2)) != 0x7fc01111u) return 50;\n"
+    "    if (f2u(f32_add_op(s1, q1)) != 0x7fc05678u) return 51;\n"
+    "    if (f2u(f32_sub_op(s1, q1)) != 0x7fc05678u) return 52;\n"
+    "    if (f2u(f32_mul_op(s1, q1)) != 0x7fc05678u) return 53;\n"
+    "    if (f2u(f32_div_op(s1, q1)) != 0x7fc05678u) return 54;\n"
+    "    if (f2u(f32_add_op(fin, s1)) != 0x7fc05678u) return 55;\n"
+    "    if (f2u(f32_sub_op(fin, s1)) != 0x7fc05678u) return 56;\n"
+    "    if (f2u(f32_mul_op(fin, s1)) != 0x7fc05678u) return 57;\n"
+    "    if (f2u(f32_div_op(fin, s1)) != 0x7fc05678u) return 58;\n"
+    "    if (f2u(f32_min_op(q1, s1)) != 0x7f805678u) return 59;\n"
+    "    if (f2u(f32_max_op(q1, s1)) != 0x7f805678u) return 60;\n"
+    "    if (f2u(f32_neg_op(s1)) != 0xff805678u) return 61;\n"
+    "    if (f2u(f32_abs_op(ns)) != 0x7f802468u) return 62;\n"
+    "    /* Multi-block / loop / loaded / phi / unary / min-max / select / const sNaN parity (kills all 7 quieting mutants) */\n"
+    "    float qa[4] = { q1, q2, q1, q2 };\n"
+    "    float sb[4] = { s1, s2, ns, s1 };\n"
+    "    float qo[12];\n"
+    "    f32_gain_loop(qa, qo, 4, s1);\n"
+    "    if (f2u(qo[0]) != 0x7fc01234u || f2u(qo[1]) != 0x7fc01111u) return 63;\n"
+    "    f32_loop_loaded_rhs(qa, sb, qo, 4);\n"
+    "    if (f2u(qo[0]) != 0x7fc01234u || f2u(qo[1]) != 0x7fc01111u || f2u(qo[2]) != 0x7fc01234u) return 64;\n"
+    "    f32_loop_branchy(qa, sb, qo, 4, s2);\n"
+    "    if (f2u(qo[0]) != 0x7fc01234u || f2u(qo[1]) != 0x7fc01111u || f2u(qo[2]) != 0x7fc01234u || f2u(qo[3]) != 0x7fc01111u) return 65;\n"
+    "    float phi_ret = f32_loop_phi_raw(qa, sb, qo, 4, s2);\n"
+    "    if (f2u(qo[0]) != 0x7fc01234u || f2u(qo[1]) != 0x7fc01111u || f2u(qo[2]) != 0x7fc01234u || f2u(phi_ret) != 0x7f805678u) return 66;\n"
+    "    float acc_ret = f32_loop_acc_param(qa, qo, 4, s2);\n"
+    "    if (f2u(qo[0]) != 0x7fc01234u || f2u(qo[1]) != 0x7fc01111u || f2u(acc_ret) != 0x7fc01111u) return 67;\n"
+    "    f32_neg_abs_rhs(qa, sb, qo, 4);\n"
+    "    if (f2u(qo[0]) != 0x7fc01234u || f2u(qo[1]) != 0x7fc01234u || f2u(qo[2]) != 0x7fc01111u || f2u(qo[3]) != 0x7fc01111u) return 68;\n"
+    "    if (f2u(qo[4]) != 0x7fc01234u || f2u(qo[5]) != 0x7fc01234u) return 69;\n"
+    "    f32_min_max_sel_rhs(qa, sb, qo, 2, 0);\n"
+    "    if (f2u(qo[0]) != 0x7fc01234u || f2u(qo[1]) != 0x7fc01234u || f2u(qo[2]) != 0x7fc01234u) return 70;\n"
+    "    if (f2u(qo[3]) != 0x7fc01111u || f2u(qo[4]) != 0x7fc01111u || f2u(qo[5]) != 0x7fc01111u) return 71;\n"
+    "    f32_const_nan_ops(q1, s1, qo);\n"
+    "    if (f2u(qo[0]) != 0x7fc01234u || f2u(qo[1]) != 0x7fc01224u || f2u(qo[2]) != 0x7fc01234u || f2u(qo[3]) != 0x7fc01224u) return 72;\n"
+    "    /* Mixed sNaN/QNaN parity inside biquad shift registers (b0*x, b1*x1, b2*x2) and crossfade clamp */\n"
+    "    float bq_in[3] = { s1, 1.0f, 1.0f };\n"
+    "    f32_biquad(bq_in, qo, 3, q1, 1.0f, 1.0f, 0.0f, 0.0f);\n"
+    "    if (f2u(qo[0]) != 0x7fc01234u) return 73;\n"
+    "    f32_biquad(bq_in, qo, 3, 1.0f, q2, 1.0f, 0.0f, 0.0f);\n"
+    "    if (f2u(qo[1]) != 0x7fc01111u) return 74;\n"
+    "    f32_biquad(bq_in, qo, 3, 1.0f, 1.0f, q1, 0.0f, 0.0f);\n"
+    "    if (f2u(qo[2]) != 0x7fc01234u) return 75;\n"
+    "    f32_crossfade_div(qa, sb, qo, 2, s2);\n"
+    "    if (f2u(qo[0]) != 0xbf800000u || f2u(qo[1]) != 0xbf800000u) return 76;\n"
+    "    /* Single-escape-route def-site quieting + block-param fixpoint propagation pins (rc 77..81) */\n"
+    "    float pin_st[4];\n"
+    "    float pin_in[3] = { s1, fin, fin };\n"
+    "    if (f2u(f32_pin_ret_x1(pin_in, qo, 1, q1)) != 0x7f805678u || f2u(qo[0]) != 0x7fc01234u) return 77;\n"
+    "    f32_pin_st_x1(pin_in, qo, pin_st, 1, q1);\n"
+    "    if (f2u(pin_st[0]) != 0x7f805678u || f2u(qo[0]) != 0x7fc01234u) return 78;\n"
+    "    f32_pin_neg_x2(pin_in, qo, pin_st, 2, q1);\n"
+    "    if (f2u(pin_st[0]) != 0xff805678u || f2u(qo[0]) != 0x7fc01234u) return 79;\n"
+    "    f32_pin_max_x(pin_in, qo, 1, q1);\n"
+    "    if (f2u(qo[0]) != 0x7fc01234u || f2u(qo[1]) != 0x7f805678u) return 80;\n"
+    "    f32_pin_chain(pin_in, qo, pin_st, 3, q1);\n"
+    "    if (f2u(qo[2]) != 0x7fc01234u) return 81;\n"
+    "    /* Def-site quieting combined with entry-block v128 quieting with dirty caller-saved s2 = 100.0f */\n"
+    "    volatile float d_s2 = helper_set_s2(1.0f, 2.0f, 100.0f); (void)d_s2;\n"
+    "    if (f2u(trigger_defq_vec_b0_real(qa, qo, 0, 1.0f, 2.0f)) != 0x40400000u) return 82;\n"
+    "  }\n"))
+
+;; Separate C translation unit populating AAPCS64 caller-saved `s2 = 100.0f` before `trigger_defq_vec_b0_real`.
+(def- c-dirty-s2-tu () -> str
+  "float helper_set_s2(float a, float b, float c) { (void)c; return a + b; }\n")
+
+;; Hosted x86-64 C main wrapper.
+(def- c-x64-harness () -> str
+  (cat (c-parity-core) "int main(void) { return run_all_checks(); }\n"))
+
+;; Freestanding AArch64 `_start` wrapper for static `ld.lld` + `qemu-aarch64` execution.
+(def- c-a64-harness () -> str
+  (cat (c-parity-core)
+    "void _start(void) {\n"
+    "  long rc = (long)run_all_checks();\n"
+    "  register long x0 __asm__(\"x0\") = rc;\n"
+    "  register long x8 __asm__(\"x8\") = 93;\n"
+    "  __asm__ volatile(\"svc #0\" : : \"r\"(x0), \"r\"(x8));\n"
+    "  __builtin_unreachable();\n"
+    "}\n"))
+
+;; Run fail-closed IRV negative checks ensuring new x86-64 (413..418) and AArch64 `s`-reg opcodes
+;; are rejected when `--allow-fp-simd` is absent OR inside `(attrs isr)`.
+(def- run-irv-neg-checks ((irv str) (wd str)) -> bool (!io !fs !exec)
+  (let* ((x64-ops (list (list "413-subss" "(413 0 1)") (list "414-divss" "(414 0 1)")
+                        (list "415-sqrtss" "(415 0 1)") (list "416-ucomiss" "(416 0 1)")
+                        (list "417-minss" "(417 0 1)") (list "418-maxss" "(418 0 1)")))
+         (a64-ops (list (list "fneg-s" "(fneg-s 0 1)") (list "fabs-s" "(fabs-s 0 1)")
+                        (list "fcsel-s" "(fcsel-s 0 1 2 \"mi\")") (list "fmov-si" "(fmov-si 0 112)"))))
+    (run-irv-x64-negs irv wd x64-ops)
+    (run-irv-a64-negs irv wd a64-ops)))
+
+;; Verify each new x86-64 opcode fails without `--allow-fp-simd` and inside `isr`, and passes with `--allow-fp-simd`.
+(def- run-irv-x64-negs ((irv str) (wd str) (ops (list (list str)))) -> bool (!io !fs !exec)
+  (if (null ops)
+    t
+    (let* ((it (car ops)) (nm (nth 0 it)) (ins (nth 1 it))
+           (pf (cat wd "/neg_x64_" nm ".mir")) (pi (cat wd "/neg_x64_isr_" nm ".mir"))
+           (_w1 (write-file pf (cat "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") " ins " (4 0 0) (21)) nil (ev 1))))\n")))
+           (_w2 (write-file pi (cat "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 isr ((0 \"xfn:f\") " ins " (4 0 0) (21)) nil (ev 1))))\n"))))
+      (nf-fail (cat "IRV neg x64 " nm " rejected without --allow-fp-simd") "--allow-fp-simd"
+        (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" pf))
+      (nf-fail (cat "IRV neg x64 " nm " rejected in isr even with --allow-fp-simd") "isr"
+        (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-fp-simd" "--air-file" pi))
+      (nf-ok (cat "IRV pos x64 " nm " accepted with --allow-fp-simd")
+        (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-fp-simd" "--air-file" pf))
+      (run-irv-x64-negs irv wd (cdr ops)))))
+
+;; Verify each new AArch64 opcode fails without `--allow-fp-simd` and inside `isr`, and passes with `--allow-fp-simd`.
+(def- run-irv-a64-negs ((irv str) (wd str) (ops (list (list str)))) -> bool (!io !fs !exec)
+  (if (null ops)
+    t
+    (let* ((it (car ops)) (nm (nth 0 it)) (ins (nth 1 it))
+           (pf (cat wd "/neg_a64_" nm ".mir")) (pi (cat wd "/neg_a64_isr_" nm ".mir"))
+           (ev "(ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)))")
+           (_w1 (write-file pf (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ((\"f\" 0 0 t ((lbl \"f\") " ins " (movz 0 0 0) (ret)) nil " ev ")))\n")))
+           (_w2 (write-file pi (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ((\"f\" 0 0 isr ((lbl \"f\") " ins " (movz 0 0 0) (ret)) nil " ev ")))\n"))))
+      (nf-fail (cat "IRV neg a64 " nm " rejected without --allow-fp-simd") "--allow-fp-simd"
+        (list irv "--target" "aarch64-none" "--strict-unpriv" "--air-file" pf))
+      (nf-fail (cat "IRV neg a64 " nm " rejected in isr even with --allow-fp-simd") "isr"
+        (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-fp-simd" "--air-file" pi))
+      (nf-ok (cat "IRV pos a64 " nm " accepted with --allow-fp-simd")
+        (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-fp-simd" "--air-file" pf))
+      (run-irv-a64-negs irv wd (cdr ops)))))
+
+;; Run x86-64 disassembly assertions (0 cvtss2sd/cvtsd2ss, native ops present, loop constants hoisted).
+(def- verify-x64-disasm ((objdump str) (obj str)) -> bool (!io !exec)
+  (let* ((dis (nf-ok "objdump x86-64-none -O2 native f32 object" (list objdump "-d" obj)))
+         (lines (s/split-lines dis))
+         (cf-lines (extract-fn-disasm-loop lines "<f32_crossfade_div>:" nil nil))
+         (hst (check-x64-hoist-loop cf-lines nil 0 0)))
+    (nf-check "x86-64 -O2: ZERO cvtss2sd in pure f32 module" (not (s/contains dis "cvtss2sd")))
+    (nf-check "x86-64 -O2: ZERO cvtsd2ss in pure f32 module" (not (s/contains dis "cvtsd2ss")))
+    (nf-check "x86-64 -O2: emits native addss, subss, mulss, divss"
+      (and (s/contains dis "addss") (s/contains dis "subss") (s/contains dis "mulss") (s/contains dis "divss")))
+    (nf-check "x86-64 -O2: emits native sqrtss, ucomiss, minss, maxss"
+      (and (s/contains dis "sqrtss") (s/contains dis "ucomiss") (s/contains dis "minss") (s/contains dis "maxss")))
+    (nf-check (cat "x86-64 -O2: all 4 f32 loop constants hoisted out of f32_crossfade_div (pre="
+                   (str (at hst 0)) ", body=" (str (at hst 1)) ")")
+      (and (fx= (at hst 0) 4) (fx= (at hst 1) 0)))))
+
+;; Run AArch64 machine-word disassembly assertions (0 fcvt d,s/s,d, all 10 native s-reg ops, hoisted constants & loop bounds).
+(def- verify-a64-disasm ((obj str)) -> bool (!io !fs-ro)
+  (let* ((b (read-file obj))
+         (sp (elf-text-span b))
+         (off (at sp 0)) (sz (at sp 1))
+         (c (scan-a64-f32-loop b off (fx+ off sz) (i64-vec-make 12 0)))
+         (hst (scan-a64-hoist b off (fx+ off sz) nil 0 0))
+         (lps (scan-a64-loops b off (fx+ off sz) nil))
+         (lp-cf (if (fx>= (length lps) 3) (nth 0 lps) (cons 999 9)))
+         (lp-bq (if (fx>= (length lps) 3) (nth 1 lps) (cons 999 9)))
+         (lp-gn (if (fx>= (length lps) 3) (nth 2 lps) (cons 999 9))))
+    (nf-check "AArch64 -O2: non-empty .text section" (fx> sz 0))
+    (nf-check (cat "AArch64 -O2: ZERO fcvt d,s (" (str (i64-vec-ref c 0)) ") and ZERO fcvt s,d (" (str (i64-vec-ref c 1)) ")")
+      (and (fx= (i64-vec-ref c 0) 0) (fx= (i64-vec-ref c 1) 0)))
+    (nf-check "AArch64 -O2: emits native s-reg fadd/fsub/fmul/fdiv"
+      (and (fx> (i64-vec-ref c 2) 0) (fx> (i64-vec-ref c 3) 0)
+           (fx> (i64-vec-ref c 4) 0) (fx> (i64-vec-ref c 5) 0)))
+    (nf-check "AArch64 -O2: emits native s-reg fsqrt/fneg/fabs/fcmp/fcsel/fmov-si"
+      (and (fx> (i64-vec-ref c 6) 0) (fx> (i64-vec-ref c 7) 0) (fx> (i64-vec-ref c 8) 0)
+           (fx> (i64-vec-ref c 9) 0) (fx> (i64-vec-ref c 10) 0) (fx> (i64-vec-ref c 11) 0)))
+    (nf-check (cat "AArch64 -O2: all 4 fmov s,#imm hoisted out of f32_crossfade_div (pre="
+                   (str (at hst 0)) ", body=" (str (at hst 1)) ")")
+      (and (fx= (at hst 0) 4) (fx= (at hst 1) 0)))
+    (nf-check (cat "AArch64 -O2: entry-block hoisting keeps crossfade <=22, biquad <=25, gain <=11 insns/iter with 0 in-loop snz (cf="
+                   (str (car lp-cf)) "/" (str (cdr lp-cf)) ", bq=" (str (car lp-bq)) "/" (str (cdr lp-bq))
+                   ", gain=" (str (car lp-gn)) "/" (str (cdr lp-gn)) ")")
+      (and (fx<= (car lp-cf) 22) (fx= (cdr lp-cf) 0)
+           (fx<= (car lp-bq) 25) (fx= (cdr lp-bq) 0)
+           (fx<= (car lp-gn) 11) (fx= (cdr lp-gn) 0)))))
+
+;; Locate named section `(addr offset size)` in ELF64 binary `b`.
+(def- elf-find-sec ((b str) (want str) (shoff i64) (shnum i64) (sho i64) (i i64)) -> (vec i64)
+  (if (fx>= i shnum)
+    (vec 0 0 0)
+    (let* ((sh (fx+ shoff (fx* i 64)))
+           (nm (cstr-at b (fx+ sho (rd-u32 b sh)) (fx+ sho (rd-u32 b sh)))))
+      (if (equal nm want)
+        (vec (rd-u64 b (fx+ sh 16)) (rd-u64 b (fx+ sh 24)) (rd-u64 b (fx+ sh 32)))
+        (elf-find-sec b want shoff shnum sho (fx+ i 1))))))
+
+;; Locate named symbol `(st_value st_size)` in ELF64 `.symtab` + `.strtab`.
+(def- elf-find-sym ((b str) (want str) (sym-off i64) (sym-end i64) (str-off i64)) -> (vec i64)
+  (if (fx>= (fx+ sym-off 24) (fx+ sym-end 1))
+    (vec 0 0)
+    (let* ((no (rd-u32 b sym-off))
+           (nm (cstr-at b (fx+ str-off no) (fx+ str-off no))))
+      (if (equal nm want)
+        (vec (rd-u64 b (fx+ sym-off 8)) (rd-u64 b (fx+ sym-off 16)))
+        (elf-find-sym b want (fx+ sym-off 24) sym-end str-off)))))
+
+;; Count AArch64 `ldur qN, [x29, #simm9]` stack reloads (`(w & 0xffe00fe0) == 0x3cc003a0`) across `b[off..end)`.
+(def- count-a64-q-reloads ((b str) (off i64) (end i64) (acc i64)) -> i64
+  (if (fx>= (fx+ off 4) (fx+ end 1))
+    acc
+    (let* ((w (rd-u32 b off))
+           (hit (fx= (fxand w 4292874208) 1019216800)))
+      (count-a64-q-reloads b (fx+ off 4) end (if hit (fx+ acc 1) acc)))))
+
+;; Verify hosted AArch64 `f32-vec` loop quieting does NOT spill `-0.0f` broadcast across calls into per-iter q reloads:
+;; compiles `lv_avx2_wide_map_bits.aln` (`-O2 -g`) and asserts 0 `ldur q,[x29]` reloads + `k-fadd` <= 10 / 15 insns/iter.
+(def- verify-a64-hosted-vec ((alien str) (wd str)) -> bool (!io !fs-ro !exec)
+  (let* ((bin (cat wd "/lv_wide_a64"))
+         (_c (nf-ok "hosted aarch64-linux -O2 -g compile lv_avx2_wide_map_bits"
+               (list alien "--target" "aarch64-linux" "-O2" "-g" "--file"
+                     "tests/regress/codegen/lv_avx2_wide_map_bits.aln" "--bin" bin)))
+         (b (read-file bin))
+         (shoff (rd-u64 b 40)) (shnum (rd-u16 b 60)) (shstr (rd-u16 b 62))
+         (sho (rd-u64 b (fx+ (fx+ shoff (fx* shstr 64)) 24)))
+         (tx (elf-find-sec b ".text" shoff shnum sho 0))
+         (st (elf-find-sec b ".symtab" shoff shnum sho 0))
+         (sr (elf-find-sec b ".strtab" shoff shnum sho 0))
+         (tx-va (at tx 0)) (tx-off (at tx 1)) (tx-sz (at tx 2))
+         (kf (elf-find-sym b "k-fadd" (at st 1) (fx+ (at st 1) (at st 2)) (at sr 1)))
+         (kf-off (fx+ tx-off (fx- (at kf 0) tx-va)))
+         (kf-sz (at kf 1))
+         (q-all (count-a64-q-reloads b tx-off (fx+ tx-off tx-sz) 0))
+         (lps (if (fx> kf-sz 0) (scan-a64-loops b kf-off (fx+ kf-off kf-sz) nil) nil))
+         (lp4 (if (fx>= (length lps) 2) (car (nth 0 lps)) 999))
+         (lp8 (if (fx>= (length lps) 2) (car (nth 1 lps)) 999)))
+    (nf-check (cat "hosted aarch64-linux -O2 lv_avx2_wide_map_bits: 0 ldur q,[x29] stack reloads (got=" (str q-all) ")")
+      (fx= q-all 0))
+    (nf-check (cat "hosted aarch64-linux -O2 k-fadd loops <= 10 (4-wide) and <= 15 (8-wide) insns/iter (got="
+                   (str lp4) "/" (str lp8) ")")
+      (and (fx> kf-sz 0) (fx<= lp4 10) (fx<= lp8 15)))))
+
+;; Verify x86-64 MIR peepholes (`sqrtss` qword preservation + `ucomiss` swapped-branch fold) and AVX-128 promotion
+;; of ops `413..418` (including `movss` memory-operand fusion and Pass-1 == Pass-2 byte sizing).
+(def- run-compiler-mir-unit-checks ((comp str)) -> bool (!io !exec)
+  (let* ((fr "#(nil nil t 0 0 0 0 0 0 0 0 0 0 0 0 0 nil nil nil nil 0 0 0 nil nil nil nil nil)")
+         ;; Legacy sqrtss (415) preserves destination bits 63:32 -> must keep movq xmm0,rdi and emit no pxor.
+         (sq (nf-ok "MIR unit: sqrtss (415) preserves qword high half"
+               (list comp "--call" "xa-be-x64-xs-peep" "--args"
+                     (cat "(((79 0 7) (415 0 1) (80 0 0) (21)) " fr " nil 0)"))))
+         ;; Dep-break pass must NOT insert pxor (168 0 0) before sqrtss (415) after cvtsi2sd (92).
+         (sq-db (nf-ok "MIR unit: sqrtss (415) dep-break preserves cvtsi2sd (92) qword high half"
+                  (list comp "--call" "xa-be-x64-xs-peep" "--args"
+                        (cat "(((92 0 7) (415 0 1) (80 0 0) (21)) " fr " nil 0)"))))
+         ;; ucomiss (416) swapped-branch fold positive + negative with intervening subss (413) clobber.
+         (uf-pos (nf-ok "MIR unit: ucomiss (416) swapped-branch fold positive"
+                   (list comp "--call" "xa-be-x64-peephole-fast" "--args"
+                         (cat "(((0 \".Lf\") (416 0 1) (5 \"a\" \".Lgt\") (416 1 0) (5 \"a\" \".Llt\") (4 0 0) (21) (0 \".Lgt\") (4 0 1) (21) (0 \".Llt\") (4 0 2) (21)) "
+                              fr " nil nil nil nil nil)"))))
+         (uf-neg (nf-ok "MIR unit: ucomiss (416) fold blocked by intervening subss (413)"
+                   (list comp "--call" "xa-be-x64-peephole-fast" "--args"
+                         (cat "(((0 \".Lf\") (416 0 1) (5 \"a\" \".Lgt\") (413 0 2) (416 1 0) (5 \"a\" \".Llt\") (4 0 0) (21) (0 \".Lgt\") (4 0 1) (21) (0 \".Llt\") (4 0 2) (21)) "
+                              fr " nil nil nil nil nil)"))))
+         ;; AVX-128 VEX promotion of 413..418 (low+high XMM + movss [mem] fusion) with exact P1==P2 sizing.
+         (avx-blk "((413 0 1) (414 8 9) (415 2 10) (416 11 3) (417 4 12) (418 13 5) (114 15 7 16) (413 0 15) (114 15 7 20) (414 1 15) (114 15 7 24) (417 2 15) (114 15 7 28) (418 3 15) (168 15 15))")
+         (ap1 (nf-ok "MIR unit: AVX-128 P1 sizing for ops 413..418 + movss fusion"
+                (list comp "--call" "xa-stream-p1-avx-blk" "--args"
+                      (cat "(" avx-blk " 0 0 nil 0 #(nil nil nil) nil)"))))
+         (ap2 (nf-ok "MIR unit: AVX-128 P2 encoding for ops 413..418 + movss fusion"
+                (list comp "--call" "xa-stream-p2-avx-blk" "--args"
+                      (cat "(" avx-blk " 0 nil nil nil #(nil nil nil) nil)"))))
+         (p1-toks (s/split-ws (s/trim ap1)))
+         (p2-toks (s/split-ws (s/trim ap2))))
+    (nf-check "MIR unit: sqrtss retains (79 0 7) and inserts no (168 0 0)"
+      (and (s/contains sq "(79 0 7)") (s/contains sq "(415 0 1)") (not (s/contains sq "(168 0 0)"))))
+    (nf-check "MIR unit: sqrtss dep-break retains (92 0 7) (415 0 1) with no (168 0 0) before (415 0 1)"
+      (and (s/contains sq-db "(92 0 7) (415 0 1)") (not (s/contains sq-db "(168 0 0) (415 0 1)"))))
+    (nf-check "MIR unit: ucomiss fold replaces (416 1 0) (5 \"a\" \".Llt\") with (5 \"ne\" \".Llt\")"
+      (and (s/contains uf-pos "(5 \"ne\" \".Llt\")") (not (s/contains uf-pos "(416 1 0)"))))
+    (nf-check "MIR unit: intervening subss preserves (416 1 0) and (5 \"a\" \".Llt\")"
+      (and (s/contains uf-neg "(416 1 0)") (s/contains uf-neg "(5 \"a\" \".Llt\")")))
+    (nf-check (cat "MIR unit: AVX-128 P1 == P2 exact size (" (nth 1 p1-toks) " == " (nth 1 p2-toks) ")")
+      (and (fx>= (length p1-toks) 2) (fx>= (length p2-toks) 2)
+           (equal (nth 1 p1-toks) (nth 1 p2-toks)) (not (equal (nth 1 p1-toks) "0"))))))
+
+;; Main entrypoint: compile, audit disassembly, execute live x86-64 + qemu-aarch64 parity, and run IRV negatives.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((alien (nf-bin "ALIEN_CLI_BIN" "./build/alien"))
+         (comp (nf-bin "ALIEN_COMPILER_BIN" "./build/alien-compiler"))
+         (irv (nf-bin "ALIEN_IR_VERIFY_BIN" "./build/alien-ir-verify"))
+         (clang (sh/which "clang"))
+         (objdump (nf-find-objdump))
+         (qemu (nf-find-qemu))
+         (lld (nf-find-lld)))
+    (sh/with-temp-dir "alien-s-native-f32-"
+      (lambda ((wd str))
+        (let ((src (cat wd "/native_f32.aln"))
+              (ox1 (cat wd "/nf_x64_o1.o")) (ox2 (cat wd "/nf_x64_o2.o")) (oxs (cat wd "/nf_x64_os.o"))
+              (oa1 (cat wd "/nf_a64_o1.o")) (oa2 (cat wd "/nf_a64_o2.o")) (oas (cat wd "/nf_a64_os.o"))
+              (om2 (cat wd "/nf_macho_o2.o"))
+              (cx (cat wd "/x64_test.c")) (cd (cat wd "/dirty_s2.c")) (ox-d (cat wd "/x64_d.o"))
+              (ex1 (cat wd "/x64_o1")) (ex2 (cat wd "/x64_o2")) (exs (cat wd "/x64_os"))
+              (ca (cat wd "/a64_test.c")) (oa-h (cat wd "/a64_h.o")) (oa-d (cat wd "/a64_d.o"))
+              (ea1 (cat wd "/a64_o1")) (ea2 (cat wd "/a64_o2")) (eas (cat wd "/a64_os")))
+          (write-file src (native-f32-src))
+          (nf-ok "x86-64-none -O1 --allow-fp-simd --verify-ir"
+            (list alien "--target" "x86-64-none" "-O1" "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" irv "--file" src "--out-obj" ox1))
+          (nf-ok "x86-64-none -O2 --allow-fp-simd --verify-ir"
+            (list alien "--target" "x86-64-none" "-O2" "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" irv "--file" src "--out-obj" ox2))
+          (nf-ok "x86-64-none -Os --allow-fp-simd --verify-ir"
+            (list alien "--target" "x86-64-none" "-Os" "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" irv "--file" src "--out-obj" oxs))
+          (nf-ok "aarch64-none -O1 --allow-fp-simd --verify-ir"
+            (list alien "--target" "aarch64-none" "-O1" "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" irv "--file" src "--out-obj" oa1))
+          (nf-ok "aarch64-none -O2 --allow-fp-simd --verify-ir"
+            (list alien "--target" "aarch64-none" "-O2" "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" irv "--file" src "--out-obj" oa2))
+          (nf-ok "aarch64-none -Os --allow-fp-simd --verify-ir"
+            (list alien "--target" "aarch64-none" "-Os" "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" irv "--file" src "--out-obj" oas))
+          (nf-ok "aarch64-apple-none -O2 --allow-fp-simd --verify-ir"
+            (list alien "--target" "aarch64-apple-none" "-O2" "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" irv "--file" src "--out-obj" om2))
+          (nf-check "objdump/llvm-objdump present" (stringp objdump))
+          (verify-x64-disasm (if (stringp objdump) objdump "objdump") ox2)
+          (verify-a64-disasm oa2)
+          (verify-a64-hosted-vec alien wd)
+          (nf-check "clang present" (stringp clang))
+          (let ((cc (if (stringp clang) clang "clang")))
+            (write-file cx (c-x64-harness))
+            (write-file cd (c-dirty-s2-tu))
+            (nf-ok "x86-64 clang compile dirty-s2 TU" (list cc "-O2" "-Wall" "-Wextra" "-Werror" "-c" cd "-o" ox-d))
+            (nf-ok "x86-64 -O1 clang link" (list cc "-O2" "-ffp-contract=off" "-fno-math-errno" "-Wall" "-Wextra" "-Werror" cx ox-d ox1 "-lm" "-o" ex1))
+            (nf-ok "x86-64 -O2 clang link" (list cc "-O2" "-ffp-contract=off" "-fno-math-errno" "-Wall" "-Wextra" "-Werror" cx ox-d ox2 "-lm" "-o" ex2))
+            (nf-ok "x86-64 -Os clang link" (list cc "-O2" "-ffp-contract=off" "-fno-math-errno" "-Wall" "-Wextra" "-Werror" cx ox-d oxs "-lm" "-o" exs))
+            (nf-ok "x86-64 -O1 live IEEE-754 + sNaN + DSP parity vs C clang -O2" (list ex1))
+            (nf-ok "x86-64 -O2 live IEEE-754 + sNaN + DSP parity vs C clang -O2" (list ex2))
+            (nf-ok "x86-64 -Os live IEEE-754 + sNaN + DSP parity vs C clang -O2" (list exs))
+            (nf-check "qemu-aarch64 & ld.lld present" (and (stringp qemu) (stringp lld)))
+            (let ((qa (if (stringp qemu) qemu "qemu-aarch64")) (ld (if (stringp lld) lld "ld.lld")))
+              (write-file ca (c-a64-harness))
+              (nf-ok "AArch64 clang compile parity harness"
+                (list cc "--target=aarch64-linux-gnu" "-O2" "-ffp-contract=off" "-fno-math-errno" "-ffreestanding"
+                      "-Wall" "-Wextra" "-Werror" "-c" ca "-o" oa-h))
+              (nf-ok "AArch64 clang compile dirty-s2 TU"
+                (list cc "--target=aarch64-linux-gnu" "-O2" "-ffreestanding" "-Wall" "-Wextra" "-Werror" "-c" cd "-o" oa-d))
+              (nf-ok "AArch64 -O1 ld.lld static link" (list ld "-static" "-e" "_start" oa-h oa-d oa1 "-o" ea1))
+              (nf-ok "AArch64 -O2 ld.lld static link" (list ld "-static" "-e" "_start" oa-h oa-d oa2 "-o" ea2))
+              (nf-ok "AArch64 -Os ld.lld static link" (list ld "-static" "-e" "_start" oa-h oa-d oas "-o" eas))
+              (nf-ok "AArch64 -O1 live qemu-aarch64 IEEE-754 + sNaN + DSP parity vs C clang -O2" (list qa ea1))
+              (nf-ok "AArch64 -O2 live qemu-aarch64 IEEE-754 + sNaN + DSP parity vs C clang -O2" (list qa ea2))
+              (nf-ok "AArch64 -Os live qemu-aarch64 IEEE-754 + sNaN + DSP parity vs C clang -O2" (list qa eas))))
+          (run-compiler-mir-unit-checks comp)
+          (run-irv-neg-checks irv wd)
+          (print "[OK] alien_s_native_f32_test: ALL CHECKS PASSED (0 skips)")
+          0)))))

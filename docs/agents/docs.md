@@ -17,7 +17,7 @@ Keep `README.md` concise and human-friendly (highlights, verified runnable examp
 - Opt-in ACR green-actor runtime internals -> [`docs/acr.md`](../acr.md)
 - Concurrency usage guide (fork-join, OS-thread actors, `--acr`) -> [`docs/concurrency-guide.md`](../concurrency-guide.md)
 - Human-facing overview of multi-agent workflow, review gates, automated audits, and status -> [`docs/how-alien-is-built.md`](../how-alien-is-built.md)
-- Daily engineering changelogs since initial public release -> [`docs/CHANGELOG.md`](../CHANGELOG.md) and `docs/changelog/YYYY-MM-DD.md`
+- Daily engineering changelogs since initial public release -> [`docs/CHANGELOG.md`](../CHANGELOG.md) and `docs/changelog/YYYY-MM-DD.md` (format every daily summary in `docs/CHANGELOG.md` as short nested bullet points under the date header, never run-on multi-clause sentences)
 
 - **Canonical `docs/` Layout & Lowercase Kebab-Case Gate:** Keep `docs/` root strictly for live, current-state canonical docs in lowercase kebab-case (sole uppercase exceptions: `docs/README.md`, `docs/CHANGELOG.md`, and subfolder index `README.md` files; generated files under `docs/rendered/*/examples/` preserve source filenames). Put all new design docs (`*-design.md`), versioned specs (`*-v2*`/`v3`/`v4`), wave/phase plans, addenda (`*-addendum.md`), and point-in-time audits/plans under `docs/designs/<domain>/` (enforced mechanically by `tools/scripts/check_pre_push.aln`).
 - **One Data Point Per Sub-Bullet:** Always split lines packing multiple benchmark comparisons or metrics into separate sub-bullets (one comparison/metric per sub-bullet).

@@ -35,22 +35,15 @@ private theorem afs_ite_pos {α : Type} {c : Prop} [Decidable c] {a b : α} (h :
 
 private theorem afs_sWord_toInt_small (n : Int) (hlo : -(2 ^ 63 : Int) ≤ n) (hhi : n < 2 ^ 63) :
     (sWord n).toInt = n := by
-  unfold sWord
-  rw [BitVec.toInt_ofInt, Int.bmod_def]
-  have hcast : ((2 ^ 64 : Nat) : Int) = 18446744073709551616 := rfl
+  unfold sWord; rw [BitVec.toInt_ofInt, Int.bmod_def]; have hcast : ((2 ^ 64 : Nat) : Int) = 18446744073709551616 := rfl
   rw [hcast]; omega
 
 private theorem afs_sWord_toNat_small (k : Nat) (hk : k < 2 ^ 63) :
     (sWord (Int.ofNat k)).toNat = k := by
-  unfold sWord
-  rw [BitVec.toNat_ofInt]
-  have hcast : ((2 ^ 64 : Nat) : Int) = 18446744073709551616 := rfl
+  unfold sWord; rw [BitVec.toNat_ofInt]; have hcast : ((2 ^ 64 : Nat) : Int) = 18446744073709551616 := rfl
   have hk_int : (k : Int) < 2 ^ 63 := by omega
-  have hmod : (k : Int) % ((2 ^ 64 : Nat) : Int) = (k : Int) := by
-    rw [hcast]; omega
-  change Int.toNat ((k : Int) % ((2 ^ 64 : Nat) : Int)) = k
-  rw [hmod]
-  rfl
+  have hmod : (k : Int) % ((2 ^ 64 : Nat) : Int) = (k : Int) := by rw [hcast]; omega
+  change Int.toNat ((k : Int) % ((2 ^ 64 : Nat) : Int)) = k; rw [hmod]; rfl
 
 private theorem afs_slt_iff (a b : Word) : BitVec.slt a b = true ↔ a.toInt < b.toInt := by
   simp [BitVec.slt]
@@ -75,22 +68,16 @@ private theorem afs_ule_iff (a b : Word) : BitVec.ule a b = true ↔ a.toNat ≤
 private theorem afs_sWord0_eq : sWord 0 = 0#64 := rfl
 
 private theorem afs_or_eq_zero_left {a b : Word} (h : (a ||| b) = sWord 0) : a = sWord 0 := by
-  rw [afs_sWord0_eq] at h ⊢
-  apply BitVec.eq_of_getLsbD_eq
-  intro i hi
+  rw [afs_sWord0_eq] at h |-; apply BitVec.eq_of_getLsbD_eq; intro i hi
   have h0 : (a ||| b).getLsbD i = (0#64).getLsbD i := congrArg (fun x => x.getLsbD i) h
-  simp only [BitVec.getLsbD_or, BitVec.getLsbD_zero] at h0 ⊢
-  cases ha : a.getLsbD i with
+  simp only [BitVec.getLsbD_or, BitVec.getLsbD_zero] at h0 |-; cases ha : a.getLsbD i with
   | false => rfl
   | true => simp [ha] at h0
 
 private theorem afs_or_eq_zero_right {a b : Word} (h : (a ||| b) = sWord 0) : b = sWord 0 := by
-  rw [afs_sWord0_eq] at h ⊢
-  apply BitVec.eq_of_getLsbD_eq
-  intro i hi
+  rw [afs_sWord0_eq] at h |-; apply BitVec.eq_of_getLsbD_eq; intro i hi
   have h0 : (a ||| b).getLsbD i = (0#64).getLsbD i := congrArg (fun x => x.getLsbD i) h
-  simp only [BitVec.getLsbD_or, BitVec.getLsbD_zero] at h0 ⊢
-  cases hb : b.getLsbD i with
+  simp only [BitVec.getLsbD_or, BitVec.getLsbD_zero] at h0 |-; cases hb : b.getLsbD i with
   | false => rfl
   | true => simp [hb] at h0
 
@@ -98,19 +85,12 @@ private theorem afs_or_ne_zero_left {a b : Word} (h : a ≠ sWord 0) : (a ||| b)
   fun heq => h (afs_or_eq_zero_left heq)
 
 private theorem afs_sub_one_ne_zero {a : Word} (h : a ≠ sWord 1) : (a - sWord 1) ≠ sWord 0 := by
-  intro heq
-  apply h
+  intro heq; apply h
   have h2 := congrArg (· + sWord 1) heq
-  simp only [BitVec.sub_add_cancel] at h2
-  rw [afs_sWord0_eq] at h2
-  simpa using h2
+  simp only [BitVec.sub_add_cancel] at h2; rw [afs_sWord0_eq] at h2; simpa using h2
 
 private theorem afs_xor_ne_zero {a b : Word} (h : a ≠ b) : (a ^^^ b) ≠ sWord 0 := by
-  intro heq
-  rw [afs_sWord0_eq] at heq
-  apply h
-  apply BitVec.eq_of_getLsbD_eq
-  intro i hi
+  intro heq; rw [afs_sWord0_eq] at heq; apply h; apply BitVec.eq_of_getLsbD_eq; intro i hi
   have h0 : (a ^^^ b).getLsbD i = (0#64).getLsbD i := congrArg (fun x => x.getLsbD i) heq
   simp only [BitVec.getLsbD_xor, BitVec.getLsbD_zero] at h0
   cases ha : a.getLsbD i <;> cases hb : b.getLsbD i <;> simp [ha, hb] at h0 ⊢
@@ -121,27 +101,97 @@ private theorem afs_bne_true_of_ne {a b : Word} (h : a ≠ b) : (a != b) = true 
 private theorem afs_load_some_of_inBounds (w : Nat) (s : Slice) (off : Word)
     (hin : s.inBoundsProp off w) :
     Slice.load w s off = some (BitVec.ofNat 64 (Slice.readLE s.data off.toNat w)) := by
-  unfold Slice.load
-  exact afs_ite_pos hin
+  unfold Slice.load; exact afs_ite_pos hin
 
 private theorem afs_load8_const (s : Slice) (k : Int) (kn : Nat) (hkn : k = Int.ofNat kn)
     (hk : kn < 2 ^ 63) (hlen : k + 8 ≤ s.len.toInt) :
     Slice.load 8 s (sWord k) = some (BitVec.ofNat 64 (Slice.readLE s.data kn 8)) := by
   subst hkn
   have hin : s.inBoundsProp (sWord (Int.ofNat kn)) 8 := by
-    unfold Slice.inBoundsProp
-    have hlo : -(2 ^ 63 : Int) ≤ (kn : Int) := by omega
+    unfold Slice.inBoundsProp; have hlo : -(2 ^ 63 : Int) <= (kn : Int) := by omega
     have hhi : (kn : Int) < 2 ^ 63 := by omega
     have ht := afs_sWord_toInt_small (kn : Int) hlo hhi
     change 0 ≤ (sWord (kn : Int)).toInt ∧ (8 : Int) ≤ s.len.toInt ∧ (sWord (kn : Int)).toInt ≤ s.len.toInt - 8
-    change (kn : Int) + 8 ≤ s.len.toInt at hlen
-    omega
+    change (kn : Int) + 8 <= s.len.toInt at hlen; omega
   rw [afs_load_some_of_inBounds 8 s (sWord (Int.ofNat kn)) hin, afs_sWord_toNat_small kn hk]
 
 private theorem afs_sWord_len_le_of_not_slt (s : Slice) (k : Int)
     (hlo : -(2 ^ 63 : Int) ≤ k) (hhi : k < 2 ^ 63)
     (hge : k ≤ s.len.toInt) : BitVec.slt s.len (sWord k) = false := by
   rw [afs_slt_false_iff, afs_sWord_toInt_small k hlo hhi]; exact hge
+
+-- Signed compares against an in-range literal `sWord n` (bounds discharged by `decide`).
+private theorem afs_sltT {a : Word} (n : Int) (h : a.toInt < n) (h1 : -(2 ^ 63 : Int) <= n := by decide)
+    (h2 : n < 2 ^ 63 := by decide) : BitVec.slt a (sWord n) = true := (afs_slt_iff _ _).mpr (by
+  rw [afs_sWord_toInt_small n h1 h2]; exact h)
+
+private theorem afs_sltT' {a : Word} (n : Int) (h : n < a.toInt) (h1 : -(2 ^ 63 : Int) <= n := by decide)
+    (h2 : n < 2 ^ 63 := by decide) : BitVec.slt (sWord n) a = true := (afs_slt_iff _ _).mpr (by
+  rw [afs_sWord_toInt_small n h1 h2]; exact h)
+
+private theorem afs_sub32_toInt (x : Word) (h : 32 <= x.toInt) : (x - sWord 32).toInt = x.toInt - 32 := by
+  have hlt := BitVec.toInt_lt (x := x); have hge := BitVec.le_toInt (x := x)
+  rw [BitVec.toInt_sub, afs_sWord_toInt_small 32 (by omega) (by omega), Int.bmod_def]
+  have hcast : ((2 ^ 64 : Nat) : Int) = 18446744073709551616 := rfl; rw [hcast]; omega
+
+-- Shared cow_snapshot_pin_s2 source-root facts: bounds, 4 field loads, and 52-bit ceiling shifts.
+private theorem afs_snap_hb (src : Slice) (roff : Word)
+    (hsrc : (BitVec.slt roff (sWord 0) || BitVec.slt src.len (sWord 32) || BitVec.slt
+        (src.len - sWord 32) roff) = false) :
+    0 <= roff.toInt /\ 32 <= src.len.toInt /\ roff.toInt <= src.len.toInt - 32 := by
+  simp only [Bool.or_eq_false_iff] at hsrc; have h0 := (afs_slt_false_iff roff (sWord 0)).mp hsrc.1.1
+  have h32 := (afs_slt_false_iff src.len (sWord 32)).mp hsrc.1.2
+  have hr := (afs_slt_false_iff (src.len - sWord 32) roff).mp hsrc.2
+  rw [afs_sWord_toInt_small 0 (by omega) (by omega)] at h0; rw [afs_sWord_toInt_small 32 (by omega) (by omega)] at h32
+  rw [afs_sub32_toInt src.len h32] at hr; exact .intro h0 (.intro h32 hr)
+
+private theorem afs_snap_fl0 (src : Slice) (roff : Word)
+    (hb : 0 <= roff.toInt /\ 32 <= src.len.toInt /\ roff.toInt <= src.len.toInt - 32) :
+    Slice.fieldLoad 0 8 src roff = some (BitVec.ofNat 64 (Slice.readLE src.data roff.toNat 8)) := by
+  unfold Slice.fieldLoad; rw [afs_ite_pos (show src.inBoundsProp roff 8 by unfold Slice.inBoundsProp; omega)]
+  simp only [Nat.add_zero]
+
+private theorem afs_snap_flk (src : Slice) (roff : Word)
+    (hb : 0 <= roff.toInt /\ 32 <= src.len.toInt /\ roff.toInt <= src.len.toInt - 32)
+    (k : Int) (kn : Nat) (hkn : k = Int.ofNat kn) (hk : kn <= 24) :
+    Slice.fieldLoad kn 8 src roff = some (BitVec.ofNat 64 (Slice.readLE src.data (roff + sWord k).toNat 8)) := by
+  subst hkn; unfold Slice.fieldLoad
+  rw [afs_ite_pos (show src.inBoundsProp roff (kn + 8) by unfold Slice.inBoundsProp; omega)]
+  have htoNat : (roff + sWord (Int.ofNat kn)).toNat = roff.toNat + kn := by
+    have hlt := BitVec.toInt_lt (x := src.len)
+    have hrn : roff.toNat < 2 ^ 63 - 32 := by rw [BitVec.toInt_eq_toNat_cond] at hb; split at hb <;> omega
+    have hks : (sWord (Int.ofNat kn)).toNat = kn := afs_sWord_toNat_small kn (by omega); rw [BitVec.toNat_add, hks]
+    have hp64 : (2 ^ 64 : Nat) = 18446744073709551616 := rfl; have hp63 : (2 ^ 63 : Nat) = 9223372036854775808 := rfl
+    omega
+  rw [htoNat]
+
+private theorem afs_shr52_zero {x : Word} (hx : x.toNat < 2 ^ 52) : sShr x (sWord 52) = sWord 0 := by
+  unfold sShr; rw [afs_sWord0_eq]; apply BitVec.eq_of_toNat_eq
+  have h52 : ((sWord 52).toNat % 64) = 52 := rfl; simp only [BitVec.toNat_ushiftRight, BitVec.toNat_zero, h52]
+  have hp : (2 ^ 52 : Nat) = 4503599627370496 := rfl; omega
+
+private theorem afs_ult_false_le {a b : Word} (h : BitVec.ult a b = false) : b.toNat <= a.toNat := by
+  simp only [BitVec.ult, decide_eq_false_iff_not] at h; omega
+
+private theorem afs_snap_cur0 (cur : Word) (h : BitVec.ult (sWord 4503599627370494) (cur - sWord 1) = false) :
+    sShr (cur ||| (cur - sWord 1)) (sWord 52) = sWord 0 := by
+  have hle := afs_ult_false_le h; rw [show (sWord 4503599627370494).toNat = 4503599627370494 from rfl] at hle
+  have hsub : (cur - sWord 1).toNat = (2 ^ 64 - 1 + cur.toNat) % 2 ^ 64 := by
+    rw [BitVec.toNat_sub, show (sWord 1).toNat = 1 from rfl]
+  have hlt := BitVec.isLt cur; have hp64 : (2 ^ 64 : Nat) = 18446744073709551616 := rfl
+  have hp52 : (2 ^ 52 : Nat) = 4503599627370496 := rfl
+  exact afs_shr52_zero (by rw [BitVec.toNat_or]; exact Nat.or_lt_two_pow (by omega) (by omega))
+
+private theorem afs_snap_nid0 (nid : Word) (h : BitVec.ult (sWord 4503599627370493) (nid - sWord 1) = false) :
+    sShr ((nid + sWord 1) ||| (nid - sWord 1)) (sWord 52) = sWord 0 := by
+  have hle := afs_ult_false_le h; rw [show (sWord 4503599627370493).toNat = 4503599627370493 from rfl] at hle
+  have hsub : (nid - sWord 1).toNat = (2 ^ 64 - 1 + nid.toNat) % 2 ^ 64 := by
+    rw [BitVec.toNat_sub, show (sWord 1).toNat = 1 from rfl]
+  have hadd : (nid + sWord 1).toNat = (nid.toNat + 1) % 2 ^ 64 := by rw [BitVec.toNat_add,
+      show (sWord 1).toNat = 1 from rfl]
+  have hlt := BitVec.isLt nid; have hp64 : (2 ^ 64 : Nat) = 18446744073709551616 := rfl
+  have hp52 : (2 ^ 52 : Nat) = 4503599627370496 := rfl
+  exact afs_shr52_zero (by rw [BitVec.toNat_or]; exact Nat.or_lt_two_pow (by omega) (by omega))
 
 -- Helper: pack a constant 64-bit word array from a Nat -> Word table into a byte Slice.
 private def packWords (nWords : Nat) (wfn : Nat → Word) : Slice :=
@@ -160,79 +210,49 @@ private def packWords (nWords : Nat) (wfn : Nat → Word) : Slice :=
 
 theorem afs_s2_access_rejects_short (f : Slice) (hshort : f.len.toInt < 344) :
     os_acc_fs_allowed_s2 f = SRes.ok (sWord (-1)) () := by
-  unfold os_acc_fs_allowed_s2
-  have h344 := afs_sWord_toInt_small 344 (by omega) (by omega)
-  rw [afs_ite_pos ((afs_slt_iff _ _).mpr (by omega))]
+  unfold os_acc_fs_allowed_s2; rw [afs_ite_pos (afs_sltT 344 hshort)]
 
 theorem afs_s2_crc_init_rejects_short (tbl : Slice) (hshort : tbl.len.toInt < 8192) :
     crc32c_tbl_init_s2 tbl = SRes.ok (sWord (-1)) tbl := by
-  unfold crc32c_tbl_init_s2
-  have h8192 := afs_sWord_toInt_small 8192 (by omega) (by omega)
-  rw [afs_ite_pos ((afs_slt_iff _ _).mpr (by omega))]
+  unfold crc32c_tbl_init_s2; rw [afs_ite_pos (afs_sltT 8192 hshort)]
 
 theorem afs_s2_crc_rejects_short_tbl (tbl buf : Slice) (off n : Word)
     (hshort : tbl.len.toInt < 8192) :
     crc32c_s2 tbl buf off n = SRes.ok (sWord (-1)) () := by
-  unfold crc32c_s2
-  have h8192 := afs_sWord_toInt_small 8192 (by omega) (by omega)
-  have hlt : BitVec.slt tbl.len (sWord 8192) = true := (afs_slt_iff _ _).mpr (by omega)
-  simp only [hlt, Bool.true_or, ite_true]
+  unfold crc32c_s2; simp only [afs_sltT 8192 hshort, Bool.true_or, ite_true]
 
 theorem afs_s2_crc_rejects_neg_off_or_len (tbl buf : Slice) (off n : Word)
     (hneg : off.toInt < 0 ∨ n.toInt < 0) :
     crc32c_s2 tbl buf off n = SRes.ok (sWord (-1)) () := by
-  unfold crc32c_s2
-  have h0 := afs_sWord_toInt_small 0 (by omega) (by omega)
-  rcases hneg with ho | hn
-  · have hlt : BitVec.slt off (sWord 0) = true := (afs_slt_iff _ _).mpr (by omega)
-    simp only [hlt, Bool.or_true, Bool.true_or, ite_true]
-  · have hlt : BitVec.slt n (sWord 0) = true := (afs_slt_iff _ _).mpr (by omega)
-    simp only [hlt, Bool.or_true, Bool.true_or, ite_true]
+  unfold crc32c_s2; rcases hneg with ho | hn
+  . simp only [afs_sltT 0 ho, Bool.or_true, Bool.true_or, ite_true]
+  . simp only [afs_sltT 0 hn, Bool.or_true, Bool.true_or, ite_true]
 
 theorem afs_s2_frame_verify_rejects_short_or_neg (buf tbl : Slice) (off max_pl : Word)
     (hbad : tbl.len.toInt < 8192 ∨ buf.len.toInt < 32 ∨ off.toInt < 0 ∨ max_pl.toInt < 0) :
     aoslog_frame_verify_s2 buf tbl off max_pl = SRes.ok (sWord (-1)) () := by
-  unfold aoslog_frame_verify_s2
-  have h8192 := afs_sWord_toInt_small 8192 (by omega) (by omega)
-  have h32 := afs_sWord_toInt_small 32 (by omega) (by omega)
-  have h0 := afs_sWord_toInt_small 0 (by omega) (by omega)
-  rcases hbad with h1 | h2 | h3 | h4
-  · have ht : BitVec.slt tbl.len (sWord 8192) = true := (afs_slt_iff _ _).mpr (by omega)
-    simp only [ht, Bool.true_or, ite_true]
-  · have ht : BitVec.slt buf.len (sWord 32) = true := (afs_slt_iff _ _).mpr (by omega)
-    simp only [ht, Bool.or_true, Bool.true_or, ite_true]
-  · have ht : BitVec.slt off (sWord 0) = true := (afs_slt_iff _ _).mpr (by omega)
-    simp only [ht, Bool.or_true, Bool.true_or, ite_true]
-  · have ht : BitVec.slt max_pl (sWord 0) = true := (afs_slt_iff _ _).mpr (by omega)
-    simp only [ht, Bool.or_true, ite_true]
+  unfold aoslog_frame_verify_s2; rcases hbad with h1 | h2 | h3 | h4
+  . simp only [afs_sltT 8192 h1, Bool.true_or, ite_true]
+  . simp only [afs_sltT 32 h2, Bool.or_true, Bool.true_or, ite_true]
+  . simp only [afs_sltT 0 h3, Bool.or_true, Bool.true_or, ite_true]
+  . simp only [afs_sltT 0 h4, Bool.or_true, ite_true]
 
 theorem afs_s2_append_rejects_short_ring (ring src : Slice) (eoff elen : Word)
     (hshort : ring.len.toInt < 64) :
     hot_log_append_s2 ring src eoff elen = SRes.ok (sWord (-1)) ring := by
-  unfold hot_log_append_s2
-  have h64 := afs_sWord_toInt_small 64 (by omega) (by omega)
-  have ht : BitVec.slt ring.len (sWord 64) = true := (afs_slt_iff _ _).mpr (by omega)
-  simp only [ht, Bool.true_or, ite_true]
+  unfold hot_log_append_s2; simp only [afs_sltT 64 hshort, Bool.true_or, ite_true]
 
 theorem afs_s2_read_rejects_short (ring out : Slice) (start maxn : Word)
     (hshort : ring.len.toInt < 64 ∨ out.len.toInt < 8) :
     hot_log_read_4k_s2 ring out start maxn = SRes.ok (sWord (-1)) out := by
-  unfold hot_log_read_4k_s2
-  have h64 := afs_sWord_toInt_small 64 (by omega) (by omega)
-  have h8 := afs_sWord_toInt_small 8 (by omega) (by omega)
-  rcases hshort with h1 | h2
-  · have ht : BitVec.slt ring.len (sWord 64) = true := (afs_slt_iff _ _).mpr (by omega)
-    simp only [ht, Bool.true_or, ite_true]
-  · have ht : BitVec.slt out.len (sWord 8) = true := (afs_slt_iff _ _).mpr (by omega)
-    simp only [ht, Bool.or_true, ite_true]
+  unfold hot_log_read_4k_s2; rcases hshort with h1 | h2
+  . simp only [afs_sltT 64 h1, Bool.true_or, ite_true]
+  . simp only [afs_sltT 8 h2, Bool.or_true, ite_true]
 
 theorem afs_s2_snap_pin_rejects_short_tbl (tbl src : Slice) (roff gen : Word)
     (hshort : tbl.len.toInt < 64) :
     cow_snapshot_pin_s2 tbl src roff gen = SRes.ok (sWord (-1)) tbl := by
-  unfold cow_snapshot_pin_s2
-  have h64 := afs_sWord_toInt_small 64 (by omega) (by omega)
-  have ht : BitVec.slt tbl.len (sWord 64) = true := (afs_slt_iff _ _).mpr (by omega)
-  simp only [ht, Bool.true_or, ite_true]
+  unfold cow_snapshot_pin_s2; simp only [afs_sltT 64 hshort, Bool.true_or, ite_true]
 
 -- =============================================================================
 -- Section 2: os_acc_fs_allowed_s2 Proven Access Fail-Closed & Witness Proofs
@@ -249,149 +269,87 @@ private theorem afs_s2_access_group1_denies (f : Slice) (hlen : 344 ≤ f.len.to
       let e5 := e4 ||| (w 88 ^^^ w 96)
       (e5 ||| (w 104 ^^^ w 112)) ≠ sWord 0) :
     os_acc_fs_allowed_s2 f = SRes.ok (sWord 0) () := by
-  unfold os_acc_fs_allowed_s2
-  rw [afs_sWord_len_le_of_not_slt f 344 (by omega) (by omega) hlen]
+  unfold os_acc_fs_allowed_s2; rw [afs_sWord_len_le_of_not_slt f 344 (by omega) (by omega) hlen]
+  have hL : forall k : Int, 0 <= k -> k + 8 <= 344 ->
+      Slice.load 8 f (sWord k) = some (BitVec.ofNat 64 (Slice.readLE f.data k.toNat 8)) :=
+    fun k h0 hk => afs_load8_const f k k.toNat (Int.toNat_of_nonneg h0).symm (by omega) (by omega)
   simp only [Bool.false_eq_true, ite_false]
-  rw [afs_load8_const f 0 0 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 8 8 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 16 16 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 312 312 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 24 24 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 32 32 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 40 40 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 48 48 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 56 56 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 64 64 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 72 72 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 80 80 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 88 88 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 96 96 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 104 104 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 112 112 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 136 136 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 144 144 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 152 152 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 296 296 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 328 328 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 336 336 rfl (by omega) (by omega)]
-  simp only []
-  rw [afs_bne_true_of_ne (afs_or_ne_zero_left heq_nz)]
-  rfl
+  rw [afs_load8_const f 0 0 rfl (by omega) (by omega), hL 8 (by decide) (by decide), hL 16 (by decide) (by decide),
+      hL 312 (by decide) (by decide),
+    hL 24 (by decide) (by decide), hL 32 (by decide) (by decide), hL 40 (by decide) (by decide), hL 48 (by decide)
+        (by decide), hL 56 (by decide) (by decide), hL 64 (by decide) (by decide),
+    hL 72 (by decide) (by decide), hL 80 (by decide) (by decide), hL 88 (by decide) (by decide), hL 96 (by decide)
+        (by decide), hL 104 (by decide) (by decide), hL 112 (by decide) (by decide),
+    hL 136 (by decide) (by decide), hL 144 (by decide) (by decide), hL 152 (by decide) (by decide), hL 296
+        (by decide) (by decide), hL 328 (by decide) (by decide), hL 336 (by decide) (by decide)]
+  simp only [Int.reduceToNat]; rw [afs_bne_true_of_ne (afs_or_ne_zero_left heq_nz)]; rfl
 
 theorem afs_s2_access_denies_inactive (f : Slice) (hlen : 344 ≤ f.len.toInt)
     (hinact : BitVec.ofNat 64 (Slice.readLE f.data 0 8) ≠ sWord 1) :
     os_acc_fs_allowed_s2 f = SRes.ok (sWord 0) () := by
-  apply afs_s2_access_group1_denies f hlen
-  dsimp only
-  intro heq
-  have h1 := afs_or_eq_zero_left heq
-  have h2 := afs_or_eq_zero_left h1
-  have h3 := afs_or_eq_zero_left h2
-  have h4 := afs_or_eq_zero_left h3
-  have h5 := afs_or_eq_zero_left h4
-  have h6 := afs_or_eq_zero_left h5
-  have h7 := afs_or_eq_zero_left h6
+  apply afs_s2_access_group1_denies f hlen; dsimp only; intro heq; have h1 := afs_or_eq_zero_left heq
+  have h2 := afs_or_eq_zero_left h1; have h3 := afs_or_eq_zero_left h2; have h4 := afs_or_eq_zero_left h3
+  have h5 := afs_or_eq_zero_left h4; have h6 := afs_or_eq_zero_left h5; have h7 := afs_or_eq_zero_left h6
   exact afs_sub_one_ne_zero hinact (afs_or_eq_zero_left h7)
 
 theorem afs_s2_access_denies_erased (f : Slice) (hlen : 344 ≤ f.len.toInt)
     (her : BitVec.ofNat 64 (Slice.readLE f.data 8 8) ≠ sWord 0) :
     os_acc_fs_allowed_s2 f = SRes.ok (sWord 0) () := by
-  apply afs_s2_access_group1_denies f hlen
-  dsimp only
-  intro heq
-  have h1 := afs_or_eq_zero_left heq
-  have h2 := afs_or_eq_zero_left h1
-  have h3 := afs_or_eq_zero_left h2
-  have h4 := afs_or_eq_zero_left h3
-  have h5 := afs_or_eq_zero_left h4
-  have h6 := afs_or_eq_zero_left h5
-  have h7 := afs_or_eq_zero_left h6
+  apply afs_s2_access_group1_denies f hlen; dsimp only; intro heq; have h1 := afs_or_eq_zero_left heq
+  have h2 := afs_or_eq_zero_left h1; have h3 := afs_or_eq_zero_left h2; have h4 := afs_or_eq_zero_left h3
+  have h5 := afs_or_eq_zero_left h4; have h6 := afs_or_eq_zero_left h5; have h7 := afs_or_eq_zero_left h6
   exact her (afs_or_eq_zero_right h7)
 
 theorem afs_s2_access_denies_dead_anc (f : Slice) (hlen : 344 ≤ f.len.toInt)
     (hdead : BitVec.ofNat 64 (Slice.readLE f.data 16 8) ≠ sWord 1) :
     os_acc_fs_allowed_s2 f = SRes.ok (sWord 0) () := by
-  apply afs_s2_access_group1_denies f hlen
-  dsimp only
-  intro heq
-  have h1 := afs_or_eq_zero_left heq
-  have h2 := afs_or_eq_zero_left h1
-  have h3 := afs_or_eq_zero_left h2
-  have h4 := afs_or_eq_zero_left h3
-  have h5 := afs_or_eq_zero_left h4
-  have h6 := afs_or_eq_zero_left h5
-  have h7 := afs_or_eq_zero_right h6
+  apply afs_s2_access_group1_denies f hlen; dsimp only; intro heq; have h1 := afs_or_eq_zero_left heq
+  have h2 := afs_or_eq_zero_left h1; have h3 := afs_or_eq_zero_left h2; have h4 := afs_or_eq_zero_left h3
+  have h5 := afs_or_eq_zero_left h4; have h6 := afs_or_eq_zero_left h5; have h7 := afs_or_eq_zero_right h6
   exact afs_sub_one_ne_zero hdead (afs_or_eq_zero_left h7)
 
 theorem afs_s2_access_denies_boot_mismatch (f : Slice) (hlen : 344 ≤ f.len.toInt)
     (hmis : BitVec.ofNat 64 (Slice.readLE f.data 24 8) ≠ BitVec.ofNat 64 (Slice.readLE f.data 32 8)) :
     os_acc_fs_allowed_s2 f = SRes.ok (sWord 0) () := by
-  apply afs_s2_access_group1_denies f hlen
-  dsimp only
-  intro heq
-  have h1 := afs_or_eq_zero_left heq
-  have h2 := afs_or_eq_zero_left h1
-  have h3 := afs_or_eq_zero_left h2
-  have h4 := afs_or_eq_zero_left h3
-  have h5 := afs_or_eq_zero_left h4
-  exact afs_xor_ne_zero hmis (afs_or_eq_zero_right h5)
+  apply afs_s2_access_group1_denies f hlen; dsimp only; intro heq; have h1 := afs_or_eq_zero_left heq
+  have h2 := afs_or_eq_zero_left h1; have h3 := afs_or_eq_zero_left h2; have h4 := afs_or_eq_zero_left h3
+  have h5 := afs_or_eq_zero_left h4; exact afs_xor_ne_zero hmis (afs_or_eq_zero_right h5)
 
 theorem afs_s2_access_denies_owner_mismatch (f : Slice) (hlen : 344 ≤ f.len.toInt)
     (hmis : BitVec.ofNat 64 (Slice.readLE f.data 40 8) ≠ BitVec.ofNat 64 (Slice.readLE f.data 48 8)) :
     os_acc_fs_allowed_s2 f = SRes.ok (sWord 0) () := by
-  apply afs_s2_access_group1_denies f hlen
-  dsimp only
-  intro heq
-  have h1 := afs_or_eq_zero_left heq
-  have h2 := afs_or_eq_zero_left h1
-  have h3 := afs_or_eq_zero_left h2
-  have h4 := afs_or_eq_zero_left h3
+  apply afs_s2_access_group1_denies f hlen; dsimp only; intro heq; have h1 := afs_or_eq_zero_left heq
+  have h2 := afs_or_eq_zero_left h1; have h3 := afs_or_eq_zero_left h2; have h4 := afs_or_eq_zero_left h3
   exact afs_xor_ne_zero hmis (afs_or_eq_zero_right h4)
 
 theorem afs_s2_access_denies_space_mismatch (f : Slice) (hlen : 344 ≤ f.len.toInt)
     (hmis : BitVec.ofNat 64 (Slice.readLE f.data 104 8) ≠ BitVec.ofNat 64 (Slice.readLE f.data 112 8)) :
     os_acc_fs_allowed_s2 f = SRes.ok (sWord 0) () := by
-  apply afs_s2_access_group1_denies f hlen
-  dsimp only
-  intro heq
-  exact afs_xor_ne_zero hmis (afs_or_eq_zero_right heq)
+  apply afs_s2_access_group1_denies f hlen; dsimp only; intro heq; exact afs_xor_ne_zero hmis (afs_or_eq_zero_right heq)
 
 theorem afs_s2_access_denies_expired_lease (f : Slice) (hlen : 344 ≤ f.len.toInt)
     (hlexp : BitVec.ofNat 64 (Slice.readLE f.data 336 8) ≠ sWord 0)
     (hexp : (BitVec.ofNat 64 (Slice.readLE f.data 336 8) - sWord 1).toNat <
             (BitVec.ofNat 64 (Slice.readLE f.data 328 8) - sWord 1).toNat) :
     os_acc_fs_allowed_s2 f = SRes.ok (sWord 0) () := by
-  unfold os_acc_fs_allowed_s2
-  rw [afs_sWord_len_le_of_not_slt f 344 (by omega) (by omega) hlen]
+  unfold os_acc_fs_allowed_s2; rw [afs_sWord_len_le_of_not_slt f 344 (by omega) (by omega) hlen]
+  have hL : forall k : Int, 0 <= k -> k + 8 <= 344 ->
+      Slice.load 8 f (sWord k) = some (BitVec.ofNat 64 (Slice.readLE f.data k.toNat 8)) :=
+    fun k h0 hk => afs_load8_const f k k.toNat (Int.toNat_of_nonneg h0).symm (by omega) (by omega)
   simp only [Bool.false_eq_true, ite_false]
-  rw [afs_load8_const f 0 0 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 8 8 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 16 16 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 312 312 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 24 24 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 32 32 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 40 40 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 48 48 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 56 56 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 64 64 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 72 72 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 80 80 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 88 88 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 96 96 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 104 104 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 112 112 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 136 136 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 144 144 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 152 152 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 296 296 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 328 328 rfl (by omega) (by omega)]
-  rw [afs_load8_const f 336 336 rfl (by omega) (by omega)]
-  simp only []
-  have hne := afs_bne_true_of_ne hlexp
+  rw [afs_load8_const f 0 0 rfl (by omega) (by omega), hL 8 (by decide) (by decide), hL 16 (by decide) (by decide),
+      hL 312 (by decide) (by decide),
+    hL 24 (by decide) (by decide), hL 32 (by decide) (by decide), hL 40 (by decide) (by decide), hL 48 (by decide)
+        (by decide), hL 56 (by decide) (by decide), hL 64 (by decide) (by decide),
+    hL 72 (by decide) (by decide), hL 80 (by decide) (by decide), hL 88 (by decide) (by decide), hL 96 (by decide)
+        (by decide), hL 104 (by decide) (by decide), hL 112 (by decide) (by decide),
+    hL 136 (by decide) (by decide), hL 144 (by decide) (by decide), hL 152 (by decide) (by decide), hL 296
+        (by decide) (by decide), hL 328 (by decide) (by decide), hL 336 (by decide) (by decide)]
+  simp only [Int.reduceToNat]
   have hult : BitVec.ult (BitVec.ofNat 64 (Slice.readLE f.data 336 8) - sWord 1)
-                         (BitVec.ofNat 64 (Slice.readLE f.data 328 8) - sWord 1) = true := by
+      (BitVec.ofNat 64 (Slice.readLE f.data 328 8) - sWord 1) = true := by
     simp only [BitVec.ult, decide_eq_true_eq]; exact hexp
-  simp only [hne, hult, Bool.true_and, ite_true, ite_self]
+  simp only [afs_bne_true_of_ne hlexp, hult, Bool.true_and, ite_true, ite_self]
 
 -- Constructive positive witness (matching s2-acc-fields in bench/alien_os/alienfs_bench.aln):
 -- proves os_acc_fs_allowed_s2 is non-vacuous and returns SRes.ok (sWord 1) () on an authorized READ.
@@ -457,14 +415,10 @@ private theorem afs_s2_frame_header_denies (buf tbl : Slice) (off max_pl : Word)
   have h3 : BitVec.slt off (sWord 0) = false := by
     rw [afs_slt_false_iff, afs_sWord_toInt_small 0 (by omega) (by omega)]; exact hoff0
   have hsub32 : (buf.len - sWord 32).toInt = buf.len.toInt - 32 := by
-    have hlt := BitVec.toInt_lt (x := buf.len)
-    have hge := BitVec.le_toInt (x := buf.len)
-    have h32s := afs_sWord_toInt_small 32 (by omega) (by omega)
-    rw [BitVec.toInt_sub, h32s, Int.bmod_def]
-    have hcast : ((2 ^ 64 : Nat) : Int) = 18446744073709551616 := rfl
-    rw [hcast]; omega
-  have h4 : BitVec.slt (buf.len - sWord 32) off = false := by
-    rw [afs_slt_false_iff, hsub32]; exact hoff1
+    have hlt := BitVec.toInt_lt (x := buf.len); have hge := BitVec.le_toInt (x := buf.len)
+    have h32s := afs_sWord_toInt_small 32 (by omega) (by omega); rw [BitVec.toInt_sub, h32s, Int.bmod_def]
+    have hcast : ((2 ^ 64 : Nat) : Int) = 18446744073709551616 := rfl; rw [hcast]; omega
+  have h4 : BitVec.slt (buf.len - sWord 32) off = false := by rw [afs_slt_false_iff, hsub32]; exact hoff1
   have h5 : BitVec.slt max_pl (sWord 0) = false := by
     rw [afs_slt_false_iff, afs_sWord_toInt_small 0 (by omega) (by omega)]; exact hmp
   simp only [h1, h2, h3, h4, h5, Bool.false_or, Bool.false_eq_true, ite_false]
@@ -472,13 +426,9 @@ private theorem afs_s2_frame_header_denies (buf tbl : Slice) (off max_pl : Word)
   have ib8 : buf.inBoundsProp (off + sWord 8) 8 := by unfold Slice.inBoundsProp; omega
   have ib16 : buf.inBoundsProp (off + sWord 16) 8 := by unfold Slice.inBoundsProp; omega
   have ib24 : buf.inBoundsProp (off + sWord 24) 4 := by unfold Slice.inBoundsProp; omega
-  rw [afs_load_some_of_inBounds 8 buf off ib0]
-  rw [afs_load_some_of_inBounds 8 buf (off + sWord 8) ib8]
-  rw [afs_load_some_of_inBounds 8 buf (off + sWord 16) ib16]
-  rw [afs_load_some_of_inBounds 4 buf (off + sWord 24) ib24]
-  simp only []
-  rw [hbad]
-  rfl
+  rw [afs_load_some_of_inBounds 8 buf off ib0]; rw [afs_load_some_of_inBounds 8 buf (off + sWord 8) ib8]
+  rw [afs_load_some_of_inBounds 8 buf (off + sWord 16) ib16]; rw [afs_load_some_of_inBounds 4 buf (off + sWord 24) ib24]
+  simp only []; rw [hbad]; rfl
 
 theorem afs_s2_frame_verify_rejects_bad_magic_or_ver (buf tbl : Slice) (off max_pl : Word)
     (htbl : 8192 ≤ tbl.len.toInt) (hbuf : 32 ≤ buf.len.toInt)
@@ -489,8 +439,7 @@ theorem afs_s2_frame_verify_rejects_bad_magic_or_ver (buf tbl : Slice) (off max_
     (hbad : (BitVec.ofNat 64 (Slice.readLE buf.data off.toNat 8) &&& sWord 1099511627775) ≠ sWord 5575495489) :
     aoslog_frame_verify_s2 buf tbl off max_pl = SRes.ok (sWord (-1)) () := by
   apply afs_s2_frame_header_denies buf tbl off max_pl htbl hbuf hoff0 hoff1 hmp hoff8 hoff16 hoff24
-  have hne := afs_bne_true_of_ne hbad
-  simp only [hne, Bool.true_or]
+  have hne := afs_bne_true_of_ne hbad; simp only [hne, Bool.true_or]
 
 theorem afs_s2_frame_verify_rejects_bad_rt (buf tbl : Slice) (off max_pl : Word)
     (htbl : 8192 ≤ tbl.len.toInt) (hbuf : 32 ≤ buf.len.toInt)
@@ -501,10 +450,7 @@ theorem afs_s2_frame_verify_rejects_bad_rt (buf tbl : Slice) (off max_pl : Word)
     (hrt : 6 < ((sShr (BitVec.ofNat 64 (Slice.readLE buf.data off.toNat 8)) (sWord 40)) &&& sWord 255).toInt) :
     aoslog_frame_verify_s2 buf tbl off max_pl = SRes.ok (sWord (-1)) () := by
   apply afs_s2_frame_header_denies buf tbl off max_pl htbl hbuf hoff0 hoff1 hmp hoff8 hoff16 hoff24
-  have h6 := afs_sWord_toInt_small 6 (by omega) (by omega)
-  have hlt : BitVec.slt (sWord 6) ((sShr (BitVec.ofNat 64 (Slice.readLE buf.data off.toNat 8)) (sWord 40)) &&& sWord 255) = true :=
-    (afs_slt_iff _ _).mpr (by omega)
-  simp only [hlt, Bool.or_true, Bool.true_or]
+  simp only [afs_sltT' 6 hrt, Bool.or_true, Bool.true_or]
 
 theorem afs_s2_frame_verify_rejects_bad_flags (buf tbl : Slice) (off max_pl : Word)
     (htbl : 8192 ≤ tbl.len.toInt) (hbuf : 32 ≤ buf.len.toInt)
@@ -515,10 +461,7 @@ theorem afs_s2_frame_verify_rejects_bad_flags (buf tbl : Slice) (off max_pl : Wo
     (hfl : 3 < (sShr (BitVec.ofNat 64 (Slice.readLE buf.data off.toNat 8)) (sWord 48)).toInt) :
     aoslog_frame_verify_s2 buf tbl off max_pl = SRes.ok (sWord (-1)) () := by
   apply afs_s2_frame_header_denies buf tbl off max_pl htbl hbuf hoff0 hoff1 hmp hoff8 hoff16 hoff24
-  have h3 := afs_sWord_toInt_small 3 (by omega) (by omega)
-  have hlt : BitVec.slt (sWord 3) (sShr (BitVec.ofNat 64 (Slice.readLE buf.data off.toNat 8)) (sWord 48)) = true :=
-    (afs_slt_iff _ _).mpr (by omega)
-  simp only [hlt, Bool.or_true, Bool.true_or]
+  simp only [afs_sltT' 3 hfl, Bool.or_true, Bool.true_or]
 
 theorem afs_s2_frame_verify_rejects_seq_sid_over_52bit (buf tbl : Slice) (off max_pl : Word)
     (htbl : 8192 ≤ tbl.len.toInt) (hbuf : 32 ≤ buf.len.toInt)
@@ -530,8 +473,7 @@ theorem afs_s2_frame_verify_rejects_seq_sid_over_52bit (buf tbl : Slice) (off ma
                  BitVec.ofNat 64 (Slice.readLE buf.data (off + sWord 16).toNat 8)) (sWord 52) ≠ sWord 0) :
     aoslog_frame_verify_s2 buf tbl off max_pl = SRes.ok (sWord (-1)) () := by
   apply afs_s2_frame_header_denies buf tbl off max_pl htbl hbuf hoff0 hoff1 hmp hoff8 hoff16 hoff24
-  have hne := afs_bne_true_of_ne h52
-  simp only [hne, Bool.or_true, Bool.true_or]
+  have hne := afs_bne_true_of_ne h52; simp only [hne, Bool.or_true, Bool.true_or]
 
 theorem afs_s2_frame_verify_rejects_plen_exceeds_max_pl (buf tbl : Slice) (off max_pl : Word)
     (htbl : 8192 ≤ tbl.len.toInt) (hbuf : 32 ≤ buf.len.toInt)
@@ -587,8 +529,7 @@ private theorem checkRange_sound (p : Nat → Bool) (lo : Nat) :
     ∀ n i, checkRange p lo n = true → lo ≤ i → i < lo + n → p i = true
   | 0, _, _, hlo, hhi => by omega
   | n + 1, i, h, hlo, hhi => by
-    simp only [checkRange, Bool.and_eq_true] at h
-    by_cases heq : i = lo + n
+    simp only [checkRange, Bool.and_eq_true] at h; by_cases heq : i = lo + n
     · subst heq; exact h.1
     · exact checkRange_sound p lo n i h.2 hlo (by omega)
 
@@ -606,8 +547,7 @@ theorem afs_s2_crc_tbl_init_inner_256 :
   have h1 : checkRange p 64 64 = true := by decide
   have h2 : checkRange p 128 64 = true := by decide
   have h3 : checkRange p 192 64 = true := by decide
-  intro i
-  by_cases c0 : i.val < 64
+  intro i; by_cases c0 : i.val < 64
   · exact checkRange_sound p 0 64 i.val h0 (by omega) c0
   · by_cases c1 : i.val < 128
     · exact checkRange_sound p 64 64 i.val h1 (by omega) c1
@@ -661,30 +601,21 @@ theorem afs_s2_append_rejects_nonpow2_cap (ring src : Slice) (eoff elen : Word)
     (hnp : let cap := BitVec.ofNat 64 (Slice.readLE ring.data 8 8)
            (cap &&& (cap - sWord 1)) ≠ sWord 0) :
     hot_log_append_s2 ring src eoff elen = SRes.ok (sWord (-1)) ring := by
-  unfold hot_log_append_s2; dsimp only
-  split
+  unfold hot_log_append_s2; dsimp only; split
   · rfl
   · rw [afs_load8_const ring 0 0 rfl (by omega) (by omega)]
-    rw [afs_load8_const ring 8 8 rfl (by omega) (by omega)]
-    simp only []
-    have hne := afs_bne_true_of_ne hnp
+    rw [afs_load8_const ring 8 8 rfl (by omega) (by omega)]; simp only []; have hne := afs_bne_true_of_ne hnp
     simp only [hne, ite_true, ite_self]
 
 theorem afs_s2_append_rejects_neg_eoff (ring src : Slice) (eoff elen : Word)
     (hlen : 64 ≤ ring.len.toInt) (heoff : eoff.toInt < 0) :
     hot_log_append_s2 ring src eoff elen = SRes.ok (sWord (-1)) ring := by
-  unfold hot_log_append_s2
-  have _ := hlen
-  have h0 := afs_sWord_toInt_small 0 (by omega) (by omega)
-  have hlt : BitVec.slt eoff (sWord 0) = true := (afs_slt_iff _ _).mpr (by omega)
-  simp only [hlt, Bool.or_true, Bool.true_or, ite_true]
+  unfold hot_log_append_s2; have _ := hlen; simp only [afs_sltT 0 heoff, Bool.or_true, Bool.true_or, ite_true]
 
 theorem afs_s2_append_rejects_nonpos_elen (ring src : Slice) (eoff elen : Word)
     (hlen : 64 ≤ ring.len.toInt) (helen : elen.toInt ≤ 0) :
     hot_log_append_s2 ring src eoff elen = SRes.ok (sWord (-1)) ring := by
-  unfold hot_log_append_s2
-  have _ := hlen
-  have h0 := afs_sWord_toInt_small 0 (by omega) (by omega)
+  unfold hot_log_append_s2; have _ := hlen; have h0 := afs_sWord_toInt_small 0 (by omega) (by omega)
   have hle : BitVec.sle elen (sWord 0) = true := (afs_sle_iff _ _).mpr (by omega)
   simp only [hle, Bool.or_true, Bool.true_or, ite_true]
 
@@ -701,14 +632,11 @@ theorem afs_s2_append_rejects_seq_ceiling (ring src : Slice) (eoff elen : Word)
     (hlen : 64 ≤ ring.len.toInt)
     (hseq : 4503599627370495 ≤ (BitVec.ofNat 64 (Slice.readLE ring.data 32 8)).toNat) :
     hot_log_append_s2 ring src eoff elen = SRes.ok (sWord (-1)) ring := by
-  unfold hot_log_append_s2; dsimp only
-  split
+  unfold hot_log_append_s2; dsimp only; split
   · rfl
   · rw [afs_load8_const ring 0 0 rfl (by omega) (by omega)]
-    rw [afs_load8_const ring 8 8 rfl (by omega) (by omega)]
-    rw [afs_load8_const ring 32 32 rfl (by omega) (by omega)]
-    simp only []
-    have hc : (sWord 4503599627370495).toNat = 4503599627370495 := rfl
+    rw [afs_load8_const ring 8 8 rfl (by omega) (by omega)]; rw [afs_load8_const ring 32 32 rfl (by omega) (by omega)]
+    simp only []; have hc : (sWord 4503599627370495).toNat = 4503599627370495 := rfl
     have hule : BitVec.ule (sWord 4503599627370495) (BitVec.ofNat 64 (Slice.readLE ring.data 32 8)) = true :=
       (afs_ule_iff _ _).mpr (by omega)
     simp only [hule, ite_true, ite_self]
@@ -761,28 +689,21 @@ theorem afs_s2_read_rejects_bad_header (ring out : Slice) (start maxn : Word)
       let cap := BitVec.ofNat 64 (Slice.readLE ring.data 8 8)
       (BitVec.slt cap (sWord 8) || BitVec.slt (ring.len - sWord 64) cap || BitVec.ult cap used) = true) :
     hot_log_read_4k_s2 ring out start maxn = SRes.ok (sWord (-1)) out := by
-  unfold hot_log_read_4k_s2
-  have h1 := afs_sWord_len_le_of_not_slt ring 64 (by omega) (by omega) hr
+  unfold hot_log_read_4k_s2; have h1 := afs_sWord_len_le_of_not_slt ring 64 (by omega) (by omega) hr
   have h2 := afs_sWord_len_le_of_not_slt out 8 (by omega) (by omega) ho
   simp only [h1, h2, Bool.false_or, Bool.false_eq_true, ite_false]
-  rw [afs_load8_const ring 0 0 rfl (by omega) (by omega)]
-  rw [afs_load8_const ring 8 8 rfl (by omega) (by omega)]
-  simp only []
-  rw [hbad]
-  rfl
+  rw [afs_load8_const ring 0 0 rfl (by omega) (by omega)]; rw [afs_load8_const ring 8 8 rfl (by omega) (by omega)]
+  simp only []; rw [hbad]; rfl
 
 theorem afs_s2_read_rejects_neg_start_or_maxn (ring out : Slice) (start maxn : Word)
     (hr : 64 ≤ ring.len.toInt) (ho : 8 ≤ out.len.toInt)
     (hneg : (start ||| maxn).toInt < 0) :
     hot_log_read_4k_s2 ring out start maxn = SRes.ok (sWord (-1)) out := by
-  unfold hot_log_read_4k_s2
-  have h1 := afs_sWord_len_le_of_not_slt ring 64 (by omega) (by omega) hr
+  unfold hot_log_read_4k_s2; have h1 := afs_sWord_len_le_of_not_slt ring 64 (by omega) (by omega) hr
   have h2 := afs_sWord_len_le_of_not_slt out 8 (by omega) (by omega) ho
   simp only [h1, h2, Bool.false_or, Bool.false_eq_true, ite_false]
-  rw [afs_load8_const ring 0 0 rfl (by omega) (by omega)]
-  rw [afs_load8_const ring 8 8 rfl (by omega) (by omega)]
-  simp only []
-  split
+  rw [afs_load8_const ring 0 0 rfl (by omega) (by omega)]; rw [afs_load8_const ring 8 8 rfl (by omega) (by omega)]
+  simp only []; split
   · rfl
   · have h0 := afs_sWord_toInt_small 0 (by omega) (by omega)
     have hlt : BitVec.slt (start ||| maxn) (sWord 0) = true := (afs_slt_iff _ _).mpr (by omega)
@@ -838,48 +759,13 @@ theorem afs_s2_snap_pin_rejects_zero_root_cid (tbl src : Slice) (roff gen : Word
               (BitVec.ofNat 64 (Slice.readLE src.data (roff + sWord 16).toNat 8) |||
                BitVec.ofNat 64 (Slice.readLE src.data (roff + sWord 24).toNat 8))) = sWord 0) :
     cow_snapshot_pin_s2 tbl src roff gen = SRes.ok (sWord (-1)) tbl := by
-  have _ := hcnt; have _ := ib0; have _ := ib8; have _ := ib16; have _ := ib24
-  have hb : 0 ≤ roff.toInt ∧ 32 ≤ src.len.toInt ∧ roff.toInt ≤ src.len.toInt - 32 := by
-    simp only [Bool.or_eq_false_iff] at hsrc
-    have h0 : 0 ≤ roff.toInt := by
-      have := (afs_slt_false_iff roff (sWord 0)).mp hsrc.1.1
-      have h0s := afs_sWord_toInt_small 0 (by omega) (by omega); omega
-    have h32 : 32 ≤ src.len.toInt := by
-      have := (afs_slt_false_iff src.len (sWord 32)).mp hsrc.1.2
-      have h32s := afs_sWord_toInt_small 32 (by omega) (by omega); omega
-    have hsub : (src.len - sWord 32).toInt = src.len.toInt - 32 := by
-      have hlt := BitVec.toInt_lt (x := src.len)
-      have hge := BitVec.le_toInt (x := src.len)
-      have h32s := afs_sWord_toInt_small 32 (by omega) (by omega)
-      rw [BitVec.toInt_sub, h32s, Int.bmod_def]
-      have hcast : ((2 ^ 64 : Nat) : Int) = 18446744073709551616 := rfl
-      rw [hcast]; omega
-    have hr : roff.toInt ≤ src.len.toInt - 32 := by
-      have := (afs_slt_false_iff (src.len - sWord 32) roff).mp hsrc.2; omega
-    exact ⟨h0, h32, hr⟩
-  have hfl0 : Slice.fieldLoad 0 8 src roff = some (BitVec.ofNat 64 (Slice.readLE src.data roff.toNat 8)) := by
-    unfold Slice.fieldLoad
-    rw [afs_ite_pos (show src.inBoundsProp roff 8 by unfold Slice.inBoundsProp; omega)]
-    simp only [Nat.add_zero]
-  have hflk : ∀ (k : Int) (kn : Nat), k = Int.ofNat kn → kn ≤ 24 →
-      Slice.fieldLoad kn 8 src roff = some (BitVec.ofNat 64 (Slice.readLE src.data (roff + sWord k).toNat 8)) := by
-    intro k kn hkn hk; subst hkn; unfold Slice.fieldLoad
-    rw [afs_ite_pos (show src.inBoundsProp roff (kn + 8) by unfold Slice.inBoundsProp; omega)]
-    have htoNat : (roff + sWord (Int.ofNat kn)).toNat = roff.toNat + kn := by
-      have hlt := BitVec.toInt_lt (x := src.len)
-      have hrn : roff.toNat < 2 ^ 63 - 32 := by rw [BitVec.toInt_eq_toNat_cond] at hb; split at hb <;> omega
-      have hks : (sWord (Int.ofNat kn)).toNat = kn := afs_sWord_toNat_small kn (by omega)
-      rw [BitVec.toNat_add, hks]
-      have hp64 : (2 ^ 64 : Nat) = 18446744073709551616 := rfl
-      have hp63 : (2 ^ 63 : Nat) = 9223372036854775808 := rfl
-      omega
-    rw [htoNat]
-  unfold cow_snapshot_pin_s2
-  have ht64 := afs_sWord_len_le_of_not_slt tbl 64 (by omega) (by omega) htbl
-  simp only [Bool.or_eq_false_iff] at hsrc
-  simp only [ht64, hsrc.1.1, hsrc.1.2, hsrc.2, Bool.false_or, Bool.false_eq_true, ite_false]
-  rw [hfl0, hflk 8 8 rfl (by omega), hflk 16 16 rfl (by omega), hflk 24 24 rfl (by omega)]
-  dsimp only
+  have _ := hcnt; have _ := ib0; have _ := ib8; have _ := ib16; have _ := ib24; have hb := afs_snap_hb src roff hsrc
+  unfold cow_snapshot_pin_s2; simp only [Bool.or_eq_false_iff] at hsrc
+  simp only [afs_sWord_len_le_of_not_slt tbl 64 (by omega) (by omega) htbl, hsrc.1.1, hsrc.1.2, hsrc.2, Bool.false_or,
+    Bool.false_eq_true, ite_false]
+  rw [afs_snap_fl0 src roff hb, afs_snap_flk src roff hb 8 8 rfl (by omega),
+      afs_snap_flk src roff hb 16 16 rfl (by omega),
+    afs_snap_flk src roff hb 24 24 rfl (by omega)]; dsimp only
   simp only [hzero, beq_self_eq_true, ite_true]
 
 theorem afs_s2_snap_pin_rejects_stale_gen (tbl src : Slice) (roff gen : Word)
@@ -900,94 +786,20 @@ theorem afs_s2_snap_pin_rejects_stale_gen (tbl src : Slice) (roff gen : Word)
              BitVec.ofNat 64 (Slice.readLE src.data (roff + sWord 24).toNat 8))) ≠ sWord 0)
     (hstale : gen ≠ BitVec.ofNat 64 (Slice.readLE tbl.data 16 8)) :
     cow_snapshot_pin_s2 tbl src roff gen = SRes.ok (sWord (-2)) tbl := by
-  have _ := ib0; have _ := ib8; have _ := ib16; have _ := ib24
-  have hb : 0 ≤ roff.toInt ∧ 32 ≤ src.len.toInt ∧ roff.toInt ≤ src.len.toInt - 32 := by
-    simp only [Bool.or_eq_false_iff] at hsrc
-    have h0 : 0 ≤ roff.toInt := by
-      have := (afs_slt_false_iff roff (sWord 0)).mp hsrc.1.1
-      have h0s := afs_sWord_toInt_small 0 (by omega) (by omega); omega
-    have h32 : 32 ≤ src.len.toInt := by
-      have := (afs_slt_false_iff src.len (sWord 32)).mp hsrc.1.2
-      have h32s := afs_sWord_toInt_small 32 (by omega) (by omega); omega
-    have hsub : (src.len - sWord 32).toInt = src.len.toInt - 32 := by
-      have hlt := BitVec.toInt_lt (x := src.len)
-      have hge := BitVec.le_toInt (x := src.len)
-      have h32s := afs_sWord_toInt_small 32 (by omega) (by omega)
-      rw [BitVec.toInt_sub, h32s, Int.bmod_def]
-      have hcast : ((2 ^ 64 : Nat) : Int) = 18446744073709551616 := rfl
-      rw [hcast]; omega
-    have hr : roff.toInt ≤ src.len.toInt - 32 := by
-      have := (afs_slt_false_iff (src.len - sWord 32) roff).mp hsrc.2; omega
-    exact ⟨h0, h32, hr⟩
-  have hfl0 : Slice.fieldLoad 0 8 src roff = some (BitVec.ofNat 64 (Slice.readLE src.data roff.toNat 8)) := by
-    unfold Slice.fieldLoad
-    rw [afs_ite_pos (show src.inBoundsProp roff 8 by unfold Slice.inBoundsProp; omega)]
-    simp only [Nat.add_zero]
-  have hflk : ∀ (k : Int) (kn : Nat), k = Int.ofNat kn → kn ≤ 24 →
-      Slice.fieldLoad kn 8 src roff = some (BitVec.ofNat 64 (Slice.readLE src.data (roff + sWord k).toNat 8)) := by
-    intro k kn hkn hk; subst hkn; unfold Slice.fieldLoad
-    rw [afs_ite_pos (show src.inBoundsProp roff (kn + 8) by unfold Slice.inBoundsProp; omega)]
-    have htoNat : (roff + sWord (Int.ofNat kn)).toNat = roff.toNat + kn := by
-      have hlt := BitVec.toInt_lt (x := src.len)
-      have hrn : roff.toNat < 2 ^ 63 - 32 := by rw [BitVec.toInt_eq_toNat_cond] at hb; split at hb <;> omega
-      have hks : (sWord (Int.ofNat kn)).toNat = kn := afs_sWord_toNat_small kn (by omega)
-      rw [BitVec.toNat_add, hks]
-      have hp64 : (2 ^ 64 : Nat) = 18446744073709551616 := rfl
-      have hp63 : (2 ^ 63 : Nat) = 9223372036854775808 := rfl
-      omega
-    rw [htoNat]
-  have hshr0 : ∀ {x : Word}, x.toNat < 2 ^ 52 → sShr x (sWord 52) = sWord 0 := by
-    intro x hx; unfold sShr; rw [afs_sWord0_eq]; apply BitVec.eq_of_toNat_eq
-    have h52 : ((sWord 52).toNat % 64) = 52 := rfl
-    simp only [BitVec.toNat_ushiftRight, BitVec.toNat_zero, h52]
-    have hp : (2 ^ 52 : Nat) = 4503599627370496 := rfl; omega
-  simp only [Bool.or_eq_false_iff] at hsrc hcnt
-  have hcur0 : sShr (BitVec.ofNat 64 (Slice.readLE tbl.data 16 8) ||| (BitVec.ofNat 64 (Slice.readLE tbl.data 16 8) - sWord 1)) (sWord 52) = sWord 0 := by
-    let cur := BitVec.ofNat 64 (Slice.readLE tbl.data 16 8)
-    change sShr (cur ||| (cur - sWord 1)) (sWord 52) = sWord 0
-    have hc : (sWord 4503599627370494).toNat = 4503599627370494 := afs_sWord_toNat_small 4503599627370494 (by omega)
-    have hle : (cur - sWord 1).toNat ≤ 4503599627370494 := by
-      cases hlt : decide ((sWord 4503599627370494).toNat < (cur - sWord 1).toNat) with
-      | false => have := of_decide_eq_false hlt; omega
-      | true => have : BitVec.ult (sWord 4503599627370494) (cur - sWord 1) = true := by simp only [BitVec.ult, hlt]
-                rw [hcnt.2] at this; cases this
-    have h1 : (sWord 1).toNat = 1 := rfl
-    have hsub : (cur - sWord 1).toNat = (2 ^ 64 - 1 + cur.toNat) % 2 ^ 64 := by rw [BitVec.toNat_sub, h1]
-    have hlt := BitVec.isLt cur
-    have hp64 : (2 ^ 64 : Nat) = 18446744073709551616 := rfl
-    have hp52 : (2 ^ 52 : Nat) = 4503599627370496 := rfl
-    exact hshr0 (by rw [BitVec.toNat_or]; exact Nat.or_lt_two_pow (by omega) (by omega))
-  have hnid0 : sShr ((BitVec.ofNat 64 (Slice.readLE tbl.data 24 8) + sWord 1) ||| (BitVec.ofNat 64 (Slice.readLE tbl.data 24 8) - sWord 1)) (sWord 52) = sWord 0 := by
-    let nid := BitVec.ofNat 64 (Slice.readLE tbl.data 24 8)
-    change sShr ((nid + sWord 1) ||| (nid - sWord 1)) (sWord 52) = sWord 0
-    have hc : (sWord 4503599627370493).toNat = 4503599627370493 := afs_sWord_toNat_small 4503599627370493 (by omega)
-    have hle : (nid - sWord 1).toNat ≤ 4503599627370493 := by
-      cases hlt : decide ((sWord 4503599627370493).toNat < (nid - sWord 1).toNat) with
-      | false => have := of_decide_eq_false hlt; omega
-      | true => have : BitVec.ult (sWord 4503599627370493) (nid - sWord 1) = true := by simp only [BitVec.ult, hlt]
-                rw [hcnt.1.2] at this; cases this
-    have h1 : (sWord 1).toNat = 1 := rfl
-    have hsub : (nid - sWord 1).toNat = (2 ^ 64 - 1 + nid.toNat) % 2 ^ 64 := by rw [BitVec.toNat_sub, h1]
-    have hadd : (nid + sWord 1).toNat = (nid.toNat + 1) % 2 ^ 64 := by rw [BitVec.toNat_add, h1]
-    have hlt := BitVec.isLt nid
-    have hp64 : (2 ^ 64 : Nat) = 18446744073709551616 := rfl
-    have hp52 : (2 ^ 52 : Nat) = 4503599627370496 := rfl
-    exact hshr0 (by rw [BitVec.toNat_or]; exact Nat.or_lt_two_pow (by omega) (by omega))
-  unfold cow_snapshot_pin_s2
-  have ht64 := afs_sWord_len_le_of_not_slt tbl 64 (by omega) (by omega) htbl
-  simp only [ht64, hsrc.1.1, hsrc.1.2, hsrc.2, Bool.false_or, Bool.false_eq_true, ite_false]
-  rw [hfl0, hflk 8 8 rfl (by omega), hflk 16 16 rfl (by omega), hflk 24 24 rfl (by omega)]
-  dsimp only
+  have _ := ib0; have _ := ib8; have _ := ib16; have _ := ib24; have hb := afs_snap_hb src roff hsrc
+  unfold cow_snapshot_pin_s2; simp only [Bool.or_eq_false_iff] at hsrc hcnt
+  simp only [afs_sWord_len_le_of_not_slt tbl 64 (by omega) (by omega) htbl, hsrc.1.1, hsrc.1.2, hsrc.2, Bool.false_or,
+    Bool.false_eq_true, ite_false]
+  rw [afs_snap_fl0 src roff hb, afs_snap_flk src roff hb 8 8 rfl (by omega),
+      afs_snap_flk src roff hb 16 16 rfl (by omega),
+    afs_snap_flk src roff hb 24 24 rfl (by omega)]; dsimp only
   simp only [beq_iff_eq, hnz, ite_false]
-  rw [afs_load8_const tbl 16 16 rfl (by omega) (by omega)]
-  rw [afs_load8_const tbl 24 24 rfl (by omega) (by omega)]
-  rw [afs_load8_const tbl 8 8 rfl (by omega) (by omega)]
-  rw [afs_load8_const tbl 0 0 rfl (by omega) (by omega)]
-  dsimp only
-  simp only [hcur0, hnid0, bne_self_eq_false,
-             hcnt.1.1.1.1, hcnt.1.1.1.2, hcnt.1.1.2, Bool.false_or, Bool.false_eq_true, ite_false]
-  rw [afs_bne_true_of_ne hstale]
-  rfl
+  rw [afs_load8_const tbl 16 16 rfl (by omega) (by omega), afs_load8_const tbl 24 24 rfl (by omega) (by omega),
+    afs_load8_const tbl 8 8 rfl (by omega) (by omega), afs_load8_const tbl 0 0 rfl (by omega) (by omega)]; dsimp only
+  simp only [afs_snap_cur0 _ hcnt.2, afs_snap_nid0 _ hcnt.1.2, bne_self_eq_false, hcnt.1.1.1.1, hcnt.1.1.1.2,
+      hcnt.1.1.2,
+    Bool.false_or, Bool.false_eq_true, ite_false]
+  rw [afs_bne_true_of_ne hstale]; rfl
 
 theorem afs_s2_snap_pin_rejects_quota_full (tbl src : Slice) (roff gen : Word)
     (htbl : 64 ≤ tbl.len.toInt)
@@ -1008,93 +820,19 @@ theorem afs_s2_snap_pin_rejects_quota_full (tbl src : Slice) (roff gen : Word)
     (hgen : gen = BitVec.ofNat 64 (Slice.readLE tbl.data 16 8))
     (hfull : (BitVec.ofNat 64 (Slice.readLE tbl.data 8 8)).toInt ≤ (BitVec.ofNat 64 (Slice.readLE tbl.data 0 8)).toInt) :
     cow_snapshot_pin_s2 tbl src roff gen = SRes.ok (sWord (-3)) tbl := by
-  have _ := ib0; have _ := ib8; have _ := ib16; have _ := ib24
-  have hb : 0 ≤ roff.toInt ∧ 32 ≤ src.len.toInt ∧ roff.toInt ≤ src.len.toInt - 32 := by
-    simp only [Bool.or_eq_false_iff] at hsrc
-    have h0 : 0 ≤ roff.toInt := by
-      have := (afs_slt_false_iff roff (sWord 0)).mp hsrc.1.1
-      have h0s := afs_sWord_toInt_small 0 (by omega) (by omega); omega
-    have h32 : 32 ≤ src.len.toInt := by
-      have := (afs_slt_false_iff src.len (sWord 32)).mp hsrc.1.2
-      have h32s := afs_sWord_toInt_small 32 (by omega) (by omega); omega
-    have hsub : (src.len - sWord 32).toInt = src.len.toInt - 32 := by
-      have hlt := BitVec.toInt_lt (x := src.len)
-      have hge := BitVec.le_toInt (x := src.len)
-      have h32s := afs_sWord_toInt_small 32 (by omega) (by omega)
-      rw [BitVec.toInt_sub, h32s, Int.bmod_def]
-      have hcast : ((2 ^ 64 : Nat) : Int) = 18446744073709551616 := rfl
-      rw [hcast]; omega
-    have hr : roff.toInt ≤ src.len.toInt - 32 := by
-      have := (afs_slt_false_iff (src.len - sWord 32) roff).mp hsrc.2; omega
-    exact ⟨h0, h32, hr⟩
-  have hfl0 : Slice.fieldLoad 0 8 src roff = some (BitVec.ofNat 64 (Slice.readLE src.data roff.toNat 8)) := by
-    unfold Slice.fieldLoad
-    rw [afs_ite_pos (show src.inBoundsProp roff 8 by unfold Slice.inBoundsProp; omega)]
-    simp only [Nat.add_zero]
-  have hflk : ∀ (k : Int) (kn : Nat), k = Int.ofNat kn → kn ≤ 24 →
-      Slice.fieldLoad kn 8 src roff = some (BitVec.ofNat 64 (Slice.readLE src.data (roff + sWord k).toNat 8)) := by
-    intro k kn hkn hk; subst hkn; unfold Slice.fieldLoad
-    rw [afs_ite_pos (show src.inBoundsProp roff (kn + 8) by unfold Slice.inBoundsProp; omega)]
-    have htoNat : (roff + sWord (Int.ofNat kn)).toNat = roff.toNat + kn := by
-      have hlt := BitVec.toInt_lt (x := src.len)
-      have hrn : roff.toNat < 2 ^ 63 - 32 := by rw [BitVec.toInt_eq_toNat_cond] at hb; split at hb <;> omega
-      have hks : (sWord (Int.ofNat kn)).toNat = kn := afs_sWord_toNat_small kn (by omega)
-      rw [BitVec.toNat_add, hks]
-      have hp64 : (2 ^ 64 : Nat) = 18446744073709551616 := rfl
-      have hp63 : (2 ^ 63 : Nat) = 9223372036854775808 := rfl
-      omega
-    rw [htoNat]
-  have hshr0 : ∀ {x : Word}, x.toNat < 2 ^ 52 → sShr x (sWord 52) = sWord 0 := by
-    intro x hx; unfold sShr; rw [afs_sWord0_eq]; apply BitVec.eq_of_toNat_eq
-    have h52 : ((sWord 52).toNat % 64) = 52 := rfl
-    simp only [BitVec.toNat_ushiftRight, BitVec.toNat_zero, h52]
-    have hp : (2 ^ 52 : Nat) = 4503599627370496 := rfl; omega
-  simp only [Bool.or_eq_false_iff] at hsrc hcnt
-  have hcur0 : sShr (BitVec.ofNat 64 (Slice.readLE tbl.data 16 8) ||| (BitVec.ofNat 64 (Slice.readLE tbl.data 16 8) - sWord 1)) (sWord 52) = sWord 0 := by
-    let cur := BitVec.ofNat 64 (Slice.readLE tbl.data 16 8)
-    change sShr (cur ||| (cur - sWord 1)) (sWord 52) = sWord 0
-    have hc : (sWord 4503599627370494).toNat = 4503599627370494 := afs_sWord_toNat_small 4503599627370494 (by omega)
-    have hle : (cur - sWord 1).toNat ≤ 4503599627370494 := by
-      cases hlt : decide ((sWord 4503599627370494).toNat < (cur - sWord 1).toNat) with
-      | false => have := of_decide_eq_false hlt; omega
-      | true => have : BitVec.ult (sWord 4503599627370494) (cur - sWord 1) = true := by simp only [BitVec.ult, hlt]
-                rw [hcnt.2] at this; cases this
-    have h1 : (sWord 1).toNat = 1 := rfl
-    have hsub : (cur - sWord 1).toNat = (2 ^ 64 - 1 + cur.toNat) % 2 ^ 64 := by rw [BitVec.toNat_sub, h1]
-    have hlt := BitVec.isLt cur
-    have hp64 : (2 ^ 64 : Nat) = 18446744073709551616 := rfl
-    have hp52 : (2 ^ 52 : Nat) = 4503599627370496 := rfl
-    exact hshr0 (by rw [BitVec.toNat_or]; exact Nat.or_lt_two_pow (by omega) (by omega))
-  have hnid0 : sShr ((BitVec.ofNat 64 (Slice.readLE tbl.data 24 8) + sWord 1) ||| (BitVec.ofNat 64 (Slice.readLE tbl.data 24 8) - sWord 1)) (sWord 52) = sWord 0 := by
-    let nid := BitVec.ofNat 64 (Slice.readLE tbl.data 24 8)
-    change sShr ((nid + sWord 1) ||| (nid - sWord 1)) (sWord 52) = sWord 0
-    have hc : (sWord 4503599627370493).toNat = 4503599627370493 := afs_sWord_toNat_small 4503599627370493 (by omega)
-    have hle : (nid - sWord 1).toNat ≤ 4503599627370493 := by
-      cases hlt : decide ((sWord 4503599627370493).toNat < (nid - sWord 1).toNat) with
-      | false => have := of_decide_eq_false hlt; omega
-      | true => have : BitVec.ult (sWord 4503599627370493) (nid - sWord 1) = true := by simp only [BitVec.ult, hlt]
-                rw [hcnt.1.2] at this; cases this
-    have h1 : (sWord 1).toNat = 1 := rfl
-    have hsub : (nid - sWord 1).toNat = (2 ^ 64 - 1 + nid.toNat) % 2 ^ 64 := by rw [BitVec.toNat_sub, h1]
-    have hadd : (nid + sWord 1).toNat = (nid.toNat + 1) % 2 ^ 64 := by rw [BitVec.toNat_add, h1]
-    have hlt := BitVec.isLt nid
-    have hp64 : (2 ^ 64 : Nat) = 18446744073709551616 := rfl
-    have hp52 : (2 ^ 52 : Nat) = 4503599627370496 := rfl
-    exact hshr0 (by rw [BitVec.toNat_or]; exact Nat.or_lt_two_pow (by omega) (by omega))
-  unfold cow_snapshot_pin_s2
-  have ht64 := afs_sWord_len_le_of_not_slt tbl 64 (by omega) (by omega) htbl
-  simp only [ht64, hsrc.1.1, hsrc.1.2, hsrc.2, Bool.false_or, Bool.false_eq_true, ite_false]
-  rw [hfl0, hflk 8 8 rfl (by omega), hflk 16 16 rfl (by omega), hflk 24 24 rfl (by omega)]
-  dsimp only
+  have _ := ib0; have _ := ib8; have _ := ib16; have _ := ib24; have hb := afs_snap_hb src roff hsrc
+  unfold cow_snapshot_pin_s2; simp only [Bool.or_eq_false_iff] at hsrc hcnt
+  simp only [afs_sWord_len_le_of_not_slt tbl 64 (by omega) (by omega) htbl, hsrc.1.1, hsrc.1.2, hsrc.2, Bool.false_or,
+    Bool.false_eq_true, ite_false]
+  rw [afs_snap_fl0 src roff hb, afs_snap_flk src roff hb 8 8 rfl (by omega),
+      afs_snap_flk src roff hb 16 16 rfl (by omega),
+    afs_snap_flk src roff hb 24 24 rfl (by omega)]; dsimp only
   simp only [beq_iff_eq, hnz, ite_false]
-  rw [afs_load8_const tbl 16 16 rfl (by omega) (by omega)]
-  rw [afs_load8_const tbl 24 24 rfl (by omega) (by omega)]
-  rw [afs_load8_const tbl 8 8 rfl (by omega) (by omega)]
-  rw [afs_load8_const tbl 0 0 rfl (by omega) (by omega)]
-  dsimp only
-  simp only [hcur0, hnid0, bne_self_eq_false,
-             hcnt.1.1.1.1, hcnt.1.1.1.2, hcnt.1.1.2, Bool.false_or, Bool.false_eq_true, ite_false,
-             hgen]
+  rw [afs_load8_const tbl 16 16 rfl (by omega) (by omega), afs_load8_const tbl 24 24 rfl (by omega) (by omega),
+    afs_load8_const tbl 8 8 rfl (by omega) (by omega), afs_load8_const tbl 0 0 rfl (by omega) (by omega)]; dsimp only
+  simp only [afs_snap_cur0 _ hcnt.2, afs_snap_nid0 _ hcnt.1.2, bne_self_eq_false, hcnt.1.1.1.1, hcnt.1.1.1.2,
+      hcnt.1.1.2,
+    Bool.false_or, Bool.false_eq_true, ite_false, hgen]
   rw [afs_ite_pos ((afs_sle_iff _ _).mpr hfull)]
 
 -- Constructive positive witness for cow_snapshot_pin_s2: verifies return nid=1, slot 1 contents,

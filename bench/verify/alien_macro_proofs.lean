@@ -130,12 +130,8 @@ mutual
     | []      => 0
     | x :: xs => x.size + SExp.listSize xs
 end
-
-private theorem SExp.listSize_append (xs ys : List SExp) :
-    SExp.listSize (xs ++ ys) = SExp.listSize xs + SExp.listSize ys := by
-  induction xs with
-  | nil => simp [SExp.listSize]
-  | cons x xs ih => simp [SExp.listSize, ih, Nat.add_assoc]
+private theorem SExp.listSize_append (xs ys : List SExp) : SExp.listSize (xs ++ ys) = SExp.listSize xs + SExp.listSize
+    ys := by induction xs with | nil => simp [SExp.listSize] | cons x xs ih => simp [SExp.listSize, ih, Nat.add_assoc]
 
 -- Augmented size adding +1 per vector element (strictly decreases CPS vector-element frames).
 mutual
@@ -232,7 +228,7 @@ theorem fs_cap_lattice_sound :
     capAllowed onlyFs .fsRw = true ∧
     capAllowed onlyFs .fs   = true ∧
     capAllowed roAndRw .fs  = true := by
-  decide
+  decide +kernel
 
 /-- External world state modeling host OS / runtime state outside the pure macro sandbox:
     filesystem, stdout log, monotonic clock, network/actor counter, and mutable globals. -/
@@ -310,12 +306,8 @@ def admitPureMacro (m : MacroDecl) : Bool :=
 theorem indexPureHelpers_all_pure (decls : List HelperDecl) :
     ∀ h ∈ indexPureHelpers decls,
       h.capAnn = none ∧ isPureMacroExpr CapSet.none true h.body = true := by
-  intro h hmem
-  unfold indexPureHelpers at hmem
-  rw [List.mem_filter] at hmem
-  rcases hmem with ⟨_, hcond⟩
-  simp only [Bool.and_eq_true, Option.isNone_iff_eq_none] at hcond
-  exact hcond
+  intro h hmem; unfold indexPureHelpers at hmem; rw [List.mem_filter] at hmem; cases hmem; rename_i _ hcond
+  simp only [Bool.and_eq_true, Option.isNone_iff_eq_none] at hcond; exact hcond
 
 /-- Any `defmacro` annotated with a capability (`!io`, `!fs`, `!fs-rw`, `!jit`, etc.) is rejected. -/
 theorem admitPureMacro_rejects_cap_annotation (m : MacroDecl) (c : Cap)
@@ -352,11 +344,9 @@ def lookupHelper (helpers : HelperEnv) (name : String) : Option HelperDecl :=
 /-- Pure helper table invariant: every helper in the sandbox bundle passes `--caps none --pure`. -/
 def PureHelperEnv (helpers : HelperEnv) : Prop :=
   ∀ h ∈ helpers, isPureMacroExpr CapSet.none true h.body = true
-
 private theorem lookupHelper_mem {helpers : HelperEnv} {name : String} {h : HelperDecl}
     (hl : lookupHelper helpers name = some h) : h ∈ helpers := by
-  unfold lookupHelper at hl
-  exact List.mem_of_find?_eq_some hl
+  unfold lookupHelper at hl; exact List.mem_of_find?_eq_some hl
 
 /-- Outcome of evaluating a macro expression inside the sandbox. -/
 inductive EvalOut where
@@ -487,54 +477,34 @@ theorem evalMacroExpr_pure_isolated_and_deterministic
     (evalMacroExpr fuel helpers env mid w1 e).2 = w1 ∧
     (evalMacroExpr fuel helpers env mid w2 e).2 = w2 := by
   induction fuel generalizing env e with
-  | zero => simp [evalMacroExpr]
-  | succ fuel ih =>
+  | zero => simp [evalMacroExpr] | succ fuel ih =>
     cases e with
-    | lit v | gensymE v => simp [evalMacroExpr]
-    | var name => simp only [evalMacroExpr]; cases env name <;> simp
+    | lit v | gensymE v => simp [evalMacroExpr] | var name => simp only [evalMacroExpr]; cases env name <;> simp
     | carE a | cdrE a | isPairE a | isSymE a =>
-      have hs := evalPair_split (ih env a hpure)
-      cases hs; rename_i o hs
-      simp only [evalMacroExpr, hs.1, hs.2]
+      have hs := evalPair_split (ih env a hpure); cases hs; rename_i o hs; simp only [evalMacroExpr, hs.1, hs.2]
       cases o <;> (try rename_i v; cases v) <;> simp
     | consE a b | eqE a b =>
-      simp only [isPureMacroExpr, Bool.and_eq_true] at hpure
-      have hs := evalPair_split (ih env a hpure.1)
-      cases hs; rename_i o hs
-      have hs' := evalPair_split (ih env b hpure.2)
-      cases hs'; rename_i o' hs'
+      simp only [isPureMacroExpr, Bool.and_eq_true] at hpure; have hs := evalPair_split (ih env a hpure.1)
+      cases hs; rename_i o hs; have hs' := evalPair_split (ih env b hpure.2); cases hs'; rename_i o' hs'
       simp only [evalMacroExpr, hs.1, hs.2]
-      cases o with
-      | err m => simp
-      | ok va => simp only [hs'.1, hs'.2]; cases o' <;> simp
+      cases o with | err m => simp | ok va => simp only [hs'.1, hs'.2]; cases o' <;> simp
     | ifE c t f =>
-      simp only [isPureMacroExpr, Bool.and_eq_true] at hpure
-      have hs := evalPair_split (ih env c hpure.1.1)
-      cases hs; rename_i o hs
-      simp only [evalMacroExpr, hs.1, hs.2]
+      simp only [isPureMacroExpr, Bool.and_eq_true] at hpure; have hs := evalPair_split (ih env c hpure.1.1)
+      cases hs; rename_i o hs; simp only [evalMacroExpr, hs.1, hs.2]
       rcases o with (_ | (_ | _) | _ | _ | _ | _ | _) | _
       all_goals first | exact ih env f hpure.2 | exact ih env t hpure.1.2 | simp
     | letE x v body =>
-      simp only [isPureMacroExpr, Bool.and_eq_true] at hpure
-      have hs := evalPair_split (ih env v hpure.1)
-      cases hs; rename_i o hs
-      simp only [evalMacroExpr, hs.1, hs.2]
-      cases o with
-      | err m => simp
-      | ok vv => exact ih (fun k => if k == x then some vv else env k) body hpure.2
+      simp only [isPureMacroExpr, Bool.and_eq_true] at hpure; have hs := evalPair_split (ih env v hpure.1)
+      cases hs; rename_i o hs; simp only [evalMacroExpr, hs.1, hs.2]
+      cases o with | err m => simp | ok vv => exact ih (fun k => if k == x then some vv else env k) body hpure.2
     | callHelper fname arg =>
-      have hs := evalPair_split (ih env arg hpure)
-      cases hs; rename_i o hs
-      simp only [evalMacroExpr, hs.1, hs.2]
+      have hs := evalPair_split (ih env arg hpure); cases hs; rename_i o hs; simp only [evalMacroExpr, hs.1, hs.2]
       cases o with
-      | err m => simp
-      | ok va =>
+      | err m => simp | ok va =>
         cases hl : lookupHelper helpers fname with
         | none => simp
-        | some h =>
-          exact ih (fun k => if k == h.param then some va else none) h.body (hhelpers h (lookupHelper_mem hl))
-    | effectE op arg =>
-      simp only [isPureMacroExpr, capNone_forbids_all_effects, Bool.false_and] at hpure; cases hpure
+        | some h => exact ih (fun k => if k == h.param then some va else none) h.body (hhelpers h (lookupHelper_mem hl))
+    | effectE op arg => simp only [isPureMacroExpr, capNone_forbids_all_effects, Bool.false_and] at hpure; cases hpure
     | getGlobalE _ | setGlobalE _ _ => simp [isPureMacroExpr] at hpure
 
 /-- Read-only compiled macro bundle passed to `xa-jit-sandbox` (`src/xa_comp_mod.aln:4512`). -/
@@ -547,14 +517,11 @@ structure MacroBundle where
 def MacroBundle.isPure (b : MacroBundle) : Prop :=
   PureHelperEnv b.helpers ∧
   ∀ m ∈ b.macros, admitPureMacro m = true
-
 def lookupMacro (b : MacroBundle) (name : String) : Option MacroDecl :=
   b.macros.find? (fun m => strEqCI m.name name)
-
 private theorem lookupMacro_mem {b : MacroBundle} {name : String} {m : MacroDecl}
     (hl : lookupMacro b name = some m) : m ∈ b.macros := by
-  unfold lookupMacro at hl
-  exact List.mem_of_find?_eq_some hl
+  unfold lookupMacro at hl; exact List.mem_of_find?_eq_some hl
 
 /-- Exact compiler per-wave expansion count cap (`(fx>= tot 200000)`, `src/xa_comp_mod.aln:4437,4439`). -/
 abbrev MAX_MACRO_EXPANSIONS : Nat := 200000
@@ -575,13 +542,9 @@ theorem invokeMacro_pure_deterministic_and_isolated
     (invokeMacro b mname arg mid w1).1 = (invokeMacro b mname arg mid w2).1 ∧
     (invokeMacro b mname arg mid w1).2 = w1 ∧
     (invokeMacro b mname arg mid w2).2 = w2 := by
-  unfold invokeMacro
-  cases hl : lookupMacro b mname with
-  | none => simp
-  | some m =>
-    have hm := hb.2 m (lookupMacro_mem hl)
-    unfold admitPureMacro at hm
-    simp only [Bool.and_eq_true] at hm
+  unfold invokeMacro; cases hl : lookupMacro b mname with
+  | none => simp | some m =>
+    have hm := hb.2 m (lookupMacro_mem hl); unfold admitPureMacro at hm; simp only [Bool.and_eq_true] at hm
     exact evalMacroExpr_pure_isolated_and_deterministic b.fuel b.helpers hb.1
       (fun k => if k == m.param then some arg else none) mid m.body hm.2 w1 w2
 
@@ -624,34 +587,24 @@ theorem evalMacroBatch_pure_deterministic_and_isolated
     (evalMacroBatch b items mid tot w1).2 = w1 ∧
     (evalMacroBatch b items mid tot w2).2 = w2 := by
   induction items generalizing mid tot with
-  | nil => simp [evalMacroBatch]
-  | cons it rest ih =>
-    simp only [evalMacroBatch]
-    by_cases hlim : tot ≥ MAX_MACRO_EXPANSIONS
-    · simp [hlim]
-    · simp only [hlim, ↓reduceIte]
-      have ⟨hi_eq, hi_w1, hi_w2⟩ :=
+  | nil => simp [evalMacroBatch] | cons it rest ih =>
+    simp only [evalMacroBatch]; by_cases hlim : tot >= MAX_MACRO_EXPANSIONS; . simp [hlim]
+    . simp only [hlim, reduceIte]; have .intro hi_eq (.intro hi_w1 hi_w2) :=
         invokeMacro_pure_deterministic_and_isolated b hb it.mname it.arg mid w1 w2
       cases h1 : invokeMacro b it.mname it.arg mid w1 with
       | mk o1 w1' =>
         cases h2 : invokeMacro b it.mname it.arg mid w2 with
         | mk o2 w2' =>
-          rw [h1] at hi_eq hi_w1; rw [h2] at hi_eq hi_w2
-          dsimp only at hi_eq hi_w1 hi_w2
-          subst o2; subst w1'; subst w2'
-          cases o1 with
-          | err msg => simp
-          | ok ex =>
-            dsimp only
-            have ⟨hr_eq, hr_w1, hr_w2⟩ := ih (mid + 1) (tot + 1)
+          rw [h1] at hi_eq hi_w1; rw [h2] at hi_eq hi_w2; dsimp only at hi_eq hi_w1 hi_w2
+          subst o2; subst w1'; subst w2'; cases o1 with
+          | err msg => simp | ok ex =>
+            dsimp only; cases (ih (mid + 1) (tot + 1)); rename_i hr_eq hT1; cases hT1; rename_i hr_w1 hr_w2
             cases hr1 : evalMacroBatch b rest (mid + 1) (tot + 1) w1 with
             | mk bo1 wb1 =>
               cases hr2 : evalMacroBatch b rest (mid + 1) (tot + 1) w2 with
               | mk bo2 wb2 =>
-                rw [hr1] at hr_eq hr_w1; rw [hr2] at hr_eq hr_w2
-                dsimp only at hr_eq hr_w1 hr_w2
-                subst bo2; subst wb1; subst wb2
-                cases bo1 <;> simp
+                rw [hr1] at hr_eq hr_w1; rw [hr2] at hr_eq hr_w2; dsimp only at hr_eq hr_w1 hr_w2
+                subst bo2; subst wb1; subst wb2; cases bo1 <;> simp
 
 /-- Batch-Split Equivalence (`__xam_expand_batch` with `tot < 200000` threading):
     Splitting a batch `xs ++ ys` into two sequential sandbox calls produces the EXACT same
@@ -668,29 +621,18 @@ theorem evalMacroBatch_append_split
   induction xs generalizing mid tot w with
   | nil =>
     simp only [List.nil_append, evalMacroBatch]
-    cases hy : evalMacroBatch b ys mid tot w with
-    | mk bo w2 => cases bo <;> simp
+    cases hy : evalMacroBatch b ys mid tot w with | mk bo w2 => cases bo <;> simp
   | cons x xs ih =>
-    simp only [List.cons_append, evalMacroBatch]
-    by_cases hlim : tot ≥ MAX_MACRO_EXPANSIONS
-    · simp [hlim]
-    · simp only [hlim, ↓reduceIte]
-      cases hi : invokeMacro b x.mname x.arg mid w with
+    simp only [List.cons_append, evalMacroBatch]; by_cases hlim : tot >= MAX_MACRO_EXPANSIONS; . simp [hlim]
+    . simp only [hlim, reduceIte]; cases hi : invokeMacro b x.mname x.arg mid w with
       | mk o w1 =>
         cases o with
-        | err msg => simp
-        | ok ex =>
-          dsimp only
-          rw [ih (mid + 1) (tot + 1) w1]
-          cases hx : evalMacroBatch b xs (mid + 1) (tot + 1) w1 with
+        | err msg => simp | ok ex =>
+          dsimp only; rw [ih (mid + 1) (tot + 1) w1]; cases hx : evalMacroBatch b xs (mid + 1) (tot + 1) w1 with
           | mk box w2 =>
             cases box with
-            | err msg => simp
-            | ok r1 mid1 tot1 =>
-              dsimp only
-              cases hy : evalMacroBatch b ys mid1 tot1 w2 with
-              | mk boy w3 =>
-                cases boy <;> simp
+            | err msg => simp | ok r1 mid1 tot1 =>
+              dsimp only; cases hy : evalMacroBatch b ys mid1 tot1 w2 with | mk boy w3 => cases boy <;> simp
 
 /-- Non-vacuity Counterexample: if `!io` (`sysTimeNs`) were allowed in a macro body, two distinct
     external world states (`clockNs = 10` vs `clockNs = 99`) yield DIFFERENT expanded ASTs AND
@@ -703,8 +645,7 @@ theorem impure_macro_breaks_determinism_and_isolation :
     (evalMacroExpr 4 [] (fun _ => none) 1 w1 e).1 = .ok (.int 10) ∧
     (evalMacroExpr 4 [] (fun _ => none) 1 w2 e).1 = .ok (.int 99) ∧
     (evalMacroExpr 4 [] (fun _ => none) 1 w1 e).2.clockNs ≠ w1.clockNs := by
-  refine ⟨rfl, rfl, rfl, ?_⟩
-  decide
+  refine .intro rfl (.intro rfl (.intro rfl ?_)); decide +kernel
 
 /-! --- Generalized Multi-Expansion Per-Form Batcher & Adaptive OOM `clen / 2` Splitting --- -/
 
@@ -751,21 +692,12 @@ theorem expandBatchRef_append (stepForm : TopWorkItem → Nat → Nat → FormSt
         | .err msg => .err msg
         | .ok r2 mid2 tot2 => .ok (r1 ++ r2) mid2 tot2 := by
   induction xs generalizing mid tot with
-  | nil =>
-    simp only [List.nil_append, expandBatchRef]
-    cases expandBatchRef stepForm ys mid tot <;> simp
+  | nil => simp only [List.nil_append, expandBatchRef]; cases expandBatchRef stepForm ys mid tot <;> simp
   | cons x xs ih =>
-    simp only [List.cons_append, expandBatchRef]
-    cases stepForm x mid tot with
-    | err msg => simp
-    | ok fs mid1 tot1 =>
-      dsimp only
-      rw [ih mid1 tot1]
-      cases expandBatchRef stepForm xs mid1 tot1 with
-      | err msg => simp
-      | ok r1 mid2 tot2 =>
-        dsimp only
-        cases expandBatchRef stepForm ys mid2 tot2 <;> simp
+    simp only [List.cons_append, expandBatchRef]; cases stepForm x mid tot with
+    | err msg => simp | ok fs mid1 tot1 =>
+      dsimp only; rw [ih mid1 tot1]; cases expandBatchRef stepForm xs mid1 tot1 with
+      | err msg => simp | ok r1 mid2 tot2 => dsimp only; cases expandBatchRef stepForm ys mid2 tot2 <;> simp
 
 /-- Faithful model of `xa-umac-exec-batches` (`src/xa_comp_mod.aln:4506-4524`, with the M2
     `clen / 2` chunk-halving fix):
@@ -840,21 +772,17 @@ theorem execBatches_sound_eq_ref (stepForm : TopWorkItem → Nat → Nat → For
       ∃ refRes,
         expandBatchRef stepForm work curMid curTot = .ok refRes finalMid finalTot ∧
         res = acc ++ refRes := by
-  intro work
-  induction hn : work.length using Nat.strongRecOn generalizing work with
+  intro work; induction hn : work.length using Nat.strongRecOn generalizing work with
   | ind n ih_len =>
-    intro curMid curTot acc firstP bsize
-    induction bsize using Nat.strongRecOn generalizing firstP with
+    intro curMid curTot acc firstP bsize; induction bsize using Nat.strongRecOn generalizing firstP with
     | ind bsize ih_bs =>
-      intro res finalMid finalTot hbs hok
-      have hb0 : (bsize == 0) = false := beq_false_of_ne (by omega)
+      intro res finalMid finalTot hbs hok; have hb0 : (bsize == 0) = false := beq_false_of_ne (by omega)
       cases hwork : work with
       | nil =>
         cases firstP with
         | false =>
           unfold execBatches at hok
-          simp only [hwork, List.isEmpty_nil, Bool.not_false, Bool.and_self, ↓reduceDIte,
-                     MultiBatchOut.ok.injEq] at hok
+          simp only [hwork, List.isEmpty_nil, Bool.not_false, Bool.and_self, reduceDIte, MultiBatchOut.ok.injEq] at hok
           rcases hok with ⟨rfl, rfl, rfl⟩
           exact ⟨[], rfl, by simp⟩
         | true =>
@@ -862,46 +790,31 @@ theorem execBatches_sound_eq_ref (stepForm : TopWorkItem → Nat → Nat → For
           simp only [hwork, List.isEmpty_nil, Bool.not_true, Bool.and_false, Bool.false_eq_true,
                      ↓reduceDIte, hb0, List.take_nil, List.drop_nil] at hok
           cases hoom : oomOracle bsize [] with
-          | true =>
-            rw [hoom] at hok
-            simp only [↓reduceIte, List.length_nil] at hok
-            simp at hok
-          | false =>
-            rw [hoom] at hok
-            simp only [Bool.false_eq_true, ↓reduceIte, expandBatchRef, List.append_nil] at hok
+          | true => rw [hoom] at hok; simp only [reduceIte, List.length_nil] at hok; simp at hok | false =>
+            rw [hoom] at hok; simp only [Bool.false_eq_true, reduceIte, expandBatchRef, List.append_nil] at hok
             unfold execBatches at hok
-            simp only [List.isEmpty_nil, Bool.not_false, Bool.and_self, ↓reduceDIte,
-                       MultiBatchOut.ok.injEq] at hok
+            simp only [List.isEmpty_nil, Bool.not_false, Bool.and_self, reduceDIte, MultiBatchOut.ok.injEq] at hok
             rcases hok with ⟨rfl, rfl, rfl⟩
             exact ⟨[], rfl, by simp⟩
       | cons w0 ws =>
-        have hnotEmpty : ((w0 :: ws).isEmpty && !firstP) = false := by simp
-        unfold execBatches at hok
+        (have hnotEmpty : ((w0 :: ws).isEmpty && !firstP) = false := by simp); unfold execBatches at hok
         simp only [hwork, hnotEmpty, Bool.false_eq_true, ↓reduceDIte, hb0] at hok
         cases hoom : oomOracle bsize ((w0 :: ws).take bsize) with
         | true =>
-          rw [hoom] at hok
-          simp only [↓reduceIte] at hok
+          rw [hoom] at hok; simp only [reduceIte] at hok
           by_cases hsp : bsize > 1 && ((w0 :: ws).take bsize).length ≥ 2
-          · simp only [hsp, ↓reduceDIte] at hok
-            simp only [Bool.and_eq_true, decide_eq_true_eq] at hsp
-            have hle : ((w0 :: ws).take bsize).length ≤ bsize := by
-              rw [List.length_take]; exact Nat.min_le_left _ _
+          . simp only [hsp, reduceDIte] at hok; simp only [Bool.and_eq_true, decide_eq_true_eq] at hsp
+            have hle : ((w0 :: ws).take bsize).length <= bsize := by rw [List.length_take]; exact Nat.min_le_left _ _
             have hlt_bs : ((w0 :: ws).take bsize).length / 2 < bsize := by omega
             have hge1 : ((w0 :: ws).take bsize).length / 2 ≥ 1 := by omega
             have hrec := ih_bs _ hlt_bs firstP res finalMid finalTot hge1 (by rw [hwork]; exact hok)
             simpa [hwork] using hrec
-          · simp only [hsp] at hok
-            cases hok
+          . simp only [hsp] at hok; cases hok
         | false =>
-          rw [hoom] at hok
-          simp only [Bool.false_eq_true, ↓reduceIte] at hok
+          rw [hoom] at hok; simp only [Bool.false_eq_true, reduceIte] at hok
           cases hchunk : expandBatchRef stepForm ((w0 :: ws).take bsize) curMid curTot with
-          | err msg => rw [hchunk] at hok; cases hok
-          | ok pairs nid ntot =>
-            rw [hchunk] at hok
-            dsimp only at hok
-            have hrem_lt : ((w0 :: ws).drop bsize).length < n := by
+          | err msg => rw [hchunk] at hok; cases hok | ok pairs nid ntot =>
+            rw [hchunk] at hok; dsimp only at hok; have hrem_lt : ((w0 :: ws).drop bsize).length < n := by
               rw [← hn, hwork, List.length_drop, List.length_cons]; omega
             have ⟨refRem, hrefRem, hresEq⟩ :=
               ih_len _ hrem_lt ((w0 :: ws).drop bsize) rfl nid ntot (acc ++ pairs) false bsize
@@ -910,10 +823,8 @@ theorem execBatches_sound_eq_ref (stepForm : TopWorkItem → Nat → Nat → For
             · have hsplit : w0 :: ws = (w0 :: ws).take bsize ++ (w0 :: ws).drop bsize :=
                 (List.take_append_drop bsize (w0 :: ws)).symm
               conv => lhs; rw [hsplit]
-              rw [expandBatchRef_append, hchunk]
-              dsimp only
-              rw [hrefRem]
-            · rw [hresEq, List.append_assoc]
+              rw [expandBatchRef_append, hchunk]; dsimp only; rw [hrefRem]
+            . rw [hresEq, List.append_assoc]
 
 /-- Liveness / Completeness of Adaptive OOM `clen / 2` Batch Splitting:
     Whenever the OOM oracle never OOMs on chunks of size `≤ 1` (`chunk.length ≤ 1 → oomOracle = false`)
@@ -930,54 +841,38 @@ theorem execBatches_complete_under_nonSingleton_oom
       expandBatchRef stepForm work curMid curTot = .ok refRes finalMid finalTot →
       execBatches stepForm oomOracle work curMid curTot acc firstP bsize =
         .ok (acc ++ refRes) finalMid finalTot := by
-  intro work
-  induction hn : work.length using Nat.strongRecOn generalizing work with
+  intro work; induction hn : work.length using Nat.strongRecOn generalizing work with
   | ind n ih_len =>
-    intro curMid curTot acc firstP bsize
-    induction bsize using Nat.strongRecOn generalizing firstP with
+    intro curMid curTot acc firstP bsize; induction bsize using Nat.strongRecOn generalizing firstP with
     | ind bsize ih_bs =>
-      intro refRes finalMid finalTot hbs href
-      have hb0 : (bsize == 0) = false := beq_false_of_ne (by omega)
+      intro refRes finalMid finalTot hbs href; have hb0 : (bsize == 0) = false := beq_false_of_ne (by omega)
       cases hwork : work with
       | nil =>
-        rw [hwork] at href
-        simp only [expandBatchRef, MultiBatchOut.ok.injEq] at href
-        rcases href with ⟨rfl, rfl, rfl⟩
-        cases firstP with
-        | false =>
-          unfold execBatches
-          simp
-        | true =>
-          unfold execBatches
-          have hoom0 : oomOracle bsize [] = false := hsingle bsize [] (by simp)
+        rw [hwork] at href; simp only [expandBatchRef, MultiBatchOut.ok.injEq] at href
+        cases href; rename_i hT1 hT2; subst hT1; cases hT2; rename_i hT3 hT4; subst hT3; subst hT4; cases firstP with
+        | false => unfold execBatches; simp | true =>
+          unfold execBatches; have hoom0 : oomOracle bsize [] = false := hsingle bsize [] (by simp)
           simp only [List.isEmpty_nil, Bool.not_true, Bool.and_false, Bool.false_eq_true,
                      ↓reduceDIte, hb0, List.take_nil, List.drop_nil, hoom0, Bool.false_eq_true,
                      ↓reduceIte, expandBatchRef, List.append_nil]
-          unfold execBatches
-          simp
+          unfold execBatches; simp
       | cons w0 ws =>
-        rw [hwork] at href
-        have hnotEmpty : ((w0 :: ws).isEmpty && !firstP) = false := by simp
-        unfold execBatches
+        rw [hwork] at href; (have hnotEmpty : ((w0 :: ws).isEmpty && !firstP) = false := by simp); unfold execBatches
         simp only [hnotEmpty, Bool.false_eq_true, ↓reduceDIte, hb0]
         cases hoom : oomOracle bsize ((w0 :: ws).take bsize) with
         | true =>
-          simp only [↓reduceIte]
-          have hlen_ge2 : ((w0 :: ws).take bsize).length ≥ 2 := by
+          simp only [reduceIte]; have hlen_ge2 : ((w0 :: ws).take bsize).length >= 2 := by
             rcases Nat.lt_or_ge ((w0 :: ws).take bsize).length 2 with hlt2 | hge2
-            · have hle1 : ((w0 :: ws).take bsize).length ≤ 1 := by omega
-              rw [hsingle bsize _ hle1] at hoom
+            . (have hle1 : ((w0 :: ws).take bsize).length <= 1 := by omega); rw [hsingle bsize _ hle1] at hoom
               cases hoom
-            · exact hge2
+            . exact hge2
           have hb_gt1 : bsize > 1 := by
-            have hle : ((w0 :: ws).take bsize).length ≤ bsize := by
-              rw [List.length_take]; exact Nat.min_le_left _ _
+            have hle : ((w0 :: ws).take bsize).length <= bsize := by rw [List.length_take]; exact Nat.min_le_left _ _
             omega
           have hsp : (bsize > 1 && ((w0 :: ws).take bsize).length ≥ 2) = true :=
             (Bool.and_eq_true _ _).mpr ⟨decide_eq_true hb_gt1, decide_eq_true hlen_ge2⟩
           simp only [hsp, ↓reduceDIte]
-          have hle : ((w0 :: ws).take bsize).length ≤ bsize := by
-            rw [List.length_take]; exact Nat.min_le_left _ _
+          have hle : ((w0 :: ws).take bsize).length <= bsize := by rw [List.length_take]; exact Nat.min_le_left _ _
           have hlt_bs : ((w0 :: ws).take bsize).length / 2 < bsize := by omega
           have hge1 : ((w0 :: ws).take bsize).length / 2 ≥ 1 := by omega
           have hrec := ih_bs _ hlt_bs firstP refRes finalMid finalTot hge1 (by rw [hwork]; exact href)
@@ -988,15 +883,11 @@ theorem execBatches_complete_under_nonSingleton_oom
             (List.take_append_drop bsize (w0 :: ws)).symm
           rw [hsplit, expandBatchRef_append] at href
           cases hch : expandBatchRef stepForm ((w0 :: ws).take bsize) curMid curTot with
-          | err msg => rw [hch] at href; cases href
-          | ok pairs nid ntot =>
-            rw [hch] at href
-            dsimp only at href
+          | err msg => rw [hch] at href; cases href | ok pairs nid ntot =>
+            rw [hch] at href; dsimp only at href
             cases hrem : expandBatchRef stepForm ((w0 :: ws).drop bsize) nid ntot with
-            | err msg => rw [hrem] at href; cases href
-            | ok remRes fmid ftot =>
-              rw [hrem] at href
-              simp only [MultiBatchOut.ok.injEq] at href
+            | err msg => rw [hrem] at href; cases href | ok remRes fmid ftot =>
+              rw [hrem] at href; simp only [MultiBatchOut.ok.injEq] at href
               rcases href with ⟨rfl, rfl, rfl⟩
               have hrem_lt : ((w0 :: ws).drop bsize).length < n := by
                 rw [← hn, hwork, List.length_drop, List.length_cons]; omega
@@ -1016,7 +907,6 @@ theorem execBatches_complete_under_nonSingleton_oom
 /-- ASCII decimal digit predicate (`'0'..'9'`, matching `48..57` in `xa-umac-parse-mg-id-loop`). -/
 @[simp] def isAsciiDigit (c : Char) : Bool :=
   decide ('0' ≤ c ∧ c ≤ '9')
-
 private theorem digitChar_props (d : Nat) (hd : d < 10) :
     isAsciiDigit (digitChar d) = true ∧
     digitChar d ≠ '_' ∧
@@ -1027,74 +917,43 @@ private theorem digitChar_props (d : Nat) (hd : d < 10) :
       d = 5 ∨ d = 6 ∨ d = 7 ∨ d = 8 ∨ d = 9 := by omega
   rcases hcases with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
     exact ⟨by decide, by decide, by decide, by decide⟩
-
-private theorem natToDecChars_nonempty (n : Nat) :
-    (natToDecChars n).isEmpty = false := by
+private theorem natToDecChars_nonempty (n : Nat) : (natToDecChars n).isEmpty = false := by
   induction n using Nat.strongRecOn with
   | ind n ih =>
-    unfold natToDecChars
-    split
-    · rfl
-    · rename_i hge
-      have hsub := ih (n / 10) (by omega)
-      cases h : natToDecChars (n / 10) <;> simp [h] at hsub ⊢
-
+    unfold natToDecChars; split; . rfl
+    . rename_i hge; (have hsub := ih (n / 10) (by omega)); cases h : natToDecChars (n / 10) <;> simp [h] at hsub |-
 private theorem natToDecChars_all_digits (n : Nat) :
     ∀ c ∈ natToDecChars n, isAsciiDigit c = true ∧ c ≠ '_' ∧ asciiLowerChar c = c := by
   induction n using Nat.strongRecOn with
   | ind n ih =>
-    unfold natToDecChars
-    split
-    · rename_i hlt
-      intro c hc
-      simp only [List.mem_singleton] at hc
-      subst hc
-      have hp := digitChar_props n hlt
+    unfold natToDecChars; split
+    . rename_i hlt; intro c hc; simp only [List.mem_singleton] at hc; subst hc; have hp := digitChar_props n hlt
       exact ⟨hp.1, hp.2.1, hp.2.2.1⟩
-    · rename_i hge
-      intro c hc
-      rw [List.mem_append, List.mem_singleton] at hc
-      rcases hc with hleft | rfl
-      · exact ih (n / 10) (by omega) c hleft
-      · have hp := digitChar_props (n % 10) (Nat.mod_lt n (by omega))
-        exact ⟨hp.1, hp.2.1, hp.2.2.1⟩
-
+    . rename_i hge; intro c hc; rw [List.mem_append, List.mem_singleton] at hc; rcases hc with hleft | rfl
+      . exact ih (n / 10) (by omega) c hleft
+      . (have hp := digitChar_props (n % 10) (Nat.mod_lt n (by omega))); exact .intro hp.1 (.intro hp.2.1 hp.2.2.1)
 private theorem lowerChars_of_fixed {cs : List Char}
     (hfix : ∀ c ∈ cs, asciiLowerChar c = c) :
     lowerChars cs = cs := by
   induction cs with
-  | nil => rfl
-  | cons c cs ih =>
-    simp only [lowerChars, List.map_cons]
-    rw [hfix c (List.mem_cons_self ..)]
-    have ih' := ih (fun x hx => hfix x (List.mem_cons_of_mem _ hx))
-    simpa [lowerChars] using ih'
+  | nil => rfl | cons c cs ih =>
+    simp only [lowerChars, List.map_cons]; rw [hfix c (List.mem_cons_self ..)]
+    (have ih' := ih (fun x hx => hfix x (List.mem_cons_of_mem _ hx))); simpa [lowerChars] using ih'
 
 /-- Accumulating decimal digit fold matching `(+ (* acc 10) (- c 48))` (exact BigInt). -/
 def foldDecDigits : List Char → Nat → Nat
   | [], acc      => acc
   | c :: cs, acc => foldDecDigits cs (acc * 10 + (c.toNat - 48))
-
 private theorem foldDecDigits_append (xs ys : List Char) (acc : Nat) :
     foldDecDigits (xs ++ ys) acc = foldDecDigits ys (foldDecDigits xs acc) := by
-  induction xs generalizing acc with
-  | nil => rfl
-  | cons c cs ih => simp [foldDecDigits, ih]
-
-private theorem foldDecDigits_natToDecChars (n : Nat) :
-    foldDecDigits (natToDecChars n) 0 = n := by
+  induction xs generalizing acc with | nil => rfl | cons c cs ih => simp [foldDecDigits, ih]
+private theorem foldDecDigits_natToDecChars (n : Nat) : foldDecDigits (natToDecChars n) 0 = n := by
   induction n using Nat.strongRecOn with
   | ind n ih =>
-    unfold natToDecChars
-    split
-    · rename_i hlt
-      simp only [foldDecDigits, Nat.zero_mul, Nat.zero_add]
-      exact (digitChar_props n hlt).2.2.2
-    · rename_i hge
-      rw [foldDecDigits_append, ih (n / 10) (by omega)]
-      simp only [foldDecDigits]
-      rw [(digitChar_props (n % 10) (Nat.mod_lt n (by omega))).2.2.2]
-      omega
+    unfold natToDecChars; split
+    . rename_i hlt; simp only [foldDecDigits, Nat.zero_mul, Nat.zero_add]; exact (digitChar_props n hlt).2.2.2
+    . rename_i hge; (rw [foldDecDigits_append, ih (n / 10) (by omega)]); simp only [foldDecDigits]
+      (rw [(digitChar_props (n % 10) (Nat.mod_lt n (by omega))).2.2.2]); omega
 
 /-- Exact character-level parser matching `xa-umac-parse-mg-id-loop` (`src/xa_comp_mod.aln:3921`):
     reads 1+ unbounded decimal digits until the first `'_'` delimiter and returns the `Nat` ID. -/
@@ -1114,72 +973,56 @@ def parseMgId (s : String) : Option Nat :=
   match lowerChars s.toList with
   | '_' :: '_' :: 'm' :: 'g' :: '_' :: rest => parseMgDigits rest false 0
   | _ => none
-
 private theorem parseMgDigits_append_digits (ds rest : List Char) (hasDigit : Bool) (acc : Nat)
     (hds : ∀ c ∈ ds, isAsciiDigit c = true ∧ c ≠ '_') :
     parseMgDigits (ds ++ rest) hasDigit acc =
       parseMgDigits rest (hasDigit || !ds.isEmpty) (foldDecDigits ds acc) := by
   induction ds generalizing hasDigit acc with
-  | nil => simp [foldDecDigits]
-  | cons c cs ih =>
+  | nil => simp [foldDecDigits] | cons c cs ih =>
     have hc := hds c (List.mem_cons_self ..)
     have hcs : ∀ x ∈ cs, isAsciiDigit x = true ∧ x ≠ '_' :=
       fun x hx => hds x (List.mem_cons_of_mem _ hx)
     have hne : (c == '_') = false := beq_false_of_ne hc.2
-    simp only [List.cons_append, parseMgDigits, hne, Bool.false_eq_true, ↓reduceIte, hc.1,
-               foldDecDigits]
-    rw [ih true (acc * 10 + (c.toNat - 48)) hcs]
-    simp
-
+    simp only [List.cons_append, parseMgDigits, hne, Bool.false_eq_true, reduceIte, hc.1, foldDecDigits]
+    rw [ih true (acc * 10 + (c.toNat - 48)) hcs]; simp
 private theorem parseMgId_of_lowerChars_eq {s1 s2 : String}
     (h : lowerChars s1.toList = lowerChars s2.toList) :
     parseMgId s1 = parseMgId s2 := by
-  unfold parseMgId
-  rw [h]
-
-private theorem lowerChars_mkGensymName (k : Nat) (pfx : String) :
-    lowerChars (mkGensymName k pfx).toList =
-      '_' :: '_' :: 'm' :: 'g' :: '_' :: (natToDecChars k ++ ('_' :: lowerChars pfx.toList)) := by
-  unfold mkGensymName
-  have htoList :
+  unfold parseMgId; rw [h]
+private theorem lowerChars_mkGensymName (k : Nat) (pfx : String) : lowerChars (mkGensymName k pfx).toList = '_' :: '_'
+    :: 'm' :: 'g' :: '_' :: (natToDecChars k ++ ('_' :: lowerChars pfx.toList)) := by
+  unfold mkGensymName; have htoList :
       ("__mg_" ++ String.ofList (natToDecChars k) ++ "_" ++ pfx).toList =
       '_' :: '_' :: 'm' :: 'g' :: '_' :: (natToDecChars k ++ ('_' :: pfx.toList)) := by
     simp [String.toList_append, String.toList_ofList, List.append_assoc]
-  rw [htoList]
-  have hfix : lowerChars (natToDecChars k) = natToDecChars k :=
+  rw [htoList]; have hfix : lowerChars (natToDecChars k) = natToDecChars k :=
     lowerChars_of_fixed (fun c hc => (natToDecChars_all_digits k c hc).2.2)
-  have hlow_under : asciiLowerChar '_' = '_' := by decide
-  have hlow_m : asciiLowerChar 'm' = 'm' := by decide
-  have hlow_g : asciiLowerChar 'g' = 'g' := by decide
+  have hlow_under : asciiLowerChar '_' = '_' := by decide +kernel
+  have hlow_m : asciiLowerChar 'm' = 'm' := by decide +kernel
+  have hlow_g : asciiLowerChar 'g' = 'g' := by decide +kernel
   simp only [lowerChars, List.map_cons, List.map_append, hlow_under, hlow_m, hlow_g]
-  change '_' :: '_' :: 'm' :: 'g' :: '_' ::
-      (lowerChars (natToDecChars k) ++ '_' :: lowerChars pfx.toList) = _
-  rw [hfix]
-  rfl
+  change '_' :: '_' :: 'm' :: 'g' :: '_' :: (lowerChars (natToDecChars k) ++ '_' :: lowerChars pfx.toList) = _
+  rw [hfix]; rfl
+private theorem parseMgDigits_natToDecChars_us (k : Nat) (rest : List Char) :
+    parseMgDigits (natToDecChars k ++ ('_' :: rest)) false 0 = some k := by
+  rw [parseMgDigits_append_digits (natToDecChars k) ('_' :: rest) false 0
+    (fun c hc => And.intro (natToDecChars_all_digits k c hc).1 (natToDecChars_all_digits k c hc).2.1)]
+  rw [natToDecChars_nonempty k, foldDecDigits_natToDecChars k]; rfl
 
 /-- Exact Round-Trip of `__xam_mg` & `xa-umac-parse-mg-id-loop` (for arbitrary unbounded `Nat`,
     matching Alien's exact BigInt parser including `k ≥ 10^15`):
     For EVERY `k : Nat` and EVERY prefix `pfx : String`, `parseMgId (mkGensymName k pfx) = some k`. -/
 theorem parseMgId_mkGensymName (k : Nat) (pfx : String) :
     parseMgId (mkGensymName k pfx) = some k := by
-  unfold parseMgId
-  rw [lowerChars_mkGensymName]
-  change parseMgDigits (natToDecChars k ++ ('_' :: lowerChars pfx.toList)) false 0 = some k
-  have hdigs : ∀ c ∈ natToDecChars k, isAsciiDigit c = true ∧ c ≠ '_' :=
-    fun c hc => ⟨(natToDecChars_all_digits k c hc).1, (natToDecChars_all_digits k c hc).2.1⟩
-  rw [parseMgDigits_append_digits (natToDecChars k) ('_' :: lowerChars pfx.toList) false 0 hdigs]
-  rw [natToDecChars_nonempty k, foldDecDigits_natToDecChars k]
-  rfl
+  unfold parseMgId; rw [lowerChars_mkGensymName]; exact parseMgDigits_natToDecChars_us k _
 
 /-- Case-Insensitive ID Injectivity: if two auto-gensymmed names collide even case-insensitively,
     their numeric expansion IDs MUST be identical (`k1 = k2`). -/
 theorem mkGensymName_inj_id_ci (k1 k2 : Nat) (pfx1 pfx2 : String)
     (h : strEqCI (mkGensymName k1 pfx1) (mkGensymName k2 pfx2) = true) :
     k1 = k2 := by
-  have heq : lowerChars (mkGensymName k1 pfx1).toList = lowerChars (mkGensymName k2 pfx2).toList :=
-    beq_iff_eq.mp h
-  have hp := parseMgId_of_lowerChars_eq heq
-  rw [parseMgId_mkGensymName, parseMgId_mkGensymName] at hp
+  have heq : lowerChars (mkGensymName k1 pfx1).toList = lowerChars (mkGensymName k2 pfx2).toList := beq_iff_eq.mp h
+  have hp := parseMgId_of_lowerChars_eq heq; rw [parseMgId_mkGensymName, parseMgId_mkGensymName] at hp
   exact Option.some.inj hp
 
 /-- Distinct expansion IDs ALWAYS produce case-insensitively disjoint gensym names,
@@ -1189,14 +1032,21 @@ theorem mkGensymName_disjoint_of_ne_id (k1 k2 : Nat) (pfx1 pfx2 : String) (hne :
     mkGensymName k1 pfx1 ≠ mkGensymName k2 pfx2 := by
   have hci : strEqCI (mkGensymName k1 pfx1) (mkGensymName k2 pfx2) = false := by
     cases h : strEqCI (mkGensymName k1 pfx1) (mkGensymName k2 pfx2) with
-    | false => rfl
-    | true  => exact absurd (mkGensymName_inj_id_ci k1 k2 pfx1 pfx2 h) hne
-  refine ⟨hci, ?_⟩
-  intro heq
-  have ht : strEqCI (mkGensymName k1 pfx1) (mkGensymName k2 pfx2) = true := by
-    simp [strEqCI, heq]
-  rw [hci] at ht
+    | false => rfl | true  => exact absurd (mkGensymName_inj_id_ci k1 k2 pfx1 pfx2 h) hne
+  refine .intro hci ?_; intro heq
+  (have ht : strEqCI (mkGensymName k1 pfx1) (mkGensymName k2 pfx2) = true := by simp [strEqCI, heq]); rw [hci] at ht
   cases ht
+private theorem strEqCI_prefix_inj {a b x y : String} (P ds : List Char)
+    (ha : lowerChars a.toList = P ++ (ds ++ '_' :: lowerChars x.toList))
+    (hb : lowerChars b.toList = P ++ (ds ++ '_' :: lowerChars y.toList)) (hne : strEqCI x y = false) :
+    strEqCI a b = false /\ Ne a b := by
+  have hci : strEqCI a b = false := by
+    cases h : strEqCI a b with
+    | false => rfl | true =>
+      have heq := beq_iff_eq.mp h; rw [ha, hb] at heq
+      simp only [List.cons.injEq, true_and, List.append_cancel_left_eq] at heq
+      (have ht : strEqCI x y = true := by unfold strEqCI; rw [heq]; exact beq_self_eq_true _); rw [hne] at ht; cases ht
+  refine And.intro hci ?_; intro heq; rw [heq] at hci; unfold strEqCI at hci; rw [beq_self_eq_true] at hci; cases hci
 
 /-- Strengthened Case-Insensitive Intra-Step Prefix Injectivity (MEDIUM-2):
     within the same expansion step `k`, two case-insensitively distinct prefixes
@@ -1205,32 +1055,8 @@ theorem mkGensymName_same_id_distinct_pfx (k : Nat) (pfx1 pfx2 : String)
     (hne : strEqCI pfx1 pfx2 = false) :
     strEqCI (mkGensymName k pfx1) (mkGensymName k pfx2) = false ∧
     mkGensymName k pfx1 ≠ mkGensymName k pfx2 := by
-  have hci : strEqCI (mkGensymName k pfx1) (mkGensymName k pfx2) = false := by
-    cases h : strEqCI (mkGensymName k pfx1) (mkGensymName k pfx2) with
-    | false => rfl
-    | true =>
-      have heq : lowerChars (mkGensymName k pfx1).toList =
-                 lowerChars (mkGensymName k pfx2).toList := beq_iff_eq.mp h
-      rw [lowerChars_mkGensymName, lowerChars_mkGensymName] at heq
-      have h1 : natToDecChars k ++ ('_' :: lowerChars pfx1.toList) =
-                natToDecChars k ++ ('_' :: lowerChars pfx2.toList) := by
-        injection heq with _ h2
-        injection h2 with _ h3
-        injection h3 with _ h4
-        injection h4 with _ h5
-        injection h5 with _ h6
-      have h2 := List.append_cancel_left h1
-      injection h2 with _ hpfx
-      have ht : strEqCI pfx1 pfx2 = true := by
-        unfold strEqCI; rw [hpfx]; exact beq_self_eq_true _
-      rw [hne] at ht
-      cases ht
-  refine ⟨hci, ?_⟩
-  intro heq
-  have ht : strEqCI (mkGensymName k pfx1) (mkGensymName k pfx2) = true := by
-    simp [strEqCI, heq]
-  rw [hci] at ht
-  cases ht
+  exact strEqCI_prefix_inj ['_', '_', 'm', 'g', '_'] _ (lowerChars_mkGensymName k pfx1)
+    (lowerChars_mkGensymName k pfx2) hne
 
 -- Structural scanner computing the maximum `__mg_<id>_*` ID anywhere in an `SExp` tree
 -- (including runtime `.vec` elements, matching the CRITICAL-3 compiler fix).
@@ -1269,13 +1095,10 @@ decreasing_by
   all_goals
     simp only [SExp.listSize, SExp.size, SExp.listSize_append]
     omega
-
 private theorem maxMgIdList_append (xs ys : List SExp) :
     maxMgIdList (xs ++ ys) = Nat.max (maxMgIdList xs) (maxMgIdList ys) := by
   induction xs with
-  | nil => simp [maxMgIdList]
-  | cons x xs ih =>
-    simp only [List.cons_append, maxMgIdList, ih, Nat.max_assoc]
+  | nil => simp [maxMgIdList] | cons x xs ih => simp only [List.cons_append, maxMgIdList, ih, Nat.max_assoc]
 
 /-- Exact equivalence between the compiler's worklist loop `xa-umac-max-mg-loop`
     and the structural tree specification `maxMgId`. -/
@@ -1284,49 +1107,29 @@ theorem maxMgLoop_eq_max_maxMgIdList (stk : List SExp) (best : Nat) :
   induction hsz : SExp.listSize stk using Nat.strongRecOn generalizing stk best with
   | ind n ih =>
     cases stk with
-    | nil => simp [maxMgLoop, maxMgIdList]
-    | cons x rem =>
+    | nil => simp [maxMgLoop, maxMgIdList] | cons x rem =>
       cases x with
       | nil | bool _ | int _ | str _ =>
-        unfold maxMgLoop
-        dsimp only
-        have hlt : SExp.listSize rem < n := by
-          rw [← hsz]; simp only [SExp.listSize, SExp.size]; omega
-        rw [ih _ hlt rem best rfl]
-        simp [maxMgIdList, maxMgId]
+        unfold maxMgLoop; dsimp only
+        have hlt : SExp.listSize rem < n := by rw [<- hsz]; simp only [SExp.listSize, SExp.size]; omega
+        rw [ih _ hlt rem best rfl]; simp [maxMgIdList, maxMgId]
       | sym s =>
-        unfold maxMgLoop
-        dsimp only
-        have hlt : SExp.listSize rem < n := by
-          rw [← hsz]; simp only [SExp.listSize, SExp.size]; omega
+        unfold maxMgLoop; dsimp only
+        have hlt : SExp.listSize rem < n := by rw [<- hsz]; simp only [SExp.listSize, SExp.size]; omega
         cases hp : parseMgId s with
-        | none =>
-          dsimp only
-          rw [ih _ hlt rem best rfl]
-          simp [maxMgIdList, maxMgId, hp]
-        | some v =>
-          dsimp only
-          rw [ih _ hlt rem (if v > best then v else best) rfl]
-          simp only [maxMgIdList, maxMgId, hp]
+        | none => dsimp only; rw [ih _ hlt rem best rfl]; simp [maxMgIdList, maxMgId, hp] | some v =>
+          dsimp only; (rw [ih _ hlt rem (if v > best then v else best) rfl]); simp only [maxMgIdList, maxMgId, hp]
           have hite : (if v > best then v else best) = Nat.max best v := by
             simp only [Nat.max_def]; split <;> split <;> omega
-          rw [hite]
-          exact Nat.max_assoc best v (maxMgIdList rem)
+          rw [hite]; exact Nat.max_assoc best v (maxMgIdList rem)
       | cons hd tl =>
-        unfold maxMgLoop
-        dsimp only
-        have hlt : SExp.listSize (hd :: tl :: rem) < n := by
-          rw [← hsz]; simp only [SExp.listSize, SExp.size]; omega
-        rw [ih _ hlt (hd :: tl :: rem) best rfl]
-        simp [maxMgIdList, maxMgId, Nat.max_assoc]
+        unfold maxMgLoop; dsimp only
+        have hlt : SExp.listSize (hd :: tl :: rem) < n := by rw [<- hsz]; simp only [SExp.listSize, SExp.size]; omega
+        rw [ih _ hlt (hd :: tl :: rem) best rfl]; simp [maxMgIdList, maxMgId, Nat.max_assoc]
       | vec xs =>
-        unfold maxMgLoop
-        dsimp only
-        have hlt : SExp.listSize (xs ++ rem) < n := by
+        unfold maxMgLoop; dsimp only; have hlt : SExp.listSize (xs ++ rem) < n := by
           rw [← hsz]; simp only [SExp.listSize, SExp.size, SExp.listSize_append]; omega
-        rw [ih _ hlt (xs ++ rem) best rfl]
-        rw [maxMgIdList_append]
-        simp [maxMgIdList, maxMgId]
+        rw [ih _ hlt (xs ++ rem) best rfl]; rw [maxMgIdList_append]; simp [maxMgIdList, maxMgId]
 
 /-- Propositional symbol occurrence anywhere inside an `SExp` tree. -/
 inductive SymIn (s : String) : SExp → Prop where
@@ -1346,63 +1149,38 @@ theorem maxMgId_ge_symIn {s : String} {e : SExp} (hocc : SymIn s e) {k : Nat}
   induction hsz : e.size using Nat.strongRecOn generalizing e with
   | ind n ih =>
     cases hocc with
-    | here =>
-      simp [maxMgId, hp]
-    | @inHd hd tl hhd =>
-      have hlt : hd.size < n := by rw [← hsz]; simp [SExp.size]; omega
-      have hle := ih _ hlt hhd rfl
-      simp only [maxMgId]
-      exact Nat.le_trans hle (Nat.le_max_left _ _)
+    | here => simp [maxMgId, hp] | @inHd hd tl hhd =>
+      (have hlt : hd.size < n := by rw [<- hsz]; simp [SExp.size]; omega); have hle := ih _ hlt hhd rfl
+      simp only [maxMgId]; exact Nat.le_trans hle (Nat.le_max_left _ _)
     | @inTl hd tl htl =>
-      have hlt : tl.size < n := by rw [← hsz]; simp [SExp.size]; omega
-      have hle := ih _ hlt htl rfl
-      simp only [maxMgId]
-      exact Nat.le_trans hle (Nat.le_max_right _ _)
+      (have hlt : tl.size < n := by rw [<- hsz]; simp [SExp.size]; omega); have hle := ih _ hlt htl rfl
+      simp only [maxMgId]; exact Nat.le_trans hle (Nat.le_max_right _ _)
     | @inVec x xs hxmem hxocc =>
       have hmem_le : ∀ (ys : List SExp), x ∈ ys → x.size ≤ SExp.listSize ys := by
-        intro ys hmy
-        induction ys with
-        | nil => cases hmy
-        | cons y ys' ihy =>
-          simp only [List.mem_cons] at hmy
-          simp only [SExp.listSize]
-          rcases hmy with rfl | htail
-          · omega
-          · have := ihy htail; omega
-      have hlt : x.size < n := by
-        have := hmem_le xs hxmem
-        rw [← hsz]; simp [SExp.size]; omega
+        intro ys hmy; induction ys with
+        | nil => cases hmy | cons y ys' ihy =>
+          simp only [List.mem_cons] at hmy; simp only [SExp.listSize]; (rcases hmy with rfl | htail); . omega
+          . have := ihy htail; omega
+      have hlt : x.size < n := by have := hmem_le xs hxmem; rw [<- hsz]; simp [SExp.size]; omega
       have hle := ih _ hlt hxocc rfl
       have hmax_le : ∀ (ys : List SExp), x ∈ ys → maxMgId x ≤ maxMgIdList ys := by
-        intro ys hmy
-        induction ys with
-        | nil => cases hmy
-        | cons y ys' ihy =>
-          rw [List.mem_cons] at hmy
-          simp only [maxMgIdList]
-          rcases hmy with rfl | htail
-          · exact Nat.le_max_left _ _
-          · exact Nat.le_trans (ihy htail) (Nat.le_max_right _ _)
-      simp only [maxMgId]
-      exact Nat.le_trans hle (hmax_le xs hxmem)
+        intro ys hmy; induction ys with
+        | nil => cases hmy | cons y ys' ihy =>
+          rw [List.mem_cons] at hmy; simp only [maxMgIdList]; rcases hmy with rfl | htail
+          (. exact Nat.le_max_left _ _); . exact Nat.le_trans (ihy htail) (Nat.le_max_right _ _)
+      simp only [maxMgId]; exact Nat.le_trans hle (hmax_le xs hxmem)
 
 /-- Program-level upper bound: `xa-umac-max-mg-loop` dominates every `__mg_<k>_*` symbol in `src`. -/
 theorem maxMgLoop_ge_symInProg (src : List SExp) {s : String} (hocc : SymInProg s src) {k : Nat}
     (hp : parseMgId s = some k) :
     k ≤ maxMgLoop src 0 := by
-  rw [maxMgLoop_eq_max_maxMgIdList]
-  rcases hocc with ⟨f, hfmem, hfocc⟩
+  rw [maxMgLoop_eq_max_maxMgIdList]; cases hocc; rename_i f hT1; cases hT1; rename_i hfmem hfocc
   have hle := maxMgId_ge_symIn hfocc hp
   have hlist : ∀ (ys : List SExp), f ∈ ys → maxMgId f ≤ maxMgIdList ys := by
-    intro ys hmy
-    induction ys with
-    | nil => cases hmy
-    | cons y ys' ihy =>
-      rw [List.mem_cons] at hmy
-      simp only [maxMgIdList]
-      rcases hmy with rfl | htail
-      · exact Nat.le_max_left _ _
-      · exact Nat.le_trans (ihy htail) (Nat.le_max_right _ _)
+    intro ys hmy; induction ys with
+    | nil => cases hmy | cons y ys' ihy =>
+      rw [List.mem_cons] at hmy; simp only [maxMgIdList]; (rcases hmy with rfl | htail); . exact Nat.le_max_left _ _
+      . exact Nat.le_trans (ihy htail) (Nat.le_max_right _ _)
   exact Nat.le_trans (Nat.le_trans hle (hlist src hfmem)) (Nat.le_max_right _ _)
 
 /-- Initial gensym counter computed by `xa-umac-prep` (`src/xa_comp_mod.aln:4533`):
@@ -1418,22 +1196,14 @@ theorem gensym_disjoint_from_source (src : List SExp) (k : Nat) (pfx : String)
     (hk : k ≥ initialGensymId src) :
     ∀ s, SymInProg s src →
       strEqCI (mkGensymName k pfx) s = false ∧ mkGensymName k pfx ≠ s := by
-  intro s hocc
-  have hci : strEqCI (mkGensymName k pfx) s = false := by
+  intro s hocc; have hci : strEqCI (mkGensymName k pfx) s = false := by
     cases h : strEqCI (mkGensymName k pfx) s with
-    | false => rfl
-    | true =>
+    | false => rfl | true =>
       have heq : lowerChars (mkGensymName k pfx).toList = lowerChars s.toList := beq_iff_eq.mp h
-      have hp : parseMgId s = some k := by
-        rw [← parseMgId_of_lowerChars_eq heq, parseMgId_mkGensymName]
-      have hle := maxMgLoop_ge_symInProg src hocc hp
-      unfold initialGensymId at hk
-      omega
-  refine ⟨hci, ?_⟩
-  intro heq
-  have ht : strEqCI (mkGensymName k pfx) s = true := by simp [strEqCI, heq]
-  rw [hci] at ht
-  cases ht
+      have hp : parseMgId s = some k := by rw [<- parseMgId_of_lowerChars_eq heq, parseMgId_mkGensymName]
+      have hle := maxMgLoop_ge_symInProg src hocc hp; unfold initialGensymId at hk; omega
+  refine .intro hci ?_; intro heq; have ht : strEqCI (mkGensymName k pfx) s = true := by simp [strEqCI, heq]
+  rw [hci] at ht; cases ht
 
 /-- A recorded macro expansion site across waves (`waveIdx`, allocated `mgId`,
     and list of prefixes gensymmed during that site's expansion). -/
@@ -1450,27 +1220,16 @@ def ValidExpansionTrace (startId : Nat) : List ExpansionSite → Prop
   | [s] => startId ≤ s.mgId
   | s1 :: s2 :: rest =>
       startId ≤ s1.mgId ∧ s1.mgId < s2.mgId ∧ ValidExpansionTrace (s1.mgId + 1) (s2 :: rest)
-
 private theorem validExpansionTrace_lower {startId : Nat} {trace : List ExpansionSite}
     (hv : ValidExpansionTrace startId trace) :
     ∀ i (hi : i < trace.length), startId ≤ trace[i].mgId := by
   induction trace generalizing startId with
-  | nil => intro i hi; simp at hi
-  | cons s1 rest ih =>
+  | nil => intro i hi; simp at hi | cons s1 rest ih =>
     cases rest with
-    | nil =>
-      intro i hi
-      have hi0 : i = 0 := by simp at hi; omega
-      subst hi0
-      exact hv
-    | cons s2 rest' =>
-      rcases hv with ⟨hlo, _, hrest⟩
-      intro i hi
-      cases i with
-      | zero => exact hlo
-      | succ i' =>
-        have hi' : i' < (s2 :: rest').length := by simp at hi ⊢; omega
-        have hsub := ih hrest i' hi'
+    | nil => intro i hi; (have hi0 : i = 0 := by simp at hi; omega); subst hi0; exact hv | cons s2 rest' =>
+      cases hv; rename_i hlo hT1; cases hT1; rename_i _ hrest; intro i hi; cases i with
+      | zero => exact hlo | succ i' =>
+        (have hi' : i' < (s2 :: rest').length := by simp at hi |-; omega); have hsub := ih hrest i' hi'
         simpa using Nat.le_trans hlo (Nat.le_trans (Nat.le_succ s1.mgId) hsub)
 
 /-- Strictly monotonic indexing: earlier expansion sites strictly precede later ones in `mgId`. -/
@@ -1479,27 +1238,21 @@ theorem validExpansionTrace_strict_mono {startId : Nat} {trace : List ExpansionS
     {i j : Nat} (hi : i < trace.length) (hj : j < trace.length) (hij : i < j) :
     trace[i].mgId < trace[j].mgId := by
   induction trace generalizing startId i j with
-  | nil => simp at hi
-  | cons s1 rest ih =>
+  | nil => simp at hi | cons s1 rest ih =>
     cases rest with
-    | nil => simp at hj; omega
-    | cons s2 rest' =>
-      rcases hv with ⟨_, _, hrest⟩
-      cases i with
+    | nil => simp at hj; omega | cons s2 rest' =>
+      cases hv; rename_i _ hT1; cases hT1; rename_i _ hrest; cases i with
       | zero =>
         cases j with
-        | zero => omega
-        | succ j' =>
+        | zero => omega | succ j' =>
           have hj' : j' < (s2 :: rest').length := by simp at hj ⊢; omega
           have hlo := validExpansionTrace_lower hrest j' hj'
           simpa using Nat.lt_of_lt_of_le (Nat.lt_succ_self s1.mgId) hlo
       | succ i' =>
         cases j with
-        | zero => omega
-        | succ j' =>
+        | zero => omega | succ j' =>
           have hi' : i' < (s2 :: rest').length := by simp at hi ⊢; omega
-          have hj' : j' < (s2 :: rest').length := by simp at hj ⊢; omega
-          exact ih hrest hi' hj' (by omega)
+          (have hj' : j' < (s2 :: rest').length := by simp at hj |-; omega); exact ih hrest hi' hj' (by omega)
 
 /-- Alpha-Hygiene Parts (a) & (b) Combined Theorem:
     Along ANY multi-step / multi-wave macro expansion trace initialized at
@@ -1524,14 +1277,12 @@ theorem expansion_trace_alpha_hygiene (src : List SExp) (trace : List ExpansionS
         strEqCI (mkGensymName trace[i].mgId pfx1) (mkGensymName trace[j].mgId pfx2) = false ∧
         mkGensymName trace[i].mgId pfx1 ≠ mkGensymName trace[j].mgId pfx2) := by
   constructor
-  · intro i hi pfx s hs
-    have hge := validExpansionTrace_lower hv i hi
+  . intro i hi pfx s hs; have hge := validExpansionTrace_lower hv i hi
     exact gensym_disjoint_from_source src trace[i].mgId pfx hge s hs
-  · intro i j hi hj hne pfx1 pfx2
-    have hneq_id : trace[i].mgId ≠ trace[j].mgId := by
+  . intro i j hi hj hne pfx1 pfx2; have hneq_id : Ne (trace[i].mgId) (trace[j].mgId) := by
       rcases Nat.lt_or_gt_of_ne hne with hlt | hgt
-      · exact Nat.ne_of_lt (validExpansionTrace_strict_mono hv hi hj hlt)
-      · exact Nat.ne_of_gt (validExpansionTrace_strict_mono hv hj hi hgt)
+      . exact Nat.ne_of_lt (validExpansionTrace_strict_mono hv hi hj hlt)
+      . exact Nat.ne_of_gt (validExpansionTrace_strict_mono hv hj hi hgt)
     exact mkGensymName_disjoint_of_ne_id trace[i].mgId trace[j].mgId pfx1 pfx2 hneq_id
 
 /-! --- MEDIUM-3: Deriving `ValidExpansionTrace` Directly From Batch & Multi-Wave Execution --- -/
@@ -1539,36 +1290,25 @@ theorem expansion_trace_alpha_hygiene (src : List SExp) (trace : List ExpansionS
 /-- Bounded trace invariant `[lo, hi)`: every site ID lies in `[lo, hi)` and strictly increases. -/
 def TraceBounded (lo hi : Nat) (t : List ExpansionSite) : Prop :=
   lo ≤ hi ∧ ValidExpansionTrace lo t ∧ ∀ s ∈ t, s.mgId < hi
-
 private theorem validExpansionTrace_mono_lo {lo1 lo2 : Nat} {t : List ExpansionSite}
     (hle : lo1 ≤ lo2) (hv : ValidExpansionTrace lo2 t) :
     ValidExpansionTrace lo1 t := by
   cases t with
-  | nil => trivial
-  | cons s1 rest =>
+  | nil => trivial | cons s1 rest =>
     cases rest with
-    | nil => exact Nat.le_trans hle hv
-    | cons s2 rest' => exact ⟨Nat.le_trans hle hv.1, hv.2.1, hv.2.2⟩
-
+    | nil => exact Nat.le_trans hle hv | cons s2 rest' => exact .intro (Nat.le_trans hle hv.1) (.intro hv.2.1 hv.2.2)
 private theorem traceBounded_append {lo mid hi : Nat} {t1 t2 : List ExpansionSite}
     (h1 : TraceBounded lo mid t1) (h2 : TraceBounded mid hi t2) :
     TraceBounded lo hi (t1 ++ t2) := by
-  rcases h1 with ⟨hle1, hv1, hub1⟩
-  rcases h2 with ⟨hle2, hv2, hub2⟩
+  cases h1; rename_i hle1 hT1; cases hT1; rename_i hv1 hub1; cases h2; rename_i hle2 hT1; cases hT1; rename_i hv2 hub2
   refine ⟨Nat.le_trans hle1 hle2, ?_, ?_⟩
-  · induction t1 generalizing lo with
-    | nil => exact validExpansionTrace_mono_lo hle1 hv2
-    | cons s1 rest ih =>
+  . induction t1 generalizing lo with
+    | nil => exact validExpansionTrace_mono_lo hle1 hv2 | cons s1 rest ih =>
       cases rest with
       | nil =>
-        have hs1_lt : s1.mgId < mid := hub1 s1 (List.mem_cons_self ..)
-        cases t2 with
-        | nil => exact hv1
-        | cons s2 rest2 =>
-          have hs2_ge : mid ≤ s2.mgId := by
-            cases rest2 with
-            | nil => exact hv2
-            | cons _ _ => exact hv2.1
+        have hs1_lt : s1.mgId < mid := hub1 s1 (List.mem_cons_self ..); cases t2 with
+        | nil => exact hv1 | cons s2 rest2 =>
+          have hs2_ge : mid <= s2.mgId := by cases rest2 with | nil => exact hv2 | cons _ _ => exact hv2.1
           exact ⟨hv1, Nat.lt_of_lt_of_le hs1_lt hs2_ge,
                  validExpansionTrace_mono_lo (Nat.succ_le_of_lt hs1_lt) hv2⟩
       | cons s2 rest' =>
@@ -1576,13 +1316,9 @@ private theorem traceBounded_append {lo mid hi : Nat} {t1 t2 : List ExpansionSit
         have hub_rest : ∀ s ∈ s2 :: rest', s.mgId < mid :=
           fun s hs => hub1 s (List.mem_cons_of_mem _ hs)
         have hs1_lt_mid : s1.mgId < mid := hub1 s1 (List.mem_cons_self ..)
-        have hrec := ih (Nat.succ_le_of_lt hs1_lt_mid) hrest hub_rest
-        exact ⟨hs1_ge, hs1_lt, hrec⟩
-  · intro s hs
-    rw [List.mem_append] at hs
-    rcases hs with h | h
-    · exact Nat.lt_of_lt_of_le (hub1 s h) hle2
-    · exact hub2 s h
+        have hrec := ih (Nat.succ_le_of_lt hs1_lt_mid) hrest hub_rest; exact .intro hs1_ge (.intro hs1_lt hrec)
+  . intro s hs; rw [List.mem_append] at hs; (rcases hs with h | h); . exact Nat.lt_of_lt_of_le (hub1 s h) hle2
+    . exact hub2 s h
 
 /-- Trace emitter locked to `evalMacroBatch` (`__xam_expand_batch` counter threading `mid → mid + 1`):
     emits one `ExpansionSite` per successfully invoked item and threads `endMid` monotonically. -/
@@ -1621,38 +1357,29 @@ theorem traceOfBatch_valid (waveIdx : Nat) (b : MacroBundle)
   induction items generalizing mid tot w with
   | nil =>
     refine ⟨⟨Nat.le_refl _, trivial, fun _ h => by cases h⟩, ?_⟩
-    intro res nextMid nextTot w' heq
-    simp only [evalMacroBatch, Prod.mk.injEq, BatchOut.ok.injEq] at heq
+    intro res nextMid nextTot w' heq; simp only [evalMacroBatch, Prod.mk.injEq, BatchOut.ok.injEq] at heq
     exact heq.1.2.1
   | cons it rest ih =>
     by_cases hlim : tot ≥ MAX_MACRO_EXPANSIONS
-    · refine ⟨?_, ?_⟩
-      · simp only [traceOfBatch, hlim, ↓reduceIte]
-        exact ⟨Nat.le_refl _, trivial, fun _ h => by cases h⟩
-      · intro res nextMid nextTot w' heq
-        simp [evalMacroBatch, hlim] at heq
-    · simp only [traceOfBatch, evalMacroBatch, hlim, ↓reduceIte]
-      cases hi : invokeMacro b it.mname it.arg mid w with
+    . refine .intro ?_ ?_
+      . simp only [traceOfBatch, hlim, reduceIte]; exact .intro (Nat.le_refl _) (.intro trivial (fun _ h => by cases h))
+      . intro res nextMid nextTot w' heq; simp [evalMacroBatch, hlim] at heq
+    . simp only [traceOfBatch, evalMacroBatch, hlim, reduceIte]; cases hi : invokeMacro b it.mname it.arg mid w with
       | mk out w1 =>
         cases out with
         | err msg =>
           refine ⟨⟨Nat.le_refl _, trivial, fun _ h => by cases h⟩, ?_⟩
           intro _ _ _ _ heq; simp at heq
         | ok ex =>
-          dsimp only
-          have ⟨htr, hend⟩ := ih (mid + 1) (tot + 1) w1
+          dsimp only; cases (ih (mid + 1) (tot + 1) w1); rename_i htr hend
           have hsingle : TraceBounded mid (mid + 1) [{ waveIdx := waveIdx, mgId := mid, prefixes := [] }] :=
             ⟨Nat.le_succ _, Nat.le_refl _, fun s hs => by
               simp only [List.mem_singleton] at hs; subst hs; exact Nat.lt_succ_self _⟩
-          have happ := traceBounded_append hsingle htr
-          refine ⟨by simpa using happ, ?_⟩
-          intro res nextMid nextTot w' heq
-          cases hrec : evalMacroBatch b rest (mid + 1) (tot + 1) w1 with
+          have happ := traceBounded_append hsingle htr; refine .intro (by simpa using happ) ?_
+          intro res nextMid nextTot w' heq; cases hrec : evalMacroBatch b rest (mid + 1) (tot + 1) w1 with
           | mk bo w2 =>
-            rw [hrec] at heq
-            cases bo with
-            | err msg => simp at heq
-            | ok rRest mid' tot' =>
+            rw [hrec] at heq; cases bo with
+            | err msg => simp at heq | ok rRest mid' tot' =>
               simp only [Prod.mk.injEq, BatchOut.ok.injEq] at heq
               rcases heq with ⟨⟨_, rfl, _⟩, _⟩
               exact hend rRest mid' tot' w2 hrec
@@ -1678,20 +1405,14 @@ theorem traceOfWaves_valid_and_hygienic (src : List SExp) (b : MacroBundle)
       TraceBounded mid (traceOfWaves wIdx b ws mid w).2 (traceOfWaves wIdx b ws mid w).1 := by
     intro wIdx ws
     induction ws generalizing wIdx with
-    | nil =>
-      intro mid
-      exact ⟨Nat.le_refl _, trivial, fun _ h => by cases h⟩
+    | nil => intro mid; exact .intro (Nat.le_refl _) (.intro trivial (fun _ h => by cases h))
     | cons items more ih =>
-      intro mid
-      simp only [traceOfWaves]
-      have h1 := (traceOfBatch_valid wIdx b items mid 0 w).1
-      have h2 := ih (wIdx + 1) (traceOfBatch wIdx b items mid 0 w).2
-      exact traceBounded_append h1 h2
+      intro mid; simp only [traceOfWaves]; have h1 := (traceOfBatch_valid wIdx b items mid 0 w).1
+      have h2 := ih (wIdx + 1) (traceOfBatch wIdx b items mid 0 w).2; exact traceBounded_append h1 h2
   have hv : ValidExpansionTrace (initialGensymId src)
       (traceOfWaves 0 b waves (initialGensymId src) w).1 :=
     (hwaves 0 waves (initialGensymId src)).2.1
-  have hhyg := expansion_trace_alpha_hygiene src _ hv
-  exact ⟨hv, hhyg.1, hhyg.2⟩
+  have hhyg := expansion_trace_alpha_hygiene src _ hv; exact .intro hv (.intro hhyg.1 hhyg.2)
 
 /-! --- MEDIUM-1: Universal `rwGs` Theorems & Exact CPS Machine Equivalence --- -/
 
@@ -1704,7 +1425,6 @@ def gsPrefixChars : List Char → Option (List Char)
     match cs.reverse with
     | '#' :: r => some r.reverse
     | _        => none
-
 def gsPrefix (s : String) : Option String :=
   match gsPrefixChars s.toList with
   | some cs => some (String.ofList cs)
@@ -1768,9 +1488,7 @@ theorem rwGs_quote_invariant (h : String) (tl : SExp)
     (hh : strEqCI h "quote" = true ∨ strEqCI h "__xa_vec_lit" = true) :
     rwGs false 0 (.cons (.sym h) tl) = .cons (.sym h) tl := by
   have hor : (strEqCI h "quote" || strEqCI h "__xa_vec_lit") = true := by
-    rcases hh with h1 | h2
-    · rw [h1]; rfl
-    · rw [h2]; simp
+    (rcases hh with h1 | h2); (. rw [h1]; rfl); . rw [h2]; simp
   cases tl with
   | cons arg rest =>
     cases rest with
@@ -1791,15 +1509,11 @@ theorem rwGs_nested_qq_preserves_sym (depth : Nat) (s : String) :
     rwGs true (depth + 1) (.sym s) = .sym s ∧
     rwGs true depth (SExp.ofList [.sym "quasiquote", .sym s]) =
       SExp.ofList [.sym "quasiquote", .sym s] := by
-  constructor
-  · simp [rwGs]
-  · simp only [SExp.ofList]
-    unfold rwGs
-    have hnu : (strEqCI "quasiquote" "unquote" || strEqCI "quasiquote" "unquote-splicing") = false := by
-      decide
-    have hqq : strEqCI "quasiquote" "quasiquote" = true := by decide
-    simp only [↓reduceIte, hnu, Bool.false_eq_true, hqq]
-    simp [rwGs, SExp.ofList]
+  constructor; . simp [rwGs]
+  . simp only [SExp.ofList]; unfold rwGs
+    have hnu : (strEqCI "quasiquote" "unquote" || strEqCI "quasiquote" "unquote-splicing") = false := by decide +kernel
+    have hqq : strEqCI "quasiquote" "quasiquote" = true := by decide +kernel
+    simp only [reduceIte, hnu, Bool.false_eq_true, hqq]; simp [rwGs, SExp.ofList]
 
 /-- Universal Depth-0 Auto-Gensym Rewriting & Intra-Step Binding Consistency (MEDIUM-1):
     For EVERY symbol `s` with `gsPrefix s = some pfx`, `rwGs true 0 (.sym s)` produces
@@ -1813,10 +1527,7 @@ theorem rwGs_depth0_rewrites_gs_and_consistent (s pfx : String) (hp : gsPrefix s
   have h1 : rwGs true 0 (.sym s) =
       SExp.ofList [.sym "unquote", SExp.ofList [.sym "__xam_mg", .sym "__xam_mid", .str pfx]] := by
     simp [rwGs, hp]
-  refine ⟨h1, ?_⟩
-  unfold rwGs
-  simp only [↓reduceIte]
-  rw [h1]
+  refine .intro h1 ?_; unfold rwGs; simp only [reduceIte]; rw [h1]
 
 /-- Vector-literal alignment with `xa-norm-vec-lits` (MEDIUM-1):
     Outside `quasiquote`, `.vec xs` is preserved verbatim (like `(__xa_vec_lit ...)`);
@@ -1842,17 +1553,14 @@ inductive GsFrame where
 inductive GsState where
   | eval (expr : SExp) (qqmode : Bool) (depth : Nat) (kstk : List GsFrame)
   | cont (val : SExp) (kstk : List GsFrame)
-
 def GsFrame.workSize : GsFrame → Nat
   | .evalTl tl _ _    => 4 * tl.cpsSize + 3
   | .mkCons _         => 1
   | .mkUnary _        => 1
   | .evalVec _ todo _ => 4 * SExp.listCpsSize todo + 1
-
 def sumGsWork : List GsFrame → Nat
   | []      => 0
   | f :: fs => f.workSize + sumGsWork fs
-
 def GsState.measure : GsState → Nat
   | .eval e _ _ k => 4 * e.cpsSize + 1 + sumGsWork k
   | .cont _ k     => sumGsWork k
@@ -1925,10 +1633,8 @@ decreasing_by
 /-- CPS entry points matching `xa-umac-rw-gs-eval` and `xa-umac-rw-gs-cont`. -/
 def rwGsEval (expr : SExp) (qqmode : Bool) (depth : Nat) (kstk : List GsFrame) : SExp :=
   rwGsMachine (.eval expr qqmode depth kstk)
-
 def rwGsCont (val : SExp) (kstk : List GsFrame) : SExp :=
   rwGsMachine (.cont val kstk)
-
 private def applyGsCont : List GsFrame → SExp → SExp
   | [], val => val
   | .evalTl tl qq depth :: rem, val => applyGsCont rem (.cons val (rwGs qq depth tl))
@@ -1936,7 +1642,6 @@ private def applyGsCont : List GsFrame → SExp → SExp
   | .mkUnary tag :: rem, val        => applyGsCont rem (SExp.ofList [tag, val])
   | .evalVec done todo depth :: rem, val =>
       applyGsCont rem (.vec (done.reverse ++ val :: rwGsList depth todo))
-
 private theorem rwGsMachine_spec (st : GsState) :
     rwGsMachine st =
       match st with
@@ -1947,98 +1652,64 @@ private theorem rwGsMachine_spec (st : GsState) :
     cases st with
     | cont val kstk =>
       cases kstk with
-      | nil =>
-        unfold rwGsMachine
-        rfl
-      | cons fr rem =>
+      | nil => unfold rwGsMachine; rfl | cons fr rem =>
         cases fr with
         | evalTl tl qq depth =>
           unfold rwGsMachine
-          have hlt : (GsState.eval tl qq depth (.mkCons val :: rem)).measure < m := by
-            rw [← hm]; simp only [GsState.measure, sumGsWork, GsFrame.workSize]; omega
-          rw [ih _ hlt _ rfl]
-          rfl
+          (rw [ih _ (by rw [<- hm]; simp only [GsState.measure, sumGsWork, GsFrame.workSize]; omega) _ rfl]); rfl
         | mkCons hdVal =>
           unfold rwGsMachine
-          have hlt : (GsState.cont (.cons hdVal val) rem).measure < m := by
-            rw [← hm]; simp only [GsState.measure, sumGsWork, GsFrame.workSize]; omega
-          rw [ih _ hlt _ rfl]
-          rfl
+          (rw [ih _ (by rw [<- hm]; simp only [GsState.measure, sumGsWork, GsFrame.workSize]; omega) _ rfl]); rfl
         | mkUnary tag =>
           unfold rwGsMachine
-          have hlt : (GsState.cont (SExp.ofList [tag, val]) rem).measure < m := by
-            rw [← hm]; simp only [GsState.measure, sumGsWork, GsFrame.workSize]; omega
-          rw [ih _ hlt _ rfl]
-          rfl
+          (rw [ih _ (by rw [<- hm]; simp only [GsState.measure, sumGsWork, GsFrame.workSize]; omega) _ rfl]); rfl
         | evalVec done todo depth =>
           cases todo with
           | nil =>
             unfold rwGsMachine
-            have hlt : (GsState.cont (.vec (done.reverse ++ [val])) rem).measure < m := by
-              rw [← hm]; simp only [GsState.measure, sumGsWork, GsFrame.workSize]; omega
-            rw [ih _ hlt _ rfl]
-            rfl
+            (rw [ih _ (by rw [<- hm]; simp only [GsState.measure, sumGsWork, GsFrame.workSize]; omega) _ rfl]); rfl
           | cons x xr =>
             unfold rwGsMachine
-            have hlt : (GsState.eval x true depth (.evalVec (val :: done) xr depth :: rem)).measure < m := by
-              rw [← hm]; simp only [GsState.measure, sumGsWork, GsFrame.workSize, SExp.listCpsSize]; omega
-            rw [ih _ hlt _ rfl]
+            rw [ih _ (by rw [<- hm]; simp only [GsState.measure, sumGsWork, GsFrame.workSize, SExp.listCpsSize]; omega)
+              _ rfl]
             simp [applyGsCont, rwGsList, List.append_assoc]
     | eval expr qqmode depth kstk =>
       cases expr with
       | nil | bool _ | int _ | str _ =>
-        unfold rwGsMachine
-        rw [ih _ (by rw [← hm]; simp only [GsState.measure, SExp.cpsSize]; omega) _ rfl]
-        rfl
+        unfold rwGsMachine; (rw [ih _ (by rw [<- hm]; simp only [GsState.measure, SExp.cpsSize]; omega) _ rfl]); rfl
       | sym s =>
-        unfold rwGsMachine
-        have hlt1 : (GsState.cont (.sym s) kstk).measure < m := by
+        unfold rwGsMachine; have hlt1 : (GsState.cont (.sym s) kstk).measure < m := by
           rw [← hm]; simp only [GsState.measure, SExp.cpsSize]; omega
         cases hq : (qqmode && depth == 0) with
         | false =>
-          simp only [Bool.false_eq_true, ↓reduceIte]
-          rw [ih _ hlt1 _ rfl]
+          simp only [Bool.false_eq_true, reduceIte]; rw [ih _ hlt1 _ rfl]
           conv => rhs; unfold rwGs
           simp only [hq, Bool.false_eq_true, ↓reduceIte]
         | true =>
-          simp only [↓reduceIte]
-          cases hp : gsPrefix s with
+          simp only [reduceIte]; cases hp : gsPrefix s with
           | none =>
-            dsimp only
-            rw [ih _ hlt1 _ rfl]
+            dsimp only; rw [ih _ hlt1 _ rfl]
             conv => rhs; unfold rwGs
             simp only [hq, ↓reduceIte, hp]
           | some pfx =>
-            dsimp only
-            have hlt2 : (GsState.cont (SExp.ofList [.sym "unquote", SExp.ofList [.sym "__xam_mg", .sym "__xam_mid", .str pfx]]) kstk).measure < m := by
-              rw [← hm]; simp only [GsState.measure, SExp.cpsSize]; omega
-            rw [ih _ hlt2 _ rfl]
+            dsimp only; rw [ih _ (by rw [<- hm]; simp only [GsState.measure, SExp.cpsSize]; omega) _ rfl]
             conv => rhs; unfold rwGs
             simp only [hq, ↓reduceIte, hp]
       | vec xs =>
-        unfold rwGsMachine
-        cases qqmode with
+        unfold rwGsMachine; cases qqmode with
         | false =>
           simp only [Bool.false_eq_true, ↓reduceIte]
-          have hlt : (GsState.cont (.vec xs) kstk).measure < m := by
-            rw [← hm]; simp only [GsState.measure, SExp.cpsSize]; omega
-          rw [ih _ hlt _ rfl]
+          rw [ih _ (by rw [<- hm]; simp only [GsState.measure, SExp.cpsSize]; omega) _ rfl]
           simp only [rwGs, Bool.false_eq_true, ↓reduceIte]
         | true =>
-          simp only [↓reduceIte]
-          cases xs with
+          simp only [reduceIte]; cases xs with
           | nil =>
-            dsimp only
-            have hlt : (GsState.cont (.vec []) kstk).measure < m := by
-              rw [← hm]; simp only [GsState.measure, SExp.cpsSize]; omega
-            rw [ih _ hlt _ rfl]
+            dsimp only; rw [ih _ (by rw [<- hm]; simp only [GsState.measure, SExp.cpsSize]; omega) _ rfl]
             simp only [rwGs, ↓reduceIte, rwGsList]
           | cons x xr =>
-            dsimp only
-            have hlt : (GsState.eval x true depth (.evalVec [] xr depth :: kstk)).measure < m := by
+            dsimp only; have hlt : (GsState.eval x true depth (.evalVec [] xr depth :: kstk)).measure < m := by
               rw [← hm]; simp only [GsState.measure, sumGsWork, GsFrame.workSize, SExp.cpsSize, SExp.listCpsSize]; omega
-            rw [ih _ hlt _ rfl]
-            simp only [applyGsCont, List.reverse_nil, List.nil_append, rwGs, ↓reduceIte, rwGsList]
+            rw [ih _ hlt _ rfl]; simp only [applyGsCont, List.reverse_nil, List.nil_append, rwGs, reduceIte, rwGsList]
       | cons hd tl =>
         cases hd with
         | sym h =>
@@ -2046,43 +1717,35 @@ private theorem rwGsMachine_spec (st : GsState) :
           | cons arg rest =>
             cases rest with
             | nil =>
-              unfold rwGsMachine
-              cases qqmode with
+              unfold rwGsMachine; cases qqmode with
               | true =>
-                simp only [↓reduceIte]
-                cases hu : (strEqCI h "unquote" || strEqCI h "unquote-splicing") with
+                simp only [reduceIte]; cases hu : (strEqCI h "unquote" || strEqCI h "unquote-splicing") with
                 | true =>
-                  simp only [↓reduceIte]
-                  cases hd0 : (depth == 0) with
+                  simp only [reduceIte]; cases hd0 : (depth == 0) with
                   | true =>
                     simp only [↓reduceIte]
-                    have hlt : (GsState.eval arg false 0 (.mkUnary (.sym h) :: kstk)).measure < m := by
-                      rw [← hm]; simp only [GsState.measure, sumGsWork, GsFrame.workSize, SExp.cpsSize]; omega
-                    rw [ih _ hlt _ rfl]
+                    rw [ih _ (by
+                      rw [<- hm]; simp only [GsState.measure, sumGsWork, GsFrame.workSize, SExp.cpsSize]; omega) _ rfl]
                     conv => rhs; unfold rwGs
                     simp only [↓reduceIte, hu, hd0, applyGsCont]
                   | false =>
                     simp only [Bool.false_eq_true, ↓reduceIte]
-                    have hlt : (GsState.eval arg true (depth - 1) (.mkUnary (.sym h) :: kstk)).measure < m := by
-                      rw [← hm]; simp only [GsState.measure, sumGsWork, GsFrame.workSize, SExp.cpsSize]; omega
-                    rw [ih _ hlt _ rfl]
+                    rw [ih _ (by
+                      rw [<- hm]; simp only [GsState.measure, sumGsWork, GsFrame.workSize, SExp.cpsSize]; omega) _ rfl]
                     conv => rhs; unfold rwGs
                     simp only [↓reduceIte, hu, hd0, Bool.false_eq_true, applyGsCont]
                 | false =>
-                  simp only [Bool.false_eq_true, ↓reduceIte]
-                  cases hqq : strEqCI h "quasiquote" with
+                  simp only [Bool.false_eq_true, reduceIte]; cases hqq : strEqCI h "quasiquote" with
                   | true =>
                     simp only [↓reduceIte]
-                    have hlt : (GsState.eval arg true (depth + 1) (.mkUnary (.sym h) :: kstk)).measure < m := by
-                      rw [← hm]; simp only [GsState.measure, sumGsWork, GsFrame.workSize, SExp.cpsSize]; omega
-                    rw [ih _ hlt _ rfl]
+                    rw [ih _ (by
+                      rw [<- hm]; simp only [GsState.measure, sumGsWork, GsFrame.workSize, SExp.cpsSize]; omega) _ rfl]
                     conv => rhs; unfold rwGs
                     simp only [↓reduceIte, hu, hqq, Bool.false_eq_true, applyGsCont]
                   | false =>
                     simp only [Bool.false_eq_true, ↓reduceIte]
-                    have hlt : (GsState.eval (.sym h) true depth (.evalTl (.cons arg .nil) true depth :: kstk)).measure < m := by
-                      rw [← hm]; simp only [GsState.measure, sumGsWork, GsFrame.workSize, SExp.cpsSize]; omega
-                    rw [ih _ hlt _ rfl]
+                    rw [ih _ (by
+                      rw [<- hm]; simp only [GsState.measure, sumGsWork, GsFrame.workSize, SExp.cpsSize]; omega) _ rfl]
                     conv => rhs; unfold rwGs
                     simp only [↓reduceIte, hu, hqq, Bool.false_eq_true, applyGsCont]
               | false =>
@@ -2090,31 +1753,25 @@ private theorem rwGsMachine_spec (st : GsState) :
                 cases hqt : (strEqCI h "quote" || strEqCI h "__xa_vec_lit") with
                 | true =>
                   simp only [↓reduceIte]
-                  have hlt : (GsState.cont (.cons (.sym h) (.cons arg .nil)) kstk).measure < m := by
-                    rw [← hm]; simp only [GsState.measure, SExp.cpsSize]; omega
-                  rw [ih _ hlt _ rfl]
+                  rw [ih _ (by rw [<- hm]; simp only [GsState.measure, SExp.cpsSize]; omega) _ rfl]
                   conv => rhs; unfold rwGs
                   simp only [Bool.false_eq_true, ↓reduceIte, hqt]
                 | false =>
-                  simp only [Bool.false_eq_true, ↓reduceIte]
-                  cases hqq : strEqCI h "quasiquote" with
+                  simp only [Bool.false_eq_true, reduceIte]; cases hqq : strEqCI h "quasiquote" with
                   | true =>
                     simp only [↓reduceIte]
-                    have hlt : (GsState.eval arg true 0 (.mkUnary (.sym h) :: kstk)).measure < m := by
-                      rw [← hm]; simp only [GsState.measure, sumGsWork, GsFrame.workSize, SExp.cpsSize]; omega
-                    rw [ih _ hlt _ rfl]
+                    rw [ih _ (by
+                      rw [<- hm]; simp only [GsState.measure, sumGsWork, GsFrame.workSize, SExp.cpsSize]; omega) _ rfl]
                     conv => rhs; unfold rwGs
                     simp only [Bool.false_eq_true, ↓reduceIte, hqt, hqq, applyGsCont]
                   | false =>
                     simp only [Bool.false_eq_true, ↓reduceIte]
-                    have hlt : (GsState.eval (.sym h) false 0 (.evalTl (.cons arg .nil) false 0 :: kstk)).measure < m := by
-                      rw [← hm]; simp only [GsState.measure, sumGsWork, GsFrame.workSize, SExp.cpsSize]; omega
-                    rw [ih _ hlt _ rfl]
+                    rw [ih _ (by
+                      rw [<- hm]; simp only [GsState.measure, sumGsWork, GsFrame.workSize, SExp.cpsSize]; omega) _ rfl]
                     conv => rhs; unfold rwGs
                     simp only [Bool.false_eq_true, ↓reduceIte, hqt, hqq, applyGsCont]
             | bool _ | int _ | str _ | sym _ | cons _ _ | vec _ =>
-              unfold rwGsMachine
-              cases qqmode with
+              unfold rwGsMachine; cases qqmode with
               | true =>
                 simp only [↓reduceIte]
                 rw [ih _ (by rw [← hm]; simp only [GsState.measure, sumGsWork, GsFrame.workSize, SExp.cpsSize]; omega) _ rfl]
@@ -2134,8 +1791,7 @@ private theorem rwGsMachine_spec (st : GsState) :
                   conv => rhs; unfold rwGs
                   simp only [Bool.false_eq_true, ↓reduceIte, hqt, applyGsCont]
           | nil | bool _ | int _ | str _ | sym _ | vec _ =>
-            unfold rwGsMachine
-            cases qqmode with
+            unfold rwGsMachine; cases qqmode with
             | true =>
               simp only [↓reduceIte]
               rw [ih _ (by rw [← hm]; simp only [GsState.measure, sumGsWork, GsFrame.workSize, SExp.cpsSize]; omega) _ rfl]
@@ -2203,43 +1859,30 @@ theorem rwGsEval_eq_rwGs (expr : SExp) (qqmode : Bool) (depth : Nat) :
     `"__xa_"`, so the explicit `"__xam_"` check is essential. -/
 theorem xam_not_subsumed_by_xa :
     isXaInternalSym "__xam_call" = false ∧ isXamHarnessSym "__xam_call" = true := by
-  decide
+  decide +kernel
 
 /-- Any symbol matching `__xa_mod_top` (any casing) is forbidden and is NOT `__xa_vec_lit`. -/
 theorem modTop_is_forbidden_and_not_vecLit (s : String) (h : isModTopSym s = true) :
     isForbiddenInternalSym s = true ∧ isVecLitSym s = false := by
-  have heq : lowerChars s.toList = lowerChars "__xa_mod_top".toList := beq_iff_eq.mp h
-  constructor
-  · unfold isForbiddenInternalSym isXaInternalSym strStartsWithCI
-    rw [heq]
-    have h1 : listPrefix "__xa_".toList (lowerChars "__xa_mod_top".toList) = true := by decide
-    rw [h1]
-    rfl
-  · unfold isVecLitSym strEqCI
-    rw [heq]
-    decide
+  have heq : lowerChars s.toList = lowerChars "__xa_mod_top".toList := beq_iff_eq.mp h; constructor
+  . unfold isForbiddenInternalSym isXaInternalSym strStartsWithCI; rw [heq]
+    (have h1 : listPrefix "__xa_".toList (lowerChars "__xa_mod_top".toList) = true := by decide +kernel); rw [h1]; rfl
+  . unfold isVecLitSym strEqCI; rw [heq]; decide +kernel
 
 /-- Any symbol matching `__xam_*` (any casing) is forbidden and is NOT `__xa_vec_lit`. -/
 theorem xamHarness_is_forbidden_and_not_vecLit (s : String) (h : isXamHarnessSym s = true) :
     isForbiddenInternalSym s = true ∧ isVecLitSym s = false := by
-  constructor
-  · unfold isForbiddenInternalSym
-    rw [h]
-    simp
-  · cases hv : isVecLitSym s with
-    | false => rfl
-    | true =>
+  constructor; . unfold isForbiddenInternalSym; rw [h]; simp
+  . cases hv : isVecLitSym s with
+    | false => rfl | true =>
       have heq : lowerChars s.toList = lowerChars "__xa_vec_lit".toList := beq_iff_eq.mp hv
-      unfold isXamHarnessSym strStartsWithCI at h
-      rw [heq] at h
-      exact absurd h (by decide)
+      unfold isXamHarnessSym strStartsWithCI at h; rw [heq] at h; exact absurd h (by decide +kernel)
 
 /-- Every auto-gensymmed symbol `__mg_<k>_<pfx>` is strictly SAFE under `__xam_chk_out`:
     it starts with neither `__xa_` nor `__xam_`. -/
 theorem gensym_not_forbidden_internal (k : Nat) (pfx : String) :
     isForbiddenInternalSym (mkGensymName k pfx) = false := by
-  unfold isForbiddenInternalSym isXaInternalSym isXamHarnessSym strStartsWithCI
-  rw [lowerChars_mkGensymName]
+  unfold isForbiddenInternalSym isXaInternalSym isXamHarnessSym strStartsWithCI; rw [lowerChars_mkGensymName]
   simp [listPrefix]
 
 -- Structural recursive output validator mirroring `__xam_chk_out_l` (`src/xa_comp_mod.aln:4419-4420`,
@@ -2287,12 +1930,8 @@ decreasing_by
     returns `some ex` iff `__xam_chk_out_l (list ex)` succeeds, else `none` (error). -/
 def chkOutExec (ex : SExp) : Option SExp :=
   if chkOutWorklist [ex] then some ex else none
-
-private theorem chkOutList_append (xs ys : List SExp) :
-    chkOutList (xs ++ ys) = (chkOutList xs && chkOutList ys) := by
-  induction xs with
-  | nil => simp [chkOutList]
-  | cons x xs ih => simp [chkOutList, ih, Bool.and_assoc]
+private theorem chkOutList_append (xs ys : List SExp) : chkOutList (xs ++ ys) = (chkOutList xs && chkOutList ys) := by
+  induction xs with | nil => simp [chkOutList] | cons x xs ih => simp [chkOutList, ih, Bool.and_assoc]
 
 /-- Exact equivalence between Alien's stack-based `__xam_chk_out_l` worklist machine
     and the structural recursive specification `chkOut`. -/
@@ -2301,72 +1940,50 @@ theorem chkOutWorklist_eq_chkOutList (stk : List SExp) :
   induction hsz : SExp.listSize stk using Nat.strongRecOn generalizing stk with
   | ind n ih =>
     cases stk with
-    | nil => simp [chkOutWorklist, chkOutList]
-    | cons x rem =>
+    | nil => simp [chkOutWorklist, chkOutList] | cons x rem =>
       cases x with
       | nil | bool _ | int _ | str _ =>
-        unfold chkOutWorklist
-        dsimp only
+        unfold chkOutWorklist; dsimp only
         have hlt : SExp.listSize rem < n := by rw [← hsz]; simp only [SExp.listSize, SExp.size]; omega
-        rw [ih _ hlt rem rfl]
-        simp [chkOutList, chkOut]
+        rw [ih _ hlt rem rfl]; simp [chkOutList, chkOut]
       | sym s =>
-        unfold chkOutWorklist
-        dsimp only
+        unfold chkOutWorklist; dsimp only
         have hlt : SExp.listSize rem < n := by rw [← hsz]; simp only [SExp.listSize, SExp.size]; omega
         cases hf : isForbiddenInternalSym s with
         | true =>
           simp only [↓reduceIte]
           conv => rhs; unfold chkOutList chkOut
-          rw [hf]
-          rfl
+          rw [hf]; rfl
         | false =>
-          simp only [Bool.false_eq_true, ↓reduceIte]
-          rw [ih _ hlt rem rfl]
+          simp only [Bool.false_eq_true, reduceIte]; rw [ih _ hlt rem rfl]
           conv => rhs; unfold chkOutList chkOut
-          rw [hf]
-          rfl
+          rw [hf]; rfl
       | cons hd tl =>
         have hlt_both : SExp.listSize (hd :: tl :: rem) < n := by
           rw [← hsz]; simp only [SExp.listSize, SExp.size]; omega
-        unfold chkOutWorklist
-        cases hd with
+        unfold chkOutWorklist; cases hd with
         | sym s =>
-          dsimp only
-          cases hv : isVecLitSym s with
+          dsimp only; cases hv : isVecLitSym s with
           | true =>
             simp only [↓reduceIte]
-            have hlt : SExp.listSize (tl :: rem) < n := by
-              rw [← hsz]; simp only [SExp.listSize, SExp.size]; omega
+            have hlt : SExp.listSize (tl :: rem) < n := by rw [<- hsz]; simp only [SExp.listSize, SExp.size]; omega
             rw [ih _ hlt (tl :: rem) rfl]
             conv => rhs; unfold chkOutList chkOut
-            dsimp only
-            rw [hv]
-            rfl
+            dsimp only; rw [hv]; rfl
           | false =>
-            simp only [Bool.false_eq_true, ↓reduceIte]
-            rw [ih _ hlt_both (.sym s :: tl :: rem) rfl]
+            simp only [Bool.false_eq_true, reduceIte]; rw [ih _ hlt_both (.sym s :: tl :: rem) rfl]
             conv => lhs; unfold chkOutList chkOut; dsimp only; unfold chkOutList
             conv => rhs; unfold chkOutList chkOut
-            dsimp only
-            rw [hv]
-            simp only [Bool.false_eq_true, ↓reduceIte, Bool.and_assoc]
+            dsimp only; rw [hv]; simp only [Bool.false_eq_true, reduceIte, Bool.and_assoc]
         | nil | bool _ | int _ | str _ | cons _ _ | vec _ =>
-          dsimp only
-          rw [ih _ hlt_both _ rfl]
-          simp [chkOutList, chkOut, Bool.and_assoc]
+          dsimp only; rw [ih _ hlt_both _ rfl]; simp [chkOutList, chkOut, Bool.and_assoc]
       | vec xs =>
-        unfold chkOutWorklist
-        dsimp only
-        have hlt : SExp.listSize (xs ++ rem) < n := by
+        unfold chkOutWorklist; dsimp only; have hlt : SExp.listSize (xs ++ rem) < n := by
           rw [← hsz]; simp only [SExp.listSize, SExp.size, SExp.listSize_append]; omega
-        rw [ih _ hlt (xs ++ rem) rfl, chkOutList_append]
-        simp [chkOutList, chkOut]
-
+        rw [ih _ hlt (xs ++ rem) rfl, chkOutList_append]; simp [chkOutList, chkOut]
 theorem chkOutWorklist_single_eq (e : SExp) :
     chkOutWorklist [e] = chkOut e := by
-  rw [chkOutWorklist_eq_chkOutList]
-  simp [chkOutList]
+  rw [chkOutWorklist_eq_chkOutList]; simp [chkOutList]
 
 /-- Cons-cell position-aware symbol occurrence relation inside an `SExp` tree:
     `SymPosOcc s e inConsCar` holds iff symbol `s` occurs in `e`, with `inConsCar = true`
@@ -2386,19 +2003,13 @@ inductive SymPosOcc (s : String) : SExp → Bool → Prop where
       SymPosOcc s tl b → SymPosOcc s (.cons hd tl) b
   | vecElem {x : SExp} {xs : List SExp} {b : Bool} :
       x ∈ xs → SymPosOcc s x b → SymPosOcc s (.vec xs) b
-
 private theorem chkOutList_mem {x : SExp} {xs : List SExp}
     (hok : chkOutList xs = true) (hmem : x ∈ xs) :
     chkOut x = true := by
   induction xs with
-  | nil => cases hmem
-  | cons y ys ih =>
-    simp only [chkOutList, Bool.and_eq_true] at hok
-    simp only [List.mem_cons] at hmem
-    rcases hmem with rfl | htail
-    · exact hok.1
-    · exact ih hok.2 htail
-
+  | nil => cases hmem | cons y ys ih =>
+    simp only [chkOutList, Bool.and_eq_true] at hok; simp only [List.mem_cons] at hmem; rcases hmem with rfl | htail
+    (. exact hok.1); . exact ih hok.2 htail
 private theorem chkOut_confinement_aux {s : String} {e : SExp} {inConsCar : Bool}
     (hocc : SymPosOcc s e inConsCar) (hchk : chkOut e = true) :
     isModTopSym s = false ∧
@@ -2406,81 +2017,50 @@ private theorem chkOut_confinement_aux {s : String} {e : SExp} {inConsCar : Bool
     (isXaInternalSym s = true → inConsCar = true ∧ isVecLitSym s = true) := by
   induction hocc with
   | root =>
-    unfold chkOut at hchk
-    simp only [Bool.not_eq_true'] at hchk
-    have hxa : isXaInternalSym s = false := by
-      unfold isForbiddenInternalSym at hchk
-      exact (Bool.or_eq_false_iff.mp hchk).1
+    unfold chkOut at hchk; simp only [Bool.not_eq_true'] at hchk; have hxa : isXaInternalSym s = false := by
+      unfold isForbiddenInternalSym at hchk; exact (Bool.or_eq_false_iff.mp hchk).1
     have hxam : isXamHarnessSym s = false := by
-      unfold isForbiddenInternalSym at hchk
-      exact (Bool.or_eq_false_iff.mp hchk).2
+      unfold isForbiddenInternalSym at hchk; exact (Bool.or_eq_false_iff.mp hchk).2
     have hmt : isModTopSym s = false := by
       cases hm : isModTopSym s with
-      | false => rfl
-      | true =>
-        have hf := (modTop_is_forbidden_and_not_vecLit s hm).1
-        rw [hchk] at hf; cases hf
+      | false => rfl | true => have hf := (modTop_is_forbidden_and_not_vecLit s hm).1; rw [hchk] at hf; cases hf
     exact ⟨hmt, hxam, fun h => by rw [hxa] at h; cases h⟩
   | consHeadSym tl =>
-    unfold chkOut at hchk
-    dsimp only at hchk
-    cases hv : isVecLitSym s with
+    unfold chkOut at hchk; dsimp only at hchk; cases hv : isVecLitSym s with
     | true =>
       have hmt : isModTopSym s = false := by
         cases hm : isModTopSym s with
-        | false => rfl
-        | true =>
-          have hnv := (modTop_is_forbidden_and_not_vecLit s hm).2
-          rw [hv] at hnv; cases hnv
+        | false => rfl | true => have hnv := (modTop_is_forbidden_and_not_vecLit s hm).2; rw [hv] at hnv; cases hnv
       have hxam : isXamHarnessSym s = false := by
         cases hx : isXamHarnessSym s with
-        | false => rfl
-        | true =>
-          have hnv := (xamHarness_is_forbidden_and_not_vecLit s hx).2
-          rw [hv] at hnv; cases hnv
+        | false => rfl | true => have hnv := (xamHarness_is_forbidden_and_not_vecLit s hx).2; rw [hv] at hnv; cases hnv
       exact ⟨hmt, hxam, fun _ => ⟨rfl, rfl⟩⟩
     | false =>
-      rw [hv] at hchk
-      simp only [Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true, Bool.not_eq_true'] at hchk
-      have hnf := hchk.1
-      have hxa : isXaInternalSym s = false := by
-        unfold isForbiddenInternalSym at hnf
-        exact (Bool.or_eq_false_iff.mp hnf).1
+      rw [hv] at hchk; simp only [Bool.false_eq_true, reduceIte, Bool.and_eq_true, Bool.not_eq_true'] at hchk
+      have hnf := hchk.1; have hxa : isXaInternalSym s = false := by
+        unfold isForbiddenInternalSym at hnf; exact (Bool.or_eq_false_iff.mp hnf).1
       have hxam : isXamHarnessSym s = false := by
-        unfold isForbiddenInternalSym at hnf
-        exact (Bool.or_eq_false_iff.mp hnf).2
+        unfold isForbiddenInternalSym at hnf; exact (Bool.or_eq_false_iff.mp hnf).2
       have hmt : isModTopSym s = false := by
         cases hm : isModTopSym s with
-        | false => rfl
-        | true =>
-          have hf := (modTop_is_forbidden_and_not_vecLit s hm).1
-          rw [hnf] at hf; cases hf
+        | false => rfl | true => have hf := (modTop_is_forbidden_and_not_vecLit s hm).1; rw [hnf] at hf; cases hf
       exact ⟨hmt, hxam, fun h => by rw [hxa] at h; cases h⟩
   | @consHdDeep hd tl b hnotSym hsub ih =>
     have hhd_ok : chkOut hd = true := by
       cases hd with
-      | sym t => exact absurd rfl (hnotSym t)
-      | nil | bool _ | int _ | str _ => rfl
-      | cons _ _ | vec _ =>
-        unfold chkOut at hchk
-        exact (Bool.and_eq_true _ _ |>.mp hchk).1
+      | sym t => exact absurd rfl (hnotSym t) | nil | bool _ | int _ | str _ => rfl
+      | cons _ _ | vec _ => unfold chkOut at hchk; exact (Bool.and_eq_true _ _ |>.mp hchk).1
     exact ih hhd_ok
   | @consTl hd tl b hsub ih =>
     have htl_ok : chkOut tl = true := by
       cases hd with
       | sym t =>
-        unfold chkOut at hchk
-        dsimp only at hchk
-        split at hchk
-        · exact hchk
-        · exact (Bool.and_eq_true _ _ |>.mp hchk).2
+        unfold chkOut at hchk; dsimp only at hchk; split at hchk; . exact hchk
+        . exact (Bool.and_eq_true _ _ |>.mp hchk).2
       | nil | bool _ | int _ | str _ | cons _ _ | vec _ =>
-        unfold chkOut at hchk
-        exact (Bool.and_eq_true _ _ |>.mp hchk).2
+        unfold chkOut at hchk; exact (Bool.and_eq_true _ _ |>.mp hchk).2
     exact ih htl_ok
-  | @vecElem x xs b hmem hsub ih =>
-    unfold chkOut at hchk
-    exact ih (chkOutList_mem hchk hmem)
+  | @vecElem x xs b hmem hsub ih => unfold chkOut at hchk; exact ih (chkOutList_mem hchk hmem)
 
 /-- Layer-1 Internal-Symbol Confinement Soundness (`__xam_chk_out`):
     Whenever `chkOutExec e = some e'`, we have `e' = e` AND for EVERY symbol `s` occurring
@@ -2495,13 +2075,9 @@ theorem chkOutExec_confinement_sound (e e' : SExp) (hres : chkOutExec e = some e
       isModTopSym s = false ∧
       isXamHarnessSym s = false ∧
       (isXaInternalSym s = true → inConsCar = true ∧ isVecLitSym s = true) := by
-  unfold chkOutExec at hres
-  rw [chkOutWorklist_single_eq] at hres
-  cases hchk : chkOut e with
-  | false => rw [hchk] at hres; cases hres
-  | true =>
-    rw [hchk] at hres
-    simp only [↓reduceIte, Option.some.injEq] at hres
+  unfold chkOutExec at hres; rw [chkOutWorklist_single_eq] at hres; cases hchk : chkOut e with
+  | false => rw [hchk] at hres; cases hres | true =>
+    rw [hchk] at hres; simp only [reduceIte, Option.some.injEq] at hres
     exact ⟨hres.symm, fun _ _ hocc => chkOut_confinement_aux hocc hchk⟩
 
 -- Simultaneous recursive tree substitution `substEnv σ e` (models quasiquote/unquote
@@ -2524,21 +2100,12 @@ end
 /-- Single-symbol recursive tree substitution `substSym target repl e`. -/
 def substSym (target : String) (repl : SExp) (e : SExp) : SExp :=
   substEnv (fun s => if strEqCI s target then some repl else none) e
-
 private theorem chkOut_cons_of_both {hd tl : SExp}
     (hhd : chkOut hd = true) (htl : chkOut tl = true) :
     chkOut (.cons hd tl) = true := by
   cases hd with
-  | sym s =>
-    unfold chkOut at hhd ⊢
-    dsimp only
-    split
-    · exact htl
-    · rw [hhd, htl]; rfl
-  | nil | bool _ | int _ | str _ | cons _ _ | vec _ =>
-    unfold chkOut
-    rw [hhd, htl]
-    rfl
+  | sym s => unfold chkOut at hhd |-; dsimp only; split; (. exact htl); . rw [hhd, htl]; rfl
+  | nil | bool _ | int _ | str _ | cons _ _ | vec _ => unfold chkOut; rw [hhd, htl]; rfl
 
 /-- Preservation Under Recursive Multi-Variable Tree Substitution:
     If `template` passes `__xam_chk_out` and EVERY replacement AST `v` in `σ` passes
@@ -2546,80 +2113,54 @@ private theorem chkOut_cons_of_both {hd tl : SExp}
 theorem chkOut_substEnv (σ : String → Option SExp)
     (hσ : ∀ k v, σ k = some v → chkOut v = true) :
     ∀ e : SExp, chkOut e = true → chkOut (substEnv σ e) = true := by
-  intro e he
-  induction hsz : e.size using Nat.strongRecOn generalizing e with
+  intro e he; induction hsz : e.size using Nat.strongRecOn generalizing e with
   | ind n ih =>
     cases e with
-    | nil | bool _ | int _ | str _ =>
-      simp [substEnv, chkOut]
-    | sym s =>
+    | nil | bool _ | int _ | str _ => simp [substEnv, chkOut] | sym s =>
       simp only [substEnv]
       cases hs : σ s with
       | none => exact he
       | some v => exact hσ s v hs
     | cons hd tl =>
       have hhd_lt : hd.size < n := by rw [← hsz]; simp [SExp.size]; omega
-      have htl_lt : tl.size < n := by rw [← hsz]; simp [SExp.size]; omega
-      cases hd with
+      (have htl_lt : tl.size < n := by rw [<- hsz]; simp [SExp.size]; omega); cases hd with
       | sym s =>
-        unfold chkOut at he
-        dsimp only at he
-        cases hv : isVecLitSym s with
+        unfold chkOut at he; dsimp only at he; cases hv : isVecLitSym s with
         | true =>
-          rw [hv] at he
-          simp only [↓reduceIte] at he
+          rw [hv] at he; simp only [reduceIte] at he
           have htl' : chkOut (substEnv σ tl) = true := ih _ htl_lt tl he rfl
           unfold substEnv
           cases hs : σ s with
-          | none =>
-            simp only [substEnv, hs]
-            unfold chkOut
-            dsimp only
-            rw [hv]
-            exact htl'
-          | some v =>
+          | none => simp only [substEnv, hs]; unfold chkOut; dsimp only; rw [hv]; exact htl' | some v =>
             simp only [substEnv, hs]
             exact chkOut_cons_of_both (hσ s v hs) htl'
         | false =>
-          rw [hv] at he
-          simp only [Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at he
+          rw [hv] at he; simp only [Bool.false_eq_true, reduceIte, Bool.and_eq_true] at he
           have hhd' : chkOut (substEnv σ (.sym s)) = true := ih _ hhd_lt (.sym s) he.1 rfl
           have htl' : chkOut (substEnv σ tl) = true := ih _ htl_lt tl he.2 rfl
           exact chkOut_cons_of_both hhd' htl'
       | nil | bool _ | int _ | str _ | cons _ _ | vec _ =>
-        unfold chkOut at he
-        simp only [Bool.and_eq_true] at he
-        have hhd' := ih _ hhd_lt _ he.1 rfl
-        have htl' := ih _ htl_lt tl he.2 rfl
-        exact chkOut_cons_of_both hhd' htl'
+        unfold chkOut at he; simp only [Bool.and_eq_true] at he; have hhd' := ih _ hhd_lt _ he.1 rfl
+        have htl' := ih _ htl_lt tl he.2 rfl; exact chkOut_cons_of_both hhd' htl'
     | vec xs =>
-      unfold chkOut at he
-      unfold substEnv chkOut
-      have hlist : ∀ (ys : List SExp),
+      unfold chkOut at he; unfold substEnv chkOut; have hlist : forall (ys : List SExp),
           SExp.listSize ys < n → chkOutList ys = true →
           chkOutList (substEnvList σ ys) = true := by
         intro ys hylt hyok
         induction ys with
         | nil => rfl
         | cons y ys' ihy =>
-          simp only [chkOutList, Bool.and_eq_true] at hyok
-          simp only [SExp.listSize] at hylt
-          have hy_lt : y.size < n := by omega
-          have hys_lt : SExp.listSize ys' < n := by omega
+          simp only [chkOutList, Bool.and_eq_true] at hyok; simp only [SExp.listSize] at hylt
+          (have hy_lt : y.size < n := by omega); have hys_lt : SExp.listSize ys' < n := by omega
           simp only [substEnvList, chkOutList, Bool.and_eq_true]
           exact ⟨ih _ hy_lt y hyok.1 rfl, ihy hys_lt hyok.2⟩
-      have hxs_lt : SExp.listSize xs < n := by rw [← hsz]; simp [SExp.size]
-      exact hlist xs hxs_lt he
+      (have hxs_lt : SExp.listSize xs < n := by rw [<- hsz]; simp [SExp.size]); exact hlist xs hxs_lt he
 
 /-- Preservation Under Single-Symbol Substitution (`substSym`). -/
 theorem chkOut_substSym (target : String) (repl tree : SExp)
     (htree : chkOut tree = true) (hrepl : chkOut repl = true) :
     chkOut (substSym target repl tree) = true := by
-  apply chkOut_substEnv _ _ tree htree
-  intro k v hv
-  split at hv
-  · cases hv; exact hrepl
-  · cases hv
+  apply chkOut_substEnv _ _ tree htree; intro k v hv; split at hv; (. cases hv; exact hrepl); . cases hv
 
 /-- Cons-list splicing (`es` prepended onto `tail`), modeling `unquote-splicing` `,@xs`
     and top-level `progn` / `xa-umac-splice-skel`. -/
@@ -2632,12 +2173,9 @@ theorem chkOut_spliceConsList (es : List SExp) (tail : SExp)
     (hes : ∀ x ∈ es, chkOut x = true) (htail : chkOut tail = true) :
     chkOut (spliceConsList es tail) = true := by
   induction es with
-  | nil => exact htail
-  | cons x xs ih =>
+  | nil => exact htail | cons x xs ih =>
     simp only [spliceConsList]
-    exact chkOut_cons_of_both
-      (hes x (List.mem_cons_self ..))
-      (ih (fun y hy => hes y (List.mem_cons_of_mem _ hy)))
+    exact chkOut_cons_of_both (hes x (List.mem_cons_self ..)) (ih (fun y hy => hes y (List.mem_cons_of_mem _ hy)))
 
 -- Recursive tree splicing: replaces every list-element occurrence of `(.cons (.sym marker) tl)`
 -- with `spliceConsList elems (spliceTree marker elems tl)` and splices `marker` inside `vec`.
@@ -2659,12 +2197,10 @@ mutual
       else .sym s :: spliceVec marker elems xs
     | x :: xs => spliceTree marker elems x :: spliceVec marker elems xs
 end
-
 private theorem chkOutList_of_forall {xs : List SExp} (h : ∀ x ∈ xs, chkOut x = true) :
     chkOutList xs = true := by
   induction xs with
-  | nil => rfl
-  | cons x xs ih =>
+  | nil => rfl | cons x xs ih =>
     simp only [chkOutList, Bool.and_eq_true]
     exact ⟨h x (List.mem_cons_self ..), ih (fun y hy => h y (List.mem_cons_of_mem _ hy))⟩
 
@@ -2674,70 +2210,43 @@ private theorem chkOutList_of_forall {xs : List SExp} (h : ∀ x ∈ xs, chkOut 
 theorem chkOut_spliceTree (marker : String) (elems : List SExp)
     (helems : ∀ x ∈ elems, chkOut x = true) :
     ∀ tree : SExp, chkOut tree = true → chkOut (spliceTree marker elems tree) = true := by
-  intro tree htree
-  induction hsz : tree.size using Nat.strongRecOn generalizing tree with
+  intro tree htree; induction hsz : tree.size using Nat.strongRecOn generalizing tree with
   | ind n ih =>
     cases tree with
-    | nil | bool _ | int _ | str _ | sym _ => exact htree
-    | cons hd tl =>
+    | nil | bool _ | int _ | str _ | sym _ => exact htree | cons hd tl =>
       have hhd_lt : hd.size < n := by rw [← hsz]; simp [SExp.size]; omega
-      have htl_lt : tl.size < n := by rw [← hsz]; simp [SExp.size]; omega
-      cases hd with
+      (have htl_lt : tl.size < n := by rw [<- hsz]; simp [SExp.size]; omega); cases hd with
       | sym s =>
-        unfold chkOut at htree
-        dsimp only at htree
-        cases hv : isVecLitSym s with
+        unfold chkOut at htree; dsimp only at htree; cases hv : isVecLitSym s with
         | true =>
-          rw [hv] at htree
-          simp only [↓reduceIte] at htree
-          have htl' := ih _ htl_lt tl htree rfl
-          unfold spliceTree
-          dsimp only
-          split
-          · exact chkOut_spliceConsList elems _ helems htl'
-          · unfold chkOut; dsimp only; rw [hv]; exact htl'
+          rw [hv] at htree; simp only [reduceIte] at htree; have htl' := ih _ htl_lt tl htree rfl; unfold spliceTree
+          dsimp only; split; . exact chkOut_spliceConsList elems _ helems htl'
+          . unfold chkOut; dsimp only; rw [hv]; exact htl'
         | false =>
-          rw [hv] at htree
-          simp only [Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at htree
-          have htl' := ih _ htl_lt tl htree.2 rfl
-          unfold spliceTree
-          dsimp only
-          split
-          · exact chkOut_spliceConsList elems _ helems htl'
-          · unfold chkOut; dsimp only; rw [hv]; simp only [Bool.false_eq_true, ↓reduceIte]
-            rw [htree.1, htl']; rfl
+          rw [hv] at htree; simp only [Bool.false_eq_true, reduceIte, Bool.and_eq_true] at htree
+          have htl' := ih _ htl_lt tl htree.2 rfl; unfold spliceTree; dsimp only; split
+          . exact chkOut_spliceConsList elems _ helems htl'
+          . unfold chkOut; dsimp only; rw [hv]; simp only [Bool.false_eq_true, reduceIte]; rw [htree.1, htl']; rfl
       | nil | bool _ | int _ | str _ | cons _ _ | vec _ =>
-        unfold chkOut at htree
-        simp only [Bool.and_eq_true] at htree
-        have hhd' := ih _ hhd_lt _ htree.1 rfl
-        have htl' := ih _ htl_lt tl htree.2 rfl
-        exact chkOut_cons_of_both hhd' htl'
+        unfold chkOut at htree; simp only [Bool.and_eq_true] at htree; have hhd' := ih _ hhd_lt _ htree.1 rfl
+        have htl' := ih _ htl_lt tl htree.2 rfl; exact chkOut_cons_of_both hhd' htl'
     | vec xs =>
-      unfold chkOut at htree
-      unfold spliceTree chkOut
-      have hvec : ∀ (ys : List SExp),
+      unfold chkOut at htree; unfold spliceTree chkOut; have hvec : forall (ys : List SExp),
           SExp.listSize ys < n → chkOutList ys = true →
           chkOutList (spliceVec marker elems ys) = true := by
         intro ys hylt hyok
         induction ys with
         | nil => rfl
         | cons y ys' ihy =>
-          simp only [chkOutList, Bool.and_eq_true] at hyok
-          simp only [SExp.listSize] at hylt
-          have hy_lt : y.size < n := by omega
-          have hys_lt : SExp.listSize ys' < n := by omega
-          have hrest := ihy hys_lt hyok.2
-          cases y with
+          simp only [chkOutList, Bool.and_eq_true] at hyok; simp only [SExp.listSize] at hylt
+          (have hy_lt : y.size < n := by omega); have hys_lt : SExp.listSize ys' < n := by omega
+          have hrest := ihy hys_lt hyok.2; cases y with
           | sym s =>
-            simp only [spliceVec]
-            split
-            · rw [chkOutList_append, chkOutList_of_forall helems, hrest]; rfl
-            · simp [chkOutList, hyok.1, hrest]
+            simp only [spliceVec]; split; . rw [chkOutList_append, chkOutList_of_forall helems, hrest]; rfl
+            . simp [chkOutList, hyok.1, hrest]
           | nil | bool _ | int _ | str _ | cons _ _ | vec _ =>
-            simp only [spliceVec, chkOutList, Bool.and_eq_true]
-            exact ⟨ih _ hy_lt _ hyok.1 rfl, hrest⟩
-      have hxs_lt : SExp.listSize xs < n := by rw [← hsz]; simp [SExp.size]
-      exact hvec xs hxs_lt htree
+            simp only [spliceVec, chkOutList, Bool.and_eq_true]; exact .intro (ih _ hy_lt _ hyok.1 rfl) hrest
+      (have hxs_lt : SExp.listSize xs < n := by rw [<- hsz]; simp [SExp.size]); exact hvec xs hxs_lt htree
 
 /-! --- CRITICAL-2: Faithful Layer-2 Model (`xa-check-no-internal-ops`) & Conjunctive Soundness --- -/
 
@@ -2809,17 +2318,12 @@ end
 inductive DirectArgIn (arg : SExp) : SExp → Prop where
   | head (rem : SExp) : DirectArgIn arg (.cons arg rem)
   | tail {x rem : SExp} : DirectArgIn arg rem → DirectArgIn arg (.cons x rem)
-
 private theorem chkPostPassRealArgs_mem {arg tl : SExp}
     (hok : chkPostPassRealArgs tl = true) (hin : DirectArgIn arg tl) :
     chkPostPassReal arg = true := by
   induction hin with
-  | head rem =>
-    unfold chkPostPassRealArgs at hok
-    exact (Bool.and_eq_true _ _ |>.mp hok).1
-  | tail _ ih =>
-    unfold chkPostPassRealArgs at hok
-    exact ih (Bool.and_eq_true _ _ |>.mp hok).2
+  | head rem => unfold chkPostPassRealArgs at hok; exact (Bool.and_eq_true _ _ |>.mp hok).1
+  | tail _ ih => unfold chkPostPassRealArgs at hok; exact ih (Bool.and_eq_true _ _ |>.mp hok).2
 
 /-- Conjunctive Two-Layer Confinement Soundness Theorem (CRITICAL-2):
     When an expanded form `e` passes BOTH Layer 1 (`chkOutExec e = some e'`, `__xam_chk_out`)
@@ -2845,28 +2349,16 @@ theorem two_layer_confinement_sound (e e' : SExp)
     (∀ h tl, e = .cons (.sym h) tl →
       strEqCI h "quote" = false → strEqCI h "quasiquote" = false → isVecLitSym h = false →
       ∀ s, DirectArgIn (.sym s) tl → isVecLitSym s = false) := by
-  have ⟨heq, htree⟩ := chkOutExec_confinement_sound e e' h1
-  refine ⟨heq, htree, ?_, ?_⟩
-  · intro h tl he hvl
-    subst he
-    unfold chkPostPassReal at h2
-    have hnq : strEqCI h "quote" = false := by
+  cases (chkOutExec_confinement_sound e e' h1); rename_i heq htree; refine .intro heq (.intro htree (.intro ?_ ?_))
+  . intro h tl he hvl; subst he; unfold chkPostPassReal at h2; have hnq : strEqCI h "quote" = false := by
       have hheq : lowerChars h.toList = lowerChars "__xa_vec_lit".toList := beq_iff_eq.mp hvl
-      unfold strEqCI; rw [hheq]; decide
-    simp only [hnq, Bool.false_eq_true, ↓reduceIte, hvl] at h2
-    exact h2
-  · intro h tl he hnq hnqq hnvl s harg
-    subst he
-    unfold chkPostPassReal at h2
-    simp only [hnq, hnqq, hnvl, Bool.false_eq_true, ↓reduceIte] at h2
-    cases hbad : isBadOpHead h with
-    | true => rw [hbad] at h2; simp at h2
-    | false =>
-      rw [hbad] at h2
-      simp only [Bool.false_eq_true, ↓reduceIte] at h2
-      have hsym := chkPostPassRealArgs_mem h2 harg
-      unfold chkPostPassReal at hsym
-      simp only [Bool.not_eq_true', isBadValSym, Bool.or_eq_false_iff] at hsym
+      unfold strEqCI; rw [hheq]; decide +kernel
+    simp only [hnq, Bool.false_eq_true, reduceIte, hvl] at h2; exact h2
+  . intro h tl he hnq hnqq hnvl s harg; subst he; unfold chkPostPassReal at h2
+    simp only [hnq, hnqq, hnvl, Bool.false_eq_true, reduceIte] at h2; cases hbad : isBadOpHead h with
+    | true => rw [hbad] at h2; simp at h2 | false =>
+      rw [hbad] at h2; simp only [Bool.false_eq_true, reduceIte] at h2; have hsym := chkPostPassRealArgs_mem h2 harg
+      unfold chkPostPassReal at hsym; simp only [Bool.not_eq_true', isBadValSym, Bool.or_eq_false_iff] at hsym
       exact hsym.1
 
 /-- Bidirectional Strict Non-Subsumption & Runtime-Vector Forgery Rejection (CRITICAL-2 + CRITICAL-3):
@@ -2914,23 +2406,16 @@ theorem two_layer_strict_non_subsumption :
           ⟨by decide, by decide⟩, ⟨by decide, by decide⟩, ⟨by decide, by decide⟩,
           ⟨by decide, by decide⟩, ⟨by decide, by decide⟩, ⟨by decide, by decide⟩,
           by decide, by decide, ⟨by decide, by decide⟩, ?_⟩
-  constructor
-  · unfold chkOut; rw [gensym_not_forbidden_internal 7 "tmp"]; rfl
-  · have hnf := gensym_not_forbidden_internal 7 "tmp"
-    unfold isForbiddenInternalSym at hnf
+  constructor; . unfold chkOut; rw [gensym_not_forbidden_internal 7 "tmp"]; rfl
+  . have hnf := gensym_not_forbidden_internal 7 "tmp"; unfold isForbiddenInternalSym at hnf
     have hxa : isXaInternalSym (mkGensymName 7 "tmp") = false := (Bool.or_eq_false_iff.mp hnf).1
     have hnv : isVecLitSym (mkGensymName 7 "tmp") = false := by
       cases hv : isVecLitSym (mkGensymName 7 "tmp") with
-      | false => rfl
-      | true =>
+      | false => rfl | true =>
         have heq : lowerChars (mkGensymName 7 "tmp").toList =
                    lowerChars "__xa_vec_lit".toList := beq_iff_eq.mp hv
-        unfold isXaInternalSym strStartsWithCI at hxa
-        rw [heq] at hxa
-        exact absurd hxa (by decide)
-    unfold chkPostPassReal isBadValSym
-    rw [hnv, hxa]
-    rfl
+        unfold isXaInternalSym strStartsWithCI at hxa; rw [heq] at hxa; exact absurd hxa (by decide +kernel)
+    unfold chkPostPassReal isBadValSym; rw [hnv, hxa]; rfl
 
 
 /-! ============================================================================
@@ -2950,13 +2435,10 @@ inductive HelperReach (helperDeps : Nat → List Nat) (hmap : List Nat) : Nat �
       h ∈ hmap → y ∈ helperDeps h →
       HelperReach helperDeps hmap y z →
       HelperReach helperDeps hmap h z
-
 private theorem HelperReach.trans {helperDeps : Nat → List Nat} {hmap : List Nat} {a b c : Nat}
     (h1 : HelperReach helperDeps hmap a b) (h2 : HelperReach helperDeps hmap b c) :
     HelperReach helperDeps hmap a c := by
-  induction h1 with
-  | refl _ => exact h2
-  | step hh hy _ ih => exact HelperReach.step hh hy (ih h2)
+  induction h1 with | refl _ => exact h2 | step hh hy _ ih => exact HelperReach.step hh hy (ih h2)
 
 /-- Two-tier transitive dependency relation (`macro -> helper* -> activeMacro`):
     macro `m` transitively depends on active macro `u ∈ M` iff `macroDirectDeps m` references
@@ -2968,12 +2450,10 @@ def MacroTransDep (macroDirectDeps helperDeps : Nat → List Nat) (hmap M : List
 /-- Number of helpers in `hmap` not yet added to `seen`. -/
 def unseenHelpers (hmap seen : List Nat) : Nat :=
   (hmap.filter (fun h => !seen.contains h)).length
-
 private theorem unseenHelpers_cons_eq_of_not_mem {hmap seen : List Nat} {nm : Nat}
     (hnot : hmap.contains nm = false) :
     unseenHelpers hmap (nm :: seen) = unseenHelpers hmap seen := by
-  unfold unseenHelpers
-  have hfeq : hmap.filter (fun h => !(nm :: seen).contains h) =
+  unfold unseenHelpers; have hfeq : hmap.filter (fun h => !(nm :: seen).contains h) =
               hmap.filter (fun h => !seen.contains h) := by
     induction hmap with
     | nil => rfl
@@ -2982,50 +2462,36 @@ private theorem unseenHelpers_cons_eq_of_not_mem {hmap seen : List Nat} {nm : Na
       have hane : a ≠ nm := fun h => hnotMem (h ▸ List.mem_cons_self ..)
       have hnot_as : as.contains nm = false := by
         cases hc : as.contains nm with
-        | false => rfl
-        | true => exact absurd (List.mem_cons_of_mem _ (List.contains_iff_mem.mp hc)) hnotMem
-      have hcont : (nm :: seen).contains a = seen.contains a := by
-        simp_all
-      simp only [List.filter, hcont]
+        | false => rfl | true => exact absurd (List.mem_cons_of_mem _ (List.contains_iff_mem.mp hc)) hnotMem
+      (have hcont : (nm :: seen).contains a = seen.contains a := by simp_all); simp only [List.filter, hcont]
       rw [ih hnot_as]
   rw [hfeq]
-
 private theorem unseenHelpers_cons_lt {hmap seen : List Nat} {nm : Nat}
     (hin : hmap.contains nm = true) (hunseen : seen.contains nm = false) :
     unseenHelpers hmap (nm :: seen) < unseenHelpers hmap seen := by
-  unfold unseenHelpers
-  have hmem : nm ∈ hmap := List.contains_iff_mem.mp hin
-  induction hmap with
-  | nil => cases hmem
-  | cons a as ih =>
-    rw [List.mem_cons] at hmem
-    have hle_tail : ∀ (xs : List Nat),
+  unfold unseenHelpers; have hmem : Membership.mem hmap nm := List.contains_iff_mem.mp hin; induction hmap with
+  | nil => cases hmem | cons a as ih =>
+    rw [List.mem_cons] at hmem; have hle_tail : forall (xs : List Nat),
         (xs.filter (fun h => !(nm :: seen).contains h)).length ≤
         (xs.filter (fun h => !seen.contains h)).length := by
       intro xs
       induction xs with
       | nil => exact Nat.le_refl _
       | cons x xs' ihx =>
-        simp only [List.filter]
-        cases h1 : (nm :: seen).contains x <;> cases h2 : seen.contains x
-        · simp only [Bool.not_false, List.length_cons]; omega
+        simp only [List.filter]; cases h1 : (nm :: seen).contains x <;> cases h2 : seen.contains x
+        . simp only [Bool.not_false, List.length_cons]; omega
         · exact absurd (List.mem_cons_of_mem _ (List.contains_iff_mem.mp h2))
             (fun hm => by rw [List.contains_iff_mem.mpr hm] at h1; cases h1)
-        · simp only [Bool.not_true, Bool.not_false, List.length_cons]; omega
-        · simp only [Bool.not_true]; exact ihx
+        (. simp only [Bool.not_true, Bool.not_false, List.length_cons]; omega); . simp only [Bool.not_true]; exact ihx
     rcases hmem with rfl | htail
-    · have h1 : (nm :: seen).contains nm = true := List.contains_iff_mem.mpr (List.mem_cons_self ..)
-      simp only [List.filter, h1, hunseen, Bool.not_true, Bool.not_false, List.length_cons]
-      have := hle_tail as
-      omega
-    · have hlt := ih (List.contains_iff_mem.mpr htail) htail
-      simp only [List.filter]
+    . have h1 : (nm :: seen).contains nm = true := List.contains_iff_mem.mpr (List.mem_cons_self ..)
+      simp only [List.filter, h1, hunseen, Bool.not_true, Bool.not_false, List.length_cons]; have := hle_tail as; omega
+    . have hlt := ih (List.contains_iff_mem.mpr htail) htail; simp only [List.filter]
       cases h1 : (nm :: seen).contains a <;> cases h2 : seen.contains a
-      · simp only [Bool.not_false, List.length_cons]; omega
+      . simp only [Bool.not_false, List.length_cons]; omega
       · exact absurd (List.mem_cons_of_mem _ (List.contains_iff_mem.mp h2))
           (fun hm => by rw [List.contains_iff_mem.mpr hm] at h1; cases h1)
-      · simp only [Bool.not_true, Bool.not_false, List.length_cons]; omega
-      · simp only [Bool.not_true]; exact hlt
+      (. simp only [Bool.not_true, Bool.not_false, List.length_cons]; omega); . simp only [Bool.not_true]; exact hlt
 
 /-- Exact model of `xa-umac-reach-loop` (`src/xa_comp_mod.aln:4275-4316`):
     traverses `macroDirectDeps m` through `hmap` helpers using `seen` for cycle-breaking on
@@ -3050,138 +2516,88 @@ decreasing_by
     exact unseenHelpers_cons_lt _hhlp (Bool.eq_false_iff.mpr _hseen)
   · rw [unseenHelpers_cons_eq_of_not_mem (Bool.eq_false_iff.mpr _hhlp)]
     apply Prod.Lex.right; simp
-
-private theorem reachLoop_sound_clean (helperDeps : Nat → List Nat) (hmap M : List Nat) :
-    ∀ (u : Nat) (seen todo finalSeen : List Nat),
-      unseenHelpers hmap seen = u →
-      (∀ x ∈ seen, x ∉ M) →
-      (∀ h ∈ seen, h ∈ hmap → ∀ y ∈ helperDeps h, y ∈ seen ∨ y ∈ todo) →
-      reachLoop helperDeps hmap M todo seen = some finalSeen →
-      (∀ x ∈ seen, x ∈ finalSeen) ∧
-      (∀ x ∈ todo, x ∈ finalSeen) ∧
-      (∀ x ∈ finalSeen, x ∉ M) ∧
-      (∀ h ∈ finalSeen, h ∈ hmap → ∀ y ∈ helperDeps h, y ∈ finalSeen) := by
-  intro u
-  induction u using Nat.strongRecOn with
+private theorem reachLoop_sound_clean (helperDeps : Nat -> List Nat) (hmap M : List Nat) : forall (u : Nat) (seen todo
+    finalSeen : List Nat), unseenHelpers hmap seen = u -> (forall x, Membership.mem seen x -> Not (Membership.mem M x))
+    -> (forall h, Membership.mem seen h -> Membership.mem hmap h -> forall y, Membership.mem (helperDeps h) y ->
+    Membership.mem seen y \/ Membership.mem todo y) -> reachLoop helperDeps hmap M todo seen = some finalSeen -> (forall
+    x, Membership.mem seen x -> Membership.mem finalSeen x) /\ (forall x, Membership.mem todo x -> Membership.mem
+    finalSeen x) /\ (forall x, Membership.mem finalSeen x -> Not (Membership.mem M x)) /\ (forall h, Membership.mem
+    finalSeen h -> Membership.mem hmap h -> forall y, Membership.mem (helperDeps h) y -> Membership.mem finalSeen y) :=
+    by
+  intro u; induction u using Nat.strongRecOn with
   | ind u ih_u =>
-    intro seen todo
-    induction ht : todo.length using Nat.strongRecOn generalizing seen todo with
+    intro seen todo; induction ht : todo.length using Nat.strongRecOn generalizing seen todo with
     | ind t ih_t =>
-      intro finalSeen hu hseenSafe hseenClosed hres
-      cases todo with
+      intro finalSeen hu hseenSafe hseenClosed hres; cases todo with
       | nil =>
-        unfold reachLoop at hres
-        injection hres with heq
-        subst heq
-        refine ⟨fun _ h => h, (fun _ h => by cases h), hseenSafe, ?_⟩
-        intro h hh hhmap y hy
-        rcases hseenClosed h hh hhmap y hy with hs | hnil
-        · exact hs
-        · cases hnil
+        unfold reachLoop at hres; (injection hres with heq); subst heq
+        (refine .intro (fun _ h => h) (.intro (fun _ h => by cases h) (.intro hseenSafe ?_))); intro h hh hhmap y hy
+        (rcases hseenClosed h hh hhmap y hy with hs | hnil); (. exact hs); . cases hnil
       | cons nm rem =>
-        unfold reachLoop at hres
-        cases hM : M.contains nm with
-        | true => rw [hM] at hres; simp at hres
-        | false =>
+        unfold reachLoop at hres; cases hM : M.contains nm with
+        | true => rw [hM] at hres; simp at hres | false =>
           have hnm_notM : nm ∉ M := fun hm => by rw [List.contains_iff_mem.mpr hm] at hM; cases hM
-          simp only [hM, Bool.false_eq_true, ↓reduceIte] at hres
-          cases hs : seen.contains nm with
+          simp only [hM, Bool.false_eq_true, reduceIte] at hres; cases hs : seen.contains nm with
           | true =>
-            simp only [hs, ↓reduceDIte] at hres
-            have hnm_in : nm ∈ seen := List.contains_iff_mem.mp hs
+            simp only [hs, reduceDIte] at hres; have hnm_in : Membership.mem seen nm := List.contains_iff_mem.mp hs
             have hcl' : ∀ h ∈ seen, h ∈ hmap → ∀ y ∈ helperDeps h, y ∈ seen ∨ y ∈ rem := by
-              intro h hh hhmap y hy
-              rcases hseenClosed h hh hhmap y hy with hin | htd
-              · exact Or.inl hin
-              · rw [List.mem_cons] at htd
-                rcases htd with rfl | hrem
-                · exact Or.inl hnm_in
-                · exact Or.inr hrem
+              intro h hh hhmap y hy; (rcases hseenClosed h hh hhmap y hy with hin | htd); . exact Or.inl hin
+              . rw [List.mem_cons] at htd; (rcases htd with rfl | hrem); (. exact Or.inl hnm_in); . exact Or.inr hrem
             have hlt : rem.length < t := by rw [← ht]; simp
             have ⟨hsf, hrf, hfm, hfcl⟩ := ih_t _ hlt seen rem rfl finalSeen hu hseenSafe hcl' hres
-            refine ⟨hsf, ?_, hfm, hfcl⟩
-            intro x hx
-            rw [List.mem_cons] at hx
-            rcases hx with rfl | hrem
-            · exact hsf x hnm_in
-            · exact hrf x hrem
+            refine .intro hsf (.intro ?_ (.intro hfm hfcl)); intro x hx; rw [List.mem_cons] at hx
+            (rcases hx with rfl | hrem); (. exact hsf x hnm_in); . exact hrf x hrem
           | false =>
             simp only [hs, Bool.false_eq_true, ↓reduceDIte] at hres
             have hsafe' : ∀ x ∈ nm :: seen, x ∉ M := by
-              intro x hx
-              rw [List.mem_cons] at hx
-              rcases hx with rfl | hxs
-              · exact hnm_notM
-              · exact hseenSafe x hxs
+              intro x hx; rw [List.mem_cons] at hx; (rcases hx with rfl | hxs); . exact hnm_notM
+              . exact hseenSafe x hxs
             cases hh : hmap.contains nm with
             | true =>
               simp only [hh, ↓reduceDIte] at hres
-              have hlt_u : unseenHelpers hmap (nm :: seen) < u := by
-                rw [← hu]; exact unseenHelpers_cons_lt hh hs
+              have hlt_u : unseenHelpers hmap (nm :: seen) < u := by rw [<- hu]; exact unseenHelpers_cons_lt hh hs
               have hcl' : ∀ h ∈ nm :: seen, h ∈ hmap →
                   ∀ y ∈ helperDeps h, y ∈ nm :: seen ∨ y ∈ helperDeps nm ++ rem := by
                 intro h hmem hhmap y hy
                 rw [List.mem_cons] at hmem
                 rcases hmem with rfl | hxs
-                · exact Or.inr (List.mem_append.mpr (Or.inl hy))
-                · rcases hseenClosed h hxs hhmap y hy with hin | htd
-                  · exact Or.inl (List.mem_cons_of_mem _ hin)
-                  · rw [List.mem_cons] at htd
-                    rcases htd with rfl | hrem
-                    · exact Or.inl (List.mem_cons_self ..)
-                    · exact Or.inr (List.mem_append.mpr (Or.inr hrem))
+                . exact Or.inr (List.mem_append.mpr (Or.inl hy))
+                . (rcases hseenClosed h hxs hhmap y hy with hin | htd); . exact Or.inl (List.mem_cons_of_mem _ hin)
+                  . rw [List.mem_cons] at htd; (rcases htd with rfl | hrem); . exact Or.inl (List.mem_cons_self ..)
+                    . exact Or.inr (List.mem_append.mpr (Or.inr hrem))
               have ⟨hsf, hrf, hfm, hfcl⟩ :=
                 ih_u _ hlt_u (nm :: seen) (helperDeps nm ++ rem) finalSeen rfl hsafe' hcl' hres
-              refine ⟨fun x hx => hsf x (List.mem_cons_of_mem _ hx), ?_, hfm, hfcl⟩
-              intro x hx
-              rw [List.mem_cons] at hx
-              rcases hx with rfl | hrem
-              · exact hsf x (List.mem_cons_self ..)
-              · exact hrf x (List.mem_append.mpr (Or.inr hrem))
+              (refine .intro (fun x hx => hsf x (List.mem_cons_of_mem _ hx)) (.intro ?_ (.intro hfm hfcl))); intro x hx
+              rw [List.mem_cons] at hx; (rcases hx with rfl | hrem); . exact hsf x (List.mem_cons_self ..)
+              . exact hrf x (List.mem_append.mpr (Or.inr hrem))
             | false =>
               simp only [hh, Bool.false_eq_true, ↓reduceDIte] at hres
               have hnm_notH : nm ∉ hmap := fun hm => by rw [List.contains_iff_mem.mpr hm] at hh; cases hh
               have hu_eq : unseenHelpers hmap (nm :: seen) = u := by
                 rw [← hu]; exact unseenHelpers_cons_eq_of_not_mem hh
               have hcl' : ∀ h ∈ nm :: seen, h ∈ hmap → ∀ y ∈ helperDeps h, y ∈ nm :: seen ∨ y ∈ rem := by
-                intro h hmem hhmap y hy
-                rw [List.mem_cons] at hmem
-                rcases hmem with rfl | hxs
-                · exact absurd hhmap hnm_notH
-                · rcases hseenClosed h hxs hhmap y hy with hin | htd
-                  · exact Or.inl (List.mem_cons_of_mem _ hin)
-                  · rw [List.mem_cons] at htd
-                    rcases htd with rfl | hrem
-                    · exact Or.inl (List.mem_cons_self ..)
-                    · exact Or.inr hrem
-              have hlt : rem.length < t := by rw [← ht]; simp
-              have ⟨hsf, hrf, hfm, hfcl⟩ :=
+                intro h hmem hhmap y hy; rw [List.mem_cons] at hmem; rcases hmem with rfl | hxs
+                . exact absurd hhmap hnm_notH
+                . (rcases hseenClosed h hxs hhmap y hy with hin | htd); . exact Or.inl (List.mem_cons_of_mem _ hin)
+                  . rw [List.mem_cons] at htd; (rcases htd with rfl | hrem); . exact Or.inl (List.mem_cons_self ..)
+                    . exact Or.inr hrem
+              (have hlt : rem.length < t := by rw [<- ht]; simp); have .intro hsf (.intro hrf (.intro hfm hfcl)) :=
                 ih_t _ hlt (nm :: seen) rem rfl finalSeen hu_eq hsafe' hcl' hres
-              refine ⟨fun x hx => hsf x (List.mem_cons_of_mem _ hx), ?_, hfm, hfcl⟩
-              intro x hx
-              rw [List.mem_cons] at hx
-              rcases hx with rfl | hrem
-              · exact hsf x (List.mem_cons_self ..)
-              · exact hrf x hrem
-
-private theorem reachLoop_complete_clean (helperDeps : Nat → List Nat) (hmap M initTodo : List Nat) :
-    ∀ (u : Nat) (seen todo : List Nat),
-      unseenHelpers hmap seen = u →
-      (∀ x ∈ todo, ∃ s0 ∈ initTodo, HelperReach helperDeps hmap s0 x) →
-      reachLoop helperDeps hmap M todo seen = none →
-      ∃ uM ∈ M, ∃ s0 ∈ initTodo, HelperReach helperDeps hmap s0 uM := by
-  intro u
-  induction u using Nat.strongRecOn with
+              (refine .intro (fun x hx => hsf x (List.mem_cons_of_mem _ hx)) (.intro ?_ (.intro hfm hfcl))); intro x hx
+              rw [List.mem_cons] at hx; (rcases hx with rfl | hrem); . exact hsf x (List.mem_cons_self ..)
+              . exact hrf x hrem
+private theorem reachLoop_complete_clean (helperDeps : Nat -> List Nat) (hmap M initTodo : List Nat) : forall (u : Nat)
+    (seen todo : List Nat), unseenHelpers hmap seen = u ->
+    (forall x, Membership.mem todo x -> exists s0, Membership.mem initTodo s0 /\ HelperReach helperDeps hmap s0 x) ->
+    reachLoop helperDeps hmap M todo seen = none -> exists uM, Membership.mem M uM /\ exists s0, Membership.mem initTodo
+    s0 /\ HelperReach helperDeps hmap s0 uM := by
+  intro u; induction u using Nat.strongRecOn with
   | ind u ih_u =>
-    intro seen todo
-    induction ht : todo.length using Nat.strongRecOn generalizing seen todo with
+    intro seen todo; induction ht : todo.length using Nat.strongRecOn generalizing seen todo with
     | ind t ih_t =>
-      intro hu hreach hnone
-      cases todo with
-      | nil => unfold reachLoop at hnone; cases hnone
-      | cons nm rem =>
-        unfold reachLoop at hnone
-        cases hM : M.contains nm with
+      intro hu hreach hnone; cases todo with
+      | nil => unfold reachLoop at hnone; cases hnone | cons nm rem =>
+        unfold reachLoop at hnone; cases hM : M.contains nm with
         | true =>
           have ⟨s0, hs0, hr⟩ := hreach nm (List.mem_cons_self ..)
           exact ⟨nm, List.contains_iff_mem.mp hM, s0, hs0, hr⟩
@@ -3191,15 +2607,12 @@ private theorem reachLoop_complete_clean (helperDeps : Nat → List Nat) (hmap M
             fun x hx => hreach x (List.mem_cons_of_mem _ hx)
           cases hs : seen.contains nm with
           | true =>
-            simp only [hs, ↓reduceDIte] at hnone
-            exact ih_t _ (by rw [← ht]; simp) seen rem rfl hu hrem_reach hnone
+            simp only [hs, reduceDIte] at hnone; exact ih_t _ (by rw [<- ht]; simp) seen rem rfl hu hrem_reach hnone
           | false =>
-            simp only [hs, Bool.false_eq_true, ↓reduceDIte] at hnone
-            cases hh : hmap.contains nm with
+            simp only [hs, Bool.false_eq_true, reduceDIte] at hnone; cases hh : hmap.contains nm with
             | true =>
               simp only [hh, ↓reduceDIte] at hnone
-              have hlt_u : unseenHelpers hmap (nm :: seen) < u := by
-                rw [← hu]; exact unseenHelpers_cons_lt hh hs
+              have hlt_u : unseenHelpers hmap (nm :: seen) < u := by rw [<- hu]; exact unseenHelpers_cons_lt hh hs
               have hnm_hmap : nm ∈ hmap := List.contains_iff_mem.mp hh
               have ⟨s0_nm, hs0_nm, hr_nm⟩ := hreach nm (List.mem_cons_self ..)
               have hnew_reach : ∀ x ∈ helperDeps nm ++ rem,
@@ -3208,7 +2621,7 @@ private theorem reachLoop_complete_clean (helperDeps : Nat → List Nat) (hmap M
                 rw [List.mem_append] at hx
                 rcases hx with hdep | hrm
                 · exact ⟨s0_nm, hs0_nm, HelperReach.trans hr_nm (HelperReach.step hnm_hmap hdep (HelperReach.refl x))⟩
-                · exact hrem_reach x hrm
+                . exact hrem_reach x hrm
               exact ih_u _ hlt_u (nm :: seen) (helperDeps nm ++ rem) rfl hnew_reach hnone
             | false =>
               simp only [hh, Bool.false_eq_true, ↓reduceDIte] at hnone
@@ -3225,24 +2638,18 @@ theorem reachLoop_sound_and_complete (macroDirectDeps helperDeps : Nat → List 
     (reachLoop helperDeps hmap M (macroDirectDeps m) []).isSome = true ↔
       ∀ u, ¬ MacroTransDep macroDirectDeps helperDeps hmap M m u := by
   constructor
-  · intro hsome u ⟨huM, s, hs, hreach⟩
+  . intro hsome u hT1; cases hT1; rename_i huM hT2; cases hT2; rename_i s hT3; cases hT3; rename_i hs hreach
     cases hres : reachLoop helperDeps hmap M (macroDirectDeps m) [] with
-    | none => rw [hres] at hsome; cases hsome
-    | some finalSeen =>
+    | none => rw [hres] at hsome; cases hsome | some finalSeen =>
       have ⟨_, htodoIn, hnotM, hclosed⟩ :=
         reachLoop_sound_clean helperDeps hmap M (unseenHelpers hmap []) [] (macroDirectDeps m)
           finalSeen rfl (fun _ h => by cases h) (fun _ h => by cases h) hres
       have hprop : ∀ a b, HelperReach helperDeps hmap a b → a ∈ finalSeen → b ∈ finalSeen := by
         intro a b hr
-        induction hr with
-        | refl _ => intro ha; exact ha
-        | step hh hy _ ih => intro ha; exact ih (hclosed _ ha hh _ hy)
-      have huIn : u ∈ finalSeen := hprop s u hreach (htodoIn s hs)
-      exact hnotM u huIn huM
-  · intro hno
-    cases hres : reachLoop helperDeps hmap M (macroDirectDeps m) [] with
-    | some _ => rfl
-    | none =>
+        induction hr with | refl _ => intro ha; exact ha | step hh hy _ ih => intro ha; exact ih (hclosed _ ha hh _ hy)
+      have huIn : Membership.mem finalSeen u := hprop s u hreach (htodoIn s hs); exact hnotM u huIn huM
+  . intro hno; cases hres : reachLoop helperDeps hmap M (macroDirectDeps m) [] with
+    | some _ => rfl | none =>
       have ⟨uM, huM, s0, hs0, hreach⟩ :=
         reachLoop_complete_clean helperDeps hmap M (macroDirectDeps m)
           (unseenHelpers hmap []) [] (macroDirectDeps m) rfl
@@ -3262,37 +2669,29 @@ theorem reachLoop_cyclic_helpers_witness :
     (reachLoop hPure hmap M (mDeps 1) []).isSome = true ∧
     (reachLoop hHits hmap M (mDeps 1) []).isSome = false := by
   constructor
-  · rw [reachLoop_sound_and_complete (fun m => if m = 1 then [10] else [])]
+  . rw [reachLoop_sound_and_complete (fun m => if m = 1 then [10] else [])]
     intro u ⟨huM, s, hs, hreach⟩
-    simp only [↓reduceIte, List.mem_singleton] at hs
-    subst hs
+    simp only [reduceIte, List.mem_singleton] at hs; subst hs
     have hstay : ∀ a b, HelperReach (fun h => if h = 10 then [11] else if h = 11 then [10] else [])
         [10, 11] a b → (a = 10 ∨ a = 11) → (b = 10 ∨ b = 11) := by
       intro a b hr
       induction hr with
       | refl _ => exact id
       | @step h y z _ hy _ ih =>
-        intro ha
-        apply ih
-        rcases ha with rfl | rfl
-        · simp at hy; exact Or.inr hy
-        · simp at hy; exact Or.inl hy
-    have hu1011 := hstay 10 u hreach (Or.inl rfl)
-    rcases hu1011 with rfl | rfl <;> simp at huM
-  · dsimp only
-    simp only [↓reduceIte]
+        intro ha; apply ih; (rcases ha with rfl | rfl); (. simp at hy; exact Or.inr hy); . simp at hy; exact Or.inl hy
+    have hu1011 := hstay 10 u hreach (Or.inl rfl); rcases hu1011 with rfl | rfl <;> simp at huM
+  . dsimp only; simp only [reduceIte]
     cases h : (reachLoop (fun h => if h = 10 then [11] else if h = 11 then [10, 2] else [])
         [10, 11] [1, 2] [10] []).isSome with
-    | false => rfl
-    | true =>
+    | false => rfl | true =>
       have hno := (reachLoop_sound_and_complete
         (fun m => if m = 1 then [10] else [])
         (fun h => if h = 10 then [11] else if h = 11 then [10, 2] else [])
         [10, 11] [1, 2] 1).mp h 2
       have hr : HelperReach (fun h => if h = 10 then [11] else if h = 11 then [10, 2] else [])
           [10, 11] 10 2 :=
-        @HelperReach.step _ _ 10 11 2 (by decide) (by decide)
-          (@HelperReach.step _ _ 11 2 2 (by decide) (by decide) (HelperReach.refl 2))
+        @HelperReach.step _ _ 10 11 2 (by decide +kernel) (by decide +kernel)
+          (@HelperReach.step _ _ 11 2 2 (by decide +kernel) (by decide +kernel) (HelperReach.refl 2))
       exact absurd ⟨by decide, 10, by decide, hr⟩ hno
 
 /-! --- Multi-Wave Termination & Progress (`MAX_MACRO_WAVES = 16`) --- -/
@@ -3348,28 +2747,18 @@ theorem runGeneralWavesAux_terminates_bounded {State : Type}
     | .depthLimitExceeded s' w => hasMacros s' = true ∧ w = MAX_MACRO_WAVES := by
   induction fuel generalizing passNum st with
   | zero =>
-    have heq : passNum = MAX_MACRO_WAVES := by omega
-    subst heq
-    unfold runGeneralWavesAux
-    cases hm : hasMacros st with
-    | false => simp [hm]
-    | true  => simp [hm]
+    (have heq : passNum = MAX_MACRO_WAVES := by omega); subst heq; unfold runGeneralWavesAux
+    cases hm : hasMacros st with | false => simp [hm] | true  => simp [hm]
   | succ fuel ih =>
-    unfold runGeneralWavesAux
-    cases hm : hasMacros st with
+    unfold runGeneralWavesAux; cases hm : hasMacros st with
     | false =>
       simp only [Bool.not_false, ↓reduceIte, WaveOutcome.waves]
       exact ⟨by omega, hm, Nat.le_refl _, by omega⟩
     | true =>
-      simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-      cases hst : step st with
-      | none =>
-        simp only [WaveOutcome.waves]
-        exact ⟨by omega, hm, Nat.le_refl _, by omega⟩
+      simp only [Bool.not_true, Bool.false_eq_true, reduceIte]; cases hst : step st with
+      | none => simp only [WaveOutcome.waves]; exact .intro (by omega) (.intro hm (.intro (Nat.le_refl _) (by omega)))
       | some st' =>
-        have hrec := ih (passNum + 1) st' (by omega)
-        dsimp only at hrec ⊢
-        refine ⟨hrec.1, ?_⟩
+        (have hrec := ih (passNum + 1) st' (by omega)); dsimp only at hrec |-; refine .intro hrec.1 ?_
         cases hout : runGeneralWavesAux hasMacros step fuel (passNum + 1) st' with
         | converged s' w =>
           rw [hout] at hrec; rcases hrec.2 with ⟨hf, hlo, hhi⟩
@@ -3377,8 +2766,7 @@ theorem runGeneralWavesAux_terminates_bounded {State : Type}
         | cycleError s' w =>
           rw [hout] at hrec; rcases hrec.2 with ⟨hf, hlo, hhi⟩
           exact ⟨hf, by omega, hhi⟩
-        | depthLimitExceeded s' w =>
-          rw [hout] at hrec; exact hrec.2
+        | depthLimitExceeded s' w => rw [hout] at hrec; exact hrec.2
 
 /-- Top-level corollary: `runGeneralWaves` unconditionally terminates in `≤ 16` waves. -/
 theorem runGeneralWaves_terminates_bounded {State : Type}
@@ -3413,13 +2801,9 @@ def stratifiedStep (deps : Nat → List Nat) (M : List Nat) : Option (List Nat) 
 /-- Full static dependency-stratified wave expander bounded by `MAX_MACRO_WAVES = 16`. -/
 def runStratifiedWaves (deps : Nat → List Nat) (M : List Nat) : WaveOutcome (List Nat) :=
   runGeneralWaves (fun xs => !xs.isEmpty) (stratifiedStep deps) M
-
-private theorem list_filter_partition_length {α : Type} (p : α → Bool) (xs : List α) :
+private theorem list_filter_partition_length {a : Type} (p : a -> Bool) (xs : List a) :
     (xs.filter p).length + (xs.filter (fun x => !p x)).length = xs.length := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih =>
-    cases hp : p x <;> simp [List.filter, hp] <;> omega
+  induction xs with | nil => rfl | cons x xs ih => cases hp : p x <;> simp [List.filter, hp] <;> omega
 
 /-- Exact partition conservation: `|ready| + |defer| = |M|`. -/
 theorem ready_plus_defer_length (deps : Nat → List Nat) (M : List Nat) :
@@ -3431,11 +2815,8 @@ theorem ready_plus_defer_length (deps : Nat → List Nat) (M : List Nat) :
 theorem deferMacros_length_lt_of_ready (deps : Nat → List Nat) (M : List Nat)
     (hready : (readyMacros deps M).isEmpty = false) :
     (deferMacros deps M).length < M.length := by
-  have hsum := ready_plus_defer_length deps M
-  have hpos : 0 < (readyMacros deps M).length := by
-    cases h : readyMacros deps M with
-    | nil => rw [h] at hready; cases hready
-    | cons _ _ => simp
+  have hsum := ready_plus_defer_length deps M; have hpos : 0 < (readyMacros deps M).length := by
+    cases h : readyMacros deps M with | nil => rw [h] at hready; cases hready | cons _ _ => simp
   omega
 
 /-- A finite static macro dependency DAG of depth `≤ d` over active macro set `M`:
@@ -3445,44 +2826,27 @@ def HasDAGDepth (deps : Nat → List Nat) (M : List Nat) (d : Nat) : Prop :=
   ∃ rank : Nat → Nat,
     (∀ m ∈ M, rank m < d) ∧
     (∀ m ∈ M, ∀ u ∈ deps m, u ∈ M → rank u < rank m)
-
 private theorem isReady_true_iff (deps : Nat → List Nat) (M : List Nat) (m : Nat) :
     isReady deps M m = true ↔ ∀ u ∈ deps m, u ∉ M := by
-  unfold isReady
-  rw [List.all_eq_true]
-  constructor
-  · intro h u hu hmem
-    have h1 := h u hu
-    have h2 : M.contains u = true := List.contains_iff_mem.mpr hmem
-    rw [h2] at h1
+  unfold isReady; rw [List.all_eq_true]; constructor
+  . intro h u hu hmem; have h1 := h u hu; have h2 : M.contains u = true := List.contains_iff_mem.mpr hmem; rw [h2] at h1
     cases h1
-  · intro h u hu
-    cases hc : M.contains u with
-    | false => rfl
-    | true => exact absurd (List.contains_iff_mem.mp hc) (h u hu)
-
+  . intro h u hu
+    cases hc : M.contains u with | false => rfl | true => exact absurd (List.contains_iff_mem.mp hc) (h u hu)
 private theorem exists_min_rank {M : List Nat} (hne : M ≠ []) (rank : Nat → Nat) :
     ∃ m ∈ M, ∀ x ∈ M, rank m ≤ rank x := by
   induction M with
-  | nil => exact absurd rfl hne
-  | cons a rest ih =>
+  | nil => exact absurd rfl hne | cons a rest ih =>
     cases rest with
     | nil =>
       exact ⟨a, List.mem_cons_self .., fun x hx => by
         simp only [List.mem_singleton] at hx; subst hx; exact Nat.le_refl _⟩
     | cons b bs =>
-      have ⟨m, hm, hmin⟩ := ih (by simp)
-      by_cases hle : rank a ≤ rank m
-      · refine ⟨a, List.mem_cons_self .., fun x hx => ?_⟩
-        rw [List.mem_cons] at hx
-        rcases hx with rfl | htail
-        · exact Nat.le_refl _
-        · exact Nat.le_trans hle (hmin x htail)
-      · refine ⟨m, List.mem_cons_of_mem _ hm, fun x hx => ?_⟩
-        rw [List.mem_cons] at hx
-        rcases hx with rfl | htail
-        · omega
-        · exact hmin x htail
+      (cases (ih (by simp)); rename_i m hT1; cases hT1; rename_i hm hmin); by_cases hle : rank a <= rank m
+      . (refine .intro a (.intro (List.mem_cons_self ..) (fun x hx => ?_))); rw [List.mem_cons] at hx
+        (rcases hx with rfl | htail); (. exact Nat.le_refl _); . exact Nat.le_trans hle (hmin x htail)
+      . (refine .intro m (.intro (List.mem_cons_of_mem _ hm) (fun x hx => ?_))); rw [List.mem_cons] at hx
+        (rcases hx with rfl | htail); (. omega); . exact hmin x htail
 
 /-- Any nonempty DAG-stratified active macro set has at least one ready macro,
     so the wave makes strict cardinality progress (`|defer| < |M|`). -/
@@ -3492,16 +2856,10 @@ theorem dag_nonempty_has_ready (deps : Nat → List Nat) (M : List Nat) (d : Nat
   rcases hdag with ⟨rank, _, hord⟩
   have ⟨m, hm, hmin⟩ := exists_min_rank hne rank
   have hrm : isReady deps M m = true := by
-    rw [isReady_true_iff]
-    intro u hu hum
-    have hlt := hord m hm u hu hum
-    have hle := hmin u hum
-    omega
+    rw [isReady_true_iff]; intro u hu hum; have hlt := hord m hm u hu hum; have hle := hmin u hum; omega
   have hmem : m ∈ readyMacros deps M := List.mem_filter.mpr ⟨hm, hrm⟩
   have hne_r : (readyMacros deps M).isEmpty = false := by
-    cases hr : readyMacros deps M with
-    | nil => rw [hr] at hmem; cases hmem
-    | cons _ _ => rfl
+    cases hr : readyMacros deps M with | nil => rw [hr] at hmem; cases hmem | cons _ _ => rfl
   exact ⟨hne_r, deferMacros_length_lt_of_ready deps M hne_r⟩
 
 /-- One wave strictly decreases DAG depth by at least 1: every macro of rank `0` is eliminated,
@@ -3509,44 +2867,25 @@ theorem dag_nonempty_has_ready (deps : Nat → List Nat) (M : List Nat) (d : Nat
 theorem dag_depth_decreases_one_wave (deps : Nat → List Nat) (M : List Nat) (d : Nat)
     (hdag : HasDAGDepth deps M (d + 1)) :
     HasDAGDepth deps (deferMacros deps M) d := by
-  rcases hdag with ⟨rank, hbound, hord⟩
-  refine ⟨fun x => rank x - 1, ?_, ?_⟩
-  · intro m hm
-    rw [deferMacros, List.mem_filter] at hm
-    rcases hm with ⟨hmM, hnotr⟩
-    have hlt := hbound m hmM
+  cases hdag; rename_i rank hT1; cases hT1; rename_i hbound hord; refine .intro (fun x => rank x - 1) (.intro ?_ ?_)
+  . intro m hm; rw [deferMacros, List.mem_filter] at hm; cases hm; rename_i hmM hnotr; have hlt := hbound m hmM
     have hpos : 0 < rank m := by
       cases hr : rank m with
       | zero =>
         have hready : isReady deps M m = true := by
-          rw [isReady_true_iff]
-          intro u hu hum
-          have hlt0 := hord m hmM u hu hum
-          omega
-        rw [hready] at hnotr
-        cases hnotr
+          rw [isReady_true_iff]; intro u hu hum; have hlt0 := hord m hmM u hu hum; omega
+        rw [hready] at hnotr; cases hnotr
       | succ k => omega
-    dsimp only
-    omega
-  · intro m hm u hu huM'
-    rw [deferMacros, List.mem_filter] at hm huM'
-    rcases hm with ⟨hmM, _⟩
-    rcases huM' with ⟨huM, hunotr⟩
-    have hlt := hord m hmM u hu huM
-    have hupos : 0 < rank u := by
+    dsimp only; omega
+  . intro m hm u hu huM'; rw [deferMacros, List.mem_filter] at hm huM'; cases hm; rename_i hmM _
+    cases huM'; rename_i huM hunotr; have hlt := hord m hmM u hu huM; have hupos : 0 < rank u := by
       cases hr : rank u with
       | zero =>
         have hready : isReady deps M u = true := by
-          rw [isReady_true_iff]
-          intro v hv hvm
-          have hlt0 := hord u huM v hv hvm
-          omega
-        rw [hready] at hunotr
-        cases hunotr
+          rw [isReady_true_iff]; intro v hv hvm; have hlt0 := hord u huM v hv hvm; omega
+        rw [hready] at hunotr; cases hunotr
       | succ k => omega
-    dsimp only
-    omega
-
+    dsimp only; omega
 private theorem runStratified_dag_aux (deps : Nat → List Nat) (d : Nat) :
     ∀ (fuel passNum : Nat) (M : List Nat),
       HasDAGDepth deps M d →
@@ -3556,26 +2895,15 @@ private theorem runStratified_dag_aux (deps : Nat → List Nat) (d : Nat) :
            passNum ≤ w ∧ w ≤ passNum + d := by
   induction d with
   | zero =>
-    intro fuel passNum M hdag _
-    rcases hdag with ⟨rank, hbound, _⟩
-    have hnil : M = [] := by
-      cases M with
-      | nil => rfl
-      | cons m _ =>
-        have := hbound m (List.mem_cons_self ..)
-        omega
-    subst hnil
-    refine ⟨passNum, ?_, Nat.le_refl _, Nat.le_refl _⟩
+    intro fuel passNum M hdag _; cases hdag; rename_i rank hT1; cases hT1; rename_i hbound _
+    have hnil : M = [] := by cases M with | nil => rfl | cons m _ => have := hbound m (List.mem_cons_self ..); omega
+    subst hnil; refine .intro passNum (.intro ?_ (.intro (Nat.le_refl _) (Nat.le_refl _)))
     cases fuel <;> simp [runGeneralWavesAux]
   | succ d ih =>
-    intro fuel passNum M hdag hle
-    cases fuel with
-    | zero => omega
-    | succ fuel' =>
+    intro fuel passNum M hdag hle; cases fuel with
+    | zero => omega | succ fuel' =>
       cases M with
-      | nil =>
-        refine ⟨passNum, ?_, Nat.le_refl _, by omega⟩
-        simp [runGeneralWavesAux]
+      | nil => (refine .intro passNum (.intro ?_ (.intro (Nat.le_refl _) (by omega)))); simp [runGeneralWavesAux]
       | cons m ms =>
         have ⟨hready, _⟩ := dag_nonempty_has_ready deps (m :: ms) (d + 1) (by simp) hdag
         have hdag' := dag_depth_decreases_one_wave deps (m :: ms) d hdag
@@ -3605,50 +2933,34 @@ theorem runStratifiedWaves_converges_in_dag_depth
 inductive PathIn (deps : Nat → List Nat) (M : List Nat) : Nat → Nat → Prop where
   | step  {u v : Nat}   : u ∈ M → v ∈ M → v ∈ deps u → PathIn deps M u v
   | trans {u v w : Nat} : PathIn deps M u v → PathIn deps M v w → PathIn deps M u w
-
 private theorem PathIn.mem_left {deps : Nat → List Nat} {M : List Nat} {u v : Nat}
     (hp : PathIn deps M u v) : u ∈ M := by
-  induction hp with
-  | step ha _ _ => exact ha
-  | trans _ _ ih1 _ => exact ih1
+  induction hp with | step ha _ _ => exact ha | trans _ _ ih1 _ => exact ih1
 
 /-- A directed dependency cycle inside active macro set `M`. -/
 def HasCycleIn (deps : Nat → List Nat) (M : List Nat) : Prop :=
   ∃ u, PathIn deps M u u
-
-private theorem filter_ne_length_lt {α : Type} [DecidableEq α] {x : α} {ys : List α}
+private theorem filter_ne_length_lt {a : Type} [DecidableEq a] {x : a} {ys : List a}
     (hx : x ∈ ys) :
     (ys.filter (fun y => decide (y ≠ x))).length < ys.length := by
   induction ys with
-  | nil => cases hx
-  | cons y ys ih =>
-    rw [List.mem_cons] at hx
-    rcases hx with rfl | htail
-    · have hne : decide (x ≠ x) = false := decide_eq_false (fun h => h rfl)
+  | nil => cases hx | cons y ys ih =>
+    rw [List.mem_cons] at hx; rcases hx with rfl | htail
+    . have hne : decide (Ne x x) = false := decide_eq_false (fun h => h rfl)
       simp only [List.filter, hne, List.length_cons]
-      have hle : (ys.filter (fun z => decide (z ≠ x))).length ≤ ys.length :=
-        List.length_filter_le _ _
-      omega
-    · have hlt := ih htail
-      dsimp only [List.filter]
+      (have hle : (ys.filter (fun z => decide (Ne z x))).length <= ys.length := List.length_filter_le _ _); omega
+    . have hlt := ih htail; dsimp only [List.filter]
       cases hdec : decide (y ≠ x) <;> simp only [List.length_cons] <;> omega
-
 private theorem mem_iff_exists_getElem {α : Type} {x : α} {xs : List α} :
     x ∈ xs ↔ ∃ (i : Nat) (hi : i < xs.length), xs[i] = x := by
   induction xs with
-  | nil => simp
-  | cons a xs ih =>
+  | nil => simp | cons a xs ih =>
     constructor
-    · intro h
-      rw [List.mem_cons] at h
-      rcases h with rfl | htail
-      · exact ⟨0, by simp, rfl⟩
-      · rcases ih.mp htail with ⟨i, hi, heq⟩
+    . intro h; rw [List.mem_cons] at h; (rcases h with rfl | htail); . exact .intro 0 (.intro (by simp) rfl)
+      . cases (ih.mp htail); rename_i i hT1; cases hT1; rename_i hi heq
         exact ⟨i + 1, by simp; omega, by simpa using heq⟩
-    · rintro ⟨i, hi, heq⟩
-      cases i with
-      | zero => simp at heq; subst heq; exact List.mem_cons_self ..
-      | succ i' =>
+    . intro hT1; cases hT1; rename_i i hT2; cases hT2; rename_i hi heq; cases i with
+      | zero => simp at heq; subst heq; exact List.mem_cons_self .. | succ i' =>
         have hi' : i' < xs.length := by simp at hi; omega
         exact List.mem_cons_of_mem _ (ih.mpr ⟨i', hi', by simpa using heq⟩)
 
@@ -3659,102 +2971,74 @@ theorem list_pigeonhole {α : Type} [DecidableEq α] (xs ys : List α)
     (hsub : ∀ x ∈ xs, x ∈ ys) (hlen : ys.length < xs.length) :
     ∃ (i j : Nat) (hi : i < xs.length) (hj : j < xs.length), i < j ∧ xs[i] = xs[j] := by
   induction xs generalizing ys with
-  | nil => simp at hlen
-  | cons x xs ih =>
+  | nil => simp at hlen | cons x xs ih =>
     by_cases hx : x ∈ xs
-    · rcases mem_iff_exists_getElem.mp hx with ⟨k, hk, hkeq⟩
+    . cases (mem_iff_exists_getElem.mp hx); rename_i k hT1; cases hT1; rename_i hk hkeq
       exact ⟨0, k + 1, by simp, by simp; omega, by omega, by simpa using hkeq.symm⟩
-    · let ys' := ys.filter (fun y => decide (y ≠ x))
+    . let ys' := ys.filter (fun y => decide (Ne y x))
       have hxys : x ∈ ys := hsub x (List.mem_cons_self ..)
       have hlt_ys : ys'.length < ys.length := filter_ne_length_lt hxys
       have hsub' : ∀ z ∈ xs, z ∈ ys' := by
         intro z hz
         have hzne : z ≠ x := fun h => hx (h ▸ hz)
         exact List.mem_filter.mpr ⟨hsub z (List.mem_cons_of_mem _ hz), decide_eq_true hzne⟩
-      have hlen' : ys'.length < xs.length := by
-        simp only [List.length_cons] at hlen; omega
+      have hlen' : ys'.length < xs.length := by simp only [List.length_cons] at hlen; omega
       rcases ih ys' hsub' hlen' with ⟨i, j, hi, hj, hij, heq⟩
       exact ⟨i + 1, j + 1, by simp; omega, by simp; omega, by omega, by simpa using heq⟩
-
 private def nextActiveDep (deps : Nat → List Nat) (M : List Nat) (u : Nat) : Option Nat :=
   (deps u).find? (fun v => M.contains v)
-
 private theorem nextActiveDep_some_of_not_ready (deps : Nat → List Nat) (M : List Nat) (u : Nat)
     (hnot : isReady deps M u = false) :
     ∃ v, nextActiveDep deps M u = some v ∧ v ∈ deps u ∧ v ∈ M := by
-  unfold isReady at hnot
-  cases hf : nextActiveDep deps M u with
+  unfold isReady at hnot; cases hf : nextActiveDep deps M u with
   | some v =>
     unfold nextActiveDep at hf
-    exact ⟨v, rfl, List.mem_of_find?_eq_some hf,
-      List.contains_iff_mem.mp (List.find?_some hf)⟩
+    exact .intro v (.intro rfl (.intro (List.mem_of_find?_eq_some hf) (List.contains_iff_mem.mp (List.find?_some hf))))
   | none =>
-    unfold nextActiveDep at hf
-    have hall : (deps u).all (fun v => !M.contains v) = true := by
-      simp_all
-    rw [hall] at hnot
-    cases hnot
-
+    unfold nextActiveDep at hf; have hall : (deps u).all (fun v => !M.contains v) = true := by simp_all
+    rw [hall] at hnot; cases hnot
 private def stepWalk (deps : Nat → List Nat) (M : List Nat) : Nat → Nat → List Nat
   | 0, u => [u]
   | k + 1, u =>
     match nextActiveDep deps M u with
     | some v => u :: stepWalk deps M k v
     | none   => [u]
-
-private theorem stepWalk_props (deps : Nat → List Nat) (M : List Nat)
-    (hnoReady : ∀ u ∈ M, isReady deps M u = false) :
-    ∀ k u, u ∈ M →
-      (stepWalk deps M k u).length = k + 1 ∧
-      (∀ x ∈ stepWalk deps M k u, x ∈ M) ∧
-      (∀ i j (hi : i < (stepWalk deps M k u).length) (hj : j < (stepWalk deps M k u).length),
-        i < j → PathIn deps M (stepWalk deps M k u)[i] (stepWalk deps M k u)[j]) := by
-  intro k
-  induction k with
+private theorem stepWalk_props (deps : Nat -> List Nat) (M : List Nat) (hnoReady : forall u, Membership.mem M u ->
+    isReady deps M u = false) : forall k u, Membership.mem M u -> (stepWalk deps M k u).length = k + 1 /\ (forall x,
+    Membership.mem (stepWalk deps M k u) x -> Membership.mem M x) /\ (forall i j (hi : i < (stepWalk deps M k u).length)
+    (hj : j < (stepWalk deps M k u).length), i < j -> PathIn deps M (stepWalk deps M k u)[i] (stepWalk deps M k u)[j])
+    := by
+  intro k; induction k with
   | zero =>
-    intro u hu
-    refine ⟨rfl, ?_, ?_⟩
-    · intro x hx; simp [stepWalk] at hx; subst hx; exact hu
-    · intro i j hi hj hij; simp [stepWalk] at hj; omega
+    intro u hu; refine .intro rfl (.intro ?_ ?_); . intro x hx; simp [stepWalk] at hx; subst hx; exact hu
+    . intro i j hi hj hij; simp [stepWalk] at hj; omega
   | succ k ih =>
     intro u hu
     have ⟨v, hv_eq, hv_dep, hvM⟩ := nextActiveDep_some_of_not_ready deps M u (hnoReady u hu)
     have ⟨hlen, hmem, hpath⟩ := ih v hvM
-    have hsw : stepWalk deps M (k + 1) u = u :: stepWalk deps M k v := by
-      simp [stepWalk, hv_eq]
+    have hsw : stepWalk deps M (k + 1) u = u :: stepWalk deps M k v := by simp [stepWalk, hv_eq]
     have hhead : (stepWalk deps M k v)[0]'(by omega) = v := by
       cases k with
-      | zero => rfl
-      | succ k' =>
+      | zero => rfl | succ k' =>
         have ⟨w, hw_eq, _, _⟩ := nextActiveDep_some_of_not_ready deps M v (hnoReady v hvM)
         simp [stepWalk, hw_eq]
     refine ⟨by simp [hsw, hlen], ?_, ?_⟩
-    · intro x hx
-      rw [hsw] at hx
-      simp only [List.mem_cons] at hx
-      rcases hx with rfl | htail
-      · exact hu
-      · exact hmem x htail
-    · intro i j hi hj hij
-      cases i with
+    . intro x hx; rw [hsw] at hx; simp only [List.mem_cons] at hx; (rcases hx with rfl | htail); . exact hu
+      . exact hmem x htail
+    . intro i j hi hj hij; cases i with
       | zero =>
         cases j with
-        | zero => omega
-        | succ j' =>
+        | zero => omega | succ j' =>
           have hj' : j' < (stepWalk deps M k v).length := by rw [hsw] at hj; simp at hj; omega
           have hstep : PathIn deps M u v := PathIn.step hu hvM hv_dep
           have hgoal : PathIn deps M u (stepWalk deps M k v)[j'] := by
             cases j' with
-            | zero => rw [hhead]; exact hstep
-            | succ j'' =>
-              have hp := hpath 0 (j'' + 1) (by omega) hj' (by omega)
-              rw [hhead] at hp
-              exact PathIn.trans hstep hp
+            | zero => rw [hhead]; exact hstep | succ j'' =>
+              (have hp := hpath 0 (j'' + 1) (by omega) hj' (by omega)); rw [hhead] at hp; exact PathIn.trans hstep hp
           simpa [hsw] using hgoal
       | succ i' =>
         cases j with
-        | zero => omega
-        | succ j' =>
+        | zero => omega | succ j' =>
           have hi' : i' < (stepWalk deps M k v).length := by rw [hsw] at hi; simp at hi; omega
           have hj' : j' < (stepWalk deps M k v).length := by rw [hsw] at hj; simp at hj; omega
           simpa [hsw] using hpath i' j' hi' hj' (by omega)
@@ -3766,26 +3050,18 @@ theorem empty_ready_implies_has_cycle (deps : Nat → List Nat) (M : List Nat)
     (hne : M ≠ []) (hno : (readyMacros deps M).isEmpty = true) :
     HasCycleIn deps M := by
   have hnoReady : ∀ u ∈ M, isReady deps M u = false := by
-    intro u hu
-    cases hr : isReady deps M u with
-    | false => rfl
-    | true =>
+    intro u hu; cases hr : isReady deps M u with
+    | false => rfl | true =>
       have hmem : u ∈ readyMacros deps M := List.mem_filter.mpr ⟨hu, hr⟩
-      cases hrm : readyMacros deps M with
-      | nil => rw [hrm] at hmem; cases hmem
-      | cons _ _ => rw [hrm] at hno; cases hno
+      cases hrm : readyMacros deps M with | nil => rw [hrm] at hmem; cases hmem | cons _ _ => rw [hrm] at hno; cases hno
   cases M with
-  | nil => exact absurd rfl hne
-  | cons u0 rest =>
-    let M0 := u0 :: rest
-    have hu0 : u0 ∈ M0 := List.mem_cons_self ..
+  | nil => exact absurd rfl hne | cons u0 rest =>
+    let M0 := u0 :: rest; have hu0 : Membership.mem M0 u0 := List.mem_cons_self ..
     have ⟨hlen, hmem, hpath⟩ := stepWalk_props deps M0 hnoReady M0.length u0 hu0
     have hgt : M0.length < (stepWalk deps M0 M0.length u0).length := by omega
     rcases list_pigeonhole (stepWalk deps M0 M0.length u0) M0 hmem hgt with
       ⟨i, j, hi, hj, hij, heq⟩
-    have hp := hpath i j hi hj hij
-    rw [← heq] at hp
-    exact ⟨(stepWalk deps M0 M0.length u0)[i], hp⟩
+    have hp := hpath i j hi hj hij; rw [<- heq] at hp; exact .intro ((stepWalk deps M0 M0.length u0)[i]) hp
 
 /-- Contrapositive: any nonempty cycle-free macro set makes strict cardinality progress! -/
 theorem acyclic_nonempty_strict_progress (deps : Nat → List Nat) (M : List Nat)
@@ -3794,40 +3070,28 @@ theorem acyclic_nonempty_strict_progress (deps : Nat → List Nat) (M : List Nat
   cases hr : (readyMacros deps M).isEmpty with
   | true => exact absurd (empty_ready_implies_has_cycle deps M hne hr) hacyc
   | false => exact ⟨rfl, deferMacros_length_lt_of_ready deps M hr⟩
-
 private theorem pathIn_preserved_in_defer (deps : Nat → List Nat) (M : List Nat)
     {u v : Nat} (hp : PathIn deps M u v) (hback : PathIn deps M v u) :
     PathIn deps (deferMacros deps M) u v := by
   have mem_defer_of_out : ∀ {a b : Nat}, a ∈ M → b ∈ M → b ∈ deps a → a ∈ deferMacros deps M := by
-    intro a b ha hb hdep
-    rw [deferMacros, List.mem_filter]
-    refine ⟨ha, ?_⟩
-    cases hr : isReady deps M a with
-    | false => rfl
-    | true => exact absurd hb ((isReady_true_iff deps M a).mp hr b hdep)
+    intro a b ha hb hdep; rw [deferMacros, List.mem_filter]; refine .intro ha ?_
+    cases hr : isReady deps M a with | false => rfl | true => exact absurd hb ((isReady_true_iff deps M a).mp hr b hdep)
   have mem_defer_of_path : ∀ {a b : Nat}, PathIn deps M a b → a ∈ deferMacros deps M := by
     intro a b hab
-    induction hab with
-    | step ha hb hdep => exact mem_defer_of_out ha hb hdep
-    | trans _ _ ih1 _ => exact ih1
+    induction hab with | step ha hb hdep => exact mem_defer_of_out ha hb hdep | trans _ _ ih1 _ => exact ih1
   have hlift : ∀ {a b : Nat}, PathIn deps M a b → b ∈ deferMacros deps M →
       PathIn deps (deferMacros deps M) a b := by
     intro a b hab
     induction hab with
-    | step ha hb hdep =>
-      intro hb'
-      exact PathIn.step (mem_defer_of_out ha hb hdep) hb' hdep
-    | trans h1 h2 ih1 ih2 =>
-      intro hc'
-      exact PathIn.trans (ih1 (mem_defer_of_path h2)) (ih2 hc')
+    | step ha hb hdep => intro hb'; exact PathIn.step (mem_defer_of_out ha hb hdep) hb' hdep
+    | trans h1 h2 ih1 ih2 => intro hc'; exact PathIn.trans (ih1 (mem_defer_of_path h2)) (ih2 hc')
   exact hlift hp (mem_defer_of_path hback)
 
 /-- Cycle Invariance: any directed dependency cycle in `M` survives in `deferMacros deps M`. -/
 theorem cycle_preserved_by_wave (deps : Nat → List Nat) (M : List Nat)
     (hcyc : HasCycleIn deps M) :
     HasCycleIn deps (deferMacros deps M) := by
-  rcases hcyc with ⟨u, hu⟩
-  exact ⟨u, pathIn_preserved_in_defer deps M hu hu⟩
+  cases hcyc; rename_i u hu; exact .intro u (pathIn_preserved_in_defer deps M hu hu)
 
 /-- Cycle-Detection Completeness: if `M` contains a directed dependency cycle,
     `runStratifiedWaves` can NEVER converge to the empty macro set `[]`. -/
@@ -3837,25 +3101,17 @@ theorem cycle_never_converges (deps : Nat → List Nat) (fuel passNum : Nat) (M 
       .converged s' w := by
   induction fuel generalizing passNum M with
   | zero =>
-    intro s' w hconv
-    rcases hcyc with ⟨u, hu⟩
-    have ha : u ∈ M := PathIn.mem_left hu
+    intro s' w hconv; cases hcyc; rename_i u hu; have ha : Membership.mem M u := PathIn.mem_left hu
     have hise : M.isEmpty = false := by cases M with | nil => cases ha | cons _ _ => rfl
     unfold runGeneralWavesAux at hconv
-    simp only [hise, Bool.not_false, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hconv
-    cases hconv
+    simp only [hise, Bool.not_false, Bool.not_true, Bool.false_eq_true, reduceIte] at hconv; cases hconv
   | succ fuel ih =>
-    intro s' w hconv
-    rcases hcyc with ⟨u, hu⟩
-    have ha : u ∈ M := PathIn.mem_left hu
+    intro s' w hconv; cases hcyc; rename_i u hu; have ha : Membership.mem M u := PathIn.mem_left hu
     have hise : M.isEmpty = false := by cases M with | nil => cases ha | cons _ _ => rfl
     unfold runGeneralWavesAux at hconv
-    simp only [hise, Bool.not_false, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
-               stratifiedStep] at hconv
+    simp only [hise, Bool.not_false, Bool.not_true, Bool.false_eq_true, reduceIte, stratifiedStep] at hconv
     cases hr : (readyMacros deps M).isEmpty with
-    | true =>
-      rw [hr] at hconv; simp at hconv
-    | false =>
+    | true => rw [hr] at hconv; simp at hconv | false =>
       rw [hr] at hconv; simp only [Bool.false_eq_true, ↓reduceIte] at hconv
       exact ih (passNum + 1) (deferMacros deps M) (cycle_preserved_by_wave deps M ⟨u, hu⟩) s' w hconv
 
@@ -3873,7 +3129,7 @@ theorem multi_wave_concrete_witnesses :
     runStratifiedWaves wide20 (List.range 20) = .converged [] 2 ∧
     runStratifiedWaves cyc2 [0, 1] = .cycleError [0, 1] 0 ∧
     runStratifiedWaves chain3 (List.range 17) = .depthLimitExceeded [16] 16 := by
-  decide
+  decide +kernel
 
 
 /-! ============================================================================
@@ -3912,31 +3168,16 @@ theorem multi_wave_concrete_witnesses :
 private theorem strStartsWithCI_of_strEqCI {s t pfx : String}
     (h : strEqCI s t = true) :
     strStartsWithCI s pfx = strStartsWithCI t pfx := by
-  have heq : lowerChars s.toList = lowerChars t.toList := beq_iff_eq.mp h
-  unfold strStartsWithCI
-  rw [heq]
-
+  have heq : lowerChars s.toList = lowerChars t.toList := beq_iff_eq.mp h; unfold strStartsWithCI; rw [heq]
 private theorem disjoint_of_strStartsWithCI {s t pfx : String}
     (hs : strStartsWithCI s pfx = false) (ht : strStartsWithCI t pfx = true) :
     strEqCI s t = false ∧ s ≠ t := by
   have hci : strEqCI s t = false := by
     cases h : strEqCI s t with
-    | false => rfl
-    | true =>
-      have hst := strStartsWithCI_of_strEqCI (pfx := pfx) h
-      rw [hs, ht] at hst
-      cases hst
-  refine ⟨hci, ?_⟩
-  intro heq
-  subst heq
-  rw [hs] at ht
-  cases ht
-
+    | false => rfl | true => have hst := strStartsWithCI_of_strEqCI (pfx := pfx) h; rw [hs, ht] at hst; cases hst
+  refine .intro hci ?_; intro heq; subst heq; rw [hs] at ht; cases ht
 private theorem isAsciiDigit_ne_colon {c : Char} (h : isAsciiDigit c = true) : c ≠ ':' := by
-  intro heq
-  subst heq
-  cases h
-
+  intro heq; subst heq; cases h
 private def parseDecUntilColon : List Char → Bool → Nat → Option (Nat × List Char)
   | [], _, _ => none
   | c :: cs, hasDigit, acc =>
@@ -3946,118 +3187,79 @@ private def parseDecUntilColon : List Char → Bool → Nat → Option (Nat × L
         parseDecUntilColon cs true (acc * 10 + (c.toNat - 48))
       else
         none
-
 private theorem parseDecUntilColon_append_digits (ds rest : List Char) (hasDigit : Bool) (acc : Nat)
     (hds : ∀ c ∈ ds, isAsciiDigit c = true) :
     parseDecUntilColon (ds ++ rest) hasDigit acc =
       parseDecUntilColon rest (hasDigit || !ds.isEmpty) (foldDecDigits ds acc) := by
   induction ds generalizing hasDigit acc with
-  | nil => simp [foldDecDigits]
-  | cons c cs ih =>
+  | nil => simp [foldDecDigits] | cons c cs ih =>
     have hc : isAsciiDigit c = true := hds c (List.mem_cons_self ..)
     have hne : (c == ':') = false := beq_false_of_ne (isAsciiDigit_ne_colon hc)
     have hcs : ∀ x ∈ cs, isAsciiDigit x = true := fun x hx => hds x (List.mem_cons_of_mem _ hx)
-    simp only [List.cons_append, parseDecUntilColon, hne, Bool.false_eq_true, ↓reduceIte, hc,
-               foldDecDigits]
-    rw [ih true (acc * 10 + (c.toNat - 48)) hcs]
-    simp
-
+    simp only [List.cons_append, parseDecUntilColon, hne, Bool.false_eq_true, reduceIte, hc, foldDecDigits]
+    rw [ih true (acc * 10 + (c.toNat - 48)) hcs]; simp
 private theorem parseDecUntilColon_natToDecChars (n : Nat) (rest : List Char) :
     parseDecUntilColon (natToDecChars n ++ (':' :: rest)) false 0 = some (n, rest) := by
   have hds : ∀ c ∈ natToDecChars n, isAsciiDigit c = true :=
     fun c hc => (natToDecChars_all_digits n c hc).1
   rw [parseDecUntilColon_append_digits (natToDecChars n) (':' :: rest) false 0 hds]
-  rw [natToDecChars_nonempty n, foldDecDigits_natToDecChars n]
-  rfl
-
+  rw [natToDecChars_nonempty n, foldDecDigits_natToDecChars n]; rfl
 private theorem natToDecChars_colon_inj {n1 n2 : Nat} {r1 r2 : List Char}
     (h : natToDecChars n1 ++ (':' :: r1) = natToDecChars n2 ++ (':' :: r2)) :
     n1 = n2 ∧ r1 = r2 := by
   have hp := congrArg (fun cs => parseDecUntilColon cs false 0) h
-  rw [parseDecUntilColon_natToDecChars, parseDecUntilColon_natToDecChars] at hp
-  exact Prod.mk.inj (Option.some.inj hp)
-
+  rw [parseDecUntilColon_natToDecChars, parseDecUntilColon_natToDecChars] at hp; exact Prod.mk.inj (Option.some.inj hp)
 private theorem natToDecChars_inj {n1 n2 : Nat}
     (h : natToDecChars n1 = natToDecChars n2) : n1 = n2 := by
   have hf := congrArg (fun cs => foldDecDigits cs 0) h
-  rw [foldDecDigits_natToDecChars, foldDecDigits_natToDecChars] at hf
-  exact hf
+  rw [foldDecDigits_natToDecChars, foldDecDigits_natToDecChars] at hf; exact hf
 
 -- Exact UTF-8 byte-list representation of Lean `String` matching ALIEN's byte-length strings.
 private def strBytes (s : String) : List UInt8 :=
   s.toByteArray.data.toList
-
-private theorem strBytes_append (s t : String) :
-    strBytes (s ++ t) = strBytes s ++ strBytes t := by
+private theorem strBytes_append (s t : String) : strBytes (s ++ t) = strBytes s ++ strBytes t := by
   simp [strBytes, String.toByteArray_append, ByteArray.data_append, Array.toList_append]
-
-private theorem strBytes_length (s : String) :
-    (strBytes s).length = s.utf8ByteSize := by
-  unfold strBytes
-  rw [Array.length_toList]
-  exact String.size_toByteArray
-
+private theorem strBytes_length (s : String) : (strBytes s).length = s.utf8ByteSize := by
+  unfold strBytes; rw [Array.length_toList]; exact String.size_toByteArray
 private theorem strBytes_inj {s t : String} (h : strBytes s = strBytes t) : s = t := by
-  apply String.toByteArray_inj.mp
-  apply ByteArray.ext_iff.mpr
-  exact Array.toList_inj.mp h
-
-private theorem strBytes_ofList_append (xs ys : List Char) :
-    strBytes (String.ofList (xs ++ ys)) =
-      strBytes (String.ofList xs) ++ strBytes (String.ofList ys) := by
+  apply String.toByteArray_inj.mp; apply ByteArray.ext_iff.mpr; exact Array.toList_inj.mp h
+private theorem strBytes_ofList_append (xs ys : List Char) : strBytes (String.ofList (xs ++ ys)) = strBytes
+    (String.ofList xs) ++ strBytes (String.ofList ys) := by
   simp [strBytes, String.toByteArray_ofList, ByteArray.data_append, Array.toList_append]
-
 private theorem strBytes_digit (d : Nat) (hd : d < 10) :
     strBytes (String.ofList [digitChar d]) = [UInt8.ofNat (48 + d)] := by
   have h : d = 0 ∨ d = 1 ∨ d = 2 ∨ d = 3 ∨ d = 4 ∨
            d = 5 ∨ d = 6 ∨ d = 7 ∨ d = 8 ∨ d = 9 := by omega
-  rcases h with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
-
+  rcases h with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide +kernel
 private def natToDecBytes (n : Nat) : List UInt8 :=
   (natToDecChars n).map (fun c => UInt8.ofNat c.toNat)
-
-private theorem strBytes_natToDecChars (n : Nat) :
-    strBytes (String.ofList (natToDecChars n)) = natToDecBytes n := by
+private theorem strBytes_natToDecChars (n : Nat) : strBytes (String.ofList (natToDecChars n)) = natToDecBytes n := by
   induction n using Nat.strongRecOn with
   | ind n ih =>
-    unfold natToDecBytes natToDecChars
-    split
-    · rename_i hlt
-      simp only [List.map_cons, List.map_nil]
-      rw [strBytes_digit n hlt]
+    unfold natToDecBytes natToDecChars; split
+    . rename_i hlt; simp only [List.map_cons, List.map_nil]; rw [strBytes_digit n hlt]
       have hto : (digitChar n).toNat = 48 + n := by
-        have h := (digitChar_props n hlt).2.2.2
-        have hd := (digitChar_props n hlt).1
-        simp only [isAsciiDigit, decide_eq_true_eq] at hd
-        have hge : 48 ≤ (digitChar n).toNat := by
+        have h := (digitChar_props n hlt).2.2.2; have hd := (digitChar_props n hlt).1
+        simp only [isAsciiDigit, decide_eq_true_eq] at hd; have hge : 48 <= (digitChar n).toNat := by
           change ('0' : Char).toNat ≤ (digitChar n).toNat
           exact hd.1
         omega
       rw [hto]
-    · rename_i hge
-      rw [strBytes_ofList_append, List.map_append]
-      have hrec := ih (n / 10) (by omega)
-      unfold natToDecBytes at hrec
-      rw [hrec, strBytes_digit (n % 10) (Nat.mod_lt n (by omega))]
-      simp only [List.map_cons, List.map_nil]
-      have hlt : n % 10 < 10 := Nat.mod_lt n (by omega)
+    . rename_i hge; rw [strBytes_ofList_append, List.map_append]; have hrec := ih (n / 10) (by omega)
+      unfold natToDecBytes at hrec; rw [hrec, strBytes_digit (n % 10) (Nat.mod_lt n (by omega))]
+      simp only [List.map_cons, List.map_nil]; have hlt : n % 10 < 10 := Nat.mod_lt n (by omega)
       have hto : (digitChar (n % 10)).toNat = 48 + n % 10 := by
-        have h := (digitChar_props (n % 10) hlt).2.2.2
-        have hd := (digitChar_props (n % 10) hlt).1
-        simp only [isAsciiDigit, decide_eq_true_eq] at hd
-        have hge48 : 48 ≤ (digitChar (n % 10)).toNat := by
+        have h := (digitChar_props (n % 10) hlt).2.2.2; have hd := (digitChar_props (n % 10) hlt).1
+        simp only [isAsciiDigit, decide_eq_true_eq] at hd; have hge48 : 48 <= (digitChar (n % 10)).toNat := by
           change ('0' : Char).toNat ≤ (digitChar (n % 10)).toNat
           exact hd.1
         omega
       rw [hto]
-
 private def isAsciiDigitByte (b : UInt8) : Bool :=
   decide (48 ≤ b.toNat ∧ b.toNat ≤ 57)
-
 private def foldDecBytes : List UInt8 → Nat → Nat
   | [], acc => acc
   | b :: bs, acc => foldDecBytes bs (acc * 10 + (b.toNat - 48))
-
 private def parseDecBytesUntilColon : List UInt8 → Bool → Nat → Option (Nat × List UInt8)
   | [], _, _ => none
   | b :: bs, hasDigit, acc =>
@@ -4067,52 +3269,31 @@ private def parseDecBytesUntilColon : List UInt8 → Bool → Nat → Option (Na
         parseDecBytesUntilColon bs true (acc * 10 + (b.toNat - 48))
       else
         none
-
 private theorem parseDecBytesUntilColon_append_digits (ds rest : List UInt8)
     (hasDigit : Bool) (acc : Nat)
     (hds : ∀ b ∈ ds, isAsciiDigitByte b = true) :
     parseDecBytesUntilColon (ds ++ rest) hasDigit acc =
       parseDecBytesUntilColon rest (hasDigit || !ds.isEmpty) (foldDecBytes ds acc) := by
   induction ds generalizing hasDigit acc with
-  | nil => simp [foldDecBytes]
-  | cons b bs ih =>
-    have hb : isAsciiDigitByte b = true := hds b (List.mem_cons_self ..)
-    have hne : (b == 58) = false := by
-      cases h : (b == 58) with
-      | false => rfl
-      | true =>
-        have heq : b = 58 := beq_iff_eq.mp h
-        subst heq
-        cases hb
+  | nil => simp [foldDecBytes] | cons b bs ih =>
+    have hb : isAsciiDigitByte b = true := hds b (List.mem_cons_self ..); have hne : (b == 58) = false := by
+      cases h : (b == 58) with | false => rfl | true => have heq : b = 58 := beq_iff_eq.mp h; subst heq; cases hb
     have hbs : ∀ x ∈ bs, isAsciiDigitByte x = true := fun x hx => hds x (List.mem_cons_of_mem _ hx)
-    simp only [List.cons_append, parseDecBytesUntilColon, hne, Bool.false_eq_true, ↓reduceIte,
-               hb, foldDecBytes]
-    rw [ih true (acc * 10 + (b.toNat - 48)) hbs]
-    simp
-
-private theorem natToDecBytes_props (n : Nat) :
-    (natToDecBytes n).isEmpty = false ∧
-    (∀ b ∈ natToDecBytes n, isAsciiDigitByte b = true) ∧
-    foldDecBytes (natToDecBytes n) 0 = n := by
+    simp only [List.cons_append, parseDecBytesUntilColon, hne, Bool.false_eq_true, reduceIte, hb, foldDecBytes]
+    rw [ih true (acc * 10 + (b.toNat - 48)) hbs]; simp
+private theorem natToDecBytes_props (n : Nat) : (natToDecBytes n).isEmpty = false /\
+    (forall b, Membership.mem (natToDecBytes n) b -> isAsciiDigitByte b = true) /\ foldDecBytes (natToDecBytes n) 0 = n
+    := by
   have hne : (natToDecBytes n).isEmpty = false := by
-    unfold natToDecBytes
-    have h := natToDecChars_nonempty n
-    cases hc : natToDecChars n with
-    | nil => rw [hc] at h; cases h
-    | cons _ _ => rfl
+    unfold natToDecBytes; have h := natToDecChars_nonempty n
+    cases hc : natToDecChars n with | nil => rw [hc] at h; cases h | cons _ _ => rfl
   have hall : ∀ b ∈ natToDecBytes n, isAsciiDigitByte b = true := by
-    intro b hb
-    unfold natToDecBytes at hb
-    rw [List.mem_map] at hb
-    rcases hb with ⟨c, hc, rfl⟩
-    have hd := (natToDecChars_all_digits n c hc).1
-    simp only [isAsciiDigit, decide_eq_true_eq] at hd
-    have hlo : 48 ≤ c.toNat := hd.1
+    intro b hb; unfold natToDecBytes at hb; rw [List.mem_map] at hb
+    cases hb; rename_i c hT1; cases hT1; rename_i hc hT2; subst hT2; have hd := (natToDecChars_all_digits n c hc).1
+    simp only [isAsciiDigit, decide_eq_true_eq] at hd; have hlo : 48 <= c.toNat := hd.1
     have hhi : c.toNat ≤ 57 := hd.2
-    have hmod : (UInt8.ofNat c.toNat).toNat = c.toNat := by
-      exact Nat.mod_eq_of_lt (by omega)
-    simp only [isAsciiDigitByte, hmod, decide_eq_true_eq]
-    exact ⟨hlo, hhi⟩
+    have hmod : (UInt8.ofNat c.toNat).toNat = c.toNat := by exact Nat.mod_eq_of_lt (by omega)
+    simp only [isAsciiDigitByte, hmod, decide_eq_true_eq]; exact .intro hlo hhi
   have hfold : ∀ (cs : List Char) (acc : Nat),
       (∀ c ∈ cs, isAsciiDigit c = true) →
       foldDecBytes (cs.map (fun c => UInt8.ofNat c.toNat)) acc = foldDecDigits cs acc := by
@@ -4120,27 +3301,18 @@ private theorem natToDecBytes_props (n : Nat) :
     induction cs with
     | nil => intro acc _; rfl
     | cons c cs ih =>
-      intro acc hcs
-      have hc := hcs c (List.mem_cons_self ..)
-      simp only [isAsciiDigit, decide_eq_true_eq] at hc
-      have hlo : 48 ≤ c.toNat := hc.1
-      have hhi : c.toNat ≤ 57 := hc.2
-      have hmod : (UInt8.ofNat c.toNat).toNat = c.toNat := by
-        exact Nat.mod_eq_of_lt (by omega)
+      intro acc hcs; have hc := hcs c (List.mem_cons_self ..); simp only [isAsciiDigit, decide_eq_true_eq] at hc
+      have hlo : 48 <= c.toNat := hc.1; have hhi : c.toNat <= 57 := hc.2
+      have hmod : (UInt8.ofNat c.toNat).toNat = c.toNat := by exact Nat.mod_eq_of_lt (by omega)
       simp only [List.map_cons, foldDecBytes, foldDecDigits, hmod]
       exact ih _ (fun x hx => hcs x (List.mem_cons_of_mem _ hx))
-  refine ⟨hne, hall, ?_⟩
-  unfold natToDecBytes
+  refine .intro hne (.intro hall ?_); unfold natToDecBytes
   rw [hfold (natToDecChars n) 0 (fun c hc => (natToDecChars_all_digits n c hc).1)]
   exact foldDecDigits_natToDecChars n
-
 private theorem parseDecBytesUntilColon_natToDecBytes (n : Nat) (rest : List UInt8) :
     parseDecBytesUntilColon (natToDecBytes n ++ (58 :: rest)) false 0 = some (n, rest) := by
   have ⟨hne, hall, hfold⟩ := natToDecBytes_props n
-  rw [parseDecBytesUntilColon_append_digits (natToDecBytes n) (58 :: rest) false 0 hall]
-  rw [hne, hfold]
-  rfl
-
+  rw [parseDecBytesUntilColon_append_digits (natToDecBytes n) (58 :: rest) false 0 hall]; rw [hne, hfold]; rfl
 private theorem natToDecBytes_colon_inj {n1 n2 : Nat} {r1 r2 : List UInt8}
     (h : natToDecBytes n1 ++ (58 :: r1) = natToDecBytes n2 ++ (58 :: r2)) :
     n1 = n2 ∧ r1 = r2 := by
@@ -4191,7 +3363,6 @@ def scanStrChars : List Char → List Char → Option (List Char × List Char)
         | nxt :: rest => scanStrChars rest (unescChar nxt :: acc)
       else
         scanStrChars cs (c :: acc)
-
 private theorem scanStrChars_length_lt :
     ∀ (cs acc dec rest : List Char),
       scanStrChars cs acc = some (dec, rest) → rest.length < cs.length
@@ -4215,56 +3386,40 @@ private theorem scanStrChars_length_lt :
         have ih := scanStrChars_length_lt cs (c :: acc) dec rest h
         simp only [List.length_cons]
         omega
-
 private theorem scanStrChars_escapeStrChars (cs rest acc : List Char) :
     scanStrChars (escapeStrChars cs ++ ('"' :: rest)) acc = some (acc.reverse ++ cs, rest) := by
   induction cs generalizing acc with
   | nil =>
-    simp only [escapeStrChars, List.flatMap_nil, List.nil_append, List.append_nil]
-    unfold scanStrChars
+    simp only [escapeStrChars, List.flatMap_nil, List.nil_append, List.append_nil]; unfold scanStrChars
     simp only [beq_self_eq_true, ↓reduceIte]
   | cons c cs ih =>
-    simp only [escapeStrChars, List.flatMap_cons, List.append_assoc]
-    by_cases h1 : (c == '\\')
-    · have hc : c = '\\' := beq_iff_eq.mp h1
-      subst hc
-      simp only [escChar, beq_self_eq_true, ↓reduceIte, List.cons_append, List.nil_append,
-                 scanStrChars, unescChar]
-      have h := ih ('\\' :: acc)
-      simpa [escapeStrChars, List.reverse_cons, List.append_assoc] using h
-    · by_cases h2 : (c == '"')
-      · have hc : c = '"' := beq_iff_eq.mp h2
-        subst hc
+    simp only [escapeStrChars, List.flatMap_cons, List.append_assoc]; by_cases h1 : (c == '\\')
+    . have hc : c = '\\' := beq_iff_eq.mp h1; subst hc
+      simp only [escChar, beq_self_eq_true, reduceIte, List.cons_append, List.nil_append, scanStrChars, unescChar]
+      have h := ih ('\\' :: acc); simpa [escapeStrChars, List.reverse_cons, List.append_assoc] using h
+    . by_cases h2 : (c == '"')
+      . have hc : c = '"' := beq_iff_eq.mp h2; subst hc
         simp only [escChar, h1, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true,
                    List.cons_append, List.nil_append, scanStrChars, unescChar]
-        have h := ih ('"' :: acc)
-        simpa [escapeStrChars, List.reverse_cons, List.append_assoc] using h
-      · by_cases h3 : (c == '\n')
-        · have hc : c = '\n' := beq_iff_eq.mp h3
-          subst hc
+        have h := ih ('"' :: acc); simpa [escapeStrChars, List.reverse_cons, List.append_assoc] using h
+      . by_cases h3 : (c == '\n')
+        . have hc : c = '\n' := beq_iff_eq.mp h3; subst hc
           simp only [escChar, h1, h2, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true,
                      List.cons_append, List.nil_append, scanStrChars, unescChar]
-          have h := ih ('\n' :: acc)
-          simpa [escapeStrChars, List.reverse_cons, List.append_assoc] using h
-        · by_cases h4 : (c == '\t')
-          · have hc : c = '\t' := beq_iff_eq.mp h4
-            subst hc
+          have h := ih ('\n' :: acc); simpa [escapeStrChars, List.reverse_cons, List.append_assoc] using h
+        . by_cases h4 : (c == '\t')
+          . have hc : c = '\t' := beq_iff_eq.mp h4; subst hc
             simp only [escChar, h1, h2, h3, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true,
                        List.cons_append, List.nil_append, scanStrChars, unescChar]
-            have h := ih ('\t' :: acc)
-            simpa [escapeStrChars, List.reverse_cons, List.append_assoc] using h
-          · by_cases h5 : (c == '\r')
-            · have hc : c = '\r' := beq_iff_eq.mp h5
-              subst hc
+            have h := ih ('\t' :: acc); simpa [escapeStrChars, List.reverse_cons, List.append_assoc] using h
+          . by_cases h5 : (c == '\r')
+            . have hc : c = '\r' := beq_iff_eq.mp h5; subst hc
               simp only [escChar, h1, h2, h3, h4, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true,
                          List.cons_append, List.nil_append, scanStrChars, unescChar]
-              have h := ih ('\r' :: acc)
-              simpa [escapeStrChars, List.reverse_cons, List.append_assoc] using h
+              have h := ih ('\r' :: acc); simpa [escapeStrChars, List.reverse_cons, List.append_assoc] using h
             · simp only [escChar, h1, h2, h3, h4, h5, Bool.false_eq_true, ↓reduceIte,
                          List.cons_append, List.nil_append]
-              unfold scanStrChars
-              simp only [h2, h1, Bool.false_eq_true, ↓reduceIte]
-              have h := ih (c :: acc)
+              unfold scanStrChars; simp only [h2, h1, Bool.false_eq_true, reduceIte]; have h := ih (c :: acc)
               simpa [escapeStrChars, List.reverse_cons, List.append_assoc] using h
 
 /-- Exact String-Literal Escape/Unescape Round-Trip (`xa-std-esc-char` / `xa-std-scan-str`):
@@ -4274,9 +3429,8 @@ private theorem scanStrChars_escapeStrChars (cs rest acc : List Char) :
 theorem formatStrLit_scanStr_roundtrip (s : String) (rest : List Char) :
     scanStrChars (escapeStrChars s.toList ++ ('"' :: rest)) [] = some (s.toList, rest) ∧
     (formatStrLit s).toList = '"' :: (escapeStrChars s.toList ++ ['"']) := by
-  refine ⟨?_, ?_⟩
-  · simpa using scanStrChars_escapeStrChars s.toList rest []
-  · simp [formatStrLit, String.toList_ofList]
+  refine .intro ?_ ?_; . simpa using scanStrChars_escapeStrChars s.toList rest []
+  . simp [formatStrLit, String.toList_ofList]
 
 /-- Exact manifest source packaging matching `xal-package-unit-srcs-loop`
     (`tools/xa_xao_linker.aln:4065-4076`: `(cons "\n" (cons (format-sexp src) acc))`). -/
@@ -4304,41 +3458,24 @@ termination_by cs.length
 decreasing_by
   · simp
   · simp only [List.length_cons]; omega
-
 def parsePackagedUnitSrcs (packaged : String) : Option (List String) :=
   parsePackagedUnitSrcsChars packaged.toList []
-
-private theorem parsePackagedUnitSrcsChars_package (srcs : List String) (acc : List String) :
-    parsePackagedUnitSrcsChars (packageUnitSrcs srcs).toList acc =
-      some (acc.reverse ++ srcs) := by
+private theorem parsePackagedUnitSrcsChars_package (srcs : List String) (acc : List String) : parsePackagedUnitSrcsChars
+    (packageUnitSrcs srcs).toList acc = some (acc.reverse ++ srcs) := by
   induction srcs generalizing acc with
-  | nil =>
-    unfold packageUnitSrcs parsePackagedUnitSrcsChars
-    simp
-  | cons s rest ih =>
+  | nil => unfold packageUnitSrcs parsePackagedUnitSrcsChars; simp | cons s rest ih =>
     have htoList : (packageUnitSrcs (s :: rest)).toList =
         '"' :: (escapeStrChars s.toList ++ ('"' :: ('\n' :: (packageUnitSrcs rest).toList))) := by
-      simp [packageUnitSrcs, formatStrLit, String.toList_append, String.toList_ofList,
-            List.append_assoc]
-    rw [htoList]
-    unfold parsePackagedUnitSrcsChars
-    have hws : ('"' == '\n' || '"' == ' ' || '"' == '\t' || '"' == '\r') = false := by decide
+      simp [packageUnitSrcs, formatStrLit, String.toList_append, String.toList_ofList, List.append_assoc]
+    rw [htoList]; unfold parsePackagedUnitSrcsChars
+    have hws : ('"' == '\n' || '"' == ' ' || '"' == '\t' || '"' == '\r') = false := by decide +kernel
     have hq : ('"' == '"') = true := rfl
     have hscan := (formatStrLit_scanStr_roundtrip s ('\n' :: (packageUnitSrcs rest).toList)).1
-    simp only [hws, Bool.false_eq_true, ↓reduceIte, hq]
-    split
-    · rename_i hnone
-      rw [hscan] at hnone; cases hnone
-    · rename_i decoded rem hsome
-      rw [hscan] at hsome
-      simp only [Option.some.injEq, Prod.mk.injEq] at hsome
-      rcases hsome with ⟨rfl, rfl⟩
-      rw [String.ofList_toList]
-      unfold parsePackagedUnitSrcsChars
-      have hnl : ('\n' == '\n' || '\n' == ' ' || '\n' == '\t' || '\n' == '\r') = true := by decide
-      simp only [hnl, ↓reduceIte]
-      rw [ih (s :: acc)]
-      simp [List.reverse_cons, List.append_assoc]
+    simp only [hws, Bool.false_eq_true, reduceIte, hq]; split; . rename_i hnone; rw [hscan] at hnone; cases hnone
+    . rename_i decoded rem hsome; rw [hscan] at hsome; simp only [Option.some.injEq, Prod.mk.injEq] at hsome
+      cases hsome; rename_i hT1 hT2; subst hT1; subst hT2; rw [String.ofList_toList]; unfold parsePackagedUnitSrcsChars
+      have hnl : ('\n' == '\n' || '\n' == ' ' || '\n' == '\t' || '\n' == '\r') = true := by decide +kernel
+      simp only [hnl, reduceIte]; rw [ih (s :: acc)]; simp [List.reverse_cons, List.append_assoc]
 
 /-- Exact independent per-unit source parser matching `xa-xao-parse-unit-srcs`
     (`src/xa_comp_mod.aln:5628-5636`): parses each unit's string independently via `parseOne`,
@@ -4493,71 +3630,50 @@ def collectUnitMacsLoop (uid : Nat) (modExps : List String) (isReserved : String
 def pickGenMacs (uid : Nat) (modExps : List String) (isReserved : String → Bool)
     (genMacs : List XaoUnitMacro) (mset : List String) : CollectMacsOut :=
   collectUnitMacsLoop uid modExps isReserved genMacs mset []
-
-private theorem collectUnitMacsLoop_spec (uid : Nat) (modExps : List String)
-    (isReserved : String → Bool) :
-    ∀ (ms : List XaoUnitMacro) (mset : List String) (acc : List PreItem)
-      (mset' : List String) (out : List PreItem),
-      collectUnitMacsLoop uid modExps isReserved ms mset acc = .ok mset' out →
-      (∀ k ∈ mset', k ∈ mset ∨
-        ∃ m ∈ ms, m.name = k ∧ m.hasCap = false ∧ isReserved m.name = false ∧
-          isMacExported modExps m = true) ∧
-      (∀ it ∈ out, it ∈ acc ∨
-        ∃ m ∈ ms, it = .mac uid m.name ∧ m.hasCap = false ∧ isReserved m.name = false ∧
-          isMacExported modExps m = true) := by
-  intro ms
-  induction ms with
+private theorem collectUnitMacsLoop_spec (uid : Nat) (modExps : List String) (isReserved : String -> Bool) : forall (ms
+    : List XaoUnitMacro) (mset : List String) (acc : List PreItem) (mset' : List String) (out : List PreItem),
+    collectUnitMacsLoop uid modExps isReserved ms mset acc = .ok mset' out -> (forall k, Membership.mem mset' k ->
+    Membership.mem mset k \/ exists m, Membership.mem ms m /\ m.name = k /\ m.hasCap = false /\ isReserved m.name =
+    false /\ isMacExported modExps m = true) /\ (forall it, Membership.mem out it -> Membership.mem acc it \/ exists m,
+    Membership.mem ms m /\ it = .mac uid m.name /\ m.hasCap = false /\ isReserved m.name = false /\ isMacExported
+    modExps m = true) := by
+  intro ms; induction ms with
   | nil =>
-    intro mset acc mset' out hok
-    simp only [collectUnitMacsLoop, CollectMacsOut.ok.injEq] at hok
+    intro mset acc mset' out hok; simp only [collectUnitMacsLoop, CollectMacsOut.ok.injEq] at hok
     rcases hok with ⟨rfl, rfl⟩
     exact ⟨fun k hk => Or.inl hk, fun it hit => Or.inl (List.mem_reverse.mp hit)⟩
   | cons m rest ih =>
-    intro mset acc mset' out hok
-    unfold collectUnitMacsLoop at hok
-    cases hres : isReserved m.name with
-    | true => simp only [hres, ↓reduceIte] at hok; cases hok
-    | false =>
-      simp only [hres, Bool.false_eq_true, ↓reduceIte] at hok
-      cases hdup : mset.any (fun k => strEqCI k m.name) with
-      | true => simp only [hdup, ↓reduceIte] at hok; cases hok
-      | false =>
-        simp only [hdup, Bool.false_eq_true, ↓reduceIte] at hok
-        cases hcap : m.hasCap with
-        | true => simp only [hcap, ↓reduceIte] at hok; cases hok
-        | false =>
-          simp only [hcap, Bool.false_eq_true, ↓reduceIte] at hok
-          cases hexp : isMacExported modExps m with
+    intro mset acc mset' out hok; unfold collectUnitMacsLoop at hok; cases hres : isReserved m.name with
+    | true => simp only [hres, reduceIte] at hok; cases hok | false =>
+      simp only [hres, Bool.false_eq_true, reduceIte] at hok; cases hdup : mset.any (fun k => strEqCI k m.name) with
+      | true => simp only [hdup, reduceIte] at hok; cases hok | false =>
+        simp only [hdup, Bool.false_eq_true, reduceIte] at hok; cases hcap : m.hasCap with
+        | true => simp only [hcap, reduceIte] at hok; cases hok | false =>
+          simp only [hcap, Bool.false_eq_true, reduceIte] at hok; cases hexp : isMacExported modExps m with
           | true =>
             simp only [hexp, ↓reduceIte] at hok
-            rcases ih (m.name :: mset) (.mac uid m.name :: acc) mset' out hok with ⟨hm, ho⟩
-            refine ⟨?_, ?_⟩
-            · intro k hk
+            cases (ih (m.name :: mset) (.mac uid m.name :: acc) mset' out hok); rename_i hm ho; refine .intro ?_ ?_
+            . intro k hk
               rcases hm k hk with h1 | ⟨m', hm', hspec⟩
-              · rw [List.mem_cons] at h1
-                rcases h1 with rfl | h2
-                · exact Or.inr ⟨m, List.mem_cons_self .., rfl, hcap, hres, hexp⟩
-                · exact Or.inl h2
-              · exact Or.inr ⟨m', List.mem_cons_of_mem _ hm', hspec⟩
-            · intro it hit
+              . rw [List.mem_cons] at h1; rcases h1 with rfl | h2
+                . exact Or.inr (.intro m (.intro (List.mem_cons_self ..) (.intro rfl (.intro hcap (.intro hres hexp)))))
+                . exact Or.inl h2
+              . exact Or.inr (.intro m' (.intro (List.mem_cons_of_mem _ hm') hspec))
+            . intro it hit
               rcases ho it hit with h1 | ⟨m', hm', hspec⟩
-              · rw [List.mem_cons] at h1
-                rcases h1 with rfl | h2
-                · exact Or.inr ⟨m, List.mem_cons_self .., rfl, hcap, hres, hexp⟩
-                · exact Or.inl h2
-              · exact Or.inr ⟨m', List.mem_cons_of_mem _ hm', hspec⟩
+              . rw [List.mem_cons] at h1; rcases h1 with rfl | h2
+                . exact Or.inr (.intro m (.intro (List.mem_cons_self ..) (.intro rfl (.intro hcap (.intro hres hexp)))))
+                . exact Or.inl h2
+              . exact Or.inr (.intro m' (.intro (List.mem_cons_of_mem _ hm') hspec))
           | false =>
-            simp only [hexp, Bool.false_eq_true, ↓reduceIte] at hok
-            rcases ih mset acc mset' out hok with ⟨hm, ho⟩
+            simp only [hexp, Bool.false_eq_true, reduceIte] at hok; cases (ih mset acc mset' out hok); rename_i hm ho
             refine ⟨?_, ?_⟩
-            · intro k hk
+            . intro k hk
               rcases hm k hk with h1 | ⟨m', hm', hspec⟩
-              · exact Or.inl h1
-              · exact Or.inr ⟨m', List.mem_cons_of_mem _ hm', hspec⟩
-            · intro it hit
+              (. exact Or.inl h1); . exact Or.inr (.intro m' (.intro (List.mem_cons_of_mem _ hm') hspec))
+            . intro it hit
               rcases ho it hit with h1 | ⟨m', hm', hspec⟩
-              · exact Or.inl h1
-              · exact Or.inr ⟨m', List.mem_cons_of_mem _ hm', hspec⟩
+              (. exact Or.inl h1); . exact Or.inr (.intro m' (.intro (List.mem_cons_of_mem _ hm') hspec))
 
 /-- Exported-Only `mset` & `pickGenMacs` Purity/Export Soundness
     (`xa-xao-collect-unit-macs` L5218-5242 & `xa-xao-pick-gen-macs` L5418-5441):
@@ -4597,15 +3713,12 @@ theorem collectUnitMacs_and_pickGenMacs_sound
      pickGenMacs 0 ["m/pub"] (fun _ => false) [⟨"m/pub", true⟩] [] =
        .err "defmacro must be pure; capability annotations are not allowed on m/pub") := by
   refine ⟨?_, ?_, ?_, by decide⟩
-  · intro ms mset mset' out hok
+  . intro ms mset mset' out hok
     rcases collectUnitMacsLoop_spec uid modExps isReserved ms mset [] mset' out hok with ⟨hm, ho⟩
-    refine ⟨hm, fun it hit => ?_⟩
-    rcases ho it hit with hnil | hreal
-    · cases hnil
-    · exact hreal
-  · intro m rest mset acc hres hdup hcap hexp
+    (refine .intro hm (fun it hit => ?_)); (rcases ho it hit with hnil | hreal); (. cases hnil); . exact hreal
+  . intro m rest mset acc hres hdup hcap hexp
     simp only [collectUnitMacsLoop, hres, hdup, hcap, hexp, Bool.false_eq_true, ↓reduceIte]
-  · intro m rest mset acc hres hdup hcap
+  . intro m rest mset acc hres hdup hcap
     simp only [collectUnitMacsLoop, hres, hdup, hcap, Bool.false_eq_true, ↓reduceIte]
 
 /-- Exported macro collection for a single unit matching `xa-xao-collect-unit-macs`
@@ -4640,7 +3753,6 @@ def preludeMacPairs (pitems : List PreItem) : List (Nat × String) :=
     match it with
     | .mac uid nm => some (uid, nm)
     | _           => none)
-
 def visibleMacrosForUnit (units : List XaoUnit) (u : XaoUnit) : List (Nat × String) :=
   preludeMacPairs (extractOtherPrelude (buildPreludeMacs units) u.uid u.fnNames) ++
     u.macros.map (fun m => (u.uid, m.name))
@@ -4654,8 +3766,7 @@ theorem prelude_excludes_private_macros (units : List XaoUnit) (uid : Nat) (nm :
       ∃ v ∈ units, v.uid = uid ∧ ∃ m ∈ v.macros,
         m.name = nm ∧ m.hasCap = false ∧ isMacExported v.modExps m = true := by
   unfold buildPreludeMacs collectUnitExportedMacs
-  simp only [List.mem_flatMap, List.mem_map, List.mem_filter, Bool.and_eq_true, Bool.not_eq_true']
-  constructor
+  simp only [List.mem_flatMap, List.mem_map, List.mem_filter, Bool.and_eq_true, Bool.not_eq_true']; constructor
   · rintro ⟨v, hv, m, ⟨hm, hcap, hexp⟩, hEq⟩
     injection hEq with h1 h2
     exact ⟨v, hv, h1, m, hm, h2, hcap, hexp⟩
@@ -4686,36 +3797,23 @@ theorem per_unit_macro_isolation (units : List XaoUnit)
     unfold visibleMacrosForUnit at hmem
     rw [List.mem_append] at hmem
     rcases hmem with hpre | hself
-    · unfold preludeMacPairs extractOtherPrelude at hpre
-      rw [List.mem_filterMap] at hpre
-      rcases hpre with ⟨it, hfilt, hsome⟩
-      rw [List.mem_filter] at hfilt
-      rcases hfilt with ⟨hinPre, hkeep⟩
-      cases it with
+    . unfold preludeMacPairs extractOtherPrelude at hpre; rw [List.mem_filterMap] at hpre
+      cases hpre; rename_i it hT1; cases hT1; rename_i hfilt hsome; rw [List.mem_filter] at hfilt
+      cases hfilt; rename_i hinPre hkeep; cases it with
       | mac uid mnm =>
-        simp only [Option.some.injEq, Prod.mk.injEq] at hsome
-        rcases hsome with ⟨rfl, rfl⟩
-        have hne : uid ≠ u.uid := by
-          simp only [bne_iff_ne] at hkeep
-          exact hkeep
+        simp only [Option.some.injEq, Prod.mk.injEq] at hsome; cases hsome; rename_i hT1 hT2; subst hT1; subst hT2
+        have hne : Ne uid u.uid := by simp only [bne_iff_ne] at hkeep; exact hkeep
         have ⟨v, hv, hvuid, m, hm, hmnm, hcap, hexp⟩ :=
           (prelude_excludes_private_macros units uid mnm).mp hinPre
         exact Or.inr ⟨hne, v, hv, hvuid, m, hm, hmnm, hcap, hexp⟩
-      | mangledHelper _ _ _ => simp at hsome
-      | typeDecl _ _ => simp at hsome
+      | mangledHelper _ _ _ => simp at hsome | typeDecl _ _ => simp at hsome
       | pubAlias _ _ _ => simp at hsome
-    · rw [List.mem_map] at hself
-      rcases hself with ⟨m, hm, hEq⟩
-      injection hEq with h1 h2
+    . rw [List.mem_map] at hself; cases hself; rename_i m hT1; cases hT1; rename_i hm hEq; injection hEq with h1 h2
       exact Or.inl ⟨h1.symm, m, hm, h2⟩
-  refine ⟨hpart1, ?_⟩
-  intro v hv hvne nm hpriv hmem
+  refine .intro hpart1 ?_; intro v hv hvne nm hpriv hmem
   rcases hpart1 v.uid nm hmem with ⟨heq, _⟩ | ⟨_, v', hv', hv'uid, m, hm, hmnm, _, hexp⟩
-  · exact hvne heq
-  · have hveq : v' = v := huniq v' hv' v hv hv'uid
-    subst hveq
-    rw [hpriv m hm hmnm] at hexp
-    cases hexp
+  . exact hvne heq
+  . have hveq : v' = v := huniq v' hv' v hv hv'uid; subst hveq; rw [hpriv m hm hmnm] at hexp; cases hexp
 
 /-- Exact `xa-xao-extract-other-prelude` Non-Shadowing & Helper-Preservation Theorem
     (`src/xa_comp_mod.aln:5690-5708`):
@@ -4732,31 +3830,15 @@ theorem extractOtherPrelude_no_self_shadow (pitems : List PreItem) (targetUid : 
     (∀ uid onm mnm, PreItem.mangledHelper uid onm mnm ∈ pitems →
       PreItem.mangledHelper uid onm mnm ∈ extractOtherPrelude pitems targetUid uFnNames) := by
   refine ⟨?_, ?_, ?_, ?_⟩
-  · intro uid nm hmem
-    unfold extractOtherPrelude at hmem
-    rw [List.mem_filter] at hmem
-    simpa [bne_iff_ne] using hmem.2
-  · intro uid nm hmem
-    unfold extractOtherPrelude at hmem
-    rw [List.mem_filter] at hmem
-    simpa [bne_iff_ne] using hmem.2
-  · intro huid onm mnm hmem
-    unfold extractOtherPrelude at hmem
-    rw [List.mem_filter] at hmem
-    have hk := hmem.2
-    simp only [Bool.and_eq_true, bne_iff_ne, Bool.not_eq_true'] at hk
-    refine ⟨hk.1, ?_⟩
-    intro f hf
+  . intro uid nm hmem; unfold extractOtherPrelude at hmem; rw [List.mem_filter] at hmem; simpa [bne_iff_ne] using hmem.2
+  . intro uid nm hmem; unfold extractOtherPrelude at hmem; rw [List.mem_filter] at hmem; simpa [bne_iff_ne] using hmem.2
+  . intro huid onm mnm hmem; unfold extractOtherPrelude at hmem; rw [List.mem_filter] at hmem; have hk := hmem.2
+    simp only [Bool.and_eq_true, bne_iff_ne, Bool.not_eq_true'] at hk; refine .intro hk.1 ?_; intro f hf
     cases heq : strEqCI f onm with
-    | false => rfl
-    | true =>
-      have hany : uFnNames.any (fun x => strEqCI x onm) = true :=
-        List.any_eq_true.mpr ⟨f, hf, heq⟩
-      rw [hany] at hk
-      cases hk.2
-  · intro uid onm mnm hmem
-    unfold extractOtherPrelude
-    exact List.mem_filter.mpr ⟨hmem, rfl⟩
+    | false => rfl | true =>
+      have hany : uFnNames.any (fun x => strEqCI x onm) = true := List.any_eq_true.mpr (.intro f (.intro hf heq))
+      rw [hany] at hk; cases hk.2
+  . intro uid onm mnm hmem; unfold extractOtherPrelude; exact List.mem_filter.mpr (.intro hmem rfl)
 
 /-- Top-level unit declaration AST for modeling `xa-expand-modules` + `xa-xao-unit-fn-names`
     (`src/xa_comp_mod.aln:5655-5683, 5718-5722`). -/
@@ -4777,7 +3859,6 @@ def qualifyDecl (modName : String) : UnitDecl → List UnitDecl
   | .dataD tn ctors => [.dataD (modName ++ "/" ++ tn) (ctors.map (fun c => modName ++ "/" ++ c))]
   | .modD _ _ => []
   | .otherD => [.otherD]
-
 def expandModuleDecls (decls : List UnitDecl) : List UnitDecl :=
   decls.flatMap (fun d =>
     match d with
@@ -4844,39 +3925,24 @@ theorem unitFnNames_after_expandModules_prevents_shadow
         .pubAlias 1 "other-fn" "__xam_p1_other-fn"]
      extractOtherPrelude pre 0 ufns = [.pubAlias 1 "other-fn" "__xam_p1_other-fn"]) := by
   refine ⟨?_, ?_, ?_, ?_, by decide⟩
-  · intro nm hmem
-    unfold unitFnNames
-    exact List.mem_flatMap.mpr ⟨.defD nm, hmem, by simp⟩
-  · intro sn flds hmem
-    refine ⟨?_, ?_, ?_⟩
-    · exact List.mem_flatMap.mpr ⟨.structD sn flds, hmem, by simp [structAutoOpNames]⟩
-    · exact List.mem_flatMap.mpr ⟨.structD sn flds, hmem, by simp [structAutoOpNames]⟩
-    · intro f hf
-      constructor
-      · apply List.mem_flatMap.mpr
-        refine ⟨.structD sn flds, hmem, ?_⟩
-        simp only [structAutoOpNames, List.mem_cons]
-        right; right
+  . intro nm hmem; unfold unitFnNames; exact List.mem_flatMap.mpr (.intro (.defD nm) (.intro hmem (by simp)))
+  . intro sn flds hmem; refine .intro ?_ (.intro ?_ ?_)
+    . exact List.mem_flatMap.mpr (.intro (.structD sn flds) (.intro hmem (by simp [structAutoOpNames])))
+    . exact List.mem_flatMap.mpr (.intro (.structD sn flds) (.intro hmem (by simp [structAutoOpNames])))
+    . intro f hf; constructor
+      . apply List.mem_flatMap.mpr; refine .intro (.structD sn flds) (.intro hmem ?_)
+        simp only [structAutoOpNames, List.mem_cons]; right; right
         exact List.mem_flatMap.mpr ⟨f, hf, by simp⟩
-      · apply List.mem_flatMap.mpr
-        refine ⟨.structD sn flds, hmem, ?_⟩
-        simp only [structAutoOpNames, List.mem_cons]
-        right; right
+      . apply List.mem_flatMap.mpr; refine .intro (.structD sn flds) (.intro hmem ?_)
+        simp only [structAutoOpNames, List.mem_cons]; right; right
         exact List.mem_flatMap.mpr ⟨f, hf, by simp⟩
-  · intro tn ctors hmem
-    refine ⟨?_, ?_⟩
-    · exact List.mem_flatMap.mpr ⟨.dataD tn ctors, hmem, by simp [dataAutoOpNames]⟩
-    · intro c hc
-      apply List.mem_flatMap.mpr
-      refine ⟨.dataD tn ctors, hmem, ?_⟩
-      simp only [dataAutoOpNames, List.mem_cons]
-      exact Or.inr hc
-  · intro huid onm mnm f hf hci hmem
-    have hno := (extractOtherPrelude_no_self_shadow pitems targetUid (unitFnNames umforms)).2.2.1
-      huid onm mnm hmem
-    have hfalse := hno.2 f hf
-    rw [hci] at hfalse
-    cases hfalse
+  . intro tn ctors hmem; refine .intro ?_ ?_
+    . exact List.mem_flatMap.mpr (.intro (.dataD tn ctors) (.intro hmem (by simp [dataAutoOpNames])))
+    . intro c hc; apply List.mem_flatMap.mpr; refine .intro (.dataD tn ctors) (.intro hmem ?_)
+      simp only [dataAutoOpNames, List.mem_cons]; exact Or.inr hc
+  . intro huid onm mnm f hf hci hmem
+    have hno := (extractOtherPrelude_no_self_shadow pitems targetUid (unitFnNames umforms)).2.2.1 huid onm mnm hmem
+    have hfalse := hno.2 f hf; rw [hci] at hfalse; cases hfalse
 
 
 /-! --- 5.2 Helper Alpha-Renaming (`__xam_p<uid>_*`), Exact `xamPreP` Walker Confinement & Ownership Guard --- -/
@@ -4946,98 +4012,63 @@ def mangledOrigName (s : String) : Option String :=
     | '_' :: '_' :: 'x' :: 'a' :: 'm' :: '_' :: 'p' :: rest =>
         (extractAfterDigitsUnderscore rest false).map String.ofList
     | _ => none
-
 private theorem xamPreDigitsP_append_digits (ds rest : List Char) (hasDigit : Bool)
     (hds : ∀ c ∈ ds, isAsciiDigit c = true ∧ c ≠ '_') :
     xamPreDigitsP (ds ++ rest) hasDigit = xamPreDigitsP rest (hasDigit || !ds.isEmpty) := by
   induction ds generalizing hasDigit with
-  | nil => simp
-  | cons c cs ih =>
-    have hc := hds c (List.mem_cons_self ..)
-    have hne : (c == '_') = false := beq_false_of_ne hc.2
+  | nil => simp | cons c cs ih =>
+    have hc := hds c (List.mem_cons_self ..); have hne : (c == '_') = false := beq_false_of_ne hc.2
     have hcs : ∀ x ∈ cs, isAsciiDigit x = true ∧ x ≠ '_' :=
       fun x hx => hds x (List.mem_cons_of_mem _ hx)
-    simp only [List.cons_append, xamPreDigitsP, hne, Bool.false_eq_true, ↓reduceIte, hc.1]
-    rw [ih true hcs]
-    simp
-
+    simp only [List.cons_append, xamPreDigitsP, hne, Bool.false_eq_true, reduceIte, hc.1]; rw [ih true hcs]; simp
 private theorem extractAfterDigitsUnderscore_append_digits (ds rest : List Char) (hasDigit : Bool)
     (hds : ∀ c ∈ ds, isAsciiDigit c = true ∧ c ≠ '_') :
     extractAfterDigitsUnderscore (ds ++ rest) hasDigit =
       extractAfterDigitsUnderscore rest (hasDigit || !ds.isEmpty) := by
   induction ds generalizing hasDigit with
-  | nil => simp
-  | cons c cs ih =>
-    have hc := hds c (List.mem_cons_self ..)
-    have hne : (c == '_') = false := beq_false_of_ne hc.2
+  | nil => simp | cons c cs ih =>
+    have hc := hds c (List.mem_cons_self ..); have hne : (c == '_') = false := beq_false_of_ne hc.2
     have hcs : ∀ x ∈ cs, isAsciiDigit x = true ∧ x ≠ '_' :=
       fun x hx => hds x (List.mem_cons_of_mem _ hx)
     simp only [List.cons_append, extractAfterDigitsUnderscore, hne, Bool.false_eq_true, ↓reduceIte, hc.1]
-    rw [ih true hcs]
-    simp
-
+    rw [ih true hcs]; simp
 private theorem xamPreP_of_strEqCI {s t : String} (h : strEqCI s t = true) :
     xamPreP s = xamPreP t := by
-  have heq : lowerChars s.toList = lowerChars t.toList := beq_iff_eq.mp h
-  unfold xamPreP
-  rw [heq]
-
-private theorem lowerChars_mkPreludeHelperName (uid : Nat) (nm : String) :
-    lowerChars (mkPreludeHelperName uid nm).toList =
-      '_' :: '_' :: 'x' :: 'a' :: 'm' :: '_' :: 'p' ::
-        (natToDecChars uid ++ ('_' :: lowerChars nm.toList)) := by
-  unfold mkPreludeHelperName
-  have htoList :
+  have heq : lowerChars s.toList = lowerChars t.toList := beq_iff_eq.mp h; unfold xamPreP; rw [heq]
+private theorem lowerChars_mkPreludeHelperName (uid : Nat) (nm : String) : lowerChars
+    (mkPreludeHelperName uid nm).toList = '_' :: '_' :: 'x' :: 'a' :: 'm' :: '_' :: 'p' ::
+    (natToDecChars uid ++ ('_' :: lowerChars nm.toList)) := by
+  unfold mkPreludeHelperName; have htoList :
       ("__xam_p" ++ String.ofList (natToDecChars uid) ++ "_" ++ nm).toList =
       '_' :: '_' :: 'x' :: 'a' :: 'm' :: '_' :: 'p' ::
         (natToDecChars uid ++ ('_' :: nm.toList)) := by
     simp [String.toList_append, String.toList_ofList, List.append_assoc]
-  rw [htoList]
-  have hfix : lowerChars (natToDecChars uid) = natToDecChars uid :=
+  rw [htoList]; have hfix : lowerChars (natToDecChars uid) = natToDecChars uid :=
     lowerChars_of_fixed (fun c hc => (natToDecChars_all_digits uid c hc).2.2)
-  have h1 : asciiLowerChar '_' = '_' := by decide
-  have h2 : asciiLowerChar 'x' = 'x' := by decide
-  have h3 : asciiLowerChar 'a' = 'a' := by decide
-  have h4 : asciiLowerChar 'm' = 'm' := by decide
-  have h5 : asciiLowerChar 'p' = 'p' := by decide
+  (have h1 : asciiLowerChar '_' = '_' := by decide +kernel); have h2 : asciiLowerChar 'x' = 'x' := by decide +kernel
+  (have h3 : asciiLowerChar 'a' = 'a' := by decide +kernel); have h4 : asciiLowerChar 'm' = 'm' := by decide +kernel
+  have h5 : asciiLowerChar 'p' = 'p' := by decide +kernel
   simp only [lowerChars, List.map_cons, List.map_append, h1, h2, h3, h4, h5]
   change '_' :: '_' :: 'x' :: 'a' :: 'm' :: '_' :: 'p' ::
       (lowerChars (natToDecChars uid) ++ '_' :: lowerChars nm.toList) = _
-  rw [hfix]
-  rfl
-
+  rw [hfix]; rfl
 private theorem xamPreP_mkPreludeHelperName (uid : Nat) (nm : String) (hnm : nm ≠ "") :
     xamPreP (mkPreludeHelperName uid nm) = true := by
-  unfold xamPreP
-  rw [lowerChars_mkPreludeHelperName]
+  unfold xamPreP; rw [lowerChars_mkPreludeHelperName]
   change xamPreDigitsP (natToDecChars uid ++ ('_' :: lowerChars nm.toList)) false = true
   have hdigs : ∀ c ∈ natToDecChars uid, isAsciiDigit c = true ∧ c ≠ '_' :=
     fun c hc => ⟨(natToDecChars_all_digits uid c hc).1, (natToDecChars_all_digits uid c hc).2.1⟩
   rw [xamPreDigitsP_append_digits (natToDecChars uid) ('_' :: lowerChars nm.toList) false hdigs]
-  rw [natToDecChars_nonempty uid]
-  have hnonempty : (lowerChars nm.toList).isEmpty = false := by
-    cases h : nm.toList with
-    | nil =>
-      exfalso
-      apply hnm
-      exact String.ext_iff.mpr h
-    | cons _ _ => rfl
-  simp only [xamPreDigitsP, beq_self_eq_true, Bool.false_or, Bool.not_false, Bool.true_and,
-             hnonempty, ↓reduceIte]
+  rw [natToDecChars_nonempty uid]; have hnonempty : (lowerChars nm.toList).isEmpty = false := by
+    cases h : nm.toList with | nil => exfalso; apply hnm; exact String.ext_iff.mpr h | cons _ _ => rfl
+  simp only [xamPreDigitsP, beq_self_eq_true, Bool.false_or, Bool.not_false, Bool.true_and, hnonempty, reduceIte]
 
 /-- Exact UID Round-Trip of `__xam_p<uid>_<nm>`:
     For EVERY unbounded unit ID `uid : Nat` and EVERY helper name `nm : String`,
     `parsePreludeUid (mkPreludeHelperName uid nm) = some uid`. -/
 theorem parsePreludeUid_mkPreludeHelperName (uid : Nat) (nm : String) :
     parsePreludeUid (mkPreludeHelperName uid nm) = some uid := by
-  unfold parsePreludeUid
-  rw [lowerChars_mkPreludeHelperName]
-  change parseMgDigits (natToDecChars uid ++ ('_' :: lowerChars nm.toList)) false 0 = some uid
-  have hdigs : ∀ c ∈ natToDecChars uid, isAsciiDigit c = true ∧ c ≠ '_' :=
-    fun c hc => ⟨(natToDecChars_all_digits uid c hc).1, (natToDecChars_all_digits uid c hc).2.1⟩
-  rw [parseMgDigits_append_digits (natToDecChars uid) ('_' :: lowerChars nm.toList) false 0 hdigs]
-  rw [natToDecChars_nonempty uid, foldDecDigits_natToDecChars uid]
-  rfl
+  unfold parsePreludeUid; rw [lowerChars_mkPreludeHelperName]; exact parseMgDigits_natToDecChars_us uid _
 
 /-- Cross-Unit Helper Namespace Disjointness (`__xam_p<u1>_f ≠ __xam_p<u2>_g`):
     Distinct unit IDs `u1 ≠ u2` ALWAYS produce disjoint mangled helper names (both exact and
@@ -5048,8 +4079,7 @@ theorem preludeHelper_disjoint_across_units (u1 u2 : Nat) (f g : String) (hne : 
     mkPreludeHelperName u1 f ≠ mkPreludeHelperName u2 g := by
   have hci : strEqCI (mkPreludeHelperName u1 f) (mkPreludeHelperName u2 g) = false := by
     cases h : strEqCI (mkPreludeHelperName u1 f) (mkPreludeHelperName u2 g) with
-    | false => rfl
-    | true =>
+    | false => rfl | true =>
       have heq : lowerChars (mkPreludeHelperName u1 f).toList =
                  lowerChars (mkPreludeHelperName u2 g).toList := beq_iff_eq.mp h
       have hp : parsePreludeUid (mkPreludeHelperName u1 f) =
@@ -5058,12 +4088,9 @@ theorem preludeHelper_disjoint_across_units (u1 u2 : Nat) (f g : String) (hne : 
         rw [heq]
       rw [parsePreludeUid_mkPreludeHelperName, parsePreludeUid_mkPreludeHelperName] at hp
       exact absurd (Option.some.inj hp) hne
-  refine ⟨hci, ?_⟩
-  intro heq
-  have ht : strEqCI (mkPreludeHelperName u1 f) (mkPreludeHelperName u2 g) = true := by
-    simp [strEqCI, heq]
-  rw [hci] at ht
-  cases ht
+  refine .intro hci ?_; intro heq
+  have ht : strEqCI (mkPreludeHelperName u1 f) (mkPreludeHelperName u2 g) = true := by simp [strEqCI, heq]
+  rw [hci] at ht; cases ht
 
 /-- Intra-Unit Mangled Name Injectivity:
     Within the same unit `uid`, two case-insensitively distinct helper names (`strEqCI f g = false`)
@@ -5071,34 +4098,8 @@ theorem preludeHelper_disjoint_across_units (u1 u2 : Nat) (f g : String) (hne : 
 theorem preludeHelper_same_uid_inj (uid : Nat) (f g : String) (hne : strEqCI f g = false) :
     strEqCI (mkPreludeHelperName uid f) (mkPreludeHelperName uid g) = false ∧
     mkPreludeHelperName uid f ≠ mkPreludeHelperName uid g := by
-  have hci : strEqCI (mkPreludeHelperName uid f) (mkPreludeHelperName uid g) = false := by
-    cases h : strEqCI (mkPreludeHelperName uid f) (mkPreludeHelperName uid g) with
-    | false => rfl
-    | true =>
-      have heq : lowerChars (mkPreludeHelperName uid f).toList =
-                 lowerChars (mkPreludeHelperName uid g).toList := beq_iff_eq.mp h
-      rw [lowerChars_mkPreludeHelperName, lowerChars_mkPreludeHelperName] at heq
-      have h1 : natToDecChars uid ++ ('_' :: lowerChars f.toList) =
-                natToDecChars uid ++ ('_' :: lowerChars g.toList) := by
-        injection heq with _ h2
-        injection h2 with _ h3
-        injection h3 with _ h4
-        injection h4 with _ h5
-        injection h5 with _ h6
-        injection h6 with _ h7
-        injection h7 with _ h8
-      have h2 := List.append_cancel_left h1
-      injection h2 with _ hfg
-      have ht : strEqCI f g = true := by
-        unfold strEqCI; rw [hfg]; exact beq_self_eq_true _
-      rw [hne] at ht
-      cases ht
-  refine ⟨hci, ?_⟩
-  intro heq
-  have ht : strEqCI (mkPreludeHelperName uid f) (mkPreludeHelperName uid g) = true := by
-    simp [strEqCI, heq]
-  rw [hci] at ht
-  cases ht
+  exact strEqCI_prefix_inj ['_', '_', 'x', 'a', 'm', '_', 'p'] _ (lowerChars_mkPreludeHelperName uid f)
+    (lowerChars_mkPreludeHelperName uid g) hne
 
 /-- User-Namespace Disjointness & `mangledOrigName` Round-Trip (`__xam_` & `xamPreP`):
     For EVERY non-empty helper name `nm ≠ ""` and EVERY user symbol `s`:
@@ -5119,11 +4120,9 @@ theorem userName_disjoint_from_preludeHelper (uid : Nat) (nm s : String) (hnm : 
     (xamPfxP s = false →
       strEqCI s (mkPreludeHelperName uid nm) = false ∧
       s ≠ mkPreludeHelperName uid nm) := by
-  have hpre : xamPreP (mkPreludeHelperName uid nm) = true :=
-    xamPreP_mkPreludeHelperName uid nm hnm
+  have hpre : xamPreP (mkPreludeHelperName uid nm) = true := xamPreP_mkPreludeHelperName uid nm hnm
   have hpfx : xamPfxP (mkPreludeHelperName uid nm) = true := by
-    simp only [xamPfxP, strStartsWithCI, lowerChars_mkPreludeHelperName]
-    rfl
+    simp only [xamPfxP, strStartsWithCI, lowerChars_mkPreludeHelperName]; rfl
   have horig : mangledOrigName (mkPreludeHelperName uid nm) =
       some (String.ofList (lowerChars nm.toList)) := by
     unfold mangledOrigName
@@ -5134,26 +4133,16 @@ theorem userName_disjoint_from_preludeHelper (uid : Nat) (nm s : String) (hnm : 
     rw [extractAfterDigitsUnderscore_append_digits (natToDecChars uid) ('_' :: lowerChars nm.toList) false hdigs]
     rw [natToDecChars_nonempty uid]
     have hnonempty : (lowerChars nm.toList).isEmpty = false := by
-      cases h : nm.toList with
-      | nil => exact absurd (String.ext_iff.mpr h) hnm
-      | cons _ _ => rfl
+      cases h : nm.toList with | nil => exact absurd (String.ext_iff.mpr h) hnm | cons _ _ => rfl
     simp only [extractAfterDigitsUnderscore, beq_self_eq_true, Bool.false_or, Bool.not_false,
                Bool.true_and, hnonempty, ↓reduceIte, Option.map_some]
   refine ⟨⟨hpre, hpfx, horig⟩, ?_, ?_⟩
-  · intro hs
-    have hci : strEqCI s (mkPreludeHelperName uid nm) = false := by
+  . intro hs; have hci : strEqCI s (mkPreludeHelperName uid nm) = false := by
       cases h : strEqCI s (mkPreludeHelperName uid nm) with
-      | false => rfl
-      | true =>
-        have heq := xamPreP_of_strEqCI h
-        rw [hs, hpre] at heq
-        cases heq
-    have hne : s ≠ mkPreludeHelperName uid nm := by
-      intro heq; subst heq; rw [hs] at hpre; cases hpre
-    have hmnone : mangledOrigName s = none := by simp [mangledOrigName, hs]
-    exact ⟨hci, hne, hmnone⟩
-  · intro hs
-    exact disjoint_of_strStartsWithCI hs hpfx
+      | false => rfl | true => have heq := xamPreP_of_strEqCI h; rw [hs, hpre] at heq; cases heq
+    have hne : Ne s (mkPreludeHelperName uid nm) := by intro heq; subst heq; rw [hs] at hpre; cases hpre
+    (have hmnone : mangledOrigName s = none := by simp [mangledOrigName, hs]); exact .intro hci (.intro hne hmnone)
+  . intro hs; exact disjoint_of_strStartsWithCI hs hpfx
 
 /-- Exact `xa-umac-xam-bad-p` & Walker-Symbol Confinement Theorem (`src/xa_comp_mod.aln:3752-3769, 4412-4448`):
     1. With `allowPre = false`, `xamBadP s false = xamPfxP s` (rejects ALL `__xam_*` symbols,
@@ -5195,30 +4184,24 @@ theorem xamBadP_allowPre_confinement (uid : Nat) (nm s : String) (hnm : nm ≠ "
   have hpfx := (userName_disjoint_from_preludeHelper uid nm s hnm).1.2.1
   refine ⟨by simp [xamBadP], by simp only [xamBadP, hpfx, Bool.not_false, Bool.true_or, Bool.and_true],
           by simp only [xamBadP, hpre, Bool.not_true, Bool.or_self, Bool.and_false], ?_, by decide⟩
-  intro c rest hnd
-  have htoList : ("__xam_p" ++ String.ofList (c :: rest)).toList =
+  intro c rest hnd; have htoList : ("__xam_p" ++ String.ofList (c :: rest)).toList =
       '_' :: '_' :: 'x' :: 'a' :: 'm' :: '_' :: 'p' :: c :: rest := by
     simp [String.toList_append, String.toList_ofList]
   have hlow : lowerChars ("__xam_p" ++ String.ofList (c :: rest)).toList =
       '_' :: '_' :: 'x' :: 'a' :: 'm' :: '_' :: 'p' :: asciiLowerChar c :: lowerChars rest := by
     rw [htoList]
-    have h1 : asciiLowerChar '_' = '_' := by decide
-    have h2 : asciiLowerChar 'x' = 'x' := by decide
-    have h3 : asciiLowerChar 'a' = 'a' := by decide
-    have h4 : asciiLowerChar 'm' = 'm' := by decide
-    have h5 : asciiLowerChar 'p' = 'p' := by decide
+    have h1 : asciiLowerChar '_' = '_' := by decide +kernel
+    have h2 : asciiLowerChar 'x' = 'x' := by decide +kernel
+    have h3 : asciiLowerChar 'a' = 'a' := by decide +kernel
+    have h4 : asciiLowerChar 'm' = 'm' := by decide +kernel
+    have h5 : asciiLowerChar 'p' = 'p' := by decide +kernel
     simp only [lowerChars, List.map_cons, h1, h2, h3, h4, h5]
   have hpreF : xamPreP ("__xam_p" ++ String.ofList (c :: rest)) = false := by
-    unfold xamPreP
-    rw [hlow]
-    change xamPreDigitsP (asciiLowerChar c :: lowerChars rest) false = false
-    unfold xamPreDigitsP
-    cases hu : (asciiLowerChar c == '_') with
-    | true => simp only [↓reduceIte, Bool.false_and]
-    | false => simp only [Bool.false_eq_true, ↓reduceIte, hnd]
+    unfold xamPreP; rw [hlow]; change xamPreDigitsP (asciiLowerChar c :: lowerChars rest) false = false
+    unfold xamPreDigitsP; cases hu : (asciiLowerChar c == '_') with
+    | true => simp only [reduceIte, Bool.false_and] | false => simp only [Bool.false_eq_true, reduceIte, hnd]
   have hpfxT : xamPfxP ("__xam_p" ++ String.ofList (c :: rest)) = true := by
-    simp only [xamPfxP, strStartsWithCI, hlow]
-    rfl
+    simp only [xamPfxP, strStartsWithCI, hlow]; rfl
   exact ⟨hpreF, by simp only [xamBadP, hpfxT, hpreF, Bool.not_true, Bool.not_false, Bool.false_or, Bool.and_true]⟩
 
 /-- Function declaration visibility (`def`/`defun` vs `def-`/`defun-local`). -/
@@ -5251,21 +4234,15 @@ structure RawHelperInfo where
 
 /-- Finite association map modeling `xa-avl-put` / `xa-avl-get` (most recent put wins). -/
 abbrev RawHmap := List (String × RawHelperInfo)
-
 @[simp] def putRaw (k : String) (v : RawHelperInfo) (m : RawHmap) : RawHmap :=
   (k, v) :: m
-
 def lookupRaw (m : RawHmap) (k : String) : Option RawHelperInfo :=
   (m.find? (fun p => p.1 == k)).map Prod.snd
-
-private theorem lookupRaw_put_eq (k : String) (v : RawHelperInfo) (m : RawHmap) :
-    lookupRaw (putRaw k v m) k = some v := by
-  simp [lookupRaw, putRaw]
-
+private theorem lookupRaw_put_eq (k : String) (v : RawHelperInfo) (m : RawHmap) : lookupRaw (putRaw k v m) k = some v :=
+    by simp [lookupRaw, putRaw]
 private theorem lookupRaw_put_ne {k1 k2 : String} (hne : k1 ≠ k2) (v : RawHelperInfo) (m : RawHmap) :
     lookupRaw (putRaw k1 v m) k2 = lookupRaw m k2 := by
-  have hbeq : (k1 == k2) = false := beq_false_of_ne hne
-  simp [lookupRaw, putRaw, hbeq]
+  have hbeq : (k1 == k2) = false := beq_false_of_ne hne; simp [lookupRaw, putRaw, hbeq]
 
 /-- Separate `priv-raw` and `pub-raw` maps matching `xa-xao-index-unit-helpers`
     (`src/xa_comp_mod.aln:5169-5193`):
@@ -5347,53 +4324,39 @@ theorem collectPubAliases_ownership_guard_sound
         ∃ h ∈ helpers, h.uid = huid ∧ xamPreP h.mangledName = true ∧
           mangledOrigName h.mangledName = some onm := by
   induction helpers generalizing seen with
-  | nil =>
-    intro it hmem
-    simp [collectPubAliases] at hmem
-  | cons hd rest ih =>
-    intro it hmem
-    unfold collectPubAliases at hmem
-    cases hmng : mangledOrigName hd.mangledName with
+  | nil => intro it hmem; simp [collectPubAliases] at hmem | cons hd rest ih =>
+    intro it hmem; unfold collectPubAliases at hmem; cases hmng : mangledOrigName hd.mangledName with
     | none =>
       rw [hmng] at hmem
       rcases ih seen it hmem with ⟨huid, onm, mnm, info, rfl, hlook, hown, hm, hns, h, hmemh, hhu, hxp, hmo⟩
       exact ⟨huid, onm, mnm, info, rfl, hlook, hown, hm, hns, h, List.mem_cons_of_mem _ hmemh, hhu, hxp, hmo⟩
     | some onm0 =>
-      rw [hmng] at hmem
-      have hhdPre : xamPreP hd.mangledName = true := by
+      rw [hmng] at hmem; have hhdPre : xamPreP hd.mangledName = true := by
         cases hxp : xamPreP hd.mangledName with
-        | true => rfl
-        | false =>
-          unfold mangledOrigName at hmng
-          simp [hxp] at hmng
+        | true => rfl | false => unfold mangledOrigName at hmng; simp [hxp] at hmng
       cases hseen : seen.contains onm0 with
       | true =>
         simp only [hseen, ↓reduceIte] at hmem
         rcases ih seen it hmem with ⟨huid, onm, mnm, info, rfl, hlook, hown, hm, hns, h, hmemh, hhu, hxp, hmo⟩
         exact ⟨huid, onm, mnm, info, rfl, hlook, hown, hm, hns, h, List.mem_cons_of_mem _ hmemh, hhu, hxp, hmo⟩
       | false =>
-        simp only [hseen, Bool.false_eq_true, ↓reduceIte] at hmem
-        cases hlu : lookupRaw pubRaw onm0 with
+        simp only [hseen, Bool.false_eq_true, reduceIte] at hmem; cases hlu : lookupRaw pubRaw onm0 with
         | none =>
           rw [hlu] at hmem
           rcases ih seen it hmem with ⟨huid, onm, mnm, info, rfl, hlook, hown, hm, hns, h, hmemh, hhu, hxp, hmo⟩
           exact ⟨huid, onm, mnm, info, rfl, hlook, hown, hm, hns, h, List.mem_cons_of_mem _ hmemh, hhu, hxp, hmo⟩
         | some info =>
-          rw [hlu] at hmem
-          cases hguard : (info.ownerUid != hd.uid) with
+          rw [hlu] at hmem; cases hguard : (info.ownerUid != hd.uid) with
           | true =>
             simp only [hguard, ↓reduceIte] at hmem
             rcases ih seen it hmem with ⟨huid, onm, mnm, info', rfl, hlook, hown, hm, hns, h, hmemh, hhu, hxp, hmo⟩
             exact ⟨huid, onm, mnm, info', rfl, hlook, hown, hm, hns, h, List.mem_cons_of_mem _ hmemh, hhu, hxp, hmo⟩
           | false =>
             simp only [hguard, Bool.false_eq_true, ↓reduceIte] at hmem
-            have hownEq : info.ownerUid = hd.uid := by
-              simp only [bne_eq_false_iff_eq] at hguard
-              exact hguard
+            have hownEq : info.ownerUid = hd.uid := by simp only [bne_eq_false_iff_eq] at hguard; exact hguard
             have hhdNotSeen : onm0 ∉ seen := fun hm => by
               rw [List.contains_iff_mem.mpr hm] at hseen; cases hseen
-            rw [List.mem_cons] at hmem
-            rcases hmem with rfl | htail
+            rw [List.mem_cons] at hmem; rcases hmem with rfl | htail
             · exact ⟨info.ownerUid, onm0, info.mangledName, info, rfl, hlu, rfl, rfl,
                 hhdNotSeen, hd, List.mem_cons_self .., hownEq.symm, hhdPre, hmng⟩
             · rcases ih (onm0 :: seen) it htail with
@@ -5427,17 +4390,13 @@ theorem collectPubAliases_prevents_hijack
      (collectPubAliases helpers raw.pubRaw []).2 =
        [.pubAlias 1 "fmt" (mkPreludeHelperName 1 "fmt")]) := by
   constructor
-  · rw [collectPubAliases, hmng]
-    cases hseen : seen.contains onm with
-    | true => simp only [hseen, ↓reduceIte]
-    | false =>
+  . rw [collectPubAliases, hmng]; cases hseen : seen.contains onm with
+    | true => simp only [hseen, reduceIte] | false =>
       have hbne : (info.ownerUid != it.uid) = true := bne_iff_ne.mpr hne
       simp only [hseen, Bool.false_eq_true, ↓reduceIte, hlook, hbne]
-  · have h0 : natToDecChars 0 = ['0'] := by unfold natToDecChars; decide
-    have h1 : natToDecChars 1 = ['1'] := by unfold natToDecChars; decide
-    dsimp only
-    simp only [indexRawMaps, indexRawStep, List.foldl, mkPreludeHelperName, rawPrivKey, h0, h1]
-    decide
+  . have h0 : natToDecChars 0 = ['0'] := by unfold natToDecChars; decide
+    (have h1 : natToDecChars 1 = ['1'] := by unfold natToDecChars; decide +kernel); dsimp only
+    simp only [indexRawMaps, indexRawStep, List.foldl, mkPreludeHelperName, rawPrivKey, h0, h1]; decide +kernel
 
 
 /-! --- 5.3 Separate `vmap`/`tmap`/`mmap` Indexing, Tagged `HelperKey` Worklist & Faithful `retRefP` --- -/
@@ -5461,15 +4420,11 @@ def unitEmitKey (uid : Nat) (nm : String) : String :=
 theorem unitEmitKey_injective (u1 u2 : Nat) (a b : String) :
     unitEmitKey u1 a = unitEmitKey u2 b ↔ u1 = u2 ∧ a = b := by
   constructor
-  · intro heq
-    have hl := congrArg String.toList heq
+  . intro heq; have hl := congrArg String.toList heq
     have toL : ∀ u s, (unitEmitKey u s).toList = natToDecChars u ++ (':' :: s.toList) := by
       intro u s; simp [unitEmitKey, String.toList_append, String.toList_ofList, List.append_assoc]
-    rw [toL, toL] at hl
-    have ⟨hu, hr⟩ := natToDecChars_colon_inj hl
-    exact ⟨hu, String.toList_inj.mp hr⟩
-  · rintro ⟨rfl, rfl⟩
-    rfl
+    rw [toL, toL] at hl; cases (natToDecChars_colon_inj hl); rename_i hu hr; exact .intro hu (String.toList_inj.mp hr)
+  . intro hT1; cases hT1; rename_i hT2 hT3; subst hT2; subst hT3; rfl
 
 /-- A struct/ADT field declaration `(fieldName, typeSyms)` extracted from a `struct`/`data` form. -/
 structure StructField where
@@ -5489,20 +4444,12 @@ theorem scanFieldTypeKeys_only_type_deps (fields : List StructField) :
     (∀ k ∈ scanFieldTypeKeys fields, ∃ tn, k = HelperKey.type tn) ∧
     (∀ fn, HelperKey.val fn ∉ scanFieldTypeKeys fields) := by
   refine ⟨?_, ?_⟩
-  · intro k hk
-    unfold scanFieldTypeKeys at hk
-    rw [List.mem_flatMap] at hk
-    rcases hk with ⟨fl, _, hmap⟩
-    rw [List.mem_map] at hmap
-    rcases hmap with ⟨tn, _, rfl⟩
-    exact ⟨tn, rfl⟩
-  · intro fn hmem
-    unfold scanFieldTypeKeys at hmem
-    rw [List.mem_flatMap] at hmem
-    rcases hmem with ⟨fl, _, hmap⟩
-    rw [List.mem_map] at hmap
-    rcases hmap with ⟨tn, _, heq⟩
-    cases heq
+  . intro k hk; unfold scanFieldTypeKeys at hk; rw [List.mem_flatMap] at hk
+    cases hk; rename_i fl hT1; cases hT1; rename_i _ hmap; rw [List.mem_map] at hmap
+    cases hmap; rename_i tn hT1; cases hT1; rename_i _ hT2; subst hT2; exact .intro tn rfl
+  . intro fn hmem; unfold scanFieldTypeKeys at hmem; rw [List.mem_flatMap] at hmem
+    cases hmem; rename_i fl hT1; cases hT1; rename_i _ hmap; rw [List.mem_map] at hmap
+    cases hmap; rename_i tn hT1; cases hT1; rename_i _ heq; cases heq
 
 /-- Top-level declaration AST for modeling separate `vmap`/`tmap`/`mmap` indexing
     (`src/xa_comp_mod.aln:3967-4006, 5169-5216, 5274-5279`). -/
@@ -5515,10 +4462,8 @@ inductive TopHelperDecl where
 
 /-- Association map modeling an AVL map from lowercased symbol names to declarations. -/
 abbrev DeclMap := List (String × TopHelperDecl)
-
 @[simp] def putDecl (k : String) (d : TopHelperDecl) (m : DeclMap) : DeclMap :=
   (k, d) :: m
-
 def lookupDecl (m : DeclMap) (k : String) : Option TopHelperDecl :=
   (m.find? (fun p => p.1 == k)).map Prod.snd
 
@@ -5554,7 +4499,6 @@ def indexSeparateStep (acc : SeparateMaps) (d : TopHelperDecl) : SeparateMaps :=
       { acc with vmap := putDeclKeys vOps d acc.vmap, tmap := putDecl tn d acc.tmap }
   | .macroD _ mnm _ =>
       { acc with mmap := putDecl mnm d acc.mmap }
-
 def indexSeparateMaps (decls : List TopHelperDecl) : SeparateMaps :=
   decls.foldl indexSeparateStep ⟨[], [], []⟩
 
@@ -5589,21 +4533,13 @@ def declReachDeps : TopHelperDecl → List HelperKey
   | .structD _ _ fields      => scanFieldTypeKeys fields
   | .dataD _ _ _ ftypes      => ftypes.map HelperKey.type
   | .macroD _ _ refs         => refs.map HelperKey.val
-
 private theorem declReachDeps_type_only {d : TopHelperDecl} (ht : d.isTypeDecl = true) :
     ∀ k ∈ declReachDeps d, ∃ tn, k = HelperKey.type tn := by
   cases d with
-  | valFn _ _ _ _ _ => cases ht
-  | macroD _ _ _ => cases ht
-  | structD _ _ fields =>
-    exact (scanFieldTypeKeys_only_type_deps fields).1
-  | dataD _ _ _ ftypes =>
-    intro k hk
-    unfold declReachDeps at hk
-    rw [List.mem_map] at hk
-    rcases hk with ⟨tn, _, rfl⟩
-    exact ⟨tn, rfl⟩
-
+  | valFn _ _ _ _ _ => cases ht | macroD _ _ _ => cases ht
+  | structD _ _ fields => exact (scanFieldTypeKeys_only_type_deps fields).1 | dataD _ _ _ ftypes =>
+    intro k hk; unfold declReachDeps at hk; rw [List.mem_map] at hk
+    cases hk; rename_i tn hT1; cases hT1; rename_i _ hT2; subst hT2; exact .intro tn rfl
 private theorem indexSeparateMaps_tmap_mmap_inv (decls : List TopHelperDecl) (init : SeparateMaps)
     (htInit : ∀ k d, lookupDecl init.tmap k = some d →
       ((∃ u fs, d = .structD u k fs) ∨ (∃ u cs ts, d = .dataD u k cs ts)))
@@ -5613,54 +4549,28 @@ private theorem indexSeparateMaps_tmap_mmap_inv (decls : List TopHelperDecl) (in
       ((∃ u fs, d = .structD u k fs) ∨ (∃ u cs ts, d = .dataD u k cs ts))) ∧
     (∀ k d, lookupDecl res.mmap k = some d → ∃ u rs, d = .macroD u k rs) := by
   induction decls generalizing init with
-  | nil => exact ⟨htInit, hmInit⟩
-  | cons d rest ih =>
-    simp only [List.foldl_cons]
-    apply ih (indexSeparateStep init d)
-    · intro k d' hlu
-      cases d with
-      | valFn u nm hc vd td =>
-        cases hc <;> exact htInit k d' (by simpa [indexSeparateStep] using hlu)
-      | macroD u mnm rs =>
-        exact htInit k d' (by simpa [indexSeparateStep] using hlu)
-      | structD u sn fields =>
-        simp only [indexSeparateStep, lookupDecl, putDecl, List.find?_cons] at hlu
-        by_cases hks : (sn == k)
-        · have heq : sn = k := beq_iff_eq.mp hks
-          subst heq
-          simp only [hks, Option.map_some, Option.some.injEq] at hlu
-          subst hlu
-          exact Or.inl ⟨u, fields, rfl⟩
-        · simp only [hks] at hlu
-          exact htInit k d' hlu
+  | nil => exact .intro htInit hmInit | cons d rest ih =>
+    simp only [List.foldl_cons]; apply ih (indexSeparateStep init d)
+    . intro k d' hlu; cases d with
+      | valFn u nm hc vd td => cases hc <;> exact htInit k d' (by simpa [indexSeparateStep] using hlu)
+      | macroD u mnm rs => exact htInit k d' (by simpa [indexSeparateStep] using hlu) | structD u sn fields =>
+        simp only [indexSeparateStep, lookupDecl, putDecl, List.find?_cons] at hlu; by_cases hks : (sn == k)
+        . have heq : sn = k := beq_iff_eq.mp hks; subst heq; simp only [hks, Option.map_some, Option.some.injEq] at hlu
+          subst hlu; exact Or.inl (.intro u (.intro fields rfl))
+        . simp only [hks] at hlu; exact htInit k d' hlu
       | dataD u tn ctors ftypes =>
-        simp only [indexSeparateStep, lookupDecl, putDecl, List.find?_cons] at hlu
-        by_cases hkt : (tn == k)
-        · have heq : tn = k := beq_iff_eq.mp hkt
-          subst heq
-          simp only [hkt, Option.map_some, Option.some.injEq] at hlu
-          subst hlu
-          exact Or.inr ⟨u, ctors, ftypes, rfl⟩
-        · simp only [hkt] at hlu
-          exact htInit k d' hlu
-    · intro k d' hlu
-      cases d with
-      | valFn u nm hc vd td =>
-        cases hc <;> exact hmInit k d' (by simpa [indexSeparateStep] using hlu)
-      | structD u sn fields =>
-        exact hmInit k d' (by simpa [indexSeparateStep] using hlu)
-      | dataD u tn ctors ftypes =>
-        exact hmInit k d' (by simpa [indexSeparateStep] using hlu)
-      | macroD u mnm rs =>
-        simp only [indexSeparateStep, lookupDecl, putDecl, List.find?_cons] at hlu
-        by_cases hkm : (mnm == k)
-        · have heq : mnm = k := beq_iff_eq.mp hkm
-          subst heq
-          simp only [hkm, Option.map_some, Option.some.injEq] at hlu
-          subst hlu
-          exact ⟨u, rs, rfl⟩
-        · simp only [hkm] at hlu
-          exact hmInit k d' hlu
+        simp only [indexSeparateStep, lookupDecl, putDecl, List.find?_cons] at hlu; by_cases hkt : (tn == k)
+        . have heq : tn = k := beq_iff_eq.mp hkt; subst heq; simp only [hkt, Option.map_some, Option.some.injEq] at hlu
+          subst hlu; exact Or.inr (.intro u (.intro ctors (.intro ftypes rfl)))
+        . simp only [hkt] at hlu; exact htInit k d' hlu
+    . intro k d' hlu; cases d with
+      | valFn u nm hc vd td => cases hc <;> exact hmInit k d' (by simpa [indexSeparateStep] using hlu)
+      | structD u sn fields => exact hmInit k d' (by simpa [indexSeparateStep] using hlu)
+      | dataD u tn ctors ftypes => exact hmInit k d' (by simpa [indexSeparateStep] using hlu) | macroD u mnm rs =>
+        simp only [indexSeparateStep, lookupDecl, putDecl, List.find?_cons] at hlu; by_cases hkm : (mnm == k)
+        . have heq : mnm = k := beq_iff_eq.mp hkm; subst heq; simp only [hkm, Option.map_some, Option.some.injEq] at hlu
+          subst hlu; exact .intro u (.intro rs rfl)
+        . simp only [hkm] at hlu; exact hmInit k d' hlu
 
 /-- Unconditional Separate-Map Namespace Isolation Theorem (`src/xa_comp_mod.aln:3967-4006, 5169-5216`):
     ZERO `"$t:"` string prefix hacks and ZERO `¬ startsWith "$t:"` preconditions!
@@ -5689,88 +4599,57 @@ theorem indexSeparateMaps_namespace_isolation (decls : List TopHelperDecl) :
   have hinv := indexSeparateMaps_tmap_mmap_inv decls ⟨[], [], []⟩
     (fun _ _ h => by simp [lookupDecl] at h)
     (fun _ _ h => by simp [lookupDecl] at h)
-  refine ⟨?_, hinv.2, by decide⟩
-  intro k d hlu
-  have hcase := hinv.1 k d hlu
+  (refine .intro ?_ (.intro hinv.2 (by decide))); intro k d hlu; have hcase := hinv.1 k d hlu
   rcases hcase with ⟨u, fs, rfl⟩ | ⟨u, cs, ts, rfl⟩
-  · exact ⟨rfl, Or.inl ⟨u, fs, rfl⟩⟩
-  · exact ⟨rfl, Or.inr ⟨u, cs, ts, rfl⟩⟩
+  . exact .intro rfl (Or.inl (.intro u (.intro fs rfl)))
+  . exact .intro rfl (Or.inr (.intro u (.intro cs (.intro ts rfl))))
 
 -- Measure helpers proving unconditional termination of `reachSeparate` (`xa-xao-reach-all`).
 private def unseenDeclKeys (m : DeclMap) (vis : List String) : Nat :=
   (m.filter (fun p => !vis.contains p.1)).length
-
 private theorem unseenDeclKeys_cons_le (m : DeclMap) (vis : List String) (nm : String) :
     unseenDeclKeys m (nm :: vis) ≤ unseenDeclKeys m vis := by
-  unfold unseenDeclKeys
-  induction m with
-  | nil => exact Nat.le_refl _
-  | cons p rest ih =>
-    simp only [List.filter]
-    cases h1 : (nm :: vis).contains p.1 <;> cases h2 : vis.contains p.1
-    · simp only [Bool.not_false, List.length_cons]; omega
-    · exfalso
-      have hmem := List.contains_iff_mem.mp h2
+  unfold unseenDeclKeys; induction m with
+  | nil => exact Nat.le_refl _ | cons p rest ih =>
+    simp only [List.filter]; cases h1 : (nm :: vis).contains p.1 <;> cases h2 : vis.contains p.1
+    . simp only [Bool.not_false, List.length_cons]; omega
+    . exfalso; have hmem := List.contains_iff_mem.mp h2
       have hmem' : p.1 ∈ nm :: vis := List.mem_cons_of_mem _ hmem
-      rw [List.contains_iff_mem.mpr hmem'] at h1
-      cases h1
-    · simp only [Bool.not_true, Bool.not_false, List.length_cons]; omega
-    · simp only [Bool.not_true]; exact ih
-
+      rw [List.contains_iff_mem.mpr hmem'] at h1; cases h1
+    (. simp only [Bool.not_true, Bool.not_false, List.length_cons]; omega); . simp only [Bool.not_true]; exact ih
 private theorem unseenDeclKeys_cons_eq_of_lookup_none {m : DeclMap} {vis : List String} {nm : String}
     (hnone : lookupDecl m nm = none) :
     unseenDeclKeys m (nm :: vis) = unseenDeclKeys m vis := by
-  unfold unseenDeclKeys
-  have hfeq : m.filter (fun p => !(nm :: vis).contains p.1) =
+  unfold unseenDeclKeys; have hfeq : m.filter (fun p => !(nm :: vis).contains p.1) =
               m.filter (fun p => !vis.contains p.1) := by
     induction m with
     | nil => rfl
     | cons p rest ih =>
-      unfold lookupDecl at hnone
-      simp only [List.find?_cons] at hnone
-      cases hp : (p.1 == nm) with
-      | true => rw [hp] at hnone; simp at hnone
-      | false =>
-        rw [hp] at hnone
-        have hne : p.1 ≠ nm := fun h => by rw [h, beq_self_eq_true] at hp; cases hp
-        have hcont : (nm :: vis).contains p.1 = vis.contains p.1 := by
-          simp_all
-        simp only [List.filter, hcont]
+      unfold lookupDecl at hnone; simp only [List.find?_cons] at hnone; cases hp : (p.1 == nm) with
+      | true => rw [hp] at hnone; simp at hnone | false =>
+        rw [hp] at hnone; have hne : Ne p.1 nm := fun h => by rw [h, beq_self_eq_true] at hp; cases hp
+        (have hcont : (nm :: vis).contains p.1 = vis.contains p.1 := by simp_all); simp only [List.filter, hcont]
         rw [ih hnone]
   rw [hfeq]
-
 private theorem unseenDeclKeys_cons_lt_of_lookup_some {m : DeclMap} {vis : List String}
     {nm : String} {d : TopHelperDecl}
     (hsome : lookupDecl m nm = some d) (hvis : vis.contains nm = false) :
     unseenDeclKeys m (nm :: vis) < unseenDeclKeys m vis := by
   induction m with
-  | nil => simp [lookupDecl] at hsome
-  | cons p rest ih =>
-    unfold lookupDecl at hsome
-    simp only [List.find?_cons] at hsome
-    cases hp : (p.1 == nm) with
+  | nil => simp [lookupDecl] at hsome | cons p rest ih =>
+    unfold lookupDecl at hsome; simp only [List.find?_cons] at hsome; cases hp : (p.1 == nm) with
     | true =>
-      have heq : p.1 = nm := beq_iff_eq.mp hp
-      have h1 : (nm :: vis).contains p.1 = true :=
+      have heq : p.1 = nm := beq_iff_eq.mp hp; have h1 : (nm :: vis).contains p.1 = true :=
         List.contains_iff_mem.mpr (heq ▸ List.mem_cons_self ..)
       have h2 : vis.contains p.1 = false := heq ▸ hvis
-      unfold unseenDeclKeys
-      simp only [List.filter, h1, h2, Bool.not_true, Bool.not_false, List.length_cons]
-      have hle := unseenDeclKeys_cons_le rest vis nm
-      unfold unseenDeclKeys at hle
-      omega
+      unfold unseenDeclKeys; simp only [List.filter, h1, h2, Bool.not_true, Bool.not_false, List.length_cons]
+      have hle := unseenDeclKeys_cons_le rest vis nm; unfold unseenDeclKeys at hle; omega
     | false =>
-      rw [hp] at hsome
-      have hlt := ih hsome
-      unfold unseenDeclKeys at hlt ⊢
-      simp only [List.filter]
+      rw [hp] at hsome; have hlt := ih hsome; unfold unseenDeclKeys at hlt |-; simp only [List.filter]
       cases h1 : (nm :: vis).contains p.1 <;> cases h2 : vis.contains p.1
-      · simp only [Bool.not_false, List.length_cons]; omega
-      · exfalso
-        rw [List.contains_iff_mem.mpr (List.mem_cons_of_mem _ (List.contains_iff_mem.mp h2))] at h1
-        cases h1
-      · simp only [Bool.not_true, Bool.not_false, List.length_cons]; omega
-      · simp only [Bool.not_true]; exact hlt
+      . simp only [Bool.not_false, List.length_cons]; omega
+      . exfalso; rw [List.contains_iff_mem.mpr (List.mem_cons_of_mem _ (List.contains_iff_mem.mp h2))] at h1; cases h1
+      (. simp only [Bool.not_true, Bool.not_false, List.length_cons]; omega); . simp only [Bool.not_true]; exact hlt
 
 /-- Exact tagged-worklist reachability matching `xa-xao-reach-all` (`src/xa_comp_mod.aln:5330-5392`)
     over separate `vmap`, `tmap`, `mmap` and separate visited/emitted sets `vvis`/`vemit`,
@@ -5868,72 +4747,51 @@ decreasing_by
   · apply Prod.Lex.left
     have hlt := unseenDeclKeys_cons_lt_of_lookup_some _hvl (by simpa using _hvv)
     omega
-
 private theorem reachSeparate_typeOnly_aux (tmap : DeclMap)
-    (htOnly : ∀ k d, lookupDecl tmap k = some d → d.isTypeDecl = true)
-    (vmap1 vmap2 mmap1 mmap2 : DeclMap) :
-    ∀ (u : Nat) (tlen : Nat) (todo : List HelperKey)
-      (vvis vemit tvis temit mseen : List String) (facc : List TopHelperDecl),
-      unseenDeclKeys tmap tvis = u →
-      todo.length = tlen →
-      (∀ k ∈ todo, ∃ tn, k = HelperKey.type tn) →
-      (∀ d ∈ facc, d.isTypeDecl = true) →
-      reachSeparate todo vmap1 tmap mmap1 vvis vemit tvis temit mseen facc =
-        reachSeparate todo vmap2 tmap mmap2 vvis vemit tvis temit mseen facc ∧
-      ∀ d ∈ reachSeparate todo vmap1 tmap mmap1 vvis vemit tvis temit mseen facc,
-        d.isTypeDecl = true := by
-  intro u
-  induction u using Nat.strongRecOn with
+    (htOnly : forall k d, lookupDecl tmap k = some d -> d.isTypeDecl = true) (vmap1 vmap2 mmap1 mmap2 : DeclMap) :
+    forall (u : Nat) (tlen : Nat) (todo : List HelperKey) (vvis vemit tvis temit mseen : List String)
+    (facc : List TopHelperDecl), unseenDeclKeys tmap tvis = u -> todo.length = tlen ->
+    (forall k, Membership.mem todo k -> exists tn, k = HelperKey.type tn) ->
+    (forall d, Membership.mem facc d -> d.isTypeDecl = true) -> reachSeparate todo vmap1 tmap mmap1 vvis vemit tvis
+    temit mseen facc = reachSeparate todo vmap2 tmap mmap2 vvis vemit tvis temit mseen facc /\ forall d, Membership.mem
+    (reachSeparate todo vmap1 tmap mmap1 vvis vemit tvis temit mseen facc) d -> d.isTypeDecl = true := by
+  intro u; induction u using Nat.strongRecOn with
   | ind u ih_u =>
-    intro tlen
-    induction tlen using Nat.strongRecOn with
+    intro tlen; induction tlen using Nat.strongRecOn with
     | ind tlen ih_len =>
-      intro todo vvis vemit tvis temit mseen facc hu htlen htodo hfacc
-      cases todo with
-      | nil =>
-        unfold reachSeparate
-        refine ⟨rfl, fun d hd => hfacc d (List.mem_reverse.mp hd)⟩
+      intro todo vvis vemit tvis temit mseen facc hu htlen htodo hfacc; cases todo with
+      | nil => unfold reachSeparate; refine .intro rfl (fun d hd => hfacc d (List.mem_reverse.mp hd))
       | cons k rem =>
         rcases htodo k (List.mem_cons_self ..) with ⟨nm, rfl⟩
         have hrem : ∀ x ∈ rem, ∃ tn, x = HelperKey.type tn :=
           fun x hx => htodo x (List.mem_cons_of_mem _ hx)
-        unfold reachSeparate
-        cases htv : tvis.contains nm with
+        unfold reachSeparate; cases htv : tvis.contains nm with
         | true =>
-          simp only [↓reduceDIte]
-          have hlt : rem.length < tlen := by rw [← htlen]; simp
+          simp only [reduceDIte]; have hlt : rem.length < tlen := by rw [<- htlen]; simp
           exact ih_len _ hlt rem vvis vemit tvis temit mseen facc hu rfl hrem hfacc
         | false =>
-          simp only [Bool.false_eq_true, ↓reduceDIte]
-          cases hlu : lookupDecl tmap nm with
+          simp only [Bool.false_eq_true, reduceDIte]; cases hlu : lookupDecl tmap nm with
           | none =>
-            have hu' : unseenDeclKeys tmap (nm :: tvis) = u := by
-              rw [unseenDeclKeys_cons_eq_of_lookup_none hlu, hu]
+            have hu' : unseenDeclKeys tmap (nm :: tvis) = u := by rw [unseenDeclKeys_cons_eq_of_lookup_none hlu, hu]
             have hlt : rem.length < tlen := by rw [← htlen]; simp
             exact ih_len _ hlt rem vvis vemit (nm :: tvis) temit mseen facc hu' rfl hrem hfacc
           | some d =>
             have hdType : d.isTypeDecl = true := htOnly nm d hlu
             have hu_lt : unseenDeclKeys tmap (nm :: tvis) < u := by
-              rw [← hu]
-              exact unseenDeclKeys_cons_lt_of_lookup_some hlu htv
+              rw [<- hu]; exact unseenDeclKeys_cons_lt_of_lookup_some hlu htv
             have hnextTodo : ∀ x ∈ ((if temit.contains (unitEmitKey d.uid d.declName) then []
                 else declReachDeps d) ++ rem), ∃ tn, x = HelperKey.type tn := by
               intro x hx
               rw [List.mem_append] at hx
               rcases hx with hleft | hright
-              · split at hleft
-                · cases hleft
-                · exact declReachDeps_type_only hdType x hleft
-              · exact hrem x hright
+              . split at hleft; (. cases hleft); . exact declReachDeps_type_only hdType x hleft
+              . exact hrem x hright
             have hnextFacc : ∀ x ∈ (if temit.contains (unitEmitKey d.uid d.declName) then facc
                 else d :: facc), x.isTypeDecl = true := by
               intro x hx
               split at hx
-              · exact hfacc x hx
-              · rw [List.mem_cons] at hx
-                rcases hx with rfl | htail
-                · exact hdType
-                · exact hfacc x htail
+              . exact hfacc x hx
+              . rw [List.mem_cons] at hx; (rcases hx with rfl | htail); (. exact hdType); . exact hfacc x htail
             exact ih_u _ hu_lt _ _ vvis vemit (nm :: tvis)
               (unitEmitKey d.uid d.declName :: temit) mseen _ rfl rfl hnextTodo hnextFacc
 
@@ -5966,8 +4824,7 @@ theorem type_reach_never_captures_val_or_macro (decls : List TopHelperDecl)
      reachSeparate [.type "foo"] sm.vmap sm.tmap sm.mmap [] [] [] [] [] [] =
        [.structD 0 "foo" [⟨"x", ["i64"]⟩]] ∧
      reachSeparate [.type "$t:foo"] sm.vmap sm.tmap sm.mmap [] [] [] [] [] [] = []) := by
-  dsimp only
-  let maps := indexSeparateMaps decls
+  dsimp only; let maps := indexSeparateMaps decls
   have htOnly : ∀ k d, lookupDecl maps.tmap k = some d → d.isTypeDecl = true :=
     fun k d h => ((indexSeparateMaps_namespace_isolation decls).1 k d h).1
   have ⟨hnonint, hall⟩ :=
@@ -5975,30 +4832,23 @@ theorem type_reach_never_captures_val_or_macro (decls : List TopHelperDecl)
       (unseenDeclKeys maps.tmap []) todo.length todo [] [] [] [] [] [] rfl rfl htodo
       (fun _ h => by cases h)
   refine ⟨hnonint, ?_, ?_⟩
-  · intro d hd
-    have htd := hall d hd
-    refine ⟨htd, ?_, ?_⟩
-    · intro u n hc vd td heq; rw [heq] at htd; cases htd
-    · intro u n rs heq; rw [heq] at htd; cases htd
-  · constructor
-    · unfold reachSeparate
+  . intro d hd; have htd := hall d hd; refine .intro htd (.intro ?_ ?_)
+    (. intro u n hc vd td heq; rw [heq] at htd; cases htd); . intro u n rs heq; rw [heq] at htd; cases htd
+  . constructor
+    . unfold reachSeparate
       simp only [indexSeparateMaps, indexSeparateStep, List.foldl, lookupDecl, putDecl,
                  List.find?_cons, List.contains, List.elem, declReachDeps, scanFieldTypeKeys,
                  unitEmitKey, TopHelperDecl.uid, TopHelperDecl.declName,
                  List.flatMap, List.map, List.append_nil, ↓reduceDIte, ↓reduceIte,
                  Bool.false_eq_true]
       unfold reachSeparate
-      simp only [lookupDecl, List.find?_cons, List.contains, List.elem,
-                 ↓reduceDIte, Bool.false_eq_true]
-      simp only [List.find?_nil]
-      unfold reachSeparate
-      rfl
-    · unfold reachSeparate
+      simp only [lookupDecl, List.find?_cons, List.contains, List.elem, reduceDIte, Bool.false_eq_true]
+      simp only [List.find?_nil]; unfold reachSeparate; rfl
+    . unfold reachSeparate
       simp only [indexSeparateMaps, indexSeparateStep, List.foldl, lookupDecl, putDecl,
                  List.find?_cons, List.contains, List.elem,
                  ↓reduceDIte, Bool.false_eq_true]
-      unfold reachSeparate
-      rfl
+      unfold reachSeparate; rfl
 
 /-- Exact compound type-constructor predicate matching walker `__xam_tctor_p`
     (`src/xa_comp_mod.aln:4443`). -/
@@ -6118,26 +4968,17 @@ theorem retRefP_faithful_classification (mentionsResult isTypeExpr : SExp → Bo
      HelperKey.type "box" ∈ retTypeSyms nestedBox ∧
      HelperKey.type "inner" ∈ retTypeSyms nestedBox) := by
   refine ⟨?_, ?_, ?_, ?_, ?_, by decide⟩
-  · intro hn body hhead
-    cases body <;> simp only [retRefP, walkerRetRefP, hhead, ↓reduceIte, and_self]
-  · intro ts hd tl hlv hnr hmr hte
+  . intro hn body hhead; cases body <;> simp only [retRefP, walkerRetRefP, hhead, reduceIte, and_self]
+  . intro ts hd tl hlv hnr hmr hte
     simp only [retRefP, hnr, hlv, hmr, hte, Bool.false_eq_true, Bool.not_false, Bool.and_self, ↓reduceIte]
-  · intro ts hd tl hlv hnr
-    simp only [walkerRetRefP, hnr, hlv, Bool.false_eq_true, ↓reduceIte]
-  · intro ts hd tl hnr hnotlv
+  . intro ts hd tl hlv hnr; simp only [walkerRetRefP, hnr, hlv, Bool.false_eq_true, reduceIte]
+  . intro ts hd tl hnr hnotlv
     simp only [retRefP, walkerRetRefP, hnr, hnotlv, Bool.false_and, Bool.false_eq_true, ↓reduceIte, and_self]
-  · intro rt
-    refine ⟨?_, ?_⟩
-    · intro k hk
-      unfold retTypeSyms at hk
-      rw [List.mem_map] at hk
-      rcases hk with ⟨tn, _, rfl⟩
-      exact ⟨tn, rfl⟩
-    · intro fn hmem
-      unfold retTypeSyms at hmem
-      rw [List.mem_map] at hmem
-      rcases hmem with ⟨tn, _, heq⟩
-      cases heq
+  . intro rt; refine .intro ?_ ?_
+    . intro k hk; unfold retTypeSyms at hk; rw [List.mem_map] at hk
+      cases hk; rename_i tn hT1; cases hT1; rename_i _ hT2; subst hT2; exact .intro tn rfl
+    . intro fn hmem; unfold retTypeSyms at hmem; rw [List.mem_map] at hmem
+      cases hmem; rename_i tn hT1; cases hT1; rename_i _ heq; cases heq
 
 
 /-! --- 5.4 Cryptographic SHA-256 + RFC 2104 Authenticated `.xmac2` / `.xme2` Cache Soundness --- -/
@@ -6169,38 +5010,20 @@ def bytesToHexChars : List UInt8 → List Char
   | [] => []
   | b :: bs =>
       hexNibble (b.toNat / 16) :: hexNibble (b.toNat % 16) :: bytesToHexChars bs
-
 def bytesToHex (bs : List UInt8) : String :=
   String.ofList (bytesToHexChars bs)
-
 private theorem hexNibble_ne_slash (n : Nat) : hexNibble n ≠ '/' := by
-  unfold hexNibble
-  repeat (split <;> try decide)
-
+  unfold hexNibble; repeat (split <;> try decide +kernel)
 private theorem hexNibble_inj {a b : Nat} (ha : a < 16) (hb : b < 16)
     (heq : hexNibble a = hexNibble b) : a = b := by
-  have h1 : a = 0 ∨ a = 1 ∨ a = 2 ∨ a = 3 ∨ a = 4 ∨ a = 5 ∨ a = 6 ∨ a = 7 ∨
-            a = 8 ∨ a = 9 ∨ a = 10 ∨ a = 11 ∨ a = 12 ∨ a = 13 ∨ a = 14 ∨ a = 15 := by omega
-  have h2 : b = 0 ∨ b = 1 ∨ b = 2 ∨ b = 3 ∨ b = 4 ∨ b = 5 ∨ b = 6 ∨ b = 7 ∨
-            b = 8 ∨ b = 9 ∨ b = 10 ∨ b = 11 ∨ b = 12 ∨ b = 13 ∨ b = 14 ∨ b = 15 := by omega
-  rcases h1 with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
-                 rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
-    rcases h2 with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
-                   rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
-    first | rfl | cases heq
-
+  have key : forall a, a < 16 -> forall b, b < 16 -> hexNibble a = hexNibble b -> a = b := by decide +kernel
+  exact key a ha b hb heq
 private theorem bytesToHexChars_no_slash (bs : List UInt8) :
     '/' ∉ bytesToHexChars bs := by
   induction bs with
-  | nil => simp [bytesToHexChars]
-  | cons b bs ih =>
-    intro hmem
-    simp only [bytesToHexChars, List.mem_cons] at hmem
-    rcases hmem with h1 | h2 | h3
-    · exact hexNibble_ne_slash _ h1.symm
-    · exact hexNibble_ne_slash _ h2.symm
-    · exact ih h3
-
+  | nil => simp [bytesToHexChars] | cons b bs ih =>
+    intro hmem; simp only [bytesToHexChars, List.mem_cons] at hmem; rcases hmem with h1 | h2 | h3
+    (. exact hexNibble_ne_slash _ h1.symm); (. exact hexNibble_ne_slash _ h2.symm); . exact ih h3
 private theorem bytesToHexChars_inj :
     ∀ {b1 b2 : List UInt8}, bytesToHexChars b1 = bytesToHexChars b2 → b1 = b2
   | [], [], _ => rfl
@@ -6216,12 +5039,9 @@ private theorem bytesToHexChars_inj :
     have hnat : x.toNat = y.toNat := by omega
     have hxy : x = y := UInt8.toNat_inj.mp hnat
     rw [hxy, bytesToHexChars_inj hrest]
-
 private theorem bytesToHex_inj {b1 b2 : List UInt8} (h : bytesToHex b1 = bytesToHex b2) :
     b1 = b2 := by
-  apply bytesToHexChars_inj
-  have hl := congrArg String.toList h
-  simpa [bytesToHex, String.toList_ofList] using hl
+  apply bytesToHexChars_inj; have hl := congrArg String.toList h; simpa [bytesToHex, String.toList_ofList] using hl
 
 /-- Exact length-prefixed multi-part framing matching `xal-frame-parts-loop`
     (`tools/xa_xao_linker.aln:591-596`): `"<len(x)>:<x>\n"` using UTF-8 byte length `x.utf8ByteSize`. -/
@@ -6236,10 +5056,8 @@ def frameParts : List String → String
     UTF-8 codepoints, and empty strings): `frameParts xs = frameParts ys → xs = ys`! -/
 theorem frameParts_injective (xs ys : List String) (h : frameParts xs = frameParts ys) :
     xs = ys := by
-  have hcolon : strBytes ":" = [58] := by decide
-  have hnl : strBytes "\n" = [10] := by decide
-  have hempty : strBytes "" = [] := by decide
-  have stepBytes : ∀ (x : String) (rest : List String),
+  (have hcolon : strBytes ":" = [58] := by decide +kernel); have hnl : strBytes "\n" = [10] := by decide +kernel
+  (have hempty : strBytes "" = [] := by decide +kernel); have stepBytes : forall (x : String) (rest : List String),
       strBytes (frameParts (x :: rest)) =
         natToDecBytes x.utf8ByteSize ++ (58 :: (strBytes x ++ (10 :: strBytes (frameParts rest)))) := by
     intro x rest
@@ -6248,35 +5066,23 @@ theorem frameParts_injective (xs ys : List String) (h : frameParts xs = framePar
   induction xs generalizing ys with
   | nil =>
     cases ys with
-    | nil => rfl
-    | cons y ys' =>
-      have hb := congrArg strBytes h
-      rw [frameParts, hempty, stepBytes] at hb
-      have hne := (natToDecBytes_props y.utf8ByteSize).1
-      cases hdb : natToDecBytes y.utf8ByteSize with
-      | nil => rw [hdb] at hne; cases hne
-      | cons _ _ => rw [hdb] at hb; cases hb
+    | nil => rfl | cons y ys' =>
+      have hb := congrArg strBytes h; rw [frameParts, hempty, stepBytes] at hb
+      have hne := (natToDecBytes_props y.utf8ByteSize).1; cases hdb : natToDecBytes y.utf8ByteSize with
+      | nil => rw [hdb] at hne; cases hne | cons _ _ => rw [hdb] at hb; cases hb
   | cons x xs' ih =>
     cases ys with
     | nil =>
-      have hb := congrArg strBytes h
-      rw [stepBytes, frameParts, hempty] at hb
-      have hne := (natToDecBytes_props x.utf8ByteSize).1
-      cases hdb : natToDecBytes x.utf8ByteSize with
-      | nil => rw [hdb] at hne; cases hne
-      | cons _ _ => rw [hdb] at hb; cases hb
+      have hb := congrArg strBytes h; rw [stepBytes, frameParts, hempty] at hb
+      have hne := (natToDecBytes_props x.utf8ByteSize).1; cases hdb : natToDecBytes x.utf8ByteSize with
+      | nil => rw [hdb] at hne; cases hne | cons _ _ => rw [hdb] at hb; cases hb
     | cons y ys' =>
-      have hb := congrArg strBytes h
-      rw [stepBytes, stepBytes] at hb
+      have hb := congrArg strBytes h; rw [stepBytes, stepBytes] at hb
       have ⟨hlen, hrest⟩ := natToDecBytes_colon_inj hb
-      have hblen : (strBytes x).length = (strBytes y).length := by
-        rw [strBytes_length, strBytes_length, hlen]
-      have ⟨hxBytes, htail⟩ := List.append_inj hrest hblen
-      have hxEq : x = y := strBytes_inj hxBytes
-      have hrestBytes : strBytes (frameParts xs') = strBytes (frameParts ys') := by
-        injection htail
-      have hrestEq : frameParts xs' = frameParts ys' := strBytes_inj hrestBytes
-      rw [hxEq, ih ys' hrestEq]
+      have hblen : (strBytes x).length = (strBytes y).length := by rw [strBytes_length, strBytes_length, hlen]
+      cases (List.append_inj hrest hblen); rename_i hxBytes htail; have hxEq : x = y := strBytes_inj hxBytes
+      have hrestBytes : strBytes (frameParts xs') = strBytes (frameParts ys') := by injection htail
+      have hrestEq : frameParts xs' = frameParts ys' := strBytes_inj hrestBytes; rw [hxEq, ih ys' hrestEq]
 
 /-- Exact path basename extractor matching `xal-path-basename` (`tools/xa_xao_linker.aln:314-317`):
     returns the substring strictly after the last `'/'`, or the full path if no `'/'` occurs. -/
@@ -6285,39 +5091,27 @@ def basenameChars : List Char → List Char → List Char
   | c :: rest, cur =>
       if c == '/' then basenameChars rest []
       else basenameChars rest (c :: cur)
-
 def pathBasename (p : String) : String :=
   String.ofList (basenameChars p.toList [])
-
 private theorem basenameChars_of_no_slash (cs cur : List Char) (hns : '/' ∉ cs) :
     basenameChars cs cur = cur.reverse ++ cs := by
   induction cs generalizing cur with
-  | nil => simp [basenameChars]
-  | cons c rest ih =>
+  | nil => simp [basenameChars] | cons c rest ih =>
     have hne : c ≠ '/' := fun heq => hns (heq ▸ List.mem_cons_self ..)
     have hbeq : (c == '/') = false := beq_false_of_ne hne
     have hnsRest : '/' ∉ rest := fun hm => hns (List.mem_cons_of_mem _ hm)
-    simp only [basenameChars, hbeq, Bool.false_eq_true, ↓reduceIte]
-    rw [ih (c :: cur) hnsRest]
+    simp only [basenameChars, hbeq, Bool.false_eq_true, reduceIte]; rw [ih (c :: cur) hnsRest]
     simp [List.reverse_cons, List.append_assoc]
-
 private theorem pathBasename_of_no_slash {s : String} (hns : '/' ∉ s.toList) :
     pathBasename s = s := by
-  unfold pathBasename
-  rw [basenameChars_of_no_slash s.toList [] hns]
-  simp
-
+  unfold pathBasename; rw [basenameChars_of_no_slash s.toList [] hns]; simp
 private theorem basenameChars_append_slash (dir base cur : List Char) (hns : '/' ∉ base) :
     basenameChars (dir ++ ('/' :: base)) cur = base := by
   induction dir generalizing cur with
   | nil =>
     simp only [List.nil_append, basenameChars, beq_self_eq_true, ↓reduceIte]
     simpa using basenameChars_of_no_slash base [] hns
-  | cons c rest ih =>
-    simp only [List.cons_append, basenameChars]
-    split
-    · exact ih []
-    · exact ih (c :: cur)
+  | cons c rest ih => simp only [List.cons_append, basenameChars]; split; (. exact ih []); . exact ih (c :: cur)
 
 /-- Exact length-prefixed HMAC message framing matching `xal-mac-msg` (`tools/xa_xao_linker.aln:392-394`):
     uses `pathBasename path` and its exact UTF-8 byte length `base.utf8ByteSize`. -/
@@ -6333,10 +5127,8 @@ theorem xalMacMsg_injective (p1 d1 p2 d2 : String) :
     (xalMacMsg p1 d1 = xalMacMsg p2 d2 → pathBasename p1 = pathBasename p2 ∧ d1 = d2) ∧
     (∀ dir base, '/' ∉ base.toList → pathBasename (dir ++ "/" ++ base) = base) := by
   constructor
-  · intro h
-    have hcolon : strBytes ":" = [58] := by decide
-    have hnl : strBytes "\n" = [10] := by decide
-    have msgBytes : ∀ path data,
+  . intro h; have hcolon : strBytes ":" = [58] := by decide +kernel
+    (have hnl : strBytes "\n" = [10] := by decide +kernel); have msgBytes : forall path data,
         strBytes (xalMacMsg path data) =
           strBytes "alien-xao-cache-v1\n" ++
             (natToDecBytes (pathBasename path).utf8ByteSize ++
@@ -6344,21 +5136,17 @@ theorem xalMacMsg_injective (p1 d1 p2 d2 : String) :
       intro path data
       simp only [xalMacMsg, strBytes_append, strBytes_natToDecChars, hcolon, hnl,
                  List.append_assoc, List.cons_append, List.nil_append]
-    have hb := congrArg strBytes h
-    rw [msgBytes, msgBytes] at hb
-    have h1 := List.append_cancel_left hb
+    have hb := congrArg strBytes h; rw [msgBytes, msgBytes] at hb; have h1 := List.append_cancel_left hb
     have ⟨hlen, hrest⟩ := natToDecBytes_colon_inj h1
     have hblen : (strBytes (pathBasename p1)).length = (strBytes (pathBasename p2)).length := by
       rw [strBytes_length, strBytes_length, hlen]
     have ⟨hbaseB, htail⟩ := List.append_inj hrest hblen
     have hdataB : strBytes d1 = strBytes d2 := by injection htail
     exact ⟨strBytes_inj hbaseB, strBytes_inj hdataB⟩
-  · intro dir base hns
-    unfold pathBasename
+  . intro dir base hns; unfold pathBasename
     have htoL : (dir ++ "/" ++ base).toList = dir.toList ++ ('/' :: base.toList) := by
       simp [String.toList_append, List.append_assoc]
-    rw [htoL, basenameChars_append_slash dir.toList base.toList [] hns]
-    exact String.ofList_toList
+    rw [htoL, basenameChars_append_slash dir.toList base.toList [] hns]; exact String.ofList_toList
 
 /-- Cryptographic raw 256-bit SHA-256 primitive (`sha256` in `tools/xa_xao_linker.aln:588`).
     Collision-resistance is stated EXCLUSIVELY on cryptographic 256-bit SHA-256 — NEVER on
@@ -6393,11 +5181,9 @@ abbrev MacFn := String → String → String
 def MacUnforgeable (rawSha : RawSha256Fn) (M : MacFn) : Prop :=
   (∀ k m, (M k m).utf8ByteSize = 32) ∧
   (∀ k1 k2 m1 m2, M k1 m1 = M k2 m2 → hmacKeyNorm rawSha k1 = hmacKeyNorm rawSha k2 ∧ m1 = m2)
-
 private theorem sha256Hex_inj {rawSha : RawSha256Fn} (hSha : Sha256CollisionResistant rawSha)
     {x y : String} (h : sha256Hex rawSha x = sha256Hex rawSha y) : x = y :=
   hSha x y (bytesToHex_inj h)
-
 private theorem sha256MultiHex_inj {rawSha : RawSha256Fn} (hSha : Sha256CollisionResistant rawSha)
     {xs ys : List String} (h : sha256MultiHex rawSha xs = sha256MultiHex rawSha ys) : xs = ys :=
   frameParts_injective xs ys (sha256Hex_inj hSha h)
@@ -6422,46 +5208,28 @@ def canonicalXmeBase (rawSha : RawSha256Fn) (compKey : String) (idx : Nat)
     (unitSrc preTxt : String) : String :=
   xmeBaseName rawSha compKey XME_VER_TAG idx
     (sha256Hex rawSha unitSrc) (xmacPreSha rawSha compKey XMAC_VER_TAG preTxt)
-
 private theorem xmeBaseName_no_slash (rawSha : RawSha256Fn) (c v s p : String) (i : Nat) :
     '/' ∉ (xmeBaseName rawSha c v i s p).toList := by
   unfold xmeBaseName sha256MultiHex sha256Hex bytesToHex
-  simp only [String.toList_append, String.toList_ofList, List.mem_append]
-  rintro ((h1 | h2) | h3)
-  · exact absurd h1 (by decide)
-  · exact bytesToHexChars_no_slash _ h2
-  · exact absurd h3 (by decide)
-
+  simp only [String.toList_append, String.toList_ofList, List.mem_append]; rintro ((h1 | h2) | h3)
+  (. exact absurd h1 (by decide)); (. exact bytesToHexChars_no_slash _ h2); . exact absurd h3 (by decide)
 private theorem xmpBaseName_no_slash (rawSha : RawSha256Fn) (c v p : String) :
     '/' ∉ (xmpBaseName rawSha c v p).toList := by
   unfold xmpBaseName xmacPreSha sha256MultiHex sha256Hex bytesToHex
-  simp only [String.toList_append, String.toList_ofList, List.mem_append]
-  rintro ((h1 | h2) | h3)
-  · exact absurd h1 (by decide)
-  · exact bytesToHexChars_no_slash _ h2
-  · exact absurd h3 (by decide)
-
+  simp only [String.toList_append, String.toList_ofList, List.mem_append]; rintro ((h1 | h2) | h3)
+  (. exact absurd h1 (by decide)); (. exact bytesToHexChars_no_slash _ h2); . exact absurd h3 (by decide)
 private theorem xmeBaseName_inj {rawSha : RawSha256Fn} (hSha : Sha256CollisionResistant rawSha)
     {c1 v1 s1 p1 c2 v2 s2 p2 : String} {i1 i2 : Nat}
     (h : xmeBaseName rawSha c1 v1 i1 s1 p1 = xmeBaseName rawSha c2 v2 i2 s2 p2) :
     c1 = c2 ∧ v1 = v2 ∧ i1 = i2 ∧ s1 = s2 ∧ p1 = p2 := by
-  have hl := congrArg String.toList h
-  unfold xmeBaseName at hl
-  simp only [String.toList_append] at hl
+  have hl := congrArg String.toList h; unfold xmeBaseName at hl; simp only [String.toList_append] at hl
   have h1 : (sha256MultiHex rawSha [c1, v1, String.ofList (natToDecChars i1), s1, p1]).toList ++ ".xme".toList =
             (sha256MultiHex rawSha [c2, v2, String.ofList (natToDecChars i2), s2, p2]).toList ++ ".xme".toList :=
     List.append_cancel_left (as := "xme_".toList) (by simpa [List.append_assoc] using hl)
-  have h2 := String.toList_inj.mp (List.append_cancel_right h1)
-  have hlist := sha256MultiHex_inj hSha h2
-  injection hlist with hc hrest1
-  injection hrest1 with hv hrest2
-  injection hrest2 with hi hrest3
-  injection hrest3 with hs hrest4
-  injection hrest4 with hp _
-  have hi_eq : i1 = i2 := by
-    have hli := congrArg String.toList hi
-    simp only [String.toList_ofList] at hli
-    exact natToDecChars_inj hli
+  have h2 := String.toList_inj.mp (List.append_cancel_right h1); have hlist := sha256MultiHex_inj hSha h2
+  (injection hlist with hc hrest1); (injection hrest1 with hv hrest2); injection hrest2 with hi hrest3
+  (injection hrest3 with hs hrest4); (injection hrest4 with hp _); have hi_eq : i1 = i2 := by
+    have hli := congrArg String.toList hi; simp only [String.toList_ofList] at hli; exact natToDecChars_inj hli
   exact ⟨hc, hv, hi_eq, hs, hp⟩
 
 /-- On-disk authenticated cache entry modeling BOTH `xal-read-regular` (`L399-403`: regular file
@@ -6612,13 +5380,9 @@ theorem cache_hit_eq_cold (rawSha : RawSha256Fn) (M : MacFn) (coldExpand : ColdE
     unfold writeAuthentic at hst
     cases hbeq : (path == canonicalXmeBase rawSha c i s p) with
     | true =>
-      simp only [hbeq, ↓reduceIte, Option.some.injEq] at hst
-      subst hst
-      have hmsg := (hM.2 _ _ _ _ hmacEq).2
+      simp only [hbeq, reduceIte, Option.some.injEq] at hst; subst hst; have hmsg := (hM.2 _ _ _ _ hmacEq).2
       exact ⟨c, i, s, p, hmsg.symm⟩
-    | false =>
-      simp only [hbeq, Bool.false_eq_true, ↓reduceIte] at hst
-      exact horig path e msg hst hmacEq
+    | false => simp only [hbeq, Bool.false_eq_true, reduceIte] at hst; exact horig path e msg hst hmacEq
   have hhit : ∀ store compKey idx unitSrc preTxt cachedOut,
       MacOriginated rawSha M coldExpand secret store →
       readAuthentic M store secret (canonicalXmeBase rawSha compKey idx unitSrc preTxt) = some cachedOut →
@@ -6628,20 +5392,15 @@ theorem cache_hit_eq_cold (rawSha : RawSha256Fn) (M : MacFn) (coldExpand : ColdE
     cases hst : store (canonicalXmeBase rawSha compKey idx unitSrc preTxt) with
     | none => rw [hst] at hread; cases hread
     | some e =>
-      rw [hst] at hread
-      cases hreg1 : e.isRegular with
-      | false => simp [readRegular, hreg1] at hread
-      | true =>
+      rw [hst] at hread; cases hreg1 : e.isRegular with
+      | false => simp [readRegular, hreg1] at hread | true =>
         cases hreg2 : e.macIsRegular with
-        | false => simp [readRegular, hreg1, hreg2] at hread
-        | true =>
+        | false => simp [readRegular, hreg1, hreg2] at hread | true =>
           simp only [readRegular, hreg1, hreg2, ↓reduceIte] at hread
           cases hchk : (e.macTag.utf8ByteSize == 32 &&
               e.macTag == M secret (xalMacMsg (canonicalXmeBase rawSha compKey idx unitSrc preTxt) e.payload)) with
-          | false => simp [hchk] at hread
-          | true =>
-            simp only [hchk, ↓reduceIte, Option.some.injEq] at hread
-            subst hread
+          | false => simp [hchk] at hread | true =>
+            simp only [hchk, reduceIte, Option.some.injEq] at hread; subst hread
             simp only [Bool.and_eq_true, beq_iff_eq] at hchk
             rcases horig _ e _ hst hchk.2 with ⟨c, i, s, p, hmsgEq⟩
             have ⟨hbaseEq, hpayEq⟩ := (xalMacMsg_injective _ _ _ _).1 hmsgEq
@@ -6652,72 +5411,43 @@ theorem cache_hit_eq_cold (rawSha : RawSha256Fn) (M : MacFn) (coldExpand : ColdE
             rw [pathBasename_of_no_slash hns1, pathBasename_of_no_slash hns2] at hbaseEq
             unfold canonicalXmeBase at hbaseEq
             have ⟨hc, _, hi, hsH, hpH⟩ := xmeBaseName_inj hSha hbaseEq
-            have hs : unitSrc = s := sha256Hex_inj hSha hsH
-            have hp : preTxt = p := by
-              unfold xmacPreSha at hpH
-              have hlist := sha256MultiHex_inj hSha hpH
-              injection hlist with _ hr1
-              injection hr1 with _ hr2
-              injection hr2
+            have hs : unitSrc = s := sha256Hex_inj hSha hsH; have hp : preTxt = p := by
+              unfold xmacPreSha at hpH; have hlist := sha256MultiHex_inj hSha hpH; injection hlist with _ hr1
+              (injection hr1 with _ hr2); injection hr2
             rw [hpayEq, hc, hi, hs, hp]
   have hreadWrite : ∀ store path payload,
       readAuthentic M (writeAuthentic M store secret path payload) secret path = some payload := by
     intro store path payload
     have hlen32 : (M secret (xalMacMsg path payload)).utf8ByteSize = 32 := hM.1 _ _
     simp [readAuthentic, writeAuthentic, readRegular, hlen32]
-  refine ⟨?_, hwritePres, hhit, ?_, ?_, ?_⟩
-  · intro path e msg hst _
-    cases hst
-  · intro store compKey idx unitSrc preTxt horig
-    unfold evalUnitWithCache
+  refine .intro ?_ (.intro hwritePres (.intro hhit (.intro ?_ (.intro ?_ ?_)))); . intro path e msg hst _; cases hst
+  . intro store compKey idx unitSrc preTxt horig; unfold evalUnitWithCache
     cases hr : readAuthentic M store secret (canonicalXmeBase rawSha compKey idx unitSrc preTxt) with
-    | none => rfl
-    | some out => exact hhit store compKey idx unitSrc preTxt out horig hr
-  · intro store prePath preTxt
-    unfold ensurePreludeCache
-    cases hr : readAuthentic M store secret prePath with
-    | none => exact hreadWrite store prePath preTxt
-    | some existing =>
+    | none => rfl | some out => exact hhit store compKey idx unitSrc preTxt out horig hr
+  . intro store prePath preTxt; unfold ensurePreludeCache; cases hr : readAuthentic M store secret prePath with
+    | none => exact hreadWrite store prePath preTxt | some existing =>
       cases heq : (existing == preTxt) with
-      | true =>
-        simp only [heq, ↓reduceIte]
-        have hpeq : existing = preTxt := beq_iff_eq.mp heq
-        rw [← hpeq]
-        exact hr
-      | false =>
-        simp only [heq, Bool.false_eq_true, ↓reduceIte]
-        exact hreadWrite store prePath preTxt
-  · intro store compKey idx unitSrc preTxt prePath readSrcOpt store' outTxt hjob
-    unfold execMexpJob at hjob
+      | true => simp only [heq, reduceIte]; have hpeq : existing = preTxt := beq_iff_eq.mp heq; rw [<- hpeq]; exact hr
+      | false => simp only [heq, Bool.false_eq_true, reduceIte]; exact hreadWrite store prePath preTxt
+  . intro store compKey idx unitSrc preTxt prePath readSrcOpt store' outTxt hjob; unfold execMexpJob at hjob
     cases readSrcOpt with
-    | none => cases hjob
-    | some src =>
+    | none => cases hjob | some src =>
       cases hsChk : (sha256Hex rawSha src != sha256Hex rawSha unitSrc) with
-      | true => simp [hsChk] at hjob
-      | false =>
+      | true => simp [hsChk] at hjob | false =>
         simp only [hsChk, Bool.false_eq_true, ↓reduceIte] at hjob
-        have hsrcEq : src = unitSrc := by
-          simp only [bne_eq_false_iff_eq] at hsChk
-          exact sha256Hex_inj hSha hsChk
+        have hsrcEq : src = unitSrc := by simp only [bne_eq_false_iff_eq] at hsChk; exact sha256Hex_inj hSha hsChk
         cases hpre : readAuthentic M store secret prePath with
-        | none => rw [hpre] at hjob; cases hjob
-        | some preSrc =>
+        | none => rw [hpre] at hjob; cases hjob | some preSrc =>
           rw [hpre] at hjob
           cases hpChk : (sha256MultiHex rawSha [compKey, XMAC_VER_TAG, preSrc] !=
               xmacPreSha rawSha compKey XMAC_VER_TAG preTxt) with
-          | true => simp [hpChk] at hjob
-          | false =>
+          | true => simp [hpChk] at hjob | false =>
             simp only [hpChk, Bool.false_eq_true, ↓reduceIte, MexpJobOut.ok.injEq] at hjob
             have hpreEq : preSrc = preTxt := by
-              simp only [bne_eq_false_iff_eq] at hpChk
-              unfold xmacPreSha at hpChk
-              have hlist := sha256MultiHex_inj hSha hpChk
-              injection hlist with _ hr1
-              injection hr1 with _ hr2
+              simp only [bne_eq_false_iff_eq] at hpChk; unfold xmacPreSha at hpChk
+              have hlist := sha256MultiHex_inj hSha hpChk; (injection hlist with _ hr1); injection hr1 with _ hr2
               injection hr2
-            rcases hjob with ⟨rfl, rfl⟩
-            subst hsrcEq
-            subst hpreEq
+            cases hjob; rename_i hT1 hT2; subst hT1; subst hT2; subst hsrcEq; subst hpreEq
             refine ⟨rfl, rfl, fun horig => hwritePres store compKey idx src preSrc horig⟩
 
 /-- Single-Field Tamper, Non-Regular File, RFC 2104 Key & Staleness Rejection Theorem
@@ -6772,85 +5502,42 @@ theorem tampered_cache_rejected (rawSha : RawSha256Fn) (M : MacFn)
         (xmeBaseName rawSha compKey XME_VER_TAG idx srcH0 (xmacPreSha rawSha compKey XMAC_VER_TAG pre')) = none) ∧
     (∀ comp' idx', (comp' ≠ compKey ∨ idx' ≠ idx) →
       readAuthentic M store0 secret (xmeBaseName rawSha comp' XME_VER_TAG idx' srcH0 preH0) = none) := by
-  dsimp only
-  let srcH0 := sha256Hex rawSha unitSrc
-  let preH0 := xmacPreSha rawSha compKey XMAC_VER_TAG preTxt
-  let base0 := xmeBaseName rawSha compKey XME_VER_TAG idx srcH0 preH0
-  let tag0  := M secret (xalMacMsg base0 payload)
+  dsimp only; let srcH0 := sha256Hex rawSha unitSrc; let preH0 := xmacPreSha rawSha compKey XMAC_VER_TAG preTxt
+  let base0 := xmeBaseName rawSha compKey XME_VER_TAG idx srcH0 preH0; let tag0  := M secret (xalMacMsg base0 payload)
   let store0 : CacheStore := writeAuthentic M emptyCache secret base0 payload
   have hns0 : '/' ∉ base0.toList := xmeBaseName_no_slash rawSha _ _ _ _ _
   have hpb0 : pathBasename base0 = base0 := pathBasename_of_no_slash hns0
   have miss_of_ne_base : ∀ b, b ≠ base0 → readAuthentic M store0 secret b = none := by
-    intro b hne
-    have hbeq : (b == base0) = false := beq_false_of_ne hne
+    intro b hne; have hbeq : (b == base0) = false := beq_false_of_ne hne
     simp [readAuthentic, store0, writeAuthentic, emptyCache, hbeq]
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-  · intro payload' hne
-    unfold readAuthentic
-    simp only [beq_self_eq_true, ↓reduceIte, readRegular]
+  . intro payload' hne; unfold readAuthentic; simp only [beq_self_eq_true, reduceIte, readRegular]
     cases hchk : (tag0.utf8ByteSize == 32 && tag0 == M secret (xalMacMsg base0 payload')) with
-    | false => rfl
-    | true =>
-      simp only [Bool.and_eq_true, beq_iff_eq] at hchk
-      have hmsg := (hM.2 _ _ _ _ hchk.2).2
+    | false => rfl | true =>
+      simp only [Bool.and_eq_true, beq_iff_eq] at hchk; have hmsg := (hM.2 _ _ _ _ hchk.2).2
       exact absurd ((xalMacMsg_injective _ _ _ _).1 hmsg).2.symm hne
-  · intro path' hne
-    unfold readAuthentic
-    simp only [beq_self_eq_true, ↓reduceIte, readRegular]
+  . intro path' hne; unfold readAuthentic; simp only [beq_self_eq_true, reduceIte, readRegular]
     cases hchk : (tag0.utf8ByteSize == 32 && tag0 == M secret (xalMacMsg path' payload)) with
-    | false => rfl
-    | true =>
-      simp only [Bool.and_eq_true, beq_iff_eq] at hchk
-      have hmsg := (hM.2 _ _ _ _ hchk.2).2
-      have hpbEq := ((xalMacMsg_injective _ _ _ _).1 hmsg).1
-      rw [hpb0] at hpbEq
-      exact absurd hpbEq.symm hne
-  · refine ⟨by simp [readAuthentic, readRegular], by simp [readAuthentic, readRegular], ?_⟩
-    intro badTag hlen
-    have hbl : (badTag.utf8ByteSize == 32) = false := beq_false_of_ne hlen
+    | false => rfl | true =>
+      simp only [Bool.and_eq_true, beq_iff_eq] at hchk; have hmsg := (hM.2 _ _ _ _ hchk.2).2
+      have hpbEq := ((xalMacMsg_injective _ _ _ _).1 hmsg).1; rw [hpb0] at hpbEq; exact absurd hpbEq.symm hne
+  . refine .intro (by simp [readAuthentic, readRegular]) (.intro (by simp [readAuthentic, readRegular]) ?_)
+    intro badTag hlen; have hbl : (badTag.utf8ByteSize == 32) = false := beq_false_of_ne hlen
     simp [readAuthentic, readRegular, hbl]
-  · intro secret' hne
-    unfold readAuthentic
-    simp only [writeAuthentic, beq_self_eq_true, ↓reduceIte, readRegular]
+  . intro secret' hne; unfold readAuthentic; simp only [writeAuthentic, beq_self_eq_true, reduceIte, readRegular]
     cases hchk : (tag0.utf8ByteSize == 32 && tag0 == M secret' (xalMacMsg base0 payload)) with
-    | false => rfl
-    | true =>
-      simp only [Bool.and_eq_true, beq_iff_eq] at hchk
-      have hk := (hM.2 _ _ _ _ hchk.2).1
-      exact absurd hk.symm hne
-  · intro xmeTag hne
-    apply miss_of_ne_base
-    intro heq
-    exact hne (xmeBaseName_inj hSha heq).2.1
-  · intro preTag hne
-    apply miss_of_ne_base
-    intro heq
-    have hp := (xmeBaseName_inj hSha heq).2.2.2.2
-    have hlist := sha256MultiHex_inj hSha hp
-    injection hlist with _ hr1
-    injection hr1 with htag _
-    exact hne htag
-  · intro src' hne
-    apply miss_of_ne_base
-    intro heq
-    have hs := (xmeBaseName_inj hSha heq).2.2.2.1
+    | false => rfl | true =>
+      simp only [Bool.and_eq_true, beq_iff_eq] at hchk; have hk := (hM.2 _ _ _ _ hchk.2).1; exact absurd hk.symm hne
+  . intro xmeTag hne; apply miss_of_ne_base; intro heq; exact hne (xmeBaseName_inj hSha heq).2.1
+  . intro preTag hne; apply miss_of_ne_base; intro heq; have hp := (xmeBaseName_inj hSha heq).2.2.2.2
+    have hlist := sha256MultiHex_inj hSha hp; (injection hlist with _ hr1); (injection hr1 with htag _); exact hne htag
+  . intro src' hne; apply miss_of_ne_base; intro heq; have hs := (xmeBaseName_inj hSha heq).2.2.2.1
     exact hne (sha256Hex_inj hSha hs)
-  · intro pre' hne
-    apply miss_of_ne_base
-    intro heq
-    have hp := (xmeBaseName_inj hSha heq).2.2.2.2
-    have hlist := sha256MultiHex_inj hSha hp
-    injection hlist with _ hr1
-    injection hr1 with _ hr2
-    injection hr2 with hpre _
-    exact hne hpre
-  · intro comp' idx' hne
-    apply miss_of_ne_base
-    intro heq
-    have hres := xmeBaseName_inj hSha heq
-    rcases hne with hc | hi
-    · exact hc hres.1
-    · exact hi hres.2.2.1
+  . intro pre' hne; apply miss_of_ne_base; intro heq; have hp := (xmeBaseName_inj hSha heq).2.2.2.2
+    have hlist := sha256MultiHex_inj hSha hp; (injection hlist with _ hr1); injection hr1 with _ hr2
+    (injection hr2 with hpre _); exact hne hpre
+  . intro comp' idx' hne; apply miss_of_ne_base; intro heq; have hres := xmeBaseName_inj hSha heq
+    (rcases hne with hc | hi); (. exact hc hres.1); . exact hi hres.2.2.1
 
 -- Concrete 4-byte digest & 32-byte ASCII tag functions for fast kernel-checked concrete cache witness.
 private def concreteSha4 (s : String) : List UInt8 :=
@@ -6858,7 +5545,6 @@ private def concreteSha4 (s : String) : List UInt8 :=
   let sum : UInt8 := bs.foldl (fun a b => a + b) 0
   let xsum : UInt8 := bs.foldl (fun a b => a ^^^ b) 0
   [UInt8.ofNat (bs.length % 256), sum, xsum, bs.getLastD 0]
-
 private def concreteMac32 (k msg : String) : String :=
   let kp := (k.toList ++ List.replicate 6 '0').take 6
   let mp := ((msg.toList.drop 19) ++ List.replicate 14 '0').take 14
@@ -6901,58 +5587,55 @@ theorem xmac_xme_cache_concrete_witness :
     (match execMexpJob rawSha M cold badPreStore sec "c" 0 (some "s")
         (sha256Hex rawSha "s") prePath (xmacPreSha rawSha "c" "xmac2" "p") base0 with
      | .err _ => true | .ok _ _ => false) = true := by
-  have h0 : natToDecChars 0 = ['0'] := by unfold natToDecChars; decide
-  have h1 : natToDecChars 1 = ['1'] := by unfold natToDecChars; decide
-  have h2 : natToDecChars 2 = ['2'] := by unfold natToDecChars; decide
-  have h4 : natToDecChars 4 = ['4'] := by unfold natToDecChars; decide
-  have h5 : natToDecChars 5 = ['5'] := by unfold natToDecChars; decide
-  have h7 : natToDecChars 7 = ['7'] := by unfold natToDecChars; decide
-  have h8 : natToDecChars 8 = ['8'] := by unfold natToDecChars; decide
+  have h0 : natToDecChars 0 = ['0'] := by unfold natToDecChars; decide +kernel
+  have h1 : natToDecChars 1 = ['1'] := by unfold natToDecChars; decide +kernel
+  have h2 : natToDecChars 2 = ['2'] := by unfold natToDecChars; decide +kernel
+  have h4 : natToDecChars 4 = ['4'] := by unfold natToDecChars; decide +kernel
+  have h5 : natToDecChars 5 = ['5'] := by unfold natToDecChars; decide +kernel
+  have h7 : natToDecChars 7 = ['7'] := by unfold natToDecChars; decide +kernel
+  have h8 : natToDecChars 8 = ['8'] := by unfold natToDecChars; decide +kernel
   have h16 : natToDecChars 16 = ['1', '6'] := by unfold natToDecChars; simp [h1, digitChar]
-  have hs_c : ("c").utf8ByteSize = 1 := by decide
-  have hs_p : ("p").utf8ByteSize = 1 := by decide
-  have hs_0 : ("0").utf8ByteSize = 1 := by decide
-  have hs_p2 : ("p2").utf8ByteSize = 2 := by decide
-  have hs_xme1 : ("xme1").utf8ByteSize = 4 := by decide
-  have hs_xme2 : ("xme2").utf8ByteSize = 4 := by decide
-  have hs_xmac1 : ("xmac1").utf8ByteSize = 5 := by decide
-  have hs_xmac2 : ("xmac2").utf8ByteSize = 5 := by decide
-  have hs_old : ("OLD_PRE").utf8ByteSize = 7 := by decide
-  have hs_s_val : sha256Hex concreteSha4 "s" = "01737373" := by decide
-  have hs_s2_val : sha256Hex concreteSha4 "s2" = "02a54132" := by decide
+  (have hs_c : ("c").utf8ByteSize = 1 := by decide +kernel); have hs_p : ("p").utf8ByteSize = 1 := by decide +kernel
+  (have hs_0 : ("0").utf8ByteSize = 1 := by decide +kernel); have hs_p2 : ("p2").utf8ByteSize = 2 := by decide +kernel
+  have hs_xme1 : ("xme1").utf8ByteSize = 4 := by decide +kernel
+  have hs_xme2 : ("xme2").utf8ByteSize = 4 := by decide +kernel
+  have hs_xmac1 : ("xmac1").utf8ByteSize = 5 := by decide +kernel
+  have hs_xmac2 : ("xmac2").utf8ByteSize = 5 := by decide +kernel
+  have hs_old : ("OLD_PRE").utf8ByteSize = 7 := by decide +kernel
+  have hs_s_val : sha256Hex concreteSha4 "s" = "01737373" := by decide +kernel
+  have hs_s2_val : sha256Hex concreteSha4 "s2" = "02a54132" := by decide +kernel
   have hpre_p : xmacPreSha concreteSha4 "c" "xmac2" "p" = "1011330a" := by
     have h1eq : xmacPreSha concreteSha4 "c" "xmac2" "p" = bytesToHex (concreteSha4 "1:c\n5:xmac2\n1:p\n") := by
       simp only [xmacPreSha, sha256MultiHex, sha256Hex, frameParts, hs_c, hs_xmac2, hs_p, h1, h5]; rfl
-    rw [h1eq]; decide
+    rw [h1eq]; decide +kernel
   have hpre_p1 : xmacPreSha concreteSha4 "c" "xmac1" "p" = "1010300a" := by
     have h1eq : xmacPreSha concreteSha4 "c" "xmac1" "p" = bytesToHex (concreteSha4 "1:c\n5:xmac1\n1:p\n") := by
       simp only [xmacPreSha, sha256MultiHex, sha256Hex, frameParts, hs_c, hs_xmac1, hs_p, h1, h5]; rfl
-    rw [h1eq]; decide
+    rw [h1eq]; decide +kernel
   have hpre_p2 : xmacPreSha concreteSha4 "c" "xmac2" "p2" = "1144020a" := by
     have h1eq : xmacPreSha concreteSha4 "c" "xmac2" "p2" = bytesToHex (concreteSha4 "1:c\n5:xmac2\n2:p2\n") := by
       simp only [xmacPreSha, sha256MultiHex, sha256Hex, frameParts, hs_c, hs_xmac2, hs_p2, h1, h2, h5]; rfl
-    rw [h1eq]; decide
+    rw [h1eq]; decide +kernel
   have hpre_old_multi : sha256MultiHex concreteSha4 ["c", "xmac2", "OLD_PRE"] = "16cc1a0a" := by
     have h1eq : sha256MultiHex concreteSha4 ["c", "xmac2", "OLD_PRE"] = bytesToHex (concreteSha4 "1:c\n5:xmac2\n7:OLD_PRE\n") := by
       simp only [sha256MultiHex, sha256Hex, frameParts, hs_c, hs_xmac2, hs_old, h1, h5, h7]; rfl
-    rw [h1eq]; decide
-  have hs_pre_p : ("1011330a").utf8ByteSize = 8 := by decide
-  have hs_pre_p1 : ("1010300a").utf8ByteSize = 8 := by decide
-  have hs_pre_p2 : ("1144020a").utf8ByteSize = 8 := by decide
+    rw [h1eq]; decide +kernel
+  have hs_pre_p : ("1011330a").utf8ByteSize = 8 := by decide +kernel
+  have hs_pre_p1 : ("1010300a").utf8ByteSize = 8 := by decide +kernel
+  have hs_pre_p2 : ("1144020a").utf8ByteSize = 8 := by decide +kernel
   have hbase0_eq : canonicalXmeBase concreteSha4 "c" 0 "s" "p" = "xme_25c2400a.xme" := by
     have h1eq : canonicalXmeBase concreteSha4 "c" 0 "s" "p" =
         "xme_" ++ bytesToHex (concreteSha4 "1:c\n4:xme2\n1:0\n8:01737373\n8:1011330a\n") ++ ".xme" := by
       simp only [canonicalXmeBase, xmeBaseName, XME_VER_TAG, XMAC_VER_TAG, hpre_p, hs_s_val,
                  sha256MultiHex, frameParts, hs_c, hs_xme2, h0, hs_0, hs_pre_p, h1, h4, h8]
-      have hs8 : ("01737373").utf8ByteSize = 8 := by decide
+      have hs8 : ("01737373").utf8ByteSize = 8 := by decide +kernel
       rw [hs8, h8]; rfl
-    rw [h1eq]; decide
+    rw [h1eq]; decide +kernel
   have hprepath_eq : xmpBaseName concreteSha4 "c" XMAC_VER_TAG "p" = "xmp_1011330a.xmp" := by
     simp only [xmpBaseName, XMAC_VER_TAG, hpre_p]; rfl
-  have hs_base0 : (pathBasename "xme_25c2400a.xme").utf8ByteSize = 16 := by decide
-  have hs_prepath : (pathBasename "xmp_1011330a.xmp").utf8ByteSize = 16 := by decide
-  have hs_bpath : (pathBasename "b").utf8ByteSize = 1 := by decide
-  have hread_badPre :
+  have hs_base0 : (pathBasename "xme_25c2400a.xme").utf8ByteSize = 16 := by decide +kernel
+  have hs_prepath : (pathBasename "xmp_1011330a.xmp").utf8ByteSize = 16 := by decide +kernel
+  (have hs_bpath : (pathBasename "b").utf8ByteSize = 1 := by decide +kernel); have hread_badPre :
       readAuthentic concreteMac32
         (writeAuthentic concreteMac32
           (writeAuthentic concreteMac32 emptyCache "k_alice"
@@ -6962,71 +5645,63 @@ theorem xmac_xme_cache_concrete_witness :
         "k_alice" (xmpBaseName concreteSha4 "c" XMAC_VER_TAG "p") = some "OLD_PRE" := by
     rw [hprepath_eq]
     simp only [readAuthentic, writeAuthentic, beq_self_eq_true, ↓reduceIte, xalMacMsg, hs_prepath, h16]
-    decide
+    decide +kernel
   dsimp only
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-  · rw [hbase0_eq, h0]
-    simp only [readAuthentic, writeAuthentic, beq_self_eq_true, ↓reduceIte, xalMacMsg, hs_base0, h16]
-    decide
-  · rw [hbase0_eq, h0]
-    simp only [readAuthentic, beq_self_eq_true, ↓reduceIte, xalMacMsg, hs_base0, h16]
-    decide
-  · rw [hbase0_eq, h0]
-    simp only [readAuthentic, beq_self_eq_true, ↓reduceIte, xalMacMsg, hs_base0, hs_bpath, h1, h16]
-    decide
-  · simp only [readAuthentic, readRegular, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte]
-  · rw [hbase0_eq, h0]
-    simp only [readAuthentic, beq_self_eq_true, ↓reduceIte, xalMacMsg, hs_base0, h16]
-    decide
-  · rw [hbase0_eq, h0]
-    simp only [readAuthentic, writeAuthentic, beq_self_eq_true, ↓reduceIte, xalMacMsg, hs_base0, h16]
-    decide
+  . rw [hbase0_eq, h0]; simp only [readAuthentic, writeAuthentic, beq_self_eq_true, reduceIte, xalMacMsg, hs_base0, h16]
+    decide +kernel
+  . rw [hbase0_eq, h0]; simp only [readAuthentic, beq_self_eq_true, reduceIte, xalMacMsg, hs_base0, h16]; decide +kernel
+  . rw [hbase0_eq, h0]; simp only [readAuthentic, beq_self_eq_true, reduceIte, xalMacMsg, hs_base0, hs_bpath, h1, h16]
+    decide +kernel
+  . simp only [readAuthentic, readRegular, beq_self_eq_true, Bool.false_eq_true, reduceIte]
+  . rw [hbase0_eq, h0]; simp only [readAuthentic, beq_self_eq_true, reduceIte, xalMacMsg, hs_base0, h16]; decide +kernel
+  . rw [hbase0_eq, h0]; simp only [readAuthentic, writeAuthentic, beq_self_eq_true, reduceIte, xalMacMsg, hs_base0, h16]
+    decide +kernel
   · have hne : (xmeBaseName concreteSha4 "c" "xme1" 0 (sha256Hex concreteSha4 "s")
         (xmacPreSha concreteSha4 "c" "xmac2" "p") == canonicalXmeBase concreteSha4 "c" 0 "s" "p") = false := by
       rw [hbase0_eq, hpre_p, hs_s_val]
       simp only [xmeBaseName, sha256MultiHex, frameParts, hs_c, hs_xme1, h0, hs_0, hs_pre_p, h1, h4, h8]
-      have hs8 : ("01737373").utf8ByteSize = 8 := by decide
+      have hs8 : ("01737373").utf8ByteSize = 8 := by decide +kernel
       rw [hs8, h8]
-      decide
+      decide +kernel
     simp only [readAuthentic, writeAuthentic, emptyCache, hne, Bool.false_eq_true, ↓reduceIte]
   · have hne : (xmeBaseName concreteSha4 "c" "xme2" 0 (sha256Hex concreteSha4 "s")
         (xmacPreSha concreteSha4 "c" "xmac1" "p") == canonicalXmeBase concreteSha4 "c" 0 "s" "p") = false := by
       rw [hbase0_eq, hpre_p1, hs_s_val]
       simp only [xmeBaseName, sha256MultiHex, frameParts, hs_c, hs_xme2, h0, hs_0, hs_pre_p1, h1, h4, h8]
-      have hs8 : ("01737373").utf8ByteSize = 8 := by decide
+      have hs8 : ("01737373").utf8ByteSize = 8 := by decide +kernel
       rw [hs8, h8]
-      decide
+      decide +kernel
     simp only [readAuthentic, writeAuthentic, emptyCache, hne, Bool.false_eq_true, ↓reduceIte]
   · have hne : (canonicalXmeBase concreteSha4 "c" 0 "s2" "p" ==
         canonicalXmeBase concreteSha4 "c" 0 "s" "p") = false := by
       rw [hbase0_eq]
       simp only [canonicalXmeBase, xmeBaseName, XME_VER_TAG, XMAC_VER_TAG, hpre_p, hs_s2_val,
                  sha256MultiHex, frameParts, hs_c, hs_xme2, h0, hs_0, hs_pre_p, h1, h4, h8]
-      have hs8 : ("02a54132").utf8ByteSize = 8 := by decide
+      have hs8 : ("02a54132").utf8ByteSize = 8 := by decide +kernel
       rw [hs8, h8]
-      decide
+      decide +kernel
     simp only [readAuthentic, writeAuthentic, emptyCache, hne, Bool.false_eq_true, ↓reduceIte]
   · have hne : (canonicalXmeBase concreteSha4 "c" 0 "s" "p2" ==
         canonicalXmeBase concreteSha4 "c" 0 "s" "p") = false := by
       rw [hbase0_eq]
       simp only [canonicalXmeBase, xmeBaseName, XME_VER_TAG, XMAC_VER_TAG, hpre_p2, hs_s_val,
                  sha256MultiHex, frameParts, hs_c, hs_xme2, h0, hs_0, hs_pre_p2, h1, h4, h8]
-      have hs8 : ("01737373").utf8ByteSize = 8 := by decide
+      have hs8 : ("01737373").utf8ByteSize = 8 := by decide +kernel
       rw [hs8, h8]
-      decide
+      decide +kernel
     simp only [readAuthentic, writeAuthentic, emptyCache, hne, Bool.false_eq_true, ↓reduceIte]
-  · simp only [ensurePreludeCache, hread_badPre]
-    rw [hprepath_eq]
-    have hneq : ("OLD_PRE" == "p") = false := by decide
+  . simp only [ensurePreludeCache, hread_badPre]; rw [hprepath_eq]
+    have hneq : ("OLD_PRE" == "p") = false := by decide +kernel
     simp only [hneq, Bool.false_eq_true, ↓reduceIte, readAuthentic, writeAuthentic,
                beq_self_eq_true, xalMacMsg, hs_prepath, h16]
-    decide
-  · have hne : (sha256Hex concreteSha4 "s_toctou" != sha256Hex concreteSha4 "s") = true := by decide
+    decide +kernel
+  . have hne : (sha256Hex concreteSha4 "s_toctou" != sha256Hex concreteSha4 "s") = true := by decide
     simp only [execMexpJob, hne, ↓reduceIte]
   · have hpre_ne : (sha256MultiHex concreteSha4 ["c", XMAC_VER_TAG, "OLD_PRE"] !=
         xmacPreSha concreteSha4 "c" "xmac2" "p") = true := by
       rw [XMAC_VER_TAG, hpre_old_multi, hpre_p]
-      decide
+      decide +kernel
     simp only [execMexpJob, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, hread_badPre, hpre_ne]
 
 
@@ -7054,68 +5729,32 @@ private theorem foldl_indexRawStep_spec (allForms todo : List UnitHelperForm)
         info.mangledName = mkPreludeHelperName f.uid f.origName ∧
         info.isPub = false ∧ k = rawPrivKey f.uid f.origName) := by
   induction todo generalizing init with
-  | nil => exact ⟨hpubInit, hprivInit⟩
-  | cons f rest ih =>
-    simp only [List.foldl_cons]
-    have hfIn : f ∈ allForms := hsub f (List.mem_cons_self ..)
+  | nil => exact .intro hpubInit hprivInit | cons f rest ih =>
+    simp only [List.foldl_cons]; have hfIn : Membership.mem allForms f := hsub f (List.mem_cons_self ..)
     have hrestSub : ∀ x ∈ rest, x ∈ allForms := fun x hx => hsub x (List.mem_cons_of_mem _ hx)
     apply ih hrestSub (indexRawStep init f)
-    · intro k info hlu
-      unfold indexRawStep at hlu
-      cases hcap : f.hasCap with
-      | true =>
-        simp only [hcap, ↓reduceIte] at hlu
-        exact hpubInit k info hlu
-      | false =>
-        simp only [hcap, Bool.false_eq_true, ↓reduceIte] at hlu
-        cases hvis : f.vis with
+    . intro k info hlu; unfold indexRawStep at hlu; cases hcap : f.hasCap with
+      | true => simp only [hcap, reduceIte] at hlu; exact hpubInit k info hlu | false =>
+        simp only [hcap, Bool.false_eq_true, reduceIte] at hlu; cases hvis : f.vis with
         | pubDef =>
-          simp only [hvis] at hlu
-          by_cases hk : f.origName = k
-          · subst hk
-            rw [lookupRaw_put_eq] at hlu
-            injection hlu with heq
-            subst heq
+          simp only [hvis] at hlu; by_cases hk : f.origName = k
+          . subst hk; rw [lookupRaw_put_eq] at hlu; (injection hlu with heq); subst heq
             exact ⟨f, hfIn, hcap, hvis, rfl, rfl, rfl, rfl, rfl⟩
-          · rw [lookupRaw_put_ne hk] at hlu
-            exact hpubInit k info hlu
+          . rw [lookupRaw_put_ne hk] at hlu; exact hpubInit k info hlu
         | privDef =>
-          simp only [hvis] at hlu
-          cases hsl : strHasSlash f.origName with
-          | true =>
-            simp only [hsl, ↓reduceIte] at hlu
-            exact hpubInit k info hlu
-          | false =>
-            simp only [hsl, Bool.false_eq_true, ↓reduceIte] at hlu
-            exact hpubInit k info hlu
-    · intro k info hlu
-      unfold indexRawStep at hlu
-      cases hcap : f.hasCap with
-      | true =>
-        simp only [hcap, ↓reduceIte] at hlu
-        exact hprivInit k info hlu
-      | false =>
-        simp only [hcap, Bool.false_eq_true, ↓reduceIte] at hlu
-        cases hvis : f.vis with
-        | pubDef =>
-          simp only [hvis] at hlu
-          exact hprivInit k info hlu
-        | privDef =>
-          simp only [hvis] at hlu
-          cases hsl : strHasSlash f.origName with
-          | true =>
-            simp only [hsl, ↓reduceIte] at hlu
-            exact hprivInit k info hlu
-          | false =>
-            simp only [hsl, Bool.false_eq_true, ↓reduceIte] at hlu
-            by_cases hk : rawPrivKey f.uid f.origName = k
-            · subst hk
-              rw [lookupRaw_put_eq] at hlu
-              injection hlu with heq
-              subst heq
+          simp only [hvis] at hlu; cases hsl : strHasSlash f.origName with
+          | true => simp only [hsl, reduceIte] at hlu; exact hpubInit k info hlu
+          | false => simp only [hsl, Bool.false_eq_true, reduceIte] at hlu; exact hpubInit k info hlu
+    . intro k info hlu; unfold indexRawStep at hlu; cases hcap : f.hasCap with
+      | true => simp only [hcap, reduceIte] at hlu; exact hprivInit k info hlu | false =>
+        simp only [hcap, Bool.false_eq_true, reduceIte] at hlu; cases hvis : f.vis with
+        | pubDef => simp only [hvis] at hlu; exact hprivInit k info hlu | privDef =>
+          simp only [hvis] at hlu; cases hsl : strHasSlash f.origName with
+          | true => simp only [hsl, reduceIte] at hlu; exact hprivInit k info hlu | false =>
+            simp only [hsl, Bool.false_eq_true, reduceIte] at hlu; by_cases hk : rawPrivKey f.uid f.origName = k
+            . subst hk; rw [lookupRaw_put_eq] at hlu; (injection hlu with heq); subst heq
               exact ⟨f, hfIn, hcap, hvis, hsl, rfl, rfl, rfl, rfl, rfl⟩
-            · rw [lookupRaw_put_ne hk] at hlu
-              exact hprivInit k info hlu
+            . rw [lookupRaw_put_ne hk] at hlu; exact hprivInit k info hlu
 
 /-- Separate `privRaw`/`pubRaw` Left-Fold Indexing & Module-Private Exclusion Theorem
     (`xa-xao-index-unit-helpers`, `src/xa_comp_mod.aln:5169-5216`):
@@ -7143,15 +5782,12 @@ theorem indexRawMaps_excludes_mod_private (forms : List UnitHelperForm) :
   refine ⟨h.1, h.2, ?_⟩
   simp only [indexRawMaps, indexRawStep, List.foldl, lookupRaw, putRaw, Bool.false_eq_true,
              ↓reduceIte, List.find?_cons, beq_self_eq_true, Option.map_some, decide_true]
-
 private theorem rawPrivKey_inj_uid {u1 u2 : Nat} {a b : String}
     (h : rawPrivKey u1 a = rawPrivKey u2 b) : u1 = u2 ∧ a = b := by
   have hl := congrArg String.toList h
   have toL : ∀ u s, (rawPrivKey u s).toList = natToDecChars u ++ (':' :: s.toList) := by
     intro u s; simp [rawPrivKey, String.toList_append, String.toList_ofList, List.append_assoc]
-  rw [toL, toL] at hl
-  have ⟨hu, hr⟩ := natToDecChars_colon_inj hl
-  exact ⟨hu, String.toList_inj.mp hr⟩
+  rw [toL, toL] at hl; cases (natToDecChars_colon_inj hl); rename_i hu hr; exact .intro hu (String.toList_inj.mp hr)
 
 /-- Macro summary for two-pass `xa-xao-collect-mg-aliases` (`src/xa_comp_mod.aln:5470-5546`). -/
 structure MgMacro where
@@ -7163,7 +5799,6 @@ structure MgMacro where
 
 /-- Owner table mapping a private helper name to the unit ID that claimed it in Pass 2. -/
 abbrev PrivOwnerMap := List (String × Nat)
-
 def lookupOwner (m : PrivOwnerMap) (k : String) : Option Nat :=
   (m.find? (fun p => p.1 == k)).map Prod.snd
 
@@ -7259,7 +5894,6 @@ def collectMgPriv (tmacs : List MgMacro) (privRaw pubRaw : RawHmap)
 def collectMgAliases (tmacs : List MgMacro) (privRaw pubRaw : RawHmap) : MgAliasOut :=
   let (seen0, todo0, al0) := collectMgPub tmacs pubRaw [] [] []
   collectMgPriv tmacs privRaw pubRaw seen0 [] todo0 al0
-
 private def ValidMgAlias (forms : List UnitHelperForm) (tmacs : List MgMacro)
     (pubRaw : RawHmap) (it : PreItem) : Prop :=
   ∃ huid onm mnm f,
@@ -7270,7 +5904,6 @@ private def ValidMgAlias (forms : List UnitHelperForm) (tmacs : List MgMacro)
       (f.vis = .privDef ∧ strHasSlash f.origName = false ∧
        lookupRaw pubRaw onm = none ∧
        ∃ tm ∈ tmacs, tm.isMg = true ∧ tm.uid = huid ∧ onm ∈ tm.refSyms))
-
 private theorem collectMgPubSyms_inv (forms : List UnitHelperForm) (tmacs : List MgMacro)
     (syms : List String) (seen todo : List String) (aliases : List PreItem)
     (hinit : ∀ it ∈ aliases, ValidMgAlias forms tmacs (indexRawMaps forms).pubRaw it) :
@@ -7282,32 +5915,20 @@ private theorem collectMgPubSyms_inv (forms : List UnitHelperForm) (tmacs : List
       nm ∈ res.1 ∧
       (nm ∉ seen → .pubAlias info.ownerUid info.origName info.mangledName ∈ res.2.2)) := by
   induction syms generalizing seen todo aliases with
-  | nil =>
-    refine ⟨hinit, fun _ h => h, fun _ h => h, fun _ _ h => by cases h⟩
+  | nil => refine .intro hinit (.intro (fun _ h => h) (.intro (fun _ h => h) (fun _ _ h => by cases h)))
   | cons nm rest ih =>
-    unfold collectMgPubSyms
-    cases hs : seen.contains nm with
+    unfold collectMgPubSyms; cases hs : seen.contains nm with
     | true =>
-      simp only [↓reduceIte]
-      have hnmSeen : nm ∈ seen := List.contains_iff_mem.mp hs
-      have hrec := ih seen todo aliases hinit
-      refine ⟨hrec.1, hrec.2.1, hrec.2.2.1, ?_⟩
-      intro x info hx hlu
-      rw [List.mem_cons] at hx
-      rcases hx with rfl | htail
-      · exact ⟨hrec.2.2.1 x hnmSeen, fun hns => absurd hnmSeen hns⟩
-      · exact hrec.2.2.2 x info htail hlu
+      simp only [reduceIte]; have hnmSeen : Membership.mem seen nm := List.contains_iff_mem.mp hs
+      have hrec := ih seen todo aliases hinit; refine .intro hrec.1 (.intro hrec.2.1 (.intro hrec.2.2.1 ?_))
+      intro x info hx hlu; rw [List.mem_cons] at hx; rcases hx with rfl | htail
+      (. exact .intro (hrec.2.2.1 x hnmSeen) (fun hns => absurd hnmSeen hns)); . exact hrec.2.2.2 x info htail hlu
     | false =>
-      simp only [Bool.false_eq_true, ↓reduceIte]
-      cases hlu : lookupRaw (indexRawMaps forms).pubRaw nm with
+      simp only [Bool.false_eq_true, reduceIte]; cases hlu : lookupRaw (indexRawMaps forms).pubRaw nm with
       | none =>
-        have hrec := ih seen todo aliases hinit
-        refine ⟨hrec.1, hrec.2.1, hrec.2.2.1, ?_⟩
-        intro x info hx hlux
-        rw [List.mem_cons] at hx
-        rcases hx with rfl | htail
-        · rw [hlu] at hlux; cases hlux
-        · exact hrec.2.2.2 x info htail hlux
+        have hrec := ih seen todo aliases hinit; refine .intro hrec.1 (.intro hrec.2.1 (.intro hrec.2.2.1 ?_))
+        intro x info hx hlux; rw [List.mem_cons] at hx; (rcases hx with rfl | htail); . rw [hlu] at hlux; cases hlux
+        . exact hrec.2.2.2 x info htail hlux
       | some info =>
         have hspec := (indexRawMaps_excludes_mod_private forms).1 nm info hlu
         have hnewValid : ValidMgAlias forms tmacs (indexRawMaps forms).pubRaw
@@ -7320,52 +5941,32 @@ private theorem collectMgPubSyms_inv (forms : List UnitHelperForm) (tmacs : List
           intro it hit
           rw [List.mem_cons] at hit
           rcases hit with rfl | htail
-          · exact hnewValid
-          · exact hinit it htail
+          . exact hnewValid
+          . exact hinit it htail
         have hrec := ih (nm :: seen) (info.mangledName :: todo)
           (.pubAlias info.ownerUid info.origName info.mangledName :: aliases) hinit'
         refine ⟨hrec.1, fun it hit => hrec.2.1 it (List.mem_cons_of_mem _ hit),
                 fun x hx => hrec.2.2.1 x (List.mem_cons_of_mem _ hx), ?_⟩
-        intro x info' hx hlux
-        rw [List.mem_cons] at hx
-        rcases hx with rfl | htail
-        · rw [hlu] at hlux
-          injection hlux with heq
-          subst heq
-          exact ⟨hrec.2.2.1 x (List.mem_cons_self ..),
-                 fun _ => hrec.2.1 _ (List.mem_cons_self ..)⟩
-        · by_cases hxnm : x = nm
-          · subst hxnm
-            rw [hlu] at hlux
-            injection hlux with heq
-            subst heq
-            exact ⟨hrec.2.2.1 x (List.mem_cons_self ..),
-                   fun _ => hrec.2.1 _ (List.mem_cons_self ..)⟩
-          · have hsub := hrec.2.2.2 x info' htail hlux
-            refine ⟨hsub.1, fun hns => hsub.2 (fun hmem => ?_)⟩
-            rw [List.mem_cons] at hmem
-            rcases hmem with rfl | h2
-            · exact hxnm rfl
-            · exact hns h2
-
+        intro x info' hx hlux; rw [List.mem_cons] at hx; rcases hx with rfl | htail
+        . rw [hlu] at hlux; (injection hlux with heq); subst heq
+          exact .intro (hrec.2.2.1 x (List.mem_cons_self ..)) (fun _ => hrec.2.1 _ (List.mem_cons_self ..))
+        . by_cases hxnm : x = nm
+          . subst hxnm; rw [hlu] at hlux; (injection hlux with heq); subst heq
+            exact .intro (hrec.2.2.1 x (List.mem_cons_self ..)) (fun _ => hrec.2.1 _ (List.mem_cons_self ..))
+          . have hsub := hrec.2.2.2 x info' htail hlux; refine .intro hsub.1 (fun hns => hsub.2 (fun hmem => ?_))
+            rw [List.mem_cons] at hmem; (rcases hmem with rfl | h2); (. exact hxnm rfl); . exact hns h2
 private theorem collectMgPub_seen_mono (forms : List UnitHelperForm) (allMacs : List MgMacro)
     (ms : List MgMacro) (seen todo : List String) (aliases : List PreItem)
     (hinit : ∀ it ∈ aliases, ValidMgAlias forms allMacs (indexRawMaps forms).pubRaw it)
     (nm : String) (hnm : nm ∈ seen) :
     nm ∈ (collectMgPub ms (indexRawMaps forms).pubRaw seen todo aliases).1 := by
   induction ms generalizing seen todo aliases with
-  | nil => exact hnm
-  | cons t1 r1 ihr =>
-    unfold collectMgPub
-    cases t1.isMg with
-    | false =>
-      simp only [Bool.not_false, ↓reduceIte]
-      exact ihr seen todo aliases hinit hnm
-    | true =>
+  | nil => exact hnm | cons t1 r1 ihr =>
+    unfold collectMgPub; cases t1.isMg with
+    | false => simp only [Bool.not_false, reduceIte]; exact ihr seen todo aliases hinit hnm | true =>
       simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
       have hs1 := collectMgPubSyms_inv forms allMacs t1.refSyms seen todo aliases hinit
       exact ihr _ _ _ hs1.1 (hs1.2.2.1 nm hnm)
-
 private theorem collectMgPub_inv (forms : List UnitHelperForm) (allMacs todoMacs : List MgMacro)
     (seen todo : List String) (aliases : List PreItem)
     (hinit : ∀ it ∈ aliases, ValidMgAlias forms allMacs (indexRawMaps forms).pubRaw it) :
@@ -7380,20 +5981,15 @@ private theorem collectMgPub_inv (forms : List UnitHelperForm) (allMacs todoMacs
   induction todoMacs generalizing seen todo aliases with
   | nil =>
     refine ⟨hinit, fun _ h => h, ?_⟩
-    rintro nm info ⟨tm, htm, _⟩ _
-    cases htm
+    intro nm info hT1 _; cases hT1; rename_i tm hT2; cases hT2; rename_i htm _; cases htm
   | cons tm rest ih =>
-    unfold collectMgPub
-    cases hmg : tm.isMg with
+    unfold collectMgPub; cases hmg : tm.isMg with
     | false =>
-      simp only [Bool.not_false, ↓reduceIte]
-      have hrec := ih seen todo aliases hinit
+      simp only [Bool.not_false, reduceIte]; have hrec := ih seen todo aliases hinit
       refine ⟨hrec.1, hrec.2.1, ?_⟩
       rintro nm info ⟨tm', htm', hmg', href'⟩ hlu
-      rw [List.mem_cons] at htm'
-      rcases htm' with rfl | htail
-      · rw [hmg] at hmg'; cases hmg'
-      · exact hrec.2.2 nm info ⟨tm', htail, hmg', href'⟩ hlu
+      rw [List.mem_cons] at htm'; (rcases htm' with rfl | htail); . rw [hmg] at hmg'; cases hmg'
+      . exact hrec.2.2 nm info (.intro tm' (.intro htail (.intro hmg' href'))) hlu
     | true =>
       simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
       have hstep := collectMgPubSyms_inv forms allMacs tm.refSyms seen todo aliases hinit
@@ -7402,16 +5998,14 @@ private theorem collectMgPub_inv (forms : List UnitHelperForm) (allMacs todoMacs
         (collectMgPubSyms tm.refSyms (indexRawMaps forms).pubRaw seen todo aliases).2.2 hstep.1
       refine ⟨hrec.1, fun it hit => hrec.2.1 it (hstep.2.1 it hit), ?_⟩
       rintro nm info ⟨tm', htm', hmg', href'⟩ hlu
-      rw [List.mem_cons] at htm'
-      rcases htm' with rfl | htail
-      · have hs := hstep.2.2.2 nm info href' hlu
-        have hseenFinal := collectMgPub_seen_mono forms allMacs rest
+      rw [List.mem_cons] at htm'; rcases htm' with rfl | htail
+      . have hs := hstep.2.2.2 nm info href' hlu; have hseenFinal := collectMgPub_seen_mono forms allMacs rest
           (collectMgPubSyms tm'.refSyms (indexRawMaps forms).pubRaw seen todo aliases).1
           (collectMgPubSyms tm'.refSyms (indexRawMaps forms).pubRaw seen todo aliases).2.1
           (collectMgPubSyms tm'.refSyms (indexRawMaps forms).pubRaw seen todo aliases).2.2
           hstep.1 nm hs.1
         exact ⟨hseenFinal, fun hns => hrec.2.1 _ (hs.2 hns)⟩
-      · have hr := hrec.2.2 nm info ⟨tm', htail, hmg', href'⟩ hlu
+      . have hr := hrec.2.2 nm info (.intro tm' (.intro htail (.intro hmg' href'))) hlu
         refine ⟨hr.1, fun hns => ?_⟩
         by_cases hin1 : nm ∈ (collectMgPubSyms tm.refSyms (indexRawMaps forms).pubRaw seen todo aliases).1
         · -- `nm` became seen during `tm.refSyms`, so `nm ∈ tm.refSyms`!
@@ -7423,31 +6017,18 @@ private theorem collectMgPub_inv (forms : List UnitHelperForm) (allMacs todoMacs
               induction ss with
               | nil => intro sn td al hin hno; exact absurd hin hno
               | cons a as iha =>
-                intro sn td al hin hno
-                unfold collectMgPubSyms at hin
-                cases hca : sn.contains a with
-                | true =>
-                  simp only [hca, ↓reduceIte] at hin
-                  exact List.mem_cons_of_mem _ (iha sn td al hin hno)
+                intro sn td al hin hno; unfold collectMgPubSyms at hin; cases hca : sn.contains a with
+                | true => simp only [hca, reduceIte] at hin; exact List.mem_cons_of_mem _ (iha sn td al hin hno)
                 | false =>
                   simp only [hca, Bool.false_eq_true, ↓reduceIte] at hin
                   cases hl1 : lookupRaw (indexRawMaps forms).pubRaw a with
-                  | none =>
-                    simp only [hl1] at hin
-                    exact List.mem_cons_of_mem _ (iha sn td al hin hno)
-                  | some _ =>
-                    simp only [hl1] at hin
-                    by_cases hna : nm = a
-                    · subst hna; exact List.mem_cons_self ..
+                  | none => simp only [hl1] at hin; exact List.mem_cons_of_mem _ (iha sn td al hin hno) | some _ =>
+                    simp only [hl1] at hin; by_cases hna : nm = a; . subst hna; exact List.mem_cons_self ..
                     · exact List.mem_cons_of_mem _ (iha (a :: sn) _ _ hin (fun hm => by
-                        rw [List.mem_cons] at hm
-                        rcases hm with rfl | h2
-                        · exact hna rfl
-                        · exact hno h2))
+                        rw [List.mem_cons] at hm; (rcases hm with rfl | h2); (. exact hna rfl); . exact hno h2))
             exact hnewOnly tm.refSyms seen todo aliases hin1 hns
           exact hrec.2.1 _ ((hstep.2.2.2 nm info hmemSym hlu).2 hns)
-        · exact hr.2 hin1
-
+        . exact hr.2 hin1
 private theorem collectMgPrivSyms_inv (forms : List UnitHelperForm) (allMacs : List MgMacro)
     (tm : MgMacro) (htmIn : tm ∈ allMacs) (htmMg : tm.isMg = true)
     (syms : List String) (hsymsSub : ∀ s ∈ syms, s ∈ tm.refSyms) :
@@ -7467,14 +6048,10 @@ private theorem collectMgPrivSyms_inv (forms : List UnitHelperForm) (allMacs : L
     intro seen owners todo aliases seen' owners' todo' aliases' hinit hok
     have hnmRef : nm ∈ tm.refSyms := hsymsSub nm (List.mem_cons_self ..)
     have hrestSub : ∀ s ∈ rest, s ∈ tm.refSyms := fun s hs => hsymsSub s (List.mem_cons_of_mem _ hs)
-    unfold collectMgPrivSyms at hok
-    cases hp : lookupRaw (indexRawMaps forms).privRaw (rawPrivKey tm.uid nm) with
-    | none =>
-      rw [hp] at hok
-      exact ih hrestSub seen owners todo aliases seen' owners' todo' aliases' hinit hok
+    unfold collectMgPrivSyms at hok; cases hp : lookupRaw (indexRawMaps forms).privRaw (rawPrivKey tm.uid nm) with
+    | none => rw [hp] at hok; exact ih hrestSub seen owners todo aliases seen' owners' todo' aliases' hinit hok
     | some info =>
-      rw [hp] at hok
-      cases hpub : (lookupRaw (indexRawMaps forms).pubRaw nm).isSome with
+      rw [hp] at hok; cases hpub : (lookupRaw (indexRawMaps forms).pubRaw nm).isSome with
       | true =>
         simp only [hpub, ↓reduceIte] at hok
         exact ih hrestSub seen owners todo aliases seen' owners' todo' aliases' hinit hok
@@ -7492,23 +6069,20 @@ private theorem collectMgPrivSyms_inv (forms : List UnitHelperForm) (allMacs : L
             rw [hnmOrig]; exact hpubNone
           refine ⟨info.ownerUid, info.origName, info.mangledName, f, rfl, hf, hcap, huid, horig,
                   by rw [hmng, huid, horig], Or.inr ⟨hvis, hnosl, hpubNoneOrig, tm, htmIn, htmMg, ?_, ?_⟩⟩
-          · rw [← huid, huidEq]
-          · rw [hnmOrig]; exact hnmRef
+          . rw [<- huid, huidEq]
+          . rw [hnmOrig]; exact hnmRef
         have hinit' : ∀ it ∈ (.pubAlias info.ownerUid info.origName info.mangledName :: aliases),
             ValidMgAlias forms allMacs (indexRawMaps forms).pubRaw it := by
           intro it hit
           rw [List.mem_cons] at hit
           rcases hit with rfl | htail
-          · exact hnewValid
-          · exact hinit it htail
+          . exact hnewValid
+          . exact hinit it htail
         cases hown : lookupOwner owners nm with
         | some prevUid =>
-          rw [hown] at hok
-          cases hne : (prevUid != info.ownerUid) with
-          | true => simp [hne] at hok
-          | false =>
-            simp only [hne, Bool.false_eq_true, ↓reduceIte] at hok
-            cases hseen : seen.contains nm with
+          rw [hown] at hok; cases hne : (prevUid != info.ownerUid) with
+          | true => simp [hne] at hok | false =>
+            simp only [hne, Bool.false_eq_true, reduceIte] at hok; cases hseen : seen.contains nm with
             | true =>
               simp only [hseen, ↓reduceIte] at hok
               exact ih hrestSub seen owners todo aliases seen' owners' todo' aliases' hinit hok
@@ -7520,8 +6094,7 @@ private theorem collectMgPrivSyms_inv (forms : List UnitHelperForm) (allMacs : L
                 seen' owners' todo' aliases' hinit' hok
               exact ⟨hrec.1, fun it hit => hrec.2 it (List.mem_cons_of_mem _ hit)⟩
         | none =>
-          rw [hown] at hok
-          cases hseen : seen.contains nm with
+          rw [hown] at hok; cases hseen : seen.contains nm with
           | true =>
             simp only [hseen, ↓reduceIte] at hok
             exact ih hrestSub seen owners todo aliases seen' owners' todo' aliases' hinit hok
@@ -7532,28 +6105,24 @@ private theorem collectMgPrivSyms_inv (forms : List UnitHelperForm) (allMacs : L
               (.pubAlias info.ownerUid info.origName info.mangledName :: aliases)
               seen' owners' todo' aliases' hinit' hok
             exact ⟨hrec.1, fun it hit => hrec.2 it (List.mem_cons_of_mem _ hit)⟩
-
 private theorem collectMgPriv_inv (forms : List UnitHelperForm) (allMacs todoMacs : List MgMacro)
-    (hsub : ∀ tm ∈ todoMacs, tm ∈ allMacs) :
-    ∀ seen owners todo aliases seen' owners' todo' aliases',
-      (∀ it ∈ aliases, ValidMgAlias forms allMacs (indexRawMaps forms).pubRaw it) →
-      collectMgPriv todoMacs (indexRawMaps forms).privRaw (indexRawMaps forms).pubRaw
-        seen owners todo aliases = .ok seen' owners' todo' aliases' →
-      (∀ it ∈ aliases', ValidMgAlias forms allMacs (indexRawMaps forms).pubRaw it) ∧
-      (∀ it ∈ aliases, it ∈ aliases') := by
+    (hsub : forall tm, Membership.mem todoMacs tm -> Membership.mem allMacs tm) : forall seen owners todo aliases seen'
+    owners' todo' aliases',
+    (forall it, Membership.mem aliases it -> ValidMgAlias forms allMacs (indexRawMaps forms).pubRaw it) -> collectMgPriv
+    todoMacs (indexRawMaps forms).privRaw (indexRawMaps forms).pubRaw seen owners todo aliases = .ok seen' owners' todo'
+    aliases' -> (forall it, Membership.mem aliases' it -> ValidMgAlias forms allMacs (indexRawMaps forms).pubRaw it) /\
+    (forall it, Membership.mem aliases it -> Membership.mem aliases' it) := by
   induction todoMacs with
   | nil =>
     intro seen owners todo aliases seen' owners' todo' aliases' hinit hok
     simp only [collectMgPriv, MgAliasOut.ok.injEq] at hok
     rcases hok with ⟨rfl, rfl, rfl, rfl⟩
-    exact ⟨fun it hit => hinit it (List.mem_reverse.mp hit),
-           fun it hit => List.mem_reverse.mpr hit⟩
+    exact .intro (fun it hit => hinit it (List.mem_reverse.mp hit)) (fun it hit => List.mem_reverse.mpr hit)
   | cons tm rest ih =>
     intro seen owners todo aliases seen' owners' todo' aliases' hinit hok
     have htmIn : tm ∈ allMacs := hsub tm (List.mem_cons_self ..)
     have hrestSub : ∀ t ∈ rest, t ∈ allMacs := fun t ht => hsub t (List.mem_cons_of_mem _ ht)
-    unfold collectMgPriv at hok
-    cases hmg : tm.isMg with
+    unfold collectMgPriv at hok; cases hmg : tm.isMg with
     | false =>
       simp only [hmg, Bool.not_false, ↓reduceIte] at hok
       exact ih hrestSub seen owners todo aliases seen' owners' todo' aliases' hinit hok
@@ -7561,10 +6130,8 @@ private theorem collectMgPriv_inv (forms : List UnitHelperForm) (allMacs todoMac
       simp only [hmg, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hok
       cases hstep : collectMgPrivSyms tm.refSyms tm.uid (indexRawMaps forms).privRaw
           (indexRawMaps forms).pubRaw seen owners todo aliases with
-      | err msg => rw [hstep] at hok; cases hok
-      | ok s1 o1 t1 a1 =>
-        rw [hstep] at hok
-        have hsInv := collectMgPrivSyms_inv forms allMacs tm htmIn hmg tm.refSyms
+      | err msg => rw [hstep] at hok; cases hok | ok s1 o1 t1 a1 =>
+        rw [hstep] at hok; have hsInv := collectMgPrivSyms_inv forms allMacs tm htmIn hmg tm.refSyms
           (fun _ h => h) seen owners todo aliases s1 o1 t1 a1 hinit hstep
         have hrInv := ih hrestSub s1 o1 t1 a1 seen' owners' todo' aliases' hsInv.1 hok
         exact ⟨hrInv.1, fun it hit => hrInv.2 it (hsInv.2 it hit)⟩
@@ -7627,36 +6194,30 @@ theorem mg_alias_two_pass_sound_unconditional (forms : List UnitHelperForm) (tma
      collectMgAliases macsAmb rawAmb.privRaw rawAmb.pubRaw =
        .err "Ambiguous cross-unit private macro-generator helper: helper") := by
   refine ⟨?_, ?_, ?_, ?_⟩
-  · intro seen owners todo aliases hok
-    unfold collectMgAliases at hok
+  . intro seen owners todo aliases hok; unfold collectMgAliases at hok
     have hpub := collectMgPub_inv forms tmacs tmacs [] [] [] (fun _ h => by cases h)
     have hpriv := collectMgPriv_inv forms tmacs tmacs (fun _ h => h)
       (collectMgPub tmacs (indexRawMaps forms).pubRaw [] [] []).1 []
       (collectMgPub tmacs (indexRawMaps forms).pubRaw [] [] []).2.1
       (collectMgPub tmacs (indexRawMaps forms).pubRaw [] [] []).2.2
       seen owners todo aliases hpub.1 hok
-    refine ⟨hpriv.1, ?_⟩
-    intro nm pubInfo hlu href
-    have hp1 := (hpub.2.2 nm pubInfo href hlu).2 (fun h => by cases h)
-    exact hpriv.2 _ hp1
-  · have h0 : natToDecChars 0 = ['0'] := by unfold natToDecChars; decide
-    have h1 : natToDecChars 1 = ['1'] := by unfold natToDecChars; decide
-    dsimp only
+    refine .intro hpriv.1 ?_; intro nm pubInfo hlu href
+    (have hp1 := (hpub.2.2 nm pubInfo href hlu).2 (fun h => by cases h)); exact hpriv.2 _ hp1
+  . have h0 : natToDecChars 0 = ['0'] := by unfold natToDecChars; decide
+    (have h1 : natToDecChars 1 = ['1'] := by unfold natToDecChars; decide +kernel); dsimp only
     simp only [indexRawMaps, indexRawStep, List.foldl, collectMgAliases, collectMgPub, collectMgPubSyms,
                collectMgPriv, collectMgPrivSyms, rawPrivKey, mkPreludeHelperName, h0, h1]
-    decide
-  · have h0 : natToDecChars 0 = ['0'] := by unfold natToDecChars; decide
-    have h1 : natToDecChars 1 = ['1'] := by unfold natToDecChars; decide
-    dsimp only
+    decide +kernel
+  . have h0 : natToDecChars 0 = ['0'] := by unfold natToDecChars; decide
+    (have h1 : natToDecChars 1 = ['1'] := by unfold natToDecChars; decide +kernel); dsimp only
     simp only [indexRawMaps, indexRawStep, List.foldl, collectMgAliases, collectMgPub, collectMgPubSyms,
                collectMgPriv, collectMgPrivSyms, rawPrivKey, mkPreludeHelperName, h0, h1]
-    decide
-  · have h0 : natToDecChars 0 = ['0'] := by unfold natToDecChars; decide
-    have h1 : natToDecChars 1 = ['1'] := by unfold natToDecChars; decide
-    dsimp only
+    decide +kernel
+  . have h0 : natToDecChars 0 = ['0'] := by unfold natToDecChars; decide
+    (have h1 : natToDecChars 1 = ['1'] := by unfold natToDecChars; decide +kernel); dsimp only
     simp only [indexRawMaps, indexRawStep, List.foldl, collectMgAliases, collectMgPub, collectMgPubSyms,
                collectMgPriv, collectMgPrivSyms, rawPrivKey, mkPreludeHelperName, h0, h1]
-    decide
+    decide +kernel
 
 /-- Structured top-level form for non-tautological modeling of `xa-xao-run-base-waves`,
     `xa-umac-partition`, `xa-umac-splice-skel`, and `xa-xao-expand-priv-mod-macs`
@@ -7748,17 +6309,13 @@ def afterSep : List WaveForm → Option (List WaveForm)
   | [] => none
   | .sep :: rest => some rest
   | _ :: rest => afterSep rest
-
 private theorem afterSep_append_of_no_sep (pre post : List WaveForm) (hno : .sep ∉ pre) :
     afterSep (pre ++ .sep :: post) = some post := by
   induction pre with
-  | nil => rfl
-  | cons f rest ih =>
+  | nil => rfl | cons f rest ih =>
     have hfne : f ≠ .sep := fun heq => hno (heq ▸ List.mem_cons_self ..)
-    have hnoRest : .sep ∉ rest := fun hm => hno (List.mem_cons_of_mem _ hm)
-    cases f with
-    | sep => exact absurd rfl hfne
-    | defmacro _ _ _ => simp only [List.cons_append, afterSep]; exact ih hnoRest
+    (have hnoRest : Not (Membership.mem rest (.sep)) := fun hm => hno (List.mem_cons_of_mem _ hm)); cases f with
+    | sep => exact absurd rfl hfne | defmacro _ _ _ => simp only [List.cons_append, afterSep]; exact ih hnoRest
     | other _ _ => simp only [List.cons_append, afterSep]; exact ih hnoRest
 
 /-- Non-Tautological `xa-xao-run-base-waves` Partition+Splice Soundness Theorem
@@ -7797,20 +6354,15 @@ theorem runBaseWaves_partition_splice_sound
      let comb : List WaveForm := [.defmacro "mk-mac" false [], .sep, .other ["MK-MAC"] "mk-call"]
      runBaseWaves ["MK-MAC"] exp comb = .converged [.sep, .defmacro "gen-inc" false ["+"]] 1) := by
   refine ⟨runGeneralWaves_terminates_bounded _ _ forms, ?_, ?_, by decide⟩
-  · intro readySet g c grefs hmem hnotR hnoMent
-    unfold spliceWave
-    apply List.mem_flatMap.mpr
-    refine ⟨.keep (.defmacro g c grefs), ?_, List.mem_cons_self ..⟩
-    unfold partitionWave
+  . intro readySet g c grefs hmem hnotR hnoMent; unfold spliceWave; apply List.mem_flatMap.mpr
+    refine .intro (.keep (.defmacro g c grefs)) (.intro ?_ (List.mem_cons_self ..)); unfold partitionWave
     apply List.mem_filterMap.mpr
     exact ⟨.defmacro g c grefs, hmem, by simp only [hnotR, hnoMent, Bool.false_eq_true, ↓reduceIte]⟩
-  · intro m g cm cg grefs hmBase hgNotBase hexp
-    have hciSelf : strEqCI m m = true := by simp [strEqCI]
+  . intro m g cm cg grefs hmBase hgNotBase hexp; have hciSelf : strEqCI m m = true := by simp [strEqCI]
     have hpick1 : pickBaseMacs [.defmacro m cm [], .sep, .other [m] "call"] baseMset =
         [.defmacro m cm []] := by
       simp only [pickBaseMacs, List.filter, hmBase]
-    have hready1 : readyBaseNames [.defmacro m cm []] = [m] := by
-      simp [readyBaseNames]
+    have hready1 : readyBaseNames [.defmacro m cm []] = [m] := by simp [readyBaseNames]
     have hpart1 : partitionWave [.defmacro m cm [], .sep, .other [m] "call"] [m] =
         [.keep .sep, .slot (.other [m] "call")] := by
       simp only [partitionWave, List.filterMap, waveFormMentions, List.any_cons, List.any_nil,
@@ -7826,17 +6378,13 @@ theorem runBaseWaves_partition_splice_sound
                  List.nil_append]
     have hpick2 : pickBaseMacs [.sep, .defmacro g cg grefs] baseMset = [] := by
       simp only [pickBaseMacs, List.filter, hgNotBase]
-    refine ⟨?_, rfl⟩
-    unfold runBaseWaves runGeneralWaves
+    refine .intro ?_ rfl; unfold runBaseWaves runGeneralWaves
     change runGeneralWavesAux (fun fs => !(pickBaseMacs fs baseMset).isEmpty)
       (baseWaveStep baseMset expandForm) 16 0 [.defmacro m cm [], .sep, .other [m] "call"] =
       .converged [.sep, .defmacro g cg grefs] 1
-    unfold runGeneralWavesAux
-    rw [hpick1]
+    unfold runGeneralWavesAux; rw [hpick1]
     simp only [List.isEmpty_cons, Bool.not_false, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hstep1]
-    unfold runGeneralWavesAux
-    rw [hpick2]
-    simp
+    unfold runGeneralWavesAux; rw [hpick2]; simp
 
 /-- Exact 3-way unit-form partition matching `xa-xao-split-unit-macs` (`src/xa_comp_mod.aln:5101-5109`):
     returns `(privMacs, expMacs, otherForms)` where `otherForms` includes module helpers `M/h`! -/
@@ -7937,8 +6485,7 @@ theorem expandPrivModMacs_expands_helpers_and_confines_privates
      collectUnitExportedMacs ⟨0, [],
        waveFormMacros [.defmacro "m/p" false [],
                        .other ["+"] "def-m/h-expanded"], []⟩ = []) := by
-  dsimp only [splitUnitForms]
-  have hlen : ∀ xs : List WaveForm,
+  dsimp only [splitUnitForms]; have hlen : forall xs : List WaveForm,
       (xs.filter (fun f => match f with | .defmacro nm _ _ => !isMacExported modExps ⟨nm, false⟩ | _ => false)).length +
       (xs.filter (fun f => match f with | .defmacro nm _ _ => isMacExported modExps ⟨nm, false⟩ | _ => false)).length +
       (xs.filter (fun f => match f with | .defmacro _ _ _ => false | _ => true)).length = xs.length := by
@@ -7961,10 +6508,7 @@ theorem expandPrivModMacs_expands_helpers_and_confines_privates
     rcases hm with ⟨f, hfilt, hsome⟩
     rw [List.mem_filter] at hfilt
     cases f with
-    | defmacro nm hc refs =>
-      simp only [Option.some.injEq] at hsome
-      subst hsome
-      simpa [isMacExported] using hfilt.2
+    | defmacro nm hc refs => simp only [Option.some.injEq] at hsome; subst hsome; simpa [isMacExported] using hfilt.2
     | sep => simp at hsome
     | other _ _ => simp at hsome
   have hnoSepPmacs : WaveForm.sep ∉ um.filter (fun f =>
@@ -7973,27 +6517,13 @@ theorem expandPrivModMacs_expands_helpers_and_confines_privates
     rw [List.mem_filter] at hm
     cases hm.2
   refine ⟨hlen um, hpmacsUnexp, ?_, afterSep_append_of_no_sep _ _ hnoSepPmacs, ?_, by decide⟩
-  · intro m hm
-    unfold waveFormMacros at hm
-    rw [List.mem_filterMap] at hm
-    rcases hm with ⟨f, hfilt, hsome⟩
-    rw [List.mem_filter] at hfilt
-    cases f with
-    | defmacro nm hc refs =>
-      simp only [Option.some.injEq] at hsome
-      subst hsome
-      simpa [isMacExported] using hfilt.2
-    | sep => simp at hsome
-    | other _ _ => simp at hsome
-  · intro uid fns nm m hm hmnm hpre
-    unfold collectUnitExportedMacs at hpre
-    rw [List.mem_map] at hpre
-    rcases hpre with ⟨m', hm'f, hEq⟩
-    rw [List.mem_filter] at hm'f
-    have hbad := hpmacsUnexp m' hm'f.1
-    simp only [Bool.and_eq_true] at hm'f
-    rw [hbad] at hm'f
-    cases hm'f.2.2
+  . intro m hm; unfold waveFormMacros at hm; rw [List.mem_filterMap] at hm
+    cases hm; rename_i f hT1; cases hT1; rename_i hfilt hsome; rw [List.mem_filter] at hfilt; cases f with
+    | defmacro nm hc refs => simp only [Option.some.injEq] at hsome; subst hsome; simpa [isMacExported] using hfilt.2
+    | sep => simp at hsome | other _ _ => simp at hsome
+  . intro uid fns nm m hm hmnm hpre; unfold collectUnitExportedMacs at hpre; rw [List.mem_map] at hpre
+    cases hpre; rename_i m' hT1; cases hT1; rename_i hm'f hEq; rw [List.mem_filter] at hm'f
+    have hbad := hpmacsUnexp m' hm'f.1; simp only [Bool.and_eq_true] at hm'f; rw [hbad] at hm'f; cases hm'f.2.2
 
 
 /-! ============================================================================

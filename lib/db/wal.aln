@@ -100,14 +100,14 @@
           ((res/Err e) (dbt/db-err e ""))
           ((res/Ok pfx)
            (let* ((z12 (cat (dbt/enc-u32 0) (dbt/enc-u32 0) (dbt/enc-u32 0))) (body (cat pfx z12)))
-             (res/Ok (cat body (dbt/enc-u32 (dbt/crc32c body))))))))))
+             (res/Ok (cat body (dbt/enc-u32 (crc32c-str 0 body 0 (len body)))))))))))
 
   ;; Decode and validate a 64-byte ADBM v1 manifest failing closed on any bad magic, reserved bits, or CRC.
   (def manifest-decode ((s str)) -> (res/Result Manifest dbt/DbErr)
     (cond
       ((not (fx= (len s) 64)) (dbt/db-err-corrupt-ckpt "manifest must be 64 bytes"))
       ((not (string-eq-at s 0 "ADBM")) (dbt/db-err-corrupt-ckpt "manifest bad magic"))
-      ((not (fx= (bytes-u32-at s 60) (dbt/crc32c (sub s 0 60)))) (dbt/db-err-corrupt-ckpt "manifest crc32c mismatch"))
+      ((not (fx= (bytes-u32-at s 60) (crc32c-str 0 s 0 60))) (dbt/db-err-corrupt-ckpt "manifest crc32c mismatch"))
       ((not (all-zero-range-p s 48 60)) (dbt/db-err-corrupt-ckpt "manifest nonzero reserved bytes"))
       (t
        (let ((ver (fxor (at s 4) (fxshl (at s 5) 8))) (flg (fxor (at s 6) (fxshl (at s 7) 8))))
@@ -293,14 +293,14 @@
       ((not (dbt/db-u60-valid-p epoch)) (dbt/db-err-range (cat "u60 out of range: " (str epoch))))
       (t
        (let ((body (bytes-concat (list "ADBW" (dbt/enc-u16 1) (dbt/enc-u16 0) db-uuid (bytes-u64 epoch)))))
-         (res/Ok (cat body (dbt/enc-u32 (dbt/crc32c body))))))))
+         (res/Ok (cat body (dbt/enc-u32 (crc32c-str 0 body 0 (len body)))))))))
 
   ;; Validate a 36-byte ADBW v1 WAL file header against expected db_uuid and epoch.
   (def wal-header-decode ((s str) (exp-uuid str) (exp-epoch i64)) -> (res/Result bool dbt/DbErr)
     (cond
       ((fx< (len s) 36) (w-corrupt-wal 0 "wal header truncated (<36B)"))
       ((not (string-eq-at s 0 "ADBW")) (w-corrupt-wal 0 "wal header bad magic"))
-      ((not (fx= (bytes-u32-at s 32) (dbt/crc32c (sub s 0 32)))) (w-corrupt-wal 0 "wal header crc32c mismatch"))
+      ((not (fx= (bytes-u32-at s 32) (crc32c-str 0 s 0 32))) (w-corrupt-wal 0 "wal header crc32c mismatch"))
       (t
        (match (dbt/dec-u16 s 4)
          ((res/Err e) (dbt/db-err e ""))
@@ -318,32 +318,31 @@
                   ((not (fx= ep exp-epoch)) (w-corrupt-wal 0 "wal epoch mismatch"))
                   (t (res/Ok t))))))))))))
 
-  ;; Encode one 32B-header-CRC + payload + 4B-payload-CRC ADBF WAL frame (non-acyclic: 1 copy).
+  ;; Encode one 32B-header-CRC + payload + 4B-payload-CRC ADBF WAL frame in one zero-copy FBIP u8-vec with HW CRC32C.
   (def- enc-frame ((tbl i64-vec) (op i64) (lsn i64) (tx-id i64) (payload str)) -> (res/Result str dbt/DbErr)
     (let ((plen (len payload)))
       (cond
         ((fx< (len payload) 0) (enc-frame tbl op lsn tx-id payload))
         ((fx> plen (WAL-MAX-FRAME-BYTES)) (dbt/db-err-range "WAL frame payload exceeds 16 MiB"))
         ((and (dbt/db-u60-valid-p lsn) (dbt/db-u60-valid-p tx-id))
-         (let* ((hdr28 (bytes-concat (list "ADBF" (bytes-u32 op) (bytes-u64 lsn)
-                                           (bytes-u64 tx-id) (bytes-u32 plen))))
-                (hcrc (dbt/crc32c-with-table tbl hdr28 0 28)) (hcrc-bs (bytes-u32 hcrc))
-                (pcrc1 (dbt/crc32c-update tbl hcrc hcrc-bs 0 4))
-                (pcrc (if (fx= plen 0) pcrc1 (dbt/crc32c-update tbl pcrc1 payload 0 plen))))
-           (if (fx= plen 0)
-             (res/Ok (bytes-concat (list hdr28 hcrc-bs (bytes-u32 pcrc))))
-             (res/Ok (bytes-concat (list hdr28 hcrc-bs payload (bytes-u32 pcrc)))))))
+         (let* ((total (fx+ 36 plen))
+                ((u0 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-set-u32
+                                (u8-vec-set-u32 (u8-vec-make total 0) 0 1178747969) 4 op) 8 lsn) 16 tx-id) 24 plen))
+                ((u1 !u8-vec) (if (fx> plen 0) (u8-vec-copy-str u0 32 payload) u0))
+                (hcrc (crc32c-u8-vec 0 u1 0 28))
+                (pcrc (if (fx= plen 0) 1214729159 (crc32c-u8-vec 1214729159 u1 32 plen))))
+           (res/Ok (bytes-from-tvec (u8-vec-set-u32 (u8-vec-set-u32 u1 28 hcrc) (fx+ 32 plen) pcrc) 0 total))))
         (t (dbt/db-err-range "WAL frame lsn or tx_id out of u60 range")))))
 
-  ;; Encode shared 16-byte u32(tid) + u32(8) + i61(pk) prefix for WAL PUT and DEL payloads.
+  ;; Encode shared 16-byte u32(tid) + u32(8) + i61(pk) prefix for WAL PUT and DEL payloads in one FBIP u8-vec.
   (def- w-enc-tid-pk ((tid i64) (pk i64)) -> (res/Result str dbt/DbErr)
-    (if (not (w-u32-valid-p tid))
-      (dbt/db-err-range "table id outside u32 range")
-      (match (dbt/enc-i61 pk)
-        ((res/Err e) (dbt/db-err e ""))
-        ((res/Ok pk-bs) (res/Ok (bytes-concat (list (dbt/enc-u32 tid) (dbt/enc-u32 8) pk-bs)))))))
+    (cond
+      ((not (w-u32-valid-p tid)) (dbt/db-err-range "table id outside u32 range"))
+      ((not (dbt/db-i61-valid-p pk)) (dbt/db-err-range "i61 out of range"))
+      (t (res/Ok (bytes-from-tvec (u8-vec-set-u64 (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-make 16 0) 0 tid) 4 8) 8 pk)
+                                  0 16)))))
 
-  ;; Encode one TxnOp into its (op-code . payload-bytes) pair using live schema versions map.
+  ;; Encode one TxnOp into its (op-code . payload-bytes) pair using live schema versions map (single-buffer PUT path).
   (def- enc-txnop-payload ((snap st/DbSnap) (smap (map i64 i64)) (op st/TxnOp))
       -> (res/Result (tuple i64 str (map i64 i64)) dbt/DbErr)
     (match op
@@ -351,15 +350,17 @@
        (cond
          ((not (w-u32-valid-p tid)) (dbt/db-err-range "table id outside u32 range"))
          ((not (fx= (dbt/dbrow-pk row) pk)) (dbt/db-err-constraint "PUT row pk mismatch"))
+         ((not (dbt/db-i61-valid-p pk)) (dbt/db-err-range "i61 out of range"))
          (t
-          (match (w-enc-tid-pk tid pk)
-            ((res/Err e) (dbt/db-err e ""))
-            ((res/Ok hdr)
-             (let* ((sv0 (get smap tid)) (sver (if (not (null sv0)) sv0 (table-sver snap tid))))
-               (match (dbt/enc-dbrow sver row)
-                 ((res/Err e) (dbt/db-err e ""))
-                 ((res/Ok row-bs)
-                  (res/Ok (vec (WAL-OP-PUT) (cat hdr (cat (dbt/enc-u32 (len row-bs)) row-bs)) smap))))))))))
+          (let* ((sv0 (get smap tid)) (sver (if (not (null sv0)) sv0 (table-sver snap tid))))
+            (match (dbt/enc-dbrow sver row)
+              ((res/Err e) (dbt/db-err e ""))
+              ((res/Ok row-bs)
+               (let* ((rlen (len row-bs)) (tot (fx+ 20 rlen))
+                      ((u0 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u64 (u8-vec-set-u32
+                                      (u8-vec-set-u32 (u8-vec-make tot 0) 0 tid) 4 8) 8 pk) 16 rlen))
+                      ((u1 !u8-vec) (if (fx> rlen 0) (u8-vec-copy-str u0 20 row-bs) u0)))
+                 (res/Ok (vec (WAL-OP-PUT) (bytes-from-tvec u1 0 tot) smap)))))))))
       ((st/TxnDel tid pk)
        (match (w-enc-tid-pk tid pk)
          ((res/Err e) (dbt/db-err e ""))
@@ -619,26 +620,43 @@
         ncols)
       vs 0 ncols))
 
-  ;; Closed-world non-acyclic worker encoding a pre-validated single-op PUT frame with built-in CRC32C (SSE4.2 / fallback).
+  ;; Closed-world non-acyclic worker encoding a pre-validated single-op PUT frame in one zero-copy FBIP u8-vec with HW CRC32C.
   (def- wal-encode-put-frame-impl ((tbl i64-vec) (snap st/DbSnap) (lsn i64) (tx-id i64) (tid i64) (pk i64)
                                    (row dbt/DbRow) (total i64)) -> str
     (let ((tag (st/dbsnap-db-uuid snap)))
       (if (fx< (len tag) 0)
         (wal-encode-put-frame-impl tbl snap lsn tx-id tid pk row total)
-        (let* ((plen (fx- total 36)) (sver (table-sver snap tid)) (vs (dbt/dbrow-vals row)) (ncols (len vs))
-               (s0 (strbuf-to-str
-                     (strbuf-push-u32!
-                       (sb-put-payload
-                         (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-new (fx+ total 8))
-                                                                                                  26948551745)
-                                                                                lsn)
-                                                             tx-id)
-                                           plen)
-                         0 sver tid pk vs ncols plen)
-                       0)))
-               (hcrc (crc32c-str 0 s0 0 28))
-               (pcrc (crc32c-str 1214729159 s0 32 plen)))
-          (bytes-patch-u32 (bytes-patch-u32 s0 28 hcrc) (fx+ 32 plen) pcrc)))))
+        (let* ((plen (fx- total 36)) (rlen (fx- plen 21)) (sver (table-sver snap tid))
+               (vs (dbt/dbrow-vals row)) (ncols (len vs))
+               ((v1 !u8-vec)
+                (dbt/u8-write-dbvals
+                  (u8-vec-set-u16
+                    (u8-vec-set-u64
+                      (u8-vec-set-u32
+                        (u8-vec-set-u32
+                          (u8-vec-set-u64
+                            (u8-vec-set-u32
+                              (u8-vec-set-u32
+                                (u8-vec-set
+                                  (u8-vec-set-u32
+                                    (u8-vec-set-u64
+                                      (u8-vec-set-u64
+                                        (u8-vec-set-u64 (u8-vec-make total 0) 0 26948551745)
+                                        8 lsn)
+                                      16 tx-id)
+                                    24 plen)
+                                  32 (WAL-OP-PUT))
+                                33 tid)
+                              37 8)
+                            41 pk)
+                          49 rlen)
+                        53 sver)
+                      57 pk)
+                    65 ncols)
+                  67 vs 0 ncols))
+               (hcrc (crc32c-u8-vec 0 v1 0 28))
+               (pcrc (crc32c-u8-vec 1214729159 v1 32 plen)))
+          (bytes-from-tvec (u8-vec-set-u32 (u8-vec-set-u32 v1 28 hcrc) (fx+ 32 plen) pcrc) 0 total)))))
 
   ;; Encode the PUT frame of wal-put-frame-size total bytes using built-in CRC32C (SSE4.2 with portable fallback) and
   ;; bytes-patch-u32 for header and payload checksum slots. Byte-identical to wal-write-single-into; lsn and tx-id must be u60.
@@ -927,7 +945,7 @@
          (let* ((lvo (replaystate-last-valid-off rs)) (trunc (fx- slen lvo)))
            (res/Ok (make-walrecovery (replaystate-snap rs) lvo trunc (fx> trunc 0)))))
         ((fx< rem 32) (tail-or-corrupt s off slen t rs slen "short frame"))
-        ((not (fx= (bytes-u32-at s (fx+ off 28)) (dbt/crc32c-with-table tbl s off (fx+ off 28))))
+        ((not (fx= (bytes-u32-at s (fx+ off 28)) (crc32c-str 0 s off 28)))
          (tail-or-corrupt s off slen salvage rs (fx+ off 28) "frame header_crc32c mismatch"))
         (t
          (match (validate-frame-header s off rs)
@@ -937,7 +955,7 @@
               (if (fx< rem total)
                 (torn-recovery rs slen)
                 (let* ((fend (fx+ off total)) (pcrc-off (fx- fend 4)))
-                  (if (not (fx= (bytes-u32-at s pcrc-off) (dbt/crc32c-with-table tbl s off pcrc-off)))
+                  (if (not (fx= (bytes-u32-at s pcrc-off) (crc32c-str 0 s off (fx- pcrc-off off))))
                     (tail-or-corrupt s off slen salvage rs pcrc-off "frame payload_crc32c mismatch")
                     (match (step-frame s off (framehdr-op hdr) (framehdr-lsn hdr) (framehdr-txid hdr) plen fend rs)
                       ((res/Err e) (if salvage (torn-recovery rs slen) (dbt/db-err e "")))
@@ -989,7 +1007,7 @@
          (let ((nb (wal-pread-exact fd (if (fx< rem 4194304) rem 4194304) off)))
            (if (null nb) (dbt/db-err-io "WAL header chunk pread failed")
              (replay-file-loop tbl fd fsize off nb off rs))))
-        ((not (fx= (bytes-u32-at buf (fx+ bpos 28)) (dbt/crc32c-with-table tbl buf bpos (fx+ bpos 28))))
+        ((not (fx= (bytes-u32-at buf (fx+ bpos 28)) (crc32c-str 0 buf bpos 28)))
          (file-tail-or-corrupt fd off fsize rs (fx+ off 28) "frame header_crc32c mismatch"))
         (t
          (match (validate-frame-header buf bpos rs)
@@ -1002,7 +1020,7 @@
                   (if (null b2)
                     (dbt/db-err-io "WAL chunk pread failed")
                     (let* ((bp2 (fx- off bo2)) (pcrc-b (fx- (fx+ bp2 total) 4)))
-                      (if (not (fx= (bytes-u32-at b2 pcrc-b) (dbt/crc32c-with-table tbl b2 bp2 pcrc-b)))
+                      (if (not (fx= (bytes-u32-at b2 pcrc-b) (crc32c-str 0 b2 bp2 (fx- pcrc-b bp2))))
                         (file-tail-or-corrupt fd off fsize rs (fx+ off (fx- total 4)) "frame payload_crc32c mismatch")
                         (match (step-frame b2 bp2 (framehdr-op hdr) (framehdr-lsn hdr) (framehdr-txid hdr) plen (fx+ off total) rs)
                           ((res/Err e) (dbt/db-err e ""))
@@ -1088,7 +1106,7 @@
                ((res/Err e) (dbt/db-err e ""))
                ((res/Ok tchunks)
                 (let ((body (bytes-concat (list pfx (dbt/enc-u32 (len tids)) (bytes-concat tchunks)))))
-                  (res/Ok (cat body (dbt/enc-u32 (dbt/crc32c body)))))))))))))
+                  (res/Ok (cat body (dbt/enc-u32 (crc32c-str 0 body 0 (len body))))))))))))))
 
   ;; Decode rem encoded rows for table tid starting at offset off.
   (def- dec-table-rows-loop ((s str) (off i64) (end i64) (tid i64) (rem i64) (snap st/DbSnap)) -> (res/Result (pair st/DbSnap i64) dbt/DbErr)
@@ -1131,7 +1149,7 @@
       (cond
         ((fx< slen 56) (dbt/db-err-corrupt-ckpt "ckpt truncated (<56B)"))
         ((not (string-eq-at s 0 "ADBC")) (dbt/db-err-corrupt-ckpt "ckpt bad magic"))
-        ((not (fx= (bytes-u32-at s (fx- slen 4)) (dbt/crc32c (sub s 0 (fx- slen 4)))))
+        ((not (fx= (bytes-u32-at s (fx- slen 4)) (crc32c-str 0 s 0 (fx- slen 4))))
          (dbt/db-err-corrupt-ckpt "ckpt crc32c mismatch"))
         (t
          (let ((body-end (fx- slen 4)))

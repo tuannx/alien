@@ -53,13 +53,22 @@ Measurements include process startup and one input read from a warm page cache, 
 
 ## Differential check
 
-`difftest.aln` compares the libraries against a reference tree (for example the `lib/` of an untouched `origin/main` checkout):
+`difftest.aln` compares the libraries against a reference library tree. This recipe extracts the `lib/` of `origin/main` into a private scratch directory, which is removed on exit, and returns the differential's exit status (any failed step stops it with a non-zero status):
 
 ```sh
-./bench/json_web/difftest.aln OLD_TREE/lib /tmp/json-web-diff 600
+(
+  set -eu
+  ref=$(git rev-parse --verify 'origin/main^{commit}')
+  scratch=$(mktemp -d)
+  trap 'rm -rf -- "$scratch"' EXIT
+  git archive --format=tar -o "$scratch/ref.tar" "$ref" lib
+  mkdir -- "$scratch/ref"
+  tar -xf "$scratch/ref.tar" -C "$scratch/ref"
+  ./bench/json_web/difftest.aln "$scratch/ref/lib" "$scratch/out" 600
+)
 ```
 
-It builds `diff_cases.aln` (10 families, `CASES_PER_FAMILY` each, an integer in `4..1000000`, a quarter as many for the slow Ed25519 and EdDSA JWT families) against both trees, each beside its own `diffcompat/{ref,new}/jwdiff_compat.aln` adapter (the reference side expresses the newer `parse-range`, `fold-lines` and `stringify-lines` through the APIs it already has), runs `-O1`, `-O2` and `-O2` with a 64 KiB GC heap, and AArch64 `-O2` with and without the small heap under `qemu-aarch64` (`[SKIP]` without it), and fails on any line that differs from the reference or between modes. Every result is rendered canonically (maps in `map-keys` order, raw bytes escaped, long strings hashed), raised errors included.
+It builds `diff_cases.aln` (10 families, `CASES_PER_FAMILY` each, an integer in `4..1000000`, a quarter as many for the slow Ed25519 and EdDSA JWT families) against both trees, each beside its own `diffcompat/{ref,new}/jwdiff_compat.aln` adapter (the reference side expresses the newer `parse-range`, `fold-lines` and `stringify-lines` through the APIs it already has), runs `-O1`, `-O2` and `-O2` with a 64 KiB GC heap, and AArch64 `-O2` with and without the small heap under `qemu-aarch64` (`[SKIP]` without it), and fails on any line that differs from the reference or between modes. Each tree must be a symlink-free readable plain directory path holding exactly one layout of every moved module the cases or adapters import (`glob.aln` or `text/glob.aln`, `semver.aln` or `devtools/semver.aln`, `jsonl.aln` or `jtools/jsonl.aln`, `jsonrpc.aln` or `jtools/jsonrpc.aln`), validated in O(1) directory probes without listing directory entries; a symlink anywhere along the path (including before `.` or `..`), a tree with both or neither, a symlinked, non-directory or unreadable package directory (`text`, `devtools`, `jtools`), a module entry that is not a regular file (a directory, FIFO or symlink, dangling or not), or a scratch directory whose `ref` or `new` subdirectory already exists fails with exit status 1 before creating any directory or starting any build, and a flat tree gets the flat `(import ...)` spelling in both `diff_cases.aln` and `jwdiff_compat.aln`. Both trees must stay unchanged during a run: the layouts are validated once, the case and adapter programs of each side are written into freshly created `ref`/`new` directories from that validated layout, and both are re-validated before the candidate build, so a tree whose layout changed fails with exit status 1 instead of switching imports. Every result is rendered canonically (maps in `map-keys` order, raw bytes escaped, long strings hashed), raised errors included.
 
 ## Profiling
 

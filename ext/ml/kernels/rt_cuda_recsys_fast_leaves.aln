@@ -1,0 +1,1075 @@
+;;; ext/ml/kernels/rt_cuda_recsys_fast_leaves.aln -- Freestanding Typed Alien-S C-ABI leaves for:
+;;;   - ext/ml/rt_cuda_hstu_fast.h  (shared-memory sizing, shape/scratch planning, TC/auto dispatch)
+;;;   - ext/ml/rt_cuda_tbe_fast.h   (fwd/bwd eligibility, 256B-aligned radix layout, grids, SiLU plan)
+;;;   - ext/ml/rt_cuda_topk_fast.h  (2-pass multi-CTA radix-select partition, scratch & launch plan)
+;;;   - ext/ml/rt_cuda_recsys.h     (RecSys operand/dtype/alias/float/grid planners & verb classifier)
+;;;
+;;; Compiled standalone via ext/ml/kernels/build_fs_leaf_obj.aln (--quoted-def auto --strict-unpriv
+;;; --verify-ir --visibility hidden; 0 UND, 0 relocs, 0 dead w3_* prelude helpers).
+
+;; Shared flat C-ABI struct layouts (pinned with _Static_assert on sizeof & every offsetof in C).
+(def xa-rcf-layout-src ()
+  '(
+    ;; Slot descriptor for rt_cuda_recsys.h (40 bytes; flags: bit0=present, bit1=is_cuda).
+    (struct-layout RcfSlot
+      (slot_ptr u64) (dev_ptr u64) (numel i64) (nbytes u64) (dtype u32) (flags u32))
+
+    ;; Unified RecSys op request (88 bytes: op, flags, d0..d8).
+    (struct-layout RcfRsReq
+      (op i64) (flags i64)
+      (d0 i64) (d1 i64) (d2 i64) (d3 i64) (d4 i64) (d5 i64) (d6 i64) (d7 i64) (d8 i64))
+
+    ;; Unified RecSys op output plan / error detail (96 bytes: v0..v11).
+    (struct-layout RcfRsPlan
+      (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64) (v5 i64)
+      (v6 i64) (v7 i64) (v8 i64) (v9 i64) (v10 i64) (v11 i64))
+
+    ;; HSTU fast shape & scratch request (160 bytes).
+    (struct-layout RcfHstuReq
+      (is_mock i64) (bwd i64) (q_dtype i64) (has_do i64)
+      (bmode i64) (dBb i64) (dHb i64) (causal i64) (nb i64) (total_l i64)
+      (nh i64) (nd i64) (max_s i64) (n_qkv i64) (bias_numel i64) (total_out i64)
+      (pq u64) (pk u64) (pv u64) (pdo u64))
+
+    ;; HSTU fast shape & scratch plan (104 bytes).
+    (struct-layout RcfHstuPlan
+      (v i64) (gx i64) (gq i64) (nbl i64) (vec i64) (scratch i64)
+      (tail_off i64) (alloc_numel i64) (nblk i64) (prep_n32 i64) (prep_gx i64)
+      (nbytes i64) (tc_var i64))
+
+    ;; HSTU fast dispatch inputs from session / device (40 bytes).
+    (struct-layout RcfHstuFnInfo
+      (fast_mode i64) (tc_mode i64) (sms i64) (smem_sm i64) (tmask i64))
+
+    ;; HSTU fast dispatch pick output (32 bytes).
+    (struct-layout RcfHstuPickOut
+      (tv i64) (threads i64) (smem_a i64) (smem_b i64))
+
+    ;; TBE fast forward / backward request (80 bytes).
+    (struct-layout RcfTbeReq
+      (is_mock i64) (w_dtype i64) (w_numel i64) (pw u64) (pout u64)
+      (nb i64) (nt i64) (nd i64) (nl i64) (nr i64))
+
+    ;; TBE fast forward plan (40 bytes).
+    (struct-layout RcfTbeFwdPlan
+      (nr i64) (hi i64) (lg i64) (ngx i64) (kern_sel i64))
+
+    ;; TBE fast backward layout & launch plan (176 bytes).
+    (struct-layout RcfTbeBwdPlan
+      (hi i64) (lg i64) (empty i64) (kern_sel i64)
+      (key_a u64) (key_b u64) (val_a u64) (val_b u64)
+      (heads u64) (hist u64) (lng u64) (cnt u64) (total u64)
+      (ipt i64) (ntiles i64) (passes i64) (nhist i64)
+      (gb i64) (gh i64) (ctas i64) (stage_s i64) (lctas i64))
+
+    ;; SiLU epilogue plan (16 bytes).
+    (struct-layout RcfSiluPlan
+      (dti i64) (gx i64))
+
+    ;; 2-pass multi-CTA Top-K plan (56 bytes).
+    (struct-layout RcfTopkPlan
+      (parts i64) (out_numel i64) (tail_off i64) (alloc_numel i64)
+      (chunk32 i64) (m32 i64) (lg32 i64))))
+
+;; Core overflow-safe arithmetic, IEEE-754 f32-bit predicates, grid helpers, and env mode parser.
+(def xa-rcf-core-src ()
+  '(
+    ;; Returns 1 iff signed i64 addition a + b does not overflow.
+    (def- rcf_add_i64_ok ((a i64) (b i64)) -> i64
+      (let ((s i64 (+ a b)))
+        (return (if (< (bit-and (bit-xor s a) (bit-xor s b)) 0) 0 1))))
+
+    ;; Returns 1 iff a >= 0, b >= 0, and a * b fits in signed i64 (<= INT64_MAX).
+    (def- rcf_mul_i64_ok ((a i64) (b i64)) -> i64
+      (if (or (< a 0) (< b 0)) (return 0))
+      (if (!= (umulh a b) 0) (return 0))
+      (return (if (< (* a b) 0) 0 1)))
+
+    ;; Overflow-checked a * b * c for non-negative signed i64 operands; returns -1 on error.
+    (def- rcf_mul3 ((a i64) (b i64) (c i64)) -> i64
+      (if (or (= (call-leaf rcf_mul_i64_ok a b) 0) (< c 0)) (return -1))
+      (let ((ab i64 (* a b)))
+        (if (= (call-leaf rcf_mul_i64_ok ab c) 0) (return -1))
+        (return (* ab c))))
+
+    ;; Fast unsigned division: 1-cycle shift for power-of-2 divisors, hardware udiv otherwise.
+    (def- rcf_udiv_fast ((n i64) (d i64)) -> i64
+      (if (= d 0) (return 0))
+      (if (= (bit-and d (- d 1)) 0) (return (shr n (ctz d))))
+      (return (udiv n d)))
+
+    ;; 1-D CUDA grid block count matching rt_cuda_grid_1d (capped=0) and rt_cuda_grid_1d_capped (capped=1).
+    (def- rcf_grid_1d ((work i64) (bx i64) (capped i64)) -> i64
+      (if (or (= work 0) (= bx 0)) (return 1))
+      (let* ((w1 i64 (- work 1))
+             (q i64 (if (= (bit-and bx (- bx 1)) 0) (shr w1 (ctz bx)) (udiv w1 bx)))
+             (blocks i64 (+ 1 q)))
+        (if (u> blocks 2147483647) (set! blocks 2147483647))
+        (if (and (!= capped 0) (u> blocks 131072)) (set! blocks 131072))
+        (return blocks)))
+
+    ;; Smallest power of 2 in [32, 256] >= x (mirrors rt_next_pow2_u32).
+    (def- rcf_next_pow2 ((x i64)) -> i64
+      (let ((p i64 32))
+        (while (and (< p x) (< p 256)) (set! p (shl p 1)))
+        (return p)))
+
+    ;; Loss reduction block size: >512 -> 1024, >256 -> 512, else next_pow2(B).
+    (def- rcf_loss_block ((b i64)) -> i64
+      (if (> b 512) (return 1024))
+      (if (> b 256) (return 512))
+      (return (call-leaf rcf_next_pow2 b)))
+
+    ;; log2 of lanes per bag/row run: smallest lg in [0, 5] with (1 << lg) >= d / 4.
+    (def- rcf_tbe_lg ((d i64)) -> i64
+      (let ((nvec i64 (shr d 2)) (lg i64 0))
+        (while (and (< lg 5) (< (shl 1 lg) nvec)) (set! lg (+ lg 1)))
+        (return lg)))
+
+    ;; Parses fast-kernel mode env string ("0" -> 0, "2" -> 2, empty/other -> 1, neg len -> -1).
+    (def rcf_as_parse_mode ((s (slice u8))) -> i64
+      (let ((n i64 (len s)))
+        (if (< n 0) (return -1))
+        (if (= n 0) (return 1))
+        (if (= n 1)
+          (let ((c i64 (at s 0)))
+            (if (= c 48) (return 0))
+            (if (= c 50) (return 2))))
+        (return 1)))))
+
+;; HSTU fast shared-memory sizing, shape/scratch planning, and TC/auto dispatch leaves.
+(def xa-rcf-hstu-src ()
+  '(
+    ;; Computes dynamic shared memory bytes for HSTU FF (kind 0=fwd,1=dq,2=dkv) & TC (3=fwd,4=dq,5=dkv).
+    ;; Returns >= 0 bytes on valid inputs, -1 on invalid kind, variant, or nbl > 4095.
+    (def rcf_as_hstu_smem ((kind i64) (v i64) (nbl i64)) -> i64
+      (if (and (>= kind 0) (<= kind 2))
+        (progn
+          (if (or (< v 0) (> v 2)) (return -1))
+          (let ((tile i64 (shl (+ (shl 8 v) 1) 10)))
+            (if (= kind 0) (return (+ (* 3 tile) 17408)))
+            (if (= kind 2) (return (+ (* 3 tile) 18432)))
+            (if (or (< nbl 0) (> nbl 4095)) (return -1))
+            (let ((vreg i64 (if (> tile 17408) tile 17408))
+                  (nb i64 (bit-and (+ (shl nbl 2) 15) -16)))
+              (return (+ (* 3 tile) (+ vreg nb))))))
+        (if (and (>= kind 3) (<= kind 5))
+          (progn
+            (if (or (< v 0) (> v 1)) (return -1))
+            (let ((tct i64 (* 64 (if (!= v 0) 144 80))))
+              (if (= kind 3) (return (* 5 tct)))
+              (if (= kind 5) (return (* 4 tct)))
+              (if (or (< nbl 0) (> nbl 4095)) (return -1))
+              (let ((nb i64 (if (!= nbl 0) (+ 17408 (bit-and (+ (shl nbl 2) 15) -16)) 0)))
+                (return (+ (* 4 tct) nb)))))
+          (return -1))))
+
+    ;; Validates HSTU fast shape/alignment/scratch/TC eligibility and populates RcfHstuPlan.
+    ;; Returns 1 eligible, 0 ineligible (fallback), -1 invalid slice length.
+    (def rcf_as_hstu_shape_plan ((req (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len req) 160) (< (len out) 104)) (return -1))
+      (let* ((is_mock i64 (field-get RcfHstuReq is_mock req 0))
+             (bwd i64 (field-get RcfHstuReq bwd req 0))
+             (qdt i64 (field-get RcfHstuReq q_dtype req 0))
+             (has_do i64 (field-get RcfHstuReq has_do req 0))
+             (bm i64 (field-get RcfHstuReq bmode req 0))
+             (dbb i64 (field-get RcfHstuReq dBb req 0))
+             (dhb i64 (field-get RcfHstuReq dHb req 0))
+             (ca i64 (field-get RcfHstuReq causal req 0))
+             (B i64 (field-get RcfHstuReq nb req 0))
+             (totL i64 (field-get RcfHstuReq total_l req 0))
+             (H i64 (field-get RcfHstuReq nh req 0))
+             (D i64 (field-get RcfHstuReq nd req 0))
+             (mS i64 (field-get RcfHstuReq max_s req 0))
+             (nqkv i64 (field-get RcfHstuReq n_qkv req 0))
+             (bnel i64 (field-get RcfHstuReq bias_numel req 0))
+             (totO i64 (field-get RcfHstuReq total_out req 0))
+             (pq i64 (field-get RcfHstuReq pq req 0))
+             (pk i64 (field-get RcfHstuReq pk req 0))
+             (pv i64 (field-get RcfHstuReq pv req 0))
+             (pdo i64 (field-get RcfHstuReq pdo req 0)))
+        (if (or (!= is_mock 0)
+                (or (and (!= qdt 0) (!= qdt 8))
+                    (or (< D 1) (or (> D 128) (or (< B 1) (or (< H 1)
+                        (or (< totL 1) (or (> totL 1073741824)
+                            (or (< mS 0) (or (> mS 1073741824) (or (<= nqkv 0)
+                                (and (= bm 1) (or (< mS 1) (> mS 2048))))))))))))))
+          (return 0))
+        (let* ((v i64 (if (<= D 32) 0 (if (<= D 64) 1 2)))
+               (lcap i64 (if (and (> mS 0) (< mS totL)) mS totL))
+               (tiles i64 (shr (+ lcap 63) 6))
+               (gx i64 (if (< tiles 1) 1 (if (> tiles 65535) 65535 tiles)))
+               (gq i64 (shr (+ mS 63) 6))
+               (nbl i64 (if (= bm 1) (- (shl mS 1) 1) 0))
+               (alm i64 (if (= qdt 8) 7 15))
+               (vec i64 (if (and (= (bit-and D 3) 0)
+                                 (and (= (bit-and pq alm) 0) (and (= (bit-and pk alm) 0)
+                                      (and (= (bit-and pv alm) 0) (or (= has_do 0) (= (bit-and pdo alm) 0)))))) 1 0))
+               (tcv i64 (if (and (= qdt 8) (and (= (bit-and D 7) 0) (and (<= D 64)
+                                 (and (!= bm 2) (and (= (bit-and pq 15) 0) (and (= (bit-and pk 15) 0)
+                                      (and (= (bit-and pv 15) 0) (or (= has_do 0) (= (bit-and pdo 15) 0)))))))))
+                          (if (<= D 32) 0 1) -1))
+               (ntiles i64 0) (scratch i64 0) (tail_off i64 0) (alloc_n i64 0)
+               (nblk i64 0) (prep_n32 i64 0) (prep_gx i64 1) (nbytes i64 0))
+          (if (!= bwd 0)
+            (progn
+              (if (or (< bnel 0) (or (>= bnel 2147483647) (or (< totO 0) (> totO 9223372036854775804)))) (return 0))
+              (if (or (= (call-leaf rcf_mul_i64_ok B H) 0) (> gq 1073741824)) (return 0))
+              ;; 256 MiB (67,108,864 f32) scratch cap; dense 64x64 tiles (4096 f32 each) cap at 16,384 tiles.
+              (let ((bh i64 (* B H)) (cap i64 67108864))
+                (set! ntiles (if (!= ca 0) (shr (* gq (+ gq 1)) 1) (* gq gq)))
+                (if (= bm 1)
+                  (progn
+                    (if (= (call-leaf rcf_mul_i64_ok bh nbl) 0) (return 0))
+                    (let* ((row i64 (* bh nbl))
+                           (gmax i64 (if (> row 0) (call-leaf rcf_udiv_fast cap row) 0)))
+                      (if (< gmax 1) (return 0))
+                      (if (> gx gmax) (set! gx gmax))
+                      (set! scratch (* row gx))))
+                  (if (and (= bm 2) (or (= dbb 0) (= dhb 0)))
+                    (progn
+                      (if (or (<= ntiles 0) (> ntiles 16384)) (return 0))
+                      (if (> bh (call-leaf rcf_udiv_fast 16384 ntiles)) (return 0))
+                      (set! scratch (shl (* bh ntiles) 12)))))
+                (set! tail_off (bit-and (+ totO 3) -4))
+                (if (> scratch 0)
+                  (progn
+                    (if (= (call-leaf rcf_add_i64_ok tail_off scratch) 0) (return 0))
+                    (set! alloc_n (+ tail_off scratch)))
+                  (set! alloc_n totO))
+                (if (> nqkv 3074457345618258602) (return 0))
+                (set! prep_n32 (* nqkv 3))
+                (set! nblk (shr (+ bnel 31) 5))))
+            (let ((esz i64 (if (= qdt 8) 2 4)))
+              (if (= (call-leaf rcf_mul_i64_ok nqkv esz) 0) (return 0))
+              (set! nbytes (* nqkv esz))
+              (set! prep_n32 (shr nbytes 2))))
+          (let ((want i64 (if (= prep_n32 0) 0 (+ (shr (- prep_n32 1) 8) 1))))
+            (set! prep_gx (if (< want 1) 1 (if (> want 128) 128 want))))
+          (field-put! RcfHstuPlan v out 0 v)
+          (field-put! RcfHstuPlan gx out 0 gx)
+          (field-put! RcfHstuPlan gq out 0 gq)
+          (field-put! RcfHstuPlan nbl out 0 nbl)
+          (field-put! RcfHstuPlan vec out 0 vec)
+          (field-put! RcfHstuPlan scratch out 0 scratch)
+          (field-put! RcfHstuPlan tail_off out 0 tail_off)
+          (field-put! RcfHstuPlan alloc_numel out 0 alloc_n)
+          (field-put! RcfHstuPlan nblk out 0 nblk)
+          (field-put! RcfHstuPlan prep_n32 out 0 prep_n32)
+          (field-put! RcfHstuPlan prep_gx out 0 prep_gx)
+          (field-put! RcfHstuPlan nbytes out 0 nbytes)
+          (field-put! RcfHstuPlan tc_var out 0 tcv)
+          (return 1))))))
+
+;; HSTU fast TC vs FF auto-dispatch picker leaf.
+(def xa-rcf-hstu-pick-src ()
+  '(
+    ;; Selects TC (2), FF fast (1), fallback (0), strict TC error (-2), or invalid args (-1).
+    (def rcf_as_hstu_pick ((req (slice u8)) (plan (slice u8)) (fn (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len req) 160) (or (< (len plan) 104) (or (< (len fn) 40) (< (len out) 32)))) (return -1))
+      (let* ((bwd i64 (field-get RcfHstuReq bwd req 0))
+             (bm i64 (field-get RcfHstuReq bmode req 0))
+             (B i64 (field-get RcfHstuReq nb req 0))
+             (totL i64 (field-get RcfHstuReq total_l req 0))
+             (H i64 (field-get RcfHstuReq nh req 0))
+             (mS i64 (field-get RcfHstuReq max_s req 0))
+             (v i64 (field-get RcfHstuPlan v plan 0))
+             (gx i64 (field-get RcfHstuPlan gx plan 0))
+             (nbl i64 (field-get RcfHstuPlan nbl plan 0))
+             (tcv i64 (field-get RcfHstuPlan tc_var plan 0))
+             (fmode i64 (field-get RcfHstuFnInfo fast_mode fn 0))
+             (tmode i64 (field-get RcfHstuFnInfo tc_mode fn 0))
+             (sms i64 (field-get RcfHstuFnInfo sms fn 0))
+             (smem_sm i64 (field-get RcfHstuFnInfo smem_sm fn 0))
+             (tmask i64 (field-get RcfHstuFnInfo tmask fn 0)))
+        (if (or (< B 1) (or (< totL 1) (or (> totL 1073741824) (or (< H 1) (or (< v 0) (or (> v 2)
+                (or (< gx 1) (or (< nbl 0) (> nbl 4095))))))))) (return -1))
+        (if (= fmode 0) (return 0))
+        (let ((tv i64 (if (!= tmode 0) tcv -1)))
+          (if (>= tv 0)
+            (if (and (<= tv 1) (!= (bit-and tmask (shl 1 tv)) 0))
+              (let ((sa i64 (call-leaf rcf_as_hstu_smem (if (!= bwd 0) 4 3) tv nbl))
+                    (sb i64 (if (!= bwd 0) (call-leaf rcf_as_hstu_smem 5 tv 0) 0)))
+                (if (or (< sa 0) (< sb 0)) (return -1))
+                (field-put! RcfHstuPickOut tv out 0 tv)
+                (field-put! RcfHstuPickOut threads out 0 128)
+                (field-put! RcfHstuPickOut smem_a out 0 sa)
+                (field-put! RcfHstuPickOut smem_b out 0 sb)
+                (return 2))
+              (if (= tmode 2) (return -2)))))
+        ;; CR7-W3 A100 auto-dispatch thresholds: Rule A (r8, seq<=24, >1 wave at 1 blk/SM),
+        ;; Rule B (bwd with bias, seq<=20, B*H<128) fall back to scalar kernel.
+        (if (= fmode 1)
+          (let* ((s i64 (if (and (> mS 0) (< mS totL)) mS totL))
+                 (m i64 (shl (+ (call-leaf rcf_udiv_fast (- totL 1) B) 1) 1))
+                 (seq i64 (if (< m s) m s))
+                 (bh_ok i64 (call-leaf rcf_mul_i64_ok B H))
+                 (bh i64 (if (!= bh_ok 0) (* B H) 0))
+                 (blk_ok i64 (if (!= bh_ok 0) (call-leaf rcf_mul_i64_ok bh gx) 0))
+                 (blocks i64 (if (!= blk_ok 0) (* bh gx) 0))
+                 (big i64 (if (= blk_ok 0) 1 0)))
+            (if (and (= v 2) (and (<= seq 24) (and (> sms 0) (> smem_sm 0))))
+              (let* ((dq i64 (call-leaf rcf_as_hstu_smem 1 v nbl))
+                     (dkv i64 (call-leaf rcf_as_hstu_smem 2 v 0))
+                     (fwd i64 (call-leaf rcf_as_hstu_smem 0 v 0))
+                     (base i64 (if (!= bwd 0) (if (> dq dkv) dq dkv) fwd))
+                     (sm i64 (+ base 1024)))
+                (if (and (u<= (call-leaf rcf_udiv_fast smem_sm sm) 1) (or (!= big 0) (> blocks sms)))
+                  (return 0))))
+            (if (and (!= bwd 0) (and (!= bm 0) (and (<= seq 20) (and (= big 0) (< bh 128)))))
+              (return 0))))
+        (let ((sa i64 (call-leaf rcf_as_hstu_smem (if (!= bwd 0) 1 0) v nbl))
+              (sb i64 (if (!= bwd 0) (call-leaf rcf_as_hstu_smem 2 v 0) 0)))
+          (if (or (< sa 0) (< sb 0)) (return -1))
+          (field-put! RcfHstuPickOut tv out 0 -1)
+          (field-put! RcfHstuPickOut threads out 0 256)
+          (field-put! RcfHstuPickOut smem_a out 0 sa)
+          (field-put! RcfHstuPickOut smem_b out 0 sb)
+          (return 1))))))
+
+;; TBE fast forward/backward planning, SiLU epilogue planning, and 2-pass Top-K planning leaves.
+(def xa-rcf-tbe-topk-src ()
+  '(
+    ;; Validates TBE fast shape gate shared by forward and backward.
+    (def- rcf_tbe_shape_ok ((is_mock i64) (wdt i64) (D i64) (R i64) (pw i64)) -> i64
+      (return (if (and (= is_mock 0)
+                       (and (or (= wdt 0) (or (= wdt 8) (= wdt 7)))
+                            (and (>= D 4) (and (<= D 256) (and (= (bit-and D 3) 0)
+                                 (and (>= R 1) (and (< R 2147483647) (= (bit-and pw 15) 0)))))))) 1 0)))
+
+    ;; Computes TBE fast forward eligibility, lane group, grid, and kernel selector.
+    ;; Returns 1 eligible, 0 ineligible (scalar fallback), -1 invalid slice length.
+    (def rcf_as_tbe_fwd_plan ((req (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len req) 80) (< (len out) 40)) (return -1))
+      (let* ((is_mock i64 (field-get RcfTbeReq is_mock req 0))
+             (wdt i64 (field-get RcfTbeReq w_dtype req 0))
+             (wn i64 (field-get RcfTbeReq w_numel req 0))
+             (pw i64 (field-get RcfTbeReq pw req 0))
+             (pout i64 (field-get RcfTbeReq pout req 0))
+             (nb i64 (field-get RcfTbeReq nb req 0))
+             (nt i64 (field-get RcfTbeReq nt req 0))
+             (nd i64 (field-get RcfTbeReq nd req 0))
+             (nr i64 (if (and (> nd 0) (>= wn 0)) (call-leaf rcf_udiv_fast wn nd) 0))
+             (tb_ok i64 (if (and (> nb 0) (and (> nt 0) (!= (call-leaf rcf_mul_i64_ok nb nt) 0))) 1 0))
+             (tb i64 (if (!= tb_ok 0) (* nb nt) 0))
+             (hi i64 (if (= wdt 8) 0 (if (= wdt 7) 1 -1)))
+             (lg i64 (call-leaf rcf_tbe_lg (if (>= hi 0) (shr nd 1) nd)))
+             (sh i64 (- 8 lg))
+             (ngx i64 (if (!= tb_ok 0) (+ (shr (- tb 1) sh) 1) 0)))
+        (if (or (= tb_ok 0)
+                (or (= (call-leaf rcf_tbe_shape_ok is_mock wdt nd nr pw) 0)
+                    (or (!= (bit-and pout 15) 0)
+                        (or (< ngx 1) (or (> ngx 2147483647) (and (>= hi 0) (!= (bit-and nd 7) 0)))))))
+          (return 0))
+        (let ((ksel i64 (if (>= hi 0) (+ 2 hi) (if (<= nd 128) 0 1))))
+          (field-put! RcfTbeFwdPlan nr out 0 nr)
+          (field-put! RcfTbeFwdPlan hi out 0 hi)
+          (field-put! RcfTbeFwdPlan lg out 0 lg)
+          (field-put! RcfTbeFwdPlan ngx out 0 ngx)
+          (field-put! RcfTbeFwdPlan kern_sel out 0 ksel)
+          (return 1))))
+
+    ;; Rounds x up to a 256-byte boundary.
+    (def- rcf_up256 ((x i64)) -> i64
+      (return (bit-and (+ x 255) -256)))
+
+    ;; Computes TBE fast backward eligibility, 256B-aligned radix scratch layout, and launch grids.
+    ;; Returns 1 eligible, 0 ineligible (scalar fallback), -1 invalid slice length.
+    (def rcf_as_tbe_bwd_plan ((req (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len req) 80) (< (len out) 176)) (return -1))
+      (let* ((is_mock i64 (field-get RcfTbeReq is_mock req 0))
+             (wdt i64 (field-get RcfTbeReq w_dtype req 0))
+             (pw i64 (field-get RcfTbeReq pw req 0))
+             (pdout i64 (field-get RcfTbeReq pout req 0))
+             (nb i64 (field-get RcfTbeReq nb req 0))
+             (nt i64 (field-get RcfTbeReq nt req 0))
+             (nd i64 (field-get RcfTbeReq nd req 0))
+             (nl i64 (field-get RcfTbeReq nl req 0))
+             (nr i64 (field-get RcfTbeReq nr req 0))
+             (tb_ok i64 (if (and (>= nb 0) (and (>= nt 0) (!= (call-leaf rcf_mul_i64_ok nb nt) 0))) 1 0))
+             (tb i64 (if (!= tb_ok 0) (* nb nt) 0)))
+        (if (or (= tb_ok 0)
+                (or (< nl 0) (or (>= nl 2147475455) (or (> tb 4294967295)
+                    (or (= (call-leaf rcf_tbe_shape_ok is_mock wdt nd nr pw) 0)
+                        (!= (bit-and pdout 15) 0))))))
+          (return 0))
+        (let* ((hi i64 (if (= wdt 8) 0 (if (= wdt 7) 1 -1)))
+               (lg i64 (call-leaf rcf_tbe_lg nd))
+               (empty i64 (if (or (= tb 0) (= nl 0)) 1 0))
+               (ksel i64 (+ (if (>= hi 0) (+ 2 (shl hi 1)) 0) (if (<= nd 128) 0 1)))
+               (bits i64 0))
+          (while (and (< bits 31) (<= (shl 1 bits) nr)) (set! bits (+ bits 1)))
+          (let* ((passes i64 (shr (+ bits 7) 3))
+                 (ipt i64 8)
+                 (n i64 (if (> nl 0) nl 1))
+                 (ntiles i64 (shr (+ n 2047) 11))
+                 (nhist i64 (shl ntiles 8))
+                 (ka i64 0)
+                 (kb i64 (+ ka (call-leaf rcf_up256 (shl n 2))))
+                 (va i64 (+ kb (call-leaf rcf_up256 (shl n 2))))
+                 (vb i64 (+ va (call-leaf rcf_up256 (shl n 3))))
+                 (hd i64 (+ vb (call-leaf rcf_up256 (shl n 3))))
+                 (hs i64 (+ hd (call-leaf rcf_up256 (shl n 3))))
+                 (ln i64 (+ hs (call-leaf rcf_up256 (shl ntiles 10))))
+                 (ct i64 (+ ln (call-leaf rcf_up256 (shl (+ (shr n 7) 1) 3))))
+                 (tot i64 (+ ct 256))
+                 (gb i64 (call-leaf rcf_grid_1d tb 8 0))
+                 (gh i64 (call-leaf rcf_grid_1d nl 1024 0))
+                 (runs i64 (if (< nl nr) nl nr))
+                 (shc i64 (- 7 lg))
+                 (ctas0 i64 (if (= runs 0) 0 (+ (shr (- runs 1) shc) 1)))
+                 (ctas i64 (if (> ctas0 8192) 8192 ctas0))
+                 (s0 i64 (call-leaf rcf_udiv_fast 4096 nd))
+                 (stgs i64 (if (> s0 64) 64 s0))
+                 (lc0 i64 (shr nl 7))
+                 (lctas i64 (if (> lc0 216) 216 lc0)))
+            (if (or (< tot ct) (< tot 0)) (return 0))
+            (field-put! RcfTbeBwdPlan hi out 0 hi)
+            (field-put! RcfTbeBwdPlan lg out 0 lg)
+            (field-put! RcfTbeBwdPlan empty out 0 empty)
+            (field-put! RcfTbeBwdPlan kern_sel out 0 ksel)
+            (field-put! RcfTbeBwdPlan key_a out 0 ka)
+            (field-put! RcfTbeBwdPlan key_b out 0 kb)
+            (field-put! RcfTbeBwdPlan val_a out 0 va)
+            (field-put! RcfTbeBwdPlan val_b out 0 vb)
+            (field-put! RcfTbeBwdPlan heads out 0 hd)
+            (field-put! RcfTbeBwdPlan hist out 0 hs)
+            (field-put! RcfTbeBwdPlan lng out 0 ln)
+            (field-put! RcfTbeBwdPlan cnt out 0 ct)
+            (field-put! RcfTbeBwdPlan total out 0 tot)
+            (field-put! RcfTbeBwdPlan ipt out 0 ipt)
+            (field-put! RcfTbeBwdPlan ntiles out 0 ntiles)
+            (field-put! RcfTbeBwdPlan passes out 0 passes)
+            (field-put! RcfTbeBwdPlan nhist out 0 nhist)
+            (field-put! RcfTbeBwdPlan gb out 0 gb)
+            (field-put! RcfTbeBwdPlan gh out 0 gh)
+            (field-put! RcfTbeBwdPlan ctas out 0 ctas)
+            (field-put! RcfTbeBwdPlan stage_s out 0 stgs)
+            (field-put! RcfTbeBwdPlan lctas out 0 lctas)
+            (return 1)))))))
+
+;; SiLU epilogue and 2-pass multi-CTA Top-K planning leaves.
+(def xa-rcf-silu-topk-src ()
+  '(
+    ;; Validates SiLU epilogue dtype/alignment and computes grid size.
+    ;; Returns 1 launch, 0 no-op (n<=0), -2 bad dtype, -3 bad align, -1 bad slice.
+    (def rcf_as_silu_plan ((x_ptr i64) (n i64) (dt i64) (out (slice u8 mut))) -> i64
+      (if (< (len out) 16) (return -1))
+      (if (<= n 0) (return 0))
+      (if (and (!= dt 0) (and (!= dt 8) (!= dt 7))) (return -2))
+      (if (!= (bit-and x_ptr 15) 0) (return -3))
+      (let* ((dti i64 (if (= dt 0) 0 (if (= dt 8) 1 2)))
+             (chunks i64 (+ (shr n (if (= dt 0) 2 3)) 1))
+             (gx0 i64 (call-leaf rcf_grid_1d chunks 256 0))
+             (gx i64 (if (> gx0 1024) 1024 gx0)))
+        (field-put! RcfSiluPlan dti out 0 dti)
+        (field-put! RcfSiluPlan gx out 0 gx)
+        (return 1)))
+
+    ;; Computes 2-pass multi-CTA Top-K partition count, scratch layout, and launch params.
+    ;; Returns 1 eligible, 0 fallback (single-CTA radix), -1 invalid slice length.
+    (def rcf_as_topk_plan ((is_mock i64) (B i64) (N i64) (K i64) (largest i64) (out (slice u8 mut))) -> i64
+      (if (< (len out) 56) (return -1))
+      (if (or (!= is_mock 0)
+              (or (< N 4096) (or (> N 4294967292)
+                  (or (< K 1) (or (> K 128) (or (< B 1) (> B 64)))))))
+        (return 0))
+      (let* ((pt i64 (if (= B 1) 64 (if (<= B 4) 32 (if (<= B 12) 18 (if (<= B 16) 16 (if (<= B 32) 8 4))))))
+             (pk i64 (call-leaf rcf_udiv_fast 4096 K))
+             (pn i64 (shr N 9))
+             (p0 i64 (if (< pt pk) pt pk))
+             (P i64 (if (< p0 pn) p0 pn)))
+        (if (< P 2) (return 0))
+        (let* ((out_n i64 (* B K))
+               (tail i64 (bit-and (+ out_n 3) -4))
+               (scrf i64 (shl (* (* B P) K) 1))
+               (n4 i64 (shr (+ N 3) 2))
+               (ch32 i64 (shl (call-leaf rcf_udiv_fast (+ n4 (- P 1)) P) 2))
+               (m32 i64 (* P K))
+               (lg32 i64 (if (!= largest 0) 1 0)))
+          (if (= (call-leaf rcf_add_i64_ok tail scrf) 0) (return 0))
+          (field-put! RcfTopkPlan parts out 0 P)
+          (field-put! RcfTopkPlan out_numel out 0 out_n)
+          (field-put! RcfTopkPlan tail_off out 0 tail)
+          (field-put! RcfTopkPlan alloc_numel out 0 (+ tail scrf))
+          (field-put! RcfTopkPlan chunk32 out 0 ch32)
+          (field-put! RcfTopkPlan m32 out 0 m32)
+          (field-put! RcfTopkPlan lg32 out 0 lg32)
+          (return 1))))))
+
+;; RecSys slot validation, distinctness, and TBE_FWD / TBE_BWD_ADAGRAD planning helpers.
+(def xa-rcf-rs-helpers-src ()
+  '(
+    ;; Cold error writer for inline slot validation checks; returns -2.
+    (def- rcf_slot_fail ((out (slice u8 mut)) (idx i64) (dt i64) (need i64)) -> i64
+      (field-put! RcfRsPlan v0 out 0 idx)
+      (field-put! RcfRsPlan v1 out 0 dt)
+      (field-put! RcfRsPlan v2 out 0 need)
+      (return -2))
+
+    ;; Validates RcfSlot[idx] as CUDA slot of dtype dt (0=f32, 2=i32, 4=i64) with >= need elements; writes (idx, dt, need) on failure.
+    (def- rcf_slot_ok ((slots (slice u8)) (idx i64) (dt i64) (need i64) (out (slice u8 mut))) -> i64
+      (let* ((off i64 (* idx 40))
+             (fl i64 (field-get RcfSlot flags slots off))
+             (sdt i64 (field-get RcfSlot dtype slots off))
+             (num i64 (field-get RcfSlot numel slots off))
+             (ptr i64 (field-get RcfSlot dev_ptr slots off))
+             (nb i64 (field-get RcfSlot nbytes slots off))
+             (sh i64 (if (= dt 4) 3 2)))
+        (if (and (= (bit-and fl 3) 3)
+                 (and (= sdt dt)
+                      (and (>= need 0)
+                           (and (>= num need)
+                                (or (= need 0)
+                                    (and (!= ptr 0) (u<= need (shr nb sh))))))))
+          (return 1))
+        (call-leaf rcf_slot_fail out idx dt need)
+        (return 0)))
+
+    ;; Returns 1 iff slots[0..n) have pairwise distinct slot_ptr and dev_ptr.
+    (def- rcf_distinct ((slots (slice u8)) (n i64)) -> i64
+      (let ((io i64 0) (lim i64 (* n 40)))
+        (while (< io lim)
+          (let ((si i64 (field-get RcfSlot slot_ptr slots io))
+                (pi i64 (field-get RcfSlot dev_ptr slots io))
+                (jo i64 0))
+            (while (< jo io)
+              (if (or (= si (field-get RcfSlot slot_ptr slots jo))
+                      (= pi (field-get RcfSlot dev_ptr slots jo)))
+                (return 0))
+              (set! jo (+ jo 40))))
+          (set! io (+ io 40)))
+        (return 1)))
+
+    ;; Shared TBE operand check (slots 0..4: tables, row_offs, indices, offsets, out/dout), zero-call hot path.
+    ;; Writes out ONLY on error (-2/-3/-5); returns total_rows (>= 1) on success without touching out (alias-safe).
+    (def- rcf_tbe_check ((slots (slice u8)) (nb i64) (nt i64) (nd i64) (d_max i64)
+                          (out_f i64) (out_f_off i64) (out (slice u8 mut))) -> i64
+      (if (or (<= nb 0) (or (> nb 2147483647) (or (<= nt 0) (or (> nt 65535)
+              (or (<= nd 0) (or (> nd d_max) (or (<= out_f 0) (or (< out_f_off 0)
+                  (or (> out_f_off out_f) (< (- out_f out_f_off) nt))))))))))
+        (progn (field-put! RcfRsPlan v0 out 0 d_max) (return -5)))
+      (let* ((tnum i64 (field-get RcfSlot numel slots 0))
+             (p0 i64 (field-get RcfSlot dev_ptr slots 0))
+             (nb0 i64 (field-get RcfSlot nbytes slots 0)))
+        (if (or (!= (bit-and (field-get RcfSlot flags slots 0) 3) 3)
+                (or (!= (field-get RcfSlot dtype slots 0) 0)
+                    (or (< tnum nd) (or (= p0 0) (u> nd (shr nb0 2))))))
+          (return (call-leaf rcf_slot_fail out 0 0 nd)))
+        (if (or (!= (bit-and (field-get RcfSlot flags slots 40) 3) 3)
+                (or (!= (field-get RcfSlot dtype slots 40) 4)
+                    (or (< (field-get RcfSlot numel slots 40) nt)
+                        (or (= (field-get RcfSlot dev_ptr slots 40) 0)
+                            (u> nt (shr (field-get RcfSlot nbytes slots 40) 3))))))
+          (return (call-leaf rcf_slot_fail out 1 4 nt)))
+        (let* ((inum i64 (field-get RcfSlot numel slots 80))
+               (p2 i64 (field-get RcfSlot dev_ptr slots 80))
+               (nb2 i64 (field-get RcfSlot nbytes slots 80))
+               (bags1 i64 (+ (* nb nt) 1))
+               (n4 i64 (if (and (<= nb 2097151) (and (<= out_f 2097151) (<= nd 1024)))
+                         (* (* nb out_f) nd) (call-leaf rcf_mul3 nb out_f nd))))
+          (if (or (!= (bit-and (field-get RcfSlot flags slots 80) 3) 3)
+                  (or (!= (field-get RcfSlot dtype slots 80) 2) (< inum 0)))
+            (return (call-leaf rcf_slot_fail out 2 2 0)))
+          (if (or (!= (bit-and (field-get RcfSlot flags slots 120) 3) 3)
+                  (or (!= (field-get RcfSlot dtype slots 120) 2)
+                      (or (< (field-get RcfSlot numel slots 120) bags1)
+                          (or (= (field-get RcfSlot dev_ptr slots 120) 0)
+                              (u> bags1 (shr (field-get RcfSlot nbytes slots 120) 2))))))
+            (return (call-leaf rcf_slot_fail out 3 2 bags1)))
+          (if (or (!= (bit-and (field-get RcfSlot flags slots 160) 3) 3)
+                  (or (!= (field-get RcfSlot dtype slots 160) 0)
+                      (or (< n4 0)
+                          (or (< (field-get RcfSlot numel slots 160) n4)
+                              (or (= (field-get RcfSlot dev_ptr slots 160) 0)
+                                  (u> n4 (shr (field-get RcfSlot nbytes slots 160) 2)))))))
+            (return (call-leaf rcf_slot_fail out 4 0 n4)))
+          (let ((rows i64 (if (= (bit-and nd (- nd 1)) 0) (shr tnum (ctz nd)) (udiv tnum nd))))
+            (if (!= (- tnum (* rows nd)) 0)
+              (progn (field-put! RcfRsPlan v0 out 0 1) (return -3)))
+            (if (> inum 2147483647)
+              (progn (field-put! RcfRsPlan v0 out 0 2) (return -3)))
+            (if (u> tnum (shr nb0 2))
+              (return (call-leaf rcf_slot_fail out 0 0 tnum)))
+            (if (and (> inum 0) (or (= p2 0) (u> inum (shr nb2 2))))
+              (return (call-leaf rcf_slot_fail out 2 2 inum)))
+            (return rows)))))))
+
+;; RecSys TBE_FWD and TBE_BWD_ADAGRAD planner helper.
+(def xa-rcf-rs-tbe-src ()
+  '(
+    ;; Validates TBE_BWD_ADAGRAD scratch slots 5..11 inline (zero nested helper calls on hot path).
+    (def- rcf_tbe_bwd_slots ((slots (slice u8)) (rows i64) (htc i64) (mact i64) (inum i64)
+                              (mact_d i64) (out (slice u8 mut))) -> i64
+      (if (or (!= (bit-and (field-get RcfSlot flags slots 200) 3) 3)
+              (or (!= (field-get RcfSlot dtype slots 200) 0)
+                  (or (< (field-get RcfSlot numel slots 200) rows)
+                      (or (= (field-get RcfSlot dev_ptr slots 200) 0)
+                          (u> rows (shr (field-get RcfSlot nbytes slots 200) 2))))))
+        (return (call-leaf rcf_slot_fail out 5 0 rows)))
+      (if (or (!= (bit-and (field-get RcfSlot flags slots 240) 3) 3)
+              (or (!= (field-get RcfSlot dtype slots 240) 2)
+                  (or (< (field-get RcfSlot numel slots 240) htc)
+                      (or (= (field-get RcfSlot dev_ptr slots 240) 0)
+                          (u> htc (shr (field-get RcfSlot nbytes slots 240) 2))))))
+        (return (call-leaf rcf_slot_fail out 6 2 htc)))
+      (if (or (!= (bit-and (field-get RcfSlot flags slots 280) 3) 3)
+              (or (!= (field-get RcfSlot dtype slots 280) 2)
+                  (or (< (field-get RcfSlot numel slots 280) htc)
+                      (or (= (field-get RcfSlot dev_ptr slots 280) 0)
+                          (u> htc (shr (field-get RcfSlot nbytes slots 280) 2))))))
+        (return (call-leaf rcf_slot_fail out 7 2 htc)))
+      (if (or (!= (bit-and (field-get RcfSlot flags slots 320) 3) 3)
+              (or (!= (field-get RcfSlot dtype slots 320) 2)
+                  (or (< (field-get RcfSlot numel slots 320) mact)
+                      (or (= (field-get RcfSlot dev_ptr slots 320) 0)
+                          (u> mact (shr (field-get RcfSlot nbytes slots 320) 2))))))
+        (return (call-leaf rcf_slot_fail out 8 2 mact)))
+      (if (or (!= (bit-and (field-get RcfSlot flags slots 360) 3) 3)
+              (or (!= (field-get RcfSlot dtype slots 360) 2)
+                  (or (< (field-get RcfSlot numel slots 360) 1)
+                      (or (= (field-get RcfSlot dev_ptr slots 360) 0)
+                          (u> 1 (shr (field-get RcfSlot nbytes slots 360) 2))))))
+        (return (call-leaf rcf_slot_fail out 9 2 1)))
+      (if (or (!= (bit-and (field-get RcfSlot flags slots 400) 3) 3)
+              (or (!= (field-get RcfSlot dtype slots 400) 2)
+                  (or (< (field-get RcfSlot numel slots 400) inum)
+                      (and (> inum 0)
+                           (or (= (field-get RcfSlot dev_ptr slots 400) 0)
+                               (u> inum (shr (field-get RcfSlot nbytes slots 400) 2)))))))
+        (return (call-leaf rcf_slot_fail out 10 2 inum)))
+      (if (or (!= (bit-and (field-get RcfSlot flags slots 440) 3) 3)
+              (or (!= (field-get RcfSlot dtype slots 440) 0)
+                  (or (< (field-get RcfSlot numel slots 440) mact_d)
+                      (or (= (field-get RcfSlot dev_ptr slots 440) 0)
+                          (u> mact_d (shr (field-get RcfSlot nbytes slots 440) 2))))))
+        (return (call-leaf rcf_slot_fail out 11 0 mact_d)))
+      (return 0))
+
+    ;; Plans TBE_FWD (op=0, flags=1 for check-only compat with custom d_max=d5) and TBE_BWD_ADAGRAD (op=1).
+    ;; Reads all req fields before any out write so overlapping req/slots/out buffers stay safe.
+    (def- rcf_rs_plan_tbe ((op i64) (req (slice u8)) (slots (slice u8)) (out (slice u8 mut))) -> i64
+      (let* ((fl i64 (field-get RcfRsReq flags req 0))
+             (nb i64 (field-get RcfRsReq d0 req 0)) (nt i64 (field-get RcfRsReq d1 req 0))
+             (nd i64 (field-get RcfRsReq d2 req 0)) (outf i64 (field-get RcfRsReq d3 req 0))
+             (offf i64 (field-get RcfRsReq d4 req 0)) (d5 i64 (field-get RcfRsReq d5 req 0)))
+        (if (= op 0)
+          (progn
+            (if (< (len slots) 200) (return -1))
+            (let* ((dmax i64 (if (!= fl 0) d5 1024))
+                   (rows i64 (call-leaf rcf_tbe_check slots nb nt nd dmax outf offf out)))
+              (if (< rows 0) (return rows))
+              (let ((inum i64 (field-get RcfSlot numel slots 80)))
+                (if (!= fl 0)
+                  (progn
+                    (field-put! RcfRsPlan v0 out 0 rows)
+                    (field-put! RcfRsPlan v1 out 0 inum)
+                    (return 0)))
+                (let ((p0 i64 (field-get RcfSlot dev_ptr slots 0))
+                      (p4 i64 (field-get RcfSlot dev_ptr slots 160)))
+                  (if (or (= (field-get RcfSlot slot_ptr slots 0) (field-get RcfSlot slot_ptr slots 160))
+                          (= p0 p4))
+                    (progn (field-put! RcfRsPlan v0 out 0 3) (return -3)))
+                  (let ((p1 i64 (field-get RcfSlot dev_ptr slots 40))
+                        (p2 i64 (field-get RcfSlot dev_ptr slots 80))
+                        (p3 i64 (field-get RcfSlot dev_ptr slots 120)))
+                    (if (or (!= (bit-and (bit-or (bit-or p0 p2) (bit-or p3 p4)) 3) 0) (!= (bit-and p1 7) 0))
+                      (progn (field-put! RcfRsPlan v0 out 0 4) (return -3)))
+                    (let ((vec i64 (if (and (= nd 64) (and (>= nb 8) (= (bit-and (bit-or p0 p4) 15) 0))) 1 0)))
+                      (field-put! RcfRsPlan v0 out 0 rows)
+                      (field-put! RcfRsPlan v1 out 0 inum)
+                      (field-put! RcfRsPlan v2 out 0 vec)
+                      (field-put! RcfRsPlan v3 out 0 (if (!= vec 0) (shr (+ nb 7) 3) nb))
+                      (field-put! RcfRsPlan v4 out 0 nt)
+                      (field-put! RcfRsPlan v5 out 0 (if (!= vec 0) 128 nd))
+                      (return 0))))))))
+        (if (< (len slots) 480) (return -1))
+        (let* ((mact i64 (field-get RcfRsReq d6 req 0))
+               (rows i64 (call-leaf rcf_tbe_check slots nb nt nd 256 outf offf out)))
+          (if (< rows 0) (return rows))
+          (let* ((inum i64 (field-get RcfSlot numel slots 80))
+                 (htc i64 d5)
+                 (bags i64 (* nb nt)))
+            (if (and (!= fl 0) (>= bags 2147483647))
+              (progn (field-put! RcfRsPlan v0 out 0 5) (return -3)))
+            (if (> rows 2147483647)
+              (progn (field-put! RcfRsPlan v0 out 0 6) (return -3)))
+            (let ((uniq i64 (if (< inum rows) inum rows)))
+              (if (or (< htc 2) (or (> htc 2147483647) (or (!= (bit-and htc (- htc 1)) 0)
+                      (or (<= htc uniq) (or (<= mact 0) (or (> mact 2147483647) (< mact uniq)))))))
+                (progn (field-put! RcfRsPlan v0 out 0 uniq) (return -4))))
+            (if (< (call-leaf rcf_tbe_bwd_slots slots rows htc mact inum (* mact nd) out) 0)
+              (return -2))
+            ;; Post-float checks return -103 so C runs verbatim parent float predicates between pre/post checks.
+            (if (= (call-leaf rcf_distinct slots 12) 0)
+              (progn (field-put! RcfRsPlan v0 out 0 8) (return -103)))
+            (let* ((p0 i64 (field-get RcfSlot dev_ptr slots 0))
+                   (p1 i64 (field-get RcfSlot dev_ptr slots 40))
+                   (p11 i64 (field-get RcfSlot dev_ptr slots 440))
+                   (or4 i64 (bit-or (bit-or p0 (field-get RcfSlot dev_ptr slots 80))
+                            (bit-or (bit-or (field-get RcfSlot dev_ptr slots 120) (field-get RcfSlot dev_ptr slots 160))
+                            (bit-or (bit-or (field-get RcfSlot dev_ptr slots 200) (field-get RcfSlot dev_ptr slots 240))
+                            (bit-or (bit-or (field-get RcfSlot dev_ptr slots 280) (field-get RcfSlot dev_ptr slots 320))
+                            (bit-or (bit-or (field-get RcfSlot dev_ptr slots 360) (field-get RcfSlot dev_ptr slots 400)) p11)))))))
+              (if (or (!= (bit-and or4 3) 0) (!= (bit-and p1 7) 0))
+                (progn (field-put! RcfRsPlan v0 out 0 9) (return -103)))
+              (let* ((vz i64 (if (and (= nd 64) (and (>= mact 8) (= (bit-and p11 15) 0))) 1 0))
+                     (va i64 (if (and (!= vz 0) (= (bit-and p0 15) 0)) 1 0))
+                     (vg i64 (shr (+ mact 7) 3))
+                     (bg0 i64 (+ (shr (- bags 1) 7) 1))
+                     (bg i64 (if (> bg0 2147483647) 2147483647 bg0))
+                     (np2 i64 (if (<= nd 32) 32 (shl 1 (- 64 (clz (- nd 1)))))))
+                (field-put! RcfRsPlan v0 out 0 rows)
+                (field-put! RcfRsPlan v1 out 0 inum)
+                (field-put! RcfRsPlan v2 out 0 (- htc 1))
+                (field-put! RcfRsPlan v3 out 0 bg)
+                (field-put! RcfRsPlan v4 out 0 (+ (shr (- htc 1) 8) 1))
+                (field-put! RcfRsPlan v5 out 0 vz)
+                (field-put! RcfRsPlan v6 out 0 va)
+                (field-put! RcfRsPlan v7 out 0 vg)
+                (field-put! RcfRsPlan v8 out 0 np2)
+                (field-put! RcfRsPlan v9 out 0 (if (!= va 0) 128 np2))
+                (field-put! RcfRsPlan v10 out 0 (if (!= vz 0) vg mact))
+                (field-put! RcfRsPlan v11 out 0 (if (!= vz 0) 128 nd))
+                (return 0)))))))))
+
+;; RecSys DLRM interact, MLP bias/ReLU, BCE/Hinge losses, Adam, copy-slice, and GEMM/BMM alias planners.
+(def xa-rcf-rs-ops-src ()
+  '(
+    ;; Plans ops 2..7: DLRM_INTERACT_FWD/BWD, BIAS_RELU_FWD, RELU_BIAS_BWD, BCE_FWD_BWD, HINGE_FWD_BWD.
+    (def- rcf_rs_plan_mid ((op i64) (req (slice u8)) (slots (slice u8)) (out (slice u8 mut))) -> i64
+      (let ((fl i64 (field-get RcfRsReq flags req 0))
+            (d0 i64 (field-get RcfRsReq d0 req 0)) (d1 i64 (field-get RcfRsReq d1 req 0))
+            (d2 i64 (field-get RcfRsReq d2 req 0)) (d3 i64 (field-get RcfRsReq d3 req 0)))
+        (if (= op 2) ;; DLRM_INTERACT_FWD: d0=B d1=F d2=D d3=P
+          (progn
+            (if (< (len slots) 160) (return -1))
+            (if (or (<= d0 0) (or (<= d1 0) (or (<= d2 0) (or (< d3 0)
+                    (= (field-get RcfSlot slot_ptr slots 120) (field-get RcfSlot slot_ptr slots 0))))))
+              (progn (field-put! RcfRsPlan v0 out 0 10) (return -3)))
+            (let ((dp i64 (if (= (call-leaf rcf_add_i64_ok d2 d3) 0) -1 (+ d2 d3))))
+              (if (or (= (call-leaf rcf_slot_ok slots 0 0 (call-leaf rcf_mul3 d0 d1 d2) out) 0)
+                      (or (= (call-leaf rcf_slot_ok slots 1 2 d3 out) 0)
+                          (or (= (call-leaf rcf_slot_ok slots 2 2 d3 out) 0)
+                              (= (call-leaf rcf_slot_ok slots 3 0 (call-leaf rcf_mul3 d0 dp 1) out) 0))))
+                (return -2)))
+            (return 0)))
+        (if (= op 3) ;; DLRM_INTERACT_BWD: d0=B d1=F d2=D d3=P
+          (progn
+            (if (< (len slots) 120) (return -1))
+            (if (or (<= d0 0) (or (<= d1 0) (or (> d1 65535) (or (<= d2 0) (or (> d2 1024)
+                    (or (< d3 (shr (* d1 (- d1 1)) 1))
+                        (or (= (field-get RcfSlot slot_ptr slots 80) (field-get RcfSlot slot_ptr slots 0))
+                            (= (field-get RcfSlot slot_ptr slots 80) (field-get RcfSlot slot_ptr slots 40)))))))))
+              (progn (field-put! RcfRsPlan v0 out 0 11) (return -3)))
+            (let ((bfd i64 (call-leaf rcf_mul3 d0 d1 d2))
+                  (dp i64 (if (= (call-leaf rcf_add_i64_ok d2 d3) 0) -1 (+ d2 d3))))
+              (if (or (= (call-leaf rcf_slot_ok slots 0 0 bfd out) 0)
+                      (or (= (call-leaf rcf_slot_ok slots 1 0 (call-leaf rcf_mul3 d0 dp 1) out) 0)
+                          (= (call-leaf rcf_slot_ok slots 2 0 bfd out) 0)))
+                (return -2)))
+            (return 0)))
+        (if (= op 4) ;; BIAS_RELU_FWD: d0=B d1=C
+          (progn
+            (if (< (len slots) 120) (return -1))
+            (if (or (<= d0 0) (or (<= d1 0)
+                    (and (> d0 1) (= (field-get RcfSlot slot_ptr slots 80) (field-get RcfSlot slot_ptr slots 40)))))
+              (progn (field-put! RcfRsPlan v0 out 0 12) (return -3)))
+            (let ((bc i64 (call-leaf rcf_mul3 d0 d1 1)))
+              (if (or (= (call-leaf rcf_slot_ok slots 0 0 bc out) 0)
+                      (or (= (call-leaf rcf_slot_ok slots 1 0 d1 out) 0)
+                          (= (call-leaf rcf_slot_ok slots 2 0 bc out) 0)))
+                (return -2))
+              (field-put! RcfRsPlan v0 out 0 (call-leaf rcf_grid_1d bc 256 0))
+              (return 0))))
+        (if (= op 5) ;; RELU_BIAS_BWD: fl=det d0=B d1=C d2=do_relu
+          (progn
+            (if (< (len slots) 160) (return -1))
+            (let ((s3 i64 (field-get RcfSlot slot_ptr slots 120)))
+              (if (or (<= d0 0) (or (<= d1 0)
+                      (or (= s3 (field-get RcfSlot slot_ptr slots 40))
+                          (or (= s3 (field-get RcfSlot slot_ptr slots 80))
+                              (and (!= d2 0) (= s3 (field-get RcfSlot slot_ptr slots 0)))))))
+                (progn (field-put! RcfRsPlan v0 out 0 13) (return -3))))
+            (let ((bc i64 (call-leaf rcf_mul3 d0 d1 1)))
+              (if (or (= (call-leaf rcf_slot_ok slots 0 0 (if (!= d2 0) bc 0) out) 0)
+                      (or (= (call-leaf rcf_slot_ok slots 1 0 bc out) 0)
+                          (or (= (call-leaf rcf_slot_ok slots 2 0 bc out) 0)
+                              (= (call-leaf rcf_slot_ok slots 3 0 d1 out) 0))))
+                (return -2)))
+            (let ((gx i64 (call-leaf rcf_grid_1d d1 32 0)) (gy i64 1) (at i64 0))
+              (if (and (> d0 64) (= fl 0))
+                (progn
+                  (set! gy (call-leaf rcf_grid_1d d0 64 0))
+                  (if (> gy 16) (set! gy 16))
+                  (if (> gy 1) (set! at 1))))
+              (field-put! RcfRsPlan v0 out 0 gx)
+              (field-put! RcfRsPlan v1 out 0 gy)
+              (field-put! RcfRsPlan v2 out 0 at)
+              (return 0))))
+        (if (= op 6) ;; BCE_FWD_BWD: d0=B (pre-float B<=0 -> -3; post-float alias -> -103, slots -> -102)
+          (progn
+            (if (< (len slots) 160) (return -1))
+            (if (<= d0 0) (progn (field-put! RcfRsPlan v0 out 0 14) (return -3)))
+            (let ((s3 i64 (field-get RcfSlot slot_ptr slots 120)))
+              (if (or (= s3 (field-get RcfSlot slot_ptr slots 0))
+                      (or (= s3 (field-get RcfSlot slot_ptr slots 40))
+                          (= s3 (field-get RcfSlot slot_ptr slots 80))))
+                (progn (field-put! RcfRsPlan v0 out 0 14) (return -103))))
+            (if (or (= (call-leaf rcf_slot_ok slots 0 0 d0 out) 0)
+                    (or (= (call-leaf rcf_slot_ok slots 1 0 d0 out) 0)
+                        (or (= (call-leaf rcf_slot_ok slots 2 0 d0 out) 0)
+                            (= (call-leaf rcf_slot_ok slots 3 0 1 out) 0))))
+              (return -102))
+            (field-put! RcfRsPlan v0 out 0 (call-leaf rcf_loss_block d0))
+            (return 0)))
+        (if (< (len slots) 200) (return -1)) ;; op 7: HINGE_FWD_BWD: d0=B
+        (if (<= d0 0) (progn (field-put! RcfRsPlan v0 out 0 15) (return -3)))
+        (let ((s0 i64 (field-get RcfSlot slot_ptr slots 0))
+              (s1 i64 (field-get RcfSlot slot_ptr slots 40))
+              (s3 i64 (field-get RcfSlot slot_ptr slots 120))
+              (s4 i64 (field-get RcfSlot slot_ptr slots 160)))
+          (if (or (= s4 s0) (or (= s4 s1) (or (= s4 s3) (or (= s3 s0) (= s3 s1)))))
+            (progn (field-put! RcfRsPlan v0 out 0 15) (return -3))))
+        (if (or (= (call-leaf rcf_slot_ok slots 0 0 d0 out) 0)
+                (or (= (call-leaf rcf_slot_ok slots 1 0 d0 out) 0)
+                    (or (= (call-leaf rcf_slot_ok slots 2 2 d0 out) 0)
+                        (or (= (call-leaf rcf_slot_ok slots 3 0 d0 out) 0)
+                            (= (call-leaf rcf_slot_ok slots 4 0 1 out) 0)))))
+          (return -2))
+        (field-put! RcfRsPlan v0 out 0 (call-leaf rcf_loss_block d0))
+        (return 0)))))
+
+;; RecSys Adam, copy-slice, GEMM/BMM alias planners, and unified RecSys planner leaf.
+(def xa-rcf-rs-tail-src ()
+  '(
+    ;; Plans ops 8..12: ADAM_ADVANCE, ADAM_STEP, COPY_SLICE, COPY_2D_SLICE, GEMM/BMM alias.
+    (def- rcf_rs_plan_tail ((op i64) (req (slice u8)) (slots (slice u8)) (out (slice u8 mut))) -> i64
+      (let ((fl i64 (field-get RcfRsReq flags req 0))
+            (d0 i64 (field-get RcfRsReq d0 req 0)) (d1 i64 (field-get RcfRsReq d1 req 0))
+            (d2 i64 (field-get RcfRsReq d2 req 0)) (d3 i64 (field-get RcfRsReq d3 req 0))
+            (d4 i64 (field-get RcfRsReq d4 req 0)) (d5 i64 (field-get RcfRsReq d5 req 0))
+            (d6 i64 (field-get RcfRsReq d6 req 0)))
+        (if (= op 8) ;; ADAM_ADVANCE: pre-float step_buf check (float check runs in C after slot check)
+          (progn
+            (if (< (len slots) 40) (return -1))
+            (if (= (call-leaf rcf_slot_ok slots 0 0 4 out) 0) (return -2))
+            (return 0)))
+        (if (= op 9) ;; ADAM_STEP: pre-float slots 0..4 (-2); post-float numel/distinct (-103) & grid
+          (progn
+            (if (< (len slots) 200) (return -1))
+            (let ((pn i64 (field-get RcfSlot numel slots 0)))
+              (if (= (call-leaf rcf_slot_ok slots 0 0 pn out) 0) (return -2))
+              (if (or (= (call-leaf rcf_slot_ok slots 1 0 pn out) 0)
+                      (or (= (call-leaf rcf_slot_ok slots 2 0 pn out) 0)
+                          (or (= (call-leaf rcf_slot_ok slots 3 0 pn out) 0)
+                              (= (call-leaf rcf_slot_ok slots 4 0 4 out) 0)))) (return -2))
+              (if (or (!= (field-get RcfSlot numel slots 40) pn)
+                      (or (!= (field-get RcfSlot numel slots 80) pn)
+                          (!= (field-get RcfSlot numel slots 120) pn)))
+                (progn (field-put! RcfRsPlan v0 out 0 18) (return -103)))
+              (if (= (call-leaf rcf_distinct slots 5) 0)
+                (progn (field-put! RcfRsPlan v0 out 0 19) (return -103)))
+              (if (= pn 0) (return 1))
+              (field-put! RcfRsPlan v0 out 0 (call-leaf rcf_grid_1d pn 256 1))
+              (return 0))))
+        (if (= op 10) ;; COPY_SLICE: fl=to_3d d0=B d1=F d2=D d3=fidx
+          (progn
+            (if (< (len slots) 80) (return -1))
+            (let ((s0 i64 (field-get RcfSlot slot_ptr slots 0))
+                  (s1 i64 (field-get RcfSlot slot_ptr slots 40)))
+              (if (or (<= d0 0) (or (<= d1 0) (or (<= d2 0) (or (< d3 0) (or (>= d3 d1)
+                      (and (> d1 1) (= s0 s1)))))))
+                (progn (field-put! RcfRsPlan v0 out 0 20) (return -3)))
+              (let ((n2 i64 (call-leaf rcf_mul3 d0 d2 1))
+                    (n3 i64 (call-leaf rcf_mul3 d0 d1 d2)))
+                (if (or (= (call-leaf rcf_slot_ok slots 0 0 (if (!= fl 0) n2 n3) out) 0)
+                        (= (call-leaf rcf_slot_ok slots 1 0 (if (!= fl 0) n3 n2) out) 0))
+                  (return -2))
+                (if (or (= s0 s1) (= (field-get RcfSlot dev_ptr slots 0) (field-get RcfSlot dev_ptr slots 40)))
+                  (progn (field-put! RcfRsPlan v0 out 0 21) (return -3)))
+                (field-put! RcfRsPlan v0 out 0 (call-leaf rcf_grid_1d n2 256 0))
+                (return 0)))))
+        (if (= op 11) ;; COPY_2D_SLICE: fl=scaled d0=B d1=ss d2=so d3=ds d4=doff d5=w (scale checked in C between pre/post)
+          (progn
+            (if (< (len slots) 80) (return -1))
+            (if (or (<= d0 0) (or (> d0 2147483647) (or (<= d5 0) (or (> d5 2147483647)
+                    (or (< d1 0) (or (< d2 0) (or (< d3 0) (< d4 0))))))))
+              (progn (field-put! RcfRsPlan v0 out 0 22) (return -3)))
+            (let* ((f0 i64 (bit-and (field-get RcfSlot flags slots 0) 1))
+                   (f1 i64 (bit-and (field-get RcfSlot flags slots 40) 1))
+                   (same i64 (if (and (!= f0 0) (and (!= f1 0)
+                                      (or (= (field-get RcfSlot slot_ptr slots 0) (field-get RcfSlot slot_ptr slots 40))
+                                          (= (field-get RcfSlot dev_ptr slots 0) (field-get RcfSlot dev_ptr slots 40))))) 1 0)))
+              ;; Unscaled dst overlap (d3 < d5) is permitted only when ss == ds so overlapping writers read identical source values.
+              (if (or (> d2 2147483647) (or (> d4 2147483647)
+                      (or (> (+ d2 d5) 2147483647) (or (> (+ d4 d5) 2147483647)
+                          (or (and (= fl 0) (and (> d0 1) (and (< d3 d5) (!= d1 d3))))
+                              (or (and (= fl 0) (!= same 0))
+                                  (and (!= fl 0) (or (and (> d0 1) (< d3 d5))
+                                                     (and (!= same 0) (or (!= d1 d3) (!= d2 d4)))))))))))
+                (progn (field-put! RcfRsPlan v0 out 0 22) (return -103))))
+            (let* ((sn0 i64 (call-leaf rcf_mul3 (- d0 1) d1 1))
+                   (dn0 i64 (call-leaf rcf_mul3 (- d0 1) d3 1))
+                   (sow i64 (+ d2 d5)) (dow i64 (+ d4 d5))
+                   (sn i64 (if (or (< sn0 0) (= (call-leaf rcf_add_i64_ok sn0 sow) 0)) -1 (+ sn0 sow)))
+                   (dn i64 (if (or (< dn0 0) (= (call-leaf rcf_add_i64_ok dn0 dow) 0)) -1 (+ dn0 dow))))
+              (if (or (= (call-leaf rcf_slot_ok slots 0 0 sn out) 0)
+                      (= (call-leaf rcf_slot_ok slots 1 0 dn out) 0))
+                (return -102))
+              (field-put! RcfRsPlan v0 out 0 (call-leaf rcf_grid_1d (* d0 d5) 256 0))
+              (return 0))))
+        (if (= op 12) ;; GEMM_INTO / BMM_INTO alias check: d0=B d1=M d2=N d3=K, slots={sa,sb,sc}
+          (progn
+            (if (< (len slots) 120) (return -1))
+            (let ((fa i64 (bit-and (field-get RcfSlot flags slots 0) 1))
+                  (fb i64 (bit-and (field-get RcfSlot flags slots 40) 1))
+                  (fc i64 (bit-and (field-get RcfSlot flags slots 80) 1)))
+              (if (and (!= fc 0) (and (> d0 0) (and (> d1 0) (and (> d2 0) (> d3 0)))))
+                (let ((sc i64 (field-get RcfSlot slot_ptr slots 80))
+                      (pc i64 (field-get RcfSlot dev_ptr slots 80)))
+                  (if (or (and (!= fa 0) (or (= sc (field-get RcfSlot slot_ptr slots 0))
+                                             (= pc (field-get RcfSlot dev_ptr slots 0))))
+                          (and (!= fb 0) (or (= sc (field-get RcfSlot slot_ptr slots 40))
+                                             (= pc (field-get RcfSlot dev_ptr slots 40)))))
+                    (return -3))))
+              (return 0))))
+        (return -1)))
+
+    ;; Unified RecSys op validation & launch planner (ops 0..12).
+    ;; Returns >=0 ok (1=ADAM_STEP zero-numel no-op), -1..-5 pre-float err, -102/-103 post-float err.
+    (def rcf_as_recsys_plan ((req (slice u8)) (slots (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len req) 88) (< (len out) 96)) (return -1))
+      (let ((op i64 (field-get RcfRsReq op req 0)))
+        (if (or (= op 0) (= op 1)) (return (call-leaf rcf_rs_plan_tbe op req slots out)))
+        (if (and (>= op 2) (<= op 7)) (return (call-leaf rcf_rs_plan_mid op req slots out)))
+        (if (and (>= op 8) (<= op 12)) (return (call-leaf rcf_rs_plan_tail op req slots out)))
+        (return -1)))))
+
+;; RecSys / CUDA-Graph RPC verb classifier and token-arity checker.
+(def xa-rcf-verb-src ()
+  '(
+    ;; Compares 4 bytes of v starting at off against packed little-endian u32 w.
+    (def- rcf_eq4 ((v (slice u8)) (off i64) (w i64)) -> i64
+      (let ((b0 i64 (at v off)) (b1 i64 (at v (+ off 1)))
+            (b2 i64 (at v (+ off 2))) (b3 i64 (at v (+ off 3))))
+        (return (if (= (bit-or b0 (bit-or (shl b1 8) (bit-or (shl b2 16) (shl b3 24)))) w) 1 0))))
+
+    ;; Validates ntoks in [lo, hi]; returns id on match else (- -1000 id).
+    (def- rcf_verb_arity ((id i64) (ntoks i64) (lo i64) (hi i64)) -> i64
+      (return (if (and (>= ntoks lo) (<= ntoks hi)) id (- -1000 id))))
+
+    ;; Matches lengths 7..11 verbs (TBE_FWD, BMM_INTO, ADAM_STEP, COPY_INTO, GEMM_INTO, CGRAPH_END, CGRAPH_RUN, CGRAPH_FREE, BCE_FWD_BWD).
+    (def- rcf_verb_short ((v (slice u8)) (n i64) (ntoks i64)) -> i64
+      (if (= n 7) ;; TBE_FWD
+        (if (and (= (call-leaf rcf_eq4 v 0 1598374484) 1)
+                 (and (= (at v 4) 70) (and (= (at v 5) 87) (= (at v 6) 68))))
+          (return (call-leaf rcf_verb_arity 9 ntoks 14 14))
+          (return 0)))
+      (if (= n 8) ;; BMM_INTO
+        (if (and (= (call-leaf rcf_eq4 v 0 1598901570) 1) (= (call-leaf rcf_eq4 v 4 1330925129) 1))
+          (return (call-leaf rcf_verb_arity 8 ntoks 12 12))
+          (return 0)))
+      (if (= n 9)
+        (progn
+          (if (and (= (call-leaf rcf_eq4 v 0 1296122945) 1) ;; ADAM_STEP
+                   (and (= (call-leaf rcf_eq4 v 4 1163154271) 1) (= (at v 8) 80)))
+            (return (call-leaf rcf_verb_arity 18 ntoks 14 14)))
+          (if (and (= (call-leaf rcf_eq4 v 0 1498435395) 1) ;; COPY_INTO
+                   (and (= (call-leaf rcf_eq4 v 4 1414416735) 1) (= (at v 8) 79)))
+            (return (call-leaf rcf_verb_arity 6 ntoks 5 5)))
+          (if (and (= (call-leaf rcf_eq4 v 0 1296909639) 1) ;; GEMM_INTO
+                   (and (= (call-leaf rcf_eq4 v 4 1414416735) 1) (= (at v 8) 79)))
+            (return (call-leaf rcf_verb_arity 7 ntoks 11 11)))
+          (return 0)))
+      (if (= n 10)
+        (progn
+          (if (and (= (call-leaf rcf_eq4 v 0 1095911235) 1) ;; CGRAPH_END
+                   (and (= (call-leaf rcf_eq4 v 4 1163872336) 1)
+                        (and (= (at v 8) 78) (= (at v 9) 68))))
+            (return (call-leaf rcf_verb_arity 2 ntoks 3 3)))
+          (if (and (= (call-leaf rcf_eq4 v 0 1095911235) 1) ;; CGRAPH_RUN
+                   (and (= (call-leaf rcf_eq4 v 4 1381976144) 1)
+                        (and (= (at v 8) 85) (= (at v 9) 78))))
+            (return (call-leaf rcf_verb_arity 3 ntoks 4 6)))
+          (return 0)))
+      (if (= n 11)
+        (progn
+          (if (and (= (call-leaf rcf_eq4 v 0 1095911235) 1) ;; CGRAPH_FREE
+                   (and (= (call-leaf rcf_eq4 v 4 1180649552) 1)
+                        (and (= (at v 8) 82) (and (= (at v 9) 69) (= (at v 10) 69)))))
+            (return (call-leaf rcf_verb_arity 5 ntoks 4 4)))
+          (if (and (= (call-leaf rcf_eq4 v 0 1598374722) 1) ;; BCE_FWD_BWD
+                   (and (= (call-leaf rcf_eq4 v 4 1598314310) 1)
+                        (and (= (at v 8) 66) (and (= (at v 9) 87) (= (at v 10) 68)))))
+            (return (call-leaf rcf_verb_arity 15 ntoks 9 9)))))
+      (return 0))
+
+    ;; Matches lengths 12..17 verbs.
+    (def- rcf_verb_long ((v (slice u8)) (n i64) (ntoks i64)) -> i64
+      (if (= n 12)
+        (progn
+          (if (and (= (call-leaf rcf_eq4 v 0 1095911235) 1) ;; CGRAPH_BEGIN
+                   (and (= (call-leaf rcf_eq4 v 4 1113540688) 1) (= (call-leaf rcf_eq4 v 8 1313425221) 1)))
+            (return (call-leaf rcf_verb_arity 1 ntoks 3 4)))
+          (if (and (= (call-leaf rcf_eq4 v 0 1296122945) 1) ;; ADAM_ADVANCE
+                   (and (= (call-leaf rcf_eq4 v 4 1447313759) 1) (= (call-leaf rcf_eq4 v 8 1162038849) 1)))
+            (return (call-leaf rcf_verb_arity 17 ntoks 6 6)))
+          (return 0)))
+      (if (= n 13)
+        (progn
+          (if (and (= (call-leaf rcf_eq4 v 0 1396787522) 1) ;; BIAS_RELU_FWD
+                   (and (= (call-leaf rcf_eq4 v 4 1279611487) 1)
+                        (and (= (call-leaf rcf_eq4 v 8 1464229717) 1) (= (at v 12) 68))))
+            (return (call-leaf rcf_verb_arity 13 ntoks 9 9)))
+          (if (and (= (call-leaf rcf_eq4 v 0 1431061842) 1) ;; RELU_BIAS_BWD
+                   (and (= (call-leaf rcf_eq4 v 4 1095320159) 1)
+                        (and (= (call-leaf rcf_eq4 v 8 1463967571) 1) (= (at v 12) 68))))
+            (return (call-leaf rcf_verb_arity 14 ntoks 10 10)))
+          (if (and (= (call-leaf rcf_eq4 v 0 1196312904) 1) ;; HINGE_FWD_BWD
+                   (and (= (call-leaf rcf_eq4 v 4 1464229701) 1)
+                        (and (= (call-leaf rcf_eq4 v 8 1463967556) 1) (= (at v 12) 68))))
+            (return (call-leaf rcf_verb_arity 16 ntoks 10 10)))
+          (if (and (= (call-leaf rcf_eq4 v 0 1498435395) 1) (= (call-leaf rcf_eq4 v 4 1598304863) 1))
+            (progn
+              (if (and (= (call-leaf rcf_eq4 v 8 861884244) 1) (= (at v 12) 68)) ;; COPY_2D_TO_3D
+                (return (call-leaf rcf_verb_arity 19 ntoks 9 9)))
+              (if (and (= (call-leaf rcf_eq4 v 8 1128877139) 1) (= (at v 12) 69)) ;; COPY_2D_SLICE
+                (return (call-leaf rcf_verb_arity 21 ntoks 11 12)))
+              (return 0)))
+          (if (and (= (call-leaf rcf_eq4 v 0 1498435395) 1) ;; COPY_3D_TO_2D
+                   (and (= (call-leaf rcf_eq4 v 4 1598305119) 1)
+                        (and (= (call-leaf rcf_eq4 v 8 845107028) 1) (= (at v 12) 68))))
+            (return (call-leaf rcf_verb_arity 20 ntoks 9 9)))
+          (return 0)))
+      (if (= n 15)
+        (progn
+          (if (and (= (call-leaf rcf_eq4 v 0 1095911235) 1) ;; CGRAPH_RUN_MANY
+                   (and (= (call-leaf rcf_eq4 v 4 1381976144) 1)
+                        (and (= (call-leaf rcf_eq4 v 8 1298091605) 1)
+                             (and (= (at v 12) 65) (and (= (at v 13) 78) (= (at v 14) 89))))))
+            (return (call-leaf rcf_verb_arity 4 ntoks 4 6)))
+          (if (and (= (call-leaf rcf_eq4 v 0 1598374484) 1) ;; TBE_BWD_ADAGRAD
+                   (and (= (call-leaf rcf_eq4 v 4 1598314306) 1)
+                        (and (= (call-leaf rcf_eq4 v 8 1195459649) 1)
+                             (and (= (at v 12) 82) (and (= (at v 13) 65) (= (at v 14) 68))))))
+            (return (call-leaf rcf_verb_arity 10 ntoks 25 25)))
+          (return 0)))
+      (if (and (= n 17) (and (= (call-leaf rcf_eq4 v 0 1297239108) 1)
+                             (and (= (call-leaf rcf_eq4 v 4 1414416735) 1)
+                                  (and (= (call-leaf rcf_eq4 v 8 1128354373) 1) (= (at v 16) 68)))))
+        (progn
+          (if (= (call-leaf rcf_eq4 v 12 1464229716) 1) ;; DLRM_INTERACT_FWD
+            (return (call-leaf rcf_verb_arity 11 ntoks 11 11)))
+          (if (= (call-leaf rcf_eq4 v 12 1463967572) 1) ;; DLRM_INTERACT_BWD
+            (return (call-leaf rcf_verb_arity 12 ntoks 10 10)))))
+      (return 0))
+
+    ;; Classifies RecSys/CGraph RPC verb and checks token arity.
+    ;; Returns 1..21 on valid (verb, ntoks), -1001..-1021 on bad ntoks, 0 unknown, -1 bad slice.
+    (def rcf_as_recsys_verb ((v (slice u8)) (ntoks i64)) -> i64
+      (let ((n i64 (len v)))
+        (if (< n 0) (return -1))
+        (if (and (>= n 7) (<= n 11)) (return (call-leaf rcf_verb_short v n ntoks)))
+        (if (and (>= n 12) (<= n 17)) (return (call-leaf rcf_verb_long v n ntoks)))
+        (return 0)))))

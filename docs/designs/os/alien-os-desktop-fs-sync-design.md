@@ -1,6 +1,6 @@
 # AlienOS Desktop Shell Persistent AlienFS and Cross-Node Merkle Space Sync over AlienNet
 
-- **Status:** Shipped / Archived Historical Design Record (Approved v9, 3/3 unanimous adversarial review; implemented in `51eeefd1a` and extended by [Desktop AlienFS Interactive UI & Live Sync V2](alien-os-desktop-fs-sync-v2-design.md); see canonical live docs in [`docs/os-desktop.md`](../../os-desktop.md) and [`docs/os.md`](../../os.md)).
+- **Status:** Shipped / Archived Historical Design Record (implemented in `51eeefd1a` and extended by [Desktop AlienFS Interactive UI & Live Sync V2](alien-os-desktop-fs-sync-v2-design.md); see canonical live docs in [`docs/os-desktop.md`](../../os-desktop.md) and [`docs/os.md`](../../os.md)).
 - **Target Project:** AlienOS (`T3-Wasm` Desktop Shell + `T2`/`T3-HW` Verified Sync).
 - **Companion Specifications:** [AlienFS & Proven Access](alien-fs-proven-access-design.md), [AlienOS Desktop Shell](alien-os-desktop-shell-design.md), [AlienOS Networking & Proven Egress](alien-os-networking-design.md).
 
@@ -9,16 +9,20 @@
 ## 1. Scope, Goals, and Non-Negotiable Constraints
 
 Defines two cleanly separated layers:
-1. **Kernel-side persistent AlienFS for `T3-Wasm` Desktop Shell:** `lib/os_fs_desktop.aln`, `examples/alien_os/desktop/desktop_wasm.aln`, and browser persistence bridge `desktop_fs_bridge.mjs` reusing `examples/alien_os/web_fs_persist.mjs`.
-2. **Pure sans-I/O cross-node authenticated Merkle Space sync over AlienNet (`AOSYNC1`):** `lib/os_fs_net_sync.aln` composing `lib/os_fs_sync.aln` with `lib/os_net_*` on `T2` / `T3-HW`.
+1. **Kernel-side persistent AlienFS for `T3-Wasm` Desktop Shell:** `lib/os/fs_desktop.aln`, `examples/alien_os/desktop/desktop_wasm.aln`, and browser persistence bridge `desktop_fs_bridge.mjs` reusing `examples/alien_os/web_fs_persist.mjs`.
+2. **Pure sans-I/O cross-node authenticated Merkle Space sync over AlienNet (`AOSYNC1`):** `lib/os/fs_net_sync.aln` composing `lib/os/fs_sync.aln` with `lib/os/net_*` on `T2` / `T3-HW`.
 
-Hard constraints: zero `src/` edits, `CRYPTO_HITS = 0`, zero edits to `lib/os_ui_svc.aln` or `lib/os_ui_service.aln`, zero `os_fs_*`/`os_net_*` imports in the 6 production desktop apps, `0` Wasm imports and pinned 18-export ABI on `alien_os_desktop.wasm`, and full preservation of AlienFS/AlienNet/Desktop modularity and E2E gates.
+Hard constraints: zero `src/` edits, `CRYPTO_HITS = 0`, zero edits to `lib/os/ui_svc.aln` or `lib/os/ui_service.aln`, zero `os.fs_*`/`os.net_*` imports in the 6 production desktop apps, `0` Wasm imports and pinned 18-export ABI on `alien_os_desktop.wasm`, and full preservation of AlienFS/AlienNet/Desktop modularity and E2E gates.
 
 ---
 
 ## 2. Layered Architecture, Trust Boundaries, and Storage Threat Model
 
-Four concentric layers: (1) six pure `--caps none` production apps (`examples/alien_os/desktop/apps/`) talking strictly via `os-trap`, (2) pure kernel-side `lib/os_fs_desktop.aln` (`<= 1,000` LOC) owning `FsStore` + `SimMedia` and emitting `DesktopCatalogProjection`, (3) browser host shim (`desktop_host.mjs` holding ES-private `#hostToken` + `desktop_fs_bridge.mjs` over OPFS `AOSOPFS1` A/B / IndexedDB strict / Memory fallback), and (4) opt-in pure `lib/os_fs_net_sync.aln` (`<= 1,200` LOC, `T2`/`T3-HW` only, excluded from `T0`/`T1`/`T3-Wasm`).
+Four concentric layers:
+1. Six pure `--caps none` production apps (`examples/alien_os/desktop/apps/`) talking strictly via `os-trap`.
+2. Pure kernel-side `lib/os/fs_desktop.aln` (`<= 1,000` LOC) owning `FsStore` + `SimMedia` and emitting `DesktopCatalogProjection`.
+3. Browser host shim (`desktop_host.mjs` holding ES-private `#hostToken` + `desktop_fs_bridge.mjs` over OPFS `AOSOPFS1` A/B / IndexedDB strict / Memory fallback).
+4. Opt-in pure `lib/os/fs_net_sync.aln` (`<= 1,200` LOC, `T2`/`T3-HW` only, excluded from `T0`/`T1`/`T3-Wasm`).
 
 ### 2.1 Browser Storage Threat Model (v1 Plaintext `T3-Wasm`)
 
@@ -26,11 +30,12 @@ Plaintext browser origin storage is trusted for confidentiality and anti-rollbac
 
 ---
 
-## 3. Kernel-Side Desktop AlienFS Adapter (`lib/os_fs_desktop.aln`)
+<a id="3-kernel-side-desktop-alienfs-adapter-libos_fs_desktopaln"></a>
+## 3. Kernel-Side Desktop AlienFS Adapter (`lib/os/fs_desktop.aln`)
 
 ### 3.1 Module Header, Direct Imports, and LOC Budget
 
-Pure `--caps none --strict-types` (`<= 1,000` LOC); exact 10-module direct/transitive import closure (`result`, `str`, `os_sys`, `os_access`, `os_access_profiles`, `os_fs_wire`, `os_fs_log`, `os_fs_store`, `os_fs_core`, `os_fs_query`), forbidding all `os_ui*`, `os_fs_{sync,crypto*,compat}`, `crypto*`, `os_net_*`, media, browser, and POSIX modules.
+Pure `--caps none --strict-types` (`<= 1,000` LOC); exact 10-module direct/transitive import closure (`result`, `str`, `os.sys`, `os.access`, `os.access_profiles`, `os.fs_wire`, `os.fs_log`, `os.fs_store`, `os.fs_core`, `os.fs_query`), forbidding all `os.ui*`, `os.fs_{sync,crypto*,compat}`, `crypto*`, `os.net_*`, media, browser, and POSIX modules.
 
 ### 3.2 Persistent Desktop Spaces, Boot Profile, and Proven Access Policy
 
@@ -58,7 +63,7 @@ Exposes read-only metadata/provenance telemetry to `sec-inspector` (`dom = 11`) 
 
 ### 3.7 Canonical Error Taxonomy and Translation
 
-Maps every AlienFS failure deterministically onto canonical `lib/os_sys.aln` error codes (`ERR_PERM`, `ERR_RIGHTS`, `ERR_RO`, `ERR_STALE`, `ERR_REVOKED`, `ERR_CORRUPT`, `ERR_LIMIT`, `ERR_ARG`, `ERR_STATE`).
+Maps every AlienFS failure deterministically onto canonical `lib/os/sys.aln` error codes (`ERR_PERM`, `ERR_RIGHTS`, `ERR_RO`, `ERR_STALE`, `ERR_REVOKED`, `ERR_CORRUPT`, `ERR_LIMIT`, `ERR_ARG`, `ERR_STATE`).
 
 ---
 
@@ -76,7 +81,7 @@ Maps every AlienFS failure deterministically onto canonical `lib/os_sys.aln` err
 
 ### 4.3 Atomic Catalog Replacement, Tile-Job Authority Pinning, and Cross-Subsystem Provenance Sync
 
-`desktop_wasm.aln` atomically replaces `fs-catalog`, invalidates stale `tile_job_auth` entries on Space mutations/revocations, and synchronizes `FsStore` <-> `UiKernelState` provenance tuples without modifying `lib/os_ui_svc.aln`.
+`desktop_wasm.aln` atomically replaces `fs-catalog`, invalidates stale `tile_job_auth` entries on Space mutations/revocations, and synchronizes `FsStore` <-> `UiKernelState` provenance tuples without modifying `lib/os/ui_svc.aln`.
 
 ### 4.4 Host Persistence Bridge (`desktop_fs_bridge.mjs`, `desktop_host.mjs`, `web_fs_persist.mjs`)
 
@@ -88,19 +93,23 @@ Main-thread browser v1 runs over IndexedDB strict (with OPFS A/B tested on worke
 
 ---
 
-## 5. Cross-Node Authenticated Merkle Space Sync over AlienNet (`lib/os_fs_net_sync.aln`)
+<a id="5-cross-node-authenticated-merkle-space-sync-over-aliennet-libos_fs_net_syncaln"></a>
+## 5. Cross-Node Authenticated Merkle Space Sync over AlienNet (`lib/os/fs_net_sync.aln`)
 
 ### 5.1 Module Header, Direct Imports, and LOC Budget
 
-Pure sans-I/O `--caps none --strict-types` (`<= 1,200` LOC); exact 13-module direct import allowlist (`result`, `str`, `ct`, `os_access`, `os_fs_{wire,store,core,sync}`, `os_net_{abi,access,core_state,core,core_pipe}`), forbidding `os_sys`, `crypto*`, `os_fs_desktop`, `os_ui*`, and effectful net adapters.
+Pure sans-I/O `--caps none --strict-types` (`<= 1,200` LOC); exact 13-module direct import allowlist (`result`, `str`, `ct`, `os.access`, `os.fs_{wire,store,core,sync}`, `os.net_{abi,access,core_state,core,core_pipe}`), forbidding `os.sys`, `crypto*`, `os.fs_desktop`, `os.ui*`, and effectful net adapters.
 
 ### 5.2 `AOSYNC1` Length-Framed Versioned Wire Protocol
 
-36-byte header (`"AOSYNC1"`, `ver = 1`, `msg_type in 1..8`, `flags`, `reserved = 0`, 16-byte `session_nonce` checked via `ct/ct-eq`, per-direction monotonic `frame_seq`, `payload_len <= 262,104 B`) + typed payload (`MSG-HELLO`, `MSG-HELLO-ACK`, `MSG-MANIFEST-REQ`, `MSG-MANIFEST-RESP`, `MSG-CID-DIFF-REQ`, `MSG-BLOB-CHUNK <= 65,536 B`, `MSG-SYNC-ACK`, `MSG-ERROR`) + 4-byte Castagnoli CRC-32C trailer. Strict lockstep round progression, partial-frame EOF failure (`ERR_NET_RESET`/`ERR_NET_PROTO`), and fresh `session_nonce` reset on reconnect.
+Each frame is a 36-byte header (`"AOSYNC1"`, `ver = 1`, `msg_type in 1..8`, `flags`, `reserved = 0`, 16-byte `session_nonce` checked via `ct/ct-eq`, per-direction monotonic `frame_seq`, `payload_len <= 262,104 B`),
+followed by a typed payload (`MSG-HELLO`, `MSG-HELLO-ACK`, `MSG-MANIFEST-REQ`, `MSG-MANIFEST-RESP`, `MSG-CID-DIFF-REQ`, `MSG-BLOB-CHUNK <= 65,536 B`, `MSG-SYNC-ACK`, `MSG-ERROR`) + 4-byte Castagnoli CRC-32C trailer.
+Strict lockstep round progression, partial-frame EOF failure (`ERR_NET_RESET`/`ERR_NET_PROTO`), and fresh `session_nonce` reset on reconnect.
 
 ### 5.3 Peer Authentication, Authoritative Broker Gates, and Joint Provenance Lattice
 
-Establishes peer identity via supervisor-owned `SyncPairedChannelFixture` / `SyncChannelBinding` (`auth_verified == t`, `net-source-live-p`, refusing `OP-KIND-FLOW` handles and loopback sync in v1), derives authoritative `sink_bit` strictly from `connrecord-sink` (never peer `MSG-HELLO`), enforces `tls_mode == 2` and `SINK-NET-EXTERNAL = 16` on external zones (refusing `CLS-SENSITIVE` external sync across four independent defense layers), and propagates provenance monotonically through `os-acc-hwm-recv`.
+Establishes peer identity via supervisor-owned `SyncPairedChannelFixture` / `SyncChannelBinding` (`auth_verified == t`, `net-source-live-p`, refusing `OP-KIND-FLOW` handles and loopback sync in v1) and derives authoritative `sink_bit` strictly from `connrecord-sink` (never peer `MSG-HELLO`).
+Enforces `tls_mode == 2` and `SINK-NET-EXTERNAL = 16` on external zones (refusing `CLS-SENSITIVE` external sync across four independent defense layers) and propagates provenance monotonically through `os-acc-hwm-recv`.
 
 ### 5.4 Protocol State Machine, Canonical Manifest Decoding, Iterative Merkle Walk, and Crash-Safe ACK Recovery
 
@@ -120,15 +129,15 @@ Verified in v1 over deterministic paired in-process AlienNet broker channels; li
 
 ### 6.1 AlienFS Profile & Composed Root Audits (`tests/run_os_fs_modularity_test.aln`)
 
-Enforces `lib/os_fs_desktop.aln <= 1,000` LOC, `lib/os_fs_net_sync.aln <= 1,200` LOC, exact import allowlists, and `0 B` leakage into `T0`/`T1`/`T1-Enc`.
+Enforces `lib/os/fs_desktop.aln <= 1,000` LOC, `lib/os/fs_net_sync.aln <= 1,200` LOC, exact import allowlists, and `0 B` leakage into `T0`/`T1`/`T1-Enc`.
 
 ### 6.2 AlienNet Profile Closure Compliance (`tests/os/net/run_os_net_modularity_test.aln`)
 
-Preserves all AlienNet closure manifests unchanged with zero `os_fs_net_sync` leakage into base profiles.
+Preserves all AlienNet closure manifests unchanged with zero `os.fs_net_sync` leakage into base profiles.
 
 ### 6.3 Desktop TCB and Production App Purity Compliance
 
-Enforces zero `os_fs_*`/`os_net_*` imports in all six production desktop apps and zero edits to `os_ui_svc`/`os_ui_service`.
+Enforces zero `os.fs_*`/`os.net_*` imports in all six production desktop apps and zero edits to `os.ui_svc`/`os.ui_service`.
 
 ### 6.4 Footprint Budget and Pre-Build Estimates
 

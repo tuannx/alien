@@ -84,49 +84,34 @@ theorem upd_same {α β : Type} [DecidableEq α] (f : α → β) (a : α) (b : �
 
 /-- Reading any other point returns the old value. -/
 theorem upd_other {α β : Type} [DecidableEq α] (f : α → β) {a x : α} (b : β) (h : x ≠ a) :
-    upd f a b x = f x := by
-  simp [upd, h]
+    upd f a b x = f x := by simp_all [upd]
 
 /-- Updating the same key twice overwrites the first value. -/
 theorem upd_upd {α β : Type} [DecidableEq α] (f : α → β) (a : α) (b c : β) :
-    upd (upd f a b) a c = upd f a c := by
-  funext x
-  by_cases h : x = a <;> simp [upd, h]
+    upd (upd f a b) a c = upd f a c := by grind [upd]
 
 /-- Updating a key to its existing value is a no-op. -/
 theorem upd_self {α β : Type} [DecidableEq α] (f : α → β) (a : α) :
-    upd f a (f a) = f := by
-  funext x
-  by_cases h : x = a <;> simp [upd, h]
+    upd f a (f a) = f := by grind [upd]
 
 /-- Exact 64-bit two's-complement round trip: `(v - base) + base = v` for all `UInt64`. -/
-theorem u64_sub_add_cancel (v base : UInt64) : (v - base) + base = v := by
-  apply UInt64.eq_of_toBitVec_eq
-  change (v.toBitVec - base.toBitVec) + base.toBitVec = v.toBitVec
-  exact BitVec.sub_add_cancel v.toBitVec base.toBitVec
+theorem u64_sub_add_cancel (v base : UInt64) : (v - base) + base = v := by simp
 
 /-- Exact 64-bit two's-complement cancellation: `(v + base) - base = v` for all `UInt64`. -/
-theorem u64_add_sub_cancel (v base : UInt64) : (v + base) - base = v := by
-  apply UInt64.eq_of_toBitVec_eq
-  change (v.toBitVec + base.toBitVec) - base.toBitVec = v.toBitVec
-  exact BitVec.add_sub_cancel v.toBitVec base.toBitVec
+theorem u64_add_sub_cancel (v base : UInt64) : (v + base) - base = v := by simp
 
 /-- Bitwise OR of disjoint low/high fields equals addition: for `lo < 2^k`,
     `(hi <<< k) ||| lo = hi * 2^k + lo`. -/
 theorem nat_shl_or_eq_add (hi lo k : Nat) (hlo : lo < 2 ^ k) :
     (hi <<< k) ||| lo = hi * 2 ^ k + lo := by
-  rw [Nat.shiftLeft_eq]
-  apply Nat.eq_of_testBit_eq
-  intro i
-  rw [Nat.testBit_or]
+  rw [Nat.shiftLeft_eq]; apply Nat.eq_of_testBit_eq; intro i; rw [Nat.testBit_or]
   have hpow : hi * 2 ^ k + lo = 2 ^ k * hi + lo := by rw [Nat.mul_comm]
   rw [hpow, Nat.testBit_two_pow_mul_add _ hlo]
   have hmul : (hi * 2 ^ k).testBit i = if i < k then false else hi.testBit (i - k) := by
     have h0 : (0 : Nat) < 2 ^ k := Nat.two_pow_pos k
     have h := Nat.testBit_two_pow_mul_add (a := hi) (b := 0) (i := k) (j := i) h0
     simpa [Nat.mul_comm] using h
-  rw [hmul]
-  by_cases h : i < k
+  rw [hmul]; by_cases h : i < k
   · simp [h]
   · have hge : k ≤ i := Nat.le_of_not_lt h
     have hlz : lo.testBit i = false :=
@@ -179,8 +164,7 @@ def tcByteOffset (idx : Nat) : Option Nat :=
 /-- Sum of range lengths across all 6 ranges equals `imageWordCount stackWords`. -/
 theorem imageRanges_total_len (stackWords : Nat) :
     ((imageRanges stackWords).map RangeSpec.len).sum = imageWordCount stackWords := by
-  simp [imageRanges, imageWordCount]
-  omega
+  simp [imageRanges, imageWordCount] <;> omega
 
 /-- The 6 image ranges are contiguous from `0` to `110 + stackWords` with zero gaps or overlaps. -/
 def rangesContiguous : Nat → List RangeSpec → Prop
@@ -188,15 +172,13 @@ def rangesContiguous : Nat → List RangeSpec → Prop
   | cur, r :: rs => r.bit0 = cur ∧ rangesContiguous (cur + r.len) rs
 
 theorem imageRanges_contiguous (stackWords : Nat) :
-    rangesContiguous 0 (imageRanges stackWords) := by
-  simp [imageRanges, rangesContiguous]
+    rangesContiguous 0 (imageRanges stackWords) := by simp [imageRanges, rangesContiguous]
 
 /-- Every image admitted by `rt_acr_dimg_store` (`nw <= 384`) needs at most 6 bitmap qwords (48 B),
     so `t+32..79` (`rtw`), `t+80..127` (`raw`), `t+128..175` (`nzw`), and `t+176..` (`vals`) never
     overlap. -/
 theorem bitmapWords_le_six {nw : Nat} (h : nw ≤ 384) : bitmapWords nw ≤ 6 := by
-  unfold bitmapWords
-  omega
+  unfold bitmapWords; omega
 
 /-- The 48-byte bitmap slots inside a template header (`+32`, `+80`, `+128`, values at `+176`)
     are strictly disjoint for every `nw <= 384`. -/
@@ -204,8 +186,7 @@ theorem template_header_bitmaps_disjoint {nw : Nat} (h : nw ≤ 384) :
     32 + bitmapWords nw * 8 ≤ 80 ∧
     80 + bitmapWords nw * 8 ≤ 128 ∧
     128 + bitmapWords nw * 8 ≤ 176 := by
-  have h6 := bitmapWords_le_six h
-  omega
+  have h6 := bitmapWords_le_six h; omega
 
 /-- `rt_acr_stk_drop` (`src/xa_acr_runtime_core.aln:1293-1296`) reads image words 18, 19, 20, and 36
     to recover `TC+40` (`os`), `TC+48` (`oe`), `TC+56` (`ob`), and `TC+184` (`os_split`). -/
@@ -213,22 +194,11 @@ theorem stk_drop_indices_exact :
     tcByteOffset 18 = some 40 ∧
     tcByteOffset 19 = some 48 ∧
     tcByteOffset 20 = some 56 ∧
-    tcByteOffset 36 = some 184 := by
-  decide
+    tcByteOffset 36 = some 184 := by decide +kernel
 
 /-- The 5 TC ranges map to pairwise disjoint byte intervals inside the 128 KiB TC. -/
 theorem tcByteOffset_injective {i j : Nat} (hi : i < 110) (hj : j < 110)
-    (heq : tcByteOffset i = tcByteOffset j) : i = j := by
-  unfold tcByteOffset at heq
-  by_cases hi1 : i < 14 <;> by_cases hj1 : j < 14
-  · simp [hi1, hj1] at heq; omega
-  · by_cases hj2 : j < 77 <;> by_cases hj3 : j < 81 <;> by_cases hj4 : j < 89 <;>
-      simp [hi1, hj1, hj2, hj3, hj4, hj] at heq <;> omega
-  · by_cases hi2 : i < 77 <;> by_cases hi3 : i < 81 <;> by_cases hi4 : i < 89 <;>
-      simp [hi1, hi2, hi3, hi4, hi, hj1] at heq <;> omega
-  · by_cases hi2 : i < 77 <;> by_cases hi3 : i < 81 <;> by_cases hi4 : i < 89 <;>
-      by_cases hj2 : j < 77 <;> by_cases hj3 : j < 81 <;> by_cases hj4 : j < 89 <;>
-      simp [hi1, hi2, hi3, hi4, hi, hj1, hj2, hj3, hj4, hj] at heq <;> omega
+    (heq : tcByteOffset i = tcByteOffset j) : i = j := by grind [tcByteOffset]
 
 /-- Exact 3-kind word classification in `rt_acr_stpl_fill` (`src/xa_acr_runtime_sched.aln:2474-2485`). -/
 inductive WordKind where
@@ -316,20 +286,13 @@ private theorem stplNew_valid_of (img : List UInt64) (otop act : UInt64)
         nzw := fun i => if h : i < img.length then (cls (img[i]'h)).isAbs && (img[i]'h != 0) else false
         vals := fun i => if h : i < img.length then storedValOf (cls (img[i]'h)) (img[i]'h) otop act else 0 } := by
   constructor
-  · intro i hi
-    have hi' : i < img.length := hi
-    simp only [hi', dite_true]
+  . intro i hi; have hi' : i < img.length := hi; simp only [hi', dite_true]
     cases cls (img[i]'hi') <;> rfl
-  · intro i hi
-    have hi' : i < img.length := hi
-    simp only [hi', dite_true]
+  . intro i hi; have hi' : i < img.length := hi; simp only [hi', dite_true]
     cases cls (img[i]'hi') <;> simp [WordKind.isTopRel, WordKind.isAbs]
-  · intro i hi
-    have hi' : i < img.length := hi
-    simp only [hi', dite_true]
+  . intro i hi; have hi' : i < img.length := hi; simp only [hi', dite_true]
     cases cls (img[i]'hi') <;> simp [WordKind.isActRel, WordKind.isAbs]
-  · intro i hi hrt hro
-    have hi' : i < img.length := hi
+  . intro i hi hrt hro; have hi' : i < img.length := hi
     simp only [hi', dite_true] at hrt hro ⊢
     cases hc : cls (img[i]'hi') with
     | topRel => simp [hc, WordKind.isTopRel] at hrt
@@ -362,8 +325,7 @@ private theorem expected_of_kind (k : WordKind) (v otop act : UInt64) :
 theorem stplNew_expected_exact (img : List UInt64) (otop act : UInt64)
     {i : Nat} (hi : i < img.length) :
     expectedWord (stplNew img otop act) otop act i = img[i]'hi := by
-  unfold expectedWord stplNew storedTemplateVal
-  simp only [hi, dite_true]
+  unfold expectedWord stplNew storedTemplateVal; simp only [hi, dite_true]
   exact expected_of_kind (classifyWord (img[i]'hi) otop act) (img[i]'hi) otop act
 
 /-- `rt_acr_dimg_relchk` (`src/xa_acr_runtime_sched.aln:2550`): if bit `idx` is set in `rw`,
@@ -384,27 +346,19 @@ def packMismatchBit (t : Template) (otop act : UInt64) (idx : Nat) (v : UInt64) 
 theorem packMismatchBit_iff {t : Template} (ht : t.Valid) (otop act : UInt64)
     {idx : Nat} (hi : idx < t.nw) (v : UInt64) :
     packMismatchBit t otop act idx v = decide (v ≠ expectedWord t otop act idx) := by
-  have hdisj := ht.rtw_raw_disjoint idx hi
-  unfold packMismatchBit relchkBit expectedWord
-  cases hrt : t.rtw idx <;> cases hro : t.raw idx
-  · simp
-  · simp
-  · simp
-  · simp [hrt, hro] at hdisj
+  have hdisj := ht.rtw_raw_disjoint idx hi; unfold packMismatchBit relchkBit expectedWord
+  cases hrt : t.rtw idx <;> cases hro : t.raw idx <;> simp_all
 
 /-- When `v = expectedWord t otop act idx`, `packMismatchBit` is `false` (zero bytes emitted). -/
 theorem packMismatchBit_match {t : Template} (ht : t.Valid) (otop act : UInt64)
     {idx : Nat} (hi : idx < t.nw) :
-    packMismatchBit t otop act idx (expectedWord t otop act idx) = false := by
-  rw [packMismatchBit_iff ht otop act hi]
-  simp
+    packMismatchBit t otop act idx (expectedWord t otop act idx) = false := by simp_all [packMismatchBit_iff]
 
 /-- Against a fresh template `stplNew img otop act`, `packMismatchBit` is `false` for every word. -/
 theorem packMismatchBit_fresh (img : List UInt64) (otop act : UInt64)
     {idx : Nat} (hi : idx < img.length) :
     packMismatchBit (stplNew img otop act) otop act idx (img[idx]'hi) = false := by
-  rw [packMismatchBit_iff (stplNew_valid img otop act) otop act hi, stplNew_expected_exact img otop act hi]
-  simp
+  rw [packMismatchBit_iff (stplNew_valid img otop act) otop act hi, stplNew_expected_exact img otop act hi] <;> simp
 
 /-- Packed delta representation: bitmap over word indices and ordered list of differing raw words. -/
 structure PackedImg where
@@ -475,8 +429,7 @@ theorem diffBitmap_above (t : Template) (otop act : UInt64) (idx : Nat) (vs : Li
   | cons v vs ih =>
     unfold diffBitmap
     have h1 : idx + 1 + vs.length ≤ j := by simp at hj; omega
-    rw [ih (idx + 1) _ h1]
-    cases packMismatchBit t otop act idx v
+    rw [ih (idx + 1) _ h1]; cases packMismatchBit t otop act idx v
     · rfl
     · exact upd_other bm true (by omega)
 
@@ -509,8 +462,7 @@ theorem diffBitmap_at (t : Template) (otop act : UInt64) (idx : Nat) (vs : List 
         · simp only [↓reduceIte]
           rw [upd_other bm true (by omega)]
           exact hclear j (by omega) (by simp; omega)
-      have hres := ih (idx + 1) _ hclear' hk'
-      simpa [List.getElem_cons_succ] using hres
+      simp_all
 
 /-- **Exact `packSlice` characterization (fits case)**: when `q + 8 * diffCount <= lim`,
     `packSlice` succeeds with exact bitmap, appended `diffStream`, and end offset `q + 8 * diffCount`. -/
@@ -524,20 +476,8 @@ theorem packSlice_ok (t : Template) (otop act : UInt64) (lim : Nat) (idx : Nat) 
   | nil =>
     simp [packSlice, diffBitmap, diffStream, diffCount]
   | cons v vs ih =>
-    unfold diffCount at hfit
-    unfold packSlice diffBitmap diffStream diffCount
-    cases hm : packMismatchBit t otop act idx v
-    · simp only [hm, Bool.false_eq_true, ↓reduceIte, Nat.zero_add] at hfit ⊢
-      exact ih (idx + 1) bm stream q hfit
-    · simp only [hm, ↓reduceIte] at hfit ⊢
-      have hle : ¬ q + 8 > lim := by omega
-      simp only [hle, ↓reduceIte]
-      have hfit' : (q + 8) + 8 * diffCount t otop act (idx + 1) vs ≤ lim := by omega
-      have hstep := ih (idx + 1) (upd bm idx true) (stream ++ [v]) (q + 8) hfit'
-      rw [hstep]
-      have hq : q + 8 + 8 * diffCount t otop act (idx + 1) vs =
-          q + 8 * (1 + diffCount t otop act (idx + 1) vs) := by omega
-      simp [List.append_assoc, hq]
+    unfold diffCount at hfit; unfold packSlice diffBitmap diffStream diffCount
+    cases hm : packMismatchBit t otop act idx v <;> grind
 
 /-- **Exact `packSlice` bounds safety (overflow case)**: whenever `q <= lim` and
     `q + 8 * diffCount > lim`, `packSlice` fails closed (`none`, returning `0`) without crossing `lim`. -/
@@ -547,14 +487,10 @@ theorem packSlice_overflow (t : Template) (otop act : UInt64) (lim : Nat) (idx :
     packSlice t otop act lim idx vs bm stream q = none := by
   induction vs generalizing idx bm stream q with
   | nil =>
-    simp [diffCount] at hovf
-    omega
+    simp [diffCount] at hovf <;> omega
   | cons v vs ih =>
-    unfold diffCount at hovf
-    unfold packSlice
-    cases hm : packMismatchBit t otop act idx v
-    · simp only [hm, Bool.false_eq_true, ↓reduceIte, Nat.zero_add] at hovf ⊢
-      exact ih (idx + 1) bm stream q hq hovf
+    unfold diffCount at hovf; unfold packSlice; cases hm : packMismatchBit t otop act idx v
+    . simp_all
     · simp only [hm, ↓reduceIte] at hovf ⊢
       by_cases hgt : q + 8 > lim
       · simp [hgt]
@@ -570,15 +506,11 @@ theorem packSlice_bounds_safe (t : Template) (otop act : UInt64) (lim : Nat) (id
     q ≤ qEnd ∧ qEnd ≤ lim := by
   induction vs generalizing idx bm stream q with
   | nil =>
-    simp [packSlice] at hok
-    omega
+    simp [packSlice] at hok <;> omega
   | cons v vs ih =>
-    unfold packSlice at hok
-    cases hm : packMismatchBit t otop act idx v
-    · simp only [hm, Bool.false_eq_true, ↓reduceIte] at hok
-      exact ih (idx + 1) bm stream q hq0 hok
-    · simp only [hm, ↓reduceIte] at hok
-      by_cases hgt : q + 8 > lim
+    unfold packSlice at hok; cases hm : packMismatchBit t otop act idx v
+    . simp only [hm, Bool.false_eq_true, reduceIte] at hok; exact ih (idx + 1) bm stream q hq0 hok
+    . simp only [hm, reduceIte] at hok; by_cases hgt : q + 8 > lim
       · simp [hgt] at hok
       · simp only [hgt, ↓reduceIte] at hok
         have hrec := ih (idx + 1) (upd bm idx true) (stream ++ [v]) (q + 8) (by omega) hok
@@ -598,8 +530,7 @@ def dimgTry (t : Template) (img : List UInt64) (off lim : Nat) (otop act : UInt6
 theorem dimgTry_ok_iff (t : Template) (img : List UInt64) (off lim : Nat) (otop act : UInt64) :
     (∃ res qEnd, dimgTry t img off lim otop act = some (res, qEnd)) ↔
       off + bitmapWords img.length * 8 + 8 * diffCount t otop act 0 img ≤ lim := by
-  unfold dimgTry
-  constructor
+  unfold dimgTry; constructor
   · intro ⟨res, qEnd, h⟩
     by_cases hq0 : off + bitmapWords img.length * 8 > lim
     · simp [hq0] at h
@@ -609,20 +540,17 @@ theorem dimgTry_ok_iff (t : Template) (img : List UInt64) (off lim : Nat) (otop 
       · have hovf : off + bitmapWords img.length * 8 + 8 * diffCount t otop act 0 img > lim := by omega
         have hn := packSlice_overflow t otop act lim 0 img (fun _ => false) []
           (off + bitmapWords img.length * 8) (by omega) hovf
-        rw [hn] at h
-        simp at h
+        simp_all
   · intro hfit
     have hq0 : ¬ off + bitmapWords img.length * 8 > lim := by omega
     simp only [hq0, ↓reduceIte]
-    rw [packSlice_ok t otop act lim 0 img (fun _ => false) [] _ hfit]
-    exact ⟨_, _, rfl⟩
+    rw [packSlice_ok t otop act lim 0 img (fun _ => false) [] _ hfit] <;> simp
 
 /-- `dimgTry` never returns an end pointer past `lim`, and stays above `off + nbw * 8`. -/
 theorem dimgTry_bounds_safe (t : Template) (img : List UInt64) (off lim : Nat) (otop act : UInt64)
     {res : PackedImg} {qEnd : Nat} (hok : dimgTry t img off lim otop act = some (res, qEnd)) :
     off + bitmapWords img.length * 8 ≤ qEnd ∧ qEnd ≤ lim := by
-  unfold dimgTry at hok
-  by_cases hq0 : off + bitmapWords img.length * 8 > lim
+  unfold dimgTry at hok; by_cases hq0 : off + bitmapWords img.length * 8 > lim
   · simp [hq0] at hok
   · simp only [hq0, ↓reduceIte] at hok
     exact packSlice_bounds_safe t otop act lim 0 img (fun _ => false) [] _ (by omega) hok
@@ -636,16 +564,12 @@ private theorem diffCount_fresh_aux (img : List UInt64) (otop act : UInt64) :
   induction vs generalizing idx with
   | nil => intro _; rfl
   | cons v vs ih =>
-    intro hsub
-    unfold diffCount
+    intro hsub; unfold diffCount
     have ⟨hi0, hv0⟩ := hsub 0 (by simp)
     simp only [Nat.add_zero, List.getElem_cons_zero] at hv0 hi0
     have hm : packMismatchBit (stplNew img otop act) otop act idx v = false := by
-      rw [hv0]
-      exact packMismatchBit_fresh img otop act hi0
-    simp only [hm, Bool.false_eq_true, ↓reduceIte, Nat.zero_add]
-    apply ih (idx + 1)
-    intro k hk
+      rw [hv0]; exact packMismatchBit_fresh img otop act hi0
+    simp only [hm, Bool.false_eq_true, reduceIte, Nat.zero_add]; apply ih (idx + 1); intro k hk
     have ⟨hik, hvk⟩ := hsub (k + 1) (by simp; omega)
     have heq : idx + 1 + k = idx + (k + 1) := by omega
     refine ⟨by omega, ?_⟩
@@ -658,27 +582,20 @@ theorem dimgTry_fresh_zero_diff (img : List UInt64) (off lim : Nat) (otop act : 
     dimgTry (stplNew img otop act) img off lim otop act =
       some (⟨fun _ => false, []⟩, off + bitmapWords img.length * 8) := by
   have hzero : diffCount (stplNew img otop act) otop act 0 img = 0 := by
-    apply diffCount_fresh_aux img otop act 0 img
-    intro k hk
-    exact ⟨by simpa using hk, by simp⟩
+    apply diffCount_fresh_aux img otop act 0 img <;> simp
   have hstream : diffStream (stplNew img otop act) otop act 0 img = [] := by
     have hl := diffStream_length (stplNew img otop act) otop act 0 img
-    rw [hzero] at hl
-    exact List.eq_nil_of_length_eq_zero hl
+    rw [hzero] at hl <;> simp_all
   have hbm : diffBitmap (stplNew img otop act) otop act 0 img (fun _ => false) = fun _ => false := by
-    funext j
-    by_cases hj : j < img.length
+    funext j; by_cases hj : j < img.length
     · have h1 := diffBitmap_at (stplNew img otop act) otop act 0 img (fun _ => false)
         (fun _ _ _ => rfl) hj
-      simp only [Nat.zero_add] at h1
-      rw [h1]
-      exact packMismatchBit_fresh img otop act hj
+      simp only [Nat.zero_add] at h1; rw [h1]; exact packMismatchBit_fresh img otop act hj
     · exact diffBitmap_above (stplNew img otop act) otop act 0 img (fun _ => false) (by omega)
   unfold dimgTry
   have hq0 : ¬ off + bitmapWords img.length * 8 > lim := by omega
   simp only [hq0, ↓reduceIte]
-  rw [packSlice_ok (stplNew img otop act) otop act lim 0 img (fun _ => false) [] _ (by omega)]
-  simp [hzero, hstream, hbm]
+  rw [packSlice_ok (stplNew img otop act) otop act lim 0 img (fun _ => false) [] _ (by omega)] <;> simp_all
 
 /-- Phase 1 of `rt_acr_dimg_unpack` (`src/xa_acr_runtime_sched.aln:2572-2599`):
     populate destination word `idx` from template `t` with either `skipz = false` (`memcpy` base)
@@ -703,25 +620,18 @@ def skipzWritesBase (t : Template) (idx : Nat) : Bool :=
 theorem unpackBaseWord_skipz0 {t : Template} (ht : t.Valid) (otop act : UInt64)
     (dstInit : Nat → UInt64) {idx : Nat} (hi : idx < t.nw) :
     unpackBaseWord t otop act false dstInit idx = expectedWord t otop act idx := by
-  have hdisj := ht.rtw_raw_disjoint idx hi
-  unfold unpackBaseWord expectedWord
-  cases hrt : t.rtw idx <;> cases hro : t.raw idx
-  · simp
-  · simp
-  · simp
-  · simp [hrt, hro] at hdisj
+  have hdisj := ht.rtw_raw_disjoint idx hi; unfold unpackBaseWord expectedWord
+  cases hrt : t.rtw idx <;> cases hro : t.raw idx <;> simp_all
 
 /-- **Demand-zero base equivalence (`skipz = 1`)**: on a zero-initialized TC (`dstInit = 0`),
     `unpackBaseWord` with `skipz = true` equals `expectedWord` at EVERY index `idx < t.nw`. -/
 theorem unpackBaseWord_skipz1 {t : Template} (ht : t.Valid) (otop act : UInt64)
     {idx : Nat} (hi : idx < t.nw) :
     unpackBaseWord t otop act true (fun _ => 0) idx = expectedWord t otop act idx := by
-  have hdisj := ht.rtw_raw_disjoint idx hi
-  unfold unpackBaseWord expectedWord
+  have hdisj := ht.rtw_raw_disjoint idx hi; unfold unpackBaseWord expectedWord
   cases hrt : t.rtw idx <;> cases hro : t.raw idx
   · cases hnz : t.nzw idx
-    · have hz := (ht.abs_zero_iff_not_nzw idx hi hrt hro).mp hnz
-      simp [hz]
+    . have hz := (ht.abs_zero_iff_not_nzw idx hi hrt hro).mp hnz; simp [hz]
     · simp
   · simp
   · simp
@@ -758,8 +668,7 @@ theorem unpackSlice_below (t : Template) (bm : Nat → Bool) (otop act : UInt64)
   induction n generalizing idx stream dst with
   | zero => rfl
   | succ n ih =>
-    simp only [unpackSlice]
-    cases bm idx
+    simp only [unpackSlice]; cases bm idx
     · simp only [Bool.false_eq_true, ↓reduceIte]
       rw [ih (idx + 1) stream _ (by omega)]
       exact upd_other dst _ (by omega)
@@ -806,13 +715,11 @@ private theorem unpackSlice_pack_exact {t : Template} (ht : t.Valid) (otop act :
       intro j hj1 hj2
       exact hbase j (by omega) (by simp; omega)
     have hbound_tail : idx + 1 + vs.length ≤ t.nw := by simp at hbound; omega
-    dsimp only
-    simp only [List.length_cons, unpackSlice, diffStream, hbm0]
+    dsimp only; simp only [List.length_cons, unpackSlice, diffStream, hbm0]
     cases hm : packMismatchBit t otop act idx v
     · simp only [Bool.false_eq_true, ↓reduceIte]
       have hveq : v = expectedWord t otop act idx := by
-        rw [packMismatchBit_iff ht otop act hidx_lt] at hm
-        simpa using hm
+        rw [packMismatchBit_iff ht otop act hidx_lt] at hm; simpa using hm
       have hrec := ih (idx + 1) (upd dst idx (unpackBaseWord t otop act skipz dstInit idx))
         hbound_tail hbase_tail hbm_tail
       refine ⟨hrec.1, ?_⟩
@@ -825,8 +732,7 @@ private theorem unpackSlice_pack_exact {t : Template} (ht : t.Valid) (otop act :
       | succ k' =>
         have hk' : k' < vs.length := by simp at hk; omega
         have heq : idx + (k' + 1) = idx + 1 + k' := by omega
-        rw [heq]
-        simpa [List.getElem_cons_succ] using hrec.2 k' hk'
+        rw [heq]; simpa [List.getElem_cons_succ] using hrec.2 k' hk'
     · simp only [↓reduceIte, List.cons_append]
       have hrec := ih (idx + 1) (upd dst idx v) hbound_tail hbase_tail hbm_tail
       refine ⟨hrec.1, ?_⟩
@@ -839,8 +745,7 @@ private theorem unpackSlice_pack_exact {t : Template} (ht : t.Valid) (otop act :
       | succ k' =>
         have hk' : k' < vs.length := by simp at hk; omega
         have heq : idx + (k' + 1) = idx + 1 + k' := by omega
-        rw [heq]
-        simpa [List.getElem_cons_succ] using hrec.2 k' hk'
+        rw [heq]; simpa [List.getElem_cons_succ] using hrec.2 k' hk'
 
 /-- The 5 TC ranges of `rt_acr_dimg_restore` (`src/xa_acr_runtime_sched.aln:2737-2741`). -/
 def restoreTc (t : Template) (bm : Nat → Bool) (otop act : UInt64)
@@ -871,7 +776,7 @@ private theorem unpackSlice_succ (t : Template) (bm : Nat → Bool) (otop act : 
             (upd dst idx (unpackBaseWord t otop act skipz dstInit idx))
       else
         unpackSlice t bm otop act skipz dstInit (idx + 1) n stream
-          (upd dst idx (unpackBaseWord t otop act skipz dstInit idx)) := rfl
+          (upd dst idx (unpackBaseWord t otop act skipz dstInit idx)) := by rfl
 
 /-- Helper: splitting `unpackSlice` into two adjacent contiguous slices preserves the exact result. -/
 theorem unpackSlice_append (t : Template) (bm : Nat → Bool) (otop act : UInt64) (skipz : Bool)
@@ -880,41 +785,25 @@ theorem unpackSlice_append (t : Template) (bm : Nat → Bool) (otop act : UInt64
     unpackSlice t bm otop act skipz dstInit (idx + n1) n2 p.2 p.1 =
       unpackSlice t bm otop act skipz dstInit idx (n1 + n2) stream dst := by
   induction n1 generalizing idx stream dst with
-  | zero =>
-    simp [unpackSlice]
+  | zero => simp [unpackSlice]
   | succ n1 ih =>
-    dsimp only
     have hadd : n1 + 1 + n2 = (n1 + n2) + 1 := by omega
-    rw [hadd, unpackSlice_succ, unpackSlice_succ]
-    cases bm idx
-    · simp only [Bool.false_eq_true, ↓reduceIte]
-      have hrec := ih (idx + 1) stream (upd dst idx (unpackBaseWord t otop act skipz dstInit idx))
-      have heq : idx + 1 + n1 = idx + (n1 + 1) := by omega
-      simpa [heq] using hrec
+    rw [hadd, unpackSlice_succ, unpackSlice_succ]; cases bm idx
+    . grind
     · simp only [↓reduceIte]
       cases stream with
-      | nil =>
-        have hrec := ih (idx + 1) [] (upd dst idx (unpackBaseWord t otop act skipz dstInit idx))
-        have heq : idx + 1 + n1 = idx + (n1 + 1) := by omega
-        simpa [heq] using hrec
-      | cons w ws =>
-        have hrec := ih (idx + 1) ws (upd dst idx w)
-        have heq : idx + 1 + n1 = idx + (n1 + 1) := by omega
-        simpa [heq] using hrec
+      | nil => grind
+      | cons w ws => grind
 
 /-- The 5 TC unpack calls in `restoreTc` equal a single contiguous 110-word `unpackSlice`. -/
 theorem restoreTc_eq_unpack110 (t : Template) (bm : Nat → Bool) (otop act : UInt64)
     (fresh : Bool) (tcInit : Nat → UInt64) (stream : List UInt64) :
     restoreTc t bm otop act fresh tcInit stream =
       unpackSlice t bm otop act fresh tcInit 0 110 stream tcInit := by
-  unfold restoreTc
-  dsimp only
-  have a1 := unpackSlice_append t bm otop act fresh tcInit 0 14 63 stream tcInit
+  unfold restoreTc; have a1 := unpackSlice_append t bm otop act fresh tcInit 0 14 63 stream tcInit
   have a2 := unpackSlice_append t bm otop act fresh tcInit 0 77 4 stream tcInit
   have a3 := unpackSlice_append t bm otop act fresh tcInit 0 81 8 stream tcInit
-  have a4 := unpackSlice_append t bm otop act fresh tcInit 0 89 21 stream tcInit
-  dsimp only at a1 a2 a3 a4
-  rw [a1, a2, a3, a4]
+  have a4 := unpackSlice_append t bm otop act fresh tcInit 0 89 21 stream tcInit; simp_all
 
 /-- **Pack/Unpack Bijection (`skipz = 0`, reused dirty TC)**:
     unpacking any `dimgTry`-packed image recovers every word `img[i]` and consumes the exact stream. -/
@@ -929,7 +818,6 @@ theorem pack_unpack_bijection_skipz0 {t : Template} (ht : t.Valid) (img : List U
   have hq0 : ¬ off + bitmapWords img.length * 8 > lim := by omega
   simp only [hq0, ↓reduceIte] at hpack
   rw [packSlice_ok t otop act lim 0 img (fun _ => false) [] _ hfit] at hpack
-  simp only [Option.some.injEq, Prod.mk.injEq, List.nil_append] at hpack
   rcases hpack with ⟨rfl, _⟩
   have hres := unpackSlice_pack_exact ht otop act false dstInit 0 img
     (diffBitmap t otop act 0 img (fun _ => false)) [] dstInit (by omega)
@@ -951,7 +839,6 @@ theorem pack_unpack_bijection_skipz1 {t : Template} (ht : t.Valid) (img : List U
   have hq0 : ¬ off + bitmapWords img.length * 8 > lim := by omega
   simp only [hq0, ↓reduceIte] at hpack
   rw [packSlice_ok t otop act lim 0 img (fun _ => false) [] _ hfit] at hpack
-  simp only [Option.some.injEq, Prod.mk.injEq, List.nil_append] at hpack
   rcases hpack with ⟨rfl, _⟩
   have hres := unpackSlice_pack_exact ht otop act true (fun _ => 0) 0 img
     (diffBitmap t otop act 0 img (fun _ => false)) [] (fun _ => 0) (by omega)
@@ -967,16 +854,7 @@ private theorem diffStream_append (t : Template) (otop act : UInt64) (idx : Nat)
   induction l1 generalizing idx with
   | nil => simp [diffStream]
   | cons v vs ih =>
-    simp only [List.cons_append, List.length_cons, diffStream]
-    cases packMismatchBit t otop act idx v
-    · simp only [Bool.false_eq_true, ↓reduceIte]
-      have h1 := ih (idx + 1)
-      have heq : idx + 1 + vs.length = idx + (vs.length + 1) := by omega
-      simpa [heq] using h1
-    · simp only [↓reduceIte, List.cons_append]
-      have h1 := ih (idx + 1)
-      have heq : idx + 1 + vs.length = idx + (vs.length + 1) := by omega
-      simpa [heq] using h1
+    simp only [List.cons_append, List.length_cons, diffStream] <;> grind
 
 /-- **Full 6-range `rt_acr_dimg_restore` bijection**:
     for BOTH `fresh = false` (arbitrary dirty TC) and `fresh = true` (demand-zero TC),
@@ -996,11 +874,8 @@ theorem dimgRestore_bijection {t : Template} (ht : t.Valid) (stackWords : Nat)
   have hq0 : ¬ off + bitmapWords img.length * 8 > lim := by omega
   simp only [hq0, ↓reduceIte] at hpack
   rw [packSlice_ok t otop act lim 0 img (fun _ => false) [] _ hfit] at hpack
-  simp only [Option.some.injEq, Prod.mk.injEq, List.nil_append] at hpack
   rcases hpack with ⟨rfl, _⟩
-  unfold dimgRestore
-  dsimp only
-  rw [restoreTc_eq_unpack110]
+  unfold dimgRestore; dsimp only; rw [restoreTc_eq_unpack110]
   have hsplit_img : img = img.take 110 ++ img.drop 110 := (List.take_append_drop 110 img).symm
   have hlen1 : (img.take 110).length = 110 := by
     rw [List.length_take, hlen, imageWordCount]; omega
@@ -1009,8 +884,7 @@ theorem dimgRestore_bijection {t : Template} (ht : t.Valid) (stackWords : Nat)
   have hds : diffStream t otop act 0 img =
       diffStream t otop act 0 (img.take 110) ++ diffStream t otop act 110 (img.drop 110) := by
     have h1 := diffStream_append t otop act 0 (img.take 110) (img.drop 110)
-    rw [← hsplit_img, Nat.zero_add, hlen1] at h1
-    exact h1
+    rw [<- hsplit_img, Nat.zero_add, hlen1] at h1 <;> omega
   have htnw_ge : 110 + stackWords = t.nw := by
     rw [htnw, hlen, imageWordCount]
   have htc_base : ∀ j, 0 ≤ j → j < 0 + (img.take 110).length →
@@ -1034,7 +908,6 @@ theorem dimgRestore_bijection {t : Template} (ht : t.Valid) (stackWords : Nat)
   have htc_res := unpackSlice_pack_exact ht otop act fresh tcInit 0 (img.take 110)
     (diffBitmap t otop act 0 img (fun _ => false)) (diffStream t otop act 110 (img.drop 110))
     tcInit (by rw [hlen1]; omega) htc_base htc_bm
-  dsimp only at htc_res
   let tcPair := unpackSlice t (diffBitmap t otop act 0 img (fun _ => false)) otop act fresh tcInit 0 110 (diffStream t otop act 0 img) tcInit
   have htc_pair_eq :
       unpackSlice t (diffBitmap t otop act 0 img (fun _ => false)) otop act fresh tcInit 0 (img.take 110).length
@@ -1043,11 +916,9 @@ theorem dimgRestore_bijection {t : Template} (ht : t.Valid) (stackWords : Nat)
   have htc_snd : tcPair.2 = diffStream t otop act 110 (img.drop 110) := by
     rw [← htc_pair_eq]; exact htc_res.1
   have htc_fst : ∀ i (hi : i < 110), tcPair.1 i = img[i]'(by rw [hlen, imageWordCount]; omega) := by
-    intro i hi
-    rw [← htc_pair_eq]
+    intro i hi; rw [<- htc_pair_eq]
     have hk : i < (img.take 110).length := by rw [hlen1]; exact hi
-    have h1 := htc_res.2 i hk
-    simpa [List.getElem_take] using h1
+    have h1 := htc_res.2 i hk; simpa [List.getElem_take] using h1
   let dstStk := fun i => if i < 110 then tcPair.1 i else stkInit i
   have hstk_base : ∀ j, 110 ≤ j → j < 110 + (img.drop 110).length →
       unpackBaseWord t otop act false stkInit j = expectedWord t otop act j := by
@@ -1062,7 +933,6 @@ theorem dimgRestore_bijection {t : Template} (ht : t.Valid) (stackWords : Nat)
     simpa [List.getElem_drop] using h1
   have hstk_res := unpackSlice_pack_exact ht otop act false stkInit 110 (img.drop 110)
     (diffBitmap t otop act 0 img (fun _ => false)) [] dstStk (by rw [hlen2]; omega) hstk_base hstk_bm
-  dsimp only at hstk_res
   let stkPair := unpackSlice t (diffBitmap t otop act 0 img (fun _ => false)) otop act false stkInit 110 stackWords tcPair.2 dstStk
   have hstk_pair_eq :
       unpackSlice t (diffBitmap t otop act 0 img (fun _ => false)) otop act false stkInit 110 (img.drop 110).length
@@ -1070,17 +940,14 @@ theorem dimgRestore_bijection {t : Template} (ht : t.Valid) (stackWords : Nat)
     simp only [stkPair, hlen2, htc_snd, List.append_nil]
   change stkPair.2 = [] ∧ ∀ i (hi : i < img.length), stkPair.1 i = img[i]'hi
   refine ⟨by rw [← hstk_pair_eq]; exact hstk_res.1, ?_⟩
-  intro i hi
-  by_cases hlt : i < 110
+  intro i hi; by_cases hlt : i < 110
   · change (unpackSlice t _ otop act false stkInit 110 stackWords tcPair.2 dstStk).1 i = _
     rw [unpackSlice_below t _ otop act false stkInit 110 stackWords _ dstStk hlt]
-    simp only [dstStk, hlt, ↓reduceIte]
-    exact htc_fst i hlt
+    simp only [dstStk, hlt, reduceIte]; exact htc_fst i hlt
   · rw [← hstk_pair_eq]
     have hk : i - 110 < (img.drop 110).length := by rw [hlen2]; rw [hlen, imageWordCount] at hi; omega
     have h1 := hstk_res.2 (i - 110) hk
     have heq : 110 + (i - 110) = i := by omega
-    rw [heq] at h1
     simpa [List.getElem_drop, heq] using h1
 
 /-- Count of set bits in `bm` strictly below `idx` (the stream rank computed by `rt_acr_dimg_word`
@@ -1124,8 +991,7 @@ private theorem bitRank_diffBitmap (t : Template) (otop act : UInt64) (img : Lis
     have hds := diffStream_append t otop act 0 (img.take n) [img[n]'hlt]
     have hlen_s := diffStream_length t otop act 0 (img.take n ++ [img[n]'hlt])
     rw [hds, List.length_append, diffStream_length, diffStream_length] at hlen_s
-    rw [← hlen_s, Nat.zero_add, hlen]
-    simp [diffCount]
+    rw [<- hlen_s, Nat.zero_add, hlen]; simp [diffCount]
 
 /-- **Random-access `rt_acr_dimg_word` exactness**:
     reading word `idx` from any `dimgTry`-packed image returns the exact original word `img[idx]`. -/
@@ -1140,28 +1006,19 @@ theorem dimgWord_eq_orig {t : Template} (ht : t.Valid) (img : List UInt64)
   have hq0 : ¬ off + bitmapWords img.length * 8 > lim := by omega
   simp only [hq0, ↓reduceIte] at hpack
   rw [packSlice_ok t otop act lim 0 img (fun _ => false) [] _ hfit] at hpack
-  simp only [Option.some.injEq, Prod.mk.injEq, List.nil_append] at hpack
   rcases hpack with ⟨rfl, _⟩
   unfold dimgWord
-  dsimp only
   have hbm : diffBitmap t otop act 0 img (fun _ => false) idx =
       packMismatchBit t otop act idx (img[idx]'hi) := by
     simpa using diffBitmap_at t otop act 0 img (fun _ => false) (fun _ _ _ => rfl) hi
-  simp only [hbm]
-  cases hm : packMismatchBit t otop act idx (img[idx]'hi)
+  simp only [hbm]; cases hm : packMismatchBit t otop act idx (img[idx]'hi)
   · simp only [Bool.false_eq_true, ↓reduceIte]
     have hveq : img[idx]'hi = expectedWord t otop act idx := by
-      rw [packMismatchBit_iff ht otop act (by omega)] at hm
-      simpa using hm
-    unfold expectedWord at hveq
-    exact hveq.symm
+      rw [packMismatchBit_iff ht otop act (by omega)] at hm <;> simp_all
+    unfold expectedWord at hveq <;> simp_all
   · simp only [↓reduceIte]
     rw [bitRank_diffBitmap t otop act img idx (by omega)]
-    have hsplit : img = img.take idx ++ img[idx]'hi :: img.drop (idx + 1) := by
-      have h1 := (List.take_append_drop idx img).symm
-      have h2 : img.drop idx = img[idx]'hi :: img.drop (idx + 1) := List.drop_eq_getElem_cons hi
-      rw [h2] at h1
-      exact h1
+    have hsplit : img = img.take idx ++ img[idx]'hi :: img.drop (idx + 1) := by simp
     have hlen_t : (img.take idx).length = idx := by rw [List.length_take]; omega
     have hds_eq : diffStream t otop act 0 img =
         diffStream t otop act 0 (img.take idx) ++
@@ -1170,8 +1027,7 @@ theorem dimgWord_eq_orig {t : Template} (ht : t.Valid) (img : List UInt64)
       rw [← hsplit, Nat.zero_add, hlen_t] at h1
       rw [h1]
       simp [diffStream, hm]
-    rw [hds_eq, ← diffStream_length t otop act 0 (img.take idx)]
-    simp [List.getD_eq_getElem?_getD]
+    rw [hds_eq, <- diffStream_length t otop act 0 (img.take idx)]; simp [List.getD_eq_getElem?_getD]
 
 /-- **`rt_acr_dimg_word` matches `rt_acr_dimg_unpack` without unpacking the whole image**:
     for every `idx < img.length`, `dimgWord` equals the word produced by `dimgRestore`. -/
@@ -1222,8 +1078,7 @@ theorem mut_skipz_omitting_rel_corrupts_toprel :
     let t := stplNew [savedSp] otop act
     buggySkipzBaseWord t otop act (fun _ => 0) 0 = otop ∧
     buggySkipzBaseWord t otop act (fun _ => 0) 0 ≠ savedSp ∧
-    unpackBaseWord t otop act true (fun _ => 0) 0 = savedSp := by
-  decide
+    unpackBaseWord t otop act true (fun _ => 0) 0 = savedSp := by decide +kernel
 
 /-- Mutation 1a also corrupts `ActRel` pointers when `t.vals idx ≠ 0` (e.g., `act + 64`). -/
 theorem mut_skipz_omitting_rel_corrupts_actrel :
@@ -1233,8 +1088,7 @@ theorem mut_skipz_omitting_rel_corrupts_actrel :
     let t := stplNew [actField] otop act
     buggySkipzBaseWord t otop act (fun _ => 0) 0 = act ∧
     buggySkipzBaseWord t otop act (fun _ => 0) 0 ≠ actField ∧
-    unpackBaseWord t otop act true (fun _ => 0) 0 = actField := by
-  decide
+    unpackBaseWord t otop act true (fun _ => 0) 0 = actField := by decide +kernel
 
 /-- **Mutation 1b (buggy `rt_acr_dimg_pack` omitting `rt_acr_dimg_relchk`)**:
     comparing only `v ≠ t.vals idx` without rechecking `rtw`/`raw` against `otop`/`act` causes
@@ -1256,40 +1110,26 @@ theorem mut_no_relchk_silently_corrupts_and_bloats :
     packMismatchBit t otop2 act 0 dt = true ∧
     -- Spurious diff: matching relocated pointer otop2 - 64 is falsely marked mismatched by buggy pack!
     buggyPackMismatchNoRelchk t 0 (otop2 - 64) = true ∧
-    packMismatchBit t otop2 act 0 (otop2 - 64) = false := by
-  decide
+    packMismatchBit t otop2 act 0 (otop2 - 64) = false := by decide +kernel
 
 /-- `skipz = 0` and `skipz = 1` produce identical words everywhere on a demand-zero TC. -/
 theorem unpackBaseWord_skipz_agree {t : Template} (ht : t.Valid) (otop act : UInt64)
     {idx : Nat} (hi : idx < t.nw) :
     unpackBaseWord t otop act true (fun _ => 0) idx =
-      unpackBaseWord t otop act false (fun _ => 0) idx := by
-  rw [unpackBaseWord_skipz1 ht otop act hi, unpackBaseWord_skipz0 ht otop act (fun _ => 0) hi]
+      unpackBaseWord t otop act false (fun _ => 0) idx := by simp_all [unpackBaseWord_skipz0, unpackBaseWord_skipz1]
 
 /-- `classifyWord` classifies `otop` itself and `otop - 64` as `TopRel`. -/
 theorem classifyWord_otop_self (otop act : UInt64) :
-    classifyWord otop otop act = .topRel := by
-  unfold classifyWord topRelHalf topRelSpan
-  have hsub : otop - otop = 0 := by
-    apply UInt64.eq_of_toBitVec_eq
-    change otop.toBitVec - otop.toBitVec = 0#64
-    exact BitVec.sub_self otop.toBitVec
-  rw [hsub]
-  simp
+    classifyWord otop otop act = .topRel := by simp [classifyWord, topRelHalf, topRelSpan]
 
 /-- `classifyWord` classifies `act` itself as `ActRel` whenever `act` is outside the 1 MiB `TopRel`
     window around `otop`. -/
 theorem classifyWord_act_self (otop act : UInt64)
     (hfar : ¬ ((act - otop) + topRelHalf < topRelSpan)) :
     classifyWord act otop act = .actRel := by
-  unfold classifyWord
-  simp only [hfar, ↓reduceIte]
-  have hsub : act - act = 0 := by
-    apply UInt64.eq_of_toBitVec_eq
-    change act.toBitVec - act.toBitVec = 0#64
-    exact BitVec.sub_self act.toBitVec
-  rw [hsub]
-  decide
+  unfold classifyWord; simp only [hfar, reduceIte]
+  have hsub : act - act = 0 := by simp
+  rw [hsub] <;> trivial
 
 /-- `rt_acr_dimg_pack` over two consecutive slices equals packing their concatenation
     (justifying `rt_acr_dimg_try`'s 6 sequential `rt_acr_dimg_pack` calls). -/
@@ -1305,12 +1145,10 @@ theorem packSlice_append (t : Template) (otop act : UInt64) (lim : Nat)
   | cons v vs ih =>
     simp only [List.cons_append, List.length_cons, packSlice]
     cases hm : packMismatchBit t otop act idx v
-    · simp only [Bool.false_eq_true, ↓reduceIte]
-      have h1 := ih (idx + 1) bm stream q hq
+    . simp only [Bool.false_eq_true, reduceIte]; have h1 := ih (idx + 1) bm stream q hq
       have heq : idx + 1 + vs.length = idx + (vs.length + 1) := by omega
       simpa [heq] using h1
-    · simp only [↓reduceIte]
-      by_cases hgt : q + 8 > lim
+    . simp only [reduceIte]; by_cases hgt : q + 8 > lim
       · simp [hgt]
       · simp only [hgt, ↓reduceIte]
         have h1 := ih (idx + 1) (upd bm idx true) (stream ++ [v]) (q + 8) (by omega)
@@ -1328,9 +1166,7 @@ theorem dimgWord_fresh_exact (img : List UInt64) (off lim : Nat) (otop act : UIn
 /-- When `packed.bm idx = false`, `dimgWord` directly equals `expectedWord` without touching `stream`. -/
 theorem dimgWord_eq_expected_of_bm_false (t : Template) (packed : PackedImg) (otop act : UInt64)
     {idx : Nat} (hbm : packed.bm idx = false) :
-    dimgWord t packed otop act idx = expectedWord t otop act idx := by
-  unfold dimgWord expectedWord
-  simp [hbm]
+    dimgWord t packed otop act idx = expectedWord t otop act idx := by simp_all [dimgWord, expectedWord]
 
 /-- Explicit 6-call `rt_acr_dimg_try` (`src/xa_acr_runtime_sched.aln:2615-2620`) packing the
     5 TC ranges followed by the stack range `[110, 110 + stackWords)`. -/
@@ -1358,23 +1194,14 @@ def dimgTry6 (t : Template) (img : List UInt64) (off lim : Nat) (otop act : UInt
 
 /-- Helper: chaining `take a` and `drop a |>.take b` equals `take (a + b)`. -/
 private theorem take_append_drop_take {α : Type} (l : List α) (a b : Nat) :
-    l.take a ++ (l.drop a).take b = l.take (a + b) := by
-  induction l generalizing a with
-  | nil => simp
-  | cons x xs ih =>
-    cases a with
-    | zero => simp
-    | succ a' =>
-      simp only [List.take_succ_cons, List.drop_succ_cons, List.cons_append, Nat.succ_add]
-      exact congrArg (x :: ·) (ih a')
+    l.take a ++ (l.drop a).take b = l.take (a + b) := by grind
 
 /-- **6-range `rt_acr_dimg_try` equivalence**: packing the 5 TC ranges and the stack range
     sequentially produces the exact same bitmap, stream, and end pointer as single-pass `dimgTry`. -/
 theorem dimgTry6_eq_dimgTry (t : Template) (stackWords : Nat) (img : List UInt64)
     (off lim : Nat) (otop act : UInt64) (hlen : img.length = imageWordCount stackWords) :
     dimgTry6 t img off lim otop act = dimgTry t img off lim otop act := by
-  unfold dimgTry6 dimgTry
-  by_cases hq0 : off + bitmapWords img.length * 8 > lim
+  unfold dimgTry6 dimgTry; by_cases hq0 : off + bitmapWords img.length * 8 > lim
   · simp [hq0]
   · simp only [hq0, ↓reduceIte]
     have hqle : off + bitmapWords img.length * 8 ≤ lim := by omega
@@ -1390,8 +1217,7 @@ theorem dimgTry6_eq_dimgTry (t : Template) (stackWords : Nat) (img : List UInt64
       packSlice t otop act lim 0 (img.take 77) (fun _ => false) [] (off + bitmapWords img.length * 8) := by
       have ha := packSlice_append t otop act lim 0 (img.take 14) ((img.drop 14).take 63) (fun _ => false) []
         (off + bitmapWords img.length * 8) hqle
-      rw [Nat.zero_add, hl14, take_append_drop_take img 14 63] at ha
-      exact ha
+      rw [Nat.zero_add, hl14, take_append_drop_take img 14 63] at ha <;> omega
     have step2 : ∀ (p : Option (PackedImg × Nat)),
         p = packSlice t otop act lim 0 (img.take 77) (fun _ => false) [] (off + bitmapWords img.length * 8) →
         (match p with
@@ -1401,8 +1227,7 @@ theorem dimgTry6_eq_dimgTry (t : Template) (stackWords : Nat) (img : List UInt64
       intro p hp; rw [hp]
       have ha := packSlice_append t otop act lim 0 (img.take 77) ((img.drop 77).take 4) (fun _ => false) []
         (off + bitmapWords img.length * 8) hqle
-      rw [Nat.zero_add, hl77, take_append_drop_take img 77 4] at ha
-      exact ha
+      rw [Nat.zero_add, hl77, take_append_drop_take img 77 4] at ha <;> omega
     have step3 : ∀ (p : Option (PackedImg × Nat)),
         p = packSlice t otop act lim 0 (img.take 81) (fun _ => false) [] (off + bitmapWords img.length * 8) →
         (match p with
@@ -1412,8 +1237,7 @@ theorem dimgTry6_eq_dimgTry (t : Template) (stackWords : Nat) (img : List UInt64
       intro p hp; rw [hp]
       have ha := packSlice_append t otop act lim 0 (img.take 81) ((img.drop 81).take 8) (fun _ => false) []
         (off + bitmapWords img.length * 8) hqle
-      rw [Nat.zero_add, hl81, take_append_drop_take img 81 8] at ha
-      exact ha
+      rw [Nat.zero_add, hl81, take_append_drop_take img 81 8] at ha <;> omega
     have step4 : ∀ (p : Option (PackedImg × Nat)),
         p = packSlice t otop act lim 0 (img.take 89) (fun _ => false) [] (off + bitmapWords img.length * 8) →
         (match p with
@@ -1423,8 +1247,7 @@ theorem dimgTry6_eq_dimgTry (t : Template) (stackWords : Nat) (img : List UInt64
       intro p hp; rw [hp]
       have ha := packSlice_append t otop act lim 0 (img.take 89) ((img.drop 89).take 21) (fun _ => false) []
         (off + bitmapWords img.length * 8) hqle
-      rw [Nat.zero_add, hl89, take_append_drop_take img 89 21] at ha
-      exact ha
+      rw [Nat.zero_add, hl89, take_append_drop_take img 89 21] at ha <;> omega
     have step5 : ∀ (p : Option (PackedImg × Nat)),
         p = packSlice t otop act lim 0 (img.take 110) (fun _ => false) [] (off + bitmapWords img.length * 8) →
         (match p with
@@ -1434,8 +1257,7 @@ theorem dimgTry6_eq_dimgTry (t : Template) (stackWords : Nat) (img : List UInt64
       intro p hp; rw [hp]
       have ha := packSlice_append t otop act lim 0 (img.take 110) (img.drop 110) (fun _ => false) []
         (off + bitmapWords img.length * 8) hqle
-      rw [Nat.zero_add, hl110, List.take_append_drop] at ha
-      exact ha
+      rw [Nat.zero_add, hl110, List.take_append_drop] at ha <;> omega
     have m2 : (match packSlice t otop act lim 0 (img.take 14) (fun _ => false) [] (off + bitmapWords img.length * 8) with
       | none => none
       | some (p0, q1) =>
@@ -1503,9 +1325,7 @@ theorem dimgTry6_eq_dimgTry (t : Template) (stackWords : Nat) (img : List UInt64
 theorem classifyWord_topRel_precedes_actRel (v otop act : UInt64)
     (htop : (v - otop) + topRelHalf < topRelSpan)
     (_hact : v - act < actRelSpan) :
-    classifyWord v otop act = .topRel := by
-  unfold classifyWord
-  simp [htop]
+    classifyWord v otop act = .topRel := by simp_all [classifyWord]
 
 /-- Concrete witness of `TopRel` precedence over `ActRel` with distinct `otop ≠ act`:
     `v = act + 64` lies inside both `[otop - 1 MiB, otop + 1 MiB)` and `[act, act + 256)`,
@@ -1517,8 +1337,7 @@ theorem classifyWord_topRel_precedes_actRel_distinct :
     otop ≠ act ∧
     (v - otop) + topRelHalf < topRelSpan ∧
     v - act < actRelSpan ∧
-    classifyWord v otop act = .topRel := by
-  decide
+    classifyWord v otop act = .topRel := by decide +kernel
 
 /-- Exact `TopRel` 2 MiB window boundaries (`[otop - 1048576, otop + 1048575]`). -/
 theorem classifyWord_topRel_boundaries :
@@ -1527,8 +1346,7 @@ theorem classifyWord_topRel_boundaries :
     classifyWord (otop - 1048576) otop act = .topRel ∧
     classifyWord (otop + 1048575) otop act = .topRel ∧
     classifyWord (otop + 1048576) otop act = .abs ∧
-    classifyWord (otop - 1048577) otop act = .abs := by
-  decide
+    classifyWord (otop - 1048577) otop act = .abs := by decide +kernel
 
 /-- Exact `ActRel` 256-byte window boundaries (`[act, act + 255]`) outside `TopRel`. -/
 theorem classifyWord_actRel_boundaries :
@@ -1536,8 +1354,7 @@ theorem classifyWord_actRel_boundaries :
     let act  : UInt64 := 0x600000001000
     classifyWord act otop act = .actRel ∧
     classifyWord (act + 255) otop act = .actRel ∧
-    classifyWord (act + 256) otop act = .abs := by
-  decide
+    classifyWord (act + 256) otop act = .abs := by decide +kernel
 
 /-- Baseline allowance in `rt_acr_dimg_scan` (`src/xa_acr_runtime_sched.aln:2675-2677`):
     `nw8 = nw / 8`; before a baseline (`base = 0`), allows `2 * nw8` (`nw/4`); once a baseline
@@ -1558,33 +1375,21 @@ theorem scanAllow_initial (nw : Nat) : scanAllow nw 0 = 2 * (nw / 8) := by
 
 /-- With a recorded baseline (`base > 0`), `scanAllow` is exact `max (base + 15) (nw / 8)`. -/
 theorem scanAllow_with_base (nw base : Nat) (hb : base > 0) :
-    scanAllow nw base = max (base + 15) (nw / 8) := by
-  unfold scanAllow
-  have hne : base ≠ 0 := by omega
-  by_cases hgt : base + 15 > nw / 8
-  · simp [hne, hgt]; omega
-  · simp [hne, hgt]; omega
+    scanAllow nw base = max (base + 15) (nw / 8) := by grind [scanAllow]
 
 /-- `rt_acr_dimg_scan` never passes an effective limit above `lim` (both strict and non-strict). -/
 theorem scanEffLim_le_lim (lim q0 nw base : Nat) (strict : Bool) :
     scanEffLim lim q0 nw base strict ≤ lim := by
-  unfold scanEffLim
-  cases strict
-  · simp
-  · by_cases h : lim < q0 + scanAllow nw base * 8
-    · simp [h]
-    · simp [h]; omega
+  grind [scanAllow, scanEffLim]
 
 /-- Non-strict `rt_acr_dimg_scan` (`strict = false`) uses the full block limit `lim`. -/
 theorem scanEffLim_nonstrict (lim q0 nw base : Nat) :
-    scanEffLim lim q0 nw base false = lim := by
-  simp [scanEffLim]
+    scanEffLim lim q0 nw base false = lim := by rfl
 
 /-- MRU slot probe order `(mru + s) % 8` in `rt_acr_dimg_scan` (`:2672`) stays in `0..7` and
     is injective over `s < 8` (every one of the 8 template slots is probed once). -/
 theorem scanProbe_bijective (mru : Nat) {s1 s2 : Nat} (h1 : s1 < 8) (h2 : s2 < 8)
-    (heq : (mru + s1) % 8 = (mru + s2) % 8) : s1 = s2 := by
-  omega
+    (heq : (mru + s1) % 8 = (mru + s2) % 8) : s1 = s2 := by omega
 
 /-- Model of `rt_acr_dimg_free_slot` (`src/xa_acr_runtime_sched.aln:2718`): returns the first
     empty slot in `0..7` without changing `cursor`, else round-robin `cursor % 8` with `cursor + 1`. -/
@@ -1605,10 +1410,7 @@ private theorem dimgFreeSlotAux_lt_8 (occupied : Nat → Bool) :
   induction n with
   | zero => intro k _ h; simp [dimgFreeSlotAux] at h
   | succ n ih =>
-    intro k hn h
-    unfold dimgFreeSlotAux at h
-    dsimp only at h
-    split at h
+    intro k hn h; unfold dimgFreeSlotAux at h; dsimp only at h; split at h
     · cases h; omega
     · exact ih k (by omega) h
 
@@ -1623,12 +1425,7 @@ theorem dimgFreeSlot_lt_8 (occupied : Nat → Bool) (cursor : Nat) :
 /-- When all 8 slots are occupied, `dimgFreeSlot` returns `(cursor % 8, cursor + 1)`. -/
 theorem dimgFreeSlot_all_full (occupied : Nat → Bool) (cursor : Nat)
     (hfull : ∀ i, i < 8 → occupied i = true) :
-    dimgFreeSlot occupied cursor = (cursor % 8, cursor + 1) := by
-  have haux : dimgFreeSlotAux occupied 8 = none := by
-    simp [dimgFreeSlotAux, hfull 0 (by omega), hfull 1 (by omega), hfull 2 (by omega),
-          hfull 3 (by omega), hfull 4 (by omega), hfull 5 (by omega), hfull 6 (by omega),
-          hfull 7 (by omega)]
-  simp [dimgFreeSlot, haux]
+    dimgFreeSlot occupied cursor = (cursor % 8, cursor + 1) := by simp_all [dimgFreeSlot, dimgFreeSlotAux]
 
 end DimgCodecSafety
 
@@ -1683,69 +1480,47 @@ def decodeHintKey (e : Nat) : Nat := e >>> 8
 def decodeHintClass (e : Nat) : Int := Int.ofNat (e &&& 255) - 1
 
 /-- Constant mask check: `1099511627775 = 2^40 - 1`. -/
-theorem hkeyMask_eq : hkeyMask = 2 ^ 40 - 1 := by decide
+theorem hkeyMask_eq : hkeyMask = 2 ^ 40 - 1 := by decide +kernel
 
 /-- **`hkey` strict 27-bit bound**: for every `rt_acr_park_evac` shape (`stkEst <= 1952`,
     `hlen <= 1024`), `hkey < 2^27 < 2^40`. -/
 theorem shapeKey_lt_2pow27 {stkEst hlen : Nat} (hs : stkEst ≤ 1952) (hh : hlen ≤ 1024) :
-    shapeKey stkEst hlen < 2 ^ 27 := by
-  unfold shapeKey
-  rw [Nat.shiftLeft_eq]
-  omega
+    shapeKey stkEst hlen < 2 ^ 27 := by (simp [shapeKey] at *; omega)
 
 /-- Every valid `rt_acr_park_evac` `hkey` fits strictly below `2^40` (bit 40 is always clear). -/
 theorem shapeKey_lt_2pow40 {stkEst hlen : Nat} (hs : stkEst ≤ 1952) (hh : hlen ≤ 1024) :
-    shapeKey stkEst hlen < 2 ^ 40 := by
-  have h27 := shapeKey_lt_2pow27 hs hh
-  omega
+    shapeKey stkEst hlen < 2 ^ 40 := by grind [shapeKey_lt_2pow27]
 
 /-- `shapeKey` is injective on all pairs with `hlen < 2^16` (including all `hlen <= 1024`). -/
 theorem shapeKey_injective {s1 h1 s2 h2 : Nat} (hh1 : h1 < 2 ^ 16) (hh2 : h2 < 2 ^ 16)
     (heq : shapeKey s1 h1 = shapeKey s2 h2) : s1 = s2 ∧ h1 = h2 := by
-  unfold shapeKey at heq
-  rw [Nat.shiftLeft_eq, Nat.shiftLeft_eq] at heq
-  omega
+  simp_all [shapeKey] <;> omega
 
 /-- `encodeBlk56` is exact addition when `hkey < 2^40`. -/
 theorem encodeBlk56_eq_add {hkey : Nat} (hk : hkey < 2 ^ 40) (hinted : Bool) :
     encodeBlk56 hkey hinted = hkey + (if hinted then 2 ^ 40 else 0) := by
-  unfold encodeBlk56
-  cases hinted
+  unfold encodeBlk56; cases hinted
   · simp
   · simp only [↓reduceIte]
-    rw [Nat.or_comm, nat_shl_or_eq_add 1 hkey 40 hk]
-    omega
+    rw [Nat.or_comm, nat_shl_or_eq_add 1 hkey 40 hk] <;> omega
 
 /-- **`blk+56` bitfield projection (`hinted`)**: `(blk+56) >>> 40` recovers `1` iff `hinted = true`,
     `0` iff `hinted = false`, with zero interference from `hkey`. -/
 theorem blk56_proj_hinted {stkEst hlen : Nat} (hs : stkEst ≤ 1952) (hh : hlen ≤ 1024)
     (hinted : Bool) :
     decodeBlk56Hinted (encodeBlk56 (shapeKey stkEst hlen) hinted) = (if hinted then 1 else 0) := by
-  have hk := shapeKey_lt_2pow40 hs hh
-  unfold decodeBlk56Hinted
+  have hk := shapeKey_lt_2pow40 hs hh; unfold decodeBlk56Hinted
   rw [encodeBlk56_eq_add hk hinted, Nat.shiftRight_eq_div_pow]
-  cases hinted
-  · simp only [Bool.false_eq_true, ↓reduceIte, Nat.add_zero]
-    exact Nat.div_eq_of_lt hk
-  · simp only [↓reduceIte]
-    have hdiv : (shapeKey stkEst hlen + 2 ^ 40) / 2 ^ 40 = 1 := by
-      have h1 : shapeKey stkEst hlen + 2 ^ 40 = shapeKey stkEst hlen + 1 * 2 ^ 40 := by omega
-      rw [h1, Nat.add_mul_div_right _ _ (by decide), Nat.div_eq_of_lt hk]
-    exact hdiv
+  cases hinted <;> simp_all
 
 /-- **`blk+56` bitfield projection (`hkey`)**: `(blk+56) &&& (2^40 - 1)` recovers `hkey` exactly,
     regardless of the bit-40 `hinted` flag. -/
 theorem blk56_proj_hkey {stkEst hlen : Nat} (hs : stkEst ≤ 1952) (hh : hlen ≤ 1024)
     (hinted : Bool) :
     decodeBlk56Key (encodeBlk56 (shapeKey stkEst hlen) hinted) = shapeKey stkEst hlen := by
-  have hk := shapeKey_lt_2pow40 hs hh
-  unfold decodeBlk56Key
+  have hk := shapeKey_lt_2pow40 hs hh; unfold decodeBlk56Key
   rw [encodeBlk56_eq_add hk hinted, hkeyMask_eq, Nat.and_two_pow_sub_one_eq_mod]
-  cases hinted
-  · simp only [Bool.false_eq_true, ↓reduceIte, Nat.add_zero]
-    exact Nat.mod_eq_of_lt hk
-  · simp only [↓reduceIte, Nat.add_mod_right]
-    exact Nat.mod_eq_of_lt hk
+  cases hinted <;> simp_all
 
 /-- **`acr_dimg_hints` entry round-trip**: for any valid key (`< 2^27`) and class `nc ∈ [-1, 31]`,
     `(key <<< 8) ||| (nc + 1)` decodes back to `(key, nc)` and fits strictly inside 64 bits. -/
@@ -1770,13 +1545,11 @@ theorem hintEntry_roundtrip {key : Nat} {nc : Int} (hk : key < 2 ^ 27)
 
 /-- `learnClass u` always allocates a class with at least 32 bytes of slack over `u`. -/
 theorem learnClass_covers_slack (u : Nat) : u + 32 ≤ classCap (learnClass u) := by
-  unfold classCap learnClass
-  omega
+  unfold classCap learnClass; omega
 
 /-- `learnClass u` always covers `u` itself. -/
 theorem learnClass_covers (u : Nat) : u ≤ classCap (learnClass u) := by
-  have h := learnClass_covers_slack u
-  omega
+  grind [learnClass_covers_slack]
 
 /-- Exact upper-32-byte threshold characterizing when `learnClass u` exceeds a fitting class `c`:
     for `u <= classCap c`, `learnClass u = c + 1` iff `u > 64 * c + 32`, and `learnClass u <= c`
@@ -1784,16 +1557,14 @@ theorem learnClass_covers (u : Nat) : u ≤ classCap (learnClass u) := by
 theorem learnClass_exceeds_cls_iff (c u : Nat) (hfit : u ≤ classCap c) :
     (learnClass u = c + 1 ↔ 64 * c + 32 < u) ∧
     (learnClass u ≤ c ↔ u ≤ 64 * c + 32) := by
-  unfold classCap at hfit
-  unfold learnClass
-  constructor <;> constructor <;> omega
+  simp_all [classCap, learnClass] <;> omega
 
 /-- Concrete `38157f8bb` arithmetic: `296 B <= 320 B` (`classCap 4`) computes `learnClass 296 = 5`,
     and `368 B <= 384 B` (`classCap 5`) computes `learnClass 368 = 6`. -/
 theorem ratchet_numbers_exact :
     296 ≤ classCap 4 ∧ learnClass 296 = 5 ∧
     368 ≤ classCap 5 ∧ learnClass 368 = 6 := by
-  decide
+  decide +kernel
 
 /-- Pure model of the 64-entry `acr_dimg_hints` table (`slot -> (key, cls)` where `cls = -1` is sparse). -/
 abbrev HintTable := Nat → Option (Nat × Int)
@@ -1818,64 +1589,35 @@ def dimgLearn (slotOf : Nat → Nat) (tbl : HintTable) (key : Nat) (cls : Int) :
 /-- `rt_acr_dimg_hint` never returns a class larger than the sparse estimate `scls`. -/
 theorem dimgHint_le_sparse (slotOf : Nat → Nat) (tbl : HintTable) (key scls : Nat) :
     dimgHint slotOf tbl key scls ≤ scls := by
-  unfold dimgHint
-  cases tbl (slotOf key) with
-  | none => exact Nat.le_refl _
-  | some p =>
-    rcases p with ⟨k, hc⟩
-    dsimp only
-    split
-    · rename_i h
-      simp only [Bool.and_eq_true, decide_eq_true_eq] at h
-      have hto : Int.ofNat hc.toNat = hc := Int.toNat_of_nonneg (by omega)
-      have hlt : hc < Int.ofNat scls := h.2
-      have hle : Int.ofNat hc.toNat ≤ Int.ofNat scls := by rw [hto]; omega
-      exact Int.ofNat_le.mp hle
-    · exact Nat.le_refl _
+  grind [dimgHint]
 
 /-- `rt_acr_dimg_learn(key, -1)` unconditionally resets `key`'s slot to `-1`. -/
 theorem dimgLearn_neg1_resets (slotOf : Nat → Nat) (tbl : HintTable) (key : Nat) :
     dimgLearn slotOf tbl key (-1) (slotOf key) = some (key, -1) := by
-  unfold dimgLearn
-  rw [upd_same]
+  unfold dimgLearn; rw [upd_same]
   cases tbl (slotOf key) with
   | none => rfl
   | some p => simp
 
 /-- After `rt_acr_dimg_learn(key, -1)`, `rt_acr_dimg_hint(key, scls)` returns `scls` (unhinted). -/
 theorem dimgHint_after_learn_neg1 (slotOf : Nat → Nat) (tbl : HintTable) (key scls : Nat) :
-    dimgHint slotOf (dimgLearn slotOf tbl key (-1)) key scls = scls := by
-  unfold dimgHint
-  rw [dimgLearn_neg1_resets]
-  simp
+    dimgHint slotOf (dimgLearn slotOf tbl key (-1)) key scls = scls := by simp_all [dimgHint, dimgLearn_neg1_resets]
 
 /-- For non-negative `cls`, `rt_acr_dimg_learn` never lowers an existing hint for the same `key`. -/
 theorem dimgLearn_monotone_nonneg (slotOf : Nat → Nat) (tbl : HintTable) (key : Nat)
     {old cls : Int} (hcur : tbl (slotOf key) = some (key, old)) (hcls : 0 ≤ cls) :
     dimgLearn slotOf tbl key cls (slotOf key) = some (key, max old cls) := by
   unfold dimgLearn
-  rw [upd_same, hcur]
-  have hge : decide (cls ≥ 0) = true := by simp [hcls]
-  simp only [beq_self_eq_true, hge, Bool.true_and]
-  by_cases hgt : old > cls
-  · have hmax : max old cls = old := Int.max_eq_left (by omega)
-    simp [hgt, hmax]
-  · have hmax : max old cls = cls := Int.max_eq_right (by omega)
-    simp [hgt, hmax]
+  rw [upd_same, hcur] <;> (simp_all; omega)
 
 /-- After learning `0 <= c < scls` into an empty or `-1` slot for `key`, `dimgHint` returns `c`. -/
 theorem dimgHint_after_learn_fresh (slotOf : Nat → Nat) (tbl : HintTable) (key c scls : Nat)
     (hprev : tbl (slotOf key) = none ∨ tbl (slotOf key) = some (key, -1)) (hlt : c < scls) :
     dimgHint slotOf (dimgLearn slotOf tbl key (Int.ofNat c)) key scls = c := by
-  unfold dimgHint dimgLearn
-  rw [upd_same]
+  unfold dimgHint dimgLearn; rw [upd_same]
   rcases hprev with h | h
+  . simp_all
   · rw [h]
-    simp only [beq_self_eq_true, Bool.true_and, Bool.and_eq_true, decide_eq_true_eq]
-    have hcond : (0 : Int) ≤ (c : Int) ∧ (c : Int) < (scls : Int) := by omega
-    simp [hcond]
-  · rw [h]
-    simp only [beq_self_eq_true, Bool.true_and, Bool.and_eq_true, decide_eq_true_eq]
     have hnot : ¬ ((c : Int) < -1) := by omega
     have hcond : (0 : Int) ≤ (c : Int) ∧ (c : Int) < (scls : Int) := by omega
     simp [hnot, hcond]
@@ -1883,9 +1625,7 @@ theorem dimgHint_after_learn_fresh (slotOf : Nat → Nat) (tbl : HintTable) (key
 /-- `dimgLearn` on a key in a different slot leaves `slotOf key` untouched. -/
 theorem dimgLearn_other_slot (slotOf : Nat → Nat) (tbl : HintTable) {k1 k2 : Nat} (cls : Int)
     (hdiff : slotOf k1 ≠ slotOf k2) :
-    dimgLearn slotOf tbl k2 cls (slotOf k1) = tbl (slotOf k1) := by
-  unfold dimgLearn
-  exact upd_other tbl _ hdiff
+    dimgLearn slotOf tbl k2 cls (slotOf k1) = tbl (slotOf k1) := by simp_all [dimgLearn, upd_other]
 
 /-- Template arena limit constants from `rt_acr_stpl_alloc` (`src/xa_acr_runtime_sched.aln:2446`):
     64 chunks of 64 KiB = 4 MiB (`4194304` bytes). In `HintSys`, each fresh template charges one
@@ -1897,7 +1637,7 @@ def arenaMaxBytes : Nat := 4194304
 def arenaMaxChunks : Nat := 64
 
 /-- `64 * 65536 = 4194304` (exact 4 MiB arena cap). -/
-theorem arena_cap_exact : arenaMaxChunks * arenaChunkBytes = arenaMaxBytes := by decide
+theorem arena_cap_exact : arenaMaxChunks * arenaChunkBytes = arenaMaxBytes := by decide +kernel
 
 /-- Protocol mode distinguishing the fixed `38157f8bb` runtime from the pre-fix buggy protocol. -/
 inductive HintMode where
@@ -2066,31 +1806,26 @@ structure HintInv (s : HintSys) : Prop where
 theorem stepHint_preserves_inv {mode : HintMode} {slotOf : Nat → Nat} {s s' : HintSys}
     {a : HintAct} (hi : HintInv s) (hstep : stepHint mode slotOf s a = some s') :
     HintInv s' := by
-  have hb := hi.bytes_eq
-  have hc := hi.chunks_le
-  have hbl := hi.bytes_le
+  have hb := hi.bytes_eq; have hc := hi.chunks_le; have hbl := hi.bytes_le
   have hsh := hi.delta_shrink_only_unhinted
   cases a <;> dsimp only [stepHint] at hstep
   · -- unhintedMatch
     split at hstep
     · cases hstep
       refine ⟨hb, hc, hbl, ?_⟩
-      intro e he hpath
-      simp only [List.mem_cons] at he
+      intro e he hpath; simp only [List.mem_cons] at he
       rcases he with rfl | hrest
       · rfl
       · exact hsh e hrest hpath
     · simp at hstep
   · -- unhintedFreshTpl
     split at hstep
-    · rename_i hcond
-      cases hstep
+    . rename_i hcond; cases hstep
       refine ⟨?_, ?_, ?_, ?_⟩
       · dsimp only; unfold arenaChunkBytes at *; omega
       · dsimp only; unfold arenaChunkBytes arenaMaxBytes arenaMaxChunks at *; omega
       · dsimp only; unfold arenaChunkBytes arenaMaxBytes at *; omega
-      · intro e he hpath
-        simp only [List.mem_cons] at he
+      . intro e he hpath; simp only [List.mem_cons] at he
         rcases he with rfl | hrest
         · rfl
         · exact hsh e hrest hpath
@@ -2099,22 +1834,19 @@ theorem stepHint_preserves_inv {mode : HintMode} {slotOf : Nat → Nat} {s s' : 
     split at hstep
     · cases hstep
       refine ⟨hb, hc, hbl, ?_⟩
-      intro e he hpath
-      simp only [List.mem_cons] at he
+      intro e he hpath; simp only [List.mem_cons] at he
       rcases he with rfl | hrest
       · rfl
       · exact hsh e hrest hpath
     · simp at hstep
   · -- unhintedFail
-    rename_i key scls sb
-    split at hstep
+    rename_i key scls sb; split at hstep
     · cases hstep
       refine ⟨hb, hc, hbl, ?_⟩
       cases sb with
       | none => exact hsh
       | some v =>
-        intro e he hpath
-        simp only [List.mem_cons] at he
+        intro e he hpath; simp only [List.mem_cons] at he
         rcases he with rfl | hrest
         · cases hpath
         · exact hsh e hrest hpath
@@ -2125,8 +1857,7 @@ theorem stepHint_preserves_inv {mode : HintMode} {slotOf : Nat → Nat} {s s' : 
     · simp at hstep
   · -- hintedFreshTpl
     split at hstep
-    · rename_i hcond
-      cases hstep
+    . rename_i hcond; cases hstep
       refine ⟨?_, ?_, ?_, hsh⟩ <;> dsimp only <;>
         unfold arenaChunkBytes arenaMaxBytes arenaMaxChunks at * <;> omega
     · simp at hstep
@@ -2135,15 +1866,13 @@ theorem stepHint_preserves_inv {mode : HintMode} {slotOf : Nat → Nat} {s s' : 
     · cases hstep; exact ⟨hb, hc, hbl, hsh⟩
     · simp at hstep
   · -- hintedFail
-    rename_i key scls sb
-    split at hstep
+    rename_i key scls sb; split at hstep
     · cases hstep
       refine ⟨hb, hc, hbl, ?_⟩
       cases sb with
       | none => exact hsh
       | some v =>
-        intro e he hpath
-        simp only [List.mem_cons] at he
+        intro e he hpath; simp only [List.mem_cons] at he
         rcases he with rfl | hrest
         · cases hpath
         · exact hsh e hrest hpath
@@ -2174,8 +1903,7 @@ theorem arena_full_blocks_new_tpl (mode : HintMode) (slotOf : Nat → Nat) (s : 
     (hfull : s.arenaBytes = arenaMaxBytes) (key scls usedBytes : Nat) :
     stepHint mode slotOf s (.unhintedFreshTpl key scls usedBytes) = none ∧
     stepHint mode slotOf s (.hintedFreshTpl key scls) = none := by
-  unfold stepHint
-  simp [hfull]
+  unfold stepHint; simp [hfull]
 
 /-- Predicate characterizing a fitting hinted park for `key` (match, fresh template, or
     arena-full fallback). -/
@@ -2196,27 +1924,15 @@ theorem faithful_hinted_fit_no_ratchet {slotOf : Nat → Nat} {s s' : HintSys} {
     s'.parkLog = (key, dimgHint slotOf s.tbl key 32, true) :: s.parkLog := by
   cases a with
   | hintedMatch k scls u =>
-    simp only [isFittingHintedPark] at hact
-    subst hact
-    unfold stepHint at hstep
-    dsimp only at hstep
-    split at hstep
+    subst hact; unfold stepHint at hstep; dsimp only at hstep; split at hstep
     · cases hstep; exact ⟨rfl, rfl, rfl⟩
     · simp at hstep
   | hintedFreshTpl k scls =>
-    simp only [isFittingHintedPark] at hact
-    subst hact
-    unfold stepHint at hstep
-    dsimp only at hstep
-    split at hstep
+    subst hact; unfold stepHint at hstep; dsimp only at hstep; split at hstep
     · cases hstep; exact ⟨rfl, rfl, rfl⟩
     · simp at hstep
   | hintedArenaFullMatch k scls =>
-    simp only [isFittingHintedPark] at hact
-    subst hact
-    unfold stepHint at hstep
-    dsimp only at hstep
-    split at hstep
+    subst hact; unfold stepHint at hstep; dsimp only at hstep; split at hstep
     · cases hstep; exact ⟨rfl, rfl, rfl⟩
     · simp at hstep
   | unhintedMatch _ _ _ | unhintedFreshTpl _ _ _ | unhintedArenaFullMatch _ _ _
@@ -2259,12 +1975,9 @@ theorem faithful_hinted_seq_no_ratchet {slotOf : Nat → Nat} (key : Nat)
   induction as with
   | nil =>
     intro s s' hrun
-    simp [runHint] at hrun
-    subst hrun
-    exact ⟨rfl, rfl, fun e he => Or.inl he⟩
+    simp [runHint] at hrun <;> simp_all
   | cons a as ih =>
-    intro s s' hrun
-    unfold runHint at hrun
+    intro s s' hrun; unfold runHint at hrun
     cases hs : stepHint .faithful slotOf s a with
     | none => simp [hs] at hrun
     | some sm =>
@@ -2275,13 +1988,11 @@ theorem faithful_hinted_seq_no_ratchet {slotOf : Nat → Nat} (key : Nat)
       refine ⟨hrest.1.trans h1.1, hrest.2.1.trans h1.2.1, ?_⟩
       intro e he
       rcases hrest.2.2 e he with hm | hnew
-      · rw [h1.2.2] at hm
-        simp only [List.mem_cons] at hm
+      . rw [h1.2.2] at hm; simp only [List.mem_cons] at hm
         rcases hm with rfl | hold
         · exact Or.inr rfl
         · exact Or.inl hold
-      · rw [h1.2.1] at hnew
-        exact Or.inr hnew
+      . rw [h1.2.1] at hnew; exact Or.inr hnew
 
 /-- **No hint deadlock (`dend == 0` -> `-1` fallback)**: when a hinted park fails to fit
     (`hintedFail`, e.g., arena full and delta overflows `lim`), `rt_acr_stk_detach` resets
@@ -2294,11 +2005,8 @@ theorem hintedFail_clears_hint_and_allows_relearn {mode : HintMode} {slotOf : Na
     ∀ u, u ≤ classCap scls → learnClass u < 32 →
       ∃ s2, stepHint mode slotOf s1 (.unhintedMatch key scls u) = some s2 ∧
         dimgHint slotOf s2.tbl key 32 = learnClass u := by
-  unfold stepHint at hfail
-  dsimp only at hfail
-  split at hfail
-  · rename_i hcond
-    cases hfail
+  unfold stepHint at hfail; dsimp only at hfail; split at hfail
+  . rename_i hcond; cases hfail
     have hclr : dimgHint slotOf (dimgLearn slotOf s.tbl key (-1)) key 32 = 32 :=
       dimgHint_after_learn_neg1 slotOf s.tbl key 32
     refine ⟨hclr, ?_⟩
@@ -2315,8 +2023,7 @@ theorem hintedFail_clears_hint_and_allows_relearn {mode : HintMode} {slotOf : Na
       shrinkLog := ⟨key, learnClass u, false, .delta⟩ :: s1'.shrinkLog
       parkLog := (key, scls, false) :: s1'.parkLog }
     refine ⟨s2, ?_, ?_⟩
-    · unfold stepHint
-      simp [s1', s2, shrinkLog1, hcond.1, hclr, hu]
+    . unfold stepHint; simp [s1', s2, shrinkLog1, hcond.1, hclr, hu]
     · exact dimgHint_after_learn_fresh slotOf (dimgLearn slotOf s.tbl key (-1)) key
         (learnClass u) 32 (Or.inr (dimgLearn_neg1_resets slotOf s.tbl key)) hlt
   · simp at hfail
@@ -2329,22 +2036,16 @@ theorem hintedFail_sparse_fallback_shrinks_hinted :
     let key := shapeKey 320 64
     ∃ s, HintReach .faithful slotOf s ∧
       ⟨key, sparseClass 512, true, .sparse⟩ ∈ s.shrinkLog := by
-  dsimp only
   cases h : runHint .faithful (fun k => k % 64) HintSys.init
       [ .unhintedMatch (shapeKey 320 64) 18 256, .hintedFail (shapeKey 320 64) 18 (some 512) ] with
-  | none =>
-    have hok : (runHint .faithful (fun k => k % 64) HintSys.init
-      [ .unhintedMatch (shapeKey 320 64) 18 256, .hintedFail (shapeKey 320 64) 18 (some 512) ]).isSome = true := by
-      decide
-    simp [h] at hok
+  | none => trivial
   | some s =>
     refine ⟨s, runHint_reach HintSys.init s _ HintReach.init h, ?_⟩
     have hmem : (match runHint .faithful (fun k => k % 64) HintSys.init
         [ .unhintedMatch (shapeKey 320 64) 18 256, .hintedFail (shapeKey 320 64) 18 (some 512) ] with
       | some st => decide (⟨shapeKey 320 64, sparseClass 512, true, .sparse⟩ ∈ st.shrinkLog)
-      | none => false) = true := by decide
-    rw [h] at hmem
-    exact of_decide_eq_true hmem
+      | none => false) = true := by decide +kernel
+    simp_all
 
 /-- **Pre-`38157f8bb` concrete ratchet counterexample**:
     without the `hinted == 0` guard in `rt_acr_dimg_store`, starting from an unhinted park
@@ -2366,8 +2067,7 @@ theorem mut_pre38157_ratchets_4_to_5_to_6 :
     (match runHint .buggyPre38157 slotOf HintSys.init (ratchetTrace key |>.take 2) with
      | some s => dimgHint slotOf s.tbl key 32 | none => 99) = 5 ∧
     (match runHint .buggyPre38157 slotOf HintSys.init (ratchetTrace key) with
-     | some s => dimgHint slotOf s.tbl key 32 | none => 99) = 6 := by
-  decide
+     | some s => dimgHint slotOf s.tbl key 32 | none => 99) = 6 := by decide +kernel
 
 /-- Faithful control on the `296 B <= 320 B` dirty-slot park: `.faithful` (`38157f8bb`) keeps
     `cls = 4` across repeated fitting dirty-slot parks (`296 B`, `312 B`, `320 B`). -/
@@ -2381,8 +2081,7 @@ theorem faithful_control_stays_at_class_4 :
         .hintedMatch key 18 320 ]
     (match runHint .faithful slotOf HintSys.init tr with
      | some s => (dimgHint slotOf s.tbl key 32, s.parkLog.map (fun x => x.2.1))
-     | none => (99, [])) = (4, [4, 4, 4, 18]) := by
-  decide
+     | none => (99, [])) = (4, [4, 4, 4, 18]) := by rfl
 
 /-- Lifting the buggy ratchet trace to reachability: there exists a reachable `.buggyPre38157`
     state where fitting parks ratcheted `cls` from `4` to `6`. -/
@@ -2390,15 +2089,12 @@ theorem mut_pre38157_ratchet_reachable :
     let slotOf := fun k => k % 64
     let key := shapeKey 296 0
     ∃ s, HintReach .buggyPre38157 slotOf s ∧ dimgHint slotOf s.tbl key 32 = 6 := by
-  dsimp only
   cases h : runHint .buggyPre38157 (fun k => k % 64) HintSys.init (ratchetTrace (shapeKey 296 0)) with
   | none =>
-    have hc := mut_pre38157_ratchets_4_to_5_to_6.2.2
-    simp [h] at hc
+    have hc := mut_pre38157_ratchets_4_to_5_to_6.2.2; simp [h] at hc
   | some s =>
     refine ⟨s, runHint_reach HintSys.init s _ HintReach.init h, ?_⟩
-    have hc := mut_pre38157_ratchets_4_to_5_to_6.2.2
-    simpa [h] using hc
+    have hc := mut_pre38157_ratchets_4_to_5_to_6.2.2; simpa [h] using hc
 
 /-- Derivation of `stk_est <= 1952` directly from `rt_acr_park_evac`'s pre-check
     (`src/xa_acr_runtime.aln:670`: `96 + (top - fpv) + sw_sz <= 2048`). -/
@@ -2412,19 +2108,15 @@ def snapOff (hlen : Nat) : Nat := 64 + ((hlen + 15) / 16) * 16
 
 theorem snapOff_aligned_and_bounds (hlen : Nat) :
     snapOff hlen % 16 = 0 ∧ 64 + hlen ≤ snapOff hlen ∧ snapOff hlen ≤ 64 + hlen + 15 := by
-  unfold snapOff
-  omega
+  unfold snapOff; omega
 
 /-- `sparseClass total` (`(total - 1) / 64`) is the tightest 64-byte block class covering `total > 0`. -/
 theorem sparseClass_tight {total : Nat} (hpos : total > 0) :
     total ≤ classCap (sparseClass total) ∧ classCap (sparseClass total) < total + 64 := by
-  unfold classCap sparseClass
-  omega
+  unfold classCap sparseClass; omega
 
 /-- Top-6-bit Fibonacci hash index `(w >>> 58)` on any 64-bit word (`w < 2^64`) lands in `0..63`. -/
-theorem hintSlot_lt_64 {w : Nat} (hw : w < 2 ^ 64) : w >>> 58 < 64 := by
-  rw [Nat.shiftRight_eq_div_pow]
-  omega
+theorem hintSlot_lt_64 {w : Nat} (hw : w < 2 ^ 64) : w >>> 58 < 64 := by omega
 
 /-- Outcome of `rt_acr_cblk_shrink` (`src/xa_acr_runtime_core.aln:720-748`). -/
 inductive ShrinkOutcome where
@@ -2451,48 +2143,25 @@ def cblkShrink (cls ncls hlen : Nat) (newest hasFree : Bool) : ShrinkOutcome :=
 /-- `rt_acr_cblk_shrink` is a no-op whenever `ncls >= cls` (never grows a block). -/
 theorem cblkShrink_noop_of_ge {cls ncls : Nat} (hge : ncls ≥ cls) (hlen : Nat)
     (newest hasFree : Bool) :
-    cblkShrink cls ncls hlen newest hasFree = .noop cls := by
-  simp [cblkShrink, hge]
+    cblkShrink cls ncls hlen newest hasFree = .noop cls := by simp_all [cblkShrink]
 
 /-- `rt_acr_cblk_shrink` relocates a block ONLY when `hlen == 0` (zero evacuated heap pointers,
     so no live stack root points into `blk+64`). -/
 theorem cblkShrink_relocate_requires_zero_hlen {cls ncls hlen : Nat} {newest hasFree : Bool}
     {c : Nat} (hrel : cblkShrink cls ncls hlen newest hasFree = .relocate c) :
     hlen = 0 ∧ hasFree = true ∧ c = ncls ∧ ncls < cls := by
-  unfold cblkShrink at hrel
-  by_cases hge : ncls ≥ cls
-  · simp [hge] at hrel
-  · simp only [hge, ↓reduceIte] at hrel
-    cases hasFree with
-    | false =>
-      simp only [Bool.false_and, Bool.false_eq_true, ↓reduceIte] at hrel
-      cases newest <;> simp at hrel
-    | true =>
-      by_cases hh : hlen = 0
-      · simp only [hh, beq_self_eq_true, Bool.and_self, ↓reduceIte, ShrinkOutcome.relocate.injEq] at hrel
-        exact ⟨hh, rfl, hrel.symm, by omega⟩
-      · have hbf : (hlen == 0) = false := beq_false_of_ne hh
-        simp only [hbf, Bool.and_false, Bool.false_eq_true, ↓reduceIte] at hrel
-        cases newest <;> simp at hrel
+  grind [cblkShrink]
 
 /-- When `hlen > 0`, `rt_acr_cblk_shrink` NEVER relocates the compact block. -/
 theorem cblkShrink_nonzero_hlen_no_relocate {cls ncls hlen : Nat} (hh : hlen > 0)
     (newest hasFree : Bool) (c : Nat) :
     cblkShrink cls ncls hlen newest hasFree ≠ .relocate c := by
-  intro hrel
-  have hz := (cblkShrink_relocate_requires_zero_hlen hrel).1
-  omega
+  intro hrel; have hz := (cblkShrink_relocate_requires_zero_hlen hrel).1; omega
 
 /-- `rt_acr_cblk_shrink` never increases the block's class (`resultClass <= cls`). -/
 theorem cblkShrink_class_le (cls ncls hlen : Nat) (newest hasFree : Bool) :
     (cblkShrink cls ncls hlen newest hasFree).resultClass ≤ cls := by
-  unfold cblkShrink
-  by_cases hge : ncls ≥ cls
-  · simp [hge, ShrinkOutcome.resultClass]
-  · simp only [hge, ↓reduceIte]
-    cases (hasFree && (hlen == 0))
-    · cases newest <;> simp [ShrinkOutcome.resultClass] <;> omega
-    · simp [ShrinkOutcome.resultClass]; omega
+  grind [ShrinkOutcome.resultClass, cblkShrink]
 
 /-- Unhinted fresh-template creation never modifies the hint table (a fresh template stores
     zero differing words and must not teach an artificially tiny class). -/
@@ -2500,8 +2169,7 @@ theorem unhintedFreshTpl_preserves_tbl {mode : HintMode} {slotOf : Nat → Nat} 
     {key scls usedBytes : Nat}
     (hstep : stepHint mode slotOf s (.unhintedFreshTpl key scls usedBytes) = some s') :
     s'.tbl = s.tbl := by
-  dsimp only [stepHint] at hstep
-  split at hstep
+  dsimp only [stepHint] at hstep; split at hstep
   · cases hstep; rfl
   · simp at hstep
 
@@ -2534,7 +2202,7 @@ def decodeDepth (h : Nat) : Nat := h >>> 48
 def decodePtr (h : Nat) : Nat := h &&& mlanePtrMask
 
 /-- Constant mask check: `281474976710655 = 2^48 - 1`. -/
-theorem mlanePtrMask_eq : mlanePtrMask = 2 ^ 48 - 1 := by decide
+theorem mlanePtrMask_eq : mlanePtrMask = 2 ^ 48 - 1 := by decide +kernel
 
 /-- For any 48-bit pointer (`ptr < 2^48`) and depth (`depth <= 4096`), `encodeHead` equals
     `depth * 2^48 + ptr`, decodes both fields exactly, and fits in 64 bits. -/
@@ -2545,37 +2213,22 @@ theorem mlaneHead_roundtrip {ptr depth : Nat} (hp : ptr < 2 ^ 48) (hd : depth �
   have hadd : encodeHead ptr depth = depth * 2 ^ 48 + ptr :=
     nat_shl_or_eq_add depth ptr 48 hp
   refine ⟨?_, ?_, ?_⟩
-  · unfold decodeDepth
-    rw [hadd, Nat.shiftRight_eq_div_pow, Nat.mul_comm depth (2 ^ 48),
-        Nat.mul_add_div (by decide), Nat.div_eq_of_lt hp, Nat.add_zero]
+  . unfold decodeDepth; omega
   · unfold decodePtr
     rw [hadd, mlanePtrMask_eq, Nat.and_two_pow_sub_one_eq_mod,
         Nat.mul_add_mod_self_right, Nat.mod_eq_of_lt hp]
-  · unfold mlaneMaxDepth at hd
-    rw [hadd]
-    omega
+  . unfold mlaneMaxDepth at hd; omega
 
 /-- `encodeHead ptr depth = 0` iff `ptr = 0 ∧ depth = 0` (when `ptr < 2^48`). -/
 theorem mlaneHead_zero_iff {ptr depth : Nat} (hp : ptr < 2 ^ 48) :
     encodeHead ptr depth = 0 ↔ ptr = 0 ∧ depth = 0 := by
-  rw [encodeHead, nat_shl_or_eq_add depth ptr 48 hp]
-  have hpos : 0 < 2 ^ 48 := Nat.two_pow_pos 48
-  constructor
-  · intro h
-    have hp0 : ptr = 0 := Nat.eq_zero_of_add_eq_zero_left h
-    have hd0 : depth * 2 ^ 48 = 0 := Nat.eq_zero_of_add_eq_zero_right h
-    rcases Nat.mul_eq_zero.mp hd0 with rfl | h2
-    · exact ⟨hp0, rfl⟩
-    · omega
-  · rintro ⟨rfl, rfl⟩
-    simp
+  (simp_all [encodeHead, nat_shl_or_eq_add]; omega)
 
 /-- A CAS increment `depth + 1` from `depth < 4096` stays strictly below `2^16`, so the 16-bit
     depth counter in `acr_mlane_head` can never wrap or overflow. -/
 theorem mlaneHead_depth_no_wrap {depth : Nat} (h : depth < mlaneMaxDepth) :
     depth + 1 ≤ mlaneMaxDepth ∧ depth + 1 < 2 ^ 16 := by
-  unfold mlaneMaxDepth at h ⊢
-  omega
+  simp_all [mlaneMaxDepth] <;> omega
 
 /-- Because 16-byte-aligned lane nodes have `ptr % 16 = 0` (`ptr % 2 = 0`), every open head word
     `encodeHead ptr depth` is even and strictly distinct from the empty frozen sentinel `1`,
@@ -2585,8 +2238,7 @@ theorem mlaneHead_freeze_bit_disjoint {ptr depth : Nat} (hp : ptr < 2 ^ 48) (hal
   have hadd : encodeHead ptr depth = depth * 2 ^ 48 + ptr :=
     nat_shl_or_eq_add depth ptr 48 hp
   refine ⟨?_, ?_, by decide⟩
-  · rw [hadd]; omega
-  · rw [hadd]; omega
+  all_goals omega
 
 /-- Iterative pointer-reversal loop of `rt_acr_mlane_reverse` (`src/xa_acr_runtime_sched.aln:2352`). -/
 def revLoop {α : Type} : List α → List α → List α
@@ -2601,24 +2253,19 @@ theorem revLoop_spec {α : Type} (prev cur : List α) :
     revLoop prev cur = cur.reverse ++ prev := by
   induction cur generalizing prev with
   | nil => simp [revLoop]
-  | cons x xs ih =>
-    simp [revLoop, ih, List.append_assoc]
+  | cons x xs ih => simp_all [revLoop]
 
 /-- `mlaneReverse` computes exact list reversal `c.reverse`. -/
 theorem mlaneReverse_eq_reverse {α : Type} (c : List α) :
-    mlaneReverse c = c.reverse := by
-  unfold mlaneReverse
-  rw [revLoop_spec, List.append_nil]
+    mlaneReverse c = c.reverse := by simp [mlaneReverse, revLoop_spec]
 
 /-- `mlaneReverse` preserves length (exact node count). -/
 theorem mlaneReverse_length {α : Type} (c : List α) :
-    (mlaneReverse c).length = c.length := by
-  rw [mlaneReverse_eq_reverse, List.length_reverse]
+    (mlaneReverse c).length = c.length := by simp_all [mlaneReverse_eq_reverse]
 
 /-- `mlaneReverse` is involutive. -/
 theorem mlaneReverse_involutive {α : Type} (c : List α) :
-    mlaneReverse (mlaneReverse c) = c := by
-  rw [mlaneReverse_eq_reverse, mlaneReverse_eq_reverse, List.reverse_reverse]
+    mlaneReverse (mlaneReverse c) = c := by simp [mlaneReverse_eq_reverse]
 
 /-! ### 3.1 Per-Sender FIFO Preservation Across 4-Tier Native-Main Inbox (`MlaneFifo`) -/
 
@@ -2739,88 +2386,54 @@ theorem stepFifo_preserves_linearizability {s s' : FifoSys} {a : FifoAct}
     s'.delivered ++ logicalInbox s' = s'.sent := by
   cases a with
   | mlanePush m =>
-    dsimp only [stepFifo] at hstep
-    split at hstep
+    dsimp only [stepFifo] at hstep; split at hstep
     · cases hstep
       unfold logicalInbox at hinv ⊢
       rw [mlaneReverse_eq_reverse, List.reverse_cons, ← mlaneReverse_eq_reverse]
-      rw [← hinv]
-      simp [List.append_assoc]
+      rw [<- hinv] <;> simp
     · simp at hstep
   | spillOvf k =>
-    dsimp only [stepFifo] at hstep
-    split at hstep
+    dsimp only [stepFifo] at hstep; split at hstep
     · cases hstep
       unfold logicalInbox at hinv ⊢
-      have htd : s.ovf.take k ++ s.ovf.drop k = s.ovf := List.take_append_drop k s.ovf
-      simp only [List.append_assoc] at hinv ⊢
-      rw [← hinv]
-      simp only [List.append_cancel_left_eq]
-      rw [← List.append_assoc, htd]
+      simp_all
     · simp at hstep
   | spillLane k =>
-    dsimp only [stepFifo] at hstep
-    split at hstep
+    dsimp only [stepFifo] at hstep; split at hstep
     · cases hstep
       unfold logicalInbox at hinv ⊢
-      have hnil : mlaneReverse ([] : List LaneMsg) = [] := rfl
-      have htd : (mlaneReverse s.lane).take k ++ (mlaneReverse s.lane).drop k = mlaneReverse s.lane :=
-        List.take_append_drop k _
-      rw [hnil]
-      simp only [List.append_nil, List.append_assoc] at hinv ⊢
-      rw [← hinv]
-      simp only [List.append_cancel_left_eq]
-      exact htd
+      have hnil : mlaneReverse ([] : List LaneMsg) = [] := rfl; simp_all
     · simp at hstep
   | deliverLocked m =>
-    dsimp only [stepFifo] at hstep
     cases hstep
     unfold logicalInbox at hinv ⊢
     have hnil : mlaneReverse ([] : List LaneMsg) = [] := rfl
-    rw [hnil, ← hinv]
-    simp [List.append_assoc]
+    rw [hnil, <- hinv] <;> simp
   | takeOvf =>
-    dsimp only [stepFifo] at hstep
-    split at hstep
-    · rename_i hcond
-      cases hstep
+    dsimp only [stepFifo] at hstep; split at hstep
+    . rename_i hcond; cases hstep
       rcases hcond with ⟨hp, hq, _⟩
       unfold logicalInbox at hinv ⊢
-      dsimp only
-      rw [hp, hq] at hinv
-      rw [hq]
-      simpa [List.append_assoc] using hinv
+      simp_all
     · simp at hstep
   | takeLane =>
-    dsimp only [stepFifo] at hstep
-    split at hstep
-    · rename_i hcond
-      cases hstep
+    dsimp only [stepFifo] at hstep; split at hstep
+    . rename_i hcond; cases hstep
       rcases hcond with ⟨hp, hq, ho, _⟩
       unfold logicalInbox at hinv ⊢
-      dsimp only
       have hnil : mlaneReverse ([] : List LaneMsg) = [] := rfl
-      rw [hp, hq, ho] at hinv
-      rw [hq, ho]
-      simpa [hnil, List.append_assoc] using hinv
+      rw [hp, hq, ho] at hinv <;> simp_all
     · simp at hstep
   | queuePop k =>
-    dsimp only [stepFifo] at hstep
-    split at hstep
+    dsimp only [stepFifo] at hstep; split at hstep
     · rename_i hp
       cases hq : s.queue with
       | nil => simp [hq] at hstep
       | cons m rest =>
-        simp only [hq] at hstep
-        split at hstep
+        simp only [hq] at hstep; split at hstep
         · cases hstep
           unfold logicalInbox at hinv ⊢
-          rw [hp, hq] at hinv
-          have htd : rest.take k ++ rest.drop k = rest := List.take_append_drop k rest
-          simp only [List.nil_append, List.append_assoc] at hinv ⊢
-          rw [← hinv]
-          simp only [List.append_cancel_left_eq, List.cons_append, List.cons.injEq, true_and, List.nil_append]
-          rw [← List.append_assoc, htd]
+          simp_all
         · simp at hstep
     · simp at hstep
   | pcurPop =>
@@ -2828,11 +2441,9 @@ theorem stepFifo_preserves_linearizability {s s' : FifoSys} {a : FifoAct}
     cases hp : s.pcur with
     | nil => simp [hp] at hstep
     | cons m rest =>
-      simp only [hp, Option.some.injEq] at hstep
-      cases hstep
+      simp only [hp, Option.some.injEq] at hstep; cases hstep
       unfold logicalInbox at hinv ⊢
-      rw [hp] at hinv
-      simpa [List.append_assoc] using hinv
+      simp_all
 
 /-- **Global FIFO linearizability invariant**: in every reachable state,
     `s.delivered ++ logicalInbox s = s.sent`. -/
@@ -2858,8 +2469,7 @@ theorem perSender_fifo_preserved {s : FifoSys} (hr : FifoReach s) (sid : Nat) :
 
 /-- Helper: any prefix of a pairwise-ordered list is pairwise-ordered. -/
 theorem pairwise_of_append_left {α : Type} {R : α → α → Prop} {l1 l2 : List α}
-    (h : List.Pairwise R (l1 ++ l2)) : List.Pairwise R l1 :=
-  (List.pairwise_append.mp h).1
+    (h : List.Pairwise R (l1 ++ l2)) : List.Pairwise R l1 := by grind
 
 /-- **Per-sender strict sequence-number monotonicity**: if sender `sid`'s sent messages have
     strictly increasing sequence numbers, then native main receives sender `sid`'s messages in
@@ -2868,21 +2478,17 @@ theorem perSender_strict_order {s : FifoSys} (hr : FifoReach s) (sid : Nat)
     (hmono : List.Pairwise (· < ·) ((s.sent.filter (fun m => m.sender == sid)).map LaneMsg.seq)) :
     List.Pairwise (· < ·) ((s.delivered.filter (fun m => m.sender == sid)).map LaneMsg.seq) := by
   obtain ⟨rem, hpref⟩ := perSender_fifo_preserved hr sid
-  rw [← hpref, List.map_append] at hmono
-  exact pairwise_of_append_left hmono
+  rw [<- hpref, List.map_append] at hmono; exact pairwise_of_append_left hmono
 
 /-- Exact message count conservation: `delivered.length + (logicalInbox s).length = sent.length`. -/
 theorem fifo_count_conservation {s : FifoSys} (hr : FifoReach s) :
-    s.delivered.length + (logicalInbox s).length = s.sent.length := by
-  have h := congrArg List.length (fifo_reachable_linearizable hr)
-  simpa [List.length_append] using h
+    s.delivered.length + (logicalInbox s).length = s.sent.length := by grind [fifo_reachable_linearizable]
 
 /-- Length of `logicalInbox` equals the exact sum of all 4 tier lengths. -/
 theorem logicalInbox_length (s : FifoSys) :
     (logicalInbox s).length = s.pcur.length + s.queue.length + s.ovf.length + s.lane.length := by
   unfold logicalInbox
-  simp [List.length_append, mlaneReverse_length]
-  omega
+  simp [List.length_append, mlaneReverse_length] <;> omega
 
 /-- Every message in `lane` and `ovf` is an immediate word (`isImm = true`): non-immediate heap
     messages never enter the lock-free lane or its overflow chain. -/
@@ -2894,55 +2500,43 @@ theorem fifo_lane_and_ovf_all_imm {s : FifoSys} (hr : FifoReach s) :
     rcases ih with ⟨hlane, hovf⟩
     cases a with
     | mlanePush m =>
-      dsimp only [stepFifo] at hstep
-      split at hstep
-      · rename_i himm
-        cases hstep
+      dsimp only [stepFifo] at hstep; split at hstep
+      . rename_i himm; cases hstep
         refine ⟨?_, hovf⟩
-        intro x hx
-        simp only [List.mem_cons] at hx
+        intro x hx; simp only [List.mem_cons] at hx
         rcases hx with rfl | hrest
         · exact himm
         · exact hlane x hrest
       · simp at hstep
     | spillOvf k =>
-      dsimp only [stepFifo] at hstep
-      split at hstep
+      dsimp only [stepFifo] at hstep; split at hstep
       · cases hstep
         exact ⟨hlane, fun x hx => hovf x (List.mem_of_mem_drop hx)⟩
       · simp at hstep
     | spillLane k =>
-      dsimp only [stepFifo] at hstep
-      split at hstep
+      dsimp only [stepFifo] at hstep; split at hstep
       · cases hstep
         refine ⟨fun _ h => by simp at h, ?_⟩
-        intro x hx
-        have hmem := List.mem_of_mem_drop hx
-        rw [mlaneReverse_eq_reverse, List.mem_reverse] at hmem
-        exact hlane x hmem
+        intro x hx; have hmem := List.mem_of_mem_drop hx
+        rw [mlaneReverse_eq_reverse, List.mem_reverse] at hmem; exact hlane x hmem
       · simp at hstep
     | deliverLocked m =>
-      dsimp only [stepFifo] at hstep
-      cases hstep
+      dsimp only [stepFifo] at hstep; cases hstep
       exact ⟨fun _ h => by simp at h, fun _ h => by simp at h⟩
     | takeOvf =>
-      dsimp only [stepFifo] at hstep
-      split at hstep
+      dsimp only [stepFifo] at hstep; split at hstep
       · cases hstep; exact ⟨hlane, fun _ h => by simp at h⟩
       · simp at hstep
     | takeLane =>
-      dsimp only [stepFifo] at hstep
-      split at hstep
+      dsimp only [stepFifo] at hstep; split at hstep
       · cases hstep; exact ⟨fun _ h => by simp at h, hovf⟩
       · simp at hstep
     | queuePop k =>
-      dsimp only [stepFifo] at hstep
-      split at hstep
+      dsimp only [stepFifo] at hstep; split at hstep
       · cases hq : s.queue with
         | nil => simp [hq] at hstep
         | cons m rest =>
-          simp only [hq] at hstep
-          split at hstep
+          simp only [hq] at hstep; split at hstep
           · cases hstep; exact ⟨hlane, hovf⟩
           · simp at hstep
       · simp at hstep
@@ -2951,8 +2545,7 @@ theorem fifo_lane_and_ovf_all_imm {s : FifoSys} (hr : FifoReach s) :
       cases hp : s.pcur with
       | nil => simp [hp] at hstep
       | cons m rest =>
-        simp only [hp, Option.some.injEq] at hstep
-        cases hstep
+        simp only [hp, Option.some.injEq] at hstep; cases hstep
         exact ⟨hlane, hovf⟩
 
 /-- Private batch precedence: while `pcur ≠ []`, `takeOvf`, `takeLane`, and `queuePop` are all
@@ -2960,8 +2553,7 @@ theorem fifo_lane_and_ovf_all_imm {s : FifoSys} (hr : FifoReach s) :
 theorem fifo_pcur_precedence (s : FifoSys) (hne : s.pcur ≠ []) (k : Nat) :
     stepFifo s .takeOvf = none ∧
     stepFifo s .takeLane = none ∧
-    stepFifo s (.queuePop k) = none := by
-  refine ⟨?_, ?_, ?_⟩ <;> simp [stepFifo, hne]
+    stepFifo s (.queuePop k) = none := by simp_all [stepFifo]
 
 /-- **Mutation (skipping `rt_acr_mlane_spill_locked` before locked heap delivery)**:
     if `rt_acr_deliver_msg` appends a heap message to `queue` without first spilling `lane`,
@@ -2977,8 +2569,7 @@ theorem mut_deliver_without_spill_reorders :
     logicalInbox sBug = [m2, m1] ∧
     logicalInbox sBug ≠ sBug.sent ∧
     (stepFifo s1 (.deliverLocked m2)).map (fun sOk => (logicalInbox sOk, sOk.sent)) =
-      some ([m1, m2], [m1, m2]) := by
-  decide
+      some ([m1, m2], [m1, m2]) := by decide +kernel
 
 /-! ### 3.2 Dekker No-Lost-Wakeup Protocol (`MlaneDekker`) -/
 
@@ -3210,17 +2801,12 @@ private theorem dekInv_of_active {s : DekSys} (hph : s.ph = .active) (hsl : s.sl
 /-- Every `.faithful` step preserves `DekInv`. -/
 theorem stepDek_faithful_preserves_inv {s s' : DekSys} {a : DekAct}
     (hi : DekInv s) (hstep : stepDek .faithful s a = some s') : DekInv s' := by
-  have hsl := hi.sleeping_iff
-  have hml := hi.mseq_le
-  have hqo := hi.same_seq_no_q_ovf
-  have hlo := hi.preFutex_or_asleep_lane_owed
-  have has := hi.asleep_same_seq
+  have hsl := hi.sleeping_iff; have hml := hi.mseq_le; have hqo := hi.same_seq_no_q_ovf
+  have hlo := hi.preFutex_or_asleep_lane_owed; have has := hi.asleep_same_seq
   cases a with
   | mainSnapshot =>
-    dsimp only [stepDek] at hstep
-    split at hstep
-    · rename_i hcond
-      cases hstep
+    dsimp only [stepDek] at hstep; split at hstep
+    . rename_i hcond; cases hstep
       rcases hcond with ⟨hph, hq, ho, _⟩
       refine ⟨?_, ?_, ?_, ?_, ?_⟩
       · dsimp only; rw [hsl, hph]; rfl
@@ -3230,10 +2816,8 @@ theorem stepDek_faithful_preserves_inv {s s' : DekSys} {a : DekAct}
       · intro h; cases h
     · simp at hstep
   | mainPublishSleep =>
-    dsimp only [stepDek] at hstep
-    split at hstep
-    · rename_i hph
-      cases hstep
+    dsimp only [stepDek] at hstep; split at hstep
+    . rename_i hph; cases hstep
       refine ⟨rfl, ?_, ?_, ?_, ?_⟩
       · intro _; exact hml (by simp [hph])
       · intro _ hseq; exact hqo (by simp [hph]) hseq
@@ -3241,10 +2825,8 @@ theorem stepDek_faithful_preserves_inv {s s' : DekSys} {a : DekAct}
       · intro h; cases h
     · simp at hstep
   | mainRecheckPass =>
-    dsimp only [stepDek] at hstep
-    split at hstep
-    · rename_i hcond
-      cases hstep
+    dsimp only [stepDek] at hstep; split at hstep
+    . rename_i hcond; cases hstep
       rcases hcond with ⟨hph, hbool⟩
       simp only [Bool.and_eq_true, beq_iff_eq] at hbool
       rcases hbool with ⟨hl, ho⟩
@@ -3256,38 +2838,29 @@ theorem stepDek_faithful_preserves_inv {s s' : DekSys} {a : DekAct}
       · intro h; cases h
     · simp at hstep
   | mainRecheckAbort =>
-    dsimp only [stepDek] at hstep
-    split at hstep
-    · cases hstep
-      exact dekInv_of_active rfl rfl
+    dsimp only [stepDek] at hstep; split at hstep
+    . cases hstep; exact dekInv_of_active rfl rfl
     · simp at hstep
   | mainFutexWait =>
-    dsimp only [stepDek] at hstep
-    split at hstep
-    · rename_i hph
-      split at hstep
-      · rename_i hseq
-        cases hstep
+    dsimp only [stepDek] at hstep; split at hstep
+    . rename_i hph; split at hstep
+      . rename_i hseq; cases hstep
         refine ⟨?_, ?_, ?_, ?_, ?_⟩
         · dsimp only; rw [hsl, hph]; rfl
         · intro _; dsimp only; omega
         · intro _ _; exact hqo (by simp [hph]) hseq
         · intro _ _ hlpos; exact hlo (Or.inl hph) hseq hlpos
         · intro _; exact hseq
-      · cases hstep
-        exact dekInv_of_active rfl rfl
+      . cases hstep; exact dekInv_of_active rfl rfl
     · simp at hstep
   | mainConsume dq dovf dlane =>
-    dsimp only [stepDek] at hstep
-    split at hstep
-    · rename_i hcond
-      cases hstep
+    dsimp only [stepDek] at hstep; split at hstep
+    . rename_i hcond; cases hstep
       rcases hcond with ⟨hph, _, _, _⟩
       exact dekInv_of_active hph (by rw [hsl, hph]; rfl)
     · simp at hstep
   | pushCas =>
-    dsimp only [stepDek] at hstep
-    cases hstep
+    dsimp only [stepDek] at hstep; cases hstep
     refine ⟨hsl, hml, hqo, ?_, has⟩
     intro hph hseq _
     dsimp only at hph hseq ⊢
@@ -3296,12 +2869,9 @@ theorem stepDek_faithful_preserves_inv {s s' : DekSys} {a : DekAct}
     · simp only [hl0, ↓reduceIte]
       exact hlo hph hseq (by omega)
   | pushNotify =>
-    dsimp only [stepDek] at hstep
-    split at hstep
+    dsimp only [stepDek] at hstep; split at hstep
     · split at hstep
-      · rename_i hpow hsl_true
-        cases hstep
-        by_cases hasl : s.ph = .asleep
+      . rename_i hpow hsl_true; cases hstep; by_cases hasl : s.ph = .asleep
         · exact dekInv_of_active (by simp [hasl]) (by simp [hasl])
         · simp only [hasl, ↓reduceIte]
           have hne : s.ph ≠ .active := by
@@ -3309,8 +2879,7 @@ theorem stepDek_faithful_preserves_inv {s s' : DekSys} {a : DekAct}
           have hle := hml hne
           refine ⟨hsl, fun _ => by dsimp only; omega, fun _ hseq => by dsimp only at hseq; omega,
                   fun _ hseq _ => by dsimp only at hseq; omega, fun h => absurd h hasl⟩
-      · rename_i hpow hsl_false
-        cases hstep
+      . rename_i hpow hsl_false; cases hstep
         have hnot_pre : s.ph ≠ .preFutex ∧ s.ph ≠ .asleep := by
           constructor <;> intro h <;> rw [h] at hsl <;> simp [hsl_false] at hsl
         refine ⟨hsl, hml, hqo, ?_, fun h => absurd h hnot_pre.2⟩
@@ -3320,10 +2889,8 @@ theorem stepDek_faithful_preserves_inv {s s' : DekSys} {a : DekAct}
         · exact absurd h2 hnot_pre.2
     · simp at hstep
   | spillFromLane qAdd ovfAdd =>
-    dsimp only [stepDek] at hstep
-    split at hstep
-    · rename_i hcond
-      cases hstep
+    dsimp only [stepDek] at hstep; split at hstep
+    . rename_i hcond; cases hstep
       rcases hcond with ⟨ho0, hlpos, hsum⟩
       by_cases hq0 : s.qLen = 0
       · have hbump : ((s.qLen == 0) && ((qAdd != 0) || (ovfAdd != 0))) = true := by
@@ -3350,10 +2917,8 @@ theorem stepDek_faithful_preserves_inv {s s' : DekSys} {a : DekAct}
         · intro _ _ h0; dsimp only at h0; omega
     · simp at hstep
   | spillFromOvf ovfQAdd =>
-    dsimp only [stepDek] at hstep
-    split at hstep
-    · rename_i hcond
-      cases hstep
+    dsimp only [stepDek] at hstep; split at hstep
+    . rename_i hcond; cases hstep
       rcases hcond with ⟨hovfpos, hlt⟩
       have hnot_as : s.ph ≠ .asleep := by
         intro hasl
@@ -3368,24 +2933,20 @@ theorem stepDek_faithful_preserves_inv {s s' : DekSys} {a : DekAct}
         refine ⟨hsl, ?_, ?_, ?_, fun h => absurd h hnot_as⟩
         · intro hne; dsimp only at hne ⊢; have := hml hne; omega
         · intro hne hseq; dsimp only at hne hseq ⊢; have := hml hne; omega
-        · intro hph hseq _
-          dsimp only at hph hseq
+        . intro hph hseq _; dsimp only at hph hseq
           have hne : s.ph ≠ .active := by rcases hph with h | h <;> rw [h] <;> decide
           have := hml hne; omega
       · have hbeqf : (s.qLen == 0) = false := beq_false_of_ne hq0
         simp only [hbeqf, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
         refine ⟨hsl, hml, ?_, ?_, fun h => absurd h hnot_as⟩
         · intro hne hseq; dsimp only at hne hseq ⊢; exact absurd (hqo hne hseq).1 hq0
-        · intro hph hseq _
-          dsimp only at hph hseq
+        . intro hph hseq _; dsimp only at hph hseq
           have hne : s.ph ≠ .active := by rcases hph with h | h <;> rw [h] <;> decide
           exact absurd (hqo hne hseq).1 hq0
     · simp at hstep
   | spillOvfThenLane laneQAdd ovfAdd =>
-    dsimp only [stepDek] at hstep
-    split at hstep
-    · rename_i hcond
-      cases hstep
+    dsimp only [stepDek] at hstep; split at hstep
+    . rename_i hcond; cases hstep
       rcases hcond with ⟨hovfpos, hsum⟩
       have hnot_as : s.ph ≠ .asleep := by
         intro hasl
@@ -3394,8 +2955,7 @@ theorem stepDek_faithful_preserves_inv {s s' : DekSys} {a : DekAct}
       have hbeqf_as : (s.ph == .asleep) = false := beq_false_of_ne hnot_as
       by_cases hq0 : s.qLen = 0
       · have hbump : ((s.qLen == 0) && (s.qLen + s.ovfLen + laneQAdd != 0)) = true := by
-          simp [hq0]
-          omega
+          simp [hq0]; omega
         simp only [hbump, hbeqf_as, Bool.and_false, Bool.false_eq_true, ↓reduceIte]
         refine ⟨hsl, ?_, ?_, ?_, fun h => absurd h hnot_as⟩
         · intro hne; dsimp only at hne ⊢; have := hml hne; omega
@@ -3408,9 +2968,7 @@ theorem stepDek_faithful_preserves_inv {s s' : DekSys} {a : DekAct}
         · intro _ _ h0; dsimp only at h0; omega
     · simp at hstep
   | deliverLocked =>
-    dsimp only [stepDek] at hstep
-    cases hstep
-    by_cases hq0 : s.qLen = 0
+    dsimp only [stepDek] at hstep; cases hstep; by_cases hq0 : s.qLen = 0
     · by_cases hasl : s.ph = .asleep
       · have hslt : s.sleeping = true := by rw [hsl, hasl]; rfl
         exact dekInv_of_active (by simp [hq0, hslt, hasl]) (by simp [hq0, hslt, hasl])
@@ -3420,8 +2978,7 @@ theorem stepDek_faithful_preserves_inv {s s' : DekSys} {a : DekAct}
         refine ⟨hsl, ?_, ?_, ?_, fun h => absurd h hasl⟩
         · intro hne; dsimp only at hne ⊢; have := hml hne; omega
         · intro hne hseq; dsimp only at hne hseq ⊢; have := hml hne; omega
-        · intro hph hseq _
-          dsimp only at hph hseq
+        . intro hph hseq _; dsimp only at hph hseq
           have hne : s.ph ≠ .active := by rcases hph with h | h <;> rw [h] <;> decide
           have := hml hne; omega
     · have hbeqf : (s.qLen == 0) = false := beq_false_of_ne hq0
@@ -3431,8 +2988,7 @@ theorem stepDek_faithful_preserves_inv {s s' : DekSys} {a : DekAct}
         exact hq0 (hqo (by simp [hasl]) (has hasl)).1
       refine ⟨hsl, hml, ?_, ?_, fun h => absurd h hnotas⟩
       · intro hne hseq; dsimp only at hne hseq ⊢; exact absurd (hqo hne hseq).1 hq0
-      · intro hph hseq _
-        dsimp only at hph hseq
+      . intro hph hseq _; dsimp only at hph hseq
         have hne : s.ph ≠ .active := by rcases hph with h | h <;> rw [h] <;> decide
         exact absurd (hqo hne hseq).1 hq0
 
@@ -3462,8 +3018,7 @@ theorem dekker_no_lost_wakeup {s : DekSys} (hr : DekReach .faithful s)
   have hsl : s.sleeping = true := by rw [hi.sleeping_iff, hasl]; rfl
   let s' : DekSys := { s with wakeSeq := s.wakeSeq + 1, pushOwed := s.pushOwed - 1, ph := .active, sleeping := false }
   refine ⟨hpow, s', ?_, rfl⟩
-  unfold stepDek
-  simp [s', hpow, hsl, hasl]
+  unfold stepDek; simp [s', hpow, hsl, hasl]
 
 /-- **Quiescent sleep implies zero unread messages**: if native main is asleep and no pusher is
     mid-notify (`pushOwed = 0`), then `queue`, `ovf`, and `lane` are ALL empty. -/
@@ -3493,12 +3048,10 @@ theorem dekker_spill_oom_wakes_asleep {s s' : DekSys} (hr : DekReach .faithful s
   have hi := dekker_reachable_inv hr
   have ⟨hq0, _⟩ := dekker_asleep_implies_empty_queue_and_ovf hr hasl
   have hsl : s.sleeping = true := by rw [hi.sleeping_iff, hasl]; rfl
-  dsimp only [stepDek] at hstep
-  split at hstep
+  dsimp only [stepDek] at hstep; split at hstep
   · rename_i hcond
     have hlpos : s.laneLen ≠ 0 := by omega
-    cases hstep
-    simp [hq0, hlpos, hsl, hasl]
+    cases hstep <;> simp_all
   · simp at hstep
 
 /-- **Mutation M1 (Wave 12D R1 M1: omitting `acr_mlane_ovf` check & spill OOM wakeup)**:
@@ -3528,7 +3081,7 @@ theorem faithful_m1_control_no_deadlock :
     runDek .faithful DekSys.init m1DeadlockTrace = none ∧
     runDek .faithful DekSys.init (m1DeadlockTrace.take 5 ++ [.mainRecheckAbort]) =
       some ⟨.active, false, 1, 0, 0, 1, 0, 0⟩ := by
-  decide
+  decide +kernel
 
 /-- `wakeSeq` (`act+152`) is monotonically non-decreasing across every step of `MlaneDekker`. -/
 theorem dekker_wakeSeq_monotone {mode : DekkerMode} {s s' : DekSys} {a : DekAct}
@@ -3554,21 +3107,17 @@ theorem dekker_wakeSeq_monotone {mode : DekkerMode} {s s' : DekSys} {a : DekAct}
     · simp at hstep
   · split at hstep
     · cases hstep
-      dsimp only
       cases mode <;> (dsimp only; split <;> omega)
     · simp at hstep
   · split at hstep
     · cases hstep
-      dsimp only
       cases mode <;> (dsimp only; split <;> omega)
     · simp at hstep
   · split at hstep
-    · cases hstep
-      dsimp only
+    . cases hstep; dsimp only
       split <;> omega
     · simp at hstep
-  · cases hstep
-    dsimp only
+  . cases hstep; dsimp only
     split <;> omega
 
 /-- **Repeated OOM on non-empty overflow chain (`spillFromOvf 0`)**: when `qLen == 0` and
@@ -3577,22 +3126,16 @@ theorem dekker_wakeSeq_monotone {mode : DekkerMode} {s s' : DekSys} {a : DekAct}
 theorem dekker_spill_ovf_repeated_oom_bumps_seq {s s' : DekSys}
     (hq0 : s.qLen = 0) (hstep : stepDek .faithful s (.spillFromOvf 0) = some s') :
     s'.wakeSeq = s.wakeSeq + 1 ∧ s'.ovfLen = s.ovfLen ∧ s'.ovfLen > 0 := by
-  dsimp only [stepDek] at hstep
-  split at hstep
+  dsimp only [stepDek] at hstep; split at hstep
   · rename_i hcond
     have hovf : s.ovfLen ≠ 0 := by omega
-    cases hstep
-    simp [hq0, hovf]
-    omega
+    cases hstep <;> simp_all
   · simp at hstep
 
 /-- `mainSnapshot` rejects whenever any tier (`queue`, `ovf`, or `lane`) holds unread messages. -/
 theorem dekker_snapshot_requires_all_empty (mode : DekkerMode) (s : DekSys)
     (hwork : s.qLen > 0 ∨ s.ovfLen > 0 ∨ s.laneLen > 0) :
-    stepDek mode s .mainSnapshot = none := by
-  unfold stepDek
-  have hnot : ¬ (s.ph = .active ∧ s.qLen = 0 ∧ s.ovfLen = 0 ∧ s.laneLen = 0) := by omega
-  simp [hnot]
+    stepDek mode s .mainSnapshot = none := by simp [stepDek] <;> omega
 
 /-- A locked delivery while main is `.asleep` always bumps `wakeSeq` and wakes main to `.active`. -/
 theorem dekker_deliverLocked_wakes_asleep {s s' : DekSys} (hr : DekReach .faithful s)
@@ -3601,9 +3144,7 @@ theorem dekker_deliverLocked_wakes_asleep {s s' : DekSys} (hr : DekReach .faithf
   have hi := dekker_reachable_inv hr
   have ⟨hq0, _⟩ := dekker_asleep_implies_empty_queue_and_ovf hr hasl
   have hsl : s.sleeping = true := by rw [hi.sleeping_iff, hasl]; rfl
-  dsimp only [stepDek] at hstep
-  cases hstep
-  simp [hq0, hsl, hasl]
+  cases hstep <;> simp_all
 
 /-- Whenever main is `.asleep` and `pushOwed > 0`, `pushNotify` wakes main to `.active` with
     `sleeping = false` and `wakeSeq = s.wakeSeq + 1`. -/
@@ -3612,8 +3153,7 @@ theorem dekker_pushNotify_wakes_asleep {s s' : DekSys} (hr : DekReach .faithful 
     s'.ph = .active ∧ s'.sleeping = false ∧ s'.wakeSeq = s.wakeSeq + 1 := by
   have hi := dekker_reachable_inv hr
   have hsl : s.sleeping = true := by rw [hi.sleeping_iff, hasl]; rfl
-  dsimp only [stepDek] at hstep
-  split at hstep
+  dsimp only [stepDek] at hstep; split at hstep
   · cases hstep
     exact ⟨rfl, rfl, rfl⟩
   · simp at hstep
@@ -3843,16 +3383,9 @@ structure CapInv (mcap : Nat) (s : CapSys) : Prop where
 /-- Every `.faithful` step preserves `CapInv`. -/
 theorem stepCap_faithful_preserves_inv {mcap : Nat} {s s' : CapSys} {a : CapAct}
     (hi : CapInv mcap s) (hstep : stepCap .faithful mcap s a = some s') : CapInv mcap s' := by
-  have hp := hi.plen_exact
-  have hl := hi.lane_le
-  have ho := hi.ovf_le
-  have hsig := hi.sig_le
-  have hd := hi.direct_le
-  have hfe := hi.frozen_empty
-  have hsc := hi.small_cap_no_lane
-  have hoh := hi.open_headroom
-  have hpp := hi.pending_le_peak
-  have ht := hi.total_le_mcap
+  have hp := hi.plen_exact; have hl := hi.lane_le; have ho := hi.ovf_le; have hsig := hi.sig_le
+  have hd := hi.direct_le; have hfe := hi.frozen_empty; have hsc := hi.small_cap_no_lane
+  have hoh := hi.open_headroom; have hpp := hi.pending_le_peak; have ht := hi.total_le_mcap
   cases a <;> dsimp only [stepCap] at hstep
   · -- pushCheck
     split at hstep
@@ -3926,9 +3459,7 @@ theorem stepCap_faithful_preserves_inv {mcap : Nat} {s s' : CapSys} {a : CapAct}
           · exact hlt
           · have hdec : decide (mcap ≥ 65536 ∧ s.mlen + s.plen + 8192 ≥ mcap) = true :=
               decide_eq_true ⟨hge, hge_near⟩
-            have hok := hcond.2.2.1
-            dsimp only at hopen
-            simp [hdec, hopen] at hok
+            have hok := hcond.2.2.1; dsimp only at hopen; simp [hdec, hopen] at hok
         dsimp only; unfold mlaneMaxDepth at *; omega
       · unfold totalUnread at *; dsimp only; omega
     · simp at hstep
@@ -4006,17 +3537,14 @@ theorem stepCap_faithful_preserves_inv {mcap : Nat} {s s' : CapSys} {a : CapAct}
     · simp at hstep
   · -- queuePopMixed
     split at hstep
-    · rename_i popIsSig kData kSig hcond
-      cases popIsSig
-      · dsimp only at hstep
-        split at hstep
+    . rename_i popIsSig kData kSig hcond; cases popIsSig
+      . dsimp only at hstep; split at hstep
         · rename_i h2; cases hstep
           refine ⟨rfl, hl, ho, by dsimp only; omega, hd, hfe, hsc, ?_, hpp, ?_⟩
           · intro hge hopen; have hhr := hoh hge hopen; dsimp only; omega
           · unfold totalUnread at *; dsimp only; omega
         · simp at hstep
-      · dsimp only at hstep
-        split at hstep
+      . dsimp only at hstep; split at hstep
         · rename_i h2; cases hstep
           refine ⟨rfl, hl, ho, by dsimp only; omega, hd, hfe, hsc, ?_, hpp, ?_⟩
           · intro hge hopen; have hhr := hoh hge hopen; dsimp only; omega
@@ -4051,8 +3579,7 @@ theorem cap_strict_total_unread_le_mcap {mcap : Nat} {s : CapSys}
 theorem cap_frozen_blocks_pushCas (mode : CapMode) (mcap : Nat) (s : CapSys)
     (hfr : s.laneFrozen = true) :
     stepCap mode mcap s .pushCas = none := by
-  unfold stepCap
-  simp [hfr]
+  unfold stepCap; simp [hfr]
 
 /-- **`act+224` exactness**: in every reachable `.faithful` state, `act+224` equals `pcurLen`. -/
 theorem cap_act224_exact {mcap : Nat} {s : CapSys} (hr : CapReach .faithful mcap s) :
@@ -4073,8 +3600,7 @@ theorem cap_65536_exact_reject {s : CapSys} (hr : CapReach .faithful 65536 s)
     (hovf : s.ovfLen = 0) (hlane : s.laneLen = 0) (hfull : totalUnread s ≥ 65536) :
     stepCap .faithful 65536 s .deliverAccept = none ∧
     ∃ s', stepCap .faithful 65536 s .deliverReject = some s' ∧ s'.rejected = s.rejected + 1 := by
-  have hp := cap_act224_exact hr
-  unfold totalUnread at hfull
+  have hp := cap_act224_exact hr; unfold totalUnread at hfull
   have hge : s.mlen + s.plen + s.directData ≥ 65536 := by omega
   have hnotlt : ¬ (s.mlen + s.plen + s.directData < 65536) := by omega
   let s' : CapSys := { s with rejected := s.rejected + 1 }
@@ -4084,19 +3610,13 @@ theorem cap_65536_exact_reject {s : CapSys} (hr : CapReach .faithful 65536 s)
 
 /-- `rt_acr_mlane_push` pre-CAS check is disabled whenever `mcap < 65536`. -/
 theorem mlane_push_disabled_below_65536 (mode : CapMode) {mcap : Nat} (hlt : mcap < 65536)
-    (s : CapSys) : stepCap mode mcap s .pushCheck = none := by
-  unfold stepCap
-  have hnot : ¬ mcap ≥ 65536 := by omega
-  simp [hnot]
+    (s : CapSys) : stepCap mode mcap s .pushCheck = none := by simp [stepCap] <;> omega
 
 /-- `rt_acr_mlane_push` pre-CAS check declines whenever `laneLen + mlen + plen` enters the
     8,192-message headroom window below `mcap`, sending near-cap sends to the locked path. -/
 theorem mlane_push_headroom_8192 (mode : CapMode) (mcap : Nat) (s : CapSys)
     (hnear : s.laneLen + s.mlen + s.plen + 8192 ≥ mcap) :
-    stepCap mode mcap s .pushCheck = none := by
-  unfold stepCap
-  have hnot : ¬ (s.laneLen + s.mlen + s.plen + 8192 < mcap) := by omega
-  simp [hnot]
+    stepCap mode mcap s .pushCheck = none := by simp [stepCap] <;> omega
 
 /-- Repeat sequential `pushCheck; pushCas` `n` times starting from `CapSys.init` (`peakPending = 1`
     for `n >= 1`, `pending = 0` after each push). -/
@@ -4202,7 +3722,6 @@ theorem wit_freeze_blocks_descheduled_pusher :
   have hrFrz := CapReach.step _ _ (.spillLane 0) hrEdge hfrz
   have hrFull := repeat_deliver_faithful_frozen 8192 (by omega) hrFrz
   have heq : (57344 : Nat) + 8192 = 65536 := by omega
-  rw [heq] at hrFull
   exact ⟨⟨65536, 0, 0, 0, 0, 0, 0, 0, true, 1, 1, 0⟩, hrFull, rfl, rfl, by decide, by decide, by decide⟩
 
 /-- Repeat `deliverAccept` `n` times in `.brokenM2` when `plen = 0`, `pcurLen = 62`, `pending = 0`. -/
@@ -4296,7 +3815,6 @@ theorem faithful_m2_control_stops_at_65536 :
   have hrFrz := CapReach.step _ _ (.spillLane 0) hrEdge hfrz
   have hfinal := repeat_deliver_faithful_m2_frozen 8192 (by omega) hrFrz
   have heq : (57282 : Nat) + 8192 = 65474 := by omega
-  rw [heq] at hfinal
   exact ⟨⟨65474, 0, 62, 0, 62, 0, 0, 0, true, 0, 1, 0⟩, hfinal, rfl, rfl, by decide, by decide⟩
 
 /-- `spillOvf` and `spillLane` conserve `totalUnread` identically (moving messages between tiers). -/
@@ -4342,8 +3860,7 @@ theorem cap_pop_decrements_total {mode : CapMode} {mcap : Nat} {s s' : CapSys} {
 theorem cap_deliverReject_preserves_total {mode : CapMode} {mcap : Nat} {s s' : CapSys}
     (hstep : stepCap mode mcap s .deliverReject = some s') :
     totalUnread s' = totalUnread s ∧ s'.rejected = s.rejected + 1 := by
-  dsimp only [stepCap] at hstep
-  split at hstep
+  dsimp only [stepCap] at hstep; split at hstep
   · cases hstep; exact ⟨rfl, rfl⟩
   · simp at hstep
 
@@ -4356,15 +3873,13 @@ theorem cap_signal_never_dropped_at_full (mode : CapMode) (mcap : Nat) (s : CapS
     ∃ s', stepCap mode mcap s .deliverSignal = some s' ∧
       s'.sigLen = s.sigLen + 1 ∧ totalUnread s' = totalUnread s := by
   refine ⟨{ s with sigLen := s.sigLen + 1 }, ?_, rfl, rfl⟩
-  unfold stepCap
-  simp [hovf, hlane, hsig]
+  unfold stepCap <;> simp_all
 
 /-- `signalPop` decrements `sigLen` by 1 while preserving ordinary data `totalUnread`. -/
 theorem cap_signalPop_preserves_total {mode : CapMode} {mcap : Nat} {s s' : CapSys}
     (hstep : stepCap mode mcap s .signalPop = some s') :
     s'.sigLen + 1 = s.sigLen ∧ totalUnread s' = totalUnread s := by
-  dsimp only [stepCap] at hstep
-  split at hstep
+  dsimp only [stepCap] at hstep; split at hstep
   · rename_i hcond; cases hstep; exact ⟨by dsimp only; omega, rfl⟩
   · simp at hstep
 
@@ -4375,8 +3890,7 @@ theorem cap_signalPop_preserves_total {mode : CapMode} {mcap : Nat} {s s' : CapS
 theorem cap_sigLen_lt_2pow31 {mcap : Nat} {s : CapSys} (hr : CapReach .faithful mcap s) :
     s.sigLen < 2 ^ 31 := by
   have hle := (cap_reachable_inv hr).sig_le
-  unfold sigCountMax at hle
-  omega
+  unfold sigCountMax at hle <;> omega
 
 /-- **GH #7 single-page mixed immediate batch accounting**: detaching a shared immediate page
     with `kData` data words and `kSig` tag-2 signals publishes ONLY `kData` into `act+224`,
@@ -4390,27 +3904,20 @@ theorem cap_mixed_page_detach_and_sig_pop_exact {mode : CapMode} {mcap : Nat} {s
     (stepCap mode mcap s .pcurPopSignal = some s' →
       s'.pcurSigLen + 1 = s.pcurSigLen ∧ s'.plen = s.plen ∧ totalUnread s' = totalUnread s) := by
   constructor
-  · intro popIsSig kData kSig hstep
-    dsimp only [stepCap] at hstep
-    split at hstep
-    · rename_i h0
-      cases popIsSig
-      · dsimp only at hstep
-        split at hstep
+  . intro popIsSig kData kSig hstep; dsimp only [stepCap] at hstep; split at hstep
+    . rename_i h0; cases popIsSig
+      . dsimp only at hstep; split at hstep
         · rename_i h1; cases hstep
           refine ⟨rfl, rfl, rfl, ?_⟩
           unfold totalUnread; simp only [Bool.false_eq_true, ↓reduceIte]; omega
         · simp at hstep
-      · dsimp only at hstep
-        split at hstep
+      . dsimp only at hstep; split at hstep
         · rename_i h1; cases hstep
           refine ⟨rfl, rfl, rfl, ?_⟩
           unfold totalUnread; simp only [↓reduceIte]; omega
         · simp at hstep
     · simp at hstep
-  · intro hstep
-    dsimp only [stepCap] at hstep
-    split at hstep
+  . intro hstep; dsimp only [stepCap] at hstep; split at hstep
     · rename_i h1; cases hstep
       exact ⟨by dsimp only; omega, rfl, rfl⟩
     · simp at hstep
@@ -4422,8 +3929,7 @@ theorem cap_packed_act168_roundtrip (dataLen sigLen : Nat)
     (hd : dataLen < 2 ^ 32) (_hs : sigLen < 2 ^ 31) :
     let w := sigLen * 2 ^ 32 + dataLen
     w % 2 ^ 32 = dataLen ∧ w / 2 ^ 32 = sigLen ∧ (w = 0 ↔ dataLen = 0 ∧ sigLen = 0) := by
-  dsimp only
-  refine ⟨?_, ?_, ?_⟩ <;> omega
+  omega
 
 end MlaneSafety
 
@@ -4470,8 +3976,7 @@ theorem wit_codec_lim_boundary :
     let t := stplNew [1, 2] otop act
     (dimgTry t [1, 9] 64 79 otop act).isNone = true ∧
     (dimgTry t [1, 9] 64 80 otop act).isSome = true ∧
-    (dimgTry t [1, 2] 64 72 otop act).map Prod.snd = some 72 := by
-  decide
+    (dimgTry t [1, 2] 64 72 otop act).map Prod.snd = some 72 := by decide +kernel
 
 /-- Witness 3: `blk+56` encoding and `acr_dimg_hints` entry round-trip at maximum `rt_acr_park_evac`
     bounds (`stkEst = 1952`, `hlen = 1024`, `hinted = true`, `nc = 31`). -/
@@ -4485,7 +3990,7 @@ theorem wit_blk56_and_hint_entry_max :
     decodeBlk56Key w1 = key ∧ decodeBlk56Hinted w1 = 1 ∧
     decodeHintKey e = key ∧ decodeHintClass e = 31 ∧
     decodeHintKey eNeg = key ∧ decodeHintClass eNeg = -1 := by
-  decide
+  decide +kernel
 
 /-- Witness 4: arena-full fallback recovery: when a hinted park at class `4` hits `dend == 0`
     (`hintedFail` with sparse fallback `some 512`), the hint resets to `-1` (and logs the sparse
@@ -4503,8 +4008,7 @@ theorem wit_hint_fail_fallback_relearns :
     (match runHint .faithful slotOf HintSys.init (tr.take 2) with
      | some s => dimgHint slotOf s.tbl key 32 | none => 99) = 32 ∧
     (match runHint .faithful slotOf HintSys.init tr with
-     | some s => dimgHint slotOf s.tbl key 32 | none => 99) = 6 := by
-  decide
+     | some s => dimgHint slotOf s.tbl key 32 | none => 99) = 6 := by decide +kernel
 
 /-- Witness 5: multi-sender mixed immediate-lane + OOM-spill + locked-heap + private-batch FIFO
     trace: two senders interleave immediate and heap messages; after draining, every sender's
@@ -4541,8 +4045,7 @@ theorem wit_mlane_mixed_multisender_fifo :
        s.delivered.filter (fun m => m.sender == 1),
        s.delivered.filter (fun m => m.sender == 2),
        logicalInbox s)) =
-      some ([a1, b1, b2, a2, a3], [a1, a2, a3], [b1, b2], []) := by
-  decide
+      some ([a1, b1, b2, a2, a3], [a1, a2, a3], [b1, b2], []) := by rfl
 
 /-- Witness 6: Dekker normal empty-lane push wakeup while main is asleep in `futex_wait`. -/
 theorem wit_dekker_push_wakes_sleeping_main :
@@ -4556,7 +4059,7 @@ theorem wit_dekker_push_wakes_sleeping_main :
     runDek .faithful DekSys.init (tr.take 4) = some ⟨.asleep, true, 0, 0, 0, 0, 0, 0⟩ ∧
     runDek .faithful DekSys.init (tr.take 5) = some ⟨.asleep, true, 0, 0, 0, 0, 1, 1⟩ ∧
     runDek .faithful DekSys.init tr = some ⟨.active, false, 1, 0, 0, 0, 1, 0⟩ := by
-  decide
+  decide +kernel
 
 /-- Witness 7: Dekker spill-OOM wakeup while main is asleep with an in-flight lane push:
     even before `pushNotify` runs, `spillFromLane 0 1` (OOM leaving word in `ovf`) bumps
@@ -4570,7 +4073,7 @@ theorem wit_dekker_spill_oom_wakes_sleeping_main :
         .pushCas,
         .spillFromLane 0 1 ]
     runDek .faithful DekSys.init tr = some ⟨.active, false, 1, 0, 0, 1, 0, 1⟩ := by
-  decide
+  rfl
 
 /-- Witness 8: Dekker `EAGAIN` fast return: a locked delivery arriving between `mainSnapshot`
     and `mainFutexWait` increments `wakeSeq`, so `futex_wait(mseq)` immediately returns to `.active`
@@ -4583,7 +4086,7 @@ theorem wit_dekker_futex_eagain_on_concurrent_deliver :
         .deliverLocked,
         .mainFutexWait ]
     runDek .faithful DekSys.init tr = some ⟨.active, false, 1, 0, 1, 0, 0, 0⟩ := by
-  decide
+  decide +kernel
 
 /-- Witness 9: `rt_acr_cblk_shrink` relocates a free smaller block only when `hlen == 0`,
     and falls back to in-place shrink or keep when `hlen > 0`. -/
@@ -4591,16 +4094,14 @@ theorem wit_cblkShrink_outcomes :
     cblkShrink 18 4 0 false true = .relocate 4 ∧
     cblkShrink 18 4 64 true true = .shrinkInPlace 4 ∧
     cblkShrink 18 4 64 false true = .keep 18 ∧
-    cblkShrink 4 5 0 true true = .noop 4 := by
-  decide
+    cblkShrink 4 5 0 true true = .noop 4 := by decide +kernel
 
 /-- Witness 10: `rt_acr_dimg_scan` probe wrap-around from `mru = 5` and `rt_acr_dimg_free_slot`
     empty-first vs round-robin victim selection. -/
 theorem wit_scan_mru_and_freeSlot :
     ([0, 1, 2, 3, 4, 5, 6, 7].map (fun s => (5 + s) % 8)) = [5, 6, 7, 0, 1, 2, 3, 4] ∧
     dimgFreeSlot (fun i => i != 3) 6 = (3, 6) ∧
-    dimgFreeSlot (fun _ => true) 13 = (5, 14) := by
-  decide
+    dimgFreeSlot (fun _ => true) 13 = (5, 14) := by decide +kernel
 
 /-- Witness 11: `ALIEN_ACR_MAX_MBOX = 65535` disables `rt_acr_mlane_push` (`pushCheck`)
     completely, while `65536` enables `pushCheck` + `pushCas` until the 8,192-message headroom
@@ -4613,7 +4114,7 @@ theorem wit_mlane_cap_threshold_65536 :
     stepCap .faithful 65536 ⟨57343, 0, 0, 0, 0, 0, 0, 0, false, 0, 0, 0⟩ .pushCheck =
       some ⟨57343, 0, 0, 0, 0, 0, 0, 0, false, 1, 1, 0⟩ ∧
     stepCap .faithful 65536 ⟨57344, 0, 0, 0, 0, 0, 0, 0, false, 0, 0, 0⟩ .pushCheck = none := by
-  decide
+  decide +kernel
 
 /-- Witness 13 (GH #7): at saturated `ALIEN_ACR_MAX_MBOX = 65536`, ordinary `deliverAccept`
     is rejected (`none`) while `deliverReject` records `-1` and cap-exempt `deliverSignal`
@@ -4624,7 +4125,7 @@ theorem wit_signal_delivered_at_cap_65536 :
     stepCap .faithful 65536 sFull .deliverReject = some ⟨65536, 0, 0, 0, 0, 0, 0, 0, true, 0, 0, 1⟩ ∧
     stepCap .faithful 65536 sFull .deliverSignal = some ⟨65536, 1, 0, 0, 0, 0, 0, 0, true, 0, 0, 0⟩ ∧
     totalUnread ⟨65536, 1, 0, 0, 0, 0, 0, 0, true, 0, 0, 0⟩ = 65536 := by
-  decide
+  decide +kernel
 
 /-- Witness 14 (GH #7 single-page mixed batch & signal ceiling): detaching a shared mixed
     immediate page (`2` data + `2` tag-2 signals) publishes data-only `plen = 1` (`act+224`),
@@ -4637,8 +4138,7 @@ theorem wit_mixed_page_detach_and_sig_ceiling :
     stepCap .faithful 4 sMixed (.queuePopMixed false 1 2) = some sDet ∧
     stepCap .faithful 4 sDet .pcurPopSignal = some ⟨0, 0, 1, 1, 1, 0, 0, 0, false, 0, 0, 0⟩ ∧
     stepCap .faithful 4 sCeil .deliverSignal = none ∧
-    stepCap .faithful 4 sCeil .deliverSignalReject = some sCeil := by
-  decide
+    stepCap .faithful 4 sCeil .deliverSignalReject = some sCeil := by decide +kernel
 
 /-- Witness 15 (threshold-crossing lane spill & armed-lane `-2` reject): spilling `1` lane word
     from `mlen = 57343` (`mcap - 8193`) crosses `mcap - 8192`, atomically freezes the lane in one
@@ -4651,8 +4151,7 @@ theorem wit_spill_crosses_freeze_and_armed_reject :
     let sArmed : CapSys := ⟨57344, sigCountMax, 0, 0, 0, 0, 1, 0, false, 0, 0, 0⟩
     stepCap .faithful 65536 sCross (.spillLane 1) = some sFrz ∧
     stepCap .faithful 65536 sFrz .deliverAccept = some ⟨57345, 0, 0, 0, 0, 0, 0, 0, true, 1, 1, 0⟩ ∧
-    stepCap .faithful 65536 sArmed .deliverSignalReject = some sArmed := by
-  decide
+    stepCap .faithful 65536 sArmed .deliverSignalReject = some sArmed := by decide +kernel
 
 /-- Witness 12: Dekker repeated-OOM drain on a non-empty overflow chain (`spillFromOvf 0` then
     `spillOvfThenLane 1 0`): `.faithful` bumps `wakeSeq` on both empty-queue spills, preventing
@@ -4667,7 +4166,7 @@ theorem wit_dekker_spill_ovf_repeated_oom :
         .spillOvfThenLane 1 0 ] -- recovery: ovf [2] + lane [1] -> queue [3], wakeSeq 2 -> 3
     runDek .faithful DekSys.init (tr.take 4) = some ⟨.active, false, 2, 0, 0, 2, 0, 1⟩ ∧
     runDek .faithful DekSys.init tr = some ⟨.active, false, 3, 0, 3, 0, 0, 2⟩ := by
-  decide
+  decide +kernel
 
 end TemplateDeltaLaneWitnesses
 

@@ -125,52 +125,26 @@ theorem stepByteFuel_pushPhase_eq (G : PdaGrammar) (hG : ValidGrammar G) (maxDep
       ∀ f1 f2, k + 1 ≤ f1 -> k + 1 ≤ f2 ->
       stepByteFuel G maxDepth f1 r s stk b = stepByteFuel G maxDepth f2 r s stk b := by
     intro k
-    induction k with
-    | zero =>
+    induction k using Nat.strongRecOn with
+    | ind k ih =>
       intro r s stk hRank hNA f1 f2 hf1 hf2
-      cases f1 with
-      | zero => omega
-      | succ f1' =>
-        cases f2 with
-        | zero => omega
-        | succ f2' =>
-          simp only [stepByteFuel]
-          cases hT : G.trans r s b with
-          | dead => rfl
-          | shift ns => rfl
-          | shiftPush target ret => rfl
-          | push target ret =>
-            have hDec := hG.pushRankDec r s b target ret hT
-            omega
-          | pop =>
-            have hPop := hG.popPlacement r s b hT
-            rw [hNA] at hPop
-            cases hPop.2
-    | succ k' ih =>
-      intro r s stk hRank hNA f1 f2 hf1 hf2
-      cases f1 with
-      | zero => omega
-      | succ f1' =>
-        cases f2 with
-        | zero => omega
-        | succ f2' =>
-          simp only [stepByteFuel]
-          cases hT : G.trans r s b with
-          | dead => rfl
-          | shift ns => rfl
-          | shiftPush target ret => rfl
-          | push target ret =>
-            have hDec := hG.pushRankDec r s b target ret hT
-            have hTgt := hG.pushTargetsValid r s b target ret (Or.inl hT)
-            have hNA' := hG.calleeNonNullable target hTgt.1 hTgt.2.1
-            simp only []
-            split
-            · exact ih target (G.startState target) (⟨r, ret⟩ :: stk) (by omega) hNA' f1' f2' (by omega) (by omega)
-            · rfl
-          | pop =>
-            have hPop := hG.popPlacement r s b hT
-            rw [hNA] at hPop
-            cases hPop.2
+      cases f1 <;> cases f2 <;> try omega
+      rename_i f1' f2'
+      simp only [stepByteFuel]
+      cases hT : G.trans r s b with
+      | push target ret =>
+        have hDec := hG.pushRankDec r s b target ret hT
+        have hTgt := hG.pushTargetsValid r s b target ret (Or.inl hT)
+        have hNA' := hG.calleeNonNullable target hTgt.1 hTgt.2.1
+        simp only []
+        split
+        . exact ih _ (by omega) target _ _ (Nat.le_refl _) hNA' f1' f2' (by omega) (by omega)
+        . rfl
+      | pop =>
+        have hPop := hG.popPlacement r s b hT
+        rw [hNA] at hPop
+        cases hPop.2
+      | _ => rfl
   exact hAux (G.pushRank r s) r s stk (Nat.le_refl _) hNonAcc f1 f2 hf1 hf2
 
 /-- Theorem (Fuel Sufficiency): For ANY `ValidGrammar`, `stk.length + G.pMax + 1` dispatches are sufficient;
@@ -183,56 +157,38 @@ theorem stepByte_fuel_sufficient (G : PdaGrammar) (hG : ValidGrammar G) (maxDept
     stepByteFuel G maxDepth f1 r s stk b = stepByteFuel G maxDepth f2 r s stk b := by
   induction stk generalizing r s f1 f2 with
   | nil =>
-    cases f1 with
-    | zero => omega
-    | succ f1' =>
-      cases f2 with
-      | zero => omega
-      | succ f2' =>
-        simp only [stepByteFuel]
-        cases hT : G.trans r s b with
-        | dead => rfl
-        | shift ns => rfl
-        | shiftPush target ret => rfl
-        | pop => rfl
-        | push target ret =>
-          have hTgt := hG.pushTargetsValid r s b target ret (Or.inl hT)
-          have hNA' := hG.calleeNonNullable target hTgt.1 hTgt.2.1
-          have hDec := hG.pushRankDec r s b target ret hT
-          have hBnd := hG.pushRankBound r s
-          simp only []
-          split
-          · apply stepByteFuel_pushPhase_eq G hG maxDepth target (G.startState target) (⟨r, ret⟩ :: []) b hNA' f1' f2'
-            · simp only [List.length_nil] at hf1; omega
-            · simp only [List.length_nil] at hf2; omega
-          · rfl
+    cases f1 <;> cases f2 <;> try omega
+    rename_i f1' f2'
+    simp only [stepByteFuel]
+    cases hT : G.trans r s b with
+    | push target ret =>
+      have hTgt := hG.pushTargetsValid r s b target ret (Or.inl hT)
+      have hDec := hG.pushRankDec r s b target ret hT
+      have hBnd := hG.pushRankBound r s
+      simp only [List.length_nil] at hf1 hf2
+      simp only []
+      split
+      . exact stepByteFuel_pushPhase_eq G hG maxDepth target (G.startState target) [StackFrame.mk r ret] b
+          (hG.calleeNonNullable target hTgt.1 hTgt.2.1) f1' f2' (by omega) (by omega)
+      . rfl
+    | _ => rfl
   | cons f rest ih =>
-    cases f1 with
-    | zero => omega
-    | succ f1' =>
-      cases f2 with
-      | zero => omega
-      | succ f2' =>
-        simp only [stepByteFuel]
-        cases hT : G.trans r s b with
-        | dead => rfl
-        | shift ns => rfl
-        | shiftPush target ret => rfl
-        | pop =>
-          apply ih f.rule f.retState f1' f2'
-          · simp only [List.length_cons] at hf1; omega
-          · simp only [List.length_cons] at hf2; omega
-        | push target ret =>
-          have hTgt := hG.pushTargetsValid r s b target ret (Or.inl hT)
-          have hNA' := hG.calleeNonNullable target hTgt.1 hTgt.2.1
-          have hDec := hG.pushRankDec r s b target ret hT
-          have hBnd := hG.pushRankBound r s
-          simp only []
-          split
-          · apply stepByteFuel_pushPhase_eq G hG maxDepth target (G.startState target) (⟨r, ret⟩ :: f :: rest) b hNA' f1' f2'
-            · simp only [List.length_cons] at hf1; omega
-            · simp only [List.length_cons] at hf2; omega
-          · rfl
+    cases f1 <;> cases f2 <;> try omega
+    rename_i f1' f2'
+    simp only [List.length_cons] at hf1 hf2
+    simp only [stepByteFuel]
+    cases hT : G.trans r s b with
+    | pop => exact ih f.rule f.retState f1' f2' (by omega) (by omega)
+    | push target ret =>
+      have hTgt := hG.pushTargetsValid r s b target ret (Or.inl hT)
+      have hDec := hG.pushRankDec r s b target ret hT
+      have hBnd := hG.pushRankBound r s
+      simp only []
+      split
+      . exact stepByteFuel_pushPhase_eq G hG maxDepth target (G.startState target) (StackFrame.mk r ret :: f :: rest)
+          b (hG.calleeNonNullable target hTgt.1 hTgt.2.1) f1' f2' (by omega) (by omega)
+      . rfl
+    | _ => rfl
 
 /-- Multi-byte DPDA transition over a byte list. -/
 def stepBytes (G : PdaGrammar) (maxDepth : Nat) (r : RuleId) (s : StateId) (stk : List StackFrame) :
@@ -480,7 +436,7 @@ theorem utf8_dfa_sound (bs : List Byte) :
           exact ValidUtf8Bytes.cons [b1] rest (ValidUtf8Scalar.one b1 h1) (ih rest (by simp at hlen; omega) hrun)
         · simp only [h1, ↓reduceIte] at hrun
           by_cases h2 : 0xC2 ≤ b1.toNat ∧ b1.toNat ≤ 0xDF
-          · simp only [h2, ↓reduceIte] at hrun
+          . simp only [h2] at hrun
             rcases utf8Run_c1_inv rest hrun with ⟨b2, rest2, rfl, hc2, hrun2⟩
             exact ValidUtf8Bytes.cons [b1, b2] rest2 (ValidUtf8Scalar.two b1 b2 h2 hc2) (ih rest2 (by simp at hlen; omega) hrun2)
           · simp only [h2, ↓reduceIte] at hrun
@@ -491,7 +447,7 @@ theorem utf8_dfa_sound (bs : List Byte) :
               | cons b2 rest1 =>
                 simp only [utf8Run, utf8Step] at hrun
                 by_cases hc2 : 0xA0 ≤ b2.toNat ∧ b2.toNat ≤ 0xBF
-                · simp only [hc2, ↓reduceIte] at hrun
+                . simp only [hc2] at hrun
                   rcases utf8Run_c1_inv rest1 hrun with ⟨b3, rest2, rfl, hc3, hrun2⟩
                   exact ValidUtf8Bytes.cons [b1, b2, b3] rest2 (ValidUtf8Scalar.threeE0 b1 b2 b3 hE0 hc2 hc3) (ih rest2 (by simp at hlen; omega) hrun2)
                 · simp [hc2] at hrun
@@ -508,7 +464,7 @@ theorem utf8_dfa_sound (bs : List Byte) :
                   | cons b2 rest1 =>
                     simp only [utf8Run, utf8Step] at hrun
                     by_cases hc2 : 0x80 ≤ b2.toNat ∧ b2.toNat ≤ 0x9F
-                    · simp only [hc2, ↓reduceIte] at hrun
+                    . simp only [hc2] at hrun
                       rcases utf8Run_c1_inv rest1 hrun with ⟨b3, rest2, rfl, hc3, hrun2⟩
                       exact ValidUtf8Bytes.cons [b1, b2, b3] rest2 (ValidUtf8Scalar.threeED b1 b2 b3 hED hc2 hc3) (ih rest2 (by simp at hlen; omega) hrun2)
                     · simp [hc2] at hrun
@@ -520,19 +476,19 @@ theorem utf8_dfa_sound (bs : List Byte) :
                     | cons b2 rest1 =>
                       simp only [utf8Run, utf8Step] at hrun
                       by_cases hc2 : 0x90 ≤ b2.toNat ∧ b2.toNat ≤ 0xBF
-                      · simp only [hc2, ↓reduceIte] at hrun
+                      . simp only [hc2] at hrun
                         rcases utf8Run_c2_inv rest1 hrun with ⟨b3, b4, rest2, rfl, hc3, hc4, hrun2⟩
                         exact ValidUtf8Bytes.cons [b1, b2, b3, b4] rest2 (ValidUtf8Scalar.fourF0 b1 b2 b3 b4 hF0 hc2 hc3 hc4) (ih rest2 (by simp at hlen; omega) hrun2)
                       · simp [hc2] at hrun
                   · simp only [hF0, ↓reduceIte] at hrun
                     by_cases hF1 : 0xF1 ≤ b1.toNat ∧ b1.toNat ≤ 0xF3
-                    · simp only [hF1, ↓reduceIte] at hrun
+                    . simp only [hF1] at hrun
                       cases rest with
                       | nil => simp [utf8Run] at hrun
                       | cons b2 rest1 =>
                         simp only [utf8Run, utf8Step, isContNat] at hrun
                         by_cases hc2 : 0x80 ≤ b2.toNat ∧ b2.toNat ≤ 0xBF
-                        · simp only [hc2, ↓reduceIte, decide_true] at hrun
+                        . simp only [hc2] at hrun
                           rcases utf8Run_c2_inv rest1 hrun with ⟨b3, b4, rest2, rfl, hc3, hc4, hrun2⟩
                           exact ValidUtf8Bytes.cons [b1, b2, b3, b4] rest2 (ValidUtf8Scalar.fourMid b1 b2 b3 b4 hF1 hc2 hc3 hc4) (ih rest2 (by simp at hlen; omega) hrun2)
                         · simp [hc2] at hrun
@@ -544,7 +500,7 @@ theorem utf8_dfa_sound (bs : List Byte) :
                         | cons b2 rest1 =>
                           simp only [utf8Run, utf8Step] at hrun
                           by_cases hc2 : 0x80 ≤ b2.toNat ∧ b2.toNat ≤ 0x8F
-                          · simp only [hc2, ↓reduceIte] at hrun
+                          . simp only [hc2] at hrun
                             rcases utf8Run_c2_inv rest1 hrun with ⟨b3, b4, rest2, rfl, hc3, hc4, hrun2⟩
                             exact ValidUtf8Bytes.cons [b1, b2, b3, b4] rest2 (ValidUtf8Scalar.fourF4 b1 b2 b3 b4 hF4 hc2 hc3 hc4) (ih rest2 (by simp at hlen; omega) hrun2)
                           · simp [hc2] at hrun

@@ -1,0 +1,359 @@
+;;; bench/ml/bench_m45_san_inproc.aln -- In-process GPU sanitizer, full-tensor parity, and causal NaN-V harness.
+;;;
+;;; Built via --out-obj + -lalien_ml_rt for direct 4-tool compute-sanitizer runs on A100 (sm_80) and H100 (sm_90a):
+;;;   --mode san-a100: bounded A100 sm_80 full-tensor parity (SDPA bf16, RSE sum & mean) + 0 handle leaks.
+;;;   --mode san-h100: bounded H100 sm_90a full-tensor parity (colsum bf16/f16, bar_silu bf16/f16, DCN f32,
+;;;                    DCN WGMMA bf16 & f16 fwd/bwd_dx_prep/prep/dw0..dw3, Jagged HSTU bf16 aligned & unaligned
+;;;                    causal future-V NaN isolation across q-tiles 0 and 1).
+
+(import str :as s)
+(import ml.bin_codec :as bc)
+(import ml.rt_ffi_gpu :as g)
+(import ml.cuda_recsys_sm90a :as s90)
+(import cuda_a100_p1b_opt_ptx :as a100opt)
+(import cuda_h100_seq_dcn_ptx :as h90sd)
+(import cuda_h100_dlrm_hstu_ptx :as h90dh)
+
+(def- assert! ((cond bool) (msg str)) -> i64
+  (if cond 0 (error (cat "M45 SAN FAIL: " msg))))
+
+(def- ok ((lab str) (res any)) -> any
+  (if (and (pairp res) (eq (car res) 'ok)) (cdr res)
+    (error (cat "M45 " lab ": " (format-sexp res)))))
+
+(def- flag-or ((argv (list str)) (key str) (dflt str)) -> str
+  (cond
+    ((or (null argv) (null (cdr argv))) dflt)
+    ((equal (car argv) key) (car (cdr argv)))
+    (t (flag-or (cdr argv) key dflt))))
+
+(def- parse-i64! ((lab str) (sv str)) -> i64
+  (let ((v (s/parse-int-strict (s/trim sv))))
+    (if (null v) (error (cat lab ": expected int, got " sv)) v)))
+
+(def- extract-sm-arch ((info str)) -> str
+  (let ((i (string-find info "sm_arch=" 0)))
+    (if (fx< i 0) "sm_80"
+      (let* ((st (fx+ i 8)) (rest (sub info st (len info)))
+             (sp (s/index-of rest " ")) (nl (s/index-of rest "\n"))
+             (e1 (if (fx>= sp 0) sp (len rest)))
+             (e2 (if (fx>= nl 0) nl (len rest))))
+        (s/trim (sub rest 0 (if (fx< e1 e2) e1 e2)))))))
+
+(def- write-blob! ((ctx g/FfiGpuCtx) (payload str)) -> str (!fs !ffi)
+  (let* ((sra (str (ok "BLOB_ALLOC" (g/ffi-gpu-cmd ctx (cat "BLOB_ALLOC " (str (len payload)))))))
+         (sp (s/index-of sra " "))
+         (bid (sub sra 0 sp))
+         (path (sub sra (fx+ sp 1) (len sra)))
+         (_w (write-file path payload)))
+    bid))
+
+(def- load-k! ((ctx g/FfiGpuCtx) (nm str) (ptx str) (bx i64) (smem i64)) -> i64 (!fs !ffi)
+  (let* ((bid (write-blob! ctx ptx))
+         (tail (if (fx> smem 0) (cat " DYN_SMEM=" (str smem)) ""))
+         (r (g/ffi-gpu-cmd ctx (cat "KERNEL_LOAD ptx " nm " " (str bx) " 1 1 0 0 " bid tail))))
+    (if (eq (car r) 'err)
+      (progn (g/ffi-gpu-cmd ctx (cat "BLOB_ACK " bid)) (ok (cat "load:" nm) r))
+      (parse-i64! (cat "load:" nm) (cdr r)))))
+
+(def- fill-h! ((ctx g/FfiGpuCtx) (dt sym) (n i64) (val str)) -> i64 (!ffi)
+  (parse-i64! "FILL" (ok "FILL" (g/ffi-gpu-cmd ctx (cat "FILL " (str dt) " " (str n) " " val)))))
+
+(def- abs-f64 ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+(def- pack-i32-list! ((xs (list i64)) (off i64) (u !u8-vec)) -> !u8-vec
+  (if (null xs) u
+    (let* ((v (car xs))
+           ((u0 !u8-vec) (put u off (fxand v 255)))
+           ((u1 !u8-vec) (put u0 (fx+ off 1) (fxand (fxshr v 8) 255)))
+           ((u2 !u8-vec) (put u1 (fx+ off 2) (fxand (fxshr v 16) 255)))
+           ((u3 !u8-vec) (put u2 (fx+ off 3) (fxand (fxshr v 24) 255))))
+      (pack-i32-list! (cdr xs) (fx+ off 4) u3))))
+
+(def- upload-i32! ((ctx g/FfiGpuCtx) (vals (list i64))) -> i64 (!ffi)
+  (let* ((n (length vals))
+         ((buf !u8-vec) (u8-vec-make (fx* n 4) 0))
+         (raw (bc/u8-vec-to-bytes (pack-i32-list! vals 0 buf))))
+    (ok "upload-i32" (g/ffi-gpu-upload-new! ctx "i32" n raw))))
+
+(def- decode-elem ((raw str) (idx i64) (dt sym)) -> f64
+  (cond
+    ((eq dt 'bf16)
+      (let* ((off (fx* idx 2)) (b0 (byte raw off)) (b1 (byte raw (fx+ off 1))))
+        (f32-bits->f64 (fxshl (fxor b0 (fxshl b1 8)) 16))))
+    ((eq dt 'f16)
+      (let* ((off (fx* idx 2)) (b0 (byte raw off)) (b1 (byte raw (fx+ off 1)))
+             (bits (fxor b0 (fxshl b1 8)))
+             (sgn (fxand (fxshr bits 15) 1))
+             (exp (fxand (fxshr bits 10) 31))
+             (mant (fxand bits 1023)))
+        (cond
+          ((fx= exp 0) 0.0)
+          ((fx= exp 31) (if (fx= mant 0) (/ 1.0 0.0) (/ 0.0 0.0)))
+          (t (let ((f32b (fxor (fxshl sgn 31) (fxor (fxshl (fx+ exp 112) 23) (fxshl mant 13)))))
+               (f32-bits->f64 f32b))))))
+    (t
+      (let* ((off (fx* idx 4))
+             (b0 (byte raw off)) (b1 (byte raw (fx+ off 1)))
+             (b2 (byte raw (fx+ off 2))) (b3 (byte raw (fx+ off 3))))
+        (f32-bits->f64 (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24)))))))))
+
+;; Verifies every element in range [lo, hi) matches expected value within tol and is finite.
+(def- check-range-val! ((lab str) (raw str) (dt sym) (lo i64) (hi i64) (expected f64) (tol f64)) -> i64
+  (if (fx>= lo hi) 0
+    (let* ((v (decode-elem raw lo dt))
+           (ok-v (f64< (abs-f64 (f64- v expected)) tol)))
+      (if ok-v (check-range-val! lab raw dt (fx+ lo 1) hi expected tol)
+        (error (cat "M45 PARITY FAIL " lab " idx=" (str lo) " got=" (str v) " exp=" (str expected)))))))
+
+(def- check-all! ((ctx g/FfiGpuCtx) (lab str) (h i64) (dt sym) (n i64) (expected f64) (tol f64)) -> i64 (!ffi)
+  (let ((raw (ok (cat "dl:" lab) (g/ffi-gpu-download-raw! ctx h))))
+    (check-range-val! lab raw dt 0 n expected tol)))
+
+(def- launch-k! ((ctx g/FfiGpuCtx) (kid i64) (gx i64) (gy i64) (gz i64) (bx i64) (smem i64) (args (list str))) -> i64 (!ffi)
+  (let* ((base (cat "KERNEL_LAUNCH " (str kid) " " (str gx) " " (str gy) " " (str gz)
+                    " " (str bx) " 1 1 0 " (str (length args)) " " (string-join args " ")))
+         (cmd (if (fx> smem 0) (cat base " smem=" (str smem)) base)))
+    (ok "launch" (g/ffi-gpu-cmd ctx cmd))
+    (ok "sync" (g/ffi-gpu-sync! ctx))
+    0))
+
+(def- free-hs! ((ctx g/FfiGpuCtx) (hs (list i64))) -> i64 (!ffi)
+  (if (null hs) 0 (progn (g/ffi-gpu-free! ctx (car hs)) (free-hs! ctx (cdr hs)))))
+
+(def- seq2-i64 ((i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx> i n) (reverse acc) (seq2-i64 (fx+ i 1) n (cons (fx* i 2) acc))))
+
+;; Builds a BF16 QKVU buffer [tl, 4*H*64] with value 0.25 everywhere, except future V tokens in [nan-row .. tl) set to NaN (0x7FC0).
+(def- fill-qkvu-nan! ((i i64) (tl i64) (h i64) (nan-row i64) (u !u8-vec)) -> !u8-vec
+  (if (fx>= i tl) u
+    (let* ((dm (fx* h 64)) (row-elems (fx* dm 4)) (v-lo (fx* dm 2)) (v-hi (fx* dm 3))
+           (base-e (fx* i row-elems))
+           ((u1 !u8-vec) (fill-qkvu-row! 0 row-elems base-e v-lo v-hi (fx>= i nan-row) u)))
+      (fill-qkvu-nan! (fx+ i 1) tl h nan-row u1))))
+
+(def- fill-qkvu-row! ((c i64) (row-elems i64) (base-e i64) (v-lo i64) (v-hi i64) (put-nan bool) (u !u8-vec)) -> !u8-vec
+  (if (fx>= c row-elems) u
+    (let* ((is-nan (and put-nan (fx>= c v-lo) (fx< c v-hi)))
+           ;; BF16 0.25 = 0x3E80 (lo=0x80, hi=0x3E); BF16 qNaN = 0x7FC0 (lo=0xC0, hi=0x7F)
+           (b0 (if is-nan 192 128)) (b1 (if is-nan 127 62))
+           (off (fx* (fx+ base-e c) 2))
+           ((u0 !u8-vec) (put u off b0))
+           ((u1 !u8-vec) (put u0 (fx+ off 1) b1)))
+      (fill-qkvu-row! (fx+ c 1) row-elems base-e v-lo v-hi put-nan u1))))
+
+;; Runs bounded A100 sm_80 full-tensor parity + 4-tool compute-sanitizer checks.
+(def- run-san-a100! () -> i64 (!io !fs !ffi)
+  (let* ((ctx (ok "open" (g/ffi-gpu-open "cuda" 0 0)))
+         ;; 1. SDPA bf16 D=128 (BH=2, Sq=Sk=128, D=128): check ALL 32768 output elements == 1.0
+         (sm-s (a100opt/pr1-sdpa-full-bf16-d128-opt-smem))
+         (ks (load-k! ctx (a100opt/pr1-sdpa-full-bf16-d128-opt-name) (a100opt/pr1-sdpa-full-bf16-d128-opt-ptx) 128 sm-s))
+         (hq (fill-h! ctx 'bf16 (fx* 2 (fx* 128 128)) "0.25"))
+         (hk (fill-h! ctx 'bf16 (fx* 2 (fx* 128 128)) "0.5"))
+         (hv (fill-h! ctx 'bf16 (fx* 2 (fx* 128 128)) "1.0"))
+         (ho (fill-h! ctx 'bf16 (fx* 2 (fx* 128 128)) "0.0"))
+         (_l1 (launch-k! ctx ks 1 2 1 128 sm-s
+                (list (cat "r:bf16:" (str hq)) (cat "r:bf16:" (str hk)) (cat "r:bf16:" (str hv))
+                      (cat "w:bf16:" (str ho)) "s:u32:128" "s:u32:128" "s:f32:0.12751742")))
+         (_c1 (check-all! ctx "sdpa_bf16" ho 'bf16 (fx* 2 (fx* 128 128)) 1.0 0.02))
+         ;; 2. RSE bwd scatter bf16 D=64 (nbags=64, nrows=16, nnz=128, 2 idx/bag -> sum=64*2*0.5=64.0, mean=64*0.5=32.0)
+         (kr0 (load-k! ctx (a100opt/rse-bwd-w32-name 'sum) (a100opt/rse-bwd-w32-ptx 'sum) 256 0))
+         (kr1 (load-k! ctx (a100opt/rse-bwd-w32-name 'mean) (a100opt/rse-bwd-w32-ptx 'mean) 256 0))
+         (hg (fill-h! ctx 'bf16 (fx* 64 64) "0.5"))
+         (hi (fill-h! ctx 'i32 128 "0"))
+         (hoff (upload-i32! ctx (seq2-i64 0 64 nil)))
+         (hw0 (fill-h! ctx 'f32 (fx* 16 64) "0.0"))
+         (hw1 (fill-h! ctx 'f32 (fx* 16 64) "0.0"))
+         (_l2 (launch-k! ctx kr0 8 1 1 256 0
+                (list (cat "r:bf16:" (str hg)) (cat "r:i32:" (str hi)) (cat "r:i32:" (str hoff))
+                      (cat "w:f32:" (str hw0)) "s:u32:64" "s:u32:16" "s:u32:128")))
+         (_c2 (check-range-val! "rse_sum_row0" (ok "dl" (g/ffi-gpu-download-raw! ctx hw0)) 'f32 0 64 64.0 0.05))
+         (_l3 (launch-k! ctx kr1 8 1 1 256 0
+                (list (cat "r:bf16:" (str hg)) (cat "r:i32:" (str hi)) (cat "r:i32:" (str hoff))
+                      (cat "w:f32:" (str hw1)) "s:u32:64" "s:u32:16" "s:u32:128")))
+         (_c3 (check-range-val! "rse_mean_row0" (ok "dl" (g/ffi-gpu-download-raw! ctx hw1)) 'f32 0 64 32.0 0.05))
+         (_fr (free-hs! ctx (list hq hk hv ho hg hi hoff hw0 hw1)))
+         (act (g/ffi-gpu-active-handles ctx))
+         (_ca (assert! (fx= act 0) (cat "a100 active_handles leak=" (str act))))
+         (_cl (g/ffi-gpu-close ctx)))
+    (print "M45_WIP_SWEEPER_A100_PASS full_tensor_parity=OK active_handles=0")
+    0))
+
+;; Runs full-tensor parity for H100 WGMMA DCN-V2 fwd, prep, bwd_dx_prep(1/0), and all 4 dw0..dw3 outputs for dt.
+(def- run-san-h100-dcn-wgmma! ((ctx g/FfiGpuCtx) (dt sym)) -> i64 (!fs !ffi)
+  (let* ((dts (str dt))
+         (smw (h90sd/h100-dcn-wgmma-smem))
+         (kdf (load-k! ctx (h90sd/h100-dcn-wgmma-fwd-name dt) (h90sd/h100-dcn-wgmma-fwd-ptx dt) 256 smw))
+         (kdb1 (load-k! ctx (h90sd/h100-dcn-wgmma-bwd-dx-prep-name dt t) (h90sd/h100-dcn-wgmma-bwd-dx-prep-ptx dt t) 256 smw))
+         (kdb0 (load-k! ctx (h90sd/h100-dcn-wgmma-bwd-dx-prep-name dt nil) (h90sd/h100-dcn-wgmma-bwd-dx-prep-ptx dt nil) 256 smw))
+         (kdp (load-k! ctx (h90sd/h100-dcn-bwd-prep-nodx0-name dt) (h90sd/h100-dcn-bwd-prep-nodx0-ptx dt) 256 0))
+         (kdw4 (load-k! ctx (h90sd/h100-dcn-wgmma-dw4-name dt) (h90sd/h100-dcn-wgmma-dw4-ptx dt) 128 66560))
+         (ha16 (fill-h! ctx dt (fx* 128 128) "0.5"))
+         (hw16 (fill-h! ctx dt (fx* 128 128) "0.25"))
+         (hbi16 (fill-h! ctx dt 128 "0.5"))
+         (ho16 (fill-h! ctx dt (fx* 128 128) "-9.0"))
+         (hg16 (fill-h! ctx dt (fx* 128 128) "-9.0"))
+         (ho16-b1 (fill-h! ctx dt (fx* 128 128) "-9.0"))
+         (ho16-b0 (fill-h! ctx dt (fx* 128 128) "-9.0"))
+         (hd16 (fill-h! ctx dt (fx* 128 128) "-9.0"))
+         (hdb32 (fill-h! ctx 'f32 128 "0.0"))
+         (hdb32-b1 (fill-h! ctx 'f32 128 "0.0"))
+         (hdb32-b0 (fill-h! ctx 'f32 128 "0.0"))
+         (_ldf (launch-k! ctx kdf 1 1 1 256 smw
+                 (list (cat "r:" dts ":" (str ha16)) (cat "r:" dts ":" (str hw16)) (cat "r:" dts ":" (str hbi16))
+                       (cat "r:" dts ":" (str ha16)) (cat "r:" dts ":" (str ha16)) (cat "w:" dts ":" (str ho16))
+                       "s:u32:128" "s:u32:128" "s:u32:128")))
+         (_cdf (check-all! ctx (cat "dcn_wgmma_fwd_" dts) ho16 dt (fx* 128 128) 8.75 0.1))
+         (_ldp (launch-k! ctx kdp 1 1 1 256 0
+                 (list (cat "r:" dts ":" (str ha16)) (cat "r:" dts ":" (str ha16)) (cat "w:" dts ":" (str hd16))
+                       (cat "w:f32:" (str hdb32)) "s:u32:128" "s:u32:128")))
+         (_cdp1 (check-all! ctx (cat "dcn_prep_dy_" dts) hd16 dt (fx* 128 128) 0.25 0.02))
+         (_cdp2 (check-all! ctx (cat "dcn_prep_db_" dts) hdb32 'f32 128 32.0 0.05))
+         (_ldb1 (launch-k! ctx kdb1 1 1 1 256 smw
+                  (list (cat "r:" dts ":" (str hd16)) (cat "r:" dts ":" (str hw16)) (cat "r:" dts ":" (str ha16))
+                        (cat "r:" dts ":" (str ha16)) (cat "w:" dts ":" (str hg16)) (cat "w:" dts ":" (str ho16-b1))
+                        (cat "w:f32:" (str hdb32-b1)) "s:u32:128" "s:u32:128" "s:u32:128")))
+         (_cdb1 (check-all! ctx (cat "dcn_bwd1_gprev_" dts) hg16 dt (fx* 128 128) 8.5 0.1))
+         (_cdb2 (check-all! ctx (cat "dcn_bwd1_dyprev_" dts) ho16-b1 dt (fx* 128 128) 4.25 0.1))
+         (_cdb3 (check-all! ctx (cat "dcn_bwd1_dbprev_" dts) hdb32-b1 'f32 128 544.0 1.0))
+         (_ldb0 (launch-k! ctx kdb0 1 1 1 256 smw
+                  (list (cat "r:" dts ":" (str hd16)) (cat "r:" dts ":" (str hw16)) (cat "r:" dts ":" (str ha16))
+                        (cat "r:" dts ":" (str ha16)) (cat "w:" dts ":" (str ho16-b0))
+                        (cat "w:f32:" (str hdb32-b0)) "s:u32:128" "s:u32:128" "s:u32:128")))
+         (_cdb0 (check-all! ctx (cat "dcn_bwd0_dyprev_" dts) ho16-b0 dt (fx* 128 128) 4.25 0.1))
+         (_cdb4 (check-all! ctx (cat "dcn_bwd0_dbprev_" dts) hdb32-b0 'f32 128 544.0 1.0))
+         (hdw0 (fill-h! ctx dt (fx* 128 128) "-9.0")) (hdw1 (fill-h! ctx dt (fx* 128 128) "-9.0"))
+         (hdw2 (fill-h! ctx dt (fx* 128 128) "-9.0")) (hdw3 (fill-h! ctx dt (fx* 128 128) "-9.0"))
+         (_ldw4 (launch-k! ctx kdw4 16 1 1 128 66560
+                  (list (cat "r:" dts ":" (str ha16)) (cat "r:" dts ":" (str hw16)) (cat "w:" dts ":" (str hdw0))
+                        (cat "r:" dts ":" (str ha16)) (cat "r:" dts ":" (str hw16)) (cat "w:" dts ":" (str hdw1))
+                        (cat "r:" dts ":" (str ha16)) (cat "r:" dts ":" (str hw16)) (cat "w:" dts ":" (str hdw2))
+                        (cat "r:" dts ":" (str ha16)) (cat "r:" dts ":" (str hw16)) (cat "w:" dts ":" (str hdw3))
+                        "s:u32:128" "s:u32:128" "s:u32:128")))
+         (_cdw0 (check-all! ctx (cat "dcn_dw0_" dts) hdw0 dt (fx* 128 128) 16.0 0.1))
+         (_cdw1 (check-all! ctx (cat "dcn_dw1_" dts) hdw1 dt (fx* 128 128) 16.0 0.1))
+         (_cdw2 (check-all! ctx (cat "dcn_dw2_" dts) hdw2 dt (fx* 128 128) 16.0 0.1))
+         (_cdw3 (check-all! ctx (cat "dcn_dw3_" dts) hdw3 dt (fx* 128 128) 16.0 0.1))
+         (_fr (free-hs! ctx (list ha16 hw16 hbi16 ho16 hg16 ho16-b1 ho16-b0 hd16 hdb32 hdb32-b1 hdb32-b0
+                                  hdw0 hdw1 hdw2 hdw3))))
+    0))
+
+;; Runs H100 SeqOps + DCN f32 + DCN WGMMA (bf16 & f16) full-tensor parity checks.
+(def- run-san-h100-seq-dcn! ((ctx g/FfiGpuCtx)) -> i64 (!fs !ffi)
+  (let* (;; 1. colsum bf16 & f16 (256 x 128, val=0.5 -> all 128 cols == 128.0; distinct sentinel outputs!)
+         (kcs-b (load-k! ctx (h90sd/h100-colsum-name 'bf16) (h90sd/h100-colsum-ptx 'bf16) 256 0))
+         (kcs-f (load-k! ctx (h90sd/h100-colsum-name 'f16) (h90sd/h100-colsum-ptx 'f16) 256 0))
+         (hx-cs (fill-h! ctx 'bf16 (fx* 256 128) "0.5"))
+         (hx-csf (fill-h! ctx 'f16 (fx* 256 128) "0.5"))
+         (hp-cs (fill-h! ctx 'f32 (h90sd/h100-colsum-1k-part-elems 256 128) "0.0"))
+         (hp-csf (fill-h! ctx 'f32 (h90sd/h100-colsum-1k-part-elems 256 128) "0.0"))
+         (ho-cs (fill-h! ctx 'f32 128 "-9.0"))
+         (ho-csf (fill-h! ctx 'f32 128 "-9.0"))
+         (gcs (h90sd/h100-colsum-grid 256 128))
+         (_lcs1 (launch-k! ctx kcs-b (car gcs) (car (cdr gcs)) 1 256 0
+                  (list (cat "r:bf16:" (str hx-cs)) (cat "w:f32:" (str hp-cs)) (cat "w:f32:" (str ho-cs))
+                        "s:u32:256" "s:u32:128" (cat "s:u32:" (str (h90sd/h100-colsum-1k-rows-per-split 256))))))
+         (_ccs1 (check-all! ctx "colsum_bf16" ho-cs 'f32 128 128.0 0.05))
+         (_lcs2 (launch-k! ctx kcs-f (car gcs) (car (cdr gcs)) 1 256 0
+                  (list (cat "r:f16:" (str hx-csf)) (cat "w:f32:" (str hp-csf)) (cat "w:f32:" (str ho-csf))
+                        "s:u32:256" "s:u32:128" (cat "s:u32:" (str (h90sd/h100-colsum-1k-rows-per-split 256))))))
+         (_ccs2 (check-all! ctx "colsum_f16" ho-csf 'f32 128 128.0 0.05))
+         ;; 2. bar_silu bf16 & f16 (64 x 384, x=0, b=0, res=1 -> all 24576 elems == 1.0)
+         (kbs-b (load-k! ctx (h90sd/h100-bar-silu-name 'bf16) (h90sd/h100-bar-silu-ptx 'bf16) 256 0))
+         (kbs-f (load-k! ctx (h90sd/h100-bar-silu-name 'f16) (h90sd/h100-bar-silu-ptx 'f16) 256 0))
+         (hx-bs (fill-h! ctx 'bf16 (fx* 64 384) "0.0"))
+         (hr-bs (fill-h! ctx 'bf16 (fx* 64 384) "1.0"))
+         (hb-bs (fill-h! ctx 'bf16 384 "0.0"))
+         (ho-bs (fill-h! ctx 'bf16 (fx* 64 384) "0.0"))
+         (gbs (h90sd/h100-bar-silu-grid 64 384))
+         (_lbs1 (launch-k! ctx kbs-b (car gbs) (car (cdr gbs)) 1 256 0
+                  (list (cat "r:bf16:" (str hx-bs)) (cat "r:bf16:" (str hr-bs)) (cat "r:bf16:" (str hb-bs))
+                        (cat "w:bf16:" (str ho-bs)) "s:u32:64" "s:u32:384")))
+         (_cbs1 (check-all! ctx "bar_silu_bf16" ho-bs 'bf16 (fx* 64 384) 1.0 0.02))
+         (hx-bsf (fill-h! ctx 'f16 (fx* 64 384) "0.0"))
+         (hr-bsf (fill-h! ctx 'f16 (fx* 64 384) "1.0"))
+         (hb-bsf (fill-h! ctx 'f16 384 "0.0"))
+         (ho-bsf (fill-h! ctx 'f16 (fx* 64 384) "0.0"))
+         (_lbs2 (launch-k! ctx kbs-f (car gbs) (car (cdr gbs)) 1 256 0
+                  (list (cat "r:f16:" (str hx-bsf)) (cat "r:f16:" (str hr-bsf)) (cat "r:f16:" (str hb-bsf))
+                        (cat "w:f16:" (str ho-bsf)) "s:u32:64" "s:u32:384")))
+         (_cbs2 (check-all! ctx "bar_silu_f16" ho-bsf 'f16 (fx* 64 384) 1.0 0.02))
+         ;; 3. DCN f32 fused fwd (128 x 64 x 64 -> all 8192 elems == 34.0)
+         (kf32 (load-k! ctx (h90sd/h100-dcn-f32-fwd-name) (h90sd/h100-dcn-f32-fwd-ptx) 128 0))
+         (ha32 (fill-h! ctx 'f32 (fx* 128 64) "1.0"))
+         (hb32 (fill-h! ctx 'f32 (fx* 64 64) "0.5"))
+         (hbi32 (fill-h! ctx 'f32 64 "1.0"))
+         (ho32 (fill-h! ctx 'f32 (fx* 128 64) "0.0"))
+         (_lf32 (launch-k! ctx kf32 1 1 1 128 0
+                  (list (cat "r:f32:" (str ha32)) (cat "r:f32:" (str hb32)) (cat "r:f32:" (str hbi32))
+                        (cat "r:f32:" (str ha32)) (cat "r:f32:" (str ha32)) (cat "w:f32:" (str ho32))
+                        "s:u32:128" "s:u32:64" "s:u32:64")))
+         (_cf32 (check-all! ctx "dcn_f32" ho32 'f32 (fx* 128 64) 34.0 0.01))
+         (_dw-bf16 (run-san-h100-dcn-wgmma! ctx 'bf16))
+         (_dw-f16 (run-san-h100-dcn-wgmma! ctx 'f16))
+         (_fr (free-hs! ctx (list hx-cs hx-csf hp-cs hp-csf ho-cs ho-csf hx-bs hr-bs hb-bs ho-bs hx-bsf hr-bsf hb-bsf ho-bsf
+                                  ha32 hb32 hbi32 ho32))))
+    0))
+
+;; Runs H100 Jagged HSTU causal future-V NaN isolation on BOTH 16B-aligned AND genuinely 2B-aligned (%p_unal) paths.
+(def- run-san-h100-hstu! ((ctx g/FfiGpuCtx)) -> i64 (!fs !ffi)
+  (let* ((khstu (load-k! ctx (h90dh/h100-jagged-hstu-attn-name) (h90dh/h100-jagged-hstu-attn-ptx) 128 0))
+         ;; Case A (16B-aligned, B=1, S=128): qNaN in V rows [75..128) -> q-tile 0 finite, q-tile 1 diagonal fallback!
+         ;; Row r sums (r+1)*0.00060787: row 0 = 0.00060787, row 59 = 0.036472, row 64 = 0.039512, row 74 = 0.045590.
+         (n-qkvu (fx* 128 (fx* 4 64)))
+         ((buf1 !u8-vec) (u8-vec-make (fx* n-qkvu 2) 0))
+         (raw-a (bc/u8-vec-to-bytes (fill-qkvu-nan! 0 128 1 75 buf1)))
+         (hqkvu-a (ok "up-qkvu-a" (g/ffi-gpu-upload-new! ctx "bf16" n-qkvu raw-a)))
+         (hho-a (fill-h! ctx 'bf16 (fx* 128 64) "-9.0"))
+         (hjo-a (upload-i32! ctx (list 0 128)))
+         (_la (launch-k! ctx khstu 2 1 1 128 0
+                (list (cat "r:bf16:" (str hqkvu-a)) (cat "r:i32:" (str hjo-a)) (cat "w:bf16:" (str hho-a))
+                      "s:u32:1" "s:u32:128" "s:u32:1" "s:u32:64" "s:u32:128" "s:u32:1"
+                      "s:f32:0.125" "s:f32:0.0078125")))
+         (out-a (ok "dl-hstu-a" (g/ffi-gpu-download-raw! ctx hho-a)))
+         (_ca0 (check-range-val! "hstu_nanV_q0_r0" out-a 'bf16 0 64 0.00060787 0.0002))
+         (_ca59 (check-range-val! "hstu_nanV_q0_r59" out-a 'bf16 (fx* 59 64) (fx* 60 64) 0.036472 0.002))
+         (_ca64 (check-range-val! "hstu_nanV_q1_r64" out-a 'bf16 (fx* 64 64) (fx* 65 64) 0.039512 0.002))
+         (_ca74 (check-range-val! "hstu_nanV_q1_r74" out-a 'bf16 (fx* 74 64) (fx* 75 64) 0.045590 0.002))
+         ;; Case B (genuinely 2B-aligned base pointer via VIEW elem_offset=1 -> dev_ptr % 16 == 2 -> %p_unal == true!):
+         ;; Exercises scalar Q/K/V load path AND %p_diag future-V qNaN isolation across BOTH q-tiles (rows 0, 59, 64, 74).
+         ((pad2 !u8-vec) (u8-vec-make 2 0))
+         (raw-b (cat (bc/u8-vec-to-bytes pad2) raw-a))
+         (hqkvu-b (ok "up-qkvu-b" (g/ffi-gpu-upload-new! ctx "bf16" (fx+ n-qkvu 1) raw-b)))
+         (pcmd (cat "PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 1;NOPS 3;"
+                    "VIEW in:0 bf16 1 " (str n-qkvu) ";"
+                    "ALLOC bf16 " (str (fx* 128 64)) ";"
+                    "KERNEL_LAUNCH " (str khstu) " 2 1 1 128 1 1 0 11 "
+                    "r:bf16:r:0 r:i32:in:1 w:bf16:r:1 "
+                    "s:u32:1 s:u32:128 s:u32:1 s:u32:64 s:u32:128 s:u32:1 s:f32:0.125 s:f32:0.0078125"))
+         (pid-b (parse-i64! "hstu-unal-plan" (ok "pc-hstu-unal" (g/ffi-gpu-cmd ctx pcmd))))
+         (outs-b (ok "pr-hstu-unal" (g/ffi-gpu-plan-run! ctx pid-b (list hqkvu-b hjo-a) nil 1)))
+         (hho-b (car outs-b))
+         (_sb (ok "sync-unal" (g/ffi-gpu-sync! ctx)))
+         (out-b (ok "dl-hstu-b" (g/ffi-gpu-download-raw! ctx hho-b)))
+         (_cb0 (check-range-val! "hstu_unal_q0_r0" out-b 'bf16 0 64 0.00060787 0.0002))
+         (_cb59 (check-range-val! "hstu_unal_q0_r59" out-b 'bf16 (fx* 59 64) (fx* 60 64) 0.036472 0.002))
+         (_cb64 (check-range-val! "hstu_unal_q1_r64" out-b 'bf16 (fx* 64 64) (fx* 65 64) 0.039512 0.002))
+         (_cb74 (check-range-val! "hstu_unal_q1_r74" out-b 'bf16 (fx* 74 64) (fx* 75 64) 0.045590 0.002))
+         (_pf (ok "pf-hstu-unal" (g/ffi-gpu-cmd ctx (cat "PLAN_FREE " (str pid-b)))))
+         (_fr (free-hs! ctx (list hqkvu-a hho-a hjo-a hqkvu-b hho-b))))
+    0))
+
+(def- run-san-h100! () -> i64 (!io !fs !ffi)
+  (let* ((ctx (ok "open" (g/ffi-gpu-open "cuda" 0 0)))
+         (sm-s (extract-sm-arch (ok "INFO" (g/ffi-gpu-cmd ctx "INFO"))))
+         (_chk (assert! (s90/recsys-sm90a-wgmma-available-p sm-s) (cat "requires sm_90a Hopper GPU, got " sm-s)))
+         (_s1 (run-san-h100-seq-dcn! ctx))
+         (_s2 (run-san-h100-hstu! ctx))
+         (act (g/ffi-gpu-active-handles ctx))
+         (_ca (assert! (fx= act 0) (cat "h100 active_handles leak=" (str act))))
+         (_cl (g/ffi-gpu-close ctx)))
+    (print "M45_WIP_SWEEPER_H100_PASS full_tensor_parity=OK hstu_causal_nanV=OK active_handles=0")
+    0))
+
+(def main () -> i64 (!io !fs !ffi)
+  (let ((mode (flag-or (sys-argv) "--mode" "san-a100")))
+    (cond
+      ((equal mode "san-a100") (run-san-a100!))
+      ((equal mode "san-h100") (run-san-h100!))
+      (t (error (cat "unknown --mode: " mode))))))

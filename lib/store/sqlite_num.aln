@@ -1,0 +1,165 @@
+;;; Numeric text conversions for sqlite that mirror the SQLite C routines applied to DEFAULT constants:
+;;; sqlite3AtoF and sqlite3Atoi64 (longest numeric prefix and their result codes), sqlite3VdbeMemNumerify,
+;;; and the "%!.15g" text sqlite3VdbeMemStringify gives a REAL. Pure (--caps none --strict-types).
+(module store.sqlite_num
+  (export numerify-text atof atoi64 fmt15)
+  (import store.sqlite_record :as r)
+  (import common_util :as _cu)
+
+  ;; First index at or after i that is not a space.
+  (def- skip-spaces ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (_cu/space? (byte s i))) (skip-spaces s (fx+ i 1)) i))
+
+  ;; First index at or after i that is not a digit.
+  (def- skip-digits ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (_cu/digit? (byte s i))) (skip-digits s (fx+ i 1)) i))
+
+  ;; First index at or after i that is not a '0'.
+  (def- skip-zeros ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (fx= (byte s i) 48)) (skip-zeros s (fx+ i 1)) i))
+
+  ;; Exact integer of the decimal digits s[i, j).
+  (def- digits-value ((s str) (i i64) (j i64) (acc int)) -> int
+    (if (fx>= i j) acc (digits-value s (fx+ i 1) j (+ (* acc 10) (fx- (byte s i) 48)))))
+
+  ;; Exponent digits s[i, j) as text, saturated to 99999 beyond five significant digits.
+  (def- exponent-digits ((s str) (i i64) (j i64)) -> str
+    (let ((z (skip-zeros s i)))
+      (cond ((fx= z j) "0") ((fx> (fx- j z) 5) "99999") (t (sub s z j)))))
+
+  ;; Value of the numeric prefix: sign, integer digits s[sg, d1), fraction digits up to d2 and exponent
+  ;; digits s[es, e2) (none when es = e2), correctly rounded.
+  (def- prefix-value ((s str) (neg bool) (sg i64) (d1 i64) (dot bool) (d2 i64) (es i64) (e2 i64) (ndig i64)) -> f64
+    (if (fx= ndig 0) (if neg (f64* 0.0 -1.0) 0.0)
+      (f64 (cat (if neg "-" "") (if (fx= d1 sg) "0" (sub s sg d1)) "."
+                (if (or (not dot) (fx= d2 (fx+ d1 1))) "0" (sub s (fx+ d1 1) d2))
+                "e" (if (and (fx> es d2) (fx= (byte s (fx- es 1)) 45)) "-" "") (if (fx= es e2) "0" (exponent-digits s es e2))))))
+
+  ;; sqlite3AtoF: the value of the longest numeric prefix of s (after leading spaces) and SQLite's code:
+  ;; 1 a pure integer, 2 or 3 a valid number with a decimal point or exponent, -1 a prefix with a
+  ;; decimal point or exponent followed by other text, 0 anything else.
+  (def atof ((s str)) -> (values f64 i64)
+    (let* ((n (len s)) (a (skip-spaces s 0)))
+      (if (fx>= a n) (values 0.0 0)
+        (let* ((neg (fx= (byte s a) 45))
+               (sg (if (or neg (fx= (byte s a) 43)) (fx+ a 1) a))
+               (d1 (skip-digits s sg))
+               (dot (and (fx< d1 n) (fx= (byte s d1) 46)))
+               (d2 (if dot (skip-digits s (fx+ d1 1)) d1))
+               (ndig (fx+ (fx- d1 sg) (if dot (fx- d2 (fx+ d1 1)) 0)))
+               (has-e (and (fx< d2 n) (or (fx= (byte s d2) 101) (fx= (byte s d2) 69))))
+               (es (cond ((not has-e) d2)
+                         ((and (fx< (fx+ d2 1) n) (or (fx= (byte s (fx+ d2 1)) 45) (fx= (byte s (fx+ d2 1)) 43))) (fx+ d2 2))
+                         (t (fx+ d2 1))))
+               (e2 (if has-e (skip-digits s es) d2))
+               (evalid (or (not has-e) (fx> e2 es)))
+               (etype (fx+ 1 (fx+ (if dot 1 0) (if has-e 1 0)))))
+          (values (prefix-value s neg sg d1 dot d2 es e2 ndig)
+                  (cond ((and (fx= (skip-spaces s e2) n) (fx> ndig 0) evalid) etype)
+                        ((and (fx>= etype 2) (or (fx= etype 3) evalid) (fx> ndig 0)) -1)
+                        (t 0)))))))
+
+  ;; sqlite3Atoi64: the integer of s's leading digits (after spaces and a sign, saturated to the int64
+  ;; range) and SQLite's code: 0 a clean fit, 1 other text after the digits, -1 no digits, 2 too large,
+  ;; 3 exactly 9223372036854775808.
+  (def atoi64 ((s str)) -> (values int i64)
+    (let* ((n (len s)) (a (skip-spaces s 0))
+           (neg (and (fx< a n) (fx= (byte s a) 45)))
+           (st (if (and (fx< a n) (or neg (fx= (byte s a) 43))) (fx+ a 1) a))
+           (z (skip-zeros s st)) (e (skip-digits s z)) (nd (fx- e z))
+           (rc (cond ((and (fx= nd 0) (fx= z st)) -1) ((fx< (skip-spaces s e) n) 1) (t 0)))
+           (u (if (fx> nd 19) 0 (digits-value s z e 0))))
+      (cond ((fx< nd 19) (values (if neg (- 0 u) u) rc))
+            ((and (fx= nd 19) (< u 9223372036854775808)) (values (if neg (- 0 u) u) rc))
+            ((and (fx= nd 19) (= u 9223372036854775808)) (values (if neg -9223372036854775808 9223372036854775807) (if neg rc 3)))
+            (t (values (if neg -9223372036854775808 9223372036854775807) 2)))))
+
+  ;; sqlite3RealSameAsInt: zero, or an integral value in [-2^51, 2^51).
+  (def- same-as-int? ((x f64)) -> bool
+    (or (f64= x 0.0)
+        (and (not (f64< x -2251799813685248.0)) (f64< x 2251799813685248.0) (f64= (f64 (f64->int x)) x))))
+
+  ;; sqlite3VdbeMemNumerify of text: the integer prefix when the text is an integer or has only other text
+  ;; after its digits and fits, else the real prefix value (an INTEGER when it equals a 51-bit integer).
+  (def numerify-text ((s str)) -> r/SqliteValue
+    (bind ((x f64) (rc i64)) (atof s)
+      (bind ((ix int) (irc i64)) (atoi64 s)
+        (cond ((and (or (fx= rc 0) (fx= rc 1)) (fx<= irc 1)) (r/SqlInt ix))
+              ((same-as-int? x) (r/SqlInt (if (f64= x 0.0) 0 (f64->int x))))
+              (t (r/SqlReal x))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; "%!.15g"
+  ;; ---------------------------------------------------------------------------
+
+  ;; (m, k) with ax = m * 2^k exactly and m an integer below 2^53 (ax finite and positive): halving above
+  ;; 2^53 and doubling below an integer are both exact.
+  (def- decompose ((ax f64) (k i64)) -> (values int i64)
+    (cond ((not (f64< ax 9007199254740992.0)) (decompose (f64* ax 0.5) (fx+ k 1)))
+          ((f64= (f64 (f64->int ax)) ax) (values (f64->int ax) k))
+          (t (decompose (f64* ax 2.0) (fx- k 1)))))
+
+  ;; Binary exponentiation loop: acc * b^k in O(log k).
+  (def- pow-bin ((k i64) (b int) (acc int)) -> int
+    (cond
+      ((fx<= k 0) acc)
+      ((fx= (fxand k 1) 1) (pow-bin (fxshr k 1) (* b b) (* acc b)))
+      (t (pow-bin (fxshr k 1) (* b b) acc))))
+
+  ;; acc * 10^k as an exact integer in O(log k).
+  (def- pow10 ((k i64) (acc int)) -> int
+    (pow-bin k 10 acc))
+
+  ;; acc * 2^k as an exact integer in O(log k).
+  (def- pow2 ((k i64) (acc int)) -> int
+    (pow-bin k 2 acc))
+
+  ;; Smallest t >= 1 with num * 10^t >= den (0 < num < den) in O(log t) via digit-length estimate.
+  (def- below-one-exp ((num int) (den int)) -> i64
+    (let* ((d (fx- (len (str den)) (len (str num))))
+           (e0 (if (fx> d 1) d 1)))
+      (if (>= (* num (pow10 e0 1)) den) e0 (fx+ e0 1))))
+
+  ;; Decimal exponent E of num/den (10^E <= num/den < 10^(E+1)).
+  (def- dec-exponent ((num int) (den int)) -> i64
+    (if (>= num den) (fx- (len (str (/ num den))) 1) (fx- 0 (below-one-exp num den))))
+
+  ;; Fifteen significant digits of m * 2^k rounded half up, with the decimal exponent of the first digit.
+  (def- round15 ((m int) (k i64)) -> (values int i64)
+    (let* ((num (if (fx>= k 0) (pow2 k m) m)) (den (if (fx>= k 0) 1 (pow2 (fx- 0 k) 1)))
+           (e (dec-exponent num den))
+           (n2 (if (fx< e 14) (* num (pow10 (fx- 14 e) 1)) num)) (d2 (if (fx> e 14) (* den (pow10 (fx- e 14) 1)) den))
+           (q (/ n2 d2)) (q2 (if (>= (* 2 (mod n2 d2)) d2) (+ q 1) q)))
+      (if (= q2 1000000000000000) (values 100000000000000 (fx+ e 1)) (values q2 e))))
+
+  ;; s without trailing '0' bytes (keeping the first byte).
+  (def- strip-zeros ((s str) (j i64)) -> str
+    (if (and (fx> j 1) (fx= (byte s (fx- j 1)) 48)) (strip-zeros s (fx- j 1)) (sub s 0 j)))
+
+  ;; n '0' bytes.
+  (def- zeros ((n i64)) -> str
+    (if (fx<= n 0) "" (cat "0" (zeros (fx- n 1)))))
+
+  ;; Digits (no trailing zeros) placed for decimal exponent e: exponent form "d.ddde+XX" below -4 or above
+  ;; 14, else fixed notation, always with a digit after the point.
+  (def- render15 ((ds str) (e i64)) -> str
+    (let ((n (len ds)))
+      (cond ((or (fx< e -4) (fx> e 14))
+             (let ((ae (if (fx< e 0) (fx- 0 e) e)))
+               (cat (sub ds 0 1) "." (if (fx= n 1) "0" (sub ds 1 n)) "e" (if (fx< e 0) "-" "+") (if (fx< ae 10) "0" "") (str ae))))
+            ((fx< e 0) (cat "0." (zeros (fx- (fx- 0 e) 1)) ds))
+            ((fx<= n (fx+ e 1)) (cat ds (zeros (fx- (fx+ e 1) n)) ".0"))
+            (t (cat (sub ds 0 (fx+ e 1)) "." (sub ds (fx+ e 1) n))))))
+
+  ;; "%!.15g" of x as sqlite3VdbeMemStringify prints a REAL: fifteen significant digits rounded half up from
+  ;; the exact binary value, trailing zeros dropped, ".0" kept on integral values, exponent form below 1e-4
+  ;; or from 1e15; zero prints as 0.0 and infinities as Inf and -Inf.
+  (def fmt15 ((x f64)) -> str
+    (cond ((not (f64= x x)) "NaN")
+          ((f64= x 0.0) "0.0")
+          ((f64> x 1.7976931348623157e308) "Inf")
+          ((f64< x -1.7976931348623157e308) "-Inf")
+          (t (bind ((m int) (k i64)) (decompose (if (f64< x 0.0) (f64* x -1.0) x) 0)
+               (bind ((q int) (e i64)) (round15 m k)
+                 (let ((ds (str q)))
+                   (cat (if (f64< x 0.0) "-" "") (render15 (strip-zeros ds (len ds)) e)))))))))

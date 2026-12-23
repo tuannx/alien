@@ -1,0 +1,95 @@
+;;; Shared CLI and path handling for standalone developer tools.
+
+(module script_cli_helpers
+  (export parse-packager-args first-exec find-packager-alien darwin-host-p
+          try-file-p try-dir-p path-safe-p symlink-prefix-p json-strings)
+  (import sh :as sh)
+  (import str :as s)
+  (import sjson :as j)
+
+  ;; Parse the two mobile packagers' option maps without changing their diagnostic precedence.
+  (def parse-packager-args ((args (list str)) (opts (map str any)) (switches (map str str))
+                           (values (map str str)) (bad-prefix str) (missing-msg str)
+                           (validate (fn (str str) (? str)))) -> any
+    (if (null args)
+      opts
+      (let* ((flag (car args)) (rest (cdr args)) (switch-key (get switches flag)))
+        (cond
+          ((or (equal flag "-h") (equal flag "--help")) (put opts "help" t))
+          ((not (null switch-key)) (parse-packager-args rest (put opts switch-key t) switches values bad-prefix missing-msg validate))
+          ((not (s/starts-with flag "--")) (cons 'err (cat "unexpected argument: " flag)))
+          (t
+           (let ((key (get values flag)))
+             (cond
+               ((null key) (cons 'err (cat "unknown option: " flag)))
+               ((or (null rest) (s/starts-with (car rest) bad-prefix)) (cons 'err (cat missing-msg flag)))
+               (t (let* ((v (car rest)) (err (funcall validate flag v)))
+                    (if (null err)
+                      (parse-packager-args (cdr rest) (put opts key v) switches values bad-prefix missing-msg validate)
+                      (cons 'err err)))))))))))
+
+  ;; Return the first usable command without changing candidate precedence or sh/exec-p errors.
+  (def first-exec ((cands (list any))) -> (? str) !fs-ro
+    (cond
+      ((null cands) nil)
+      ((and (stringp (car cands)) (fx> (len (car cands)) 0) (sh/exec-p (car cands))) (car cands))
+      (t (first-exec (cdr cands)))))
+
+  ;; Resolve --alien, $ALIEN, the script's checkout, an optional cwd fallback, and PATH in order.
+  (def find-packager-alien ((explicit any) (cwd-fallback (? str))) -> (? str) (!fs-ro !exec)
+    (let* ((sp (sh/getenv "ALIEN_SCRIPT_PATH"))
+           (repo (if (stringp sp)
+                   (sh/dirname (sh/dirname (sh/dirname (let ((r (sh/realpath sp))) (if (null r) sp r)))))
+                   nil)))
+      (first-exec (list explicit (sh/getenv "ALIEN") (if (null repo) nil (sh/path-join repo "build/alien"))
+                        cwd-fallback (sh/which "alien")))))
+
+  ;; Running the packager on Darwin enables its Apple-specific tool and path policy.
+  (def darwin-host-p () -> bool !exec
+    (let ((r (sh/exec-cmd (list "uname" "-s") "")))
+      (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "Darwin"))))
+
+  ;; Treat inaccessible or looping paths as non-files when validating CLI input.
+  (def try-file-p ((p str)) -> bool (!fs-ro !try)
+    (let ((r (xa-try (lambda () -> bool (sh/file-p p)))))
+      (and (eq (at r 0) 'ok) (eq (at r 1) t))))
+
+  ;; Treat inaccessible or looping paths as non-directories when validating CLI input.
+  (def try-dir-p ((p str)) -> bool (!fs-ro !try)
+    (let ((r (xa-try (lambda () -> bool (sh/dir-p p)))))
+      (and (eq (at r 0) 'ok) (eq (at r 1) t))))
+
+  ;; Reject empty paths, NUL bytes and any literal parent traversal component.
+  (def path-safe-p ((p any)) -> bool
+    (and (stringp p) (fx> (len p) 0) (fx< (bytes-find-byte p 0 0) 0)
+         (not (equal p "..")) (not (s/starts-with p "../"))
+         (not (s/ends-with p "/..")) (not (s/contains p "/../"))))
+
+  ;; Check each literal prefix, including the leaf, for a symlink or failed lstat.
+  ;; Missing prefixes are allowed; the OS bounds each pathname passed to lstat.
+  (def- symlink-prefix-loop ((p str) (i i64) (n i64)) -> bool (!fs-ro !try)
+    (cond
+      ((fx> i n) nil)
+      ((and (fx< i n) (not (fx= (byte p i) 47))) (symlink-prefix-loop p (fx+ i 1) n))
+      (t (let ((pfx (sub p 0 i)))
+           (if (or (fx= (len pfx) 0) (equal pfx ".") (equal pfx ".."))
+             (symlink-prefix-loop p (fx+ i 1) n)
+             (let ((lr (xa-try (lambda () (sys-lstat pfx)))))
+               (cond
+                 ((not (and (vecp lr) (eq (at lr 0) 'ok))) t)
+                 ((let ((st (at lr 1))) (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 40960))) t)
+                 (t (symlink-prefix-loop p (fx+ i 1) n)))))))))
+
+  ;; Inspect a non-empty path after the caller applies its own lexical rules.
+  (def symlink-prefix-p ((p str)) -> bool (!fs-ro !try)
+    (symlink-prefix-loop p (if (fx= (byte p 0) 47) 1 0) (len p)))
+
+  ;; Quote JSON strings and accumulate them in reverse order for the final join.
+  (def- quote-json-strings ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs)
+      (reverse acc)
+      (quote-json-strings (cdr xs) (cons (cat "\"" (j/json-escape (car xs)) "\"") acc))))
+
+  ;; Emit compact JSON with the same escaping and ordering in both packager plans.
+  (def json-strings ((xs (list str))) -> str
+    (cat "[" (string-join (quote-json-strings xs nil) ",") "]")))

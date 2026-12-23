@@ -1,0 +1,1783 @@
+;;; Strict SemVer 2.0.0 versions, Cargo/npm range requirements and a deterministic dependency resolver.
+(module devtools.semver
+  (import result :as r)
+  (export SemVerComp SemVer semver-major semver-minor semver-patch semver-pre semver-build semver-max-component
+          semver-parse semver-valid? semver-format semver-cmp semver-eq? semver-lt?
+          semver-bump-major semver-bump-minor semver-bump-patch
+          Bound Unb Incl Excl ReqSet reqset-lo reqset-hi SemVerReq semverreq-sets
+          semver-req-parse semver-req-parse-cargo semver-req-format semver-matches? semver-satisfies?
+          semver-max-satisfying semver-req-satisfiable? semver-req-intersect
+          DepVersion make-depversion depversion-version depversion-deps
+          DepPackage make-deppackage deppackage-name deppackage-versions
+          DepOpts make-depopts depopts-max-steps depopts-max-packages depopts-max-versions depopts-cargo
+          dep-default-opts dep-resolve dep-resolve-opts dep-verify-solution dep-verify-solution-opts)
+  (import macros :only (let-result))
+
+  ;; Non-negative SemVer numeric component bounded by Alien's 61-bit fixnum ceiling.
+  (type SemVerComp (i64 n (and (>= n 0) (<= n 1152921504606846975))))
+
+  ;; A compact 4-field version: packed >= 0 holds (major<<39)|(minor<<20)|(patch<<1)|no-pre for <524288;
+  ;; packed == -1 is parsed big (>=524288) with full raw text in tail; packed == -2 is synthetic big with "ma.mi.pa" in tail.
+  (struct SemVer (packed i64) (pre-key i64) (pre-raw (list str)) (tail (? str)))
+
+  ;; Scans the k-th (0=major, 1=minor, 2=patch) dot-separated numeric component from a big version's tail text.
+  (def- big-comp-at ((s str) (i i64) (n i64) (skip i64)) -> SemVerComp
+    (if (fx= skip 0)
+      (bind (v _j) (scan-pos-digits s (fx+ i 1) n (fx- (byte s i) 48)) v)
+      (let ((dot (bytes-find-byte s i 46)))
+        (if (fx< dot 0) 0 (big-comp-at s (fx+ dot 1) n (fx- skip 1))))))
+
+  ;; Zero-allocation predicate: t iff v carries any pre-release identifiers (eager, fast-packed, or lazy raw).
+  (def- has-pre? ((v SemVer)) -> bool
+    (or (not (fx= (semver-pre-key v) -1)) (not (null (semver-pre-raw v)))))
+
+  ;; Zero-allocation predicate: t iff v carries build metadata.
+  (def- has-build? ((v SemVer)) -> bool
+    (and (not (fx= (semver-packed v) -2))
+         (let ((rw (semver-tail v))) (and (not (null rw)) (fx>= (bytes-find-byte rw 0 43) 0)))))
+
+  ;; Returns pre-release identifiers of v (lazily parsed from tail when pre-key != -1 skipped eager list allocation).
+  (def semver-pre ((v SemVer)) -> (list str)
+    (let ((pr (semver-pre-raw v)))
+      (if (not (null pr))
+        pr
+        (let ((pk (semver-pre-key v)))
+          (if (fx= pk -1)
+            nil
+            (let ((rw (semver-tail v)))
+              (if (null rw)
+                nil
+                (let ((start (if (fx<= pk -2) (fx- -2 pk)
+                               (let ((d (bytes-find-byte rw 0 45))) (if (fx< d 0) -1 (fx+ d 1))))))
+                  (if (fx< start 0) nil
+                    (bind (ids _end _err) (scan-ids-v rw start (len rw) t nil) ids))))))))))
+
+  ;; Returns build metadata identifiers of v (lazily parsed from tail when validated zero-alloc during semver-parse).
+  (def semver-build ((v SemVer)) -> (list str)
+    (if (fx= (semver-packed v) -2) nil
+      (let ((rw (semver-tail v)))
+        (if (null rw) nil
+          (let ((p (bytes-find-byte rw 0 43)))
+            (if (fx< p 0) nil
+              (bind (ids _end _err) (scan-ids-v rw (fx+ p 1) (len rw) nil nil) ids)))))))
+
+  ;; Returns the major numeric component of v.
+  (def semver-major ((v SemVer)) -> SemVerComp
+    (let ((k (semver-packed v)))
+      (if (fx>= k 0) (fxshr k 39)
+        (let ((t0 (semver-tail v))) (if (null t0) 0 (big-comp-at t0 0 (len t0) 0))))))
+
+  ;; Returns the minor numeric component of v.
+  (def semver-minor ((v SemVer)) -> SemVerComp
+    (let ((k (semver-packed v)))
+      (if (fx>= k 0) (fxand (fxshr k 20) 524287)
+        (let ((t0 (semver-tail v))) (if (null t0) 0 (big-comp-at t0 0 (len t0) 1))))))
+
+  ;; Returns the patch numeric component of v.
+  (def semver-patch ((v SemVer)) -> SemVerComp
+    (let ((k (semver-packed v)))
+      (if (fx>= k 0) (fxand (fxshr k 1) 524287)
+        (let ((t0 (semver-tail v))) (if (null t0) 0 (big-comp-at t0 0 (len t0) 2))))))
+
+  ;; One end of a precedence interval: unbounded, inclusive or exclusive.
+  (data Bound (Unb) (Incl (v SemVer)) (Excl (v SemVer)))
+
+  ;; One comparator set as an interval; pre-releases are admitted only on a bound's pre-release tuple.
+  (struct ReqSet (lo Bound) (hi Bound))
+
+  ;; A disjunction of satisfiable comparator sets; no sets means nothing matches.
+  (struct SemVerReq (sets (list ReqSet)))
+
+  ;; One registry release and its (dependency-name . requirement) list.
+  (struct DepVersion (version str) (deps (list (pair str str))))
+
+  ;; One registry package with its releases in any order.
+  (struct DepPackage (name str) (versions (list DepVersion)))
+
+  ;; Resolver budgets; cargo makes bare versions in requirements mean caret.
+  (struct DepOpts (max-steps i64) (max-packages i64) (max-versions i64) (cargo bool))
+
+  ;; A possibly partial version: n numeric parts, wild when a wildcard ended it.
+  (struct Part (major i64) (minor i64) (patch i64) (n i64) (wild bool) (pre (list str)) (build (list str))
+    (end i64) (err str))
+
+  ;; A comparator set under construction, or the first parse error.
+  (struct SetAcc (lo Bound) (hi Bound) (ms (list SemVer)) (count i64) (err str))
+
+  ;; Largest accepted component: Alien's i64 is a 61-bit fixnum, so larger numbers are rejected, never wrapped.
+  (def semver-max-component () -> SemVerComp 1152921504606846975)
+
+  ;; Version text cap, as in node-semver.
+  (def- max-version-len () -> i64 256)
+
+  ;; Requirement text cap.
+  (def- max-req-len () -> i64 4096)
+
+  ;; Cap on comparators per requirement, so parsing work stays linear.
+  (def- max-comparators () -> i64 256)
+
+  ;; ASCII digit test.
+  (def- digit? ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
+
+  ;; Requirement whitespace is space or tab.
+  (def- ws? ((b i64)) -> bool (or (fx= b 32) (fx= b 9)))
+
+  ;; Wildcard bytes: * x X.
+  (def- wild-byte? ((b i64)) -> bool (or (fx= b 42) (fx= b 120) (fx= b 88)))
+
+  ;; End of a digit run.
+  (def- digits-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (digit? (byte s i))) (digits-end s (fx+ i 1) n) i))
+
+  ;; Accumulates remaining positive digits in one pass without hardware division; returns (values val-or-neg1 end).
+  (def- scan-pos-digits ((s str) (i i64) (n i64) (acc i64)) -> (values i64 i64)
+    (if (fx>= i n)
+      (values acc i)
+      (let ((d (fx- (byte s i) 48)))
+        (cond
+          ((or (fx< d 0) (fx> d 9)) (values acc i))
+          ((or (fx> acc 115292150460684697) (and (fx= acc 115292150460684697) (fx> d 5)))
+           (values -1 (digits-end s (fx+ i 1) n)))
+          (t (scan-pos-digits s (fx+ i 1) n (fx+ (fx* acc 10) d)))))))
+
+  ;; Reads one numeric component without allocating intermediate structs: returns (values val end err).
+  (def- scan-num-v ((s str) (i i64) (n i64) (what str)) -> (values i64 i64 str)
+    (if (fx>= i n)
+      (values 0 i (cat "semver: expected " what " number at offset " (str i)))
+      (let ((d0 (fx- (byte s i) 48)))
+        (cond
+          ((or (fx< d0 0) (fx> d0 9))
+           (values 0 i (cat "semver: expected " what " number at offset " (str i))))
+          ((fx= d0 0)
+           (let ((i1 (fx+ i 1)))
+             (if (and (fx< i1 n) (digit? (byte s i1)))
+               (values 0 (digits-end s (fx+ i1 1) n) (cat "semver: leading zero in " what))
+               (values 0 i1 ""))))
+          (t (bind (v j) (scan-pos-digits s (fx+ i 1) n d0)
+               (if (fx< v 0)
+                 (values 0 j (cat "semver: " what " exceeds " (str (semver-max-component))))
+                 (values v j ""))))))))
+
+  ;; Scans one identifier [0-9A-Za-z-]+ in one pass, returning (values end all-digits?).
+  (def- scan-ident ((s str) (i i64) (n i64) (all-d bool)) -> (values i64 bool)
+    (if (fx>= i n)
+      (values i all-d)
+      (let ((b (byte s i)))
+        (cond
+          ((and (fx>= b 97) (fx<= b 122)) (scan-ident s (fx+ i 1) n nil))
+          ((and (fx>= b 48) (fx<= b 57)) (scan-ident s (fx+ i 1) n all-d))
+          ((or (and (fx>= b 65) (fx<= b 90)) (fx= b 45)) (scan-ident s (fx+ i 1) n nil))
+          (t (values i all-d))))))
+
+  ;; True when bytes i..j are all digits.
+  (def- all-digits? ((s str) (i i64) (j i64)) -> bool
+    (or (fx>= i j) (and (digit? (byte s i)) (all-digits? s (fx+ i 1) j))))
+
+  ;; Scans dot-separated pre-release (pre = t) or build identifiers with zero intermediate struct allocations.
+  (def- scan-ids-v ((s str) (i i64) (n i64) (pre bool) (acc (list str))) -> (values (list str) i64 str)
+    (bind (j all-d) (scan-ident s i n t)
+      (cond
+        ((fx= j i)
+         (values nil i (if pre "semver: empty pre-release identifier" "semver: empty build identifier")))
+        ((and pre all-d (fx> (fx- j i) 1) (fx= (byte s i) 48))
+         (values nil i "semver: leading zero in numeric pre-release identifier"))
+        (t (let ((seg (sub s i j)))
+             (if (and (fx< j n) (fx= (byte s j) 46))
+               (scan-ids-v s (fx+ j 1) n pre (cons seg acc))
+               (values (if (null acc) (list seg) (reverse (cons seg acc))) j "")))))))
+
+  ;; A failed partial scan.
+  (def- bad-part ((i i64) (msg str)) -> Part (make-part 0 0 0 0 nil nil nil i msg))
+
+  ;; Optional +build after a full version.
+  (def- scan-build ((s str) (i i64) (n i64) (ma i64) (mi i64) (pa i64) (pre (list str))) -> Part
+    (if (and (fx< i n) (fx= (byte s i) 43))
+      (bind (ids end err) (scan-ids-v s (fx+ i 1) n nil nil)
+        (if (fx> (len err) 0) (bad-part end err)
+          (make-part ma mi pa 3 nil pre ids end "")))
+      (make-part ma mi pa 3 nil pre nil i "")))
+
+  ;; Optional -pre then +build after a full numeric triple.
+  (def- scan-tail ((s str) (i i64) (n i64) (ma i64) (mi i64) (pa i64)) -> Part
+    (if (and (fx< i n) (fx= (byte s i) 45))
+      (bind (ids end err) (scan-ids-v s (fx+ i 1) n t nil)
+        (if (fx> (len err) 0) (bad-part end err)
+          (scan-build s end n ma mi pa ids)))
+      (scan-build s i n ma mi pa nil)))
+
+  ;; After component k-1: a dot continues, a full triple may take a tail, anything else ends the scan.
+  (def- part-after ((s str) (i i64) (n i64) (aw bool) (k i64) (ma i64) (mi i64) (pa i64) (cnt i64) (wild bool)) -> Part
+    (cond
+      ((and (fx< k 3) (fx< i n) (fx= (byte s i) 46)) (part-step s (fx+ i 1) n aw k ma mi pa cnt wild))
+      ((and (fx= k 3) (not wild)) (scan-tail s i n ma mi pa))
+      (t (make-part ma mi pa cnt wild nil nil i ""))))
+
+  ;; Component k: a wildcard (when allowed) or a number; numbers may not follow a wildcard.
+  (def- part-step ((s str) (i i64) (n i64) (aw bool) (k i64) (ma i64) (mi i64) (pa i64) (cnt i64) (wild bool)) -> Part
+    (cond
+      ((and (fx< i n) (wild-byte? (byte s i)))
+       (if aw (part-after s (fx+ i 1) n aw (fx+ k 1) ma mi pa cnt t) (bad-part i "semver: wildcard not allowed in a version")))
+      (wild (bad-part i "semver: number after a wildcard"))
+      (t (bind (v end err) (scan-num-v s i n (cond ((fx= k 0) "major") ((fx= k 1) "minor") (t "patch")))
+           (if (fx> (len err) 0) (bad-part end err)
+             (part-after s end n aw (fx+ k 1) (if (fx= k 0) v ma) (if (fx= k 1) v mi)
+                         (if (fx= k 2) v pa) (fx+ k 1) nil))))))
+
+  ;; Scans `xr(.xr(.xr(-pre)?(+build)?)?)?` from i.
+  (def- scan-part ((s str) (i i64) (n i64) (aw bool)) -> Part
+    (if (and (fx< i n) (or (fx= (byte s i) 118) (fx= (byte s i) 86)))
+      (bad-part i "semver: leading v is not allowed")
+      (part-step s i n aw 0 0 0 0 0 nil)))
+
+  ;; Packs major.minor.patch + no-pre flag into one 58-bit fixnum key when components < 524288, else -1.
+  (def- pack-mmp ((ma SemVerComp) (mi SemVerComp) (pa SemVerComp) (no-pre bool)) -> i64
+    (if (and (fx< ma 524288) (fx< mi 524288) (fx< pa 524288))
+      (fxor (fxshl ma 39) (fxor (fxshl mi 20) (fxor (fxshl pa 1) (if no-pre 1 0))))
+      -1))
+
+  ;; Constructs a compact 4-field SemVer with optional cached canonical raw text and pre-key (-1 = none/pre-raw, >=0 = packed, <=-2 = raw offset).
+  (def- mk-semver-ex ((ma SemVerComp) (mi SemVerComp) (pa SemVerComp) (pk i64)
+                      (pre (list str)) (rw (? str))) -> SemVer
+    (let* ((no-pre (and (null pre) (fx= pk -1)))
+           (k (pack-mmp ma mi pa no-pre)))
+      (cond
+        ((fx>= k 0) (make-semver k pk pre rw))
+        ((not (null rw)) (make-semver -1 pk pre rw))
+        (t (make-semver -2 pk pre (cat (str ma) "." (str mi) "." (str pa)))))))
+
+  ;; Release version with optional pre-release and no build metadata.
+  (def- v3 ((ma SemVerComp) (mi SemVerComp) (pa SemVerComp) (pre (list str))) -> SemVer
+    (mk-semver-ex ma mi pa -1 pre nil))
+
+  ;; Validates dot-separated build identifiers in s[i..n) with zero allocations, returning (values end err).
+  (def- check-build-ids ((s str) (i i64) (n i64)) -> (values i64 str)
+    (bind (j _all-d) (scan-ident s i n t)
+      (cond
+        ((fx= j i) (values i "semver: empty build identifier"))
+        ((and (fx< j n) (fx= (byte s j) 46)) (check-build-ids s (fx+ j 1) n))
+        (t (values j "")))))
+
+  ;; Validates dot-separated pre-release identifiers in s[i..n) with zero allocations, returning (values end err).
+  (def- check-pre-ids ((s str) (i i64) (n i64)) -> (values i64 str)
+    (bind (j all-d) (scan-ident s i n t)
+      (cond
+        ((fx= j i) (values i "semver: empty pre-release identifier"))
+        ((and all-d (fx> (fx- j i) 1) (fx= (byte s i) 48))
+         (values i "semver: leading zero in numeric pre-release identifier"))
+        ((and (fx< j n) (fx= (byte s j) 46)) (check-pre-ids s (fx+ j 1) n))
+        (t (values j "")))))
+
+  ;; Order-preserving 6-bit rank (1..63) for a validated [0-9A-Za-z-] byte: '-'=1, '0'..'9'=2..11, 'A'..'Z'=12..37, 'a'..'z'=38..63.
+  (def- ident-rank6 ((b i64)) -> i64
+    (cond
+      ((fx>= b 97) (fx- b 59))
+      ((fx>= b 65) (fx- b 53))
+      ((fx>= b 48) (fx- b 46))
+      (t 1)))
+
+  ;; Packs a 1..8-byte non-numeric ASCII identifier s[i..j) big-endian into bits 58..11 (with bit 59 = 1).
+  (def- pack-alnum8 ((s str) (i i64) (j i64) (sh i64) (acc i64)) -> i64
+    (if (fx>= i j) acc
+      (pack-alnum8 s (fx+ i 1) j (fx- sh 6) (fxor acc (fxshl (ident-rank6 (byte s i)) sh)))))
+
+  ;; Parses a small unsigned decimal integer s[i..j) (1..6 digits, already verified all-digits).
+  (def- parse-small-id ((s str) (i i64) (j i64) (acc i64)) -> i64
+    (if (fx>= i j) acc (parse-small-id s (fx+ i 1) j (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+
+  ;; Parses optional +build (zero-alloc validation, cached in raw=s) and checks EOF after major.minor.patch[-pre].
+  (def- finish-strict-build ((s str) (i i64) (n i64) (ma i64) (mi i64) (pa i64) (pk i64) (pre (list str))) -> (r/Result SemVer str)
+    (cond
+      ((fx= i n) (r/Ok (mk-semver-ex ma mi pa pk pre s)))
+      ((fx= (byte s i) 43)
+       (bind (i2 err) (check-build-ids s (fx+ i 1) n)
+         (cond
+           ((fx> (len err) 0) (r/Err err))
+           ((fx< i2 n) (r/Err (cat "semver: unexpected character at offset " (str i2))))
+           (t (r/Ok (mk-semver-ex ma mi pa pk pre s))))))
+      (t (r/Err (cat "semver: unexpected character at offset " (str i))))))
+
+  ;; Validates remaining dot-separated pre-release idents in s[i..n) and returns (values -(i1+2) end err).
+  (def- finish-raw-pre ((s str) (i1 i64) (i i64) (n i64)) -> (values i64 i64 str)
+    (bind (end err) (check-pre-ids s i n) (values (fx- -2 i1) end err)))
+
+  ;; Scans and validates strict -pre starting at i1 (after '-'), returning (values pk end err) with zero allocations.
+  (def- scan-strict-pre ((s str) (i1 i64) (n i64)) -> (values i64 i64 str)
+    (bind (j1 all-d1) (scan-ident s i1 n t)
+      (let ((l1 (fx- j1 i1))
+            (dot1 (and (fx< j1 n) (fx= (byte s j1) 46))))
+        (cond
+          ((fx= l1 0) (values -1 i1 "semver: empty pre-release identifier"))
+          ((and all-d1 (fx> l1 1) (fx= (byte s i1) 48))
+           (values -1 i1 "semver: leading zero in numeric pre-release identifier"))
+          ((and all-d1 (not dot1) (fx<= l1 6))
+           (let ((v1 (parse-small-id s i1 j1 0)))
+             (values (if (fx<= v1 524287) (fxshl v1 40) (fx- -2 i1)) j1 "")))
+          ((and (not all-d1) (fx<= l1 8) (not dot1))
+           (values (pack-alnum8 s i1 j1 53 576460752303423488) j1 ""))
+          ((and (not all-d1) (fx<= l1 8) dot1)
+           (let ((i2 (fx+ j1 1)))
+             (bind (j2 all-d2) (scan-ident s i2 n t)
+               (let ((l2 (fx- j2 i2))
+                     (dot2 (and (fx< j2 n) (fx= (byte s j2) 46))))
+                 (cond
+                   ((fx= l2 0) (values -1 i2 "semver: empty pre-release identifier"))
+                   ((and all-d2 (fx> l2 1) (fx= (byte s i2) 48))
+                    (values -1 i2 "semver: leading zero in numeric pre-release identifier"))
+                   ((and all-d2 (fx<= l2 4) (not dot2))
+                    (let ((v2 (parse-small-id s i2 j2 0)))
+                      (values (if (fx<= v2 1022)
+                                (fxor (pack-alnum8 s i1 j1 53 576460752303423488) (fx+ v2 1))
+                                (fx- -2 i1)) j2 "")))
+                   (dot2 (finish-raw-pre s i1 (fx+ j2 1) n))
+                   (t (values (fx- -2 i1) j2 "")))))))
+          (dot1 (finish-raw-pre s i1 (fx+ j1 1) n))
+          (t (values (fx- -2 i1) j1 ""))))))
+
+  ;; Parses optional -pre (zero-alloc 60-bit exact pre-key or zero-alloc lazy raw offset) and +build after major.minor.patch.
+  (def- finish-strict-ver ((s str) (i i64) (n i64) (ma i64) (mi i64) (pa i64)) -> (r/Result SemVer str)
+    (if (and (fx< i n) (fx= (byte s i) 45))
+      (bind (pk end err) (scan-strict-pre s (fx+ i 1) n)
+        (if (fx> (len err) 0) (r/Err err) (finish-strict-build s end n ma mi pa pk nil)))
+      (finish-strict-build s i n ma mi pa -1 nil)))
+
+  ;; Appends a non-negative SemVer component into sb using inline 1-byte / 2-byte fast paths for 0..99.
+  (def- push-comp! ((sb !strbuf) (v i64)) -> !strbuf
+    (cond
+      ((fx< v 10) (strbuf-push-byte! sb (fx+ 48 v)))
+      ((fx< v 100)
+       (let ((q (fx/ v 10)))
+         (strbuf-push-byte! (strbuf-push-byte! sb (fx+ 48 q)) (fx+ 48 (fx- v (fx* q 10))))))
+      (t (strbuf-push-i64! sb v))))
+
+  ;; Scans remaining digits after leading digit d0 in s[i..n); returns -1 on overflow else packed (val << 9) | end.
+  (def- scan-fast-digits ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      (if (fx> acc 1125899906842623) -1 (fxor (fxshl acc 9) i))
+      (let ((d (fx- (byte s i) 48)))
+        (cond
+          ((or (fx< d 0) (fx> d 9)) (if (fx> acc 1125899906842623) -1 (fxor (fxshl acc 9) i)))
+          ((fx> acc 112589990684262) -1)
+          (t (scan-fast-digits s (fx+ i 1) n (fx+ (fx* acc 10) d)))))))
+
+  ;; Fast single-value component scan for valid 0..2^50-1 numbers (len <= 256); inline 1-digit fast path, -1 for slow path.
+  (def- scan-fast-comp ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((d0 (fx- (byte s i) 48)))
+        (cond
+          ((or (fx< d0 0) (fx> d0 9)) -1)
+          ((fx= d0 0) (if (and (fx< (fx+ i 1) n) (digit? (byte s (fx+ i 1)))) -1 (fx+ i 1)))
+          ((or (fx>= (fx+ i 1) n) (not (digit? (byte s (fx+ i 1))))) (fxor (fxshl d0 9) (fx+ i 1)))
+          (t (scan-fast-digits s (fx+ i 1) n d0))))))
+
+  ;; Reads one strict component at offset i for the cold error/61-bit path of semver-parse.
+  (def- parse-slow-from ((s str) (i i64) (n i64) (k i64) (ma i64) (mi i64)) -> (r/Result SemVer str)
+    (if (and (fx< i n) (wild-byte? (byte s i)))
+      (r/Err "semver: wildcard not allowed in a version")
+      (bind (v j err) (scan-num-v s i n (cond ((fx= k 0) "major") ((fx= k 1) "minor") (t "patch")))
+        (cond
+          ((fx> (len err) 0) (r/Err err))
+          ((fx= k 2) (finish-strict-ver s j n ma mi v))
+          ((or (fx>= j n) (not (fx= (byte s j) 46))) (r/Err "semver: expected major.minor.patch"))
+          (t (parse-slow-from s (fx+ j 1) n (fx+ k 1) (if (fx= k 0) v ma) (if (fx= k 1) v mi)))))))
+
+  ;; Parses one strict SemVer 2.0.0 version (no leading v, no surrounding space) with zero closures on the fast path.
+  (def semver-parse ((s str)) -> (r/Result SemVer str)
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) (r/Err "semver: empty version"))
+        ((fx> n (max-version-len)) (r/Err "semver: version longer than 256 bytes"))
+        ((let ((b0 (byte s 0))) (or (fx= b0 118) (fx= b0 86))) (r/Err "semver: leading v is not allowed"))
+        (t (let ((r1 (scan-fast-comp s 0 n)))
+             (if (fx< r1 0)
+               (parse-slow-from s 0 n 0 0 0)
+               (let ((i1 (fxand r1 511)))
+                 (if (or (fx>= i1 n) (not (fx= (byte s i1) 46)))
+                   (parse-slow-from s 0 n 0 0 0)
+                   (let ((r2 (scan-fast-comp s (fx+ i1 1) n)))
+                     (if (fx< r2 0)
+                       (parse-slow-from s 0 n 0 0 0)
+                       (let ((i2 (fxand r2 511)))
+                         (if (or (fx>= i2 n) (not (fx= (byte s i2) 46)))
+                           (parse-slow-from s 0 n 0 0 0)
+                           (let ((r3 (scan-fast-comp s (fx+ i2 1) n)))
+                             (if (fx< r3 0)
+                               (parse-slow-from s 0 n 0 0 0)
+                               (let ((i3 (fxand r3 511))
+                                     (ma (fxshr r1 9)) (mi (fxshr r2 9)) (pa (fxshr r3 9)))
+                                 (if (fx= i3 n)
+                                   (r/Ok (mk-semver-ex ma mi pa -1 nil s))
+                                   (finish-strict-ver s i3 n ma mi pa)))))))))))))))))
+
+  ;; True for valid SemVer 2.0.0 text.
+  (def semver-valid? ((s str)) -> bool
+    (match (semver-parse s) ((r/Ok _) t) ((r/Err _) nil)))
+
+  ;; Appends remaining dot-separated identifiers into sb.
+  (def- push-dot-ids ((sb !strbuf) (xs (list str))) -> !strbuf
+    (if (null xs) sb
+      (push-dot-ids (strbuf-push-str! (strbuf-push-byte! sb 46) (car xs)) (cdr xs))))
+
+  ;; Appends canonical SemVer text into sb (optionally omitting build metadata) with zero temp strings.
+  (def- push-ver-sb ((sb !strbuf) (v SemVer) (with-build bool)) -> !strbuf
+    (let* (((sb1 !strbuf) (push-comp! sb (semver-major v)))
+           ((sb2 !strbuf) (push-comp! (strbuf-push-byte! sb1 46) (semver-minor v)))
+           ((sb3 !strbuf) (push-comp! (strbuf-push-byte! sb2 46) (semver-patch v)))
+           (pre (semver-pre v))
+           ((sb4 !strbuf) (if (null pre) sb3
+                            (push-dot-ids (strbuf-push-str! (strbuf-push-byte! sb3 45) (car pre)) (cdr pre))))
+           (bld (if with-build (semver-build v) nil)))
+      (if (null bld) sb4
+        (push-dot-ids (strbuf-push-str! (strbuf-push-byte! sb4 43) (car bld)) (cdr bld)))))
+
+  ;; Cold formatter for synthetic versions without a cached raw string.
+  (def- semver-format-slow ((v SemVer)) -> str
+    (let ((cap (if (and (not (has-pre? v)) (not (has-build? v))) 16 32)))
+      (strbuf-to-str (push-ver-sb (strbuf-new cap) v t))))
+
+  ;; Canonical text, including build metadata; leaf fast path returns cached validated source string with zero frame/alloc.
+  (def semver-format ((v SemVer)) -> str
+    (let ((rw (if (fx= (semver-packed v) -2) nil (semver-tail v))))
+      (if (not (null rw)) rw (semver-format-slow v))))
+
+  ;; Fixnum minimum.
+  (def- min-fx ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; The first k elements of a list.
+  (def- (take-n a) ((xs (list a)) (k i64) (acc (list a))) -> (list a)
+    (if (or (fx<= k 0) (null xs)) (reverse acc) (take-n (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+  ;; A list without its first k elements.
+  (def- (drop-n a) ((xs (list a)) (k i64)) -> (list a)
+    (if (or (fx<= k 0) (null xs)) xs (drop-n (cdr xs) (fx- k 1))))
+
+  ;; Body of a stable merge (self) of the sorted lists xs and ys onto the reversed prefix acc: the head of ys goes
+  ;; first exactly when take-y holds, so ties keep xs first.
+  (defmacro merge-body (self take-y)
+    `(cond
+       ((null xs) (append (reverse acc) ys))
+       ((null ys) (append (reverse acc) xs))
+       (,take-y (,self xs (cdr ys) (cons (car ys) acc)))
+       (t (,self (cdr xs) ys (cons (car xs) acc)))))
+
+  ;; Body of an O(n log n) merge sort (self) of the n-element list xs using the merge function merge.
+  (defmacro msort-body (self merge)
+    `(if (fx< n 2) xs
+       (let ((h (fx/ n 2)))
+         (,merge (,self (take-n xs h nil) h) (,self (drop-n xs h) (fx- n h)) nil))))
+
+  ;; Bytewise comparison from offset i with pre-hoisted lengths, shorter prefix first.
+  (def- cmp-bytes-from ((a str) (b str) (i i64) (na i64) (nb i64)) -> i64
+    (cond
+      ((fx>= i na) (if (fx>= i nb) 0 -1))
+      ((fx>= i nb) 1)
+      (t (let ((ba (byte a i)) (bb (byte b i)))
+           (cond
+             ((fx< ba bb) -1)
+             ((fx> ba bb) 1)
+             (t (cmp-bytes-from a b (fx+ i 1) na nb)))))))
+
+  ;; Bytewise comparison of strings a and b from offset i, shorter prefix first.
+  (def- cmp-bytes ((a str) (b str) (i i64)) -> i64
+    (if (eq a b) 0 (cmp-bytes-from a b i (len a) (len b))))
+
+  ;; SemVer 11.4: numeric identifiers compare numerically (by length, then bytes) and precede alphanumerics.
+  (def- cmp-ident ((a str) (b str)) -> i64
+    (if (eq a b)
+      0
+      (let ((na (len a))
+            (nb (len b)))
+        (cond
+          ((fx= na 0) (if (fx= nb 0) 0 -1))
+          ((fx= nb 0) 1)
+          (t
+           (let* ((b0a (byte a 0))
+                  (b0b (byte b 0))
+                  (da0 (and (fx>= b0a 48) (fx<= b0a 57)))
+                  (db0 (and (fx>= b0b 48) (fx<= b0b 57))))
+             (cond
+               ((and (not da0) (not db0))
+                (cond ((fx< b0a b0b) -1) ((fx> b0a b0b) 1) (t (cmp-bytes-from a b 1 na nb))))
+               ((and da0 db0)
+                (let ((da (all-digits? a 1 na)) (db (all-digits? b 1 nb)))
+                  (cond
+                    ((and da db)
+                     (cond
+                       ((fx< na nb) -1)
+                       ((fx> na nb) 1)
+                       ((fx< b0a b0b) -1)
+                       ((fx> b0a b0b) 1)
+                       (t (cmp-bytes-from a b 1 na nb))))
+                    (da -1)
+                    (db 1)
+                    ((fx< b0a b0b) -1)
+                    ((fx> b0a b0b) 1)
+                    (t (cmp-bytes-from a b 1 na nb)))))
+               (da0
+                (cond
+                  ((all-digits? a 1 na) -1)
+                  ((fx< b0a b0b) -1)
+                  (t 1)))
+               (t
+                (cond
+                  ((all-digits? b 1 nb) 1)
+                  ((fx< b0a b0b) -1)
+                  (t 1))))))))))
+
+  ;; Field-wise identifier comparison; a shorter list that is a prefix sorts first.
+  (def- cmp-pre-list ((a (list str)) (b (list str))) -> i64
+    (cond
+      ((and (null a) (null b)) 0)
+      ((null a) -1)
+      ((null b) 1)
+      (t (let ((c (cmp-ident (car a) (car b)))) (if (fx= c 0) (cmp-pre-list (cdr a) (cdr b)) c)))))
+
+  ;; Compares major.minor.patch only (1 compare when both packed keys are valid).
+  (def- cmp-tuple ((a SemVer) (b SemVer)) -> i64
+    (let ((ka (semver-packed a)) (kb (semver-packed b)))
+      (if (and (fx>= ka 0) (fx>= kb 0))
+        (let ((ta (fxshr ka 1)) (tb (fxshr kb 1)))
+          (cond ((fx< ta tb) -1) ((fx> ta tb) 1) (t 0)))
+        (let ((ma (semver-major a)) (mb (semver-major b)))
+          (cond
+            ((fx< ma mb) -1)
+            ((fx> ma mb) 1)
+            (t (let ((mia (semver-minor a)) (mib (semver-minor b)))
+                 (cond
+                   ((fx< mia mib) -1)
+                   ((fx> mia mib) 1)
+                   (t (let ((pa (semver-patch a)) (pb (semver-patch b)))
+                        (cond ((fx< pa pb) -1) ((fx> pa pb) 1) (t 0))))))))))))
+
+  ;; Scans one validated pre-release identifier in s[i..n) until '.', '+', or EOF; returns (values end all-digits?).
+  (def- scan-pre-span ((s str) (i i64) (n i64) (all-d bool)) -> (values i64 bool)
+    (if (fx>= i n)
+      (values i all-d)
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx= b 46) (fx= b 43)) (values i all-d))
+          ((and (fx>= b 48) (fx<= b 57)) (scan-pre-span s (fx+ i 1) n all-d))
+          (t (scan-pre-span s (fx+ i 1) n nil))))))
+
+  ;; Bytewise comparison of sa[ia..ea) vs sb[ib..eb), shorter prefix first, with zero allocations.
+  (def- cmp-span ((sa str) (ia i64) (ea i64) (sb str) (ib i64) (eb i64)) -> i64
+    (cond
+      ((fx>= ia ea) (if (fx>= ib eb) 0 -1))
+      ((fx>= ib eb) 1)
+      (t
+       (let ((ba (byte sa ia))
+             (bb (byte sb ib)))
+         (cond
+           ((fx= ba bb) (cmp-span sa (fx+ ia 1) ea sb (fx+ ib 1) eb))
+           ((fx< ba bb) -1)
+           (t 1))))))
+
+  ;; Compares one pre-release identifier span sa[ia..ja) (all-digits=da) against sb[ib..jb) (all-digits=db) per SemVer 11.4.
+  (def- cmp-id-span ((sa str) (ia i64) (ja i64) (da bool) (sb str) (ib i64) (jb i64) (db bool)) -> i64
+    (cond
+      ((and da db)
+       (let ((la (fx- ja ia)) (lb (fx- jb ib)))
+         (if (not (fx= la lb)) (if (fx< la lb) -1 1) (cmp-span sa ia ja sb ib jb))))
+      (da -1)
+      (db 1)
+      (t (cmp-span sa ia ja sb ib jb))))
+
+  ;; Zero-allocation SemVer 11.4 comparison of two validated pre-release tails directly inside raw strings.
+  (def- cmp-pre-raw ((sa str) (ia i64) (na i64) (sb str) (ib i64) (nb i64)) -> i64
+    (if (and (eq sa sb) (fx= ia ib))
+      0
+      (bind (ja da) (scan-pre-span sa ia na t)
+        (bind (jb db) (scan-pre-span sb ib nb t)
+          (let ((c (cmp-id-span sa ia ja da sb ib jb db)))
+            (if (not (fx= c 0))
+              c
+              (let ((ma (and (fx< ja na) (fx= (byte sa ja) 46)))
+                    (mb (and (fx< jb nb) (fx= (byte sb jb) 46))))
+                (cond
+                  ((and ma mb) (cmp-pre-raw sa (fx+ ja 1) na sb (fx+ jb 1) nb))
+                  (ma 1)
+                  (mb -1)
+                  (t 0)))))))))
+
+  ;; Zero-allocation SemVer 11.4 comparison of a validated raw pre-release tail sa[ia..na) against a pre-release list bs.
+  (def- cmp-pre-raw-list ((sa str) (ia i64) (na i64) (bs (list str))) -> i64
+    (if (null bs)
+      1
+      (bind (ja da) (scan-pre-span sa ia na t)
+        (let* ((sb (car bs)) (nb (len sb))
+               (c (cmp-id-span sa ia ja da sb 0 nb (and (fx> nb 0) (all-digits? sb 0 nb)))))
+          (if (not (fx= c 0))
+            c
+            (let ((ma (and (fx< ja na) (fx= (byte sa ja) 46))) (bt (cdr bs)))
+              (cond
+                ((and ma (not (null bt))) (cmp-pre-raw-list sa (fx+ ja 1) na bt))
+                (ma 1)
+                ((not (null bt)) -1)
+                (t 0))))))))
+
+  ;; Raw pre-release start offset in tail r given pre-key p, or -1 if r is absent.
+  (def- raw-pre-off ((r (? str)) (p i64)) -> i64
+    (cond
+      ((null r) -1)
+      ((fx<= p -2) (fx- -2 p))
+      (t (let ((d (bytes-find-byte r 0 45))) (if (fx< d 0) -1 (fx+ d 1))))))
+
+  ;; Zero-allocation pre-release comparison for two versions known to both carry pre-release identifiers.
+  (def- cmp-pre-fallback ((a SemVer) (b SemVer) (pa i64) (pb i64)) -> i64
+    (let ((la (semver-pre-raw a)) (lb (semver-pre-raw b))
+          (ra (semver-tail a)) (rb (semver-tail b)))
+      (cond
+        ((and (not (null la)) (not (null lb))) (cmp-pre-list la lb))
+        ((and (null la) (null lb) (not (null ra)) (not (null rb)))
+         (cmp-pre-raw ra (raw-pre-off ra pa) (len ra) rb (raw-pre-off rb pb) (len rb)))
+        ((and (null la) (not (null ra)))
+         (cmp-pre-raw-list ra (raw-pre-off ra pa) (len ra) lb))
+        ((and (null lb) (not (null rb)))
+         (fx- 0 (cmp-pre-raw-list rb (raw-pre-off rb pb) (len rb) la)))
+        (t (cmp-pre-list (semver-pre a) (semver-pre b))))))
+
+  ;; Slow-path SemVer precedence comparison for components >= 524288.
+  (def- semver-cmp-slow ((a SemVer) (b SemVer)) -> i64
+    (let ((ma (semver-major a)) (mb (semver-major b)))
+      (cond
+        ((fx< ma mb) -1)
+        ((fx> ma mb) 1)
+        (t (let ((mia (semver-minor a)) (mib (semver-minor b)))
+             (cond
+               ((fx< mia mib) -1)
+               ((fx> mia mib) 1)
+               (t (let ((pa (semver-patch a)) (pb (semver-patch b)))
+                    (cond
+                      ((fx< pa pb) -1)
+                      ((fx> pa pb) 1)
+                      (t (let ((ha (has-pre? a)) (hb (has-pre? b)))
+                           (cond
+                             ((not ha) (if hb 1 0))
+                             ((not hb) -1)
+                             (t (cmp-pre-fallback a b (semver-pre-key a) (semver-pre-key b)))))))))))))))
+
+  ;; SemVer 2.0.0 precedence as -1, 0 or 1; branchless core-key + 60-bit pre-key + zero-alloc raw-tail comparison.
+  (def semver-cmp ((a SemVer) (b SemVer)) -> i64
+    (let ((ka (semver-packed a))
+          (kb (semver-packed b)))
+      (cond
+        ((or (fx< ka 0) (fx< kb 0)) (semver-cmp-slow a b))
+        ((not (fx= ka kb)) (if (fx< ka kb) -1 1))
+        ((not (fx= (fxand ka 1) 0)) 0)
+        (t
+         (let ((pa (semver-pre-key a))
+               (pb (semver-pre-key b)))
+           (if (and (fx>= pa 0) (fx>= pb 0))
+             (cond
+               ((fx= pa pb) 0)
+               ((fx< pa pb) -1)
+               (t 1))
+             (cmp-pre-fallback a b pa pb)))))))
+
+  ;; Equal precedence (build metadata ignored).
+  (def semver-eq? ((a SemVer) (b SemVer)) -> bool (fx= (semver-cmp a b) 0))
+
+  ;; Strictly lower precedence.
+  (def semver-lt? ((a SemVer) (b SemVer)) -> bool (fx< (semver-cmp a b) 0))
+
+  ;; npm `inc major`: X.0.0-pre becomes X.0.0, otherwise (X+1).0.0; fails at the component maximum.
+  (def semver-bump-major ((v SemVer)) -> (r/Result SemVer str)
+    (cond
+      ((and (has-pre? v) (fx= (semver-minor v) 0) (fx= (semver-patch v) 0))
+       (r/Ok (v3 (semver-major v) 0 0 nil)))
+      ((fx>= (semver-major v) (semver-max-component)) (r/Err "semver: major overflow"))
+      (t (r/Ok (v3 (fx+ (semver-major v) 1) 0 0 nil)))))
+
+  ;; npm `inc minor`: X.Y.0-pre becomes X.Y.0, otherwise X.(Y+1).0.
+  (def semver-bump-minor ((v SemVer)) -> (r/Result SemVer str)
+    (cond
+      ((and (has-pre? v) (fx= (semver-patch v) 0)) (r/Ok (v3 (semver-major v) (semver-minor v) 0 nil)))
+      ((fx>= (semver-minor v) (semver-max-component)) (r/Err "semver: minor overflow"))
+      (t (r/Ok (v3 (semver-major v) (fx+ (semver-minor v) 1) 0 nil)))))
+
+  ;; npm `inc patch`: X.Y.Z-pre becomes X.Y.Z, otherwise X.Y.(Z+1).
+  (def semver-bump-patch ((v SemVer)) -> (r/Result SemVer str)
+    (cond
+      ((has-pre? v) (r/Ok (v3 (semver-major v) (semver-minor v) (semver-patch v) nil)))
+      ((fx>= (semver-patch v) (semver-max-component)) (r/Err "semver: patch overflow"))
+      (t (r/Ok (v3 (semver-major v) (semver-minor v) (fx+ (semver-patch v) 1) nil)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Requirements
+  ;; ---------------------------------------------------------------------------
+
+  ;; The release of x's tuple.
+  (def- release-of ((x SemVer)) -> SemVer (v3 (semver-major x) (semver-minor x) (semver-patch x) nil))
+
+  ;; x's tuple with pre-release 0, the lowest version on that tuple.
+  (def- with-zero-pre ((x SemVer)) -> SemVer (v3 (semver-major x) (semver-minor x) (semver-patch x) (list "0")))
+
+  ;; Pushes k ASCII '0' bytes onto sb.
+  (def- push-zeros ((sb !strbuf) (k i64)) -> !strbuf
+    (if (fx<= k 0) sb (push-zeros (strbuf-push-byte! sb 48) (fx- k 1))))
+
+  ;; Increments a numeric identifier without converting it to a fixnum. If it cannot grow, '-' follows all numbers.
+  (def- inc-numeric-id ((id str) (i i64) (spare i64) (zcnt i64)) -> str
+    (cond
+      ((fx< i 0)
+       (if (fx> spare 0)
+         (strbuf-to-str (push-zeros (strbuf-push-byte! (strbuf-new (fx+ zcnt 1)) 49) zcnt))
+         "-"))
+      ((fx= (byte id i) 57) (inc-numeric-id id (fx- i 1) spare (fx+ zcnt 1)))
+      (t (let* (((sb0 !strbuf) (strbuf-new (fx+ (fx+ i 1) zcnt)))
+                ((sb1 !strbuf) (if (fx> i 0) (strbuf-push-slice! sb0 id 0 i) sb0))
+                ((sb2 !strbuf) (strbuf-push-byte! sb1 (fx+ (byte id i) 1))))
+           (strbuf-to-str (push-zeros sb2 zcnt))))))
+
+  ;; Next character in the ordered ASCII prerelease alphabet (the caller excludes 'z').
+  (def- next-id-byte ((c i64)) -> i64
+    (cond ((fx= c 45) 48) ((fx= c 57) 65) ((fx= c 90) 97) (t (fx+ c 1))))
+
+  ;; Finds the least greater alphanumeric identifier of at most len(id) bytes.
+  (def- inc-alpha-id ((id str) (i i64) (first-nondigit i64)) -> (? str)
+    (cond
+      ((fx< i 0) nil)
+      ((fx= (byte id i) 122) (inc-alpha-id id (fx- i 1) first-nondigit))
+      (t (let ((c (next-id-byte (byte id i))) (prefix (sub id 0 i)))
+           (if (and (fx<= i first-nondigit) (digit? c))
+             (if (fx< (fx+ i 1) (len id)) (cat prefix (bytes-byte c) "-") (cat prefix "A"))
+             (cat prefix (bytes-byte c)))))))
+
+  ;; Tries to advance the final identifier, or drops it and carries into the preceding one.
+  (def- advance-ids ((rev-ids (list str)) (spare i64)) -> (list str)
+    (if (null rev-ids) nil
+      (let* ((id (car rev-ids)) (n (len id)) (nonnum (digits-end id 0 n))
+             (next (cond
+                     ((fx= nonnum n) (inc-numeric-id id (fx- n 1) spare 0))
+                     ((fx> spare 0) (cat id "-"))
+                     (t (inc-alpha-id id (fx- n 1) nonnum)))))
+        (if (null next) (advance-ids (cdr rev-ids) (fx+ spare (fx+ n 1)))
+          (reverse (cons next (cdr rev-ids)))))))
+
+  ;; Least strictly greater prerelease on the same tuple that fits the version text cap, or nil.
+  (def- pre-successor ((x SemVer)) -> (? SemVer)
+    (let* ((spare (fx- (max-version-len) (len (bound-text x))))
+           (ids (if (fx>= spare 2) (append (semver-pre x) (list "0")) (advance-ids (reverse (semver-pre x)) spare))))
+      (if (null ids) nil (v3 (semver-major x) (semver-minor x) (semver-patch x) ids))))
+
+  ;; Next release tuple at level 0 (major), 1 (minor) or 2 (patch), carrying past the maximum; nil past the top.
+  (def- succ ((lvl i64) (x SemVer)) -> (? SemVer)
+    (let ((ma (semver-major x)) (mi (semver-minor x)) (pa (semver-patch x)) (top (semver-max-component)))
+      (cond
+        ((and (fx= lvl 2) (fx< pa top)) (v3 ma mi (fx+ pa 1) nil))
+        ((and (fx>= lvl 1) (fx< mi top)) (v3 ma (fx+ mi 1) 0 nil))
+        ((fx< ma top) (v3 (fx+ ma 1) 0 0 nil))
+        (t nil))))
+
+  ;; Exclusive upper bound below every version of tuple x; unbounded past the top.
+  (def- below ((x (? SemVer))) -> Bound
+    (if (null x) (Unb) (Excl (with-zero-pre x))))
+
+  ;; A lower bound no version satisfies.
+  (def- impossible () -> Bound
+    (let ((top (semver-max-component))) (Excl (v3 top top top nil))))
+
+  ;; Inclusive lower bound at x, or impossible past the top.
+  (def- above ((x (? SemVer))) -> Bound
+    (if (null x) (impossible) (Incl x)))
+
+  ;; The version of a finite bound (0.0.0 for Unb, which callers exclude).
+  (def- bound-v ((b Bound)) -> SemVer
+    (match b ((Unb) (v3 0 0 0 nil)) ((Incl x) x) ((Excl x) x)))
+
+  ;; True for an exclusive bound.
+  (def- excl? ((b Bound)) -> bool (match b ((Excl _) t) (_ nil)))
+
+  ;; True for an unbounded end.
+  (def- unb? ((b Bound)) -> bool (match b ((Unb) t) (_ nil)))
+
+  ;; The tighter of two lower bounds (exclusive wins a tie).
+  (def- tighter-lo ((a Bound) (b Bound)) -> Bound
+    (cond
+      ((unb? a) b)
+      ((unb? b) a)
+      (t (let ((c (semver-cmp (bound-v a) (bound-v b))))
+           (cond ((fx> c 0) a) ((fx< c 0) b) ((excl? a) a) (t b))))))
+
+  ;; The tighter of two upper bounds (exclusive wins a tie).
+  (def- tighter-hi ((a Bound) (b Bound)) -> Bound
+    (cond
+      ((unb? a) b)
+      ((unb? b) a)
+      (t (let ((c (semver-cmp (bound-v a) (bound-v b))))
+           (cond ((fx< c 0) a) ((fx> c 0) b) ((excl? a) a) (t b))))))
+
+  ;; v satisfies lower bound b.
+  (def- lo-ok ((b Bound) (v SemVer)) -> bool
+    (match b ((Unb) t) ((Incl x) (fx>= (semver-cmp v x) 0)) ((Excl x) (fx> (semver-cmp v x) 0))))
+
+  ;; v satisfies upper bound b.
+  (def- hi-ok ((b Bound) (v SemVer)) -> bool
+    (match b ((Unb) t) ((Incl x) (fx<= (semver-cmp v x) 0)) ((Excl x) (fx< (semver-cmp v x) 0))))
+
+  ;; True when b carries a pre-release on v's tuple.
+  (def- pre-on? ((b Bound) (v SemVer)) -> bool
+    (and (not (unb? b)) (has-pre? (bound-v b)) (fx= (cmp-tuple (bound-v b) v) 0)))
+
+  ;; Interval test plus the pre-release rule.
+  (def- set-match? ((s ReqSet) (v SemVer)) -> bool
+    (and (lo-ok (reqset-lo s) v) (hi-ok (reqset-hi s) v)
+         (or (not (has-pre? v)) (pre-on? (reqset-lo s) v) (pre-on? (reqset-hi s) v))))
+
+  ;; True when tuple x is in ms.
+  (def- mentioned? ((ms (list SemVer)) (x SemVer)) -> bool
+    (and (not (null ms)) (or (fx= (cmp-tuple (car ms) x) 0) (mentioned? (cdr ms) x))))
+
+  ;; Raises a lower bound past pre-releases of a tuple no comparator admits.
+  (def- norm-lo ((b Bound) (ms (list SemVer))) -> Bound
+    (let ((x (bound-v b)))
+      (if (and (not (unb? b)) (has-pre? x) (not (mentioned? ms x))) (Incl (release-of x)) b)))
+
+  ;; Lowers an upper bound below pre-releases of a tuple no comparator admits.
+  (def- norm-hi ((b Bound) (ms (list SemVer))) -> Bound
+    (let ((x (bound-v b)))
+      (if (and (not (unb? b)) (has-pre? x) (not (mentioned? ms x))) (Excl (with-zero-pre x)) b)))
+
+  ;; Smallest release at or above a lower bound, nil past the top.
+  (def- min-release ((lo Bound)) -> (? SemVer)
+    (match lo
+      ((Unb) (v3 0 0 0 nil))
+      ((Incl x) (release-of x))
+      ((Excl x) (if (not (has-pre? x)) (succ 2 x) (release-of x)))))
+
+  ;; Exact emptiness check: the least admitted release, or the least admitted pre-release of a bound's tuple.
+  (def- set-sat? ((s ReqSet)) -> bool
+    (let ((r (min-release (reqset-lo s))))
+      (or (and (not (null r)) (set-match? s r))
+          (admits-pre? s (reqset-lo s))
+          (admits-pre? s (reqset-hi s)))))
+
+  ;; Version text of a bound, without build metadata.
+  (def- bound-text ((x SemVer)) -> str (strbuf-to-str (push-ver-sb (strbuf-new 32) x nil)))
+
+  ;; Appends canonical text of one set directly onto sb: =X, >=X/>X and <=Y/<Y, or *.
+  (def- push-set-sb ((sb !strbuf) (s ReqSet)) -> !strbuf
+    (let ((lo (reqset-lo s)) (hi (reqset-hi s)))
+      (cond
+        ((and (unb? lo) (unb? hi)) (strbuf-push-byte! sb 42))
+        ((unb? lo)
+         (push-ver-sb (strbuf-push-str! sb (if (excl? hi) "<" "<=")) (bound-v hi) nil))
+        ((unb? hi)
+         (push-ver-sb (strbuf-push-str! sb (if (excl? lo) ">" ">=")) (bound-v lo) nil))
+        ((and (not (excl? lo)) (not (excl? hi)) (fx= (semver-cmp (bound-v lo) (bound-v hi)) 0))
+         (push-ver-sb (strbuf-push-byte! sb 61) (bound-v lo) nil))
+        (t (let* (((sb1 !strbuf) (push-ver-sb (strbuf-push-str! sb (if (excl? lo) ">" ">=")) (bound-v lo) nil))
+                  ((sb2 !strbuf) (strbuf-push-str! sb1 (if (excl? hi) " <" " <="))))
+             (push-ver-sb sb2 (bound-v hi) nil))))))
+
+  ;; Appends disjunction of sets separated by " || " into sb.
+  (def- push-sets-sb ((sb !strbuf) (xs (list ReqSet)) (first bool)) -> !strbuf
+    (if (null xs) sb
+      (let (((sb1 !strbuf) (if first sb (strbuf-push-str! sb " || "))))
+        (push-sets-sb (push-set-sb sb1 (car xs)) (cdr xs) nil))))
+
+  ;; Canonical normalized text; parsing it yields the same requirement. An empty requirement prints <0.0.0-0.
+  (def semver-req-format ((rq SemVerReq)) -> str
+    (if (null (semverreq-sets rq)) "<0.0.0-0"
+      (strbuf-to-str (push-sets-sb (strbuf-new 64) (semverreq-sets rq) t))))
+
+  ;; The floor version of a partial: missing parts are 0, pre-release only on a full triple.
+  (def- part-floor ((p Part)) -> SemVer
+    (let ((n (part-n p)))
+      (v3 (part-major p) (if (fx>= n 2) (part-minor p) 0) (if (fx>= n 3) (part-patch p) 0) (if (fx= n 3) (part-pre p) nil))))
+
+  ;; Caret level of a full version: the leftmost nonzero component.
+  (def- caret-level ((x SemVer)) -> i64
+    (cond ((fx> (semver-major x) 0) 0) ((fx> (semver-minor x) 0) 1) (t 2)))
+
+  ;; npm desugaring of one comparator (op 0 =, 1 >, 2 >=, 3 <, 4 <=, 5 ~, 6 ^) to an interval.
+  (def- desugar ((op i64) (p Part)) -> ReqSet
+    (let* ((n (part-n p)) (x (part-floor p)) (up (if (fx= n 1) 0 1)))
+      (cond
+        ((fx= n 0) (make-reqset (Unb) (Unb)))
+        ((fx= n 3)
+         (cond
+           ((fx= op 0) (make-reqset (Incl x) (Incl x)))
+           ((fx= op 1) (make-reqset (Excl x) (Unb)))
+           ((fx= op 2) (make-reqset (Incl x) (Unb)))
+           ((fx= op 3) (make-reqset (Unb) (Excl x)))
+           ((fx= op 4) (make-reqset (Unb) (Incl x)))
+           ((fx= op 5) (make-reqset (Incl x) (below (succ 1 x))))
+           (t (make-reqset (Incl x) (below (succ (caret-level x) x))))))
+        ((or (fx= op 0) (fx= op 5)) (make-reqset (Incl x) (below (succ up x))))
+        ((fx= op 1) (make-reqset (above (succ up x)) (Unb)))
+        ((fx= op 2) (make-reqset (Incl x) (Unb)))
+        ((fx= op 3) (make-reqset (Unb) (Excl (with-zero-pre x))))
+        ((fx= op 4) (make-reqset (Unb) (below (succ up x))))
+        (t (make-reqset (Incl x) (below (succ (if (and (fx= n 2) (fx= (semver-major x) 0)) 1 0) x)))))))
+
+  ;; Hyphen range: partial ends are filled downward (lower) or bumped (upper); * is open.
+  (def- hyphen-set ((a Part) (b Part)) -> ReqSet
+    (let ((n (part-n b)))
+      (make-reqset (if (fx= (part-n a) 0) (Unb) (Incl (part-floor a)))
+                   (cond
+                     ((fx= n 0) (Unb))
+                     ((fx= n 3) (Incl (part-floor b)))
+                     (t (below (succ (if (fx= n 1) 0 1) (part-floor b))))))))
+
+  ;; Tuples a partial explicitly tags with a pre-release.
+  (def- part-mentions ((p Part) (ms (list SemVer))) -> (list SemVer)
+    (if (and (fx= (part-n p) 3) (not (null (part-pre p)))) (cons (part-floor p) ms) ms))
+
+  ;; Skips requirement whitespace up to e.
+  (def- skip-ws ((s str) (i i64) (e i64)) -> i64
+    (if (and (fx< i e) (ws? (byte s i))) (skip-ws s (fx+ i 1) e) i))
+
+  ;; Operator code and its end offset; -1 means a bare version.
+  (def- scan-op ((s str) (i i64) (e i64)) -> (values i64 i64)
+    (let ((b (if (fx< i e) (byte s i) 0)) (b2 (if (fx< (fx+ i 1) e) (byte s (fx+ i 1)) 0)))
+      (cond
+        ((fx= b 62) (if (fx= b2 61) (values 2 (fx+ i 2)) (values 1 (fx+ i 1))))
+        ((fx= b 60) (if (fx= b2 61) (values 4 (fx+ i 2)) (values 3 (fx+ i 1))))
+        ((fx= b 61) (values 0 (fx+ i 1)))
+        ((fx= b 126) (values 5 (fx+ i 1)))
+        ((fx= b 94) (values 6 (fx+ i 1)))
+        (t (values -1 i)))))
+
+  ;; A failed set.
+  (def- set-err ((msg str)) -> SetAcc (make-setacc (Unb) (Unb) nil 0 msg))
+
+  ;; Partial scan bounded by the set end e; a version token obeys the same 256-byte cap as a version.
+  (def- scan-part-in ((s str) (i i64) (e i64)) -> Part
+    (let ((p (scan-part s i e t)))
+      (if (and (fx= (len (part-err p)) 0) (fx> (fx- (part-end p) i) (max-version-len)))
+        (bad-part (part-end p) "semver: version longer than 256 bytes")
+        p)))
+
+  ;; Parses comparators separated by whitespace and/or commas from i up to e, folding their intervals.
+  (def- parse-cmps ((s str) (i i64) (e i64) (cargo bool) (acc SetAcc) (budget i64)) -> SetAcc
+    (if (fx>= (setacc-count acc) budget) (set-err "semver: too many comparators")
+      (bind (op op-end) (scan-op s i e)
+        (let* ((j (if (fx< op 0) i (skip-ws s op-end e)))
+               (p (scan-part-in s j e)))
+          (cond
+            ((fx> (len (part-err p)) 0) (set-err (part-err p)))
+            ((and (fx>= op 0) (fx= (part-n p) 0)) (set-err "semver: operator before a wildcard major"))
+            (t (let* ((code (cond ((fx>= op 0) op) ((and cargo (not (part-wild p))) 6) (t 0)))
+                      (c (desugar code p))
+                      (acc2 (make-setacc (tighter-lo (setacc-lo acc) (reqset-lo c)) (tighter-hi (setacc-hi acc) (reqset-hi c))
+                                         (part-mentions p (setacc-ms acc)) (fx+ (setacc-count acc) 1) ""))
+                      (k (part-end p)) (k2 (skip-ws s k e)))
+                 (cond
+                   ((fx>= k2 e) acc2)
+                   ((fx= (byte s k2) 44)
+                    (let ((k3 (skip-ws s (fx+ k2 1) e)))
+                      (if (fx>= k3 e) (set-err "semver: trailing comma") (parse-cmps s k3 e cargo acc2 budget))))
+                   ((fx> k2 k) (parse-cmps s k2 e cargo acc2 budget))
+                   (t (set-err (cat "semver: unexpected character at offset " (str k))))))))))))
+
+  ;; Recognizes `A - B` filling the whole set; returns nil when the set is not hyphen-shaped.
+  (def- try-hyphen ((s str) (a i64) (e i64)) -> (? SetAcc)
+    (let* ((p (scan-part-in s a e)) (k (part-end p)) (k2 (skip-ws s k e)))
+      (if (or (fx> (len (part-err p)) 0) (fx= k2 k) (fx>= (fx+ k2 1) e) (not (fx= (byte s k2) 45)) (not (ws? (byte s (fx+ k2 1)))))
+        nil
+        (let* ((k3 (skip-ws s (fx+ k2 1) e)) (q (scan-part-in s k3 e)))
+          (cond
+            ((fx> (len (part-err q)) 0) (set-err (part-err q)))
+            ((fx< (skip-ws s (part-end q) e) e) (set-err "semver: unexpected text after hyphen range"))
+            (t (let ((h (hyphen-set p q)))
+                 (make-setacc (reqset-lo h) (reqset-hi h) (part-mentions q (part-mentions p nil)) 1 ""))))))))
+
+  ;; Parses one set in i..e into a normalized ReqSet accumulator.
+  (def- parse-set ((s str) (i i64) (e i64) (cargo bool) (budget i64)) -> SetAcc
+    (let ((a (skip-ws s i e)))
+      (if (fx>= a e) (set-err "semver: empty comparator set")
+        (let* ((h (try-hyphen s a e))
+               (acc (if (null h) (parse-cmps s a e cargo (make-setacc (Unb) (Unb) nil 0 "") budget) h)))
+          (if (fx> (len (setacc-err acc)) 0) acc
+            (make-setacc (norm-lo (setacc-lo acc) (setacc-ms acc)) (norm-hi (setacc-hi acc) (setacc-ms acc))
+                         nil (setacc-count acc) ""))))))
+
+  ;; Offset of the next `||` at or after i via SIMD string-find, or n.
+  (def- find-or ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= (fx+ i 1) n) n
+      (let ((p (string-find s "||" i)))
+        (if (or (fx< p 0) (fx>= p n)) n p))))
+
+  ;; Parses `||`-separated sets, dropping unsatisfiable ones.
+  (def- parse-sets ((s str) (i i64) (n i64) (cargo bool) (used i64) (acc (list ReqSet))) -> (r/Result SemVerReq str)
+    (let* ((j (find-or s i n)) (st (parse-set s i j cargo (fx- (max-comparators) used))))
+      (cond
+        ((fx> (len (setacc-err st)) 0) (r/Err (setacc-err st)))
+        ((fx> (fx+ used (setacc-count st)) (max-comparators)) (r/Err "semver: too many comparators"))
+        (t (let* ((rs (make-reqset (setacc-lo st) (setacc-hi st)))
+               (acc2 (if (set-sat? rs) (cons rs acc) acc)))
+             (if (fx>= j n) (finish-req (reverse acc2))
+               (parse-sets s (fx+ j 2) n cargo (fx+ used (setacc-count st)) acc2)))))))
+
+  ;; Shared entry for both flavors.
+  (def- req-parse ((s str) (cargo bool)) -> (r/Result SemVerReq str)
+    (cond
+      ((fx> (len s) (max-req-len)) (r/Err "semver: requirement longer than 4096 bytes"))
+      (t (parse-sets s 0 (len s) cargo 0 nil))))
+
+  ;; Parses a requirement; a bare version means exactly that version and a bare partial is an x-range (npm).
+  (def semver-req-parse ((s str)) -> (r/Result SemVerReq str) (req-parse s nil))
+
+  ;; Same syntax, but a bare version or partial without wildcards means caret (Cargo).
+  (def semver-req-parse-cargo ((s str)) -> (r/Result SemVerReq str) (req-parse s t))
+
+  ;; True when some set admits v.
+  (def semver-matches? ((rq SemVerReq) (v SemVer)) -> bool
+    (sets-match? (semverreq-sets rq) v))
+
+  ;; Disjunction over sets.
+  (def- sets-match? ((xs (list ReqSet)) (v SemVer)) -> bool
+    (and (not (null xs)) (or (set-match? (car xs) v) (sets-match? (cdr xs) v))))
+
+  ;; String convenience: false when either text is invalid.
+  (def semver-satisfies? ((version str) (req str)) -> bool
+    (match (semver-parse version)
+      ((r/Err _) nil)
+      ((r/Ok v) (match (semver-req-parse req) ((r/Err _) nil) ((r/Ok rq) (semver-matches? rq v))))))
+
+  ;; Highest-precedence candidate that matches (the first among equals), or None.
+  (def semver-max-satisfying ((rq SemVerReq) (vs (list SemVer))) -> (r/Option SemVer)
+    (max-sat rq vs (r/None)))
+
+  ;; Scan keeping the best match so far.
+  (def- max-sat ((rq SemVerReq) (vs (list SemVer)) (best (r/Option SemVer))) -> (r/Option SemVer)
+    (if (null vs) best
+      (let ((v (car vs)))
+        (max-sat rq (cdr vs)
+          (if (semver-matches? rq v)
+            (match best ((r/None) (r/Some v)) ((r/Some b) (if (fx> (semver-cmp v b) 0) (r/Some v) best)))
+            best)))))
+
+  ;; True when some valid version matches (parsing already drops empty sets).
+  (def semver-req-satisfiable? ((rq SemVerReq)) -> bool
+    (sets-sat? (semverreq-sets rq)))
+
+  ;; Any satisfiable set.
+  (def- sets-sat? ((xs (list ReqSet))) -> bool
+    (and (not (null xs)) (or (set-sat? (car xs)) (sets-sat? (cdr xs)))))
+
+  ;; Tuples on which a set admits pre-releases.
+  (def- set-mentions ((s ReqSet)) -> (list SemVer)
+    (let ((a (if (pre-bound? (reqset-lo s)) (list (bound-v (reqset-lo s))) nil)))
+      (if (pre-bound? (reqset-hi s)) (cons (bound-v (reqset-hi s)) a) a)))
+
+  ;; True for a finite bound with a pre-release.
+  (def- pre-bound? ((b Bound)) -> bool (and (not (unb? b)) (has-pre? (bound-v b))))
+
+  ;; Tuples in both lists.
+  (def- common ((xs (list SemVer)) (ys (list SemVer)) (acc (list SemVer))) -> (list SemVer)
+    (if (null xs) acc (common (cdr xs) ys (if (mentioned? ys (car xs)) (cons (car xs) acc) acc))))
+
+  ;; Versions matching both sets: interval intersection, admitting pre-releases both sides admit.
+  (def- set-and ((a ReqSet) (b ReqSet)) -> ReqSet
+    (let ((ms (common (set-mentions a) (set-mentions b) nil)))
+      (make-reqset (norm-lo (tighter-lo (reqset-lo a) (reqset-lo b)) ms)
+                   (norm-hi (tighter-hi (reqset-hi a) (reqset-hi b)) ms))))
+
+  ;; Pairs one set with each set of the other side.
+  (def- and-row ((a ReqSet) (bs (list ReqSet)) (acc (list ReqSet))) -> (list ReqSet)
+    (if (null bs) acc
+      (let ((c (set-and a (car bs)))) (and-row a (cdr bs) (if (set-sat? c) (cons c acc) acc)))))
+
+  ;; Satisfiable pairwise intersections; whenever more than 1024 accumulate they are normalized, and more than 256
+  ;; normalized alternatives (which could never print within the comparator cap) fail.
+  (def- and-capped ((as (list ReqSet)) (bs (list ReqSet)) (acc (list ReqSet)) (n i64)) -> (r/Result (list ReqSet) str)
+    (if (null as) (r/Ok acc)
+      (let* ((row (and-row (car as) bs nil)) (acc2 (append row acc)) (n2 (fx+ n (length row))))
+        (if (fx<= n2 (max-pair-sets)) (and-capped (cdr as) bs acc2 n2)
+          (let* ((normed (norm-sets acc2)) (k (length normed)))
+            (if (fx> k (max-comparators)) (r/Err "semver: intersection too complex") (and-capped (cdr as) bs normed k)))))))
+
+  ;; Exactly the versions matching both requirements, normalized; fails when the result is too large to print.
+  (def semver-req-intersect ((a SemVerReq) (b SemVerReq)) -> (r/Result SemVerReq str)
+    (let-result ((xs (and-capped (semverreq-sets a) (semverreq-sets b) nil 0)))
+      (finish-req xs)))
+
+  ;; Accumulated pairwise intersections that trigger an intermediate normalization.
+  (def- max-pair-sets () -> i64 1024)
+
+  ;; Lower bounds in order: unbounded first, then by version, inclusive before exclusive.
+  (def- cmp-lo ((a Bound) (b Bound)) -> i64
+    (cond
+      ((unb? a) (if (unb? b) 0 -1))
+      ((unb? b) 1)
+      (t (let ((c (semver-cmp (bound-v a) (bound-v b))))
+           (cond ((not (fx= c 0)) c) ((eq (excl? a) (excl? b)) 0) ((excl? a) 1) (t -1))))))
+
+  ;; Upper bounds in order: by version, exclusive before inclusive, unbounded last.
+  (def- cmp-hi ((a Bound) (b Bound)) -> i64
+    (cond
+      ((unb? a) (if (unb? b) 0 1))
+      ((unb? b) -1)
+      (t (let ((c (semver-cmp (bound-v a) (bound-v b))))
+           (cond ((not (fx= c 0)) c) ((eq (excl? a) (excl? b)) 0) ((excl? a) -1) (t 1))))))
+
+  ;; Sets in order of lower, then upper bound.
+  (def- cmp-set ((a ReqSet) (b ReqSet)) -> i64
+    (let ((c (cmp-lo (reqset-lo a) (reqset-lo b)))) (if (fx= c 0) (cmp-hi (reqset-hi a) (reqset-hi b)) c)))
+
+  ;; Merges two sorted set lists.
+  (def- merge-sets ((xs (list ReqSet)) (ys (list ReqSet)) (acc (list ReqSet))) -> (list ReqSet)
+    (merge-body merge-sets (fx> (cmp-set (car xs) (car ys)) 0)))
+
+  ;; O(n log n) stable sort of sets.
+  (def- sort-sets ((xs (list ReqSet)) (n i64)) -> (list ReqSet)
+    (msort-body sort-sets merge-sets))
+
+  ;; True when s admits a valid pre-release on the tuple of its pre-tagged bound b.
+  (def- admits-pre? ((s ReqSet) (b Bound)) -> bool
+    (and (pre-bound? b)
+         (let* ((x (bound-v b)) (least (with-zero-pre x)) (lo (reqset-lo s)))
+           (or (set-match? s least)
+               (and (not (lo-ok lo least))
+                    (pre-on? lo x)
+                    (let ((v (if (excl? lo) (pre-successor (bound-v lo)) (bound-v lo))))
+                      (and (not (null v)) (set-match? s v))))))))
+
+  ;; True when a set admits no pre-release.
+  (def- release-only? ((s ReqSet)) -> bool
+    (not (or (admits-pre? s (reqset-lo s)) (admits-pre? s (reqset-hi s)))))
+
+  ;; Least release an upper bound rejects, or nil when it accepts every release.
+  (def- first-release-above ((b Bound)) -> (? SemVer)
+    (match b
+      ((Unb) nil)
+      ((Incl x) (if (not (has-pre? x)) (succ 2 x) (release-of x)))
+      ((Excl x) (release-of x))))
+
+  ;; Release-only sets (a sorted first) whose releases overlap or leave no release between them.
+  (def- touching? ((a ReqSet) (b ReqSet)) -> bool
+    (let ((g (first-release-above (reqset-hi a))) (r (min-release (reqset-lo b))))
+      (or (null g) (null r) (fx<= (semver-cmp r g) 0))))
+
+  ;; Union of two touching release-only sets, kept free of pre-release tags.
+  (def- merge-rel ((a ReqSet) (b ReqSet)) -> ReqSet
+    (make-reqset (norm-lo (reqset-lo a) nil)
+                 (norm-hi (if (fx>= (cmp-hi (reqset-hi a) (reqset-hi b)) 0) (reqset-hi a) (reqset-hi b)) nil)))
+
+  ;; Merges each run of touching release-only sets in lower-bound order.
+  (def- merge-run ((xs (list ReqSet)) (acc (list ReqSet))) -> (list ReqSet)
+    (cond
+      ((null xs) (reverse acc))
+      ((and (pairp acc) (touching? (car acc) (car xs))) (merge-run (cdr xs) (cons (merge-rel (car acc) (car xs)) (cdr acc))))
+      (t (merge-run (cdr xs) (cons (car xs) acc)))))
+
+  ;; Release-only sets with pre-release tags removed (want-rel t), or the other sets unchanged (nil).
+  (def- split-rel ((xs (list ReqSet)) (want-rel bool) (acc (list ReqSet))) -> (list ReqSet)
+    (cond
+      ((null xs) (reverse acc))
+      ((not (eq (release-only? (car xs)) want-rel)) (split-rel (cdr xs) want-rel acc))
+      (want-rel (split-rel (cdr xs) want-rel (cons (make-reqset (norm-lo (reqset-lo (car xs)) nil) (norm-hi (reqset-hi (car xs)) nil)) acc)))
+      (t (split-rel (cdr xs) want-rel (cons (car xs) acc)))))
+
+  ;; True when a bound of s carries a pre-release on x's tuple.
+  (def- pre-tuple-in? ((s ReqSet) (x SemVer)) -> bool
+    (or (pre-on? (reqset-lo s) x) (pre-on? (reqset-hi s) x)))
+
+  ;; True when a admits everything b admits: b's interval lies inside a's and a admits b's pre-release tuples.
+  (def- subsumes? ((a ReqSet) (b ReqSet)) -> bool
+    (and (fx<= (cmp-lo (reqset-lo a) (reqset-lo b)) 0)
+         (fx>= (cmp-hi (reqset-hi a) (reqset-hi b)) 0)
+         (or (not (admits-pre? b (reqset-lo b))) (pre-tuple-in? a (bound-v (reqset-lo b))))
+         (or (not (admits-pre? b (reqset-hi b))) (pre-tuple-in? a (bound-v (reqset-hi b))))))
+
+  ;; True when another set covers s; of two equal sets only the later one counts as covered.
+  (def- covered? ((s ReqSet) (i i64) (ys (list ReqSet)) (j i64)) -> bool
+    (cond
+      ((null ys) nil)
+      ((and (not (fx= i j)) (subsumes? (car ys) s) (or (fx< j i) (not (subsumes? s (car ys))))) t)
+      (t (covered? s i (cdr ys) (fx+ j 1)))))
+
+  ;; Drops every covered set, keeping order.
+  (def- drop-covered ((xs (list ReqSet)) (i i64) (all (list ReqSet)) (acc (list ReqSet))) -> (list ReqSet)
+    (if (null xs) (reverse acc)
+      (drop-covered (cdr xs) (fx+ i 1) all (if (covered? (car xs) i all 0) acc (cons (car xs) acc)))))
+
+  ;; Canonical union: sorted, touching release-only sets merged, covered sets dropped; idempotent.
+  (def- norm-sets ((xs (list ReqSet))) -> (list ReqSet)
+    (let* ((sorted (sort-sets xs (length xs)))
+           (rel (merge-run (split-rel sorted t nil) nil))
+           (comb (append rel (split-rel sorted nil nil)))
+           (all (sort-sets comb (length comb))))
+      (drop-covered all 0 all nil)))
+
+  ;; Comparators in a set's canonical text.
+  (def- set-cmps ((s ReqSet)) -> i64
+    (let ((lo (reqset-lo s)) (hi (reqset-hi s)))
+      (if (or (unb? lo) (unb? hi) (and (not (excl? lo)) (not (excl? hi)) (fx= (semver-cmp (bound-v lo) (bound-v hi)) 0))) 1 2)))
+
+  ;; Total comparators of a set list.
+  (def- count-cmps ((xs (list ReqSet)) (n i64)) -> i64
+    (if (null xs) n (count-cmps (cdr xs) (fx+ n (set-cmps (car xs))))))
+
+  ;; Normalizes a union and requires its canonical text to reparse: at most 256 comparators and 4096 bytes.
+  (def- finish-req ((xs (list ReqSet))) -> (r/Result SemVerReq str)
+    (let ((rq (make-semverreq (norm-sets xs))))
+      (if (or (fx> (count-cmps (semverreq-sets rq) 0) (max-comparators)) (fx> (len (semver-req-format rq)) (max-req-len)))
+        (r/Err "semver: requirement too complex (its canonical form exceeds 256 comparators or 4096 bytes)")
+        (r/Ok rq))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Dependency resolution
+  ;; ---------------------------------------------------------------------------
+
+  ;; A parsed requirement on target, with its text and requirer for explanations.
+  (struct DepReq (target str) (req SemVerReq) (text str) (from str))
+
+  ;; A parsed release with its dependency requirements.
+  (struct CVer (ver SemVer) (text str) (deps (list DepReq)))
+
+  ;; A package's releases, highest precedence first, with count for budget checks before traversal.
+  (struct CPkg (name str) (vers (list CVer)) (count i64))
+
+  ;; The compiled registry, or the first validation error.
+  (struct Reg (index (map str CPkg)) (err str))
+
+  ;; Search outcome: status 0 failed, 1 solved, 2 budget exhausted; why is the first conflict seen.
+  (struct Out (status i64) (sel (map str CVer)) (steps i64) (why str))
+
+  ;; Default budgets: 200000 steps, 10000 packages, 100000 registry releases, npm requirement syntax.
+  (def dep-default-opts () -> DepOpts (make-depopts 200000 10000 100000 nil))
+
+  ;; Hard ceilings; larger budgets are clamped so a search can neither recurse past 10000 packages nor run unbounded.
+  (def- hard-steps () -> i64 2000000)
+
+  ;; Ceiling on registry packages, which also bounds the search depth.
+  (def- hard-packages () -> i64 10000)
+
+  ;; Ceiling on registry releases.
+  (def- hard-versions () -> i64 100000)
+
+  ;; Ceiling on root requirements.
+  (def- max-roots () -> i64 10000)
+
+  ;; Dependency edges allowed per allowed release (so 1000000 with the defaults).
+  (def- edges-per-version () -> i64 10)
+
+  ;; Rejects negative budgets and clamps the rest to the hard ceilings.
+  (def- clamp-opts ((o DepOpts)) -> (r/Result DepOpts str)
+    (if (or (fx< (depopts-max-steps o) 0) (fx< (depopts-max-packages o) 0) (fx< (depopts-max-versions o) 0))
+      (r/Err "semver: invalid resolver options")
+      (r/Ok (make-depopts (min-fx (depopts-max-steps o) (hard-steps)) (min-fx (depopts-max-packages o) (hard-packages))
+                          (min-fx (depopts-max-versions o) (hard-versions)) (depopts-cargo o)))))
+
+  ;; Dependency entries across a package's releases.
+  (def- count-edges ((vs (list DepVersion)) (n i64)) -> i64
+    (if (null vs) n (count-edges (cdr vs) (fx+ n (length (depversion-deps (car vs)))))))
+
+  ;; Package names are 1..256 printable non-space ASCII bytes.
+  (def- name-ok? ((s str)) -> bool
+    (and (fx> (len s) 0) (fx<= (len s) 256) (name-bytes? s 0)))
+
+  ;; Byte check for name-ok?.
+  (def- name-bytes? ((s str) (i i64)) -> bool
+    (or (fx>= i (len s)) (and (fx> (byte s i) 32) (fx< (byte s i) 127) (name-bytes? s (fx+ i 1)))))
+
+  ;; Label of a release used in explanations.
+  (def- label ((name str) (text str)) -> str (cat name " " text))
+
+  ;; Parses one requirement in the configured flavor.
+  (def- parse-flavor ((s str) (cargo bool)) -> (r/Result SemVerReq str)
+    (if cargo (semver-req-parse-cargo s) (semver-req-parse s)))
+
+  ;; Parses a release's dependency list, rejecting bad names, bad requirements and duplicates.
+  (def- compile-deps ((deps (list (pair str str))) (from str) (cargo bool) (seen (map str bool)) (acc (list DepReq))) -> (r/Result (list DepReq) str)
+    (if (null deps) (r/Ok (reverse acc))
+      (let ((d (car deps)))
+        (cond
+          ((not (name-ok? (car d))) (r/Err (cat "semver: invalid dependency name in " from)))
+          ((has seen (car d)) (r/Err (cat "semver: duplicate dependency \"" (car d) "\" in " from)))
+          (t (match (parse-flavor (cdr d) cargo)
+               ((r/Err e) (r/Err (cat e " (dependency \"" (car d) "\" of " from ")")))
+               ((r/Ok rq) (compile-deps (cdr deps) from cargo (put seen (car d) t) (cons (make-depreq (car d) rq (cdr d) from) acc)))))))))
+
+  ;; Merges two descending lists (stable: ties keep the left list first).
+  (def- merge-vers ((xs (list CVer)) (ys (list CVer)) (acc (list CVer))) -> (list CVer)
+    (merge-body merge-vers (fx< (semver-cmp (cver-ver (car xs)) (cver-ver (car ys))) 0)))
+
+  ;; O(n log n) descending sort, so a package with many releases cannot cost quadratic time.
+  (def- sort-vers ((xs (list CVer)) (n i64)) -> (list CVer)
+    (msort-body sort-vers merge-vers))
+
+  ;; First release whose precedence equals its successor's in a sorted list, or "".
+  (def- dup-ver ((xs (list CVer))) -> str
+    (cond
+      ((or (null xs) (null (cdr xs))) "")
+      ((fx= (semver-cmp (cver-ver (car xs)) (cver-ver (car (cdr xs)))) 0) (cver-text (car (cdr xs))))
+      (t (dup-ver (cdr xs)))))
+
+  ;; Parses one package's releases, then sorts them highest first and rejects equal precedence.
+  (def- compile-vers ((name str) (vs (list DepVersion)) (cargo bool) (acc (list CVer))) -> (r/Result (list CVer) str)
+    (if (null vs)
+      (let* ((sorted (sort-vers acc (length acc))) (dup (dup-ver sorted)))
+        (if (fx> (len dup) 0) (r/Err (cat "semver: duplicate version " dup " (package \"" name "\")")) (r/Ok sorted)))
+      (let ((dv (car vs)))
+        (match (semver-parse (depversion-version dv))
+          ((r/Err e) (r/Err (cat e " (package \"" name "\")")))
+          ((r/Ok v)
+           (let-result ((ds (compile-deps (depversion-deps dv) (label name (depversion-version dv)) cargo (map) nil)))
+             (compile-vers name (cdr vs) cargo (cons (make-cver v (depversion-version dv) ds) acc))))))))
+
+  ;; Validates the registry against the package and release budgets and builds the index.
+  (def- compile-reg ((pkgs (list DepPackage)) (opts DepOpts) (np i64) (nv i64) (ne i64) (index (map str CPkg))) -> Reg
+    (if (null pkgs) (make-reg index "")
+      (let* ((p (car pkgs)) (name (deppackage-name p)) (n (length (deppackage-versions p))) (nv2 (fx+ nv n))
+             (ne2 (count-edges (deppackage-versions p) ne)) (max-e (fx* (edges-per-version) (depopts-max-versions opts))))
+        (cond
+          ((fx>= np (depopts-max-packages opts)) (make-reg index (cat "semver: registry exceeds max-packages (" (str (depopts-max-packages opts)) ")")))
+          ((fx> nv2 (depopts-max-versions opts)) (make-reg index (cat "semver: registry exceeds max-versions (" (str (depopts-max-versions opts)) ")")))
+          ((fx> ne2 max-e) (make-reg index (cat "semver: registry exceeds " (str max-e) " dependency edges")))
+          ((not (name-ok? name)) (make-reg index "semver: invalid package name"))
+          ((has index name) (make-reg index (cat "semver: duplicate package \"" name "\"")))
+          (t (match (compile-vers name (deppackage-versions p) (depopts-cargo opts) nil)
+               ((r/Err e) (make-reg index e))
+               ((r/Ok vs) (compile-reg (cdr pkgs) opts (fx+ np 1) nv2 ne2 (put index name (make-cpkg name vs n))))))))))
+
+  ;; Adds requirements to the per-target map in O(1) each, newest first.
+  (def- add-reqs ((m (map str (list DepReq))) (ds (list DepReq))) -> (map str (list DepReq))
+    (if (null ds) m
+      (let ((d (car ds)))
+        (add-reqs (put m (depreq-target d) (cons d (get-or m (depreq-target d) nil))) (cdr ds)))))
+
+  ;; Persistent AVL set over pending packages: by name (forced, k<=1) or by (k, name) (multi, k>=2).
+  (data PAvl (AEmpty) (ANode (h i64) (k i64) (nm str) (l PAvl) (r PAvl)))
+
+  ;; Result of removing the minimum entry from a non-empty persistent AVL set.
+  (struct AvlMin (k i64) (nm str) (rest PAvl))
+
+  ;; Height of an AVL node.
+  (def- pavl-h ((tr PAvl)) -> i64
+    (match tr ((AEmpty) 0) ((ANode h _ _ _ _) h)))
+
+  ;; Builds an AVL node with recomputed height.
+  (def- pavl-mk ((k i64) (nm str) (l PAvl) (r PAvl)) -> PAvl
+    (let ((hl (pavl-h l)) (hr (pavl-h r)))
+      (ANode (fx+ 1 (if (fx> hl hr) hl hr)) k nm l r)))
+
+  ;; Compares two AVL keys: by (k, name) when by-k is true, else by name byte order alone.
+  (def- pavl-cmp ((k1 i64) (nm1 str) (k2 i64) (nm2 str) (by-k bool)) -> i64
+    (cond
+      ((and by-k (fx< k1 k2)) -1)
+      ((and by-k (fx> k1 k2)) 1)
+      (t (cmp-bytes nm1 nm2 0))))
+
+  ;; Rebalances an AVL node whose child heights differ by at most 2.
+  (def- pavl-bal ((k i64) (nm str) (l PAvl) (r PAvl)) -> PAvl
+    (let ((bf (fx- (pavl-h l) (pavl-h r))))
+      (cond
+        ((fx> bf 1)
+         (match l
+           ((AEmpty) (pavl-mk k nm l r))
+           ((ANode _ lk lnm ll lr)
+            (if (fx>= (pavl-h ll) (pavl-h lr))
+              (pavl-mk lk lnm ll (pavl-mk k nm lr r))
+              (match lr
+                ((AEmpty) (pavl-mk lk lnm ll (pavl-mk k nm lr r)))
+                ((ANode _ lrk lrnm lrl lrr)
+                 (pavl-mk lrk lrnm (pavl-mk lk lnm ll lrl) (pavl-mk k nm lrr r))))))))
+        ((fx< bf -1)
+         (match r
+           ((AEmpty) (pavl-mk k nm l r))
+           ((ANode _ rk rnm rl rr)
+            (if (fx>= (pavl-h rr) (pavl-h rl))
+              (pavl-mk rk rnm (pavl-mk k nm l rl) rr)
+              (match rl
+                ((AEmpty) (pavl-mk rk rnm (pavl-mk k nm l rl) rr))
+                ((ANode _ rlk rlnm rll rlr)
+                 (pavl-mk rlk rlnm (pavl-mk k nm l rll) (pavl-mk rk rnm rlr rr))))))))
+        (t (pavl-mk k nm l r)))))
+
+  ;; Inserts (k, nm) into an AVL set in O(log N) time and stack depth.
+  (def- pavl-ins ((tr PAvl) (k i64) (nm str) (by-k bool)) -> PAvl
+    (match tr
+      ((AEmpty) (ANode 1 k nm (AEmpty) (AEmpty)))
+      ((ANode h tk tnm l r)
+       (let ((c (pavl-cmp k nm tk tnm by-k)))
+         (cond
+           ((fx< c 0) (pavl-bal tk tnm (pavl-ins l k nm by-k) r))
+           ((fx> c 0) (pavl-bal tk tnm l (pavl-ins r k nm by-k)))
+           (t (ANode h k nm l r)))))))
+
+  ;; Removes and returns the minimum element of a non-empty AVL set in O(log N).
+  (def- pavl-pop-min ((tr PAvl)) -> AvlMin
+    (match tr
+      ((AEmpty) (make-avlmin 0 "" (AEmpty)))
+      ((ANode _ tk tnm l r)
+       (match l
+         ((AEmpty) (make-avlmin tk tnm r))
+         ((ANode _ _ _ _ _)
+          (let ((m (pavl-pop-min l)))
+            (make-avlmin (avlmin-k m) (avlmin-nm m) (pavl-bal tk tnm (avlmin-rest m) r))))))))
+
+  ;; Deletes the entry with key (k, nm) from an AVL set in O(log N) (no-op if absent).
+  (def- pavl-del ((tr PAvl) (k i64) (nm str) (by-k bool)) -> PAvl
+    (match tr
+      ((AEmpty) (AEmpty))
+      ((ANode _ tk tnm l r)
+       (let ((c (pavl-cmp k nm tk tnm by-k)))
+         (cond
+           ((fx< c 0) (pavl-bal tk tnm (pavl-del l k nm by-k) r))
+           ((fx> c 0) (pavl-bal tk tnm l (pavl-del r k nm by-k)))
+           (t (match r
+                ((AEmpty) l)
+                ((ANode _ _ _ _ _)
+                 (let ((m (pavl-pop-min r)))
+                   (pavl-bal (avlmin-k m) (avlmin-nm m) l (avlmin-rest m)))))))))))
+
+  ;; Unselected required packages indexed by two exact persistent AVL sets (forced k<=1, multi k>=2) plus counts.
+  (struct Pend (forced PAvl) (multi PAvl) (counts (map str i64)) (cost i64))
+
+  ;; Inserts or updates a pending package's candidate count in O(log N), eagerly unlinking any prior entry.
+  ;; Only newly pending packages charge +1 step; count refreshes are amortized against narrow's charge.
+  (def- pend-put ((p Pend) (nm str) (k i64)) -> Pend
+    (let* ((cs (pend-counts p))
+           (seen (has cs nm))
+           (old-k (if seen (get cs nm) -1)))
+      (if (and seen (fx= old-k k))
+        p
+        (let* ((f0 (pend-forced p))
+               (m0 (pend-multi p))
+               (f1 (if (and seen (fx<= old-k 1) (fx> k 1)) (pavl-del f0 old-k nm nil) f0))
+               (m1 (if (and seen (fx> old-k 1)) (pavl-del m0 old-k nm t) m0))
+               (f2 (if (and (fx<= k 1) (not (and seen (fx<= old-k 1)))) (pavl-ins f1 k nm nil) f1))
+               (m2 (if (fx> k 1) (pavl-ins m1 k nm t) m1)))
+          (make-pend f2 m2 (put cs nm k) (if seen (pend-cost p) (fx+ (pend-cost p) 1)))))))
+
+  ;; Adds or refreshes all unselected targets of ds in pend using their narrowed candidate counts in cm.
+  (def- pend-sync ((p Pend) (ds (list DepReq)) (sel (map str CVer)) (cm (map str Cand)) (limit i64)) -> Pend
+    (cond
+      ((or (null ds) (fx> (pend-cost p) limit)) p)
+      ((has sel (depreq-target (car ds))) (pend-sync p (cdr ds) sel cm limit))
+      (t (let ((q (depreq-target (car ds))))
+           (pend-sync (pend-put p q (cand-n (get cm q))) (cdr ds) sel cm limit)))))
+
+  ;; Initial pending structure from root requirements and their narrowed candidate map.
+  (def- pend-init-loop ((rs (list DepReq)) (cm (map str Cand)) (p Pend)) -> Pend
+    (if (null rs) (make-pend (pend-forced p) (pend-multi p) (pend-counts p) 0)
+      (let ((q (depreq-target (car rs))))
+        (pend-init-loop (cdr rs) cm (pend-put p q (cand-n (get cm q)))))))
+
+  ;; Builds the initial pending sets for root requirements in O(R log R).
+  (def- pend-init ((rs (list DepReq)) (cm (map str Cand))) -> Pend
+    (pend-init-loop rs cm (make-pend (AEmpty) (AEmpty) (map) 0)))
+
+  ;; Remaining candidates of a required package, highest first, and how many there are.
+  (struct Cand (xs (list CVer)) (n i64))
+
+  ;; Candidate lists after new requirements, the "target requirement" pairs already applied, and the releases
+  ;; examined (charged as steps).
+  (struct Narrowed (cm (map str Cand)) (ap (map str bool)) (cost i64))
+
+  ;; Keeps the releases that satisfy q, in order.
+  (def- filter-req ((xs (list CVer)) (q SemVerReq) (acc (list CVer)) (n i64)) -> Cand
+    (cond
+      ((null xs) (make-cand (reverse acc) n))
+      ((semver-matches? q (cver-ver (car xs))) (filter-req (cdr xs) q (cons (car xs) acc) (fx+ n 1)))
+      (t (filter-req (cdr xs) q acc n))))
+
+  ;; Narrows each unselected target's cached candidates by its new requirement, so no level refilters from scratch.
+  ;; Charge the work before scanning candidates; cost > limit means the result must not be used.
+  (def- narrow ((cm (map str Cand)) (ap (map str bool)) (ds (list DepReq)) (ctx (map str CPkg)) (sel (map str CVer))
+                (cost i64) (limit i64)) -> Narrowed
+    (cond
+      ((or (null ds) (fx> cost limit)) (make-narrowed cm ap cost))
+      ((fx= cost limit) (make-narrowed cm ap (fx+ cost 1)))
+      (t (let* ((d (car ds)) (q (depreq-target d)) (key (cat q " " (depreq-text d))))
+           (if (or (has sel q) (has ap key))
+             (narrow cm ap (cdr ds) ctx sel (fx+ cost 1) limit)
+             (let* ((prev (if (has cm q) (get cm q) (let ((pkg (get ctx q))) (make-cand (cpkg-vers pkg) (cpkg-count pkg)))))
+                    (next-cost (fx+ cost (fx+ 1 (cand-n prev)))))
+               (if (fx> next-cost limit) (make-narrowed cm ap next-cost)
+                 (narrow (put cm q (filter-req (cand-xs prev) (depreq-req d) nil 0)) (put ap key t) (cdr ds) ctx sel next-cost limit))))))))
+
+  ;; At most 8 requirements joined for an explanation (each cut to 200 bytes), then a count of the rest.
+  (def- req-list ((rs (list DepReq)) (acc (list str)) (k i64)) -> str
+    (cond
+      ((null rs) (string-join (reverse acc) ", "))
+      ((fx>= k 8) (cat (string-join (reverse acc) ", ") ", ... (+" (str (length rs)) " more)"))
+      (t (req-list (cdr rs) (cons (cat (clip (depreq-text (car rs))) " (from " (depreq-from (car rs)) ")") acc) (fx+ k 1)))))
+
+  ;; Requirement text cut to 200 bytes for explanations.
+  (def- clip ((s str)) -> str (if (fx> (len s) 200) (cat (sub s 0 200) "...") s))
+
+  ;; The most constrained pending package, its candidates, and updated sets; status 1=solved, 2=budget.
+  (struct Choice (name str) (xs (list CVer)) (n i64) (steps i64) (status i64) (pend Pend))
+
+  ;; Picks the next pending package in O(log N) worst-case (forced k<=1 by byte order, else multi by (k, byte order)).
+  (def- choose ((pend Pend) (cm (map str Cand)) (steps i64) (limit i64)) -> Choice
+    (if (fx> steps limit)
+      (make-choice "" nil -1 steps 2 pend)
+      (let ((f (pend-forced pend)) (m (pend-multi pend)) (cs (pend-counts pend)))
+        (match f
+          ((ANode _ _ _ _ _)
+           (let* ((mn (pavl-pop-min f))
+                  (nm (avlmin-nm mn))
+                  (c (get cm nm)))
+             (make-choice nm (cand-xs c) (cand-n c) (fx+ steps 1) 0
+                          (make-pend (avlmin-rest mn) m (del cs nm) 0))))
+          ((AEmpty)
+           (match m
+             ((AEmpty) (make-choice "" nil -1 steps 1 (make-pend (AEmpty) (AEmpty) cs 0)))
+             ((ANode _ _ _ _ _)
+              (let* ((mn (pavl-pop-min m))
+                     (nm (avlmin-nm mn))
+                     (c (get cm nm)))
+                (make-choice nm (cand-xs c) (cand-n c) (fx+ steps 1) 0
+                             (make-pend (AEmpty) (avlmin-rest mn) (del cs nm) 0))))))))))
+
+  ;; First dependency of a release that is missing or contradicts the selection, as an explanation.
+  (def- dep-conflict ((ds (list DepReq)) (ctx (map str CPkg)) (sel (map str CVer)) (reqs (map str (list DepReq)))) -> str
+    (if (null ds) ""
+      (let* ((d (car ds)) (q (depreq-target d)))
+        (cond
+          ((not (has ctx q)) (cat "semver: package \"" q "\" not found (required by " (depreq-from d) ")"))
+          ((and (has sel q) (not (semver-matches? (depreq-req d) (cver-ver (get sel q)))))
+           (cat "semver: " (depreq-from d) " requires " q " " (depreq-text d) ", but " q " " (cver-text (get sel q))
+                " was selected for " (req-list (reverse (get-or reqs q nil)) nil 0)))
+          (t (dep-conflict (cdr ds) ctx sel reqs))))))
+
+  ;; Depth-first search for goal over selected releases' dependencies; hit, plus the stack pops it cost.
+  (struct Reach (hit bool) (pops i64))
+
+  ;; Visits dependencies lazily, expanding each selected package once and stopping at the search budget.
+  (def- reaches ((ds (list DepReq)) (stack (list (list DepReq))) (goal str) (sel (map str CVer))
+                 (seen (map str bool)) (pops i64) (limit i64)) -> Reach
+    (cond
+      ((null ds) (if (null stack) (make-reach nil pops) (reaches (car stack) (cdr stack) goal sel seen pops limit)))
+      ((fx>= pops limit) (make-reach nil (fx+ pops 1)))
+      (t (let ((q (depreq-target (car ds))) (p2 (fx+ pops 1)))
+           (cond
+             ((equal q goal) (make-reach t p2))
+             ((or (has seen q) (not (has sel q))) (reaches (cdr ds) stack goal sel seen p2 limit))
+             (t (reaches (cver-deps (get sel q)) (cons (cdr ds) stack) goal sel (put seen q t) p2 limit)))))))
+
+  ;; True when ds contains a direct self-dependency on goal.
+  (def- self-dep? ((ds (list DepReq)) (goal str)) -> bool
+    (cond ((null ds) nil) ((equal (depreq-target (car ds)) goal) t) (t (self-dep? (cdr ds) goal))))
+
+  ;; Records every dependency target of a newly selected release as having an incoming selected edge.
+  (def- mark-in ((ds (list DepReq)) (m (map str bool))) -> (map str bool)
+    (if (null ds) m (mark-in (cdr ds) (put m (depreq-target (car ds)) t))))
+
+  ;; Dependency names pushed onto a stack.
+  (def- targets ((ds (list DepReq)) (acc (list str))) -> (list str)
+    (if (null ds) acc (targets (cdr ds) (cons (depreq-target (car ds)) acc))))
+
+  ;; Saved choice point for O(1)-stack iterative backtracking in dep-resolve.
+  (struct BackFrame (sel (map str CVer)) (reqs (map str (list DepReq))) (pend Pend)
+                    (cm (map str Cand)) (ap (map str bool)) (has-in (map str bool)) (name str) (xs (list CVer)))
+
+  ;; Unified self-tail-recursive backtracking search (pick?=t picks next package, nil tries xs for name; O(1) Wasm32 stack).
+  (def- resolve-loop ((ctx (map str CPkg)) (pick? bool) (sel (map str CVer)) (reqs (map str (list DepReq)))
+                      (pend Pend) (cm (map str Cand)) (ap (map str bool)) (has-in (map str bool)) (name str) (xs (list CVer))
+                      (bt (list BackFrame)) (steps i64) (why str) (limit i64)) -> Out
+    (cond
+      (pick?
+       (let ((ch (choose pend cm steps limit)))
+         (cond
+           ((fx= (choice-status ch) 2) (make-out 2 sel (choice-steps ch) why))
+           ((fx= (choice-status ch) 1) (make-out 1 sel (choice-steps ch) why))
+           ((fx= (choice-n ch) 0)
+            (let* ((nm (choice-name ch))
+                   (why2 (if (fx> (len why) 0) why
+                           (cat "semver: no version of \"" nm "\" satisfies " (req-list (reverse (get-or reqs nm nil)) nil 0)))))
+              (if (null bt) (make-out 0 sel (choice-steps ch) why2)
+                (let ((f (car bt)))
+                  (resolve-loop ctx nil (backframe-sel f) (backframe-reqs f) (backframe-pend f) (backframe-cm f)
+                                (backframe-ap f) (backframe-has-in f) (backframe-name f) (backframe-xs f) (cdr bt) (choice-steps ch) why2 limit)))))
+           (t (resolve-loop ctx nil sel reqs (choice-pend ch) cm ap has-in (choice-name ch) (choice-xs ch) bt (choice-steps ch) why limit)))))
+      ((fx> steps limit) (make-out 2 sel steps why))
+      ((null xs)
+       (if (null bt) (make-out 0 sel steps why)
+         (let ((f (car bt)))
+           (resolve-loop ctx nil (backframe-sel f) (backframe-reqs f) (backframe-pend f) (backframe-cm f)
+                         (backframe-ap f) (backframe-has-in f) (backframe-name f) (backframe-xs f) (cdr bt) steps why limit))))
+      ((fx= steps limit) (make-out 2 sel steps why))
+      (t (let* ((c (car xs)) (rest (cdr xs)) (ds (cver-deps c)) (base (fx+ steps (fx+ 1 (length ds)))))
+           (if (fx> base limit) (make-out 2 sel base why)
+             (let* ((bad (dep-conflict ds ctx sel reqs))
+                    (rc (cond
+                          ((fx> (len bad) 0) (make-reach nil 0))
+                          ((self-dep? ds name) (make-reach t 1))
+                          ((not (has has-in name)) (make-reach nil 0))
+                          (t (reaches ds nil name sel (map) 0 (fx- limit base)))))
+                    (cyc (reach-hit rc))
+                    (why2 (cond
+                            ((fx> (len why) 0) why)
+                            ((fx> (len bad) 0) bad)
+                            (cyc (cat "semver: " (label name (cver-text c)) " would create a dependency cycle"))
+                            (t why)))
+                    (steps2 (fx+ base (reach-pops rc))))
+               (cond
+                 ((fx> steps2 limit) (make-out 2 sel steps2 why))
+                 ((or (fx> (len bad) 0) cyc)
+                  (resolve-loop ctx nil sel reqs pend cm ap has-in name rest bt steps2 why2 limit))
+                 (t (let* ((sel2 (put sel name c))
+                           (nw (narrow cm ap ds ctx sel2 0 (fx- limit steps2)))
+                           (steps3 (fx+ steps2 (narrowed-cost nw)))
+                           (p2 (if (fx> steps3 limit) pend
+                                 (pend-sync pend ds sel2 (narrowed-cm nw) (fx- limit steps3))))
+                           (next (fx+ steps3 (pend-cost p2))))
+                      (if (fx> next limit) (make-out 2 sel next why)
+                        (let ((bt2 (if (null rest) bt (cons (make-backframe sel reqs pend cm ap has-in name rest) bt))))
+                          (resolve-loop ctx t sel2 (add-reqs reqs ds)
+                                        (make-pend (pend-forced p2) (pend-multi p2) (pend-counts p2) 0)
+                                        (narrowed-cm nw) (narrowed-ap nw) (mark-in ds has-in) "" nil bt2 next why2 limit))))))))))))
+
+  ;; Backtracking search: pick the most constrained pending package and try its releases highest first (O(1) stack).
+  (def- search ((ctx (map str CPkg)) (sel (map str CVer)) (reqs (map str (list DepReq))) (pend Pend) (cm (map str Cand))
+                 (ap (map str bool)) (bt (list BackFrame)) (steps i64) (why str) (limit i64)) -> Out
+    (resolve-loop ctx t sel reqs pend cm ap (map) "" nil bt steps why limit))
+
+  ;; Parses root requirements (at most 10000), which must name registry packages.
+  (def- compile-roots ((roots (list (pair str str))) (index (map str CPkg)) (cargo bool)) -> (r/Result (list DepReq) str)
+    (if (fx> (length roots) (max-roots))
+      (r/Err "semver: too many root requirements (max 10000)")
+      (roots-loop roots index cargo nil)))
+
+  ;; Worker for compile-roots.
+  (def- roots-loop ((roots (list (pair str str))) (index (map str CPkg)) (cargo bool) (acc (list DepReq))) -> (r/Result (list DepReq) str)
+    (if (null roots) (r/Ok (reverse acc))
+      (let ((d (car roots)))
+        (cond
+          ((not (name-ok? (car d))) (r/Err "semver: invalid root package name"))
+          ((not (has index (car d))) (r/Err (cat "semver: package \"" (car d) "\" not found (required by root)")))
+          (t (match (parse-flavor (cdr d) cargo)
+               ((r/Err e) (r/Err (cat e " (root requirement on \"" (car d) "\")")))
+               ((r/Ok rq) (roots-loop (cdr roots) index cargo (cons (make-depreq (car d) rq (cdr d) "root") acc)))))))))
+
+  ;; Lockfile map of a selection.
+  (def- lock-of ((names (list str)) (sel (map str CVer)) (acc (map str str))) -> (map str str)
+    (if (null names) acc (lock-of (cdr names) sel (put acc (car names) (cver-text (get sel (car names)))))))
+
+  ;; Resolves roots against the registry within explicit budgets; never raises.
+  (def dep-resolve-opts ((registry (list DepPackage)) (roots (list (pair str str))) (raw DepOpts)) -> (r/Result (map str str) str)
+    (let-result ((opts (clamp-opts raw)))
+      (let ((reg (compile-reg registry opts 0 0 0 (map))))
+          (if (fx> (len (reg-err reg)) 0) (r/Err (reg-err reg))
+            (let-result ((rs (compile-roots roots (reg-index reg) (depopts-cargo opts))))
+              (let* ((limit (depopts-max-steps opts))
+                     (nw0 (narrow (map) (map) rs (reg-index reg) (map) 0 limit))
+                     (steps (narrowed-cost nw0))
+                     (o (if (fx> steps limit) (make-out 2 (map) steps "")
+                          (search (reg-index reg) (map) (add-reqs (map) rs) (pend-init rs (narrowed-cm nw0)) (narrowed-cm nw0) (narrowed-ap nw0)
+                                  nil steps "" limit))))
+                (cond
+                  ((fx= (out-status o) 1) (r/Ok (lock-of (map-keys (out-sel o)) (out-sel o) (map))))
+                  ((fx= (out-status o) 2) (r/Err (cat "semver: resolver exceeded max-steps (" (str (depopts-max-steps opts)) ")")))
+                  ((fx> (len (out-why o)) 0) (r/Err (out-why o)))
+                  (t (r/Err "semver: requirements are unsatisfiable")))))))))
+
+  ;; Resolves with the default budgets and npm requirement syntax.
+  (def dep-resolve ((registry (list DepPackage)) (roots (list (pair str str)))) -> (r/Result (map str str) str)
+    (dep-resolve-opts registry roots (dep-default-opts)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Independent lockfile verification
+  ;; ---------------------------------------------------------------------------
+
+  ;; The release of a package whose text is exactly text, if any.
+  (def- find-text ((xs (list CVer)) (text str)) -> (? CVer)
+    (cond ((null xs) nil) ((equal (cver-text (car xs)) text) (car xs)) (t (find-text (cdr xs) text))))
+
+  ;; The lock resolved to registry releases, or the first invalid entry.
+  (struct Resolved (m (map str CVer)) (err str))
+
+  ;; Validates every lock entry before any of it is echoed, then resolves each once (O(releases) in total).
+  (def- resolve-lock ((names (list str)) (index (map str CPkg)) (lock (map str str)) (acc (map str CVer))) -> Resolved
+    (if (null names) (make-resolved acc "")
+      (let* ((nm (car names)) (v (get lock nm)))
+        (cond
+          ((not (name-ok? nm)) (make-resolved acc "semver: lock has an invalid package name"))
+          ((fx> (len v) (max-version-len)) (make-resolved acc (cat "semver: lock version of \"" nm "\" is longer than 256 bytes")))
+          ((not (has index nm)) (make-resolved acc (cat "semver: lock names unknown package \"" nm "\"")))
+          (t (let ((c (find-text (cpkg-vers (get index nm)) v)))
+               (if (null c) (make-resolved acc (cat "semver: lock pins unknown version " nm " " v))
+                 (resolve-lock (cdr names) index lock (put acc nm c)))))))))
+
+  ;; Checks requirements against the resolved lock; returns the first violation or "".
+  (def- check-reqs ((ds (list DepReq)) (m (map str CVer))) -> str
+    (if (null ds) ""
+      (let* ((d (car ds)) (q (depreq-target d)))
+        (cond
+          ((not (has m q)) (cat "semver: lock is missing \"" q "\" (required by " (depreq-from d) ")"))
+          ((not (semver-matches? (depreq-req d) (cver-ver (get m q))))
+           (cat "semver: " q " " (cver-text (get m q)) " violates " (clip (depreq-text d)) " (from " (depreq-from d) ")"))
+          (t (check-reqs (cdr ds) m))))))
+
+  ;; Checks each locked release's dependencies.
+  (def- check-locked ((names (list str)) (m (map str CVer))) -> str
+    (if (null names) ""
+      (let ((e (check-reqs (cver-deps (get m (car names))) m)))
+        (if (fx> (len e) 0) e (check-locked (cdr names) m)))))
+
+  ;; Dependencies of a locked package (empty when not locked).
+  (def- locked-deps ((nm str) (m (map str CVer))) -> (list DepReq)
+    (if (has m nm) (cver-deps (get m nm)) nil))
+
+  ;; Marks everything reachable from the stack.
+  (def- reach-all ((stack (list str)) (m (map str CVer)) (seen (map str bool))) -> (map str bool)
+    (cond
+      ((null stack) seen)
+      ((has seen (car stack)) (reach-all (cdr stack) m seen))
+      (t (reach-all (targets (locked-deps (car stack) m) (cdr stack)) m (put seen (car stack) t)))))
+
+  ;; Out-degree of every locked package and the reverse edges, for Kahn's algorithm.
+  (struct Graph (out (map str i64)) (rev (map str (list str))))
+
+  ;; Builds the locked dependency graph.
+  (def- build-graph ((names (list str)) (m (map str CVer)) (g Graph)) -> Graph
+    (if (null names) g
+      (let* ((nm (car names)) (ds (locked-deps nm m)))
+        (build-graph (cdr names) m
+          (make-graph (put (graph-out g) nm (length ds)) (add-rev ds nm (graph-rev g)))))))
+
+  ;; Records nm as a dependent of each target.
+  (def- add-rev ((ds (list DepReq)) (nm str) (rev (map str (list str)))) -> (map str (list str))
+    (if (null ds) rev (add-rev (cdr ds) nm (put rev (depreq-target (car ds)) (cons nm (get-or rev (depreq-target (car ds)) nil))))))
+
+  ;; Packages with no remaining dependencies.
+  (def- sinks ((names (list str)) (out (map str i64)) (acc (list str))) -> (list str)
+    (cond ((null names) acc) ((fx= (get-or out (car names) 0) 0) (sinks (cdr names) out (cons (car names) acc))) (t (sinks (cdr names) out acc))))
+
+  ;; Removes sinks one at a time in O(nodes + edges); true when every package is removed.
+  (def- kahn ((work (list str)) (g Graph) (removed i64) (total i64)) -> bool
+    (if (null work) (fx= removed total)
+      (let ((r (release-deps (get-or (graph-rev g) (car work) nil) (graph-out g) (cdr work))))
+        (kahn (car r) (make-graph (cdr r) (graph-rev g)) (fx+ removed 1) total))))
+
+  ;; Decrements each dependent's count, queueing those that reach zero.
+  (def- release-deps ((us (list str)) (out (map str i64)) (work (list str))) -> (pair (list str) (map str i64))
+    (if (null us) (cons work out)
+      (let ((k (fx- (get-or out (car us) 0) 1)))
+        (release-deps (cdr us) (put out (car us) k) (if (fx= k 0) (cons (car us) work) work)))))
+
+  ;; True when the locked graph is acyclic.
+  (def- acyclic? ((names (list str)) (m (map str CVer))) -> bool
+    (let ((g (build-graph names m (make-graph (map) (map)))))
+      (kahn (sinks names (graph-out g) nil) g 0 (length names))))
+
+  ;; Names of the lock not in seen.
+  (def- unreached ((names (list str)) (seen (map str bool))) -> (? str)
+    (cond ((null names) nil) ((has seen (car names)) (unreached (cdr names) seen)) (t (car names))))
+
+  ;; Checks every root and transitive requirement, exact registry versions, reachability and acyclicity.
+  (def dep-verify-solution-opts ((registry (list DepPackage)) (roots (list (pair str str))) (lock (map str str)) (raw DepOpts)) -> (r/Result bool str)
+    (let-result ((opts (clamp-opts raw)))
+      (let ((reg (compile-reg registry opts 0 0 0 (map))))
+        (if (fx> (len (reg-err reg)) 0) (r/Err (reg-err reg))
+          (let-result ((rs (compile-roots roots (reg-index reg) (depopts-cargo opts))))
+            (let* ((names (map-keys lock)) (rl (resolve-lock names (reg-index reg) lock (map))) (m (resolved-m rl))
+                   (e1 (if (fx> (len (resolved-err rl)) 0) (resolved-err rl) (check-reqs rs m)))
+                   (e2 (if (fx> (len e1) 0) e1 (check-locked names m))))
+              (if (fx> (len e2) 0) (r/Err e2)
+                (let ((stray (unreached names (reach-all (targets rs nil) m (map)))))
+                  (cond
+                    ((not (null stray)) (r/Err (cat "semver: locked package \"" stray "\" is not required")))
+                    ((not (acyclic? names m)) (r/Err "semver: lock contains a dependency cycle"))
+                    (t (r/Ok t)))))))))))
+
+  ;; Verifies with the default options.
+  (def dep-verify-solution ((registry (list DepPackage)) (roots (list (pair str str))) (lock (map str str))) -> (r/Result bool str)
+    (dep-verify-solution-opts registry roots lock (dep-default-opts))))

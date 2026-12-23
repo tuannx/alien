@@ -15,19 +15,7 @@
 (import data.arrow_ipc_lz4 :as z4)
 (import data.flatbuffers :as fb)
 (import result :as r)
-
-;; A nullable field.
-(def- fld ((name str) (ty m/DType) (kids (list m/Field))) -> m/Field (m/make-field name t ty nil (apply vec kids) nil))
-
-;; Raw 16-byte structs of exact integer pairs.
-(def- raw-pairs ((xs (list (pair int int))) (acc (list str))) -> str
-  (if (null xs) (bytes-concat (reverse acc)) (raw-pairs (cdr xs) (cons (cat (bytes-u64 (car (car xs))) (bytes-u64 (cdr (car xs)))) acc))))
-
-;; A RecordBatch table with arbitrary (possibly huge) row count, nodes and buffers.
-(def- rb-fb ((rows int) (nodes (list (pair int int))) (bufs (list (pair int int))) (codec i64)) -> fb/Fb
-  (fb/table-obj (append (list (fb/i64-slot 0 rows) (fb/ref-slot 1 (fb/vec-raw 16 8 (len nodes) (raw-pairs nodes nil)))
-                              (fb/ref-slot 2 (fb/vec-raw 16 8 (len bufs) (raw-pairs bufs nil))))
-                        (if (fx< codec 0) nil (list (fb/ref-slot 3 (fb/table-obj (list (fb/u8-slot 0 codec)))))))))
+(import formats_test_helpers :as th)
 
 ;; A Message table with header kind, metadata version and declared body length.
 (def- msg-v ((kind i64) (hdr fb/Fb) (body int) (version i64)) -> fb/Fb
@@ -36,22 +24,15 @@
 ;; A V5 Message table.
 (def- msg ((kind i64) (hdr fb/Fb) (body int)) -> fb/Fb (msg-v kind hdr body 4))
 
-;; An encapsulated message: continuation marker, metadata length, metadata, body.
-(def- frame ((x fb/Fb) (body str)) -> str
-  (match (fb/finish x) ((r/Ok b) (cat (bytes-u32 4294967295) (bytes-u32 (len b)) b body)) (_ "")))
-
 ;; A record batch frame whose declared body length is the body's length.
 (def- rb-frame ((rows int) (nodes (list (pair int int))) (bufs (list (pair int int))) (codec i64) (body str)) -> str
-  (frame (msg 3 (rb-fb rows nodes bufs codec) (len body)) body))
+  (th/frame-body (msg 3 (th/raw-record-batch rows nodes bufs codec) (len body)) body))
 
 ;; A schema frame.
-(def- schema-frame ((fs (list m/Field))) -> str (frame (m/message-fb 1 (m/schema-fb (m/make-schema (apply vec fs) nil)) 0 nil) ""))
-
-;; The end-of-stream marker.
-(def- eos () -> str (cat (bytes-u32 4294967295) (bytes-u32 0)))
+(def- schema-frame ((fs (list m/Field))) -> str (th/frame-body (m/message-fb 1 (m/schema-fb (m/make-schema (apply vec fs) nil)) 0 nil) ""))
 
 ;; A stream of a schema and frames.
-(def- stream ((fs (list m/Field)) (frames (list str))) -> str (bytes-concat (cons (schema-frame fs) (append frames (list (eos))))))
+(def- stream ((fs (list m/Field)) (frames (list str))) -> str (bytes-concat (cons (schema-frame fs) (append frames (list (th/arrow-eos))))))
 
 ;; True when reading s fails with an error containing text ("" accepts any error).
 (def- err-has? ((s str) (text str)) -> bool
@@ -61,7 +42,7 @@
 (def- ok? ((s str)) -> bool (r/ok-p (a/read-ipc s)))
 
 ;; One int64 column.
-(def- i64-fields () -> (list m/Field) (list (fld "x" (m/TInt 64 t) nil)))
+(def- i64-fields () -> (list m/Field) (list (th/nullable-field "x" (m/TInt 64 t) nil)))
 
 ;; Huge row, node, buffer and body values are refused without allocation or fixnum overflow.
 (def- huge-counts? () -> bool
@@ -73,10 +54,10 @@
          (err-has? (stream fs (list (rb-frame 1 (list (cons 1 2)) bufs -1 body))) "invalid field node")
          (err-has? (stream fs (list (rb-frame 1 (list (cons 1 0)) (list (cons 0 0) (cons 4611686018427387904 8)) -1 body))) "buffer out of bounds")
          (err-has? (stream fs (list (rb-frame 1 (list (cons 1 0)) (list (cons 0 0) (cons 0 1099511627776)) -1 body))) "buffer out of bounds")
-         (err-has? (stream fs (list (frame (msg 3 (rb-fb 1 (list (cons 1 0)) bufs -1) 4611686018427387904) body))) "invalid body length")
-         (err-has? (stream fs (list (frame (msg 3 (rb-fb 1 (list (cons 1 0)) bufs -1) 1099511627776) body))) "truncated message body")
+         (err-has? (stream fs (list (th/frame-body (msg 3 (th/raw-record-batch 1 (list (cons 1 0)) bufs -1) 4611686018427387904) body))) "invalid body length")
+         (err-has? (stream fs (list (th/frame-body (msg 3 (th/raw-record-batch 1 (list (cons 1 0)) bufs -1) 1099511627776) body))) "truncated message body")
          (err-has? (stream fs (list (rb-frame 33554432 (list (cons 33554432 0)) bufs -1 body))) "data buffer too short")
-         (err-has? (stream (list (fld "s" (m/TUtf8) nil)) (list (rb-frame 40000000 (list (cons 40000000 0)) (list (cons 0 0) (cons 0 8) (cons 0 0)) -1 body)))
+         (err-has? (stream (list (th/nullable-field "s" (m/TUtf8) nil)) (list (rb-frame 40000000 (list (cons 40000000 0)) (list (cons 0 0) (cons 0 8) (cons 0 0)) -1 body)))
                    "offsets buffer too short")
          (err-has? (stream fs (list (rb-frame 1 (list (cons 1 0) (cons 1 0)) bufs -1 body))) "count does not match")
          (err-has? (stream fs (list (rb-frame 1 (list (cons 1 0)) (list (cons 0 0) (cons 4 4)) -1 body))) "unaligned buffer"))))
@@ -84,25 +65,21 @@
 ;; A utf8 batch of n entries over int32 offsets (as given) and data, laid out at offsets 0 and 64.
 (def- utf8-frame ((n i64) (offs (list int)) (data str)) -> str
   (let ((ob (bytes-concat (map-u32 offs nil))))
-    (rb-frame n (list (cons n 0)) (list (cons 0 0) (cons 0 (len ob)) (cons 64 (len data))) -1 (cat ob (sub (rep (bytes-byte 0) 64) 0 (fx- 64 (len ob))) data))))
+    (rb-frame n (list (cons n 0)) (list (cons 0 0) (cons 0 (len ob)) (cons 64 (len data))) -1 (cat ob (sub (th/rep (bytes-byte 0) 64) 0 (fx- 64 (len ob))) data))))
 
 ;; Encodes 32-bit values.
 (def- map-u32 ((xs (list int)) (acc (list str))) -> (list str) (if (null xs) (reverse acc) (map-u32 (cdr xs) (cons (bytes-u32 (car xs)) acc))))
 
-;; Repeats s n times by doubling.
-(def- rep ((s str) (n i64)) -> str
-  (cond ((fx<= n 0) "") ((fx= n 1) s) (t (let ((h (rep s (fxshr n 1)))) (if (fx= (fxand n 1) 0) (cat h h) (cat h h s))))))
-
 ;; Offsets must be nonnegative, nondecreasing and inside the data or child; lists likewise.
 (def- offsets? () -> bool
-  (let ((fs (list (fld "s" (m/TUtf8) nil))) (lf (list (fld "l" (m/TList) (list (fld "item" (m/TInt 8 t) nil))))))
+  (let ((fs (list (th/nullable-field "s" (m/TUtf8) nil))) (lf (list (th/nullable-field "l" (m/TList) (list (th/nullable-field "item" (m/TInt 8 t) nil))))))
     (and (ok? (stream fs (list (utf8-frame 2 (list 0 3 5) "hello"))))
          (err-has? (stream fs (list (utf8-frame 2 (list 0 5 3) "hello"))) "offsets are decreasing")
          (err-has? (stream fs (list (utf8-frame 2 (list 0 2 9) "hello"))) "offsets are decreasing or out of range")
          (err-has? (stream fs (list (utf8-frame 1 (list 4294967295 2) "hello"))) "offsets")
          (err-has? (stream fs (list (utf8-frame 2 (list 0 3) "hello"))) "offsets buffer too short")
          (ok? (stream fs (list (rb-frame 0 (list (cons 0 0)) (list (cons 0 0) (cons 0 0) (cons 0 0)) -1 ""))))
-         (err-has? (stream (list (fld "s" (m/TLargeUtf8) nil))
+         (err-has? (stream (list (th/nullable-field "s" (m/TLargeUtf8) nil))
                            (list (rb-frame 1 (list (cons 1 0)) (list (cons 0 0) (cons 0 16) (cons 16 8)) -1 (cat (bytes-u64 0) (bytes-u64 4611686018427387904) (bytes-u64 0)))))
                    "offsets")
          (err-has? (stream lf (list (rb-frame 1 (list (cons 1 0) (cons 2 0)) (list (cons 0 0) (cons 0 8) (cons 0 0) (cons 8 8)) -1
@@ -115,7 +92,7 @@
 ;; A dictionary batch frame for id holding the two values "a" and "b".
 (def- dict-frame ((id int) (delta bool)) -> str
   (let ((body (cat (bytes-u32 0) (bytes-u32 1) (bytes-u32 2) (bytes-u32 0) (bytes-u64 25185))))
-    (frame (msg 2 (m/dictionary-batch-fb id (rb-fb 2 (list (cons 2 0)) (list (cons 0 0) (cons 0 12) (cons 16 2)) -1) delta) (len body)) body)))
+    (th/frame-body (msg 2 (m/dictionary-batch-fb id (th/raw-record-batch 2 (list (cons 2 0)) (list (cons 0 0) (cons 0 12) (cons 16 2)) -1) delta) (len body)) body)))
 
 ;; A record batch of int8 indices.
 (def- index-frame ((idx (list i64))) -> str
@@ -142,7 +119,7 @@
 (def- craft-file ((fs (list m/Field)) (dicts (list str)) (batches (list str))) -> str
   (let* ((sf (schema-frame fs)) (start (fx+ 8 (len sf))) (db (blocks-of dicts start nil)) (bb (blocks-of batches (car db) nil))
          (footer (match (fb/finish (m/footer-fb (m/make-schema (apply vec fs) nil) (cdr db) (cdr bb) nil)) ((r/Ok x) x) (_ ""))))
-    (bytes-concat (append (list "ARROW1" (sub (bytes-u64 0) 0 2) sf) (append dicts (append batches (list (eos) footer (bytes-u32 (len footer)) "ARROW1")))))))
+    (bytes-concat (append (list "ARROW1" (sub (bytes-u64 0) 0 2) sf) (append dicts (append batches (list (th/arrow-eos) footer (bytes-u32 (len footer)) "ARROW1")))))))
 
 ;; Blocks of consecutive frames starting at pos; returns the end position and the blocks.
 (def- blocks-of ((frames (list str)) (pos i64) (acc (list m/Block))) -> (pair i64 (list m/Block))
@@ -166,8 +143,8 @@
 
 ;; Decompression is capped by the declared size and the byte budget; -1 means stored raw.
 (def- bombs? () -> bool
-  (let* ((fs (list (fld "x" (m/TInt 8 t) nil))) (zeros (rep (bytes-byte 0) 1048576))
-         (lz (match (z4/frame zeros) ((r/Ok f) f) (_ ""))) (eight (rep "a" 8)))
+  (let* ((fs (list (th/nullable-field "x" (m/TInt 8 t) nil))) (zeros (th/rep (bytes-byte 0) 1048576))
+         (lz (match (z4/frame zeros) ((r/Ok f) f) (_ ""))) (eight (th/rep "a" 8)))
     (and (ok? (stream fs (list (comp-frame 0 (cat (bytes-u64 -1) eight)))))
          (ok? (stream fs (list (comp-frame 0 (cat (bytes-u64 8) (match (z4/frame eight) ((r/Ok f) f) (_ "")))))))
          (err-has? (stream fs (list (comp-frame 0 (cat (bytes-u64 -2) eight)))) "length prefix")
@@ -181,21 +158,18 @@
 
 ;; n int8 fields.
 (def- budget-fields ((n i64) (acc (list m/Field))) -> (list m/Field)
-  (if (fx<= n 0) acc (budget-fields (fx- n 1) (cons (fld (cat "c" (str n)) (m/TInt 8 t) nil) acc))))
+  (if (fx<= n 0) acc (budget-fields (fx- n 1) (cons (th/nullable-field (cat "c" (str n)) (m/TInt 8 t) nil) acc))))
 
 ;; A batch of n int8 columns whose LZ4 buffers each declare 64 MiB (n * 64 MiB passes the 1 GiB budget).
 (def- budget-frame ((n i64)) -> str
-  (rb-frame 1 (repeat-pair (cons 1 0) n nil) (budget-bufs 0 n nil) 0 (rep (cat (bytes-u64 67108864) (bytes-u64 0)) n)))
-
-;; n copies of a pair.
-(def- repeat-pair ((x (pair int int)) (n i64) (acc (list (pair int int)))) -> (list (pair int int)) (if (fx<= n 0) acc (repeat-pair x (fx- n 1) (cons x acc))))
+  (rb-frame 1 (th/rep-list (cons 1 0) n nil) (budget-bufs 0 n nil) 0 (th/rep (cat (bytes-u64 67108864) (bytes-u64 0)) n)))
 
 ;; Validity and data buffers of the budget frame, one 16-byte buffer per column.
 (def- budget-bufs ((i i64) (n i64) (acc (list (pair int int)))) -> (list (pair int int))
   (if (fx= i n) (reverse acc) (budget-bufs (fx+ i 1) n (cons (cons (fx* i 16) 16) (cons (cons 0 0) acc)))))
 
 ;; A chain of n nested list fields around an int8 leaf.
-(def- deep ((n i64) (f m/Field)) -> m/Field (if (fx<= n 0) f (deep (fx- n 1) (fld "l" (m/TList) (list f)))))
+(def- deep ((n i64) (f m/Field)) -> m/Field (if (fx<= n 0) f (deep (fx- n 1) (th/nullable-field "l" (m/TList) (list f)))))
 
 ;; Replaces the 4 bytes at each position with its value in one pass (positions increasing).
 (def- patch-many ((b str) (ps (list (pair i64 i64))) (at-pos i64) (acc (list str))) -> str
@@ -213,7 +187,7 @@
 ;; A schema message whose first field's children (slot 5) or metadata (slot 6) vector is shared n times.
 (def- shared-schema ((f m/Field) (slot i64)) -> str
   (match (fb/finish (m/message-fb 1 (m/schema-fb (m/make-schema (vec f) nil)) 0 nil))
-    ((r/Ok b) (match (shared-vector b slot) ((r/Ok x) (cat (bytes-u32 4294967295) (bytes-u32 (len x)) x (eos))) (_ "")))
+    ((r/Ok b) (match (shared-vector b slot) ((r/Ok x) (cat (bytes-u32 4294967295) (bytes-u32 (len x)) x (th/arrow-eos))) (_ "")))
     (_ "")))
 
 ;; Finds the first field's vector at slot and shares it.
@@ -230,13 +204,13 @@
     ((r/Err e) (r/Err e))))
 
 ;; n int8 leaves.
-(def- leaves ((n i64) (acc (list m/Field))) -> (list m/Field) (if (fx<= n 0) acc (leaves (fx- n 1) (cons (fld "v" (m/TInt 8 t) nil) acc))))
+(def- leaves ((n i64) (acc (list m/Field))) -> (list m/Field) (if (fx<= n 0) acc (leaves (fx- n 1) (cons (th/nullable-field "v" (m/TInt 8 t) nil) acc))))
 
 ;; Depth, shared-subtree and shared-string amplification are bounded by the depth, field and byte budgets.
 (def- amplification? () -> bool
-  (let* ((leaf (fld "v" (m/TInt 8 t) nil)) (wide (fld "w" (m/TStruct) (leaves 2000 nil)))
-         (dag (shared-schema (fld "root" (m/TStruct) (cons wide (leaves 1999 nil))) 5))
-         (kv (cons (cons (rep "k" 1048576) "") (kv-list 50000 nil)))
+  (let* ((leaf (th/nullable-field "v" (m/TInt 8 t) nil)) (wide (th/nullable-field "w" (m/TStruct) (leaves 2000 nil)))
+         (dag (shared-schema (th/nullable-field "root" (m/TStruct) (cons wide (leaves 1999 nil))) 5))
+         (kv (cons (cons (th/rep "k" 1048576) "") (kv-list 50000 nil)))
          (strs (shared-schema (m/make-field "m" t (m/TInt 8 t) nil (vec) kv) 6)))
     (and (r/ok-p (a/stream-schema-only (stream (list (deep 63 leaf)) nil)))
          (err-has? (stream (list (deep 64 leaf)) nil) "depth limit")
@@ -254,21 +228,21 @@
 
 ;; A schema frame from raw Field tables and an endianness.
 (def- raw-schema ((fields (list fb/Fb)) (endian i64)) -> str
-  (cat (frame (msg 1 (fb/table-obj (list (fb/i16-slot 0 endian) (fb/ref-slot 1 (fb/refs-obj fields)))) 0) "") (eos)))
+  (cat (th/frame-body (msg 1 (fb/table-obj (list (fb/i16-slot 0 endian) (fb/ref-slot 1 (fb/refs-obj fields)))) 0) "") (th/arrow-eos)))
 
 ;; Framing, version, endianness and type shape violations fail cleanly.
 (def- framing? () -> bool
   (let ((good (stream (i64-fields) (list (rb-frame 1 (list (cons 1 0)) (list (cons 0 0) (cons 0 8)) -1 (bytes-u64 7))))))
     (and (ok? good) (err-has? (sub good 0 3) "") (err-has? (cat (bytes-u32 4294967295) (bytes-u32 2147483648)) "invalid metadata length")
-         (err-has? (cat (frame (msg 4 (fb/table-obj nil) 0) "") (eos)) "unsupported message type")
-         (err-has? (cat (frame (msg-v 1 (m/schema-fb (m/make-schema (vec) nil)) 0 2) "") (eos)) "unsupported metadata version")
+         (err-has? (cat (th/frame-body (msg 4 (fb/table-obj nil) 0) "") (th/arrow-eos)) "unsupported message type")
+         (err-has? (cat (th/frame-body (msg-v 1 (m/schema-fb (m/make-schema (vec) nil)) 0 2) "") (th/arrow-eos)) "unsupported metadata version")
          (err-has? (raw-schema (list (raw-field 2 nil)) 1) "big-endian")
          (err-has? (raw-schema (list (raw-field 14 nil)) 0) "unsupported type")
          (err-has? (raw-schema (list (raw-field 17 (list (raw-field 6 nil)))) 0) "invalid children")
          (err-has? (raw-schema (list (raw-field 12 (list (raw-field 6 nil) (raw-field 6 nil)))) 0) "invalid children")
          (err-has? (raw-schema (list (raw-field 6 (list (raw-field 6 nil)))) 0) "invalid children")
-         (err-has? (cat (schema-frame (i64-fields)) (schema-frame (i64-fields)) (eos)) "unexpected schema message")
-         (err-has? (cat (rb-frame 1 (list (cons 1 0)) (list (cons 0 0) (cons 0 8)) -1 (bytes-u64 7)) (eos)) "does not start with a schema"))))
+         (err-has? (cat (schema-frame (i64-fields)) (schema-frame (i64-fields)) (th/arrow-eos)) "unexpected schema message")
+         (err-has? (cat (rb-frame 1 (list (cons 1 0)) (list (cons 0 0) (cons 0 8)) -1 (bytes-u64 7)) (th/arrow-eos)) "does not start with a schema"))))
 
 ;; Replaces the 4 bytes at p.
 (def- patch32 ((s str) (p i64) (x int)) -> str (cat (sub s 0 p) (bytes-u32 x) (sub s (fx+ p 4) (len s))))
@@ -293,9 +267,9 @@
 
 ;; Output past the 64 MiB string limit is refused by the single-string writer; the parts writer emits it.
 (def- writer-cap? () -> bool
-  (let* ((big (rep "x" 41943040)) (offs (cat (bytes-u32 0) (bytes-u32 (len big))))
+  (let* ((big (th/rep "x" 41943040)) (offs (cat (bytes-u32 0) (bytes-u32 (len big))))
          (col (m/make-array (m/TBinary) 1 0 (m/empty-buf) (m/make-buf offs 0 8) (m/make-buf big 0 (len big)) (vec) nil))
-         (sc (w/schema (list (fld "a" (m/TBinary) nil) (fld "b" (m/TBinary) nil)) nil)) (bs (list (w/batch 1 (list col col))))
+         (sc (w/schema (list (th/nullable-field "a" (m/TBinary) nil) (th/nullable-field "b" (m/TBinary) nil)) nil)) (bs (list (w/batch 1 (list col col))))
          (o (w/make-options -1 8 nil 1073741824)))
     (and (match (w/write-stream sc bs o) ((r/Err e) (fx>= (string-find e "size limit" 0) 0)) (_ nil))
          (match (w/write-file sc bs (w/default-options)) ((r/Err e) (fx>= (string-find e "size limit" 0) 0)) (_ nil))

@@ -1,0 +1,1600 @@
+;;; lib/os/init.aln -- Declarative os.init service supervisor core (Section 9)
+;;;
+;;; Pure (--caps none) supervisor over a decoded InitPlan running on every profile from T0 through T3-HW.
+;;; Imports ONLY result, os.sys and os.boot_access (zero crypto, zero os.net*, zero os.fs_*,
+;;; zero os.keystore*, zero os.boot_codec, zero os.boot_ctl). Implements Kahn deterministic start order, reverse
+;;; wave-by-wave stop order with per-service deadlines and kill-pending tracking, transitive critical health set,
+;;; Roots 8 & 16..20 lifecycle transitions, instance/generation event filtering, dependency readiness-version
+;;; propagation, single-owner quarantine with generation-conditional RELEASE/RESTART claims, runtime AOSV1
+;;; measurement log, and Section 9.7 least-privilege capability descriptors.
+
+(module os.init
+  (import result :as res)
+  (import os.sys :as sys)
+  (import os.boot_access :as ba)
+  (import os.boot_sm :as sm)
+  (export
+    ;; Lifecycle constants
+    INIT-ST-STOPPED INIT-ST-STARTING INIT-ST-READY INIT-ST-BACKOFF INIT-ST-QUARANTINED INIT-ST-FAILED INIT-ST-STOPPING
+    INIT-EV-START INIT-EV-READY INIT-EV-EXIT INIT-EV-TIMER INIT-EV-STOP INIT-EV-RELEASE INIT-EV-KFAILED
+    EXIT-CLEAN EXIT-CRASH EXIT-READY-TIMEOUT EXIT-WATCHDOG EXIT-POLICY-KILL
+    ACT-RESTART ACT-STOP ACT-QUARANTINE ACT-FAIL-SYSTEM
+    KF-BUDGET KF-SUPERVISOR KF-VERIFY KF-HYDRATION
+    CONF-RELEASE CONF-RESTART
+    MEAS-APP-LAUNCH MEAS-TRUST-EVENT MEAS-BCB-RESET MEAS-FRESHNESS-REJECT
+    ;; Data structures
+    InitSvc make-initsvc initsvc-dom-id initsvc-name initsvc-app-id initsvc-policy initsvc-crit initsvc-isolation
+    initsvc-max-restarts initsvc-window-ms initsvc-backoff-base-ms initsvc-backoff-max-ms initsvc-ready-deadline-ms
+    initsvc-watchdog-ms initsvc-sinks-cap initsvc-max-frames initsvc-max-caps initsvc-requires
+    InitPlan make-initplan initplan-svcs initplan-trial-settle-ms initplan-trial-deadline-ms initplan-has-ab
+    initplan-has-store initplan-has-tpm initplan-has-net initplan-update-grant-id
+    SvcRt make-svcrt svcrt-dom-id svcrt-state svcrt-inst-id svcrt-gen svcrt-ready-ver svcrt-ready-at-ms
+    svcrt-start-ms svcrt-last-hb-ms svcrt-backoff-until-ms svcrt-win-count svcrt-win-start-ms svcrt-total-restarts
+    svcrt-action-claimed svcrt-pending-conf-id svcrt-pending-kind svcrt-q-inst svcrt-q-gen svcrt-stop-deadline-ms
+    svcrt-kill-pending svcrt-start-eligible svcrt-unprepared-resv
+    InitNotice make-initnotice initnotice-kind initnotice-dom-id initnotice-target-dom initnotice-inst-id
+    initnotice-gen initnotice-detail
+    ConfirmReq make-confirmreq confirmreq-conf-id confirmreq-boot-index confirmreq-dom-id confirmreq-inst-id
+    confirmreq-gen confirmreq-kind confirmreq-digest
+    MeasRec make-measrec measrec-kind measrec-index measrec-digest measrec-chain
+    MeasLog make-measlog measlog-boot-meas measlog-cur-meas measlog-next-idx measlog-overflow measlog-events
+    InitSelfCaps make-initselfcaps initselfcaps-lifecycle initselfcaps-fs-staging-root initselfcaps-fs-system-ro
+    initselfcaps-commit-req initselfcaps-ks-counter initselfcaps-net-update-gid initselfcaps-net-admin
+    initselfcaps-user-space-caps initselfcaps-slot-write-caps initselfcaps-ks-reset-cap initselfcaps-hw-secrets
+    InitSup make-initsup initsup-plan initsup-boot-index initsup-boot-nonce initsup-choice initsup-aosu1
+    initsup-handoff-ms initsup-c3-state initsup-reset-ran initsup-reset-digest initsup-trial initsup-rts
+    initsup-start-order initsup-health-set initsup-ready-since initsup-exits-since initsup-meas initsup-stopping
+    initsup-failed-system initsup-notices initsup-next-conf-id
+    ;; Graph, measurement, lifecycle & health operations
+    init-topo-order init-stop-order init-health-set init-health-set-digest init-health-gen-digest
+    init-meas-new init-meas-extend init-sup-new init-rt-of init-svc-of
+    init-next-startable init-next-startable-at init-mark-starting init-on-ready init-on-heartbeat init-check-timeouts
+    init-on-exit init-on-clean-stop init-on-kfailed init-timer-due-p init-on-timer-start init-on-trap-limit
+    init-issue-confirm init-confirm-digest init-claim-release init-claim-restart init-mark-claim-prepared init-action-abort-quarantine
+    init-begin-stop init-begin-stop-per-svc init-cancel-reserved-stop init-step-stop-deadlines init-all-stopped-p
+    init-health-ok-p init-self-caps init-self-caps-least-priv-p init-extend-meas)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Closed encodings & structs
+  ;; ---------------------------------------------------------------------------
+
+  ;; Service lifecycle states (Section 3.1 / Root 16).
+  (def INIT-ST-STOPPED () -> i64 0)
+  ;; Service is spawning and awaiting domain_ready.
+  (def INIT-ST-STARTING () -> i64 1)
+  ;; Service reported valid READY for its current generation and ready-ver.
+  (def INIT-ST-READY () -> i64 2)
+  ;; Service is waiting for its exponential backoff timer.
+  (def INIT-ST-BACKOFF () -> i64 3)
+  ;; Service is quarantined (single-owner os.init state, releasable only via EV-RELEASE).
+  (def INIT-ST-QUARANTINED () -> i64 4)
+  ;; Terminal failed state (restart budget exhausted).
+  (def INIT-ST-FAILED () -> i64 5)
+  ;; Service is undergoing an orderly stop.
+  (def INIT-ST-STOPPING () -> i64 6)
+
+  ;; Root 16 event codes.
+  (def INIT-EV-START () -> i64 1)
+  ;; Readiness event.
+  (def INIT-EV-READY () -> i64 2)
+  ;; Exit event.
+  (def INIT-EV-EXIT () -> i64 3)
+  ;; Backoff timer expiry event.
+  (def INIT-EV-TIMER () -> i64 4)
+  ;; Clean stop request event.
+  (def INIT-EV-STOP () -> i64 5)
+  ;; Quarantine release event.
+  (def INIT-EV-RELEASE () -> i64 6)
+  ;; Kernel-forced failure event.
+  (def INIT-EV-KFAILED () -> i64 7)
+
+  ;; Root 17 exit kinds.
+  (def EXIT-CLEAN () -> i64 0)
+  ;; Process crashed or faulted.
+  (def EXIT-CRASH () -> i64 1)
+  ;; Failed to signal READY within ready_deadline_ms.
+  (def EXIT-READY-TIMEOUT () -> i64 2)
+  ;; Missed heartbeat when watchdog_ms > 0.
+  (def EXIT-WATCHDOG () -> i64 3)
+  ;; Policy violation or claimed action verify/hydration failure.
+  (def EXIT-POLICY-KILL () -> i64 4)
+
+  ;; Root 17 actions.
+  (def ACT-RESTART () -> i64 0)
+  ;; Remain stopped.
+  (def ACT-STOP () -> i64 1)
+  ;; Move to single-owner quarantine.
+  (def ACT-QUARANTINE () -> i64 2)
+  ;; Critical failure during trial: orderly system reboot.
+  (def ACT-FAIL-SYSTEM () -> i64 3)
+
+  ;; EV-KFAILED causes (Sections 9.3, 9.4, 9.5).
+  (def KF-BUDGET () -> i64 1)
+  ;; Produced by os.init's own quarantine domain_fail (dropped for QUARANTINED services).
+  (def KF-SUPERVISOR () -> i64 2)
+  ;; Claimed release/restart verification failure.
+  (def KF-VERIFY () -> i64 3)
+  ;; Claimed release/restart hydration failure.
+  (def KF-HYDRATION () -> i64 4)
+
+  ;; Confirmation request kinds (Section 9.5).
+  (def CONF-RELEASE () -> i64 1)
+  ;; Manual clean restart of a live non-quarantined service.
+  (def CONF-RESTART () -> i64 2)
+
+  ;; Runtime AOSV1 measurement event kinds (Section 6.3).
+  (def MEAS-APP-LAUNCH () -> i64 16)
+  ;; Trust anchor rotation commit event (c3_state = 1).
+  (def MEAS-TRUST-EVENT () -> i64 19)
+  ;; Boot control reset event carried in BootHandoff.
+  (def MEAS-BCB-RESET () -> i64 20)
+  ;; Freshness rejection runtime event.
+  (def MEAS-FRESHNESS-REJECT () -> i64 21)
+
+  ;; Decoded service descriptor (no os.boot_codec dependency so T0 can construct statically).
+  (struct InitSvc
+    (dom-id i64) (name str) (app-id str) (policy i64) (crit i64) (isolation i64)
+    (max-restarts i64) (window-ms i64) (backoff-base-ms i64) (backoff-max-ms i64)
+    (ready-deadline-ms i64) (watchdog-ms i64) (sinks-cap i64) (max-frames i64)
+    (max-caps i64) (requires (list i64)))
+
+  ;; Decoded profile-bound init plan.
+  (struct InitPlan
+    (svcs (list InitSvc)) (trial-settle-ms i64) (trial-deadline-ms i64)
+    (has-ab bool) (has-store bool) (has-tpm bool) (has-net bool) (update-grant-id i64))
+
+  ;; Per-service runtime state maintained under InitTableLock (unprepared-resv=t ONLY while ClaimResv is unmaterialized).
+  (struct SvcRt
+    (dom-id i64) (state i64) (inst-id i64) (gen i64) (ready-ver i64) (ready-at-ms i64)
+    (start-ms i64) (last-hb-ms i64) (backoff-until-ms i64) (win-count i64) (win-start-ms i64)
+    (total-restarts i64) (action-claimed bool) (pending-conf-id i64) (pending-kind i64)
+    (q-inst i64) (q-gen i64) (stop-deadline-ms i64) (kill-pending bool) (start-eligible bool) (unprepared-resv bool))
+
+  ;; Typed queued lifecycle notice emitted by os.init.
+  (struct InitNotice
+    (kind str) (dom-id i64) (target-dom i64) (inst-id i64) (gen i64) (detail str))
+
+  ;; Confirmation request issued by os.init for RELEASE or RESTART (Section 9.5).
+  (struct ConfirmReq
+    (conf-id i64) (boot-index i64) (dom-id i64) (inst-id i64) (gen i64) (kind i64) (digest str))
+
+  ;; One recorded runtime AOSV1 event.
+  (struct MeasRec (kind i64) (index i64) (digest str) (chain str))
+
+  ;; Runtime AOSV1 measurement chain (starts at boot_meas, own u32 index from 0).
+  (struct MeasLog (boot-meas str) (cur-meas str) (next-idx i64) (overflow bool) (events (list MeasRec)))
+
+  ;; Section 9.7 least-privilege capability inventory for os.init (dom=2).
+  (struct InitSelfCaps
+    (lifecycle bool) (fs-staging-root bool) (fs-system-ro bool) (commit-req bool)
+    (ks-counter bool) (net-update-gid i64) (net-admin bool)
+    (user-space-caps bool) (slot-write-caps bool) (ks-reset-cap bool) (hw-secrets bool))
+
+  ;; Full pure supervisor state.
+  (struct InitSup
+    (plan InitPlan) (boot-index i64) (boot-nonce str) (choice i64) (aosu1 str)
+    (handoff-ms i64) (c3-state i64) (reset-ran i64) (reset-digest str) (trial i64)
+    (rts (list SvcRt)) (start-order (list i64)) (health-set (list i64))
+    (ready-since i64) (exits-since i64) (meas MeasLog) (stopping bool)
+    (stop-dl-map (map i64 i64)) (stop-default-dl i64) (stop-now-ms i64)
+    (failed-system bool) (notices (list InitNotice)) (next-conf-id i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Byte encoding & list helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Encode u8 as a 1-byte string.
+  (def- u8-s ((v i64)) -> str (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) (fxand v 255))))
+
+  ;; Encode u32 little-endian.
+  (def- u32-le ((v i64)) -> str
+    (let* ((sb (strbuf-new 4))
+           (sb (strbuf-push-byte! sb (fxand v 255)))
+           (sb (strbuf-push-byte! sb (fxand (fxshr v 8) 255)))
+           (sb (strbuf-push-byte! sb (fxand (fxshr v 16) 255)))
+           (sb (strbuf-push-byte! sb (fxand (fxshr v 24) 255))))
+      (strbuf-to-str sb)))
+
+  ;; Push non-negative 52-bit integer as 8 little-endian bytes directly into sb (zero intermediate strings).
+  (def- push-u64-le ((sb !strbuf) (v i64)) -> !strbuf
+    (let* (((sb !strbuf) (strbuf-push-byte! sb (fxand v 255)))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 8) 255)))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 16) 255)))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 24) 255)))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 32) 255)))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 40) 255)))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 48) 255))))
+      (strbuf-push-byte! sb (fxand (fxshr v 56) 255))))
+
+  ;; True when x is a positive 52-bit ID/timestamp in [1, 2^52 - 1] (local inline mirror of ba/os-ba-valid-id-p).
+  (def- valid-id-p ((x i64)) -> bool (and (fx>= x 1) (fx<= x 4503599627370495)))
+
+  ;; True when d is in ds.
+  (def- mem-i ((d i64) (ds (list i64))) -> bool
+    (and (not (null ds)) (or (fx= d (car ds)) (mem-i d (cdr ds)))))
+
+  ;; Reverse-prepend i64 list rev onto tail in O(1) stack.
+  (def- rev-app-i64 ((rev (list i64)) (tail (list i64))) -> (list i64)
+    (if (null rev) tail (rev-app-i64 (cdr rev) (cons (car rev) tail))))
+
+  ;; Merge two ascending i64 lists in O(1) stack.
+  (def- merge-i64s ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
+    (cond ((null a) (rev-app-i64 acc b))
+          ((null b) (rev-app-i64 acc a))
+          ((fx<= (car a) (car b)) (merge-i64s (cdr a) b (cons (car a) acc)))
+          (t (merge-i64s a (cdr b) (cons (car b) acc)))))
+
+  ;; Pairwise-merge one bottom-up pass of sorted i64 runs in O(1) stack.
+  (def- merge-i64-runs ((runs (list (list i64))) (acc (list (list i64)))) -> (list (list i64))
+    (cond ((null runs) acc)
+          ((null (cdr runs)) (cons (car runs) acc))
+          (t (merge-i64-runs (cdr (cdr runs)) (cons (merge-i64s (car runs) (car (cdr runs)) nil) acc)))))
+
+  ;; Bottom-up iterative merge sort over singleton i64 runs in O(N log N) time and O(1) stack.
+  (def- sort-i64-runs ((runs (list (list i64)))) -> (list i64)
+    (cond ((null runs) nil)
+          ((null (cdr runs)) (car runs))
+          (t (sort-i64-runs (merge-i64-runs runs nil)))))
+
+  ;; Index InitSvc list by dom_id into a !map in O(V) (first-wins, matching init-svc-of).
+  (def- build-svc-map ((svcs (list InitSvc)) (m (!map i64 InitSvc))) -> (map i64 InitSvc)
+    (if (null svcs) m
+      (let* ((sv (car svcs)) (d (initsvc-dom-id sv)))
+        (build-svc-map (cdr svcs) (if (has m d) m (put m d sv))))))
+
+  ;; Index SvcRt list by dom_id into a !map in O(V) (first-wins, matching rt-find and rt-put).
+  (def- build-rt-map ((rts (list SvcRt)) (m (!map i64 SvcRt))) -> (map i64 SvcRt)
+    (if (null rts) m
+      (let* ((rt (car rts)) (d (svcrt-dom-id rt)))
+        (build-rt-map (cdr rts) (if (has m d) m (put m d rt))))))
+
+  ;; Rebuild SvcRt list in original order from updated map rm in O(V).
+  (def- rebuild-rts ((rts (list SvcRt)) (rm (map i64 SvcRt)) (acc (list SvcRt))) -> (list SvcRt)
+    (if (null rts) (reverse acc)
+      (let ((d (svcrt-dom-id (car rts))))
+        (rebuild-rts (cdr rts) rm (cons (if (has rm d) (get rm d) (car rts)) acc)))))
+
+  ;; Append reversed new notices rev-new onto existing notices ns in O(|ns| + |rev-new|) and O(1) stack.
+  (def- append-rev-notices ((ns (list InitNotice)) (rev-new (list InitNotice))) -> (list InitNotice)
+    (if (null rev-new) ns (append ns (reverse rev-new))))
+
+  ;; Find InitSvc by dom_id, or nil.
+  (def init-svc-of ((svcs (list InitSvc)) (d i64)) -> (? InitSvc)
+    (cond ((null svcs) nil) ((fx= (initsvc-dom-id (car svcs)) d) (car svcs)) (t (init-svc-of (cdr svcs) d))))
+
+  ;; Find SvcRt by dom_id, or nil.
+  (def init-rt-of ((sup InitSup) (d i64)) -> (? SvcRt)
+    (rt-find (initsup-rts sup) d))
+
+  ;; Search SvcRt list by dom_id.
+  (def- rt-find ((rts (list SvcRt)) (d i64)) -> (? SvcRt)
+    (cond ((null rts) nil) ((fx= (svcrt-dom-id (car rts)) d) (car rts)) (t (rt-find (cdr rts) d))))
+
+  ;; Reverse-prepend SvcRt list rev onto tail in O(1) stack.
+  (def- rev-app-rts ((rev (list SvcRt)) (tail (list SvcRt))) -> (list SvcRt)
+    (if (null rev) tail (rev-app-rts (cdr rev) (cons (car rev) tail))))
+
+  ;; Tail-recursive replacement of SvcRt for dom_id in rts (O(1) stack).
+  (def- rt-put-loop ((rts (list SvcRt)) (rt SvcRt) (pre (list SvcRt))) -> (list SvcRt)
+    (cond
+      ((null rts) (rev-app-rts pre (list rt)))
+      ((fx= (svcrt-dom-id (car rts)) (svcrt-dom-id rt)) (rev-app-rts pre (cons rt (cdr rts))))
+      (t (rt-put-loop (cdr rts) rt (cons (car rts) pre)))))
+
+  ;; Replace SvcRt for dom_id d in rts.
+  (def- rt-put ((rts (list SvcRt)) (rt SvcRt)) -> (list SvcRt)
+    (rt-put-loop rts rt nil))
+
+  ;; Update InitSup with new rts, ready-since, exits-since, meas, stopping, failed-system, notices, next-conf-id.
+  (def- sup-with ((sup InitSup) (rts (list SvcRt)) (rs i64) (es i64) (ms MeasLog) (stp bool) (fs bool)
+                  (ns (list InitNotice)) (nc i64)) -> InitSup
+    (make-initsup (initsup-plan sup) (initsup-boot-index sup) (initsup-boot-nonce sup) (initsup-choice sup)
+                  (initsup-aosu1 sup) (initsup-handoff-ms sup) (initsup-c3-state sup) (initsup-reset-ran sup)
+                  (initsup-reset-digest sup) (initsup-trial sup) rts (initsup-start-order sup)
+                  (initsup-health-set sup) rs es ms stp (initsup-stop-dl-map sup) (initsup-stop-default-dl sup)
+                  (initsup-stop-now-ms sup) fs ns nc))
+
+  ;; Append one notice to InitSup.
+  (def- add-notice ((sup InitSup) (n InitNotice)) -> InitSup
+    (sup-with sup (initsup-rts sup) (initsup-ready-since sup) (initsup-exits-since sup) (initsup-meas sup)
+              (initsup-stopping sup) (initsup-failed-system sup) (append (initsup-notices sup) (list n))
+              (initsup-next-conf-id sup)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Kahn deterministic topological sort & critical health set
+  ;; ---------------------------------------------------------------------------
+  ;; Single contiguous !i32-vec layout (1-based edge IDs & 1-based LUT entries => zero -1 init!):
+  ;;   [0 .. n-1]              : doms  (strictly ascending dom_id, when 0 <= lo <= hi <= 67108863 (26-bit) & span <= 4096)
+  ;;   [n .. 2n-1]             : indeg (remaining unmet requires count)
+  ;;   [2n .. 3n-1]            : head  (1-based CSR head edge index; 0 = none)
+  ;;   [3n .. 4n-1]            : heap  (binary min-heap of ready service indices)
+  ;;   [4n .. 5n-1]            : out   (scheduled dom_ids in final order)
+  ;;   [5n .. 5n+2*ecap-1]     : edges (interleaved: edges[2*e]=dst, edges[2*e+1]=next 1-based edge)
+  ;;   [5n+2*ecap .. +span-1]  : lut   (optional 1-based O(1) dom_id - min_dom -> idx+1; 0 = absent)
+
+  ;; Fast inline list length for requires lists (avoids generic rt_b_len runtime call).
+  (def- reqs-len ((xs (list i64)) (acc i64)) -> i64
+    (if (null xs) acc (reqs-len (cdr xs) (fx+ acc 1))))
+
+  ;; Single-pass scan returning (vec n total-edges asc-flag min-dom max-dom) in O(V).
+  (def- scan-svcs ((svcs (list InitSvc)) (n i64) (edges i64) (asc i64) (prev i64) (lo i64)) -> (vec i64)
+    (if (null svcs) (vec n edges asc lo prev)
+      (let* ((sv (car svcs))
+             (d (initsvc-dom-id sv))
+             (rs (initsvc-requires sv))
+             (rc (cond ((null rs) 0) ((null (cdr rs)) 1) ((null (cdr (cdr rs))) 2) (t (reqs-len rs 0))))
+             (nasc (if (and (fx= asc 1) (or (fx= n 0) (fx> d prev))) 1 0))
+             (nlo (if (or (fx= n 0) (fx< d lo)) d lo))
+             (nhi (if (or (fx= n 0) (fx> d prev)) d prev)))
+        (scan-svcs (cdr svcs) (fx+ n 1) (fx+ edges rc) nasc (if (fx= nasc 1) d nhi) nlo))))
+
+  ;; True when svcs is strictly ascending by dom_id (used only after merge sort on unsorted input).
+  (def- svcs-strict-asc-p ((svcs (list InitSvc)) (prev i64) (has-prev bool)) -> bool
+    (if (null svcs) t
+      (let ((d (initsvc-dom-id (car svcs))))
+        (if (and has-prev (fx<= d prev)) nil (svcs-strict-asc-p (cdr svcs) d t)))))
+
+  ;; Split list xs into two halves for O(V log V) merge sort.
+  (def- split-svcs ((xs (list InitSvc)) (a (list InitSvc)) (b (list InitSvc))) -> (pair (list InitSvc) (list InitSvc))
+    (if (null xs) (cons a b) (split-svcs (cdr xs) b (cons (car xs) a))))
+
+  ;; Merge two ascending dom_id lists into a reversed accumulator, then reverse.
+  (def- merge-svcs ((a (list InitSvc)) (b (list InitSvc)) (acc (list InitSvc))) -> (list InitSvc)
+    (cond
+      ((null a) (rev-app acc b))
+      ((null b) (rev-app acc a))
+      ((fx<= (initsvc-dom-id (car a)) (initsvc-dom-id (car b)))
+       (merge-svcs (cdr a) b (cons (car a) acc)))
+      (t (merge-svcs a (cdr b) (cons (car b) acc)))))
+
+  ;; Reverse-append rev-prefix onto tail in O(|rev-prefix|) tail recursion.
+  (def- rev-app ((rev (list InitSvc)) (tail (list InitSvc))) -> (list InitSvc)
+    (if (null rev) tail (rev-app (cdr rev) (cons (car rev) tail))))
+
+  ;; O(V log V) merge sort of svcs ascending by dom_id.
+  (def- msort-svcs ((xs (list InitSvc))) -> (list InitSvc)
+    (if (or (null xs) (null (cdr xs))) xs
+      (let ((sp (split-svcs xs nil nil)))
+        (merge-svcs (msort-svcs (car sp)) (msort-svcs (cdr sp)) nil))))
+
+  ;; Fill doms[0..n-1] and 1-based O(1) lut[d-min_d]=i+1 in ONE zero-call pass (5 params).
+  (def- init-dense32 ((svcs (list InitSvc)) (i i64) (lut-b i64) (min-d i64) (buf !i32-vec)) -> !i32-vec
+    (if (null svcs) buf
+      (let* ((d (initsvc-dom-id (car svcs)))
+             ((buf !i32-vec) (i32-vec-set buf i d))
+             ((buf !i32-vec) (i32-vec-set buf (fx+ lut-b (fx- d min-d)) (fx+ i 1))))
+        (init-dense32 (cdr svcs) (fx+ i 1) lut-b min-d buf))))
+
+  ;; Fill 64-bit doms array for rare dom_ids outside [0..67108863] or span > 4096.
+  (def- fill-doms64 ((svcs (list InitSvc)) (i i64) (doms !i64-vec)) -> !i64-vec
+    (if (null svcs) doms (fill-doms64 (cdr svcs) (fx+ i 1) (i64-vec-set doms i (initsvc-dom-id (car svcs))))))
+
+  ;; Binary search doms64[lo .. hi] for req (4 params; sparse/64-bit fallback).
+  (def- bsearch-dom64 ((doms i64-vec) (req i64) (lo i64) (hi i64)) -> i64
+    (if (fx> lo hi) -1
+      (let* ((mid (fxshr (fx+ lo hi) 1)) (v (i64-vec-ref doms mid)))
+        (cond
+          ((fx= v req) mid)
+          ((fx< v req) (bsearch-dom64 doms req (fx+ mid 1) hi))
+          (t (bsearch-dom64 doms req lo (fx- mid 1)))))))
+
+  ;; Sift val up from pos inside heap segment [hb .. hb+sz-1] (self-recursive, 4 params).
+  (def- heap-sift-up32 ((buf !i32-vec) (hb i64) (pos i64) (val i64)) -> !i32-vec
+    (if (fx<= pos 0) (i32-vec-set buf hb val)
+      (let* ((par (fxshr (fx- pos 1) 1)) (pv (i32-vec-ref buf (fx+ hb par))))
+        (if (fx<= pv val)
+            (i32-vec-set buf (fx+ hb pos) val)
+          (heap-sift-up32 (i32-vec-set buf (fx+ hb pos) pv) hb par val)))))
+
+  ;; Sift val down from pos inside heap segment [hb .. hb+sz-1] (self-recursive, 5 params).
+  (def- heap-sift-down32 ((buf !i32-vec) (hb i64) (sz i64) (pos i64) (val i64)) -> !i32-vec
+    (let ((l (fx+ (fxshl pos 1) 1)))
+      (if (fx>= l sz) (i32-vec-set buf (fx+ hb pos) val)
+        (let* ((r (fx+ l 1))
+               (lv (i32-vec-ref buf (fx+ hb l)))
+               (best (if (and (fx< r sz) (fx< (i32-vec-ref buf (fx+ hb r)) lv)) r l))
+               (bv (i32-vec-ref buf (fx+ hb best))))
+          (if (fx<= val bv)
+              (i32-vec-set buf (fx+ hb pos) val)
+            (heap-sift-down32 (i32-vec-set buf (fx+ hb pos) bv) hb sz best val))))))
+
+  ;; Convert 32-bit out[base .. base+i] into (list i64) in forward order with 0 reverse allocations (4 params).
+  (def- out32-to-list ((buf !i32-vec) (base i64) (i i64) (acc (list i64))) -> (list i64)
+    (if (fx< i 0) acc
+      (let ((v (i32-vec-ref buf (fx+ base i)))) (out32-to-list buf base (fx- i 1) (cons v acc)))))
+
+  ;; Convert idx-out[base .. base+i] mapped through 64-bit doms into (list i64) (5 params).
+  (def- out64-to-list ((buf !i32-vec) (doms i64-vec) (base i64) (i i64) (acc (list i64))) -> (list i64)
+    (if (fx< i 0) acc
+      (let ((u (i32-vec-ref buf (fx+ base i)))) (out64-to-list buf doms base (fx- i 1) (cons (i64-vec-ref doms u) acc)))))
+
+  ;; Single fused self-recursive Kahn execution loop with interleaved edges[2*e]=(dst,next1) and 1-based edge IDs
+  ;; (zero header loads, zero per-vertex relax calls, inline fast path for small ready frontiers <= 2; 6 params).
+  (def- kahn-exec32 ((buf !i32-vec) (n i64) (hsz i64) (out-i i64) (e1 i64) (etob i64)) -> (res/Result (list i64) str)
+    (cond
+      ((fx> e1 0)
+       (let* ((ep (fx+ etob (fxshl (fx- e1 1) 1)))
+              (v (i32-vec-ref buf ep))
+              (nx (i32-vec-ref buf (fx+ ep 1)))
+              (ind-slot (fx+ n v))
+              (d (fx- (i32-vec-ref buf ind-slot) 1))
+              ((buf !i32-vec) (i32-vec-set buf ind-slot d)))
+         (if (fx= d 0)
+             (let* ((hb (fx* 3 n))
+                    ((buf !i32-vec)
+                     (cond
+                       ((fx= hsz 0) (i32-vec-set buf hb v))
+                       ((fx= hsz 1)
+                        (let ((p0 (i32-vec-ref buf hb)))
+                          (if (fx<= p0 v) (i32-vec-set buf (fx+ hb 1) v)
+                            (i32-vec-set (i32-vec-set buf hb v) (fx+ hb 1) p0))))
+                       (t (heap-sift-up32 buf hb hsz v)))))
+               (kahn-exec32 buf n (fx+ hsz 1) out-i nx etob))
+           (kahn-exec32 buf n hsz out-i nx etob))))
+      ((fx>= out-i n) (res/Ok (out32-to-list buf (fxshl n 2) (fx- n 1) nil)))
+      ((fx<= hsz 0) (res/Err (sys/os-err "ERR_ARG" "AOSI1 dependency graph has a cycle or missing requirement")))
+      (t (let* ((hb (fx* 3 n))
+                (u (i32-vec-ref buf hb))
+                (udeg (i32-vec-ref buf (fx+ n u)))
+                (rem (fx- n out-i))
+                (sz1 (fx- hsz 1))
+                (dom-u (i32-vec-ref buf u))
+                (e0 (i32-vec-ref buf (fx+ (fxshl n 1) u)))
+                (last-v (if (fx> sz1 0) (i32-vec-ref buf (fx+ hb sz1)) 0))
+                ((buf !i32-vec) (i32-vec-set buf (fx+ (fxshl n 2) out-i) dom-u))
+                ((buf !i32-vec)
+                 (cond
+                   ((fx<= sz1 0) buf)
+                   ((fx= sz1 1) (i32-vec-set buf hb last-v))
+                   ((fx= sz1 2)
+                    (let ((c1 (i32-vec-ref buf (fx+ hb 1))))
+                      (if (fx<= last-v c1) (i32-vec-set buf hb last-v)
+                        (i32-vec-set (i32-vec-set buf hb c1) (fx+ hb 1) last-v))))
+                   (t (heap-sift-down32 buf hb sz1 0 last-v)))))
+           (if (not (fx= (sm/sm-init-kahn-step-ok rem udeg) 1))
+               (res/Err (sys/os-err "ERR_ARG" "AOSI1 dependency graph has a cycle or missing requirement"))
+             (kahn-exec32 buf n sz1 (fx- n (sm/sm-init-kahn-next-rem rem udeg)) e0 etob))))))
+
+  ;; Single fused self-recursive dense CSR builder: populates interleaved edges, writes indeg ONCE per service,
+  ;; and seeds deg=0 services directly into heap[3n..] (0 mutual recursion, 0 calls, 0 redundant header loads; 6 params).
+  ;; ndst packs: n[16..31]    | dst[0..15]      (max 32 bits).
+  ;; meta packs: lut-b[39..55]| span[26..38]    | min-d[0..25] (fits <= 2^56, zero bigint!).
+  ;; st   packs: deg[38..58]  | hsz[21..37]     | ecnt[0..20]  (fits <= 2^59, zero spill branch!).
+  (def- kahn-build-dense ((buf !i32-vec) (ndst i64) (meta i64) (reqs (list i64)) (rest (list InitSvc)) (st i64))
+    -> (res/Result (list i64) str)
+    (let* ((n (fxshr ndst 16))
+           (dst (fxand ndst 65535))
+           (ecnt (fxand st 2097151))
+           (hsz (fxand (fxshr st 21) 131071))
+           (deg (fxshr st 38)))
+      (if (null reqs)
+          (let* (((buf !i32-vec) (if (fx= deg 0)
+                                     (i32-vec-set buf (fx+ (fx* 3 n) hsz) dst)
+                                   (i32-vec-set buf (fx+ n dst) deg)))
+                 (nhsz (if (fx= deg 0) (fx+ hsz 1) hsz)))
+            (if (null rest)
+                (kahn-exec32 buf n nhsz 0 0 (fx* 5 n))
+              (kahn-build-dense buf (fx+ ndst 1) meta (initsvc-requires (car rest)) (cdr rest)
+                                (fxor (fxshl nhsz 21) ecnt))))
+        (let* ((min-d (fxand meta 67108863))
+               (span (fxand (fxshr meta 26) 8191))
+               (lut-b (fxshr meta 39))
+               (req (car reqs))
+               (r1 (if (and (fx>= req min-d) (fx< (fx- req min-d) span))
+                       (i32-vec-ref buf (fx+ lut-b (fx- req min-d)))
+                     0)))
+          (if (fx<= r1 0)
+              (res/Err (sys/os-err "ERR_ARG" "AOSI1 dependency graph has a cycle or missing requirement"))
+            (let* ((hslot (fx+ (fxshl n 1) (fx- r1 1)))
+                   (prev1 (i32-vec-ref buf hslot))
+                   (ep (fx+ (fx* 5 n) (fxshl ecnt 1)))
+                   ((buf !i32-vec) (i32-vec-set buf ep dst))
+                   ((buf !i32-vec) (i32-vec-set buf (fx+ ep 1) prev1))
+                   ((buf !i32-vec) (i32-vec-set buf hslot (fx+ ecnt 1))))
+              (kahn-build-dense buf ndst meta (cdr reqs) rest
+                                (fxor (fxshl (fx+ deg 1) 38) (fxor (fxshl hsz 21) (fx+ ecnt 1))))))))))
+
+  ;; Sparse/64-bit Kahn execution loop (interleaved edges, 1-based edge IDs; 6 params).
+  (def- kahn-exec-idx ((buf !i32-vec) (n i64) (hsz i64) (out-i i64) (e1 i64) (doms i64-vec)) -> (res/Result (list i64) str)
+    (let ((etob (fx* 5 n)))
+      (cond
+        ((fx> e1 0)
+         (let* ((ep (fx+ etob (fxshl (fx- e1 1) 1)))
+                (v (i32-vec-ref buf ep))
+                (nx (i32-vec-ref buf (fx+ ep 1)))
+                (ind-slot (fx+ n v))
+                (d (fx- (i32-vec-ref buf ind-slot) 1))
+                ((buf !i32-vec) (i32-vec-set buf ind-slot d)))
+           (if (fx= d 0)
+               (kahn-exec-idx (heap-sift-up32 buf (fx* 3 n) hsz v) n (fx+ hsz 1) out-i nx doms)
+             (kahn-exec-idx buf n hsz out-i nx doms))))
+        ((fx>= out-i n) (res/Ok (out64-to-list buf doms (fxshl n 2) (fx- n 1) nil)))
+        ((fx<= hsz 0) (res/Err (sys/os-err "ERR_ARG" "AOSI1 dependency graph has a cycle or missing requirement")))
+        (t (let* ((hb (fx* 3 n))
+                  (u (i32-vec-ref buf hb))
+                  (udeg (i32-vec-ref buf (fx+ n u)))
+                  (rem (fx- n out-i))
+                  (sz1 (fx- hsz 1))
+                  (e0 (i32-vec-ref buf (fx+ (fxshl n 1) u)))
+                  (last-v (if (fx> sz1 0) (i32-vec-ref buf (fx+ hb sz1)) 0))
+                  ((buf !i32-vec) (i32-vec-set buf (fx+ (fxshl n 2) out-i) u))
+                  ((buf !i32-vec) (if (fx> sz1 0) (heap-sift-down32 buf hb sz1 0 last-v) buf)))
+             (if (not (fx= (sm/sm-init-kahn-step-ok rem udeg) 1))
+                 (res/Err (sys/os-err "ERR_ARG" "AOSI1 dependency graph has a cycle or missing requirement"))
+               (kahn-exec-idx buf n sz1 (fx- n (sm/sm-init-kahn-next-rem rem udeg)) e0 doms)))))))
+
+  ;; Sparse/64-bit heap seeding loop (5 params).
+  (def- kahn-seed64 ((buf !i32-vec) (n i64) (i i64) (hsz i64) (doms i64-vec)) -> (res/Result (list i64) str)
+    (cond
+      ((fx>= i n) (kahn-exec-idx buf n hsz 0 0 doms))
+      ((fx= (i32-vec-ref buf (fx+ n i)) 0)
+       (kahn-seed64 (i32-vec-set buf (fx+ (fx* 3 n) hsz) i) n (fx+ i 1) (fx+ hsz 1) doms))
+      (t (kahn-seed64 buf n (fx+ i 1) hsz doms))))
+
+  ;; Sparse/64-bit CSR builder (6 params; stores ecnt in unused slot buf[0] since doms lives in i64-vec).
+  (def- kahn-build-csr64 ((buf !i32-vec) (doms i64-vec) (n i64) (dst i64) (reqs (list i64)) (rest (list InitSvc)))
+    -> (res/Result (list i64) str)
+    (cond
+      ((null reqs)
+       (if (null rest)
+           (kahn-seed64 buf n 0 0 doms)
+         (kahn-build-csr64 buf doms n (fx+ dst 1) (initsvc-requires (car rest)) (cdr rest))))
+      (t (let ((ridx (bsearch-dom64 doms (car reqs) 0 (fx- n 1))))
+           (if (fx< ridx 0)
+               (res/Err (sys/os-err "ERR_ARG" "AOSI1 dependency graph has a cycle or missing requirement"))
+             (let* ((ecnt (i32-vec-ref buf 0))
+                    (hslot (fx+ (fxshl n 1) ridx))
+                    (prev1 (i32-vec-ref buf hslot))
+                    (ep (fx+ (fx* 5 n) (fxshl ecnt 1)))
+                    (ind-slot (fx+ n dst))
+                    (ind-next (fx+ (i32-vec-ref buf ind-slot) 1))
+                    ((buf !i32-vec) (i32-vec-set buf ep dst))
+                    ((buf !i32-vec) (i32-vec-set buf (fx+ ep 1) prev1))
+                    ((buf !i32-vec) (i32-vec-set buf hslot (fx+ ecnt 1)))
+                    ((buf !i32-vec) (i32-vec-set buf ind-slot ind-next))
+                    ((buf !i32-vec) (i32-vec-set buf 0 (fx+ ecnt 1))))
+               (kahn-build-csr64 buf doms n dst (cdr reqs) rest)))))))
+
+  ;; Build ascending dom_id list from reversed out-array slice buf[i..end) in 5 register args (zero base+i add).
+  (def- out32-range-rev ((buf i32-vec) (lo i64) (i i64) (end i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i end) acc (out32-range-rev buf lo (fx+ i 1) end (cons (fx+ lo (i32-vec-ref buf i)) acc))))
+
+  ;; Push one ready vertex onto the 64-service overflow min-heap at buf[192..192+hsz].
+  (def- kahn-hpush-64 ((buf !i32-vec) (hsz i64) (ins i64)) -> !i32-vec
+    (cond
+      ((fx= hsz 0) (i32-vec-set buf 192 ins))
+      ((fx= hsz 1)
+       (let ((p0 (i32-vec-ref buf 192)))
+         (if (fx<= p0 ins)
+             (i32-vec-set buf 193 ins)
+           (i32-vec-set (i32-vec-set buf 192 ins) 193 p0))))
+      (t (heap-sift-up32 buf 192 hsz ins))))
+
+  ;; Restore min-heap order at buf[192..192+sz1) after popping buf[192] when sz1 > 0.
+  (def- kahn-hpop-64 ((buf !i32-vec) (sz1 i64)) -> !i32-vec
+    (cond
+      ((fx= sz1 1) (let ((v1 (i32-vec-ref buf 193))) (i32-vec-set buf 192 v1)))
+      ((fx= sz1 2)
+       (let ((lv (i32-vec-ref buf 194))
+             (c1 (i32-vec-ref buf 193)))
+         (if (fx<= lv c1)
+             (i32-vec-set buf 192 lv)
+           (i32-vec-set (i32-vec-set buf 192 c1) 193 lv))))
+      (t (let ((lv (i32-vec-ref buf (fx+ 192 sz1)))) (heap-sift-down32 buf 192 sz1 0 lv)))))
+
+  ;; Cold error builder for 64-service Kahn cycle/missing-requirement exits (keeps string concat off hot loop CFG).
+  (def- kahn-err-64 () -> (res/Result (list i64) str)
+    (res/Err (sys/os-err "ERR_ARG" "AOSI1 dependency graph has a cycle or missing requirement")))
+
+  ;; Single fused 5-arg 64-service Kahn execution loop over a 259-word (1,036 B) !i32-vec:
+  ;; [0..64) indeg, [64..128) bit-packed 4x7-bit outgoing adj (dst+1, zero edge memory loads),
+  ;; [128..192) out, [192..256) overflow min-heap (min element cached in `top`), [256] lo, [257] n, [258] rcnt.
+  (def- kahn-exec-64 ((buf !i32-vec) (top i64) (hsz i64) (rem i64) (w i64)) -> (res/Result (list i64) str)
+    (cond
+      ((fx> w 0)
+       (let* ((v (fx- (fxand w 127) 1))
+              (nw (fxshr w 7))
+              (d (fx- (i32-vec-ref buf v) 1))
+              ((buf !i32-vec) (i32-vec-set buf v d)))
+         (if (fx= d 0)
+             (if (fx< top 0)
+                 (kahn-exec-64 buf v 0 rem nw)
+               (let* ((ntop (if (fx< v top) v top))
+                      (ins (if (fx< v top) top v))
+                      ((buf !i32-vec) (kahn-hpush-64 buf hsz ins)))
+                 (kahn-exec-64 buf ntop (fx+ hsz 1) rem nw)))
+           (kahn-exec-64 buf top hsz rem nw))))
+      ((fx<= rem 0)
+       (let ((lo (i32-vec-ref buf 256))
+             (n (i32-vec-ref buf 257)))
+         (res/Ok (out32-range-rev buf lo 128 (fx+ 128 n) nil))))
+      ((fx< top 0) (kahn-err-64))
+      (t
+       (let* ((u top)
+              (udeg (i32-vec-ref buf u))
+              (nrem (sm/sm-init-kahn-next-rem rem udeg)))
+         (if (fx= nrem rem)
+           (kahn-err-64)
+           (let (((buf !i32-vec) (i32-vec-set buf (fx+ 128 nrem) u)))
+             (if (fx= hsz 0)
+               (let ((w0 (i32-vec-ref buf (fx+ 64 u))))
+                 (if (fx= w0 0)
+                   (kahn-exec-64 buf -1 0 nrem 0)
+                   (let* ((v1 (fx- (fxand w0 127) 1))
+                          (w1 (fxshr w0 7))
+                          (d1 (fx- (i32-vec-ref buf v1) 1))
+                          ((buf !i32-vec) (i32-vec-set buf v1 d1)))
+                     (cond
+                       ((fx= d1 0) (kahn-exec-64 buf v1 0 nrem w1))
+                       ((fx= w1 0) (kahn-exec-64 buf -1 0 nrem 0))
+                       (t
+                        (let* ((v2 (fx- (fxand w1 127) 1))
+                               (w2 (fxshr w1 7))
+                               (d2 (fx- (i32-vec-ref buf v2) 1))
+                               ((buf !i32-vec) (i32-vec-set buf v2 d2)))
+                          (cond
+                            ((fx= d2 0) (kahn-exec-64 buf v2 0 nrem w2))
+                            ((fx= w2 0) (kahn-exec-64 buf -1 0 nrem 0))
+                            (t
+                             (let* ((v3 (fx- (fxand w2 127) 1))
+                                    (w3 (fxshr w2 7))
+                                    (d3 (fx- (i32-vec-ref buf v3) 1))
+                                    ((buf !i32-vec) (i32-vec-set buf v3 d3)))
+                               (if (fx= d3 0)
+                                   (kahn-exec-64 buf v3 0 nrem w3)
+                                 (kahn-exec-64 buf -1 0 nrem w3)))))))))))
+               (let* ((top1 (i32-vec-ref buf 192))
+                      (sz1 (fx- hsz 1))
+                      ((buf !i32-vec) (if (fx> sz1 0) (kahn-hpop-64 buf sz1) buf))
+                      (w0 (i32-vec-ref buf (fx+ 64 u))))
+                 (kahn-exec-64 buf top1 sz1 nrem w0)))))))))
+
+  ;; Single-pass 5-arg 64-service contiguous bit-packed adjacency builder over 259-word !i32-vec (5 args + writable flag
+  ;; = 6 <= PWF carry limit -> zero per-iter writability re-checks, max-r in register, up to 4 7-bit outgoing edges per
+  ;; vertex packed in buf[64+r] with zero edge-list array; returns (res/Ok nil) sentinel on overflow/non-contiguous input).
+  (def- kahn-build-64 ((buf !i32-vec) (lo i64) (dst i64) (maxr i64) (rest (list InitSvc)))
+    -> (res/Result (list i64) str)
+    (if (null rest)
+        (if (fx>= maxr dst)
+            (kahn-err-64)
+          (let* ((rcnt (i32-vec-ref buf 258))
+                 (top0 (if (fx> rcnt 0) (i32-vec-ref buf 192) -1))
+                 (hsz0 (if (fx> rcnt 1) (fx- rcnt 1) 0))
+                 ((buf !i32-vec)
+                  (if (fx> hsz0 0)
+                      ;; Ready nodes were appended ascending in [192..192+rcnt); replace root with last & sift down.
+                      (let ((lv (i32-vec-ref buf (fx+ 192 hsz0))))
+                        (heap-sift-down32 buf 192 hsz0 0 lv))
+                    buf))
+                 ((buf !i32-vec) (i32-vec-set buf 256 lo))
+                 ((buf !i32-vec) (i32-vec-set buf 257 dst)))
+            (kahn-exec-64 buf top0 hsz0 dst 0)))
+      (let* ((sv (car rest))
+             (d (initsvc-dom-id sv)))
+        (if (or (fx>= dst 64) (not (fx= d (fx+ lo dst))))
+            (res/Ok nil)
+          (let ((rs (initsvc-requires sv))
+                (nxt (cdr rest)))
+            (cond
+              ((null rs)
+               (let* ((rcnt (i32-vec-ref buf 258))
+                      ((buf !i32-vec) (i32-vec-set buf (fx+ 192 rcnt) dst))
+                      ((buf !i32-vec) (i32-vec-set buf 258 (fx+ rcnt 1))))
+                 (kahn-build-64 buf lo (fx+ dst 1) maxr nxt)))
+              ((null (cdr rs))
+               (let ((r0 (fx- (car rs) lo)))
+                 (if (not (fx= (fxshr r0 6) 0))
+                     (res/Ok nil)
+                   (let* ((h0 (fx+ 64 r0))
+                          (w0 (i32-vec-ref buf h0)))
+                     (if (not (fx= (fxshr w0 21) 0))
+                         (res/Ok nil)
+                       (let* ((dst1 (fx+ dst 1))
+                              ((buf !i32-vec) (i32-vec-set buf h0 (fxor (fxshl w0 7) dst1)))
+                              ((buf !i32-vec) (i32-vec-set buf dst 1))
+                              (nmr (if (fx> r0 maxr) r0 maxr)))
+                         (kahn-build-64 buf lo dst1 nmr nxt)))))))
+              ((null (cdr (cdr rs)))
+               (let ((r0 (fx- (car rs) lo))
+                     (r1 (fx- (car (cdr rs)) lo)))
+                 (if (not (fx= (fxshr (fxor r0 r1) 6) 0))
+                     (res/Ok nil)
+                   (let* ((h0 (fx+ 64 r0))
+                          (w0 (i32-vec-ref buf h0)))
+                     (if (not (fx= (fxshr w0 21) 0))
+                         (res/Ok nil)
+                       (let* ((dst1 (fx+ dst 1))
+                              ((buf !i32-vec) (i32-vec-set buf h0 (fxor (fxshl w0 7) dst1)))
+                              (h1 (fx+ 64 r1))
+                              (w1 (i32-vec-ref buf h1)))
+                         (if (not (fx= (fxshr w1 21) 0))
+                             (res/Ok nil)
+                           (let* (((buf !i32-vec) (i32-vec-set buf h1 (fxor (fxshl w1 7) dst1)))
+                                  ((buf !i32-vec) (i32-vec-set buf dst 2))
+                                  (mr (if (fx> r1 r0) r1 r0))
+                                  (nmr (if (fx> mr maxr) mr maxr)))
+                             (kahn-build-64 buf lo dst1 nmr nxt)))))))))
+              (t (res/Ok nil))))))))
+
+  ;; Deterministic start order: O((V + E) log V) Kahn topological order over requires, ties broken by ascending dom_id (Section 9.2).
+  (def init-topo-order ((svcs (list InitSvc))) -> (res/Result (list i64) str)
+    (if (null svcs) (res/Ok nil)
+      (let* ((lo0 (initsvc-dom-id (car svcs)))
+             (r64 (if (and (fx>= lo0 0) (fx<= lo0 67100000))
+                      (kahn-build-64 (i32-vec-make 259 0) lo0 0 -1 svcs)
+                    (res/Ok nil))))
+        (if (or (res/err-p r64) (not (null (res/ok-val r64))))
+            r64
+          (let* ((sc (scan-svcs svcs 0 0 1 0 0))
+                 (n (at sc 0)) (m (at sc 1)) (asc (at sc 2)) (lo (at sc 3)) (hi (at sc 4)))
+            (cond
+              ((fx> n 65535) (res/Err (sys/os-err "ERR_LIMIT" "AOSI1 service count exceeds bound")))
+              ((fx> m 1048576) (res/Err (sys/os-err "ERR_LIMIT" "AOSI1 dependency edge count exceeds bound")))
+              (t (let* ((ord (if (fx= asc 1) svcs (msort-svcs svcs)))
+                        (ok-ord (or (fx= asc 1) (svcs-strict-asc-p ord 0 nil))))
+                   (if (not ok-ord)
+                       (res/Err (sys/os-err "ERR_ARG" "AOSI1 dependency graph has a cycle or missing requirement"))
+                     (let* ((ecap (if (fx> m 0) m 1))
+                            (in-range (and (fx>= lo 0) (fx<= hi 67108863)))
+                            (span (if in-range (fx+ (fx- hi lo) 1) 0))
+                            (base-sz (fx+ (fx* 5 n) (fxshl ecap 1)))
+                            (use-dense (and in-range (fx> span 0) (fx<= span 4096) (fx<= base-sz 131071)))
+                            (meta (if use-dense (fxor (fxshl base-sz 39) (fxor (fxshl span 26) lo)) 0)))
+                       (if use-dense
+                           (let* (((buf !i32-vec) (i32-vec-make (fx+ base-sz span) 0))
+                                  ((buf !i32-vec) (init-dense32 ord 0 base-sz lo buf)))
+                             (kahn-build-dense buf (fxshl n 16) meta (initsvc-requires (car ord)) (cdr ord) 0))
+                         (let* (((buf !i32-vec) (i32-vec-make base-sz 0))
+                                (doms (fill-doms64 ord 0 (i64-vec-make n 0))))
+                           (kahn-build-csr64 buf doms n 0 (initsvc-requires (car ord)) (cdr ord))))))))))))))
+
+  ;; Deterministic stop order: exact reverse of start order (Section 9.2).
+  (def init-stop-order ((svcs (list InitSvc))) -> (res/Result (list i64) str)
+    (let ((r (init-topo-order svcs))) (if (res/err-p r) r (res/Ok (reverse (res/ok-val r))))))
+
+  ;; Collect initial critical dom_ids in O(V).
+  (def- crit-seeds ((svcs (list InitSvc)) (acc (list i64))) -> (list i64)
+    (if (null svcs) acc
+      (let ((sv (car svcs)))
+        (crit-seeds (cdr svcs) (if (fx= (initsvc-crit sv) 1) (cons (initsvc-dom-id sv) acc) acc)))))
+
+  ;; Transitive closure of requires starting from work in O(V + E), returning singleton runs for sorting.
+  (def- health-closure ((smap (map i64 InitSvc)) (work (list i64)) (seen (!map i64 bool))
+                        (runs (list (list i64)))) -> (list (list i64))
+    (if (null work) runs
+      (let ((d (car work)) (rest (cdr work)))
+        (if (has seen d)
+            (health-closure smap rest seen runs)
+          (let ((nxt (if (has smap d) (rev-app-i64 (initsvc-requires (get smap d)) rest) rest)))
+            (health-closure smap nxt (put seen d t) (cons (list d) runs)))))))
+
+  ;; Health set: critical services plus their transitive requires closure, ascending by dom_id in O((V + E) + V log V).
+  (def init-health-set ((svcs (list InitSvc))) -> (list i64)
+    (let ((seeds (crit-seeds svcs nil)))
+      (if (null seeds) nil
+        (sort-i64-runs (health-closure (build-svc-map svcs (map)) seeds (map) nil)))))
+
+  ;; Append u64_le encodings of health-set dom_ids into !strbuf in O(V).
+  (def- enc-hs-doms ((ds (list i64)) (sb !strbuf)) -> str
+    (if (null ds) (strbuf-to-str sb) (enc-hs-doms (cdr ds) (push-u64-le sb (car ds)))))
+
+  ;; Deterministic SHA-256 digest of the health set for HealthToken (Section 9.6).
+  (def init-health-set-digest ((sup InitSup)) -> str
+    (let* ((hs (initsup-health-set sup))
+           ((sb !strbuf) (strbuf-push-byte! (strbuf-push-str! (strbuf-new (fx+ 7 (fxshl (len hs) 3))) "AOSHS1") 0)))
+      (sha256 (enc-hs-doms hs sb))))
+
+  ;; Append (dom_id, inst_id, gen) u64_le tuples for health-set members into !strbuf in O(V).
+  (def- enc-hs-gens ((rm (map i64 SvcRt)) (ds (list i64)) (sb !strbuf)) -> str
+    (if (null ds) (strbuf-to-str sb)
+      (let* ((d (car ds))
+             (has-rt (has rm d))
+             (inst (if has-rt (svcrt-inst-id (get rm d)) 0))
+             (gen (if has-rt (svcrt-gen (get rm d)) 0)))
+        (enc-hs-gens rm (cdr ds) (push-u64-le (push-u64-le (push-u64-le sb d) inst) gen)))))
+
+  ;; Deterministic SHA-256 digest of the health set's current (instance_id, gen) vector for HealthToken.
+  (def init-health-gen-digest ((sup InitSup)) -> str
+    (let* ((hs (initsup-health-set sup))
+           (rm (build-rt-map (initsup-rts sup) (map)))
+           ((sb !strbuf) (strbuf-push-byte! (strbuf-push-str! (strbuf-new (fx+ 7 (fx* (len hs) 24))) "AOSHG1") 0)))
+      (sha256 (enc-hs-gens rm hs sb))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Runtime AOSV1 measurement chain (Section 6.3)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Create a fresh runtime measurement log rooted at boot_meas (index 0).
+  (def init-meas-new ((boot-meas str)) -> (res/Result MeasLog str)
+    (if (not (fx= (len boot-meas) 32))
+        (res/Err (sys/os-err "ERR_ARG" "boot_meas must be 32 bytes"))
+      (res/Ok (make-measlog boot-meas boot-meas 0 nil nil))))
+
+  ;; Extend runtime AOSV1 chain; stops extending and sets overflow=t at u32 limit 2^32 - 1 (Section 6.3).
+  (def init-meas-extend ((ml MeasLog) (kind i64) (digest str)) -> (res/Result MeasLog str)
+    (cond
+      ((not (or (fx= kind 16) (fx= kind 19) (fx= kind 20) (fx= kind 21)))
+       (res/Err (sys/os-err "ERR_ARG" "invalid runtime AOSV1 measurement event kind")))
+      ((not (fx= (len digest) 32))
+       (res/Err (sys/os-err "ERR_ARG" "measurement digest must be 32 bytes")))
+      ((or (measlog-overflow ml) (fx>= (measlog-next-idx ml) 4294967295))
+       (res/Ok (make-measlog (measlog-boot-meas ml) (measlog-cur-meas ml) (measlog-next-idx ml) t (measlog-events ml))))
+      (t (let* ((idx (measlog-next-idx ml))
+                (nxt (sha256 (cat "AOSV1" (u8-s 0) (measlog-cur-meas ml) (u8-s kind) (u32-le idx) digest)))
+                (rec (make-measrec kind idx digest nxt)))
+           (res/Ok (make-measlog (measlog-boot-meas ml) nxt (fx+ idx 1) nil
+                                 (append (measlog-events ml) (list rec))))))))
+
+  ;; Record one runtime measurement event directly on InitSup.
+  (def init-extend-meas ((sup InitSup) (kind i64) (digest str)) -> (res/Result InitSup str)
+    (let ((r (init-meas-extend (initsup-meas sup) kind digest)))
+      (if (res/err-p r) (res/Err (res/err-err r))
+        (res/Ok (sup-with sup (initsup-rts sup) (initsup-ready-since sup) (initsup-exits-since sup)
+                          (res/ok-val r) (initsup-stopping sup) (initsup-failed-system sup)
+                          (initsup-notices sup) (initsup-next-conf-id sup))))))
+
+  ;; Build initial STOPPED SvcRt rows for all services (start-eligible = t for initial cold boot).
+  (def- mk-init-rts ((svcs (list InitSvc)) (acc (list SvcRt))) -> (list SvcRt)
+    (if (null svcs) (reverse acc)
+      (mk-init-rts (cdr svcs)
+                   (cons (make-svcrt (initsvc-dom-id (car svcs)) 0 0 0 1 0 0 0 0 0 0 0 nil 0 0 0 0 0 nil t nil) acc))))
+
+  ;; Initialize os.init supervisor from InitPlan and BootHandoff fields; auto-extends TRUST-EVENT / BCB-RESET.
+  (def init-sup-new ((plan InitPlan) (boot-index i64) (boot-nonce str) (choice i64) (aosu1 str)
+                     (handoff-ms i64) (boot-meas str) (c3-state i64) (reset-ran i64) (reset-digest str)
+                     (trial i64)) -> (res/Result InitSup str)
+    (let ((to (init-topo-order (initplan-svcs plan))) (ml (init-meas-new boot-meas)))
+      (cond
+        ((res/err-p to) (res/Err (res/err-err to)))
+        ((res/err-p ml) (res/Err (res/err-err ml)))
+        ((or (not (ba/os-ba-valid-ctr-p boot-index)) (not (fx= (len aosu1) 32))
+             (not (or (fx= (len boot-nonce) 0) (fx= (len boot-nonce) 16)))
+             (fx< choice 0) (fx> choice 3) (not (ba/os-ba-valid-id-p handoff-ms))
+             (fx< c3-state 0) (fx> c3-state 3) (not (or (fx= reset-ran 0) (fx= reset-ran 1)))
+             (not (or (fx= trial 0) (fx= trial 1)))
+             (and (fx= reset-ran 1) (not (fx= (len reset-digest) 32))))
+         (res/Err (sys/os-err "ERR_ARG" "invalid os_init boot identity or handoff parameters")))
+        (t (let* ((m1 (if (fx= c3-state 1) (init-meas-extend (res/ok-val ml) 19 aosu1) ml))
+                  (m2 (if (and (res/ok-p m1) (fx= reset-ran 1)) (init-meas-extend (res/ok-val m1) 20 reset-digest) m1)))
+             (if (res/err-p m2) (res/Err (res/err-err m2))
+               (res/Ok (make-initsup plan boot-index boot-nonce choice aosu1 handoff-ms c3-state reset-ran
+                                     reset-digest trial (mk-init-rts (initplan-svcs plan) nil)
+                                     (res/ok-val to) (init-health-set (initplan-svcs plan))
+                                     0 0 (res/ok-val m2) nil (map) 0 0 nil nil 1))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Start scheduling, readiness, heartbeats & timeouts
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when every required dom of sv is currently READY (state == 2) with non-invalidated readiness (ready-at-ms > 0).
+  (def- deps-ready-p ((sup InitSup) (reqs (list i64))) -> bool
+    (or (null reqs)
+        (let ((rt (init-rt-of sup (car reqs))))
+          (and (not (null rt)) (fx= (svcrt-state rt) 2) (fx> (svcrt-ready-at-ms rt) 0) (deps-ready-p sup (cdr reqs))))))
+
+  ;; True when every required dom in reqs is READY (state == 2) with ready-at-ms > 0 via O(1) map lookup.
+  (def- deps-ready-map-p ((rm (map i64 SvcRt)) (reqs (list i64))) -> bool
+    (or (null reqs)
+        (let ((rt (get-or rm (car reqs) nil)))
+          (and (not (null rt)) (fx= (svcrt-state rt) 2) (fx> (svcrt-ready-at-ms rt) 0) (deps-ready-map-p rm (cdr reqs))))))
+
+  ;; Next STOPPED service in start-order whose requires are all READY and whose ERR_LIMIT retry timer (if any) is due in O(V + E).
+  (def init-next-startable-at ((sup InitSup) (now-ms i64)) -> i64
+    (if (or (initsup-stopping sup) (initsup-failed-system sup)) -1
+      (let ((ord (initsup-start-order sup)))
+        (if (null ord) -1
+          (find-startable (build-rt-map (initsup-rts sup) (map))
+                          (build-svc-map (initplan-svcs (initsup-plan sup)) (map)) ord now-ms)))))
+
+  ;; Next STOPPED service in start-order whose requires are all READY and has no pending retry delay.
+  (def init-next-startable ((sup InitSup)) -> i64
+    (init-next-startable-at sup 0))
+
+  ;; Walk start-order for the first startable STOPPED service in O(V + E) using prebuilt SvcRt and InitSvc maps.
+  (def- find-startable ((rm (map i64 SvcRt)) (smap (map i64 InitSvc)) (ord (list i64)) (now-ms i64)) -> i64
+    (if (null ord) -1
+      (let* ((d (car ord)) (rt (get-or rm d nil)) (sv (get-or smap d nil)))
+        (if (and (not (null rt)) (not (null sv)) (fx= (svcrt-state rt) 0) (svcrt-start-eligible rt)
+                 (or (fx= (svcrt-backoff-until-ms rt) 0) (fx>= now-ms (svcrt-backoff-until-ms rt)))
+                 (deps-ready-map-p rm (initsvc-requires sv)))
+            d
+          (find-startable rm smap (cdr ord) now-ms)))))
+
+  ;; Transition a start-eligible STOPPED service to STARTING via Root 16 once dependencies are READY.
+  (def init-mark-starting ((sup InitSup) (dom i64) (inst i64) (gen i64) (now-ms i64)) -> (res/Result InitSup str)
+    (let* ((rt (init-rt-of sup dom)) (sv (init-svc-of (initplan-svcs (initsup-plan sup)) dom)))
+      (cond
+        ((or (null rt) (null sv)) (res/Err (sys/os-err "ERR_ENOENT" "unknown service dom_id")))
+        ((or (not (ba/os-ba-valid-id-p inst)) (not (ba/os-ba-valid-id-p gen))
+             (fx<= gen (svcrt-gen rt)) (not (ba/os-ba-valid-id-p now-ms)))
+         (res/Err (sys/os-err "ERR_ARG" "invalid inst, non-monotonic gen or timestamp")))
+        ((or (initsup-stopping sup) (initsup-failed-system sup))
+         (res/Err (sys/os-err "ERR_STATE" "supervisor stopping or failed")))
+        ((not (svcrt-start-eligible rt))
+         (res/Err (sys/os-err "ERR_STATE" "service was deliberately stopped by restart policy (not start-eligible)")))
+        ((and (fx> (svcrt-backoff-until-ms rt) 0) (fx< now-ms (svcrt-backoff-until-ms rt)))
+         (res/Err (sys/os-err "ERR_STATE" "ERR_LIMIT retry backoff timer has not yet elapsed")))
+        ((not (deps-ready-p sup (initsvc-requires sv)))
+         (res/Err (sys/os-err "ERR_STATE" "service dependencies are not all READY")))
+        (t (let ((ns (ba/os-ba-svc-step (svcrt-state rt) 1 0)))
+             (if (fx< ns 0) (res/Err (sys/os-err "ERR_STATE" "service not in STOPPED state for START"))
+               (let* ((rt1 (make-svcrt dom ns inst gen (svcrt-ready-ver rt) 0 now-ms now-ms 0
+                                       (svcrt-win-count rt) (svcrt-win-start-ms rt) (svcrt-total-restarts rt)
+                                       nil 0 0 0 0 0 nil nil nil))
+                      (dep (notify-dependents (initplan-svcs (initsup-plan sup)) dom inst gen now-ms
+                                              (rt-put (initsup-rts sup) rt1) (initsup-notices sup))))
+                 (res/Ok (sup-with sup (car dep) (if (mem-i dom (initsup-health-set sup)) 0 (initsup-ready-since sup))
+                                   (initsup-exits-since sup) (initsup-meas sup) (initsup-stopping sup)
+                                   (initsup-failed-system sup) (cdr dep) (initsup-next-conf-id sup))))))))))
+
+  ;; Map-backed loop for compute-health-ready-since in O(V).
+  (def- compute-health-ready-loop ((rm (map i64 SvcRt)) (hs (list i64)) (best i64)) -> i64
+    (if (null hs) best
+      (let ((d (car hs)))
+        (if (not (has rm d)) 0
+          (let ((rt (get rm d)))
+            (if (or (not (fx= (svcrt-state rt) 2)) (fx<= (svcrt-ready-at-ms rt) 0)) 0
+              (compute-health-ready-loop rm (cdr hs)
+                (if (fx> (svcrt-ready-at-ms rt) best) (svcrt-ready-at-ms rt) best))))))))
+
+  ;; Compute newest ready-at-ms across health-set, or 0 if any member is not READY with valid ready-at-ms.
+  (def- compute-health-ready-since ((rts (list SvcRt)) (hs (list i64)) (best i64)) -> i64
+    (if (null hs) best (compute-health-ready-loop (build-rt-map rts (map)) hs best)))
+
+  ;; Handle a kernel-observed domain_ready transition (Section 9.4 & 9.6): enforces monotonic now-ms >= start-ms
+  ;; and ready_deadline_ms on STARTING (preserving missed-deadline timeout), and drops stale/late/duplicate/dep-unready READY.
+  (def init-on-ready ((sup InitSup) (dom i64) (inst i64) (gen i64) (rver i64) (now-ms i64)) -> (res/Result InitSup str)
+    (let* ((rt (init-rt-of sup dom)) (sv (init-svc-of (initplan-svcs (initsup-plan sup)) dom)))
+      (cond
+        ((or (null rt) (null sv)) (res/Err (sys/os-err "ERR_ENOENT" "unknown service dom_id")))
+        ((not (ba/os-ba-valid-id-p now-ms)) (res/Err (sys/os-err "ERR_ARG" "invalid timestamp")))
+        ((or (not (fx= (svcrt-inst-id rt) inst)) (not (fx= (svcrt-gen rt) gen))
+             (not (fx= (svcrt-ready-ver rt) rver))
+             (not (or (fx= (svcrt-state rt) 1) (fx= (svcrt-state rt) 2)))
+             (and (fx= (svcrt-state rt) 2) (fx> (svcrt-ready-at-ms rt) 0))
+             (svcrt-unprepared-resv rt)
+             (not (deps-ready-p sup (initsvc-requires sv))))
+         (res/Ok (add-notice sup (make-initnotice "stale-dropped" dom dom inst gen "stale, late, duplicate, or dep-unready READY dropped"))))
+        ((or (fx< now-ms (svcrt-last-hb-ms rt)) (fx< now-ms (svcrt-start-ms rt)))
+         (res/Err (sys/os-err "ERR_ARG" "non-monotonic READY timestamp before service start_ms or last_hb_ms")))
+        ((and (fx= (svcrt-state rt) 2) (fx> (initsvc-watchdog-ms sv) 0)
+              (fx> (fx- now-ms (svcrt-last-hb-ms rt)) (initsvc-watchdog-ms sv)))
+         (res/Err (sys/os-err "ERR_STATE" "rebind READY arrived past watchdog_ms (expiry preserved)")))
+        ((and (or (fx= (svcrt-state rt) 1) (and (fx= (svcrt-state rt) 2) (fx= (svcrt-ready-at-ms rt) 0)))
+              (fx> (fx- now-ms (svcrt-start-ms rt)) (initsvc-ready-deadline-ms sv)))
+         (res/Err (sys/os-err "ERR_STATE" "READY arrived past ready_deadline_ms (timeout preserved)")))
+        (t (let ((ns (ba/os-ba-svc-step (svcrt-state rt) 2 0)))
+             (if (fx< ns 0) (res/Err (sys/os-err "ERR_STATE" "Root 16 rejected READY transition"))
+               (let* ((rt1 (make-svcrt dom ns inst gen rver now-ms (svcrt-start-ms rt) now-ms
+                                       (svcrt-backoff-until-ms rt) (svcrt-win-count rt) (svcrt-win-start-ms rt)
+                                       (svcrt-total-restarts rt) nil (svcrt-pending-conf-id rt)
+                                       (svcrt-pending-kind rt) (svcrt-q-inst rt) (svcrt-q-gen rt) 0 nil nil nil))
+                      (rts1 (rt-put (initsup-rts sup) rt1))
+                      (hs (initsup-health-set sup))
+                      (old-rs (initsup-ready-since sup))
+                      (new-rs (if (null hs) 0 (compute-health-ready-since rts1 hs 0)))
+                      (new-es (if (and (fx= old-rs 0) (fx> new-rs 0)) 0 (initsup-exits-since sup))))
+                 (res/Ok (sup-with sup rts1 new-rs new-es (initsup-meas sup) (initsup-stopping sup)
+                                   (initsup-failed-system sup) (initsup-notices sup) (initsup-next-conf-id sup))))))))))
+
+  ;; Record a service heartbeat for the current live generation (enforces monotonic now-ms and preserves watchdog expiry).
+  (def init-on-heartbeat ((sup InitSup) (dom i64) (inst i64) (gen i64) (now-ms i64)) -> (res/Result InitSup str)
+    (let* ((rt (init-rt-of sup dom)) (sv (init-svc-of (initplan-svcs (initsup-plan sup)) dom)))
+      (cond
+        ((or (null rt) (null sv)) (res/Err (sys/os-err "ERR_ENOENT" "unknown service dom_id")))
+        ((not (ba/os-ba-valid-id-p now-ms)) (res/Err (sys/os-err "ERR_ARG" "invalid timestamp")))
+        ((or (not (fx= (svcrt-inst-id rt) inst)) (not (fx= (svcrt-gen rt) gen)) (not (fx= (svcrt-state rt) 2)))
+         (res/Ok (add-notice sup (make-initnotice "stale-dropped" dom dom inst gen "stale heartbeat dropped"))))
+        ((fx< now-ms (svcrt-last-hb-ms rt))
+         (res/Err (sys/os-err "ERR_ARG" "non-monotonic heartbeat timestamp before last_hb_ms")))
+        ((and (fx> (initsvc-watchdog-ms sv) 0) (fx> (fx- now-ms (svcrt-last-hb-ms rt)) (initsvc-watchdog-ms sv)))
+         (res/Err (sys/os-err "ERR_STATE" "heartbeat arrived past watchdog_ms (expiry preserved)")))
+        (t (let ((rt1 (make-svcrt dom 2 inst gen (svcrt-ready-ver rt) (svcrt-ready-at-ms rt)
+                                  (svcrt-start-ms rt) now-ms (svcrt-backoff-until-ms rt) (svcrt-win-count rt)
+                                  (svcrt-win-start-ms rt) (svcrt-total-restarts rt) (svcrt-action-claimed rt)
+                                  (svcrt-pending-conf-id rt) (svcrt-pending-kind rt) (svcrt-q-inst rt)
+                                  (svcrt-q-gen rt) (svcrt-stop-deadline-ms rt) (svcrt-kill-pending rt)
+                                  (svcrt-start-eligible rt) nil)))
+             (res/Ok (sup-with sup (rt-put (initsup-rts sup) rt1) (initsup-ready-since sup) (initsup-exits-since sup)
+                               (initsup-meas sup) (initsup-stopping sup) (initsup-failed-system sup)
+                               (initsup-notices sup) (initsup-next-conf-id sup))))))))
+
+  ;; Scan all services for ready_deadline_ms or watchdog_ms expiry at now-ms in O(V); returns (dom-id . exit-kind) list.
+  (def init-check-timeouts ((sup InitSup) (now-ms i64)) -> (list (pair i64 i64))
+    (let ((svcs (initplan-svcs (initsup-plan sup))))
+      (if (null svcs) nil (timeout-scan svcs (build-rt-map (initsup-rts sup) (map)) now-ms nil))))
+
+  ;; O(V) map-backed timeout scanner loop.
+  (def- timeout-scan ((svcs (list InitSvc)) (rm (map i64 SvcRt)) (now i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null svcs) (reverse acc)
+      (let* ((sv (car svcs)) (d (initsvc-dom-id sv)) (rt (get-or rm d nil)))
+        (cond
+          ((null rt) (timeout-scan (cdr svcs) rm now acc))
+          ((and (or (fx= (svcrt-state rt) 1) (and (fx= (svcrt-state rt) 2) (fx= (svcrt-ready-at-ms rt) 0)))
+                (fx> (fx- now (svcrt-start-ms rt)) (initsvc-ready-deadline-ms sv)))
+           (timeout-scan (cdr svcs) rm now (cons (cons d 2) acc)))
+          ((and (fx= (svcrt-state rt) 2) (fx> (initsvc-watchdog-ms sv) 0)
+                (fx> (fx- now (svcrt-last-hb-ms rt)) (initsvc-watchdog-ms sv)))
+           (timeout-scan (cdr svcs) rm now (cons (cons d 3) acc)))
+          (t (timeout-scan (cdr svcs) rm now acc))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Dependency generation invalidation, exits, KFAILED & backoff
+  ;; ---------------------------------------------------------------------------
+
+  ;; O(V + E) map-backed dependent invalidation pass preserving exact svcs notice order.
+  (def- notify-dep-loop ((svcs (list InitSvc)) (dep-dom i64) (dep-inst i64) (dep-gen i64) (now-ms i64)
+                         (rm (map i64 SvcRt)) (rev-ns (list InitNotice))) -> (pair (map i64 SvcRt) (list InitNotice))
+    (if (null svcs) (cons rm rev-ns)
+      (let* ((sv (car svcs)) (rs (initsvc-requires sv)) (d (initsvc-dom-id sv)))
+        (if (or (null rs) (not (mem-i dep-dom rs)) (not (has rm d)))
+            (notify-dep-loop (cdr svcs) dep-dom dep-inst dep-gen now-ms rm rev-ns)
+          (let ((rt (get rm d)))
+            (if (fx= (svcrt-state rt) 0)
+                (notify-dep-loop (cdr svcs) dep-dom dep-inst dep-gen now-ms rm rev-ns)
+              (let ((rt1 (make-svcrt d (svcrt-state rt) (svcrt-inst-id rt) (svcrt-gen rt)
+                                     (fx+ (svcrt-ready-ver rt) 1) 0
+                                     (if (fx= (svcrt-state rt) 2) (let* ((s0 (svcrt-start-ms rt)) (h0 (svcrt-last-hb-ms rt)) (lo (if (fx> s0 h0) s0 h0))) (if (fx> now-ms lo) now-ms lo)) (svcrt-start-ms rt))
+                                     (svcrt-last-hb-ms rt)
+                                     (svcrt-backoff-until-ms rt) (svcrt-win-count rt) (svcrt-win-start-ms rt)
+                                     (svcrt-total-restarts rt) (svcrt-action-claimed rt) (svcrt-pending-conf-id rt)
+                                     (svcrt-pending-kind rt) (svcrt-q-inst rt) (svcrt-q-gen rt)
+                                     (svcrt-stop-deadline-ms rt) (svcrt-kill-pending rt) (svcrt-start-eligible rt)
+                                     (svcrt-unprepared-resv rt)))
+                    (nt (make-initnotice "peer-restarted" d dep-dom dep-inst dep-gen "dependency generation changed")))
+                (notify-dep-loop (cdr svcs) dep-dom dep-inst dep-gen now-ms (put rm d rt1) (cons nt rev-ns)))))))))
+
+  ;; Bump ready-ver, clear ready-at-ms, and reset rebind start-ms to now-ms on every active dependent in O(V + E).
+  (def- notify-dependents ((svcs (list InitSvc)) (dep-dom i64) (dep-inst i64) (dep-gen i64) (now-ms i64)
+                           (rts (list SvcRt)) (ns (list InitNotice))) -> (pair (list SvcRt) (list InitNotice))
+    (let ((p (notify-dep-loop svcs dep-dom dep-inst dep-gen now-ms (build-rt-map rts (map)) nil)))
+      (if (null (cdr p)) (cons rts ns) (cons (rebuild-rts rts (car p) nil) (append-rev-notices ns (cdr p))))))
+
+  ;; Handle a kernel-authorized clean stop (update/orderly stop): moves READY(2) -> STOPPED(0) with start-eligible=t
+  ;; and unchanged restart counters so a subsequent fresh start succeeds without debiting restart_budget.
+  (def init-on-clean-stop ((sup InitSup) (dom i64) (inst i64) (old-gen i64) (new-gen i64) (now-ms i64))
+    -> (res/Result InitSup str)
+    (let ((rt (init-rt-of sup dom)))
+      (cond
+        ((null rt) (res/Err (sys/os-err "ERR_ENOENT" "unknown service dom_id")))
+        ((or (initsup-stopping sup) (initsup-failed-system sup))
+         (res/Err (sys/os-err "ERR_STATE" "clean stop refused while supervisor stopping or failed")))
+        ((or (not (ba/os-ba-valid-id-p new-gen)) (fx<= new-gen old-gen) (not (ba/os-ba-valid-id-p now-ms)))
+         (res/Err (sys/os-err "ERR_ARG" "invalid new-gen or timestamp")))
+        ((or (not (fx= (svcrt-state rt) 2)) (fx<= (svcrt-ready-at-ms rt) 0)
+             (not (fx= (svcrt-inst-id rt) inst)) (not (fx= (svcrt-gen rt) old-gen)) (svcrt-action-claimed rt))
+         (res/Err (sys/os-err "ERR_STALE" "clean stop requires matching unclaimed READY service")))
+        ((or (fx< now-ms (svcrt-start-ms rt)) (fx< now-ms (svcrt-last-hb-ms rt)))
+         (res/Err (sys/os-err "ERR_ARG" "non-monotonic clean-stop timestamp")))
+        (t (let* ((s0 (ba/os-ba-svc-step 2 5 0)) (ns (if (fx= s0 6) (ba/os-ba-svc-step 6 3 1) -1)))
+             (if (not (fx= ns 0)) (res/Err (sys/os-err "ERR_STATE" "Root 16 rejected clean-stop sequence"))
+               (let* ((rt1 (make-svcrt dom 0 inst new-gen (fx+ (svcrt-ready-ver rt) 1) 0 0 0 0
+                                       (svcrt-win-count rt) (svcrt-win-start-ms rt) (svcrt-total-restarts rt)
+                                       nil 0 0 0 0 0 nil t nil))
+                      (dep (notify-dependents (initplan-svcs (initsup-plan sup)) dom inst new-gen now-ms
+                                              (rt-put (initsup-rts sup) rt1) (initsup-notices sup)))
+                      (in-hs (mem-i dom (initsup-health-set sup))))
+                 (res/Ok (sup-with sup (car dep) (if in-hs 0 (initsup-ready-since sup)) (initsup-exits-since sup)
+                                   (initsup-meas sup) nil (initsup-failed-system sup)
+                                   (cdr dep) (initsup-next-conf-id sup))))))))))
+
+  ;; Handle a kernel-emitted exit event (Section 9.3 & 9.4): strict (inst, old-gen) filter, Roots 16..20,
+  ;; dependency readiness invalidation, quarantine retention & trial ACT-FAIL-SYSTEM.
+  (def init-on-exit ((sup InitSup) (dom i64) (inst i64) (old-gen i64) (new-gen i64) (exit-kind i64) (now-ms i64))
+    -> (res/Result InitSup str)
+    (let* ((rt (rt-find (initsup-rts sup) dom)) (sv (init-svc-of (initplan-svcs (initsup-plan sup)) dom)))
+      (cond
+        ((or (null rt) (null sv)) (res/Err (sys/os-err "ERR_ENOENT" "unknown service dom_id")))
+        ((or (fx< new-gen 1) (fx> new-gen 4503599627370495) (fx<= new-gen old-gen) (fx< now-ms 1) (fx> now-ms 4503599627370495) (fx< exit-kind 0) (fx> exit-kind 4))
+         (res/Err (sys/os-err "ERR_ARG" "invalid exit event parameters")))
+        ((and (initsup-stopping sup) (fx< now-ms (initsup-stop-now-ms sup)))
+         (res/Err (sys/os-err "ERR_ARG" "non-monotonic timestamp during shutdown")))
+        ((or (not (fx= (svcrt-inst-id rt) inst)) (not (fx= (svcrt-gen rt) old-gen)))
+         (res/Ok (add-notice sup (make-initnotice "stale-dropped" dom dom inst old-gen "stale exit event dropped"))))
+        ((fx= (svcrt-state rt) 6) (handle-stopping-exit sup rt inst new-gen now-ms))
+        ((and (svcrt-action-claimed rt) (fx= (svcrt-state rt) 1)) (init-action-abort-quarantine sup dom inst new-gen now-ms))
+        ((or (fx= (svcrt-state rt) 1) (fx= (svcrt-state rt) 2)) (handle-active-exit sup sv rt inst new-gen exit-kind now-ms))
+        (t (res/Ok (add-notice sup (make-initnotice "stale-dropped" dom dom inst old-gen "exit ignored in non-active state")))))))
+
+  ;; Complete a clean stop (STOPPING + EXIT -> STOPPED via Root 16; advances next reverse-topo stop wave if stopping).
+  (def- handle-stopping-exit ((sup InitSup) (rt SvcRt) (inst i64) (new-gen i64) (now-ms i64)) -> (res/Result InitSup str)
+    (if (or (fx< now-ms (svcrt-start-ms rt)) (fx< now-ms (svcrt-last-hb-ms rt)))
+        (res/Err (sys/os-err "ERR_ARG" "non-monotonic exit timestamp before service start_ms or last_hb_ms"))
+      (let ((ns (ba/os-ba-svc-step 6 3 1)))
+        (if (fx< ns 0) (res/Err (sys/os-err "ERR_STATE" "Root 16 rejected STOPPING exit"))
+          (let* ((d (svcrt-dom-id rt))
+                 (rt1 (make-svcrt d ns inst new-gen (fx+ (svcrt-ready-ver rt) 1) 0 0 0 0
+                                  (svcrt-win-count rt) (svcrt-win-start-ms rt) (svcrt-total-restarts rt)
+                                  nil (svcrt-pending-conf-id rt) (svcrt-pending-kind rt)
+                                  0 0 0 nil nil nil))
+                 (dep (notify-dependents (initplan-svcs (initsup-plan sup)) d inst new-gen now-ms
+                                         (rt-put (initsup-rts sup) rt1) (initsup-notices sup)))
+                 (in-hs (mem-i d (initsup-health-set sup)))
+                 (s1 (sup-with sup (car dep) (if in-hs 0 (initsup-ready-since sup))
+                               (if in-hs (fx+ (initsup-exits-since sup) 1) (initsup-exits-since sup))
+                               (initsup-meas sup) (initsup-stopping sup) (initsup-failed-system sup)
+                               (cdr dep) (initsup-next-conf-id sup))))
+            (if (initsup-stopping s1) (res/Ok (advance-stop-wave s1 now-ms)) (res/Ok s1)))))))
+
+  ;; Evaluate Roots 18, 19, 17, 20, 16 on an active service exit.
+  (def- handle-active-exit ((sup InitSup) (sv InitSvc) (rt SvcRt) (inst i64) (new-gen i64) (ek i64) (now i64))
+    -> (res/Result InitSup str)
+    (if (or (fx< now (svcrt-start-ms rt)) (fx< now (svcrt-last-hb-ms rt)))
+        (res/Err (sys/os-err "ERR_ARG" "non-monotonic exit timestamp before service start_ms or last_hb_ms"))
+      (let* ((d (svcrt-dom-id rt)) (wc (svcrt-win-count rt)) (ws (svcrt-win-start-ms rt)) (wm (initsvc-window-ms sv))
+             (n1 (ba/os-ba-win-count-next wc ws now wm)) (st1 (ba/os-ba-win-start-next wc ws now wm))
+             (act (ba/os-ba-restart-action (initsvc-policy sv) ek (initsvc-crit sv) (initsup-trial sup) n1 (initsvc-max-restarts sv)))
+             (ns (ba/os-ba-svc-step (svcrt-state rt) 3 act))
+             (delay (if (fx= act 0) (ba/os-ba-backoff-ms (fx- n1 1) (initsvc-backoff-base-ms sv) (initsvc-backoff-max-ms sv)) 0)))
+        (if (or (fx< n1 0) (fx< st1 0) (fx< act 0) (fx< ns 0) (fx< delay 0))
+            (res/Err (sys/os-err "ERR_STATE" "supervisor root domain violation on active exit"))
+          (let* ((b-until (if (fx= act 0) (fx+ now delay) 0))
+                 (qi (if (fx= ns 4) inst 0)) (qg (if (fx= ns 4) new-gen 0))
+                 (rt1 (make-svcrt d ns inst new-gen (fx+ (svcrt-ready-ver rt) 1) 0 0 0 b-until
+                                  n1 st1 (fx+ (svcrt-total-restarts rt) (if (fx= act 0) 1 0))
+                                  nil 0 0 qi qg 0 nil nil nil))
+                 (dep (notify-dependents (initplan-svcs (initsup-plan sup)) d inst new-gen now
+                                         (rt-put (initsup-rts sup) rt1) (initsup-notices sup)))
+                 (in-hs (mem-i d (initsup-health-set sup))) (stp (initsup-stopping sup))
+                 (es (if in-hs (fx+ (initsup-exits-since sup) 1) (initsup-exits-since sup)))
+                 (rs (if (or in-hs stp) 0 (compute-health-ready-since (car dep) (initsup-health-set sup) 0)))
+                 (s1 (sup-with sup (car dep) rs es (initsup-meas sup) stp
+                               (or (initsup-failed-system sup) (fx= act 3)) (cdr dep) (initsup-next-conf-id sup))))
+            (res/Ok (if (and stp (or (fx= ns 0) (fx= ns 4) (fx= ns 5))) (advance-stop-wave s1 now) s1)))))))
+
+  ;; Handle EV-KFAILED (Section 9.3, 9.4, 9.5): validates cause in 1..4 and now-ms; drops stale (inst, old-gen);
+  ;; drops KF-SUPERVISOR on matching QUARANTINED; on KF-VERIFY/KF-HYDRATION completes STOPPING cleanly, quarantines
+  ;; claimed STARTING via Root 17 POLICY-KILL, or routes unclaimed failures through Root 16 event 7; advances any
+  ;; eligible reverse-topological stop wave using now-ms.
+  (def init-on-kfailed ((sup InitSup) (dom i64) (inst i64) (old-gen i64) (new-gen i64) (cause i64) (now-ms i64))
+    -> (res/Result InitSup str)
+    (let* ((rt (init-rt-of sup dom)) (sv (init-svc-of (initplan-svcs (initsup-plan sup)) dom)))
+      (cond
+        ((or (null rt) (null sv)) (res/Err (sys/os-err "ERR_ENOENT" "unknown service dom_id")))
+        ((or (fx< cause 1) (fx> cause 4)) (res/Err (sys/os-err "ERR_ARG" "EV-KFAILED cause must be in 1..4")))
+        ((or (fx< new-gen 1) (fx> new-gen 4503599627370495) (fx<= new-gen old-gen) (fx< now-ms 1) (fx> now-ms 4503599627370495))
+         (res/Err (sys/os-err "ERR_ARG" "invalid new-gen or timestamp")))
+        ((and (initsup-stopping sup) (fx< now-ms (initsup-stop-now-ms sup)))
+         (res/Err (sys/os-err "ERR_ARG" "non-monotonic timestamp during shutdown")))
+        ((and (fx= cause 2) (fx= (svcrt-state rt) 4) (fx= (svcrt-q-inst rt) inst) (fx= (svcrt-q-gen rt) old-gen))
+         (res/Ok (add-notice sup (make-initnotice "kfailed-sup-dropped" dom dom inst old-gen "supervisor domain_fail dropped"))))
+        ((or (not (fx= (svcrt-inst-id rt) inst)) (not (fx= (svcrt-gen rt) old-gen)))
+         (res/Ok (add-notice sup (make-initnotice "stale-dropped" dom dom inst old-gen "stale EV-KFAILED dropped"))))
+        ((or (fx< now-ms (svcrt-start-ms rt)) (fx< now-ms (svcrt-last-hb-ms rt)) (fx< now-ms (svcrt-win-start-ms rt)))
+         (res/Err (sys/os-err "ERR_ARG" "non-monotonic EV-KFAILED timestamp before service start_ms, last_hb_ms, or win_start_ms")))
+        ((fx= cause 2) (res/Err (sys/os-err "ERR_STATE" "KF-SUPERVISOR only valid for QUARANTINED service")))
+        ((and (or (fx= cause 3) (fx= cause 4)) (fx= (svcrt-state rt) 6))
+         (handle-stopping-exit sup rt inst new-gen now-ms))
+        ((and (or (fx= cause 3) (fx= cause 4)) (fx= (svcrt-state rt) 1) (svcrt-action-claimed rt))
+         (init-action-abort-quarantine sup dom inst new-gen now-ms))
+        (t (let ((ns (ba/os-ba-svc-step (svcrt-state rt) 7 0)))
+             (if (fx< ns 0) (res/Err (sys/os-err "ERR_STATE" "Root 16 rejected KFAILED"))
+               (let* ((rt1 (make-svcrt dom ns inst new-gen (fx+ (svcrt-ready-ver rt) 1) 0 0 0 0
+                                       (svcrt-win-count rt) (svcrt-win-start-ms rt) (svcrt-total-restarts rt)
+                                       nil 0 0 0 0 0 nil nil nil))
+                      (dep (notify-dependents (initplan-svcs (initsup-plan sup)) dom inst new-gen now-ms
+                                              (rt-put (initsup-rts sup) rt1) (initsup-notices sup)))
+                      (in-hs (mem-i dom (initsup-health-set sup)))
+                      (s1 (sup-with sup (car dep) (if in-hs 0 (initsup-ready-since sup))
+                                    (if in-hs (fx+ (initsup-exits-since sup) 1) (initsup-exits-since sup))
+                                    (initsup-meas sup) (initsup-stopping sup)
+                                    (or (initsup-failed-system sup) (and (fx= (initsvc-crit sv) 1) (fx= (initsup-trial sup) 1)))
+                                    (cdr dep) (initsup-next-conf-id sup))))
+                 (if (initsup-stopping s1) (res/Ok (advance-stop-wave s1 now-ms)) (res/Ok s1)))))))))
+
+  ;; True when dom is in BACKOFF, its backoff timer has expired at now-ms, and all dependencies are READY.
+  (def init-timer-due-p ((sup InitSup) (dom i64) (now-ms i64)) -> bool
+    (let* ((rt (init-rt-of sup dom)) (sv (init-svc-of (initplan-svcs (initsup-plan sup)) dom)))
+      (and (not (initsup-stopping sup)) (not (initsup-failed-system sup)) (not (null rt)) (not (null sv))
+           (fx= (svcrt-state rt) 3) (fx>= now-ms (svcrt-backoff-until-ms rt)) (deps-ready-p sup (initsvc-requires sv)))))
+
+  ;; Transition a due BACKOFF service to STARTING via Root 16 TIMER (4); invalidates dependents for fresh (inst, gen).
+  (def init-on-timer-start ((sup InitSup) (dom i64) (inst i64) (gen i64) (now-ms i64)) -> (res/Result InitSup str)
+    (let ((rt (init-rt-of sup dom)))
+      (cond
+        ((null rt) (res/Err (sys/os-err "ERR_ENOENT" "unknown service dom_id")))
+        ((not (init-timer-due-p sup dom now-ms)) (res/Err (sys/os-err "ERR_STATE" "service backoff timer not due or deps unready")))
+        ((or (not (ba/os-ba-valid-id-p inst)) (not (ba/os-ba-valid-id-p gen))
+             (fx<= gen (svcrt-gen rt)) (not (ba/os-ba-valid-id-p now-ms)))
+         (res/Err (sys/os-err "ERR_ARG" "invalid inst, non-monotonic gen, or invalid timestamp")))
+        (t (let ((ns (ba/os-ba-svc-step 3 4 0)))
+             (if (fx< ns 0) (res/Err (sys/os-err "ERR_STATE" "Root 16 rejected TIMER"))
+               (let* ((rt1 (make-svcrt dom ns inst gen (svcrt-ready-ver rt) 0 now-ms now-ms 0
+                                       (svcrt-win-count rt) (svcrt-win-start-ms rt) (svcrt-total-restarts rt)
+                                       nil 0 0 0 0 0 nil nil nil))
+                      (dep (notify-dependents (initplan-svcs (initsup-plan sup)) dom inst gen now-ms
+                                              (rt-put (initsup-rts sup) rt1) (initsup-notices sup))))
+                 (res/Ok (sup-with sup (car dep) (if (mem-i dom (initsup-health-set sup)) 0 (initsup-ready-since sup))
+                                   (initsup-exits-since sup) (initsup-meas sup) (initsup-stopping sup)
+                                   (initsup-failed-system sup) (cdr dep) (initsup-next-conf-id sup))))))))))
+
+  ;; Handle ERR_LIMIT from a lifecycle trap (Section 9.4): refuses during shutdown, preserves Root 16 state
+  ;; (STOPPED stays STOPPED with retry timer, BACKOFF stays BACKOFF) without counting a crash.
+  (def init-on-trap-limit ((sup InitSup) (dom i64) (now-ms i64)) -> (res/Result InitSup str)
+    (let* ((rt (init-rt-of sup dom)) (sv (init-svc-of (initplan-svcs (initsup-plan sup)) dom)))
+      (cond
+        ((or (null rt) (null sv)) (res/Err (sys/os-err "ERR_ENOENT" "unknown service dom_id")))
+        ((or (initsup-stopping sup) (initsup-failed-system sup))
+         (res/Err (sys/os-err "ERR_STATE" "ERR_LIMIT retry refused while stopping or failed")))
+        ((not (valid-id-p now-ms)) (res/Err (sys/os-err "ERR_ARG" "invalid timestamp")))
+        ((or (fx< now-ms (svcrt-start-ms rt)) (fx< now-ms (svcrt-last-hb-ms rt)) (fx< now-ms (svcrt-win-start-ms rt))
+             (and (fx> (svcrt-backoff-until-ms rt) 0) (fx< now-ms (svcrt-backoff-until-ms rt))))
+         (res/Err (sys/os-err "ERR_ARG" "non-monotonic ERR_LIMIT timestamp before active backoff or window")))
+        ((not (or (fx= (svcrt-state rt) 0) (fx= (svcrt-state rt) 3)))
+         (res/Err (sys/os-err "ERR_STATE" "ERR_LIMIT retry applies to STOPPED/BACKOFF launch attempts")))
+        (t (let* ((att (if (fx> (svcrt-win-count rt) 0) (fx- (svcrt-win-count rt) 1) 0))
+                  (dly (ba/os-ba-backoff-ms att (initsvc-backoff-base-ms sv) (initsvc-backoff-max-ms sv)))
+                  (rt1 (make-svcrt dom (svcrt-state rt) (svcrt-inst-id rt) (svcrt-gen rt) (svcrt-ready-ver rt) 0 0 0
+                                   (fx+ now-ms (if (fx< dly 0) (initsvc-backoff-base-ms sv) dly))
+                                   (svcrt-win-count rt) (svcrt-win-start-ms rt) (svcrt-total-restarts rt)
+                                   (svcrt-action-claimed rt) (svcrt-pending-conf-id rt) (svcrt-pending-kind rt)
+                                   (svcrt-q-inst rt) (svcrt-q-gen rt) 0 nil (svcrt-start-eligible rt) nil))
+                  (nt (make-initnotice "err-limit-retry" dom dom (svcrt-inst-id rt) (svcrt-gen rt)
+                                       "ERR_LIMIT retry scheduled with unchanged restart count")))
+             (res/Ok (sup-with sup (rt-put (initsup-rts sup) rt1) (initsup-ready-since sup)
+                               (initsup-exits-since sup) (initsup-meas sup) (initsup-stopping sup)
+                               (initsup-failed-system sup) (append (initsup-notices sup) (list nt))
+                               (initsup-next-conf-id sup))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. Single-owner quarantine, confirmation requests & claimed RELEASE/RESTART
+  ;; ---------------------------------------------------------------------------
+
+  ;; Canonical action digest for a RELEASE or RESTART confirmation request (Section 9.5).
+  (def init-confirm-digest ((boot-idx i64) (dom i64) (inst i64) (gen i64) (kind i64) (cid i64)) -> str
+    (let* (((sb !strbuf) (strbuf-push-str! (strbuf-new 50) "AOSCONF1"))
+           ((sb !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb 0) (fxand kind 255)))
+           ((sb !strbuf) (push-u64-le (push-u64-le (push-u64-le (push-u64-le (push-u64-le sb boot-idx) dom) inst) gen) cid)))
+      (sha256 (strbuf-to-str sb))))
+
+  ;; Issue a unique confirmation request bound to the service's current incarnation (refuses during stop/fail & RESTART on QUARANTINED).
+  (def init-issue-confirm ((sup InitSup) (dom i64) (kind i64)) -> (res/Result (pair InitSup ConfirmReq) str)
+    (let ((rt (init-rt-of sup dom)))
+      (cond
+        ((null rt) (res/Err (sys/os-err "ERR_ENOENT" "unknown service dom_id")))
+        ((or (initsup-stopping sup) (initsup-failed-system sup))
+         (res/Err (sys/os-err "ERR_STATE" "confirmation refused while supervisor stopping or failed")))
+        ((svcrt-action-claimed rt) (res/Err (sys/os-err "ERR_STATE" "service already has an active action claim")))
+        ((and (fx= kind 1) (not (fx= (svcrt-state rt) 4)))
+         (res/Err (sys/os-err "ERR_STATE" "RELEASE requires service in QUARANTINED state")))
+        ((and (fx= kind 2) (fx= (svcrt-state rt) 4))
+         (res/Err (sys/os-err "ERR_STATE" "RESTART refused for QUARANTINED service (use RELEASE)")))
+        ((and (fx= kind 2) (not (or (fx= (svcrt-state rt) 1) (fx= (svcrt-state rt) 2) (fx= (svcrt-state rt) 3))))
+         (res/Err (sys/os-err "ERR_STATE" "RESTART requires a live non-quarantined service")))
+        ((not (or (fx= kind 1) (fx= kind 2))) (res/Err (sys/os-err "ERR_ARG" "unknown confirmation kind")))
+        (t (let* ((cid (initsup-next-conf-id sup))
+                  (ti (if (fx= kind 1) (svcrt-q-inst rt) (svcrt-inst-id rt)))
+                  (tg (if (fx= kind 1) (svcrt-q-gen rt) (svcrt-gen rt)))
+                  (dig (init-confirm-digest (initsup-boot-index sup) dom ti tg kind cid))
+                  (req (make-confirmreq cid (initsup-boot-index sup) dom ti tg kind dig))
+                  (rt1 (make-svcrt dom (svcrt-state rt) (svcrt-inst-id rt) (svcrt-gen rt) (svcrt-ready-ver rt)
+                                   (svcrt-ready-at-ms rt) (svcrt-start-ms rt) (svcrt-last-hb-ms rt)
+                                   (svcrt-backoff-until-ms rt) (svcrt-win-count rt) (svcrt-win-start-ms rt)
+                                   (svcrt-total-restarts rt) nil cid kind (svcrt-q-inst rt) (svcrt-q-gen rt)
+                                   (svcrt-stop-deadline-ms rt) (svcrt-kill-pending rt) (svcrt-start-eligible rt)
+                                   (svcrt-unprepared-resv rt))))
+             (res/Ok (cons (sup-with sup (rt-put (initsup-rts sup) rt1) (initsup-ready-since sup)
+                                     (initsup-exits-since sup) (initsup-meas sup) (initsup-stopping sup)
+                                     (initsup-failed-system sup) (initsup-notices sup) (fx+ cid 1))
+                           req)))))))
+
+  ;; Atomically claim RELEASE after receipt burn: validates QUARANTINED target + conf-id, marks action-claimed,
+  ;; moves QUARANTINED + RELEASE -> STOPPED -> STARTING with reserved fresh (new-inst, new-gen) (Section 9.5).
+  (def init-claim-release ((sup InitSup) (dom i64) (inst i64) (gen i64) (conf-id i64)
+                           (new-inst i64) (new-gen i64) (now-ms i64)) -> (res/Result InitSup str)
+    (let* ((rt (init-rt-of sup dom)) (sv (init-svc-of (initplan-svcs (initsup-plan sup)) dom)))
+      (cond
+        ((or (null rt) (null sv)) (res/Err (sys/os-err "ERR_ENOENT" "unknown service dom_id")))
+        ((or (initsup-stopping sup) (initsup-failed-system sup))
+         (res/Err (sys/os-err "ERR_STATE" "RELEASE claim refused while supervisor stopping or failed")))
+        ((or (not (ba/os-ba-valid-id-p new-inst)) (not (ba/os-ba-valid-id-p new-gen)) (fx<= new-gen gen) (not (ba/os-ba-valid-id-p now-ms)))
+         (res/Err (sys/os-err "ERR_ARG" "invalid reserved attempt identity, non-monotonic new-gen, or timestamp")))
+        ((svcrt-action-claimed rt) (res/Err (sys/os-err "ERR_STATE" "action slot already claimed for this incarnation")))
+        ((not (deps-ready-p sup (initsvc-requires sv)))
+         (res/Err (sys/os-err "ERR_STATE" "service dependencies not READY for RELEASE")))
+        ((or (not (fx= (svcrt-state rt) 4)) (not (fx= (svcrt-q-inst rt) inst)) (not (fx= (svcrt-q-gen rt) gen))
+             (not (fx= (svcrt-pending-kind rt) 1)) (not (fx= (svcrt-pending-conf-id rt) conf-id)))
+         (res/Err (sys/os-err "ERR_STALE" "RELEASE claim target or confirmation_id mismatch")))
+        (t (let* ((s0 (ba/os-ba-svc-step 4 6 0)) (s1 (ba/os-ba-svc-step s0 1 0)))
+             (if (or (fx< s0 0) (fx< s1 0)) (res/Err (sys/os-err "ERR_STATE" "Root 16 rejected RELEASE sequence"))
+               (let* ((rt1 (make-svcrt dom s1 new-inst new-gen (fx+ (svcrt-ready-ver rt) 1) 0 now-ms now-ms 0
+                                       (svcrt-win-count rt) (svcrt-win-start-ms rt) (svcrt-total-restarts rt)
+                                       t 0 0 0 0 0 nil nil t))
+                      (dep (notify-dependents (initplan-svcs (initsup-plan sup)) dom new-inst new-gen now-ms
+                                              (rt-put (initsup-rts sup) rt1) (initsup-notices sup)))
+                      (in-hs (mem-i dom (initsup-health-set sup))))
+                 (res/Ok (sup-with sup (car dep) (if in-hs 0 (initsup-ready-since sup)) (initsup-exits-since sup)
+                                   (initsup-meas sup) (initsup-stopping sup) (initsup-failed-system sup)
+                                   (cdr dep) (initsup-next-conf-id sup))))))))))
+
+  ;; Atomically claim manual RESTART after receipt burn: refuses QUARANTINED (ERR_STATE), retires old incarnation
+  ;; via clean stop (zero restart-budget debit), reserves fresh (new-inst, new-gen) in STARTING (Section 9.5).
+  (def init-claim-restart ((sup InitSup) (dom i64) (inst i64) (gen i64) (conf-id i64)
+                           (new-inst i64) (new-gen i64) (now-ms i64)) -> (res/Result InitSup str)
+    (let* ((rt (init-rt-of sup dom)) (sv (init-svc-of (initplan-svcs (initsup-plan sup)) dom)))
+      (cond
+        ((or (null rt) (null sv)) (res/Err (sys/os-err "ERR_ENOENT" "unknown service dom_id")))
+        ((or (initsup-stopping sup) (initsup-failed-system sup))
+         (res/Err (sys/os-err "ERR_STATE" "RESTART claim refused while supervisor stopping or failed")))
+        ((fx= (svcrt-state rt) 4) (res/Err (sys/os-err "ERR_STATE" "RESTART refused on QUARANTINED service")))
+        ((or (not (ba/os-ba-valid-id-p new-inst)) (not (ba/os-ba-valid-id-p new-gen)) (fx<= new-gen gen) (not (ba/os-ba-valid-id-p now-ms)))
+         (res/Err (sys/os-err "ERR_ARG" "invalid reserved attempt identity, non-monotonic new-gen, or timestamp")))
+        ((svcrt-action-claimed rt) (res/Err (sys/os-err "ERR_STATE" "action slot already claimed for this incarnation")))
+        ((not (deps-ready-p sup (initsvc-requires sv)))
+         (res/Err (sys/os-err "ERR_STATE" "service dependencies not READY for RESTART")))
+        ((or (not (fx= (svcrt-inst-id rt) inst)) (not (fx= (svcrt-gen rt) gen))
+             (not (fx= (svcrt-pending-kind rt) 2)) (not (fx= (svcrt-pending-conf-id rt) conf-id)))
+         (res/Err (sys/os-err "ERR_STALE" "RESTART claim target or confirmation_id mismatch")))
+        (t (let* ((st (svcrt-state rt))
+                  (s-stop (ba/os-ba-svc-step st 5 0))
+                  (s0 (if (fx= s-stop 6) (ba/os-ba-svc-step 6 3 1) s-stop))
+                  (s1 (ba/os-ba-svc-step s0 1 0)))
+             (if (or (fx< s-stop 0) (fx< s0 0) (fx< s1 0))
+                 (res/Err (sys/os-err "ERR_STATE" "Root 16 rejected clean RESTART sequence"))
+               (let* ((rt1 (make-svcrt dom s1 new-inst new-gen (fx+ (svcrt-ready-ver rt) 1) 0 now-ms now-ms 0
+                                       (svcrt-win-count rt) (svcrt-win-start-ms rt) (svcrt-total-restarts rt)
+                                       t 0 0 0 0 0 nil nil t))
+                      (dep (notify-dependents (initplan-svcs (initsup-plan sup)) dom new-inst new-gen now-ms
+                                              (rt-put (initsup-rts sup) rt1) (initsup-notices sup)))
+                      (in-hs (mem-i dom (initsup-health-set sup))))
+                 (res/Ok (sup-with sup (car dep) (if in-hs 0 (initsup-ready-since sup))
+                                   (if in-hs (fx+ (initsup-exits-since sup) 1) (initsup-exits-since sup))
+                                   (initsup-meas sup) (initsup-stopping sup) (initsup-failed-system sup)
+                                   (cdr dep) (initsup-next-conf-id sup))))))))))
+
+  ;; Clear unprepared-resv on a claimed STARTING service once kernel pkg-prepare-for-init materializes its DomSlot.
+  (def init-mark-claim-prepared ((sup InitSup) (dom i64) (inst i64) (gen i64)) -> (res/Result InitSup str)
+    (let ((rt (init-rt-of sup dom)))
+      (cond
+        ((null rt) (res/Err (sys/os-err "ERR_ENOENT" "unknown service dom_id")))
+        ((or (not (fx= (svcrt-state rt) 1)) (not (svcrt-action-claimed rt))
+             (not (fx= (svcrt-inst-id rt) inst)) (not (fx= (svcrt-gen rt) gen)))
+         (res/Err (sys/os-err "ERR_STALE" "service is not a matching claimed STARTING reservation")))
+        (t (let ((rt1 (make-svcrt dom 1 inst gen (svcrt-ready-ver rt) (svcrt-ready-at-ms rt)
+                                  (svcrt-start-ms rt) (svcrt-last-hb-ms rt) (svcrt-backoff-until-ms rt)
+                                  (svcrt-win-count rt) (svcrt-win-start-ms rt) (svcrt-total-restarts rt)
+                                  t (svcrt-pending-conf-id rt) (svcrt-pending-kind rt) (svcrt-q-inst rt)
+                                  (svcrt-q-gen rt) (svcrt-stop-deadline-ms rt) (svcrt-kill-pending rt)
+                                  (svcrt-start-eligible rt) nil)))
+             (res/Ok (sup-with sup (rt-put (initsup-rts sup) rt1) (initsup-ready-since sup) (initsup-exits-since sup)
+                               (initsup-meas sup) (initsup-stopping sup) (initsup-failed-system sup)
+                               (initsup-notices sup) (initsup-next-conf-id sup))))))))
+
+  ;; Abort a claimed RELEASE/RESTART attempt on verify/hydration/early-exit failure via Root 17 EXIT-POLICY-KILL (4)
+  ;; -> QUARANTINE and Root 16 STARTING + EXIT -> QUARANTINED, retaining failed (inst, gen) and advancing stop wave at now-ms.
+  (def init-action-abort-quarantine ((sup InitSup) (dom i64) (inst i64) (gen i64) (now-ms i64)) -> (res/Result InitSup str)
+    (let* ((rt (init-rt-of sup dom)) (sv (init-svc-of (initplan-svcs (initsup-plan sup)) dom)))
+      (cond
+        ((or (null rt) (null sv)) (res/Err (sys/os-err "ERR_ENOENT" "unknown service dom_id")))
+        ((or (fx< gen 1) (fx> gen 4503599627370495) (fx< now-ms 1) (fx> now-ms 4503599627370495))
+         (res/Err (sys/os-err "ERR_ARG" "invalid abort gen or timestamp")))
+        ((or (fx< now-ms (svcrt-start-ms rt)) (fx< now-ms (svcrt-last-hb-ms rt)) (fx< now-ms (svcrt-win-start-ms rt)))
+         (res/Err (sys/os-err "ERR_ARG" "non-monotonic abort timestamp before service start_ms, last_hb_ms, or win_start_ms")))
+        ((and (initsup-stopping sup) (fx< now-ms (initsup-stop-now-ms sup)))
+         (res/Err (sys/os-err "ERR_ARG" "non-monotonic timestamp during shutdown")))
+        ((or (not (fx= (svcrt-state rt) 1)) (not (svcrt-action-claimed rt))
+             (not (fx= (svcrt-inst-id rt) inst)) (fx<= gen (svcrt-gen rt)))
+         (res/Err (sys/os-err "ERR_STATE" "abort requires matching action-claimed STARTING attempt with fresh gen")))
+        (t (let* ((act (ba/os-ba-restart-action (initsvc-policy sv) 4 (initsvc-crit sv) (initsup-trial sup)
+                                                1 (initsvc-max-restarts sv)))
+                  (ns (ba/os-ba-svc-step 1 3 act)))
+             (if (or (not (fx= act 2)) (not (fx= ns 4)))
+                 (res/Err (sys/os-err "ERR_STATE" "Root 17/16 failed to map POLICY-KILL to QUARANTINED"))
+               (let* ((rt1 (make-svcrt dom 4 inst gen (fx+ (svcrt-ready-ver rt) 1) 0 0 0 0
+                                       (svcrt-win-count rt) (svcrt-win-start-ms rt) (svcrt-total-restarts rt)
+                                       nil 0 0 inst gen 0 nil nil nil))
+                      (dep (notify-dependents (initplan-svcs (initsup-plan sup)) dom inst gen now-ms
+                                              (rt-put (initsup-rts sup) rt1) (initsup-notices sup)))
+                      (in-hs (mem-i dom (initsup-health-set sup)))
+                      (s1 (sup-with sup (car dep) (if in-hs 0 (initsup-ready-since sup))
+                                    (if in-hs (fx+ (initsup-exits-since sup) 1) (initsup-exits-since sup))
+                                    (initsup-meas sup) (initsup-stopping sup) (initsup-failed-system sup)
+                                    (cdr dep) (initsup-next-conf-id sup))))
+                 (if (initsup-stopping s1) (res/Ok (advance-stop-wave s1 now-ms)) (res/Ok s1)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. Wave-by-wave reverse-topological orderly shutdown with per-service deadlines
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when state s is terminal-stopped for shutdown wave gating (STOPPED, QUARANTINED, or FAILED).
+  (def- stopped-st-p ((s i64)) -> bool (or (fx= s 0) (fx= s 4) (fx= s 5)))
+
+  ;; Add delta (+1 or -1) to active-dependent count for every req in reqs in O(|reqs|).
+  (def- add-dep-counts ((reqs (list i64)) (delta i64) (cnts (!map i64 i64))) -> (!map i64 i64)
+    (if (null reqs) cnts
+      (let ((r (car reqs)))
+        (add-dep-counts (cdr reqs) delta (put cnts r (fx+ (get-or cnts r 0) delta))))))
+
+  ;; Count non-stopped dependents for every dependency dom_id in one O(V + E) pass.
+  (def- build-active-dep-counts ((svcs (list InitSvc)) (rm (map i64 SvcRt)) (cnts (!map i64 i64))) -> (!map i64 i64)
+    (if (null svcs) cnts
+      (let* ((sv (car svcs)) (d (initsvc-dom-id sv)))
+        (if (and (has rm d) (not (stopped-st-p (svcrt-state (get rm d)))))
+            (build-active-dep-counts (cdr svcs) rm (add-dep-counts (initsvc-requires sv) 1 cnts))
+          (build-active-dep-counts (cdr svcs) rm cnts)))))
+
+  ;; Issue STOP only to eligible active services whose dependents have all stopped, using per-service deadlines.
+  (def- advance-stop-wave ((sup InitSup) (now-ms i64)) -> InitSup
+    (let* ((ord (reverse (initsup-start-order sup)))
+           (st (stop-wave (initplan-svcs (initsup-plan sup)) ord (initsup-rts sup) (initsup-notices sup)
+                          now-ms (initsup-stop-dl-map sup) (initsup-stop-default-dl sup))))
+      (make-initsup (initsup-plan sup) (initsup-boot-index sup) (initsup-boot-nonce sup) (initsup-choice sup)
+                    (initsup-aosu1 sup) (initsup-handoff-ms sup) (initsup-c3-state sup) (initsup-reset-ran sup)
+                    (initsup-reset-digest sup) (initsup-trial sup) (car st) (initsup-start-order sup)
+                    (initsup-health-set sup) 0 (initsup-exits-since sup) (initsup-meas sup) t
+                    (initsup-stop-dl-map sup) (initsup-stop-default-dl sup) now-ms
+                    (initsup-failed-system sup) (cdr st) (initsup-next-conf-id sup))))
+
+  ;; Fold predicate validating one per-service stop deadline in [1, 4294967295] without closure allocation.
+  (def- dl-entry-ok ((ok bool) (k i64) (v i64)) -> bool (and ok (fx>= v 1) (fx<= v 4294967295)))
+
+  ;; True when every per-service stop deadline in dl-map fits u32 [1, 4294967295] (prevents fixnum wraparound).
+  (def- dl-map-ok-p ((dl-map (map i64 i64))) -> bool
+    (if (fx= (len dl-map) 0) t (map-fold dl-entry-ok t dl-map)))
+
+  ;; Begin wave-by-wave reverse-topological orderly shutdown with per-service deadline map (refuses re-entry while already stopping).
+  (def init-begin-stop-per-svc ((sup InitSup) (now-ms i64) (dl-map (map i64 i64)) (default-dl i64)) -> (res/Result InitSup str)
+    (cond
+      ((initsup-stopping sup) (res/Err (sys/os-err "ERR_STATE" "orderly shutdown already in progress")))
+      ((or (not (valid-id-p now-ms)) (fx< default-dl 1) (fx> default-dl 4294967295) (not (dl-map-ok-p dl-map)))
+       (res/Err (sys/os-err "ERR_ARG" "invalid stop timestamp, default deadline, or per-service deadline")))
+      (t (let* ((ord (reverse (initsup-start-order sup)))
+                (st (stop-wave (initplan-svcs (initsup-plan sup)) ord (initsup-rts sup) (initsup-notices sup)
+                               now-ms dl-map default-dl)))
+           (res/Ok (make-initsup (initsup-plan sup) (initsup-boot-index sup) (initsup-boot-nonce sup) (initsup-choice sup)
+                                 (initsup-aosu1 sup) (initsup-handoff-ms sup) (initsup-c3-state sup) (initsup-reset-ran sup)
+                                 (initsup-reset-digest sup) (initsup-trial sup) (car st) (initsup-start-order sup)
+                                 (initsup-health-set sup) 0 (initsup-exits-since sup) (initsup-meas sup) t
+                                 dl-map default-dl now-ms (initsup-failed-system sup) (cdr st) (initsup-next-conf-id sup)))))))
+
+  ;; Begin wave-by-wave reverse-topological orderly shutdown with a default per-service deadline.
+  (def init-begin-stop ((sup InitSup) (now-ms i64) (deadline-ms i64)) -> (res/Result InitSup str)
+    (init-begin-stop-per-svc sup now-ms (map) deadline-ms))
+
+  ;; O(V + E) loop behind stop-wave: updates rm and decrements act-dep when BACKOFF transitions immediately to STOPPED.
+  (def- stop-wave-loop ((smap (map i64 InitSvc)) (ord (list i64)) (rm (map i64 SvcRt)) (act-dep (!map i64 i64))
+                        (rev-ns (list InitNotice)) (now-ms i64) (dl-map (map i64 i64)) (def-dl i64))
+    -> (pair (map i64 SvcRt) (list InitNotice))
+    (if (null ord) (cons rm rev-ns)
+      (let ((d (car ord)))
+        (if (or (not (has rm d)) (fx> (get-or act-dep d 0) 0))
+            (stop-wave-loop smap (cdr ord) rm act-dep rev-ns now-ms dl-map def-dl)
+          (let ((rt (get rm d)))
+            (if (not (or (fx= (svcrt-state rt) 1) (fx= (svcrt-state rt) 2) (fx= (svcrt-state rt) 3)))
+                (stop-wave-loop smap (cdr ord) rm act-dep rev-ns now-ms dl-map def-dl)
+              (let* ((nst (ba/os-ba-svc-step (svcrt-state rt) 5 0))
+                     (dly0 (get-or dl-map d def-dl)) (dly (if (and (fx>= dly0 1) (fx<= dly0 4294967295)) dly0 def-dl))
+                     (rt1 (make-svcrt d nst (svcrt-inst-id rt) (svcrt-gen rt) (svcrt-ready-ver rt) 0
+                                      (svcrt-start-ms rt) (svcrt-last-hb-ms rt) 0 (svcrt-win-count rt)
+                                      (svcrt-win-start-ms rt) (svcrt-total-restarts rt)
+                                      nil 0 0 0 0
+                                      (if (fx= nst 6) (fx+ now-ms dly) 0) nil nil
+                                      (and (fx= (svcrt-state rt) 1) (svcrt-unprepared-resv rt))))
+                     (nt (make-initnotice "stop-request" d d (svcrt-inst-id rt) (svcrt-gen rt) "orderly shutdown stop"))
+                     ((ad2 (!map i64 i64))
+                      (if (and (stopped-st-p nst) (has smap d))
+                          (add-dep-counts (initsvc-requires (get smap d)) -1 act-dep)
+                        act-dep)))
+                (stop-wave-loop smap (cdr ord) (put rm d rt1) ad2 (cons nt rev-ns) now-ms dl-map def-dl))))))))
+
+  ;; Walk reverse-topo order in O(V + E), moving eligible STARTING/READY -> STOPPING and BACKOFF -> STOPPED.
+  (def- stop-wave ((svcs (list InitSvc)) (ord (list i64)) (rts (list SvcRt)) (ns (list InitNotice))
+                   (now-ms i64) (dl-map (map i64 i64)) (def-dl i64)) -> (pair (list SvcRt) (list InitNotice))
+    (let* ((rm (build-rt-map rts (map)))
+           (smap (build-svc-map svcs (map)))
+           ((ad (!map i64 i64)) (build-active-dep-counts svcs rm (map)))
+           (p (stop-wave-loop smap ord rm ad nil now-ms dl-map def-dl)))
+      (if (null (cdr p)) (cons rts ns) (cons (rebuild-rts rts (car p) nil) (append-rev-notices ns (cdr p))))))
+
+  ;; Complete stop immediately for a STOPPING unhydrated pre-prepare reservation (kernel-wrapper-only; enforces shutdown monotonicity).
+  (def init-cancel-reserved-stop ((sup InitSup) (dom i64) (inst i64) (gen i64) (now-ms i64)) -> (res/Result InitSup str)
+    (let ((rt (init-rt-of sup dom)))
+      (cond
+        ((not (initsup-stopping sup)) (res/Err (sys/os-err "ERR_STATE" "supervisor is not in orderly shutdown")))
+        ((or (not (ba/os-ba-valid-id-p now-ms)) (fx< now-ms (initsup-stop-now-ms sup)))
+         (res/Err (sys/os-err "ERR_ARG" "non-monotonic or invalid timestamp during shutdown")))
+        ((or (null rt) (not (fx= (svcrt-state rt) 6)) (not (fx= (svcrt-inst-id rt) inst)) (not (fx= (svcrt-gen rt) gen)))
+         (res/Err (sys/os-err "ERR_STALE" "service is not STOPPING at reserved incarnation")))
+        ((not (svcrt-unprepared-resv rt))
+         (res/Err (sys/os-err "ERR_STATE" "service is not an unprepared pre-prepare claimed reservation")))
+        (t (let* ((rt1 (make-svcrt dom 0 inst gen (svcrt-ready-ver rt) 0 (svcrt-start-ms rt) (svcrt-last-hb-ms rt) 0
+                                   (svcrt-win-count rt) (svcrt-win-start-ms rt) (svcrt-total-restarts rt) nil 0 0 0 0 0 nil nil nil))
+                  (s1 (sup-with sup (rt-put (initsup-rts sup) rt1) (initsup-ready-since sup) (initsup-exits-since sup)
+                                (initsup-meas sup) t (initsup-failed-system sup)
+                                (append (initsup-notices sup)
+                                        (list (make-initnotice "stop-cancelled-resv" dom dom inst gen "pre-prepare reservation cancelled")))
+                                (initsup-next-conf-id sup))))
+             (res/Ok (advance-stop-wave s1 now-ms)))))))
+
+  ;; Mark any STOPPING service past its stop deadline as kill-pending in O(V), advancing stop-now-ms; returns (sup' . kill-doms).
+  (def init-step-stop-deadlines ((sup InitSup) (now-ms i64)) -> (pair InitSup (list i64))
+    (let* ((eff (if (and (fx>= now-ms 1) (fx<= now-ms 4503599627370495)) now-ms 0))
+           (r (scan-kill-pending (initsup-rts sup) eff nil nil nil))
+           (sn0 (initsup-stop-now-ms sup)) (sn (if (fx> eff sn0) eff sn0)))
+      (cons (make-initsup (initsup-plan sup) (initsup-boot-index sup) (initsup-boot-nonce sup) (initsup-choice sup)
+                          (initsup-aosu1 sup) (initsup-handoff-ms sup) (initsup-c3-state sup) (initsup-reset-ran sup)
+                          (initsup-reset-digest sup) (initsup-trial sup) (car (car r)) (initsup-start-order sup)
+                          (initsup-health-set sup) (initsup-ready-since sup) (initsup-exits-since sup)
+                          (initsup-meas sup) (initsup-stopping sup) (initsup-stop-dl-map sup)
+                          (initsup-stop-default-dl sup) sn (initsup-failed-system sup)
+                          (append-rev-notices (initsup-notices sup) (cdr r))
+                          (initsup-next-conf-id sup))
+            (cdr (car r)))))
+
+  ;; Scan SvcRt rows for expired stop deadlines in O(V), accumulating new notices in reverse.
+  (def- scan-kill-pending ((rts (list SvcRt)) (now i64) (acc (list SvcRt)) (kills (list i64))
+                           (rev-ns (list InitNotice))) -> (pair (pair (list SvcRt) (list i64)) (list InitNotice))
+    (if (null rts) (cons (cons (reverse acc) (reverse kills)) rev-ns)
+      (let ((rt (car rts)))
+        (if (and (fx= (svcrt-state rt) 6) (not (svcrt-kill-pending rt)) (not (svcrt-unprepared-resv rt))
+                 (fx> (svcrt-stop-deadline-ms rt) 0) (fx>= now (svcrt-stop-deadline-ms rt)))
+            (let ((rt1 (make-svcrt (svcrt-dom-id rt) 6 (svcrt-inst-id rt) (svcrt-gen rt) (svcrt-ready-ver rt)
+                                   0 (svcrt-start-ms rt) (svcrt-last-hb-ms rt) 0 (svcrt-win-count rt)
+                                   (svcrt-win-start-ms rt) (svcrt-total-restarts rt) nil 0 0 0 0
+                                   (svcrt-stop-deadline-ms rt) t nil nil))
+                  (nt (make-initnotice "kill-pending" (svcrt-dom-id rt) (svcrt-dom-id rt)
+                                       (svcrt-inst-id rt) (svcrt-gen rt) "stop deadline exceeded")))
+              (scan-kill-pending (cdr rts) now (cons rt1 acc) (cons (svcrt-dom-id rt) kills) (cons nt rev-ns)))
+          (scan-kill-pending (cdr rts) now (cons rt acc) kills rev-ns)))))
+
+  ;; True when every service is in STOPPED (0), QUARANTINED (4), or FAILED (5) (no active/stopping/backoff).
+  (def init-all-stopped-p ((sup InitSup)) -> bool
+    (all-stopped-loop (initsup-rts sup)))
+
+  ;; Loop checking stopped states.
+  (def- all-stopped-loop ((rts (list SvcRt))) -> bool
+    (or (null rts) (and (or (fx= (svcrt-state (car rts)) 0) (fx= (svcrt-state (car rts)) 4)
+                            (fx= (svcrt-state (car rts)) 5))
+                        (all-stopped-loop (cdr rts)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 9. Health check (Root 8) & Section 9.7 least-privilege capability table
+  ;; ---------------------------------------------------------------------------
+
+  ;; Map-backed loop for count-hs-ready in O(V).
+  (def- count-hs-ready-loop ((rm (map i64 SvcRt)) (hs (list i64)) (n i64)) -> i64
+    (if (null hs) n
+      (let ((d (car hs)))
+        (count-hs-ready-loop rm (cdr hs)
+          (if (and (has rm d) (let ((rt (get rm d))) (and (fx= (svcrt-state rt) 2) (fx> (svcrt-ready-at-ms rt) 0))))
+              (fx+ n 1) n)))))
+
+  ;; Count health-set members currently READY with valid ready-at-ms > 0 in O(V).
+  (def- count-hs-ready ((rts (list SvcRt)) (hs (list i64)) (n i64)) -> i64
+    (if (null hs) n (count-hs-ready-loop (build-rt-map rts (map)) hs n)))
+
+  ;; Evaluate Root 8 (os-ba-confirm-ok) over the health set plus trial deadline; on non-A/B profiles with an empty
+  ;; critical set (nc == 0), confirms os.init itself (1-of-1 settled since handoff_ms) for RAM-only C6.
+  (def init-health-ok-p ((sup InitSup) (st-run i64) (now-ms i64) (first-issuance bool)) -> bool
+    (let* ((pl (initsup-plan sup)) (hs (initsup-health-set sup)) (nc (len hs))
+           (nr (count-hs-ready (initsup-rts sup) hs 0))
+           (rs (initsup-ready-since sup)) (es (initsup-exits-since sup))
+           (ho-ms (initsup-handoff-ms sup)) (dl-ms (initplan-trial-deadline-ms pl))
+           (setl (initplan-trial-settle-ms pl))
+           (is-trial (or (fx= (initsup-trial sup) 1) (fx= st-run 1)))
+           (dl-ok (and (fx>= dl-ms 0) (fx<= dl-ms (fx- (ba/BA-MAX-ID) ho-ms)) (fx< now-ms (fx+ ho-ms dl-ms)))))
+      (and (not (initsup-stopping sup)) (not (initsup-failed-system sup))
+           (if (and (fx= nc 0) (not is-trial) (not (initplan-has-ab pl)))
+               (and (fx= (sm/sm-init-health-ok 1 1 0 now-ms ho-ms setl) 1)
+                    (ba/os-ba-confirm-ok st-run 1 1 0 now-ms ho-ms setl))
+             (and (fx>= nc 1) (fx>= rs 1)
+                  (or (not first-issuance) (not is-trial) dl-ok)
+                  (fx= (sm/sm-init-health-ok nc nr es now-ms rs setl) 1)
+                  (ba/os-ba-confirm-ok st-run nc nr es now-ms rs setl))))))
+
+  ;; Authoritative Section 9.7 capability table minted to os.init (dom=2) for plan (commit-req true on every system boot).
+  (def init-self-caps ((plan InitPlan)) -> InitSelfCaps
+    (make-initselfcaps t (initplan-has-store plan) (initplan-has-store plan) t
+                       (initplan-has-tpm plan) (if (initplan-has-net plan) (initplan-update-grant-id plan) 0)
+                       (initplan-has-net plan) nil nil nil nil))
+
+  ;; Independently assert Section 9.7 least-privilege invariants (incl. commit-req & update-grant-id exact match).
+  (def init-self-caps-least-priv-p ((caps InitSelfCaps) (plan InitPlan)) -> bool
+    (and (initselfcaps-lifecycle caps) (initselfcaps-commit-req caps)
+         (eq (initselfcaps-fs-staging-root caps) (initplan-has-store plan))
+         (eq (initselfcaps-fs-system-ro caps) (initplan-has-store plan))
+         (eq (initselfcaps-ks-counter caps) (initplan-has-tpm plan))
+         (eq (initselfcaps-net-admin caps) (initplan-has-net plan))
+         (fx= (initselfcaps-net-update-gid caps) (if (initplan-has-net plan) (initplan-update-grant-id plan) 0))
+         (not (initselfcaps-user-space-caps caps)) (not (initselfcaps-slot-write-caps caps))
+         (not (initselfcaps-ks-reset-cap caps)) (not (initselfcaps-hw-secrets caps)))))

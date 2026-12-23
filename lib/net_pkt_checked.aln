@@ -1,0 +1,610 @@
+;;; Pure, zero-alloc, strictly linear O(n) Ethernet II + 802.1Q/802.1ad VLAN +
+;;; IPv4 (RFC 791) + IPv6 (RFC 8200) + TCP (RFC 9293) / UDP (RFC 768) / ICMPv4 /
+;;; ICMPv6 Wire Packet Framing Anti-CVE Checked Validator and Canonical Ethernet II
+;;; + IPv4 + UDP Encoder (`--caps none --strict-types`, ZERO imports, Wasm32
+;;; `--wasm-no-tail-call` safe).
+;;; Honest Scope: validates L2 Ethernet II framing (up to 2 stacked 802.1Q/802.1ad
+;;; VLAN tags), L3 IPv4 (IHL, total_len, RFC 1071 header checksum, IPv4 options
+;;; TLV, fragmentation & 16-bit reassembly offset overflow), L3 IPv6 (payload_len,
+;;; bounded extension header chain Hop-by-Hop/Routing/Fragment/Destination Options,
+;;; unconditional RFC 5095 Routing Header Type 0 rejection), and L4 TCP (data
+;;; offset, strict anti-smuggling flag checks, bounded TLV options anti-loop),
+;;; UDP (length framing), and ICMPv4/ICMPv6 (8B header). Stateful reassembly,
+;;; TCP/UDP pseudo-header checksums, and L7 dissection remain out of scope.
+;;; Policy Flags (0..63):
+;;;   1 = NET-FLAG-HAS-ETH           (14B Ethernet II + 0..2 VLAN tags before L3)
+;;;   2 = NET-FLAG-VERIFY-IPV4-CSUM  (verify RFC 1071 IPv4 header checksum -> -5)
+;;;   4 = NET-FLAG-FORBID-FRAGMENTS  (reject IPv4 MF/frag_off!=0 & IPv6 Frag -> -6)
+;;;   8 = NET-FLAG-FORBID-L3-OPTIONS (reject IPv4 IHL>5 & IPv6 ext hdrs -> -7;
+;;;                                   IPv6 Routing Header Type 0 ALWAYS -> -7)
+;;;  16 = NET-FLAG-STRICT-TCP-FLAGS  (reject SYN+FIN/SYN+RST/FIN+RST/NULL/XMAS/
+;;;                                   URG-with-uptr==0 -> -9)
+;;;  32 = NET-FLAG-FORBID-TRAILING   (reject trailing bytes past L3 end -> -10,
+;;;                                   and UDP udp_len != l4_len -> -8)
+;;; Error Codes (0 = valid, -1..-12 = deterministic failure):
+;;;   -1  invalid flags (outside 0..63), caps (<= 0), slice, or short meta (< 10)
+;;;   -2  truncated Ethernet/VLAN/L3 header, VLAN depth > 2, or bad EtherType
+;;;   -3  invalid IP version (!= 4, 6) or mismatch against Ethernet EtherType
+;;;   -4  invalid IPv4/IPv6 length framing (IHL < 5, total_len/payload_len OOB)
+;;;   -5  IPv4 RFC 1071 checksum mismatch or malformed IPv4 options TLV
+;;;   -6  forbidden IPv4/IPv6 fragmentation, reassembly overflow (>65535), non-8B-aligned
+;;;       non-final fragment, RFC 1858 IPv4 TCP frag_off==1, or short/duplicate IPv6 Frag
+;;;   -7  IPv6 ext-hdr cap/truncation/order/duplicate (Hop-by-Hop not first, dup Routing,
+;;;       >2 DestOpts), RFC 5095 RH0, or forbidden L3 options
+;;;   -8  malformed UDP or version-matched ICMPv4/ICMPv6 header/length
+;;;   -9  malformed TCP header/data_offset/options TLV/option cap/strict flags
+;;;  -10  trailing bytes beyond L3 packet end (or IPv6 NoNext) under NET-FLAG-FORBID-TRAILING
+;;;  -11  L4 payload length exceeds max-payload
+;;;  -12  invalid encoder arguments or dst too small (-size/-check return -12; -into returns dst unchanged)
+;;; Meta !i64-vec layout (10 slots):
+;;;   [0]=rc (0 or -1..-11), [1]=ip_version (4/6), [2]=l4_proto, [3]=vlan_count (0..2),
+;;;   [4]=l3_off, [5]=l4_off, [6]=payload_off, [7]=payload_len,
+;;;   [8]=src_port (or ICMP type), [9]=dst_port (or ICMP code).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module net_pkt_checked
+  (export NET-FLAG-HAS-ETH NET-FLAG-VERIFY-IPV4-CSUM NET-FLAG-FORBID-FRAGMENTS
+          NET-FLAG-FORBID-L3-OPTIONS NET-FLAG-STRICT-TCP-FLAGS NET-FLAG-FORBID-TRAILING
+          net-pkt-flags-valid? net-pkt-meta-new net-pkt-meta-rc net-pkt-err-msg
+          net-ipv4-checksum net-pkt-validate-into net-pkt-validate net-pkt-valid?
+          net-pkt-encode-eth-ipv4-udp-size net-pkt-encode-eth-ipv4-udp-check
+          net-pkt-encode-eth-ipv4-udp-into net-pkt-encode-eth-ipv4-udp)
+
+  ;; 1. Constants, Overflow-Free Bounds, Readers/Writers & 10-Slot Metadata
+  (def NET-FLAG-HAS-ETH () -> i64 1)
+  (def NET-FLAG-VERIFY-IPV4-CSUM () -> i64 2)
+  (def NET-FLAG-FORBID-FRAGMENTS () -> i64 4)
+  (def NET-FLAG-FORBID-L3-OPTIONS () -> i64 8)
+  (def NET-FLAG-STRICT-TCP-FLAGS () -> i64 16)
+  (def NET-FLAG-FORBID-TRAILING () -> i64 32)
+
+  (def- check-span ((n i64) (off i64) (slen i64)) -> bool
+    (and (>= n 0) (>= off 0) (<= off n) (>= slen 0) (<= slen (- n off))))
+
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  (def- get-be16 ((buf &u8-vec) (p i64)) -> i64
+    (+ (* (get-u8 buf p) 256) (get-u8 buf (+ p 1))))
+
+  (def- put-be16 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put-u8 (put-u8 dst p (fxand (fxshr v 8) 255)) (+ p 1) (fxand v 255)))
+
+  (def- put-be32 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put-u8
+      (put-u8
+        (put-u8
+          (put-u8 dst p (fxand (fxshr v 24) 255))
+          (+ p 1) (fxand (fxshr v 16) 255))
+        (+ p 2) (fxand (fxshr v 8) 255))
+      (+ p 3) (fxand v 255)))
+
+  ;; True when flags only sets known bits 0..5 (0 <= flags <= 63).
+  (def net-pkt-flags-valid? ((flags i64)) -> bool
+    (and (>= flags 0) (<= flags 63)))
+
+  (def- flag-set? ((flags i64) (bit i64)) -> bool
+    (case bit
+      (1 (= (mod flags 2) 1))
+      (2 (= (mod (/ flags 2) 2) 1))
+      (4 (= (mod (/ flags 4) 2) 1))
+      (8 (= (mod (/ flags 8) 2) 1))
+      (16 (= (mod (/ flags 16) 2) 1))
+      (32 (= (mod (/ flags 32) 2) 1))
+      (else nil)))
+
+  ;; Allocate a reusable 10-slot !i64-vec metadata buffer initialized to -1.
+  (def net-pkt-meta-new () -> !i64-vec
+    (i64-vec-make 10 -1))
+
+  ;; Read status rc from meta[0] without consuming meta (-1 if < 10 slots).
+  (def net-pkt-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0)))
+
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 10)
+      meta
+      (put-i64
+        (put-i64
+          (put-i64
+            (put-i64
+              (put-i64
+                (put-i64
+                  (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3)
+                  4 s4)
+                5 s5)
+              6 s6)
+            7 s7)
+          8 s8)
+        9 s9)))
+
+  (def- clear-short-meta-loop ((meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      meta
+      (clear-short-meta-loop (put-i64 meta (- rem 1) -1) (- rem 1))))
+
+  (def- clear-short-meta ((meta !i64-vec)) -> !i64-vec
+    (let ((n (i64-vec-len meta)))
+      (if (<= n 0) meta (clear-short-meta-loop meta n))))
+
+  (def- meta-fail ((meta !i64-vec) (err i64)) -> !i64-vec
+    (meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1))
+
+  ;; 2. RFC 1071 16-bit One's-Complement IPv4 Header Checksum
+  (def- csum-fold ((acc i64)) -> i64
+    (let* ((s1 (+ (mod acc 65536) (/ acc 65536)))
+           (s2 (+ (mod s1 65536) (/ s1 65536)))
+           (s3 (+ (mod s2 65536) (/ s2 65536)))
+           (s4 (+ (mod s3 65536) (/ s3 65536))))
+      (- 65535 (mod s4 65536))))
+
+  (def- csum-loop ((buf &u8-vec) (cur i64) (end i64) (acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= cur end) (csum-fold acc))
+      ((<= rem 0) (csum-fold acc))
+      ((= (- end cur) 1)
+       (csum-fold (+ acc (* (get-u8 buf cur) 256))))
+      (t
+       (let ((w (get-be16 buf cur)))
+         (csum-loop buf (+ cur 2) end (+ acc w) (- rem 1))))))
+
+  ;; Compute RFC 1071 16-bit one's-complement checksum over buf[off..off+slen).
+  ;; Returns 0..65535 on valid span, or -1 on invalid span.
+  (def net-ipv4-checksum ((buf &u8-vec) (off i64) (slen i64)) -> i64
+    (if (not (check-span (u8-vec-len buf) off slen))
+      -1
+      (csum-loop buf off (+ off slen) 0 (+ (/ slen 2) 1))))
+
+  ;; 3. L4 Validators (TCP, UDP, ICMPv4, ICMPv6) & Finalizer
+  (def- tcp-flags-illegal? ((tflags i64) (uptr i64)) -> bool
+    (or (= (fxand tflags 3) 3)
+        (= (fxand tflags 6) 6)
+        (= (fxand tflags 5) 5)
+        (= (fxand tflags 63) 0)
+        (and (= (fxand tflags 41) 41) (= (fxand tflags 16) 0))
+        (and (not (= (fxand tflags 32) 0)) (= uptr 0))))
+
+  ;; Walk TCP options TLV in [cur..opt-end); returns 0 on valid or -9 on error.
+  (def- check-tcp-opts-loop ((buf &u8-vec) (cur i64) (opt-end i64)
+                             (cnt i64) (max-opts i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= cur opt-end) 0)
+      ((<= rem 0) -9)
+      (t
+       (let ((kind (get-u8 buf cur)))
+         (cond
+           ((= kind 0) 0)
+           ((>= cnt max-opts) -9)
+           ((= kind 1)
+            (check-tcp-opts-loop buf (+ cur 1) opt-end (+ cnt 1) max-opts (- rem 1)))
+           (t
+            (if (< (- opt-end cur) 2)
+              -9
+              (let ((olen (get-u8 buf (+ cur 1))))
+                (if (or (< olen 2) (> olen (- opt-end cur)))
+                  -9
+                  (check-tcp-opts-loop buf (+ cur olen) opt-end (+ cnt 1) max-opts (- rem 1)))))))))))
+
+  ;; Finalize validated packet after L4 inspection: check trailing bytes (-10) & max-payload (-11).
+  (def- finish-pkt ((ip-ver i64) (proto i64) (vlans i64) (l3-off i64) (l4-off i64)
+                    (pay-off i64) (pay-len i64) (sport i64) (dport i64)
+                    (l3-tot i64) (avail i64) (flags i64) (max-pay i64)
+                    (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((and (flag-set? flags 32) (not (= l3-tot avail))) (meta-fail meta -10))
+      ((> pay-len max-pay) (meta-fail meta -11))
+      (t (meta-write meta 0 ip-ver proto vlans l3-off l4-off pay-off pay-len sport dport))))
+
+  ;; Validate L4 header (TCP/UDP/version-matched ICMPv4/ICMPv6/IPv6 NoNext/other) and finalize metadata.
+  (def- validate-l4 ((buf &u8-vec) (off i64) (ip-ver i64) (proto i64) (vlans i64)
+                     (l3-off i64) (l4-off i64) (l4-len i64) (l3-tot i64) (avail i64)
+                     (nonfirst-frag bool) (first-frag bool) (flags i64)
+                     (max-tcp-opts i64) (max-pay i64) (meta !i64-vec)) -> !i64-vec
+    (let ((p4 (+ off l4-off)))
+      (cond
+        (nonfirst-frag
+         (finish-pkt ip-ver proto vlans l3-off l4-off l4-off l4-len 0 0
+                     l3-tot avail flags max-pay meta))
+        ((and (= ip-ver 6) (= proto 59))
+         (if (and (flag-set? flags 32) (> l4-len 0))
+           (meta-fail meta -10)
+           (finish-pkt ip-ver proto vlans l3-off l4-off l4-off 0 0 0
+                       l3-tot avail flags max-pay meta)))
+        ((= proto 17)
+         (if (< l4-len 8)
+           (meta-fail meta -8)
+           (let ((sport (get-be16 buf p4))
+                 (dport (get-be16 buf (+ p4 2)))
+                 (ulen (get-be16 buf (+ p4 4))))
+             (cond
+               (first-frag
+                (if (or (< ulen 8) (< ulen l4-len))
+                  (meta-fail meta -8)
+                  (finish-pkt ip-ver proto vlans l3-off l4-off (+ l4-off 8) (- l4-len 8)
+                              sport dport l3-tot avail flags max-pay meta)))
+               ((or (< ulen 8)
+                    (> ulen l4-len)
+                    (and (flag-set? flags 32) (not (= ulen l4-len))))
+                (meta-fail meta -8))
+               (t
+                (finish-pkt ip-ver proto vlans l3-off l4-off (+ l4-off 8) (- ulen 8)
+                            sport dport l3-tot avail flags max-pay meta))))))
+        ((= proto 6)
+         (if (< l4-len 20)
+           (meta-fail meta -9)
+           (let* ((sport (get-be16 buf p4))
+                  (dport (get-be16 buf (+ p4 2)))
+                  (doff (fxshr (get-u8 buf (+ p4 12)) 4))
+                  (doff-bytes (* doff 4))
+                  (tflags (get-u8 buf (+ p4 13)))
+                  (uptr (get-be16 buf (+ p4 18))))
+             (cond
+               ((or (< doff 5) (> doff-bytes l4-len)) (meta-fail meta -9))
+               ((and (flag-set? flags 16) (tcp-flags-illegal? tflags uptr)) (meta-fail meta -9))
+               (t
+                (let ((opt-rc (if (> doff 5)
+                                (check-tcp-opts-loop buf (+ p4 20) (+ p4 doff-bytes)
+                                                     0 max-tcp-opts (- doff-bytes 20))
+                                0)))
+                  (if (< opt-rc 0)
+                    (meta-fail meta -9)
+                    (finish-pkt ip-ver proto vlans l3-off l4-off (+ l4-off doff-bytes)
+                                (- l4-len doff-bytes) sport dport
+                                l3-tot avail flags max-pay meta))))))))
+        ((or (and (= ip-ver 4) (= proto 1)) (and (= ip-ver 6) (= proto 58)))
+         (if (< l4-len 8)
+           (meta-fail meta -8)
+           (finish-pkt ip-ver proto vlans l3-off l4-off (+ l4-off 8) (- l4-len 8)
+                       (get-u8 buf p4) (get-u8 buf (+ p4 1))
+                       l3-tot avail flags max-pay meta)))
+        (t
+         (finish-pkt ip-ver proto vlans l3-off l4-off l4-off l4-len 0 0
+                     l3-tot avail flags max-pay meta)))))
+
+  ;; 4. IPv4 (RFC 791) Validator
+  ;; Walk IPv4 options TLV in [cur..opt-end); returns 0 on valid or -5 on malformed TLV.
+  (def- check-ipv4-opts-loop ((buf &u8-vec) (cur i64) (opt-end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= cur opt-end) 0)
+      ((<= rem 0) -5)
+      (t
+       (let ((kind (get-u8 buf cur)))
+         (cond
+           ((= kind 0) 0)
+           ((= kind 1) (check-ipv4-opts-loop buf (+ cur 1) opt-end (- rem 1)))
+           (t
+            (if (< (- opt-end cur) 2)
+              -5
+              (let ((olen (get-u8 buf (+ cur 1))))
+                (if (or (< olen 2) (> olen (- opt-end cur)))
+                  -5
+                  (check-ipv4-opts-loop buf (+ cur olen) opt-end (- rem 1)))))))))))
+
+  (def- validate-ipv4 ((buf &u8-vec) (off i64) (l3-off i64) (avail i64) (vlans i64)
+                       (flags i64) (max-tcp-opts i64) (max-pay i64)
+                       (meta !i64-vec)) -> !i64-vec
+    (if (< avail 20)
+      (meta-fail meta -2)
+      (let* ((p3 (+ off l3-off))
+             (vihl (get-u8 buf p3))
+             (ver (fxshr vihl 4))
+             (ihl (fxand vihl 15))
+             (ihl-bytes (* ihl 4))
+             (tot-len (get-be16 buf (+ p3 2)))
+             (ff (get-be16 buf (+ p3 6)))
+             (mf (fxand (fxshr ff 13) 1))
+             (frag-off (fxand ff 8191))
+             (is-frag (or (= mf 1) (not (= frag-off 0))))
+             (proto (get-u8 buf (+ p3 9))))
+        (cond
+          ((not (= ver 4)) (meta-fail meta -3))
+          ((or (< ihl 5) (> ihl-bytes avail) (< tot-len ihl-bytes) (> tot-len avail))
+           (meta-fail meta -4))
+          ((and (flag-set? flags 2) (not (= (net-ipv4-checksum buf p3 ihl-bytes) 0)))
+           (meta-fail meta -5))
+          ((and (> ihl 5) (flag-set? flags 8))
+           (meta-fail meta -7))
+          ((and (> ihl 5) (< (check-ipv4-opts-loop buf (+ p3 20) (+ p3 ihl-bytes) (- ihl-bytes 20)) 0))
+           (meta-fail meta -5))
+          ((and is-frag (flag-set? flags 4))
+           (meta-fail meta -6))
+          ((and (= mf 1) (not (= (mod (- tot-len ihl-bytes) 8) 0)))
+           (meta-fail meta -6))
+          ((and is-frag (> (+ (+ (* frag-off 8) ihl-bytes) (- tot-len ihl-bytes)) 65535))
+           (meta-fail meta -6))
+          ((and (= proto 6) (= frag-off 1))
+           (meta-fail meta -6))
+          (t
+           (validate-l4 buf off 4 proto vlans l3-off (+ l3-off ihl-bytes) (- tot-len ihl-bytes)
+                        tot-len avail (not (= frag-off 0)) (and (= frag-off 0) (= mf 1))
+                        flags max-tcp-opts max-pay meta))))))
+
+  ;; 5. IPv6 (RFC 8200) Validator & Bounded Extension Header Chain Walker
+  (def- ipv6-ext-hdr? ((nh i64)) -> bool
+    (or (= nh 0) (= nh 43) (= nh 44) (= nh 60)))
+
+  ;; RFC 8200 section 4.5 Fragment header & section 4.1 header-order/duplicate-extension-header guards.
+  ;; seen bitmask (via fxor): 1=Routing(43), 2=Fragment(44), 4=1st DestOpts(60),
+  ;; 8=2nd DestOpts(60), 16=first non-final fragment (foff==0 && M==1).
+  (def- ipv6-frag-check-err ((seen i64) (flags i64) (ext-cnt i64) (max-ext i64)
+                             (avail-rem i64) (unfrag i64) (ffield i64)) -> i64
+    (let ((foff (fxshr ffield 3))
+          (mflag (mod ffield 2)))
+      (cond
+        ((not (= (fxand seen 2) 0)) -6)
+        ((flag-set? flags 4) -6)
+        ((< avail-rem 8) -6)
+        ((flag-set? flags 8) -7)
+        ((>= ext-cnt max-ext) -7)
+        ((and (= mflag 1) (not (= (mod (- avail-rem 8) 8) 0))) -6)
+        ((> (+ (+ (* foff 8) unfrag) (- avail-rem 8)) 65535) -6)
+        (t 0))))
+
+  (def- ipv6-ext-check-err ((nh i64) (ext-cnt i64) (max-ext i64) (seen i64) (flags i64)
+                            (avail-rem i64) (hlen i64) (rtype i64)) -> i64
+    (cond
+      ((flag-set? flags 8) -7)
+      ((>= ext-cnt max-ext) -7)
+      ((and (= nh 0) (not (= ext-cnt 0))) -7)
+      ((and (= nh 43) (not (= (fxand seen 1) 0))) -7)
+      ((and (= nh 60) (not (= (fxand seen 8) 0))) -7)
+      ((< avail-rem 8) -7)
+      ((> hlen avail-rem) -7)
+      ((and (= nh 43) (= rtype 0)) -7)
+      (t 0)))
+
+  (def- ipv6-ext-mark-seen ((nh i64) (seen i64) (mflag i64)) -> i64
+    (cond
+      ((= nh 0) seen)
+      ((= nh 43) (fxor seen 1))
+      ((= nh 44) (if (= mflag 1) (fxor seen 18) (fxor seen 2)))
+      ((= nh 60) (if (= (fxand seen 4) 0) (fxor seen 4) (fxor seen 8)))
+      (t seen)))
+
+  ;; Walk IPv6 extension headers in [cur..l3-end) and dispatch directly to validate-l4.
+  (def- walk-ipv6-ext-loop ((buf &u8-vec) (off i64) (l3-off i64) (cur i64) (l3-end i64)
+                            (nh i64) (ext-cnt i64) (seen i64)
+                            (vlans i64) (l3-tot i64) (avail i64)
+                            (flags i64) (max-ext i64) (max-tcp-opts i64) (max-pay i64)
+                            (rem i64) (meta !i64-vec)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((not (ipv6-ext-hdr? nh))
+       (validate-l4 buf off 6 nh vlans l3-off (- cur off) (- l3-end cur)
+                    l3-tot avail nil (= (mod (/ seen 16) 2) 1) flags max-tcp-opts max-pay meta))
+      ((<= rem 0) (meta-fail meta -7))
+      ((= nh 44)
+       (let* ((ffield (get-be16 buf (+ cur 2)))
+              (unfrag (- cur (+ (+ off l3-off) 40)))
+              (ferr (ipv6-frag-check-err seen flags ext-cnt max-ext (- l3-end cur) unfrag ffield)))
+         (cond
+           ((< ferr 0) (meta-fail meta ferr))
+           ((not (= (fxshr ffield 3) 0))
+            (finish-pkt 6 (get-u8 buf cur) vlans l3-off (- (+ cur 8) off) (- (+ cur 8) off)
+                        (- (- l3-end cur) 8) 0 0 l3-tot avail flags max-pay meta))
+           (t
+            (walk-ipv6-ext-loop buf off l3-off (+ cur 8) l3-end (get-u8 buf cur) (+ ext-cnt 1)
+                                (ipv6-ext-mark-seen 44 seen (mod ffield 2))
+                                vlans l3-tot avail flags max-ext max-tcp-opts max-pay
+                                (- rem 1) meta)))))
+      (t
+       (let* ((hlen (* (+ (get-u8 buf (+ cur 1)) 1) 8))
+              (eerr (ipv6-ext-check-err nh ext-cnt max-ext seen flags (- l3-end cur) hlen (get-u8 buf (+ cur 2)))))
+         (if (< eerr 0)
+           (meta-fail meta eerr)
+           (walk-ipv6-ext-loop buf off l3-off (+ cur hlen) l3-end (get-u8 buf cur) (+ ext-cnt 1)
+                               (ipv6-ext-mark-seen nh seen 0) vlans l3-tot avail
+                               flags max-ext max-tcp-opts max-pay (- rem 1) meta))))))
+
+  (def- validate-ipv6 ((buf &u8-vec) (off i64) (l3-off i64) (avail i64) (vlans i64)
+                       (flags i64) (max-ext i64) (max-tcp-opts i64) (max-pay i64)
+                       (meta !i64-vec)) -> !i64-vec
+    (if (< avail 40)
+      (meta-fail meta -2)
+      (let* ((p3 (+ off l3-off))
+             (ver (fxshr (get-u8 buf p3) 4))
+             (plen (get-be16 buf (+ p3 4)))
+             (nh (get-u8 buf (+ p3 6))))
+        (cond
+          ((not (= ver 6)) (meta-fail meta -3))
+          ((> plen (- avail 40)) (meta-fail meta -4))
+          (t
+           (walk-ipv6-ext-loop buf off l3-off (+ p3 40) (+ (+ p3 40) plen)
+                               nh 0 0 vlans (+ 40 plen) avail
+                               flags max-ext max-tcp-opts max-pay (+ plen 1) meta))))))
+
+  ;; 6. L2 Ethernet II + 802.1Q / 802.1ad VLAN Parser & Public Validation Entrypoints
+  (def- vlan-etype? ((et i64)) -> bool
+    (or (= et 33024) (= et 34984)))
+
+  (def- dispatch-eth-l3 ((buf &u8-vec) (off i64) (slen i64) (l3-off i64) (vlans i64) (etype i64)
+                         (flags i64) (max-ext i64) (max-tcp-opts i64) (max-pay i64)
+                         (meta !i64-vec)) -> !i64-vec
+    (let ((avail (- slen l3-off)))
+      (cond
+        ((= etype 2048)
+         (validate-ipv4 buf off l3-off avail vlans flags max-tcp-opts max-pay meta))
+        ((= etype 34525)
+         (validate-ipv6 buf off l3-off avail vlans flags max-ext max-tcp-opts max-pay meta))
+        (t (meta-fail meta -2)))))
+
+  (def- validate-eth ((buf &u8-vec) (off i64) (slen i64) (flags i64)
+                      (max-ext i64) (max-tcp-opts i64) (max-pay i64)
+                      (meta !i64-vec)) -> !i64-vec
+    (if (< slen 14)
+      (meta-fail meta -2)
+      (let ((et0 (get-be16 buf (+ off 12))))
+        (cond
+          ((not (vlan-etype? et0))
+           (dispatch-eth-l3 buf off slen 14 0 et0 flags max-ext max-tcp-opts max-pay meta))
+          ((< (- slen 14) 4) (meta-fail meta -2))
+          (t
+           (let ((et1 (get-be16 buf (+ off 16))))
+             (cond
+               ((not (vlan-etype? et1))
+                (dispatch-eth-l3 buf off slen 18 1 et1 flags max-ext max-tcp-opts max-pay meta))
+               ((< (- slen 18) 4) (meta-fail meta -2))
+               (t
+                (let ((et2 (get-be16 buf (+ off 20))))
+                  (if (vlan-etype? et2)
+                    (meta-fail meta -2)
+                    (dispatch-eth-l3 buf off slen 22 2 et2 flags max-ext max-tcp-opts max-pay meta)))))))))))
+
+  ;; Zero-alloc primary validator: writes 10-slot metadata into caller-owned meta !i64-vec.
+  (def net-pkt-validate-into ((buf &u8-vec) (off i64) (slen i64) (flags i64)
+                              (max-ext-hdrs i64) (max-tcp-opts i64) (max-payload i64)
+                              (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 10) (clear-short-meta meta))
+      ((or (not (net-pkt-flags-valid? flags))
+           (<= max-ext-hdrs 0)
+           (<= max-tcp-opts 0)
+           (<= max-payload 0)
+           (not (check-span (u8-vec-len buf) off slen)))
+       (meta-fail meta -1))
+      ((flag-set? flags 1)
+       (validate-eth buf off slen flags max-ext-hdrs max-tcp-opts max-payload meta))
+      ((< slen 1) (meta-fail meta -2))
+      (t
+       (let ((ver (fxshr (get-u8 buf off) 4)))
+         (cond
+           ((= ver 4)
+            (validate-ipv4 buf off 0 slen 0 flags max-tcp-opts max-payload meta))
+           ((= ver 6)
+            (validate-ipv6 buf off 0 slen 0 flags max-ext-hdrs max-tcp-opts max-payload meta))
+           (t (meta-fail meta -3)))))))
+
+  ;; Convenience validator returning rc (0 on valid, -1..-11 on error).
+  (def net-pkt-validate ((buf &u8-vec) (off i64) (slen i64) (flags i64)
+                         (max-ext-hdrs i64) (max-tcp-opts i64) (max-payload i64)) -> i64
+    (let (((m !i64-vec)
+           (net-pkt-validate-into buf off slen flags max-ext-hdrs max-tcp-opts max-payload
+                                  (net-pkt-meta-new))))
+      (net-pkt-meta-rc m)))
+
+  ;; Boolean convenience predicate.
+  (def net-pkt-valid? ((buf &u8-vec) (off i64) (slen i64) (flags i64)
+                       (max-ext-hdrs i64) (max-tcp-opts i64) (max-payload i64)) -> bool
+    (= (net-pkt-validate buf off slen flags max-ext-hdrs max-tcp-opts max-payload) 0))
+
+  ;; Human-readable diagnostic for rc (0 or -1..-12).
+  (def net-pkt-err-msg ((rc i64)) -> str
+    (case rc
+      (0 "ok")
+      (-1 "invalid arguments, flags, caps, or short meta")
+      (-2 "truncated L2/L3 header, VLAN depth > 2, or unsupported EtherType")
+      (-3 "invalid IP version or EtherType mismatch")
+      (-4 "invalid IPv4/IPv6 length framing")
+      (-5 "IPv4 checksum mismatch or malformed IPv4 options TLV")
+      (-6 "forbidden fragmentation, IPv4 frag overflow, or truncated IPv6 Fragment header")
+      (-7 "IPv6 ext-hdr cap/truncation, forbidden RH0, or forbidden L3 options")
+      (-8 "malformed UDP or ICMPv4/ICMPv6 header/length")
+      (-9 "malformed TCP header, options TLV, option cap, or strict flags")
+      (-10 "trailing bytes beyond L3 packet end")
+      (-11 "L4 payload length exceeds max-payload")
+      (-12 "invalid encoder arguments or destination too small")
+      (else "unknown error")))
+
+  ;; 7. Canonical Ethernet II + IPv4 + UDP Encoder
+  ;; Exact encoded size (42 + pay_len) or -12 if pay_len outside 0..65507.
+  (def net-pkt-encode-eth-ipv4-udp-size ((pay-len i64)) -> i64
+    (if (and (>= pay-len 0) (<= pay-len 65507)) (+ 42 pay-len) -12))
+
+  ;; Preflight check for zero-alloc encoder: returns encoded size (42 + pay_len) or -12.
+  (def net-pkt-encode-eth-ipv4-udp-check ((src-ip i64) (dst-ip i64)
+                                          (src-port i64) (dst-port i64)
+                                          (pay &u8-vec) (pay-off i64) (pay-len i64)
+                                          (dst-len i64) (wp i64)) -> i64
+    (let ((need (net-pkt-encode-eth-ipv4-udp-size pay-len)))
+      (if (or (< need 0)
+              (< src-ip 0) (> src-ip 4294967295)
+              (< dst-ip 0) (> dst-ip 4294967295)
+              (< src-port 0) (> src-port 65535)
+              (< dst-port 0) (> dst-port 65535)
+              (not (check-span (u8-vec-len pay) pay-off pay-len))
+              (not (check-span dst-len wp need)))
+        -12
+        need)))
+
+  (def- copy-span-loop ((dst !u8-vec) (wp i64) (src &u8-vec) (sp i64)
+                        (i i64) (n i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i n) dst)
+      ((<= rem 0) dst)
+      (t
+       (copy-span-loop (put-u8 dst (+ wp i) (get-u8 src (+ sp i)))
+                       wp src sp (+ i 1) n (- rem 1)))))
+
+  ;; Write canonical 14B Ethernet II header (EtherType 0x0800) at wp.
+  (def- write-eth-hdr ((dst !u8-vec) (wp i64)) -> !u8-vec
+    (let* (((d0 !u8-vec) (put-u8 (put-u8 (put-u8 dst wp 0) (+ wp 1) 17) (+ wp 2) 34))
+           ((d1 !u8-vec) (put-u8 (put-u8 (put-u8 d0 (+ wp 3) 51) (+ wp 4) 68) (+ wp 5) 85))
+           ((d2 !u8-vec) (put-u8 (put-u8 (put-u8 d1 (+ wp 6) 2) (+ wp 7) 0) (+ wp 8) 0))
+           ((d3 !u8-vec) (put-u8 (put-u8 (put-u8 d2 (+ wp 9) 0) (+ wp 10) 0) (+ wp 11) 1)))
+      (put-be16 d3 (+ wp 12) 2048)))
+
+  ;; Write canonical 20B IPv4 header (ver=4, IHL=5, DF=1, TTL=64, proto=17, exact RFC 1071 csum) at p3.
+  (def- write-ipv4-hdr ((dst !u8-vec) (p3 i64) (tot-len i64)
+                        (src-ip i64) (dst-ip i64)) -> !u8-vec
+    (let* ((csum (csum-fold
+                   (+ (+ (+ 50449 tot-len)
+                         (+ (fxshr src-ip 16) (fxand src-ip 65535)))
+                      (+ (fxshr dst-ip 16) (fxand dst-ip 65535)))))
+           ((d0 !u8-vec) (put-u8 (put-u8 dst p3 69) (+ p3 1) 0))
+           ((d1 !u8-vec) (put-be16 (put-be16 d0 (+ p3 2) tot-len) (+ p3 4) 0))
+           ((d2 !u8-vec) (put-be16 d1 (+ p3 6) 16384))
+           ((d3 !u8-vec) (put-u8 (put-u8 d2 (+ p3 8) 64) (+ p3 9) 17))
+           ((d4 !u8-vec) (put-be16 d3 (+ p3 10) csum)))
+      (put-be32 (put-be32 d4 (+ p3 12) src-ip) (+ p3 16) dst-ip)))
+
+  ;; Zero-alloc canonical Ethernet II + IPv4 + UDP encoder into dst[wp..wp+42+pay_len).
+  ;; Leaves dst 100% untouched on invalid arguments (-12).
+  (def net-pkt-encode-eth-ipv4-udp-into ((src-ip i64) (dst-ip i64)
+                                         (src-port i64) (dst-port i64)
+                                         (pay &u8-vec) (pay-off i64) (pay-len i64)
+                                         (dst !u8-vec) (wp i64)) -> !u8-vec
+    (if (or (< pay-len 0)
+            (< (net-pkt-encode-eth-ipv4-udp-check src-ip dst-ip src-port dst-port
+                                                  pay pay-off pay-len (u8-vec-len dst) wp) 0))
+      dst
+      (let* (((d1 !u8-vec) (write-eth-hdr dst wp))
+             ((d2 !u8-vec) (write-ipv4-hdr d1 (+ wp 14) (+ 28 pay-len) src-ip dst-ip))
+             ((d3 !u8-vec) (put-be16 (put-be16 d2 (+ wp 34) src-port) (+ wp 36) dst-port))
+             ((d4 !u8-vec) (put-be16 (put-be16 d3 (+ wp 38) (+ 8 pay-len)) (+ wp 40) 0)))
+        (copy-span-loop d4 (+ wp 42) pay pay-off 0 pay-len pay-len))))
+
+  ;; Allocating convenience encoder (returns empty u8-vec on invalid arguments).
+  (def net-pkt-encode-eth-ipv4-udp ((src-ip i64) (dst-ip i64)
+                                    (src-port i64) (dst-port i64)
+                                    (pay &u8-vec) (pay-off i64) (pay-len i64)) -> u8-vec
+    (let ((need (net-pkt-encode-eth-ipv4-udp-size pay-len)))
+      (if (or (< need 0)
+              (> need 65549)
+              (< (net-pkt-encode-eth-ipv4-udp-check src-ip dst-ip src-port dst-port
+                                                    pay pay-off pay-len need 0) 0))
+        (u8-vec-make 0 0)
+        (net-pkt-encode-eth-ipv4-udp-into src-ip dst-ip src-port dst-port
+                                          pay pay-off pay-len (u8-vec-make need 0) 0)))))

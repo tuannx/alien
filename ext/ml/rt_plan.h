@@ -10,13 +10,8 @@
 #include "rt_cuda_optim_guard.h" /* CR11-W3 */
 #include "rt_cuda_cg_patch.h" /* CR11-W5 */
 
-/* -------------------------------------------------------------------------
- * Daemon-Side Pre-Parsed Compiled Plans (PLAN_CREATE / PLAN_RUN / PLAN_FREE)
- *
- * Eliminates per-step ASCII serialization, socket bandwidth, and daemon-side
- * string tokenization/parsing by compiling an op sequence once into flat C
- * structs with precomputed last-use expiry lists.
- * ------------------------------------------------------------------------- */
+/* Daemon-Side Pre-Parsed Compiled Plans (PLAN_CREATE / PLAN_RUN / PLAN_FREE):
+ * compiles an op sequence once into flat C structs with precomputed last-use expiry lists. */
 
 #define RT_PLAN_MAX_OPS 16384
 #ifndef RT_PLAN_MAX_IO
@@ -114,25 +109,19 @@ typedef enum {
     POP_TBE_FWD,
     POP_TBE_BWD_ADAGRAD,
     POP_TBE_QUANT_FWD,
-    /* CR1-W2 begin */
     POP_INTERACT_DOT_FWD,
     POP_INTERACT_DOT_BWD,
-    /* CR1-W2 end */
-    /* CR1-W3 begin */
     POP_QGEMM,
     POP_GEMM_EPI,
     POP_LAYERNORM_FWD,
     POP_LAYERNORM_BWD,
     POP_EW_CHAIN,
-    /* CR1-W3 end */
     POP_KERNEL_LAUNCH,
     POP_CPU_FUSED,
     POP_CPU_VERB,
     POP_PAGED_ATTN_APPEND,
-    /* CR3-W1 begin */
     POP_ALLOC,
     POP_TOPK_F32,
-    /* CR3-W1 end */
     POP_QGATHER,
     /* CR10-W1: cuBLASLt / fused mma GEMM + bias + activation (LT_GEMM inside PLAN_BEGIN ... PLAN_END). */
     POP_LT_GEMM,
@@ -152,15 +141,16 @@ typedef enum {
     POP_GRAD_NORM_MULTI,
     /* O(1) zero-copy sub-buffer offset view (VIEW <src> <dtype> <elem_offset> <numel>). */
     POP_VIEW,
-    /* Batched multi-table EmbeddingBag fwd/bwd and coalesced warp-per-row RowwiseAdagrad. */
+    /* Batched multi-table EmbeddingBag fwd/bwd, coalesced RowwiseAdagrad, and multi-tensor Gram-Newton-Schulz Muon. */
     POP_EMB_BAG_MULTI,
     POP_EMB_BAG_BWD_MULTI,
-    POP_RWAD_MULTI
+    POP_RWAD_MULTI,
+    POP_MUON_GNS_MULTI
 } RtPlanOpKind;
 
 static inline bool rt_plan_is_multi_op(RtPlanOpKind k) {
-    return k == POP_ADAMW_MULTI || k == POP_ADAMW_AMP_MULTI || k == POP_GRAD_NORM_MULTI ||
-           k == POP_EMB_BAG_MULTI || k == POP_EMB_BAG_BWD_MULTI || k == POP_RWAD_MULTI;
+    return k == POP_ADAMW_MULTI || k == POP_ADAMW_AMP_MULTI || k == POP_GRAD_NORM_MULTI || k == POP_EMB_BAG_MULTI ||
+           k == POP_EMB_BAG_BWD_MULTI || k == POP_RWAD_MULTI || k == POP_MUON_GNS_MULTI;
 }
 
 typedef enum {
@@ -245,19 +235,13 @@ typedef struct {
     int64_t out_st[8];
     double fparams[4];
     RtPlanKernelLaunch *klaunch;
-    /* CR1-W2 begin */
     const uint64_t *run_count_ptr;
-    /* CR1-W2 end */
-    /* CR1-W3 begin */
     RtEwChainSpec *ew_chain;
-    /* CR1-W3 end */
     RtCpuFused *cpu_fused;
     RtCpuVerbOp *cpu_verb;
-    /* CR2-W3 begin */
     /* Plan-owned device scratch for CUDA ops whose captured graph needs stable buffers
      * (TBE_BWD_ADAGRAD hash / gradient rows); NULL on the CPU backend. */
     RtCudaScratch *dscratch;
-    /* CR2-W3 end */
     /* CR10-W1: POP_LT_GEMM route memo, decided by eager runs (the pre-capture warm-up included) and
      * replayed verbatim inside capture: 0 unknown, 1 cuBLASLt / fused mma, 2 cuBLAS + epilogue kernels. */
     int *lt_route;
@@ -351,9 +335,7 @@ struct RtCompiledPlan {
     /* CR5-W1: rerouted column-reduction launches of successful eager / capture runs (counted when
      * the run completes, so an abandoned capture and its eager rerun count once). */
     uint64_t colred_launches;
-    /* CR1-W2 begin */
     uint64_t run_count;
-    /* CR1-W2 end */
     /* Persistent CUDA Graph resources and per-input signature so a shape change
      * triggers a clean re-capture. All dev_ptrs are owned by the plan and freed
      * on rt_plan_free_struct via cuMemFree_v2 (never returned to the pool). */
@@ -370,7 +352,6 @@ struct RtCompiledPlan {
     RtDtype cg_out_dtype[RT_PLAN_MAX_IO];
     int cg_n_scratch;
     RtPlanCgBuf cg_scratch_bufs[RT_PLAN_MAX_CG_BUFS];
-    /* CR3-W1 begin */
     /* Zero-copy replay. A staged input is copied into the plan-owned cg_in_bufs[i] before every
      * replay; a bound input is read in place at the caller address captured in cg_in_ptrs[i],
      * so a replay may run only while that run's input slot still sits at exactly that address
@@ -399,8 +380,6 @@ struct RtCompiledPlan {
      * (ALIEN_ML_PLAN_CG_BATCH_COPY=0 keeps one cuMemcpyDtoDAsync_v2 per buffer). */
     bool cg_bcopy_enable;
     uint64_t cg_copy_batches;
-    /* CR3-W1 end */
-    /* CR11-W5 begin */
     /* Zero-copy pointer patching (rt_cuda_cg_patch.h, opt-in: ALIEN_ML_PLAN_CG_PATCH=1, PLAN_CG_PATCH or
      * RT_DLPACK_RUN_CG_PATCH). Patch buffer b < cg_n_in is input b, the rest are outputs b - cg_n_in.
      * cg_zc_in / cg_zc_out mark the buffers this launch reads or writes in place at the caller's address;
@@ -414,8 +393,6 @@ struct RtCompiledPlan {
     int cg_patch_n_in, cg_patch_n_out;
     uint64_t cg_patch_hits, cg_patch_fallbacks, cg_d2d_bytes_saved;
     uint64_t cg_patch_released;
-    /* CR11-W5 end */
-    /* CR1-W3 begin */
     /* Per-plan CPU static scratch arena state (greedy interval packing). */
     int *last_use;
     bool *is_out;
@@ -439,7 +416,6 @@ struct RtCompiledPlan {
     size_t arena_last_in_nbytes[RT_PLAN_MAX_IO];
     int64_t arena_last_in_numel[RT_PLAN_MAX_IO];
     RtDtype arena_last_in_dtype[RT_PLAN_MAX_IO];
-    /* CR1-W3 end */
     /* Pre-allocated quarantine chunk transferred on poisoned/stuck teardown with 0 malloc/realloc. */
     RtCublasStuckChunk *cg_qchunk;
     /* Interval-packing GPU scratch arena (256B-aligned) for CUDA Graph capture. */
@@ -661,7 +637,7 @@ _Static_assert(POP_FILL == 1 && POP_ARANGE == 2 && POP_EW_UNARY == 3 && POP_EW_B
                POP_ADAGRAD_GUARDED == 47 && POP_GUARD_STEP_ADVANCE == 48 && POP_QUANT_MATMUL == 49 &&
                POP_ADAMW_MULTI == 50 && POP_ADAMW_AMP_MULTI == 51 && POP_GRAD_NORM_MULTI == 52 &&
                POP_VIEW == 53 && POP_EMB_BAG_MULTI == 54 && POP_EMB_BAG_BWD_MULTI == 55 &&
-               POP_RWAD_MULTI == 56,
+               POP_RWAD_MULTI == 56 && POP_MUON_GNS_MULTI == 57,
                "OpKind enum");
 _Static_assert(CF_INPUT == 0 && CF_LITERAL == 1 && CF_SUM == 2 && CF_ADD == 3 && CF_SUB == 4 &&
                CF_MUL == 5 && CF_DIV == 6 && CF_NEG == 7 && CF_ABS == 8 && CF_SQRT == 9 &&
@@ -757,6 +733,10 @@ W6F(w6e_pl_collect_free_regs, W6R, W6I, W6W, W6I, W6W, W6I);
 W6F(w6e_op_mutates_ext, W6R, W6I, W6R, W6I, W6I);
 W6F(w6e_pl_collect_wr_slots, W6R, W6I, W6R, W6I, W6W, W6I);
 W6F(w6e_resolve_in_handles, W6R, W6I, W6R, W6I, W6W, W6I);
+W6F(pml_muon_plan, W6W, W6I, W6W, W6I);
+W6F(pml_muon_cpu, W6R, W6I, W6I, W6W, W6I, W6W, W6I, W6W, W6I, W6W, W6I, W6W, W6I, W6R, W6I);
+W6F(pml_gnorm_cpu, W6W, W6I, W6R, W6I, W6I, W6I, double);
+W6F(pml_rwad_cpu, W6R, W6I, W6W, W6I, W6R, W6I, W6W, W6I, W6R, W6I, W6W, W6I, float, float, float);
 #undef W6F
 
 static inline bool rt_plan_env_eq(const char *k, char c) {
@@ -1026,7 +1006,6 @@ static bool rt_plan_cg_destroy(RtState *st, RtCompiledPlan *pl) {
     return clean;
 }
 
-/* CR1-W3 begin */
 #define RT_PLAN_ARENA_MAX_BYTES (2ULL * 1024ULL * 1024ULL * 1024ULL)
 
 static void rt_plan_arena_destroy(RtState *st, RtCompiledPlan *pl) {
@@ -1163,7 +1142,6 @@ static bool rt_plan_cuda_arena_build(RtState *st, RtCompiledPlan *pl, const size
     pl->cg_arena_slots = (int)io.slots; pl->cg_arena_off = offs; pl->cg_arena_nbytes = nbs; pl->cg_arena_dtype = dts;
     return true;
 }
-/* CR1-W3 end */
 
 static void rt_plan_free_struct(RtCompiledPlan *pl) {
     if (!pl) return;
@@ -1184,14 +1162,12 @@ static void rt_plan_free_struct(RtCompiledPlan *pl) {
         }
     }
     free(pl->ops);
-    /* CR1-W3 begin */
     rt_plan_arena_destroy(NULL, pl);
     free(pl->cg_arena_off);
     free(pl->cg_arena_nbytes);
     free(pl->cg_arena_dtype);
     free(pl->last_use);
     free(pl->is_out);
-    /* CR1-W3 end */
     free(pl->out_regs);
     free(pl->expire_head);
     free(pl->expire_next);
@@ -1204,7 +1180,6 @@ static void rt_plan_free_struct(RtCompiledPlan *pl) {
 static bool rt_plan_free_with_cg(RtState *st, RtCompiledPlan *pl) {
     if (!pl) return true;
     bool clean = rt_plan_cg_destroy(st, pl);
-    /* CR2-W3 begin */
     if (pl->ops && st && st->is_cuda && st->cu.loaded) {
         bool any = false;
         for (int i = 0; i < pl->n_ops; ++i) {
@@ -1226,10 +1201,7 @@ static bool rt_plan_free_with_cg(RtState *st, RtCompiledPlan *pl) {
             }
         }
     }
-    /* CR2-W3 end */
-    /* CR1-W3 begin */
     rt_plan_arena_destroy(st, pl);
-    /* CR1-W3 end */
     rt_plan_free_struct(pl);
     return clean;
 }
@@ -1373,7 +1345,7 @@ static bool rt_plan_input_aliases_update(RtState *st, const RtCompiledPlan *pl, 
         const RtPlanOp *op = &pl->ops[i];
         if (!rt_plan_is_multi_op(op->kind) || !op->adamw_multi) continue;
         const struct RtPlanAdamwMulti *am = op->adamw_multi;
-        bool is_aw = (op->kind == POP_ADAMW_MULTI || op->kind == POP_ADAMW_AMP_MULTI);
+        bool is_aw = (op->kind == POP_ADAMW_MULTI || op->kind == POP_ADAMW_AMP_MULTI || op->kind == POP_MUON_GNS_MULTI);
         if (am->state_ref.kind == REF_HANDLE && (is_aw || op->kind == POP_GRAD_NORM_MULTI)) {
             RtSlot *sl = rt_lookup_any(st, am->state_ref.handle);
             if (sl) {
@@ -1382,7 +1354,7 @@ static bool rt_plan_input_aliases_update(RtState *st, const RtCompiledPlan *pl, 
             }
         }
         if (hit || op->kind == POP_GRAD_NORM_MULTI) continue;
-        int stride = op->kind == POP_ADAMW_MULTI ? 4 : op->kind == POP_RWAD_MULTI ? 3 : 5;
+        int stride = op->kind == POP_RWAD_MULTI ? 3 : is_aw && !am->is_amp ? 4 : 5;
         bool zg = is_aw && (am->flags & RT_OPTIM_F_ZERO_GRAD) != 0;
         for (int t = 0; t < am->k && !hit; ++t) {
             for (int j = 0; j < stride && !hit; ++j) {
@@ -1412,7 +1384,6 @@ static void rt_plan_cgp_env(RtCompiledPlan *pl) {
 }
 /* Formats the PLAN_INFO payload for the diagnostic RPC. */
 static void rt_plan_info_payload(const RtCompiledPlan *pl, char *buf, size_t sz) {
-    /* CR1-W3 begin */
     snprintf(buf, sz,
              "ops=%d cgraph=%d replays=%llu captures=%llu "
              "arena_bytes=%zu arena_runs=%llu arena_builds=%llu arena_last_host_allocs=%llu "
@@ -1433,7 +1404,6 @@ static void rt_plan_info_payload(const RtCompiledPlan *pl, char *buf, size_t sz)
              (unsigned long long)pl->cg_copy_batches,
              (unsigned long long)pl->cg_bind_captures,
              (unsigned long long)pl->colred_launches);
-    /* CR1-W3 end */
     /* CR11-W5: zero-copy pointer patching counters. */
     size_t used = strlen(buf);
     if (used < sz)
@@ -1623,7 +1593,6 @@ static inline bool rt_plan_parse_alloc(const RtState *st, char **toks, int ntoks
         return snprintf(errbuf, errsz, "OOM"), false;
     return true;
 }
-/* CR3-W1 begin */
 /* ALLOC <dtype> <numel> [UNINIT|ZERO_ONCE]: allocates a plan register. Default (dims[1]=0) zeroes
  * on every run; UNINIT (dims[1]=1) skips zeroing; ZERO_ONCE (dims[1]=2) binds a plan-owned
  * persistent dscratch buffer on CUDA that is zeroed before capture (zero memset nodes inside the
@@ -1734,7 +1703,6 @@ static bool rt_plan_exec_alloc(RtState *st, const RtPlanOp *op, uint64_t *out_h,
     return true;
 }
 
-/* CR3-W1 end */
 
 /* CR10-W1 / CR12-W2 begin */
 /* Parses "LT_GEMM ep A B bias|none M N K ta tb [odt]" (forward epilogues + bgradb),
@@ -1837,22 +1805,15 @@ static bool rt_plan_lt_gemm_cpu(RtState *st, RtLtEpilogue ep, const RtSlot *a, c
 
 /* CR10-W1 / CR12-W2 end */
 
-/* CR11-W3 begin */
 /* True for the guard plan verbs. */
 /* CR11-W3: Guard plan lines (GRAD_FINITE_INIT/CHECK, ADAMW_STEP_GUARDED, ROWWISE_ADAGRAD_GUARDED,
  * GRAD_GUARD_STEP_ADVANCE) are parsed by w6p_parse_og_op via w6p_parse_op_line. In-place operands
  * must be resident handles or plan registers: a plan input is a per-run snapshot (a staged copy
  * under CUDA Graph replay), so an update to it would be lost. */
 
-/* CR11-W3 end */
 
-/* -------------------------------------------------------------------------
- * Multi-Tensor Fused AdamW (POP_ADAMW_MULTI / ADAMW_MULTI_STEP) + TF32 Plan Invalidation
- *
- * Updates K (param, grad, m, v) f32 tuples + GPU-resident step state in ONE
- * kernel launch (reusing alien_optim_adamw_f32 from rt_cuda_optim.h), with
- * zero per-replay H2D copies inside captured PLAN_RUN CUDA Graphs.
- * ------------------------------------------------------------------------- */
+/* Multi-Tensor Fused AdamW (POP_ADAMW_MULTI / ADAMW_MULTI_STEP) + TF32 Plan Invalidation:
+ * updates K tuples + GPU step state in one launch with zero per-replay H2D copies in CUDA Graphs. */
 
 /* Invalidates live captured CUDA Graphs and POP_LT_GEMM route memos across all
  * compiled plans when SET_TF32 toggles st->tf32. */
@@ -1868,7 +1829,7 @@ static void rt_plan_on_tf32_change(RtState *st) {
     }
 }
 
-static bool rt_adamw_multi_hyper_ok(double lr, double b1, double b2, double eps, double wd, uint32_t flags) {
+static bool rt_adamw_multi_hyper_ok(double lr, double b1, double b2, double eps, double wd, uint64_t flags) {
     double vals[5] = { lr, b1, b2, eps, wd };
     return w6v_adamw_hyper_ok(vals, (int64_t)sizeof(vals), (int64_t)flags) == 1;
 }
@@ -2033,36 +1994,45 @@ static bool rt_plan_parse_rwad_multi(RtState *st, char **toks, int ntoks, int n_
 static bool rt_plan_exec_rwad_multi(RtState *st, const RtPlanOp *op, const uint64_t *reg_h,
                                     RtSlot *const *in_slots, uint64_t *out_h, bool *mutated_ext,
                                     char *errcode, char *errbuf, size_t errsz);
+static bool rt_plan_multi_prep_cuda(RtState *st, const RtPlanOp *op, struct RtPlanAdamwMulti *am, int oslot,
+                                    uint64_t *out_h, uint64_t **desc_io, size_t db, size_t tot, uint64_t bo,
+                                    uint64_t po, uint64_t ch, uint32_t nb, CUdeviceptr *base, uint64_t *ubo,
+                                    uint64_t *upo, uint64_t *uch, uint32_t *unb, bool *dry, char *ec, char *eb,
+                                    size_t esz);
 RT_NOINLINE static void handle_plan_profile(RtState *st, int fd, uint64_t req_id, char **toks, int ntoks);
 
-/* Parses ADAMW_MULTI_STEP (4-tuple) or ADAMW_AMP_MULTI_STEP (5-tuple: master grad m v model). */
+/* Parses ADAMW_MULTI_STEP (mode 0, 4-tuple), ADAMW_AMP_MULTI_STEP (mode 1, 5-tuple: master grad m v model), or
+ * MUON_GNS_MULTI_STEP (mode 2: <state|none> <lr> <mom> <ns_steps> <eps> <wd> <flags> <K>
+ * [master grad buf model rows cols]...). */
 static bool rt_plan_parse_adamw_multi(RtState *st, const char *line, size_t line_len, const W6pSpan *spans,
                                       char **toks, int ntoks, int n_inputs, int cur_op,
-                                      int *last_use, RtPlanOp *op, bool is_amp, bool *has_in_ref_out,
+                                      int *last_use, RtPlanOp *op, int mode, bool *has_in_ref_out,
                                       char *errbuf, size_t errsz) {
-    const char *nm = is_amp ? "ADAMW_AMP_MULTI_STEP" : "ADAMW_MULTI_STEP";
-    int arity = is_amp ? 5 : 4;
-    int max_nt = is_amp ? 2572 : 2060;
-    size_t io_sz = is_amp ? sizeof(W6pAdamwAmpIo) : sizeof(W6pAdamwIo);
+    const char *nm = toks[0];
+    int arity = mode == 1 ? 5 : 4;
+    int max_nt = mode ? 2572 : 2060;
+    size_t io_sz = mode ? sizeof(W6pAdamwAmpIo) : sizeof(W6pAdamwIo);
     void *io_mem = calloc(1, io_sz);
     if (!io_mem) return snprintf(errbuf, errsz, "plan %s alloc failed", nm), false;
     W6pAdamwIo *aio = (W6pAdamwIo *)io_mem;
     aio->ref_io.n_inputs = n_inputs;
     aio->ref_io.cur_op = cur_op;
     aio->ntoks = ntoks;
-    aio->is_cuda = (st->is_cuda ? 1 : 0) | (is_amp ? 2 : 0);
+    aio->is_cuda = (st->is_cuda ? 1 : 0) | (mode << 1);
     if (ntoks > 0 && ntoks <= max_nt) memcpy(aio->spans, spans, (size_t)ntoks * sizeof(W6pSpan));
     int64_t rc = w6p_parse_adamw_multi_refs(line, (W6I)line_len, last_use, (W6I)cur_op * 4, io_mem, (W6I)io_sz);
     double lr = 0.0, b1 = 0.0, b2 = 0.0, eps = 0.0, wd = 0.0;
     if (rc != 1 || !rt_optim_parse_f64(toks[2], &lr) || !rt_optim_parse_f64(toks[3], &b1) ||
         !rt_optim_parse_f64(toks[4], &b2) || !rt_optim_parse_f64(toks[5], &eps) ||
-        !rt_optim_parse_f64(toks[6], &wd) || !rt_adamw_multi_hyper_ok(lr, b1, b2, eps, wd, (uint32_t)aio->flags_out)) {
-        snprintf(errbuf, errsz, "bad plan %s (code %lld)", nm, (long long)rc);
+        !rt_optim_parse_f64(toks[6], &wd) ||
+        !rt_adamw_multi_hyper_ok(lr, b1, b2, eps, wd, aio->flags_out | (uint64_t)(mode == 2) << 32)) {
+        if (rc < 0) snprintf(errbuf, errsz, "bad plan %s (code %lld)", nm, (long long)rc);
+        else snprintf(errbuf, errsz, "bad plan %s hyperparameters", nm);
         free(io_mem); return false;
     }
-    int k = (int)aio->k_out;
+    int k = (int)aio->k_out, nr = k * (arity + (mode == 2));
     struct RtPlanAdamwMulti *am = (struct RtPlanAdamwMulti *)calloc(1, sizeof(*am));
-    RtPlanRef *refs = (RtPlanRef *)calloc((size_t)k * (size_t)arity, sizeof(RtPlanRef));
+    RtPlanRef *refs = (RtPlanRef *)calloc((size_t)nr, sizeof(RtPlanRef));
     if (!am || !refs || (st->is_cuda && !(op->dscratch = (RtCudaScratch *)calloc(1, sizeof(RtCudaScratch))))) {
         free(am);
         free(refs);
@@ -2071,12 +2041,12 @@ static bool rt_plan_parse_adamw_multi(RtState *st, const char *line, size_t line
         free(io_mem);
         return snprintf(errbuf, errsz, "plan %s alloc failed", nm), false;
     }
-    const RtPlanRef *src_refs = is_amp ? ((W6pAdamwAmpIo *)io_mem)->refs : aio->refs;
-    memcpy(refs, src_refs, (size_t)k * (size_t)arity * sizeof(RtPlanRef));
+    const RtPlanRef *src_refs = mode ? ((W6pAdamwAmpIo *)io_mem)->refs : aio->refs;
+    memcpy(refs, src_refs, (size_t)nr * sizeof(RtPlanRef));
     *am = (struct RtPlanAdamwMulti){ .state_ref = aio->state_ref, .k = k, .nrefs = arity * k, .refs = refs,
                                      .lr = lr, .beta1 = b1, .beta2 = b2, .eps = eps, .wd = wd,
-                                     .flags = (uint32_t)aio->flags_out, .is_amp = is_amp };
-    op->kind = is_amp ? POP_ADAMW_AMP_MULTI : POP_ADAMW_MULTI; op->adamw_multi = am;
+                                     .flags = (uint32_t)aio->flags_out, .is_amp = mode == 1 };
+    op->kind = mode == 2 ? POP_MUON_GNS_MULTI : mode ? POP_ADAMW_AMP_MULTI : POP_ADAMW_MULTI; op->adamw_multi = am;
     if (has_in_ref_out && aio->has_in_out) *has_in_ref_out = true;
     free(io_mem);
     return true;
@@ -2207,8 +2177,9 @@ static int rt_plan_optim_rounds_prepare(RtState *st, const RtCompiledPlan *pl, R
                     rt_op_errf(ec, eb, esz, "ERR_INTERNAL", "optimizer state index missing in plan");
                     return 0;
                 }
-                chunk[nc++] = (W6vOptimStep){
-                    pl->ops[i].kind == POP_GRAD_NORM_MULTI ? 1u : 0u, am->flags, (uint32_t)idx, 0u
+                chunk[nc++] = (W6vOptimStep){ /* flag 256 (no_step): Muon never reads or advances the f32 step */
+                    pl->ops[i].kind == POP_GRAD_NORM_MULTI ? 1u : 0u,
+                    am->flags | (pl->ops[i].kind == POP_MUON_GNS_MULTI ? 256u : 0u), (uint32_t)idx, 0u
                 };
             }
             bool is_last = (oi >= pl->n_optim_ops);
@@ -2222,7 +2193,7 @@ static int rt_plan_optim_rounds_prepare(RtState *st, const RtCompiledPlan *pl, R
                 err_kind = hdr[3];
                 rt_op_errf(ec, eb, esz, "ERR_INVALID_ARG",
                            err_kind == 2 ? "optimizer step counter reached 2^24 float32 ceiling"
-                                         : "ADAMW_MULTI_STEP USE_NORM requires a fresh finalized GRAD_NORM_MULTI");
+                                         : "USE_NORM requires a fresh finalized GRAD_NORM_MULTI");
                 return 0;
             }
             if (rc == -2) {
@@ -2304,17 +2275,9 @@ static bool rt_plan_exec_adamw_multi(RtState *st, const RtPlanOp *op, const uint
         if (mutated_ext && rt_plan_op_mutates_ext(op)) *mutated_ext = true;
         return true;
     }
-    if (st->cu.cuMemsetD32Async(st->slots[oslot].dev_ptr, 0u, 1u, st->cu.stream) != CUDA_SUCCESS) {
-        free(desc);
-        rt_free_slot_idx(st, oslot);
-        *out_h = 0;
-        return rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "%s status zero failed", nm);
-    }
-    if (!rt_plan_multi_stage_desc(st, op, am, &desc, db, db, blk_off, 0, chunk, nblk, &base, &ub, &up, &uc, &un, &dry, errcode, errbuf, errsz)) {
-        rt_free_slot_idx(st, oslot);
-        *out_h = 0;
+    if (!rt_plan_multi_prep_cuda(st, op, am, oslot, out_h, &desc, db, db, blk_off, 0, chunk, nblk,
+                                 &base, &ub, &up, &uc, &un, &dry, errcode, errbuf, errsz))
         return false;
-    }
     if (dry) return true;
     if (!rt_adamw_multi_launch_cuda(st, base, ub, uc, state->dev_ptr, un, am->flags, is_amp, am->lr, am->beta1, am->beta2, am->eps, am->wd, reg, errcode, errbuf, errsz)) {
         rt_free_slot_idx(st, oslot);
@@ -2323,6 +2286,114 @@ static bool rt_plan_exec_adamw_multi(RtState *st, const RtPlanOp *op, const uint
     }
     if (mutated_ext && rt_plan_op_mutates_ext(op) && !st->cu.is_capturing) *mutated_ext = true;
     return true;
+}
+
+/* MUON_GNS_MULTI_STEP glue over the rt_plan_multi_leaves.aln leaves (validation, blob, launch list, O(K) eager blob
+ * compare, CPU step). io words: [0] K [1] flags [2..6] lr..wd [7] mode [8..9] state ptr, bytes [10] desc / [11] total /
+ * [12] CPU ws bytes [16] launches [17..94] launch list [95] state meta, then {ptr, nbytes, numel, meta} x 4, R, C. */
+enum { RT_MU_MODE = 7, RT_MU_ST = 8, RT_MU_DB = 10, RT_MU_TOT = 11, RT_MU_WS = 12, RT_MU_NL = 16, RT_MU_L = 17,
+       RT_MU_SMETA = 95, RT_MU_REC = 96, RT_MU_RW = 18 };
+_Static_assert(offsetof(struct RtPlanAdamwMulti, wd) == offsetof(struct RtPlanAdamwMulti, lr) + 32 &&
+               RT_MU_L + 2 * (3 + 3 * 12) <= RT_MU_SMETA && RT_MU_REC * 8 == 768 && RT_MU_RW * 8 == 144, "Muon io");
+static inline void rt_muon_slot(uint64_t *r, const RtSlot *s, bool ro) {
+    r[0] = s->is_cuda ? (uint64_t)s->dev_ptr : (uint64_t)(uintptr_t)s->host_ptr;
+    r[1] = s->nbytes; r[2] = (uint64_t)s->numel;
+    r[3] = (uint64_t)s->dtype | (uint64_t)ro << 8 | (uint64_t)s->is_cuda << 9;
+}
+static bool rt_plan_exec_muon_multi(RtState *st, const RtPlanOp *op, const uint64_t *reg_h, RtSlot *const *in_slots,
+                                    uint64_t *out_h, bool *mutated_ext, char *ec, char *eb, size_t esz) {
+    struct RtPlanAdamwMulti *am = op->adamw_multi;
+    bool cu = st->is_cuda, norm = (am->flags & RT_OPTIM_F_USE_NORM) != 0, dry = false, hit = false;
+    bool eager = cu && !st->plan_warmup_dry && !st->cu.is_capturing;
+    bool consume = norm && !(am->flags & RT_OPTIM_F_NO_ADVANCE); /* NO_ADVANCE: a later ADAMW step consumes */
+    int k = am->k, oslot = -1;
+    W6I rc = 1, ion = (RT_MU_REC + 3 + 30 * (W6I)k) * 8, db = 0;
+    RtSlot *s, *state = am->state_ref.kind ? rt_plan_resolve_state(st, &am->state_ref, reg_h, in_slots) : NULL;
+    RtOptimStateReg *reg = NULL;
+    uint64_t *io = NULL, *blob = NULL, blen = 0, u0, u1, u2;
+    uint32_t u3;
+    CUdeviceptr base = 0, stp = state && cu ? state->dev_ptr : 0;
+    const char *code = "ERR_INVALID_ARG", *msg = NULL;
+    if (cu && st->cu.is_capturing && !st->plan_own_capture)
+        return rt_op_errf(ec, eb, esz, "ERR_CAPTURE", "MUON_GNS_MULTI_STEP requires plan capture");
+    if (am->state_ref.kind != REF_NONE && !state) return rt_op_errf(ec, eb, esz, "ERR_STALE_HANDLE", "stale state");
+    /* USE_NORM needs a fresh finalized GRAD_NORM round (rt_plan_optim_rounds_prepare checks CUDA Graph replays). */
+    if (state && cu && (!rt_optim_state_by_handle(st, am->state_ref.handle, &reg, ec, eb, esz) ||
+                        (norm && eager && !rt_optim_check_round(reg, RT_OPTIM_F_USE_NORM, ec, eb, esz))))
+        return false;
+    if (!(io = (uint64_t *)calloc((size_t)ion, 1))) return rt_op_errf(ec, eb, esz, "ERR_OOM", "MUON_GNS_MULTI_STEP io");
+    io[0] = (uint64_t)k; io[1] = am->flags; memcpy(io + 2, &am->lr, 40);
+    uint64_t sr[4] = { 0 }; /* writable f32 state (rt_slot_is_readonly also flags every OPTIM_STATE_NEW slot) */
+    if (state) rt_muon_slot(sr, state, state->is_readonly || state->is_mmap);
+    io[RT_MU_ST] = sr[0]; io[RT_MU_ST + 1] = sr[1]; io[RT_MU_SMETA] = sr[3]; io[RT_MU_MODE] = 3;
+    for (int t = 0; t < 4 * k; ++t) { /* master, grad, buf, model records, then the rows, cols words */
+        if (!(s = rt_plan_resolve_slot(st, &am->refs[t], reg_h, in_slots))) {
+            code = "ERR_STALE_HANDLE"; msg = "stale handle"; goto fail;
+        }
+        rt_muon_slot(io + RT_MU_REC + (t / 4) * RT_MU_RW + (t % 4) * 4, s, rt_slot_is_readonly(s));
+        if (t % 4 == 3) memcpy(io + RT_MU_REC + (t / 4) * RT_MU_RW + 16, &am->refs[4 * k + t / 4], 16);
+    }
+    /* Warm eager hit: mode 3 compares the inputs with the validated key of the uploaded blob in O(K) and fills the
+     * launch list, skipping validation, the O(K) radix overlap sort, and the table rebuild. On a CUDA cold miss,
+     * mode 4 computes desc_bytes without sorting spans so mode 1 validates and radix-sorts spans once while filling. */
+    hit = eager && am->eager_uploaded && am->eager_dscratch.ptr && am->eager_host_desc &&
+          am->eager_host_desc_bytes >= 256 &&
+          pml_muon_plan(io, ion, am->eager_host_desc, (W6I)am->eager_host_desc_bytes) == 2;
+    io[RT_MU_MODE] = cu ? 4 : 0;
+    if (!hit && (rc = pml_muon_plan(io, ion, NULL, 0)) != 1) { msg = "invalid tensors or state slot"; goto fail; }
+    if (norm && !cu && (((const uint8_t *)state->host_ptr)[offsetof(RtOptimStateImg, reserved)] & 3u) != 2u) {
+        msg = "USE_NORM requires a fresh finalized GRAD_NORM_MULTI"; goto fail;
+    }
+    if ((oslot = rt_alloc_slot_ex(st, DT_U32, 1, false, out_h, eb, esz)) < 0) {
+        free(io); strcpy(ec, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM"); return false;
+    }
+    if (!cu) {
+        uint8_t *ws = (uint8_t *)malloc(io[RT_MU_WS] + 256);
+        *(uint32_t *)st->slots[oslot].host_ptr = 0u;
+        if (!ws) { code = "ERR_OOM"; msg = "workspace"; goto fail; }
+        if (mutated_ext && rt_plan_op_mutates_ext(op)) *mutated_ext = true;
+        for (int t = 0; rc > 0 && t < k; ++t) { /* 1 updated, 2 found_inf skip */
+            const uint64_t *r = io + RT_MU_REC + RT_MU_RW * t;
+            rc = pml_muon_cpu(io, ion, t, (void *)(uintptr_t)r[0], (W6I)r[1], (void *)(uintptr_t)r[4], (W6I)r[5],
+                              (void *)(uintptr_t)r[8], (W6I)r[9], (void *)(uintptr_t)r[12], (W6I)r[13], ws,
+                              (W6I)io[RT_MU_WS] + 256, state ? state->host_ptr : NULL, state ? (W6I)state->nbytes : 0);
+        }
+        free(ws);
+        if (rc > 0 && consume) ((uint8_t *)state->host_ptr)[offsetof(RtOptimStateImg, reserved)] &= (uint8_t)~3u;
+        if (rc > 0) { free(io); return true; }
+        code = "ERR_INTERNAL"; msg = "CPU step failed"; goto fail;
+    }
+    if (!rt_cuda_plan_ops_ready(st, ec, eb, esz)) goto fail;
+    db = (W6I)io[RT_MU_DB];
+    if (!hit) {
+        if (!(blob = (uint64_t *)calloc(1, (size_t)db))) { code = "ERR_OOM"; msg = "blob"; goto fail; }
+        io[RT_MU_MODE] = 1;
+        if ((rc = pml_muon_plan(io, ion, blob, db)) != 1) { msg = "invalid tensors or state slot"; goto fail; }
+        if (io[RT_MU_DB] != (uint64_t)db) { code = "ERR_INTERNAL"; msg = "descriptor size mismatch"; goto fail; }
+    }
+    blen = io[RT_MU_TOT];
+    if (!rt_plan_multi_prep_cuda(st, op, am, oslot, out_h, &blob, (size_t)db, (size_t)blen, 0, 0, 0, 0, &base, &u0, &u1,
+                                 &u2, &u3, &dry, ec, eb, esz) || dry)
+        { free(io); return dry; } /* prep frees the blob and the status slot on failure */
+    if (mutated_ext && rt_plan_op_mutates_ext(op) && !st->cu.is_capturing) *mutated_ext = true; /* pre_sum writes buf */
+    for (const uint32_t *L = (const uint32_t *)(io + RT_MU_L), *e = L + 4 * io[RT_MU_NL]; L < e; L += 4) {
+        uint32_t arg = L[3]; void *pa[4] = { &base, &blen, &stp, &arg };
+        CUfunction fn = st->fn_plan_muon[L[0] & 3];
+        if (st->cu.cuLaunchKernel(fn, L[1], 1u, 1u, L[2], 1u, 1u, 0, st->cu.stream, pa, NULL) != CUDA_SUCCESS) {
+            if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
+            code = "ERR_CUDA"; msg = "launch failed"; goto fail;
+        }
+        st->cuda_launches++;
+    }
+    if (reg && consume && eager) reg->adv_round = reg->norm_round; /* consumed; Muon never advances the step */
+    free(io);
+    return true;
+fail:
+    free(io); free(blob);
+    if (oslot >= 0) { rt_free_slot_idx(st, oslot); *out_h = 0; }
+    return !msg ? false : rc <= 0
+         ? rt_op_errf(ec, eb, esz, code, "MUON_GNS_MULTI_STEP %s (code %lld)", msg, (long long)rc)
+         : rt_op_errf(ec, eb, esz, code, "MUON_GNS_MULTI_STEP %s", msg);
 }
 
 /* Standalone RPC: ADAMW_MULTI_STEP (4-tuple) or ADAMW_AMP_MULTI_STEP (5-tuple: master grad m v model). */
@@ -2610,9 +2681,10 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
         if (!rt_plan_check_resident_refs(st, line_buf, llen, op_io, errcode, errbuf, errsz)) { *failed_at = (int)i; goto create_fail; }
         for (int ti = 0; ti < ont; ++ti) { line_buf[op_io->spans[ti].off + op_io->spans[ti].slen] = '\0'; toks[ti] = line_buf + op_io->spans[ti].off; }
         errcode[0] = '\0'; errbuf[0] = '\0';
-        bool parsed_ok = (strcmp(toks[0], "ADAMW_MULTI_STEP") == 0 || strcmp(toks[0], "ADAMW_AMP_MULTI_STEP") == 0)
+        int am_mode = strcmp(toks[0], "MUON_GNS_MULTI_STEP") == 0 ? 2 : strcmp(toks[0], "ADAMW_AMP_MULTI_STEP") == 0;
+        bool parsed_ok = (am_mode || strcmp(toks[0], "ADAMW_MULTI_STEP") == 0)
             ? rt_plan_parse_adamw_multi(st, line_buf, llen, op_io->spans, toks, ont, (int)ni, (int)i, last_use, &ops[i],
-                                        strcmp(toks[0], "ADAMW_AMP_MULTI_STEP") == 0, &pl->has_adamw_multi_in_ref, errbuf, errsz)
+                                        am_mode, &pl->has_adamw_multi_in_ref, errbuf, errsz)
             : strcmp(toks[0], "GRAD_NORM_MULTI") == 0
             ? rt_plan_parse_grad_norm_multi(st, toks, ont, (int)ni, (int)i, last_use, &ops[i], &pl->has_adamw_multi_in_ref, errbuf, errsz)
             : (strcmp(toks[0], "EMB_BAG_MULTI") == 0 || strcmp(toks[0], "EMB_BAG_BWD_MULTI") == 0)
@@ -2623,9 +2695,7 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
         if (!parsed_ok) { *failed_at = (int)i; if (!errcode[0]) strcpy(errcode, "ERR_PARSE"); goto create_fail; }
         if (ops[i].kind == POP_VIEW && ops[i].refs[0].kind == REF_INPUT) pl->has_adamw_multi_in_ref = true;
         if (ops[i].kind == POP_PAGED_ATTN_APPEND) pl->has_paged_append = true;
-        /* CR1-W2 begin */
         ops[i].run_count_ptr = &pl->run_count;
-        /* CR1-W2 end */
     }
     /* Reject POP_ALLOC ZERO_ONCE (and transitive POP_VIEW aliases) plan outputs in O(k),
      * propagate POP_VIEW lifetimes back to their source register (keeping sources of output VIEWs
@@ -2660,7 +2730,6 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
     free(hw);
     free(line_buf);
     free(op_io);
-    /* CR1-W3 begin */
     pl->last_use = last_use;
     pl->is_out = is_out;
     pl->arena_last_n_in = -1;
@@ -2672,7 +2741,6 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
         pl->cg_arena_enable = ok && !rt_plan_env_eq("ALIEN_ML_PLAN_CUDA_ARENA", '0');
         pl->cg_arena_max_bytes = ok ? (size_t)(mb < RT_PLAN_CUDA_ARENA_MAX_BYTES ? mb : RT_PLAN_CUDA_ARENA_MAX_BYTES) : 0u;
     }
-    /* CR1-W3 end */
     pl->id = rt_plan_make_id(st, slot_id);
     /* Enable CUDA Graph auto-capture on CUDA sessions for static-shape plans only
      * when explicitly opted in via ALIEN_ML_PLAN_CGRAPH=1. Default stays off so
@@ -3140,7 +3208,6 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
                 }
                 return true;
             }
-            /* CR2-W3 end */
             return rt_op_copy_strided(st, s[0], (int)d[0], d[1], op->shape, op->in_st, d[2], d[3], op->out_st, E_OUT);
         }
         case POP_CONCAT2: return rt_op_concat2(st, s[0], s[1], d[0], d[1], d[2], E_OUT);
@@ -3185,7 +3252,6 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
         case POP_HSTU_ATTN_BWD: return (st->is_cuda ? rt_cuda_op_hstu_bwd : rt_op_hstu_attn_bwd)(st, s[0], s[1], s[2], s[3], s[4], s[5], d[0], d[1], d[2], d[3], d[4], d[5], op->fparams[0], d[6], d[7], E_OUT);
         case POP_TBE_FWD: return (st->is_cuda ? rt_cuda_op_tbe_fwd : rt_op_tbe_fwd)(st, s[0], s[1], s[2], s[3], s[4], d[0], d[1], d[2], (int)d[3], E_OUT);
         case POP_TBE_BWD_ADAGRAD: {
-            /* CR2-W3 begin */
             if (st->is_cuda) {
                 /* Inside a caller's CGRAPH_BEGIN capture the caller's graph must not embed the
                  * plan-owned scratch (PLAN_FREE would free it under the graph): a temporary pooled
@@ -3200,7 +3266,6 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
                     !st->cu.is_capturing && !st->plan_warmup_dry) *mutated_ext = true;
                 return ok;
             }
-            /* CR2-W3 end */
             int64_t active_rows = 0;
             uint64_t sr_step = (uint64_t)d[7] + (op->run_count_ptr ? *op->run_count_ptr : 0);
             if (op->refs[7].kind != REF_NONE) {
@@ -3283,6 +3348,8 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
         case POP_EMB_BAG_MULTI: case POP_EMB_BAG_BWD_MULTI:
             return rt_plan_exec_emb_multi(st, op, reg_h, in_slots, out_h, mutated_ext, errcode, errbuf, errsz);
         case POP_RWAD_MULTI: return rt_plan_exec_rwad_multi(st, op, reg_h, in_slots, out_h, mutated_ext, errcode, errbuf, errsz);
+        case POP_MUON_GNS_MULTI:
+            return rt_plan_exec_muon_multi(st, op, reg_h, in_slots, out_h, mutated_ext, errcode, errbuf, errsz);
         case POP_GEMM_EPI: return (st->is_cuda ? rt_cuda_op_gemm_epi : rt_op_gemm_epi)(st, op->sub_op, s[0], s[1], s[2], s[3], d[0], d[1], d[2], d[3] != 0, d[4] != 0, E_OUT);
         case POP_LAYERNORM_FWD: return rt_op_layernorm_fwd(st, s[0], s[1], s[2], d[0], d[1], op->scalar.val.f32, E_OUT);
         case POP_LAYERNORM_BWD: return rt_op_layernorm_bwd(st, s[0], s[1], s[2], d[0], d[1], op->scalar.val.f32, d[2] != 0, E_OUT);
@@ -3388,7 +3455,6 @@ static bool rt_plan_cg_sig_match(RtState *st, const RtCompiledPlan *pl,
     return pl && pl->cg_tf32 == st->tf32 && rt_w6_sig_match(st, pl, in_slots, ni, 2);
 }
 
-/* CR3-W1 begin */
 
 /* Move bookkeeping for bound inputs, run on every graph-eligible PLAN_RUN whether or not the
  * signature still matches: a bound input whose live slot left its captured address is never
@@ -3434,7 +3500,6 @@ static void rt_plan_cg_track_ptrs(RtCompiledPlan *pl, RtSlot *const *in_slots, i
     (void)w6e_pl_cg_track_ptrs(ptrs, (int64_t)ni * 8, pl, (int64_t)sizeof(*pl), ni);
 }
 
-/* CR11-W5 begin */
 /* Static half of the patch proof: in_ok[i] / reg_ok[r] stay true only when every op producing or
  * reading input i / register r is a raw-pointer op. False when the plan holds side-table ops. */
 static bool rt_plan_cgp_clean(const RtCompiledPlan *pl, bool *in_ok, bool *reg_ok) {
@@ -3715,7 +3780,6 @@ static const CUdeviceptr *rt_plan_cg_slot_dsts(RtState *st, const RtCompiledPlan
         return NULL;
     return ps->slot_dst;
 }
-/* CR11-W5 end */
 
 /* Binds the live exec for this launch (CR11-W5: patched inputs are read in place, outputs with a
  * nonzero out_dst[j] are written in place) and stages every other input the graph does not read in
@@ -3776,7 +3840,6 @@ static bool rt_plan_cg_prepare_input(RtState *st, RtCompiledPlan *pl, int i, con
     return in_s->nbytes == 0 ||
            st->cu.cuMemcpyDtoDAsync_v2(pl->cg_in_bufs[i].dev_ptr, in_s->dev_ptr, in_s->nbytes, st->cu.stream) == CUDA_SUCCESS;
 }
-/* CR3-W1 end */
 
 /* Validates resident handles, KV pool geometry/disjointness, and allocates pl->kv_undo before any PAGED_ATTN_APPEND executes. */
 static bool rt_plan_kv_preflight(RtState *st, RtCompiledPlan *pl, RtSlot *const *in_slots,
@@ -3937,13 +4000,8 @@ RT_NOINLINE static void handle_plan_run(RtState *st, int fd, uint64_t req_id, ch
     RtPlanKvTxn kv_txn = {.entries = pl->kv_undo, .next = pl->kv_undo_data};
     char errcode[64] = {0}, errbuf[256] = {0};
 
-    /* ------------------------------------------------------------------
-     * Fast path: CUDA Graph replay when a valid capture already matches.
-     * Inside a caller's CGRAPH_BEGIN capture (st->cu.is_capturing here) neither
-     * the replay nor the auto-capture below may run: both synchronize and the
-     * capture path also frees and allocates. The plan then runs eagerly and is
-     * recorded into the caller's graph, like BATCH_RUN.
-     * ------------------------------------------------------------------ */
+    /* Fast path: CUDA Graph replay when a valid capture matches. Inside caller CGRAPH_BEGIN
+     * capture neither replay nor auto-capture may run; run eagerly into caller's graph. */
     /* An input sharing bytes with a resident tensor the plan updates in place would be read from
      * its pre-update snapshot by a graph: run eagerly, and drop a live graph so this run cannot
      * regrow or dirty the plan scratch it replays against. */
@@ -4043,9 +4101,7 @@ cg_replay_fail:
         }
     }
 
-    /* ------------------------------------------------------------------
-     * Capture path: (re)build the CUDA Graph on this run.
-     * ------------------------------------------------------------------ */
+    /* Capture path: (re)build the CUDA Graph on this run. */
     uint64_t *reg_h = ps->run_reg_h;
     memset(reg_h, 0, (size_t)pl->n_ops * sizeof(uint64_t));
     bool mutated_ext = false;
@@ -4246,7 +4302,6 @@ cg_replay_fail:
     /* Execute every op. In capture mode we skip the usual expiry so that no slot
      * dev_ptr captured inside the graph gets recycled; we detach and retain them
      * as cg_scratch/cg_out buffers right after cuStreamEndCapture. */
-    /* CR1-W3 begin */
     uint64_t host_allocs_before = st->host_allocs;
     size_t *arena_rec_nbytes = ps->run_arena_rec_nbytes;
     bool use_cpu_arena = false;
@@ -4261,7 +4316,6 @@ cg_replay_fail:
         use_cpu_arena = (act & 2) != 0; rec_cpu_arena = (act & 4) != 0;
         if (rec_cpu_arena && pl->n_ops > 0) memset(arena_rec_nbytes, 0, (size_t)pl->n_ops * sizeof(size_t));
     }
-    /* CR1-W3 end */
 plan_exec:
     /* A cold multi-op plan should not pay for a second wake just because the
      * first GEMV woke a subset of the workers. The next replay samples anew. */
@@ -4274,7 +4328,6 @@ plan_exec:
         errcode[0] = '\0';
         errbuf[0] = '\0';
         RtSlot *const *exec_in = cg_in_slot_ptrs_for_exec ? cg_in_slot_ptrs_for_exec : in_slots;
-        /* CR1-W3 begin */
         if (use_cpu_arena && pl->arena_off && pl->arena_off[i] != SIZE_MAX) {
             st->arena_bind_ptr = (uint8_t *)pl->arena_buf + pl->arena_off[i];
             st->arena_bind_nbytes = pl->arena_nbytes[i];
@@ -4282,7 +4335,6 @@ plan_exec:
             st->arena_bind_ptr = NULL;
             st->arena_bind_nbytes = 0;
         }
-        /* CR1-W3 end */
         if (capture_active && pl->cg_arena_dev != 0 && pl->cg_arena_off && pl->cg_arena_off[i] != SIZE_MAX) {
             st->cuda_arena_bind_ptr = pl->cg_arena_dev + (CUdeviceptr)pl->cg_arena_off[i];
             st->cuda_arena_bind_nbytes = pl->cg_arena_nbytes[i];
@@ -4293,21 +4345,17 @@ plan_exec:
         }
         bool ok = rt_plan_exec_op(st, &pl->ops[i], reg_h, exec_in, &out_h, &mutated_ext, &kv_txn,
                                   errcode, errbuf, sizeof(errbuf));
-        /* CR1-W3 begin */
         st->arena_bind_ptr = NULL;
         st->arena_bind_nbytes = 0;
-        /* CR1-W3 end */
         st->cuda_arena_bind_ptr = 0;
         st->cuda_arena_bind_nbytes = 0;
         /* Error paths in delegated ops may already have released their result. */
         reg_h[i] = (ok || rt_lookup_handle(st, out_h)) ? out_h : 0;
         n_written = i + 1;
         if (!ok || !out_h || st->poisoned) goto plan_failed;
-        /* CR1-W3 begin */
         if (rec_cpu_arena) {
             arena_rec_nbytes[i] = st->slots[rt_handle_slot(out_h)].nbytes;
         }
-        /* CR1-W3 end */
         /* On synchronous CPU backend, expire dead intermediates immediately; on async CUDA,
          * defer freeing until after rt_cuda_sync so in-flight device ops never see recycled memory. */
         if (!st->is_cuda) {
@@ -4404,7 +4452,6 @@ plan_exec:
         if (!rt_plan_flush_adamw_descs(st, pl, errcode, errbuf, sizeof(errbuf))) {
             failed_at = pl->n_ops; rt_plan_cg_destroy(st, pl); pl->cg_disabled = true; goto plan_failed;
         }
-        /* CR3-W1 begin */
         {
             bool any_bound = false;
             for (int i = 0; i < pl->cg_n_in; ++i) any_bound = any_bound || pl->cg_in_bound[i];
@@ -4413,7 +4460,6 @@ plan_exec:
             pl->cg_bind_pending = false;
             rt_plan_cg_track_ptrs(pl, in_slots, (int)ni);
         }
-        /* CR3-W1 end */
         /* Reserve every output slot before the first launch: a full slot table then fails the
          * run cleanly (the recorded graph never ran and is kept for the next run). */
         if (!rt_plan_alloc_cg_outs(st, pl, out_hs, errbuf, sizeof(errbuf))) {
@@ -4524,7 +4570,6 @@ plan_exec:
         failed_at = pl->n_ops;
         goto plan_failed;
     }
-    /* CR1-W3 begin */
     if (!st->is_cuda) {
         if (w6e_pl_eager_cpu_outs_ok(out_hs, (int64_t)pl->n_outputs * 8, st->slots, (int64_t)sizeof(st->slots), pl->n_outputs) != 1) {
             failed_at = pl->n_ops;
@@ -4541,7 +4586,6 @@ plan_exec:
             goto plan_failed;
         }
     }
-    /* CR1-W3 end */
     /* Only live slots can alias: both sets were validated in this invocation. */
     if (nd && !rt_plan_check_donate_outs(out_hs, pl->n_outputs, donate_bits)) {
         failed_at = pl->n_ops;
@@ -4555,10 +4599,7 @@ plan_exec:
         strcpy(errcode, "ERR_SESSION_POISONED");
         goto plan_failed;
     }
-    /* CR1-W2 begin */
     pl->run_count++;
-    /* CR1-W2 end */
-    /* CR1-W3 begin */
     if (!st->is_cuda) {
         pl->arena_last_host_allocs = st->host_allocs - host_allocs_before;
         int64_t pf = (use_cpu_arena ? 1 : 0) | (rec_cpu_arena ? 2 : 0) |
@@ -4568,7 +4609,6 @@ plan_exec:
         else if (act & 2) rt_plan_arena_build(st, pl, in_slots, (int)ni, arena_rec_nbytes);
         else if (act & 4) rt_plan_arena_save_last_sig(pl, in_slots, (int)ni);
     }
-    /* CR1-W3 end */
     pl->colred_launches += st->colred_launches - colred_before; /* CR5-W1 */
     rt_plan_pool_trim(st, RT_POOL_EAGER_MAX); /* CR5-W1: a failed capture's warm-up reservation */
     rt_plan_send_outputs(st, fd, req_id, out_hs, pl->n_outputs);
@@ -4579,10 +4619,8 @@ plan_failed:
     /* CPU scatter is synchronous. Pools survive expiry and cannot be donated. */
     while (kv_txn.used) rt_plan_kv_copy(&kv_txn.entries[--kv_txn.used], true);
     st->pool.plan_entry_parked = 0;
-    /* CR1-W3 begin */
     st->arena_bind_ptr = NULL;
     st->arena_bind_nbytes = 0;
-    /* CR1-W3 end */
     st->cuda_arena_bind_ptr = 0;
     st->cuda_arena_bind_nbytes = 0;
     /* CRITICAL-4: if we crashed mid-capture always end capture cleanly, destroy any
@@ -4621,7 +4659,6 @@ plan_failed:
     for (int j = 0; j < n_written; ++j) {
         if (reg_h[j]) FREE_H(reg_h[j]);
     }
-    /* CR1-W3 begin */
     if (!st->is_cuda) {
         if (st->arena_live_slots != 0) {
             st->poisoned = true;
@@ -4629,7 +4666,6 @@ plan_failed:
             RT_ASAN_POISON(pl->arena_buf, pl->arena_bytes);
         }
     }
-    /* CR1-W3 end */
     if (capture_attempted && !mutated_ext && !st->poisoned && !st->cu.is_capturing && !st->cu.capture_stuck) {
         /* Every op already ran in the warm-up, so this failure is specific to the capture
          * (e.g. an op that refuses to be recorded): rerun the request eagerly instead of

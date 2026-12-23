@@ -1,0 +1,1526 @@
+;;; lib/dev_studio_browser.aln -- Pure-Alien AlienBrowser interactive hot-reload runtime.
+;;; Integrates lib/browser/{web_engine,render_rich,aml_parse,aml_vm,layout,paint}
+;;; supporting .aln (browser-app ...) animated z-layered Canvas2D apps (pre-sorted z-layers,
+;;; O(N) spatial-grid occlusion linting, per-layer painter's order, resolved hit geometry),
+;;; .aml reactive documents (name+type schema migration on reload/restore, error propagation),
+;;; and .html pages (single authoritative WebPage with real relayout on resize & paint).
+;;; 100% pure (--caps none --strict-types), zero !dyn.
+
+(module dev_studio_browser
+  (import result :as res)
+  (import touch.fe_sexpr :as sx)
+  (import browser.limits :as lim)
+  (import browser.legacy_html :as lh)
+  (import browser.aml_ast :as ast)
+  (import browser.aml_parse :as ap)
+  (import browser.aml_vm :as vm)
+  (import browser.layout :as blay)
+  (import browser.paint :as pt)
+  (import browser.web_v13 :as w13)
+  (import browser.web_engine :as we)
+  (import browser.web_engine_core :as wec)
+  (import touch.devtools :as dt)
+  (import dev_studio_lint :as lint)
+  (import dev_studio_render :as ru)
+  (import dev_studio_browser_hit :as bhit)
+  (export KeyframeTrack BrowserLayer BrowserAppSpec BrowserSnap BrowserRt
+          browserrt-p browserrt-vw browserrt-vh browserrt-seq browserrt-clock-ms
+          browserrt-step-us browserrt-diffs browserrt-submode
+          browser-rt-init browser-rt-reload browser-rt-tap browser-rt-scroll
+          browser-rt-text browser-rt-key browser-rt-resize browser-rt-step
+          browser-rt-snapshot browser-rt-restore browser-rt-with-measured-us
+          browser-rt-has-secret? browser-rt-focus-password? browser-rt-state-hash
+          browser-rt-inspect browser-rt-render-rgba)
+
+  ;; Reserved RFC-2606 origin used for local headless HTML documents (never a live third-party domain).
+  (def- LOCAL-HTML-ORIGIN () -> str "https://app.invalid/")
+
+  ;; Piecewise keyframe animation track `(t0 v0 t1 v1 [loop-ms])` evaluated at virtual clock ms.
+  (struct KeyframeTrack
+    (active bool)
+    (t0 i64) (v0 i64)
+    (t1 i64) (v1 i64)
+    (loop-ms i64))
+
+  ;; One graphical/DOM layer in an animated `(browser-app ...)` canvas/web app.
+  (struct BrowserLayer
+    (key str)
+    (kind str)
+    (decl-idx i64)
+    (x i64) (y i64) (w i64) (h i64)
+    (z i64)
+    (bg-rgba i64) (bg2-rgba i64) (fg-rgba i64)
+    (font-px i64)
+    (blur i64)
+    (text str)
+    (interactive bool)
+    (action str)
+    (has-hx bool) (has-hy bool) (has-hw bool) (has-hh bool)
+    (hit-x i64) (hit-y i64) (hit-w i64) (hit-h i64)
+    (anim-x KeyframeTrack)
+    (anim-y KeyframeTrack)
+    (anim-w KeyframeTrack)
+    (visible-if str))
+
+  ;; Parsed declarative specification for a `.aln` `(browser-app ...)` document (layers pre-sorted by z).
+  (struct BrowserAppSpec
+    (title str)
+    (vw i64) (vh i64)
+    (bg-rgba i64)
+    (init-state (map str str))
+    (layers (list BrowserLayer)))
+
+  ;; Backing document kind inside BrowserRt (single authoritative source of truth per submode).
+  (data BrowserDoc
+    (DocCanvas (spec BrowserAppSpec))
+    (DocAml (doc ast/AmlDoc) (vm-st (? vm/VmState)))
+    (DocHtml (page we/WebPage) (raw str) (form-vals (map str str)) (focus-ctl str)
+             (pwd-def bool) (pwd-ids (map str bool))))
+
+  ;; Immutable snapshot of live BrowserRt state with AML field schema & HTML form/focus/password provenance.
+  (struct BrowserSnap
+    (kv-state (map str str))
+    (vm-st (? vm/VmState))
+    (aml-fields (list ast/AmlStateField))
+    (form-vals (map str str))
+    (focus-ctl str)
+    (pwd-def bool)
+    (pwd-ids (map str bool))
+    (scroll-y i64)
+    (clock-ms i64)
+    (vw i64) (vh i64)
+    (last-hit str))
+
+  ;; Complete immutable state of an interactive AlienBrowser hot-reload session.
+  (struct BrowserRt
+    (app str)
+    (submode str)
+    (doc BrowserDoc)
+    (kv-state (map str str))
+    (scroll-y i64)
+    (vw i64) (vh i64)
+    (clock-ms i64)
+    (seq i64)
+    (reload-mode str)
+    (measured-us i64)
+    (est-frame-us i64)
+    (diffs (list dt/DevStateDiff))
+    (last-hit str))
+
+  ;; Return single-frame budget estimate in us (kept strictly separate from verb op_us).
+  (def browserrt-step-us ((rt BrowserRt)) -> i64 (browserrt-est-frame-us rt))
+
+  ;; Validate HTML viewport against web_engine_core minimum width (200px) and BrowserLimits pixel cap (3.68M).
+  (def- html-viewport-ok? ((w i64) (h i64)) -> bool
+    (and (fx>= w 200) (fx<= w 4096) (fx>= h 64) (fx<= h 4096) (fx<= (fx* w h) 3686400)))
+
+  ;; Maximum of two integers.
+  (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Minimum of two integers.
+  (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Strictly-typed S-expression parser for `.aln` `(browser-app ...)` specs
+  ;; ---------------------------------------------------------------------------
+
+  ;; Empty inactive keyframe track.
+  (def- no-track () -> KeyframeTrack (make-keyframetrack nil 0 0 0 0 0))
+
+  ;; Convert typed SExpr atom to i64 with fallback.
+  (def- sx->i64 ((v sx/SExpr) (dflt i64)) -> i64
+    (match v ((sx/SInt n) n) (_ dflt)))
+
+  ;; Convert typed SExpr atom to str with fallback.
+  (def- sx->str ((v sx/SExpr) (dflt str)) -> str
+    (match v ((sx/SStr s) s) ((sx/SSym nm) nm) ((sx/SInt n) (str n)) (_ dflt)))
+
+  ;; True when SExpr is an SList starting with symbol head.
+  (def- head-is? ((f sx/SExpr) (hd str)) -> bool
+    (match f
+      ((sx/SList xs)
+       (if (null xs) nil (match (car xs) ((sx/SSym nm) (equal nm hd)) (_ nil))))
+      (_ nil)))
+
+  ;; Return tail items of an SList, or nil.
+  (def- list-tail ((f sx/SExpr)) -> (list sx/SExpr)
+    (match f ((sx/SList xs) (if (null xs) nil (cdr xs))) (_ nil)))
+
+  ;; Look up `:kw val` in a flat SExpr option list.
+  (def- kw-opt ((xs (list sx/SExpr)) (kw str)) -> (res/Option sx/SExpr)
+    (cond
+      ((or (null xs) (null (cdr xs))) (res/None))
+      (t (match (car xs)
+           ((sx/SSym nm) (if (equal nm kw) (res/Some (cadr xs)) (kw-opt (cdr xs) kw)))
+           (_ (kw-opt (cdr xs) kw))))))
+
+  ;; True when an Option holds Some.
+  (def- opt-some? ((o (res/Option sx/SExpr))) -> bool
+    (match o ((res/Some _) t) ((res/None) nil)))
+
+  ;; Read optional keyword i64 value with default.
+  (def- kw-i64 ((xs (list sx/SExpr)) (kw str) (dflt i64)) -> i64
+    (match (kw-opt xs kw) ((res/Some v) (sx->i64 v dflt)) ((res/None) dflt)))
+
+  ;; Read optional keyword str value with default.
+  (def- kw-str ((xs (list sx/SExpr)) (kw str) (dflt str)) -> str
+    (match (kw-opt xs kw) ((res/Some v) (sx->str v dflt)) ((res/None) dflt)))
+
+  ;; Read optional keyword bool value with default.
+  (def- kw-bool ((xs (list sx/SExpr)) (kw str) (dflt bool)) -> bool
+    (match (kw-opt xs kw)
+      ((res/Some v)
+       (match v
+         ((sx/SBool b) b)
+         ((sx/SNil) nil)
+         ((sx/SSym nm) (not (or (equal nm "nil") (equal nm "false"))))
+         ((sx/SInt n) (not (fx= n 0)))
+         (_ t)))
+      ((res/None) dflt)))
+
+  ;; Parse optional keyframe track `(t0 v0 t1 v1 [loop-ms])`.
+  (def- parse-track-opt ((opt (res/Option sx/SExpr))) -> KeyframeTrack
+    (match opt
+      ((res/None) (no-track))
+      ((res/Some v)
+       (match v
+         ((sx/SList xs)
+          (if (fx>= (len xs) 4)
+            (make-keyframetrack t (sx->i64 (nth 0 xs) 0) (sx->i64 (nth 1 xs) 0)
+                                (sx->i64 (nth 2 xs) 1000) (sx->i64 (nth 3 xs) 0)
+                                (if (fx>= (len xs) 5) (sx->i64 (nth 4 xs) 0) 0))
+            (no-track)))
+         (_ (no-track))))))
+
+  ;; Evaluate one keyframe track at clock-ms returning interpolated integer value (or base if inactive).
+  (def- eval-track ((tr KeyframeTrack) (clock-ms i64) (base i64)) -> i64
+    (if (not (keyframetrack-active tr))
+      base
+      (let* ((lp (keyframetrack-loop-ms tr))
+             (tm (if (fx> lp 0) (mod clock-ms lp) clock-ms))
+             (t0 (keyframetrack-t0 tr)) (t1 (keyframetrack-t1 tr))
+             (v0 (keyframetrack-v0 tr)) (v1 (keyframetrack-v1 tr)))
+        (cond
+          ((or (fx<= t1 t0) (fx<= tm t0)) v0)
+          ((fx>= tm t1) v1)
+          (t (fx+ v0 (fx/ (fx* (fx- v1 v0) (fx- tm t0)) (fx- t1 t0))))))))
+
+  ;; Parse `(state (k v) ...)` initial state entries into map.
+  (def- parse-init-state ((xs (list sx/SExpr)) (m (map str str))) -> (map str str)
+    (if (null xs)
+      m
+      (match (car xs)
+        ((sx/SList kv)
+         (if (fx>= (len kv) 2)
+           (parse-init-state (cdr xs) (put m (sx->str (car kv) "") (sx->str (cadr kv) "")))
+           (parse-init-state (cdr xs) m)))
+        (_ (parse-init-state (cdr xs) m)))))
+
+  ;; Parse one `(layer key ...)` rejecting negative :hit-w/:hit-h overrides so inspect/lint/dispatch always match.
+  (def- parse-layer ((it sx/SExpr) (decl-idx i64)) -> (res/Result BrowserLayer str)
+    (if (not (head-is? it "layer"))
+      (res/Err "expected (layer key ...)")
+      (let ((a (list-tail it)))
+        (if (null a)
+          (res/Err "layer missing key")
+          (let* ((key (sx->str (car a) "layer"))
+                 (r (cdr a))
+                 (inter (kw-bool r ":interactive" nil))
+                 (hx-opt (kw-opt r ":hit-x"))
+                 (hy-opt (kw-opt r ":hit-y"))
+                 (hw-opt (kw-opt r ":hit-w"))
+                 (hh-opt (kw-opt r ":hit-h"))
+                 (x (kw-i64 r ":x" 0)) (y (kw-i64 r ":y" 0))
+                 (w (kw-i64 r ":w" 100)) (h (kw-i64 r ":h" 44))
+                 (hw (match hw-opt ((res/Some hv) (sx->i64 hv w)) ((res/None) w)))
+                 (hh (match hh-opt ((res/Some hv) (sx->i64 hv h)) ((res/None) h))))
+            (if (or (and (opt-some? hw-opt) (fx< hw 0)) (and (opt-some? hh-opt) (fx< hh 0)))
+              (res/Err (cat "layer '" key "' :hit-w and :hit-h must be non-negative"))
+              (res/Ok
+                (make-browserlayer
+                  key (kw-str r ":kind" "rect") decl-idx x y w h (kw-i64 r ":z" 0)
+                  (kw-i64 r ":bg" 370877183) (kw-i64 r ":bg2" 586544639)
+                  (kw-i64 r ":fg" 3874354175) (kw-i64 r ":font" 14)
+                  (kw-i64 r ":blur" 0) (kw-str r ":text" "") inter (kw-str r ":action" "")
+                  (opt-some? hx-opt) (opt-some? hy-opt) (opt-some? hw-opt) (opt-some? hh-opt)
+                  (match hx-opt ((res/Some hv) (sx->i64 hv x)) ((res/None) x))
+                  (match hy-opt ((res/Some hv) (sx->i64 hv y)) ((res/None) y))
+                  hw hh
+                  (parse-track-opt (kw-opt r ":anim-x"))
+                  (parse-track-opt (kw-opt r ":anim-y"))
+                  (parse-track-opt (kw-opt r ":anim-w"))
+                  (kw-str r ":visible-if" "")))))))))
+
+  ;; Parse list of layer clauses preserving declaration index and propagating invalid layer errors.
+  (def- parse-layers ((xs (list sx/SExpr)) (idx i64) (acc (list BrowserLayer))) -> (res/Result (list BrowserLayer) str)
+    (if (null xs)
+      (res/Ok (reverse acc))
+      (match (parse-layer (car xs) idx)
+        ((res/Err e) (res/Err e))
+        ((res/Ok ly) (parse-layers (cdr xs) (fx+ idx 1) (cons ly acc))))))
+
+  ;; Compare two layers by ascending (z, decl-idx) for deterministic stable z-order.
+  (def- layer-z-le? ((a BrowserLayer) (b BrowserLayer)) -> bool
+    (or (fx< (browserlayer-z a) (browserlayer-z b))
+        (and (fx= (browserlayer-z a) (browserlayer-z b))
+             (fx<= (browserlayer-decl-idx a) (browserlayer-decl-idx b)))))
+
+  ;; Tail-recursive reverse-append for BrowserLayer lists.
+  (def- rev-layers ((rev (list BrowserLayer)) (tail (list BrowserLayer))) -> (list BrowserLayer)
+    (if (null rev) tail (rev-layers (cdr rev) (cons (car rev) tail))))
+
+  ;; Merge two BrowserLayer lists sorted ascending by (z, decl-idx) in O(N log N).
+  (def- merge-layers-z ((a (list BrowserLayer)) (b (list BrowserLayer)) (acc (list BrowserLayer)))
+      -> (list BrowserLayer)
+    (cond
+      ((null a) (rev-layers acc b))
+      ((null b) (rev-layers acc a))
+      ((layer-z-le? (car a) (car b)) (merge-layers-z (cdr a) b (cons (car a) acc)))
+      (t (merge-layers-z a (cdr b) (cons (car b) acc)))))
+
+  ;; Split layer list for mergesort.
+  (def- split-layers ((xs (list BrowserLayer)) (a (list BrowserLayer)) (b (list BrowserLayer)))
+      -> (pair (list BrowserLayer) (list BrowserLayer))
+    (if (null xs) (cons a b) (split-layers (cdr xs) b (cons (car xs) a))))
+
+  ;; Sort BrowserLayers ascending by (z, decl-idx) ONCE per accepted spec.
+  (def- sort-layers-z ((xs (list BrowserLayer))) -> (list BrowserLayer)
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((sp (split-layers xs nil nil)))
+        (merge-layers-z (sort-layers-z (car sp)) (sort-layers-z (cdr sp)) nil))))
+
+  ;; Fold clauses of `(browser-app title ...)` into BrowserAppSpec with pre-sorted layers.
+  (def- fold-app-clauses ((cls (list sx/SExpr)) (sp BrowserAppSpec)) -> (res/Result BrowserAppSpec str)
+    (if (null cls)
+      (res/Ok sp)
+      (let* ((cl (car cls)) (r (list-tail cl)))
+        (cond
+          ((and (head-is? cl "viewport") (fx>= (len r) 2))
+           (let ((w (sx->i64 (nth 0 r) 0)) (h (sx->i64 (nth 1 r) 0)))
+             (if (not (lint/valid-viewport? w h))
+               (res/Err "browser-app viewport out of allowed bounds [64..4096]")
+               (fold-app-clauses (cdr cls)
+                 (make-browserappspec (browserappspec-title sp) w h
+                   (kw-i64 (cddr r) ":bg" (browserappspec-bg-rgba sp))
+                   (browserappspec-init-state sp) (browserappspec-layers sp))))))
+          ((head-is? cl "state")
+           (fold-app-clauses (cdr cls)
+             (make-browserappspec (browserappspec-title sp) (browserappspec-vw sp) (browserappspec-vh sp)
+               (browserappspec-bg-rgba sp) (parse-init-state r (browserappspec-init-state sp))
+               (browserappspec-layers sp))))
+          ((head-is? cl "layers")
+           (match (parse-layers r 0 nil)
+             ((res/Err e) (res/Err e))
+             ((res/Ok ls)
+              (fold-app-clauses (cdr cls)
+                (make-browserappspec (browserappspec-title sp) (browserappspec-vw sp) (browserappspec-vh sp)
+                  (browserappspec-bg-rgba sp) (browserappspec-init-state sp) (sort-layers-z ls))))))
+          (t (fold-app-clauses (cdr cls) sp))))))
+
+  ;; Find top-level `(browser-app ...)` form in parsed .aln source.
+  (def- find-bapp-form ((fs (list sx/SExpr))) -> (res/Option sx/SExpr)
+    (cond
+      ((null fs) (res/None))
+      ((head-is? (car fs) "browser-app") (res/Some (car fs)))
+      (t (find-bapp-form (cdr fs)))))
+
+  ;; Parse `.aln` `(browser-app ...)` source into validated BrowserAppSpec (layers pre-sorted once).
+  (def- parse-browser-app ((src str)) -> (res/Result BrowserAppSpec str)
+    (match (sx/parse-source-forms src)
+      ((res/Err e) (res/Err (cat "browser-app parse error: " e)))
+      ((res/Ok forms)
+       (match (find-bapp-form forms)
+         ((res/None) (res/Err "missing (browser-app \"title\" ...) form"))
+         ((res/Some bf)
+          (let* ((items (list-tail bf))
+                 (title (if (null items) "canvas-app" (sx->str (car items) "canvas-app")))
+                 (cls (if (null items) nil (cdr items)))
+                 (base (make-browserappspec title 800 600 236000767 (map) nil)))
+            (fold-app-clauses cls base)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Evaluated layer cache, O(N) spatial-grid occlusion linting & per-layer paint
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when optional visible-if predicate ("key=val") holds against kv-state.
+  (def- layer-visible? ((ly BrowserLayer) (kv (map str str))) -> bool
+    (let ((cond-s (browserlayer-visible-if ly)))
+      (if (fx= (len cond-s) 0)
+        t
+        (let ((eqp (bytes-find-byte cond-s 0 61)))
+          (if (fx< eqp 0)
+            (not (equal (get-or kv cond-s "") ""))
+            (equal (get-or kv (sub cond-s 0 eqp) "") (sub cond-s (fx+ eqp 1) (len cond-s))))))))
+
+  ;; Evaluated geometry for one visible layer (reused across inspect, lint, hit-test, and paint).
+  (struct EvalLayer
+    (id i64)
+    (layer BrowserLayer)
+    (vx i64) (vy i64) (vw i64) (vh i64)
+    (hx i64) (hy i64) (hw i64) (hh i64))
+
+  ;; Evaluate all visible pre-sorted layers once for the current turn, resolving each :hit-* override independently.
+  (def- eval-visible-layers ((lys (list BrowserLayer)) (kv (map str str)) (cm i64) (sy i64)
+                             (id i64) (acc (list EvalLayer))) -> (list EvalLayer)
+    (if (null lys)
+      (reverse acc)
+      (let ((ly (car lys)))
+        (if (not (layer-visible? ly kv))
+          (eval-visible-layers (cdr lys) kv cm sy (fx+ id 1) acc)
+          (let* ((vx (eval-track (browserlayer-anim-x ly) cm (browserlayer-x ly)))
+                 (vy (fx- (eval-track (browserlayer-anim-y ly) cm (browserlayer-y ly)) sy))
+                 (vw (eval-track (browserlayer-anim-w ly) cm (browserlayer-w ly)))
+                 (vh (browserlayer-h ly))
+                 (hx (if (browserlayer-has-hx ly) (browserlayer-hit-x ly) vx))
+                 (hy (if (browserlayer-has-hy ly) (fx- (browserlayer-hit-y ly) sy) vy))
+                 (hw (if (browserlayer-has-hw ly) (browserlayer-hit-w ly) vw))
+                 (hh (if (browserlayer-has-hh ly) (browserlayer-hit-h ly) vh)))
+            (eval-visible-layers (cdr lys) kv cm sy (fx+ id 1)
+                                 (cons (make-evallayer id ly vx vy vw vh hx hy hw hh) acc)))))))
+
+  ;; Estimate modeled Canvas2D render budget in microseconds (blur rings & overdraw cost).
+  (def- estimate-canvas-us ((els (list EvalLayer)) (acc i64)) -> i64
+    (if (null els)
+      acc
+      (let* ((el (car els))
+             (ly (evallayer-layer el))
+             (w (imax 0 (evallayer-vw el))) (h (imax 0 (evallayer-vh el)))
+             (area (fx/ (fx* w h) 256))
+             (blur (browserlayer-blur ly))
+             (blur-cost (if (fx> blur 0) (fx* (fx* blur blur) (imax area 10)) 0)))
+        (estimate-canvas-us (cdr els) (fx+ acc (fx+ 25 (fx+ area blur-cost)))))))
+
+  ;; --- Exact worst-case O((N+K) log H log N) Canvas occlusion via shared dev_studio_browser_hit X-sweep ---
+
+  ;; Build X-sweep events for all blockers and interactive hit probes + emit HIT_TARGET_MISALIGNED warnings.
+  (def- build-occ-events ((els (list EvalLayer)) (vp-w i64) (vp-h i64) (rank i64)
+                          (evs (list bhit/OccEv)) (mis (list lint/LintWarn)))
+      -> (pair (list bhit/OccEv) (list lint/LintWarn))
+    (if (null els)
+      (cons evs mis)
+      (let* ((el (car els)) (ly (evallayer-layer el))
+             (vx (evallayer-vx el)) (vy (evallayer-vy el)) (vw (evallayer-vw el)) (vh (evallayer-vh el))
+             (hx (evallayer-hx el)) (hy (evallayer-hy el)) (hw (evallayer-hw el)) (hh (evallayer-hh el))
+             (has-custom (or (browserlayer-has-hx ly) (browserlayer-has-hy ly)
+                             (browserlayer-has-hw ly) (browserlayer-has-hh ly)))
+             (inter (browserlayer-interactive ly))
+             (blocks (and (fx> hw 0) (fx> hh 0)
+                          (or inter (fx>= (fxand (browserlayer-bg-rgba ly) 255) 128))))
+             (bx0 (imax 0 hx)) (by0 (imax 0 hy))
+             (bx1 (imin vp-w (fx+ hx hw))) (by1 (imin vp-h (fx+ hy hh)))
+             (evs1 (if (and blocks (fx< bx0 bx1) (fx< by0 by1))
+                     (cons (bhit/make-occev bx0 1 by0 by1 rank 0 "" 0)
+                           (cons (bhit/make-occev bx1 0 by0 by1 rank 0 "" 0) evs))
+                     evs))
+             (mis1 (if (and inter has-custom
+                            (or (not (fx= hx vx)) (not (fx= hy vy))
+                                (not (fx= hw vw)) (not (fx= hh vh))))
+                     (cons (lint/make-lintwarn "HIT_TARGET_MISALIGNED" "error" (evallayer-id el)
+                                               (browserlayer-key ly)
+                                               (cat "hit region [" (str hx) "," (str hy) ","
+                                                    (str hw) "x" (str hh) "] != visual ["
+                                                    (str vx) "," (str vy) "," (str vw) "x" (str vh) "]"))
+                           mis)
+                     mis))
+             (evs2 (if (and inter (fx< bx0 bx1) (fx< by0 by1))
+                     (let ((px (fxshr (fx+ bx0 bx1) 1)) (py (fxshr (fx+ by0 by1) 1)))
+                       (cons (bhit/make-occev px 2 py py rank (evallayer-id el)
+                                              (browserlayer-key ly) (browserlayer-z ly))
+                             evs1))
+                     evs1)))
+        (build-occ-events (cdr els) vp-w vp-h (fx+ rank 1) evs2 mis1))))
+
+  ;; Execute X-sweep maintaining sparse Y-segment-tree of active blocker ranks in O((N+K) log H log N).
+  (def- run-occ-sweep ((evs (list bhit/OccEv)) (seg (map i64 bhit/RAvl)) (acc (list lint/LintWarn)))
+      -> (list lint/LintWarn)
+    (if (null evs)
+      acc
+      (let* ((ev (car evs)) (k (bhit/occev-kind ev)))
+        (cond
+          ((fx= k 1)
+           (run-occ-sweep (cdr evs)
+                          (bhit/seg-upd seg 1 0 4096 (bhit/occev-y0 ev) (bhit/occev-y1 ev) (bhit/occev-rank ev) t) acc))
+          ((fx= k 0)
+           (run-occ-sweep (cdr evs)
+                          (bhit/seg-upd seg 1 0 4096 (bhit/occev-y0 ev) (bhit/occev-y1 ev) (bhit/occev-rank ev) nil) acc))
+          (t
+           (let ((top-r (bhit/seg-query seg 1 0 4096 (bhit/occev-y0 ev) -1)))
+             (if (fx> top-r (bhit/occev-rank ev))
+               (run-occ-sweep (cdr evs) seg
+                 (cons (lint/make-lintwarn "HIT_TARGET_OCCLUDED" "error" (bhit/occev-id ev) (bhit/occev-key ev)
+                                           (cat "interactive layer '" (bhit/occev-key ev) "' (z="
+                                                (str (bhit/occev-z ev)) ") occluded at hit center by higher painter-order layer"))
+                       acc))
+               (run-occ-sweep (cdr evs) seg acc))))))))
+
+  ;; Run exact Canvas HIT_TARGET_MISALIGNED + HIT_TARGET_OCCLUDED pass in worst-case O((N+K) log H log N).
+  (def- canvas-extra-lints ((els (list EvalLayer)) (vp-w i64) (vp-h i64)) -> (list lint/LintWarn)
+    (let ((built (build-occ-events els vp-w vp-h 0 nil nil)))
+      (run-occ-sweep (bhit/sort-occevs (car built)) (map) (cdr built))))
+
+  ;; Convert evaluated visible BrowserLayers into StudioBox list carrying BOTH visual rect AND resolved hit rect!
+  (def- eval-layers->boxes ((els (list EvalLayer)) (vw i64) (vh i64) (acc (list lint/StudioBox)))
+      -> (list lint/StudioBox)
+    (if (null els)
+      (reverse acc)
+      (let* ((el (car els)) (ly (evallayer-layer el)) (id (evallayer-id el))
+             (b (lint/make-studiobox id (browserlayer-kind ly) (browserlayer-key ly)
+                  (browserlayer-text ly) (evallayer-vx el) (evallayer-vy el)
+                  (evallayer-vw el) (evallayer-vh el) (browserlayer-z ly)
+                  (browserlayer-interactive ly) (if (browserlayer-interactive ly) id 0) 1
+                  (browserlayer-font-px ly) (browserlayer-fg-rgba ly) (browserlayer-bg-rgba ly)
+                  0 0 vw vh id nil
+                  (evallayer-hx el) (evallayer-hy el) (evallayer-hw el) (evallayer-hh el) 0 -1 -1)))
+        (eval-layers->boxes (cdr els) vw vh (cons b acc)))))
+
+  ;; Linearly interpolate two 0xRRGGBBAA colors by numerator t0 in [0..span].
+  (def- lerp-rgba ((c1 i64) (c2 i64) (t0 i64) (span i64)) -> i64
+    (if (fx<= span 0)
+      c1
+      (let* ((r1 (fxand (fxshr c1 24) 255)) (g1 (fxand (fxshr c1 16) 255))
+             (b1 (fxand (fxshr c1 8) 255)) (a1 (fxand c1 255))
+             (r2 (fxand (fxshr c2 24) 255)) (g2 (fxand (fxshr c2 16) 255))
+             (b2 (fxand (fxshr c2 8) 255)) (a2 (fxand c2 255))
+             (r (fx+ r1 (fx/ (fx* (fx- r2 r1) t0) span)))
+             (g (fx+ g1 (fx/ (fx* (fx- g2 g1) t0) span)))
+             (b (fx+ b1 (fx/ (fx* (fx- b2 b1) t0) span)))
+             (a (fx+ a1 (fx/ (fx* (fx- a2 a1) t0) span))))
+        (fxor (fxor (fxshl r 24) (fxshl g 16)) (fxor (fxshl b 8) a)))))
+
+  ;; Paint a vertical linear gradient directly onto the shared framebuffer over clipped layer rows [y..y1).
+  (def- paint-grad-rows! ((buf !u8-vec) (bw i64) (bh i64) (x i64) (w i64) (y0 i64) (h i64)
+                          (y i64) (y1 i64) (c1 i64) (c2 i64)) -> !u8-vec
+    (if (fx>= y y1)
+      buf
+      (let ((col (lerp-rgba c1 c2 (fx- y y0) (imax 1 (fx- h 1)))))
+        (paint-grad-rows! (ru/rgba-fill-rect! buf bw bh x y w 1 col) bw bh x w y0 h (fx+ y 1) y1 c1 c2))))
+
+  ;; Paint one Canvas layer shape directly into the single shared RGBA8 framebuffer (O(layer area), zero per-layer alloc).
+  (def- paint-one-canvas-shape! ((buf !u8-vec) (w i64) (h i64) (el EvalLayer)) -> !u8-vec
+    (let* ((ly (evallayer-layer el))
+           (x (evallayer-vx el)) (y (evallayer-vy el))
+           (lw (evallayer-vw el)) (lh (evallayer-vh el))
+           (k (browserlayer-kind ly))
+           (bg (browserlayer-bg-rgba ly)))
+      (cond
+        ((equal k "circle")
+         (ru/rgba-fill-circle! buf w h (fx+ x (fxshr lw 1)) (fx+ y (fxshr lh 1))
+                               (fxshr (imin lw lh) 1) bg))
+        ((equal k "grad")
+         (let ((ry0 (imax 0 y)) (ry1 (imin h (fx+ y lh))))
+           (if (or (fx<= lw 0) (fx>= ry0 ry1))
+             buf
+             (paint-grad-rows! buf w h x lw y lh ry0 ry1 bg (browserlayer-bg2-rgba ly)))))
+        ((equal k "shadow")
+         (ru/rgba-fill-rect! buf w h (fx+ x 2) (fx+ y 4) lw lh bg))
+        ((equal k "line")
+         (ru/rgba-draw-line! buf w h x y (fx+ x lw) (fx+ y lh) bg))
+        (t (ru/rgba-fill-rect! buf w h x y lw lh bg)))))
+
+  ;; Paint all Canvas layers directly onto one shared framebuffer in true painter's order (O(W*H + sum layer areas)).
+  (def- paint-canvas-layers! ((buf !u8-vec) (w i64) (h i64) (els (list EvalLayer))) -> (res/Result u8-vec str)
+    (if (null els)
+      (res/Ok buf)
+      (let* ((el (car els))
+             (ly (evallayer-layer el))
+             ((b1 !u8-vec) (paint-one-canvas-shape! buf w h el))
+             (txt (browserlayer-text ly))
+             (fpx (browserlayer-font-px ly))
+             (sc (lint/text-glyph-scale fpx))
+             (vx (evallayer-vx el)) (vy (evallayer-vy el))
+             (vw (evallayer-vw el)) (vh (evallayer-vh el))
+             (ty (fx+ vy (imax 2 (fxshr (fx- vh (fx* 7 sc)) 1))))
+             ((b2 !u8-vec) (if (fx> (len txt) 0)
+                             (ru/rgba-draw-text-clipped! b1 w h txt (fx+ vx 4) ty fpx
+                                                         (browserlayer-fg-rgba ly)
+                                                         vx vy (fx+ vx vw) (fx+ vy vh))
+                             b1)))
+        (paint-canvas-layers! b2 w h (cdr els)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; AML schema-provenant migration & HTML single-authoritative-WebPage helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Format VmVal briefly for DevStateDiff strings.
+  (def- vmval->str ((v vm/VmVal)) -> str
+    (match v
+      ((vm/VI64 n) (str n))
+      ((vm/VBool b) (if b "true" "false"))
+      ((vm/VStr s) s)
+      ((vm/VListI64 xs) (cat "#i64[" (str (i64-vec-len xs)) "]"))
+      ((vm/VListStr xs) (cat "#str[" (str (len xs)) "]"))))
+
+  ;; Build name -> (type-tag . VmVal) map for AML state fields.
+  (def- aml-field-map ((fs (list ast/AmlStateField)) (vals (vec vm/VmVal)) (i i64)
+                       (m (map str (pair i64 vm/VmVal)))) -> (map str (pair i64 vm/VmVal))
+    (if (or (null fs) (fx>= i (len vals)))
+      m
+      (let ((f (car fs)))
+        (aml-field-map (cdr fs) vals (fx+ i 1)
+                       (put m (ast/amlstatefield-name f) (cons (ast/amlstatefield-type-tag f) (at vals i)))))))
+
+  ;; Migrate new AML fields by matching (name, type-tag) against old field map.
+  (def- migrate-aml-fields ((new-fs (list ast/AmlStateField)) (init-vals (vec vm/VmVal)) (i i64)
+                            (old-m (map str (pair i64 vm/VmVal)))
+                            (vs (list vm/VmVal)) (ds (list dt/DevStateDiff)))
+      -> (pair (list vm/VmVal) (list dt/DevStateDiff))
+    (if (or (null new-fs) (fx>= i (len init-vals)))
+      (cons (reverse vs) ds)
+      (let* ((f (car new-fs))
+             (nm (ast/amlstatefield-name f))
+             (dv (at init-vals i)))
+        (if (has old-m nm)
+          (let* ((op (get old-m nm)) (ott (car op)) (ov (cdr op)))
+            (if (fx= ott (ast/amlstatefield-type-tag f))
+              (migrate-aml-fields (cdr new-fs) init-vals (fx+ i 1) old-m
+                                  (cons ov vs)
+                                  (cons (dt/make-devstatediff nm (vmval->str ov) (vmval->str ov)
+                                                              (dt/DEV-STATE-PRESERVED)) ds))
+              (migrate-aml-fields (cdr new-fs) init-vals (fx+ i 1) old-m
+                                  (cons dv vs)
+                                  (cons (dt/make-devstatediff nm (vmval->str ov) (vmval->str dv)
+                                                              (dt/DEV-STATE-CHANGED)) ds))))
+          (migrate-aml-fields (cdr new-fs) init-vals (fx+ i 1) old-m
+                              (cons dv vs)
+                              (cons (dt/make-devstatediff nm "" (vmval->str dv)
+                                                          (dt/DEV-STATE-DEFAULTED)) ds))))))
+
+  ;; Collect DROPPED diffs for AML state fields removed across reload/restore.
+  (def- collect-aml-dropped ((old-fs (list ast/AmlStateField)) (old-vals (vec vm/VmVal)) (i i64)
+                             (new-names (map str bool)) (acc (list dt/DevStateDiff))) -> (list dt/DevStateDiff)
+    (if (or (null old-fs) (fx>= i (len old-vals)))
+      acc
+      (let ((nm (ast/amlstatefield-name (car old-fs))))
+        (collect-aml-dropped (cdr old-fs) old-vals (fx+ i 1) new-names
+                             (if (has new-names nm)
+                               acc
+                               (cons (dt/make-devstatediff nm (vmval->str (at old-vals i)) ""
+                                                           (dt/DEV-STATE-DROPPED)) acc))))))
+
+  ;; Build field name set for AML state fields.
+  (def- aml-name-set ((fs (list ast/AmlStateField)) (m (map str bool))) -> (map str bool)
+    (if (null fs) m (aml-name-set (cdr fs) (put m (ast/amlstatefield-name (car fs)) t))))
+
+  ;; Migrate old AML VmState with its AmlStateField schema into new AmlActn schema.
+  (def- migrate-aml-state ((old-fs (list ast/AmlStateField)) (old-vst (? vm/VmState))
+                           (new-actn (? ast/AmlActn))) -> (pair (? vm/VmState) (list dt/DevStateDiff))
+    (cond
+      ((null new-actn) (cons nil nil))
+      ((null old-vst)
+       (cons (vm/aml-vm-init-state new-actn)
+             (list (dt/make-devstatediff "aml_vm_state" "" "init" (dt/DEV-STATE-DEFAULTED)))))
+      (t
+       (let* ((init-st (vm/aml-vm-init-state new-actn))
+              (new-fs (ast/amlactn-fields new-actn))
+              (old-vals (vm/vmstate-fields old-vst))
+              (om (aml-field-map old-fs old-vals 0 (map)))
+              (mp (migrate-aml-fields new-fs (vm/vmstate-fields init-st) 0 om nil nil))
+              (nset (aml-name-set new-fs (map)))
+              (ds (reverse (collect-aml-dropped old-fs old-vals 0 nset (cdr mp))))
+              (st1 (vm/make-vmstate (apply vec (car mp)) (vm/vmstate-cum-fuel old-vst))))
+         (cons st1 ds)))))
+
+  ;; Flatten browser.layout LayoutBox tree into StudioBox list (children follow parents after reverse).
+  (def- aml-boxes-go ((lb blay/LayoutBox) (pid i64) (vw i64) (vh i64)
+                      (acc (list lint/StudioBox))) -> (list lint/StudioBox)
+    (let* ((r (blay/layoutbox-rect lb))
+           (st (blay/layoutbox-style lb))
+           (aid (blay/layoutbox-action-id lb))
+           (lnk (blay/layoutbox-link-url lb))
+           (inter (or (and (fx>= aid 0) (not (fx= aid (ast/SENTINEL-ACTION-NONE)))) (fx> (len lnk) 0)))
+           (id (blay/layoutbox-node-id lb))
+           (b (lint/make-studiobox-basic id (if inter "AML_ACT" "AML_BOX") (cat "aml_" (str id))
+                (blay/layoutbox-text lb)
+                (fxshr (blay/rectq4-x r) 4) (fxshr (blay/rectq4-y r) 4)
+                (fxshr (blay/rectq4-w r) 4) (fxshr (blay/rectq4-h r) 4)
+                0 inter (if inter aid 0) pid (fxshr (ast/computedstyle-font-size-q4 st) 4)
+                (ast/computedstyle-fg-rgba st) (ast/computedstyle-bg-rgba st)
+                0 0 vw vh id nil)))
+      (aml-boxes-kids (blay/layoutbox-children lb) id vw vh (cons b acc))))
+
+  ;; Flatten AML child layout boxes.
+  (def- aml-boxes-kids ((cs (list blay/LayoutBox)) (pid i64) (vw i64) (vh i64)
+                        (acc (list lint/StudioBox))) -> (list lint/StudioBox)
+    (if (null cs) acc (aml-boxes-kids (cdr cs) pid vw vh (aml-boxes-go (car cs) pid vw vh acc))))
+
+  ;; Index WebControl vector by authoritative box-idx so ordinary form controls without DOM IDs publish as hit targets.
+  (def- html-ctl-by-box ((cs (vec wec/WebControl)) (i i64) (n i64) (m (map i64 wec/WebControl)))
+      -> (map i64 wec/WebControl)
+    (if (fx>= i n)
+      m
+      (let* ((c (at cs i)) (bi (wec/webcontrol-box-idx c)))
+        (html-ctl-by-box cs (fx+ i 1) n (if (fx>= bi 0) (put m bi c) m)))))
+
+  ;; Trim leading and trailing ASCII HTML whitespace in O(N) without importing `str`.
+  (def- html-trim-end ((s str) (e i64)) -> i64
+    (if (and (fx> e 0) (html-ws? (byte s (fx- e 1)))) (html-trim-end s (fx- e 1)) e))
+
+  ;; Return substring of `s` with leading and trailing ASCII whitespace removed.
+  (def- html-trim ((s str)) -> str
+    (let* ((n (len s))
+           (st (html-skip-ws s 0 n))
+           (en (html-trim-end s n)))
+      (if (fx>= st en) "" (sub s st en))))
+
+  ;; Add trimmed password identifier k and its browser-isolated `p:` storage key to password key map m.
+  (def- add-pwd-id ((m (map str bool)) (id str)) -> (map str bool)
+    (let ((t0 (html-trim id)))
+      (if (fx= (len t0) 0)
+        m
+        (put (put m t0 t) (w13/v13-pwd-val-key t0 "password") t))))
+
+  ;; Collect password form-val keys (both control ID and browser's isolated `p:...` storage key) for redaction.
+  (def- html-pwd-keys ((cs (vec wec/WebControl)) (i i64) (n i64) (m (map str bool))) -> (map str bool)
+    (if (fx>= i n)
+      m
+      (let ((c (at cs i)))
+        (if (equal (wec/webcontrol-kind c) "password")
+          (html-pwd-keys cs (fx+ i 1) n (put (add-pwd-id (add-pwd-id m (wec/webcontrol-id c)) (wec/webcontrol-name c)) "\x01__pwd" t))
+          (html-pwd-keys cs (fx+ i 1) n m)))))
+
+  ;; Iterative O(N) walk of parsed LegacyDoc DOM to classify ALL <input type="password"> nodes BEFORE CSS/layout/details.
+  ;; Records trimmed id, trimmed name, AND generated JS DOM key `__n<dom-id>` (matching web_engine.aln:215).
+  (def- scan-legacy-pwd-go ((stk (list (list lh/LegacyNode))) (has-def bool) (pids (map str bool)))
+      -> (pair bool (map str bool))
+    (cond
+      ((null stk) (cons has-def pids))
+      ((null (car stk)) (scan-legacy-pwd-go (cdr stk) has-def pids))
+      (t
+       (let* ((nd (car (car stk)))
+              (rest-stk (cons (cdr (car stk)) (cdr stk)))
+              (kids (lh/legacynode-children nd))
+              (stk1 (if (null kids) rest-stk (cons kids rest-stk)))
+              (tag (bytes-ascii-downcase (lh/legacynode-tag nd))))
+         (if (not (equal tag "input"))
+           (scan-legacy-pwd-go stk1 has-def pids)
+           (let* ((attrs (lh/legacynode-attrs nd))
+                  (ty (bytes-ascii-downcase (html-trim (get-or attrs "type" "")))))
+             (if (not (equal ty "password"))
+               (scan-legacy-pwd-go stk1 has-def pids)
+               (let* ((nid-k (cat "__n" (str (lh/legacynode-dom-id nd))))
+                      (pids0 (add-pwd-id (add-pwd-id (add-pwd-id pids (get-or attrs "id" ""))
+                                                     (get-or attrs "name" "")) nid-k))
+                      (pids1 (put pids0 "\x01__pwd" t))
+                      (hd1 (or has-def (fx> (len (get-or attrs "value" "")) 0))))
+                 (scan-legacy-pwd-go stk1 hd1 pids1)))))))))
+
+  ;; True if ASCII byte b is HTML whitespace (space, tab, LF, CR, FF).
+  (def- html-ws? ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 12)))
+
+  ;; True if ASCII byte b is a tag/attribute delimiter.
+  (def- html-delim? ((b i64)) -> bool
+    (or (html-ws? b) (fx= b 62) (fx= b 47) (fx= b 61)))
+
+  ;; Skip HTML whitespace from i up to n.
+  (def- html-skip-ws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (html-ws? (byte s i))) (html-skip-ws s (fx+ i 1) n) i))
+
+  ;; Scan HTML attribute name starting at i up to delimiter.
+  (def- html-scan-ident ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (not (html-delim? (byte s i)))) (html-scan-ident s (fx+ i 1) n) i))
+
+  ;; Scan HTML unquoted attribute value starting at i up to whitespace or '>'.
+  (def- html-scan-unquoted ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (not (html-ws? (byte s i))) (not (fx= (byte s i) 62)))
+      (html-scan-unquoted s (fx+ i 1) n)
+      i))
+
+  ;; Case-insensitive ASCII prefix match of lowercase needle `pat` at offset `i` in `s`.
+  (def- html-ci-at? ((s str) (i i64) (n i64) (pat str) (j i64) (pn i64)) -> bool
+    (cond
+      ((fx>= j pn) t)
+      ((fx>= (fx+ i j) n) nil)
+      (t
+       (let* ((b (byte s (fx+ i j)))
+              (lo (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))
+         (if (fx= lo (byte pat j)) (html-ci-at? s i n pat (fx+ j 1) pn) nil)))))
+
+  ;; Find end index past closing `"-->"` comment marker (bounds-checked against EOF `p + 2 >= n`).
+  (def- html-skip-comment ((s str) (i i64) (n i64)) -> i64
+    (let ((p (bytes-find-byte s i 45)))
+      (cond
+        ((or (fx< p 0) (fx>= (fx+ p 2) n)) n)
+        ((and (fx= (byte s (fx+ p 1)) 45) (fx= (byte s (fx+ p 2)) 62)) (fx+ p 3))
+        (t (html-skip-comment s (fx+ p 1) n)))))
+
+  ;; Skip raw text element body (`<script>` or `<style>`) until matching `</tag` + `>`.
+  (def- html-skip-raw-elem ((s str) (i i64) (n i64) (close-pat str) (cpn i64)) -> i64
+    (let ((p (bytes-find-byte s i 60)))
+      (cond
+        ((fx< p 0) n)
+        ((and (html-ci-at? s p n close-pat 0 cpn)
+              (or (fx>= (fx+ p cpn) n) (html-delim? (byte s (fx+ p cpn)))))
+         (let ((gt (bytes-find-byte s (fx+ p cpn) 62)))
+           (if (fx< gt 0) n (fx+ gt 1))))
+        (t (html-skip-raw-elem s (fx+ p 1) n close-pat cpn)))))
+
+  ;; Parse `<input ...>` tag attributes up to unquoted `>`, returning `(next-i type value id name)`.
+  (def- parse-input-attrs ((s str) (i i64) (n i64) (ty str) (val str) (id str) (nm str))
+      -> (tuple i64 str str str str)
+    (let ((i0 (html-skip-ws s i n)))
+      (cond
+        ((fx>= i0 n) (vec n ty val id nm))
+        ((fx= (byte s i0) 62) (vec (fx+ i0 1) ty val id nm))
+        ((fx= (byte s i0) 47) (parse-input-attrs s (fx+ i0 1) n ty val id nm))
+        (t
+         (let* ((k1 (html-scan-ident s i0 n))
+                (kn (bytes-ascii-downcase (sub s i0 k1)))
+                (i1 (html-skip-ws s k1 n)))
+           (if (or (fx>= i1 n) (not (fx= (byte s i1) 61)))
+             (parse-input-attrs s (if (fx= k1 i0) (fx+ i0 1) i1) n ty val id nm)
+             (let* ((v0 (html-skip-ws s (fx+ i1 1) n))
+                    (vp (cond
+                          ((fx>= v0 n) (cons "" n))
+                          ((or (fx= (byte s v0) 34) (fx= (byte s v0) 39))
+                           (let* ((q (byte s v0))
+                                  (e (bytes-find-byte s (fx+ v0 1) q)))
+                             (if (fx< e 0) (cons (sub s (fx+ v0 1) n) n) (cons (sub s (fx+ v0 1) e) (fx+ e 1)))))
+                          (t (let ((e (html-scan-unquoted s v0 n))) (cons (sub s v0 e) e)))))
+                    (vv (car vp)) (ni (cdr vp)))
+               (cond
+                 ((equal kn "type") (parse-input-attrs s ni n vv val id nm))
+                 ((equal kn "value") (parse-input-attrs s ni n ty vv id nm))
+                 ((equal kn "id") (parse-input-attrs s ni n ty val vv nm))
+                 ((equal kn "name") (parse-input-attrs s ni n ty val id vv))
+                 (t (parse-input-attrs s ni n ty val id nm))))))))))
+
+  ;; Fast linear O(N) raw-HTML scanner catching password inputs even inside display:none, closed <details>, <template>, or beyond DOM cap.
+  (def- scan-raw-html-pwd ((s str) (i i64) (n i64) (has-def bool) (pids (map str bool))) -> (pair bool (map str bool))
+    (let ((lt (bytes-find-byte s i 60)))
+      (cond
+        ((or (fx< lt 0) (fx>= (fx+ lt 1) n)) (cons has-def pids))
+        ((html-ci-at? s lt n "<!--" 0 4)
+         (scan-raw-html-pwd s (html-skip-comment s (fx+ lt 4) n) n has-def pids))
+        ((and (html-ci-at? s lt n "<script" 0 7) (or (fx>= (fx+ lt 7) n) (html-delim? (byte s (fx+ lt 7)))))
+         (scan-raw-html-pwd s (html-skip-raw-elem s (fx+ lt 7) n "</script" 8) n has-def pids))
+        ((and (html-ci-at? s lt n "<style" 0 6) (or (fx>= (fx+ lt 6) n) (html-delim? (byte s (fx+ lt 6)))))
+         (scan-raw-html-pwd s (html-skip-raw-elem s (fx+ lt 6) n "</style" 7) n has-def pids))
+        ((and (html-ci-at? s lt n "<input" 0 6) (or (fx>= (fx+ lt 6) n) (html-delim? (byte s (fx+ lt 6)))))
+         (let* ((ar (parse-input-attrs s (fx+ lt 6) n "" "" "" ""))
+                (ni (at ar 0)) (ty (bytes-ascii-downcase (html-trim (at ar 1))))
+                (val (at ar 2)) (id (at ar 3)) (nm (at ar 4)))
+           (if (equal ty "password")
+             (scan-raw-html-pwd s ni n (or has-def (fx> (len val) 0))
+                                (put (add-pwd-id (add-pwd-id pids id) nm) "\x01__pwd" t))
+             (scan-raw-html-pwd s ni n has-def pids))))
+        (t (scan-raw-html-pwd s (fx+ lt 1) n has-def pids)))))
+
+  ;; Classify ALL HTML password defaults & IDs at the parsed-source boundary BEFORE CSS styling, layout, or truncation.
+  (def- html-pwd-info ((raw str) (cs (vec wec/WebControl))) -> (pair bool (map str bool))
+    (let* ((p0 (html-pwd-keys cs 0 (len cs) (map)))
+           (hd0 (ctrls-have-pwd-default? cs 0 (len cs)))
+           (ldoc (lh/legacy-parse-html-forgiving raw (lim/browser-default-limits)))
+           (r1 (scan-legacy-pwd-go (list (list (lh/legacydoc-root ldoc))) hd0 p0)))
+      (scan-raw-html-pwd raw 0 (len raw) (car r1) (cdr r1))))
+
+  ;; True if form-val or js-state key k directly represents a password element (known/generated ID, `p:`, `a:<id>\x01...`, or `d:<id>`).
+  (def- is-pwd-key? ((k str) (pks (map str bool))) -> bool
+    (cond
+      ((has pks k) t)
+      ((and (fx>= (len k) 2) (equal (sub k 0 2) "p:")) t)
+      ((and (fx> (len k) 3) (equal (sub k 0 2) "a:"))
+       (let ((sep (bytes-find-byte k 2 1)))
+         (and (fx> sep 2) (has pks (sub k 2 sep)))))
+      ((and (fx> (len k) 2) (equal (sub k 0 2) "d:"))
+       (has pks (sub k 2 (len k))))
+      (t nil)))
+
+  ;; True if KV entry `(k, v)` holds a password field/attribute/textContent OR any JS variable/listener/WebStorage
+  ;; entry (`v:`, `l:`, `ws:`) on a password-bearing page (fail-closed: prevents evaluated JS variables holding secrets from leaking).
+  (def- is-secret-entry? ((k str) (v str) (pks (map str bool))) -> bool
+    (cond
+      ((is-pwd-key? k pks) t)
+      ((and (fx> (map-len pks) 0) (fx> (len k) 2)
+            (or (equal (sub k 0 2) "l:")
+                (equal (sub k 0 2) "v:")
+                (and (fx> (len k) 3) (equal (sub k 0 3) "ws:"))))
+       t)
+      (t nil)))
+
+  ;; Replace secret-bearing WebStorage key names (`ws:<bucket>\x01<key>`) with deterministic opaque IDs on password pages.
+  (def- redact-state-key ((k str) (pks (map str bool))) -> str
+    (if (and (fx> (map-len pks) 0) (fx> (len k) 3) (equal (sub k 0 3) "ws:"))
+      (cat "ws:[REDACTED:#" (str (fxand (lint/hash-str 1469598103 k) 2147483647)) "]")
+      k))
+
+  ;; Compute DevStateDiff between old and new string KV state maps including DROPPED keys (redacting password/secret entries & ws: keys).
+  (def- diff-kv-new-red ((old-m (map str str)) (new-m (map str str)) (ks (list str))
+                         (pks (map str bool)) (acc (list dt/DevStateDiff))) -> (list dt/DevStateDiff)
+    (if (null ks)
+      acc
+      (let* ((k (car ks))
+             (dk (redact-state-key k pks))
+             (nv0 (get-or new-m k ""))
+             (ov0 (get-or old-m k ""))
+             (red (or (is-secret-entry? k nv0 pks) (is-secret-entry? k ov0 pks)))
+             (nv (if red "[REDACTED]" nv0)))
+        (if (has old-m k)
+          (let ((ov (if red "[REDACTED]" ov0)))
+            (diff-kv-new-red old-m new-m (cdr ks) pks
+              (cons (dt/make-devstatediff dk ov nv
+                      (if (equal ov0 nv0) (dt/DEV-STATE-PRESERVED) (dt/DEV-STATE-CHANGED)))
+                    acc)))
+          (diff-kv-new-red old-m new-m (cdr ks) pks
+            (cons (dt/make-devstatediff dk "" nv (dt/DEV-STATE-DEFAULTED)) acc))))))
+
+  ;; Append DROPPED diffs for keys removed from KV map (redacting password/secret entries & ws: keys).
+  (def- diff-kv-drop-red ((old-m (map str str)) (new-m (map str str)) (old-ks (list str))
+                          (pks (map str bool)) (acc (list dt/DevStateDiff))) -> (list dt/DevStateDiff)
+    (if (null old-ks)
+      acc
+      (let* ((k (car old-ks)) (ov0 (get-or old-m k "")))
+        (diff-kv-drop-red old-m new-m (cdr old-ks) pks
+          (if (has new-m k)
+            acc
+            (cons (dt/make-devstatediff (redact-state-key k pks)
+                                        (if (is-secret-entry? k ov0 pks) "[REDACTED]" ov0) ""
+                                        (dt/DEV-STATE-DROPPED)) acc))))))
+
+  ;; Unredacted convenience wrappers for non-HTML canvas KV maps.
+  (def- diff-kv-new ((old-m (map str str)) (new-m (map str str)) (ks (list str))
+                     (acc (list dt/DevStateDiff))) -> (list dt/DevStateDiff)
+    (diff-kv-new-red old-m new-m ks (map) acc))
+
+  ;; Unredacted convenience wrapper for non-HTML dropped KV diffs.
+  (def- diff-kv-drop ((old-m (map str str)) (new-m (map str str)) (old-ks (list str))
+                      (acc (list dt/DevStateDiff))) -> (list dt/DevStateDiff)
+    (diff-kv-drop-red old-m new-m old-ks (map) acc))
+
+  ;; Merge preserved live values ONLY for keys declared in new defaults (drops removed keys cleanly).
+  (def- migrate-kv ((old-live (map str str)) (new-dflts (map str str)) (ks (list str))
+                    (acc (map str str))) -> (map str str)
+    (if (null ks)
+      acc
+      (let ((k (car ks)))
+        (migrate-kv old-live new-dflts (cdr ks)
+                    (put acc k (if (has old-live k) (get old-live k) (get-or new-dflts k "")))))))
+
+  ;; Rebuild authoritative WebPage from raw-html + transplanted js-state + form-vals + focus-ctl via web-relayout-page-v9.
+  (def- html-rebuild-with-state ((raw-html str) (st (map str str)) (fvals (map str str)) (fctl str)
+                                 (vw i64) (vh i64)) -> we/WebPage
+    (let ((donor (wec/make-webpage-v8 (LOCAL-HTML-ORIGIN) "" 236000767 0 vw vh (vec) 0 0 0 nil st raw-html)))
+      (we/web-relayout-page-v9 donor vw vh t "" (map) fvals fctl nil nil nil nil nil nil (lim/browser-default-limits))))
+
+  ;; Detect browser document submode from app filename or content prefix.
+  (def- detect-submode ((app str) (src str)) -> str
+    (let ((n (len app)))
+      (cond
+        ((and (fx>= n 4) (equal (sub app (fx- n 4) n) ".aml")) "aml")
+        ((or (and (fx>= n 5) (equal (sub app (fx- n 5) n) ".html"))
+             (and (fx>= n 4) (equal (sub app (fx- n 4) n) ".htm"))) "html")
+        ((and (fx> (len src) 0) (fx= (byte src 0) 60)) "html")
+        ((and (fx>= (len src) 4) (equal (sub src 0 4) "(aml")) "aml")
+        (t "canvas"))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Public BrowserRt lifecycle & interactive verbs
+  ;; ---------------------------------------------------------------------------
+
+  ;; Initialize BrowserRt from .aln (browser-app), .aml, or .html source (vw<=0 honors spec default).
+  (def browser-rt-init ((app str) (src str) (vw i64) (vh i64)) -> (res/Result BrowserRt str)
+    (let ((sm (detect-submode app src)))
+      (cond
+        ((equal sm "canvas")
+         (match (parse-browser-app src)
+           ((res/Err e) (res/Err e))
+           ((res/Ok sp)
+            (let ((w1 (if (fx> vw 0) vw (browserappspec-vw sp)))
+                  (h1 (if (fx> vh 0) vh (browserappspec-vh sp))))
+              (if (not (lint/valid-viewport? w1 h1))
+                (res/Err "viewport dimensions out of allowed bounds [64..4096]")
+                (let* ((kv (browserappspec-init-state sp))
+                       (els (eval-visible-layers (browserappspec-layers sp) kv 0 0 1 nil))
+                       (est (estimate-canvas-us els 80)))
+                  (res/Ok (make-browserrt app "canvas" (DocCanvas sp) kv 0 w1 h1 0 1 "cold" 0 est nil ""))))))))
+        ((equal sm "aml")
+         (let ((w1 (if (fx> vw 0) vw 800)) (h1 (if (fx> vh 0) vh 600)))
+           (if (not (lint/valid-viewport? w1 h1))
+             (res/Err "viewport dimensions out of allowed bounds [64..4096]")
+             (match (ap/aml-parse-opts src (lim/browser-default-limits))
+               ((res/Err e) (res/Err e))
+               ((res/Ok doc)
+                (let* ((actn (ast/amldoc-actn doc))
+                       (vst (if (null actn) nil (vm/aml-vm-init-state actn))))
+                  (res/Ok (make-browserrt app "aml" (DocAml doc vst) (map) 0 w1 h1 0 1 "cold" 0 0 nil ""))))))))
+        (t
+         (let ((w1 (if (fx> vw 0) vw 800)) (h1 (if (fx> vh 0) vh 600)))
+           (if (not (html-viewport-ok? w1 h1))
+             (res/Err "HTML viewport must satisfy width in [200..4096], height in [64..4096], pixels <= 3686400")
+             (let* ((pg (we/web-load-page-v9 (LOCAL-HTML-ORIGIN) src "" (map) (map) "" w1 h1 t
+                                             nil nil nil nil nil nil (lim/browser-default-limits)))
+                    (pinfo (html-pwd-info src (wec/webpage-controls pg))))
+               (res/Ok (make-browserrt app "html" (DocHtml pg src (map) "" (car pinfo) (cdr pinfo))
+                                       (we/webpage-js-state pg)
+                                       0 w1 h1 0 1 "cold" 0 0 nil "")))))))))
+
+  ;; Hot-reload browser document migrating KV state, AML VmState by name+type, or reloading HTML scripts fresh while keeping form values.
+  (def browser-rt-reload ((rt BrowserRt) (src str) (elapsed-us i64)) -> (res/Result BrowserRt str)
+    (let ((sm (browserrt-submode rt))
+          (w (browserrt-vw rt)) (h (browserrt-vh rt))
+          (old-kv (browserrt-kv-state rt))
+          (meas (imax 0 elapsed-us)))
+      (cond
+        ((equal sm "canvas")
+         (match (parse-browser-app src)
+           ((res/Err e) (res/Err e))
+           ((res/Ok sp)
+            (let* ((dflts (browserappspec-init-state sp))
+                   (kv1 (migrate-kv old-kv dflts (map-keys dflts) (map)))
+                   (ds (diff-kv-drop old-kv kv1 (map-keys old-kv) (diff-kv-new old-kv kv1 (map-keys kv1) nil)))
+                   (els (eval-visible-layers (browserappspec-layers sp) kv1
+                                             (browserrt-clock-ms rt) (browserrt-scroll-y rt) 1 nil))
+                   (est (estimate-canvas-us els 80)))
+              (res/Ok (make-browserrt (browserrt-app rt) "canvas" (DocCanvas sp) kv1
+                                      (browserrt-scroll-y rt) w h (browserrt-clock-ms rt)
+                                      (fx+ (browserrt-seq rt) 1) "hot-patch" meas est ds (browserrt-last-hit rt)))))))
+        ((equal sm "aml")
+         (match (ap/aml-parse-opts src (lim/browser-default-limits))
+           ((res/Err e) (res/Err e))
+           ((res/Ok new-doc)
+            (let* ((old-pair (match (browserrt-doc rt)
+                               ((DocAml od ovs)
+                                (let ((oa (ast/amldoc-actn od)))
+                                  (cons (if (null oa) nil (ast/amlactn-fields oa)) ovs)))
+                               (_ (cons nil nil))))
+                   (mp (migrate-aml-state (car old-pair) (cdr old-pair) (ast/amldoc-actn new-doc))))
+              (res/Ok (make-browserrt (browserrt-app rt) "aml" (DocAml new-doc (car mp)) old-kv
+                                      (browserrt-scroll-y rt) w h (browserrt-clock-ms rt)
+                                      (fx+ (browserrt-seq rt) 1) "hot-patch" meas 0 (cdr mp)
+                                      (browserrt-last-hit rt)))))))
+        (t
+         ;; Freshly evaluate edited HTML & <script> tags while preserving durable form values and focus control!
+         (let* ((old-st (match (browserrt-doc rt) ((DocHtml pg0 _ _ _ _ _) (we/webpage-js-state pg0)) (_ old-kv)))
+                (fvals (match (browserrt-doc rt) ((DocHtml _ _ fv _ _ _) fv) (_ (map))))
+                (fctl (match (browserrt-doc rt) ((DocHtml _ _ _ fc _ _) fc) (_ "")))
+                (old-pdef (match (browserrt-doc rt) ((DocHtml _ _ _ _ pd _) pd) (_ nil)))
+                (old-pks (match (browserrt-doc rt) ((DocHtml _ _ _ _ _ op) op) (_ (map))))
+                (pg1 (we/web-load-page-v9 (LOCAL-HTML-ORIGIN) src "" (map) fvals fctl w h t
+                                          nil nil nil nil nil nil (lim/browser-default-limits)))
+                (pinfo (html-pwd-info src (wec/webpage-controls pg1)))
+                (new-pks (cdr pinfo))
+                (all-pks (html-pwd-keys (wec/webpage-controls pg1) 0 (len (wec/webpage-controls pg1))
+                                        (add-pwd-id-list new-pks (map-keys old-pks))))
+                (new-st (we/webpage-js-state pg1))
+                (ds (diff-kv-drop-red old-st new-st (map-keys old-st) all-pks
+                                      (diff-kv-new-red old-st new-st (map-keys new-st) all-pks nil))))
+           (res/Ok (make-browserrt (browserrt-app rt) "html" (DocHtml pg1 src fvals fctl (or old-pdef (car pinfo)) all-pks) new-st
+                                   (browserrt-scroll-y rt) w h (browserrt-clock-ms rt)
+                                   (fx+ (browserrt-seq rt) 1) "hot-patch" meas 0 ds
+                                   (browserrt-last-hit rt))))))))
+
+  ;; Merge a list of known password keys into map m.
+  (def- add-pwd-id-list ((m (map str bool)) (ks (list str))) -> (map str bool)
+    (if (null ks) m (add-pwd-id-list (put m (car ks) t) (cdr ks))))
+
+  ;; Signed decimal integer parser supporting negative numbers for inc:/dec:.
+  (def- parse-int-digits ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((b (byte s i)))
+        (if (and (fx>= b 48) (fx<= b 57))
+          (parse-int-digits s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)))
+          acc))))
+
+  ;; Parse optional leading '-' sign for integer state fields.
+  (def- parse-int-signed ((s str)) -> i64
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) 0)
+        ((fx= (byte s 0) 45) (fx- 0 (parse-int-digits s 1 n 0)))
+        (t (parse-int-digits s 0 n 0)))))
+
+  ;; Apply declarative canvas layer action string ("set:k=v", "toggle:k", "inc:k") onto kv-state.
+  (def- apply-canvas-action ((act str) (kv (map str str))) -> (map str str)
+    (cond
+      ((and (fx> (len act) 4) (equal (sub act 0 4) "set:"))
+       (let* ((body (sub act 4 (len act))) (eqp (bytes-find-byte body 0 61)))
+         (if (fx< eqp 0) kv (put kv (sub body 0 eqp) (sub body (fx+ eqp 1) (len body))))))
+      ((and (fx> (len act) 7) (equal (sub act 0 7) "toggle:"))
+       (let* ((k (sub act 7 (len act))) (cur (get-or kv k "0")))
+         (put kv k (if (equal cur "1") "0" "1"))))
+      ((and (fx> (len act) 4) (equal (sub act 0 4) "inc:"))
+       (let* ((k (sub act 4 (len act))) (cur (parse-int-signed (get-or kv k "0"))))
+         (put kv k (str (fx+ cur 1)))))
+      (t kv)))
+
+  ;; Hit-test top-down through pre-sorted evaluated layers (reversed so highest (z, decl-idx) wins).
+  (def- hit-canvas-layers ((rev-els (list EvalLayer)) (x i64) (y i64)) -> (res/Option BrowserLayer)
+    (if (null rev-els)
+      (res/None)
+      (let* ((el (car rev-els)) (ly (evallayer-layer el))
+             (hx (evallayer-hx el)) (hy (evallayer-hy el))
+             (hw (evallayer-hw el)) (hh (evallayer-hh el)))
+        (if (and (fx>= x hx) (fx< x (fx+ hx hw)) (fx>= y hy) (fx< y (fx+ hy hh)))
+          (cond
+            ((browserlayer-interactive ly) (res/Some ly))
+            ((fx>= (fxand (browserlayer-bg-rgba ly) 255) 128) (res/None))
+            (t (hit-canvas-layers (cdr rev-els) x y)))
+          (hit-canvas-layers (cdr rev-els) x y)))))
+
+  ;; Find deepest interactive AML box action-id at (x, y) over parent-before-child boxes.
+  (def- find-aml-hit ((bs (list lint/StudioBox)) (x i64) (y i64) (best i64)) -> i64
+    (if (null bs)
+      best
+      (let ((b (car bs)))
+        (if (and (lint/studiobox-interactive b)
+                 (fx>= x (lint/studiobox-x b)) (fx< x (fx+ (lint/studiobox-x b) (lint/studiobox-w b)))
+                 (fx>= y (lint/studiobox-y b)) (fx< y (fx+ (lint/studiobox-y b) (lint/studiobox-h b))))
+          (find-aml-hit (cdr bs) x y (lint/studiobox-handler-id b))
+          (find-aml-hit (cdr bs) x y best)))))
+
+  ;; Handle tap/click at (x, y) across canvas (viewport-gated!), AML (error-propagating!), and HTML WebPage.
+  (def browser-rt-tap ((rt BrowserRt) (x i64) (y i64)) -> (res/Result BrowserRt str)
+    (match (browserrt-doc rt)
+      ((DocCanvas sp)
+       (let* ((in-vp (and (fx>= x 0) (fx>= y 0) (fx< x (browserrt-vw rt)) (fx< y (browserrt-vh rt))))
+              (els (eval-visible-layers (browserappspec-layers sp) (browserrt-kv-state rt)
+                                        (browserrt-clock-ms rt) (browserrt-scroll-y rt) 1 nil))
+              (hit (if in-vp (hit-canvas-layers (reverse els) x y) (res/None))))
+         (match hit
+           ((res/None)
+            (res/Ok (make-browserrt (browserrt-app rt) "canvas" (DocCanvas sp) (browserrt-kv-state rt)
+                                    (browserrt-scroll-y rt) (browserrt-vw rt) (browserrt-vh rt)
+                                    (browserrt-clock-ms rt) (fx+ (browserrt-seq rt) 1)
+                                    (browserrt-reload-mode rt) (browserrt-measured-us rt)
+                                    (browserrt-est-frame-us rt) (browserrt-diffs rt) "miss")))
+           ((res/Some ly)
+            (let* ((kv1 (apply-canvas-action (browserlayer-action ly) (browserrt-kv-state rt)))
+                   (els1 (eval-visible-layers (browserappspec-layers sp) kv1
+                                              (browserrt-clock-ms rt) (browserrt-scroll-y rt) 1 nil))
+                   (est (estimate-canvas-us els1 80)))
+              (res/Ok (make-browserrt (browserrt-app rt) "canvas" (DocCanvas sp) kv1
+                                      (browserrt-scroll-y rt) (browserrt-vw rt) (browserrt-vh rt)
+                                      (browserrt-clock-ms rt) (fx+ (browserrt-seq rt) 1)
+                                      (browserrt-reload-mode rt) (browserrt-measured-us rt) est
+                                      (browserrt-diffs rt) (browserlayer-key ly))))))))
+      ((DocAml doc vst)
+       (let* ((env (blay/make-layoutenv (fxshl (browserrt-vw rt) 4) (fxshl (browserrt-vh rt) 4)
+                                        t (fxshl (browserrt-scroll-y rt) 4) nil vst
+                                        (lim/browser-default-limits)))
+              (lb (blay/layout-aml-doc doc env))
+              (bs (reverse (aml-boxes-go lb 0 (browserrt-vw rt) (browserrt-vh rt) nil)))
+              (aid (find-aml-hit bs x y -1))
+              (actn (ast/amldoc-actn doc)))
+         (if (and (fx>= aid 0) (not (null actn)) (not (null vst)))
+           (match (vm/aml-vm-run-handler actn vst aid (vm/VI64 0) nil (lim/browser-default-limits))
+             ((res/Err e) (res/Err (cat "AML handler " (str aid) " failed: " e)))
+             ((res/Ok ro)
+              (res/Ok (make-browserrt (browserrt-app rt) "aml" (DocAml doc (vm/vmrunok-state ro))
+                                      (browserrt-kv-state rt) (browserrt-scroll-y rt)
+                                      (browserrt-vw rt) (browserrt-vh rt) (browserrt-clock-ms rt)
+                                      (fx+ (browserrt-seq rt) 1) (browserrt-reload-mode rt)
+                                      (browserrt-measured-us rt) 0 (browserrt-diffs rt)
+                                      (cat "action:" (str aid))))))
+           (res/Ok (make-browserrt (browserrt-app rt) "aml" (DocAml doc vst) (browserrt-kv-state rt)
+                                   (browserrt-scroll-y rt) (browserrt-vw rt) (browserrt-vh rt)
+                                   (browserrt-clock-ms rt) (fx+ (browserrt-seq rt) 1)
+                                   (browserrt-reload-mode rt) (browserrt-measured-us rt) 0
+                                   (browserrt-diffs rt) (if (fx>= aid 0) (cat "action:" (str aid)) "miss"))))))
+      ((DocHtml pg raw fvals fctl pdef pids)
+       (let* ((cr (we/web-click-page-v9 pg x y (browserrt-scroll-y rt) "" (map) fvals fctl
+                                        nil nil nil nil nil nil (lim/browser-default-limits)))
+              (pg1 (at cr 0))
+              (hid (at cr 2))
+              (fctl1 (if (fx> (len hid) 0) hid fctl)))
+         (res/Ok (make-browserrt (browserrt-app rt) "html" (DocHtml pg1 raw fvals fctl1 pdef pids)
+                                 (we/webpage-js-state pg1)
+                                 (browserrt-scroll-y rt) (browserrt-vw rt) (browserrt-vh rt)
+                                 (browserrt-clock-ms rt) (fx+ (browserrt-seq rt) 1)
+                                 (browserrt-reload-mode rt) (browserrt-measured-us rt) 0
+                                 (browserrt-diffs rt) (if (fx> (len hid) 0) hid "click")))))))
+
+  ;; Scroll browser viewport vertically by dy-px (clamped >= 0).
+  (def browser-rt-scroll ((rt BrowserRt) (dy-px i64)) -> (res/Result BrowserRt str)
+    (let ((sy1 (imax 0 (fx+ (browserrt-scroll-y rt) dy-px))))
+      (res/Ok (make-browserrt (browserrt-app rt) (browserrt-submode rt) (browserrt-doc rt)
+                              (browserrt-kv-state rt) sy1 (browserrt-vw rt) (browserrt-vh rt)
+                              (browserrt-clock-ms rt) (fx+ (browserrt-seq rt) 1)
+                              (browserrt-reload-mode rt) (browserrt-measured-us rt)
+                              (browserrt-est-frame-us rt) (browserrt-diffs rt) (cat "scroll:" (str sy1))))))
+
+  ;; Apply text input: routes HTML to real WebPage form control input (or errors if none focused/available),
+  ;; and records canvas/AML text into kv-state.
+  (def browser-rt-text ((rt BrowserRt) (txt str)) -> (res/Result BrowserRt str)
+    (match (browserrt-doc rt)
+      ((DocHtml pg raw fvals fctl pdef pids)
+        (let* ((ctls (wec/webpage-controls pg))
+               (target
+                 (cond
+                   ((fx> (len fctl) 0) fctl)
+                   ((fx> (len ctls) 0) (wec/webcontrol-id (at ctls 0)))
+                   (t ""))))
+          (if (fx= (len target) 0)
+            (res/Err "HTML document has no form control to receive text input")
+            (let* ((pks (html-pwd-keys ctls 0 (len ctls) pids))
+                   (is-pwd (is-pwd-key? target pks))
+                   (ir (we/web-input-page-nojs pg target txt "" (map) fvals target
+                                               nil nil nil nil nil nil (lim/browser-default-limits)))
+                   (pg1 (at ir 0)) (fv1 (at ir 1)))
+              (res/Ok (make-browserrt (browserrt-app rt) "html" (DocHtml pg1 raw fv1 target pdef pids)
+                                      (we/webpage-js-state pg1)
+                                      (browserrt-scroll-y rt) (browserrt-vw rt) (browserrt-vh rt)
+                                      (browserrt-clock-ms rt) (fx+ (browserrt-seq rt) 1)
+                                      (browserrt-reload-mode rt) (browserrt-measured-us rt) 0
+                                      (browserrt-diffs rt) (if is-pwd "text:[REDACTED]" (cat "text:" target))))))))
+      (_
+       (res/Ok (make-browserrt (browserrt-app rt) (browserrt-submode rt) (browserrt-doc rt)
+                               (put (browserrt-kv-state rt) "input" txt) (browserrt-scroll-y rt)
+                               (browserrt-vw rt) (browserrt-vh rt) (browserrt-clock-ms rt)
+                               (fx+ (browserrt-seq rt) 1) (browserrt-reload-mode rt)
+                               (browserrt-measured-us rt) (browserrt-est-frame-us rt)
+                               (browserrt-diffs rt) (cat "text:" txt))))))
+
+  ;; Apply key input: routes HTML to real WebPage keyboard/focus handler (redacting password keystrokes),
+  ;; and canvas/AML to kv-state.
+  (def browser-rt-key ((rt BrowserRt) (k str)) -> (res/Result BrowserRt str)
+    (match (browserrt-doc rt)
+      ((DocHtml pg raw fvals fctl pdef pids)
+       (let* ((ctls (wec/webpage-controls pg))
+              (pks (html-pwd-keys ctls 0 (len ctls) pids))
+              (kr (we/web-key-page-nojs pg fctl k nil "" (map) fvals
+                                        nil nil nil nil nil nil (lim/browser-default-limits)))
+              (pg1 (at kr 0)) (fv1 (at kr 1)) (fc1 (at kr 2))
+              (is-pwd (or (is-pwd-key? fctl pks) (is-pwd-key? fc1 pks))))
+         (res/Ok (make-browserrt (browserrt-app rt) "html" (DocHtml pg1 raw fv1 fc1 pdef pids)
+                                 (we/webpage-js-state pg1)
+                                 (browserrt-scroll-y rt) (browserrt-vw rt) (browserrt-vh rt)
+                                 (browserrt-clock-ms rt) (fx+ (browserrt-seq rt) 1)
+                                 (browserrt-reload-mode rt) (browserrt-measured-us rt) 0
+                                 (browserrt-diffs rt) (if is-pwd "key:[REDACTED]" (cat "key:" k))))))
+      (_
+       (res/Ok (make-browserrt (browserrt-app rt) (browserrt-submode rt) (browserrt-doc rt)
+                               (put (browserrt-kv-state rt) "last_key" k) (browserrt-scroll-y rt)
+                               (browserrt-vw rt) (browserrt-vh rt) (browserrt-clock-ms rt)
+                               (fx+ (browserrt-seq rt) 1) (browserrt-reload-mode rt)
+                               (browserrt-measured-us rt) (browserrt-est-frame-us rt)
+                               (browserrt-diffs rt) (cat "key:" k))))))
+
+  ;; Resize browser viewport enforcing mode-accurate bounds and invoking web-relayout-page-v9 on HTML.
+  (def browser-rt-resize ((rt BrowserRt) (vw i64) (vh i64)) -> (res/Result BrowserRt str)
+    (let ((is-html (equal (browserrt-submode rt) "html")))
+      (cond
+        ((and is-html (not (html-viewport-ok? vw vh)))
+         (res/Err "HTML viewport must satisfy width in [200..4096], height in [64..4096], pixels <= 3686400"))
+        ((not (lint/valid-viewport? vw vh))
+         (res/Err "viewport dimensions out of allowed bounds [64..4096]"))
+        (t
+         (let ((doc1 (match (browserrt-doc rt)
+                       ((DocHtml pg raw fvals fctl pdef pids)
+                        (DocHtml (we/web-relayout-page-v9 pg vw vh t "" (map) fvals fctl
+                                                          nil nil nil nil nil nil (lim/browser-default-limits))
+                                 raw fvals fctl pdef pids))
+                       (other other))))
+           (res/Ok (make-browserrt (browserrt-app rt) (browserrt-submode rt) doc1
+                                   (browserrt-kv-state rt) (browserrt-scroll-y rt) vw vh
+                                   (browserrt-clock-ms rt) (fx+ (browserrt-seq rt) 1)
+                                   (browserrt-reload-mode rt) (browserrt-measured-us rt)
+                                   (browserrt-est-frame-us rt) (browserrt-diffs rt) "resize")))))))
+
+  ;; Advance virtual animation clock by dt-ms and re-evaluate render budget.
+  (def browser-rt-step ((rt BrowserRt) (dt-ms i64)) -> (res/Result BrowserRt str)
+    (let* ((ms
+             (cond
+               ((fx< dt-ms 1) 16)
+               ((fx> dt-ms 60000) 60000)
+               (t dt-ms)))
+           (nc (fx+ (browserrt-clock-ms rt) ms))
+           (est (match (browserrt-doc rt)
+                  ((DocCanvas sp)
+                   (estimate-canvas-us (eval-visible-layers (browserappspec-layers sp) (browserrt-kv-state rt)
+                                                            nc (browserrt-scroll-y rt) 1 nil) 80))
+                  (_ (browserrt-est-frame-us rt)))))
+      (res/Ok (make-browserrt (browserrt-app rt) (browserrt-submode rt) (browserrt-doc rt)
+                              (browserrt-kv-state rt) (browserrt-scroll-y rt)
+                              (browserrt-vw rt) (browserrt-vh rt) nc
+                              (fx+ (browserrt-seq rt) 1) (browserrt-reload-mode rt)
+                              (browserrt-measured-us rt) est (browserrt-diffs rt)
+                              (browserrt-last-hit rt)))))
+
+  ;; Attach real wall-clock measured step latency in microseconds from the impure shell.
+  (def browser-rt-with-measured-us ((rt BrowserRt) (us i64)) -> BrowserRt
+    (make-browserrt (browserrt-app rt) (browserrt-submode rt) (browserrt-doc rt)
+                    (browserrt-kv-state rt) (browserrt-scroll-y rt) (browserrt-vw rt) (browserrt-vh rt)
+                    (browserrt-clock-ms rt) (browserrt-seq rt) (browserrt-reload-mode rt)
+                    (imax 0 us) (browserrt-est-frame-us rt) (browserrt-diffs rt)
+                    (browserrt-last-hit rt)))
+
+  ;; Capture BrowserSnap including AML field schema provenance and HTML form-vals/focus/password provenance.
+  (def browser-rt-snapshot ((rt BrowserRt)) -> BrowserSnap
+    (let* ((pair (match (browserrt-doc rt)
+                   ((DocAml d v)
+                    (let ((da (ast/amldoc-actn d)))
+                      (cons v (if (null da) nil (ast/amlactn-fields da)))))
+                   (_ (cons nil nil))))
+           (kv (match (browserrt-doc rt) ((DocHtml pg _ _ _ _ _) (we/webpage-js-state pg)) (_ (browserrt-kv-state rt))))
+           (fvals (match (browserrt-doc rt) ((DocHtml _ _ fv _ _ _) fv) (_ (map))))
+           (fctl (match (browserrt-doc rt) ((DocHtml _ _ _ fc _ _) fc) (_ "")))
+           (pdef (match (browserrt-doc rt) ((DocHtml _ _ _ _ pd _) pd) (_ nil)))
+           (pids (match (browserrt-doc rt)
+                   ((DocHtml pg _ _ _ _ op)
+                    (let ((cs (wec/webpage-controls pg)))
+                      (html-pwd-keys cs 0 (len cs) op)))
+                   (_ (map)))))
+      (make-browsersnap kv (car pair) (cdr pair) fvals fctl pdef pids (browserrt-scroll-y rt)
+                        (browserrt-clock-ms rt) (browserrt-vw rt) (browserrt-vh rt)
+                        (browserrt-last-hit rt))))
+
+  ;; Restore BrowserSnap migrating AML VmState by name+type and rebuilding HTML WebPage preserving password provenance.
+  (def browser-rt-restore ((rt BrowserRt) (sn BrowserSnap)) -> (res/Result BrowserRt str)
+    (let* ((w (browsersnap-vw sn)) (h (browsersnap-vh sn))
+           (res-pair
+             (match (browserrt-doc rt)
+               ((DocAml d _)
+                (let ((mp (migrate-aml-state (browsersnap-aml-fields sn) (browsersnap-vm-st sn) (ast/amldoc-actn d))))
+                  (cons (DocAml d (car mp)) (cdr mp))))
+               ((DocHtml _ raw _ _ pdef pids)
+                (let* ((fv (browsersnap-form-vals sn)) (fc (browsersnap-focus-ctl sn))
+                       (pdef1 (or pdef (browsersnap-pwd-def sn)))
+                       (pids1 (add-pwd-id-list pids (map-keys (browsersnap-pwd-ids sn)))))
+                  (cons (DocHtml (html-rebuild-with-state raw (browsersnap-kv-state sn) fv fc w h)
+                                 raw fv fc pdef1 pids1) nil)))
+               (other (cons other nil))))
+           (doc1 (car res-pair))
+           (kv1 (match doc1 ((DocHtml pg _ _ _ _ _) (we/webpage-js-state pg)) (_ (browsersnap-kv-state sn)))))
+      (res/Ok (make-browserrt (browserrt-app rt) (browserrt-submode rt) doc1 kv1
+                              (browsersnap-scroll-y sn) w h (browsersnap-clock-ms sn)
+                              (fx+ (browserrt-seq rt) 1) "snapshot-restore"
+                              (browserrt-measured-us rt) (browserrt-est-frame-us rt)
+                              (cdr res-pair) (browsersnap-last-hit sn)))))
+
+  ;; Build StateField list from kv-state map redacting any password secret entries & secret WebStorage key names.
+  (def- kv->state-fields-redacted ((ks (list str)) (kv (map str str)) (pks (map str bool))
+                                   (acc (list lint/StateField))) -> (list lint/StateField)
+    (if (null ks)
+      (reverse acc)
+      (let* ((k (car ks))
+             (dk (redact-state-key k pks))
+             (v0 (get-or kv k ""))
+             (v (if (is-secret-entry? k v0 pks) "[REDACTED]" v0)))
+        (kv->state-fields-redacted (cdr ks) kv pks (cons (lint/make-statefield dk v) acc)))))
+
+  ;; Build StateField list from non-secret kv-state map.
+  (def- kv->state-fields ((ks (list str)) (kv (map str str)) (acc (list lint/StateField)))
+      -> (list lint/StateField)
+    (kv->state-fields-redacted ks kv (map) acc))
+
+  ;; True if any key in form-vals or js-state holds a password secret (including any redacted v:/l:/ws: key even when empty).
+  (def- map-has-secret? ((ks (list str)) (fv (map str str)) (pks (map str bool))) -> bool
+    (cond
+      ((null ks) nil)
+      (t
+       (let* ((k (car ks))
+              (v (get-or fv k ""))
+              (js-key? (and (fx> (len k) 2)
+                            (or (equal (sub k 0 2) "v:")
+                                (equal (sub k 0 2) "l:")
+                                (and (fx> (len k) 3) (equal (sub k 0 3) "ws:"))))))
+         (if (and (is-secret-entry? k v pks) (or (fx> (len v) 0) js-key?))
+           t
+           (map-has-secret? (cdr ks) fv pks))))))
+
+  ;; True if any WebControl in cs is a password control populated with a non-empty default value.
+  (def- ctrls-have-pwd-default? ((cs (vec wec/WebControl)) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((c (at cs i)))
+        (if (and (equal (wec/webcontrol-kind c) "password")
+                 (fx> (len (wec/webcontrol-value c)) 0))
+          t
+          (ctrls-have-pwd-default? cs (fx+ i 1) n)))))
+
+  ;; True iff BrowserRt currently holds a password secret (pre-layout HTML password default, edited form value, OR JS-assigned password value).
+  (def browser-rt-has-secret? ((rt BrowserRt)) -> bool
+    (match (browserrt-doc rt)
+      ((DocHtml pg _ fvals _ pdef pids)
+       (let* ((cs (wec/webpage-controls pg))
+              (n (len cs))
+              (pks (html-pwd-keys cs 0 n pids))
+              (js (we/webpage-js-state pg)))
+         (or pdef
+             (ctrls-have-pwd-default? cs 0 n)
+             (map-has-secret? (map-keys fvals) fvals pks)
+             (map-has-secret? (map-keys js) js pks))))
+      (_ nil)))
+
+  ;; True iff BrowserRt currently focuses (or defaults text input to) an HTML password control.
+  (def browser-rt-focus-password? ((rt BrowserRt)) -> bool
+    (match (browserrt-doc rt)
+      ((DocHtml pg _ _ fctl _ pids)
+       (let* ((cs (wec/webpage-controls pg))
+              (pks (html-pwd-keys cs 0 (len cs) pids))
+              (target (cond ((fx> (len fctl) 0) fctl)
+                            ((fx> (len cs) 0) (wec/webcontrol-id (at cs 0)))
+                            (t ""))))
+         (and (fx> (len target) 0) (is-pwd-key? target pks))))
+      (_ nil)))
+
+  ;; Hash sorted string KV map into 61-bit FNV-1a state hash under node budget.
+  (def- hash-kv-map ((ks (list str)) (kv (map str str)) (h i64) (rem i64)) -> (res/Result (pair i64 i64) str)
+    (cond
+      ((null ks) (res/Ok (cons h rem)))
+      ((fx<= rem 0) (res/Err "Browser state exceeds studio hash node budget (65536)"))
+      (t (let ((k (car ks)))
+           (hash-kv-map (cdr ks) kv (lint/hash-str (lint/hash-str (lint/hash-mix h 41) k) (get-or kv k ""))
+                        (fx- rem 1))))))
+
+  ;; Budget-checked O(N log N) canonical sort and hash of string KV map (O(1) map-len check BEFORE map-keys/sorting!).
+  (def- hash-kv-checked ((kv (map str str)) (h i64) (rem i64)) -> (res/Result (pair i64 i64) str)
+    (if (fx> (map-len kv) rem)
+      (res/Err "Browser state exceeds studio hash node budget (65536)")
+      (hash-kv-map (lint/sort-str-list (map-keys kv)) kv h rem)))
+
+  ;; Hash every element of an AML i64-vec under node budget.
+  (def- hash-aml-i64s ((xs i64-vec) (i i64) (n i64) (h i64) (rem i64)) -> (res/Result (pair i64 i64) str)
+    (cond
+      ((fx>= i n) (res/Ok (cons h rem)))
+      ((fx<= rem 0) (res/Err "Browser AML state exceeds studio hash node budget (65536)"))
+      (t (hash-aml-i64s xs (fx+ i 1) n (lint/hash-mix h (i64-vec-ref xs i)) (fx- rem 1)))))
+
+  ;; Hash every element of an AML (vec str) under node budget.
+  (def- hash-aml-strs ((xs (vec str)) (i i64) (n i64) (h i64) (rem i64)) -> (res/Result (pair i64 i64) str)
+    (cond
+      ((fx>= i n) (res/Ok (cons h rem)))
+      ((fx<= rem 0) (res/Err "Browser AML state exceeds studio hash node budget (65536)"))
+      (t (hash-aml-strs xs (fx+ i 1) n (lint/hash-str h (at xs i)) (fx- rem 1)))))
+
+  ;; Hash one AML VmVal canonically with full tagged element contents (never display summaries).
+  (def- hash-aml-val ((v vm/VmVal) (h i64) (rem i64)) -> (res/Result (pair i64 i64) str)
+    (if (fx<= rem 0)
+      (res/Err "Browser AML state exceeds studio hash node budget (65536)")
+      (let ((r1 (fx- rem 1)))
+        (match v
+          ((vm/VI64 n) (res/Ok (cons (lint/hash-mix (lint/hash-mix h 11) n) r1)))
+          ((vm/VBool b) (res/Ok (cons (lint/hash-mix (lint/hash-mix h 12) (if b 1 0)) r1)))
+          ((vm/VStr s) (res/Ok (cons (lint/hash-str (lint/hash-mix h 13) s) r1)))
+          ((vm/VListI64 xs)
+           (let ((n (len xs)))
+             (hash-aml-i64s xs 0 n (lint/hash-mix (lint/hash-mix h 14) n) r1)))
+          ((vm/VListStr xs)
+           (let ((n (len xs)))
+             (hash-aml-strs xs 0 n (lint/hash-mix (lint/hash-mix h 15) n) r1)))))))
+
+  ;; Hash AML VmState field vector canonically under node budget.
+  (def- hash-aml-vals ((vs (vec vm/VmVal)) (i i64) (n i64) (h i64) (rem i64)) -> (res/Result (pair i64 i64) str)
+    (if (fx>= i n)
+      (res/Ok (cons h rem))
+      (match (hash-aml-val (at vs i) h rem)
+        ((res/Err e) (res/Err e))
+        ((res/Ok p) (hash-aml-vals vs (fx+ i 1) n (car p) (cdr p))))))
+
+  ;; Export fail-closed canonical typed BrowserRt state fingerprint covering AML cum-fuel, full list contents & sorted maps.
+  (def browser-rt-state-hash ((rt BrowserRt)) -> (res/Result i64 str)
+    (let* ((h0 (lint/hash-mix (lint/hash-mix (lint/hash-str 2166136261 (browserrt-submode rt))
+                                             (browserrt-scroll-y rt)) (browserrt-clock-ms rt)))
+           (kv (match (browserrt-doc rt) ((DocHtml pg _ _ _ _ _) (we/webpage-js-state pg)) (_ (browserrt-kv-state rt)))))
+      (match (hash-kv-checked kv h0 65536)
+        ((res/Err e) (res/Err e))
+        ((res/Ok p1)
+         (let ((h1 (car p1)) (r1 (cdr p1)))
+           (match (browserrt-doc rt)
+             ((DocAml _ vst)
+              (if (null vst)
+                (res/Ok h1)
+                (let* ((fs (vm/vmstate-fields vst))
+                       (h1a (lint/hash-mix (lint/hash-mix (lint/hash-mix h1 7102) (vm/vmstate-cum-fuel vst)) (len fs))))
+                  (match (hash-aml-vals fs 0 (len fs) h1a r1)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok p2) (res/Ok (car p2)))))))
+             ((DocHtml _ _ fvals fctl _ _)
+              (match (hash-kv-checked fvals h1 r1)
+                ((res/Err e) (res/Err e))
+                ((res/Ok p2) (res/Ok (lint/hash-str (car p2) fctl)))))
+             (_ (res/Ok h1))))))))
+
+  ;; Build AML StateField summary from live VmState and AmlActn schema.
+  (def- aml-state-fields ((fs (list ast/AmlStateField)) (vals (vec vm/VmVal)) (i i64)
+                          (acc (list lint/StateField))) -> (list lint/StateField)
+    (if (or (null fs) (fx>= i (len vals)))
+      (reverse acc)
+      (aml-state-fields (cdr fs) vals (fx+ i 1)
+                        (cons (lint/make-statefield (ast/amlstatefield-name (car fs))
+                                                    (vmval->str (at vals i))) acc))))
+
+  ;; Extract current StudioBox list and extra HTML hit-solver warnings (e.g. `HTML_HIT_TRUNCATED` if budget hit).
+  (def- extract-doc-boxes-and-warns ((rt BrowserRt)) -> (pair (list lint/StudioBox) (list lint/LintWarn))
+    (let ((vw (browserrt-vw rt)) (vh (browserrt-vh rt))
+          (cm (browserrt-clock-ms rt)) (sy (browserrt-scroll-y rt)))
+      (match (browserrt-doc rt)
+        ((DocCanvas sp)
+         (cons (eval-layers->boxes (eval-visible-layers (browserappspec-layers sp) (browserrt-kv-state rt) cm sy 1 nil)
+                                   vw vh nil)
+               nil))
+        ((DocAml doc vst)
+         (let* ((env (blay/make-layoutenv (fxshl vw 4) (fxshl vh 4) t (fxshl sy 4)
+                                          nil vst (lim/browser-default-limits)))
+                (lb (blay/layout-aml-doc doc env)))
+           (cons (reverse (aml-boxes-go lb 0 vw vh nil)) nil)))
+        ((DocHtml pg _ _ _ _ _)
+         (bhit/extract-html-boxes-and-warns pg vw vh sy)))))
+
+  ;; Extract current StudioBox list (convenience wrapper for AML rendering).
+  (def- extract-doc-boxes ((rt BrowserRt)) -> (list lint/StudioBox)
+    (car (extract-doc-boxes-and-warns rt)))
+
+  ;; Inspect BrowserRt returning boxes, resolved hit targets, exact O(B log H log B) occlusion & redacted state.
+  (def browser-rt-inspect ((rt BrowserRt) (snaps (list str))) -> lint/InspectPayload
+    (let* ((vw (browserrt-vw rt)) (vh (browserrt-vh rt))
+           (cm (browserrt-clock-ms rt)) (sy (browserrt-scroll-y rt))
+           (us (browserrt-step-us rt))
+           (kv (match (browserrt-doc rt) ((DocHtml pg _ _ _ _ _) (we/webpage-js-state pg)) (_ (browserrt-kv-state rt))))
+           (bs-and-ws
+             (match (browserrt-doc rt)
+               ((DocCanvas sp)
+                (let* ((els (eval-visible-layers (browserappspec-layers sp) kv cm sy 1 nil))
+                       (bs (eval-layers->boxes els vw vh nil))
+                       (w0 (lint/lint-boxes-bg bs vw vh us 8333 (browserappspec-bg-rgba sp)))
+                       (w1 (canvas-extra-lints els vw vh)))
+                  (cons bs (append w0 w1))))
+               (_
+                (let* ((bw (extract-doc-boxes-and-warns rt))
+                       (bs (car bw))
+                       (w0 (lint/lint-boxes bs vw vh us 8333)))
+                  (cons bs (append w0 (cdr bw)))))))
+           (bs (car bs-and-ws)) (ws (cdr bs-and-ws))
+           (tel (list (lint/make-telslot "submode" (browserrt-submode rt))
+                      (lint/make-telslot "clock_ms" (str cm))
+                      (lint/make-telslot "scroll_y" (str sy))
+                      (lint/make-telslot "box_count" (str (len bs)))
+                      (lint/make-telslot "step_us" (str us))
+                      (lint/make-telslot "last_hit" (browserrt-last-hit rt))
+                      (lint/make-telslot "state_keys" (str (len kv)))
+                      (lint/make-telslot "lint_count" (str (len ws)))))
+           (extra-sf (match (browserrt-doc rt)
+                       ((DocAml doc vst)
+                        (let ((da (ast/amldoc-actn doc)))
+                          (if (or (null da) (null vst))
+                            nil
+                            (aml-state-fields (ast/amlactn-fields da)
+                                              (vm/vmstate-fields vst) 0 nil))))
+                       ((DocHtml pg _ fvals _ _ pids)
+                        (let* ((cs (wec/webpage-controls pg))
+                               (pks (html-pwd-keys cs 0 (len cs) pids)))
+                          (kv->state-fields-redacted (map-keys fvals) fvals pks
+                                                     (kv->state-fields-redacted (map-keys kv) kv pks nil))))
+                       (_ (kv->state-fields (map-keys kv) kv nil)))))
+      (lint/make-inspectpayload "browser" (browserrt-app rt) (browserrt-seq rt) (browserrt-seq rt)
+                                cm vw vh us (browserrt-measured-us rt) (browserrt-est-frame-us rt)
+                                (browserrt-reload-mode rt) 0 0 extra-sf (browserrt-diffs rt) bs ws tel snaps "")))
+
+  ;; Render current BrowserRt view to RGBA8 u8-vec (single-buffer Canvas, real HTML web-paint-page!, or AML boxes).
+  (def browser-rt-render-rgba ((rt BrowserRt)) -> (res/Result u8-vec str)
+    (let ((w (browserrt-vw rt)) (h (browserrt-vh rt)))
+      (match (browserrt-doc rt)
+        ((DocCanvas sp)
+         (let* ((els (eval-visible-layers (browserappspec-layers sp) (browserrt-kv-state rt)
+                                          (browserrt-clock-ms rt) (browserrt-scroll-y rt) 1 nil))
+                ((b0 !u8-vec) (ru/rgba-fill! (ru/rgba-new w h) w h (browserappspec-bg-rgba sp))))
+           (paint-canvas-layers! b0 w h els)))
+        ((DocHtml pg _ _ _ _ _)
+         (let* (((b0 !u8-vec) (ru/rgba-fill! (ru/rgba-new w h) w h (we/webpage-bg-rgba pg)))
+                ((b1 !u8-vec) (we/web-paint-page! b0 w h 16 (browserrt-scroll-y rt) pg
+                                                  nil nil nil nil nil nil)))
+           (res/Ok b1)))
+        ((DocAml _ _)
+         (res/Ok (ru/rgba-draw-boxes! w h 236000767 (extract-doc-boxes rt))))))))

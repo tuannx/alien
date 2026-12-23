@@ -5963,14 +5963,11 @@ private theorem stepAlignedInst_extract (symIdx : SymIndex) (symTbl : X64SymTabl
         cases hp : provGet st0.prov srcReg <;> simp [hp] at hCompT ⊢
         exact hCompT
       · cases hi : step.elfIns <;> simp only [hi] at hBsfT ⊢ <;> try trivial
-        · simp only [Bool.or_eq_true] at hBsfT
-          rcases hBsfT with hN | hP
-          · exact Or.inl hN
-          · right; cases hp : provGet st0.prov _ <;> simp [hp] at hP ⊢; exact hP
-        · simp only [Bool.or_eq_true] at hBsfT
-          rcases hBsfT with hN | hP
-          · exact Or.inl hN
-          · right; cases hp : provGet st0.prov _ <;> simp [hp] at hP ⊢; exact hP
+        iterate 2
+          . simp only [Bool.or_eq_true] at hBsfT
+            rcases hBsfT with hN | hP
+            . exact Or.inl hN
+            . right; cases hp : provGet st0.prov _ <;> simp [hp] at hP |-; exact hP
       · intro hP
         rw [hP, Bool.true_and] at hR11F
         exact hR11F
@@ -6082,16 +6079,12 @@ private theorem collectFnCertifiedSteps_sound_aux
             · split at hDisp <;> cases hDisp <;> cases hEq; exact hSt1Bmi1 hB
             · split at hDisp <;> cases hDisp; cases hEq
             · split at hDisp <;> cases hDisp; cases hEq
-            · simp only [Option.ite_none_left_eq_some] at hDisp
-              have hD := hDisp.2
-              split at hD
-              · simp only [Option.ite_none_right_eq_some] at hD; cases hD.2; cases hEq
-              · simp only [Option.ite_none_right_eq_some] at hD; cases hD.2; cases hEq; exact hSt1Bmi1 hB
-            · simp only [Option.ite_none_left_eq_some] at hDisp
-              have hD := hDisp.2
-              split at hD
-              · simp only [Option.ite_none_right_eq_some] at hD; cases hD.2; cases hEq
-              · simp only [Option.ite_none_right_eq_some] at hD; cases hD.2; cases hEq; exact hSt1Bmi1 hB
+            iterate 2
+              . simp only [Option.ite_none_left_eq_some] at hDisp
+                have hD := hDisp.2
+                split at hD
+                . simp only [Option.ite_none_right_eq_some] at hD; cases hD.2; cases hEq
+                . simp only [Option.ite_none_right_eq_some] at hD; cases hD.2; cases hEq; exact hSt1Bmi1 hB
             · split at hDisp; · cases hDisp
               split at hDisp <;> try cases hDisp
               cases hJt : symIdx.findJumpTableByVA _ with
@@ -6821,11 +6814,8 @@ private theorem verifyX64MirFn_cfg_closed (img : Elf64Image) (symIdx : SymIndex)
           · rw [he0St]; exact hPv
           · rw [he0St]; exact hSc
           · rw [he0St]; exact hNz
-          · rw [he0St]; rfl
-          · rw [he0St]; rfl
-          · rw [he0St]; rfl
-          · rw [he0St]; rfl
-          · rw [he0St]; rfl
+          iterate 5
+            . rw [he0St]; rfl
 
 private theorem list_find?_of_mem_unique {α : Type} (key : α → BitVec 64) (xs : List α)
     (hUniq : ∀ x y, x ∈ xs → y ∈ xs → key x = key y → x = y)
@@ -7588,12 +7578,11 @@ private theorem stepX64_congr_r11 (hw : CpuFeatures) (ins : X64Inst) (len : Nat)
     · cases fl.cf with | none => trivial | some _ => dsimp only; cases (!((regs2 d).isDefined) || !((regs2 s).isDefined)) <;> simp only [↓reduceIte, Bool.false_eq_true] <;> first | trivial | exact hSet1 d _ _ _ _
     · cases fl.cf with | none => trivial | some _ => dsimp only; cases (!((regs2 d).isDefined) || !((regs2 s).isDefined)) <;> simp only [↓reduceIte, Bool.false_eq_true] <;> first | trivial | exact hSet1 d _ _ _ _
     · cases (Val64.bitAnd (regs2 d) (regs2 s)).isDefined <;> simp only [↓reduceIte, Bool.not_true, Bool.not_false, Bool.false_eq_true] <;> first | trivial | exact hSet1 d _ _ _ _
-    · cases (d == s) <;> simp only [↓reduceIte, Bool.false_eq_true]
-      · cases (!((regs2 d).isDefined) || !((regs2 s).isDefined)) <;> simp only [↓reduceIte, Bool.false_eq_true] <;> first | trivial | exact hSet1 d _ _ _ _
-      · exact hSet1 d _ _ _ _
-    · cases (d == s) <;> simp only [↓reduceIte, Bool.false_eq_true]
-      · cases (!((regs2 d).isDefined) || !((regs2 s).isDefined)) <;> simp only [↓reduceIte, Bool.false_eq_true] <;> first | trivial | exact hSet1 d _ _ _ _
-      · exact hSet1 d _ _ _ _
+    iterate 2
+      . cases (d == s) <;> simp only [reduceIte, Bool.false_eq_true]
+        . cases (!((regs2 d).isDefined) || !((regs2 s).isDefined)) <;> simp only [reduceIte,
+            Bool.false_eq_true] <;> first | trivial | exact hSet1 d _ _ _ _
+        . exact hSet1 d _ _ _ _
     · cases (!((regs2 d).isDefined) || !((regs2 s).isDefined)) <;> simp only [↓reduceIte, Bool.false_eq_true] <;> first | trivial | exact hSame _ _ _
     · cases (Val64.bitAnd (regs2 d) (regs2 s)).isDefined <;> simp only [↓reduceIte, Bool.not_true, Bool.not_false, Bool.false_eq_true] <;> first | trivial | exact hSame _ _ _
   | aluRI64_i8 op d _ | aluRI64_i32 op d _ =>
@@ -8206,12 +8195,10 @@ theorem stepX64_no_ub (prof hw : CpuFeatures) (abs : BlockExecState) (ins : X64I
       cases op <;> dsimp only [stepX64]
       · rw [hAll d, hAll s]; simp
       · rw [hAll d, hAll s]; simp
-      · cases hc : st.flags.cf with
-        | none => have := hFl.1 hReadF; rw [hc] at this; cases this
-        | some _ => rw [hAll d, hAll s]; simp
-      · cases hc : st.flags.cf with
-        | none => have := hFl.1 hReadF; rw [hc] at this; cases this
-        | some _ => rw [hAll d, hAll s]; simp
+      iterate 2
+        . cases hc : st.flags.cf with
+          | none => have := hFl.1 hReadF; rw [hc] at this; cases this
+          | some _ => rw [hAll d, hAll s]; simp
       · rw [bitAnd_isDefined _ _ (hAll d) (hAll s)]; simp
       · cases (d == s) <;> simp [hAll d, hAll s]
       · cases (d == s) <;> simp [hAll d, hAll s]
@@ -10266,8 +10253,8 @@ private theorem execMirUnit_bisim_stepX64
     refine resEqOn_weaken_live hSimSym ?_ ?_
     · intro r hr
       cases hk : aStep.kind <;> simp only [postLiveRegs, hk] at hr ⊢ <;> try rfl
-      · simp only [Bool.true_or, ↓reduceIte, Bool.not_true, Bool.or_false] at hr; exact hr
-      · simp only [Bool.false_or, Bool.true_or, ↓reduceIte, Bool.not_true, Bool.or_false] at hr; exact hr
+      all_goals (
+        simp only [Bool.false_or, Bool.true_or, reduceIte, Bool.not_true, Bool.or_false] at hr; exact hr)
     · cases hk : aStep.kind <;> simp only [postLiveFlags]
       all_goals try exact flagMaskLe_all _
       exact flagMaskLe_empty _
@@ -11017,29 +11004,7 @@ private theorem inductiveFrameInv_r11Filter
       cases hRr : s.fs.rbpRel with
       | none => trivial
       | some off => rw [hRr] at hM; exact False.elim hM
-    | framed =>
-      rw [hMo] at hM
-      cases hRr : s.fs.rbpRel with
-      | none => rw [hRr] at hM; exact False.elim hM
-      | some off =>
-        rw [hRr] at hM
-        by_cases h8 : off = -8
-        · subst h8; exact hM.2.1
-        · exfalso
-          cases off with
-          | ofNat n => exact hM
-          | negSucc n =>
-            cases n with
-            | zero => exact hM
-            | succ k =>
-              cases k with
-              | zero => exact hM
-              | succ j =>
-                match j with
-                | 0 | 1 | 2 | 3 | 4 => exact hM
-                | 5 => exact h8 rfl
-                | _ + 6 => exact hM
-    | trapTail =>
+    | framed | trapTail =>
       rw [hMo] at hM
       cases hRr : s.fs.rbpRel with
       | none => rw [hRr] at hM; exact False.elim hM
@@ -11189,20 +11154,197 @@ private theorem provClob_untouched (hw : CpuFeatures) (ins : X64Inst) (len : Nat
       intro hc; subst hc; rw [hNoSp] at hP; exact hNotUnk hP.symm
     exact ⟨hP, stepX64_untouched_reg hw ins len st m' r hW hNeSp hOk⟩
 
+/-- Helper: reading back the register just written by `setReg`. -/
+private theorem setReg_regs_self (st : X64State) (r : Reg64) (v : Val64) : (st.setReg r v).regs r = v := by
+  simp only [X64State.setReg, beq_self_eq_true, reduceIte]
+
+/-- Helper: `setReg` leaves every other register untouched. -/
+private theorem setReg_regs_other (st : X64State) (r : Reg64) (v : Val64) (q : Reg64) (h : Not (q = r)) :
+    (st.setReg r v).regs q = st.regs q := by
+  simp only [X64State.setReg, beq_false_of_ne h, Bool.false_eq_true, reduceIte]
+
+/-- Helper bundle: the per-register provenance facts that `InductiveFrameInv` records for a register
+    holding value `v` with abstract provenance `pv`. -/
+private def RegProvOk (symTbl : X64SymTable) (dataSpec : X64StaticDataSpec) (stackLo entryRsp : Nat)
+    (chainBps : List Nat) (v : Val64) : RegProv -> Prop
+  | .const64 c _ => v = Val64.defined c
+  | .rawHeapPtrUninit bnd | .rawHeapPtrInit bnd => forall off : Nat, off < bnd ->
+      (forall iv, List.Mem iv dataSpec.rwConst -> iv.containsAddr (v.val + BitVec.ofNat 64 off).toNat = false) /\
+      (let a := (v.val + BitVec.ofNat 64 off).toNat
+       Not (symTbl.bmi2FlagVA.toNat <= a /\ a < symTbl.bmi2FlagVA.toNat + 8) /\
+       Not (entryRsp - 8 <= a /\ a < entryRsp + 8) /\ (forall bp, List.Mem bp chainBps -> Not (bp <= a /\ a < bp + 16)))
+  | .tcBase => forall off : Nat, (off < 8704 \/ (70016 <= off /\ off < 70032)) ->
+      (forall iv, List.Mem iv dataSpec.rwConst -> iv.containsAddr (v.val + BitVec.ofNat 64 off).toNat = false) /\
+      (let a := (v.val + BitVec.ofNat 64 off).toNat
+       Not (symTbl.bmi2FlagVA.toNat <= a /\ a < symTbl.bmi2FlagVA.toNat + 8) /\ a < stackLo - 65544)
+  | .jtblBase t => v.val = t
+  | .jtblEntryChecked t =>
+      Exists fun jt => symTbl.buildIndex.findJumpTableByVA t = some jt /\ List.Mem v.val jt.targets
+  | _ => True
+
+/-- Helper: `InductiveFrameInv` yields `RegProvOk` for every register. -/
+private theorem regProvOk_of_inv
+    (img : Elf64Image) (symTbl : X64SymTable) (dataSpec : X64StaticDataSpec)
+    (lay : StackLayout img symTbl dataSpec) (hw : CpuFeatures)
+    (entryRsp : Nat) (entryRbp : Val64) (retPC : BitVec 64) (chainBps : List Nat)
+    (abs : BlockExecState) (st : X64State)
+    (hInv : InductiveFrameInv img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps abs st) (r : Reg64) :
+    RegProvOk symTbl dataSpec lay.stackLo entryRsp chainBps (st.regs r) (provGet abs.prov r) := by
+  cases hp : provGet abs.prov r with
+  | const64 c b => exact hInv.base.constProv r c b hp
+  | rawHeapPtrUninit b =>
+    exact fun o h => And.intro (hInv.base.heapDisjRwConst r b (Or.inl hp) o h) (hInv.heapDisjExtra r b (Or.inl hp) o h)
+  | rawHeapPtrInit b =>
+    exact fun o h => And.intro (hInv.base.heapDisjRwConst r b (Or.inr hp) o h) (hInv.heapDisjExtra r b (Or.inr hp) o h)
+  | tcBase => exact fun o h => And.intro (hInv.base.tcDisjRwConst r hp o h) (hInv.tcDisjExtra r hp o h)
+  | jtblBase t => exact hInv.jtblBaseOk r t hp
+  | jtblEntryChecked t => exact hInv.jtblEntryOk r t hp
+  | _ => trivial
+
+/-- Helper: `.valSafe` / `.unknown` provenance carries no register facts. -/
+private theorem regProvOk_ite_valSafe (symTbl : X64SymTable) (dataSpec : X64StaticDataSpec) (lo e : Nat)
+    (cb : List Nat) (v : Val64) (b : Bool) :
+    RegProvOk symTbl dataSpec lo e cb v (if b then .valSafe else .unknown) := by
+  cases b <;> trivial
+
+/-- Helper: `RegProvOk` transfers across `provSet d pv` when only `d` changes. -/
+private theorem regProvOk_provSet (symTbl : X64SymTable) (dataSpec : X64StaticDataSpec) (lo e : Nat)
+    (cb : List Nat) (ps : List (Prod Reg64 RegProv)) (st m' : X64State) (d : Reg64) (pv : RegProv)
+    (hBase : forall r, RegProvOk symTbl dataSpec lo e cb (st.regs r) (provGet ps r))
+    (hRegO : forall q, Not (q = d) -> m'.regs q = st.regs q)
+    (hD : RegProvOk symTbl dataSpec lo e cb (m'.regs d) pv) (r : Reg64) :
+    RegProvOk symTbl dataSpec lo e cb (m'.regs r) (provGet (provSet ps d pv) r) := by
+  by_cases h : r = d
+  . subst h; simp only [provGet_provSet, beq_self_eq_true, reduceIte]; exact hD
+  . rw [provGet_set_other _ _ _ _ h, hRegO r h]; exact hBase r
+
+/-- Helper: `RegProvOk` survives clobbering every register written by `ins`. -/
+private theorem regProvOk_clob (symTbl : X64SymTable) (dataSpec : X64StaticDataSpec) (lo e : Nat)
+    (cb : List Nat) (hw : CpuFeatures) (ins : X64Inst) (len : Nat) (st m' : X64State)
+    (ps : List (Prod Reg64 RegProv))
+    (hBase : forall r, RegProvOk symTbl dataSpec lo e cb (st.regs r) (provGet ps r))
+    (hNoSp : provGet ps Reg64.rsp = .unknown) (hOk : stepX64 hw st ins len = .ok m') (r : Reg64) :
+    RegProvOk symTbl dataSpec lo e cb (m'.regs r) (provGet (ps.filter (fun p => !x64WritesReg p.1 ins)) r) := by
+  rw [provGet_filter_key ps (fun k => !x64WritesReg k ins) r]
+  cases hW : x64WritesReg r ins
+  . simp only [Bool.not_false, reduceIte]
+    by_cases hSp : r = Reg64.rsp
+    . subst hSp; rw [hNoSp]; trivial
+    . rw [stepX64_untouched_reg hw ins len st m' r hW hSp hOk]; exact hBase r
+  . simp only [Bool.not_true, Bool.false_eq_true, reduceIte]; trivial
+
+/-- Helper: `RegProvOk` transfers when only `rsp` / `rbp` (always `.unknown`) change. -/
+private theorem regProvOk_spbp
+    (img : Elf64Image) (symTbl : X64SymTable) (dataSpec : X64StaticDataSpec)
+    (lay : StackLayout img symTbl dataSpec) (hw : CpuFeatures)
+    (entryRsp : Nat) (entryRbp : Val64) (retPC : BitVec 64) (chainBps : List Nat)
+    (abs : BlockExecState) (st m' : X64State)
+    (hInv : InductiveFrameInv img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps abs st)
+    (hRegO : forall q, Not (q = Reg64.rsp) -> Not (q = Reg64.rbp) -> m'.regs q = st.regs q) (r : Reg64) :
+    RegProvOk symTbl dataSpec lay.stackLo entryRsp chainBps (m'.regs r) (provGet abs.prov r) := by
+  by_cases h1 : r = Reg64.rsp
+  . subst h1; rw [hInv.noSpBpFacts.1]; trivial
+  by_cases h2 : r = Reg64.rbp
+  . subst h2; rw [hInv.noSpBpFacts.2.1]; trivial
+  rw [hRegO r h1 h2]; exact regProvOk_of_inv img symTbl dataSpec lay hw _ _ _ _ _ _ hInv r
+
+/-- Helper: `jtblBound` facts survive steps that only change `rsp` / `rbp`. -/
+private theorem jtblBound_ok_spbp (jb : Option (Prod Reg64 Nat)) (st m' : X64State)
+    (hOk : match jb with | none => True | some (r, b) => (st.regs r).val.toNat < b)
+    (hNo : jb.any (fun p => p.1 == Reg64.rsp || p.1 == Reg64.rbp) = false)
+    (hRegO : forall q, Not (q = Reg64.rsp) -> Not (q = Reg64.rbp) -> m'.regs q = st.regs q) :
+    match jb with | none => True | some (r, b) => (m'.regs r).val.toNat < b := by
+  cases jb with
+  | none => trivial
+  | some p =>
+    simp only [Option.any_some, Bool.or_eq_false_iff, beq_eq_false_iff_ne] at hNo
+    dsimp only at hOk |-; rw [hRegO p.1 hNo.1 hNo.2]; exact hOk
+
+/-- Helper: `inductiveFrameInv_r11Filter` with the seven per-register provenance fields bundled
+    as `RegProvOk`. -/
+private theorem ifi_of_provOk
+    (img : Elf64Image) (symTbl : X64SymTable) (dataSpec : X64StaticDataSpec)
+    (lay : StackLayout img symTbl dataSpec) (hw : CpuFeatures)
+    (entryRsp : Nat) (entryRbp : Val64) (retPC : BitVec 64) (chainBps : List Nat)
+    (s : BlockExecState) (m' : X64State) (r11P' : Bool) (nextTz : Option (Prod Reg64 (Prod Reg64 Nat)))
+    (flagDef' : FlagMask)
+    (hRegs : RegsDefinedForTz nextTz m')
+    (hFlags : FlagsMatchMask flagDef' m'.flags)
+    (hPv : forall r, RegProvOk symTbl dataSpec lay.stackLo entryRsp chainBps (m'.regs r) (provGet s.prov r))
+    (hNz : forall r, s.nonzeroRegs.contains r = true -> Not ((m'.regs r).val = 0#64))
+    (hJb : match s.jtblBound with | none => True | some (r, b) => (m'.regs r).val.toNat < b)
+    (hBmi2 : s.bmi2Known = true -> hw.hasBmi2 = true)
+    (hJit296 : m'.mem.readTc64 296#32 = .ok 0#64)
+    (hJit304 : m'.mem.readTc64 304#32 = .ok 0#64)
+    (hRx : forall a : BitVec 64, elfBaseVA <= a.toNat -> a.toNat < img.rxMappedEndVA ->
+      m'.mem.bytes a = img.readImageByte a)
+    (hRwC : forall iv, List.Mem iv dataSpec.rwConst -> forall a : BitVec 64, iv.containsAddr a.toNat = true ->
+      m'.mem.bytes a = img.readImageByte a)
+    (hPBmi2 : s.pendingBmi2Cmp = true -> m'.flags.zf = some (!hw.hasBmi2))
+    (hPJtbl : match s.pendingJtblCmp with
+      | none => True
+      | some (d, bnd) => Not (d = Reg64.rsp) /\ Not (d = Reg64.rbp) /\
+          m'.flags.cf = some (decide ((m'.regs d).val.toNat < bnd)))
+    (hPZero : match s.pendingZeroCmp with | none => True | some zr => m'.flags.zf = some ((m'.regs zr).val == 0#64))
+    (hNoRet : s.afterNoReturnCall = false)
+    (hChainAbove : forall bp, List.Mem bp chainBps -> entryRsp <= bp /\ bp + 16 <= lay.stackHi)
+    (hTcSelf : forall tcVA, m'.mem.readTc64 0#32 = .ok tcVA ->
+      forall off : Nat, (off < 8704 \/ (70016 <= off /\ off < 70032)) ->
+        let a := (tcVA + BitVec.ofNat 64 off).toNat
+        (forall iv, List.Mem iv dataSpec.rwConst -> iv.containsAddr a = false) /\
+        Not (symTbl.bmi2FlagVA.toNat <= a /\ a < symTbl.bmi2FlagVA.toNat + 8) /\ a < lay.stackLo - 65544)
+    (hStkFrame : lay.stackLo <= entryRsp /\ entryRsp + 8 <= lay.stackHi /\
+      -65536 <= s.fs.frameMinDepth /\ s.fs.frameMinDepth <= s.fs.stkDepth /\ s.fs.stkDepth <= 0 /\
+      (m'.regs Reg64.rsp).val = BitVec.ofNat 64 (entryRsp - s.fs.stkDepth.natAbs) /\
+      entryRbp.isDefined = true /\ m'.mem.readU64 true (BitVec.ofNat 64 entryRsp) = .ok retPC /\
+      (match s.fs.mode, s.fs.rbpRel with
+       | .unframed, none =>
+         m'.regs Reg64.rbp = entryRbp /\
+         (s.fs.stkDepth = -8 -> lay.stackLo + 8 <= entryRsp /\
+           m'.mem.readU64 true (BitVec.ofNat 64 (entryRsp - 8)) = .ok entryRbp.val)
+       | .framed, some (-8) =>
+         lay.stackLo + 8 <= entryRsp /\ (m'.regs Reg64.rbp).val = BitVec.ofNat 64 (entryRsp - 8) /\
+         m'.mem.readU64 true (BitVec.ofNat 64 (entryRsp - 8)) = .ok entryRbp.val
+       | .trapTail, some (-8) =>
+         lay.stackLo + 8 <= entryRsp /\ (m'.regs Reg64.rbp).val = BitVec.ofNat 64 (entryRsp - 8) /\
+         m'.mem.readU64 true (BitVec.ofNat 64 (entryRsp - 8)) = .ok entryRbp.val
+       | _, _ => False))
+    (hGuard : forall a : BitVec 64, lay.stackLo - 65544 <= a.toNat -> a.toNat < lay.stackLo -> m'.mem.bytes a = none)
+    (hBmi2W : m'.mem.readU64 false symTbl.bmi2FlagVA = .ok (if hw.hasBmi2 then 1#64 else 0#64))
+    (hR11Pend : r11P' = true ->
+      s.pendingJtblCmp.any (fun p => p.1 == Reg64.r11) = false /\ Not (s.pendingZeroCmp = some Reg64.r11))
+    (hNoSpBp : provGet s.prov Reg64.rsp = .unknown /\ provGet s.prov Reg64.rbp = .unknown /\
+      s.jtblBound.any (fun p => p.1 == Reg64.rsp || p.1 == Reg64.rbp) = false) :
+    let provR := if r11P' then s.prov.filter (fun p => p.1 != Reg64.r11) else s.prov
+    let nzR   := if r11P' then s.nonzeroRegs.filter (fun r => r != Reg64.r11) else s.nonzeroRegs
+    let jbR   := if r11P' && s.jtblBound.any (fun p => p.1 == Reg64.r11) then none else s.jtblBound
+    InductiveFrameInv img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps
+      { s with r11Poison := r11P', pendingTzcnt := nextTz, flagDef := flagDef'
+             , prov := provR, nonzeroRegs := nzR, jtblBound := jbR } m' :=
+  inductiveFrameInv_r11Filter img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps s m' r11P' nextTz flagDef'
+    hRegs hFlags (fun r v b h => by have hP := hPv r; rw [h] at hP; exact hP) hNz hJb
+    (fun r b h o ho => by have hP := hPv r; rcases h with h | h <;> rw [h] at hP <;> exact (hP o ho).1)
+    (fun r h o ho => by have hP := hPv r; rw [h] at hP; exact (hP o ho).1)
+    hBmi2 hJit296 hJit304 hRx hRwC
+    (fun r t h => by have hP := hPv r; rw [h] at hP; exact hP)
+    (fun r t h => by have hP := hPv r; rw [h] at hP; exact hP)
+    hPBmi2 hPJtbl hPZero hNoRet
+    (fun r b h o ho => by have hP := hPv r; rcases h with h | h <;> rw [h] at hP <;> exact (hP o ho).2)
+    hChainAbove
+    (fun r h o ho => by have hP := hPv r; rw [h] at hP; exact (hP o ho).2)
+    hTcSelf hStkFrame hGuard hBmi2W hR11Pend hNoSpBp
+
 /-- Helper: `checkMemWrite` ONLY modifies `prov` by upgrading `.rawHeapPtrUninit b` -> `.rawHeapPtrInit b`
     on the same register `a.base` with the same bound `b`. -/
 private theorem checkMemWrite_prov_sub (fn : X64MirFn) (abs : BlockExecState) (ins : X64Inst)
     (fs1 : FrameState) (s1 : List Nat) (ex1 : SafePrefixTree) (sc1 : List (Reg64 × Int))
     (prov0 : List (Reg64 × RegProv))
-    (hMW : checkMemWrite fn abs ins = some (fs1, s1, ex1, sc1, prov0)) :
-    (∀ r v b, provGet prov0 r = .const64 v b → provGet abs.prov r = .const64 v b) ∧
-    (∀ r bnd, (provGet prov0 r = .rawHeapPtrUninit bnd ∨ provGet prov0 r = .rawHeapPtrInit bnd) →
-              (provGet abs.prov r = .rawHeapPtrUninit bnd ∨ provGet abs.prov r = .rawHeapPtrInit bnd)) ∧
-    (∀ r, provGet prov0 r = .tcBase → provGet abs.prov r = .tcBase) ∧
-    (∀ r t, provGet prov0 r = .jtblBase t → provGet abs.prov r = .jtblBase t) ∧
-    (∀ r t, provGet prov0 r = .jtblEntryChecked t → provGet abs.prov r = .jtblEntryChecked t) ∧
-    (provGet abs.prov Reg64.rsp = .unknown → provGet prov0 Reg64.rsp = .unknown) ∧
-    (provGet abs.prov Reg64.rbp = .unknown → provGet prov0 Reg64.rbp = .unknown) := by
+    (hMW : checkMemWrite fn abs ins = some (fs1, s1, ex1, sc1, prov0))
+    (symTbl : X64SymTable) (dataSpec : X64StaticDataSpec) (lo e : Nat) (cb : List Nat) (st : X64State)
+    (hBase : forall r, RegProvOk symTbl dataSpec lo e cb (st.regs r) (provGet abs.prov r))
+    (hSp : provGet abs.prov Reg64.rsp = .unknown) (hBp : provGet abs.prov Reg64.rbp = .unknown) :
+    (forall r, RegProvOk symTbl dataSpec lo e cb (st.regs r) (provGet prov0 r)) /\
+    provGet prov0 Reg64.rsp = .unknown /\ provGet prov0 Reg64.rbp = .unknown := by
   have hSame : prov0 = abs.prov ∨ ∃ (bReg : Reg64) (bnd : Nat),
       bReg ≠ Reg64.rsp ∧ bReg ≠ Reg64.rbp ∧
       provGet abs.prov bReg = .rawHeapPtrUninit bnd ∧
@@ -11306,12 +11448,7 @@ private theorem checkMemWrite_prov_sub (fn : X64MirFn) (abs : BlockExecState) (i
           prov0 = provSet abs.prov bReg (.rawHeapPtrInit bnd) := by
       intro a w h
       cases hP : provGet abs.prov a.base with
-      | rawHeapPtrUninit bnd =>
-        rw [hP] at h; dsimp only at h
-        split at h
-        · cases h; exact Or.inl rfl
-        · cases h
-      | rawHeapPtrInit bnd =>
+      | rawHeapPtrUninit bnd | rawHeapPtrInit bnd =>
         rw [hP] at h; dsimp only at h
         split at h
         · cases h; exact Or.inl rfl
@@ -11344,37 +11481,15 @@ private theorem checkMemWrite_prov_sub (fn : X64MirFn) (abs : BlockExecState) (i
       | some _ => rw [hT] at hMW; cases hMW; exact Or.inl rfl
     | movRipStore _ _ => cases hMW
     | _ => cases hMW; exact Or.inl rfl
-  rcases hSame with rfl | ⟨bReg, bnd, hNeSp, hNeBp, hOrig, rfl⟩
-  · exact ⟨fun _ _ _ h => h, fun _ _ h => h, fun _ h => h, fun _ _ h => h, fun _ _ h => h, fun h => h, fun h => h⟩
-  · refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-    · intro r v b h; rw [provGet_provSet] at h
-      split at h
-      · cases h
-      · exact h
-    · intro r b0 h
-      rcases h with h | h
-      · rw [provGet_provSet] at h
-        split at h
-        · cases h
-        · exact Or.inl h
-      · rw [provGet_provSet] at h
-        split at h
-        · rename_i heq; have hEq : r = bReg := beq_iff_eq.mp heq; subst hEq; cases h; exact Or.inl hOrig
-        · exact Or.inr h
-    · intro r h; rw [provGet_provSet] at h
-      split at h
-      · cases h
-      · exact h
-    · intro r t h; rw [provGet_provSet] at h
-      split at h
-      · cases h
-      · exact h
-    · intro r t h; rw [provGet_provSet] at h
-      split at h
-      · cases h
-      · exact h
-    · intro h; rw [provGet_provSet]; simp [beq_false_of_ne hNeSp.symm, h]
-    · intro h; rw [provGet_provSet]; simp [beq_false_of_ne hNeBp.symm, h]
+  rcases hSame with h | h
+  . subst h; exact And.intro hBase (And.intro hSp hBp)
+  . cases h with | intro bReg h => cases h with | intro bnd h =>
+    rw [h.2.2.2]
+    refine And.intro (regProvOk_provSet symTbl dataSpec lo e cb abs.prov st st bReg _ hBase (fun _ _ => rfl) ?_)
+      (And.intro ?_ ?_)
+    . have hB := hBase bReg; rw [h.2.2.1] at hB; exact hB
+    . rw [provGet_set_other _ _ _ _ (Ne.symm h.1)]; exact hSp
+    . rw [provGet_set_other _ _ _ _ (Ne.symm h.2.1)]; exact hBp
 
 /-- Helper: `checkMemWrite` leaves `fs.mode`, `fs.stkDepth`, `fs.rbpRel`, `fs.frameMinDepth` unchanged! -/
 private theorem checkMemWrite_preserves_frame (fn : X64MirFn) (abs : BlockExecState) (ins : X64Inst)
@@ -11494,12 +11609,7 @@ private theorem checkMemWrite_preserves_frame (fn : X64MirFn) (abs : BlockExecSt
       fs1.rbpRel = abs.fs.rbpRel ∧ fs1.frameMinDepth = abs.fs.frameMinDepth := by
     intro a w h
     cases hP : provGet abs.prov a.base with
-    | rawHeapPtrUninit bnd =>
-      rw [hP] at h; dsimp only at h
-      split at h
-      · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
-      · cases h
-    | rawHeapPtrInit bnd =>
+    | rawHeapPtrUninit bnd | rawHeapPtrInit bnd =>
       rw [hP] at h; dsimp only at h
       split at h
       · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
@@ -11665,6 +11775,15 @@ private theorem framed_rbpRel_neg8 {U P : Prop} (rbpRel : Option Int)
       | 0 | 1 | 2 | 3 | 4 | 5 | 6 => exact False.elim h
       | 7 => exact ⟨rfl, h⟩
       | _ + 8 => exact False.elim h
+
+/-- Helper: the `.framed` / `.trapTail` arms of `stackFrameOk` coincide once `rbpRel = some (-8)`. -/
+private theorem frameMode_ite_neg8 {U P : Prop} (c : Prop) [Decidable c] (h : P) :
+    match (if c then FrameMode.trapTail else FrameMode.framed), some (-8 : Int) with
+    | .unframed, none => U
+    | .framed, some (-8) => P
+    | .trapTail, some (-8) => P
+    | _, _ => False := by
+  by_cases hc : c <;> simp only [hc, reduceIte] <;> exact h
 
 /-- Helper: `pushImm8` / `pushImm32` shared preservation proof. -/
 private theorem stepAligned_pushImm_preserves
@@ -11841,60 +11960,32 @@ private theorem stepAligned_epilogue_preserves
       m'.mem.bytes (BitVec.ofNat 64 bp + BitVec.ofNat 64 off) =
       st.mem.bytes (BitVec.ofNat 64 bp + BitVec.ofNat 64 off)) := by
   subst hEpi
-  obtain ⟨hLo, hHi, _, _, _, _, hRbpDef, hRetRd, hMode⟩ := hInv.stackFrameOk
+  have hSF := hInv.stackFrameOk
   have hCan := lay.canonical; have hGuard := lay.guardSpace
-  have hRegOther : ∀ q : Reg64, q ≠ Reg64.rsp → q ≠ Reg64.rbp →
-      (((st.setReg Reg64.rsp (Val64.defined (BitVec.ofNat 64 entryRsp))).setReg Reg64.rbp entryRbp).regs q) = st.regs q := by
-    intro q h1 h2; simp only [X64State.setReg, beq_false_of_ne h1, beq_false_of_ne h2, Bool.false_eq_true, ↓reduceIte]
-  have hProvNe : ∀ q pv, pv ≠ .unknown → provGet abs.prov q = pv → q ≠ Reg64.rsp ∧ q ≠ Reg64.rbp := by
-    intro q pv hne hp; constructor
-    · intro hc; subst hc; rw [hInv.noSpBpFacts.1] at hp; exact hne hp.symm
-    · intro hc; subst hc; rw [hInv.noSpBpFacts.2.1] at hp; exact hne hp.symm
-  dsimp only
-  refine ⟨inductiveFrameInv_r11Filter img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps
-    { abs with
-      fs := { abs.fs with mode := .unframed, stkDepth := 0, rbpRel := none, frameMinDepth := 0, hdrState := .absent }
-      stackInit := [], savedCalleeRegs := []
-      flagDef := flagDef', pendingTzcnt := nextTz, pendingBmi2Cmp := false
-      pendingJtblCmp := none, pendingZeroCmp := none, afterNoReturnCall := false
-      nonzeroRegs := abs.nonzeroRegs.filter (fun r => !x64WritesReg r ins) } _ r11P' nextTz flagDef'
-    hRegsM hFlagsM
-    (fun q v b hp => by have hNe := hProvNe q _ (by intro h; cases h) hp; rw [hRegOther q hNe.1 hNe.2]; exact hInv.base.constProv q v b hp)
+  have hRegO : forall q, Not (q = Reg64.rsp) -> Not (q = Reg64.rbp) ->
+      (((st.setReg Reg64.rsp (Val64.defined (BitVec.ofNat 64 entryRsp))).setReg Reg64.rbp entryRbp).regs q) =
+        st.regs q := fun q h1 h2 => by
+    simp only [X64State.setReg, beq_false_of_ne h1, beq_false_of_ne h2, Bool.false_eq_true, reduceIte]
+  intro s provR nzR jbR
+  refine And.intro (ifi_of_provOk img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps s _ r11P' nextTz
+    flagDef' hRegsM hFlagsM (regProvOk_spbp img symTbl dataSpec lay hw _ _ _ _ abs st _ hInv hRegO)
     (nzClob_preserved hw ins len st _ abs.nonzeroRegs hInv.base.nonzeroOk hOk (fun _ => by
-      simp only [X64State.setReg, show (Reg64.rsp == Reg64.rbp) = false from rfl, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true]
+      simp only [X64State.setReg, show (Reg64.rsp == Reg64.rbp) = false from rfl, Bool.false_eq_true, reduceIte,
+        beq_self_eq_true]
       intro hc; have hN := congrArg BitVec.toNat hc
       dsimp only [Val64.defined] at hN
       have hZ : (0#64).toNat = 0 := rfl
       rw [hZ, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)] at hN; omega))
-    (by
-      cases hJb : abs.jtblBound with
-      | none => trivial
-      | some p =>
-        have hOkJ := hInv.base.jtblBoundOk; rw [hJb] at hOkJ
-        have hNoSp := hInv.noSpBpFacts.2.2; rw [hJb] at hNoSp
-        simp only [Option.any_some, Bool.or_eq_false_iff, beq_eq_false_iff_ne] at hNoSp
-        dsimp only; rw [hRegOther p.1 hNoSp.1 hNoSp.2]; exact hOkJ)
-    (fun q bnd hp => by
-      have hNe : q ≠ Reg64.rsp ∧ q ≠ Reg64.rbp := by rcases hp with h | h <;> exact hProvNe q _ (by intro hc; cases hc) h
-      rw [hRegOther q hNe.1 hNe.2]; exact hInv.base.heapDisjRwConst q bnd hp)
-    (fun q hp => by have hNe := hProvNe q _ (by intro hc; cases hc) hp; rw [hRegOther q hNe.1 hNe.2]; exact hInv.base.tcDisjRwConst q hp)
-    hInv.base.bmi2Ok hJitM.1 hJitM.2 hRxM hRwCM
-    (fun q t hp => by have hNe := hProvNe q _ (by intro hc; cases hc) hp; rw [hRegOther q hNe.1 hNe.2]; exact hInv.jtblBaseOk q t hp)
-    (fun q t hp => by have hNe := hProvNe q _ (by intro hc; cases hc) hp; rw [hRegOther q hNe.1 hNe.2]; exact hInv.jtblEntryOk q t hp)
-    (fun h => by cases h) trivial trivial rfl
-    (fun q bnd hp => by
-      have hNe : q ≠ Reg64.rsp ∧ q ≠ Reg64.rbp := by rcases hp with h | h <;> exact hProvNe q _ (by intro hc; cases hc) h
-      rw [hRegOther q hNe.1 hNe.2]; exact hInv.heapDisjExtra q bnd hp)
-    hInv.chainBpsAbove
-    (fun q hp => by have hNe := hProvNe q _ (by intro hc; cases hc) hp; rw [hRegOther q hNe.1 hNe.2]; exact hInv.tcDisjExtra q hp)
-    hInv.tcSelfPtrOk
-    (by
-      dsimp only
-      refine ⟨hLo, hHi, by omega, by omega, by omega, ?_, hRbpDef, hRetRd, ?_⟩
-      · simp only [X64State.setReg, show (Reg64.rsp == Reg64.rbp) = false from rfl, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true]; rfl
-      · exact ⟨by simp [X64State.setReg], fun h => by omega⟩)
-    hInv.guardUnmapped hInv.bmi2FlagWord (fun _ => ⟨rfl, by intro hc; cases hc⟩) hInv.noSpBpFacts,
-    fun _ _ _ _ => rfl⟩
+    (jtblBound_ok_spbp abs.jtblBound st _ hInv.base.jtblBoundOk hInv.noSpBpFacts.2.2 hRegO)
+    hInv.base.bmi2Ok hJitM.1 hJitM.2 hRxM hRwCM (fun h => by cases h) trivial trivial rfl hInv.chainBpsAbove
+    hInv.tcSelfPtrOk ?_ hInv.guardUnmapped hInv.bmi2FlagWord (fun _ => And.intro rfl (by intro hc; cases hc))
+    hInv.noSpBpFacts) (fun _ _ _ _ => rfl)
+  dsimp only [s]
+  refine And.intro hSF.1 <| And.intro hSF.2.1 <| And.intro (by omega) <| And.intro (by omega) <|
+    And.intro (by omega) <| And.intro ?_ <| And.intro hSF.2.2.2.2.2.2.1 <| And.intro hSF.2.2.2.2.2.2.2.1 <|
+    And.intro (by simp [X64State.setReg]) (fun h => by omega)
+  simp only [X64State.setReg, show (Reg64.rsp == Reg64.rbp) = false from rfl, Bool.false_eq_true, reduceIte,
+    beq_self_eq_true]; rfl
 
 /-- Helper: `sub rsp, imm` / `add rsp, imm` shared stack-adjust preservation proof. -/
 private theorem stepAligned_rspAdjust_preserves
@@ -11930,56 +12021,32 @@ private theorem stepAligned_rspAdjust_preserves
     (∀ bp ∈ chainBps, ∀ off : Nat, off < 16 →
       m'.mem.bytes (BitVec.ofNat 64 bp + BitVec.ofNat 64 off) =
       st.mem.bytes (BitVec.ofNat 64 bp + BitVec.ofNat 64 off)) := by
-  obtain ⟨hLo, hHi, _, _, _, _, hRbpDef, hRetRd, hMode⟩ := hInv.stackFrameOk
+  have hSF := hInv.stackFrameOk
+  have hLo := hSF.1; have hHi := hSF.2.1
   have hCan := lay.canonical; have hGuard := lay.guardSpace
-  have hProvNeSp : ∀ q pv, pv ≠ .unknown → provGet abs.prov q = pv → q ≠ Reg64.rsp := by
-    intro q pv hne hp hc; subst hc; rw [hInv.noSpBpFacts.1] at hp; exact hne hp.symm
-  dsimp only
-  refine ⟨inductiveFrameInv_r11Filter img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps
-    { abs with
-      fs := { abs.fs with stkDepth := newDepth, frameMinDepth := newMin, hdrState := hdr' }
-      stackInit := stack', savedCalleeRegs := saved'
-      flagDef := flagDef', pendingTzcnt := nextTz, pendingBmi2Cmp := false
-      pendingJtblCmp := none, pendingZeroCmp := none, afterNoReturnCall := false
-      nonzeroRegs := abs.nonzeroRegs.filter (fun r => !x64WritesReg r ins) } m' r11P' nextTz flagDef'
-    hRegsM hFlagsM
-    (fun q v b hp => by rw [hRegOther q (hProvNeSp q _ (by intro h; cases h) hp)]; exact hInv.base.constProv q v b hp)
+  have hRegO2 : forall q, Not (q = Reg64.rsp) -> Not (q = Reg64.rbp) -> m'.regs q = st.regs q :=
+    fun q h _ => hRegOther q h
+  intro s provR nzR jbR
+  refine And.intro (ifi_of_provOk img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps s m' r11P' nextTz
+    flagDef' hRegsM hFlagsM (regProvOk_spbp img symTbl dataSpec lay hw _ _ _ _ abs st m' hInv hRegO2)
     (nzClob_preserved hw ins len st m' abs.nonzeroRegs hInv.base.nonzeroOk hOk (fun _ => by
       rw [hRegSp]; intro hc; have hN := congrArg BitVec.toNat hc
       have hZ : (0#64).toNat = 0 := rfl
       rw [hZ, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)] at hN; omega))
-    (by
-      cases hJb : abs.jtblBound with
-      | none => trivial
-      | some p =>
-        have hOkJ := hInv.base.jtblBoundOk; rw [hJb] at hOkJ
-        have hNoSp := hInv.noSpBpFacts.2.2; rw [hJb] at hNoSp
-        simp only [Option.any_some, Bool.or_eq_false_iff, beq_eq_false_iff_ne] at hNoSp
-        dsimp only; rw [hRegOther p.1 hNoSp.1]; exact hOkJ)
-    (fun q bnd hp => by
-      have hNe : q ≠ Reg64.rsp := by rcases hp with h | h <;> exact hProvNeSp q _ (by intro hc; cases hc) h
-      rw [hRegOther q hNe]; exact hInv.base.heapDisjRwConst q bnd hp)
-    (fun q hp => by rw [hRegOther q (hProvNeSp q _ (by intro hc; cases hc) hp)]; exact hInv.base.tcDisjRwConst q hp)
-    hInv.base.bmi2Ok hJitM.1 hJitM.2 hRxM hRwCM
-    (fun q t hp => by rw [hRegOther q (hProvNeSp q _ (by intro hc; cases hc) hp)]; exact hInv.jtblBaseOk q t hp)
-    (fun q t hp => by rw [hRegOther q (hProvNeSp q _ (by intro hc; cases hc) hp)]; exact hInv.jtblEntryOk q t hp)
-    (fun h => by cases h) trivial trivial rfl
-    (fun q bnd hp => by
-      have hNe : q ≠ Reg64.rsp := by rcases hp with h | h <;> exact hProvNeSp q _ (by intro hc; cases hc) h
-      rw [hRegOther q hNe]; exact hInv.heapDisjExtra q bnd hp)
-    hInv.chainBpsAbove
-    (fun q hp => by rw [hRegOther q (hProvNeSp q _ (by intro hc; cases hc) hp)]; exact hInv.tcDisjExtra q hp)
-    (by rw [hMem]; exact hInv.tcSelfPtrOk)
-    (by
-      dsimp only
-      refine ⟨hLo, hHi, hBnd.1, hBnd.2.1, by omega, hRegSp, hRbpDef, by rw [hMem]; exact hRetRd, ?_⟩
-      rw [hFr] at hMode ⊢
-      have hM := framed_rbpRel_neg8 abs.fs.rbpRel hMode
-      rw [hM.1]
-      exact ⟨hM.2.1, by rw [hRegOther Reg64.rbp (by decide)]; exact hM.2.2.1, by rw [hMem]; exact hM.2.2.2⟩)
-    (by rw [hMem]; exact hInv.guardUnmapped) (by rw [hMem]; exact hInv.bmi2FlagWord)
-    (fun _ => ⟨rfl, by intro hc; cases hc⟩) hInv.noSpBpFacts,
-    fun _ _ _ _ => by rw [hMem]⟩
+    (jtblBound_ok_spbp abs.jtblBound st m' hInv.base.jtblBoundOk hInv.noSpBpFacts.2.2 hRegO2)
+    hInv.base.bmi2Ok hJitM.1 hJitM.2 hRxM hRwCM (fun h => by cases h) trivial trivial rfl hInv.chainBpsAbove
+    (by rw [hMem]; exact hInv.tcSelfPtrOk) ?_ (by rw [hMem]; exact hInv.guardUnmapped)
+    (by rw [hMem]; exact hInv.bmi2FlagWord) (fun _ => And.intro rfl (by intro hc; cases hc)) hInv.noSpBpFacts)
+    (fun _ _ _ _ => by rw [hMem])
+  dsimp only [s]
+  have hMode := hSF.2.2.2.2.2.2.2.2
+  refine And.intro hLo <| And.intro hHi <| And.intro hBnd.1 <| And.intro hBnd.2.1 <| And.intro hBnd.2.2 <|
+    And.intro hRegSp <| And.intro hSF.2.2.2.2.2.2.1 <| And.intro (by rw [hMem]; exact hSF.2.2.2.2.2.2.2.1) ?_
+  rw [hFr] at hMode |-
+  have hM := framed_rbpRel_neg8 abs.fs.rbpRel hMode
+  rw [hM.1]
+  exact And.intro hM.2.1 (And.intro (by rw [hRegOther Reg64.rbp (by decide)]; exact hM.2.2.1)
+    (by rw [hMem]; exact hM.2.2.2))
 
 /-- Helper: single non-`rsp`, non-`rbp` register write (`m'.regs q = st.regs q` for `q ≠ d`) with
     preserved memory and `prov := provSet abs.prov d pv`. -/
@@ -12000,27 +12067,7 @@ private theorem stepAligned_singleReg_preserves
     (hRwCM : ∀ iv ∈ dataSpec.rwConst, ∀ a : BitVec 64, iv.containsAddr a.toNat = true → m'.mem.bytes a = img.readImageByte a)
     (hMem : m'.mem = st.mem)
     (hRegOther : ∀ q : Reg64, q ≠ d → m'.regs q = st.regs q)
-    (hPvConst : ∀ v b, pv = .const64 v b → m'.regs d = Val64.defined v)
-    (hPvHeapRw : ∀ bnd, (pv = .rawHeapPtrUninit bnd ∨ pv = .rawHeapPtrInit bnd) →
-                   ∀ off : Nat, off < bnd → ∀ iv ∈ dataSpec.rwConst,
-                     iv.containsAddr ((m'.regs d).val + BitVec.ofNat 64 off).toNat = false)
-    (hPvHeapEx : ∀ bnd, (pv = .rawHeapPtrUninit bnd ∨ pv = .rawHeapPtrInit bnd) →
-                   ∀ off : Nat, off < bnd →
-                     let a := ((m'.regs d).val + BitVec.ofNat 64 off).toNat
-                     ¬ (symTbl.bmi2FlagVA.toNat ≤ a ∧ a < symTbl.bmi2FlagVA.toNat + 8) ∧
-                     ¬ (entryRsp - 8 ≤ a ∧ a < entryRsp + 8) ∧
-                     (∀ bp ∈ chainBps, ¬ (bp ≤ a ∧ a < bp + 16)))
-    (hPvTcRw : pv = .tcBase →
-                 ∀ off : Nat, (off < 8704 ∨ (70016 ≤ off ∧ off < 70032)) →
-                   ∀ iv ∈ dataSpec.rwConst, iv.containsAddr ((m'.regs d).val + BitVec.ofNat 64 off).toNat = false)
-    (hPvTcEx : pv = .tcBase →
-                 ∀ off : Nat, (off < 8704 ∨ (70016 ≤ off ∧ off < 70032)) →
-                   let a := ((m'.regs d).val + BitVec.ofNat 64 off).toNat
-                   ¬ (symTbl.bmi2FlagVA.toNat ≤ a ∧ a < symTbl.bmi2FlagVA.toNat + 8) ∧
-                   a < lay.stackLo - 65544)
-    (hPvJBase : ∀ t, pv = .jtblBase t → (m'.regs d).val = t)
-    (hPvJEntry : ∀ t, pv = .jtblEntryChecked t →
-                   ∃ jt, symTbl.buildIndex.findJumpTableByVA t = some jt ∧ (m'.regs d).val ∈ jt.targets)
+    (hPvOk : RegProvOk symTbl dataSpec lay.stackLo entryRsp chainBps (m'.regs d) pv)
     (hNz' : ∀ r, nz'.contains r = true → (m'.regs r).val ≠ 0#64)
     (hJb' : match jb' with | none => True | some (r, b) => (m'.regs r).val.toNat < b)
     (hJbNoSpBp : jb'.any (fun p => p.1 == Reg64.rsp || p.1 == Reg64.rbp) = false) :
@@ -12037,67 +12084,21 @@ private theorem stepAligned_singleReg_preserves
     (∀ bp ∈ chainBps, ∀ off : Nat, off < 16 →
       m'.mem.bytes (BitVec.ofNat 64 bp + BitVec.ofNat 64 off) =
       st.mem.bytes (BitVec.ofNat 64 bp + BitVec.ofNat 64 off)) := by
-  obtain ⟨hMoEq, hDepthEq, hRbpRelEq, hMinEq⟩ := hFsEq
-  refine ⟨inductiveFrameInv_r11Filter img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps _ _ _ _ _
-    hRegsM hFlagsM
-    (fun r v b hp => by
-      rw [provGet_provSet] at hp
-      by_cases hrd : r = d
-      · subst hrd; simp only [beq_self_eq_true, ↓reduceIte] at hp; exact hPvConst v b hp
-      · simp only [beq_false_of_ne hrd, Bool.false_eq_true, ↓reduceIte] at hp
-        rw [hRegOther r hrd]; exact hInv.base.constProv r v b hp)
-    hNz' hJb'
-    (fun r bnd hp => by
-      by_cases hrd : r = d
-      · subst hrd; simp only [provGet_provSet, beq_self_eq_true, ↓reduceIte] at hp
-        exact hPvHeapRw bnd hp
-      · simp only [provGet_provSet, beq_false_of_ne hrd, Bool.false_eq_true, ↓reduceIte] at hp
-        rw [hRegOther r hrd]; exact hInv.base.heapDisjRwConst r bnd hp)
-    (fun r hp => by
-      by_cases hrd : r = d
-      · subst hrd; simp only [provGet_provSet, beq_self_eq_true, ↓reduceIte] at hp
-        exact hPvTcRw hp
-      · simp only [provGet_provSet, beq_false_of_ne hrd, Bool.false_eq_true, ↓reduceIte] at hp
-        rw [hRegOther r hrd]; exact hInv.base.tcDisjRwConst r hp)
-    hInv.base.bmi2Ok hJitM.1 hJitM.2 hRxM hRwCM
-    (fun r t hp => by
-      by_cases hrd : r = d
-      · subst hrd; simp only [provGet_provSet, beq_self_eq_true, ↓reduceIte] at hp
-        exact hPvJBase t hp
-      · simp only [provGet_provSet, beq_false_of_ne hrd, Bool.false_eq_true, ↓reduceIte] at hp
-        rw [hRegOther r hrd]; exact hInv.jtblBaseOk r t hp)
-    (fun r t hp => by
-      by_cases hrd : r = d
-      · subst hrd; simp only [provGet_provSet, beq_self_eq_true, ↓reduceIte] at hp
-        exact hPvJEntry t hp
-      · simp only [provGet_provSet, beq_false_of_ne hrd, Bool.false_eq_true, ↓reduceIte] at hp
-        rw [hRegOther r hrd]; exact hInv.jtblEntryOk r t hp)
-    (fun h => by cases h) trivial trivial rfl
-    (fun r bnd hp => by
-      by_cases hrd : r = d
-      · subst hrd; simp only [provGet_provSet, beq_self_eq_true, ↓reduceIte] at hp
-        exact hPvHeapEx bnd hp
-      · simp only [provGet_provSet, beq_false_of_ne hrd, Bool.false_eq_true, ↓reduceIte] at hp
-        rw [hRegOther r hrd]; exact hInv.heapDisjExtra r bnd hp)
-    hInv.chainBpsAbove
-    (fun r hp => by
-      by_cases hrd : r = d
-      · subst hrd; simp only [provGet_provSet, beq_self_eq_true, ↓reduceIte] at hp
-        exact hPvTcEx hp
-      · simp only [provGet_provSet, beq_false_of_ne hrd, Bool.false_eq_true, ↓reduceIte] at hp
-        rw [hRegOther r hrd]; exact hInv.tcDisjExtra r hp)
-    (by rw [hMem]; exact hInv.tcSelfPtrOk)
-    (by
-      have hSF := hInv.stackFrameOk
-      dsimp only
-      rw [hMoEq, hDepthEq, hRbpRelEq, hMinEq, hMem, hRegOther Reg64.rsp hNeSp.symm, hRegOther Reg64.rbp hNeBp.symm]
-      exact hSF)
-    (by rw [hMem]; exact hInv.guardUnmapped) (by rw [hMem]; exact hInv.bmi2FlagWord)
-    (fun _ => ⟨rfl, by intro hc; cases hc⟩)
-    ⟨by rw [provGet_provSet, beq_false_of_ne hNeSp.symm]; exact hInv.noSpBpFacts.1,
-     by rw [provGet_provSet, beq_false_of_ne hNeBp.symm]; exact hInv.noSpBpFacts.2.1,
-     hJbNoSpBp⟩,
-    fun _ _ _ _ => by rw [hMem]⟩
+  have hSF := hInv.stackFrameOk
+  intro s provR nzR jbR
+  refine And.intro (ifi_of_provOk img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps s m' r11P' nextTz
+    flagDef' hRegsM hFlagsM (regProvOk_provSet symTbl dataSpec _ _ _ abs.prov st m' d pv
+      (regProvOk_of_inv img symTbl dataSpec lay hw _ _ _ _ abs st hInv) hRegOther hPvOk)
+    hNz' hJb' hInv.base.bmi2Ok hJitM.1 hJitM.2 hRxM hRwCM (fun h => by cases h) trivial trivial rfl
+    hInv.chainBpsAbove (by rw [hMem]; exact hInv.tcSelfPtrOk) ?_ (by rw [hMem]; exact hInv.guardUnmapped)
+    (by rw [hMem]; exact hInv.bmi2FlagWord) (fun _ => And.intro rfl (by intro hc; cases hc))
+    (And.intro ((provGet_set_other abs.prov d Reg64.rsp pv (Ne.symm hNeSp)).trans hInv.noSpBpFacts.1) <|
+      And.intro ((provGet_set_other abs.prov d Reg64.rbp pv (Ne.symm hNeBp)).trans hInv.noSpBpFacts.2.1) hJbNoSpBp))
+    (fun _ _ _ _ => by rw [hMem])
+  dsimp only [s]
+  rw [hFsEq.1, hFsEq.2.1, hFsEq.2.2.1, hFsEq.2.2.2, hMem, hRegOther Reg64.rsp (Ne.symm hNeSp),
+    hRegOther Reg64.rbp (Ne.symm hNeBp)]
+  exact hSF
 
 /-- Helper: `jtblBound` preserved when `d` is cleared (`if abs.jtblBound.any (·.1 == d) then none else abs.jtblBound`). -/
 private theorem jtblBound_clear_d_ok (jb : Option (Reg64 × Nat)) (d : Reg64) (st m' : X64State)
@@ -12143,6 +12144,30 @@ private theorem jtblBound_preserved_of_le (jb : Option (Reg64 × Nat)) (d : Reg6
     by_cases hEq : p.1 = d
     · rw [hEq] at hOk ⊢; exact Nat.lt_of_le_of_lt hLeD hOk
     · rw [hRegOther p.1 hEq]; exact hOk
+
+/-- Helper: `jtblBound` facts for `if P then some (d, n) else jb` (masking `and` instructions). -/
+private theorem jtblBound_ite_ok (P : Prop) [Decidable P] (d : Reg64) (n : Nat) (jb : Option (Prod Reg64 Nat))
+    (st m' : X64State)
+    (hOk : match jb with | none => True | some (r, b) => (st.regs r).val.toNat < b)
+    (hNo : jb.any (fun p => p.1 == Reg64.rsp || p.1 == Reg64.rbp) = false)
+    (hSp : Not (d = Reg64.rsp)) (hBp : Not (d = Reg64.rbp))
+    (hD : P -> (m'.regs d).val.toNat < n)
+    (hLe : (m'.regs d).val.toNat <= (st.regs d).val.toNat)
+    (hRegO : forall q, Not (q = d) -> m'.regs q = st.regs q) :
+    (match (if P then some (d, n) else jb) with | none => True | some (r, b) => (m'.regs r).val.toNat < b) /\
+    (if P then some (d, n) else jb).any (fun p => p.1 == Reg64.rsp || p.1 == Reg64.rbp) = false := by
+  by_cases h : P
+  . simp only [h, reduceIte, Option.any_some, beq_false_of_ne hSp, beq_false_of_ne hBp, Bool.or_self]
+    exact And.intro (hD h) trivial
+  . simp only [h, reduceIte]
+    refine And.intro ?_ hNo
+    cases jb with
+    | none => trivial
+    | some p =>
+      dsimp only at hOk |-
+      by_cases hE : p.1 = d
+      . rw [hE] at hOk |-; exact Nat.lt_of_le_of_lt hLe hOk
+      . rw [hRegO p.1 hE]; exact hOk
 
 /-- Helper: 32-bit zero-extended AND has `.toNat ≤ min (x.toNat) (m.toNat)`. -/
 private theorem bv32_and_zext_toNat_le (x : BitVec 64) (m : BitVec 32) :
@@ -12290,24 +12315,17 @@ private theorem stepAligned_other_preserves
     cases hW : aStep.elfIns.writesMem with
     | false => simp only [hW, Bool.false_eq_true, ↓reduceIte] at hMemRes; cases hMemRes; exact ⟨rfl, rfl, rfl, rfl⟩
     | true => simp only [hW, ↓reduceIte] at hMemRes; exact checkMemWrite_preserves_frame fn abs aStep.elfIns fs1 stack1 extra1 saved1 prov0 hMemRes
-  have hProv0Sub :
-      (∀ r v b, provGet prov0 r = .const64 v b → provGet abs.prov r = .const64 v b) ∧
-      (∀ r bnd, (provGet prov0 r = .rawHeapPtrUninit bnd ∨ provGet prov0 r = .rawHeapPtrInit bnd) →
-                (provGet abs.prov r = .rawHeapPtrUninit bnd ∨ provGet abs.prov r = .rawHeapPtrInit bnd)) ∧
-      (∀ r, provGet prov0 r = .tcBase → provGet abs.prov r = .tcBase) ∧
-      (∀ r t, provGet prov0 r = .jtblBase t → provGet abs.prov r = .jtblBase t) ∧
-      (∀ r t, provGet prov0 r = .jtblEntryChecked t → provGet abs.prov r = .jtblEntryChecked t) ∧
-      provGet prov0 Reg64.rsp = .unknown ∧ provGet prov0 Reg64.rbp = .unknown := by
+  have hP0 : (forall r, RegProvOk symTbl dataSpec lay.stackLo entryRsp chainBps (st.regs r) (provGet prov0 r)) /\
+      provGet prov0 Reg64.rsp = .unknown /\ provGet prov0 Reg64.rbp = .unknown := by
+    have hBase := regProvOk_of_inv img symTbl dataSpec lay hw _ _ _ _ abs st hInv
     cases hW : aStep.elfIns.writesMem with
     | false =>
-      simp only [hW, Bool.false_eq_true, ↓reduceIte] at hMemRes; cases hMemRes
-      exact ⟨fun _ _ _ h => h, fun _ _ h => h, fun _ h => h, fun _ _ h => h, fun _ _ h => h,
-             hInv.noSpBpFacts.1, hInv.noSpBpFacts.2.1⟩
+      simp only [hW, Bool.false_eq_true, reduceIte] at hMemRes; cases hMemRes
+      exact And.intro hBase (And.intro hInv.noSpBpFacts.1 hInv.noSpBpFacts.2.1)
     | true =>
-      simp only [hW, ↓reduceIte] at hMemRes
-      have hSub := checkMemWrite_prov_sub fn abs aStep.elfIns fs1 stack1 extra1 saved1 prov0 hMemRes
-      exact ⟨hSub.1, hSub.2.1, hSub.2.2.1, hSub.2.2.2.1, hSub.2.2.2.2.1,
-             hSub.2.2.2.2.2.1 hInv.noSpBpFacts.1, hSub.2.2.2.2.2.2 hInv.noSpBpFacts.2.1⟩
+      simp only [hW, reduceIte] at hMemRes
+      exact checkMemWrite_prov_sub fn abs aStep.elfIns fs1 stack1 extra1 saved1 prov0 hMemRes symTbl dataSpec _ _ _ st
+        hBase hInv.noSpBpFacts.1 hInv.noSpBpFacts.2.1
   -- 2. Protected memory bytes, unmapped guard, and TC self-pointer preserved across ALL `other` instructions
   have hMemProt :
       (∀ a : BitVec 64,
@@ -12356,29 +12374,9 @@ private theorem stepAligned_other_preserves
     refine readU64_of_bytes_eq m'.mem st.mem true (BitVec.ofNat 64 (entryRsp - 8)) (fun k hk => hMemProt.1 _ (Or.inr (Or.inl ?_)))
     simp only [BitVec.toNat_add, BitVec.toNat_ofNat]
     rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]; omega
-  have hStkFrameM : lay.stackLo ≤ entryRsp ∧ entryRsp + 8 ≤ lay.stackHi ∧
-      -65536 ≤ fs1.frameMinDepth ∧ fs1.frameMinDepth ≤ fs1.stkDepth ∧ fs1.stkDepth ≤ 0 ∧
-      (m'.regs Reg64.rsp).val = BitVec.ofNat 64 (entryRsp - fs1.stkDepth.natAbs) ∧
-      entryRbp.isDefined = true ∧
-      m'.mem.readU64 true (BitVec.ofNat 64 entryRsp) = .ok retPC ∧
-      (match fs1.mode, fs1.rbpRel with
-       | .unframed, none =>
-         m'.regs Reg64.rbp = entryRbp ∧
-         (fs1.stkDepth = -8 →
-           lay.stackLo + 8 ≤ entryRsp ∧
-           m'.mem.readU64 true (BitVec.ofNat 64 (entryRsp - 8)) = .ok entryRbp.val)
-       | .framed, some (-8) =>
-         lay.stackLo + 8 ≤ entryRsp ∧
-         (m'.regs Reg64.rbp).val = BitVec.ofNat 64 (entryRsp - 8) ∧
-         m'.mem.readU64 true (BitVec.ofNat 64 (entryRsp - 8)) = .ok entryRbp.val
-       | .trapTail, some (-8) =>
-         lay.stackLo + 8 ≤ entryRsp ∧
-         (m'.regs Reg64.rbp).val = BitVec.ofNat 64 (entryRsp - 8) ∧
-         m'.mem.readU64 true (BitVec.ofNat 64 (entryRsp - 8)) = .ok entryRbp.val
-       | _, _ => False) := by
-    rw [hFsEq.1, hFsEq.2.1, hFsEq.2.2.1, hFsEq.2.2.2, hRspEq, hRbpEq, hRd8Eq]
-    exact ⟨hSF.1, hSF.2.1, hSF.2.2.1, hSF.2.2.2.1, hSF.2.2.2.2.1, hSF.2.2.2.2.2.1,
-           hSF.2.2.2.2.2.2.1, hRetM, hSF.2.2.2.2.2.2.2.2⟩
+  have hStk := hSF
+  rw [<- hFsEq.1, <- hFsEq.2.1, <- hFsEq.2.2.1, <- hFsEq.2.2.2, <- hRspEq, <- hRbpEq,
+    <- hRetM.trans hSF.2.2.2.2.2.2.2.1.symm, <- hRd8Eq] at hStk
   have hGuardM : ∀ a : BitVec 64, lay.stackLo - 65544 ≤ a.toNat → a.toNat < lay.stackLo → m'.mem.bytes a = none :=
     fun a h1 h2 => hMemProt.2.1 a (hInv.guardUnmapped a h1 h2)
   have hTcSelfM : ∀ tcVA, m'.mem.readTc64 0#32 = .ok tcVA →
@@ -12390,114 +12388,39 @@ private theorem stepAligned_other_preserves
     intro tcVA htc; rw [hMemProt.2.2] at htc; exact hInv.tcSelfPtrOk tcVA htc
   have hNzM := nzClob_preserved hw aStep.elfIns aStep.len st m' abs.nonzeroRegs hInv.base.nonzeroOk hOk
     (fun hs => by rw [hRspEq]; exact hInv.base.nonzeroOk Reg64.rsp hs)
-  -- Helper: finish any `other` arm where `m'.regs q = st.regs q` for `q ≠ d` and `prov1 = provSet prov0 d pv`, `bmi2Cmp1 = false`, `jtblCmp1 = none`, `zeroCmp1 = none`
-  have hFinishSingle : ∀ (d : Reg64) (pv : RegProv) (rr1 : BitVec 3) (jb1 : Option (Reg64 × Nat)),
-      d ≠ Reg64.rsp → d ≠ Reg64.rbp →
-      (∀ q, q ≠ d → m'.regs q = st.regs q) →
-      (∀ v b, pv = .const64 v b → m'.regs d = Val64.defined v) →
-      (∀ bnd, (pv = .rawHeapPtrUninit bnd ∨ pv = .rawHeapPtrInit bnd) → False) →
-      (pv = .tcBase → ∀ off : Nat, (off < 8704 ∨ (70016 ≤ off ∧ off < 70032)) →
-        let a := ((m'.regs d).val + BitVec.ofNat 64 off).toNat
-        (∀ iv ∈ dataSpec.rwConst, iv.containsAddr a = false) ∧
-        ¬ (symTbl.bmi2FlagVA.toNat ≤ a ∧ a < symTbl.bmi2FlagVA.toNat + 8) ∧
-        a < lay.stackLo - 65544) →
-      (∀ t, pv = .jtblBase t → (m'.regs d).val = t) →
-      (∀ t, pv = .jtblEntryChecked t → False) →
-      (match jb1 with | none => True | some (r, b) => (m'.regs r).val.toNat < b) →
-      jb1.any (fun p => p.1 == Reg64.rsp || p.1 == Reg64.rbp) = false →
-      let s0 := { abs with
-        fs := { fs1 with rootRegSafe := rr1
-                       , calleeIntact := (let c0 := if x64WritesReg Reg64.rbx aStep.elfIns then updateCalleeIntact fs1.calleeIntact Reg64.rbx false else fs1.calleeIntact
-                                          let c1 := if x64WritesReg Reg64.r12 aStep.elfIns then updateCalleeIntact c0 Reg64.r12 false else c0
-                                          let c2 := if x64WritesReg Reg64.r13 aStep.elfIns then updateCalleeIntact c1 Reg64.r13 false else c1
-                                          let c3 := if x64WritesReg Reg64.r14 aStep.elfIns then updateCalleeIntact c2 Reg64.r14 false else c2
-                                          if x64WritesReg Reg64.r15 aStep.elfIns then updateCalleeIntact c3 Reg64.r15 false else c3)
-                       , hpHlValid := (let h0 := if x64WritesReg Reg64.r12 aStep.elfIns then updateHpHlValid fs1.hpHlValid Reg64.r12 false else fs1.hpHlValid
-                                       if x64WritesReg Reg64.r13 aStep.elfIns then updateHpHlValid h0 Reg64.r13 false else h0) }
-        stackInit := stack1, extraSafe := extra1, savedCalleeRegs := saved1
-        flagDef := flagDef', prov := provSet prov0 d pv, pendingTzcnt := nextTz
-        pendingBmi2Cmp := false, pendingJtblCmp := none, pendingZeroCmp := none
-        afterNoReturnCall := false, jtblBound := jb1
-        nonzeroRegs := abs.nonzeroRegs.filter (fun r => !x64WritesReg r aStep.elfIns) }
+  -- Helper: finish any `other` arm from its per-register provenance and pending-compare facts
+  have hFin : forall (fsN : FrameState) (pv : List (Prod Reg64 RegProv)) (pb : Bool) (pz : Option Reg64)
+      (jb : Option (Prod Reg64 Nat)) (nz : List Reg64),
+      fsN.mode = fs1.mode -> fsN.stkDepth = fs1.stkDepth -> fsN.rbpRel = fs1.rbpRel ->
+      fsN.frameMinDepth = fs1.frameMinDepth ->
+      (forall r, RegProvOk symTbl dataSpec lay.stackLo entryRsp chainBps (m'.regs r) (provGet pv r)) ->
+      (forall r, nz.contains r = true -> Not ((m'.regs r).val = 0#64)) ->
+      (match jb with | none => True | some (r, b) => (m'.regs r).val.toNat < b) ->
+      jb.any (fun p => p.1 == Reg64.rsp || p.1 == Reg64.rbp) = false ->
+      (pb = true -> m'.flags.zf = some (!hw.hasBmi2)) ->
+      (match pz with | none => True | some zr => m'.flags.zf = some ((m'.regs zr).val == 0#64)) ->
+      (r11P' = true -> Not (pz = some Reg64.r11)) ->
+      provGet pv Reg64.rsp = .unknown -> provGet pv Reg64.rbp = .unknown ->
       InductiveFrameInv img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps
-        { s0 with r11Poison := r11P', pendingTzcnt := nextTz, flagDef := flagDef'
-                , prov := if r11P' then s0.prov.filter (fun p => p.1 != Reg64.r11) else s0.prov
-                , nonzeroRegs := if r11P' then s0.nonzeroRegs.filter (fun r => r != Reg64.r11) else s0.nonzeroRegs
-                , jtblBound := if r11P' && s0.jtblBound.any (fun p => p.1 == Reg64.r11) then none else s0.jtblBound } m' ∧
-      (∀ bp ∈ chainBps, ∀ off : Nat, off < 16 →
+        { abs with fs := fsN, stackInit := stack1, extraSafe := extra1, savedCalleeRegs := saved1
+                 , flagDef := flagDef', pendingTzcnt := nextTz, pendingBmi2Cmp := pb, pendingJtblCmp := none
+                 , pendingZeroCmp := pz, afterNoReturnCall := false, r11Poison := r11P'
+                 , prov := if r11P' then pv.filter (fun p => p.1 != Reg64.r11) else pv
+                 , nonzeroRegs := if r11P' then nz.filter (fun r => r != Reg64.r11) else nz
+                 , jtblBound := if r11P' && jb.any (fun p => p.1 == Reg64.r11) then none else jb } m' /\
+      (forall bp, List.Mem bp chainBps -> forall off : Nat, off < 16 ->
         m'.mem.bytes (BitVec.ofNat 64 bp + BitVec.ofNat 64 off) =
         st.mem.bytes (BitVec.ofNat 64 bp + BitVec.ofNat 64 off)) := by
-    intro d pv rr1 jb1 hNeSp hNeBp hRegO hPvC hPvH hPvTc hPvJB hPvJE hJb1 hJbNoSpBp
-    let s0 : BlockExecState := { abs with
-      fs := { fs1 with rootRegSafe := rr1
-                     , calleeIntact := (let c0 := if x64WritesReg Reg64.rbx aStep.elfIns then updateCalleeIntact fs1.calleeIntact Reg64.rbx false else fs1.calleeIntact
-                                        let c1 := if x64WritesReg Reg64.r12 aStep.elfIns then updateCalleeIntact c0 Reg64.r12 false else c0
-                                        let c2 := if x64WritesReg Reg64.r13 aStep.elfIns then updateCalleeIntact c1 Reg64.r13 false else c1
-                                        let c3 := if x64WritesReg Reg64.r14 aStep.elfIns then updateCalleeIntact c2 Reg64.r14 false else c2
-                                        if x64WritesReg Reg64.r15 aStep.elfIns then updateCalleeIntact c3 Reg64.r15 false else c3)
-                     , hpHlValid := (let h0 := if x64WritesReg Reg64.r12 aStep.elfIns then updateHpHlValid fs1.hpHlValid Reg64.r12 false else fs1.hpHlValid
-                                     if x64WritesReg Reg64.r13 aStep.elfIns then updateHpHlValid h0 Reg64.r13 false else h0) }
-      stackInit := stack1, extraSafe := extra1, savedCalleeRegs := saved1
-      flagDef := flagDef', prov := provSet prov0 d pv, pendingTzcnt := nextTz
-      pendingBmi2Cmp := false, pendingJtblCmp := none, pendingZeroCmp := none
-      afterNoReturnCall := false, jtblBound := jb1
-      nonzeroRegs := abs.nonzeroRegs.filter (fun r => !x64WritesReg r aStep.elfIns) }
-    refine ⟨inductiveFrameInv_r11Filter img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps s0 m' r11P' nextTz flagDef'
-      hRegsM hFlagsM
-      (fun r v b hp => by
-        dsimp only [s0] at hp; rw [provGet_provSet] at hp
-        by_cases hrd : r = d
-        · subst hrd; simp only [beq_self_eq_true, ↓reduceIte] at hp; exact hPvC v b hp
-        · simp only [beq_false_of_ne hrd, Bool.false_eq_true, ↓reduceIte] at hp
-          rw [hRegO r hrd]; exact hInv.base.constProv r v b (hProv0Sub.1 r v b hp))
-      hNzM hJb1
-      (fun r bnd hp => by
-        dsimp only [s0] at hp
-        by_cases hrd : r = d
-        · subst hrd; simp only [provGet_provSet, beq_self_eq_true, ↓reduceIte] at hp; exact False.elim (hPvH bnd hp)
-        · simp only [provGet_provSet, beq_false_of_ne hrd, Bool.false_eq_true, ↓reduceIte] at hp
-          rw [hRegO r hrd]; exact hInv.base.heapDisjRwConst r bnd (hProv0Sub.2.1 r bnd hp))
-      (fun r hp => by
-        dsimp only [s0] at hp
-        by_cases hrd : r = d
-        · subst hrd; simp only [provGet_provSet, beq_self_eq_true, ↓reduceIte] at hp
-          intro off hoff iv hiv; exact (hPvTc hp off hoff).1 iv hiv
-        · simp only [provGet_provSet, beq_false_of_ne hrd, Bool.false_eq_true, ↓reduceIte] at hp
-          rw [hRegO r hrd]; exact hInv.base.tcDisjRwConst r (hProv0Sub.2.2.1 r hp))
-      hInv.base.bmi2Ok hJitM.1 hJitM.2 hRxM hRwCM
-      (fun r t hp => by
-        dsimp only [s0] at hp
-        by_cases hrd : r = d
-        · subst hrd; simp only [provGet_provSet, beq_self_eq_true, ↓reduceIte] at hp; exact hPvJB t hp
-        · simp only [provGet_provSet, beq_false_of_ne hrd, Bool.false_eq_true, ↓reduceIte] at hp
-          rw [hRegO r hrd]; exact hInv.jtblBaseOk r t (hProv0Sub.2.2.2.1 r t hp))
-      (fun r t hp => by
-        dsimp only [s0] at hp
-        by_cases hrd : r = d
-        · subst hrd; simp only [provGet_provSet, beq_self_eq_true, ↓reduceIte] at hp; exact False.elim (hPvJE t hp)
-        · simp only [provGet_provSet, beq_false_of_ne hrd, Bool.false_eq_true, ↓reduceIte] at hp
-          rw [hRegO r hrd]; exact hInv.jtblEntryOk r t (hProv0Sub.2.2.2.2.1 r t hp))
-      (fun h => by cases h) trivial trivial rfl
-      (fun r bnd hp => by
-        dsimp only [s0] at hp
-        by_cases hrd : r = d
-        · subst hrd; simp only [provGet_provSet, beq_self_eq_true, ↓reduceIte] at hp; exact False.elim (hPvH bnd hp)
-        · simp only [provGet_provSet, beq_false_of_ne hrd, Bool.false_eq_true, ↓reduceIte] at hp
-          rw [hRegO r hrd]; exact hInv.heapDisjExtra r bnd (hProv0Sub.2.1 r bnd hp))
-      hInv.chainBpsAbove
-      (fun r hp => by
-        dsimp only [s0] at hp
-        by_cases hrd : r = d
-        · subst hrd; simp only [provGet_provSet, beq_self_eq_true, ↓reduceIte] at hp
-          intro off hoff; exact (hPvTc hp off hoff).2
-        · simp only [provGet_provSet, beq_false_of_ne hrd, Bool.false_eq_true, ↓reduceIte] at hp
-          rw [hRegO r hrd]; exact hInv.tcDisjExtra r (hProv0Sub.2.2.1 r hp))
-      hTcSelfM hStkFrameM hGuardM hBmi2M
-      (fun _ => ⟨rfl, by intro hc; cases hc⟩)
-      ⟨by dsimp only [s0]; rw [provGet_provSet, beq_false_of_ne hNeSp.symm]; exact hProv0Sub.2.2.2.2.2.1,
-       by dsimp only [s0]; rw [provGet_provSet, beq_false_of_ne hNeBp.symm]; exact hProv0Sub.2.2.2.2.2.2,
-       hJbNoSpBp⟩,
-      hChainEq⟩
+    intro fsN pv pb pz jb nz hMo hDp hRr hMn hPv hNz hJb hJbN hPB hPZ hR11 hSp hBp
+    let s : BlockExecState := { abs with
+      fs := fsN, stackInit := stack1, extraSafe := extra1, savedCalleeRegs := saved1, flagDef := flagDef', prov := pv,
+      pendingTzcnt := nextTz, pendingBmi2Cmp := pb, pendingJtblCmp := none, pendingZeroCmp := pz,
+      afterNoReturnCall := false, jtblBound := jb, nonzeroRegs := nz }
+    refine And.intro (ifi_of_provOk img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps s m' r11P' nextTz
+      flagDef' hRegsM hFlagsM hPv hNz hJb hInv.base.bmi2Ok hJitM.1 hJitM.2 hRxM hRwCM hPB trivial hPZ rfl
+      hInv.chainBpsAbove hTcSelfM ?_ hGuardM hBmi2M (fun h => And.intro rfl (hR11 h))
+      (And.intro hSp (And.intro hBp hJbN))) hChainEq
+    dsimp only [s]; rw [hMo, hDp, hRr, hMn]; exact hStk
   -- Helper: finish default `_` arm (uses `provClob_untouched`)
   have hFinishDefault :
       let other := aStep.elfIns
@@ -12526,32 +12449,11 @@ private theorem stepAligned_other_preserves
       (∀ bp ∈ chainBps, ∀ off : Nat, off < 16 →
         m'.mem.bytes (BitVec.ofNat 64 bp + BitVec.ofNat 64 off) =
         st.mem.bytes (BitVec.ofNat 64 bp + BitVec.ofNat 64 off)) := by
-    let other := aStep.elfIns
-    let s0 : BlockExecState := { abs with
-      fs := { fs1 with rootRegSafe := (let r0 := if x64WritesReg Reg64.rbx other then fs1.rootRegSafe &&& ~~~1#3 else fs1.rootRegSafe
-                                       let r1 := if x64WritesReg Reg64.r14 other then r0 &&& ~~~2#3 else r0
-                                       if x64WritesReg Reg64.r15 other then r1 &&& ~~~4#3 else r1)
-                     , calleeIntact := (let c0 := if x64WritesReg Reg64.rbx other then updateCalleeIntact fs1.calleeIntact Reg64.rbx false else fs1.calleeIntact
-                                        let c1 := if x64WritesReg Reg64.r12 other then updateCalleeIntact c0 Reg64.r12 false else c0
-                                        let c2 := if x64WritesReg Reg64.r13 other then updateCalleeIntact c1 Reg64.r13 false else c1
-                                        let c3 := if x64WritesReg Reg64.r14 other then updateCalleeIntact c2 Reg64.r14 false else c2
-                                        if x64WritesReg Reg64.r15 other then updateCalleeIntact c3 Reg64.r15 false else c3)
-                     , hpHlValid := (let h0 := if x64WritesReg Reg64.r12 other then updateHpHlValid fs1.hpHlValid Reg64.r12 false else fs1.hpHlValid
-                                     if x64WritesReg Reg64.r13 other then updateHpHlValid h0 Reg64.r13 false else h0) }
-      stackInit := stack1, extraSafe := extra1, savedCalleeRegs := saved1
-      flagDef := flagDef', prov := prov0.filter (fun p => !x64WritesReg p.1 other), pendingTzcnt := nextTz
-      pendingBmi2Cmp := false, pendingJtblCmp := none, pendingZeroCmp := none
-      afterNoReturnCall := false
-      jtblBound := match abs.jtblBound with | some (br, _) => if x64WritesReg br other then none else abs.jtblBound | none => none
-      nonzeroRegs := abs.nonzeroRegs.filter (fun r => !x64WritesReg r other) }
-    refine ⟨inductiveFrameInv_r11Filter img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps s0 m' r11P' nextTz flagDef'
-      hRegsM hFlagsM
-      (fun r v b hp => by
-        obtain ⟨hp0, hReg⟩ := provClob_untouched hw aStep.elfIns aStep.len st m' prov0 r _ (by intro h; cases h) hProv0Sub.2.2.2.2.2.1 hp hOk
-        rw [hReg]; exact hInv.base.constProv r v b (hProv0Sub.1 r v b hp0))
-      hNzM
+    intro other s0
+    dsimp only [s0, other]
+    exact hFin _ _ false none _ _ rfl rfl rfl rfl
+      (regProvOk_clob symTbl dataSpec _ _ _ hw _ _ st m' prov0 hP0.1 hP0.2.1 hOk) hNzM
       (by
-        dsimp only [s0, other]
         cases hJb : abs.jtblBound with
         | none => trivial
         | some p =>
@@ -12559,489 +12461,210 @@ private theorem stepAligned_other_preserves
           cases hW : x64WritesReg p.1 aStep.elfIns with
           | true => trivial
           | false =>
-            simp only [Bool.false_eq_true, ↓reduceIte]
+            simp only [Bool.false_eq_true, reduceIte]
             have hNoSp := hInv.noSpBpFacts.2.2; rw [hJb] at hNoSp
             simp only [Option.any_some, Bool.or_eq_false_iff, beq_eq_false_iff_ne] at hNoSp
             have hOkJ := hInv.base.jtblBoundOk; rw [hJb] at hOkJ
             rw [stepX64_untouched_reg hw aStep.elfIns aStep.len st m' p.1 hW hNoSp.1 hOk]; exact hOkJ)
-      (fun r bnd hp => by
-        rcases hp with hp | hp
-        · obtain ⟨hp0, hReg⟩ := provClob_untouched hw aStep.elfIns aStep.len st m' prov0 r _ (by intro h; cases h) hProv0Sub.2.2.2.2.2.1 hp hOk
-          rw [hReg]; exact hInv.base.heapDisjRwConst r bnd (hProv0Sub.2.1 r bnd (Or.inl hp0))
-        · obtain ⟨hp0, hReg⟩ := provClob_untouched hw aStep.elfIns aStep.len st m' prov0 r _ (by intro h; cases h) hProv0Sub.2.2.2.2.2.1 hp hOk
-          rw [hReg]; exact hInv.base.heapDisjRwConst r bnd (hProv0Sub.2.1 r bnd (Or.inr hp0)))
-      (fun r hp => by
-        obtain ⟨hp0, hReg⟩ := provClob_untouched hw aStep.elfIns aStep.len st m' prov0 r _ (by intro h; cases h) hProv0Sub.2.2.2.2.2.1 hp hOk
-        rw [hReg]; exact hInv.base.tcDisjRwConst r (hProv0Sub.2.2.1 r hp0))
-      hInv.base.bmi2Ok hJitM.1 hJitM.2 hRxM hRwCM
-      (fun r t hp => by
-        obtain ⟨hp0, hReg⟩ := provClob_untouched hw aStep.elfIns aStep.len st m' prov0 r _ (by intro h; cases h) hProv0Sub.2.2.2.2.2.1 hp hOk
-        rw [hReg]; exact hInv.jtblBaseOk r t (hProv0Sub.2.2.2.1 r t hp0))
-      (fun r t hp => by
-        obtain ⟨hp0, hReg⟩ := provClob_untouched hw aStep.elfIns aStep.len st m' prov0 r _ (by intro h; cases h) hProv0Sub.2.2.2.2.2.1 hp hOk
-        rw [hReg]; exact hInv.jtblEntryOk r t (hProv0Sub.2.2.2.2.1 r t hp0))
-      (fun h => by cases h) trivial trivial rfl
-      (fun r bnd hp => by
-        rcases hp with hp | hp
-        · obtain ⟨hp0, hReg⟩ := provClob_untouched hw aStep.elfIns aStep.len st m' prov0 r _ (by intro h; cases h) hProv0Sub.2.2.2.2.2.1 hp hOk
-          rw [hReg]; exact hInv.heapDisjExtra r bnd (hProv0Sub.2.1 r bnd (Or.inl hp0))
-        · obtain ⟨hp0, hReg⟩ := provClob_untouched hw aStep.elfIns aStep.len st m' prov0 r _ (by intro h; cases h) hProv0Sub.2.2.2.2.2.1 hp hOk
-          rw [hReg]; exact hInv.heapDisjExtra r bnd (hProv0Sub.2.1 r bnd (Or.inr hp0)))
-      hInv.chainBpsAbove
-      (fun r hp => by
-        obtain ⟨hp0, hReg⟩ := provClob_untouched hw aStep.elfIns aStep.len st m' prov0 r _ (by intro h; cases h) hProv0Sub.2.2.2.2.2.1 hp hOk
-        rw [hReg]; exact hInv.tcDisjExtra r (hProv0Sub.2.2.1 r hp0))
-      hTcSelfM hStkFrameM hGuardM hBmi2M
-      (fun _ => ⟨rfl, by intro hc; cases hc⟩)
-      ⟨by dsimp only [s0, other]; rw [provGet_filter_key prov0 (fun k => !x64WritesReg k aStep.elfIns) Reg64.rsp]; simp [hProv0Sub.2.2.2.2.2.1],
-       by dsimp only [s0, other]; rw [provGet_filter_key prov0 (fun k => !x64WritesReg k aStep.elfIns) Reg64.rbp]; simp [hProv0Sub.2.2.2.2.2.2],
-       by dsimp only [s0, other]
-          cases hJb : abs.jtblBound with
-          | none => rfl
-          | some p =>
-            dsimp only
-            cases hW : x64WritesReg p.1 aStep.elfIns with
-            | true => rfl
-            | false => simp only [Bool.false_eq_true, ↓reduceIte]; have h := hInv.noSpBpFacts.2.2; rw [hJb] at h; exact h⟩,
-      hChainEq⟩
+      (by
+        cases hJb : abs.jtblBound with
+        | none => rfl
+        | some p =>
+          dsimp only
+          cases hW : x64WritesReg p.1 aStep.elfIns with
+          | true => rfl
+          | false => simp only [Bool.false_eq_true, reduceIte]; have h := hInv.noSpBpFacts.2.2; rw [hJb] at h; exact h)
+      (fun h => by cases h) trivial (fun _ h => by cases h)
+      (by rw [provGet_filter_key prov0 (fun k => !x64WritesReg k aStep.elfIns) Reg64.rsp]; simp [hP0.2.1])
+      (by rw [provGet_filter_key prov0 (fun k => !x64WritesReg k aStep.elfIns) Reg64.rbp]; simp [hP0.2.2])
+  have hFinSet := fun (fsN : FrameState) (d : Reg64) (pvd : RegProv) jb nz (hSp : Not (d = Reg64.rsp))
+      (hBp : Not (d = Reg64.rbp)) hMo hDp hRr hMn hRegO hD hNz hJb hJbN =>
+    hFin fsN (provSet prov0 d pvd) false none jb nz hMo hDp hRr hMn
+      (regProvOk_provSet symTbl dataSpec _ _ _ prov0 st m' d pvd hP0.1 hRegO hD) hNz hJb hJbN
+      (fun h => by cases h) trivial (fun _ h => by cases h)
+      ((provGet_set_other _ _ _ _ (Ne.symm hSp)).trans hP0.2.1) ((provGet_set_other _ _ _ _ (Ne.symm hBp)).trans
+          hP0.2.2)
+  have hNeSpBp : forall d : Reg64, (x64WritesReg Reg64.rsp aStep.elfIns = (d == Reg64.rsp)) ->
+      (x64WritesReg Reg64.rbp aStep.elfIns = (d == Reg64.rbp)) -> Not (d = Reg64.rsp) /\ Not (d = Reg64.rbp) :=
+    fun d h1 h2 => And.intro (fun hc => by rw [h1, hc] at hNoSpBpWr; cases hNoSpBpWr.1)
+      (fun hc => by rw [h2, hc] at hNoSpBpWr; cases hNoSpBpWr.2)
   -- 3. Dispatch on the 12 explicit match arms of `other` (all other constructors use `hFinishDefault`)
   dsimp only
   cases hIns : aStep.elfIns with
-  | aluRR32 op d src =>
-    cases op with
-    | xor_ =>
+  | aluRR32 op d src | aluRR64 op d src =>
+    cases op
+    case xor_ =>
       dsimp only
-      have hNeSp : d ≠ Reg64.rsp := fun hc => by have h1 := hNoSpBpWr.1; rw [hIns, hc] at h1; cases h1
-      have hNeBp : d ≠ Reg64.rbp := fun hc => by have h2 := hNoSpBpWr.2; rw [hIns, hc] at h2; cases h2
-      rw [hIns] at hOk; dsimp only [stepX64] at hOk
-      have hRegO : ∀ q, q ≠ d → m'.regs q = st.regs q := by
+      have hNe := hNeSpBp d (by rw [hIns]; rfl) (by rw [hIns]; rfl)
+      rw [hIns] at hOk hNzM; dsimp only [stepX64] at hOk
+      have hRegO : forall q, Not (q = d) -> m'.regs q = st.regs q := by
         intro q hq
         by_cases hEq : d == src
-        · simp only [hEq, ↓reduceIte] at hOk; cases hOk; simp only [X64State.setReg, beq_false_of_ne hq, Bool.false_eq_true, ↓reduceIte]
-        · simp only [hEq, Bool.false_eq_true, ↓reduceIte] at hOk
-          split at hOk
-          · cases hOk
-          · cases hOk; simp only [X64State.setReg, beq_false_of_ne hq, Bool.false_eq_true, ↓reduceIte]
+        . simp only [hEq, reduceIte] at hOk; cases hOk
+          simp only [X64State.setReg, beq_false_of_ne hq, Bool.false_eq_true, reduceIte]
+        . simp only [hEq, Bool.false_eq_true, reduceIte] at hOk
+          split at hOk; . cases hOk
+          cases hOk; simp only [X64State.setReg, beq_false_of_ne hq, Bool.false_eq_true, reduceIte]
       have hJbC := jtblBound_clear_d_ok abs.jtblBound d st m' hInv.base.jtblBoundOk hInv.noSpBpFacts.2.2 hRegO
       by_cases hEq : d = src
-      · subst hEq; simp only [beq_self_eq_true, ↓reduceIte] at hOk ⊢; cases hOk
-        have hRes := hFinishSingle d (.const64 0#64 true) (updateRootRegSafe fs1.rootRegSafe d true) _
-          hNeSp hNeBp hRegO
-          (fun v b h => by cases h; simp [X64State.setReg])
-          (fun _ h => by rcases h with h | h <;> cases h)
-          (fun h => by cases h) (fun _ h => by cases h) (fun _ h => by cases h) hJbC.1 hJbC.2
-        rw [hIns] at hRes; exact hRes
-      · have hEqF : (d == src) = false := beq_false_of_ne hEq
-        simp only [hEqF, Bool.false_eq_true, ↓reduceIte]
-        have hRes := hFinishSingle d .unknown (updateRootRegSafe fs1.rootRegSafe d false) _
-          hNeSp hNeBp hRegO
-          (fun _ _ h => by cases h) (fun _ h => by rcases h with h | h <;> cases h)
-          (fun h => by cases h) (fun _ h => by cases h) (fun _ h => by cases h) hJbC.1 hJbC.2
-        rw [hIns] at hRes; exact hRes
-    | _ => rw [hIns] at hFinishDefault; exact hFinishDefault
-  | aluRR64 op d src =>
-    cases op with
-    | xor_ =>
+      . subst hEq; simp only [beq_self_eq_true, reduceIte] at hOk |-; cases hOk
+        exact hFinSet _ d (.const64 0#64 true) _ _ hNe.1 hNe.2 rfl rfl rfl rfl hRegO (setReg_regs_self _ _ _) hNzM
+          hJbC.1 hJbC.2
+      . simp only [beq_false_of_ne hEq, Bool.false_eq_true, reduceIte]
+        exact hFinSet _ d _ _ _ hNe.1 hNe.2 rfl rfl rfl rfl hRegO trivial hNzM hJbC.1 hJbC.2
+    try (case test =>
       dsimp only
-      have hNeSp : d ≠ Reg64.rsp := fun hc => by have h1 := hNoSpBpWr.1; rw [hIns, hc] at h1; cases h1
-      have hNeBp : d ≠ Reg64.rbp := fun hc => by have h2 := hNoSpBpWr.2; rw [hIns, hc] at h2; cases h2
-      rw [hIns] at hOk; dsimp only [stepX64] at hOk
-      have hRegO : ∀ q, q ≠ d → m'.regs q = st.regs q := by
-        intro q hq
-        by_cases hEq : d == src
-        · simp only [hEq, ↓reduceIte] at hOk; cases hOk; simp only [X64State.setReg, beq_false_of_ne hq, Bool.false_eq_true, ↓reduceIte]
-        · simp only [hEq, Bool.false_eq_true, ↓reduceIte] at hOk
-          split at hOk
-          · cases hOk
-          · cases hOk; simp only [X64State.setReg, beq_false_of_ne hq, Bool.false_eq_true, ↓reduceIte]
-      have hJbC := jtblBound_clear_d_ok abs.jtblBound d st m' hInv.base.jtblBoundOk hInv.noSpBpFacts.2.2 hRegO
-      by_cases hEq : d = src
-      · subst hEq; simp only [beq_self_eq_true, ↓reduceIte] at hOk ⊢; cases hOk
-        have hRes := hFinishSingle d (.const64 0#64 true) (updateRootRegSafe fs1.rootRegSafe d true) _
-          hNeSp hNeBp hRegO
-          (fun v b h => by cases h; simp [X64State.setReg])
-          (fun _ h => by rcases h with h | h <;> cases h)
-          (fun h => by cases h) (fun _ h => by cases h) (fun _ h => by cases h) hJbC.1 hJbC.2
-        rw [hIns] at hRes; exact hRes
-      · have hEqF : (d == src) = false := beq_false_of_ne hEq
-        simp only [hEqF, Bool.false_eq_true, ↓reduceIte]
-        have hRes := hFinishSingle d .unknown (updateRootRegSafe fs1.rootRegSafe d false) _
-          hNeSp hNeBp hRegO
-          (fun _ _ h => by cases h) (fun _ h => by rcases h with h | h <;> cases h)
-          (fun h => by cases h) (fun _ h => by cases h) (fun _ h => by cases h) hJbC.1 hJbC.2
-        rw [hIns] at hRes; exact hRes
-    | test =>
-      dsimp only
-      rw [hIns] at hOk; dsimp only [stepX64] at hOk
-      split at hOk; · cases hOk
+      rw [hIns] at hOk hNzM; dsimp only [stepX64] at hOk
+      split at hOk; . cases hOk
       cases hOk
       have hNotFused : (aStep.kind == .fusedRipCmp || aStep.kind == .fusedStkGuard) = false :=
-        alignedStepValid_not_fusedCmp aStep hValid (fun _ _ => by rw [hIns]; exact ⟨(by intro h; cases h), (by intro h; cases h), (by intro h; cases h)⟩)
+        alignedStepValid_not_fusedCmp aStep hValid (fun _ _ => by
+          rw [hIns]; exact And.intro (by intro h; cases h) (And.intro (by intro h; cases h) (by intro h; cases h)))
       have hR11Eq : r11P' = abs.r11Poison := by rw [hR11Def, hNotFused, hIns]; rfl
-      let sTest : BlockExecState := { abs with
-        fs := { fs1 with rootRegSafe := fs1.rootRegSafe
-                       , calleeIntact := (let c0 := if x64WritesReg Reg64.rbx (.aluRR64 .test d src) then updateCalleeIntact fs1.calleeIntact Reg64.rbx false else fs1.calleeIntact
-                                          let c1 := if x64WritesReg Reg64.r12 (.aluRR64 .test d src) then updateCalleeIntact c0 Reg64.r12 false else c0
-                                          let c2 := if x64WritesReg Reg64.r13 (.aluRR64 .test d src) then updateCalleeIntact c1 Reg64.r13 false else c1
-                                          let c3 := if x64WritesReg Reg64.r14 (.aluRR64 .test d src) then updateCalleeIntact c2 Reg64.r14 false else c2
-                                          if x64WritesReg Reg64.r15 (.aluRR64 .test d src) then updateCalleeIntact c3 Reg64.r15 false else c3)
-                       , hpHlValid := (let h0 := if x64WritesReg Reg64.r12 (.aluRR64 .test d src) then updateHpHlValid fs1.hpHlValid Reg64.r12 false else fs1.hpHlValid
-                                       if x64WritesReg Reg64.r13 (.aluRR64 .test d src) then updateHpHlValid h0 Reg64.r13 false else h0) }
-        stackInit := stack1, extraSafe := extra1, savedCalleeRegs := saved1
-        flagDef := flagDef', prov := prov0, pendingTzcnt := nextTz
-        pendingBmi2Cmp := false, pendingJtblCmp := none
-        pendingZeroCmp := if d == src then some d else none
-        afterNoReturnCall := false, jtblBound := abs.jtblBound
-        nonzeroRegs := abs.nonzeroRegs.filter (fun r => !x64WritesReg r (.aluRR64 .test d src)) }
-      refine ⟨inductiveFrameInv_r11Filter img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps sTest _ r11P' nextTz flagDef'
-        hRegsM hFlagsM
-        (fun r v b hp => hInv.base.constProv r v b (hProv0Sub.1 r v b hp))
-        (by rw [hIns] at hNzM; exact hNzM) hInv.base.jtblBoundOk
-        (fun r bnd hp => hInv.base.heapDisjRwConst r bnd (hProv0Sub.2.1 r bnd hp))
-        (fun r hp => hInv.base.tcDisjRwConst r (hProv0Sub.2.2.1 r hp))
-        hInv.base.bmi2Ok hJitM.1 hJitM.2 hRxM hRwCM
-        (fun r t hp => hInv.jtblBaseOk r t (hProv0Sub.2.2.2.1 r t hp))
-        (fun r t hp => hInv.jtblEntryOk r t (hProv0Sub.2.2.2.2.1 r t hp))
-        (fun h => by cases h) trivial
+      exact hFin _ prov0 false (if d == src then some d else none) abs.jtblBound _ rfl rfl rfl rfl hP0.1 hNzM
+        hInv.base.jtblBoundOk hInv.noSpBpFacts.2.2 (fun h => by cases h)
         (by
-          dsimp only [sTest]
           cases hEq : (d == src) with
           | false => trivial
           | true =>
             have hDs : d = src := beq_iff_eq.mp hEq; subst hDs
-            simp only [↓reduceIte, Val64.bitAnd, X64Flags.logicFlags64, BitVec.and_self])
-        rfl
-        (fun r bnd hp => hInv.heapDisjExtra r bnd (hProv0Sub.2.1 r bnd hp))
-        hInv.chainBpsAbove
-        (fun r hp => hInv.tcDisjExtra r (hProv0Sub.2.2.1 r hp))
-        hTcSelfM hStkFrameM hGuardM hBmi2M
+            simp only [reduceIte, Val64.bitAnd, X64Flags.logicFlags64, BitVec.and_self])
         (fun hP => by
-          dsimp only [sTest]; refine ⟨rfl, ?_⟩
           cases hEq : (d == src) with
-          | false => simp only [Bool.false_eq_true, ↓reduceIte]; intro hc; cases hc
+          | false => simp only [Bool.false_eq_true, reduceIte]; intro hc; cases hc
           | true =>
-            simp only [↓reduceIte]; intro hD11; injection hD11 with hDr
+            simp only [reduceIte]; intro hD11; injection hD11 with hDr
             rw [hR11Eq] at hP
             have hNoRd := hR11Rd hP
             rw [hIns, hDr] at hNoRd; cases hNoRd)
-        ⟨hProv0Sub.2.2.2.2.2.1, hProv0Sub.2.2.2.2.2.2, hInv.noSpBpFacts.2.2⟩,
-        hChainEq⟩
-    | _ => rw [hIns] at hFinishDefault; exact hFinishDefault
-  | movImm64 d imm64 =>
+        hP0.2.1 hP0.2.2)
+    all_goals (rw [hIns] at hFinishDefault; exact hFinishDefault)
+  | movImm64 d imm | movImm32Z d imm | movImmSext32 d imm =>
     dsimp only
-    have hNeSp : d ≠ Reg64.rsp := fun hc => by have h1 := hNoSpBpWr.1; rw [hIns, hc] at h1; cases h1
-    have hNeBp : d ≠ Reg64.rbp := fun hc => by have h2 := hNoSpBpWr.2; rw [hIns, hc] at h2; cases h2
-    rw [hIns] at hOk; dsimp only [stepX64] at hOk; cases hOk
-    have hRegO : ∀ q, q ≠ d → ((st.setReg d (Val64.defined imm64)).regs q) = st.regs q :=
-      fun q hq => by simp only [X64State.setReg, beq_false_of_ne hq, Bool.false_eq_true, ↓reduceIte]
-    have hJbC := jtblBound_clear_d_ok abs.jtblBound d st _ hInv.base.jtblBoundOk hInv.noSpBpFacts.2.2 hRegO
-    have hRes := hFinishSingle d (.const64 imm64 (isValSafeConst64 imm64))
-      (updateRootRegSafe fs1.rootRegSafe d (isValSafeConst64 imm64)) _ hNeSp hNeBp hRegO
-      (fun v b h => by cases h; simp [X64State.setReg])
-      (fun _ h => by rcases h with h | h <;> cases h)
-      (fun h => by cases h) (fun _ h => by cases h) (fun _ h => by cases h) hJbC.1 hJbC.2
-    rw [hIns] at hRes; exact hRes
-  | movImm32Z d imm32 =>
-    dsimp only
-    have hNeSp : d ≠ Reg64.rsp := fun hc => by have h1 := hNoSpBpWr.1; rw [hIns, hc] at h1; cases h1
-    have hNeBp : d ≠ Reg64.rbp := fun hc => by have h2 := hNoSpBpWr.2; rw [hIns, hc] at h2; cases h2
-    rw [hIns] at hOk; dsimp only [stepX64] at hOk; cases hOk
-    have hRegO : ∀ q, q ≠ d → ((st.setReg d (Val64.defined (BitVec.zeroExtend 64 imm32))).regs q) = st.regs q :=
-      fun q hq => by simp only [X64State.setReg, beq_false_of_ne hq, Bool.false_eq_true, ↓reduceIte]
-    have hJbC := jtblBound_clear_d_ok abs.jtblBound d st _ hInv.base.jtblBoundOk hInv.noSpBpFacts.2.2 hRegO
-    have hRes := hFinishSingle d (.const64 (BitVec.zeroExtend 64 imm32) (isValSafeConst64 (BitVec.zeroExtend 64 imm32)))
-      (updateRootRegSafe fs1.rootRegSafe d (isValSafeConst64 (BitVec.zeroExtend 64 imm32))) _ hNeSp hNeBp hRegO
-      (fun v b h => by cases h; simp [X64State.setReg])
-      (fun _ h => by rcases h with h | h <;> cases h)
-      (fun h => by cases h) (fun _ h => by cases h) (fun _ h => by cases h) hJbC.1 hJbC.2
-    rw [hIns] at hRes; exact hRes
-  | movImmSext32 d imm32 =>
-    dsimp only
-    have hNeSp : d ≠ Reg64.rsp := fun hc => by have h1 := hNoSpBpWr.1; rw [hIns, hc] at h1; cases h1
-    have hNeBp : d ≠ Reg64.rbp := fun hc => by have h2 := hNoSpBpWr.2; rw [hIns, hc] at h2; cases h2
-    rw [hIns] at hOk; dsimp only [stepX64] at hOk; cases hOk
-    have hRegO : ∀ q, q ≠ d → ((st.setReg d (Val64.defined (BitVec.signExtend 64 imm32))).regs q) = st.regs q :=
-      fun q hq => by simp only [X64State.setReg, beq_false_of_ne hq, Bool.false_eq_true, ↓reduceIte]
-    have hJbC := jtblBound_clear_d_ok abs.jtblBound d st _ hInv.base.jtblBoundOk hInv.noSpBpFacts.2.2 hRegO
-    have hRes := hFinishSingle d (.const64 (BitVec.signExtend 64 imm32) (isValSafeConst64 (BitVec.signExtend 64 imm32)))
-      (updateRootRegSafe fs1.rootRegSafe d (isValSafeConst64 (BitVec.signExtend 64 imm32))) _ hNeSp hNeBp hRegO
-      (fun v b h => by cases h; simp [X64State.setReg])
-      (fun _ h => by rcases h with h | h <;> cases h)
-      (fun h => by cases h) (fun _ h => by cases h) (fun _ h => by cases h) hJbC.1 hJbC.2
-    rw [hIns] at hRes; exact hRes
+    have hNe := hNeSpBp d (by rw [hIns]; rfl) (by rw [hIns]; rfl)
+    rw [hIns] at hOk hNzM; dsimp only [stepX64] at hOk; cases hOk
+    have hJbC := fun v => jtblBound_clear_d_ok abs.jtblBound d st (st.setReg d v) hInv.base.jtblBoundOk
+      hInv.noSpBpFacts.2.2 (setReg_regs_other st d v)
+    refine hFinSet _ d _ _ _ hNe.1 hNe.2 rfl rfl rfl rfl (setReg_regs_other st d _) (setReg_regs_self _ _ _) hNzM ?_
+      (hJbC (st.regs d)).2
+    exact (hJbC _).1
   | gsLoad64 d off =>
     by_cases hOff0 : off = 0#32
-    · subst hOff0
-      have hNeSp : d ≠ Reg64.rsp := fun hc => by have h1 := hNoSpBpWr.1; rw [hIns, hc] at h1; cases h1
-      have hNeBp : d ≠ Reg64.rbp := fun hc => by have h2 := hNoSpBpWr.2; rw [hIns, hc] at h2; cases h2
-      rw [hIns] at hOk; dsimp only [stepX64] at hOk
+    . subst hOff0
+      have hNe := hNeSpBp d (by rw [hIns]; rfl) (by rw [hIns]; rfl)
+      rw [hIns] at hOk hNzM; dsimp only [stepX64] at hOk
       cases hRd : st.mem.readTc64 0#32 with
       | error _ => rw [hRd] at hOk; cases hOk
       | ok tcVA =>
         rw [hRd] at hOk; cases hOk
-        have hRegO : ∀ q, q ≠ d → ((st.setReg d (Val64.defined tcVA)).regs q) = st.regs q :=
-          fun q hq => by simp only [X64State.setReg, beq_false_of_ne hq, Bool.false_eq_true, ↓reduceIte]
+        have hRegO : forall q, Not (q = d) -> ((st.setReg d (Val64.defined tcVA)).regs q) = st.regs q :=
+          fun q hq => by simp only [X64State.setReg, beq_false_of_ne hq, Bool.false_eq_true, reduceIte]
         have hJbC := jtblBound_clear_d_ok abs.jtblBound d st _ hInv.base.jtblBoundOk hInv.noSpBpFacts.2.2 hRegO
-        have hRes := hFinishSingle d .tcBase (updateRootRegSafe fs1.rootRegSafe d false) _ hNeSp hNeBp hRegO
-          (fun _ _ h => by cases h) (fun _ h => by rcases h with h | h <;> cases h)
-          (fun _ off' hoff' => by simp only [X64State.setReg, beq_self_eq_true, ↓reduceIte]; exact hInv.tcSelfPtrOk tcVA hRd off' hoff')
-          (fun _ h => by cases h) (fun _ h => by cases h) hJbC.1 hJbC.2
-        rw [hIns] at hRes; exact hRes
-    · rcases off with ⟨⟨fv, hfv⟩⟩
-      cases fv with
-      | zero => exact False.elim (hOff0 (BitVec.eq_of_toNat_eq rfl))
-      | succ k =>
-        rw [hIns] at hFinishDefault; exact hFinishDefault
+        exact hFinSet _ d .tcBase _ _ hNe.1 hNe.2 rfl rfl rfl rfl hRegO
+          (fun off' hoff' => by
+            simp only [X64State.setReg, beq_self_eq_true, reduceIte]; exact hInv.tcSelfPtrOk tcVA hRd off' hoff')
+          hNzM hJbC.1 hJbC.2
+    . cases off with
+      | ofFin f =>
+        cases f with
+        | mk fv hfv =>
+          cases fv with
+          | zero => exact False.elim (hOff0 (BitVec.eq_of_toNat_eq rfl))
+          | succ k => rw [hIns] at hFinishDefault; exact hFinishDefault
   | leaRM64 d a =>
     dsimp only
-    have hNeSp : d ≠ Reg64.rsp := fun hc => by have h1 := hNoSpBpWr.1; rw [hIns, hc] at h1; cases h1
-    have hNeBp : d ≠ Reg64.rbp := fun hc => by have h2 := hNoSpBpWr.2; rw [hIns, hc] at h2; cases h2
-    rw [hIns] at hOk; dsimp only [stepX64] at hOk
+    have hNe := hNeSpBp d (by rw [hIns]; rfl) (by rw [hIns]; rfl)
+    rw [hIns] at hOk hNzM; dsimp only [stepX64] at hOk
     cases hEv : evalBaseDisp st a with
     | none => rw [hEv] at hOk; cases hOk
     | some p =>
-      rw [hEv] at hOk; rcases p with ⟨ea, stk⟩; cases hOk
-      have hRegO : ∀ q, q ≠ d → ((st.setReg d (Val64.defined ea)).regs q) = st.regs q :=
-        fun q hq => by simp only [X64State.setReg, beq_false_of_ne hq, Bool.false_eq_true, ↓reduceIte]
+      rw [hEv] at hOk; cases hOk
+      have hRegO : forall q, Not (q = d) -> ((st.setReg d (Val64.defined p.1)).regs q) = st.regs q :=
+        fun q hq => by simp only [X64State.setReg, beq_false_of_ne hq, Bool.false_eq_true, reduceIte]
       have hJbC := jtblBound_clear_d_ok abs.jtblBound d st _ hInv.base.jtblBoundOk hInv.noSpBpFacts.2.2 hRegO
-      let isTag : Bool :=
-        decide (1 ≤ BitVec.toInt a.disp) && decide (BitVec.toInt a.disp ≤ 6) &&
-        (match provGet prov0 a.base with | .rawHeapPtrInit _ => true | _ => false)
-      have hRes := hFinishSingle d (if isTag then .valSafe else .unknown) (updateRootRegSafe fs1.rootRegSafe d isTag) _ hNeSp hNeBp hRegO
-        (fun _ _ h => by rcases Bool.eq_false_or_eq_true isTag with hT | hT <;> rw [hT] at h <;> cases h)
-        (fun _ h => by rcases h with h | h <;> (rcases Bool.eq_false_or_eq_true isTag with hT | hT <;> rw [hT] at h <;> cases h))
-        (fun h => by rcases Bool.eq_false_or_eq_true isTag with hT | hT <;> rw [hT] at h <;> cases h)
-        (fun _ h => by rcases Bool.eq_false_or_eq_true isTag with hT | hT <;> rw [hT] at h <;> cases h)
-        (fun _ h => by rcases Bool.eq_false_or_eq_true isTag with hT | hT <;> rw [hT] at h <;> cases h) hJbC.1 hJbC.2
-      rw [hIns] at hRes; exact hRes
+      exact hFinSet _ d _ _ _ hNe.1 hNe.2 rfl rfl rfl rfl hRegO (regProvOk_ite_valSafe _ _ _ _ _ _ _) hNzM
+        hJbC.1 hJbC.2
   | leaRip d disp =>
     dsimp only
-    have hNeSp : d ≠ Reg64.rsp := fun hc => by have h1 := hNoSpBpWr.1; rw [hIns, hc] at h1; cases h1
-    have hNeBp : d ≠ Reg64.rbp := fun hc => by have h2 := hNoSpBpWr.2; rw [hIns, hc] at h2; cases h2
-    rw [hIns] at hOk; dsimp only [stepX64] at hOk; cases hOk
-    have hRegO : ∀ q, q ≠ d → ((st.setReg d (Val64.defined (st.rip + BitVec.ofNat 64 aStep.len + BitVec.signExtend 64 disp))).regs q) = st.regs q :=
-      fun q hq => by simp only [X64State.setReg, beq_false_of_ne hq, Bool.false_eq_true, ↓reduceIte]
+    have hNe := hNeSpBp d (by rw [hIns]; rfl) (by rw [hIns]; rfl)
+    rw [hIns] at hOk hNzM; dsimp only [stepX64] at hOk; cases hOk
+    have hRegO : forall q, Not (q = d) ->
+        ((st.setReg d (Val64.defined (st.rip + BitVec.ofNat 64 aStep.len + BitVec.signExtend 64 disp))).regs q) =
+          st.regs q :=
+      fun q hq => by simp only [X64State.setReg, beq_false_of_ne hq, Bool.false_eq_true, reduceIte]
     have hJbC := jtblBound_clear_d_ok abs.jtblBound d st _ hInv.base.jtblBoundOk hInv.noSpBpFacts.2.2 hRegO
-    let va := aStep.pc + BitVec.ofNat 64 aStep.len + BitVec.signExtend 64 disp
-    let isTag : Bool := aStep.kind == AlignKind.fusedLeaTag
-    let isJt : Bool := (symTbl.buildIndex.findJumpTableByVA va).isSome
-    have hRes := hFinishSingle d
-      (if isTag then .valSafe else if isJt then .jtblBase va else .unknown)
-      (updateRootRegSafe fs1.rootRegSafe d isTag) _ hNeSp hNeBp hRegO
-      (fun _ _ h => by rcases Bool.eq_false_or_eq_true isTag with hT | hT <;> rcases Bool.eq_false_or_eq_true isJt with hJ | hJ <;> rw [hT, hJ] at h <;> cases h)
-      (fun _ h => by rcases h with h | h <;> (rcases Bool.eq_false_or_eq_true isTag with hT | hT <;> rcases Bool.eq_false_or_eq_true isJt with hJ | hJ <;> rw [hT, hJ] at h <;> cases h))
-      (fun h => by rcases Bool.eq_false_or_eq_true isTag with hT | hT <;> rcases Bool.eq_false_or_eq_true isJt with hJ | hJ <;> rw [hT, hJ] at h <;> cases h)
-      (fun t h => by
-        cases hT : isTag with
-        | true => simp only [hT, ↓reduceIte] at h; cases h
-        | false =>
-          simp only [hT, Bool.false_eq_true, ↓reduceIte] at h
-          cases hJ : isJt with
-          | false => simp only [hJ, Bool.false_eq_true, ↓reduceIte] at h; cases h
-          | true =>
-            simp only [hJ, ↓reduceIte] at h; cases h
-            simp only [X64State.setReg, beq_self_eq_true, ↓reduceIte, hRip, va]; rfl)
-      (fun _ h => by rcases Bool.eq_false_or_eq_true isTag with hT | hT <;> rcases Bool.eq_false_or_eq_true isJt with hJ | hJ <;> rw [hT, hJ] at h <;> cases h) hJbC.1 hJbC.2
-    rw [hIns] at hRes; exact hRes
-  | cmpRipRM r disp =>
+    refine hFinSet _ d _ _ _ hNe.1 hNe.2 rfl rfl rfl rfl hRegO ?_ hNzM hJbC.1 hJbC.2
+    split; . trivial
+    split; . show ((st.setReg d _).regs d).val = _; rw [setReg_regs_self, hRip]; rfl
+    trivial
+  | cmpRipRM r disp | cmpRipMR disp r =>
     dsimp only
-    rw [hIns] at hOk; dsimp only [stepX64] at hOk
-    split at hOk; · cases hOk
+    rw [hIns] at hOk hNzM; dsimp only [stepX64] at hOk
+    split at hOk; . cases hOk
     cases hRd : st.mem.readU64 false (st.rip + BitVec.ofNat 64 aStep.len + BitVec.signExtend 64 disp) with
     | error _ => rw [hRd] at hOk; cases hOk
     | ok w =>
       rw [hRd] at hOk; cases hOk
-      let va := aStep.pc + BitVec.ofNat 64 aStep.len + BitVec.signExtend 64 disp
-      let isZeroReg := match provGet prov0 r with | .const64 0#64 _ => true | _ => false
-      let sCmp : BlockExecState := { abs with
-        fs := { fs1 with rootRegSafe := fs1.rootRegSafe
-                       , calleeIntact := (let c0 := if x64WritesReg Reg64.rbx (.cmpRipRM r disp) then updateCalleeIntact fs1.calleeIntact Reg64.rbx false else fs1.calleeIntact
-                                          let c1 := if x64WritesReg Reg64.r12 (.cmpRipRM r disp) then updateCalleeIntact c0 Reg64.r12 false else c0
-                                          let c2 := if x64WritesReg Reg64.r13 (.cmpRipRM r disp) then updateCalleeIntact c1 Reg64.r13 false else c1
-                                          let c3 := if x64WritesReg Reg64.r14 (.cmpRipRM r disp) then updateCalleeIntact c2 Reg64.r14 false else c2
-                                          if x64WritesReg Reg64.r15 (.cmpRipRM r disp) then updateCalleeIntact c3 Reg64.r15 false else c3)
-                       , hpHlValid := (let h0 := if x64WritesReg Reg64.r12 (.cmpRipRM r disp) then updateHpHlValid fs1.hpHlValid Reg64.r12 false else fs1.hpHlValid
-                                       if x64WritesReg Reg64.r13 (.cmpRipRM r disp) then updateHpHlValid h0 Reg64.r13 false else h0) }
-        stackInit := stack1, extraSafe := extra1, savedCalleeRegs := saved1
-        flagDef := flagDef', prov := prov0, pendingTzcnt := nextTz
-        pendingBmi2Cmp := va == symTbl.bmi2FlagVA && isZeroReg
-        pendingJtblCmp := none, pendingZeroCmp := none
-        afterNoReturnCall := false, jtblBound := abs.jtblBound
-        nonzeroRegs := abs.nonzeroRegs.filter (fun q => !x64WritesReg q (.cmpRipRM r disp)) }
-      refine ⟨inductiveFrameInv_r11Filter img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps sCmp _ r11P' nextTz flagDef'
-        hRegsM hFlagsM
-        (fun q v b hp => hInv.base.constProv q v b (hProv0Sub.1 q v b hp))
-        (by rw [hIns] at hNzM; exact hNzM) hInv.base.jtblBoundOk
-        (fun q bnd hp => hInv.base.heapDisjRwConst q bnd (hProv0Sub.2.1 q bnd hp))
-        (fun q hp => hInv.base.tcDisjRwConst q (hProv0Sub.2.2.1 q hp))
-        hInv.base.bmi2Ok hJitM.1 hJitM.2 hRxM hRwCM
-        (fun q t hp => hInv.jtblBaseOk q t (hProv0Sub.2.2.2.1 q t hp))
-        (fun q t hp => hInv.jtblEntryOk q t (hProv0Sub.2.2.2.2.1 q t hp))
-        (fun hB => by
-          dsimp only [sCmp, va, isZeroReg] at hB
+      refine hFin _ prov0 _ none abs.jtblBound _ rfl rfl rfl rfl hP0.1 hNzM hInv.base.jtblBoundOk
+        hInv.noSpBpFacts.2.2 ?_ trivial (fun _ h => by cases h) hP0.2.1 hP0.2.2
+      exact (fun hB => by
           simp only [Bool.and_eq_true, beq_iff_eq] at hB
-          obtain ⟨hVa, hZr⟩ := hB
-          rw [hRip, hVa, hInv.bmi2FlagWord] at hRd; injection hRd with hWeq; subst hWeq
+          have hZr := hB.2
+          rw [hRip, hB.1, hInv.bmi2FlagWord] at hRd; injection hRd with hWeq; subst hWeq
           cases hPr : provGet prov0 r with
           | const64 v b =>
             rw [hPr] at hZr
             by_cases hV0 : v = 0#64
-            · subst hV0
-              have hR0 := hInv.base.constProv r 0#64 b (hProv0Sub.1 r 0#64 b hPr)
+            . subst hV0
+              have hR0 : st.regs r = Val64.defined 0#64 := by have h := hP0.1 r; rw [hPr] at h; exact h
               dsimp only; rw [hR0, subFlags64_zf, bv_sub_eq_zero_iff]
               cases hw.hasBmi2 <;> rfl
-            · exfalso; rcases v with ⟨⟨vv, hvv⟩⟩
-              cases vv with
-              | zero => exact hV0 (BitVec.eq_of_toNat_eq rfl)
-              | succ _ => cases hZr
+            . exfalso; split at hZr
+              . rename_i heq; injection heq with h1; exact hV0 h1
+              . cases hZr
           | _ => rw [hPr] at hZr; cases hZr)
-        trivial trivial rfl
-        (fun q bnd hp => hInv.heapDisjExtra q bnd (hProv0Sub.2.1 q bnd hp))
-        hInv.chainBpsAbove
-        (fun q hp => hInv.tcDisjExtra q (hProv0Sub.2.2.1 q hp))
-        hTcSelfM hStkFrameM hGuardM hBmi2M
-        (fun _ => ⟨rfl, by intro hc; cases hc⟩)
-        ⟨hProv0Sub.2.2.2.2.2.1, hProv0Sub.2.2.2.2.2.2, hInv.noSpBpFacts.2.2⟩,
-        hChainEq⟩
-  | cmpRipMR disp r =>
-    dsimp only
-    rw [hIns] at hOk; dsimp only [stepX64] at hOk
-    split at hOk; · cases hOk
-    cases hRd : st.mem.readU64 false (st.rip + BitVec.ofNat 64 aStep.len + BitVec.signExtend 64 disp) with
-    | error _ => rw [hRd] at hOk; cases hOk
-    | ok w =>
-      rw [hRd] at hOk; cases hOk
-      let va := aStep.pc + BitVec.ofNat 64 aStep.len + BitVec.signExtend 64 disp
-      let isZeroReg := match provGet prov0 r with | .const64 0#64 _ => true | _ => false
-      let sCmp : BlockExecState := { abs with
-        fs := { fs1 with rootRegSafe := fs1.rootRegSafe
-                       , calleeIntact := (let c0 := if x64WritesReg Reg64.rbx (.cmpRipMR disp r) then updateCalleeIntact fs1.calleeIntact Reg64.rbx false else fs1.calleeIntact
-                                          let c1 := if x64WritesReg Reg64.r12 (.cmpRipMR disp r) then updateCalleeIntact c0 Reg64.r12 false else c0
-                                          let c2 := if x64WritesReg Reg64.r13 (.cmpRipMR disp r) then updateCalleeIntact c1 Reg64.r13 false else c1
-                                          let c3 := if x64WritesReg Reg64.r14 (.cmpRipMR disp r) then updateCalleeIntact c2 Reg64.r14 false else c2
-                                          if x64WritesReg Reg64.r15 (.cmpRipMR disp r) then updateCalleeIntact c3 Reg64.r15 false else c3)
-                       , hpHlValid := (let h0 := if x64WritesReg Reg64.r12 (.cmpRipMR disp r) then updateHpHlValid fs1.hpHlValid Reg64.r12 false else fs1.hpHlValid
-                                       if x64WritesReg Reg64.r13 (.cmpRipMR disp r) then updateHpHlValid h0 Reg64.r13 false else h0) }
-        stackInit := stack1, extraSafe := extra1, savedCalleeRegs := saved1
-        flagDef := flagDef', prov := prov0, pendingTzcnt := nextTz
-        pendingBmi2Cmp := va == symTbl.bmi2FlagVA && isZeroReg
-        pendingJtblCmp := none, pendingZeroCmp := none
-        afterNoReturnCall := false, jtblBound := abs.jtblBound
-        nonzeroRegs := abs.nonzeroRegs.filter (fun q => !x64WritesReg q (.cmpRipMR disp r)) }
-      refine ⟨inductiveFrameInv_r11Filter img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps sCmp _ r11P' nextTz flagDef'
-        hRegsM hFlagsM
-        (fun q v b hp => hInv.base.constProv q v b (hProv0Sub.1 q v b hp))
-        (by rw [hIns] at hNzM; exact hNzM) hInv.base.jtblBoundOk
-        (fun q bnd hp => hInv.base.heapDisjRwConst q bnd (hProv0Sub.2.1 q bnd hp))
-        (fun q hp => hInv.base.tcDisjRwConst q (hProv0Sub.2.2.1 q hp))
-        hInv.base.bmi2Ok hJitM.1 hJitM.2 hRxM hRwCM
-        (fun q t hp => hInv.jtblBaseOk q t (hProv0Sub.2.2.2.1 q t hp))
-        (fun q t hp => hInv.jtblEntryOk q t (hProv0Sub.2.2.2.2.1 q t hp))
-        (fun hB => by
-          dsimp only [sCmp, va, isZeroReg] at hB
-          simp only [Bool.and_eq_true, beq_iff_eq] at hB
-          obtain ⟨hVa, hZr⟩ := hB
-          rw [hRip, hVa, hInv.bmi2FlagWord] at hRd; injection hRd with hWeq; subst hWeq
-          cases hPr : provGet prov0 r with
-          | const64 v b =>
-            rw [hPr] at hZr
-            by_cases hV0 : v = 0#64
-            · subst hV0
-              have hR0 := hInv.base.constProv r 0#64 b (hProv0Sub.1 r 0#64 b hPr)
-              dsimp only; rw [hR0, subFlags64_zf, bv_sub_eq_zero_iff]
-              cases hw.hasBmi2 <;> rfl
-            · exfalso; rcases v with ⟨⟨vv, hvv⟩⟩
-              cases vv with
-              | zero => exact hV0 (BitVec.eq_of_toNat_eq rfl)
-              | succ _ => cases hZr
-          | _ => rw [hPr] at hZr; cases hZr)
-        trivial trivial rfl
-        (fun q bnd hp => hInv.heapDisjExtra q bnd (hProv0Sub.2.1 q bnd hp))
-        hInv.chainBpsAbove
-        (fun q hp => hInv.tcDisjExtra q (hProv0Sub.2.2.1 q hp))
-        hTcSelfM hStkFrameM hGuardM hBmi2M
-        (fun _ => ⟨rfl, by intro hc; cases hc⟩)
-        ⟨hProv0Sub.2.2.2.2.2.1, hProv0Sub.2.2.2.2.2.2, hInv.noSpBpFacts.2.2⟩,
-        hChainEq⟩
   | andRI32_i8 d mask8 =>
     dsimp only
-    have hNeSp : d ≠ Reg64.rsp := fun hc => by have h1 := hNoSpBpWr.1; rw [hIns, hc] at h1; cases h1
-    have hNeBp : d ≠ Reg64.rbp := fun hc => by have h2 := hNoSpBpWr.2; rw [hIns, hc] at h2; cases h2
-    rw [hIns] at hOk; dsimp only [stepX64] at hOk
-    split at hOk; · cases hOk
+    have hNe := hNeSpBp d (by rw [hIns]; rfl) (by rw [hIns]; rfl)
+    rw [hIns] at hOk hNzM; dsimp only [stepX64] at hOk
+    split at hOk; . cases hOk
     cases hOk
     let vAnd8 := (st.regs d).bitAnd (Val64.defined (BitVec.zeroExtend 64 (BitVec.signExtend 32 mask8)))
-    have hRegO : ∀ q, q ≠ d → ((st.setReg d vAnd8).regs q) = st.regs q :=
-      fun q hq => by simp only [X64State.setReg, beq_false_of_ne hq, Bool.false_eq_true, ↓reduceIte]
-    have hLeL : vAnd8.val.toNat ≤ (st.regs d).val.toNat := bv_and_toNat_le_left _ _
-    have hLeR : vAnd8.val.toNat ≤ (BitVec.zeroExtend 64 (BitVec.signExtend 32 mask8)).toNat := bv_and_toNat_le_right _ _
-    have hJbOk : match (if mask8.toNat ≤ 127 then some (d, mask8.toNat + 1) else abs.jtblBound) with
-        | none => True | some (r, b) => (((st.setReg d vAnd8).regs r).val.toNat < b) := by
-      by_cases hM : mask8.toNat ≤ 127
-      · simp only [hM, ↓reduceIte, X64State.setReg, beq_self_eq_true]
+    have hRegO : forall q, Not (q = d) -> ((st.setReg d vAnd8).regs q) = st.regs q :=
+      fun q hq => by simp only [X64State.setReg, beq_false_of_ne hq, Bool.false_eq_true, reduceIte]
+    have hVd : (st.setReg d vAnd8).regs d = vAnd8 := by simp only [X64State.setReg, beq_self_eq_true, reduceIte]
+    have hLeR : vAnd8.val.toNat <= (BitVec.zeroExtend 64 (BitVec.signExtend 32 mask8)).toNat :=
+      bv_and_toNat_le_right _ _
+    have hJ := jtblBound_ite_ok (mask8.toNat <= 127) d (mask8.toNat + 1) abs.jtblBound st (st.setReg d vAnd8)
+      hInv.base.jtblBoundOk hInv.noSpBpFacts.2.2 hNe.1 hNe.2 (fun hM => by
+        rw [hVd]
         have hSe : (BitVec.zeroExtend 64 (BitVec.signExtend 32 mask8)).toNat = mask8.toNat := by
           have hMsb : mask8.msb = false := by
             rw [BitVec.msb_eq_decide]; exact decide_eq_false (by omega)
           change (BitVec.setWidth 64 (BitVec.signExtend 32 mask8)).toNat = mask8.toNat
           rw [BitVec.signExtend_eq_setWidth_of_msb_false hMsb, BitVec.toNat_setWidth, BitVec.toNat_setWidth]
           rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
-        rw [hSe] at hLeR; omega
-      · simp only [hM, ↓reduceIte]
-        cases hJB : abs.jtblBound with
-        | none => trivial
-        | some p =>
-          have hOkJ := hInv.base.jtblBoundOk; rw [hJB] at hOkJ; dsimp only at hOkJ ⊢
-          by_cases hEq : p.1 = d
-          · rw [hEq] at hOkJ ⊢; simp only [X64State.setReg, beq_self_eq_true, ↓reduceIte]; exact Nat.lt_of_le_of_lt hLeL hOkJ
-          · rw [hRegO p.1 hEq]; exact hOkJ
-    have hJbNo : (if mask8.toNat ≤ 127 then some (d, mask8.toNat + 1) else abs.jtblBound).any
-        (fun p => p.1 == Reg64.rsp || p.1 == Reg64.rbp) = false := by
-      by_cases hM : mask8.toNat ≤ 127
-      · simp only [hM, ↓reduceIte, Option.any_some, beq_false_of_ne hNeSp, beq_false_of_ne hNeBp, Bool.or_self]
-      · simp only [hM, ↓reduceIte]; exact hInv.noSpBpFacts.2.2
-    have hRes := hFinishSingle d .unknown (updateRootRegSafe fs1.rootRegSafe d false) _ hNeSp hNeBp hRegO
-      (fun _ _ h => by cases h) (fun _ h => by rcases h with h | h <;> cases h)
-      (fun h => by cases h) (fun _ h => by cases h) (fun _ h => by cases h) hJbOk hJbNo
-    rw [hIns] at hRes; exact hRes
+        rw [hSe] at hLeR; omega) (by rw [hVd]; exact bv_and_toNat_le_left _ _) hRegO
+    exact hFinSet _ d _ _ _ hNe.1 hNe.2 rfl rfl rfl rfl hRegO trivial hNzM hJ.1 hJ.2
   | andRI32_i32 d mask32 =>
     dsimp only
-    have hNeSp : d ≠ Reg64.rsp := fun hc => by have h1 := hNoSpBpWr.1; rw [hIns, hc] at h1; cases h1
-    have hNeBp : d ≠ Reg64.rbp := fun hc => by have h2 := hNoSpBpWr.2; rw [hIns, hc] at h2; cases h2
-    rw [hIns] at hOk; dsimp only [stepX64] at hOk
-    split at hOk; · cases hOk
+    have hNe := hNeSpBp d (by rw [hIns]; rfl) (by rw [hIns]; rfl)
+    rw [hIns] at hOk hNzM; dsimp only [stepX64] at hOk
+    split at hOk; . cases hOk
     cases hOk
     let vAnd32 := (st.regs d).bitAnd (Val64.defined (BitVec.zeroExtend 64 mask32))
-    have hRegO : ∀ q, q ≠ d → ((st.setReg d vAnd32).regs q) = st.regs q :=
-      fun q hq => by simp only [X64State.setReg, beq_false_of_ne hq, Bool.false_eq_true, ↓reduceIte]
-    have hLeL : vAnd32.val.toNat ≤ (st.regs d).val.toNat := bv_and_toNat_le_left _ _
-    have hLeR : vAnd32.val.toNat ≤ (BitVec.zeroExtend 64 mask32).toNat := bv_and_toNat_le_right _ _
-    have hJbOk : match (if X64Inst.lt2p31 mask32 = true then some (d, mask32.toNat + 1) else abs.jtblBound) with
-        | none => True | some (r, b) => (((st.setReg d vAnd32).regs r).val.toNat < b) := by
-      cases hM : X64Inst.lt2p31 mask32 with
-      | true =>
-        simp only [↓reduceIte, X64State.setReg, beq_self_eq_true]
+    have hRegO : forall q, Not (q = d) -> ((st.setReg d vAnd32).regs q) = st.regs q :=
+      fun q hq => by simp only [X64State.setReg, beq_false_of_ne hq, Bool.false_eq_true, reduceIte]
+    have hVd : (st.setReg d vAnd32).regs d = vAnd32 := by simp only [X64State.setReg, beq_self_eq_true, reduceIte]
+    have hLeR : vAnd32.val.toNat <= (BitVec.zeroExtend 64 mask32).toNat := bv_and_toNat_le_right _ _
+    have hJ := jtblBound_ite_ok (X64Inst.lt2p31 mask32 = true) d (mask32.toNat + 1) abs.jtblBound st
+      (st.setReg d vAnd32) hInv.base.jtblBoundOk hInv.noSpBpFacts.2.2 hNe.1 hNe.2 (fun hM => by
+        rw [hVd]
         have hZe : (BitVec.zeroExtend 64 mask32).toNat = mask32.toNat := by
           change (BitVec.setWidth 64 mask32).toNat = mask32.toNat
           rw [BitVec.toNat_setWidth, Nat.mod_eq_of_lt (by have := mask32.isLt; omega)]
-        rw [hZe] at hLeR; omega
-      | false =>
-        simp only [Bool.false_eq_true, ↓reduceIte]
-        cases hJB : abs.jtblBound with
-        | none => trivial
-        | some p =>
-          have hOkJ := hInv.base.jtblBoundOk; rw [hJB] at hOkJ; dsimp only at hOkJ ⊢
-          by_cases hEq : p.1 = d
-          · rw [hEq] at hOkJ ⊢; simp only [X64State.setReg, beq_self_eq_true, ↓reduceIte]; exact Nat.lt_of_le_of_lt hLeL hOkJ
-          · rw [hRegO p.1 hEq]; exact hOkJ
-    have hJbNo : (if X64Inst.lt2p31 mask32 = true then some (d, mask32.toNat + 1) else abs.jtblBound).any
-        (fun p => p.1 == Reg64.rsp || p.1 == Reg64.rbp) = false := by
-      cases hM : X64Inst.lt2p31 mask32 with
-      | true => simp only [↓reduceIte, Option.any_some, beq_false_of_ne hNeSp, beq_false_of_ne hNeBp, Bool.or_self]
-      | false => simp only [Bool.false_eq_true, ↓reduceIte]; exact hInv.noSpBpFacts.2.2
-    have hRes := hFinishSingle d .unknown (updateRootRegSafe fs1.rootRegSafe d false) _ hNeSp hNeBp hRegO
-      (fun _ _ h => by cases h) (fun _ h => by rcases h with h | h <;> cases h)
-      (fun h => by cases h) (fun _ h => by cases h) (fun _ h => by cases h) hJbOk hJbNo
-    rw [hIns] at hRes; exact hRes
+        rw [hZe] at hLeR; omega) (by rw [hVd]; exact bv_and_toNat_le_left _ _) hRegO
+    exact hFinSet _ d _ _ _ hNe.1 hNe.2 rfl rfl rfl rfl hRegO trivial hNzM hJ.1 hJ.2
   | pushReg _ | movRR64 _ _ | pushImm8 _ | pushImm32 _ | popReg _ | leave
   | aluRI64_i8 _ _ _ | aluRI64_i32 _ _ _ | callRel32 _ | callReg _ | ret
   | jmpReg _ | movSIBLoad64 _ _ | movRM64 _ _ =>
@@ -13114,16 +12737,12 @@ private theorem stepAlignedInst_preserves_InductiveFrameInv
           obtain ⟨⟨⟨⟨_, hBsf⟩, hR11⟩, _⟩, _⟩ := hPre
           refine ⟨?_, fun hP => by rw [hP, Bool.true_and] at hR11; exact hR11⟩
           cases hI : aStep.elfIns <;> rw [hI] at hBsf <;> try trivial
-          · simp only [Bool.or_eq_true] at hBsf
-            rcases hBsf with h1 | h2
-            · exact Or.inl h1
-            · right; cases hp : provGet abs.prov _ <;> rw [hp] at h2 <;> try cases h2
-              exact bne_iff_ne.mp h2
-          · simp only [Bool.or_eq_true] at hBsf
-            rcases hBsf with h1 | h2
-            · exact Or.inl h1
-            · right; cases hp : provGet abs.prov _ <;> rw [hp] at h2 <;> try cases h2
-              exact bne_iff_ne.mp h2
+          iterate 2
+            . simp only [Bool.or_eq_true] at hBsf
+              rcases hBsf with h1 | h2
+              . exact Or.inl h1
+              . right; cases hp : provGet abs.prov _ <;> rw [hp] at h2 <;> try cases h2
+                exact bne_iff_ne.mp h2
         have hRegsM : RegsDefinedForTz nextTz m' :=
           stepX64_preserves_RegsDefinedForTz prof hw abs aStep.elfIns aStep.len nextTz st m'
             hProf hBmi1 hInv.base.regsDef hInv.base.constProv hInv.base.nonzeroOk hPreParts.1 hTz hOk
@@ -13267,7 +12886,7 @@ private theorem stepAlignedInst_preserves_InductiveFrameInv
             | some ns =>
               rw [hNs] at hBody; dsimp only at hBody
               split at hBody
-              · cases hBody
+              . injection hBody with hS
                 simp only [Bool.and_eq_true, beq_iff_eq, Option.isNone_iff_eq_none] at hCond
                 obtain ⟨⟨⟨⟨rfl, hMo⟩, hD0⟩, hRbpN⟩, hHdrA⟩ := hCond
                 obtain ⟨hLo, hHi, hMin, hLe, hStk0, hRspV, hRbpDef, hRetRd, hMode⟩ := hInv.stackFrameOk
@@ -13333,65 +12952,47 @@ private theorem stepAlignedInst_preserves_InductiveFrameInv
                       · exact hRetRd
                       · simp only [BitVec.toNat_add, BitVec.toNat_ofNat]
                         rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]; omega
-                    have hRegNeSp : ∀ q : Reg64, q ≠ Reg64.rsp →
-                        ((st.setReg Reg64.rsp (Val64.defined ((st.regs Reg64.rsp).val - 8#64))).regs q) = st.regs q := by
-                      intro q hq; simp only [X64State.setReg, beq_false_of_ne hq, Bool.false_eq_true, ↓reduceIte]
-                    have hProvNeSp : ∀ q pv, pv ≠ .unknown → provGet abs.prov q = pv → q ≠ Reg64.rsp := by
-                      intro q pv hne hp hc; subst hc; rw [hInv.noSpBpFacts.1] at hp; exact hne hp.symm
+                    have hRegO : forall q, Not (q = Reg64.rsp) ->
+                        ((st.setReg Reg64.rsp (Val64.defined ((st.regs Reg64.rsp).val - 8#64))).regs q) = st.regs q :=
+                      fun q hq => by simp only [X64State.setReg, beq_false_of_ne hq, Bool.false_eq_true, reduceIte]
                     have hTcEq : mem'.readTc64 0#32 = st.mem.readTc64 0#32 := by
                       unfold X64Mem.writeBytes at hW
-                      split at hW
-                      · cases hW
-                      · split at hW
-                        · cases hW
-                        · cases hW; rfl
-                    let sPush : BlockExecState := { abs with
-                      fs := { abs.fs with stkDepth := -8, frameMinDepth := min abs.fs.frameMinDepth (-8) }
-                      flagDef := if aStep.kind == .fusedLeaTag then FlagMask.empty else stepFlagDef abs.flagDef (.pushReg Reg64.rbp)
-                      pendingTzcnt := nextTz, pendingBmi2Cmp := false
-                      pendingJtblCmp := none, pendingZeroCmp := none, afterNoReturnCall := false
-                      nonzeroRegs := abs.nonzeroRegs.filter (fun r => !x64WritesReg r (.pushReg Reg64.rbp)) }
-                    refine ⟨inductiveFrameInv_r11Filter img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps sPush _ _ nextTz _
-                      hRegsM hFlagsM
-                      (fun q v b hp => by rw [hRegNeSp q (hProvNeSp q _ (by intro h; cases h) hp)]; exact hInv.base.constProv q v b hp)
-                      (nzClob_preserved hw (.pushReg Reg64.rbp) aStep.len st _ abs.nonzeroRegs hInv.base.nonzeroOk
+                      split at hW; . cases hW
+                      split at hW; . cases hW
+                      cases hW; rfl
+                    refine And.intro (ifi_of_provOk img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps s _
+                        _ nextTz _
+                      hRegsM hFlagsM ?_ ?_ ?_ ?_ hJitM.1 hJitM.2 hRxM hRwCM ?_ ?_ ?_ ?_ hInv.chainBpsAbove ?_ ?_ ?_
+                          hBmi2M
+                      ?_ ?_) hChainEq
+                    all_goals subst hS
+                    . exact regProvOk_spbp img symTbl dataSpec lay hw _ _ _ _ abs st _ hInv (fun q h _ => hRegO q h)
+                    . exact nzClob_preserved hw (.pushReg Reg64.rbp) aStep.len st _ abs.nonzeroRegs hInv.base.nonzeroOk
                         hOkS (fun _ => by
-                          dsimp only [X64State.setReg]; simp only [beq_self_eq_true, ↓reduceIte, hNewSp]
+                          dsimp only [X64State.setReg]; simp only [beq_self_eq_true, reduceIte, hNewSp]
                           intro hc; have hN := congrArg BitVec.toNat hc
                           dsimp only [Val64.defined] at hN
                           have hZ : (0#64).toNat = 0 := rfl
-                          rw [hZ, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)] at hN; omega))
-                      (by
-                        cases hJb : abs.jtblBound with
-                        | none => trivial
-                        | some p =>
-                          have hOkJ := hInv.base.jtblBoundOk; rw [hJb] at hOkJ
-                          have hNoSp := hInv.noSpBpFacts.2.2; rw [hJb] at hNoSp
-                          simp only [Option.any_some, Bool.or_eq_false_iff, beq_eq_false_iff_ne] at hNoSp
-                          dsimp only; rw [hRegNeSp p.1 hNoSp.1]; exact hOkJ)
-                      (fun q bnd hp => by
-                        have hNe : q ≠ Reg64.rsp := by rcases hp with h | h <;> exact hProvNeSp q _ (by intro hc; cases hc) h
-                        rw [hRegNeSp q hNe]; exact hInv.base.heapDisjRwConst q bnd hp)
-                      (fun q hp => by rw [hRegNeSp q (hProvNeSp q _ (by intro hc; cases hc) hp)]; exact hInv.base.tcDisjRwConst q hp)
-                      hInv.base.bmi2Ok hJitM.1 hJitM.2 hRxM hRwCM
-                      (fun q t hp => by rw [hRegNeSp q (hProvNeSp q _ (by intro hc; cases hc) hp)]; exact hInv.jtblBaseOk q t hp)
-                      (fun q t hp => by rw [hRegNeSp q (hProvNeSp q _ (by intro hc; cases hc) hp)]; exact hInv.jtblEntryOk q t hp)
-                      (fun h => by cases h) trivial trivial rfl
-                      (fun q bnd hp => by
-                        have hNe : q ≠ Reg64.rsp := by rcases hp with h | h <;> exact hProvNeSp q _ (by intro hc; cases hc) h
-                        rw [hRegNeSp q hNe]; exact hInv.heapDisjExtra q bnd hp)
-                      hInv.chainBpsAbove
-                      (fun q hp => by rw [hRegNeSp q (hProvNeSp q _ (by intro hc; cases hc) hp)]; exact hInv.tcDisjExtra q hp)
-                      (fun tcVA htc => hInv.tcSelfPtrOk tcVA (by rw [← hTcEq]; exact htc))
-                      (by
-                        dsimp only [sPush]
-                        refine ⟨hLo, hHi, by omega, by omega, by omega, ?_, hRbpDef, hRetM, ?_⟩
-                        · dsimp only [X64State.setReg]; simp only [beq_self_eq_true, ↓reduceIte, hNewSp]; rfl
-                        · rw [hMo, hRbpN]
-                          exact ⟨by rw [hRegNeSp Reg64.rbp (by decide)]; exact hMode.1, fun _ => ⟨hLo8, hRd8⟩⟩)
-                      (fun a ha1 ha2 => writeBytes_preserves_none st.mem mem' true _ _ hW a (hInv.guardUnmapped a ha1 ha2))
-                      hBmi2M (fun _ => ⟨rfl, by intro hc; cases hc⟩) hInv.noSpBpFacts,
-                      hChainEq⟩
+                          rw [hZ, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)] at hN; omega)
+                    . exact jtblBound_ok_spbp abs.jtblBound st _ hInv.base.jtblBoundOk hInv.noSpBpFacts.2.2
+                        (fun q h _ => hRegO q h)
+                    . exact hInv.base.bmi2Ok
+                    . exact fun h => by cases h
+                    . trivial
+                    . trivial
+                    . rfl
+                    . exact fun tcVA htc => hInv.tcSelfPtrOk tcVA (by rw [<- hTcEq]; exact htc)
+                    . dsimp only
+                      refine And.intro hLo <| And.intro hHi <| And.intro (by omega) <| And.intro (by omega) <|
+                        And.intro (by omega) <| And.intro ?_ <| And.intro hRbpDef <| And.intro hRetM ?_
+                      . dsimp only [X64State.setReg]; simp only [beq_self_eq_true, reduceIte, hNewSp]; rfl
+                      . rw [hMo, hRbpN]
+                        exact And.intro (by rw [hRegO Reg64.rbp (by decide)]; exact hMode.1)
+                          (fun _ => And.intro hLo8 hRd8)
+                    . exact fun a ha1 ha2 => writeBytes_preserves_none st.mem mem' true _ _ hW a
+                        (hInv.guardUnmapped a ha1 ha2)
+                    . exact fun _ => And.intro rfl (by intro hc; cases hc)
+                    . exact hInv.noSpBpFacts
               · cases hBody
           · cases hBody
         | movRR64 d src =>
@@ -13404,68 +13005,38 @@ private theorem stepAlignedInst_preserves_InductiveFrameInv
             simp only [Bool.and_eq_true, beq_iff_eq] at hBpSp
             obtain ⟨rfl, rfl⟩ := hBpSp
             split at hBody
-            · rename_i hCond; cases hBody
+            . rename_i hCond; injection hBody with hS
               simp only [Bool.and_eq_true, beq_iff_eq, Option.isNone_iff_eq_none] at hCond
-              obtain ⟨⟨hMo, hD8⟩, hRbpN⟩ := hCond
-              obtain ⟨hLo, hHi, hMin, hLe, hStk0, hRspV, hRbpDef, hRetRd, hMode⟩ := hInv.stackFrameOk
+              have hMo := hCond.1.1; have hD8 := hCond.1.2; have hRbpN := hCond.2
+              have hSF := hInv.stackFrameOk
+              have hMode := hSF.2.2.2.2.2.2.2.2
               rw [hMo, hRbpN] at hMode
               have hLoRd := hMode.2 hD8
-              rw [hD8] at hRspV
-              have hRegOther : ∀ q : Reg64, q ≠ Reg64.rbp →
-                  ((st.setReg Reg64.rbp (st.regs Reg64.rsp)).regs q) = st.regs q := by
-                intro q hq; simp only [X64State.setReg, beq_false_of_ne hq, Bool.false_eq_true, ↓reduceIte]
-              have hProvNeBp : ∀ q pv, pv ≠ .unknown → provGet abs.prov q = pv → q ≠ Reg64.rbp := by
-                intro q pv hne hp hc; subst hc; rw [hInv.noSpBpFacts.2.1] at hp; exact hne hp.symm
-              constructor
-              · apply inductiveFrameInv_r11Filter img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps
-                · exact hRegsM
-                · exact hFlagsM
-                · exact fun q v b hp => by rw [hRegOther q (hProvNeBp q _ (by intro h; cases h) hp)]; exact hInv.base.constProv q v b hp
-                · exact nzClob_preserved hw (.movRR64 Reg64.rbp Reg64.rsp) aStep.len st _ abs.nonzeroRegs hInv.base.nonzeroOk
-                    hOkS (fun h => by rw [hRegOther Reg64.rsp (by decide)]; exact hInv.base.nonzeroOk Reg64.rsp h)
-                · cases hJb : abs.jtblBound with
-                  | none => trivial
-                  | some p =>
-                    have hOkJ := hInv.base.jtblBoundOk; rw [hJb] at hOkJ
-                    have hNoSp := hInv.noSpBpFacts.2.2; rw [hJb] at hNoSp
-                    simp only [Option.any_some, Bool.or_eq_false_iff, beq_eq_false_iff_ne] at hNoSp
-                    dsimp only; rw [hRegOther p.1 hNoSp.2]; exact hOkJ
-                · exact fun q bnd hp => by
-                    have hNe : q ≠ Reg64.rbp := by rcases hp with h | h <;> exact hProvNeBp q _ (by intro hc; cases hc) h
-                    rw [hRegOther q hNe]; exact hInv.base.heapDisjRwConst q bnd hp
-                · exact fun q hp => by rw [hRegOther q (hProvNeBp q _ (by intro hc; cases hc) hp)]; exact hInv.base.tcDisjRwConst q hp
-                · exact hInv.base.bmi2Ok
-                · exact hJitM.1
-                · exact hJitM.2
-                · exact hRxM
-                · exact hRwCM
-                · exact fun q t hp => by rw [hRegOther q (hProvNeBp q _ (by intro hc; cases hc) hp)]; exact hInv.jtblBaseOk q t hp
-                · exact fun q t hp => by rw [hRegOther q (hProvNeBp q _ (by intro hc; cases hc) hp)]; exact hInv.jtblEntryOk q t hp
-                · exact fun h => by cases h
-                · trivial
-                · trivial
-                · rfl
-                · exact fun q bnd hp => by
-                    have hNe : q ≠ Reg64.rbp := by rcases hp with h | h <;> exact hProvNeBp q _ (by intro hc; cases hc) h
-                    rw [hRegOther q hNe]; exact hInv.heapDisjExtra q bnd hp
-                · exact hInv.chainBpsAbove
-                · exact fun q hp => by rw [hRegOther q (hProvNeBp q _ (by intro hc; cases hc) hp)]; exact hInv.tcDisjExtra q hp
-                · exact hInv.tcSelfPtrOk
-                · refine ⟨hLo, hHi, hMin, hLe, hStk0, by rw [hRegOther Reg64.rsp (by decide), hD8]; exact hRspV, hRbpDef, hRetRd, ?_⟩
-                  have hModeT : ∀ b : Bool,
-                      match (if b then FrameMode.trapTail else FrameMode.framed), some (-8 : Int) with
-                      | .unframed, none => (st.setReg Reg64.rbp (st.regs Reg64.rsp)).regs Reg64.rbp = entryRbp ∧
-                          (abs.fs.stkDepth = -8 → lay.stackLo + 8 ≤ entryRsp ∧ st.mem.readU64 true (BitVec.ofNat 64 (entryRsp - 8)) = .ok entryRbp.val)
-                      | .framed, some (-8) => lay.stackLo + 8 ≤ entryRsp ∧ ((st.setReg Reg64.rbp (st.regs Reg64.rsp)).regs Reg64.rbp).val = BitVec.ofNat 64 (entryRsp - 8) ∧ st.mem.readU64 true (BitVec.ofNat 64 (entryRsp - 8)) = .ok entryRbp.val
-                      | .trapTail, some (-8) => lay.stackLo + 8 ≤ entryRsp ∧ ((st.setReg Reg64.rbp (st.regs Reg64.rsp)).regs Reg64.rbp).val = BitVec.ofNat 64 (entryRsp - 8) ∧ st.mem.readU64 true (BitVec.ofNat 64 (entryRsp - 8)) = .ok entryRbp.val
-                      | _, _ => False := fun b => by
-                    cases b <;> exact ⟨hLoRd.1, by simp only [X64State.setReg, beq_self_eq_true, ↓reduceIte, hRspV]; rfl, hLoRd.2⟩
-                  exact hModeT _
-                · exact hInv.guardUnmapped
-                · exact hInv.bmi2FlagWord
-                · exact fun _ => ⟨rfl, by intro hc; cases hc⟩
-                · exact hInv.noSpBpFacts
-              · exact fun _ _ _ _ => rfl
+              have hRegO : forall q, Not (q = Reg64.rbp) ->
+                  ((st.setReg Reg64.rbp (st.regs Reg64.rsp)).regs q) = st.regs q :=
+                fun q hq => by simp only [X64State.setReg, beq_false_of_ne hq, Bool.false_eq_true, reduceIte]
+              refine And.intro (ifi_of_provOk img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps s _ _ nextTz _
+                hRegsM hFlagsM ?_ ?_ ?_ ?_ hJitM.1 hJitM.2 hRxM hRwCM ?_ ?_ ?_ ?_ hInv.chainBpsAbove hInv.tcSelfPtrOk ?_
+                hInv.guardUnmapped hInv.bmi2FlagWord ?_ ?_) (fun _ _ _ _ => rfl)
+              all_goals subst hS
+              . exact regProvOk_spbp img symTbl dataSpec lay hw _ _ _ _ abs st _ hInv (fun q _ h => hRegO q h)
+              . exact nzClob_preserved hw (.movRR64 Reg64.rbp Reg64.rsp) aStep.len st _ abs.nonzeroRegs
+                  hInv.base.nonzeroOk
+                  hOkS (fun h => by rw [hRegO Reg64.rsp (by decide)]; exact hInv.base.nonzeroOk Reg64.rsp h)
+              . exact jtblBound_ok_spbp abs.jtblBound st _ hInv.base.jtblBoundOk hInv.noSpBpFacts.2.2
+                  (fun q _ h => hRegO q h)
+              . exact hInv.base.bmi2Ok
+              . exact fun h => by cases h
+              . trivial
+              . trivial
+              . rfl
+              . refine And.intro hSF.1 <| And.intro hSF.2.1 <| And.intro hSF.2.2.1 <| And.intro hSF.2.2.2.1 <|
+                  And.intro hSF.2.2.2.2.1 <| And.intro (by rw [hRegO Reg64.rsp (by decide)]; exact hSF.2.2.2.2.2.1) <|
+                  And.intro hSF.2.2.2.2.2.2.1 <| And.intro hSF.2.2.2.2.2.2.2.1 ?_
+                exact frameMode_ite_neg8 _ (And.intro hLoRd.1 (And.intro (by
+                  simp only [X64State.setReg, beq_self_eq_true, reduceIte]; rw [hSF.2.2.2.2.2.1, hD8]; rfl) hLoRd.2))
+              . exact fun _ => And.intro rfl (by intro hc; cases hc)
+              . exact hInv.noSpBpFacts
             · cases hBody
           | false =>
             simp only [hBpSp, Bool.false_eq_true, ↓reduceIte] at hBody
@@ -13503,13 +13074,7 @@ private theorem stepAlignedInst_preserves_InductiveFrameInv
                 refine stepAligned_singleReg_preserves img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps
                   abs st _ d (provGet abs.prov src) _ _ _ _ nextTz _
                   hInv hDSB.2 hDSB.1 ⟨rfl, rfl, rfl, rfl⟩ hRegsM hFlagsM hJitM hRxM hRwCM rfl hRegOther
-                  (fun v b hp => by rw [hRegD]; exact hInv.base.constProv src v b hp)
-                  (fun bnd hp => by rw [hRegD]; exact hInv.base.heapDisjRwConst src bnd hp)
-                  (fun bnd hp => by rw [hRegD]; exact hInv.heapDisjExtra src bnd hp)
-                  (fun hp => by rw [hRegD]; exact hInv.base.tcDisjRwConst src hp)
-                  (fun hp => by rw [hRegD]; exact hInv.tcDisjExtra src hp)
-                  (fun t hp => by rw [hRegD]; exact hInv.jtblBaseOk src t hp)
-                  (fun t hp => by rw [hRegD]; exact hInv.jtblEntryOk src t hp)
+                  (by rw [hRegD]; exact regProvOk_of_inv img symTbl dataSpec lay hw _ _ _ _ _ _ hInv src)
                   (fun r hr => by
                     have hNz0 := nzClob_preserved hw (.movRR64 d src) aStep.len st _ abs.nonzeroRegs hInv.base.nonzeroOk
                       hOkS (fun hs => by rw [hRegOther Reg64.rsp (Ne.symm hDSB.2)]; exact hInv.base.nonzeroOk Reg64.rsp hs)
@@ -13521,9 +13086,9 @@ private theorem stepAlignedInst_preserves_InductiveFrameInv
                       · exact hNz0 r hr'
                     · exact hNz0 r hr)
                   hJbC.1 hJbC.2
-        | pushImm8 imm =>
+        | pushImm8 imm | pushImm32 imm =>
           rw [hIns] at hBody hOk hFlagsM; dsimp only at hBody
-          have hOkS : stepX64 hw st (.pushImm8 imm) aStep.len = .ok m' := hOk
+          have hOkS := hOk
           split at hBody
           · rename_i hCond; cases hBody
             simp only [Bool.and_eq_true, beq_iff_eq] at hCond
@@ -13535,25 +13100,7 @@ private theorem stepAlignedInst_preserves_InductiveFrameInv
               | ok mem' =>
                 rw [hW] at hOk; cases hOk
                 exact stepAligned_pushImm_preserves img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps
-                  abs (.pushImm8 imm) aStep.len st _ _ nextTz _ _ (BitVec.signExtend 64 imm)
-                  hInv hCond.1.1.1 hCond.1.1.2 hRegsM hFlagsM hJitM hRxM hRwCM
-                  hOkS ⟨mem', hW, rfl⟩
-          · cases hBody
-        | pushImm32 imm =>
-          rw [hIns] at hBody hOk hFlagsM; dsimp only at hBody
-          have hOkS : stepX64 hw st (.pushImm32 imm) aStep.len = .ok m' := hOk
-          split at hBody
-          · rename_i hCond; cases hBody
-            simp only [Bool.and_eq_true, beq_iff_eq] at hCond
-            dsimp only [stepX64] at hOk
-            split at hOk
-            · cases hOk
-            · cases hW : st.mem.writeBytes true ((st.regs Reg64.rsp).val - 8#64) (encodeU64LE (BitVec.signExtend 64 imm)) with
-              | error _ => rw [hW] at hOk; cases hOk
-              | ok mem' =>
-                rw [hW] at hOk; cases hOk
-                exact stepAligned_pushImm_preserves img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps
-                  abs (.pushImm32 imm) aStep.len st _ _ nextTz _ _ (BitVec.signExtend 64 imm)
+                  abs _ aStep.len st _ _ nextTz _ _ (BitVec.signExtend 64 imm)
                   hInv hCond.1.1.1 hCond.1.1.2 hRegsM hFlagsM hJitM hRxM hRwCM
                   hOkS ⟨mem', hW, rfl⟩
           · cases hBody
@@ -13610,412 +13157,156 @@ private theorem stepAlignedInst_preserves_InductiveFrameInv
                 abs .leave aStep.len st _ _ nextTz _
                 hInv hRegsM hFlagsM hJitM hRxM hRwCM hOkS hEpi
           · cases hBody
-        | aluRI64_i8 op d imm8 =>
+        | aluRI64_i8 op d imm | aluRI64_i32 op d imm =>
           rw [hIns] at hBody hOk hFlagsM; dsimp only at hBody
-          have hOkS : stepX64 hw st (.aluRI64_i8 op d imm8) aStep.len = .ok m' := hOk
+          have hOkS := hOk
           by_cases hSp : d = Reg64.rsp
-          · subst hSp; simp only [beq_self_eq_true, ↓reduceIte] at hBody
-            cases op with
-            | sub =>
-              split at hBody
-              · rename_i hSub; simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hSub
-                obtain ⟨⟨hFr, _⟩, hPos⟩ := hSub
-                split at hBody
-                · cases hBody
-                · rename_i hNotMin; cases hBody
-                  have hSF := hInv.stackFrameOk
-                  have hCan := lay.canonical; have hGuard := lay.guardSpace
-                  dsimp only [stepX64] at hOk
-                  split at hOk
-                  · cases hOk
-                  · cases hOk
-                    have hNewSp : (st.regs Reg64.rsp).val - BitVec.signExtend 64 imm8 =
-                        BitVec.ofNat 64 (entryRsp - (abs.fs.stkDepth - BitVec.toInt imm8).natAbs) := by
-                      rw [hSF.2.2.2.2.2.1]
-                      have hSe : BitVec.signExtend 64 imm8 = BitVec.ofInt 64 (BitVec.toInt imm8) := by
-                        rw [← @BitVec.ofInt_toInt 64 (BitVec.signExtend 64 imm8), BitVec.toInt_signExtend_of_le (by omega)]
-                      rw [hSe, BitVec.sub_eq_add_neg, ← BitVec.ofInt_neg, bv_ofNat_add_ofInt _ _ (by omega) (by omega)]
-                      congr 1; omega
-                    exact stepAligned_rspAdjust_preserves img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps
-                      abs (.aluRI64_i8 .sub Reg64.rsp imm8) aStep.len st _ _ nextTz _
-                      (abs.fs.stkDepth - BitVec.toInt imm8) (min abs.fs.frameMinDepth (abs.fs.stkDepth - BitVec.toInt imm8))
-                      abs.fs.hdrState abs.stackInit abs.savedCalleeRegs
-                      hInv hFr ⟨by omega, by omega, by omega⟩ hRegsM hFlagsM hJitM hRxM hRwCM
-                      hOkS rfl (by simp only [X64State.setReg, beq_self_eq_true, ↓reduceIte, hNewSp]; rfl)
-                      (fun q hq => by simp only [X64State.setReg, beq_false_of_ne hq, Bool.false_eq_true, ↓reduceIte])
-              · simp only [show (AluRIOp.sub == AluRIOp.add) = false from rfl, Bool.and_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte] at hBody
-                cases hBody
-            | add =>
-              simp only [show (AluRIOp.add == AluRIOp.sub) = false from rfl, Bool.and_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte] at hBody
-              split at hBody
-              · rename_i hAdd; simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hAdd
-                obtain ⟨⟨hFr, _⟩, hPos⟩ := hAdd
-                split at hBody
-                · cases hBody
-                · rename_i hLe8; cases hBody
-                  have hSF := hInv.stackFrameOk
-                  have hCan := lay.canonical; have hGuard := lay.guardSpace
-                  dsimp only [stepX64] at hOk
-                  split at hOk
-                  · cases hOk
-                  · cases hOk
-                    have hNewSp : (st.regs Reg64.rsp).val + BitVec.signExtend 64 imm8 =
-                        BitVec.ofNat 64 (entryRsp - (abs.fs.stkDepth + BitVec.toInt imm8).natAbs) := by
-                      rw [hSF.2.2.2.2.2.1]
-                      have hSe : BitVec.signExtend 64 imm8 = BitVec.ofInt 64 (BitVec.toInt imm8) := by
-                        rw [← @BitVec.ofInt_toInt 64 (BitVec.signExtend 64 imm8), BitVec.toInt_signExtend_of_le (by omega)]
-                      rw [hSe, bv_ofNat_add_ofInt _ _ (by omega) (by omega)]
-                      congr 1; omega
-                    exact stepAligned_rspAdjust_preserves img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps
-                      abs (.aluRI64_i8 .add Reg64.rsp imm8) aStep.len st _ _ nextTz _
-                      (abs.fs.stkDepth + BitVec.toInt imm8) (abs.fs.stkDepth + BitVec.toInt imm8) _ _ _
-                      hInv hFr ⟨by omega, by omega, by omega⟩ hRegsM hFlagsM hJitM hRxM hRwCM
-                      hOkS rfl (by simp only [X64State.setReg, beq_self_eq_true, ↓reduceIte, hNewSp]; rfl)
-                      (fun q hq => by simp only [X64State.setReg, beq_false_of_ne hq, Bool.false_eq_true, ↓reduceIte])
-              · cases hBody
-            | _ =>
-              simp only [show (AluRIOp.and_ == AluRIOp.sub) = false from rfl, show (AluRIOp.and_ == AluRIOp.add) = false from rfl,
-                         show (AluRIOp.or_ == AluRIOp.sub) = false from rfl, show (AluRIOp.or_ == AluRIOp.add) = false from rfl,
-                         show (AluRIOp.xor_ == AluRIOp.sub) = false from rfl, show (AluRIOp.xor_ == AluRIOp.add) = false from rfl,
-                         show (AluRIOp.cmp == AluRIOp.sub) = false from rfl, show (AluRIOp.cmp == AluRIOp.add) = false from rfl,
-                         Bool.and_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte] at hBody
-              cases hBody
-          · have hSpF : (d == Reg64.rsp) = false := beq_false_of_ne hSp
-            simp only [hSpF, Bool.false_eq_true, ↓reduceIte] at hBody
-            cases op with
-            | cmp =>
-              simp only [show (AluRIOp.cmp != AluRIOp.cmp) = false from rfl, Bool.and_false, Bool.false_eq_true, ↓reduceIte,
-                         show (AluRIOp.cmp == AluRIOp.cmp) = true from rfl] at hBody
-              cases hBody
-              dsimp only [stepX64] at hOk
-              split at hOk
-              · cases hOk
-              · cases hOk
-                have hNotFused : (aStep.kind == .fusedRipCmp || aStep.kind == .fusedStkGuard) = false :=
-                  alignedStepValid_not_fusedCmp aStep hValid (fun _ _ => by rw [hIns]; exact ⟨(by intro h; cases h), (by intro h; cases h), (by intro h; cases h)⟩)
-                let sCmp : BlockExecState := { abs with
-                  flagDef := if aStep.kind == .fusedLeaTag then FlagMask.empty else stepFlagDef abs.flagDef (.aluRI64_i8 .cmp d imm8)
-                  pendingTzcnt := nextTz, pendingBmi2Cmp := false
-                  pendingJtblCmp := if imm8.toNat < 128 && d != Reg64.rbp then some (d, imm8.toNat) else none
-                  pendingZeroCmp := if imm8 == 0#8 then some d else none
-                  afterNoReturnCall := false
-                  nonzeroRegs := abs.nonzeroRegs.filter (fun r => !x64WritesReg r (.aluRI64_i8 .cmp d imm8)) }
-                refine ⟨inductiveFrameInv_r11Filter img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps sCmp _ _ nextTz _
-                  hRegsM hFlagsM hInv.base.constProv
-                  (nzClob_preserved hw (.aluRI64_i8 .cmp d imm8) aStep.len st _ abs.nonzeroRegs hInv.base.nonzeroOk
-                    hOkS (fun hs => hInv.base.nonzeroOk Reg64.rsp hs))
-                  hInv.base.jtblBoundOk hInv.base.heapDisjRwConst hInv.base.tcDisjRwConst
-                  hInv.base.bmi2Ok hJitM.1 hJitM.2 hRxM hRwCM hInv.jtblBaseOk hInv.jtblEntryOk
-                  (fun h => by cases h)
-                  (by
-                    dsimp only [sCmp]
-                    cases hC : (decide (imm8.toNat < 128) && (d != Reg64.rbp)) with
-                    | false => trivial
-                    | true =>
-                      simp only [Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne] at hC
-                      refine ⟨hSp, hC.2, ?_⟩
-                      rw [subFlags64_cf, bv_signExtend_of_lt128 imm8 hC.1])
-                  (by
-                    dsimp only [sCmp]
-                    cases hZ : (imm8 == 0#8) with
-                    | false => trivial
-                    | true =>
-                      have hI0 : imm8 = 0#8 := beq_iff_eq.mp hZ; subst hI0
-                      rw [subFlags64_zf, bv_sub_eq_zero_iff]; rfl)
-                  rfl hInv.heapDisjExtra hInv.chainBpsAbove hInv.tcDisjExtra hInv.tcSelfPtrOk
-                  hInv.stackFrameOk hInv.guardUnmapped hInv.bmi2FlagWord
-                  (fun hP => by
-                    rw [hNotFused] at hP; simp only [Bool.false_or, Bool.false_eq_true, ↓reduceIte] at hP
-                    have hAbsP : abs.r11Poison = true := by
-                      have hNW : x64WritesReg Reg64.r11 (.aluRI64_i8 .cmp d imm8) = false := rfl
-                      rw [hNW] at hP; exact hP
-                    have hNoRd := hPreParts.2 hAbsP
-                    rw [hIns] at hNoRd
-                    have hNe11 : d ≠ Reg64.r11 := fun hc => by rw [hc] at hNoRd; cases hNoRd
-                    dsimp only [sCmp]
-                    refine ⟨?_, ?_⟩
-                    · cases hC : (decide (imm8.toNat < 128) && (d != Reg64.rbp)) with
-                      | false => rfl
-                      | true => simp only [↓reduceIte, Option.any_some, beq_false_of_ne hNe11]
-                    · cases hZ : (imm8 == 0#8) with
-                      | false => intro hc; cases hc
-                      | true => intro hc; injection hc with hEq; exact hNe11 hEq)
-                  hInv.noSpBpFacts,
-                  fun _ _ _ _ => rfl⟩
-            | and_ =>
+          . subst hSp; simp only [beq_self_eq_true, reduceIte] at hBody
+            have hSF := hInv.stackFrameOk
+            have hCan := lay.canonical; have hGuard := lay.guardSpace
+            have hSe : BitVec.signExtend 64 imm = BitVec.ofInt 64 (BitVec.toInt imm) := by
+              rw [<- @BitVec.ofInt_toInt 64 (BitVec.signExtend 64 imm), BitVec.toInt_signExtend_of_le (by omega)]
+            have hRegO : forall (v : Val64) q, Not (q = Reg64.rsp) -> (st.setReg Reg64.rsp v).regs q = st.regs q :=
+              fun _ q hq => by simp only [X64State.setReg, beq_false_of_ne hq, Bool.false_eq_true, reduceIte]
+            split at hBody
+            . rename_i hSub; simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hSub
+              have hOp := hSub.1.2; cases op <;> try (cases hOp)
+              split at hBody; . cases hBody
+              cases hBody; dsimp only [stepX64] at hOk; split at hOk; . cases hOk
+              cases hOk
+              have hNewSp : (st.regs Reg64.rsp).val - BitVec.signExtend 64 imm =
+                  BitVec.ofNat 64 (entryRsp - (abs.fs.stkDepth - BitVec.toInt imm).natAbs) := by
+                rw [hSF.2.2.2.2.2.1, hSe, BitVec.sub_eq_add_neg, <- BitVec.ofInt_neg,
+                  bv_ofNat_add_ofInt _ _ (by omega) (by omega)]
+                congr 1; omega
+              exact stepAligned_rspAdjust_preserves img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps
+                abs _ aStep.len st _ _ nextTz _ _ _ _ _ _ hInv hSub.1.1
+                (And.intro (by omega) (And.intro (by omega) (by omega))) hRegsM hFlagsM hJitM hRxM hRwCM hOkS rfl
+                (by simp only [X64State.setReg, beq_self_eq_true, reduceIte, hNewSp]; rfl) (hRegO _)
+            split at hBody
+            . rename_i hAdd; simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hAdd
+              have hOp := hAdd.1.2; cases op <;> try (cases hOp)
+              split at hBody; . cases hBody
+              cases hBody; dsimp only [stepX64] at hOk; split at hOk; . cases hOk
+              cases hOk
+              have hNewSp : (st.regs Reg64.rsp).val + BitVec.signExtend 64 imm =
+                  BitVec.ofNat 64 (entryRsp - (abs.fs.stkDepth + BitVec.toInt imm).natAbs) := by
+                rw [hSF.2.2.2.2.2.1, hSe, bv_ofNat_add_ofInt _ _ (by omega) (by omega)]
+                congr 1; omega
+              exact stepAligned_rspAdjust_preserves img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps
+                abs _ aStep.len st _ _ nextTz _ _ _ _ _ _ hInv hAdd.1.1
+                (And.intro (by omega) (And.intro (by omega) (by omega))) hRegsM hFlagsM hJitM hRxM hRwCM hOkS rfl
+                (by simp only [X64State.setReg, beq_self_eq_true, reduceIte, hNewSp]; rfl) (hRegO _)
+            cases hBody
+          . have hSpF : (d == Reg64.rsp) = false := beq_false_of_ne hSp
+            simp only [hSpF, Bool.false_eq_true, reduceIte] at hBody
+            cases op
+            case cmp =>
+              simp only [show (AluRIOp.cmp != AluRIOp.cmp) = false from rfl, Bool.and_false, Bool.false_eq_true,
+                reduceIte, show (AluRIOp.cmp == AluRIOp.cmp) = true from rfl] at hBody
+              injection hBody with hS
+              dsimp only [stepX64] at hOk; split at hOk; . cases hOk
+              cases hOk
+              have hNotFused : (aStep.kind == .fusedRipCmp || aStep.kind == .fusedStkGuard) = false :=
+                alignedStepValid_not_fusedCmp aStep hValid (fun _ _ => by
+                  rw [hIns]; exact And.intro (by intro h; cases h) (And.intro (by intro h; cases h)
+                    (by intro h; cases h)))
+              refine And.intro (ifi_of_provOk img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps s _ _ nextTz _
+                hRegsM hFlagsM ?_ ?_ ?_ ?_ hJitM.1 hJitM.2 hRxM hRwCM ?_ ?_ ?_ ?_ hInv.chainBpsAbove ?_ ?_
+                ?_ ?_ ?_ ?_) (fun _ _ _ _ => rfl)
+              all_goals subst hS
+              . exact regProvOk_of_inv img symTbl dataSpec lay hw _ _ _ _ abs st hInv
+              . exact nzClob_preserved hw _ aStep.len st _ abs.nonzeroRegs hInv.base.nonzeroOk hOkS
+                  (fun hs => hInv.base.nonzeroOk Reg64.rsp hs)
+              . exact hInv.base.jtblBoundOk
+              . exact hInv.base.bmi2Ok
+              . exact fun h => by cases h
+              . first
+                  | (cases hC : (X64Inst.lt2p31 imm && (d != Reg64.rbp)))
+                  | (cases hC : (decide (imm.toNat < 128) && (d != Reg64.rbp)))
+                . trivial
+                . simp only [Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne] at hC
+                  refine And.intro hSp (And.intro hC.2 ?_)
+                  rw [subFlags64_cf]
+                  first | rw [bv_signExtend_of_lt128 imm hC.1] | rw [bv_signExtend_of_lt2p31 imm hC.1]
+              . cases hZ : (imm == 0)
+                . trivial
+                . have hI0 := beq_iff_eq.mp hZ; subst hI0
+                  rw [subFlags64_zf, bv_sub_eq_zero_iff]; rfl
+              . rfl
+              . exact hInv.tcSelfPtrOk
+              . exact hInv.stackFrameOk
+              . exact hInv.guardUnmapped
+              . exact hInv.bmi2FlagWord
+              . intro hP
+                rw [hNotFused] at hP; simp only [Bool.false_or, Bool.false_eq_true, reduceIte] at hP
+                have hNoRd := hPreParts.2 hP
+                rw [hIns] at hNoRd
+                have hNe11 : Not (d = Reg64.r11) := fun hc => by rw [hc] at hNoRd; cases hNoRd
+                refine And.intro ?_ ?_
+                . first
+                    | (cases hC : (X64Inst.lt2p31 imm && (d != Reg64.rbp)))
+                    | (cases hC : (decide (imm.toNat < 128) && (d != Reg64.rbp)))
+                  . rfl
+                  . simp only [reduceIte, Option.any_some, beq_false_of_ne hNe11]
+                . cases hZ : (imm == 0)
+                  . intro hc; cases hc
+                  . intro hc; injection hc with hEq; exact hNe11 hEq
+              . exact hInv.noSpBpFacts
+            case and_ =>
               cases hBp : (d == Reg64.rbp) with
               | true => simp only [hBp, Bool.true_and] at hBody; cases hBody
               | false =>
-                have hNeBp : d ≠ Reg64.rbp := fun hc => by rw [hc] at hBp; cases hBp
-                simp only [hBp, Bool.false_and, Bool.false_eq_true, ↓reduceIte] at hBody; cases hBody
-                dsimp only [stepX64] at hOk
-                split at hOk
-                · cases hOk
-                · cases hOk
-                  let vA8 := (st.regs d).bitAnd (Val64.defined (BitVec.signExtend 64 imm8))
-                  have hRegO : ∀ q, q ≠ d → ((st.setReg d vA8).regs q) = st.regs q :=
-                    fun q hq => by simp only [X64State.setReg, beq_false_of_ne hq, Bool.false_eq_true, ↓reduceIte]
-                  refine stepAligned_singleReg_preserves img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps
-                    abs st _ d .unknown _ _ _ _ nextTz _
-                    hInv hSp hNeBp ⟨rfl, rfl, rfl, rfl⟩ hRegsM hFlagsM hJitM hRxM hRwCM rfl hRegO
-                    (fun _ _ h => by cases h) (fun _ h => by rcases h with h | h <;> cases h)
-                    (fun _ h => by rcases h with h | h <;> cases h) (fun h => by cases h)
-                    (fun h => by cases h) (fun _ h => by cases h) (fun _ h => by cases h)
-                    (nzClob_preserved hw (.aluRI64_i8 .and_ d imm8) aStep.len st _ abs.nonzeroRegs hInv.base.nonzeroOk
-                      hOkS (fun hs => by rw [hRegO Reg64.rsp (Ne.symm hSp)]; exact hInv.base.nonzeroOk Reg64.rsp hs))
-                    (by
-                      by_cases hM : imm8.toNat < 128
-                      · simp only [hM, ↓reduceIte, X64State.setReg, beq_self_eq_true, Val64.bitAnd, Val64.defined]
-                        have hLe := bv_and_toNat_le_right (st.regs d).val (BitVec.signExtend 64 imm8)
-                        rw [bv_signExtend_of_lt128 imm8 hM] at hLe; omega
-                      · simp only [hM, ↓reduceIte]
-                        cases hJB : abs.jtblBound with
-                        | none => trivial
-                        | some p =>
-                          have hOkJ := hInv.base.jtblBoundOk; rw [hJB] at hOkJ; dsimp only at hOkJ ⊢
-                          by_cases hEq : p.1 = d
-                          · rw [hEq] at hOkJ ⊢; simp only [X64State.setReg, beq_self_eq_true, ↓reduceIte]
-                            exact Nat.lt_of_le_of_lt (bv_and_toNat_le_left _ _) hOkJ
-                          · rw [hRegO p.1 hEq]; exact hOkJ)
-                    (by
-                      by_cases hM : imm8.toNat < 128
-                      · simp only [hM, ↓reduceIte, Option.any_some, beq_false_of_ne hSp, beq_false_of_ne hNeBp, Bool.or_self]
-                      · simp only [hM, ↓reduceIte]; exact hInv.noSpBpFacts.2.2)
-            | add | sub | or_ | xor_ =>
+                have hNeBp : Not (d = Reg64.rbp) := fun hc => by rw [hc] at hBp; cases hBp
+                simp only [hBp, Bool.false_and, Bool.false_eq_true, reduceIte] at hBody; cases hBody
+                dsimp only [stepX64] at hOk; split at hOk; . cases hOk
+                cases hOk
+                have hRegO : forall q, Not (q = d) ->
+                    (st.setReg d ((st.regs d).bitAnd (Val64.defined (BitVec.signExtend 64 imm)))).regs q = st.regs q :=
+                  fun q hq => by simp only [X64State.setReg, beq_false_of_ne hq, Bool.false_eq_true, reduceIte]
+                have hLeD : ((st.setReg d ((st.regs d).bitAnd (Val64.defined (BitVec.signExtend 64 imm)))).regs
+                    d).val.toNat <= (st.regs d).val.toNat := by
+                  simp only [X64State.setReg, beq_self_eq_true, reduceIte]; exact bv_and_toNat_le_left _ _
+                refine stepAligned_singleReg_preserves img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps
+                  abs st _ d .unknown _ _ _ _ nextTz _ hInv hSp hNeBp
+                  (And.intro rfl (And.intro rfl (And.intro rfl rfl))) hRegsM hFlagsM hJitM hRxM hRwCM rfl hRegO trivial
+                  (nzClob_preserved hw _ aStep.len st _ abs.nonzeroRegs hInv.base.nonzeroOk
+                    hOkS (fun hs => by rw [hRegO Reg64.rsp (Ne.symm hSp)]; exact hInv.base.nonzeroOk Reg64.rsp hs))
+                  (jtblBound_ite_ok _ d _ abs.jtblBound st _ hInv.base.jtblBoundOk hInv.noSpBpFacts.2.2 hSp hNeBp
+                    (fun hM => ?_) hLeD hRegO).1
+                  (jtblBound_ite_ok _ d _ abs.jtblBound st _ hInv.base.jtblBoundOk hInv.noSpBpFacts.2.2 hSp hNeBp
+                    (fun hM => ?_) hLeD hRegO).2
+                all_goals
+                  simp only [X64State.setReg, beq_self_eq_true, reduceIte, Val64.bitAnd, Val64.defined]
+                  have hLe := bv_and_toNat_le_right (st.regs d).val (BitVec.signExtend 64 imm)
+                  first | (rw [bv_signExtend_of_lt128 imm hM] at hLe) | (rw [bv_signExtend_of_lt2p31 imm hM] at hLe)
+                  omega
+            all_goals
               cases hBp : (d == Reg64.rbp) with
               | true => simp only [hBp, Bool.true_and] at hBody; cases hBody
               | false =>
-                have hNeBp : d ≠ Reg64.rbp := fun hc => by rw [hc] at hBp; cases hBp
-                simp only [hBp, Bool.false_and, Bool.false_eq_true, ↓reduceIte] at hBody; cases hBody
+                have hNeBp : Not (d = Reg64.rbp) := fun hc => by rw [hc] at hBp; cases hBp
+                simp only [hBp, Bool.false_and, Bool.false_eq_true, reduceIte] at hBody; cases hBody
                 have hMemEq : m'.mem = st.mem :=
-                  stepX64_nonMemWrite_preserves_mem hw aStep.elfIns aStep.len st m' (by rw [hIns]; rfl) (by rw [hIns]; exact hOk)
-                have hRegO : ∀ q, q ≠ d → m'.regs q = st.regs q := by
+                  stepX64_nonMemWrite_preserves_mem hw aStep.elfIns aStep.len st m' (by rw [hIns]; rfl)
+                    (by rw [hIns]; exact hOk)
+                have hRegO : forall q, Not (q = d) -> m'.regs q = st.regs q := by
                   intro q hq
-                  have hNW : ∀ r, r ≠ d → x64WritesReg r aStep.elfIns = false := fun r hr => by
-                    rw [hIns]; exact beq_false_of_ne hr.symm
+                  have hNW : forall r, Not (r = d) -> x64WritesReg r aStep.elfIns = false := fun r hr => by
+                    rw [hIns]; exact beq_false_of_ne (Ne.symm hr)
                   by_cases hQsp : q = Reg64.rsp
-                  · subst hQsp; exact stepX64_untouched_rsp hw aStep.elfIns aStep.len st m' (by rw [hIns]; trivial) (hNW Reg64.rsp (Ne.symm hSp)) (by rw [hIns]; exact hOk)
-                  · exact stepX64_untouched_reg hw aStep.elfIns aStep.len st m' q (hNW q hq) hQsp (by rw [hIns]; exact hOk)
+                  . subst hQsp; exact stepX64_untouched_rsp hw aStep.elfIns aStep.len st m' (by rw [hIns]; trivial)
+                      (hNW Reg64.rsp (Ne.symm hSp)) (by rw [hIns]; exact hOk)
+                  . exact stepX64_untouched_reg hw aStep.elfIns aStep.len st m' q (hNW q hq) hQsp
+                      (by rw [hIns]; exact hOk)
                 have hJbC := jtblBound_clear_d_ok abs.jtblBound d st m' hInv.base.jtblBoundOk hInv.noSpBpFacts.2.2 hRegO
                 refine stepAligned_singleReg_preserves img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps
-                  abs st m' d _ _ _ _ _ nextTz _
-                  hInv hSp hNeBp ⟨rfl, rfl, rfl, rfl⟩ hRegsM hFlagsM hJitM hRxM hRwCM hMemEq hRegO
-                  (fun v k h => False.elim ((regProv_valSafe_or_unknown_cases _).1 v k h))
-                  (fun bnd h => False.elim ((regProv_valSafe_or_unknown_cases _).2.1 bnd h))
-                  (fun bnd h => False.elim ((regProv_valSafe_or_unknown_cases _).2.1 bnd h))
-                  (fun h => False.elim ((regProv_valSafe_or_unknown_cases _).2.2.1 h))
-                  (fun h => False.elim ((regProv_valSafe_or_unknown_cases _).2.2.1 h))
-                  (fun t h => False.elim ((regProv_valSafe_or_unknown_cases _).2.2.2.1 t h))
-                  (fun t h => False.elim ((regProv_valSafe_or_unknown_cases _).2.2.2.2 t h))
-                  (by
-                    have hNz := nzClob_preserved hw aStep.elfIns aStep.len st m' abs.nonzeroRegs hInv.base.nonzeroOk
-                      (by rw [hIns]; exact hOk) (fun hs => by rw [hRegO Reg64.rsp (Ne.symm hSp)]; exact hInv.base.nonzeroOk Reg64.rsp hs)
-                    rw [hIns] at hNz; exact hNz)
-                  hJbC.1 hJbC.2
-        | aluRI64_i32 op d imm32 =>
-          rw [hIns] at hBody hOk hFlagsM; dsimp only at hBody
-          have hOkS : stepX64 hw st (.aluRI64_i32 op d imm32) aStep.len = .ok m' := hOk
-          by_cases hSp : d = Reg64.rsp
-          · subst hSp; simp only [beq_self_eq_true, ↓reduceIte] at hBody
-            cases op with
-            | sub =>
-              split at hBody
-              · rename_i hSub; simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hSub
-                obtain ⟨⟨hFr, _⟩, hPos⟩ := hSub
-                split at hBody
-                · cases hBody
-                · rename_i hNotMin; cases hBody
-                  have hSF := hInv.stackFrameOk
-                  have hCan := lay.canonical; have hGuard := lay.guardSpace
-                  dsimp only [stepX64] at hOk
-                  split at hOk
-                  · cases hOk
-                  · cases hOk
-                    have hNewSp : (st.regs Reg64.rsp).val - BitVec.signExtend 64 imm32 =
-                        BitVec.ofNat 64 (entryRsp - (abs.fs.stkDepth - BitVec.toInt imm32).natAbs) := by
-                      rw [hSF.2.2.2.2.2.1]
-                      have hSe : BitVec.signExtend 64 imm32 = BitVec.ofInt 64 (BitVec.toInt imm32) := by
-                        rw [← @BitVec.ofInt_toInt 64 (BitVec.signExtend 64 imm32), BitVec.toInt_signExtend_of_le (by omega)]
-                      rw [hSe, BitVec.sub_eq_add_neg, ← BitVec.ofInt_neg, bv_ofNat_add_ofInt _ _ (by omega) (by omega)]
-                      congr 1; omega
-                    exact stepAligned_rspAdjust_preserves img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps
-                      abs (.aluRI64_i32 .sub Reg64.rsp imm32) aStep.len st _ _ nextTz _
-                      (abs.fs.stkDepth - BitVec.toInt imm32) (min abs.fs.frameMinDepth (abs.fs.stkDepth - BitVec.toInt imm32))
-                      abs.fs.hdrState abs.stackInit abs.savedCalleeRegs
-                      hInv hFr ⟨by omega, by omega, by omega⟩ hRegsM hFlagsM hJitM hRxM hRwCM
-                      hOkS rfl (by simp only [X64State.setReg, beq_self_eq_true, ↓reduceIte, hNewSp]; rfl)
-                      (fun q hq => by simp only [X64State.setReg, beq_false_of_ne hq, Bool.false_eq_true, ↓reduceIte])
-              · simp only [show (AluRIOp.sub == AluRIOp.add) = false from rfl, Bool.and_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte] at hBody
-                cases hBody
-            | add =>
-              simp only [show (AluRIOp.add == AluRIOp.sub) = false from rfl, Bool.and_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte] at hBody
-              split at hBody
-              · rename_i hAdd; simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hAdd
-                obtain ⟨⟨hFr, _⟩, hPos⟩ := hAdd
-                split at hBody
-                · cases hBody
-                · rename_i hLe8; cases hBody
-                  have hSF := hInv.stackFrameOk
-                  have hCan := lay.canonical; have hGuard := lay.guardSpace
-                  dsimp only [stepX64] at hOk
-                  split at hOk
-                  · cases hOk
-                  · cases hOk
-                    have hNewSp : (st.regs Reg64.rsp).val + BitVec.signExtend 64 imm32 =
-                        BitVec.ofNat 64 (entryRsp - (abs.fs.stkDepth + BitVec.toInt imm32).natAbs) := by
-                      rw [hSF.2.2.2.2.2.1]
-                      have hSe : BitVec.signExtend 64 imm32 = BitVec.ofInt 64 (BitVec.toInt imm32) := by
-                        rw [← @BitVec.ofInt_toInt 64 (BitVec.signExtend 64 imm32), BitVec.toInt_signExtend_of_le (by omega)]
-                      rw [hSe, bv_ofNat_add_ofInt _ _ (by omega) (by omega)]
-                      congr 1; omega
-                    exact stepAligned_rspAdjust_preserves img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps
-                      abs (.aluRI64_i32 .add Reg64.rsp imm32) aStep.len st _ _ nextTz _
-                      (abs.fs.stkDepth + BitVec.toInt imm32) (abs.fs.stkDepth + BitVec.toInt imm32) _ _ _
-                      hInv hFr ⟨by omega, by omega, by omega⟩ hRegsM hFlagsM hJitM hRxM hRwCM
-                      hOkS rfl (by simp only [X64State.setReg, beq_self_eq_true, ↓reduceIte, hNewSp]; rfl)
-                      (fun q hq => by simp only [X64State.setReg, beq_false_of_ne hq, Bool.false_eq_true, ↓reduceIte])
-              · cases hBody
-            | _ =>
-              simp only [show (AluRIOp.and_ == AluRIOp.sub) = false from rfl, show (AluRIOp.and_ == AluRIOp.add) = false from rfl,
-                         show (AluRIOp.or_ == AluRIOp.sub) = false from rfl, show (AluRIOp.or_ == AluRIOp.add) = false from rfl,
-                         show (AluRIOp.xor_ == AluRIOp.sub) = false from rfl, show (AluRIOp.xor_ == AluRIOp.add) = false from rfl,
-                         show (AluRIOp.cmp == AluRIOp.sub) = false from rfl, show (AluRIOp.cmp == AluRIOp.add) = false from rfl,
-                         Bool.and_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte] at hBody
-              cases hBody
-          · have hSpF : (d == Reg64.rsp) = false := beq_false_of_ne hSp
-            simp only [hSpF, Bool.false_eq_true, ↓reduceIte] at hBody
-            cases op with
-            | cmp =>
-              simp only [show (AluRIOp.cmp != AluRIOp.cmp) = false from rfl, Bool.and_false, Bool.false_eq_true, ↓reduceIte,
-                         show (AluRIOp.cmp == AluRIOp.cmp) = true from rfl] at hBody
-              cases hBody
-              dsimp only [stepX64] at hOk
-              split at hOk
-              · cases hOk
-              · cases hOk
-                have hNotFused : (aStep.kind == .fusedRipCmp || aStep.kind == .fusedStkGuard) = false :=
-                  alignedStepValid_not_fusedCmp aStep hValid (fun _ _ => by rw [hIns]; exact ⟨(by intro h; cases h), (by intro h; cases h), (by intro h; cases h)⟩)
-                let sCmp : BlockExecState := { abs with
-                  flagDef := if aStep.kind == .fusedLeaTag then FlagMask.empty else stepFlagDef abs.flagDef (.aluRI64_i32 .cmp d imm32)
-                  pendingTzcnt := nextTz, pendingBmi2Cmp := false
-                  pendingJtblCmp := if X64Inst.lt2p31 imm32 && d != Reg64.rbp then some (d, imm32.toNat) else none
-                  pendingZeroCmp := if imm32 == 0#32 then some d else none
-                  afterNoReturnCall := false
-                  nonzeroRegs := abs.nonzeroRegs.filter (fun r => !x64WritesReg r (.aluRI64_i32 .cmp d imm32)) }
-                refine ⟨inductiveFrameInv_r11Filter img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps sCmp _ _ nextTz _
-                  hRegsM hFlagsM hInv.base.constProv
-                  (nzClob_preserved hw (.aluRI64_i32 .cmp d imm32) aStep.len st _ abs.nonzeroRegs hInv.base.nonzeroOk
-                    hOkS (fun hs => hInv.base.nonzeroOk Reg64.rsp hs))
-                  hInv.base.jtblBoundOk hInv.base.heapDisjRwConst hInv.base.tcDisjRwConst
-                  hInv.base.bmi2Ok hJitM.1 hJitM.2 hRxM hRwCM hInv.jtblBaseOk hInv.jtblEntryOk
-                  (fun h => by cases h)
-                  (by
-                    dsimp only [sCmp]
-                    cases hC : (X64Inst.lt2p31 imm32 && (d != Reg64.rbp)) with
-                    | false => trivial
-                    | true =>
-                      simp only [Bool.and_eq_true, bne_iff_ne] at hC
-                      refine ⟨hSp, hC.2, ?_⟩
-                      rw [subFlags64_cf, bv_signExtend_of_lt2p31 imm32 hC.1])
-                  (by
-                    dsimp only [sCmp]
-                    cases hZ : (imm32 == 0#32) with
-                    | false => trivial
-                    | true =>
-                      have hI0 : imm32 = 0#32 := beq_iff_eq.mp hZ; subst hI0
-                      rw [subFlags64_zf, bv_sub_eq_zero_iff]; rfl)
-                  rfl hInv.heapDisjExtra hInv.chainBpsAbove hInv.tcDisjExtra hInv.tcSelfPtrOk
-                  hInv.stackFrameOk hInv.guardUnmapped hInv.bmi2FlagWord
-                  (fun hP => by
-                    rw [hNotFused] at hP; simp only [Bool.false_or, Bool.false_eq_true, ↓reduceIte] at hP
-                    have hAbsP : abs.r11Poison = true := by
-                      have hNW : x64WritesReg Reg64.r11 (.aluRI64_i32 .cmp d imm32) = false := rfl
-                      rw [hNW] at hP; exact hP
-                    have hNoRd := hPreParts.2 hAbsP
-                    rw [hIns] at hNoRd
-                    have hNe11 : d ≠ Reg64.r11 := fun hc => by rw [hc] at hNoRd; cases hNoRd
-                    dsimp only [sCmp]
-                    refine ⟨?_, ?_⟩
-                    · cases hC : (X64Inst.lt2p31 imm32 && (d != Reg64.rbp)) with
-                      | false => rfl
-                      | true => simp only [↓reduceIte, Option.any_some, beq_false_of_ne hNe11]
-                    · cases hZ : (imm32 == 0#32) with
-                      | false => intro hc; cases hc
-                      | true => intro hc; injection hc with hEq; exact hNe11 hEq)
-                  hInv.noSpBpFacts,
-                  fun _ _ _ _ => rfl⟩
-            | and_ =>
-              cases hBp : (d == Reg64.rbp) with
-              | true => simp only [hBp, Bool.true_and] at hBody; cases hBody
-              | false =>
-                have hNeBp : d ≠ Reg64.rbp := fun hc => by rw [hc] at hBp; cases hBp
-                simp only [hBp, Bool.false_and, Bool.false_eq_true, ↓reduceIte] at hBody; cases hBody
-                dsimp only [stepX64] at hOk
-                split at hOk
-                · cases hOk
-                · cases hOk
-                  let vA32 := (st.regs d).bitAnd (Val64.defined (BitVec.signExtend 64 imm32))
-                  have hRegO : ∀ q, q ≠ d → ((st.setReg d vA32).regs q) = st.regs q :=
-                    fun q hq => by simp only [X64State.setReg, beq_false_of_ne hq, Bool.false_eq_true, ↓reduceIte]
-                  refine stepAligned_singleReg_preserves img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps
-                    abs st _ d .unknown _ _ _ _ nextTz _
-                    hInv hSp hNeBp ⟨rfl, rfl, rfl, rfl⟩ hRegsM hFlagsM hJitM hRxM hRwCM rfl hRegO
-                    (fun _ _ h => by cases h) (fun _ h => by rcases h with h | h <;> cases h)
-                    (fun _ h => by rcases h with h | h <;> cases h) (fun h => by cases h)
-                    (fun h => by cases h) (fun _ h => by cases h) (fun _ h => by cases h)
-                    (nzClob_preserved hw (.aluRI64_i32 .and_ d imm32) aStep.len st _ abs.nonzeroRegs hInv.base.nonzeroOk
-                      hOkS (fun hs => by rw [hRegO Reg64.rsp (Ne.symm hSp)]; exact hInv.base.nonzeroOk Reg64.rsp hs))
-                    (by
-                      cases hM : X64Inst.lt2p31 imm32 with
-                      | true =>
-                        simp only [↓reduceIte, X64State.setReg, beq_self_eq_true, Val64.bitAnd, Val64.defined]
-                        have hLe := bv_and_toNat_le_right (st.regs d).val (BitVec.signExtend 64 imm32)
-                        rw [bv_signExtend_of_lt2p31 imm32 hM] at hLe; omega
-                      | false =>
-                        simp only [Bool.false_eq_true, ↓reduceIte]
-                        cases hJB : abs.jtblBound with
-                        | none => trivial
-                        | some p =>
-                          have hOkJ := hInv.base.jtblBoundOk; rw [hJB] at hOkJ; dsimp only at hOkJ ⊢
-                          by_cases hEq : p.1 = d
-                          · rw [hEq] at hOkJ ⊢; simp only [X64State.setReg, beq_self_eq_true, ↓reduceIte]
-                            exact Nat.lt_of_le_of_lt (bv_and_toNat_le_left _ _) hOkJ
-                          · rw [hRegO p.1 hEq]; exact hOkJ)
-                    (by
-                      cases hM : X64Inst.lt2p31 imm32 with
-                      | true => simp only [↓reduceIte, Option.any_some, beq_false_of_ne hSp, beq_false_of_ne hNeBp, Bool.or_self]
-                      | false => simp only [Bool.false_eq_true, ↓reduceIte]; exact hInv.noSpBpFacts.2.2)
-            | add | sub | or_ | xor_ =>
-              cases hBp : (d == Reg64.rbp) with
-              | true => simp only [hBp, Bool.true_and] at hBody; cases hBody
-              | false =>
-                have hNeBp : d ≠ Reg64.rbp := fun hc => by rw [hc] at hBp; cases hBp
-                simp only [hBp, Bool.false_and, Bool.false_eq_true, ↓reduceIte] at hBody; cases hBody
-                have hMemEq : m'.mem = st.mem :=
-                  stepX64_nonMemWrite_preserves_mem hw aStep.elfIns aStep.len st m' (by rw [hIns]; rfl) (by rw [hIns]; exact hOk)
-                have hRegO : ∀ q, q ≠ d → m'.regs q = st.regs q := by
-                  intro q hq
-                  have hNW : ∀ r, r ≠ d → x64WritesReg r aStep.elfIns = false := fun r hr => by
-                    rw [hIns]; exact beq_false_of_ne hr.symm
-                  by_cases hQsp : q = Reg64.rsp
-                  · subst hQsp; exact stepX64_untouched_rsp hw aStep.elfIns aStep.len st m' (by rw [hIns]; trivial) (hNW Reg64.rsp (Ne.symm hSp)) (by rw [hIns]; exact hOk)
-                  · exact stepX64_untouched_reg hw aStep.elfIns aStep.len st m' q (hNW q hq) hQsp (by rw [hIns]; exact hOk)
-                have hJbC := jtblBound_clear_d_ok abs.jtblBound d st m' hInv.base.jtblBoundOk hInv.noSpBpFacts.2.2 hRegO
-                refine stepAligned_singleReg_preserves img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps
-                  abs st m' d _ _ _ _ _ nextTz _
-                  hInv hSp hNeBp ⟨rfl, rfl, rfl, rfl⟩ hRegsM hFlagsM hJitM hRxM hRwCM hMemEq hRegO
-                  (fun v k h => False.elim ((regProv_valSafe_or_unknown_cases _).1 v k h))
-                  (fun bnd h => False.elim ((regProv_valSafe_or_unknown_cases _).2.1 bnd h))
-                  (fun bnd h => False.elim ((regProv_valSafe_or_unknown_cases _).2.1 bnd h))
-                  (fun h => False.elim ((regProv_valSafe_or_unknown_cases _).2.2.1 h))
-                  (fun h => False.elim ((regProv_valSafe_or_unknown_cases _).2.2.1 h))
-                  (fun t h => False.elim ((regProv_valSafe_or_unknown_cases _).2.2.2.1 t h))
-                  (fun t h => False.elim ((regProv_valSafe_or_unknown_cases _).2.2.2.2 t h))
-                  (by
-                    have hNz := nzClob_preserved hw aStep.elfIns aStep.len st m' abs.nonzeroRegs hInv.base.nonzeroOk
-                      (by rw [hIns]; exact hOk) (fun hs => by rw [hRegO Reg64.rsp (Ne.symm hSp)]; exact hInv.base.nonzeroOk Reg64.rsp hs)
-                    rw [hIns] at hNz; exact hNz)
-                  hJbC.1 hJbC.2
+                  abs st m' d _ _ _ _ _ nextTz _ hInv hSp hNeBp (And.intro rfl (And.intro rfl (And.intro rfl rfl)))
+                  hRegsM hFlagsM hJitM hRxM hRwCM hMemEq hRegO (regProvOk_ite_valSafe _ _ _ _ _ _ _) ?_ hJbC.1 hJbC.2
+                have hNz := nzClob_preserved hw aStep.elfIns aStep.len st m' abs.nonzeroRegs hInv.base.nonzeroOk
+                  (by rw [hIns]; exact hOk)
+                  (fun hs => by rw [hRegO Reg64.rsp (Ne.symm hSp)]; exact hInv.base.nonzeroOk Reg64.rsp hs)
+                rw [hIns] at hNz; exact hNz
         | callRel32 rel => exact False.elim (hNotCall rel hIns)
         | callReg _ => rw [hIns] at hBody; cases hBody
         | ret => exact False.elim (hNotRet hIns)
@@ -14033,19 +13324,13 @@ private theorem stepAlignedInst_preserves_InductiveFrameInv
               split at hOk
               · cases hOk
               · cases hOk
-                let sJmp : BlockExecState := { abs with
-                  flagDef := if aStep.kind == .fusedLeaTag then FlagMask.empty else stepFlagDef abs.flagDef (.jmpReg target)
-                  pendingTzcnt := none, pendingBmi2Cmp := false
-                  pendingJtblCmp := none, pendingZeroCmp := none, afterNoReturnCall := false }
-                refine ⟨inductiveFrameInv_r11Filter img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps sJmp _ _ nextTz _
-                  hRegsM hFlagsM hInv.base.constProv hInv.base.nonzeroOk hInv.base.jtblBoundOk
-                  hInv.base.heapDisjRwConst hInv.base.tcDisjRwConst hInv.base.bmi2Ok
-                  hJitM.1 hJitM.2 hRxM hRwCM hInv.jtblBaseOk hInv.jtblEntryOk
-                  (fun h => by cases h) trivial trivial rfl
-                  hInv.heapDisjExtra hInv.chainBpsAbove hInv.tcDisjExtra hInv.tcSelfPtrOk
-                  hInv.stackFrameOk hInv.guardUnmapped hInv.bmi2FlagWord
-                  (fun _ => ⟨rfl, by intro hc; cases hc⟩) hInv.noSpBpFacts,
-                  fun _ _ _ _ => rfl⟩
+                refine And.intro (ifi_of_provOk img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps _ _ _
+                    nextTz _
+                  hRegsM hFlagsM (regProvOk_of_inv img symTbl dataSpec lay hw _ _ _ _ abs st hInv) hInv.base.nonzeroOk
+                  hInv.base.jtblBoundOk hInv.base.bmi2Ok hJitM.1 hJitM.2 hRxM hRwCM (fun h => by cases h) trivial
+                      trivial rfl
+                  hInv.chainBpsAbove hInv.tcSelfPtrOk hInv.stackFrameOk hInv.guardUnmapped hInv.bmi2FlagWord
+                  (fun _ => And.intro rfl (by intro hc; cases hc)) hInv.noSpBpFacts) (fun _ _ _ _ => rfl)
             · cases hBody
         | movSIBLoad64 d addr =>
           rw [hIns] at hBody hOk hFlagsM; dsimp only at hBody
@@ -14118,13 +13403,9 @@ private theorem stepAlignedInst_preserves_InductiveFrameInv
                           refine stepAligned_singleReg_preserves img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps
                             abs st _ d (.jtblEntryChecked tblVA) _ _ _ _ nextTz _
                             hInv hSB.1 hSB.2 ⟨rfl, rfl, rfl, rfl⟩ hRegsM hFlagsM hJitM hRxM hRwCM rfl hRegO
-                            (fun _ _ h => by cases h) (fun _ h => by rcases h with h | h <;> cases h)
-                            (fun _ h => by rcases h with h | h <;> cases h) (fun h => by cases h)
-                            (fun h => by cases h) (fun _ h => by cases h)
-                            (fun t h => by
-                              cases h; refine ⟨jt, by simp [SymIndex.findJumpTableByVA, hJt], ?_⟩
-                              simp only [X64State.setReg, beq_self_eq_true, ↓reduceIte, ← hVeq]
-                              exact List.getElem_mem hIdxLt)
+                            (Exists.intro jt (And.intro (by simp [SymIndex.findJumpTableByVA, hJt]) (by
+                              simp only [X64State.setReg, beq_self_eq_true, reduceIte, <- hVeq]
+                              exact List.getElem_mem hIdxLt)))
                             (nzClob_preserved hw (.movSIBLoad64 d addr) aStep.len st _ abs.nonzeroRegs hInv.base.nonzeroOk
                               hOkS (fun hs => by rw [hRegO Reg64.rsp (Ne.symm hSB.1)]; exact hInv.base.nonzeroOk Reg64.rsp hs))
                             hJbC.1 hJbC.2
@@ -14133,9 +13414,7 @@ private theorem stepAlignedInst_preserves_InductiveFrameInv
                   refine stepAligned_singleReg_preserves img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps
                     abs st _ d .unknown _ _ _ _ nextTz _
                     hInv hSB.1 hSB.2 ⟨rfl, rfl, rfl, rfl⟩ hRegsM hFlagsM hJitM hRxM hRwCM rfl hRegO
-                    (fun _ _ h => by cases h) (fun _ h => by rcases h with h | h <;> cases h)
-                    (fun _ h => by rcases h with h | h <;> cases h) (fun h => by cases h)
-                    (fun h => by cases h) (fun _ h => by cases h) (fun _ h => by cases h)
+                    trivial
                     (nzClob_preserved hw (.movSIBLoad64 d addr) aStep.len st _ abs.nonzeroRegs hInv.base.nonzeroOk
                       hOkS (fun hs => by rw [hRegO Reg64.rsp (Ne.symm hSB.1)]; exact hInv.base.nonzeroOk Reg64.rsp hs))
                     hJbC.1 hJbC.2
@@ -14169,13 +13448,7 @@ private theorem stepAlignedInst_preserves_InductiveFrameInv
                 refine stepAligned_singleReg_preserves img symTbl dataSpec lay hw entryRsp entryRbp retPC chainBps
                   abs st _ d (if isRestoredRoot then .valSafe else .unknown) _ _ _ _ nextTz _
                   hInv hSB.1 hSB.2 ⟨rfl, rfl, rfl, rfl⟩ hRegsM hFlagsM hJitM hRxM hRwCM rfl hRegO
-                  (fun _ _ h => by rcases Bool.eq_false_or_eq_true isRestoredRoot with hR | hR <;> rw [hR] at h <;> cases h)
-                  (fun _ h => by rcases h with h | h <;> (rcases Bool.eq_false_or_eq_true isRestoredRoot with hR | hR <;> rw [hR] at h <;> cases h))
-                  (fun _ h => by rcases h with h | h <;> (rcases Bool.eq_false_or_eq_true isRestoredRoot with hR | hR <;> rw [hR] at h <;> cases h))
-                  (fun h => by rcases Bool.eq_false_or_eq_true isRestoredRoot with hR | hR <;> rw [hR] at h <;> cases h)
-                  (fun h => by rcases Bool.eq_false_or_eq_true isRestoredRoot with hR | hR <;> rw [hR] at h <;> cases h)
-                  (fun _ h => by rcases Bool.eq_false_or_eq_true isRestoredRoot with hR | hR <;> rw [hR] at h <;> cases h)
-                  (fun _ h => by rcases Bool.eq_false_or_eq_true isRestoredRoot with hR | hR <;> rw [hR] at h <;> cases h)
+                  (regProvOk_ite_valSafe _ _ _ _ _ _ _)
                   (nzClob_preserved hw (.movRM64 d a) aStep.len st _ abs.nonzeroRegs hInv.base.nonzeroOk
                     hOkS (fun hs => by rw [hRegO Reg64.rsp (Ne.symm hSB.1)]; exact hInv.base.nonzeroOk Reg64.rsp hs))
                   hJbC.1 hJbC.2
@@ -14930,38 +14203,81 @@ private theorem callRel32_runtime_preserves_one
                 exact ⟨hRetM, ⟨hM8.2.1, by rw [hRbpPres]; exact hM8.2.2.1, hRd8⟩, hChainM⟩
             -- Build `InductiveFrameInv` via `inductiveFrameInv_r11Filter`
             refine ⟨?_, hFrameAndChain.2.2, hRipM⟩
-            apply inductiveFrameInv_r11Filter img symTbl dataSpec lay hw entryRsp entryRbp retPC (frames.map (fun cf => cf.callerEntryRsp - 8))
+            apply ifi_of_provOk img symTbl dataSpec lay hw entryRsp entryRbp retPC (frames.map (fun
+                cf => cf.callerEntryRsp - 8))
             · rw [hTzNone.2]; exact hDefAll
             · rw [hFlagEmpty]
               exact ⟨(fun h => nomatch h), (fun h => nomatch h), (fun h => nomatch h), (fun h => nomatch h), (fun h => nomatch h), (fun h => nomatch h)⟩
-            · -- `constProv`
-              intro r v b hp
-              dsimp only at hp
-              have hp0 : provGet (if abi.mayCollect then abs.prov.filter (fun p => isRootReg p.1 && p.2 == .valSafe) else abs.prov.filter (fun p => !abi.clobberRegs.contains p.1)) r = .const64 v b := by
-                cases hAl : (stub.sym == "rt_alloc_slow") with
-                | false => simp only [hAl, Bool.false_eq_true, ↓reduceIte] at hp; exact hp
-                | true =>
-                  simp only [hAl, ↓reduceIte, provGet_provSet] at hp
-                  split at hp
-                  · cases hp
-                  · exact hp
-              cases hMC : abi.mayCollect with
-              | true =>
-                simp only [hMC, ↓reduceIte] at hp0
-                rcases provGet_filter_valSafe abs.prov r with hU | ⟨_, _, _, hV⟩
-                · rw [hU] at hp0; cases hp0
-                · rw [hV] at hp0; cases hp0
-              | false =>
-                simp only [hMC, Bool.false_eq_true, ↓reduceIte] at hp0
-                rw [provGet_filter_key abs.prov (fun k => !abi.clobberRegs.contains k) r] at hp0
-                cases hCl : abi.clobberRegs.contains r with
-                | true => simp only [hCl, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hp0; cases hp0
-                | false =>
-                  simp only [hCl, Bool.not_false, ↓reduceIte] at hp0
-                  have hNotMem : r ∉ abi.clobberRegs := fun hm => by
-                    have hT : abi.clobberRegs.contains r = true := List.contains_iff_exists_mem_beq.mpr ⟨r, hm, beq_self_eq_true r⟩
-                    rw [hCl] at hT; cases hT
-                  rw [hClobPres r hNotMem]; exact hInv.base.constProv r v b hp0
+            . intro r
+              have hQ : forall q, RegProvOk symTbl dataSpec lay.stackLo entryRsp
+                  (frames.map (fun cf => cf.callerEntryRsp - 8)) (m'.regs q)
+                  (provGet (if abi.mayCollect then abs.prov.filter (fun p => isRootReg p.1 && p.2 == .valSafe)
+                    else abs.prov.filter (fun p => !abi.clobberRegs.contains p.1)) q) := by
+                intro q
+                cases hMC : abi.mayCollect
+                . simp only [Bool.false_eq_true, reduceIte]
+                  rw [provGet_filter_key abs.prov (fun k => !abi.clobberRegs.contains k) q]
+                  cases hCl : abi.clobberRegs.contains q
+                  . simp only [Bool.not_false, reduceIte]
+                    rw [hClobPres q (fun hm => by
+                      rw [List.contains_iff_exists_mem_beq.mpr (Exists.intro q (And.intro hm (beq_self_eq_true
+                          q)))] at hCl
+                      cases hCl)]
+                    exact regProvOk_of_inv img symTbl dataSpec lay hw _ _ _ _ abs st hInv q
+                  . simp only [Bool.not_true, Bool.false_eq_true, reduceIte]; trivial
+                . simp only [reduceIte]
+                  rcases provGet_filter_valSafe abs.prov q with hU | hV
+                  . rw [hU]; trivial
+                  . rw [hV.2.2.2]; trivial
+              dsimp only
+              by_cases hAl : stub.sym = "rt_alloc_slow"
+              . simp only [beq_iff_eq.mpr hAl, reduceIte]
+                refine regProvOk_provSet symTbl dataSpec _ _ _ _ m' m' Reg64.rax _ hQ (fun _ _ => rfl) ?_ r
+                intro off hoff
+                cases hRdi : provGet abs.prov Reg64.rdi with
+                | const64 sz b =>
+                  rw [hRdi] at hoff
+                  by_cases hSz : sz.toNat <= 65536
+                  . simp only [hSz, reduceIte] at hoff
+                    have hRdiVal := hInv.base.constProv Reg64.rdi sz b hRdi
+                    have hAbiRdi : abi.argRegs = [Reg64.rdi] := by
+                      rw [hAl] at hAbi; unfold lookupHelperAbi at hAbi; cases hAbi; rfl
+                    have hArgsEq : abi.argRegs.map st.regs = [Val64.defined sz] := by rw [hAbiRdi]; simp [hRdiVal]
+                    have hDisjA := hAllocDisj hAl sz hArgsEq hSz off hoff
+                    refine And.intro hDisjA.1 ?_
+                    have hFr : abs.fs.mode = .framed := by
+                      have hMcT : abi.mayCollect = true := by
+                        rw [hAl] at hAbi; unfold lookupHelperAbi at hAbi; cases hAbi; rfl
+                      unfold checkHelperCallBoundary at hBnd; simp only [hMcT, reduceIte] at hBnd
+                      split at hBnd; . cases hBnd
+                      cases hM : abs.fs.mode <;> rw [hM] at hBnd <;> first | rfl | cases hBnd
+                    rw [hFr] at hMode
+                    have hM8 := framed_rbpRel_neg8 abs.fs.rbpRel hMode
+                    have hCurChain : IsSavedChainWord stPre (BitVec.ofNat 64 (entryRsp - 8)) 1 := Or.inl hM8.2.2.1.symm
+                    have hCsPre : CallStackInv img x64Mir symTbl dataSpec lay prof hw wits stPre entryRsp entryRbp retPC
+                        frames :=
+                      callStackInv_of_bytes_eq img x64Mir symTbl dataSpec lay prof hw wits st stPre frames entryRsp
+                          entryRbp
+                        retPC hCs (fun _ _ _ _ => rfl)
+                    have hChainWords := callStackInv_chainWords img x64Mir symTbl dataSpec lay prof hw wits stPre frames
+                      entryRsp entryRbp retPC (Exists.intro 2 (Or.inr (Exists.intro _ (And.intro hCurChain hM8.2.2.2))))
+                      hCsPre
+                    have hNotCur := hDisjA.2.2.1 (BitVec.ofNat 64 (entryRsp - 8)) 1 hCurChain
+                    rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)] at hNotCur
+                    refine And.intro hDisjA.2.1 (And.intro (fun hIn => hNotCur (by have := hM8.2.1; omega)) ?_)
+                    intro bp hbp
+                    cases List.mem_map.mp hbp with
+                    | intro cf hcf =>
+                      have h2 := hcf.2; subst h2
+                      have hW := hChainWords cf hcf.1
+                      cases hW.2.2.2 with
+                      | intro d hd =>
+                        have hNotCf := hDisjA.2.2.1 (BitVec.ofNat 64 (cf.callerEntryRsp - 8)) d hd
+                        rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by have := hW.1; have := hW.2.1; omega)] at hNotCf
+                        exact hNotCf
+                  . simp only [hSz, reduceIte] at hoff; omega
+                | _ => rw [hRdi] at hoff; dsimp only at hoff; omega
+              . simp only [beq_false_of_ne hAl, Bool.false_eq_true, reduceIte]; exact hQ r
             · -- `nonzeroOk`
               intro r hr; dsimp only at hr
               cases hMC : abi.mayCollect with
@@ -14992,257 +14308,16 @@ private theorem callRel32_runtime_preserves_one
                       rw [hCl] at hT; cases hT
                     rw [hClobPres p.1 hNotMem]
                     have hJ := hInv.base.jtblBoundOk; rw [hJb] at hJ; exact hJ
-            · -- `heapDisjRwConst`
-              intro r bnd hp off hoff iv hiv; dsimp only at hp
-              by_cases hAl : stub.sym = "rt_alloc_slow"
-              · have hAlT : (stub.sym == "rt_alloc_slow") = true := beq_iff_eq.mpr hAl
-                simp only [hAlT, ↓reduceIte, provGet_provSet] at hp
-                by_cases hRax : r = Reg64.rax
-                · subst hRax; simp only [beq_self_eq_true, ↓reduceIte] at hp
-                  have hBndEq : bnd = (match provGet abs.prov Reg64.rdi with | .const64 v _ => if v.toNat ≤ 65536 then v.toNat else 0 | _ => 0) := by
-                    rcases hp with h | h
-                    · cases h; rfl
-                    · cases h
-                  rw [hBndEq] at hoff
-                  cases hRdi : provGet abs.prov Reg64.rdi with
-                  | const64 sz b =>
-                    rw [hRdi] at hoff
-                    by_cases hSz : sz.toNat ≤ 65536
-                    · simp only [hSz, ↓reduceIte] at hoff
-                      have hRdiVal := hInv.base.constProv Reg64.rdi sz b hRdi
-                      have hAbiRdi : abi.argRegs = [Reg64.rdi] := by
-                        rw [hAl] at hAbi; unfold lookupHelperAbi at hAbi; cases hAbi; rfl
-                      have hArgsEq : abi.argRegs.map st.regs = [Val64.defined sz] := by
-                        rw [hAbiRdi]; simp [hRdiVal]
-                      exact (hAllocDisj hAl sz hArgsEq hSz off hoff).1 iv hiv
-                    · simp only [hSz, ↓reduceIte] at hoff; omega
-                  | _ => rw [hRdi] at hoff; dsimp only at hoff; omega
-                · have hRaxF : (r == Reg64.rax) = false := beq_false_of_ne hRax
-                  simp only [hRaxF, Bool.false_eq_true, ↓reduceIte] at hp
-                  have hMcT : abi.mayCollect = true := by rw [hAl] at hAbi; unfold lookupHelperAbi at hAbi; cases hAbi; rfl
-                  simp only [hMcT, ↓reduceIte] at hp
-                  rcases provGet_filter_valSafe abs.prov r with hU | ⟨_, _, _, hV⟩
-                  · rcases hp with h | h <;> (rw [hU] at h; cases h)
-                  · rcases hp with h | h <;> (rw [hV] at h; cases h)
-              · have hAlF : (stub.sym == "rt_alloc_slow") = false := beq_false_of_ne hAl
-                simp only [hAlF, Bool.false_eq_true, ↓reduceIte] at hp
-                cases hMC : abi.mayCollect with
-                | true =>
-                  simp only [hMC, ↓reduceIte] at hp
-                  rcases provGet_filter_valSafe abs.prov r with hU | ⟨_, _, _, hV⟩
-                  · rcases hp with h | h <;> (rw [hU] at h; cases h)
-                  · rcases hp with h | h <;> (rw [hV] at h; cases h)
-                | false =>
-                  simp only [hMC, Bool.false_eq_true, ↓reduceIte] at hp
-                  rw [provGet_filter_key abs.prov (fun k => !abi.clobberRegs.contains k) r] at hp
-                  cases hCl : abi.clobberRegs.contains r with
-                  | true => simp only [hCl, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hp; rcases hp with h | h <;> cases h
-                  | false =>
-                    simp only [hCl, Bool.not_false, ↓reduceIte] at hp
-                    have hNotMem : r ∉ abi.clobberRegs := fun hm => by
-                      have hT : abi.clobberRegs.contains r = true := List.contains_iff_exists_mem_beq.mpr ⟨r, hm, beq_self_eq_true r⟩
-                      rw [hCl] at hT; cases hT
-                    rw [hClobPres r hNotMem]; exact hInv.base.heapDisjRwConst r bnd hp off hoff iv hiv
-            · -- `tcDisjRwConst`
-              intro r hp; dsimp only at hp
-              have hp0 : provGet (if abi.mayCollect then abs.prov.filter (fun p => isRootReg p.1 && p.2 == .valSafe) else abs.prov.filter (fun p => !abi.clobberRegs.contains p.1)) r = .tcBase := by
-                cases hAl : (stub.sym == "rt_alloc_slow") with
-                | false => simp only [hAl, Bool.false_eq_true, ↓reduceIte] at hp; exact hp
-                | true =>
-                  simp only [hAl, ↓reduceIte, provGet_provSet] at hp
-                  split at hp
-                  · cases hp
-                  · exact hp
-              cases hMC : abi.mayCollect with
-              | true =>
-                simp only [hMC, ↓reduceIte] at hp0
-                rcases provGet_filter_valSafe abs.prov r with hU | ⟨_, _, _, hV⟩
-                · rw [hU] at hp0; cases hp0
-                · rw [hV] at hp0; cases hp0
-              | false =>
-                simp only [hMC, Bool.false_eq_true, ↓reduceIte] at hp0
-                rw [provGet_filter_key abs.prov (fun k => !abi.clobberRegs.contains k) r] at hp0
-                cases hCl : abi.clobberRegs.contains r with
-                | true => simp only [hCl, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hp0; cases hp0
-                | false =>
-                  simp only [hCl, Bool.not_false, ↓reduceIte] at hp0
-                  have hNotMem : r ∉ abi.clobberRegs := fun hm => by
-                    have hT : abi.clobberRegs.contains r = true := List.contains_iff_exists_mem_beq.mpr ⟨r, hm, beq_self_eq_true r⟩
-                    rw [hCl] at hT; cases hT
-                  rw [hClobPres r hNotMem]; exact hInv.base.tcDisjRwConst r hp0
             · exact hInv.base.bmi2Ok
             · exact hJitM.1
             · exact hJitM.2.1
             · exact hRxM
             · exact hRwCM
-            · -- `jtblBaseOk`
-              intro r t hp; dsimp only at hp
-              have hp0 : provGet (if abi.mayCollect then abs.prov.filter (fun p => isRootReg p.1 && p.2 == .valSafe) else abs.prov.filter (fun p => !abi.clobberRegs.contains p.1)) r = .jtblBase t := by
-                cases hAl : (stub.sym == "rt_alloc_slow") with
-                | false => simp only [hAl, Bool.false_eq_true, ↓reduceIte] at hp; exact hp
-                | true =>
-                  simp only [hAl, ↓reduceIte, provGet_provSet] at hp
-                  split at hp
-                  · cases hp
-                  · exact hp
-              cases hMC : abi.mayCollect with
-              | true =>
-                simp only [hMC, ↓reduceIte] at hp0
-                rcases provGet_filter_valSafe abs.prov r with hU | ⟨_, _, _, hV⟩
-                · rw [hU] at hp0; cases hp0
-                · rw [hV] at hp0; cases hp0
-              | false =>
-                simp only [hMC, Bool.false_eq_true, ↓reduceIte] at hp0
-                rw [provGet_filter_key abs.prov (fun k => !abi.clobberRegs.contains k) r] at hp0
-                cases hCl : abi.clobberRegs.contains r with
-                | true => simp only [hCl, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hp0; cases hp0
-                | false =>
-                  simp only [hCl, Bool.not_false, ↓reduceIte] at hp0
-                  have hNotMem : r ∉ abi.clobberRegs := fun hm => by
-                    have hT : abi.clobberRegs.contains r = true := List.contains_iff_exists_mem_beq.mpr ⟨r, hm, beq_self_eq_true r⟩
-                    rw [hCl] at hT; cases hT
-                  rw [hClobPres r hNotMem]; exact hInv.jtblBaseOk r t hp0
-            · -- `jtblEntryOk`
-              intro r t hp; dsimp only at hp
-              have hp0 : provGet (if abi.mayCollect then abs.prov.filter (fun p => isRootReg p.1 && p.2 == .valSafe) else abs.prov.filter (fun p => !abi.clobberRegs.contains p.1)) r = .jtblEntryChecked t := by
-                cases hAl : (stub.sym == "rt_alloc_slow") with
-                | false => simp only [hAl, Bool.false_eq_true, ↓reduceIte] at hp; exact hp
-                | true =>
-                  simp only [hAl, ↓reduceIte, provGet_provSet] at hp
-                  split at hp
-                  · cases hp
-                  · exact hp
-              cases hMC : abi.mayCollect with
-              | true =>
-                simp only [hMC, ↓reduceIte] at hp0
-                rcases provGet_filter_valSafe abs.prov r with hU | ⟨_, _, _, hV⟩
-                · rw [hU] at hp0; cases hp0
-                · rw [hV] at hp0; cases hp0
-              | false =>
-                simp only [hMC, Bool.false_eq_true, ↓reduceIte] at hp0
-                rw [provGet_filter_key abs.prov (fun k => !abi.clobberRegs.contains k) r] at hp0
-                cases hCl : abi.clobberRegs.contains r with
-                | true => simp only [hCl, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hp0; cases hp0
-                | false =>
-                  simp only [hCl, Bool.not_false, ↓reduceIte] at hp0
-                  have hNotMem : r ∉ abi.clobberRegs := fun hm => by
-                    have hT : abi.clobberRegs.contains r = true := List.contains_iff_exists_mem_beq.mpr ⟨r, hm, beq_self_eq_true r⟩
-                    rw [hCl] at hT; cases hT
-                  rw [hClobPres r hNotMem]; exact hInv.jtblEntryOk r t hp0
             · exact fun h => by cases h
             · trivial
             · trivial
             · exact hNotNoRet
-            · -- `heapDisjExtra`
-              intro r bnd hp off hoff; dsimp only at hp
-              by_cases hAl : stub.sym = "rt_alloc_slow"
-              · have hAlT : (stub.sym == "rt_alloc_slow") = true := beq_iff_eq.mpr hAl
-                simp only [hAlT, ↓reduceIte, provGet_provSet] at hp
-                by_cases hRax : r = Reg64.rax
-                · subst hRax; simp only [beq_self_eq_true, ↓reduceIte] at hp
-                  have hBndEq : bnd = (match provGet abs.prov Reg64.rdi with | .const64 v _ => if v.toNat ≤ 65536 then v.toNat else 0 | _ => 0) := by
-                    rcases hp with h | h
-                    · cases h; rfl
-                    · cases h
-                  rw [hBndEq] at hoff
-                  cases hRdi : provGet abs.prov Reg64.rdi with
-                  | const64 sz b =>
-                    rw [hRdi] at hoff
-                    by_cases hSz : sz.toNat ≤ 65536
-                    · simp only [hSz, ↓reduceIte] at hoff
-                      have hRdiVal := hInv.base.constProv Reg64.rdi sz b hRdi
-                      have hAbiRdi : abi.argRegs = [Reg64.rdi] := by
-                        rw [hAl] at hAbi; unfold lookupHelperAbi at hAbi; cases hAbi; rfl
-                      have hMcT : abi.mayCollect = true := by
-                        rw [hAl] at hAbi; unfold lookupHelperAbi at hAbi; cases hAbi; rfl
-                      have hArgsEq : abi.argRegs.map st.regs = [Val64.defined sz] := by
-                        rw [hAbiRdi]; simp [hRdiVal]
-                      have hDisjA := hAllocDisj hAl sz hArgsEq hSz off hoff
-                      have hFr : abs.fs.mode = .framed := by
-                        unfold checkHelperCallBoundary at hBnd; dsimp only at hBnd
-                        split at hBnd
-                        · cases hBnd
-                        · cases hM : abs.fs.mode with
-                          | framed => rfl
-                          | unframed => rw [hM] at hBnd; cases hBnd
-                          | trapTail => rw [hM] at hBnd; cases hBnd
-                      rw [hFr] at hMode
-                      have hM8 := framed_rbpRel_neg8 abs.fs.rbpRel hMode
-                      have hCurChain : IsSavedChainWord stPre (BitVec.ofNat 64 (entryRsp - 8)) 1 :=
-                        Or.inl hM8.2.2.1.symm
-                      have hStart : ∃ d0, IsSavedChainWord stPre entryRbp.val d0 :=
-                        ⟨2, Or.inr ⟨BitVec.ofNat 64 (entryRsp - 8), hCurChain, hM8.2.2.2⟩⟩
-                      have hCsPre : CallStackInv img x64Mir symTbl dataSpec lay prof hw wits stPre entryRsp entryRbp retPC frames :=
-                        callStackInv_of_bytes_eq img x64Mir symTbl dataSpec lay prof hw wits st stPre frames entryRsp entryRbp retPC hCs (fun _ _ _ _ => rfl)
-                      have hChainWords := callStackInv_chainWords img x64Mir symTbl dataSpec lay prof hw wits stPre frames entryRsp entryRbp retPC hStart hCsPre
-                      have hCurNat : (BitVec.ofNat 64 (entryRsp - 8)).toNat = entryRsp - 8 := by
-                        rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
-                      have hNotCur := hDisjA.2.2.1 (BitVec.ofNat 64 (entryRsp - 8)) 1 hCurChain
-                      rw [hCurNat] at hNotCur
-                      refine ⟨hDisjA.2.1, fun hIn => hNotCur (by have := hM8.2.1; omega), ?_⟩
-                      intro bp hbp
-                      rw [List.mem_map] at hbp; obtain ⟨cf, hcf, rfl⟩ := hbp
-                      obtain ⟨hCfLo, hCfHi, _, d, hd⟩ := hChainWords cf hcf
-                      have hNotCf := hDisjA.2.2.1 (BitVec.ofNat 64 (cf.callerEntryRsp - 8)) d hd
-                      have hCfNat : (BitVec.ofNat 64 (cf.callerEntryRsp - 8)).toNat = cf.callerEntryRsp - 8 := by
-                        rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
-                      rw [hCfNat] at hNotCf; exact hNotCf
-                    · simp only [hSz, ↓reduceIte] at hoff; omega
-                  | _ => rw [hRdi] at hoff; dsimp only at hoff; omega
-                · have hRaxF : (r == Reg64.rax) = false := beq_false_of_ne hRax
-                  simp only [hRaxF, Bool.false_eq_true, ↓reduceIte] at hp
-                  have hMcT : abi.mayCollect = true := by rw [hAl] at hAbi; unfold lookupHelperAbi at hAbi; cases hAbi; rfl
-                  simp only [hMcT, ↓reduceIte] at hp
-                  rcases provGet_filter_valSafe abs.prov r with hU | ⟨_, _, _, hV⟩
-                  · rcases hp with h | h <;> (rw [hU] at h; cases h)
-                  · rcases hp with h | h <;> (rw [hV] at h; cases h)
-              · have hAlF : (stub.sym == "rt_alloc_slow") = false := beq_false_of_ne hAl
-                simp only [hAlF, Bool.false_eq_true, ↓reduceIte] at hp
-                cases hMC : abi.mayCollect with
-                | true =>
-                  simp only [hMC, ↓reduceIte] at hp
-                  rcases provGet_filter_valSafe abs.prov r with hU | ⟨_, _, _, hV⟩
-                  · rcases hp with h | h <;> (rw [hU] at h; cases h)
-                  · rcases hp with h | h <;> (rw [hV] at h; cases h)
-                | false =>
-                  simp only [hMC, Bool.false_eq_true, ↓reduceIte] at hp
-                  rw [provGet_filter_key abs.prov (fun k => !abi.clobberRegs.contains k) r] at hp
-                  cases hCl : abi.clobberRegs.contains r with
-                  | true => simp only [hCl, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hp; rcases hp with h | h <;> cases h
-                  | false =>
-                    simp only [hCl, Bool.not_false, ↓reduceIte] at hp
-                    have hNotMem : r ∉ abi.clobberRegs := fun hm => by
-                      have hT : abi.clobberRegs.contains r = true := List.contains_iff_exists_mem_beq.mpr ⟨r, hm, beq_self_eq_true r⟩
-                      rw [hCl] at hT; cases hT
-                    rw [hClobPres r hNotMem]; exact hInv.heapDisjExtra r bnd hp off hoff
             · exact hInv.chainBpsAbove
-            · -- `tcDisjExtra`
-              intro r hp; dsimp only at hp
-              have hp0 : provGet (if abi.mayCollect then abs.prov.filter (fun p => isRootReg p.1 && p.2 == .valSafe) else abs.prov.filter (fun p => !abi.clobberRegs.contains p.1)) r = .tcBase := by
-                cases hAl : (stub.sym == "rt_alloc_slow") with
-                | false => simp only [hAl, Bool.false_eq_true, ↓reduceIte] at hp; exact hp
-                | true =>
-                  simp only [hAl, ↓reduceIte, provGet_provSet] at hp
-                  split at hp
-                  · cases hp
-                  · exact hp
-              cases hMC : abi.mayCollect with
-              | true =>
-                simp only [hMC, ↓reduceIte] at hp0
-                rcases provGet_filter_valSafe abs.prov r with hU | ⟨_, _, _, hV⟩
-                · rw [hU] at hp0; cases hp0
-                · rw [hV] at hp0; cases hp0
-              | false =>
-                simp only [hMC, Bool.false_eq_true, ↓reduceIte] at hp0
-                rw [provGet_filter_key abs.prov (fun k => !abi.clobberRegs.contains k) r] at hp0
-                cases hCl : abi.clobberRegs.contains r with
-                | true => simp only [hCl, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hp0; cases hp0
-                | false =>
-                  simp only [hCl, Bool.not_false, ↓reduceIte] at hp0
-                  have hNotMem : r ∉ abi.clobberRegs := fun hm => by
-                    have hT : abi.clobberRegs.contains r = true := List.contains_iff_exists_mem_beq.mpr ⟨r, hm, beq_self_eq_true r⟩
-                    rw [hCl] at hT; cases hT
-                  rw [hClobPres r hNotMem]; exact hInv.tcDisjExtra r hp0
             · exact hTcSelfM
             · -- `stackFrameOk`
               dsimp only
@@ -16523,12 +15598,10 @@ private theorem stepX64Elf_at_special
     simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]; omega
   have hLenEq : st.mach.rip.toNat - elfBaseVA + len - (st.mach.rip.toNat - elfBaseVA) = len := Nat.add_sub_cancel_left _ _
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
-  · intro rel h; subst h
-    simp only [stepX64Elf, hStat, hNoUb, Option.isSome_none, Bool.or_self, Bool.false_eq_true, ↓reduceIte, hNotOob, hDec, hLenEq]
-  · intro rel h; subst h
-    simp only [stepX64Elf, hStat, hNoUb, Option.isSome_none, Bool.or_self, Bool.false_eq_true, ↓reduceIte, hNotOob, hDec, hLenEq]
-  · intro rel h; subst h
-    simp only [stepX64Elf, hStat, hNoUb, Option.isSome_none, Bool.or_self, Bool.false_eq_true, ↓reduceIte, hNotOob, hDec, hLenEq]
+  iterate 3
+    . intro rel h; subst h
+      simp only [stepX64Elf, hStat, hNoUb, Option.isSome_none, Bool.or_self, Bool.false_eq_true, reduceIte, hNotOob,
+          hDec, hLenEq]
   · intro cc rel h; subst h
     simp only [stepX64Elf, hStat, hNoUb, Option.isSome_none, Bool.or_self, Bool.false_eq_true, ↓reduceIte, hNotOob, hDec, hLenEq]
   · intro cc rel h; subst h

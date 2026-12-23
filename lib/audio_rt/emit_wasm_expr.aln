@@ -15,6 +15,7 @@
     emit-inlined-body-with-env-dcur-safe emit-inlined-step)
 
   (import audio_rt.ir :as ir)
+  (import audio_rt.internal_helpers :as ih)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.sched :as sc)
   (import audio_rt.emit_common :as ec)
@@ -197,12 +198,8 @@
 
   ;; Lookup lexical IR variable `name` in `pl`, raising on an unbound variable.
   (def pool-lookup ((pl Pool) (name str)) -> i64
-    (let ((r (assoc-str (pool-env pl) name)))
+    (let ((r (ih/assoc-offset (pool-env pl) name)))
       (if (fx< r 0) (error (cat "audio_rt.emit_wasm_expr: unbound IR variable '" name "'")) r)))
-
-  ;; Lookup string key in an association list, returning -1 when absent.
-  (def- assoc-str ((xs (list (pair str i64))) (k str)) -> i64
-    (cond ((null xs) -1) ((equal (car (car xs)) k) (cdr (car xs))) (t (assoc-str (cdr xs) k))))
 
   ;; Return the ordered list of non-parameter local types allocated in `pl`.
   (def pool-finish-locals ((pl Pool)) -> (list i64) (reverse (pool-types pl)))
@@ -325,12 +322,8 @@
              (if (fx= eb-sh 0) sb1 (we/sb-op! (we/sb-i32-c! sb1 eb-sh) (we/OP-I32-SHL))))))
         (we/sb-op! (we/sb-i32-c! (emit-iexpr! sb pl idx) eb) (we/OP-I32-MUL)))))
 
-  ;; Push byte chunks from `xs` in order onto `sb`.
-  (def- sb-push-strs! ((sb !strbuf) (xs (list str))) -> !strbuf
-    (if (null xs) sb (sb-push-strs! (strbuf-push-str! sb (car xs)) (cdr xs))))
-
   ;; Concatenate a list of byte strings cleanly via one `!strbuf`.
-  (def- join-bytes ((xs (list str))) -> str (strbuf-to-str (sb-push-strs! (strbuf-new 256) xs)))
+  (def- join-bytes ((xs (list str))) -> str (strbuf-to-str (ih/append-chunks! (strbuf-new 256) xs)))
 
   ;; Emit memory address prefix folding non-negative constant addends into `memarg.offset` when every subterm
   ;; is proven non-negative and `addr + c * eb <= 2^31 - 1` (impossible to wrap across `2^32` in Wasm32!).
@@ -861,10 +854,6 @@
              ((sb2 !strbuf) (if (fx= lane 0) sb1 (we/sb-op! sb1 (we/OP-I32-ADD)))))
         (emit-hadd-i16x8! sb2 va (fx+ lane 1)))))
 
-  ;; Find block buffer region names for step `si`.
-  (def- blk-bufs-of ((bb (list (pair i64 (list str)))) (si i64)) -> (list str)
-    (cond ((null bb) nil) ((fx= (car (car bb)) si) (cdr (car bb))) (t (blk-bufs-of (cdr bb) si))))
-
   ;; True when `e` is a pure leaf that never touches scratch locals (`f0`/`d0`/`v0`) during `emit-expr!`.
   (def- scratch-free-leaf-p ((e ir/Expr)) -> bool
     (match e
@@ -905,25 +894,6 @@
                         (we/SIMD-V128-BITSELECT))))
         (_ sb))))
 
-  ;; Finite non-NaN literal value of `e` for type `ty`, or `nil`.
-  (def- finite-lit-val ((ty ir/Ty) (e ir/Expr)) -> (? f64)
-    (match ty
-      ((ir/TF32)
-       (match e
-         ((ir/XF32 b) (if (not (fx= (fxand b 2139095040) 2139095040)) (fe/f32-of-bits b) nil))
-         (_ nil)))
-      ((ir/TF32x4)
-       (match e
-         ((ir/XSplat (ir/TF32x4) (ir/XF32 b))
-          (if (not (fx= (fxand b 2139095040) 2139095040)) (fe/f32-of-bits b) nil))
-         (_ nil)))
-      ((ir/TF64) (match e ((ir/XF64 v) (if (and (f64= v v) (f64= (f64- v v) 0.0)) v nil)) (_ nil)))
-      ((ir/TF64x2)
-       (match e
-         ((ir/XSplat (ir/TF64x2) (ir/XF64 v)) (if (and (f64= v v) (f64= (f64- v v) 0.0)) v nil))
-         (_ nil)))
-      (_ nil)))
-
   ;; True when `e` is exact IEEE `+2.0` for float/vector type `ty`.
   (def- const-two-p ((ty ir/Ty) (e ir/Expr)) -> bool (ec/const-two-p ty e))
 
@@ -934,7 +904,7 @@
   ;; For SIMD types with non-zero finite `b`, `f32x4/f64x2.pmax(b, x)` / `.pmin(b, x)` is 1 single 0-ULP instruction!
   (def- emit-pm-denan! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (pl Pool)
                         (ty ir/Ty) (x ir/Expr) (b ir/Expr) (is-max bool)) -> !strbuf
-    (let ((nz (if-some (bv (finite-lit-val ty b)) (not (f64= bv 0.0)) nil)))
+    (let ((nz (if-some (bv (es/finite-float-lit ty b)) (not (f64= bv 0.0)) nil)))
       (if (and nz (or (equal ty (ir/TF32x4)) (equal ty (ir/TF64x2))))
         (let* (((s1 !strbuf) (emit-expr! sb p wml pl b))
                ((s2 !strbuf) (emit-expr! s1 p wml pl x)))
@@ -986,16 +956,16 @@
               (let (((s1 !strbuf) (we/sb-ltee! (emit-expr! sb p wml pl x) (scr-v0 sc))))
                 (we/sb-simd! (we/sb-lget! s1 (scr-v0 sc)) (we/SIMD-F64X2-ADD))))
              (_ (emit-fbin! (emit-expr! (emit-expr! sb p wml pl a) p wml pl b) pl op ty)))))
-        ((and (equal op (ir/FPmax)) (not (null (finite-lit-val ty b))) (not (null (denan-match-bound ty a b))))
+        ((and (equal op (ir/FPmax)) (not (null (es/finite-float-lit ty b))) (not (null (denan-match-bound ty a b))))
          (emit-pm-denan! sb p wml pl ty (or (denan-match-bound ty a b) a) b t))
-        ((and (equal op (ir/FPmin)) (not (null (finite-lit-val ty b))) (not (null (denan-match-bound ty a b))))
+        ((and (equal op (ir/FPmin)) (not (null (es/finite-float-lit ty b))) (not (null (denan-match-bound ty a b))))
          (emit-pm-denan! sb p wml pl ty (or (denan-match-bound ty a b) a) b nil))
-        ((and (equal op (ir/FPmin)) (not (null (finite-lit-val ty b)))
+        ((and (equal op (ir/FPmin)) (not (null (es/finite-float-lit ty b)))
               (match a
                 ((ir/XFBin (ir/FPmax) pty pa plo)
                  (and (equal pty ty)
-                      (not (null (finite-lit-val ty plo)))
-                      (not (f64> (or (finite-lit-val ty plo) 0.0) (or (finite-lit-val ty b) 0.0)))
+                      (not (null (es/finite-float-lit ty plo)))
+                      (not (f64> (or (es/finite-float-lit ty plo) 0.0) (or (es/finite-float-lit ty b) 0.0)))
                       (not (null (denan-match-bound ty pa b)))))
                 (_ nil)))
          (match a
@@ -1155,7 +1125,7 @@
         ((ir/XIn pt) (we/sb-lget! sb (nth pt (pool-ins pl))))
         ((ir/XDelayRead ln d) (emit-delay-read! sb p wml pl ln d))
         ((ir/XBlockIn pt j)
-         (let* ((rn (nth pt (blk-bufs-of (sc/program-block-bufs p) (pool-si pl))))
+         (let* ((rn (nth pt (es/block-buffer-regions (sc/program-block-bufs p) (pool-si pl))))
                 (addr (wl/wasm-region-addr p wml rn))
                 (ao (emit-addr-and-off pl addr j 4)))
            (we/sb-f32-ld! (strbuf-push-str! sb (car ao)) 2 (cdr ao)))))))
@@ -1182,7 +1152,7 @@
                                  2)
                                (we/OP-I32-SHL))))
           (we/sb-f32-ld! sb1 2 addr))
-        (let* ((wr-l (assoc-str (pool-dwr pl) ln))
+        (let* ((wr-l (ih/assoc-offset (pool-dwr pl) ln))
                (td (scr-i0 sc)) (tlo (scr-i1 sc)) (thi (scr-i2 sc))
                ((sb1 !strbuf) (we/sb-lset! (emit-expr! sb p wml pl d) td))
                ((sb2 !strbuf) (we/sb-lset! (we/sb-select! (we/sb-lget! (we/sb-i32-c! (we/sb-i32-c! sb1 0) 1) wr-l)) tlo))
@@ -1335,7 +1305,7 @@
              (pf1 (if (not recycle) pf
                     (match st
                       ((ir/SLet nm ty _)
-                       (let ((li (assoc-str (pool-env pl1) nm)))
+                       (let ((li (ih/assoc-offset (pool-env pl1) nm)))
                          (if (fx>= li 0) (w-sched-free pf (or (map-get lu idx) idx) (cons (ir-ty-to-wt ty) li)) pf)))
                       (_ pf))))
              (dying (if recycle (or (map-get pf1 idx) nil) nil))
@@ -1443,14 +1413,10 @@
       ((ir/SDelayWrite ln v)
        (let* ((addr (wl/wasm-region-addr p wml ln))
               (cur-l (or (map-get (pool-dcur pl) ln) -1))
-              (wr-l (assoc-str (pool-dwr pl) ln))
+              (wr-l (ih/assoc-offset (pool-dwr pl) ln))
               ((sb1 !strbuf) (we/sb-op! (we/sb-i32-c! (we/sb-lget! (strbuf-new 64) cur-l) 2) (we/OP-I32-SHL)))
               ((sb2 !strbuf) (we/sb-f32-st! (emit-expr! sb1 p wml pl v) 2 addr)))
          (cons (strbuf-to-str (we/sb-lset! (we/sb-i32-c! sb2 1) wr-l)) pl)))))
-
-  ;; Find 0-based index of delay line `rn` in `ds`, or -1.
-  (def- delay-idx ((ds (list sc/DelaySpec)) (rn str) (i i64)) -> i64
-    (cond ((null ds) -1) ((equal (sc/delayspec-region (car ds)) rn) i) (t (delay-idx (cdr ds) rn (fx+ i 1)))))
 
   ;; Allocate and load masked delay cursors (reusing segment-promoted `seg-dcur` O(1) map when present) + zeroed `wrote` flags.
   ;; Returns `(pair init-bytes (pair updated-pool temp-i32-locals-to-free))`.
@@ -1472,7 +1438,7 @@
                                     (PoolRec-nn-f32 pl2) (PoolRec-bfin pl2) (PoolRec-safe-ins pl2) (PoolRec-clocs pl2)))
                  (bs (strbuf-to-str (we/sb-lset! (we/sb-i32-c! (strbuf-new 8) 0) lw))))
             (init-step-delays p wml pl3 (cdr lns) seg-dcur (cons bs acc) (cons lw tmps)))
-          (let* ((di (delay-idx (sc/program-delays p) ln 0))
+          (let* ((di (es/delay-index (sc/program-delays p) ln 0))
                  (r (ir/kernel-find-region (sc/program-kernel p) ln))
                  (cap (if (null r) 1 (ir/region-count r)))
                  (soff (fx+ (wl/wasm-region-addr p wml (sc/program-sched p)) (fx* (fx+ 1 di) 4)))

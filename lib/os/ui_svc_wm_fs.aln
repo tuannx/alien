@@ -1,0 +1,767 @@
+;;; lib/os/ui_svc_wm_fs.aln -- AlienFS Desktop bridge, Space 1 catalog projection, and
+;;; host_fs_* / afs_* dispatch for the AlienOS Desktop Shell.
+;;;
+;;; Split from lib/os/ui_svc_wm.aln so cold desktop_wasm.aln can remain free of os.fs_*
+;;; transitive dependencies while preserving 100% of os.ui_svc_wm exports and native tests.
+
+(module os.ui_svc_wm_fs
+  (import result :as res)
+  (import os.ui_json_lite :as json)
+  (import os.access :as acc)
+  (import os.ui_svc_state :as svc)
+  (import os.ui_svc_io :as svcio)
+  (import os.ui_svc_ops :as svcops)
+  (import os.ui_svc_v2 :as v2)
+  (import os.ui_service :as uisvc)
+  (import os.ui_session_sm :as ssm)
+  (import os.fs_wire :as fsw)
+  (import os.fs_store :as fss)
+  (import os.fs_query :as fsq)
+  (import os.fs_desktop :as dfs)
+  (export
+    valid-nonce-p hex-to-bytes merge-map str-starts-with-p jm-bool seed-demo-catalog
+    ring-put put-host-resp host-json host-err bump-all-app-resets
+    prune-tile-auth-loop find-new-tile-job afs-mutating-op-p
+    apply-fs-catalog-projection fence-fs-handles init-dfs-on-boot
+    exec-host-fs-ctrl exec-app-fs-op check-live-ui-fs-op)
+
+  ;; Scan nonce bytes via os.ui_session_sm/os-ui-ssm-hex-lower-p, returning (all-hex . has-two-distinct).
+  (def- nonce-scan ((s str) (first i64) (i i64) (n i64) (diff bool)) -> (pair bool bool)
+    (if (fx>= i n) (cons t diff)
+      (let ((b (byte s i)))
+        (if (fx= (ssm/os-ui-ssm-hex-lower-p b) 1)
+          (nonce-scan s first (fx+ i 1) n (or diff (not (fx= b first))))
+          (cons nil nil)))))
+
+  ;; True when host_nonce or fs_nonce passes Lean-verified os.ui_session_sm/os-ui-ssm-boot-nonce-ok.
+  (def valid-nonce-p ((s str)) -> bool
+    (let ((n (len s)))
+      (if (fx<= n 0) nil
+        (let ((sc (nonce-scan s (byte s 0) 0 n nil)))
+          (fx= (ssm/os-ui-ssm-boot-nonce-ok n (if (car sc) 1 0) (if (cdr sc) 1 0)) 1)))))
+
+  ;; Decode one ASCII hex nibble to 0..15, or -1 on invalid byte.
+  (def- hex-nib ((c i64)) -> i64
+    (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48)) ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+          ((and (fx>= c 65) (fx<= c 70)) (fx- c 55)) (t -1)))
+
+  ;; Decode even-length hex string s into raw bytes without pulling in os.fs_desktop.
+  (def- hex-to-bytes-loop ((s str) (i i64) (n i64) (buf !strbuf)) -> (res/Result str str)
+    (if (fx>= i n) (res/Ok (strbuf-to-str buf))
+      (let ((hi (hex-nib (byte s i))) (lo (hex-nib (byte s (fx+ i 1)))))
+        (if (or (fx< hi 0) (fx< lo 0)) (res/Err "invalid hex byte")
+          (hex-to-bytes-loop s (fx+ i 2) n (strbuf-push-byte! buf (fxor (fxshl hi 4) lo)))))))
+
+  ;; Decode hex string s to raw bytes without pulling in os.fs_desktop.
+  (def hex-to-bytes ((s str)) -> (res/Result str str)
+    (let ((n (len s)))
+      (if (not (fx= (fxand n 1) 0)) (res/Err "odd hex length") (hex-to-bytes-loop s 0 n (strbuf-new (fxshr n 1))))))
+
+  ;; True when v is within [lo, SSM_MAX_ID] (lo=0 -> ts-ok, lo>=1 -> id-ok via os.ui_session_sm).
+  (def- safe-id-p ((v i64) (lo i64)) -> bool
+    (fx= (if (fx= lo 0) (ssm/os-ui-ssm-ts-ok v) (ssm/os-ui-ssm-id-ok v)) 1))
+
+  ;; Register demo FS catalog photo rows from a compact table.
+  (def- seed-fs-objs ((st svc/UiKernelState) (rows (list any))) -> svc/UiKernelState
+    (if (null rows) st
+      (let ((r (car rows)))
+        (seed-fs-objs (svcio/os-ui-svc-register-fs-obj st 1 (nth 0 r) (nth 1 r) 1 32 (nth 2 r) (nth 3 r) (nth 4 r) 3 (nth 5 r) 1 t)
+                      (cdr rows)))))
+
+  ;; Seed demo AlienFS user_photos catalog, Inspector demo grants and non-expansion certificates.
+  (def seed-demo-catalog ((st svc/UiKernelState)) -> svc/UiKernelState
+    (let* ((s1 (svcio/os-ui-svc-register-fs-slot st 3 1 10 1 1 t 63 27))
+           (s6 (seed-fs-objs s1 '((1 "cid-photo-1" 1 27 0 "sunrise.png") (2 "cid-photo-2" 1 27 0 "coastline.png")
+                                  (7 "cid-photo-7" 1 27 0 "beach.png") (9 "cid-photo-9" 1 27 0 "mountains.png")
+                                  (99 "cid-secret-99" 3 1 1 "secret.png"))))
+           (s8 (svcio/os-ui-svc-register-grant (svcio/os-ui-svc-register-grant s6 3 1 1 10 0) 6 1 7 77 0)))
+      (svcio/os-ui-svc-set-non-expand (svcio/os-ui-svc-set-non-expand s8 6 1 t) 3 1 t)))
+
+  ;; Safe bool read from parsed JSON map with default d.
+  (def jm-bool ((m any) (k str) (d bool)) -> bool
+    (if (and (mapp m) (has m k))
+      (let ((v (get m k)))
+        (and (not (null v)) (not (json/json-false-p v)) (not (json/json-null-p v)) (not (equal v 0))))
+      d))
+
+  ;; Merge all key-value pairs of src into dst.
+  (def- merge-map-loop ((ks (list str)) (src any) (dst any)) -> any
+    (if (null ks) dst (merge-map-loop (cdr ks) src (put dst (car ks) (get src (car ks))))))
+
+  ;; Merge string-keyed map src into dst.
+  (def merge-map ((dst any) (src any)) -> any
+    (merge-map-loop (map-keys src) src dst))
+
+  ;; True when string s starts with prefix pfx.
+  (def str-starts-with-p ((s str) (pfx str)) -> bool
+    (let ((n (len pfx))) (and (fx>= (len s) n) (equal (sub s 0 n) pfx))))
+
+  ;; Derive an unguessable 52-bit integer from SHA-256(host_token "|" tag "|" seq).
+  (def- mac-handle-52 ((tok str) (tag str) (seq i64)) -> i64
+    (let ((dg (sha256 (cat tok "|" tag "|" (str seq)))))
+      (fx+ (fxshl (fxand (byte dg 0) 15) 48)
+           (fx+ (fxshl (byte dg 1) 40)
+                (fx+ (fxshl (byte dg 2) 32)
+                     (fx+ (fxshl (byte dg 3) 24)
+                          (fx+ (fxshl (byte dg 4) 16) (fx+ (fxshl (byte dg 5) 8) (byte dg 6)))))))))
+
+  ;; Count elements in an integer key list.
+  (def- key-list-len ((xs (list i64)) (acc i64)) -> i64
+    (if (null xs) acc (key-list-len (cdr xs) (fx+ acc 1))))
+
+  ;; Store value v in a bounded FIFO MAC-handle ring inside state map g; returns (g1 . hid).
+  (def ring-put ((g any) (seq-k str) (map-k str) (keys-k str) (tag str) (odd? bool) (cap i64) (v any))
+      -> (pair any i64)
+    (let* ((seq (get g seq-k))
+           (m52 (fxand (mac-handle-52 (get g "host_token") tag seq) 4503599627370494))
+           (hid
+             (cond
+               (odd? (let ((h0 (fxor m52 1))) (if (fx< h0 3) 3 h0)))
+               ((fx= m52 0) 2)
+               (t m52)))
+           (m0 (put (get g map-k) hid v))
+           (ks0 (append (get g keys-k) (list hid)))
+           (pr (if (fx> (key-list-len ks0 0) cap)
+                 (cons (if (fx= (car ks0) hid) m0 (del m0 (car ks0))) (cdr ks0))
+                 (cons m0 ks0))))
+      (cons (put (put (put g seq-k (fx+ seq 1)) map-k (car pr)) keys-k (cdr pr)) hid)))
+
+  ;; Store a host response string under an odd 52-bit MAC handle (ring max 16).
+  (def put-host-resp ((g any) (payload str)) -> (pair any i64)
+    (ring-put g "next_host_rid" "host_resps" "host_resp_keys" "host" t 16 payload))
+
+  ;; Stringify map m and store under a host response handle.
+  (def host-json ((g any) (m any)) -> (pair any i64)
+    (put-host-resp g (json/stringify m)))
+
+  ;; Store standard host error JSON under a host response handle.
+  (def host-err ((g any) (code str) (detail str)) -> (pair any i64)
+    (host-json g (map "ok" nil "code" code "detail" detail)))
+
+  ;; Increment reset-gen on every non-host app endpoint so lock/quarantine fences invalidate handles.
+  (def- bump-resets-loop ((sv uisvc/UiServiceState) (eps (list str))) -> uisvc/UiServiceState
+    (if (null eps) sv
+      (bump-resets-loop (uisvc/os-ui-service-bump-reset-gen sv (car eps)) (cdr eps))))
+
+  ;; Bump reset generation on all 6 non-host app endpoints.
+  (def bump-all-app-resets ((sv uisvc/UiServiceState)) -> uisvc/UiServiceState
+    (bump-resets-loop sv '("alien-files" "alien-term" "alien-browser" "alien-pic" "sec-inspector" "ui-decode")))
+
+  ;; Update domains, tile-jobs, tile-resident, and fs-catalog on UiKernelState atomically.
+  (def- kst-with-fs-sync ((st svc/UiKernelState) (doms any) (tj any) (tr any) (fc (map str any)))
+      -> svc/UiKernelState
+    (svc/st-set-f (svc/st-set-f (svc/st-set-f (svc/st-set-f st 10 doms) 12 tj) 13 tr) 14 fc))
+
+  ;; Update g with DesktopFsState and cached mount-phase / load-active metadata fields.
+  (def- g-set-dfs ((g any) (dstate dfs/DesktopFsState)) -> any
+    (put (put (put g "fs" dstate) "fs_mount_phase" (dfs/desktopfsstate-mount-phase dstate))
+         "fs_load_active" (fx> (dfs/desktopfsstate-load-expected-len dstate) 0)))
+
+  ;; Initialize or preserve DesktopFsState on boot/reboot, returning (dfs0 . mount-phase-str).
+  (def init-dfs-on-boot ((already bool) (prev any) (usable-bytes i64)) -> (pair dfs/DesktopFsState str)
+    (let ((d0 (if (and already (has prev "fs") (not (null (get prev "fs"))))
+                (dfs/os-fs-desktop-load-abort (get prev "fs"))
+                (dfs/os-fs-desktop-new-awaiting usable-bytes))))
+      (cons d0 (dfs/desktopfsstate-mount-phase d0))))
+
+  ;; Convert a list of DesktopVal values to a JSON vector in O(n) via single-pass reverse + rev-list-to-vec.
+  (def- dv-list-to-vec ((xs (list dfs/DesktopVal)) (d i64) (acc (list any))) -> (vec any)
+    (if (null xs) (svc/rev-list-to-vec acc) (dv-list-to-vec (cdr xs) d (cons (dv-to-json (car xs) d) acc))))
+
+  ;; Convert a DesktopVal map to a JSON map (bounded depth <= 16).
+  (def- dv-map-loop ((ks (list str)) (src (map str dfs/DesktopVal)) (d i64) (dst (map str any))) -> (map str any)
+    (if (null ks) dst
+      (let ((k (car ks))) (dv-map-loop (cdr ks) src d (put dst k (dv-to-json (get src k) d))))))
+
+  ;; Convert a DesktopVal to a JSON-serializable value (depth bounded to 16).
+  (def- dv-to-json ((cur dfs/DesktopVal) (d i64)) -> any
+    (if (fx<= d 0) (json/json-null)
+      (match cur
+        ((dfs/DvBool b) (if b t (json/json-false)))
+        ((dfs/DvI64 n) n)
+        ((dfs/DvStr s) s)
+        ((dfs/DvList xs) (dv-list-to-vec xs (fx- d 1) nil))
+        ((dfs/DvMap m) (dv-map-loop (map-keys m) m (fx- d 1) (map))))))
+
+  ;; Convert a DesktopVal map to a JSON-serializable map.
+  (def- dv-map-to-json ((m (map str dfs/DesktopVal))) -> any
+    (dv-map-loop (map-keys m) m 16 (map)))
+
+  ;; Build JSON response string from a DesktopFsOut result.
+  (def- dfs-out-json ((out dfs/DesktopFsOut)) -> str
+    (let* ((base (dv-map-to-json (dfs/desktopfsout-payload out)))
+           (m1 (merge-map base (map "ok" (if (dfs/desktopfsout-ok out) t (json/json-false))
+                                    "code" (dfs/desktopfsout-code out)
+                                    "outcome_kind" (dfs/desktopfsout-outcome-kind out)
+                                    "media_changed" (if (dfs/desktopfsout-media-changed out) t (json/json-false))
+                                    "dirty" (if (dfs/desktopfsout-dirty out) t (json/json-false)))))
+           (m2 (if (dfs/desktopfsout-ok out) m1 (put m1 "detail" (dfs/desktopfsout-detail out)))))
+      (json/stringify m2)))
+
+  ;; Collect string elements from a JSON vector strictly.
+  (def- jm-vec-strs-strict ((v any) (i i64) (n i64) (acc (list str))) -> (pair bool (list str))
+    (if (fx>= i n) (cons t (reverse acc))
+      (let ((el (vec-ref v i)))
+        (if (stringp el) (jm-vec-strs-strict v (fx+ i 1) n (cons el acc)) (cons nil nil)))))
+
+  ;; Collect string elements from a JSON list strictly.
+  (def- jm-pair-strs-strict ((xs any) (acc (list str))) -> (pair bool (list str))
+    (cond ((null xs) (cons t (reverse acc)))
+          ((not (pairp xs)) (cons nil nil))
+          ((stringp (car xs)) (jm-pair-strs-strict (cdr xs) (cons (car xs) acc)))
+          (t (cons nil nil))))
+
+  ;; Strictly parse optional JSON string array.
+  (def- jm-opt-str-list ((m any) (k str)) -> (pair bool (list str))
+    (if (or (not (mapp m)) (not (has m k))) (cons t nil)
+      (let ((v (get m k)))
+        (cond ((vecp v) (jm-vec-strs-strict v 0 (vec-len v) nil))
+              ((or (null v) (pairp v)) (jm-pair-strs-strict v nil))
+              (t (cons nil nil))))))
+
+  ;; Strictly copy string->string entries from a JSON map.
+  (def- jm-str-map-strict ((ks (list any)) (src any) (acc (map str str))) -> (pair bool (map str str))
+    (if (null ks) (cons t acc)
+      (let* ((ek (car ks)) (ev (get src ek)))
+        (if (and (stringp ek) (stringp ev)) (jm-str-map-strict (cdr ks) src (put acc ek ev)) (cons nil (map))))))
+
+  ;; Strictly parse optional JSON string->string map.
+  (def- jm-opt-str-map ((m any) (k str)) -> (pair bool (map str str))
+    (if (or (not (mapp m)) (not (has m k))) (cons t (map))
+      (let ((src (get m k)))
+        (if (mapp src) (jm-str-map-strict (map-keys src) src (map)) (cons nil (map))))))
+
+  ;; Strictly validate one field of JSON map m against kind tag (1..8).
+  (def- valid-field-p ((m any) (k str) (kind i64)) -> bool
+    (let ((pres (and (mapp m) (has m k))))
+      (cond
+        ((and (not pres) (or (fx= kind 3) (fx= kind 7) (fx= kind 8))) nil)
+        ((not pres) t)
+        (t (let ((v (get m k)))
+             (cond
+               ((or (fx= kind 1) (fx= kind 8)) (fixnump v))
+               ((or (fx= kind 2) (fx= kind 3)) (stringp v))
+               ((fx= kind 4) (or (eq v t) (null v) (eq v 'json-true) (json/json-false-p v)))
+               ((or (fx= kind 5) (fx= kind 7)) (car (jm-opt-str-list m k)))
+               ((fx= kind 6) (car (jm-opt-str-map m k)))
+               (t nil)))))))
+
+  ;; Parse next key:kind pair from compact spec string and validate against m.
+  (def- valid-spec-loop ((m any) (sp str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let* ((ci (string-find sp ":" i))
+             (cm (string-find sp "," (fx+ ci 1)))
+             (k (sub sp i ci))
+             (kind (fx- (byte sp (fx+ ci 1)) 48)))
+        (if (not (valid-field-p m k kind)) nil
+          (valid-spec-loop m sp (if (fx< cm 0) n (fx+ cm 1)) n)))))
+
+  ;; Validate JSON map m against compact comma-separated "key:kind" rule string.
+  (def- valid-spec-p ((m any) (sp str)) -> bool (valid-spec-loop m sp 0 (len sp)))
+
+  ;; Validate optional now_ms on any host_fs_* request via os.ui_session_sm/os-ui-ssm-clock-ok.
+  (def- host-fs-now-check ((m any) (cur-now i64)) -> (pair bool i64)
+    (if (not (valid-field-p m "now_ms" 1)) (cons nil -1)
+      (let ((v (svc/m-i64 m "now_ms" cur-now)))
+        (if (fx= (ssm/os-ui-ssm-clock-ok 1 cur-now v v) 1) (cons t v) (cons nil -1)))))
+
+  ;; Copy non-Space-1 entries from fs-catalog.
+  (def- purge-space1-catalog ((ks (list str)) (fc any) (acc any)) -> any
+    (if (null ks) acc
+      (let* ((k (car ks)) (v (get fc k))
+             (drop-p (or (str-starts-with-p k "obj:1:")
+                         (and (str-starts-with-p k "slot:") (mapp v) (has v "space_id") (equal (get v "space_id") 1)))))
+        (purge-space1-catalog (cdr ks) fc (if drop-p acc (put acc k v))))))
+
+  ;; Register live Space 1 projected objects into UiKernelState fs-catalog.
+  (def- apply-proj-objs ((st svc/UiKernelState) (objs (list dfs/DesktopObjProj))) -> svc/UiKernelState
+    (if (null objs) st
+      (let ((o (car objs)))
+        (apply-proj-objs
+          (svcio/os-ui-svc-register-fs-obj st 1 (dfs/desktopobjproj-obj-id o) (dfs/desktopobjproj-cid-hex o)
+            (dfs/desktopobjproj-policy-epoch o) (dfs/desktopobjproj-type-bit o) (dfs/desktopobjproj-conf-cls o)
+            (dfs/desktopobjproj-allowed-sinks o) (dfs/desktopobjproj-origin-foreign o)
+            (dfs/desktopobjproj-owner-dom o) (dfs/desktopobjproj-label o) (dfs/desktopobjproj-meta-rev o) t)
+          (cdr objs)))))
+
+  ;; Check whether a pinned tile job auth record still matches live Space 1 authority in FsStore.
+  (def- tile-job-still-valid-p ((dstate dfs/DesktopFsState) (pin (vec any))) -> bool
+    (let ((st (dfs/desktopfsstate-store dstate)) (ph (dfs/desktopfsstate-mount-phase dstate)))
+      (if (or (null st) (not (or (equal ph "writable") (equal ph "degraded_ro") (equal ph "mounted_pending_persist")))) nil
+        (let* ((sid (vec-ref pin 0)) (slid (vec-ref pin 1)) (sep (vec-ref pin 2)) (oep (vec-ref pin 3))
+               (oid (vec-ref pin 4)) (pep (vec-ref pin 5)) (cid (vec-ref pin 6))
+               (sp (fss/os-fs-get-space st sid)) (ct (fss/fsstore-cap-table st)))
+          (and (not (null sp)) (not (fsw/spacestate-op-revoked sp)) (fx= (fsw/spacestate-obj-epoch sp) oep)
+               (has ct slid) (acc/caprecord-active (get ct slid)) (fx= (acc/caprecord-slot-epoch (get ct slid)) sep)
+               (has (fsw/spacestate-entries sp) oid)
+               (let ((om (get (fsw/spacestate-entries sp) oid)))
+                 (and (fx= (fsw/objectmeta-policy-epoch om) pep)
+                      (equal (dfs/os-fs-desktop-bytes-to-hex (fsw/objectmeta-cid om)) cid))))))))
+
+  ;; Retire invalidated or completed Space 1 tile jobs and decrement tile-resident[dom].
+  (def- retire-tile-jobs-loop ((jids (list i64)) (dstate dfs/DesktopFsState) (tjobs (map i64 svc/UiObjectTileJob))
+                               (tres (map i64 i64)) (tauth (map i64 any)))
+      -> (pair (pair (map i64 svc/UiObjectTileJob) (map i64 i64)) (map i64 any))
+    (if (null jids) (cons (cons tjobs tres) tauth)
+      (let* ((jid (car jids)) (jb (get tjobs jid))
+             (retire-p (or (svc/uiobjecttilejob-cancelled jb)
+                           (and (has tauth jid) (not (tile-job-still-valid-p dstate (get tauth jid)))))))
+        (if (not retire-p)
+          (retire-tile-jobs-loop (cdr jids) dstate tjobs tres tauth)
+          (let* ((dom (svc/uiobjecttilejob-dom jb))
+                 (bytes (fx* (fx* (svc/uiobjecttilejob-w jb) (svc/uiobjecttilejob-h jb)) 4))
+                 (cur (if (has tres dom) (get tres dom) 0))
+                 (nxt (let ((v (fx- cur bytes))) (if (fx< v 0) 0 v))))
+            (retire-tile-jobs-loop (cdr jids) dstate (del tjobs jid) (put tres dom nxt) (del tauth jid)))))))
+
+  ;; Prune stale tile_job_auth sidecar entries no longer live in UiKernelState.tile-jobs.
+  (def prune-tile-auth-loop ((ks (list i64)) (tjobs (map i64 svc/UiObjectTileJob)) (tauth (map i64 any)))
+      -> (map i64 any)
+    (if (null ks) tauth
+      (let ((jid (car ks)))
+        (if (and (has tjobs jid) (not (svc/uiobjecttilejob-cancelled (get tjobs jid))))
+          (prune-tile-auth-loop (cdr ks) tjobs tauth)
+          (prune-tile-auth-loop (cdr ks) tjobs (del tauth jid))))))
+
+  ;; Monotonically join FsStore.domains[*] provenance tuples into UiKernelState.domains[*].
+  (def- sync-prov-loop ((ks (list i64)) (fs-doms (map i64 acc/DomainState)) (ui-doms (map i64 acc/DomainState)))
+      -> (map i64 acc/DomainState)
+    (if (null ks) ui-doms
+      (let ((did (car ks)))
+        (if (not (has ui-doms did)) (sync-prov-loop (cdr ks) fs-doms ui-doms)
+          (let* ((fd (get fs-doms did)) (ud (get ui-doms did))
+                 (hwm (let ((a (acc/domainstate-hwm-cls fd)) (b (acc/domainstate-hwm-cls ud))) (if (fx> a b) a b)))
+                 (fhwm (let ((a (acc/domainstate-foreign-hwm fd)) (b (acc/domainstate-foreign-hwm ud))) (if (fx> a b) a b)))
+                 (sk (fxand (acc/domainstate-sinks-ceil fd) (acc/domainstate-sinks-ceil ud)))
+                 (ud1 (acc/make-domainstate (acc/domainstate-dom-id ud) (acc/domainstate-name ud)
+                                            (acc/domainstate-gen ud) (acc/domainstate-untrusted ud)
+                                            hwm fhwm sk (acc/domainstate-slot-count ud))))
+            (sync-prov-loop (cdr ks) fs-doms (put ui-doms did ud1)))))))
+
+  ;; Synchronize live FsStore domain provenance and Space 1 catalog projection atomically onto UiKernelState.
+  (def apply-fs-catalog-projection ((st svc/UiKernelState) (dstate dfs/DesktopFsState) (tauth (map i64 any)))
+      -> (pair svc/UiKernelState (map i64 any))
+    (let* ((proj (dfs/os-fs-desktop-projection dstate))
+           (fc0 (svc/uikernelstate-fs-catalog st))
+           (fc1 (purge-space1-catalog (map-keys fc0) fc0 (map)))
+           (st0 (kst-with-fs-sync st (svc/uikernelstate-domains st) (svc/uikernelstate-tile-jobs st)
+                                  (svc/uikernelstate-tile-resident st) fc1))
+           (st1 (apply-proj-objs st0 (dfs/desktopcatalogprojection-objects proj)))
+           (fsl (dfs/desktopcatalogprojection-files-slot-id proj))
+           (st2 (if (fx> fsl 0)
+                  (let ((sr (svcio/os-ui-svc-register-fs-slot st1 3 1 fsl 1 (dfs/desktopcatalogprojection-files-slot-epoch proj)
+                              t (dfs/desktopcatalogprojection-files-op-mask proj) (dfs/desktopcatalogprojection-files-sink-mask proj))))
+                    (if (or (dfs/desktopcatalogprojection-space1-revoked proj) (not (dfs/desktopcatalogprojection-files-slot-active proj)))
+                      (svcio/os-ui-svc-revoke-fs-slot sr 3 1 fsl) sr))
+                  st1))
+           (fst (dfs/desktopfsstate-store dstate))
+           (doms1 (if (null fst) (svc/uikernelstate-domains st2)
+                    (sync-prov-loop (map-keys (fss/fsstore-domains fst)) (fss/fsstore-domains fst) (svc/uikernelstate-domains st2))))
+           (ret (retire-tile-jobs-loop (map-keys (svc/uikernelstate-tile-jobs st2)) dstate
+                                       (svc/uikernelstate-tile-jobs st2) (svc/uikernelstate-tile-resident st2) tauth))
+           (tjobs1 (car (car ret))) (tres1 (cdr (car ret)))
+           (tauth1 (prune-tile-auth-loop (map-keys (cdr ret)) tjobs1 (cdr ret))))
+      (cons (kst-with-fs-sync st2 doms1 tjobs1 tres1 (svc/uikernelstate-fs-catalog st2)) tauth1)))
+
+  ;; Delete all normal-purpose fs_slice_resps handles while retaining quarantine_drain handles if any.
+  (def- purge-normal-fs-slices ((ks (list i64)) (sm (map i64 any))) -> (map i64 any)
+    (if (null ks) sm
+      (let* ((hid (car ks)) (rec (get sm hid)))
+        (purge-normal-fs-slices (cdr ks) (if (and (vecp rec) (equal (vec-ref rec 3) "quarantine_drain")) sm (del sm hid))))))
+
+  ;; Clear staged load buffer, confirm tokens, fs_app_resps, and normal (or all) fs_slice_resps on fence transitions.
+  (def fence-fs-handles ((g any) (clear-all-slices bool)) -> any
+    (let* ((d0 (if (has g "fs") (get g "fs") nil))
+           (g1 (if (not (null d0)) (g-set-dfs g (dfs/os-fs-desktop-load-abort d0)) g))
+           (g2 (merge-map g1 (map "confirm_tokens" (map) "fs_app_resps" (map) "fs_app_resp_keys" nil))))
+      (if clear-all-slices
+        (merge-map g2 (map "fs_slice_resps" (map) "fs_slice_resp_keys" nil))
+        (let ((sm1 (purge-normal-fs-slices (map-keys (get g2 "fs_slice_resps")) (get g2 "fs_slice_resps"))))
+          (merge-map g2 (map "fs_slice_resps" sm1 "fs_slice_resp_keys" (map-keys sm1)))))))
+
+  ;; Store a purpose-bound binary FS export slice under an odd 52-bit MAC handle (ring max 16).
+  (def- put-fs-slice ((g any) (off i64) (cnt i64) (dseq i64) (purpose str)) -> (pair any i64)
+    (ring-put g "next_fs_slice_rid" "fs_slice_resps" "fs_slice_resp_keys" "fsslice" t 16 (vec off cnt dseq purpose)))
+
+  ;; Store an authenticated app afs_* response under a dedicated even 52-bit MAC handle (ring max 16).
+  (def- put-fs-app-resp ((g any) (rec (vec any))) -> (pair any i64)
+    (ring-put g "next_fs_app_rid" "fs_app_resps" "fs_app_resp_keys" "fsapp" nil 16 rec))
+
+  ;; Delete every unread fs_app_resps record bound to target-slot after boot-local slot revocation.
+  (def- purge-fs-app-by-slot ((ks (list i64)) (rm (map i64 any)) (target-slot i64)) -> (map i64 any)
+    (if (null ks) rm
+      (let* ((hid (car ks)) (rec (get rm hid)))
+        (purge-fs-app-by-slot (cdr ks) (if (and (vecp rec) (fx= (vec-ref rec 8) target-slot)) (del rm hid) rm) target-slot))))
+
+  ;; Commit updated DesktopFsState, re-project Space 1 catalog and domain provenance onto UiKernelState.
+  (def- commit-dfs-state ((g any) (sv uisvc/UiServiceState) (kst svc/UiKernelState)
+                          (dstate dfs/DesktopFsState) (now-ms i64) (bump-resets bool)) -> any
+    (let* ((st0 (svcio/os-ui-svc-set-time kst now-ms (svc/uikernelstate-wall-ms kst)))
+           (pr (apply-fs-catalog-projection st0 dstate (get g "tile_job_auth")))
+           (sv1 (uisvc/os-ui-service-update-kst sv (car pr)))
+           (sv2 (if bump-resets (bump-all-app-resets sv1) sv1)))
+      (put (put (g-set-dfs g dstate) "svc" sv2) "tile_job_auth" (cdr pr))))
+
+  ;; Commit a DesktopFsOut result, fence on in-session quarantine, and emit JSON response.
+  (def- host-fs-commit-reply ((g any) (sv uisvc/UiServiceState) (kst svc/UiKernelState)
+                              (out dfs/DesktopFsOut) (now-ms i64) (force-fence bool)
+                              (repaint-fn (fn (any svc/UiKernelState bool) any))) -> (pair any i64)
+    (let* ((d1 (dfs/desktopfsout-state out))
+           (q-now (or force-fence (equal (dfs/desktopfsstate-mount-phase d1) "quarantined_in_session")
+                      (equal (dfs/desktopfsstate-mount-phase d1) "quarantined_ro")))
+           (g0 (cond (force-fence (fence-fs-handles g t)) (q-now (fence-fs-handles g nil)) (t g)))
+           (g1 (commit-dfs-state g0 sv (if q-now (v2/os-ui-v2-clip-wipe kst) kst) d1 now-ms q-now))
+           (kst1 (uisvc/uiservicestate-kst (get g1 "svc")))
+           (g2 (if (and q-now (not (null kst1))) (funcall repaint-fn g1 kst1 nil) g1)))
+      (put-host-resp g2 (dfs-out-json out))))
+
+  ;; Handle host_fs_export_meta, host_fs_export_quarantine_meta, host_fs_export_slice, and durability-fence acks.
+  (def- exec-host-fs-export ((g any) (sv uisvc/UiServiceState) (kst svc/UiKernelState)
+                             (dstate dfs/DesktopFsState) (op str) (m any) (now-ms i64)
+                             (repaint-fn (fn (any svc/UiKernelState bool) any))) -> (pair any i64)
+    (cond
+      ((or (equal op "host_fs_export_meta") (equal op "host_fs_export_quarantine_meta"))
+       (if (and (equal op "host_fs_export_meta") (not (valid-field-p m "purpose" 2))) (host-err g "ERR_ARG" "bad purpose")
+         (let ((purp (if (equal op "host_fs_export_quarantine_meta") "quarantine_drain" (svc/m-str m "purpose" "normal"))))
+           (if (and (equal purp "degraded_repair") (get g "framed_ro")) (host-err g "ERR_STATE" "framed_ro")
+             (put-host-resp g (dfs-out-json (dfs/os-fs-desktop-export-meta dstate purp)))))))
+      ((equal op "host_fs_export_slice")
+       (if (not (valid-spec-p m "purpose:2,dirty_seq:1,offset:1,len:1"))
+         (host-err g "ERR_ARG" "bad slice args")
+         (let* ((purp (svc/m-str m "purpose" "normal")) (dseq (svc/m-i64 m "dirty_seq" -1))
+                (off (svc/m-i64 m "offset" -1)) (rlen (svc/m-i64 m "len" -1))
+                (em (dfs/os-fs-desktop-export-meta dstate purp)))
+           (cond
+             ((and (equal purp "degraded_repair") (get g "framed_ro")) (host-err g "ERR_STATE" "framed_ro"))
+             ((not (dfs/desktopfsout-ok em)) (put-host-resp g (dfs-out-json em)))
+             ((not (fx= dseq (dfs/desktopfsstate-dirty-seq dstate))) (host-err g "ERR_STALE" "dirty_seq"))
+             (t (let ((img-len (len (dfs/os-fs-desktop-image-bytes dstate))))
+                  (if (or (fx< off 0) (fx>= off img-len) (fx< rlen 1) (fx> rlen 65536))
+                    (host-err g "ERR_ARG" "bad slice")
+                    (let* ((rem (fx- img-len off)) (cnt (if (fx< rlen rem) rlen rem))) (put-fs-slice g off cnt dseq purp)))))))))
+      ((equal op "host_fs_mark_persisted")
+       (if (not (valid-spec-p m "store_uuid_hex:3,fs_boot_id:1,dirty_seq:1,sha256:3"))
+         (host-err g "ERR_ARG" "bad mark_persisted")
+         (let ((out (dfs/os-fs-desktop-mark-persisted dstate (svc/m-str m "store_uuid_hex" "") (svc/m-i64 m "fs_boot_id" -1)
+                      (svc/m-i64 m "dirty_seq" -1) (svc/m-str m "sha256" ""))))
+           (host-fs-commit-reply g sv kst out now-ms
+             (equal (dfs/desktopfsstate-mount-phase (dfs/desktopfsout-state out)) "quarantined_ro") repaint-fn))))
+      ((equal op "host_fs_mark_quarantined_persisted")
+       (if (not (valid-field-p m "store_uuid_hex" 3)) (host-err g "ERR_ARG" "bad uuid")
+         (host-fs-commit-reply g sv kst
+           (dfs/os-fs-desktop-mark-quarantined-persisted dstate (svc/m-str m "store_uuid_hex" "")) now-ms t repaint-fn)))
+      (t (let* ((d1 (dfs/os-fs-desktop-mark-persist-uncertain dstate))
+                (g1 (commit-dfs-state (fence-fs-handles g t) sv kst d1 now-ms t)))
+           (host-json g1 (map "ok" t "mount_phase" (dfs/desktopfsstate-mount-phase d1)))))))
+
+  ;; Handle TCB-confirmed admin ops: confirm_begin, revoke_slot, revoke_space, compact, and Space 3 app_state ops.
+  (def- exec-host-fs-admin ((g any) (sv uisvc/UiServiceState) (kst svc/UiKernelState)
+                            (dstate dfs/DesktopFsState) (op str) (m any) (now-ms i64)
+                            (unlocked-p bool) (repaint-fn (fn (any svc/UiKernelState bool) any))) -> (pair any i64)
+    (cond
+      ((not unlocked-p) (host-err g "ERR_STATE" "locked"))
+      ((not (equal (dfs/desktopfsstate-mount-phase dstate) "writable")) (host-err g "ERR_STATE" "not writable"))
+      ((equal op "host_fs_confirm_begin")
+       (if (not (valid-spec-p m "action:3,space_id:1,target_slot:1")) (host-err g "ERR_ARG" "bad confirm")
+         (let ((act (svc/m-str m "action" "")) (sid (svc/m-i64 m "space_id" 0)) (tsl (svc/m-i64 m "target_slot" 0)))
+           (if (or (not (or (equal act "revoke_slot") (equal act "revoke_space"))) (fx< sid 1) (fx> sid 3))
+             (host-err g "ERR_ARG" "bad confirm")
+             (let* ((cseq (svc/m-i64 g "confirm_seq" 1)) (ag (get g "auth_gen"))
+                    (tok (dfs/os-fs-desktop-bytes-to-hex (sha256 (cat (get g "host_token") "|fs-confirm|" (str cseq) "|" act "|"
+                                                                       (str sid) "|" (str tsl) "|" (str ag) "|" (str now-ms)))))
+                    (exp (fx+ now-ms 30000))
+                    (g1 (merge-map g (map "confirm_tokens" (put (get g "confirm_tokens") tok (vec act sid tsl ag exp))
+                                          "confirm_seq" (fx+ cseq 1)
+                                          "svc" (uisvc/os-ui-service-update-kst sv (svcio/os-ui-svc-set-time kst now-ms (svc/uikernelstate-wall-ms kst)))))))
+               (host-json g1 (map "ok" t "confirm_token" tok "expires_ms" exp)))))))
+      ((or (equal op "host_fs_revoke_slot") (equal op "host_fs_revoke_space"))
+       (if (not (valid-spec-p m "space_id:1,target_slot:1,confirm_token:3")) (host-err g "ERR_ARG" "bad revoke")
+         (let* ((act (if (equal op "host_fs_revoke_slot") "revoke_slot" "revoke_space"))
+                (sid (svc/m-i64 m "space_id" 0)) (tsl (svc/m-i64 m "target_slot" 0))
+                (ctok (svc/m-str m "confirm_token" "")) (ctm (get g "confirm_tokens")))
+           (if (not (has ctm ctok)) (host-err g "ERR_RIGHTS" "bad token")
+             (let* ((rec (get ctm ctok)) (g-b (put g "confirm_tokens" (del ctm ctok))))
+               (cond
+                 ((or (not (equal (vec-ref rec 0) act)) (not (fx= (vec-ref rec 1) sid))
+                      (and (equal act "revoke_slot") (not (fx= (vec-ref rec 2) tsl))))
+                  (host-err g-b "ERR_RIGHTS" "token mismatch"))
+                 ((or (not (fx= (vec-ref rec 3) (get g "auth_gen"))) (fx> now-ms (vec-ref rec 4)))
+                  (host-err g-b "ERR_STALE" "token expired"))
+                 ((equal act "revoke_slot")
+                  (let* ((out (dfs/os-fs-desktop-revoke-slot dstate sid tsl now-ms))
+                         (g1 (commit-dfs-state g-b sv kst (dfs/desktopfsout-state out) now-ms nil))
+                         (rm1 (purge-fs-app-by-slot (map-keys (get g1 "fs_app_resps")) (get g1 "fs_app_resps") tsl)))
+                    (put-host-resp (put g1 "fs_app_resps" rm1) (dfs-out-json out))))
+                 (t (host-fs-commit-reply g-b sv kst (dfs/os-fs-desktop-revoke-space dstate sid now-ms) now-ms t repaint-fn))))))))
+      ((equal op "host_fs_compact")
+       (host-fs-commit-reply g sv kst (dfs/os-fs-desktop-compact dstate) now-ms nil repaint-fn))
+      ((equal op "host_fs_app_state_put")
+       (if (not (valid-spec-p m "payload_hex:3,label:3,type_bit:1,tags:5,attrs:6")) (host-err g "ERR_ARG" "bad put")
+         (let ((rb (dfs/os-fs-desktop-hex-to-bytes (svc/m-str m "payload_hex" ""))))
+           (if (res/err-p rb) (host-err g "ERR_ARG" (res/err-err rb))
+             (host-fs-commit-reply g sv kst
+               (dfs/os-fs-desktop-put dstate 2 3 (svc/m-i64 m "type_bit" 2) 2 7 (svc/m-str m "label" "")
+                 (cdr (jm-opt-str-list m "tags")) (cdr (jm-opt-str-map m "attrs")) (res/ok-val rb) now-ms) now-ms nil repaint-fn)))))
+      ((equal op "host_fs_app_state_read")
+       (if (not (valid-spec-p m "obj_id:8,offset:1,max_bytes:1")) (host-err g "ERR_ARG" "bad read")
+         (host-fs-commit-reply g sv kst
+           (dfs/os-fs-desktop-read dstate 2 3 (svc/m-i64 m "obj_id" 0) (svc/m-i64 m "offset" 0) (svc/m-i64 m "max_bytes" 196608) now-ms)
+           now-ms nil repaint-fn)))
+      (t (host-err g "ERR_NOSYS" op))))
+
+  ;; Dispatch all host_fs_* control commands with unconditional supplied-now_ms validation.
+  (def exec-host-fs-ctrl ((g any) (sv uisvc/UiServiceState) (kst svc/UiKernelState) (op str) (m any)
+                          (unlocked-p bool) (repaint-fn (fn (any svc/UiKernelState bool) any))) -> (pair any i64)
+    (let* ((fmode (svc/m-str g "fs_mode" "demo_fixture"))
+           (dstate (get g "fs"))
+           (rn (host-fs-now-check m (svc/uikernelstate-now-ms kst)))
+           (now-ms (cdr rn)))
+      (cond
+        ((not (car rn)) (host-err g "ERR_ARG" "invalid now_ms"))
+        ((equal op "host_fs_status") (host-json g (dv-map-to-json (dfs/os-fs-desktop-status dstate fmode))))
+        ((equal op "host_fs_telemetry") (host-json g (dv-map-to-json (dfs/os-fs-desktop-telemetry dstate))))
+        ((not (equal fmode "live")) (host-err g "ERR_STATE" "fs_mode is demo_fixture"))
+        ((equal op "host_fs_init_fresh")
+         (cond
+           ((not (valid-spec-p m "usable_bytes:1,fs_nonce:3"))
+            (host-err g "ERR_ARG" "bad init_fresh args"))
+           ((or (get g "framed_ro") (not (equal (dfs/desktopfsstate-mount-phase dstate) "awaiting_restore")))
+            (host-err g "ERR_STATE" "init_fresh requires unframed awaiting_restore"))
+           ((not (valid-nonce-p (svc/m-str m "fs_nonce" ""))) (host-err g "ERR_ARG" "bad fs_nonce"))
+           (t
+            (let ((rb (dfs/os-fs-desktop-boot-fresh (svc/m-i64 m "usable_bytes" (dfs/desktopfsstate-usable-bytes dstate))
+                        (svc/m-str m "fs_nonce" "") now-ms t)))
+              (if (res/err-p rb) (host-err g (dfs/os-fs-desktop-norm-err (res/err-err rb)) (res/err-err rb))
+                (let* ((d1 (res/ok-val rb)) (st1 (dfs/desktopfsstate-store d1))
+                       (g1 (commit-dfs-state g sv kst d1 now-ms nil)))
+                  (host-json g1 (map "ok" t "mount_phase" (dfs/desktopfsstate-mount-phase d1)
+                                     "fs_boot_id" (if (null st1) 0 (fss/fsstore-boot-id st1))
+                                     "store_uuid_hex" (dfs/os-fs-desktop-bytes-to-hex (dfs/desktopfsstate-store-uuid d1))
+                                     "dirty" t "dirty_seq" (dfs/desktopfsstate-dirty-seq d1)))))))))
+        ((equal op "host_fs_load_begin")
+         (if (not (valid-spec-p m "total_bytes:8,prev_boot_id:1,image_sha256:3,fs_nonce:3,expected_store_uuid_hex:2,force_ro_quarantine:4,degraded_ro:4"))
+           (host-err g "ERR_ARG" "bad load_begin args")
+           (let ((out (dfs/os-fs-desktop-load-begin dstate (svc/m-i64 m "total_bytes" 0) (svc/m-i64 m "prev_boot_id" 0)
+                        (svc/m-str m "image_sha256" "") (svc/m-str m "fs_nonce" "") (svc/m-str m "expected_store_uuid_hex" "")
+                        (or (get g "framed_ro") (jm-bool m "force_ro_quarantine" nil)) (jm-bool m "degraded_ro" nil))))
+             (put-host-resp (g-set-dfs g (dfs/desktopfsout-state out)) (dfs-out-json out)))))
+        ((equal op "host_fs_load_chunk")
+         (if (not (valid-spec-p m "offset:8,hex_bytes:3")) (host-err g "ERR_ARG" "bad load_chunk args")
+           (let ((out (dfs/os-fs-desktop-load-chunk dstate (svc/m-i64 m "offset" -1) (svc/m-str m "hex_bytes" ""))))
+             (put-host-resp (g-set-dfs g (dfs/desktopfsout-state out)) (dfs-out-json out)))))
+        ((equal op "host_fs_load_abort")
+         (host-json (g-set-dfs g (dfs/os-fs-desktop-load-abort dstate)) (map "ok" t)))
+        ((equal op "host_fs_mount")
+         (host-fs-commit-reply g sv kst (dfs/os-fs-desktop-load-mount dstate) now-ms t repaint-fn))
+        ((svc/in-pipe-set-p op "|host_fs_export_meta|host_fs_export_quarantine_meta|host_fs_export_slice|host_fs_mark_persisted|host_fs_mark_quarantined_persisted|host_fs_mark_persist_uncertain|")
+         (exec-host-fs-export g sv kst dstate op m now-ms repaint-fn))
+        (t (exec-host-fs-admin g sv kst dstate op m now-ms unlocked-p repaint-fn)))))
+
+  ;; Find single newly committed tile job ID present in after-jobs but absent in before-jobs (0 if none).
+  (def find-new-tile-job ((ks (list i64)) (before (map i64 svc/UiObjectTileJob))) -> i64
+    (cond ((null ks) 0) ((not (has before (car ks))) (car ks)) (t (find-new-tile-job (cdr ks) before))))
+
+  ;; Store a simple (non-reauth) app FS response under an even MAC handle.
+  (def- put-fs-app-simple ((g any) (ep str) (inc i64) (dom-id i64) (gen i64) (rgen i64) (tag str) (js str)) -> (pair any i64)
+    (put-fs-app-resp g (vec ep inc dom-id gen rgen tag 0 0 0 0 0 0 0 "" nil js)))
+
+  ;; Store a clean error response inside fs_app_resps using packed endpoint context [ep inc dom-id gen rgen rid].
+  (def- put-fs-app-err ((g any) (ctx (vec any)) (code str) (detail str)) -> (pair any i64)
+    (let ((js (json/stringify (map "ok" (json/json-false) "ui_version" 1 "req_id" (vec-ref ctx 5) "status" code "code" code "detail" detail))))
+      (put-fs-app-simple g (vec-ref ctx 0) (vec-ref ctx 1) (vec-ref ctx 2) (vec-ref ctx 3) (vec-ref ctx 4) "err" js)))
+
+  ;; Return pinned per-op outbound JSON response byte ceiling (Section 4.2).
+  (def- afs-max-resp-bytes ((op str)) -> i64
+    (cond ((equal op "afs_read") 397312)
+          ((equal op "afs_inspect_caps") 131072)
+          ((equal op "afs_query") 98304)
+          (t 4096)))
+
+  ;; Return true if afs_* op mutates AlienFS state.
+  (def afs-mutating-op-p ((op str)) -> bool
+    (svc/in-pipe-set-p op "|afs_put|afs_rename|afs_tag|afs_delete|afs_snapshot|afs_rollback|"))
+
+  ;; Build a clean DesktopFsOut error for afs_* failures.
+  (def- afs-err ((dstate dfs/DesktopFsState) (code str) (detail str)) -> dfs/DesktopFsOut
+    (dfs/make-desktopfsout dstate nil code detail (fsw/FS-OUTCOME-ERR-CLEAN) nil (dfs/desktopfsstate-dirty dstate) (map)))
+
+  ;; Build a clean DesktopFsOut error for strict afs_* schema validation failures.
+  (def- afs-arg-err ((dstate dfs/DesktopFsState) (detail str)) -> dfs/DesktopFsOut
+    (afs-err dstate "ERR_ARG" detail))
+
+  ;; Execute one authenticated afs_* desktop AlienFS op with strict JSON argument typing.
+  (def- run-afs-op ((dstate dfs/DesktopFsState) (dom-id i64) (op str) (args any) (now-ms i64)) -> dfs/DesktopFsOut
+    (cond
+      ((equal op "afs_inspect_caps")
+       (if (not (valid-spec-p args "cap_offset:1,cap_limit:1,snap_offset:1,snap_limit:1"))
+         (afs-arg-err dstate "bad inspect_caps")
+         (dfs/os-fs-desktop-inspect-caps dstate (svc/m-i64 args "cap_offset" 0) (svc/m-i64 args "cap_limit" 64)
+                                         (svc/m-i64 args "snap_offset" 0) (svc/m-i64 args "snap_limit" 16))))
+      ((equal op "afs_telemetry")
+       (dfs/make-desktopfsout dstate t "OK" "" (fsw/FS-OUTCOME-OK) nil (dfs/desktopfsstate-dirty dstate) (dfs/os-fs-desktop-telemetry dstate)))
+      ((not (valid-field-p args "space_id" 8)) (afs-arg-err dstate "bad space_id"))
+      (t (let ((sid (svc/m-i64 args "space_id" 1)))
+           (cond
+             ((not (or (fx= sid 1) (fx= sid 2)))
+              (afs-err dstate "ERR_RIGHTS" "Spaces 1..2 only"))
+             ((equal op "afs_query")
+              (let ((lm (svc/m-i64 args "limit" 64)) (of (svc/m-i64 args "offset" 0)))
+                (if (or (not (valid-spec-p args "tag:2,label_prefix:2,type_mask:1,min_cls:1,max_cls:1,sort_by:2,limit:1,offset:1"))
+                        (fx< lm 1) (fx> lm 64) (fx< of 0))
+                  (afs-arg-err dstate "bad query")
+                  (dfs/os-fs-desktop-query dstate dom-id sid
+                    (fsq/os-fs-query-make-spec (svc/m-str args "tag" "") (svc/m-str args "label_prefix" "") (svc/m-i64 args "type_mask" 0)
+                      (svc/m-i64 args "min_cls" 0) (svc/m-i64 args "max_cls" 3) (svc/m-str args "sort_by" "updated_desc") lm of) now-ms))))
+             ((equal op "afs_read")
+              (if (not (valid-spec-p args "obj_id:8,offset:1,max_bytes:1")) (afs-arg-err dstate "bad read")
+                (dfs/os-fs-desktop-read dstate dom-id sid (svc/m-i64 args "obj_id" 0) (svc/m-i64 args "offset" 0) (svc/m-i64 args "max_bytes" 196608) now-ms)))
+             ((equal op "afs_put")
+              (if (not (valid-spec-p args "payload_hex:3,label:3,type_bit:8,req_cls:8,req_sinks:8,tags:5,attrs:6"))
+                (afs-arg-err dstate "bad put")
+                (let ((rb (dfs/os-fs-desktop-hex-to-bytes (svc/m-str args "payload_hex" ""))))
+                  (if (res/err-p rb) (afs-arg-err dstate (res/err-err rb))
+                    (dfs/os-fs-desktop-put dstate dom-id sid (svc/m-i64 args "type_bit" 32) (svc/m-i64 args "req_cls" 3)
+                      (svc/m-i64 args "req_sinks" 7) (svc/m-str args "label" "") (cdr (jm-opt-str-list args "tags"))
+                      (cdr (jm-opt-str-map args "attrs")) (res/ok-val rb) now-ms)))))
+             ((equal op "afs_rename")
+              (if (not (valid-spec-p args "obj_id:8,new_label:3")) (afs-arg-err dstate "bad rename")
+                (dfs/os-fs-desktop-rename dstate dom-id sid (svc/m-i64 args "obj_id" 0) (svc/m-str args "new_label" "") now-ms)))
+             ((equal op "afs_tag")
+              (if (not (valid-spec-p args "obj_id:8,tags:7")) (afs-arg-err dstate "bad tag")
+                (dfs/os-fs-desktop-tag dstate dom-id sid (svc/m-i64 args "obj_id" 0) (cdr (jm-opt-str-list args "tags")) now-ms)))
+             ((equal op "afs_delete")
+              (if (not (valid-field-p args "obj_id" 8)) (afs-arg-err dstate "bad delete")
+                (dfs/os-fs-desktop-delete dstate dom-id sid (svc/m-i64 args "obj_id" 0) now-ms)))
+             ((equal op "afs_snapshot")
+              (if (not (valid-field-p args "name" 3)) (afs-arg-err dstate "bad snapshot")
+                (dfs/os-fs-desktop-snapshot dstate dom-id sid (svc/m-str args "name" "") now-ms)))
+             ((equal op "afs_rollback")
+              (if (not (valid-field-p args "snap_id" 8)) (afs-arg-err dstate "bad rollback")
+                (dfs/os-fs-desktop-rollback dstate dom-id sid (svc/m-i64 args "snap_id" 0) now-ms)))
+             (t (afs-err dstate "ERR_NOSYS" op)))))))
+
+  ;; Build endpoint context [ep inc ep-dom gen ep-rgen rid] from endpoint table eps.
+  (def- ep-ctx ((eps (map str uisvc/UiEndpointState)) (ep str) (inc i64) (gen i64) (rid i64)) -> (vec any)
+    (let ((epst (if (has eps ep) (get eps ep) nil)))
+      (vec ep inc (if (null epst) 0 (uisvc/uiendpointstate-dom-id epst)) gen
+           (if (null epst) 0 (uisvc/uiendpointstate-reset-gen epst)) rid)))
+
+  ;; Execute authenticated host-multiplexed afs_* op with os.ui_session_sm clock & fence enforcement.
+  (def exec-app-fs-op ((g any) (sv uisvc/UiServiceState) (kst0 svc/UiKernelState) (m any)
+                       (bobj any) (op str) (tok-ok bool)
+                       (unlocked-fn (fn (any svc/UiKernelState) bool))
+                       (wd-fence-fn (fn (any uisvc/UiServiceState svc/UiKernelState) any))
+                       (repaint-fn (fn (any svc/UiKernelState bool) any))) -> (pair any i64)
+    (let* ((ep (svc/m-str m "ep" "")) (inc (svc/m-i64 m "inc" 1)) (dom (svc/m-str m "dom" ""))
+           (gen (svc/m-i64 m "gen" 1)) (rid (svc/m-i64 m "req_id" 1))
+           (cur-now (svc/uikernelstate-now-ms kst0)) (cur-wall (svc/uikernelstate-wall-ms kst0))
+           (now-ms (if tok-ok (svc/m-i64 m "now_ms" cur-now) cur-now))
+           (wall-ms (if tok-ok (svc/m-i64 m "wall_ms" cur-wall) cur-wall))
+           (ctx0 (ep-ctx (uisvc/uiservicestate-endpoints sv) ep inc gen rid)))
+      (cond
+        ((not tok-ok) (put-fs-app-err g ctx0 "ERR_PERM" "requires host_token"))
+        ((or (not (valid-spec-p m "req_id:1,now_ms:1,wall_ms:1"))
+             (not (safe-id-p rid 1))
+             (not (fx= (ssm/os-ui-ssm-clock-ok 1 cur-now now-ms wall-ms) 1)))
+         (put-fs-app-err g ctx0 "ERR_ARG" "bad req_id or clock"))
+        (t
+         (let* ((wg (svcops/os-ui-svc-check-watchdog-gap kst0 now-ms wall-ms 1000))
+                (kst1 (car wg)) (gap-fired (cdr wg)))
+           (if gap-fired
+             (put-fs-app-err (funcall wd-fence-fn g sv kst1) ctx0 "ERR_STATE" "watchdog gap fenced")
+             (let* ((sv1 (uisvc/os-ui-service-update-kst sv kst1)) (g0 (put g "svc" sv1))
+                    (eps (uisvc/uiservicestate-endpoints sv1)) (epst (if (has eps ep) (get eps ep) nil))
+                    (ctx (ep-ctx eps ep inc gen rid))
+                    (ep-dom (vec-ref ctx 2)) (ep-rgen (vec-ref ctx 4))
+                    (dstate (get g0 "fs")) (ph (dfs/desktopfsstate-mount-phase dstate))
+                    (is-ro-op (not (afs-mutating-op-p op)))
+                    (ep-ok (and (not (null epst)) (fx= (uisvc/uiendpointstate-incarnation epst) inc)
+                                (fx= (uisvc/uiendpointstate-dom-gen epst) gen) (equal dom ep)))
+                    (hwm-key (cat ep ":" (str inc) ":" (str gen))) (hwm-map (get g0 "fs_ep_hwm"))
+                    (prev-rid (if (has hwm-map hwm-key) (get hwm-map hwm-key) 0))
+                    (dom-allowed (or (and (equal ep "alien-files") (fx= ep-dom 3)
+                                          (not (or (equal op "afs_inspect_caps") (equal op "afs_telemetry"))))
+                                     (and (equal ep "sec-inspector") (fx= ep-dom 11)
+                                          (or (equal op "afs_inspect_caps") (equal op "afs_telemetry"))))))
+               (cond
+                 ((not ep-ok) (put-fs-app-err g0 ctx "ERR_PRINCIPAL" "endpoint mismatch"))
+                 ((fx<= rid prev-rid) (put-fs-app-err g0 ctx "ERR_STALE" "req_id replay"))
+                 ((not (funcall unlocked-fn g0 kst1)) (put-fs-app-err g0 ctx "ERR_STATE" "session fenced"))
+                 ((not dom-allowed) (put-fs-app-err g0 ctx "ERR_RIGHTS" "endpoint denied"))
+                 ((and (not is-ro-op) (equal ph "degraded_ro")) (put-fs-app-err g0 ctx "ERR_RO" "degraded_ro"))
+                 ((not (or (equal ph "writable") (and is-ro-op (equal ph "degraded_ro"))))
+                  (put-fs-app-err g0 ctx "ERR_STATE" (cat "mount_phase=" ph)))
+                 ((and (has bobj "args") (not (mapp (get bobj "args"))))
+                  (put-fs-app-err g0 ctx "ERR_ARG" "bad args"))
+                 (t
+                  (let* ((args (if (and (has bobj "args") (mapp (get bobj "args"))) (get bobj "args") bobj))
+                         (out (run-afs-op dstate ep-dom op args now-ms)) (d1 (dfs/desktopfsout-state out))
+                         (q-now (equal (dfs/desktopfsstate-mount-phase d1) "quarantined_in_session"))
+                         (g-base (if q-now (fence-fs-handles g0 nil) g0))
+                         (g1 (put (commit-dfs-state g-base sv1 (if q-now (v2/os-ui-v2-clip-wipe kst1) kst1) d1 now-ms q-now)
+                                  "fs_ep_hwm" (put hwm-map hwm-key rid)))
+                         (kst2 (uisvc/uiservicestate-kst (get g1 "svc")))
+                         (g1 (if (and q-now (not (null kst2))) (funcall repaint-fn g1 kst2 nil) g1))
+                         (js (dfs-out-json out)))
+                    (cond
+                      (q-now
+                       (let ((qjs (json/stringify (map "ok" (json/json-false) "code" (dfs/desktopfsout-code out)
+                                                       "outcome_kind" (dfs/desktopfsout-outcome-kind out)
+                                                       "media_changed" (if (dfs/desktopfsout-media-changed out) t (json/json-false))
+                                                       "dirty" (if (dfs/desktopfsout-dirty out) t (json/json-false))))))
+                         (put-fs-app-simple g1 ep inc ep-dom gen ep-rgen "outcome" qjs)))
+                      ((fx> (len js) (afs-max-resp-bytes op))
+                       (put-fs-app-err g1 ctx "ERR_SIZE" "response exceeds ceiling"))
+                      (t
+                       (let* ((st1 (dfs/desktopfsstate-store d1)) (sid (svc/m-i64 args "space_id" 1))
+                              (sp1 (if (null st1) nil (fss/os-fs-get-space st1 sid)))
+                              (sl (dfs/os-fs-desktop-work-slot d1 ep-dom sid))
+                              (ct1 (if (null st1) (map) (fss/fsstore-cap-table st1)))
+                              (sep (if (and (fx> sl 0) (has ct1 sl)) (acc/caprecord-slot-epoch (get ct1 sl)) 0))
+                              (oep (if (null sp1) 0 (fsw/spacestate-obj-epoch sp1)))
+                              (sgen (if (null sp1) 0 (fsw/spacestate-space-gen sp1)))
+                              (oid (svc/m-i64 args "obj_id" 0))
+                              (om (if (and (not (null sp1)) (has (fsw/spacestate-entries sp1) oid)) (get (fsw/spacestate-entries sp1) oid) nil))
+                              (pep (if (null om) 0 (fsw/objectmeta-policy-epoch om)))
+                              (cid (if (null om) "" (dfs/os-fs-desktop-bytes-to-hex (fsw/objectmeta-cid om))))
+                              (reauth (and (dfs/desktopfsout-ok out) (or (equal op "afs_read") (equal op "afs_query")))))
+                         (put-fs-app-resp g1 (vec ep inc ep-dom gen ep-rgen op sid sgen sl sep oep oid pep cid reauth js)))))))))))))))
+
+  ;; Fixnum JSON array element i of args (0 when absent or not a fixnum).
+  (def- arg-i64 ((args (vec any)) (i i64)) -> i64
+    (if (and (fx> (vec-len args) i) (fixnump (vec-ref args i))) (vec-ref args i) 0))
+
+  ;; True when FS slot sl is a live, unexpired Space 1 cap at current obj_epoch and oid is a live Space 1 object.
+  (def- live-space1-slot-obj-p ((st any) (sl i64) (oid i64) (now-ms i64)) -> bool
+    (let* ((sp1 (if (null st) nil (fss/os-fs-get-space st 1))) (ct (if (null st) (map) (fss/fsstore-cap-table st))))
+      (and (not (null sp1)) (not (fsw/spacestate-op-revoked sp1)) (has ct sl) (has (fsw/spacestate-entries sp1) oid)
+           (let ((cap (get ct sl)))
+             (and (acc/caprecord-active cap) (fx= (acc/caprecord-space-id cap) 1)
+                  (fx= (acc/caprecord-obj-epoch cap) (fsw/spacestate-obj-epoch sp1))
+                  (acc/os-acc-lease-ok now-ms (acc/caprecord-lease-exp cap)))))))
+
+  ;; Live-FS precheck for ui_object_tile / ui_decode_reply / net_flow_export before os.ui_service dispatch.
+  (def check-live-ui-fs-op ((g any) (kst svc/UiKernelState) (op str) (bobj any) (now-ms i64)
+                            (unlocked-p bool)) -> (? str)
+    (let* ((dstate (get g "fs")) (st (dfs/desktopfsstate-store dstate)) (ph (dfs/desktopfsstate-mount-phase dstate))
+           (args (if (and (has bobj "args") (vecp (get bobj "args"))) (get bobj "args") (vec))))
+      (cond
+        ((equal op "ui_decode_reply")
+         (let ((jid (arg-i64 args 0)) (tauth (get g "tile_job_auth")))
+           (if (or (not unlocked-p) (not (has tauth jid)) (not (tile-job-still-valid-p dstate (get tauth jid))))
+             "ERR_STALE" nil)))
+        ((equal op "ui_object_tile")
+         (if (or (not unlocked-p) (not (or (equal ph "writable") (equal ph "degraded_ro")))
+                 (not (live-space1-slot-obj-p st (arg-i64 args 3) (arg-i64 args 2) now-ms)))
+           "ERR_STALE" nil))
+        ((equal op "net_flow_export")
+         (let* ((sp1 (if (null st) nil (fss/os-fs-get-space st 1)))
+                (d3 (if (null st) nil (fss/os-fs-get-domain st 3))))
+           (cond
+             ((or (not unlocked-p) (not (equal ph "writable")) (null st) (null sp1)) "ERR_STATE")
+             ((fsw/spacestate-op-revoked sp1) "ERR_REVOKED")
+             ((not (live-space1-slot-obj-p st (arg-i64 args 0) (arg-i64 args 1) now-ms)) "ERR_STALE")
+             ((and (not (null d3)) (or (fx>= (acc/domainstate-hwm-cls d3) 3) (fx= (fxand (acc/domainstate-sinks-ceil d3) 16) 0)))
+              "ERR_RIGHTS")
+             (t nil))))
+        (t nil)))))

@@ -1,0 +1,790 @@
+;;; ext/ml/kernels/rt_plan_multi_leaves.aln -- Freestanding Typed Alien-S leaves for the multi-tensor
+;;; Gram-Newton-Schulz Muon plan op (MUON_GNS_MULTI_STEP / POP_MUON_GNS_MULTI): descriptor and slot
+;;; validation (dtype, shape, numel, overflow, alignment, O(K) LSB radix read/write overlap), device blob
+;;; sizing, chunk/tile table and launch-list construction, the O(K) eager cache compare, and the CPU
+;;; reference step; plus bit-exact ports of former ext/ml C CPU references (see xa-pml-port-src).
+;;;
+;;; Compiled ahead of time via ext/ml/kernels/build_fs_leaf_obj.aln --visibility hidden --allow-fp-simd
+;;; with --target x86-64-none / aarch64-none --strict-unpriv --verify-ir (0 UND, 0 relocs).
+;;; Every export rejects a NULL slice with a non-zero length and a short io before its first load.
+;;;
+;;; io (u64 words, >= 99 + 30 K words):
+;;;   in : [0]K [1]flags [2..6] lr, mom, ns_steps, eps, wd (f64 bits) [7]mode (0 CPU, 1 CUDA, 3 O(K) compare,
+;;;        4 CUDA size-only) [8]state_ptr [9]state_bytes [95]state_meta (dtype | ro << 8 | cuda << 9)
+;;;   out: [10]desc_bytes [11]total_bytes [12]cpu_ws_bytes [13]n_chunks [14]n_mm [15]n_mn [16]n_launch
+;;;        [17..94] launch list (u32 fn, grid, block, arg; at most 3 + 3 * 12 entries)
+;;;   records at byte 768, 144 B per tensor: 4 slots {ptr, nbytes, numel, meta = dtype | ro << 8 | cuda << 9}
+;;;        (master, grad, buf, model) then R, C; span scratch (20 B x (4 K + 1)) follows the records.
+;;; Device blob (see ext/ml/kernels/emit_plan_ops_multi.aln section 4): 128 B header (host-only words [14] total
+;;; bytes, [15] key offset), 128 B per tensor desc, chunk / mm-tile / mn-tile tables, and the validated-input key
+;;; (11 + 18 K words; uploaded prefix of desc_bytes), then f64 partials and per-tensor
+;;; bf16 X, X', A, B workspaces (256 B aligned byte offsets from the blob base; 4 m n + 4 m^2 B per tensor).
+
+(def xa-pml-muon-src ()
+  '(
+    ;; f32 -> bf16 bits with round-to-nearest-even (NaN -> 0x7FFF, matching cvt.rn.bf16.f32).
+    (def- pml_bf16 ((x f32)) -> i64
+      (let ((b i64 (bit-and (f32->bits x) 4294967295)))
+        (if (u> (bit-and b 2147483647) 2139095040) (return 32767))
+        (return (bit-and (shr (+ b (+ 32767 (bit-and (shr b 16) 1))) 16) 65535))))
+
+    ;; bf16 bits -> f32.
+    (def- pml_bf16f ((h i64)) -> f32
+      (return (bits->f32 (shl (bit-and h 65535) 16))))
+
+    ;; Saturates a non-negative, non-NaN f32 product to FLT_MAX so lr * scale and lr * wd stay finite (a zero
+    ;; orthogonal update or a zero weight then never meets an Inf factor).
+    (def- pml_sat ((x f32)) -> f32
+      (return (if (= (f32-lt x (bits->f32 2139095039)) 1) x (bits->f32 2139095039))))
+
+    ;; Per-tensor update scale: 0.2 * sqrt(max(R, C)) when flags bit 7 (RMS match), else sqrt(max(1, R / C)).
+    (def- pml_scale ((r i64) (c i64) (flags i64)) -> f32
+      (if (!= (bit-and flags 128) 0)
+        (return (f32* (bits->f32 1045220557) (f32-sqrt (i64->f32 (if (> r c) r c))))))
+      (return (f32-sqrt (f32-max (bits->f32 1065353216) (f32/ (i64->f32 r) (i64->f32 c))))))
+
+    ;; Hyperparameters io[2..6] (f64): 0 <= lr <= 1e38, 0 <= mom < 1, integral ns_steps in [1, 12],
+    ;; 1e-37 <= eps <= 1e38, 0 <= wd <= 1e38, so every f64 -> f32 conversion is a finite value and the f32 eps
+    ;; is normal. NaN fails every comparison. Returns 1 ok, 0 bad.
+    (def- pml_hyper_ok ((io (slice u8))) -> i64
+      (let ((lr f64 (bits->f64 (load-u64 io 16))) (mom f64 (bits->f64 (load-u64 io 24)))
+            (nsd f64 (bits->f64 (load-u64 io 32))) (eps f64 (bits->f64 (load-u64 io 40)))
+            (wd f64 (bits->f64 (load-u64 io 48))))
+        (if (or (= (f64-ge lr 0.0) 0) (= (f64-le lr 1e38) 0) (= (f64-ge mom 0.0) 0) (= (f64-lt mom 1.0) 0)
+                (= (f64-ge wd 0.0) 0) (= (f64-le wd 1e38) 0) (= (f64-ge eps 1e-37) 0) (= (f64-le eps 1e38) 0)
+                (= (f64-ge nsd 1.0) 0) (= (f64-le nsd 12.0) 0) (= (f64-eq nsd (i64->f64 (f64->i64 nsd))) 0))
+          (return 0))
+        (return 1)))
+
+    ;; Tensor shape: 1 <= R, C <= 2^30 and R * C < 2^31, so a column tile index (< 2^24) fits the 26-bit tile
+    ;; entry field and the m <= 46340 row tile index (< 2^10) fits its 22-bit field. Returns 1 ok, 0 bad.
+    (def- pml_shape_ok ((r i64) (c i64)) -> i64
+      (return (if (and (>= r 1) (>= c 1) (<= r 1073741824) (<= c 1073741824) (<= (* r c) 2147483647)) 1 0)))
+
+    ;; One stable 256-bucket O(n) LSB radix pass over u16 span indices keyed by byte lane `shift` of lo_w at
+    ;; io[base + idx * 16]. Uses io[128..640) as the 256-entry u16 bucket count / prefix-sum table (n <= 2049).
+    (def- pml_radix_pass ((io (slice u8 mut)) (base i64) (src_off i64) (dst_off i64) (n i64) (shift i64)) -> i64
+      (let ((z i64 128))
+        (while (< z 640)
+          (put-u64! io z 0)
+          (set! z (+ z 8))))
+      (let ((i i64 0))
+        (while (< i n)
+          (let* ((idx i64 (load-u16 io (+ src_off (shl i 1))))
+                 (k2 i64 (+ 128 (shl (bit-and (shr (load-u64 io (+ base (shl idx 4))) shift) 255) 1))))
+            (put-u16! io k2 (+ (load-u16 io k2) 1)))
+          (set! i (+ i 1))))
+      (let ((sum i64 0) (bo i64 128))
+        (while (< bo 640)
+          (let ((c i64 (load-u16 io bo)))
+            (put-u16! io bo sum)
+            (set! sum (+ sum c)))
+          (set! bo (+ bo 2))))
+      (let ((i i64 0))
+        (while (< i n)
+          (let* ((idx i64 (load-u16 io (+ src_off (shl i 1))))
+                 (k2 i64 (+ 128 (shl (bit-and (shr (load-u64 io (+ base (shl idx 4))) shift) 255) 1)))
+                 (pos i64 (load-u16 io k2)))
+            (put-u16! io (+ dst_off (shl pos 1)) idx)
+            (put-u16! io k2 (+ pos 1)))
+          (set! i (+ i 1))))
+      (return 1))
+
+    ;; Deterministic O(n) LSB radix sort + sweep-line overlap check of n = io[120] packed 16 B spans
+    ;; {lo | is_write, hi} at io[base..base + 16 n) (n <= 4 K + 1 <= 2049; every lo is >= 2-byte aligned and
+    ;; lo < hi). Uses io[128..640) as the 256 x u16 bucket table (re-zeroed before returning so unused launch-list
+    ;; tail words stay clean) and io[base + 16 n .. base + 20 n) for ping-pong u16[n] index buffers.
+    ;; Returns 1 when no write span overlaps any span, else 0.
+    (def- pml_spans_ok ((io (slice u8 mut)) (base i64)) -> i64
+      (let ((n i64 (load-u64 io 120)))
+        (if (< n 2) (return 1))
+        (let ((src_off i64 (+ base (shl n 4))) (dst_off i64 (+ base (* n 18)))
+              (b0 i64 (load-u64 io base)) (bdiff i64 0) (i i64 0))
+          (while (< i n)
+            (let ((lw i64 (load-u64 io (+ base (shl i 4)))))
+              (put-u16! io (+ src_off (shl i 1)) i)
+              (set! bdiff (bit-or bdiff (bit-xor lw b0))))
+            (set! i (+ i 1)))
+          (let ((sh i64 0))
+            (while (< sh 64)
+              (if (!= (bit-and (shr bdiff sh) 255) 0)
+                (progn
+                  (call-leaf pml_radix_pass io base src_off dst_off n sh)
+                  (let ((swp i64 src_off)) (set! src_off dst_off) (set! dst_off swp))))
+              (set! sh (+ sh 8))))
+          (let ((z i64 128))
+            (while (< z 640)
+              (put-u64! io z 0)
+              (set! z (+ z 8))))
+          (let ((max_e i64 0) (max_w i64 0) (k i64 0))
+            (while (< k n)
+              (let* ((o i64 (+ base (shl (load-u16 io (+ src_off (shl k 1))) 4)))
+                     (lw i64 (load-u64 io o)) (lo i64 (bit-and lw -2)) (w i64 (bit-and lw 1))
+                     (hi i64 (load-u64 io (+ o 8))))
+                (if (or (u< lo max_w) (and (!= w 0) (u< lo max_e))) (return 0))
+                (if (u> hi max_e) (set! max_e hi))
+                (if (and (!= w 0) (u> hi max_w)) (set! max_w hi)))
+              (set! k (+ k 1)))
+            (return 1)))))
+
+    ;; Validates one slot record at byte ro: dtype, numel, writability (mode bit 0), residency, element alignment,
+    ;; and nbytes coverage; unless mode bit 1 is set, appends its packed 16 B byte span {lo | wr, hi} at span index
+    ;; io[120] and increments io[120]. Returns 1 ok or a negative code.
+    (def- pml_slot ((io (slice u8 mut)) (ro i64) (dt i64) (mn i64) (mode i64)) -> i64
+      (let* ((ptr i64 (load-u64 io ro)) (nb i64 (load-u64 io (+ ro 8)))
+             (numel i64 (load-u64 io (+ ro 16))) (meta i64 (load-u64 io (+ ro 24)))
+             (es i64 (if (= dt 8) 2 4)) (sb i64 (+ 768 (* (load-u64 io 0) 144))) (wr i64 (bit-and mode 1))
+             (ns i64 (load-u64 io 120)))
+        (if (!= (bit-and meta 255) dt) (return -3))
+        (if (!= numel mn) (return -2))
+        (if (and (!= wr 0) (!= (bit-and meta 256) 0)) (return -4))
+        (if (!= (bit-and (shr meta 9) 1) (bit-and (load-u64 io 56) 1)) (return -4))
+        (if (or (= ptr 0) (!= (bit-and ptr (- es 1)) 0)) (return -5))
+        (if (or (u< nb (* mn es)) (u< (+ ptr (* mn es)) ptr)) (return -2))
+        (if (= (bit-and mode 2) 0)
+          (let ((so i64 (+ sb (shl ns 4))))
+            (put-u64! io so (bit-or ptr wr)) (put-u64! io (+ so 8) (+ ptr (* mn es)))
+            (put-u64! io 120 (+ ns 1))))
+        (return 1)))
+
+    ;; Launch list at io[17..]: pre_sum, pre_norm, 3 GEMM phases per Newton-Schulz step (A = X X^T, B, X' = a X + B X),
+    ;; post; also stores n_chunks, n_mm, n_mn, and n_launch in io[13..16]. Returns 1.
+    (def- pml_launch ((io (slice u8 mut)) (nch i64) (nmm i64) (nmn i64) (ns i64)) -> i64
+      (let ((li i64 136) (it i64 0))
+        (put-u64! io 104 nch) (put-u64! io 112 nmm) (put-u64! io 120 nmn) (put-u64! io 128 (+ 3 (* 3 ns)))
+        (put-u32! io li 0) (put-u32! io (+ li 4) nch) (put-u32! io (+ li 8) 256) (put-u32! io (+ li 12) 0)
+        (put-u32! io (+ li 16) 1) (put-u32! io (+ li 20) nch) (put-u32! io (+ li 24) 256) (put-u32! io (+ li 28) 0)
+        (set! li (+ li 32))
+        (while (< it ns)
+          (let ((ph i64 0))
+            (while (< ph 3)
+              (put-u32! io li 2) (put-u32! io (+ li 4) (if (= ph 2) nmn nmm)) (put-u32! io (+ li 8) 128)
+              (put-u32! io (+ li 12) (bit-or ph (shl (bit-and it 1) 2)))
+              (set! li (+ li 16)) (set! ph (+ ph 1))))
+          (set! it (+ it 1)))
+        (put-u32! io li 3) (put-u32! io (+ li 4) nch) (put-u32! io (+ li 8) 256) (put-u32! io (+ li 12) 0)
+        (return 1)))
+
+    ;; O(K) warm eager cache compare (io[7] = 3): the validated-input key of a cached blob (header word 15 = key
+    ;; offset; key = io[0..6], is_cuda, io[8..9], io[95], then the 18 record words per tensor) must equal io word
+    ;; for word, and len(blob) must equal its desc_bytes. After matching the key, a single O(K) loop over the K
+    ;; tensor records in io recomputes exact expected nch, nmm, nmn, desc_bytes, header offsets, scalar header
+    ;; fields, and total_bytes and requires exact equality with all 16 words in blob[0..128) before writing io[80..],
+    ;; so a crafted blob can never overwrite io or return inflated counts / totals. On a hit, restores desc / total
+    ;; bytes, table counts, and launch list from the verified header in O(K) without spans or table rebuild and
+    ;; returns 2; any difference returns 0 without mutating io. Never writes blob.
+    (def- pml_muon_cmp ((io (slice u8 mut)) (blob (slice u8 mut))) -> i64
+      (if (= (call-leaf pml_hyper_ok io) 0) (return 0))
+      (let ((bn i64 (len blob)) (k i64 (load-u64 io 0)) (fl i64 (load-u64 io 8)))
+        (if (or (slice-null? blob) (< bn 128) (!= (load-u64 blob 56) bn) (!= (load-u64 blob 0) k)
+                (!= (bit-and fl (bit-not 237)) 0) (!= (load-u64 blob 96) fl))
+          (return 0))
+        (let* ((ko i64 (load-u64 blob 120)) (nw i64 (+ 11 (* 18 k))) (w i64 0)
+               (ns i64 (f64->i64 (bits->f64 (load-u64 io 32)))))
+          (if (or (u< ko 128) (u> ko bn) (u> (* nw 8) (- bn ko)) (!= (load-u64 blob 104) ns)
+                  (!= (load-u64 blob 64) (bit-and (f32->bits (f64->f32 (bits->f64 (load-u64 io 16)))) 4294967295))
+                  (!= (load-u64 blob 72) (bit-and (f32->bits (f64->f32 (bits->f64 (load-u64 io 24)))) 4294967295))
+                  (!= (load-u64 blob 80) (bit-and (f32->bits (f64->f32 (bits->f64 (load-u64 io 48)))) 4294967295))
+                  (!= (load-u64 blob 88) (bit-and (f32->bits (f64->f32 (bits->f64 (load-u64 io 40)))) 4294967295)))
+            (return 0))
+          (while (< w nw)
+            (let ((v i64 (if (< w 7) (load-u64 io (shl w 3)) (if (= w 7) 1 (if (< w 10) (load-u64 io (shl w 3))
+                           (if (= w 10) (load-u64 io 760) (load-u64 io (+ 768 (shl (- w 11) 3)))))))))
+              (if (!= (load-u64 blob (+ ko (shl w 3))) v) (return 0)))
+            (set! w (+ w 1)))
+          (let ((ti i64 0) (nch i64 0) (nmm i64 0) (nmn i64 0) (ws_sum i64 0))
+            (while (< ti k)
+              (let* ((ro i64 (+ 768 (* ti 144))) (r i64 (load-u64 io (+ ro 128))) (c i64 (load-u64 io (+ ro 136))))
+                (if (or (< r 1) (< c 1) (> r 1073741824) (> c 1073741824) (> (* r c) 2147483647)) (return 0))
+                (let* ((mn i64 (* r c)) (m i64 (if (< r c) r c)) (n i64 (if (< r c) c r))
+                       (tm i64 (shr (+ m 63) 6)) (tn i64 (shr (+ n 63) 6))
+                       (xs i64 (bit-and (+ (* mn 2) 255) -256)) (asz i64 (bit-and (+ (* (* m m) 2) 255) -256)))
+                  (set! nch (+ nch (if (> mn 65536) 256 (shr (+ mn 255) 8))))
+                  (set! nmm (+ nmm (* tm tm)))
+                  (set! nmn (+ nmn (* tm tn)))
+                  (set! ws_sum (+ ws_sum (+ (shl xs 1) (shl asz 1))))))
+              (set! ti (+ ti 1)))
+            (if (> (+ nmm nmn) 2147483647) (return 0))
+            (let* ((off_ch i64 (+ 128 (* k 128))) (off_mm i64 (+ off_ch (* nch 8)))
+                   (off_mn i64 (+ off_mm (* nmm 8))) (off_key i64 (+ off_mn (* nmn 8)))
+                   (db i64 (bit-and (+ (+ off_key (* nw 8)) 255) -256))
+                   (tot i64 (+ (bit-and (+ (+ db (* nch 8)) 255) -256) ws_sum)))
+              (if (or (!= bn db) (!= (load-u64 blob 8) nch) (!= (load-u64 blob 16) off_ch)
+                      (!= (load-u64 blob 24) nmm) (!= (load-u64 blob 32) off_mm)
+                      (!= (load-u64 blob 40) nmn) (!= (load-u64 blob 48) off_mn)
+                      (!= (load-u64 blob 56) db) (!= (load-u64 blob 112) tot) (!= ko off_key))
+                (return 0))
+              (put-u64! io 80 db) (put-u64! io 88 tot)
+              (call-leaf pml_launch io nch nmm nmn ns)
+              (return 2))))))
+
+    ;; Mode 4 (CUDA size-only): validates tensor shapes and master dtype / backing size and writes io[10] = desc_bytes
+    ;; without building or sorting spans, so a CUDA cold miss allocates blob once and validates / radix-sorts spans once
+    ;; in mode 1. Returns 1 ok, -2 bad shape / numel / nbytes / grid overflow, -3 bad master dtype.
+    (def- pml_muon_size ((io (slice u8 mut)) (k i64)) -> i64
+      (let ((ti i64 0) (nch_all i64 0) (nmm i64 0) (nmn i64 0))
+        (while (< ti k)
+          (let* ((ro i64 (+ 768 (* ti 144))) (r i64 (load-u64 io (+ ro 128))) (c i64 (load-u64 io (+ ro 136))))
+            (if (or (< r 1) (< c 1) (> r 1073741824) (> c 1073741824) (> (* r c) 2147483647)) (return -2))
+            (let* ((mn i64 (* r c)) (m i64 (if (< r c) r c)) (n i64 (if (< r c) c r))
+                   (tm i64 (shr (+ m 63) 6)) (tn i64 (shr (+ n 63) 6)))
+              (if (!= (bit-and (load-u64 io (+ ro 24)) 255) 0) (return -3))
+              (if (or (!= (load-u64 io (+ ro 16)) mn) (u< (load-u64 io (+ ro 8)) (* mn 4))) (return -2))
+              (set! nch_all (+ nch_all (if (> mn 65536) 256 (shr (+ mn 255) 8))))
+              (set! nmm (+ nmm (* tm tm)))
+              (set! nmn (+ nmn (* tm tn)))))
+          (set! ti (+ ti 1)))
+        (if (> (+ nmm nmn) 2147483647) (return -2))
+        (let* ((off_key i64 (+ (+ (+ (+ 128 (* k 128)) (* nch_all 8)) (* nmm 8)) (* nmn 8)))
+               (db i64 (bit-and (+ (+ off_key (* (+ 11 (* 18 k)) 8)) 255) -256)))
+          (put-u64! io 80 db)
+          (return 1))))
+
+    ;; Validates hyperparameters, the optional state slot, every tensor, and O(K) cross-tensor overlap, sizes the
+    ;; device blob and CPU workspace, and builds the launch list; len(blob) < desc_bytes sizes only, otherwise fills
+    ;; the uploaded blob prefix (header, device pointers, tables, workspace offsets, and the validated-input key that
+    ;; pml_muon_cmp checks; header word 14 = total bytes, 15 = key offset). io[7] = 3 runs only the O(K) compare
+    ;; (pml_muon_cmp) before any validation; io[7] = 4 runs CUDA size-only (computes desc_bytes without sorting spans
+    ;; so a CUDA cold miss allocates blob once and validates / radix-sorts spans once in mode 1). Returns 1 ok (2 / 0
+    ;; compare hit / miss); -1 bad io / hyperparameters / mode / NULL slice, -2 shape / numel / overflow, -3 dtype,
+    ;; -4 read-only or residency mismatch, -5 null or misaligned pointer, -6 overlapping buffers, -7 bad state slot
+    ;; (f32, writable, >= 64 lanes, same residency).
+    (def pml_muon_plan ((io (slice u8 mut)) (blob (slice u8 mut))) -> i64
+      (let ((ion i64 (len io)) (bn i64 (len blob)))
+        (if (or (slice-null? io) (< ion 800) (< bn 0) (and (slice-null? blob) (!= bn 0))) (return -1))
+        (let* ((k i64 (load-u64 io 0)) (fl i64 (load-u64 io 8)) (md i64 (load-u64 io 56))
+               (cuda i64 (if (or (= md 1) (= md 4)) 1 0))
+               (stp i64 (load-u64 io 64)) (stb i64 (load-u64 io 72)) (smeta i64 (load-u64 io 760)))
+          (if (or (< k 1) (> k 512) (< ion (* (+ 99 (* 30 k)) 8)) (u> md 4) (= md 2)) (return -1))
+          (if (= md 3) (return (call-leaf pml_muon_cmp io blob)))
+          (if (or (!= (bit-and fl (bit-not 237)) 0) (= (call-leaf pml_hyper_ok io) 0)) (return -1))
+          (if (and (!= (bit-and fl 33) 0) (= stp 0)) (return -1))
+          (if (and (!= stp 0)
+                   (or (!= (bit-and smeta 511) 0) (!= (bit-and (shr smeta 9) 1) cuda) (u< stb 256)
+                       (!= (bit-and stp 7) 0) (u< (+ stp stb) stp)))
+            (return -7))
+          (if (= md 4) (return (call-leaf pml_muon_size io k)))
+          (let ((ns i64 (f64->i64 (bits->f64 (load-u64 io 32)))) (ti i64 0) (nch_all i64 0) (nmm i64 0) (nmn i64 0)
+                (cws i64 0))
+            ;; Pass 1: per-tensor validation, spans (counted in io[120]), and table counts.
+            (put-u64! io 120 0)
+            (while (< ti k)
+              (let* ((ro i64 (+ 768 (* ti 144))) (r i64 (load-u64 io (+ ro 128))) (c i64 (load-u64 io (+ ro 136))))
+                (if (or (< r 1) (< c 1) (> r 1073741824) (> c 1073741824) (> (* r c) 2147483647)) (return -2))
+                (let* ((mn i64 (* r c)) (m i64 (if (< r c) r c)) (n i64 (if (< r c) c r))
+                       (gdt i64 (bit-and (load-u64 io (+ ro 56)) 255))
+                       (zg i64 (if (!= (bit-and fl 8) 0) 1 0))
+                       (same i64 (if (and (= gdt 0) (= (load-u64 io (+ ro 96)) (load-u64 io ro))) 1 0))
+                       (tm i64 (shr (+ m 63) 6)) (tn i64 (shr (+ n 63) 6)))
+                  (if (and (!= gdt 0) (!= gdt 8)) (return -3))
+                  (let ((rc i64 (call-leaf pml_slot io ro 0 mn 1)))
+                    (if (!= rc 1) (return rc)))
+                  (let ((rc i64 (call-leaf pml_slot io (+ ro 32) gdt mn zg)))
+                    (if (!= rc 1) (return rc)))
+                  (let ((rc i64 (call-leaf pml_slot io (+ ro 64) 0 mn 1)))
+                    (if (!= rc 1) (return rc)))
+                  (let ((rc i64 (call-leaf pml_slot io (+ ro 96) gdt mn (if (!= same 0) 3 1))))
+                    (if (!= rc 1) (return rc)))
+                  (set! nch_all (+ nch_all (if (> mn 65536) 256 (shr (+ mn 255) 8))))
+                  (set! nmm (+ nmm (* tm tm)))
+                  (set! nmn (+ nmn (* tm tn)))
+                  (let ((w i64 (+ (shl (bit-and (+ (* mn 2) 255) -256) 1)
+                                  (shl (bit-and (+ (* (* m m) 2) 255) -256) 1))))
+                    (if (> w cws) (set! cws w)))))
+              (set! ti (+ ti 1)))
+            (if (!= stp 0)
+              (let ((so i64 (+ (+ 768 (* k 144)) (shl (load-u64 io 120) 4)))
+                    ;; CPU consuming USE_NORM (without NO_ADVANCE) clears reserved[0] & 3 in state->host_ptr.
+                    (swr i64 (if (and (= md 0) (!= (bit-and fl 1) 0) (= (bit-and fl 64) 0)) 1 0)))
+                (put-u64! io so (bit-or stp swr)) (put-u64! io (+ so 8) (+ stp stb))
+                (put-u64! io 120 (+ (load-u64 io 120) 1))))
+            (if (= (call-leaf pml_spans_ok io (+ 768 (* k 144))) 0) (return -6))
+            (if (> (+ nmm nmn) 2147483647) (return -2))
+            ;; Sizing: header + descs + tables + key (uploaded), then f64 partials and per-tensor workspaces.
+            (let* ((off_ch i64 (+ 128 (* k 128))) (off_mm i64 (+ off_ch (* nch_all 8)))
+                   (off_mn i64 (+ off_mm (* nmm 8))) (off_key i64 (+ off_mn (* nmn 8))) (nkw i64 (+ 11 (* 18 k)))
+                   (db i64 (bit-and (+ (+ off_key (* nkw 8)) 255) -256))
+                   (cur i64 (bit-and (+ (+ db (* nch_all 8)) 255) -256))
+                   (fill i64 (if (< bn db) 0 1)) (ci i64 0) (mi i64 0) (ni i64 0))
+              (put-u64! io 80 db) (put-u64! io 96 cws)
+              (if (!= fill 0)
+                (let ((h i64 0))
+                  (while (< h 14)
+                    (put-u64! blob (shl h 3)
+                              (if (= h 0) k (if (= h 1) nch_all (if (= h 2) off_ch (if (= h 3) nmm
+                                (if (= h 4) off_mm (if (= h 5) nmn (if (= h 6) off_mn (if (= h 7) db
+                                (if (= h 12) fl (if (= h 13) ns
+                                  (bit-and (f32->bits (f64->f32 (bits->f64 (load-u64 io (if (= h 8) 16 (if (= h 9) 24
+                                                                                  (if (= h 10) 48 40)))))))
+                                           4294967295))))))))))))
+                    (set! h (+ h 1)))
+                  (put-u64! blob 120 off_key)
+                  (set! h 0)
+                  (while (< h nkw)
+                    (put-u64! blob (+ off_key (shl h 3))
+                              (if (< h 7) (load-u64 io (shl h 3)) (if (= h 7) cuda (if (< h 10) (load-u64 io (shl h 3))
+                                (if (= h 10) smeta (load-u64 io (+ 768 (shl (- h 11) 3))))))))
+                    (set! h (+ h 1)))))
+              ;; Pass 2: workspace offsets, descriptors, and (when filling) tables.
+              (set! ti 0)
+              (while (< ti k)
+                (let* ((ro i64 (+ 768 (* ti 144))) (r i64 (load-u64 io (+ ro 128))) (c i64 (load-u64 io (+ ro 136)))
+                       (mn i64 (* r c)) (m i64 (if (< r c) r c)) (n i64 (if (< r c) c r))
+                       (tm i64 (shr (+ m 63) 6)) (tn i64 (shr (+ n 63) 6))
+                       (nch i64 (if (> mn 65536) 256 (shr (+ mn 255) 8)))
+                       (gdt i64 (bit-and (load-u64 io (+ ro 56)) 255))
+                       (xs i64 (bit-and (+ (* mn 2) 255) -256)) (asz i64 (bit-and (+ (* (* m m) 2) 255) -256))
+                       (d i64 (+ 128 (* ti 128))) (w i64 0))
+                  (if (!= fill 0)
+                    (let ((j i64 0) (i i64 0))
+                      (while (< w 14)
+                        (put-u64! blob (+ d (shl w 3))
+                                  (if (< w 4) (load-u64 io (+ ro (shl w 5))) (if (= w 4) r (if (= w 5) c
+                                    (if (= w 6) cur (if (= w 7) (+ cur xs) (if (= w 8) (+ cur (shl xs 1))
+                                    (if (= w 9) (+ (+ cur (shl xs 1)) asz) (if (= w 10) ci (if (= w 11) nch
+                                    (if (= w 12) (bit-or (if (= gdt 0) 1 0)
+                                                         (if (and (= gdt 0)
+                                                                  (= (load-u64 io (+ ro 96)) (load-u64 io ro)))
+                                                           2 0))
+                                      (bit-and (f32->bits (call-leaf pml_scale r c fl)) 4294967295))))))))))))
+                        (set! w (+ w 1)))
+                      (while (< j nch)
+                        (put-u64! blob (+ off_ch (* (+ ci j) 8)) (bit-or (shl ti 32) j)) (set! j (+ j 1)))
+                      (while (< i tm)
+                        (set! j 0)
+                        (while (< j tn)
+                          (let ((e i64 (bit-or (shl ti 48) (bit-or (shl i 26) j))))
+                            (if (< j tm) (progn (put-u64! blob (+ off_mm (* mi 8)) e) (set! mi (+ mi 1))))
+                            (put-u64! blob (+ off_mn (* ni 8)) e) (set! ni (+ ni 1)))
+                          (set! j (+ j 1)))
+                        (set! i (+ i 1)))))
+                  (set! ci (+ ci nch))
+                  (set! cur (+ cur (+ (shl xs 1) (shl asz 1)))))
+                (set! ti (+ ti 1)))
+              (put-u64! io 88 cur)
+              (if (!= fill 0) (put-u64! blob 112 cur))
+              (return (call-leaf pml_launch io nch_all nmm nmn ns)))))))
+
+    ;; C = alpha * (P Q) + beta * R over bf16 [rows, cols] row-major workspaces in ws (f32 sequential-k
+    ;; accumulation, bf16 RNE store). Geometry words at ws[gp..gp + 88): {po, prs, qo, qks, qcs, oo, ro, rows,
+    ;; cols, kd, has_r} with P[i, k] = ws[po + 2 (i * prs + k)] and Q[k, j] = ws[qo + 2 (k * qks + j * qcs)].
+    (def- pml_gemm ((ws (slice u8 mut)) (gp i64) (alpha f32) (beta f32)) -> i64
+      (let ((po i64 (load-u64 ws gp)) (prs i64 (load-u64 ws (+ gp 8))) (qo i64 (load-u64 ws (+ gp 16)))
+            (qks i64 (load-u64 ws (+ gp 24))) (qcs i64 (load-u64 ws (+ gp 32))) (oo i64 (load-u64 ws (+ gp 40)))
+            (ro i64 (load-u64 ws (+ gp 48))) (rows i64 (load-u64 ws (+ gp 56))) (cols i64 (load-u64 ws (+ gp 64)))
+            (kd i64 (load-u64 ws (+ gp 72))) (has_r i64 (load-u64 ws (+ gp 80))) (i i64 0))
+        (while (< i rows)
+          (let ((j i64 0))
+            (while (< j cols)
+              (let ((acc f32 (bits->f32 0)) (kk i64 0))
+                (while (< kk kd)
+                  (set! acc (f32+ acc (f32* (call-leaf pml_bf16f (load-u16 ws (+ po (shl (+ (* i prs) kk) 1))))
+                                            (call-leaf pml_bf16f
+                                                       (load-u16 ws (+ qo (shl (+ (* kk qks) (* j qcs)) 1)))))))
+                  (set! kk (+ kk 1)))
+                (let* ((oi i64 (shl (+ (* i cols) j) 1)) (v f32 (f32* alpha acc)))
+                  (if (!= has_r 0)
+                    (set! v (f32+ v (f32* beta (call-leaf pml_bf16f (load-u16 ws (+ ro oi)))))))
+                  (put-u16! ws (+ oo oi) (call-leaf pml_bf16 v))))
+              (set! j (+ j 1))))
+          (set! i (+ i 1)))
+        (return 1)))
+
+    ;; Writes ZERO_GRAD zeros over the mn-element grad (f32 when f32io, else bf16).
+    (def- pml_zero_grad ((grd (slice u8 mut)) (mn i64) (f32io i64)) -> i64
+      (let ((idx i64 0))
+        (while (< idx mn)
+          (if (!= f32io 0) (put-u32! grd (shl idx 2) 0) (put-u16! grd (shl idx 1) 0))
+          (set! idx (+ idx 1)))
+        (return 1)))
+
+    ;; CPU reference step for tensor t (same formulas, rounding points, and launch phases as the GPU path; differs
+    ;; from GPU in f64 reduction order and tensor-core mma accumulation): momentum B_new = mu B + clip G,
+    ;; U = B_new (or clip G + mu B_new with NESTEROV), the f64 sum of u^2 (exact squares, avoiding Frobenius-norm
+    ;; overflow for any finite f32 u, while forming u in f32 can still overflow for extreme FLT_MAX-scale inputs),
+    ;; bf16 X0 = f32(u / (||u||_F + eps)) computed in f64 (transposed when R > C), ns quintic Newton-Schulz iterations
+    ;; with (3.4445, -4.7750, 2.0315), and W = W (1 - sat(lr wd)) - sat(lr scale) X. A found_inf skip (USE_NORM) leaves
+    ;; master, momentum, and model untouched but still honours ZERO_GRAD; an LR_FROM_STATE lr outside [0, 1e38] (or
+    ;; NaN) is lr = 0. ws >= cpu_ws_bytes + 256 B geometry. Returns 1 updated, 2 skipped, or a negative code on bad
+    ;; bounds (-1 also for K outside [1, 512], ti outside [0, K), short io, or USE_NORM / LR_FROM_STATE without a
+    ;; 256 B state).
+    (def pml_muon_cpu ((io (slice u8)) (ti i64) (mst (slice u8 mut)) (grd (slice u8 mut)) (buf (slice u8 mut))
+                       (mdl (slice u8 mut)) (ws (slice u8 mut)) (st (slice u8))) -> i64
+      (if (or (slice-null? io) (< (len io) 800) (and (slice-null? mst) (!= (len mst) 0))
+              (and (slice-null? grd) (!= (len grd) 0)) (and (slice-null? buf) (!= (len buf) 0))
+              (and (slice-null? mdl) (!= (len mdl) 0)) (and (slice-null? ws) (!= (len ws) 0))
+              (and (slice-null? st) (!= (len st) 0)))
+        (return -1))
+      (let ((k i64 (load-u64 io 0)) (fl0 i64 (load-u64 io 8)))
+        ;; K and ti are capped (and io covers record ti) before any record offset is formed, so no product wraps.
+        (if (or (< k 1) (> k 512) (< ti 0) (>= ti k) (< (len io) 768) (< (udiv (- (len io) 768) 144) (+ ti 1))
+                (= (call-leaf pml_hyper_ok io) 0))
+          (return -1))
+        ;; USE_NORM / LR_FROM_STATE need the full 256 B state image (never silently ignored).
+        (if (and (!= (bit-and fl0 33) 0) (or (slice-null? st) (< (len st) 256))) (return -1))
+        (let* ((ro i64 (+ 768 (* ti 144))) (r i64 (load-u64 io (+ ro 128))) (c i64 (load-u64 io (+ ro 136)))
+               (mn i64 (* r c)) (m i64 (if (< r c) r c)) (n i64 (if (< r c) c r)) (trans i64 (if (> r c) 1 0))
+               (f32io i64 (if (= (bit-and (load-u64 io (+ ro 56)) 255) 0) 1 0)) (ges i64 (if (!= f32io 0) 4 2))
+               (fl i64 (load-u64 io 8)) (has_st i64 (if (>= (len st) 256) 1 0))
+               (xs i64 (bit-and (+ (* mn 2) 255) -256)) (asz i64 (bit-and (+ (* (* m m) 2) 255) -256))
+               (gb i64 (+ (shl xs 1) (shl asz 1))))
+          (if (= (call-leaf pml_shape_ok r c) 0) (return -2))
+          (if (or (< (len mst) (* mn 4)) (< (len buf) (* mn 4)) (< (len grd) (* mn ges)) (< (len mdl) (* mn ges))
+                  (< (len ws) (+ gb 256)))
+            (return -2))
+          (let ((clip f32 (bits->f32 1065353216))
+                (lr f32 (f64->f32 (bits->f64 (load-u64 io 16))))
+                (mom f32 (f64->f32 (bits->f64 (load-u64 io 24))))
+                (eps f32 (f64->f32 (bits->f64 (load-u64 io 40))))
+                (wd f32 (f64->f32 (bits->f64 (load-u64 io 48))))
+                (ns i64 (f64->i64 (bits->f64 (load-u64 io 32))))
+                (nest i64 (bit-and fl 4)) (sumsq f64 (bits->f64 0)) (idx i64 0))
+            (if (and (!= (bit-and fl 1) 0) (!= has_st 0))
+              (progn
+                (if (!= (bit-and (load-u32 st 20) 2147483647) 0)
+                  (progn (if (!= (bit-and fl 8) 0) (call-leaf pml_zero_grad grd mn f32io)) (return 2)))
+                (set! clip (load-f32 st 24))))
+            (if (and (!= (bit-and fl 32) 0) (!= has_st 0))
+              (let ((l64 f64 (load-f64 st 88)))
+                (set! lr (if (and (= (f64-ge l64 0.0) 1) (= (f64-le l64 1e38) 1)) (f64->f32 l64) (bits->f32 0)))))
+            ;; Momentum + f64 sum of u^2.
+            (while (< idx mn)
+              (let* ((g f32 (f32* (if (!= f32io 0) (load-f32 grd (shl idx 2))
+                                    (call-leaf pml_bf16f (load-u16 grd (shl idx 1))))
+                                  clip))
+                     (bv f32 (f32+ (f32* mom (load-f32 buf (shl idx 2))) g))
+                     (u f32 (if (!= nest 0) (f32+ g (f32* mom bv)) bv))
+                     (ud f64 (f32->f64 u)))
+                (put-f32! buf (shl idx 2) bv)
+                (set! sumsq (f64+ sumsq (f64* ud ud))))
+              (set! idx (+ idx 1)))
+            ;; X0 = bf16(f32(u * inv)) with inv = 1 / (||u||_F + eps) in f64 (NaN propagates) in ws[0..xs).
+            (let ((inv f64 (f64/ 1.0 (f64+ (f64-sqrt sumsq) (f32->f64 eps)))))
+              (set! idx 0)
+              (while (< idx mn)
+                (let* ((g f32 (f32* (if (!= f32io 0) (load-f32 grd (shl idx 2))
+                                      (call-leaf pml_bf16f (load-u16 grd (shl idx 1))))
+                                    clip))
+                       (bv f32 (load-f32 buf (shl idx 2)))
+                       (u f32 (if (!= nest 0) (f32+ g (f32* mom bv)) bv))
+                       (xi i64 (if (!= trans 0) (+ (* (- idx (* (udiv idx c) c)) r) (udiv idx c)) idx)))
+                  (put-u16! ws (shl xi 1) (call-leaf pml_bf16 (f64->f32 (f64* (f32->f64 u) inv)))))
+                (set! idx (+ idx 1))))
+            ;; Newton-Schulz: A = X X^T, B = b A + c A A, X' = a X + B X (X ping-pongs between ws[0] and ws[xs]).
+            (let ((it i64 0) (x0 i64 0) (x1 i64 xs) (ao i64 (shl xs 1)) (bo i64 (+ (shl xs 1) asz)))
+              (while (< it ns)
+                (let ((gp i64 gb))
+                  (put-u64! ws gp x0) (put-u64! ws (+ gp 8) n) (put-u64! ws (+ gp 16) x0) (put-u64! ws (+ gp 24) 1)
+                  (put-u64! ws (+ gp 32) n) (put-u64! ws (+ gp 40) ao) (put-u64! ws (+ gp 48) 0)
+                  (put-u64! ws (+ gp 56) m) (put-u64! ws (+ gp 64) m)
+                  (put-u64! ws (+ gp 72) n) (put-u64! ws (+ gp 80) 0)
+                  (call-leaf pml_gemm ws gp (bits->f32 1065353216) (bits->f32 0))
+                  (put-u64! ws gp ao) (put-u64! ws (+ gp 8) m) (put-u64! ws (+ gp 16) ao) (put-u64! ws (+ gp 24) m)
+                  (put-u64! ws (+ gp 32) 1) (put-u64! ws (+ gp 40) bo) (put-u64! ws (+ gp 48) ao)
+                  (put-u64! ws (+ gp 56) m) (put-u64! ws (+ gp 64) m)
+                  (put-u64! ws (+ gp 72) m) (put-u64! ws (+ gp 80) 1)
+                  (call-leaf pml_gemm ws gp (bits->f32 1073873945) (bits->f32 3231239373))
+                  (put-u64! ws gp bo) (put-u64! ws (+ gp 8) m) (put-u64! ws (+ gp 16) x0) (put-u64! ws (+ gp 24) n)
+                  (put-u64! ws (+ gp 32) 1) (put-u64! ws (+ gp 40) x1) (put-u64! ws (+ gp 48) x0)
+                  (put-u64! ws (+ gp 56) m) (put-u64! ws (+ gp 64) n)
+                  (put-u64! ws (+ gp 72) m) (put-u64! ws (+ gp 80) 1)
+                  (call-leaf pml_gemm ws gp (bits->f32 1065353216) (bits->f32 1079800496)))
+                (let ((tx i64 x0)) (set! x0 x1) (set! x1 tx))
+                (set! it (+ it 1)))
+              ;; Decoupled weight decay + orthogonal update, model store, and ZERO_GRAD.
+              (let ((stp f32 (call-leaf pml_sat (f32* lr (call-leaf pml_scale r c fl))))
+                    (wdf f32 (f32- (bits->f32 1065353216) (call-leaf pml_sat (f32* lr wd)))))
+                (set! idx 0)
+                (while (< idx mn)
+                  (let* ((xi i64 (if (!= trans 0) (+ (* (- idx (* (udiv idx c) c)) r) (udiv idx c)) idx))
+                         (xv f32 (call-leaf pml_bf16f (load-u16 ws (+ x0 (shl xi 1)))))
+                         (wn f32 (f32- (f32* (load-f32 mst (shl idx 2)) wdf) (f32* stp xv))))
+                    (put-f32! mst (shl idx 2) wn)
+                    (if (!= f32io 0)
+                      (put-f32! mdl (shl idx 2) wn)
+                      (put-u16! mdl (shl idx 1) (call-leaf pml_bf16 wn))))
+                  (set! idx (+ idx 1)))
+                (if (!= (bit-and fl 8) 0) (call-leaf pml_zero_grad grd mn f32io))
+                (return 1)))))))))
+
+;; Leaves retired from ext/ml C helpers: the GRAD_NORM_MULTI CPU
+;; norm, the CPU ROWWISE_ADAGRAD_MULTI table step, and the CPU EMB_BAG_MULTI / EMB_BAG_BWD_MULTI references
+;; (bit-exact ports of the former C).
+(def xa-pml-port-src ()
+  '(
+    ;; f32 bits of a raw element x of dtype code dt: 0 f32 (x = u32 bits), 2 bf16 (x = u16 bits), else f16 (x = u16
+    ;; bits; exact binary16 -> binary32 with subnormals normalized and NaN quieted keeping its payload, bit-exact
+    ;; with cmn_as_f16_to_f32_bits). The one shared f16 / bf16 decoder; i64 in and out, so no FP value crosses
+    ;; the call.
+    (def- pml_f32b ((x i64) (dt i64)) -> i64
+      (if (= dt 0) (return x))
+      (if (= dt 2) (return (shl x 16)))
+      (let ((sg i64 (shl (bit-and x 32768) 16)) (e i64 (bit-and (shr x 10) 31)) (m i64 (bit-and x 1023)))
+        (if (= e 31) (return (if (= m 0) (bit-or sg 2139095040) (bit-or (bit-or sg 2143289344) (shl m 13)))))
+        (if (!= e 0) (return (bit-or sg (bit-or (shl (+ e 112) 23) (shl m 13)))))
+        ;; Zero / subnormal: m * 2^-24 is exact in f32 (a normal f32 for m > 0).
+        (return (bit-or sg (bit-and (f32->bits (f32* (i64->f32 m) (bits->f32 864026624))) 4294967295)))))
+
+    ;; GRAD_NORM_MULTI CPU step over the 256 B optimizer state image st. mode bit 0: g is bf16, bit 1: USE_SCALER,
+    ;; bit 2: finalize (g unused), bit 3: NO_FINALIZE. Accumulates sum((g / scale)^2) in f64 into acc_sq@0 and the
+    ;; non-finite flag into acc_inf@8, or finalizes total_norm, norm_sq, found_inf, and clip_coef. Returns 1 / 0.
+    (def pml_gnorm_cpu ((st (slice u8 mut)) (g (slice u8)) (n i64) (mode i64) (max_norm f64)) -> i64
+      (let ((es i64 (if (!= (bit-and mode 1) 0) 2 4)))
+        (if (or (slice-null? st) (< (len st) 256) (< n 0) (> n 1152921504606846975) (< (len g) (* n es))
+                (and (slice-null? g) (!= (len g) 0)))
+          (return 0))
+        (if (= (bit-and mode 4) 0)
+          (let ((inv f32 (if (!= (bit-and mode 2) 0) (f64->f32 (f64/ 1.0 (f32->f64 (load-f32 st 52))))
+                           (bits->f32 1065353216)))
+                (acc f64 (load-f64 st 0)) (inf i64 (load-u32 st 8)) (i i64 0))
+            (while (< i n)
+              (let* ((gv f32 (if (= es 2) (bits->f32 (shl (load-u16 g (shl i 1)) 16)) (load-f32 g (shl i 2))))
+                     (gs f32 (f32* gv inv)) (gd f64 (f32->f64 gs)))
+                (set! acc (f64+ (f64* gd gd) acc))
+                (if (= (bit-and (shr (f32->bits gs) 23) 255) 255) (set! inf 1)))
+              (set! i (+ i 1)))
+            (put-f64! st 0 acc) (put-u32! st 8 inf)
+            (return 1)))
+        (if (!= (bit-and mode 8) 0) (progn (put! st 96 1) (return 1)))
+        (let* ((acc f64 (load-f64 st 0)) (norm f32 (f64->f32 (f64-sqrt acc))) (cc f32 (bits->f32 1065353216)))
+          (put-f32! st 16 norm) (put-f32! st 72 (f64->f32 acc))
+          (put-f32! st 20 (if (!= (load-u32 st 8) 0) (bits->f32 1065353216) (bits->f32 0)))
+          (put-f64! st 0 (bits->f64 0)) (put-u32! st 8 0) (put! st 96 2)
+          (if (= (f64-gt max_norm 0.0) 1)
+            (let ((raw f32 (f32* (f32/ (bits->f32 1065353216) (f32+ norm (bits->f32 897988541))) (f64->f32 max_norm))))
+              (set! cc (if (u> (bit-and (f32->bits raw) 2147483647) 2139095040) raw
+                         (if (= (f32-lt raw (bits->f32 1065353216)) 1) raw (bits->f32 1065353216))))))
+          (put-f32! st 24 cc)
+          (return 1))))
+
+    ;; CPU ROWWISE_ADAGRAD_MULTI step for one table. d = 64 B RtPlanRwadMultiDesc {p_w, p_g, p_acc, V, D, flags,
+    ;; sr_seed}, w = f32 or f16 (flags bit 1, stochastic rounding) [V, D], g = f32 [V, D], acc = f32 [V], st = optional
+    ;; 256 B state (flags bit 0: f64 lr@88; f16 SR step = step@48 + skipped@76), ls = 128 B scratch for the 32 lane
+    ;; partial sums (folded with the warp kernel's 5-step butterfly). f16 weights decode exactly; updates use unbiased
+    ;; f32 -> f16 stochastic rounding keyed by Philox-4x32-10 (c, r, r >> 32, sr_step; seed). No FP value crosses a
+    ;; leaf call (pml_f32b returns f32 bits). Byte sizes are checked products (V D < 2^60). Returns 1 ok, 0 bad bounds /
+    ;; NULL slice.
+    (def pml_rwad_cpu ((d (slice u8)) (w (slice u8 mut)) (g (slice u8)) (acc (slice u8 mut)) (st (slice u8))
+                       (ls (slice u8 mut)) (lr f32) (eps f32) (wd f32)) -> i64
+      (if (or (slice-null? d) (slice-null? ls) (< (len d) 64) (< (len ls) 128)
+              (and (slice-null? w) (!= (len w) 0)) (and (slice-null? g) (!= (len g) 0))
+              (and (slice-null? acc) (!= (len acc) 0)) (and (slice-null? st) (!= (len st) 0)))
+        (return 0))
+      (let* ((v i64 (load-u64 d 24)) (dd i64 (load-u64 d 32)) (fl i64 (load-u64 d 40)) (seed i64 (load-u64 d 48))
+             (f16 i64 (bit-and fl 2)) (has_st i64 (if (>= (len st) 256) 1 0))
+             (has_wd i64 (if (!= (bit-and (f32->bits wd) 2147483647) 0) 1 0))
+             (lr_eff f32 lr) (sr_step i64 0) (k0 i64 (bit-and seed 4294967295))
+             (k1 i64 (bit-xor (bit-and (shr seed 32) 4294967295) 1381450052)))
+        (if (or (<= v 0) (<= dd 0)) (return 1))
+        (if (or (!= (umulh v dd) 0) (u> (* v dd) 1152921504606846975)) (return 0))
+        (if (or (< (len g) (* (* v dd) 4)) (< (len w) (* (* v dd) (if (!= f16 0) 2 4))) (< (len acc) (* v 4)))
+          (return 0))
+        (if (and (!= has_st 0) (!= (bit-and fl 1) 0)) (set! lr_eff (f64->f32 (load-f64 st 88))))
+        (if (and (!= has_st 0) (!= f16 0))
+          (let ((sf f32 (load-f32 st 48)))
+            (set! sr_step (bit-and (+ (if (and (!= (bit-and (shr (f32->bits sf) 23) 255) 255)
+                                               (= (f32-ge sf (bits->f32 0)) 1)
+                                               (= (f32-le sf (bits->f32 1266679808)) 1))
+                                          (f32->i64 sf) 0)
+                                      (load-u32 st 76)) 4294967295))))
+        (let ((r i64 0))
+          (while (< r v)
+            (let ((anz i64 0) (base i64 (* r dd)) (c i64 0) (pass i64 0) (ssq f32 (bits->f32 0)) (av f32 (bits->f32 0))
+                  (dn f32 (bits->f32 0)) (sc f32 (bits->f32 0)) (fast i64 0))
+              (while (< c 32) (put-f32! ls (shl c 2) (bits->f32 0)) (set! c (+ c 1)))
+              ;; pass 0: lane partial sums of (g + wd w)^2; pass 1: weight update (when the row is live).
+              (while (< pass 2)
+                (set! c 0)
+                (while (< c dd)
+                  (let* ((gv f32 (load-f32 g (shl (+ base c) 2)))
+                         (wv f32 (bits->f32 (if (!= f16 0) (call-leaf pml_f32b (load-u16 w (shl (+ base c) 1)) 1)
+                                              (load-u32 w (shl (+ base c) 2)))))
+                         (ge f32 (if (!= has_wd 0) (f32+ gv (f32* wd wv)) gv)))
+                    (if (= pass 0)
+                      (let ((lo i64 (shl (bit-and c 31) 2)))
+                        (if (!= (bit-and (f32->bits gv) 2147483647) 0) (set! anz 1))
+                        (put-f32! ls lo (f32+ (load-f32 ls lo) (f32* ge ge))))
+                      (let ((wn f32 (f32- wv (if (!= fast 0) (f32* ge sc) (f32* lr_eff (f32/ ge dn))))))
+                        (if (= f16 0)
+                          (put-f32! w (shl (+ base c) 2) wn)
+                          ;; Philox-4x32-10 (c, r, r >> 32, sr_step; k0, k1) word 0, then unbiased f32 -> f16 SR.
+                          (let ((x0 i64 (bit-and c 4294967295)) (x1 i64 (bit-and r 4294967295))
+                                (x2 i64 (bit-and (shr r 32) 4294967295))
+                                (x3 i64 sr_step) (y0 i64 k0) (y1 i64 k1) (rr i64 0))
+                            (while (< rr 10)
+                              (let* ((p0 i64 (* 3528531795 x0)) (p1 i64 (* 3449720151 x2))
+                                     (n0 i64 (bit-and (bit-xor (bit-xor (shr p1 32) x1) y0) 4294967295))
+                                     (n2 i64 (bit-and (bit-xor (bit-xor (shr p0 32) x3) y1) 4294967295)))
+                                (set! x1 (bit-and p1 4294967295)) (set! x3 (bit-and p0 4294967295))
+                                (set! x0 n0) (set! x2 n2)
+                                (set! y0 (bit-and (+ y0 2654435769) 4294967295))
+                                (set! y1 (bit-and (+ y1 3144134277) 4294967295)))
+                              (set! rr (+ rr 1)))
+                            (let* ((u i64 (bit-and (f32->bits wn) 4294967295)) (s16 i64 (bit-and (shr u 16) 32768))
+                                   (a i64 (bit-and u 2147483647)) (m23 i64 (bit-and u 8388607)) (out i64 s16))
+                              (if (>= a 2139095040)
+                                (set! out (if (= m23 0) (bit-or s16 31744) (bit-or (bit-or s16 32256) (shr m23 13))))
+                                (if (>= a 1199570944)
+                                  (set! out (bit-or s16 31744))
+                                  (if (>= a 947912704)
+                                    (let* ((rn i64 (+ a (bit-and x0 8191))) (e32 i64 (bit-and (shr rn 23) 255)))
+                                      (set! out (if (>= e32 143) (bit-or s16 31744)
+                                                  (bit-or s16 (bit-or (shl (- e32 112) 10)
+                                                                      (bit-and (shr rn 13) 1023))))))
+                                    (if (!= a 0)
+                                      (let* ((scl f32 (f32* (bits->f32 a) (bits->f32 1266679808)))
+                                             (q i64 (f32->i64 scl))
+                                             (fr f32 (f32* (f32- scl (i64->f32 q)) (bits->f32 1266679808)))
+                                             (su i64 (f32->i64 fr))
+                                             (sk i64 (shr x0 8)))
+                                        (if (or (> su sk)
+                                                (and (= su sk)
+                                                     (= (f32-gt (f32- fr (i64->f32 su)) (bits->f32 1056964608)) 1)))
+                                          (set! q (+ q 1)))
+                                        (set! out (bit-or s16 q)))))))
+                              (put-u16! w (shl (+ base c) 1) out)))))))
+                  (set! c (+ c 1)))
+                (if (= pass 0)
+                  (progn
+                    (let ((sb i64 16))
+                      (while (>= sb 1)
+                        (let ((l i64 0))
+                          (while (< l 32)
+                            (if (< l (bit-xor l sb))
+                              (let ((sm f32 (f32+ (load-f32 ls (shl l 2)) (load-f32 ls (shl (bit-xor l sb) 2)))))
+                                (put-f32! ls (shl l 2) sm) (put-f32! ls (shl (bit-xor l sb) 2) sm)))
+                            (set! l (+ l 1))))
+                        (set! sb (shr sb 1))))
+                    (set! ssq (load-f32 ls 0))
+                    (if (and (= has_wd 0) (= anz 0))
+                      (set! pass 2)
+                      (progn
+                        (set! av (load-f32 acc (shl r 2)))
+                        (if (!= (bit-and (f32->bits ssq) 2147483647) 0)
+                          (progn (set! av (f32+ av (f32/ ssq (i64->f32 dd)))) (put-f32! acc (shl r 2) av)))
+                        (set! dn (f32+ (f32-sqrt av) eps))
+                        (set! sc (f32/ lr_eff dn))
+                        (set! fast (if (and (!= (bit-and (shr (f32->bits sc) 23) 255) 255)
+                                            (or (= (f32-eq lr_eff (bits->f32 0)) 1)
+                                                (!= (bit-and (f32->bits sc) 2147483647) 0)))
+                                     1 0))
+                        (set! pass 1))))
+                  (set! pass 2))))
+            (set! r (+ r 1))))
+        (return 1)))
+
+    ;; CPU EMB_BAG_MULTI (bwd = 0) / EMB_BAG_BWD_MULTI (bwd = 1) reference for one table. d = 128 B
+    ;; RtPlanEmbMultiDesc {p0, vals, offs, w, out, V, D, L, B, flags}; flags bit 0 mean, bit 1 has_w, bit 2 i64 indices,
+    ;; bit 3 i64 offsets, bits 4..5 / 6..7 / 8..9 p0 / out / w dtype codes (0 f32, 1 f16, 2 bf16). fwd: out[b, c] =
+    ;; sum_p w[p] table[ix_p, c] (f32 sequential; mean scale 1 / (e - s) when e - s > 1) stored f32, f16 (RNE,
+    ;; f32 subnormals flush to signed zero), or bf16 (RNE, quieted NaN); bwd: dtable (f32 [V, D]) is zeroed, then
+    ;; dtable[ix_p, c] += dout[b, c] (scaled, weighted). Bags with s < 0, e > L, or s >= e and indices outside
+    ;; [0, V) are skipped. V D and B D (unsigned products, no wrap), L, and B must stay below 2^60 - 1 before any
+    ;; byte bound is formed, and every slice must cover its dims before any access. The f32 operations run in the
+    ;; former C order, so NaN classification and all non-NaN results are exact (multi-operand NaN payload bits are
+    ;; unspecified across compilers and optimization levels). Returns 1 ok, 0 bad bounds / dtype / NULL slice.
+    (def pml_emb_cpu ((d (slice u8)) (p0 (slice u8)) (vals (slice u8)) (offs (slice u8)) (w (slice u8))
+                      (out (slice u8 mut)) (bwd i64)) -> i64
+      (if (or (slice-null? d) (< (len d) 128) (and (slice-null? p0) (!= (len p0) 0))
+              (and (slice-null? vals) (!= (len vals) 0)) (and (slice-null? offs) (!= (len offs) 0))
+              (and (slice-null? w) (!= (len w) 0)) (and (slice-null? out) (!= (len out) 0)))
+        (return 0))
+      (let* ((vv i64 (load-u64 d 40)) (dd i64 (load-u64 d 48)) (ll i64 (load-u64 d 56)) (bb i64 (load-u64 d 64))
+             (fl i64 (load-u64 d 72)) (mean i64 (bit-and fl 1)) (hw i64 (bit-and fl 2))
+             (iw i64 (bit-and fl 4)) (ow i64 (bit-and fl 8)) (dt0 i64 (bit-and (shr fl 4) 3))
+             (dto i64 (bit-and (shr fl 6) 3)) (dtw i64 (bit-and (shr fl 8) 3)) (vd i64 (* vv dd)) (bd i64 (* bb dd)))
+        (if (or (!= (umulh vv dd) 0) (u>= vd 1152921504606846975) (!= (umulh bb dd) 0) (u>= bd 1152921504606846975)
+                (u>= ll 1152921504606846975) (u>= bb 1152921504606846975)
+                (> dt0 2) (> dto 2) (> dtw 2) (and (!= bwd 0) (!= dto 0)))
+          (return 0))
+        ;; 0 <= V D, B D, L, B < 2^60 - 1 here, so every byte bound below is exact and non-negative.
+        (let* ((live i64 (if (and (> bb 0) (> dd 0) (or (= bwd 0) (and (> vv 0) (> ll 0)))) 1 0))
+               (n0 i64 (if (= live 0) 0 (* (if (= bwd 0) vd bd) (if (= dt0 0) 4 2))))
+               (nv i64 (if (= live 0) 0 (* ll (if (!= iw 0) 8 4))))
+               (no i64 (if (= live 0) 0 (* (+ bb 1) (if (!= ow 0) 8 4))))
+               (nw i64 (if (or (= live 0) (= hw 0)) 0 (* ll (if (= dtw 0) 4 2))))
+               (nout i64 (if (= bwd 0) (* bd (if (= dto 0) 4 2)) (* vd 4))))
+          (if (or (< (len p0) n0) (< (len vals) nv) (< (len offs) no) (< (len w) nw) (< (len out) nout)) (return 0))
+          (if (!= bwd 0)
+            (let ((i i64 0)) (while (< i vd) (put-u32! out (shl i 2) 0) (set! i (+ i 1)))))
+          (if (= live 0) (return 1)))
+        (let ((b i64 0))
+          (while (< b bb)
+            (let* ((s0 i64 (if (!= ow 0) (load-u64 offs (shl b 3)) (sar (shl (load-u32 offs (shl b 2)) 32) 32)))
+                   (e0 i64 (if (!= ow 0) (load-u64 offs (shl (+ b 1) 3))
+                             (sar (shl (load-u32 offs (shl (+ b 1) 2)) 32) 32)))
+                   (ok i64 (if (and (>= s0 0) (<= e0 ll) (< s0 e0)) 1 0))
+                   (msc i64 (if (and (!= ok 0) (!= mean 0) (> (- e0 s0) 1)) 1 0))
+                   (sc f32 (if (!= msc 0) (f32/ (bits->f32 1065353216) (i64->f32 (- e0 s0))) (bits->f32 1065353216))))
+              (if (= bwd 0)
+                (let ((c i64 0))
+                  (while (< c dd)
+                    (let ((acc f32 (bits->f32 0)) (p i64 (if (!= ok 0) s0 e0)))
+                      (while (< p e0)
+                        (let ((ix i64 (if (!= iw 0) (load-u64 vals (shl p 3))
+                                        (sar (shl (load-u32 vals (shl p 2)) 32) 32))))
+                          (if (and (>= ix 0) (< ix vv))
+                            (let* ((tq i64 (+ (* ix dd) c))
+                                   (v f32 (bits->f32 (call-leaf pml_f32b (if (= dt0 0) (load-u32 p0 (shl tq 2))
+                                                                           (load-u16 p0 (shl tq 1)))
+                                                                dt0))))
+                              (if (!= hw 0)
+                                (set! v (f32* v (bits->f32 (call-leaf pml_f32b (if (= dtw 0) (load-u32 w (shl p 2))
+                                                                                 (load-u16 w (shl p 1)))
+                                                                      dtw)))))
+                              (set! acc (f32+ acc v)))))
+                        (set! p (+ p 1)))
+                      (if (!= msc 0) (set! acc (f32* acc sc)))
+                      ;; Store by the out dtype (f32, f16 RNE with f32 subnormals flushed, bf16 RNE / quieted NaN).
+                      (let* ((u i64 (bit-and (f32->bits acc) 4294967295)) (oi i64 (+ (* b dd) c))
+                             (sg i64 (bit-and (shr u 16) 32768)) (e32 i64 (bit-and (shr u 23) 255))
+                             (mt i64 (bit-and u 8388607))
+                             (e i64 (- e32 127)) (sig i64 (bit-or 8388608 mt)) (hv i64 sg))
+                        (if (= dto 0)
+                          (put-u32! out (shl oi 2) u)
+                          (if (= dto 2)
+                            (put-u16! out (shl oi 1)
+                                      (if (> (bit-and u 2147483647) 2139095040) (bit-or (shr u 16) 64)
+                                        (bit-and (shr (+ u (+ 32767 (bit-and (shr u 16) 1))) 16) 65535)))
+                            (progn
+                              (if (= e32 255)
+                                (set! hv (if (= mt 0) (bit-or sg 31744) (bit-or (bit-or sg 32256) (shr mt 13))))
+                                (if (and (!= e32 0) (> e 15))
+                                  (set! hv (bit-or sg 31744))
+                                  (if (and (!= e32 0) (>= e -14))
+                                    (let ((q i64 (shr sig 13)) (rem i64 (bit-and sig 8191)))
+                                      (if (or (> rem 4096) (and (= rem 4096) (!= (bit-and q 1) 0))) (set! q (+ q 1)))
+                                      (set! hv (if (= q 2048)
+                                                 (if (>= e 15) (bit-or sg 31744) (bit-or sg (shl (+ e 16) 10)))
+                                                 (bit-or sg (bit-or (shl (+ e 15) 10) (bit-and q 1023))))))
+                                    (if (and (!= e32 0) (>= e -25))
+                                      (let* ((shf i64 (- -1 e)) (q i64 (shr sig shf)) (half i64 (shl 1 (- shf 1)))
+                                             (rem i64 (bit-and sig (- (shl 1 shf) 1))))
+                                        (if (or (> rem half) (and (= rem half) (!= (bit-and q 1) 0))) (set! q (+ q 1)))
+                                        (set! hv (bit-or sg q)))))))
+                              (put-u16! out (shl oi 1) hv))))))
+                    (set! c (+ c 1))))
+                (let ((p i64 (if (!= ok 0) s0 e0)))
+                  (while (< p e0)
+                    (let ((ix i64 (if (!= iw 0) (load-u64 vals (shl p 3)) (sar (shl (load-u32 vals (shl p 2)) 32) 32))))
+                      (if (and (>= ix 0) (< ix vv))
+                        (let ((pw f32 (if (!= hw 0)
+                                        (bits->f32 (call-leaf pml_f32b
+                                                              (if (= dtw 0) (load-u32 w (shl p 2))
+                                                                (load-u16 w (shl p 1)))
+                                                              dtw))
+                                        (bits->f32 1065353216)))
+                              (c i64 0))
+                          (while (< c dd)
+                            (let* ((tq i64 (+ (* b dd) c))
+                                   (g f32 (bits->f32 (call-leaf pml_f32b (if (= dt0 0) (load-u32 p0 (shl tq 2))
+                                                                           (load-u16 p0 (shl tq 1)))
+                                                                dt0)))
+                                  (o i64 (shl (+ (* ix dd) c) 2)))
+                              (if (!= msc 0) (set! g (f32* g sc)))
+                              (if (!= hw 0) (set! g (f32* g pw)))
+                              (put-f32! out o (f32+ (load-f32 out o) g)))
+                            (set! c (+ c 1))))))
+                    (set! p (+ p 1))))))
+            (set! b (+ b 1))))
+        (return 1)))))

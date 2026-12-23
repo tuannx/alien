@@ -1,0 +1,2391 @@
+;;; tests/touch/android_leaf_s_helpers.aln -- Tool probes, the am_and_s_ev / am_and_s_turn / am_and_s_commit leaf
+;;; mutant gate (raw exit status, unmutated baseline first), the direct-pin JNI harness, the fake-runtime
+;;; AlienTouchHost JVM probes (HostProbe: re-entrant sendScroll, O(1)-before-O(n) text cap; TurnProbe: the turn state
+;;; machine; CommitProbe: the patch commit / recovery outcome; StaleProbe: a real stale prebuilt leaf object; all with
+;;; host Java mutants), the am_and_s_plan staging unit C (vectors + plan-vs-leaf fuzz), the column 4 staging JVM probe,
+;;; the direct C-ABI AMBP / AMMQ overlap unit C (+ AMMQ overlap fuzz), the turn / commit epoch and patch commit outcome
+;;; unit C and the JNI hardening mutant tables shared by tests/touch/test_android_leaf_s.aln.
+
+(module android_leaf_s_helpers
+  (import sh :as sh)
+  (import str :as s)
+  (export find-tool java-home build-leaf-so jni-clean host-probe-java check-leaf-gates check-host-probe unit-c-plan
+          unit-c-plan-fuzz unit-c-overlap unit-c-turn unit-c-commit jvm-probe-staging jni-base-mutants
+          jni-staging-mutants turn-probe-java check-turn-probe check-turn-mutants commit-probe-java check-commit-probe
+          check-commit-mutants stale-probe-java check-stale-leaf)
+
+  ;; Probe a host binary on PATH.
+  (def find-tool ((name str)) -> (? str) !exec
+    (let ((r (sh/exec-cmd (list "sh" "-c" (cat "command -v " name)) "")))
+      (if (= (at r 0) 0)
+        (let ((p (s/trim (at r 1)))) (if (equal p "") nil p))
+        nil)))
+
+  ;; JDK home of the javac on PATH when it ships include/jni.h, else "".
+  (def java-home () -> str (!fs-ro !exec)
+    (let* ((javac (find-tool "javac"))
+           (jh (if (null javac) "" (sh/dirname (sh/dirname (s/trim (at (sh/exec-cmd (list "readlink" "-f" javac) "")
+                                                                         1)))))))
+      (if (and (not (equal jh "")) (sh/file-p (sh/path-join jh "include/jni.h"))) jh "")))
+
+  ;; Link the generated wrappers + host leaf into dir/libalien_touch_jni.so (the production DSO name).
+  (def build-leaf-so ((cc str) (jh str) (root str) (jc str) (obj str) (dir str) (extra (list str)))
+                     -> (tuple i64 str str) (!fs !exec)
+    (progn
+      (sh/mkdir-p dir)
+      (sh/exec-cmd (append (list cc "-std=c11" "-fPIC" "-shared" "-Wall" "-Wextra" "-Werror" "-fvisibility=hidden"
+                                 (cat "-I" jh "/include") (cat "-I" jh "/include/linux")
+                                 (cat "-I" (sh/path-join root "ext/touch/core")))
+                           (append extra (list jc obj "-o" (sh/path-join dir "libalien_touch_jni.so")))) "")))
+
+  ;; 1 iff every -Xcheck:jni WARNING line in ls is the JDK 8 launcher's own CallStaticObjectMethod notice.
+  (def jni-clean ((ls (list str))) -> bool
+    (cond
+      ((null ls) t)
+      ((and (s/contains (car ls) "WARNING") (not (s/contains (car ls) "CallStaticObjectMethod"))) nil)
+      (t (jni-clean (cdr ls)))))
+
+  ;; 1-based line of the first occurrence of needle in text (0 when absent).
+  (def- line-of ((text str) (needle str)) -> i64
+    (let ((i (string-find text needle 0)))
+      (if (< i 0) 0 (len (s/split-lines (cat (sub text 0 i) "x"))))))
+
+  ;; 1 iff raw sys-exec status raw is a normal exit whose status byte is code & 255; a signal death (raw < 0)
+  ;; never matches, so it cannot alias an expected exit code the way a normalized 128 + signal status could.
+  (def- exit-raw-ok ((raw i64) (code i64)) -> bool
+    (and (>= raw 0) (= raw (mod code 256))))
+
+  ;; exit-raw-ok on real children: a SIGKILLed shell is rejected even against its normalized status 137, and
+  ;; `exit 204` is accepted for code 460 only; returns 0 ok, -1 failure.
+  (def- check-exit-raw () -> i64 (!io !exec)
+    (let* ((k (car (sys-exec (list "/bin/sh" "-c" "kill -9 $$") "")))
+           (n (car (sys-exec (list "/bin/sh" "-c" "exit 204") ""))))
+      (if (and (< k 0) (not (exit-raw-ok k 137)) (not (exit-raw-ok k 460)) (exit-raw-ok n 460)
+               (not (exit-raw-ok n 461)))
+        (progn (print "[OK] test_android_leaf_s (raw exit status: signal death rejected, normal exit accepted)") 0)
+        (progn (print-err (cat "[FAIL] test_android_leaf_s raw exit status self-test: kill " (str k) ", exit "
+                               (str n)))
+               -1))))
+
+  ;; Compile leaf source text src (hidden Alien-S, host target), link it into the unit C in wd and run
+  ;; `unit_mutant ev`: the raw sys-exec (status stdout stderr), or (-1 "" log) when a build step fails.
+  (def- run-unit-ev ((alien str) (cc str) (htgt str) (wd str) (src str)) -> (list any) (!fs !exec)
+    (let* ((ma (sh/path-join wd "mutant.aln"))
+           (mo (sh/path-join wd "mutant.o"))
+           (mb (sh/path-join wd "unit_mutant"))
+           (_ (write-file ma src))
+           (c1 (sys-exec (list alien "--alien-s" "--hidden" "--target" htgt "-O2" "--file" ma "--out-obj" mo) ""))
+           (c2 (if (= (car c1) 0)
+                 (sys-exec (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" (cat "-I" wd)
+                                 (sh/path-join wd "am_android_leaf_unit.c") mo "-o" mb) "")
+                 c1)))
+      (if (= (car c2) 0) (sys-exec (list mb "ev") "") (list -1 "" (nth 2 c2)))))
+
+  ;; Every leaf mutant [label needle replacement code chk] must match exactly once in leaf source lsrc and its
+  ;; `unit ev` run must exit normally with status code & 255 and print exactly "UNIT FAIL <code> line <n>" (n = the
+  ;; line of the killing CHK chk in usrc); returns the surviving / drifted count.
+  (def- leaf-mutants ((alien str) (cc str) (htgt str) (wd str) (lsrc str) (usrc str) (ms (list (vec str)))
+                      (bad i64)) -> i64 (!io !fs !exec)
+    (if (null ms)
+      bad
+      (let* ((m (car ms))
+             (i (string-find lsrc (at m 1) 0))
+             (once (and (>= i 0) (< (string-find lsrc (at m 1) (+ i 1)) 0)))
+             (r (run-unit-ev alien cc htgt wd
+                             (if once (cat (sub lsrc 0 i) (at m 2) (sub lsrc (+ i (len (at m 1))) (len lsrc))) lsrc)))
+             (code (int (at m 3)))
+             (want (cat "UNIT FAIL " (at m 3) " line " (str (line-of usrc (at m 4))) "\n")))
+        (if (and once (exit-raw-ok (car r) code) (equal (cadr r) "") (equal (nth 2 r) want))
+          (progn (print (cat "[OK] test_android_leaf_s leaf mutant killed: " (at m 0) " (exit " (str (car r)) ", "
+                             (s/trim want) ")"))
+                 (leaf-mutants alien cc htgt wd lsrc usrc (cdr ms) bad))
+          (progn (print-err (cat "[FAIL] test_android_leaf_s leaf mutant survived: " (at m 0) " raw exit "
+                                 (str (car r)) " (want exit " (str (mod code 256)) ", " (s/trim want) ")\n" (cadr r)
+                                 (nth 2 r)))
+                 (leaf-mutants alien cc htgt wd lsrc usrc (cdr ms) (+ bad 1)))))))
+
+  ;; The unmutated leaf built exactly like a mutant must pass `unit ev` with raw exit 0 and empty stdout / stderr,
+  ;; so a mutant kill can only come from its mutation; returns 0 ok, -1 failure.
+  (def- check-baseline ((alien str) (cc str) (htgt str) (wd str) (lsrc str)) -> i64 (!io !fs !exec)
+    (let ((r (run-unit-ev alien cc htgt wd lsrc)))
+      (if (and (= (car r) 0) (equal (cadr r) "") (equal (nth 2 r) ""))
+        (progn (print "[OK] test_android_leaf_s (unmutated `unit ev` baseline: raw exit 0, empty stdout / stderr)") 0)
+        (progn (print-err (cat "[FAIL] test_android_leaf_s unmutated `unit ev` baseline: raw exit " (str (car r))
+                               "\n" (cadr r) (nth 2 r)))
+               -1))))
+
+  ;; Direct-pin JNI harness C, part 1: a mock JNIEnv that pins every array in place (the case JNI_ABORT cannot
+  ;; undo), counts critical pins and region-copied bytes per array, temporary long[] allocations and their element
+  ;; holds, injects NewLongArray failures (NULL, or a local ref with a pending exception), records DeleteLocalRef,
+  ;; plus the CK / canary / LE helpers.
+  (def- direct-pin-mock-c () -> str
+    (cat
+      "#define ALIEN_TOUCH_ANDROID_SHIM 1\n"
+      "#include \"am_android_leaf_jni.c\"\n"
+      "#include <stdio.h>\n"
+      "#include <string.h>\n"
+      "\n"
+      "/* Mock JVM that always pins arrays in place (GetPrimitiveArrayCritical hands out the live storage,\n"
+      " * isCopy 0), the case JNI_ABORT cannot undo: a rejected call must leave caller bytes untouched. rin / rout\n"
+      " * count the bytes each array gives / takes through Get / Set*ArrayRegion. */\n"
+      "typedef struct {\n"
+      "  int kind;\n"
+      "  jsize n;\n"
+      "  void *data;\n"
+      "  int64_t pins, rin, rout;\n"
+      "} MockArr;\n"
+      "#define MA(k, n, d) {(k), (n), (d), 0, 0, 0}\n"
+      "static int mk_cls[4];\n"
+      "static int64_t pins, ndel, nelem, nrel;\n"
+      "static int exc, newl_inj;\n"
+      "static void *last_del;\n"
+      "static jboolean m_exc(void *e) { (void)e; return (jboolean)exc; }\n"
+      "static jsize m_len(void *e, void *a) { (void)e; return ((MockArr *)a)->n; }\n"
+      "static void *m_pin(void *e, void *a, jboolean *c) {\n"
+      "  (void)e;\n"
+      "  if (c) *c = 0;\n"
+      "  pins++;\n"
+      "  ((MockArr *)a)->pins++;\n"
+      "  return ((MockArr *)a)->data;\n"
+      "}\n"
+      "static void m_unpin(void *e, void *a, void *p, jint m) { (void)e; (void)a; (void)p; (void)m; }\n"
+      "static jclass m_find(void *e, const char *n) {\n"
+      "  (void)e;\n"
+      "  return &mk_cls[n[1] == 'B' ? 1 : n[1] == 'J' ? 2 : 3];\n"
+      "}\n"
+      "static jobject m_ref(void *e, jobject o) { (void)e; return o; }\n"
+      "static void m_del(void *e, jobject o) { (void)e; (void)o; }\n"
+      "static void m_dell(void *e, jobject o) { (void)e; ndel++; last_del = o; }\n"
+      "static jboolean m_inst(void *e, jobject o, jclass c) {\n"
+      "  (void)e;\n"
+      "  return ((MockArr *)o)->kind == (int *)c - mk_cls;\n"
+      "}\n"
+      "static jboolean m_same(void *e, jobject a, jobject b) { (void)e; return a == b; }\n"
+      "static void m_xfer(MockArr *m, jsize o, jsize n, int esz, void *p, int set) {\n"
+      "  uint8_t *d = (uint8_t *)m->data + (size_t)o * (size_t)esz;\n"
+      "  if (set) {\n"
+      "    memcpy(d, p, (size_t)n * (size_t)esz);\n"
+      "    m->rout += (int64_t)n * esz;\n"
+      "    return;\n"
+      "  }\n"
+      "  memcpy(p, d, (size_t)n * (size_t)esz);\n"
+      "  m->rin += (int64_t)n * esz;\n"
+      "}\n"
+      "static void m_getb(void *e, jbyteArray a, jsize o, jsize n, jbyte *d) { (void)e; m_xfer(a, o, n, 1, d, 0); }\n"
+      "static void m_setb(void *e, jbyteArray a, jsize o, jsize n, const jbyte *s) {\n"
+      "  (void)e;\n"
+      "  m_xfer(a, o, n, 1, (void *)(uintptr_t)s, 1);\n"
+      "}\n"
+      "static jsize m_slen(void *e, jstring s) { (void)e; (void)s; return 0; }\n"
+      "static void m_gets(void *e, jstring s, jsize o, jsize n, jchar *d) {\n"
+      "  (void)e; (void)s; (void)o; (void)n; (void)d;\n"
+      "}\n"
+      "static void m_getl(void *e, jlongArray a, jsize o, jsize n, jlong *d) { (void)e; m_xfer(a, o, n, 8, d, 0); }\n"
+      "static void m_setl(void *e, jlongArray a, jsize o, jsize n, const jlong *s) {\n"
+      "  (void)e;\n"
+      "  m_xfer(a, o, n, 8, (void *)(uintptr_t)s, 1);\n"
+      "}\n"
+      "static MockArr news[4], inj;\n"
+      "/* NewLongArray attempts, counted on entry before any injected failure, so none goes unseen. */\n"
+      "static int64_t nnew;\n"
+      "/* newl_inj 1: NULL; 2: a local ref (inj, outside news) with a pending exception. */\n"
+      "static jlongArray m_newl(void *e, jsize n) {\n"
+      "  static int64_t heap[8192];\n"
+      "  const int64_t k = nnew++;\n"
+      "  (void)e;\n"
+      "  if (newl_inj == 1) return NULL;\n"
+      "  if (newl_inj == 2) {\n"
+      "    exc = 1;\n"
+      "    inj = (MockArr)MA(2, n, heap);\n"
+      "    return &inj;\n"
+      "  }\n"
+      "  if (n > 8192 || k >= 4) return NULL;\n"
+      "  news[k] = (MockArr)MA(2, n, heap);\n"
+      "  return &news[k];\n"
+      "}\n"
+      "static jlong *m_elem(void *e, jlongArray a, jboolean *c) {\n"
+      "  (void)e;\n"
+      "  if (c) *c = 0;\n"
+      "  nelem++;\n"
+      "  return ((MockArr *)a)->data;\n"
+      "}\n"
+      "static void m_relem(void *e, jlongArray a, jlong *p, jint m) { (void)e; (void)a; (void)p; (void)m; nrel++; }\n"
+      "static const struct JNINativeInterface_ m_fns = {\n"
+      "    .ExceptionCheck = m_exc, .GetArrayLength = m_len, .GetPrimitiveArrayCritical = m_pin,\n"
+      "    .ReleasePrimitiveArrayCritical = m_unpin, .FindClass = m_find, .NewGlobalRef = m_ref,\n"
+      "    .DeleteGlobalRef = m_del, .DeleteLocalRef = m_dell, .IsInstanceOf = m_inst, .IsSameObject = m_same,\n"
+      "    .GetByteArrayRegion = m_getb, .SetByteArrayRegion = m_setb, .GetStringLength = m_slen,\n"
+      "    .GetStringRegion = m_gets, .GetLongArrayRegion = m_getl, .SetLongArrayRegion = m_setl,\n"
+      "    .NewLongArray = m_newl, .GetLongArrayElements = m_elem, .ReleaseLongArrayElements = m_relem};\n"
+      "static JNIEnv m_env = &m_fns;\n"
+      "\n"
+      "#define CK(c, k)                                                     \\\n"
+      "  do {                                                               \\\n"
+      "    if (!(c)) {                                                      \\\n"
+      "      fprintf(stderr, \"DIRECT PIN FAIL %d line %d\\n\", (k), __LINE__); \\\n"
+      "      return (k);                                                    \\\n"
+      "    }                                                                \\\n"
+      "  } while (0)\n"
+      "static void fill(void *p, size_t n) { memset(p, 0x5A, n); }\n"
+      "static int same(const void *p, size_t n) {\n"
+      "  const uint8_t *b = p;\n"
+      "  for (size_t i = 0; i < n; i++) if (b[i] != 0x5A) return 0;\n"
+      "  return 1;\n"
+      "}\n"
+      "static void le(uint8_t *p, uint64_t v, int n) { for (int i = 0; i < n; i++) p[i] = (uint8_t)(v >> (8 * i)); }\n"
+      "static void z(MockArr *m) { m->pins = m->rin = m->rout = 0; }\n"
+      "static jlong call(jint op, MockArr *a, jint alen, MockArr *b, MockArr *c, jlong s0, jlong s1, jlong s2,\n"
+      "                  jlong s3) {\n"
+      "  return Java_com_alien_touch_AlienJniBridge_nativeLeafCall(&m_env, NULL, op, a, 0, alen, b, c, s0, s1, s2,\n"
+      "                                                            s3, 0, 0);\n"
+      "}\n"
+      "static int64_t big[65536];\n"
+      "static uint8_t r[6168], pk[140040], q[64];\n"
+      "static int64_t recs[5];\n"
+      "static MockArr qa = MA(1, 40, q), ra = MA(2, 5, recs), mr = MA(1, 6168, r), mc = MA(2, 1536, big);\n"
+      "static MockArr tp = MA(2, 65536, big), pa = MA(1, 140040, pk);\n"
+      "\n"))
+
+  ;; Direct-pin JNI harness C, part 2: failing AMEF / AMBP / AMMQ calls leave caller bytes untouched with 0 output
+  ;; pins, and bounded region copies move only the leaf's extents (104 of 524,288 tape bytes for a 1-op AMBP, 36 + 24
+  ;; bytes for a 1-record AMMQ) on the stack stage with 0 NewLongArray calls.
+  (def- direct-pin-wire-c () -> str
+    (cat
+      "static int dp_wire(void) {\n"
+      "  /* AMEF v1 (code epoch 7, 2 records): record 0 \"ping\" is valid and record 1 overruns the packet,\n"
+      "   * so the leaf writes out[0..2] in place and only then fails with -7. */\n"
+      "  memset(q, 0, sizeof q);\n"
+      "  le(q, 0x46454d41, 4); le(q + 4, 1, 2); le(q + 8, 7, 4); le(q + 12, 2, 4);\n"
+      "  le(q + 16, 1, 4); q[20] = 1; le(q + 22, 4, 2); memcpy(q + 24, \"ping\", 4);\n"
+      "  le(q + 28, 2, 4); q[32] = 1; le(q + 34, 100, 2);\n"
+      "  fill(recs, sizeof recs);\n"
+      "  CK(am_and_s_call(1, q, 40, (uint8_t *)recs, 40, NULL, 0, 40, 0, 0, 0, 0, 0, 0) == -7 && !same(recs, 40), 1);\n"
+      "  fill(recs, sizeof recs);\n"
+      "  CK(call(1, &qa, 40, &ra, NULL, 0, 0, 0, 0) == -7 && same(recs, 40) && ra.pins == 0 && ra.rin == 40 &&\n"
+      "     ra.rout == 0, 2);\n"
+      "  le(q + 12, 1, 4);\n"
+      "  z(&ra);\n"
+      "  CK(call(1, &qa, 28, &ra, NULL, 0, 0, 0, 0) == 1 && recs[0] == 7 && recs[1] == 1 && same(recs + 3, 16) &&\n"
+      "     ra.pins == 0 && ra.rin == 24 && ra.rout == 24, 3);\n"
+      "  /* 1-op AMBP v1 FULL_RESET patch (epoch 7, op 2 node 5), 65,536-word tape: only its 13-word extent moves\n"
+      "   * (104 of 524,288 bytes, each way), a trailing byte (-281 after in-place tape writes) keeps the tape\n"
+      "   * untouched, success keeps canaries. */\n"
+      "  memset(q, 0, sizeof q);\n"
+      "  le(q, 0x50424d41, 4); le(q + 4, 1, 2); le(q + 6, 1, 2); le(q + 8, 7, 4); le(q + 12, 1, 4);\n"
+      "  le(q + 16, 1, 4); q[20] = 2; le(q + 21, 5, 4);\n"
+      "  fill(big, sizeof big);\n"
+      "  CK(am_and_s_call(2, q, 26, (uint8_t *)big, 8 * 65536, NULL, 0, 26, 0, 16, 0, 0, 0, 0) == -281 &&\n"
+      "     !same(big, 40), 8);\n"
+      "  fill(big, sizeof big);\n"
+      "  CK(call(2, &qa, 26, &tp, NULL, 0, 16, 0, 0) == -281 && same(big, sizeof big) && tp.pins == 0 &&\n"
+      "     tp.rin == 104 && tp.rout == 0, 9);\n"
+      "  z(&tp);\n"
+      "  CK(call(2, &qa, 25, &tp, NULL, 0, 16, 0, 0) == 1 && big[0] == 1 && big[1] == 7 && big[2] == 1 &&\n"
+      "     big[3] == 1 && big[4] == (2 | (int64_t)5 << 32) && same(big + 5, sizeof big - 40) && nnew == 0 &&\n"
+      "     tp.pins == 0 && tp.rin == 104 && tp.rout == 104, 10);\n"
+      "  /* AMMQ v1 (token 9, round 3, env gen 2, 1 record) whose text overruns the packet: the leaf writes\n"
+      "   * the AMMR header first and fails with -9. The 18,456-byte scratch pair moves only 36 + 24 bytes. */\n"
+      "  memset(q, 0, sizeof q);\n"
+      "  le(q, 0x514d4d41, 4); le(q + 4, 1, 2); le(q + 6, 3, 2); le(q + 8, 9, 8); le(q + 16, 2, 4);\n"
+      "  le(q + 20, 1, 4); le(q + 42, 50, 2);\n"
+      "  fill(r, sizeof r);\n"
+      "  fill(big, sizeof big);\n"
+      "  qa.n = 44;\n"
+      "  CK(call(4, &qa, 44, &mr, &mc, 9, 3, 2, 2) == -9 && same(r, sizeof r) && same(big, sizeof big) &&\n"
+      "     mr.pins == 0 && mc.pins == 0 && mr.rin == 36 && mc.rin == 24 && mr.rout == 0 && mc.rout == 0, 4);\n"
+      "  le(q + 42, 0, 2);\n"
+      "  z(&mr);\n"
+      "  z(&mc);\n"
+      "  CK(call(4, &qa, 44, &mr, &mc, 9, 3, 2, 2) == 1 && r[0] == 0x41 && same(r + 36, sizeof r - 36) &&\n"
+      "     big[0] == (int64_t)44 << 32 && same(big + 3, sizeof big - 24) && nnew == 0 && mr.rout == 36 &&\n"
+      "     mc.rout == 24 && mr.pins == 0 && mc.pins == 0, 5);\n"
+      "  /* A 512-record count over the same 44 bytes overruns the 20-byte record minimum: the content decides the\n"
+      "   * leaf's exact -8, staged on the stack (6,168 + 12,288 bytes, 0 NewLongArray calls, 0 output pins). */\n"
+      "  le(q + 20, 512, 4);\n"
+      "  CK(am_and_s_call(4, q, 44, r, 6168, (uint8_t *)big, 12288, 44, 9, 3, 2, 2, 0, 0) == -8, 11);\n"
+      "  fill(r, sizeof r);\n"
+      "  fill(big, sizeof big);\n"
+      "  z(&mr);\n"
+      "  z(&mc);\n"
+      "  CK(call(4, &qa, 44, &mr, &mc, 9, 3, 2, 2) == -8 && same(r, sizeof r) && same(big, sizeof big) &&\n"
+      "     nnew == 0 && mr.pins == 0 && mc.pins == 0 && mr.rout == 0 && mc.rout == 0, 12);\n"
+      "  return 0;\n"
+      "}\n"
+      "\n"))
+
+  ;; Direct-pin JNI harness C, part 3, all under injected NewLongArray OOM (whose attempts the hook still counts):
+  ;; header-decided rejects (AMMQ with an empty or null b / c, magic, token, round and env gen; AMBP scale, flags,
+  ;; freshness and op_count) return the leaf's exact code with 0 pins (input included), 0 output region bytes and 0
+  ;; NewLongArray attempts; only a call that could succeed makes 1 (-1 before any pin); op 8 stages only its header.
+  (def- direct-pin-reject-c () -> str
+    (cat
+      "static int dp_reject(void) {\n"
+      "  int64_t p0 = pins;\n"
+      "  /* The hook counts an attempt that the injected OOM fails, so an extra one on a reject path is caught. */\n"
+      "  newl_inj = 1;\n"
+      "  CK(m_newl(NULL, 1) == NULL && nnew == 1, 32);\n"
+      "  nnew = 0;\n"
+      "  /* Truncated 512-record AMMQ with an empty or null b (-6) or c (-7): the direct leaf's code, nothing pinned\n"
+      "   * or copied (input included). */\n"
+      "  MockArr r0 = MA(1, 0, r), c0 = MA(2, 0, big);\n"
+      "  CK(am_and_s_call(4, q, 44, r, 0, (uint8_t *)big, 12288, 44, 9, 3, 2, 2, 0, 0) == -6 &&\n"
+      "     am_and_s_call(4, q, 44, r, 6168, (uint8_t *)big, 0, 44, 9, 3, 2, 2, 0, 0) == -7, 22);\n"
+      "  z(&mr);\n"
+      "  z(&mc);\n"
+      "  z(&qa);\n"
+      "  CK(call(4, &qa, 44, &r0, &mc, 9, 3, 2, 2) == -6 && call(4, &qa, 44, NULL, &mc, 9, 3, 2, 2) == -6 &&\n"
+      "     call(4, &qa, 44, &mr, &c0, 9, 3, 2, 2) == -7 && call(4, &qa, 44, &mr, NULL, 9, 3, 2, 2) == -7 &&\n"
+      "     pins == p0 && qa.pins == 0 && mr.rin + mc.rin + mr.rout + mc.rout == 0 && nnew == 0, 23);\n"
+      "  mr.n = 100;\n"
+      "  CK(call(4, &qa, 44, &mr, &mc, 9, 3, 2, 2) == -6 && pins == p0 && mr.rin + mc.rin == 0 && nnew == 0, 13);\n"
+      "  mr.n = 6168;\n"
+      "  /* A framed 10,264-byte 512-record AMMQ packet: token / round (-4) and env gen (-5) rejects keep their exact\n"
+      "   * code with 0 NewLongArray attempts; the valid one succeeds on the stack stage. */\n"
+      "  memset(pk, 0, sizeof pk);\n"
+      "  le(pk, 0x514d4d41, 4); le(pk + 4, 1, 2); le(pk + 6, 3, 2); le(pk + 8, 9, 8); le(pk + 16, 2, 4);\n"
+      "  le(pk + 20, 512, 4);\n"
+      "  for (int i = 0; i < 512; i++) le(pk + 24 + 20 * i, (uint64_t)i + 1, 4);\n"
+      "  fill(r, sizeof r);\n"
+      "  fill(big, sizeof big);\n"
+      "  CK(call(4, &pa, 10264, &mr, &mc, 8, 3, 2, 2) == -4 && call(4, &pa, 10264, &mr, &mc, 9, 4, 2, 2) == -4 &&\n"
+      "     call(4, &pa, 10264, &mr, &mc, 9, 3, 3, 2) == -5 && call(4, &pa, 10264, &mr, &mc, 9, 3, 2, 3) == -5 &&\n"
+      "     pins == p0 && pa.pins == 0 && mr.rin + mc.rin == 0 && same(r, sizeof r) && same(big, sizeof big) &&\n"
+      "     nnew == 0, 24);\n"
+      "  le(pk, 0x514d4d40, 4);\n"
+      "  CK(call(4, &pa, 44, &mr, &mc, 9, 3, 2, 2) == -2 && pins == p0 && nnew == 0, 17);\n"
+      "  le(pk, 0x514d4d41, 4);\n"
+      "  CK(call(4, &pa, 10264, &mr, &mc, 9, 3, 2, 2) == 512 && r[0] == 0x41 && big[0] == (1 | (int64_t)44 << 32) &&\n"
+      "     big[3 * 511] == (512 | (int64_t)10264 << 32) && same(big + 1536, 8192) && nnew == 0 &&\n"
+      "     mr.pins == 0 && mc.pins == 0 && mr.rout == 6168 && mc.rout == 12288, 14);\n"
+      "  /* AMBP headers over a 140,040-byte packet declaring 65,536 ops (a 4,718,624-byte extent): scale (-1),\n"
+      "   * flags (-5), op_count 70,000 (-6), FULL_RESET (-7) and incremental (-8) freshness keep their code with 0\n"
+      "   * pins and 0 NewLongArray attempts; only the fresh header (may succeed) makes exactly 1, failing with -1\n"
+      "   * before any pin or tape copy. */\n"
+      "  memset(pk, 0, sizeof pk);\n"
+      "  le(pk, 0x50424d41, 4); le(pk + 4, 1, 2); le(pk + 6, 1, 2); le(pk + 8, 1, 4); le(pk + 12, 1, 4);\n"
+      "  le(pk + 16, 65536, 4);\n"
+      "  fill(big, sizeof big);\n"
+      "  z(&tp);\n"
+      "  z(&pa);\n"
+      "  p0 = pins;\n"
+      "  CK(call(2, &pa, 140040, &tp, NULL, 0, 15, 0, 0) == -1 &&\n"
+      "     call(2, &pa, 140040, &tp, NULL, 0, 16, 5, 0) == -7 && pins == p0 && nnew == 0, 18);\n"
+      "  CK(call(2, &pa, 140040, &tp, NULL, 0, 16, 0, 0) == -1 && pins == p0 && nnew == 1, 33);\n"
+      "  nnew = 0;\n"
+      "  le(pk + 6, 2, 2);\n"
+      "  CK(call(2, &pa, 140040, &tp, NULL, 0, 16, 0, 0) == -5, 25);\n"
+      "  le(pk + 6, 0, 2);\n"
+      "  CK(call(2, &pa, 140040, &tp, NULL, 0, 16, 0, 0) == -8, 26);\n"
+      "  le(pk + 6, 1, 2);\n"
+      "  le(pk + 16, 70000, 4);\n"
+      "  CK(call(2, &pa, 140040, &tp, NULL, 0, 16, 0, 0) == -6 && pins == p0 && pa.pins == 0 && tp.pins == 0 &&\n"
+      "     tp.rin + tp.rout == 0 && nnew == 0 && same(big, sizeof big), 27);\n"
+      "  /* op 8 over the same packet: am_and_s_plan stages only its header (24 bytes read, 0 pins) and a 4-word tape\n"
+      "   * (32 bytes each way), with 0 NewLongArray attempts; a scale reject leaves the tape untouched. */\n"
+      "  le(pk + 16, 65536, 4);\n"
+      "  z(&tp);\n"
+      "  z(&pa);\n"
+      "  CK(call(8, &pa, 140040, &tp, NULL, 15, 0, 0, 0) == -1 && same(big, sizeof big) && tp.rin + tp.rout == 0,\n"
+      "     34);\n"
+      "  CK(call(8, &pa, 140040, &tp, NULL, 16, 0, 0, 0) == 65536 && big[0] == 1 && big[1] == 1 && big[2] == 1 &&\n"
+      "     big[3] == 65536 && same(big + 4, sizeof big - 32) && pins == p0 && pa.pins == 0 && pa.rin == 48 &&\n"
+      "     tp.pins == 0 && tp.rin == 32 && tp.rout == 32 && nnew == 0, 35);\n"
+      "  newl_inj = 0;\n"
+      "  return 0;\n"
+      "}\n"
+      "\n"))
+
+  ;; Direct-pin JNI harness C, part 4: the heap stage (a 300-op AMBP, 21,632-byte extent > 20 KiB) under a NULL or
+  ;; exception-pending NewLongArray (1 counted attempt each, -1 before any pin, local ref deleted) and on success (1
+  ;; long[], held via GetLongArrayElements and released, only the extent copied each way), then ledger and alias
+  ;; rejects.
+  (def- direct-pin-main-c () -> str
+    (cat
+      "static int dp_heap(void) {\n"
+      "  int64_t p0 = pins, d0 = ndel;\n"
+      "  memset(pk, 0, sizeof pk);\n"
+      "  le(pk, 0x50424d41, 4); le(pk + 4, 1, 2); le(pk + 6, 1, 2); le(pk + 8, 7, 4); le(pk + 12, 1, 4);\n"
+      "  le(pk + 16, 300, 4);\n"
+      "  for (int i = 0; i < 300; i++) {\n"
+      "    pk[20 + 5 * i] = 2;\n"
+      "    le(pk + 21 + 5 * i, (uint64_t)i + 1, 4);\n"
+      "  }\n"
+      "  fill(big, sizeof big);\n"
+      "  z(&tp);\n"
+      "  newl_inj = 1;\n"
+      "  CK(call(2, &pa, 1520, &tp, NULL, 0, 16, 0, 0) == -1 && pins == p0 && ndel == d0 && nnew == 1 &&\n"
+      "     tp.rin == 0 && same(big, sizeof big), 19);\n"
+      "  newl_inj = 2;\n"
+      "  CK(call(2, &pa, 1520, &tp, NULL, 0, 16, 0, 0) == -1 && exc == 1 && pins == p0 && ndel == d0 + 1 &&\n"
+      "     last_del == &inj && inj.pins == 0 && nelem == 0 && nnew == 2 && tp.rin == 0 &&\n"
+      "     same(big, sizeof big), 20);\n"
+      "  newl_inj = 0;\n"
+      "  exc = 0;\n"
+      "  CK(call(2, &pa, 1521, &tp, NULL, 0, 16, 0, 0) == -(25 | 300 << 8) && same(big, sizeof big) && nnew == 3 &&\n"
+      "     nelem == 1 && nrel == 1 && tp.pins == 0 && tp.rin == 21632 && tp.rout == 0, 28);\n"
+      "  CK(call(2, &pa, 1520, &tp, NULL, 0, 16, 0, 0) == 300 && big[0] == 1 && big[1] == 7 && big[2] == 1 &&\n"
+      "     big[3] == 300 && nnew == 4 && nelem == 2 && nrel == 2 && ndel == d0 + 3 && tp.pins == 0 &&\n"
+      "     tp.rout == 21632, 29);\n"
+      "  for (int i = 0; i < 300; i++) CK(big[4 + i] == (2 | (int64_t)(i + 1) << 32), 30);\n"
+      "  CK(same(big + 304, sizeof big - 8 * 304), 31);\n"
+      "  return 0;\n"
+      "}\n"
+      "\n"
+      "int main(void) {\n"
+      "  int rc = dp_wire();\n"
+      "  if (rc || (rc = dp_reject()) || (rc = dp_heap())) return rc;\n"
+      "  /* Oversized fixed ledgers (image 1,641 words, insets 23 words) return the leaf's own -1 before any pin or\n"
+      "   * NewLongArray call, leaving the caller arrays untouched. */\n"
+      "  int64_t p0 = pins, n0 = nnew;\n"
+      "  MockArr il = MA(2, 1641, big), sl = MA(2, 23, big), e = MA(2, 16, big);\n"
+      "  fill(big, sizeof big);\n"
+      "  CK(am_and_s_call(9, NULL, 0, (uint8_t *)big, 8 * 1641, NULL, 0, 0, 0, 0, 0, 0, 0, 0) == -1 &&\n"
+      "     am_and_s_call(12, (uint8_t *)recs, 40, (uint8_t *)big, 8 * 23, NULL, 0, 5, 1, 0, 0, 0, 0, 0) == -1 &&\n"
+      "     same(big, sizeof big), 15);\n"
+      "  CK(call(9, NULL, 0, &il, NULL, 0, 0, 0, 0) == -1 && call(12, &ra, 5, &sl, NULL, 1, 0, 0, 0) == -1 &&\n"
+      "     same(big, sizeof big) && pins == p0 && nnew == n0 && il.rin + sl.rin == 0, 16);\n"
+      "  /* Aliased operands never touch the arrays: AMEV dst == str keeps the legacy -need (6,168-byte payload needs\n"
+      "   * 6,232 bytes), a fitting mode-0 alias rejects (-1) before any region transfer, op 17 a == b rejects. */\n"
+      "  fill(r, sizeof r);\n"
+      "  fill(big, 128);\n"
+      "  CK(Java_com_alien_touch_AlienJniBridge_nativeLeafAmev(&m_env, NULL, 1, &mr, &mr, 0, 0, 0, 0, 0, 0, 0,\n"
+      "                                                         0, 0, 0, 0, 0, 0) == -6232 && same(r, sizeof r), 6);\n"
+      "  CK(Java_com_alien_touch_AlienJniBridge_nativeLeafAmev(&m_env, NULL, 0, &mr, &mr, 0, 0, 0, 0, 0, 0, 0,\n"
+      "                                                         0, 0, 0, 0, 0, 0) == -1 && same(r, sizeof r), 21);\n"
+      "  CK(call(17, &e, 16, &e, NULL, 0, 0, 0, 0) == -1 && same(big, 128) && pins == p0, 7);\n"
+      "  printf(\"[OK] direct-pin JNI harness\\n\");\n"
+      "  return 0;\n"
+      "}\n"))
+
+  ;; Build the direct-pin JNI harness in dir (wrappers at dir/am_android_leaf_jni.c) against the host leaf object obj
+  ;; and run it; returns the run's (exit stdout stderr), or the failed compile's.
+  (def- run-direct-pin ((cc str) (root str) (dir str) (obj str)) -> (tuple i64 str str) (!fs !exec)
+    (let* ((src (sh/path-join dir "direct_pin.c"))
+           (bin (sh/path-join dir "direct_pin"))
+           (_ (write-file src (cat (direct-pin-mock-c) (direct-pin-wire-c) (direct-pin-reject-c) (direct-pin-main-c))))
+           (cb (sh/exec-cmd (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" (cat "-I" dir)
+                                  (cat "-I" (sh/path-join root "ext/touch/core")) src obj "-o" bin) "")))
+      (if (= (at cb 0) 0) (sh/exec-cmd (list bin) "") cb)))
+
+  ;; Direct-pin harness mutant: leaf_stage makes an extra NewLongArray attempt on every am_and_s_plan reject, which
+  ;; injected OOM fails silently; the attempt-counting hook must kill it at the first OOM-injected header reject
+  ;; check (raw exit 23). Returns 0 killed, -1 survived or drifted.
+  (def- check-direct-pin-mutant ((cc str) (root str) (wd str) (obj str)) -> i64 (!io !fs !exec)
+    (let* ((dir (sh/path-join wd "dp_mut"))
+           (jni (read-file (sh/path-join wd "am_android_leaf_jni.c")))
+           (needle "    return pl < 0 ? pl : -1;\n")
+           (i (string-find jni needle 0)))
+      (if (or (< i 0) (>= (string-find jni needle (+ i 1)) 0))
+        (progn (print-err "[FAIL] test_android_leaf_s direct-pin mutant: plan reject return not found once") -1)
+        (let* ((_ (sh/mkdir-p dir))
+               (_w (write-file (sh/path-join dir "am_android_leaf_jni.c")
+                               (cat (sub jni 0 i) "    return (void)(*env)->NewLongArray(env, 1), pl < 0 ? pl : -1;\n"
+                                    (sub jni (+ i (len needle)) (len jni)))))
+               (r (run-direct-pin cc root dir obj)))
+          (if (and (= (at r 0) 23) (s/contains (at r 2) "DIRECT PIN FAIL 23 "))
+            (progn (print (cat "[OK] test_android_leaf_s direct-pin mutant killed: extra NewLongArray attempt on a"
+                               " plan reject under injected OOM (exit 23, " (s/trim (at r 2)) ")"))
+                   0)
+            (progn (print-err (cat "[FAIL] test_android_leaf_s direct-pin mutant survived: exit " (str (at r 0)) "\n"
+                                   (at r 1) (at r 2)))
+                   -1))))))
+
+  ;; Build and run the direct-pin JNI harness against the generated wrappers and the host leaf object obj, then its
+  ;; extra-allocation mutant; returns 0 ok, -1 failure.
+  (def- check-direct-pin ((cc str) (root str) (wd str) (obj str)) -> i64 (!io !fs !exec)
+    (let ((r (run-direct-pin cc root wd obj)))
+      (if (and (= (at r 0) 0) (s/contains (at r 1) "[OK] direct-pin JNI harness"))
+        (progn (print (cat "[OK] test_android_leaf_s (direct-pin JNI harness: failing AMEF / AMBP / AMMQ calls leave"
+                           " the caller arrays untouched with 0 output pins, bounded region copies move only the"
+                           " leaf's extents (104 of 524,288 tape bytes, 36 + 24 AMMQ bytes), header-decided rejects"
+                           " (empty / null AMMQ b or c, token / round / env gen, AMBP scale / flags / freshness /"
+                           " op_count, ledgers) keep the leaf's exact code with 0 pins, 0 region copies and 0"
+                           " NewLongArray attempts (counted even when the injected OOM fails them), op 8 stages only"
+                           " its 24-byte header and 4-word tape (0 pins), a complete 512-record AMMQ stages on the"
+                           " stack, a 300-op AMBP stages in 1 long[] (a NULL or exception-pending one fails before any"
+                           " pin), op 17 / AMEV aliases reject untouched)"))
+               (check-direct-pin-mutant cc root wd obj))
+        (progn (print-err (cat "[FAIL] test_android_leaf_s direct-pin JNI harness:\n" (at r 1) (at r 2))) -1))))
+
+  ;; Turn state machine leaf mutants [label needle replacement code chk], each killed by its own `unit ev` vector.
+  (def- turn-leaf-mutants () -> (list (vec str))
+    (list (vec "turn round cap off by one" "(or (< x 0) (>= x 16))" "(or (< x 0) (> x 16))" "470" ", 470);")
+          (vec "turn env gate ignores a newer host gen" "(or (!= mg want) (> hg want))" "(!= mg want)" "471"
+               ", 471);")
+          (vec "AMMQ env gen reject not aborted" "((= x -5) (call-leaf am_and_s_tv 3 -15))"
+               "((= x -5) (call-leaf am_and_s_tv 1 -15))" "472" ", 472);")
+          (vec "close during measure reports MEASURE_ENV" "((!= cr 0) (call-leaf am_and_s_tv 3 0))"
+               "((!= cr 0) (call-leaf am_and_s_tv 3 -15))" "473" ", 473);")
+          (vec "failed AMMR reply not aborted" "(call-leaf am_and_s_tv 3 st) 0)" "(call-leaf am_and_s_tv 1 st) 0)"
+               "474" ", 474);")
+          (vec "commit epoch advances on an equal epoch" "((> ce prev) (return 2))" "((>= ce prev) (return 2))" "475"
+               ", 475);")))
+
+  ;; The am_and_s_turn / am_and_s_epoch and am_and_s_commit leaf mutants.
+  (def- verdict-leaf-mutants () -> (list (vec str))
+    (append (turn-leaf-mutants) (commit-leaf-mutants)))
+
+  ;; Host leaf C gates: the raw exit-status self-test, the unmutated `unit ev` baseline, 4 am_and_s_ev, 6
+  ;; am_and_s_turn / am_and_s_epoch and 12 am_and_s_commit mutants (each with an exact raw exit status and diagnostic)
+  ;; and the direct-pin JNI harness; 0 ok, 1 skip, -1 failure.
+  (def check-leaf-gates ((root str) (wd str) (htgt str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((cc (or (find-tool "clang") (find-tool "gcc"))))
+      (if (null cc)
+        (progn (print "[SKIP] test_android_leaf_s (leaf mutants + direct-pin harness): no C compiler found") 1)
+        (let* ((alien (sh/path-join root "build/alien"))
+               (lsrc (read-file (sh/path-join root "ext/touch/android/am_android_leaf_s.aln")))
+               (usrc (read-file (sh/path-join wd "am_android_leaf_unit.c")))
+               (ms (list (vec "TAP ignores the Wave 3 enabled gate" "(if (= k 3) 1 w3)" "(if (= k 3) 1 0)" "460"
+                              "CHK(EV(e, 128, o, 72) == -102, 460);")
+                         (vec "PAN velocity vx mask" "(shl (bit-and x2 65535) 16)" "(shl (bit-and x2 32767) 16)" "466"
+                              ", 466);")
+                         (vec "REFRESH outstanding BUSY dropped" "(return (if (!= (bit-and bits 1) 0) -21 0))"
+                              "(return 0)" "463" "CHK(EV(e, 128, o, 72) == want, 463);")
+                         (vec "TEXT_CHANGE rollover off by one" "(>= x0 0xffffff00)" "(> x0 0xffffff00)" "467"
+                              "CHK(EV(e, 128, o, 72) == 1, 467);"))))
+          (cond
+            ((< (check-exit-raw) 0) -1)
+            ((< (check-baseline alien cc htgt wd lsrc) 0) -1)
+            ((> (leaf-mutants alien cc htgt wd lsrc usrc (append ms (verdict-leaf-mutants)) 0) 0) -1)
+            (t (check-direct-pin cc root wd (sh/path-join wd (cat "am_android_leaf_s_" htgt ".o")))))))))
+
+  ;; com.alien.touch.HostProbe Java source: real AlienTouchHost over the fake runtime of host-fake-c, with committed
+  ;; nodes injected by reflection; checks re-entrant sendScroll AMEV words and the text cap order / O(1) skips.
+  (def host-probe-java () -> str
+    (cat
+      "package com.alien.touch;\n"
+      "\n"
+      "import java.lang.reflect.Array;\n"
+      "import java.lang.reflect.Field;\n"
+      "import java.lang.reflect.Proxy;\n"
+      "import java.util.Arrays;\n"
+      "import java.util.Collections;\n"
+      "\n"
+      "/** AlienTouchHost admission probe over a fake runtime DSO (each turn returns AM_OK; nativeTapeCount =\n"
+      " *  UTF-16 count leaf calls, nativeTapeStop = turns): re-entrant sendScroll and the text cap order. */\n"
+      "public final class HostProbe {\n"
+      "    static AlienTouchHost host;\n"
+      "    static byte[] nested = new byte[0];\n"
+      "    static int nestedRc = 99, incCalls;\n"
+      "\n"
+      "    static Field field(Object o, String name) throws Exception {\n"
+      "        Field f = o.getClass().getDeclaredField(name);\n"
+      "        f.setAccessible(true);\n"
+      "        return f;\n"
+      "    }\n"
+      "\n"
+      "    static void check(boolean ok, String what) {\n"
+      "        if (ok) return;\n"
+      "        System.out.println(\"[FAIL] HostProbe \" + what);\n"
+      "        System.exit(1);\n"
+      "    }\n"
+      "\n"
+      "    @SuppressWarnings(\"unchecked\")\n"
+      "    static AlienViewReconciler.ShadowNode node(AlienViewReconciler r, long id, int kind, int ev, long h)\n"
+      "            throws Exception {\n"
+      "        AlienViewReconciler.ShadowNode n = new AlienViewReconciler.ShadowNode(id, kind, 1);\n"
+      "        n.bindings = Collections.singletonMap(ev, h);\n"
+      "        n.scrollGen = 3L;\n"
+      "        Object m = field(r, \"committedNodes\").get(r);\n"
+      "        ((AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode>) m).put(id, n);\n"
+      "        return n;\n"
+      "    }\n"
+      "\n"
+      "    /** 1 iff got starts with the single-event AMEV (view epoch 5, origin epoch arg3 = 5). */\n"
+      "    static boolean amev(byte[] got, int kind, long id, long h, long a0, int a1, int a2, int a4, long aux) {\n"
+      "        byte[] w = new byte[128];\n"
+      "        int n = AmProtocol.encodeSingleEventInto(w, 5L, 0L, 0, kind, id, h, 0L, a0, a1, a2, 5, a4, aux, null);\n"
+      "        return n > 0 && got.length >= n && Arrays.equals(Arrays.copyOf(got, n), Arrays.copyOf(w, n));\n"
+      "    }\n"
+      "\n"
+      "    static byte[] scratch() throws Exception {\n"
+      "        return ((byte[]) field(host, \"scratchAmev\").get(host)).clone();\n"
+      "    }\n"
+      "\n"
+      "    static boolean text(long id, long h, String t, long ep, int want, int scans, int turns) {\n"
+      "        return host.sendTextChange(id, h, t, ep) == want && AlienJniBridge.nativeTapeCount(0L) == scans\n"
+      "            && AlienJniBridge.nativeTapeStop(0L) == turns;\n"
+      "    }\n"
+      "\n"
+      "    public static void main(String[] args) throws Exception {\n"
+      "        AlienViewBackend b = (AlienViewBackend) Proxy.newProxyInstance(HostProbe.class.getClassLoader(),\n"
+      "            new Class<?>[] {AlienViewBackend.class}, (p, m, a) -> {\n"
+      "                if (m.getName().equals(\"getScrollBindIncarnation\")) {\n"
+      "                    incCalls++;\n"
+      "                    long id = (Long) a[0];\n"
+      "                    nestedRc = (id == 50L) ? host.sendScroll(50L, 55L, 1000L, 500, 7, 5L, 3L, 42L)\n"
+      "                        : (id == 60L) ? host.sendScroll(60L, 56L, 1000L, 500, 7, 5L, 3L, 41L)\n"
+      "                        : host.sendTap(20L, 88L, 5L);\n"
+      "                    nested = scratch();\n"
+      "                    return 42L;\n"
+      "                }\n"
+      "                Class<?> t = m.getReturnType();\n"
+      "                return (t.isPrimitive() && t != void.class) ? Array.get(Array.newInstance(t, 1), 0) : null;\n"
+      "            });\n"
+      "        AlienJniBridge.ensureLoaded();\n"
+      "        host = new AlienTouchHost(0, b);\n"
+      "        AlienViewReconciler r = (AlienViewReconciler) field(host, \"reconciler\").get(host);\n"
+      "        field(r, \"committedViewEpoch\").setLong(r, 5L);\n"
+      "        node(r, 10L, AmProtocol.VIEW_SCROLL_VIEW, AmProtocol.EV_SCROLL, 77L);\n"
+      "        node(r, 20L, AmProtocol.VIEW_BUTTON, AmProtocol.EV_TAP, 88L);\n"
+      "        AlienViewReconciler.ShadowNode tf =\n"
+      "            node(r, 30L, AmProtocol.VIEW_TEXT_FIELD, AmProtocol.EV_TEXT_CHANGE, 99L);\n"
+      "        node(r, 40L, AmProtocol.VIEW_BUTTON, AmProtocol.EV_NATIVE_EVENT, 66L);\n"
+      "        node(r, 50L, AmProtocol.VIEW_SCROLL_VIEW, AmProtocol.EV_SCROLL, 55L);\n"
+      "        node(r, 60L, AmProtocol.VIEW_SCROLL_VIEW, AmProtocol.EV_SCROLL, 56L);\n"
+      "        /* A send re-entering from getScrollBindIncarnation must not leak into the outer scroll's AMEV. */\n"
+      "        int rc = host.sendScroll(10L, 77L, 1234L, 500, 7, 5L, 3L, 0L);\n"
+      "        check(rc == 0 && nestedRc == 0, \"re-entrant scroll status\");\n"
+      "        check(amev(nested, AmProtocol.EV_TAP, 20L, 88L, 0L, 0, 0, 0, 0L), \"nested TAP AMEV\");\n"
+      "        check(amev(scratch(), AmProtocol.EV_SCROLL, 10L, 77L, 1234L, 500, 7, 3, 1L), \"outer SCROLL AMEV\");\n"
+      "        /* A same-node scroll re-entering from the callback installs the track and sends auxSeq 1: the outer\n"
+      "         * scroll re-admits, keeps that track and sends auxSeq 2; the next one sends 3 with no callback. */\n"
+      "        rc = host.sendScroll(50L, 55L, 1234L, 500, 7, 5L, 3L, 0L);\n"
+      "        check(rc == 0 && nestedRc == 0 && incCalls == 2, \"re-entrant same-node scroll status\");\n"
+      "        check(amev(nested, AmProtocol.EV_SCROLL, 50L, 55L, 1000L, 500, 7, 3, 1L), \"nested scroll AMEV\");\n"
+      "        check(amev(scratch(), AmProtocol.EV_SCROLL, 50L, 55L, 1234L, 500, 7, 3, 2L), \"outer scroll auxSeq\");\n"
+      "        rc = host.sendScroll(50L, 55L, 1500L, 500, 7, 5L, 3L, 0L);\n"
+      "        check(rc == 0 && incCalls == 2, \"next same-node scroll status\");\n"
+      "        check(amev(scratch(), AmProtocol.EV_SCROLL, 50L, 55L, 1500L, 500, 7, 3, 3L), \"track kept\");\n"
+      "        /* A nested scroll at incarnation 41 installs its track; the outer re-admit at the callback's 42 is a\n"
+      "         * stale sample: 1 drop, no outer turn or AMEV, and the next incarnation-41 sample sends auxSeq 2. */\n"
+      "        long d0 = host.getStaleScrollDropCount();\n"
+      "        int u0 = AlienJniBridge.nativeTapeStop(0L);\n"
+      "        rc = host.sendScroll(60L, 56L, 1234L, 500, 7, 5L, 3L, 0L);\n"
+      "        check(rc == 0 && nestedRc == 0 && incCalls == 3 && host.getStaleScrollDropCount() == d0 + 1\n"
+      "              && AlienJniBridge.nativeTapeStop(0L) == u0 + 1, \"differing-incarnation stale drop\");\n"
+      "        check(amev(nested, AmProtocol.EV_SCROLL, 60L, 56L, 1000L, 500, 7, 3, 1L)\n"
+      "              && Arrays.equals(scratch(), nested), \"stale outer scroll dispatched\");\n"
+      "        rc = host.sendScroll(60L, 56L, 1500L, 500, 7, 5L, 3L, 41L);\n"
+      "        check(rc == 0 && incCalls == 3 && AlienJniBridge.nativeTapeStop(0L) == u0 + 2\n"
+      "              && amev(scratch(), AmProtocol.EV_SCROLL, 60L, 56L, 1500L, 500, 7, 3, 2L),\n"
+      "              \"stale seq advance\");\n"
+      "        /* 30,000 3-byte units pass the O(1) UTF-16 length gate: only an O(n) scan finds them over the cap. */\n"
+      "        char[] cs = new char[30000];\n"
+      "        Arrays.fill(cs, '\\u0800');\n"
+      "        String over = new String(cs);\n"
+      "        int s0 = AlienJniBridge.nativeTapeCount(0L), t0 = AlienJniBridge.nativeTapeStop(0L);\n"
+      "        int stale = AmProtocol.AM_ERR_STALE_EVENT, bad = AmProtocol.AM_ERR_INVALID;\n"
+      "        check(text(30L, 99L, over, 4L, stale, s0, t0), \"stale TEXT_CHANGE scanned its text\");\n"
+      "        tf.textRev = 0xFFFFFEFEL;\n"
+      "        check(text(30L, 99L, over, 5L, stale, s0, t0 + 1), \"text rev rollover must precede the text cap\");\n"
+      "        rc = host.sendNativeEvent(40L, 66L, 1, 0, 0, over, 4L);\n"
+      "        check(rc == stale && AlienJniBridge.nativeTapeCount(0L) == s0, \"stale NATIVE_EVENT scan\");\n"
+      "        ((AlienDeepLinkQueue) field(host, \"deepLinkQueue\").get(host)).markFirstMountCommitted(1L);\n"
+      "        check(host.enqueueDeepLinkRoute(\"/feed\") > 0L && host.drainNextDeepLink() == 0\n"
+      "              && AlienJniBridge.nativeTapeCount(0L) == s0 && AlienJniBridge.nativeTapeStop(0L) == t0 + 2,\n"
+      "              \"deep-link route scanned or not dispatched\");\n"
+      "        tf.textRev = 0L;\n"
+      "        check(host.sendTextChange(30L, 99L, over, 5L) == bad, \"fresh TEXT_CHANGE over the cap\");\n"
+      "        check(AlienJniBridge.nativeTapeCount(0L) > s0, \"fresh TEXT_CHANGE skipped the text cap\");\n"
+      "        check(host.sendNativeEvent(40L, 66L, 1, 0, 0, over, 5L) == bad, \"fresh NATIVE_EVENT over the cap\");\n"
+      "        check(host.sendTextChange(30L, 99L, \"hi\", 5L) == 0 && AlienJniBridge.nativeTapeStop(0L) == t0 + 3,\n"
+      "              \"fresh TEXT_CHANGE in cap\");\n"
+      "        host.close();\n"
+      "        System.out.println(\"[OK] HostProbe (re-entrant scrolls keep their AMEV / track; stale / rollover\"\n"
+      "            + \" / route events skip the O(n) text cap)\");\n"
+      "    }\n"
+      "}\n"
+))
+
+  ;; Fake runtime C for HostProbe (linked with the wrappers built under -Dam_and_s_call=probe_and_s_call).
+  (def- host-fake-c () -> str
+    (cat
+      "#undef am_and_s_call\n"
+      "#include <jni.h>\n"
+      "#include <stdint.h>\n"
+      "\n"
+      "/* Probe-only fake runtime: every turn returns AM_OK with no payload; nativeTapeCount reports the\n"
+      " * UTF-16 byte-count leaf calls (op 15) and nativeTapeStop the turns run so far. */\n"
+      "#define HID __attribute__((visibility(\"hidden\")))\n"
+      "#define FN(ret, name) JNIEXPORT ret JNICALL Java_com_alien_touch_AlienJniBridge_##name\n"
+      "HID int64_t am_and_s_call(int64_t op, const uint8_t *a, int64_t an, uint8_t *b, int64_t bn, uint8_t *c,\n"
+      "                          int64_t cn, int64_t alen, int64_t s0, int64_t s1, int64_t s2, int64_t s3,\n"
+      "                          int64_t s4, int64_t s5);\n"
+      "static jint u16_calls, turns;\n"
+      "HID int64_t probe_and_s_call(int64_t op, const uint8_t *a, int64_t an, uint8_t *b, int64_t bn, uint8_t *c,\n"
+      "                             int64_t cn, int64_t alen, int64_t s0, int64_t s1, int64_t s2, int64_t s3,\n"
+      "                             int64_t s4, int64_t s5) {\n"
+      "  if (op == 15) u16_calls++;\n"
+      "  return am_and_s_call(op, a, an, b, bn, c, cn, alen, s0, s1, s2, s3, s4, s5);\n"
+      "}\n"
+      "FN(jlong, nativeCreateWithTier)(JNIEnv *env, jclass k, jint p, jint t) {\n"
+      "  (void)env; (void)k; (void)p; (void)t;\n"
+      "  return 1;\n"
+      "}\n"
+      "FN(jbyteArray, nativeStepInto)(JNIEnv *env, jclass k, jlong h, jbyteArray ev, jint n, jlongArray meta,\n"
+      "                               jintArray rc, jbyteArray out) {\n"
+      "  jlong z = 0;\n"
+      "  (void)k; (void)h; (void)ev; (void)n; (void)rc; (void)out;\n"
+      "  turns++;\n"
+      "  (*env)->SetLongArrayRegion(env, meta, 0, 1, &z);\n"
+      "  if (!(*env)->ExceptionCheck(env)) (*env)->SetLongArrayRegion(env, meta, 9, 1, &z);\n"
+      "  return NULL;\n"
+      "}\n"
+      "FN(jint, nativeDestroy)(JNIEnv *env, jclass k, jlong h) {\n"
+      "  (void)env; (void)k; (void)h;\n"
+      "  return 0;\n"
+      "}\n"
+      "FN(jint, nativeTapeCount)(JNIEnv *env, jclass k, jlong h) {\n"
+      "  (void)env; (void)k; (void)h;\n"
+      "  return u16_calls;\n"
+      "}\n"
+      "FN(jint, nativeTapeStop)(JNIEnv *env, jclass k, jlong h) {\n"
+      "  (void)env; (void)k; (void)h;\n"
+      "  return turns;\n"
+      "}\n"
+))
+
+  ;; Fresh -Xcheck:jni JVM run of HostProbe (compiled into cls) against wd/jvm-host: the generated wrappers + host
+  ;; leaf + host-fake-c, every wrapper leaf call counted through probe_and_s_call; returns 0 ok, -1 failure.
+  (def check-host-probe ((cc str) (jh str) (java str) (root str) (jc str) (obj str) (wd str) (cls str)) -> i64
+                        (!io !fs !exec)
+    (let* ((dir (sh/path-join wd "jvm-host"))
+           (fc (sh/path-join wd "host_fake.c"))
+           (_ (write-file fc (host-fake-c)))
+           (b (build-leaf-so cc jh root jc obj dir (list "-O2" "-Dam_and_s_call=probe_and_s_call" fc)))
+           (r (if (= (at b 0) 0)
+                (sh/exec-cmd (list java "-Xcheck:jni" (cat "-Djava.library.path=" dir) "-cp" cls
+                                   "com.alien.touch.HostProbe") "")
+                b))
+           (out (cat (at r 1) (at r 2))))
+      (if (and (= (at r 0) 0) (s/contains out "[OK] HostProbe") (jni-clean (s/split-lines out)))
+        (progn (print (cat "[OK] test_android_leaf_s (fresh JVM -Xcheck:jni HostProbe: a send re-entering"
+                           " getScrollBindIncarnation keeps the outer scroll AMEV, a same-node one its track and"
+                           " monotonic auxSeq, a differing-incarnation one 1 stale drop with no outer turn or seq"
+                           " advance; stale / rollover / deep-link events skip the O(n) text cap)"))
+               0)
+        (progn (print-err (cat "[FAIL] test_android_leaf_s HostProbe:\n" out)) -1))))
+
+  ;; Host leaf unit C, staging plan vectors: am_and_s_plan against the real leaf. A header-decided reject must equal
+  ;; the leaf's own result on the whole packet with b / c untouched; otherwise the leaf on just the planned extents
+  ;; must return the same result and output bytes, and the full-capacity call must never touch a byte past them.
+  (def unit-c-plan () -> str
+    (cat
+      "static uint8_t pb1[8192], pc1[8192], pb2[8192], pc2[8192];\n"
+      "static int all_eq(const uint8_t *p, int64_t n, uint8_t v) {\n"
+      "  for (int64_t i = 0; i < n; i++) if (p[i] != v) return 0;\n"
+      "  return 1;\n"
+      "}\n"
+      "/* One differential case; returns the plan result (or a CHK code >= 900 on a mismatch). */\n"
+      "static int64_t plan_case(int op, const uint8_t *p, int64_t n, int64_t bc, int64_t cc, const int64_t *s,\n"
+      "                         int *bad) {\n"
+      "  int64_t ext[3] = {-7, -7, -7}, h = n < 24 ? n : 24;\n"
+      "  int64_t pl = am_and_s_plan(op, p, h, n, bc, cc, (uint8_t *)ext, 24, s[0], s[1], s[2], s[3]);\n"
+      "  memset(pb1, 0xA5, (size_t)bc);\n"
+      "  memset(pc1, 0x5A, (size_t)cc);\n"
+      "  int64_t full = C(op, p, n, pb1, bc, pc1, cc, s[0], s[1], s[2], s[3]);\n"
+      "  *bad = 0;\n"
+      "  if (pl < 0) {\n"
+      "    if (full != pl || !all_eq(pb1, bc, 0xA5) || !all_eq(pc1, cc, 0x5A)) *bad = 900;\n"
+      "    return pl;\n"
+      "  }\n"
+      "  if (pl != 0 || ext[0] < 0 || ext[0] > bc || ext[1] < 0 || ext[1] > cc ||\n"
+      "      (ext[2] != n && (ext[2] < 0 || ext[2] > h))) {\n"
+      "    *bad = 901;\n"
+      "    return pl;\n"
+      "  }\n"
+      "  memset(pb2, 0xA5, (size_t)ext[0]);\n"
+      "  memset(pc2, 0x5A, (size_t)ext[1]);\n"
+      "  /* The staged run reads only the planned input extent (JNI's header copy when it fits there). */\n"
+      "  int64_t st = CA(op, p, ext[2] <= h ? ext[2] : n, n, pb2, ext[0], pc2, ext[1], s[0], s[1], s[2], s[3]);\n"
+      "  if (st != full || memcmp(pb1, pb2, (size_t)ext[0]) || memcmp(pc1, pc2, (size_t)ext[1])) *bad = 902;\n"
+      "  if (!all_eq(pb1 + ext[0], bc - ext[0], 0xA5) || !all_eq(pc1 + ext[1], cc - ext[1], 0x5A)) *bad = 903;\n"
+      "  return pl;\n"
+      "}\n"
+      "static int test_plan(void) {\n"
+      "  static uint8_t m[10264];\n"
+      "  int64_t ext[3], s[4] = {9, 3, 2, 2};\n"
+      "  int bad = 0;\n"
+      "  memset(m, 0, sizeof m); memcpy(m, \"AMMQ\", 4); w16(m + 4, 1); w16(m + 6, 3); w64(m + 8, 9); w32(m + 16, 2);\n"
+      "  w32(m + 20, 512);\n"
+      "  /* Truncated 512-record AMMQ: empty b (-6) or c (-7) decide the reject; full outputs plan 6,168 + 12,288. */\n"
+      "  CHK(plan_case(4, m, 44, 0, 8192, s, &bad) == -6 && !bad && plan_case(4, m, 44, 6168, 0, s, &bad) == -7 &&\n"
+      "      !bad, 910);\n"
+      "  CHK(am_and_s_plan(4, m, 24, 44, 6168, 12288, (uint8_t *)ext, 24, 9, 3, 2, 2) == 0 && ext[0] == 6168 &&\n"
+      "      ext[1] == 12288 &&\n"
+      "      am_and_s_plan(4, m, 24, 10264, 1 << 20, 1 << 20, (uint8_t *)ext, 24, 9, 3, 2, 2) == 0 &&\n"
+      "      ext[0] == 6168 && ext[1] == 12288, 911);\n"
+      "  /* Framed packet: token / round (-4) and env gen (-5) decide before any output length. */\n"
+      "  CHK(am_and_s_plan(4, m, 24, 10264, 6168, 12288, (uint8_t *)ext, 24, 8, 3, 2, 2) == -4 &&\n"
+      "      am_and_s_plan(4, m, 24, 10264, 6168, 12288, (uint8_t *)ext, 24, 9, 4, 2, 2) == -4 &&\n"
+      "      am_and_s_plan(4, m, 24, 10264, 0, 0, (uint8_t *)ext, 24, 9, 3, 3, 2) == -5 &&\n"
+      "      am_and_s_plan(4, m, 24, 10264, 0, 0, (uint8_t *)ext, 24, 9, 3, 2, 3) == -5, 912);\n"
+      "  /* AMBP header of 65,536 ops over 140,040 bytes: scale, freshness and op_count decide; a fresh one plans its\n"
+      "   * 4,718,624-byte tape clamped to the capacity. */\n"
+      "  memset(m, 0, 24); memcpy(m, \"AMBP\", 4); w16(m + 4, 1); w16(m + 6, 1); w32(m + 8, 1); w32(m + 12, 1);\n"
+      "  w32(m + 16, 65536);\n"
+      "  CHK(am_and_s_plan(2, m, 24, 140040, 1 << 30, 0, (uint8_t *)ext, 24, 0, 15, 0, 0) == -1 &&\n"
+      "      am_and_s_plan(2, m, 24, 140040, 1 << 30, 0, (uint8_t *)ext, 24, 0, 16, 1, 0) == -7 &&\n"
+      "      am_and_s_plan(2, m, 24, 131090, 1 << 30, 0, (uint8_t *)ext, 24, 0, 16, 0, 0) == -6 &&\n"
+      "      am_and_s_plan(2, m, 24, 140040, 31, 0, (uint8_t *)ext, 24, 0, 16, 0, 0) == -9, 913);\n"
+      "  CHK(am_and_s_plan(2, m, 24, 140040, 1 << 30, 0, (uint8_t *)ext, 24, 0, 16, 0, 0) == 0 &&\n"
+      "      ext[0] == 4718624 &&\n"
+      "      am_and_s_plan(2, m, 24, 140040, 4096, 0, (uint8_t *)ext, 24, 0, 16, 0, 0) == 0 && ext[0] == 4096, 914);\n"
+      "  /* AMBP header gate (op 8): scale, freshness, op_count and tape size decide; a fresh header plans a 32-byte\n"
+      "   * tape and a 20-byte header-only input extent (never the 140,040-byte packet, which op 2 plans whole). */\n"
+      "  CHK(am_and_s_plan(8, m, 24, 140040, 32, 0, (uint8_t *)ext, 24, 15, 0, 0, 0) == -1 &&\n"
+      "      am_and_s_plan(8, m, 24, 140040, 32, 0, (uint8_t *)ext, 24, 16, 1, 0, 0) == -7 &&\n"
+      "      am_and_s_plan(8, m, 24, 131090, 32, 0, (uint8_t *)ext, 24, 16, 0, 0, 0) == -6 &&\n"
+      "      am_and_s_plan(8, m, 24, 140040, 24, 0, (uint8_t *)ext, 24, 16, 0, 0, 0) == -9, 917);\n"
+      "  CHK(am_and_s_plan(8, m, 24, 140040, 1 << 20, 0, (uint8_t *)ext, 24, 16, 0, 0, 0) == 0 && ext[0] == 32 &&\n"
+      "      ext[1] == 0 && ext[2] == 20 &&\n"
+      "      am_and_s_plan(2, m, 24, 140040, 64, 0, (uint8_t *)ext, 24, 0, 16, 0, 0) == 0 && ext[2] == 140040, 918);\n"
+      "  /* Fixed ledgers: exact sizes plan whole, any other size is the leaf's -1; bad plan operands are -1. */\n"
+      "  CHK(am_and_s_plan(9, NULL, 0, 0, 13120, 0, (uint8_t *)ext, 24, 0, 0, 0, 0) == 0 && ext[0] == 13120 &&\n"
+      "      am_and_s_plan(9, NULL, 0, 0, 13128, 0, (uint8_t *)ext, 24, 0, 0, 0, 0) == -1 &&\n"
+      "      am_and_s_plan(12, NULL, 0, 9, 176, 0, (uint8_t *)ext, 24, 1, 0, 0, 0) == 0 && ext[0] == 176 &&\n"
+      "      am_and_s_plan(12, NULL, 0, 9, 168, 0, (uint8_t *)ext, 24, 1, 0, 0, 0) == -1, 915);\n"
+      "  CHK(am_and_s_plan(3, m, 24, 24, 48, 0, (uint8_t *)ext, 24, 0, 0, 0, 0) == -1 &&\n"
+      "      am_and_s_plan(2, m, 24, 23, 64, 0, (uint8_t *)ext, 24, 0, 16, 0, 0) == -1 &&\n"
+      "      am_and_s_plan(2, m, 24, 140040, 64, 0, (uint8_t *)ext, 23, 0, 16, 0, 0) == -1 &&\n"
+      "      am_and_s_plan(2, NULL, 3, 140040, 64, 0, (uint8_t *)ext, 24, 0, 16, 0, 0) == -1, 916);\n"
+      "  return 0;\n"
+      "}\n"))
+
+  ;; Host leaf unit C, staging plan fuzz: the plan_case differential over 100,000 mutated AMEF / AMBP / AMMQ /
+  ;; service JSON / AMBP header-gate packets (header bytes, count fields, packet length), output capacities and
+  ;; scalars, counting both verdict kinds.
+  (def unit-c-plan-fuzz () -> str
+    (cat
+      "static int fuzz_plan(void) {\n"
+      "  static const int64_t caps[] = {0, 7, 8, 16, 23, 24, 30, 32, 36, 40, 48, 64, 104, 216, 512, 4096, 8192};\n"
+      "  static const int ops[] = {1, 2, 4, 5, 8};\n"
+      "  uint8_t base[4][96], p[96];\n"
+      "  int64_t bl[4], rej = 0, ok = 0;\n"
+      "  memset(base, 0, sizeof base);\n"
+      "  memcpy(base[0], \"AMEF\", 4); w16(base[0] + 4, 1); w32(base[0] + 8, 7); w32(base[0] + 12, 2);\n"
+      "  w32(base[0] + 16, 5); base[0][20] = 2; w16(base[0] + 22, 3); memcpy(base[0] + 24, \"abc\", 3);\n"
+      "  w32(base[0] + 27, 6); base[0][31] = 4; bl[0] = 35;\n"
+      "  memcpy(base[1], \"AMBP\", 4); w16(base[1] + 4, 1); w16(base[1] + 6, 1); w32(base[1] + 8, 1);\n"
+      "  w32(base[1] + 12, 1); w32(base[1] + 16, 3); base[1][20] = 1; w32(base[1] + 21, 1); base[1][25] = 1;\n"
+      "  base[1][26] = 2; w32(base[1] + 27, 1); base[1][31] = 2; w32(base[1] + 32, 2); bl[1] = 36;\n"
+      "  memcpy(base[2], \"AMMQ\", 4); w16(base[2] + 4, 1); w16(base[2] + 6, 2); w64(base[2] + 8, 77);\n"
+      "  w32(base[2] + 16, 5);\n"
+      "  w32(base[2] + 20, 2); w32(base[2] + 24, 9); w16(base[2] + 42, 2); base[2][44] = 'h'; base[2][45] = 'i';\n"
+      "  w32(base[2] + 46, 10); bl[2] = 66;\n"
+      "  memcpy(base[3], \"{\\\"text\\\":\\\"h\\\\u00e9\\\"}\", 18); bl[3] = 18;\n"
+      "  for (int it = 0; it < 100000; ++it) {\n"
+      "    int b = (int)(nx() % 5), op = ops[b], k = b == 4 ? 1 : b, bad = 0;\n"
+      "    int64_t n = bl[k] + (int64_t)(nx() % 34) - 26, s[4];\n"
+      "    if (n < 0) n = 0;\n"
+      "    memcpy(p, base[k], sizeof base[k]);\n"
+      "    for (int64_t i = bl[k]; i < n; i++) p[i] = (uint8_t)nx();\n"
+      "    if (nx() & 1) p[nx() % 24] = (uint8_t)((nx() & 1) ? nx() : nx() % 4);\n"
+      "    if ((nx() & 3) == 0) w32(p + (op == 1 ? 12 : op == 2 || op == 8 ? 16 : 20), (uint32_t)(nx() % 600));\n"
+      "    s[0] = op == 4 ? ((nx() & 3) ? 77 : 78) : op == 8 ? 14 + (int64_t)(nx() % 117) : (int64_t)(nx() % 5);\n"
+      "    s[1] = op == 2 ? 14 + (int64_t)(nx() % 117) : op == 4 ? 2 + (int64_t)(nx() % 2) : (int64_t)(nx() % 3);\n"
+      "    s[2] = op == 4 ? 4 + (int64_t)(nx() % 3) : (int64_t)(nx() % 3);\n"
+      "    s[3] = op == 4 ? 4 + (int64_t)(nx() % 3) : (int64_t)(nx() % 3);\n"
+      "    int64_t bc = caps[nx() % 17], cc = op == 4 || op == 5 ? caps[nx() % 17] : 0;\n"
+      "    if (op == 5 && (nx() & 1)) bc = n;\n"
+      "    int64_t pl = plan_case(op, p, n, bc, cc, s, &bad);\n"
+      "    if (bad)\n"
+      "      fprintf(stderr, \"plan op %d n %lld bc %lld cc %lld pl %lld\\n\", op, (long long)n, (long long)bc,\n"
+      "              (long long)cc, (long long)pl);\n"
+      "    CHK(!bad, bad);\n"
+      "    if (pl < 0) rej++;\n"
+      "    else ok++;\n"
+      "  }\n"
+      "  CHK(rej > 10000 && ok > 10000, 920);\n"
+      "  return 0;\n"
+      "}\n"))
+
+  ;; Host leaf unit C, direct C-ABI overlap: am_and_s_ambp_hdr and am_and_s_ammq read every header field before their
+  ;; first output write, so an aliased (a == b) or partially overlapping caller gets the disjoint-buffer frame seq,
+  ;; view epoch, round, token and env gen (JNI rejects aliases up front; only direct callers can overlap); the AMMQ
+  ;; fuzz pins the documented contract: r <= q exact, r inside q header-only and in-bounds.
+  (def unit-c-overlap () -> str
+    (cat
+      "static void ambp_put(uint8_t *h, uint32_t fl, uint32_t ep, uint32_t seq) {\n"
+      "  memset(h, 0, 20); memcpy(h, \"AMBP\", 4); w16(h + 4, 1); w16(h + 6, fl); w32(h + 8, ep); w32(h + 12, seq);\n"
+      "  w32(h + 16, 4);\n"
+      "}\n"
+      "static void ammq_put(uint8_t *q) {\n"
+      "  memset(q, 0, 46); memcpy(q, \"AMMQ\", 4); w16(q + 4, 1); w16(q + 6, 3); w64(q + 8, 9); w32(q + 16, 2);\n"
+      "  w32(q + 20, 1); w32(q + 24, 77); w16(q + 28, 1); w16(q + 30, 400); w32(q + 32, 224); w32(q + 36, 1000);\n"
+      "  w16(q + 40, 3); w16(q + 42, 2); q[44] = 'h'; q[45] = 'i';\n"
+      "}\n"
+      "static int test_overlap(void) {\n"
+      "  static const int64_t sh[] = {0, 8, -8};\n"
+      "  uint64_t w[12], t[4], o[4], rec[3], rec2[3];\n"
+      "  uint8_t *h = (uint8_t *)w + 16, r[36];\n"
+      "  /* AMBP header (incremental, then FULL_RESET) into a tape at h + {0, 8, -8}: the disjoint tape words. */\n"
+      "  for (int m = 0; m < 2; ++m) {\n"
+      "    uint32_t fl = m ? 1 : 0, ep = m ? 9 : 7, seq = m ? 1 : 3;\n"
+      "    int64_t cve = m ? 5 : 7;\n"
+      "    ambp_put(h, fl, ep, seq);\n"
+      "    CHK(am_and_s_ambp_hdr(h, 20, (uint8_t *)t, 32, 64, 16, cve, 2) == 4 && t[0] == fl && t[1] == ep &&\n"
+      "        t[2] == seq && t[3] == 4, 930);\n"
+      "    for (int k = 0; k < 3; ++k) {\n"
+      "      ambp_put(h, fl, ep, seq);\n"
+      "      CHK(am_and_s_ambp_hdr(h, 20, h + sh[k], 32, 64, 16, cve, 2) == 4, 931);\n"
+      "      memcpy(o, h + sh[k], sizeof o);\n"
+      "      CHK(memcmp(o, t, sizeof t) == 0, 932);\n"
+      "    }\n"
+      "  }\n"
+      "  /* AMMQ (token 9, round 3, env gen 2, 1 record): r == q keeps the whole disjoint output, r = q - 4 its\n"
+      "   * header + req_id and records, r = q + 4 (whose header write lands on q's round / token) its header. */\n"
+      "  ammq_put(h);\n"
+      "  memset(r, 0, sizeof r);\n"
+      "  CHK(am_and_s_ammq(h, 46, r, 36, (uint8_t *)rec, 24, 9, 3, 2, 2) == 1 && r[6] == 3 && r32(r + 16) == 2 &&\n"
+      "      r32(r + 24) == 77, 933);\n"
+      "  for (int k = 0; k < 3; ++k) {\n"
+      "    int64_t d = k == 0 ? 0 : k == 1 ? -4 : 4;\n"
+      "    uint8_t *ro = h + d;\n"
+      "    ammq_put(h);\n"
+      "    memset(rec2, 0, sizeof rec2);\n"
+      "    CHK(am_and_s_ammq(h, 46, ro, 36, (uint8_t *)rec2, 24, 9, 3, 2, 2) == 1, 934);\n"
+      "    CHK(ro[6] == 3 && r32(ro + 16) == 2 && memcmp(ro, r, d > 0 ? 24 : 28) == 0, 935);\n"
+      "    CHK(d > 0 || memcmp(rec, rec2, sizeof rec) == 0, 936);\n"
+      "  }\n"
+      "  return 0;\n"
+      "}\n"
+      "/* AMMQ v1 packet (token 9, round 3, env gen 2) of 1..4 random records into q (texts 0..9 bytes, 1 in 16\n"
+      " * with a stray 0xFF), half then mutated (magic, count, truncation, trailing byte); returns its length and\n"
+      " * sets *cnt to the record count. */\n"
+      "static int64_t ammq_rand(uint8_t *q, int64_t *cnt) {\n"
+      "  int64_t c = 1 + (int64_t)(nx() % 4), n = 24;\n"
+      "  memset(q, 0, 24); memcpy(q, \"AMMQ\", 4); w16(q + 4, 1); w16(q + 6, 3); w64(q + 8, 9); w32(q + 16, 2);\n"
+      "  w32(q + 20, (uint32_t)c);\n"
+      "  for (int64_t i = 0; i < c; i++) {\n"
+      "    uint8_t *p = q + n;\n"
+      "    uint32_t tl = (uint32_t)(nx() % 10);\n"
+      "    w32(p, (uint32_t)nx()); w32(p + 4, (uint32_t)nx()); w64(p + 8, nx()); w16(p + 16, (uint32_t)(nx() % 9));\n"
+      "    w16(p + 18, tl);\n"
+      "    for (uint32_t k = 0; k < tl; k++) p[20 + k] = (uint8_t)('a' + nx() % 26);\n"
+      "    if (tl > 0 && nx() % 16 == 0) p[20 + nx() % tl] = 0xFF;\n"
+      "    n += 20 + (int64_t)tl;\n"
+      "  }\n"
+      "  const int m = (int)(nx() % 8);\n"
+      "  if (m == 0) q[0] ^= 1;\n"
+      "  if (m == 1) w32(q + 20, (uint32_t)c + 1);\n"
+      "  if (m == 2) n -= 1 + (int64_t)(nx() % 8);\n"
+      "  if (m == 3) q[n++] = 0;\n"
+      "  *cnt = c;\n"
+      "  return n;\n"
+      "}\n"
+      "/* The am_and_s_ammq overlap contract over 20,000 random packets each: r = q - d for d in [0, 64] (r == q\n"
+      " * included) returns the disjoint call's result and, on success, its AMMR header, req ids and recs;\n"
+      " * r = q + 4 / q + 8 (unsupported) keeps every header-decided reject, writes the disjoint AMMR header\n"
+      " * otherwise and never writes a q byte outside r (exact under ASan / Valgrind). */\n"
+      "static int fuzz_ammq_overlap(void) {\n"
+      "  static uint8_t q0[192], buf[64 + 192], rd[72];\n"
+      "  int64_t rc0[12], rc1[12], c = 0;\n"
+      "  for (int it = 0; it < 40000; ++it) {\n"
+      "    const int64_t n = ammq_rand(q0, &c), rl = 24 + 12 * c, inside = it >= 20000;\n"
+      "    const int64_t d = inside ? 4 + 4 * (int64_t)(nx() % 2) : -(int64_t)(nx() % 65);\n"
+      "    uint8_t *q = buf + 64, *r = q + d;\n"
+      "    memset(rd, 0xA5, sizeof rd);\n"
+      "    memset(rc0, 0x5A, sizeof rc0);\n"
+      "    memset(rc1, 0x5A, sizeof rc1);\n"
+      "    const int64_t want = am_and_s_ammq(q0, n, rd, rl, (uint8_t *)rc0, 24 * c, 9, 3, 2, 2);\n"
+      "    memcpy(q, q0, (size_t)n);\n"
+      "    const int64_t got = am_and_s_ammq(q, n, r, rl, (uint8_t *)rc1, 24 * c, 9, 3, 2, 2);\n"
+      "    const int hdr = want >= 0 || want < -7;\n"
+      "    if (!inside) {\n"
+      "      CHK(got == want, 940);\n"
+      "      CHK(want < 0 || (memcmp(r, rd, 24) == 0 && memcmp(rc0, rc1, (size_t)(24 * c)) == 0), 941);\n"
+      "      for (int64_t i = 0; want >= 0 && i < c; i++) {\n"
+      "        CHK(memcmp(r + 24 + 12 * i, rd + 24 + 12 * i, 4) == 0, 942);\n"
+      "      }\n"
+      "      continue;\n"
+      "    }\n"
+      "    CHK(hdr ? (got >= -11 && got <= c && (got >= 0 || got < -7)) : got == want, 943);\n"
+      "    CHK(!hdr || memcmp(r, rd, 24) == 0, 944);\n"
+      "    const int64_t tail = n - d - rl;\n"
+      "    CHK(memcmp(q, q0, (size_t)d) == 0 && (tail <= 0 || memcmp(r + rl, q0 + d + rl, (size_t)tail) == 0), 945);\n"
+      "  }\n"
+      "  return 0;\n"
+      "}\n"))
+
+  ;; LeafJvmProbe Java, column 4 staging on a real JVM: a 300-op AMBP stages its 21,632-byte tape extent through one
+  ;; temporary long[] (GetLongArrayElements under -Xcheck:jni) and copies back only that extent (a failing call
+  ;; leaves the 65,536-word tape untouched); a framed 512-record AMMQ stages on the stack and, like its token / env
+  ;; gen rejects, allocates no output-sized temporary on this thread.
+  (def jvm-probe-staging () -> str
+    (cat
+      "  private static final long CANARY = 0x5A5A5A5A5A5A5A5AL;\n"
+      "  private static long call4(int op, Object a, int len, Object b, Object c, long s0, long s1, long s2, long s3)\n"
+      "      throws Exception {\n"
+      "    return (Long) m.invoke(null, op, a, 0, len, b, c, s0, s1, s2, s3, 0L, 0L);\n"
+      "  }\n"
+      "  private static boolean canaries(long[] a, int from) {\n"
+      "    for (int i = from; i < a.length; i++) {\n"
+      "      if (a[i] != CANARY) return false;\n"
+      "    }\n"
+      "    return true;\n"
+      "  }\n"
+      "  private static void checkStaging(ThreadMXBean t) throws Exception {\n"
+      "    byte[] p = new byte[1521];\n"
+      "    AmProtocol.wrU32(p, 0, 0x50424D41L);\n"
+      "    p[4] = 1;\n"
+      "    p[6] = 1;\n"
+      "    p[8] = 7;\n"
+      "    p[12] = 1;\n"
+      "    AmProtocol.wrU32(p, 16, 300L);\n"
+      "    for (int i = 0; i < 300; i++) {\n"
+      "      p[20 + 5 * i] = 2;\n"
+      "      AmProtocol.wrU32(p, 21 + 5 * i, i + 1L);\n"
+      "    }\n"
+      "    long[] tape = new long[65536];\n"
+      "    java.util.Arrays.fill(tape, CANARY);\n"
+      "    chk(call4(AlienJniBridge.LEAF_AMBP, p, 1521, tape, null, 0L, 16L, 0L, 0L) == -(25L | 300L << 8)\n"
+      "        && canaries(tape, 0), \"failing heap-staged AMBP leaves the tape untouched\");\n"
+      "    chk(call4(AlienJniBridge.LEAF_AMBP, p, 1520, tape, null, 0L, 16L, 0L, 0L) == 300L && tape[0] == 1\n"
+      "        && tape[1] == 7 && tape[3] == 300 && tape[4] == (2L | 1L << 32) && tape[303] == (2L | 300L << 32)\n"
+      "        && canaries(tape, 304), \"heap-staged 300-op AMBP copies back only its extent\");\n"
+      "    byte[] q = new byte[10264];\n"
+      "    AmProtocol.wrU32(q, 0, 0x514D4D41L);\n"
+      "    q[4] = 1;\n"
+      "    q[6] = 3;\n"
+      "    q[8] = 9;\n"
+      "    q[16] = 2;\n"
+      "    AmProtocol.wrU32(q, 20, 512L);\n"
+      "    for (int i = 0; i < 512; i++) {\n"
+      "      AmProtocol.wrU32(q, 24 + 20 * i, i + 1L);\n"
+      "    }\n"
+      "    byte[] r = new byte[6168];\n"
+      "    long[] recs = new long[1544];\n"
+      "    java.util.Arrays.fill(recs, CANARY);\n"
+      "    for (int w = 0; w < 2; w++) {\n"
+      "      long a0 = alloc(t);\n"
+      "      chk(call4(AlienJniBridge.LEAF_AMMQ, q, 10264, r, recs, 8L, 3L, 2L, 2L) == -4L\n"
+      "          && call4(AlienJniBridge.LEAF_AMMQ, q, 10264, r, recs, 9L, 3L, 3L, 2L) == -5L\n"
+      "          && canaries(recs, 0) && r[0] == 0, \"framed 512-record AMMQ header rejects untouched\");\n"
+      "      chk(call4(AlienJniBridge.LEAF_AMMQ, q, 10264, r, recs, 9L, 3L, 2L, 2L) == 512L && r[0] == 0x41\n"
+      "          && recs[0] == (1L | 44L << 32) && recs[1533] == (512L | 10264L << 32) && canaries(recs, 1536),\n"
+      "          \"framed 512-record AMMQ stages on the stack\");\n"
+      "      chk(w == 0 || alloc(t) - a0 < 16384L, \"no output-sized temporary: \" + (alloc(t) - a0));\n"
+      "      java.util.Arrays.fill(recs, CANARY);\n"
+      "      java.util.Arrays.fill(r, (byte) 0);\n"
+      "    }\n"
+      "  }\n"))
+
+  ;; Column 4 staging JNI mutants [label needle replacement diag]: a header reject collapsed to -1 (an exact -4
+  ;; becoming -1), a critically pinned heap stage or output, a byte-typed stack stage, a header-only input pinned
+  ;; instead of read from its header copy, an unbounded region copy, a copy-back on failure, a hand-written AMMQ
+  ;; sizing rule and column 4 ops bypassing leaf_stage.
+  (def jni-staging-mutants () -> (list (vec str))
+    (list (vec "plan reject collapsed to -1" "return pl < 0 ? pl : -1;" "return -1;"
+               "leaf_stage: am_and_s_plan reject not returned before staging")
+          (vec "heap stage pinned critically" "(*env)->GetLongArrayElements(env, big, NULL)"
+               "(jlong *)(*env)->GetPrimitiveArrayCritical(env, big, NULL)"
+               "leaf_stage: heap stage not held via GetLongArrayElements")
+          (vec "byte-typed stack stage" "  jlong small[2560];\n" "  _Alignas(8) uint8_t small[20480];\n"
+               "leaf_stage: stack stage not a 20 KiB jlong[] (C11 effective type)")
+          (vec "header-only input pinned" "uint8_t *const in = ext[2] <= nh ? hdr : NULL;"
+               "uint8_t *const in = NULL;" "leaf_stage: plan input extent not read from the header copy")
+          (vec "output b pinned in place" "!leaf_xfer(env, b, esz[1], stg, ext[0], false) ||"
+               "!leaf_pin(env, b, 0, (jint)ext[0], esz[1], &pa) ||"
+               "leaf_staged: outputs not staged with bounded region copies (in, then back only on success)")
+          (vec "copy-back on failure" "  if (r >= 0 && !(leaf_xfer(" "  if (!(leaf_xfer("
+               "leaf_staged: outputs not staged with bounded region copies (in, then back only on success)")
+          (vec "unbounded long[] copy-in" "GetLongArrayRegion(env, (jlongArray)arr, 0, k,"
+               "GetLongArrayRegion(env, (jlongArray)arr, 0, (*env)->GetArrayLength(env, arr),"
+               "leaf_xfer: region copy not bounded to the extent")
+          (vec "hand-written AMMQ sizing" "  const int64_t ns = ((ext[0] + 7)"
+               "  if (op == 4 && ext[1] > 12288) ext[1] = 12288;\n  const int64_t ns = ((ext[0] + 7)"
+               "hand-written AMBP / AMMQ / AMEF header or sizing rule in C: op == 4")
+          (vec "column 4 bypass"
+               "? leaf_stage(env, op, a, aoff, alen, b, c, esz, (int64_t)bl * eb, (int64_t)cl * ec, s)"
+               "? leaf_run(env, op, a, aoff, alen, b, bl, c, cl, esz, s)"
+               "nativeLeafCall: column 4 ops not routed through leaf_stage")))
+
+  ;; Region-copy, trailing-check, jint-range and alias JNI mutants [label needle replacement diag].
+  (def jni-base-mutants () -> (list (vec str))
+    (list (vec "nativeLeafCall trailing check" "  return (*env)->ExceptionCheck(env) ? -1 : (jlong)r;\n"
+               "  return (jlong)r;\n" "nativeLeafCall: no trailing ExceptionCheck")
+          (vec "nativeLeafScalar trailing check" "  return (*env)->ExceptionCheck(env) ? -1 : r;\n"
+               "  return r;\n" "nativeLeafScalar: no trailing ExceptionCheck")
+          (vec "header copy check"
+               (cat "(jbyte *)hdr);\n" "    if ((*env)->ExceptionCheck(env)) return -1;\n")
+               "(jbyte *)hdr);\n" "unchecked array/string region copy (1 of 8)")
+          (vec "leaf_staged jint range" "  int64_t r = leaf_res(op, am_and_s_call(op, pa.p, pa.n, stg,"
+               "  int64_t r = (am_and_s_call(op, pa.p, pa.n, stg,"
+               "leaf_run / leaf_staged: no jint range check before write-back")
+          (vec "a / c alias pair" "(a && c && (*env)->IsSameObject(env, a, c))" "0"
+               "nativeLeafCall: IsSameObject alias check missing or after the first pin")
+          (vec "pin before the alias checks" "  /* Distinct arrays only:"
+               (cat "  (void)leaf_run(env, op, a, aoff, alen, b, bl, c, cl, NULL, NULL);\n"
+                    "  /* Distinct arrays only:")
+               "nativeLeafCall: IsSameObject alias check missing or after the first pin")
+          (vec "AMEV alias guard" "  if (dst && str && (*env)->IsSameObject(env, dst, str)) return -1;\n"
+               "" "nativeLeafAmev: IsSameObject alias check missing or after the first region read")))
+
+  ;; Host leaf unit C, turn state machine part 1: C port of the pre-port AlienTouchHost turn checks (the
+  ;; drainMeasureRounds round gate, fulfillMeasuresScratch's AMMQ result, the post-measure and post-reply checks, the
+  ;; finishTransactionScratch / recoverFromSnapshotInternal patch gates and the commit code-epoch branch) in the
+  ;; am_and_s_turn verdict encoding, plus the edge-biased turn operand generator.
+  (def- unit-c-turn-ref () -> str
+    (cat
+      "#define TV(f, s) (((int64_t)(f) << 32) | (int64_t)(uint32_t)(s))\n"
+      "#define TURN(ph, st, mg, w, hg, x, cr) am_and_s_scalar(24, (ph), (st), (mg), (w), (hg), (x), (cr))\n"
+      "/* Pre-port Java: status = (int) meta[STATUS]; abort = nativeAbort(token); a throw aborts first. */\n"
+      "static int64_t ref_turn(int64_t ph, int64_t meta_st, int64_t mg, int64_t want, int64_t hg, int64_t x,\n"
+      "                        int64_t cr) {\n"
+      "  const int32_t st = (int32_t)(uint32_t)meta_st;\n"
+      "  if (ph == 0) {\n"
+      "    /* while (status == MEASURE_PENDING) { env gen check; if (++rounds > 16) INVALID; } */\n"
+      "    if (st != 1) return TV(1, st);\n"
+      "    if (mg != want || hg > want) return TV(3, -15);\n"
+      "    if (x + 1 > 16) return TV(3, -1);\n"
+      "    return 0;\n"
+      "  }\n"
+      "  if (ph == 1) {\n"
+      "    /* n == -5: MeasureEnvMismatchException (abort, MEASURE_ENV); n < 0: IAE (abort, rethrow). */\n"
+      "    if (x == -5) return TV(3, -15);\n"
+      "    if (x < 0) return TV(7, x);\n"
+      "    return 0;\n"
+      "  }\n"
+      "  if (ph == 2) {\n"
+      "    if (cr || hg > want) return TV(3, cr ? 0 : -15);\n"
+      "    return 0;\n"
+      "  }\n"
+      "  if (ph == 3) return st < 0 ? TV(3, st) : 0;\n"
+      "  if (ph == 4) {\n"
+      "    /* finishTransactionScratch (recoverFromSnapshotInternal: want == hg, so only mg != hg aborts). */\n"
+      "    if (st != 2) return TV(1, st);\n"
+      "    if (mg != want || hg > want) return TV(3, -15);\n"
+      "    return 0;\n"
+      "  }\n"
+      "  return TV(1, -1);\n"
+      "}\n"
+      "/* Pre-port Java: if (codeEpoch > 0) { if (!mounted && viewEpoch > 0) mount; else if (codeEpoch > prev)\n"
+      " * advance; }. */\n"
+      "static int64_t ref_epoch(int64_t ce, int64_t prev, int64_t mounted, int64_t ve) {\n"
+      "  if (ce > 0) {\n"
+      "    if (!mounted && ve > 0) return 1;\n"
+      "    if (ce > prev) return 2;\n"
+      "  }\n"
+      "  return 0;\n"
+      "}\n"
+      "static const int64_t turn_edge[16] = {0, 1, 2, 3, -1, -2, -7, -15, 0xFFFFFF00LL, 0x100000001LL,\n"
+      "                                      0x100000002LL, 0xFFFFFFFFLL, INT64_MAX, INT64_MIN, INT32_MIN, 16};\n"
+      "static int64_t turn_pick(void) { return (nx() & 3) ? turn_edge[nx() % 16] : (int64_t)(nx() % 7) - 2; }\n"
+      "/* Operand x in the range the host passes: measure round count >= 0, AMMQ leaf result in [INT32_MIN, 512]. */\n"
+      "static int64_t turn_x(int64_t ph) {\n"
+      "  if (ph == 0) return (int64_t)(nx() % 40);\n"
+      "  if (ph == 1) return (nx() & 7) ? (int64_t)(nx() % 528) - 15 : (nx() & 1) ? INT32_MIN : 512;\n"
+      "  return turn_pick();\n"
+      "}\n"))
+
+  ;; Host leaf unit C, turn state machine part 2: exact vectors (each mutant of the leaf mutation gate dies at its
+  ;; own CHK), the fail-closed operands no Java caller passes, and a 1,000,000-case differential of am_and_s_turn /
+  ;; am_and_s_epoch (via am_and_s_scalar ops 24 / 25) against the pre-port reference.
+  (def unit-c-turn () -> str
+    (cat
+      (unit-c-turn-ref)
+      "static int test_turn(void) {\n"
+      "  /* Measure round gate: 16 replies at most (round counts 0..15 proceed, 16 aborts INVALID). */\n"
+      "  CHK(TURN(0, 1, 1, 1, 1, 15, 0) == 0 && TURN(0, 1, 1, 1, 1, 16, 0) == TV(3, -1), 470);\n"
+      "  /* A newer host gen than the turn expects aborts MEASURE_ENV even when the meta gen matches. */\n"
+      "  CHK(TURN(0, 1, 5, 5, 6, 0, 0) == TV(3, -15) && TURN(4, 2, 5, 5, 6, 0, 0) == TV(3, -15), 471);\n"
+      "  /* AMMQ result -5 (env gen) aborts MEASURE_ENV; other rejects abort and throw (reason -status). */\n"
+      "  CHK(TURN(1, 1, 1, 1, 1, -5, 0) == TV(3, -15), 472);\n"
+      "  CHK(TURN(1, 1, 1, 1, 1, -2, 0) == TV(7, -2) && TURN(1, 1, 1, 1, 1, 512, 0) == 0, 472);\n"
+      "  /* close() inside measureText aborts with AM_OK; an env bump there aborts MEASURE_ENV. */\n"
+      "  CHK(TURN(2, 1, 1, 1, 1, 0, 1) == TV(3, 0) && TURN(2, 1, 1, 1, 2, 0, 0) == TV(3, -15), 473);\n"
+      "  /* A failed AMMR reply aborts and keeps its status. */\n"
+      "  CHK(TURN(3, -7, 1, 1, 1, 0, 0) == TV(3, -7) && TURN(3, 2, 1, 1, 1, 0, 0) == 0, 474);\n"
+      "  /* Commit code epoch: first mounted commit, advance only on a strictly newer epoch. */\n"
+      "  CHK(am_and_s_scalar(25, 3, 1, 0, 4, 0, 0, 0) == 1 && am_and_s_scalar(25, 5, 5, 1, 4, 0, 0, 0) == 0 &&\n"
+      "      am_and_s_scalar(25, 6, 5, 1, 4, 0, 0, 0) == 2, 475);\n"
+      "  /* Stops keep the (int) status; the patch gate proceeds only on PATCH_PENDING at the expected gen. */\n"
+      "  CHK(TURN(0, 2, 9, 1, 1, 0, 0) == TV(1, 2) && TURN(0, 0x100000001LL, 1, 1, 1, 0, 0) == 0 &&\n"
+      "      TURN(4, 0x100000000LL, 1, 1, 1, 0, 0) == TV(1, 0) && TURN(4, 2, 1, 1, 1, 0, 0) == 0, 476);\n"
+      "  /* Fail closed on operands no Java caller passes: a negative round, an AMMQ result above 512, any\n"
+      "   * other phase; epochs <= 0 never mount or advance. */\n"
+      "  CHK(TURN(0, 1, 1, 1, 1, -1, 0) == TV(3, -1) && TURN(1, 1, 1, 1, 1, 513, 0) == TV(7, -1) &&\n"
+      "      TURN(5, 1, 1, 1, 1, 0, 0) == TV(1, -1) && TURN(-1, 2, 1, 1, 1, 0, 0) == TV(1, -1) &&\n"
+      "      am_and_s_scalar(25, 0, -1, 0, 4, 0, 0, 0) == 0 && am_and_s_scalar(25, -3, -9, 1, 4, 0, 0, 0) == 0, 477);\n"
+      "  for (int it = 0; it < 1000000; ++it) {\n"
+      "    int64_t ph = (int64_t)(nx() % 7) - 1, st = turn_pick(), mg = turn_pick(), w = turn_pick();\n"
+      "    int64_t hg = (nx() & 1) ? w : turn_pick(), x = turn_x(ph), cr = (int64_t)(nx() & 1);\n"
+      "    if (nx() & 1) mg = w;\n"
+      "    int64_t v = TURN(ph, st, mg, w, hg, x, cr);\n"
+      "    CHK(v == ref_turn(ph, st, mg, w, hg, x, cr) && v == am_and_s_turn(ph, st, mg, w, hg, x, cr), 478);\n"
+      "    int64_t ce = turn_pick(), pv = turn_pick();\n"
+      "    int64_t mo = (int64_t)(nx() % 3), ve = turn_pick();\n"
+      "    CHK(am_and_s_scalar(25, ce, pv, mo, ve, 0, 0, 0) == ref_epoch(ce, pv, mo, ve), 479);\n"
+      "  }\n"
+      "  return 0;\n"
+      "}\n"))
+
+  ;; Host leaf unit C, patch commit outcome: C port of the pre-port AlienTouchHost finishTransactionScratch /
+  ;; recoverFromSnapshotInternal tails after applyAndCommitPass2 in the am_and_s_commit action encoding, exact vectors
+  ;; (each commit mutant of the leaf mutation gate dies at its own CHK), the fail-closed flag words no Java caller
+  ;; passes, the valid bit 1024 on every verdict (0 from a stale dispatcher's unknown op) and a 1,000,000-case
+  ;; differential of am_and_s_commit (via am_and_s_scalar op 26) against it.
+  (def unit-c-commit () -> str
+    (cat
+      "#define COMMIT(fl, rc, ce, pv, ve) am_and_s_scalar(26, (fl), (rc), (ce), (pv), (ve), 0, 0)\n"
+      "/* A pre-port verdict plus the op 26 valid action bit 1024; VALID(v) reads that bit alone. */\n"
+      "#define CV(f, s) TV((int64_t)(f) | 1024, (s))\n"
+      "#define VALID(v) ((int)(((uint64_t)(v) >> 42) & 1))\n"
+      "/* fl: 1 recovery reset, 2 Pass-2 RuntimeException (an Error was already rethrown), 4 closeRequested,\n"
+      " * 8 deep-link FIFO mounted; rc = the commit status as a Java int. */\n"
+      "static int64_t ref_commit(int64_t fl, int64_t rc64, int64_t ce, int64_t prev, int64_t ve) {\n"
+      "  const int32_t rc = (int32_t)(uint32_t)rc64;\n"
+      "  if (fl < 0 || fl > 15) return TV(0, -1);\n"
+      "  if (fl & 1) {\n"
+      "    /* recover: failure -> DISPATCH_FAILED; close -> OK; rc >= 0 -> publish, OK; else onCandidateAborted. */\n"
+      "    if (fl & 2) return TV(0, -26);\n"
+      "    if (fl & 4) return 0;\n"
+      "    return rc >= 0 ? TV(256, 0) : TV(16, rc);\n"
+      "  }\n"
+      "  /* turn: lastApplyError = failure; (!closeRequested && auto && recover() == OK) ? DISPATCH_FAILED\n"
+      "   * : throw. */\n"
+      "  if (fl & 2) return TV(1 | 4 | 8, -26);\n"
+      "  if (fl & 4) return 0;\n"
+      "  /* cleanupFailedDirectApply(null); recover (counted on AM_OK); return rc. */\n"
+      "  if (rc < 0) return TV(2 | 4, rc);\n"
+      "  const int64_t ep = ref_epoch(ce, prev, (fl >> 3) & 1, ve);\n"
+      "  return TV(32 | (ep == 1 ? 64 : ep == 2 ? 128 : 0) | 256 | (rc > 0 ? 512 : 0), 0);\n"
+      "}\n"
+      "static int test_commit(void) {\n"
+      "  /* Every op 26 verdict carries the valid bit (close, INVALID flag words included); an op the dispatcher\n"
+      "   * does not know returns 0, the stale prebuilt leaf case the host rejects at create and at commit. */\n"
+      "  CHK(VALID(COMMIT(4, 0, 3, 1, 4)) && VALID(COMMIT(16, 0, 3, 1, 4)) && VALID(COMMIT(0, 0, 0, 0, 0)) &&\n"
+      "      VALID(COMMIT(3, -7, 3, 1, 4)) && am_and_s_scalar(27, 0, 0, 0, 0, 0, 0, 0) == 0, 492);\n"
+      "  /* A turn's Pass-2 failure is recorded, recovered from or rethrown (closing still records it). */\n"
+      "  CHK(COMMIT(2, 0, 3, 1, 4) == CV(13, -26) && COMMIT(6, -7, 3, 1, 4) == CV(13, -26), 480);\n"
+      "  /* A recovery's Pass-2 failure only returns DISPATCH_FAILED. */\n"
+      "  CHK(COMMIT(3, 0, 3, 1, 4) == CV(0, -26) && COMMIT(15, 5, 3, 1, 4) == CV(0, -26), 481);\n"
+      "  /* A close during Pass 2 returns AM_OK with no other action. */\n"
+      "  CHK(COMMIT(4, 0, 3, 1, 4) == CV(0, 0) && COMMIT(5, -7, 3, 1, 4) == CV(0, 0) &&\n"
+      "      COMMIT(12, 1, 3, 1, 4) == CV(0, 0), 482);\n"
+      "  /* A failed turn commit cleans up, tries a recovery and returns its own status. */\n"
+      "  CHK(COMMIT(0, -7, 3, 1, 4) == CV(6, -7) && COMMIT(8, INT32_MIN, 3, 1, 4) == CV(6, INT32_MIN), 483);\n"
+      "  /* A failed recovery commit only reports the candidate abort. */\n"
+      "  CHK(COMMIT(1, -3, 3, 1, 4) == CV(16, -3) && COMMIT(9, -21, 3, 1, 4) == CV(16, -21), 484);\n"
+      "  /* Effects are delivered only after a turn commit with rc > 0; a recovery never delivers them. */\n"
+      "  CHK(COMMIT(8, 0, 5, 5, 0) == CV(288, 0) && COMMIT(8, 1, 5, 5, 0) == CV(800, 0), 485);\n"
+      "  /* Code epoch: advance on a strictly newer epoch, first mount once a view is committed. */\n"
+      "  CHK(COMMIT(0, 0, 6, 5, 0) == CV(416, 0) && COMMIT(0, 0, 3, 1, 4) == CV(352, 0), 486);\n"
+      "  /* A recovery commit never adopts its code epoch. */\n"
+      "  CHK(COMMIT(1, 0, 9, 1, 4) == CV(256, 0) && COMMIT(9, 2, 9, 1, 4) == CV(256, 0) &&\n"
+      "      COMMIT(1, 1, 9, 1, 4) == CV(256, 0), 487);\n"
+      "  /* rc is read as a Java int. */\n"
+      "  CHK(COMMIT(0, 0xFFFFFFFFLL, 3, 1, 4) == CV(6, -1) && COMMIT(0, 0x100000000LL, 3, 3, 0) == CV(288, 0), 488);\n"
+      "  /* Flag bits above 3 (no Java caller passes them) fail closed to INVALID with no action. */\n"
+      "  CHK(COMMIT(16, 0, 3, 1, 4) == CV(0, -1) && COMMIT(-1, 0, 3, 1, 4) == CV(0, -1) &&\n"
+      "      COMMIT(INT64_MIN, 0, 3, 1, 4) == CV(0, -1), 489);\n"
+      "  /* The mounted bit selects advance over a first mount. */\n"
+      "  CHK(COMMIT(8, 0, 3, 1, 4) == CV(416, 0) && COMMIT(8, 0, 3, 3, 4) == CV(288, 0), 490);\n"
+      "  for (int it = 0; it < 1000000; ++it) {\n"
+      "    int64_t fl = (nx() & 7) ? (int64_t)(nx() % 16) : turn_pick(), rc = turn_pick(), ce = turn_pick();\n"
+      "    int64_t pv = (nx() & 1) ? (int64_t)((uint64_t)ce + nx() % 3 - 1) : turn_pick(), ve = turn_pick();\n"
+      "    int64_t v = COMMIT(fl, rc, ce, pv, ve);\n"
+      "    CHK(v == (ref_commit(fl, rc, ce, pv, ve) | CV(0, 0)) && v == am_and_s_commit(fl, rc, ce, pv, ve), 491);\n"
+      "  }\n"
+      "  return 0;\n"
+      "}\n"))
+
+  ;; Patch commit outcome leaf mutants [label needle replacement code chk], each killed by its own `unit ev` vector.
+  (def- commit-leaf-mutants () -> (list (vec str))
+    (list (vec "turn Pass-2 failure never rethrown" "(if (= rec 1) 0 13)" "(if (= rec 1) 0 5)" "480" ", 480);")
+          (vec "recovery Pass-2 failure rethrown" "(if (= rec 1) 0 13)" "(if (= rec 1) 8 13)" "481" ", 481);")
+          (vec "op 26 valid bit dropped" "(bit-or (shl 1024 32)" "(bit-or 0" "492" ", 492);")
+          (vec "close during Pass 2 still publishes" "((!= (bit-and fl 4) 0) 0)" "((= (bit-and fl 5) 5) 0)" "482"
+               ", 482);")
+          (vec "failed turn commit not recovered" "(if (= rec 1) 16 6)" "(if (= rec 1) 16 2)" "483" ", 483);")
+          (vec "failed recovery commit cleaned up like a turn" "(if (= rec 1) 16 6)" "(if (= rec 1) 6 6)" "484"
+               ", 484);")
+          (vec "effects delivered on rc == 0" "(if (> st 0) 512 0)" "(if (>= st 0) 512 0)" "485" ", 485);")
+          (vec "code epoch advance bit lost" "(shl 32 ep)" "(shl 32 (bit-and ep 1))" "486" ", 486);")
+          (vec "recovery adopts its code epoch" "((= rec 1) (call-leaf am_and_s_tv 256 0))"
+               "((= rec 1) (call-leaf am_and_s_tv 288 0))" "487" ", 487);")
+          (vec "commit rc not read as a Java int" "(st i64 (call-leaf am_and_s_w32 rc))" "(st i64 rc)" "488"
+               ", 488);")
+          (vec "unknown flag bits accepted" "(bit-and fl -16)" "(bit-and fl -32)" "489" ", 489);")
+          (vec "mounted bit ignored" "(if (!= (bit-and fl 8) 0) 1 0)" "0" "490" ", 490);")))
+
+  ;; com.alien.touch.TurnProbe Java source, part 1: the pre-port AlienTouchHost turn checks in the am_and_s_turn
+  ;; verdict encoding, the fake-runtime scenario driver and a 200,000-case JNI parity loop of leaf ops 24 / 25.
+  (def- turn-probe-java-1 () -> str
+    (cat
+      "package com.alien.touch;\n"
+      "\n"
+      "import java.lang.reflect.Array;\n"
+      "import java.lang.reflect.Proxy;\n"
+      "import java.util.Random;\n"
+      "\n"
+      "/** AlienTouchHost turn state machine probe over a fake runtime DSO: nativeTapeStart picks a scenario, its\n"
+      " *  measure-env gen and commit epochs; nativeTapeCount reports abort / AMMR reply counters. */\n"
+      "public final class TurnProbe {\n"
+      "    static AlienTouchHost host;\n"
+      "    static int mode, measures;\n"
+      "    static final long[] EDGE = {0L, 1L, 2L, 3L, -1L, -2L, -7L, -15L, 16L, 0xFFFFFF00L, 0x100000001L,\n"
+      "        0xFFFFFFFFL, Long.MAX_VALUE, Long.MIN_VALUE, Integer.MIN_VALUE};\n"
+      "\n"
+      "    static void check(boolean ok, String what) {\n"
+      "        if (ok) return;\n"
+      "        System.out.println(\"[FAIL] TurnProbe \" + what);\n"
+      "        System.exit(1);\n"
+      "    }\n"
+      "\n"
+      "    static long tv(long f, long s) {\n"
+      "        return f << 32 | (s & 0xFFFFFFFFL);\n"
+      "    }\n"
+      "\n"
+      "    /** Pre-port drainMeasureRounds / fulfillMeasuresScratch / finishTransactionScratch checks. */\n"
+      "    static long refTurn(int ph, long meta, long mg, long want, long hg, long x, long cr) {\n"
+      "        int st = (int) meta;\n"
+      "        boolean env = mg != want || hg > want;\n"
+      "        if (ph == 0) {\n"
+      "            return (st != 1) ? tv(1, st) : env ? tv(3, -15) : (x + 1 > 16) ? tv(3, -1) : 0L;\n"
+      "        }\n"
+      "        if (ph == 1) {\n"
+      "            return (x == -5) ? tv(3, -15) : (x < 0) ? tv(7, x) : 0L;\n"
+      "        }\n"
+      "        if (ph == 2) {\n"
+      "            return (cr != 0 || hg > want) ? tv(3, (cr != 0) ? 0 : -15) : 0L;\n"
+      "        }\n"
+      "        if (ph == 3) {\n"
+      "            return (st < 0) ? tv(3, st) : 0L;\n"
+      "        }\n"
+      "        if (ph == 4) {\n"
+      "            return (st != 2) ? tv(1, st) : env ? tv(3, -15) : 0L;\n"
+      "        }\n"
+      "        return tv(1, -1);\n"
+      "    }\n"
+      "\n"
+      "    static long refEpoch(long ce, long prev, long mounted, long ve) {\n"
+      "        if (ce <= 0) return 0L;\n"
+      "        if (mounted == 0 && ve > 0) return 1L;\n"
+      "        return (ce > prev) ? 2L : 0L;\n"
+      "    }\n"
+      "\n"
+      "    static long pick(Random r) {\n"
+      "        return r.nextBoolean() ? EDGE[r.nextInt(EDGE.length)] : r.nextInt(7) - 2;\n"
+      "    }\n"
+      "\n"
+      "    static void parity() {\n"
+      "        Random r = new Random(24);\n"
+      "        for (int i = 0; i < 200000; i++) {\n"
+      "            int ph = r.nextInt(7) - 1;\n"
+      "            long st = pick(r), w = pick(r), mg = r.nextBoolean() ? w : pick(r);\n"
+      "            long hg = r.nextBoolean() ? w : pick(r);\n"
+      "            long x = (ph == 0) ? r.nextInt(40) : (ph == 1) ? r.nextInt(528) - 15 : pick(r), cr = r.nextInt(2);\n"
+      "            long v = AlienJniBridge.leaf(AlienJniBridge.LEAF_TURN, ph, st, mg, w, hg, x, cr);\n"
+      "            check(v == refTurn(ph, st, mg, w, hg, x, cr), \"op 24 parity \" + ph + \" \" + st + \" \" + x);\n"
+      "            long ce = pick(r), pv = pick(r), mo = r.nextInt(2), ve = pick(r);\n"
+      "            long e = AlienJniBridge.leaf(AlienJniBridge.LEAF_EPOCH, ce, pv, mo, ve, 0L, 0L, 0L);\n"
+      "            check(e == refEpoch(ce, pv, mo, ve), \"op 25 parity \" + ce + \" \" + pv);\n"
+      "        }\n"
+      "    }\n"
+      "\n"
+      "    static AlienTouchHost newHost() {\n"
+      "        AlienViewBackend b = (AlienViewBackend) Proxy.newProxyInstance(TurnProbe.class.getClassLoader(),\n"
+      "            new Class<?>[] {AlienViewBackend.class}, (p, m, a) -> {\n"
+      "                if (m.getName().equals(\"measureText\")) {\n"
+      "                    measures++;\n"
+      "                    if (mode == 1) throw new IllegalStateException(\"measure boom\");\n"
+      "                    if (mode == 2) host.close();\n"
+      "                    if (mode == 3) host.invalidateMeasureEnvDeferred();\n"
+      "                    return new AlienViewBackend.MeasuredSize(160, 32);\n"
+      "                }\n"
+      "                Class<?> t = m.getReturnType();\n"
+      "                return (t.isPrimitive() && t != void.class) ? Array.get(Array.newInstance(t, 1), 0) : null;\n"
+      "            });\n"
+      "        return new AlienTouchHost(0, b);\n"
+      "    }\n"
+      "\n"
+      "    static long stat(int k) {\n"
+      "        return AlienJniBridge.nativeTapeCount(k);\n"
+      "    }\n"
+      "\n"
+      "    /** Run one turn of scenario s at the host's measure-env gen (ce / ve: commit code / view epoch). */\n"
+      "    static int turn(int s, int m, long ce, long ve) {\n"
+      "        AlienJniBridge.nativeTapeStart(s | host.getMeasureEnvGen() << 8 | ce << 16 | ve << 32);\n"
+      "        mode = m;\n"
+      "        measures = 0;\n"
+      "        return (s == 10) ? host.emitRecoveryReset() : host.runTurn(new byte[20]);\n"
+      "    }\n"
+      "\n"
+      "    /** 1 iff the last turn aborted exactly once (token, AM_ABORT_VALIDATION) after replies AMMR replies. */\n"
+      "    static boolean aborted(long token, int replies) {\n"
+      "        return stat(0) == 1 && stat(2) == token && stat(3) == AmProtocol.AM_ABORT_VALIDATION\n"
+      "            && stat(1) == replies;\n"
+      "    }\n"))
+
+  ;; com.alien.touch.TurnProbe Java source, part 2: every am_and_s_turn gate driven through the real AlienTouchHost
+  ;; (abort token / count, status, exceptions, replies) and the am_and_s_epoch first-mount / advance / hold branches.
+  (def- turn-probe-java-2 () -> str
+    (cat
+      "\n"
+      "    public static void main(String[] args) throws Exception {\n"
+      "        AlienJniBridge.ensureLoaded();\n"
+      "        parity();\n"
+      "        host = newHost();\n"
+      "        check(turn(11, 0, 0L, 0L) == 0 && stat(0) == 0 && stat(5) == 1, \"plain turn\");\n"
+      "        check(turn(1, 0, 0L, 0L) == AmProtocol.AM_ERR_MEASURE_ENV && aborted(200L, 0) && measures == 0,\n"
+      "            \"stale measure-env round gate\");\n"
+      "        check(turn(2, 0, 0L, 0L) == AmProtocol.AM_ERR_INVALID && aborted(216L, 16) && measures == 16\n"
+      "            && stat(4) == 16 && stat(7) == 0, \"16-round cap (17th round aborted)\");\n"
+      "        try {\n"
+      "            turn(3, 0, 0L, 0L);\n"
+      "            check(false, \"malformed AMMQ did not throw\");\n"
+      "        } catch (IllegalArgumentException e) {\n"
+      "            check(e.getMessage().equals(\"Malformed AMMQ payload (reason 2)\") && aborted(200L, 0)\n"
+      "                && measures == 0,\n"
+      "                \"malformed AMMQ: \" + e.getMessage());\n"
+      "        }\n"
+      "        check(turn(4, 0, 0L, 0L) == AmProtocol.AM_ERR_MEASURE_ENV && aborted(200L, 0) && measures == 0,\n"
+      "            \"AMMQ env gen reject\");\n"
+      "        try {\n"
+      "            turn(13, 0, 0L, 0L);\n"
+      "            check(false, \"throwing AMMQ leaf did not propagate\");\n"
+      "        } catch (OutOfMemoryError e) {\n"
+      "            check(\"injected AMMQ OOM\".equals(e.getMessage()) && aborted(200L, 0) && measures == 0,\n"
+      "                \"throwing AMMQ leaf abort\");\n"
+      "        }\n"
+      "        try {\n"
+      "            turn(5, 1, 0L, 0L);\n"
+      "            check(false, \"throwing measureText did not propagate\");\n"
+      "        } catch (IllegalStateException e) {\n"
+      "            check(aborted(200L, 0) && measures == 1, \"throwing measureText abort\");\n"
+      "        }\n"
+      "        check(turn(8, 0, 0L, 0L) == AmProtocol.AM_ERR_OOM && aborted(200L, 1) && stat(4) == 1 && stat(7) == 0,\n"
+      "            \"failed AMMR reply\");\n"
+      "        check(turn(9, 0, 0L, 0L) == AmProtocol.AM_ERR_MEASURE_ENV && aborted(500L, 0), \"stale patch gate\");\n"
+      "        check(turn(10, 0, 0L, 0L) == AmProtocol.AM_ERR_MEASURE_ENV && aborted(600L, 0),\n"
+      "            \"stale recovery gate\");\n"
+      "        AlienDeepLinkQueue dl = host.getDeepLinkQueue();\n"
+      "        check(turn(12, 0, 3L, 1L) == 0 && stat(0) == 0 && host.getActiveCodeEpoch() == 3L && dl.isMounted()\n"
+      "            && dl.getCommittedCodeEpoch() == 3L, \"first mounted commit\");\n"
+      "        check(turn(12, 0, 5L, 2L) == 0 && host.getActiveCodeEpoch() == 5L && dl.getCommittedCodeEpoch() == 5L,\n"
+      "            \"code epoch advance\");\n"
+      "        check(turn(12, 0, 5L, 3L) == 0 && dl.getCommittedCodeEpoch() == 5L, \"same code epoch holds\");\n"
+      "        check(turn(12, 0, 0L, 4L) == 0 && host.getActiveCodeEpoch() == 0L && dl.getCommittedCodeEpoch() == 5L,\n"
+      "            \"code epoch 0 never advances\");\n"
+      "        check(turn(7, 3, 0L, 0L) == AmProtocol.AM_ERR_MEASURE_ENV && aborted(200L, 0) && measures == 1\n"
+      "            && host.getMeasureEnvGen() == 2L, \"env bump inside measureText\");\n"
+      "        check(turn(11, 0, 0L, 0L) == 0 && turn(2, 0, 0L, 0L) == AmProtocol.AM_ERR_INVALID\n"
+      "            && aborted(216L, 16) && stat(4) == 16 && stat(7) == 0,\n"
+      "            \"gen-2 turns\");\n"
+      "        check(turn(6, 2, 0L, 0L) == AmProtocol.AM_OK && aborted(200L, 0) && host.isClosed() && stat(6) == 1,\n"
+      "            \"close() inside measureText\");\n"
+      "        System.out.println(\"[OK] TurnProbe (200,000-case op 24 / 25 JNI parity; round gate, 16-round cap,\"\n"
+      "            + \" malformed / stale AMMQ, throwing AMMQ leaf / measureText,\"\n"
+      "            + \" close / env bump inside measureText,\"\n"
+      "            + \" failed reply,\"\n"
+      "            + \" stale patch / recovery gates, first mount / advance / hold commit epochs)\");\n"
+      "    }\n"
+      "}\n"))
+
+  ;; Fake runtime C for TurnProbe: nativeTapeStart(h) selects scenario h & 255 at measure-env gen (h >> 8) & 255 with
+  ;; commit code / view epochs (h >> 16) & 0xFFFF and h >> 32; nativeTapeCount(k) reports 0 aborts, 1 AMMR replies, 2
+  ;; the last aborted token, 3 its reason, 4 exact 1-record AMMR replies (magic, version, round, token, env gen and
+  ;; record checked on every reply), 5 steps, 6 destroys, 7 1 iff any reply since nativeTapeStart was not exact.
+  (def- turn-fake-c () -> str
+    (cat
+      "#include <jni.h>\n"
+      "#include <stdint.h>\n"
+      "#include <string.h>\n"
+      "\n"
+      "#define FN(ret, name) JNIEXPORT ret JNICALL Java_com_alien_touch_AlienJniBridge_##name\n"
+      "static jlong sc, gen, ce, ve, st[8];\n"
+      "static void le(uint8_t *p, uint64_t v, int n) {\n"
+      "  for (int i = 0; i < n; i++) p[i] = (uint8_t)(v >> (8 * i));\n"
+      "}\n"
+      "static uint64_t rd(const uint8_t *p, int n) {\n"
+      "  uint64_t v = 0;\n"
+      "  for (int i = n - 1; i >= 0; i--) v = v << 8 | p[i];\n"
+      "  return v;\n"
+      "}\n"
+      "static void meta(JNIEnv *env, jlongArray m, jlong s, jlong tok, jlong g, jlong round, jlong plen) {\n"
+      "  jlong w[10] = {s, tok, ce, g, round, 1, 0, 0, 0, plen};\n"
+      "  (*env)->SetLongArrayRegion(env, m, 0, 10, w);\n"
+      "}\n"
+      "/* MEASURE_PENDING round r (token 200 + r): a 1-record AMMQ (req id 77, \"hi\"); bad 1 magic, 2 env gen. */\n"
+      "static void ammq(JNIEnv *env, jlongArray m, jbyteArray out, jlong r, int bad, jlong mg) {\n"
+      "  uint8_t q[46];\n"
+      "  memset(q, 0, sizeof q);\n"
+      "  memcpy(q, bad == 1 ? \"AMMX\" : \"AMMQ\", 4);\n"
+      "  le(q + 4, 1, 2); le(q + 6, (uint64_t)r, 2); le(q + 8, (uint64_t)(200 + r), 8);\n"
+      "  le(q + 16, (uint64_t)(gen + (bad == 2)), 4); le(q + 20, 1, 4); le(q + 24, 77, 4); le(q + 28, 1, 2);\n"
+      "  le(q + 30, 400, 2); le(q + 32, 224, 4); le(q + 36, 1000, 4); le(q + 40, 3, 2); le(q + 42, 2, 2);\n"
+      "  q[44] = 'h';\n"
+      "  q[45] = 'i';\n"
+      "  (*env)->SetByteArrayRegion(env, out, 0, 46, (const jbyte *)q);\n"
+      "  if (!(*env)->ExceptionCheck(env)) meta(env, m, 1, 200 + r, mg, r, 46);\n"
+      "}\n"
+      "FN(jlong, nativeCreateWithTier)(JNIEnv *env, jclass k, jint p, jint t) {\n"
+      "  (void)env; (void)k; (void)p; (void)t;\n"
+      "  return 1;\n"
+      "}\n"
+      "FN(jint, nativeDestroy)(JNIEnv *env, jclass k, jlong h) {\n"
+      "  (void)env; (void)k; (void)h;\n"
+      "  st[6]++;\n"
+      "  return 0;\n"
+      "}\n"
+      "FN(jint, nativeTapeStart)(JNIEnv *env, jclass k, jlong h) {\n"
+      "  (void)env; (void)k;\n"
+      "  sc = h & 255; gen = (h >> 8) & 255; ce = (h >> 16) & 0xFFFF; ve = h >> 32;\n"
+      "  for (int i = 0; i < 6; i++) st[i] = 0;\n"
+      "  st[7] = 0;\n"
+      "  return 0;\n"
+      "}\n"
+      "FN(jint, nativeTapeCount)(JNIEnv *env, jclass k, jlong h) {\n"
+      "  (void)env; (void)k;\n"
+      "  return (h >= 0 && h < 8) ? (jint)st[h] : -1;\n"
+      "}\n"
+      "FN(jint, nativeAbort)(JNIEnv *env, jclass k, jlong h, jlong tok, jint reason) {\n"
+      "  (void)env; (void)k; (void)h;\n"
+      "  st[0]++; st[2] = tok; st[3] = reason;\n"
+      "  return 0;\n"
+      "}\n"))
+
+  ;; Fake runtime C for TurnProbe, part 2: the step / AMMR reply / recovery / apply entry points per scenario (1 stale
+  ;; round gen, 2 endless rounds, 3 bad AMMQ magic, 4 stale AMMQ env gen, 5..7 one round, 8 failed reply, 9 stale
+  ;; patch gen, 10 stale recovery gen, 11 plain AM_OK, 12 a 0-op FULL_RESET patch at code / view epoch ce / ve, 13 one
+  ;; round whose LEAF_AMMQ call throws OutOfMemoryError through the renamed generated nativeLeafCall wrapper).
+  (def- turn-fake-c-2 () -> str
+    (cat
+      "FN(jbyteArray, nativeStepInto)(JNIEnv *env, jclass k, jlong h, jbyteArray ev, jint n, jlongArray m,\n"
+      "                               jintArray rc, jbyteArray out) {\n"
+      "  (void)k; (void)h; (void)ev; (void)n; (void)rc;\n"
+      "  st[5]++;\n"
+      "  if (sc == 12) {\n"
+      "    uint8_t b[20];\n"
+      "    memset(b, 0, sizeof b);\n"
+      "    memcpy(b, \"AMBP\", 4); le(b + 4, 1, 2); le(b + 6, 1, 2); le(b + 8, (uint64_t)ve, 4); le(b + 12, 1, 4);\n"
+      "    (*env)->SetByteArrayRegion(env, out, 0, 20, (const jbyte *)b);\n"
+      "    if (!(*env)->ExceptionCheck(env)) meta(env, m, 2, 500, gen, 0, 20);\n"
+      "  } else if (sc == 9) {\n"
+      "    meta(env, m, 2, 500, gen + 1, 0, 0);\n"
+      "  } else if (sc == 11) {\n"
+      "    meta(env, m, 0, 0, gen, 0, 0);\n"
+      "  } else {\n"
+      "    ammq(env, m, out, 0, sc == 3 ? 1 : sc == 4 ? 2 : 0, sc == 1 ? gen + 1 : gen);\n"
+      "  }\n"
+      "  return NULL;\n"
+      "}\n"
+      "FN(jbyteArray, nativeProvideMeasuresInto)(JNIEnv *env, jclass k, jlong h, jlong tok, jbyteArray ammr, jint n,\n"
+      "                                          jlongArray m, jintArray rc, jbyteArray out) {\n"
+      "  uint8_t r[36];\n"
+      "  int ok = 0;\n"
+      "  (void)k; (void)h; (void)rc;\n"
+      "  st[1]++;\n"
+      "  if (n == 36) {\n"
+      "    (*env)->GetByteArrayRegion(env, ammr, 0, 36, (jbyte *)r);\n"
+      "    ok = !(*env)->ExceptionCheck(env) && rd(r, 4) == 0x524D4D41u && rd(r + 4, 2) == 1 &&\n"
+      "         rd(r + 6, 2) == (uint64_t)(tok - 200) && rd(r + 8, 8) == (uint64_t)tok &&\n"
+      "         rd(r + 16, 4) == (uint64_t)gen && rd(r + 20, 4) == 1 && rd(r + 24, 4) == 77 &&\n"
+      "         rd(r + 28, 4) == 160 && rd(r + 32, 4) == 32;\n"
+      "  }\n"
+      "  st[4] += ok;\n"
+      "  st[7] |= !ok;\n"
+      "  if ((*env)->ExceptionCheck(env)) return NULL;\n"
+      "  if (sc == 2) ammq(env, m, out, tok - 199, 0, gen);\n"
+      "  else meta(env, m, sc == 8 ? -7 : 0, tok, gen, 0, 0);\n"
+      "  return NULL;\n"
+      "}\n"
+      "FN(jbyteArray, nativeEmitRecoveryReset)(JNIEnv *env, jclass k, jlong h, jlongArray m, jintArray rc) {\n"
+      "  (void)k; (void)h; (void)rc;\n"
+      "  meta(env, m, sc == 10 ? 2 : 0, 600, sc == 10 ? gen + 1 : gen, 0, 0);\n"
+      "  return NULL;\n"
+      "}\n"
+      "FN(jint, nativeSetApplyInProgress)(JNIEnv *env, jclass k, jlong h, jboolean on) {\n"
+      "  (void)env; (void)k; (void)h; (void)on;\n"
+      "  return 0;\n"
+      "}\n"
+      "FN(jint, nativeFinishApplyAndCommit)(JNIEnv *env, jclass k, jlong h, jlong tok) {\n"
+      "  (void)env; (void)k; (void)h; (void)tok;\n"
+      "  return 0;\n"
+      "}\n"
+      "#undef Java_com_alien_touch_AlienJniBridge_nativeLeafCall\n"
+      "jlong turn_real_leaf_call(JNIEnv *env, jclass k, jint op, jobject a, jint ao, jint al, jobject b, jobject c,\n"
+      "                          jlong s0, jlong s1, jlong s2, jlong s3, jlong s4, jlong s5);\n"
+      "FN(jlong, nativeLeafCall)(JNIEnv *env, jclass k, jint op, jobject a, jint ao, jint al, jobject b, jobject c,\n"
+      "                          jlong s0, jlong s1, jlong s2, jlong s3, jlong s4, jlong s5) {\n"
+      "  if (sc == 13 && op == 4) {\n"
+      "    jclass oom = (*env)->FindClass(env, \"java/lang/OutOfMemoryError\");\n"
+      "    if (oom) (*env)->ThrowNew(env, oom, \"injected AMMQ OOM\");\n"
+      "    return -1;\n"
+      "  }\n"
+      "  return turn_real_leaf_call(env, k, op, a, ao, al, b, c, s0, s1, s2, s3, s4, s5);\n"
+      "}\n"))
+
+  ;; Fresh -Xcheck:jni JVM run of TurnProbe (sources written and compiled into cls by the caller) against wd/jvm-turn:
+  ;; the generated wrappers + host leaf + turn-fake-c; returns 0 ok, -1 failure.
+  (def check-turn-probe ((cc str) (jh str) (java str) (root str) (jc str) (obj str) (wd str) (cls str)) -> i64
+                        (!io !fs !exec)
+    (let* ((dir (sh/path-join wd "jvm-turn"))
+           (fc (sh/path-join wd "turn_fake.c"))
+           (_ (write-file fc (cat (turn-fake-c) (turn-fake-c-2))))
+           (ren "-DJava_com_alien_touch_AlienJniBridge_nativeLeafCall=turn_real_leaf_call")
+           (b (build-leaf-so cc jh root jc obj dir (list "-O2" ren fc)))
+           (r (if (= (at b 0) 0)
+                (sh/exec-cmd (list java "-Xcheck:jni" (cat "-Djava.library.path=" dir) "-cp" cls
+                                   "com.alien.touch.TurnProbe") "")
+                b))
+           (out (cat (at r 1) (at r 2))))
+      (if (and (= (at r 0) 0) (s/contains out "[OK] TurnProbe") (jni-clean (s/split-lines out)))
+        (progn (print (cat "[OK] test_android_leaf_s (fresh JVM -Xcheck:jni TurnProbe: 200,000-case op 24 / 25 JNI"
+                           " parity with the pre-port Java checks; the real AlienTouchHost aborts the exact token once"
+                           " on a stale round gen, the 17th round, a malformed or stale AMMQ, a throwing AMMQ leaf or"
+                           " measureText,"
+                           " close / env bump inside measureText, a failed AMMR reply and stale patch / recovery gens,"
+                           " and commits first-mount / advance / hold code epochs)"))
+               0)
+        (progn (print-err (cat "[FAIL] test_android_leaf_s TurnProbe:\n" out)) -1))))
+
+  ;; com.alien.touch.TurnProbe Java source.
+  (def turn-probe-java () -> str
+    (cat (turn-probe-java-1) (turn-probe-java-2)))
+
+  ;; Host Java mutants of the am_and_s_turn integration [label needle replacement diag]: each must match
+  ;; AlienTouchHost.java exactly once and make TurnProbe exit non-zero printing exactly "[FAIL] TurnProbe <diag>".
+  (def- turn-host-mutants () -> (list (vec str))
+    (list (vec "turn verdict abort dropped"
+               (cat "        if ((v & (1L << 33)) != 0L) AlienJniBridge.nativeAbort(handle, token,"
+                    " AmProtocol.AM_ABORT_VALIDATION);\n")
+               "" "stale measure-env round gate")
+          (vec "throwing measureText not aborted"
+               (cat "            AlienJniBridge.nativeAbort(handle, token, AmProtocol.AM_ABORT_VALIDATION);\n"
+                    "            throw e;\n")
+               "            throw e;\n" "throwing measureText abort")
+          (vec "throwing AMMQ leaf not aborted"
+               (cat "                    hostMeasureEnvGen);\n            } catch (RuntimeException | Error e) {\n"
+                    "                AlienJniBridge.nativeAbort(handle, token, AmProtocol.AM_ABORT_VALIDATION);\n")
+               "                    hostMeasureEnvGen);\n            } catch (RuntimeException | Error e) {\n"
+               "throwing AMMQ leaf abort")
+          (vec "AMMQ verdict inside abort catch (double abort)"
+               "                    hostMeasureEnvGen);\n            } catch"
+               (cat "                    hostMeasureEnvGen);\n"
+                    "                if (!turn(1, n, expectedGen, token)) return payloadBuf;\n"
+                    "            } catch")
+               "malformed AMMQ: Malformed AMMQ payload (reason 2)")
+          (vec "post-measure gate dropped" "            if (!turn(2, 0L, expectedGen, token)) return payloadBuf;\n" ""
+               "env bump inside measureText")
+          (vec "code epoch advance dropped"
+               "        if ((a & 128L) != 0L) deepLinkQueue.onCodeEpochAdvanced(codeEpoch);\n" ""
+               "code epoch advance")))
+
+  ;; Copy Java sources srcs into dir, AlienTouchHost.java with mutant m's needle replaced; ok stays true iff that needle
+  ;; matched exactly once.
+  (def- stage-mutant-srcs ((dir str) (srcs (list str)) (m (vec str)) (ok bool)) -> bool (!fs !fs-ro)
+    (if (null srcs)
+      ok
+      (let* ((f (car srcs))
+             (t (read-file f))
+             (host (equal (sh/basename f) "AlienTouchHost.java"))
+             (i (if host (string-find t (at m 1) 0) 0))
+             (once (or (not host) (and (>= i 0) (< (string-find t (at m 1) (+ i 1)) 0))))
+             (_ (write-file (sh/path-join dir (sh/basename f))
+                            (if (and host once) (cat (sub t 0 i) (at m 2) (sub t (+ i (len (at m 1))) (len t))) t))))
+        (stage-mutant-srcs dir (cdr srcs) m (and ok once)))))
+
+  ;; Each base name of paths fs joined under dir.
+  (def- staged-paths ((dir str) (fs (list str))) -> (list str)
+    (if (null fs) nil (cons (sh/path-join dir (sh/basename (car fs))) (staged-paths dir (cdr fs)))))
+
+  ;; Compile the Java sources srcs (AlienTouchHost.java mutated per mutant) with probe source probe of class pc[0] under
+  ;; wd/<pc[0]>-mut and run each against the probe DSO in wd/<pc[1]>; returns the surviving count.
+  (def- host-mutant-runs ((javac str) (java str) (srcs (list str)) (probe str) (wd str) (pc (vec str))
+                          (ms (list (vec str))) (bad i64)) -> i64 (!io !fs !fs-ro !exec)
+    (if (null ms)
+      bad
+      (let* ((m (car ms))
+             (dir (sh/path-join wd (cat (at pc 0) "-mut")))
+             (cls (sh/path-join dir "cls"))
+             (_ (sh/mkdir-p cls))
+             (ok (stage-mutant-srcs dir srcs m t))
+             (pj (sh/path-join dir (cat (at pc 0) ".java")))
+             (_w (write-file pj (read-file probe)))
+             (js (staged-paths dir srcs))
+             (jc (sh/exec-cmd (append (list javac "-d" cls pj) js) ""))
+             (r (if (= (at jc 0) 0)
+                  (sh/exec-cmd (list java "-Xcheck:jni" (cat "-Djava.library.path=" (sh/path-join wd (at pc 1))) "-cp"
+                                     cls (cat "com.alien.touch." (at pc 0))) "")
+                  jc))
+             (want (cat "[FAIL] " (at pc 0) " " (at m 3))))
+        (if (and ok (= (at jc 0) 0) (not (= (at r 0) 0)) (equal (s/trim (at r 1)) want))
+          (progn (print (cat "[OK] test_android_leaf_s host mutant killed: " (at m 0) " (" want ")"))
+                 (host-mutant-runs javac java srcs probe wd pc (cdr ms) bad))
+          (progn (print-err (cat "[FAIL] test_android_leaf_s host mutant survived: " (at m 0) " (want '" want "')\n"
+                                 (at r 1) (at r 2)))
+                 (host-mutant-runs javac java srcs probe wd pc (cdr ms) (+ bad 1)))))))
+
+  ;; Host Java mutant gate over TurnProbe (run after check-turn-probe built wd/jvm-turn); returns 0 ok, -1 failure.
+  (def check-turn-mutants ((javac str) (java str) (srcs (list str)) (probe str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
+    (if (= (host-mutant-runs javac java srcs probe wd (vec "TurnProbe" "jvm-turn") (turn-host-mutants) 0) 0) 0 -1))
+
+  ;; com.alien.touch.CommitProbe Java source, part 1: the pre-port AlienTouchHost commit tails in the am_and_s_commit
+  ;; action encoding, a 200,000-case JNI parity loop of leaf op 26 and the fake-runtime knob / counter accessors.
+  (def- commit-probe-java-1 () -> str
+    (cat
+      "package com.alien.touch;\n"
+      "\n"
+      "import java.lang.reflect.Array;\n"
+      "import java.lang.reflect.Proxy;\n"
+      "import java.util.Random;\n"
+      "\n"
+      "/** AlienTouchHost patch commit outcome probe over a fake runtime DSO: nativeTapeStart(k << 56 | v) sets\n"
+      " *  fake knob k (0 / 1 turn / recovery commit status, 2 apply guard, 3 recovery reply, 4 / 6 turn /\n"
+      " *  recovery code epoch, 5 the token whose commit throws commitBoom, 7 a one-record AMEF effect, 8 the\n"
+      " *  ack status, 9 a stale op 26; 15 resets the counters), nativeTapeCount(k) reads fake counter k (0\n"
+      " *  aborts, 1 / 2 last and 3 / 4 first aborted token / reason, 6 recovery resets, 7 / 8 apply guard on /\n"
+      " *  off, 9 commits, 10 effect reads, 11 acks, 13 creates). */\n"
+      "public final class CommitProbe {\n"
+      "    static AlienTouchHost host;\n"
+      "    static int boom, cand, clears, pubs, effPubs;\n"
+      "    static long pubEpoch;\n"
+      "    static Throwable thrown, caught;\n"
+      "    static RuntimeException commitBoom;\n"
+      "    static AmProtocol.AmEffectPacket eff;\n"
+      "    static final long[] EDGE = {0L, 1L, 2L, 3L, -1L, -2L, -7L, -26L, 16L, 0xFFFFFF00L, 0x100000001L,\n"
+      "        0xFFFFFFFFL, Long.MAX_VALUE, Long.MIN_VALUE, Integer.MIN_VALUE};\n"
+      "\n"
+      "    static void check(boolean ok, String what) {\n"
+      "        if (ok) return;\n"
+      "        System.out.println(\"[FAIL] CommitProbe \" + what);\n"
+      "        System.exit(1);\n"
+      "    }\n"
+      "\n"
+      "    static long tv(long f, long s) {\n"
+      "        return f << 32 | (s & 0xFFFFFFFFL);\n"
+      "    }\n"
+      "\n"
+      "    static boolean stale(Throwable t) {\n"
+      "        return t instanceof IllegalStateException\n"
+      "            && t.getMessage().equals(\"Stale am_android_leaf_s: no LEAF_COMMIT (op 26)\");\n"
+      "    }\n"
+      "\n"
+      "    /** Pre-port finishTransactionScratch / recoverFromSnapshotInternal tails after applyAndCommitPass2\n"
+      "     *  (fl: 1 recovery, 2 Pass-2 RuntimeException, 4 closeRequested, 8 mounted). */\n"
+      "    static long refCommit(long fl, long rc64, long ce, long prev, long ve) {\n"
+      "        int rc = (int) rc64;\n"
+      "        if (fl < 0 || fl > 15) return tv(0, -1);\n"
+      "        if ((fl & 1) != 0) {\n"
+      "            return ((fl & 2) != 0) ? tv(0, -26) : ((fl & 4) != 0) ? 0L : (rc >= 0) ? tv(256, 0) : tv(16, rc);\n"
+      "        }\n"
+      "        if ((fl & 2) != 0) return tv(13, -26);\n"
+      "        if ((fl & 4) != 0) return 0L;\n"
+      "        if (rc < 0) return tv(6, rc);\n"
+      "        long a = 288 | ((rc > 0) ? 512 : 0);\n"
+      "        if (ce > 0 && (fl & 8) == 0 && ve > 0) return tv(a | 64, 0);\n"
+      "        return tv((ce > 0 && ce > prev) ? a | 128 : a, 0);\n"
+      "    }\n"
+      "\n"
+      "    static long pick(Random r) {\n"
+      "        return r.nextBoolean() ? EDGE[r.nextInt(EDGE.length)] : r.nextInt(7) - 2;\n"
+      "    }\n"
+      "\n"
+      "    static void parity() {\n"
+      "        Random r = new Random(26);\n"
+      "        for (int i = 0; i < 200000; i++) {\n"
+      "            long fl = (r.nextInt(8) != 0) ? r.nextInt(16) : pick(r), rc = pick(r), ce = pick(r);\n"
+      "            long pv = r.nextBoolean() ? ce + r.nextInt(3) - 1 : pick(r), ve = pick(r);\n"
+      "            long v = AlienJniBridge.leaf(AlienJniBridge.LEAF_COMMIT, fl, rc, ce, pv, ve, 0L, 0L);\n"
+      "            check(v == (refCommit(fl, rc, ce, pv, ve) | 1L << 42),\n"
+      "                \"op 26 parity \" + fl + \" \" + rc + \" \" + ce + \" \" + pv + \" \" + ve);\n"
+      "        }\n"
+      "    }\n"
+      "\n"
+      "    static void set(int k, long v) {\n"
+      "        AlienJniBridge.nativeTapeStart((long) k << 56 | (v & 0xFFFFFFFFL));\n"
+      "    }\n"
+      "\n"
+      "    static long stat(int k) {\n"
+      "        return AlienJniBridge.nativeTapeCount(k);\n"
+      "    }\n"))
+
+  ;; com.alien.touch.CommitProbe Java source, part 2: the scripted backend (Pass-2 throws, close / auto-recovery flips
+  ;; inside apply or cleanup), the scenario runner and the abort ledger check.
+  (def- commit-probe-java-2 () -> str
+    (cat
+      "\n"
+      "    /** Backend hooks: boom 1 / 2 throws a fresh RuntimeException from the first / every\n"
+      "     *  beginApplyBatch, 3 an Error, 4 closes the host there (5 then throws), 6 closes it in\n"
+      "     *  onCandidateAborted, 7 re-enables auto recovery there. */\n"
+      "    static Object hook(String n, Object[] a) {\n"
+      "        if (n.equals(\"beginApplyBatch\")) {\n"
+      "            if (boom == 4 || boom == 5) host.close();\n"
+      "            if (boom == 3) {\n"
+      "                boom = 0;\n"
+      "                throw (Error) (thrown = new AssertionError(\"apply error\"));\n"
+      "            }\n"
+      "            if (boom == 1 || boom == 2 || boom == 5) {\n"
+      "                boom = (boom == 2) ? 2 : 0;\n"
+      "                throw (RuntimeException) (thrown = new IllegalStateException(\"apply boom\"));\n"
+      "            }\n"
+      "        }\n"
+      "        if (n.equals(\"onCandidateAborted\")) {\n"
+      "            cand++;\n"
+      "            if (boom == 6) host.close();\n"
+      "            if (boom == 7) host.setAutoRecoverOnApplyFailure(true);\n"
+      "        }\n"
+      "        if (n.equals(\"clearAll\")) clears++;\n"
+      "        if (n.equals(\"onCommitPublished\")) {\n"
+      "            pubs++;\n"
+      "            pubEpoch = (Long) a[0];\n"
+      "        }\n"
+      "        return null;\n"
+      "    }\n"
+      "\n"
+      "    static AlienTouchHost newHost() {\n"
+      "        AlienViewBackend b = (AlienViewBackend) Proxy.newProxyInstance(CommitProbe.class.getClassLoader(),\n"
+      "            new Class<?>[] {AlienViewBackend.class}, (p, m, a) -> {\n"
+      "                Object o = hook(m.getName(), a);\n"
+      "                Class<?> t = m.getReturnType();\n"
+      "                return (t.isPrimitive() && t != void.class) ? Array.get(Array.newInstance(t, 1), 0) : o;\n"
+      "            });\n"
+      "        return host = new AlienTouchHost(0, b);\n"
+      "    }\n"
+      "\n"
+      "    /** Reset the counters and run one turn (rec: one recovery reset) with turn / recovery commit\n"
+      "     *  statuses tc / rc under hook b; returns its status (Integer.MIN_VALUE once it threw caught). */\n"
+      "    static int run(boolean rec, int b, long tc, long rc) {\n"
+      "        set(15, 0L);\n"
+      "        set(0, tc);\n"
+      "        set(1, rc);\n"
+      "        boom = b;\n"
+      "        cand = clears = pubs = 0;\n"
+      "        pubEpoch = -1L;\n"
+      "        thrown = caught = null;\n"
+      "        try {\n"
+      "            return rec ? host.emitRecoveryReset() : host.runTurn(new byte[20]);\n"
+      "        } catch (RuntimeException | Error e) {\n"
+      "            caught = e;\n"
+      "            return Integer.MIN_VALUE;\n"
+      "        }\n"
+      "    }\n"
+      "\n"
+      "    /** 1 iff exactly n tokens were aborted, the first as t0 for reason r0 and the last as t1 for r1. */\n"
+      "    static boolean aborts(int n, long t0, int r0, long t1, int r1) {\n"
+      "        return stat(0) == n && (n == 0 || (stat(3) == t0 && stat(4) == r0 && stat(1) == t1 && stat(2) == r1));\n"
+      "    }\n"))
+
+  ;; com.alien.touch.CommitProbe Java source, part 3: every am_and_s_commit outcome driven through the real
+  ;; AlienTouchHost (status, exception identity, lastApplyError, recovery count, aborts, publishes, code epochs,
+  ;; effect reads); passes against the pre-port host too, bar part 4's stale-leaf checks (any argument skips the op 26
+  ;; parity loop).
+  (def- commit-probe-java-3 () -> str
+    (cat
+      "\n"
+      "    public static void main(String[] args) throws Exception {\n"
+      "        AlienJniBridge.ensureLoaded();\n"
+      "        if (args.length == 0) parity();\n"
+      "        newHost();\n"
+      "        AlienInsetsTracker ins = host.getInsetsTracker();\n"
+      "        AlienDeepLinkQueue dl = host.getDeepLinkQueue();\n"
+      "        ins.markEnvGenFaulted(3L, 1L);\n"
+      "        set(4, 3L);\n"
+      "        check(run(false, 0, 0L, 0L) == 0 && aborts(0, 0L, 0, 0L, 0) && stat(9) == 1 && stat(10) == 0,\n"
+      "            \"plain commit\");\n"
+      "        check(pubs == 1 && clears == 1 && cand == 0, \"commit published\");\n"
+      "        check(host.getActiveCodeEpoch() == 3L && pubEpoch == 3L, \"commit adopts its code epoch\");\n"
+      "        check(dl.isMounted() && dl.getCommittedCodeEpoch() == 3L && ins.isEnvGenFaulted(3L, 1L),\n"
+      "            \"first mounted commit\");\n"
+      "        set(4, 5L);\n"
+      "        check(run(false, 0, 1L, 0L) == 0 && stat(10) == 1 && pubs == 1 && pubEpoch == 5L,\n"
+      "            \"effects after rc > 0\");\n"
+      "        check(host.getActiveCodeEpoch() == 5L && dl.getCommittedCodeEpoch() == 5L\n"
+      "            && !ins.isEnvGenFaulted(3L, 1L), \"code epoch advance\");\n"
+      "        set(4, 7L);\n"
+      "        set(6, 9L);\n"
+      "        int n = host.getRecoveryCount();\n"
+      "        check(run(false, 0, -7L, 0L) == -7 && host.getRecoveryCount() == n + 1, \"failed commit recovers\");\n"
+      "        check(cand == 1 && clears == 3 && stat(6) == 1 && stat(9) == 2 && aborts(0, 0L, 0, 0L, 0),\n"
+      "            \"failed commit cleanup\");\n"
+      "        check(pubs == 1 && pubEpoch == 5L && host.getActiveCodeEpoch() == 5L,\n"
+      "            \"recovery keeps the code epoch\");\n"
+      "        check(run(false, 0, -7L, -3L) == -7 && host.getRecoveryCount() == n + 1 && cand == 2 && pubs == 0,\n"
+      "            \"failed commit and recovery commit\");\n"
+      "        host.setAutoRecoverOnApplyFailure(false);\n"
+      "        check(run(false, 0, -7L, 0L) == -7 && stat(6) == 0 && cand == 1 && host.getRecoveryCount() == n + 1,\n"
+      "            \"failed commit, auto recovery off\");\n"
+      "        check(run(false, 7, -7L, 0L) == -7 && stat(6) == 1 && host.getRecoveryCount() == n + 2,\n"
+      "            \"auto recovery re-enabled during cleanup\");\n"
+      "        check(run(false, 1, 0L, 0L) == AmProtocol.AM_ERR_DISPATCH_FAILED && caught == null,\n"
+      "            \"Pass-2 failure recovers\");\n"
+      "        check(thrown != null && host.getLastApplyError() == thrown, \"Pass-2 failure recorded\");\n"
+      "        check(host.getRecoveryCount() == n + 3 && aborts(1, 500L, 2, 500L, 2) && stat(6) == 1\n"
+      "            && stat(9) == 1 && pubs == 1, \"Pass-2 failure discarded\");\n"
+      "        set(3, 1L);\n"
+      "        check(run(false, 1, 0L, 0L) == Integer.MIN_VALUE && caught != null,\n"
+      "            \"Pass-2 failure, recovery fails\");\n"
+      "        check(caught == thrown && host.getLastApplyError() == thrown, \"Pass-2 failure rethrown\");\n"
+      "        check(aborts(2, 500L, 2, 600L, 1) && host.getRecoveryCount() == n + 3,\n"
+      "            \"invalid recovery patch aborted\");\n"
+      "        set(3, 0L);\n"
+      "        host.setAutoRecoverOnApplyFailure(false);\n"
+      "        check(run(false, 1, 0L, 0L) == Integer.MIN_VALUE && caught == thrown && stat(6) == 0\n"
+      "            && host.getLastApplyError() == thrown, \"Pass-2 failure, auto recovery off\");\n"
+      "        host.setAutoRecoverOnApplyFailure(true);\n"
+      "        RuntimeException last = host.getLastApplyError();\n"
+      "        check(run(false, 3, 0L, 0L) == Integer.MIN_VALUE && caught == thrown\n"
+      "            && caught instanceof AssertionError, \"Pass-2 Error\");\n"
+      "        check(host.getLastApplyError() == last && stat(6) == 0 && aborts(1, 500L, 2, 500L, 2),\n"
+      "            \"Pass-2 Error as is\");\n"
+      "        set(2, -21L);\n"
+      "        check(run(false, 0, 0L, 0L) == -21 && aborts(2, 500L, 1, 600L, 1) && cand == 2 && pubs == 0\n"
+      "            && stat(9) == 0 && host.getRecoveryCount() == n + 3, \"apply guard reject\");\n"
+      "        set(2, 5L);\n"
+      "        check(run(false, 0, 0L, 0L) == 0 && aborts(1, 500L, 1, 500L, 1) && pubs == 1 && stat(10) == 1,\n"
+      "            \"positive apply guard\");\n"
+      "        set(2, 0L);\n"
+      "        long ae = host.getActiveCodeEpoch();\n"
+      "        set(6, ae + 4L);\n"
+      "        check(run(true, 0, 0L, 1L) == 0 && pubs == 1 && pubEpoch == ae && stat(10) == 0\n"
+      "            && host.getActiveCodeEpoch() == ae, \"recovery commit\");\n"
+      "        check(run(true, 0, 0L, -3L) == -3 && cand == 1 && clears == 1 && pubs == 0,\n"
+      "            \"failed recovery commit\");\n"
+      "        last = host.getLastApplyError();\n"
+      "        check(run(true, 1, 0L, 0L) == AmProtocol.AM_ERR_DISPATCH_FAILED && host.getLastApplyError() == last\n"
+      "            && aborts(1, 600L, 2, 600L, 2) && pubs == 0, \"recovery Pass-2 failure\");\n"
+      "        check(run(true, 3, 0L, 0L) == Integer.MIN_VALUE && caught == thrown, \"recovery Pass-2 Error\");\n"
+      "        set(3, 1L);\n"
+      "        check(run(true, 0, 0L, 0L) == AmProtocol.AM_ERR_INVALID && aborts(1, 600L, 1, 600L, 1),\n"
+      "            \"invalid recovery\");\n"
+      "        set(3, 2L);\n"
+      "        check(run(true, 0, 0L, 0L) == 0 && stat(0) == 0 && pubs == 0, \"nothing to recover\");\n"
+      "        set(3, 0L);\n"
+      "        check(run(true, 4, 0L, 0L) == 0 && pubs == 0 && host.isClosed(), \"close inside a recovery apply\");\n"
+      "        newHost();\n"
+      "        check(run(false, 4, 0L, 0L) == 0 && pubs == 0 && stat(10) == 0 && host.isClosed()\n"
+      "            && host.getActiveCodeEpoch() == 1L, \"close inside a turn apply\");\n"
+      "        newHost();\n"
+      "        check(run(false, 5, 0L, 0L) == Integer.MIN_VALUE && caught == thrown && stat(6) == 0\n"
+      "            && host.isClosed(), \"close inside a throwing turn apply\");\n"
+      "        newHost();\n"
+      "        check(run(false, 6, -7L, 0L) == -7 && stat(6) == 0 && host.isClosed(), \"close inside cleanup\");\n"
+      "        edges();\n"
+      "        String par = (args.length == 0) ? \"200,000-case op 26 JNI parity; \" : \"\";\n"
+      "        System.out.println(\"[OK] CommitProbe (\" + par\n"
+      "            + \"turn / recovery commits, rc > 0 effects, first mount / advance, failed commit cleanup +\"\n"
+      "            + \" recovery, auto recovery off / re-enabled in cleanup, Pass-2 RuntimeException recover /\"\n"
+      "            + \" rethrow / record, Pass-2 Error, apply guard, invalid / empty recovery, close inside apply /\"\n"
+      "            + \" cleanup, throwing commit, apply guard release, publish before a one-record effect)\");\n"
+      "    }\n"))
+
+  ;; com.alien.touch.CommitProbe Java source, part 4: on a fresh host, the apply guard release after a throwing
+  ;; apply, the Pass-2 commit abort boundary (a throwing nativeFinishApplyAndCommit) and publish before effects.
+  (def- commit-probe-java-4 () -> str
+    (cat
+      "\n"
+      "    static void onFx(AmProtocol.AmEffectPacket p) {\n"
+      "        effPubs = pubs;\n"
+      "        eff = p;\n"
+      "    }\n"
+      "\n"
+      "    static void edges() {\n"
+      "        final int hr = AmProtocol.AM_ABORT_HOST_RESET;\n"
+      "        newHost();\n"
+      "        int n = host.getRecoveryCount();\n"
+      "        check(run(false, 1, 0L, 0L) == AmProtocol.AM_ERR_DISPATCH_FAILED && stat(7) == 2 && stat(8) == 1,\n"
+      "            \"throwing apply releases the apply guard\");\n"
+      "        set(5, 500L);\n"
+      "        RuntimeException b = commitBoom = new IllegalStateException(\"commit boom\");\n"
+      "        check(run(false, 0, 0L, 0L) == AmProtocol.AM_ERR_DISPATCH_FAILED && caught == null && stat(9) == 2,\n"
+      "            \"throwing commit recovers\");\n"
+      "        check(host.getLastApplyError() == b && b.getMessage().equals(\"commit boom\")\n"
+      "            && b.getSuppressed().length == 0, \"throwing commit recorded\");\n"
+      "        check(aborts(1, 500L, hr, 500L, hr) && stat(8) == 0 && stat(6) == 1 && pubs == 1 && cand == 1\n"
+      "            && host.getRecoveryCount() == n + 2, \"throwing commit aborted\");\n"
+      "        host.setAutoRecoverOnApplyFailure(false);\n"
+      "        b = commitBoom = new IllegalStateException(\"commit boom 2\");\n"
+      "        check(run(false, 0, 0L, 0L) == Integer.MIN_VALUE && caught == b && host.getLastApplyError() == b\n"
+      "            && b.getMessage().equals(\"commit boom 2\"), \"throwing commit rethrown\");\n"
+      "        check(aborts(1, 500L, hr, 500L, hr) && stat(8) == 0 && stat(6) == 0 && stat(9) == 1 && pubs == 0\n"
+      "            && host.getRecoveryCount() == n + 2, \"throwing commit discarded\");\n"
+      "        host.setAutoRecoverOnApplyFailure(true);\n"
+      "        set(5, 0L);\n"
+      "        set(7, 1L);\n"
+      "        set(8, -9L);\n"
+      "        host.setEffectHandler(CommitProbe::onFx);\n"
+      "        effPubs = -1;\n"
+      "        eff = null;\n"
+      "        check(run(false, 0, 1L, 0L) == -9 && stat(10) == 1 && stat(11) == 1 && pubs == 1 && effPubs == 1,\n"
+      "            \"publish before effects\");\n"
+      "        check(eff != null && eff.codeEpoch == 9L && eff.effects.size() == 1\n"
+      "            && eff.effects.get(0).effectId == 41L && eff.effects.get(0).kind == 3\n"
+      "            && eff.effects.get(0).payloadUtf8.equals(\"fx\"), \"one-record effect payload\");\n"
+      "        set(7, 0L);\n"
+      "        set(8, 0L);\n"
+      "        /* A stale op 26 (0 for the unknown op): no host is created, and a commit fails closed unpublished. */\n"
+      "        set(9, 1L);\n"
+      "        AlienTouchHost h = host;\n"
+      "        long made = stat(13);\n"
+      "        caught = null;\n"
+      "        try {\n"
+      "            newHost();\n"
+      "        } catch (IllegalStateException e) {\n"
+      "            caught = e;\n"
+      "        }\n"
+      "        check(host == h && stat(13) == made && stale(caught), \"stale leaf rejected at create\");\n"
+      "        long ae = host.getActiveCodeEpoch();\n"
+      "        set(4, ae + 2L);\n"
+      "        check(run(false, 0, 1L, 0L) == Integer.MIN_VALUE && stale(caught) && pubs == 0 && stat(10) == 0\n"
+      "            && host.getActiveCodeEpoch() == ae, \"stale leaf commit\");\n"
+      "        set(9, 0L);\n"
+      "    }\n"
+      "}\n"))
+
+  ;; Fake runtime C for CommitProbe: nativeTapeStart(k << 56 | v) sets knob k (0 / 1 turn token 500 / recovery token
+  ;; 600 commit status, 2 the nativeSetApplyInProgress(true) status, 3 the recovery reply, 4 / 6 the turn / recovery
+  ;; META_CODE_EPOCH, 5 the token whose commit throws CommitProbe.commitBoom, 7 a one-record AMEF effect, 8 the ack
+  ;; status, 9 a stale op 26) or resets every counter (k = 15); nativeTapeCount(k) reads counter k (0 aborts, 1 / 2
+  ;; the last and 3 / 4 the first aborted token / reason, 5 steps, 6 recovery resets, 7 / 8 apply guard on / off, 9
+  ;; commits, 10 effect reads, 11 acks, 12 destroys, 13 creates).
+  (def- commit-fake-c () -> str
+    (cat
+      "#include <jni.h>\n"
+      "#include <stdint.h>\n"
+      "#include <string.h>\n"
+      "\n"
+      "#pragma GCC diagnostic ignored \"-Wunused-parameter\"\n"
+      "\n"
+      "#define FN(ret, name) JNIEXPORT ret JNICALL Java_com_alien_touch_AlienJniBridge_##name\n"
+      "static jlong cfg[16], st[16], vctr;\n"
+      "static void le(uint8_t *p, uint64_t v, int n) {\n"
+      "  for (int i = 0; i < n; i++) p[i] = (uint8_t)(v >> (8 * i));\n"
+      "}\n"
+      "static void meta(JNIEnv *env, jlongArray m, jlong s, jlong tok, jlong ce, jlong ve, jlong plen) {\n"
+      "  jlong w[10] = {s, tok, ce, 1, 0, ve, 0, 0, 0, plen};\n"
+      "  (*env)->SetLongArrayRegion(env, m, 0, 10, w);\n"
+      "}\n"
+      "/* A 0-op FULL_RESET AMBP at the next view epoch (bad: AMBX magic). */\n"
+      "static jlong ambp(uint8_t *b, int bad) {\n"
+      "  memset(b, 0, 20);\n"
+      "  memcpy(b, bad ? \"AMBX\" : \"AMBP\", 4);\n"
+      "  le(b + 4, 1, 2);\n"
+      "  le(b + 6, 1, 2);\n"
+      "  le(b + 8, (uint64_t)++vctr, 4);\n"
+      "  le(b + 12, 1, 4);\n"
+      "  return vctr;\n"
+      "}\n"
+      "FN(jlong, nativeCreateWithTier)(JNIEnv *env, jclass k, jint p, jint t) {\n"
+      "  st[13]++;\n"
+      "  return 1;\n"
+      "}\n"
+      "FN(jint, nativeDestroy)(JNIEnv *env, jclass k, jlong h) {\n"
+      "  st[12]++;\n"
+      "  return 0;\n"
+      "}\n"
+      "FN(jint, nativeTapeStart)(JNIEnv *env, jclass k, jlong h) {\n"
+      "  int key = (int)((uint64_t)h >> 56);\n"
+      "  if (key == 15) memset(st, 0, sizeof st);\n"
+      "  else if (key >= 0 && key < 15) cfg[key] = (jlong)(int32_t)(uint32_t)h;\n"
+      "  return 0;\n"
+      "}\n"
+      "FN(jint, nativeTapeCount)(JNIEnv *env, jclass k, jlong h) {\n"
+      "  return (h >= 0 && h < 16) ? (jint)st[h] : -1;\n"
+      "}\n"
+      "FN(jint, nativeAbort)(JNIEnv *env, jclass k, jlong h, jlong tok, jint reason) {\n"
+      "  if (++st[0] == 1) {\n"
+      "    st[3] = tok;\n"
+      "    st[4] = reason;\n"
+      "  }\n"
+      "  st[1] = tok;\n"
+      "  st[2] = reason;\n"
+      "  return 0;\n"
+      "}\n"))
+
+  ;; Fake runtime C for CommitProbe, part 2: every turn step is a pending 0-op FULL_RESET patch (token 500) at the next
+  ;; view epoch; recovery replies a pending patch (token 600), a pending AMBX patch or nothing pending; the apply guard,
+  ;; commit (throwing CommitProbe.commitBoom for token cfg[5]), effect (one AMEF record when cfg[7]) and ack entry
+  ;; points report their knob and count their calls; the op 26 leaf answers 0 (a stale dispatcher) when cfg[9].
+  (def- commit-fake-c-2 () -> str
+    (cat
+      "FN(jbyteArray, nativeStepInto)(JNIEnv *env, jclass k, jlong h, jbyteArray ev, jint n, jlongArray m,\n"
+      "                               jintArray rc, jbyteArray out) {\n"
+      "  uint8_t b[20];\n"
+      "  st[5]++;\n"
+      "  jlong ve = ambp(b, 0);\n"
+      "  (*env)->SetByteArrayRegion(env, out, 0, 20, (const jbyte *)b);\n"
+      "  if (!(*env)->ExceptionCheck(env)) meta(env, m, 2, 500, cfg[4], ve, 20);\n"
+      "  return NULL;\n"
+      "}\n"
+      "/* Recovery reply cfg[3]: 0 a pending 0-op FULL_RESET patch, 1 a pending AMBX patch, 2 nothing pending. */\n"
+      "FN(jbyteArray, nativeEmitRecoveryReset)(JNIEnv *env, jclass k, jlong h, jlongArray m, jintArray rc) {\n"
+      "  uint8_t b[20];\n"
+      "  st[6]++;\n"
+      "  if (cfg[3] == 2) {\n"
+      "    meta(env, m, 0, 0, cfg[6], 0, 0);\n"
+      "    return NULL;\n"
+      "  }\n"
+      "  jlong ve = ambp(b, cfg[3] == 1);\n"
+      "  jbyteArray p = (*env)->NewByteArray(env, 20);\n"
+      "  if (p == NULL) return NULL;\n"
+      "  (*env)->SetByteArrayRegion(env, p, 0, 20, (const jbyte *)b);\n"
+      "  if (!(*env)->ExceptionCheck(env)) meta(env, m, 2, 600, cfg[6], ve, 20);\n"
+      "  return p;\n"
+      "}\n"
+      "FN(jint, nativeSetApplyInProgress)(JNIEnv *env, jclass k, jlong h, jboolean on) {\n"
+      "  st[on ? 7 : 8]++;\n"
+      "  return on ? (jint)cfg[2] : 0;\n"
+      "}\n"
+      "FN(jint, nativeFinishApplyAndCommit)(JNIEnv *env, jclass k, jlong h, jlong tok) {\n"
+      "  st[9]++;\n"
+      "  if (cfg[5] != 0 && tok == cfg[5]) {\n"
+      "    jclass p = (*env)->FindClass(env, \"com/alien/touch/CommitProbe\");\n"
+      "    const char *sig = \"Ljava/lang/RuntimeException;\";\n"
+      "    jfieldID f = (p != NULL) ? (*env)->GetStaticFieldID(env, p, \"commitBoom\", sig) : NULL;\n"
+      "    jobject t = (f != NULL) ? (*env)->GetStaticObjectField(env, p, f) : NULL;\n"
+      "    if (t != NULL) (*env)->Throw(env, (jthrowable)t);\n"
+      "    return 0;\n"
+      "  }\n"
+      "  return (jint)(tok == 600 ? cfg[1] : cfg[0]);\n"
+      "}\n"
+      "/* Effects: cfg[7] != 0 writes one AMEF v1 record (code epoch 9, effect 41, kind 3, payload \"fx\"). */\n"
+      "FN(jbyteArray, nativeReadEffectsInto)(JNIEnv *env, jclass k, jlong h, jbyteArray buf, jintArray len) {\n"
+      "  uint8_t e[26];\n"
+      "  jint n = (cfg[7] != 0 && (*env)->GetArrayLength(env, buf) >= 26) ? 26 : 0;\n"
+      "  st[10]++;\n"
+      "  memset(e, 0, sizeof e);\n"
+      "  memcpy(e, \"AMEF\", 4);\n"
+      "  le(e + 4, 1, 2);\n"
+      "  le(e + 8, 9, 4);\n"
+      "  le(e + 12, 1, 4);\n"
+      "  le(e + 16, 41, 4);\n"
+      "  e[20] = 3;\n"
+      "  le(e + 22, 2, 2);\n"
+      "  memcpy(e + 24, \"fx\", 2);\n"
+      "  if (n > 0) (*env)->SetByteArrayRegion(env, buf, 0, n, (const jbyte *)e);\n"
+      "  if (!(*env)->ExceptionCheck(env)) (*env)->SetIntArrayRegion(env, len, 0, 1, &n);\n"
+      "  return NULL;\n"
+      "}\n"
+      "FN(jint, nativeAckEffects)(JNIEnv *env, jclass k, jlong h) {\n"
+      "  st[11]++;\n"
+      "  return (jint)cfg[8];\n"
+      "}\n"
+      "/* cfg[9] != 0: op 26 returns 0 like the dispatcher of a stale prebuilt leaf that predates it. */\n"
+      "#undef Java_com_alien_touch_AlienJniBridge_nativeLeafScalar\n"
+      "jlong commit_real_leaf_scalar(JNIEnv *env, jclass k, jint op, jlong a, jlong b, jlong c, jlong d, jlong e,\n"
+      "                              jlong f, jlong g);\n"
+      "FN(jlong, nativeLeafScalar)(JNIEnv *env, jclass k, jint op, jlong a, jlong b, jlong c, jlong d, jlong e,\n"
+      "                            jlong f, jlong g) {\n"
+      "  if (op == 26 && cfg[9] != 0) return 0;\n"
+      "  return commit_real_leaf_scalar(env, k, op, a, b, c, d, e, f, g);\n"
+      "}\n"))
+
+  ;; Fresh -Xcheck:jni JVM run of CommitProbe (sources written and compiled into cls by the caller) against
+  ;; wd/jvm-commit: the generated wrappers + host leaf + commit-fake-c; returns 0 ok, -1 failure.
+  (def check-commit-probe ((cc str) (jh str) (java str) (root str) (jc str) (obj str) (wd str) (cls str)) -> i64
+                          (!io !fs !exec)
+    (let* ((dir (sh/path-join wd "jvm-commit"))
+           (fc (sh/path-join wd "commit_fake.c"))
+           (_ (write-file fc (cat (commit-fake-c) (commit-fake-c-2))))
+           (b (build-leaf-so cc jh root jc obj dir (list "-O2" (commit-ren) fc)))
+           (r (if (= (at b 0) 0)
+                (sh/exec-cmd (list java "-Xcheck:jni" (cat "-Djava.library.path=" dir) "-cp" cls
+                                   "com.alien.touch.CommitProbe") "")
+                b))
+           (out (cat (at r 1) (at r 2))))
+      (if (and (= (at r 0) 0) (s/contains out "[OK] CommitProbe") (jni-clean (s/split-lines out)))
+        (progn (print (cat "[OK] test_android_leaf_s (fresh JVM -Xcheck:jni CommitProbe: 200,000-case op 26 JNI parity"
+                           " with the pre-port Java commit tails; the real AlienTouchHost publishes turn / recovery"
+                           " commits (rc > 0 effects, first mount / advance, recovery keeps the code epoch), cleans up"
+                           " and recovers a failed commit (auto recovery re-read after cleanup), records / recovers /"
+                           " rethrows the exact Pass-2 RuntimeException, propagates a Pass-2 Error as is, aborts the"
+                           " exact tokens on an apply guard reject or invalid recovery patch, returns AM_OK on a"
+                           " close inside apply, releases the apply guard after a throwing apply, aborts a throwing"
+                           " commit HOST_RESET and recovers / rethrows it by identity, and publishes before a"
+                           " one-record effect delivery returning the ack status)"))
+               0)
+        (progn (print-err (cat "[FAIL] test_android_leaf_s CommitProbe:\n" out)) -1))))
+
+  ;; com.alien.touch.CommitProbe Java source.
+  (def commit-probe-java () -> str
+    (cat (commit-probe-java-1) (commit-probe-java-2) (commit-probe-java-3) (commit-probe-java-4)))
+
+  ;; The AlienTouchHost commitPatch Pass-2 catch / finally tail (the apply guard release), shared by the commit
+  ;; boundary mutant's needle and replacement.
+  (def- pass2-catch-java () -> str
+    (cat
+      "            } catch (RuntimeException | Error e) {\n"
+      "                failure = e;\n"
+      "                discardFailedApply(token, e);\n"
+      "            } finally {\n"
+      "                applyInProgress = false;\n"
+      "                if (!applyFinishedInCommit) AlienJniBridge.nativeSetApplyInProgress(handle, false);\n"
+      "            }\n"))
+
+  ;; Host Java mutants of the am_and_s_commit integration [label needle replacement diag]: each must match
+  ;; AlienTouchHost.java exactly once and make CommitProbe exit non-zero printing exactly "[FAIL] CommitProbe <diag>".
+  (def- commit-host-mutants () -> (list (vec str))
+    (list (vec "auto recovery re-read dropped"
+               "        if ((a & 4L) != 0L && !closeRequested && autoRecoverOnApplyFailure\n"
+               "        if ((a & 4L) != 0L && !closeRequested\n" "failed commit, auto recovery off")
+          (vec "recovered failure still rethrown" "            a &= ~8L;\n" "" "Pass-2 failure recovers")
+          (vec "Pass-2 Error not rethrown first" "        if (failure instanceof Error) throw (Error) failure;\n" ""
+               "Pass-2 Error")
+          (vec "closeRequested flag dropped" "            | (closeRequested ? 4 : 0) | " "            | "
+               "close inside a recovery apply")
+          (vec "recovery not counted" "            recoveryCount++;\n" "" "failed commit recovers")
+          (vec "failed commit cleanup dropped" "        if ((a & 2L) != 0L) cleanupFailedDirectApply(null);\n" ""
+               "failed commit cleanup")
+          (vec "candidate abort dropped" "        if ((a & 16L) != 0L) backend.onCandidateAborted();\n" ""
+               "failed commit and recovery commit")
+          (vec "effects not delivered" "        return ((a & 512L) != 0L) ? deliverEffectsIfPending() : (int) v;\n"
+               "        return (int) v;\n" "effects after rc > 0")
+          (vec "mounted bit dropped" "(deepLinkQueue.isMounted() ? 8 : 0)" "0" "code epoch advance")
+          (vec "lastApplyError not recorded"
+               "        if ((a & 1L) != 0L) lastApplyError = (RuntimeException) failure;\n" ""
+               "Pass-2 failure recorded")
+          (vec "recovery patch reject not mapped" "            if (mode == 1 && e instanceof"
+               "            if (mode == 2 && e instanceof" "Pass-2 failure rethrown")
+          (vec "apply guard abort dropped"
+               (cat "            AlienJniBridge.nativeAbort(handle, token, AmProtocol.AM_ABORT_VALIDATION);\n"
+                    "        } else {\n")
+               "        } else {\n" "apply guard reject")
+          (vec "code epoch not adopted" "        if ((a & 32L) != 0L) activeCodeEpoch = codeEpoch;\n" ""
+               "commit adopts its code epoch")
+          (vec "first mount dropped" "        if ((a & 64L) != 0L) deepLinkQueue.markFirstMountCommitted(codeEpoch);\n"
+               "" "first mounted commit")
+          (vec "publish dropped" "        if ((a & 256L) != 0L) publishCommit(gen, validated);\n" "" "commit published")
+          (vec "rethrow dropped" "        if ((a & 8L) != 0L) throw (RuntimeException) failure;\n" ""
+               "Pass-2 failure, recovery fails")
+          (vec "recovery run as a turn" "LEAF_COMMIT, mode | " "LEAF_COMMIT, 0 | " "recovery keeps the code epoch")
+          (vec "Pass-2 failure not discarded" "                discardFailedApply(token, e);\n" ""
+               "Pass-2 failure discarded")
+          (vec "commit outside the abort try/catch"
+               (cat "                rc = AlienJniBridge.nativeFinishApplyAndCommit(handle, token);\n"
+                    (pass2-catch-java))
+               (cat (pass2-catch-java) "            if (applyFinishedInCommit)\n"
+                    "                rc = AlienJniBridge.nativeFinishApplyAndCommit(handle, token);\n")
+               "throwing commit recovers")
+          (vec "apply guard release dropped"
+               "                if (!applyFinishedInCommit) AlienJniBridge.nativeSetApplyInProgress(handle, false);\n"
+               "" "throwing apply releases the apply guard")
+          (vec "effects delivered before publish"
+               (cat "        if ((a & 256L) != 0L) publishCommit(gen, validated);\n"
+                    "        return ((a & 512L) != 0L) ? deliverEffectsIfPending() : (int) v;\n")
+               (cat "        int fx = ((a & 512L) != 0L) ? deliverEffectsIfPending() : (int) v;\n"
+                    "        if ((a & 256L) != 0L) publishCommit(gen, validated);\n"
+                    "        return fx;\n")
+               "publish before effects")
+          (vec "stale-leaf create probe dropped" (create-probe-java) "" "stale leaf rejected at create")
+          (vec "stale-leaf commit check dropped"
+               (cat "        if ((a & 1024L) == 0L) throw new IllegalStateException(\"Stale am_android_leaf_s: no"
+                    " LEAF_COMMIT (op 26)\");\n")
+               "" "stale leaf commit")))
+
+  ;; Host Java mutant gate over CommitProbe (run after check-commit-probe built wd/jvm-commit); returns 0 ok, -1
+  ;; failure.
+  (def check-commit-mutants ((javac str) (java str) (srcs (list str)) (probe str) (wd str)) -> i64
+                            (!io !fs !fs-ro !exec)
+    (let ((pc (vec "CommitProbe" "jvm-commit")))
+      (if (= (host-mutant-runs javac java srcs probe wd pc (commit-host-mutants) 0) 0) 0 -1)))
+
+  ;; The generated wrapper's nativeLeafScalar renamed so the CommitProbe fake runtime can interpose on op 26.
+  (def- commit-ren () -> str
+    "-DJava_com_alien_touch_AlienJniBridge_nativeLeafScalar=commit_real_leaf_scalar")
+
+  ;; The AlienTouchHost constructor's stale-leaf probe, shared by the stale-leaf host mutants' needles.
+  (def- create-probe-java () -> str
+    (cat
+      "        /* Fail closed before am_app_create on a stale prebuilt leaf: its op 26 returns 0, never valid bit 1024."
+      " */\n"
+      "        if (((AlienJniBridge.leaf(AlienJniBridge.LEAF_COMMIT, 0L, 0L) >> 32) & 1024L) == 0L) {\n"
+      "            throw new IllegalStateException(\"Stale am_android_leaf_s: no LEAF_COMMIT (op 26)\");\n"
+      "        }\n"))
+
+  ;; The AlienTouchHost constructor from the stale-leaf probe through am_app_create (its handle check).
+  (def- create-java () -> str
+    (cat
+      "        this.instanceGen = NEXT_INSTANCE_GEN.getAndIncrement();\n"
+      "        this.deepLinkQueue = new AlienDeepLinkQueue(this.instanceGen, null);\n"
+      "        this.ownerThread = Thread.currentThread();\n"
+      "        this.backend = backend;\n"
+      "        this.reconciler = new AlienViewReconciler(profile);\n"
+      "        this.handle = (profile == AmProtocol.PROFILE_LEGACY_V1)\n"
+      "            ? AlienJniBridge.nativeCreateWithTier(hostPolicyMask, slabTier)\n"
+      "            : AlienJniBridge.nativeCreateWithTierProfile(hostPolicyMask, slabTier, profile);\n"
+      "        if (this.handle == 0L) throw new IllegalStateException(\"am_app_create failed (handle == 0)\");\n"))
+
+  ;; com.alien.touch.StaleProbe Java source: the real AlienTouchHost over a REAL stale leaf object (op 26 answers 0,
+  ;; other ops still work) and the CommitProbe fake runtime must fail closed before am_app_create, any step or commit.
+  (def stale-probe-java () -> str
+    (cat
+      "package com.alien.touch;\n"
+      "\n"
+      "import java.lang.reflect.Array;\n"
+      "import java.lang.reflect.Proxy;\n"
+      "\n"
+      "/** AlienTouchHost over a stale prebuilt leaf object (no op 26 dispatch) and the CommitProbe fake runtime\n"
+      " *  (nativeTapeCount(k): 5 steps, 9 commits, 13 creates): no host, no transaction. */\n"
+      "public final class StaleProbe {\n"
+      "    static void check(boolean ok, String what) {\n"
+      "        if (ok) return;\n"
+      "        System.out.println(\"[FAIL] StaleProbe \" + what);\n"
+      "        System.exit(1);\n"
+      "    }\n"
+      "\n"
+      "    public static void main(String[] args) {\n"
+      "        AlienJniBridge.ensureLoaded();\n"
+      "        check(AlienJniBridge.leaf(AlienJniBridge.LEAF_COMMIT, 0L, 0L) == 0L\n"
+      "            && AlienJniBridge.leaf(AlienJniBridge.LEAF_EPOCH, 3L, 1L, 0L, 4L, 0L, 0L, 0L) == 1L,\n"
+      "            \"leaf object is not a stale op 26 leaf\");\n"
+      "        AlienViewBackend b = (AlienViewBackend) Proxy.newProxyInstance(StaleProbe.class.getClassLoader(),\n"
+      "            new Class<?>[] {AlienViewBackend.class}, (p, m, a) -> {\n"
+      "                Class<?> t = m.getReturnType();\n"
+      "                return (t.isPrimitive() && t != void.class) ? Array.get(Array.newInstance(t, 1), 0) : null;\n"
+      "            });\n"
+      "        AlienTouchHost host = null;\n"
+      "        Throwable caught = null;\n"
+      "        try {\n"
+      "            host = new AlienTouchHost(0, b);\n"
+      "            host.runTurn(new byte[20]);\n"
+      "        } catch (IllegalStateException e) {\n"
+      "            caught = e;\n"
+      "        }\n"
+      "        check(host == null && caught != null\n"
+      "            && \"Stale am_android_leaf_s: no LEAF_COMMIT (op 26)\".equals(caught.getMessage()),\n"
+      "            \"stale leaf rejected at create\");\n"
+      "        check(AlienJniBridge.nativeTapeCount(13L) == 0 && AlienJniBridge.nativeTapeCount(5L) == 0\n"
+      "            && AlienJniBridge.nativeTapeCount(9L) == 0, \"stale leaf reached am_app_create\");\n"
+      "        System.out.println(\"[OK] StaleProbe (stale prebuilt leaf rejected before am_app_create)\");\n"
+      "    }\n"
+      "}\n"))
+
+  ;; Host Java mutants of the stale-leaf create probe over StaleProbe [label needle replacement diag].
+  (def- stale-host-mutants () -> (list (vec str))
+    (list (vec "stale-leaf create probe dropped" (create-probe-java) "" "stale leaf rejected at create")
+          (vec "stale-leaf probe after am_app_create" (cat (create-probe-java) (create-java))
+               (cat (create-java) (create-probe-java)) "stale leaf reached am_app_create")))
+
+  ;; Build am_android_leaf_s.aln minus its op 26 dispatch (op 26 falls through to 0, exactly like any prebuilt leaf
+  ;; object older than op 26) for host target tl[4], link it with the generated wrappers jc and the CommitProbe fake
+  ;; runtime into wd/jvm-stale and run StaleProbe (compiled into cls), then its host mutants over the Java sources srcs
+  ;; and pdir/StaleProbe.java; tl = [cc jh java javac target]. Returns 0 ok, -1 failure.
+  (def check-stale-leaf ((tl (vec str)) (root str) (jc str) (wd str) (cls str) (srcs (list str)) (pdir str)) -> i64
+                        (!io !fs !fs-ro !exec)
+    (let* ((lsrc (read-file (sh/path-join root "ext/touch/android/am_android_leaf_s.aln")))
+           (op26 "  (if (= op 26) (return (call-leaf am_and_s_commit a b c d e)))\n")
+           (i (string-find lsrc op26 0))
+           (once (and (>= i 0) (< (string-find lsrc op26 (+ i 1)) 0)))
+           (sa (sh/path-join wd "stale_leaf.aln"))
+           (so (sh/path-join wd "stale_leaf.o"))
+           (fc (sh/path-join wd "stale_fake.c"))
+           (dir (sh/path-join wd "jvm-stale"))
+           (_ (write-file sa (if once (cat (sub lsrc 0 i) (sub lsrc (+ i (len op26)) (len lsrc))) lsrc)))
+           (_f (write-file fc (cat (commit-fake-c) (commit-fake-c-2))))
+           (c (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" (at tl 4) "-O2"
+                                 "--file" sa "--out-obj" so) ""))
+           (b (if (= (at c 0) 0) (build-leaf-so (at tl 0) (at tl 1) root jc so dir (list "-O2" (commit-ren) fc)) c))
+           (r (if (= (at b 0) 0)
+                (sh/exec-cmd (list (at tl 2) "-Xcheck:jni" (cat "-Djava.library.path=" dir) "-cp" cls
+                                   "com.alien.touch.StaleProbe") "")
+                b))
+           (out (cat (at r 1) (at r 2))))
+      (cond
+        ((not (and once (= (at r 0) 0) (s/contains out "[OK] StaleProbe") (jni-clean (s/split-lines out))))
+         (progn (print-err (cat "[FAIL] test_android_leaf_s StaleProbe (op 26 dispatch found once: " (str once) "):\n"
+                                out))
+                -1))
+        (t (progn
+             (print (cat "[OK] test_android_leaf_s (fresh JVM -Xcheck:jni StaleProbe: a real stale leaf object whose"
+                         " op 26 returns 0 makes AlienTouchHost fail closed before am_app_create, any step or commit)"))
+             (if (= (host-mutant-runs (at tl 3) (at tl 2) srcs (sh/path-join pdir "StaleProbe.java") wd
+                                      (vec "StaleProbe" "jvm-stale")
+                                      (stale-host-mutants) 0)
+                    0)
+               0
+               -1))))))
+)

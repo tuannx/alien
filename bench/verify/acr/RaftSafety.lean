@@ -55,11 +55,8 @@ def IsMajority {n : Nat} (members : Fin n → Bool) : Prop :=
 theorem twiceMajorities (n left right : Nat)
     (leftStrict : n < left + left)
     (rightStrict : n < right + right) : n < left + right := by
-  cases Nat.le_total left right with
-  | inl leftLeRight =>
-    exact Nat.lt_of_lt_of_le leftStrict (Nat.add_le_add_left leftLeRight left)
-  | inr rightLeLeft =>
-    exact Nat.lt_of_lt_of_le rightStrict (Nat.add_le_add_right rightLeLeft right)
+  exact (Nat.le_total left right).elim (fun h => Nat.lt_of_lt_of_le leftStrict (Nat.add_le_add_left h _))
+    (fun h => Nat.lt_of_lt_of_le rightStrict (Nat.add_le_add_right h _))
 
 /-- Constructive finite pigeonhole lemma: two Boolean subsets of a list either share a
 witness element or their filtered sizes sum to at most the list length. -/
@@ -69,52 +66,21 @@ theorem overlapOrBound {α : Type} (left right : α → Bool) (nodes : List α) 
   induction nodes with
   | nil => exact Or.inr (by simp)
   | cons node tail ih =>
-    cases inLeft : left node with
-    | false =>
-      cases inRight : right node with
-      | false =>
-        cases ih with
-        | inl found =>
-          obtain ⟨w, mem, wl, wr⟩ := found
-          exact Or.inl ⟨w, by simp [mem], wl, wr⟩
-        | inr bound =>
-          exact Or.inr (by simpa [inLeft, inRight] using Nat.le.step bound)
-      | true =>
-        cases ih with
-        | inl found =>
-          obtain ⟨w, mem, wl, wr⟩ := found
-          exact Or.inl ⟨w, by simp [mem], wl, wr⟩
-        | inr bound =>
-          exact Or.inr (by
-            simpa [inLeft, inRight, Nat.add_assoc] using Nat.add_le_add_right bound 1)
-    | true =>
-      cases inRight : right node with
-      | false =>
-        cases ih with
-        | inl found =>
-          obtain ⟨w, mem, wl, wr⟩ := found
-          exact Or.inl ⟨w, by simp [mem], wl, wr⟩
-        | inr bound =>
-          have shifted := Nat.add_le_add_right bound 1
-          exact Or.inr (by
-            simpa [inLeft, inRight, Nat.add_assoc, Nat.add_comm, Nat.add_left_comm] using shifted)
-      | true =>
-        exact Or.inl ⟨node, by simp, inLeft, inRight⟩
+    cases inLeft : left node <;> cases inRight : right node
+    all_goals first
+      | exact Or.inl (.intro node (.intro (by simp) (.intro inLeft inRight)))
+      | exact ih.imp (fun h => h.imp fun _ hw => .intro (by simp [hw.1]) hw.2)
+          (fun h => by simp [inLeft, inRight]; omega)
 
 /-- Any two strict majorities of the same finite cluster intersect at some node. -/
 theorem quorum_intersection {n : Nat} {left right : Fin n → Bool}
     (hl : IsMajority left) (hr : IsMajority right) :
     ∃ node : Fin n, left node = true ∧ right node = true := by
-  cases overlapOrBound left right (List.finRange n) with
-  | inl found =>
-    obtain ⟨node, _, inLeft, inRight⟩ := found
-    exact ⟨node, inLeft, inRight⟩
-  | inr bound =>
-    have tooMany : n < quorumSize left + quorumSize right :=
-      twiceMajorities n (quorumSize left) (quorumSize right) hl hr
-    have within : quorumSize left + quorumSize right ≤ n := by
-      simpa [quorumSize] using bound
-    exact False.elim ((Nat.not_lt_of_ge within) tooMany)
+  rcases overlapOrBound left right (List.finRange n) with h | h
+  . exact h.imp fun _ hw => hw.2
+  . have := twiceMajorities n _ _ hl hr
+    simp only [quorumSize, List.length_finRange] at h this
+    omega
 
 /-! ## Logs -/
 
@@ -277,8 +243,7 @@ theorem upd_ne [DecidableEq α] (f : α → β) {a x : α} (b : β) (h : x ≠ a
   simp [upd, h]
 
 theorem getElem?_lt {l : List α} {i : Nat} {a : α} (h : l[i]? = some a) : i < l.length := by
-  rcases List.getElem?_eq_some_iff.mp h with ⟨hi, _⟩
-  exact hi
+  exact (List.getElem?_eq_some_iff.mp h).1
 
 theorem eq_of_take {l₁ l₂ : List α} {m i : Nat} (h : l₁.take m = l₂.take m) (hi : i < m) :
     l₁[i]? = l₂[i]? := by
@@ -292,27 +257,55 @@ theorem prefix_getElem? {l₁ l₂ : List α} {i : Nat} {a : α} (h : l₁ <+: l
 
 theorem take_getElem? {l : List α} {m i : Nat} {a : α} (h : (l.take m)[i]? = some a) :
     i < m ∧ l[i]? = some a := by
-  have hi := getElem?_lt h
-  rw [List.length_take] at hi
-  have him : i < m := Nat.lt_of_lt_of_le hi (Nat.min_le_left _ _)
-  exact ⟨him, by rw [← List.getElem?_take_of_lt him]; exact h⟩
+  have him : i < m := (Nat.lt_min.mp (by rw [<- List.length_take]; exact getElem?_lt h)).1
+  exact .intro him (by rwa [<- List.getElem?_take_of_lt him])
 
 theorem append_one_getElem? {l : List α} {x y : α} {j : Nat} (h : (l ++ [x])[j]? = some y) :
     (j < l.length ∧ l[j]? = some y) ∨ (j = l.length ∧ y = x) := by
   by_cases hj : j < l.length
-  · exact Or.inl ⟨hj, by rw [List.getElem?_append_left hj] at h; exact h⟩
-  · rw [List.getElem?_append_right (Nat.le_of_not_lt hj)] at h
-    cases hk : j - l.length with
-    | zero =>
-      rw [hk] at h
-      simp at h
-      exact Or.inr ⟨by omega, h.symm⟩
-    | succ k =>
-      rw [hk] at h
-      simp at h
+  . exact Or.inl (.intro hj (by rwa [List.getElem?_append_left hj] at h))
+  . have hk := getElem?_lt h
+    simp only [List.length_append, List.length_singleton] at hk
+    rw [List.getElem?_append_right (by omega), show j - l.length = 0 by omega] at h
+    exact Or.inr (.intro (by omega) (Option.some.inj h).symm)
 
 theorem getElem?_some_of_lt {l : List α} {i : Nat} (h : i < l.length) : ∃ a, l[i]? = some a :=
   ⟨l[i], List.getElem?_eq_getElem h⟩
+
+private theorem upd_cases {A B : Type} [DecidableEq A] {P : B -> Prop} {f : A -> B} {a : A} {b : B} (x : A)
+    (hb : x = a -> P b) (hf : Not (x = a) -> P (f x)) : P (upd f a b x) := by
+  by_cases h : x = a
+  . rw [h, upd_same]; exact hb h
+  . rw [upd_ne _ _ h]; exact hf h
+
+private theorem upd_append_get {A B : Type} [DecidableEq B] {f : B -> List A} {a b : B} {x y : A} {j : Nat}
+    (h : (upd f a (f a ++ [x]) b)[j]? = some y) :
+    (f b)[j]? = some y \/ (b = a /\ j = (f a).length /\ y = x) := by
+  by_cases hb : b = a
+  . subst hb; rw [upd_same] at h
+    exact (append_one_getElem? h).imp (fun h => h.2) (fun h => .intro rfl h)
+  . rw [upd_ne _ _ hb] at h; exact Or.inl h
+
+private theorem upd_append_keep {A B : Type} [DecidableEq B] {f : B -> List A} {a b : B} {x y : A} {j : Nat}
+    (h : (f b)[j]? = some y) : (upd f a (f a ++ [x]) b)[j]? = some y := by
+  by_cases hb : b = a
+  . subst hb; rw [upd_same, List.getElem?_append_left (getElem?_lt h)]; exact h
+  . rw [upd_ne _ _ hb]; exact h
+
+private theorem upd_append_take {A B : Type} [DecidableEq B] {f : B -> List A} {a b : B} {x : A} {j : Nat}
+    (hj : j + 1 <= (f b).length) : (upd f a (f a ++ [x]) b).take (j + 1) = (f b).take (j + 1) := by
+  by_cases hb : b = a
+  . subst hb; rw [upd_same]; exact List.take_append_of_le_length hj
+  . rw [upd_ne _ _ hb]
+
+private theorem take_append_congr {A B G : Type} [DecidableEq B] [DecidableEq G] {f : B -> List A}
+    {g : G -> List A} {a b : B} {a' b' : G} {x x' y : A} {j : Nat} (h : (f b)[j]? = some y)
+    (ht : (f b).take (j + 1) = (g b').take (j + 1)) :
+    (upd f a (f a ++ [x]) b).take (j + 1) = (upd g a' (g a' ++ [x']) b').take (j + 1) := by
+  have hl := congrArg List.length ht
+  simp only [List.length_take] at hl
+  have := getElem?_lt h
+  rw [upd_append_take (by omega), upd_append_take (by omega), ht]
 
 end Basic
 
@@ -320,9 +313,7 @@ section LogLemmas
 variable {C : Type}
 
 theorem merge_cases {L f r : Log C} {m : Nat} (h : Merge L f m r) : r = f ∨ r = L.take m := by
-  rcases h with ⟨_, h⟩ | ⟨_, h⟩
-  · exact Or.inl h
-  · exact Or.inr h
+  exact h.imp (fun h => h.2) (fun h => h.2)
 
 /-- Every entry of a merged log comes from the follower log or the shipped leader prefix,
 together with the corresponding prefix. -/
@@ -332,26 +323,20 @@ theorem merge_entry {L f r : Log C} {m j : Nat} {y : Entry C} (h : Merge L f m r
       (L[j]? = some y ∧ j < m ∧ r.take (j + 1) = L.take (j + 1)) := by
   rcases merge_cases h with rfl | rfl
   · exact Or.inl ⟨hy, rfl⟩
-  · obtain ⟨hjm, hLy⟩ := take_getElem? hy
-    refine Or.inr ⟨hLy, hjm, ?_⟩
-    rw [List.take_take, Nat.min_eq_left (by omega)]
+  . have hh := take_getElem? hy
+    exact Or.inr (.intro hh.2 (.intro hh.1 (by rw [List.take_take, Nat.min_eq_left (by omega)])))
 
 theorem merge_sorted {L f r : Log C} {m : Nat} (h : Merge L f m r) (hL : Sorted L)
     (hf : Sorted f) : Sorted r := by
   rcases merge_cases h with rfl | rfl
-  · exact hf
-  · unfold Sorted
-    intro i j x y hij hx hy
-    exact hL i j x y hij (take_getElem? hx).2 (take_getElem? hy).2
+  . exact hf
+  . exact fun i j x y hij hx hy => hL i j x y hij (take_getElem? hx).2 (take_getElem? hy).2
 
 theorem merge_termLe {L f r : Log C} {m T : Nat} (h : Merge L f m r)
     (hL : ∀ (j : Nat) (y : Entry C), L[j]? = some y → y.term ≤ T)
     (hf : ∀ (j : Nat) (y : Entry C), f[j]? = some y → y.term ≤ T) :
     ∀ (j : Nat) (y : Entry C), r[j]? = some y → y.term ≤ T := by
-  intro j y hy
-  rcases merge_entry h hy with ⟨h1, _⟩ | ⟨h1, _, _⟩
-  · exact hf j y h1
-  · exact hL j y h1
+  exact fun j y hy => (merge_entry h hy).elim (fun h1 => hf j y h1.1) (fun h1 => hL j y h1.1)
 
 /-- A merge never loses an index shipped in the leader prefix. -/
 theorem merge_gets {L f r : Log C} {m k : Nat} {e : Entry C} (h : Merge L f m r)
@@ -367,27 +352,20 @@ theorem merge_keeps {L f r : Log C} {m k : Nat} {e : Entry C} (h : Merge L f m r
     r[k]? = some e := by
   by_cases hm : k < m
   · exact merge_gets h hm hL
-  · rcases h with ⟨_, rfl⟩ | ⟨hnp, _⟩
-    · exact hf
-    · exfalso
-      apply hnp
-      have hle : m ≤ k + 1 := by omega
-      have h1 : L.take m = f.take m := by
-        rw [← Nat.min_eq_left hle, ← List.take_take, htake, List.take_take]
-      rw [h1]
-      exact List.take_prefix m f
+  . rcases h with h | h
+    . rw [h.2]; exact hf
+    . refine absurd ?_ h.1
+      rw [<- Nat.min_eq_left (show m <= k + 1 by omega), <- List.take_take, htake, List.take_take]
+      exact List.take_prefix _ f
 
 theorem sorted_append {l : Log C} {x : Entry C} (hs : Sorted l)
     (hle : ∀ (j : Nat) (y : Entry C), l[j]? = some y → y.term ≤ x.term) : Sorted (l ++ [x]) := by
-  unfold Sorted
   intro i j a b hij ha hb
-  rcases append_one_getElem? ha with ⟨hi, ha'⟩ | ⟨hi, rfl⟩
-  · rcases append_one_getElem? hb with ⟨_, hb'⟩ | ⟨_, rfl⟩
-    · exact hs i j a b hij ha' hb'
-    · exact hle i a ha'
-  · rcases append_one_getElem? hb with ⟨hj, _⟩ | ⟨_, rfl⟩
-    · omega
-    · exact Nat.le_refl _
+  rcases append_one_getElem? ha with ha | ha <;> rcases append_one_getElem? hb with hb | hb
+  . exact hs i j a b hij ha.2 hb.2
+  . rw [hb.2]; exact hle i a ha.2
+  . omega
+  . rw [ha.2, hb.2]; exact Nat.le_refl _
 
 end LogLemmas
 
@@ -448,9 +426,8 @@ theorem Inv.matching {s : ClusterState n C} (I : Inv s) {u w : Fin n} {k : Nat}
 theorem Inv.leaderHas {s : ClusterState n C} (I : Inv s) {k : Nat} {e : Entry C}
     {Q : Fin n → Bool} (hc : s.committed k e Q) {c : Fin n} (hl : s.role c = .leader)
     (hle : e.term ≤ s.term c) : (s.log c)[k]? = some e := by
-  obtain ⟨hlead, hsync⟩ := I.leaderSync c hl
-  rw [hsync]
-  exact I.lc k e Q hc (s.term c) c hlead hle
+  rw [(I.leaderSync c hl).2]
+  exact I.lc k e Q hc (s.term c) c (I.leaderSync c hl).1 hle
 
 /-- Core of Leader Completeness: a log that is up to date with respect to a log holding a
 committed entry also holds it. -/
@@ -459,41 +436,24 @@ theorem Inv.upToDateHas {s : ClusterState n C} (I : Inv s) {k : Nat} {e : Entry 
     (hv : (s.log v)[k]? = some e) (hu : UpToDate (s.log c) (s.log v)) :
     (s.log c)[k]? = some e := by
   have hkv := getElem?_lt hv
-  obtain ⟨yv, hyv⟩ := getElem?_some_of_lt (l := s.log v) (i := (s.log v).length - 1) (by omega)
-  have hltv : lastTerm (s.log v) = yv.term := by simp [lastTerm, hyv]
-  have hev : e.term ≤ yv.term := I.sortedLog v k _ e yv (by omega) hv hyv
-  rcases hu with hA | ⟨hB, hlen⟩
-  · -- Candidate's last term is higher: its last entry comes from a later leader's log.
-    have hpos : 0 < (s.log c).length := by
-      cases hcl : (s.log c).length with
-      | zero =>
-        have : lastTerm (s.log c) = 0 := by
-          simp [lastTerm, hcl]
-        omega
-      | succ _ => omega
-    obtain ⟨yc, hyc⟩ := getElem?_some_of_lt (l := s.log c) (i := (s.log c).length - 1) (by omega)
-    have hltc : lastTerm (s.log c) = yc.term := by simp [lastTerm, hyc]
-    obtain ⟨⟨x, hx⟩, htake⟩ := I.origin c _ yc hyc
-    have hT : e.term ≤ yc.term := by omega
-    have hhist : (s.hist yc.term)[k]? = some e := I.lc k e Q hc yc.term x hx hT
-    have hlast : (s.hist yc.term)[(s.log c).length - 1]? = some yc := by
-      rw [← eq_of_take htake (Nat.lt_succ_self _)]
-      exact hyc
-    have hk : k < (s.log c).length - 1 := by
-      by_cases hk : k < (s.log c).length - 1
-      · exact hk
-      · have := I.sortedHist yc.term x hx _ k yc e (by omega) hlast hhist
-        omega
-    rw [eq_of_take htake (by omega)]
-    exact hhist
-  · -- Equal last terms: both last entries come from the same leader log.
-    obtain ⟨yc, hyc⟩ := getElem?_some_of_lt (l := s.log c) (i := (s.log c).length - 1) (by omega)
-    have hltc : lastTerm (s.log c) = yc.term := by simp [lastTerm, hyc]
-    have hterm : yc.term = yv.term := by omega
-    have htc := (I.origin c _ yc hyc).2
-    have htv := (I.origin v _ yv hyv).2
-    rw [hterm] at htc
-    rw [eq_of_take htc (by omega), ← eq_of_take htv (by omega)]
+  have hc0 : 0 < (s.log c).length := by
+    rcases hu with h | h
+    . exact Nat.pos_of_ne_zero fun h0 => by simp [lastTerm, List.eq_nil_of_length_eq_zero h0] at h
+    . omega
+  cases getElem?_some_of_lt (l := s.log v) (i := (s.log v).length - 1) (by omega); rename_i yv hyv
+  cases getElem?_some_of_lt (l := s.log c) (i := (s.log c).length - 1) (by omega); rename_i yc hyc
+  have hev : e.term <= yv.term := I.sortedLog v k _ e yv (by omega) hv hyv
+  have htc := I.origin c _ yc hyc
+  simp only [UpToDate, lastTerm, hyv, hyc] at hu
+  rcases hu with hA | hB
+  . -- Candidate's last term is higher: its last entry comes from a later leader's log.
+    cases htc.1; rename_i x hx
+    have hhist := I.lc k e Q hc yc.term x hx (by omega)
+    have hk : k < (s.log c).length - 1 := Nat.lt_of_not_le fun hk => absurd (I.sortedHist yc.term x hx _ k yc e hk
+      (by rw [<- eq_of_take htc.2 (Nat.lt_succ_self _)]; exact hyc) hhist) (by omega)
+    rw [eq_of_take htc.2 (by omega)]; exact hhist
+  . -- Equal last terms: both last entries come from the same leader log.
+    rw [eq_of_take htc.2 (by omega), hB.1, <- eq_of_take (I.origin v _ yv hyv).2 (by omega)]
     exact hv
 
 /-- Committed entries are never lost from a replica that holds them when it accepts
@@ -503,11 +463,8 @@ theorem Inv.keep {s : ClusterState n C} (I : Inv s) {k : Nat} {e : Entry C}
     {r : Log C} (hl : s.isLeader T src) (hterm : s.term dst ≤ T)
     (hd : (s.log dst)[k]? = some e) (hmerge : Merge (s.hist T) (s.log dst) m r) :
     r[k]? = some e := by
-  have hle : e.term ≤ T := Nat.le_trans (I.termLe dst k e hd) hterm
-  have hs := I.lc k e Q hc T src hl hle
-  have htake : (s.hist T).take (k + 1) = (s.log dst).take (k + 1) := by
-    rw [(I.originHist T src hl k e hs).2, (I.origin dst k e hd).2]
-  exact merge_keeps hmerge hs hd htake
+  have hs := I.lc k e Q hc T src hl (Nat.le_trans (I.termLe dst k e hd) hterm)
+  exact merge_keeps hmerge hs hd (by rw [(I.originHist T src hl k e hs).2, (I.origin dst k e hd).2])
 
 end Invariant
 
@@ -521,21 +478,65 @@ theorem updVote_keep {votes : Fin n → Nat → Option (Fin n)} {v : Fin n} {t :
     (hnone : votes v t = none) {x : Fin n} {T : Nat} {y : Fin n} (h : votes x T = some y) :
     updVote votes v t c x T = some y := by
   unfold updVote
-  by_cases hx : x = v ∧ T = t
-  · obtain ⟨rfl, rfl⟩ := hx
-    rw [hnone] at h
-    cases h
-  · simp [hx, h]
+  split
+  . rename_i hx; rw [hx.1, hx.2, hnone] at h; cases h
+  . exact h
 
 theorem updVote_cases {votes : Fin n → Nat → Option (Fin n)} {v : Fin n} {t : Nat} {c : Fin n}
     {x : Fin n} {T : Nat} {y : Fin n} (h : updVote votes v t c x T = some y) :
     (x = v ∧ T = t ∧ y = c) ∨ (¬ (x = v ∧ T = t) ∧ votes x T = some y) := by
   unfold updVote at h
-  by_cases hx : x = v ∧ T = t
-  · simp [hx] at h
-    exact Or.inl ⟨hx.1, hx.2, h.symm⟩
-  · simp [hx] at h
-    exact Or.inr ⟨hx, h⟩
+  split at h
+  . rename_i hx; exact Or.inl (.intro hx.1 (.intro hx.2 (Option.some.inj h).symm))
+  . rename_i hx; exact Or.inr (.intro hx h)
+
+private theorem le_upd_of_le {f : Fin n -> Nat} {a : Fin n} {b : Nat} (h : f a <= b) (x : Fin n) :
+    f x <= upd f a b x :=
+  upd_cases (P := fun v => f x <= v) x (fun hx => by rw [hx]; exact h) fun _ => Nat.le_refl _
+
+private theorem upd_role {f : Fin n -> Role} {d x : Fin n} {r0 r : Role} (h : upd f d r0 x = r)
+    (hr : Not (r0 = r)) : Not (x = d) /\ f x = r := by
+  by_cases hx : x = d
+  . rw [hx, upd_same] at h; exact absurd h hr
+  . rw [upd_ne _ _ hx] at h; exact .intro hx h
+
+private theorem updVote_bounds {votes : Fin n -> Nat -> Option (Fin n)} {term term' : Fin n -> Nat}
+    {v c : Fin n} {t : Nat} (hge : forall x, term x <= term' x) (hv : t <= term' v) (hc : t <= term' c)
+    (hb : forall x T y, votes x T = some y -> T <= term x)
+    (ht : forall x T y, votes x T = some y -> T <= term y) :
+    (forall x T y, updVote votes v t c x T = some y -> T <= term' x) /\
+      (forall x T y, updVote votes v t c x T = some y -> T <= term' y) := by
+  refine .intro (fun x T y h => ?_) (fun x T y h => ?_) <;> rcases updVote_cases h with h | h
+  . rw [h.1, h.2.1]; exact hv
+  . exact Nat.le_trans (hb x T y h.2) (hge x)
+  . rw [h.2.1, h.2.2]; exact hc
+  . exact Nat.le_trans (ht x T y h.2) (hge y)
+
+private theorem snapSafe_of {s : ClusterState n C} (I : Inv s) {log' : Fin n -> Log C}
+    {comm' : Nat -> Entry C -> (Fin n -> Bool) -> Prop} (hc : forall k e Q, s.committed k e Q -> comm' k e Q)
+    (hl : forall v k e Q, s.committed k e Q -> (s.log v)[k]? = some e -> (log' v)[k]? = some e) (v : Fin n) :
+    s.snap v = 0 \/ exists k e Q, comm' k e Q /\ (log' v)[k]? = some e /\ s.snap v <= k + 1 :=
+  (I.snapSafe v).imp id fun h => h.imp fun _ h => h.imp fun _ h => h.imp fun _ h =>
+    .intro (hc _ _ _ h.1) (.intro (hl v _ _ _ h.1 h.2.1) h.2.2)
+
+private theorem snapSafe_upd_max {s : ClusterState n C} {log' : Fin n -> Log C} {v : Fin n} {i k : Nat}
+    {e : Entry C} {Q : Fin n -> Bool} (hc : s.committed k e Q) (hk : (log' v)[k]? = some e) (hi : i <= k + 1)
+    (hs : forall w, s.snap w = 0 \/
+      exists k e Q, s.committed k e Q /\ (log' w)[k]? = some e /\ s.snap w <= k + 1) (w : Fin n) :
+    upd s.snap v (max (s.snap v) i) w = 0 \/ exists k e Q, s.committed k e Q /\ (log' w)[k]? = some e /\
+      upd s.snap v (max (s.snap v) i) w <= k + 1 := by
+  by_cases hwv : w = v
+  . subst hwv; rw [upd_same]
+    rcases Nat.le_total (s.snap w) i with h | h
+    . rw [Nat.max_eq_right h]; exact .inr (.intro k (.intro e (.intro Q (.intro hc (.intro hk hi)))))
+    . rw [Nat.max_eq_left h]; exact hs w
+  . rw [upd_ne _ _ hwv]; exact hs w
+
+private theorem keep_upd {s : ClusterState n C} (I : Inv s) {T : Nat} {src dst : Fin n} {m : Nat}
+    {r : Log C} (hl : s.isLeader T src) (hterm : s.term dst <= T)
+    (hmerge : Merge (s.hist T) (s.log dst) m r) (v : Fin n) (k : Nat) (e : Entry C) (Q : Fin n -> Bool)
+    (hc : s.committed k e Q) (hk : (s.log v)[k]? = some e) : (upd s.log dst r v)[k]? = some e :=
+  upd_cases (P := fun L => L[k]? = some e) v (fun h => by subst h; exact I.keep hc hl hterm hk hmerge) fun _ => hk
 
 theorem inv_startElection {s : ClusterState n C} (I : Inv s) (c : Fin n) (t : Nat)
     (hgt : s.term c < t) :
@@ -544,74 +545,37 @@ theorem inv_startElection {s : ClusterState n C} (I : Inv s) (c : Fin n) (t : Na
       role := upd s.role c .candidate
       votes := updVote s.votes c t c } := by
   have hnone : s.votes c t = none := by
-    cases h : s.votes c t with
-    | none => rfl
-    | some y => have := I.votesBound c t y h; omega
-  have termGe : ∀ x, s.term x ≤ upd s.term c t x := by
-    intro x
-    by_cases hx : x = c
-    · subst hx; simp; omega
-    · rw [upd_ne _ _ hx]; exact Nat.le_refl _
-  have notLeaderT : ¬ s.isLeader t c := by
-    intro h
-    have := I.votesBound c t c (I.leaderSelfVote t c h)
-    omega
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-  all_goals try dsimp only
-  · intro v T y h
-    rcases updVote_cases h with ⟨rfl, rfl, rfl⟩ | ⟨_, h⟩
-    · simp
-    · exact Nat.le_trans (I.votesBound v T y h) (termGe v)
-  · intro v T y h
-    rcases updVote_cases h with ⟨rfl, rfl, rfl⟩ | ⟨_, h⟩
-    · simp
-    · exact Nat.le_trans (I.votesTarget v T y h) (termGe y)
-  · intro x hx
+    cases h : s.votes c t <;> first | rfl | (have := I.votesBound c t _ h; omega)
+  have termGe := le_upd_of_le (f := s.term) (Nat.le_of_lt hgt)
+  have hv := updVote_bounds (v := c) (c := c) (t := t) termGe (by simp) (by simp) I.votesBound I.votesTarget
+  refine { I with
+    votesBound := hv.1, votesTarget := hv.2, candVote := ?_, leaderRole := ?_, leaderSync := ?_,
+    leaderSelfVote := fun T x h => updVote_keep hnone (I.leaderSelfVote T x h),
+    leaderQuorum := fun T x h => (I.leaderQuorum T x h).imp fun _ h =>
+      .intro h.1 fun v hv => updVote_keep hnone (h.2 v hv),
+    termLe := fun u j y h => Nat.le_trans (I.termLe u j y h) (termGe u), voteImp := ?_ }
+  all_goals dsimp only
+  . intro x hx
     by_cases hxc : x = c
-    · subst hxc; simp [updVote]
-    · simp only [upd_ne _ _ hxc] at hx ⊢
-      exact updVote_keep hnone (I.candVote x hx)
-  · intro T x h
-    exact updVote_keep hnone (I.leaderSelfVote T x h)
-  · intro T x h
-    obtain ⟨Q, hQ, hv⟩ := I.leaderQuorum T x h
-    exact ⟨Q, hQ, fun v hv' => updVote_keep hnone (hv v hv')⟩
-  · intro x h
+    . subst hxc; simp [updVote]
+    . rw [upd_ne _ _ hxc] at hx |-; exact updVote_keep hnone (I.candVote x hx)
+  . intro x h
     by_cases hxc : x = c
-    · subst hxc
-      simp at h
-      exact absurd h notLeaderT
-    · simp only [upd_ne _ _ hxc] at h ⊢
-      exact I.leaderRole x h
-  · intro x h
+    . subst hxc; rw [upd_same] at h; have := I.votesBound x t x (I.leaderSelfVote t x h); omega
+    . rw [upd_ne _ _ hxc] at h |-; exact I.leaderRole x h
+  . intro x h
+    have hx := upd_role h (by decide)
+    rw [upd_ne _ _ hx.1]; exact I.leaderSync x hx.2
+  . intro k e Q v x hc hQv hvote hcand hlt
     by_cases hxc : x = c
-    · subst hxc; simp at h
-    · simp only [upd_ne _ _ hxc] at h ⊢
-      exact I.leaderSync x h
-  · intro u j y h
-    exact Nat.le_trans (I.termLe u j y h) (termGe u)
-  · exact I.sortedLog
-  · exact I.sortedHist
-  · exact I.origin
-  · exact I.lc
-  · exact I.commitLeader
-  · exact I.cqh
-  · intro k e Q v x hc hQv hvote hcand hlt
-    by_cases hxc : x = c
-    · subst hxc
-      simp at hvote hcand hlt
-      rcases updVote_cases hvote with ⟨rfl, _, _⟩ | ⟨hne, h⟩
-      · exact (I.cqh k e Q hc).2 v hQv
-      · exfalso
-        have := I.votesTarget v t x h
-        omega
-    · simp only [upd_ne _ _ hxc] at hvote hcand hlt ⊢
-      rcases updVote_cases hvote with ⟨_, _, rfl⟩ | ⟨_, h⟩
-      · exact absurd rfl hxc
-      · exact I.voteImp k e Q v x hc hQv h hcand hlt
-  · exact I.snapSafe
-  · exact I.histTermLe
-  · exact I.originHist
+    . subst hxc; rw [upd_same] at hvote hlt
+      rcases updVote_cases hvote with h | h
+      . rw [<- h.1]; exact (I.cqh k e Q hc).2 v hQv
+      . have := I.votesTarget v t x h.2; exfalso; omega
+    . rw [upd_ne _ _ hxc] at hvote hcand hlt
+      rcases updVote_cases hvote with h | h
+      . exact absurd h.2.2 hxc
+      . exact I.voteImp k e Q v x hc hQv h.2 hcand hlt
 
 theorem inv_vote {s : ClusterState n C} (I : Inv s) (v c : Fin n) (t : Nat)
     (hle : s.term v ≤ t) (hnone : s.votes v t = none) (hct : s.term c = t)
@@ -620,71 +584,34 @@ theorem inv_vote {s : ClusterState n C} (I : Inv s) (v c : Fin n) (t : Nat)
       term := upd s.term v t
       role := upd s.role v .follower
       votes := updVote s.votes v t c } := by
-  have termGe : ∀ x, s.term x ≤ upd s.term v t x := by
-    intro x
-    by_cases hx : x = v
-    · subst hx; simp; omega
-    · rw [upd_ne _ _ hx]; exact Nat.le_refl _
-  have hvc : v ≠ c := by
-    intro h
-    subst h
-    have := I.candVote v hcand
-    rw [hct, hnone] at this
-    cases this
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-  all_goals try dsimp only
-  · intro x T y h
-    rcases updVote_cases h with ⟨rfl, rfl, rfl⟩ | ⟨_, h⟩
-    · simp
-    · exact Nat.le_trans (I.votesBound x T y h) (termGe x)
-  · intro x T y h
-    rcases updVote_cases h with ⟨rfl, rfl, rfl⟩ | ⟨_, h⟩
-    · rw [upd_ne _ _ (Ne.symm hvc)]; omega
-    · exact Nat.le_trans (I.votesTarget x T y h) (termGe y)
-  · intro x hx
+  have termGe := le_upd_of_le (f := s.term) hle
+  have hvc : Not (v = c) := fun h => by
+    subst h; have := I.candVote v hcand; rw [hct, hnone] at this; cases this
+  have hv := updVote_bounds (v := v) (c := c) (t := t) termGe (by simp) (by rw [upd_ne _ _ (Ne.symm hvc)]; omega)
+    I.votesBound I.votesTarget
+  refine { I with
+    votesBound := hv.1, votesTarget := hv.2, candVote := ?_, leaderRole := ?_, leaderSync := ?_,
+    leaderSelfVote := fun T x h => updVote_keep hnone (I.leaderSelfVote T x h),
+    leaderQuorum := fun T x h => (I.leaderQuorum T x h).imp fun _ h =>
+      .intro h.1 fun w hw => updVote_keep hnone (h.2 w hw),
+    termLe := fun u j y h => Nat.le_trans (I.termLe u j y h) (termGe u), voteImp := ?_ }
+  all_goals dsimp only
+  . intro x hx
+    have hx := upd_role hx (by decide)
+    rw [upd_ne _ _ hx.1]; exact updVote_keep hnone (I.candVote x hx.2)
+  . intro x h
     by_cases hxv : x = v
-    · subst hxv; simp at hx
-    · simp only [upd_ne _ _ hxv] at hx ⊢
-      exact updVote_keep hnone (I.candVote x hx)
-  · intro T x h
-    exact updVote_keep hnone (I.leaderSelfVote T x h)
-  · intro T x h
-    obtain ⟨Q, hQ, hv⟩ := I.leaderQuorum T x h
-    exact ⟨Q, hQ, fun w hw => updVote_keep hnone (hv w hw)⟩
-  · intro x h
-    by_cases hxv : x = v
-    · subst hxv
-      simp at h
-      have := I.leaderSelfVote t x h
-      rw [hnone] at this
-      cases this
-    · simp only [upd_ne _ _ hxv] at h ⊢
-      exact I.leaderRole x h
-  · intro x h
-    by_cases hxv : x = v
-    · subst hxv; simp at h
-    · simp only [upd_ne _ _ hxv] at h ⊢
-      exact I.leaderSync x h
-  · intro u j y h
-    exact Nat.le_trans (I.termLe u j y h) (termGe u)
-  · exact I.sortedLog
-  · exact I.sortedHist
-  · exact I.origin
-  · exact I.lc
-  · exact I.commitLeader
-  · exact I.cqh
-  · intro k e Q w x hc hQw hvote hxcand hlt
-    have hxv : x ≠ v := by
-      intro h
-      subst h
-      simp at hxcand
-    simp only [upd_ne _ _ hxv] at hvote hxcand hlt ⊢
-    rcases updVote_cases hvote with ⟨rfl, _, rfl⟩ | ⟨_, h⟩
-    · exact I.upToDateHas hc ((I.cqh k e Q hc).2 w hQw) hutd
-    · exact I.voteImp k e Q w x hc hQw h hxcand hlt
-  · exact I.snapSafe
-  · exact I.histTermLe
-  · exact I.originHist
+    . subst hxv; rw [upd_same] at h; have := I.leaderSelfVote t x h; rw [hnone] at this; cases this
+    . rw [upd_ne _ _ hxv] at h |-; exact I.leaderRole x h
+  . intro x h
+    have hx := upd_role h (by decide)
+    rw [upd_ne _ _ hx.1]; exact I.leaderSync x hx.2
+  . intro k e Q w x hc hQw hvote hxcand hlt
+    have hx := upd_role hxcand (by decide)
+    rw [upd_ne _ _ hx.1] at hvote hlt
+    rcases updVote_cases hvote with h | h
+    . rw [h.2.2]; exact I.upToDateHas hc (by rw [<- h.1]; exact (I.cqh k e Q hc).2 w hQw) hutd
+    . exact I.voteImp k e Q w x hc hQw h.2 hx.2 hlt
 
 theorem inv_becomeLeader {s : ClusterState n C} (I : Inv s) (c : Fin n) (t : Nat)
     (Q : Fin n → Bool) (hQ : IsMajority Q) (hcand : s.role c = .candidate) (hct : s.term c = t)
@@ -694,301 +621,100 @@ theorem inv_becomeLeader {s : ClusterState n C} (I : Inv s) (c : Fin n) (t : Nat
       isLeader := fun T x => s.isLeader T x ∨ (T = t ∧ x = c)
       hist := upd s.hist t (s.log c) } := by
   -- No replica has won term t yet.
-  have noLeader : ∀ x, ¬ s.isLeader t x := by
-    intro x hx
-    obtain ⟨Q', hQ', hv'⟩ := I.leaderQuorum t x hx
-    obtain ⟨w, inQ, inQ'⟩ := quorum_intersection hQ hQ'
-    have h1 := hvotes w inQ
-    rw [hv' w inQ'] at h1
-    have hxc : x = c := Option.some.inj h1
-    subst hxc
-    have := I.leaderRole x (by rw [hct]; exact hx)
-    rw [hcand] at this
-    cases this
-  have histNe : ∀ T, (∃ x, s.isLeader T x) → T ≠ t := by
-    rintro T ⟨x, hx⟩ rfl
-    exact noLeader x hx
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-  all_goals try dsimp only
-  · exact I.votesBound
-  · exact I.votesTarget
-  · intro x hx
+  have noLeader : forall x, Not (s.isLeader t x) := fun x hx => by
+    cases I.leaderQuorum t x hx; rename_i Q' hQ'
+    cases quorum_intersection hQ hQ'.1; rename_i w hw
+    have h1 := hvotes w hw.1; rw [hQ'.2 w hw.2] at h1; cases h1
+    have := I.leaderRole c (by rw [hct]; exact hx); rw [hcand] at this; cases this
+  have histEq : forall T, (exists x, s.isLeader T x) -> upd s.hist t (s.log c) T = s.hist T :=
+    fun T hx => upd_ne _ _ fun h => by subst h; exact hx.elim noLeader
+  have lift : forall {L : Log C} {j : Nat} {y : Entry C}, (exists x, s.isLeader y.term x) /\
+      L.take (j + 1) = (s.hist y.term).take (j + 1) -> (exists x, s.isLeader y.term x \/ (y.term = t /\ x = c)) /\
+      L.take (j + 1) = (upd s.hist t (s.log c) y.term).take (j + 1) :=
+    fun h => .intro (h.1.imp fun _ h => Or.inl h) (by rw [histEq _ h.1]; exact h.2)
+  refine { I with
+    candVote := fun x hx => I.candVote x (upd_role hx (by decide)).2,
+    leaderSelfVote := fun T x h => h.elim (I.leaderSelfVote T x) fun h => by
+      rw [h.1, h.2, <- hct]; exact I.candVote c hcand,
+    leaderQuorum := fun T x h => h.elim (I.leaderQuorum T x) fun h => by
+      rw [h.1, h.2]; exact .intro Q (.intro hQ hvotes),
+    commitLeader := fun k e Q' hc => (I.commitLeader k e Q' hc).imp fun _ h => Or.inl h,
+    voteImp := fun k e Q' v x hc hQv hvote hxcand hlt =>
+      I.voteImp k e Q' v x hc hQv hvote (upd_role hxcand (by decide)).2 hlt,
+    leaderRole := ?_, leaderSync := ?_, sortedHist := ?_, lc := ?_, histTermLe := ?_,
+    origin := fun u j y hy => lift (I.origin u j y hy), originHist := ?_ }
+  all_goals dsimp only
+  . intro x h
     by_cases hxc : x = c
-    · subst hxc; simp at hx
-    · simp only [upd_ne _ _ hxc] at hx
-      exact I.candVote x hx
-  · rintro T x (h | ⟨rfl, rfl⟩)
-    · exact I.leaderSelfVote T x h
-    · have := I.candVote x hcand
-      rw [hct] at this
-      exact this
-  · rintro T x (h | ⟨rfl, rfl⟩)
-    · exact I.leaderQuorum T x h
-    · exact ⟨Q, hQ, hvotes⟩
-  · rintro x (h | ⟨_, rfl⟩)
-    · by_cases hxc : x = c
-      · subst hxc; simp
-      · simp only [upd_ne _ _ hxc]
-        exact I.leaderRole x h
-    · simp
-  · intro x hx
+    . rw [hxc, upd_same]
+    . rw [upd_ne _ _ hxc]; exact I.leaderRole x (h.resolve_right fun h => hxc h.2)
+  . intro x hx
     by_cases hxc : x = c
-    · subst hxc
-      refine ⟨Or.inr ⟨hct, rfl⟩, ?_⟩
-      rw [hct]
-      simp
-    · simp only [upd_ne _ _ hxc] at hx ⊢
-      obtain ⟨hlead, hsync⟩ := I.leaderSync x hx
-      refine ⟨Or.inl hlead, ?_⟩
-      rw [upd_ne _ _ (histNe _ ⟨x, hlead⟩)]
-      exact hsync
-  · exact I.termLe
-  · exact I.sortedLog
-  · rintro T x _
+    . subst hxc; rw [hct, upd_same]; exact .intro (Or.inr (.intro rfl rfl)) rfl
+    . rw [upd_ne _ _ hxc] at hx
+      have h := I.leaderSync x hx
+      exact .intro (Or.inl h.1) (by rw [histEq _ (.intro x h.1)]; exact h.2)
+  . exact fun T x hx => upd_cases (P := Sorted) T (fun _ => I.sortedLog c)
+      fun hT => I.sortedHist T x (hx.resolve_right fun h => hT h.1)
+  . intro k e Q' hc T x hx hle
     by_cases hT : T = t
-    · subst hT; simp only [upd_same]; exact I.sortedLog c
-    · simp only [upd_ne _ _ hT]
-      rename_i h
-      rcases h with h | ⟨h, _⟩
-      · exact I.sortedHist T x h
-      · exact absurd h hT
-  · intro u j y hy
-    obtain ⟨⟨x, hx⟩, htake⟩ := I.origin u j y hy
-    refine ⟨⟨x, Or.inl hx⟩, ?_⟩
-    rw [upd_ne _ _ (histNe _ ⟨x, hx⟩)]
-    exact htake
-  · intro k e Q' hc T x hx hle
+    . subst hT; rw [upd_same]
+      have hlt : e.term < T := Nat.lt_of_le_of_ne hle fun h => by
+        rw [<- h] at noLeader; exact (I.commitLeader k e Q' hc).elim noLeader
+      cases quorum_intersection (I.cqh k e Q' hc).1 hQ; rename_i w hw
+      exact I.voteImp k e Q' w c hc hw.1 (by rw [hct]; exact hvotes w hw.2) hcand (by omega)
+    . rw [upd_ne _ _ hT]; exact I.lc k e Q' hc T x (hx.resolve_right fun h => hT h.1) hle
+  . intro T x hx j y hy
     by_cases hT : T = t
-    · subst hT
-      simp only [upd_same]
-      obtain ⟨x', hx'⟩ := I.commitLeader k e Q' hc
-      have hlt : e.term < T := by
-        rcases Nat.lt_or_ge e.term T with h | h
-        · exact h
-        · have heq : e.term = T := Nat.le_antisymm hle h
-          rw [heq] at hx'
-          exact absurd hx' (noLeader x')
-      obtain ⟨hQ'm, _⟩ := I.cqh k e Q' hc
-      obtain ⟨w, inQ', inQ⟩ := quorum_intersection hQ'm hQ
-      exact I.voteImp k e Q' w c hc inQ' (by rw [hct]; exact hvotes w inQ) hcand (by omega)
-    · simp only [upd_ne _ _ hT]
-      rcases hx with h | ⟨h, _⟩
-      · exact I.lc k e Q' hc T x h hle
-      · exact absurd h hT
-  · intro k e Q' hc
-    obtain ⟨x, hx⟩ := I.commitLeader k e Q' hc
-    exact ⟨x, Or.inl hx⟩
-  · exact I.cqh
-  · intro k e Q' v x hc hQv hvote hxcand hlt
-    have hxc : x ≠ c := by
-      intro h
-      subst h
-      simp at hxcand
-    simp only [upd_ne _ _ hxc] at hxcand
-    exact I.voteImp k e Q' v x hc hQv hvote hxcand hlt
-  · exact I.snapSafe
-  · rintro T x hx j y hy
+    . rw [hT, upd_same] at hy; have := I.termLe c j y hy; omega
+    . rw [upd_ne _ _ hT] at hy; exact I.histTermLe T x (hx.resolve_right fun h => hT h.1) j y hy
+  . intro T x hx j y hy
     by_cases hT : T = t
-    · subst hT
-      simp only [upd_same] at hy
-      have := I.termLe c j y hy
-      omega
-    · rw [upd_ne _ _ hT] at hy
-      rcases hx with hx | ⟨hT', _⟩
-      · exact I.histTermLe T x hx j y hy
-      · exact absurd hT' hT
-  · rintro T x hx j y hy
-    by_cases hT : T = t
-    · subst hT
-      simp only [upd_same] at hy ⊢
-      obtain ⟨⟨x', hx'⟩, htake⟩ := I.origin c j y hy
-      refine ⟨⟨x', Or.inl hx'⟩, ?_⟩
-      rw [upd_ne _ _ (histNe _ ⟨x', hx'⟩)]
-      exact htake
-    · rw [upd_ne _ _ hT] at hy ⊢
-      rcases hx with hx | ⟨hT', _⟩
-      · obtain ⟨⟨x', hx'⟩, htake⟩ := I.originHist T x hx j y hy
-        refine ⟨⟨x', Or.inl hx'⟩, ?_⟩
-        rw [upd_ne _ _ (histNe _ ⟨x', hx'⟩)]
-        exact htake
-      · exact absurd hT' hT
+    . rw [hT, upd_same] at hy |-; exact lift (I.origin c j y hy)
+    . rw [upd_ne _ _ hT] at hy |-; exact lift (I.originHist T x (hx.resolve_right fun h => hT h.1) j y hy)
 
 theorem inv_appendEntry {s : ClusterState n C} (I : Inv s) (c : Fin n) (cmd : C)
     (hl : s.role c = .leader) :
     Inv { s with
       log := upd s.log c (s.log c ++ [⟨s.term c, cmd⟩])
       hist := upd s.hist (s.term c) (s.hist (s.term c) ++ [⟨s.term c, cmd⟩]) } := by
-  obtain ⟨hlead, hsync⟩ := I.leaderSync c hl
-  -- Another leader of the same term would be c itself.
-  have sameTerm : ∀ x, s.isLeader (s.term c) x → x = c := fun x hx => I.unique hx hlead
-  -- Old entries keep their index after appending.
-  have histKeep : ∀ (T j : Nat) (y : Entry C), (s.hist T)[j]? = some y →
-      (upd s.hist (s.term c) (s.hist (s.term c) ++ [⟨s.term c, cmd⟩]) T)[j]? = some y := by
-    intro T j y h
-    by_cases hT : T = s.term c
-    · subst hT
-      simp only [upd_same]
-      rw [List.getElem?_append_left (getElem?_lt h)]
-      exact h
-    · rw [upd_ne _ _ hT]; exact h
-  have histTake : ∀ (T j : Nat), j + 1 ≤ (s.hist T).length →
-      (upd s.hist (s.term c) (s.hist (s.term c) ++ [⟨s.term c, cmd⟩]) T).take (j + 1) =
-        (s.hist T).take (j + 1) := by
-    intro T j hj
-    by_cases hT : T = s.term c
-    · subst hT
-      simp only [upd_same]
-      exact List.take_append_of_le_length hj
-    · rw [upd_ne _ _ hT]
-  have newLog : ∀ (j : Nat) (y : Entry C), (upd s.log c (s.log c ++ [⟨s.term c, cmd⟩]) c)[j]? = some y →
-      ((s.log c)[j]? = some y ∧ j < (s.log c).length) ∨
-        (j = (s.log c).length ∧ y = ⟨s.term c, cmd⟩) := by
-    intro j y h
-    simp only [upd_same] at h
-    rcases append_one_getElem? h with ⟨hj, h⟩ | ⟨hj, hy⟩
-    · exact Or.inl ⟨h, hj⟩
-    · exact Or.inr ⟨hj, hy⟩
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-  all_goals try dsimp only
-  · exact I.votesBound
-  · exact I.votesTarget
-  · exact I.candVote
-  · exact I.leaderSelfVote
-  · exact I.leaderQuorum
-  · exact I.leaderRole
-  · intro x hx
-    obtain ⟨hlx, hsx⟩ := I.leaderSync x hx
-    refine ⟨hlx, ?_⟩
+  have hlead := (I.leaderSync c hl).1
+  have hsync := (I.leaderSync c hl).2
+  refine { I with
+    lc := fun k e Q hc T x hx hle => upd_append_keep (I.lc k e Q hc T x hx hle),
+    cqh := fun k e Q hc => .intro (I.cqh k e Q hc).1 fun v hv => upd_append_keep ((I.cqh k e Q hc).2 v hv),
+    voteImp := fun k e Q v x hc hQv hvote hxcand hlt =>
+      upd_append_keep (I.voteImp k e Q v x hc hQv hvote hxcand hlt),
+    snapSafe := snapSafe_of I (fun _ _ _ h => h) (fun _ _ _ _ _ h => upd_append_keep h),
+    sortedLog := fun u => upd_cases (P := Sorted) u (fun _ => sorted_append (I.sortedLog c) (I.termLe c))
+      fun _ => I.sortedLog u,
+    sortedHist := fun T x hx => upd_cases (P := Sorted) T
+      (fun _ => by rw [<- hsync]; exact sorted_append (I.sortedLog c) (I.termLe c)) fun _ => I.sortedHist T x hx,
+    leaderSync := ?_, termLe := ?_, origin := ?_, histTermLe := ?_, originHist := ?_ }
+  all_goals dsimp only
+  . intro x hx
+    have h := I.leaderSync x hx
+    refine .intro h.1 ?_
     by_cases hxc : x = c
-    · subst hxc
-      simp only [upd_same]
-      rw [hsx]
-    · simp only [upd_ne _ _ hxc]
-      have hT : s.term x ≠ s.term c := by
-        intro h
-        rw [h] at hlx
-        exact hxc (sameTerm x hlx)
-      rw [upd_ne _ _ hT]
-      exact hsx
-  · intro u j y h
-    by_cases huc : u = c
-    · subst huc
-      rcases newLog j y h with ⟨h, _⟩ | ⟨_, rfl⟩
-      · exact I.termLe u j y h
-      · exact Nat.le_refl _
-    · rw [upd_ne _ _ huc] at h
-      exact I.termLe u j y h
-  · intro u
-    by_cases huc : u = c
-    · subst huc
-      simp only [upd_same]
-      exact sorted_append (I.sortedLog u) (I.termLe u)
-    · simp only [upd_ne _ _ huc]
-      exact I.sortedLog u
-  · intro T x hx
-    by_cases hT : T = s.term c
-    · subst hT
-      simp only [upd_same]
-      rw [← hsync]
-      exact sorted_append (I.sortedLog c) (I.termLe c)
-    · simp only [upd_ne _ _ hT]
-      exact I.sortedHist T x hx
-  · intro u j y h
-    by_cases huc : u = c
-    · subst huc
-      rcases newLog j y h with ⟨h', hj⟩ | ⟨hj, rfl⟩
-      · obtain ⟨hex, htake⟩ := I.origin u j y h'
-        refine ⟨hex, ?_⟩
-        simp only [upd_same]
-        rw [List.take_append_of_le_length hj]
-        have hlen : j + 1 ≤ (s.hist y.term).length := by
-          have := congrArg List.length htake
-          rw [List.length_take, List.length_take] at this
-          omega
-        rw [histTake _ _ hlen]
-        exact htake
-      · refine ⟨⟨u, hlead⟩, ?_⟩
-        simp only [upd_same]
-        rw [hsync, hj, hsync]
-    · rw [upd_ne _ _ huc] at h
-      obtain ⟨hex, htake⟩ := I.origin u j y h
-      refine ⟨hex, ?_⟩
-      simp only [upd_ne _ _ huc]
-      have hlen : j + 1 ≤ (s.hist y.term).length := by
-        have h1 := congrArg List.length htake
-        have h2 := getElem?_lt h
-        rw [List.length_take, List.length_take] at h1
-        omega
-      rw [histTake _ _ hlen]
-      exact htake
-  · intro k e Q hc T x hx hle
-    exact histKeep T k e (I.lc k e Q hc T x hx hle)
-  · exact I.commitLeader
-  · intro k e Q hc
-    obtain ⟨hQ, hv⟩ := I.cqh k e Q hc
-    refine ⟨hQ, fun v hQv => ?_⟩
-    by_cases hvc : v = c
-    · subst hvc
-      simp only [upd_same]
-      have h := hv v hQv
-      rw [List.getElem?_append_left (getElem?_lt h)]
-      exact h
-    · simp only [upd_ne _ _ hvc]
-      exact hv v hQv
-  · intro k e Q v x hc hQv hvote hxcand hlt
-    have hxc : x ≠ c := by
-      intro h
-      subst h
-      rw [hl] at hxcand
-      cases hxcand
-    simp only [upd_ne _ _ hxc]
-    exact I.voteImp k e Q v x hc hQv hvote hxcand hlt
-  · intro v
-    rcases I.snapSafe v with h | ⟨k, e, Q, hc, hk, hle⟩
-    · exact Or.inl h
-    · refine Or.inr ⟨k, e, Q, hc, ?_, hle⟩
-      by_cases hvc : v = c
-      · subst hvc
-        simp only [upd_same]
-        rw [List.getElem?_append_left (getElem?_lt hk)]
-        exact hk
-      · simp only [upd_ne _ _ hvc]
-        exact hk
-
-  · intro T x hx j y hy
-    by_cases hT : T = s.term c
-    · subst hT
-      simp only [upd_same] at hy
-      rcases append_one_getElem? hy with ⟨_, hy'⟩ | ⟨_, rfl⟩
-      · exact I.histTermLe _ x hx j y hy'
-      · exact Nat.le_refl _
-    · rw [upd_ne _ _ hT] at hy
-      exact I.histTermLe T x hx j y hy
-  · intro T x hx j y hy
-    by_cases hT : T = s.term c
-    · subst hT
-      simp only [upd_same] at hy ⊢
-      rcases append_one_getElem? hy with ⟨hj, hy'⟩ | ⟨hj, rfl⟩
-      · obtain ⟨hex, htake⟩ := I.originHist _ x hx j y hy'
-        refine ⟨hex, ?_⟩
-        rw [List.take_append_of_le_length hj]
-        have hlen : j + 1 ≤ (s.hist y.term).length := by
-          have := congrArg List.length htake
-          rw [List.length_take, List.length_take] at this
-          omega
-        rw [histTake _ _ hlen]
-        exact htake
-      · exact ⟨⟨c, hlead⟩, by dsimp only; rw [upd_same]⟩
-    · rw [upd_ne _ _ hT] at hy ⊢
-      obtain ⟨hex, htake⟩ := I.originHist T x hx j y hy
-      refine ⟨hex, ?_⟩
-      have hlen : j + 1 ≤ (s.hist y.term).length := by
-        have h1 := congrArg List.length htake
-        have h2 := getElem?_lt hy
-        rw [List.length_take, List.length_take] at h1
-        omega
-      rw [histTake _ _ hlen]
-      exact htake
+    . subst hxc; rw [upd_same, upd_same, hsync]
+    . rw [upd_ne _ _ hxc, upd_ne _ _ (fun h' => hxc (I.unique (by rw [<- h']; exact h.1) hlead)), h.2]
+  . intro u j y h
+    rcases upd_append_get h with h | h
+    . exact I.termLe u j y h
+    . rw [h.1, h.2.2]; exact Nat.le_refl _
+  . intro u j y h
+    rcases upd_append_get h with h | h
+    . exact .intro (I.origin u j y h).1 (take_append_congr h (I.origin u j y h).2)
+    . rw [h.1, h.2.2]
+      exact .intro (.intro c hlead) (by simp only [upd_same, hsync])
+  . intro T x hx j y hy
+    rcases upd_append_get hy with h | h
+    . exact I.histTermLe T x hx j y h
+    . rw [h.1, h.2.2]; exact Nat.le_refl _
+  . intro T x hx j y hy
+    rcases upd_append_get hy with h | h
+    . exact .intro (I.originHist T x hx j y h).1 (take_append_congr h (I.originHist T x hx j y h).2)
+    . rw [h.1, h.2.2]; exact .intro (.intro c hlead) rfl
 /-- Shared preservation argument for AppendEntries and InstallSnapshot deliveries. -/
 theorem inv_deliver {s : ClusterState n C} (I : Inv s) (T : Nat) (src dst : Fin n) (m : Nat)
     (newLog : Log C) (newSnap : Fin n → Nat)
@@ -1001,82 +727,43 @@ theorem inv_deliver {s : ClusterState n C} (I : Inv s) (T : Nat) (src dst : Fin 
       role := upd s.role dst .follower
       log := upd s.log dst newLog
       snap := newSnap } := by
-  have termGe : ∀ x, s.term x ≤ upd s.term dst T x := by
-    intro x
-    by_cases hx : x = dst
-    · subst hx; simp; exact hterm
-    · rw [upd_ne _ _ hx]; exact Nat.le_refl _
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-  all_goals try dsimp only
-  · intro v T' y h
-    exact Nat.le_trans (I.votesBound v T' y h) (termGe v)
-  · intro v T' y h
-    exact Nat.le_trans (I.votesTarget v T' y h) (termGe y)
-  · intro x hx
+  have termGe := le_upd_of_le (f := s.term) hterm
+  refine { I with
+    votesBound := fun v T' y h => Nat.le_trans (I.votesBound v T' y h) (termGe v),
+    votesTarget := fun v T' y h => Nat.le_trans (I.votesTarget v T' y h) (termGe y),
+    sortedLog := fun u => upd_cases (P := Sorted) u
+      (fun _ => merge_sorted hmerge (I.sortedHist T src hl) (I.sortedLog dst)) fun _ => I.sortedLog u,
+    cqh := fun k e Q hc => .intro (I.cqh k e Q hc).1 fun v hv =>
+      keep_upd I hl hterm hmerge v k e Q hc ((I.cqh k e Q hc).2 v hv),
+    snapSafe := hsnap, candVote := ?_, leaderRole := ?_, leaderSync := ?_, termLe := ?_, origin := ?_,
+    voteImp := ?_ }
+  all_goals dsimp only
+  . intro x hx
+    have hx := upd_role hx (by decide)
+    rw [upd_ne _ _ hx.1]; exact I.candVote x hx.2
+  . intro x h
     by_cases hxd : x = dst
-    · subst hxd; simp at hx
-    · simp only [upd_ne _ _ hxd] at hx ⊢
-      exact I.candVote x hx
-  · exact I.leaderSelfVote
-  · exact I.leaderQuorum
-  · intro x h
-    by_cases hxd : x = dst
-    · subst hxd
-      simp only [upd_same] at h
-      exact absurd (I.unique h hl).symm hne
-    · simp only [upd_ne _ _ hxd] at h ⊢
-      exact I.leaderRole x h
-  · intro x h
-    by_cases hxd : x = dst
-    · subst hxd; simp at h
-    · simp only [upd_ne _ _ hxd] at h ⊢
-      exact I.leaderSync x h
-  · intro u j y h
+    . subst hxd; rw [upd_same] at h; exact absurd (I.unique h hl).symm hne
+    . rw [upd_ne _ _ hxd] at h |-; exact I.leaderRole x h
+  . intro x h
+    have hx := upd_role h (by decide)
+    simp only [upd_ne _ _ hx.1]; exact I.leaderSync x hx.2
+  . intro u j y h
     by_cases hud : u = dst
-    · subst hud
-      simp only [upd_same] at h ⊢
-      exact merge_termLe hmerge (I.histTermLe T src hl)
-        (fun j y h => Nat.le_trans (I.termLe u j y h) hterm) j y h
-    · simp only [upd_ne _ _ hud] at h ⊢
-      exact I.termLe u j y h
-  · intro u
+    . subst hud; rw [upd_same] at h |-
+      exact merge_termLe hmerge (I.histTermLe T src hl) (fun j y h => Nat.le_trans (I.termLe u j y h) hterm) j y h
+    . simp only [upd_ne _ _ hud] at h |-; exact I.termLe u j y h
+  . intro u j y h
     by_cases hud : u = dst
-    · subst hud
-      simp only [upd_same]
-      exact merge_sorted hmerge (I.sortedHist T src hl) (I.sortedLog u)
-    · simp only [upd_ne _ _ hud]
-      exact I.sortedLog u
-  · exact I.sortedHist
-  · intro u j y h
-    by_cases hud : u = dst
-    · subst hud
-      simp only [upd_same] at h ⊢
-      rcases merge_entry hmerge h with ⟨hf, ht⟩ | ⟨hL, _, ht⟩
-      · rw [ht]; exact I.origin u j y hf
-      · rw [ht]; exact I.originHist T src hl j y hL
-    · simp only [upd_ne _ _ hud] at h ⊢
-      exact I.origin u j y h
-  · exact I.lc
-  · exact I.commitLeader
-  · intro k e Q hc
-    obtain ⟨hQ, hv⟩ := I.cqh k e Q hc
-    refine ⟨hQ, fun v hQv => ?_⟩
-    by_cases hvd : v = dst
-    · subst hvd
-      simp only [upd_same]
-      exact I.keep hc hl hterm (hv v hQv) hmerge
-    · simp only [upd_ne _ _ hvd]
-      exact hv v hQv
-  · intro k e Q v x hc hQv hvote hxcand hlt
-    have hxd : x ≠ dst := by
-      intro h
-      subst h
-      simp at hxcand
-    simp only [upd_ne _ _ hxd] at hxcand hlt hvote ⊢
-    exact I.voteImp k e Q v x hc hQv hvote hxcand hlt
-  · exact hsnap
-  · exact I.histTermLe
-  · exact I.originHist
+    . subst hud; rw [upd_same] at h |-
+      rcases merge_entry hmerge h with h | h
+      . rw [h.2]; exact I.origin u j y h.1
+      . rw [h.2.2]; exact I.originHist T src hl j y h.1
+    . rw [upd_ne _ _ hud] at h |-; exact I.origin u j y h
+  . intro k e Q v x hc hQv hvote hxcand hlt
+    have hx := upd_role hxcand (by decide)
+    simp only [upd_ne _ _ hx.1] at hvote hlt |-
+    exact I.voteImp k e Q v x hc hQv hvote hx.2 hlt
 
 theorem inv_commit {s : ClusterState n C} (I : Inv s) (c : Fin n) (k : Nat) (e : Entry C)
     (Q : Fin n → Bool) (hl : s.role c = .leader) (hk : (s.log c)[k]? = some e)
@@ -1084,60 +771,33 @@ theorem inv_commit {s : ClusterState n C} (I : Inv s) (c : Fin n) (k : Nat) (e :
     (hrep : ∀ v, Q v = true → (s.log v)[k]? = some e ∧ s.term v = s.term c) :
     Inv { s with
       committed := fun k' e' Q' => s.committed k' e' Q' ∨ (k' = k ∧ e' = e ∧ Q' = Q) } := by
-  obtain ⟨hlead, hsync⟩ := I.leaderSync c hl
-  refine ⟨I.votesBound, I.votesTarget, I.candVote, I.leaderSelfVote, I.leaderQuorum,
-    I.leaderRole, I.leaderSync, I.termLe, I.sortedLog, I.sortedHist, I.origin, ?_, ?_, ?_, ?_, ?_, I.histTermLe, I.originHist⟩
-  all_goals try dsimp only
-  · rintro k' e' Q' (hc | ⟨rfl, rfl, rfl⟩) T x hx hle
-    · exact I.lc k' e' Q' hc T x hx hle
-    · rcases Nat.lt_or_ge (s.term c) T with hlt | hge
-      · -- A later leader's vote quorum meets the commit quorum, whose members are in term e.term.
-        exfalso
-        obtain ⟨Qx, hQx, hvx⟩ := I.leaderQuorum T x hx
-        obtain ⟨w, inQ, inQx⟩ := quorum_intersection hQ hQx
-        have h1 := I.votesBound w T x (hvx w inQx)
-        have h2 := (hrep w inQ).2
-        omega
-      · have hT : T = s.term c := by omega
-        subst hT
-        rw [← hsync]
-        exact hk
-  · rintro k' e' Q' (hc | ⟨rfl, rfl, rfl⟩)
-    · exact I.commitLeader k' e' Q' hc
-    · exact ⟨c, by rw [hterm]; exact hlead⟩
-  · rintro k' e' Q' (hc | ⟨rfl, rfl, rfl⟩)
-    · exact I.cqh k' e' Q' hc
-    · exact ⟨hQ, fun v hv => (hrep v hv).1⟩
-  · rintro k' e' Q' v x (hc | ⟨rfl, rfl, rfl⟩) hQv hvote hxcand hlt
-    · exact I.voteImp k' e' Q' v x hc hQv hvote hxcand hlt
-    · exfalso
-      have h1 := I.votesBound v _ x hvote
-      have h2 := (hrep v hQv).2
-      omega
-  · intro v
-    rcases I.snapSafe v with h | ⟨k', e', Q', hc, hk', hle⟩
-    · exact Or.inl h
-    · exact Or.inr ⟨k', e', Q', Or.inl hc, hk', hle⟩
+  have hlead := (I.leaderSync c hl).1
+  refine { I with
+    commitLeader := fun k' e' Q' hc => hc.elim (I.commitLeader k' e' Q') fun hc => by
+      rw [hc.2.1, hterm]; exact .intro c hlead,
+    cqh := fun k' e' Q' hc => hc.elim (I.cqh k' e' Q') fun hc => by
+      rw [hc.1, hc.2.1, hc.2.2]; exact .intro hQ fun v hv => (hrep v hv).1,
+    voteImp := fun k' e' Q' v x hc hQv hvote hxcand hlt =>
+      hc.elim (fun hc => I.voteImp k' e' Q' v x hc hQv hvote hxcand hlt) fun hc => by
+        rw [hc.2.1] at hlt; rw [hc.2.2] at hQv
+        have := I.votesBound v _ x hvote; have := (hrep v hQv).2; exfalso; omega,
+    snapSafe := snapSafe_of I (fun _ _ _ h => Or.inl h) (fun _ _ _ _ _ h => h), lc := ?_ }
+  intro k' e' Q' hc T x hx hle
+  rcases hc with hc | hc
+  . exact I.lc k' e' Q' hc T x hx hle
+  . have h1 := hc.1; have h2 := hc.2.1; subst h1 h2
+    rcases Nat.lt_or_ge (s.term c) T with hlt | hge
+    . -- A later leader's vote quorum meets the commit quorum, whose members are in term e.term.
+      cases I.leaderQuorum T x hx; rename_i Qx hQx
+      cases quorum_intersection hQ hQx.1; rename_i w hw
+      have := I.votesBound w T x (hQx.2 w hw.2); have := (hrep w hw.1).2; exfalso; omega
+    . rw [show T = s.term c by omega, <- (I.leaderSync c hl).2]; exact hk
 
 theorem inv_compact {s : ClusterState n C} (I : Inv s) (v : Fin n) (i k : Nat) (e : Entry C)
     (Q : Fin n → Bool) (hc : s.committed k e Q) (hk : (s.log v)[k]? = some e)
     (hi : i ≤ k + 1) :
     Inv { s with snap := upd s.snap v (max (s.snap v) i) } := by
-  refine ⟨I.votesBound, I.votesTarget, I.candVote, I.leaderSelfVote, I.leaderQuorum,
-    I.leaderRole, I.leaderSync, I.termLe, I.sortedLog, I.sortedHist, I.origin, I.lc,
-    I.commitLeader, I.cqh, I.voteImp, ?_, I.histTermLe, I.originHist⟩
-  all_goals try dsimp only
-  intro w
-  by_cases hwv : w = v
-  · subst hwv
-    simp only [upd_same]
-    rcases Nat.le_total (s.snap w) i with h | h
-    · rw [Nat.max_eq_right h]
-      exact Or.inr ⟨k, e, Q, hc, hk, hi⟩
-    · rw [Nat.max_eq_left h]
-      exact I.snapSafe w
-  · simp only [upd_ne _ _ hwv]
-    exact I.snapSafe w
+  exact { I with snapSafe := snapSafe_upd_max hc hk hi I.snapSafe }
 
 /-- The inductive invariant is preserved by every transition. -/
 theorem inv_step {s s' : ClusterState n C} (I : Inv s) (h : Step s s') : Inv s' := by
@@ -1147,34 +807,14 @@ theorem inv_step {s s' : ClusterState n C} (I : Inv s) (h : Step s s') : Inv s' 
   | becomeLeader c t Q hQ hcand hct hvotes => exact inv_becomeLeader I c t Q hQ hcand hct hvotes
   | appendEntry c cmd hl => exact inv_appendEntry I c cmd hl
   | replicate T src dst p m newLog hl hne hterm _ _ _ hmerge =>
-    refine inv_deliver I T src dst m newLog s.snap hl hne hterm hmerge ?_
-    intro v
-    rcases I.snapSafe v with h | ⟨k, e, Q, hc, hk, hle⟩
-    · exact Or.inl h
-    · refine Or.inr ⟨k, e, Q, hc, ?_, hle⟩
-      by_cases hvd : v = dst
-      · subst hvd
-        simp only [upd_same]
-        exact I.keep hc hl hterm hk hmerge
-      · rw [upd_ne _ _ hvd]
-        exact hk
+    exact inv_deliver I T src dst m newLog s.snap hl hne hterm hmerge
+      (snapSafe_of I (fun _ _ _ h => h) (keep_upd I hl hterm hmerge))
   | commit c k e Q hl hk hterm hQ hrep => exact inv_commit I c k e Q hl hk hterm hQ hrep
   | compact v i k e Q hc hk hi => exact inv_compact I v i k e Q hc hk hi
   | installSnapshot T src dst i k e Q newLog hl hne hterm hc hk hi hmerge =>
-    refine inv_deliver I T src dst (k + 1) newLog _ hl hne hterm hmerge ?_
-    intro v
-    by_cases hvd : v = dst
-    · subst hvd
-      simp only [upd_same]
-      rcases Nat.le_total (s.snap v) i with hle | hle
-      · rw [Nat.max_eq_right hle]
-        exact Or.inr ⟨k, e, Q, hc, merge_gets hmerge (Nat.lt_succ_self k) hk, hi⟩
-      · rw [Nat.max_eq_left hle]
-        rcases I.snapSafe v with h | ⟨k', e', Q', hc', hk', hle'⟩
-        · exact Or.inl h
-        · exact Or.inr ⟨k', e', Q', hc', I.keep hc' hl hterm hk' hmerge, hle'⟩
-    · simp only [upd_ne _ _ hvd]
-      exact I.snapSafe v
+    exact inv_deliver I T src dst (k + 1) newLog _ hl hne hterm hmerge (snapSafe_upd_max hc
+      (by rw [upd_same]; exact merge_gets hmerge (Nat.lt_succ_self k) hk) hi
+      (snapSafe_of I (fun _ _ _ h => h) (keep_upd I hl hterm hmerge)))
 
 /-- Every reachable state satisfies the invariant. -/
 theorem reachable_inv {s : ClusterState n C} (h : Reachable s) : Inv s := by
@@ -1200,10 +840,9 @@ theorem log_matching {s : ClusterState n C} (h : Reachable s) {u w : Fin n} {k :
     (ht : x.term = y.term) :
     x = y ∧ (s.log u).take (k + 1) = (s.log w).take (k + 1) := by
   have htake := (reachable_inv h).matching hx hy ht
-  refine ⟨?_, htake⟩
   have := eq_of_take htake (Nat.lt_succ_self k)
   rw [hx, hy] at this
-  exact Option.some.inj this
+  exact .intro (Option.some.inj this) htake
 
 /-- Leader Completeness (Figure 8): an entry committed in its own term is present at the
 same index in the log of every leader of that or any later term, both in the history of
@@ -1239,25 +878,14 @@ theorem state_machine_safety {s : ClusterState n C} (h : Reachable s) {k : Nat}
 /-- Snapshot indices never decrease along any transition from a reachable state. -/
 theorem snapshot_monotonic {s s' : ClusterState n C} (_h : Reachable s) (hs : Step s s')
     (v : Fin n) : s.snap v ≤ s'.snap v := by
-  cases hs with
-  | compact w i _ _ _ _ _ _ =>
-    by_cases hvw : v = w
-    · subst hvw; simp only [upd_same]; exact Nat.le_max_left _ _
-    · simp only [upd_ne _ _ hvw]; exact Nat.le_refl _
-  | installSnapshot _ _ dst _ _ _ _ _ _ _ _ _ _ _ _ =>
-    by_cases hvd : v = dst
-    · subst hvd; simp only [upd_same]; exact Nat.le_max_left _ _
-    · simp only [upd_ne _ _ hvd]; exact Nat.le_refl _
-  | _ => exact Nat.le_refl _
+  cases hs <;> first | exact Nat.le_refl _ | exact le_upd_of_le (Nat.le_max_left _ _) v
 
 /-- Snapshots only cover committed prefixes: a non-empty snapshot is bounded by a committed
 entry that the replica holds, so compaction never discards uncommitted entries. -/
 theorem snapshot_committed {s : ClusterState n C} (h : Reachable s) (v : Fin n)
     (hpos : 0 < s.snap v) :
     ∃ k e Q, s.committed k e Q ∧ (s.log v)[k]? = some e ∧ s.snap v ≤ k + 1 := by
-  rcases (reachable_inv h).snapSafe v with h0 | hw
-  · omega
-  · exact hw
+  exact ((reachable_inv h).snapSafe v).resolve_left (by omega)
 
 end Safety
 
@@ -1274,38 +902,13 @@ theorem single_majority : IsMajority (fun _ : Fin 1 => true) := by
 with a committed entry, so the safety theorems are not vacuous. -/
 theorem commit_reachable : ∃ s : ClusterState 1 Nat, Reachable s ∧
     ∃ k e Q, s.committed k e Q := by
-  let s0 := initState 1 Nat
-  let c : Fin 1 := ⟨0, by decide⟩
-  have r1 := Reachable.step Reachable.init (Step.startElection s0 c 1 (by decide))
-  let s1 : ClusterState 1 Nat := { s0 with
-    term := upd s0.term c 1
-    role := upd s0.role c .candidate
-    votes := updVote s0.votes c 1 c }
-  have hv : ∀ v, (fun _ : Fin 1 => true) v = true → s1.votes v 1 = some c := by
-    intro v _
-    have : v = c := Fin.ext (by omega)
-    subst this
-    simp [s1, updVote]
-  have r2 := Reachable.step r1 (Step.becomeLeader s1 c 1 _ single_majority
-    (by simp [s1]) (by simp [s1]) hv)
-  let s2 : ClusterState 1 Nat := { s1 with
-    role := upd s1.role c .leader
-    isLeader := fun T x => s1.isLeader T x ∨ (T = 1 ∧ x = c)
-    hist := upd s1.hist 1 (s1.log c) }
-  have r3 := Reachable.step r2 (Step.appendEntry s2 c 0 (by simp [s2]))
-  let s3 : ClusterState 1 Nat := { s2 with
-    log := upd s2.log c (s2.log c ++ [⟨s2.term c, 0⟩])
-    hist := upd s2.hist (s2.term c) (s2.hist (s2.term c) ++ [⟨s2.term c, 0⟩]) }
-  have hrep : ∀ v, (fun _ : Fin 1 => true) v = true →
-      (s3.log v)[0]? = some ⟨1, 0⟩ ∧ s3.term v = s3.term c := by
-    intro v _
-    have : v = c := Fin.ext (by omega)
-    subst this
-    simp [s3, s2, s1, s0, initState]
-  have r4 := Reachable.step r3 (Step.commit s3 c 0 ⟨1, 0⟩ _
-    (by simp [s3, s2]) (by simp [s3, s2, s1, s0, initState])
-    (by simp [s3, s2, s1, s0, initState]) single_majority hrep)
-  exact ⟨_, r4, 0, ⟨1, 0⟩, _, Or.inr ⟨rfl, rfl, rfl⟩⟩
+  have r1 := Reachable.step Reachable.init (Step.startElection (initState 1 Nat) 0 1 (by decide))
+  have r2 := Reachable.step r1 (Step.becomeLeader _ 0 1 _ single_majority rfl rfl
+    (fun v _ => by rw [Subsingleton.elim v 0]; rfl))
+  have r3 := Reachable.step r2 (Step.appendEntry _ 0 0 rfl)
+  have r4 := Reachable.step r3 (Step.commit _ 0 0 (Entry.mk 1 0) _ rfl rfl rfl single_majority
+    (fun v _ => by rw [Subsingleton.elim v 0]; exact .intro rfl rfl))
+  exact .intro _ (.intro r4 (.intro 0 (.intro (Entry.mk 1 0) (.intro _ (Or.inr (.intro rfl (.intro rfl rfl)))))))
 
 end Witness
 

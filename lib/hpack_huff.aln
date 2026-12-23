@@ -568,7 +568,8 @@
 
   ;; ---------------------------------------------------------------------------
   ;; Decode table (8,545 i32 lanes = 34.2 KiB): [0..8191] 13-bit two-symbol fast table
-  ;; (l2 | l1<<4 | sym1<<8 | sym2<<16; l1=0 for codes > 13 bits),
+  ;; (bits 0..5 = l2 (0..13, bits 4..5 zero for direct u64-shl & 4-entry sum!), bits 6..9 = l1 (0 for >13b),
+  ;; bits 15..30 = sym1 | sym2<<8, bit 31 = 0 iff 2-sym pair),
   ;; [8192+L] first code of length L, [8224+L] count of length L,
   ;; [8256+L] first canonical symbol index of length L, [8288..8544] canonical symbols.
   ;; ---------------------------------------------------------------------------
@@ -592,7 +593,7 @@
              (l2 (fx- (byte ls s2) 48))
              (sh (fx- rem l2))
              (b2 (fx+ base (fxshl (i32-vec-ref codes s2) sh)))
-             (e (fxor e1 (fxor (fx+ l1 l2) (fxshl s2 16)))))
+             (e (fxor e1 (fxor (fx+ l1 l2) (fxshl s2 23)))))
         (fill-pairs32 ls codes (fx+ pos 1) end-pos base rem e1 l1 symoff (fill32 lut b2 (fx+ b2 (fxshl 1 sh)) e)))))
 
   ;; Fills the bits-wide fast entries for every symbol whose code is at most bits long (12 or 13 or 14; l1,l2 <= 14 fit in 4-bit fields!).
@@ -604,7 +605,7 @@
           (fill-fast32 ls codes (fx+ s1 1) bits off lut)
           (let* ((rem (fx- bits l1))
                  (base (fxshl (i32-vec-ref codes s1) rem))
-                 (e1-pos (fxor (fxshl l1 4) (fxshl s1 8)))
+                 (e1-pos (fxor (fxshl l1 6) (fxshl s1 15)))
                  (e1-neg (fxor -2147483648 (fxor l1 e1-pos)))
                  ((l2 !i32-vec) (fill32 lut base (fx+ base (fxshl 1 rem)) e1-neg)))
             (if (fx>= rem 5)
@@ -674,165 +675,134 @@
           (fxor (fxshl (i32-vec-ref lut (fx+ 8288 (fx+ (i32-vec-ref lut (fx+ 8256 l)) k))) 5) l)
           (long-scan32 lut w (fx+ l 1))))))
 
-  ;; Finishes the final nb < 13 bits on 13-bit i32-vec lut (right-aligned acc for dec32-lim; lut layout: l2 in 0..3, l1 in 4..7).
+  ;; Zero-cost narrowing of a statically bounded u64 result to fixnum i64.
+  (defmacro u64-fx (x m) `(let ((uf--x (u64->i64 (u64-and ,x ,m)))) (if (fixnump uf--x) uf--x 0)))
+
+  ;; Finishes the final nb < 13 bits on 13-bit i32-vec lut (right-aligned acc for dec32-lim).
   (def- dec-tail32 ((lut i32-vec) (acc i64) (nb i64) (lim i64) (sb !strbuf)) -> (values str i64)
     (let ((_g (i32-vec-ref lut 8544)))
       (if (fx= nb 0)
         (dec-end 0 0 lim sb)
         (let* ((e (i32-vec-ref lut (fxand (fxshl acc (fx- 13 nb)) 8191)))
                (l2 (fxand e 15))
-               (l1 (fxand (fxshr e 4) 15)))
+               (l1 (fxand (fxshr e 6) 15)))
           (cond
             ((or (fx= l1 0) (fx> l1 nb)) (dec-end acc nb lim sb))
             ((and (fx>= e 0) (fx<= l2 nb))
              (let ((r (fx- nb l2)))
-               (dec-tail32 lut (fxand acc (fx- (fxshl 1 r) 1)) r lim (strbuf-push-u16! sb (fxshr e 8)))))
+               (dec-tail32 lut (fxand acc (fx- (fxshl 1 r) 1)) r lim (strbuf-push-u16! sb (fxshr e 15)))))
             (t (let ((r (fx- nb l1)))
-                 (dec-tail32 lut (fxand acc (fx- (fxshl 1 r) 1)) r lim (strbuf-push-byte! sb (fxand (fxshr e 8) 255))))))))))
+                 (dec-tail32 lut (fxand acc (fx- (fxshl 1 r) 1)) r lim (strbuf-push-byte! sb (fxand (fxshr e 15) 255))))))))))
 
-  ;; Cold non-inlined single-symbol 14..30-bit canonical Huffman leaf (O(1) stack on Wasm32 --wasm-no-tail-call!):
-  ;; refills up to 30 bits, decodes ONE long symbol via long-scan32, and returns (values sym i-n2 acc2 nb2).
-  (def- dec32-long-sym ((lut i32-vec) (s str) (i-n i64) (acc i64) (nb i64)) -> (values i64 i64 i64 i64)
-    (let ((i0 (fxand i-n 268435455)) (n0 (fxshr i-n 28)))
-      (if (and (fx< nb 30) (fx< i0 n0))
-        (dec32-long-sym lut s (fx+ i-n 1) (fxor acc (fxshl (byte s i0) (fx- 52 nb))) (fx+ nb 8))
-        (let* ((hit (long-scan32 lut (fxand (fxshr acc 30) 1073741823) 14))
-               (l (fxand hit 31))
-               (sym (fxshr hit 5)))
-          (cond
-            ((or (fx< hit 0) (fx> l nb))
-             (if (and (fx= i0 n0) (fx<= nb 7)
-                      (let ((mask (fx- (fxshl 1 nb) 1))) (fx= (fxand (fxshr acc (fx- 60 nb)) mask) mask)))
-               (values -1 i-n acc nb) (values -2 i-n acc nb)))
-            ((fx= sym 256) (values -2 i-n acc nb))
-            (t (values sym i-n (fxshl acc l) (fx- nb l))))))))
-
-  ;; L1i-compact 8-byte 4x13-bit speculative decode step when nb >= 52 (4 lookups -> 1 single 8-byte strbuf-push-u64! store!).
-  ;; Falls cleanly through to 4-byte / 2-byte / 1-byte / long-sym on any non-pair entry.
-  (defmacro dec32-step52! (sb lut s i-n acc nb)
-    `(let* ((in# ,i-n) (acc# ,acc)
-            (e1# (i32-vec-ref ,lut (fxand (fxshr acc# 47) 8191)))
-            (l1# (fxand e1# 15))
-            (nb1# (fx- ,nb l1#))
-            (a1# (fxshl acc# l1#))
-            (e2# (i32-vec-ref ,lut (fxand (fxshr a1# 47) 8191))))
-       (if (fx>= (fxor e1# e2#) 0)
-         (let* ((l2# (fxand e2# 15)) (nb2# (fx- nb1# l2#)) (a2# (fxshl a1# l2#))
-                (w01# (fxor (fxshr e1# 8) (fxshl (fxshr e2# 8) 16)))
-                (e3# (i32-vec-ref ,lut (fxand (fxshr a2# 47) 8191)))
-                (l3# (fxand e3# 15)) (nb3# (fx- nb2# l3#)) (a3# (fxshl a2# l3#))
-                (e4# (i32-vec-ref ,lut (fxand (fxshr a3# 47) 8191))))
-           (if (fx>= (fxor e3# e4#) 0)
-             (let ((l4# (fxand e4# 15))
-                   (w23# (fxor (fxshr e3# 8) (fxshl (fxshr e4# 8) 16))))
-               (dec32-fast-core (strbuf-push-u64! ,sb (u64-or (u64 w01#) (u64-shl (u64 w23#) 32)))
-                                ,lut ,s in# (fxshl a3# l4#) (fx- nb3# l4#)))
-             (dec32-fast-core (strbuf-push-u32! ,sb w01#) ,lut ,s in# a2# nb2#)))
+  ;; Cold loader for short (<8 B) strings: reads rem (1..7) bytes from s[pos..pos+rem) left-aligned at bit 59 in fixnum i64.
+  (def- dec32-load-short ((s str) (pos i64) (rem i64)) -> i64
+    (cond
+      ((fx<= rem 0) 0)
+      ((fx>= rem 4)
+       (let ((hi (fxshl (bytes-u32be-at s pos) 28)) (r2 (fx- rem 4)) (p4 (fx+ pos 4)))
          (cond
-           ((fx>= e1# 0)
-            (dec32-fast-core (strbuf-push-u16! ,sb (fxshr e1# 8)) ,lut ,s in# a1# nb1#))
-           ((fx> l1# 0)
-            (dec32-fast-core (strbuf-push-byte! ,sb (fxand (fxshr e1# 8) 255)) ,lut ,s in# a1# nb1#))
-           (t
-            (bind ((sym# i64) (in2# i64) (a2# i64) (nb2# i64)) (dec32-long-sym ,lut ,s in# acc# ,nb)
-              (cond ((fx>= sym# 0) (dec32-fast-core (strbuf-push-byte! ,sb sym#) ,lut ,s in2# a2# nb2#))
-                    ((fx= sym# -1) ,sb)
-                    (t (strbuf-new 0)))))))))
+           ((fx= r2 3) (fxor hi (fxor (fxshl (bytes-u16be-at s p4) 12) (fxshl (byte s (fx+ p4 2)) 4))))
+           ((fx= r2 2) (fxor hi (fxshl (bytes-u16be-at s p4) 12)))
+           ((fx= r2 1) (fxor hi (fxshl (byte s p4) 20)))
+           (t hi))))
+      ((fx= rem 3) (fxor (fxshl (bytes-u16be-at s pos) 44) (fxshl (byte s (fx+ pos 2)) 36)))
+      ((fx= rem 2) (fxshl (bytes-u16be-at s pos) 44))
+      (t (fxshl (byte s pos) 52))))
 
-  ;; L1i-compact 4-arm 13-bit speculative decode step when 26 <= nb < 52 (decodes all 6+7 & 5+8 ASCII pairs in 4B/step!).
-  (defmacro dec32-step24! (sb lut s i-n acc nb)
-    `(let* ((in# ,i-n) (acc# ,acc)
-            (e1# (i32-vec-ref ,lut (fxand (fxshr acc# 47) 8191)))
-            (l1# (fxand e1# 15))
-            (nb1# (fx- ,nb l1#))
-            (a1# (fxshl acc# l1#))
-            (e2# (i32-vec-ref ,lut (fxand (fxshr a1# 47) 8191))))
-       (cond
-         ((fx>= (fxor e1# e2#) 0)
-          (let ((l2# (fxand e2# 15)))
-            (dec32-fast-core (strbuf-push-u32! ,sb (fxor (fxshr e1# 8) (fxshl (fxshr e2# 8) 16)))
-                             ,lut ,s in# (fxshl a1# l2#) (fx- nb1# l2#))))
-         ((fx>= e1# 0)
-          (dec32-fast-core (strbuf-push-u16! ,sb (fxshr e1# 8)) ,lut ,s in# a1# nb1#))
-         ((fx> l1# 0)
-          (dec32-fast-core (strbuf-push-byte! ,sb (fxand (fxshr e1# 8) 255)) ,lut ,s in# a1# nb1#))
-         (t
-          (bind ((sym# i64) (in2# i64) (a2# i64) (nb2# i64)) (dec32-long-sym ,lut ,s in# acc# ,nb)
-            (cond ((fx>= sym# 0) (dec32-fast-core (strbuf-push-byte! ,sb sym#) ,lut ,s in2# a2# nb2#))
-                  ((fx= sym# -1) ,sb)
-                  (t (strbuf-new 0))))))))
+  ;; Cold non-inlined >13-bit long-code handler for dec32-tail (keeps dec32-tail < 1.8 KiB in L1i!).
+  (def- dec32-tail-long ((lut i32-vec) (acc i64) (nb i64)) -> i64
+    (if (fx< nb 13)
+      -1
+      (let* ((hit (long-scan32 lut (fxand (fxshr acc 30) 1073741823) 14))
+             (l (fxand hit 31)) (sym (fxshr hit 5)))
+        (if (or (fx< hit 0) (fx> l nb) (fx= sym 256)) -1 (fxor sym (fxshl l 16))))))
 
-  ;; @opt-hot Strictly self-tail-recursive 6-GPR `!strbuf` 13-bit fast Huffman decoder (O(1) Wasm32 stack!):
-  ;; nb >= 52 -> 8B 4x13-bit step52! (1 strbuf-push-u64!), branchless 8-byte refill (guarantees nb >= 53!), 26..51 -> 4B step24!.
-  (def- dec32-fast-core ((sb !strbuf) (lut i32-vec) (s str) (i-n i64) (acc i64) (nb i64)) -> !strbuf
+  ;; Strictly self-tail-recursive ultra-compact tail drainer for the final nb (1..51) bits left-aligned at bit 59 of acc:
+  ;; only 3 strbuf-push sites (u32, u16, byte) and single padding check -> minimal L1i footprint, O(1) Wasm32 stack.
+  (def- dec32-tail ((sb !strbuf) (lut i32-vec) (acc i64) (nb i64)) -> !strbuf
     (let ((_g (i32-vec-ref lut 8544)))
-      (cond
-        ((fx>= nb 52) (dec32-step52! sb lut s i-n acc nb))
-        ((fx>= nb 26) (dec32-step24! sb lut s i-n acc nb))
-        (t
-         (let ((i (fxand i-n 268435455)) (n (fxshr i-n 28)))
-           (cond
-             ((fx<= (fx+ i 8) n)
-              (let* ((ab (fxshr (fx- 60 nb) 3))
-                     (bits (fxshl ab 3))
-                     (nb2 (fx+ nb bits))
-                     (w (u64->fx (u64-shr (u64-bswap (bytes-u64-at s i)) (fx- 64 bits)))))
-                (dec32-step52! sb lut s (fx+ i-n ab) (fxor acc (fxshl w (fx- 60 nb2))) nb2)))
-             ((fx<= (fx+ i 4) n)
-              (dec32-step24! sb lut s (fx+ i-n 4) (fxor acc (fxshl (bytes-u32be-at s i) (fx- 28 nb))) (fx+ nb 32)))
-             ((fx< i n)
-              (let ((rem (fx- n i)))
-                (cond
-                  ((fx= rem 3)
-                   (let ((w24 (fxor (fxshl (bytes-u16be-at s i) 8) (byte s (fx+ i 2)))))
-                     (dec32-fast-core sb lut s (fx+ i-n 3) (fxor acc (fxshl w24 (fx- 36 nb))) (fx+ nb 24))))
-                  ((fx= rem 2)
-                   (dec32-fast-core sb lut s (fx+ i-n 2) (fxor acc (fxshl (bytes-u16be-at s i) (fx- 44 nb))) (fx+ nb 16)))
-                  (t (dec32-fast-core sb lut s (fx+ i-n 1) (fxor acc (fxshl (byte s i) (fx- 52 nb))) (fx+ nb 8))))))
-             ((fx= nb 0) sb)
-             (t (let* ((e (i32-vec-ref lut (fxand (fxshr acc 47) 8191)))
-                       (l2 (fxand e 15)))
-                  (if (and (fx>= e 0) (fx<= l2 nb))
-                    (let* ((nb1 (fx- nb l2)) (a1 (fxshl acc l2)))
-                      (cond
-                        ((fx= nb1 0) (strbuf-push-u16! sb (fxshr e 8)))
-                        ((and (fx<= nb1 7)
-                              (let ((m1 (fx- (fxshl 1 nb1) 1))) (fx= (fxand (fxshr a1 (fx- 60 nb1)) m1) m1)))
-                         (strbuf-push-u16! sb (fxshr e 8)))
-                        (t (let* ((e2 (i32-vec-ref lut (fxand (fxshr a1 47) 8191)))
-                                  (l2b (fxand e2 15)))
-                             (if (and (fx>= e2 0) (fx<= l2b nb1))
-                               (let* ((nb2 (fx- nb1 l2b)) (a2 (fxshl a1 l2b))
-                                      (w01 (fxor (fxshr e 8) (fxshl (fxshr e2 8) 16))))
-                                 (cond
-                                   ((fx= nb2 0) (strbuf-push-u32! sb w01))
-                                   ((let ((m2 (fx- (fxshl 1 nb2) 1))) (fx= (fxand (fxshr a2 (fx- 60 nb2)) m2) m2))
-                                    (strbuf-push-u32! sb w01))
-                                   (t (dec32-fast-core (strbuf-push-u32! sb w01) lut s i-n a2 nb2))))
-                               (dec32-fast-core (strbuf-push-u16! sb (fxshr e 8)) lut s i-n a1 nb1))))))
-                    (let ((l1 (fxand (fxshr e 4) 15)))
-                      (cond
-                        ((and (fx> l1 0) (fx<= l1 nb))
-                         (let* ((nb1 (fx- nb l1)) (a1 (fxshl acc l1)))
-                           (if (or (fx= nb1 0)
-                                   (and (fx<= nb1 7)
-                                        (let ((m1 (fx- (fxshl 1 nb1) 1))) (fx= (fxand (fxshr a1 (fx- 60 nb1)) m1) m1))))
-                             (strbuf-push-byte! sb (fxand (fxshr e 8) 255))
-                             (dec32-fast-core (strbuf-push-byte! sb (fxand (fxshr e 8) 255)) lut s i-n a1 nb1))))
-                        ((and (fx= l1 0) (fx>= nb 13))
-                         (bind ((sym i64) (in2 i64) (a2 i64) (nb2 i64)) (dec32-long-sym lut s i-n acc nb)
-                           (cond ((fx>= sym 0) (dec32-fast-core (strbuf-push-byte! sb sym) lut s in2 a2 nb2))
-                                 ((fx= sym -1) sb)
-                                 (t (strbuf-new 0)))))
-                        ((fx> nb 7) (strbuf-new 0))
-                        (t (let ((mask (fx- (fxshl 1 nb) 1)))
-                             (if (fx= (fxand (fxshr acc (fx- 60 nb)) mask) mask) sb (strbuf-new 0)))))))))))))))
+      (if (fx<= nb 0)
+        sb
+        (let* ((e1 (i32-vec-ref lut (fxand (fxshr acc 47) 8191)))
+               (l2 (fxand e1 15)))
+          (if (and (fx>= e1 0) (fx<= l2 nb))
+            (let* ((nb1 (fx- nb l2)) (a1 (fxshl acc l2))
+                   (e2 (if (fx>= nb1 10) (i32-vec-ref lut (fxand (fxshr a1 47) 8191)) -1))
+                   (l2b (fxand e2 15)))
+              (if (and (fx>= e2 0) (fx<= l2b nb1))
+                (dec32-tail (strbuf-push-u32! sb (fxor (fxshr e1 15) (fxshl (fxshr e2 15) 16)))
+                            lut (fxshl a1 l2b) (fx- nb1 l2b))
+                (dec32-tail (strbuf-push-u16! sb (fxshr e1 15)) lut a1 nb1)))
+            (let ((l1 (fxand (fxshr e1 6) 15)))
+              (cond
+                ((and (fx> l1 0) (fx<= l1 nb))
+                 (dec32-tail (strbuf-push-byte! sb (fxand (fxshr e1 15) 255)) lut (fxshl acc l1) (fx- nb l1)))
+                ((and (fx= l1 0) (fx>= nb 13))
+                 (let ((r (dec32-tail-long lut acc nb)))
+                   (if (fx< r 0) (strbuf-new 0)
+                     (let ((l (fxshr r 16)))
+                       (dec32-tail (strbuf-push-byte! sb (fxand r 255)) lut (fxshl acc l) (fx- nb l))))))
+                ((fx> nb 7) (strbuf-new 0))
+                (t (let ((mask (fx- (fxshl 1 nb) 1)))
+                     (if (fx= (fxand (fxshr acc (fx- 60 nb)) mask) mask) sb (strbuf-new 0)))))))))))
+
+  ;; Cold non-inlined 14..30-bit long-symbol fallback for dec32-fast-core (0 calls on printable ASCII -> keeps dec32-fast-core tiny!).
+  (def- dec32-long-at ((lut i32-vec) (s str) (pos i64) (off i64)) -> i64
+    (if (fx< pos 0)
+      (dec32-long-at lut s 0 off)
+      (let* ((wl (u64-shl (u64-bswap (bytes-u64-at s pos)) (u64 off)))
+             (hit (long-scan32 lut (u64-fx (u64-shr wl 34) 1073741823) 14))
+             (l (fxand hit 31))
+             (sym (fxshr hit 5)))
+        (if (or (fx< hit 0) (fx= sym 256)) -1 (fxor sym (fxshl l 16))))))
+
+  ;; @opt-hot Strictly self-tail-recursive 4-GPR branchless bit-offset 64-bit u64 13-bit Huffman decoder (O(1) Wasm32 stack!):
+  ;; bit-n = bit(0..30) | n<<31; zero call overhead on 1-sym ASCII & direct tail-call to dec32-tail (zero dec32-tail-start hop!).
+  (def- dec32-fast-core ((sb !strbuf) (lut i32-vec) (s str) (bit-n i64)) -> !strbuf
+    (let* ((_g (i32-vec-ref lut 8544))
+           (bit (fxand bit-n 2147483647))
+           (n (fxshr bit-n 31))
+           (pos (fxshr bit 3)))
+      (if (and (fx<= (fx+ bit 52) (fxshl n 3)) (fx<= (fx+ pos 8) (len s)))
+        (let* ((w0 (u64-shl (u64-bswap (bytes-u64-at s pos)) (u64 (fxand bit 7))))
+               (e0 (u64 (i32-vec-ref lut (u64-fx (u64-shr w0 51) 8191))))
+               (w1 (u64-shl w0 e0))
+               (e1 (u64 (i32-vec-ref lut (u64-fx (u64-shr w1 51) 8191)))))
+          (cond
+            ((u64= (u64-shr (u64-or e0 e1) 63) 0)
+             (let* ((w01 (u64-or (u64-shr e0 15) (u64-shl (u64-shr e1 15) 16)))
+                    (bn1 (fx+ bit-n (u64-fx (u64+ e0 e1) 31)))
+                    (w2 (u64-shl w1 e1))
+                    (e2 (u64 (i32-vec-ref lut (u64-fx (u64-shr w2 51) 8191))))
+                    (w3 (u64-shl w2 e2))
+                    (e3 (u64 (i32-vec-ref lut (u64-fx (u64-shr w3 51) 8191)))))
+               (if (u64= (u64-shr (u64-or e2 e3) 63) 0)
+                 (let ((w64 (u64-or w01 (u64-or (u64-shl (u64-shr e2 15) 32) (u64-shl (u64-shr e3 15) 48))))
+                       (d23 (u64-fx (u64+ e2 e3) 31)))
+                   (dec32-fast-core (strbuf-push-u64! sb w64) lut s (fx+ bn1 d23)))
+                 (dec32-fast-core (strbuf-push-u32! sb (u64-fx w01 4294967295)) lut s bn1))))
+            ((u64= (u64-shr e0 63) 0)
+             (dec32-fast-core (strbuf-push-u16! sb (u64-fx (u64-shr e0 15) 65535)) lut s (fx+ bit-n (u64-fx e0 15))))
+            ((not (u64= (u64-and e0 15) 0))
+             (dec32-fast-core (strbuf-push-byte! sb (u64-fx (u64-shr e0 15) 255)) lut s (fx+ bit-n (u64-fx e0 15))))
+            (t
+             (let ((r (dec32-long-at lut s pos (fxand bit 7))))
+               (if (fx< r 0) (strbuf-new 0)
+                 (dec32-fast-core (strbuf-push-byte! sb (fxand r 255)) lut s (fx+ bit-n (fxshr r 16))))))))
+        (let ((nb (fx- (fxshl n 3) bit)))
+          (if (fx<= nb 0)
+            sb
+            (let ((acc (if (and (fx>= n 8) (fx<= n (len s)))
+                         (u64-fx (u64-shr (u64-shl (u64-bswap (bytes-u64-at s (fx- n 8))) (u64 (fx- 64 nb))) 4)
+                                 1152921504606846975)
+                         (fxshl (dec32-load-short s pos (fx- n pos)) (fxand bit 7)))))
+              (dec32-tail sb lut acc nb)))))))
 
   ;; Limit-checked Huffman decode loop on 13-bit i32-vec lut (used only when 2*m > lim, e.g. tight list-byte budgets).
   (def- dec32-lim ((lut i32-vec) (s str) (i-nb i64) (acc i64) (n-lim i64) (sb !strbuf)) -> (values str i64)
     (let ((nb (fxand i-nb 255)))
       (if (fx>= nb 13)
-        (let* ((e (i32-vec-ref lut (fxand (fxshr acc (fx- nb 13)) 8191))) (l1 (fxand (fxshr e 4) 15)))
+        (let* ((e (i32-vec-ref lut (fxand (fxshr acc (fx- nb 13)) 8191))) (l1 (fxand (fxshr e 6) 15)))
           (if (fx= l1 0)
             (let* ((i (fxshr i-nb 8)) (n (fxand n-lim 268435455)) (lim (fxshr n-lim 28))
                    (a0 (fxand acc (fx- (fxshl 1 nb) 1))))
@@ -848,8 +818,8 @@
                                         (strbuf-push-byte! sb (fxshr hit 5)))))))))
             (let ((l2 (fxand e 15)))
               (if (fx>= e 0)
-                (dec32-lim lut s (fxor (fxand i-nb -256) (fx- nb l2)) acc n-lim (strbuf-push-u16! sb (fxshr e 8)))
-                (dec32-lim lut s (fxor (fxand i-nb -256) (fx- nb l1)) acc n-lim (strbuf-push-byte! sb (fxand (fxshr e 8) 255)))))))
+                (dec32-lim lut s (fxor (fxand i-nb -256) (fx- nb l2)) acc n-lim (strbuf-push-u16! sb (fxshr e 15)))
+                (dec32-lim lut s (fxor (fxand i-nb -256) (fx- nb l1)) acc n-lim (strbuf-push-byte! sb (fxand (fxshr e 15) 255)))))))
         (let ((i (fxshr i-nb 8)) (n (fxand n-lim 268435455)) (lim (fxshr n-lim 28))
               (a0 (fxand acc (fx- (fxshl 1 nb) 1))))
           (cond ((fx<= (fx+ i 4) n)
@@ -861,19 +831,10 @@
   ;; Zero-cost narrowing of a statically fit61 u64 result to fixnum i64.
   (defmacro u64->fx (x) `(let ((uf--x (u64->i64 ,x))) (if (fixnump uf--x) uf--x 0)))
 
-  ;; @opt-hot Single-return fast Huffman decode for caller-prechecked non-empty slices (0 <= i < n <= len(s), n < 2^28, len(lut) >= 8545):
-  ;; pre-loads the first 56 bits (m >= 8 -> dec32-step52!) or 32 bits (m >= 4 -> dec32-step24!) before refilling.
+  ;; @opt-hot Single-return fast Huffman decode for caller-prechecked non-empty slices (0 <= i < n <= len(s), n < 2^28, len(lut) >= 8545).
   (def huff-decode-fast32-s-trusted ((lut i32-vec) (s str) (i i64) (n i64)) -> str
     (let ((m (fx- n i)))
-      (cond
-        ((fx>= m 8)
-         (strbuf-to-str (dec32-fast-core (strbuf-new (fx+ (fx+ m (fxshr m 1)) 4)) lut s
-                                         (fxor (fx+ i 7) (fxshl n 28))
-                                         (fxshl (u64->fx (u64-shr (u64-bswap (bytes-u64-at s i)) 8)) 4) 56)))
-        ((fx>= m 4)
-         (strbuf-to-str (dec32-fast-core (strbuf-new (fx+ (fx+ m (fxshr m 1)) 4)) lut s
-                                         (fxor (fx+ i 4) (fxshl n 28)) (fxshl (bytes-u32be-at s i) 28) 32)))
-        (t (strbuf-to-str (dec32-fast-core (strbuf-new (fx+ (fx+ m (fxshr m 1)) 4)) lut s (fxor i (fxshl n 28)) 0 0))))))
+      (strbuf-to-str (dec32-fast-core (strbuf-new (fx+ (fx+ m (fxshr m 1)) 4)) lut s (fxor (fxshl i 3) (fxshl n 31))))))
 
   ;; Single-return public fast Huffman decode for non-empty slices (0 <= i < n <= len(s), n <= 268435440, len(lut) >= 8545):
   ;; returns the decoded string directly, or "" on invalid bounds/LUT or any RFC 7541 Huffman error (zero multi-value wrapper overhead!).
@@ -881,7 +842,7 @@
     (let ((m (fx- n i)))
       (if (or (fx< i 0) (fx<= m 0) (fx> n (len s)) (fx> n 268435440) (fx< (i32-vec-len lut) 8545))
         ""
-        (strbuf-to-str (dec32-fast-core (strbuf-new (fx+ (fx+ m (fxshr m 1)) 4)) lut s (fxor i (fxshl n 28)) 0 0)))))
+        (strbuf-to-str (dec32-fast-core (strbuf-new (fx+ (fx+ m (fxshr m 1)) 4)) lut s (fxor (fxshl i 3) (fxshl n 31)))))))
 
   ;; Fast Huffman decode with no tight output cap (requires len(lut) >= 8545; calls dec32-fast-core directly).
   (def huff-decode-fast32 ((lut i32-vec) (s str) (i i64) (n i64)) -> (values str i64)
@@ -891,7 +852,7 @@
         ((fx= m 0) (if (or (fx< i 0) (fx> n (len s))) (values "" 3) (values "" 0)))
         ((or (fx< i 0) (fx> n (len s)) (fx< m 0)) (values "" 3))
         ((or (fx> n 268435440) (fx> (fxshl m 1) 268435440)) (values "" 4))
-        (t (let ((out (strbuf-to-str (dec32-fast-core (strbuf-new (fx+ (fx+ m (fxshr m 1)) 4)) lut s (fxor i (fxshl n 28)) 0 0))))
+        (t (let ((out (strbuf-to-str (dec32-fast-core (strbuf-new (fx+ (fx+ m (fxshr m 1)) 4)) lut s (fxor (fxshl i 3) (fxshl n 31))))))
              (if (fx> (len out) 0) (values out 0)
                (dec32-lim lut s (fxshl i 8) 0 (fxor n (fxshl 268435440 28)) (strbuf-new 16))))))))
 
@@ -905,7 +866,7 @@
         ((or (fx< lim 0) (fx> n 268435440) (fx> m (fxshr (fx+ (fx* cap 30) 7) 3))) (values "" 4))
         ((fx= m 0) (values "" 0))
         ((fx<= (fxshl m 1) cap)
-         (let ((out (strbuf-to-str (dec32-fast-core (strbuf-new want) lut s (fxor i (fxshl n 28)) 0 0))))
+         (let ((out (strbuf-to-str (dec32-fast-core (strbuf-new want) lut s (fxor (fxshl i 3) (fxshl n 31))))))
            (if (fx> (len out) 0) (values out 0)
              (dec32-lim lut s (fxshl i 8) 0 (fxor n (fxshl cap 28)) (strbuf-new 16)))))
         (t (dec32-lim lut s (fxshl i 8) 0 (fxor n (fxshl cap 28))
@@ -924,26 +885,26 @@
           (fxor (fxshl (i64-vec-ref lut (fx+ 4192 (fx+ (i64-vec-ref lut (fx+ 4160 l)) k))) 5) l)
           (long-scan lut w (fx+ l 1))))))
 
-  ;; Finishes the final nb < 12 bits on i64-vec lut (lut layout: l2 in bits 0..3, l1 in bits 4..7).
+  ;; Finishes the final nb < 12 bits on i64-vec lut.
   (def- dec-tail ((lut i64-vec) (acc i64) (nb i64) (lim i64) (sb !strbuf)) -> (values str i64)
     (if (fx= nb 0)
       (if (fx> (strbuf-len sb) lim) (values "" 4) (values (strbuf-to-str sb) 0))
       (let* ((e (i64-vec-ref lut (fxshl acc (fx- 12 nb))))
              (l2 (fxand e 15))
-             (l1 (fxand (fxshr e 4) 15)))
+             (l1 (fxand (fxshr e 6) 15)))
         (cond
           ((or (fx= l1 0) (fx> l1 nb)) (dec-end acc nb lim sb))
           ((and (fx>= e 0) (fx<= l2 nb))
            (let ((r (fx- nb l2)))
-             (dec-tail lut (fxand acc (fx- (fxshl 1 r) 1)) r lim (strbuf-push-u16! sb (fxshr e 8)))))
+             (dec-tail lut (fxand acc (fx- (fxshl 1 r) 1)) r lim (strbuf-push-u16! sb (fxshr e 15)))))
           (t (let ((r (fx- nb l1)))
-               (dec-tail lut (fxand acc (fx- (fxshl 1 r) 1)) r lim (strbuf-push-byte! sb (fxand (fxshr e 8) 255)))))))))
+               (dec-tail lut (fxand acc (fx- (fxshl 1 r) 1)) r lim (strbuf-push-byte! sb (fxand (fxshr e 15) 255)))))))))
 
   ;; Main decode loop on legacy i64-vec lut (self-tail-recursive for O(1) Wasm32 stack) using unmasked hot accumulator and full unpacked lim.
   (def- dec ((lut i64-vec) (s str) (i i64) (n i64) (acc i64) (nb i64) (sb !strbuf) (lim i64)) -> (values str i64)
     (if (fx>= nb 12)
       (let* ((e (i64-vec-ref lut (fxand (fxshr acc (fx- nb 12)) 4095)))
-             (l1 (fxand (fxshr e 4) 15)))
+             (l1 (fxand (fxshr e 6) 15)))
         (if (fx= l1 0)
           (let ((a0 (fxand acc (fx- (fxshl 1 nb) 1))))
             (if (and (fx< nb 30) (fx< i n))
@@ -959,8 +920,8 @@
                        (dec lut s i n (fxand a0 (fx- (fxshl 1 r) 1)) r (strbuf-push-byte! sb (fxshr hit 5)) lim)))))))
           (let ((l2 (fxand e 15)))
             (if (fx>= e 0)
-              (dec lut s i n acc (fx- nb l2) (strbuf-push-u16! sb (fxshr e 8)) lim)
-              (dec lut s i n acc (fx- nb l1) (strbuf-push-byte! sb (fxand (fxshr e 8) 255)) lim)))))
+              (dec lut s i n acc (fx- nb l2) (strbuf-push-u16! sb (fxshr e 15)) lim)
+              (dec lut s i n acc (fx- nb l1) (strbuf-push-byte! sb (fxand (fxshr e 15) 255)) lim)))))
       (let ((a0 (fxand acc (fx- (fxshl 1 nb) 1))))
         (cond
           ((fx<= (fx+ i 4) n)

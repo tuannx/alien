@@ -172,9 +172,17 @@
   ;; 3. Private Inline SIMD16 Macros & Cold Probe Loops
   ;; ==========================================================================
 
-  ;; Private macro: read 61-bit signed i64 from 8 little-endian bytes at byte offset off.
+  ;; Private macro: read 61-bit signed i64 from 8 little-endian bytes via single inline 64-bit load (0 BigInt boxing).
   (defmacro sw-rd64 (buf off)
-    `(sw-i64-from-u32s-expr (u8-vec-u32-at ,buf ,off) (u8-vec-u32-at ,buf (fx+ ,off 4))))
+    `(let ((x# (u64->i64 (u8-vec-u64-at ,buf ,off)))) (if (fixnump x#) x# 0)))
+
+  ;; Private macro: unboxed 64-bit key equality directly against 8 little-endian bytes at off (1 load, 0 shifts).
+  (defmacro sw-eq64 (buf off key)
+    `(u64= (u8-vec-u64-at ,buf ,off) (u64 ,key)))
+
+  ;; Private macro: read packed 55-bit header word (len | (growth_left << 32)) at offset 8 in one load (always fixnum).
+  (defmacro sw-rd-hdr8 (buf)
+    `(let ((x# (u64->i64 (u8-vec-u64-at ,buf 8)))) (if (fixnump x#) x# 0)))
 
   ;; Private macro: in-place commit of control tag, key, val, and packed (len | growth_left << 32) via 64-bit stores.
   (defmacro sw-write-entry! (buf gmask slot h2 key val hdr8)
@@ -191,18 +199,17 @@
   ;; Private macro: in-place erase of slot with EMPTY/DELETED tag and packed (len - 1 | (gl + has-e) << 32).
   (defmacro sw-erase-slot! (buf slot has-e)
     `(let* ((he# ,has-e) (ntag# (if he# (sw-empty-tag-expr) (sw-deleted-tag-expr)))
-            (nlen# (fx- (u8-vec-u32-at ,buf 8) 1))
-            (gl# (u8-vec-u32-at ,buf 12))
-            (ngl# (if he# (fx+ gl# 1) gl#))
+            (hdr8# (sw-rd-hdr8 ,buf))
+            (nhdr8# (if he# (fx+ hdr8# 4294967295) (fx- hdr8# 1)))
             ((b1# !u8-vec) (u8-vec-set ,buf (sw-ctrl-off-expr ,slot) ntag#)))
-       (u8-vec-set-u64 b1# 8 (fxor nlen# (fxshl ngl# 32)))))
+       (u8-vec-set-u64 b1# 8 nhdr8#)))
 
   ;; Scan remaining candidate bits in a 16-bit SIMD match mask cm; returns slot >= 0 or -1.
   (def- check-cm ((buf &u8-vec) (gmask i64) (base i64) (cm i64) (key i64)) -> i64
     (if (fx= cm 0)
       -1
       (let* ((slot (fx+ base (i64-ctz cm))) (off (sw-kv-off-expr gmask slot)))
-        (if (fx= (sw-rd64 buf off) key) slot (check-cm buf gmask base (sw-clear-lsb-expr cm) key)))))
+        (if (sw-eq64 buf off key) slot (check-cm buf gmask base (sw-clear-lsb-expr cm) key)))))
 
   ;; Cold multi-group triangular SIMD16 lookup loop; returns matching slot >= 0 or -1 on empty.
   (def- find-slow ((buf &u8-vec) (gmask i64) (h2 i64) (key i64) (g i64) (step i64)) -> i64
@@ -252,7 +259,7 @@
         ((or (fx> pstep ngmask) (fx>= pstep 524288)) (error "swiss_map: corrupt arena"))
         (t (rehash-find-slot dst ngmask (sw-next-group-expr pg pstep ngmask) (fx+ pstep 1))))))
 
-  ;; Copy all live entries from old into fresh dst via one self-tail SIMD16 loop (O(1) stack, zero re-hash on collision).
+  ;; Copy all live entries from old into fresh dst via one self-tail SIMD16 loop (inline 16B copy, O(1) stack).
   (def- rehash-loop ((old &u8-vec) (dst !u8-vec) (cur !i64-vec)
                      (base i64) (fm i64) (ocap i64) (ogmask i64) (ngmask i64)) -> !u8-vec
     (if (fx= fm 0)
@@ -263,15 +270,17 @@
             (rehash-loop old dst cur (fx+ base 16) 0 ocap ogmask ngmask)
             (rehash-loop old dst cur base fm0 ocap ogmask ngmask))))
       (let* ((i (fx+ base (i64-ctz fm))) (ooff (sw-kv-off-expr ogmask i))
-             (h (swiss-hash (sw-rd64 old ooff)))
+             (k (sw-rd64 old ooff)) (v (sw-rd64 old (sw-kv-val-off-expr ooff)))
+             (h (sw-hash-expr k))
              (h1 (sw-h1-expr h ngmask)) (h2 (sw-h2-expr h))
              (dbase (sw-group-base-expr h1)) (av (sw-msb16-avail-expr dst (sw-ctrl-off-expr dbase))))
         (if (not (fx= av 0))
           (let* ((slot (fx+ dbase (i64-ctz av))) (noff (sw-kv-off-expr ngmask slot))
                  ((d0 !u8-vec) (u8-vec-set dst (sw-ctrl-off-expr slot) h2))
-                 ((d1 !u8-vec) (u8-vec-copy d0 noff old ooff 16))
+                 ((d1 !u8-vec) (u8-vec-set-u64 d0 noff k))
+                 ((d2 !u8-vec) (u8-vec-set-u64 d1 (sw-kv-val-off-expr noff) v))
                  (fm1 (sw-clear-lsb-expr fm)))
-            (rehash-loop old d1 cur (if (fx= fm1 0) (fx+ base 16) base) fm1 ocap ogmask ngmask))
+            (rehash-loop old d2 cur (if (fx= fm1 0) (fx+ base 16) base) fm1 ocap ogmask ngmask))
           (let* (((c0 !i64-vec) (if (fx= (i64-vec-len cur) 0) (i64-vec-make (fx+ ngmask 1) 0) cur))
                  (c (i64-vec-ref c0 h1))
                  (res (cond
@@ -281,10 +290,11 @@
                  (slot (fxand res 16777215)) (pstep (fxshr res 24)) (pg (fxshr slot 4))
                  (noff (sw-kv-off-expr ngmask slot))
                  ((d0 !u8-vec) (u8-vec-set dst (sw-ctrl-off-expr slot) h2))
-                 ((d1 !u8-vec) (u8-vec-copy d0 noff old ooff 16))
+                 ((d1 !u8-vec) (u8-vec-set-u64 d0 noff k))
+                 ((d2 !u8-vec) (u8-vec-set-u64 d1 (sw-kv-val-off-expr noff) v))
                  ((c1 !i64-vec) (i64-vec-set c0 h1 (fxor pstep (fxshl pg 24))))
                  (fm1 (sw-clear-lsb-expr fm)))
-            (rehash-loop old d1 c1 (if (fx= fm1 0) (fx+ base 16) base) fm1 ocap ogmask ngmask))))))
+            (rehash-loop old d2 c1 (if (fx= fm1 0) (fx+ base 16) base) fm1 ocap ogmask ngmask))))))
 
   ;; Allocate a rehashed arena of capacity ncap containing all live entries from old.
   (def- rehash-arena ((old &u8-vec) (ncap i64)) -> !u8-vec
@@ -296,6 +306,15 @@
                ((d1 !u8-vec) (u8-vec-set-u64 d0 8 (fxor nlen (fxshl (fx- (swiss-max-load ncap) nlen) 32))))
                ((cur !i64-vec) (i64-vec-make 0 0)))
           (rehash-loop old d1 cur 0 0 ocap ogmask ngmask)))))
+
+  ;; Insert a brand-new absent (key, val) into a freshly rehashed tombstone-free arena (MSB16 only, zero key compares).
+  (def- put-after-rehash! ((buf !u8-vec) (key i64) (val i64) (h i64)) -> !u8-vec
+    (let* ((gmask (u8-vec-u32-at buf 4))
+           (h1 (sw-h1-expr h gmask)) (h2 (sw-h2-expr h))
+           (res (rehash-find-slot buf gmask h1 1))
+           (slot (fxand res 16777215))
+           (hdr8 (sw-rd-hdr8 buf)))
+      (sw-write-entry! buf gmask slot h2 key val (fx- hdr8 4294967295))))
 
   ;; Portable byte-by-byte group scan for the Dual-Body reference oracle get-or-ref.
   (def- scan-grp-ref ((buf &u8-vec) (gmask i64) (base i64) (j i64) (h2 i64) (key i64) (saw-e bool)) -> i64
@@ -346,10 +365,9 @@
            (cm (sw-eq16-h2-expr buf co (sw-h2s-h2-expr h2s))))
       (cond
         ((not (fx= cm 0))
-         (let* ((off (sw-kv-off-expr gmask (fx+ base (i64-ctz cm))))
-                (k (sw-rd64 buf off)) (v (sw-rd64 buf (sw-kv-val-off-expr off))))
+         (let ((off (sw-kv-off-expr gmask (fx+ base (i64-ctz cm)))))
            (cond
-             ((fx= k key) v)
+             ((sw-eq64 buf off key) (sw-rd64 buf (sw-kv-val-off-expr off)))
              ((not (fx= (sw-clear-lsb-expr cm) 0)) (get-or-next-coll buf key default gmask g h2s))
              ((not (fx= (sw-eq16-empty-expr buf co) 0)) default)
              (t
@@ -377,29 +395,28 @@
 
   ;; Hot borrowed-buffer implementation of get-or (peeled group 0 SIMD16, lazy EMPTY on miss, zero-rehash 5-arg tail).
   (def- get-or-buf ((buf &u8-vec) (key i64) (default i64)) -> i64
-    (let* ((gmask (u8-vec-u32-at buf 4)) (h (swiss-hash key))
+    (let* ((gmask (u8-vec-u32-at buf 4)) (h (sw-hash-expr key))
            (base (sw-group-base-expr (sw-h1-expr h gmask))) (co (sw-ctrl-off-expr base))
            (cm (sw-eq16-h2-expr buf co (sw-h2-expr h))))
       (if (fx= cm 0)
         (if (not (fx= (sw-eq16-empty-expr buf co) 0)) default (get-or-ovf buf key default gmask h))
-        (let* ((off (sw-kv-off-expr gmask (fx+ base (i64-ctz cm))))
-               (k (sw-rd64 buf off)) (v (sw-rd64 buf (sw-kv-val-off-expr off))))
+        (let ((off (sw-kv-off-expr gmask (fx+ base (i64-ctz cm)))))
           (cond
-            ((fx= k key) v)
+            ((sw-eq64 buf off key) (sw-rd64 buf (sw-kv-val-off-expr off)))
             ((not (fx= (sw-clear-lsb-expr cm) 0)) (get-or-coll buf key default gmask h))
             ((not (fx= (sw-eq16-empty-expr buf co) 0)) default)
             (t (get-or-ovf buf key default gmask h)))))))
 
   ;; Borrowed-buffer implementation of the portable byte-by-byte oracle get-or-ref.
   (def- get-or-ref-buf ((buf &u8-vec) (key i64) (default i64)) -> i64
-    (let* ((gmask (u8-vec-u32-at buf 4)) (h (swiss-hash key))
+    (let* ((gmask (u8-vec-u32-at buf 4)) (h (sw-hash-expr key))
            (slot (find-ref-loop buf gmask (sw-h2-expr h) key (sw-h1-expr h gmask) 1)))
       (if (fx>= slot 0) (sw-rd64 buf (sw-val-off-expr gmask slot)) default)))
 
   ;; Borrowed-buffer implementation of nullable get (peeled group 0 SIMD16, lazy EMPTY on miss).
   (def- get-buf ((buf &u8-vec) (key i64)) -> (? i64)
     (let* ((gmask (u8-vec-u32-at buf 4))
-           (h (swiss-hash key))
+           (h (sw-hash-expr key))
            (h2 (sw-h2-expr h))
            (g0 (sw-h1-expr h gmask))
            (base (sw-group-base-expr g0))
@@ -412,10 +429,9 @@
           (t
            (let ((slot (find-slow buf gmask h2 key (sw-next-group-expr g0 1 gmask) 2)))
              (if (fx>= slot 0) (sw-rd64 buf (sw-val-off-expr gmask slot)) nil))))
-        (let* ((off (sw-kv-off-expr gmask (fx+ base (i64-ctz cm))))
-               (k (sw-rd64 buf off)) (v (sw-rd64 buf (sw-kv-val-off-expr off))))
+        (let ((off (sw-kv-off-expr gmask (fx+ base (i64-ctz cm)))))
           (cond
-            ((fx= k key) v)
+            ((sw-eq64 buf off key) (sw-rd64 buf (sw-kv-val-off-expr off)))
             ((not (fx= (sw-clear-lsb-expr cm) 0))
              (let ((slot (find-slow buf gmask h2 key g0 1)))
                (if (fx>= slot 0) (sw-rd64 buf (sw-val-off-expr gmask slot)) nil)))
@@ -427,7 +443,7 @@
   ;; Borrowed-buffer implementation of membership predicate has? (peeled group 0 SIMD16, lazy EMPTY on miss).
   (def- has-buf? ((buf &u8-vec) (key i64)) -> bool
     (let* ((gmask (u8-vec-u32-at buf 4))
-           (h (swiss-hash key))
+           (h (sw-hash-expr key))
            (h2 (sw-h2-expr h))
            (g0 (sw-h1-expr h gmask))
            (base (sw-group-base-expr g0))
@@ -441,7 +457,7 @@
            (fx>= (find-slow buf gmask h2 key (sw-next-group-expr g0 1 gmask) 2) 0)))
         (let ((off (sw-kv-off-expr gmask (fx+ base (i64-ctz cm)))))
           (cond
-            ((fx= (sw-rd64 buf off) key) t)
+            ((sw-eq64 buf off key) t)
             ((not (fx= (sw-clear-lsb-expr cm) 0)) (fx>= (find-slow buf gmask h2 key g0 1) 0))
             ((not (fx= (sw-eq16-empty-expr buf co) 0)) nil)
             ((fx> 1 gmask) (error "swiss_map: corrupt arena"))
@@ -450,21 +466,21 @@
   ;; Cold fallback for put! handling multi-group probes, multi-H2 collisions, and rehashes.
   (def- put-slow! ((buf !u8-vec) (key i64) (val i64)) -> !u8-vec
     (let* ((cap (u8-vec-u32-at buf 0)) (gmask (u8-vec-u32-at buf 4))
-           (nlen0 (u8-vec-u32-at buf 8)) (gl (u8-vec-u32-at buf 12))
-           (h (swiss-hash key)) (h2 (sw-h2-expr h))
+           (hdr8 (sw-rd-hdr8 buf)) (nlen0 (fxand hdr8 4294967295)) (gl (fxshr hdr8 32))
+           (h (sw-hash-expr key)) (h2 (sw-h2-expr h))
            (r (find-put-slow buf gmask h2 key (sw-h1-expr h gmask) 1)))
       (if (fx>= r 0)
         (sw-write-val! buf (sw-val-off-expr gmask r) val)
         (let* ((slot (fx- -1 r)) (was-empty (fx= (u8-vec-ref buf (sw-ctrl-off-expr slot)) (sw-empty-tag-expr))))
           (if (and was-empty (fx= gl 0))
-            (let (((b1 !u8-vec) (rehash-arena buf (swiss-rehash-cap nlen0 cap))))
-              (put-slow! b1 key val))
+            (put-after-rehash! (rehash-arena buf (swiss-rehash-cap nlen0 cap)) key val h)
             (sw-write-entry! buf gmask slot h2 key val
-                             (fxor (fx+ nlen0 1) (fxshl (if was-empty (fx- gl 1) gl) 32))))))))
+                             (if was-empty (fx- hdr8 4294967295) (fx+ hdr8 1))))))))
 
   ;; Zero-rehash 6-arg put! continuation starting at group 1 when group 0 had cm == 0 and em == 0.
   (def- put-ovf! ((buf !u8-vec) (key i64) (val i64) (gmask i64) (h i64) (fd1 i64)) -> !u8-vec
-    (let* ((cap (u8-vec-u32-at buf 0)) (nlen0 (u8-vec-u32-at buf 8)) (gl (u8-vec-u32-at buf 12))
+    (let* ((cap (u8-vec-u32-at buf 0)) (hdr8 (sw-rd-hdr8 buf))
+           (nlen0 (fxand hdr8 4294967295)) (gl (fxshr hdr8 32))
            (g0 (sw-h1-expr h gmask)) (h2 (sw-h2-expr h)))
       (if (fx> 1 gmask)
         (error "swiss_map: corrupt arena")
@@ -473,34 +489,30 @@
             (sw-write-val! buf (sw-val-off-expr gmask r) val)
             (let* ((slot (fx- -1 r)) (was-empty (fx= (u8-vec-ref buf (sw-ctrl-off-expr slot)) (sw-empty-tag-expr))))
               (if (and was-empty (fx= gl 0))
-                (let (((b1 !u8-vec) (rehash-arena buf (swiss-rehash-cap nlen0 cap))))
-                  (put-slow! b1 key val))
+                (put-after-rehash! (rehash-arena buf (swiss-rehash-cap nlen0 cap)) key val h)
                 (sw-write-entry! buf gmask slot h2 key val
-                                 (fxor (fx+ nlen0 1) (fxshl (if was-empty (fx- gl 1) gl) 32))))))))))
+                                 (if was-empty (fx- hdr8 4294967295) (fx+ hdr8 1))))))))))
 
-  ;; Secondary 6-arg put! path when group 0 has an H2 match: fast updates and single-H2-collision inserts.
+  ;; Secondary 6-arg put! path when group 0 has an H2 match whose lane 0 missed: single-H2-collision insert or slow path.
   (def- put-cm! ((buf !u8-vec) (key i64) (val i64) (gmask i64) (h i64) (cm i64)) -> !u8-vec
-    (let* ((base (sw-group-base-expr (sw-h1-expr h gmask)))
-           (slot0 (fx+ base (i64-ctz cm))) (off0 (sw-kv-off-expr gmask slot0)))
-      (cond
-        ((fx= (sw-rd64 buf off0) key) (sw-write-val! buf (sw-kv-val-off-expr off0) val))
-        ((fx= (sw-clear-lsb-expr cm) 0)
-         (let* ((co (sw-ctrl-off-expr base)) (av (sw-msb16-avail-expr buf co)) (em (sw-eq16-empty-expr buf co)))
-           (if (fx= em 0)
-             (put-ovf! buf key val gmask h (if (fx= av 0) 0 (fx+ (fx+ base (i64-ctz av)) 1)))
-             (let ((dm (sw-del16-expr av em)) (gl (u8-vec-u32-at buf 12)))
-               (if (and (fx= dm 0) (fx= gl 0))
-                 (put-slow! buf key val)
-                 (let* ((use-d (not (fx= dm 0)))
-                        (slot (fx+ base (i64-ctz (if use-d dm em))))
-                        (ngl (if use-d gl (fx- gl 1)))
-                        (nlen (fx+ (u8-vec-u32-at buf 8) 1)))
-                   (sw-write-entry! buf gmask slot (sw-h2-expr h) key val (fxor nlen (fxshl ngl 32)))))))))
-        (t (put-slow! buf key val)))))
+    (if (not (fx= (sw-clear-lsb-expr cm) 0))
+      (put-slow! buf key val)
+      (let* ((base (sw-group-base-expr (sw-h1-expr h gmask)))
+             (co (sw-ctrl-off-expr base)) (av (sw-msb16-avail-expr buf co)) (em (sw-eq16-empty-expr buf co)))
+        (if (fx= em 0)
+          (put-ovf! buf key val gmask h (if (fx= av 0) 0 (fx+ (fx+ base (i64-ctz av)) 1)))
+          (let* ((dm (sw-del16-expr av em)) (hdr8 (sw-rd-hdr8 buf)) (gl (fxshr hdr8 32)))
+            (if (and (fx= dm 0) (fx= gl 0))
+              (put-after-rehash! (rehash-arena buf (swiss-rehash-cap (fxand hdr8 4294967295) (u8-vec-u32-at buf 0)))
+                                 key val h)
+              (let* ((use-d (not (fx= dm 0)))
+                     (slot (fx+ base (i64-ctz (if use-d dm em)))))
+                (sw-write-entry! buf gmask slot (sw-h2-expr h) key val
+                                 (if use-d (fx+ hdr8 1) (fx- hdr8 4294967295))))))))))
 
   ;; Cold fallback for del! when key lies beyond group 0 or collides on multiple H2 matches.
   (def- del-slow! ((buf !u8-vec) (key i64)) -> !u8-vec
-    (let* ((gmask (u8-vec-u32-at buf 4)) (h (swiss-hash key))
+    (let* ((gmask (u8-vec-u32-at buf 4)) (h (sw-hash-expr key))
            (slot (find-slow buf gmask (sw-h2-expr h) key (sw-h1-expr h gmask) 1)))
       (if (fx< slot 0)
         buf
@@ -556,44 +568,46 @@
   (def put! ((m SwissMapI64) (key i64) (val i64)) -> SwissMapI64
     (let* (((buf !u8-vec) (swissmapi64-val m))
            (gmask (u8-vec-u32-at buf 4))
-           (h (swiss-hash key)) (h2 (sw-h2-expr h))
+           (h (sw-hash-expr key)) (h2 (sw-h2-expr h))
            (base (sw-group-base-expr (sw-h1-expr h gmask))) (co (sw-ctrl-off-expr base))
-           (cm (sw-eq16-h2-expr buf co h2))
-           (av (sw-msb16-avail-expr buf co))
-           (em (sw-eq16-empty-expr buf co)))
+           (cm (sw-eq16-h2-expr buf co h2)))
       (make-swissmapi64
         (if (fx= cm 0)
-          (if (fx= em 0)
-            (put-ovf! buf key val gmask h (if (fx= av 0) 0 (fx+ (fx+ base (i64-ctz av)) 1)))
-            (let* ((dm (sw-del16-expr av em)) (gl (u8-vec-u32-at buf 12)))
-              (if (and (fx= dm 0) (fx= gl 0))
-                (put-slow! buf key val)
-                (let* ((use-d (not (fx= dm 0)))
-                       (slot (fx+ base (i64-ctz (if use-d dm em))))
-                       (ngl (if use-d gl (fx- gl 1)))
-                       (nlen (fx+ (u8-vec-u32-at buf 8) 1)))
-                  (sw-write-entry! buf gmask slot h2 key val (fxor nlen (fxshl ngl 32)))))))
-          (put-cm! buf key val gmask h cm)))))
+          (let ((av (sw-msb16-avail-expr buf co))
+                (em (sw-eq16-empty-expr buf co)))
+            (if (fx= em 0)
+              (put-ovf! buf key val gmask h (if (fx= av 0) 0 (fx+ (fx+ base (i64-ctz av)) 1)))
+              (let* ((dm (sw-del16-expr av em)) (hdr8 (sw-rd-hdr8 buf)) (gl (fxshr hdr8 32)))
+                (if (and (fx= dm 0) (fx= gl 0))
+                  (put-after-rehash! (rehash-arena buf (swiss-rehash-cap (fxand hdr8 4294967295) (u8-vec-u32-at buf 0)))
+                                     key val h)
+                  (let* ((use-d (not (fx= dm 0)))
+                         (slot (fx+ base (i64-ctz (if use-d dm em)))))
+                    (sw-write-entry! buf gmask slot h2 key val
+                                     (if use-d (fx+ hdr8 1) (fx- hdr8 4294967295))))))))
+          (let ((off0 (sw-kv-off-expr gmask (fx+ base (i64-ctz cm)))))
+            (if (sw-eq64 buf off0 key)
+              (sw-write-val! buf (sw-kv-val-off-expr off0) val)
+              (put-cm! buf key val gmask h cm)))))))
 
   ;; Delete key in place via affine FBIP, reclaiming EMPTY directly when its group already has one.
   (def del! ((m SwissMapI64) (key i64)) -> SwissMapI64
     (let* (((buf !u8-vec) (swissmapi64-val m))
            (gmask (u8-vec-u32-at buf 4))
-           (h (swiss-hash key))
+           (h (sw-hash-expr key))
            (base (sw-group-base-expr (sw-h1-expr h gmask)))
            (co (sw-ctrl-off-expr base))
-           (cm (sw-eq16-h2-expr buf co (sw-h2-expr h)))
-           (em (sw-eq16-empty-expr buf co)))
+           (cm (sw-eq16-h2-expr buf co (sw-h2-expr h))))
       (make-swissmapi64
         (if (fx= cm 0)
-          (if (not (fx= em 0)) buf (del-ovf! buf key gmask h))
+          (if (not (fx= (sw-eq16-empty-expr buf co) 0)) buf (del-ovf! buf key gmask h))
           (let* ((slot (fx+ base (i64-ctz cm)))
                  (off (sw-kv-off-expr gmask slot)))
             (cond
-              ((fx= (sw-rd64 buf off) key)
-               (sw-erase-slot! buf slot (not (fx= em 0))))
+              ((sw-eq64 buf off key)
+               (sw-erase-slot! buf slot (not (fx= (sw-eq16-empty-expr buf co) 0))))
               ((not (fx= (sw-clear-lsb-expr cm) 0)) (del-slow! buf key))
-              ((not (fx= em 0)) buf)
+              ((not (fx= (sw-eq16-empty-expr buf co) 0)) buf)
               (t (del-ovf! buf key gmask h))))))))
 
   ;; Clear all entries in place while retaining the allocated capacity and restoring growth_left.

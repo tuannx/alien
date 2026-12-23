@@ -1,6 +1,6 @@
 # AlienOS Capstone Design: Unified Boot-to-Desktop-App Vertical Slice on `unified_x64`
 
-- **Status:** Shipped / Archived Historical Design Record (v16 approved and implemented across Waves 1-4 + W23A maturation on `main`; extended by [AlienOS Capstone V2.1](alien-os-capstone-v21-design.md); verified by `make test-os-capstone`, `make verify-os-capstone`, and [`bench/alien_os/capstone/results.json`](../../../bench/alien_os/capstone/results.json)).
+- **Status:** Shipped / Archived Historical Design Record (implemented across Waves 1-4 + W23A maturation on `main`; extended by [AlienOS Capstone V2.1](alien-os-capstone-v21-design.md); verified by `make test-os-capstone`, `make verify-os-capstone`, and [`bench/alien_os/capstone/results.json`](../../../bench/alien_os/capstone/results.json)).
 - **Profile:** `CAPSTONE-KVM-V1` (KVM virtualized integration profile on [`examples/alien_os/unified_x64/`](../../../examples/alien_os/unified_x64/README.md), `AOSU1` tier `6 = T3-HW`, `device_class = 0x43415031`, `AOSN1` `PROFILE-T3-HW` + `BACKEND-NATIVE`, Ring-3 isolation, one-shot `Cap32`, zero-copy linear moved-page IPC).
 - **Builds On (Unmodified Peer Kernels):** [`alien-os-design.md`](alien-os-design.md), [`alien-fs-proven-access-design.md`](alien-fs-proven-access-design.md), [`alien-os-hw-hal-design.md`](alien-os-hw-hal-design.md), [`alien-os-boot-pkg-keystore-design.md`](alien-os-boot-pkg-keystore-design.md), [`alien-os-desktop-shell-design.md`](alien-os-desktop-shell-design.md), [`alien-os-networking-design.md`](alien-os-networking-design.md), [`docs/os-formal.md`](../../os-formal.md).
 - **Hard Boundaries:** `CRYPTO_HITS = 0`, zero edits to peer-owned `lib/os_*` decision kernels, Wave R0 caps (`0` waivers), fail-closed `--require-kvm`, pure ASCII, zero tables.
@@ -11,7 +11,8 @@
 
 ### 1.1 Goals
 
-1. **End-to-end Boot-to-Desktop-App vertical slice (`CAPSTONE-KVM-V1`):** boot `examples/alien_os/unified_x64/` under rootless `/dev/kvm` (1-4 vCPUs) across certified Boot Stage 1 (`AOSC`/`AOST1`/`AOSU1`/`AOSA1`/`AOSI1`), VirtIO-Blk persistent AlienFS (`40 = blk_drv`, `3 = files`), VirtIO-GPU/Input trusted desktop (`14 = display`), gesture-gated consent + owner-minted one-shot `Cap32`, and provenance-checked LAN UDP export (`6 = alien-pic -> 1 = NetBroker -> 46 = nic_drv`) with zero-copy linear moved-page IPC (`ERR_MOVED`).
+1. **End-to-end Boot-to-Desktop-App vertical slice (`CAPSTONE-KVM-V1`):** boot `examples/alien_os/unified_x64/` under rootless `/dev/kvm` (1-4 vCPUs) across certified Boot Stage 1 (`AOSC`/`AOST1`/`AOSU1`/`AOSA1`/`AOSI1`), VirtIO-Blk persistent AlienFS (`40 = blk_drv`, `3 = files`), and VirtIO-GPU/Input trusted desktop (`14 = display`).
+   It adds gesture-gated consent + owner-minted one-shot `Cap32` and provenance-checked LAN UDP export (`6 = alien-pic -> 1 = NetBroker -> 46 = nic_drv`) with zero-copy linear moved-page IPC (`ERR_MOVED`).
 2. **Offline pure-Alien packer (`tools/os_capstone_pack.aln`) + freestanding Typed Alien-S in-guest leaves:** runs unmodified peer validators offline to emit `capstone_disk.img` and executes `--strict-unpriv` verified freestanding Typed Alien-S decision leaves in guest Ring-0/Ring-3.
 3. **Three-tier verification:** Lean 4 extraction + refinement proofs (`make verify-os-capstone`), differential tests against pure `lib/os_*` modules, and live `--require-kvm` adversarial negative tests.
 
@@ -23,7 +24,7 @@
 
 ### 1.3 Peer Ownership Matrix
 
-Consumes AlienFS, HW-HAL, Boot-Pkg, Desktop Shell, AlienNet, and `lib/os_sys.aln` (28 canonical error codes, 52-bit counter bound) strictly read-only with zero edits to peer kernels.
+Consumes AlienFS, HW-HAL, Boot-Pkg, Desktop Shell, AlienNet, and `lib/os/sys.aln` (28 canonical error codes, 52-bit counter bound) strictly read-only with zero edits to peer kernels.
 
 ---
 
@@ -63,7 +64,8 @@ Xen PVH 4-vCPU boot (`SMEP`/`SMAP`/`UMIP`/`PCID`/`XSAVE`, W^X, unmapped page 0) 
 
 ### 3.4 Demo Phase 4: Provenance-Checked UDP Export & Linear IPC (`6 = alien-pic` -> `1 = NetBroker` <-> `3 = files` -> `46 = nic_drv`)
 
-`alien-pic` calls `OP_NET_CONSENT_UDP_SEND`; `NetBroker` fetches the pinned photo version from `files`, runs read-only authority/zone/provenance/epoch checks (Step A) and pre-burn resource reservation (Step B) before atomic `Cap32` burn + TX arm (Step C) inside `NetSlotLock -> DomainProvLock -> FrameLock -> PermitLock`, signals `nic_drv` via one-way `OP_NIC_TX_RX_CTRL`, verifies `"AOSRCPT1"` receipt from `10.42.0.1:4242`, merges `ingress_sinks = 23` provenance into `alien-pic` before publishing the outcome, and renders the final `320x200` scanout PPM.
+`alien-pic` calls `OP_NET_CONSENT_UDP_SEND`; `NetBroker` fetches the pinned photo version from `files`, runs read-only authority/zone/provenance/epoch checks (Step A) and pre-burn resource reservation (Step B) before atomic `Cap32` burn + TX arm (Step C) inside `NetSlotLock -> DomainProvLock -> FrameLock -> PermitLock`.
+It then signals `nic_drv` via one-way `OP_NIC_TX_RX_CTRL`, verifies `"AOSRCPT1"` receipt from `10.42.0.1:4242`, merges `ingress_sinks = 23` provenance into `alien-pic` before publishing the outcome, and renders the final `320x200` scanout PPM.
 
 ---
 
@@ -79,7 +81,7 @@ Fixed 4 KiB linear-page IPC message opcodes across `files` (`OP_FS_*`), `display
 
 ### 4.3 Deterministic Error Mapping & Outcome Precedence
 
-Zero new `os_sys` error codes (maps Layer-0 `AOS_E*` deterministically onto the 28 canonical codes). Fixed precedence: (1) malformed ABI -> `ERR_ARG`, (2) stale `dom_gen`/`ReplyTicket`/`dep_obs`/`SpaceEpoch` -> `ERR_STALE`, (3) burned/revoked `Cap32` or cancelled ticket -> `ERR_REVOKED` (with anti-oracle `ERR_PERM` for foreign handles), (4) missing cap / `K18` / quarantined -> `ERR_PERM`, (5) quota/saturation -> `ERR_LIMIT`.
+Zero new `os.sys` error codes (maps Layer-0 `AOS_E*` deterministically onto the 28 canonical codes). Fixed precedence: (1) malformed ABI -> `ERR_ARG`, (2) stale `dom_gen`/`ReplyTicket`/`dep_obs`/`SpaceEpoch` -> `ERR_STALE`, (3) burned/revoked `Cap32` or cancelled ticket -> `ERR_REVOKED` (with anti-oracle `ERR_PERM` for foreign handles), (4) missing cap / `K18` / quarantined -> `ERR_PERM`, (5) quota/saturation -> `ERR_LIMIT`.
 
 ### 4.4 Deterministic Limits, Per-Device DMA Isolation & Memory/Page Budgets
 
@@ -101,7 +103,7 @@ Wired into `make verify-os-capstone` and `make verify`:
 
 ### 5.3 Explicit TCB Assumptions & Residuals
 
-Enumerates host Linux + KVM + `kvm_unified` VMM, Xen PVH kernel load, `D1..D4` test-build adapters, `C-PQ1` in-guest ML-DSA-65 deferral, and physical side-channel boundaries honestly.
+Enumerates host Linux + KVM + `kvm_unified` VMM, Xen PVH kernel load, `D1..D4` test-build adapters, `C-PQ1` in-guest ML-DSA-65 deferral, and physical side-channel boundaries.
 
 ---
 

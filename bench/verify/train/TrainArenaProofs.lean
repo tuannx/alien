@@ -35,23 +35,17 @@ theorem alignUp256_mod (n : Nat) : alignUp256 n % 256 = 0 := by
   unfold alignUp256; exact Nat.mul_mod_left _ _
 
 theorem alignUp256_ge (n : Nat) : n ≤ alignUp256 n := by
-  unfold alignUp256
-  have h1 := Nat.div_add_mod (n + 255) 256
-  have h2 := Nat.mod_lt (n + 255) (show 0 < 256 by omega)
-  omega
+  unfold alignUp256; omega
 
 theorem alignUp256_lt (n : Nat) : alignUp256 n < n + 256 := by
-  unfold alignUp256
-  have h1 := Nat.div_add_mod (n + 255) 256
-  omega
+  unfold alignUp256; omega
 
 theorem alignUp256_mono {a b : Nat} (h : a ≤ b) : alignUp256 a ≤ alignUp256 b := by
   unfold alignUp256
   exact Nat.mul_le_mul_right 256 (Nat.div_le_div_right (by omega))
 
 theorem alignUp256_of_aligned {n : Nat} (h : n % 256 = 0) : alignUp256 n = n := by
-  have h1 := alignUp256_ge n; have h2 := alignUp256_lt n; have h3 := alignUp256_mod n
-  omega
+  simp [alignUp256] <;> omega
 
 theorem alignUp256_idem (n : Nat) : alignUp256 (alignUp256 n) = alignUp256 n :=
   alignUp256_of_aligned (alignUp256_mod n)
@@ -60,15 +54,10 @@ theorem alignUp128_mod (n : Nat) : alignUp128 n % 128 = 0 := by
   unfold alignUp128; exact Nat.mul_mod_left _ _
 
 theorem alignUp128_ge (n : Nat) : n ≤ alignUp128 n := by
-  unfold alignUp128
-  have h1 := Nat.div_add_mod (n + 127) 128
-  have h2 := Nat.mod_lt (n + 127) (show 0 < 128 by omega)
-  omega
+  unfold alignUp128; omega
 
 theorem alignUp128_lt (n : Nat) : alignUp128 n < n + 128 := by
-  unfold alignUp128
-  have h1 := Nat.div_add_mod (n + 127) 128
-  omega
+  unfold alignUp128; omega
 
 theorem alignUp128_bf16_bytes_256 (n : Nat) : (alignUp128 n * 2) % 256 = 0 := by
   have h := alignUp128_mod n; omega
@@ -78,9 +67,7 @@ theorem alignUp128_fp32_bytes_512 (n : Nat) : (alignUp128 n * 4) % 512 = 0 := by
 
 theorem blockBytes256_mod (n : Nat) : blockBytes256 n % 256 = 0 := by
   unfold blockBytes256
-  split
-  · decide
-  · exact alignUp256_mod n
+  split <;> first | decide | exact alignUp256_mod n
 
 theorem blockBytes256_pos (n : Nat) : 256 ≤ blockBytes256 n := by
   unfold blockBytes256; split <;> omega
@@ -110,9 +97,7 @@ def byteDisjoint (o1 s1 o2 s2 : Nat) : Prop := o1 + s1 ≤ o2 ∨ o2 + s2 ≤ o1
 
 theorem byteDisjoint_symm {o1 s1 o2 s2 : Nat} (h : byteDisjoint o1 s1 o2 s2) :
     byteDisjoint o2 s2 o1 s1 := by
-  rcases h with h | h
-  · exact Or.inr h
-  · exact Or.inl h
+  exact h.symm
 
 def scanGap (defT lastUseT sz cursor : Nat) : List PlacedBlock → Nat
   | [] => cursor
@@ -160,18 +145,14 @@ theorem scanGap_aligned (defT lastUseT sz cursor : Nat) (ps : List PlacedBlock)
   | nil => exact hc
   | cons b rest ih =>
     have hb := hp b (List.mem_cons_self)
-    have hrest : ∀ x ∈ rest, x.off % 256 = 0 ∧ x.sz % 256 = 0 :=
+    have hrest : forall x, List.Mem x rest -> x.off % 256 = 0 /\ x.sz % 256 = 0 :=
       fun x hx => hp x (List.mem_cons_of_mem b hx)
     simp only [scanGap]
     split
-    · split
-      · exact hc
-      · apply ih
-        · split
-          · exact aligned_add hb.1 hb.2
-          · exact hc
-        · exact hrest
-    · exact ih cursor hc hrest
+    . split
+      . exact hc
+      . exact ih _ (by split <;> first | exact aligned_add hb.1 hb.2 | exact hc) hrest
+    . exact ih cursor hc hrest
 
 theorem scanGap_disjoint (defT lastUseT sz cursor : Nat) (ps : List PlacedBlock)
     (hs : SortedByOff ps) :
@@ -215,20 +196,7 @@ theorem mem_insertSorted {x b : PlacedBlock} {ps : List PlacedBlock} :
   | nil => simp [insertSorted]
   | cons a rest ih =>
     simp only [insertSorted]
-    split
-    · simp [List.mem_cons]
-    · simp only [List.mem_cons, ih]
-      constructor
-      · intro h
-        rcases h with rfl | rfl | h'
-        · exact Or.inr (Or.inl rfl)
-        · exact Or.inl rfl
-        · exact Or.inr (Or.inr h')
-      · intro h
-        rcases h with rfl | rfl | h'
-        · exact Or.inr (Or.inl rfl)
-        · exact Or.inl rfl
-        · exact Or.inr (Or.inr h')
+    split <;> simp [List.mem_cons, ih, or_left_comm]
 
 theorem insertSorted_preserves_sorted (x : PlacedBlock) (ps : List PlacedBlock)
     (hs : SortedByOff ps) : SortedByOff (insertSorted x ps) := by
@@ -236,18 +204,17 @@ theorem insertSorted_preserves_sorted (x : PlacedBlock) (ps : List PlacedBlock)
   | nil => trivial
   | cons a rest ih =>
     simp only [insertSorted]
-    by_cases hxa : x.off ≤ a.off
-    · simp only [hxa, ↓reduceIte]; exact ⟨hxa, hs⟩
-    · simp only [hxa, ↓reduceIte]
+    by_cases hxa : x.off <= a.off
+    . simp only [hxa, reduceIte]; exact .intro hxa hs
+    . simp only [hxa, reduceIte]
       cases rest with
-      | nil => simp only [insertSorted, SortedByOff]; exact ⟨by omega, trivial⟩
+      | nil => simp only [insertSorted, SortedByOff]; exact .intro (by omega) trivial
       | cons c cs =>
-        rcases hs with ⟨hac, hcs⟩
-        have ih' := ih hcs
-        simp only [insertSorted] at ih' ⊢
-        by_cases hxc : x.off ≤ c.off
-        · simp only [hxc, ↓reduceIte] at ih' ⊢; exact ⟨by omega, ih'⟩
-        · simp only [hxc, ↓reduceIte] at ih' ⊢; exact ⟨hac, ih'⟩
+        have ih' := ih hs.2
+        simp only [insertSorted] at ih' |-
+        by_cases hxc : x.off <= c.off <;> simp only [hxc, reduceIte] at ih' |-
+        . exact .intro (by omega) ih'
+        . exact .intro hs.1 ih'
 
 def PairwiseDisjoint : List PlacedBlock → Prop
   | [] => True

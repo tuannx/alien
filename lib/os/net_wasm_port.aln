@@ -1,0 +1,603 @@
+;;; lib/os/net_wasm_port.aln -- Shared KernelPort glue for both T3-Wasm images (production and demo).
+;;;
+;;; Effectful (imports os.sys, os.access, os.net_abi, os.net_core_state, os.net_core,
+;;; os.net_access, os.net_url, result). Contains ZERO transport code and ZERO RAM-disk/WAL
+;;; storage (os.fs_store/log/wire/core); carries the exact AlienFS DomainState + quarantine
+;;; latch projection consulted by browser-live and mock (Section 8.2).
+;;; Implements docs/ALIEN-OS-NETWORKING-DESIGN.md Sections 2.3, 2.4, 4.9, 8.1, 8.2:
+;;;   - Lightweight WasmFsState (DomainState map + permanent quarantine latch).
+;;;   - KernelPort syscall shim (WasmSyscall ADT: request, open, poll, recv, close, derive,
+;;;     revoke, drop, admin, listen, accept) dispatching onto NetBrokerState.
+;;;   - Handle marshalling table enforcing (owner-dom, owner-gen, handle-gen) binding (ERR_PERM).
+;;;   - Cross-subsystem quarantine latch synchronizing NetBrokerState and WasmFsState.
+;;;   - Higher-order provenance synchronization hook and shared B0 canonical URL validator.
+
+(module os.net_wasm_port
+  (export
+    ;; Handle kind, V2 isolation & admin op constants (Section 4.9, v3 Section 6.1)
+    WASM-HANDLE-REQUEST WASM-HANDLE-STREAM WASM-HANDLE-FLOW WASM-HANDLE-ADMIN
+    WASM-V2-HANDLE-BASE WASM-U52-MAX WASM-LIMB28-MAX
+    WASM-ADMIN-KILL WASM-ADMIN-QUIESCE WASM-ADMIN-RESUME WASM-ADMIN-RESET
+    ;; Minimal AlienFS DomainState + quarantine projection for T3-Wasm (Section 8.2)
+    WasmFsState make-wasmfsstate wasmfsstate-p
+    wasmfsstate-quarantined wasmfsstate-domains
+    os-net-wasm-fs-new os-net-wasm-fs-register-domain
+    os-net-wasm-fs-get-domain os-net-wasm-fs-set-domain
+    os-net-wasm-fs-quarantine-latch os-net-wasm-fs-quarantined-p
+    ;; KernelPort structs & syscall ADT (Sections 2.3, 4.9, 8.1, v3 Section 6.1)
+    WasmHandleRef make-wasmhandleref wasmhandleref-p
+    wasmhandleref-handle wasmhandleref-handle-gen wasmhandleref-owner-dom
+    wasmhandleref-owner-gen wasmhandleref-kind
+    WasmPortState make-wasmportstate wasmportstate-p
+    wasmportstate-broker wasmportstate-fs wasmportstate-byob-supported
+    wasmportstate-handles wasmportstate-syscall-count
+    WasmPortResult make-wasmportresult wasmportresult-p
+    wasmportresult-port wasmportresult-outcome wasmportresult-head
+    wasmportresult-bytes wasmportresult-child-slot
+    WasmSyscall
+    WasmSysRequest WasmSysOpen WasmSysPoll WasmSysRecv WasmSysClose
+    WasmSysDerive WasmSysRevoke WasmSysDrop WasmSysAdmin WasmSysListen WasmSysAccept
+    WasmSysRequestV2 WasmSysSlotInfo WasmSysCloseRetire WasmSysPollTicket WasmSysAckTicket
+    ;; Canonical V2 ASCII ID / 56-bit nav_token parsers & handle-range predicate
+    os-net-wasm-v2-handle-p os-net-wasm-parse-u52-str os-net-wasm-parse-nav-token-limbs
+    ;; Lifecycle, state updaters & handle marshalling
+    os-net-wasm-port-new os-net-wasm-port-with-broker os-net-wasm-port-with-fs
+    os-net-wasm-port-with-now os-net-wasm-port-register-handle
+    os-net-wasm-port-drop-handle os-net-wasm-port-lookup-handle
+    ;; Cross-subsystem quarantine, provenance sync & B0 URL validation
+    os-net-wasm-port-quarantine-latch os-net-wasm-port-check-fs-quarantine
+    os-net-wasm-port-join-fs-prov os-net-wasm-port-sync-fs-prov
+    os-net-wasm-port-sync-fs-prov-with os-net-wasm-port-validate-url-b0
+    ;; Syscall shim dispatch (Section 4.9, 8.1)
+    os-net-wasm-port-dispatch)
+
+  (import os.sys :as sys)
+  (import os.access :as acc-fs)
+  (import os.net_abi :as abi)
+  (import os.net_core_state :as cs)
+  (import os.net_core :as core)
+  (import os.net_access :as acc)
+  (import os.net_url :as url)
+  (import result :as res)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants & KernelPort Data Structures (Sections 2.3, 4.9, 8.1)
+  ;; ---------------------------------------------------------------------------
+
+  ;; KernelPort handle kind: HTTP/Fetch request handle.
+  (def WASM-HANDLE-REQUEST () -> i64 1)
+  ;; KernelPort handle kind: connected stream handle.
+  (def WASM-HANDLE-STREAM () -> i64 2)
+  ;; KernelPort handle kind: poll-only FLOW handle.
+  (def WASM-HANDLE-FLOW () -> i64 3)
+  ;; KernelPort handle kind: supervisor admin handle.
+  (def WASM-HANDLE-ADMIN () -> i64 4)
+  ;; Isolated V2 TabFetch handle/bridge range floor (legacy raw exports reject >= this base).
+  (def WASM-V2-HANDLE-BASE () -> i64 1000000)
+  ;; Maximum 52-bit positive dispatch_id (2^52 - 1).
+  (def WASM-U52-MAX () -> i64 4503599627370495)
+  ;; Maximum unsigned 28-bit limb of a 56-bit nav_token (2^28 - 1).
+  (def WASM-LIMB28-MAX () -> i64 268435455)
+
+  ;; True iff handle falls in the isolated V2 TabFetch handle range.
+  (def os-net-wasm-v2-handle-p ((handle i64)) -> bool
+    (fx>= handle (WASM-V2-HANDLE-BASE)))
+
+  ;; Parse canonical unsigned base-10 ASCII digits into [1, 2^52 - 1].
+  (def- parse-u52-loop ((s str) (i i64) (n i64) (acc i64)) -> (res/Result i64 str)
+    (if (fx>= i n)
+      (if (and (fx>= acc 1) (fx<= acc (WASM-U52-MAX))) (res/Ok acc) (res/Err "ERR_ARG"))
+      (let ((b (byte s i)))
+        (if (or (fx< b 48) (fx> b 57))
+          (res/Err "ERR_ARG")
+          (let* ((d (fx- b 48))
+                 (next (fx+ (fx* acc 10) d)))
+            (if (fx> next (WASM-U52-MAX))
+              (res/Err "ERR_ARG")
+              (parse-u52-loop s (fx+ i 1) n next)))))))
+
+  ;; Parse canonical unsigned base-10 ASCII 52-bit dispatch_id string in [1, 2^52 - 1] (no leading 0).
+  (def os-net-wasm-parse-u52-str ((s str)) -> (res/Result i64 str)
+    (let ((n (len s)))
+      (if (or (fx< n 1) (fx> n 16) (fx= (byte s 0) 48))
+        (res/Err "ERR_ARG")
+        (parse-u52-loop s 0 n 0))))
+
+  ;; Parse canonical unsigned base-10 ASCII digits into split 28-bit limbs (hi28, lo28) for [1, 2^56 - 1].
+  (def- parse-nav-limbs-loop ((s str) (i i64) (n i64) (hi i64) (lo i64))
+      -> (res/Result (pair i64 i64) str)
+    (if (fx>= i n)
+      (if (or (fx> hi 0) (fx> lo 0))
+        (res/Ok (cons hi lo))
+        (res/Err "ERR_ARG"))
+      (let ((b (byte s i)))
+        (if (or (fx< b 48) (fx> b 57))
+          (res/Err "ERR_ARG")
+          (let* ((d (fx- b 48))
+                 (lo1 (fx+ (fx* lo 10) d))
+                 (carry (fxshr lo1 28))
+                 (lo2 (fxand lo1 (WASM-LIMB28-MAX)))
+                 (hi1 (fx+ (fx* hi 10) carry)))
+            (if (fx> hi1 (WASM-LIMB28-MAX))
+              (res/Err "ERR_ARG")
+              (parse-nav-limbs-loop s (fx+ i 1) n hi1 lo2)))))))
+
+  ;; Parse canonical unsigned base-10 ASCII 56-bit nav_token_str in [1, 2^56 - 1] into (hi28 . lo28).
+  (def os-net-wasm-parse-nav-token-limbs ((s str)) -> (res/Result (pair i64 i64) str)
+    (let ((n (len s)))
+      (if (or (fx< n 1) (fx> n 17) (fx= (byte s 0) 48))
+        (res/Err "ERR_ARG")
+        (parse-nav-limbs-loop s 0 n 0 0))))
+
+  ;; Admin operation tag: kill switch (Section 4.7, 4.9).
+  (def WASM-ADMIN-KILL () -> i64 1)
+  ;; Admin operation tag: quiesce interface (ERR_NOSYS on Wasm/host).
+  (def WASM-ADMIN-QUIESCE () -> i64 2)
+  ;; Admin operation tag: resume interface (ERR_NOSYS on Wasm/host).
+  (def WASM-ADMIN-RESUME () -> i64 3)
+  ;; Admin operation tag: quarantine reset (always ERR_NOSYS in v1).
+  (def WASM-ADMIN-RESET () -> i64 4)
+
+  ;; Minimal AlienFS DomainState + permanent quarantine latch projection for T3-Wasm (Section 8.2).
+  (struct WasmFsState
+    (quarantined bool)
+    (domains (map i64 acc-fs/DomainState)))
+
+  ;; Construct an empty, unquarantined WasmFsState.
+  (def os-net-wasm-fs-new () -> WasmFsState
+    (make-wasmfsstate nil (map)))
+
+  ;; Register one domain in WasmFsState with default clean provenance (gen=1, hwm=0, fhwm=0, sinks=63).
+  (def os-net-wasm-fs-register-domain ((fs-st WasmFsState) (dom-id i64)
+                                       (name str) (untrusted bool)) -> WasmFsState
+    (os-net-wasm-fs-set-domain
+      fs-st (acc-fs/make-domainstate dom-id name 1 untrusted 0 0 63 0)))
+
+  ;; Look up one DomainState by dom-id in WasmFsState, returning nil if absent.
+  (def os-net-wasm-fs-get-domain ((fs-st WasmFsState) (dom-id i64)) -> (? acc-fs/DomainState)
+    (let ((dm (wasmfsstate-domains fs-st)))
+      (if (has dm dom-id) (get dm dom-id) nil)))
+
+  ;; Store or update one DomainState in WasmFsState.
+  (def os-net-wasm-fs-set-domain ((fs-st WasmFsState) (ds acc-fs/DomainState)) -> WasmFsState
+    (make-wasmfsstate (wasmfsstate-quarantined fs-st)
+                      (put (wasmfsstate-domains fs-st) (acc-fs/domainstate-dom-id ds) ds)))
+
+  ;; Permanently latch quarantine on WasmFsState (monotonic false -> true).
+  (def os-net-wasm-fs-quarantine-latch ((fs-st WasmFsState)) -> WasmFsState
+    (make-wasmfsstate t (wasmfsstate-domains fs-st)))
+
+  ;; Return true iff WasmFsState quarantine is latched.
+  (def os-net-wasm-fs-quarantined-p ((fs-st WasmFsState)) -> bool
+    (wasmfsstate-quarantined fs-st))
+
+  ;; Generation-bound handle entry tracked by KernelPort for guest handle marshalling.
+  (struct WasmHandleRef
+    (handle i64)
+    (handle-gen i64)
+    (owner-dom i64)
+    (owner-gen i64)
+    (kind i64))
+
+  ;; Shared KernelPort state holding the broker state, AlienFS DomainState projection, and handles.
+  (struct WasmPortState
+    (broker cs/NetBrokerState)
+    (fs WasmFsState)
+    (byob-supported bool)
+    (handles (map i64 WasmHandleRef))
+    (syscall-count i64))
+
+  ;; Uniform return bundle of every KernelPort syscall dispatch.
+  (struct WasmPortResult
+    (port WasmPortState)
+    (outcome abi/NetOutcome)
+    (head (? abi/NetResponseHead))
+    (bytes str)
+    (child-slot i64))
+
+  ;; Typed KernelPort syscall requests marshalled from guest applications (Section 4.9, 8.1).
+  (data WasmSyscall
+    (WasmSysRequest (caller cs/NetCaller) (slot-id i64) (url str) (method str)
+                    (headers (list (pair str str))) (body str) (redirect-limit i64))
+    (WasmSysOpen (caller cs/NetCaller) (slot-id i64) (url str))
+    (WasmSysPoll (caller cs/NetCaller) (handle i64) (handle-gen i64))
+    (WasmSysRecv (caller cs/NetCaller) (handle i64) (handle-gen i64) (max-bytes i64))
+    (WasmSysClose (caller cs/NetCaller) (handle i64) (handle-gen i64))
+    (WasmSysDerive (caller cs/NetCaller) (slot-id i64) (target-dom i64) (spec cs/NetDeriveSpec))
+    (WasmSysRevoke (caller cs/NetCaller) (slot-id i64))
+    (WasmSysDrop (caller cs/NetCaller) (slot-id i64))
+    (WasmSysAdmin (caller cs/NetCaller) (slot-id i64) (op i64) (arg i64))
+    (WasmSysListen (caller cs/NetCaller) (slot-id i64) (url str))
+    (WasmSysAccept (caller cs/NetCaller) (handle i64) (handle-gen i64))
+    (WasmSysRequestV2 (caller cs/NetCaller) (slot-id i64) (expected-slot-epoch i64)
+                      (dispatch-id-str str) (nav-token-str str) (url str) (method str)
+                      (headers (list (pair str str))) (body str) (timeout-ms i64))
+    (WasmSysSlotInfo (caller cs/NetCaller) (slot-id i64))
+    (WasmSysCloseRetire (caller cs/NetCaller) (handle i64) (handle-gen i64) (deadline-ms i64))
+    (WasmSysPollTicket (caller cs/NetCaller) (auth-slot str) (auth-gen i64)
+                       (tab-slot str) (tab-gen i64) (dispatch-id-str str))
+    (WasmSysAckTicket (caller cs/NetCaller) (auth-slot str) (auth-gen i64)
+                      (tab-slot str) (tab-gen i64) (dispatch-id-str str)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Lifecycle, State Updaters & Handle Marshalling (Sections 4.9, 8.1)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Construct a WasmPortState from a booted NetBrokerState and WasmFsState; fails closed if os.sys
+  ;; lacks the registered AlienNet error codes (Section 11). Reconciles quarantine monotonically.
+  (def os-net-wasm-port-new ((broker cs/NetBrokerState) (fs-st WasmFsState)
+                             (byob-supported bool)) -> (res/Result WasmPortState str)
+    (if (not (and (sys/os-err-known-p (abi/net-err-reset))
+                  (sys/os-err-known-p (abi/net-err-timeout))
+                  (sys/os-err-known-p (abi/net-err-proto))))
+      (res/Err "ERR_STATE: os_sys missing registered AlienNet error codes")
+      (res/Ok (os-net-wasm-port-check-fs-quarantine
+                (make-wasmportstate broker fs-st byob-supported (map) 0)))))
+
+  ;; Replace NetBrokerState inside WasmPortState, preserving quarantine monotonically in both directions.
+  (def os-net-wasm-port-with-broker ((p WasmPortState) (st cs/NetBrokerState)) -> WasmPortState
+    (let* ((was-q (or (core/net-quarantined-p (wasmportstate-broker p))
+                      (os-net-wasm-fs-quarantined-p (wasmportstate-fs p))))
+           (fs1 (if (and (or was-q (core/net-quarantined-p st))
+                         (not (os-net-wasm-fs-quarantined-p (wasmportstate-fs p))))
+                  (os-net-wasm-fs-quarantine-latch (wasmportstate-fs p))
+                  (wasmportstate-fs p)))
+           (p1 (make-wasmportstate st fs1 (wasmportstate-byob-supported p)
+                                   (wasmportstate-handles p) (wasmportstate-syscall-count p))))
+      (os-net-wasm-port-check-fs-quarantine p1)))
+
+  ;; Replace WasmFsState inside WasmPortState, preserving quarantine monotonically in both directions.
+  (def os-net-wasm-port-with-fs ((p WasmPortState) (fs-st WasmFsState)) -> WasmPortState
+    (let* ((was-q (or (os-net-wasm-fs-quarantined-p (wasmportstate-fs p))
+                      (core/net-quarantined-p (wasmportstate-broker p))))
+           (fs1 (if (and was-q (not (os-net-wasm-fs-quarantined-p fs-st)))
+                  (os-net-wasm-fs-quarantine-latch fs-st)
+                  fs-st))
+           (p1 (make-wasmportstate (wasmportstate-broker p) fs1 (wasmportstate-byob-supported p)
+                                   (wasmportstate-handles p) (wasmportstate-syscall-count p))))
+      (os-net-wasm-port-check-fs-quarantine p1)))
+
+  ;; Advance monotonic boot-relative now_ms on the broker state.
+  (def os-net-wasm-port-with-now ((p WasmPortState) (now-ms i64)) -> WasmPortState
+    (os-net-wasm-port-with-broker p (cs/net-broker-with-now (wasmportstate-broker p) now-ms)))
+
+  ;; Increment the KernelPort syscall dispatch counter and return updated WasmPortState.
+  (def- bump-syscalls ((p WasmPortState)) -> WasmPortState
+    (make-wasmportstate (wasmportstate-broker p) (wasmportstate-fs p)
+                        (wasmportstate-byob-supported p) (wasmportstate-handles p)
+                        (fx+ (wasmportstate-syscall-count p) 1)))
+
+  ;; Register a newly minted handle in the KernelPort marshalling table bound to caller.
+  (def os-net-wasm-port-register-handle ((p WasmPortState) (caller cs/NetCaller)
+                                         (handle i64) (handle-gen i64) (kind i64)) -> WasmPortState
+    (if (or (fx< handle 1) (fx< handle-gen 1))
+      p
+      (let* ((ref (make-wasmhandleref handle handle-gen
+                                      (cs/netcaller-dom-id caller)
+                                      (cs/netcaller-domain-gen caller) kind))
+             (hm (put (wasmportstate-handles p) handle ref)))
+        (make-wasmportstate (wasmportstate-broker p) (wasmportstate-fs p)
+                            (wasmportstate-byob-supported p) hm
+                            (wasmportstate-syscall-count p)))))
+
+  ;; Remove a closed handle from the KernelPort marshalling table.
+  (def os-net-wasm-port-drop-handle ((p WasmPortState) (handle i64)) -> WasmPortState
+    (let ((hm (del (wasmportstate-handles p) handle)))
+      (make-wasmportstate (wasmportstate-broker p) (wasmportstate-fs p)
+                          (wasmportstate-byob-supported p) hm
+                          (wasmportstate-syscall-count p))))
+
+  ;; Validate a guest handle reference against caller boot-id, identity, and generation (Section 4.9).
+  ;; Rejects V2 isolated handles (>= WASM-V2-HANDLE-BASE) fail-closed ERR_PERM from legacy lookups.
+  (def os-net-wasm-port-lookup-handle ((p WasmPortState) (caller cs/NetCaller)
+                                       (handle i64) (handle-gen i64)) -> (res/Result WasmHandleRef str)
+    (let ((hm (wasmportstate-handles p))
+          (broker (wasmportstate-broker p)))
+      (cond
+        ((not (fx= (cs/netcaller-boot-id caller) (cs/netbrokerstate-boot-id broker)))
+         (res/Err "ERR_PRINCIPAL"))
+        ((os-net-wasm-v2-handle-p handle)
+         (res/Err "ERR_PERM"))
+        ((not (has hm handle))
+         (res/Err "ERR_PERM"))
+        (t
+         (let ((ref (get hm handle)))
+           (if (and (fx= (wasmhandleref-handle-gen ref) handle-gen)
+                    (fx= (wasmhandleref-owner-dom ref) (cs/netcaller-dom-id caller))
+                    (fx= (wasmhandleref-owner-gen ref) (cs/netcaller-domain-gen caller)))
+             (res/Ok ref)
+             (res/Err "ERR_PERM")))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Quarantine Latch, Provenance Sync & B0 Canonical URL Validation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Latch network quarantine and AlienFS quarantine together (Sections 2.5, 4.7).
+  (def os-net-wasm-port-quarantine-latch ((p WasmPortState) (reason str)) -> WasmPortState
+    (let* ((st0 (wasmportstate-broker p))
+           (lr (core/net-quarantine-latch-cross st0 reason))
+           (st1 (core/net-quarantine-finalize (cs/netquarlatchresult-state lr) lr))
+           (fs1 (os-net-wasm-fs-quarantine-latch (wasmportstate-fs p))))
+      (make-wasmportstate st1 fs1 (wasmportstate-byob-supported p)
+                          (wasmportstate-handles p) (wasmportstate-syscall-count p))))
+
+  ;; Reconcile quarantine monotonically in both directions between WasmFsState and NetBrokerState.
+  (def os-net-wasm-port-check-fs-quarantine ((p WasmPortState)) -> WasmPortState
+    (let ((fs-q (os-net-wasm-fs-quarantined-p (wasmportstate-fs p)))
+          (br-q (core/net-quarantined-p (wasmportstate-broker p))))
+      (cond
+        ((and fs-q (not br-q))
+         (os-net-wasm-port-quarantine-latch p "fs_quarantine_propagated"))
+        ((and br-q (not fs-q))
+         (make-wasmportstate (wasmportstate-broker p)
+                             (os-net-wasm-fs-quarantine-latch (wasmportstate-fs p))
+                             (wasmportstate-byob-supported p)
+                             (wasmportstate-handles p)
+                             (wasmportstate-syscall-count p)))
+        (t p))))
+
+  ;; Return the maximum of two integers.
+  (def- imax ((a i64) (b i64)) -> i64
+    (if (fx> a b) a b))
+
+  ;; Pull AlienFS DomainState and monotonically join it with NetPrincipal (max hwm, max fhwm,
+  ;; fxand sinks, monotone ramfs-frozen), writing the joined tuple to both stores without ever
+  ;; lowering AlienFS provenance (Section 4.5, 8.2). Fails closed if dom-id is absent in either
+  ;; store or if DomainState.gen != NetPrincipal.domain-gen (same-generation guarantee).
+  (def os-net-wasm-port-join-fs-prov ((p WasmPortState) (dom-id i64)) -> (res/Result WasmPortState str)
+    (let* ((st (wasmportstate-broker p))
+           (pmap (cs/netbrokerstate-principals st))
+           (fs-st (wasmportstate-fs p))
+           (fs-dom (os-net-wasm-fs-get-domain fs-st dom-id)))
+      (if (or (null fs-dom) (not (has pmap dom-id)))
+        (res/Err "ERR_RIGHTS")
+        (let ((np (get pmap dom-id)))
+          (if (not (fx= (acc-fs/domainstate-gen fs-dom) (cs/netprincipal-domain-gen np)))
+            (res/Err "ERR_RIGHTS")
+            (let* ((hwm (imax (acc-fs/domainstate-hwm-cls fs-dom) (cs/netprincipal-hwm-cls np)))
+                   (fhwm (imax (acc-fs/domainstate-foreign-hwm fs-dom) (cs/netprincipal-foreign-hwm np)))
+                   (sinks (fxand (acc-fs/domainstate-sinks-ceil fs-dom) (cs/netprincipal-sinks-ceil np)))
+                   (frozen (or (cs/netprincipal-ramfs-frozen np) (fx>= hwm 2) (not (fx= sinks 63))))
+                   (np2 (cs/net-principal-with-prov np hwm fhwm sinks frozen))
+                   (st2 (cs/net-broker-with-principals st (put pmap dom-id np2)
+                                                       (cs/netbrokerstate-next-gen st)))
+                   (fs2 (os-net-wasm-fs-set-domain
+                          fs-st
+                          (acc-fs/make-domainstate
+                            (acc-fs/domainstate-dom-id fs-dom)
+                            (acc-fs/domainstate-name fs-dom)
+                            (acc-fs/domainstate-gen fs-dom)
+                            (acc-fs/domainstate-untrusted fs-dom)
+                            hwm fhwm sinks
+                            (acc-fs/domainstate-slot-count fs-dom)))))
+              (res/Ok (os-net-wasm-port-with-fs (os-net-wasm-port-with-broker p st2) fs2))))))))
+
+  ;; Monotonically synchronize one domain's provenance between NetPrincipal and WasmFsState (Section 4.5).
+  ;; Never lowers AlienFS provenance; returns p unchanged if absent or generations differ.
+  (def os-net-wasm-port-sync-fs-prov ((p WasmPortState) (dom-id i64)) -> WasmPortState
+    (match (os-net-wasm-port-join-fs-prov p dom-id)
+      ((res/Ok p1) p1)
+      ((res/Err _) p)))
+
+  ;; Synchronize one domain's merged provenance into WasmFsState via a caller-provided updater after
+  ;; computing the monotonic join against WasmFsState DomainState (never lowers AlienFS provenance;
+  ;; skips join and returns p unchanged if absent or generations differ).
+  (def os-net-wasm-port-sync-fs-prov-with ((p WasmPortState) (dom-id i64)
+                                           (apply-prov (fn (WasmFsState i64 i64 i64 i64) WasmFsState))) -> WasmPortState
+    (let* ((st (wasmportstate-broker p))
+           (pmap (cs/netbrokerstate-principals st))
+           (fs-st (wasmportstate-fs p))
+           (fs-dom (os-net-wasm-fs-get-domain fs-st dom-id)))
+      (if (or (null fs-dom) (not (has pmap dom-id)))
+        p
+        (let ((np (get pmap dom-id)))
+          (if (not (fx= (acc-fs/domainstate-gen fs-dom) (cs/netprincipal-domain-gen np)))
+            p
+            (let* ((hwm (imax (acc-fs/domainstate-hwm-cls fs-dom) (cs/netprincipal-hwm-cls np)))
+                   (fhwm (imax (acc-fs/domainstate-foreign-hwm fs-dom) (cs/netprincipal-foreign-hwm np)))
+                   (sinks (fxand (acc-fs/domainstate-sinks-ceil fs-dom) (cs/netprincipal-sinks-ceil np)))
+                   (fs2 (apply-prov fs-st dom-id hwm fhwm sinks)))
+              (os-net-wasm-port-with-fs p fs2)))))))
+
+  ;; B0 canonical URL validation and Section 5.1 special-use name refusal (Section 8.2 B0).
+  (def os-net-wasm-port-validate-url-b0 ((raw-url str)) -> (res/Result url/ParsedUrl str)
+    (match (url/os-net-url-parse raw-url)
+      ((res/Err e) (res/Err (cs/net-url-err-code e)))
+      ((res/Ok pu)
+       (if (and (not (url/parsedurl-host-ip pu))
+                (url/os-net-special-use-name-p (url/parsedurl-host pu)))
+         (res/Err "ERR_RIGHTS")
+         (res/Ok pu)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. KernelPort Syscall Shim Dispatch (Sections 4.9, 8.1)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Convert a core NetCallResult into WasmPortResult, registering newly minted handles and
+  ;; dropping a closed handle only when core actually removed it from broker.handles.
+  (def- wrap-call-result ((p WasmPortState) (cr cs/NetCallResult)
+                          (caller cs/NetCaller) (reg-kind i64) (drop-handle i64)) -> WasmPortResult
+    (let* ((handles-before (cs/netbrokerstate-handles (wasmportstate-broker p)))
+           (st-after (cs/netcallresult-state cr))
+           (handles-after (cs/netbrokerstate-handles st-after))
+           (p1 (bump-syscalls (os-net-wasm-port-with-broker p st-after)))
+           (out (cs/netcallresult-outcome cr))
+           (hid (abi/netoutcome-handle out))
+           (hgen (abi/netoutcome-handle-gen out))
+           (core-removed (and (fx> drop-handle 0)
+                              (has handles-before drop-handle)
+                              (not (has handles-after drop-handle))))
+           (p2 (cond
+                 ((and (fx> reg-kind 0) (fx>= hid 1) (fx>= hgen 1))
+                  (os-net-wasm-port-register-handle p1 caller hid hgen reg-kind))
+                 (core-removed
+                  (os-net-wasm-port-drop-handle p1 drop-handle))
+                 (t p1))))
+      (make-wasmportresult p2 out (cs/netcallresult-head cr)
+                           (cs/netcallresult-bytes cr) (cs/netcallresult-child-slot cr))))
+
+  ;; Build an immediate call-error result for a forged, foreign, or stale guest handle.
+  (def- err-call-result ((p WasmPortState) (code str)) -> WasmPortResult
+    (let* ((p1 (bump-syscalls p))
+           (q (core/net-quarantined-p (wasmportstate-broker p1))))
+      (make-wasmportresult p1 (cs/net-outcome-call-err code 0 0 q) nil "" 0)))
+
+  ;; Dispatch a NetAdmin syscall (kill, quiesce, resume, reset) onto NetBrokerState (Section 4.9).
+  (def- dispatch-admin ((p WasmPortState) (caller cs/NetCaller) (slot-id i64)
+                        (op i64) (arg i64)) -> WasmPortResult
+    (let* ((st (wasmportstate-broker p))
+           (q (core/net-quarantined-p st)))
+      (cond
+        ((fx= op (WASM-ADMIN-KILL))
+         (let* ((cr (core/net-admin-kill st caller slot-id))
+                (p1 (bump-syscalls (os-net-wasm-port-with-broker p (cs/netcallresult-state cr))))
+                (p2 (if (core/net-quarantined-p (wasmportstate-broker p1))
+                      (os-net-wasm-port-with-fs p1 (os-net-wasm-fs-quarantine-latch (wasmportstate-fs p1)))
+                      p1)))
+           (make-wasmportresult p2 (cs/netcallresult-outcome cr) nil "" 0)))
+        ((fx= op (WASM-ADMIN-RESET))
+         (wrap-call-result p (core/net-admin-reset st caller slot-id) caller 0 0))
+        ((or (fx= op (WASM-ADMIN-QUIESCE)) (fx= op (WASM-ADMIN-RESUME)))
+         (let ((p1 (bump-syscalls p))
+               (_a arg))
+           (make-wasmportresult p1 (cs/net-outcome-clean "ERR_NOSYS" q) nil "" 0)))
+        (t
+         (let ((p1 (bump-syscalls p)))
+           (make-wasmportresult p1 (cs/net-outcome-call-err "ERR_ARG" 0 0 q) nil "" 0))))))
+
+  ;; Build an immediate NetErrClean result for an egress or provenance refusal.
+  (def- err-clean-result ((p WasmPortState) (code str)) -> WasmPortResult
+    (let* ((p1 (bump-syscalls p))
+           (q (core/net-quarantined-p (wasmportstate-broker p1))))
+      (make-wasmportresult p1 (cs/net-outcome-clean code q) nil "" 0)))
+
+  ;; Pull AlienFS provenance monotonically into NetPrincipal and verify sink 16 before egress.
+  (def- join-and-check-egress ((p WasmPortState) (caller cs/NetCaller)) -> (res/Result WasmPortState str)
+    (let ((dom-id (cs/netcaller-dom-id caller)))
+      (match (os-net-wasm-port-join-fs-prov p dom-id)
+        ((res/Err e) (res/Err e))
+        ((res/Ok p1)
+         (let ((np (get (cs/netbrokerstate-principals (wasmportstate-broker p1)) dom-id)))
+           (if (fx= (fxand (cs/netprincipal-sinks-ceil np) 16) 16)
+             (res/Ok p1)
+             (res/Err "ERR_RIGHTS")))))))
+
+  ;; Dispatch WasmSysRequestV2: validates canonical dispatch_id & 56-bit nav_token_str,
+  ;; expected_slot_epoch, and AlienFS egress before delegating to core/net-request.
+  (def- dispatch-request-v2 ((p WasmPortState) (caller cs/NetCaller) (slot-id i64)
+                              (exp-ep i64) (did-str str) (nav-str str) (raw-url str)
+                              (method str) (headers (list (pair str str)))
+                              (body str) (timeout-ms i64)) -> WasmPortResult
+    (let* ((st (wasmportstate-broker p))
+           (smap (cs/netbrokerstate-slots st)))
+      (cond
+        ((or (fx< timeout-ms 0)
+             (res/err-p (os-net-wasm-parse-u52-str did-str))
+             (res/err-p (os-net-wasm-parse-nav-token-limbs nav-str)))
+         (err-clean-result p "ERR_ARG"))
+        ((not (has smap slot-id))
+         (err-clean-result p "ERR_RIGHTS"))
+        ((not (fx= (cs/netcaprecord-slot-epoch (get smap slot-id)) exp-ep))
+         (err-clean-result p "ERR_STALE"))
+        (t
+         (match (join-and-check-egress p caller)
+           ((res/Err e) (err-clean-result p e))
+           ((res/Ok pj)
+            (wrap-call-result pj (core/net-request (wasmportstate-broker pj) caller slot-id
+                                                   raw-url method headers body 0)
+                              caller (WASM-HANDLE-REQUEST) 0)))))))
+
+  ;; Dispatch WasmSysSlotInfo: returns slot epoch in outcome.status for authenticated slot owner.
+  (def- dispatch-slot-info ((p WasmPortState) (caller cs/NetCaller) (slot-id i64)) -> WasmPortResult
+    (let* ((st (wasmportstate-broker p))
+           (q (core/net-quarantined-p st))
+           (smap (cs/netbrokerstate-slots st))
+           (p1 (bump-syscalls p)))
+      (cond
+        ((not (fx= (cs/netcaller-boot-id caller) (cs/netbrokerstate-boot-id st)))
+         (make-wasmportresult p1 (cs/net-outcome-call-err "ERR_PRINCIPAL" 0 0 q) nil "" 0))
+        ((not (has smap slot-id))
+         (make-wasmportresult p1 (cs/net-outcome-call-err "ERR_PERM" 0 0 q) nil "" 0))
+        (t
+         (let ((s (get smap slot-id)))
+           (if (and (cs/netcaprecord-active s)
+                    (fx= (cs/netcaprecord-owner-dom s) (cs/netcaller-dom-id caller))
+                    (fx= (cs/netcaprecord-owner-gen s) (cs/netcaller-domain-gen caller)))
+             (make-wasmportresult
+               p1 (cs/net-outcome-ok "ok" 0 (cs/netcaprecord-slot-epoch s) 0 0 "" 0 0 q) nil "" 0)
+             (make-wasmportresult p1 (cs/net-outcome-call-err "ERR_PERM" 0 0 q) nil "" 0)))))))
+
+  ;; Validate canonical V2 ticket-poll / ticket-ack syscall arguments before V2 table routing.
+  (def- dispatch-ticket-op ((p WasmPortState) (caller cs/NetCaller) (auth-slot str)
+                            (auth-gen i64) (tab-slot str) (tab-gen i64)
+                            (did-str str) (tag str)) -> WasmPortResult
+    (let* ((st (wasmportstate-broker p))
+           (q (core/net-quarantined-p st))
+           (p1 (bump-syscalls p)))
+      (cond
+        ((not (fx= (cs/netcaller-boot-id caller) (cs/netbrokerstate-boot-id st)))
+         (make-wasmportresult p1 (cs/net-outcome-call-err "ERR_PRINCIPAL" 0 0 q) nil "" 0))
+        ((or (equal auth-slot "") (equal tab-slot "") (fx<= auth-gen 0) (fx<= tab-gen 0)
+             (res/err-p (os-net-wasm-parse-u52-str did-str)))
+         (make-wasmportresult p1 (cs/net-outcome-call-err "ERR_ARG" 0 0 q) nil "" 0))
+        (t
+         (make-wasmportresult p1 (cs/net-outcome-ok tag 0 0 0 0 "" 0 0 q) nil "" 0)))))
+
+  ;; Dispatch one typed WasmSyscall onto NetBrokerState through the KernelPort shim (Sections 4.9, 8.1).
+  (def os-net-wasm-port-dispatch ((p0 WasmPortState) (sc WasmSyscall)) -> WasmPortResult
+    (let* ((p (os-net-wasm-port-check-fs-quarantine p0))
+           (st (wasmportstate-broker p)))
+      (match sc
+        ((WasmSysRequest caller slot-id raw-url method headers body redir-lim)
+         (match (join-and-check-egress p caller)
+           ((res/Err e) (err-clean-result p e))
+           ((res/Ok pj)
+            (wrap-call-result pj (core/net-request (wasmportstate-broker pj) caller slot-id
+                                                   raw-url method headers body redir-lim)
+                              caller (WASM-HANDLE-REQUEST) 0))))
+        ((WasmSysOpen caller slot-id raw-url)
+         (match (join-and-check-egress p caller)
+           ((res/Err e) (err-clean-result p e))
+           ((res/Ok pj)
+            (wrap-call-result pj (core/net-open (wasmportstate-broker pj) caller slot-id raw-url)
+                              caller (WASM-HANDLE-STREAM) 0))))
+        ((WasmSysPoll caller handle handle-gen)
+         (match (os-net-wasm-port-lookup-handle p caller handle handle-gen)
+           ((res/Err e) (err-call-result p e))
+           ((res/Ok _) (wrap-call-result p (core/net-poll st caller handle handle-gen) caller 0 0))))
+        ((WasmSysRecv caller handle handle-gen max-bytes)
+         (match (os-net-wasm-port-lookup-handle p caller handle handle-gen)
+           ((res/Err e) (err-call-result p e))
+           ((res/Ok _) (wrap-call-result p (core/net-recv st caller handle handle-gen max-bytes) caller 0 0))))
+        ((WasmSysClose caller handle handle-gen)
+         (match (os-net-wasm-port-lookup-handle p caller handle handle-gen)
+           ((res/Err e) (err-call-result p e))
+           ((res/Ok _) (wrap-call-result p (core/net-close st caller handle handle-gen) caller 0 handle))))
+        ((WasmSysDerive caller slot-id target-dom spec)
+         (wrap-call-result p (core/net-derive st caller slot-id target-dom spec) caller 0 0))
+        ((WasmSysRevoke caller slot-id)
+         (wrap-call-result p (core/net-revoke st caller slot-id) caller 0 0))
+        ((WasmSysDrop caller slot-id)
+         (wrap-call-result p (core/net-drop st caller slot-id) caller 0 0))
+        ((WasmSysAdmin caller slot-id op arg)
+         (dispatch-admin p caller slot-id op arg))
+        ((WasmSysListen caller slot-id raw-url)
+         (wrap-call-result p (core/net-listen st caller slot-id raw-url) caller 0 0))
+        ((WasmSysAccept caller handle handle-gen)
+         (match (os-net-wasm-port-lookup-handle p caller handle handle-gen)
+           ((res/Err e) (err-call-result p e))
+           ((res/Ok _) (wrap-call-result p (core/net-accept st caller handle handle-gen) caller 0 0))))
+        ((WasmSysRequestV2 caller slot-id exp-ep did-str nav-str raw-url method headers body timeout-ms)
+         (dispatch-request-v2 p caller slot-id exp-ep did-str nav-str raw-url method headers body timeout-ms))
+        ((WasmSysSlotInfo caller slot-id)
+         (dispatch-slot-info p caller slot-id))
+        ((WasmSysCloseRetire caller handle handle-gen deadline-ms)
+         (if (fx< deadline-ms 0)
+           (err-call-result p "ERR_ARG")
+           (match (os-net-wasm-port-lookup-handle p caller handle handle-gen)
+             ((res/Err e) (err-call-result p e))
+             ((res/Ok _) (wrap-call-result p (core/net-close st caller handle handle-gen) caller 0 handle)))))
+        ((WasmSysPollTicket caller auth-slot auth-gen tab-slot tab-gen did-str)
+         (dispatch-ticket-op p caller auth-slot auth-gen tab-slot tab-gen did-str "poll_ticket"))
+        ((WasmSysAckTicket caller auth-slot auth-gen tab-slot tab-gen did-str)
+         (dispatch-ticket-op p caller auth-slot auth-gen tab-slot tab-gen did-str "ack_ticket"))))))

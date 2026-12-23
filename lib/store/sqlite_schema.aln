@@ -1,0 +1,214 @@
+;;; sqlite_schema reader for sqlite: decodes the schema B-tree on page 1 into typed entries (tables,
+;;; indexes, views, triggers) and turns each CREATE TABLE into column metadata and the record Shape that
+;;; reads rows the way SQLite does (INTEGER PRIMARY KEY rowid aliases, REAL affinity, ALTER TABLE ADD
+;;; COLUMN defaults, WITHOUT ROWID key order, unstored VIRTUAL generated columns). Pure.
+(module store.sqlite_schema
+  (export SqliteSchemaEntry make-sqliteschemaentry sqliteschemaentry-p sqliteschemaentry-type sqliteschemaentry-name
+          sqliteschemaentry-tbl-name sqliteschemaentry-rootpage sqliteschemaentry-sql
+          SqliteColumn make-sqlitecolumn sqlitecolumn-p sqlitecolumn-name sqlitecolumn-decl-type sqlitecolumn-affinity
+          sqlitecolumn-not-null sqlitecolumn-default sqlitecolumn-pk sqlitecolumn-hidden
+          SqliteTable make-sqlitetable sqlitetable-p sqlitetable-name sqlitetable-root sqlitetable-sql sqlitetable-columns
+          sqlitetable-without-rowid sqlitetable-ipk sqlitetable-shape
+          Schema make-schema schema-p schema-entries schema-tables
+          read-schema schema-table-key master-table)
+  (import result :as res)
+  (import common_util :as _cu)
+  (import store.sqlite_hdr :as h)
+  (import store.sqlite_record :as r)
+  (import store.sqlite_btree :as bt)
+  (import store.sqlite_ddl :as d)
+
+  ;; One sqlite_schema row: type ("table", "index", "view" or "trigger"), name, owning table, root page
+  ;; (0 for views, triggers and virtual tables) and the CREATE statement (nil for automatic indexes).
+  (struct SqliteSchemaEntry (type str) (name str) (tbl-name str) (rootpage i64) (sql (? str)))
+
+  ;; Column metadata: name, declared type, affinity name, NOT NULL, the value a short record reads,
+  ;; 1-based PRIMARY KEY position (0 when not in the key) and hidden kind (0 ordinary, 2 VIRTUAL
+  ;; generated, 3 STORED generated, as PRAGMA table_xinfo reports).
+  (struct SqliteColumn (name str) (decl-type str) (affinity str) (not-null bool) (default r/SqliteValue) (pk i64) (hidden i64))
+
+  ;; A readable table: name, root page, CREATE statement, columns, WITHOUT ROWID flag, the INTEGER
+  ;; PRIMARY KEY column (-1 when the rowid has no alias) and the Shape that decodes its records.
+  (struct SqliteTable (name str) (root i64) (sql str) (columns (vec SqliteColumn)) (without-rowid bool) (ipk i64) (shape r/Shape))
+
+  ;; Parsed schema: entries in rowid order and the tables keyed by ASCII-lowercased name (an Err for a
+  ;; table this reader cannot interpret).
+  (struct Schema (entries (list SqliteSchemaEntry)) (tables (map str (res/Result SqliteTable str))))
+
+  ;; Lookup key of a table name: ASCII lower case (SQLite names are case-insensitive).
+  (def schema-table-key ((name str)) -> str
+    (lower-loop name 0 (strbuf-new (if (fx< (len name) 1) 1 (len name)))))
+
+  ;; Appends the lowered bytes of s from i.
+  (def- lower-loop ((s str) (i i64) (out !strbuf)) -> str
+    (if (fx>= i (len s)) (strbuf-to-str out) (lower-loop s (fx+ i 1) (strbuf-push-byte! out (_cu/lower (byte s i))))))
+
+  ;; The built-in sqlite_schema table (page 1): type, name, tbl_name, rootpage, sql.
+  (def master-table () -> SqliteTable
+    (let ((col (lambda ((n str) (ty str) (aff str)) -> SqliteColumn (make-sqlitecolumn n ty aff nil (r/SqlNull) 0 0))))
+      (make-sqlitetable "sqlite_schema" 1 "CREATE TABLE sqlite_schema(type text,name text,tbl_name text,rootpage int,sql text)"
+                        (vec (col "type" "text" "TEXT") (col "name" "text" "TEXT") (col "tbl_name" "text" "TEXT")
+                             (col "rootpage" "int" "INTEGER") (col "sql" "text" "TEXT"))
+                        nil -1 (r/make-shape 5 -1 (vec (r/SqlNull) (r/SqlNull) (r/SqlNull) (r/SqlNull) (r/SqlNull))
+                                             (i64-vec-make 5 0) (i64-vec-make 0 0)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Shapes
+  ;; ---------------------------------------------------------------------------
+
+  ;; Map from the ASCII-lowercased name of each column to its first index.
+  (def- name-index ((cols (list d/ColDef)) (i i64) (m (!map str i64))) -> (map str i64)
+    (if (null cols) m
+      (let ((k (schema-table-key (d/coldef-name (car cols)))))
+        (name-index (cdr cols) (fx+ i 1) (if (has m k) m (put m k i))))))
+
+  ;; Indices of the named key columns in key order, unknown names skipped and repeats dropped (first kept).
+  (def- key-idx ((names (list str)) (ix (map str i64)) (seen (!map i64 i64)) (acc (list i64))) -> (list i64)
+    (if (null names) (reverse acc)
+      (let ((i (get-or ix (schema-table-key (car names)) -1)))
+        (if (or (fx< i 0) (has seen i)) (key-idx (cdr names) ix seen acc) (key-idx (cdr names) ix (put seen i 1) (cons i acc))))))
+
+  ;; Columns carrying a PRIMARY KEY column constraint.
+  (def- pk-cols ((cols (list d/ColDef)) (i i64) (acc (list i64))) -> (list i64)
+    (cond ((null cols) (reverse acc))
+          ((fx> (d/coldef-pk (car cols)) 0) (pk-cols (cdr cols) (fx+ i 1) (cons i acc)))
+          (t (pk-cols (cdr cols) (fx+ i 1) acc))))
+
+  ;; PRIMARY KEY columns in key order (table constraint, else the column constraint), deduplicated.
+  (def- key-columns ((td d/TableDef)) -> (list i64)
+    (if (pairp (d/tabledef-pk td))
+      (key-idx (d/tabledef-pk td) (name-index (d/tabledef-cols td) 0 (map)) (map) nil)
+      (pk-cols (d/tabledef-cols td) 0 nil)))
+
+  ;; INTEGER PRIMARY KEY column of a rowid table, or -1: a key of exactly one term (counting repeats, as
+  ;; sqlite3AddPrimaryKey does) naming a column whose declared type is exactly INTEGER, unless it is a
+  ;; column constraint with DESC.
+  (def- ipk-of ((td d/TableDef) (keys (list i64))) -> i64
+    (let ((cols (d/tabledef-cols td)) (terms (if (pairp (d/tabledef-pk td)) (length (d/tabledef-pk td)) (length keys))))
+      (if (or (d/tabledef-without-rowid td) (not (fx= terms 1)) (not (fx= (length keys) 1))) -1
+        (let ((c (nth (car keys) cols)))
+          (if (and (d/ci= (d/coldef-decl c) "INTEGER") (not (fx= (d/coldef-pk c) 2))) (car keys) -1)))))
+
+  ;; Key position of each column (-1 for non-key columns), from the deduplicated key list.
+  (def- key-positions ((keys (list i64)) (k i64) (v !i64-vec)) -> i64-vec
+    (if (null keys) v (key-positions (cdr keys) (fx+ k 1) (i64-vec-set v (car keys) k))))
+
+  ;; Record field of each column, in one pass: for WITHOUT ROWID tables the key position, else the next
+  ;; field after the key columns; for rowid tables the next stored field (-2 for the INTEGER PRIMARY KEY,
+  ;; which reads the rowid). VIRTUAL generated columns are not stored (-1).
+  (def- fields-loop ((cols (list d/ColDef)) (i i64) (kpos i64-vec) (wr bool) (ipk i64) (next i64) (acc (list i64))) -> (list i64)
+    (cond ((null cols) (reverse acc))
+          ((and wr (fx>= (at kpos i) 0)) (fields-loop (cdr cols) (fx+ i 1) kpos wr ipk next (cons (at kpos i) acc)))
+          ((fx= (d/coldef-gen (car cols)) 1) (fields-loop (cdr cols) (fx+ i 1) kpos wr ipk next (cons -1 acc)))
+          (t (fields-loop (cdr cols) (fx+ i 1) kpos wr ipk (fx+ next 1) (cons (if (fx= i ipk) -2 next) acc)))))
+
+  ;; True when some column is a VIRTUAL generated column.
+  (def- has-virtual? ((cols (list d/ColDef))) -> bool
+    (and (pairp cols) (or (fx= (d/coldef-gen (car cols)) 1) (has-virtual? (cdr cols)))))
+
+  ;; Field map of a table: identity (empty) for rowid tables without VIRTUAL columns.
+  (def- field-map ((td d/TableDef) (keys (list i64)) (kpos i64-vec) (ipk i64)) -> i64-vec
+    (let ((cols (d/tabledef-cols td)))
+      (cond ((d/tabledef-without-rowid td) (i64-vec-from-list (fields-loop cols 0 kpos t -1 (length keys) nil)))
+            ((has-virtual? cols) (i64-vec-from-list (fields-loop cols 0 kpos nil ipk 0 nil)))
+            (t (i64-vec-make 0 0)))))
+
+  ;; Column metadata of column def c at index i (kp is its 0-based key position, -1 when not in the key).
+  (def- column-meta ((c d/ColDef) (kp i64)) -> SqliteColumn
+    (let ((aff (d/affinity-of (d/coldef-decl c))))
+      (make-sqlitecolumn (d/coldef-name c) (d/coldef-decl c) (d/affinity-name aff) (d/coldef-not-null c)
+                         (d/default-value (d/coldef-default c) aff) (fx+ kp 1)
+                         (case (d/coldef-gen c) (1 2) (2 3) (else 0)))))
+
+  ;; Column metadata of cols from index i (reversed accumulator).
+  (def- columns-meta ((cols (list d/ColDef)) (i i64) (kpos i64-vec) (acc (list SqliteColumn))) -> (list SqliteColumn)
+    (if (null cols) (reverse acc) (columns-meta (cdr cols) (fx+ i 1) kpos (cons (column-meta (car cols) (at kpos i)) acc))))
+
+  ;; Default values of the columns, in order.
+  (def- defaults-of ((ms (list SqliteColumn)) (acc (list r/SqliteValue))) -> (list r/SqliteValue)
+    (if (null ms) (reverse acc) (defaults-of (cdr ms) (cons (sqlitecolumn-default (car ms)) acc))))
+
+  ;; 1 for each REAL-affinity column, else 0.
+  (def- real-flags ((ms (list SqliteColumn)) (acc (list i64))) -> (list i64)
+    (if (null ms) (reverse acc) (real-flags (cdr ms) (cons (if (equal (sqlitecolumn-affinity (car ms)) "REAL") 1 0) acc))))
+
+  ;; Builds the table record for a parsed CREATE TABLE (linear in the number of columns).
+  (def- table-of ((td d/TableDef) (root i64) (sql str)) -> SqliteTable
+    (let* ((keys (key-columns td))
+           (ncols (length (d/tabledef-cols td)))
+           (kpos (key-positions keys 0 (i64-vec-make ncols -1)))
+           (metas (columns-meta (d/tabledef-cols td) 0 kpos nil))
+           (ipk (ipk-of td keys))
+           (sh (r/make-shape (length metas) ipk (apply vec (defaults-of metas nil)) (i64-vec-from-list (real-flags metas nil))
+                             (field-map td keys kpos ipk))))
+      (make-sqlitetable (d/tabledef-name td) root sql (apply vec metas) (d/tabledef-without-rowid td) ipk sh)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Schema rows
+  ;; ---------------------------------------------------------------------------
+
+  ;; Text of a schema field (numbers printed, NULL as nil).
+  (def- text-field ((v r/SqliteValue)) -> (? str)
+    (match v
+      ((r/SqlText s) s)
+      ((r/SqlBlob s) s)
+      ((r/SqlInt i) (str i))
+      ((r/SqlReal x) (str x))
+      (_ nil)))
+
+  ;; Field i of a schema row (NULL past its end).
+  (def- field ((vals (vec r/SqliteValue)) (i i64)) -> r/SqliteValue
+    (if (fx< i (len vals)) (at vals i) (r/SqlNull)))
+
+  ;; Root page of a schema row: an integer in 0..2^31-1, else 0.
+  (def- root-field ((v r/SqliteValue)) -> i64
+    (match v
+      ((r/SqlInt i) (if (and (fixnump i) (fx>= i 0) (fx<= i 2147483647)) i 0))
+      (_ 0)))
+
+  ;; Typed entry of one decoded sqlite_schema row.
+  (def- entry-of ((row r/SqliteRow)) -> SqliteSchemaEntry
+    (let* ((v (r/sqliterow-values row))
+           (ty (text-field (field v 0))) (nm (text-field (field v 1))) (tb (text-field (field v 2))))
+      (make-sqliteschemaentry (if (null ty) "" ty) (if (null nm) "" nm) (if (null tb) "" tb) (root-field (field v 3))
+                              (text-field (field v 4)))))
+
+  ;; Entries of rows given newest first, returned in rowid order.
+  (def- entries-of ((rows (list r/SqliteRow)) (acc (list SqliteSchemaEntry))) -> (list SqliteSchemaEntry)
+    (if (null rows) acc (entries-of (cdr rows) (cons (entry-of (car rows)) acc))))
+
+  ;; True when sql starts (after leading whitespace) with CREATE VIRTUAL.
+  (def- virtual-sql? ((sql str)) -> bool
+    (let ((ts (d/tokenize (sub sql 0 (if (fx< (len sql) 64) (len sql) 64)))))
+      (and (pairp ts) (pairp (cdr ts)) (d/ci= (d/tok-text (car ts)) "CREATE") (d/ci= (d/tok-text (cadr ts)) "VIRTUAL"))))
+
+  ;; Table record (or the reason it cannot be read) of a "table" schema entry; a table with more than
+  ;; maxcols columns is refused before any per-column work.
+  (def- table-entry ((e SqliteSchemaEntry) (maxcols i64)) -> (res/Result SqliteTable str)
+    (let ((sql (sqliteschemaentry-sql e)))
+      (cond ((null sql) (res/Err (cat "sqlite: table " (sqliteschemaentry-name e) " has no CREATE statement")))
+            ((virtual-sql? sql) (res/Err (cat "sqlite: virtual table " (sqliteschemaentry-name e) " has no B-tree")))
+            ((fx< (sqliteschemaentry-rootpage e) 1) (res/Err (cat "sqlite: table " (sqliteschemaentry-name e) " has an invalid root page")))
+            (t (match (d/parse-create-table sql)
+                 ((res/Err m) (res/Err m))
+                 ((res/Ok td) (if (fx> (length (d/tabledef-cols td)) maxcols) (res/Err "sqlite: column limit exceeded")
+                                (res/Ok (table-of td (sqliteschemaentry-rootpage e) sql)))))))))
+
+  ;; Adds the table entries of es to the table map (later duplicates are ignored).
+  (def- tables-loop ((es (list SqliteSchemaEntry)) (maxcols i64) (m (map str (res/Result SqliteTable str))))
+      -> (map str (res/Result SqliteTable str))
+    (if (null es) m
+      (let* ((e (car es)) (k (schema-table-key (sqliteschemaentry-name e))))
+        (tables-loop (cdr es) maxcols (if (and (equal (sqliteschemaentry-type e) "table") (not (has m k))) (put m k (table-entry e maxcols)) m)))))
+
+  ;; Reads and interprets sqlite_schema (an empty database has no entries).
+  (def read-schema ((pg h/Pager)) -> (res/Result Schema str)
+    (if (fx= (h/pager-npages pg) 0) (res/Ok (make-schema nil (map)))
+      (let ((maxe (h/sqlitelimits-max-schema-entries (h/pager-limits pg))))
+        (match (bt/fold-btree pg 1 nil (r/raw-shape) (fx+ maxe 1) nil
+                              (lambda ((acc (list r/SqliteRow)) (row r/SqliteRow)) -> (list r/SqliteRow) (cons row acc)))
+          ((res/Err m) (res/Err m))
+          ((res/Ok rows)
+           (if (fx> (length rows) maxe) (res/Err "sqlite: schema entry limit exceeded")
+             (let ((es (entries-of rows nil)))
+               (res/Ok (make-schema es (tables-loop es (h/sqlitelimits-max-columns (h/pager-limits pg)) (map))))))))))))

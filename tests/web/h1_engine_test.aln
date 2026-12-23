@@ -5,6 +5,7 @@
 ;;;   build/alien --lib-dir lib --strict-types -O2 --caps try --gc-size 65536 --file tests/web/h1_engine_test.aln --run main
 
 (import result :as res)
+(import http1_checked :as h1c)
 (import web.types :as wt)
 (import web.router :as wr)
 (import web.html :as wh)
@@ -850,6 +851,250 @@
            (not (h1/h1stepres-want-credit spf1))
            (fx= (string-find (h1/h1stepres-tx-out spf1) "HTTP/1.1 200 OK\r\n" 0) 0)))))
 
+;; True iff http1_checked accepts the standalone HTTP/1.1 request wire (flags=3: H1.0 + obs).
+(def- checked-req-ok-p ((wire str)) -> bool
+  (let* (((ub !u8-vec) (u8-vec-copy-str (u8-vec-make (len wire) 0) 0 wire))
+         (flags (fxor (h1c/http1-flag-allow-http10) (h1c/http1-flag-allow-obs-text))))
+    (fx>= (h1c/http1-validate-request ub 0 (len wire) flags 8192 100 65536 1048576) 0)))
+
+;; True iff web-parse-h1-request accepts wire up to its "\r\n\r\n" header terminator.
+(def- h1-req-ok-p ((wire str)) -> bool
+  (let ((hend (string-find wire "\r\n\r\n" 0)))
+    (if (fx< hend 0) nil
+      (match (h1/web-parse-h1-request wire hend) ((res/Ok _) t) ((res/Err _) nil)))))
+
+;; Check one request-target string across web-parse-h1-request, valid-target-split, and
+;; http1_checked: web.h1 must match http1_checked on all bytes except malformed '%' (RFC 3986).
+(def- check-target-diff-one ((label str) (tstr str) (b i64)) -> bool
+  (let* ((wire (cat "GET " tstr " HTTP/1.1\r\nHost: ex.com\r\n\r\n"))
+         (c-ok (checked-req-ok-p wire))
+         (p-ok (h1-req-ok-p wire))
+         (s-ok (fx>= (h1/valid-target-split tstr 0 0 (len tstr)) -1)))
+    (chk (cat label " parse==split b=" (str b)) (eq p-ok s-ok))
+    (chk (cat label " never looser than http1_checked b=" (str b)) (or c-ok (not p-ok)))
+    (if (not (fx= b 37))
+      (chk (cat label " exact parity with http1_checked b=" (str b)) (eq p-ok c-ok))
+      t)))
+
+;; Sweep all 256 byte values across short scalar, 7B SWAR lanes, tail, and query positions.
+(def- sweep-target-bytes ((b i64)) -> bool
+  (if (fx>= b 256) t
+    (let ((ch (bytes-byte b)))
+      (check-target-diff-one "scalar" (cat "/a" ch "b") b)
+      (check-target-diff-one "swar-l0" (cat "/" ch "23456") b)
+      (check-target-diff-one "swar-l6" (cat "/12345" ch) b)
+      (check-target-diff-one "swar-tail" (cat "/123456" ch) b)
+      (check-target-diff-one "query" (cat "/123456?k=" ch "v") b)
+      (check-target-diff-one "after-pct" (cat "/a%20bcdef" ch "x") b)
+      (sweep-target-bytes (fx+ b 1)))))
+
+;; Check invalid byte b at every lane 0..6 of the second 7-byte SWAR word (indices 7..13).
+(def- check-swar-lanes ((b i64) (lane i64)) -> bool
+  (if (fx>= lane 7) t
+    (let* ((pfx (cat "/123456" (sub "abcdef" 0 lane)))
+           (suf (sub "ghijkl" 0 (fx- 6 lane)))
+           (tstr (cat pfx (bytes-byte b) suf)))
+      (check-target-diff-one (cat "swar-lane-" (str lane)) tstr b)
+      (check-swar-lanes b (fx+ lane 1)))))
+
+;; Verify '#' rejection on every SWAR lane/boundary and preservation in headers, cookies,
+;; Location, and %23 targets across both cold parse and warmed hm0 keep-alive fast path.
+(def- test-target-hash-and-checked-diff ((handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp)))
+  -> bool !try
+  (let* ((opts (test-opts)) (cr0 (h1/default-h1-credit))
+         (_sw (sweep-target-bytes 0))
+         (_l1 (check-swar-lanes 35 0))
+         (_l2 (check-swar-lanes 127 0))
+         (_l3 (check-swar-lanes 161 0))
+         (_l4 (check-swar-lanes 164 0))
+         (_l5 (check-swar-lanes 32 0))
+         (_l6 (chk "swar malformed pct rejected"
+                (and (not (h1-req-ok-p "GET /123456%ghijkl HTTP/1.1\r\nHost: ex.com\r\n\r\n"))
+                     (fx= (h1/valid-target-split "/123456%ghijkl" 0 0 14) -2))))
+         ;; Warm hm0 keep-alive fast path with two valid requests before testing fast-path #.
+         (c0 (h1/web-h1-conn-new 0 60 600 "10.0.1.60" 1000000 opts))
+         (kh "\r\nHost: ex.com\r\nConnection: keep-alive\r\n\r\n")
+         (r-warm (cat "GET /kv/1 HTTP/1.1" kh))
+         (s1 (h1/web-h1-conn-step c0 cr0 opts
+               r-warm 0 (len r-warm) nil 1000000 0 handler (full-writer)))
+         (s2 (h1/web-h1-conn-step (h1/h1stepres-conn s1) (h1/h1stepres-credit s1) opts
+               r-warm 0 (len r-warm) nil 1000100 0 handler (full-writer)))
+         ;; Valid %23 in path and query MUST succeed on warmed hm0 keep-alive connection.
+         (r-p23 (cat "GET /kv/1?q=a%23b HTTP/1.1" kh))
+         (s3 (h1/web-h1-conn-step (h1/h1stepres-conn s2) (h1/h1stepres-credit s2) opts
+               r-p23 0 (len r-p23) nil 1000200 0 handler (full-writer)))
+         (_k0 (chk "warmed hm0 accepts %23 in query"
+                (and (fx= (h1/h1stepres-handler-calls s3) 1)
+                     (fx= (string-find (h1/h1stepres-tx-out s3) "HTTP/1.1 200 OK\r\n" 0) 0))))
+         ;; Raw '#' on warmed hm0 keep-alive fast path MUST reject with 400 and close.
+         (r-hb (cat "GET /kv/1234567#frag HTTP/1.1" kh))
+         (s4 (h1/web-h1-conn-step (h1/h1stepres-conn s3) (h1/h1stepres-credit s3) opts
+               r-hb 0 (len r-hb) nil 1000300 0 handler (full-writer)))
+         (_k1 (chk "warmed hm0 rejects '#' in request-target with 400"
+                (and (fx= (h1/h1stepres-handler-calls s4) 0)
+                     (h1/h1stepres-closed s4)
+                     (fx= (string-find (h1/h1stepres-tx-out s4) "HTTP/1.1 400 " 0) 0))))
+         ;; '#' in request headers, cookies, and header names MUST remain valid.
+         (r-hdr (cat "GET /kv/1?tag=%23top HTTP/1.1\r\nHost: ex.com\r\n"
+                     "Cookie: sid=1#2; theme=dark#v3\r\n"
+                     "X-#-Color: #ff00aa1234567890\r\n"
+                     "Referer: https://ex.com/page#sec\r\n\r\n"))
+         (hr-ok (h1/web-parse-h1-request r-hdr (string-find r-hdr "\r\n\r\n" 0)))
+         (_k2 (chk "'#' preserved in request headers, cookies, Referer, and %23 query"
+                (match hr-ok
+                  ((res/Ok hd) (and (equal (h1/h1head-path hd) "/kv/1")
+                                    (equal (h1/h1head-raw-query hd) "tag=%23top")))
+                  ((res/Err _) nil))))
+         ;; '#' in response Location and Set-Cookie headers MUST serialize verbatim.
+         (resp-h (wt/resp-with-header
+                   (wt/resp-with-header (wt/resp-text 302 "moved") "location" "/next?a=1#sec")
+                   "set-cookie" "pref=a#b; Path=/"))
+         (ser-h (h1/web-serialize-h1-response resp-h nil t)))
+    (chk "'#' preserved in Location and Set-Cookie response headers"
+      (match ser-h
+        ((res/Ok w) (and (fx>= (string-find w "location: /next?a=1#sec\r\n" 0) 0)
+                         (fx>= (string-find w "set-cookie: pref=a#b; Path=/\r\n" 0) 0)))
+        ((res/Err _) nil)))))
+
+;; Echo parsed request path and raw query separated by '|' for warm-vs-cold split parity.
+(def- echo-split-handler ((req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp
+  (wt/resp-text 200 (cat (wt/webreq-path req) "|" (wt/webreq-raw-query req))))
+
+;; Verify one valid target across valid-target-split, cold parse, and warmed hm0 fast path.
+(def- check-warm-split-one ((c h1/H1Conn) (cr h1/H1Credit) (opts h1/H1Opts) (kh str)
+                            (tstr str) (want-q i64) (ts i64)) -> h1/H1StepRes !try
+  (let* ((got-q (h1/valid-target-split tstr 0 0 (len tstr)))
+         (_q (chk (cat "split idx " tstr) (fx= got-q want-q)))
+         (wire (cat "GET " tstr " HTTP/1.1" kh))
+         (hend (string-find wire "\r\n\r\n" 0))
+         (cold (match (h1/web-parse-h1-request wire hend)
+                 ((res/Ok hd) (cat (h1/h1head-path hd) "|" (h1/h1head-raw-query hd)))
+                 ((res/Err st) (error (cat "cold parse failed " tstr " st=" (str st))))))
+         (st (h1/web-h1-conn-step c cr opts wire 0 (len wire) nil ts 0
+               echo-split-handler (full-writer)))
+         (out (h1/h1stepres-tx-out st))
+         (want-body (cat "\r\n\r\n" cold)))
+    (chk (cat "warm==cold split " tstr)
+      (and (fx= (h1/h1stepres-handler-calls st) 1)
+           (fx= (string-find out "HTTP/1.1 200 OK\r\n" 0) 0)
+           (fx>= (string-find out want-body 0) 0)))
+    st))
+
+;; Step a list of (target . want-q) pairs through one warmed hm0 keep-alive connection.
+(def- check-warm-split-list ((c h1/H1Conn) (cr h1/H1Credit) (opts h1/H1Opts) (kh str)
+                             (cases (list (pair str i64))) (ts i64)) -> bool !try
+  (if (null cases) t
+    (let* ((kv (car cases))
+           (st (check-warm-split-one c cr opts kh (car kv) (cdr kv) ts)))
+      (check-warm-split-list (h1/h1stepres-conn st) (h1/h1stepres-credit st)
+        opts kh (cdr cases) (fx+ ts 100)))))
+
+;; Verify one invalid target is rejected by valid-target-split and warmed hm0 fast path (400).
+(def- check-warm-reject-one ((opts h1/H1Opts) (kh str) (tstr str)) -> bool !try
+  (let* ((_s (chk (cat "split reject " tstr)
+               (fx= (h1/valid-target-split tstr 0 0 (len tstr)) -2)))
+         (c0 (h1/web-h1-conn-new 0 60 600 "10.0.1.61" 1000000 opts))
+         (rw (cat "GET /warm HTTP/1.1" kh))
+         (s1 (h1/web-h1-conn-step c0 (h1/default-h1-credit) opts
+               rw 0 (len rw) nil 1000000 0 echo-split-handler (full-writer)))
+         (s2 (h1/web-h1-conn-step (h1/h1stepres-conn s1) (h1/h1stepres-credit s1) opts
+               rw 0 (len rw) nil 1000100 0 echo-split-handler (full-writer)))
+         (rb (cat "GET " tstr " HTTP/1.1" kh))
+         (s3 (h1/web-h1-conn-step (h1/h1stepres-conn s2) (h1/h1stepres-credit s2) opts
+               rb 0 (len rb) nil 1000200 0 echo-split-handler (full-writer))))
+    (chk (cat "warm hm0 reject " tstr)
+      (and (fx= (h1/h1stepres-handler-calls s3) 0)
+           (h1/h1stepres-closed s3)
+           (fx= (string-find (h1/h1stepres-tx-out s3) "HTTP/1.1 400 " 0) 0)))))
+
+;; Verify a list of invalid targets fail both cold H1 parse and valid-target-split.
+(def- check-cold-bad-list ((ts (list str))) -> bool
+  (if (null ts) t
+    (let ((t0 (car ts)))
+      (chk (cat "cold+split reject " t0)
+        (and (not (h1-req-ok-p (cat "GET " t0 " HTTP/1.1\r\nHost: ex.com\r\n\r\n")))
+             (fx= (h1/valid-target-split t0 0 0 (len t0)) -2)))
+      (check-cold-bad-list (cdr ts)))))
+
+;; Pin q-tail 8B boundary, %HH bounds/hex pairs, tail-word %HH, and warm/cold '?' split parity.
+(def- test-target-split-and-mutants () -> bool !try
+  (let* ((opts (test-opts))
+         (kh "\r\nHost: ex.com\r\nConnection: keep-alive\r\n\r\n")
+         ;; VT05: '?' in full 7B word + 8 trailing bytes, invalid at first trailing byte.
+         (b-del (bytes-byte 127))
+         (b-obs (bytes-byte 128))
+         (_vt05
+           (and (chk "vt05 direct sp"
+                  (fx= (h1/valid-target-split "/123?56 abcdefg" 0 0 15) -2))
+                (chk "vt05 direct #"
+                  (fx= (h1/valid-target-split "/123?56#abcdefg" 0 0 15) -2))
+                (chk "vt05 direct del"
+                  (fx= (h1/valid-target-split (cat "/123?56" b-del "abcdefg") 0 0 15) -2))
+                (chk "vt05 direct obs"
+                  (fx= (h1/valid-target-split (cat "/123?56" b-obs "abcdefg") 0 0 15) -2))
+                (chk "vt05 2nd word #"
+                  (fx= (h1/valid-target-split "/1234567/12?567#abcdefg" 0 0 23) -2))
+                (chk "vt05 valid 8B" (fx= (h1/valid-target-split "/123?56aabcdefg" 0 0 15) 4))
+                (chk "vt05 valid 7B" (fx= (h1/valid-target-split "/123?56abcdefg" 0 0 14) 4))
+                (check-warm-reject-one opts kh "/kv?567#abcdefg")
+                (check-warm-reject-one opts kh (cat "/kv?567" b-del "abcdefg"))
+                (check-warm-reject-one opts kh (cat "/kv?567" b-obs "abcdefg"))))
+         ;; VL03: cold H1 + valid-target-split reject hex+non-hex, non-hex+hex, and post-% bad.
+         (_vl03
+           (check-cold-bad-list
+             (list "/a%4z" "/a%a#" "/a%z4" "/a%#a" "/a%4%41" "/a%%41" "/a%20#b"
+                   "/123456%4zabcde" "/123456%z4abcde"
+                   "/123?56abcdefgh%4z" "/123?56abcdefgh%z4" "/123?56%20#bcdef")))
+         ;; VL02: '%' end bound (i+2 < end) at string end and with trailing hex past slice.
+         (_vl02
+           (and (chk "vl02 q>7 %4 end"
+                  (fx= (h1/valid-target-split "/123?56abcdefgh%4" 0 0 17) -2))
+                (chk "vl02 q>7 %4 slice"
+                  (fx= (h1/valid-target-split "/123?56abcdefgh%4a" 0 0 17) -2))
+                (chk "vl02 q<=7 %4 end" (fx= (h1/valid-target-split "/123?56%4" 0 0 9) -2))
+                (chk "vl02 q<=7 %4 slice" (fx= (h1/valid-target-split "/123?56%4a" 0 0 9) -2))
+                (chk "vl02 slow %4 end" (fx= (h1/valid-target-split "/ab%4" 0 0 5) -2))
+                (chk "vl02 slow %4 slice" (fx= (h1/valid-target-split "/ab%4a" 0 0 5) -2))
+                (check-warm-reject-one opts kh "/kv?567abcdefgh%4")))
+         ;; VT10 + QM lane-0 direct API checks.
+         (_api
+           (and (chk "vt10 start guard no-q" (fx= (h1/valid-target-split "xxxx?/ab" 5 5 8) -1))
+                (chk "vt10 start guard q" (fx= (h1/valid-target-split "xxxx?/a?b" 5 5 9) 7))
+                (chk "qm word0 lane0" (fx= (h1/valid-target-split "?abcdef" 0 0 7) 0))
+                (chk "qm word0 lane0 dup" (fx= (h1/valid-target-split "?a?cdef" 0 0 7) 0))))
+         ;; Warm hm0 connection for VT12, VT04, VT11, QM02/QM04, and VS05 split parity.
+         (c0 (h1/web-h1-conn-new 0 60 600 "10.0.1.62" 1000000 opts))
+         (rw (cat "GET /warm HTTP/1.1" kh))
+         (s1 (h1/web-h1-conn-step c0 (h1/default-h1-credit) opts
+               rw 0 (len rw) nil 1000000 0 echo-split-handler (full-writer)))
+         (s2 (h1/web-h1-conn-step (h1/h1stepres-conn s1) (h1/h1stepres-credit s1) opts
+               rw 0 (len rw) nil 1000100 0 echo-split-handler (full-writer)))
+         (cases
+           (list
+             ;; VT12: valid %HH inside final partial 7B word (lengths 8..13 and 15..20).
+             (cons "/kv/1234%20" -1) (cons "/kv/123%20" -1) (cons "/kv/123%20?a" 10)
+             (cons "/kv/1234?%20" 8) (cons "/kv/123456%23" -1) (cons "/kv/12345678901%20" -1)
+             ;; Word-0 '?' at lanes 1..6 and repeated '?'.
+             (cons "/?bcdef" 1) (cons "/a?cdef" 2) (cons "/ab?def" 3)
+             (cons "/abc?ef" 4) (cons "/abcd?f" 5) (cons "/abcde?" 6) (cons "/a?b?cd" 2)
+             ;; VT04 + QM02/QM04: word-1 '?' at every lane 0..6 and repeated '?'.
+             (cons "/123456?abcdef" 7) (cons "/123456a?bcdef" 8) (cons "/123456ab?cdef" 9)
+             (cons "/123456abc?def" 10) (cons "/123456abcd?ef" 11) (cons "/123456abcde?f" 12)
+             (cons "/123456abcdef?" 13) (cons "/123456?a?b?cd" 7) (cons "/123456a?b?cde" 8)
+             ;; VT11: overlapping tail '?' across lengths 8..13 and repeated '?'.
+             (cons "/123456?" 7) (cons "/123456a?b" 8) (cons "/123456ab?cd" 9)
+             (cons "/123456abc?de" 10) (cons "/123456abcd?e" 11) (cons "/123456abcde?" 12)
+             (cons "/123456a?b?c" 8)
+             ;; VS05: slow-path repeated '?' (short targets and '%'-triggered fallback).
+             (cons "/a?b?c" 2) (cons "/a??b" 2) (cons "/%20a?b?c" 5)
+             (cons "/123456%20?a?b" 10) (cons "/123%20?x?y" 7)
+             ;; Query-free neighbor bytes of '?' (0x3E '>' and 0x40 '@').
+             (cons "/>>>>>>" -1) (cons "/@@@@@@" -1)
+             (cons "/123456>>>>>>>" -1) (cons "/123456@@@@@@@" -1))))
+    (and _vt05 _vl03 _vl02 _api
+         (check-warm-split-list (h1/h1stepres-conn s2) (h1/h1stepres-credit s2)
+           opts kh cases 1000200))))
+
 ;; Run all H1 engine parity, streaming, containment, and 768-slot credit-stress tests.
 (def main () -> str !try
   (let* ((r (make-test-router))
@@ -864,4 +1109,6 @@
     (test-tx-budget-and-trickle-cap handler)
     (test-mru-hs-credit-and-linear-rxbuf)
     (test-compaction-release-and-range-bound handler)
+    (test-target-hash-and-checked-diff handler)
+    (test-target-split-and-mutants)
     "PASS h1_engine_test"))

@@ -20,7 +20,7 @@
 
 ### 1.2 Honest Isolation Model Across Execution Hosts & TCB
 
-- **Single-process pure model (`os_ref`):** deterministic kernel authorization, per-slot channels, trusted boundary ledger, per-principal frame quotas, `--caps none` zero ambient I/O, synchronous drain/scrubbing across tab recycling; no native preemption of infinite loops (needs hardware MMU or Web Workers).
+- **Single-process pure model (`os.ref`):** deterministic kernel authorization, per-slot channels, trusted boundary ledger, per-principal frame quotas, `--caps none` zero ambient I/O, synchronous drain/scrubbing across tab recycling; no native preemption of infinite loops (needs hardware MMU or Web Workers).
 - **Wasm32 playground:** `alien_os.wasm` stateful kernel + main-thread `chrome`/`compositor` + Web Workers (`validator`, `decode`, `tab-*`) with `0`-import Wasm isolation and staged transferable buffers.
 - **Native AlienOS / Layer-1 MMU domains:** hardware address-space isolation and preemptive per-domain scheduling.
 - **1.3 Explicit Non-Goals:** no JIT in v1; no WebGL/WebGPU/WebRTC/Service Workers/extensions; no silent ambient cookies/network on untrusted pages; no unverified C/Rust/JS engine dependencies.
@@ -132,7 +132,7 @@ Landed across Phases 0-3 and V15-V18 on `main` (current capabilities and benchma
   - Multi-shadow/gradient CSS (`#85`), fixed-timestep `@keyframes`/`transition` (`#90`, honoring `prefers-reduced-motion`), Unicode 15.1 BiDi with child-local overflow counters (`#86`, depth `<= 125`), `js_es6_desugar.aln` / `js_dom_v18.aln` with `8 MiB` heap cutoff `V18Fatal` (`#83`, `#84`).
   - `wss://`/SSE over `acr-tls-connect-opts` (`#87`, `tls-abort-conn!` on error/stall); `alien_browser_imgdec.wasm` with magic-byte GIF/WebP routing in all profiles (no host `createImageBitmap` fallback).
 - **13.5 Track 4: Cross-Pillar Adapters -- Two-Domain WebAuthn (`dom=5 <-> dom=19`) & AlienOS Desktop V2 (`0 B` Cold Delta):**
-  - `navigator.credentials.get()` composes read-only with `lib/os_vault_browser_v17.aln` (`#82`: `dom=5` exact-host RP-ID + `expected_cdj` -> `dom=19` vault assertion; `UV=1` fail-closed `ERR_NOSYS` until the OS-Vault hardware prerequisite lands).
+  - `navigator.credentials.get()` composes read-only with `lib/os/vault_browser_v17.aln` (`#82`: `dom=5` exact-host RP-ID + `expected_cdj` -> `dom=19` vault assertion; `UV=1` fail-closed `ERR_NOSYS` until the OS-Vault hardware prerequisite lands).
   - Desktop V2 adapter (`#88`, `chrome_dom == 5`, `tab_dom in [100, 103]`, incarnation-bound clipboard modes, `0 B` cold delta).
 - **13.6 Track 5: Formal Verification (`850` Public / `871` Total Lean 4.36.0 `0 sorry` Proofs), Make-Independent Proof Runner, Mobile V18 & Gate 23:** `tests/browser/verify_browser_proofs.aln` checks contracts `#82..#90` and theorems `#751..#760` (master theorem `#760`; **850 public / 871 total**) with Gate 23 and Waves V18-1..V18-4 tests.
 - **13.7 Design-Gate Approval Record (Round 15, `docs/design-review.md`):** closed after 15 review rounds (`v18.15`, Review-Outcome Authority); landed across Waves V18-1..V18-4.

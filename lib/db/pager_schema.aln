@@ -61,6 +61,9 @@
   ;; Read state word i (a borrow of the affine state).
   (defmacro rd (st i) `(i64-vec-ref ,st ,i))
 
+  ;; Read proven-fixnum state word i without cold BigInt-boxing fallback.
+  (defmacro rd-fx (st i) `(fx+ (i64-vec-ref ,st ,i) 0))
+
   ;; Store word v at state index i in place.
   (defmacro wr (st i v) `(i64-vec-set ,st ,i ,v))
 
@@ -175,33 +178,32 @@
     (let* ((vs (dbt/dbrow-vals row)) (n (len vs)))
       (strbuf-to-str (enc-vals (strbuf-push-u16! (strbuf-push-u64! (strbuf-new 64) (dbt/dbrow-pk row)) n) vs 0 n))))
 
-  ;; Decode one 8-byte i64 (tag 1, fixnum) or finite f64 (tag 2) value at o, or nil when invalid.
-  (def- dec-word-val ((s str) (o i64) (tag i64)) -> (? dbt/DbVal)
-    (if (fx= tag 2)
-      (let ((r (bytes-f64-at s (fx+ o 1)))) (if (dbt/db-f64-finite-p r) (dbt/DbReal r) nil))
-      (let ((x (bytes-i64-at s (fx+ o 1)))) (if (fixnump x) (dbt/DbInt x) nil))))
-
-  ;; Decode k more values from s[o..end) (acc newest first), strictly self-tail-recursive (O(1) Wasm32 stack).
-  (def- dec-vals ((s str) (o i64) (end i64) (k i64) (acc (list dbt/DbVal))) -> (? (list dbt/DbVal))
+  ;; Decode values [i..n) from s[o..end) directly into affine out (6 args, zero cons/reverse/list-to-vec).
+  (def- dec-vals-into ((s str) (o i64) (end i64) (i i64) (n i64) (out (!vec dbt/DbVal))) -> (? (vec dbt/DbVal))
     (cond
-      ((fx= k 0) (if (fx= o end) (reverse acc) nil))
+      ((fx>= i n) (if (fx= o end) out nil))
       ((fx>= o end) nil)
       (t
        (let ((tag (byte s o)))
          (cond
-           ((fx= tag 0) (dec-vals s (fx+ o 1) end (fx- k 1) (cons (dbt/DbNull) acc)))
-           ((fx= tag 4) (dec-vals s (fx+ o 1) end (fx- k 1) (cons (dbt/DbBool nil) acc)))
-           ((fx= tag 5) (dec-vals s (fx+ o 1) end (fx- k 1) (cons (dbt/DbBool t) acc)))
-           ((or (fx= tag 1) (fx= tag 2))
+           ((fx= tag 0) (dec-vals-into s (fx+ o 1) end (fx+ i 1) n out))
+           ((fx= tag 4) (dec-vals-into s (fx+ o 1) end (fx+ i 1) n (put out i (dbt/DbBool nil))))
+           ((fx= tag 5) (dec-vals-into s (fx+ o 1) end (fx+ i 1) n (put out i (dbt/DbBool t))))
+           ((fx= tag 1)
             (if (fx> (fx+ o 9) end) nil
-              (let ((v (dec-word-val s o tag))) (if (null v) nil (dec-vals s (fx+ o 9) end (fx- k 1) (cons v acc))))))
+              (let ((x (bytes-i64-at s (fx+ o 1))))
+                (if (fixnump x) (dec-vals-into s (fx+ o 9) end (fx+ i 1) n (put out i (dbt/DbInt x))) nil))))
+           ((fx= tag 2)
+            (if (fx> (fx+ o 9) end) nil
+              (let ((r (bytes-f64-at s (fx+ o 1))))
+                (if (dbt/db-f64-finite-p r) (dec-vals-into s (fx+ o 9) end (fx+ i 1) n (put out i (dbt/DbReal r))) nil))))
            ((or (fx= tag 3) (fx= tag 6))
             (if (fx> (fx+ o 5) end) nil
               (let* ((l (bytes-u32-at s (fx+ o 1))) (e (fx+ (fx+ o 5) l)))
                 (cond
                   ((fx> e end) nil)
-                  ((fx= tag 3) (dec-vals s e end (fx- k 1) (cons (dbt/DbText (sub s (fx+ o 5) e)) acc)))
-                  (t (dec-vals s e end (fx- k 1) (cons (dbt/DbBytes (sub s (fx+ o 5) e)) acc)))))))
+                  ((fx= tag 3) (dec-vals-into s e end (fx+ i 1) n (put out i (dbt/DbText (sub s (fx+ o 5) e)))))
+                  (t (dec-vals-into s e end (fx+ i 1) n (put out i (dbt/DbBytes (sub s (fx+ o 5) e)))))))))
            (t nil))))))
 
   ;; Decode and check the record read at loc for pk (its first len + 8 bytes; a mapped read may carry a few trailing
@@ -212,22 +214,24 @@
       (if (or (fx< (len s) (fx+ ln 8)) (fx< ln 10) (not (fx= (bytes-u32-at s 0) ln))
               (not (fx= (bytes-u32-at s 4) (crc32c-str 0 s 8 ln))) (not (= (bytes-i64-at s 8) pk)))
         nil
-        (let ((vs (dec-vals s 18 (fx+ ln 8) (bytes-u16-at s 16) nil)))
-          (if (null vs) nil (dbt/make-dbrow pk (apply vec vs)))))))
+        (let* ((nc (bytes-u16-at s 16))
+               (vs (dec-vals-into s 18 (fx+ ln 8) 0 nc (vec-make nc (dbt/DbNull)))))
+          (if (null vs) nil (dbt/make-dbrow pk vs))))))
 
   ;; Read and decode the row at loc (from pschema-get, pschema-scan-range or an index query) for pk, or nil when the
   ;; read fails or the record does not check out. fd is the (pschema-ix-fd) register.
   (def pschema-row ((fd i64) (loc i64) (pk i64)) -> (? dbt/DbRow) (!fs-ro !try)
-    (let* ((ln (fxand loc 65535)) (r (xa-try (lambda () (fd-pread fd (fx+ ln 8) (fxshr loc 16))))))
-      (if (and (eq (at r 0) 'ok) (fx> loc 0)) (dec-record (at r 1) loc pk) nil)))
+    (if (or (fx< fd 0) (fx<= loc 0))
+      nil
+      (let* ((ln (fxand loc 65535)) (r (xa-try (lambda () (fd-pread fd (fx+ ln 8) (fxshr loc 16))))))
+        (if (eq (at r 0) 'ok) (dec-record (at r 1) loc pk) nil))))
 
   ;; pschema-row through the heap mapping hm of hl bytes (the pschema-ix-hmap / pschema-ix-hmlen registers): a record
-  ;; inside the mapping is copied out with one bulk read instead of a pread; otherwise (no mapping, or a record past
-  ;; it) this is pschema-row on fd.
+  ;; inside the mapping is copied out with one u8 read + zero-copy FBIP string conversion instead of a pread.
   (def pschema-row-at ((hm i64) (hl i64) (fd i64) (loc i64) (pk i64)) -> (? dbt/DbRow) (!fs-ro !try)
-    (let* ((off (fxshr loc 16)) (nw (fxshr (fx+ (fxand loc 65535) 15) 3)))
-      (if (and (fx> hm 0) (fx> loc 0) (fx<= (fx+ off (fx* nw 8)) hl))
-        (dec-record (bytes-from-tvec (fd-mmap-read-i64-vec hm off nw) 0 nw) loc pk)
+    (let* ((off (fxshr loc 16)) (tot (fx+ (fxand loc 65535) 8)))
+      (if (and (fx> hm 0) (fx> loc 0) (fx<= (fx+ off tot) hl))
+        (dec-record (bytes-from-tvec (fd-mmap-read-u8 hm off tot) 0 tot) loc pk)
         (pschema-row fd loc pk))))
 
   ;; The row at loc for pk read through the state's heap mapping when there is one (a borrow of the state).
@@ -714,43 +718,136 @@
   (def pschema-put-batch ((st !i64-vec) (rows (vec dbt/DbRow))) -> !i64-vec (!fs !fs-ro !try)
     (if (inl-p st) (inl-put st rows) (put-rows st rows t)))
 
-  ;; pschema-put-batch. With a covering index and maint, a batch whose pks are not strictly ascending or that meets a
-  ;; stored pk takes cov-batch (entries from each pk's final row, superseded entries removed); a batch of fresh
-  ;; ascending pks (a load) needs no lookups. maint nil (pschema-put) leaves the removal to the caller.
-  (def- put-rows ((st !i64-vec) (rows (vec dbt/DbRow)) (maint bool)) -> !i64-vec (!fs !fs-ro !try)
-    (let* ((n (len rows)) (e (if (errp st) 0 (rows-check rows 0 n (rd st (ux ncols)) (rd st (ux types)))))
-           (ps (if (fx= e 0) (payloads rows 0 n nil) nil)))
-      (cond
-        ((errp st) st)
-        ((not (fx= e 0)) (set-err st e))
-        ((fx= n 0) (wr st (ux count) 0))
-        ((null ps) (set-err st (PS-ERR-SIZE)))
-        (t
-         (let* (((s0 !i64-vec) (mark-dirty st)) (tail (rd s0 (ux htail))) (locs (plan-locs ps tail 0 nil))
-                ((s1 !i64-vec) (heap-put s0 ps locs)) (rl (vec-to-list rows))
-                ((s2 !i64-vec) (if (and maint (fx> (st-cov s1) 0) (not (errp s1))) (cov-check s1 rl) (wr s1 (ux found) 0))))
-           (if (fx= (rd s2 (ux found)) 1) (cov-batch s2 rl locs) (put-plain s2 rows locs)))))))
+  ;; Write chunk u8-vec (nb bytes) at the heap tail with one fd-pwrite-u8 (append-file fallback on Apple -38 ENOSYS).
+  (def- heap-append-u8 ((st !i64-vec) (buf u8-vec) (nb i64)) -> !i64-vec (!fs !fs-ro !try)
+    (let* ((hfd (rd-fx st (ux hfd))) (tail (rd-fx st (ux htail)))
+           (rc (fd-pwrite-u8 hfd buf 0 nb tail))
+           (ok (or (fx= rc nb)
+                   (and (fx= rc -38) (fx= (fd-size hfd) tail)
+                        (let ((path (cat (st-dir st) "/heap.dat")) (chunk (bytes-from-tvec buf 0 nb)))
+                          (eq (at (xa-try (lambda () (append-file path chunk))) 0) 'ok))))))
+      (if ok (wr st (ux htail) (fx+ tail nb)) (set-err st (PS-ERR-IO)))))
 
-  ;; Stage the index entries of every row (batch order, so the last put of a repeated key wins), then the primary
-  ;; batch, straight from vectors; the count register gets the new pk count.
-  (def- put-plain ((st !i64-vec) (rows (vec dbt/DbRow)) (locs (list i64))) -> !i64-vec (!fs !fs-ro !try)
-    (let* ((lv (i64-vec-from-list locs)) ((s2 !i64-vec) (if (errp st) st (idx-fresh st rows lv 1)))
-           ((s3 !i64-vec) (if (errp s2) s2 (pg/pager-put-batch s2 (pk-vec rows (i64-vec-make (len rows) 0) 0 (len rows)) lv)))
-           (new (rd s3 (pg/pager-ix-val))))
-      (sync-err (wr s3 (ux count) new))))
+  ;; Check value types vs[i..n) against packed types AND sum encoded payload byte size in one pass; -1 on type error,
+  ;; -2 on oversized row (> 65,519 payload bytes).
+  (def- row-size-check ((vs (vec dbt/DbVal)) (types i64) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      (if (fx> (fx+ acc 16) 65535) -2 acc)
+      (let ((tc (col-type types i)))
+        (match (at vs i)
+          (dbt/DbNull (row-size-check vs types (fx+ i 1) n (fx+ acc 1)))
+          ((dbt/DbInt _) (if (fx= tc 1) (row-size-check vs types (fx+ i 1) n (fx+ acc 9)) -1))
+          ((dbt/DbReal r)
+           (if (and (fx= tc 2) (dbt/db-f64-finite-p r)) (row-size-check vs types (fx+ i 1) n (fx+ acc 9)) -1))
+          ((dbt/DbText s)
+           (if (fx= tc 3) (row-size-check vs types (fx+ i 1) n (fx+ acc (fx+ 5 (len s)))) -1))
+          ((dbt/DbBool _) (if (fx= tc 4) (row-size-check vs types (fx+ i 1) n (fx+ acc 1)) -1))
+          ((dbt/DbBytes s)
+           (if (fx= tc 5) (row-size-check vs types (fx+ i 1) n (fx+ acc (fx+ 5 (len s)))) -1))))))
+
+  ;; Single-pass batch validation + 4 KiB page-aligned loc planning directly into exact-length locs and pks vectors;
+  ;; returns (cbytes . (locs . pks)) where cbytes is -1 on type/pk/arity error or -2 on oversized row.
+  (def- plan-batch-vecs ((rows (vec dbt/DbRow)) (i i64) (n i64) (ncols i64) (types i64) (tail i64) (pos i64)
+                         (locs !i64-vec) (pks !i64-vec)) -> (pair i64 (pair i64-vec i64-vec))
+    (if (fx>= i n)
+      (cons pos (cons locs pks))
+      (let* ((r (at rows i)) (pk (dbt/dbrow-pk r)) (vs (dbt/dbrow-vals r)))
+        (if (or (fx< pk 0) (fx> pk (pschema-max-pk)) (not (fx= (len vs) ncols)))
+          (cons -1 (cons locs pks))
+          (let ((pl (row-size-check vs types 0 ncols 10)))
+            (if (fx< pl 0)
+              (cons pl (cons locs pks))
+              (let* ((tot (fx+ pl 8)) (o (fxand (fx+ tail pos) 4095))
+                     (start (if (and (fx> o 0) (fx> (fx+ o tot) 4096) (fx<= tot 4096)) (fx+ pos (fx- 4096 o)) pos))
+                     (loc (fx+ (fxshl (fx+ tail start) 16) pl)))
+                (plan-batch-vecs rows (fx+ i 1) n ncols types tail (fx+ start tot)
+                                 (i64-vec-set locs i loc) (i64-vec-set pks i pk)))))))))
+
+  ;; Encode values vs[i..n) directly into affine chunk u8-vec buf starting at byte offset o.
+  (def- enc-vals-u8 ((buf !u8-vec) (o i64) (vs (vec dbt/DbVal)) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n)
+      buf
+      (match (at vs i)
+        (dbt/DbNull (enc-vals-u8 (u8-vec-set buf o 0) (fx+ o 1) vs (fx+ i 1) n))
+        ((dbt/DbInt x) (enc-vals-u8 (u8-vec-set-u64 (u8-vec-set buf o 1) (fx+ o 1) x) (fx+ o 9) vs (fx+ i 1) n))
+        ((dbt/DbReal r)
+         (enc-vals-u8 (u8-vec-set-u64 (u8-vec-set buf o 2) (fx+ o 1) (f64->bits r)) (fx+ o 9) vs (fx+ i 1) n))
+        ((dbt/DbText s)
+         (let ((sl (len s)))
+           (enc-vals-u8 (u8-vec-copy-str (u8-vec-set-u32 (u8-vec-set buf o 3) (fx+ o 1) sl) (fx+ o 5) s)
+                        (fx+ (fx+ o 5) sl) vs (fx+ i 1) n)))
+        ((dbt/DbBool b) (enc-vals-u8 (u8-vec-set buf o (if b 5 4)) (fx+ o 1) vs (fx+ i 1) n))
+        ((dbt/DbBytes s)
+         (let ((sl (len s)))
+           (enc-vals-u8 (u8-vec-copy-str (u8-vec-set-u32 (u8-vec-set buf o 6) (fx+ o 1) sl) (fx+ o 5) s)
+                        (fx+ (fx+ o 5) sl) vs (fx+ i 1) n))))))
+
+  ;; Encode all rows[i..n) directly into pre-zeroed chunk u8-vec buf with in-place CRC32C patching (zero per-row strings).
+  (def- fill-chunk-u8 ((buf !u8-vec) (rows (vec dbt/DbRow)) (locs i64-vec) (tail i64) (i i64) (n i64)) -> u8-vec
+    (if (fx>= i n)
+      buf
+      (let* ((r (at rows i)) (vs (dbt/dbrow-vals r)) (ncols (len vs))
+             (loc (i64-vec-ref locs i)) (start (fx- (fxshr loc 16) tail)) (pl (fxand loc 65535))
+             ((b1 !u8-vec) (u8-vec-set-u16 (u8-vec-set-u64 (u8-vec-set-u32 buf start pl) (fx+ start 8) (dbt/dbrow-pk r))
+                                           (fx+ start 16) ncols))
+             ((b2 !u8-vec) (enc-vals-u8 b1 (fx+ start 18) vs 0 ncols))
+             (crc (crc32c-u8-vec 0 b2 (fx+ start 8) pl)))
+        (fill-chunk-u8 (u8-vec-set-u32 b2 (fx+ start 4) crc) rows locs tail (fx+ i 1) n))))
+
+  ;; Convert i64-vec v[i..n) to a list (only used on the cold covering-index overwrite path).
+  (def- iv-to-list ((v i64-vec) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx< i 0) acc (iv-to-list v (fx- i 1) n (cons (i64-vec-ref v i) acc))))
+
+  ;; Last pk of pks[i..n) when strictly ascending after prev, else -1 (vector-direct, zero list allocation).
+  (def- pks-asc-last ((pks i64-vec) (i i64) (n i64) (prev i64)) -> i64
+    (if (fx>= i n)
+      prev
+      (let ((pk (i64-vec-ref pks i)))
+        (if (fx<= pk prev) -1 (pks-asc-last pks (fx+ i 1) n pk)))))
+
+  ;; found = 1 when the batch pks[0..n) needs covering upkeep (non-ascending or overlaps stored keys).
+  (def- cov-check-vec ((st !i64-vec) (pks i64-vec) (n i64)) -> !i64-vec (!fs !fs-ro !try)
+    (let* ((lo (i64-vec-ref pks 0)) (hi (pks-asc-last pks 1 n lo)))
+      (if (fx< hi 0)
+        (wr st (ux found) 1)
+        (let* (((s1 !i64-vec) (mm/pager-mmap-scan st lo hi 1)) (cnt (rd-fx s1 (pg/pager-ix-scan-n))))
+          (wr s1 (ux found) (if (fx> cnt 0) 1 0))))))
 
   ;; Last pk of rows when their pks strictly ascend after prev, else -1.
   (def- asc-last ((rl (list dbt/DbRow)) (prev i64)) -> i64
     (cond ((null rl) prev) ((fx<= (dbt/dbrow-pk (car rl)) prev) -1) (t (asc-last (cdr rl) (dbt/dbrow-pk (car rl))))))
 
-  ;; found = 1 when the batch rl needs covering upkeep: its pks do not strictly ascend, or a stored pk lies in their
-  ;; range (one primary scan with limit 1).
-  (def- cov-check ((st !i64-vec) (rl (list dbt/DbRow))) -> !i64-vec (!fs !fs-ro !try)
-    (let* ((lo (dbt/dbrow-pk (car rl))) (hi (asc-last (cdr rl) lo)))
-      (if (fx< hi 0)
-        (wr st (ux found) 1)
-        (let* (((s1 !i64-vec) (mm/pager-mmap-scan st lo hi 1)) (n (rd s1 (pg/pager-ix-scan-n))))
-          (wr s1 (ux found) (if (fx> n 0) 1 0))))))
+  ;; Stage the index entries and primary batch directly from exact-length vectors pks and locs (zero copies/lists).
+  (def- put-plain-vecs ((st !i64-vec) (rows (vec dbt/DbRow)) (pks i64-vec) (locs i64-vec)) -> !i64-vec
+    (!fs !fs-ro !try)
+    (let* (((s2 !i64-vec) (if (errp st) st (idx-fresh st rows locs 1)))
+           ((s3 !i64-vec) (if (errp s2) s2 (pg/pager-put-batch s2 pks locs)))
+           (new (rd-fx s3 (pg/pager-ix-val))))
+      (sync-err (wr s3 (ux count) new))))
+
+  ;; pschema-put-batch: single-pass fused validation + loc planning + direct-to-u8-vec chunk write (zero per-row strings).
+  (def- put-rows ((st !i64-vec) (rows (vec dbt/DbRow)) (maint bool)) -> !i64-vec (!fs !fs-ro !try)
+    (let ((n (len rows)))
+      (cond
+        ((errp st) st)
+        ((fx= n 0) (wr st (ux count) 0))
+        (t
+         (let* ((ncols (rd-fx st (ux ncols))) (types (rd-fx st (ux types))) (tail (rd-fx st (ux htail)))
+                (pl (plan-batch-vecs rows 0 n ncols types tail 0 (i64-vec-make n 0) (i64-vec-make n 0)))
+                (cbytes (car pl)) (locs (car (cdr pl))) (pks (cdr (cdr pl))))
+           (cond
+             ((fx= cbytes -1) (set-err st (rows-check-slow rows 0 n ncols types)))
+             ((fx= cbytes -2) (set-err st (PS-ERR-SIZE)))
+             (t
+              (let* (((s0 !i64-vec) (mark-dirty st))
+                     (buf (fill-chunk-u8 (u8-vec-make cbytes 0) rows locs tail 0 n))
+                     ((s1 !i64-vec) (if (errp s0) s0 (heap-append-u8 s0 buf cbytes)))
+                     ((s2 !i64-vec) (if (and maint (fx> (st-cov s1) 0) (not (errp s1)))
+                                      (cov-check-vec s1 pks n)
+                                      (wr s1 (ux found) 0))))
+                (if (fx= (rd-fx s2 (ux found)) 1)
+                  (cov-batch s2 (vec-to-list rows) (iv-to-list locs (fx- n 1) n nil))
+                  (put-plain-vecs s2 rows pks locs))))))))))
 
   ;; Batch position of the last row of each pk in rl (from position i).
   (def- last-pos ((rl (list dbt/DbRow)) (i i64) (m (map i64 i64))) -> (map i64 i64)
@@ -1068,29 +1165,34 @@
   ;; keys to delete afterwards, and the number of new pks.
   (struct IPlan (heads (list i64)) (ks (list i64)) (vs (list i64)) (dels (list i64)) (new i64))
 
-  ;; Append the data words of keys k0 .. k0 + m - 1 among scan pairs [i, i1) (smaller orphan keys are skipped) to the
-  ;; row bytes in sb; "" when a key is missing or a word is out of range. A borrow of the state.
-  (def- buf-bytes ((st &i64-vec) (i i64) (i1 i64) (k0 i64) (m i64) (sb !strbuf)) -> str
+  ;; Copy the m data words for keys k0 .. k0 + m - 1 from scan pairs [i, i1) into uv starting at byte offset dst;
+  ;; returns t when all m words matched and were valid, else nil. A borrow of the state.
+  (def- buf-fill-u8 ((st &i64-vec) (i i64) (i1 i64) (k0 i64) (m i64) (uv !u8-vec) (dst i64)) -> (? u8-vec)
     (cond
-      ((fx<= m 0) (strbuf-to-str sb))
-      ((fx>= i i1) "")
+      ((fx<= m 0) uv)
+      ((fx>= i i1) nil)
       (t
-       (let ((k (rd st (pg/pager-ix-scan-key i))) (w (rd st (pg/pager-ix-scan-val i))))
+       (let ((k (rd-fx st (pg/pager-ix-scan-key i))) (w (rd st (pg/pager-ix-scan-val i))))
          (cond
-           ((fx< k k0) (buf-bytes st (fx+ i 1) i1 k0 m sb))
-           ((and (fx= k k0) (il/inl-word-ok-p w)) (buf-bytes st (fx+ i 1) i1 (fx+ k0 1) (fx- m 1) (il/inl-push-word sb w)))
-           (t ""))))))
+           ((fx< k k0) (buf-fill-u8 st (fx+ i 1) i1 k0 m uv dst))
+           ((and (fx= k k0) (il/inl-word-ok-p w))
+            (buf-fill-u8 st (fx+ i 1) i1 (fx+ k0 1) (fx- m 1) (u8-vec-set-u56 uv dst w) (fx+ dst 7)))
+           (t nil))))))
 
-  ;; The row of pk with head h: decoded from its data entries among scan pairs [i0, i1) for an inline head, read from
-  ;; the heap for a positive loc; nil when an entry is missing or the bytes do not decode. A borrow of the state.
+  ;; The row of pk with head h: decoded directly from a compact u8-vec (zero strbuf / whole-row str) for an inline head,
+  ;; or read from the heap for a positive loc; nil on any missing entry or decode mismatch. A borrow of the state.
   (def- buf-row ((st &i64-vec) (i0 i64) (i1 i64) (pk i64) (h i64)) -> (? dbt/DbRow) (!fs-ro !try)
-    (if (fx> h 0)
-      (st-row st h pk)
-      (let* ((k (il/inl-head-count h)) (ok (il/inl-head-ok-p h))
-             (bs (if ok (buf-bytes st i0 i1 (rkey pk (il/inl-head-base h)) (fx- k 1)
-                                   (il/inl-push-head (strbuf-new (fx+ 6 (fx* 7 (fx- k 1)))) h)) ""))
-             (vs (if (fx> (len bs) 0) (il/inl-decode-bytes bs k (rd st (ux types)) (rd st (ux ncols))) nil)))
-        (if (null vs) nil (dbt/make-dbrow pk vs)))))
+    (cond
+      ((fx> h 0) (st-row st h pk))
+      ((not (il/inl-head-ok-p h)) nil)
+      (t
+       (let* ((k (il/inl-head-count h))
+              (d (fxxor h -1152921504606846976))
+              ((u0 !u8-vec) (u8-vec-make (fx+ 6 (fx* 7 (fx- k 1))) 0))
+              ((u1 !u8-vec) (u8-vec-set-u16 (u8-vec-set-u32 u0 0 (fxand d 4294967295)) 4 (fxand (fxshr d 32) 65535)))
+              (uv (buf-fill-u8 st i0 i1 (rkey pk (il/inl-head-base h)) (fx- k 1) u1 6))
+              (vs (if (null uv) nil (il/inl-decode-u8 uv k (rd-fx st (ux types)) (rd-fx st (ux ncols))))))
+         (if (null vs) nil (dbt/make-dbrow pk vs))))))
 
   ;; The row pschema-get just found for pk, or nil when it found none: read through the heap mapping (or pread) for a
   ;; heap loc, decoded from the leaf entries an inline table's lookup left in the scan buffer for an inline head. Call
@@ -1206,18 +1308,32 @@
   (def- data-words ((out !i64-vec) (w i64) (bs str) (o i64) (nb i64) (j i64) (k i64)) -> !i64-vec
     (if (fx>= j k) out (data-words (i64-vec-set out w (il/inl-batch-data bs o j nb)) (fx+ w 1) bs o nb (fx+ j 1) k)))
 
+  ;; Single-pass index key builder for rows[i..n) when column c has no nulls; returns nil on the first null so caller
+  ;; falls back to the sparse prefix/ikeys/ivals path (eliminates ps allocation and 2 passes on dense columns).
+  (def- ikeys-dense ((rows (vec dbt/DbRow)) (c i64) (s i64) (out !i64-vec) (i i64) (n i64)) -> (? i64-vec)
+    (if (fx>= i n)
+      out
+      (let* ((r (at rows i)) (p (val-prefix (at (dbt/dbrow-vals r) c))))
+        (if (fx< p 0)
+          nil
+          (ikeys-dense rows c s (i64-vec-set out i (ikey s p (dbt/dbrow-pk r))) (fx+ i 1) n)))))
+
   ;; Stage the index entries (key of slot s, the value's prefix and the pk; value the row's head or loc in heads) of
   ;; every used slot from s, in batch order, one pager batch per slot (null values have no entry).
   (def- idx-fresh ((st !i64-vec) (rows (vec dbt/DbRow)) (heads i64-vec) (s i64)) -> !i64-vec (!fs !fs-ro !try)
-    (let ((c (if (fx> s 7) -1 (slot-col (rd st (ux idx)) s))))
+    (let ((c (if (fx> s 7) -1 (slot-col (rd-fx st (ux idx)) s))))
       (cond
         ((or (fx> s 7) (errp st)) st)
         ((fx< c 0) (idx-fresh st rows heads (fx+ s 1)))
         (t
-         (let* ((n (len rows)) (ps (prefixes rows c (i64-vec-make n 0) 0 n)) (m (nonneg-count ps 0 n 0))
-                (ks (ikeys rows ps s (i64-vec-make m 0) 0 n 0))
-                (vs (if (fx= m n) heads (ivals ps heads (i64-vec-make m 0) 0 n 0))))
-           (idx-fresh (pg/pager-put-batch st ks vs) rows heads (fx+ s 1)))))))
+         (let* ((n (len rows))
+                (kd (ikeys-dense rows c s (i64-vec-make n 0) 0 n)))
+           (if (not (null kd))
+             (idx-fresh (pg/pager-put-batch st kd heads) rows heads (fx+ s 1))
+             (let* ((ps (prefixes rows c (i64-vec-make n 0) 0 n)) (m (nonneg-count ps 0 n 0))
+                    (ks (ikeys rows ps s (i64-vec-make m 0) 0 n 0))
+                    (vs (if (fx= m n) heads (ivals ps heads (i64-vec-make m 0) 0 n 0))))
+               (idx-fresh (pg/pager-put-batch st ks vs) rows heads (fx+ s 1)))))))))
 
   ;; Primary keys of rows[i..n) stored at out[i..).
   (def- pk-vec ((rows (vec dbt/DbRow)) (out !i64-vec) (i i64) (n i64)) -> i64-vec

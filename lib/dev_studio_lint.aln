@@ -1,0 +1,896 @@
+;;; Pure-Alien unified layout/accessibility/performance linter and JSON/human serializers for alien-dev.
+;;; Pure core (--caps none --strict-types): zero I/O, zero !dyn, exact WCAG 2.1 sRGB LUT,
+;;; effective-clip 2D AVL interval sweep in O(N log N + K), and shared renderer text metrics.
+
+(module dev_studio_lint
+  (export
+    StudioBox make-studiobox make-studiobox-basic make-studiobox-hit-pt studiobox-id studiobox-kind studiobox-key studiobox-text
+    studiobox-x studiobox-y studiobox-w studiobox-h studiobox-z-order studiobox-interactive
+    studiobox-handler-id studiobox-parent-id studiobox-font-px studiobox-fg-rgba studiobox-bg-rgba
+    studiobox-clip-x studiobox-clip-y studiobox-clip-w studiobox-clip-h
+    studiobox-vnode-key studiobox-in-scroll
+    studiobox-hit-x studiobox-hit-y studiobox-hit-w studiobox-hit-h studiobox-screen-id
+    studiobox-hit-cx studiobox-hit-cy
+    LintWarn make-lintwarn lintwarn-code lintwarn-severity lintwarn-node-id lintwarn-key lintwarn-detail
+    TelSlot make-telslot telslot-name telslot-val
+    StateField make-statefield statefield-name statefield-val
+    InspectPayload make-inspectpayload inspectpayload-mode inspectpayload-app inspectpayload-rev
+    inspectpayload-frame inspectpayload-clock-ms inspectpayload-vw inspectpayload-vh
+    inspectpayload-step-us inspectpayload-measured-us inspectpayload-est-frame-us
+    inspectpayload-reload-mode inspectpayload-recompiled-fns inspectpayload-amdp-bytes
+    inspectpayload-state-fields inspectpayload-diffs inspectpayload-boxes
+    inspectpayload-warnings inspectpayload-telemetry inspectpayload-snapshots
+    inspectpayload-schema-hash
+    MAX-VIEWPORT-DIM MAX-VIEWPORT-PIXELS MAX-GIF-TOTAL-PIXELS
+    valid-viewport? clamp-viewport-dim text-glyph-scale text-est-width
+    hash-mix hash-str hash-f64 boxes-geom-hash sort-str-list sort-i64-list
+    contrast-ratio-x100 lint-boxes lint-boxes-bg json-esc format-inspect-json format-inspect-human
+    format-diffs-json)
+
+  (import touch.devtools :as dt)
+
+  ;; Hard viewport dimension ceiling (4096 px per axis).
+  (def MAX-VIEWPORT-DIM () -> i64 4096)
+  ;; Hard single-frame pixel ceiling (16M px = 64 MiB RGBA8).
+  (def MAX-VIEWPORT-PIXELS () -> i64 16777216)
+  ;; Hard total pixel ceiling across all frames of an animated GIF capture (32M px = 128 MiB RGBA8).
+  (def MAX-GIF-TOTAL-PIXELS () -> i64 33554432)
+
+  ;; Return true iff viewport (w, h) is within [64..MAX-VIEWPORT-DIM] and w*h <= MAX-VIEWPORT-PIXELS.
+  (def valid-viewport? ((w i64) (h i64)) -> bool
+    (and (fx>= w 64) (fx<= w (MAX-VIEWPORT-DIM))
+         (fx>= h 64) (fx<= h (MAX-VIEWPORT-DIM))
+         (fx<= (fx* w h) (MAX-VIEWPORT-PIXELS))))
+
+  ;; Clamp one viewport dimension into [64..MAX-VIEWPORT-DIM].
+  (def clamp-viewport-dim ((d i64)) -> i64
+    (cond
+      ((fx< d 64) 64)
+      ((fx> d (MAX-VIEWPORT-DIM)) (MAX-VIEWPORT-DIM))
+      (t d)))
+
+  ;; Unified integer glyph scale shared identically by linter and headless bitmap renderer.
+  (def text-glyph-scale ((font-px i64)) -> i64
+    (let ((fpx (if (fx> font-px 0) font-px 14)))
+      (cond
+        ((fx>= fpx 24) 3)
+        ((fx>= fpx 16) 2)
+        (t 1))))
+
+  ;; Exact pixel width painted by the headless 5x7 bitmap renderer (6*scale px per ASCII char).
+  (def text-est-width ((txt str) (font-px i64)) -> i64
+    (fx* (len txt) (fx* 6 (text-glyph-scale font-px))))
+
+  ;; Unified geometry, styling, clip, scroll, resolved hit rect, and screen-id descriptor.
+  ;; hit-w < 0 or hit-h < 0 means hit rect equals visual rect. screen-id = 0 for base screen, >= 1 for overlays.
+  (struct StudioBox
+    (id i64)
+    (kind str)
+    (key str)
+    (text str)
+    (x i64)
+    (y i64)
+    (w i64)
+    (h i64)
+    (z-order i64)
+    (interactive bool)
+    (handler-id i64)
+    (parent-id i64)
+    (font-px i64)
+    (fg-rgba i64)
+    (bg-rgba i64)
+    (clip-x i64)
+    (clip-y i64)
+    (clip-w i64)
+    (clip-h i64)
+    (vnode-key i64)
+    (in-scroll bool)
+    (hit-x i64)
+    (hit-y i64)
+    (hit-w i64)
+    (hit-h i64)
+    (screen-id i64)
+    (hit-cx i64)
+    (hit-cy i64))
+
+  ;; Construct StudioBox defaulting hit rect to visual rect, screen-id to 0, and hit center to unset (-1).
+  (def make-studiobox-basic ((id i64) (kind str) (key str) (text str)
+                             (x i64) (y i64) (w i64) (h i64) (z-order i64)
+                             (interactive bool) (handler-id i64) (parent-id i64)
+                             (font-px i64) (fg-rgba i64) (bg-rgba i64)
+                             (clip-x i64) (clip-y i64) (clip-w i64) (clip-h i64)
+                             (vnode-key i64) (in-scroll bool)) -> StudioBox
+    (make-studiobox id kind key text x y w h z-order interactive handler-id parent-id
+                    font-px fg-rgba bg-rgba clip-x clip-y clip-w clip-h vnode-key in-scroll
+                    0 0 -1 -1 0 -1 -1))
+
+  ;; Construct StudioBox with an engine-verified clickable hit center (hit-cx, hit-cy).
+  (def make-studiobox-hit-pt ((id i64) (kind str) (key str) (text str)
+                              (x i64) (y i64) (w i64) (h i64) (z-order i64)
+                              (interactive bool) (handler-id i64) (parent-id i64)
+                              (font-px i64) (fg-rgba i64) (bg-rgba i64)
+                              (clip-x i64) (clip-y i64) (clip-w i64) (clip-h i64)
+                              (vnode-key i64) (in-scroll bool) (hit-cx i64) (hit-cy i64)) -> StudioBox
+    (make-studiobox id kind key text x y w h z-order interactive handler-id parent-id
+                    font-px fg-rgba bg-rgba clip-x clip-y clip-w clip-h vnode-key in-scroll
+                    0 0 -1 -1 0 hit-cx hit-cy))
+
+  ;; Exported 61-bit FNV-1a mixer folding both low 30 bits and high 31 bits of integer v into h.
+  (def hash-mix ((h i64) (v i64)) -> i64
+    (let* ((lo (fxand v 1073741823))
+           (hi (fxand (fxshr v 30) 2147483647))
+           (h1 (fxand (fx* (fxxor h lo) 16777619) 1152921504606846975)))
+      (fxand (fx* (fxxor h1 hi) 16777619) 1152921504606846975)))
+
+  ;; Exported 61-bit FNV-1a string mixer folding length + every raw byte of s into h.
+  (def hash-str ((h i64) (s str)) -> i64
+    (hash-str-go (hash-mix h (len s)) s 0 (len s)))
+
+  ;; Exported exact semantic IEEE-754 f64 mixer (normalizing -0.0 to +0.0, folding full 64-bit encoding + string).
+  (def hash-f64 ((h i64) (v f64)) -> i64
+    (let ((nv (if (f64= v 0.0) 0.0 v)))
+      (hash-str (hash-str (hash-mix h 73) (f64->str nv)) (str (f64->bits nv)))))
+
+  ;; Lexicographic byte comparison a <= b on strings.
+  (def- str-le-go ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+    (cond
+      ((fx>= i na) t)
+      ((fx>= i nb) nil)
+      ((fx< (byte a i) (byte b i)) t)
+      ((fx> (byte a i) (byte b i)) nil)
+      (t (str-le-go a b (fx+ i 1) na nb))))
+
+  ;; Tail-recursive merge of two ascending string lists.
+  (def- merge-str-lists ((a (list str)) (b (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null a) (append (reverse acc) b))
+      ((null b) (append (reverse acc) a))
+      ((str-le-go (car a) (car b) 0 (len (car a)) (len (car b)))
+       (merge-str-lists (cdr a) b (cons (car a) acc)))
+      (t (merge-str-lists a (cdr b) (cons (car b) acc)))))
+
+  ;; Wrap each string in a singleton sorted run for bottom-up O(N log N) merge sort (O(1) stack).
+  (def- wrap-str-runs ((xs (list str)) (acc (list (list str)))) -> (list (list str))
+    (if (null xs) acc (wrap-str-runs (cdr xs) (cons (list (car xs)) acc))))
+
+  ;; One bottom-up pairwise merge pass over sorted string runs.
+  (def- merge-runs-pass ((runs (list (list str))) (acc (list (list str)))) -> (list (list str))
+    (cond
+      ((null runs) acc)
+      ((null (cdr runs)) (cons (car runs) acc))
+      (t (merge-runs-pass (cdr (cdr runs))
+                          (cons (merge-str-lists (car runs) (car (cdr runs)) nil) acc)))))
+
+  ;; Repeatedly merge runs until <= 1 sorted list remains.
+  (def- merge-runs-all ((runs (list (list str)))) -> (list str)
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (merge-runs-all (merge-runs-pass runs nil)))))
+
+  ;; Exported O(N log N) bottom-up merge sort for canonical insertion-order-independent string keys.
+  (def sort-str-list ((xs (list str))) -> (list str)
+    (merge-runs-all (wrap-str-runs xs nil)))
+
+  ;; Tail-recursive merge of two ascending i64 lists.
+  (def- merge-i64-lists ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
+    (cond ((null a) (append (reverse acc) b)) ((null b) (append (reverse acc) a))
+          ((fx<= (car a) (car b)) (merge-i64-lists (cdr a) b (cons (car a) acc)))
+          (t (merge-i64-lists a (cdr b) (cons (car b) acc)))))
+
+  ;; Wrap i64 list into singleton sorted runs.
+  (def- wrap-i64-runs ((xs (list i64)) (acc (list (list i64)))) -> (list (list i64))
+    (if (null xs) acc (wrap-i64-runs (cdr xs) (cons (list (car xs)) acc))))
+
+  ;; One bottom-up pairwise merge pass over sorted i64 runs.
+  (def- merge-i64-pass ((rs (list (list i64))) (acc (list (list i64)))) -> (list (list i64))
+    (cond ((null rs) acc) ((null (cdr rs)) (cons (car rs) acc))
+          (t (merge-i64-pass (cdr (cdr rs)) (cons (merge-i64-lists (car rs) (car (cdr rs)) nil) acc)))))
+
+  ;; Repeatedly merge i64 runs until <= 1 sorted list remains.
+  (def- merge-i64-all ((rs (list (list i64)))) -> (list i64)
+    (cond ((null rs) nil) ((null (cdr rs)) (car rs)) (t (merge-i64-all (merge-i64-pass rs nil)))))
+
+  ;; Exported O(N log N) bottom-up merge sort for canonical i64 keys.
+  (def sort-i64-list ((xs (list i64))) -> (list i64)
+    (merge-i64-all (wrap-i64-runs xs nil)))
+
+  ;; Tail helper hashing every byte of string s[i..n).
+  (def- hash-str-go ((h i64) (s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) h (hash-str-go (hash-mix h (byte s i)) s (fx+ i 1) n)))
+
+  ;; Compute deterministic geometry fingerprint across StudioBoxes (position, size, z, clips, hit rect, screen, text).
+  (def- boxes-geom-hash-go ((bs (list StudioBox)) (h i64)) -> i64
+    (if (null bs)
+      h
+      (let* ((b (car bs))
+             (h1 (hash-str (hash-str (hash-mix h (studiobox-id b)) (studiobox-key b)) (studiobox-text b)))
+             (h2 (hash-mix (hash-mix (hash-mix (hash-mix h1 (studiobox-x b)) (studiobox-y b))
+                                     (studiobox-w b)) (studiobox-h b)))
+             (h3 (hash-mix (hash-mix (hash-mix (hash-mix h2 (studiobox-clip-x b)) (studiobox-clip-y b))
+                                     (studiobox-clip-w b)) (studiobox-clip-h b)))
+             (h4 (hash-mix (hash-mix (hash-mix (hash-mix (hash-mix h3 (studiobox-z-order b))
+                                                         (studiobox-hit-x b)) (studiobox-hit-y b))
+                                     (studiobox-hit-w b)) (studiobox-hit-h b)))
+             (h5 (hash-mix (hash-mix (hash-mix (hash-mix (hash-mix h4 (studiobox-screen-id b))
+                                                         (if (studiobox-interactive b) 1 0))
+                                               (studiobox-handler-id b))
+                                     (studiobox-hit-cx b)) (studiobox-hit-cy b))))
+        (boxes-geom-hash-go (cdr bs) h5))))
+
+  ;; Export deterministic geometry fingerprint of StudioBox list.
+  (def boxes-geom-hash ((bs (list StudioBox))) -> i64
+    (boxes-geom-hash-go bs 2166136261))
+
+  ;; Structured lint diagnostic emitted by automatic layout/a11y/perf checks.
+  (struct LintWarn
+    (code str)
+    (severity str)
+    (node-id i64)
+    (key str)
+    (detail str))
+
+  ;; Named telemetry slot for game physics or render profiling.
+  (struct TelSlot
+    (name str)
+    (val str))
+
+  ;; Named state field snapshot rendered in inspect payloads.
+  (struct StateField
+    (name str)
+    (val str))
+
+  ;; Unified inspect payload returned by alien-dev inspect across Touch, Game, and Browser modes.
+  ;; step-us is the single-frame cost checked against the 120Hz budget; measured-us is last verb op_us.
+  (struct InspectPayload
+    (mode str)
+    (app str)
+    (rev i64)
+    (frame i64)
+    (clock-ms i64)
+    (vw i64)
+    (vh i64)
+    (step-us i64)
+    (measured-us i64)
+    (est-frame-us i64)
+    (reload-mode str)
+    (recompiled-fns i64)
+    (amdp-bytes i64)
+    (state-fields (list StateField))
+    (diffs (list dt/DevStateDiff))
+    (boxes (list StudioBox))
+    (warnings (list LintWarn))
+    (telemetry (list TelSlot))
+    (snapshots (list str))
+    (schema-hash str))
+
+  ;; Escape a string for safe JSON emission via the canonical touch.devtools escaper.
+  (def json-esc ((s str)) -> str
+    (dt/devtools-json-escape s))
+
+  ;; Format a string as a quoted, escaped JSON string literal.
+  (def- jstr ((s str)) -> str
+    (cat "\"" (json-esc s) "\""))
+
+  ;; Extract red channel [0..255] from packed 0xRRGGBBAA integer.
+  (def- ch-r ((rgba i64)) -> i64 (fxand (fxshr rgba 24) 255))
+
+  ;; Extract green channel [0..255] from packed 0xRRGGBBAA integer.
+  (def- ch-g ((rgba i64)) -> i64 (fxand (fxshr rgba 16) 255))
+
+  ;; Extract blue channel [0..255] from packed 0xRRGGBBAA integer.
+  (def- ch-b ((rgba i64)) -> i64 (fxand (fxshr rgba 8) 255))
+
+  ;; Extract alpha channel [0..255] from packed 0xRRGGBBAA integer.
+  (def- ch-a ((rgba i64)) -> i64 (fxand rgba 255))
+
+  ;; Exact 256-entry WCAG 2.1 sRGB linearization LUT scaled to [0..100000] (exact 21.00:1 white on black).
+  (def- srgb-lin-100k ((c i64)) -> i64
+    (let ((cc
+            (cond
+              ((fx< c 0) 0)
+              ((fx> c 255) 255)
+              (t c)))
+          (lut #(0 30 61 91 121 152 182 212 243 273 304 335 368 402 439 478
+                 518 561 605 651 700 750 802 857 913 972 1033 1096 1161 1229 1298 1370
+                 1444 1521 1600 1681 1764 1850 1938 2029 2122 2217 2315 2416 2519 2624 2732 2843
+                 2956 3071 3190 3310 3434 3560 3689 3820 3955 4092 4231 4374 4519 4667 4817 4971
+                 5127 5286 5448 5613 5781 5951 6125 6301 6480 6663 6848 7036 7227 7421 7619 7819
+                 8022 8228 8438 8650 8866 9084 9306 9531 9759 9990 10224 10462 10702 10946 11193 11444
+                 11697 11954 12214 12477 12744 13014 13287 13563 13843 14126 14413 14703 14996 15293 15593 15896
+                 16203 16513 16827 17144 17465 17789 18116 18447 18782 19120 19462 19807 20156 20508 20864 21223
+                 21586 21953 22323 22697 23074 23455 23840 24228 24620 25016 25415 25818 26225 26636 27050 27468
+                 27889 28315 28744 29177 29614 30054 30499 30947 31399 31855 32314 32778 33245 33716 34191 34670
+                 35153 35640 36131 36625 37124 37626 38133 38643 39157 39676 40198 40724 41254 41789 42327 42869
+                 43415 43966 44520 45079 45641 46208 46778 47353 47932 48515 49102 49693 50289 50888 51492 52100
+                 52712 53328 53948 54572 55201 55834 56471 57112 57758 58408 59062 59720 60383 61050 61721 62396
+                 63076 63760 64448 65141 65837 66539 67244 67954 68669 69387 70110 70838 71569 72306 73046 73791
+                 74540 75294 76052 76815 77582 78354 79130 79910 80695 81485 82279 83077 83880 84687 85499 86316
+                 87137 87962 88792 89627 90466 91310 92158 93011 93869 94731 95597 96469 97345 98225 99110 100000)))
+      (at lut cc)))
+
+  ;; Relative luminance scaled to [0..100000] using exact WCAG 2.1 coefficients (0.2126 R + 0.7152 G + 0.0722 B).
+  (def- rel-lum-100k ((rgba i64)) -> i64
+    (let ((rl (srgb-lin-100k (ch-r rgba)))
+          (gl (srgb-lin-100k (ch-g rgba)))
+          (bl (srgb-lin-100k (ch-b rgba))))
+      (fx/ (fx+ (fx* 2126 rl) (fx+ (fx* 7152 gl) (fx+ (fx* 722 bl) 5000))) 10000)))
+
+  ;; Composite fg over opaque bg so contrast uses effective painted color.
+  (def- composite-over ((fg i64) (bg i64)) -> i64
+    (let ((a (ch-a fg)))
+      (cond
+        ((fx<= a 0) bg)
+        ((fx>= a 255) fg)
+        (t
+         (let* ((inv (fx- 255 a))
+                (rr (fx/ (fx+ (fx+ (fx* (ch-r fg) a) (fx* (ch-r bg) inv)) 127) 255))
+                (gg (fx/ (fx+ (fx+ (fx* (ch-g fg) a) (fx* (ch-g bg) inv)) 127) 255))
+                (bb (fx/ (fx+ (fx+ (fx* (ch-b fg) a) (fx* (ch-b bg) inv)) 127) 255)))
+           (fxor (fxor (fxshl rr 24) (fxshl gg 16)) (fxor (fxshl bb 8) 255)))))))
+
+  ;; Compute WCAG 2.1 contrast ratio multiplied by 100 (e.g. 2100 = 21.00:1 for white on black).
+  (def contrast-ratio-x100 ((fg-rgba i64) (bg-rgba i64)) -> i64
+    (let* ((eff-fg (composite-over fg-rgba bg-rgba))
+           (l1 (rel-lum-100k eff-fg))
+           (l2 (rel-lum-100k bg-rgba))
+           (hi (if (fx> l1 l2) l1 l2))
+           (lo (if (fx> l1 l2) l2 l1)))
+      (fx/ (fx* (fx+ hi 5000) 100) (fx+ lo 5000))))
+
+  ;; Format ratio*100 with zero-padded hundredths (e.g. 405 -> "4.05").
+  (def- format-ratio-x100 ((r i64)) -> str
+    (let ((frac (mod r 100)))
+      (cat (str (fx/ r 100)) "." (if (fx< frac 10) "0" "") (str frac))))
+
+  ;; Format rectangle coordinates for diagnostic detail strings.
+  (def- rect-str ((x i64) (y i64) (w i64) (h i64)) -> str
+    (cat "[" (str x) "," (str y) "," (str w) "x" (str h) "]"))
+
+  ;; Maximum of two integers.
+  (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Minimum of two integers.
+  (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Compute effective painted rectangle #(vx0 vy0 vx1 vy1) after intersecting with explicit clip and viewport.
+  ;; When clip-w >= 0 and clip-h >= 0, an empty clip (0x0) yields vx1 <= vx0 or vy1 <= vy0 (fully clipped).
+  (def- effective-paint-rect ((b StudioBox) (vw i64) (vh i64)) -> (tuple i64 i64 i64 i64)
+    (let* ((x0 (studiobox-x b)) (y0 (studiobox-y b))
+           (x1 (fx+ x0 (studiobox-w b))) (y1 (fx+ y0 (studiobox-h b)))
+           (cw (studiobox-clip-w b)) (ch (studiobox-clip-h b))
+           (has-clip (and (fx>= cw 0) (fx>= ch 0)))
+           (cx0 (if has-clip (imax 0 (studiobox-clip-x b)) 0))
+           (cy0 (if has-clip (imax 0 (studiobox-clip-y b)) 0))
+           (cx1 (if has-clip (imin vw (fx+ (studiobox-clip-x b) cw)) vw))
+           (cy1 (if has-clip (imin vh (fx+ (studiobox-clip-y b) ch)) vh))
+           (vx0 (imax x0 cx0))
+           (vy0 (if (and (studiobox-in-scroll b) (not has-clip)) y0 (imax y0 cy0)))
+           (vx1 (imin x1 cx1))
+           (vy1 (if (and (studiobox-in-scroll b) (not has-clip)) y1 (imin y1 cy1))))
+      (vec vx0 vy0 vx1 vy1)))
+
+  ;; Check horizontal/vertical viewport and ancestor clipping for one box (scroll-aware and empty-clip-aware).
+  (def- check-clip-warn ((b StudioBox) (vw i64) (vh i64) (acc (list LintWarn))) -> (list LintWarn)
+    (let* ((x (studiobox-x b)) (y (studiobox-y b))
+           (w (studiobox-w b)) (h (studiobox-h b))
+           (id (studiobox-id b)) (k (studiobox-key b))
+           (in-scr (studiobox-in-scroll b))
+           (cw (studiobox-clip-w b)) (ch (studiobox-clip-h b))
+           (cx (studiobox-clip-x b)) (cy (studiobox-clip-y b))
+           (has-clip (and (fx>= cw 0) (fx>= ch 0)))
+           (acc1
+             (cond
+               ((or (fx<= w 0) (fx<= h 0)) acc)
+               ((or (fx>= x vw) (fx<= (fx+ x w) 0)
+                    (and (not in-scr) (or (fx>= y vh) (fx<= (fx+ y h) 0))))
+                (cons (make-lintwarn "OFF_SCREEN" "error" id k
+                                     (cat "box " (rect-str x y w h) " lies outside viewport " (str vw) "x" (str vh)))
+                      acc))
+               ((or (fx< x 0) (fx> (fx+ x w) vw)
+                    (and (not in-scr) (or (fx< y 0) (fx> (fx+ y h) vh))))
+                (cons (make-lintwarn "CLIPPED_VIEWPORT" "error" id k
+                                     (cat "box " (rect-str x y w h) " overflows viewport " (str vw) "x" (str vh)))
+                      acc))
+               (t acc))))
+      (if (and has-clip (fx> w 0) (fx> h 0)
+               (or (fx= cw 0) (fx= ch 0)
+                   (fx< x cx) (fx> (fx+ x w) (fx+ cx cw))
+                   (and (not in-scr) (or (fx< y cy) (fx> (fx+ y h) (fx+ cy ch))))))
+        (cons (make-lintwarn "CLIPPED_ANCESTOR" "warn" id k
+                             (cat "box " (rect-str x y w h) " clipped by container " (rect-str cx cy cw ch)))
+              acc1)
+        acc1)))
+
+  ;; Compute resolved hit target rect #(rx ry rw rh) clipped to viewport & box clip (uses explicit hit-* if set).
+  (def- resolved-hit-rect ((b StudioBox) (vw i64) (vh i64)) -> (tuple i64 i64 i64 i64)
+    (if (and (fx>= (studiobox-hit-w b) 0) (fx>= (studiobox-hit-h b) 0))
+      (let* ((x0 (imax 0 (studiobox-hit-x b)))
+             (y0 (imax 0 (studiobox-hit-y b)))
+             (x1 (imin vw (fx+ (studiobox-hit-x b) (studiobox-hit-w b))))
+             (y1 (imin vh (fx+ (studiobox-hit-y b) (studiobox-hit-h b)))))
+        (vec x0 y0 (imax 0 (fx- x1 x0)) (imax 0 (fx- y1 y0))))
+      (let* ((er (effective-paint-rect b vw vh))
+             (has-clip (and (fx>= (studiobox-clip-w b) 0) (fx>= (studiobox-clip-h b) 0)))
+             (rx (if has-clip (at er 0) (studiobox-x b)))
+             (ry (if has-clip (at er 1) (studiobox-y b)))
+             (rw (if has-clip (imax 0 (fx- (at er 2) (at er 0))) (studiobox-w b)))
+             (rh (if has-clip (imax 0 (fx- (at er 3) (at er 1))) (studiobox-h b))))
+        (vec rx ry rw rh))))
+
+  ;; Check touch target size (using resolved hit rect!), WCAG contrast (only when box paints its own bg), and truncation.
+  (def- check-a11y-warn ((b StudioBox) (vw i64) (vh i64) (backdrop-rgba i64) (acc (list LintWarn))) -> (list LintWarn)
+    (let* ((w (studiobox-w b))
+           (h (studiobox-h b))
+           (id (studiobox-id b))
+           (k (studiobox-key b))
+           (in-scr (studiobox-in-scroll b))
+           (er (effective-paint-rect b vw vh))
+           (vis-w (imax 0 (fx- (at er 2) (at er 0))))
+           (vis-h (imax 0 (fx- (at er 3) (at er 1))))
+           (hr (resolved-hit-rect b vw vh))
+           (has-hit-ov (and (fx>= (studiobox-hit-w b) 0) (fx>= (studiobox-hit-h b) 0)))
+           (eff-w (cond (has-hit-ov (at hr 2)) (in-scr w) ((fx> vis-w 0) (imin w vis-w)) (t w)))
+           (eff-h (cond (has-hit-ov (at hr 3)) (in-scr h) ((fx> vis-h 0) (imin h vis-h)) (t h)))
+           (acc1
+             (if (and (studiobox-interactive b)
+                      (or (fx< eff-w 44) (fx< eff-h 44)))
+               (cons (make-lintwarn "SMALL_TOUCH_TARGET" "warn" id k
+                                    (cat "interactive target " (str eff-w) "x" (str eff-h) "pt < 44x44pt minimum"))
+                     acc)
+               acc))
+           (fg (studiobox-fg-rgba b))
+           (raw-bg (studiobox-bg-rgba b))
+           (resolved-bg (composite-over raw-bg backdrop-rgba))
+           (txt (studiobox-text b))
+           (fpx (if (fx> (studiobox-font-px b) 0) (studiobox-font-px b) 14))
+           (min-ratio (if (fx>= fpx 24) 300 450))
+           ;; Only lint contrast when box paints an opaque background (alpha=255) so effective backing is exact;
+           ;; transparent/translucent overlays skip contrast instead of false-alarming against a global clear color.
+           (acc2
+             (if (and (fx> (len txt) 0) (fx> (ch-a fg) 0) (fx= (ch-a raw-bg) 255))
+               (let ((ratio (contrast-ratio-x100 fg resolved-bg)))
+                 (if (fx< ratio min-ratio)
+                   (cons (make-lintwarn "LOW_CONTRAST" "warn" id k
+                                        (cat "contrast " (format-ratio-x100 ratio)
+                                             ":1 < " (format-ratio-x100 min-ratio) ":1 WCAG AA"))
+                         acc1)
+                   acc1))
+               acc1))
+           (est-w (text-est-width txt fpx))
+           (avail-w (fx- (if (fx> vis-w 0) vis-w w) 10)))
+      (if (and (fx> (len txt) 0) (fx> w 0)
+               (or (fx<= avail-w 0) (fx> est-w (fx+ avail-w 6))))
+        (cons (make-lintwarn "TEXT_TRUNCATED" "warn" id k
+                             (cat "text len=" (str (len txt)) " est=" (str est-w) "px exceeds box inner width " (str avail-w) "px"))
+              acc2)
+        acc2)))
+
+  ;; Run single-box lint checks across all boxes against resolved backdrop color.
+  (def- lint-single-loop ((bs (list StudioBox)) (vw i64) (vh i64) (bg i64) (acc (list LintWarn))) -> (list LintWarn)
+    (if (null bs)
+      acc
+      (let* ((b (car bs))
+             (a1 (check-clip-warn b vw vh acc))
+             (a2 (check-a11y-warn b vw vh bg a1)))
+        (lint-single-loop (cdr bs) vw vh bg a2))))
+
+  ;; --- Worst-case O(N log N + K) 2D sweep-line over effective visible intersections ---
+
+  ;; Effective-rect wrapper used by AVL sweep-line so invisible/clipped areas never false-overlap.
+  (struct VisBox
+    (box StudioBox)
+    (x0 i64)
+    (y0 i64)
+    (x1 i64)
+    (y1 i64))
+
+  ;; Sweep event along X axis: ev-kind 0 = CLOSE (x1), 1 = OPEN (x0).
+  (struct SweepEv
+    (x i64)
+    (kind i64)
+    (vb VisBox))
+
+  ;; Return true iff event a strictly precedes event b (sorted by x, then CLOSE before OPEN, then box id).
+  (def- sweepev-lt? ((a SweepEv) (b SweepEv)) -> bool
+    (let ((xa (sweepev-x a)) (xb (sweepev-x b)))
+      (cond
+        ((fx< xa xb) t)
+        ((fx> xa xb) nil)
+        ((fx< (sweepev-kind a) (sweepev-kind b)) t)
+        ((fx> (sweepev-kind a) (sweepev-kind b)) nil)
+        (t (fx< (studiobox-id (visbox-box (sweepev-vb a))) (studiobox-id (visbox-box (sweepev-vb b))))))))
+
+  ;; Merge two sorted SweepEv lists.
+  (def- merge-evs ((a (list SweepEv)) (b (list SweepEv)) (acc (list SweepEv))) -> (list SweepEv)
+    (cond
+      ((null a) (append (reverse acc) b))
+      ((null b) (append (reverse acc) a))
+      ((sweepev-lt? (car a) (car b)) (merge-evs (cdr a) b (cons (car a) acc)))
+      (t (merge-evs a (cdr b) (cons (car b) acc)))))
+
+  ;; Split list into alternating halves for O(N log N) mergesort.
+  (def- split-evs ((xs (list SweepEv)) (a (list SweepEv)) (b (list SweepEv))) -> (pair (list SweepEv) (list SweepEv))
+    (if (null xs)
+      (cons a b)
+      (split-evs (cdr xs) b (cons (car xs) a))))
+
+  ;; Deterministic O(N log N) mergesort for SweepEv.
+  (def- sort-evs ((xs (list SweepEv))) -> (list SweepEv)
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((sp (split-evs xs nil nil)))
+        (merge-evs (sort-evs (car sp)) (sort-evs (cdr sp)) nil))))
+
+  ;; Augmented AVL interval tree node keyed by (y0, id), storing subtree max y1 and height.
+  (data YTree
+    (YEmpty)
+    (YNode (y0 i64) (y1 i64) (bid i64) (vb VisBox) (max-y1 i64) (ht i64) (left YTree) (right YTree)))
+
+  ;; Return height of a YTree node.
+  (def- yt-ht ((t0 YTree)) -> i64
+    (match t0 ((YEmpty) 0) ((YNode _ _ _ _ _ h _ _) h)))
+
+  ;; Return maximum y1 in a YTree subtree (-1000000000 for empty).
+  (def- yt-max ((t0 YTree)) -> i64
+    (match t0 ((YEmpty) -1000000000) ((YNode _ _ _ _ m _ _ _) m)))
+
+  ;; Smart constructor recomputing height and max-y1 in O(1).
+  (def- yt-mk ((y0 i64) (y1 i64) (bid i64) (vb VisBox) (l YTree) (r YTree)) -> YTree
+    (let ((h (fx+ 1 (imax (yt-ht l) (yt-ht r))))
+          (m (imax y1 (imax (yt-max l) (yt-max r)))))
+      (YNode y0 y1 bid vb m h l r)))
+
+  ;; Compare composite key (y0, bid).
+  (def- ykey-cmp ((y0a i64) (ida i64) (y0b i64) (idb i64)) -> i64
+    (cond
+      ((fx< y0a y0b) -1)
+      ((fx> y0a y0b) 1)
+      ((fx< ida idb) -1)
+      ((fx> ida idb) 1)
+      (t 0)))
+
+  ;; Right rotation on YNode.
+  (def- yt-rot-r ((n YTree)) -> YTree
+    (match n
+      ((YNode y0 y1 bid vb _ _ (YNode ly0 ly1 lbid lvb _ _ ll lr) r)
+       (yt-mk ly0 ly1 lbid lvb ll (yt-mk y0 y1 bid vb lr r)))
+      (_ n)))
+
+  ;; Left rotation on YNode.
+  (def- yt-rot-l ((n YTree)) -> YTree
+    (match n
+      ((YNode y0 y1 bid vb _ _ l (YNode ry0 ry1 rbid rvb _ _ rl rr))
+       (yt-mk ry0 ry1 rbid rvb (yt-mk y0 y1 bid vb l rl) rr))
+      (_ n)))
+
+  ;; Balance an AVL YTree node after insertion or deletion.
+  (def- yt-bal ((y0 i64) (y1 i64) (bid i64) (vb VisBox) (l YTree) (r YTree)) -> YTree
+    (let ((bf (fx- (yt-ht l) (yt-ht r))))
+      (cond
+        ((fx> bf 1)
+         (let ((l1 (match l
+                     ((YNode _ _ _ _ _ _ ll lr)
+                      (if (fx< (yt-ht ll) (yt-ht lr)) (yt-rot-l l) l))
+                     (_ l))))
+           (yt-rot-r (yt-mk y0 y1 bid vb l1 r))))
+        ((fx< bf -1)
+         (let ((r1 (match r
+                     ((YNode _ _ _ _ _ _ rl rr)
+                      (if (fx> (yt-ht rl) (yt-ht rr)) (yt-rot-r r) r))
+                     (_ r))))
+           (yt-rot-l (yt-mk y0 y1 bid vb l r1))))
+        (t (yt-mk y0 y1 bid vb l r)))))
+
+  ;; Insert a VisBox into the active Y interval tree in O(log N).
+  (def- yt-insert ((tr YTree) (vb VisBox)) -> YTree
+    (let ((by0 (visbox-y0 vb))
+          (by1 (visbox-y1 vb))
+          (bid (studiobox-id (visbox-box vb))))
+      (match tr
+        ((YEmpty) (YNode by0 by1 bid vb by1 1 (YEmpty) (YEmpty)))
+        ((YNode y0 y1 id nvb _ _ l r)
+         (let ((c (ykey-cmp by0 bid y0 id)))
+           (cond
+             ((fx< c 0) (yt-bal y0 y1 id nvb (yt-insert l vb) r))
+             ((fx> c 0) (yt-bal y0 y1 id nvb l (yt-insert r vb)))
+             (t (yt-mk by0 by1 bid vb l r))))))))
+
+  ;; Extract leftmost node from non-empty YTree for AVL deletion.
+  (def- yt-pop-min ((tr YTree)) -> (pair VisBox YTree)
+    (match tr
+      ((YNode _ _ _ vb _ _ (YEmpty) r) (cons vb r))
+      ((YNode y0 y1 id vb _ _ l r)
+       (let ((pr (yt-pop-min l)))
+         (cons (car pr) (yt-bal y0 y1 id vb (cdr pr) r))))
+      ((YEmpty)
+       (cons (make-visbox (make-studiobox-basic 0 "" "" "" 0 0 0 0 0 nil 0 0 0 0 0 0 0 -1 -1 0 nil) 0 0 0 0) (YEmpty)))))
+
+  ;; Delete a VisBox from the active Y interval tree in O(log N).
+  (def- yt-delete ((tr YTree) (by0 i64) (bid i64)) -> YTree
+    (match tr
+      ((YEmpty) (YEmpty))
+      ((YNode y0 y1 id vb _ _ l r)
+       (let ((c (ykey-cmp by0 bid y0 id)))
+         (cond
+           ((fx< c 0) (yt-bal y0 y1 id vb (yt-delete l by0 bid) r))
+           ((fx> c 0) (yt-bal y0 y1 id vb l (yt-delete r by0 bid)))
+           (t
+            (match l
+              ((YEmpty) r)
+              (_ (match r
+                   ((YEmpty) l)
+                   (_ (let* ((pr (yt-pop-min r)) (mvb (car pr)))
+                        (yt-bal (visbox-y0 mvb) (visbox-y1 mvb)
+                                (studiobox-id (visbox-box mvb)) mvb l (cdr pr)))))))))))))
+
+  ;; Query all active visible boxes overlapping [by0, by1) in O(log N + k), capped by rem diagnostics.
+  (def- yt-query ((tr YTree) (vb VisBox) (by0 i64) (by1 i64)
+                  (acc (list LintWarn)) (rem i64)) -> (pair (list LintWarn) i64)
+    (if (fx<= rem 0)
+      (cons acc 0)
+      (match tr
+        ((YEmpty) (cons acc rem))
+        ((YNode y0 y1 _ avb max-y1 _ l r)
+         (if (fx<= max-y1 by0)
+           (cons acc rem)
+           (let* ((p1 (if (fx> (yt-max l) by0) (yt-query l vb by0 by1 acc rem) (cons acc rem)))
+                  (a1 (car p1)) (r1 (cdr p1))
+                  (hit (and (fx> r1 0) (fx< y0 by1) (fx> y1 by0)
+                            (fx< (visbox-x0 avb) (visbox-x1 vb))
+                            (fx< (visbox-x0 vb) (visbox-x1 avb))))
+                  (b (visbox-box vb))
+                  (a (visbox-box avb))
+                  (a2 (if hit
+                        (cons (make-lintwarn "OVERLAP_SIBLING" "error" (studiobox-id b) (studiobox-key b)
+                                             (cat "overlaps sibling '" (studiobox-key a) "' "
+                                                  (rect-str (visbox-x0 avb) (visbox-y0 avb)
+                                                            (fx- (visbox-x1 avb) (visbox-x0 avb))
+                                                            (fx- (visbox-y1 avb) (visbox-y0 avb)))))
+                              a1)
+                        a1))
+                  (r2 (if hit (fx- r1 1) r1)))
+             (if (and (fx> r2 0) (fx< y0 by1))
+               (yt-query r vb by0 by1 a2 r2)
+               (cons a2 r2))))))))
+
+  ;; Build 2N sweep events over effective visible intersections (skipping fully clipped/empty boxes).
+  (def- build-group-evs ((bs (list StudioBox)) (vw i64) (vh i64) (acc (list SweepEv))) -> (list SweepEv)
+    (if (null bs)
+      acc
+      (let* ((b (car bs))
+             (er (effective-paint-rect b vw vh))
+             (vx0 (at er 0)) (vy0 (at er 1)) (vx1 (at er 2)) (vy1 (at er 3)))
+        (if (and (fx< vx0 vx1) (fx< vy0 vy1))
+          (let ((vb (make-visbox b vx0 vy0 vx1 vy1)))
+            (build-group-evs (cdr bs) vw vh
+                             (cons (make-sweepev vx0 1 vb)
+                                   (cons (make-sweepev vx1 0 vb) acc))))
+          (build-group-evs (cdr bs) vw vh acc)))))
+
+  ;; Execute the 2D sweep-line over sorted events in O(N log N + K).
+  (def- run-sweep ((evs (list SweepEv)) (tr YTree) (acc (list LintWarn)) (rem i64)) -> (pair (list LintWarn) i64)
+    (if (or (null evs) (fx<= rem 0))
+      (cons acc rem)
+      (let* ((ev (car evs))
+             (vb (sweepev-vb ev)))
+        (if (fx= (sweepev-kind ev) 0)
+          (run-sweep (cdr evs) (yt-delete tr (visbox-y0 vb) (studiobox-id (visbox-box vb))) acc rem)
+          (let ((pr (yt-query tr vb (visbox-y0 vb) (visbox-y1 vb) acc rem)))
+            (run-sweep (cdr evs) (yt-insert tr vb) (car pr) (cdr pr)))))))
+
+  ;; Group boxes by exact composite string key "<parent_id>:<z_order>".
+  (def- group-siblings ((bs (list StudioBox)) (m (map str (list StudioBox)))) -> (map str (list StudioBox))
+    (if (null bs)
+      m
+      (let* ((b (car bs))
+             (gk (cat (str (studiobox-parent-id b)) ":" (str (studiobox-z-order b))))
+             (cur (get-or m gk nil)))
+        (group-siblings (cdr bs) (put m gk (cons b cur))))))
+
+  ;; Run O(N log N + K) 2D overlap sweep across all sibling groups with a 64-warning cap.
+  (def- sweep-all-groups ((ks (list str)) (m (map str (list StudioBox))) (vw i64) (vh i64)
+                          (acc (list LintWarn)) (rem i64)) -> (list LintWarn)
+    (if (or (null ks) (fx<= rem 0))
+      acc
+      (let* ((grp (get m (car ks)))
+             (pr (if (or (null grp) (null (cdr grp)))
+                   (cons acc rem)
+                   (run-sweep (sort-evs (build-group-evs grp vw vh nil)) (YEmpty) acc rem))))
+        (sweep-all-groups (cdr ks) m vw vh (car pr) (cdr pr)))))
+
+  ;; Run complete layout, accessibility, sibling-overlap, and 120Hz single-frame budget linting against backdrop-rgba.
+  (def lint-boxes-bg ((boxes (list StudioBox)) (vw i64) (vh i64) (frame-us i64) (budget-us i64) (backdrop-rgba i64))
+      -> (list LintWarn)
+    (requires (and (fx>= vw 1) (fx>= vh 1) (fx>= frame-us 0)))
+    (let* ((bg (if (fx> (ch-a backdrop-rgba) 0) backdrop-rgba 236000767))
+           (w1 (lint-single-loop boxes vw vh bg nil))
+           (grps (group-siblings boxes (map)))
+           (w2 (sweep-all-groups (map-keys grps) grps vw vh w1 64))
+           (w3 (if (and (fx> budget-us 0) (fx> frame-us budget-us))
+                 (cons (make-lintwarn "FRAME_BUDGET_OVER" "warn" -1 "frame"
+                                      (cat "frame_us=" (str frame-us) " exceeds 120Hz budget " (str budget-us) "us"))
+                       w2)
+                 w2)))
+      (reverse w3)))
+
+  ;; Run complete linting using the standard dark studio backdrop (#0e1117ff).
+  (def lint-boxes ((boxes (list StudioBox)) (vw i64) (vh i64) (frame-us i64) (budget-us i64)) -> (list LintWarn)
+    (lint-boxes-bg boxes vw vh frame-us budget-us 236000767))
+
+  ;; --- !strbuf JSON serialization ---
+
+  ;; Serialize DevStateDiff list to JSON array in !strbuf.
+  (def- sb-diffs! ((sb !strbuf) (ds (list dt/DevStateDiff)) (first bool)) -> !strbuf
+    (if (null ds)
+      sb
+      (let* ((d (car ds))
+             (kind-s (cond
+                       ((fx= (dt/devstatediff-status d) (dt/DEV-STATE-PRESERVED)) "PRESERVED")
+                       ((fx= (dt/devstatediff-status d) (dt/DEV-STATE-DEFAULTED)) "DEFAULTED")
+                       ((fx= (dt/devstatediff-status d) (dt/DEV-STATE-DROPPED)) "DROPPED")
+                       (t "CHANGED")))
+             (entry (cat (if first "" ",")
+                         "{\"field\":" (jstr (dt/devstatediff-field d))
+                         ",\"kind\":" (jstr kind-s)
+                         ",\"old\":" (jstr (dt/devstatediff-before d))
+                         ",\"new\":" (jstr (dt/devstatediff-after d)) "}")))
+        (sb-diffs! (strbuf-push-str! sb entry) (cdr ds) nil))))
+
+  ;; Export DevStateDiff list as a JSON array string.
+  (def format-diffs-json ((ds (list dt/DevStateDiff))) -> str
+    (strbuf-to-str (strbuf-push-byte! (sb-diffs! (strbuf-push-byte! (strbuf-new 256) 91) ds t) 93)))
+
+  ;; Serialize StateField list as a JSON object with strict key deduplication (never emits duplicate keys!).
+  (def- sb-state-fields! ((sb !strbuf) (fs (list StateField)) (seen (map str bool)) (first bool)) -> !strbuf
+    (if (null fs)
+      sb
+      (let* ((f (car fs))
+             (nm (statefield-name f)))
+        (if (has seen nm)
+          (sb-state-fields! sb (cdr fs) seen first)
+          (let ((entry (cat (if first "" ",") (jstr nm) ":" (jstr (statefield-val f)))))
+            (sb-state-fields! (strbuf-push-str! sb entry) (cdr fs) (put seen nm t) nil))))))
+
+  ;; Serialize StudioBox list to JSON array.
+  (def- sb-boxes! ((sb !strbuf) (bs (list StudioBox)) (first bool)) -> !strbuf
+    (if (null bs)
+      sb
+      (let* ((b (car bs))
+             (entry (cat (if first "" ",")
+                         "{\"id\":" (str (studiobox-id b))
+                         ",\"kind\":" (jstr (studiobox-kind b))
+                         ",\"key\":" (jstr (studiobox-key b))
+                         ",\"text\":" (jstr (studiobox-text b))
+                         ",\"rect\":[" (str (studiobox-x b)) "," (str (studiobox-y b)) ","
+                         (str (studiobox-w b)) "," (str (studiobox-h b))
+                         "],\"z\":" (str (studiobox-z-order b))
+                         ",\"interactive\":" (if (studiobox-interactive b) "true" "false")
+                         ",\"handler_id\":" (str (studiobox-handler-id b))
+                         ",\"parent_id\":" (str (studiobox-parent-id b))
+                         ",\"vnode_key\":" (str (studiobox-vnode-key b)) "}")))
+        (sb-boxes! (strbuf-push-str! sb entry) (cdr bs) nil))))
+
+  ;; Serialize interactive hit targets as a JSON array using resolved, viewport-clipped hit geometry.
+  (def- sb-hit-targets! ((sb !strbuf) (bs (list StudioBox)) (vw i64) (vh i64) (first bool)) -> !strbuf
+    (if (null bs)
+      sb
+      (let ((b (car bs)))
+        (if (not (studiobox-interactive b))
+          (sb-hit-targets! sb (cdr bs) vw vh first)
+          (let* ((hr (resolved-hit-rect b vw vh))
+                 (rx (at hr 0)) (ry (at hr 1)) (rw (at hr 2)) (rh (at hr 3)))
+            (if (or (fx<= rw 0) (fx<= rh 0))
+              (sb-hit-targets! sb (cdr bs) vw vh first)
+              (let* ((cx (if (fx>= (studiobox-hit-cx b) 0) (studiobox-hit-cx b) (fx+ rx (fxshr rw 1))))
+                     (cy (if (fx>= (studiobox-hit-cy b) 0) (studiobox-hit-cy b) (fx+ ry (fxshr rh 1))))
+                     (entry (cat (if first "" ",")
+                                 "{\"id\":" (str (studiobox-id b))
+                                 ",\"key\":" (jstr (studiobox-key b))
+                                 ",\"handler_id\":" (str (studiobox-handler-id b))
+                                 ",\"center\":[" (str cx) "," (str cy)
+                                 "],\"rect\":[" (str rx) "," (str ry) "," (str rw) "," (str rh) "]}")))
+                (sb-hit-targets! (strbuf-push-str! sb entry) (cdr bs) vw vh nil))))))))
+
+  ;; Serialize LintWarn list to JSON array.
+  (def- sb-warns! ((sb !strbuf) (ws (list LintWarn)) (first bool)) -> !strbuf
+    (if (null ws)
+      sb
+      (let* ((w (car ws))
+             (entry (cat (if first "" ",")
+                         "{\"code\":" (jstr (lintwarn-code w))
+                         ",\"severity\":" (jstr (lintwarn-severity w))
+                         ",\"node_id\":" (str (lintwarn-node-id w))
+                         ",\"key\":" (jstr (lintwarn-key w))
+                         ",\"detail\":" (jstr (lintwarn-detail w)) "}")))
+        (sb-warns! (strbuf-push-str! sb entry) (cdr ws) nil))))
+
+  ;; Serialize TelSlot list as a JSON object.
+  (def- sb-tel! ((sb !strbuf) (ts (list TelSlot)) (first bool)) -> !strbuf
+    (if (null ts)
+      sb
+      (let* ((t0 (car ts))
+             (entry (cat (if first "" ",") (jstr (telslot-name t0)) ":" (jstr (telslot-val t0)))))
+        (sb-tel! (strbuf-push-str! sb entry) (cdr ts) nil))))
+
+  ;; Serialize string list as a JSON string array.
+  (def- sb-str-arr! ((sb !strbuf) (xs (list str)) (first bool)) -> !strbuf
+    (if (null xs)
+      sb
+      (sb-str-arr! (strbuf-push-str! sb (cat (if first "" ",") (jstr (car xs)))) (cdr xs) nil)))
+
+  ;; Format complete InspectPayload as compact machine-readable JSON (op_us kept separate from frame step_us).
+  (def format-inspect-json ((ip InspectPayload)) -> str
+    (let* ((hdr (cat "{\"ok\":true,\"schema\":\"alien_dev_inspect_v1\",\"mode\":" (jstr (inspectpayload-mode ip))
+                     ",\"app\":" (jstr (inspectpayload-app ip))
+                     ",\"rev\":" (str (inspectpayload-rev ip))
+                     ",\"frame\":" (str (inspectpayload-frame ip))
+                     ",\"clock_ms\":" (str (inspectpayload-clock-ms ip))
+                     ",\"viewport\":[" (str (inspectpayload-vw ip)) "," (str (inspectpayload-vh ip))
+                     "],\"frame_budget\":{\"step_us\":" (str (inspectpayload-step-us ip))
+                     ",\"op_us\":" (str (inspectpayload-measured-us ip))
+                     ",\"est_frame_us\":" (str (inspectpayload-est-frame-us ip))
+                     ",\"target_120hz_us\":8333,\"over_budget\":"
+                     (if (fx> (inspectpayload-step-us ip) 8333) "true" "false")
+                     "},\"reload\":{\"mode\":" (jstr (inspectpayload-reload-mode ip))
+                     ",\"recompiled_fns\":" (str (inspectpayload-recompiled-fns ip))
+                     ",\"amdp_bytes\":" (str (inspectpayload-amdp-bytes ip))
+                     ",\"schema_hash\":" (jstr (inspectpayload-schema-hash ip))
+                     "},\"state\":{"))
+           ((s1 !strbuf) (sb-state-fields! (strbuf-push-str! (strbuf-new 2048) hdr) (inspectpayload-state-fields ip) (map) t))
+           ((s2 !strbuf) (sb-diffs! (strbuf-push-str! s1 "},\"state_diffs\":[") (inspectpayload-diffs ip) t))
+           ((s3 !strbuf) (sb-boxes! (strbuf-push-str! s2 "],\"boxes\":[") (inspectpayload-boxes ip) t))
+           ((s4 !strbuf) (sb-hit-targets! (strbuf-push-str! s3 "],\"hit_targets\":[")
+                                          (inspectpayload-boxes ip) (inspectpayload-vw ip) (inspectpayload-vh ip) t))
+           ((s5 !strbuf) (sb-warns! (strbuf-push-str! s4 "],\"lint_warnings\":[") (inspectpayload-warnings ip) t))
+           ((s6 !strbuf) (sb-tel! (strbuf-push-str! s5 (cat "],\"lint_count\":" (str (len (inspectpayload-warnings ip)))
+                                                            ",\"telemetry\":{"))
+                                  (inspectpayload-telemetry ip) t))
+           ((s7 !strbuf) (sb-str-arr! (strbuf-push-str! s6 "},\"snapshots\":[") (inspectpayload-snapshots ip) t)))
+      (strbuf-to-str (strbuf-push-str! s7 "]}"))))
+
+  ;; Append StateField lines for human-readable output.
+  (def- sb-human-state! ((sb !strbuf) (fs (list StateField))) -> !strbuf
+    (if (null fs)
+      sb
+      (let ((f (car fs)))
+        (sb-human-state! (strbuf-push-str! sb (cat "  " (statefield-name f) " = " (statefield-val f) "\n"))
+                         (cdr fs)))))
+
+  ;; Append LintWarn lines for human-readable output.
+  (def- sb-human-warns! ((sb !strbuf) (ws (list LintWarn))) -> !strbuf
+    (if (null ws)
+      sb
+      (let ((w (car ws)))
+        (sb-human-warns! (strbuf-push-str! sb (cat "  [" (lintwarn-severity w) "] " (lintwarn-code w)
+                                                   " (" (lintwarn-key w) "): " (lintwarn-detail w) "\n"))
+                         (cdr ws)))))
+
+  ;; Append StudioBox lines for human-readable output.
+  (def- sb-human-boxes! ((sb !strbuf) (bs (list StudioBox))) -> !strbuf
+    (if (null bs)
+      sb
+      (let* ((b (car bs))
+             (tag (if (studiobox-interactive b) " [HIT]" "")))
+        (sb-human-boxes! (strbuf-push-str! sb (cat "  #" (str (studiobox-id b)) " " (studiobox-kind b)
+                                                   " (" (studiobox-key b) ") "
+                                                   (rect-str (studiobox-x b) (studiobox-y b) (studiobox-w b) (studiobox-h b))
+                                                   tag " \"" (studiobox-text b) "\"\n"))
+                         (cdr bs)))))
+
+  ;; Format InspectPayload as concise human-readable terminal report.
+  (def format-inspect-human ((ip InspectPayload)) -> str
+    (let* ((hdr (cat "alien-dev [" (inspectpayload-mode ip) "] " (inspectpayload-app ip)
+                     " rev=" (str (inspectpayload-rev ip))
+                     " frame=" (str (inspectpayload-frame ip))
+                     " t=" (str (inspectpayload-clock-ms ip)) "ms"
+                     " viewport=" (str (inspectpayload-vw ip)) "x" (str (inspectpayload-vh ip))
+                     " frame=" (str (inspectpayload-step-us ip)) "us"
+                     " (op=" (str (inspectpayload-measured-us ip)) "us"
+                     " est=" (str (inspectpayload-est-frame-us ip)) "us)\nState:\n"))
+           ((s1 !strbuf) (sb-human-state! (strbuf-push-str! (strbuf-new 1024) hdr) (inspectpayload-state-fields ip)))
+           ((s2 !strbuf) (sb-human-warns! (strbuf-push-str! s1 (cat "Lint warnings (" (str (len (inspectpayload-warnings ip))) "):\n"))
+                                          (inspectpayload-warnings ip)))
+           ((s3 !strbuf) (sb-human-boxes! (strbuf-push-str! s2 (cat "Boxes (" (str (len (inspectpayload-boxes ip))) "):\n"))
+                                          (inspectpayload-boxes ip))))
+      (strbuf-to-str s3))))

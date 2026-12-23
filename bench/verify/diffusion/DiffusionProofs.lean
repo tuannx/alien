@@ -38,11 +38,10 @@ theorem flowDen_pos (p q N i : Nat) (hp : 0 < p) (hq : 0 < q) (hN : 0 < N) (hi :
     0 < flowDen p q N i := by
   unfold flowDen
   by_cases h0 : i = 0
-  · subst h0
+  . subst h0
     have : 0 < p * N := Nat.mul_pos hp hN
     omega
-  · have hi_pos : 0 < i := Nat.pos_of_ne_zero h0
-    have : 0 < q * i := Nat.mul_pos hq hi_pos
+  . have : 0 < q * i := Nat.mul_pos hq (Nat.pos_of_ne_zero h0)
     omega
 
 /-- Bounds, strict decrease, and terminal zero of exact rational Flow-Match sigmas:
@@ -67,33 +66,11 @@ theorem flow_sigma_strict_mono_rat (p q N : Nat) (hp : 0 < p) (hq : 0 < q) (hN :
     rw [h1]
     have hcross : p * (N - (i + 1)) * (p * (N - (i + 1) + 1) + q * i) + p * q * N =
                   p * (N - (i + 1) + 1) * (p * (N - (i + 1)) + q * (i + 1)) := by
-      have hN_eq : N = (N - (i + 1)) + (i + 1) := by omega
-      -- Expand via standard Nat ring identities
-      have lhs_expand :
-          p * (N - (i + 1)) * (p * (N - (i + 1) + 1) + q * i) =
-          p * (N - (i + 1)) * (p * (N - (i + 1) + 1)) + p * q * ((N - (i + 1)) * i) := by
-        rw [Nat.mul_add]
-        congr 1
-        calc p * (N - (i + 1)) * (q * i)
-            = p * ((N - (i + 1)) * (q * i)) := Nat.mul_assoc _ _ _
-          _ = p * (q * ((N - (i + 1)) * i)) := by rw [Nat.mul_left_comm (N - (i + 1)) q i]
-          _ = p * q * ((N - (i + 1)) * i) := (Nat.mul_assoc _ _ _).symm
-      have rhs_expand :
-          p * (N - (i + 1) + 1) * (p * (N - (i + 1)) + q * (i + 1)) =
-          p * (N - (i + 1)) * (p * (N - (i + 1) + 1)) + p * q * ((N - (i + 1) + 1) * (i + 1)) := by
-        rw [Nat.mul_add]
-        congr 1
-        · exact Nat.mul_comm _ _
-        · calc p * (N - (i + 1) + 1) * (q * (i + 1))
-              = p * ((N - (i + 1) + 1) * (q * (i + 1))) := Nat.mul_assoc _ _ _
-            _ = p * (q * ((N - (i + 1) + 1) * (i + 1))) := by rw [Nat.mul_left_comm (N - (i + 1) + 1) q (i + 1)]
-            _ = p * q * ((N - (i + 1) + 1) * (i + 1)) := (Nat.mul_assoc _ _ _).symm
-      rw [lhs_expand, rhs_expand, Nat.add_assoc, ← Nat.mul_add]
-      congr 2
-      have hdiff : (N - (i + 1)) * i + N = (N - (i + 1) + 1) * (i + 1) := by
-        rw [Nat.mul_add, Nat.add_mul, Nat.one_mul, Nat.mul_one]
-        omega
-      exact hdiff
+      generalize hm : N - (i + 1) = m
+      have hN' : N = m + (i + 1) := by omega
+      subst hN'
+      simp only [Nat.mul_add, Nat.mul_one, Nat.mul_comm, Nat.mul_left_comm]
+      omega
     have hpqN : 0 < p * q * N := Nat.mul_pos (Nat.mul_pos hp hq) hN
     omega
   · unfold flowNum flowDen
@@ -109,36 +86,17 @@ theorem flow_sigma_quant_mono (scale p q N : Nat) (hp : 0 < p) (hq : 0 < q) (hN 
     (∀ i, i ≤ N → flowQuant scale p q N i ≤ scale) ∧
     (∀ i, i < N → flowQuant scale p q N (i + 1) ≤ flowQuant scale p q N i) := by
   have hrat := flow_sigma_strict_mono_rat p q N hp hq hN
-  refine ⟨?_, ?_⟩
-  · intro i hi
-    unfold flowQuant
-    have ⟨hnum_le, hden_pos⟩ := hrat.1 i hi
-    exact Nat.div_le_of_le_mul (by rw [Nat.mul_comm (flowDen p q N i) scale]; exact Nat.mul_le_mul_left scale hnum_le)
-  · intro i hi
-    unfold flowQuant
-    have hden_i := (hrat.1 i (Nat.le_of_lt hi)).2
-    have hden_next := (hrat.1 (i + 1) hi).2
-    have hstrict := hrat.2.1 i hi
-    -- Prove a / b <= c / d when a * d <= c * b and b > 0, d > 0
-    have hmul : (scale * flowNum p N (i + 1)) * flowDen p q N i ≤
-                (scale * flowNum p N i) * flowDen p q N (i + 1) := by
-      calc (scale * flowNum p N (i + 1)) * flowDen p q N i
-          = scale * (flowNum p N (i + 1) * flowDen p q N i) := Nat.mul_assoc _ _ _
-        _ ≤ scale * (flowNum p N i * flowDen p q N (i + 1)) := Nat.mul_le_mul_left scale (Nat.le_of_lt hstrict)
-        _ = (scale * flowNum p N i) * flowDen p q N (i + 1) := (Nat.mul_assoc _ _ _).symm
-    have hq_le : ((scale * flowNum p N (i + 1)) / flowDen p q N (i + 1)) * flowDen p q N (i + 1) ≤
-                 scale * flowNum p N (i + 1) := Nat.div_mul_le_self _ _
-    have hstep1 : ((scale * flowNum p N (i + 1)) / flowDen p q N (i + 1)) * flowDen p q N i * flowDen p q N (i + 1) ≤
-                  (scale * flowNum p N i) * flowDen p q N (i + 1) := by
-      calc ((scale * flowNum p N (i + 1)) / flowDen p q N (i + 1)) * flowDen p q N i * flowDen p q N (i + 1)
-          = ((scale * flowNum p N (i + 1)) / flowDen p q N (i + 1)) * flowDen p q N (i + 1) * flowDen p q N i := by
-              rw [Nat.mul_right_comm]
-        _ ≤ (scale * flowNum p N (i + 1)) * flowDen p q N i := Nat.mul_le_mul_right _ hq_le
-        _ ≤ (scale * flowNum p N i) * flowDen p q N (i + 1) := hmul
-    have hstep2 : ((scale * flowNum p N (i + 1)) / flowDen p q N (i + 1)) * flowDen p q N i ≤
-                  scale * flowNum p N i :=
-      Nat.le_of_mul_le_mul_right hstep1 hden_next
-    exact (Nat.le_div_iff_mul_le hden_i).mpr hstep2
+  refine .intro (fun i hi => ?_) fun i hi => ?_
+  . unfold flowQuant
+    exact Nat.div_le_of_le_mul (by
+      rw [Nat.mul_comm (flowDen p q N i) scale]; exact Nat.mul_le_mul_left scale (hrat.1 i hi).1)
+  . unfold flowQuant
+    refine (Nat.le_div_iff_mul_le (hrat.1 i (Nat.le_of_lt hi)).2).mpr
+      (Nat.le_of_mul_le_mul_right ?_ (hrat.1 (i + 1) hi).2)
+    calc _ = (scale * flowNum p N (i + 1)) / flowDen p q N (i + 1) * flowDen p q N (i + 1) * flowDen p q N i :=
+          Nat.mul_right_comm _ _ _
+      _ <= scale * flowNum p N (i + 1) * flowDen p q N i := Nat.mul_le_mul_right _ (Nat.div_mul_le_self _ _)
+      _ <= _ := by rw [Nat.mul_assoc, Nat.mul_assoc]; exact Nat.mul_le_mul_left scale (Nat.le_of_lt (hrat.2.1 i hi))
 
 /-- DDIM `leading` timestep schedule (reversed ascending `k * (T / N)`). -/
 def ddimLeading (T N i : Nat) : Nat :=
@@ -149,23 +107,13 @@ theorem ddim_leading_bounds (T N : Nat) (hN : 0 < N) (hNT : N ≤ T) :
     (∀ i, i + 1 < N → ddimLeading T N (i + 1) < ddimLeading T N i) ∧
     ddimLeading T N (N - 1) = 0 := by
   have hstep_pos : 0 < T / N := Nat.div_pos hNT hN
-  have hNstep_le : N * (T / N) ≤ T := by
-    rw [Nat.mul_comm]
-    exact Nat.div_mul_le_self T N
-  refine ⟨?_, ?_, ?_⟩
-  · intro i hi
-    unfold ddimLeading
-    have hk : N - 1 - i + 1 ≤ N := by omega
-    have hmul : (N - 1 - i + 1) * (T / N) ≤ N * (T / N) := Nat.mul_le_mul_right _ hk
-    rw [Nat.add_mul, Nat.one_mul] at hmul
+  have hNstep_le : (T / N) * N <= T := Nat.div_mul_le_self T N
+  refine .intro (fun i hi => ?_) (.intro (fun i hi => ?_) ?_) <;> unfold ddimLeading
+  . have hmul := Nat.mul_le_mul_right (T / N) (by omega : N - 1 - i + 1 <= N)
+    rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm N] at hmul
     omega
-  · intro i hi
-    unfold ddimLeading
-    have hlt : N - 1 - (i + 1) < N - 1 - i := by omega
-    exact Nat.mul_lt_mul_of_pos_right hlt hstep_pos
-  · unfold ddimLeading
-    have : N - 1 - (N - 1) = 0 := by omega
-    rw [this, Nat.zero_mul]
+  . exact Nat.mul_lt_mul_of_pos_right (by omega) hstep_pos
+  . rw [Nat.sub_self, Nat.zero_mul]
 
 /-- Exact rational round-half-to-even for `num / den` (`den > 0`). -/
 def roundHalfToEven (num den : Nat) : Nat :=
@@ -201,19 +149,12 @@ private theorem roundHalfToEven_le_bound (num den B : Nat) (hd : 0 < den)
     (hle : num ≤ B * den) : roundHalfToEven num den ≤ B := by
   unfold roundHalfToEven
   dsimp only
-  have hq_le : num / den ≤ B := Nat.div_le_of_le_mul (by rw [Nat.mul_comm]; exact hle)
+  have hq_le : num / den <= B := Nat.div_le_of_le_mul (by rw [Nat.mul_comm]; exact hle)
   by_cases hlt : num / den < B
-  · split
-    · exact hq_le
-    · split
-      · omega
-      · split <;> omega
-  · have hq_eq : num / den = B := by omega
-    have hrem : num % den = 0 := by
-      have hdiv := Nat.div_add_mod num den
-      rw [hq_eq] at hdiv
-      have : B * den = den * B := Nat.mul_comm B den
-      omega
+  . split <;> (try split) <;> (try split) <;> omega
+  . have hq_eq : num / den = B := by omega
+    have hdiv := Nat.div_add_mod num den
+    rw [hq_eq, Nat.mul_comm] at hdiv
     have hzero : 2 * (num % den) < den := by omega
     simp [hzero, hq_eq]
 
@@ -225,56 +166,27 @@ private theorem roundHalfToEven_strict_mono (a b den : Nat) (hd : 0 < den)
   have hb_eq := Nat.div_add_mod b den
   have ha_rem : a % den < den := Nat.mod_lt a hd
   have hb_rem : b % den < den := Nat.mod_lt b hd
-  -- `b >= a + den + 1` implies either `b/den >= a/den + 2` or (`b/den = a/den + 1` and `b%den > a%den`).
-  have hq_ge : a / den + 1 ≤ b / den := by
-    have : (a / den + 1) * den ≤ b := by
-      rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm (a / den) den]
-      omega
-    exact (Nat.le_div_iff_mul_le hd).mpr this
-  by_cases hq2 : a / den + 2 ≤ b / den
-  · have hbound_a : (if 2 * (a % den) < den then a / den
-        else if 2 * (a % den) > den then a / den + 1
-        else if (a / den % 2 == 0) = true then a / den else a / den + 1) ≤ a / den + 1 := by
-      split
-      · omega
-      · split
-        · omega
-        · split <;> omega
-    have hbound_b : b / den ≤ (if 2 * (b % den) < den then b / den
-        else if 2 * (b % den) > den then b / den + 1
-        else if (b / den % 2 == 0) = true then b / den else b / den + 1) := by
-      split
-      · omega
-      · split
-        · omega
-        · split <;> omega
-    omega
-  · have hq1 : b / den = a / den + 1 := by omega
+  have hq_ge : a / den + 1 <= b / den := (Nat.le_div_iff_mul_le hd).mpr (by
+    rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm (a / den) den]; omega)
+  have hR1 : forall x, x / den <= (if 2 * (x % den) < den then x / den else if 2 * (x % den) > den then x / den + 1
+      else if (x / den % 2 == 0) = true then x / den else x / den + 1) := by
+    intro x; split <;> (try split) <;> (try split) <;> omega
+  have hR2 : forall x, (if 2 * (x % den) < den then x / den else if 2 * (x % den) > den then x / den + 1
+      else if (x / den % 2 == 0) = true then x / den else x / den + 1) <= x / den + 1 := by
+    intro x; split <;> (try split) <;> (try split) <;> omega
+  have := hR1 b
+  by_cases hq2 : a / den + 2 <= b / den
+  . have := hR2 a; omega
+  . have hq1 : b / den = a / den + 1 := by omega
     have hr_lt : a % den < b % den := by
       rw [hq1, Nat.mul_add, Nat.mul_one] at hb_eq
       omega
-    -- Case split on the 3 branches of `roundHalfToEven a den` and `roundHalfToEven b den`
     by_cases h1 : 2 * (a % den) < den
-    · simp only [h1, ↓reduceIte]
-      have hbound_b : b / den ≤ (if 2 * (b % den) < den then b / den
-          else if 2 * (b % den) > den then b / den + 1
-          else if (b / den % 2 == 0) = true then b / den else b / den + 1) := by
-        split
-        · omega
-        · split
-          · omega
-          · split <;> omega
-      omega
-    · by_cases h2 : 2 * (a % den) > den
-      · have hb2 : 2 * (b % den) > den := by omega
-        have hb1 : ¬ (2 * (b % den) < den) := by omega
-        simp only [h1, h2, hb1, hb2, ↓reduceIte]
-        omega
-      · -- `2 * (a % den) = den`, so since `b % den > a % den`, `2 * (b % den) > den`
-        have hb2 : 2 * (b % den) > den := by omega
-        have hb1 : ¬ (2 * (b % den) < den) := by omega
-        simp only [h1, h2, hb1, hb2, ↓reduceIte]
-        split <;> omega
+    . simp only [h1, reduceIte]; omega
+    . have hb2 : 2 * (b % den) > den := by omega
+      have hb1 : Not (2 * (b % den) < den) := by omega
+      simp only [h1, hb1, hb2, reduceIte]
+      split <;> (try split) <;> omega
 
 /-- Bounds, strict decrease, initial timestep `T - 1`, and terminal-first
     order-1 safety (`dpmStepOrder N (N-1) = 1`, `dpmUsesHistory N (N-1) = false`)
@@ -286,43 +198,31 @@ theorem dpm2m_linspace_bounds (T N : Nat) (hN : 0 < N) (hNT : N + 1 < T) :
     dpmStepOrder N (N - 1) = 1 ∧
     dpmUsesHistory N (N - 1) = false ∧
     dpmUsesHistory N 0 = false := by
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
-  · intro i hi
+  have hne : (N == 0) = false := by cases N <;> simp_all
+  refine .intro ?_ (.intro ?_ (.intro ?_ (.intro ?_ (.intro ?_ ?_))))
+  . intro i hi
     unfold dpmLinspace dpmLinspaceAsc
-    have hne : (N == 0) = false := by cases N <;> simp_all
-    simp only [hne, Bool.false_eq_true, ↓reduceIte]
-    have hle : (N - i) * (T - 1) ≤ (T - 1) * N := by
+    simp only [hne, Bool.false_eq_true, reduceIte]
+    have hle : (N - i) * (T - 1) <= (T - 1) * N := by
       rw [Nat.mul_comm (T - 1) N]
       exact Nat.mul_le_mul_right (T - 1) (by omega)
     have hb := roundHalfToEven_le_bound ((N - i) * (T - 1)) N (T - 1) hN hle
     omega
-  · intro i hi
+  . intro i hi
     unfold dpmLinspace dpmLinspaceAsc
-    have hne : (N == 0) = false := by cases N <;> simp_all
-    simp only [hne, Bool.false_eq_true, ↓reduceIte]
-    have hk_eq : N - i = (N - (i + 1)) + 1 := by omega
-    rw [hk_eq, Nat.add_mul, Nat.one_mul]
-    have hgap : (N - (i + 1)) * (T - 1) + N <
-                (N - (i + 1)) * (T - 1) + (T - 1) := by omega
-    exact roundHalfToEven_strict_mono _ _ N hN hgap
-  · unfold dpmLinspace dpmLinspaceAsc
-    have hne : (N == 0) = false := by cases N <;> simp_all
-    simp only [hne, Bool.false_eq_true, ↓reduceIte, Nat.sub_zero]
-    unfold roundHalfToEven
-    have hmul : N * (T - 1) / N = T - 1 := Nat.mul_div_cancel_left (T - 1) hN
-    have hmod : N * (T - 1) % N = 0 := Nat.mul_mod_right N (T - 1)
-    rw [hmul, hmod]
+    simp only [hne, Bool.false_eq_true, reduceIte]
+    rw [(by omega : N - i = (N - (i + 1)) + 1), Nat.add_mul, Nat.one_mul]
+    exact roundHalfToEven_strict_mono _ _ N hN (by omega)
+  . unfold dpmLinspace dpmLinspaceAsc roundHalfToEven
+    simp only [hne, Bool.false_eq_true, reduceIte, Nat.sub_zero]
+    rw [Nat.mul_div_cancel_left (T - 1) hN, Nat.mul_mod_right N (T - 1)]
     simp [hN]
-  · unfold dpmStepOrder
-    have : N - 1 + 1 = N := by omega
-    simp [this]
-  · unfold dpmUsesHistory dpmStepOrder
-    have : N - 1 + 1 = N := by omega
-    simp [this]
-  · unfold dpmUsesHistory dpmStepOrder
-    by_cases h1 : 0 + 1 == N
-    · simp [h1]
-    · simp [h1]
+  . unfold dpmStepOrder
+    simp [(by omega : N - 1 + 1 = N)]
+  . unfold dpmUsesHistory dpmStepOrder
+    simp [(by omega : N - 1 + 1 = N)]
+  . unfold dpmUsesHistory dpmStepOrder
+    by_cases h1 : 0 + 1 == N <;> simp [h1]
 
 /-! ## Group 2: Patchify / Unpatchify Bijections and 3-Axis RoPE Indexing -/
 
@@ -347,31 +247,14 @@ theorem flux_pack_unpack_inv (Hp Wp C c y x : Nat)
   unfold fluxPack fluxUnpack
   dsimp only
   have hWp_pos : 0 < Wp := by omega
-  have hpy : y / 2 < Hp := by omega
   have hpx : x / 2 < Wp := by omega
   have htok_lt : (y / 2) * Wp + x / 2 < Hp * Wp := by
-    have : (y / 2 + 1) * Wp ≤ Hp * Wp := Nat.mul_le_mul_right Wp (by omega)
-    rw [Nat.add_mul, Nat.one_mul] at this
-    omega
-  have hch_lt : c * 4 + y % 2 * 2 + x % 2 < 4 * C := by omega
-  have htok_div : ((y / 2) * Wp + x / 2) / Wp = y / 2 := by
-    rw [Nat.mul_comm (y / 2) Wp, Nat.mul_add_div hWp_pos, Nat.div_eq_of_lt hpx, Nat.add_zero]
-  have htok_mod : ((y / 2) * Wp + x / 2) % Wp = x / 2 := by
-    rw [Nat.mul_comm (y / 2) Wp, Nat.mul_add_mod, Nat.mod_eq_of_lt hpx]
-  have hsub_lt : y % 2 * 2 + x % 2 < 4 := by omega
-  have hch_eq : c * 4 + y % 2 * 2 + x % 2 = 4 * c + (y % 2 * 2 + x % 2) := by omega
-  have hch_div : (c * 4 + y % 2 * 2 + x % 2) / 4 = c := by
-    rw [hch_eq, Nat.mul_add_div (by omega : 0 < 4), Nat.div_eq_of_lt hsub_lt, Nat.add_zero]
-  have hch_mod : (c * 4 + y % 2 * 2 + x % 2) % 4 = y % 2 * 2 + x % 2 := by
-    rw [hch_eq, Nat.mul_add_mod, Nat.mod_eq_of_lt hsub_lt]
-  refine ⟨htok_lt, hch_lt, ?_⟩
-  rw [htok_div, htok_mod, hch_div, hch_mod]
-  have hdy : (y % 2 * 2 + x % 2) / 2 = y % 2 := by omega
-  have hdx : (y % 2 * 2 + x % 2) % 2 = x % 2 := by omega
-  rw [hdy, hdx]
-  have hy_eq : y / 2 * 2 + y % 2 = y := by omega
-  have hx_eq : x / 2 * 2 + x % 2 = x := by omega
-  rw [hy_eq, hx_eq]
+    have := Nat.mul_le_mul_right Wp (by omega : y / 2 + 1 <= Hp)
+    rw [Nat.add_mul, Nat.one_mul] at this; omega
+  refine .intro htok_lt (.intro (by omega) ?_)
+  rw [Nat.mul_comm (y / 2) Wp, Nat.mul_add_div hWp_pos, Nat.div_eq_of_lt hpx, Nat.add_zero, Nat.mul_add_mod,
+    Nat.mod_eq_of_lt hpx]
+  refine Prod.ext ?_ (Prod.ext ?_ ?_) <;> dsimp only <;> omega
 
 theorem flux_unpack_pack_inv (Hp Wp C tok ch : Nat)
     (htok : tok < Hp * Wp) (hch : ch < 4 * C) :
@@ -380,25 +263,17 @@ theorem flux_unpack_pack_inv (Hp Wp C tok ch : Nat)
     fluxPack Wp u.1 u.2.1 u.2.2 = (tok, ch) := by
   unfold fluxUnpack fluxPack
   dsimp only
-  have hWp_pos : 0 < Wp := by
-    by_cases h0 : Wp = 0
-    · subst h0; simp at htok
-    · exact Nat.pos_of_ne_zero h0
+  have hWp_pos : 0 < Wp := Nat.pos_of_ne_zero fun h0 => by subst h0; simp at htok
   have hpy : tok / Wp < Hp := (Nat.div_lt_iff_lt_mul hWp_pos).mpr htok
   have hpx : tok % Wp < Wp := Nat.mod_lt tok hWp_pos
-  have hc : ch / 4 < C := by omega
-  have hdy : (ch % 4) / 2 < 2 := by omega
-  have hdx : (ch % 4) % 2 < 2 := by omega
-  refine ⟨hc, by omega, by omega, ?_⟩
-  have hy_div : (tok / Wp * 2 + (ch % 4) / 2) / 2 = tok / Wp := by omega
-  have hy_mod : (tok / Wp * 2 + (ch % 4) / 2) % 2 = (ch % 4) / 2 := by omega
-  have hx_div : (tok % Wp * 2 + (ch % 4) % 2) / 2 = tok % Wp := by omega
-  have hx_mod : (tok % Wp * 2 + (ch % 4) % 2) % 2 = (ch % 4) % 2 := by omega
-  rw [hy_div, hy_mod, hx_div, hx_mod]
-  have htok_eq : tok / Wp * Wp + tok % Wp = tok := by
-    rw [Nat.mul_comm]; exact Nat.div_add_mod tok Wp
-  have hch_eq : ch / 4 * 4 + (ch % 4) / 2 * 2 + (ch % 4) % 2 = ch := by omega
-  rw [htok_eq, hch_eq]
+  have htok_eq := Nat.div_add_mod tok Wp
+  rw [Nat.mul_comm] at htok_eq
+  refine .intro (by omega) (.intro (by omega) (.intro (by omega) ?_))
+  refine Prod.ext ?_ ?_ <;> dsimp only
+  . rw [(by omega : (tok / Wp * 2 + ch % 4 / 2) / 2 = tok / Wp),
+      (by omega : (tok % Wp * 2 + ch % 4 % 2) / 2 = tok % Wp)]
+    exact htok_eq
+  . omega
 
 /-- DiT 2x2 patchify / unpatchify (`P = 2`, `Hp = 16, Wp = 16`, `C = 8` output channels -> `32` dims).
     DiT unpatchifies `(tok, py_sub, px_sub, c)` via `ch = (dy * 2 + dx) * C + c`. -/
@@ -422,33 +297,18 @@ theorem dit_patch_unpatch_inv (Hp Wp C c y x : Nat)
   dsimp only
   have hWp_pos : 0 < Wp := by omega
   have hC_pos : 0 < C := by omega
-  have hpy : y / 2 < Hp := by omega
   have hpx : x / 2 < Wp := by omega
   have htok_lt : (y / 2) * Wp + x / 2 < Hp * Wp := by
-    have : (y / 2 + 1) * Wp ≤ Hp * Wp := Nat.mul_le_mul_right Wp (by omega)
-    rw [Nat.add_mul, Nat.one_mul] at this
-    omega
-  have hsp_lt : y % 2 * 2 + x % 2 < 4 := by omega
+    have := Nat.mul_le_mul_right Wp (by omega : y / 2 + 1 <= Hp)
+    rw [Nat.add_mul, Nat.one_mul] at this; omega
   have hch_lt : (y % 2 * 2 + x % 2) * C + c < 4 * C := by
-    have : (y % 2 * 2 + x % 2 + 1) * C ≤ 4 * C := Nat.mul_le_mul_right C (by omega)
-    rw [Nat.add_mul, Nat.one_mul] at this
-    omega
-  have htok_div : ((y / 2) * Wp + x / 2) / Wp = y / 2 := by
-    rw [Nat.mul_comm (y / 2) Wp, Nat.mul_add_div hWp_pos, Nat.div_eq_of_lt hpx, Nat.add_zero]
-  have htok_mod : ((y / 2) * Wp + x / 2) % Wp = x / 2 := by
-    rw [Nat.mul_comm (y / 2) Wp, Nat.mul_add_mod, Nat.mod_eq_of_lt hpx]
-  have hch_div : ((y % 2 * 2 + x % 2) * C + c) / C = y % 2 * 2 + x % 2 := by
-    rw [Nat.mul_comm _ C, Nat.mul_add_div hC_pos, Nat.div_eq_of_lt hc, Nat.add_zero]
-  have hch_mod : ((y % 2 * 2 + x % 2) * C + c) % C = c := by
-    rw [Nat.mul_comm _ C, Nat.mul_add_mod, Nat.mod_eq_of_lt hc]
-  refine ⟨htok_lt, hch_lt, ?_⟩
-  rw [htok_div, htok_mod, hch_div, hch_mod]
-  have hdy : (y % 2 * 2 + x % 2) / 2 = y % 2 := by omega
-  have hdx : (y % 2 * 2 + x % 2) % 2 = x % 2 := by omega
-  rw [hdy, hdx]
-  have hy_eq : y / 2 * 2 + y % 2 = y := by omega
-  have hx_eq : x / 2 * 2 + x % 2 = x := by omega
-  rw [hy_eq, hx_eq]
+    have := Nat.mul_le_mul_right C (by omega : y % 2 * 2 + x % 2 + 1 <= 4)
+    rw [Nat.add_mul, Nat.one_mul] at this; omega
+  refine .intro htok_lt (.intro hch_lt ?_)
+  rw [Nat.mul_comm (y / 2) Wp, Nat.mul_add_div hWp_pos, Nat.div_eq_of_lt hpx, Nat.add_zero, Nat.mul_add_mod,
+    Nat.mod_eq_of_lt hpx, Nat.mul_comm _ C, Nat.mul_add_div hC_pos, Nat.div_eq_of_lt hc, Nat.add_zero, Nat.mul_add_mod,
+    Nat.mod_eq_of_lt hc]
+  refine Prod.ext rfl (Prod.ext ?_ ?_) <;> dsimp only <;> omega
 
 theorem dit_unpatch_patch_inv (Hp Wp C tok ch : Nat)
     (hC : 0 < C) (htok : tok < Hp * Wp) (hch : ch < 4 * C) :
@@ -457,10 +317,7 @@ theorem dit_unpatch_patch_inv (Hp Wp C tok ch : Nat)
     ditPatch Wp C u.1 u.2.1 u.2.2 = (tok, ch) := by
   unfold ditUnpatch ditPatch
   dsimp only
-  have hWp_pos : 0 < Wp := by
-    by_cases h0 : Wp = 0
-    · subst h0; simp at htok
-    · exact Nat.pos_of_ne_zero h0
+  have hWp_pos : 0 < Wp := Nat.pos_of_ne_zero fun h0 => by subst h0; simp at htok
   have hpy : tok / Wp < Hp := (Nat.div_lt_iff_lt_mul hWp_pos).mpr htok
   have hpx : tok % Wp < Wp := Nat.mod_lt tok hWp_pos
   have hsp : ch / C < 4 := (Nat.div_lt_iff_lt_mul hC).mpr hch
@@ -508,27 +365,17 @@ theorem cfg_index_in_bounds_and_disjoint (B stride b1 e1 b2 e2 : Nat)
     b1 * stride + e1 ≠ (b2 + B) * stride + e2 ∧
     (b1 * stride + e1 = b2 * stride + e2 → b1 = b2 ∧ e1 = e2) := by
   have h1 : b1 * stride + e1 < B * stride := by
-    have : (b1 + 1) * stride ≤ B * stride := Nat.mul_le_mul_right stride (by omega)
-    rw [Nat.add_mul, Nat.one_mul] at this
-    omega
-  have h2_lo : B * stride ≤ (b2 + B) * stride + e2 := by
-    rw [Nat.add_mul]
-    omega
+    have := Nat.mul_le_mul_right stride (Nat.succ_le_of_lt hb1)
+    rw [Nat.succ_mul] at this; omega
   have h2_hi : (b2 + B) * stride + e2 < 2 * B * stride := by
-    have : (b2 + B + 1) * stride ≤ (2 * B) * stride := Nat.mul_le_mul_right stride (by omega)
-    rw [Nat.add_mul, Nat.one_mul] at this
-    omega
-  refine ⟨h1, h2_lo, h2_hi, by omega, ?_⟩
-  intro heq
-  have hst : 0 < stride := by omega
-  have hdiv : b1 = b2 := by
-    have hL : (b1 * stride + e1) / stride = b1 := by
-      rw [Nat.mul_comm, Nat.mul_add_div hst, Nat.div_eq_of_lt he1, Nat.add_zero]
-    have hR : (b2 * stride + e2) / stride = b2 := by
-      rw [Nat.mul_comm, Nat.mul_add_div hst, Nat.div_eq_of_lt he2, Nat.add_zero]
-    rw [← hL, ← hR, heq]
-  subst hdiv
-  exact ⟨rfl, by omega⟩
+    have := Nat.mul_le_mul_right stride (by omega : b2 + B + 1 <= 2 * B)
+    rw [Nat.add_mul, Nat.one_mul] at this; omega
+  have h2_lo : B * stride <= (b2 + B) * stride + e2 := by rw [Nat.add_mul]; omega
+  refine .intro h1 (.intro h2_lo (.intro h2_hi (.intro (by omega) fun heq => ?_)))
+  rcases Nat.lt_trichotomy b1 b2 with h | h | h
+  . have := Nat.mul_le_mul_right stride (Nat.succ_le_of_lt h); rw [Nat.succ_mul] at this; omega
+  . subst h; exact .intro rfl (by omega)
+  . have := Nat.mul_le_mul_right stride (Nat.succ_le_of_lt h); rw [Nat.succ_mul] at this; omega
 
 /-! ## Group 4: Executable Phase-Partitioned 256-Byte-Aligned VRAM Slab Allocator -/
 
@@ -768,78 +615,44 @@ theorem planSlab_disjoint_overlapping_phases (persist text xform vae : List Regi
   dsimp only
   have hp_b := bumpRegions_bounds 0 (by decide) persist
   have hbase_mod : alignUp256 (bumpRegions 0 persist).2 % 256 = 0 := alignUp256_mod _
-  have hbase_ge : (bumpRegions 0 persist).2 ≤ alignUp256 (bumpRegions 0 persist).2 := alignUp256_ge _
+  have hbase_ge : (bumpRegions 0 persist).2 <= alignUp256 (bumpRegions 0 persist).2 := alignUp256_ge _
   have ht_b := bumpRegions_bounds _ hbase_mod text
   have hx_b := bumpRegions_bounds _ hbase_mod xform
   have hv_b := bumpRegions_bounds _ hbase_mod vae
-  have hp_pw : (bumpRegions 0 persist).1.Pairwise
-      (fun a b => phasesOverlap a.phaseMask b.phaseMask = true →
-                  intervalsDisjoint a.offset a.size b.offset b.size) :=
-    (bumpRegions_pairwise_disjoint 0 (by decide) persist).imp
+  have hpw : forall c l, c % 256 = 0 -> (bumpRegions c l).1.Pairwise
+      (fun a b => phasesOverlap a.phaseMask b.phaseMask = true -> intervalsDisjoint a.offset a.size b.offset b.size) :=
+    fun c l hc => (bumpRegions_pairwise_disjoint c hc l).imp
       (fun {a b} h (_ : phasesOverlap a.phaseMask b.phaseMask = true) => h)
-  have ht_pw : (bumpRegions (alignUp256 (bumpRegions 0 persist).2) text).1.Pairwise
-      (fun a b => phasesOverlap a.phaseMask b.phaseMask = true →
-                  intervalsDisjoint a.offset a.size b.offset b.size) :=
-    (bumpRegions_pairwise_disjoint _ hbase_mod text).imp
-      (fun {a b} h (_ : phasesOverlap a.phaseMask b.phaseMask = true) => h)
-  have hx_pw : (bumpRegions (alignUp256 (bumpRegions 0 persist).2) xform).1.Pairwise
-      (fun a b => phasesOverlap a.phaseMask b.phaseMask = true →
-                  intervalsDisjoint a.offset a.size b.offset b.size) :=
-    (bumpRegions_pairwise_disjoint _ hbase_mod xform).imp
-      (fun {a b} h (_ : phasesOverlap a.phaseMask b.phaseMask = true) => h)
-  have hv_pw : (bumpRegions (alignUp256 (bumpRegions 0 persist).2) vae).1.Pairwise
-      (fun a b => phasesOverlap a.phaseMask b.phaseMask = true →
-                  intervalsDisjoint a.offset a.size b.offset b.size) :=
-    (bumpRegions_pairwise_disjoint _ hbase_mod vae).imp
-      (fun {a b} h (_ : phasesOverlap a.phaseMask b.phaseMask = true) => h)
-  have h_tx : ∀ a ∈ (bumpRegions (alignUp256 (bumpRegions 0 persist).2) text).1,
-              ∀ b ∈ (bumpRegions (alignUp256 (bumpRegions 0 persist).2) xform).1,
-              phasesOverlap a.phaseMask b.phaseMask = true →
-              intervalsDisjoint a.offset a.size b.offset b.size := by
-    intro a ha b hb hov
-    have ⟨sa, hsa, hma, _⟩ := ht_b.2.2.2 a ha
-    have ⟨sb, hsb, hmb, _⟩ := hx_b.2.2.2 b hb
-    rw [hma, ht_mask sa hsa, hmb, hx_mask sb hsb] at hov
-    simp [phasesOverlap, PHASE_TEXT, PHASE_XFORM] at hov
-  have h_tv : ∀ a ∈ (bumpRegions (alignUp256 (bumpRegions 0 persist).2) text).1,
-              ∀ b ∈ (bumpRegions (alignUp256 (bumpRegions 0 persist).2) vae).1,
-              phasesOverlap a.phaseMask b.phaseMask = true →
-              intervalsDisjoint a.offset a.size b.offset b.size := by
-    intro a ha b hb hov
-    have ⟨sa, hsa, hma, _⟩ := ht_b.2.2.2 a ha
-    have ⟨sb, hsb, hmb, _⟩ := hv_b.2.2.2 b hb
-    rw [hma, ht_mask sa hsa, hmb, hv_mask sb hsb] at hov
-    simp [phasesOverlap, PHASE_TEXT, PHASE_VAE] at hov
-  have h_xv : ∀ a ∈ (bumpRegions (alignUp256 (bumpRegions 0 persist).2) xform).1,
-              ∀ b ∈ (bumpRegions (alignUp256 (bumpRegions 0 persist).2) vae).1,
-              phasesOverlap a.phaseMask b.phaseMask = true →
-              intervalsDisjoint a.offset a.size b.offset b.size := by
-    intro a ha b hb hov
-    have ⟨sa, hsa, hma, _⟩ := hx_b.2.2.2 a ha
-    have ⟨sb, hsb, hmb, _⟩ := hv_b.2.2.2 b hb
-    rw [hma, hx_mask sa hsa, hmb, hv_mask sb hsb] at hov
-    simp [phasesOverlap, PHASE_XFORM, PHASE_VAE] at hov
-  have hpt := pairwise_append_of hp_pw ht_pw (by
+  have hcr : forall l1 l2 m1 m2, (forall s, List.Mem s l1 -> s.phaseMask = m1) ->
+      (forall s, List.Mem s l2 -> s.phaseMask = m2) -> phasesOverlap m1 m2 = false ->
+      forall a, List.Mem a (bumpRegions (alignUp256 (bumpRegions 0 persist).2) l1).1 ->
+      forall b, List.Mem b (bumpRegions (alignUp256 (bumpRegions 0 persist).2) l2).1 ->
+      phasesOverlap a.phaseMask b.phaseMask = true -> intervalsDisjoint a.offset a.size b.offset b.size := by
+    intro l1 l2 m1 m2 h1 h2 h12 a ha b hb hov
+    have .intro sa (.intro hsa (.intro hma _)) := (bumpRegions_bounds _ hbase_mod l1).2.2.2 a ha
+    have .intro sb (.intro hsb (.intro hmb _)) := (bumpRegions_bounds _ hbase_mod l2).2.2.2 b hb
+    rw [hma, h1 sa hsa, hmb, h2 sb hsb, h12] at hov; cases hov
+  have hpt := pairwise_append_of (hpw 0 persist (by decide)) (hpw _ text hbase_mod) (by
     intro a ha b hb _
     have h1 := (hp_b.2.2.1 a ha).2.2
     have h2 := (ht_b.2.2.1 b hb).2.1
     exact Or.inl (by omega))
-  have hptx := pairwise_append_of hpt hx_pw (by
+  have hptx := pairwise_append_of hpt (hpw _ xform hbase_mod) (by
     intro a ha b hb hov
     rcases List.mem_append.mp ha with ha_p | ha_t
-    · have h1 := (hp_b.2.2.1 a ha_p).2.2
+    . have h1 := (hp_b.2.2.1 a ha_p).2.2
       have h2 := (hx_b.2.2.1 b hb).2.1
       exact Or.inl (by omega)
-    · exact h_tx a ha_t b hb hov)
-  exact pairwise_append_of hptx hv_pw (by
+    . exact hcr text xform _ _ ht_mask hx_mask (by decide) a ha_t b hb hov)
+  exact pairwise_append_of hptx (hpw _ vae hbase_mod) (by
     intro a ha b hb hov
     simp only [List.mem_append] at ha
     rcases ha with (ha_p | ha_t) | ha_x
-    · have h1 := (hp_b.2.2.1 a ha_p).2.2
+    . have h1 := (hp_b.2.2.1 a ha_p).2.2
       have h2 := (hv_b.2.2.1 b hb).2.1
       exact Or.inl (by omega)
-    · exact h_tv a ha_t b hb hov
-    · exact h_xv a ha_x b hb hov)
+    . exact hcr text vae _ _ ht_mask hv_mask (by decide) a ha_t b hb hov
+    . exact hcr xform vae _ _ hx_mask hv_mask (by decide) a ha_x b hb hov)
 
 /-- Canonical VAE im2col / mid-block QKV scratch byte size: `max(48 MiB, S_vae * 1536 * 2)`. -/
 def vaeIm2colBytes (S_vae : Nat) : Nat :=

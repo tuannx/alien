@@ -1,0 +1,166 @@
+;;; Pure XZ v1 stream, block, index, and footer validation.
+(module compress.xz
+  (export xz-decode xz-decode-opts xz-encode xz-encode-opts)
+  (import compress.xz_encode :as enc)
+  (import compress.codec_limits :as lim)
+  (import compress_bytes :as b)
+  (import compress.lzma :as lz)
+  (import compress.lzma_chunks :as lzc)
+  (import compress.xz_wire :as w)
+  (import compress_output :as out)
+  (import result :as res)
+
+  ;; A block descriptor captures optional wire sizes and its at-most-two supported filters.
+  (struct Block (start i64) (payload i64) (packed i64) (unpacked i64) (dict i64) (delta i64))
+
+  ;; Freezes a multi-block output builder in place (zero sibling escapes so AIR keeps zero-copy rt_fbip_strbuf_to_str).
+  (def- finish-ok ((dst !strbuf)) -> (res/Result str str)
+    (res/Ok (strbuf-to-str dst)))
+
+  ;; Delta histories are 1..256 bytes and restart with zeroes at each block (wrapping cursor avoids fxmod division).
+  (def- unfilter ((s str) (p i64) (n i64) (j i64) (dist i64) (hist !u8-vec) (dst !strbuf)) -> str
+    (if (fx= p n) (strbuf-to-str dst)
+      (let* ((v (fxand (fx+ (byte s p) (u8-vec-ref hist j)) 255))
+             (j1 (fx+ j 1)))
+        (unfilter s (fx+ p 1) n (if (fx= j1 dist) 0 j1) dist (u8-vec-set hist j v) (strbuf-push-byte! dst v)))))
+
+  ;; The final filter must be LZMA2 with a single dictionary property and zero header padding.
+  (def- last-filter ((s str) (p i64) (end i64) (start i64) (c i64) (u i64) (delta i64)) -> (res/Option Block)
+    (let* ((id (w/vli s p end)) (n (w/vli s (w/vli-next id) (if (fx< id 0) -1 end))) (q (w/vli-next n)))
+      (if (or (fx< id 0) (fx< n 0) (not (fx= (w/vli-value id) 33))
+              (not (fx= (w/vli-value n) 1)) (fx>= q end) (not (w/zeros? s (fx+ q 1) end))) (res/None)
+        (let ((d (lzc/dictionary-size (byte s q))))
+          (if (fx< d 0) (res/None) (res/Some (make-block start (fx+ end 4) c u d delta)))))))
+
+  ;; A supported optional prefilter is Delta; BCJ and all unsupported chains fail closed.
+  (def- filters ((s str) (p i64) (end i64) (start i64) (c i64) (u i64) (flags i64)) -> (res/Option Block)
+    (cond ((fx= (fxand flags 3) 0) (last-filter s p end start c u 0))
+          ((fx= (fxand flags 3) 1)
+           (if (or (fx> (fx+ p 3) end) (not (fx= (byte s p) 3)) (not (fx= (byte s (fx+ p 1)) 1))) (res/None)
+             (last-filter s (fx+ p 3) end start c u (fx+ 1 (byte s (fx+ p 2))))))
+          (t (res/None))))
+
+  ;; Parse and check the bounded header CRC before interpreting any property or length fields.
+  (def- block-header ((s str) (p i64)) -> (res/Option Block)
+    (let* ((n (fxshl (fx+ 1 (byte s p)) 2)) (end (fx+ p (fx- n 4))))
+      (if (or (fx> (fx+ end 4) (len s)) (not (fx= (w/crc32-range s p end) (bytes-u32-at s end)))) (res/None)
+        (let* ((flags (byte s (fx+ p 1))) (q (fx+ p 2))
+               (have-c (fx> (fxand flags 64) 0)) (have-u (fx> (fxand flags 128) 0))
+               (c (if have-c (w/vli s q end) 0)))
+          (if (or (fx> (fxand flags 60) 0) (fx< c 0) (and have-c (fx= (w/vli-value c) 0))) (res/None)
+            (let* ((r (if have-c (w/vli-next c) q)) (u (if have-u (w/vli s r end) 0)))
+              (if (fx< u 0) (res/None)
+                (filters s (if have-u (w/vli-next u) r) end p
+                         (if have-c (w/vli-value c) -1) (if have-u (w/vli-value u) -1) flags))))))))
+
+  ;; Stream padding is a multiple of four zero bytes and only follows a verified footer.
+  (def- padding ((s str) (p i64)) -> i64
+    (if (and (fx<= (fx+ p 4) (len s)) (fx= (bytes-u32-at s p) 0)) (padding s (fx+ p 4)) p))
+
+  ;; Verifies the recorded header flags, backward index size, footer CRC and final magic.
+  (def- footer? ((s str) (i i64) (p i64) (check i64)) -> bool
+    (and (fx<= (fx+ p 12) (len s))
+         (fx= (bytes-u32-at s p) (w/crc32-range s (fx+ p 4) (fx+ p 10)))
+         (fx= (bytes-u32-at s (fx+ p 4)) (fx- (fxshr (fx- p i) 2) 1))
+         (fx= (byte s (fx+ p 8)) 0) (fx= (byte s (fx+ p 9)) check)
+         (string-eq-at s (fx+ p 10) "YZ")))
+
+  ;; Verified decoded block payload, next byte cursor, unpadded record size, and cached check table.
+  (struct BlockDone (end i64) (unpadded i64) (data str) (table i64-vec))
+
+  ;; Validates stream header magic, flags, and CRC, returning the Check ID or an error.
+  (def- parse-member-hdr ((s str) (p i64)) -> (res/Result i64 str)
+    (if (or (fx> (fx+ p 12) (len s)) (not (string-eq-at s p (w/magic))))
+      (res/Err "xz: invalid stream magic or padding")
+      (let ((check (byte s (fx+ p 7))))
+        (cond ((or (not (fx= (byte s (fx+ p 6)) 0)) (fx< (w/check-length check) 0))
+               (res/Err "xz: unsupported stream flags or Check"))
+              ((not (fx= (w/crc32-range s (fx+ p 6) (fx+ p 8)) (bytes-u32-at s (fx+ p 8))))
+               (res/Err "xz: stream header CRC mismatch"))
+              (t (res/Ok check))))))
+
+  ;; Validates index records, padding, CRC, footer, and trailing stream padding, returning the next member cursor.
+  (def- verify-index ((s str) (p i64) (check i64) (n i64) (records str)) -> (res/Result i64 str)
+    (let ((count (w/vli s (fx+ p 1) (len s))))
+      (if (or (fx< count 0) (not (fx= (w/vli-value count) n))) (res/Err "xz: invalid index record count")
+        (let* ((q (w/vli-next count)) (r (fx+ q (len records)))
+               (end (fx+ r (fxand (fx- p r) 3))) (f (fx+ end 4)))
+          (cond ((fx> f (len s)) (res/Err "xz: truncated index"))
+                ((or (not (string-eq-at s q records)) (not (w/zeros? s r end)))
+                 (res/Err "xz: index record or padding mismatch"))
+                ((not (fx= (w/crc32-range s p end) (bytes-u32-at s end))) (res/Err "xz: index CRC mismatch"))
+                ((not (footer? s p f check)) (res/Err "xz: invalid stream footer"))
+                (t (res/Ok (padding s (fx+ f 12)))))))))
+
+  ;; Decodes and verifies one XZ block (bounds, LZMA2 payload, Delta filter, padding, and Check).
+  (def- decode-one-block ((s str) (lim lim/CodecLimits) (check i64) (n i64) (hd Block)
+                          (olen i64) (table i64-vec)) -> (res/Result BlockDone str)
+    (let* ((cap (b/min-size (fx- (lim/codeclimits-max-output-bytes lim) olen) (lim/codeclimits-max-block-bytes lim)))
+           (d (block-dict hd)) (p (block-payload hd)) (packed (block-packed hd)) (unpacked (block-unpacked hd))
+           (end (if (fx< packed 0) (len s) (fx+ p packed))))
+      (cond ((fx> d (lim/codeclimits-max-dict-bytes lim)) (res/Err "xz: dictionary exceeds limit"))
+            ((fx> unpacked cap) (res/Err "xz: declared size exceeds limit"))
+            ((fx> end (len s)) (res/Err "xz: truncated block"))
+            (t (match (lz/decode-block s p end d (if (fx< unpacked 0) cap unpacked))
+                 ((out/Invalid err) (res/Err err))
+                 ((out/Decoded raw wire)
+                  (let* ((start (block-start hd)) (got-c (fx- wire p)) (got-u (len raw))
+                         (check-p (fx+ wire (fxand (fx- start wire) 3))) (ck (w/check-length check))
+                         (bend (fx+ check-p ck)))
+                    (cond ((or (and (fx>= packed 0) (not (fx= packed got-c)))
+                               (and (fx>= unpacked 0) (not (fx= unpacked got-u))))
+                           (res/Err "xz: block size mismatch"))
+                          ((or (fx> bend (len s)) (not (w/zeros? s wire check-p)))
+                           (res/Err "xz: truncated check or invalid block padding"))
+                          (t (let* ((delta (block-delta hd))
+                                    (data (if (fx= delta 0) raw
+                                            (unfilter raw 0 got-u 0 delta (u8-vec-make delta 0) (strbuf-new got-u))))
+                                    (tab (if (and (fx= check 4) (fx= n 0)) (w/check-table check) table)))
+                               (if (not (string-eq-at s check-p (w/checksum-range data 0 got-u check tab)))
+                                 (res/Err "xz: block check mismatch")
+                                 (res/Ok (make-blockdone bend (fx+ (fx- wire start) ck) data tab)))))))))))))
+
+  ;; Direct self-tail-recursive XZ block and concatenated-member decoder loop (O(1) stack on Wasm32).
+  (def- blocks ((s str) (p i64) (lim lim/CodecLimits) (check i64) (n i64) (ledger !strbuf)
+                (olen i64) (first str) (k i64) (dst !strbuf) (table i64-vec)) -> (res/Result str str)
+    (cond ((fx>= p (len s)) (res/Err "xz: missing index"))
+          ((fx= (byte s p) 0)
+           (match (verify-index s p check n (strbuf-to-str ledger))
+             ((res/Err err) (res/Err err))
+             ((res/Ok next)
+              (if (fx= next (len s))
+                (if (fx= k 1) (res/Ok first) (finish-ok dst))
+                (match (parse-member-hdr s next)
+                  ((res/Err err) (res/Err err))
+                  ((res/Ok nchk) (blocks s (fx+ next 12) lim nchk 0 (strbuf-new 0) olen first k dst (i64-vec-make 0 0))))))))
+          (t (match (block-header s p)
+               ((res/None) (res/Err "xz: invalid block header or unsupported filter chain"))
+               ((res/Some hd)
+                (match (decode-one-block s lim check n hd olen table)
+                  ((res/Err err) (res/Err err))
+                  ((res/Ok bd)
+                   (let* ((data (blockdone-data bd)) (unpacked (len data))
+                          ((ledger !strbuf) (w/append-vli (w/append-vli ledger (blockdone-unpadded bd)) unpacked))
+                          (nlen (fx+ olen unpacked)) (end (blockdone-end bd)) (tab (blockdone-table bd)))
+                     (cond ((fx= unpacked 0) (blocks s end lim check (fx+ n 1) ledger nlen first k dst tab))
+                           ((fx= k 0) (blocks s end lim check (fx+ n 1) ledger nlen data 1 dst tab))
+                           ((fx= k 1) (blocks s end lim check (fx+ n 1) ledger nlen "" 2
+                                              (strbuf-push-str! (strbuf-push-str! dst first) data) tab))
+                           (t (blocks s end lim check (fx+ n 1) ledger nlen "" k (strbuf-push-str! dst data) tab)))))))))))
+
+  ;; Verifies all blocks, indexes, footers and concatenated streams under the supplied limits.
+  (def xz-decode-opts ((s str) (lim lim/CodecLimits)) -> (res/Result str str)
+    (if (not (lim/valid-limits? lim)) (res/Err "xz: invalid codec limits")
+      (match (parse-member-hdr s 0)
+        ((res/Err err) (res/Err err))
+        ((res/Ok check) (blocks s 12 lim check 0 (strbuf-new 0) 0 "" 0 (strbuf-new 0) (i64-vec-make 0 0))))))
+
+  ;; Supports LZMA2 and optional Delta with all four standardized checks.
+  (def xz-decode ((s str)) -> (res/Result str str) (xz-decode-opts s (lim/default-limits)))
+
+  ;; Encodes using the supplied Check ID, LZMA2 property byte and uncompressed block size.
+  (def xz-encode-opts ((s str) (check i64) (dict-prop i64) (block-bytes i64) (options lim/CodecLimits)) -> (res/Result str str)
+    (enc/encode s check dict-prop block-bytes options))
+
+  ;; Defaults to CRC64, a 256 KiB dictionary and 2 MiB blocks.
+  (def xz-encode ((s str)) -> (res/Result str str) (enc/encode s 4 12 2097152 (lim/default-limits))))

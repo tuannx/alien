@@ -1,0 +1,624 @@
+;;; ext/ml/kernels/rt_cpu_bf16_ffi_leaves.aln -- Freestanding Typed Alien-S leaves for ext/ml/rt_cpu_bf16.h (Wave 9A).
+;;;
+;;; Implements overflow-safe workspace/scratch sizing, page-aligned hugepage span calculation,
+;;; BF16 weight-pack byte sizing, bit-exact IEEE-754 f64 decode worker capping (zero FP ops/DAZ-safe),
+;;; exact 128-by-64 worker partitioning, SWAR 4x BF16 bit-level non-finite RHS scanning, prepacked
+;;; BF16 GEMM layout/sharding/bit-exact IEEE-754 Direct-A 2D grid planners (O(sqrt(nt))), GEMV
+;;; 16-col slicing, and CPU_WPACK scheduling. Compiled via ext/ml/kernels/build_fs_leaf_obj.aln
+;;; (--quoted-def auto --strict-unpriv --verify-ir --visibility hidden, zero prelude / zero w3_*).
+
+;; Shared flat struct layouts (pinned with _Static_assert sizeof + every field offsetof in ext/ml/rt_cpu_bf16.h).
+(def xa-w9a-layout-src ()
+  '(
+    ;; Inclusive-exclusive [r0, r1) range or [addr, len) span (16 bytes).
+    (struct-layout Bf16Range
+      (r0 i64) (r1 i64))
+
+    ;; Worker GEMM shard [m0, m1) x [n0, n1) (32 bytes).
+    (struct-layout Bf16Shard
+      (m0 i64) (m1 i64) (n0 i64) (n1 i64))
+
+    ;; Prepacked BF16 GEMM eligibility & workspace layout plan (88 bytes).
+    (struct-layout Bf16PpSetup
+      (mode i64) (kc i64) (kcp i64) (npcb i64) (npan i64) (ngrp i64)
+      (a_bytes i64) (b_bytes i64) (acc_bytes i64) (total_bytes i64) (nt i64))
+
+    ;; Direct-A 2D (tr x tc) worker grid & L2 panel blocking plan (88 bytes).
+    (struct-layout Bf16DirectaPlan
+      (tc i64) (tr i64) (m0 i64) (m1 i64) (p0 i64) (p1 i64)
+      (pack_p0 i64) (pack_p1 i64) (need_barrier i64) (np_blk i64) (live i64))
+
+    ;; Packed BF16 GEMM execution schedule (72 bytes).
+    (struct-layout Bf16WpbPlan
+      (kp i64) (abytes i64) (bf_kc i64) (np i64) (gt i64)
+      (chunk i64) (fuse_cvt i64) (strips64 i64) (strips32 i64))))
+
+;; Core overflow-safe arithmetic and exact 128-by-64 worker partitioning helpers.
+(def xa-w9a-core-src ()
+  '(
+    ;; Returns 1 iff signed i64 addition a + b does not overflow.
+    (def- w9a_add_i64_ok ((a i64) (b i64)) -> i64
+      (let ((s i64 (+ a b)))
+        (return (if (< (bit-and (bit-xor s a) (bit-xor s b)) 0) 0 1))))
+
+    ;; Returns 1 iff a >= 0, b >= 0, and a * b fits in signed i64 (<= INT64_MAX).
+    (def- w9a_mul_pos_ok ((a i64) (b i64)) -> i64
+      (if (or (< a 0) (< b 0)) (return 0))
+      (if (!= (umulh a b) 0) (return 0))
+      (return (if (>= (* a b) 0) 1 0)))
+
+    ;; Returns 1 iff a >= 0, b >= 0, c >= 0 and exact a * b * c < thresh (thresh > 0).
+    (def- w9a_work_lt ((a i64) (b i64) (c i64) (thresh i64)) -> i64
+      (if (or (<= a 0) (<= b 0) (<= c 0)) (return 1))
+      (if (!= (umulh a b) 0) (return 0))
+      (let ((p i64 (* a b)))
+        (if (u>= p thresh) (return 0))
+        (if (!= (umulh p c) 0) (return 0))
+        (return (if (u< (* p c) thresh) 1 0))))
+
+    ;; Exact unsigned 128-by-64 quotient floor((hi * 2^64 + lo) / d) for 0 <= hi < d (d > 0); 0 traps.
+    (def- w9a_udiv128_64 ((hi i64) (lo i64) (d i64)) -> i64
+      (if (= d 0) (return 0))
+      (if (= hi 0) (return (udiv lo d)))
+      (let ((r i64 hi) (q i64 0) (i i64 63))
+        (while (>= i 0)
+          (let* ((bit i64 (bit-and (shr lo i) 1))
+                 (carry i64 (shr r 63))
+                 (r2 i64 (bit-or (shl r 1) bit)))
+            (if (or (!= carry 0) (u>= r2 d))
+              (progn
+                (set! r (- r2 d))
+                (set! q (bit-or q (shl 1 i))))
+              (set! r r2)))
+          (set! i (- i 1)))
+        (return q)))
+
+    ;; Overflow-safe exact floor(tot * k / nt) for tot >= 0, 0 <= k <= nt, nt >= 1; 0 traps.
+    (def- w9a_split_pt ((tot i64) (k i64) (nt i64)) -> i64
+      (if (= nt 0) (return 0))
+      (let* ((q i64 (udiv tot nt))
+             (rem i64 (- tot (* q nt)))
+             (plo i64 (* rem k))
+             (phi i64 (umulh rem k)))
+        (return (+ (* q k) (call-leaf w9a_udiv128_64 phi plo nt)))))
+
+    ;; Writes overflow-safe worker partition [r0, r1) into out (16B); returns 0 or -1 on invalid args.
+    (def bf16ffi_as_work_range ((tot i64) (tid i64) (nt i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) (sizeof Bf16Range))
+              (< tot 0) (<= nt 0) (< tid 0) (>= tid nt))
+        (return -1))
+      (let ((r0 i64 (call-leaf w9a_split_pt tot tid nt))
+            (r1 i64 (call-leaf w9a_split_pt tot (+ tid 1) nt)))
+        (field-put! Bf16Range r0 out 0 r0)
+        (field-put! Bf16Range r1 out 0 r1)
+        (return 0)))))
+
+;; Unconditional workspace/scratch sizing, hugepage interior span, WPack sizing, and decode worker cap.
+(def xa-w9a-ws-src ()
+  '(
+    ;; Rounds unsigned byte request up to a 4 KiB page boundary; returns 0 on zero request or overflow.
+    (def bf16ffi_as_ws_round_page ((bytes i64)) -> i64
+      (if (= bytes 0) (return 0))
+      (let ((c i64 (bit-and (+ bytes 4095) -4096)))
+        (if (u< c bytes) (return 0))
+        (return c)))
+
+    ;; Computes 1.25x 4 KiB-aligned growth capacity for per-thread scratch; returns 0 on overflow (> SIZE_MAX/2).
+    (def bf16ffi_as_scratch_grow_cap ((bytes i64)) -> i64
+      (let ((b i64 (if (= bytes 0) 1 bytes)))
+        (if (u> b 9223372036854775807) (return 0))
+        (let* ((g i64 (+ (+ b (shr b 2)) 4095))
+               (c i64 (bit-and g -4096)))
+          (if (u< c b) (return 0))
+          (return c))))
+
+    ;; Computes page-aligned interior [lo, hi - lo) for MADV_HUGEPAGE (>= 4 MiB); returns 1 if non-empty, 0 no-op, -1 bad out.
+    (def bf16ffi_as_hugepage_span ((ptr_addr i64) (bytes i64) (page_sz i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) (sizeof Bf16Range))) (return -1))
+      (field-put! Bf16Range r0 out 0 0)
+      (field-put! Bf16Range r1 out 0 0)
+      (if (or (= ptr_addr 0) (u< bytes 4194304) (u> bytes (- -1 ptr_addr)))
+        (return 0))
+      (let* ((pg i64 (if (and (> page_sz 0) (<= page_sz 4194304) (= (bit-and page_sz (- page_sz 1)) 0))
+                       page_sz 4096))
+             (mask i64 (- pg 1))
+             (nmask i64 (bit-xor mask -1))
+             (lo i64 (bit-and (+ ptr_addr mask) nmask))
+             (hi i64 (bit-and (+ ptr_addr bytes) nmask)))
+        (if (u> hi lo)
+          (progn
+            (field-put! Bf16Range r0 out 0 lo)
+            (field-put! Bf16Range r1 out 0 (- hi lo))
+            (return 1)))
+        (return 0)))
+
+    ;; Overflow-checked BF16 weight-pack byte size: ceil(n/32) * ceil(k/2) * 128 -> out[0..8); 1 ok, 0 invalid/ovf, -1 bad out.
+    (def bf16ffi_as_wpack_bf16_bytes ((n i64) (k i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) 8)) (return -1))
+      (if (or (<= n 0) (<= k 0)) (return 0))
+      (let ((panels i64 (+ (udiv (- n 1) 32) 1))
+            (kp i64 (+ (udiv (- k 1) 2) 1)))
+        (if (= (call-leaf w9a_mul_pos_ok panels kp) 0) (return 0))
+        (let ((pk i64 (* panels kp)))
+          (if (= (call-leaf w9a_mul_pos_ok pk 128) 0) (return 0))
+          (put-u64! out 0 (* pk 128))
+          (return 1))))
+
+    ;; Bit-exact IEEE-754 f64 decode worker cap (m <= 4: clamp(floor(weight_bytes / 262144.0), 1, nt); -1 on nt > INT32_MAX).
+    (def bf16ffi_as_wp_decode_cap ((nt i64) (m i64) (wb_bits i64)) -> i64
+      (if (> nt 2147483647) (return -1))
+      (if (or (> m 4) (<= nt 1)) (return nt))
+      (let ((sign i64 (shr wb_bits 63))
+            (exp i64 (bit-and (shr wb_bits 52) 2047))
+            (frac i64 (bit-and wb_bits 4503599627370495)))
+        (if (and (= exp 2047) (!= frac 0)) (return nt))
+        (if (!= sign 0) (return 1))
+        (if (< exp 1041) (return 1))
+        (if (>= exp 1072) (return nt))
+        (let* ((sig i64 (bit-or 4503599627370496 frac))
+               (val i64 (shr sig (- 52 (- exp 1041)))))
+          (return (if (< val nt) val nt)))))))
+
+;; Unconditional HSTU BF16 bit-level non-finite RHS scanner (SWAR 4x/u64).
+(def xa-w9a-hstu-src ()
+  '(
+    ;; Scans one row [base, end) of BF16 elements for (u16 & 0x7f80) == 0x7f80 via branchless SWAR 4x/u64 (0 inner-loop traps).
+    (def- w9a_scan_bf16_row ((rhs (slice u8)) (base i64) (end i64)) -> i64
+      (let ((slen i64 (len rhs)))
+        (if (or (< base 0) (< end base) (> end slen)) (return -1))
+        (let ((p i64 base)
+              (lim8 i64 (- end 8)))
+          (while (<= p lim8)
+            (let* ((w i64 (load-u64 rhs p))
+                   (e i64 (bit-and w 9187483429707480960)))
+              (if (!= (bit-and (+ e 36029346783166592) -9223231297218904064) 0)
+                (return 1)))
+            (set! p (+ p 8)))
+          (let ((lim2 i64 (- end 2)))
+            (while (<= p lim2)
+              (if (= (bit-and (load-u16 rhs p) 32640) 32640) (return 1))
+              (set! p (+ p 2))))
+          (return 0))))
+
+    ;; Bit-level BF16 non-finite RHS scanner over rows x d elements (stride ignored when rows == 1); 1 NF, 0 finite, -1 invalid.
+    (def bf16ffi_as_hstu_rhs_nonfinite ((rhs (slice u8)) (stride i64) (rows i64) (d i64)) -> i64
+      (if (or (< (len rhs) 0) (< rows 0) (< d 0)) (return -1))
+      (if (or (= rows 0) (= d 0)) (return 0))
+      (if (or (slice-null? rhs) (= (call-leaf w9a_mul_pos_ok d 2) 0)) (return -1))
+      (let ((row_bytes i64 (shl d 1)))
+        (if (= rows 1)
+          (if (< (len rhs) row_bytes) (return -1) (return (call-leaf w9a_scan_bf16_row rhs 0 row_bytes))))
+        (if (or (< stride 0)
+                (= (call-leaf w9a_mul_pos_ok (- rows 1) stride) 0)
+                (= (call-leaf w9a_mul_pos_ok stride 2) 0))
+          (return -1))
+        (let ((last_off i64 (* (- rows 1) stride)))
+          (if (= (call-leaf w9a_add_i64_ok last_off d) 0) (return -1))
+          (let ((need_el i64 (+ last_off d)))
+            (if (= (call-leaf w9a_mul_pos_ok need_el 2) 0) (return -1))
+            (if (< (len rhs) (shl need_el 1)) (return -1))
+            (let ((stride_bytes i64 (shl stride 1))
+                  (r i64 0))
+              (while (< r rows)
+                (let* ((base i64 (* r stride_bytes))
+                       (rc i64 (call-leaf w9a_scan_bf16_row rhs base (+ base row_bytes))))
+                  (if (!= rc 0) (return rc)))
+                (set! r (+ r 1)))
+              (return 0))))))))
+
+;; Prepacked BF16 GEMM worker clamp, workspace layout setup, and row/column sharding.
+(def xa-w9a-pp-setup-src ()
+  '(
+    ;; Clamps requested GEMM workers to [1, min(pool_nthreads, pool_max)].
+    (def bf16ffi_as_pool_workers ((max_t i64) (pool_nthreads i64) (pool_max i64)) -> i64
+      (if (<= pool_max 0) (return 1))
+      (if (<= max_t 1) (return 1))
+      (let ((nt i64 (if (< max_t pool_nthreads) max_t pool_nthreads)))
+        (if (> nt pool_max) (set! nt pool_max))
+        (return (if (< nt 1) 1 nt))))
+
+    ;; Plans prepacked BF16 GEMM workspace layout (mode 1=direct-A, 2=general, 0=ineligible, -1=bad out).
+    (def bf16ffi_as_pp_setup ((M i64) (N i64) (K i64) (trans_a i64) (nt i64) (max_bytes i64)
+                              (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) (sizeof Bf16PpSetup))) (return -1))
+      (field-put! Bf16PpSetup mode out 0 0)
+      (field-put! Bf16PpSetup total_bytes out 0 0)
+      (if (or (< M 2) (< N 1) (< K 1) (< nt 1) (< max_bytes 64)) (return 0))
+      (if (and (= trans_a 0) (= (bit-and K 1) 0) (<= K 2048))
+        (let* ((kcp i64 (shr K 1))
+               (npan i64 (+ (udiv (- N 1) 64) 1)))
+          (if (= (call-leaf w9a_mul_pos_ok npan kcp) 0) (return 0))
+          (let ((t1 i64 (* npan kcp)))
+            (if (= (call-leaf w9a_mul_pos_ok t1 256) 0) (return 0))
+            (let ((b_raw i64 (* t1 256)))
+              (if (or (= (call-leaf w9a_add_i64_ok b_raw 64) 0)
+                      (> (+ b_raw 64) max_bytes))
+                (return 0))
+              (let ((b_bytes i64 (bit-and (+ b_raw 63) -64)))
+                (field-put! Bf16PpSetup mode out 0 1)
+                (field-put! Bf16PpSetup kc out 0 K)
+                (field-put! Bf16PpSetup kcp out 0 kcp)
+                (field-put! Bf16PpSetup npcb out 0 1)
+                (field-put! Bf16PpSetup npan out 0 npan)
+                (field-put! Bf16PpSetup ngrp out 0 0)
+                (field-put! Bf16PpSetup a_bytes out 0 0)
+                (field-put! Bf16PpSetup b_bytes out 0 b_bytes)
+                (field-put! Bf16PpSetup acc_bytes out 0 0)
+                (field-put! Bf16PpSetup total_bytes out 0 b_bytes)
+                (field-put! Bf16PpSetup nt out 0 nt)
+                (return 1))))))
+      (let* ((npan i64 (+ (udiv (- N 1) 32) 1))
+             (kc i64 (if (<= K 512) K 512))
+             (kcp i64 (shr (+ kc 1) 1)))
+        (if (<= kc 0) (return 0))
+        (let ((npcb i64 (+ (udiv (- K 1) kc) 1))
+              (ngrp i64 (+ (udiv (- M 1) 12) 1)))
+        (if (or (= (call-leaf w9a_mul_pos_ok npcb M) 0)
+                (= (call-leaf w9a_mul_pos_ok (* npcb M) kcp) 0)
+                (= (call-leaf w9a_mul_pos_ok npcb npan) 0)
+                (= (call-leaf w9a_mul_pos_ok (* npcb npan) kcp) 0)
+                (= (call-leaf w9a_mul_pos_ok (* (* npcb npan) kcp) 32) 0))
+          (return 0))
+        (let ((a_words i64 (* (* npcb M) kcp))
+              (b_words i64 (* (* (* npcb npan) kcp) 32))
+              (acc_floats i64 0))
+          (if (> npcb 1)
+            (progn
+              (if (= (call-leaf w9a_mul_pos_ok nt 67584) 0) (return 0))
+              (set! acc_floats (* nt 67584))))
+          (if (or (= (call-leaf w9a_add_i64_ok a_words b_words) 0)
+                  (= (call-leaf w9a_add_i64_ok (+ a_words b_words) acc_floats) 0))
+            (return 0))
+          (let ((tot_w i64 (+ (+ a_words b_words) acc_floats)))
+            (if (= (call-leaf w9a_mul_pos_ok tot_w 4) 0) (return 0))
+            (let ((tot_raw i64 (shl tot_w 2)))
+              (if (or (= (call-leaf w9a_add_i64_ok tot_raw 128) 0)
+                      (> (+ tot_raw 128) max_bytes))
+                (return 0))
+              (let ((a_bytes i64 (bit-and (+ (shl a_words 2) 63) -64))
+                    (b_bytes i64 (bit-and (+ (shl b_words 2) 63) -64))
+                    (acc_bytes i64 (shl acc_floats 2)))
+                (field-put! Bf16PpSetup mode out 0 2)
+                (field-put! Bf16PpSetup kc out 0 kc)
+                (field-put! Bf16PpSetup kcp out 0 kcp)
+                (field-put! Bf16PpSetup npcb out 0 npcb)
+                (field-put! Bf16PpSetup npan out 0 npan)
+                (field-put! Bf16PpSetup ngrp out 0 ngrp)
+                (field-put! Bf16PpSetup a_bytes out 0 a_bytes)
+                (field-put! Bf16PpSetup b_bytes out 0 b_bytes)
+                (field-put! Bf16PpSetup acc_bytes out 0 acc_bytes)
+                (field-put! Bf16PpSetup total_bytes out 0 (+ (+ a_bytes b_bytes) acc_bytes))
+                (field-put! Bf16PpSetup nt out 0 nt)
+                (return 2))))))))
+
+    ;; Computes worker shard [m0, m1) x [n0, n1) matching rt_gemm_pool_task; returns 1 live, 0 idle, -1 invalid.
+    (def bf16ffi_as_pp_shard ((M i64) (N i64) (npan i64) (col i64) (tid i64) (nt i64)
+                              (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) (sizeof Bf16Shard))
+              (< M 0) (< N 0) (< npan 0) (<= nt 0) (< tid 0) (>= tid nt))
+        (return -1))
+      (let ((m0 i64 0) (m1 i64 M) (n0 i64 0) (n1 i64 N))
+        (if (!= col 0)
+          (let* ((base i64 (udiv npan nt))
+                 (rem i64 (- npan (* base nt)))
+                 (u0 i64 (+ (* tid base) (if (< tid rem) tid rem)))
+                 (u1 i64 (+ (+ u0 base) (if (< tid rem) 1 0))))
+            (set! n0 (if (= (call-leaf w9a_mul_pos_ok u0 32) 0) N (shl u0 5)))
+            (if (> n0 N) (set! n0 N))
+            (set! n1 (if (= (call-leaf w9a_mul_pos_ok u1 32) 0) N (shl u1 5)))
+            (if (> n1 N) (set! n1 N)))
+          (let ((chunk i64 (if (= M 0) 0 (+ (udiv (- M 1) nt) 1))))
+            (if (and (= (call-leaf w9a_mul_pos_ok 8 nt) 1) (>= M (shl nt 3)))
+              (if (= (call-leaf w9a_add_i64_ok chunk 7) 1) (set! chunk (bit-and (+ chunk 7) -8)))
+              (if (and (= (call-leaf w9a_mul_pos_ok 4 nt) 1) (>= M (shl nt 2)))
+                (if (= (call-leaf w9a_add_i64_ok chunk 3) 1) (set! chunk (bit-and (+ chunk 3) -4)))))
+            (set! m0 (if (= (call-leaf w9a_mul_pos_ok tid chunk) 0) M (* tid chunk)))
+            (if (> m0 M) (set! m0 M))
+            (set! m1 (if (or (= (call-leaf w9a_add_i64_ok m0 chunk) 0) (> (+ m0 chunk) M)) M (+ m0 chunk)))))
+        (field-put! Bf16Shard m0 out 0 m0)
+        (field-put! Bf16Shard m1 out 0 m1)
+        (field-put! Bf16Shard n0 out 0 n0)
+        (field-put! Bf16Shard n1 out 0 n1)
+        (return (if (and (< m0 m1) (< n0 n1)) 1 0))))))
+
+;; Bit-exact integer IEEE-754 f64 helpers (all 4 rounding modes: rm 0=RNE, 1=UP, 2=DOWN/TZ) for Direct-A grid (0 FP ops).
+(def xa-w9a-f64-src ()
+  '(
+    ;; Rounding-mode helper for strictly positive value with quotient bit0, exact remainder rem, and half-way threshold half.
+    (def- w9a_round_inc ((rm i64) (q_lsb i64) (rem i64) (half i64)) -> i64
+      (if (= rem 0) (return 0))
+      (if (= rm 1) (return 1))
+      (if (= rm 2) (return 0))
+      (return (if (or (u> rem half) (and (= rem half) (!= q_lsb 0))) 1 0)))
+
+    ;; Exact IEEE-754 f64 bits for positive i64 a > 0 under rounding mode rm (0=RNE, 1=UP, 2=DOWN/TZ).
+    (def- w9a_i64_to_f64 ((a i64) (rm i64)) -> i64
+      (let* ((bl i64 (- 64 (clz a)))
+             (exp i64 (- bl 1))
+             (sig i64 0))
+        (if (<= bl 53)
+          (set! sig (shl a (- 53 bl)))
+          (let* ((sh i64 (- bl 53))
+                 (rem i64 (bit-and a (- (shl 1 sh) 1)))
+                 (half i64 (shl 1 (- sh 1))))
+            (set! sig (shr a sh))
+            (if (!= (call-leaf w9a_round_inc rm (bit-and sig 1) rem half) 0)
+              (progn
+                (set! sig (+ sig 1))
+                (if (= sig 9007199254740992) (progn (set! sig (shr sig 1)) (set! exp (+ exp 1))))))))
+        (return (bit-or (shl (+ exp 1023) 52) (bit-and sig 4503599627370495)))))
+
+    ;; Exact IEEE-754 f64 bits of ((double)a) / ((double)b) for a > 0, 1 <= b <= 65536 under rm.
+    (def- w9a_f64_div_u17 ((a i64) (b i64) (rm i64)) -> i64
+      (let* ((ab i64 (call-leaf w9a_i64_to_f64 a rm))
+             (ae i64 (- (shr ab 52) 1023))
+             (asig i64 (bit-or 4503599627370496 (bit-and ab 4503599627370495)))
+             (s i64 (- 63 (clz b)))
+             (hi i64 (if (= s 0) 0 (shr asig (- 64 s))))
+             (lo i64 (shl asig s))
+             (q i64 (call-leaf w9a_udiv128_64 hi lo b))
+             (exp i64 (- ae s)))
+        (if (< q 4503599627370496)
+          (let ((s2 i64 (+ s 1)))
+            (set! hi (shr asig (- 64 s2)))
+            (set! lo (shl asig s2))
+            (set! q (call-leaf w9a_udiv128_64 hi lo b))
+            (set! exp (- exp 1))))
+        (let* ((rem i64 (- lo (* q b)))
+               (r2 i64 (shl rem 1)))
+          (if (!= (call-leaf w9a_round_inc rm (bit-and q 1) r2 b) 0)
+            (progn
+              (set! q (+ q 1))
+              (if (= q 9007199254740992) (progn (set! q (shr q 1)) (set! exp (+ exp 1))))))
+          (return (bit-or (shl (+ exp 1023) 52) (bit-and q 4503599627370495))))))
+
+    ;; Exact IEEE-754 f64 bits of x * 0.75 for positive normal f64 bits xb under rm.
+    (def- w9a_f64_mul_075 ((xb i64) (rm i64)) -> i64
+      (let* ((xe i64 (- (shr xb 52) 1023))
+             (xsig i64 (bit-or 4503599627370496 (bit-and xb 4503599627370495)))
+             (p i64 (+ xsig (shl xsig 1)))
+             (q i64 0) (exp i64 xe))
+        (if (>= p 18014398509481984)
+          (let ((rem i64 (bit-and p 3)))
+            (set! q (shr p 2))
+            (if (!= (call-leaf w9a_round_inc rm (bit-and q 1) rem 2) 0)
+              (progn (set! q (+ q 1)) (if (= q 9007199254740992) (progn (set! q (shr q 1)) (set! exp (+ exp 1)))))))
+          (let ((rem i64 (bit-and p 1)))
+            (set! q (shr p 1))
+            (set! exp (- xe 1))
+            (if (!= (call-leaf w9a_round_inc rm (bit-and q 1) rem 1) 0)
+              (progn (set! q (+ q 1)) (if (= q 9007199254740992) (progn (set! q (shr q 1)) (set! exp (+ exp 1))))))))
+        (return (bit-or (shl (+ exp 1023) 52) (bit-and q 4503599627370495)))))
+
+    ;; Exact IEEE-754 f64 bits of a + b for positive normal f64 bits ab, bb under rm.
+    (def- w9a_f64_add_pos ((ab i64) (bb i64) (rm i64)) -> i64
+      (let ((hi i64 (if (< ab bb) bb ab))
+            (lo i64 (if (< ab bb) ab bb)))
+        (let* ((ae i64 (- (shr hi 52) 1023))
+               (be i64 (- (shr lo 52) 1023))
+               (diff i64 (- ae be)))
+          (if (>= diff 55) (return (if (= rm 1) (+ hi 1) hi)))
+          (let* ((asig i64 (bit-or 4503599627370496 (bit-and hi 4503599627370495)))
+                 (bsig i64 (bit-or 4503599627370496 (bit-and lo 4503599627370495)))
+                 (a3 i64 (shl asig 3))
+                 (b3 i64 0))
+            (if (<= diff 3)
+              (set! b3 (shl bsig (- 3 diff)))
+              (let ((sh i64 (- diff 3)))
+                (set! b3 (shr bsig sh))
+                (if (!= (bit-and bsig (- (shl 1 sh) 1)) 0) (set! b3 (bit-or b3 1)))))
+            (let ((sum i64 (+ a3 b3)) (exp i64 ae))
+              (if (>= sum 72057594037927936)
+                (progn
+                  (set! sum (bit-or (shr sum 1) (bit-and sum 1)))
+                  (set! exp (+ exp 1))))
+              (let ((q i64 (shr sum 3))
+                    (grs i64 (bit-and sum 7)))
+                (if (!= (call-leaf w9a_round_inc rm (bit-and q 1) grs 4) 0)
+                  (progn (set! q (+ q 1)) (if (= q 9007199254740992) (progn (set! q (shr q 1)) (set! exp (+ exp 1))))))
+                (return (bit-or (shl (+ exp 1023) 52) (bit-and q 4503599627370495)))))))))
+
+    ;; Returns 1 iff exact IEEE-754 f64 ((double)M / (double)r_d) * ((double)K * 2.0) > 4194304.0 under rm.
+    (def- w9a_f64_abytes_gt_4m ((ms i64) (K i64) (rm i64)) -> i64
+      (let* ((kb i64 (call-leaf w9a_i64_to_f64 K rm))
+             (me i64 (- (shr ms 52) 1023))
+             (ke i64 (+ (- (shr kb 52) 1023) 1))
+             (msig i64 (bit-or 4503599627370496 (bit-and ms 4503599627370495)))
+             (ksig i64 (bit-or 4503599627370496 (bit-and kb 4503599627370495)))
+             (plo i64 (* msig ksig))
+             (phi i64 (umulh msig ksig))
+             ;; 53x53 -> 105 or 106 bits (bit 104 or 105 = phi bit 40 or 41).
+             (exp i64 (+ me ke))
+             (norm i64 (if (>= phi 2199023255552) 1 0)))
+        (if (!= norm 0) (set! exp (+ exp 1)))
+        (let* ((sh i64 (+ 52 norm))
+               (q i64 (bit-or (shl phi (- 64 sh)) (shr plo sh)))
+               (half i64 (shl 1 (- sh 1)))
+               (rem i64 (bit-and plo (- (shl 1 sh) 1))))
+          (if (!= (call-leaf w9a_round_inc rm (bit-and q 1) rem half) 0)
+            (progn (set! q (+ q 1)) (if (= q 9007199254740992) (progn (set! q (shr q 1)) (set! exp (+ exp 1))))))
+          (let ((prod i64 (bit-or (shl (+ exp 1023) 52) (bit-and q 4503599627370495))))
+            (return (if (> prod 4706261610602168320) 1 0))))))))
+
+;; Direct-A 2D (tr x tc) O(sqrt(nt)) bit-exact grid planner (all 4 IEEE-754 rounding modes, 0 traps).
+(def xa-w9a-pp-grid-src ()
+  '(
+    ;; Evaluates candidate divisor d (with r_d = nt/d) under rounding mode rm; returns f64 cost bits or -1 if ineligible.
+    (def- w9a_directa_cand ((M i64) (N i64) (K i64) (np64 i64) (mdiv6 i64) (d i64) (r_d i64) (rm i64)) -> i64
+      (if (or (> d np64) (> r_d mdiv6)) (return -1))
+      (let ((ms i64 (call-leaf w9a_f64_div_u17 M r_d rm)))
+        (if (and (> d 1) (!= (call-leaf w9a_f64_abytes_gt_4m ms K rm) 0)) (return -1))
+        (let ((t1 i64 (call-leaf w9a_f64_mul_075 ms rm))
+              (t2 i64 (call-leaf w9a_f64_div_u17 N d rm)))
+          (return (call-leaf w9a_f64_add_pos t1 t2 rm)))))
+
+    ;; Finds optimal tc in O(sqrt(nt)) in ascending divisor order matching exact parent IEEE-754 f64 cost & tie-break.
+    (def- w9a_directa_best_tc ((M i64) (N i64) (K i64) (np64 i64) (nt i64) (rm i64)) -> i64
+      (let ((tc i64 1) (have i64 0) (best i64 0) (mdiv6 i64 (udiv M 6)) (q i64 1) (sq i64 1))
+        (while (and (>= q 1) (<= (* q q) nt))
+          (set! sq q)
+          (if (= (urem nt q) 0)
+            (let ((c i64 (call-leaf w9a_directa_cand M N K np64 mdiv6 q (udiv nt q) rm)))
+              (if (and (>= c 0) (or (= have 0) (< c best)))
+                (progn (set! have 1) (set! best c) (set! tc q)))))
+          (set! q (+ q 1)))
+        (set! q sq)
+        (while (>= q 1)
+          (if (= (urem nt q) 0)
+            (let ((d i64 (udiv nt q)))
+              (if (!= d q)
+                (let ((c i64 (call-leaf w9a_directa_cand M N K np64 mdiv6 d q rm)))
+                  (if (and (>= c 0) (or (= have 0) (< c best)))
+                    (progn (set! have 1) (set! best c) (set! tc d)))))))
+          (set! q (- q 1)))
+        (return tc)))
+
+    ;; Chooses optimal 2D Direct-A grid (tr x tc) in O(sqrt(nt)) (nt in 1..65536, rm in 0..2) and computes worker ranges; 0 traps.
+    (def bf16ffi_as_pp_directa_plan ((M i64) (N i64) (K i64) (np64 i64) (col i64) (tid i64) (nt i64) (rm i64)
+                                     (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) (sizeof Bf16DirectaPlan))
+              (<= M 0) (<= N 0) (<= K 0) (<= np64 0) (<= nt 0) (> nt 65536) (< tid 0) (>= tid nt)
+              (< rm 0) (> rm 2))
+        (return -1))
+      (let ((tc i64 1) (tr i64 nt))
+        (if (!= col 0)
+          (progn (set! tc nt) (set! tr 1))
+          (if (and (>= nt 4) (>= np64 4))
+            (progn
+              (set! tc (call-leaf w9a_directa_best_tc M N K np64 nt rm))
+              (if (<= tc 0) (set! tc 1))
+              (set! tr (udiv nt tc)))))
+        (if (<= tc 0) (set! tc 1))
+        (let* ((my_r i64 (udiv tid tc))
+               (my_c i64 (- tid (* my_r tc)))
+               (p0 i64 (call-leaf w9a_split_pt np64 my_c tc))
+               (p1 i64 (call-leaf w9a_split_pt np64 (+ my_c 1) tc))
+               (m0 i64 (call-leaf w9a_split_pt M my_r tr))
+               (m1 i64 (call-leaf w9a_split_pt M (+ my_r 1) tr))
+               (pack_p0 i64 (if (= tr 1) p0 (call-leaf w9a_split_pt np64 tid nt)))
+               (pack_p1 i64 (if (= tr 1) p1 (call-leaf w9a_split_pt np64 (+ tid 1) nt)))
+               (need_bar i64 (if (= tr 1) 0 1))
+               (kcp i64 (shr K 1))
+               (np_blk i64 (if (and (> kcp 0) (<= kcp 2048)) (udiv 2048 kcp) 1))
+               (live i64 (if (and (< m0 m1) (< p0 p1)) 1 0)))
+          (if (< np_blk 1) (set! np_blk 1))
+          (if (> np_blk 4) (set! np_blk 4))
+          (field-put! Bf16DirectaPlan tc out 0 tc)
+          (field-put! Bf16DirectaPlan tr out 0 tr)
+          (field-put! Bf16DirectaPlan m0 out 0 m0)
+          (field-put! Bf16DirectaPlan m1 out 0 m1)
+          (field-put! Bf16DirectaPlan p0 out 0 p0)
+          (field-put! Bf16DirectaPlan p1 out 0 p1)
+          (field-put! Bf16DirectaPlan pack_p0 out 0 pack_p0)
+          (field-put! Bf16DirectaPlan pack_p1 out 0 pack_p1)
+          (field-put! Bf16DirectaPlan need_barrier out 0 need_bar)
+          (field-put! Bf16DirectaPlan np_blk out 0 np_blk)
+          (field-put! Bf16DirectaPlan live out 0 live)
+          (return live))))))
+
+;; GEMV 16-column slicing/dispatch and Packed BF16 GEMM (CPU_WPACK) scheduling leaves.
+(def xa-w9a-gemv-wpb-src ()
+  '(
+    ;; Computes 16-column-aligned GEMV worker slice [n0, n1); returns 1 live, 0 empty, -1 invalid.
+    (def bf16ffi_as_gemv_slice ((N i64) (tid i64) (nt i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) (sizeof Bf16Range))
+              (< N 0) (<= nt 0) (< tid 0) (>= tid nt))
+        (return -1))
+      (if (= N 0)
+        (progn
+          (field-put! Bf16Range r0 out 0 0)
+          (field-put! Bf16Range r1 out 0 0)
+          (return 0)))
+      (let* ((units i64 (+ (udiv (- N 1) 16) 1))
+             (base i64 (udiv units nt))
+             (rem i64 (- units (* base nt)))
+             (u0 i64 (+ (* tid base) (if (< tid rem) tid rem)))
+             (u1 i64 (+ (+ u0 base) (if (< tid rem) 1 0)))
+             (n0 i64 (if (= (call-leaf w9a_mul_pos_ok u0 16) 0) N (shl u0 4)))
+             (n1 i64 (if (= (call-leaf w9a_mul_pos_ok u1 16) 0) N (shl u1 4))))
+        (if (> n0 N) (set! n0 N))
+        (if (> n1 N) (set! n1 N))
+        (field-put! Bf16Range r0 out 0 n0)
+        (field-put! Bf16Range r1 out 0 n1)
+        (return (if (< n0 n1) 1 0))))
+
+    ;; Returns GEMV multi-thread strip cap in [1, pool_max] (1 if N < 64 or N*K < 262144), or -1 if pool_max <= 0.
+    (def bf16ffi_as_gemv_dispatch_cap ((N i64) (K i64) (pool_max i64)) -> i64
+      (if (<= pool_max 0) (return -1))
+      (if (or (< N 64) (<= K 0)) (return 1))
+      (if (and (= (umulh N K) 0) (u< (* N K) 262144)) (return 1))
+      (let ((strips i64 (+ (udiv (- N 1) 16) 1)))
+        (return (if (< strips pool_max) strips pool_max))))
+
+    ;; Plans packed BF16 GEMM (CPU_WPACK): kp, abytes, adaptive bf_kc, np, gt, decode chunk, fuse_cvt, strips; 0 ok, -1 invalid.
+    (def bf16ffi_as_wpb_gemm_plan ((m i64) (n i64) (k i64) (pool_nthreads i64)
+                                   (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) (sizeof Bf16WpbPlan))
+              (<= m 0) (<= n 0) (<= k 0) (> pool_nthreads 2147483647))
+        (return -1))
+      (let ((kp i64 (+ (udiv (- k 1) 2) 1)))
+        (if (or (= (call-leaf w9a_mul_pos_ok m kp) 0)
+                (= (call-leaf w9a_mul_pos_ok (* m kp) 4) 0))
+          (return -1))
+        (let ((abytes i64 (shl (* m kp) 2))
+              (bf_kc i64 kp)
+              (nt i64 (if (> pool_nthreads 1) pool_nthreads 1))
+              (np i64 (+ (udiv (- n 1) 32) 1))
+              (gt i64 1)
+              (chunk i64 0))
+          (if (> m 12)
+            (progn
+              (set! bf_kc (if (>= m 131072) 128 (shl (udiv (udiv 262144 (shl m 1)) 64) 6)))
+              (if (< bf_kc 128) (set! bf_kc 128))
+              (if (> bf_kc kp) (set! bf_kc kp))))
+          (if (= (call-leaf w9a_work_lt m n k 262144) 0)
+            (let ((cap0 i64 (if (< np nt) np nt)))
+              (if (or (> m 4) (<= cap0 1))
+                (set! gt cap0)
+                (if (or (!= (umulh n k) 0)
+                        (= (call-leaf w9a_mul_pos_ok cap0 131072) 0)
+                        (u>= (* n k) (* cap0 131072)))
+                  (set! gt cap0)
+                  (let ((v i64 (shr (* n k) 17)))
+                    (set! gt (if (< v 1) 1 (if (< v cap0) v cap0))))))))
+          (if (and (> gt 1) (<= m 12))
+            (let ((ch i64 (if (= (call-leaf w9a_mul_pos_ok gt 4) 0) 0 (udiv np (shl gt 2)))))
+              (if (= m 4)
+                (progn
+                  (set! ch (* (udiv (+ ch 2) 3) 3))
+                  (set! chunk (if (< ch 3) 3 (if (> ch 9) 9 ch))))
+                (set! chunk (if (< ch 2) 2 (if (> ch 8) 8 ch))))))
+          (let ((fuse_cvt i64 (if (and (> gt 1) (or (!= (umulh m k) 0) (u>= (* m k) 65536))) 1 0))
+                (strips64 i64 (+ (udiv (- m 1) 6) 1))
+                (strips32 i64 (+ (udiv (- m 1) 12) 1)))
+            (field-put! Bf16WpbPlan kp out 0 kp)
+            (field-put! Bf16WpbPlan abytes out 0 abytes)
+            (field-put! Bf16WpbPlan bf_kc out 0 bf_kc)
+            (field-put! Bf16WpbPlan np out 0 np)
+            (field-put! Bf16WpbPlan gt out 0 gt)
+            (field-put! Bf16WpbPlan chunk out 0 chunk)
+            (field-put! Bf16WpbPlan fuse_cvt out 0 fuse_cvt)
+            (field-put! Bf16WpbPlan strips64 out 0 strips64)
+            (field-put! Bf16WpbPlan strips32 out 0 strips32)
+            (return 0)))))
+
+    ;; Computes 2-panel-aligned (when np >= 2*nt) or 1-panel [p0, p1) worker range for rt_wpb_gemm_task; 0 ok, -1 invalid.
+    (def bf16ffi_as_wpb_worker_range ((np i64) (tid i64) (nt i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) (sizeof Bf16Range))
+              (< np 0) (<= nt 0) (< tid 0) (>= tid nt))
+        (return -1))
+      (let ((p0 i64 0) (p1 i64 0))
+        (if (and (= (call-leaf w9a_mul_pos_ok 2 nt) 1) (>= np (shl nt 1)))
+          (let* ((nu i64 (+ (udiv (- np 1) 2) 1))
+                 (u0 i64 (call-leaf w9a_split_pt nu tid nt))
+                 (u1 i64 (call-leaf w9a_split_pt nu (+ tid 1) nt))
+                 (s0 i64 (shl u0 1))
+                 (s1 i64 (shl u1 1)))
+            (set! p0 (if (u< s0 np) s0 np))
+            (set! p1 (if (u< s1 np) s1 np)))
+          (progn
+            (set! p0 (call-leaf w9a_split_pt np tid nt))
+            (set! p1 (call-leaf w9a_split_pt np (+ tid 1) nt))))
+        (field-put! Bf16Range r0 out 0 p0)
+        (field-put! Bf16Range r1 out 0 p1)
+        (return 0)))))

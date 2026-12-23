@@ -136,7 +136,7 @@
 ;; Walks blocks in RPO order to collect all single-pass metadata needed by the O(N) fast allocator.
 (def- xa-air-ra-fast-scan-blks (blks ord id-map arena-in cur-pos
                                def-blk cross-m sp-cross-m call-cross-m def-sp-m def-call-m arena-m fixed-m spans
-                               fr-acc sp-acc call-acc clob-acc ae-acc fclob-acc blk-spans)
+                               fr-acc sp-acc call-acc clob-acc ae-acc fclob-acc (blk-spans !map))
   (if (null ord)
     (list def-blk cross-m sp-cross-m call-cross-m arena-m fixed-m spans
           (reverse fr-acc) (reverse sp-acc) (reverse call-acc) (reverse clob-acc) (reverse ae-acc) (reverse fclob-acc) blk-spans)
@@ -156,7 +156,7 @@
                  (nth 2 pr) (nth 3 pr) (nth 4 pr) fixed-m (nth 5 pr)
                  fr-acc sp-acc call-acc clob-acc ae-acc fclob-acc))
            (blk-end (nth 0 ir))
-           (bs1 (put blk-spans bid (cons blk-start blk-end))))
+           ((bs1 !map) (put blk-spans bid (cons blk-start blk-end))))
       (xa-air-ra-fast-scan-blks
         blks (cdr ord) id-map arena-in blk-end
         (nth 1 ir) (nth 2 ir) (nth 3 ir) (nth 4 ir) (nth 5 ir) (nth 6 ir) (nth 7 ir) (nth 8 ir) (nth 9 ir)
@@ -173,7 +173,7 @@
 
 ;; Assigns dedicated spill slots to cross-block/safepoint/call vregs and unique per-block scratch/FP regs to block-local vregs.
 (def- xa-air-ra-fast-assign-safe (vregs i n target cross-m sp-cross-m call-cross-m arena-m fixed-m spans def-blk clob-map
-                                 allow-gc-p loc-map gc-next raw-next raw-sizes iv-acc blk-pools)
+                                 allow-gc-p (loc-map !map) gc-next raw-next (raw-sizes !map) iv-acc (blk-pools !map))
   (if (fx>= i n)
     (list loc-map gc-next raw-next raw-sizes (reverse iv-acc))
     (let* ((vr (vec-ref vregs i))
@@ -716,11 +716,13 @@
         (let* ((loc (get loc-map vid))
                (rk (xa-air-ra-rep-kind (get vrep-m vid)))
                (csave-p (and csp-p (stringp loc)
-                             (or (xa-air-ra-tgt-is-scratch-p target loc) (xa-air-ra-tgt-is-fp-p target loc)))))
+                             (if (eq csp-p 'pa)
+                               (or (equal loc "xmm0") (equal loc "xmm1") (equal loc "xmm2"))
+                               (or (xa-air-ra-tgt-is-scratch-p target loc) (xa-air-ra-tgt-is-fp-p target loc))))))
           (cond
             ((or (null loc) (has defs vid)) es)
-            ((and (or sp-p call-p (and csp-p (not csave-p)))
-                  (not (xa-air-ra-chk-loc-allowed-p rk (or sp-p csp-p) call-p counted-p loc target)))
+            ((and (or sp-p call-p (and (eq csp-p t) (not csave-p)) (and (eq csp-p 'pa) (eq rk 'simd)))
+                  (not (xa-air-ra-chk-loc-allowed-p rk (or sp-p (eq csp-p t) (eq rk 'simd)) call-p counted-p loc target)))
              (cons (cat "live-across violation on vreg "
                      (cat (str vid) (cat " loc=" (cat (format-sexp loc) (cat " at pos " (str ipos))))))
                    es))
@@ -974,18 +976,21 @@
 
 ;; Backward per-instruction liveness over one block from its live-out set, checking every vreg live across each
 ;; non-tail call, safepoint, cold safepoint or clobbering instruction (calls and default safepoints clobber every
-;; caller-saved register; `plan-m` maps cold-safepoint positions to their save entries), precise interference, the
-;; save entries, and recording `ae-pos -> live val locations` at arena exits (using `abn-ctx` for exact suffix
-;; liveness when the block carries abnormal catch edges). Returns `(vec errs live occ ae-m)`.
-(def- xa-air-ra-chk-precise-insts (minsts i blk-start live occ loc-map vrep-m target counted-p all-caller plan-m ccm ae-m
-                                  abn-ctx errs)
+;; caller-saved register; `plan-m` maps cold-safepoint positions to their save entries; `pa-used` maps RA-confirmed
+;; profitable flag-`32768` positions so below-threshold `< 4`-save sites verify against the base helper ABI), precise
+;; interference, the save entries, and recording `ae-pos -> live val locations` at arena exits (using `abn-ctx` for
+;; exact suffix liveness when the block carries abnormal catch edges). Returns `(vec errs live occ ae-m)`.
+(def- xa-air-ra-chk-precise-insts (minsts i blk-start live occ loc-map vrep-m target counted-p all-caller plan-m pa-used
+                                  ccm ae-m abn-ctx errs)
   (if (fx< i 0)
     (vec errs live occ ae-m)
     (let* ((mi (vec-ref minsts i))
            (ipos (fx+ blk-start (fx* 2 (fx+ i 1))))
            (fl (vec-ref mi 4))
            (tcall-p (if (fx= (fxand fl 3) 0) nil (xa-air-v-tailcall-op-p (vec-ref mi 0))))
-           (csp-p (not (fx= (fxand fl 256) 0)))
+           (csp-p (cond ((fx= (fxand fl 256) 0) nil)
+                        ((and (not (fx= (fxand fl 32768) 0)) (mapp pa-used) (has pa-used ipos)) 'pa)
+                        (t t)))
            (sp-p (and (not tcall-p) (not csp-p) (not (fx= (fxand fl 1) 0))))
            (call-p (and (not tcall-p) (not csp-p) (not (fx= (fxand fl 2) 0))))
            (clobs0 (vec-ref mi 3))
@@ -1016,12 +1021,12 @@
            (og (xa-air-ra-chk-occ-gen (xa-air-ra-liv-opnds-vids uses nil) live2 (xa-air-ra-chk-occ-kill defs occ loc-map)
                  loc-map ccm ipos errs3)))
       (xa-air-ra-chk-precise-insts minsts (fx- i 1) blk-start live2 (car og)
-        loc-map vrep-m target counted-p all-caller plan-m ccm ae-m1 abn-ctx (cdr og)))))
+        loc-map vrep-m target counted-p all-caller plan-m pa-used ccm ae-m1 abn-ctx (cdr og)))))
 
 ;; Independent hole-aware crossing and interference check over every block (live-in/live-out sets from the shared
 ;; liveness solver and `cstk-in` for exact post-arena-exit suffix liveness); returns `(errs . ae-m)`.
-(def- xa-air-ra-chk-precise-blks (ord blks blk-spans live-in live-out cstk-in loc-map vrep-m target counted-p plan-m ccm
-                                 ae-m errs)
+(def- xa-air-ra-chk-precise-blks (ord blks blk-spans live-in live-out cstk-in loc-map vrep-m target counted-p plan-m
+                                 pa-used ccm ae-m errs)
   (if (null ord)
     (cons errs ae-m)
     (let* ((bid (car ord))
@@ -1031,16 +1036,17 @@
            (lo (if (fx< bid (vec-len live-out)) (vec-ref live-out bid) nil)))
       (if (null bs)
         (xa-air-ra-chk-precise-blks (cdr ord) blks blk-spans live-in live-out cstk-in loc-map vrep-m target counted-p
-          plan-m ccm ae-m errs)
+          plan-m pa-used ccm ae-m errs)
         (let* ((live0 (xa-air-ra-wl-set-loop lo (map)))
                (og (xa-air-ra-chk-occ-gen lo live0 (map) loc-map ccm (cdr bs) errs))
                (abn-ctx (if (xa-air-ra-mblk-has-norm-succs-p blk) (list blks bid live-in cstk-in) nil))
                (r (xa-air-ra-chk-precise-insts minsts (fx- (vec-len minsts) 1) (car bs) live0 (car og)
-                    loc-map vrep-m target counted-p (xa-air-ra-tgt-all-caller target) plan-m ccm ae-m abn-ctx (cdr og)))
+                    loc-map vrep-m target counted-p (xa-air-ra-tgt-all-caller target) plan-m pa-used ccm ae-m abn-ctx
+                    (cdr og)))
                (errs1 (xa-air-ra-chk-param-interf (vec-ref blk 3) (vec-ref r 1) (vec-ref r 2) loc-map ccm (map)
                         (car bs) (vec-ref r 0))))
           (xa-air-ra-chk-precise-blks (cdr ord) blks blk-spans live-in live-out cstk-in loc-map vrep-m target counted-p
-            plan-m ccm (vec-ref r 3) errs1))))))
+            plan-m pa-used ccm (vec-ref r 3) errs1))))))
 
 ;; Map each cold-safepoint instruction position in block `minsts` to `t` if GC-capable (bit 1 set) or `nil` if nogc.
 (def- xa-air-ra-chk-csp-insts (minsts i n blk-start m)
@@ -1233,6 +1239,7 @@
                    loc-map mv-map errs13))
          (errs15 (xa-air-ra-chk-parcopies (xa-air-ra-res-parcopies res) errs14))
          (plan (xa-air-ra-res-save-plan res))
+         (pa-used (xa-air-ra-res-pa-used res))
          (owned-m (xa-air-ra-chk-owned-slots vregs 0 nv loc-map (map)))
          (gc-floor (xa-air-ra-chk-gc-floor vregs 0 nv loc-map k-roots))
          (acfg-id-map (nth 0 pr))
@@ -1240,7 +1247,7 @@
          (acfg-cstk-in (nth 3 pr))
          (prec (xa-air-ra-chk-precise-blks order (vec-ref mfn 3) (xa-air-ra-ivinfo-blk-spans ivinfo)
                  (nth 0 liv) (nth 1 liv) acfg-cstk-in loc-map (xa-air-ra-build-vrep-map vregs 0 nv (map)) target
-                 counted-p (xa-be-leaf-ut-al-map plan (map)) (xa-air-ra-chk-cc-roots mfn order) (map) errs15))
+                 counted-p (xa-be-leaf-ut-al-map plan (map)) pa-used (xa-air-ra-chk-cc-roots mfn order) (map) errs15))
          (errs16a (xa-air-ra-chk-arena-exits
                     (xa-air-ra-ivinfo-arena-exits ivinfo)
                     (xa-air-ra-res-scrub-plan res)
@@ -2976,3 +2983,11 @@
   (if (null cps) (cons m ds)
     (let* ((p (car cps)) (d (car p)))
       (xa-air-ra-ccp-to-map (cdr cps) (if (has m d) m (put m d (cdr p))) (cons d ds)))))
+
+;; Fast <=8-element list membership scan for dense edge-copy dedup: 1 found, 0 absent with len < 8, -1 len >= 8.
+(def xa-air-ra-ec-chk ((x i64) xs (k i64)) -> i64
+  (cond ((null xs) 0) ((fx= (car xs) x) 1) ((fx>= k 7) -1) (t (xa-air-ra-ec-chk x (cdr xs) (fx+ k 1)))))
+
+;; Backfills existing partner list `xs` of vreg `d` into `!map` `seen` under packed `(d << 16) | partner` keys.
+(def xa-air-ra-ec-bf ((d i64) xs (seen !map)) -> !map
+  (if (null xs) seen (xa-air-ra-ec-bf d (cdr xs) (put seen (fxor (fxshl d 16) (car xs)) t))))

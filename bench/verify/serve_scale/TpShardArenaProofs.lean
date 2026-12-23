@@ -270,21 +270,7 @@ theorem pickBest_comm (a b : Cand) : pickBest a b = pickBest b a := by
 
 theorem pickBest_assoc (a b c : Cand) :
     pickBest (pickBest a b) c = pickBest a (pickBest b c) := by
-  cases a with | mk av ai =>
-  cases b with | mk bv bi =>
-  cases c with | mk cv ci =>
-  unfold pickBest candGe
-  by_cases hab : av > bv ∨ (av = bv ∧ ai ≤ bi)
-  · by_cases hbc : bv > cv ∨ (bv = cv ∧ bi ≤ ci)
-    · have hac : av > cv ∨ (av = cv ∧ ai ≤ ci) := by omega
-      simp [hab, hbc, hac]
-    · by_cases hac : av > cv ∨ (av = cv ∧ ai ≤ ci)
-      · simp [hab, hbc, hac]
-      · simp [hab, hbc, hac]
-  · by_cases hbc : bv > cv ∨ (bv = cv ∧ bi ≤ ci)
-    · simp [hab, hbc]
-    · have hac : ¬ (av > cv ∨ (av = cv ∧ ai ≤ ci)) := by omega
-      simp [hab, hbc, hac]
+  grind [candGe, pickBest]
 
 /-- Fold `pickBest` over a non-empty list of candidates. -/
 def bestOfList (init : Cand) : List Cand → Cand
@@ -353,8 +339,7 @@ theorem alignUp256_ge (x : Nat) : x ≤ alignUp256 x := by
   omega
 
 theorem alignUp256_aligned (x : Nat) : alignUp256 x % ALIGN = 0 := by
-  unfold alignUp256 ALIGN
-  exact Nat.mul_mod_left _ 256
+  simp [ALIGN, alignUp256]
 
 theorem alignUp256_u64_safe (x : Nat) (hx : x + ALIGN - 1 < U64_LIMIT) :
     alignUp256 x < U64_LIMIT := by

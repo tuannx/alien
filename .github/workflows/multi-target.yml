@@ -2,24 +2,38 @@
 #
 # Ready-to-copy GitHub Actions workflow. It lives under tools/ci/ because the repository automation token
 # lacks the `workflow` scope; to enable it, copy this file to .github/workflows/multi-target.yml and push it
-# with a token (or a maintainer account) that has the `workflow` scope.
+# with a token (or a maintainer account) that has the `workflow` scope:
+#   cp tools/ci/multi-target.yml .github/workflows/multi-target.yml
 #
-# Jobs:
-#   linux-x64      cold `make bootstrap` (Stage-0 C VM -> Stage-2 == Stage-3), core gates, every executable
-#                  tests/multi_target/*_test.aln suite (Apple Phase 2B, Android NDK, macOS host, and the Wasm /
-#                  Win64 / FFI suites as they land), then cross-builds the AArch64 Linux and Apple artifacts
-#                  (including the Mach-O Stage-1 compiler object stage1_macos.o). Kept fast: no ACR suite here.
-#   linux-acr      independent ubuntu-24.04 job: its own cold `make bootstrap`, then the 431-test x86-64 ACR suite
-#                  (`make test-acr`) and the AArch64 ACR subset under qemu-aarch64 (`make test-acr-a64`). It starts
-#                  with linux-x64 and gates nothing, so an ACR failure never blocks the cross-target jobs.
-#   linux-aarch64  native ubuntu-24.04-arm: runs the cross-built static ELFs (stock + ACR) and links the
-#                  --lib object into C99 and C++ hosts with the native gcc/g++.
-#   macos-arm64    macos-15: real SDK layout and live Darwin PAL/kqueue and iOS simulator link checks;
-#                  native bootstrap, Mach-O fixed point and verified cached rebuild; SwiftPM XCFramework tests;
-#                  native NEON/SDOT parity and offline Metal shader compilation; `make test-mt` with the real SDK.
-# The linux-aarch64 job consumes artifacts built by linux-x64. The macOS job links the Stage-1 compiler object that
-# linux-x64 cross-builds (the stage0_vm cold path also works on macOS but is slower). linux-aarch64, macos-arm64
-# and linux-acr therefore all run in parallel once linux-x64's (fast) bootstrap, gates and cross-builds pass.
+# Architecture (parallel fan-out with docs/SVG-only fast path; 100% of tests, Stage-0 cold bootstrap,
+# exact Stage-2 == Stage-3 fixed-point, and independent warm == cold SHA-256 provenance checks preserved):
+#   changes                   detects docs/SVG-only commits via `git diff --no-renames --name-only -z`
+#                             with strict allowlist (`workflow_dispatch` always runs full CI).
+#   docs-fast                 fast gate on docs/SVG-only commits (`sync-doc-links`, `update-bench-docs`,
+#                             GIF check, and post-push `check_pre_push` audit on pushes to `main`) using
+#                             exact-hash cold-bootstrapped tools; bootstraps on cache miss.
+#   bootstrap-and-crossbuild  warm-seeded Stage-1 -> Stage-2 -> Stage-3 exact fixed point (falls back to cold
+#                             `stage0_vm` on miss/failure), parallel `make -j$(nproc) tools`, `templates-check`,
+#                             cross-builds AArch64 Linux & Apple artifacts (including `stage1_macos.o` and native
+#                             ARM64 ACR ELFs), uploads `linux-x64-build.tar.zst` and `multi-target-artifacts`.
+#   cold-bootstrap-x64        runs in parallel from t=0: full README from-scratch C `stage0_vm --bootstrap`
+#                             (Stage-0 -> Stage-1 == Stage-2 == Stage-3) + clean `alien`/`alien-run` build,
+#                             publishes the exact-hash docs-fast cache, and uploads `cold-toolchain.sha256`.
+#   core-and-mt               downloads `linux-x64-build`: Core gates (Phase 0, air-m2, examples, test-hygiene,
+#                             `check_pre_push --self-test`, plus post-push `check_pre_push` audit on pushes to
+#                             `main`), every executable `tests/multi_target/*_test.aln` in parallel via
+#                             `tools/scripts/run-mt-ci.aln --jobs $(nproc) --no-skip`, and NEON/SDOT.
+#                             (Trusted-toolchain PR enforcement lives in `tools/ci/pre-push-gate.yml`.)
+#   linux-acr                 6 parallel matrix shards (`--shard 0/6 .. 5/6`) of the x86-64 ACR suite + compile perf.
+#   linux-acr-a64             3 parallel matrix shards (`--shard 0/3 .. 2/3`) of the AArch64 ACR QEMU suite.
+#   linux-aarch64             native `ubuntu-24.04-arm`: static ELFs (stock + ACR), C99/C++ `--lib` link, and native
+#                             ARM64 execution of core ACR static ELFs (t01, t02, t07, t_r16, t72).
+#   macos-arm64               `macos-15`: starts immediately after `bootstrap-and-crossbuild`; SDK layout asserts,
+#                             Darwin PAL/kqueue & iOS-simulator link, full native Darwin gate, Vulkan adapter,
+#                             cache hit, SwiftPM XCFramework, NEON/SDOT + Metal MSL, and `make test-mt`.
+#   ci-summary                single rollup gate confirming all required jobs passed AND independently extracting
+#                             `build/{alien-compiler,alien,alien-run}` from `linux-x64-build.tar.zst` to assert
+#                             bit-for-bit SHA-256 identity against `cold-bootstrap-x64`.
 
 name: Multi-Target CI
 
@@ -38,90 +52,245 @@ permissions:
   contents: read
 
 jobs:
-  linux-x64:
-    name: Linux x86-64 (bootstrap, full suite, cross-target artifacts)
+  changes:
+    name: Detect changed paths
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+      docs_only: ${{ steps.filter.outputs.docs_only }}
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
 
-      - name: Install optional host tools (clang/LLVM/lld, qemu-aarch64, node)
+      - name: Classify changed files
+        id: filter
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            echo "workflow_dispatch: running full Multi-Target CI"
+            exit 0
+          fi
+
+          BASE=""
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE="${{ github.event.pull_request.base.sha }}"
+          elif [ "${{ github.event_name }}" = "push" ]; then
+            BEFORE="${{ github.event.before }}"
+            if [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ]; then
+              BASE="$BEFORE"
+            fi
+          fi
+
+          DIFF_FILE=$(mktemp)
+          trap 'rm -f -- "$DIFF_FILE"' EXIT
+          DIFF_OK=0
+          if [ -n "$BASE" ]; then
+            if git cat-file -e "${BASE}^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$BASE" 2>/dev/null; then
+              if git diff --no-renames --name-only -z "$BASE" HEAD > "$DIFF_FILE"; then
+                DIFF_OK=1
+              fi
+            fi
+          fi
+
+          # Fail closed to full CI whenever the diff cannot be computed cleanly or is empty.
+          if [ "$DIFF_OK" -ne 1 ] || [ ! -s "$DIFF_FILE" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            echo "Diff unavailable or empty: running full Multi-Target CI"
+            exit 0
+          fi
+
+          DOCS_ONLY=true
+          COUNT=0
+          while IFS= read -r -d '' f; do
+            [ -z "$f" ] && continue
+            COUNT=$((COUNT + 1))
+            # Strict documentation-only allowlist: excludes docs/rendered/*, tests/**, bench/**, lib/**,
+            # examples/**, and any non-doc/image extension under docs/.
+            case "$f" in
+              docs/rendered/*)
+                DOCS_ONLY=false
+                echo "Rendered source view changed (requires full CI): $f"
+                break
+                ;;
+              README.md|CHANGELOG.md|CONTRIBUTING.md|LICENSE|LICENSE-MIT|LICENSE-APACHE|\
+              docs/*.md|docs/*.svg|docs/*.png|docs/*.gif|docs/*.jpg|docs/*.jpeg|docs/*.webp)
+                ;;
+              *)
+                DOCS_ONLY=false
+                echo "Code/build/fixture path changed: $f"
+                break
+                ;;
+            esac
+          done < "$DIFF_FILE"
+
+          if [ "$COUNT" -gt 0 ] && [ "$DOCS_ONLY" = "true" ]; then
+            echo "code=false" >> "$GITHUB_OUTPUT"
+            echo "docs_only=true" >> "$GITHUB_OUTPUT"
+            echo "Docs/media-only commit detected ($COUNT files): routing to fast docs gate"
+          else
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  docs-fast:
+    name: Docs & SVG fast gate (<1 min cached)
+    runs-on: ubuntu-24.04
+    needs: [changes]
+    if: needs.changes.outputs.docs_only == 'true'
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Restore exact-hash cold-bootstrapped Linux x86-64 docs toolchain (read-only)
+        id: docs-tools
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v6.1.0
+        with:
+          path: .ci-docs-tools
+          key: alien-cold-docs-tools-v2-linux-x64-${{ hashFiles('src/**/*.aln', 'Makefile', 'tools/bootstrap/stage0_vm.c', 'tools/**/*.aln', 'lib/**/*.aln') }}
+
+      - name: Verify doc links, benchmark SVGs & GIF metadata (never fails open)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.docs-tools.outputs.cache-hit }}" = "true" ] \
+             && [ -x .ci-docs-tools/alien-compiler ] && [ -x .ci-docs-tools/alien ] && [ -x .ci-docs-tools/alien-run ]; then
+            mkdir -p build
+            cp -p .ci-docs-tools/alien-compiler .ci-docs-tools/alien .ci-docs-tools/alien-run build/
+            chmod +x build/alien-compiler build/alien build/alien-run
+          else
+            echo "[INFO] docs-fast: exact cold-toolchain cache miss; bootstrapping fresh tools from HEAD"
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq build-essential
+            make -j"$(nproc)" bootstrap
+          fi
+          export PATH="$PWD/build:$PATH"
+          build/alien-run --lib-dir lib tools/scripts/sync-doc-links.aln --check
+          build/alien-run --lib-dir lib tools/scripts/update-bench-docs.aln --check
+          build/alien-run --lib-dir lib bench/touch/render_iteration_gif.aln --check
+          build/alien-run --lib-dir lib tools/scripts/check_pre_push.aln --self-test
+
+      - name: Pure-Alien pre-push policy audit (docs-only push to main)
+        if: github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000'
+        shell: bash
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          # Post-push audit on main (trusted-toolchain PR enforcement lives in tools/ci/pre-push-gate.yml).
+          if ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin "$BEFORE_SHA"
+          fi
+          # Fail closed if any .aln file entered docs-fast (docs-fast cache omits build/alien-fmt).
+          aln_changed=$(git diff --no-renames --name-only "$BEFORE_SHA" "$HEAD_SHA" -- '*.aln')
+          test -z "$aln_changed"
+          TRUSTED_DIR=$(mktemp -d)
+          trap 'rm -rf -- "$TRUSTED_DIR"' EXIT
+          git cat-file -e "${BEFORE_SHA}:tools/scripts/check_pre_push.aln"
+          git archive "$BEFORE_SHA" -- lib tools/scripts | tar -x -C "$TRUSTED_DIR"
+          export PATH="$PWD/build:$PATH"
+          # ALIEN_ALLOW_README=1: docs-owner README updates legitimately land on main and are checked
+          # by update-bench-docs.aln --check and check_pre_push's exact 2-column README-ICON-TABLE check.
+          ALIEN_ALLOW_README=1 build/alien-run --lib-dir "$TRUSTED_DIR/lib" \
+            "$TRUSTED_DIR/tools/scripts/check_pre_push.aln" \
+            --base "$BEFORE_SHA" --head "$HEAD_SHA" --trusted-ref "$BEFORE_SHA" --require-ff
+
+  bootstrap-and-crossbuild:
+    name: Linux x86-64 bootstrap (Stage-2 == Stage-3), tools & cross-target artifacts
+    runs-on: ubuntu-24.04
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install build tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential bubblewrap clang lld llvm qemu-user strace
-          ./tools/scripts/setup-deps.sh --check || true
-          # The Apple / Android / Wasm32 suites resolve these through PATH (llvm-nm, wasm-ld/ld.lld, versioned -18..-22, /usr/bin, /opt/llvm/bin).
-          command -v qemu-aarch64 && command -v clang && command -v node && node -v
-          command -v llvm-nm || command -v llvm-nm-18
-          command -v wasm-ld || command -v ld.lld
-          ndk=''
-          usable_ndk() {
-            [ -d "$1" ] && [ -x "$1/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ]
-          }
-          for candidate in "${ANDROID_NDK_HOME:-}" "${ANDROID_NDK_LATEST_HOME:-}" "${ANDROID_NDK_ROOT:-}"; do
-            if usable_ndk "$candidate"; then
-              ndk=$candidate
-              break
+          sudo apt-get install -y -qq build-essential clang llvm zstd
+
+      - name: Restore compiler seed cache
+        id: seed
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v6.1.0
+        with:
+          path: .ci-seed-cache
+          key: alien-seed-linux-x64-${{ hashFiles('src/xa_*.aln', 'Makefile') }}
+          restore-keys: |
+            alien-seed-linux-x64-
+
+      - name: Fresh Stage-1 -> Stage-2 == Stage-3 fixed point, templates check & parallel tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          NPROC=$(nproc)
+          mkdir -p build
+          make assemble
+
+          WARM_OK=0
+          if [ -x .ci-seed-cache/alien-compiler ]; then
+            WDIR=$(mktemp -d build/.warm.XXXXXX)
+            echo "[warm-bootstrap] Seeding Stage-1 from cached alien-compiler, then proving explicit Stage-2 == Stage-3 on HEAD"
+            if .ci-seed-cache/alien-compiler --call xa-compile-air-m4b-elf-packed \
+                 --aln-file-arg build/xa_compiler_all.aln --out-elf "$WDIR/s1" \
+               && chmod +x "$WDIR/s1" \
+               && "$WDIR/s1" --call xa-compile-air-m4b-elf-packed \
+                 --aln-file-arg build/xa_compiler_all.aln --out-elf "$WDIR/s2" \
+               && chmod +x "$WDIR/s2" \
+               && "$WDIR/s2" --call xa-compile-air-m4b-elf-packed \
+                 --aln-file-arg build/xa_compiler_all.aln --out-elf "$WDIR/s3" \
+               && chmod +x "$WDIR/s3" \
+               && cmp -s "$WDIR/s2" "$WDIR/s3"; then
+              mv -f "$WDIR/s3" build/alien-compiler
+              echo "[PASS] Exact warm fixed point: Stage-2 == Stage-3 ($(wc -c < build/alien-compiler) B, sha256=$(sha256sum build/alien-compiler | awk '{print $1}'))"
+              WARM_OK=1
+            else
+              echo "[warn] Warm seed failed or did not converge at Stage-2 == Stage-3; falling back to cold Stage-0 bootstrap"
             fi
-          done
-          if [ -z "$ndk" ]; then
-            ndk=$(for candidate in /usr/local/lib/android/sdk/ndk/*; do
-              if usable_ndk "$candidate"; then printf '%s\n' "$candidate"; fi
-            done | sort -V | tail -n 1)
-          fi
-          if [ -n "$ndk" ]; then
-            printf 'ANDROID_NDK_HOME=%s\n' "$ndk" >> "$GITHUB_ENV"
-            printf 'Android NDK: %s\n' "$ndk"
-          else
-            echo 'Android NDK: not found on the runner image'
+            rm -rf -- "$WDIR"
           fi
 
-      - name: Cold bootstrap (README path) and Stage-2 == Stage-3 fixed point
-        run: |
-          make bootstrap
-          make assemble
-          compiler_stamp=$(stat -c '%i:%y' build/alien-compiler)
-          make compiler NO_CACHE=1
-          test "$(stat -c '%i:%y' build/alien-compiler)" = "$compiler_stamp"
+          if [ "$WARM_OK" -eq 0 ]; then
+            make -j"$NPROC" bootstrap
+          else
+            # Verify Makefile recognizes build/alien-compiler as up to date and build all tools in parallel.
+            compiler_stamp=$(stat -c '%i:%y' build/alien-compiler)
+            make compiler NO_CACHE=1
+            test "$(stat -c '%i:%y' build/alien-compiler)" = "$compiler_stamp"
+            make -j"$NPROC" NO_CACHE=1 COMPILER=build/alien-compiler tools build/alien-compiler-selftest
+          fi
+
+          if [ ! -x build/alien-compiler-selftest ]; then
+            make -j"$NPROC" NO_CACHE=1 COMPILER=build/alien-compiler build/alien-compiler-selftest
+          fi
           make templates-check
 
-      - name: Core gates
-        run: |
-          build/alien-test --only 0 --dir src
-          make air-m2-selftest
-          make examples
-
-      - name: Multi-target suites (every executable tests/multi_target/*_test.aln)
-        run: |
-          export PATH="$PWD/build:$PATH"
-          # Every tool these suites need is installed above, so a [SKIP] in the Apple / Android suites is a
-          # CI failure (ALIEN_NO_SKIP=1 makes them exit non-zero when SKIP > 0).
-          export ALIEN_NO_SKIP=1
-          rc=0
-          for t in tests/multi_target/*_test.aln; do
-            if head -n 1 "$t" | grep -q 'alien-run'; then
-              echo "::group::$t"
-              build/alien-run --lib-dir lib "$t" || rc=1
-              echo "::endgroup::"
-            fi
-          done
-          exit $rc
-
-      - name: NEON/SDOT Linux cross-compile and parity harness
-        run: |
-          set -o pipefail
-          sudo apt-get install -y -qq gcc-aarch64-linux-gnu libc6-dev-arm64-cross
-          command -v timeout && command -v aarch64-linux-gnu-gcc && command -v qemu-aarch64
-          build/alien-run --lib-dir lib tests/ml/m13_aarch64_neon_metal_test.aln | tee m13-linux.txt
-          grep -F '[PASS] qemu-aarch64 live execution' m13-linux.txt
-          grep -Fx M13_AARCH64_NEON_METAL_PASSED m13-linux.txt
+          # Populate warm seed cache (compiler only; docs-fast cache is published strictly from cold-bootstrap-x64).
+          mkdir -p .ci-seed-cache
+          cp -f build/alien-compiler .ci-seed-cache/alien-compiler
+          chmod +x .ci-seed-cache/alien-compiler
 
       - name: Cross-build AArch64 Linux and Apple artifacts
+        shell: bash
         run: |
-          set -eu
+          set -euo pipefail
           A=ci-artifacts
           mkdir -p "$A"
+
           cat > "$A/stock.aln" <<'EOF'
           (def work ((x i64)) -> i64 (+ (* x x) 1))
           (def xa-cli-main () (!io !fs !exec !actors)
@@ -152,59 +321,351 @@ jobs:
           (def entry ((n i64)) -> i64 (fib n 0 1))
           (export-c "alien_fib" entry ((n i64)) -> i64)
           EOF
-          # AArch64 Linux: static ELFs (stock + ACR) and a --lib object with its C header.
+
+          # Launch heavy stage1_macos.o cross-compile in parallel with the lightweight Linux/Apple objects.
+          printf '%s\n' build/xa_compiler_all.aln tools/cli/xa_compiler_main.aln > "$A/compiler.manifest"
+          build/alien-compiler --call xa-compile-air-obj-cli -- --target aarch64-apple-darwin --minos 14.0 -O2 \
+            --aln-manifest "$A/compiler.manifest" --out-obj "$A/stage1_macos.o" > /dev/null &
+          MAC_PID=$!
+
+          # AArch64 Linux: static ELFs (stock + ACR), --lib object + header, and native ARM64 ACR verification ELFs.
           build/alien --target aarch64-linux --file "$A/stock.aln" --out-elf "$A/a64_stock"
           build/alien --target aarch64-linux --acr --file "$A/acr.aln" --out-elf "$A/a64_acr"
           build/alien --target aarch64-linux --lib --file "$A/lib.aln" --out-obj "$A/a64_lib.o" --emit-header "$A/lib.h"
+          build/alien --acr --target aarch64-linux --lib-dir lib --out-elf "$A/a64_acr_t01" --file tests/acr/t01_basic_ping_pong.aln
+          build/alien --acr -O2 --target aarch64-linux --lib-dir lib --out-elf "$A/a64_acr_t02" --file tests/acr/t02_cpu_hog_fairness.aln
+          build/alien --acr --target aarch64-linux --lib-dir lib --out-elf "$A/a64_acr_t07" --file tests/acr/t07_multicore_mn_scale.aln
+          build/alien --acr -O2 --target aarch64-linux --lib-dir lib --out-elf "$A/a64_acr_t_r16" --file tests/acr/t_r16_acr_madvise_inward.aln
+          build/alien --acr -O2 --target aarch64-linux --lib-dir lib --out-elf "$A/a64_acr_t72" --file tests/acr/t72_acr_chaselev_steal_stress.aln
+
           # Apple: Darwin PAL executable object, Darwin kqueue ACR object, iOS-simulator library object.
           build/alien --target aarch64-apple-darwin --file "$A/stock.aln" --out-obj "$A/darwin_stock.o"
           build/alien --target aarch64-apple-darwin --acr --file "$A/acr.aln" --out-obj "$A/darwin_acr.o"
           build/alien --target aarch64-apple-ios-sim --lib --file "$A/lib.aln" --out-obj "$A/iossim_lib.o"
-          # Native macOS host bootstrap: the Mach-O Stage-1 compiler object with the --call dispatcher.
-          printf '%s\n' src/xa_compiler_all.aln tools/cli/xa_compiler_main.aln > "$A/compiler.manifest"
-          build/alien-compiler --call xa-compile-air-obj-cli -- --target aarch64-apple-darwin --minos 14.0 -O2 \
-            --aln-manifest "$A/compiler.manifest" --out-obj "$A/stage1_macos.o" > /dev/null
+
+          wait "$MAC_PID"
+
+      - name: Pack Linux x86-64 build toolchain archive
+        run: |
+          set -eu
+          tar --zstd -cf linux-x64-build.tar.zst build/
+          ls -lh linux-x64-build.tar.zst
+
+      - name: Upload Linux x86-64 toolchain archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-x64-build
+          path: linux-x64-build.tar.zst
+          retention-days: 1
 
       - name: Upload cross-target artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: multi-target-artifacts
           path: ci-artifacts/
+          retention-days: 1
 
-  linux-acr:
-    name: Linux x86-64 ACR suite (x86-64 + AArch64 subset under qemu-aarch64)
+  cold-bootstrap-x64:
+    name: Linux x86-64 true cold Stage-0 bootstrap (C VM -> Stage-1 == Stage-2 == Stage-3)
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
+    timeout-minutes: 45
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Install optional host tools (same set as linux-x64)
+      - name: Install C compiler
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential clang llvm qemu-user strace
+          sudo apt-get install -y -qq build-essential
+
+      - name: Check whether exact-hash cold docs-toolchain cache entry already exists (lookup-only)
+        id: cold-docs-lookup
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v6.1.0
+        with:
+          path: .ci-docs-tools
+          key: alien-cold-docs-tools-v2-linux-x64-${{ hashFiles('src/**/*.aln', 'Makefile', 'tools/bootstrap/stage0_vm.c', 'tools/**/*.aln', 'lib/**/*.aln') }}
+          lookup-only: true
+
+      - name: Cold Stage-0 C VM bootstrap, Stage-1 == Stage-2 == Stage-3 & clean core tools digest
+        run: |
+          set -eu
+          mkdir -p build cold-sha .ci-docs-tools
+          make assemble
+          s0d=$(mktemp -d build/.stage0.XXXXXX)
+          trap 'rm -rf -- "$s0d"' EXIT
+          cc -O2 -std=c11 -Wall -Wextra -o "$s0d/stage0_vm" tools/bootstrap/stage0_vm.c -lm
+          "$s0d/stage0_vm" --bootstrap build/xa_compiler_all.aln build/alien-compiler
+          make -j"$(nproc)" NO_CACHE=1 COMPILER=build/alien-compiler build/alien build/alien-run
+          sha256sum build/alien-compiler build/alien build/alien-run | tee cold-sha/cold-toolchain.sha256
+          cp -f build/alien-compiler build/alien build/alien-run .ci-docs-tools/
+          chmod +x .ci-docs-tools/alien-compiler .ci-docs-tools/alien .ci-docs-tools/alien-run
+
+      - name: Publish exact-hash cold-bootstrapped docs toolchain (save-only after cold build succeeds)
+        if: steps.cold-docs-lookup.outputs.cache-hit != 'true'
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v6.1.0
+        with:
+          path: .ci-docs-tools
+          key: ${{ steps.cold-docs-lookup.outputs.cache-primary-key }}
+
+      - name: Upload cold bootstrap toolchain SHA-256 for independent provenance cross-check
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cold-bootstrap-sha256
+          path: cold-sha/cold-toolchain.sha256
+          retention-days: 1
+
+  core-and-mt:
+    name: Linux x86-64 core gates, parallel multi-target suites & NEON/SDOT
+    runs-on: ubuntu-24.04
+    needs: [bootstrap-and-crossbuild]
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install host tools (clang/LLVM/lld, qemu-aarch64, node, arm64 cross-gcc)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential bubblewrap clang lld llvm qemu-user strace zstd \
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          ./tools/scripts/setup-deps.sh --check || true
+          command -v qemu-aarch64 && command -v clang && command -v node && node -v
+          command -v llvm-nm || command -v llvm-nm-18
+          command -v wasm-ld || command -v ld.lld
+          command -v timeout && command -v aarch64-linux-gnu-gcc
+          ndk=''
+          usable_ndk() {
+            [ -d "$1" ] && [ -x "$1/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ]
+          }
+          for candidate in "${ANDROID_NDK_HOME:-}" "${ANDROID_NDK_LATEST_HOME:-}" "${ANDROID_NDK_ROOT:-}"; do
+            if usable_ndk "$candidate"; then
+              ndk=$candidate
+              break
+            fi
+          done
+          if [ -z "$ndk" ]; then
+            ndk=$(for candidate in /usr/local/lib/android/sdk/ndk/*; do
+              if usable_ndk "$candidate"; then printf '%s\n' "$candidate"; fi
+            done | sort -V | tail -n 1)
+          fi
+          if [ -n "$ndk" ]; then
+            printf 'ANDROID_NDK_HOME=%s\n' "$ndk" >> "$GITHUB_ENV"
+            printf 'Android NDK: %s\n' "$ndk"
+          else
+            echo 'Android NDK: not found on the runner image'
+          fi
+
+      - name: Download Linux x86-64 toolchain
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-x64-build
+
+      - name: Unpack & validate build directory with strict prerequisite mtime ordering
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          tar --zstd -m -xf linux-x64-build.tar.zst
+          rm -f linux-x64-build.tar.zst
+          for req in build/alien-compiler build/alien-compiler-selftest build/alien \
+                     build/alien-run build/alien-test build/alien-air-eval \
+                     build/alien-ir-verify build/alien-eval build/alien-link \
+                     build/alien-runner build/alien-fmt build/alien-lean; do
+            test -x "$req" || { echo "Missing required executable in artifact: $req" >&2; exit 1; }
+          done
+          gen_srcs=(build/xa_*_all.aln)
+          test "${#gen_srcs[@]}" -gt 0 && test -f build/xa_compiler_all.aln || { echo "Missing build/xa_compiler_all.aln / build/xa_*_all.aln in artifact" >&2; exit 1; }
+          touch -c "${gen_srcs[@]}"
+          sleep 1
+          touch -c build/alien-compiler build/alien-compiler-selftest
+          sleep 1
+          for tool in build/alien build/alien-*; do
+            case "$tool" in
+              build/alien-compiler|build/alien-compiler-selftest) ;;
+              *) touch -c "$tool" ;;
+            esac
+          done
+
+      - name: Core gates
+        run: |
+          build/alien-test --only 0 --dir src
+          make air-m2-selftest
+          make examples
+          make check-test-hygiene
+          make check-lean-extraction
+          PATH="$PWD/build:$PATH" build/alien-run --lib-dir lib tools/scripts/check_pre_push.aln --self-test
+
+      - name: Pure-Alien pre-push policy audit (push to main)
+        if: github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000'
+        shell: bash
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          # Post-push audit on main using HEAD's verified build/{alien-run,alien-fmt} against BEFORE_SHA's
+          # archived policy scripts (trusted-toolchain PR enforcement lives in tools/ci/pre-push-gate.yml,
+          # and pre-push local enforcement lives in .githooks/pre-push).
+          if ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin "$BEFORE_SHA"
+          fi
+          TRUSTED_DIR=$(mktemp -d)
+          trap 'rm -rf -- "$TRUSTED_DIR"' EXIT
+          git cat-file -e "${BEFORE_SHA}:tools/scripts/check_pre_push.aln"
+          git archive "$BEFORE_SHA" -- lib tools/scripts | tar -x -C "$TRUSTED_DIR"
+          export PATH="$PWD/build:$PATH"
+          # ALIEN_ALLOW_README=1: docs-owner README updates legitimately land on main and are checked
+          # by update-bench-docs.aln --check and check_pre_push's exact 2-column README-ICON-TABLE check.
+          ALIEN_ALLOW_README=1 build/alien-run --lib-dir "$TRUSTED_DIR/lib" \
+            "$TRUSTED_DIR/tools/scripts/check_pre_push.aln" \
+            --base "$BEFORE_SHA" --head "$HEAD_SHA" --trusted-ref "$BEFORE_SHA" --require-ff
+
+      - name: Multi-target suites (all executable tests/multi_target/*_test.aln in parallel)
+        run: |
+          export PATH="$PWD/build:$PATH"
+          build/alien-run --lib-dir lib tools/scripts/run-mt-ci.aln -- --jobs "$(nproc)" --no-skip
+
+      - name: NEON/SDOT Linux cross-compile and parity harness
+        run: |
+          set -o pipefail
+          build/alien-run --lib-dir lib tests/ml/m13_aarch64_neon_metal_test.aln | tee m13-linux.txt
+          grep -F '[PASS] qemu-aarch64 live execution' m13-linux.txt
+          grep -Fx M13_AARCH64_NEON_METAL_PASSED m13-linux.txt
+
+  linux-acr:
+    name: Linux x86-64 ACR suite (shard ${{ matrix.shard }}/6)
+    runs-on: ubuntu-24.04
+    needs: [bootstrap-and-crossbuild]
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install host tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential clang llvm qemu-user strace zstd
           command -v qemu-aarch64
 
-      - name: Cold bootstrap
-        id: boot
-        run: make bootstrap
+      - name: Download Linux x86-64 toolchain
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-x64-build
 
-      - name: ACR suite (x86-64)
-        run: make test-acr
+      - name: Unpack & validate build directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          tar --zstd -m -xf linux-x64-build.tar.zst
+          rm -f linux-x64-build.tar.zst
+          for req in build/alien-compiler build/alien-compiler-selftest build/alien build/alien-run; do
+            test -x "$req" || { echo "Missing required executable in artifact: $req" >&2; exit 1; }
+          done
+          gen_srcs=(build/xa_*_all.aln)
+          test "${#gen_srcs[@]}" -gt 0 && test -f build/xa_compiler_all.aln || { echo "Missing build/xa_compiler_all.aln / build/xa_*_all.aln in artifact" >&2; exit 1; }
+          touch -c "${gen_srcs[@]}"
+          sleep 1
+          touch -c build/alien-compiler build/alien-compiler-selftest
+          sleep 1
+          for tool in build/alien build/alien-*; do
+            case "$tool" in
+              build/alien-compiler|build/alien-compiler-selftest) ;;
+              *) touch -c "$tool" ;;
+            esac
+          done
 
-      - name: AArch64 ACR subset under qemu-aarch64
-        # Runs even when the x86-64 suite fails, so both ACR results are reported.
-        if: ${{ !cancelled() && steps.boot.outcome == 'success' }}
-        run: make test-acr-a64 QEMU_AARCH64="$(command -v qemu-aarch64)"
+      - name: ACR suite x86-64 (shard ${{ matrix.shard }}/6)
+        run: |
+          set -eu
+          export PATH="$PWD/build:$PATH"
+          build/alien-run --lib-dir lib tests/acr/run-acr-tests.aln --strict-stages --shard "${{ matrix.shard }}/6"
+          if [ "${{ matrix.shard }}" = "0" ]; then
+            build/alien-run --lib-dir lib tests/acr/t_perf_acr_compile.aln
+          fi
+
+  linux-acr-a64:
+    name: Linux AArch64 ACR suite under qemu-aarch64 (shard ${{ matrix.shard }}/3)
+    runs-on: ubuntu-24.04
+    needs: [bootstrap-and-crossbuild]
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install host tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential clang llvm qemu-user strace zstd
+          command -v qemu-aarch64
+
+      - name: Download Linux x86-64 toolchain
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-x64-build
+
+      - name: Unpack & validate build directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          tar --zstd -m -xf linux-x64-build.tar.zst
+          rm -f linux-x64-build.tar.zst
+          for req in build/alien-compiler build/alien-compiler-selftest build/alien build/alien-run; do
+            test -x "$req" || { echo "Missing required executable in artifact: $req" >&2; exit 1; }
+          done
+          gen_srcs=(build/xa_*_all.aln)
+          test "${#gen_srcs[@]}" -gt 0 && test -f build/xa_compiler_all.aln || { echo "Missing build/xa_compiler_all.aln / build/xa_*_all.aln in artifact" >&2; exit 1; }
+          touch -c "${gen_srcs[@]}"
+          sleep 1
+          touch -c build/alien-compiler build/alien-compiler-selftest
+          sleep 1
+          for tool in build/alien build/alien-*; do
+            case "$tool" in
+              build/alien-compiler|build/alien-compiler-selftest) ;;
+              *) touch -c "$tool" ;;
+            esac
+          done
+
+      - name: AArch64 ACR subset under qemu-aarch64 (shard ${{ matrix.shard }}/3)
+        run: |
+          set -eu
+          export PATH="$PWD/build:$PATH"
+          build/alien-run --lib-dir lib tests/acr/run-acr-a64-tests.aln \
+            --qemu "$(command -v qemu-aarch64)" --shard "${{ matrix.shard }}/3"
 
   linux-aarch64:
-    name: Linux AArch64 native (static ELF runs, C99/C++ link)
+    name: Linux AArch64 native (static ELFs, C99/C++ link, native ARM64 ACR silicon)
     runs-on: ubuntu-24.04-arm
-    needs: [linux-x64]
+    needs: [bootstrap-and-crossbuild]
     timeout-minutes: 30
     steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Download cross-target artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: multi-target-artifacts
           path: ci-artifacts/
@@ -214,19 +675,43 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq gcc g++
 
-      - name: Run stock and ACR static ELFs natively
+      - name: Run stock and ACR static ELFs natively on ARM64 silicon
+        shell: bash
         run: |
-          set -eu
-          cd ci-artifacts
-          chmod +x a64_stock a64_acr
-          ./a64_stock | tee stock.out
-          grep -q '^E2E:t:t:87:0' stock.out
-          ./a64_acr | tee acr.out
-          grep -q '^ACR_OK:42' acr.out
+          set -euo pipefail
+          chmod +x ci-artifacts/a64_stock ci-artifacts/a64_acr \
+            ci-artifacts/a64_acr_t01 ci-artifacts/a64_acr_t02 ci-artifacts/a64_acr_t07 \
+            ci-artifacts/a64_acr_t_r16 ci-artifacts/a64_acr_t72
+
+          out=$(ci-artifacts/a64_stock)
+          printf '%s\n' "$out"
+          grep -q '^E2E:t:t:87:0' <<< "$out"
+
+          out=$(ci-artifacts/a64_acr)
+          printf '%s\n' "$out"
+          grep -q '^ACR_OK:42' <<< "$out"
+
+          # Native ARM64 silicon execution of core ACR preemption, M:N scale, madvise/mremap & Chase-Lev stealing.
+          out=$(ALIEN_ACR_WORKERS=2 ci-artifacts/a64_acr_t01)
+          grep -q 'PASS t01_basic_ping_pong' <<< "$out"
+
+          out=$(ALIEN_ACR_WORKERS=1 ci-artifacts/a64_acr_t02 -- 200000000)
+          grep -q 'PASS t02_cpu_hog_fairness' <<< "$out"
+
+          out=$(ALIEN_ACR_WORKERS=4 ci-artifacts/a64_acr_t07 -- 200)
+          grep -q 'PASS t07_multicore_mn_scale' <<< "$out"
+
+          out=$(ALIEN_ACR_WORKERS=4 ci-artifacts/a64_acr_t_r16)
+          grep -q 'PASS t_r16_acr_madvise_inward' <<< "$out"
+
+          out=$(T72_RACES=120 T72_OVERFLOW_N=15000 T72_PARK_ROUNDS=120 T72_KILL_ROUNDS=24 \
+            T72_SCALE_ITERS=5000000 T72_BURN_REPS=6 ALIEN_ACR_WORKERS=4 ci-artifacts/a64_acr_t72)
+          grep -q 'PASS t72_acr_chaselev_steal_stress' <<< "$out"
 
       - name: Link the --lib object into C99 and C++ hosts
+        shell: bash
         run: |
-          set -eu
+          set -euo pipefail
           cd ci-artifacts
           cat > main.c <<'EOF'
           #include <stdio.h>
@@ -248,31 +733,34 @@ jobs:
           }
           EOF
           gcc -std=c99 -O2 -pthread -I. main.c a64_lib.o -o c99_host
-          ./c99_host | grep -q A64_C99_OK
+          out=$(./c99_host)
+          grep -q 'A64_C99_OK' <<< "$out"
           g++ -std=c++17 -O2 -pthread -I. main.cpp a64_lib.o -o cxx_host
-          ./cxx_host | grep -q A64_CXX_OK
+          out=$(./cxx_host)
+          grep -q 'A64_CXX_OK' <<< "$out"
 
   macos-arm64:
     name: macOS arm64 (SDK layout asserts, live clang/ld64 E2E, iOS-simulator staticlib, native host build)
     runs-on: macos-15
-    needs: [linux-x64]
+    needs: [bootstrap-and-crossbuild]
     timeout-minutes: 60
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Download cross-target artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: multi-target-artifacts
           path: ci-artifacts/
 
       - name: Real SDK offsetof and constant assertions (stat, dirent, kevent, sigaction, rlimit, signals)
+        shell: bash
         run: |
-          set -eu
+          set -euo pipefail
           cd ci-artifacts
-          # The same layouts and constants tests/multi_target/phase2b_apple_test.aln checks against mirror
-          # declarations on Linux, here against the real SDK headers.
           cat > layout.c <<'EOF'
           #include <stddef.h>
           #include <sys/stat.h>
@@ -312,28 +800,58 @@ jobs:
           clang -std=c11 -Wall -Wextra -Werror layout.c -o layout && ./layout
 
       - name: Link and run the Darwin PAL and kqueue ACR objects with clang/ld64
+        shell: bash
         run: |
-          set -eu
+          set -euo pipefail
           cd ci-artifacts
-          # zero raw svc in every Apple object
           for o in darwin_stock.o darwin_acr.o iossim_lib.o; do
-            ! otool -tV "$o" | grep -E '[[:space:]]svc[[:space:]]'
+            dis=$(otool -tV "$o")
+            rc=0
+            grep -Eq '[[:space:]]svc[[:space:]]' <<< "$dis" || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              echo "FAIL: forbidden raw svc instruction in $o" >&2
+              exit 1
+            elif [ "$rc" -ne 1 ]; then
+              echo "FAIL: grep error ($rc) inspecting $o" >&2
+              exit 1
+            fi
           done
           clang -arch arm64 darwin_stock.o -o darwin_stock
-          ./darwin_stock | tee darwin_stock.out
-          grep -q '^E2E:t:t:87:0' darwin_stock.out
+          out=$(./darwin_stock)
+          printf '%s\n' "$out"
+          grep -q '^E2E:t:t:87:0' <<< "$out"
           clang -arch arm64 darwin_acr.o -o darwin_acr
-          ./darwin_acr | tee darwin_acr.out
-          grep -q '^ACR_OK:42' darwin_acr.out
-          nm -u darwin_acr.o | grep -q _kqueue
-          ! nm -u darwin_acr.o | grep -q epoll
+          out=$(./darwin_acr)
+          printf '%s\n' "$out"
+          grep -q '^ACR_OK:42' <<< "$out"
+          undefs=$(nm -u darwin_acr.o)
+          grep -q '_kqueue' <<< "$undefs"
+          rc=0
+          grep -q 'epoll' <<< "$undefs" || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            echo "FAIL: unexpected epoll symbol in darwin_acr.o" >&2
+            exit 1
+          elif [ "$rc" -ne 1 ]; then
+            echo "FAIL: grep error ($rc) inspecting darwin_acr.o symbols" >&2
+            exit 1
+          fi
 
       - name: iOS-simulator staticlib link check
+        shell: bash
         run: |
-          set -eu
+          set -euo pipefail
           cd ci-artifacts
           libtool -static -o libalien_iossim.a iossim_lib.o
-          ! nm -u libalien_iossim.a | grep -E 'posix_spawn|pthread_jit_write_protect_np|sys_icache_invalidate|_NSGetExecutablePath'
+          undefs=$(nm -u libalien_iossim.a)
+          rc=0
+          grep -Eq 'posix_spawn|pthread_jit_write_protect_np|sys_icache_invalidate|_NSGetExecutablePath' <<< "$undefs" || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            echo "FAIL: forbidden macOS-only symbol in libalien_iossim.a" >&2
+            exit 1
+          elif [ "$rc" -ne 1 ]; then
+            echo "FAIL: grep error ($rc) inspecting libalien_iossim.a symbols" >&2
+            exit 1
+          fi
           cat > host.c <<'EOF'
           #include <stdint.h>
           int alien_lib_init(void);
@@ -343,37 +861,52 @@ jobs:
           SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
           xcrun --sdk iphonesimulator clang -arch arm64 -isysroot "$SDK" -mios-simulator-version-min=15.0 \
             host.c libalien_iossim.a -o iossim_host
-          file iossim_host | grep -q 'arm64'
+          ftype=$(file iossim_host)
+          grep -q 'arm64' <<< "$ftype"
 
       - name: Full native Darwin gate (bootstrap, Mach-O fixed point, render, native tests)
+        shell: bash
         run: |
-          set -eu
-          # Bootstrap just once, using the cross-built Stage-1 object instead of the C VM.
+          set -euo pipefail
           make -j4 test-darwin-full BOOTSTRAP_OBJ=ci-artifacts/stage1_macos.o
-          file build/alien-compiler build/alien build/alien-run | tee host-tools.txt
-          ! grep -v 'Mach-O 64-bit executable arm64' host-tools.txt
+          host_tools=$(file build/alien-compiler build/alien build/alien-run)
+          printf '%s\n' "$host_tools"
+          rc=0
+          grep -qv 'Mach-O 64-bit executable arm64' <<< "$host_tools" || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            echo "FAIL: non-arm64 Mach-O host tool detected" >&2
+            exit 1
+          elif [ "$rc" -ne 1 ]; then
+            echo "FAIL: grep error ($rc) checking host tools" >&2
+            exit 1
+          fi
 
       - name: Build and smoke-test the SDK-free Vulkan adapter alongside native Metal
+        shell: bash
         run: |
           set -euo pipefail
           make -j2 ml-runtime CC=clang
-          file ext/ml/build/alien-ml-rt | grep -q 'Mach-O 64-bit executable arm64'
-          file ext/ml/build/libalien_ml_rt.so | grep -q 'Mach-O 64-bit dynamically linked shared library arm64'
+          ft_rt=$(file ext/ml/build/alien-ml-rt)
+          grep -q 'Mach-O 64-bit executable arm64' <<< "$ft_rt"
+          ft_so=$(file ext/ml/build/libalien_ml_rt.so)
+          grep -q 'Mach-O 64-bit dynamically linked shared library arm64' <<< "$ft_so"
           status=0
           output=$(ext/ml/build/alien-ml-rt --device vulkan:99 2>&1) || status=$?
           printf '%s\n' "$output"
           test "$status" -eq 1
-          printf '%s\n' "$output" | grep -q 'only vulkan:0'
-          if printf '%s\n' "$output" | grep -q '^READY'; then exit 1; fi
+          grep -q 'only vulkan:0' <<< "$output"
+          rc=0
+          grep -q '^READY' <<< "$output" || rc=$?
+          if [ "$rc" -eq 0 ]; then exit 1; elif [ "$rc" -ne 1 ]; then exit 1; fi
           clang -std=c11 -Wall -Wextra -Werror -I. tests/ml/fixtures/p8_vulkan_ffi_driver.c \
             -o ext/ml/build/p8-vulkan-ffi-smoke
           ALIEN_ML_DEVICE_ID= ext/ml/build/p8-vulkan-ffi-smoke \
             "$PWD/ext/ml/build/libalien_ml_rt.so" auto-without-vulkan
 
       - name: Native macOS compiler cache hit
+        shell: bash
         run: |
-          set -eo pipefail
-          # Bootstrap verifies the fixed point with caching disabled; seed the cache once without rebuilding the tools.
+          set -euo pipefail
           make compiler NO_CACHE=0
           compiler_stamp=$(stat -f '%i:%m' build/alien-compiler)
           make compiler NO_CACHE=0 | tee compiler-cache.txt
@@ -381,31 +914,48 @@ jobs:
           test "$(stat -f '%i:%m' build/alien-compiler)" = "$compiler_stamp"
 
       - name: SwiftPM XCFramework integration (macOS slice)
+        shell: bash
         run: |
-          set -o pipefail
+          set -euo pipefail
           command -v swift && command -v xcodebuild && command -v libtool
           export PATH="$PWD/build:$PATH"
           pkg=build/swift-smoke
           ./tools/scripts/build-xcframework.aln --file ci-artifacts/lib.aln --name AlienSmoke \
             --lib-prefix smoke_ --out "$pkg" --emit-swift-package "$pkg" -O2 | tee swift-package.txt
           test -f "$pkg/AlienSmoke.xcframework/Info.plist"
-          if grep -F '[SKIP]' swift-package.txt; then exit 1; fi
+          rc=0
+          grep -F '[SKIP]' swift-package.txt || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            echo "FAIL: unexpected [SKIP] in build-xcframework.aln output" >&2
+            exit 1
+          elif [ "$rc" -ne 1 ]; then
+            echo "FAIL: grep error ($rc) inspecting swift-package.txt" >&2
+            exit 1
+          fi
           swift test --disable-sandbox --package-path "$pkg" | tee swift-test.txt
           grep -F 'Executed 1 test, with 0 failures' swift-test.txt
 
       - name: Apple Silicon NEON/SDOT parity and Metal shader compile
+        shell: bash
         run: |
-          set -o pipefail
-          # The Alien M13 harness also runs Linux-only gcc and cross-compiler stages. Run its
-          # same parity driver natively here and compile its real MSL even on VMs without a GPU.
+          set -euo pipefail
           command -v xcrun && command -v xcodebuild
           if ! xcrun -sdk macosx metal --version; then
             xcodebuild -downloadComponent MetalToolchain
           fi
           xcrun -sdk macosx metal --version
+          build/alien-run --lib-dir lib ext/ml/kernels/emit_ml_ptx.aln --out-dir build --only metal-msl
+          build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --repo . \
+            --src ext/ml/kernels/w5a_metal_dw_recsys_leaves.aln --quoted-def xa-w5a-metal-dw-recsys-leaves-src \
+            --visibility hidden --platform macos --minos 14.0 --out build/w5a_metal_dw_recsys_leaves.o --alien build/alien --verifier build/alien-ir-verify
+          build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --repo . \
+            --src ext/ml/kernels/rt_neon_leaves.aln --quoted-def auto \
+            --target aarch64-none --format macho64 --visibility hidden --platform macos --minos 14.0 \
+            --out build/rt_neon_leaves.o --alien build/alien --verifier build/alien-ir-verify
           xcrun -sdk macosx clang -arch arm64 -march=armv8.2-a+dotprod -fobjc-arc -O2 \
-            -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -I. -Iext/ml \
-            tests/ml/fixtures/m13_neon_parity_driver.c ext/ml/rt_metal_ops.m \
+            -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -DALIEN_ML_HAVE_GENERATED_MSL -DALIEN_ML_HAVE_W5A_LEAVES -DALIEN_ML_HAVE_NEON_GEMM_LEAVES \
+            -I. -Iext/ml -Ibuild \
+            tests/ml/fixtures/m13_neon_parity_driver.c ext/ml/rt_metal_ops.m build/w5a_metal_dw_recsys_leaves.o build/rt_neon_leaves.o \
             -framework Metal -framework Foundation -lm -o build/m13-metal-live
           build/m13-metal-live | tee m13-macos.txt
           grep -Fx 'M13 NEON parity driver: target=aarch64 dotprod=1' m13-macos.txt
@@ -415,28 +965,189 @@ jobs:
           #include "ext/ml/rt_metal_ops.h"
           int main(void) { return fputs(rt_metal_msl_source(), stdout) == EOF; }
           EOF
-          xcrun -sdk macosx clang -I. build/m13-emit-msl.c -o build/m13-emit-msl
+          xcrun -sdk macosx clang -DALIEN_ML_HAVE_GENERATED_MSL -DALIEN_ML_HAVE_W5A_LEAVES -I. -Ibuild build/m13-emit-msl.c build/w5a_metal_dw_recsys_leaves.o -o build/m13-emit-msl
           build/m13-emit-msl > build/m13-kernels.metal
+          test -s build/m13-kernels.metal
           xcrun -sdk macosx metal -c build/m13-kernels.metal -o build/m13-kernels.air
+          xcrun -sdk macosx clang -fobjc-arc -O2 -Wall -Wextra -Werror -DALIEN_ML_NO_GEN_MSL=1 -DALIEN_ML_HAVE_W5A_LEAVES -I. -Iext/ml -c ext/ml/rt_metal_ops.m -o build/rt_metal_ops_nomsl.o
           if ! grep -F '[PASS] Live Apple Metal GPU probe' m13-macos.txt; then
             echo '[SKIP] Live Apple Metal GPU parity: Metal device not available; offline MSL compile passed'
           fi
 
       - name: Native build/alien --bin and --acr --bin runs
+        shell: bash
         run: |
-          set -eu
+          set -euo pipefail
           cd ci-artifacts
           ../build/alien --file stock.aln --bin native_stock
-          ./native_stock | tee native_stock.out
-          grep -q '^E2E:t:t:87:0' native_stock.out
+          out=$(./native_stock)
+          printf '%s\n' "$out"
+          grep -q '^E2E:t:t:87:0' <<< "$out"
           ../build/alien --acr --file acr.aln --bin native_acr
-          ./native_acr | tee native_acr.out
-          grep -q '^ACR_OK:42' native_acr.out
+          out=$(./native_acr)
+          printf '%s\n' "$out"
+          grep -q '^ACR_OK:42' <<< "$out"
 
       - name: make test-mt (macOS host checks + Phase 2B --no-skip with the real SDK)
+        shell: bash
         run: |
-          set -eu
+          set -euo pipefail
           brew list llvm >/dev/null 2>&1 || brew install llvm
           export PATH="$(brew --prefix llvm)/bin:$PATH"
           export SDKROOT="$(xcrun --show-sdk-path)"
           make test-mt
+
+  lean-verify:
+    name: Linux x86-64 Lean 4.36.0 full verification (parallel make verify)
+    runs-on: ubuntu-24.04
+    needs: [bootstrap-and-crossbuild]
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cache Lean 4.36.0 toolchain & build caches
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v6.1.0
+        with:
+          path: |
+            ~/.elan
+            ~/.cache/alien-xao
+            .build_cache
+          key: lean-4.36.0-x64-${{ hashFiles('tools/scripts/setup-deps.sh', 'bench/verify/AlienPrelude.lean', 'bench/verify/alien_s/AlienSModel.lean') }}
+          restore-keys: |
+            lean-4.36.0-x64-
+
+      - name: Install host tools and pinned Lean 4.36.0
+        env:
+          ALIEN_LEAN_TOOLCHAIN: leanprover/lean4:v4.36.0
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential zstd
+          if [ ! -x "$HOME/.elan/bin/lean" ] || ! "$HOME/.elan/bin/lean" --version | grep -Fq 'version 4.36.0'; then
+            ./tools/scripts/setup-deps.sh --core
+            "$HOME/.elan/bin/elan" default leanprover/lean4:v4.36.0
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/lean" --version | tee lean-ver.txt
+          grep -Fq 'version 4.36.0' lean-ver.txt
+          grep -Fq '611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9' lean-ver.txt
+
+      - name: Download Linux x86-64 toolchain
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-x64-build
+
+      - name: Unpack toolchain with strict prerequisite mtime ordering
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          tar --zstd -m -xf linux-x64-build.tar.zst
+          rm -f linux-x64-build.tar.zst
+          for req in build/alien-compiler build/alien build/alien-run build/alien-lean build/alien-verify build/alien-ir-verify build/alien-opt; do
+            test -x "$req" || { echo "Missing required executable in artifact: $req" >&2; exit 1; }
+          done
+          gen_srcs=(build/xa_*_all.aln)
+          touch -c "${gen_srcs[@]}"
+          sleep 1
+          touch -c build/alien-compiler build/alien-compiler-selftest
+          sleep 1
+          for tool in build/alien build/alien-*; do
+            case "$tool" in
+              build/alien-compiler|build/alien-compiler-selftest) ;;
+              *) touch -c "$tool" ;;
+            esac
+          done
+
+      - name: Extraction-drift gate & full parallel Lean 4.36.0 verification
+        run: |
+          make check-lean-extraction VERIFY_JOBS=4
+          UPDATE_BENCH_DOCS=0 make verify VERIFY_JOBS=4
+
+  ci-summary:
+    name: Multi-Target CI Summary & Warm == Cold Provenance Gate
+    runs-on: ubuntu-24.04
+    needs:
+      - changes
+      - docs-fast
+      - bootstrap-and-crossbuild
+      - cold-bootstrap-x64
+      - core-and-mt
+      - lean-verify
+      - linux-acr
+      - linux-acr-a64
+      - linux-aarch64
+      - macos-arm64
+    if: always()
+    timeout-minutes: 5
+    steps:
+      - name: Download tested Linux x86-64 toolchain archive
+        if: needs.changes.result == 'success' && needs.changes.outputs.code == 'true' && needs.bootstrap-and-crossbuild.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-x64-build
+          path: warm-build/
+
+      - name: Download cold bootstrap compiler SHA-256
+        if: needs.changes.result == 'success' && needs.changes.outputs.code == 'true' && needs.cold-bootstrap-x64.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cold-bootstrap-sha256
+          path: cold-sha/
+
+      - name: Verify routing, required job conclusions & independent compiler byte match
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ needs.changes.result }}" != "success" ]; then
+            echo "FAIL: changes job did not succeed (${{ needs.changes.result }})" >&2
+            exit 1
+          fi
+
+          DOCS_ONLY="${{ needs.changes.outputs.docs_only }}"
+          CODE="${{ needs.changes.outputs.code }}"
+          if [ "$DOCS_ONLY" = "true" ] && [ "$CODE" = "false" ]; then
+            echo "Docs/SVG fast path: docs-fast=${{ needs.docs-fast.result }}"
+            test "${{ needs.docs-fast.result }}" = "success"
+            exit 0
+          fi
+
+          if [ "$DOCS_ONLY" != "false" ] || [ "$CODE" != "true" ]; then
+            echo "FAIL: invalid changes outputs (docs_only=$DOCS_ONLY, code=$CODE)" >&2
+            exit 1
+          fi
+
+          for pair in \
+            "bootstrap-and-crossbuild:${{ needs.bootstrap-and-crossbuild.result }}" \
+            "cold-bootstrap-x64:${{ needs.cold-bootstrap-x64.result }}" \
+            "core-and-mt:${{ needs.core-and-mt.result }}" \
+            "lean-verify:${{ needs.lean-verify.result }}" \
+            "linux-acr:${{ needs.linux-acr.result }}" \
+            "linux-acr-a64:${{ needs.linux-acr-a64.result }}" \
+            "linux-aarch64:${{ needs.linux-aarch64.result }}" \
+            "macos-arm64:${{ needs.macos-arm64.result }}"; do
+            echo "$pair"
+            res="${pair##*:}"
+            if [ "$res" != "success" ]; then
+              echo "FAIL: required job $pair" >&2
+              exit 1
+            fi
+          done
+
+          # Independently extract and hash the actual compiler + CLI + runner binaries from the
+          # linux-x64-build archive consumed by every downstream job (never trusting self-reported
+          # digests from the warm job) and assert bit-for-bit SHA-256 identity with the clean
+          # from-scratch C stage0_vm cold bootstrap.
+          sudo apt-get update -qq && sudo apt-get install -y -qq zstd
+          tar --zstd -xf warm-build/linux-x64-build.tar.zst -C warm-build \
+            build/alien-compiler build/alien build/alien-run
+          warm_digests=$(cd warm-build && sha256sum build/alien-compiler build/alien build/alien-run)
+          cold_digests=$(cat cold-sha/cold-toolchain.sha256)
+          test -n "$warm_digests" && test -n "$cold_digests"
+          printf 'warm (extracted from tested artifact):\n%s\n' "$warm_digests"
+          printf 'cold (from-scratch C stage0_vm):\n%s\n' "$cold_digests"
+          test "$warm_digests" = "$cold_digests"
+          echo "[PASS] Independent warm artifact == cold Stage-0 toolchain byte match & ALL MULTI-TARGET CI JOBS GREEN"

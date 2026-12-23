@@ -47,10 +47,6 @@
 (def (xa-air-ra-in-list-p a) ((x a) (xs (list a))) -> bool
   (cond ((null xs) nil) ((equal x (car xs)) t) (t (xa-air-ra-in-list-p x (cdr xs)))))
 
-;; Prepends an element to a list only if an `equal` entry is not already present.
-(def (xa-air-ra-add-unique a) ((x a) (xs (list a))) -> (list a)
-  (if (xa-air-ra-in-list-p x xs) xs (cons x xs)))
-
 ;; Accumulator loop indexing list elements to their 0-based positions for O(1) class lookup.
 (def (xa-air-ra-map-from-list-loop a) ((xs (list a)) (idx i64) (m (map a i64))) -> (map a i64)
   (if (null xs) m (xa-air-ra-map-from-list-loop (cdr xs) (fx+ idx 1) (put m (car xs) idx))))
@@ -226,31 +222,35 @@
 (def- xa-air-ra-csort-outer (runs)
   (if (null (cdr runs)) (car runs) (xa-air-ra-csort-outer (xa-air-ra-csort-pass runs nil))))
 
-;; Stable natural merge sort of pairs by integer `car`, specialized (no comparator call) for the interval walk's
-;; vid-keyed hint events.
+;; Stable natural merge sort of pairs by integer `car` (no comparator closure), used by loop-depth, spill-refill, and IPA sorting.
 (def xa-air-ra-sort-car (xs)
   (if (or (null xs) (null (cdr xs))) xs (xa-air-ra-csort-outer (xa-air-ra-csort-runs xs nil))))
 
-;; Drops the leading events of `vid`.
-(def xa-air-ra-ev-drop-eq (evs vid)
-  (if (and (pairp evs) (fx= (car (car evs)) vid)) (xa-air-ra-ev-drop-eq (cdr evs) vid) evs))
+;; Single-pass O(E) sparse `!map` builder for reverse-program-order `(vid . val)` events (last write = first in program order).
+(def xa-air-ra-smap-first (evs (m !map)) -> !map
+  (if (null evs) m (let ((e (car evs))) (xa-air-ra-smap-first (cdr evs) (put m (car e) (cdr e))))))
 
-;; Value of the first leading event of `vid`, or nil.
-(def xa-air-ra-ev-first (evs vid) (if (and (pairp evs) (fx= (car (car evs)) vid)) (cdr (car evs)) nil))
+;; Single-pass O(E) sparse `!map` builder for forward-order or unique `(vid . val)` events (first write wins).
+(def xa-air-ra-smap-first-fwd (evs (m !map)) -> !map
+  (if (null evs)
+    m
+    (let* ((e (car evs)) (vid (car e)))
+      (xa-air-ra-smap-first-fwd (cdr evs) (if (has m vid) m (put m vid (cdr e)))))))
 
-;; Folds the leading tied-hint events of `vid` in program order: `(vid . src)` (a tied def) sets the hint, `(vid src)`
-;; (a pure copy) sets it only while unset.
-(def xa-air-ra-ev-tied (evs vid acc)
-  (if (and (pairp evs) (fx= (car (car evs)) vid))
-    (let ((x (cdr (car evs))))
-      (xa-air-ra-ev-tied (cdr evs) vid (if (pairp x) (if (null acc) (car x) acc) x)))
-    acc))
+;; Single-pass O(E) sparse `!map` builder for reverse-program-order tied/copy hint events (`(vid . src)` locks last tied def;
+;; `(vid src)` records first pure copy when no tied def exists).
+(def xa-air-ra-smap-tied (evs (m !map) (lk !map)) -> !map
+  (if (null evs)
+    m
+    (let* ((e (car evs)) (vid (car e)) (x (cdr e)))
+      (cond
+        ((has lk vid) (xa-air-ra-smap-tied (cdr evs) m lk))
+        ((pairp x) (xa-air-ra-smap-tied (cdr evs) (put m vid (car x)) lk))
+        (t (xa-air-ra-smap-tied (cdr evs) (put m vid x) (put lk vid t)))))))
 
-;; Folds the leading partner events of `vid` in program order into a list of distinct partners (newest first).
-(def xa-air-ra-ev-uniq (evs vid acc)
-  (if (and (pairp evs) (fx= (car (car evs)) vid))
-    (xa-air-ra-ev-uniq (cdr evs) vid (xa-air-ra-add-unique (cdr (car evs)) acc))
-    acc))
+;; Single-pass O(E) sparse `!map` builder folding reversed local segments `(vid lo . hi)` into ascending range lists per `vid`.
+(def xa-air-ra-segs-to-map (rsegs (m !map)) -> !map
+  (if (null rsegs) m (let* ((e (car rsegs)) (vid (car e))) (xa-air-ra-segs-to-map (cdr rsegs) (put m vid (cons (cdr e) (get m vid)))))))
 
 ;; Merge intervals by (start, vreg ID), keeping the left run first on exact ties. This is the hot merge
 ;; path; avoid dispatching a comparator closure for each pair of interval heads.
@@ -706,7 +706,8 @@
 
 ;; minst: (vec op uses defs clobbers flags)
 ;; flags bitmask: 1=safepoint, 2=call, 4=flag-def, 8=flag-use,
-;;                16=arena-enter, 32=arena-exit, 64=catch-enter, 128=catch-exit
+;;                16=arena-enter, 32=arena-exit, 64=catch-enter, 128=catch-exit,
+;;                256=cold-safepoint (csp save plan), 32768=csp-xmm012-only (preserve-all soft-FMA leaf)
 (def xa-air-ra-mk-minst (op uses defs clobbers flags) (vec op uses defs clobbers flags))
 
 ;; Accessor for the list of physical registers explicitly clobbered by a MIR instruction.
@@ -2210,7 +2211,7 @@
     (let ((s (car ss)))
       (xa-air-ra-rpo-sort-hot (cdr ss) al (xa-air-ra-rpo-ins-depth s (xa-air-ra-rpo-edge-depth s al) al acc nil)))))
 ;; Builds full per-register occupancy lists from `scan-ivs` via `loc-v`, then runs refill (`hk != nil`) and/or recoal.
-(def- xa-air-ra-lx-refill-occ-go (scan-ivs sorted-ivs cx (loc-v !i64-vec) (loc-n i64) occ (used i64)
+(def- xa-air-ra-lx-refill-occ-go (scan-ivs sorted-ivs cx (loc-v !i64-vec) (loc-n i64) (occ !vec) (used i64)
                                  active spills wm pm hk)
   (if (null scan-ivs)
     (if (null hk)
@@ -2291,12 +2292,12 @@
               (vec (xa-air-ra-locv-to-map lv1 0 loc-n (vec-ref cx 4) (map)) active spills wm used pm)
               (let ((n (vec-len (vec-ref cx 4))))
                 (xa-air-ra-lx-refill-occ-go sorted-ivs sorted-ivs cx lv1 loc-n
-                  (xa-air-list-to-vec (xa-air-w13b-n-nils n nil)) used active spills wm pm nil))))))
+                  (vec-make n nil) used active spills wm pm nil))))))
       (vec (xa-air-ra-locv-to-map loc-v 0 loc-n (vec-ref cx 4) (map)) active spills wm used pm))
     (let* ((n (vec-len (vec-ref cx 4)))
            (hk (xa-air-opt-loop-split (xa-air-ra-lx-refill-tag spills wm nil) 256 nil)))
       (xa-air-ra-lx-refill-occ-go sorted-ivs sorted-ivs cx loc-v loc-n
-        (xa-air-list-to-vec (xa-air-w13b-n-nils n nil)) used active spills wm pm hk))))
+        (vec-make n nil) used active spills wm pm hk))))
 
 ;; True when AIR-L instruction `ins` is an x86-64 RIP-relative global constant (`imm-t`, `imm-sym`, or empty `imm-str`).
 (def- xa-air-ra-remat-rip-p (ins)

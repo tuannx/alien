@@ -646,7 +646,7 @@ The emitted file flattens `Post`, `PostChangeset`, `TouchBeforeOutcome`, `FieldE
 
 ### 9.5 AlienOS Capability-Isolated Domains (`mvc.os`)
 
-[`lib/mvc/os.aln`](../lib/mvc/os.aln) (`--caps none`) runs Universal AlienMVC apps on unmodified `os` + `os_ref` + `os_ref_life`:
+[`lib/mvc/os.aln`](../lib/mvc/os.aln) (`--caps none`) runs Universal AlienMVC apps on unmodified `os` + `os.ref` + `os.ref_life`:
 
 - **Disjoint `os-run` isolation**: launches untrusted `app` (`rights = 3` R|W on `/app`, zero `G`/`K` revoke right, send-only `TxCap` to `compositor`) and `compositor` (recv-only `RxCap`, zero VFS caps) in **separate `os-run` invocations**, blocking `os-switch-role` escalation (`ERR_ARG`).
 - **Capability-scoped AlienDB persistence & linear IPC frames**:

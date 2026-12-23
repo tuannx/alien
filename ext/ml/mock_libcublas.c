@@ -58,9 +58,10 @@ typedef struct {
 
 _Static_assert(CUBLAS_STATUS_SUCCESS == 0 && CUBLAS_STATUS_NOT_INITIALIZED == 1 &&
                CUBLAS_STATUS_INVALID_VALUE == 7 && CUBLAS_STATUS_NOT_SUPPORTED == 15 &&
-               CUBLAS_OP_N == 0 && CUBLAS_OP_T == 1 && CUBLAS_OP_C == 2 &&
+               CUBLAS_OP_N == 0 && CUBLAS_OP_T == 1 && CUBLAS_OP_C == 2 && CUBLAS_PEDANTIC_MATH == 2 &&
                CUDA_R_32F == 0 && CUDA_R_64F == 1 && CUDA_R_16F == 2 && CUDA_R_16BF == 14 &&
-               CUBLAS_COMPUTE_32F == 68 && CUBLAS_COMPUTE_32F_PEDANTIC == 69 && CUBLAS_COMPUTE_64F == 70,
+               CUBLAS_COMPUTE_32F == 68 && CUBLAS_COMPUTE_32F_PEDANTIC == 69 && CUBLAS_COMPUTE_64F == 70 &&
+               offsetof(struct cublasContext, stream) == 0,
                "cuBLAS enum constants must match mock_libcublas_fs.aln");
 _Static_assert(sizeof(MockGemmDesc) == 144 && sizeof(MockGemmDesc) <= 160 &&
                offsetof(MockGemmDesc, transa) == 0 && offsetof(MockGemmDesc, transb) == 4 &&
@@ -77,43 +78,13 @@ _Static_assert(sizeof(MockGemmDesc) == 144 && sizeof(MockGemmDesc) <= 160 &&
                offsetof(MockGemmDesc, beta_v) == 136, "MockGemmDesc layout must match mock_libcublas_fs.aln");
 
 MOCK_CUBLAS_HIDDEN extern int32_t mock_cublas_fs_validate(MockGemmDesc *desc);
-MOCK_CUBLAS_HIDDEN extern void mock_cublas_fs_exec_batch(const void *desc, const void *a, const void *b, void *c, double alpha, double beta, int32_t allow_blk);
-
-static size_t mock_cublas_esz(int32_t dt) {
-    return (dt == CUDA_R_16F || dt == CUDA_R_16BF) ? 2 : (dt == CUDA_R_32F ? 4 : (dt == CUDA_R_64F ? 8 : 0));
-}
-static size_t mock_cublas_span(int rows, int cols, int ld, size_t esz) {
-    if (rows <= 0 || cols <= 0 || esz == 0) return 0;
-    size_t max_e = SIZE_MAX / esz;
-    if ((size_t)rows > max_e || (cols > 1 && ld > 0 && (size_t)(cols - 1) > (max_e - (size_t)rows) / (size_t)ld)) return SIZE_MAX;
-    return ((size_t)(cols - 1) * (size_t)ld + (size_t)rows) * esz;
-}
-static int mock_cublas_ov(const void *p, size_t pn, const void *q, size_t qn) {
-    if (!p || !q || pn == 0 || qn == 0) return 0;
-    if (pn == SIZE_MAX || qn == SIZE_MAX) return 1;
-    uintptr_t a = (uintptr_t)p, b = (uintptr_t)q;
-    return (a < b) ? ((b - a) < pn) : ((a - b) < qn);
-}
-static int32_t mock_cublas_allow_block(const MockGemmDesc *d, const void *ab, const void *bb, const void *cb,
-                                       size_t asz, size_t bsz, size_t csz) {
-    int ar = (d->transa == CUBLAS_OP_N) ? d->m : d->k, ac = (d->transa == CUBLAS_OP_N) ? d->k : d->m;
-    int br = (d->transb == CUBLAS_OP_N) ? d->k : d->n, bc = (d->transb == CUBLAS_OP_N) ? d->n : d->k;
-    size_t an = mock_cublas_span(ar, ac, d->lda, asz), bn = mock_cublas_span(br, bc, d->ldb, bsz);
-    size_t cn = mock_cublas_span(d->m, d->n, d->ldc, csz);
-    return (!mock_cublas_ov(ab, an, cb, cn) && !mock_cublas_ov(bb, bn, cb, cn)) ? 1 : 0;
-}
-static const void *mock_cublas_slice(const void *base, int b, int64_t stride, size_t esz) {
-    if (!base || b == 0) return base;
-    uintptr_t off = (uintptr_t)(int64_t)b * (uintptr_t)stride * (uintptr_t)esz;
-    return (const void *)((uintptr_t)base + off);
-}
-static double mock_cublas_scalar(const void *ptr, const uint64_t *snap, int32_t comp) {
-    const void *src = ptr ? ptr : (const void *)snap;
-    if (comp == CUBLAS_COMPUTE_64F) { double x = 0.0; memcpy(&x, src, sizeof(x)); return x; }
-    float f = 0.0f; memcpy(&f, src, sizeof(f)); return (double)f;
-}
-
+MOCK_CUBLAS_HIDDEN extern void mock_cublas_fs_snapshot_scalars(MockGemmDesc *desc);
+MOCK_CUBLAS_HIDDEN extern void mock_cublas_fs_exec_host(const void *desc);
+MOCK_CUBLAS_HIDDEN extern int32_t mock_cublas_fs_set_stream(void *handle, void *stream);
+MOCK_CUBLAS_HIDDEN extern int32_t mock_cublas_fs_set_math_mode(const void *handle, int32_t mode, const char *fail_env);
 #ifdef MOCK_CUBLAS_ASAN
+MOCK_CUBLAS_HIDDEN extern void mock_cublas_fs_batch_meta(const void *desc, int32_t b, uint64_t *out);
+MOCK_CUBLAS_HIDDEN extern void mock_cublas_fs_exec_batch_idx(const void *desc, int32_t b);
 static void mock_cublas_asan_touch(const void *p, size_t n) {
     if (!p || n == 0) return;
     void *bad = __asan_region_is_poisoned((void *)p, n);
@@ -123,15 +94,6 @@ static void mock_cublas_asan_mat(const void *m, int rows, int cols, int ld, size
     if (!m || rows <= 0 || cols <= 0 || esz == 0) return;
     if (ld == rows) mock_cublas_asan_touch(m, (size_t)rows * (size_t)cols * esz);
     else for (int j = 0; j < cols; j++) mock_cublas_asan_touch((const unsigned char *)m + (size_t)j * (size_t)ld * esz, (size_t)rows * esz);
-}
-static void mock_cublas_asan_batch(const MockGemmDesc *d, const void *ab, const void *bb, const void *cb,
-                                   size_t asz, size_t bsz, size_t csz, int need_ab) {
-    mock_cublas_asan_mat(cb, d->m, d->n, d->ldc, csz);
-    if (!need_ab) return;
-    int ar = (d->transa == CUBLAS_OP_N) ? d->m : d->k, ac = (d->transa == CUBLAS_OP_N) ? d->k : d->m;
-    int br = (d->transb == CUBLAS_OP_N) ? d->k : d->n, bc = (d->transb == CUBLAS_OP_N) ? d->n : d->k;
-    mock_cublas_asan_mat(ab, ar, ac, d->lda, asz);
-    mock_cublas_asan_mat(bb, br, bc, d->ldb, bsz);
 }
 #endif
 
@@ -147,29 +109,27 @@ static void mock_cublas_log(const char *msg) {
 }
 
 static void mock_gemm_host(const void *ctx) {
+#ifdef MOCK_CUBLAS_ASAN
     const MockGemmDesc *d = (const MockGemmDesc *)ctx;
     if (!d || d->batch_count <= 0 || d->m <= 0 || d->n <= 0) return;
-    size_t asz = mock_cublas_esz(d->atype), bsz = mock_cublas_esz(d->btype), csz = mock_cublas_esz(d->ctype);
-#ifdef MOCK_CUBLAS_ASAN
     size_t ssz = (d->compute_type == CUBLAS_COMPUTE_64F) ? sizeof(double) : sizeof(float);
-#endif
     for (int b = 0; b < d->batch_count; b++) {
-#ifdef MOCK_CUBLAS_ASAN
         if (d->alpha_p) mock_cublas_asan_touch(d->alpha_p, ssz);
         if (d->beta_p) mock_cublas_asan_touch(d->beta_p, ssz);
-#endif
-        double alpha = mock_cublas_scalar(d->alpha_p, &d->alpha_v, d->compute_type);
-        double beta = mock_cublas_scalar(d->beta_p, &d->beta_v, d->compute_type);
-        int need_ab = (d->k > 0 && alpha != 0.0);
-        const void *ab = need_ab ? mock_cublas_slice(d->A, b, d->stride_a, asz) : d->A;
-        const void *bb = need_ab ? mock_cublas_slice(d->B, b, d->stride_b, bsz) : d->B;
-        void *cb = (void *)(uintptr_t)mock_cublas_slice(d->C, b, d->stride_c, csz);
-#ifdef MOCK_CUBLAS_ASAN
-        mock_cublas_asan_batch(d, ab, bb, cb, asz, bsz, csz, need_ab);
-#endif
-        int32_t blk = need_ab ? mock_cublas_allow_block(d, ab, bb, cb, asz, bsz, csz) : 1;
-        mock_cublas_fs_exec_batch(d, ab, bb, cb, alpha, beta, blk);
+        uint64_t meta[7] = {0};
+        mock_cublas_fs_batch_meta(d, b, meta);
+        mock_cublas_asan_mat((const void *)(uintptr_t)meta[2], d->m, d->n, d->ldc, (size_t)meta[5]);
+        if (meta[6]) {
+            int ar = (d->transa == CUBLAS_OP_N) ? d->m : d->k, ac = (d->transa == CUBLAS_OP_N) ? d->k : d->m;
+            int br = (d->transb == CUBLAS_OP_N) ? d->k : d->n, bc = (d->transb == CUBLAS_OP_N) ? d->n : d->k;
+            mock_cublas_asan_mat((const void *)(uintptr_t)meta[0], ar, ac, d->lda, (size_t)meta[3]);
+            mock_cublas_asan_mat((const void *)(uintptr_t)meta[1], br, bc, d->ldb, (size_t)meta[4]);
+        }
+        mock_cublas_fs_exec_batch_idx(d, b);
     }
+#else
+    mock_cublas_fs_exec_host(ctx);
+#endif
 }
 
 static cublasStatus_t mock_gemm_dispatch(const char *fn, MockGemmDesc *d, int allow_capture) {
@@ -185,15 +145,14 @@ static cublasStatus_t mock_gemm_dispatch(const char *fn, MockGemmDesc *d, int al
         const struct cublasContext *h = (const struct cublasContext *)d->handle;
         const MockStreamAbi *ms = (const MockStreamAbi *)(const void *)h->stream;
         if (ms && ms->magic == MOCK_STREAM_MAGIC && ms->enqueue_host) {
-            /* Only cublasSgemm_v2 and cublasGemmStridedBatchedEx use hooked streams; snapshot
-             * scalars in C after validation so ASan checks run before any dereference. */
-            size_t ssz = (d->compute_type == CUBLAS_COMPUTE_64F) ? sizeof(double) : sizeof(float);
+            /* Only cublasSgemm_v2 and cublasGemmStridedBatchedEx use hooked streams;
+             * touch scalars under ASan before snapshotting into desc->alpha_v/beta_v. */
 #ifdef MOCK_CUBLAS_ASAN
+            size_t ssz = (d->compute_type == CUBLAS_COMPUTE_64F) ? sizeof(double) : sizeof(float);
             mock_cublas_asan_touch(d->alpha_p, ssz);
             mock_cublas_asan_touch(d->beta_p, ssz);
 #endif
-            memcpy(&d->alpha_v, d->alpha_p, ssz); memcpy(&d->beta_v, d->beta_p, ssz);
-            d->alpha_p = NULL; d->beta_p = NULL;
+            mock_cublas_fs_snapshot_scalars(d);
             return ms->enqueue_host(h->stream, mock_gemm_host, d, sizeof(*d)) == CUDA_SUCCESS
                 ? CUBLAS_STATUS_SUCCESS : CUBLAS_STATUS_EXECUTION_FAILED;
         }
@@ -218,15 +177,11 @@ cublasStatus_t cublasDestroy_v2(cublasHandle_t handle) {
 }
 cublasStatus_t cublasSetStream_v2(cublasHandle_t handle, CUstream streamId) {
     mock_cublas_log("cublasSetStream_v2");
-    if (!handle) return CUBLAS_STATUS_NOT_INITIALIZED;
-    handle->stream = streamId;
-    return CUBLAS_STATUS_SUCCESS;
+    return (cublasStatus_t)mock_cublas_fs_set_stream(handle, streamId);
 }
 cublasStatus_t cublasSetMathMode(cublasHandle_t handle, cublasMath_t mode) {
     mock_cublas_log("cublasSetMathMode");
-    if (!handle) return CUBLAS_STATUS_NOT_INITIALIZED;
-    return mode == CUBLAS_PEDANTIC_MATH && !getenv("ALIEN_ML_MOCK_CUBLAS_FAIL_MATH")
-        ? CUBLAS_STATUS_SUCCESS : CUBLAS_STATUS_INVALID_VALUE;
+    return (cublasStatus_t)mock_cublas_fs_set_math_mode(handle, (int32_t)mode, getenv("ALIEN_ML_MOCK_CUBLAS_FAIL_MATH"));
 }
 cublasStatus_t cublasSgemm_v2(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, int m, int n, int k,
                               const float *a, const float *A, int lda, const float *B, int ldb,

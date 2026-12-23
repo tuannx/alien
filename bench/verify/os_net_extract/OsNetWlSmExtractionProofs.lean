@@ -1,6 +1,6 @@
 -- @alien-proof: extracted
 -- Mechanically extracted constant and behavioral refinement proofs connecting
--- OsNetWlSmExtracted (from lib/os_net_wl_abi.aln & lib/os_net_wpan.aln)
+-- OsNetWlSmExtracted (from lib/os/net_wl_abi.aln & lib/os/net_wpan.aln)
 -- to the protocol model definitions in OsNetWlSmSafety.lean.
 import AlienPrelude
 import OsNetWlSmExtracted
@@ -34,8 +34,7 @@ private theorem aIsFix_true {x : Int} (hlo : -1152921504606846976 <= x)
 
 private theorem aIn61_true {x : Int} (hlo : -1152921504606846976 <= x)
     (hhi : x <= 1152921504606846975) : aIn61 (AVal.int x) = true := by
-  simp only [aIn61, decide_eq_true_eq]
-  omega
+  simp_all
 
 private theorem aRet61_eq {x : Int} (hlo : -1152921504606846976 <= x)
     (hhi : x <= 1152921504606846975) : aRet61 (AVal.int x) = AVal.int x := by
@@ -71,7 +70,7 @@ theorem WSME1_extracted_constants_match_model :
     wl_radio_dead_int = 3 := by
   refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
-/-- WSME2: Extracted `wl_ble_handle_encrypted_p_typed` from `lib/os_net_wl_abi.aln`
+/-- WSME2: Extracted `wl_ble_handle_encrypted_p_typed` from `lib/os/net_wl_abi.aln`
     returns `true` iff the non-negative epoch is strictly positive and even. -/
 theorem WSME2_extracted_ble_handle_encrypted_exact (ep : Nat)
     (hhi : ep <= 1152921504606846975) :
@@ -89,7 +88,7 @@ theorem WSME2_extracted_ble_handle_encrypted_exact (ep : Nat)
       simp [hpos, hev, h2]
   · simp [hpos]
 
-/-- WSME3: Extracted `wl_ble_live_sec_gen_typed` from `lib/os_net_wl_abi.aln` universally
+/-- WSME3: Extracted `wl_ble_live_sec_gen_typed` from `lib/os/net_wl_abi.aln` universally
     refines `OsNetWlSmSafety.bleLiveSecGen` for every `BleHandle` within 61-bit range. -/
 theorem WSME3_extracted_ble_live_sec_gen_refines_model
     (h : BleHandle) (hhi : h.handleEpoch <= 1152921504606846975) :
@@ -109,7 +108,7 @@ theorem WSME3_extracted_ble_live_sec_gen_refines_model
       · simp [hpos, hev]
     · simp [hpos]
 
-/-- WSME4: Extracted `wl_radio_state_project` from `lib/os_net_wl_abi.aln` partitions all
+/-- WSME4: Extracted `wl_radio_state_project` from `lib/os/net_wl_abi.aln` partitions all
     well-formed `(Scanpubcommit, Radiogateword)` inputs into `DEAD (3)`, `REQUALIFYING (2)`,
     and `ACTIVE (0)` with sticky terminal/exhaustion dominance over requalification and active. -/
 theorem WSME4_extracted_radio_state_project_partition [AValModel]

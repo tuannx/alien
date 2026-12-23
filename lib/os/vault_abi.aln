@@ -1,0 +1,919 @@
+;;; lib/os/vault_abi.aln -- AlienKey canonical wire ABI (`AOSVLT1`, `AOSVP1`), typed origin/path
+;;; normalizers, Base32 enrollment normalizer, and `os.sys`-aligned error helpers.
+;;;
+;;; Pure (--caps none --strict-types); imports ONLY result, os.vault_access, os.vault_ui_abi
+;;; (zero os.sys traps, zero crypto primitives outside runtime builtin sha256).
+;;; Specification: docs/ALIEN-OS-VAULT-DESIGN.md Sections 2.2, 3.1, 3.2, 4.2.
+
+(module os.vault_abi
+  (import result :as res)
+  (import os.vault_access :as va)
+  (import os.vault_ui_abi :as ui)
+  (export
+    ;; Magics, versions, flags & wire caps
+    AOSVLT1-MAGIC AOSVLT1-VERSION AOSVLT1-MAX-WIRE-BYTES AOSVLT1-MAX-CT-BYTES
+    AOSVLT1-FLAG-TPM AOSVLT1-FLAG-TEST-KDF
+    AOSVP1-MAGIC AOSVP1-VERSION AOSVP1-MAX-WIRE-BYTES
+    AOSVP1-FLAG-TEST-KDF AOSVP1-FLAG-DEV-LOOPBACK AOSVP1-FLAG-TPM-REQ
+    AOSVP1-FLAG-WASM-DISCLOSED AOSVP1-FLAG-ALLOW-GET-QUERY
+    VLT-U32-MAX VLT-HDR-AUTH-BEARER VLT-HDR-AUTH-BASIC VLT-HDR-X-API-KEY VLT-HDR-COOKIE
+    VLT-SSH-ED25519 VLT-SSH-MLDSA65 VLT-PK-ED25519 VLT-PK-ES256
+    VLT-TOTP-SHA256 VLT-TOTP-SHA512 VLT-TOTP-LEGACY
+    ;; Error & committed-outcome helpers
+    vlt-err vlt-bytes-to-hex
+    VaultCommittedErr make-vaultcommittederr vaultcommittederr-p
+    vaultcommittederr-code vaultcommittederr-detail vaultcommittederr-indeterminate
+    ;; Typed origin, path, query, app-id, OS-target, text & Base32 normalizers
+    VaultOrigin make-vaultorigin vaultorigin-p vaultorigin-host vaultorigin-port
+    vlt-text-ascii-p vlt-host-dns-valid-p vlt-origin-parse vlt-origin-display
+    vlt-origin-equal-p vlt-path-valid-p vlt-path-prefix-match-p vlt-query-valid-p
+    vlt-app-id-valid-p vlt-os-target-valid-p vlt-target-digest vlt-base32-normalize
+    ;; AOSVLT1 structs & codecs
+    VaultHeader make-vaultheader vaultheader-p
+    vaultheader-flags vaultheader-vault-uuid vaultheader-vault-gen vaultheader-next-entry-id
+    vaultheader-kdf-mem-kib vaultheader-kdf-passes vaultheader-kdf-lanes vaultheader-kdf-salt
+    vaultheader-vmk-wrap-nonce vaultheader-wrapped-vmk vaultheader-hdr-nonce
+    vaultheader-entry-count vaultheader-audit-head vaultheader-dir-nonce vaultheader-dir-ct-len
+    VaultWireRecord make-vaultwirerecord vaultwirerecord-p
+    vaultwirerecord-entry-id vaultwirerecord-policy-ver vaultwirerecord-sign-count
+    vaultwirerecord-nonce vaultwirerecord-ct
+    VaultWireImage make-vaultwireimage vaultwireimage-p
+    vaultwireimage-hdr vaultwireimage-dir-ct vaultwireimage-records vaultwireimage-header-tag
+    VaultPlainEntry make-vaultplainentry vaultplainentry-p
+    vaultplainentry-category vaultplainentry-cred-kind vaultplainentry-conf-cls
+    vaultplainentry-delegable vaultplainentry-group-id vaultplainentry-rec-flags
+    vaultplainentry-updated-ms vaultplainentry-method-mask vaultplainentry-header-kind
+    vaultplainentry-ssh-alg vaultplainentry-passkey-alg vaultplainentry-totp-alg
+    vaultplainentry-totp-period vaultplainentry-totp-digits vaultplainentry-vol-id
+    vaultplainentry-prof-id vaultplainentry-label vaultplainentry-username
+    vaultplainentry-target vaultplainentry-path vaultplainentry-rp-id
+    vaultplainentry-webauthn-cred-id vaultplainentry-webauthn-user-handle vaultplainentry-secret
+    vlt-encode-entry-tlv vlt-decode-entry-tlv vlt-encode-dir-pt vlt-decode-dir-pt
+    vlt-canonical-hdr-bytes vlt-encode-record vlt-encode-image vlt-decode-image
+    ;; AOSVP1 policy structs & codecs
+    VaultCertAppRow make-vaultcertapprow vaultcertapprow-p
+    vaultcertapprow-dom-id vaultcertapprow-untrusted vaultcertapprow-sink-certified
+    vaultcertapprow-module-cid vaultcertapprow-app-id
+    VaultPolicy make-vaultpolicy vaultpolicy-p
+    vaultpolicy-profile-id vaultpolicy-flags vaultpolicy-kdf-mem-min vaultpolicy-kdf-mem-max
+    vaultpolicy-kdf-passes-min vaultpolicy-kdf-passes-max vaultpolicy-kdf-lanes-max
+    vaultpolicy-max-lease-uses vaultpolicy-max-lease-ms vaultpolicy-allowed-agents
+    vaultpolicy-certified-apps vaultpolicy-vaultd-net-grants
+    vlt-encode-policy vlt-decode-policy)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants & Shared Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; 8-byte AOSVLT1 container magic ("AOSVLT1\0").
+  (def AOSVLT1-MAGIC () -> str (cat "AOSVLT1" (bytes-byte 0)))
+  ;; Canonical AOSVLT1 container wire version.
+  (def AOSVLT1-VERSION () -> i64 1)
+  ;; Hard maximum AOSVLT1 wire image length (4 MiB).
+  (def AOSVLT1-MAX-WIRE-BYTES () -> i64 4194304)
+  ;; Hard maximum ciphertext bytes per entry record.
+  (def AOSVLT1-MAX-CT-BYTES () -> i64 8192)
+  ;; Header flag bit 0: hardware TPM-bound VMK wrap (requires PREREQ-KS).
+  (def AOSVLT1-FLAG-TPM () -> i64 1)
+  ;; Header flag bit 1: test-only low-cost Argon2id profile (rejected in production).
+  (def AOSVLT1-FLAG-TEST-KDF () -> i64 2)
+
+  ;; 7-byte AOSVP1 declarative policy magic ("AOSVP1\0").
+  (def AOSVP1-MAGIC () -> str (cat "AOSVP1" (bytes-byte 0)))
+  ;; Canonical AOSVP1 policy version.
+  (def AOSVP1-VERSION () -> i64 1)
+  ;; Hard maximum AOSVP1 policy wire length (64 KiB).
+  (def AOSVP1-MAX-WIRE-BYTES () -> i64 65536)
+  ;; Policy flag bits (bits 5..31 reserved, must be 0).
+  (def AOSVP1-FLAG-TEST-KDF () -> i64 1)
+  (def AOSVP1-FLAG-DEV-LOOPBACK () -> i64 2)
+  (def AOSVP1-FLAG-TPM-REQ () -> i64 4)
+  (def AOSVP1-FLAG-WASM-DISCLOSED () -> i64 8)
+  (def AOSVP1-FLAG-ALLOW-GET-QUERY () -> i64 16)
+
+  ;; Maximum unsigned 32-bit integer (2^32 - 1).
+  (def VLT-U32-MAX () -> i64 4294967295)
+  ;; API header injection kinds.
+  (def VLT-HDR-AUTH-BEARER () -> i64 1)
+  (def VLT-HDR-AUTH-BASIC () -> i64 2)
+  (def VLT-HDR-X-API-KEY () -> i64 3)
+  (def VLT-HDR-COOKIE () -> i64 4)
+  ;; Signing / TOTP algorithm discriminators (zero legacy algorithm name strings in vault code).
+  (def VLT-SSH-ED25519 () -> i64 1)
+  (def VLT-SSH-MLDSA65 () -> i64 2)
+  (def VLT-PK-ED25519 () -> i64 1)
+  (def VLT-PK-ES256 () -> i64 2)
+  (def VLT-TOTP-SHA256 () -> i64 1)
+  (def VLT-TOTP-SHA512 () -> i64 2)
+  (def VLT-TOTP-LEGACY () -> i64 3)
+
+  ;; Format a closed os.sys registry error string (`CODE: detail`).
+  (def vlt-err ((code str) (detail str)) -> str
+    (cat code ": " detail))
+
+  ;; Committed post-burn/post-debit error returned inside os-ok (never rolled back by os-trap).
+  (struct VaultCommittedErr (code str) (detail str) (indeterminate bool))
+
+  ;; Lowercase hex alphabet for SHA-256 digests.
+  (def- hex-char ((n i64)) -> i64
+    (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))
+
+  ;; Hex-encode bytes loop into !strbuf.
+  (def- hex-loop ((b str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (let* ((x (byte b i))
+             ((s1 !strbuf) (strbuf-push-byte! sb (hex-char (fxshr x 4)))))
+        (hex-loop b (fx+ i 1) n (strbuf-push-byte! s1 (hex-char (fxand x 15)))))))
+
+  ;; Convert raw byte string to lowercase hexadecimal.
+  (def vlt-bytes-to-hex ((b str)) -> str
+    (hex-loop b 0 (len b) (strbuf-new (fx* (len b) 2))))
+
+  ;; Push unsigned little-endian u16 into !strbuf.
+  (def- push-u16 ((sb !strbuf) (v i64)) -> !strbuf
+    (strbuf-push-u16! sb (fxand v 65535)))
+
+  ;; Push unsigned little-endian u32 into !strbuf.
+  (def- push-u32 ((sb !strbuf) (v i64)) -> !strbuf
+    (strbuf-push-u32! sb (fxand v 4294967295)))
+
+  ;; Push unsigned little-endian u64 (non-negative <= VLT-MAX-ID) into !strbuf.
+  (def- push-u64 ((sb !strbuf) (v i64)) -> !strbuf
+    (strbuf-push-u64! sb v))
+
+  ;; Push u16_le-prefixed byte/text field into !strbuf.
+  (def- push-len-bytes ((sb !strbuf) (s str)) -> !strbuf
+    (let (((s1 !strbuf) (push-u16 sb (len s))))
+      (strbuf-push-str! s1 s)))
+
+  ;; Direct bounds-checked u32_le & u64_le (<= 52-bit; returns -1 on top-12-bit overflow). Caller checks len upfront!
+  (def- u32-at ((b str) (pos i64)) -> i64 (bytes-u32-at b pos))
+
+  (def- u64-52-at ((b str) (pos i64)) -> i64
+    (let ((b6 (byte b (fx+ pos 6))) (b7 (byte b (fx+ pos 7))))
+      (if (or (not (fx= b7 0)) (fx> b6 15)) -1
+        (let ((hi (fxor (byte b (fx+ pos 4)) (fxor (fxshl (byte b (fx+ pos 5)) 8) (fxshl b6 16)))))
+          (fxor (u32-at b pos) (fxshl hi 32))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Text, Typed Origin, Zero-% Path, Query, App-ID & Base32 Normalizers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Typed canonical HTTPS origin (`host` lowercase DNS, explicit `port` 1..65535).
+  (struct VaultOrigin (host str) (port i64))
+
+  ;; Printable ASCII scan loop (0x20..0x7e).
+  (def- text-ascii-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((c (byte s i)))
+        (if (and (fx>= c 32) (fx<= c 126)) (text-ascii-loop s (fx+ i 1) n) nil))))
+
+  ;; True iff s has length <= max-len and contains only printable ASCII 0x20..0x7e.
+  (def vlt-text-ascii-p ((s str) (max-len i64)) -> bool
+    (and (fx<= (len s) max-len) (text-ascii-loop s 0 (len s))))
+
+  ;; True iff byte c is lowercase ASCII letter [a-z].
+  (def- lower-alpha-p ((c i64)) -> bool (and (fx>= c 97) (fx<= c 122)))
+  ;; True iff byte c is ASCII digit [0-9].
+  (def- digit-p ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
+  ;; True iff byte c is lowercase alphanumeric [a-z0-9].
+  (def- lower-alnum-p ((c i64)) -> bool (or (lower-alpha-p c) (digit-p c)))
+
+  ;; Validate one DNS label [start, end): len 1..63, [a-z0-9-], alnum start/end; returns all-digits flag.
+  (def- dns-label-scan ((h str) (i i64) (end i64) (all-dig bool)) -> (pair bool bool)
+    (if (fx>= i end) (cons t all-dig)
+      (let ((c (byte h i)))
+        (if (or (lower-alnum-p c) (fx= c 45))
+          (dns-label-scan h (fx+ i 1) end (and all-dig (digit-p c)))
+          (cons nil nil)))))
+
+  ;; Walk DNS hostname labels matching lib/os/net_url.aln strict rules (no all-digit or 0x- final label).
+  (def- dns-host-loop ((h str) (pos i64) (n i64) (labels i64)) -> bool
+    (if (fx>= pos n) (fx>= labels 1)
+      (let* ((dot (bytes-find-byte h pos 46))
+             (end (if (fx< dot 0) n dot))
+             (llen (fx- end pos))
+             (is-last (fx< dot 0)))
+        (cond
+          ((or (fx< llen 1) (fx> llen 63)) nil)
+          ((or (not (lower-alnum-p (byte h pos))) (not (lower-alnum-p (byte h (fx- end 1))))) nil)
+          ((and (not is-last) (fx= (fx+ end 1) n)) nil)
+          (t
+           (let ((sc (dns-label-scan h pos end t)))
+             (cond
+               ((not (car sc)) nil)
+               ((and is-last (cdr sc)) nil)
+               ((and is-last (fx>= llen 2) (fx= (byte h pos) 48) (fx= (byte h (fx+ pos 1)) 120)) nil)
+               (is-last t)
+               (t (dns-host-loop h (fx+ end 1) n (fx+ labels 1))))))))))
+
+  ;; True iff h is a strict canonical lowercase DNS hostname (1..253 bytes, matching lib/os/net_url.aln).
+  (def vlt-host-dns-valid-p ((h str)) -> bool
+    (let ((n (len h)))
+      (and (fx>= n 1) (fx<= n 253) (dns-host-loop h 0 n 0))))
+
+  ;; Parse decimal port string strictly (1..65535, no leading zero).
+  (def- parse-port-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let ((c (byte s i)))
+        (if (not (digit-p c)) -1
+          (let ((nxt (fx+ (fx* acc 10) (fx- c 48))))
+            (if (fx> nxt 65535) -1 (parse-port-loop s (fx+ i 1) n nxt)))))))
+
+  ;; Parse strict decimal port in [1, 65535].
+  (def- parse-port ((s str)) -> i64
+    (let ((n (len s)))
+      (if (or (fx< n 1) (fx> n 5) (fx= (byte s 0) 48)) -1
+        (let ((v (parse-port-loop s 0 n 0)))
+          (if (and (fx>= v 1) (fx<= v 65535)) v -1)))))
+
+  ;; Parse canonical HTTPS origin string (`https://host` or `https://host:port`) into typed VaultOrigin.
+  (def vlt-origin-parse ((raw str) (allow-dev-loopback bool)) -> (res/Result VaultOrigin str)
+    (let ((n (len raw)))
+      (cond
+        ((or (fx< n 9) (fx> n 320)) (res/Err "ERR_ARG: origin length out of bounds"))
+        ((not (string-eq-at raw 0 "https://")) (res/Err "ERR_ARG: vault origin must use https://"))
+        (t
+         (let* ((auth (sub raw 8 n))
+                (col (bytes-find-byte auth 0 58))
+                (host (if (fx< col 0) auth (sub auth 0 col)))
+                (port (if (fx< col 0) 443 (parse-port (sub auth (fx+ col 1) (len auth)))))
+                (host-ok (or (vlt-host-dns-valid-p host)
+                             (and allow-dev-loopback (equal host "127.0.0.1")))))
+           (cond
+             ((fx< port 1) (res/Err "ERR_ARG: invalid https port"))
+             ((not host-ok) (res/Err "ERR_ARG: invalid canonical dns host"))
+             (t (res/Ok (make-vaultorigin host port)))))))))
+
+  ;; Format typed VaultOrigin for canonical display (omitting :443, keeping non-default ports).
+  (def vlt-origin-display ((o VaultOrigin)) -> str
+    (if (fx= (vaultorigin-port o) 443)
+      (cat "https://" (vaultorigin-host o))
+      (cat "https://" (vaultorigin-host o) ":" (str (vaultorigin-port o)))))
+
+  ;; Exact typed equality on two VaultOrigin values.
+  (def vlt-origin-equal-p ((a VaultOrigin) (b VaultOrigin)) -> bool
+    (and (equal (vaultorigin-host a) (vaultorigin-host b))
+         (fx= (vaultorigin-port a) (vaultorigin-port b))))
+
+  ;; True iff byte c is in visible path subset [A-Za-z0-9._~/-] (excludes space, %, ?, #, \).
+  (def- path-byte-ok-p ((c i64)) -> bool
+    (or (and (fx>= c 65) (fx<= c 90))
+        (and (fx>= c 97) (fx<= c 122))
+        (and (fx>= c 48) (fx<= c 57))
+        (fx= c 45) (fx= c 46) (fx= c 47) (fx= c 95) (fx= c 126)))
+
+  ;; Scan path enforcing path-byte-ok-p, no "//", and no "/." or "/.." dot segments.
+  (def- path-scan-loop ((p str) (i i64) (n i64) (prev-slash bool)) -> bool
+    (if (fx>= i n) t
+      (let ((c (byte p i)))
+        (cond
+          ((not (path-byte-ok-p c)) nil)
+          ((and prev-slash (fx= c 47)) nil)
+          ((and prev-slash (fx= c 46)
+                (or (fx= (fx+ i 1) n)
+                    (fx= (byte p (fx+ i 1)) 47)
+                    (and (fx= (byte p (fx+ i 1)) 46)
+                         (or (fx= (fx+ i 2) n) (fx= (byte p (fx+ i 2)) 47)))))
+           nil)
+          (t (path-scan-loop p (fx+ i 1) n (fx= c 47)))))))
+
+  ;; True iff p is a strict zero-% visible-ASCII canonical path starting with "/" within max-len.
+  (def vlt-path-valid-p ((p str) (max-len i64)) -> bool
+    (let ((n (len p)))
+      (and (fx>= n 1) (fx<= n max-len) (fx= (byte p 0) 47) (path-scan-loop p 1 n t))))
+
+  ;; Segment-boundary prefix match: "/team" matches "/team" and "/team/1", NOT "/team2".
+  (def vlt-path-prefix-match-p ((req-path str) (prefix str)) -> bool
+    (let ((rn (len req-path)) (pn (len prefix)))
+      (cond
+        ((or (not (vlt-path-valid-p req-path 256)) (not (vlt-path-valid-p prefix 256))) nil)
+        ((equal req-path prefix) t)
+        ((equal prefix "/") t)
+        ((fx< rn pn) nil)
+        ((not (equal (sub req-path 0 pn) prefix)) nil)
+        (t (or (fx= (byte prefix (fx- pn 1)) 47)
+               (and (fx> rn pn) (fx= (byte req-path pn) 47)))))))
+
+  ;; Query byte scan loop for strict GET queries ([A-Za-z0-9._~=&-], zero %).
+  (def- query-scan-loop ((q str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((c (byte q i)))
+        (if (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))
+                (and (fx>= c 48) (fx<= c 57))
+                (fx= c 38) (fx= c 45) (fx= c 46) (fx= c 61) (fx= c 95) (fx= c 126))
+          (query-scan-loop q (fx+ i 1) n)
+          nil))))
+
+  ;; True iff query string q is empty or satisfies strict GET query policy.
+  (def vlt-query-valid-p ((q str) (allow-get-query bool) (method-mask i64)) -> bool
+    (let ((n (len q)))
+      (cond
+        ((fx= n 0) t)
+        ((or (not allow-get-query) (not (fx= method-mask 1)) (fx> n 256)) nil)
+        (t (query-scan-loop q 0 n)))))
+
+  ;; Scan app_id characters ([a-z0-9.-], alnum start/end, no "..").
+  (def- app-id-loop ((s str) (i i64) (n i64) (prev-dot bool)) -> bool
+    (if (fx>= i n) t
+      (let ((c (byte s i)))
+        (cond
+          ((and prev-dot (fx= c 46)) nil)
+          ((or (lower-alnum-p c) (fx= c 45) (fx= c 46)) (app-id-loop s (fx+ i 1) n (fx= c 46)))
+          (t nil)))))
+
+  ;; True iff s is a valid canonical AlienOS app_id (1..64 lowercase [a-z0-9.-]).
+  (def vlt-app-id-valid-p ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx>= n 1) (fx<= n 64)
+           (lower-alnum-p (byte s 0)) (lower-alnum-p (byte s (fx- n 1)))
+           (app-id-loop s 0 n nil))))
+
+  ;; Scan safe OS target name ([a-zA-Z0-9._-]).
+  (def- os-name-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((c (byte s i)))
+        (if (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))
+                (and (fx>= c 48) (fx<= c 57)) (fx= c 45) (fx= c 46) (fx= c 95))
+          (os-name-loop s (fx+ i 1) n)
+          nil))))
+
+  ;; True iff tstr is a canonical OS target (`os://<subkind>/<name>`).
+  (def vlt-os-target-valid-p ((tstr str)) -> bool
+    (let ((n (len tstr)))
+      (if (or (fx< n 8) (fx> n 80) (not (equal (sub tstr 0 5) "os://"))) nil
+        (let* ((rest (sub tstr 5 n))
+               (sl (bytes-find-byte rest 0 47)))
+          (if (fx<= sl 0) nil
+            (let ((subk (sub rest 0 sl)) (nm (sub rest (fx+ sl 1) (len rest))))
+              (and (or (equal subk "unlock") (equal subk "alienfs") (equal subk "wifi")
+                       (equal subk "ssh") (equal subk "recovery"))
+                   (fx>= (len nm) 1) (fx<= (len nm) 48)
+                   (os-name-loop nm 0 (len nm)))))))))
+
+  ;; Canonical 32-byte target digest binding (target-kind, canonical-target, enrolled-path).
+  (def vlt-target-digest ((target-kind i64) (canonical-target str) (enrolled-path str)) -> str
+    (let* (((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ 24 (fx+ (len canonical-target) (len enrolled-path))))
+                                            (cat "AOSVLT-TGT" (bytes-byte 0))))
+           ((sb1 !strbuf) (strbuf-push-byte! sb0 (fxand target-kind 255)))
+           ((sb2 !strbuf) (push-len-bytes sb1 canonical-target))
+           ((sb3 !strbuf) (push-len-bytes sb2 enrolled-path)))
+      (sha256 (strbuf-to-str sb3))))
+
+  ;; Normalize Base32 characters: strip spaces/hyphens, allow '=' ONLY as trailing padding, validate [A-Z2-7].
+  (def- b32-clean-loop ((s str) (i i64) (n i64) (seen-pad bool) (sb !strbuf)) -> (res/Result str str)
+    (if (fx>= i n) (res/Ok (strbuf-to-str sb))
+      (let* ((c (byte s i))
+             (u (if (and (fx>= c 97) (fx<= c 122)) (fx- c 32) c)))
+        (cond
+          ((or (fx= c 32) (fx= c 45) (fx= c 9)) (b32-clean-loop s (fx+ i 1) n seen-pad sb))
+          ((fx= c 61) (b32-clean-loop s (fx+ i 1) n t sb))
+          ((and (not seen-pad) (or (and (fx>= u 65) (fx<= u 90)) (and (fx>= u 50) (fx<= u 55))))
+           (b32-clean-loop s (fx+ i 1) n nil (strbuf-push-byte! sb u)))
+          (t (res/Err "ERR_ARG: invalid or embedded-padding Base32 character in TOTP secret"))))))
+
+  ;; Append k '=' padding bytes to !strbuf.
+  (def- push-pad ((sb !strbuf) (k i64)) -> str
+    (if (fx<= k 0) (strbuf-to-str sb) (push-pad (strbuf-push-byte! sb 61) (fx- k 1))))
+
+  ;; Normalize an enrollment Base32 TOTP secret to canonical padded uppercase RFC 4648 Base32.
+  (def vlt-base32-normalize ((raw str)) -> (res/Result str str)
+    (if (or (fx< (len raw) 1) (fx> (len raw) 256))
+      (res/Err "ERR_ARG: Base32 TOTP secret length out of bounds")
+      (match (b32-clean-loop raw 0 (len raw) nil (strbuf-new (fx+ (len raw) 8)))
+        ((res/Err e) (res/Err e))
+        ((res/Ok clean)
+         (let* ((cn (len clean)) (rem (fxmod cn 8)))
+           (cond
+             ((or (fx< cn 26) (fx= rem 1) (fx= rem 3) (fx= rem 6))
+              (res/Err "ERR_ARG: Base32 TOTP secret too short or invalid quantum"))
+             ((fx= rem 0) (res/Ok clean))
+             (t (res/Ok (push-pad (strbuf-push-str! (strbuf-new (fx+ cn 8)) clean) (fx- 8 rem))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. AOSVLT1 Wire Structs & Canonical Binary Codecs (Section 4.2)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Unencrypted outer AOSVLT1 header (authenticated by trailing header_tag).
+  (struct VaultHeader
+    (flags i64) (vault-uuid str) (vault-gen i64) (next-entry-id i64)
+    (kdf-mem-kib i64) (kdf-passes i64) (kdf-lanes i64) (kdf-salt str)
+    (vmk-wrap-nonce str) (wrapped-vmk str) (hdr-nonce str)
+    (entry-count i64) (audit-head str) (dir-nonce str) (dir-ct-len i64))
+
+  ;; One opaque encrypted entry record inside AOSVLT1.
+  (struct VaultWireRecord
+    (entry-id i64) (policy-ver i64) (sign-count i64) (nonce str) (ct str))
+
+  ;; Complete AOSVLT1 wire image.
+  (struct VaultWireImage
+    (hdr VaultHeader) (dir-ct str) (records (list VaultWireRecord)) (header-tag str))
+
+  ;; Decrypted canonical entry TLV payload (all policy/display/secret fields authenticated).
+  (struct VaultPlainEntry
+    (category i64) (cred-kind i64) (conf-cls i64) (delegable i64)
+    (group-id i64) (rec-flags i64) (updated-ms i64)
+    (method-mask i64) (header-kind i64) (ssh-alg i64) (passkey-alg i64)
+    (totp-alg i64) (totp-period i64) (totp-digits i64) (vol-id i64) (prof-id i64)
+    (label str) (username str) (target str) (path str)
+    (rp-id str) (webauthn-cred-id str) (webauthn-user-handle str) (secret str))
+
+  ;; True iff target string matches canonical scheme prefix for entry category.
+  (def- target-scheme-valid-p ((cat i64) (tgt str)) -> bool
+    (let ((n (len tgt)))
+      (cond
+        ((fx= cat 1) (and (fx>= n 6) (string-eq-at tgt 0 "os://")))
+        ((fx= cat 2) (and (fx>= n 7) (string-eq-at tgt 0 "app://")))
+        ((fx= cat 3) (and (fx>= n 9) (string-eq-at tgt 0 "https://")))
+        (t nil))))
+
+  ;; True iff kind stores a text secret requiring printable ASCII bytes.
+  (def- text-secret-kind-p ((k i64)) -> bool
+    (or (fx= k 5) (fx= k 6) (fx= k 7) (fx= k 8) (fx= k 11)))
+
+  ;; Validate kind-specific TLV constraints and unused-zero invariants.
+  (def- plain-entry-valid-p ((e VaultPlainEntry)) -> bool
+    (let* ((cat (vaultplainentry-category e)) (k (vaultplainentry-cred-kind e))
+           (del (vaultplainentry-delegable e)) (sec (vaultplainentry-secret e))
+           (pth (vaultplainentry-path e)) (tgt (vaultplainentry-target e))
+           (vid (vaultplainentry-vol-id e)) (pid (vaultplainentry-prof-id e))
+           (sn (len sec)))
+      (and (fx= (vaultplainentry-conf-cls e) 3)
+           (fx= (vaultplainentry-rec-flags e) 0)
+           (va/os-vlt-flag-p del)
+           (va/os-vlt-valid-ts-p (vaultplainentry-group-id e))
+           (va/os-vlt-valid-ts-p (vaultplainentry-updated-ms e))
+           (vlt-text-ascii-p (vaultplainentry-label e) 64)
+           (vlt-text-ascii-p (vaultplainentry-username e) 128)
+           (vlt-text-ascii-p tgt 320)
+           (target-scheme-valid-p cat tgt)
+           (or (fx= (len pth) 0) (vlt-path-valid-p pth 256))
+           (vlt-text-ascii-p (vaultplainentry-rp-id e) 253)
+           (fx<= (len (vaultplainentry-webauthn-cred-id e)) 64)
+           (fx<= (len (vaultplainentry-webauthn-user-handle e)) 64)
+           (fx>= sn 1) (fx<= sn 4096)
+           (or (not (text-secret-kind-p k)) (vlt-text-ascii-p sec 4096))
+           (fx>= vid 0) (fx<= vid (VLT-U32-MAX))
+           (fx>= pid 0) (fx<= pid (VLT-U32-MAX))
+           (or (and (fx= cat 1) (fx= del 0) (fx>= k 1) (fx<= k 5))
+               (and (fx= cat 2) (or (fx= k 6) (fx= k 7)))
+               (and (fx= cat 3) (fx>= k 8) (fx<= k 11)))
+           (or (fx= k 4) (fx= (vaultplainentry-ssh-alg e) 0))
+           (or (not (fx= k 4)) (and (or (fx= (vaultplainentry-ssh-alg e) 1) (fx= (vaultplainentry-ssh-alg e) 2))
+                                    (fx= sn 32)))
+           (or (fx= k 9) (and (fx= (vaultplainentry-passkey-alg e) 0)
+                              (fx= (len (vaultplainentry-rp-id e)) 0)
+                              (fx= (len (vaultplainentry-webauthn-cred-id e)) 0)
+                              (fx= (len (vaultplainentry-webauthn-user-handle e)) 0)))
+           (or (not (fx= k 9)) (and (or (fx= (vaultplainentry-passkey-alg e) 1) (fx= (vaultplainentry-passkey-alg e) 2))
+                                    (fx= sn 32)
+                                    (fx>= (len (vaultplainentry-webauthn-cred-id e)) 16)
+                                    (fx>= (len (vaultplainentry-webauthn-user-handle e)) 1)))
+           (or (fx= k 10) (and (fx= (vaultplainentry-totp-alg e) 0)
+                               (fx= (vaultplainentry-totp-period e) 0)
+                               (fx= (vaultplainentry-totp-digits e) 0)))
+           (or (not (fx= k 10)) (and (fx>= (vaultplainentry-totp-alg e) 1) (fx<= (vaultplainentry-totp-alg e) 3)
+                                     (or (fx= (vaultplainentry-totp-period e) 30) (fx= (vaultplainentry-totp-period e) 60))
+                                     (or (fx= (vaultplainentry-totp-digits e) 6) (fx= (vaultplainentry-totp-digits e) 8))
+                                     (fx>= sn 16) (fx<= sn 64)))
+           (or (fx= k 11) (and (fx= (vaultplainentry-method-mask e) 0) (fx= (vaultplainentry-header-kind e) 0)))
+           (or (not (fx= k 11)) (and (fx>= (vaultplainentry-method-mask e) 1) (fx<= (vaultplainentry-method-mask e) 31)
+                                     (fx>= (vaultplainentry-header-kind e) 1) (fx<= (vaultplainentry-header-kind e) 4)))
+           (or (fx= k 2) (fx= vid 0))
+           (or (not (fx= k 2)) (fx> vid 0))
+           (or (fx= k 3) (fx= pid 0))
+           (or (not (fx= k 3)) (fx> pid 0)))))
+
+  ;; Encode canonical decrypted entry TLV (rec_ver = 1) after validating every field.
+  (def vlt-encode-entry-tlv ((e VaultPlainEntry)) -> (res/Result str str)
+    (if (not (plain-entry-valid-p e))
+      (res/Err "ERR_ARG: VaultPlainEntry violates canonical kind/field invariants")
+      (let* (((s0 !strbuf) (strbuf-new 256))
+             ((s1 !strbuf) (strbuf-push-byte! s0 1))
+             ((s2 !strbuf) (strbuf-push-byte! s1 (vaultplainentry-category e)))
+             ((s3 !strbuf) (strbuf-push-byte! s2 (vaultplainentry-cred-kind e)))
+             ((s4 !strbuf) (strbuf-push-byte! s3 (vaultplainentry-conf-cls e)))
+             ((s5 !strbuf) (strbuf-push-byte! s4 (vaultplainentry-delegable e)))
+             ((s6 !strbuf) (push-u64 s5 (vaultplainentry-group-id e)))
+             ((s7 !strbuf) (push-u32 s6 (vaultplainentry-rec-flags e)))
+             ((s8 !strbuf) (push-u64 s7 (vaultplainentry-updated-ms e)))
+             ((s9 !strbuf) (push-u32 s8 (vaultplainentry-method-mask e)))
+             ((s10 !strbuf) (strbuf-push-byte! s9 (vaultplainentry-header-kind e)))
+             ((s11 !strbuf) (strbuf-push-byte! s10 (vaultplainentry-ssh-alg e)))
+             ((s12 !strbuf) (strbuf-push-byte! s11 (vaultplainentry-passkey-alg e)))
+             ((s13 !strbuf) (strbuf-push-byte! s12 (vaultplainentry-totp-alg e)))
+             ((s14 !strbuf) (push-u16 s13 (vaultplainentry-totp-period e)))
+             ((s15 !strbuf) (strbuf-push-byte! s14 (vaultplainentry-totp-digits e)))
+             ((s16 !strbuf) (push-u32 s15 (vaultplainentry-vol-id e)))
+             ((s17 !strbuf) (push-u32 s16 (vaultplainentry-prof-id e)))
+             ((s18 !strbuf) (push-len-bytes s17 (vaultplainentry-label e)))
+             ((s19 !strbuf) (push-len-bytes s18 (vaultplainentry-username e)))
+             ((s20 !strbuf) (push-len-bytes s19 (vaultplainentry-target e)))
+             ((s21 !strbuf) (push-len-bytes s20 (vaultplainentry-path e)))
+             ((s22 !strbuf) (push-len-bytes s21 (vaultplainentry-rp-id e)))
+             ((s23 !strbuf) (push-len-bytes s22 (vaultplainentry-webauthn-cred-id e)))
+             ((s24 !strbuf) (push-len-bytes s23 (vaultplainentry-webauthn-user-handle e)))
+             ((s25 !strbuf) (push-len-bytes s24 (vaultplainentry-secret e))))
+        (res/Ok (strbuf-to-str s25)))))
+
+  ;; Compute end offset of u16_le-prefixed field at b[pos..bn) bounded by max-len, or -1 on truncation/overflow.
+  (def- len-field-end ((b str) (pos i64) (bn i64) (max-len i64)) -> i64
+    (if (or (fx< pos 0) (fx> (fx+ pos 2) bn))
+      -1
+      (let* ((fl (fxor (byte b pos) (fxshl (byte b (fx+ pos 1)) 8)))
+             (end (fx+ (fx+ pos 2) fl)))
+        (if (or (fx> fl max-len) (fx> end bn)) -1 end))))
+
+  ;; Decode trailing variable-length TLV fields with zero intermediate Result/pair allocations.
+  (def- decode-entry-tail ((b str) (pos i64) (cat i64) (kind i64) (ccls i64) (del i64)
+                           (gid i64) (rfl i64) (ums i64) (mm i64) (hk i64) (sa i64)
+                           (pa i64) (ta i64) (tp i64) (td i64) (vid i64) (pid i64))
+      -> (res/Result VaultPlainEntry str)
+    (let* ((bn (len b))
+           (e0 (len-field-end b pos bn 64))
+           (e1 (len-field-end b e0 bn 128))
+           (e2 (len-field-end b e1 bn 320))
+           (e3 (len-field-end b e2 bn 256))
+           (e4 (len-field-end b e3 bn 253))
+           (e5 (len-field-end b e4 bn 64))
+           (e6 (len-field-end b e5 bn 64))
+           (e7 (len-field-end b e6 bn 4096)))
+      (cond
+        ((fx< e7 0) (res/Err "ERR_CORRUPT: truncated or oversized entry TLV field"))
+        ((not (fx= e7 bn)) (res/Err "ERR_CORRUPT: trailing bytes in entry TLV"))
+        (t
+         (let ((e (make-vaultplainentry cat kind ccls del gid rfl ums mm hk sa pa ta tp td vid pid
+                                        (sub b (fx+ pos 2) e0) (sub b (fx+ e0 2) e1)
+                                        (sub b (fx+ e1 2) e2) (sub b (fx+ e2 2) e3)
+                                        (sub b (fx+ e3 2) e4) (sub b (fx+ e4 2) e5)
+                                        (sub b (fx+ e5 2) e6) (sub b (fx+ e6 2) e7))))
+           (if (plain-entry-valid-p e) (res/Ok e)
+             (res/Err "ERR_CORRUPT: decoded entry TLV violates invariants")))))))
+
+  ;; Decode canonical entry TLV (rec_ver = 1), rejecting trailing bytes and invalid fields.
+  (def vlt-decode-entry-tlv ((b str)) -> (res/Result VaultPlainEntry str)
+    (if (fx< (len b) 60)
+      (res/Err "ERR_CORRUPT: entry TLV shorter than fixed header")
+      (let* ((ver (byte b 0)) (gid (u64-52-at b 5)) (ums (u64-52-at b 17)))
+        (cond
+          ((not (fx= ver 1)) (res/Err "ERR_CORRUPT: unsupported entry TLV version"))
+          ((or (fx< gid 0) (fx< ums 0)) (res/Err "ERR_CORRUPT: u64 exceeds 52-bit ACC_MAX_ID"))
+          (t (decode-entry-tail b 44 (byte b 1) (byte b 2) (byte b 3) (byte b 4)
+                                gid (u32-at b 13) ums (u32-at b 25)
+                                (byte b 29) (byte b 30) (byte b 31) (byte b 32)
+                                (fxor (byte b 33) (fxshl (byte b 34) 8)) (byte b 35)
+                                (u32-at b 36) (u32-at b 40)))))))
+
+  ;; Encode redacted VaultEntrySummary list into canonical dir_pt bytes, checking decoder caps.
+  (def- encode-dir-loop ((xs (list ui/VaultEntrySummary)) (sb !strbuf)) -> (res/Result str str)
+    (if (null xs) (res/Ok (strbuf-to-str sb))
+      (let ((x (car xs)))
+        (if (or (fx> (len (ui/vaultentrysummary-label x)) 64)
+                (fx> (len (ui/vaultentrysummary-username x)) 128)
+                (fx> (len (ui/vaultentrysummary-target x)) 320)
+                (fx> (len (ui/vaultentrysummary-path x)) 256))
+          (res/Err "ERR_ARG: directory summary field exceeds wire cap")
+          (let* (((s1 !strbuf) (push-u64 sb (ui/vaultentrysummary-entry-id x)))
+                 ((s2 !strbuf) (push-u64 s1 (ui/vaultentrysummary-policy-ver x)))
+                 ((s3 !strbuf) (push-u64 s2 (ui/vaultentrysummary-group-id x)))
+                 ((s4 !strbuf) (strbuf-push-byte! s3 (ui/vaultentrysummary-category x)))
+                 ((s5 !strbuf) (strbuf-push-byte! s4 (ui/vaultentrysummary-cred-kind x)))
+                 ((s6 !strbuf) (strbuf-push-byte! s5 (if (ui/vaultentrysummary-delegable x) 1 0)))
+                 ((s7 !strbuf) (push-u32 s6 (ui/vaultentrysummary-health-flags x)))
+                 ((s8 !strbuf) (push-u64 s7 (ui/vaultentrysummary-updated-ms x)))
+                 ((s9 !strbuf) (push-len-bytes s8 (ui/vaultentrysummary-label x)))
+                 ((s10 !strbuf) (push-len-bytes s9 (ui/vaultentrysummary-username x)))
+                 ((s11 !strbuf) (push-len-bytes s10 (ui/vaultentrysummary-target x)))
+                 ((s12 !strbuf) (push-len-bytes s11 (ui/vaultentrysummary-path x))))
+            (encode-dir-loop (cdr xs) s12))))))
+
+  ;; Encode canonical encrypted directory plaintext dir_pt.
+  (def vlt-encode-dir-pt ((xs (list ui/VaultEntrySummary))) -> (res/Result str str)
+    (if (fx> (len xs) (ui/VLT-MAX-ENTRIES))
+      (res/Err "ERR_LIMIT: directory exceeds VLT-MAX-ENTRIES")
+      (encode-dir-loop xs (push-u32 (strbuf-new 256) (len xs)))))
+
+  ;; Decode one VaultEntrySummary row from dir_pt (39 B fixed prefix + 4 length-prefixed strings).
+  (def- decode-dir-one ((b str) (pos i64)) -> (res/Result (pair ui/VaultEntrySummary i64) str)
+    (if (fx> (fx+ pos 39) (len b)) (res/Err "ERR_CORRUPT: truncated dir row")
+      (let* ((eid (u64-52-at b pos)) (pv (u64-52-at b (fx+ pos 8))) (gid (u64-52-at b (fx+ pos 16)))
+             (cat (byte b (fx+ pos 24))) (k (byte b (fx+ pos 25))) (del (byte b (fx+ pos 26)))
+             (hf (u32-at b (fx+ pos 27))) (um (u64-52-at b (fx+ pos 31))))
+        (cond
+          ((or (fx< eid 0) (fx< pv 0) (fx< gid 0) (fx< um 0))
+           (res/Err "ERR_CORRUPT: u64 exceeds 52-bit ACC_MAX_ID"))
+          ((not (va/os-vlt-flag-p del))
+           (res/Err "ERR_CORRUPT: non-canonical delegable flag in dir_pt"))
+          (t
+           (let* ((bn (len b)) (p0 (fx+ pos 39))
+                  (e0 (len-field-end b p0 bn 64)) (e1 (len-field-end b e0 bn 128))
+                  (e2 (len-field-end b e1 bn 320)) (e3 (len-field-end b e2 bn 256)))
+             (if (fx< e3 0)
+               (res/Err "ERR_CORRUPT: truncated or oversized dir row field")
+               (res/Ok (cons (ui/make-vaultentrysummary
+                               eid pv gid cat k (sub b (fx+ p0 2) e0) (sub b (fx+ e0 2) e1)
+                               (sub b (fx+ e1 2) e2) (sub b (fx+ e2 2) e3) (fx= del 1) hf um 0)
+                             e3)))))))))
+
+  ;; Decode n directory rows in strictly ascending entry_id order.
+  (def- decode-dir-loop ((b str) (pos i64) (rem i64) (prev-id i64) (acc (list ui/VaultEntrySummary)))
+      -> (res/Result (list ui/VaultEntrySummary) str)
+    (if (fx<= rem 0)
+      (if (fx= pos (len b)) (res/Ok (reverse acc)) (res/Err "ERR_CORRUPT: trailing bytes in dir_pt"))
+      (match (decode-dir-one b pos)
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr)
+         (let ((eid (ui/vaultentrysummary-entry-id (car pr))))
+           (if (or (not (va/os-vlt-valid-id-p eid)) (fx<= eid prev-id))
+             (res/Err "ERR_CORRUPT: unsorted or invalid entry_id in dir_pt")
+             (decode-dir-loop b (cdr pr) (fx- rem 1) eid (cons (car pr) acc))))))))
+
+  ;; Decode canonical dir_pt bytes into redacted VaultEntrySummary list.
+  (def vlt-decode-dir-pt ((b str)) -> (res/Result (list ui/VaultEntrySummary) str)
+    (if (fx< (len b) 4)
+      (res/Err "ERR_CORRUPT: truncated u32")
+      (let ((cnt (u32-at b 0)))
+        (if (fx> cnt (ui/VLT-MAX-ENTRIES))
+          (res/Err "ERR_CORRUPT: dir_pt entry_count exceeds VLT-MAX-ENTRIES")
+          (decode-dir-loop b 4 cnt 0 nil)))))
+
+  ;; Serialize canonical_hdr_bytes (exact header prefix magic[8]..dir_ct_len before dir_ct).
+  (def vlt-canonical-hdr-bytes ((h VaultHeader)) -> (res/Result str str)
+    (let ((wlen (len (vaultheader-wrapped-vmk h)))
+          (tpm-p (not (fx= (fxand (vaultheader-flags h) (AOSVLT1-FLAG-TPM)) 0))))
+      (cond
+        ((not (fx= (fxand (vaultheader-flags h) 4294967292) 0))
+         (res/Err "ERR_CORRUPT: reserved header flag bits non-zero"))
+        ((or (not (fx= (len (vaultheader-vault-uuid h)) 16))
+             (not (fx= (len (vaultheader-kdf-salt h)) 16))
+             (not (fx= (len (vaultheader-vmk-wrap-nonce h)) 12))
+             (not (fx= (len (vaultheader-hdr-nonce h)) 12))
+             (not (fx= (len (vaultheader-audit-head h)) 32))
+             (not (fx= (len (vaultheader-dir-nonce h)) 12)))
+         (res/Err "ERR_CORRUPT: invalid fixed field length in VaultHeader"))
+        ((or (not (va/os-vlt-valid-id-p (vaultheader-vault-gen h)))
+             (not (va/os-vlt-valid-id-p (vaultheader-next-entry-id h)))
+             (fx< (vaultheader-entry-count h) 0)
+             (fx> (vaultheader-entry-count h) (ui/VLT-MAX-ENTRIES))
+             (fx< (vaultheader-dir-ct-len h) 16)
+             (fx> (vaultheader-dir-ct-len h) 262144))
+         (res/Err "ERR_CORRUPT: VaultHeader counter or dir_ct_len out of range"))
+        ((or (and (not tpm-p) (not (fx= wlen 48))) (and tpm-p (or (fx< wlen 48) (fx> wlen 256))))
+         (res/Err "ERR_CORRUPT: wrapped_vmk length mismatch for flags"))
+        (t
+         (let* (((s0 !strbuf) (strbuf-push-str! (strbuf-new 256) (AOSVLT1-MAGIC)))
+                ((s1 !strbuf) (push-u32 s0 (AOSVLT1-VERSION)))
+                ((s2 !strbuf) (push-u32 s1 (vaultheader-flags h)))
+                ((s3 !strbuf) (strbuf-push-str! s2 (vaultheader-vault-uuid h)))
+                ((s4 !strbuf) (push-u64 s3 (vaultheader-vault-gen h)))
+                ((s5 !strbuf) (push-u64 s4 (vaultheader-next-entry-id h)))
+                ((s6 !strbuf) (push-u32 s5 (vaultheader-kdf-mem-kib h)))
+                ((s7 !strbuf) (push-u32 s6 (vaultheader-kdf-passes h)))
+                ((s8 !strbuf) (push-u32 s7 (vaultheader-kdf-lanes h)))
+                ((s9 !strbuf) (strbuf-push-str! s8 (vaultheader-kdf-salt h)))
+                ((s10 !strbuf) (strbuf-push-str! s9 (vaultheader-vmk-wrap-nonce h)))
+                ((s11 !strbuf) (push-u32 s10 wlen))
+                ((s12 !strbuf) (strbuf-push-str! s11 (vaultheader-wrapped-vmk h)))
+                ((s13 !strbuf) (strbuf-push-str! s12 (vaultheader-hdr-nonce h)))
+                ((s14 !strbuf) (push-u32 s13 (vaultheader-entry-count h)))
+                ((s15 !strbuf) (strbuf-push-str! s14 (vaultheader-audit-head h)))
+                ((s16 !strbuf) (strbuf-push-str! s15 (vaultheader-dir-nonce h)))
+                ((s17 !strbuf) (push-u32 s16 (vaultheader-dir-ct-len h))))
+           (res/Ok (strbuf-to-str s17)))))))
+
+  ;; Encode one VaultWireRecord cleanly.
+  (def vlt-encode-record ((r VaultWireRecord)) -> (res/Result str str)
+    (let ((cn (len (vaultwirerecord-ct r))))
+      (if (or (not (va/os-vlt-valid-id-p (vaultwirerecord-entry-id r)))
+              (not (va/os-vlt-valid-id-p (vaultwirerecord-policy-ver r)))
+              (fx< (vaultwirerecord-sign-count r) 0) (fx> (vaultwirerecord-sign-count r) (VLT-U32-MAX))
+              (not (fx= (len (vaultwirerecord-nonce r)) 12))
+              (fx< cn 16) (fx> cn (AOSVLT1-MAX-CT-BYTES)))
+        (res/Err "ERR_CORRUPT: invalid VaultWireRecord fields")
+        (let* (((s0 !strbuf) (push-u64 (strbuf-new (fx+ 36 cn)) (vaultwirerecord-entry-id r)))
+               ((s1 !strbuf) (push-u64 s0 (vaultwirerecord-policy-ver r)))
+               ((s2 !strbuf) (push-u32 s1 (vaultwirerecord-sign-count r)))
+               ((s3 !strbuf) (strbuf-push-str! s2 (vaultwirerecord-nonce r)))
+               ((s4 !strbuf) (push-u32 s3 cn))
+               ((s5 !strbuf) (strbuf-push-str! s4 (vaultwirerecord-ct r))))
+          (res/Ok (strbuf-to-str s5))))))
+
+  ;; Append records verifying strictly ascending entry_id < next_entry_id.
+  (def- encode-recs-loop ((rs (list VaultWireRecord)) (prev-id i64) (next-id i64) (sb !strbuf))
+      -> (res/Result str str)
+    (if (null rs) (res/Ok (strbuf-to-str sb))
+      (let* ((r (car rs)) (eid (vaultwirerecord-entry-id r)))
+        (if (or (fx<= eid prev-id) (fx>= eid next-id))
+          (res/Err "ERR_CORRUPT: record entry_id unsorted or >= next_entry_id")
+          (match (vlt-encode-record r)
+            ((res/Err e) (res/Err e))
+            ((res/Ok rb) (encode-recs-loop (cdr rs) eid next-id (strbuf-push-str! sb rb))))))))
+
+  ;; Encode complete AOSVLT1 wire image with hard 4 MiB ceiling.
+  (def vlt-encode-image ((img VaultWireImage)) -> (res/Result str str)
+    (let ((h (vaultwireimage-hdr img)) (dct (vaultwireimage-dir-ct img))
+          (rs (vaultwireimage-records img)) (tag (vaultwireimage-header-tag img)))
+      (cond
+        ((not (fx= (len dct) (vaultheader-dir-ct-len h)))
+         (res/Err "ERR_CORRUPT: dir_ct length mismatch"))
+        ((not (fx= (len rs) (vaultheader-entry-count h)))
+         (res/Err "ERR_CORRUPT: record count mismatch"))
+        ((not (fx= (len tag) 16))
+         (res/Err "ERR_CORRUPT: header_tag must be 16 bytes"))
+        (t
+         (match (vlt-canonical-hdr-bytes h)
+           ((res/Err e) (res/Err e))
+           ((res/Ok hb)
+            (match (encode-recs-loop rs 0 (vaultheader-next-entry-id h)
+                                     (strbuf-push-str! (strbuf-push-str! (strbuf-new 512) hb) dct))
+              ((res/Err e) (res/Err e))
+              ((res/Ok body)
+               (let ((full (cat body tag)))
+                 (if (fx> (len full) (AOSVLT1-MAX-WIRE-BYTES))
+                   (res/Err "ERR_SIZE: AOSVLT1 image exceeds 4 MiB")
+                   (res/Ok full)))))))))))
+
+  ;; Decode n records verifying strictly ascending entry_id < next_entry_id (36 B fixed header per record).
+  (def- decode-recs-loop ((b str) (pos i64) (rem i64) (prev-id i64) (next-id i64) (acc (list VaultWireRecord))) -> (res/Result (pair (list VaultWireRecord) i64) str)
+    (cond
+      ((fx<= rem 0) (res/Ok (cons (reverse acc) pos)))
+      ((fx> (fx+ pos 36) (len b))
+       (res/Err "ERR_CORRUPT: truncated record header"))
+      (t
+       (let* ((eid (u64-52-at b pos)) (pv (u64-52-at b (fx+ pos 8)))
+              (sc (u32-at b (fx+ pos 16))) (nn (sub b (fx+ pos 20) (fx+ pos 32)))
+              (cl (u32-at b (fx+ pos 32))) (p1 (fx+ pos 36)))
+         (cond
+           ((or (not (va/os-vlt-valid-id-p eid)) (fx<= eid prev-id) (fx>= eid next-id)
+                (not (va/os-vlt-valid-id-p pv)))
+            (res/Err "ERR_CORRUPT: invalid or unsorted entry_id/policy_ver"))
+           ((or (fx< cl 16) (fx> cl (AOSVLT1-MAX-CT-BYTES)) (fx> (fx+ p1 cl) (len b)))
+            (res/Err "ERR_CORRUPT: record ct_len out of range"))
+           (t
+            (decode-recs-loop b (fx+ p1 cl) (fx- rem 1) eid next-id
+                              (cons (make-vaultwirerecord eid pv sc nn (sub b p1 (fx+ p1 cl))) acc))))))))
+
+  ;; Decode AOSVLT1 body after 76-byte fixed header prefix (flat bounds checks, zero nested Result churn).
+  (def- decode-image-tail ((b str) (pos i64) (fl i64) (uuid str) (vgen i64) (nid i64)
+                           (km i64) (kp i64) (kl i64) (salt str)) -> (res/Result VaultWireImage str)
+    (let* ((blen (len b))
+           (tpm-p (not (fx= (fxand fl (AOSVLT1-FLAG-TPM)) 0))))
+      (if (fx> (fx+ pos 16) blen) (res/Err "ERR_CORRUPT: truncated wrapped_vmk header")
+        (let* ((wn (sub b pos (fx+ pos 12)))
+               (wl (u32-at b (fx+ pos 12)))
+               (p-wv (fx+ pos 16))
+               (p-hn (fx+ p-wv wl))
+               (p-dct (fx+ p-hn 64)))
+          (cond
+            ((or (and (not tpm-p) (not (fx= wl 48))) (and tpm-p (or (fx< wl 48) (fx> wl 256))))
+             (res/Err "ERR_CORRUPT: invalid wrapped_vmk length"))
+            ((fx> p-dct blen) (res/Err "ERR_CORRUPT: truncated AOSVLT1 header tail"))
+            (t
+             (let* ((wv (sub b p-wv p-hn))
+                    (hn (sub b p-hn (fx+ p-hn 12)))
+                    (ec (u32-at b (fx+ p-hn 12)))
+                    (ah (sub b (fx+ p-hn 16) (fx+ p-hn 48)))
+                    (dn (sub b (fx+ p-hn 48) (fx+ p-hn 60)))
+                    (dl (u32-at b (fx+ p-hn 60))))
+               (if (or (fx> ec (ui/VLT-MAX-ENTRIES)) (fx< dl 16) (fx> dl 262144) (fx> (fx+ p-dct dl) blen))
+                 (res/Err "ERR_CORRUPT: entry_count or dir_ct_len out of range")
+                 (let ((dct (sub b p-dct (fx+ p-dct dl))))
+                   (match (decode-recs-loop b (fx+ p-dct dl) ec 0 nid nil)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok r-rs)
+                      (let ((pt (cdr r-rs)))
+                        (if (not (fx= (fx+ pt 16) blen))
+                          (res/Err "ERR_CORRUPT: missing or trailing bytes around header_tag")
+                          (let ((h (make-vaultheader fl uuid vgen nid km kp kl salt wn wv hn ec ah dn dl)))
+                            (res/Ok (make-vaultwireimage h dct (car r-rs) (sub b pt blen)))))))))))))))))
+
+  ;; Decode complete AOSVLT1 wire image with strict bounds and zero trailing bytes.
+  (def vlt-decode-image ((b str)) -> (res/Result VaultWireImage str)
+    (cond
+      ((or (fx< (len b) 140) (fx> (len b) (AOSVLT1-MAX-WIRE-BYTES)))
+       (res/Err "ERR_CORRUPT: AOSVLT1 image size out of bounds"))
+      ((not (equal (sub b 0 8) (AOSVLT1-MAGIC)))
+       (res/Err "ERR_CORRUPT: bad AOSVLT1 magic"))
+      ((not (fx= (u32-at b 8) (AOSVLT1-VERSION)))
+       (res/Err "ERR_CORRUPT: unsupported AOSVLT1 version"))
+      (t
+       (let* ((fl (u32-at b 12))
+              (vg (u64-52-at b 32))
+              (ni (u64-52-at b 40)))
+         (cond
+           ((not (fx= (fxand fl 4294967292) 0))
+            (res/Err "ERR_CORRUPT: reserved AOSVLT1 flags set"))
+           ((or (not (va/os-vlt-valid-id-p vg)) (not (va/os-vlt-valid-id-p ni)))
+            (res/Err "ERR_CORRUPT: invalid vault_gen or next_entry_id"))
+           (t
+            (decode-image-tail b 76 fl (sub b 16 32) vg ni
+                               (u32-at b 48) (u32-at b 52) (u32-at b 56) (sub b 60 76))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. AOSVP1 Policy Structs & Canonical Binary Codec (Section 4.2)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Certified native app row inside AOSVP1.
+  (struct VaultCertAppRow
+    (dom-id i64) (untrusted i64) (sink-certified i64) (module-cid str) (app-id str))
+
+  ;; Declarative AOSVP1 vault security policy.
+  (struct VaultPolicy
+    (profile-id i64) (flags i64)
+    (kdf-mem-min i64) (kdf-mem-max i64)
+    (kdf-passes-min i64) (kdf-passes-max i64) (kdf-lanes-max i64)
+    (max-lease-uses i64) (max-lease-ms i64)
+    (allowed-agents (list i64)) (certified-apps (list VaultCertAppRow))
+    (vaultd-net-grants i64))
+
+  ;; Encode ascending u32 agent domain IDs into !strbuf.
+  (def- enc-agents-loop ((xs (list i64)) (sb !strbuf)) -> !strbuf
+    (if (null xs) sb (enc-agents-loop (cdr xs) (push-u32 sb (car xs)))))
+
+  ;; Encode certified app rows into !strbuf.
+  (def- enc-apps-loop ((xs (list VaultCertAppRow)) (sb !strbuf)) -> (res/Result str str)
+    (if (null xs) (res/Ok (strbuf-to-str sb))
+      (let ((a (car xs)))
+        (if (or (not (fx= (len (vaultcertapprow-module-cid a)) 32))
+                (fx> (len (vaultcertapprow-app-id a)) 64))
+          (res/Err "ERR_CORRUPT: invalid VaultCertAppRow lengths")
+          (let* (((s1 !strbuf) (push-u32 sb (vaultcertapprow-dom-id a)))
+                 ((s2 !strbuf) (strbuf-push-byte! s1 (vaultcertapprow-untrusted a)))
+                 ((s3 !strbuf) (strbuf-push-byte! s2 (vaultcertapprow-sink-certified a)))
+                 ((s4 !strbuf) (strbuf-push-str! s3 (vaultcertapprow-module-cid a)))
+                 ((s5 !strbuf) (push-len-bytes s4 (vaultcertapprow-app-id a))))
+            (enc-apps-loop (cdr xs) s5))))))
+
+  ;; Encode AOSVP1 policy to canonical wire bytes.
+  (def vlt-encode-policy ((p VaultPolicy)) -> (res/Result str str)
+    (let* (((s0 !strbuf) (strbuf-push-str! (strbuf-new 256) (AOSVP1-MAGIC)))
+           ((s1 !strbuf) (push-u32 s0 (AOSVP1-VERSION)))
+           ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (vaultpolicy-profile-id p) 255)))
+           ((s3 !strbuf) (push-u32 s2 (vaultpolicy-flags p)))
+           ((s4 !strbuf) (push-u32 s3 (vaultpolicy-kdf-mem-min p)))
+           ((s5 !strbuf) (push-u32 s4 (vaultpolicy-kdf-mem-max p)))
+           ((s6 !strbuf) (push-u32 s5 (vaultpolicy-kdf-passes-min p)))
+           ((s7 !strbuf) (push-u32 s6 (vaultpolicy-kdf-passes-max p)))
+           ((s8 !strbuf) (push-u32 s7 (vaultpolicy-kdf-lanes-max p)))
+           ((s9 !strbuf) (push-u32 s8 (vaultpolicy-max-lease-uses p)))
+           ((s10 !strbuf) (push-u64 s9 (vaultpolicy-max-lease-ms p)))
+           ((s11 !strbuf) (push-u32 s10 (vaultpolicy-vaultd-net-grants p)))
+           ((s12 !strbuf) (push-u16 s11 (len (vaultpolicy-allowed-agents p))))
+           ((s13 !strbuf) (enc-agents-loop (vaultpolicy-allowed-agents p) s12))
+           ((s14 !strbuf) (push-u16 s13 (len (vaultpolicy-certified-apps p)))))
+      (match (enc-apps-loop (vaultpolicy-certified-apps p) s14)
+        ((res/Err e) (res/Err e))
+        ((res/Ok raw)
+         (if (fx> (len raw) (AOSVP1-MAX-WIRE-BYTES))
+           (res/Err "ERR_SIZE: AOSVP1 policy exceeds 64 KiB")
+           (res/Ok raw))))))
+
+  ;; Decode n u32 agent domain IDs with zero per-item Result allocations.
+  (def- dec-agents-loop ((b str) (pos i64) (rem i64) (acc (list i64))) -> (res/Result (pair (list i64) i64) str)
+    (cond
+      ((fx<= rem 0) (res/Ok (cons (reverse acc) pos)))
+      ((fx> (fx+ pos 4) (len b)) (res/Err "ERR_CORRUPT: truncated agent id"))
+      (t (dec-agents-loop b (fx+ pos 4) (fx- rem 1) (cons (u32-at b pos) acc)))))
+
+  ;; Decode n VaultCertAppRow entries with zero intermediate Result/pair allocations.
+  (def- dec-apps-loop ((b str) (pos i64) (rem i64) (acc (list VaultCertAppRow)))
+      -> (res/Result (pair (list VaultCertAppRow) i64) str)
+    (cond
+      ((fx<= rem 0) (res/Ok (cons (reverse acc) pos)))
+      ((fx> (fx+ pos 38) (len b)) (res/Err "ERR_CORRUPT: truncated app row"))
+      (t
+       (let ((ae (len-field-end b (fx+ pos 38) (len b) 64)))
+         (if (fx< ae 0) (res/Err "ERR_CORRUPT: truncated or oversized app_id")
+           (dec-apps-loop b ae (fx- rem 1)
+                          (cons (make-vaultcertapprow (u32-at b pos) (byte b (fx+ pos 4)) (byte b (fx+ pos 5))
+                                                      (sub b (fx+ pos 6) (fx+ pos 38)) (sub b (fx+ pos 40) ae))
+                                acc)))))))
+
+  ;; Decode AOSVP1 canonical wire bytes directly from fixed 54-byte header (zero per-field Result allocations).
+  (def vlt-decode-policy ((b str)) -> (res/Result VaultPolicy str)
+    (let ((bn (len b)))
+      (cond
+        ((or (fx< bn 56) (fx> bn (AOSVP1-MAX-WIRE-BYTES))) (res/Err "ERR_CORRUPT: AOSVP1 size out of bounds"))
+        ((not (string-eq-at b 0 (AOSVP1-MAGIC))) (res/Err "ERR_CORRUPT: bad AOSVP1 magic"))
+        ((not (fx= (u32-at b 7) (AOSVP1-VERSION))) (res/Err "ERR_CORRUPT: unsupported AOSVP1 version"))
+        (t
+         (let ((ms (u64-52-at b 40)) (ac (fxor (byte b 52) (fxshl (byte b 53) 8))))
+           (cond
+             ((fx< ms 0) (res/Err "ERR_CORRUPT: u64 exceeds 52-bit ACC_MAX_ID"))
+             ((fx> ac 64) (res/Err "ERR_CORRUPT: too many allowed agents"))
+             (t
+              (match (dec-agents-loop b 54 ac nil)
+                ((res/Err e) (res/Err e))
+                ((res/Ok ras)
+                 (let ((ap (cdr ras)))
+                   (if (fx> (fx+ ap 2) bn) (res/Err "ERR_CORRUPT: truncated app count")
+                     (let ((pc (fxor (byte b ap) (fxshl (byte b (fx+ ap 1)) 8))))
+                       (if (fx> pc 64) (res/Err "ERR_CORRUPT: too many certified apps")
+                         (match (dec-apps-loop b (fx+ ap 2) pc nil)
+                           ((res/Err e) (res/Err e))
+                           ((res/Ok rps)
+                            (if (not (fx= (cdr rps) bn))
+                              (res/Err "ERR_CORRUPT: trailing bytes in AOSVP1")
+                              (res/Ok (make-vaultpolicy (byte b 11) (u32-at b 12) (u32-at b 16) (u32-at b 20)
+                                                        (u32-at b 24) (u32-at b 28) (u32-at b 32) (u32-at b 36)
+                                                        ms (car ras) (car rps) (u32-at b 48))))))))))))))))))))

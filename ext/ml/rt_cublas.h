@@ -43,9 +43,26 @@ _Static_assert(sizeof(((CublasApi *)0)->ws[0]) == 16 &&
                    offsetof(CublasApi, ws[0].ptr) - offsetof(CublasApi, ws[0].stream) == 8,
                "CublasApi.ws entry must match CbWsEntry");
 
-#if defined(ALIEN_ML_HAVE_GENERATED_PTX) && !defined(ALIEN_ML_HAVE_W3B_LEAVES)
-#error "rt_cublas.h requires -DALIEN_ML_HAVE_W3B_LEAVES and ext/ml/kernels/rt_cublas_leaves.o"
+#ifndef ALIEN_ML_HAVE_W8A_CUBLAS_LEAVES
+#error "ext/ml/rt_cublas.h requires Wave 8A freestanding Alien-S leaves (-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES and rt_w8a_cublas_leaves_{a,b,c}.o)"
 #endif
+#ifndef ALIEN_ML_HAVE_W3B_LEAVES
+#error "ext/ml/rt_cublas.h requires -DALIEN_ML_HAVE_W3B_LEAVES and ext/ml/kernels/rt_cublas_leaves.o"
+#endif
+
+_Static_assert(CUBLAS_COMPUTE_32F == 68 && CUBLAS_COMPUTE_32F_PEDANTIC == 69 && CUBLAS_COMPUTE_32F_FAST_TF32 == 77 &&
+                   CUBLAS_GEMM_DEFAULT == -1 && CUBLAS_GEMM_DEFAULT_TENSOR_OP == 99 && CUDA_R_32F == 0,
+               "cuBLAS compute/algo enums must match w8a_cb_bmm_ex_cfg");
+
+extern int64_t w8a_cb_stuck_alloc_bytes(int64_t, int64_t, int64_t);
+extern int64_t w8a_cb_stuck_grow_cap(int64_t, int64_t, int64_t);
+extern int64_t w8a_cb_init_policy(const uint8_t *, int64_t, const uint8_t *, int64_t, const uint8_t *, int64_t,
+                                  const uint8_t *, int64_t, int64_t);
+extern int64_t w8a_cb_ws_add(uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t);
+extern int64_t w8a_cb_bmm_ex_cfg(int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);
+extern int64_t cb_as_stream_ws_find(const uint8_t *, int64_t, int64_t, int64_t);
+extern int64_t cb_as_slots_overlap(const uint8_t *, int64_t, const uint8_t *, int64_t);
+extern int64_t cb_as_plan_op(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);
 
 /* CR11-W8: ALIEN_ML_GEMM_FP32_REDUCTION=1 keeps every bf16 / f16 split-K partial sum in FP32 (cuBLASLt
  * COMPUTE_TYPE reductions, classic cuBLAS without reduced-precision reductions). The default lets both
@@ -120,13 +137,20 @@ static void rt_cublas_pin_self_dso_once(void) {
 }
 #endif
 
+_Static_assert(sizeof(RtCublasStuckChunk) == 32 && offsetof(RtCublasStuckChunk, next) == 0 &&
+                   offsetof(RtCublasStuckChunk, len) == 8 && offsetof(RtCublasStuckChunk, cap) == 16 &&
+                   offsetof(RtCublasStuckChunk, items) == 24,
+               "RtCublasStuckChunk ABI layout");
+
 /* Pre-allocates a quarantine chunk outside teardown so poisoned/stuck teardown transfers all
  * parked handles in O(1) with zero malloc/realloc and zero loader pinning. Clean sessions that
  * free the chunk without committing never pin the DSO, so dlclose() unloads cleanly. */
 static inline RtCublasStuckChunk *rt_cublas_stuck_chunk_alloc(size_t cap) {
     if (cap == 0u) cap = 1u;
-    if (cap > (SIZE_MAX - sizeof(RtCublasStuckChunk)) / sizeof(void *)) return NULL;
-    RtCublasStuckChunk *c = (RtCublasStuckChunk *)malloc(sizeof(RtCublasStuckChunk) + cap * sizeof(void *));
+    size_t bytes = (size_t)(uint64_t)w8a_cb_stuck_alloc_bytes((int64_t)cap, (int64_t)sizeof(RtCublasStuckChunk),
+                                                              (int64_t)sizeof(void *));
+    if (bytes == 0u) return NULL;
+    RtCublasStuckChunk *c = (RtCublasStuckChunk *)malloc(bytes);
     if (!c) return NULL;
     c->next = NULL;
     c->len = 0u;
@@ -138,15 +162,9 @@ static inline RtCublasStuckChunk *rt_cublas_stuck_chunk_alloc(size_t cap) {
 static inline bool rt_cublas_stuck_chunk_grow(RtCublasStuckChunk **chunkp, size_t need) {
     if (!chunkp) return false;
     if (need == 0u) return true;
-    if (*chunkp && (*chunkp)->cap >= need) return true;
-    size_t cap = (*chunkp && (*chunkp)->cap > 0u) ? (*chunkp)->cap : 16u;
-    while (cap < need) {
-        if (cap > SIZE_MAX / 2u) {
-            cap = need;
-            break;
-        }
-        cap *= 2u;
-    }
+    size_t cur_cap = *chunkp ? (*chunkp)->cap : 0u;
+    size_t cap = (size_t)(uint64_t)w8a_cb_stuck_grow_cap((int64_t)cur_cap, (int64_t)need, 16);
+    if (cap == 0u) return true;
     RtCublasStuckChunk *nc = rt_cublas_stuck_chunk_alloc(cap);
     if (!nc) return false;
     if (*chunkp) {
@@ -159,6 +177,13 @@ static inline bool rt_cublas_stuck_chunk_grow(RtCublasStuckChunk **chunkp, size_
     return true;
 }
 
+static inline void rt_cublas_stuck_link_locked(RtCublasStuckChunk *c) {
+    c->next = NULL;
+    g_cublas_stuck_tail->next = c;
+    g_cublas_stuck_tail = c;
+    g_cublas_stuck_total += c->len;
+}
+
 /* Transfers ownership of a pre-allocated quarantine chunk to process-lifetime storage in O(1),
  * strictly preserving chronological insertion order. Allocation-free and zero loader calls. */
 static inline void rt_cublas_stuck_chunk_commit(RtCublasStuckChunk **chunkp) {
@@ -169,12 +194,8 @@ static inline void rt_cublas_stuck_chunk_commit(RtCublasStuckChunk **chunkp) {
         free(c);
         return;
     }
-    c->next = NULL;
     pthread_mutex_lock(&g_cublas_stuck_mu);
-    RtCublasStuckChunk *tail = g_cublas_stuck_tail;
-    tail->next = c;
-    g_cublas_stuck_tail = c;
-    g_cublas_stuck_total += c->len;
+    rt_cublas_stuck_link_locked(c);
     pthread_mutex_unlock(&g_cublas_stuck_mu);
 }
 
@@ -191,7 +212,7 @@ static bool rt_cublas_defer_stuck_handle(void *h) {
         tail->items[tail->len++] = h;
         g_cublas_stuck_total++;
     } else {
-        size_t new_cap = tail->cap >= 256u && tail->cap <= SIZE_MAX / 2u ? tail->cap * 2u : 256u;
+        size_t new_cap = (size_t)(uint64_t)w8a_cb_stuck_grow_cap((int64_t)tail->cap, 0, 256);
         RtCublasStuckChunk *nc = rt_cublas_stuck_chunk_alloc(new_cap);
         if (!nc) {
             g_cublas_stuck_dropped++;
@@ -199,9 +220,7 @@ static bool rt_cublas_defer_stuck_handle(void *h) {
         } else {
             nc->items[0] = h;
             nc->len = 1u;
-            tail->next = nc;
-            g_cublas_stuck_tail = nc;
-            g_cublas_stuck_total++;
+            rt_cublas_stuck_link_locked(nc);
         }
     }
     pthread_mutex_unlock(&g_cublas_stuck_mu);
@@ -244,12 +263,6 @@ static inline size_t rt_cublas_stuck_handle_dropped(void) {
     return n;
 }
 
-#ifdef ALIEN_ML_HAVE_W3B_LEAVES
-extern int64_t cb_as_stream_ws_find(const uint8_t *ws, int64_t ws_len, int64_t n_ws, int64_t stream);
-extern int64_t cb_as_slots_overlap(const uint8_t *sa, int64_t sa_len, const uint8_t *sb, int64_t sb_len);
-extern int64_t cb_as_plan_op(const uint8_t *args, int64_t args_len, const uint8_t *slots, int64_t slots_len,
-                             uint8_t *plan, int64_t plan_len);
-
 static inline void rt_cb_pack_slot(const RtSlot *s, RtCbSlotDesc *d) {
     if (!s) {
         memset(d, 0, sizeof(*d));
@@ -261,6 +274,17 @@ static inline void rt_cb_pack_slot(const RtSlot *s, RtCbSlotDesc *d) {
     d->dtype = (int64_t)s->dtype;
     d->is_cuda = s->is_cuda ? 1 : 0;
     d->slot_id = (int64_t)(uintptr_t)s;
+}
+
+static inline int64_t rt_cb_plan_3(const RtCbArgsDesc *ar, const RtSlot *a, const RtSlot *b, const RtSlot *c,
+                                   RtCbPlanDesc *pl) {
+    RtCbSlotDesc sl[3];
+    rt_cb_pack_slot(a, &sl[0]);
+    rt_cb_pack_slot(b, &sl[1]);
+    rt_cb_pack_slot(c, &sl[2]);
+    memset(pl, 0, sizeof(*pl));
+    return cb_as_plan_op((const uint8_t *)ar, (int64_t)sizeof(*ar), (const uint8_t *)sl, (int64_t)sizeof(sl),
+                         (uint8_t *)pl, (int64_t)sizeof(*pl));
 }
 
 /* Returns the eager workspace needed to restore the handle after recording a graph node. */
@@ -280,9 +304,10 @@ static void rt_cublas_attach_workspace(RtState *st, CUstream stream) {
     if (!ws) {
         if (cb->n_ws >= RT_CUBLAS_MAX_WORKSPACES || st->cu.is_capturing || !st->cu.cuMemAlloc_v2) return;
         if (st->cu.cuMemAlloc_v2(&ws, RT_CUBLAS_WORKSPACE_BYTES) != CUDA_SUCCESS) return;
-        cb->ws[cb->n_ws].stream = stream;
-        cb->ws[cb->n_ws].ptr = ws;
-        cb->n_ws++;
+        int64_t next_n = w8a_cb_ws_add((uint8_t *)cb->ws, (int64_t)sizeof(cb->ws), (int64_t)cb->n_ws,
+                                       RT_CUBLAS_MAX_WORKSPACES, (int64_t)(uintptr_t)stream, (int64_t)(uint64_t)ws);
+        if (next_n < 0) return;
+        cb->n_ws = (int)next_n;
     }
     (void)cb->cublasSetWorkspace_v2(cb->handle, (void *)(uintptr_t)ws, RT_CUBLAS_WORKSPACE_BYTES);
 }
@@ -316,23 +341,23 @@ static bool rt_cublas_open_library(RtState *st, const char *lib_name, CublasApi 
     CublasApi cb;
     memset(&cb, 0, sizeof(cb));
     cb.dl_handle = h;
-    bool ok = rt_cublas_load_sym(h, "cublasCreate_v2", &cb.cublasCreate_v2) &&
-              rt_cublas_load_sym(h, "cublasDestroy_v2", &cb.cublasDestroy_v2) &&
-              rt_cublas_load_sym(h, "cublasSetStream_v2", &cb.cublasSetStream_v2) &&
-              rt_cublas_load_sym(h, "cublasSgemm_v2", &cb.cublasSgemm_v2) &&
-              rt_cublas_load_sym(h, "cublasDgemm_v2", &cb.cublasDgemm_v2) &&
-              rt_cublas_load_sym(h, "cublasSgemmStridedBatched", &cb.cublasSgemmStridedBatched) &&
-              rt_cublas_load_sym(h, "cublasDgemmStridedBatched", &cb.cublasDgemmStridedBatched) &&
-              rt_cublas_load_sym(h, "cublasSetMathMode", &cb.cublasSetMathMode);
+    #define CB_S(f, o) {offsetof(CublasApi, f), #f, o}
+    static const struct { size_t off; const char *sym; bool opt; } syms[] = {
+        CB_S(cublasCreate_v2, false), CB_S(cublasDestroy_v2, false), CB_S(cublasSetStream_v2, false),
+        CB_S(cublasSgemm_v2, false), CB_S(cublasDgemm_v2, false), CB_S(cublasSgemmStridedBatched, false),
+        CB_S(cublasDgemmStridedBatched, false), CB_S(cublasSetMathMode, false), CB_S(cublasGemmEx, true),
+        CB_S(cublasGemmStridedBatchedEx, true), CB_S(cublasSetWorkspace_v2, true)};
+    #undef CB_S
+    bool ok = true;
+    for (size_t i = 0; i < sizeof(syms) / sizeof(syms[0]); ++i) {
+        if (!rt_cublas_load_sym(h, syms[i].sym, (uint8_t *)&cb + syms[i].off) && !syms[i].opt) ok = false;
+    }
     if (!ok || cb.cublasCreate_v2(&cb.handle) != CUBLAS_STATUS_SUCCESS || !cb.handle ||
         cb.cublasSetStream_v2(cb.handle, st->cu.stream) != CUBLAS_STATUS_SUCCESS ||
         cb.cublasSetMathMode(cb.handle, CUBLAS_PEDANTIC_MATH) != CUBLAS_STATUS_SUCCESS) {
         rt_cublas_close_library(&cb);
         return false;
     }
-    (void)rt_cublas_load_sym(h, "cublasGemmEx", &cb.cublasGemmEx);
-    (void)rt_cublas_load_sym(h, "cublasGemmStridedBatchedEx", &cb.cublasGemmStridedBatchedEx);
-    (void)rt_cublas_load_sym(h, "cublasSetWorkspace_v2", &cb.cublasSetWorkspace_v2);
     cb.loaded = true;
     *out = cb;
     return true;
@@ -341,25 +366,28 @@ static bool rt_cublas_open_library(RtState *st, const char *lib_name, CublasApi 
 static bool rt_cublas_init(RtState *st) {
     if (!st) return false;
     memset(&st->cublas, 0, sizeof(st->cublas));
-    const char *no_cublas = getenv("ALIEN_ML_NO_CUBLAS");
-    if ((no_cublas && strcmp(no_cublas, "1") == 0) || !st->is_cuda || !st->cu.loaded) return false;
-    const char *allow_mock = getenv("ALIEN_ML_ALLOW_MOCK");
-    const char *mock_cublas = getenv("ALIEN_ML_CUBLAS_LIB");
-    const char *mock_cuda = getenv("ALIEN_ML_CUDA_LIB");
-    bool is_mock_mode = (allow_mock && strcmp(allow_mock, "1") == 0);
-    bool mock_cublas_active = is_mock_mode && mock_cublas && mock_cublas[0] != '\0';
+    const char *no_cb = getenv("ALIEN_ML_NO_CUBLAS"), *allow_m = getenv("ALIEN_ML_ALLOW_MOCK");
+    const char *mock_cb = getenv("ALIEN_ML_CUBLAS_LIB"), *mock_cu = getenv("ALIEN_ML_CUDA_LIB");
+    int64_t fl = (st->is_cuda ? 1 : 0) | (st->cu.loaded ? 2 : 0) | (st->cu.is_mock ? 4 : 0), pol = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        pol = w8a_cb_init_policy((const uint8_t *)(no_cb ? no_cb : ""), no_cb ? (int64_t)strlen(no_cb) : 0,
+                                 (const uint8_t *)(allow_m ? allow_m : ""), allow_m ? (int64_t)strlen(allow_m) : 0,
+                                 (const uint8_t *)(mock_cb ? mock_cb : ""), mock_cb ? (int64_t)strlen(mock_cb) : 0,
+                                 (const uint8_t *)(mock_cu ? mock_cu : ""), mock_cu ? (int64_t)strlen(mock_cu) : 0, fl);
+        if (pol < 2 || pass || !rt_cublas_driver_supports_v13(st)) break;
+        fl |= 8;
+    }
+    if (pol == 0) return false;
     CublasApi cb;
     memset(&cb, 0, sizeof(cb));
     bool loaded = false;
-    if (mock_cublas_active) {
-        fprintf(stderr, "[alien-ml-rt] WARNING: loading test mock cuBLAS lib: %s\n", mock_cublas);
-        loaded = rt_cublas_open_library(st, mock_cublas, &cb);
-    } else if (st->cu.is_mock || (is_mock_mode && mock_cuda && mock_cuda[0] != '\0')) {
-        return false;
+    if (pol == 1) {
+        fprintf(stderr, "[alien-ml-rt] WARNING: loading test mock cuBLAS lib: %s\n", mock_cb);
+        loaded = rt_cublas_open_library(st, mock_cb, &cb);
     } else {
         static const char *const CANDIDATES[] = {"libcublas.so.13", "libcublas.so.12", "libcublas.so.11",
                                                  "libcublas.so"};
-        for (size_t i = rt_cublas_driver_supports_v13(st) ? 0 : 1; i < 4; ++i) {
+        for (size_t i = (pol == 2) ? 0 : 1; i < 4; ++i) {
             if (rt_cublas_open_library(st, CANDIDATES[i], &cb)) {
                 loaded = true;
                 break;
@@ -369,7 +397,7 @@ static bool rt_cublas_init(RtState *st) {
     if (!loaded) return false;
     st->cublas = cb;
     rt_cublas_attach_workspace(st, st->cu.stream);
-    if (!mock_cublas_active && !st->cu.is_mock) {
+    if (pol != 1 && !st->cu.is_mock) {
         if (!st->cublaslt) {
             char err[256];
             (void)rt_cublaslt_init(st, err, sizeof(err));
@@ -442,42 +470,28 @@ static bool rt_cublas_math_tf32_enter(RtState *st) {
 /* Launches a validated GEMM via classic cuBLAS, also used as the autotune baseline. */
 static cublasStatus_t rt_cublas_classic_gemm(RtState *st, const RtSlot *a, const RtSlot *b, const RtSlot *c,
                                              int m, int n, int k, bool ta, bool tb, int lda, int ldb, int ldc) {
-    RtCbSlotDesc sl[3];
-    rt_cb_pack_slot(a, &sl[0]);
-    rt_cb_pack_slot(b, &sl[1]);
-    rt_cb_pack_slot(c, &sl[2]);
-    RtCbArgsDesc ar = {.op = 4,
-                       .ta = ta ? 1 : 0,
-                       .tb = tb ? 1 : 0,
-                       .tf32 = st->tf32 ? 1 : 0,
-                       .is_mock = st->cu.is_mock ? 1 : 0,
-                       .has_ex = st->cublas.cublasGemmEx ? 1 : 0};
+    RtCbArgsDesc ar = {.op = 4, .ta = ta ? 1 : 0, .tb = tb ? 1 : 0, .tf32 = st->tf32 ? 1 : 0,
+                       .is_mock = st->cu.is_mock ? 1 : 0, .has_ex = st->cublas.cublasGemmEx ? 1 : 0};
     RtCbPlanDesc pl;
-    memset(&pl, 0, sizeof(pl));
-    if (cb_as_plan_op((const uint8_t *)&ar, sizeof(ar), (const uint8_t *)sl, sizeof(sl), (uint8_t *)&pl, sizeof(pl)) !=
-        0)
-        return (cublasStatus_t)(pl.err_code == 3 ? 15 : 7);
+    if (rt_cb_plan_3(&ar, a, b, c, &pl) != 0) return (cublasStatus_t)(pl.err_code == 3 ? 15 : 7);
     cublasOperation_t opb = (cublasOperation_t)pl.op_b, opa = (cublasOperation_t)pl.op_a;
     const void *ap = (const void *)(uintptr_t)a->dev_ptr, *bp = (const void *)(uintptr_t)b->dev_ptr;
     void *cp = (void *)(uintptr_t)c->dev_ptr;
     const float alpha = 1.0f, beta = 0.0f;
-    if (pl.classic_kind == 2) {
+    bool tf32_ent = (pl.classic_kind == 1) && rt_cublas_math_tf32_enter(st);
+    int64_t cfg[6] = {0};
+    int64_t mode = w8a_cb_bmm_ex_cfg(pl.classic_kind, tf32_ent ? 1 : 0, pl.dt_ab, pl.dt_ab, (uint8_t *)cfg, sizeof(cfg));
+    if (mode == 0) {
         const double da = 1.0, db = 0.0;
         return st->cublas.cublasDgemm_v2(st->cublas.handle, opb, opa, n, m, k, &da, bp, ldb, ap, lda, &db, cp, ldc);
     }
-    if (pl.classic_kind == 1 && rt_cublas_math_tf32_enter(st))
-        return rt_cublas_math16_leave(st, true,
-                                      st->cublas.cublasGemmEx(st->cublas.handle, opb, opa, n, m, k, &alpha, bp,
-                                                              CUDA_R_32F, ldb, ap, CUDA_R_32F, lda, &beta, cp,
-                                                              CUDA_R_32F, ldc, CUBLAS_COMPUTE_32F_FAST_TF32,
-                                                              CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-    if (pl.classic_kind == 3) {
-        cudaDataType_t dt = (cudaDataType_t)pl.dt_ab;
-        bool entered = rt_cublas_math16_enter(st);
-        return rt_cublas_math16_leave(st, entered,
-                                      st->cublas.cublasGemmEx(st->cublas.handle, opb, opa, n, m, k, &alpha, bp, dt, ldb,
-                                                              ap, dt, lda, &beta, cp, dt, ldc, CUBLAS_COMPUTE_32F,
-                                                              CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    if (mode == 2) {
+        bool entered = cfg[1] == 2 ? true : (cfg[1] == 1 ? rt_cublas_math16_enter(st) : false);
+        cudaDataType_t dt = (cudaDataType_t)cfg[4];
+        return rt_cublas_math16_leave(
+            st, entered,
+            st->cublas.cublasGemmEx(st->cublas.handle, opb, opa, n, m, k, &alpha, bp, dt, ldb, ap, dt, lda, &beta, cp,
+                                    dt, ldc, (cublasComputeType_t)cfg[2], (cublasGemmAlgo_t)cfg[3]));
     }
     return st->cublas.cublasSgemm_v2(st->cublas.handle, opb, opa, n, m, k, &alpha, bp, ldb, ap, lda, &beta, cp, ldc);
 }
@@ -492,22 +506,20 @@ static bool rt_cublas_capture_ws_begin(RtState *st, CUdeviceptr *graph_ws, CUdev
     *graph_ws = 0;
     *original = 0;
     if (st->cu.is_capturing && !st->cu.is_mock) {
+        const char *msg = NULL;
         if (!cb->cublasSetWorkspace_v2) {
-            rt_cgraph_mark_failed(st);
-            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS %s capture requires cublasSetWorkspace_v2", what);
-            return false;
+            msg = "capture requires cublasSetWorkspace_v2";
+        } else if (!(*graph_ws = rt_cublaslt_classic_graph_workspace(st))) {
+            msg = "capture needs a private workspace; warm it first";
+        } else {
+            *original = rt_cublas_stream_workspace(cb, st->cu.stream);
+            if (cb->cublasSetWorkspace_v2(cb->handle, (void *)(uintptr_t)*graph_ws, RT_CUBLAS_WORKSPACE_BYTES) !=
+                CUBLAS_STATUS_SUCCESS)
+                msg = "could not bind its graph workspace";
         }
-        *graph_ws = rt_cublaslt_classic_graph_workspace(st);
-        if (!*graph_ws) {
+        if (msg) {
             rt_cgraph_mark_failed(st);
-            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS %s capture needs a private workspace; warm it first", what);
-            return false;
-        }
-        *original = rt_cublas_stream_workspace(cb, st->cu.stream);
-        if (cb->cublasSetWorkspace_v2(cb->handle, (void *)(uintptr_t)*graph_ws, RT_CUBLAS_WORKSPACE_BYTES) !=
-            CUBLAS_STATUS_SUCCESS) {
-            rt_cgraph_mark_failed(st);
-            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS %s could not bind its graph workspace", what);
+            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS %s %s", what, msg);
             return false;
         }
     } else if (!st->cu.is_mock) {
@@ -542,33 +554,38 @@ static bool rt_cb_report_err(const char *tag, int64_t code, char *errbuf, size_t
     return false;
 }
 
+/* Shared init check + W3B plan validation + action 0/1 handling for GEMM/BMM/BMM_EX.
+ * Returns 1 to continue dispatch, 0 if completed (noop/zero_c), -1 on error (errbuf set). */
+static int rt_cb_prepare_exec(RtState *st, const RtCbArgsDesc *ar, const RtSlot *A, const RtSlot *B, RtSlot *C,
+                              const char *tag, RtCbPlanDesc *pl, char *errbuf, size_t errsz) {
+    if (!st || !st->is_cuda || !st->cu.loaded || !st->cublas.loaded) {
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS not initialized");
+        return -1;
+    }
+    if (rt_cb_plan_3(ar, A, B, C, pl) != 0) {
+        if (ar->op == 3 && pl->err_code == 6 && st->cu.is_capturing) rt_cgraph_mark_failed(st);
+        if (ar->op == 3 && pl->err_code == 2) {
+            if (errbuf && errsz > 0)
+                snprintf(errbuf, errsz, "unsupported cublasGemmStridedBatchedEx dtype combination");
+            return -1;
+        }
+        (void)rt_cb_report_err(tag, pl->err_code, errbuf, errsz);
+        return -1;
+    }
+    if (pl->action == 0) return 0;
+    if (pl->action == 1) return rt_cublas_zero_slot(st, C, (size_t)pl->zero_bytes, errbuf, errsz) ? 0 : -1;
+    return 1;
+}
+
 static bool rt_cublas_gemm(RtState *st, RtSlot *A, RtSlot *B, RtSlot *C,
                            int64_t M, int64_t N, int64_t K, bool ta, bool tb,
                            char *errbuf, size_t errsz) {
-    if (!st || !st->is_cuda || !st->cu.loaded || !st->cublas.loaded) {
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS not initialized");
-        return false;
-    }
-    RtCbSlotDesc sl[3];
-    rt_cb_pack_slot(A, &sl[0]);
-    rt_cb_pack_slot(B, &sl[1]);
-    rt_cb_pack_slot(C, &sl[2]);
-    RtCbArgsDesc ar = {.op = 1,
-                       .m = M,
-                       .n = N,
-                       .k = K,
-                       .ta = ta ? 1 : 0,
-                       .tb = tb ? 1 : 0,
-                       .tf32 = st->tf32 ? 1 : 0,
-                       .is_mock = st->cu.is_mock ? 1 : 0,
-                       .has_ex = st->cublas.cublasGemmEx ? 1 : 0};
+    RtCbArgsDesc ar = {.op = 1, .m = M, .n = N, .k = K, .ta = ta ? 1 : 0, .tb = tb ? 1 : 0,
+                       .tf32 = (st && st->tf32) ? 1 : 0, .is_mock = (st && st->cu.is_mock) ? 1 : 0,
+                       .has_ex = (st && st->cublas.cublasGemmEx) ? 1 : 0};
     RtCbPlanDesc pl;
-    memset(&pl, 0, sizeof(pl));
-    if (cb_as_plan_op((const uint8_t *)&ar, sizeof(ar), (const uint8_t *)sl, sizeof(sl), (uint8_t *)&pl, sizeof(pl)) !=
-        0)
-        return rt_cb_report_err("GEMM", pl.err_code, errbuf, errsz);
-    if (pl.action == 0) return true;
-    if (pl.action == 1) return rt_cublas_zero_slot(st, C, (size_t)pl.zero_bytes, errbuf, errsz);
+    int pr = rt_cb_prepare_exec(st, &ar, A, B, C, "GEMM", &pl, errbuf, errsz);
+    if (pr <= 0) return pr == 0;
     if (pl.route_flags & 1) {
         int sk = rt_sk_gemm_f32(st, A->dev_ptr, B->dev_ptr, C->dev_ptr, (int)M, (int)N, (int)K, tb, (int)pl.lda,
                                 (int)pl.ldb, (int)pl.ldc, 1.0f, 0.0f, false, NULL, errbuf, errsz);
@@ -608,30 +625,23 @@ static bool rt_cublas_bmm_dispatch(RtState *st, const RtSlot *A, const RtSlot *B
     const void *bp = (const void *)(uintptr_t)B->dev_ptr, *ap = (const void *)(uintptr_t)A->dev_ptr;
     void *cp = (void *)(uintptr_t)C->dev_ptr;
     float beta = 0.0f;
+    bool tf32_ent = (pl->classic_kind == 1 || pl->classic_kind == 5) && rt_cublas_math_tf32_enter(st);
+    int64_t cfg[6] = {0};
+    int64_t mode = w8a_cb_bmm_ex_cfg(pl->classic_kind, tf32_ent ? 1 : 0, pl->dt_ab, pl->dt_c, (uint8_t *)cfg, sizeof(cfg));
     cublasStatus_t status;
-    if (pl->classic_kind == 2) {
+    if (mode == 0) {
         double da = 1.0, db = 0.0;
         status =
             st->cublas.cublasDgemmStridedBatched(st->cublas.handle, opB, opA, N, M, K, &da, (const double *)bp, ldb, sB,
                                                  (const double *)ap, lda, sA, &db, (double *)cp, ldc, sC, batch);
-    } else if (pl->classic_kind == 3) {
-        bool entered = rt_cublas_math16_enter(st);
-        status =
-            rt_cublas_math16_leave(st, entered,
-                                   st->cublas.cublasGemmStridedBatchedEx(
-                                       st->cublas.handle, opB, opA, N, M, K, &alpha, bp, (cudaDataType_t)pl->dt_ab, ldb,
-                                       sB, ap, (cudaDataType_t)pl->dt_ab, lda, sA, &beta, cp, (cudaDataType_t)pl->dt_c,
-                                       ldc, sC, batch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-    } else if ((pl->classic_kind == 1 || pl->classic_kind == 5) && rt_cublas_math_tf32_enter(st)) {
+    } else if (mode == 2) {
+        bool entered = cfg[1] == 2 ? true : (cfg[1] == 1 ? rt_cublas_math16_enter(st) : false);
         status = rt_cublas_math16_leave(
-            st, true,
-            st->cublas.cublasGemmStridedBatchedEx(st->cublas.handle, opB, opA, N, M, K, &alpha, bp, CUDA_R_32F, ldb, sB,
-                                                  ap, CUDA_R_32F, lda, sA, &beta, cp, CUDA_R_32F, ldc, sC, batch,
-                                                  CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-    } else if (pl->classic_kind == 4 || pl->classic_kind == 5) {
-        status = st->cublas.cublasGemmStridedBatchedEx(st->cublas.handle, opB, opA, N, M, K, &alpha, bp, CUDA_R_32F,
-                                                       ldb, sB, ap, CUDA_R_32F, lda, sA, &beta, cp, CUDA_R_32F, ldc, sC,
-                                                       batch, CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT);
+            st, entered,
+            st->cublas.cublasGemmStridedBatchedEx(
+                st->cublas.handle, opB, opA, N, M, K, &alpha, bp, (cudaDataType_t)cfg[4], ldb, sB, ap,
+                (cudaDataType_t)cfg[4], lda, sA, &beta, cp, (cudaDataType_t)cfg[5], ldc, sC, batch,
+                (cublasComputeType_t)cfg[2], (cublasGemmAlgo_t)cfg[3]));
     } else {
         status =
             st->cublas.cublasSgemmStridedBatched(st->cublas.handle, opB, opA, N, M, K, &alpha, (const float *)bp, ldb,
@@ -649,31 +659,12 @@ static bool rt_cublas_bmm_dispatch(RtState *st, const RtSlot *A, const RtSlot *B
 
 static bool rt_cublas_bmm(RtState *st, RtSlot *A, RtSlot *B, RtSlot *C, int64_t batch, int64_t M, int64_t N, int64_t K,
                           bool ta, bool tb, char *errbuf, size_t errsz) {
-    if (!st || !st->is_cuda || !st->cu.loaded || !st->cublas.loaded) {
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS not initialized");
-        return false;
-    }
-    RtCbSlotDesc sl[3];
-    rt_cb_pack_slot(A, &sl[0]);
-    rt_cb_pack_slot(B, &sl[1]);
-    rt_cb_pack_slot(C, &sl[2]);
-    RtCbArgsDesc ar = {.op = 2,
-                       .batch = batch,
-                       .m = M,
-                       .n = N,
-                       .k = K,
-                       .ta = ta ? 1 : 0,
-                       .tb = tb ? 1 : 0,
-                       .tf32 = st->tf32 ? 1 : 0,
-                       .is_mock = st->cu.is_mock ? 1 : 0,
-                       .has_ex = st->cublas.cublasGemmStridedBatchedEx ? 1 : 0};
+    RtCbArgsDesc ar = {.op = 2, .batch = batch, .m = M, .n = N, .k = K, .ta = ta ? 1 : 0, .tb = tb ? 1 : 0,
+                       .tf32 = (st && st->tf32) ? 1 : 0, .is_mock = (st && st->cu.is_mock) ? 1 : 0,
+                       .has_ex = (st && st->cublas.cublasGemmStridedBatchedEx) ? 1 : 0};
     RtCbPlanDesc pl;
-    memset(&pl, 0, sizeof(pl));
-    if (cb_as_plan_op((const uint8_t *)&ar, sizeof(ar), (const uint8_t *)sl, sizeof(sl), (uint8_t *)&pl, sizeof(pl)) !=
-        0)
-        return rt_cb_report_err("BMM", pl.err_code, errbuf, errsz);
-    if (pl.action == 0) return true;
-    if (pl.action == 1) return rt_cublas_zero_slot(st, C, (size_t)pl.zero_bytes, errbuf, errsz);
+    int pr = rt_cb_prepare_exec(st, &ar, A, B, C, "BMM", &pl, errbuf, errsz);
+    if (pr <= 0) return pr == 0;
     return rt_cublas_bmm_dispatch(st, A, B, C, &pl, (int)batch, (int)M, (int)N, (int)K, 1.0f, "BMM", errbuf, errsz);
 }
 
@@ -695,168 +686,15 @@ static bool rt_cublas_bmm_ex_raw(RtState *st, const RtSlot *A, const RtSlot *B, 
                                  int64_t batch, int64_t M, int64_t N, int64_t K,
                                  bool ta, bool tb, float alpha,
                                  char *errbuf, size_t errsz) {
-    if (!st || !st->is_cuda || !st->cu.loaded || !st->cublas.loaded) {
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS not initialized");
-        return false;
-    }
     uint32_t au = 0;
     memcpy(&au, &alpha, sizeof(au));
-    RtCbSlotDesc sl[3];
-    rt_cb_pack_slot(A, &sl[0]);
-    rt_cb_pack_slot(B, &sl[1]);
-    rt_cb_pack_slot(C, &sl[2]);
-    RtCbArgsDesc ar = {.op = 3,
-                       .batch = batch,
-                       .m = M,
-                       .n = N,
-                       .k = K,
-                       .ta = ta ? 1 : 0,
-                       .tb = tb ? 1 : 0,
-                       .tf32 = st->tf32 ? 1 : 0,
-                       .is_mock = st->cu.is_mock ? 1 : 0,
-                       .has_ex = st->cublas.cublasGemmStridedBatchedEx ? 1 : 0,
-                       .alpha_u32 = (int64_t)au};
+    RtCbArgsDesc ar = {.op = 3, .batch = batch, .m = M, .n = N, .k = K, .ta = ta ? 1 : 0, .tb = tb ? 1 : 0,
+                       .tf32 = (st && st->tf32) ? 1 : 0, .is_mock = (st && st->cu.is_mock) ? 1 : 0,
+                       .has_ex = (st && st->cublas.cublasGemmStridedBatchedEx) ? 1 : 0, .alpha_u32 = (int64_t)au};
     RtCbPlanDesc pl;
-    memset(&pl, 0, sizeof(pl));
-    if (cb_as_plan_op((const uint8_t *)&ar, sizeof(ar), (const uint8_t *)sl, sizeof(sl), (uint8_t *)&pl, sizeof(pl)) !=
-        0) {
-        if (pl.err_code == 6 && st->cu.is_capturing) rt_cgraph_mark_failed(st);
-        if (pl.err_code == 2) {
-            if (errbuf && errsz > 0)
-                snprintf(errbuf, errsz, "unsupported cublasGemmStridedBatchedEx dtype combination");
-            return false;
-        }
-        return rt_cb_report_err("BMM_EX", pl.err_code, errbuf, errsz);
-    }
-    if (pl.action == 0) return true;
-    if (pl.action == 1) return rt_cublas_zero_slot(st, C, (size_t)pl.zero_bytes, errbuf, errsz);
+    int pr = rt_cb_prepare_exec(st, &ar, A, B, C, "BMM_EX", &pl, errbuf, errsz);
+    if (pr <= 0) return pr == 0;
     return rt_cublas_bmm_dispatch(st, A, B, C, &pl, (int)batch, (int)M, (int)N, (int)K, alpha, "BMM_EX", errbuf, errsz);
 }
 
-#else /* Non-PTX CPU/Metal direct-compile build: fail closed, zero silent-wrong stubs. */
-
-static inline CUdeviceptr rt_cublas_stream_workspace(const CublasApi *cb, CUstream stream) {
-    (void)cb;
-    (void)stream;
-    return 0;
-}
-static inline void rt_cublas_attach_workspace(RtState *st, CUstream stream) {
-    (void)st;
-    (void)stream;
-}
-static inline cublasStatus_t rt_cublas_set_stream(RtState *st, CUstream stream) {
-    (void)st;
-    (void)stream;
-    return (cublasStatus_t)1;
-}
-static inline bool rt_cublas_init(RtState *st) {
-    (void)rt_sk_f32_preinit;
-    if (st) memset(&st->cublas, 0, sizeof(st->cublas));
-    return false;
-}
-static inline void rt_cublas_shutdown(RtState *st) {
-    (void)st;
-}
-static inline bool rt_cublas_slots_overlap(const RtSlot *a, const RtSlot *b) {
-    (void)a;
-    (void)b;
-    return true;
-}
-static inline bool rt_cublas_math16_enter(RtState *st) {
-    (void)st;
-    return false;
-}
-static inline cublasStatus_t rt_cublas_math16_leave(RtState *st, bool entered, cublasStatus_t s) {
-    (void)st;
-    (void)entered;
-    return s;
-}
-static inline bool rt_cublas_capture_ws_begin(RtState *st, CUdeviceptr *g, CUdeviceptr *o, const char *w, char *eb,
-                                              size_t ez) {
-    (void)st;
-    (void)w;
-    if (g) *g = 0;
-    if (o) *o = 0;
-    if (eb && ez) snprintf(eb, ez, "cuBLAS unavailable (non-CUDA build)");
-    return false;
-}
-static inline bool rt_cublas_capture_ws_end(RtState *st, CUdeviceptr g, CUdeviceptr o, const char *w, char *eb,
-                                            size_t ez) {
-    (void)st;
-    (void)g;
-    (void)o;
-    (void)w;
-    if (eb && ez) snprintf(eb, ez, "cuBLAS unavailable (non-CUDA build)");
-    return false;
-}
-static inline cublasStatus_t rt_cublas_classic_gemm(RtState *st, const RtSlot *a, const RtSlot *b, const RtSlot *c,
-                                                    int m, int n, int k, bool ta, bool tb, int lda, int ldb, int ldc) {
-    (void)st;
-    (void)a;
-    (void)b;
-    (void)c;
-    (void)m;
-    (void)n;
-    (void)k;
-    (void)ta;
-    (void)tb;
-    (void)lda;
-    (void)ldb;
-    (void)ldc;
-    return (cublasStatus_t)1;
-}
-static inline bool rt_cublas_zero_slot(RtState *st, RtSlot *C, size_t zb, char *eb, size_t ez) {
-    (void)st;
-    (void)C;
-    (void)zb;
-    if (eb && ez) snprintf(eb, ez, "cuBLAS unavailable (non-CUDA build)");
-    return false;
-}
-static inline bool rt_cublas_gemm(RtState *st, RtSlot *A, RtSlot *B, RtSlot *C, int64_t M, int64_t N, int64_t K,
-                                  bool ta, bool tb, char *eb, size_t ez) {
-    (void)st;
-    (void)A;
-    (void)B;
-    (void)C;
-    (void)M;
-    (void)N;
-    (void)K;
-    (void)ta;
-    (void)tb;
-    if (eb && ez) snprintf(eb, ez, "cuBLAS unavailable (non-CUDA build)");
-    return false;
-}
-static inline bool rt_cublas_bmm(RtState *st, RtSlot *A, RtSlot *B, RtSlot *C, int64_t B_, int64_t M, int64_t N,
-                                 int64_t K, bool ta, bool tb, char *eb, size_t ez) {
-    (void)st;
-    (void)A;
-    (void)B;
-    (void)C;
-    (void)B_;
-    (void)M;
-    (void)N;
-    (void)K;
-    (void)ta;
-    (void)tb;
-    if (eb && ez) snprintf(eb, ez, "cuBLAS unavailable (non-CUDA build)");
-    return false;
-}
-static inline bool rt_cublas_bmm_ex_raw(RtState *st, const RtSlot *A, const RtSlot *B, RtSlot *C, int64_t B_, int64_t M,
-                                        int64_t N, int64_t K, bool ta, bool tb, float a, char *eb, size_t ez) {
-    (void)st;
-    (void)A;
-    (void)B;
-    (void)C;
-    (void)B_;
-    (void)M;
-    (void)N;
-    (void)K;
-    (void)ta;
-    (void)tb;
-    (void)a;
-    if (eb && ez) snprintf(eb, ez, "cuBLAS unavailable (non-CUDA build)");
-    return false;
-}
-
-#endif /* ALIEN_ML_HAVE_W3B_LEAVES */
 #endif /* ALIEN_ML_RT_CUBLAS_H */

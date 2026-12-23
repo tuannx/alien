@@ -1,0 +1,1027 @@
+;;; lib/store/sql_parse.aln -- Pure SQLite-compatible AST and recursive-descent parser for sql
+;;; Macro-free internal helper sub-module imported by sql and sql_weight; not a standalone public API.
+
+(module store.sql_parse
+  (export LitVal LNull LInt LReal LText LBool
+          Expr ELit EParam ECol EStar EUn EBin EIsNull EBetween EInList EInSel ELike ECase ECast EFunc EExists ESub EBound
+          Cte FromItem FTable FSub FJoin ResCol Core OrderTerm Query ColDef TblCons
+          Stmt SSelect SInsert SUpdate SDelete SCreate SDrop SCreateIndex SDropIndex SBegin SCommit SRollback
+          Ps make-ps ps-toks ps-src ps-maxdepth tk perr is
+          max-compound max-columns max-func-args max-agg-terms check-count p-stmt p-script
+          rc-exprs order-exprs lit-int all-lit-rows-p)
+
+  (import result :as res)
+  (import store.sql_num)
+  (import store.sql_lex)
+
+  ;; Raises a SQL error out of the enclosing statement boundary (caught by sql-exec-params / step-loop).
+  (def- (fail a) ((msg str)) -> a
+    (return-val (res/Err (cat "sql: " msg))))
+
+  ;; Parsed SQL literal payload converted to SqlValue by the binder.
+  (data LitVal (LNull) (LInt (n Box64)) (LReal (r f64)) (LText (s str)) (LBool (b bool)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Abstract syntax
+  ;; ---------------------------------------------------------------------------
+
+  ;; Expression tree. Optional parts are empty or one-element lists. Binary operator codes: 1 + 2 - 3 * 4 / 5 %
+  ;; 6 || 7 = 8 <> 9 < 10 <= 11 > 12 >= 13 AND 14 OR 15 IS 16 IS NOT 17 & 18 | 19 << 20 >>; unary: 1 - 2 + 3 NOT 4 ~.
+  (data Expr
+    (ELit (v LitVal))
+    (EParam (n i64))
+    (ECol (qual bool) (tbl str) (col str))
+    (EStar (qual bool) (tbl str))
+    (EUn (op i64) (x Expr))
+    (EBin (op i64) (a Expr) (b Expr))
+    (EIsNull (x Expr) (neg bool))
+    (EBetween (x Expr) (lo Expr) (hi Expr) (neg bool))
+    (EInList (x Expr) (items (list Expr)) (neg bool))
+    (EInSel (x Expr) (q Query) (neg bool))
+    (ELike (x Expr) (pat Expr) (esc (list Expr)) (neg bool))
+    (ECase (base (list Expr)) (whens (list Expr)) (thens (list Expr)) (els (list Expr)))
+    (ECast (x Expr) (tname str))
+    (EFunc (name str) (args (list Expr)) (distinct bool) (star bool))
+    (EExists (q Query))
+    (ESub (q Query))
+    (EBound (idx i64) (aff i64)))
+
+  ;; Common table expression: name, optional column names and its query.
+  (data Cte (Cte (name str) (cols (list str)) (q Query)))
+
+  ;; FROM clause item: table (name, optional alias), subquery (query, optional alias) or join (kind 1 inner,
+  ;; 2 left, 3 cross; ON condition, USING columns, NATURAL flag).
+  (data FromItem
+    (FTable (name str) (aliased bool) (alias str))
+    (FSub (q Query) (aliased bool) (alias str))
+    (FJoin (kind i64) (left FromItem) (right FromItem) (on (list Expr)) (using (list str)) (natural bool)))
+
+  ;; Result column: expression, alias ("" when none) and source text used as the default column name.
+  (data ResCol (ResCol (e Expr) (alias str) (text str) (named bool)))
+
+  ;; SELECT core (or a VALUES list when vals is non-empty).
+  (data Core (Core (distinct bool) (cols (list ResCol)) (from (list FromItem)) (where (list Expr))
+                   (groupby (list Expr)) (having (list Expr)) (vals (list (list Expr)))))
+
+  ;; ORDER BY term: expression, descending flag and NULLS placement (0 default, 1 first, 2 last).
+  (data OrderTerm (OrderTerm (e Expr) (desc bool) (nulls i64)))
+
+  ;; Full query: CTEs, cores joined by compound operators (1 UNION, 2 UNION ALL, 3 INTERSECT, 4 EXCEPT),
+  ;; ORDER BY, LIMIT and OFFSET.
+  (data Query (Query (ctes (list Cte)) (cores (list Core)) (ops (list i64)) (order (list OrderTerm))
+                     (limit (list Expr)) (offset (list Expr))))
+
+  ;; Column definition: name, declared type (with presence flag), PRIMARY KEY (with DESC flag), NOT NULL, UNIQUE, DEFAULT.
+  (data ColDef (ColDef (name str) (decl str) (hastype bool) (pk bool) (pkdesc bool) (notnull bool) (unique bool) (dflt (list Expr))))
+
+  ;; Table constraint: kind 1 PRIMARY KEY or 2 UNIQUE over named columns.
+  (data TblCons (TblCons (kind i64) (cols (list str))))
+
+  ;; Statement tree.
+  (data Stmt
+    (SSelect (q Query))
+    (SInsert (tbl str) (cols (list str)) (rows (list (list Expr))) (src (list Query)) (defaults bool))
+    (SUpdate (tbl str) (aliased bool) (alias str) (sets (list str)) (vals (list Expr)) (where (list Expr)))
+    (SDelete (tbl str) (aliased bool) (alias str) (where (list Expr)))
+    (SCreate (tbl str) (ifne bool) (cols (list ColDef)) (cons (list TblCons)) (as (list Query)))
+    (SDrop (tbl str) (ife bool))
+    (SCreateIndex (name str) (tbl str) (cols (list str)) (unique bool) (ifne bool))
+    (SDropIndex (name str) (ife bool))
+    (SBegin)
+    (SCommit)
+    (SRollback))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Parser
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parser input: tokens, source text, maximum expression depth.
+  (struct Ps (toks (vec Tok)) (src str) (maxdepth i64))
+
+  ;; Token at index i (the end token past the last).
+  (def tk ((p Ps) (i i64)) -> Tok
+    (let ((ts (ps-toks p)))
+      (if (fx< i (len ts)) (at ts i) (at ts (fx- (len ts) 1)))))
+
+  ;; Raises SQLite's syntax error naming the token at i.
+  (def perr ((p Ps) (i i64)) -> i64
+    (let ((t0 (tk p i)))
+      (if (fx= (tok-kind t0) 8)
+        (fail "incomplete input")
+        (fail (cat "near \"" (sub (ps-src p) (tok-pos t0) (tok-end t0)) "\": syntax error")))))
+
+  ;; True when token i is the keyword or operator s (keywords never match quoted identifiers).
+  (def is ((p Ps) (i i64) (s str)) -> bool
+    (let ((t0 (tk p i)))
+      (and (or (fx= (tok-kind t0) 1) (fx= (tok-kind t0) 6)) (equal (tok-text t0) s))))
+
+  ;; Index after the required keyword or operator s at i.
+  (def- expect ((p Ps) (i i64) (s str)) -> i64
+    (if (is p i s) (fx+ i 1) (perr p i)))
+
+  ;; True when token i can be an identifier (quoted, or an unquoted non-reserved word).
+  (def- ident-p ((p Ps) (i i64)) -> bool
+    (let ((t0 (tk p i)))
+      (or (fx= (tok-kind t0) 2) (and (fx= (tok-kind t0) 1) (not (reserved-p (tok-text t0)))))))
+
+  ;; Lookup name of the identifier at i, lowercased whether quoted or not (SQLite names are case-insensitive).
+  (def- ident-at ((p Ps) (i i64)) -> str
+    (if (ident-p p i) (string-downcase (tok-text (tk p i))) (progn (perr p i) "")))
+
+  ;; Case-preserving source spelling of the identifier at i.
+  (def- ident-raw ((p Ps) (i i64)) -> str
+    (let ((t0 (tk p i)))
+      (if (fx= (tok-kind t0) 2) (tok-text t0) (sub (ps-src p) (tok-pos t0) (tok-end t0)))))
+
+  ;; Source text between token i (inclusive) and token j (exclusive).
+  (def- span-text ((p Ps) (i i64) (j i64)) -> str
+    (if (fx<= j i) "" (sub (ps-src p) (tok-pos (tk p i)) (tok-end (tk p (fx- j 1))))))
+
+  ;; Literal value of a numeric token (uses pre-parsed Tok.num for <= 15-digit integers; larger integers fall back to
+  ;; BigInt/real conversion), negated when neg.
+  (def- num-lit ((t0 Tok) (neg bool)) -> LitVal
+    (if (fx= (tok-kind t0) 4)
+      (let ((r (f64 (fix-num-text (tok-text t0))))) (LReal (if neg (f64* r -1.0) r)))
+      (let ((pre (tok-num t0)))
+        (if (fx>= pre 0)
+          (LInt (make-box64 (if neg (fx- 0 pre) pre)))
+          (let* ((s (tok-text t0))
+                 (n (len s))
+                 (iz (skip-zeros s 0 n))
+                 (nd (fx- n iz)))
+            (if (fx> nd 19)
+              (let ((r (if (fx> nd 320) (f64-inf) (f64 (sub s iz n)))))
+                (LReal (if neg (f64* r -1.0) r)))
+              (let ((u (if (fx> nd 0) (int (sub s iz n)) 0)))
+                (cond
+                  ((and neg (<= u 9223372036854775808)) (LInt (make-box64 (- u))))
+                  ((and (not neg) (<= u 9223372036854775807)) (LInt (make-box64 u)))
+                  (t (let ((r (f64 (sub s iz n)))) (LReal (if neg (f64* r -1.0) r))))))))))))
+
+  ;; Most SELECT and VALUES terms in one compound (SQLite's SQLITE_MAX_COMPOUND_SELECT).
+  (def max-compound () -> i64 500)
+
+  ;; Most columns of a table, result set, VALUES row, index or SET list, and most GROUP BY or ORDER BY terms
+  ;; (SQLite's SQLITE_MAX_COLUMN).
+  (def max-columns () -> i64 2000)
+
+  ;; Most arguments of a function call (SQLite's SQLITE_MAX_FUNCTION_ARG).
+  (def max-func-args () -> i64 127)
+
+  ;; Most distinct aggregate calls of one query level: SQLite 3.34 rejects 2002 or more with "more than 2000
+  ;; aggregate terms".
+  (def max-agg-terms () -> i64 2001)
+
+  ;; Raises msg when a list of n items passes the limit, as SQLite does for its compile-time limits.
+  (def check-count ((n i64) (limit i64) (msg str)) -> bool
+    (if (fx> n limit) (fail msg) t))
+
+  ;; Terms SQLite counts in a compound: a leading VALUES list counts each row, every later term counts once.
+  (def- compound-terms ((cores (list Core))) -> i64
+    (fx+ (match (car cores) ((Core _d _c _f _w _g _h vals) (if (pairp vals) (length vals) 1))) (fx- (length cores) 1)))
+
+  ;; Raises when expression nesting passes the configured depth.
+  (def- check-depth ((p Ps) (d i64)) -> bool
+    (if (fx> d (ps-maxdepth p)) (fail "expression tree is too large (maximum depth exceeded)") t))
+
+  ;; Depth after combining one more operator into a left-associative chain (raises past the limit).
+  (def- deeper ((p Ps) (d i64)) -> i64
+    (progn
+      (check-depth p (fx+ d 1))
+      (fx+ d 1)))
+
+  ;; True when token t1 ends an expression (',', ')', ';', or EOF), so no binary/postfix operator can follow.
+  (def- expr-stop-p ((t1 Tok)) -> bool
+    (let ((k (tok-kind t1)))
+      (or (fx= k 8) (and (fx= k 6) (let ((c (tok-num t1))) (or (fx= c 1) (fx= c 2) (fx= c 3)))))))
+
+  ;; expr := or-expr (with fast literal shortcut when the next token is ',', ')', ';', or EOF).
+  (def- p-expr ((p Ps) (i i64) (d i64)) -> (values Expr i64)
+    (progn
+      (check-depth p d)
+      (let* ((t0 (tk p i))
+             (k (tok-kind t0)))
+        (cond
+          ((and (or (fx= k 3) (fx= k 4)) (expr-stop-p (tk p (fx+ i 1))))
+           (values (ELit (num-lit t0 nil)) (fx+ i 1)))
+          ((and (fx= k 5) (expr-stop-p (tk p (fx+ i 1))))
+           (values (ELit (LText (tok-text t0))) (fx+ i 1)))
+          ((and (fx= k 1) (let ((c (tok-num t0))) (and (fx>= c 40) (fx<= c 42))) (expr-stop-p (tk p (fx+ i 1))))
+           (let ((c (tok-num t0)))
+             (values (ELit (cond ((fx= c 40) (LNull)) ((fx= c 41) (LBool t)) (t (LBool nil)))) (fx+ i 1))))
+          ((and (fx= k 6) (fx= (tok-num t0) 11)
+                (let ((k1 (tok-kind (tk p (fx+ i 1))))) (or (fx= k1 3) (fx= k1 4)))
+                (expr-stop-p (tk p (fx+ i 2))))
+           (values (neg-num-expr (tk p (fx+ i 1))) (fx+ i 2)))
+          (t (p-or p i (fx+ d 1)))))))
+
+  ;; OR chains.
+  (def- p-or ((p Ps) (i i64) (d i64)) -> (values Expr i64)
+    (bind (a j) (p-and p i d)
+      (p-or-tail p a j d)))
+
+  ;; Left-associative OR tail.
+  (def- p-or-tail ((p Ps) (a Expr) (i i64) (d i64)) -> (values Expr i64)
+    (if (fx= (tok-code (tk p i)) 30)
+      (bind (b j) (p-and p (fx+ i 1) d)
+        (p-or-tail p (EBin 14 a b) j (deeper p d)))
+      (values a i)))
+
+  ;; AND chains.
+  (def- p-and ((p Ps) (i i64) (d i64)) -> (values Expr i64)
+    (bind (a j) (p-not p i d)
+      (p-and-tail p a j d)))
+
+  ;; Left-associative AND tail.
+  (def- p-and-tail ((p Ps) (a Expr) (i i64) (d i64)) -> (values Expr i64)
+    (if (fx= (tok-code (tk p i)) 31)
+      (bind (b j) (p-not p (fx+ i 1) d)
+        (p-and-tail p (EBin 13 a b) j (deeper p d)))
+      (values a i)))
+
+  ;; Prefix NOT.
+  (def- p-not ((p Ps) (i i64) (d i64)) -> (values Expr i64)
+    (if (fx= (tok-code (tk p i)) 32)
+      (progn
+        (check-depth p d)
+        (bind (a j) (p-not p (fx+ i 1) (fx+ d 1))
+          (values (EUn 3 a) j)))
+      (p-eq p i d)))
+
+  ;; Equality level: = == <> != IS, IN, LIKE, BETWEEN, ISNULL, NOTNULL, NOT NULL.
+  (def- p-eq ((p Ps) (i i64) (d i64)) -> (values Expr i64)
+    (bind (a j) (p-cmp p i d)
+      (p-eq-tail p a j d)))
+
+  ;; Left-associative tail of the equality level.
+  (def- p-eq-tail ((p Ps) (a Expr) (i i64) (d i64)) -> (values Expr i64)
+    (let ((c (tok-code (tk p i))))
+      (case c
+        ((16 17) (bind (b j) (p-cmp p (fx+ i 1) d) (p-eq-tail p (EBin 7 a b) j (deeper p d))))
+        ((18 19) (bind (b j) (p-cmp p (fx+ i 1) d) (p-eq-tail p (EBin 8 a b) j (deeper p d))))
+        ((33)
+         (let* ((neg (fx= (tok-code (tk p (fx+ i 1))) 32))
+                (k (if neg (fx+ i 2) (fx+ i 1))))
+           (if (and (is p k "distinct") (is p (fx+ k 1) "from"))
+             (bind (b j) (p-cmp p (fx+ k 2) d) (p-eq-tail p (EBin (if neg 23 24) a b) j (deeper p d)))
+             (bind (b j) (p-cmp p k d)
+               (p-eq-tail p (if (null-lit-p b) (EIsNull a neg) (EBin (if neg 16 15) a b)) j (deeper p d))))))
+        ((34) (p-post-isnull p (EIsNull a nil) (fx+ i 1) (deeper p d)))
+        ((35) (p-post-isnull p (EIsNull a t) (fx+ i 1) (deeper p d)))
+        ((36) (bind (e j) (p-in p a (fx+ i 1) nil d) (p-eq-tail p e j (deeper p d))))
+        ((37) (bind (e j) (p-like p a (fx+ i 1) nil d) (p-eq-tail p e j (deeper p d))))
+        ((38) (bind (e j) (p-between p a (fx+ i 1) nil d) (p-eq-tail p e j (deeper p d))))
+        ((32)
+         (case (tok-code (tk p (fx+ i 1)))
+           ((40) (p-post-isnull p (EIsNull a t) (fx+ i 2) (deeper p d)))
+           ((36) (bind (e j) (p-in p a (fx+ i 2) t d) (p-eq-tail p e j (deeper p d))))
+           ((37) (bind (e j) (p-like p a (fx+ i 2) t d) (p-eq-tail p e j (deeper p d))))
+           ((38) (bind (e j) (p-between p a (fx+ i 2) t d) (p-eq-tail p e j (deeper p d))))
+           (else (values a i))))
+        (else (values a i)))))
+
+  ;; Continues after postfix ISNULL/NOTNULL/NOT NULL: SQLite's grammar lets the reduced expression start higher-
+  ;; precedence binary chains (such as `1 NOT NULL + 1`) as well as equality-level chains.
+  (def- p-post-isnull ((p Ps) (a Expr) (i i64) (d i64)) -> (values Expr i64)
+    (bind (e1 i1) (p-cat-tail p a i d)
+      (bind (e2 i2) (p-mul-tail p e1 i1 d)
+        (bind (e3 i3) (p-add-tail p e2 i2 d)
+          (bind (e4 i4) (p-bit-tail p e3 i3 d)
+            (bind (e5 i5) (p-cmp-tail p e4 i4 d)
+              (p-eq-tail p e5 i5 d)))))))
+
+  ;; True for the literal NULL (x IS NULL is the IS NULL test; x IS NULL + 1 compares with the sum).
+  (def- null-lit-p ((e Expr)) -> bool
+    (match e
+      ((ELit v) (match v ((LNull) t) (_ nil)))
+      (_ nil)))
+
+  ;; IN list or IN subquery after the IN keyword.
+  (def- p-in ((p Ps) (a Expr) (i i64) (neg bool) (d i64)) -> (values Expr i64)
+    (let ((i1 (expect p i "(")))
+      (cond
+        ((is p i1 ")") (values (EInList a nil neg) (fx+ i1 1)))
+        ((or (is p i1 "select") (is p i1 "with") (is p i1 "values"))
+         (bind (q j) (p-query p i1 (fx+ d 1))
+           (values (EInSel a q neg) (expect p j ")"))))
+        (t (bind (xs j) (p-expr-list p i1 (fx+ d 1) nil)
+             (values (EInList a xs neg) (expect p j ")")))))))
+
+  ;; Comma-separated expressions (at least one).
+  (def- p-expr-list ((p Ps) (i i64) (d i64) (acc (list Expr))) -> (values (list Expr) i64)
+    (bind (e j) (p-expr p i d)
+      (if (fx= (tok-code (tk p j)) 1)
+        (p-expr-list p (fx+ j 1) d (cons e acc))
+        (values (reverse (cons e acc)) j))))
+
+  ;; LIKE pattern with optional ESCAPE.
+  (def- p-like ((p Ps) (a Expr) (i i64) (neg bool) (d i64)) -> (values Expr i64)
+    (bind (pat j) (p-cmp p i d)
+      (if (is p j "escape")
+        (bind (esc k) (p-cmp p (fx+ j 1) d)
+          (values (ELike a pat (list esc) neg) k))
+        (values (ELike a pat nil neg) j))))
+
+  ;; BETWEEN lo AND hi.
+  (def- p-between ((p Ps) (a Expr) (i i64) (neg bool) (d i64)) -> (values Expr i64)
+    (bind (lo j) (p-cmp p i d)
+      (bind (hi k) (p-cmp p (expect p j "and") d)
+        (values (EBetween a lo hi neg) k))))
+
+  ;; Comparison level: < <= > >=.
+  (def- p-cmp ((p Ps) (i i64) (d i64)) -> (values Expr i64)
+    (bind (a j) (p-bit p i d)
+      (p-cmp-tail p a j d)))
+
+  ;; Left-associative comparison tail.
+  (def- p-cmp-tail ((p Ps) (a Expr) (i i64) (d i64)) -> (values Expr i64)
+    (let ((op (case (tok-code (tk p i)) ((20) 9) ((21) 10) ((22) 11) ((23) 12) (else 0))))
+      (if (fx= op 0)
+        (values a i)
+        (bind (b j) (p-bit p (fx+ i 1) d)
+          (p-cmp-tail p (EBin op a b) j (deeper p d))))))
+
+  ;; Bitwise level: & | << >>.
+  (def- p-bit ((p Ps) (i i64) (d i64)) -> (values Expr i64)
+    (bind (a j) (p-add p i d)
+      (p-bit-tail p a j d)))
+
+  ;; Left-associative bitwise tail.
+  (def- p-bit-tail ((p Ps) (a Expr) (i i64) (d i64)) -> (values Expr i64)
+    (let ((op (case (tok-code (tk p i)) ((24) 17) ((25) 18) ((26) 19) ((27) 20) (else 0))))
+      (if (fx= op 0)
+        (values a i)
+        (bind (b j) (p-add p (fx+ i 1) d)
+          (p-bit-tail p (EBin op a b) j (deeper p d))))))
+
+  ;; Additive level: + -.
+  (def- p-add ((p Ps) (i i64) (d i64)) -> (values Expr i64)
+    (bind (a j) (p-mul p i d)
+      (p-add-tail p a j d)))
+
+  ;; Left-associative additive tail.
+  (def- p-add-tail ((p Ps) (a Expr) (i i64) (d i64)) -> (values Expr i64)
+    (let ((op (case (tok-code (tk p i)) ((10) 1) ((11) 2) (else 0))))
+      (if (fx= op 0)
+        (values a i)
+        (bind (b j) (p-mul p (fx+ i 1) d)
+          (p-add-tail p (EBin op a b) j (deeper p d))))))
+
+  ;; Multiplicative level: * / %.
+  (def- p-mul ((p Ps) (i i64) (d i64)) -> (values Expr i64)
+    (bind (a j) (p-cat p i d)
+      (p-mul-tail p a j d)))
+
+  ;; Left-associative multiplicative tail.
+  (def- p-mul-tail ((p Ps) (a Expr) (i i64) (d i64)) -> (values Expr i64)
+    (let ((op (case (tok-code (tk p i)) ((12) 3) ((13) 4) ((14) 5) (else 0))))
+      (if (fx= op 0)
+        (values a i)
+        (bind (b j) (p-cat p (fx+ i 1) d)
+          (p-mul-tail p (EBin op a b) j (deeper p d))))))
+
+  ;; Concatenation level: || binds tighter than * / % (SQLite precedence).
+  (def- p-cat ((p Ps) (i i64) (d i64)) -> (values Expr i64)
+    (bind (a j) (p-unary p i d)
+      (p-cat-tail p a j d)))
+
+  ;; Left-associative || tail.
+  (def- p-cat-tail ((p Ps) (a Expr) (i i64) (d i64)) -> (values Expr i64)
+    (if (fx= (tok-code (tk p i)) 15)
+      (bind (b j) (p-unary p (fx+ i 1) d)
+        (p-cat-tail p (EBin 6 a b) j (deeper p d)))
+      (values a i)))
+
+  ;; Unary - + ~ (a minus before a number literal folds into the literal, as in SQLite, also through parentheses:
+  ;; -(9223372036854775808) is the integer -2^63 and -(0.0) is -0.0; negated integer zero stays unary so AND -0 does not fold).
+  (def- p-unary ((p Ps) (i i64) (d i64)) -> (values Expr i64)
+    (let ((op (case (tok-code (tk p i)) ((11) 1) ((10) 2) ((28) 4) (else 0))))
+      (cond
+        ((fx= op 0) (p-postfix p i d))
+        ((and (fx= op 1) (or (fx= (tok-kind (tk p (fx+ i 1))) 3) (fx= (tok-kind (tk p (fx+ i 1))) 4)))
+         (p-postfix-lit p (fx+ i 1) d))
+        ((and (fx= op 1) (paren-num-p p (fx+ i 1)))
+         (let ((k (open-parens p (fx+ i 1) 0)))
+           (progn
+             (check-depth p (fx+ d k))
+             (p-collate p (neg-num-expr (tk p (fx+ (fx+ i 1) k))) (fx+ (fx+ i 2) (fx* 2 k))))))
+        (t (progn
+             (check-depth p d)
+             (bind (a j) (p-unary p (fx+ i 1) (fx+ d 1))
+               (values (EUn op a) j)))))))
+
+  ;; Number of consecutive "(" tokens from i.
+  (def- open-parens ((p Ps) (i i64) (k i64)) -> i64
+    (if (is p i "(") (open-parens p (fx+ i 1) (fx+ k 1)) k))
+
+  ;; True when the k tokens from i are all ")".
+  (def- close-parens-p ((p Ps) (i i64) (k i64)) -> bool
+    (cond
+      ((fx<= k 0) t)
+      ((is p i ")") (close-parens-p p (fx+ i 1) (fx- k 1)))
+      (t nil)))
+
+  ;; True when tokens from i are k >= 1 "(" around a single number literal, which SQLite parses as the literal.
+  (def- paren-num-p ((p Ps) (i i64)) -> bool
+    (let* ((k (open-parens p i 0))
+           (kind (tok-kind (tk p (fx+ i k)))))
+      (and (fx> k 0) (or (fx= kind 3) (fx= kind 4)) (close-parens-p p (fx+ (fx+ i k) 1) k))))
+
+  ;; Negated number literal expression: keeps unary minus on integer 0 so AND -0 / AND -(0) never folds like bare 0.
+  (def- neg-num-expr ((t0 Tok)) -> Expr
+    (let ((v (num-lit t0 t)))
+      (match v
+        ((LInt n) (if (= (box64-v n) 0) (EUn 1 (ELit v)) (ELit v)))
+        (_ (ELit v)))))
+
+  ;; Negative number literal at i, with optional COLLATE.
+  (def- p-postfix-lit ((p Ps) (i i64) (d i64)) -> (values Expr i64)
+    (p-collate p (neg-num-expr (tk p i)) (fx+ i 1)))
+
+  ;; Primary expression followed by optional COLLATE.
+  (def- p-postfix ((p Ps) (i i64) (d i64)) -> (values Expr i64)
+    (bind (a j) (p-primary p i d)
+      (p-collate p a j)))
+
+  ;; COLLATE clauses after an operand (accepted for BINARY only).
+  (def- p-collate ((p Ps) (a Expr) (j i64)) -> (values Expr i64)
+    (if (fx= (tok-code (tk p j)) 39)
+      (let ((c (ident-at p (fx+ j 1))))
+        (if (equal c "binary") (p-collate p a (fx+ j 2)) (values (ELit (fail (cat "no such collation sequence: " c))) j)))
+      (values a j)))
+
+  ;; Primary expressions: literals, parameters, columns, function calls, CAST, CASE, EXISTS, subqueries.
+  (def- p-primary ((p Ps) (i i64) (d i64)) -> (values Expr i64)
+    (let* ((t0 (tk p i))
+           (k (tok-kind t0)))
+      (cond
+        ((or (fx= k 3) (fx= k 4)) (values (ELit (num-lit t0 nil)) (fx+ i 1)))
+        ((fx= k 5) (values (ELit (LText (tok-text t0))) (fx+ i 1)))
+        ((fx= k 7) (values (EParam (tok-num t0)) (fx+ i 1)))
+        ((is p i "null") (values (ELit (LNull)) (fx+ i 1)))
+        ((is p i "true") (values (ELit (LBool t)) (fx+ i 1)))
+        ((is p i "false") (values (ELit (LBool nil)) (fx+ i 1)))
+        ((is p i "(")
+         (if (or (is p (fx+ i 1) "select") (is p (fx+ i 1) "with") (is p (fx+ i 1) "values"))
+           (bind (q j) (p-query p (fx+ i 1) (fx+ d 1))
+             (values (ESub q) (expect p j ")")))
+           (bind (e j) (p-expr p (fx+ i 1) (fx+ d 1))
+             (if (is p j ",")
+               (values (ELit (fail "row values are not supported")) j)
+               (values e (expect p j ")"))))))
+        ((is p i "cast")
+         (bind (e j) (p-expr p (expect p (fx+ i 1) "(") (fx+ d 1))
+           (let ((i1 (expect p j "as")))
+             (bind (tn k2 seen) (p-typename p i1 nil nil nil)
+               (values (ECast e tn) (expect p (if (not seen) (perr p k2) k2) ")"))))))
+        ((is p i "case") (p-case p (fx+ i 1) (fx+ d 1)))
+        ((is p i "exists")
+         (bind (q j) (p-query p (expect p (fx+ i 1) "(") (fx+ d 1))
+           (values (EExists q) (expect p j ")"))))
+        ((and (or (fx= k 1) (fx= k 2)) (is p (fx+ i 1) "(")
+              (or (fx= k 2) (not (reserved-p (tok-text t0))) (equal (tok-text t0) "like")))
+         (p-call p (string-downcase (tok-text t0)) (sub (ps-src p) (tok-pos t0) (tok-end t0)) (fx+ i 2) (fx+ d 1)))
+        ((ident-p p i)
+         (cond
+           ((and (is p (fx+ i 1) ".") (is p (fx+ i 2) "*")) (values (EStar t (ident-at p i)) (fx+ i 3)))
+           ((is p (fx+ i 1) ".") (values (ECol t (ident-at p i) (ident-at p (fx+ i 2))) (fx+ i 3)))
+           (t (values (ECol nil "" (ident-at p i)) (fx+ i 1)))))
+        ((is p i "*") (values (EStar nil "") (fx+ i 1)))
+        (t (values (ELit (LInt (make-box64 (perr p i)))) i)))))
+
+  ;; Function call arguments after "name(": *, DISTINCT, or an expression list (at most max-func-args; raw is the
+  ;; name as written, for the error message).
+  (def- p-call ((p Ps) (name str) (raw str) (i i64) (d i64)) -> (values Expr i64)
+    (cond
+      ((is p i "*") (values (EFunc name nil nil t) (expect p (fx+ i 1) ")")))
+      ((is p i ")") (values (EFunc name nil nil nil) (fx+ i 1)))
+      (t (let* ((dist (is p i "distinct"))
+                (i1 (if dist (fx+ i 1) i)))
+           (bind (xs j) (p-expr-list p i1 d nil)
+             (progn
+               (check-count (length xs) (max-func-args) (cat "too many arguments on function " raw))
+               (values (EFunc name xs dist nil) (expect p j ")"))))))))
+
+  ;; CASE [base] WHEN .. THEN .. [ELSE ..] END.
+  (def- p-case ((p Ps) (i i64) (d i64)) -> (values Expr i64)
+    (if (is p i "when")
+      (p-case-whens p nil i d nil nil)
+      (bind (b j) (p-expr p i d)
+        (p-case-whens p (list b) j d nil nil))))
+
+  ;; WHEN/THEN pairs, then ELSE and END.
+  (def- p-case-whens ((p Ps) (base (list Expr)) (i i64) (d i64) (ws (list Expr)) (ts (list Expr))) -> (values Expr i64)
+    (cond
+      ((is p i "when")
+       (bind (w j) (p-expr p (fx+ i 1) d)
+         (bind (th k) (p-expr p (expect p j "then") d)
+           (p-case-whens p base k d (cons w ws) (cons th ts)))))
+      ((null ws) (values (ELit (LInt (make-box64 (perr p i)))) i))
+      ((is p i "else")
+       (bind (e j) (p-expr p (fx+ i 1) d)
+         (values (ECase base (reverse ws) (reverse ts) (list e)) (expect p j "end"))))
+      (t (values (ECase base (reverse ws) (reverse ts) nil) (expect p i "end")))))
+
+  ;; Type name: one or more words (unquoted, identifier-quoted or single-quoted) with an optional "(n)" or "(n, m)"
+  ;; suffix; returns (text, next index, whether a type token was seen). When the first word is quoted, SQLite's
+  ;; sqlite3Dequote stops at its closing quote so trailing words and "(n)" are consumed but ignored.
+  (def- p-typename ((p Ps) (i i64) (acc (list str)) (seen bool) (firstq bool)) -> (values str i64 bool)
+    (let ((t0 (tk p i)))
+      (cond
+        ((or (fx= (tok-kind t0) 2)
+             (fx= (tok-kind t0) 5)
+             (and (fx= (tok-kind t0) 1) (not (is p i "primary")) (not (is p i "not")) (not (is p i "null"))
+                  (not (is p i "unique")) (not (is p i "default")) (not (is p i "constraint")) (not (is p i "check"))
+                  (not (is p i "references")) (not (is p i "collate")) (not (is p i "as"))))
+         (let* ((q (or (fx= (tok-kind t0) 2) (fx= (tok-kind t0) 5)))
+                (w (if q (tok-text t0) (ident-raw p i))))
+           (p-typename p (fx+ i 1) (cond ((not seen) (list w)) (firstq acc) (t (cons w acc))) t (if seen firstq q))))
+        ((and (is p i "(") seen)
+         (let ((j (p-type-args p (fx+ i 1)))
+               (base (string-join (reverse acc) " ")))
+           (values (if firstq base (cat base (span-text p i j))) j t)))
+        (t (values (if seen (string-join (reverse acc) " ") "") i seen)))))
+
+  ;; Index after a "(n)" or "(n, m)" type suffix whose "(" precedes i.
+  (def- p-type-args ((p Ps) (i i64)) -> i64
+    (let* ((i1 (if (or (is p i "-") (is p i "+")) (fx+ i 1) i))
+           (i2 (if (or (fx= (tok-kind (tk p i1)) 3) (fx= (tok-kind (tk p i1)) 4)) (fx+ i1 1) (perr p i1))))
+      (cond
+        ((is p i2 ")") (fx+ i2 1))
+        ((is p i2 ",") (p-type-args p (fx+ i2 1)))
+        (t (perr p i2)))))
+
+  ;; query := [WITH ctes] core {compound-op core} [ORDER BY terms] [LIMIT e [OFFSET e | , e]]
+  (def- p-query ((p Ps) (i i64) (d i64)) -> (values Query i64)
+    (progn
+      (check-depth p d)
+      (bind (ctes i1) (if (is p i "with")
+                        (p-ctes p (if (is p (fx+ i 1) "recursive") (perr p (fx+ i 1)) (fx+ i 1)) d nil)
+                        (values nil i))
+        (bind (core i2) (p-core p i1 d)
+          (bind (cores ops i3) (p-compound p i2 d (list core) nil)
+            (bind (order i4) (progn
+                               (if (pairp ops) (check-count (compound-terms cores) (max-compound) "too many terms in compound SELECT") t)
+                               (if (and (is p i3 "order") (is p (fx+ i3 1) "by"))
+                                 (bind (ts k) (p-order p (fx+ i3 2) d nil)
+                                   (progn
+                                     (check-count (length ts) (max-columns) "too many terms in ORDER BY clause")
+                                     (values ts k)))
+                                 (values nil i3)))
+              (if (is p i4 "limit")
+                (bind (lim i5) (p-expr p (fx+ i4 1) d)
+                  (cond
+                    ((is p i5 "offset")
+                     (bind (off i6) (p-expr p (fx+ i5 1) d)
+                       (values (Query ctes cores ops order (list lim) (list off)) i6)))
+                    ((is p i5 ",")
+                     (bind (cnt i6) (p-expr p (fx+ i5 1) d)
+                       (values (Query ctes cores ops order (list cnt) (list lim)) i6)))
+                    (t (values (Query ctes cores ops order (list lim) nil) i5))))
+                (values (Query ctes cores ops order nil nil) i4))))))))
+
+  ;; Compound operators and their right-hand cores.
+  (def- p-compound ((p Ps) (i i64) (d i64) (cores (list Core)) (ops (list i64))) -> (values (list Core) (list i64) i64)
+    (let* ((op (cond
+                 ((and (is p i "union") (is p (fx+ i 1) "all")) 2)
+                 ((is p i "union") 1)
+                 ((is p i "intersect") 3)
+                 ((is p i "except") 4)
+                 (t 0)))
+           (i1 (cond ((fx= op 0) i) ((fx= op 2) (fx+ i 2)) (t (fx+ i 1)))))
+      (if (fx= op 0)
+        (values (reverse cores) (reverse ops) i)
+        (bind (core j) (p-core p i1 d)
+          (p-compound p j d (cons core cores) (cons op ops))))))
+
+  ;; WITH name [(cols)] AS (query), ...
+  (def- p-ctes ((p Ps) (i i64) (d i64) (acc (list Cte))) -> (values (list Cte) i64)
+    (let* ((name (ident-at p i))
+           (_dup (if (cte-named-p acc name) (fail (cat "duplicate WITH table name: " name)) nil)))
+      (bind (cols i1) (if (is p (fx+ i 1) "(") (p-names-raw p (fx+ i 2) nil) (values nil (fx+ i 1)))
+        (bind (q i2) (p-query p (expect p (expect p i1 "as") "(") (fx+ d 1))
+          (let ((i3 (expect p i2 ")"))
+                (c (Cte name cols q)))
+            (if (is p i3 ",")
+              (p-ctes p (fx+ i3 1) d (cons c acc))
+              (values (reverse (cons c acc)) i3)))))))
+
+  ;; Identifier list up to and including ")".
+  (def- p-names ((p Ps) (i i64) (acc (list str))) -> (values (list str) i64)
+    (let ((n (ident-at p i)))
+      (cond
+        ((is p (fx+ i 1) ",") (p-names p (fx+ i 2) (cons n acc)))
+        (t (values (reverse (cons n acc)) (expect p (fx+ i 1) ")"))))))
+
+  ;; True when a CTE of that name is already defined in the same WITH clause.
+  (def- cte-named-p ((cs (list Cte)) (name str)) -> bool
+    (cond
+      ((null cs) nil)
+      ((match (car cs) ((Cte n _c _q) (equal n name))) t)
+      (t (cte-named-p (cdr cs) name))))
+
+  ;; Parenthesized column names as written (display names), up to ")".
+  (def- p-names-raw ((p Ps) (i i64) (acc (list str))) -> (values (list str) i64)
+    (let ((n (progn (ident-at p i) (ident-raw p i))))
+      (if (is p (fx+ i 1) ",")
+        (p-names-raw p (fx+ i 2) (cons n acc))
+        (values (reverse (cons n acc)) (expect p (fx+ i 1) ")")))))
+
+  ;; ORDER BY terms.
+  (def- p-order ((p Ps) (i i64) (d i64) (acc (list OrderTerm))) -> (values (list OrderTerm) i64)
+    (bind (e j) (p-expr p i d)
+      (let* ((j1 (if (is p j "collate") (if (equal (ident-at p (fx+ j 1)) "binary") (fx+ j 2) (perr p (fx+ j 1))) j))
+             (desc (is p j1 "desc"))
+             (j2 (if (or desc (is p j1 "asc")) (fx+ j1 1) j1))
+             (nulls (cond
+                      ((and (is p j2 "nulls") (is p (fx+ j2 1) "first")) 1)
+                      ((and (is p j2 "nulls") (is p (fx+ j2 1) "last")) 2)
+                      (t 0)))
+             (j3 (if (fx= nulls 0) j2 (fx+ j2 2)))
+             (term (OrderTerm e desc nulls)))
+        (if (is p j3 ",")
+          (p-order p (fx+ j3 1) d (cons term acc))
+          (values (reverse (cons term acc)) j3)))))
+
+  ;; SELECT core or VALUES list.
+  (def- p-core ((p Ps) (i i64) (d i64)) -> (values Core i64)
+    (cond
+      ((is p i "values")
+       (bind (rows j) (p-rows p (fx+ i 1) d nil)
+         (values (Core nil nil nil nil nil nil rows) j)))
+      ((is p i "select")
+       (let* ((dist (is p (fx+ i 1) "distinct"))
+              (i1 (if (or dist (is p (fx+ i 1) "all")) (fx+ i 2) (fx+ i 1))))
+         (bind (cols i2) (p-rescols p i1 d nil)
+           (bind (from i3) (if (is p i2 "from") (p-from p (fx+ i2 1) d) (values nil i2))
+             (bind (wh i4) (if (is p i3 "where") (p-opt-expr p (fx+ i3 1) d) (values nil i3))
+               (bind (gb i5) (if (and (is p i4 "group") (is p (fx+ i4 1) "by"))
+                               (bind (gs k) (p-expr-list p (fx+ i4 2) d nil)
+                                 (progn
+                                   (check-count (length gs) (max-columns) "too many terms in GROUP BY clause")
+                                   (values gs k)))
+                               (values nil i4))
+                 (bind (hv i6) (if (is p i5 "having") (p-opt-expr p (fx+ i5 1) d) (values nil i5))
+                   (values (Core dist cols from wh gb hv nil) i6))))))))
+      (t (values (Core nil nil nil nil nil nil nil) (perr p i)))))
+
+  ;; One expression wrapped in a list.
+  (def- p-opt-expr ((p Ps) (i i64) (d i64)) -> (values (list Expr) i64)
+    (bind (e j) (p-expr p i d)
+      (values (list e) j)))
+
+  ;; Fast literal VALUES row scanner: parses (lit, lit, ...) directly from token vector without p-expr overhead.
+  ;; Returns (values exprs next-idx ok); on any non-literal token returns (values nil 0 nil) for fallback to p-expr-list.
+  (def- p-lit-row ((ts (vec Tok)) (n i64) (i i64) (acc (list Expr))) -> (values (list Expr) i64 bool)
+    (if (fx>= (fx+ i 1) n)
+      (values nil 0 nil)
+      (let* ((t0 (at ts i))
+             (k (tok-kind t0)))
+        (cond
+          ((or (fx= k 3) (fx= k 4) (fx= k 5))
+           (let* ((t1 (at ts (fx+ i 1)))
+                  (c1 (if (fx= (tok-kind t1) 6) (tok-num t1) 0)))
+             (if (or (fx= c1 1) (fx= c1 2))
+               (let ((e (ELit (if (fx= k 5) (LText (tok-text t0)) (num-lit t0 nil)))))
+                 (if (fx= c1 1)
+                   (p-lit-row ts n (fx+ i 2) (cons e acc))
+                   (values (reverse (cons e acc)) (fx+ i 2) t)))
+               (values nil 0 nil))))
+          ((and (fx= k 1) (let ((c0 (tok-num t0))) (and (fx>= c0 40) (fx<= c0 42))))
+           (let* ((t1 (at ts (fx+ i 1)))
+                  (c1 (if (fx= (tok-kind t1) 6) (tok-num t1) 0)))
+             (if (or (fx= c1 1) (fx= c1 2))
+               (let* ((c0 (tok-num t0))
+                      (e (ELit (cond ((fx= c0 40) (LNull)) ((fx= c0 41) (LBool t)) (t (LBool nil))))))
+                 (if (fx= c1 1)
+                   (p-lit-row ts n (fx+ i 2) (cons e acc))
+                   (values (reverse (cons e acc)) (fx+ i 2) t)))
+               (values nil 0 nil))))
+          ((and (fx= k 6) (fx= (tok-num t0) 11) (fx< (fx+ i 2) n)
+                (let ((k1 (tok-kind (at ts (fx+ i 1))))) (or (fx= k1 3) (fx= k1 4))))
+           (let* ((t2 (at ts (fx+ i 2)))
+                  (c2 (if (fx= (tok-kind t2) 6) (tok-num t2) 0)))
+             (if (or (fx= c2 1) (fx= c2 2))
+               (let ((e (neg-num-expr (at ts (fx+ i 1)))))
+                 (if (fx= c2 1)
+                   (p-lit-row ts n (fx+ i 3) (cons e acc))
+                   (values (reverse (cons e acc)) (fx+ i 3) t)))
+               (values nil 0 nil))))
+          (t (values nil 0 nil))))))
+
+  ;; VALUES rows: (e, ...), (e, ...)
+  (def- p-rows ((p Ps) (i i64) (d i64) (acc (list (list Expr)))) -> (values (list (list Expr)) i64)
+    (let* ((ts (ps-toks p))
+           (n (len ts)))
+      (if (and (fx< i n) (fx= (tok-code (at ts i)) 4))
+        (bind (xs j1 ok) (p-lit-row ts n (fx+ i 1) nil)
+          (if ok
+            (if (and (fx< j1 n) (fx= (tok-code (at ts j1)) 1))
+              (p-rows p (fx+ j1 1) d (cons xs acc))
+              (values (reverse (cons xs acc)) j1))
+            (bind (xs2 j) (p-expr-list p (fx+ i 1) d nil)
+              (let ((j2 (expect p j ")")))
+                (if (fx= (tok-code (tk p j2)) 1)
+                  (p-rows p (fx+ j2 1) d (cons xs2 acc))
+                  (values (reverse (cons xs2 acc)) j2))))))
+        (bind (xs j) (p-expr-list p (expect p i "(") d nil)
+          (let ((j1 (expect p j ")")))
+            (if (fx= (tok-code (tk p j1)) 1)
+              (p-rows p (fx+ j1 1) d (cons xs acc))
+              (values (reverse (cons xs acc)) j1)))))))
+
+  ;; Result columns: *, t.*, or expressions with optional aliases.
+  (def- p-rescols ((p Ps) (i i64) (d i64) (acc (list ResCol))) -> (values (list ResCol) i64)
+    (bind (e j) (p-expr p i d)
+      (let* ((has-as (is p j "as"))
+             (j1 (if has-as (fx+ j 1) j))
+             (alias-p (or has-as (ident-p p j1)))
+             (alias (if alias-p (ident-raw p j1) ""))
+             (j2 (cond
+                   ((and alias-p (match e ((EStar _q _t) t) (_ nil))) (perr p j))
+                   (alias-p (if (ident-p p j1) (fx+ j1 1) (perr p j1)))
+                   (t j1)))
+             (rc (ResCol e alias (span-text p i j) alias-p)))
+        (if (is p j2 ",")
+          (p-rescols p (fx+ j2 1) d (cons rc acc))
+          (values (reverse (cons rc acc)) j2)))))
+
+  ;; FROM clause: items joined by commas and JOIN operators (left-deep).
+  (def- p-from ((p Ps) (i i64) (d i64)) -> (values (list FromItem) i64)
+    (bind (it j) (p-from-item p i d)
+      (bind (tree k) (p-joins p it j d 1)
+        (values (list tree) k))))
+
+  ;; Join operators after a FROM item.
+  (def- p-joins ((p Ps) (left FromItem) (i i64) (d i64) (n i64)) -> (values FromItem i64)
+    (let* ((nat (is p i "natural"))
+           (i0 (if nat (fx+ i 1) i))
+           (kind (cond
+                   ((and (not nat) (is p i0 ",")) 3)
+                   ((and (is p i0 "left") (is p (fx+ i0 1) "outer") (is p (fx+ i0 2) "join")) 2)
+                   ((and (is p i0 "left") (is p (fx+ i0 1) "join")) 2)
+                   ((and (is p i0 "inner") (is p (fx+ i0 1) "join")) 1)
+                   ((and (is p i0 "cross") (is p (fx+ i0 1) "join")) 3)
+                   ((is p i0 "join") 1)
+                   ((or (is p i0 "right") (is p i0 "full")) -1)
+                   (t 0)))
+           (i1 (cond
+                 ((fx<= kind 0) i0)
+                 ((is p i0 ",") (fx+ i0 1))
+                 ((is p i0 "join") (fx+ i0 1))
+                 ((is p (fx+ i0 1) "outer") (fx+ i0 3))
+                 (t (fx+ i0 2)))))
+      (cond
+        ((fx= kind -1) (values left (fail "RIGHT and FULL OUTER JOINs are not currently supported")))
+        ((fx= kind 0) (if nat (values left (perr p i0)) (values left i)))
+        ((fx>= n 64) (values left (fail "at most 64 tables in a join")))
+        (t (bind (right j) (p-from-item p i1 d)
+             (cond
+               ((and (is p j "on") (not nat))
+                (bind (on k) (p-expr p (fx+ j 1) d)
+                  (p-joins p (FJoin (if (fx= kind 3) 1 kind) left right (list on) nil nil) k d (fx+ n 1))))
+               ((and (is p j "using") (not nat))
+                (bind (names k) (p-names p (expect p (fx+ j 1) "(") nil)
+                  (p-joins p (FJoin (if (fx= kind 3) 1 kind) left right nil names nil) k d (fx+ n 1))))
+               (t (p-joins p (FJoin kind left right nil nil nat) j d (fx+ n 1)))))))))
+
+  ;; One FROM item: table [AS alias] or (query) [AS alias].
+  (def- p-from-item ((p Ps) (i i64) (d i64)) -> (values FromItem i64)
+    (if (is p i "(")
+      (bind (q j) (p-query p (fx+ i 1) (fx+ d 1))
+        (bind (aliased alias k) (p-alias p (expect p j ")"))
+          (values (FSub q aliased alias) k)))
+      (let ((name (ident-at p i)))
+        (bind (aliased alias k) (p-alias p (fx+ i 1))
+          (values (FTable name aliased alias) k)))))
+
+  ;; Optional [AS] alias: (present, lowercased alias, next token index).
+  (def- p-alias ((p Ps) (i i64)) -> (values bool str i64)
+    (cond
+      ((is p i "as") (values t (ident-at p (fx+ i 1)) (fx+ i 2)))
+      ((ident-p p i) (values t (ident-at p i) (fx+ i 1)))
+      (t (values nil "" i))))
+
+  ;; One statement starting at token i.
+  (def p-stmt ((p Ps) (i i64)) -> (values Stmt i64)
+    (cond
+      ((or (is p i "select") (is p i "with") (is p i "values"))
+       (bind (q j) (p-query p i 1) (values (SSelect q) j)))
+      ((is p i "insert") (p-insert p (expect p (fx+ i 1) "into")))
+      ((is p i "update") (p-update p (fx+ i 1)))
+      ((is p i "delete") (p-delete p (expect p (fx+ i 1) "from")))
+      ((and (is p i "create") (is p (fx+ i 1) "table")) (p-create p (fx+ i 2)))
+      ((and (is p i "create") (is p (fx+ i 1) "index")) (p-create-index p (fx+ i 2) nil))
+      ((and (is p i "create") (is p (fx+ i 1) "unique") (is p (fx+ i 2) "index")) (p-create-index p (fx+ i 3) t))
+      ((and (is p i "drop") (is p (fx+ i 1) "table"))
+       (let* ((ife (and (is p (fx+ i 2) "if") (is p (fx+ i 3) "exists")))
+              (k (if ife (fx+ i 4) (fx+ i 2))))
+         (values (SDrop (ident-at p k) ife) (fx+ k 1))))
+      ((and (is p i "drop") (is p (fx+ i 1) "index"))
+       (let* ((ife (and (is p (fx+ i 2) "if") (is p (fx+ i 3) "exists")))
+              (k (if ife (fx+ i 4) (fx+ i 2))))
+         (values (SDropIndex (ident-at p k) ife) (fx+ k 1))))
+      ((is p i "begin")
+       (let* ((i1 (if (or (is p (fx+ i 1) "deferred") (is p (fx+ i 1) "immediate") (is p (fx+ i 1) "exclusive")) (fx+ i 2) (fx+ i 1)))
+              (i2 (if (is p i1 "transaction") (fx+ i1 1) i1)))
+         (values (SBegin) i2)))
+      ((or (is p i "commit") (is p i "end"))
+       (values (SCommit) (if (is p (fx+ i 1) "transaction") (fx+ i 2) (fx+ i 1))))
+      ((is p i "rollback")
+       (values (SRollback) (if (is p (fx+ i 1) "transaction") (fx+ i 2) (fx+ i 1))))
+      (t (values (SBegin) (perr p i)))))
+
+  ;; INSERT INTO t [(cols)] VALUES ... | query | DEFAULT VALUES.
+  (def- p-insert ((p Ps) (i i64)) -> (values Stmt i64)
+    (let ((tbl (ident-at p i)))
+      (bind (cols i1) (if (is p (fx+ i 1) "(") (p-names p (fx+ i 2) nil) (values nil (fx+ i 1)))
+        (cond
+          ((and (is p i1 "default") (is p (fx+ i1 1) "values"))
+           (values (SInsert tbl cols nil nil t) (fx+ i1 2)))
+          ((is p i1 "values")
+           (bind (rows j) (p-rows p (fx+ i1 1) 1 nil)
+             (values (SInsert tbl cols rows nil nil) j)))
+          ((or (is p i1 "select") (is p i1 "with"))
+           (bind (q j) (p-query p i1 1)
+             (values (SInsert tbl cols nil (list q) nil) j)))
+          (t (values (SBegin) (perr p i1)))))))
+
+  ;; Optional AS alias required by UPDATE and DELETE (bare aliases without AS are rejected, as in SQLite).
+  (def- p-as-alias ((p Ps) (i i64)) -> (values bool str i64)
+    (if (is p i "as")
+      (values t (ident-at p (fx+ i 1)) (fx+ i 2))
+      (values nil "" i)))
+
+  ;; UPDATE t [AS alias] SET c = e, ... [WHERE e].
+  (def- p-update ((p Ps) (i i64)) -> (values Stmt i64)
+    (let ((tbl (ident-at p i)))
+      (bind (aliased alias i1) (p-as-alias p (fx+ i 1))
+        (bind (names vals j) (p-sets p (expect p i1 "set") nil nil)
+          (bind (wh k) (progn
+                         (check-count (length names) (max-columns) "too many columns in set list")
+                         (if (is p j "where") (p-opt-expr p (fx+ j 1) 1) (values nil j)))
+            (values (SUpdate tbl aliased alias names vals wh) k))))))
+
+  ;; SET assignments.
+  (def- p-sets ((p Ps) (i i64) (ns (list str)) (vs (list Expr))) -> (values (list str) (list Expr) i64)
+    (let ((name (ident-at p i)))
+      (bind (e j) (p-expr p (expect p (fx+ i 1) "=") 1)
+        (if (is p j ",")
+          (p-sets p (fx+ j 1) (cons name ns) (cons e vs))
+          (values (reverse (cons name ns)) (reverse (cons e vs)) j)))))
+
+  ;; DELETE FROM t [AS alias] [WHERE e].
+  (def- p-delete ((p Ps) (i i64)) -> (values Stmt i64)
+    (let ((tbl (ident-at p i)))
+      (bind (aliased alias i1) (p-as-alias p (fx+ i 1))
+        (bind (wh k) (if (is p i1 "where") (p-opt-expr p (fx+ i1 1) 1) (values nil i1))
+          (values (SDelete tbl aliased alias wh) k)))))
+
+  ;; CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON t (cols).
+  (def- p-create-index ((p Ps) (i i64) (uniq bool)) -> (values Stmt i64)
+    (let* ((ifne (and (is p i "if") (is p (fx+ i 1) "not") (is p (fx+ i 2) "exists")))
+           (k (if ifne (fx+ i 3) i))
+           (name (ident-at p k))
+           (tbl (ident-at p (expect p (fx+ k 1) "on"))))
+      (bind (cols j) (p-index-cols p (expect p (fx+ k 3) "(") nil)
+        (values (SCreateIndex name tbl cols uniq ifne) j))))
+
+  ;; Indexed column names (ASC/DESC accepted) up to ")", at most max-columns of them.
+  (def- p-index-cols ((p Ps) (i i64) (acc (list str))) -> (values (list str) i64)
+    (let* ((n (ident-at p i))
+           (j (if (or (is p (fx+ i 1) "asc") (is p (fx+ i 1) "desc")) (fx+ i 2) (fx+ i 1))))
+      (if (is p j ",")
+        (p-index-cols p (fx+ j 1) (cons n acc))
+        (progn
+          (check-count (fx+ (length acc) 1) (max-columns) "too many columns in index")
+          (values (reverse (cons n acc)) (expect p j ")"))))))
+
+  ;; CREATE TABLE [IF NOT EXISTS] t (defs) | AS query.
+  (def- p-create ((p Ps) (i i64)) -> (values Stmt i64)
+    (let* ((ifne (and (is p i "if") (is p (fx+ i 1) "not") (is p (fx+ i 2) "exists")))
+           (k (if ifne (fx+ i 3) i))
+           (name (progn (ident-at p k) (ident-raw p k))))
+      (if (is p (fx+ k 1) "as")
+        (bind (q j) (p-query p (fx+ k 2) 1)
+          (values (SCreate name ifne nil nil (list q)) j))
+        (bind (cols cons j) (p-defs p (expect p (fx+ k 1) "(") nil nil)
+          (progn
+            (check-count (length cols) (max-columns) (cat "too many columns on " name))
+            (values (SCreate name ifne cols cons nil) j))))))
+
+  ;; Column definitions and table constraints up to ")" (self-tail-recursive for Wasm32 O(1) stack).
+  (def- p-defs ((p Ps) (i i64) (cs (list ColDef)) (ks (list TblCons))) -> (values (list ColDef) (list TblCons) i64)
+    (let ((i0 (constraint-name p i)))
+      (cond
+        ((and (is p i0 "primary") (is p (fx+ i0 1) "key"))
+         (bind (names j) (p-index-cols p (expect p (fx+ i0 2) "(") nil)
+           (let ((ks1 (cons (TblCons 1 names) ks)))
+             (if (is p j ",") (p-defs p (fx+ j 1) cs ks1) (values (reverse cs) (reverse ks1) (expect p j ")"))))))
+        ((is p i0 "unique")
+         (bind (names j) (p-index-cols p (expect p (fx+ i0 1) "(") nil)
+           (let ((ks1 (cons (TblCons 2 names) ks)))
+             (if (is p j ",") (p-defs p (fx+ j 1) cs ks1) (values (reverse cs) (reverse ks1) (expect p j ")"))))))
+        ((or (is p i0 "check") (is p i0 "foreign")) (values cs ks (fail "CHECK and FOREIGN KEY constraints are not supported")))
+        ((not (null ks)) (values cs ks (perr p i0)))
+        (t (let ((name (ident-raw p i0)))
+             (progn
+               (ident-at p i0)
+               (bind (decl j seen) (p-typename p (fx+ i0 1) nil nil nil)
+                 (bind (cd k) (p-colcons p j (ColDef name decl seen nil nil nil nil nil))
+                   (let ((cs1 (cons cd cs)))
+                     (if (is p k ",") (p-defs p (fx+ k 1) cs1 ks) (values (reverse cs1) (reverse ks) (expect p k ")"))))))))))))
+
+  ;; Column constraints: PRIMARY KEY [ASC|DESC] [AUTOINCREMENT], NOT NULL, NULL, UNIQUE, DEFAULT, COLLATE BINARY.
+  (def- p-colcons ((p Ps) (i i64) (cd ColDef)) -> (values ColDef i64)
+    (match cd
+      ((ColDef name decl ht pk pkdesc nn uq dflt)
+       (let ((i0 (constraint-name p i)))
+         (cond
+           ((and (is p i0 "primary") (is p (fx+ i0 1) "key"))
+            (let* ((desc (is p (fx+ i0 2) "desc"))
+                   (j (if (or desc (is p (fx+ i0 2) "asc")) (fx+ i0 3) (fx+ i0 2)))
+                   (j2 (if (is p j "autoincrement") (fx+ j 1) j)))
+              (p-colcons p j2 (ColDef name decl ht t desc nn uq dflt))))
+           ((and (is p i0 "not") (is p (fx+ i0 1) "null")) (p-colcons p (fx+ i0 2) (ColDef name decl ht pk pkdesc t uq dflt)))
+           ((is p i0 "null") (p-colcons p (fx+ i0 1) cd))
+           ((is p i0 "unique") (p-colcons p (fx+ i0 1) (ColDef name decl ht pk pkdesc nn t dflt)))
+           ((is p i0 "default")
+            (bind (e j) (p-default p (fx+ i0 1))
+              (p-colcons p j (ColDef name decl ht pk pkdesc nn uq (list e)))))
+           ((is p i0 "collate")
+            (if (equal (ident-at p (fx+ i0 1)) "binary") (p-colcons p (fx+ i0 2) cd) (values cd (perr p (fx+ i0 1)))))
+           ((or (is p i0 "check") (is p i0 "references"))
+            (values cd (fail "CHECK and FOREIGN KEY constraints are not supported")))
+           (t (values cd i0)))))))
+
+  ;; Index after an optional "CONSTRAINT name" at i (the name must be an identifier).
+  (def- constraint-name ((p Ps) (i i64)) -> i64
+    (cond
+      ((not (is p i "constraint")) i)
+      ((ident-p p (fx+ i 1)) (fx+ i 2))
+      (t (perr p (fx+ i 1)))))
+
+  ;; DEFAULT value: literal, signed number, or parenthesized expression.
+  (def- p-default ((p Ps) (i i64)) -> (values Expr i64)
+    (let ((k (tok-kind (tk p i))))
+      (cond
+        ((is p i "(")
+         (bind (e j) (p-expr p (fx+ i 1) 1)
+           (values e (expect p j ")"))))
+        ((and (or (is p i "-") (is p i "+")) (or (fx= (tok-kind (tk p (fx+ i 1))) 3) (fx= (tok-kind (tk p (fx+ i 1))) 4)))
+         (values (ELit (num-lit (tk p (fx+ i 1)) (is p i "-"))) (fx+ i 2)))
+        ((or (fx= k 3) (fx= k 4) (fx= k 5) (is p i "null") (is p i "true") (is p i "false")) (p-primary p i 1))
+        (t (values (ELit (LNull)) (perr p i))))))
+
+  ;; Statements of a script separated by semicolons (empty statements are skipped).
+  (def p-script ((p Ps) (i i64) (acc (list Stmt))) -> (list Stmt)
+    (cond
+      ((fx= (tok-kind (tk p i)) 8) (reverse acc))
+      ((is p i ";") (p-script p (fx+ i 1) acc))
+      (t (bind (s j) (p-stmt p i)
+           (if (or (is p j ";") (fx= (tok-kind (tk p j)) 8))
+             (p-script p j (cons s acc))
+             (progn (perr p j) acc))))))
+
+  ;; Expressions of result columns.
+  (def rc-exprs ((rcs (list ResCol)) (acc (list Expr))) -> (list Expr)
+    (if (null rcs) (reverse acc) (rc-exprs (cdr rcs) (cons (match (car rcs) ((ResCol e _a _t _n) e)) acc))))
+
+  ;; Expressions of ORDER BY terms.
+  (def order-exprs ((ts (list OrderTerm)) (acc (list Expr))) -> (list Expr)
+    (if (null ts) (reverse acc) (order-exprs (cdr ts) (cons (match (car ts) ((OrderTerm e _d _n) e)) acc))))
+
+  ;; Integer value of an integer literal expression in SQLite's 32-bit position range [-2147483647, 2147483647]
+  ;; (clamped to [-100000001, 100000001] when still out of any result range), or -1000000000 for anything else.
+  ;; Also recognizes unary-negated zero (-0 / -(0)) so ORDER BY -0 and GROUP BY -0 remain out-of-range positions.
+  (def lit-int ((e Expr)) -> i64
+    (match e
+      ((ELit v)
+       (match v
+         ((LInt n)
+          (let ((x (box64-v n)))
+            (cond
+              ((or (> x 2147483647) (< x -2147483647)) -1000000000)
+              ((> x 100000001) 100000001)
+              ((< x -100000001) -100000001)
+              (t x))))
+         (_ -1000000000)))
+      ((EUn op x)
+       (if (fx= op 1)
+         (match x ((ELit v) (match v ((LInt n) (if (= (box64-v n) 0) 0 -1000000000)) (_ -1000000000))) (_ -1000000000))
+         -1000000000))
+      (_ -1000000000)))
+
+  ;; True when one VALUES row consists exclusively of nc literal expressions.
+  (def- lit-exprs-p ((es (list Expr)) (nc i64)) -> bool
+    (cond
+      ((null es) (fx= nc 0))
+      ((fx<= nc 0) nil)
+      (t (match (car es) ((ELit _v) (lit-exprs-p (cdr es) (fx- nc 1))) (_ nil)))))
+
+  ;; True when every VALUES row has nc literal expressions, returning (values ok row-count).
+  (def all-lit-rows-p ((rows (list (list Expr))) (nc i64) (n i64)) -> (values bool i64)
+    (cond
+      ((null rows) (values t n))
+      ((lit-exprs-p (car rows) nc) (all-lit-rows-p (cdr rows) nc (fx+ n 1)))
+      (t (values nil n)))))

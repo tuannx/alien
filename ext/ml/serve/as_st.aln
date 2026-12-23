@@ -46,6 +46,105 @@
          (not (fx= (byte name 0) 46))
          (equal (sub name (fx- (len name) 12) (len name)) ".safetensors")))
 
+  ;; Bit size of one element of a safetensors dtype, exactly Dtype::bitsize of safetensors v0.7.0 over all 20 legal dtypes
+  ;; (F4 4; F6_E2M3 F6_E3M2 6; BOOL U8 I8 F8_E5M2 F8_E4M3 F8_E8M0 8; I16 U16 F16 BF16 16; I32 U32 F32 32; I64 U64 F64 C64
+  ;; 64); 0 for anything else (unknown names and non-strings). A header may carry any legal dtype, but only the dtypes of
+  ;; dtype-size can be loaded (st-find).
+  (def- st-dtype-bits ((dt any)) -> i64
+    (cond
+      ((not (stringp dt)) 0)
+      ((or (equal dt "F64") (equal dt "I64") (equal dt "U64") (equal dt "C64")) 64)
+      ((or (equal dt "F32") (equal dt "I32") (equal dt "U32")) 32)
+      ((or (equal dt "F16") (equal dt "BF16") (equal dt "I16") (equal dt "U16")) 16)
+      ((or (equal dt "F8_E4M3") (equal dt "F8_E5M2") (equal dt "F8_E8M0") (equal dt "I8") (equal dt "U8") (equal dt "BOOL")) 8)
+      ((or (equal dt "F6_E2M3") (equal dt "F6_E3M2")) 6)
+      ((equal dt "F4") 4)
+      (t 0)))
+
+  ;; Largest accepted shard file (4 TiB, far above any single-GPU checkpoint shard): it bounds every data range, so the bit
+  ;; count (e - s) * 8 of entry-shape-ok? stays exact.
+  (def- ST_MAX_SHARD_BYTES () -> i64 4398046511104)
+
+  ;; Exact element count of the dims vec shp[i..) times acc, computed like safetensors v0.7.0 Metadata::validate
+  ;; (shape.iter().try_fold(1usize, usize::checked_mul) on a 64-bit target): the products are formed in input order and the
+  ;; first one >= lim (2^64) fails, even when a LATER dim is 0 ([2^32, 2^32, 0] overflows, [0, 2^32, 2^32] and
+  ;; [2^32, 2^32 - 1, 0] do not). A dim must be an exact integer in [0, 2^64) (serde's usize); a float, a negative number or
+  ;; anything else fails (JSON -0 is the exception: sjson decodes it as the integer 0, while serde_json rejects it). Returns the count, or nil on failure. Fixnum products stay on the fixnum fast path; only a prefix
+  ;; product past 2^60 promotes to a BigInt, so ordinary headers never allocate here.
+  (def- shape-count ((shp any) (i i64) (acc any) (lim any)) -> any
+    (if (fx>= i (len shp)) acc
+      (let ((d (at shp i)))
+        (if (if (fixnump d) (fx< d 0) (or (not (integerp d)) (< d 0) (>= d lim))) nil
+          (let ((p (* acc d)))
+            (if (and (not (fixnump p)) (>= p lim)) nil (shape-count shp (fx+ i 1) p lim)))))))
+
+  ;; True iff header entry v is a valid tensor-info object under the rules of safetensors v0.7.0 Metadata::validate: a legal
+  ;; dtype, a shape whose checked element count (shape-count) exists, data_offsets [s, e] with 0 <= s <= e <= dsz (the
+  ;; data-region size), and prod(shape) * bits a whole number of bytes equal to e - s (an F4 / F6 tensor whose bits do not
+  ;; fill its last byte is rejected, like safetensors' MisalignedSlice). nbits = (e - s) * 8 is an exact fixnum below 2^45
+  ;; because dsz < ST_MAX_SHARD_BYTES (open-shard-header), so the equality also implies count * bits < 2^64 (no
+  ;; ValidationOverflow). Exact range coverage is checked by header-entries-ok?.
+  (def- entry-shape-ok? ((v any) (dsz i64) (lim any)) -> bool
+    (if (not (mapp v)) nil
+      (let ((offs (if (has v "data_offsets") (get v "data_offsets") nil))
+            (shp (if (has v "shape") (get v "shape") nil))
+            (bits (st-dtype-bits (if (has v "dtype") (get v "dtype") nil))))
+        (and (fx> bits 0) (vecp shp)
+             (vecp offs) (fx= (len offs) 2) (fixnump (at offs 0)) (fixnump (at offs 1))
+             (fx>= (at offs 0) 0) (fx<= (at offs 0) (at offs 1)) (fx<= (at offs 1) dsz)
+             (let ((cnt (shape-count shp 0 1 lim))
+                   (nbits (fx* (fx- (at offs 1) (at offs 0)) 8)))
+               ;; A BigInt count (>= 2^60) can never match nbits < 2^45; the fx<= bound keeps fx* exact.
+               (and (fixnump cnt) (fx<= cnt (fx/ nbits bits)) (fx= (fx* cnt bits) nbits)))))))
+
+  ;; True iff the __metadata__ value m is valid for safetensors v0.7.0 (HashMetadata::metadata, an
+  ;; Option<HashMap<String, String>>): JSON null (serde's None) or an object whose every value is a JSON string.
+  (def- st-metadata-ok? ((m any)) -> bool
+    (or (sj/json-null-p m)
+        (and (mapp m)
+             (map-fold (lambda ((ok bool) (_k any) (x any)) -> bool (and ok (stringp x))) t m))))
+
+  ;; Follows the chain of non-empty ranges ends (start -> end) from pos, adding every reached end to the boundary set bs and
+  ;; counting the ranges taken in n; returns (list final-pos n bs). Each step strictly increases pos (s < e), so it ends.
+  (def- st-walk ((ends any) (pos i64) (n i64) (bs any)) -> any
+    (if (has ends pos)
+      (let ((e (get ends pos))) (st-walk ends e (fx+ n 1) (put bs e t)))
+      (list pos n bs)))
+
+  ;; True iff every position of the list ps is a key of the set bs.
+  (def- st-all-in? ((ps any) (bs any)) -> bool
+    (or (null ps) (and (has bs (car ps)) (st-all-in? (cdr ps) bs))))
+
+  ;; True iff the decoded header is a valid safetensors v0.7.0 header for a data region of dsz bytes: `__metadata__`, when
+  ;; present, is null or a string-to-string object (st-metadata-ok?), every other entry is a valid tensor-info object
+  ;; (entry-shape-ok?), and the tensor data ranges partition [0, dsz) exactly. The reference sorts the ranges by
+  ;; (start, end) and requires each start to equal the previous end (from 0) and the last end to equal dsz. Equivalently,
+  ;; in expected O(H) without a sort: the non-empty ranges, indexed start -> end (a repeated start is an overlap), must form
+  ;; one chain from 0 that takes every one of them and ends at dsz (no gap, no overlap, no trailing byte), and every empty
+  ;; range [p, p] must sit on a boundary of that chain (0 or a reached end), never strictly inside a non-empty range.
+  ;; Parity covers this decoded-header validation (dtypes, shapes, overflow, ranges, alignment, metadata); the JSON layer
+  ;; differs on two edge cases: sjson rejects duplicate object keys (serde_json keeps the last one) and decodes -0 as the
+  ;; integer 0 (serde_json reads -0.0, which a usize shape dim or data offset rejects).
+  (def- header-entries-ok? ((hdr any) (dsz i64)) -> bool
+    (let* ((lim (* 4294967296 4294967296))
+           ;; acc = (list ends n-non-empty empty-starts) or 'bad.
+           (acc (map-fold (lambda ((acc any) (k any) (v any)) -> any
+                            (cond
+                              ((eq acc 'bad) acc)
+                              ((equal k "__metadata__") (if (st-metadata-ok? v) acc 'bad))
+                              ((not (entry-shape-ok? v dsz lim)) 'bad)
+                              (t (let* ((offs (get v "data_offsets")) (s (at offs 0)) (e (at offs 1)))
+                                   (cond
+                                     ((fx= s e) (list (nth 0 acc) (nth 1 acc) (cons s (nth 2 acc))))
+                                     ((has (nth 0 acc) s) 'bad)
+                                     (t (list (put (nth 0 acc) s e) (fx+ (nth 1 acc) 1) (nth 2 acc))))))))
+                          (list (map) 0 nil) hdr)))
+      (and (not (eq acc 'bad))
+           (let ((w (st-walk (nth 0 acc) 0 0 (put (map) 0 t))))
+             (and (fx= (nth 0 w) dsz)
+                  (fx= (nth 1 w) (nth 1 acc))
+                  (st-all-in? (nth 2 acc) (nth 2 w)))))))
+
   ;; Reads and decodes one safetensors header, KEEPING the file open for all later tensor reads (one fopen per
   ;; shard). Returns (list fpath data-base file-size header-map FILE*) or nil (file closed on failure).
   (def- open-shard-header ((fpath str)) -> any !ffi
@@ -60,7 +159,7 @@
                       (hlen-hi (ffi-read-u32 hb 4)))
                   (cu/c-free hb)
                   (if (or (not (fx= hlen-hi 0)) (fx<= hlen-lo 0) (fx> hlen-lo 67108864)
-                          (fx> (fx+ 8 hlen-lo) fsz))
+                          (fx> (fx+ 8 hlen-lo) fsz) (fx> fsz (ST_MAX_SHARD_BYTES)))
                     (progn (cu/c-fclose fp) nil)
                     (let ((jbuf (cu/c-calloc 1 (fx+ hlen-lo 1))))
                       (if (or (= jbuf 0) (not (fx= (cu/c-fread-at fp 8 jbuf hlen-lo) 0)))
@@ -68,7 +167,7 @@
                         (let* ((jstr (cu/c-read-buf-str jbuf hlen-lo))
                                (dec (if (null jstr) (cons 'err nil) (sj/decode jstr))))
                           (cu/c-free jbuf)
-                          (if (and (eq (car dec) 'ok) (mapp (cdr dec)))
+                          (if (and (eq (car dec) 'ok) (mapp (cdr dec)) (header-entries-ok? (cdr dec) (fx- fsz (fx+ 8 hlen-lo))))
                             (list fpath (fx+ 8 hlen-lo) fsz (cdr dec) fp)
                             (progn (cu/c-fclose fp) nil))))))))))))))
 

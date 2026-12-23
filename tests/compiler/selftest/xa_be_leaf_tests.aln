@@ -1022,3 +1022,438 @@
   (let ((a (xa-be-leaf-iv-selftest)) (b (xa-be-leaf-unify-selftest)) (c (xa-be-leaf-replay-selftest)) (d (xa-be-leaf-verify-selftest))
         (e (xa-be-leaf-backend-selftest)) (f (xa-be-leaf-partc-selftest)))
     (cat "OK iv=" a " unify=" b " replay=" c " verify=" d " backend=" e " partc=" f)))
+
+;; Build `n` synthetic `(dst-vid . src-vid)` edge copy pairs `((base+i) . (sbase+i))` and locations into `lm`.
+(def- xa-air-ra-st-wide-ec (i n dbase sbase pairs lm)
+  (if (fx>= i n)
+    (cons (reverse pairs) lm)
+    (let ((dv (fx+ dbase i)) (sv (fx+ sbase i)))
+      (xa-air-ra-st-wide-ec (fx+ i 1) n dbase sbase (cons (cons dv sv) pairs)
+        (put (put lm dv (list 'raw-slot (fx+ i 100))) sv (list 'raw-slot (fx+ i 400)))))))
+
+;; Build a wide `n`-copy mixed cycle+chain location pair list `(dst . src)` to exercise `xa-air-ra-parcopy-wl` (`P > 8`).
+(def- xa-air-ra-st-wide-loc-pairs (i n acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((d (list 'raw-slot i))
+          (s (cond ((fx< i 3) (list 'raw-slot (mod (fx+ i 1) 3)))
+                   ((fx< i 6) (list 'raw-slot (fx+ 3 (mod (fx- i 2) 3))))
+                   (t (list 'raw-slot (fx+ i 1))))))
+      (xa-air-ra-st-wide-loc-pairs (fx+ i 1) n (cons (cons d s) acc)))))
+
+;; Verify every sequentialized move in `movs` is well-formed `(mov d s)` with `d != s` and zero mem-to-mem moves.
+(def- xa-air-ra-st-movs-ok-p (movs)
+  (cond
+    ((null movs) t)
+    ((and (pairp (car movs)) (eq (car (car movs)) 'mov) (not (equal (nth 1 (car movs)) (nth 2 (car movs))))
+          (not (and (xa-air-ra-parcopy-slot-p (nth 1 (car movs))) (xa-air-ra-parcopy-slot-p (nth 2 (car movs))))))
+     (xa-air-ra-st-movs-ok-p (cdr movs)))
+    (t nil)))
+
+;; Build an `n`-copy adversarial far-end-first slot chain `((raw-slot n).(raw-slot n-1)) ... ((raw-slot 2).(raw-slot 1))`
+;; for testing O(P log P) worklist FP/SIMD partition closure seeded at `(raw-slot 1) <- "xmm0"`.
+(def- xa-air-ra-st-adv-fp-chain (i n acc)
+  (if (fx> i n)
+    acc
+    (xa-air-ra-st-adv-fp-chain (fx+ i 1) n (cons (cons (list 'raw-slot i) (list 'raw-slot (fx- i 1))) acc))))
+
+;; Pin Sol R2/R3 M1:
+;; 1) `xa-air-ra-retarget-parcopies` uses slot-19 `v2e` for strictly O(1) untouched-edge skip (ZERO pair visits,
+;;    proven via a poisoned untouched 2,000-pair edge whose pairs are replaced with a non-list sentinel!).
+;; 2) `xa-air-ra-parcopy-expand-wl-counted` resolves a 512-copy adversarial far-end-first mixed FP/SIMD slot chain
+;;    in <= 2*P worklist edge visits (vs 130,816 for quadratic repeated scans), and `xa-air-ra-parcopy-wl` resolves 512 copies.
+(def xa-air-ra-retarget-selftest ()
+  (let* ((w0 (xa-air-ra-st-wide-ec 0 2000 0 2000 nil (map)))
+         (p0 (car w0))
+         (lm0 (cdr w0))
+         ;; Edge 1->2: 16 copies including a 3-cycle on raw-slots 1..3, a chain, and remat'd vid 5000 -> (alloca -128)
+         (lm0b (put (put (put (put (put (put lm0 5000 (list 'raw-slot 0)) 5001 (list 'raw-slot 9))
+                                   5002 (list 'raw-slot 1)) 5003 (list 'raw-slot 2))
+                         5004 (list 'raw-slot 3)) 5005 "rax"))
+         (lm1 (put lm0b 5000 (list 'alloca -128)))
+         (p1 (list (cons 5001 5000) (cons 5002 5003) (cons 5003 5004) (cons 5004 5002)
+                   (cons 5005 5001) (cons 0 2000) (cons 1 2001) (cons 2 2002) (cons 3 2003)
+                   (cons 4 2004) (cons 5 2005) (cons 6 2006) (cons 7 2007) (cons 8 2008) (cons 9 2009) (cons 10 2010)))
+         (b0 (vec 'mblk 0 "b0" nil nil nil (list (list 1 p0)) '(1)))
+         (b1 (vec 'mblk 1 "b1" nil nil nil (list (list 2 p1)) '(2)))
+         (b2 (vec 'mblk 2 "b2" nil nil nil nil nil))
+         (blks0 (vec b0 b1 b2))
+         (pc-pr (xa-air-ra-resolve-all-parcopies-idx '(0 1 2) blks0 lm0b (map) "r11"))
+         (pcs0 (car pc-pr))
+         (v2e (cdr pc-pr))
+         (old-e0 (nth 0 pcs0))
+         ;; Replace untouched edge 0->1 pairs in `mfn-poison` with non-list sentinel: any pair scan crashes immediately!
+         (b0-poison (vec 'mblk 0 "b0" nil nil nil (list (list 1 'untouched-edge-must-not-be-scanned)) '(1)))
+         (mfn-poison (vec 'mfn "retarget_st" (vec) (vec b0-poison b1 b2) nil nil))
+         (ra0 (vec 'ra-result 'full "x86-64" lm0b nil nil 0 nil nil nil 0 0 nil pcs0 nil '(0 1 2) nil nil nil v2e))
+         (tgt (xa-air-ra-target-x64))
+         (pcs1 (xa-air-ra-retarget-parcopies ra0 mfn-poison lm1 (put (map) 5000 -128) tgt))
+         (pcs-noop (xa-air-ra-retarget-parcopies ra0 mfn-poison lm1 (put (map) 9999 -64) tgt))
+         (e1-movs (nth 2 (nth 1 pcs1)))
+         (has-alloca (not (null (member '(mov (raw-slot 9) (alloca -128)) e1-movs))))
+         (has-old0 (not (null (member '(mov (raw-slot 9) (raw-slot 0)) e1-movs))))
+         (e1-ok (xa-air-ra-st-movs-ok-p e1-movs))
+         (w512 (xa-air-ra-resolve-parcopy (xa-air-ra-st-wide-loc-pairs 0 512 nil) "r11"))
+         (w512-ok (and (pairp w512) (not (eq (car w512) 'err)) (xa-air-ra-st-movs-ok-p w512)))
+         (adv-rem (xa-air-ra-st-adv-fp-chain 2 512 nil))
+         (adv-seed (cons (list 'raw-slot 1) "xmm0"))
+         (adv-fl (put (put (map) (list 'raw-slot 1) t) "xmm0" t))
+         (adv-res (xa-air-ra-parcopy-expand-wl-counted adv-rem adv-fl (list adv-seed)))
+         (adv-steps (at adv-res 2))
+         (adv-full (xa-air-ra-resolve-parcopy (append adv-rem (list adv-seed)) "r11"))
+         (adv-ok (and (null (at adv-res 0)) (fx= (xa-list-len (at adv-res 1)) 512) (fx<= adv-steps 1024)
+                      (pairp adv-full) (not (eq (car adv-full) 'err)) (xa-air-ra-st-movs-ok-p adv-full))))
+    (cond
+      ((not (eq (nth 0 pcs1) old-e0)) (error "retarget-selftest: unaffected wide edge 0->1 was re-scheduled"))
+      ((not (eq pcs-noop pcs0)) (error "retarget-selftest: disjoint repl did not preserve pcs pointer"))
+      ((or (not has-alloca) has-old0 (not e1-ok))
+       (error (cat "retarget-selftest: affected edge 1->2 bad: " (format-sexp e1-movs))))
+      ((or (not w512-ok) (fx< (xa-list-len w512) 512))
+       (error "retarget-selftest: wide 512-copy parcopy-wl failed"))
+      ((not adv-ok)
+       (error (cat "retarget-selftest: 512-copy adversarial FP/SIMD closure failed, steps=" (str adv-steps))))
+      (t (cat "OK: retarget-parcopies selective eq (0 pair visits) + P=512 wl + adv-fp steps=" (str adv-steps))))))
+
+;;; ----------------------------------------------------------------------------
+;;; O2-PWF-F16-IPA-UNBOX R2/R3/R4 Selftest Helpers & Linear Big-O Probes
+;;; ----------------------------------------------------------------------------
+
+;; Assert condition `ok`, aborting with `msg` on failure.
+(def xa-o2r2-assert (ok msg) (if ok t (error (cat "xa-o2-r2-pass-selftest FAIL: " msg))))
+
+;; Parse AIR-H string `s` and assert initial `xa-air-verify-mod` passes.
+(def xa-o2r2-parse-ok (s tag)
+  (let* ((pr (xa-air-parse-str s)) (m (if (xa-air-err-p pr) (error (cat tag " parse: " (cdr pr))) (cdr pr)))
+         (vr (xa-air-verify-mod m)))
+    (xa-o2r2-assert (car vr) (cat tag " input verify: " (str (cdr vr))))
+    m))
+
+;; Run `xa-air-verify-mod` on `(xa-air-mk-mod nm nil fns nil)` and assert pass.
+(def xa-o2r2-verify-fns (nm fns)
+  (let ((vr (xa-air-verify-mod (xa-air-mk-mod nm nil fns nil))))
+    (xa-o2r2-assert (car vr) (cat nm " post verify: " (str (cdr vr))))
+    fns))
+
+;; Find function named `nm` in `fns`.
+(def xa-o2r2-find-fn (fns nm)
+  (cond ((null fns) nil) ((equal (xa-air-fn-name (car fns)) nm) (car fns)) (t (xa-o2r2-find-fn (cdr fns) nm))))
+
+;; True when string `s` is equal to an element of `xs`.
+(def- xa-o2r2-mem-str (s xs) (cond ((null xs) nil) ((equal s (car xs)) t) (t (xa-o2r2-mem-str s (cdr xs)))))
+
+;; Stamp `"closed-world"` onto functions in `fns` whose name is in list `nms` (mirrors internal compiler lowering).
+(def xa-o2r2-add-cw (fns nms acc)
+  (if (null fns) (reverse acc)
+    (let* ((fn (car fns)) (nm (xa-air-fn-name fn))
+           (nfn (if (xa-o2r2-mem-str nm nms)
+                  (xa-air-mk-fn nm (xa-air-fn-params fn) (xa-air-fn-rets fn) (xa-air-fn-effects fn)
+                    (xa-air-fn-caps fn) (xa-air-fn-blocks fn) (xa-air-fn-valtbl fn) (xa-air-fn-valord fn)
+                    (xa-air-fn-blkidx fn) (cons "closed-world" (xa-air-fn-attrs fn)))
+                  fn)))
+      (xa-o2r2-add-cw (cdr fns) nms (cons nfn acc)))))
+
+;; Count instructions with opcode `op` across `blks[b..nb)`.
+(def- xa-o2r2-cnt-op-iv ((iv vec) (i i64) (n i64) op (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (xa-o2r2-cnt-op-iv iv (fx+ i 1) n op (if (equal (str (xa-air-inst-op (vec-ref iv i))) op) (fx+ acc 1) acc))))
+
+(def- xa-o2r2-cnt-op-blks ((blks vec) (b i64) (nb i64) op (acc i64)) -> i64
+  (if (fx>= b nb) acc
+    (let ((iv (xa-air-blk-insts (vec-ref blks b))))
+      (xa-o2r2-cnt-op-blks blks (fx+ b 1) nb op (xa-o2r2-cnt-op-iv iv 0 (vec-len iv) op acc)))))
+
+(def xa-o2r2-cnt-op-fn (fn op) -> i64
+  (let ((blks (xa-air-fn-blocks fn))) (xa-o2r2-cnt-op-blks blks 0 (vec-len blks) op 0)))
+
+;; Helpers building `i..n-1` and `n`-repeated string lists for synthetic linear Big-O probes.
+(def xa-o2r2-seq ((i i64) (n i64) pfx sfx acc)
+  (if (fx>= i n) (bytes-concat (reverse acc)) (xa-o2r2-seq (fx+ i 1) n pfx sfx (cons (cat pfx (cat (str i) sfx)) acc))))
+
+(def- xa-o2r2-rep ((n i64) s acc)
+  (if (fx<= n 0) (bytes-concat acc) (xa-o2r2-rep (fx- n 1) s (cons s acc))))
+
+;; Build and run `xa-air-rmv-bf64-build` on a `k`-param rotating loop (1 non-f64 seed rotating across all `k` params).
+(def xa-o2r2-bench-bf64-rot ((k i64)) -> i64 !io
+  (let* ((ps (xa-o2r2-seq 0 k " (p" " val)" nil))
+         (e-args (cat (xa-o2r2-rep (fx- k 1) " bx" nil) " k0"))
+         (r-args (cat (xa-o2r2-seq 1 k " p" "" nil) " p0"))
+         (s (cat "(air-module m_rot (func f ((c b1)) -> (val) (attrs (effects alloc move hp div) loop-opt)\n"
+                 "  (block entry ((c b1)) (= (z f64) (l.bitcast (type f64) (i 0))) (= (bx val) (h.f64.box z)) (= (k0 val) (h.const (i 0))) (jump (hdr" e-args ")))\n"
+                 "  (block hdr (" ps ") (br c (hdr" r-args ") (done p0)))\n"
+                 "  (block done ((r val)) (ret r))))\n"))
+         (fn (car (xa-air-mod-funcs (xa-o2r2-parse-ok s "m_rot"))))
+         (blks (xa-air-fn-blocks fn)) (nb (vec-len blks))
+         (inc (xa-air-ipa-inc-blks blks 0 nb (map)))
+         (reach (xa-air-sroa-seed-alias (car (xa-air-opt-blks-rpo blks (xa-air-fn-blkidx fn))) (map)))
+         (t0 (sys-time-ns))
+         (bf (xa-air-rmv-bf64-build blks nb reach inc (xa-air-fn-valtbl fn) (map)))
+         (dt (fx- (sys-time-ns) t0)))
+    (xa-o2r2-assert (fx= (map-len bf) 0) "bf64-rot must prune all k params")
+    dt))
+
+;; Build reverse-ordered `b`-block chain blocks `b1..b{b-1}` (`b_i` jumps to `b_{i-1}`, `b_1` returns `p_1`).
+(def- xa-o2r2-rev-chain-blks ((i i64) (b i64) ufp-p acc)
+  (if (fx>= i b) (bytes-concat (reverse acc))
+    (let* ((si (str i))
+           (body (if (fx= i 1)
+                   (if ufp-p "(= (u f64) (h.f64.unbox p1)) (ret u)" "(ret p1)")
+                   (cat "(jump (b" (cat (str (fx- i 1)) (cat " p" (cat si "))")))))))
+      (xa-o2r2-rev-chain-blks (fx+ i 1) b ufp-p (cons (cat "  (block b" (cat si (cat " ((p" (cat si (cat " val)) " (cat body ")\n")))))) acc)))))
+
+;; Run `xa-air-rmv-bf64-build` on reverse-ordered `b`-block chain.
+(def xa-o2r2-bench-bf64-chain ((b i64)) -> i64 !io
+  (let* ((s (cat "(air-module m_ch (func f () -> (val) (attrs (effects alloc move hp) loop-opt)\n"
+                 "  (block entry () (= (k0 val) (h.const (i 0))) (jump (b" (str (fx- b 1)) " k0)))\n"
+                 (xa-o2r2-rev-chain-blks 1 b nil nil) "))\n"))
+         (fn (car (xa-air-mod-funcs (xa-o2r2-parse-ok s "m_ch"))))
+         (blks (xa-air-fn-blocks fn)) (nb (vec-len blks))
+         (inc (xa-air-ipa-inc-blks blks 0 nb (map)))
+         (reach (xa-air-sroa-seed-alias (car (xa-air-opt-blks-rpo blks (xa-air-fn-blkidx fn))) (map)))
+         (t0 (sys-time-ns))
+         (bf (xa-air-rmv-bf64-build blks nb reach inc (xa-air-fn-valtbl fn) (map)))
+         (dt (fx- (sys-time-ns) t0)))
+    (xa-o2r2-assert (fx= (map-len bf) 0) "bf64-chain must prune all chain params")
+    dt))
+
+;; Run `xa-air-rmv-bf64-build` on width-`w` diamond with 2 edges of width `w`.
+(def xa-o2r2-bench-bf64-diam ((w i64)) -> i64 !io
+  (let* ((ps (xa-o2r2-seq 0 w " (p" " val)" nil))
+         (ea (xa-o2r2-rep w " bx" nil))
+         (s (cat "(air-module m_dm (func f ((c b1)) -> (val) (attrs (effects alloc move hp) loop-opt)\n"
+                 "  (block entry ((c b1)) (= (z f64) (l.bitcast (type f64) (i 0))) (= (bx val) (h.f64.box z)) (br c l1 l2))\n"
+                 "  (block l1 () (jump (jn" ea ")))\n"
+                 "  (block l2 () (jump (jn" ea ")))\n"
+                 "  (block jn (" ps ") (ret p0))))\n"))
+         (fn (car (xa-air-mod-funcs (xa-o2r2-parse-ok s "m_dm"))))
+         (blks (xa-air-fn-blocks fn)) (nb (vec-len blks))
+         (inc (xa-air-ipa-inc-blks blks 0 nb (map)))
+         (reach (xa-air-sroa-seed-alias (car (xa-air-opt-blks-rpo blks (xa-air-fn-blkidx fn))) (map)))
+         (t0 (sys-time-ns))
+         (bf (xa-air-rmv-bf64-build blks nb reach inc (xa-air-fn-valtbl fn) (map)))
+         (dt (fx- (sys-time-ns) t0)))
+    (xa-o2r2-assert (fx= (map-len bf) w) "bf64-diam must keep all w params")
+    dt))
+
+;; Run `xa-air-ufp-run-cw` on reverse-ordered `b`-block chain (Sol H2 / Neon M1).
+(def xa-o2r2-bench-ufp-chain ((b i64)) -> i64 !io
+  (let* ((s (cat "(air-module m_uch\n"
+                 "  (func w_f64 ((x val ((kind f64)))) -> (f64) (attrs (effects trap) loop-opt)\n"
+                 "    (block entry ((x val ((kind f64)))) (jump (b" (str (fx- b 1)) " x)))\n"
+                 (xa-o2r2-rev-chain-blks 1 b t nil) ")\n"
+                 "  (func caller ((a val ((kind f64)))) -> (f64) (attrs (effects trap) loop-opt)\n"
+                 "    (block entry ((a val ((kind f64)))) (= (r f64) (call (sym w_f64) a)) (ret r))))\n"))
+         (fns0 (xa-o2r2-add-cw (xa-air-mod-funcs (xa-o2r2-parse-ok s "m_uch")) (list "w_f64") nil))
+         (t0 (sys-time-ns))
+         (fns1 (xa-air-ufp-run-cw fns0 (map) nil t))
+         (dt (fx- (sys-time-ns) t0)))
+    (xa-o2r2-verify-fns "m_uch" fns1)
+    (xa-o2r2-assert (equal (str (xa-air-v-param-type (car (xa-air-fn-params (xa-o2r2-find-fn fns1 "w_f64"))))) "f64") "ufp-chain unbox")
+    dt))
+
+;; Generate `m` direct calls to `w_f64` inside `caller` (plus 1 tailcall) for Sol H1 SSA fresh-name probe.
+(def- xa-o2r2-ufp-calls-body ((i i64) (m i64) acc)
+  (if (fx>= i m) (bytes-concat (reverse acc))
+    (xa-o2r2-ufp-calls-body (fx+ i 1) m
+      (cons (cat "(= (r" (cat (str i) " f64) (call (sym w_f64) a)) ")) acc))))
+
+;; Run `xa-air-ufp-run-cw` on 1 caller with `m` direct calls + 1 tailcall (Sol H1).
+(def xa-o2r2-bench-ufp-calls ((m i64)) -> i64 !io
+  (let* ((s (cat "(air-module m_ucalls\n"
+                 "  (func w_f64 ((x val ((kind f64)))) -> (f64) (attrs (effects trap) loop-opt)\n"
+                 "    (block entry ((x val ((kind f64)))) (= (u f64) (h.f64.unbox x)) (ret u)))\n"
+                 "  (func caller ((a val ((kind f64)))) -> (f64) (attrs (effects trap) loop-opt)\n"
+                 "    (block entry ((a val ((kind f64)))) " (xa-o2r2-ufp-calls-body 0 m nil) "(tailcall (sym w_f64) a))))\n"))
+         (fns0 (xa-o2r2-add-cw (xa-air-mod-funcs (xa-o2r2-parse-ok s "m_ucalls")) (list "w_f64") nil))
+         (t0 (sys-time-ns))
+         (fns1 (xa-air-ufp-run-cw fns0 (map) nil t))
+         (dt (fx- (sys-time-ns) t0)))
+    (xa-o2r2-verify-fns "m_ucalls" fns1)
+    (xa-o2r2-assert (equal (str (xa-air-v-param-type (car (xa-air-fn-params (xa-o2r2-find-fn fns1 "w_f64"))))) "f64") "ufp-calls unbox")
+    (xa-o2r2-assert (fx= (xa-o2r2-cnt-op-fn (xa-o2r2-find-fn fns1 "caller") "h.f64.unbox") (fx+ m 1)) "ufp-calls count")
+    dt))
+
+;; Generate `n` forwarding functions `f0 -> f1 -> ... -> f{n-1}` for Sol M1 rejected-closure probe.
+(def- xa-o2r2-ipa-fwd-fns ((i i64) (n i64) (pad i64) acc)
+  (if (fx>= i n) (bytes-concat (reverse acc))
+    (let* ((si (str i))
+           (pads (xa-o2r2-seq 0 pad "(= (t" " i64) (l.add x x)) " nil))
+           (tm (if (fx< (fx+ i 1) n) (cat "(tailcall (sym f" (cat (str (fx+ i 1)) ") x)")) "(ret x)")))
+      (xa-o2r2-ipa-fwd-fns (fx+ i 1) n pad
+        (cons (cat "  (func f" (cat si (cat " ((x i64)) -> (i64) (attrs (effects) loop-opt) (block entry ((x i64)) " (cat pads (cat tm "))\n"))))) acc)))))
+
+;; Build synthetic `(fm specs lcs)` maps for `n` forwarders `f0 -> ... -> f{n-1}`.
+(def- xa-o2r2-ipa-fwd-maps (fns (i i64) (n i64) fm specs lcs)
+  (if (null fns) (list fm specs lcs)
+    (let* ((fn (car fns)) (nm (xa-air-fn-name fn))
+           (fwds (if (fx< (fx+ i 1) n) (list (list 0 (cat "f" (str (fx+ i 1))) nil)) nil)))
+      (xa-o2r2-ipa-fwd-maps (cdr fns) (fx+ i 1) n (put fm nm fn) (put specs nm (list 'mv (list 'val)))
+        (put lcs nm (list nil fwds (map) nil nil nil))))))
+
+;; Call `xa-air-ipa-get-ret-spec-on` `k` times on rejected root `"f0"`, asserting nil admission and threading `st`.
+(def- xa-o2r2-ipa-rej-loop ((k i64) st)
+  (if (fx<= k 0) st
+    (let ((sr (xa-air-ipa-get-ret-spec-on "f0" "caller" (list "loop-opt") st nil)))
+      (xa-o2r2-assert (and (pairp sr) (null (car sr))) "ipa-rej must reject")
+      (xa-o2r2-ipa-rej-loop (fx- k 1) (cdr sr)))))
+
+;; Run Sol M1 rejected forwarding-closure probe (`n` forwarders, `pad` insts/fn, `n` repeated calls to `"f0"`).
+(def xa-o2r2-bench-ipa-rej ((n i64) (pad i64)) -> i64 !io
+  (let* ((s (cat "(air-module m_irej\n" (xa-o2r2-ipa-fwd-fns 0 n pad nil) ")\n"))
+         (fns (xa-air-mod-funcs (xa-o2r2-parse-ok s "m_irej")))
+         (ms (xa-o2r2-ipa-fwd-maps fns 0 n (map) (map) (map)))
+         (st0 (list (nth 0 ms) (nth 1 ms) (map) 0 0 0 nil (nth 2 ms)))
+         (t0 (sys-time-ns))
+         (st1 (xa-o2r2-ipa-rej-loop n st0))
+         (dt (fx- (sys-time-ns) t0)))
+    (xa-o2r2-assert (fx= (nth 3 st1) 0) "ipa-rej admitted 0 clones")
+    dt))
+
+;; Build `r` switch arms `((i k) bk)` and `r` return blocks `(block bk () (ret y x))` for Sol R2 H1 probe.
+(def- xa-o2r2-rmv-ret-arms ((i i64) (r i64) acc)
+  (if (fx>= i r) (bytes-concat (reverse acc))
+    (let ((si (str i))) (xa-o2r2-rmv-ret-arms (fx+ i 1) r (cons (cat " ((i " (cat si (cat ") b" (cat si ")")))) acc)))))
+
+(def- xa-o2r2-rmv-ret-blks ((i i64) (r i64) acc)
+  (if (fx>= i r) (bytes-concat (reverse acc))
+    (xa-o2r2-rmv-ret-blks (fx+ i 1) r (cons (cat "    (block b" (cat (str i) " () (ret y x x))\n")) acc))))
+
+;; Run Sol R2 H1 wide returning `_rmv` worker probe (`r` reachable return sites x 2 f64 slots, full `xa-air-m4b-o1-unbox-rmv-fns`).
+(def xa-o2r2-bench-rmv-ret ((r i64)) -> i64 !io
+  (let* ((s (cat "(air-module m_rret\n"
+                 "  (func w_rmv ((k i64) (y val) (x val ((kind f64)))) -> (val val val) (attrs (effects trap) loop-opt)\n"
+                 "    (block entry ((k i64) (y val) (x val ((kind f64)))) (= (q b1) (h.eq x x)) (switch k"
+                 (xa-o2r2-rmv-ret-arms 0 r nil) " (default b0)))\n"
+                 (xa-o2r2-rmv-ret-blks 0 r nil) "  )\n"
+                 "  (func caller ((k i64) (y val) (a val ((kind f64)))) -> (f64) (attrs (effects trap) loop-opt)\n"
+                 "    (block entry ((k i64) (y val) (a val ((kind f64)))) (= ((r0 val) (r1 val) (r2 val)) (call (sym w_rmv) k y a)) (= (u1 f64) (h.f64.unbox r1)) (= (u2 f64) (h.f64.unbox r2)) (= (s f64) (l.fadd u1 u2)) (ret s))))\n"))
+         (fns0 (xa-o2r2-add-cw (xa-air-mod-funcs (xa-o2r2-parse-ok s "m_rret")) (list "w_rmv") nil))
+         (t0 (sys-time-ns))
+         (fns1 (xa-air-m4b-o1-unbox-rmv-fns fns0 (map)))
+         (dt (fx- (sys-time-ns) t0)))
+    (xa-o2r2-verify-fns "m_rret" fns1)
+    (xa-o2r2-assert (and (equal (str (nth 1 (xa-air-fn-rets (xa-o2r2-find-fn fns1 "w_rmv")))) "f64")
+                         (equal (str (nth 2 (xa-air-fn-rets (xa-o2r2-find-fn fns1 "w_rmv")))) "f64")) "rmv-ret unbox")
+    dt))
+
+;; Build `d` duplicate forwarding site descriptors targeting `"sink"` plus 1 targeting `"over"` for Sol R2 M1 probe.
+(def- xa-o2r2-hub-fwds ((i i64) (d i64) acc)
+  (if (fx>= i d) (reverse (cons (list d "over" nil) acc))
+    (xa-o2r2-hub-fwds (fx+ i 1) d (cons (list i "sink" nil) acc))))
+
+;; Call `xa-air-ipa-get-ret-spec-on` once for each distinct root `r0..r{n-1}`, asserting rejection and threading `st`.
+(def- xa-o2r2-ipa-hub-loop ((i i64) (n i64) st)
+  (if (fx>= i n) st
+    (let ((sr (xa-air-ipa-get-ret-spec-on (cat "r" (str i)) "caller" (list "loop-opt") st nil)))
+      (xa-o2r2-assert (and (pairp sr) (null (car sr))) "ipa-hub must reject")
+      (xa-o2r2-ipa-hub-loop (fx+ i 1) n (cdr sr)))))
+
+;; Build `(fm specs lcs)` for `n` distinct roots `r0..r{n-1}` forwarding to shared `"hub"` (`n` sites to `"sink"`, 1 to `"over"`).
+(def- xa-o2r2-ipa-hub-maps ((i i64) (n i64) f0 fm specs lcs)
+  (if (fx>= i n) (list fm specs lcs)
+    (let ((nm (cat "r" (str i))))
+      (xa-o2r2-ipa-hub-maps (fx+ i 1) n f0 (put fm nm f0) (put specs nm (list 'mv (list 'val)))
+        (put lcs nm (list nil (list (list 0 "hub" nil)) (map) nil nil nil))))))
+
+;; Run Sol R2 M1 shared-hub distinct-root IPA rejection probe (`n` distinct roots, `n` hub forwarding sites, `cnt0=253`).
+(def xa-o2r2-bench-ipa-hub ((n i64)) -> i64 !io
+  (let* ((f0 (car (xa-air-mod-funcs (xa-o2r2-parse-ok "(air-module mh (func f ((x i64)) -> (i64) (attrs (effects) loop-opt) (block entry ((x i64)) (ret x))))\n" "m_ihub"))))
+         (hfwds (xa-o2r2-hub-fwds 0 n nil))
+         (sp (list 'mv (list 'val)))
+         (fm0 (put (put (put (map) "hub" f0) "sink" f0) "over" f0))
+         (sp0 (put (put (put (map) "hub" sp) "sink" sp) "over" sp))
+         (lc0 (put (put (put (map) "hub" (list nil hfwds (map) nil nil nil))
+                        "sink" (list nil nil (map) nil nil nil))
+                   "over" (list nil nil (map) nil nil nil)))
+         (ms (xa-o2r2-ipa-hub-maps 0 n f0 fm0 sp0 lc0))
+         (st0 (list (nth 0 ms) (nth 1 ms) (map) 253 0 0 nil (nth 2 ms)))
+         (t0 (sys-time-ns))
+         (st1 (xa-o2r2-ipa-hub-loop 0 n st0))
+         (dt (fx- (sys-time-ns) t0)))
+    (xa-o2r2-assert (fx= (nth 3 st1) 253) "ipa-hub admitted 0 clones")
+    dt))
+
+;; Freestanding `wasm32-none` AIR-L fixture: `irred` (two-entry irreducible cycle keeping the flat `br_table`
+;; fallback), `nest2` (reducible nested loops), `rotr_loads`/`rotr_bswap` (two stackified `i64` operands feeding
+;; `l.rotr32`), and `loadx_neg` (indexed `l.loadx` with negative `idx` and positive `disp`).
+(def- xa-fs-wasm-irred-fixture ()
+  '(air-module FsWasmIrred
+     (func irred ((c i64) (n i64)) -> (i64)
+       (attrs (effects div) (caps))
+       (block entry ((c i64) (n i64)) (= (cb b1) (l.ne c (i 0))) (br cb (ba n (i 1)) (bb n (i 2))))
+       (block ba ((ka i64) (sa i64))
+         (= (da b1) (l.le ka (i 0))) (= (ka1 i64) (l.sub ka (i 1))) (= (sa1 i64) (l.add sa (i 10)))
+         (br da (exit sa) (bb ka1 sa1)))
+       (block bb ((kb i64) (sb i64))
+         (= (db b1) (l.le kb (i 0))) (= (kb1 i64) (l.sub kb (i 1))) (= (sb1 i64) (l.add sb (i 3)))
+         (br db (exit sb) (ba kb1 sb1)))
+       (block exit ((r i64)) (ret r)))
+     (func nest2 ((n i64) (m i64)) -> (i64)
+       (attrs (effects div) (caps))
+       (block entry ((n i64) (m i64)) (jump (outer (i 0) (i 0))))
+       (block outer ((i i64) (acc i64))
+         (= (co b1) (l.lt i n)) (br co (inner (i 0) acc) (done acc)))
+       (block inner ((j i64) (s i64))
+         (= (ci b1) (l.lt j m)) (br ci step next))
+       (block step ()
+         (= (p i64) (l.mul i j)) (= (s1 i64) (l.add s p)) (= (j1 i64) (l.add j (i 1)))
+         (jump (inner j1 s1)))
+       (block next ()
+         (= (i1 i64) (l.add i (i 1))) (jump (outer i1 s)))
+       (block done ((r i64)) (ret r)))
+     (func rotr_loads ((p ptr)) -> (i64)
+       (attrs (effects read trap) (caps))
+       (block entry ((p ptr))
+         (= (x i64) (l.load (type i64) p (i 0)))
+         (= (y i64) (l.load (type i64) p (i 8)))
+         (= (r i64) (l.rotr32 x y))
+         (ret r)))
+     (func rotr_bswap ((a i64) (b i64)) -> (i64)
+       (attrs (effects) (caps))
+       (block entry ((a i64) (b i64))
+         (= (x i64) (l.bswap a))
+         (= (y i64) (l.bswap b))
+         (= (r i64) (l.rotr32 x y))
+         (ret r)))
+     (func loadx_neg ((p ptr) (idx i64)) -> (i64)
+       (attrs (effects read trap) (caps))
+       (block entry ((p ptr) (idx i64))
+         (= (r i64) (l.loadx (type i64) p idx (i 8) (i 16)))
+         (ret r)))))
+
+;; Lower `xa-fs-wasm-irred-fixture` through the freestanding `wasm32-none` emitter (inline traps) and write the
+;; relocatable `.o` to the path passed after `--` (`--call xa-fs-wasm-irred-selftest-cli -- OUT.o`).
+(def xa-fs-wasm-irred-selftest-cli () (!io !fs)
+  (let* ((av (xa-obj-cli-after-dd (sys-argv)))
+         (parsed (xa-air-parse-mod (xa-fs-wasm-irred-fixture)))
+         (m (if (xa-air-err-p parsed) (error (cdr parsed)) (cdr parsed)))
+         (chk (xa-air-verify-mod-opts m t))
+         (_v (if (car chk) t (error (xa-air-drv-join-errs (nth 1 chk) ""))))
+         (leaves (list (list "irred" "irred" (list (list "c" 'i64) (list "n" 'i64)) 2 nil nil 'i64)
+                       (list "nest2" "nest2" (list (list "n" 'i64) (list "m" 'i64)) 2 nil nil 'i64)
+                       (list "rotr_loads" "rotr_loads" (list (list "p" '(ptr u8))) 1 nil nil 'i64)
+                       (list "rotr_bswap" "rotr_bswap" (list (list "a" 'i64) (list "b" 'i64)) 2 nil nil 'i64)
+                       (list "loadx_neg" "loadx_neg" (list (list "p" '(ptr u8)) (list "idx" 'i64)) 2 nil nil 'i64))))
+    (xa-obj-write-file (car av) (car (xa-fs-wasm-compile-mod m leaves nil 'inline "" nil nil)))
+    0))
+
+;; Raw AIR-L `--trap-mode sym:s7_trap` fixture: unguarded `l.sdiv` followed by two literal-offset loads, proving
+;; neither wrap-guard is hoisted ahead of `l.sdiv` (divide-by-zero) or ahead of the first load (short-memory OOB).
+(def xa-fs-wasm-sym-selftest-cli () (!io !fs)
+  (let* ((av (xa-obj-cli-after-dd (sys-argv)))
+         (parsed (xa-air-parse-mod
+                   '(air-module FsWasmSym
+                      (func div_then_wrap ((p ptr) (d i64)) -> (i64)
+                        (attrs (effects read trap div) (caps))
+                        (block entry ((p ptr) (d i64))
+                          (= (q i64) (l.sdiv (i 100) d))
+                          (= (a i64) (l.load (type i64) p (i 0)))
+                          (= (b i64) (l.load (type i64) p (i 16)))
+                          (= (s1 i64) (l.add q a))
+                          (= (s2 i64) (l.add s1 b))
+                          (ret s2))))))
+         (m (if (xa-air-err-p parsed) (error (cdr parsed)) (cdr parsed)))
+         (chk (xa-air-verify-mod-opts m t))
+         (_v (if (car chk) t (error (xa-air-drv-join-errs (nth 1 chk) ""))))
+         (leaves (list (list "div_then_wrap" "div_then_wrap" (list (list "p" '(ptr u8)) (list "d" 'i64)) 2 nil nil 'i64))))
+    (xa-obj-write-file (car av) (car (xa-fs-wasm-compile-mod m leaves nil 'sym "s7_trap" nil nil)))
+    0))

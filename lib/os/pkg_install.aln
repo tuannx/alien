@@ -1,0 +1,648 @@
+;;; lib/os/pkg_install.aln -- Amendment M5b: Dynamic Store-Signed .aosa Install, Publisher Rotation & Consent Port
+;;;
+;;; Hardened through Round-2 3-way adversarial review (T2-TPM / T3-HW, ZERO os.ui_* imports, lib/os/boot_sig.aln 0 B untouched!):
+;;;   - Verifies predecessor PkgRegistry against hardware-anchored AOSHF-AGG1 agg.c_pkg BEFORE every mutation AND
+;;;     inside pkg-launch-check (eliminating stale-registry re-anchoring & retired-app replay!).
+;;;   - pkg-launch-check enforces P2 auth-before-parse: checks agg.c_pkg, REG-INSTALLED, and sha256(aosa1_wire)==row.aosa1_dig
+;;;     BEFORE calling bpk-aosa1-decode!
+;;;   - 3-way media persistence outcome (PERSIST-OK=0, PERSIST-NOT-ISSUED=1 -> abort & clear reconciled, PERSIST-INDET=2 -> freeze!).
+;;;   - Real certified InstallCeilings passing SEPARATE required-consent vs granted masks to Root 11 & real net-meta,
+;;;     net-consent-needed, exact host & flow-path verification to Root 12 (with real untrusted = (class == 8))!
+;;;   - KS-OP-ADMIN-PKG (Root 21) gated BEFORE ANY side effect (cap revocation or Space purge) in both uninstall phases;
+;;;     rejects ONESHOT admin cap upfront when T-RESERVE requires 2 commits; caps registry at <= 1024 rows!
+
+(module os.pkg_install
+  (export
+    REG-NONE REG-INSTALLED REG-REMOVING REG-RETIRED
+    PKG-ROLE-STORE PKG-ROLE-PUBLISHER PKG-KIND-APP-STORE PKG-KIND-APP-PUB PKG-KIND-PUB-ROT
+    PkgSigKey pkg-sig-prepare-list pkg-sig-verify-stmt-keys
+    PkgRegRow make-pkgregrow pkgregrow-app-id pkgregrow-dom-id pkgregrow-state pkgregrow-class
+    pkgregrow-app-svn pkgregrow-pub-pin pkgregrow-rot-seq pkgregrow-aosa1-dig
+    PkgRegistry pkgregistry-dom-hwm pkgregistry-gen pkgregistry-rows
+    PubRotationCert make-pubrotationcert pubrotationcert-app-id pubrotationcert-rot-seq
+    pubrotationcert-device-class pubrotationcert-lineage-id pubrotationcert-old-pub-dig pubrotationcert-new-pub-dig
+    InstallCeilings make-installceilings
+    InstallConsentPort make-installconsentport
+    AosaInstallPkg make-aosainstallpkg
+    pkg-pub-set-digest pkg-aospr1-encode pkg-aospr1-decode pkg-verify-pub-rotation
+    pkg-reg-new pkg-reg-lookup pkg-reg-digest pkg-reg-matches-agg-p pkg-install-admit-and-commit
+    pkg-uninstall-begin pkg-uninstall-finish pkg-launch-check)
+
+  (import result :as res)
+  (import os.sys :as sys)
+  (import os.boot_access :as ba)
+  (import os.boot_m5_sm :as m5sm)
+  (import os.boot_codec :as bc)
+  (import os.boot_blob :as bb)
+  (import os.keystore_be :as be)
+  (import os.keystore :as ks)
+  (import os.keystore_user :as ku)
+  (import crypto :as c)
+  (import crypto_mldsa :as md)
+  (import crypto_safe :as cs)
+
+  (def REG-NONE () -> i64 0)
+  (def REG-INSTALLED () -> i64 2)
+  (def REG-REMOVING () -> i64 4)
+  (def REG-RETIRED () -> i64 5)
+
+  (def PKG-ROLE-STORE () -> i64 4)
+  (def PKG-ROLE-PUBLISHER () -> i64 16)
+  (def PKG-KIND-APP-STORE () -> i64 4)
+  (def PKG-KIND-APP-PUB () -> i64 5)
+  (def PKG-KIND-PUB-ROT () -> i64 10)
+
+  (struct PkgSigKey (id str) (role i64) (ed str) (ml str))
+
+  (def- prep-pkg-keys ((ks (list bc/TrustKey)) (acc (list PkgSigKey))) -> (res/Result (list PkgSigKey) str)
+    (if (null ks) (res/Ok (reverse acc))
+      (let ((k (car ks)))
+        (cond
+          ((not (equal (bc/trustkey-key-id k) (bc/bpk-key-id (bc/trustkey-ed-pk k) (bc/trustkey-mldsa-pk k)))) (bc/bpk-corrupt "pkg key_id does not match bpk-key-id(ed_pk, mldsa_pk)"))
+          ((not (eq (c/ed25519-point-status (bc/trustkey-ed-pk k)) 'valid)) (bc/bpk-corrupt "pkg Ed25519 key is not a valid point"))
+          ((res/err-p (md/mldsa-expand-pk 65 (bc/trustkey-mldsa-pk k))) (bc/bpk-corrupt "pkg ML-DSA-65 key rejected"))
+          (t (prep-pkg-keys (cdr ks) (cons (make-pkgsigkey (bc/trustkey-key-id k) (bc/trustkey-role k) (bc/trustkey-ed-pk k) (bc/trustkey-mldsa-pk k)) acc)))))))
+
+  (def- tk-match-p ((k bc/TrustKey) (id str) (ed str) (ml str)) -> bool
+    (or (equal (bc/trustkey-key-id k) id) (equal (bc/trustkey-ed-pk k) ed) (equal (bc/trustkey-mldsa-pk k) ml)))
+  (def- comp-dup-p ((k bc/TrustKey) (ks (list bc/TrustKey))) -> bool
+    (and (not (null ks)) (or (tk-match-p k (bc/trustkey-key-id (car ks)) (bc/trustkey-ed-pk (car ks)) (bc/trustkey-mldsa-pk (car ks))) (comp-dup-p k (cdr ks)))))
+  (def- distinct-tks-p ((ks (list bc/TrustKey))) -> bool
+    (or (null ks) (and (not (comp-dup-p (car ks) (cdr ks))) (distinct-tks-p (cdr ks)))))
+  (def- tk-in-store-p ((k bc/TrustKey) (sks (list PkgSigKey))) -> bool
+    (and (not (null sks)) (or (tk-match-p k (pkgsigkey-id (car sks)) (pkgsigkey-ed (car sks)) (pkgsigkey-ml (car sks))) (tk-in-store-p k (cdr sks)))))
+  (def- pub-overlaps-store-p ((pks (list bc/TrustKey)) (sks (list PkgSigKey))) -> bool
+    (and (not (null pks)) (or (tk-in-store-p (car pks) sks) (pub-overlaps-store-p (cdr pks) sks))))
+  (def pkg-sig-prepare-list ((ks (list bc/TrustKey))) -> (res/Result (list PkgSigKey) str)
+    (cond ((fx> (length ks) 16) (bc/bpk-corrupt "publisher/store key set exceeds 16-key bound"))
+          ((not (distinct-tks-p ks)) (bc/bpk-corrupt "duplicate key_id or component public key in key set"))
+          (t (prep-pkg-keys ks nil))))
+
+  (def- find-pkg-key ((keys (list PkgSigKey)) (id str) (role i64)) -> (? PkgSigKey)
+    (cond
+      ((null keys) nil)
+      ((and (equal (pkgsigkey-id (car keys)) id) (fx= (pkgsigkey-role (car keys)) role))
+       (car keys))
+      (t (find-pkg-key (cdr keys) id role))))
+
+  (def- pkg-entry-valid-p ((k PkgSigKey) (stmt str) (e bc/SigEntry)) -> bool
+    (and (c/ed25519-verify (pkgsigkey-ed k) stmt (bc/sigentry-ed-sig e))
+         (let ((vk (md/mldsa-expand-pk 65 (pkgsigkey-ml k))))
+           (and (res/ok-p vk) (md/mldsa-verify-expanded (res/ok-val vk) stmt "AOSTS1" (bc/sigentry-mldsa-sig e))))))
+
+  (def- count-pkg-entries ((keys (list PkgSigKey)) (role i64) (stmt str) (es (list bc/SigEntry)) (n i64)) -> (res/Result i64 str)
+    (if (null es) (res/Ok n)
+      (let ((k (find-pkg-key keys (bc/sigentry-key-id (car es)) role)))
+        (cond
+          ((null k) (count-pkg-entries keys role stmt (cdr es) n))
+          ((pkg-entry-valid-p k stmt (car es)) (count-pkg-entries keys role stmt (cdr es) (fx+ n 1)))
+          (t (bc/bpk-err "ERR_SIG" "a SigBlock entry of a known key failed hybrid verification"))))))
+
+  (def pkg-sig-verify-stmt-keys ((keys (list PkgSigKey)) (role i64) (stmt str) (block str)) -> (res/Result i64 str)
+    (let ((kind (if (fx>= (len stmt) 8) (byte stmt 7) -1)))
+      (cond
+        ((not (fx= (len stmt) 40)) (bc/bpk-corrupt "statement length"))
+        ((not (equal (sub stmt 0 7) (cat "AOSTS1" (bc/bpk-u8 0)))) (bc/bpk-corrupt "statement prefix"))
+        ((not (or (and (fx= kind (PKG-KIND-APP-STORE)) (fx= role (PKG-ROLE-STORE)))
+                  (and (fx= kind (PKG-KIND-APP-PUB)) (fx= role (PKG-ROLE-PUBLISHER)))
+                  (and (fx= kind (PKG-KIND-PUB-ROT)) (or (fx= role (PKG-ROLE-STORE)) (fx= role (PKG-ROLE-PUBLISHER))))))
+         (bc/bpk-corrupt "post-v1 verifier rejects invalid (kind, role) pair"))
+        (t (match (bc/bpk-sigblock-decode block)
+             ((res/Ok es) (count-pkg-entries keys role stmt es 0))
+             ((res/Err e) (res/Err e)))))))
+
+  (def- sig-meets ((n i64) (thr i64)) -> bool (and (fx>= thr 1) (fx>= n thr)))
+
+  (struct PkgRegRow
+    (app-id str) (dom-id i64) (state i64) (class i64) (app-svn i64)
+    (pub-pin str) (rot-seq i64) (aosa1-dig str))
+
+  (struct PkgRegistry
+    (store-uuid str) (gen i64) (dom-hwm i64) (rows (map str PkgRegRow)))
+
+  (struct PubRotationCert
+    (app-id str) (rot-seq i64) (device-class i64) (lineage-id str)
+    (old-pub-dig str) (new-pub-dig str))
+
+  ;; Certified AOSI1/AOSN1 ceilings with SEPARATE consent-required masks and explicit host/path constraints!
+  (struct InstallCeilings
+    (fs-enabled bool) (fs-kinds i64) (fs-ops i64) (fs-types i64) (fs-sinks i64) (fs-meta i64) (fs-max-cls i64)
+    (fs-consent-ops i64) (fs-consent-sinks i64)
+    (net-enabled bool) (net-ops i64) (net-sinks i64) (net-zones i64) (net-schemes i64) (net-tls i64) (net-kex i64)
+    (net-pmin i64) (net-pmax i64) (net-conns i64) (net-redir i64) (net-req i64) (net-resp i64) (net-flow i64)
+    (net-meta i64) (net-consent-needed i64) (net-allowed-host str) (net-allowed-path str))
+
+  ;; Pure UI-free consent port returning (res/Ok (vec receipt-id granted-fs-ops granted-fs-sinks net-consented)) or Err.
+  (struct InstallConsentPort
+    (enabled bool)
+    (burn-consent (fn (i64 i64 str str str i64) (res/Result (vec i64) str))))
+
+  (struct AosaInstallPkg
+    (aosa1-wire str) (store-sig str) (pub-sig str) (pub-keys (list bc/TrustKey)) (pub-thr i64)
+    (rot-wire str) (rot-old-sig str) (rot-new-sig str) (rot-store-sig str)
+    (old-pub-keys (list bc/TrustKey)) (old-pub-thr i64)
+    (entry-payloads (list str)) (resource-payloads (list str)))
+
+  (def- rd-u32 ((b str) (o i64)) -> i64
+    (bytes-u32-at b o))
+
+  (def- rd-u64-chk ((b str) (o i64)) -> i64
+    (let ((lo (rd-u32 b o)) (hi (rd-u32 b (fx+ o 4))))
+      (if (fx>= hi 1048576) -1 (fxor lo (fxshl hi 32)))))
+
+  (def- str-lt-at ((a str) (b str) (i i64)) -> bool
+    (cond
+      ((or (fx>= i (len a)) (fx>= i (len b))) (fx< (len a) (len b)))
+      ((fx= (byte a i) (byte b i)) (str-lt-at a b (fx+ i 1)))
+      (t (fx< (byte a i) (byte b i)))))
+
+  ;; Reverse rev onto tail in O(1) stack.
+  (def- rev-append-strs ((rev (list str)) (tail (list str))) -> (list str)
+    (if (null rev) tail (rev-append-strs (cdr rev) (cons (car rev) tail))))
+
+  (def- insert-sorted-str ((x str) (xs (list str)) (rev (list str))) -> (list str)
+    (if (or (null xs) (str-lt-at x (car xs) 0))
+      (rev-append-strs rev (cons x xs))
+      (insert-sorted-str x (cdr xs) (cons (car xs) rev))))
+
+  (def- sort-strs ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (sort-strs (cdr xs) (insert-sorted-str (car xs) acc nil))))
+
+  (def- unique-sorted-p ((xs (list str))) -> bool
+    (or (null xs) (null (cdr xs)) (and (not (equal (car xs) (car (cdr xs)))) (unique-sorted-p (cdr xs)))))
+
+  (def- extract-recomputed-kids ((ks (list bc/TrustKey)) (acc (list str))) -> (list str)
+    (if (null ks) acc
+      (let ((k (car ks)))
+        (extract-recomputed-kids (cdr ks) (cons (bc/bpk-key-id (bc/trustkey-ed-pk k) (bc/trustkey-mldsa-pk k)) acc)))))
+
+  ;; Append every string in xs into sb in O(total bytes) without intermediate concatenations.
+  (def- push-strs ((xs (list str)) (sb !strbuf)) -> !strbuf
+    (if (null xs) sb (push-strs (cdr xs) (strbuf-push-str! sb (car xs)))))
+
+  (def pkg-pub-set-digest ((thr i64) (ks (list bc/TrustKey))) -> (res/Result str str)
+    (if (or (fx< thr 1) (fx> thr (length ks)) (fx> (length ks) 16))
+        (res/Err (sys/os-err "ERR_ARG" "invalid publisher threshold or key count"))
+      (let ((sorted (sort-strs (extract-recomputed-kids ks nil) nil)))
+        (if (or (not (unique-sorted-p sorted)) (not (distinct-tks-p ks)))
+            (res/Err (sys/os-err "ERR_CORRUPT" "duplicate key_id or component public key in publisher key set"))
+          (res/Ok (c/sha256 (cat "AOSPUB1" (bytes-byte 0) (bc/bpk-u16 thr)
+                                 (strbuf-to-str (push-strs sorted (strbuf-new (fxshl (length sorted) 5)))))))))))
+
+  (def pkg-aospr1-encode ((r PubRotationCert)) -> (res/Result str str)
+    (cond
+      ((or (fx= (len (pubrotationcert-app-id r)) 0) (fx> (len (pubrotationcert-app-id r)) 128)
+           (fx< (pubrotationcert-rot-seq r) 1) (fx> (pubrotationcert-rot-seq r) (ba/BA-MAX-ID))
+           (fx< (pubrotationcert-device-class r) 1) (fx> (pubrotationcert-device-class r) 4294967295)
+           (not (fx= (len (pubrotationcert-lineage-id r)) 32))
+           (not (fx= (len (pubrotationcert-old-pub-dig r)) 32))
+           (not (fx= (len (pubrotationcert-new-pub-dig r)) 32)))
+       (res/Err (sys/os-err "ERR_ARG" "invalid AOSPR1 fields")))
+      (t (let ((aid (pubrotationcert-app-id r)))
+           (res/Ok (cat "AOSPR1" (bytes-byte 0) (bytes-byte 1) (bc/bpk-u32 (len aid)) aid
+                        (bc/bpk-u64 (pubrotationcert-rot-seq r))
+                        (bc/bpk-u32 (pubrotationcert-device-class r))
+                        (pubrotationcert-lineage-id r) (pubrotationcert-old-pub-dig r)
+                        (pubrotationcert-new-pub-dig r)))))))
+
+  (def pkg-aospr1-decode ((w str)) -> (res/Result PubRotationCert str)
+    (if (or (fx< (len w) 120) (fx> (len w) 65536)
+            (not (fx= (bytes-u32-at w 0) 1347637057)) (not (fx= (bytes-u16-at w 4) 12626))
+            (not (fx= (byte w 6) 0)) (not (fx= (byte w 7) 1)))
+        (res/Err (sys/os-err "ERR_CORRUPT" "AOSPR1 bad header or length"))
+      (let* ((alen (rd-u32 w 8)) (pos (fx+ 12 alen)) (need (fx+ pos 108)))
+        (if (or (fx< alen 1) (fx> alen 128) (not (fx= (len w) need)))
+            (res/Err (sys/os-err "ERR_CORRUPT" "AOSPR1 length mismatch"))
+          (let ((rseq (rd-u64-chk w pos)) (dc (rd-u32 w (fx+ pos 8))))
+            (if (or (fx< rseq 1) (fx< dc 1))
+                (res/Err (sys/os-err "ERR_CORRUPT" "AOSPR1 rot_seq or device_class out of range"))
+              (res/Ok (make-pubrotationcert (sub w 12 pos) rseq dc
+                                            (sub w (fx+ pos 12) (fx+ pos 44))
+                                            (sub w (fx+ pos 44) (fx+ pos 76))
+                                            (sub w (fx+ pos 76) (fx+ pos 108))))))))))
+
+  (def pkg-verify-pub-rotation ((store-keys (list PkgSigKey)) (thr-store i64) (dev-class i64) (lineage-id str)
+                                (app-id str) (prev-pin str) (prev-rot-seq i64)
+                                (old-ks (list bc/TrustKey)) (old-thr i64)
+                                (new-ks (list bc/TrustKey)) (new-thr i64)
+                                (rot-wire str) (old-sig str) (new-sig str) (store-sig str))
+      -> (res/Result PubRotationCert str)
+    (cond
+      ((or (fx= (len rot-wire) 0) (fx> (len rot-wire) 65536)
+           (fx> (len old-sig) 54481) (fx> (len new-sig) 54481) (fx> (len store-sig) 54481))
+       (res/Err (sys/os-err "ERR_CORRUPT" "AOSPR1 or signature framing exceeds caps")))
+      (t (let* ((stmt (bc/bpk-stmt (PKG-KIND-PUB-ROT) (c/sha256 rot-wire)))
+                (st-v (pkg-sig-verify-stmt-keys store-keys (PKG-ROLE-STORE) stmt store-sig))
+                (s-ok (if (and (res/ok-p st-v) (sig-meets (res/ok-val st-v) thr-store)) 1 0)))
+           (if (not (fx= s-ok 1))
+               (res/Err (sys/os-err "ERR_SIG" "AOSPR1 STORE threshold signature failed"))
+             (let ((dr (pkg-aospr1-decode rot-wire)))
+               (if (res/err-p dr) dr
+                 (let* ((rc (res/ok-val dr))
+                        (old-dr (pkg-pub-set-digest old-thr old-ks))
+                        (new-dr (pkg-pub-set-digest new-thr new-ks))
+                        (po-r (pkg-sig-prepare-list old-ks))
+                        (pn-r (pkg-sig-prepare-list new-ks)))
+                   (cond
+                     ((or (res/err-p old-dr) (res/err-p new-dr) (res/err-p po-r) (res/err-p pn-r) (pub-overlaps-store-p new-ks store-keys))
+                      (res/Err (sys/os-err "ERR_CORRUPT" "AOSPR1 publisher key preparation or store-key separation failed")))
+                     ((or (not (equal (pubrotationcert-app-id rc) app-id))
+                          (not (fx= (pubrotationcert-rot-seq rc) (fx+ prev-rot-seq 1)))
+                          (not (fx= (pubrotationcert-device-class rc) dev-class))
+                          (not (equal (pubrotationcert-lineage-id rc) lineage-id))
+                          (not (equal (pubrotationcert-old-pub-dig rc) prev-pin))
+                          (not (equal (pubrotationcert-old-pub-dig rc) (res/ok-val old-dr)))
+                          (not (equal (pubrotationcert-new-pub-dig rc) (res/ok-val new-dr))))
+                      (res/Err (sys/os-err "ERR_POLICY" "AOSPR1 fields do not match live app/pin/rot_seq")))
+                     (t (let* ((ov (pkg-sig-verify-stmt-keys (res/ok-val po-r) (PKG-ROLE-PUBLISHER) stmt old-sig))
+                               (nv (pkg-sig-verify-stmt-keys (res/ok-val pn-r) (PKG-ROLE-PUBLISHER) stmt new-sig))
+                               (o-ok (if (and (res/ok-p ov) (sig-meets (res/ok-val ov) old-thr)) 1 0))
+                               (n-ok (if (and (res/ok-p nv) (sig-meets (res/ok-val nv) new-thr)) 1 0)))
+                          (if (fx= (m5sm/m5-pkg-rot-admit o-ok n-ok s-ok (pubrotationcert-rot-seq rc) prev-rot-seq) 1)
+                              (res/Ok rc)
+                            (res/Err (sys/os-err "ERR_SIG" "AOSPR1 old or new publisher signature failed"))))))))))))))
+
+  (def pkg-reg-new ((store-uuid str)) -> PkgRegistry (make-pkgregistry store-uuid 0 63 (map)))
+
+  (def pkg-reg-lookup ((reg PkgRegistry) (app-id str)) -> (? PkgRegRow)
+    (if (has (pkgregistry-rows reg) app-id) (get (pkgregistry-rows reg) app-id) nil))
+
+  (def- hash-rows ((ks (list str)) (rs (map str PkgRegRow)) (sb !strbuf)) -> str
+    (if (null ks) (c/sha256 (strbuf-to-str sb))
+      (let* ((k (car ks)) (r (get rs k))
+             ((s1 !strbuf) (strbuf-push-str! (strbuf-push-str! sb (bc/bpk-u32 (len k))) k))
+             ((s2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! s1 (bc/bpk-u64 (pkgregrow-dom-id r)))
+                                                                 (pkgregrow-state r)) (pkgregrow-class r)))
+             ((s3 !strbuf) (strbuf-push-str! (strbuf-push-str! s2 (bc/bpk-u32 (pkgregrow-app-svn r))) (pkgregrow-pub-pin r))))
+        (hash-rows (cdr ks) rs (strbuf-push-str! (strbuf-push-str! s3 (bc/bpk-u64 (pkgregrow-rot-seq r)))
+                                                 (pkgregrow-aosa1-dig r))))))
+
+  (def pkg-reg-digest ((reg PkgRegistry)) -> str
+    (let* ((hdr (cat "AOSREG1" (bytes-byte 0) (pkgregistry-store-uuid reg)
+                     (bc/bpk-u64 (pkgregistry-gen reg)) (bc/bpk-u64 (pkgregistry-dom-hwm reg))))
+           ((sb !strbuf) (strbuf-push-str! (strbuf-new (len hdr)) hdr)))
+      (hash-rows (sort-strs (map-keys (pkgregistry-rows reg)) nil) (pkgregistry-rows reg) sb)))
+
+  ;; Verify PkgRegistry matches reconciled hardware-anchored AOSHF-AGG1 agg.c_pkg (C2 anti-rollback / stale-reg guard!).
+  (def pkg-reg-matches-agg-p ((reg PkgRegistry) (agg ku/AggFreshCoord)) -> bool
+    (cond
+      ((not (ku/aggfreshcoord-reconciled agg)) nil)
+      ((not (equal (pkgregistry-store-uuid reg) (ku/aggfreshcoord-store-uuid agg))) nil)
+      ((fx= (ku/aggfreshcoord-gen-pkg agg) 0)
+       (and (fx= (pkgregistry-gen reg) 0) (fx= (pkgregistry-dom-hwm reg) 63)
+            (fx= (map-len (pkgregistry-rows reg)) 0)))
+      (t (let ((cr (ks/ks-fresh-commitment (ks/KS-FRESH-KIND-PKG) (pkgregistry-store-uuid reg)
+                                           (pkgregistry-gen reg) (pkg-reg-digest reg))))
+           (and (res/ok-p cr) (fx= (pkgregistry-gen reg) (ku/aggfreshcoord-gen-pkg agg))
+                (c/ct-eq (res/ok-val cr) (ku/aggfreshcoord-c-pkg agg)))))))
+
+  (def- verify-entries-p ((es (list bc/AppEntry)) (ps (list str)) (csz i64)) -> bool
+    (if (or (null es) (null ps)) (and (null es) (null ps))
+      (and (fx= (len (car ps)) (bc/appentry-size (car es)))
+           (res/ok-p (bb/bpk-blob-check (car ps) (bc/appentry-cid (car es)) csz))
+           (verify-entries-p (cdr es) (cdr ps) csz))))
+
+  (def- verify-resources-p ((rs (list bc/AppResource)) (ps (list str)) (csz i64)) -> bool
+    (if (or (null rs) (null ps)) (and (null rs) (null ps))
+      (and (fx= (len (car ps)) (bc/appresource-size (car rs)))
+           (res/ok-p (bb/bpk-blob-check (car ps) (bc/appresource-cid (car rs)) csz))
+           (verify-resources-p (cdr rs) (cdr ps) csz))))
+
+  (def- entries-mask ((es (list bc/AppEntry)) (acc i64)) -> i64
+    (if (null es) acc (entries-mask (cdr es) (fxor acc (bc/appentry-kind (car es))))))
+
+  ;; Root 11 with SEPARATE ceiling consent-required masks and user-granted consent masks!
+  (def- check-fs-reqs-p ((reqs (list bc/FsRequest)) (cl InstallCeilings) (g-ops i64) (g-sinks i64) (untr i64)) -> bool
+    (if (null reqs) t
+      (and (installceilings-fs-enabled cl)
+           (let ((r (car reqs)))
+             (and (ba/os-ba-fs-grant-ok (bc/fsrequest-space-role r) (bc/fsrequest-cap-kind r)
+                                        (bc/fsrequest-ops r) (bc/fsrequest-types r) (bc/fsrequest-sinks r)
+                                        (bc/fsrequest-meta r) (bc/fsrequest-max-cls r)
+                                        (installceilings-fs-kinds cl) (installceilings-fs-ops cl)
+                                        (installceilings-fs-types cl) (installceilings-fs-sinks cl)
+                                        (installceilings-fs-meta cl) (installceilings-fs-max-cls cl)
+                                        (installceilings-fs-consent-ops cl) (installceilings-fs-consent-sinks cl)
+                                        g-ops g-sinks untr)
+                  (check-fs-reqs-p (cdr reqs) cl g-ops g-sinks untr))))))
+
+  ;; True iff s is a canonical literal hostname/IPv4 ([a-z0-9.-], no wildcards '*', leading/trailing '.', or '..').
+  (def- exact-host-chars-p ((s str) (i i64) (prev-dot bool)) -> bool
+    (if (fx>= i (len s)) (not prev-dot)
+      (let* ((c (byte s i))
+             (is-dot (fx= c 46))
+             (ok-ch (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57)) (fx= c 45) is-dot)))
+        (and ok-ch (not (and is-dot prev-dot)) (exact-host-chars-p s (fx+ i 1) is-dot)))))
+
+  (def- exact-host-lit-p ((s str)) -> bool
+    (and (fx>= (len s) 1) (fx<= (len s) 253) (not (fx= (byte s 0) 46)) (exact-host-chars-p s 0 nil)))
+
+  ;; Root 12 with real net-meta, real net-consent-needed, canonical literal host match AND flow-path verification!
+  (def- check-net-reqs-p ((reqs (list bc/NetRequest)) (cl InstallCeilings) (consented i64) (untr i64)) -> bool
+    (cond
+      ((null reqs) t)
+      ((not (installceilings-net-enabled cl)) nil)
+      (t (let* ((r (car reqs))
+                (hp (bc/netrequest-host-pattern r))
+                (fp (bc/netrequest-flow-path r))
+                (ah (installceilings-net-allowed-host cl))
+                (ap (installceilings-net-allowed-path cl))
+                (exact-host (if (and (exact-host-lit-p hp) (equal hp ah)) 1 0))
+                (path-ok (if (equal fp ap) 1 0))
+                (str-ok (if (and (fx= exact-host 1) (fx= path-ok 1)) 1 0)))
+           (and (ba/os-ba-net-grant-ok (bc/netrequest-op-mask r) (bc/netrequest-sink-mask r) (bc/netrequest-zone-mask r)
+                                       (bc/netrequest-scheme-mask r) (bc/netrequest-tls-mode r) (bc/netrequest-kex-policy r)
+                                       (bc/netrequest-port-min r) (bc/netrequest-port-max r)
+                                       (bc/netrequest-max-conns r) (bc/netrequest-max-redirects r)
+                                       (bc/netrequest-max-req-bytes r) (bc/netrequest-max-resp-bytes r)
+                                       (bc/netrequest-flow-method r)
+                                       (installceilings-net-ops cl) (installceilings-net-sinks cl)
+                                       (installceilings-net-zones cl) (installceilings-net-schemes cl)
+                                       (installceilings-net-tls cl) (installceilings-net-kex cl)
+                                       (installceilings-net-pmin cl) (installceilings-net-pmax cl)
+                                       (installceilings-net-conns cl) (installceilings-net-redir cl)
+                                       (installceilings-net-req cl) (installceilings-net-resp cl)
+                                       (installceilings-net-flow cl) (installceilings-net-meta cl)
+                                       str-ok exact-host (installceilings-net-consent-needed cl) consented untr)
+                (check-net-reqs-p (cdr reqs) cl consented untr))))))
+
+  ;; Preflight HwLockState & AOSHF-AGG1 readiness and commit headroom before burning caps, dom_hwm, consent, or Spaces.
+  (def- agg-ready-p ((hws ks/HwLockState) (agg ku/AggFreshCoord) (commits i64)) -> bool
+    (and (not (ks/hwlockstate-frozen hws))
+         (ku/aggfreshcoord-reconciled agg)
+         (fx= (ku/aggfreshcoord-pending-owner agg) (ku/AGG-OWN-NONE))
+         (equal (ku/aggfreshcoord-store-uuid agg) (ks/hwlockstate-store-uuid hws))
+         (fx<= commits (fx- (ba/BA-MAX-ID) (ku/aggfreshcoord-agg-gen agg)))))
+
+  (def- agg-ready-err ((hws ks/HwLockState) (agg ku/AggFreshCoord)) -> str
+    (if (agg-ready-p hws agg 0)
+        (sys/os-err "ERR_LIMIT" "AOSHF-AGG1 insufficient commit headroom for install")
+      (sys/os-err "ERR_STATE" "AOSHF-AGG1/HwLockState not ready for install")))
+
+  ;; Commit successor registry AFTER KS-OP-ADMIN-PKG gate already succeeded, honoring 3-way persist outcome!
+  (def- commit-reg-post-gate ((br ks/KsBroker) (b be/KeystoreBackend) (hws ks/HwLockState) (agg ku/AggFreshCoord)
+                              (reg1 PkgRegistry) (persist-reg (fn (PkgRegistry) i64))) -> (vec any)
+    (let ((cm-r (ks/ks-fresh-commitment (ks/KS-FRESH-KIND-PKG) (pkgregistry-store-uuid reg1)
+                                        (pkgregistry-gen reg1) (pkg-reg-digest reg1))))
+      (if (res/err-p cm-r) (vec br hws agg (res/Err (res/err-err cm-r)))
+        (let* ((cm (res/ok-val cm-r))
+               (p1 (ku/uf-agg-begin-update b hws agg (ku/AGG-OWN-PKG) cm)))
+          (if (res/err-p (cdr p1)) (vec br (car p1) agg (res/Err (res/err-err (cdr p1))))
+            (let* ((agg-p (res/ok-val (cdr p1)))
+                   (pst (funcall persist-reg reg1)))
+              (if (fx= pst (ku/PERSIST-OK))
+                  (let ((p2 (ku/uf-agg-finish-update b (car p1) agg-p (ku/AGG-OWN-PKG) cm)))
+                    (if (res/err-p (cdr p2))
+                        (vec br (car p2) agg-p (res/Err (res/err-err (cdr p2))))
+                      (vec br (car p2) (res/ok-val (cdr p2)) (res/Ok reg1))))
+                (let ((pe (ku/uf-agg-apply-persist-err (car p1) agg-p (ku/AGG-OWN-PKG) pst)))
+                  (vec br (car pe) (cdr pe)
+                       (if (fx= pst (ku/PERSIST-NOT-ISSUED))
+                           (res/Err (sys/os-err "ERR_IO" "PkgRegistry write not issued; aborted (re-reconcile required)"))
+                         (res/Err (sys/os-err "ERR_STATE" "PkgRegistry write indeterminate; HwLockState frozen"))))))))))))
+
+  (def- commit-reg-anchored ((br ks/KsBroker) (adm-cap ks/KeystoreCapRecord) (init-gen i64)
+                             (b be/KeystoreBackend) (hws ks/HwLockState) (agg ku/AggFreshCoord)
+                             (reg1 PkgRegistry) (persist-reg (fn (PkgRegistry) i64))) -> (vec any)
+    (let* ((g (ks/ks-gate-use-and-burn br adm-cap 2 init-gen (ks/KS-CLASS-DEVICE) (ks/KS-OP-ADMIN-PKG) 0 0 1))
+           (br1 (car g)) (gr (cdr (cdr g))))
+      (if (res/err-p gr) (vec br1 hws agg (res/Err (res/err-err gr)))
+        (commit-reg-post-gate br1 b hws agg reg1 persist-reg))))
+
+  ;; Shared Root 13 predicate: static preflight (ceil-ok=1, before reserve/consent) and final post-consent gate.
+  (def- install-r13-ok-p ((am bc/AppManifest) (row (? PkgRegRow)) (n-store i64) (thr-store i64)
+                          (n-pub i64) (pub-thr i64) (pub-pres i64) (pub-eq i64) (rot-ok i64)
+                          (os-svn i64) (tier-code i64) (arch-bit i64) (ceil-ok i64) (install-classes i64)) -> bool
+    (let ((has-pin (if (and (not (null row)) (fx> (len (pkgregrow-pub-pin row)) 0)
+                            (not (equal (pkgregrow-pub-pin row) (bc/bpk-zero32)))) 1 0)))
+      (ba/os-ba-install-admit-core
+        (bc/appmanifest-sig-policy am) n-store thr-store n-pub (if (fx= pub-pres 1) pub-thr 0)
+        (if (null row) 0 1) (if (null row) 0 (pkgregrow-state row)) (if (null row) 0 (pkgregrow-class row))
+        has-pin pub-pres pub-eq rot-ok (bc/appmanifest-app-svn am) (if (null row) 0 (pkgregrow-app-svn row))
+        4294967295 (bc/appmanifest-min-os-svn am) os-svn tier-code (bc/appmanifest-tier-mask am)
+        arch-bit (entries-mask (bc/appmanifest-entries am) 0) ceil-ok (bc/appmanifest-trust-class am) install-classes)))
+
+  ;; Phase 2 of dynamic install: static Root 13 preflight, then reserve dom_hwm (or gate in-place update), burn P8 consent, check Root 11/12/13, commit.
+  (def- install-reserve-and-commit ((br ks/KsBroker) (adm-cap ks/KeystoreCapRecord) (init-gen i64)
+                                    (b be/KeystoreBackend) (hws ks/HwLockState) (agg ku/AggFreshCoord) (reg PkgRegistry)
+                                    (am bc/AppManifest) (a-dig str) (pkg AosaInstallPkg) (row (? PkgRegRow))
+                                    (need-new-dom bool) (n-store i64) (thr-store i64) (pub-pres i64) (n-pub i64)
+                                    (new-pin str) (pub-eq i64) (rot-ok i64) (next-rot i64)
+                                    (os-svn i64) (tier-code i64) (arch-bit i64) (install-classes i64) (op-id i64)
+                                    (ceils InstallCeilings) (consent InstallConsentPort)
+                                    (persist-reg (fn (PkgRegistry) i64))) -> (vec any)
+    (let* ((aid (bc/appmanifest-app-id am))
+           (r13-pre (install-r13-ok-p am row n-store thr-store n-pub (aosainstallpkg-pub-thr pkg)
+                                      pub-pres pub-eq rot-ok os-svn tier-code arch-bit 1 install-classes))
+           (cand-dom (if (or need-new-dom (null row)) (m5sm/m5-pkg-reserve-next-hwm (pkgregistry-dom-hwm reg) 0) (pkgregrow-dom-id row)))
+           (dom-ok (if need-new-dom (and (fx> cand-dom 0) (ba/os-ba-dom-alloc-ok cand-dom (pkgregistry-dom-hwm reg))) t)))
+      (cond
+        ((not r13-pre) (vec br hws agg reg (res/Err (sys/os-err "ERR_POLICY" "Root 13 static install preflight denied before reserve/consent"))))
+        ((not dom-ok) (vec br hws agg reg (res/Err (sys/os-err "ERR_LIMIT" "Root 15 dom_hwm exhausted"))))
+        (t (let* ((resv-step
+                    (if need-new-dom
+                      (commit-reg-anchored br adm-cap init-gen b hws agg
+                                           (make-pkgregistry (pkgregistry-store-uuid reg) (fx+ (pkgregistry-gen reg) 1) cand-dom (pkgregistry-rows reg))
+                                           persist-reg)
+                      ;; In-place update: STILL verify KS-OP-ADMIN-PKG BEFORE consuming P8 consent!
+                      (let* ((g (ks/ks-gate-use-and-burn br adm-cap 2 init-gen (ks/KS-CLASS-DEVICE) (ks/KS-OP-ADMIN-PKG) 0 0 1))
+                             (br-g (car g)) (gr (cdr (cdr g))))
+                        (if (res/err-p gr) (vec br-g hws agg (res/Err (res/err-err gr))) (vec br-g hws agg (res/Ok reg))))))
+                  (br-r (at resv-step 0)) (hws-r (at resv-step 1)) (agg-r (at resv-step 2)) (rr (at resv-step 3)))
+             (if (res/err-p rr)
+               (vec br-r hws-r agg-r reg (res/Err (res/err-err rr)))
+               (let* ((reg-resv (res/ok-val rr))
+                      (g-dig (c/sha256 (cat "GRANT|" aid "|" (str cand-dom) "|" a-dig "|" (str (bc/appmanifest-trust-class am)) "|"
+                                            (str (installceilings-fs-ops ceils)) "|" (str (installceilings-fs-consent-ops ceils)) "|"
+                                            (str (installceilings-fs-sinks ceils)) "|" (str (installceilings-fs-consent-sinks ceils)) "|"
+                                            (str (installceilings-net-ops ceils)) "|" (installceilings-net-allowed-host ceils) "|"
+                                            (installceilings-net-allowed-path ceils))))
+                      (con-r ((installconsentport-burn-consent consent) op-id cand-dom aid a-dig g-dig (bc/appmanifest-trust-class am))))
+                 (if (or (res/err-p con-r) (fx< (vec-len (res/ok-val con-r)) 4))
+                   (vec br-r hws-r agg-r reg-resv
+                        (res/Err (if (res/err-p con-r) (res/err-err con-r) (sys/os-err "ERR_ARG" "malformed consent receipt vector"))))
+                   (let* ((cv (res/ok-val con-r)) (untr (if (fx= (bc/appmanifest-trust-class am) 8) 1 0))
+                          (fs-ok (check-fs-reqs-p (bc/appmanifest-fs am) ceils (at cv 1) (at cv 2) untr))
+                          (net-ok (check-net-reqs-p (bc/appmanifest-net am) ceils (at cv 3) untr))
+                          (r13 (install-r13-ok-p am row n-store thr-store n-pub (aosainstallpkg-pub-thr pkg)
+                                                 pub-pres pub-eq rot-ok os-svn tier-code arch-bit (if (and fs-ok net-ok) 1 0) install-classes)))
+                     (if (not r13)
+                       (vec br-r hws-r agg-r reg-resv (res/Err (sys/os-err "ERR_POLICY" "Root 13 os-ba-install-admit-core denied install")))
+                       (let* ((new-row (make-pkgregrow aid cand-dom (REG-INSTALLED) (bc/appmanifest-trust-class am)
+                                                       (bc/appmanifest-app-svn am) new-pin next-rot a-dig))
+                              (reg1 (make-pkgregistry (pkgregistry-store-uuid reg-resv) (fx+ (pkgregistry-gen reg-resv) 1)
+                                                      (pkgregistry-dom-hwm reg-resv) (put (pkgregistry-rows reg-resv) aid new-row)))
+                              (fin (if need-new-dom
+                                       (commit-reg-anchored br-r adm-cap init-gen b hws-r agg-r reg1 persist-reg)
+                                     (commit-reg-post-gate br-r b hws-r agg-r reg1 persist-reg))))
+                         (if (res/err-p (at fin 3))
+                           (vec (at fin 0) (at fin 1) (at fin 2) reg-resv (res/Err (res/err-err (at fin 3))))
+                           (vec (at fin 0) (at fin 1) (at fin 2) (res/ok-val (at fin 3)) (res/Ok new-row))))))))))))))
+
+  ;; Verify framing, STORE/PUB signatures, BlobRef payloads and optional AOSPR1 rotation, then reserve and commit.
+  (def pkg-install-admit-and-commit ((br ks/KsBroker) (adm-cap ks/KeystoreCapRecord) (init-gen i64)
+                                     (b be/KeystoreBackend) (hws ks/HwLockState) (agg ku/AggFreshCoord) (reg PkgRegistry)
+                                     (store-keys (list PkgSigKey)) (thr-store i64) (dev-class i64) (lineage-id str)
+                                     (os-svn i64) (tier-code i64) (arch-bit i64) (install-classes i64) (op-id i64)
+                                     (ceils InstallCeilings) (consent InstallConsentPort) (persist-reg (fn (PkgRegistry) i64))
+                                     (pkg AosaInstallPkg)) -> (vec any)
+    (let ((aw (aosainstallpkg-aosa1-wire pkg)) (ssig (aosainstallpkg-store-sig pkg)))
+      (cond
+        ((not (pkg-reg-matches-agg-p reg agg))
+         (vec br hws agg reg (res/Err (sys/os-err "ERR_CORRUPT" "predecessor PkgRegistry does not match anchored AOSHF-AGG1 c_pkg"))))
+        ((or (fx= (len aw) 0) (fx> (len aw) 65536) (fx> (len ssig) 54481)
+             (fx> (len (aosainstallpkg-pub-sig pkg)) 54481) (fx> (len (aosainstallpkg-rot-wire pkg)) 65536)
+             (fx> (len (aosainstallpkg-rot-old-sig pkg)) 54481) (fx> (len (aosainstallpkg-rot-new-sig pkg)) 54481)
+             (fx> (len (aosainstallpkg-rot-store-sig pkg)) 54481) (fx> (length (aosainstallpkg-pub-keys pkg)) 16))
+         (vec br hws agg reg (res/Err (sys/os-err "ERR_CORRUPT" "AOSA1/SigBlock/AOSPR1 framing bounds exceeded"))))
+        ((not (installconsentport-enabled consent))
+         (vec br hws agg reg (res/Err (sys/os-err "ERR_RIGHTS" "headless dynamic install refused without approved consent port"))))
+        (t
+         (let* ((a-dig (c/sha256 aw))
+                (sv (pkg-sig-verify-stmt-keys store-keys (PKG-ROLE-STORE) (bc/bpk-stmt (PKG-KIND-APP-STORE) a-dig) ssig)))
+           (if (or (res/err-p sv) (not (sig-meets (res/ok-val sv) thr-store)))
+             (vec br hws agg reg (res/Err (sys/os-err "ERR_SIG" "P2 STORE signature failed before AOSA1 parse")))
+             (let ((dm (bc/bpk-aosa1-decode aw)))
+               (if (res/err-p dm)
+                 (vec br hws agg reg (res/Err (res/err-err dm)))
+                 (let* ((am (res/ok-val dm)) (aid (bc/appmanifest-app-id am)) (csz (bc/appmanifest-chunk-size am))
+                        (pub-pres (if (fx= (fxand (bc/appmanifest-sig-policy am) 2) 2) 1 0))
+                        (pks-r (if (fx= pub-pres 1) (pkg-sig-prepare-list (aosainstallpkg-pub-keys pkg)) (res/Ok nil)))
+                        (pin-r (if (fx= pub-pres 1) (pkg-pub-set-digest (aosainstallpkg-pub-thr pkg) (aosainstallpkg-pub-keys pkg)) (res/Ok (bc/bpk-zero32))))
+                        (pv (cond
+                              ((and (fx= pub-pres 1) (res/ok-p pks-r))
+                               (pkg-sig-verify-stmt-keys (res/ok-val pks-r) (PKG-ROLE-PUBLISHER) (bc/bpk-stmt (PKG-KIND-APP-PUB) a-dig) (aosainstallpkg-pub-sig pkg)))
+                              ((fx= pub-pres 0) (res/Ok 0)) (t (res/Err "ERR_CORRUPT"))))
+                        (n-pub (if (res/ok-p pv) (res/ok-val pv) 0)) (new-pin (if (res/ok-p pin-r) (res/ok-val pin-r) ""))
+                        (row (pkg-reg-lookup reg aid)) (has-row (if (null row) 0 1))
+                        (row-st (if (null row) 0 (pkgregrow-state row)))
+                        (prev-pin (if (null row) "" (pkgregrow-pub-pin row))) (prev-rot (if (null row) 0 (pkgregrow-rot-seq row)))
+                        (pub-eq (if (and (not (null row)) (fx= pub-pres 1) (equal prev-pin new-pin)) 1 0))
+                        (has-rot (fx> (len (aosainstallpkg-rot-wire pkg)) 0))
+                        (rot-r (if (and has-rot (not (null row)))
+                                   (pkg-verify-pub-rotation store-keys thr-store dev-class lineage-id aid prev-pin prev-rot
+                                                            (aosainstallpkg-old-pub-keys pkg) (aosainstallpkg-old-pub-thr pkg)
+                                                            (aosainstallpkg-pub-keys pkg) (aosainstallpkg-pub-thr pkg)
+                                                            (aosainstallpkg-rot-wire pkg) (aosainstallpkg-rot-old-sig pkg)
+                                                            (aosainstallpkg-rot-new-sig pkg) (aosainstallpkg-rot-store-sig pkg))
+                                 (res/Err (sys/os-err "ERR_POLICY" "AOSPR1 rotation requires an existing pinned registry row"))))
+                        (blobs-ok (and (verify-entries-p (bc/appmanifest-entries am) (aosainstallpkg-entry-payloads pkg) csz)
+                                       (verify-resources-p (bc/appmanifest-resources am) (aosainstallpkg-resource-payloads pkg) csz)))
+                        (need-new-dom (or (fx= has-row 0) (fx= row-st (REG-RETIRED)))))
+                   (cond
+                     ((and (fx= has-row 0) (fx>= (length (map-keys (pkgregistry-rows reg))) 1024))
+                      (vec br hws agg reg (res/Err (sys/os-err "ERR_LIMIT" "PkgRegistry reached 1024-row capacity bound"))))
+                     ((not (agg-ready-p hws agg (if need-new-dom 2 1))) (vec br hws agg reg (res/Err (agg-ready-err hws agg))))
+                     ((and need-new-dom (not (fx= (fxand (ks/keystorecaprecord-flags adm-cap) (ks/KS-CAP-FLAG-ONESHOT)) 0)))
+                      (vec br hws agg reg (res/Err (sys/os-err "ERR_RIGHTS" "fresh install T-RESERVE+commit requires non-ONESHOT admin cap"))))
+                     ((or (res/err-p pks-r) (res/err-p pin-r) (res/err-p pv)
+                          (and (fx= pub-pres 1) (pub-overlaps-store-p (aosainstallpkg-pub-keys pkg) store-keys)))
+                      (vec br hws agg reg (res/Err (sys/os-err "ERR_SIG" "publisher key preparation, store-key separation, or signature failed"))))
+                     ((and (fx= pub-pres 1) (not (equal (bc/appmanifest-publisher-key-id am) new-pin)))
+                      (vec br hws agg reg (res/Err (sys/os-err "ERR_SIG" "signed AOSA1 publisher_key_id mismatches verified pub key set"))))
+                     ((and (fx= pub-pres 0) (not (bc/bpk-zero32-p (bc/appmanifest-publisher-key-id am))))
+                      (vec br hws agg reg (res/Err (sys/os-err "ERR_SIG" "STORE-only AOSA1 must carry zero publisher_key_id"))))
+                     ((fx= row-st (REG-REMOVING))
+                      (vec br hws agg reg (res/Err (sys/os-err "ERR_STATE" "cannot install while app is in REG-REMOVING (4)"))))
+                     ((not blobs-ok) (vec br hws agg reg (res/Err (sys/os-err "ERR_DIGEST" "entry or resource BlobRef CID mismatch"))))
+                     ((and has-rot (or (fx= pub-pres 0) (res/err-p rot-r)))
+                      (vec br hws agg reg (res/Err (if (res/err-p rot-r) (res/err-err rot-r)
+                                                     (sys/os-err "ERR_POLICY" "AOSPR1 rotation requires sig_policy with PUBLISHER")))))
+                     ((or (not (null (bc/appmanifest-ks am))) (not (null (bc/appmanifest-ipc am))) (not (null (bc/appmanifest-ui am))))
+                      (vec br hws agg reg (res/Err (sys/os-err "ERR_POLICY" "AOSA1 ks/ipc/ui requests exceed install ceilings"))))
+                     (t (install-reserve-and-commit
+                          br adm-cap init-gen b hws agg reg am a-dig pkg row need-new-dom
+                          (res/ok-val sv) thr-store pub-pres n-pub new-pin pub-eq
+                          (if (res/ok-p rot-r) 1 0) (if (res/ok-p rot-r) (fx+ prev-rot 1) prev-rot)
+                          os-svn tier-code arch-bit install-classes op-id ceils consent persist-reg))))))))))))
+
+  ;; Phase 1 uninstall: verifies predecessor agg.c_pkg AND KS-OP-ADMIN-PKG (Root 21) BEFORE revoking domain caps!
+  (def pkg-uninstall-begin ((br ks/KsBroker) (adm-cap ks/KeystoreCapRecord) (init-gen i64)
+                            (b be/KeystoreBackend) (hws ks/HwLockState) (agg ku/AggFreshCoord)
+                            (reg PkgRegistry) (app-id str) (persist-reg (fn (PkgRegistry) i64))) -> (vec any)
+    (let ((row (pkg-reg-lookup reg app-id)))
+      (cond
+        ((not (pkg-reg-matches-agg-p reg agg))
+         (vec br hws agg reg (res/Err (sys/os-err "ERR_CORRUPT" "predecessor PkgRegistry does not match anchored AOSHF-AGG1 c_pkg"))))
+        ((null row)
+         (vec br hws agg reg (res/Err (sys/os-err "ERR_STATE" "uninstall requires REG-INSTALLED (2) row"))))
+        ((not (agg-ready-p hws agg 1))
+         (vec br hws agg reg (res/Err (sys/os-err "ERR_STATE" "AOSHF-AGG1/HwLockState not ready for uninstall phase 1"))))
+        (t (let* ((has-c (if (ks/ks-dom-has-live-cap-p br (pkgregrow-dom-id row)) 1 0))
+                  (nx-st (m5sm/m5-pkg-uninstall-next (pkgregrow-state row) 1 has-c 0)))
+             (if (fx< nx-st 0)
+                 (vec br hws agg reg (res/Err (sys/os-err "ERR_STATE" "uninstall requires REG-INSTALLED (2) row")))
+               (let* ((g (ks/ks-gate-use-and-burn br adm-cap 2 init-gen (ks/KS-CLASS-DEVICE) (ks/KS-OP-ADMIN-PKG) 0 0 1))
+                      (br1 (car g)) (gr (cdr (cdr g))))
+                 (if (res/err-p gr)
+                     (vec br1 hws agg reg (res/Err (res/err-err gr)))
+                   (let* ((br-rev (ks/ks-cap-revoke-dom br1 (pkgregrow-dom-id row)))
+                          (r4 (make-pkgregrow app-id (pkgregrow-dom-id row) nx-st (pkgregrow-class row)
+                                              (pkgregrow-app-svn row) (pkgregrow-pub-pin row) (pkgregrow-rot-seq row)
+                                              (pkgregrow-aosa1-dig row)))
+                          (reg1 (make-pkgregistry (pkgregistry-store-uuid reg) (fx+ (pkgregistry-gen reg) 1)
+                                                  (pkgregistry-dom-hwm reg) (put (pkgregistry-rows reg) app-id r4)))
+                          (fin (commit-reg-post-gate br-rev b hws agg reg1 persist-reg)))
+                     (if (res/err-p (at fin 3))
+                         (vec (at fin 0) (at fin 1) (at fin 2) reg (res/Err (res/err-err (at fin 3))))
+                       (vec (at fin 0) (at fin 1) (at fin 2) (res/ok-val (at fin 3)) (res/Ok r4))))))))))))
+
+  ;; Phase 2 uninstall: verifies predecessor agg.c_pkg, KS-OP-ADMIN-PKG (Root 21), & zero live caps BEFORE Space purge!
+  (def pkg-uninstall-finish ((br ks/KsBroker) (adm-cap ks/KeystoreCapRecord) (init-gen i64)
+                             (b be/KeystoreBackend) (hws ks/HwLockState) (agg ku/AggFreshCoord)
+                             (reg PkgRegistry) (app-id str) (purge-spaces-fn (fn (i64) bool))
+                             (persist-reg (fn (PkgRegistry) i64))) -> (vec any)
+    (let ((row (pkg-reg-lookup reg app-id)))
+      (cond
+        ((not (pkg-reg-matches-agg-p reg agg))
+         (vec br hws agg reg (res/Err (sys/os-err "ERR_CORRUPT" "predecessor PkgRegistry does not match anchored AOSHF-AGG1 c_pkg"))))
+        ((or (null row) (not (fx= (pkgregrow-state row) (REG-REMOVING))))
+         (vec br hws agg reg (res/Err (sys/os-err "ERR_STATE" "finish uninstall requires REG-REMOVING (4) row"))))
+        ((not (agg-ready-p hws agg 1))
+         (vec br hws agg reg (res/Err (sys/os-err "ERR_STATE" "AOSHF-AGG1/HwLockState not ready for uninstall phase 2"))))
+        (t (let* ((g (ks/ks-gate-use-and-burn br adm-cap 2 init-gen (ks/KS-CLASS-DEVICE) (ks/KS-OP-ADMIN-PKG) 0 0 1))
+                  (br1 (car g)) (gr (cdr (cdr g)))
+                  (live-c (if (ks/ks-dom-has-live-cap-p br1 (pkgregrow-dom-id row)) 1 0))
+                  (purged (if (and (res/ok-p gr) (fx= live-c 0) (funcall purge-spaces-fn (pkgregrow-dom-id row))) 1 0))
+                  (nx-st (m5sm/m5-pkg-uninstall-next (pkgregrow-state row) 2 live-c purged)))
+             (cond
+               ((res/err-p gr) (vec br1 hws agg reg (res/Err (res/err-err gr))))
+               ((fx= live-c 1)
+                (vec br1 hws agg reg (res/Err (sys/os-err "ERR_STATE" "live KeystoreCap still active for removing domain"))))
+               ((fx= purged 0)
+                (vec br1 hws agg reg (res/Err (sys/os-err "ERR_IO" "AlienFS Space purge failed; remaining in REG-REMOVING"))))
+               ((fx< nx-st 0)
+                (vec br1 hws agg reg (res/Err (sys/os-err "ERR_STATE" "uninstall Phase-2 SM gate refused"))))
+               (t (let* ((r5 (make-pkgregrow app-id (pkgregrow-dom-id row) nx-st (pkgregrow-class row)
+                                             (pkgregrow-app-svn row) (pkgregrow-pub-pin row) (pkgregrow-rot-seq row)
+                                             (bc/bpk-zero32)))
+                         (reg1 (make-pkgregistry (pkgregistry-store-uuid reg) (fx+ (pkgregistry-gen reg) 1)
+                                                 (pkgregistry-dom-hwm reg) (put (pkgregistry-rows reg) app-id r5)))
+                         (fin (commit-reg-post-gate br1 b hws agg reg1 persist-reg)))
+                    (if (res/err-p (at fin 3))
+                        (vec (at fin 0) (at fin 1) (at fin 2) reg (res/Err (res/err-err (at fin 3))))
+                      (vec (at fin 0) (at fin 1) (at fin 2) (res/ok-val (at fin 3)) (res/Ok r5)))))))))))
+
+  ;; Root 14 launch re-admission with P2 auth-before-parse: checks anchored agg.c_pkg, REG-INSTALLED, and
+  ;; sha256(aosa1_wire) == row.aosa1_dig BEFORE calling bpk-aosa1-decode!
+  (def pkg-launch-check ((reg PkgRegistry) (agg ku/AggFreshCoord) (app-id str) (aosa1-wire str)
+                         (cid-ok i64) (signer-ok i64) (sip-verified i64) (quarantined i64)
+                         (os-svn i64) (arch-bit i64) (lock-state i64) (tier-code i64) (install-classes i64)) -> bool
+    (if (not (pkg-reg-matches-agg-p reg agg)) nil
+      (let ((row (pkg-reg-lookup reg app-id)))
+        (if (or (null row) (not (fx= (pkgregrow-state row) (REG-INSTALLED)))
+                (not (c/ct-eq (c/sha256 aosa1-wire) (pkgregrow-aosa1-dig row))))
+            nil
+          (let ((dm (bc/bpk-aosa1-decode aosa1-wire)))
+            (if (res/err-p dm) nil
+              (let* ((am (res/ok-val dm))
+                     (dig-ok (if (and (equal (bc/appmanifest-app-id am) app-id)
+                                      (fx= (bc/appmanifest-trust-class am) (pkgregrow-class row))) 1 0)))
+                (ba/os-ba-launch-ok dig-ok cid-ok signer-ok (pkgregrow-state row)
+                                    (bc/appmanifest-app-svn am) (pkgregrow-app-svn row)
+                                    (bc/appmanifest-min-os-svn am) os-svn arch-bit
+                                    (entries-mask (bc/appmanifest-entries am) 0)
+                                    (bc/appmanifest-isolation am) sip-verified quarantined
+                                    (bc/appmanifest-session-scope am) lock-state
+                                    tier-code (bc/appmanifest-tier-mask am)
+                                    (pkgregrow-class row) install-classes)))))))))

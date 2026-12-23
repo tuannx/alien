@@ -1,0 +1,248 @@
+;;; ext/ml/kernels/rt_w8b_cuda_core_leaves_c.aln -- Wave 8B freestanding Typed Alien-S leaves
+;;; for ext/ml/rt_cuda_graph.h (CUDA Graph capability masks, table scans, in-place RtCudaGraph
+;;; discard/begin/clear/fail/pool-commit state machines, handle snapshot & liveness, and shutdown drain).
+;;;
+;;; All struct sizes and field offsets are pinned by _Static_assert in ext/ml/rt_cuda_graph.h.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln --strict-unpriv --visibility hidden.
+
+;; Shared C ABI struct layouts pinned by _Static_assert in ext/ml/rt_cuda_graph.h.
+(def xa-w8b-cg-layout-src ()
+  '(
+    ;; CudaPoolEntry (24 B): alloc_bytes, dev_ptr, free_epoch.
+    (struct-layout W8bCgPoolEntry
+      (alloc_bytes u64) (dev_ptr u64) (free_epoch u64))))
+
+;; Capability bitmask, graph table scanning, in-place discard reset, and capture-state transitions.
+(def xa-w8b-cg-table-src ()
+  '(
+    ;; Reads CudaApi (6344 B) directly at ABI-pinned offsets and returns packed capability/flag bits:
+    ;;   b0=supported, b1=plan_supported, b2..6=aux_flags(5b), b7..10=copy_into_flags(4b),
+    ;;   b11=cap_blocked, b12=dev_free_ok, b13=has_exch_cap_mode, b14..16=release_cap_fl(3b).
+    ;; Returns 0 on invalid bounds.
+    (def w8b_cg_cu_caps ((cu (slice u8)) (is_cuda i64) (gid i64)) -> i64
+      (if (< (len cu) 6344) (return 0))
+      (let* ((ld i64 (if (and (!= is_cuda 0) (!= (at cu 8) 0)) 1 0))
+             (st_p i64 (if (!= (load-u64 cu 24) 0) 1 0))
+             (mf i64 (if (!= (load-u64 cu 80) 0) 1 0))
+             (sc i64 (if (!= (load-u64 cu 136) 0) 1 0))
+             (ss i64 (if (!= (load-u64 cu 144) 0) 1 0))
+             (ec i64 (if (!= (load-u64 cu 160) 0) 1 0))
+             (er i64 (if (!= (load-u64 cu 168) 0) 1 0))
+             (sw i64 (if (!= (load-u64 cu 240) 0) 1 0))
+             (d2d i64 (if (!= (load-u64 cu 288) 0) 1 0))
+             (d2da i64 (if (!= (load-u64 cu 312) 0) 1 0))
+             (sup i64 (if (and (!= ld 0) (!= st_p 0) (!= ss 0)
+                               (!= (load-u64 cu 320) 0) (!= (load-u64 cu 328) 0)
+                               (!= (load-u64 cu 352) 0) (!= (load-u64 cu 360) 0)
+                               (!= (load-u64 cu 368) 0) (!= (load-u64 cu 376) 0)) 1 0))
+             (psup i64 (if (and (!= sup 0) (!= d2da 0)) 1 0))
+             (af0 i64 (if (and (!= ld 0) (= (at cu 528) 0)) 1 0))
+             (af1 i64 (if (and (!= (load-u64 cu 448) 0) (!= (load-u64 cu 456) 0) (!= (load-u64 cu 464) 0)) 1 0))
+             (icap i64 (if (!= (at cu 481) 0) 1 0))
+             (af3 i64 (if (and (!= sc 0) (!= ec 0) (!= er 0) (!= sw 0)) 1 0))
+             (af4 i64 (if (!= (at cu 480) 0) 1 0))
+             (aux_fl i64 (bit-or af0 (bit-or (shl af1 1) (bit-or (shl icap 2) (bit-or (shl af3 3) (shl af4 4))))))
+             (cpy_fl i64 (bit-or ld (bit-or (shl icap 1) (bit-or (shl d2da 2) (shl d2d 3)))))
+             (cblk i64 (if (or (!= icap 0) (!= (at cu 482) 0)) 1 0))
+             (dfok i64 (if (and (= cblk 0) (!= mf 0)) 1 0))
+             (exch i64 (if (!= (load-u64 cu 384) 0) 1 0))
+             (cgid i64 (sar (shl (load-u32 cu 532) 32) 32))
+             (ogid i64 (if (and (!= cgid gid) (> cgid 0) (< cgid 258)) 1 0))
+             (rel_fl i64 (bit-or cblk (bit-or (shl mf 1) (shl ogid 2)))))
+        (return (bit-or sup
+                  (bit-or (shl psup 1)
+                    (bit-or (shl aux_fl 2)
+                      (bit-or (shl cpy_fl 7)
+                        (bit-or (shl cblk 11)
+                          (bit-or (shl dfok 12)
+                            (bit-or (shl exch 13) (shl rel_fl 14)))))))))))
+
+    ;; Scans st->cgraphs[0..258) (2344 B stride, in_use@0, n_owned@64, cap_seq@136):
+    ;; mode 0: writes u16 indices g in 1..257 with in_use && g != skip_g && n_owned > 0.
+    ;; mode 1: writes u16 indices h in 1..257 with in_use && h != skip_g && cap_seq > base_seq.
+    ;; mode 2: fills u8 in_use[0..258) for w4a_cg_alloc_slot_id.
+    ;; Returns count written (258 for mode 2), or -1 on invalid bounds.
+    (def w8b_cg_scan_graphs ((cgraphs (slice u8)) (mode i64) (skip_g i64) (base_seq i64)
+                             (out_buf (slice u8 mut))) -> i64
+      (let ((cn i64 (len cgraphs)) (on i64 (len out_buf)))
+        (if (or (< cn 604752) (< on 0)) (return -1))
+        (if (= mode 2)
+          (progn
+            (if (< on 258) (return -1))
+            (let ((i i64 0))
+              (while (< i 258)
+                (put! out_buf i (if (!= (at cgraphs (* i 2344)) 0) 1 0))
+                (set! i (+ i 1)))
+              (return 258))))
+        (if (and (!= mode 0) (!= mode 1)) (return -1))
+        (let ((cnt i64 0) (g i64 1))
+          (while (< g 258)
+            (let ((base i64 (* g 2344)))
+              (if (and (!= (at cgraphs base) 0) (!= g skip_g))
+                (let ((hit i64 (if (= mode 0)
+                                 (if (> (sar (shl (load-u32 cgraphs (+ base 64)) 32) 32) 0) 1 0)
+                                 (if (u> (load-u64 cgraphs (+ base 136)) base_seq) 1 0))))
+                  (if (!= hit 0)
+                    (progn
+                      (if (> (shl (+ cnt 1) 1) on) (return -1))
+                      (put-u16! out_buf (shl cnt 1) (bit-and g 65535))
+                      (set! cnt (+ cnt 1)))))))
+            (set! g (+ g 1)))
+          (return cnt))))
+
+    ;; Resets RtCudaGraph (2344 B) runtime fields & 3 stream-ws tables in-place.
+    ;; Returns 1 if graph was in_use (else 0), or -1 on invalid bounds.
+    (def w8b_cg_discard_reset ((cg (slice u8 mut))) -> i64
+      (if (< (len cg) 2344) (return -1))
+      (let ((was i64 (if (!= (at cg 0) 0) 1 0)))
+        (let ((z i64 144)) (while (< z 2088) (put-u64! cg z 0) (set! z (+ z 8))))
+        (let ((z2 i64 40)) (while (< z2 128) (put-u64! cg z2 0) (set! z2 (+ z2 8))))
+        (put-u32! cg 24 0)
+        (put! cg 0 0) (put! cg 1 0) (put! cg 2 0)
+        (put-u64! cg 2088 0) (put-u64! cg 2096 0) (put-u64! cg 2104 0)
+        (put-u64! cg 2112 0) (put-u64! cg 2120 0)
+        (return was)))
+
+    ;; Direct capture-state transitions on CudaApi (6344 B) and st->cgraphs[0..258) (604752 B):
+    ;; op 0 (begin_commit): a0=slot, a1=(origin_sid<<32)|(id&0xffffffff), a2=cap_seq.
+    ;;   Zeroes cgraphs[slot], commits in_use/id/cap_seq, and sets cu capture fields. Returns 1 ok, 0 invalid.
+    ;; op 1 (clear_cap_state): clears cu capture fields & ts_cap. Returns 1 ok, 0 invalid.
+    ;; op 2 (mark_failed): if cu.is_capturing && 0 < capturing_gid < 258, sets failed_capture=1. Returns 1/0.
+    (def w8b_cg_cap_state_op ((cu (slice u8 mut)) (cgraphs (slice u8 mut))
+                              (op i64) (a0 i64) (a1 i64) (a2 i64)) -> i64
+      (if (< (len cu) 6344) (return 0))
+      (if (= op 1)
+        (progn
+          (put! cu 481 0) (put! cu 482 0)
+          (put-u64! cu 496 0) (put-u32! cu 504 0) (put-u64! cu 512 0)
+          (put-u32! cu 532 0) (put-u32! cu 5328 0)
+          (return 1)))
+      (if (< (len cgraphs) 604752) (return 0))
+      (if (= op 2)
+        (let ((gid i64 (sar (shl (load-u32 cu 532) 32) 32)))
+          (if (and (!= (at cu 481) 0) (> gid 0) (< gid 258))
+            (progn (put! cgraphs (+ (* gid 2344) 1) 1) (return 1)))
+          (return 0)))
+      (if (= op 0)
+        (progn
+          (if (or (<= a0 0) (>= a0 258)) (return 0))
+          (let ((base i64 (* a0 2344)) (z i64 0)
+                (id i64 (bit-and a1 4294967295))
+                (osid i64 (sar a1 32))
+                (ser i64 (sar (shl (load-u32 cu 536) 32) 32)))
+            (while (< z 2344) (put-u64! cgraphs (+ base z) 0) (set! z (+ z 8)))
+            (put! cgraphs base 1)
+            (put-u32! cgraphs (+ base 24) id)
+            (put-u64! cgraphs (+ base 136) a2)
+            (put-u32! cu 536 (bit-and (+ ser 1) 4294967295))
+            (put! cu 481 1)
+            (put-u64! cu 496 (load-u64 cu 24))
+            (put-u32! cu 504 (bit-and osid 4294967295))
+            (put-u64! cu 512 0)
+            (put-u32! cu 532 (bit-and a0 4294967295))
+            (return 1))))
+      (return 0))))
+
+;; Handle snapshot, pool commit, handle liveness, and shutdown drain leaves.
+(def xa-w8b-cg-life-src ()
+  '(
+    ;; Snapshots live slot handles from st->slots[1..last_new_slot] into out_refs (u64[active_handles]).
+    ;; Exact rt_make_handle formula: (gen << 15) | (i & 32767). Returns n_refs or -1 on invalid bounds.
+    (def w8b_cg_snapshot_handles ((slots (slice u8)) (last_new_slot i64) (active_handles i64)
+                                  (out_refs (slice u8 mut))) -> i64
+      (if (or (< (len slots) 7340032) (< active_handles 0) (> active_handles 32768)
+              (< (len out_refs) (shl active_handles 3)))
+        (return -1))
+      (let ((lim i64 last_new_slot))
+        (if (< lim 0) (set! lim 0))
+        (if (>= lim 32768) (set! lim 32767))
+        (let ((nr i64 0) (i i64 1))
+          (while (and (<= i lim) (< nr active_handles))
+            (let ((so i64 (* i 224)))
+              (if (!= (at slots so) 0)
+                (let ((gn i64 (load-u64 slots (+ so 8))))
+                  (put-u64! out_refs (shl nr 3) (bit-or (shl gn 15) (bit-and i 32767)))
+                  (set! nr (+ nr 1)))))
+            (set! i (+ i 1)))
+          (return nr))))
+
+    ;; Commits instantiated exec + ref snapshot into RtCudaGraph and moves cu_pool[0..pl) into cg->pinned_pool.
+    ;; meta (48 B): [0]=exec, [8]=refs_ptr, [16]=n_refs, [24]=active_handles, [32]=allocations, [40]=cu_pool_len.
+    ;; Returns 1 on success, 0 on invalid bounds.
+    (def w8b_cg_end_commit_pool ((cg (slice u8 mut)) (cu_pool (slice u8)) (pinned_pool (slice u8 mut))
+                                 (meta (slice u8))) -> i64
+      (if (or (< (len cg) 2344) (< (len cu_pool) 0) (< (len pinned_pool) 0) (< (len meta) 48)) (return 0))
+      (let ((pl i64 (load-u64 meta 40))
+            (np i64 (sar (shl (load-u32 cg 40) 32) 32))
+            (cp i64 (sar (shl (load-u32 cg 44) 32) 32)))
+        (if (or (< pl 0) (> pl 20480) (< np 0) (> np 2147463167) (< cp np) (> pl (- cp np))
+                (> (* pl 24) (len cu_pool)) (> (* (+ np pl) 24) (len pinned_pool)))
+          (return 0))
+        (put-u64! cg 32 (load-u64 meta 0))
+        (put-u64! cg 112 (load-u64 meta 8))
+        (put-u32! cg 120 (bit-and (load-u64 meta 16) 4294967295))
+        (put-u32! cg 124 (bit-and (load-u64 meta 24) 4294967295))
+        (put-u64! cg 128 (load-u64 meta 32))
+        (let ((i i64 0))
+          (while (< i pl)
+            (let ((so i64 (* i 24)) (do i64 (* (+ np i) 24)))
+              (field-put! W8bCgPoolEntry alloc_bytes pinned_pool do
+                          (field-get W8bCgPoolEntry alloc_bytes cu_pool so))
+              (field-put! W8bCgPoolEntry dev_ptr pinned_pool do
+                          (field-get W8bCgPoolEntry dev_ptr cu_pool so))
+              (field-put! W8bCgPoolEntry free_epoch pinned_pool do 0))
+            (set! i (+ i 1))))
+        (put-u32! cg 40 (bit-and (+ np pl) 4294967295))
+        (return 1)))
+
+    ;; Checks fast-path and full ref_handles liveness directly against st->slots (updating last_use_epoch).
+    ;; Returns 1 if all live, 0 if any handle is stale or bounds invalid.
+    (def w8b_cg_handles_live ((cg (slice u8 mut)) (ref_handles (slice u8)) (slots (slice u8 mut))
+                              (allocs i64) (ah i64) (ep0 i64)) -> i64
+      (if (or (< (len cg) 2344) (< (len slots) 7340032)) (return 0))
+      (let* ((ep i64 (if (!= ep0 0) ep0 1))
+             (nr i64 (sar (shl (load-u32 cg 120) 32) 32))
+             (rah i64 (sar (shl (load-u32 cg 124) 32) 32))
+             (ral i64 (load-u64 cg 128)))
+        (if (and (= ral allocs) (= rah ah)) (return 1))
+        (if (or (< nr 0) (> nr 32768) (< (len ref_handles) (shl nr 3))) (return 0))
+        (let ((i i64 0))
+          (while (< i nr)
+            (let* ((h i64 (load-u64 ref_handles (shl i 3)))
+                   (sl i64 (bit-and h 32767)) (gn i64 (shr h 15)))
+              (if (or (<= sl 0) (= gn 0)) (return 0))
+              (let ((so i64 (* sl 224)))
+                (if (or (= (at slots so) 0) (!= (load-u64 slots (+ so 8)) gn)) (return 0))
+                (if (!= (at slots (+ so 48)) 0) (put-u64! slots (+ so 160) ep))))
+            (set! i (+ i 1))))
+        (put-u64! cg 128 allocs)
+        (put-u32! cg 124 (bit-and ah 4294967295))
+        (return 1)))
+
+    ;; Drains deferred_frees[0..n_def) into out_def_ptrs and collects live graph (slot, exec) pairs into out_execs.
+    ;; Returns packed (n_execs << 16) | n_def, or -1 on invalid bounds.
+    (def w8b_cg_shutdown_drain ((cgraphs (slice u8)) (deferred_frees (slice u8 mut)) (n_def i64)
+                                (out_execs (slice u8 mut)) (out_def_ptrs (slice u8 mut))) -> i64
+      (if (or (< (len cgraphs) 604752) (< (len deferred_frees) 6144)
+              (< (len out_execs) 4128) (< (len out_def_ptrs) 2048))
+        (return -1))
+      (let ((ne i64 0) (g i64 1))
+        (while (< g 258)
+          (let ((base i64 (* g 2344)))
+            (if (!= (at cgraphs base) 0)
+              (progn
+                (put-u64! out_execs (shl ne 4) g)
+                (put-u64! out_execs (+ (shl ne 4) 8) (load-u64 cgraphs (+ base 32)))
+                (set! ne (+ ne 1)))))
+          (set! g (+ g 1)))
+        (let ((nd_in i64 n_def) (nd_out i64 0) (i i64 0))
+          (if (< nd_in 0) (set! nd_in 0))
+          (if (> nd_in 256) (set! nd_in 256))
+          (while (< i nd_in)
+            (let* ((eo i64 (* i 24))
+                   (dp i64 (field-get W8bCgPoolEntry dev_ptr deferred_frees eo)))
+              (if (!= dp 0)
+                (progn (put-u64! out_def_ptrs (shl nd_out 3) dp) (set! nd_out (+ nd_out 1))))
+              (field-put! W8bCgPoolEntry dev_ptr deferred_frees eo 0))
+            (set! i (+ i 1)))
+          (return (bit-or (shl ne 16) nd_out)))))))

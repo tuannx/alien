@@ -16,7 +16,7 @@
 
   ;; Strictly self-tail-recursive LZW decoder (O(1) stack even under --wasm-no-tail-call).
   ;; On the 99.8% interior path (prev>=0, next<mask), updates bits-=width and next+=1 in one op: st + (1024 - width).
-  ;; dict[0]=end; n=(len out)-16. Keeps exact gg/gif-lzw-next-width transition on width-growth boundary.
+  ;; dict[0]=end; n=(len out)-16. Uses u56 (7-byte) copies for k<=7 and two u56 for k<=14 (within 16B padding).
   (def- decode-loop ((s str) (p i64) (edge i64) (bb i64) (st i64) (dict !i64-vec)
                      (out !u8-vec) (pos i64) (prev i64)) -> (res/Result u8-vec str)
     (let ((bits (fxand st 63))
@@ -40,17 +40,12 @@
                   ((fx< to n)
                    (let (((o1 !u8-vec)
                           (cond
-                            ((fx<= k 4) (let ((w0 (u8-vec-u32-at out src))) (u8-vec-set-u32 out pos w0)))
-                            ((fx<= k 8)
-                             (let* ((w0 (u8-vec-u32-at out src)) ((oa !u8-vec) (u8-vec-set-u32 out pos w0))
-                                    (w1 (u8-vec-u32-at oa (fx+ src 4))))
-                               (u8-vec-set-u32 oa (fx+ pos 4) w1)))
-                            ((fx<= k 16)
-                             (let* ((w0 (u8-vec-u32-at out src)) ((oa !u8-vec) (u8-vec-set-u32 out pos w0))
-                                    (w1 (u8-vec-u32-at oa (fx+ src 4))) ((ob !u8-vec) (u8-vec-set-u32 oa (fx+ pos 4) w1))
-                                    (w2 (u8-vec-u32-at ob (fx+ src 8))) ((oc !u8-vec) (u8-vec-set-u32 ob (fx+ pos 8) w2))
-                                    (w3 (u8-vec-u32-at oc (fx+ src 12))))
-                               (u8-vec-set-u32 oc (fx+ pos 12) w3)))
+                            ((fx<= k 7)
+                             (let ((w0 (u8-vec-u56-at out src))) (u8-vec-set-u56 out pos w0)))
+                            ((fx<= k 14)
+                             (let* ((w0 (u8-vec-u56-at out src)) ((oa !u8-vec) (u8-vec-set-u56 out pos w0))
+                                    (w1 (u8-vec-u56-at oa (fx+ src 7))))
+                               (u8-vec-set-u56 oa (fx+ pos 7) w1)))
                             (t (u8-vec-copy out pos out src k)))))
                      (if (and (fx>= prev 0) (fx< next mask))
                        (decode-loop s p edge bb1 (fx+ st (fx- 1024 width))
@@ -75,33 +70,41 @@
                          (decode-loop s p edge bb1
                                       (pack-st (fx- bits width) nw nn (fxand st -34359738368))
                                       d1 o1 to (entry pos k)))))))))
+             ((fx< code clear)
+              (if (fx= pos n)
+                (res/Err "gif: invalid LZW code")
+                (let (((o1 !u8-vec) (u8-vec-set out pos code)) (to (fx+ pos 1)))
+                  (cond
+                    ((and (fx= to n) (fx= (fxshr st 48) 0)) (res/Ok o1))
+                    ((and (fx>= prev 0) (fx< next mask))
+                     (decode-loop s p edge bb1 (fx+ st (fx- 1024 width))
+                                  (i64-vec-set dict next (fx+ prev 8388608)) o1 to (entry pos 1)))
+                    (t
+                     (let* ((add (and (fx>= prev 0) (fx< next 4096)))
+                            (nn (if add (fx+ next 1) next))
+                            (nw (if (and add (fx= nn (fx+ mask 1)) (fx< width 12)) (fx+ width 1) width))
+                            ((d1 !i64-vec) (if add (i64-vec-set dict next (fx+ prev 8388608)) dict)))
+                       (decode-loop s p edge bb1
+                                    (pack-st (fx- bits width) nw nn (fxand st -34359738368))
+                                    d1 o1 to (entry pos 1))))))))
              ((fx= code clear)
               (decode-loop s p edge bb1
                            (pack-st (fx- bits width) (fxand (fxshr st 44) 15) (fx+ eoi 1) (fxand st -34359738368))
                            dict out pos -1))
              ((fx= code eoi)
               (if (fx= n pos) (res/Ok out) (res/Err "gif: too few LZW pixels")))
-             ((or (fx> code next) (and (fx= code next) (fx< prev 0)) (fx= pos n))
+             ((or (fx> code next) (fx< prev 0) (fx= pos n))
               (res/Err "gif: invalid LZW code"))
              (t
-              (let* ((lit (fx< code clear))
-                     (src (if lit 0 (fxand prev 8388607)))
-                     (pk (if lit 1 (fxshr prev 23)))
-                     (k (if lit 1 (fx+ pk 1)))
-                     (to (fx+ pos k)))
+              (let* ((src (fxand prev 8388607)) (pk (fxshr prev 23)) (k (fx+ pk 1)) (to (fx+ pos k)))
                 (if (fx> to n)
                   (res/Err "gif: too many LZW pixels")
                   (let* (((o1 !u8-vec)
-                          (if lit
-                            (u8-vec-set out pos code)
-                            (let* (((o0 !u8-vec)
-                                    (cond
-                                      ((fx<= pk 4) (let ((w0 (u8-vec-u32-at out src))) (u8-vec-set-u32 out pos w0)))
-                                      ((fx<= pk 8)
-                                       (let* ((w0 (u8-vec-u32-at out src)) ((oa !u8-vec) (u8-vec-set-u32 out pos w0))
-                                              (w1 (u8-vec-u32-at oa (fx+ src 4))))
-                                         (u8-vec-set-u32 oa (fx+ pos 4) w1)))
-                                      (t (u8-vec-copy out pos out src pk))))
+                          (if (fx<= pk 7)
+                            (let* ((w0 (u8-vec-u56-at out src))
+                                   ((o0 !u8-vec) (u8-vec-set-u56 out pos w0)))
+                              (u8-vec-set o0 (fx+ pos pk) (fxand w0 255)))
+                            (let* (((o0 !u8-vec) (u8-vec-copy out pos out src pk))
                                    (sb (u8-vec-ref o0 src)))
                               (u8-vec-set o0 (fx+ pos pk) sb)))))
                     (cond
@@ -157,72 +160,90 @@
       ((res/Err e) (res/Err e))
       ((res/Ok v) (res/Ok (u8-vec-copy (u8-vec-make n 0) 0 v 0 n)))))
 
-  ;; Writes at most two full bytes from the low end of the bit accumulator.
-  (def- flush ((out !strbuf) (bb i64) (bits i64)) -> !strbuf
-    (cond ((fx>= bits 16) (strbuf-push-u16! out bb))
-          ((fx>= bits 8) (strbuf-push-byte! out (fxand bb 255)))
-          (t out)))
-
-  ;; Returns the accumulator after writing all final bits, padding only the final byte.
+  ;; Returns the accumulator after writing all final bits (32-bit fast flush + trailing bytes).
   (def- finish ((out !strbuf) (bb i64) (bits i64)) -> str
-    (if (fx<= bits 0) (strbuf-to-str out)
-      (finish (strbuf-push-byte! out (fxand bb 255)) (fxshr bb 8) (fx- bits 8))))
+    (cond
+      ((fx>= bits 32)
+       (finish (strbuf-push-u32! out (fxand bb 4294967295)) (fxshr bb 32) (fx- bits 32)))
+      ((fx<= bits 0) (strbuf-to-str out))
+      (t (finish (strbuf-push-byte! out (fxand bb 255)) (fxshr bb 8) (fx- bits 8)))))
 
   ;; Advances the encoder width one insertion later than the decoder (the decoder reads before inserting).
   (def- next-width ((width i64) (next i64)) -> i64
     (gg/gif-lzw-next-width width next))
 
-  ;; Immutable encoder parameters kept in one struct to reduce loop register pressure.
-  (struct EncCtx (src u8-vec) (n i64) (clear i64) (eoi i64) (initial i64))
+  ;; Packs encoder loop state: bits[0..5] | width[6..9] | next[10..22] | slot1[23..36] (0=fresh, s+1=probe).
+  (def- enc-st ((bits i64) (width i64) (next i64) (slot1 i64)) -> i64
+    (fxor bits (fxor (fxshl width 6) (fxor (fxshl next 10) (fxshl slot1 23)))))
 
-  ;; Single self-tail-recursive LZW encoder: probes the open-addressed hash table and emits codes inline.
-  (def- encode-loop ((ctx EncCtx) (i i64) (pref i64) (out !strbuf) (bb i64) (bits i64)
-                     (width i64) (next i64) (tab !i64-vec) (gen i64) (slot i64)) -> str
-    (let ((src (encctx-src ctx)) (n (encctx-n ctx)) (clear (encctx-clear ctx))
-          (eoi (encctx-eoi ctx)) (initial (encctx-initial ctx)))
-      (cond
-        ((fx< slot 0)
-         (if (fx= i n)
-           (finish out (fxor bb (fxor (fxshl pref bits) (fxshl eoi (fx+ bits width))))
-                        (fx+ (fx+ bits width) (next-width width next)))
-           (let* ((l0 (u8-vec-ref src i))
-                  (k0 (fxor (fxshl pref 8) l0))
-                  (s0 (fxand (fxshr (fx* k0 2654435761) 17) 8191))
-                  (v (i64-vec-ref tab s0)))
-             (cond
-               ((not (fx= (fxshr v 32) gen))
-                (let* ((word (fxor bb (fxshl pref bits))) (count (fx+ bits width))
-                       ((o1 !strbuf) (flush out word count))
-                       (rest (fxshr word (fxand count -8))) (rem (fxand count 7)))
-                  (if (fx= next 4096)
-                    (let* ((rword (fxor rest (fxshl clear rem))) (rlen (fx+ rem width)))
-                      (encode-loop ctx (fx+ i 1) l0 (flush o1 rword rlen)
-                                   (fxshr rword (fxand rlen -8)) (fxand rlen 7) initial
-                                   (fx+ clear 2) tab (fx+ gen 1) -1))
-                    (encode-loop ctx (fx+ i 1) l0 o1 rest rem (next-width width next) (fx+ next 1)
-                                 (i64-vec-set tab s0 (fxor (fxshl gen 32) (fxor (fxshl k0 12) next))) gen -1))))
-               ((fx= (fxand (fxshr v 12) 1048575) k0)
-                (encode-loop ctx (fx+ i 1) (fxand v 4095) out bb bits width next tab gen -1))
-               (t (encode-loop ctx i pref out bb bits width next tab gen (fxand (fx+ s0 1) 8191)))))))
-        (t
-         (let* ((l0 (u8-vec-ref src i))
-                (k0 (fxor (fxshl pref 8) l0))
-                (v (i64-vec-ref tab slot)))
-           (cond
-             ((not (fx= (fxshr v 32) gen))
-              (let* ((word (fxor bb (fxshl pref bits))) (count (fx+ bits width))
-                     ((o1 !strbuf) (flush out word count))
-                     (rest (fxshr word (fxand count -8))) (rem (fxand count 7)))
-                (if (fx= next 4096)
-                  (let* ((rword (fxor rest (fxshl clear rem))) (rlen (fx+ rem width)))
-                    (encode-loop ctx (fx+ i 1) l0 (flush o1 rword rlen)
-                                 (fxshr rword (fxand rlen -8)) (fxand rlen 7) initial
-                                 (fx+ clear 2) tab (fx+ gen 1) -1))
-                  (encode-loop ctx (fx+ i 1) l0 o1 rest rem (next-width width next) (fx+ next 1)
-                               (i64-vec-set tab slot (fxor (fxshl gen 32) (fxor (fxshl k0 12) next))) gen -1))))
-             ((fx= (fxand (fxshr v 12) 1048575) k0)
-              (encode-loop ctx (fx+ i 1) (fxand v 4095) out bb bits width next tab gen -1))
-             (t (encode-loop ctx i pref out bb bits width next tab gen (fxand (fx+ slot 1) 8191)))))))))
+  ;; Single 8-register self-tail-recursive LZW encoder: 32 KiB L1d-resident !u8-vec hash table
+  ;; (u8-vec-fill in-place clear -> zero GC alloc & 100% proven-writable FBIP), 32-bit buffered bit-flushing.
+  ;; cn = clear[0..8] | initial[9..12] | n[13..36].
+  (def- encode-loop ((src u8-vec) (i i64) (pref i64) (out !strbuf) (bb i64) (st i64)
+                     (tab !u8-vec) (cn i64)) -> str
+    (let ((slot1 (fxshr st 23)))
+      (if (fx= slot1 0)
+        (let ((n (fxshr cn 13)) (width (fxand (fxshr st 6) 15)) (next (fxand (fxshr st 10) 8191))
+              (bits (fxand st 63)))
+          (if (fx= i n)
+            (let ((eoi (fx+ (fxand cn 511) 1)))
+              (finish out (fxor bb (fxor (fxshl pref bits) (fxshl eoi (fx+ bits width))))
+                           (fx+ (fx+ bits width) (next-width width next))))
+            (let* ((l0 (u8-vec-ref src i))
+                   (k0 (fxor (fxshl pref 8) l0))
+                   (s0 (fxand (fxshr (fx* k0 2654435761) 17) 8191))
+                   (off (fxshl s0 2))
+                   (v (u8-vec-u32-at tab off)))
+              (cond
+                ((fx= v 0)
+                 (let ((word (fxor bb (fxshl pref bits))) (count (fx+ bits width)))
+                   (if (fx= next 4096)
+                     (let* ((clear (fxand cn 511)) (initial (fxand (fxshr cn 9) 15))
+                            (rword (fxor word (fxshl clear count))) (rlen (fx+ count width))
+                            ((t1 !u8-vec) (u8-vec-fill tab 0 32768 0)))
+                       (if (fx>= rlen 32)
+                         (encode-loop src (fx+ i 1) l0 (strbuf-push-u32! out (fxand rword 4294967295))
+                                      (fxshr rword 32) (enc-st (fx- rlen 32) initial (fx+ clear 2) 0) t1 cn)
+                         (encode-loop src (fx+ i 1) l0 out rword
+                                      (enc-st rlen initial (fx+ clear 2) 0) t1 cn)))
+                     (let* (((t1 !u8-vec) (u8-vec-set-u32 tab off (fxor (fxshl k0 12) next)))
+                            (nw (next-width width next)) (nn (fx+ next 1)))
+                       (if (fx>= count 32)
+                         (encode-loop src (fx+ i 1) l0 (strbuf-push-u32! out (fxand word 4294967295))
+                                      (fxshr word 32) (enc-st (fx- count 32) nw nn 0) t1 cn)
+                         (encode-loop src (fx+ i 1) l0 out word (enc-st count nw nn 0) t1 cn))))))
+                ((fx= (fxshr v 12) k0)
+                 (encode-loop src (fx+ i 1) (fxand v 4095) out bb st tab cn))
+                (t (encode-loop src i pref out bb
+                                (enc-st bits width next (fx+ (fxand (fx+ s0 1) 8191) 1)) tab cn))))))
+        (let* ((slot (fx- slot1 1))
+               (off (fxshl slot 2))
+               (l0 (u8-vec-ref src i))
+               (k0 (fxor (fxshl pref 8) l0))
+               (v (u8-vec-u32-at tab off))
+               (bits (fxand st 63)) (width (fxand (fxshr st 6) 15)) (next (fxand (fxshr st 10) 8191)))
+          (cond
+            ((fx= v 0)
+             (let ((word (fxor bb (fxshl pref bits))) (count (fx+ bits width)))
+               (if (fx= next 4096)
+                 (let* ((clear (fxand cn 511)) (initial (fxand (fxshr cn 9) 15))
+                        (rword (fxor word (fxshl clear count))) (rlen (fx+ count width))
+                        ((t1 !u8-vec) (u8-vec-fill tab 0 32768 0)))
+                   (if (fx>= rlen 32)
+                     (encode-loop src (fx+ i 1) l0 (strbuf-push-u32! out (fxand rword 4294967295))
+                                  (fxshr rword 32) (enc-st (fx- rlen 32) initial (fx+ clear 2) 0) t1 cn)
+                     (encode-loop src (fx+ i 1) l0 out rword
+                                  (enc-st rlen initial (fx+ clear 2) 0) t1 cn)))
+                 (let* (((t1 !u8-vec) (u8-vec-set-u32 tab off (fxor (fxshl k0 12) next)))
+                        (nw (next-width width next)) (nn (fx+ next 1)))
+                   (if (fx>= count 32)
+                     (encode-loop src (fx+ i 1) l0 (strbuf-push-u32! out (fxand word 4294967295))
+                                  (fxshr word 32) (enc-st (fx- count 32) nw nn 0) t1 cn)
+                     (encode-loop src (fx+ i 1) l0 out word (enc-st count nw nn 0) t1 cn))))))
+            ((fx= (fxshr v 12) k0)
+             (encode-loop src (fx+ i 1) (fxand v 4095) out bb (enc-st bits width next 0) tab cn))
+            (t (encode-loop src i pref out bb
+                            (enc-st bits width next (fx+ (fxand (fx+ slot 1) 8191) 1)) tab cn)))))))
 
   ;; True iff every palette index in src[i..n) is strictly below clear (needed when min-bits < 8).
   (def- indices-in-range? ((src u8-vec) (i i64) (n i64) (clear i64)) -> bool
@@ -238,7 +259,6 @@
         (let ((clear (gg/gif-lzw-clear min-bits)) (eoi (gg/gif-lzw-eoi min-bits)))
           (if (and (fx< min-bits 8) (not (indices-in-range? src 0 n clear))) ""
             (let* ((w (fx+ min-bits 1))
-                   ((out !strbuf) (strbuf-new (fx+ n 16))))
-              (encode-loop (make-encctx src n clear eoi w) 1 (u8-vec-ref src 0) (flush out clear w)
-                           (fxshr clear (fxand w -8)) (fxand w 7) w (fx+ eoi 1)
-                           (i64-vec-make 8192 0) 1 -1))))))))
+                   (cn (fxor clear (fxor (fxshl w 9) (fxshl n 13)))))
+              (encode-loop src 1 (u8-vec-ref src 0) (strbuf-new (fx+ n 16)) clear
+                           (enc-st w w (fx+ eoi 1) 0) (u8-vec-make 32768 0) cn))))))))

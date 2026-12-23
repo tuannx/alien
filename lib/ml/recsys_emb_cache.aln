@@ -249,30 +249,34 @@
     (let (((dst !i32-vec) (i32-vec-make m 0)))
       (slice-i32v-loop! src dst 0 m)))
 
-  ;; Linear-probes open-addressed `(ht-t, ht-r)` for `(tid, rid)`, returning the matching or first empty bucket.
-  (def- dedup-find-pos ((ht-t &i64-vec) (ht-r &i64-vec) (mask i64) (tid i64) (rid i64) (pos i64)) -> i64
-    (let ((et (at ht-t pos)))
-      (if (or (fx< et 0) (and (fx= et tid) (fx= (at ht-r pos) rid)))
-        pos
-        (dedup-find-pos ht-t ht-r mask tid rid (fxand (fx+ pos 1) mask)))))
-
-  ;; Deduplicates `(tids, rids)` in O(NNZ) into compact unique arrays + `key-to-uniq` mapping (O(1) Wasm32 stack).
+  ;; @opt-hot
+  ;; Deduplicates `(tids, rids)` in O(NNZ) into compact unique arrays + `key-to-uniq` with 1-trip inline probe (0 PWF kills).
   (def- dedup-loop! ((tids i64-vec) (rids i64-vec) (nt i64) (i i64) (nnz i64) (mask i64)
+                     (tid i64) (rid i64) (pos i64)
                      (ht-t !i64-vec) (ht-r !i64-vec) (ht-u !i64-vec)
                      (ut !i64-vec) (ur !i64-vec) (k2u !i64-vec) (u i64)) -> (list any)
-    (if (fx>= i nnz)
-      (list u ut ur k2u)
-      (let ((tid (at tids i)) (rid (at rids i)))
-        (if (or (fx< tid 0) (fx>= tid nt) (fx< rid 0))
-          (error (cat "emb-cache-resolve-batch: invalid key (" (str tid) ", " (str rid) ")"))
-          (let ((pos (dedup-find-pos ht-t ht-r mask tid rid (fxand (hash-key tid rid) mask))))
-            (if (fx< (at ht-t pos) 0)
-              (dedup-loop! tids rids nt (fx+ i 1) nnz mask
-                           (put ht-t pos tid) (put ht-r pos rid) (put ht-u pos u)
-                           (put ut u tid) (put ur u rid) (put k2u i u) (fx+ u 1))
-              (let ((eu (at ht-u pos)))
-                (dedup-loop! tids rids nt (fx+ i 1) nnz mask
-                             ht-t ht-r ht-u ut ur (put k2u i eu) u))))))))
+    (let ((et (at ht-t pos)))
+      (cond
+        ((fx< et 0)
+         (let ((ni (fx+ i 1)) (nu (fx+ u 1)))
+           (if (fx>= ni nnz)
+             (list nu (put ut u tid) (put ur u rid) (put k2u i u))
+             (let ((ntid (at tids ni)) (nrid (at rids ni)))
+               (if (or (fx< ntid 0) (fx>= ntid nt) (fx< nrid 0))
+                 (error (cat "emb-cache-resolve-batch: invalid key (" (str ntid) ", " (str nrid) ")"))
+                 (dedup-loop! tids rids nt ni nnz mask ntid nrid (fxand (hash-key ntid nrid) mask)
+                              (put ht-t pos tid) (put ht-r pos rid) (put ht-u pos u)
+                              (put ut u tid) (put ur u rid) (put k2u i u) nu))))))
+        ((and (fx= et tid) (fx= (at ht-r pos) rid))
+         (let ((eu (at ht-u pos)) (ni (fx+ i 1)))
+           (if (fx>= ni nnz)
+             (list u ut ur (put k2u i eu))
+             (let ((ntid (at tids ni)) (nrid (at rids ni)))
+               (if (or (fx< ntid 0) (fx>= ntid nt) (fx< nrid 0))
+                 (error (cat "emb-cache-resolve-batch: invalid key (" (str ntid) ", " (str nrid) ")"))
+                 (dedup-loop! tids rids nt ni nnz mask ntid nrid (fxand (hash-key ntid nrid) mask)
+                              ht-t ht-r ht-u ut ur (put k2u i eu) u))))))
+        (t (dedup-loop! tids rids nt i nnz mask tid rid (fxand (fx+ pos 1) mask) ht-t ht-r ht-u ut ur k2u u)))))
 
   ;; O(1) structural check for EmbCacheState invariants (bounds, power-of-two index, vector lengths).
   (def- validate-cache-state! ((who str) (st EmbCacheState)) -> bool
@@ -295,73 +299,60 @@
         t
         (error (cat who ": invalid or corrupted EmbCacheState")))))
 
-  ;; O(1) open-addressed lookup for `(tid, rid)` returning `(cons slot-or-neg1 probe-count)`; fails closed if full.
-  (def- idx-find-slot ((idx-t i64-vec) (idx-r i64-vec) (idx-s i32-vec) (mask i64)
-                       (pos i64) (tid i64) (rid i64) (prb i64)) -> (pair i64 i64)
-    (if (fx> prb mask)
-      (error "emb-cache-resolve-batch: corrupted hash index (no empty slot)")
-      (let ((et (at idx-t pos)))
-        (cond
-          ((fx< et 0) (cons -1 prb))
-          ((and (fx= et tid) (fx= (at idx-r pos) rid)) (cons (at idx-s pos) prb))
-          (t (idx-find-slot idx-t idx-r idx-s mask (fxand (fx+ pos 1) mask) tid rid (fx+ prb 1)))))))
+  ;; Finishes Phase A hit resolution: returns on 100% hit rate or enters Phase B miss allocation.
+  (def- finish-hits! ((ut i64-vec) (ur i64-vec) (nu i64) (ns i64) (imask i64) (bseq i64) (mark-dirty bool)
+                      (st-t i64-vec) (st-r i64-vec) (st-d !i64-vec) (st-l !i64-vec) (st-p !i64-vec)
+                      (idx-t i64-vec) (idx-r i64-vec) (idx-s i32-vec) (uslot !i32-vec)
+                      (clk i64) (max-p i64) (hits i64)) -> (list any)
+    (if (fx= hits nu)
+      (list st-t st-r st-d st-l st-p idx-t idx-r idx-s uslot
+            (i64-vec-make 0 0) (i64-vec-make 0 0) (i32-vec-make 0 0) 0
+            (i64-vec-make 0 0) (i64-vec-make 0 0) (i32-vec-make 0 0) 0 0 clk max-p hits)
+      (resolve-misses-loop! ut ur 0 nu ns imask bseq mark-dirty 0 0 0 0 0 0 0
+                            (clone-i64v st-t) (clone-i64v st-r) st-d st-l st-p
+                            (clone-i64v idx-t) (clone-i64v idx-r) (clone-i32v idx-s) uslot
+                            (i64-vec-make nu 0) (i64-vec-make nu 0) (i32-vec-make nu 0) 0
+                            (i64-vec-make nu 0) (i64-vec-make nu 0) (i32-vec-make nu 0) 0 0 clk max-p hits)))
 
-  ;; Finds the first empty bucket in the open-addressed hash index starting at `pos`; fails closed if full.
-  (def- idx-find-empty ((idx-t &i64-vec) (imask i64) (pos i64) (rem i64)) -> i64
-    (cond
-      ((fx< (at idx-t pos) 0) pos)
-      ((fx<= rem 0) (error "emb-cache-resolve-batch: corrupted hash index (no empty slot)"))
-      (t (idx-find-empty idx-t imask (fxand (fx+ pos 1) imask) (fx- rem 1)))))
-
-  ;; Finds the bucket holding `(old-t, old-r)` in the hash index, or -1 if absent (bounded by rem <= imask).
-  (def- idx-find-key ((idx-t &i64-vec) (idx-r &i64-vec) (imask i64) (old-t i64) (old-r i64) (pos i64) (rem i64)) -> i64
-    (let ((etk (at idx-t pos)))
-      (cond
-        ((fx< etk 0) -1)
-        ((and (fx= etk old-t) (fx= (at idx-r pos) old-r)) pos)
-        ((fx<= rem 0) -1)
-        (t (idx-find-key idx-t idx-r imask old-t old-r (fxand (fx+ pos 1) imask) (fx- rem 1))))))
-
-  ;; Phase A: resolves all cache hits via O(1) hash index, pins slots, then enters Phase B if needed.
+  ;; @opt-hot
+  ;; Phase A: resolves all cache hits via 1-trip inline O(1) hash probe (0 heap pairs, 0 PWF kills).
   (def- resolve-hits-loop! ((ut i64-vec) (ur i64-vec) (u i64) (nu i64)
                             (ns i64) (imask i64) (bseq i64) (mark-dirty bool)
+                            (tid i64) (rid i64) (pos i64) (prb i64)
                             (st-t i64-vec) (st-r i64-vec)
                             (st-d !i64-vec) (st-l !i64-vec) (st-p !i64-vec)
                             (idx-t i64-vec) (idx-r i64-vec) (idx-s i32-vec)
                             (uslot !i32-vec) (clk i64) (max-p i64) (hits i64)) -> (list any)
-    (if (fx>= u nu)
-      (if (fx= hits nu)
-        (list st-t st-r st-d st-l st-p idx-t idx-r idx-s uslot
-              (i64-vec-make 0 0) (i64-vec-make 0 0) (i32-vec-make 0 0) 0
-              (i64-vec-make 0 0) (i64-vec-make 0 0) (i32-vec-make 0 0) 0
-              0 clk max-p hits)
-        (resolve-misses-loop! ut ur 0 nu ns imask bseq mark-dirty 0 0 0 0 0 0 0
-                              (clone-i64v st-t) (clone-i64v st-r)
-                              st-d st-l st-p
-                              (clone-i64v idx-t) (clone-i64v idx-r) (clone-i32v idx-s)
-                              uslot
-                              (i64-vec-make nu 0) (i64-vec-make nu 0) (i32-vec-make nu 0) 0
-                              (i64-vec-make nu 0) (i64-vec-make nu 0) (i32-vec-make nu 0) 0
-                              0 clk max-p hits))
-      (let* ((tid (at ut u)) (rid (at ur u))
-             (fp (idx-find-slot idx-t idx-r idx-s imask (fxand (hash-key tid rid) imask) tid rid 0))
-             (sl (car fp))
-             (prb (cdr fp))
-             (nmaxp (if (fx> prb max-p) prb max-p)))
+    (if (fx> prb imask)
+      (error "emb-cache-resolve-batch: corrupted hash index (no empty slot)")
+      (let ((et (at idx-t pos))
+            (nmaxp (if (fx> prb max-p) prb max-p)))
         (cond
-          ((fx< sl 0)
-           (resolve-hits-loop! ut ur (fx+ u 1) nu ns imask bseq mark-dirty
-                               st-t st-r st-d st-l st-p idx-t idx-r idx-s
-                               (put uslot u -1) clk nmaxp hits))
-          ((fx>= sl (fxshl ns 2))
-           (error "emb-cache-resolve-batch: corrupted hash index slot out of range"))
-          (t
-           (let ((nclk (fx+ clk 1))
-                 ((st-d1 !i64-vec) (if mark-dirty (put st-d sl 1) st-d)))
-             (resolve-hits-loop! ut ur (fx+ u 1) nu ns imask bseq mark-dirty
-                                 st-t st-r st-d1 (put st-l sl nclk) (put st-p sl bseq)
-                                 idx-t idx-r idx-s
-                                 (put uslot u sl) nclk nmaxp (fx+ hits 1))))))))
+          ((fx< et 0)
+           (let ((nu1 (fx+ u 1)))
+             (if (fx>= nu1 nu)
+               (finish-hits! ut ur nu ns imask bseq mark-dirty st-t st-r st-d st-l st-p idx-t idx-r idx-s (put uslot u -1) clk nmaxp hits)
+               (let ((ntid (at ut nu1)) (nrid (at ur nu1)))
+                 (resolve-hits-loop! ut ur nu1 nu ns imask bseq mark-dirty ntid nrid (fxand (hash-key ntid nrid) imask) 0
+                                     st-t st-r st-d st-l st-p idx-t idx-r idx-s (put uslot u -1) clk nmaxp hits)))))
+          ((and (fx= et tid) (fx= (at idx-r pos) rid))
+           (let ((sl (at idx-s pos))
+                 (nclk (fx+ clk 1))
+                 (nu1 (fx+ u 1))
+                 (nhits (fx+ hits 1)))
+             (cond
+               ((or (fx< sl 0) (fx>= sl (fxshl ns 2)))
+                (error "emb-cache-resolve-batch: corrupted hash index slot out of range"))
+               ((fx>= nu1 nu)
+                (finish-hits! ut ur nu ns imask bseq mark-dirty st-t st-r (if mark-dirty (put st-d sl 1) st-d)
+                              (put st-l sl nclk) (put st-p sl bseq) idx-t idx-r idx-s (put uslot u sl) nclk nmaxp nhits))
+               (t
+                (let ((ntid (at ut nu1)) (nrid (at ur nu1)))
+                  (resolve-hits-loop! ut ur nu1 nu ns imask bseq mark-dirty ntid nrid (fxand (hash-key ntid nrid) imask) 0
+                                      st-t st-r (if mark-dirty (put st-d sl 1) st-d) (put st-l sl nclk) (put st-p sl bseq)
+                                      idx-t idx-r idx-s (put uslot u sl) nclk nmaxp nhits))))))
+          (t (resolve-hits-loop! ut ur u nu ns imask bseq mark-dirty tid rid (fxand (fx+ pos 1) imask) (fx+ prb 1)
+                                 st-t st-r st-d st-l st-p idx-t idx-r idx-s uslot clk max-p hits))))))
 
   ;; Scans 4 ways of set `(bset + p) % ns` for an empty or unpinned LRU victim slot, returning its index.
   (def- find-victim-slot ((st-t &i64-vec) (st-l &i64-vec) (st-p &i64-vec)
@@ -385,8 +376,17 @@
               (find-victim-slot st-t st-l st-p ns bseq bset p (fx+ w 1)
                                 (if take-it sl best-sl) (if take-it lu best-lru)))))))))
 
+  ;; Finds the bucket holding `(old-t, old-r)` in the hash index, or -1 if absent (bounded by rem <= imask).
+  (def- idx-find-key ((idx-t &i64-vec) (idx-r &i64-vec) (imask i64) (old-t i64) (old-r i64) (pos i64) (rem i64)) -> i64
+    (let ((etk (at idx-t pos)))
+      (cond
+        ((fx< etk 0) -1)
+        ((and (fx= etk old-t) (fx= (at idx-r pos) old-r)) pos)
+        ((fx<= rem 0) -1)
+        (t (idx-find-key idx-t idx-r imask old-t old-r (fxand (fx+ pos 1) imask) (fx- rem 1))))))
+
   ;; Phase B: allocates slots for all misses in O(1) Wasm32 stack, recording evictions, writebacks, and fetches.
-  ;; mode 0 = process miss u; mode 1 = backward-shift delete in open-addressed hash index (b-hole, b-cur, b-rem, b-tid, b-rid, b-sl).
+  ;; mode 0 = process miss u; mode 1 = backward-shift delete; mode 2 = inline find-empty insert into hash index.
   (def- resolve-misses-loop! ((ut i64-vec) (ur i64-vec) (u i64) (nu i64)
                               (ns i64) (imask i64) (bseq i64) (mark-dirty bool)
                               (mode i64) (b-hole i64) (b-cur i64) (b-rem i64) (b-tid i64) (b-rid i64) (b-sl i64)
@@ -398,18 +398,25 @@
                               (et !i64-vec) (er !i64-vec) (es !i32-vec) (ne i64)
                               (ev-tot i64) (clk i64) (max-p i64) (hits i64)) -> (list any)
     (cond
+      ((fx= mode 2)
+       (cond
+         ((fx< (at idx-t b-cur) 0)
+          (resolve-misses-loop! ut ur u nu ns imask bseq mark-dirty 0 0 0 0 0 0 0 st-t st-r st-d st-l st-p
+                                (put idx-t b-cur b-tid) (put idx-r b-cur b-rid) (put idx-s b-cur b-sl)
+                                uslot mt mr-v ms nm et er es ne ev-tot clk max-p hits))
+         ((fx<= b-rem 0) (error "emb-cache-resolve-batch: corrupted hash index (no empty slot)"))
+         (t (resolve-misses-loop! ut ur u nu ns imask bseq mark-dirty 2 0 (fxand (fx+ b-cur 1) imask) (fx- b-rem 1)
+                                  b-tid b-rid b-sl st-t st-r st-d st-l st-p idx-t idx-r idx-s
+                                  uslot mt mr-v ms nm et er es ne ev-tot clk max-p hits))))
       ((fx= mode 1)
        (let ((ct (at idx-t b-cur)))
          (cond
            ((fx< ct 0)
-            (let* (((it1 !i64-vec) (put idx-t b-hole -1))
-                   ((ir1 !i64-vec) (put idx-r b-hole -1))
-                   ((is1 !i32-vec) (put idx-s b-hole -1))
-                   (ip (idx-find-empty it1 imask (fxand (hash-key b-tid b-rid) imask) imask)))
-              (resolve-misses-loop! ut ur u nu ns imask bseq mark-dirty 0 0 0 0 0 0 0
-                                    st-t st-r st-d st-l st-p
-                                    (put it1 ip b-tid) (put ir1 ip b-rid) (put is1 ip b-sl)
-                                    uslot mt mr-v ms nm et er es ne ev-tot clk max-p hits)))
+            (resolve-misses-loop! ut ur u nu ns imask bseq mark-dirty
+                                  2 0 (fxand (hash-key b-tid b-rid) imask) imask b-tid b-rid b-sl
+                                  st-t st-r st-d st-l st-p
+                                  (put idx-t b-hole -1) (put idx-r b-hole -1) (put idx-s b-hole -1)
+                                  uslot mt mr-v ms nm et er es ne ev-tot clk max-p hits))
            ((fx<= b-rem 0) (error "emb-cache-resolve-batch: corrupted hash index (no empty slot)"))
            (t
             (let* ((cr (at idx-r b-cur))
@@ -433,38 +440,21 @@
                              st-t st-r st-d st-l st-p idx-t idx-r idx-s uslot
                              mt mr-v ms nm et er es ne ev-tot clk max-p hits))
       (t
-       (let* ((tid (at ut u)) (rid (at ur u))
-              (bset (fxmod (hash-key tid rid) ns))
+       (let* ((tid (at ut u)) (rid (at ur u)) (bset (fxmod (hash-key tid rid) ns))
               (sl (find-victim-slot st-t st-l st-p ns bseq bset 0 0 -1 0))
               (old-t (at st-t sl)) (old-r (at st-r sl)) (old-d (at st-d sl))
-              (is-ev (fx>= old-t 0))
-              (is-wb (and is-ev (fx> old-d 0)))
-              (nclk (fx+ clk 1))
-              ((et1 !i64-vec) (if is-wb (put et ne old-t) et))
-              ((er1 !i64-vec) (if is-wb (put er ne old-r) er))
-              ((es1 !i32-vec) (if is-wb (put es ne sl) es))
-              (ne1 (if is-wb (fx+ ne 1) ne))
-              (ev1 (if is-ev (fx+ ev-tot 1) ev-tot))
-              ((st-t1 !i64-vec) (put st-t sl tid))
-              ((st-r1 !i64-vec) (put st-r sl rid))
-              ((st-d1 !i64-vec) (put st-d sl (if mark-dirty 1 0)))
-              ((st-l1 !i64-vec) (put st-l sl nclk))
-              ((st-p1 !i64-vec) (put st-p sl bseq))
-              ((us1 !i32-vec) (put uslot u sl))
-              ((mt1 !i64-vec) (put mt nm tid))
-              ((mr1 !i64-vec) (put mr-v nm rid))
-              ((ms1 !i32-vec) (put ms nm sl))
+              (is-ev (fx>= old-t 0)) (is-wb (and is-ev (fx> old-d 0))) (nclk (fx+ clk 1))
+              (ne1 (if is-wb (fx+ ne 1) ne)) (ev1 (if is-ev (fx+ ev-tot 1) ev-tot))
               (del-pos (if is-ev (idx-find-key idx-t idx-r imask old-t old-r (fxand (hash-key old-t old-r) imask) imask) -1)))
-         (if (fx>= del-pos 0)
-           (resolve-misses-loop! ut ur (fx+ u 1) nu ns imask bseq mark-dirty
-                                 1 del-pos (fxand (fx+ del-pos 1) imask) imask tid rid sl
-                                 st-t1 st-r1 st-d1 st-l1 st-p1 idx-t idx-r idx-s
-                                 us1 mt1 mr1 ms1 (fx+ nm 1) et1 er1 es1 ne1 ev1 nclk max-p hits)
-           (let ((ip (idx-find-empty idx-t imask (fxand (hash-key tid rid) imask) imask)))
-             (resolve-misses-loop! ut ur (fx+ u 1) nu ns imask bseq mark-dirty 0 0 0 0 0 0 0
-                                   st-t1 st-r1 st-d1 st-l1 st-p1
-                                   (put idx-t ip tid) (put idx-r ip rid) (put idx-s ip sl)
-                                   us1 mt1 mr1 ms1 (fx+ nm 1) et1 er1 es1 ne1 ev1 nclk max-p hits)))))))
+         (resolve-misses-loop! ut ur (fx+ u 1) nu ns imask bseq mark-dirty
+                               (if (fx>= del-pos 0) 1 2) (if (fx>= del-pos 0) del-pos 0)
+                               (if (fx>= del-pos 0) (fxand (fx+ del-pos 1) imask) (fxand (hash-key tid rid) imask))
+                               imask tid rid sl
+                               (put st-t sl tid) (put st-r sl rid) (put st-d sl (if mark-dirty 1 0))
+                               (put st-l sl nclk) (put st-p sl bseq) idx-t idx-r idx-s (put uslot u sl)
+                               (put mt nm tid) (put mr-v nm rid) (put ms nm sl) (fx+ nm 1)
+                               (if is-wb (put et ne old-t) et) (if is-wb (put er ne old-r) er)
+                               (if is-wb (put es ne sl) es) ne1 ev1 nclk max-p hits)))))
 
   ;; Phase C: remaps every original lookup index `i in [0, nnz)` to its dense HBM slot index.
   (def- remap-slots-loop! ((k2u i64-vec) (uslot i32-vec) (out !i32-vec) (i i64) (nnz i64)) -> i32-vec
@@ -496,15 +486,17 @@
                 (imask (fx- icap 1))
                 (bseq (fx+ (embcachestate-batch-seq st) 1))
                 (cap (_cu/next-pow2 (if (fx> (fxshl nnz 1) 8) (fxshl nnz 1) 8) 8))
-                (mask (fx- cap 1))
-                (dd (dedup-loop! table-ids row-ids nt 0 nnz mask
+                (mask (fx- cap 1)) (t0 (at table-ids 0)) (r0 (at row-ids 0))
+                (_c0 (if (or (fx< t0 0) (fx>= t0 nt) (fx< r0 0)) (error (cat "emb-cache-resolve-batch: invalid key (" (str t0) ", " (str r0) ")")) t))
+                (dd (dedup-loop! table-ids row-ids nt 0 nnz mask t0 r0 (fxand (hash-key t0 r0) mask)
                                  (i64-vec-make cap -1) (i64-vec-make cap -1) (i64-vec-make cap -1)
                                  (i64-vec-make nnz 0) (i64-vec-make nnz 0) (i64-vec-make nnz 0) 0))
                 (nu (car dd))
                 (ut (at dd 1)) (ur (at dd 2)) (k2u (at dd 3)))
            (if (fx> nu cs)
              (error "emb-cache-resolve-batch: unique batch keys exceed cache_slots")
-             (let* ((pb (resolve-hits-loop! ut ur 0 nu ns imask bseq mark-dirty
+             (let* ((ut0 (at ut 0)) (ur0 (at ur 0))
+                    (pb (resolve-hits-loop! ut ur 0 nu ns imask bseq mark-dirty ut0 ur0 (fxand (hash-key ut0 ur0) imask) 0
                                             (embcachestate-slot-tids st) (embcachestate-slot-rids st)
                                             (clone-i64v (embcachestate-slot-dirty st))
                                             (clone-i64v (embcachestate-slot-lru st))
@@ -602,22 +594,23 @@
            (cs (embcachestate-cache-slots st)))
       (dirty-i32-loop! (embcachestate-slot-dirty st) (i32-vec-make cs 0) 0 cs)))
 
-  ;; Linear-probes open-addressed `ht` for `sl`, returning the matching or first empty bucket index.
-  (def- find-slot-pos ((ht &i64-vec) (mask i64) (sl i64) (pos i64)) -> i64
-    (let ((cur (at ht pos)))
-      (if (or (fx< cur 0) (fx= cur sl)) pos (find-slot-pos ht mask sl (fxand (fx+ pos 1) mask)))))
-
-  ;; Iterates `slots[0..m)` verifying `0 <= slot < cache-slots` and strict uniqueness in O(M) and O(1) Wasm32 stack.
-  (def- uniq-slot-loop! ((slots i32-vec) (i i64) (m i64) (cs i64) (mask i64)
+  ;; @opt-hot
+  ;; Iterates `slots[0..m)` verifying `0 <= slot < cache-slots` and strict uniqueness with inline probe (pos=-1 loads i).
+  (def- uniq-slot-loop! ((slots i32-vec) (i i64) (m i64) (cs i64) (mask i64) (sl i64) (pos i64)
                          (ht !i64-vec)) -> bool
-    (if (fx>= i m) t
-      (let ((sl (at slots i)))
-        (if (or (fx< sl 0) (fx>= sl cs))
-          (error (cat "emb-cache-validate-unique-slots!: slot out of range " (str sl)))
-          (let ((pos (find-slot-pos ht mask sl (fxand (hash-key 0 sl) mask))))
-            (if (fx= (at ht pos) sl)
-              (error (cat "emb-cache-validate-unique-slots!: duplicate update_slot " (str sl)))
-              (uniq-slot-loop! slots (fx+ i 1) m cs mask (put ht pos sl))))))))
+    (cond
+      ((fx< pos 0)
+       (if (fx>= i m) t
+         (let ((nsl (at slots i)))
+           (if (or (fx< nsl 0) (fx>= nsl cs))
+             (error (cat "emb-cache-validate-unique-slots!: slot out of range " (str nsl)))
+             (uniq-slot-loop! slots i m cs mask nsl (fxand (hash-key 0 nsl) mask) ht)))))
+      (t
+       (let ((cur (at ht pos)))
+         (cond
+           ((fx< cur 0) (uniq-slot-loop! slots (fx+ i 1) m cs mask 0 -1 (put ht pos sl)))
+           ((fx= cur sl) (error (cat "emb-cache-validate-unique-slots!: duplicate update_slot " (str sl))))
+           (t (uniq-slot-loop! slots i m cs mask sl (fxand (fx+ pos 1) mask) ht)))))))
 
   ;; Fails closed if `slots` contains any out-of-range or duplicate `slot_id` (required by Adagrad).
   (def emb-cache-validate-unique-slots! ((slots i32-vec) (cache-slots i64)) -> bool
@@ -627,10 +620,12 @@
          (error "emb-cache-validate-unique-slots!: invalid cache-slots"))
         ((fx> m cache-slots)
          (error "emb-cache-validate-unique-slots!: slots length exceeds cache-slots (duplicate or OOB)"))
+        ((fx= m 0) t)
         (t
          (let ((cap (_cu/next-pow2 (if (fx> (fxshl m 1) 8) (fxshl m 1) 8) 8)))
-           (uniq-slot-loop! slots 0 m cache-slots (fx- cap 1) (i64-vec-make cap -1)))))))
+           (uniq-slot-loop! slots 0 m cache-slots (fx- cap 1) 0 -1 (i64-vec-make cap -1)))))))
 
+  ;; @opt-hot
   ;; Accumulates `grads[src-base..src-base+d)` into `out[dst-base..dst-base+d)`.
   (def- add-grad-row! ((grads f32-vec) (src-base i64) (out !f32-vec) (dst-base i64)
                        (c i64) (d i64)) -> !f32-vec
@@ -640,24 +635,32 @@
                        (put out (fx+ dst-base c) (f64+ cur (at grads (fx+ src-base c))))
                        dst-base (fx+ c 1) d))))
 
-  ;; Iterates `(slots, grads)` aggregating duplicate `slot_id` gradients in O(M * D) and O(1) Wasm32 stack.
+  ;; @opt-hot
+  ;; Iterates `(slots, grads)` aggregating duplicate `slot_id` gradients with inline probe (pos=-1 loads i).
   (def- dedup-grad-loop! ((slots i32-vec) (grads f32-vec) (i i64) (m i64) (cs i64) (d i64)
-                          (mask i64) (ht-s !i64-vec) (ht-u !i64-vec)
+                          (mask i64) (sl i64) (pos i64) (ht-s !i64-vec) (ht-u !i64-vec)
                           (uslots !i32-vec) (ugrads !f32-vec) (nu i64)) -> (list any)
-    (if (fx>= i m)
-      (list uslots ugrads nu)
-      (let ((sl (at slots i)))
-        (if (or (fx< sl 0) (fx>= sl cs))
-          (error (cat "emb-cache-dedup-grads: slot out of range " (str sl)))
-          (let ((pos (find-slot-pos ht-s mask sl (fxand (hash-key 0 sl) mask))))
-            (if (fx< (at ht-s pos) 0)
-              (let (((ug1 !f32-vec) (add-grad-row! grads (fx* i d) ugrads (fx* nu d) 0 d)))
-                (dedup-grad-loop! slots grads (fx+ i 1) m cs d mask
-                                  (put ht-s pos sl) (put ht-u pos nu)
-                                  (put uslots nu sl) ug1 (fx+ nu 1)))
-              (let* ((uidx (at ht-u pos))
-                     ((ug1 !f32-vec) (add-grad-row! grads (fx* i d) ugrads (fx* uidx d) 0 d)))
-                (dedup-grad-loop! slots grads (fx+ i 1) m cs d mask ht-s ht-u uslots ug1 nu))))))))
+    (cond
+      ((fx< pos 0)
+       (if (fx>= i m) (list uslots ugrads nu)
+         (let ((nsl (at slots i)))
+           (if (or (fx< nsl 0) (fx>= nsl cs))
+             (error (cat "emb-cache-dedup-grads: slot out of range " (str nsl)))
+             (dedup-grad-loop! slots grads i m cs d mask nsl (fxand (hash-key 0 nsl) mask)
+                               ht-s ht-u uslots ugrads nu)))))
+      (t
+       (let ((cur (at ht-s pos)))
+         (cond
+           ((fx< cur 0)
+            (dedup-grad-loop! slots grads (fx+ i 1) m cs d mask 0 -1
+                              (put ht-s pos sl) (put ht-u pos nu) (put uslots nu sl)
+                              (add-grad-row! grads (fx* i d) ugrads (fx* nu d) 0 d) (fx+ nu 1)))
+           ((fx= cur sl)
+            (let ((uidx (at ht-u pos)))
+              (dedup-grad-loop! slots grads (fx+ i 1) m cs d mask 0 -1 ht-s ht-u uslots
+                                (add-grad-row! grads (fx* i d) ugrads (fx* uidx d) 0 d) nu)))
+           (t (dedup-grad-loop! slots grads i m cs d mask sl (fxand (fx+ pos 1) mask)
+                                ht-s ht-u uslots ugrads nu)))))))
 
   ;; Slices the first `m` elements of an f32-vec into a fresh compact f32-vec.
   (def- slice-f32v-loop! ((src f32-vec) (dst !f32-vec) (i i64) (m i64)) -> f32-vec
@@ -677,7 +680,7 @@
         ((fx= m 0) (cons (i32-vec-make 0 0) (f32-vec-make 0 0.0)))
         (t
          (let* ((cap (_cu/next-pow2 (if (fx> (fxshl m 1) 8) (fxshl m 1) 8) 8))
-                (res (dedup-grad-loop! slots grads 0 m cache-slots dim (fx- cap 1)
+                (res (dedup-grad-loop! slots grads 0 m cache-slots dim (fx- cap 1) 0 -1
                                        (i64-vec-make cap -1) (i64-vec-make cap -1)
                                        (i32-vec-make m 0) (f32-vec-make (fx* m dim) 0.0) 0))
                 (us (at res 0)) (ug (at res 1)) (nu (at res 2)))

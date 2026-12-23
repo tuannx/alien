@@ -370,14 +370,11 @@ private theorem lookup_of_allKeys {P : Nat → Prop} {t : SentTree} {pn : Nat} {
   induction t with
   | tip => simp [lookup] at hfind
   | node l q r _ _ _ ihl ihr =>
-    unfold lookup at hfind
-    split at hfind
+    unfold lookup at hfind; split at hfind
     · exact ihl hak.2.1 hfind
     · split at hfind
       · exact ihr hak.2.2 hfind
-      · rename_i h1 h2
-        have hqp : q = p := Option.some.inj hfind
-        subst hqp
+      . rename_i h1 h2; have hqp : q = p := Option.some.inj hfind; subst hqp
         exact ⟨hak.1, by omega⟩
 
 private theorem lookup_none_of_allKeys_lt {t : SentTree} {x k : Nat}
@@ -403,50 +400,33 @@ theorem tmax_spec {t : SentTree} (hb : BST t) (hm : MetaValid t) :
     (∀ pn p, lookup t pn = some p → (p.sentTime : Int) ≤ t.tmax) ∧
     (t ≠ .tip → ∃ p, lookup t p.pn = some p ∧ (p.sentTime : Int) = t.tmax) := by
   induction t with
-  | tip =>
-    refine ⟨by intro pn p h; simp [lookup] at h, by intro h; exact absurd rfl h⟩
+  | tip => simp [lookup]
   | node l q r h sz tm ihl ihr =>
     rcases hb with ⟨hkl, hkr, hbl, hbr⟩
     rcases hm with ⟨_, _, htm, hml, hmr⟩
     obtain ⟨hl_le, hl_ex⟩ := ihl hbl hml
     obtain ⟨hr_le, hr_ex⟩ := ihr hbr hmr
     constructor
-    · intro pn p hfind
-      unfold lookup at hfind
-      split at hfind
+    . intro pn p hfind; unfold lookup at hfind; split at hfind
       · have := hl_le pn p hfind; simp only [tmax_node, htm]; omega
       · split at hfind
         · have := hr_le pn p hfind; simp only [tmax_node, htm]; omega
-        · have hqp : q = p := Option.some.inj hfind
-          subst hqp
-          simp only [tmax_node, htm]; omega
-    · intro _
-      simp only [tmax_node, htm]
-      by_cases hq : max l.tmax r.tmax ≤ (q.sentTime : Int)
-      · refine ⟨q, ?_, by omega⟩
-        simp [lookup]
+        . have hqp : q = p := Option.some.inj hfind; subst hqp; simp only [tmax_node, htm]; omega
+    . intro _; simp only [tmax_node, htm]; by_cases hq : max l.tmax r.tmax <= (q.sentTime : Int)
+      . grind [lookup]
       · by_cases hlr : r.tmax ≤ l.tmax
         · cases l with
-          | tip =>
-            simp only [tmax_tip] at hlr hq
-            omega
+          | tip => simp_all [lookup] <;> omega
           | node ll lp lr lh lsz ltm =>
             obtain ⟨p, hlp, hptm⟩ := hl_ex (by intro hc; cases hc)
             obtain ⟨hlt, _⟩ := lookup_of_allKeys hkl hlp
-            refine ⟨p, ?_, by omega⟩
-            simp only [lookup, hlt, ↓reduceIte]
-            exact hlp
+            grind [lookup]
         · cases r with
-          | tip =>
-            simp only [tmax_tip] at hlr hq
-            omega
+          | tip => simp_all [lookup] <;> omega
           | node rl rp rr rh rsz rtm =>
             obtain ⟨p, hrp, hptm⟩ := hr_ex (by intro hc; cases hc)
             obtain ⟨hgt, _⟩ := lookup_of_allKeys hkr hrp
-            have hnotlt : ¬(p.pn < q.pn) := by omega
-            refine ⟨p, ?_, by omega⟩
-            simp only [lookup, hnotlt, hgt, ↓reduceIte]
-            exact hrp
+            grind [lookup]
 
 /-! ### Rotation & Rebalance Invariants (Metadata, Size, tmax, ExactBytes, Lookup, BST, Balance) -/
 
@@ -458,14 +438,11 @@ theorem rotR_meta {l r : SentTree} (p : SentPacket)
     (rotR l p r).tmax = max (p.sentTime : Int) (max l.tmax r.tmax) ∧
     exactBytes (rotR l p r) = p.sentBytes + exactBytes l + exactBytes r := by
   cases l with
-  | tip =>
-    exact ⟨mkNode_metaValid p hl hr, rfl, rfl, rfl⟩
+  | tip => trivial
   | node ll lp lr lh lsz ltm =>
     rcases hl with ⟨_, hlsz, hltm, hmll, hmlr⟩
     refine ⟨mkNode_metaValid lp hmll (mkNode_metaValid p hmlr hr), ?_, ?_, ?_⟩
-    · simp [rotR, hlsz]; omega
-    · simp [rotR, hltm]; omega
-    · simp [rotR, exactBytes]; omega
+    all_goals simp_all [exactBytes, rotR] <;> omega
 
 /-- Left rotation preserves `MetaValid`, `size`, `tmax`, and `exactBytes`. -/
 theorem rotL_meta {l r : SentTree} (p : SentPacket)
@@ -475,14 +452,11 @@ theorem rotL_meta {l r : SentTree} (p : SentPacket)
     (rotL l p r).tmax = max (p.sentTime : Int) (max l.tmax r.tmax) ∧
     exactBytes (rotL l p r) = p.sentBytes + exactBytes l + exactBytes r := by
   cases r with
-  | tip =>
-    exact ⟨mkNode_metaValid p hl hr, rfl, rfl, rfl⟩
+  | tip => trivial
   | node rl rp rr rh rsz rtm =>
     rcases hr with ⟨_, hrsz, hrtm, hmrl, hmrr⟩
     refine ⟨mkNode_metaValid rp (mkNode_metaValid p hl hmrl) hmrr, ?_, ?_, ?_⟩
-    · simp [rotL, hrsz]; omega
-    · simp [rotL, hrtm]; omega
-    · simp [rotL, exactBytes]; omega
+    all_goals simp_all [exactBytes, rotL] <;> omega
 
 private theorem rotR_exactBytes (l : SentTree) (p : SentPacket) (r : SentTree) :
     exactBytes (rotR l p r) = p.sentBytes + exactBytes l + exactBytes r := by
@@ -498,13 +472,11 @@ private theorem rotL_exactBytes (l : SentTree) (p : SentPacket) (r : SentTree) :
 
 private theorem rebalance_exactBytes (l : SentTree) (p : SentPacket) (r : SentTree) :
     exactBytes (rebalance l p r) = p.sentBytes + exactBytes l + exactBytes r := by
-  unfold rebalance
-  split
+  unfold rebalance; split
   · cases l with
     | tip => rfl
     | node ll lp lr _ _ _ =>
-      dsimp only
-      split
+      dsimp only; split
       · exact rotR_exactBytes _ p r
       · cases lr with
         | tip => rfl
@@ -513,8 +485,7 @@ private theorem rebalance_exactBytes (l : SentTree) (p : SentPacket) (r : SentTr
     · cases r with
       | tip => rfl
       | node rl rp rr _ _ _ =>
-        dsimp only
-        split
+        dsimp only; split
         · exact rotL_exactBytes l p _
         · cases rl with
           | tip => rfl
@@ -567,23 +538,11 @@ private theorem max_left_comm_int (a b c : Int) : max a (max b c) = max b (max a
 
 private theorem tmax_double_rotL (a b c d e f g : Int) :
     max d (max (max b (max a c)) (max f (max e g))) =
-      max f (max (max b (max a (max d (max c e)))) g) := by
-  have h1 : max b (max a (max d (max c e))) = max (max b (max a c)) (max d e) := by
-    rw [← max_assoc_int, max_left_comm_int d c e, ← max_assoc_int, max_comm_int d e,
-        max_assoc_int b a c, max_comm_int e d]
-  rw [h1]
-  have h2 : max (max b (max a c)) (max d e) = max d (max (max b (max a c)) e) := by
-    rw [max_left_comm_int]
-  rw [h2, max_left_comm_int (max b (max a c)) f (max e g), max_left_comm_int d f,
-      ← max_assoc_int (max b (max a c)) e g, ← max_assoc_int d]
+      max f (max (max b (max a (max d (max c e)))) g) := by grind
 
 private theorem tmax_double_rotR (a b c d e f g : Int) :
     max d (max (max b (max a c)) (max f (max e g))) =
-      max b (max a (max f (max (max d (max c e)) g))) := by
-  rw [tmax_double_rotL a b c d e f g]
-  have h1 : max (max b (max a (max d (max c e)))) g = max b (max a (max (max d (max c e)) g)) := by
-    rw [max_assoc_int, max_assoc_int]
-  rw [h1, max_left_comm_int f b, max_left_comm_int f a, max_left_comm_int f (max d (max c e))]
+      max b (max a (max f (max (max d (max c e)) g))) := by grind
 
 /-- `rebalance` preserves `MetaValid`, exact `size`, exact `tmax`, and `exactBytes`. -/
 theorem rebalance_meta {l r : SentTree} (p : SentPacket)
@@ -592,19 +551,16 @@ theorem rebalance_meta {l r : SentTree} (p : SentPacket)
     (rebalance l p r).size = 1 + l.size + r.size ∧
     (rebalance l p r).tmax = max (p.sentTime : Int) (max l.tmax r.tmax) ∧
     exactBytes (rebalance l p r) = p.sentBytes + exactBytes l + exactBytes r := by
-  unfold rebalance
-  split
+  unfold rebalance; split
   · cases l with
     | tip => exact ⟨mkNode_metaValid p hl hr, rfl, rfl, rfl⟩
     | node ll lp lr lh lsz ltm =>
-      dsimp only
-      split
+      dsimp only; split
       · exact rotR_meta p hl hr
       · rcases hl with ⟨hlh, hlsz, hltm, hmll, hmlr⟩
         cases lr with
         | tip => exact ⟨mkNode_metaValid p ⟨hlh, hlsz, hltm, hmll, hmlr⟩ hr, rfl, rfl, rfl⟩
         | node ml mp mr mh msz mtm =>
-          dsimp only
           rcases hmlr with ⟨_, hmsz, hmtm, hmml, hmmr⟩
           refine ⟨mkNode_metaValid mp (mkNode_metaValid lp hmll hmml) (mkNode_metaValid p hmmr hr), ?_, ?_, ?_⟩
           · simp [hlsz, hmsz]; omega
@@ -615,14 +571,12 @@ theorem rebalance_meta {l r : SentTree} (p : SentPacket)
     · cases r with
       | tip => exact ⟨mkNode_metaValid p hl hr, rfl, rfl, rfl⟩
       | node rl rp rr rh rsz rtm =>
-        dsimp only
-        split
+        dsimp only; split
         · exact rotL_meta p hl hr
         · rcases hr with ⟨hrh, hrsz, hrtm, hmrl, hmrr⟩
           cases rl with
           | tip => exact ⟨mkNode_metaValid p hl ⟨hrh, hrsz, hrtm, hmrl, hmrr⟩, rfl, rfl, rfl⟩
           | node ml mp mr mh msz mtm =>
-            dsimp only
             rcases hmrl with ⟨_, hmsz, hmtm, hmml, hmmr⟩
             refine ⟨mkNode_metaValid mp (mkNode_metaValid p hl hmml) (mkNode_metaValid rp hmmr hmrr), ?_, ?_, ?_⟩
             · simp [hrsz, hmsz]; omega
@@ -633,31 +587,26 @@ theorem rebalance_meta {l r : SentTree} (p : SentPacket)
 
 private theorem rebalance_allKeys {P : Nat → Prop} {l r : SentTree} {p : SentPacket}
     (hp : P p.pn) (hl : AllKeys P l) (hr : AllKeys P r) : AllKeys P (rebalance l p r) := by
-  unfold rebalance
-  split
+  unfold rebalance; split
   · cases l with
     | tip => exact mkNode_allKeys hp hl hr
     | node ll lp lr _ _ _ =>
-      dsimp only
-      split
+      dsimp only; split
       · exact rotR_allKeys hp hl hr
       · cases lr with
         | tip => exact mkNode_allKeys hp hl hr
         | node ml mp mr _ _ _ =>
-          dsimp only
           exact mkNode_allKeys hl.2.2.1 (mkNode_allKeys hl.1 hl.2.1 hl.2.2.2.1)
             (mkNode_allKeys hp hl.2.2.2.2 hr)
   · split
     · cases r with
       | tip => exact mkNode_allKeys hp hl hr
       | node rl rp rr _ _ _ =>
-        dsimp only
-        split
+        dsimp only; split
         · exact rotL_allKeys hp hl hr
         · cases rl with
           | tip => exact mkNode_allKeys hp hl hr
           | node ml mp mr _ _ _ =>
-            dsimp only
             exact mkNode_allKeys hr.2.1.1 (mkNode_allKeys hp hl hr.2.1.2.1)
               (mkNode_allKeys hr.1 hr.2.1.2.2 hr.2.2)
     · exact mkNode_allKeys hp hl hr
@@ -666,18 +615,15 @@ private theorem rebalance_allKeys {P : Nat → Prop} {l r : SentTree} {p : SentP
 theorem rebalance_bst {l r : SentTree} {p : SentPacket}
     (hkl : AllKeys (· < p.pn) l) (hkr : AllKeys (p.pn < ·) r)
     (hbl : BST l) (hbr : BST r) : BST (rebalance l p r) := by
-  unfold rebalance
-  split
+  unfold rebalance; split
   · cases l with
     | tip => exact mkNode_bst hkl hkr hbl hbr
     | node ll lp lr _ _ _ =>
-      dsimp only
-      split
+      dsimp only; split
       · exact rotR_bst hkl hkr hbl hbr
       · cases lr with
         | tip => exact mkNode_bst hkl hkr hbl hbr
         | node ml mp mr _ _ _ =>
-          dsimp only
           rcases hkl with ⟨hlp, _, hmp, _, hkmr⟩
           rcases hbl with ⟨hkll, ⟨hlmp, hkml, _⟩, hbll, hkml', hkmr', hbml, hbmr⟩
           exact mkNode_bst
@@ -689,13 +635,11 @@ theorem rebalance_bst {l r : SentTree} {p : SentPacket}
     · cases r with
       | tip => exact mkNode_bst hkl hkr hbl hbr
       | node rl rp rr _ _ _ =>
-        dsimp only
-        split
+        dsimp only; split
         · exact rotL_bst hkl hkr hbl hbr
         · cases rl with
           | tip => exact mkNode_bst hkl hkr hbl hbr
           | node ml mp mr _ _ _ =>
-            dsimp only
             rcases hkr with ⟨hrp, ⟨hmp, hkml, _⟩, _⟩
             rcases hbr with ⟨⟨hmrp, _, hkmr⟩, hkrr, ⟨hkml', hkmr', hbml, hbmr⟩, hbrr⟩
             exact mkNode_bst
@@ -712,18 +656,7 @@ private theorem lookup_rotR {l r : SentTree} {p : SentPacket} {k : Nat}
   | tip => rfl
   | node ll lp lr _ _ _ =>
     have hlp : lp.pn < p.pn := hkl.1
-    simp only [rotR, mkNode, lookup]
-    by_cases h1 : k < lp.pn
-    · have h2 : k < p.pn := Nat.lt_trans h1 hlp
-      simp [h1, h2]
-    · by_cases h2 : lp.pn < k
-      · by_cases h3 : k < p.pn
-        · simp [h1, h2, h3]
-        · by_cases h4 : p.pn < k
-          · simp [h1, h2, h3, h4]
-          · simp [h1, h2, h3, h4]
-      · have h3 : k < p.pn := by omega
-        simp [h1, h2, h3]
+    simp only [rotR, mkNode, lookup] <;> grind
 
 private theorem lookup_rotL {l r : SentTree} {p : SentPacket} {k : Nat}
     (hkr : AllKeys (p.pn < ·) r) :
@@ -732,88 +665,34 @@ private theorem lookup_rotL {l r : SentTree} {p : SentPacket} {k : Nat}
   | tip => rfl
   | node rl rp rr _ _ _ =>
     have hrp : p.pn < rp.pn := hkr.1
-    simp only [rotL, mkNode, lookup]
-    by_cases h1 : k < p.pn
-    · have h2 : k < rp.pn := Nat.lt_trans h1 hrp
-      simp [h1, h2]
-    · by_cases h2 : p.pn < k
-      · by_cases h3 : k < rp.pn
-        · simp [h1, h2, h3]
-        · by_cases h4 : rp.pn < k
-          · simp [h1, h2, h3, h4]
-          · simp [h1, h2, h3, h4]
-      · have h3 : k < rp.pn := by omega
-        simp [h1, h2, h3]
+    simp only [rotL, mkNode, lookup] <;> grind
 
 private theorem lookup_rebalance {l r : SentTree} {p : SentPacket} {k : Nat}
     (hkl : AllKeys (· < p.pn) l) (hkr : AllKeys (p.pn < ·) r)
     (hbl : BST l) (hbr : BST r) :
     lookup (rebalance l p r) k = lookup (mkNode l p r) k := by
-  unfold rebalance
-  split
+  unfold rebalance; split
   · cases l with
     | tip => rfl
     | node ll lp lr _ _ _ =>
-      dsimp only
-      split
+      dsimp only; split
       · exact lookup_rotR hkl
       · cases lr with
         | tip => rfl
         | node ml mp mr _ _ _ =>
-          have hlp : lp.pn < p.pn := hkl.1
-          have hmp : mp.pn < p.pn := hkl.2.2.1
-          have hlmp : lp.pn < mp.pn := hbl.2.1.1
-          simp only [mkNode, lookup]
-          by_cases h1 : k < lp.pn
-          · have h2 : k < mp.pn := by omega
-            have h3 : k < p.pn := by omega
-            simp only [h1, h2, h3, ↓reduceIte]
-          · by_cases h2 : lp.pn < k
-            · by_cases h3 : k < mp.pn
-              · have h4 : k < p.pn := by omega
-                simp only [h1, h2, h3, h4, ↓reduceIte]
-              · by_cases h4 : mp.pn < k
-                · by_cases h5 : k < p.pn
-                  · simp only [h1, h2, h3, h4, h5, ↓reduceIte]
-                  · by_cases h6 : p.pn < k
-                    · simp only [h3, h4, h5, h6, ↓reduceIte]
-                    · simp only [h3, h4, h5, h6, ↓reduceIte]
-                · have h5 : k < p.pn := by omega
-                  simp only [h1, h2, h3, h4, h5, ↓reduceIte]
-            · have h3 : k < mp.pn := by omega
-              have h4 : k < p.pn := by omega
-              simp only [h1, h2, h3, h4, ↓reduceIte]
+          have hmp : mp.pn < p.pn := hkl.2.2.1; have hlmp : lp.pn < mp.pn := hbl.2.1.1
+          simp only [mkNode, lookup] <;> grind
   · split
     · cases r with
       | tip => rfl
       | node rl rp rr _ _ _ =>
-        dsimp only
-        split
+        dsimp only; split
         · exact lookup_rotL hkr
         · cases rl with
           | tip => rfl
           | node ml mp mr _ _ _ =>
-            have hrp : p.pn < rp.pn := hkr.1
-            have hmp : p.pn < mp.pn := hkr.2.1.1
-            have hmrp : mp.pn < rp.pn := hbr.1.1
-            simp only [mkNode, lookup]
-            by_cases h1 : k < p.pn
-            · have h2 : k < mp.pn := by omega
-              simp only [h1, h2, ↓reduceIte]
-            · by_cases h2 : p.pn < k
-              · by_cases h3 : k < mp.pn
-                · have h4 : k < rp.pn := by omega
-                  simp only [h1, h2, h3, h4, ↓reduceIte]
-                · by_cases h4 : mp.pn < k
-                  · by_cases h5 : k < rp.pn
-                    · simp only [h1, h2, h3, h4, h5, ↓reduceIte]
-                    · by_cases h6 : rp.pn < k
-                      · simp only [h1, h2, h3, h4, h5, h6, ↓reduceIte]
-                      · simp only [h1, h2, h3, h4, h5, h6, ↓reduceIte]
-                  · have h5 : k < rp.pn := by omega
-                    simp only [h1, h2, h3, h4, h5, ↓reduceIte]
-              · have h3 : k < mp.pn := by omega
-                simp only [h1, h2, h3, ↓reduceIte]
+            have hmp : p.pn < mp.pn := hkr.2.1.1; have hmrp : mp.pn < rp.pn := hbr.1.1
+            simp only [mkNode, lookup] <;> grind
     · rfl
 
 /-- `rebalance` restores AVL balance whenever `l` and `r` are balanced with heights differing by at
@@ -827,8 +706,7 @@ theorem rebalance_balanced {l r : SentTree} (p : SentPacket)
       (rebalance l p r).height = 1 + max l.height r.height) ∧
     max l.height r.height ≤ (rebalance l p r).height ∧
     (rebalance l p r).height ≤ max l.height r.height + 1 := by
-  unfold rebalance
-  split
+  unfold rebalance; split
   · rename_i hgt
     cases l with
     | tip => simp at hgt
@@ -836,22 +714,18 @@ theorem rebalance_balanced {l r : SentTree} (p : SentPacket)
       dsimp only
       rcases hml with ⟨hlh, _, _, hmll, hmlr⟩
       rcases hbl with ⟨hll1, hlr1, hbll, hblr⟩
-      simp only [height_node] at hgt hdl hdr
-      split
-      · rename_i hge
-        dsimp only [rotR, mkNode, Balanced]
+      simp only [height_node] at hgt hdl hdr; split
+      . rename_i hge; dsimp only [rotR, mkNode, Balanced]
         refine ⟨⟨?_, ?_, hbll, ⟨?_, ?_, hblr, hbr⟩⟩, ?_, ?_, ?_⟩ <;> (try simp) <;> omega
       · rename_i hnge
         cases lr with
         | tip => simp at hnge
         | node ml mp mr mh msz mtm =>
-          dsimp only [mkNode, Balanced]
           rcases hmlr with ⟨hmh, _, _, _, _⟩
           rcases hblr with ⟨hml1, hmr1, hbml, hbmr⟩
           simp only [height_node] at hll1 hlr1 hlh hnge
           refine ⟨⟨?_, ?_, ⟨?_, ?_, hbll, hbml⟩, ⟨?_, ?_, hbmr, hbr⟩⟩, ?_, ?_, ?_⟩ <;> (try simp) <;> omega
-  · rename_i hngt
-    split
+  . rename_i hngt; split
     · rename_i hgt2
       cases r with
       | tip => simp at hgt2
@@ -859,22 +733,18 @@ theorem rebalance_balanced {l r : SentTree} (p : SentPacket)
         dsimp only
         rcases hmr with ⟨hrh, _, _, hmrl, hmrr⟩
         rcases hbr with ⟨hrl1, hrr1, hbrl, hbrr⟩
-        simp only [height_node] at hgt2 hdl hdr
-        split
-        · rename_i hge
-          dsimp only [rotL, mkNode, Balanced]
+        simp only [height_node] at hgt2 hdl hdr; split
+        . rename_i hge; dsimp only [rotL, mkNode, Balanced]
           refine ⟨⟨?_, ?_, ⟨?_, ?_, hbl, hbrl⟩, hbrr⟩, ?_, ?_, ?_⟩ <;> (try simp) <;> omega
         · rename_i hnge
           cases rl with
           | tip => simp at hnge
           | node ml mp mr mh msz mtm =>
-            dsimp only [mkNode, Balanced]
             rcases hmrl with ⟨hmh, _, _, _, _⟩
             rcases hbrl with ⟨hml1, hmr1, hbml, hbmr⟩
             simp only [height_node] at hrl1 hrr1 hrh hnge
             refine ⟨⟨?_, ?_, ⟨?_, ?_, hbl, hbml⟩, ⟨?_, ?_, hbmr, hbrr⟩⟩, ?_, ?_, ?_⟩ <;> (try simp) <;> omega
     · rename_i hngt2
-      dsimp only [mkNode, Balanced]
       refine ⟨⟨?_, ?_, hbl, hbr⟩, ?_, ?_, ?_⟩ <;> (try simp) <;> omega
 
 /-! ### Insert Invariants & Lookup Semantics -/
@@ -884,8 +754,7 @@ private theorem insert_allKeys {P : Nat → Prop} {t : SentTree} {p : SentPacket
   induction t with
   | tip => exact mkNode_allKeys hp trivial trivial
   | node l q r _ _ _ ihl ihr =>
-    unfold insert
-    split
+    unfold insert; split
     · exact rebalance_allKeys ht.1 (ihl ht.2.1) ht.2.2
     · split
       · exact rebalance_allKeys ht.1 ht.2.1 (ihr ht.2.2)
@@ -898,8 +767,7 @@ theorem insert_metaValid {t : SentTree} (p : SentPacket) (hm : MetaValid t) :
   | tip => exact mkNode_metaValid p trivial trivial
   | node l q r _ _ _ ihl ihr =>
     rcases hm with ⟨_, _, _, hml, hmr⟩
-    unfold insert
-    split
+    unfold insert; split
     · exact (rebalance_meta q (ihl hml) hmr).1
     · split
       · exact (rebalance_meta q hml (ihr hmr)).1
@@ -911,13 +779,10 @@ theorem insert_bst {t : SentTree} (p : SentPacket) (hb : BST t) : BST (insert t 
   | tip => exact mkNode_bst trivial trivial trivial trivial
   | node l q r _ _ _ ihl ihr =>
     rcases hb with ⟨hkl, hkr, hbl, hbr⟩
-    unfold insert
-    split
-    · rename_i hlt
-      exact rebalance_bst (insert_allKeys hlt hkl) hkr (ihl hbl) hbr
+    unfold insert; split
+    . rename_i hlt; exact rebalance_bst (insert_allKeys hlt hkl) hkr (ihl hbl) hbr
     · split
-      · rename_i _ hgt
-        exact rebalance_bst hkl (insert_allKeys hgt hkr) hbl (ihr hbr)
+      . rename_i _ hgt; exact rebalance_bst hkl (insert_allKeys hgt hkr) hbl (ihr hbr)
       · rename_i h1 h2
         have heq : p.pn = q.pn := by omega
         exact mkNode_bst (by simpa [heq] using hkl) (by simpa [heq] using hkr) hbl hbr
@@ -935,8 +800,7 @@ private theorem insert_balanced_height {t : SentTree} (p : SentPacket)
   | node l q r h sz tm ihl ihr =>
     rcases hm with ⟨hh, _, _, hml, hmr⟩
     rcases hb with ⟨hl1, hr1, hbl, hbr⟩
-    unfold insert
-    split
+    unfold insert; split
     · obtain ⟨hbl', hlo, hhi⟩ := ihl hml hbl
       have hml' := insert_metaValid p hml
       obtain ⟨hbal, heq, hlo', hhi'⟩ := rebalance_balanced q hml' hmr hbl' hbr (by omega) (by omega)
@@ -963,48 +827,18 @@ theorem insert_avl {t : SentTree} (p : SentPacket) (h : AVL t) : AVL (insert t p
 theorem lookup_insert {t : SentTree} (p : SentPacket) (k : Nat) (hb : BST t) :
     lookup (insert t p) k = if k = p.pn then some p else lookup t k := by
   induction t with
-  | tip =>
-    simp only [insert, mkNode, lookup]
-    by_cases h : k = p.pn
-    · subst h; simp
-    · by_cases hlt : k < p.pn
-      · simp [h, hlt]
-      · have hgt : p.pn < k := by omega
-        simp [h, hlt, hgt]
+  | tip => grind [insert, lookup, mkNode]
   | node l q r _ _ _ ihl ihr =>
     rcases hb with ⟨hkl, hkr, hbl, hbr⟩
-    unfold insert
-    split
-    · rename_i hlt
-      rw [lookup_rebalance (insert_allKeys hlt hkl) hkr (insert_bst p hbl) hbr]
-      simp only [mkNode, lookup]
-      by_cases hk : k < q.pn
-      · simp [hk, ihl hbl]
-      · have hne : k ≠ p.pn := by omega
-        simp [hk, hne]
-    · rename_i hnlt
-      split
-      · rename_i hgt
-        rw [lookup_rebalance hkl (insert_allKeys hgt hkr) hbl (insert_bst p hbr)]
-        simp only [mkNode, lookup]
-        by_cases hk1 : k < q.pn
-        · have hne : k ≠ p.pn := by omega
-          simp [hk1, hne]
-        · by_cases hk2 : q.pn < k
-          · simp [hk1, hk2, ihr hbr]
-          · have hne : k ≠ p.pn := by omega
-            simp [hk1, hk2, hne]
+    unfold insert; split
+    . rename_i hlt; rw [lookup_rebalance (insert_allKeys hlt hkl) hkr (insert_bst p hbl) hbr]
+      simp only [mkNode, lookup] <;> grind
+    . rename_i hnlt; split
+      . rename_i hgt; rw [lookup_rebalance hkl (insert_allKeys hgt hkr) hbl (insert_bst p hbr)]
+        simp only [mkNode, lookup] <;> grind
       · rename_i hngt
         have heq : p.pn = q.pn := by omega
-        simp only [mkNode, lookup, heq]
-        by_cases hk1 : k < q.pn
-        · have hne : k ≠ q.pn := by omega
-          simp [hk1, hne]
-        · by_cases hk2 : q.pn < k
-          · have hne : k ≠ q.pn := by omega
-            simp [hk1, hk2, hne]
-          · have hkq : k = q.pn := by omega
-            simp [hkq]
+        simp only [mkNode, lookup, heq] <;> grind
 
 /-- Inserting a fresh packet number adds exactly `p.sentBytes` to `exactBytes`. -/
 theorem insert_exactBytes_fresh {t : SentTree} {p : SentPacket}
@@ -1013,23 +847,13 @@ theorem insert_exactBytes_fresh {t : SentTree} {p : SentPacket}
   induction t with
   | tip => simp [insert, exactBytes]
   | node l q r _ _ _ ihl ihr =>
-    unfold lookup at hfresh
-    unfold insert
-    split
-    · rename_i hlt
-      simp only [hlt, ↓reduceIte] at hfresh
-      rw [rebalance_exactBytes, ihl hfresh]
+    unfold lookup at hfresh; unfold insert; split
+    . rename_i hlt; simp only [hlt, reduceIte] at hfresh; rw [rebalance_exactBytes, ihl hfresh]
       simp only [exactBytes]; omega
-    · rename_i hnlt
-      simp only [hnlt, ↓reduceIte] at hfresh
-      split
-      · rename_i hgt
-        simp only [hgt, ↓reduceIte] at hfresh
-        rw [rebalance_exactBytes, ihr hfresh]
+    . rename_i hnlt; simp only [hnlt, reduceIte] at hfresh; split
+      . rename_i hgt; simp only [hgt, reduceIte] at hfresh; rw [rebalance_exactBytes, ihr hfresh]
         simp only [exactBytes]; omega
-      · rename_i hngt
-        simp only [hngt, ↓reduceIte] at hfresh
-        contradiction
+      . grind
 
 /-! ### DeleteMin & Delete Invariants & Exact Lookup Semantics -/
 
@@ -1067,12 +891,8 @@ private theorem deleteMin_exactBytes (l : SentTree) (p : SentPacket) (r : SentTr
   induction l generalizing p r with
   | tip => simp [deleteMin, exactBytes]; omega
   | node ll lp lr _ _ _ ihll _ =>
-    have ih := ihll lp lr
-    unfold deleteMin
-    dsimp only at ih ⊢
-    rw [rebalance_exactBytes]
-    simp only [exactBytes]
-    omega
+    unfold deleteMin; rw [rebalance_exactBytes]
+    simp only [exactBytes] <;> grind
 
 private theorem deleteMin_allKeys {P : Nat → Prop} {l r : SentTree} {p : SentPacket}
     (hp : P p.pn) (hl : AllKeys P l) (hr : AllKeys P r) :
@@ -1081,7 +901,6 @@ private theorem deleteMin_allKeys {P : Nat → Prop} {l r : SentTree} {p : SentP
   | tip => exact ⟨hp, hr⟩
   | node ll lp lr _ _ _ ihll _ =>
     have ih := ihll hl.1 hl.2.1 hl.2.2
-    unfold deleteMin
     exact ⟨ih.1, rebalance_allKeys hp ih.2 hr⟩
 
 private theorem deleteMin_bst {l r : SentTree} {p : SentPacket}
@@ -1096,7 +915,6 @@ private theorem deleteMin_bst {l r : SentTree} {p : SentPacket}
     have ih := ihll hkll' hklr' hbll hblr
     have hak : (deleteMin ll lp lr).1.pn < p.pn ∧ AllKeys (· < p.pn) (deleteMin ll lp lr).2 :=
       deleteMin_allKeys (P := fun k => k < p.pn) hlp hkll hklr
-    unfold deleteMin
     refine ⟨rebalance_bst hak.2 hkr ih.1 hbr, ?_⟩
     exact rebalance_allKeys hak.1 ih.2 (allKeys_imp (fun _ hk => Nat.lt_trans hak.1 hk) hkr)
 
@@ -1111,10 +929,8 @@ private theorem lookup_deleteMin_min {l r : SentTree} {p : SentPacket}
     rcases hbl with ⟨hkll', hklr', hbll, hblr⟩
     have hlt : (deleteMin ll lp lr).1.pn < p.pn :=
       (deleteMin_allKeys (P := fun k => k < p.pn) hlp hkll hklr).1
-    have ih := ihll hkll' hklr' hbll hblr
-    unfold deleteMin
-    simp only [mkNode, lookup, hlt, ↓reduceIte]
-    exact ih
+    have ih := ihll hkll' hklr' hbll hblr; unfold deleteMin
+    simp only [mkNode, lookup, hlt, reduceIte]; exact ih
 
 private theorem lookup_deleteMin_rem {l r : SentTree} {p : SentPacket} {k : Nat}
     (hkl : AllKeys (· < p.pn) l) (hkr : AllKeys (p.pn < ·) r)
@@ -1123,30 +939,21 @@ private theorem lookup_deleteMin_rem {l r : SentTree} {p : SentPacket} {k : Nat}
       if k = (deleteMin l p r).1.pn then none else lookup (mkNode l p r) k := by
   induction l generalizing p r with
   | tip =>
-    simp only [deleteMin, mkNode, lookup]
-    by_cases hk : k = p.pn
-    · subst hk
-      simp only [↓reduceIte]
-      exact lookup_none_of_allKeys_gt hkr (Nat.le_refl _)
+    simp only [deleteMin, mkNode, lookup]; by_cases hk : k = p.pn
+    . subst hk; simp only [reduceIte]; exact lookup_none_of_allKeys_gt hkr (Nat.le_refl _)
     · by_cases hlt : k < p.pn
       · simp only [hk, ↓reduceIte, hlt]
         exact lookup_none_of_allKeys_gt hkr (by omega)
-      · have hgt : p.pn < k := by omega
-        simp [hk, hlt, hgt]
+      . grind
   | node ll lp lr _ _ _ ihll _ =>
     rcases hkl with ⟨hlp, hkll, hklr⟩
     rcases hbl with ⟨hkll', hklr', hbll, hblr⟩
     have ih := ihll hkll' hklr' hbll hblr
     have hak : (deleteMin ll lp lr).1.pn < p.pn ∧ AllKeys (· < p.pn) (deleteMin ll lp lr).2 :=
       deleteMin_allKeys (P := fun k => k < p.pn) hlp hkll hklr
-    have hbst' := (deleteMin_bst hkll' hklr' hbll hblr).1
-    unfold deleteMin
-    dsimp only
-    rw [lookup_rebalance hak.2 hkr hbst' hbr]
-    simp only [mkNode, lookup]
-    by_cases hlt : k < p.pn
-    · simp only [hlt, ↓reduceIte]
-      exact ih
+    have hbst' := (deleteMin_bst hkll' hklr' hbll hblr).1; unfold deleteMin
+    rw [lookup_rebalance hak.2 hkr hbst' hbr]; simp only [mkNode, lookup]; by_cases hlt : k < p.pn
+    . simp only [hlt, reduceIte]; exact ih
     · have hne : k ≠ (deleteMin ll lp lr).1.pn := by omega
       simp [hlt, hne]
 
@@ -1155,8 +962,7 @@ private theorem delete_allKeys {P : Nat → Prop} {t : SentTree} (pn : Nat)
   induction t with
   | tip => trivial
   | node l q r _ _ _ ihl ihr =>
-    unfold delete
-    split
+    unfold delete; split
     · exact rebalance_allKeys ht.1 (ihl ht.2.1) ht.2.2
     · split
       · exact rebalance_allKeys ht.1 ht.2.1 (ihr ht.2.2)
@@ -1172,8 +978,7 @@ theorem delete_bst {t : SentTree} (pn : Nat) (hb : BST t) : BST (delete t pn) :=
   | tip => trivial
   | node l q r _ _ _ ihl ihr =>
     rcases hb with ⟨hkl, hkr, hbl, hbr⟩
-    unfold delete
-    split
+    unfold delete; split
     · exact rebalance_bst (delete_allKeys pn hkl) hkr (ihl hbl) hbr
     · split
       · exact rebalance_bst hkl (delete_allKeys pn hkr) hbl (ihr hbr)
@@ -1198,8 +1003,7 @@ private theorem delete_meta_balanced_height {t : SentTree} (pn : Nat)
   | node l q r h sz tm ihl ihr =>
     rcases hm with ⟨hh, _, _, hml, hmr⟩
     rcases hb with ⟨hl1, hr1, hbl, hbr⟩
-    unfold delete
-    split
+    unfold delete; split
     · obtain ⟨hml', hbl', hlo, hhi⟩ := ihl hml hbl
       have hrm1 := (rebalance_meta q hml' hmr).1
       obtain ⟨hbal, heq, hlo', hhi'⟩ := rebalance_balanced q hml' hmr hbl' hbr (by omega) (by omega)
@@ -1220,27 +1024,19 @@ private theorem delete_meta_balanced_height {t : SentTree} (pn : Nat)
           simp only [height_tip, height_node] at hl1 hr1 hh ⊢
           exact ⟨hml, hbl, by omega, by omega⟩
         | node rl rp rr rh rsz rtm =>
-          dsimp only
           rcases hmr with ⟨hrh, _, _, hmrl, hmrr⟩
           rcases hbr with ⟨hrl1, hrr1, hbrl, hbrr⟩
           have hdm := deleteMin_spec rp hmrl hmrr hbrl hbrr hrl1 hrr1
           rcases hdm_eq : deleteMin rl rp rr with ⟨m, r'⟩
-          rw [hdm_eq] at hdm
-          dsimp only at hdm ⊢
           rcases hdm with ⟨hmr', hbr', hlo, hhi, _⟩
           have hrm1 := (rebalance_meta m hml hmr').1
           simp only [height_node] at hl1 hr1 hrh hh ⊢
           obtain ⟨hbal, heq, hlo', hhi'⟩ :=
-            rebalance_balanced m hml hmr' hbl hbr' (by omega) (by omega)
-          by_cases hdiff : l.height ≤ r'.height + 1
-          · have := heq hdiff (by omega)
-            exact ⟨hrm1, hbal, by omega, by omega⟩
-          · exact ⟨hrm1, hbal, by omega, by omega⟩
+            rebalance_balanced m hml hmr' hbl hbr' (by omega) (by omega) <;> grind
 
 /-- `delete` preserves `MetaValid` (assuming `Balanced`). -/
 theorem delete_metaValid {t : SentTree} (pn : Nat) (hm : MetaValid t) (hb : Balanced t) :
-    MetaValid (delete t pn) :=
-  (delete_meta_balanced_height pn hm hb).1
+    MetaValid (delete t pn) := by grind [delete_meta_balanced_height]
 
 /-- `delete` preserves the full `AVL` invariant (BST + exact metadata + AVL balance). -/
 theorem delete_avl {t : SentTree} (pn : Nat) (h : AVL t) : AVL (delete t pn) :=
@@ -1257,44 +1053,25 @@ theorem lookup_delete {t : SentTree} (pn k : Nat) (hb : BST t) :
     by_cases h : k = pn <;> simp [delete, lookup, h]
   | node l q r _ _ _ ihl ihr =>
     rcases hb with ⟨hkl, hkr, hbl, hbr⟩
-    unfold delete
-    split
-    · rename_i hlt
-      rw [lookup_rebalance (delete_allKeys pn hkl) hkr (delete_bst pn hbl) hbr]
-      simp only [mkNode, lookup]
-      by_cases hk : k < q.pn
-      · simp [hk, ihl hbl]
-      · have hne : k ≠ pn := by omega
-        simp [hk, hne]
-    · rename_i hnlt
-      split
-      · rename_i hgt
-        rw [lookup_rebalance hkl (delete_allKeys pn hkr) hbl (delete_bst pn hbr)]
-        simp only [mkNode, lookup]
-        by_cases hk1 : k < q.pn
-        · have hne : k ≠ pn := by omega
-          simp [hk1, hne]
-        · by_cases hk2 : q.pn < k
-          · simp [hk1, hk2, ihr hbr]
-          · have hne : k ≠ pn := by omega
-            simp [hk1, hk2, hne]
+    unfold delete; split
+    . rename_i hlt; rw [lookup_rebalance (delete_allKeys pn hkl) hkr (delete_bst pn hbl) hbr]
+      simp only [mkNode, lookup] <;> grind
+    . rename_i hnlt; split
+      . rename_i hgt; rw [lookup_rebalance hkl (delete_allKeys pn hkr) hbl (delete_bst pn hbr)]
+        simp only [mkNode, lookup] <;> grind
       · rename_i hngt
         have hqp : pn = q.pn := by omega
         subst hqp
         cases r with
         | tip =>
-          simp only [lookup]
-          by_cases hk1 : k < q.pn
-          · have hne : k ≠ q.pn := by omega
-            simp [hk1, hne]
+          simp only [lookup]; by_cases hk1 : k < q.pn
+          . grind
           · by_cases hk2 : q.pn < k
             · have hne : k ≠ q.pn := by omega
               simp only [hk1, hk2, hne, ↓reduceIte]
               exact lookup_none_of_allKeys_lt hkl (by omega)
             · have heq : k = q.pn := by omega
-              subst heq
-              simp only [↓reduceIte]
-              exact lookup_none_of_allKeys_lt hkl (Nat.le_refl _)
+              subst heq; simp only [reduceIte]; exact lookup_none_of_allKeys_lt hkl (Nat.le_refl _)
         | node rl rp rr _ _ _ =>
           rcases hkr with ⟨hrp, hkrl, hkrr⟩
           rcases hbr with ⟨hkrl', hkrr', hbrl, hbrr⟩
@@ -1303,16 +1080,12 @@ theorem lookup_delete {t : SentTree} (pn k : Nat) (hb : BST t) :
             deleteMin_allKeys (P := fun x => q.pn < x) hrp hkrl hkrr
           have hkl_m : AllKeys (· < (deleteMin rl rp rr).1.pn) l :=
             allKeys_imp (fun _ hx => Nat.lt_trans hx hak.1) hkl
-          rw [lookup_rebalance hkl_m hdm.2 hbl hdm.1]
-          simp only [mkNode, lookup]
+          rw [lookup_rebalance hkl_m hdm.2 hbl hdm.1]; simp only [mkNode, lookup]
           by_cases hk1 : k < q.pn
-          · have hk_m : k < (deleteMin rl rp rr).1.pn := by omega
-            have hne : k ≠ q.pn := by omega
-            simp [hk1, hk_m, hne]
+          . grind
           · by_cases hk2 : q.pn < k
             · have hne : k ≠ q.pn := by omega
-              simp only [hk1, hk2, hne, ↓reduceIte]
-              by_cases hkm1 : k < (deleteMin rl rp rr).1.pn
+              simp only [hk1, hk2, hne, reduceIte]; by_cases hkm1 : k < (deleteMin rl rp rr).1.pn
               · simp only [hkm1, ↓reduceIte]
                 have hnone_l : lookup l k = none := lookup_none_of_allKeys_lt hkl (by omega)
                 have hnone_r : lookup (mkNode rl rp rr) k = none := by
@@ -1322,23 +1095,18 @@ theorem lookup_delete {t : SentTree} (pn k : Nat) (hb : BST t) :
                   have hnone_rem : lookup (deleteMin rl rp rr).2 k = none :=
                     lookup_none_of_allKeys_gt hdm.2 (by omega)
                   rw [← hrem, hnone_rem]
-                rw [hnone_l]
-                exact hnone_r.symm
+                rw [hnone_l]; exact hnone_r.symm
               · by_cases hkm2 : (deleteMin rl rp rr).1.pn < k
                 · simp only [hkm1, hkm2, ↓reduceIte]
                   have hrem := lookup_deleteMin_rem (k := k) hkrl' hkrr' hbrl hbrr
                   have hne_m : k ≠ (deleteMin rl rp rr).1.pn := by omega
-                  simp only [hne_m, ↓reduceIte] at hrem
-                  exact hrem
+                  simp only [hne_m, reduceIte] at hrem <;> trivial
                 · have hkeq : k = (deleteMin rl rp rr).1.pn := by omega
-                  subst hkeq
-                  simp only [hkm1, ↓reduceIte]
+                  subst hkeq; simp only [hkm1, reduceIte]
                   exact (lookup_deleteMin_min hkrl' hkrr' hbrl hbrr).symm
             · have hkeq : k = q.pn := by omega
-              subst hkeq
-              have hlt_m : q.pn < (deleteMin rl rp rr).1.pn := hak.1
-              simp only [hlt_m, ↓reduceIte]
-              exact lookup_none_of_allKeys_lt hkl (Nat.le_refl _)
+              subst hkeq; have hlt_m : q.pn < (deleteMin rl rp rr).1.pn := hak.1
+              simp only [hlt_m, reduceIte]; exact lookup_none_of_allKeys_lt hkl (Nat.le_refl _)
 
 /-- Deleting a present packet `pn` subtracts `p.sentBytes` exactly from `exactBytes`. -/
 theorem delete_exactBytes_present {t : SentTree} {pn : Nat} {p : SentPacket}
@@ -1347,31 +1115,18 @@ theorem delete_exactBytes_present {t : SentTree} {pn : Nat} {p : SentPacket}
   induction t with
   | tip => simp [lookup] at hfind
   | node l q r _ _ _ ihl ihr =>
-    unfold lookup at hfind
-    unfold delete
-    split
-    · rename_i hlt
-      simp only [hlt, ↓reduceIte] at hfind
-      rw [rebalance_exactBytes]
-      have ih := ihl hfind
-      simp only [exactBytes]; omega
-    · rename_i hnlt
-      simp only [hnlt, ↓reduceIte] at hfind
-      split
-      · rename_i hgt
-        simp only [hgt, ↓reduceIte] at hfind
-        rw [rebalance_exactBytes]
-        have ih := ihr hfind
-        simp only [exactBytes]; omega
-      · rename_i hngt
-        simp only [hngt, ↓reduceIte] at hfind
-        have hqp : q = p := Option.some.inj hfind
-        subst hqp
+    unfold lookup at hfind; unfold delete; split
+    . rename_i hlt; simp only [hlt, reduceIte] at hfind; rw [rebalance_exactBytes]
+      have ih := ihl hfind; simp only [exactBytes]; omega
+    . rename_i hnlt; simp only [hnlt, reduceIte] at hfind; split
+      . rename_i hgt; simp only [hgt, reduceIte] at hfind; rw [rebalance_exactBytes]
+        have ih := ihr hfind; simp only [exactBytes]; omega
+      . rename_i hngt; simp only [hngt, reduceIte] at hfind
+        have hqp : q = p := Option.some.inj hfind; subst hqp
         cases r with
         | tip => simp [exactBytes]; omega
         | node rl rp rr _ _ _ =>
-          rw [rebalance_exactBytes]
-          have hdm := deleteMin_exactBytes rl rp rr
+          rw [rebalance_exactBytes]; have hdm := deleteMin_exactBytes rl rp rr
           simp only [exactBytes] at hdm ⊢
           omega
 
@@ -1382,23 +1137,13 @@ theorem delete_exactBytes_absent {t : SentTree} {pn : Nat}
   induction t with
   | tip => rfl
   | node l q r _ _ _ ihl ihr =>
-    unfold lookup at habs
-    unfold delete
-    split
-    · rename_i hlt
-      simp only [hlt, ↓reduceIte] at habs
-      rw [rebalance_exactBytes, ihl habs]
-      simp only [exactBytes]
-    · rename_i hnlt
-      simp only [hnlt, ↓reduceIte] at habs
-      split
-      · rename_i hgt
-        simp only [hgt, ↓reduceIte] at habs
-        rw [rebalance_exactBytes, ihr habs]
-        simp only [exactBytes]
-      · rename_i hngt
-        simp only [hngt, ↓reduceIte] at habs
-        contradiction
+    unfold lookup at habs; unfold delete; split
+    . rename_i hlt; simp only [hlt, reduceIte] at habs
+      rw [rebalance_exactBytes, ihl habs] <;> rfl
+    . rename_i hnlt; simp only [hnlt, reduceIte] at habs; split
+      . rename_i hgt; simp only [hgt, reduceIte] at habs
+        rw [rebalance_exactBytes, ihr habs] <;> rfl
+      . grind
 
 /-! ### Exactness (Soundness, Completeness, NoDup) of `snAll`, `snRangeDesc`, `ackedPackets`, `lostPackets` -/
 
@@ -1422,9 +1167,7 @@ private theorem noDupPns_reverse {xs : List SentPacket} (h : NoDupPns xs) :
   | cons a rest ih =>
     simp only [List.reverse_cons]
     refine noDupPns_append (ih h.2) ⟨(by intro _ hc; cases hc), trivial⟩ ?_
-    intro x hx b hb
-    simp only [List.mem_singleton] at hb
-    subst hb
+    intro x hx b hb; simp only [List.mem_singleton] at hb; subst hb
     exact h.1 x (List.mem_reverse.mp hx)
 
 private theorem noDupPns_filter {xs : List SentPacket} (f : SentPacket → Bool)
@@ -1437,16 +1180,14 @@ private theorem noDupPns_filter {xs : List SentPacket} (f : SentPacket → Bool)
     | false => exact ih h.2
     | true =>
       refine ⟨?_, ih h.2⟩
-      intro q hq
-      exact h.1 q (List.mem_filter.mp hq).1
+      intro q hq; exact h.1 q (List.mem_filter.mp hq).1
 
 private theorem snAllAcc_append (t : SentTree) (acc : List SentPacket) :
     snAllAcc t acc = snAllAcc t [] ++ acc := by
   induction t generalizing acc with
   | tip => rfl
   | node l q r _ _ _ ihl ihr =>
-    simp only [snAllAcc]
-    rw [ihr (q :: snAllAcc l acc), ihr (q :: snAllAcc l []), ihl acc]
+    simp only [snAllAcc]; rw [ihr (q :: snAllAcc l acc), ihr (q :: snAllAcc l []), ihl acc]
     simp [List.append_assoc]
 
 /-- Exactness and duplicate-freeness of `snAll` (`sn-all`, `lib/acr_quic.aln:1371`). -/
@@ -1463,35 +1204,22 @@ theorem snAll_exact {t : SentTree} (hb : BST t) :
       show snAllAcc (.node l q r h sz tm) [] = snAllAcc r [] ++ (q :: snAllAcc l [])
       rw [snAllAcc, snAllAcc_append]
     constructor
-    · intro p
-      rw [heq]
-      simp only [List.mem_append, List.mem_cons, hr_mem, hl_mem, lookup]
+    . intro p; rw [heq]; simp only [List.mem_append, List.mem_cons, hr_mem, hl_mem, lookup]
       constructor
       · intro h
         rcases h with hr | rfl | hl
         · obtain ⟨hgt, _⟩ := lookup_of_allKeys hkr hr
-          have hnlt : ¬(p.pn < q.pn) := by omega
-          simp [hnlt, hgt, hr]
+          grind
         · simp
         · obtain ⟨hlt, _⟩ := lookup_of_allKeys hkl hl
           simp [hlt, hl]
-      · intro hfind
-        by_cases h1 : p.pn < q.pn
-        · simp only [h1, ↓reduceIte] at hfind
-          exact Or.inr (Or.inr hfind)
-        · by_cases h2 : q.pn < p.pn
-          · simp only [h1, h2, ↓reduceIte] at hfind
-            exact Or.inl hfind
-          · simp only [h1, h2, ↓reduceIte] at hfind
-            exact Or.inr (Or.inl (Option.some.inj hfind).symm)
+      . grind
     · rw [heq]
       refine noDupPns_append hr_nd ⟨?_, hl_nd⟩ ?_
-      · intro a ha
-        have hfind := (hl_mem a).mp ha
+      . intro a ha; have hfind := (hl_mem a).mp ha
         obtain ⟨hlt, _⟩ := lookup_of_allKeys hkl hfind
         omega
-      · intro a ha b hb
-        have hfa := (hr_mem a).mp ha
+      . intro a ha b hb; have hfa := (hr_mem a).mp ha
         obtain ⟨hgta, _⟩ := lookup_of_allKeys hkr hfa
         rcases List.mem_cons.mp hb with rfl | hbl'
         · omega
@@ -1510,8 +1238,7 @@ private theorem snRangeDescAcc_append (t : SentTree) (lo hi : Nat) (acc : List S
     · rw [ihl acc, ihr (q :: (snRangeDescAcc l lo hi [] ++ acc)), ihr (q :: snRangeDescAcc l lo hi [])]
       simp [List.append_assoc]
     · rw [ihl acc]; simp
-    · rw [ihl acc, ihr (snRangeDescAcc l lo hi [] ++ acc), ihr (snRangeDescAcc l lo hi [])]
-      simp [List.append_assoc]
+    . grind
     · rw [ihl acc]
     · rw [ihr (q :: acc), ihr [q]]; simp [List.append_assoc]
     · rfl
@@ -1525,8 +1252,7 @@ theorem snRangeDesc_exact {t : SentTree} (lo hi : Nat) (hb : BST t) :
     (∀ p, p ∈ snRangeDesc t lo hi ↔ lookup t p.pn = some p ∧ lo ≤ p.pn ∧ p.pn ≤ hi) ∧
     NoDupPns (snRangeDesc t lo hi) := by
   induction t with
-  | tip =>
-    exact ⟨by intro p; simp [snRangeDesc, snRangeDescAcc, lookup], trivial⟩
+  | tip => simp [NoDupPns, lookup, snRangeDesc, snRangeDescAcc]
   | node l q r h sz tm ihl ihr =>
     rcases hb with ⟨hkl, hkr, hbl, hbr⟩
     obtain ⟨hl_mem, hl_nd⟩ := ihl hbl
@@ -1542,10 +1268,7 @@ theorem snRangeDesc_exact {t : SentTree} (lo hi : Nat) (hb : BST t) :
       all_goals (try rw [snRangeDescAcc_append r lo hi])
       all_goals simp [snRangeDesc, List.append_assoc]
     constructor
-    · intro p
-      rw [hdecomp]
-      simp only [List.mem_append]
-      constructor
+    . intro p; rw [hdecomp]; simp only [List.mem_append]; constructor
       · intro h
         rcases h with (hr | hmid) | hl
         · split at hr
@@ -1555,9 +1278,7 @@ theorem snRangeDesc_exact {t : SentTree} (lo hi : Nat) (hb : BST t) :
             exact ⟨by simp [lookup, hnlt, hgt, hfr], hlo, hhi⟩
           · cases hr
         · split at hmid
-          · rename_i hq
-            simp only [List.mem_singleton] at hmid
-            subst hmid
+          . rename_i hq; simp only [List.mem_singleton] at hmid; subst hmid
             exact ⟨by simp [lookup], hq.1, hq.2⟩
           · cases hmid
         · split at hl
@@ -1566,19 +1287,7 @@ theorem snRangeDesc_exact {t : SentTree} (lo hi : Nat) (hb : BST t) :
             exact ⟨by simp [lookup, hlt, hfl], hlo, hhi⟩
           · cases hl
       · rintro ⟨hfind, hlo, hhi⟩
-        unfold lookup at hfind
-        by_cases hlt : p.pn < q.pn
-        · simp only [hlt, ↓reduceIte] at hfind
-          have hqgt : q.pn > lo := by omega
-          exact Or.inr (by simp [hqgt, (hl_mem p).mpr ⟨hfind, hlo, hhi⟩])
-        · by_cases hgt : q.pn < p.pn
-          · simp only [hlt, hgt, ↓reduceIte] at hfind
-            have hqlt : q.pn < hi := by omega
-            exact Or.inl (Or.inl (by simp [hqlt, (hr_mem p).mpr ⟨hfind, hlo, hhi⟩]))
-          · simp only [hlt, hgt, ↓reduceIte] at hfind
-            have hqp : q = p := Option.some.inj hfind
-            subst hqp
-            exact Or.inl (Or.inr (by simp [hlo, hhi]))
+        unfold lookup at hfind <;> grind
     · rw [hdecomp]
       have hnd_r : NoDupPns (if q.pn < hi then snRangeDesc r lo hi else []) := by
         split; exact hr_nd; trivial
@@ -1587,18 +1296,15 @@ theorem snRangeDesc_exact {t : SentTree} (lo hi : Nat) (hb : BST t) :
       have hnd_l : NoDupPns (if q.pn > lo then snRangeDesc l lo hi else []) := by
         split; exact hl_nd; trivial
       refine noDupPns_append (noDupPns_append hnd_r hnd_m ?_) hnd_l ?_
-      · intro a ha b hb
-        split at ha
+      . intro a ha b hb; split at ha
         · split at hb
-          · simp only [List.mem_singleton] at hb
-            subst hb
+          . simp only [List.mem_singleton] at hb; subst hb
             obtain ⟨hfa, _, _⟩ := (hr_mem a).mp ha
             obtain ⟨hgt, _⟩ := lookup_of_allKeys hkr hfa
             omega
           · cases hb
         · cases ha
-      · intro a ha b hb
-        split at hb
+      . intro a ha b hb; split at hb
         · obtain ⟨hfb, _, _⟩ := (hl_mem b).mp hb
           obtain ⟨hltb, _⟩ := lookup_of_allKeys hkl hfb
           rcases List.mem_append.mp ha with har | ham
@@ -1607,11 +1313,7 @@ theorem snRangeDesc_exact {t : SentTree} (lo hi : Nat) (hb : BST t) :
               obtain ⟨hgta, _⟩ := lookup_of_allKeys hkr hfa
               omega
             · cases har
-          · split at ham
-            · simp only [List.mem_singleton] at ham
-              subst ham
-              omega
-            · cases ham
+          . grind
         · cases hb
 
 private theorem inRanges_append (r1 r2 : List (Nat × Nat)) (pn : Nat) :
@@ -1619,7 +1321,6 @@ private theorem inRanges_append (r1 r2 : List (Nat × Nat)) (pn : Nat) :
   induction r1 with
   | nil => simp [inRanges]
   | cons r rest ih =>
-    rcases r with ⟨hi, lo⟩
     simp [inRanges, ih, Bool.or_assoc]
 
 private theorem inRanges_reverse (rs : List (Nat × Nat)) (pn : Nat) :
@@ -1627,38 +1328,22 @@ private theorem inRanges_reverse (rs : List (Nat × Nat)) (pn : Nat) :
   induction rs with
   | nil => rfl
   | cons r rest ih =>
-    rcases r with ⟨hi, lo⟩
     simp [inRanges_append, inRanges, ih, Bool.or_comm]
 
 private theorem rangesDescLoop_upper {rs : List (Nat × Nat)} {prev : Nat × Nat}
     (h : rangesDescLoop rs prev = true) :
     prev.2 ≤ prev.1 ∧ ∀ r ∈ rs, r.2 ≤ r.1 ∧ r.1 < prev.2 := by
   induction rs generalizing prev with
-  | nil =>
-    simp only [rangesDescLoop, decide_eq_true_eq] at h
-    exact ⟨h, by intro _ hc; cases hc⟩
+  | nil => grind [rangesDescLoop]
   | cons r rest ih =>
-    unfold rangesDescLoop at h
-    split at h
-    · contradiction
-    · split at h
-      · contradiction
-      · rename_i h1 h2
-        obtain ⟨hr_le, hrest⟩ := ih h
-        refine ⟨by omega, ?_⟩
-        intro x hx
-        rcases List.mem_cons.mp hx with rfl | hmem
-        · exact ⟨hr_le, by omega⟩
-        · obtain ⟨hxle, hxlt⟩ := hrest x hmem
-          exact ⟨hxle, by omega⟩
+    unfold rangesDescLoop at h <;> grind
 
 private theorem rangesDescLoop_tail {rs : List (Nat × Nat)} {prev : Nat × Nat}
     (h : rangesDescLoop rs prev = true) : rangesDescending rs = true := by
   cases rs with
   | nil => rfl
   | cons r rest =>
-    unfold rangesDescLoop at h
-    split at h
+    unfold rangesDescLoop at h; split at h
     · contradiction
     · split at h
       · contradiction
@@ -1701,22 +1386,11 @@ private theorem ackedRangesLoop_exact {t : SentTree} {rs : List (Nat × Nat)}
           exact ihx (snRangeDescAcc t xlo xhi acc)
       rw [h1 rest.reverse [(hi, lo)] []]
       simp only [ackedRangesLoop]
-      rw [snRangeDescAcc_append]
-      rfl
+      rw [snRangeDescAcc_append] <;> rfl
     constructor
-    · intro p
-      rw [hstep]
-      simp only [List.mem_append, hr_mem, ih_mem, inRanges, Bool.or_eq_true, decide_eq_true_eq]
-      constructor
-      · rintro (⟨hf, hlo, hhi⟩ | ⟨hf, hin⟩)
-        · exact ⟨hf, Or.inl ⟨hlo, hhi⟩⟩
-        · exact ⟨hf, Or.inr hin⟩
-      · rintro ⟨hf, ⟨hlo, hhi⟩ | hin⟩
-        · exact Or.inl ⟨hf, hlo, hhi⟩
-        · exact Or.inr ⟨hf, hin⟩
-    · rw [hstep]
-      refine noDupPns_append hr_nd ih_nd ?_
-      intro a ha b hb'
+    . intro p; rw [hstep]
+      simp only [List.mem_append, hr_mem, ih_mem, inRanges, Bool.or_eq_true, decide_eq_true_eq] <;> grind
+    . rw [hstep]; refine noDupPns_append hr_nd ih_nd ?_; intro a ha b hb'
       obtain ⟨_, hlo, _⟩ := (hr_mem a).mp ha
       obtain ⟨_, hin⟩ := (ih_mem b).mp hb'
       have hlt : b.pn < lo := by
@@ -1728,8 +1402,7 @@ private theorem ackedRangesLoop_exact {t : SentTree} {rs : List (Nat × Nat)}
           rcases x with ⟨xhi, xlo⟩
           simp only [inRanges, Bool.or_eq_true, decide_eq_true_eq] at hin
           rcases hin with ⟨_, hxhi⟩ | hrest
-          · have := hlt_all (xhi, xlo) List.mem_cons_self
-            omega
+          . have := hlt_all (xhi, xlo) List.mem_cons_self; omega
           · exact ihx hrest (fun y hy => hlt_all y (List.mem_cons_of_mem _ hy))
       omega
 
@@ -1738,15 +1411,7 @@ private theorem ackedScan_spec (ps : List SentPacket) (rs : List (Nat × Nat)) (
   induction ps generalizing acc with
   | nil => simp [ackedScan]
   | cons p rest ih =>
-    simp only [ackedScan, List.filter]
-    cases h : inRanges rs p.pn with
-    | false =>
-      simp only [Bool.false_eq_true, ↓reduceIte]
-      exact ih acc
-    | true =>
-      simp only [↓reduceIte, List.reverse_cons]
-      rw [ih (p :: acc)]
-      simp [List.append_assoc]
+    simp only [ackedScan, List.filter] <;> grind
 
 /-- Exactness (soundness, completeness, duplicate-freeness) of `ackedPackets` across BOTH the
     `rangesDescending` fast path and the `ackedScan` fallback (`lib/acr_quic.aln:1471`). -/
@@ -1756,15 +1421,12 @@ theorem ackedPackets_exact {t : SentTree} (rs : List (Nat × Nat)) (hb : BST t) 
   unfold ackedPackets
   cases hdesc : rangesDescending rs with
   | true =>
-    simp only [↓reduceIte]
     exact ackedRangesLoop_exact hb hdesc
   | false =>
-    simp only [Bool.false_eq_true, ↓reduceIte]
     rw [ackedScan_spec, List.append_nil]
     obtain ⟨hall_mem, hall_nd⟩ := snAll_exact hb
     constructor
-    · intro p
-      simp only [List.mem_reverse, List.mem_filter, hall_mem]
+    . simp_all
     · exact noDupPns_reverse (noDupPns_filter _ (noDupPns_reverse hall_nd))
 
 /-- Exactness (soundness, completeness, duplicate-freeness) of `lostPackets`
@@ -1774,21 +1436,13 @@ theorem lostPackets_exact {t : SentTree} (la cutoff : Nat) (hb : BST t) :
     (∀ p, p ∈ lostPackets t la cutoff ↔
       lookup t p.pn = some p ∧ p.pn < la ∧ (p.pn + 3 ≤ la ∨ p.sentTime ≤ cutoff)) ∧
     NoDupPns (lostPackets t la cutoff) := by
-  unfold lostPackets
-  split
-  · rename_i hzero
-    subst hzero
+  unfold lostPackets; split
+  . rename_i hzero; subst hzero
     exact ⟨by intro p; simp, trivial⟩
   · rename_i hnz
     obtain ⟨hr_mem, hr_nd⟩ := snRangeDesc_exact 0 (la - 1) hb
     constructor
-    · intro p
-      simp only [List.mem_filter, decide_eq_true_eq, hr_mem]
-      constructor
-      · rintro ⟨⟨hf, _, hhi⟩, hcond⟩
-        exact ⟨hf, by omega, hcond⟩
-      · rintro ⟨hf, hlt, hcond⟩
-        exact ⟨⟨hf, Nat.zero_le _, by omega⟩, hcond⟩
+    . grind
     · exact noDupPns_filter _ hr_nd
 
 /-- Deleting a list of packets preserves `AVL` and yields exact post-deletion lookup. -/
@@ -1797,43 +1451,25 @@ theorem deletePackets_avl_lookup {t : SentTree} (ps : List SentPacket) (h : AVL 
     (∀ k, lookup (deletePackets t ps) k =
       if (∃ p ∈ ps, p.pn = k) then none else lookup t k) := by
   induction ps generalizing t with
-  | nil =>
-    exact ⟨h, by intro k; simp [deletePackets]⟩
+  | nil => grind [deletePackets]
   | cons p rest ih =>
     have h' := delete_avl p.pn h
     obtain ⟨havl', hlk'⟩ := ih h'
     refine ⟨havl', ?_⟩
-    intro k
-    rw [deletePackets, hlk' k, lookup_delete p.pn k h.1]
+    intro k; rw [deletePackets, hlk' k, lookup_delete p.pn k h.1]
     by_cases h1 : ∃ q ∈ rest, q.pn = k
-    · have h2 : ∃ q ∈ p :: rest, q.pn = k := by
-        rcases h1 with ⟨q, hq, heq⟩; exact ⟨q, List.mem_cons_of_mem p hq, heq⟩
-      simp only [h1, h2, ↓reduceIte]
+    . simp_all
     · by_cases h2 : k = p.pn
-      · subst h2
-        have h3 : ∃ q ∈ p :: rest, q.pn = p.pn := ⟨p, List.mem_cons_self, rfl⟩
-        simp only [h1, h3, ↓reduceIte]
+      . simp_all
       · have h3 : ¬∃ q ∈ p :: rest, q.pn = k := by
-          rintro ⟨q, hq, heq⟩
-          rcases List.mem_cons.mp hq with rfl | hq'
-          · exact h2 heq.symm
-          · exact h1 ⟨q, hq', heq⟩
+          grind
         simp only [h1, h2, h3, ↓reduceIte]
 
 private theorem lookup_pn_eq {t : SentTree} {k : Nat} {p : SentPacket}
     (h : lookup t k = some p) : p.pn = k := by
   induction t with
   | tip => simp [lookup] at h
-  | node l q r _ _ _ ihl ihr =>
-    unfold lookup at h
-    split at h
-    · exact ihl h
-    · split at h
-      · exact ihr h
-      · rename_i h1 h2
-        have hqp : q = p := Option.some.inj h
-        subst hqp
-        omega
+  | node l q r _ _ _ ihl ihr => grind [lookup]
 
 /-- Selective ACK range pruning removes EXACTLY the packets covered by `rs` and leaves every
     other in-flight packet intact (zero accidental acknowledgement of unacked packets). -/
@@ -1842,8 +1478,7 @@ theorem ackPackets_lookup_iff {t : SentTree} (rs : List (Nat × Nat)) (k : Nat) 
       if inRanges rs k = true then none else lookup t k := by
   have hdp := (deletePackets_avl_lookup (ackedPackets t rs) h).2 k
   obtain ⟨hmem, _⟩ := ackedPackets_exact rs h.1
-  rw [hdp]
-  by_cases hin : inRanges rs k = true
+  rw [hdp]; by_cases hin : inRanges rs k = true
   · simp only [hin, ↓reduceIte]
     cases hlk : lookup t k with
     | none => split <;> rfl
@@ -1852,13 +1487,7 @@ theorem ackPackets_lookup_iff {t : SentTree} (rs : List (Nat × Nat)) (k : Nat) 
       have hp_in : p ∈ ackedPackets t rs := (hmem p).mpr ⟨by simpa [hpk] using hlk, by simpa [hpk] using hin⟩
       have hex : ∃ q ∈ ackedPackets t rs, q.pn = k := ⟨p, hp_in, hpk⟩
       simp [hex]
-  · simp only [hin]
-    have hnex : ¬∃ q ∈ ackedPackets t rs, q.pn = k := by
-      rintro ⟨q, hq, hqk⟩
-      have hqin := ((hmem q).mp hq).2
-      rw [hqk] at hqin
-      exact hin hqin
-    simp [hnex]
+  . grind
 
 /-- RFC 9002 loss detection removes EXACTLY the in-flight packets with `pn < largestAcked`
     crossing packet threshold (`>= 3`) or time threshold (`<= cutoff`), and keeps every other
@@ -1872,8 +1501,7 @@ theorem detectLost_lookup_iff {t : SentTree} (la cutoff k : Nat) (h : AVL t) :
   obtain ⟨hmem, _⟩ := lostPackets_exact la cutoff h.1
   rw [hdp]
   cases hlk : lookup t k with
-  | none =>
-    split <;> rfl
+  | none => simp
   | some p =>
     have hpk : p.pn = k := lookup_pn_eq hlk
     by_cases hcond : p.pn < la ∧ (p.pn + 3 ≤ la ∨ p.sentTime ≤ cutoff)
@@ -1881,15 +1509,7 @@ theorem detectLost_lookup_iff {t : SentTree} (la cutoff k : Nat) (h : AVL t) :
       have hp_in : p ∈ lostPackets t la cutoff := (hmem p).mpr ⟨by simpa [hpk] using hlk, hcond.1, hcond.2⟩
       have hex : ∃ q ∈ lostPackets t la cutoff, q.pn = k := ⟨p, hp_in, hpk⟩
       simp [hex]
-    · simp only [hcond]
-      have hnex : ¬∃ q ∈ lostPackets t la cutoff, q.pn = k := by
-        rintro ⟨q, hq, hqk⟩
-        obtain ⟨hqfind, hqlt, hqcond⟩ := (hmem q).mp hq
-        rw [hqk, hlk] at hqfind
-        have hqp : p = q := Option.some.inj hqfind
-        subst hqp
-        exact hcond ⟨hqlt, hqcond⟩
-      simp [hnex]
+    . grind
 
 /-! ### Logarithmic Height Bound (Wave 61 O(log n) Anti-DoS Guarantee) -/
 
@@ -1905,21 +1525,12 @@ private theorem fib_mono {a b : Nat} (h : a ≤ b) : fib a ≤ fib b := by
   | @step m _ ih =>
     cases m with
     | zero => simp [fib] at ih ⊢; omega
-    | succ k =>
-      have : fib (k + 2) = fib (k + 1) + fib k := rfl
-      show fib a ≤ fib (k + 2)
-      omega
+    | succ k => grind [fib]
 
 private theorem fib_exp_lower (k : Nat) : 2 ^ k ≤ fib (2 * k + 2) := by
   induction k with
   | zero => simp [fib]
-  | succ k ih =>
-    have h1 : fib (2 * (k + 1) + 2) = fib (2 * k + 3) + fib (2 * k + 2) := by
-      show fib ((2 * k + 2) + 2) = fib ((2 * k + 2) + 1) + fib (2 * k + 2)
-      rfl
-    have h2 : fib (2 * k + 2) ≤ fib (2 * k + 3) := fib_mono (by omega)
-    have h3 : 2 ^ (k + 1) = 2 * 2 ^ k := by rw [Nat.pow_succ, Nat.mul_comm]
-    omega
+  | succ k ih => grind [fib]
 
 /-- Tight Fibonacci lower bound on AVL tree size: `fib (t.height + 2) <= t.size + 1`. -/
 theorem avl_fib_size_bound {t : SentTree} (hm : MetaValid t) (hb : Balanced t) :
@@ -1929,44 +1540,13 @@ theorem avl_fib_size_bound {t : SentTree} (hm : MetaValid t) (hb : Balanced t) :
   | node l p r h sz tm ihl ihr =>
     rcases hm with ⟨hh, hsz, _, hml, hmr⟩
     rcases hb with ⟨hl1, hr1, hbl, hbr⟩
-    have il := ihl hml hbl
-    have ir := ihr hmr hbr
-    simp only [height_node, size_node, hh, hsz]
-    by_cases hle : l.height ≤ r.height
-    · have hmax : max l.height r.height = r.height := Nat.max_eq_right hle
-      rw [hmax]
-      cases hr_eq : r.height with
-      | zero =>
-        simp [fib] at ir ⊢
-        omega
-      | succ k =>
-        have hfk : fib (1 + (k + 1) + 2) = fib (k + 1 + 2) + fib (k + 2) := by
-          have heq : 1 + (k + 1) + 2 = (k + 2) + 2 := by omega
-          rw [heq]
-          rfl
-        have hfl : fib (k + 2) ≤ fib (l.height + 2) := fib_mono (by omega)
-        rw [hr_eq] at ir
-        omega
-    · have hmax : max l.height r.height = l.height := Nat.max_eq_left (by omega)
-      rw [hmax]
-      cases hl_eq : l.height with
-      | zero =>
-        omega
-      | succ k =>
-        have hfk : fib (1 + (k + 1) + 2) = fib (k + 1 + 2) + fib (k + 2) := by
-          have heq : 1 + (k + 1) + 2 = (k + 2) + 2 := by omega
-          rw [heq]
-          rfl
-        have hfr : fib (k + 2) ≤ fib (r.height + 2) := fib_mono (by omega)
-        rw [hl_eq] at il
-        omega
+    simp only [height_node, size_node, hh, hsz] <;> grind [fib]
 
 /-- Exponential size / logarithmic height bound: `2 ^ (t.height / 2) <= t.size + 1`,
     formally proving O(log n) lookup, insert, delete, and selective ACK range cost. -/
 theorem avl_log_height_bound {t : SentTree} (h : AVL t) :
     2 ^ (t.height / 2) ≤ t.size + 1 := by
-  have hfib := avl_fib_size_bound h.2.1 h.2.2
-  have hexp := fib_exp_lower (t.height / 2)
+  have hfib := avl_fib_size_bound h.2.1 h.2.2; have hexp := fib_exp_lower (t.height / 2)
   have hmono : fib (2 * (t.height / 2) + 2) ≤ fib (t.height + 2) := fib_mono (by omega)
   omega
 
@@ -2176,17 +1756,11 @@ structure CongInv (cs : CongState) : Prop where
 
 private theorem cwndOnAck_ge {cwnd ssthresh rec : Nat} (p : SentPacket) (h : MIN_CWND ≤ cwnd) :
     MIN_CWND ≤ cwndOnAck cwnd ssthresh rec p := by
-  unfold cwndOnAck
-  split
-  · exact h
-  · split <;> omega
+  grind [cwndOnAck]
 
 private theorem cwndOnLoss_ge {cwnd rec st : Nat} (h : MIN_CWND ≤ cwnd) :
     MIN_CWND ≤ cwndOnLoss cwnd rec st := by
-  unfold cwndOnLoss
-  split
-  · exact h
-  · exact Nat.le_max_left MIN_CWND (cwnd / 2)
+  grind [MIN_CWND, cwndOnLoss]
 
 private theorem ackEachLoop_spec {t : SentTree} {inFlight : Int} {cwnd ssthresh rec extra nextPn : Nat}
     {ps : List SentPacket}
@@ -2245,69 +1819,52 @@ private theorem declareLostLoop_spec {t : SentTree} {inFlight : Int} {latest ext
       simp [hne, hmem q (List.mem_cons_of_mem p hq)]
     exact ih havl' hkeys' hnd.2 hmem' hbif'
 
+/-- Helper: exact in-flight bytes of the two spaces other than `i`. -/
+private def otherBytes (cs : CongState) : SpaceIdx -> Nat
+  | .initial => exactBytes cs.sp1.sent + exactBytes cs.sp2.sent
+  | .handshake => exactBytes cs.sp0.sent + exactBytes cs.sp2.sent
+  | .app => exactBytes cs.sp0.sent + exactBytes cs.sp1.sent
+
+/-- Helper: `CongInv` viewed through space `i`. -/
+private theorem congInv_get {cs : CongState} (hi : CongInv cs) (i : SpaceIdx) :
+    AVL (cs.getSpace i).sent /\ AllKeys (fun x => x < (cs.getSpace i).nextPn) (cs.getSpace i).sent /\
+    cs.bytesInFlight = ((exactBytes (cs.getSpace i).sent + otherBytes cs i : Nat) : Int) := by
+  have h := hi.bifExact; unfold totalExactBytes at h; cases i
+  . exact .intro hi.avl0 (.intro hi.keys0 (by simp [CongState.getSpace, otherBytes]; omega))
+  . exact .intro hi.avl1 (.intro hi.keys1 (by simp [CongState.getSpace, otherBytes]; omega))
+  . exact .intro hi.avl2 (.intro hi.keys2 (by simp [CongState.getSpace, otherBytes]; omega))
+
+/-- Helper: a step rewriting only space `i` to `sp` (plus counters) preserves `CongInv` given
+    space-local AVL/keys facts and exact byte accounting against the untouched spaces. -/
+private theorem congInv_of_space {cs cs' : CongState} (i : SpaceIdx) (sp : SpaceState) (hi : CongInv cs)
+    (hsp : forall j, cs'.getSpace j = (cs.setSpace i sp).getSpace j)
+    (havl : AVL sp.sent) (hk : AllKeys (fun x => x < sp.nextPn) sp.sent)
+    (hbif : cs'.bytesInFlight = ((exactBytes sp.sent + otherBytes cs i : Nat) : Int))
+    (hcw : MIN_CWND <= cs'.cwnd) : CongInv cs' := by
+  have h0 := hsp .initial; have h1 := hsp .handshake; have h2 := hsp .app
+  cases i <;> simp only [CongState.getSpace, CongState.setSpace, otherBytes] at h0 h1 h2 hbif
+  . exact CongInv.mk (by rw [h0]; exact havl) (by rw [h1]; exact hi.avl1) (by rw [h2]; exact hi.avl2)
+      (by rw [h0]; exact hk) (by rw [h1]; exact hi.keys1) (by rw [h2]; exact hi.keys2)
+      (by simp [totalExactBytes, h0, h1, h2, hbif]; omega) hcw
+  . exact CongInv.mk (by rw [h0]; exact hi.avl0) (by rw [h1]; exact havl) (by rw [h2]; exact hi.avl2)
+      (by rw [h0]; exact hi.keys0) (by rw [h1]; exact hk) (by rw [h2]; exact hi.keys2)
+      (by simp [totalExactBytes, h0, h1, h2, hbif]; omega) hcw
+  . exact CongInv.mk (by rw [h0]; exact hi.avl0) (by rw [h1]; exact hi.avl1) (by rw [h2]; exact havl)
+      (by rw [h0]; exact hi.keys0) (by rw [h1]; exact hi.keys1) (by rw [h2]; exact hk)
+      (by simp [totalExactBytes, h0, h1, h2, hbif]; omega) hcw
+
 private theorem probeSpaceStep_inv {cs : CongState} (i : SpaceIdx) (hi : CongInv cs) :
     CongInv (probeSpaceStep cs i) := by
-  cases i with
-  | initial =>
-    unfold probeSpaceStep CongState.getSpace CongState.setSpace
-    dsimp only
-    cases hsp : cs.sp0.sent with
-    | tip => exact hi
-    | node l p r h sz tm =>
-      dsimp only
-      have havl0 := hi.avl0; rw [hsp] at havl0
-      have hkeys0 := hi.keys0; rw [hsp] at hkeys0
-      rcases havl0 with ⟨⟨hkl, hkr, hbl, hbr⟩, ⟨_, _, _, hml, hmr⟩, ⟨hl1, hr1, hball, hbalr⟩⟩
-      have hdm_sp := deleteMin_spec p hml hmr hball hbalr hl1 hr1
-      have hdm_bst := (deleteMin_bst hkl hkr hbl hbr).1
-      have hdm_keys := (deleteMin_allKeys hkeys0.1 hkeys0.2.1 hkeys0.2.2).2
-      have hdm_bytes := deleteMin_exactBytes l p r
-      have hbif := hi.bifExact
-      unfold totalExactBytes at hbif
-      rw [hsp] at hbif
-      simp only [exactBytes] at hbif hdm_bytes
-      exact ⟨⟨hdm_bst, hdm_sp.1, hdm_sp.2.1⟩, hi.avl1, hi.avl2, hdm_keys, hi.keys1, hi.keys2,
-             by unfold totalExactBytes; dsimp only; omega, hi.cwndFloor⟩
-  | handshake =>
-    unfold probeSpaceStep CongState.getSpace CongState.setSpace
-    dsimp only
-    cases hsp : cs.sp1.sent with
-    | tip => exact hi
-    | node l p r h sz tm =>
-      dsimp only
-      have havl1 := hi.avl1; rw [hsp] at havl1
-      have hkeys1 := hi.keys1; rw [hsp] at hkeys1
-      rcases havl1 with ⟨⟨hkl, hkr, hbl, hbr⟩, ⟨_, _, _, hml, hmr⟩, ⟨hl1, hr1, hball, hbalr⟩⟩
-      have hdm_sp := deleteMin_spec p hml hmr hball hbalr hl1 hr1
-      have hdm_bst := (deleteMin_bst hkl hkr hbl hbr).1
-      have hdm_keys := (deleteMin_allKeys hkeys1.1 hkeys1.2.1 hkeys1.2.2).2
-      have hdm_bytes := deleteMin_exactBytes l p r
-      have hbif := hi.bifExact
-      unfold totalExactBytes at hbif
-      rw [hsp] at hbif
-      simp only [exactBytes] at hbif hdm_bytes
-      exact ⟨hi.avl0, ⟨hdm_bst, hdm_sp.1, hdm_sp.2.1⟩, hi.avl2, hi.keys0, hdm_keys, hi.keys2,
-             by unfold totalExactBytes; dsimp only; omega, hi.cwndFloor⟩
-  | app =>
-    unfold probeSpaceStep CongState.getSpace CongState.setSpace
-    dsimp only
-    cases hsp : cs.sp2.sent with
-    | tip => exact hi
-    | node l p r h sz tm =>
-      dsimp only
-      have havl2 := hi.avl2; rw [hsp] at havl2
-      have hkeys2 := hi.keys2; rw [hsp] at hkeys2
-      rcases havl2 with ⟨⟨hkl, hkr, hbl, hbr⟩, ⟨_, _, _, hml, hmr⟩, ⟨hl1, hr1, hball, hbalr⟩⟩
-      have hdm_sp := deleteMin_spec p hml hmr hball hbalr hl1 hr1
-      have hdm_bst := (deleteMin_bst hkl hkr hbl hbr).1
-      have hdm_keys := (deleteMin_allKeys hkeys2.1 hkeys2.2.1 hkeys2.2.2).2
-      have hdm_bytes := deleteMin_exactBytes l p r
-      have hbif := hi.bifExact
-      unfold totalExactBytes at hbif
-      rw [hsp] at hbif
-      simp only [exactBytes] at hbif hdm_bytes
-      exact ⟨hi.avl0, hi.avl1, ⟨hdm_bst, hdm_sp.1, hdm_sp.2.1⟩, hi.keys0, hi.keys1, hdm_keys,
-             by unfold totalExactBytes; dsimp only; omega, hi.cwndFloor⟩
+  have hg := congInv_get hi i; unfold probeSpaceStep; dsimp only; split
+  . exact hi
+  rename_i l p r h sz tm hsp; have havl := hg.1; have hkeys := hg.2.1; rw [hsp] at havl hkeys
+  have hdm := deleteMin_spec p havl.2.1.2.2.2.1 havl.2.1.2.2.2.2 havl.2.2.2.2.1 havl.2.2.2.2.2
+    havl.2.2.1 havl.2.2.2.1
+  have hdb := deleteMin_bst havl.1.1 havl.1.2.1 havl.1.2.2.1 havl.1.2.2.2
+  have hdk := deleteMin_allKeys hkeys.1 hkeys.2.1 hkeys.2.2; have hby := deleteMin_exactBytes l p r
+  have hb := hg.2.2; rw [hsp] at hb; simp only [exactBytes] at hb
+  refine congInv_of_space i _ hi (fun j => by cases j <;> rfl) (.intro hdb.1 (.intro hdm.1 hdm.2.1)) hdk.2
+    ?_ (by cases i <;> exact hi.cwndFloor) <;> grind
 
 /-- Inductive invariant preservation across all 3-space QUIC send, ACK, unsent-ACK rejection,
     loss detection, PTO probe, and space-discard steps. -/
@@ -2324,155 +1881,51 @@ theorem cong_reachable_inv {cs : CongState} (hr : CongReachable cs) : CongInv cs
             by unfold totalExactBytes; rw [h0, h1, h2]; simpa [exactBytes] using hbif,
             hcw⟩
   | step cs cs' _ hs ih =>
+    have hcw : forall i (sp : SpaceState), MIN_CWND <= (cs.setSpace i sp).cwnd := fun i _ => by
+      cases i <;> exact ih.cwndFloor
     cases hs with
     | sendPacket i sz tm hopen hgate hsz =>
-      unfold sendPacketStep
-      cases i with
-      | initial =>
-        dsimp only [CongState.getSpace, CongState.setSpace]
-        let p : SentPacket := { pn := cs.sp0.nextPn, sentBytes := sz, sentTime := tm, ackEliciting := true }
-        have hfresh : lookup cs.sp0.sent p.pn = none := lookup_none_of_allKeys_lt ih.keys0 (Nat.le_refl _)
-        have hadd := insert_exactBytes_fresh hfresh
-        have hkeys' : AllKeys (· < cs.sp0.nextPn + 1) (insert cs.sp0.sent p) :=
-          insert_allKeys (show p.pn < cs.sp0.nextPn + 1 by simp [p]) (allKeys_imp (fun _ hk => by omega) ih.keys0)
-        have hbif := ih.bifExact
-        unfold totalExactBytes at hbif
-        exact ⟨insert_avl p ih.avl0, ih.avl1, ih.avl2, hkeys', ih.keys1, ih.keys2,
-               by unfold totalExactBytes; dsimp only; dsimp only [p] at hadd; omega, ih.cwndFloor⟩
-      | handshake =>
-        dsimp only [CongState.getSpace, CongState.setSpace]
-        let p : SentPacket := { pn := cs.sp1.nextPn, sentBytes := sz, sentTime := tm, ackEliciting := true }
-        have hfresh : lookup cs.sp1.sent p.pn = none := lookup_none_of_allKeys_lt ih.keys1 (Nat.le_refl _)
-        have hadd := insert_exactBytes_fresh hfresh
-        have hkeys' : AllKeys (· < cs.sp1.nextPn + 1) (insert cs.sp1.sent p) :=
-          insert_allKeys (show p.pn < cs.sp1.nextPn + 1 by simp [p]) (allKeys_imp (fun _ hk => by omega) ih.keys1)
-        have hbif := ih.bifExact
-        unfold totalExactBytes at hbif
-        exact ⟨ih.avl0, insert_avl p ih.avl1, ih.avl2, ih.keys0, hkeys', ih.keys2,
-               by unfold totalExactBytes; dsimp only; dsimp only [p] at hadd; omega, ih.cwndFloor⟩
-      | app =>
-        dsimp only [CongState.getSpace, CongState.setSpace]
-        let p : SentPacket := { pn := cs.sp2.nextPn, sentBytes := sz, sentTime := tm, ackEliciting := true }
-        have hfresh : lookup cs.sp2.sent p.pn = none := lookup_none_of_allKeys_lt ih.keys2 (Nat.le_refl _)
-        have hadd := insert_exactBytes_fresh hfresh
-        have hkeys' : AllKeys (· < cs.sp2.nextPn + 1) (insert cs.sp2.sent p) :=
-          insert_allKeys (show p.pn < cs.sp2.nextPn + 1 by simp [p]) (allKeys_imp (fun _ hk => by omega) ih.keys2)
-        have hbif := ih.bifExact
-        unfold totalExactBytes at hbif
-        exact ⟨ih.avl0, ih.avl1, insert_avl p ih.avl2, ih.keys0, ih.keys1, hkeys',
-               by unfold totalExactBytes; dsimp only; dsimp only [p] at hadd; omega, ih.cwndFloor⟩
+      have hg := congInv_get ih i
+      have hadd := insert_exactBytes_fresh (p := SentPacket.mk (cs.getSpace i).nextPn sz tm true)
+        (lookup_none_of_allKeys_lt hg.2.1 (Nat.le_refl _))
+      refine congInv_of_space i { cs.getSpace i with
+        sent := insert (cs.getSpace i).sent (.mk (cs.getSpace i).nextPn sz tm true)
+        nextPn := (cs.getSpace i).nextPn + 1 } ih (fun j => by cases j <;> rfl) (insert_avl _ hg.1)
+        (insert_allKeys (by simp) (allKeys_imp (fun _ hk => Nat.lt_succ_of_lt hk) hg.2.1)) ?_ (hcw _ _)
+      simp only [sendPacketStep] at hadd |- <;> grind
     | ackUnsentPn i largest lo rest hopen hunsent =>
       exact ⟨ih.avl0, ih.avl1, ih.avl2, ih.keys0, ih.keys1, ih.keys2, ih.bifExact, ih.cwndFloor⟩
     | ackSpace i largest lo rest hopen hsent =>
-      unfold ackSpaceStep
-      cases i with
-      | initial =>
-        dsimp only [CongState.getSpace, CongState.setSpace]
-        obtain ⟨hmem, hnd⟩ := ackedPackets_exact ((largest, lo) :: rest) ih.avl0.1
-        have hbif0 : cs.bytesInFlight = ((exactBytes cs.sp0.sent + (exactBytes cs.sp1.sent + exactBytes cs.sp2.sent) : Nat) : Int) := by
-          have := ih.bifExact; unfold totalExactBytes at this; omega
-        have hspec := ackEachLoop_spec (ssthresh := cs.ssthresh) (rec := cs.recoveryTime)
-          ih.avl0 ih.keys0 hnd (fun p hp => ((hmem p).mp hp).1) hbif0 ih.cwndFloor
-        dsimp only at hspec ⊢
-        rcases hspec with ⟨havl', hkeys', hbif', hcw'⟩
-        exact ⟨havl', ih.avl1, ih.avl2, hkeys', ih.keys1, ih.keys2,
-               by unfold totalExactBytes; dsimp only; omega, hcw'⟩
-      | handshake =>
-        dsimp only [CongState.getSpace, CongState.setSpace]
-        obtain ⟨hmem, hnd⟩ := ackedPackets_exact ((largest, lo) :: rest) ih.avl1.1
-        have hbif1 : cs.bytesInFlight = ((exactBytes cs.sp1.sent + (exactBytes cs.sp0.sent + exactBytes cs.sp2.sent) : Nat) : Int) := by
-          have := ih.bifExact; unfold totalExactBytes at this; omega
-        have hspec := ackEachLoop_spec (ssthresh := cs.ssthresh) (rec := cs.recoveryTime)
-          ih.avl1 ih.keys1 hnd (fun p hp => ((hmem p).mp hp).1) hbif1 ih.cwndFloor
-        dsimp only at hspec ⊢
-        rcases hspec with ⟨havl', hkeys', hbif', hcw'⟩
-        exact ⟨ih.avl0, havl', ih.avl2, ih.keys0, hkeys', ih.keys2,
-               by unfold totalExactBytes; dsimp only; omega, hcw'⟩
-      | app =>
-        dsimp only [CongState.getSpace, CongState.setSpace]
-        obtain ⟨hmem, hnd⟩ := ackedPackets_exact ((largest, lo) :: rest) ih.avl2.1
-        have hbif2 : cs.bytesInFlight = ((exactBytes cs.sp2.sent + (exactBytes cs.sp0.sent + exactBytes cs.sp1.sent) : Nat) : Int) := by
-          have := ih.bifExact; unfold totalExactBytes at this; omega
-        have hspec := ackEachLoop_spec (ssthresh := cs.ssthresh) (rec := cs.recoveryTime)
-          ih.avl2 ih.keys2 hnd (fun p hp => ((hmem p).mp hp).1) hbif2 ih.cwndFloor
-        dsimp only at hspec ⊢
-        rcases hspec with ⟨havl', hkeys', hbif', hcw'⟩
-        exact ⟨ih.avl0, ih.avl1, havl', ih.keys0, ih.keys1, hkeys',
-               by unfold totalExactBytes; dsimp only; omega, hcw'⟩
+      have hg := congInv_get ih i; have hx := ackedPackets_exact ((largest, lo) :: rest) hg.1.1
+      have hspec := ackEachLoop_spec (ssthresh := cs.ssthresh) (rec := cs.recoveryTime) hg.1 hg.2.1 hx.2
+        (fun p hp => ((hx.1 p).mp hp).1) hg.2.2 ih.cwndFloor
+      unfold ackSpaceStep; dsimp only; revert hspec
+      cases ackEachLoop (cs.getSpace i).sent cs.bytesInFlight cs.cwnd cs.ssthresh cs.recoveryTime
+        (ackedPackets (cs.getSpace i).sent ((largest, lo) :: rest)) with
+      | mk t' r' =>
+        intro hspec
+        exact congInv_of_space i _ ih (fun j => by cases j <;> rfl) hspec.1 hspec.2.1 hspec.2.2.1 hspec.2.2.2
     | declareLoss i cutoff now hopen hla =>
-      unfold declareLossStep
-      cases i with
-      | initial =>
-        dsimp only [CongState.getSpace, CongState.setSpace]
-        obtain ⟨hmem, hnd⟩ := lostPackets_exact cs.sp0.largestAcked.toNat cutoff ih.avl0.1
-        have hbif0 : cs.bytesInFlight = ((exactBytes cs.sp0.sent + (exactBytes cs.sp1.sent + exactBytes cs.sp2.sent) : Nat) : Int) := by
-          have := ih.bifExact; unfold totalExactBytes at this; omega
-        have hspec := declareLostLoop_spec (latest := 0) ih.avl0 ih.keys0 hnd (fun p hp => ((hmem p).mp hp).1) hbif0
-        dsimp only at hspec ⊢
-        rcases hspec with ⟨havl', hkeys', hbif'⟩
-        have hcw' : MIN_CWND ≤ (if (lostPackets cs.sp0.sent cs.sp0.largestAcked.toNat cutoff).isEmpty
-            then cs.cwnd else cwndOnLoss cs.cwnd cs.recoveryTime
-              (declareLostLoop cs.sp0.sent cs.bytesInFlight 0 (lostPackets cs.sp0.sent cs.sp0.largestAcked.toNat cutoff)).2.2) := by
-          split
-          · exact ih.cwndFloor
-          · exact cwndOnLoss_ge ih.cwndFloor
-        exact ⟨havl', ih.avl1, ih.avl2, hkeys', ih.keys1, ih.keys2,
-               by unfold totalExactBytes; dsimp only; omega, hcw'⟩
-      | handshake =>
-        dsimp only [CongState.getSpace, CongState.setSpace]
-        obtain ⟨hmem, hnd⟩ := lostPackets_exact cs.sp1.largestAcked.toNat cutoff ih.avl1.1
-        have hbif1 : cs.bytesInFlight = ((exactBytes cs.sp1.sent + (exactBytes cs.sp0.sent + exactBytes cs.sp2.sent) : Nat) : Int) := by
-          have := ih.bifExact; unfold totalExactBytes at this; omega
-        have hspec := declareLostLoop_spec (latest := 0) ih.avl1 ih.keys1 hnd (fun p hp => ((hmem p).mp hp).1) hbif1
-        dsimp only at hspec ⊢
-        rcases hspec with ⟨havl', hkeys', hbif'⟩
-        have hcw' : MIN_CWND ≤ (if (lostPackets cs.sp1.sent cs.sp1.largestAcked.toNat cutoff).isEmpty
-            then cs.cwnd else cwndOnLoss cs.cwnd cs.recoveryTime
-              (declareLostLoop cs.sp1.sent cs.bytesInFlight 0 (lostPackets cs.sp1.sent cs.sp1.largestAcked.toNat cutoff)).2.2) := by
-          split
-          · exact ih.cwndFloor
-          · exact cwndOnLoss_ge ih.cwndFloor
-        exact ⟨ih.avl0, havl', ih.avl2, ih.keys0, hkeys', ih.keys2,
-               by unfold totalExactBytes; dsimp only; omega, hcw'⟩
-      | app =>
-        dsimp only [CongState.getSpace, CongState.setSpace]
-        obtain ⟨hmem, hnd⟩ := lostPackets_exact cs.sp2.largestAcked.toNat cutoff ih.avl2.1
-        have hbif2 : cs.bytesInFlight = ((exactBytes cs.sp2.sent + (exactBytes cs.sp0.sent + exactBytes cs.sp1.sent) : Nat) : Int) := by
-          have := ih.bifExact; unfold totalExactBytes at this; omega
-        have hspec := declareLostLoop_spec (latest := 0) ih.avl2 ih.keys2 hnd (fun p hp => ((hmem p).mp hp).1) hbif2
-        dsimp only at hspec ⊢
-        rcases hspec with ⟨havl', hkeys', hbif'⟩
-        have hcw' : MIN_CWND ≤ (if (lostPackets cs.sp2.sent cs.sp2.largestAcked.toNat cutoff).isEmpty
-            then cs.cwnd else cwndOnLoss cs.cwnd cs.recoveryTime
-              (declareLostLoop cs.sp2.sent cs.bytesInFlight 0 (lostPackets cs.sp2.sent cs.sp2.largestAcked.toNat cutoff)).2.2) := by
-          split
-          · exact ih.cwndFloor
-          · exact cwndOnLoss_ge ih.cwndFloor
-        exact ⟨ih.avl0, ih.avl1, havl', ih.keys0, ih.keys1, hkeys',
-               by unfold totalExactBytes; dsimp only; omega, hcw'⟩
+      have hg := congInv_get ih i
+      have hx := lostPackets_exact (cs.getSpace i).largestAcked.toNat cutoff hg.1.1
+      have hspec := declareLostLoop_spec (latest := 0) hg.1 hg.2.1 hx.2 (fun p hp => ((hx.1 p).mp hp).1) hg.2.2
+      unfold declareLossStep; dsimp only; revert hspec
+      cases declareLostLoop (cs.getSpace i).sent cs.bytesInFlight 0
+        (lostPackets (cs.getSpace i).sent (cs.getSpace i).largestAcked.toNat cutoff) with
+      | mk t' r' =>
+        intro hspec
+        refine congInv_of_space i _ ih (fun j => by cases j <;> rfl) hspec.1 hspec.2.1 hspec.2.2 ?_
+        split
+        . exact ih.cwndFloor
+        . exact cwndOnLoss_ge ih.cwndFloor
     | triggerPto hopen =>
-      unfold triggerPtoStep
-      have h1 := probeSpaceStep_inv .initial ih
-      have h2 := probeSpaceStep_inv .handshake h1
-      have h3 := probeSpaceStep_inv .app h2
+      have h3 := probeSpaceStep_inv .app (probeSpaceStep_inv .handshake (probeSpaceStep_inv .initial ih))
       exact ⟨h3.avl0, h3.avl1, h3.avl2, h3.keys0, h3.keys1, h3.keys2, h3.bifExact, h3.cwndFloor⟩
     | discardSpace i hopen =>
-      cases i with
-      | initial =>
-        unfold discardSpaceStep CongState.getSpace CongState.setSpace
-        have hbif := ih.bifExact; unfold totalExactBytes at hbif
-        exact ⟨⟨trivial, trivial, trivial⟩, ih.avl1, ih.avl2, trivial, ih.keys1, ih.keys2,
-               by unfold totalExactBytes; dsimp only; simp [exactBytes]; omega, ih.cwndFloor⟩
-      | handshake =>
-        unfold discardSpaceStep CongState.getSpace CongState.setSpace
-        have hbif := ih.bifExact; unfold totalExactBytes at hbif
-        exact ⟨ih.avl0, ⟨trivial, trivial, trivial⟩, ih.avl2, ih.keys0, trivial, ih.keys2,
-               by unfold totalExactBytes; dsimp only; simp [exactBytes]; omega, ih.cwndFloor⟩
-      | app =>
-        unfold discardSpaceStep CongState.getSpace CongState.setSpace
-        have hbif := ih.bifExact; unfold totalExactBytes at hbif
-        exact ⟨ih.avl0, ih.avl1, ⟨trivial, trivial, trivial⟩, ih.keys0, ih.keys1, trivial,
-               by unfold totalExactBytes; dsimp only; simp [exactBytes]; omega, ih.cwndFloor⟩
+      have hg := congInv_get ih i
+      refine congInv_of_space i { cs.getSpace i with sent := .tip } ih (fun j => by cases j <;> rfl)
+        (.intro trivial (.intro trivial trivial)) trivial ?_ (hcw _ _)
+      simp [discardSpaceStep, exactBytes] <;> grind
 
 /-- `cwnd >= MIN_CWND (2400)` holds in every reachable 3-space QUIC connection state. -/
 theorem cwnd_ge_min_cwnd {cs : CongState} (hr : CongReachable cs) :
@@ -2492,11 +1945,7 @@ theorem bif_exact_conservation {cs : CongState} (hr : CongReachable cs) :
 theorem send_nonprobe_cwnd_bound {cs : CongState} {sz : Nat}
     (hnoProbe : cs.probes = 0) (hgate : canSendReal cs) (hsz : sz ≤ MAX_PKT) :
     cs.bytesInFlight + (sz : Int) ≤ (cs.cwnd : Int) + 100 := by
-  unfold canSendReal MAX_DATAGRAM at hgate
-  unfold MAX_PKT at hsz
-  rcases hgate with hpr | hcw
-  · omega
-  · omega
+  simp_all [MAX_DATAGRAM, MAX_PKT, canSendReal] <;> omega
 
 /-- An ACK whose largest acknowledged packet number is `>= nextPn` fails the connection with
     QUIC error 10 (`PROTOCOL_ERROR` / "ACK of unsent packet") without mutating `bytesInFlight`
@@ -2749,140 +2198,12 @@ theorem fc_reachable_inv {s : FCState} (hr : FCReachable s) : FCInv s := by
   | init s h =>
     rcases h with ⟨hcw, hcrw, hiw, hsw, hsrw, hts, htg, hcl, _⟩
     refine ⟨hcw, hcrw, hiw, ?_, ?_, ?_, ?_, ?_⟩
-    · intro sid sw h; simp [hsw sid] at h
-    · intro sid rw h; simp [hsrw sid] at h
-    · omega
-    · intro sid sw h; simp [hsw sid] at h
-    · intro hc; rw [hcl] at hc; contradiction
+    all_goals grind
   | step s s' _ hs ih =>
-    cases hs with
-    | openStream sid hopen hnone =>
-      refine ⟨ih.connBounded, ih.connRecvBounded, ih.initBounded, ?_, ?_, ih.connConserved, ?_, ?_⟩
-      · intro k sw hk
-        by_cases hks : k = sid
-        · subst hks; simp [upd] at hk; subst hk; have := ih.initBounded; omega
-        · simp [upd, hks] at hk; exact ih.streamBounded k sw hk
-      · intro k rw hk
-        by_cases hks : k = sid
-        · subst hks; simp [upd] at hk; subst hk; decide
-        · simp [upd, hks] at hk; exact ih.streamRecvBounded k rw hk
-      · intro k sw hk
-        by_cases hks : k = sid
-        · subst hks; simp [upd] at hk ⊢; omega
-        · simp [upd, hks] at hk ⊢; exact ih.streamConserved k sw hk
-      · intro hc; rw [hopen] at hc; contradiction
-    | closeStream sid hopen =>
-      refine ⟨ih.connBounded, ih.connRecvBounded, ih.initBounded, ?_, ?_, ih.connConserved, ?_, ?_⟩
-      · intro k sw hk
-        by_cases hks : k = sid
-        · subst hks; simp [upd] at hk
-        · simp [upd, hks] at hk; exact ih.streamBounded k sw hk
-      · intro k rw hk
-        by_cases hks : k = sid
-        · subst hks; simp [upd] at hk
-        · simp [upd, hks] at hk; exact ih.streamRecvBounded k rw hk
-      · intro k sw hk
-        by_cases hks : k = sid
-        · subst hks; simp [upd] at hk
-        · simp [upd, hks] at hk; exact ih.streamConserved k sw hk
-      · intro hc; rw [hopen] at hc; contradiction
-    | sendData sid len sw fin hopen hstreamOpen hconn hstream =>
-      refine ⟨by dsimp only; have := ih.connBounded; omega, ih.connRecvBounded, ih.initBounded,
-              ?_, ih.streamRecvBounded, ?_, ?_, ?_⟩
-      · intro k sw' hk
-        by_cases hks : k = sid
-        · subst hks
-          cases fin with
-          | true => simp [upd] at hk
-          | false =>
-            simp [upd] at hk; subst hk
-            have hb := ih.streamBounded k sw hstreamOpen; omega
-        · simp [upd, hks] at hk; exact ih.streamBounded k sw' hk
-      · dsimp only; have hc := ih.connConserved; omega
-      · intro k sw' hk
-        by_cases hks : k = sid
-        · subst hks
-          cases fin with
-          | true => simp [upd] at hk
-          | false =>
-            simp [upd] at hk ⊢
-            have hc := ih.streamConserved k sw hstreamOpen; omega
-        · simp [upd, hks] at hk ⊢; exact ih.streamConserved k sw' hk
-      · intro hc; rw [hopen] at hc; contradiction
-    | connWindowUpdateOk inc hopen hpos hnoOvf =>
-      refine ⟨hnoOvf, ih.connRecvBounded, ih.initBounded, ih.streamBounded,
-              ih.streamRecvBounded, ?_, ih.streamConserved, ?_⟩
-      · dsimp only; have hc := ih.connConserved; omega
-      · intro hc; rw [hopen] at hc; contradiction
-    | connWindowUpdateOverflow inc hopen hpos hovf =>
-      exact ⟨ih.connBounded, ih.connRecvBounded, ih.initBounded,
-             (by intro _ _ h; cases h),
-             (by intro _ _ h; cases h),
-             ih.connConserved,
-             (by intro _ _ h; cases h),
-             (by intro _ _; rfl)⟩
-    | streamWindowUpdateOk sid inc sw hopen hstreamOpen hpos hnoOvf =>
-      refine ⟨ih.connBounded, ih.connRecvBounded, ih.initBounded, ?_, ih.streamRecvBounded,
-              ih.connConserved, ?_, ?_⟩
-      · intro k sw' hk
-        by_cases hks : k = sid
-        · subst hks; simp [upd] at hk; subst hk; exact hnoOvf
-        · simp [upd, hks] at hk; exact ih.streamBounded k sw' hk
-      · intro k sw' hk
-        by_cases hks : k = sid
-        · subst hks
-          simp [upd] at hk ⊢
-          have hc := ih.streamConserved k sw hstreamOpen; omega
-        · simp [upd, hks] at hk ⊢; exact ih.streamConserved k sw' hk
-      · intro hc; rw [hopen] at hc; contradiction
-    | streamWindowUpdateOverflow sid inc sw hopen hstreamOpen hpos hovf =>
-      refine ⟨ih.connBounded, ih.connRecvBounded, ih.initBounded, ?_, ?_, ih.connConserved, ?_, ?_⟩
-      · intro k sw' hk
-        by_cases hks : k = sid
-        · subst hks; simp [upd] at hk
-        · simp [upd, hks] at hk; exact ih.streamBounded k sw' hk
-      · intro k rw hk
-        by_cases hks : k = sid
-        · subst hks; simp [upd] at hk
-        · simp [upd, hks] at hk; exact ih.streamRecvBounded k rw hk
-      · intro k sw' hk
-        by_cases hks : k = sid
-        · subst hks; simp [upd] at hk
-        · simp [upd, hks] at hk; exact ih.streamConserved k sw' hk
-      · intro hc; rw [hopen] at hc; contradiction
-    | writerPeerSettingsOk newInit hopen hbound hnoOvf =>
-      refine ⟨ih.connBounded, ih.connRecvBounded, hbound, ?_, ih.streamRecvBounded,
-              ih.connConserved, ?_, ?_⟩
-      · intro k sw' hk
-        by_cases hgt : sw' > (MAX_WINDOW : Int)
-        · exact absurd ⟨k, sw', hk, hgt⟩ hnoOvf
-        · omega
-      · intro k sw' hk
-        dsimp only [adjustAllStreamWins] at hk ⊢
-        cases hprev : s.streamSendWin k with
-        | none => simp [hprev] at hk
-        | some sw0 =>
-          simp [hprev] at hk; subst hk
-          have hc := ih.streamConserved k sw0 hprev; omega
-      · intro hc; rw [hopen] at hc; contradiction
-    | writerPeerSettingsOverflow newInit hopen hbound hovf =>
-      exact ⟨ih.connBounded, ih.connRecvBounded, ih.initBounded,
-             (by intro _ _ h; cases h),
-             (by intro _ _ h; cases h),
-             ih.connConserved,
-             (by intro _ _ h; cases h),
-             (by intro _ _; rfl)⟩
-    | recvData sid len rw hopen hstreamOpen hconn hstream =>
-      refine ⟨ih.connBounded, by dsimp only; have := ih.connRecvBounded; omega, ih.initBounded,
-              ih.streamBounded, ?_, ih.connConserved, ih.streamConserved, ?_⟩
-      · intro k rw' hk
-        by_cases hks : k = sid
-        · subst hks; simp [upd] at hk; subst hk; have := ih.streamRecvBounded k rw hstreamOpen; omega
-        · simp [upd, hks] at hk; exact ih.streamRecvBounded k rw' hk
-      · intro hc; rw [hopen] at hc; contradiction
-    | connRecvWindowUpdate inc hopen hpos hnoOvf =>
-      exact ⟨ih.connBounded, hnoOvf, ih.initBounded, ih.streamBounded, ih.streamRecvBounded,
-             ih.connConserved, ih.streamConserved, by intro hc; rw [hopen] at hc; contradiction⟩
+    have h1 := ih.connBounded; have h2 := ih.connRecvBounded; have h3 := ih.initBounded
+    have h4 := ih.streamBounded; have h5 := ih.streamRecvBounded; have h6 := ih.connConserved
+    have h7 := ih.streamConserved; have h8 := ih.closedDropsStreams
+    cases hs <;> constructor <;> grind [upd, adjustAllStreamWins, StreamWinsOverflow, MAX_WINDOW]
 
 /-- `DATA` frame send preserves non-negative connection and stream windows and exact conservation. -/
 theorem sendData_nonneg_and_conserves {s : FCState} {sid len : Nat} {sw : Int}
@@ -2891,10 +2212,8 @@ theorem sendData_nonneg_and_conserves {s : FCState} {sid len : Nat} {sw : Int}
     (0 : Int) ≤ sw - (len : Int) ∧
     (s.connTotalSent + len) + (s.connSendWin - len) = s.connTotalWinGranted ∧
     ((s.streamTotalSent sid + len : Nat) : Int) + (sw - (len : Int)) = s.streamTotalWinGranted sid := by
-  have hi := fc_reachable_inv hr
-  have hc := hi.connConserved
-  have hs := hi.streamConserved sid sw hopen
-  omega
+  have hi := fc_reachable_inv hr; have hc := hi.connConserved
+  have hs := hi.streamConserved sid sw hopen; omega
 
 /-- Step-level soundness of `writer-peer-settings` (`lib/acr_h2.aln:1816-1826`): applying
     `SETTINGS_INITIAL_WINDOW_SIZE = newInit <= MAX_WINDOW` to any reachable open connection
@@ -2919,8 +2238,7 @@ theorem settings_initial_window_step_sound {s : FCState} (newInit : Nat)
     have hr' := FCReachable.step s _ hr hs
     exact ⟨_, hs, hr', Or.inl ⟨hovf, rfl, rfl, fun _ => rfl⟩⟩
   · have hs := FCStep.writerPeerSettingsOk s newInit hopen hbound hovf
-    have hr' := FCReachable.step s _ hr hs
-    have hi' := fc_reachable_inv hr'
+    have hr' := FCReachable.step s _ hr hs; have hi' := fc_reachable_inv hr'
     refine ⟨_, hs, hr', Or.inr ⟨hovf, hopen, hi'.streamBounded, ?_⟩⟩
     intro sid1 sid2 w1 w2 h1 h2
     exact ⟨w1 + ((newInit : Int) - (s.initSendWin : Int)),
@@ -2995,15 +2313,9 @@ theorem fc_reachable_witness :
     (FCStep.sendData s2 1 1000 65535 false rfl (by simp [s2, s1, upd]) (by decide) (by decide))
   have hnoOvf : ¬StreamWinsOverflow (adjustAllStreamWins s3.streamSendWin ((0 : Int) - (65535 : Int))) := by
     rintro ⟨sid, w, hw, hgt⟩
-    dsimp only [s3, s2, s1, s0, adjustAllStreamWins, upd] at hw
-    by_cases h1 : sid = 1
-    · subst h1; simp at hw; subst hw; omega
-    · by_cases h3 : sid = 3
-      · subst h3; simp [h1] at hw; subst hw; omega
-      · simp [h1, h3] at hw
+    dsimp only [s3, s2, s1, s0, adjustAllStreamWins, upd] at hw <;> grind
   have hr4 := FCReachable.step s3 s4 hr3 (FCStep.writerPeerSettingsOk s3 0 rfl (by decide) hnoOvf)
-  have hneg : s4.streamSendWin 1 = some (-1000 : Int) := by
-    simp [s4, s3, adjustAllStreamWins, upd]
+  have hneg : s4.streamSendWin 1 = some (-1000 : Int) := by rfl
   have hr5 := FCReachable.step s4 s5 hr4 (FCStep.closeStream s4 1 rfl)
   have hr6 := FCReachable.step s5 s6 hr5
     (FCStep.streamWindowUpdateOk s5 3 MAX_WINDOW (0 : Int) rfl
@@ -3163,12 +2475,10 @@ structure SrvStreamInv (s : SrvStreamState) : Prop where
   noReuse : NoDup s.openedHistory
 
 private theorem activeSetBit_le3 {v bit : Nat} (hv : v ≤ 3) : activeSetBit v bit ≤ 3 := by
-  unfold activeSetBit
-  split <;> split <;> omega
+  grind [activeSetBit]
 
 private theorem activeClearBit_le3 {v bit : Nat} (hv : v ≤ 3) : activeClearBit v bit ≤ 3 := by
-  unfold activeClearBit
-  split <;> split <;> omega
+  grind [activeClearBit]
 
 private theorem activeClearBit_zero {bit : Nat} : activeClearBit 0 bit = 0 := by
   unfold activeClearBit; split <;> simp
@@ -3187,146 +2497,9 @@ theorem srv_stream_reachable_inv {s : SrvStreamState} (hr : SrvStreamReachable s
     · intro sid hm; simp [hhist] at hm
     · simp [hhist, NoDup]
   | step s s' _ hs ih =>
-    cases hs with
-    | recvHeadersNew sid es hopen hnotOpen hodd hmono =>
-      have hnotmem : sid ∉ s.openedHistory := by
-        intro hm
-        have := (ih.historyOddBounded sid hm).2
-        omega
-      refine ⟨?_, ?_, ?_, ?_, ⟨hnotmem, ih.noReuse⟩⟩
-      · intro k hk
-        by_cases hks : k = sid
-        · subst hks; exact List.mem_cons_self
-        · simp [upd, hks] at hk; exact List.mem_cons_of_mem sid (ih.openInHistory k hk)
-      · intro k hk
-        by_cases hks : k = sid
-        · subst hks; exact List.mem_cons_self
-        · simp [upd, hks] at hk; exact List.mem_cons_of_mem sid (ih.activeInHistory k hk)
-      · intro k
-        by_cases hks : k = sid
-        · subst hks; cases es <;> simp [upd]
-        · simp [upd, hks]; exact ih.activeBounded k
-      · intro k hk
-        rcases List.mem_cons.mp hk with rfl | hm
-        · exact ⟨hodd, Nat.le_refl _⟩
-        · obtain ⟨ho, hle⟩ := ih.historyOddBounded k hm
-          exact ⟨ho, by dsimp only; omega⟩
-    | recvHeadersInvalid sid hopen hnotOpen hinv =>
-      exact ⟨ih.openInHistory, ih.activeInHistory, ih.activeBounded, ih.historyOddBounded, ih.noReuse⟩
-    | recvHeadersTrailers sid es hopen hisOpen =>
-      refine ⟨?_, ?_, ?_, ih.historyOddBounded, ih.noReuse⟩
-      · intro k hk
-        by_cases hks : k = sid
-        · subst hks; simp [upd] at hk
-        · simp [upd, hks] at hk; exact ih.openInHistory k hk
-      · intro k hk
-        by_cases hks : k = sid
-        · subst hks; exact ih.openInHistory k hisOpen
-        · simp [upd, hks] at hk; exact ih.activeInHistory k hk
-      · intro k
-        by_cases hks : k = sid
-        · subst hks; simp only [upd, ↓reduceIte]
-          cases es
-          · simp only [Bool.false_eq_true, ↓reduceIte]; exact activeClearBit_le3 (ih.activeBounded k)
-          · simp only [↓reduceIte]; exact activeSetBit_le3 (ih.activeBounded k)
-        · simp [upd, hks]; exact ih.activeBounded k
-    | recvDataOpen sid es hopen hisOpen =>
-      refine ⟨?_, ?_, ?_, ih.historyOddBounded, ih.noReuse⟩
-      · intro k hk
-        by_cases hks : k = sid
-        · subst hks; exact ih.openInHistory k hisOpen
-        · simp [upd, hks] at hk; exact ih.openInHistory k hk
-      · intro k hk
-        cases es with
-        | false => exact ih.activeInHistory k hk
-        | true =>
-          by_cases hks : k = sid
-          · subst hks; exact ih.openInHistory k hisOpen
-          · simp [upd, hks] at hk; exact ih.activeInHistory k hk
-      · intro k
-        cases es with
-        | false => exact ih.activeBounded k
-        | true =>
-          by_cases hks : k = sid
-          · subst hks; simp only [upd, ↓reduceIte]; exact activeSetBit_le3 (ih.activeBounded k)
-          · simp [upd, hks]; exact ih.activeBounded k
-    | recvDataClosed sid hopen hnotIdle hnotOpen =>
-      refine ⟨ih.openInHistory, ?_, ?_, ih.historyOddBounded, ih.noReuse⟩
-      · intro k hk
-        by_cases hks : k = sid
-        · subst hks
-          simp only [upd, ↓reduceIte] at hk
-          have hne : s.active k ≠ 0 := by
-            intro h0; rw [h0, activeClearBit_zero] at hk; exact hk rfl
-          exact ih.activeInHistory k hne
-        · simp [upd, hks] at hk; exact ih.activeInHistory k hk
-      · intro k
-        by_cases hks : k = sid
-        · subst hks; simp only [upd, ↓reduceIte]; exact activeClearBit_le3 (ih.activeBounded k)
-        · simp [upd, hks]; exact ih.activeBounded k
-    | recvDataIdle sid hopen hidle =>
-      exact ⟨ih.openInHistory, ih.activeInHistory, ih.activeBounded, ih.historyOddBounded, ih.noReuse⟩
-    | recvRstOpen sid hopen hnotIdle =>
-      refine ⟨?_, ?_, ?_, ih.historyOddBounded, ih.noReuse⟩
-      · intro k hk
-        by_cases hks : k = sid
-        · subst hks; simp [upd] at hk
-        · simp [upd, hks] at hk; exact ih.openInHistory k hk
-      · intro k hk
-        by_cases hks : k = sid
-        · subst hks
-          simp only [upd, ↓reduceIte] at hk
-          have hne : s.active k ≠ 0 := by
-            intro h0; rw [h0, activeClearBit_zero] at hk; exact hk rfl
-          exact ih.activeInHistory k hne
-        · simp [upd, hks] at hk; exact ih.activeInHistory k hk
-      · intro k
-        by_cases hks : k = sid
-        · subst hks; simp only [upd, ↓reduceIte]; exact activeClearBit_le3 (ih.activeBounded k)
-        · simp [upd, hks]; exact ih.activeBounded k
-    | recvRstIdle sid hopen hidle =>
-      exact ⟨ih.openInHistory, ih.activeInHistory, ih.activeBounded, ih.historyOddBounded, ih.noReuse⟩
-    | recvWindowUpdateValid sid hopen hvalid => exact ih
-    | recvWindowUpdateIdle sid hopen hpos hidle =>
-      exact ⟨ih.openInHistory, ih.activeInHistory, ih.activeBounded, ih.historyOddBounded, ih.noReuse⟩
-    | recvPushPromise hopen =>
-      exact ⟨ih.openInHistory, ih.activeInHistory, ih.activeBounded, ih.historyOddBounded, ih.noReuse⟩
-    | recvPriority hopen => exact ih
-    | writerEv sid isReset hopen =>
-      refine ⟨?_, ?_, ?_, ih.historyOddBounded, ih.noReuse⟩
-      · intro k hk
-        cases isReset with
-        | false => exact ih.openInHistory k hk
-        | true =>
-          by_cases hks : k = sid
-          · subst hks; simp [upd] at hk
-          · simp [upd, hks] at hk; exact ih.openInHistory k hk
-      · intro k hk
-        by_cases hks : k = sid
-        · subst hks
-          simp only [upd, ↓reduceIte] at hk
-          have hne : s.active k ≠ 0 := by
-            intro h0; rw [h0, activeClearBit_zero] at hk; exact hk rfl
-          exact ih.activeInHistory k hne
-        · simp [upd, hks] at hk; exact ih.activeInHistory k hk
-      · intro k
-        by_cases hks : k = sid
-        · subst hks; simp only [upd, ↓reduceIte]; exact activeClearBit_le3 (ih.activeBounded k)
-        · simp [upd, hks]; exact ih.activeBounded k
-    | handlerDone sid hopen =>
-      refine ⟨ih.openInHistory, ?_, ?_, ih.historyOddBounded, ih.noReuse⟩
-      · intro k hk
-        by_cases hks : k = sid
-        · subst hks
-          simp only [upd, ↓reduceIte] at hk
-          have hne : s.active k ≠ 0 := by
-            intro h0; rw [h0, activeClearBit_zero] at hk; exact hk rfl
-          exact ih.activeInHistory k hne
-        · simp [upd, hks] at hk; exact ih.activeInHistory k hk
-      · intro k
-        by_cases hks : k = sid
-        · subst hks; simp only [upd, ↓reduceIte]; exact activeClearBit_le3 (ih.activeBounded k)
-        · simp [upd, hks]; exact ih.activeBounded k
+    have h1 := ih.openInHistory; have h2 := ih.activeInHistory; have h3 := ih.activeBounded
+    have h4 := ih.historyOddBounded; have h5 := ih.noReuse
+    cases hs <;> constructor <;> grind [upd, activeClearBit_le3, activeSetBit_le3, activeClearBit_zero, NoDup]
 
 /-- Once a previously opened stream is dropped from `streams` (after `END_STREAM` dispatch or
     `RST_STREAM`), no subsequent `SrvStreamStep` can ever reopen it for incoming `DATA` or
@@ -3338,24 +2511,13 @@ theorem dropped_stream_never_reopens {s s' : SrvStreamState} {sid : Nat}
   have hi := srv_stream_reachable_inv hr
   have hle : sid ≤ s.lastSid := (hi.historyOddBounded sid hopened).2
   cases hs with
-  | recvHeadersNew sid' es hopen hnotOpen hodd hmono =>
-    have hne : sid ≠ sid' := by omega
-    simp [upd, hne, hdropped]
+  | recvHeadersNew sid' es hopen hnotOpen hodd hmono => grind [upd]
   | recvHeadersInvalid _ _ _ _ => exact hdropped
-  | recvHeadersTrailers sid' es hopen hisOpen =>
-    by_cases h : sid = sid'
-    · subst h; simp [upd]
-    · simp [upd, h, hdropped]
-  | recvDataOpen sid' es hopen hisOpen =>
-    have hne : sid ≠ sid' := by
-      intro heq; subst heq; rw [hdropped] at hisOpen; contradiction
-    simp [upd, hne, hdropped]
+  | recvHeadersTrailers sid' es hopen hisOpen => grind [upd]
+  | recvDataOpen sid' es hopen hisOpen => grind [upd]
   | recvDataClosed _ _ _ _ => exact hdropped
   | recvDataIdle _ _ _ => exact hdropped
-  | recvRstOpen sid' _ _ =>
-    by_cases h : sid = sid'
-    · subst h; simp [upd]
-    · simp [upd, h, hdropped]
+  | recvRstOpen sid' _ _ => grind [upd]
   | recvRstIdle _ _ _ => exact hdropped
   | recvWindowUpdateValid _ _ _ => exact hdropped
   | recvWindowUpdateIdle _ _ _ _ => exact hdropped
@@ -3364,10 +2526,7 @@ theorem dropped_stream_never_reopens {s s' : SrvStreamState} {sid : Nat}
   | writerEv sid' isReset _ =>
     cases isReset with
     | false => exact hdropped
-    | true =>
-      by_cases h : sid = sid'
-      · subst h; simp [upd]
-      · simp [upd, h, hdropped]
+    | true => grind [upd]
   | handlerDone _ _ => exact hdropped
 
 /-- Any even stream ID or future ID (`> lastSid`) is classified idle by `srvIdleP`, is neither
@@ -3377,11 +2536,7 @@ theorem srv_idle_rejects_even_and_future {s : SrvStreamState} {sid : Nat}
     (hr : SrvStreamReachable s) (hinv : sid % 2 = 0 ∨ sid > s.lastSid) :
     srvIdleP s sid = true ∧ s.streams sid = false ∧ s.active sid = 0 := by
   have hi := srv_stream_reachable_inv hr
-  have hidle : srvIdleP s sid = true := by
-    unfold srvIdleP
-    rcases hinv with hev | hgt
-    · simp [hev]
-    · simp [hgt]
+  have hidle : srvIdleP s sid = true := by grind [srvIdleP]
   have hnotmem : sid ∉ s.openedHistory := by
     intro hm
     obtain ⟨hodd, hle⟩ := hi.historyOddBounded sid hm
@@ -3586,14 +2741,10 @@ theorem evictToFit_spec (entries : List HpackEntry) (sz targetMax : Nat)
 theorem insert_preserves_inv {t : DynamicTable} (e : HpackEntry) (hi : HpackInv t) :
     HpackInv (insert t e) ∧
     (entrySize e > t.maxSize → (insert t e).entries = [] ∧ (insert t e).tableBytes = 0) := by
-  unfold insert
-  dsimp only
-  split
+  unfold insert; dsimp only; split
   · rename_i hgt
     exact ⟨⟨rfl, Nat.zero_le _, hi.2.2⟩, fun _ => ⟨rfl, rfl⟩⟩
-  · rename_i hle
-    have hev := evictToFit_spec t.entries t.tableBytes (t.maxSize - entrySize e) hi.1
-    dsimp only at hev ⊢
+  . rename_i hle; have hev := evictToFit_spec t.entries t.tableBytes (t.maxSize - entrySize e) hi.1
     rcases hev with ⟨hb1, hb2, _⟩
     refine ⟨⟨?_, ?_, hi.2.2⟩, fun hgt => absurd hgt hle⟩
     · simp [exactTableBytes, hb1]; omega
@@ -3615,23 +2766,16 @@ theorem decodeSizeUpdate_sound {t : DynamicTable} (newMax : Nat) (hi : HpackInv 
   · intro hle
     have hnotgt : ¬(newMax > t.protoMax) := by omega
     refine ⟨setMaxSize t newMax, by simp [decodeSizeUpdate, hnotgt], ?_, rfl, ?_⟩
-    · unfold setMaxSize
-      have hev := evictToFit_spec t.entries t.tableBytes newMax hi.1
-      dsimp only at hev ⊢
+    . unfold setMaxSize; have hev := evictToFit_spec t.entries t.tableBytes newMax hi.1
       exact ⟨hev.1, hev.2.1, hle⟩
-    · unfold setMaxSize
-      have hev := evictToFit_spec t.entries t.tableBytes newMax hi.1
-      dsimp only at hev ⊢
-      exact hev.2.2
+    . unfold setMaxSize; have hev := evictToFit_spec t.entries t.tableBytes newMax hi.1; grind
 
 /-- `setProtoMax` (`acr-h2-hpack-set-proto-max`, `lib/acr_h2.aln:1015`) preserves `HpackInv`
     and evicts strictly FIFO from the tail. -/
 theorem setProtoMax_preserves_inv {t : DynamicTable} (newProtoMax : Nat) (hi : HpackInv t) :
     HpackInv (setProtoMax t newProtoMax) ∧
     ∃ evicted, t.entries = (setProtoMax t newProtoMax).entries ++ evicted := by
-  unfold setProtoMax
   have hev := evictToFit_spec t.entries t.tableBytes (min t.maxSize newProtoMax) hi.1
-  dsimp only at hev ⊢
   exact ⟨⟨hev.1, hev.2.1, Nat.min_le_right _ _⟩, hev.2.2⟩
 
 /-- `insert` of a fitting entry evicts strictly FIFO from the tail and prepends `e` at the head. -/
@@ -3639,12 +2783,8 @@ theorem insert_evicts_fifo_tail {t : DynamicTable} {e : HpackEntry}
     (hi : HpackInv t) (hfit : entrySize e ≤ t.maxSize) :
     ∃ kept evicted, t.entries = kept ++ evicted ∧ (insert t e).entries = e :: kept := by
   have hnotgt : ¬(entrySize e > t.maxSize) := by omega
-  unfold insert
-  simp only [hnotgt, ↓reduceIte]
-  have hev := evictToFit_spec t.entries t.tableBytes (t.maxSize - entrySize e) hi.1
-  dsimp only at hev ⊢
-  rcases hev with ⟨_, _, evicted, happ⟩
-  exact ⟨(evictToFit t.entries t.tableBytes (t.maxSize - entrySize e)).1, evicted, happ, rfl⟩
+  unfold insert; simp only [hnotgt, reduceIte]
+  have hev := evictToFit_spec t.entries t.tableBytes (t.maxSize - entrySize e) hi.1; grind
 
 /-- Reachability over arbitrary peer-driven HPACK inserts and validated dynamic table size
     updates (fixing the decoder's `protoMax` ceiling). -/
@@ -3674,18 +2814,14 @@ theorem hpack_reachable_inv {protoMax : Nat} {t : DynamicTable} (hr : HpackReach
       have hpm' : (insert t e).protoMax = t.protoMax := by unfold insert; dsimp only; split <;> rfl
       exact ⟨hi', by rw [hpm', hpmax], Nat.le_trans hi'.2.1 (by rw [← hpmax, ← hpm']; exact hi'.2.2)⟩
     | doDecodeSizeUpdate t' newMax hok =>
-      unfold decodeSizeUpdate at hok
-      split at hok
+      unfold decodeSizeUpdate at hok; split at hok
       · contradiction
       · rename_i hnotgt
         have hle : newMax ≤ t.protoMax := by omega
-        have heq : setMaxSize t newMax = t' := Option.some.inj hok
-        subst heq
+        have heq : setMaxSize t newMax = t' := Option.some.inj hok; subst heq
         obtain ⟨t'', hsome, hi', hp', _⟩ := (decodeSizeUpdate_sound newMax hi).2 hle
         have hEq : setMaxSize t newMax = t'' := by
-          unfold decodeSizeUpdate at hsome
-          simp only [hnotgt, ↓reduceIte] at hsome
-          exact Option.some.inj hsome
+          unfold decodeSizeUpdate at hsome <;> grind
         rw [hEq]
         exact ⟨hi', by rw [hp', hpmax], Nat.le_trans hi'.2.1 (by rw [← hpmax, ← hp']; exact hi'.2.2)⟩
 
@@ -3701,10 +2837,7 @@ theorem hpack_reachable_witness :
   let e2 : HpackEntry := { name := [9, 10, 11, 12], val := [13, 14, 15, 16] }
   let e3 : HpackEntry := { name := [1, 2], val := [3, 4] }
   let t0 : DynamicTable := { entries := [], tableBytes := 0, maxSize := 80, protoMax := 80 }
-  let t1 := insert t0 e1
-  let t2 := insert t1 e2
-  let t3 := insert t2 e3
-  let t4 := setMaxSize t3 40
+  let t1 := insert t0 e1; let t2 := insert t1 e2; let t3 := insert t2 e3; let t4 := setMaxSize t3 40
   have ht1 : t1 = { entries := [e1], tableBytes := 40, maxSize := 80, protoMax := 80 } := by
     simp [t1, t0, insert, entrySize, e1]; rw [evictToFit]; simp
   have ht2 : t2 = { entries := [e2, e1], tableBytes := 80, maxSize := 80, protoMax := 80 } := by
@@ -3712,25 +2845,20 @@ theorem hpack_reachable_witness :
     simp [insert, entrySize, e2]; rw [evictToFit]; simp
   have ht3 : t3 = { entries := [e3, e2], tableBytes := 76, maxSize := 80, protoMax := 80 } := by
     rw [show t3 = insert t2 e3 from rfl, ht2]
-    simp [insert, entrySize, e3]
-    rw [evictToFit]; simp [dropLastEntry, entrySize, e1]
+    simp [insert, entrySize, e3]; rw [evictToFit]; simp [dropLastEntry, entrySize, e1]
     rw [evictToFit]; simp
   have ht4 : t4 = { entries := [e3], tableBytes := 36, maxSize := 40, protoMax := 80 } := by
     rw [show t4 = setMaxSize t3 40 from rfl, ht3]
-    simp [setMaxSize]
-    rw [evictToFit]; simp [dropLastEntry, entrySize, e2]
-    rw [evictToFit]; simp
+    simp [setMaxSize]; rw [evictToFit]; simp [dropLastEntry, entrySize, e2]; rw [evictToFit]; simp
   have hr0 : HpackReachable 80 t0 := HpackReachable.init
   have hr1 := HpackReachable.step t0 t1 hr0 (HpackStep.doInsert t0 e1)
   have hr2 := HpackReachable.step t1 t2 hr1 (HpackStep.doInsert t1 e2)
   have hr3 := HpackReachable.step t2 t3 hr2 (HpackStep.doInsert t2 e3)
-  have hok : decodeSizeUpdate t3 40 = some t4 := by
-    rw [decodeSizeUpdate, ht3]; simp [t4, ht3]
+  have hok : decodeSizeUpdate t3 40 = some t4 := by rfl
   have hr4 := HpackReachable.step t3 t4 hr3 (HpackStep.doDecodeSizeUpdate t3 t4 40 hok)
   refine ⟨t4, hr4, ?_, ?_, ?_⟩
-  · rw [ht4]; simp [decodeSizeUpdate]
-  · rw [ht4]; decide
-  · rw [ht4]; rfl
+  all_goals grind [DynamicTable, HpackEntry, HpackReachable, decodeSizeUpdate, dropLastEntry, entrySize, evictToFit,
+      insert, setMaxSize]
 
 end HpackTable
 

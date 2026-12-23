@@ -1,0 +1,1020 @@
+;;; lib/devtools/lsp_util.aln -- Internal byte, string, wire-header, position and URI helpers of lsp
+;;;
+;;; Macro-free, 100% pure leaf module imported only by lib/devtools/lsp.aln (and its internal siblings). It operates on
+;;; primitive values (str, i64, vec, list) so lsp keeps every public type, export and macro.
+
+(module devtools.lsp_util
+  (import result :as r)
+  (import common_util :as _cu)
+  (import json_scan :as scan)
+  (import path :as path)
+  (export digit-p min-i max-i clamp starts-with ends-with has-sub cat-rev collapse-top trim strip-cr clip collapse-ws
+          utf8-enc split-lf str-member hex4 scan-digits uint-val jq-loop body-cap header-cap tchars-p ctl-in-p
+          parse-clen charset-ok-p glued-clen find-clen clen-at-p ctype-at-p hskip-clen hskip-line-hcl cr-trim-end
+          split-on ls-lf ls-any line-of line-content-end units walk-units pct-loop dot-seg-p pct-enc-loop
+          mod-name-loop dot-split delim-end unescape comment-end docblock first-line json-line between dir-of
+          safe-caps safe-abs-dir-p splice-bounded completion-kind prefix-start Cand make-cand cand-label cand-kind cand-detail cand-doc cand-group
+          cand-add cands-locals enc-name json-max-depth rev-onto span-pos-step span-poss qual-name-p fn-kind-p
+          EditRope er-from-str er-to-str er-pos-to-offset er-splice
+          offset-to-pos-u pos-to-offset-u check-argv-u module-rel-path-u uri-to-path-u)
+
+  ;; True for an ASCII decimal digit byte.
+  (def digit-p ((b i64)) -> bool
+    (and (fx>= b 48) (fx<= b 57)))
+
+  ;; Smaller of two integers.
+  (def min-i ((a i64) (b i64)) -> i64
+    (if (fx< a b) a b))
+
+  ;; Larger of two integers.
+  (def max-i ((a i64) (b i64)) -> i64
+    (if (fx> a b) a b))
+
+  ;; x clamped into [lo, hi].
+  (def clamp ((x i64) (lo i64) (hi i64)) -> i64
+    (cond
+      ((fx< x lo) lo)
+      ((fx> x hi) hi)
+      (t x)))
+
+  ;; True when s begins with p.
+  (def starts-with ((s str) (p str)) -> bool
+    (and (fx<= (len p) (len s)) (string-eq-at s 0 p)))
+
+  ;; True when s ends with p.
+  (def ends-with ((s str) (p str)) -> bool
+    (let ((n (len s))
+          (k (len p)))
+      (and (fx<= k n) (string-eq-at s (fx- n k) p))))
+
+  ;; True when p occurs in s.
+  (def has-sub ((s str) (p str)) -> bool
+    (fx>= (string-find s p 0) 0))
+
+  ;; Joins reversed fragments, avoiding a copy for zero or one fragment.
+  (def cat-rev ((acc (list str))) -> str
+    (cond
+      ((null acc) "")
+      ((null (cdr acc)) (car acc))
+      (t (string-join (reverse acc) ""))))
+
+  ;; Joins the k newest fragments of acc (newest first) into one, so an escape-heavy string keeps one list cell per
+  ;; 64 fragments instead of one or two per escape (out collects the popped fragments back in order).
+  (def collapse-top ((acc (list str)) (k i64) (out (list str))) -> (list str)
+    (if (or (fx<= k 0) (null acc))
+      (cons (string-join out "") acc)
+      (collapse-top (cdr acc) (fx- k 1) (cons (car acc) out))))
+
+  ;; Index of the first non-space/tab byte of s[i..n).
+  (def- skip-blanks ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (_cu/ws-byte-p (byte s i))) (skip-blanks s (fx+ i 1) n) i))
+
+  ;; End of s[b..e) without trailing whitespace.
+  (def- trim-end ((s str) (b i64) (e i64)) -> i64
+    (if (and (fx> e b) (_cu/ws? (byte s (fx- e 1)))) (trim-end s b (fx- e 1)) e))
+
+  ;; Index of the first non-whitespace byte of s[i..n).
+  (def- skip-ws-to ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (_cu/ws? (byte s i))) (skip-ws-to s (fx+ i 1) n) i))
+
+  ;; Copy of s without surrounding whitespace.
+  (def trim ((s str)) -> str
+    (let* ((n (len s))
+           (b (skip-ws-to s 0 n))
+           (e (trim-end s b n)))
+      (if (and (fx= b 0) (fx= e n)) s (sub s b e))))
+
+  ;; s without one trailing CR.
+  (def strip-cr ((s str)) -> str
+    (let ((n (len s)))
+      (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 13)) (sub s 0 (fx- n 1)) s)))
+
+  ;; At most k bytes of s (never splitting a UTF-8 sequence), marking a cut with "...".
+  (def clip ((s str) (k i64)) -> str
+    (if (fx<= (len s) k) s (cat (sub s 0 (utf8-floor s 0 k)) "...")))
+
+  ;; Largest offset in [lo, i] that does not fall inside a UTF-8 sequence.
+  (def- utf8-floor ((s str) (lo i64) (i i64)) -> i64
+    (if (and (fx> i lo) (fx< i (len s)) (fx= (fxand (byte s i) 192) 128)) (utf8-floor s lo (fx- i 1)) i))
+
+  ;; Collapses whitespace runs of s[b..e) to single spaces, trimming both ends.
+  (def collapse-ws ((s str) (b i64) (e i64)) -> str
+    (collapse-loop s (skip-ws-to s b e) (trim-end s b e) nil))
+
+  ;; Copies non-whitespace runs from i, separating them with one space.
+  (def- collapse-loop ((s str) (i i64) (e i64) (acc (list str))) -> str
+    (if (fx>= i e)
+      (cat-rev acc)
+      (let* ((j (run-end s i e))
+             (k (skip-ws-to s j e))
+             (acc1 (cons (sub s i j) acc)))
+        (collapse-loop s k e (if (fx< k e) (cons " " acc1) acc1)))))
+
+  ;; End of the non-whitespace run starting at i.
+  (def- run-end ((s str) (i i64) (e i64)) -> i64
+    (if (and (fx< i e) (not (_cu/ws? (byte s i)))) (run-end s (fx+ i 1) e) i))
+
+  ;; UTF-8 encoding of a Unicode scalar value.
+  (def utf8-enc ((cp i64)) -> str
+    (cond
+      ((fx< cp 128) (bytes-byte cp))
+      ((fx< cp 2048) (cat (bytes-byte (fxor 192 (fxshr cp 6))) (bytes-byte (fxor 128 (fxand cp 63)))))
+      ((fx< cp 65536)
+       (cat (bytes-byte (fxor 224 (fxshr cp 12))) (bytes-byte (fxor 128 (fxand (fxshr cp 6) 63)))
+            (bytes-byte (fxor 128 (fxand cp 63)))))
+      (t
+       (cat (bytes-byte (fxor 240 (fxshr cp 18))) (bytes-byte (fxor 128 (fxand (fxshr cp 12) 63)))
+            (bytes-byte (fxor 128 (fxand (fxshr cp 6) 63))) (bytes-byte (fxor 128 (fxand cp 63)))))))
+
+  ;; True when s[i..n) is valid UTF-8 (RFC 3629: no overlongs, surrogates or values above U+10FFFF).
+  (def- utf8-ok-from ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fx< (byte s i) 128) (utf8-ok-from s (fx+ i 1) n))
+      (t (let ((k (scan/utf8-len s i n))) (and (fx> k 0) (utf8-ok-from s (fx+ i k) n))))))
+
+  ;; True when s is valid UTF-8.
+  (def- valid-utf8-p ((s str)) -> bool
+    (utf8-ok-from s 0 (len s)))
+
+  ;; Splits s into lines on LF (a trailing CR stays with its line).
+  (def split-lf ((s str)) -> (list str)
+    (split-lf-loop s 0 (len s) nil))
+
+  ;; Collects LF-separated lines from i.
+  (def- split-lf-loop ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (let ((j (bytes-find-byte s i 10)))
+      (if (fx< j 0)
+        (reverse (if (fx< i n) (cons (sub s i n) acc) acc))
+        (split-lf-loop s (fx+ j 1) n (cons (sub s i j) acc)))))
+
+  ;; True when name is a member of xs.
+  (def str-member ((name str) (xs (list str))) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal (car xs) name) t)
+      (t (str-member name (cdr xs)))))
+
+  ;; Four hexadecimal digits at s[i..i+4) within n bytes, or -1 (subtraction bound prevents 61-bit wrap).
+  (def hex4 ((s str) (i i64) (n i64)) -> i64
+    (let ((lim (if (fx< n (len s)) n (len s))))
+      (if (or (fx< i 0) (fx< lim 4) (fx> i (fx- lim 4)))
+        -1
+        (let ((a (_cu/hex-val (byte s i)))
+              (b (_cu/hex-val (byte s (fx+ i 1))))
+              (c (_cu/hex-val (byte s (fx+ i 2))))
+              (d (_cu/hex-val (byte s (fx+ i 3)))))
+          (if (or (fx< a 0) (fx< b 0) (fx< c 0) (fx< d 0))
+            -1
+            (fx+ (fxshl a 12) (fx+ (fxshl b 8) (fx+ (fxshl c 4) d))))))))
+
+  ;; Index of the first non-digit byte at or after i.
+  (def scan-digits ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (digit-p (byte s i))) (scan-digits s (fx+ i 1) n) i))
+
+  ;; Decimal value of the digits s[i..e) (at most 18 digits).
+  (def uint-val ((s str) (i i64) (e i64) (acc i64)) -> i64
+    (if (fx>= i e) acc (uint-val s (fx+ i 1) e (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+
+  ;; Escape text for one special byte b inside a JSON string.
+  (def- jesc-text ((b i64)) -> str
+    (cond
+      ((fx= b 34) "\\\"")
+      ((fx= b 92) "\\\\")
+      ((fx= b 10) "\\n")
+      ((fx= b 13) "\\r")
+      ((fx= b 9) "\\t")
+      ((fx< b 32) (cat "\\u00" (_cu/hex-char (fxshr b 4)) (_cu/hex-char (fxand b 15))))
+      (t (utf8-enc 65533))))
+
+  ;; Appends the JSON-escaped bytes of s[i..n) to acc; invalid UTF-8 bytes become U+FFFD. k counts the fragments since
+  ;; the last collapse, so every 64 of them become one fragment.
+  (def jq-loop ((s str) (i i64) (n i64) (acc (list str)) (k i64)) -> (list str)
+    (let* ((j (scan/scan-plain s i n))
+           (run (fx> j i))
+           (acc1 (if run (cons (sub s i j) acc) acc)))
+      (if (fx>= j n)
+        acc1
+        (let ((acc2 (cons (jesc-text (byte s j)) acc1))
+              (k1 (fx+ k (if run 2 1))))
+          (if (fx< k1 64) (jq-loop s (fx+ j 1) n acc2 k1) (jq-loop s (fx+ j 1) n (collapse-top acc2 k1 nil) 0))))))
+
+  ;; Largest accepted Content-Length (32 MiB); larger bodies are refused before any buffering.
+  (def body-cap () -> i64 33554432)
+
+  ;; Largest accepted header block in bytes, blank line included.
+  (def header-cap () -> i64 8192)
+
+  ;; True for an RFC 9110 tchar byte (header field name characters).
+  (def- tchar-p ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (digit-p b)
+        (fx= b 33) (fx= b 35) (fx= b 36) (fx= b 37) (fx= b 38) (fx= b 39) (fx= b 42) (fx= b 43) (fx= b 45) (fx= b 46)
+        (fx= b 94) (fx= b 95) (fx= b 96) (fx= b 124) (fx= b 126)))
+
+  ;; True when s[i..e) is made only of tchar bytes.
+  (def tchars-p ((s str) (i i64) (e i64)) -> bool
+    (cond
+      ((fx>= i e) t)
+      ((tchar-p (byte s i)) (tchars-p s (fx+ i 1) e))
+      (t nil)))
+
+  ;; True when s[i..n) holds a control byte other than HTAB (NUL, CR, other C0 bytes or DEL).
+  (def ctl-in-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((let ((b (byte s i))) (or (and (fx< b 32) (not (fx= b 9))) (fx= b 127))) t)
+      (t (ctl-in-p s (fx+ i 1) n))))
+
+  ;; Content-Length value: the number, -1 when malformed (sign, non-digit, empty) or -2 above max-body-bytes.
+  (def parse-clen ((v str)) -> i64
+    (let ((n (len v)))
+      (if (or (fx= n 0) (not (fx= (scan-digits v 0 n) n)))
+        -1
+        (let* ((z (_cu/skip-zeros v 0 n))
+               (sig (fx- n z)))
+          (cond
+            ((fx= sig 0) 0)
+            ((fx> sig 9) -2)
+            (t (let ((x (uint-val v z n 0))) (if (fx> x (body-cap)) -2 x))))))))
+
+  ;; True when one lowercased Content-Type parameter is not a non-UTF-8 charset.
+  (def- ct-param-ok-p ((seg str)) -> bool
+    (let ((eqi (string-find seg "=" 0)))
+      (if (or (fx< eqi 0) (not (equal (trim (sub seg 0 eqi)) "charset")))
+        t
+        (let* ((raw (trim (sub seg (fx+ eqi 1) (len seg))))
+               (rn (len raw))
+               (val (if (and (fx>= rn 2) (fx= (byte raw 0) 34) (fx= (byte raw (fx- rn 1)) 34))
+                      (sub raw 1 (fx- rn 1))
+                      raw)))
+          (or (equal val "utf-8") (equal val "utf8"))))))
+
+  ;; True when every Content-Type parameter passes ct-param-ok-p.
+  (def- ct-params-ok-p ((segs (list str))) -> bool
+    (cond
+      ((null segs) t)
+      ((ct-param-ok-p (car segs)) (ct-params-ok-p (cdr segs)))
+      (t nil)))
+
+  ;; True unless a Content-Type names a charset other than UTF-8.
+  (def charset-ok-p ((v str)) -> bool
+    (ct-params-ok-p (split-on v ";" 0 nil)))
+
+  ;; Offset of a Content-Length header glued behind garbage in a malformed line (`junk}Content-Length: 2`, typically
+  ;; the tail of a body whose length was miscounted), or -1. Only a block's first line can be such a tail (hdr-feed
+  ;; drops the candidate on later lines); the header must sit in the line's name, before any colon, the line must not
+  ;; be an obs-fold continuation (leading SP or HTAB) and the value must be valid.
+  (def glued-clen ((line str)) -> i64
+    (let* ((n (len line))
+           (k (if (and (fx> n 0) (not (fx= (byte line 0) 32)) (not (fx= (byte line 0) 9))) (find-clen line 0) -1)))
+      (if (and (fx>= k 0)
+               (fx= (string-find line ":" 0) (fx+ k 14))
+               (fx>= (parse-clen (trim (sub line (fx+ k 15) n))) 0))
+        k
+        -1)))
+
+  ;; Index of the first "content-length:" (any case) starting at or after i, or -1.
+  (def find-clen ((buf str) (i i64)) -> i64
+    (clen-scan buf (bytes-find-byte buf i 99) (bytes-find-byte buf i 67)))
+
+  ;; Two-cursor scan over the next 'c' (lc) and 'C' (uc) offsets (-1 when none remain), linear in the buffer.
+  (def- clen-scan ((buf str) (lc i64) (uc i64)) -> i64
+    (let ((k (cond ((fx< lc 0) uc) ((fx< uc 0) lc) (t (min-i lc uc)))))
+      (cond
+        ((fx< k 0) -1)
+        ((clen-at-p buf k) k)
+        ((fx= k lc) (clen-scan buf (bytes-find-byte buf (fx+ k 1) 99) uc))
+        (t (clen-scan buf lc (bytes-find-byte buf (fx+ k 1) 67))))))
+
+  ;; True when "content-length:" (any case) starts at offset k of buf without 61-bit wraparound.
+  (def clen-at-p ((buf str) (k i64)) -> bool
+    (let ((n (len buf)))
+      (and (fx>= k 0) (fx<= k n) (fx<= 15 (fx- n k))
+           (equal (string-downcase (sub buf k (fx+ k 15))) "content-length:"))))
+
+  ;; True when "content-type:" (any case) starts at offset k of buf without 61-bit wraparound.
+  (def ctype-at-p ((buf str) (k i64)) -> bool
+    (let ((n (len buf)))
+      (and (fx>= k 0) (fx<= k n) (fx<= 13 (fx- n k))
+           (equal (string-downcase (sub buf k (fx+ k 13))) "content-type:"))))
+
+  ;; Declared Content-Length of an oversized block after one more of its Content-Length lines: the first value when
+  ;; equal (no length yet is -1, or -2 for a block already rejected), else ambiguous (-3). A line holding a control
+  ;; byte (a bare CR included) is no length, only a rejection, as hdr-feed treats it.
+  (def hskip-clen ((hcl i64) (line str)) -> i64
+    (if (ctl-in-p line 0 (len line))
+      (hskip-line-hcl hcl line 0)
+      (let ((v (parse-clen (trim (sub line 15 (len line))))))
+        (if (and (fx>= v 0) (or (fx= hcl -1) (fx= hcl -2) (fx= hcl v))) v -3))))
+
+  ;; Declared-length state after one more discarded line of an oversized block (CR removed; raw bytes before its LF):
+  ;; a block still clean (-1) is rejected (-2) by a control byte or a Content-Type naming a charset other than UTF-8,
+  ;; the lines hdr-feed would reject, so a later line-start Content-Length only sizes the body to skip. A Content-Type
+  ;; line longer than max-header-bytes, too long to buffer when it arrives in several reads, counts as rejected too.
+  (def hskip-line-hcl ((hcl i64) (line str) (raw i64)) -> i64
+    (let ((n (len line)))
+      (cond
+        ((not (fx= hcl -1)) hcl)
+        ((ctl-in-p line 0 n) -2)
+        ((not (ctype-at-p line 0)) hcl)
+        ((or (fx> raw (header-cap)) (not (charset-ok-p (string-downcase (trim (sub line 13 n)))))) -2)
+        (t hcl))))
+
+  ;; End of the bytes of buf[i..j) to check for control bytes: a final CR is left out (a line's CR, or one whose LF has
+  ;; not arrived yet).
+  (def cr-trim-end ((buf str) (i i64) (j i64)) -> i64
+    (if (and (fx> j i) (fx= (byte buf (fx- j 1)) 13)) (fx- j 1) j))
+
+  ;; Splits s on every occurrence of non-empty sep (returns tail as a single piece if sep is empty).
+  (def split-on ((s str) (sep str) (i i64) (acc (list str))) -> (list str)
+    (let ((sl (len sep)))
+      (if (fx<= sl 0)
+        (reverse (cons (sub s i (len s)) acc))
+        (let ((k (string-find s sep i)))
+          (if (fx< k 0) (reverse (cons (sub s i (len s)) acc)) (split-on s sep (fx+ k sl) (cons (sub s i k) acc)))))))
+
+  ;; Line starts of LF-only text.
+  (def ls-lf ((s str) (i i64) (acc (list i64))) -> (list i64)
+    (let ((j (bytes-find-byte s i 10)))
+      (if (fx< j 0) acc (ls-lf s (fx+ j 1) (cons (fx+ j 1) acc)))))
+
+  ;; Line starts of text that may hold CR, CRLF and LF terminators.
+  (def ls-any ((s str) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (cond
+      ((fx>= i n) acc)
+      ((fx= (byte s i) 10) (ls-any s (fx+ i 1) n (cons (fx+ i 1) acc)))
+      ((fx= (byte s i) 13)
+       (let ((k (if (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 10)) (fx+ i 2) (fx+ i 1))))
+         (ls-any s k n (cons k acc))))
+      (t (ls-any s (fx+ i 1) n acc))))
+
+  ;; Index of the line containing byte offset off (0 when ls is empty).
+  (def line-of ((ls (vec i64)) (off i64)) -> i64
+    (if (fx<= (len ls) 0) 0 (line-bs ls off 0 (fx- (len ls) 1))))
+
+  ;; Binary search for the last line start <= off.
+  (def- line-bs ((ls (vec i64)) (off i64) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi)
+      lo
+      (let ((mid (fxshr (fx+ (fx+ lo hi) 1) 1)))
+        (if (fx<= (at ls mid) off) (line-bs ls off mid hi) (line-bs ls off lo (fx- mid 1))))))
+
+  ;; End of line ln's content, before its terminator (clamped to [0, len s] for malformed line-start tables).
+  (def line-content-end ((s str) (ls (vec i64)) (ln i64)) -> i64
+    (let ((sn (len s)) (n (len ls)))
+      (if (or (fx<= n 0) (fx< ln 0) (fx>= (fx+ ln 1) n))
+        sn
+        (let ((lo (clamp (at ls ln) 0 sn))
+              (nx (clamp (at ls (fx+ ln 1)) 0 sn)))
+          (cond
+            ((fx<= nx lo) lo)
+            ((and (fx>= (fx- nx 2) lo) (fx= (byte s (fx- nx 1)) 10) (fx= (byte s (fx- nx 2)) 13)) (fx- nx 2))
+            (t (fx- nx 1)))))))
+
+  ;; Code units of encoding enc in s[i..e); an invalid byte counts as one U+FFFD unit, a truncated sequence as none.
+  (def units ((s str) (i i64) (e i64) (enc i64) (acc i64)) -> i64
+    (cond
+      ((fx>= i e) acc)
+      ((fx= enc 8) (fx+ acc (fx- e i)))
+      ((fx< (byte s i) 128) (units s (fx+ i 1) e enc (fx+ acc 1)))
+      (t
+       (let ((k (scan/utf8-len s i (len s))))
+         (cond
+           ((fx= k 0) (units s (fx+ i 1) e enc (fx+ acc 1)))
+           ((fx> (fx+ i k) e) acc)
+           (t (units s (fx+ i k) e enc (fx+ acc (if (and (fx= k 4) (fx= enc 16)) 2 1)))))))))
+
+  ;; LSP position cursor (offset . (line . character)) at offset off0 (clamped to the text), counted on from cursor st
+  ;; on st's line at or after it (no line search), else from the line start: offset-to-pos in time linear in a long
+  ;; line across ascending offsets that never split a code point (token and form bounds never do).
+  (def span-pos-step ((s str) (ls (vec i64)) (off0 i64) (enc i64) (st (pair i64 (pair i64 i64)))) -> (pair i64 (pair i64 i64))
+    (if (fx<= (len ls) 0)
+      (cons 0 (cons 0 0))
+      (let* ((sn (len s))
+             (off (clamp off0 0 sn))
+             (p (clamp (car st) 0 sn))
+             (ln (car (cdr st))))
+        (if (and (fx>= off p) (or (fx>= (fx+ ln 1) (len ls)) (fx< off (clamp (at ls (fx+ ln 1)) 0 sn))))
+          (cons off (cons ln (units s p off enc (cdr (cdr st)))))
+          (let ((k (line-of ls off))) (cons off (cons k (units s (clamp (at ls k) 0 off) off enc 0))))))))
+
+  ;; (start . end) LSP positions of the [start, end) spans of xs (ascending, never splitting a code point), by one
+  ;; cursor walk (span-pos-step): many spans on one long line cost time linear in the line.
+  (def (span-poss a) ((s str) (ls (vec i64)) (xs (list a)) (s-of (fn (a) i64)) (e-of (fn (a) i64)) (enc i64))
+    -> (list (pair (pair i64 i64) (pair i64 i64)))
+    (span-poss-loop s ls xs s-of e-of enc (cons 0 (cons 0 0)) nil))
+
+  ;; span-poss over the remaining items from cursor st.
+  (def- (span-poss-loop a) ((s str) (ls (vec i64)) (xs (list a)) (s-of (fn (a) i64)) (e-of (fn (a) i64)) (enc i64)
+                            (st (pair i64 (pair i64 i64))) (acc (list (pair (pair i64 i64) (pair i64 i64)))))
+    -> (list (pair (pair i64 i64) (pair i64 i64)))
+    (if (null xs)
+      (reverse acc)
+      (let* ((a (span-pos-step s ls (funcall s-of (car xs)) enc st))
+             (b (span-pos-step s ls (funcall e-of (car xs)) enc a)))
+        (span-poss-loop s ls (cdr xs) s-of e-of enc b (cons (cons (cdr a) (cdr b)) acc)))))
+
+  ;; True for definition kinds that carry effects.
+  (def fn-kind-p ((k str)) -> bool
+    (or (equal k "def") (equal k "def-") (equal k "defun") (equal k "defun-local") (equal k "extern-c")))
+
+  ;; True when name is module-qualified (a '/' strictly inside it), as resolve treats it.
+  (def qual-name-p ((name str)) -> bool
+    (let ((k (string-find name "/" 0))) (and (fx> k 0) (fx< k (fx- (len name) 1)))))
+
+  ;; Byte offset after want code units from i, stopping at e; a target inside a code point floors to its start.
+  (def walk-units ((s str) (i i64) (e i64) (enc i64) (want i64)) -> i64
+    (cond
+      ((or (fx<= want 0) (fx>= i e)) i)
+      ((fx= enc 8) (if (fx>= want (fx- e i)) e (utf8-floor s i (fx+ i want))))
+      ((fx< (byte s i) 128) (walk-units s (fx+ i 1) e enc (fx- want 1)))
+      (t
+       (let* ((k0 (scan/utf8-len s i (len s)))
+              (k (if (fx= k0 0) 1 k0))
+              (u (if (and (fx= k 4) (fx= enc 16)) 2 1)))
+         (if (or (fx> u want) (fx> (fx+ i k) e)) i (walk-units s (fx+ i k) e enc (fx- want u)))))))
+
+  ;; Copies plain runs and decoded escapes from i into one buffer (seg starts the pending plain run); a list cell and
+  ;; a one-byte string per escape held 250 MB for 8 MB of %41. The 64 MiB check mirrors the old string-join limit.
+  (def pct-loop ((s str) (i i64) (n i64) (seg i64) (out !strbuf)) -> (r/Result str str)
+    (if (fx>= i n)
+      (let (((done !strbuf) (strbuf-push-slice! out s seg i)))
+        (if (and (fx> seg 0) (fx> (strbuf-len done) 67108864))
+          (error "String length limit exceeded (limit 67108864 bytes)\n")
+          (let ((res (strbuf-to-str done)))
+            (if (valid-utf8-p res) (r/Ok res) (r/Err "URI path is not valid UTF-8")))))
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx< b 32) (fx= b 127)) (r/Err "control character in URI"))
+          ((fx= b 37)
+           (let ((hi (if (fx< (fx+ i 2) n) (_cu/hex-val (byte s (fx+ i 1))) -1))
+                 (lo (if (fx< (fx+ i 2) n) (_cu/hex-val (byte s (fx+ i 2))) -1)))
+             (if (or (fx< hi 0) (fx< lo 0))
+               (r/Err "malformed percent-escape in URI")
+               (let ((v (fx+ (fxshl hi 4) lo)))
+                 (cond
+                   ((fx= v 0) (r/Err "NUL byte in URI"))
+                   ((fx= v 47) (r/Err "encoded '/' in URI path"))
+                   ((or (fx< v 32) (fx= v 127)) (r/Err "control character in URI"))
+                   (t (pct-loop s (fx+ i 3) n (fx+ i 3) (strbuf-push-byte! (strbuf-push-slice! out s seg i) v))))))))
+          (t (pct-loop s (fx+ i 1) n seg out))))))
+
+  ;; True when a decoded path holds a "." or ".." segment.
+  (def dot-seg-p ((segs (list str))) -> bool
+    (cond
+      ((null segs) nil)
+      ((or (equal (car segs) ".") (equal (car segs) "..")) t)
+      (t (dot-seg-p (cdr segs)))))
+
+  ;; True for bytes a file URI path keeps verbatim (RFC 3986 unreserved plus '/').
+  (def- uri-keep-p ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (digit-p b)
+        (fx= b 45) (fx= b 46) (fx= b 95) (fx= b 126) (fx= b 47)))
+
+  ;; Percent-encodes s[i..n) into acc.
+  (def pct-enc-loop ((s str) (i i64) (n i64) (seg i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= i n) (if (fx> i seg) (cons (sub s seg i) acc) acc))
+      ((uri-keep-p (byte s i)) (pct-enc-loop s (fx+ i 1) n seg acc))
+      (t
+       (let ((b (byte s i)))
+         (pct-enc-loop s (fx+ i 1) n (fx+ i 1)
+           (cons (cat "%" (_cu/hex-char (fxshr b 4)) (_cu/hex-char (fxand b 15))) (if (fx> i seg) (cons (sub s seg i) acc) acc)))))))
+
+  ;; Validates dotted module segments like the compiler does (at most 8, identifier charset, no empty segment).
+  (def mod-name-loop ((s str) (i i64) (n i64) (seg i64) (cnt i64)) -> bool
+    (if (fx>= i n)
+      (and (fx> seg 0) (fx<= cnt 8))
+      (let ((c (byte s i)))
+        (cond
+          ((fx= c 46) (and (fx> seg 0) (fx< cnt 8) (mod-name-loop s (fx+ i 1) n 0 (fx+ cnt 1))))
+          ((fx= seg 0) (and (_cu/id-start? c) (mod-name-loop s (fx+ i 1) n 1 cnt)))
+          ((or (_cu/id-start? c) (digit-p c) (fx= c 45)) (mod-name-loop s (fx+ i 1) n (fx+ seg 1) cnt))
+          (t nil)))))
+
+  ;; Splits a validated module name on '.'.
+  (def dot-split ((s str) (i i64) (n i64) (seg i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= i n) (reverse (cons (sub s seg n) acc)))
+      ((fx= (byte s i) 46) (dot-split s (fx+ i 1) n (fx+ i 1) (cons (sub s seg i) acc)))
+      (t (dot-split s (fx+ i 1) n seg acc))))
+
+  ;; Index just past the delimiter term closing a token whose body starts at i, or -1 when unterminated; a
+  ;; backslash escapes the next byte, as in try-parse-lisp.
+  (def delim-end ((s str) (i i64) (n i64) (term i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((fx= (byte s i) term) (fx+ i 1))
+      ((fx= (byte s i) 92) (if (fx>= (fx+ i 1) n) -1 (delim-end s (fx+ i 2) n term)))
+      (t (delim-end s (fx+ i 1) n term))))
+
+  ;; Decodes reader escapes (\n \t \r, otherwise the escaped byte itself) of a string or |symbol| body.
+  (def unescape ((raw str)) -> str
+    (if (fx< (bytes-find-byte raw 0 92) 0) raw (unesc-loop raw 0 (len raw) 0 nil 0)))
+
+  ;; Copies plain runs and decoded escapes from i; k counts the fragments since the last collapse, so every 64 of
+  ;; them become one fragment.
+  (def- unesc-loop ((s str) (i i64) (n i64) (seg i64) (acc (list str)) (k i64)) -> str
+    (cond
+      ((fx>= i n) (cat-rev (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+      ((and (fx= (byte s i) 92) (fx< (fx+ i 1) n))
+       (let* ((c (byte s (fx+ i 1)))
+              (rep (cond ((fx= c 110) "\n") ((fx= c 116) "\t") ((fx= c 114) "\r") (t (bytes-byte c))))
+              (run (fx> i seg))
+              (acc1 (cons rep (if run (cons (sub s seg i) acc) acc)))
+              (k1 (fx+ k (if run 2 1))))
+         (if (fx< k1 64)
+           (unesc-loop s (fx+ i 2) n (fx+ i 2) acc1 k1)
+           (unesc-loop s (fx+ i 2) n (fx+ i 2) (collapse-top acc1 k1 nil) 0))))
+      (t (unesc-loop s (fx+ i 1) n seg acc k))))
+
+  ;; Index of the LF ending a comment that starts before i (or n).
+  (def comment-end ((s str) (i i64) (n i64)) -> i64
+    (let ((k (bytes-find-byte s i 10)))
+      (if (fx< k 0) n k)))
+
+  ;; Text of the ;; comment lines directly above byte off (no blank line between), never above bound, capped at 8 KiB.
+  (def docblock ((s str) (ls (vec i64)) (off i64) (bound i64)) -> str
+    (if (fx<= (len ls) 0)
+      ""
+      (let* ((sn (len s))
+             (c-off (clamp off 0 sn))
+             (ln (line-of ls c-off))
+             (st (clamp (at ls ln) 0 c-off)))
+        (if (fx< (skip-blanks s st c-off) c-off) "" (clip (doc-lines s ls (fx- ln 1) bound nil 0) 8192)))))
+
+  ;; Collects comment lines upward from line k, stopping once accumulated bytes reach 8 KiB.
+  (def- doc-lines ((s str) (ls (vec i64)) (k i64) (bound i64) (acc (list str)) (bytes i64)) -> str
+    (if (or (fx< k 0) (fx< (at ls k) bound) (fx>= bytes 8192))
+      (string-join acc "\n")
+      (let* ((sn (len s))
+             (st (clamp (at ls k) 0 sn))
+             (en (clamp (line-content-end s ls k) st sn))
+             (j (skip-blanks s st en)))
+        (if (and (fx< j en) (fx= (byte s j) 59))
+          (let ((txt (comment-text s j en)))
+            (doc-lines s ls (fx- k 1) bound (cons txt acc) (fx+ bytes (fx+ (len txt) 1))))
+          (string-join acc "\n")))))
+
+  ;; Comment text without its leading semicolons, one following space and trailing whitespace.
+  (def- comment-text ((s str) (j i64) (en i64)) -> str
+    (let* ((k (skip-semis s j en))
+           (k2 (if (and (fx< k en) (fx= (byte s k) 32)) (fx+ k 1) k)))
+      (sub s k2 (trim-end s k2 en))))
+
+  ;; Index after a run of ';' bytes.
+  (def- skip-semis ((s str) (i i64) (e i64)) -> i64
+    (if (and (fx< i e) (fx= (byte s i) 59)) (skip-semis s (fx+ i 1) e) i))
+
+  ;; First line of s.
+  (def first-line ((s str)) -> str
+    (let ((k (bytes-find-byte s 0 10)))
+      (strip-cr (if (fx< k 0) s (sub s 0 k)))))
+
+  ;; Last line of s that starts with "{" (the CLI's --json summary), or "".
+  (def json-line ((lines (list str)) (best str)) -> str
+    (cond
+      ((null lines) best)
+      ((starts-with (car lines) "{") (json-line (cdr lines) (strip-cr (car lines))))
+      (t (json-line (cdr lines) best))))
+
+  ;; Text between the first occurrence of open and the following close in s, or "".
+  (def between ((s str) (open str) (close str)) -> str
+    (let* ((a (string-find s open 0))
+           (b (if (fx< a 0) -1 (string-find s close (fx+ a (len open))))))
+      (if (fx< b 0) "" (sub s (fx+ a (len open)) b))))
+
+  ;; Directory part of a path ("" without a slash).
+  (def dir-of ((p str)) -> str
+    (let ((k (_cu/last-slash p (fx- (len p) 1))))
+      (cond
+        ((fx< k 0) "")
+        ((fx= k 0) "/")
+        (t (sub p 0 k)))))
+
+  ;; True when p[i..n) contains no "." or ".." path segment between '/' separators.
+  (def- no-dot-segs-loop ((p str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let* ((sl (bytes-find-byte p i 47))
+             (e (if (fx< sl 0) n sl))
+             (seg-len (fx- e i)))
+        (cond
+          ((and (fx= seg-len 1) (fx= (byte p i) 46)) nil)
+          ((and (fx= seg-len 2) (fx= (byte p i) 46) (fx= (byte p (fx+ i 1)) 46)) nil)
+          (t (no-dot-segs-loop p (fx+ e 1) n))))))
+
+  ;; True for an absolute directory path free of control bytes and "." / ".." traversal segments.
+  (def safe-abs-dir-p ((p str)) -> bool
+    (let ((n (len p)))
+      (and (fx> n 0) (fx= (byte p 0) 47) (not (ctl-in-p p 0 n)) (no-dot-segs-loop p 1 n))))
+
+  ;; Splices nt into text[lo..hi) unless bounds are invalid or the result exceeds body-cap (32 MiB).
+  (def splice-bounded ((text str) (lo i64) (hi i64) (nt str)) -> str
+    (let ((n (len text)))
+      (if (or (fx< lo 0) (fx< hi lo) (fx> hi n))
+        text
+        (let ((base (fx- n (fx- hi lo))))
+          (if (fx> (len nt) (fx- (body-cap) base))
+            text
+            (cat (sub text 0 lo) nt (sub text hi n)))))))
+
+  ;; Capability list option kept only when it is a plain comma list of capability names starting with a letter.
+  (def safe-caps ((s str)) -> str
+    (if (and (fx> (len s) 0) (fx>= (byte s 0) 97) (fx<= (byte s 0) 122) (caps-chars-p s 0 (len s))) s ""))
+
+  ;; True when s[i..n) holds only lowercase letters, '-' and ','.
+  (def- caps-chars-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((let ((b (byte s i))) (or (and (fx>= b 97) (fx<= b 122)) (fx= b 45) (fx= b 44))) (caps-chars-p s (fx+ i 1) n))
+      (t nil)))
+
+  ;; CompletionItemKind of a definition kind.
+  (def completion-kind ((sk i64)) -> i64
+    (cond
+      ((fx= sk 12) 3)
+      ((fx= sk 23) 22)
+      ((fx= sk 10) 13)
+      ((fx= sk 22) 20)
+      ((fx= sk 9) 4)
+      ((fx= sk 8) 5)
+      ((fx= sk 6) 2)
+      ((fx= sk 26) 25)
+      ((fx= sk 2) 9)
+      (t 6)))
+
+  ;; True for bytes that end a symbol (reader delimiters).
+  (def- delim-byte-p ((b i64)) -> bool
+    (or (_cu/ws? b) (fx= b 34) (fx= b 39) (fx= b 40) (fx= b 41) (fx= b 44) (fx= b 59) (fx= b 96)))
+
+  ;; Start of the symbol prefix that ends at off.
+  (def prefix-start ((s str) (i i64)) -> i64
+    (if (and (fx> i 0) (not (delim-byte-p (byte s (fx- i 1))))) (prefix-start s (fx- i 1)) i))
+
+  ;; One completion candidate: label, kind, detail, documentation and sort group.
+  (struct Cand (label str) (kind i64) (detail str) (doc str) (group str))
+
+  ;; Adds a candidate when its label extends the prefix and is new.
+  (def cand-add ((acc (pair (map str bool) (list Cand))) (pfx str) (c Cand)) -> (pair (map str bool) (list Cand))
+    (if (or (has (car acc) (cand-label c)) (not (starts-with (string-downcase (cand-label c)) pfx)))
+      acc
+      (cons (put (car acc) (cand-label c) t) (cons c (cdr acc)))))
+
+  ;; Local names as candidates.
+  (def cands-locals ((xs (list str)) (pfx str) (acc (pair (map str bool) (list Cand)))) -> (pair (map str bool) (list Cand))
+    (if (null xs) acc (cands-locals (cdr xs) pfx (cand-add acc pfx (make-cand (car xs) 6 "local" "" "0")))))
+
+  ;; Name of a position encoding.
+  (def enc-name ((enc i64)) -> str
+    (cond
+      ((fx= enc 8) "utf-8")
+      ((fx= enc 32) "utf-32")
+      (t "utf-16")))
+
+  ;; Deepest accepted container nesting of a decoded JSON document.
+  (def json-max-depth () -> i64 64)
+
+  ;; Prepends xs, reversed, onto acc.
+  (def (rev-onto a) ((xs (list a)) (acc (list a))) -> (list a)
+    (if (null xs) acc (rev-onto (cdr xs) (cons (car xs) acc))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Balanced chunk rope for O(N + K log N) multi-edit didChange application
+  ;; ---------------------------------------------------------------------------
+
+  ;; Immutable AVL rope over <= 4 KiB UTF-8-aligned chunks caching byte length, LSP line breaks (\r, \r\n, \n),
+  ;; UTF-16/UTF-32 code-unit counts, and boundary LF/CR flags so CRLF joins stay exact across chunk splits.
+  (data EditRope
+    (EREmpty)
+    (ERLeaf (s str) (n i64) (brks i64) (u16 i64) (u32 i64) (slf bool) (ecr bool))
+    (ERNode (l EditRope) (r EditRope) (n i64) (brks i64) (u16 i64) (u32 i64) (slf bool) (ecr bool) (h i64)))
+
+  ;; Byte length of an EditRope.
+  (def- er-len ((t EditRope)) -> i64
+    (match t ((EREmpty) 0) ((ERLeaf _ n _ _ _ _ _) n) ((ERNode _ _ n _ _ _ _ _ _) n)))
+
+  ;; Line-break count of an EditRope.
+  (def- er-brks ((t EditRope)) -> i64
+    (match t ((EREmpty) 0) ((ERLeaf _ _ b _ _ _ _) b) ((ERNode _ _ _ b _ _ _ _ _) b)))
+
+  ;; UTF-16 code-unit count of an EditRope.
+  (def- er-u16 ((t EditRope)) -> i64
+    (match t ((EREmpty) 0) ((ERLeaf _ _ _ u _ _ _) u) ((ERNode _ _ _ _ u _ _ _ _) u)))
+
+  ;; UTF-32 code-unit count of an EditRope.
+  (def- er-u32 ((t EditRope)) -> i64
+    (match t ((EREmpty) 0) ((ERLeaf _ _ _ _ u _ _) u) ((ERNode _ _ _ _ _ u _ _ _) u)))
+
+  ;; True when an EditRope begins with LF (byte 10).
+  (def- er-slf ((t EditRope)) -> bool
+    (match t ((EREmpty) nil) ((ERLeaf _ _ _ _ _ slf _) slf) ((ERNode _ _ _ _ _ _ slf _ _) slf)))
+
+  ;; True when an EditRope ends with CR (byte 13).
+  (def- er-ecr ((t EditRope)) -> bool
+    (match t ((EREmpty) nil) ((ERLeaf _ _ _ _ _ _ ecr) ecr) ((ERNode _ _ _ _ _ _ _ ecr _) ecr)))
+
+  ;; AVL height of an EditRope.
+  (def- er-h ((t EditRope)) -> i64
+    (match t ((EREmpty) 0) ((ERLeaf _ _ _ _ _ _ _) 1) ((ERNode _ _ _ _ _ _ _ _ h) h)))
+
+  ;; Counts LF bytes in s from i (fast path when s holds no CR).
+  (def- er-count-lf ((s str) (i i64) (acc i64)) -> i64
+    (let ((j (bytes-find-byte s i 10)))
+      (if (fx< j 0) acc (er-count-lf s (fx+ j 1) (fx+ acc 1)))))
+
+  ;; Counts LSP line breaks (\n, \r\n, \r) in s[i..n).
+  (def- er-count-any ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (cond
+      ((fx>= i n) acc)
+      ((fx= (byte s i) 10) (er-count-any s (fx+ i 1) n (fx+ acc 1)))
+      ((fx= (byte s i) 13)
+       (let ((k (if (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 10)) (fx+ i 2) (fx+ i 1))))
+         (er-count-any s k n (fx+ acc 1))))
+      (t (er-count-any s (fx+ i 1) n acc))))
+
+  ;; Builds a single leaf for s (EREmpty when empty).
+  (def- er-leaf ((s str)) -> EditRope
+    (let ((n (len s)))
+      (if (fx= n 0)
+        (EREmpty)
+        (let* ((brks (if (fx< (bytes-find-byte s 0 13) 0) (er-count-lf s 0 0) (er-count-any s 0 n 0)))
+               (asc (fx>= (bytes-find-non-ascii s 0) n))
+               (u16 (if asc n (units s 0 n 16 0)))
+               (u32 (if asc n (units s 0 n 32 0))))
+          (ERLeaf s n brks u16 u32 (fx= (byte s 0) 10) (fx= (byte s (fx- n 1)) 13))))))
+
+  ;; Combines two ropes into one node, adjusting line breaks for a CRLF straddling the join.
+  (def- er-mk ((l EditRope) (r EditRope)) -> EditRope
+    (match l
+      ((EREmpty) r)
+      (_ (match r
+           ((EREmpty) l)
+           (_ (let* ((jc (if (and (er-ecr l) (er-slf r)) 1 0))
+                     (brks (fx- (fx+ (er-brks l) (er-brks r)) jc)))
+                (ERNode l r (fx+ (er-len l) (er-len r)) brks (fx+ (er-u16 l) (er-u16 r))
+                  (fx+ (er-u32 l) (er-u32 r)) (er-slf l) (er-ecr r) (fx+ 1 (max-i (er-h l) (er-h r))))))))))
+
+  ;; Rebalances two ropes whose heights differ by at most 2.
+  (def- er-bal ((l EditRope) (r EditRope)) -> EditRope
+    (let ((hl (er-h l)) (hr (er-h r)))
+      (cond
+        ((fx> hl (fx+ hr 1))
+         (match l
+           ((ERNode ll lr _ _ _ _ _ _ _)
+            (if (fx>= (er-h ll) (er-h lr))
+              (er-mk ll (er-mk lr r))
+              (match lr
+                ((ERNode lrl lrr _ _ _ _ _ _ _) (er-mk (er-mk ll lrl) (er-mk lrr r)))
+                (_ (er-mk l r)))))
+           (_ (er-mk l r))))
+        ((fx> hr (fx+ hl 1))
+         (match r
+           ((ERNode rl rr _ _ _ _ _ _ _)
+            (if (fx>= (er-h rr) (er-h rl))
+              (er-mk (er-mk l rl) rr)
+              (match rl
+                ((ERNode rll rlr _ _ _ _ _ _ _) (er-mk (er-mk l rll) (er-mk rlr rr)))
+                (_ (er-mk l r)))))
+           (_ (er-mk l r))))
+        (t (er-mk l r)))))
+
+  ;; Joins two EditRopes of arbitrary height in O(|h(l)-h(r)|), coalescing small adjacent leaves.
+  (def- er-join ((l EditRope) (r EditRope)) -> EditRope
+    (match l
+      ((EREmpty) r)
+      ((ERLeaf sl nl _ _ _ _ _)
+       (match r
+         ((EREmpty) l)
+         ((ERLeaf sr nr _ _ _ _ _) (if (fx<= (fx+ nl nr) 2048) (er-leaf (cat sl sr)) (er-mk l r)))
+         ((ERNode rl rr _ _ _ _ _ _ _) (if (fx> (er-h r) 2) (er-bal (er-join l rl) rr) (er-bal l r)))))
+      ((ERNode ll lr _ _ _ _ _ _ _)
+       (match r
+         ((EREmpty) l)
+         (_ (cond
+              ((fx> (er-h l) (fx+ (er-h r) 1)) (er-bal ll (er-join lr r)))
+              ((fx> (er-h r) (fx+ (er-h l) 1))
+               (match r ((ERNode rl rr _ _ _ _ _ _ _) (er-bal (er-join l rl) rr)) (_ (er-bal l r))))
+              (t (er-mk l r))))))))
+
+  ;; Slices s into <= 4 KiB UTF-8-aligned leaves, collected in reverse.
+  (def- er-chunk-loop ((s str) (i i64) (n i64) (acc (list EditRope))) -> (list EditRope)
+    (if (fx>= i n)
+      (reverse acc)
+      (let* ((e0 (min-i n (fx+ i 4096)))
+             (e1 (if (fx< e0 n) (utf8-floor s i e0) e0))
+             (e2 (if (fx<= e1 i) e0 e1))
+             (e (if (and (fx< e2 n) (fx> (fx- e2 i) 1) (fx= (byte s (fx- e2 1)) 13) (fx= (byte s e2) 10))
+                  (fx- e2 1)
+                  e2)))
+        (er-chunk-loop s e n (cons (er-leaf (sub s i e)) acc)))))
+
+  ;; Builds a balanced EditRope from leaves[lo..hi).
+  (def- er-build-vec ((v (vec EditRope)) (lo i64) (hi i64)) -> EditRope
+    (let ((cnt (fx- hi lo)))
+      (cond
+        ((fx<= cnt 0) (EREmpty))
+        ((fx= cnt 1) (at v lo))
+        (t (let ((mid (fx+ lo (fxshr cnt 1))))
+             (er-mk (er-build-vec v lo mid) (er-build-vec v mid hi)))))))
+
+  ;; Converts s into a balanced EditRope in O(len s).
+  (def er-from-str ((s str)) -> EditRope
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) (EREmpty))
+        ((fx<= n 4096) (er-leaf s))
+        (t (let ((v (apply vec (er-chunk-loop s 0 n nil))))
+             (er-build-vec v 0 (len v)))))))
+
+  ;; Collects leaves of t right-to-left onto acc so acc is in forward order.
+  (def- er-collect ((t EditRope) (acc (list str))) -> (list str)
+    (match t
+      ((EREmpty) acc)
+      ((ERLeaf s _ _ _ _ _ _) (cons s acc))
+      ((ERNode l r _ _ _ _ _ _ _) (er-collect l (er-collect r acc)))))
+
+  ;; Materializes an EditRope back to a single string in O(len).
+  (def er-to-str ((t EditRope)) -> str
+    (let ((xs (er-collect t nil)))
+      (cond ((null xs) "") ((null (cdr xs)) (car xs)) (t (string-join xs "")))))
+
+  ;; Splits t at byte offset off in O(log N).
+  (def- er-split ((t EditRope) (off i64)) -> (pair EditRope EditRope)
+    (cond
+      ((fx<= off 0) (cons (EREmpty) t))
+      ((fx>= off (er-len t)) (cons t (EREmpty)))
+      (t (match t
+           ((EREmpty) (cons (EREmpty) (EREmpty)))
+           ((ERLeaf s n _ _ _ _ _) (cons (er-leaf (sub s 0 off)) (er-leaf (sub s off n))))
+           ((ERNode l r _ _ _ _ _ _ _)
+            (let ((ln (er-len l)))
+              (cond
+                ((fx= off ln) (cons l r))
+                ((fx< off ln) (let ((p (er-split l off))) (cons (car p) (er-join (cdr p) r))))
+                (t (let ((p (er-split r (fx- off ln)))) (cons (er-join l (car p)) (cdr p)))))))))))
+
+  ;; Byte at offset off in t in O(log N).
+  (def- er-byte-at ((t EditRope) (off i64)) -> i64
+    (match t
+      ((EREmpty) 0)
+      ((ERLeaf s _ _ _ _ _ _) (byte s off))
+      ((ERNode l r _ _ _ _ _ _ _)
+       (let ((ln (er-len l)))
+         (if (fx< off ln) (er-byte-at l off) (er-byte-at r (fx- off ln)))))))
+
+  ;; Byte offset right after the k-th line break (k >= 1) inside leaf string s[i..n).
+  (def- er-leaf-line-start ((s str) (i i64) (n i64) (k i64)) -> i64
+    (cond
+      ((or (fx<= k 0) (fx>= i n)) i)
+      ((fx= (byte s i) 10) (er-leaf-line-start s (fx+ i 1) n (fx- k 1)))
+      ((fx= (byte s i) 13)
+       (let ((nx (if (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 10)) (fx+ i 2) (fx+ i 1))))
+         (er-leaf-line-start s nx n (fx- k 1))))
+      (t (er-leaf-line-start s (fx+ i 1) n k))))
+
+  ;; Fast LF-only leaf line start when leaf holds no CR.
+  (def- er-leaf-lf-start ((s str) (i i64) (k i64)) -> i64
+    (if (fx<= k 0)
+      i
+      (let ((j (bytes-find-byte s i 10)))
+        (if (fx< j 0) (len s) (er-leaf-lf-start s (fx+ j 1) (fx- k 1))))))
+
+  ;; Byte offset where line ln starts in t (O(log N)).
+  (def- er-line-start ((t EditRope) (ln i64)) -> i64
+    (cond
+      ((fx<= ln 0) 0)
+      ((fx> ln (er-brks t)) (er-len t))
+      (t (match t
+           ((EREmpty) 0)
+           ((ERLeaf s n _ _ _ _ _)
+            (if (fx< (bytes-find-byte s 0 13) 0) (er-leaf-lf-start s 0 ln) (er-leaf-line-start s 0 n ln)))
+           ((ERNode l r _ _ _ _ _ _ _)
+            (let ((lb (er-brks l))
+                  (jc (if (and (er-ecr l) (er-slf r)) 1 0)))
+              (cond
+                ((or (fx< ln lb) (and (fx= ln lb) (fx= jc 0))) (er-line-start l ln))
+                ((and (fx= ln lb) (fx= jc 1)) (fx+ (er-len l) 1))
+                (t (fx+ (er-len l) (er-line-start r (fx+ (fx- ln lb) jc)))))))))))
+
+  ;; Largest offset in [lo, i] of t not inside a UTF-8 sequence.
+  (def- er-utf8-floor ((t EditRope) (lo i64) (i i64)) -> i64
+    (if (and (fx> i lo) (fx< i (er-len t)) (fx= (fxand (er-byte-at t i) 192) 128))
+      (er-utf8-floor t lo (fx- i 1))
+      i))
+
+  ;; Walks want UTF-16/UTF-32 code units within byte range [lo, hi) of t (rooted at byte base), returning (offset . rem).
+  (def- er-walk-units ((t EditRope) (base i64) (lo i64) (hi i64) (enc i64) (want i64)) -> (pair i64 i64)
+    (cond
+      ((fx<= want 0) (cons lo 0))
+      ((fx>= lo hi) (cons hi want))
+      (t (match t
+           ((EREmpty) (cons lo want))
+           ((ERLeaf s n _ u16 u32 _ _)
+            (if (and (fx= lo base) (fx= hi (fx+ base n)))
+              (let ((cu (if (fx= enc 16) u16 u32)))
+                (if (fx<= cu want)
+                  (cons hi (fx- want cu))
+                  (cons (fx+ base (walk-units s 0 n enc want)) 0)))
+              (let* ((li (fx- lo base)) (le (fx- hi base)) (cu (units s li le enc 0)))
+                (if (fx<= cu want)
+                  (cons hi (fx- want cu))
+                  (cons (fx+ base (walk-units s li le enc want)) 0)))))
+           ((ERNode l r n _ u16 u32 _ _ _)
+            (let ((cu (if (fx= enc 16) u16 u32)))
+              (if (and (fx= lo base) (fx= hi (fx+ base n)) (fx<= cu want))
+                (cons hi (fx- want cu))
+                (let ((mid (fx+ base (er-len l))))
+                  (cond
+                    ((fx<= hi mid) (er-walk-units l base lo hi enc want))
+                    ((fx>= lo mid) (er-walk-units r mid lo hi enc want))
+                    (t (let ((r1 (er-walk-units l base lo mid enc want)))
+                         (if (fx<= (cdr r1) 0) r1 (er-walk-units r mid mid hi enc (cdr r1))))))))))))))
+
+  ;; Byte offset of LSP position (ln, ch) in EditRope t under encoding enc, matching pos-to-offset in O(log N).
+  (def er-pos-to-offset ((t EditRope) (ln i64) (ch i64) (enc i64)) -> i64
+    (let ((brks (er-brks t)))
+      (cond
+        ((fx< ln 0) 0)
+        ((fx> ln brks) (er-len t))
+        (t (let* ((ls (er-line-start t ln))
+                  (le (if (fx= ln brks)
+                        (er-len t)
+                        (let ((nx (er-line-start t (fx+ ln 1))))
+                          (if (and (fx>= (fx- nx 2) ls) (fx= (er-byte-at t (fx- nx 1)) 10) (fx= (er-byte-at t (fx- nx 2)) 13))
+                            (fx- nx 2)
+                            (fx- nx 1)))))
+                  (want (max-i ch 0)))
+             (cond
+               ((fx<= want 0) ls)
+               ((fx= enc 8) (if (fx>= want (fx- le ls)) le (er-utf8-floor t ls (fx+ ls want))))
+               (t (car (er-walk-units t 0 ls le enc want)))))))))
+
+  ;; Splices nt into byte span [lo, hi) of t unless bounds are invalid or result exceeds body-cap (32 MiB).
+  (def er-splice ((t EditRope) (lo i64) (hi i64) (nt str)) -> EditRope
+    (let ((n (er-len t)))
+      (if (or (fx< lo 0) (fx< hi lo) (fx> hi n))
+        t
+        (let ((base (fx- n (fx- hi lo))))
+          (if (fx> (len nt) (fx- (body-cap) base))
+            t
+            (let* ((p1 (er-split t lo))
+                   (p2 (er-split (cdr p1) (fx- hi lo))))
+              (er-join (er-join (car p1) (er-from-str nt)) (cdr p2))))))))
+
+  ;; LSP (line . character) of byte offset off0 under encoding enc (safe on empty or out-of-range line-starts).
+  (def offset-to-pos-u ((s str) (ls (vec i64)) (off0 i64) (enc i64)) -> (pair i64 i64)
+    (if (fx<= (len ls) 0)
+      (cons 0 0)
+      (let* ((sn (len s))
+             (off (clamp off0 0 sn))
+             (ln (line-of ls off))
+             (lo (clamp (at ls ln) 0 off)))
+        (cons ln (units s lo off enc 0)))))
+
+  ;; Byte offset of LSP position (ln, ch); out-of-range lines and malformed line-starts clamp to document bounds.
+  (def pos-to-offset-u ((s str) (ls (vec i64)) (ln i64) (ch i64) (enc i64)) -> i64
+    (let ((sn (len s)))
+      (cond
+        ((or (fx< ln 0) (fx<= (len ls) 0)) 0)
+        ((fx>= ln (len ls)) sn)
+        (t (let* ((lo (clamp (at ls ln) 0 sn))
+                  (hi (clamp (line-content-end s ls ln) lo sn)))
+             (walk-units s lo hi enc (max-i ch 0)))))))
+
+  ;; Relative file of a module name ("json" -> "json.aln"), or nil for a name the compiler would refuse.
+  (def module-rel-path-u ((name str)) -> (? str)
+    (let ((n (len name)))
+      (if (and (fx> n 0) (fx<= n 64) (mod-name-loop name 0 n 0 1))
+        (cat (string-join (dot-split name 0 n 0 nil) "/") ".aln")
+        nil)))
+
+  ;; Command line of a compiler check: one --json line on stdout, typecheck and capability check, no binary.
+  (def check-argv-u ((alien str) (lib str) (file str) (strict bool) (caps str)) -> (list str)
+    (append (list alien "--json")
+            (if (fx> (len lib) 0) (list "--lib-dir" lib) nil)
+            (if strict (list "--strict-types") nil)
+            (if (fx> (len caps) 0) (list "--caps" caps) nil)
+            (list "--file" file "--emit-air" "--out" "/dev/null")))
+
+  ;; Decodes a file:// URI (empty or localhost authority) to an absolute path, refusing remote hosts, queries,
+  ;; fragments, NUL, encoded slashes and "." or ".." segments.
+  (def uri-to-path-u ((uri str)) -> (r/Result str str)
+    (let ((n (len uri)))
+      (if (not (and (fx>= n 7) (equal (string-downcase (sub uri 0 7)) "file://")))
+        (r/Err "not a file:// URI")
+        (let* ((slash (string-find uri "/" 7))
+               (auth (if (fx< slash 0) (sub uri 7 n) (sub uri 7 slash))))
+          (cond
+            ((fx< slash 0) (r/Err "file URI has no path"))
+            ((not (or (fx= (len auth) 0) (equal (string-downcase auth) "localhost")))
+             (r/Err "file URI with a remote host is not supported"))
+            ((or (fx>= (string-find uri "?" slash) 0) (fx>= (string-find uri "#" slash) 0))
+             (r/Err "file URI with a query or fragment is not supported"))
+            (t
+             (match (pct-loop (sub uri slash n) 0 (fx- n slash) 0 (strbuf-new (fx- n slash)))
+               ((r/Err e) (r/Err e))
+               ((r/Ok p)
+                (if (dot-seg-p (path/split-segments p))
+                  (r/Err "'.' or '..' segment in file URI path")
+                  (r/Ok (path/normalize-lexical p))))))))))))

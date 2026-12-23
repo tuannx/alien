@@ -417,11 +417,20 @@
                           ((fx> dir 0) (fx* u size))
                           (t (fx- (fx* (fx+ u 1) size) 1)))
                     (fx+ 1 (fx/ sc 3))))))))
-  ;; First unit u, u + st, ... (at most n of them) whose position in the cycle is in m, or found-tag, plus checks done.
+  ;; First step u, u + st, ... (at most n steps) whose residue mod cyc lies in bitmask m, division-free (5 regs!).
+  ;; meta packs: cyc (0..6), um (7..13), sm (14..20), n (21..27), used (28..34).
+  (def- ucand-loop ((m i64) (u i64) (st i64) (meta i64)) -> (values i64 i64)
+    (let* ((cyc (fxand meta 127)) (um (fxand (fxshr meta 7) 127)) (sm (fxand (fxshr meta 14) 127))
+           (n (fxand (fxshr meta 21) 127)) (used (fxshr meta 28)))
+      (cond ((fx<= n 0) (values (found-tag) used))
+            ((bit? m um) (values u (fx+ used 1)))
+            (t (let* ((u2 (fx+ um sm)) (nu (if (fx>= u2 cyc) (fx- u2 cyc) u2)))
+                 (ucand-loop m (fx+ u st) st
+                   (fxor cyc (fxor (fxshl nu 7) (fxor (fxshl sm 14) (fxor (fxshl (fx- n 1) 21) (fxshl (fx+ used 1) 28)))))))))))
+  ;; Entry wrapper for division-free ucand (hoists pmod(u, cyc) and pmod(st, cyc) once before the loop).
   (def- ucand ((m i64) (u i64) (st i64) (cyc i64) (n i64) (used i64)) -> (values i64 i64)
-    (cond ((fx<= n 0) (values (found-tag) used))
-          ((bit? m (pmod u cyc)) (values u (fx+ used 1)))
-          (t (ucand m (fx+ u st) st cyc (fx- n 1) (fx+ used 1)))))
+    (let ((um (pmod u cyc)) (sm (pmod st cyc)))
+      (ucand-loop m u st (fxor cyc (fxor (fxshl um 7) (fxor (fxshl sm 14) (fxor (fxshl n 21) (fxshl used 28))))))))
   ;; Allowed time-of-day positions of an HOURLY, MINUTELY or SECONDLY rule using pre-unpacked masks.
   (def- tcount-m ((f i64) (hr i64) (mn i64) (sec i64)) -> i64
     (case f (4 (pop hr)) (5 (fx* (pop hr) (pop mn))) (else (fx* (pop hr) (fx* (pop mn) (pop sec))))))
@@ -432,7 +441,124 @@
   (def- tpos3? ((hr i64) (mn i64) (sec i64) (sod i64) (f i64)) -> bool
     (and (bit? hr (fx/ sod 3600)) (or (fx= f 4) (bit? mn (fxmod (fx/ sod 60) 60)))
          (or (fx< f 6) (bit? sec (fxmod sod 60)))))
-  ;; Joint INTERVAL and time-of-day solver for sub-daily rules with <= 256 allowed positions (all masks & anc hoisted).
+  ;; Precompute exact 59-bit Barrett reciprocal floor(2^59 / m) + 1 for m in 2..10000 (fits positive fixnum).
+  (def- barrett-r59 ((m i64)) -> i64
+    (if (fx<= m 1) 0 (fx+ (fx/ 576460752303423488 m) 1)))
+
+  ;; Exact unsigned quotient floor(x / m) for 0 <= x < 2^30 and 2 <= m <= 10000 via unboxed u64-mulhi (IR-verify clean!).
+  (defmacro b59-div (x r59)
+    `(let ((q# (u64-mulhi (u64-shl (u64 ,x) (u64 5)) (u64 ,r59)))) (if (fixnump q#) q# 0)))
+
+  ;; 6-register zero-spill, division-free inner loop over bitmask `mask` for g == 1, pp >= 2.
+  ;; cfg packs: pp (0..13), ustep (14..27), ubm (28..41), dir_neg (42), shape (43..44: 0->24/1, 1->1440/1, 2->86400/60, 3->86400/1).
+  (def- tj-mask-g1 ((mask i64) (base-v0 i64) (uc i64) (best i64) (r59 i64) (cfg i64)) -> i64
+    (if (fx= mask 0)
+      best
+      (let* ((pp (fxand cfg 16383))
+             (ustep (fxand (fxshr cfg 14) 16383))
+             (ubm (fxand (fxshr cfg 28) 16383))
+             (dneg (fxand (fxshr cfg 42) 1))
+             (shp (fxshr cfg 43))
+             (dd (cond ((fx= shp 0) 24) ((fx= shp 1) 1440) (t 86400)))
+             (k (i64-ctz mask))
+             (x (fx+ ubm (fx* k ustep)))
+             (dz (fx- x (fx* (b59-div x r59) pp)))
+             (koff (if (fx= shp 2) (fx* k 60) k))
+             (pp-dd (fx* pp dd))
+             (v0 (fx+ (if (fx= dneg 0) (fx+ base-v0 (fx* dz dd)) (fx- base-v0 (fx* dz dd))) koff))
+             (v
+               (cond
+                 ((fx= dneg 0) (if (fx< v0 uc) (fx+ v0 pp-dd) v0))
+                 ((fx> v0 uc) (fx- v0 pp-dd))
+                 (t v0)))
+             (nb
+               (cond
+                 ((fx= dneg 0) (if (fx< v best) v best))
+                 ((fx> v best) v)
+                 (t best))))
+        (tj-mask-g1 (fxand mask (fx- mask 1)) base-v0 uc nb r59 cfg))))
+
+  ;; Specialized forward (dir > 0) 6-reg zero-spill, division-free g == 1 loop for dd = 86400 (f = 6, stride 1 or 60).
+  (def- tj-mask-g1-fwd86k ((mask i64) (base-v0 i64) (uc i64) (best i64) (r59 i64) (cfg i64)) -> i64
+    (if (fx= mask 0) best
+      (let* ((pp (fxand cfg 16383))
+             (ustep (fxand (fxshr cfg 14) 16383))
+             (ubm (fxand (fxshr cfg 28) 16383))
+             (s60 (fxshr cfg 42))
+             (k (i64-ctz mask))
+             (x (fx+ ubm (fx* k ustep)))
+             (dz (fx- x (fx* (b59-div x r59) pp)))
+             (koff (if (fx= s60 0) k (fx* k 60)))
+             (v0 (fx+ (fx+ base-v0 (fx* dz 86400)) koff))
+             (v (if (fx< v0 uc) (fx+ v0 (fx* pp 86400)) v0)))
+        (tj-mask-g1-fwd86k (fxand mask (fx- mask 1)) base-v0 uc (if (fx< v best) v best) r59 cfg))))
+
+  ;; Outer hour/minute driver for g == 1, pp >= 2, delegating innermost mask to 6-reg zero-spill Barrett loop.
+  (def- tj-g1-hm ((hr i64) (mr i64) (m0 i64) (s0 i64) (z0-dd i64) (uc i64) (best i64) (r59 i64)
+                  (pp i64) (base-m i64) (step-m i64) (mstep i64) (f i64) (dneg i64) (s1-fix i64)) -> i64
+    (cond
+      ((fx= hr 0) best)
+      ((fx= f 4)
+       (let ((cfg (fxor pp (fxor (fxshl step-m 14) (fxor (fxshl base-m 28) (fxshl dneg 42))))))
+         (tj-mask-g1 hr z0-dd uc best r59 cfg)))
+      ((fx>= s1-fix 0)
+       (let* ((h (i64-ctz hr))
+              (hu (fx+ (fx* h (if (fx= f 5) 60 3600)) s1-fix))
+              (hbm (let ((x (fx+ base-m (fx* hu step-m)))) (fx- x (fx* (b59-div x r59) pp))))
+              (hv0 (fx+ z0-dd hu))
+              (nb (if (and (fx= f 6) (fx= dneg 0))
+                    (tj-mask-g1-fwd86k m0 hv0 uc best r59 (fxor pp (fxor (fxshl mstep 14) (fxor (fxshl hbm 28) (fxshl 1 42)))))
+                    (let ((shp (if (fx= f 5) 1 2)))
+                      (tj-mask-g1 m0 hv0 uc best r59 (fxor pp (fxor (fxshl mstep 14) (fxor (fxshl hbm 28) (fxor (fxshl dneg 42) (fxshl shp 43))))))))))
+         (tj-g1-hm (fxand hr (fx- hr 1)) m0 m0 s0 z0-dd uc nb r59 pp base-m step-m mstep f dneg s1-fix)))
+      ((fx= mr 0)
+       (tj-g1-hm (fxand hr (fx- hr 1)) m0 m0 s0 z0-dd uc best r59 pp base-m step-m mstep f dneg s1-fix))
+      (t
+       (let* ((h (i64-ctz hr)) (m (i64-ctz mr))
+              (hmu (fx+ (fx* h 3600) (fx* m 60)))
+              (hbm (let ((x (fx+ base-m (fx* hmu step-m)))) (fx- x (fx* (b59-div x r59) pp))))
+              (hv0 (fx+ z0-dd hmu))
+              (nb (if (fx= dneg 0)
+                    (tj-mask-g1-fwd86k s0 hv0 uc best r59 (fxor pp (fxor (fxshl step-m 14) (fxshl hbm 28))))
+                    (tj-mask-g1 s0 hv0 uc best r59 (fxor pp (fxor (fxshl step-m 14) (fxor (fxshl hbm 28) (fxor (fxshl 1 42) (fxshl 3 43)))))))))
+         (tj-g1-hm hr (fxand mr (fx- mr 1)) m0 s0 z0-dd uc nb r59 pp base-m step-m mstep f dneg s1-fix)))))
+
+  ;; Division-free Barrett loop for general g > 1 or pp == 1 over allowed (hr, mr, sr) bitmasks.
+  (def- tj-gen-loop ((hr i64) (mr i64) (sr i64) (m0 i64) (s0 i64) (hmu i64) (z0-dd i64) (uc i64) (best i64)
+                     (r-g i64) (r-pp i64) (g i64) (g-off i64) (pp i64) (base-m i64) (step-m i64) (dd i64) (dneg i64)) -> i64
+    (cond
+      ((fx= hr 0) best)
+      ((fx= mr 0)
+       (let* ((h2 (fxand hr (fx- hr 1))) (nh (lowbit h2)) (nm (lowbit m0))
+              (nhmu (cond ((fx= dd 24) nh) ((fx= dd 1440) (fx+ (fx* nh 60) nm)) (t (fx+ (fx* nh 3600) (fx* nm 60))))))
+         (tj-gen-loop h2 m0 s0 m0 s0 nhmu z0-dd uc best r-g r-pp g g-off pp base-m step-m dd dneg)))
+      ((fx= sr 0)
+       (let* ((h (i64-ctz hr)) (m2 (fxand mr (fx- mr 1))) (nm (lowbit m2))
+              (nhmu (if (fx= dd 1440) (fx+ (fx* h 60) nm) (fx+ (fx* h 3600) (fx* nm 60)))))
+         (tj-gen-loop hr m2 s0 m0 s0 nhmu z0-dd uc best r-g r-pp g g-off pp base-m step-m dd dneg)))
+      (t
+       (let* ((a (fx+ hmu (i64-ctz sr)))
+              (aoff (fx+ a g-off))
+              (qg (if (fx= g 1) a (b59-div aoff r-g)))
+              (ok (or (fx= g 1) (fx= (fx- aoff (fx* qg g)) 0))))
+         (if (not ok)
+           (tj-gen-loop hr mr (fxand sr (fx- sr 1)) m0 s0 hmu z0-dd uc best r-g r-pp g g-off pp base-m step-m dd dneg)
+           (let* ((dz (if (fx<= pp 1) 0 (let ((x (fx+ base-m (fx* qg step-m)))) (fx- x (fx* (b59-div x r-pp) pp)))))
+                  (pp-dd (fx* pp dd))
+                  (v0 (fx+ (if (fx= dneg 0) (fx+ z0-dd (fx* dz dd)) (fx- z0-dd (fx* dz dd))) a))
+                  (v
+                    (cond
+                      ((fx= dneg 0) (if (fx< v0 uc) (fx+ v0 pp-dd) v0))
+                      ((fx> v0 uc) (fx- v0 pp-dd))
+                      (t v0)))
+                  (nb
+                    (cond
+                      ((fx= dneg 0) (if (fx< v best) v best))
+                      ((fx> v best) v)
+                      (t best))))
+             (tj-gen-loop hr mr (fxand sr (fx- sr 1)) m0 s0 hmu z0-dd uc nb r-g r-pp g g-off pp base-m step-m dd dneg)))))))
+
+  ;; Joint INTERVAL and time-of-day solver for sub-daily rules with <= 256 allowed positions (Barrett division-free fold).
   (def- tjump ((f i64) (hr i64) (mn i64) (sec i64) (iv i64) (anc i64) (tc i64) (c i64) (dir i64)) -> (values i64 i64)
     (let* ((u (case f (4 3600) (5 60) (else 1))) (uc (fdiv c u))
            (k (pmod (fx- uc anc) iv)) (u1 (cond ((fx= k 0) (fx+ uc (fx* dir iv))) ((fx> dir 0) (fx+ uc (fx- iv k))) (t (fx- uc k)))))
@@ -446,11 +572,24 @@
              (values (fx* u tf) (fx+ 1 fc))
              (let* ((dd (fx/ 86400 u)) (g (gcd dd iv)) (pp (fx/ iv g))
                     (inv (if (fx<= pp 1) 0 (minv (fxmod (fx/ dd g) pp) pp 1 0 pp)))
-                    (z0 (fdiv uc dd))
+                    (z0 (fdiv uc dd)) (z0-dd (fx* z0 dd)) (dneg (if (fx> dir 0) 0 1))
                     (m0 (if (fx= f 4) 1 mn)) (s0 (if (fx= f 6) sec 1))
-                    (h0 (lowbit hr)) (m1 (lowbit m0)) (h0-sec (fx* h0 3600))
-                    (best (tj-loop anc uc dd z0 iv g pp inv u dir hr m0 s0 m0 s0 h0-sec (fx+ h0-sec (fx* m1 60))
-                                   (if (fx> dir 0) (found-tag) -1)))
+                    (r-pp (barrett-r59 pp)) (r-g (barrett-r59 g))
+                    (anc-g (if (fx= g 1) 0 (pmod anc g)))
+                    (anc-q1 (if (fx= g 1) anc (fx+ (fx/ (fx- anc anc-g) g) 1)))
+                    (base-m (cond
+                              ((fx<= pp 1) 0)
+                              ((fx= dneg 0) (pmod (fx- (fx* (pmod anc-q1 pp) inv) (pmod z0 pp)) pp))
+                              (t (pmod (fx- (pmod z0 pp) (fx* (pmod anc-q1 pp) inv)) pp))))
+                    (step-m (cond ((fx<= pp 1) 0) ((fx= dneg 0) (if (fx= inv 0) 0 (fx- pp inv))) (t inv)))
+                    (init-b (if (fx= dneg 0) (found-tag) -1))
+                    (best (if (and (fx= g 1) (fx>= pp 2))
+                            (let* ((s1-fix (if (fx= (fxand s0 (fx- s0 1)) 0) (i64-ctz s0) -1))
+                                   (mstep (if (fx= f 6) (fxmod (fx* 60 step-m) pp) step-m)))
+                              (tj-g1-hm hr m0 m0 s0 z0-dd uc init-b r-pp pp base-m step-m mstep f dneg s1-fix))
+                            (let* ((h0 (lowbit hr)) (m1 (lowbit m0))
+                                   (hmu (cond ((fx= f 4) h0) ((fx= f 5) (fx+ (fx* h0 60) m1)) (t (fx+ (fx* h0 3600) (fx* m1 60))))))
+                              (tj-gen-loop hr m0 s0 m0 s0 hmu z0-dd uc init-b r-g r-pp g (fx- g anc-g) pp base-m step-m dd dneg))))
                     (cost (fx+ 6 (fx+ fc (fx+ tc (fxshr tc 1))))))
                (values (cond ((fx= best uc) -9)
                              ((fx> dir 0) (if (fx= best (found-tag)) (fx- (found-tag) 1) (fx* best u)))
@@ -464,20 +603,27 @@
       (5 (let* ((h (fx/ a 60)) (m2 (if (bit? hr h) (seek mn (fxmod a 60) 1) -1)) (h2 (seek hr (fx+ h 1) 1)))
            (cond ((fx>= m2 0) (fx+ (fx* 60 h) m2)) ((fx< h2 0) -1) (t (fx+ (fx* 60 h2) (lowbit mn))))))
       (else (day-time hr mn sec a 1))))
-  ;; First INTERVAL-aligned allowed unit of day z at or after a, checking at most k allowed units, or -1, plus checks.
-  (def- tlocal ((f i64) (hr i64) (mn i64) (sec i64) (iv i64) (anc i64) (zbase i64) (dd i64) (a i64) (k i64) (used i64))
-      -> (values i64 i64)
-    (let ((p (if (or (fx<= k 0) (fx>= a dd)) -1 (tnext3 f hr mn sec a))))
+  ;; 5-register zero-spill, division-free forward day-unit search (up to 48 steps); returns (values unit-or--1 checks).
+  ;; meta packs: f (0..2), iv (3..16), zrem (17..30), a (31..47), used (48..53).
+  (def- tlocal ((hr i64) (mn i64) (sec i64) (r59 i64) (meta i64)) -> (values i64 i64)
+    (let* ((f (fxand meta 7)) (iv (fxand (fxshr meta 3) 16383)) (zrem (fxand (fxshr meta 17) 16383))
+           (a (fxand (fxshr meta 31) 131071)) (used (fxshr meta 48))
+           (dd (case f (4 24) (5 1440) (else 86400)))
+           (p (if (or (fx>= used 48) (fx>= a dd)) -1 (tnext3 f hr mn sec a))))
       (cond ((fx< p 0) (values -1 used))
-            ((fx= (pmod (fx- (fx+ zbase p) anc) iv) 0) (values (fx+ zbase p) (fx+ used 1)))
-            (t (tlocal f hr mn sec iv anc zbase dd (fx+ p 1) (fx- k 1) (fx+ used 1))))))
-  ;; Cheap forward search before tjump's exact fold (all masks/iv/anc in registers).
+            ((or (fx= iv 1) (let ((x (fx+ zrem p))) (fx= (fx- x (fx* (b59-div x r59) iv)) 0)))
+             (values p (fx+ used 1)))
+            (t (tlocal hr mn sec r59
+                 (fxor (fxand meta 2147483647) (fxor (fxshl (fx+ p 1) 31) (fxshl (fx+ used 1) 48))))))))
+  ;; Cheap forward search before tjump's exact fold (all masks/iv/anc in registers, division-free tlocal).
   (def- tfast ((f i64) (hr i64) (mn i64) (sec i64) (iv i64) (anc i64) (tc i64) (uc i64) (u1 i64) (u i64)) -> (values i64 i64)
     (let ((dd (fx/ 86400 u)))
       (if (and (fx> tc 0) (fx<= iv (fx/ dd tc)))
-        (let ((z (fdiv (fx+ uc 1) dd)))
-          (bind ((h i64) (s i64)) (tlocal f hr mn sec iv anc (fx* z dd) dd (pmod (fx+ uc 1) dd) 48 0)
-            (values h (if (fx= f 6) s (fxshr s 1)))))
+        (let* ((z (fdiv (fx+ uc 1) dd)) (zbase (fx* z dd))
+               (zrem (pmod (fx- zbase anc) iv)) (a0 (pmod (fx+ uc 1) dd))
+               (meta (fxor f (fxor (fxshl iv 3) (fxor (fxshl zrem 17) (fxshl a0 31))))))
+          (bind ((p i64) (s i64)) (tlocal hr mn sec (barrett-r59 iv) meta)
+            (values (if (fx< p 0) -1 (fx+ zbase p)) (if (fx= f 6) s (fxshr s 1)))))
         (bind ((h i64) (s i64)) (talign f hr mn sec (fx+ u1 iv) iv u 48 0)
           (values h (fx/ s 3))))))
   ;; First aligned unit v, v + iv, ... (at most k of them) whose time of day is allowed, or -1, plus checks done.
@@ -485,31 +631,6 @@
     (cond ((fx<= k 0) (values -1 used))
           ((tpos3? hr mn sec (pmod (fx* v u) 86400) f) (values v (fx+ used 1)))
           (t (talign f hr mn sec (fx+ v iv) iv u (fx- k 1) (fx+ used 1)))))
-  ;; Folds allowed positions into the nearest unit congruent to anc mod iv (g=1 fast path skips 2 idivs/iter).
-  (def- tj-loop ((anc i64) (uc i64) (dd i64) (z0 i64) (iv i64) (g i64) (pp i64) (inv i64) (u i64) (dir i64)
-                 (hr i64) (mr i64) (sr i64) (m0 i64) (s0 i64) (h-sec i64) (hm-sec i64) (best i64)) -> i64
-    (cond
-      ((fx= hr 0) best)
-      ((fx= mr 0)
-       (let* ((h2 (fxand hr (fx- hr 1))) (nh-sec (fx* (lowbit h2) 3600)) (nm (lowbit m0)))
-         (tj-loop anc uc dd z0 iv g pp inv u dir h2 m0 s0 m0 s0 nh-sec (fx+ nh-sec (fx* nm 60)) best)))
-      ((fx= sr 0)
-       (let* ((m2 (fxand mr (fx- mr 1))) (nm (lowbit m2)))
-         (tj-loop anc uc dd z0 iv g pp inv u dir hr m2 s0 m0 s0 h-sec (fx+ h-sec (fx* nm 60)) best)))
-      (t
-       (let* ((a (if (fx= u 1) (fx+ hm-sec (i64-ctz sr)) (fx/ hm-sec u)))
-              (e (pmod (fx- anc a) iv)))
-         (if (and (not (fx= g 1)) (not (fx= (fxmod e g) 0)))
-           (tj-loop anc uc dd z0 iv g pp inv u dir hr mr (fxand sr (fx- sr 1)) m0 s0 h-sec hm-sec best)
-           (let* ((eg (if (fx= g 1) e (fx/ e g)))
-                  (rz (if (fx<= pp 1) 0 (fxmod (fx* eg inv) pp)))
-                  (z (if (fx> dir 0) (fx+ z0 (pmod (fx- rz z0) pp)) (fx- z0 (pmod (fx- z0 rz) pp))))
-                  (v0 (fx+ (fx* z dd) a))
-                  (v (cond ((and (fx> dir 0) (fx< v0 uc)) (fx+ v0 (fx* pp dd)))
-                           ((and (fx< dir 0) (fx> v0 uc)) (fx- v0 (fx* pp dd)))
-                           (t v0))))
-             (tj-loop anc uc dd z0 iv g pp inv u dir hr mr (fxand sr (fx- sr 1)) m0 s0 h-sec hm-sec
-                      (if (if (fx> dir 0) (fx< v best) (fx> v best)) v best))))))))
   ;; Resolves sub-unit fields inside an already aligned and allowed HOURLY, MINUTELY or SECONDLY unit.
   (def- sub-time-p ((pa PA) (f i64) (dst i64) (sod i64) (hs i64) (ms i64) (dir i64) (tc i64)) -> (values i64 i64)
     (case f

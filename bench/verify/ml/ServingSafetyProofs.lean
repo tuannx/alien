@@ -155,62 +155,42 @@ theorem waitOf_eq (s u : Int) (h : u ≤ s) : waitOf s u = s - u := by
     headroom under the cap, so the multiplication can never overflow. -/
 theorem unsat_mul_headroom (w rate : Int) (hr : 1 ≤ rate) (hw : w < maxW rate) :
     w * rate + rate ≤ CAP := by
-  have h1 : CAP / rate * rate ≤ CAP := Int.ediv_mul_le CAP (by omega)
-  have h2 : (w + 1) * rate ≤ maxW rate * rate :=
-    Int.mul_le_mul_of_nonneg_right (by omega) (by omega)
-  unfold maxW at h2
-  rw [Int.add_mul, Int.one_mul] at h2
-  omega
+  have h2 := Int.mul_le_mul_of_nonneg_right (show w + 1 <= maxW rate by omega) (show (0 : Int) <= rate by omega)
+  rw [maxW, Int.add_mul, Int.one_mul] at h2; have := Int.ediv_mul_le CAP (show Not (rate = 0) by omega); omega
 
 theorem credit_nonneg (w rate : Int) (hw : 0 ≤ w) (hr : 1 ≤ rate) : 0 ≤ credit w rate := by
-  unfold credit
-  split
-  · unfold CAP; omega
-  · exact Int.mul_nonneg hw (by omega)
+  unfold credit CAP; split; omega; exact Int.mul_nonneg hw (by omega)
 
 /-- The credit never exceeds the cap, however large the wait. -/
 theorem credit_le_cap (w rate : Int) (hr : 1 ≤ rate) : credit w rate ≤ CAP := by
-  unfold credit
-  split
-  · omega
-  · have := unsat_mul_headroom w rate hr (by omega); omega
+  unfold credit; split; omega; have := unsat_mul_headroom w rate hr (by omega); omega
 
 theorem credit_lt_cap_of_unsat (w rate : Int) (hr : 1 ≤ rate) (hw : w < maxW rate) :
-    credit w rate < CAP := by
-  rw [credit_unsat w rate hw]
-  have := unsat_mul_headroom w rate hr hw; omega
+    credit w rate < CAP := by rw [credit_unsat w rate hw]; have := unsat_mul_headroom w rate hr hw; omega
 
 /-- One more step of waiting strictly raises the credit while unsaturated. -/
 theorem credit_step_strict (w rate : Int) (hr : 1 ≤ rate) (hw : w < maxW rate) :
     credit w rate < credit (w + 1) rate := by
   have hh := unsat_mul_headroom w rate hr hw
-  rw [credit_unsat w rate hw]
-  by_cases hs : maxW rate ≤ w + 1
-  · rw [credit_saturated _ rate hs]; omega
-  · rw [credit_unsat _ rate (by omega), Int.add_mul, Int.one_mul]; omega
+  rw [credit_unsat w rate hw, credit]; split; omega; rw [Int.add_mul, Int.one_mul]; omega
 
 /-- The credit is monotone in the wait. -/
 theorem credit_mono (w w' rate : Int) (hr : 1 ≤ rate) (h : w ≤ w') :
     credit w rate ≤ credit w' rate := by
-  by_cases hs : maxW rate ≤ w'
-  · rw [credit_saturated w' rate hs]; exact credit_le_cap w rate hr
-  · rw [credit_unsat w' rate (by omega), credit_unsat w rate (by omega)]
-    exact Int.mul_le_mul_of_nonneg_right h (by omega)
+  rw [credit.eq_1 w']; split; exact credit_le_cap w rate hr
+  rw [credit_unsat w rate (by omega)]; exact Int.mul_le_mul_of_nonneg_right h (by omega)
 
 /-- Strict monotonicity: from any unsaturated wait, every longer wait earns strictly
     more credit. -/
 theorem credit_strict_mono (w w' rate : Int) (hr : 1 ≤ rate) (h : w < w') (hu : w < maxW rate) :
     credit w rate < credit w' rate := by
-  by_cases hs : maxW rate ≤ w'
-  · rw [credit_saturated w' rate hs]; exact credit_lt_cap_of_unsat w rate hr hu
-  · rw [credit_unsat w' rate (by omega), credit_unsat w rate (by omega)]
-    exact Int.mul_lt_mul_of_pos_right h (by omega)
+  rw [credit.eq_1 w']; split; exact credit_lt_cap_of_unsat w rate hr hu
+  rw [credit_unsat w rate (by omega)]; exact Int.mul_lt_mul_of_pos_right h (by omega)
 
 /-- Strict priority improvement: a request that keeps waiting gets a strictly
     smaller (better) key until its credit saturates. -/
 theorem agedKey_strict_anti (rem w w' rate : Int) (hr : 1 ≤ rate) (h : w < w') (hu : w < maxW rate) :
-    agedKey rem w' rate < agedKey rem w rate := by
-  unfold agedKey; have := credit_strict_mono w w' rate hr h hu; omega
+    agedKey rem w' rate < agedKey rem w rate := by unfold agedKey; have := credit_strict_mono w w' rate hr h hu; omega
 
 theorem agedKey_anti (rem w w' rate : Int) (hr : 1 ≤ rate) (h : w ≤ w') :
     agedKey rem w' rate ≤ agedKey rem w rate := by
@@ -219,14 +199,10 @@ theorem agedKey_anti (rem w w' rate : Int) (hr : 1 ≤ rate) (h : w ≤ w') :
 /-- Aging is bounded: the key never drops below `rem - CAP` and never rises above `rem`. -/
 theorem agedKey_bounds (rem w rate : Int) (hw : 0 ≤ w) (hr : 1 ≤ rate) :
     rem - CAP ≤ agedKey rem w rate ∧ agedKey rem w rate ≤ rem := by
-  unfold agedKey
-  have := credit_le_cap w rate hr
-  have := credit_nonneg w rate hw hr
-  omega
+  unfold agedKey; have := credit_le_cap w rate hr; have := credit_nonneg w rate hw hr; omega
 
 theorem agedKey_saturated (rem w rate : Int) (hw : maxW rate ≤ w) :
-    agedKey rem w rate = rem - CAP := by
-  unfold agedKey; rw [credit_saturated w rate hw]
+    agedKey rem w rate = rem - CAP := by unfold agedKey; rw [credit_saturated w rate hw]
 
 /-- No wrap: for ANY non-negative wait and any fixnum `rem` and `rate`, every value
     `aged-pf-key` materializes (the quotient, the product when it is computed, the
@@ -235,30 +211,20 @@ theorem agedKey_no_fixnum_wrap (rem w rate : Int) (h0 : 0 ≤ rem) (h1 : rem ≤
     (hw : 0 ≤ w) (hr : 1 ≤ rate) (hr2 : rate ≤ FIX_MAX) :
     InFix (maxW rate) ∧ (w < maxW rate → InFix (w * rate)) ∧
       InFix (credit w rate) ∧ InFix (agedKey rem w rate) := by
-  have hq : maxW rate ≤ CAP := by
-    unfold maxW; exact Int.ediv_le_self rate (by decide : (0 : Int) ≤ CAP)
-  have hq0 : 0 ≤ maxW rate := by
-    unfold maxW; exact Int.ediv_nonneg (by decide) (by omega)
-  have hc := credit_le_cap w rate hr
-  have hc0 := credit_nonneg w rate hw hr
-  have hb := agedKey_bounds rem w rate hw hr
-  unfold InFix FIX_MIN FIX_MAX
-  unfold FIX_MAX at h1 hr2
-  unfold CAP at hq hc hb
-  refine ⟨by omega, ?_, by omega, by omega⟩
-  intro hu
-  have hm := unsat_mul_headroom w rate hr hu
-  have hn := Int.mul_nonneg hw (show (0 : Int) ≤ rate by omega)
-  unfold CAP at hm
-  constructor <;> omega
+  have hq : maxW rate <= CAP := Int.ediv_le_self rate (by decide)
+  have hq0 : 0 <= maxW rate := Int.ediv_nonneg (by decide) (by omega)
+  have hc := credit_le_cap w rate hr; have hc0 := credit_nonneg w rate hw hr; have hb := agedKey_bounds rem w rate hw hr
+  have hm := fun hu => unsat_mul_headroom w rate hr hu; have hn := Int.mul_nonneg hw (show (0 : Int) <= rate by omega)
+  unfold InFix FIX_MIN FIX_MAX CAP at *
+  exact And.intro (by omega) (And.intro (fun hu => have := hm hu; And.intro (by omega) (by omega))
+    (And.intro (by omega) (by omega)))
 
 /-- The wait is a fixnum (no wrap in `fx-`) whenever the step counters are. -/
 theorem waitOf_no_fixnum_wrap (s u : Int) (hs : 0 ≤ s ∧ s ≤ FIX_MAX) (hu : 0 ≤ u ∧ u ≤ FIX_MAX) :
     wrap61 (s - u) = s - u ∧ InFix (waitOf s u) := by
   unfold wrap61 InFix waitOf FIX_MIN; unfold FIX_MAX at hs hu ⊢; omega
 
-theorem wrap61_id (x : Int) (h : InFix x) : wrap61 x = x := by
-  unfold InFix FIX_MIN FIX_MAX at h; unfold wrap61; omega
+theorem wrap61_id (x : Int) (h : InFix x) : wrap61 x = x := by unfold InFix FIX_MIN FIX_MAX at h; unfold wrap61; omega
 
 /-- No sign flip: the machine key computed with wrapping `fx*` and `fx-` equals the
     exact key and never exceeds `rem`, so no extreme wait can push the oldest
@@ -266,9 +232,8 @@ theorem wrap61_id (x : Int) (h : InFix x) : wrap61 x = x := by
 theorem agedKey_no_sign_flip (rem w rate : Int) (h0 : 0 ≤ rem) (h1 : rem ≤ FIX_MAX)
     (hw : 0 ≤ w) (hr : 1 ≤ rate) (hr2 : rate ≤ FIX_MAX) :
     wrap61 (rem - wrap61 (credit w rate)) = agedKey rem w rate ∧ agedKey rem w rate ≤ rem := by
-  obtain ⟨_, _, hc, hk⟩ := agedKey_no_fixnum_wrap rem w rate h0 h1 hw hr hr2
-  rw [wrap61_id _ hc]
-  exact ⟨wrap61_id _ hk, (agedKey_bounds rem w rate hw hr).2⟩
+  have H := agedKey_no_fixnum_wrap rem w rate h0 h1 hw hr hr2
+  rw [wrap61_id _ H.2.2.1]; exact And.intro (wrap61_id _ H.2.2.2) (agedKey_bounds rem w rate hw hr).2
 
 /-- Non-vacuity: the unclamped key `rem - wait * rate` really wraps. At the fixnum
     wait `3 * 2^53` with `rate = 64` the product `3 * 2^59` wraps to `-2^59`, so the
@@ -281,17 +246,14 @@ theorem unclamped_key_wraps :
   refine ⟨by unfold InFix FIX_MIN FIX_MAX; decide, by decide, by decide, ?_⟩
   exact agedKey_saturated 1 _ 64 (by unfold maxW CAP; decide)
 
-
 /-- A request `R` (remaining `r`, submitted at step `s`) strictly precedes every
     competitor with at least one remaining token that was submitted `D` or more
     steps later, `D * rate ≥ r`, for as long as `R` is unsaturated. -/
 theorem aged_beats_late (r r' s a t rate : Int) (hr' : 1 ≤ r')
     (hsa : s ≤ a) (hD : r ≤ (a - s) * rate) (hu : t - s < maxW rate) :
     agedKey r (t - s) rate < agedKey r' (t - a) rate := by
-  unfold agedKey
-  rw [credit_unsat _ rate hu, credit_unsat _ rate (by omega)]
-  have e : (t - s) * rate = (t - a) * rate + (a - s) * rate := by
-    rw [← Int.add_mul]; congr 1; omega
+  unfold agedKey; rw [credit_unsat _ rate hu, credit_unsat _ rate (by omega)]
+  have e : (t - s) * rate = (t - a) * rate + (a - s) * rate := by rw [<- Int.add_mul]; congr 1; omega
   omega
 
 /-- `D = r / rate + 1` is always a sufficient submission window. -/
@@ -313,69 +275,28 @@ theorem mem_insertKey (key : Nat → Int) (x y : Nat) (l : List Nat) :
     y ∈ insertKey key x l ↔ y = x ∨ y ∈ l := by
   induction l with
   | nil => simp [insertKey]
-  | cons z zs ih =>
-    simp only [insertKey]
-    split
-    · simp
-    · simp only [List.mem_cons, ih]
-      constructor
-      · intro h; rcases h with h | h | h
-        · exact Or.inr (Or.inl h)
-        · exact Or.inl h
-        · exact Or.inr (Or.inr h)
-      · intro h; rcases h with h | h | h
-        · exact Or.inr (Or.inl h)
-        · exact Or.inl h
-        · exact Or.inr (Or.inr h)
+  | cons z zs ih => simp only [insertKey]; split <;> simp only [List.mem_cons, ih, or_left_comm]
 
 theorem insertKey_sorted (key : Nat → Int) (x : Nat) (l : List Nat)
     (h : l.Pairwise (fun a b => key a ≤ key b)) :
     (insertKey key x l).Pairwise (fun a b => key a ≤ key b) := by
-  induction l with
-  | nil => simp [insertKey]
-  | cons z zs ih =>
-    simp only [insertKey]
-    rw [List.pairwise_cons] at h
-    split
-    · rename_i hlt
-      rw [List.pairwise_cons]
-      refine ⟨?_, List.pairwise_cons.mpr h⟩
-      intro b hb
-      rw [List.mem_cons] at hb
-      rcases hb with rfl | hb
-      · omega
-      · have := h.1 b hb; omega
-    · rename_i hge
-      rw [List.pairwise_cons]
-      refine ⟨?_, ih h.2⟩
-      intro b hb
-      rw [mem_insertKey] at hb
-      rcases hb with rfl | hb
-      · omega
-      · exact h.1 b hb
+  induction l with | nil => simp [insertKey] | cons z zs ih =>
+    rw [List.pairwise_cons] at h; simp only [insertKey]; split <;> rename_i hlt <;> rw [List.pairwise_cons]
+    . refine And.intro (fun b hb => ?_) (List.pairwise_cons.mpr h)
+      rcases List.mem_cons.mp hb with rfl | hb; omega; have := h.1 b hb; omega
+    . refine And.intro (fun b hb => ?_) (ih h.2)
+      rcases (mem_insertKey key x b zs).mp hb with rfl | hb; omega; exact h.1 b hb
 
 theorem sortAged_sorted (key : Nat → Int) (xs acc : List Nat)
     (h : acc.Pairwise (fun a b => key a ≤ key b)) :
     (sortAged key xs acc).Pairwise (fun a b => key a ≤ key b) := by
-  induction xs generalizing acc with
-  | nil => exact h
-  | cons x xs ih => exact ih _ (insertKey_sorted key x acc h)
+  induction xs generalizing acc with | nil => exact h | cons x xs ih => exact ih _ (insertKey_sorted key x acc h)
 
 theorem mem_sortAged (key : Nat → Int) (xs acc : List Nat) (y : Nat) :
     y ∈ sortAged key xs acc ↔ y ∈ xs ∨ y ∈ acc := by
   induction xs generalizing acc with
   | nil => simp [sortAged]
-  | cons x xs ih =>
-    simp only [sortAged, ih, mem_insertKey, List.mem_cons]
-    constructor
-    · intro h; rcases h with h | h | h
-      · exact Or.inl (Or.inr h)
-      · exact Or.inl (Or.inl h)
-      · exact Or.inr h
-    · intro h; rcases h with (h | h) | h
-      · exact Or.inr (Or.inl h)
-      · exact Or.inl h
-      · exact Or.inr (Or.inr h)
+  | cons x xs ih => simp only [sortAged, ih, mem_insertKey, List.mem_cons]; exact or_left_comm.trans or_assoc.symm
 
 /-- The prefill order is a permutation-complete list of the candidates, ascending in key. -/
 theorem sortAged_spec (key : Nat → Int) (xs : List Nat) :
@@ -387,9 +308,7 @@ theorem sortAged_spec (key : Nat → Int) (xs : List Nat) :
 /-- Anything ordered ahead of `R` has a key no larger than `R`'s. -/
 theorem precedes_key_le (key : Nat → Int) (xs l1 l2 : List Nat) (r c : Nat)
     (h : sortAged key xs [] = l1 ++ r :: l2) (hc : c ∈ l1) : key c ≤ key r := by
-  have hs := (sortAged_spec key xs).1
-  rw [h, List.pairwise_append] at hs
-  exact hs.2.2 c hc r (List.mem_cons_self ..)
+  have hs := (sortAged_spec key xs).1; rw [h, List.pairwise_append] at hs; exact hs.2.2 c hc r List.mem_cons_self
 
 /-- Remaining-work potential of a finite competitor set. -/
 def potential (rem : Nat → Nat) : List Nat → Nat
@@ -398,21 +317,14 @@ def potential (rem : Nat → Nat) : List Nat → Nat
 
 theorem potential_mono (rem rem' : Nat → Nat) (W : List Nat) (h : ∀ x, rem' x ≤ rem x) :
     potential rem' W ≤ potential rem W := by
-  induction W with
-  | nil => simp [potential]
-  | cons c cs ih => simp only [potential]; have := h c; omega
+  induction W with | nil => simp [potential] | cons c cs ih => simp only [potential]; have := h c; omega
 
 theorem potential_strict (rem rem' : Nat → Nat) (W : List Nat) (c : Nat)
     (h : ∀ x, rem' x ≤ rem x) (hc : c ∈ W) (hlt : rem' c < rem c) :
     potential rem' W < potential rem W := by
-  induction W with
-  | nil => simp at hc
-  | cons d ds ih =>
-    simp only [potential]
-    rw [List.mem_cons] at hc
-    rcases hc with rfl | hc
-    · have := potential_mono rem rem' ds h; omega
-    · have := ih hc; have := h d; omega
+  induction W with | nil => simp at hc | cons d ds ih =>
+    simp only [potential]; have := potential_mono rem rem' ds h; have := h d
+    rcases List.mem_cons.mp hc with rfl | hc; omega; have := ih hc; omega
 
 /-- Generic bounded-wait lemma: if every step strictly serves some member of the
     finite set `W` and no remaining count grows, at most `potential (st 0) W` steps
@@ -420,18 +332,14 @@ theorem potential_strict (rem rem' : Nat → Nat) (W : List Nat) (c : Nat)
 theorem steps_le_potential (st : Nat → Nat → Nat) (W : List Nat) (k : Nat)
     (hstep : ∀ i, i < k → (∀ x, st (i + 1) x ≤ st i x) ∧ ∃ c, c ∈ W ∧ st (i + 1) c < st i c) :
     k ≤ potential (st 0) W := by
-  have key : ∀ i, i ≤ k → potential (st i) W + i ≤ potential (st 0) W := by
-    intro i
-    induction i with
+  have key : forall i, i <= k -> potential (st i) W + i <= potential (st 0) W := by
+    intro i; induction i with
     | zero => intro _; omega
     | succ i ih =>
       intro hi
       obtain ⟨hmono, c, hc, hlt⟩ := hstep i (by omega)
-      have := potential_strict (st i) (st (i + 1)) W c hmono hc hlt
-      have := ih (by omega)
-      omega
-  have := key k (Nat.le_refl k)
-  omega
+      have := potential_strict (st i) (st (i + 1)) W c hmono hc hlt; have := ih (by omega); omega
+  have := key k (Nat.le_refl k); omega
 
 /-- Aged-SRPF prefill key of request `c` at step `t0 + i`. -/
 def keyAt (st : Nat → Nat → Nat) (arr : Nat → Int) (t0 : Int) (rate : Int) (i c : Nat) : Int :=
@@ -457,30 +365,20 @@ theorem aged_srpf_bounded_wait (st : Nat → Nat → Nat) (arr : Nat → Int) (i
     (hserve : ∀ i, i < k → ∃ l1 l2 h, sortAged (keyAt st arr t0 rate i) (ids i) [] = l1 ++ R :: l2 ∧
       h ∈ l1 ∧ 1 ≤ st i h ∧ st (i + 1) h < st i h ∧ ∀ x, st (i + 1) x ≤ st i x) :
     k ≤ potential (st 0) W := by
-  apply steps_le_potential st W k
-  intro i hi
+  apply steps_le_potential st W k; intro i hi
   obtain ⟨l1, l2, h, hsort, hh, hpos, hlt, hmono⟩ := hserve i hi
-  refine ⟨hmono, h, ?_, hlt⟩
-  apply hW
+  refine And.intro hmono (Exists.intro h (And.intro (hW h (Int.not_le.mp fun hlate => ?_)) hlt))
   have hle := precedes_key_le _ _ l1 l2 R h hsort hh
-  have hmem : h ∈ ids i := by
-    have : h ∈ sortAged (keyAt st arr t0 rate i) (ids i) [] := by
-      rw [hsort]; exact List.mem_append_left _ hh
-    rw [mem_sortAged] at this; simpa using this
-  have hht := harr i h hmem
-  refine Int.not_le.mp fun hlate => ?_
+  have hht := harr i h ((mem_sortAged (keyAt st arr t0 rate i) (ids i) [] h).mp
+    (by rw [hsort]; exact List.mem_append_left _ hh) |>.resolve_right List.not_mem_nil)
   have hwin := window_sufficient (st 0 R : Int) rate hr
   have hq0 : 0 ≤ (st 0 R : Int) / rate := Int.ediv_nonneg (by omega) (by omega)
-  have hRi : (st i R : Int) ≤ st 0 R := by exact_mod_cast hRdec i
-  have hD : (st i R : Int) ≤ (arr h - arr R) * rate := by
-    have : ((st 0 R : Int) / rate + 1) * rate ≤ (arr h - arr R) * rate :=
-      Int.mul_le_mul_of_nonneg_right (by omega) (by omega)
-    omega
+  have hRi : (st i R : Int) <= st 0 R := by exact_mod_cast hRdec i
+  have := Int.mul_le_mul_of_nonneg_right (show (st 0 R : Int) / rate + 1 <= arr h - arr R by omega)
+    (show (0 : Int) <= rate by omega)
   have := aged_beats_late (st i R) (st i h) (arr R) (arr h) (t0 + i) rate
-    (by exact_mod_cast hpos) (by omega) hD (by omega)
-  unfold keyAt at hle
-  omega
-
+    (by exact_mod_cast hpos) (by omega) (by omega) (by omega)
+  unfold keyAt at hle; omega
 
 /-! ## 2. FCFS prefill ordering (`'fcfs` over `'running`, `collect-pf-rids`, `plan-prefills`) -/
 
@@ -493,51 +391,29 @@ def rank (r : Nat) : List Nat → Nat
 def Before (l : List Nat) (a b : Nat) : Prop := ∃ l1 l2, l = l1 ++ a :: l2 ∧ b ∈ l2
 
 theorem rank_lt_length (r : Nat) (l : List Nat) (h : r ∈ l) : rank r l < l.length := by
-  induction l with
-  | nil => simp at h
-  | cons x xs ih =>
-    simp only [rank, List.length_cons]
-    split
-    · omega
-    · rename_i hx
-      rw [List.mem_cons] at h
-      rcases h with rfl | h
-      · exact absurd rfl hx
-      · have := ih h; omega
+  induction l with | nil => simp at h | cons x xs ih =>
+    simp only [rank, List.length_cons]; split; omega
+    rcases List.mem_cons.mp h with rfl | h; contradiction; have := ih h; omega
 
 /-- Later admissions are appended (`running ++ (list rid)`), so they never change the
     rank of an already admitted request. -/
 theorem rank_append (r : Nat) (l m : List Nat) (h : r ∈ l) : rank r (l ++ m) = rank r l := by
-  induction l with
-  | nil => simp at h
-  | cons x xs ih =>
-    simp only [List.cons_append, rank]
-    split
-    · rfl
-    · rename_i hx
-      rw [List.mem_cons] at h
-      rcases h with rfl | h
-      · exact absurd rfl hx
-      · rw [ih h]
+  induction l with | nil => simp at h | cons x xs ih =>
+    simp only [List.cons_append, rank]; split; rfl
+    rcases List.mem_cons.mp h with rfl | h; contradiction; rw [ih h]
 
 /-- Filtering (`collect-pf-rids`, `remove-item` on finish or abort) never raises the
     rank of a request it keeps. -/
 theorem rank_filter_le (r : Nat) (p : Nat → Bool) (l : List Nat) (hp : p r = true) :
     rank r (l.filter p) ≤ rank r l := by
-  induction l with
-  | nil => simp [rank]
-  | cons x xs ih =>
-    rw [List.filter_cons]
-    by_cases hx : x = r
-    · subst hx; simp [hp, rank]
-    · by_cases hpx : p x = true
-      · simp only [hpx, ite_true, rank, hx, ite_false]; omega
-      · simp only [hpx, rank, hx]; simp; omega
+  induction l with | nil => simp [rank] | cons x xs ih =>
+    rw [List.filter_cons]; by_cases hx : x = r
+    . subst hx; simp [hp, rank]
+    . cases p x <;> simp [rank, hx] <;> omega
 
 /-- When the request ahead finishes its prompt and leaves, the rank drops by one. -/
 theorem rank_head_leaves (r x : Nat) (xs : List Nat) (hx : x ≠ r) :
-    rank r (x :: xs) = rank r xs + 1 := by
-  simp [rank, hx]
+    rank r (x :: xs) = rank r xs + 1 := by simp [rank, hx]
 
 theorem before_mem_left (l : List Nat) (a b : Nat) (h : Before l a b) : a ∈ l := by
   obtain ⟨l1, l2, rfl, _⟩ := h; simp
@@ -549,9 +425,8 @@ theorem before_mem_right (l : List Nat) (a b : Nat) (h : Before l a b) : b ∈ l
 theorem before_filter (l : List Nat) (p : Nat → Bool) (a b : Nat) (h : Before l a b)
     (ha : p a = true) (hb : p b = true) : Before (l.filter p) a b := by
   obtain ⟨l1, l2, rfl, hb2⟩ := h
-  refine ⟨l1.filter p, l2.filter p, ?_, ?_⟩
-  · simp [List.filter_append, ha]
-  · exact List.mem_filter.mpr ⟨hb2, hb⟩
+  exact Exists.intro (l1.filter p) (Exists.intro (l2.filter p)
+    (And.intro (by simp [List.filter_append, ha]) (List.mem_filter.mpr (And.intro hb2 hb))))
 
 theorem before_append (l m : List Nat) (a b : Nat) (h : Before l a b) : Before (l ++ m) a b := by
   obtain ⟨l1, l2, rfl, hb⟩ := h
@@ -568,40 +443,22 @@ def ahead (r : Nat) : List Nat → List Nat
   | x :: xs => if x = r then [] else x :: ahead r xs
 
 theorem rank_eq_length_ahead (r : Nat) (l : List Nat) : rank r l = (ahead r l).length := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih => simp only [rank, ahead]; split <;> simp [ih]
+  induction l with | nil => rfl | cons x xs ih => simp only [rank, ahead]; split <;> simp [ih]
 
 theorem ahead_append (r : Nat) (l m : List Nat) (h : r ∈ l) : ahead r (l ++ m) = ahead r l := by
-  induction l with
-  | nil => simp at h
-  | cons x xs ih =>
-    simp only [List.cons_append, ahead]
-    split
-    · rfl
-    · rename_i hx
-      rw [List.mem_cons] at h
-      rcases h with rfl | h
-      · exact absurd rfl hx
-      · rw [ih h]
+  induction l with | nil => simp at h | cons x xs ih =>
+    simp only [List.cons_append, ahead]; split; rfl
+    rcases List.mem_cons.mp h with rfl | h; contradiction; rw [ih h]
 
 theorem mem_ahead_filter (r : Nat) (p : Nat → Bool) (l : List Nat) (hp : p r = true) (c : Nat)
     (h : c ∈ ahead r (l.filter p)) : c ∈ ahead r l := by
-  induction l with
-  | nil => simp [ahead] at h
-  | cons x xs ih =>
-    rw [List.filter_cons] at h
-    by_cases hx : x = r
-    · subst hx; simp [hp, ahead] at h
-    · by_cases hpx : p x = true
-      · simp only [hpx, ite_true, ahead, hx, ite_false, List.mem_cons] at h
-        simp only [ahead, hx, ite_false, List.mem_cons]
-        rcases h with h | h
-        · exact Or.inl h
-        · exact Or.inr (ih h)
-      · simp only [hpx] at h
-        simp only [ahead, hx, ite_false, List.mem_cons]
-        exact Or.inr (ih (by simpa using h))
+  induction l with | nil => simp [ahead] at h | cons x xs ih =>
+    rw [List.filter_cons] at h; by_cases hx : x = r
+    . subst hx; simp [hp, ahead] at h
+    simp only [ahead, hx, ite_false, List.mem_cons]
+    cases hpx : p x <;> simp [hpx, ahead, hx] at h
+    . exact Or.inr (ih h)
+    . exact h.imp_right ih
 
 /-- The FCFS head that is not `r` is ahead of `r`. -/
 theorem head_mem_ahead (r h : Nat) (t : List Nat) (hh : h ≠ r) : h ∈ ahead r (h :: t) := by
@@ -614,15 +471,11 @@ inductive OrderStep (r : Nat) : List Nat → List Nat → Prop where
   | filt (l : List Nat) (p : Nat → Bool) : p r = true → OrderStep r l (l.filter p)
 
 theorem orderStep_mem (r : Nat) (l l' : List Nat) (hs : OrderStep r l l') (h : r ∈ l) : r ∈ l' := by
-  cases hs with
-  | enqueue m => exact List.mem_append_left _ h
-  | filt p hp => exact List.mem_filter.mpr ⟨h, hp⟩
+  cases hs with | enqueue m => exact List.mem_append_left _ h | filt p hp => exact List.mem_filter.mpr (And.intro h hp)
 
 theorem orderStep_ahead (r : Nat) (l l' : List Nat) (hs : OrderStep r l l') (h : r ∈ l) (c : Nat)
     (hc : c ∈ ahead r l') : c ∈ ahead r l := by
-  cases hs with
-  | enqueue m => rwa [ahead_append r l m h] at hc
-  | filt p hp => exact mem_ahead_filter r p l hp c hc
+  cases hs with | enqueue m => rwa [ahead_append r l m h] at hc | filt p hp => exact mem_ahead_filter r p l hp c hc
 
 /-- One scheduler step composes several order steps (admissions, then the
     `collect-pf-rids` filter, then finishes and aborts). -/
@@ -635,8 +488,7 @@ theorem orderSteps_mem_ahead (r : Nat) (l l' : List Nat) (hs : OrderSteps r l l'
   induction hs with
   | refl => exact ⟨h, fun _ hc => hc⟩
   | tail m n _ hmn ih =>
-    exact ⟨orderStep_mem r m n hmn ih.1,
-      fun c hc => ih.2 c (orderStep_ahead r m n hmn ih.1 c hc)⟩
+    exact And.intro (orderStep_mem r m n hmn ih.1) fun c hc => ih.2 c (orderStep_ahead r m n hmn ih.1 c hc)
 
 /-- FCFS bounded waiting rank: through ANY sequence of admissions, finishes and
     aborts, every request ever ahead of `R` was already ahead of it when it was
@@ -644,35 +496,26 @@ theorem orderSteps_mem_ahead (r : Nat) (l l' : List Nat) (hs : OrderSteps r l l'
 theorem fcfs_ahead_stable (R : Nat) (run : Nat → List Nat)
     (hstep : ∀ i, OrderSteps R (run i) (run (i + 1))) (h0 : R ∈ run 0) :
     ∀ i, R ∈ run i ∧ ∀ c, c ∈ ahead R (run i) → c ∈ ahead R (run 0) := by
-  intro i
-  induction i with
+  intro i; induction i with
   | zero => exact ⟨h0, fun _ hc => hc⟩
   | succ i ih =>
-    have := orderSteps_mem_ahead R _ _ (hstep i) ih.1
-    exact ⟨this.1, fun c hc => ih.2 c (this.2 c hc)⟩
+    have := orderSteps_mem_ahead R _ _ (hstep i) ih.1; exact And.intro this.1 fun c hc => ih.2 c (this.2 c hc)
 
 theorem length_le_of_subset_nodup (l1 l2 : List Nat) (hnd : l1.Nodup) (hs : ∀ x, x ∈ l1 → x ∈ l2) :
     l1.length ≤ l2.length := by
-  induction l1 generalizing l2 with
-  | nil => simp
-  | cons x xs ih =>
-    rw [List.nodup_cons] at hnd
-    have hx : x ∈ l2 := hs x (by simp)
-    have := ih (l2.erase x) hnd.2 (fun y hy => by
-      have hne : y ≠ x := fun h => hnd.1 (h ▸ hy)
-      exact (List.mem_erase_of_ne hne).mpr (hs y (by simp [hy])))
-    rw [List.length_erase_of_mem hx] at this
-    have : 0 < l2.length := List.length_pos_of_mem hx
-    simp only [List.length_cons]; omega
+  induction l1 generalizing l2 with | nil => simp | cons x xs ih =>
+    rw [List.nodup_cons] at hnd; have hx := hs x List.mem_cons_self; have := List.length_pos_of_mem hx
+    have := ih (l2.erase x) hnd.2 fun y hy =>
+      (List.mem_erase_of_ne fun h => hnd.1 (by rw [<- h]; exact hy)).mpr (hs y (List.mem_cons_of_mem _ hy))
+    rw [List.length_erase_of_mem hx] at this; simp only [List.length_cons]; omega
 
 theorem fcfs_rank_bound (R maxSeqs : Nat) (run : Nat → List Nat)
     (hstep : ∀ i, OrderSteps R (run i) (run (i + 1))) (h0 : R ∈ run 0)
     (hcap : (run 0).length ≤ maxSeqs) (i : Nat) (hndi : (ahead R (run i)).Nodup) :
     rank R (run i) ≤ rank R (run 0) ∧ rank R (run 0) < maxSeqs := by
-  have hst := fcfs_ahead_stable R run hstep h0 i
-  refine ⟨?_, by have := rank_lt_length R _ h0; omega⟩
+  refine And.intro ?_ (by have := rank_lt_length R _ h0; omega)
   rw [rank_eq_length_ahead, rank_eq_length_ahead]
-  exact length_le_of_subset_nodup _ _ hndi hst.2
+  exact length_le_of_subset_nodup _ _ hndi (fcfs_ahead_stable R run hstep h0 i).2
 
 /-- FCFS starvation freedom after admission, with an explicit bound: if at each of
     `k` steps the served head (which is not `R`) shrinks, then `k` is at most the
@@ -685,13 +528,10 @@ theorem fcfs_bounded_wait (R k : Nat) (run : Nat → List Nat) (st : Nat → Nat
     (hserve : ∀ i, i < k → ∃ h t, run i = h :: t ∧ h ≠ R ∧ st (i + 1) h < st i h ∧
       ∀ x, st (i + 1) x ≤ st i x) :
     k ≤ potential (st 0) (ahead R (run 0)) := by
-  apply steps_le_potential st _ k
-  intro i hi
+  apply steps_le_potential st _ k; intro i hi
   obtain ⟨h, t, he, hne, hlt, hmono⟩ := hserve i hi
   refine ⟨hmono, h, ?_, hlt⟩
-  have := (fcfs_ahead_stable R run hstep h0 i).2 h
-  rw [he] at this
-  exact this (head_mem_ahead R h t hne)
+  have := (fcfs_ahead_stable R run hstep h0 i).2 h; rw [he] at this; exact this (head_mem_ahead R h t hne)
 
 /-- `plan-prefills`: each request in order takes `min avail (min rem cap)` tokens
     from the remaining step budget (a request with `avail = 0` takes nothing). -/
@@ -712,9 +552,7 @@ theorem planPf_budget (as : List Nat) (rem cap : Nat) : sumL (planPf as rem cap)
 /-- No request is prefilled past its prompt or beyond the per-request cap. -/
 theorem planPf_le (as : List Nat) (rem cap : Nat) (i : Nat) (hi : i < as.length) :
     ∃ t, (planPf as rem cap)[i]? = some t ∧ t ≤ as[i]! ∧ t ≤ cap := by
-  induction as generalizing rem i with
-  | nil => simp at hi
-  | cons a as ih =>
+  induction as generalizing rem i with | nil => simp at hi | cons a as ih =>
     cases i with
     | zero => exact ⟨min a (min rem cap), by simp [planPf], by simp; omega, by omega⟩
     | succ i =>
@@ -829,34 +667,21 @@ inductive PSteps : Pool → Pool → Prop where
 /-! ### List and refcount lemmas -/
 
 theorem privSum_append (a b : List Req) : privSum (a ++ b) = privSum a + privSum b := by
-  induction a with
-  | nil => simp [privSum]
-  | cons x xs ih => simp only [List.cons_append, privSum, ih]; omega
+  induction a with | nil => simp [privSum] | cons x xs ih => simp only [List.cons_append, privSum, ih]; omega
 
 theorem refCount_append (n : Nat) (a b : List Req) :
     refCount n (a ++ b) = refCount n a + refCount n b := by
-  induction a with
-  | nil => simp [refCount]
-  | cons x xs ih => simp only [List.cons_append, refCount, ih]; omega
+  induction a with | nil => simp [refCount] | cons x xs ih => simp only [List.cons_append, refCount, ih]; omega
 
-theorem length_bumpRc (n : Nat) (up : Bool) (ns : List RNode) : (bumpRc n up ns).length = ns.length := by
-  simp [bumpRc]
+theorem length_bumpRc (n : Nat) (up : Bool) (ns : List RNode) : (bumpRc n up ns).length = ns.length := by simp [bumpRc]
 
 theorem nids_bumpRc (n : Nat) (up : Bool) (ns : List RNode) :
     (bumpRc n up ns).map RNode.nid = ns.map RNode.nid := by
-  induction ns with
-  | nil => rfl
-  | cons x xs ih =>
-    simp only [bumpRc, List.map_cons] at ih ⊢
-    rw [ih]; split <;> rfl
+  induction ns with | nil => rfl | cons x xs ih => simp only [bumpRc, List.map_cons] at ih |-; rw [ih]; split <;> rfl
 
 theorem nids_markRdy (n : Nat) (ns : List RNode) :
     (markRdy n ns).map RNode.nid = ns.map RNode.nid := by
-  induction ns with
-  | nil => rfl
-  | cons x xs ih =>
-    simp only [markRdy, List.map_cons] at ih ⊢
-    rw [ih]; split <;> rfl
+  induction ns with | nil => rfl | cons x xs ih => simp only [markRdy, List.map_cons] at ih |-; rw [ih]; split <;> rfl
 
 theorem mem_bumpRc (n : Nat) (up : Bool) (ns : List RNode) (nd : RNode) (h : nd ∈ bumpRc n up ns) :
     ∃ o, o ∈ ns ∧ o.nid = nd.nid ∧ o.ready = nd.ready ∧ o.owner = nd.owner ∧
@@ -868,9 +693,8 @@ theorem mem_bumpRc (n : Nat) (up : Bool) (ns : List RNode) (nd : RNode) (h : nd 
 theorem nid_mem_bumpRc (n : Nat) (up : Bool) (ns : List RNode) (o : RNode) (h : o ∈ ns) :
     ∃ nd, nd ∈ bumpRc n up ns ∧ nd.nid = o.nid ∧ nd.ready = o.ready := by
   refine ⟨if o.nid = n then ⟨o.nid, if up then o.rc + 1 else o.rc - 1, o.ready, o.owner⟩ else o, ?_, ?_, ?_⟩
-  · simp only [bumpRc, List.mem_map]; exact ⟨o, h, rfl⟩
-  · by_cases hc : o.nid = n <;> simp [hc]
-  · by_cases hc : o.nid = n <;> simp [hc]
+  . exact List.mem_map_of_mem h
+  all_goals by_cases hc : o.nid = n <;> simp [hc]
 
 theorem mem_markRdy (n : Nat) (ns : List RNode) (nd : RNode) (h : nd ∈ markRdy n ns) :
     ∃ o, o ∈ ns ∧ o.nid = nd.nid ∧ o.rc = nd.rc ∧ o.owner = nd.owner ∧
@@ -882,59 +706,44 @@ theorem mem_markRdy (n : Nat) (ns : List RNode) (nd : RNode) (h : nd ∈ markRdy
 theorem nid_mem_markRdy (n : Nat) (ns : List RNode) (o : RNode) (h : o ∈ ns) :
     ∃ nd, nd ∈ markRdy n ns ∧ nd.nid = o.nid := by
   refine ⟨if o.nid = n then ⟨o.nid, o.rc, true, o.owner⟩ else o, ?_, ?_⟩
-  · simp only [markRdy, List.mem_map]; exact ⟨o, h, rfl⟩
-  · by_cases hc : o.nid = n <;> simp [hc]
+  . exact List.mem_map_of_mem h
+  . by_cases hc : o.nid = n <;> simp [hc]
 
 /-- With unique node ids, a node is determined by its id. -/
 theorem node_unique (ns : List RNode) (h : (ns.map RNode.nid).Nodup) (a b : RNode)
     (ha : a ∈ ns) (hb : b ∈ ns) (he : a.nid = b.nid) : a = b := by
-  induction ns with
-  | nil => simp at ha
-  | cons x xs ih =>
+  induction ns with | nil => simp at ha | cons x xs ih =>
     simp only [List.map_cons, List.nodup_cons, List.mem_map] at h
-    rw [List.mem_cons] at ha hb
-    rcases ha with rfl | ha <;> rcases hb with rfl | hb
-    · rfl
-    · exact absurd ⟨b, hb, he.symm⟩ h.1
-    · exact absurd ⟨a, ha, he⟩ h.1
-    · exact ih h.2 ha hb
+    rcases List.mem_cons.mp ha with rfl | ha' <;> rcases List.mem_cons.mp hb with rfl | hb'
+    . rfl
+    . exact absurd (Exists.intro b (And.intro hb' he.symm)) h.1
+    . exact absurd (Exists.intro a (And.intro ha' he)) h.1
+    . exact ih h.2 ha' hb'
 
 /-- Removing one node keeps ids unique, and no remaining node shares its id. -/
 theorem nodup_remove (m1 m2 : List RNode) (nd : RNode) (h : ((m1 ++ nd :: m2).map RNode.nid).Nodup) :
     ((m1 ++ m2).map RNode.nid).Nodup ∧ ∀ o, o ∈ m1 ++ m2 → o.nid ≠ nd.nid := by
   rw [List.map_append, List.map_cons, List.nodup_append, List.nodup_cons] at h
   obtain ⟨h1, ⟨h2, h3⟩, h4⟩ := h
-  refine ⟨?_, ?_⟩
-  · rw [List.map_append, List.nodup_append]
-    exact ⟨h1, h3, fun a ha b hb => h4 a ha b (List.mem_cons_of_mem _ hb)⟩
-  · intro o ho he
-    rw [List.mem_append] at ho
-    rcases ho with ho | ho
-    · exact h4 o.nid (List.mem_map_of_mem ho) nd.nid List.mem_cons_self he
-    · exact h2 (he ▸ List.mem_map_of_mem ho)
+  refine And.intro ?_ fun o ho he => ?_
+  . rw [List.map_append, List.nodup_append]
+    exact And.intro h1 (And.intro h3 fun a ha b hb => h4 a ha b (List.mem_cons_of_mem _ hb))
+  rcases List.mem_append.mp ho with ho | ho
+  . exact h4 o.nid (List.mem_map_of_mem ho) nd.nid List.mem_cons_self he
+  . exact h2 (by rw [<- he]; exact List.mem_map_of_mem ho)
 
 theorem refCount_zero_not_mem (n : Nat) (rs : List Req) (h : refCount n rs = 0) :
     ∀ r, r ∈ rs → n ∉ r.refs := by
-  induction rs with
-  | nil => simp
-  | cons x xs ih =>
-    simp only [refCount] at h
-    intro r hr hn
-    rw [List.mem_cons] at hr
-    rcases hr with rfl | hr
-    · have := List.count_pos_iff.mpr hn; omega
-    · exact ih (by omega) r hr hn
+  induction rs with | nil => simp | cons x xs ih =>
+    simp only [refCount] at h; intro r hr hn
+    rcases List.mem_cons.mp hr with rfl | hr; have := List.count_pos_iff.mpr hn; omega; exact ih (by omega) r hr hn
 
 theorem refCount_pos_mem (n : Nat) (rs : List Req) (h : 0 < refCount n rs) :
     ∃ r, r ∈ rs ∧ n ∈ r.refs := by
-  induction rs with
-  | nil => simp [refCount] at h
-  | cons x xs ih =>
-    simp only [refCount] at h
-    by_cases hx : 0 < x.refs.count n
+  induction rs with | nil => simp [refCount] at h | cons x xs ih =>
+    simp only [refCount] at h; by_cases hx : 0 < x.refs.count n
     · exact ⟨x, List.mem_cons_self, List.count_pos_iff.mp hx⟩
-    · obtain ⟨r, hr, hn⟩ := ih (by omega)
-      exact ⟨r, List.mem_cons_of_mem _ hr, hn⟩
+    . exact (ih (by omega)).elim fun r hr => Exists.intro r (And.intro (List.mem_cons_of_mem _ hr.1) hr.2)
 
 /-- Replacing one sequence's reference list shifts every refcount by the count change. -/
 theorem refCount_replace (m : Nat) (l1 l2 : List Req) (r r' : Req) :
@@ -943,21 +752,13 @@ theorem refCount_replace (m : Nat) (l1 l2 : List Req) (r r' : Req) :
 
 theorem mem_split {α : Type} (x r' : α) (l1 l2 : List α) (h : x ∈ l1 ++ r' :: l2) :
     x = r' ∨ x ∈ l1 ++ l2 := by
-  simp only [List.mem_append, List.mem_cons] at h
-  rcases h with h | h | h
-  · exact Or.inr (List.mem_append_left _ h)
-  · exact Or.inl h
-  · exact Or.inr (List.mem_append_right _ h)
+  simp only [List.mem_append, List.mem_cons] at h |-; exact or_left_comm.mp h
 
 theorem mem_of_split {α : Type} (x r : α) (l1 l2 : List α) (h : x ∈ l1 ++ l2) : x ∈ l1 ++ r :: l2 := by
-  simp only [List.mem_append, List.mem_cons] at h ⊢
-  rcases h with h | h
-  · exact Or.inl h
-  · exact Or.inr (Or.inr h)
+  simp only [List.mem_append, List.mem_cons] at h |-; exact h.imp_right Or.inr
 
 theorem count_cons_nat (m n : Nat) (l : List Nat) :
-    (n :: l).count m = l.count m + (if n = m then 1 else 0) := by
-  rw [List.count_cons]; by_cases h : n = m <;> simp [h]
+    (n :: l).count m = l.count m + (if n = m then 1 else 0) := by rw [List.count_cons]; by_cases h : n = m <;> simp [h]
 
 theorem count_erase_nat (m n : Nat) (l : List Nat) :
     (l.erase n).count m = l.count m - (if n = m then 1 else 0) := by
@@ -980,234 +781,115 @@ theorem witness_transfer {P : Nat → Prop} (l1 l2 : List Req) (r r' : Req) (hid
 /-- Conservation is preserved by every transition. -/
 theorem pstep_conserves (p q : Pool) (h : PStep p q) (hi : PoolInv p) :
     q.free + privSum q.reqs + q.nodes.length = q.total := by
-  have h1 := hi.1
-  cases h with
-  | submit rid => simp only [privSum_append, privSum] at *; omega
-  | markReady n => simp only [markRdy, List.length_map] at *; omega
-  | allocPriv l1 l2 r k he hk =>
-    rw [he, privSum_append] at h1; simp only [privSum_append, privSum] at *; omega
-  | acquire l1 l2 r n he _ =>
-    rw [he, privSum_append] at h1; simp only [privSum_append, privSum, length_bumpRc] at *; omega
-  | insertNode l1 l2 r n he hf _ =>
-    rw [he, privSum_append] at h1; simp only [privSum_append, privSum, List.length_cons] at *; omega
-  | unref l1 l2 r n he _ _ =>
-    rw [he, privSum_append] at h1; simp only [privSum_append, privSum, length_bumpRc] at *; omega
-  | drop l1 l2 r m1 m2 nd he hn _ _ _ =>
-    rw [he, hn, privSum_append] at h1
-    simp only [privSum_append, privSum, List.length_append, List.length_cons] at *; omega
-  | freePriv l1 l2 r he =>
-    rw [he, privSum_append] at h1; simp only [privSum_append, privSum] at *; omega
-  | retire l1 l2 r he hp _ =>
-    rw [he, privSum_append] at h1; simp only [privSum_append, privSum] at *; omega
-  | evict m1 m2 nd he _ _ =>
-    rw [he] at h1; simp only [List.length_append, List.length_cons] at *; omega
+  have h1 := hi.1; clear hi
+  cases h <;> simp only [*, privSum_append, privSum, markRdy, length_bumpRc, List.length_map, List.length_append,
+    List.length_cons] at h1 |- <;> omega
 
 /-- Node ids stay unique across every transition. -/
 theorem pstep_nodup (p q : Pool) (h : PStep p q) (hi : PoolInv p) : (q.nodes.map RNode.nid).Nodup := by
   have h4 := hi.2.2.2.1
   cases h with
-  | submit => exact h4
-  | markReady n => simp only; rw [nids_markRdy]; exact h4
-  | allocPriv => exact h4
-  | acquire => simp only; rw [nids_bumpRc]; exact h4
   | insertNode l1 l2 r n _ _ hfresh =>
     simp only [List.map_cons, List.nodup_cons, List.mem_map]
     exact ⟨fun ⟨o, ho, he⟩ => hfresh o ho he, h4⟩
-  | unref => simp only; rw [nids_bumpRc]; exact h4
-  | drop l1 l2 r m1 m2 nd _ hn => rw [hn] at h4; exact (nodup_remove m1 m2 nd h4).1
-  | freePriv => exact h4
-  | retire => exact h4
-  | evict m1 m2 nd hn => rw [hn] at h4; exact (nodup_remove m1 m2 nd h4).1
+  | drop l1 l2 r m1 m2 nd _ hn | evict m1 m2 nd hn => rw [hn] at h4; exact (nodup_remove m1 m2 nd h4).1
+  | _ => simp only [nids_markRdy, nids_bumpRc]; exact h4
 
 /-- Refcounts stay exact across every transition. -/
 theorem pstep_refcounts (p q : Pool) (h : PStep p q) (hi : PoolInv p) :
     ∀ nd, nd ∈ q.nodes → nd.rc = refCount nd.nid q.reqs := by
   obtain ⟨_, h2, h3, h4, h5⟩ := hi
+  intro nd hnd
   cases h with
-  | submit rid =>
-    intro nd hnd
-    simp only [refCount_append, refCount, List.count_nil] at *
-    have := h2 nd hnd; omega
+  | submit rid => simp only [refCount_append, refCount, List.count_nil] at *; have := h2 nd hnd; omega
   | markReady n =>
-    intro nd hnd
     obtain ⟨o, ho, hid, hrc, _, _⟩ := mem_markRdy n p.nodes nd hnd
     have := h2 o ho; rw [hid] at this; simp only; omega
-  | allocPriv l1 l2 r k he _ =>
-    intro nd hnd
-    have := refCount_replace nd.nid l1 l2 r ⟨r.rid, r.priv + k, r.refs⟩
-    rw [← he] at this; have := h2 nd hnd; simp only at *; omega
-  | freePriv l1 l2 r he =>
-    intro nd hnd
-    have := refCount_replace nd.nid l1 l2 r ⟨r.rid, 0, r.refs⟩
-    rw [← he] at this; have := h2 nd hnd; simp only at *; omega
+  | allocPriv l1 l2 r _ he _ | freePriv l1 l2 r he =>
+    have := h2 nd hnd; rw [he] at this; simp only [refCount_append, refCount] at this |-; omega
   | retire l1 l2 r he _ hr =>
-    intro nd hnd
-    have := h2 nd hnd
-    rw [he, refCount_append, refCount, hr] at this
-    rw [refCount_append]; simp at this; omega
-  | acquire l1 l2 r n he _ =>
-    intro nd hnd
-    obtain ⟨o, ho, hid, _, _, hrc⟩ := mem_bumpRc n true p.nodes nd hnd
-    have e := refCount_replace nd.nid l1 l2 r ⟨r.rid, r.priv, n :: r.refs⟩
-    rw [← he] at e
-    have := h2 o ho
-    simp only [count_cons_nat] at e
-    simp only at hrc e ⊢
-    rw [hid] at this
-    by_cases hn : o.nid = n
-    · have r1 : nd.rc = o.rc + 1 := by rw [hrc]; simp [hn]
-      have r2 : (if n = nd.nid then 1 else 0) = 1 := by simp [← hid, hn]
-      omega
-    · have r1 : nd.rc = o.rc := by rw [hrc]; simp [hn]
-      have r2 : (if n = nd.nid then 1 else 0) = 0 := by
-        have : n ≠ nd.nid := fun h => hn (hid ▸ h.symm)
-        simp [this]
-      omega
+    have := h2 nd hnd; rw [he, refCount_append, refCount, hr] at this; rw [refCount_append]; simp at this; omega
+  | acquire l1 l2 r n he hx | unref l1 l2 r n he hx _ =>
+    refine (mem_bumpRc n _ p.nodes nd hnd).elim fun o H => ?_
+    have := h2 o H.1; rw [he, H.2.1] at this; rw [H.2.2.2.2, H.2.1]; try have hc := List.count_pos_iff.mpr hx
+    simp only [refCount_append, refCount, count_cons_nat, count_erase_nat] at this |-
+    by_cases hn : nd.nid = n
+    . subst hn; simp at this |-; omega
+    . simp [hn, Ne.symm hn] at this |-; omega
   | insertNode l1 l2 r n he _ hfresh =>
-    intro nd hnd
     have e := refCount_replace nd.nid l1 l2 r ⟨r.rid, r.priv, n :: r.refs⟩
-    rw [← he] at e
-    simp only [count_cons_nat] at e
-    simp only [List.mem_cons] at hnd
-    rcases hnd with rfl | hnd
+    rw [<- he] at e; simp only [count_cons_nat] at e
+    rcases List.mem_cons.mp hnd with rfl | hnd
     · have h0 : refCount n p.reqs = 0 := by
-        apply Nat.eq_zero_of_not_pos
-        intro hpos
-        obtain ⟨x, hx, hnx⟩ := refCount_pos_mem n p.reqs hpos
-        obtain ⟨nd', hnd', hid'⟩ := h3 x hx n hnx
-        exact hfresh nd' hnd' hid'
+        refine Nat.eq_zero_of_not_pos fun hpos => (refCount_pos_mem n p.reqs hpos).elim fun x hx => ?_
+        exact (h3 x hx.1 n hx.2).elim fun nd' hnd' => hfresh nd' hnd'.1 hnd'.2
       simp only at e ⊢; simp at e; omega
-    · have := h2 nd hnd
-      have hne : n ≠ nd.nid := fun hh => hfresh nd hnd hh.symm
-      have r2 : (if n = nd.nid then 1 else 0) = 0 := by simp [hne]
-      simp only at e ⊢; omega
-  | unref l1 l2 r n he hn _ =>
-    intro nd hnd
-    obtain ⟨o, ho, hid, _, _, hrc⟩ := mem_bumpRc n false p.nodes nd hnd
-    have e := refCount_replace nd.nid l1 l2 r ⟨r.rid, r.priv, r.refs.erase n⟩
-    rw [← he] at e
-    have := h2 o ho
-    simp only [count_erase_nat] at e
-    simp only at hrc e ⊢
-    rw [hid] at this
-    by_cases hn' : o.nid = n
-    · have r1 : nd.rc = o.rc - 1 := by rw [hrc]; simp [hn']
-      have r2 : (if n = nd.nid then 1 else 0) = 1 := by simp [← hid, hn']
-      have hc : 1 ≤ r.refs.count nd.nid := by
-        rw [← hid, hn']; exact List.count_pos_iff.mpr hn
-      omega
-    · have r1 : nd.rc = o.rc := by rw [hrc]; simp [hn']
-      have r2 : (if n = nd.nid then 1 else 0) = 0 := by
-        have : n ≠ nd.nid := fun h => hn' (hid ▸ h.symm)
-        simp [this]
-      omega
+    . have := h2 nd hnd; have hne : Not (n = nd.nid) := fun hh => hfresh nd hnd hh.symm
+      simp [hne] at e; simp only; omega
+
   | drop l1 l2 r m1 m2 dnd he hn _ _ _ =>
-    intro nd hnd
     have hne := (nodup_remove m1 m2 dnd (hn ▸ h4)).2 nd hnd
     have e := refCount_replace nd.nid l1 l2 r ⟨r.rid, r.priv, r.refs.erase dnd.nid⟩
-    rw [← he] at e
-    simp only [count_erase_nat] at e
+    rw [<- he] at e; simp only [count_erase_nat] at e
     have := h2 nd (by rw [hn]; exact mem_of_split nd dnd m1 m2 hnd)
-    have r2 : (if dnd.nid = nd.nid then 1 else 0) = 0 := by simp [Ne.symm hne]
-    simp only at e ⊢; omega
-  | evict m1 m2 nd0 he _ _ =>
-    intro nd hnd
-    exact h2 nd (by rw [he]; exact mem_of_split nd nd0 m1 m2 hnd)
+    simp [Ne.symm hne] at e; simp only; omega
+  | evict m1 m2 nd0 he _ _ => exact h2 nd (by rw [he]; exact mem_of_split nd nd0 m1 m2 hnd)
 
 /-- Every held reference still names a live node after every transition (no
     use after free, no dangling `'nodes` entry). -/
 theorem pstep_live (p q : Pool) (h : PStep p q) (hi : PoolInv p) :
     ∀ r, r ∈ q.reqs → ∀ n, n ∈ r.refs → ∃ nd, nd ∈ q.nodes ∧ nd.nid = n := by
   obtain ⟨_, h2, h3, h4, h5⟩ := hi
+  have liftB : forall n0 up m, (exists nd, Membership.mem p.nodes nd /\ nd.nid = m) ->
+      exists nd, Membership.mem (bumpRc n0 up p.nodes) nd /\ nd.nid = m := fun n0 up m H => H.elim fun o ho =>
+    (nid_mem_bumpRc n0 up p.nodes o ho.1).elim fun nd h => Exists.intro nd (And.intro h.1 (h.2.1.trans ho.2))
+  intro x hx n hn
   cases h with
   | submit rid =>
-    intro x hx n hn
-    simp only [List.mem_append, List.mem_singleton] at hx
-    rcases hx with hx | rfl
-    · exact h3 x hx n hn
-    · simp at hn
+    rcases List.mem_append.mp hx with hx | hx; exact h3 x hx n hn; cases List.mem_singleton.mp hx; cases hn
   | markReady n0 =>
-    intro x hx n hn
     obtain ⟨o, ho, hm⟩ := h3 x hx n hn
     obtain ⟨nd, hnd, hid⟩ := nid_mem_markRdy n0 p.nodes o ho
     exact ⟨nd, hnd, hid.trans hm⟩
-  | allocPriv l1 l2 r k he _ =>
-    intro x hx n hn
+  | allocPriv l1 l2 r _ he _ | freePriv l1 l2 r he =>
     rcases mem_split x _ l1 l2 hx with rfl | hx
-    · exact h3 r (by rw [he]; simp) n hn
-    · exact h3 x (by rw [he]; exact mem_of_split x r l1 l2 hx) n hn
-  | freePriv l1 l2 r he =>
-    intro x hx n hn
-    rcases mem_split x _ l1 l2 hx with rfl | hx
-    · exact h3 r (by rw [he]; simp) n hn
-    · exact h3 x (by rw [he]; exact mem_of_split x r l1 l2 hx) n hn
-  | retire l1 l2 r he _ _ =>
-    intro x hx n hn
-    exact h3 x (by rw [he]; exact mem_of_split x r l1 l2 hx) n hn
-  | acquire l1 l2 r n0 he hex =>
-    intro x hx n hn
-    have lift : ∀ m, (∃ nd, nd ∈ p.nodes ∧ nd.nid = m) → ∃ nd, nd ∈ bumpRc n0 true p.nodes ∧ nd.nid = m := by
-      intro m ⟨o, ho, hm⟩
-      obtain ⟨nd, hnd, hid, _⟩ := nid_mem_bumpRc n0 true p.nodes o ho
-      exact ⟨nd, hnd, hid.trans hm⟩
-    rcases mem_split x _ l1 l2 hx with rfl | hx
-    · simp only [List.mem_cons] at hn
-      rcases hn with rfl | hn
-      · obtain ⟨a, ha, hna, _⟩ := hex; exact lift _ ⟨a, ha, hna⟩
-      · exact lift n (h3 r (by rw [he]; simp) n hn)
-    · exact lift n (h3 x (by rw [he]; exact mem_of_split x r l1 l2 hx) n hn)
+    . exact h3 r (by rw [he]; simp) n hn
+    . exact h3 x (by rw [he]; exact mem_of_split x r l1 l2 hx) n hn
+  | retire l1 l2 r he _ _ => exact h3 x (by rw [he]; exact mem_of_split x r l1 l2 hx) n hn
+  | acquire l1 l2 r n0 he hex | unref l1 l2 r n0 he _ hex =>
+    refine liftB n0 _ n ?_; rcases mem_split x _ l1 l2 hx with rfl | hx
+    . have hn' : n = n0 \/ Membership.mem r.refs n := by
+        first | exact Or.inr (List.mem_of_mem_erase hn) | exact List.mem_cons.mp hn
+      rcases hn' with rfl | hn; exact hex.elim fun a ha => Exists.intro a (And.intro ha.1 ha.2.1)
+      exact h3 r (by rw [he]; simp) n hn
+    . exact h3 x (by rw [he]; exact mem_of_split x r l1 l2 hx) n hn
   | insertNode l1 l2 r n0 he _ _ =>
-    intro x hx n hn
-    have lift : ∀ m, (∃ nd, nd ∈ p.nodes ∧ nd.nid = m) →
-        ∃ nd, nd ∈ ((⟨n0, 1, false, r.rid⟩ : RNode) :: p.nodes) ∧ nd.nid = m := by
-      intro m ⟨o, ho, hm⟩
-      exact ⟨o, List.mem_cons_of_mem _ ho, hm⟩
+    have liftC : forall m, (exists nd, Membership.mem p.nodes nd /\ nd.nid = m) ->
+        exists nd, Membership.mem (RNode.mk n0 1 false r.rid :: p.nodes) nd /\ nd.nid = m :=
+      fun m H => H.elim fun o ho => Exists.intro o (And.intro (List.mem_cons_of_mem _ ho.1) ho.2)
     rcases mem_split x _ l1 l2 hx with rfl | hx
-    · simp only [List.mem_cons] at hn
-      rcases hn with rfl | hn
-      · exact ⟨⟨n, 1, false, r.rid⟩, List.mem_cons_self, rfl⟩
-      · exact lift n (h3 r (by rw [he]; simp) n hn)
-    · exact lift n (h3 x (by rw [he]; exact mem_of_split x r l1 l2 hx) n hn)
-  | unref l1 l2 r n0 he _ _ =>
-    intro x hx n hn
-    have lift : ∀ m, (∃ nd, nd ∈ p.nodes ∧ nd.nid = m) → ∃ nd, nd ∈ bumpRc n0 false p.nodes ∧ nd.nid = m := by
-      intro m ⟨o, ho, hm⟩
-      obtain ⟨nd, hnd, hid, _⟩ := nid_mem_bumpRc n0 false p.nodes o ho
-      exact ⟨nd, hnd, hid.trans hm⟩
-    rcases mem_split x _ l1 l2 hx with rfl | hx
-    · exact lift n (h3 r (by rw [he]; simp) n (List.mem_of_mem_erase hn))
-    · exact lift n (h3 x (by rw [he]; exact mem_of_split x r l1 l2 hx) n hn)
-  | drop l1 l2 r m1 m2 dnd he hn hpend _ hheld =>
-    intro x hx n hm
-    -- after the drop no live sequence references the dropped id
+    . rcases List.mem_cons.mp hn with rfl | hn
+      . exact Exists.intro _ (And.intro List.mem_cons_self rfl)
+      . exact liftC n (h3 r (by rw [he]; simp) n hn)
+    . exact liftC n (h3 x (by rw [he]; exact mem_of_split x r l1 l2 hx) n hn)
+
+  | drop l1 l2 r m1 m2 dnd he hN hpend _ hheld =>
     have hz : refCount dnd.nid (l1 ++ ⟨r.rid, r.priv, r.refs.erase dnd.nid⟩ :: l2) = 0 := by
       have e := refCount_replace dnd.nid l1 l2 r ⟨r.rid, r.priv, r.refs.erase dnd.nid⟩
-      rw [← he] at e
-      simp only [count_erase_nat] at e
-      have hrc := (h5 dnd (by rw [hn]; simp) hpend).1
-      have := h2 dnd (by rw [hn]; simp)
-      have hc : 1 ≤ r.refs.count dnd.nid := List.count_pos_iff.mpr hheld
-      simp at e; omega
-    have hold : x ∈ p.reqs ∨ (x.rid = r.rid ∧ ∀ k, k ∈ x.refs → k ∈ r.refs) := by
-      rcases mem_split x _ l1 l2 hx with rfl | hx'
-      · exact Or.inr ⟨rfl, fun k hk => List.mem_of_mem_erase hk⟩
-      · exact Or.inl (by rw [he]; exact mem_of_split x r l1 l2 hx')
+      have := (h5 dnd (by rw [hN]; simp) hpend).1; have := h2 dnd (by rw [hN]; simp)
+      have := List.count_pos_iff.mpr hheld; rw [<- he] at e; simp only [count_erase_nat] at e; simp at e; omega
     obtain ⟨o, ho, hon⟩ : ∃ o, o ∈ p.nodes ∧ o.nid = n := by
-      rcases hold with hx' | ⟨_, hsub⟩
-      · exact h3 x hx' n hm
-      · exact h3 r (by rw [he]; simp) n (hsub n hm)
-    rw [hn] at ho
-    rcases mem_split o dnd m1 m2 ho with rfl | ho'
-    · exact absurd hm (refCount_zero_not_mem _ _ hz x hx |> fun h => hon ▸ h)
+      rcases mem_split x _ l1 l2 hx with rfl | hx'
+      . exact h3 r (by rw [he]; simp) n (List.mem_of_mem_erase hn)
+      . exact h3 x (by rw [he]; exact mem_of_split x r l1 l2 hx') n hn
+    rw [hN] at ho; rcases mem_split o dnd m1 m2 ho with rfl | ho'
+    . exact absurd (by rw [hon]; exact hn) (refCount_zero_not_mem _ _ hz x hx)
     · exact ⟨o, ho', hon⟩
   | evict m1 m2 nd0 he h0 _ =>
-    intro x hx n hn
     obtain ⟨o, ho, hm⟩ := h3 x hx n hn
-    rw [he] at ho
-    rcases mem_split o nd0 m1 m2 ho with rfl | ho'
-    · have hz : refCount o.nid p.reqs = 0 := by
-        have := h2 o (by rw [he]; simp); omega
-      exact absurd (hm ▸ hn) (refCount_zero_not_mem o.nid p.reqs hz x hx)
+    rw [he] at ho; rcases mem_split o nd0 m1 m2 ho with rfl | ho'
+    . have := h2 o (by rw [he]; simp)
+      exact absurd (by rw [hm]; exact hn) (refCount_zero_not_mem o.nid p.reqs (by omega) x hx)
     · exact ⟨o, ho', hm⟩
 
 /-- A pending node stays held exactly once, by its owner, across every transition. -/
@@ -1215,83 +897,49 @@ theorem pstep_pending (p q : Pool) (h : PStep p q) (hi : PoolInv p) :
     ∀ nd, nd ∈ q.nodes → nd.ready = false →
       nd.rc = 1 ∧ ∃ r, r ∈ q.reqs ∧ r.rid = nd.owner ∧ nd.nid ∈ r.refs := by
   obtain ⟨_, h2, h3, h4, h5⟩ := hi
+  intro nd hnd hp
   cases h with
   | submit rid =>
-    intro nd hnd hp
     obtain ⟨hrc, x, hx, hxo, hxn⟩ := h5 nd hnd hp
     exact ⟨hrc, x, List.mem_append_left _ hx, hxo, hxn⟩
   | markReady n =>
-    intro nd hnd hp
     obtain ⟨o, ho, hid, hrc, how, hop⟩ := mem_markRdy n p.nodes nd hnd
     obtain ⟨hrc', x, hx, hxo, hxn⟩ := h5 o ho (hop hp)
     exact ⟨hrc ▸ hrc', x, hx, how ▸ hxo, hid ▸ hxn⟩
-  | allocPriv l1 l2 r k he _ =>
-    intro nd hnd hp
+  | allocPriv l1 l2 r _ he _ | freePriv l1 l2 r he =>
     obtain ⟨hrc, x, hx, hxo, hxn⟩ := h5 nd hnd hp
     rw [he] at hx
-    exact ⟨hrc, witness_transfer (P := fun _ => True) l1 l2 r ⟨r.rid, r.priv + k, r.refs⟩ rfl
-      (fun n hn _ => hn) x hx _ _ hxo hxn trivial⟩
-  | freePriv l1 l2 r he =>
-    intro nd hnd hp
-    obtain ⟨hrc, x, hx, hxo, hxn⟩ := h5 nd hnd hp
-    rw [he] at hx
-    exact ⟨hrc, witness_transfer (P := fun _ => True) l1 l2 r ⟨r.rid, 0, r.refs⟩ rfl
-      (fun n hn _ => hn) x hx _ _ hxo hxn trivial⟩
+    exact And.intro hrc (witness_transfer (P := fun _ => True) l1 l2 r _ (by rfl) (by exact fun n hn _ => hn) x hx
+      _ _ hxo hxn trivial)
   | retire l1 l2 r he _ hr =>
-    intro nd hnd hp
     obtain ⟨hrc, x, hx, hxo, hxn⟩ := h5 nd hnd hp
     rw [he] at hx
     rcases mem_split x r l1 l2 hx with rfl | hx'
     · rw [hr] at hxn; simp at hxn
     · exact ⟨hrc, x, hx', hxo, hxn⟩
-  | acquire l1 l2 r n he hex =>
-    intro nd hnd hp
-    obtain ⟨o, ho, hid, hrdy, how, hrc⟩ := mem_bumpRc n true p.nodes nd hnd
-    obtain ⟨hrc', x, hx, hxo, hxn⟩ := h5 o ho (hrdy ▸ hp)
-    obtain ⟨a, ha, hna, har⟩ := hex
-    have hne : o.nid ≠ n := by
-      intro he'
-      have := node_unique p.nodes h4 o a ho ha (he'.trans hna.symm)
-      rw [this] at hrdy; rw [hrdy] at har; rw [har] at hp; exact Bool.noConfusion hp
-    rw [he] at hx
-    refine ⟨by rw [hrc]; simp [hne, hrc'], ?_⟩
-    obtain ⟨y, hy, hyo, hyn⟩ := witness_transfer (P := fun _ => True) l1 l2 r ⟨r.rid, r.priv, n :: r.refs⟩ rfl
-      (fun k hk _ => List.mem_cons_of_mem _ hk) x hx _ _ hxo hxn trivial
-    exact ⟨y, hy, how ▸ hyo, hid ▸ hyn⟩
+  | acquire l1 l2 r n he hex | unref l1 l2 r n he _ hex =>
+    refine (mem_bumpRc n _ p.nodes nd hnd).elim fun o H => ?_; have h5o := h5 o H.1 (by rw [H.2.2.1]; exact hp)
+    have hne : Not (nd.nid = n) := fun he' => hex.elim fun a ha => by
+      rw [node_unique p.nodes h4 o a H.1 ha.1 (H.2.1.trans (he'.trans ha.2.1.symm)), ha.2.2] at H
+      rw [<- H.2.2.1] at hp; cases hp
+    refine And.intro (by rw [H.2.2.2.2, H.2.1]; simp [hne, h5o.1]) (h5o.2.elim fun x X => ?_)
+    exact witness_transfer (P := fun k => Not (k = n)) l1 l2 r _ (by rfl) (by first
+      | exact fun k hk _ => List.mem_cons_of_mem _ hk | exact fun k hk hkn => (List.mem_erase_of_ne hkn).mpr hk)
+      x (by rw [<- he]; exact X.1) _ _ (X.2.1.trans H.2.2.2.1) (by rw [<- H.2.1]; exact X.2.2) hne
   | insertNode l1 l2 r n he _ hfresh =>
-    intro nd hnd hp
-    rw [List.mem_cons] at hnd
-    rcases hnd with rfl | hnd
+    rcases List.mem_cons.mp hnd with rfl | hnd
     · exact ⟨rfl, ⟨r.rid, r.priv, n :: r.refs⟩, by simp, rfl, List.mem_cons_self⟩
     · obtain ⟨hrc, x, hx, hxo, hxn⟩ := h5 nd hnd hp
       rw [he] at hx
       exact ⟨hrc, witness_transfer (P := fun _ => True) l1 l2 r ⟨r.rid, r.priv, n :: r.refs⟩ rfl
         (fun k hk _ => List.mem_cons_of_mem _ hk) x hx _ _ hxo hxn trivial⟩
-  | unref l1 l2 r n he _ hex =>
-    intro nd hnd hp
-    obtain ⟨o, ho, hid, hrdy, how, hrc⟩ := mem_bumpRc n false p.nodes nd hnd
-    obtain ⟨hrc', x, hx, hxo, hxn⟩ := h5 o ho (hrdy ▸ hp)
-    obtain ⟨a, ha, hna, har⟩ := hex
-    have hne : o.nid ≠ n := by
-      intro he'
-      have := node_unique p.nodes h4 o a ho ha (he'.trans hna.symm)
-      rw [this] at hrdy; rw [hrdy] at har; rw [har] at hp; exact Bool.noConfusion hp
-    rw [he] at hx
-    refine ⟨by rw [hrc]; simp [hne, hrc'], ?_⟩
-    obtain ⟨y, hy, hyo, hyn⟩ := witness_transfer (P := fun k => k ≠ n) l1 l2 r
-      ⟨r.rid, r.priv, r.refs.erase n⟩ rfl
-      (fun k hk hkn => (List.mem_erase_of_ne hkn).mpr hk) x hx _ _ hxo hxn hne
-    exact ⟨y, hy, how ▸ hyo, hid ▸ hyn⟩
   | drop l1 l2 r m1 m2 dnd he hn _ _ _ =>
-    intro nd hnd hp
     have hne := (nodup_remove m1 m2 dnd (hn ▸ h4)).2 nd hnd
     obtain ⟨hrc, x, hx, hxo, hxn⟩ := h5 nd (by rw [hn]; exact mem_of_split nd dnd m1 m2 hnd) hp
     rw [he] at hx
     exact ⟨hrc, witness_transfer (P := fun k => k ≠ dnd.nid) l1 l2 r ⟨r.rid, r.priv, r.refs.erase dnd.nid⟩ rfl
       (fun k hk hkn => (List.mem_erase_of_ne hkn).mpr hk) x hx _ _ hxo hxn hne⟩
-  | evict m1 m2 nd0 he _ _ =>
-    intro nd hnd hp
-    exact h5 nd (by rw [he]; exact mem_of_split nd nd0 m1 m2 hnd) hp
+  | evict m1 m2 nd0 he _ _ => exact h5 nd (by rw [he]; exact mem_of_split nd nd0 m1 m2 hnd) hp
 
 /-- The full pool invariant is preserved by every transition. -/
 theorem pstep_inv (p q : Pool) (h : PStep p q) (hi : PoolInv p) : PoolInv q :=
@@ -1300,34 +948,22 @@ theorem pstep_inv (p q : Pool) (h : PStep p q) (hi : PoolInv p) : PoolInv q :=
 
 /-- ... and by every finite run of transitions. -/
 theorem psteps_inv (p q : Pool) (h : PSteps p q) (hi : PoolInv p) : PoolInv q := by
-  induction h with
-  | refl => exact hi
-  | tail q s _ hqs ih => exact pstep_inv q s hqs ih
+  induction h with | refl => exact hi | tail q s _ hqs ih => exact pstep_inv q s hqs ih
 
 /-- The empty pool of `rx-new` satisfies the invariant, so every reachable state does. -/
 theorem kv_zero_leak (N : Nat) (q : Pool) (h : PSteps ⟨N, N, [], []⟩ q) :
     PoolInv q ∧ q.free + privSum q.reqs + q.nodes.length = N := by
-  have h0 : PoolInv ⟨N, N, [], []⟩ := by
-    refine ⟨by simp [privSum], by simp, by simp, by simp, by simp⟩
-  have hq := psteps_inv _ q h h0
-  have ht : q.total = N := by
-    induction h with
-    | refl => rfl
-    | tail q s _ hqs ih => cases hqs <;> exact ih (psteps_inv _ _ (by assumption) h0)
-  exact ⟨hq, ht ▸ hq.1⟩
+  have h0 : PoolInv (Pool.mk N N [] []) := by unfold PoolInv; simp [privSum]
+  have ht : q.total = N := by induction h with | refl => rfl | tail q s _ hqs ih => cases hqs <;> exact ih
+  have hq := psteps_inv _ q h h0; exact And.intro hq (by rw [<- ht]; exact hq.1)
 
-theorem pstep_total (p q : Pool) (h : PStep p q) : q.total = p.total := by
-  cases h <;> rfl
+theorem pstep_total (p q : Pool) (h : PStep p q) : q.total = p.total := by cases h <;> rfl
 
 theorem psteps_total (p q : Pool) (h : PSteps p q) : q.total = p.total := by
-  induction h with
-  | refl => rfl
-  | tail q s _ hqs ih => rw [pstep_total q s hqs, ih]
+  induction h with | refl => rfl | tail q s _ hqs ih => rw [pstep_total q s hqs, ih]
 
 theorem psteps_trans (p q s : Pool) (h1 : PSteps p q) (h2 : PSteps q s) : PSteps p s := by
-  induction h2 with
-  | refl => exact h1
-  | tail s' t _ hst ih => exact PSteps.tail p s' t ih hst
+  induction h2 with | refl => exact h1 | tail s' t _ hst ih => exact PSteps.tail p s' t ih hst
 
 theorem psteps_one (p q : Pool) (h : PStep p q) : PSteps p q := PSteps.tail p p q (PSteps.refl p) h
 
@@ -1337,25 +973,17 @@ theorem drop_all_pending (k : Nat) (p : Pool) (hk : (p.nodes.filter (fun nd => !
   induction k generalizing p with
   | zero =>
     refine ⟨p, PSteps.refl p, rfl, fun nd hnd => ?_⟩
-    rw [List.length_eq_zero_iff, List.filter_eq_nil_iff] at hk
-    have := hk nd hnd; simpa using this
+    simpa using List.filter_eq_nil_iff.mp (List.length_eq_zero_iff.mp hk) nd hnd
   | succ k ih =>
     obtain ⟨nd, hnd, hp⟩ : ∃ nd, nd ∈ p.nodes ∧ nd.ready = false := by
-      have : 0 < (p.nodes.filter (fun nd => !nd.ready)).length := by omega
-      obtain ⟨nd, hnd⟩ := List.exists_mem_of_length_pos this
-      rw [List.mem_filter] at hnd
-      exact ⟨nd, hnd.1, by simpa using hnd.2⟩
+      exact (List.exists_mem_of_length_pos (show 0 < (p.nodes.filter (fun nd => !nd.ready)).length by omega)).elim
+        fun nd hnd => Exists.intro nd (And.intro (List.mem_filter.mp hnd).1 (by simpa using (List.mem_filter.mp hnd).2))
     obtain ⟨_, x, hx, hxo, hxn⟩ := hi.2.2.2.2 nd hnd hp
     obtain ⟨m1, m2, hm⟩ := List.append_of_mem hnd
     obtain ⟨l1, l2, hl⟩ := List.append_of_mem hx
     have s1 := PStep.drop p l1 l2 x m1 m2 nd hl hm hp hxo.symm hxn
-    have hi1 := pstep_inv _ _ s1 hi
-    have hk1 : ((m1 ++ m2).filter (fun nd => !nd.ready)).length = k := by
-      rw [hm] at hk
-      simp only [List.filter_append, List.filter_cons, hp, List.length_append] at hk ⊢
-      simp at hk; omega
-    obtain ⟨q, hq, hqt, hqr⟩ := ih _ hk1 hi1
-    exact ⟨q, psteps_trans _ _ _ (psteps_one _ _ s1) hq, hqt, hqr⟩
+    exact (ih _ (by rw [hm] at hk; simp [List.filter_append, hp] at hk |-; omega) (pstep_inv _ _ s1 hi)).elim
+      fun q hq => Exists.intro q (And.intro (psteps_trans _ _ _ (psteps_one _ _ s1) hq.1) hq.2)
 
 /-- Releasing every reference of one sequence (the `rx-release` loop of
     `release-seq`) once no node is pending. -/
@@ -1371,14 +999,10 @@ theorem release_refs (p : Pool) (l1 l2 : List Req) (r : Req) (he : p.reqs = l1 +
     have hn : n ∈ r.refs := by rw [hrf]; simp
     obtain ⟨o, ho, hon⟩ := hi.2.2.1 r (by rw [he]; simp) n hn
     have s1 := PStep.unref p l1 l2 r n he hn ⟨o, ho, hon, hr o ho⟩
-    have hi1 := pstep_inv _ _ s1 hi
-    have hr1 : ∀ nd, nd ∈ bumpRc n false p.nodes → nd.ready = true := by
-      intro nd hnd
-      obtain ⟨o', ho', _, hrd, _, _⟩ := mem_bumpRc n false p.nodes nd hnd
-      rw [← hrd]; exact hr o' ho'
-    have he1 : r.refs.erase n = rest := by rw [hrf]; simp
-    obtain ⟨q, hq, hqr, hqt, hqi, hqrd⟩ := ih _ ⟨r.rid, r.priv, r.refs.erase n⟩ rfl hi1 hr1 he1
-    exact ⟨q, psteps_trans _ _ _ (psteps_one _ _ s1) hq, hqr, hqt, hqi, hqrd⟩
+    have hr1 : forall nd, Membership.mem (bumpRc n false p.nodes) nd -> nd.ready = true := fun nd hnd =>
+      (mem_bumpRc n false p.nodes nd hnd).elim fun o' h => by rw [<- h.2.2.1]; exact hr o' h.1
+    exact (ih _ (Req.mk r.rid r.priv (r.refs.erase n)) rfl (pstep_inv _ _ s1 hi) hr1 (by rw [hrf]; simp)).elim
+      fun q hq => Exists.intro q (And.intro (psteps_trans _ _ _ (psteps_one _ _ s1) hq.1) hq.2)
 
 /-- Drain: from ANY invariant state, finishing or aborting every live sequence
     (including sequences stopped mid-prefill, whose pending blocks are dropped) and
@@ -1386,64 +1010,41 @@ theorem release_refs (p : Pool) (l1 l2 : List Req) (r : Req) (he : p.reqs = l1 +
     nodes, and `free = total`: zero leaked KV blocks. -/
 theorem kv_drain_restores_all (p : Pool) (hi : PoolInv p) :
     ∃ q, PSteps p q ∧ q.reqs = [] ∧ q.nodes = [] ∧ q.free = p.total := by
-  -- Phase A: drop every pending node.
   obtain ⟨pa, hpa, hpat, hpar⟩ := drop_all_pending _ p rfl hi
   have hia := psteps_inv p pa hpa hi
-  -- Phase B: release and retire every sequence.
-  have phaseB : ∀ (k : Nat) (p : Pool), p.reqs.length = k → PoolInv p →
-      (∀ nd, nd ∈ p.nodes → nd.ready = true) →
-      ∃ q, PSteps p q ∧ q.reqs = [] ∧ q.total = p.total ∧ (∀ nd, nd ∈ q.nodes → nd.ready = true) := by
-    intro k
-    induction k with
-    | zero => intro p hl _ hr; exact ⟨p, PSteps.refl p, List.eq_nil_of_length_eq_zero hl, rfl, hr⟩
-    | succ k ih =>
-      intro p hl hip hr
-      match hp : p.reqs with
-      | [] => rw [hp] at hl; simp at hl
-      | r :: rs =>
-        obtain ⟨q1, hq1, hq1r, hq1t, hq1i, hq1rd⟩ := release_refs p [] rs r (by rw [hp]; rfl) hip hr
-        have s2 := PStep.freePriv q1 [] rs ⟨r.rid, r.priv, []⟩ hq1r
-        let q2 : Pool := ⟨q1.total, q1.free + r.priv, [] ++ ⟨r.rid, 0, []⟩ :: rs, q1.nodes⟩
-        have s3 : PStep q2 ⟨q2.total, q2.free, [] ++ rs, q2.nodes⟩ :=
-          PStep.retire q2 [] rs ⟨r.rid, 0, []⟩ rfl rfl rfl
-        have hi3 := pstep_inv _ _ s3 (pstep_inv _ _ s2 hq1i)
-        have hlen : ([] ++ rs).length = k := by
-          rw [hp] at hl; simp only [List.length_cons] at hl; simp only [List.nil_append]; omega
-        obtain ⟨q, hq, hqr, hqt, hqrd⟩ := ih _ hlen hi3 hq1rd
-        refine ⟨q, ?_, hqr, ?_, hqrd⟩
-        · exact psteps_trans _ _ _ (PSteps.tail _ _ _ (PSteps.tail _ _ _ hq1 s2) s3) hq
-        · rw [hqt]; exact hq1t
+  have phaseB : forall (rs : List Req) (p : Pool), p.reqs = rs -> PoolInv p ->
+      (forall nd, Membership.mem p.nodes nd -> nd.ready = true) -> exists q, PSteps p q /\ q.reqs = [] /\
+        q.total = p.total /\ (forall nd, Membership.mem q.nodes nd -> nd.ready = true) := by
+    intro rs; induction rs with
+    | nil => intro p hl _ hr; exact Exists.intro p (And.intro (PSteps.refl p) (And.intro hl (And.intro rfl hr)))
+    | cons r rs ih =>
+      intro p hp hip hr; refine (release_refs p [] rs r hp hip hr).elim fun q1 H => ?_
+      have s2 := PStep.freePriv q1 [] rs (Req.mk r.rid r.priv []) H.2.1
+      have s3 := PStep.retire (Pool.mk q1.total (q1.free + r.priv) ([] ++ Req.mk r.rid 0 [] :: rs) q1.nodes) [] rs
+        (Req.mk r.rid 0 []) rfl rfl rfl
+      exact (ih _ (by rfl) (pstep_inv _ _ s3 (pstep_inv _ _ s2 H.2.2.2.1)) H.2.2.2.2).elim fun q hq => Exists.intro q
+        (And.intro (psteps_trans _ _ _ (PSteps.tail _ _ _ (PSteps.tail _ _ _ H.1 s2) s3) hq.1)
+          (And.intro hq.2.1 (And.intro (hq.2.2.1.trans H.2.2.1) hq.2.2.2)))
   obtain ⟨pb, hpb, hpbr, hpbt, hpbrd⟩ := phaseB _ pa rfl hia hpar
   have hib := psteps_inv pa pb hpb hia
   -- Phase C: with no live sequence every refcount is zero, so every node is evictable.
-  have phaseC : ∀ (k : Nat) (p : Pool), p.nodes.length = k → p.reqs = [] → PoolInv p →
-      (∀ nd, nd ∈ p.nodes → nd.ready = true) →
-      ∃ q, PSteps p q ∧ q.reqs = [] ∧ q.nodes = [] ∧ q.total = p.total := by
-    intro k
-    induction k with
-    | zero => intro p hl hr _ _; exact ⟨p, PSteps.refl p, hr, List.eq_nil_of_length_eq_zero hl, rfl⟩
-    | succ k ih =>
-      intro p hl hr hip hrd
-      match hp : p.nodes with
-      | [] => rw [hp] at hl; simp at hl
-      | nd :: ns =>
-        have hrc : nd.rc = 0 := by
-          have := hip.2.1 nd (by rw [hp]; simp); rw [this, hr]; rfl
-        have s1 := PStep.evict p [] ns nd (by rw [hp]; rfl) hrc (hrd nd (by rw [hp]; simp))
-        have hlen : ([] ++ ns).length = k := by
-          rw [hp] at hl; simp only [List.length_cons] at hl; simp only [List.nil_append]; omega
-        have hrd1 : ∀ x, x ∈ [] ++ ns → x.ready = true := fun x hx =>
-          hrd x (by rw [hp]; simp at hx ⊢; exact Or.inr hx)
-        obtain ⟨q, hq, hqr, hqn, hqt⟩ := ih ⟨p.total, p.free + 1, p.reqs, [] ++ ns⟩ hlen hr (pstep_inv _ _ s1 hip) hrd1
-        exact ⟨q, psteps_trans _ _ _ (psteps_one _ _ s1) hq, hqr, hqn, hqt⟩
+  have phaseC : forall (ns : List RNode) (p : Pool), p.nodes = ns -> p.reqs = [] -> PoolInv p ->
+      (forall nd, Membership.mem p.nodes nd -> nd.ready = true) ->
+      exists q, PSteps p q /\ q.reqs = [] /\ q.nodes = [] /\ q.total = p.total := by
+    intro ns; induction ns with
+    | nil => intro p hl hr _ _; exact Exists.intro p (And.intro (PSteps.refl p) (And.intro hr (And.intro hl rfl)))
+    | cons nd ns ih =>
+      intro p hp hr hip hrd
+      have hrc : nd.rc = 0 := by have := hip.2.1 nd (by rw [hp]; simp); rw [this, hr]; rfl
+      have s1 := PStep.evict p [] ns nd hp hrc (hrd nd (by rw [hp]; simp))
+      exact (ih (Pool.mk p.total (p.free + 1) p.reqs ([] ++ ns)) (by rfl) hr (pstep_inv _ _ s1 hip)
+        fun x hx => hrd x (by rw [hp]; exact List.mem_cons_of_mem _ hx)).elim
+        fun q hq => Exists.intro q (And.intro (psteps_trans _ _ _ (psteps_one _ _ s1) hq.1) hq.2)
   obtain ⟨q, hq, hqr, hqn, hqt⟩ := phaseC _ pb rfl hpbr hib hpbrd
   have hall := psteps_trans _ _ _ hpa (psteps_trans _ _ _ hpb hq)
-  have hiq := psteps_inv p q hall hi
-  refine ⟨q, hall, hqr, hqn, ?_⟩
-  have hc := hiq.1
-  rw [hqr, hqn] at hc
-  simp only [privSum, List.length_nil] at hc
-  rw [psteps_total p q hall] at hc; omega
+  have hc := (psteps_inv p q hall hi).1
+  rw [hqr, hqn, psteps_total p q hall] at hc; simp only [privSum, List.length_nil] at hc
+  exact Exists.intro q (And.intro hall (And.intro hqr (And.intro hqn (by omega))))
 
 /-- Non-vacuity: a release that forgets the private blocks, skips a refcount drop,
     or leaves a pending block without its owner breaks the invariant, so it
@@ -1451,12 +1052,7 @@ theorem kv_drain_restores_all (p : Pool) (hi : PoolInv p) :
 theorem leaky_release_detected :
     ¬ PoolInv ⟨4, 2, [], []⟩ ∧ PoolInv ⟨4, 2, [⟨7, 2, []⟩], []⟩ ∧
       ¬ PoolInv ⟨4, 3, [], [⟨1, 1, true, 0⟩]⟩ ∧ ¬ PoolInv ⟨4, 3, [⟨7, 0, []⟩], [⟨1, 0, false, 7⟩]⟩ := by
-  refine ⟨?_, ?_, ?_, ?_⟩
-  · intro h; have := h.1; simp [privSum] at this
-  · refine ⟨by simp [privSum], by simp, ?_, by simp, by simp⟩
-    intro r hr n hn; simp at hr; subst hr; simp at hn
-  · intro h; have := h.2.1 ⟨1, 1, true, 0⟩ (by simp); simp [refCount] at this
-  · intro h; have := (h.2.2.2.2 ⟨1, 0, false, 7⟩ (by simp) rfl).1; simp at this
+  unfold PoolInv; simp [privSum, refCount]
 /-! ## 4. Padded `SHM_DMA_AR_ASYNC` slices (`tp4-batch-dma-ar-add`) -/
 
 /-- 131072 bf16 elements = 256 KiB, the full-duplex DMA threshold. -/
@@ -1479,8 +1075,7 @@ theorem pad_ge_n (n cap : Nat) : n ≤ padN n cap := by
   unfold padN; split <;> omega
 
 /-- Small buffers are never padded; large slices are never padded. -/
-theorem pad_id_small_cap (n cap : Nat) (h : cap < DMA_MIN) : padN n cap = n := by
-  unfold padN; split <;> omega
+theorem pad_id_small_cap (n cap : Nat) (h : cap < DMA_MIN) : padN n cap = n := by unfold padN; split <;> omega
 
 theorem pad_id_large_n (n cap : Nat) (h : DMA_MIN ≤ n) : padN n cap = n := by
   unfold padN; split <;> omega
@@ -1495,8 +1090,7 @@ theorem pad_minimal (n cap m : Nat) (hc : DMA_MIN ≤ cap) (h1 : n ≤ m) (h2 : 
     is never a downstream reader index (readers touch only `i < n`). -/
 theorem tail_in_bounds (n cap j : Nat) (h : n ≤ cap) (hj : j < padN n cap) :
     j < cap ∧ (n ≤ j → ∀ i, i < n → i ≠ j) := by
-  have := pad_le_cap n cap h
-  exact ⟨by omega, fun hn i hi => by omega⟩
+  have := pad_le_cap n cap h; exact And.intro (by omega) fun hn i hi => by omega
 
 /-- Exact tail length. -/
 theorem tail_len (n cap : Nat) :
@@ -1512,8 +1106,7 @@ def arSum (bufs : List (Nat → Int)) (len : Nat) (i : Nat) : Int :=
     all-reduce equals the unpadded all-reduce. -/
 theorem ar_pad_prefix_eq (bufs : List (Nat → Int)) (n cap i : Nat) (hi : i < n) :
     arSum bufs (padN n cap) i = arSum bufs n i := by
-  have := pad_ge_n n cap
-  unfold arSum; simp [show i < padN n cap by omega, hi]
+  have := pad_ge_n n cap; unfold arSum; simp [show i < padN n cap by omega, hi]
 
 /-- Non-interference: whatever stale data sits in the padded tail of any rank,
     the reader-visible prefix is identical. -/
@@ -1522,23 +1115,14 @@ theorem ar_tail_noninterference (bufs bufs' : List (Nat → Int)) (n cap : Nat)
     (hagree : ∀ k i, k < bufs.length → i < n → (bufs.getD k fun _ => 0) i = (bufs'.getD k fun _ => 0) i) :
     ∀ i, i < n → arSum bufs (padN n cap) i = arSum bufs' (padN n cap) i := by
   intro i hi
-  rw [ar_pad_prefix_eq bufs n cap i hi, ar_pad_prefix_eq bufs' n cap i hi]
-  unfold arSum
-  simp only [hi, ite_true]
+  rw [ar_pad_prefix_eq bufs n cap i hi, ar_pad_prefix_eq bufs' n cap i hi]; unfold arSum; simp only [hi, ite_true]
   induction bufs generalizing bufs' with
-  | nil => cases bufs' with
-    | nil => rfl
-    | cons _ _ => simp at hlen
+  | nil => cases bufs' with | nil => rfl | cons _ _ => simp at hlen
   | cons b bs ih =>
-    cases bufs' with
-    | nil => simp at hlen
-    | cons b' bs' =>
-      simp only [List.map_cons, List.foldr_cons]
-      have h0 := hagree 0 i (by simp) hi
-      simp only [List.getD_cons_zero] at h0
-      rw [h0, ih bs' (by simpa using hlen) (fun k j hk hj => by
-        have := hagree (k + 1) j (by simp; omega) hj
-        simpa using this)]
+    cases bufs' with | nil => simp at hlen | cons b' bs' =>
+      have h0 := hagree 0 i (by simp) hi; simp only [List.getD_cons_zero] at h0; simp only [List.map_cons,
+        List.foldr_cons]
+      rw [h0, ih bs' (by simpa using hlen) (fun k j hk hj => by simpa using hagree (k + 1) j (by simp; omega) hj)]
 
 /-! ## 5. `tp4-ceil-bucket` coverage and mb=2 half-split evenness -/
 
@@ -1564,48 +1148,24 @@ theorem buckets_canonical :
   decide
 
 theorem bucketOf_spec (l : List Nat) (n b : Nat) (h : bucketOf l n = some b) : b ∈ l ∧ n ≤ b := by
-  induction l with
-  | nil => simp [bucketOf] at h
-  | cons x xs ih =>
-    simp only [bucketOf] at h
-    split at h
+  induction l with | nil => simp [bucketOf] at h | cons x xs ih =>
+    simp only [bucketOf] at h; split at h
     · cases h; exact ⟨List.mem_cons_self, by omega⟩
     · have := ih h; exact ⟨List.mem_cons_of_mem _ this.1, this.2⟩
 
 theorem bucketOf_isSome (l : List Nat) (n b : Nat) (hb : b ∈ l) (hn : n ≤ b) :
     ∃ c, bucketOf l n = some c := by
-  induction l with
-  | nil => simp at hb
-  | cons x xs ih =>
-    simp only [bucketOf]
-    split
-    · exact ⟨x, rfl⟩
-    · rename_i hx
-      rw [List.mem_cons] at hb
-      rcases hb with rfl | hb
-      · exact absurd hn hx
-      · exact ih hb
+  induction l with | nil => simp at hb | cons x xs ih =>
+    simp only [bucketOf]; split; exact Exists.intro x rfl
+    rcases List.mem_cons.mp hb with rfl | hb; contradiction; exact ih hb
 
 /-- In a sorted list the first bucket `>= n` is the smallest such bucket. -/
 theorem bucketOf_min (l : List Nat) (n b : Nat) (hs : l.Pairwise (· < ·)) (h : bucketOf l n = some b) :
     ∀ b', b' ∈ l → n ≤ b' → b ≤ b' := by
-  induction l with
-  | nil => simp [bucketOf] at h
-  | cons x xs ih =>
-    rw [List.pairwise_cons] at hs
-    simp only [bucketOf] at h
-    intro b' hb' hn
-    split at h
-    · cases h
-      rw [List.mem_cons] at hb'
-      rcases hb' with rfl | hb'
-      · omega
-      · have := hs.1 b' hb'; omega
-    · rename_i hx
-      rw [List.mem_cons] at hb'
-      rcases hb' with rfl | hb'
-      · omega
-      · exact ih hs.2 h b' hb' hn
+  induction l with | nil => simp [bucketOf] at h | cons x xs ih =>
+    rw [List.pairwise_cons] at hs; simp only [bucketOf] at h; intro b' hb' hn; split at h
+    . cases h; rcases List.mem_cons.mp hb' with rfl | hb'; omega; have := hs.1 b' hb'; omega
+    . rcases List.mem_cons.mp hb' with rfl | hb'; omega; exact ih hs.2 h b' hb' hn
 
 /-- Exact coverage: for EVERY `tmax ∈ [1, 2048]`, `tp4-ceil-bucket` succeeds with a
     canonical bucket `b` such that `tmax ≤ b ≤ 2048`, `b` is the smallest canonical
@@ -1616,12 +1176,11 @@ theorem ceil_bucket_exact (t : Int) (h1 : 1 ≤ t) (h2 : t ≤ 2048) :
       (∀ b', b' ∈ BUCKETS → t ≤ b' → b ≤ b') ∧ (2 ≤ t → b % 2 = 0) := by
   have hn : t.toNat ≤ 2048 := by omega
   obtain ⟨b, hb⟩ := bucketOf_isSome BUCKETS t.toNat 2048 buckets_canonical.2.2.2.1 hn
-  have hsp := bucketOf_spec BUCKETS t.toNat b hb
-  have hmin := bucketOf_min BUCKETS t.toNat b buckets_canonical.2.1 hb
-  refine ⟨b, ?_, hsp.1, by omega, (buckets_canonical.2.2.1 b hsp.1).2, ?_, ?_⟩
-  · unfold ceilBucket; simp only [show ¬(t ≤ 0 ∨ 2048 < t) by omega, ite_false]; exact hb
-  · intro b' hb' ht; exact hmin b' hb' (by omega)
-  · intro ht; exact buckets_canonical.2.2.2.2 b hsp.1 (by omega)
+  have hsp := bucketOf_spec BUCKETS t.toNat b hb; have hmin := bucketOf_min BUCKETS t.toNat b buckets_canonical.2.1 hb
+  refine Exists.intro b (And.intro ?_ (And.intro hsp.1 (And.intro (by omega) (And.intro
+    (buckets_canonical.2.2.1 b hsp.1).2 (And.intro (fun b' hb' ht => hmin b' hb' (by omega))
+      fun ht => buckets_canonical.2.2.2.2 b hsp.1 (by omega))))))
+  unfold ceilBucket; simp only [show Not (t <= 0 \/ 2048 < t) by omega, ite_false]; exact hb
 
 /-- The task's statement: even whenever `tmax ≥ 12`. -/
 theorem ceil_bucket_even_ge_12 (t : Int) (h1 : 12 ≤ t) (h2 : t ≤ 2048) (b : Nat)
@@ -1636,19 +1195,15 @@ theorem ceil_bucket_rejects (t : Int) (h : t ≤ 0 ∨ 2048 < t) : ceilBucket t 
 /-- Every canonical bucket maps to itself (so `tp4-validate-tmax!` and
     `tp4-ceil-bucket` agree on the canonical set). -/
 theorem ceil_bucket_idem (b : Nat) (hb : b ∈ BUCKETS) : ceilBucket b = some b := by
-  have h1 : 1 ≤ b := (buckets_canonical.2.2.1 b hb).1
-  obtain ⟨c, hc, hcm, hbc, _, hmin, _⟩ := ceil_bucket_exact b (by omega) (by have := (buckets_canonical.2.2.1 b hb).2; omega)
-  have := hmin b hb (by omega)
-  have : c = b := by omega
-  rw [hc, this]
+  have h1 := buckets_canonical.2.2.1 b hb; refine (ceil_bucket_exact b (by omega) (by omega)).elim fun c H => ?_
+  have := H.2.2.2.2.1 b hb (by omega); have := H.2.2.1; rw [H.1]; congr 1; omega
 
 /-- Monotone: a larger `tmax` never selects a smaller bucket. -/
 theorem ceil_bucket_mono (t t' : Int) (h1 : 1 ≤ t) (h : t ≤ t') (h2 : t' ≤ 2048) (b b' : Nat)
     (hb : ceilBucket t = some b) (hb' : ceilBucket t' = some b') : b ≤ b' := by
   obtain ⟨c, hc, _, _, _, hmin, _⟩ := ceil_bucket_exact t h1 (by omega)
   obtain ⟨c', hc', hm', ht', _, _, _⟩ := ceil_bucket_exact t' (by omega) h2
-  rw [hb] at hc; rw [hb'] at hc'; cases hc; cases hc'
-  exact hmin b' hm' (by omega)
+  rw [hb] at hc; rw [hb'] at hc'; cases hc; cases hc'; exact hmin b' hm' (by omega)
 
 /-- Full step coverage of `tp4-buckets`: every step size `1 ≤ t' ≤ tmax` has a
     captured bucket, namely its own ceiling bucket, inside
@@ -1664,8 +1219,7 @@ theorem tp4_buckets_cover (t t' : Int) (h1 : 1 ≤ t') (h : t' ≤ t) (h2 : t �
 theorem ceil_bucket_half_split (t : Int) (h1 : 12 ≤ t) (h2 : t ≤ 2048) :
     ∃ b, ceilBucket t = some b ∧ b / 2 + b / 2 = b ∧ 6 ≤ b / 2 ∧ b / 2 ≤ 1024 := by
   obtain ⟨b, hb, _, htb, hb2, _, he⟩ := ceil_bucket_exact t (by omega) h2
-  have := he (by omega)
-  exact ⟨b, hb, by omega, by omega, by omega⟩
+  have := he (by omega); exact Exists.intro b (And.intro hb (And.intro (by omega) (And.intro (by omega) (by omega))))
 
 /-- Non-vacuity: the odd bucket `1` exists and is exactly what `tmax = 1` selects,
     so the `tmax ≥ 2` evenness bound is tight. -/
@@ -1679,12 +1233,7 @@ theorem count_le_refCount (n : Nat) (rs : List Req) (x : Req) (hx : x ∈ rs) :
     x.refs.count n ≤ refCount n rs := by
   induction rs with
   | nil => simp at hx
-  | cons y ys ih =>
-    simp only [refCount]
-    rw [List.mem_cons] at hx
-    rcases hx with rfl | hx
-    · omega
-    · have := ih hx; omega
+  | cons y ys ih => simp only [refCount]; rcases List.mem_cons.mp hx with rfl | hx; omega; have := ih hx; omega
 
 /-- A pending node held by `r` is owned by `r`: its refcount is 1, so no other sequence holds it and the
     invariant's owner witness is `r` itself. -/
@@ -1692,16 +1241,11 @@ theorem pending_owner (p : Pool) (l1 l2 : List Req) (r : Req) (he : p.reqs = l1 
     (hi : PoolInv p) (nd : RNode) (hnd : nd ∈ p.nodes) (hp : nd.ready = false) (hn : nd.nid ∈ r.refs) :
     nd.owner = r.rid := by
   obtain ⟨h1, x, hx, hxo, hxn⟩ := hi.2.2.2.2 nd hnd hp
-  have hrc := hi.2.1 nd hnd
-  rw [he] at hrc hx
+  have hrc := hi.2.1 nd hnd; rw [he] at hrc hx
   rcases mem_split x r l1 l2 hx with rfl | hx'
   · exact hxo.symm
-  · exfalso
-    have hc : 0 < r.refs.count nd.nid := List.count_pos_iff.mpr hn
-    have hxc : 0 < x.refs.count nd.nid := List.count_pos_iff.mpr hxn
-    have hle := count_le_refCount nd.nid (l1 ++ l2) x hx'
-    simp only [refCount_append, refCount] at hrc hle
-    omega
+  have := List.count_pos_iff.mpr hn; have := List.count_pos_iff.mpr hxn
+  have hle := count_le_refCount nd.nid (l1 ++ l2) x hx'; simp only [refCount_append, refCount] at hrc hle; omega
 
 /-- `release-seq` of one sequence (a preemption victim, or a finished or aborted sequence): every held reference
     is given back one at a time (`rx-drop` of a pending node it owns, `rx-release` of a ready node), then its
@@ -1718,24 +1262,18 @@ theorem release_seq (p : Pool) (l1 l2 : List Req) (r : Req) (he : p.reqs = l1 ++
       rw [he]; cases r; simp only at hrf; rw [hrf]
     | cons n rest ih =>
       have hn : n ∈ r.refs := by rw [hrf]; simp
-      have he1 : r.refs.erase n = rest := by rw [hrf]; simp
       obtain ⟨o, ho, hon⟩ := hi.2.2.1 r (by rw [he]; simp) n hn
-      cases hrd : o.ready with
-      | true =>
-        have s1 := PStep.unref p l1 l2 r n he hn ⟨o, ho, hon, hrd⟩
-        obtain ⟨q, hq, hqr, hqt, hqi, hql⟩ :=
-          ih _ ⟨r.rid, r.priv, r.refs.erase n⟩ rfl (pstep_inv _ _ s1 hi) he1
-        refine ⟨q, psteps_trans _ _ _ (psteps_one _ _ s1) hq, hqr, hqt, hqi, ?_⟩
-        simp only [length_bumpRc] at hql; exact hql
-      | false =>
-        subst hon
-        obtain ⟨m1, m2, hm⟩ := List.append_of_mem ho
-        have hown := pending_owner p l1 l2 r he hi o ho hrd hn
-        have s1 := PStep.drop p l1 l2 r m1 m2 o he hm hrd hown hn
-        obtain ⟨q, hq, hqr, hqt, hqi, hql⟩ :=
-          ih _ ⟨r.rid, r.priv, r.refs.erase o.nid⟩ rfl (pstep_inv _ _ s1 hi) he1
-        refine ⟨q, psteps_trans _ _ _ (psteps_one _ _ s1) hq, hqr, hqt, hqi, ?_⟩
-        rw [hm]; simp only [List.length_append, List.length_cons] at hql ⊢; omega
+      have key : exists q', PStep p q' /\ q'.reqs = l1 ++ Req.mk r.rid r.priv (r.refs.erase n) :: l2 /\
+          q'.nodes.length <= p.nodes.length := by
+        cases hrd : o.ready
+        . subst hon; refine (List.append_of_mem ho).elim fun m1 h => h.elim fun m2 hm => Exists.intro _ (And.intro
+            (PStep.drop p l1 l2 r m1 m2 o he hm hrd (pending_owner p l1 l2 r he hi o ho hrd hn) hn) (And.intro rfl ?_))
+          rw [hm]; simp only [List.length_append, List.length_cons]; omega
+        . exact Exists.intro _ (And.intro (PStep.unref p l1 l2 r n he hn (Exists.intro o (And.intro ho
+            (And.intro hon hrd)))) (And.intro rfl (Nat.le_of_eq (length_bumpRc _ _ _))))
+      refine key.elim fun q' K => (ih _ _ K.2.1 (pstep_inv _ _ K.1 hi) (by rw [hrf]; simp)).elim fun q hq => ?_
+      exact Exists.intro q (And.intro (psteps_trans _ _ _ (psteps_one _ _ K.1) hq.1) (And.intro hq.2.1 (And.intro
+        (hq.2.2.1.trans (pstep_total _ _ K.1)) (And.intro hq.2.2.2.1 (Nat.le_trans hq.2.2.2.2 K.2.2)))))
   obtain ⟨q1, hq1, hq1r, hq1t, hq1i, hq1l⟩ := h1
   have s2 := PStep.freePriv q1 l1 l2 ⟨r.rid, r.priv, []⟩ hq1r
   exact ⟨_, PSteps.tail _ _ _ hq1 s2, rfl, hq1t, pstep_inv _ _ s2 hq1i, hq1l⟩
@@ -1753,12 +1291,8 @@ theorem preempt_exists (p : Pool) (l1 l2 : List Req) (r : Req) (he : p.reqs = l1
       p.free + r.priv ≤ q.free := by
   obtain ⟨q, hq, hqr, hqt, hqi, hql⟩ := release_seq p l1 l2 r he hi
   refine ⟨q, ⟨l1, l2, r, he, hq, hqr⟩, hqr, hqi, hqt, ?_⟩
-  have cp := hi.1
-  have cq := hqi.1
-  rw [he, privSum_append] at cp
-  rw [hqr, privSum_append] at cq
-  simp only [privSum] at cp cq
-  omega
+  have cp := hi.1; have cq := hqi.1; rw [he, privSum_append] at cp; rw [hqr, privSum_append] at cq
+  simp only [privSum] at cp cq; omega
 
 /-- `PoolInv` is preserved by every preemption. -/
 theorem preempt_inv (p q : Pool) (h : Preempt p q) (hi : PoolInv p) : PoolInv q := by
@@ -1778,12 +1312,8 @@ inductive SSteps : Pool → Pool → Prop where
 
 /-- Every interleaving with preemptions is itself a run of pool transitions. -/
 theorem ssteps_psteps (p q : Pool) (h : SSteps p q) : PSteps p q := by
-  induction h with
-  | refl => exact PSteps.refl _
-  | tail q s _ hqs ih =>
-    cases hqs with
-    | step hs => exact PSteps.tail _ _ _ ih hs
-    | preempt hp =>
+  induction h with | refl => exact PSteps.refl _ | tail q s _ hqs ih =>
+    cases hqs with | step hs => exact PSteps.tail _ _ _ ih hs | preempt hp =>
       obtain ⟨_, _, _, _, hs, _⟩ := hp
       exact psteps_trans _ _ _ ih hs
 
@@ -1797,10 +1327,8 @@ theorem kv_zero_leak_preempt (N : Nat) (q : Pool) (h : SSteps ⟨N, N, [], []⟩
 /-- ... and draining after any such interleaving (preempted sequences included) returns every block. -/
 theorem kv_drain_after_preempts (N : Nat) (q : Pool) (h : SSteps ⟨N, N, [], []⟩ q) :
     ∃ s, PSteps q s ∧ s.reqs = [] ∧ s.nodes = [] ∧ s.free = N := by
-  have hz := kv_zero_leak_preempt N q h
   have ht : q.total = N := psteps_total _ q (ssteps_psteps _ q h)
-  obtain ⟨s, hs, hsr, hsn, hsf⟩ := kv_drain_restores_all q hz.1
-  exact ⟨s, hs, hsr, hsn, ht ▸ hsf⟩
+  rw [<- ht]; exact kv_drain_restores_all q (kv_zero_leak_preempt N q h).1
 
 /-! ### Retry loop termination (`relieve-kv` inside `plan-decodes`) -/
 
@@ -1837,23 +1365,15 @@ decreasing_by
 /-- Every `'retry` strictly shortens the running list. -/
 theorem retry_decreases (run : List Nat) (v : Nat) (h : run.getLast? = some v) :
     (run.erase v).length < run.length := by
-  have hv := List.mem_of_getLast? h
-  rw [List.length_erase_of_mem hv]
-  have : 0 < run.length := List.length_pos_of_mem hv
-  omega
+  have hv := List.mem_of_getLast? h; rw [List.length_erase_of_mem hv]; have := List.length_pos_of_mem hv; omega
 
 /-- The loop preempts at most `running.length` victims: no infinite preemption loop, whatever the allocator
     does (`relieveLoop` itself is a total function, accepted by Lean's termination checker). -/
 theorem relieve_retries_le (c : List Nat → Bool) (rid : Nat) (run : List Nat) :
     (relieveLoop c rid run).2.2 ≤ run.length := by
   fun_induction relieveLoop c rid run with
-  | case1 => simp
-  | case2 => simp
-  | case3 => simp
-  | case4 => simp
-  | case5 run hc v h hne r ih =>
-    have := retry_decreases run v h
-    simp only [r]; omega
+  | case5 run hc v h hne r ih => have := retry_decreases run v h; simp only [r]; omega
+  | _ => simp
 
 /-- Each preemption removes exactly one running sequence: the final running list plus the preempted victims
     (and `rid` itself on `self` / `fail`) account for the whole running list. -/
@@ -1863,24 +1383,12 @@ theorem relieve_accounting (c : List Nat → Bool) (rid : Nat) (run : List Nat) 
   fun_induction relieveLoop c rid run with
   | case1 => simp
   | case2 run hc h => simp [List.getLast?_eq_none_iff] at h; subst h; simp at hr
-  | case3 run hc hl h =>
-    have hm := List.mem_of_getLast? h
-    simp [List.length_erase_of_mem hm]; omega
-  | case4 run hc hl h =>
-    have hm := List.mem_of_getLast? h
-    simp [List.length_erase_of_mem hm]
-    have : 0 < run.length := List.length_pos_of_mem hm
-    omega
+  | case3 run hc hl h | case4 run hc hl h =>
+    have hm := List.mem_of_getLast? h; have := List.length_pos_of_mem hm; simp [List.length_erase_of_mem hm]; omega
   | case5 run hc v h hne r ih =>
-    have hm := List.mem_of_getLast? h
-    have hr' : rid ∈ run.erase v := (List.mem_erase_of_ne (Ne.symm hne)).mpr hr
-    have hih := ih hr'
-    rw [List.length_erase_of_mem hm] at hih
-    have hpos : 0 < run.length := List.length_pos_of_mem hm
-    simp only [r]
-    by_cases hk : (relieveLoop c rid (run.erase v)).1 = Relief.ok
-    · simp only [hk, ite_true] at hih ⊢; omega
-    · simp only [hk, ite_false] at hih ⊢; omega
+    have hm := List.mem_of_getLast? h; have := List.length_pos_of_mem hm
+    have hih := ih ((List.mem_erase_of_ne (Ne.symm hne)).mpr hr); rw [List.length_erase_of_mem hm] at hih
+    simp only [r]; split <;> rename_i hk <;> simp only [hk, ite_true, ite_false] at hih <;> omega
 
 /-- `rid` is never a `'retry` victim: on `ok` it is still running (and holds its decode block); on `self` and
     `fail` it leaves the running list (requeued, or finished with "length"), given unique running ids. -/
@@ -1890,11 +1398,8 @@ theorem relieve_rid (c : List Nat → Bool) (rid : Nat) (run : List Nat) (hr : r
   fun_induction relieveLoop c rid run with
   | case1 => simp [hr]
   | case2 run hc h => simp [List.getLast?_eq_none_iff] at h; subst h; simp at hr
-  | case3 run hc hl h => simp [List.Nodup.mem_erase_iff hnd]
-  | case4 run hc hl h => simp [List.Nodup.mem_erase_iff hnd]
-  | case5 run hc v h hne r ih =>
-    have hr' : rid ∈ run.erase v := (List.mem_erase_of_ne (Ne.symm hne)).mpr hr
-    exact ih hr' (hnd.erase v)
+  | case3 run hc hl h | case4 run hc hl h => simp [List.Nodup.mem_erase_iff hnd]
+  | case5 run hc v h hne r ih => exact ih ((List.mem_erase_of_ne (Ne.symm hne)).mpr hr) (hnd.erase v)
 
 /-- The loop never runs out of victims: with `rid` running, the newest running sequence always exists. -/
 theorem relieve_victim_exists (run : List Nat) (rid : Nat) (hr : rid ∈ run) : ∃ v, run.getLast? = some v := by
@@ -1909,17 +1414,12 @@ theorem relieve_victim_exists (run : List Nat) (rid : Nat) (hr : rid ∈ run) : 
     received a decode segment in this pass is never preempted by it. -/
 theorem lifo_victim_not_scheduled (done rest : List Nat) (rid v : Nat) (hnd : (done ++ rest).Nodup)
     (hr : rid ∈ rest) (hv : (done ++ rest).getLast? = some v) : v ∈ rest ∧ v ∉ done := by
-  have hne : rest ≠ [] := List.ne_nil_of_mem hr
   have hl : (done ++ rest).getLast? = rest.getLast? := by
-    rw [List.getLast?_append]
-    cases hb : rest.getLast? with
-    | none => simp [List.getLast?_eq_none_iff] at hb; exact absurd hb hne
+    rw [List.getLast?_append]; cases hb : rest.getLast? with
+    | none => simp [List.getLast?_eq_none_iff] at hb; exact absurd hb (List.ne_nil_of_mem hr)
     | some x => simp
-  rw [hl] at hv
-  have hvr : v ∈ rest := List.mem_of_getLast? hv
-  refine ⟨hvr, fun hvd => ?_⟩
-  rw [List.nodup_append] at hnd
-  exact hnd.2.2 v hvd v hvr rfl
+  rw [hl] at hv; rw [List.nodup_append] at hnd
+  exact And.intro (List.mem_of_getLast? hv) fun hvd => hnd.2.2 v hvd v (List.mem_of_getLast? hv) rfl
 
 /-- The pass shape survives a `'retry`: removing the victim `v ≠ rid` from `rest` keeps `done` intact, keeps `rid`
     in `rest` and keeps ids unique, so `lifo_victim_not_scheduled` applies to every retry of the pass. -/
@@ -1963,8 +1463,7 @@ def freshTok (p0 : List Nat) (maxNew : Nat) : SeqTok := ⟨p0, [], 0, p0, maxNew
 
 /-- The folded tokens are exactly the generated tokens not yet in the prompt, oldest first. -/
 theorem fresh_eq_drop (s : SeqTok) : (s.G.reverse.take (s.G.length - s.gbase)).reverse = s.G.drop s.gbase := by
-  rw [List.reverse_take]
-  simp only [List.length_reverse, List.reverse_reverse]
+  rw [List.reverse_take]; simp only [List.length_reverse, List.reverse_reverse]
   by_cases h : s.gbase ≤ s.G.length
   · congr 1; omega
   · rw [List.drop_eq_nil_of_le (by omega), List.drop_eq_nil_of_le (by omega)]
@@ -1993,23 +1492,18 @@ theorem preempt_budget (s : SeqTok) (h : TokInv s) :
 theorem preempt_decode_pos (s : SeqTok) (h : TokInv s) (hp0 : 0 < s.toks.length) :
     decodePos (preemptTok s) = decodePos s ∧ decodePos s = s.p0.length + s.G.length - 1 ∧
       decodePos s + 1 = s.toks.length + (s.G.length - s.gbase) := by
-  have hp := plen_eq s h
-  have hq := plen_eq (preemptTok s) (preempt_tokinv s h)
-  simp only [decodePos, preemptTok] at hq ⊢
-  have := h.2.1
-  refine ⟨?_, ?_, ?_⟩ <;> omega
+  have hp := plen_eq s h; have hq := plen_eq (preemptTok s) (preempt_tokinv s h); have := h.2.1
+  simp only [decodePos, preemptTok] at hq |-; exact And.intro (by omega) (And.intro (by omega) (by omega))
 
 /-- Preempting again before any new token folds nothing. -/
-theorem preempt_idem (s : SeqTok) : preemptTok (preemptTok s) = preemptTok s := by
-  simp [preemptTok]
+theorem preempt_idem (s : SeqTok) : preemptTok (preemptTok s) = preemptTok s := by simp [preemptTok]
 
 /-- Decoding a token below `max_new` preserves the token invariant. -/
 theorem decode_tokinv (s : SeqTok) (t : Nat) (h : TokInv s) (hlt : s.G.length < s.maxNew) :
     TokInv (decodeTok s t) := by
   refine ⟨?_, ?_, ?_⟩
   · simp only [decodeTok, h.1, List.take_append_of_le_length h.2.1]
-  · simp only [decodeTok, List.length_append, List.length_singleton]; have := h.2.1; omega
-  · simp only [decodeTok, List.length_append, List.length_singleton]; omega
+  all_goals (simp only [decodeTok, List.length_append, List.length_singleton]; have := h.2.1; omega)
 
 /-- Arbitrary interleavings of decodes (below `max_new`) and preemptions of one sequence. -/
 inductive TokSteps : SeqTok → SeqTok → Prop where
@@ -2025,13 +1519,12 @@ theorem tok_conserved (p0 : List Nat) (maxNew : Nat) (u : SeqTok) (h : TokSteps 
       (preemptTok u).toks.length + (maxNew - u.G.length) = p0.length + maxNew := by
   have hi : TokInv u ∧ u.p0 = p0 ∧ u.maxNew = maxNew := by
     induction h with
-    | refl => exact ⟨⟨by simp [freshTok], by simp [freshTok], by simp [freshTok]⟩, rfl, rfl⟩
+    | refl => exact And.intro (by simp [freshTok, TokInv]) (And.intro rfl rfl)
     | decode u t _ hlt ih => exact ⟨decode_tokinv u t ih.1 hlt, ih.2.1, ih.2.2⟩
     | preempt u _ ih => exact ⟨preempt_tokinv u ih.1, ih.2.1, ih.2.2⟩
   obtain ⟨hinv, hp0, hmx⟩ := hi
-  refine ⟨hinv, hp0, hmx, ?_, ?_⟩
-  · rw [preempt_toks_exact u hinv, hp0]
-  · rw [← hp0, ← hmx]; exact preempt_budget u hinv
+  exact And.intro hinv (And.intro hp0 (And.intro hmx (And.intro (by rw [preempt_toks_exact u hinv, hp0])
+    (by rw [<- hp0, <- hmx]; exact preempt_budget u hinv))))
 
 /-- Non-vacuity: folding `'out` without reversing it (newest-first) would scramble the recomputed prompt, so the
     `reverse` in `preempt-seq` is necessary. -/

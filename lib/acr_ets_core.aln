@@ -45,17 +45,36 @@
   ;; Smallest 61-bit signed fixnum (-2^60).
   (def ets-fx-min () -> i64 -1152921504606846976)
 
-  ;; Accumulate decimal digits with fixnum-only overflow check before each step; nil on bad input.
+  ;; Narrow an already-bounded <=60-bit unsigned u64 (< 2^60) to i64 without BigInt boxing.
+  (defmacro u64-fx-ets (x)
+    `(let ((u# ,x)) (if (fixnump u#) (fx+ u# 0) 0)))
+
+  ;; Accumulate decimal digits with 8-digit Lemire SWAR fast path and zero-div overflow check; nil on bad input.
   (def- parse-digits ((s str) (i i64) (n i64) (acc i64)) -> (? i64)
-    (if (fx>= i n)
-      acc
-      (let ((b (byte s i)))
-        (if (or (fx< b 48) (fx> b 57))
-          nil
-          (let ((d (fx- b 48)))
-            (if (fx> acc (fx/ (fx- (ets-fx-max) d) 10))
-              nil
-              (parse-digits s (fx+ i 1) n (fx+ (fx* acc 10) d))))))))
+    (cond
+      ((fx>= i n) acc)
+      ((and (fx<= (fx+ i 8) n) (fx< acc 11529215046))
+       (let ((w (bytes-u64-at s i)))
+         (if (not (u64= (u64-and w 17361641481138401520) 3472328296227680304))
+           nil
+           (let ((d (u64-xor w 3472328296227680304)))
+             (if (not (u64= (u64-and (u64+ d 434041037028460038) 1157442765409226768) 0))
+               nil
+               (let* ((p1 (u64+ (u64* (u64-and d 71777214294589695) 10)
+                                (u64-and (u64-shr d 8) 71777214294589695)))
+                      (p2 (u64+ (u64* (u64-and p1 281470681808895) 100)
+                                (u64-and (u64-shr p1 16) 281470681808895)))
+                      (v8 (u64-fx-ets (u64+ (u64* (u64-and p2 4294967295) 10000) (u64-shr p2 32)))))
+                 (parse-digits s (fx+ i 8) n (fx+ (fx* acc 100000000) v8))))))))
+      (t
+       (let ((b (byte s i)))
+         (if (or (fx< b 48) (fx> b 57))
+           nil
+           (let ((d (fx- b 48)))
+             (if (or (fx> acc 115292150460684697)
+                     (and (fx= acc 115292150460684697) (fx> d 5)))
+               nil
+               (parse-digits s (fx+ i 1) n (fx+ (fx* acc 10) d)))))))))
 
   ;; Parse an optionally negative decimal string into a 61-bit fixnum, or nil if invalid/out of range.
   (def ets-parse-fixnum ((s str)) -> (? i64)
@@ -92,18 +111,22 @@
   ;; Keyed 2-Round 61-Bit SplitMix Hash & 2-Cycle Lemire Fastrange
   ;; ---------------------------------------------------------------------------
 
+  ;; Inline keyed 2-round 61-bit SplitMix permutation (zero call overhead in i64t/strt hot loops).
+  (defmacro splitmix61-seeded-m (x seed)
+    `(let* ((sd# ,seed) (m# 1152921504606846975)
+            (s# (fx+ (fxxor ,x sd#) 712545724962285505))
+            (a# (fxand (fxxor s# (fxshr s# 30)) m#))
+            (b# (fxand (fx* a# 1105712113983612345) m#))
+            (c# (fxand (fx* (fxxor (fxxor b# (fxshr b# 27)) sd#) 346858237876965867) m#)))
+       (fxxor c# (fxshr c# 31))))
+
   ;; Keyed 2-round 61-bit SplitMix permutation (XOR-keyed before both rounds to resist HashDoS).
   (def splitmix61-seeded ((x i64) (seed i64)) -> i64
-    (let* ((m 1152921504606846975)
-           (s (fx+ (fxxor x seed) 712545724962285505))
-           (a (fxand (fxxor s (fxshr s 30)) m))
-           (b (fxand (fx* a 1105712113983612345) m))
-           (c (fxand (fx* (fxxor (fxxor b (fxshr b 27)) seed) 346858237876965867) m)))
-      (fxxor c (fxshr c 31))))
+    (splitmix61-seeded-m x seed))
 
   ;; Unseeded 2-round 61-bit SplitMix hash in [0, 2^60 - 1] for deterministic standalone callers.
   (def splitmix61 ((x i64)) -> i64
-    (splitmix61-seeded x 0))
+    (splitmix61-seeded-m x 0))
 
   ;; Map non-negative 60-bit hash h60 uniformly into [0, n - 1] via single-multiply Lemire fastrange.
   (def fastrange60 ((h60 i64) (n i64)) -> i64
@@ -113,12 +136,12 @@
   (def hash-str60-seeded ((s str) (seed i64)) -> i64
     (let ((n (len s)))
       (cond
-        ((fx= n 0) (splitmix61-seeded 0 seed))
+        ((fx= n 0) (splitmix61-seeded-m 0 seed))
         ((fx<= n 3)
          (let ((w (fxor (byte s 0)
                         (fxor (fxshl (byte s (fxshr n 1)) 8)
                               (fxor (fxshl (byte s (fx- n 1)) 16) (fxshl n 24))))))
-           (splitmix61-seeded w seed)))
+           (splitmix61-seeded-m w seed)))
         ((fx<= n 8)
          (let* ((m 1152921504606846975)
                 (lo (fxxor (bytes-u32-at s 0) seed))
@@ -128,7 +151,7 @@
            (fxxor b (fxshr b 31))))
         (t
          (let ((s32 (fxand (fxxor seed 2654435761) 4294967295)))
-           (splitmix61-seeded (fxor (bytes-xxh32 s 0 n s32) (fxshl n 32)) seed))))))
+           (splitmix61-seeded-m (fxor (bytes-xxh32 s 0 n s32) (fxshl n 32)) seed))))))
 
   ;; Unseeded 60-bit string hash for deterministic standalone callers.
   (def hash-str60 ((s str)) -> i64
@@ -288,7 +311,7 @@
       (if (fx= (i64-vec-ref tab (it-off-has0)) 1) -2 -1)
       (let* ((mask (i64-vec-ref tab (it-off-mask)))
              (seed (i64-vec-ref tab (it-off-seed)))
-             (r (i64t-probe tab key (fxand (splitmix61-seeded key seed) mask) mask)))
+             (r (i64t-probe tab key (fxand (splitmix61-seeded-m key seed) mask) mask)))
         (if (fx>= r 0) r -1))))
 
   ;; Retrieve value for key in O(1), or nil if absent.
@@ -297,7 +320,7 @@
       (if (fx= (i64-vec-ref tab (it-off-has0)) 1) (i64-vec-ref tab (it-off-val0)) nil)
       (let* ((mask (i64-vec-ref tab (it-off-mask)))
              (seed (i64-vec-ref tab (it-off-seed)))
-             (r (i64t-probe tab key (fxand (splitmix61-seeded key seed) mask) mask)))
+             (r (i64t-probe tab key (fxand (splitmix61-seeded-m key seed) mask) mask)))
         (if (fx>= r 0) (i64-vec-ref tab (fx+ (fx+ (it-off-slots) (fxshl r 1)) 1)) nil))))
 
   ;; Return t iff key is currently stored in tab.
@@ -322,7 +345,7 @@
           (i64t-resize-loop old dst (fx+ i 1) old-cap nmask seed)
           (let ((v (i64-vec-ref old (fx+ off 1))))
             (i64t-resize-loop old
-              (i64t-rehash-insert dst k v (fxand (splitmix61-seeded k seed) nmask) nmask)
+              (i64t-rehash-insert dst k v (fxand (splitmix61-seeded-m k seed) nmask) nmask)
               (fx+ i 1) old-cap nmask seed))))))
 
   ;; Allocate a table of capacity ncap and rehash all entries from old (preserving key 0, seed, init-cap).
@@ -388,7 +411,7 @@
         (i64-vec-set t1 (it-off-ret0) -2))
       (let* ((mask (i64-vec-ref tab (it-off-mask)))
              (seed (i64-vec-ref tab (it-off-seed)))
-             (r (i64t-probe tab key (fxand (splitmix61-seeded key seed) mask) mask)))
+             (r (i64t-probe tab key (fxand (splitmix61-seeded-m key seed) mask) mask)))
         (if (fx>= r 0)
           (let ((off (fx+ (it-off-slots) (fxshl r 1))))
             (i64-vec-set (i64-vec-set tab (fx+ off 1) val) (it-off-ret0) r))
@@ -400,12 +423,12 @@
                                              (it-off-cnt) (fx+ cnt 1))))
             (i64-vec-set t1 (it-off-ret0) slot))))))
 
-  ;; Insert or update (key, val) with automatic 2x growth at 75% load (no grow on update of existing key).
+  ;; Insert or update (key, val) with automatic 2x growth at 75% load (single probe on hit, zero double-hash).
   (def i64t-put ((tab !i64-vec) (key i64) (val i64)) -> !i64-vec
     (if (and (not (fx= key 0)) (i64t-needs-grow-p tab))
       (let ((hit (i64t-find-slot tab key)))
         (if (fx>= hit 0)
-          (i64t-put-no-grow tab key val)
+          (i64-vec-set (i64-vec-set tab (fx+ (fx+ (it-off-slots) (fxshl hit 1)) 1) val) (it-off-ret0) hit)
           (i64t-put-no-grow (i64t-grow-copy tab) key val)))
       (i64t-put-no-grow tab key val)))
 
@@ -415,7 +438,7 @@
     (let ((k (i64-vec-ref tab (fx+ (it-off-slots) (fxshl cur 1)))))
       (if (fx= k 0)
         w
-        (let ((home (fxand (splitmix61-seeded k seed) mask)))
+        (let ((home (fxand (splitmix61-seeded-m k seed) mask)))
           (if (shift-needed-p hole cur home mask)
             (let* ((nid (i32-vec-ref tn cur))
                    ((w1 !i64-vec) (if (fx>= nid 0) (wh/wheel-set-ht w nid hole) w)))
@@ -434,7 +457,7 @@
     (let ((k (i64-vec-ref tab (fx+ (it-off-slots) (fxshl cur 1)))))
       (if (fx= k 0)
         (i32-vec-set tn hole -1)
-        (let ((home (fxand (splitmix61-seeded k seed) mask)))
+        (let ((home (fxand (splitmix61-seeded-m k seed) mask)))
           (if (shift-needed-p hole cur home mask)
             (let ((nid (i32-vec-ref tn cur)))
               (i64t-shift-tn-loop tab (i32-vec-set tn hole nid)
@@ -454,7 +477,7 @@
       (if (fx= k 0)
         (let ((hoff (fx+ (it-off-slots) (fxshl hole 1))))
           (i64-vec-set (i64-vec-set tab hoff 0) (fx+ hoff 1) 0))
-        (let ((home (fxand (splitmix61-seeded k seed) mask)))
+        (let ((home (fxand (splitmix61-seeded-m k seed) mask)))
           (if (shift-needed-p hole cur home mask)
             (let* ((v (i64-vec-ref tab (fx+ coff 1)))
                    (hoff (fx+ (it-off-slots) (fxshl hole 1)))
@@ -692,17 +715,19 @@
       ((fx< klen (sm-large)) (fx+ klen vlen))
       (t (fx+ 8 (fx+ klen vlen)))))
 
+  ;; Compute total slab entry bytes directly from already-loaded (tag, soff).
+  (def- tag-entry-bytes ((slab &u8-vec) (tag i64) (soff i64)) -> i64
+    (cond
+      ((tag-side-val-p tag)
+       (if (tag-large-key-p tag) (fx+ 8 (u8-vec-u32-at slab soff)) (fx+ (tag-klen tag) 4)))
+      ((tag-large-key-p tag)
+       (fx+ 8 (fx+ (u8-vec-u32-at slab soff) (u8-vec-u32-at slab (fx+ soff 4)))))
+      (t (fx+ (tag-klen tag) (tag-vlen tag)))))
+
   ;; Total bytes currently occupied in slab by slot s.
   (def strt-slot-entry-bytes ((meta &i64-vec) (slab &u8-vec) (s i64)) -> i64
-    (let* ((moff (fx+ (sm-off-slots) (fxshl s 1)))
-           (tag (i64-vec-ref meta moff))
-           (soff (i64-vec-ref meta (fx+ moff 1))))
-      (cond
-        ((tag-side-val-p tag)
-         (if (tag-large-key-p tag) (fx+ 8 (u8-vec-u32-at slab soff)) (fx+ (tag-klen tag) 4)))
-        ((tag-large-key-p tag)
-         (fx+ 8 (fx+ (u8-vec-u32-at slab soff) (u8-vec-u32-at slab (fx+ soff 4)))))
-        (t (fx+ (tag-klen tag) (tag-vlen tag))))))
+    (let ((moff (fx+ (sm-off-slots) (fxshl s 1))))
+      (tag-entry-bytes slab (i64-vec-ref meta moff) (i64-vec-ref meta (fx+ moff 1)))))
 
   ;; Return side-arena value index vid >= 0 for slot s, or -1 if slot s stores its value inline in slab.
   (def strt-slot-side-vid ((meta &i64-vec) (slab &u8-vec) (s i64)) -> i64
@@ -715,25 +740,38 @@
             (u8-vec-u32-at slab (fx+ soff 4))
             (u8-vec-u32-at slab (fx+ soff (tag-klen tag))))))))
 
-  ;; Materialize n bytes at slab[off..off+n) into an immutable str while borrowing slab (used for <1 KiB only).
+  ;; Copy rem bytes from borrowed slab[off..off+rem) into !strbuf via 8-byte u64 stores and zero-copy freeze.
+  (def- slab-read-sb ((slab &u8-vec) (off i64) (rem i64) (sb !strbuf)) -> str
+    (cond
+      ((fx>= rem 8)
+       (slab-read-sb slab (fx+ off 8) (fx- rem 8) (strbuf-push-u64! sb (u8-vec-u64-at slab off))))
+      ((fx>= rem 4)
+       (slab-read-sb slab (fx+ off 4) (fx- rem 4) (strbuf-push-u32! sb (u8-vec-u32-at slab off))))
+      ((fx>= rem 2)
+       (slab-read-sb slab (fx+ off 2) (fx- rem 2) (strbuf-push-u16! sb (u8-vec-u16-at slab off))))
+      ((fx= rem 1) (strbuf-to-str (strbuf-push-byte! sb (u8-vec-ref slab off))))
+      (t (strbuf-to-str sb))))
+
+  ;; Materialize n bytes at slab[off..off+n) into an immutable str in ONE allocation (0 intermediate u8-vec copy).
   (def- slab-read-str ((slab &u8-vec) (off i64) (n i64)) -> str
     (cond
       ((fx= n 0) "")
       ((fx= n 1) (bytes-byte (u8-vec-ref slab off)))
       ((fx= n 4) (bytes-u32 (u8-vec-u32-at slab off)))
-      (t (bytes-from-tvec (vec-sub slab off (fx+ off n)) 0 n))))
+      ((fx= n 8) (bytes-u64 (u8-vec-u64-at slab off)))
+      (t (slab-read-sb slab off n (strbuf-new n)))))
 
-  ;; Tail-recursive 7-byte u56 chunk comparison for strings longer than 14 bytes.
+  ;; Tail-recursive 8-byte unboxed u64 chunk comparison for strings longer than 16 bytes.
   (def- slab-eq-long ((slab &u8-vec) (off i64) (s str) (i i64) (n i64)) -> bool
     (cond
-      ((fx> (fx+ i 7) n)
-       (let ((tail (fx- n 7)))
-         (fx= (u8-vec-u56-at slab (fx+ off tail)) (bytes-u56-at s tail))))
-      ((fx= (u8-vec-u56-at slab (fx+ off i)) (bytes-u56-at s i))
-       (slab-eq-long slab off s (fx+ i 7) n))
+      ((fx> (fx+ i 8) n)
+       (let ((tail (fx- n 8)))
+         (u64= (u8-vec-u64-at slab (fx+ off tail)) (bytes-u64-at s tail))))
+      ((u64= (u8-vec-u64-at slab (fx+ off i)) (bytes-u64-at s i))
+       (slab-eq-long slab off s (fx+ i 8) n))
       (t nil)))
 
-  ;; Zero-allocation inline byte comparison of slab[off..off+n) against str s of length n.
+  ;; Zero-allocation inline byte comparison of slab[off..off+n) against str s of length n (8-byte unboxed u64 SWAR).
   (def- slab-eq-str ((slab &u8-vec) (off i64) (s str) (n i64)) -> bool
     (cond
       ((fx= n 0) t)
@@ -742,15 +780,15 @@
       ((fx= n 3)
        (and (fx= (u8-vec-u16-at slab off) (bytes-u16-at s 0))
             (fx= (u8-vec-ref slab (fx+ off 2)) (byte s 2))))
-      ((fx<= n 6)
+      ((fx<= n 7)
        (let ((d (fx- n 4)))
          (and (fx= (u8-vec-u32-at slab off) (bytes-u32-at s 0))
               (fx= (u8-vec-u32-at slab (fx+ off d)) (bytes-u32-at s d)))))
-      ((fx= n 7) (fx= (u8-vec-u56-at slab off) (bytes-u56-at s 0)))
-      ((fx<= n 14)
-       (let ((d (fx- n 7)))
-         (and (fx= (u8-vec-u56-at slab off) (bytes-u56-at s 0))
-              (fx= (u8-vec-u56-at slab (fx+ off d)) (bytes-u56-at s d)))))
+      ((fx= n 8) (u64= (u8-vec-u64-at slab off) (bytes-u64-at s 0)))
+      ((fx<= n 16)
+       (let ((d (fx- n 8)))
+         (and (u64= (u8-vec-u64-at slab off) (bytes-u64-at s 0))
+              (u64= (u8-vec-u64-at slab (fx+ off d)) (bytes-u64-at s d)))))
       (t (slab-eq-long slab off s 0 n))))
 
   ;; Check whether occupied slot with (tag, soff) matches (key, klen, h31).
@@ -766,7 +804,7 @@
 
   ;; Linear probe for small key (klen < 16383): checks both h31 and klen in one integer compare.
   (def- strt-probe-small ((meta &i64-vec) (slab &u8-vec) (mask i64) (key str)
-                          (klen i64) (want-hk i64) (h31 i64) (slot i64)) -> i64
+                          (klen i64) (want-hk i64) (slot i64)) -> i64
     (let* ((moff (fx+ (sm-off-slots) (fxshl slot 1)))
            (tag (i64-vec-ref meta moff)))
       (cond
@@ -774,7 +812,7 @@
         ((and (fx= (fxshr tag 14) want-hk)
               (slab-eq-str slab (i64-vec-ref meta (fx+ moff 1)) key klen))
          slot)
-        (t (strt-probe-small meta slab mask key klen want-hk h31 (fxand (fx+ slot 1) mask))))))
+        (t (strt-probe-small meta slab mask key klen want-hk (fxand (fx+ slot 1) mask))))))
 
   ;; Linear probe for large key (klen >= 16383).
   (def- strt-probe-large ((meta &i64-vec) (slab &u8-vec) (mask i64) (key str)
@@ -791,7 +829,7 @@
     (let ((mask (i64-vec-ref meta (sm-off-mask)))
           (klen (len key)))
       (if (fx< klen (sm-large))
-        (strt-probe-small meta slab mask key klen (fxor (fxshl h31 14) klen) h31 (fxand h31 mask))
+        (strt-probe-small meta slab mask key klen (fxor (fxshl h31 14) klen) (fxand h31 mask))
         (strt-probe-large meta slab mask key klen h31 (fxand h31 mask)))))
 
   ;; Return the stored value at occupied slot s (zero-copy from bigs for >=1 KiB values).
@@ -878,7 +916,7 @@
         (if (fx= tag 0)
           (strt-compact-slab-loop meta oslab nslab (fx+ s 1) cap cur)
           (let* ((soff (i64-vec-ref meta (fx+ moff 1)))
-                 (eb (strt-slot-entry-bytes meta oslab s))
+                 (eb (tag-entry-bytes oslab tag soff))
                  ((ns1 !u8-vec) (if (fx> eb 0) (u8-vec-copy nslab cur oslab soff eb) nslab)))
             (strt-compact-slab-loop meta oslab ns1 (fx+ s 1) cap (fx+ cur eb)))))))
 
@@ -908,7 +946,7 @@
              (tag (i64-vec-ref meta moff)))
         (if (fx= tag 0)
           (strt-compact-meta-loop meta oslab (fx+ s 1) cap cur)
-          (let ((eb (strt-slot-entry-bytes meta oslab s)))
+          (let ((eb (tag-entry-bytes oslab tag (i64-vec-ref meta (fx+ moff 1)))))
             (strt-compact-meta-loop (i64-vec-set meta (fx+ moff 1) cur) oslab (fx+ s 1) cap (fx+ cur eb)))))))
 
   ;; Rewrite slot offsets in meta after strt-compact-slab or strt-shrink-slab while old slab is borrowed.

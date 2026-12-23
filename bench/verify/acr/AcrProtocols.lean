@@ -88,98 +88,78 @@ inductive Reachable : Slot → Prop where
   | init : Reachable {}
   | next {s t} : Reachable s → Step s t → Reachable t
 
-private theorem closeFacts {s : Slot} (hi : Inv s) (last : s.refs = 1) :
-    ((s.fd.map Fd.token).toList ++ s.closedFds).Nodup := by
-  cases h : s.fd with
-  | none => exact False.elim (hi.live (by omega) h)
-  | some f => exact List.nodup_cons.mpr ⟨hi.fresh f h, hi.once⟩
-
 /-- Shared proof for every `drop`-based transition: the dropped reference was counted. -/
-private theorem drop_inv {s : Slot} (hi : Inv s) (t : Slot)
-    (gen : t.gen = s.gen) (fd : t.fd = (drop s).fd) (cl : t.closing = (drop s).closing)
-    (refs : t.refs = (drop s).refs) (closed : t.closedFds = (drop s).closedFds)
-    (acct : t.active.length + t.bumped.length + t.rollbacks + t.closer + 1 =
-      s.active.length + s.bumped.length + s.rollbacks + s.closer)
-    (closerLe : t.closer ≤ s.closer) (sub : ∀ g ∈ t.active, g ∈ s.active) : Inv t := by
-  have ⟨acct0, bound, reserve, pos, live, cur, fresh, once⟩ := hi
-  unfold drop at fd cl refs closed
-  by_cases last : (s.closing && s.refs == 1) = true <;>
-    simp only [last, Bool.false_eq_true, ↓reduceIte] at fd cl refs closed
-  · have one : s.refs = 1 := by simpa using (Bool.and_eq_true_iff.mp last).2
-    have empty : t.active = [] := by
-      cases ha : t.active with
-      | nil => rfl
-      | cons _ _ => rw [ha] at acct; simp at acct; omega
-    refine ⟨by omega, by rw [refs]; decide, fun _ => ⟨by rw [refs]; decide, by omega⟩,
-      by rw [cl]; simp, by rw [refs]; simp, by simp [empty], by rw [fd]; simp, ?_⟩
-    rw [closed]; exact closeFacts hi one
-  · have hn : ¬ (s.closing = true ∧ s.refs = 1) := by simpa using last
-    refine ⟨by omega, by omega, ?_, ?_, ?_, fun g hg => gen ▸ cur g (sub g hg),
-      by rw [fd, closed]; exact fresh, by rw [closed]; exact once⟩
-    · intro h; rw [cl] at h; have := reserve h; omega
-    · intro h; rw [cl] at h; have := pos h
-      have : s.refs ≠ 1 := fun h1 => hn ⟨h, h1⟩
-      omega
-    · intro h; rw [fd]; exact live (by omega)
+private theorem drop_inv {s : Slot} (hi : Inv s) (a b : List Nat) (r c : Nat)
+    (acct : a.length + b.length + r + c + 1 = s.active.length + s.bumped.length + s.rollbacks + s.closer)
+    (closerLe : c <= s.closer) (sub : forall g, List.Mem g a -> List.Mem g s.active) :
+    Inv { drop s with active := a, bumped := b, rollbacks := r, closer := c } := by
+  have acct0 := hi.accounted
+  unfold drop
+  by_cases last : (s.closing && s.refs == 1) = true
+  . have one : s.refs = 1 := by simpa using (Bool.and_eq_true_iff.mp last).2
+    have empty : a = [] := List.eq_nil_of_length_eq_zero (by omega)
+    simp only [last, reduceIte]
+    exact { accounted := by dsimp only; omega, bounded := Nat.zero_le _
+            reserve := fun _ => And.intro (Nat.zero_le _) (by dsimp only; omega), closingPositive := by simp
+            live := by simp, current := by simp [empty], fresh := by simp
+            once := by
+              cases h : s.fd with
+              | none => exact absurd h (hi.live (by omega))
+              | some f => exact List.nodup_cons.mpr (And.intro (hi.fresh f h) hi.once) }
+  . have hn : Not (s.closing = true /\ s.refs = 1) := by simpa using last
+    simp only [last, Bool.false_eq_true, reduceIte]
+    exact { accounted := by dsimp only; omega, bounded := by have := hi.bounded; dsimp only; omega
+            reserve := fun h => by have := hi.reserve h; dsimp only; omega
+            closingPositive := fun h => by
+              have h1 : Not (s.refs = 1) := fun e => hn (And.intro h e)
+              have := hi.closingPositive h; dsimp only; omega
+            live := fun h => hi.live (by dsimp only at h; omega), current := fun g hg => hi.current g (sub g hg)
+            fresh := hi.fresh, once := hi.once }
 
-private theorem length_erase_succ {l : List Nat} {a : Nat} (h : a ∈ l) :
-    (l.erase a).length + 1 = l.length := by
-  rw [List.length_erase_of_mem h]
-  have := List.length_pos_of_mem h
-  omega
-
-private theorem step_inv {s t : Slot} (hi : Inv s) (st : Step s t) : Inv t := by
-  have ⟨acct, bound, reserve, pos, live, cur, fresh, once⟩ := hi
-  cases st with
-  | publish f free new =>
-    have zero : s.refs = 0 := by
-      cases h : s.refs with
-      | zero => rfl
-      | succ n => exact False.elim (live (by omega) free)
-    have empty : s.active = [] := by
-      cases ha : s.active with
-      | nil => rfl
-      | cons _ _ => rw [ha] at acct; simp at acct; omega
-    exact ⟨acct, bound, reserve, pos, by simp, by simp [empty], by simpa, once⟩
-  | casBump want f hf op room =>
-    have h := (reserve op).2
-    refine ⟨by simp; omega, ?_, ?_, by simp [op], by simp [hf], cur, fresh, once⟩
-    · unfold MAX_REFS MAX_REFS_WITH_CLOSER at *; dsimp; omega
-    · intro _; dsimp; omega
-  | validate want mem same =>
-    have := length_erase_succ mem
-    refine ⟨by simp; omega, bound, reserve, pos, live, ?_, fresh, once⟩
-    intro g hg
-    rcases List.mem_cons.mp hg with h | h
-    · exact h.trans same.symm
-    · exact cur g h
-  | reject want mem stale =>
-    have := length_erase_succ mem
-    exact ⟨by simp; omega, bound, reserve, pos, live, cur, fresh, once⟩
-  | take f hf op =>
-    have ⟨cap, noc⟩ := reserve op
-    refine ⟨by dsimp; omega, ?_, by simp, by simp, by simp [hf], cur, fresh, once⟩
-    unfold MAX_REFS MAX_REFS_WITH_CLOSER at *; dsimp; omega
-  | rollbackPut pending =>
-    exact drop_inv hi _ (by simp [drop]; split <;> rfl) rfl rfl rfl rfl
-      (by simp [drop]; split <;> (dsimp; omega)) (by simp only [drop]; split <;> simp)
-      (by intro g hg; simp only [drop] at hg; split at hg <;> exact hg)
-  | borrowerPut g owned =>
-    have := length_erase_succ owned
-    exact drop_inv hi _ (by simp [drop]; split <;> rfl) rfl rfl rfl rfl
-      (by simp [drop]; split <;> (dsimp; omega)) (by simp only [drop]; split <;> simp)
-      (fun x hx => List.mem_of_mem_erase hx)
-  | closerPut owned =>
-    exact drop_inv hi _ (by simp [drop]; split <;> rfl) rfl rfl rfl rfl
-      (by simp [drop]; split <;> (dsimp; omega)) (by simp)
-      (by intro g hg; simp only [drop] at hg; split at hg <;> exact hg)
+private theorem drop_ghost (s : Slot) : (drop s).active = s.active /\ (drop s).bumped = s.bumped /\
+    (drop s).rollbacks = s.rollbacks /\ (drop s).closer = s.closer := by
+  unfold drop; split <;> simp
 
 /-- Every reachable slot satisfies the packed-count accounting, the closer reserve, and
     current-generation borrows, including across transient foreign-generation bumps. -/
 theorem reachable_inv {s : Slot} (hs : Reachable s) : Inv s := by
   induction hs with
   | init => exact ⟨rfl, by decide, by decide, by decide, by decide, by simp, by simp, .nil⟩
-  | next _ st ih => exact step_inv ih st
+  | @next s t _ st hi =>
+    have acct := hi.accounted
+    cases st with
+    | publish f free new =>
+      have zero : s.refs = 0 := Nat.eq_zero_of_not_pos fun h => hi.live h free
+      have empty : s.active = [] := List.eq_nil_of_length_eq_zero (by omega)
+      exact { hi with live := by simp, current := by simp [empty], fresh := by simpa }
+    | casBump want f hf op room =>
+      have h := (hi.reserve op).2
+      exact { hi with
+        accounted := by simp; omega, bounded := by unfold MAX_REFS at room; unfold MAX_REFS_WITH_CLOSER; dsimp; omega
+        reserve := fun _ => by dsimp; omega, closingPositive := by simp [op], live := by simp [hf] }
+    | validate want mem same =>
+      have := List.length_erase_of_mem mem; have := List.length_pos_of_mem mem
+      exact { hi with
+        accounted := by simp; omega
+        current := fun g hg => (List.mem_cons.mp hg).elim (fun h => h.trans same.symm) (hi.current g) }
+    | reject want mem stale =>
+      have := List.length_erase_of_mem mem; have := List.length_pos_of_mem mem
+      exact { hi with accounted := by simp; omega }
+    | take f hf op =>
+      have h := hi.reserve op
+      exact { hi with
+        accounted := by dsimp; omega, bounded := by unfold MAX_REFS at h; unfold MAX_REFS_WITH_CLOSER; dsimp; omega
+        reserve := by simp, closingPositive := by simp, live := by simp [hf] }
+    | rollbackPut pending =>
+      exact drop_inv hi _ _ _ _ (by simp only [drop_ghost]; omega) (by simp only [drop_ghost]; omega)
+        fun _ h => by simpa only [drop_ghost] using h
+    | borrowerPut g owned =>
+      have := List.length_erase_of_mem owned; have := List.length_pos_of_mem owned
+      exact drop_inv hi _ _ _ _ (by simp only [drop_ghost]; omega) (by simp only [drop_ghost]; omega)
+        fun _ h => List.mem_of_mem_erase h
+    | closerPut owned =>
+      exact drop_inv hi _ _ _ _ (by simp only [drop_ghost]; omega) (Nat.zero_le _)
+        fun _ h => by simpa only [drop_ghost] using h
 
 /-- Transient CAS bumps never consume the closer's reserved slot of the 28-bit count. -/
 theorem handle_no_refcount_overflow {s : Slot} (hs : Reachable s) :
@@ -203,13 +183,8 @@ theorem handle_close_only_unreferenced {s t : Slot} (hs : Reachable s) (st : Ste
   have zero : t.refs = 0 ∧ t.fd = none := by
     cases st <;> simp_all [drop] <;> split at closes <;> simp_all
   have acct := hi.accounted
-  refine ⟨zero.1, ?_, ?_, by omega, by omega, zero.2⟩
-  · cases h : t.active with
-    | nil => rfl
-    | cons _ _ => rw [h] at acct; simp at acct; omega
-  · cases h : t.bumped with
-    | nil => rfl
-    | cons _ _ => rw [h] at acct; simp at acct; omega
+  exact And.intro zero.1 (And.intro (List.eq_nil_of_length_eq_zero (by omega))
+    (And.intro (List.eq_nil_of_length_eq_zero (by omega)) (And.intro (by omega) (And.intro (by omega) zero.2))))
 
 /-- Non-vacuity: the ABA window is reachable. After close and republish with the same fd
     number, a getter that checked the old generation wins its CAS on the new one. -/
@@ -298,23 +273,20 @@ inductive Reachable : State → Prop where
   | init (k : Kind) : Reachable { kind := k, parkWaitDone := k == .dirtyIO }
   | next {s t} : Reachable s → Step s t → Reachable t
 
-private theorem step_inv {s t : State} (hi : Inv s) (st : Step s t) : Inv t := by
-  have ⟨own, live, parked, insideLive, out⟩ := hi
-  cases st <;> constructor <;> simp_all [begin, publish, wake] <;> try omega
-  · split <;> simp_all
-
 /-- Waiter ownership, the caller loop, and pending wake delivery hold across re-arms. -/
 theorem reachable_inv {s} (hs : Reachable s) : Inv s := by
   induction hs with
   | init k => constructor <;> simp
-  | next _ st ih => exact step_inv ih st
+  | next _ st hi =>
+    cases hi
+    cases st <;> constructor <;> simp_all [begin, publish, wake] <;> try omega
+    . split <;> simp_all
 
 /-- After returning from `park_wait_io`, the actor cannot repark on a completed waiter. -/
 theorem completed_cannot_repark {s t} (hs : Reachable s) (st : Step s t)
     (done : s.waiterDone = true) (outside : s.parkWaitDone = true) :
     t.actor ≠ .waitingIO := by
-  have old : s.actor ≠ .waitingIO := by
-    intro h; have := ((reachable_inv hs).parked h).1; simp_all
+  have := (reachable_inv hs).parked
   cases st <;> simp_all [begin, publish, wake]
 
 /-- If raw completion is already visible but the actor is parked, a wake is owed and
@@ -323,11 +295,9 @@ theorem io_no_lost_wakeup {s} (hs : Reachable s) (done : s.waiterDone = true)
     (_unowned : s.completerOwns = false) :
     s.actor ≠ .waitingIO ∨ ∃ t, Step s t ∧ t.actor = .ready ∧ t.waiterDone = true := by
   by_cases h : s.actor = .waitingIO
-  · have hi := reachable_inv hs
-    have ⟨inside, noToken⟩ := hi.parked h
-    have p := hi.outstanding inside done noToken
-    exact Or.inr ⟨wake s, .deliver s p, by simp [wake, h, done]⟩
-  · exact Or.inl h
+  . have p := (reachable_inv hs).outstanding ((reachable_inv hs).parked h).1 done ((reachable_inv hs).parked h).2
+    exact Or.inr (Exists.intro (wake s) (And.intro (.deliver s p) (by simp [wake, h, done])))
+  . exact Or.inl h
 
 /-- While a reactor or dirty worker still owns the stack-pinned waiter frame, the frame is live and
     unpublished, so the caller loop cannot return and reuse it. -/
@@ -340,17 +310,14 @@ theorem io_no_premature_stack_reuse {s} (hs : Reachable s) (owned : s.completerO
     is unreachable: a parked actor whose completion is published always has a wake owed. -/
 theorem io_parked_published_owes_wake {s} (hs : Reachable s) (parked : s.actor = .waitingIO)
     (done : s.waiterDone = true) : 0 < s.wakePending := by
-  have hi := reachable_inv hs
-  have ⟨inside, noToken⟩ := hi.parked parked
-  exact hi.outstanding inside done noToken
+  exact (reachable_inv hs).outstanding ((reachable_inv hs).parked parked).1 done ((reachable_inv hs).parked parked).2
 
 /-- Once a published completion's wakes have all been delivered, the actor is not parked. -/
 theorem io_delivered_not_parked {s} (hs : Reachable s) (done : s.waiterDone = true)
     (_unowned : s.completerOwns = false) (delivered : s.wakePending = 0) :
     s.actor ≠ .waitingIO := by
   intro parked
-  have := io_parked_published_owes_wake hs parked done
-  omega
+  exact Nat.ne_of_gt (io_parked_published_owes_wake hs parked done) delivered
 
 /-- The publication-before-wake gap really is reachable, even without any stale token. -/
 theorem published_can_still_be_parked :
@@ -436,15 +403,26 @@ structure Inv (s : State) : Prop where
   exitedLive : s.pinned = true → s.actor = .exited → (s.descLive = true ↔ 0 < s.pins)
   ownedNotExited : s.completerOwns = true → s.actor ≠ .exited
 
-private theorem step_inv {s t : State} (hi : Inv s) (st : Step s t) : Inv t := by
-  have ⟨pm, lu, el, one⟩ := hi
-  cases st <;> constructor <;> simp_all [publish, deliver] <;> (try omega) <;> (try split <;> simp_all <;> omega)
-
 /-- Pins track pending wakes exactly, and a descriptor is only recycled after its owner was reaped with no pin. -/
 theorem reachable_inv {s} (hs : Reachable s) : Inv s := by
   induction hs with
   | init pinned stale => constructor <;> simp
-  | next _ st ih => exact step_inv ih st
+  | next _ st hi =>
+    cases hi
+    cases st <;> constructor <;> simp_all [publish, deliver] <;> (try omega) <;> (try split <;> simp_all <;> omega)
+
+private theorem stale_exit (p : Bool) :
+    exists s, Reachable s /\ s.pinned = p /\ s.actor = .exited /\ 0 < s.wakePending /\ s.descLive = p := by
+  let s0 : State := { pinned := p, ioDone := true }
+  let s1 : State := { s0 with waiterDone := false, completerOwns := true, parkWaitDone := false }
+  let s2 : State := publish s1
+  let s3 : State := { s2 with parkWaitDone := true, ioDone := false }
+  have r1 : Reachable s1 := .next (.init p true) (.begin s0 rfl rfl rfl)
+  have r2 : Reachable s2 := .next r1 (.completed s1 rfl)
+  have r3 : Reachable s3 := .next r2 (.consume s2 rfl rfl rfl)
+  have r4 := Reachable.next r3 (.exit s3 rfl rfl rfl rfl)
+  exact Exists.intro _ (And.intro r4 (And.intro rfl (And.intro rfl
+    (And.intro (Nat.zero_lt_succ _) (by cases p <;> rfl)))))
 
 /-- With the pin, every wake still in flight targets a live (never recycled) descriptor, even when the actor
     consumed a stale token, returned, and was reaped before the wake ran. -/
@@ -458,29 +436,13 @@ theorem pinned_wake_targets_live_descriptor {s} (hs : Reachable s) (pinned : s.p
 /-- Witness (pinned): the actor exits while a wake is still owed, and the pin keeps its descriptor alive. -/
 theorem pinned_exit_before_wake_reachable :
     ∃ s, Reachable s ∧ s.pinned = true ∧ s.actor = .exited ∧ 0 < s.wakePending ∧ s.descLive = true := by
-  let s0 : State := { pinned := true, ioDone := true }
-  let s1 : State := { s0 with waiterDone := false, completerOwns := true, parkWaitDone := false }
-  let s2 : State := publish s1
-  let s3 : State := { s2 with parkWaitDone := true, ioDone := false }
-  have r1 : Reachable s1 := .next (.init true true) (.begin s0 rfl rfl rfl)
-  have r2 : Reachable s2 := .next r1 (.completed s1 rfl)
-  have r3 : Reachable s3 := .next r2 (.consume s2 rfl rfl rfl)
-  have r4 := Reachable.next r3 (.exit s3 rfl rfl rfl rfl)
-  exact ⟨_, r4, rfl, rfl, by decide, by decide⟩
+  exact stale_exit true
 
 /-- Counterexample (unpinned #236 `rt_acr_wake_batch_on_worker`): a stale token lets the actor leave right after
     the publication, exit and recycle its descriptor while the completer's wake is still owed. -/
 theorem unpinned_wake_can_target_recycled :
     ∃ s, Reachable s ∧ s.pinned = false ∧ 0 < s.wakePending ∧ s.descLive = false := by
-  let s0 : State := { pinned := false, ioDone := true }
-  let s1 : State := { s0 with waiterDone := false, completerOwns := true, parkWaitDone := false }
-  let s2 : State := publish s1
-  let s3 : State := { s2 with parkWaitDone := true, ioDone := false }
-  have r1 : Reachable s1 := .next (.init false true) (.begin s0 rfl rfl rfl)
-  have r2 : Reachable s2 := .next r1 (.completed s1 rfl)
-  have r3 : Reachable s3 := .next r2 (.consume s2 rfl rfl rfl)
-  have r4 := Reachable.next r3 (.exit s3 rfl rfl rfl rfl)
-  exact ⟨_, r4, rfl, by decide, by decide⟩
+  exact (stale_exit false).elim fun s h => Exists.intro s (And.intro h.1 (And.intro h.2.1 h.2.2.2))
 
 end IOPin
 
@@ -557,16 +519,13 @@ inductive Reachable : State → Prop where
   | init : Reachable ⟨fun _ => .scheduler, fun _ => 0, fun _ => true⟩
   | next {s t} : Reachable s → Step s t → Reachable t
 
-private theorem step_inv {s t} (hi : Inv s) (st : Step s t) : Inv t := by
-  rcases hi with ⟨cap, nr, dj, dst⟩
-  cases st <;> constructor <;> dsimp [set] <;> try (intro; split <;> simp_all <;> omega)
-  all_goals grind [Phase.claims]
-
 /-- Queue claims are exclusive even as actors migrate between the two workers. -/
 theorem reachable_inv {s} (hs : Reachable s) : Inv s := by
   induction hs with
   | init => constructor <;> simp [Phase.claims]
-  | next _ st ih => exact step_inv ih st
+  | next _ st hi =>
+    cases hi
+    cases st <;> constructor <;> dsimp only [set] <;> grind [Phase.claims]
 
 private theorem executes_claims {p : Phase} {a : Actor} : p.executes a → p.claims a := by
   cases p <;> simp [Phase.executes, Phase.claims] <;> grind
@@ -765,24 +724,19 @@ inductive Reachable (steal : Bool) : State → Prop where
   | init : Reachable steal ⟨fun _ => {}, steal⟩
   | next {s t} : Reachable steal s → Step s t → Reachable steal t
 
-set_option maxHeartbeats 1500000 in
-private theorem step_inv {s t} (hi : Inv s) (st : Step s t) : Inv t := by
-  rcases s with ⟨f, steal⟩
-  have h0 := hi false
-  have h1 := hi true
-  simp only [peer, Bool.not_false, Bool.not_true] at h0 h1
-  cases st <;> rename_i w <;> try (cases w)
-  all_goals try (rename_i owner; cases owner)
-  all_goals intro v; cases v
-  all_goals simp only [LocalInv, update, upd, peer, claim, push, canSeeWork] at *
-  all_goals cases steal <;> simp at * <;> grind
-
 /-- Sequence, claim, and owed-peer-wake obligations survive any number of empty and
     non-empty queue cycles across both futex (`w+176 = 1`) and epoll (`w+176 = 2`) sleep modes. -/
 theorem reachable_inv {steal s} (hs : Reachable steal s) : Inv s := by
   induction hs with
   | init => intro w; simp [LocalInv]
-  | next _ st ih => exact step_inv ih st
+  | @next s t _ st hi =>
+    cases s
+    have h0 := hi false
+    have h1 := hi true
+    simp only [peer, Bool.not_false, Bool.not_true] at h0 h1
+    cases st <;> intro v <;> cases v
+    all_goals simp only [LocalInv, update, upd, peer, claim, push, canSeeWork] at *
+    all_goals grind
 
 /-- Dekker no-lost-wake: queued local work never coexists with its owner blocked in
     either `futex_wait` or `epoll_pwait`, whichever thread enqueued it and however many
@@ -790,9 +744,7 @@ theorem reachable_inv {steal s} (hs : Reachable steal s) : Inv s := by
 theorem local_work_not_asleep {steal s} (hs : Reachable steal s) (w : Worker)
     (work : 0 < (s.workers w).queued) : (s.workers w).phase ≠ .sleeping := by
   have ⟨_, _, _, _, slp, obligation⟩ := reachable_inv hs w
-  intro asleep
-  have := (obligation (Or.inl asleep) (slp asleep).1).1
-  omega
+  exact fun asleep => Nat.ne_of_gt work (obligation (Or.inl asleep) (slp asleep).1).1
 
 /-- At most one producer wins `rt_acr_claim_worker_wake_ex` per published sleep epoch. -/
 theorem single_claim_per_sleep_epoch {steal s} (hs : Reachable steal s) (w : Worker) :
@@ -812,44 +764,37 @@ theorem remote_work_can_wake {steal s} (hs : Reachable steal s) (w : Worker)
   rw [pp] at pending
   refine ⟨_, .wakeSleepingPeer s w (pending work), ?_⟩
   have hne := (slp asleep).2
-  cases hm : (s.workers (peer w)).mode with
-  | none => exact False.elim (hne hm)
-  | futex => simp [update, upd, claim, enabled, hm, asleep]
-  | epoll => simp [update, upd, claim, enabled, hm, asleep]
+  cases hm : (s.workers (peer w)).mode <;> simp [update, upd, claim, enabled, hm, asleep] at hne |-
+
+private theorem sleep_cycle (m : SleepMode) (hm : Not (m = .none))
+    (sleep : forall s, (s.workers false).phase = .checked -> (s.workers false).mode = m ->
+      (s.workers false).seq = (s.workers false).saved -> (s.workers false).evfdPending = false ->
+      Step s (update s false { s.workers false with phase := .sleeping })) :
+    exists s, Reachable false s /\ (s.workers false).phase = .sleeping /\ (s.workers false).mode = m /\
+      (s.workers false).seq = 1 := by
+  have r1 := Reachable.next (Reachable.init (steal := false)) (.publishIdle _ false m rfl hm)
+  have r2 := Reachable.next r1 (.recheckEmpty _ false rfl ?_)
+  have r3 := Reachable.next r2 (sleep _ ?_ ?_ ?_ ?_)
+  have r4 := Reachable.next r3 (.enqueue _ false)
+  have r5 := Reachable.next r4 (.dequeue _ false false ?_ (.inl rfl) ?_)
+  have r6 := Reachable.next r5 (.publishIdle _ false m ?_ hm)
+  have r7 := Reachable.next r6 (.recheckEmpty _ false ?_ ?_)
+  have r8 := Reachable.next r7 (sleep _ ?_ ?_ ?_ ?_)
+  refine Exists.intro _ (And.intro r8 (And.intro ?_ (And.intro ?_ ?_)))
+  all_goals cases m <;> first | exact absurd rfl hm | simp [update, upd, claim, push, canSeeWork, peer]
 
 /-- Non-vacuity (futex): a worker sleeps in `futex_wait`, is woken by an enqueue, drains its queue, and sleeps again. -/
 theorem sleep_wake_sleep_reachable :
     ∃ s, Reachable false s ∧ (s.workers false).phase = .sleeping ∧ (s.workers false).seq = 1 := by
-  have r1 := Reachable.next (Reachable.init (steal := false)) (.publishIdle _ false .futex rfl (by decide))
-  have r2 := Reachable.next r1 (.recheckEmpty _ false rfl (by simp [canSeeWork, update, upd]))
-  have r3 := Reachable.next r2 (.futexSleep _ false rfl rfl rfl)
-  have r4 := Reachable.next r3 (.enqueue _ false)
-  have r5 := Reachable.next r4 (.dequeue _ false false
-    (by simp [update, upd, claim, push]) (.inl rfl) (by simp [update, upd, claim, push]))
-  have r6 := Reachable.next r5 (.publishIdle _ false .futex (by simp [update, upd, claim, push]) (by decide))
-  have r7 := Reachable.next r6 (.recheckEmpty _ false (by simp [update, upd])
-    (by simp [canSeeWork, update, upd, claim, push, peer]))
-  have r8 := Reachable.next r7 (.futexSleep _ false (by simp [update, upd]) (by simp [update, upd])
-    (by simp [update, upd, claim, push]))
-  exact ⟨_, r8, by simp [update, upd], by simp [update, upd, claim, push]⟩
+  have h := sleep_cycle .futex (by decide) fun s a b c _ => .futexSleep s false a b c
+  exact h.elim fun s hs => Exists.intro s (And.intro hs.1 (And.intro hs.2.1 hs.2.2.2))
 
 /-- Non-vacuity (epoll): a worker sleeps in `epoll_pwait` (`w+176 = 2`), is woken via eventfd kick by an enqueue,
     drains its queue, and re-enters `epoll_pwait`. -/
 theorem epoll_sleep_wake_reachable :
     ∃ s, Reachable false s ∧ (s.workers false).phase = .sleeping ∧
       (s.workers false).mode = .epoll ∧ (s.workers false).seq = 1 := by
-  have r1 := Reachable.next (Reachable.init (steal := false)) (.publishIdle _ false .epoll rfl (by decide))
-  have r2 := Reachable.next r1 (.recheckEmpty _ false rfl (by simp [canSeeWork, update, upd]))
-  have r3 := Reachable.next r2 (.epollSleep _ false rfl rfl rfl)
-  have r4 := Reachable.next r3 (.enqueue _ false)
-  have r5 := Reachable.next r4 (.dequeue _ false false
-    (by simp [update, upd, claim, push]) (.inl rfl) (by simp [update, upd, claim, push]))
-  have r6 := Reachable.next r5 (.publishIdle _ false .epoll (by simp [update, upd, claim, push]) (by decide))
-  have r7 := Reachable.next r6 (.recheckEmpty _ false (by simp [update, upd])
-    (by simp [canSeeWork, update, upd, claim, push, peer]))
-  have r8 := Reachable.next r7 (.epollSleep _ false (by simp [update, upd]) (by simp [update, upd])
-    (by simp [update, upd, claim, push]))
-  exact ⟨_, r8, by simp [update, upd], by simp [update, upd], by simp [update, upd, claim, push]⟩
+  exact sleep_cycle .epoll (by decide) fun s a b _ d => .epollSleep s false a b d
 
 end Dekker
 
@@ -927,110 +872,21 @@ inductive Reachable (p : Pid) (h : Handle) : ProcSlot → Prop where
   | init : Reachable p h ⟨some h, some p, false, .open_, 0, 0, false⟩
   | next {s t : ProcSlot} : Reachable p h s → Step s t → Reachable p h t
 
-private theorem step_inv {p : Pid} {s t : ProcSlot} (ih : Inv p s) (st : Step s t) : Inv p t := by
-  rcases ih with ⟨pubLe, reapedIff, reapedClean, livePid, openNoReaper, drainNoReaper⟩
-  cases st with
-  | acquireRef isOpen =>
-      refine ⟨by change s.borrowerPublished ≤ s.procRefs + 1; omega, reapedIff, ?_, livePid, openNoReaper, drainNoReaper⟩
-      intro h
-      rw [isOpen] at h
-      cases h
-  | borrowerPublish hasUnpubRef =>
-      have hnotReaped : s.phase ≠ .reaped := by
-        intro hr
-        have hclean := reapedClean hr
-        omega
-      refine ⟨by change s.borrowerPublished + 1 ≤ s.procRefs; omega, reapedIff, ?_, livePid, openNoReaper, drainNoReaper⟩
-      intro hr
-      exact False.elim (hnotReaped hr)
-  | borrowerUnpublish hasPub =>
-      have hnotReaped : s.phase ≠ .reaped := by
-        intro hr
-        have hclean := reapedClean hr
-        omega
-      refine ⟨by change s.borrowerPublished - 1 ≤ s.procRefs; omega, reapedIff, ?_, livePid, openNoReaper, drainNoReaper⟩
-      intro hr
-      exact False.elim (hnotReaped hr)
-  | releaseRef hasUnpubRef =>
-      have hnotReaped : s.phase ≠ .reaped := by
-        intro hr
-        have hclean := reapedClean hr
-        omega
-      refine ⟨by change s.borrowerPublished ≤ s.procRefs - 1; omega, reapedIff, ?_, livePid, openNoReaper, drainNoReaper⟩
-      intro hr
-      exact False.elim (hnotReaped hr)
-  | retireHandle isOpen =>
-      have hnotReaped : s.reaped ≠ true := by
-        intro hr
-        have hp := reapedIff.mp hr
-        rw [isOpen] at hp
-        cases hp
-      refine ⟨pubLe, ?_, ?_, ?_, ?_, ?_⟩
-      · constructor
-        · intro hr; exact False.elim (hnotReaped hr)
-        · intro h; cases h
-      · intro h; cases h
-      · intro _; exact livePid (by rw [isOpen]; intro h; cases h)
-      · intro h; cases h
-      · intro h; cases h
-  | publishChild retired =>
-      exact ⟨pubLe, reapedIff, by simp [retired], livePid, by simp [retired], by simp [retired]⟩
-  | waitidWnowait ret published =>
-      have hnotReaped : s.reaped ≠ true := by
-        intro hr
-        have hp := reapedIff.mp hr
-        rw [ret] at hp
-        cases hp
-      refine ⟨pubLe, ?_, ?_, ?_, ?_, ?_⟩
-      · constructor
-        · intro hr; exact False.elim (hnotReaped hr)
-        · intro h; cases h
-      · intro h; cases h
-      · intro _; exact livePid (by rw [ret]; intro h; cases h)
-      · intro h; cases h
-      · intro h; cases h
-  | reaperUnpublish zombie =>
-      have hnotReaped : s.reaped ≠ true := by
-        intro hr
-        have hp := reapedIff.mp hr
-        rw [zombie] at hp
-        cases hp
-      refine ⟨pubLe, ?_, ?_, ?_, ?_, ?_⟩
-      · constructor
-        · intro hr; exact False.elim (hnotReaped hr)
-        · intro h; cases h
-      · intro h; cases h
-      · intro _; exact livePid (by rw [zombie]; intro h; cases h)
-      · intro h; cases h
-      · intro _; rfl
-  | wait4 draining zeroRefs =>
-      have hpubZero : s.borrowerPublished = 0 := by omega
-      have hreapFalse : s.reaperPublished = false := drainNoReaper draining
-      refine ⟨by omega, by simp, ?_, ?_, ?_, ?_⟩
-      · intro _; exact ⟨zeroRefs, hpubZero, hreapFalse, rfl⟩
-      · intro h; exact False.elim (h rfl)
-      · intro h; cases h
-      · intro h; cases h
-
 /-- Every transition preserves `borrowerPublished ≤ procRefs` and PID pinning until `wait4`. -/
 theorem reachable_inv {p : Pid} {h : Handle} {s : ProcSlot}
     (hs : Reachable p h s) : Inv p s := by
   induction hs with
-  | init =>
-      refine ⟨Nat.le_refl _, by simp, ?_, ?_, ?_, ?_⟩
-      · intro h; cases h
-      · intro _; rfl
-      · intro _; rfl
-      · intro h; cases h
-  | next _ st ih => exact step_inv ih st
+  | init => simp [Inv]
+  | next _ st ih =>
+    unfold Inv at *
+    cases st <;> simp_all <;> first | omega | exact And.intro (by omega) fun h => by simp_all
 
 /-- Checking `acr_dio_proc_refs[slot] == 0` in `drainingRefs` implies zero published jobs remain. -/
 theorem wait4_implies_zero_published {p : Pid} {h : Handle} {s : ProcSlot}
     (hs : Reachable p h s) (draining : s.phase = .drainingRefs) (zeroRefs : s.procRefs = 0) :
     s.borrowerPublished = 0 ∧ s.reaperPublished = false := by
   have hi := reachable_inv hs
-  have hle := hi.1
-  exact ⟨by omega, hi.2.2.2.2.2 draining⟩
+  exact And.intro (by have := hi.1; omega) (hi.2.2.2.2.2 draining)
 
 /-- Any active `job+120` kill target (borrower or reaper) still refers to the pinned, unreaped PID. -/
 theorem dio_no_stale_pid_kill {ownerPid : Pid} {h : Handle} {s : ProcSlot}
@@ -1038,40 +894,24 @@ theorem dio_no_stale_pid_kill {ownerPid : Pid} {h : Handle} {s : ProcSlot}
     (published : s.borrowerPublished > 0 ∨ s.reaperPublished = true) :
     s.pid = some ownerPid ∧ s.reaped = false ∧ s.phase ≠ .reaped := by
   have hi := reachable_inv hs
-  have hnotReaped : s.phase ≠ .reaped := by
-    intro hr
-    have hclean := hi.2.2.1 hr
-    cases published with
-    | inl hpos => omega
-    | inr htrue => rw [hclean.2.2.1] at htrue; cases htrue
-  refine ⟨hi.2.2.2.1 hnotReaped, ?_, hnotReaped⟩
-  cases hreap : s.reaped with
-  | false => rfl
-  | true => exact False.elim (hnotReaped (hi.2.1.mp hreap))
+  have hn : Not (s.phase = .reaped) := fun hr => by
+    rcases published with h | h <;> simp [(hi.2.2.1 hr).2.1, (hi.2.2.1 hr).2.2.1] at h
+  exact And.intro (hi.2.2.2.1 hn) (And.intro (Bool.eq_false_iff.mpr fun h => hn (hi.2.1.mp h)) hn)
 
 /-- Once `wait4` completes (`reaped = true`), no actor job can still advertise the old PID. -/
 theorem reaped_has_no_kill_target {ownerPid : Pid} {h : Handle} {s : ProcSlot}
     (hs : Reachable ownerPid h s) (done : s.reaped = true) :
     s.borrowerPublished = 0 ∧ s.reaperPublished = false ∧ s.pid = none := by
-  have hi := reachable_inv hs
-  have hp := hi.2.1.mp done
-  have hc := hi.2.2.1 hp
-  exact ⟨hc.2.1, hc.2.2.1, hc.2.2.2⟩
+  exact ((reachable_inv hs).2.2.1 ((reachable_inv hs).2.1.mp done)).2
 
 /-- Once `proc-wait` retires the handle (`phase ≠ open_`), `procRefs` can never increase again. -/
 theorem retired_blocks_new_refs {s t : ProcSlot}
     (notOpen : s.phase ≠ .open_) (st : Step s t) :
     t.procRefs ≤ s.procRefs := by
   cases st with
-  | acquireRef isOpen => exact False.elim (notOpen isOpen)
-  | borrowerPublish _ => exact Nat.le_refl _
-  | borrowerUnpublish _ => exact Nat.le_refl _
-  | releaseRef _ => dsimp; omega
-  | retireHandle isOpen => exact False.elim (notOpen isOpen)
-  | publishChild _ => exact Nat.le_refl _
-  | waitidWnowait _ _ => exact Nat.le_refl _
-  | reaperUnpublish _ => exact Nat.le_refl _
-  | wait4 _ _ => exact Nat.le_refl _
+  | acquireRef isOpen | retireHandle isOpen => exact False.elim (notOpen isOpen)
+  | releaseRef _ => exact Nat.sub_le _ _
+  | _ => exact Nat.le_refl _
 
 
 /-- One dirty job's `act.mlk`-serialized publication and forced-exit decisions. -/
@@ -1218,175 +1058,30 @@ structure Inv (s : State) : Prop where
   fresh : ∀ f, s.fd = some f → f.token ∉ s.closedFds
   once : s.closedFds.Nodup
 
-private theorem step_inv {s t : State} (hi : Inv s) (st : Step s t) : Inv t := by
-  have ⟨hmb, hcl, hbc, hdr, hac, hbv, hde, hfr, hon⟩ := hi
-  cases st with
-  | publish f free notCl freshTok =>
-    refine ⟨hmb, by simp, by simp, by simp, ?_, by simp, by simp, ?_, hon⟩
-    · intro w g vis hw
-      exact False.elim ((hac w g vis hw).2.1 free)
-    · intro f' hf'; injection hf' with heq; subst heq; exact freshTok
-  | promote f live open_ =>
-    have hnb : s.barrierDone = false := by
-      cases hb : s.barrierDone with
-      | false => rfl
-      | true => have := hbc hb; rw [open_] at this; cases this
-    have hnd : s.drained = false := by
-      cases hd : s.drained with
-      | false => rfl
-      | true => have := (hdr hd).1; rw [open_] at this; cases this
-    refine ⟨hmb, hcl, hbc, ?_, ?_, ?_, ?_, hfr, hon⟩
-    · intro hd; simp [hnd] at hd
-    · intro w g vis hw; exact ⟨(hac w g vis hw).1, (hac w g vis hw).2.1, rfl⟩
-    · intro hb; simp [hnb] at hb
-    · intro hd; simp [hnd] at hd
-  | pinStore w want isIdle =>
-    refine ⟨hmb, hcl, hbc, hdr, ?_, ?_, ?_, hfr, hon⟩
-    · intro w' g vis hw; simp [updW] at hw; split at hw
-      · cases hw
-      · exact hac w' g vis hw
-    · intro hb w' g vis hw; simp [updW] at hw; split at hw
-      · cases hw
-      · exact hbv hb w' g vis hw
-    · intro hd w' g vis hw; simp [updW] at hw; split at hw
-      · cases hw
-      · exact hde hd w' g vis hw
-  | flushBuf w want isBuf =>
-    refine ⟨hmb, hcl, hbc, hdr, ?_, ?_, ?_, hfr, hon⟩
-    · intro w' g vis hw; simp [updW] at hw; split at hw
-      · cases hw
-      · exact hac w' g vis hw
-    · intro hb w' g vis hw; simp [updW] at hw; split at hw
-      · cases hw
-      · exact hbv hb w' g vis hw
-    · intro hd w' g vis hw; simp [updW] at hw; split at hw
-      · cases hw
-      · exact hde hd w' g vis hw
-  | flushActive w g isAct =>
-    refine ⟨hmb, hcl, hbc, hdr, ?_, ?_, ?_, hfr, hon⟩
-    · intro w' g' vis hw; simp [updW] at hw; split at hw
-      · cases hw; exact hac w g false isAct
-      · exact hac w' g' vis hw
-    · intro hb w' g' vis hw; simp [updW] at hw; split at hw
-      · cases hw; rfl
-      · exact hbv hb w' g' vis hw
-    · intro hd w' g' vis hw; simp [updW] at hw; split at hw
-      · exact False.elim (hde hd w g false isAct)
-      · exact hde hd w' g' vis hw
-  | validateOpenBuf w want f isBuf live open_ prom same =>
-    have hnb : s.barrierDone = false := by
-      cases hb : s.barrierDone with
-      | false => rfl
-      | true => have := hbc hb; rw [open_] at this; cases this
-    have hnd : s.drained = false := by
-      cases hd : s.drained with
-      | false => rfl
-      | true => have := (hdr hd).1; rw [open_] at this; cases this
-    refine ⟨hmb, hcl, hbc, hdr, ?_, ?_, ?_, hfr, hon⟩
-    · intro w' g vis hw; simp [updW] at hw; split at hw
-      · cases hw; exact ⟨same.symm, by rw [live]; simp, prom⟩
-      · exact hac w' g vis hw
-    · intro hb; simp [hnb] at hb
-    · intro hd; simp [hnd] at hd
-  | validateOpenVis w want f isVis live open_ prom same =>
-    have hnb : s.barrierDone = false := by
-      cases hb : s.barrierDone with
-      | false => rfl
-      | true => have := hbc hb; rw [open_] at this; cases this
-    have hnd : s.drained = false := by
-      cases hd : s.drained with
-      | false => rfl
-      | true => have := (hdr hd).1; rw [open_] at this; cases this
-    refine ⟨hmb, hcl, hbc, hdr, ?_, ?_, ?_, hfr, hon⟩
-    · intro w' g vis hw; simp [updW] at hw; split at hw
-      · cases hw; exact ⟨same.symm, by rw [live]; simp, prom⟩
-      · exact hac w' g vis hw
-    · intro hb; simp [hnb] at hb
-    · intro hd; simp [hnd] at hd
-  | validateStale w want isPend bad =>
-    refine ⟨hmb, hcl, hbc, hdr, ?_, ?_, ?_, hfr, hon⟩
-    · intro w' g vis hw; simp [updW] at hw; split at hw
-      · cases hw
-      · exact hac w' g vis hw
-    · intro hb w' g vis hw; simp [updW] at hw; split at hw
-      · cases hw
-      · exact hbv hb w' g vis hw
-    · intro hd w' g vis hw; simp [updW] at hw; split at hw
-      · cases hw
-      · exact hde hd w' g vis hw
-  | rejectClear w isRej =>
-    refine ⟨hmb, hcl, hbc, hdr, ?_, ?_, ?_, hfr, hon⟩
-    · intro w' g vis hw; simp [updW] at hw; split at hw
-      · cases hw
-      · exact hac w' g vis hw
-    · intro hb w' g vis hw; simp [updW] at hw; split at hw
-      · cases hw
-      · exact hbv hb w' g vis hw
-    · intro hd w' g vis hw; simp [updW] at hw; split at hw
-      · cases hw
-      · exact hde hd w' g vis hw
-  | unpin w g vis isAct =>
-    refine ⟨hmb, hcl, hbc, hdr, ?_, ?_, ?_, hfr, hon⟩
-    · intro w' g' vis' hw; simp [updW] at hw; split at hw
-      · cases hw
-      · exact hac w' g' vis' hw
-    · intro hb w' g' vis' hw; simp [updW] at hw; split at hw
-      · cases hw
-      · exact hbv hb w' g' vis' hw
-    · intro hd w' g' vis' hw; simp [updW] at hw; split at hw
-      · cases hw
-      · exact hde hd w' g' vis' hw
-  | take f live open_ =>
-    refine ⟨hmb, fun _ => by rw [live]; simp, by simp, ?_, hac, by simp, ?_, hfr, hon⟩
-    · intro hd; cases hp : s.promoted with
-      | false => exact ⟨rfl, Or.inl rfl⟩
-      | true => simp [hp] at hd
-    · intro hd w g vis hw
-      cases hp : s.promoted with
-      | false => have := (hac w g vis hw).2.2; rw [hp] at this; cases this
-      | true => simp [hp] at hd
-  | membarrier en cl prom =>
-    refine ⟨hmb, hcl, fun _ => cl, fun _ => ⟨cl, Or.inr rfl⟩, ?_, ?_, ?_, hfr, hon⟩
-    · intro w g vis hw; dsimp at hw
-      cases hsw : s.workers w with
-      | idle => rw [hsw] at hw; cases hw
-      | buffered _ => rw [hsw] at hw; cases hw
-      | visible _ => rw [hsw] at hw; cases hw
-      | rejected => rw [hsw] at hw; cases hw
-      | active g0 v0 =>
-        rw [hsw] at hw; simp [flushWorker] at hw
-        exact hw.1 ▸ hac w g0 v0 hsw
-    · intro _ w g vis hw; dsimp at hw
-      cases hsw : s.workers w with
-      | idle => rw [hsw] at hw; cases hw
-      | buffered _ => rw [hsw] at hw; cases hw
-      | visible _ => rw [hsw] at hw; cases hw
-      | rejected => rw [hsw] at hw; cases hw
-      | active g0 v0 =>
-        rw [hsw] at hw; simp [flushWorker] at hw; exact hw.2.symm.symm
-    · intro hd w g vis hw; dsimp at hw
-      cases hsw : s.workers w with
-      | idle => rw [hsw] at hw; cases hw
-      | buffered _ => rw [hsw] at hw; cases hw
-      | visible _ => rw [hsw] at hw; cases hw
-      | rejected => rw [hsw] at hw; cases hw
-      | active g0 v0 => exact hde hd w g0 v0 hsw
-  | drain cl bar noneVis =>
-    have hb : s.barrierDone = true := by
-      cases bar with
-      | inl h => rw [hmb] at h; cases h
-      | inr h => exact h
-    refine ⟨hmb, hcl, hbc, fun _ => ⟨cl, Or.inr hb⟩, hac, hbv, ?_, hfr, hon⟩
-    intro _ w g vis hw
-    have hg : g = s.gen := (hac w g vis hw).1
-    have hv : vis = true := hbv hb w g vis hw
-    subst hv
-    have hvis : isVisiblePin (s.workers w) s.gen := by rw [hw]; exact hg
-    exact noneVis w hvis
-  | finalClose f live cl dr =>
-    refine ⟨hmb, by simp, by simp, by simp, ?_, by simp, by simp, by simp, ?_⟩
-    · intro w g vis hw; exact False.elim (hde dr w g vis hw)
-    · exact List.nodup_cons.mpr ⟨hfr f live, hon⟩
+private theorem open_clean {s : State} (hi : Inv s) (op : s.closing = false) :
+    s.barrierDone = false /\ s.drained = false :=
+  And.intro (Bool.eq_false_iff.mpr fun h => by simp [hi.barClosing h] at op)
+    (Bool.eq_false_iff.mpr fun h => by simp [(hi.drainReady h).1] at op)
+
+-- Shared proof for every single-worker update: only a new active pin needs checking.
+private theorem inv_updW {s : State} (hi : Inv s) (w : Nat) (v : WState)
+    (hv : forall g vis, v = .active g vis -> (g = s.gen /\ Not (s.fd = none) /\ s.promoted = true) /\
+      (s.barrierDone = true -> vis = true) /\ s.drained = false) :
+    Inv { s with workers := updW s.workers w v } := by
+  refine { hi with
+    activeCur := fun x g vis h => ?_, barVisible := fun hb x g vis h => ?_
+    drainEmpty := fun hd x g vis h => ?_ } <;> simp only [updW] at h <;> split at h
+  . exact (hv g vis h).1
+  . exact hi.activeCur x g vis h
+  . exact (hv g vis h).2.1 hb
+  . exact hi.barVisible hb x g vis h
+  . simp [(hv g vis h).2.2] at hd
+  . exact hi.drainEmpty hd x g vis h
+
+private theorem flush_active {ws : WState} {g : Nat} {vis : Bool} (h : flushWorker ws = .active g vis) :
+    vis = true /\ exists v, ws = .active g v := by
+  cases ws <;> simp [flushWorker] at h
+  exact And.intro h.2 (Exists.intro _ (by rw [h.1]))
 
 /-- Every reachable state of the membarrier hazard-pin protocol satisfies current-gen
     pinning, promotion monotonicity, post-barrier visibility, post-drain emptiness,
@@ -1396,7 +1091,50 @@ theorem handlePin_reachable_inv {s : State} (hs : Reachable true s) : Inv s := b
   | init =>
     refine ⟨rfl, by simp, by simp, by simp, ?_, by simp, by simp, by simp, .nil⟩
     intro w g vis hw; cases hw
-  | next _ st ih => exact step_inv ih st
+  | @next s t _ st hi =>
+    cases st with
+    | publish f free _ freshTok =>
+      exact { hi with
+        closingLive := by simp, barClosing := by simp, drainReady := by simp, barVisible := by simp
+        activeCur := fun w g vis hw => absurd free (hi.activeCur w g vis hw).2.1
+        drainEmpty := by simp, fresh := by simpa using freshTok }
+    | promote f _ open_ =>
+      have h := open_clean hi open_
+      exact { hi with
+        drainReady := by simp [h.2], barVisible := by simp [h.1], drainEmpty := by simp [h.2]
+        activeCur := fun w g vis hw =>
+          And.intro (hi.activeCur w g vis hw).1 (And.intro (hi.activeCur w g vis hw).2.1 rfl) }
+    | pinStore | flushBuf | validateStale | rejectClear | unpin => exact inv_updW hi _ _ fun _ _ h => nomatch h
+    | flushActive w g isAct =>
+      exact inv_updW hi _ _ fun _ _ h => by
+        cases h; exact And.intro (hi.activeCur w g false isAct)
+          (And.intro (fun _ => rfl) (Bool.eq_false_iff.mpr fun hd => hi.drainEmpty hd w g false isAct))
+    | validateOpenBuf w want f _ live open_ prom same | validateOpenVis w want f _ live open_ prom same =>
+      have h := open_clean hi open_
+      exact inv_updW hi _ _ fun _ _ e => by
+        cases e
+        exact And.intro (And.intro same.symm (And.intro (by simp [live]) prom)) (And.intro (by simp [h.1]) h.2)
+    | take f live open_ =>
+      exact { hi with
+        closingLive := fun _ => by simp [live], barClosing := by simp, barVisible := by simp
+        drainReady := fun hd => And.intro rfl (Or.inl (by simpa using hd))
+        drainEmpty := fun hd w g vis hw => by simp [(hi.activeCur w g vis hw).2.2] at hd }
+    | membarrier _ cl _ =>
+      exact { hi with
+        barClosing := fun _ => cl, drainReady := fun _ => And.intro cl (Or.inr rfl)
+        activeCur := fun w g vis hw => (flush_active hw).2.elim fun v hv => hi.activeCur w g v hv
+        barVisible := fun _ w g vis hw => (flush_active hw).1
+        drainEmpty := fun hd w g vis hw => (flush_active hw).2.elim fun v hv => hi.drainEmpty hd w g v hv }
+    | drain cl bar noneVis =>
+      have hb : s.barrierDone = true := bar.resolve_left (by simp [hi.mbFixed])
+      refine { hi with drainReady := fun _ => And.intro cl (Or.inr hb), drainEmpty := fun _ w g vis hw => ?_ }
+      cases hi.barVisible hb w g vis hw
+      exact noneVis w (by rw [hw]; exact (hi.activeCur w g true hw).1)
+    | finalClose f live _ dr =>
+      exact { hi with
+        closingLive := by simp, barClosing := by simp, drainReady := by simp, barVisible := by simp
+        activeCur := fun w g vis hw => absurd hw (hi.drainEmpty dr w g vis)
+        drainEmpty := by simp, fresh := by simp, once := List.nodup_cons.mpr (And.intro (hi.fresh f live) hi.once) }
 
 /-- Every active hazard pin always names the slot's current generation, a promoted handle,
     and a live, unclosed fd. -/
@@ -1404,10 +1142,9 @@ theorem handlePin_active_is_current {s : State} (hs : Reachable true s) {w g : N
     (hact : s.workers w = .active g vis) :
     g = s.gen ∧ s.promoted = true ∧ ∃ f, s.fd = some f ∧ f.token ∉ s.closedFds := by
   have hi := handlePin_reachable_inv hs
-  have ⟨hg, hne, hpr⟩ := hi.activeCur w g vis hact
-  cases hfd : s.fd with
-  | none => exact False.elim (hne hfd)
-  | some f => exact ⟨hg, hpr, f, rfl, hi.fresh f hfd⟩
+  have h := hi.activeCur w g vis hact
+  exact And.intro h.1 (And.intro h.2.2
+    ((Option.ne_none_iff_exists'.mp h.2.1).elim fun f hf => Exists.intro f (And.intro hf (hi.fresh f hf))))
 
 /-- Final close fires only when zero workers hold an active hazard pin on the slot. -/
 theorem handlePin_close_only_unpinned {s t : State} (hs : Reachable true s) (st : Step s t)
@@ -1416,21 +1153,9 @@ theorem handlePin_close_only_unpinned {s t : State} (hs : Reachable true s) (st 
   have hi := handlePin_reachable_inv hs
   cases st with
   | finalClose f live cl dr =>
-    refine ⟨?_, ?_, rfl⟩
-    · intro w ha
-      cases hw : s.workers w with
-      | active g vis => exact hi.drainEmpty dr w g vis hw
-      | idle => rw [hw] at ha; exact ha
-      | buffered _ => rw [hw] at ha; exact ha
-      | visible _ => rw [hw] at ha; exact ha
-      | rejected => rw [hw] at ha; exact ha
-    · intro w ha
-      cases hw : s.workers w with
-      | active g vis => exact hi.drainEmpty dr w g vis hw
-      | idle => rw [hw] at ha; exact ha
-      | buffered _ => rw [hw] at ha; exact ha
-      | visible _ => rw [hw] at ha; exact ha
-      | rejected => rw [hw] at ha; exact ha
+    have h : forall w, Not (isActivePin (s.workers w)) := fun w ha => by
+      cases hw : s.workers w <;> rw [hw] at ha <;> first | exact ha | exact hi.drainEmpty dr w _ _ hw
+    exact And.intro h (And.intro h rfl)
   | _ => exact False.elim (closes rfl)
 
 /-- Unpromoted fast-close safety: when `promoted = false` (short-lived connections, listeners, UDP),
@@ -1457,11 +1182,8 @@ theorem handlePin_protocol_cycle_reachable :
   have r5 := Reachable.next r4 (.take _ f1 rfl rfl)
   have r6 := Reachable.next r5 (.membarrier _ rfl rfl rfl)
   have r7 := Reachable.next r6 (.unpin _ 0 (Handle.nextGen 0) true (by simp [flushWorker, updW]))
-  have r8 := Reachable.next r7 (.drain _ rfl (Or.inr rfl) (by
-    intro w
-    by_cases hw : w = 0
-    · subst hw; simp [updW, isVisiblePin]
-    · simp [updW, hw, flushWorker, isVisiblePin]))
+  have r8 := Reachable.next r7 (.drain _ rfl (Or.inr rfl) fun w => by
+    by_cases hw : w = 0 <;> simp [updW, hw, flushWorker, isVisiblePin])
   have r9 := Reachable.next r8 (.finalClose _ f1 rfl rfl rfl)
   exact ⟨_, r9, by simp [f1], rfl⟩
 
@@ -1476,11 +1198,8 @@ theorem handlePin_no_membarrier_use_after_close :
   have r3 := Reachable.next r2 (.pinStore _ 0 (Handle.nextGen 0) rfl)
   have r4 := Reachable.next r3 (.validateOpenBuf _ 0 (Handle.nextGen 0) f1 (by simp [updW]) rfl rfl rfl rfl)
   have r5 := Reachable.next r4 (.take _ f1 rfl rfl)
-  have r6 := Reachable.next r5 (.drain _ rfl (Or.inl rfl) (by
-    intro w
-    by_cases hw : w = 0
-    · subst hw; simp [updW, isVisiblePin]
-    · simp [updW, hw, isVisiblePin]))
+  have r6 := Reachable.next r5 (.drain _ rfl (Or.inl rfl) fun w => by
+    by_cases hw : w = 0 <;> simp [updW, hw, isVisiblePin])
   have r7 := Reachable.next r6 (.finalClose _ f1 rfl rfl rfl)
   exact ⟨_, r7, by simp [updW, isActivePin], rfl, by simp [f1]⟩
 

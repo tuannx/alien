@@ -2,7 +2,7 @@
 /-
   OsNetH3Safety: universal Lean 4 safety theorems H3_1..H3_6 for the zero-import
   AlienNet v3 scalar HTTP/3 & QPACK decision kernel
-  (lib/os_net_h3_access.aln -> bench/verify/os/OsNetH3Extracted.lean).
+  (lib/os/net_h3_access.aln -> bench/verify/os/OsNetH3Extracted.lean).
   Specification: docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Sections 1.1, 5.2, 7.1.
   Init-only Lean 4, zero sorry, zero axiom, zero native_decide, 100% #print axioms audited.
 -/

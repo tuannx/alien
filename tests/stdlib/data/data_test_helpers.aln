@@ -1,0 +1,134 @@
+;;; Shared builders, deterministic generators and assertions for the data suites.
+(module data_test_helpers
+  (import result :as r)
+  (export rep rep-str rep-byte double-str lcg31 lcg48 ann-rng-step
+          err-contains? unhex hex-bytes be32-str sqlite-varint wal-checksum
+          numbered sql-aggregate-cols h3-schema-sqls sqlite-schema-db)
+
+  ;; Copies s n times, with sep between copies.
+  (def rep ((s str) (n i64) (sep str)) -> str
+    (string-join (rep-list s n nil) sep))
+
+  ;; Collects identical strings before a single join.
+  (def- rep-list ((s str) (n i64) (acc (list str))) -> (list str)
+    (if (fx<= n 0) acc (rep-list s (fx- n 1) (cons s acc))))
+
+  ;; Appends n copies to the caller's affine buffer, then freezes it.
+  (def rep-str ((s str) (n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (rep-str s (fx- n 1) (strbuf-push-str! sb s))))
+
+  ;; Appends n copies of one byte to the caller's affine buffer, then freezes it.
+  (def rep-byte ((b i64) (n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (rep-byte b (fx- n 1) (strbuf-push-byte! sb b))))
+
+  ;; Doubles a string k times for fixtures whose lengths are powers of two.
+  (def double-str ((s str) (k i64)) -> str
+    (if (fx<= k 0) s (double-str (cat s s) (fx- k 1))))
+
+  ;; Advances the 31-bit LCG used by the Datalog oracle and mutation suites.
+  (def lcg31 ((s i64)) -> i64
+    (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+  ;; Advances the 48-bit LCG; the low bits of the wrapped product are exact.
+  (def lcg48 ((s i64)) -> i64
+    (fxand (fx+ (fx* s 25214903917) 11) 281474976710655))
+
+  ;; Advances the ANN generator and returns (next-state . sample), both 60-bit.
+  (def ann-rng-step ((s i64)) -> (pair i64 i64)
+    (let* ((s1 (fxand (fx+ s 704602925438635313) 1152921504606846975))
+           (z1 (fxand (fx* (fxxor s1 (fxshr s1 30)) 692096980949156205) 1152921504606846975))
+           (z2 (fxand (fx* (fxxor z1 (fxshr z1 27)) 965449036638838211) 1152921504606846975)))
+      (cons s1 (fxand (fxxor z2 (fxshr z2 31)) 1152921504606846975))))
+
+  ;; Checks the error text without accepting a successful Result.
+  (def (err-contains? a) ((x (r/Result a str)) (needle str)) -> bool
+    (match x ((r/Err msg) (fx>= (string-find msg needle 0) 0)) (_ nil)))
+
+  ;; Decodes one ASCII digit from a lowercase hexadecimal fixture.
+  (def- hex-digit ((b i64)) -> i64
+    (if (fx<= b 57) (fx- b 48) (fx- b 87)))
+
+  ;; Decodes complete pairs in a lowercase hexadecimal fixture.
+  (def unhex ((s str) (i i64) (out !strbuf)) -> str
+    (if (fx>= (fx+ i 1) (len s)) (strbuf-to-str out)
+      (let ((hi (hex-digit (byte s i))) (lo (hex-digit (byte s (fx+ i 1)))))
+        (unhex s (fx+ i 2) (strbuf-push-byte! out (fxor (fxshl hi 4) lo))))))
+
+  ;; Keeps byte-exact text fixtures readable in ASCII-only Alien source.
+  (def hex-bytes ((s str)) -> str
+    (unhex s 0 (strbuf-new (fx+ 1 (fxshr (len s) 1)))))
+
+  ;; Encodes the low 32 bits in big-endian order.
+  (def be32-str ((v i64)) -> str
+    (cat (bytes-byte (fxshr v 24)) (bytes-byte (fxshr v 16)) (bytes-byte (fxshr v 8)) (bytes-byte v)))
+
+  ;; Encodes a nonnegative SQLite varint below 2^56 in its shortest form.
+  (def sqlite-varint ((v i64)) -> str
+    (varint-prefix (fxshr v 7) (list (bytes-byte (fxand v 127)))))
+
+  ;; Prepends 7-bit continuation groups, most significant first.
+  (def- varint-prefix ((v i64) (acc (list str))) -> str
+    (if (fx= v 0) (bytes-concat acc) (varint-prefix (fxshr v 7) (cons (bytes-byte (fxor 128 (fxand v 127))) acc))))
+
+  ;; Continues the two rolling 32-bit WAL checksums with little-endian word pairs.
+  (def wal-checksum ((s str) (p i64) (end i64) (s0 i64) (s1 i64)) -> (values i64 i64)
+    (if (fx>= p end) (values s0 s1)
+      (let* ((a (fxand (fx+ (fx+ s0 (bytes-u32-at s p)) s1) 4294967295))
+             (b (fxand (fx+ (fx+ s1 (bytes-u32-at s (fx+ p 4))) a) 4294967295)))
+        (wal-checksum s (fx+ p 8) end a b))))
+
+  ;; Joins prefix<i>suffix for i in [lo, hi) without growing-prefix copies.
+  (def numbered ((pre str) (post str) (lo i64) (hi i64) (sep str)) -> str
+    (string-join (numbered-list pre post (fx- hi 1) lo nil) sep))
+
+  ;; Builds numbered strings in ascending order by prepending from the high end.
+  (def- numbered-list ((pre str) (post str) (i i64) (lo i64) (acc (list str))) -> (list str)
+    (if (fx< i lo) acc (numbered-list pre post (fx- i 1) lo (cons (cat pre (str i) post) acc))))
+
+  ;; Creates columns with at most 100 distinct count() calls per coalesce().
+  (def sql-aggregate-cols ((i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n) (string-join (reverse acc) ", ")
+      (let* ((next (fx+ i 100)) (end (if (fx< n next) n next)))
+        (sql-aggregate-cols (fx+ i 100) n (cons (cat "coalesce(" (numbered "count(" ")" i end ", ") ", 0)") acc)))))
+
+  ;; The four existing schema limit fixtures, shared by correctness and timing tests.
+  (def h3-schema-sqls () -> (list str)
+    (list (cat "CREATE TABLE w(" (numbered "c" " INT" 0 4000 ", ") ", PRIMARY KEY(" (numbered "c" "" 0 2000 ", ") ")) WITHOUT ROWID")
+          (cat "CREATE TABLE w(a INT DEFAULT " (rep-byte 40 20000 (strbuf-new 16)) "1" (rep-byte 41 20000 (strbuf-new 16)) ")")
+          (cat "CREATE TABLE w(a INT DEFAULT " (rep-byte 57 100000 (strbuf-new 16)) ")")
+          (cat "CREATE TABLE w(" (numbered "c" "" 0 40000 ", ") ")")))
+
+  ;; Encodes the sqlite_schema record ("table", "w", "w", 2, sql).
+  (def- schema-record ((sql str)) -> str
+    (let ((hdr (cat (bytes-byte 23) (bytes-byte 15) (bytes-byte 15) (bytes-byte 1) (sqlite-varint (fx+ 13 (fx* 2 (len sql)))))))
+      (cat (sqlite-varint (fx+ 1 (len hdr))) hdr "table" "w" "w" (bytes-byte 2) sql)))
+
+  ;; Pads a long schema row so its local share is the minimum 8199 bytes.
+  (def- pad-schema ((sql str)) -> str
+    (let* ((plen (len (schema-record sql))) (r (fxmod (fx- plen 8199) 65532)))
+      (if (fx<= plen 65000) sql (cat sql (rep-byte 32 (fxmod (fx- 65532 r) 65532) (strbuf-new 16))))))
+
+  ;; Writes overflow pages in order from pg, with 65532 payload bytes per page.
+  (def- schema-overflow ((rec str) (off i64) (pg i64) (n i64) (acc (list str))) -> str
+    (if (fx<= n 0) (bytes-concat (reverse acc))
+      (let* ((end (if (fx< (fx+ off 65532) (len rec)) (fx+ off 65532) (len rec))) (chunk (sub rec off end)))
+        (schema-overflow rec end (fx+ pg 1) (fx- n 1)
+                         (cons (cat (be32-str (if (fx= n 1) 0 (fx+ pg 1))) chunk
+                                    (rep-byte 0 (fx- 65532 (len chunk)) (strbuf-new 16))) acc)))))
+
+  ;; Copies the checked-in fixture header, updating page size, count and change counters.
+  (def- schema-header ((fx str) (pages i64)) -> str
+    (cat (sub fx 0 16) (bytes-byte 0) (bytes-byte 1) (sub fx 18 24) (be32-str 1) (be32-str pages)
+         (sub fx 32 92) (be32-str 1) (sub fx 96 100)))
+
+  ;; Builds the existing 64 KiB-page schema fixture: table w at page 2, overflow from page 3.
+  (def sqlite-schema-db ((fx str) (sql str)) -> str
+    (let* ((rec (schema-record (pad-schema sql))) (plen (len rec)) (lsz (if (fx<= plen 65000) plen 8199))
+           (novfl (if (fx= lsz plen) 0 (fx/ (fx+ (fx- plen lsz) 65531) 65532)))
+           (cell (cat (sqlite-varint plen) (sqlite-varint 1) (sub rec 0 lsz) (if (fx= novfl 0) "" (be32-str 3))))
+           (cstart (fx- 65536 (len cell))))
+      (cat (schema-header fx (fx+ 2 novfl)) (bytes-byte 13) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 1)
+           (bytes-byte (fxshr cstart 8)) (bytes-byte (fxand cstart 255)) (bytes-byte 0)
+           (bytes-byte (fxshr cstart 8)) (bytes-byte (fxand cstart 255))
+           (rep-byte 0 (fx- cstart 110) (strbuf-new 16)) cell
+           (bytes-byte 13) (rep-byte 0 65535 (strbuf-new 16)) (schema-overflow rec lsz 3 novfl nil)))))

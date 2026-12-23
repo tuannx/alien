@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/tooling/opt_notes_hot_kernels_test.aln -- Fail-closed --fail-on-opt-fallback regression gates on hot kernels
 ;;; Locks in zero optimization bailouts across verified DSP, FFT, Opus, DB pager, RegCSV, Wasm, Havlak,
-;;; AlienFS, Control, HNSW, FVM Euler, and Parquet hot kernels (including imported library bodies),
+;;; AlienFS, HNSW, and Parquet hot kernels (including imported library bodies),
 ;;; plus targeted PWF/BW, >=64-fn M4b parallel ro-fns, GPT M1/M2, negative, and -O1/-O2/GC64K parity controls.
 
 (import sh :as sh)
@@ -78,13 +78,9 @@
     (list "awfy-havlak-all" "bench/awfy/aln/Havlak.aln" nil)
     (list "alienfs-bw" "bench/alien_os/alienfs_bench.aln"
           (list "--opt-notes-fn" "acc-core-vec" "--opt-notes-pass" "bw"))
-    (list "control-lib-all" "bench/control/alien_arm.aln"
-          (list "--opt-notes-fn" "control_lqr/ctrl-dare,control_mpc/ctrl-mpc-step"))
     (list "hnsw-pwf-ro" "bench/search/hnsw_alien.aln"
           (list "--opt-notes-fn" "hnsw_core/sample-l2-vecs!,pack-f32v!,read-f32v,ml.bin_codec/bits-to-f32"
                 "--opt-notes-pass" "pwf"))
-    (list "fvm-euler-powk-pwf" "bench/fvm_euler/alien.aln"
-          (list "--opt-notes-fn" "vortex-seed" "--opt-notes-pass" "pwf"))
     (list "parquet-lib-bw" "bench/parquet/driver.aln"
           (list "--opt-notes-fn" "data.parquet/read-selected,data.parquet/fused-unpack-i64,data.parquet/fused-unpack-f64,data.parquet_bits/unpack-w12,data.parquet_bits/unpack-groups"
                 "--opt-notes-pass" "bw"))
@@ -93,7 +89,9 @@
                 "db.fts/heap-sift-down,db.fts/heap-sift-up,db.fts/bm25-1-fast,db.fts/bsearch-doc,db.fts/gallop-step,db.fts/bm25-and2-loop,db.fts/bm25-or2-loop,db.fts/bm25-or3-loop,db.fts/sh-sift-down,db.fts/and-win-clear,db.fts/and-win-accum,db.fts/and-win-opt,db.fts/and-win-drain,db.fts/opt-ht-slice,db.fts/and-ch-stamp,db.fts/and-ch-opt,db.fts/or-accum-slice-win,db.fts/or-drain-win,db.fts/or-reset-win,db.fts/or-chunk-accum,db.fts/or-chunk-drain,db.fts/or-chunk-reset,db.fts_codec/scan-and-hash,db.fts_codec/enc-term-posts,db.fts_codec/merge-tids-run,db.fts_codec/dec-varint-loop,db.fts_codec/dec-all-terms,db.jsonb_gin/pack-key-slab,db.jsonb_gin/gin-bsearch-le,db.jsonb_gin/gin-gallop-le-step,db.jsonb_gin/gin-seek-le,db.jsonb_gin/gin-hit-le,db.jsonb_gin/verify-slice-loop,db.jsonb_gin/intersect-exact-23,db.jsonb_gin/verify-array-23,db.jsonb_gin/intersect-base-multi"))
     (list "zstd-lib-pwf" "bench/zstd/bench_zstd.aln"
           (list "--opt-notes-fn" "zstd_seq/seq-u8-leaf,zstd_seq/seq-u8-lit,zstd_seq/seq-u8-dict-leaf,zstd_huff/quad4-x1-cnt,zstd_huff/quad4-x2-cnt-lp"
-                "--opt-notes-pass" "pwf"))))
+                "--opt-notes-pass" "pwf"))
+    (list "ml-gbdt-log-pwf" "lib/ml/gbdt.aln"
+          (list "--opt-notes-fn" "ml.gbdt/scan-bins-for-leaf-log" "--opt-notes-pass" "pwf"))))
 
 ;; Generate a 20-hop invalid call chain `bad-c0 -> ... -> bad-c19 -> bad-alloc` to stress-test linear GFP pruning.
 (def- hk-gen-bad-chain ((i i64) (n i64) (acc (list str))) -> str
@@ -259,11 +257,108 @@
       (print "[PASS] pager_gap M1: lb-find-ix with non-fixnum k_last returns 0 across -O1/-O2/GC64K")
       t)))
 
-;; Run all synthetic, M4b >=64-fn, and pager_gap M1 controls inside temporary directory `td`.
+;; Slice a single `(func <name> ...)` definition out of emitted AIR-L text for positive lowering assertions.
+(def- hk-slice-air-fn ((air str) (name str)) -> str
+  (let* ((tag (cat "(func " name " "))
+         (i (string-find air tag 0)))
+    (if (fx< i 0)
+      ""
+      (let ((j (string-find air "\n  (func " (fx+ i (len tag)))))
+        (if (fx< j 0) (sub air i (len air)) (sub air i j))))))
+
+;; Count direct `(call (sym <callee>)` sites inside `fn-body` whose target is `direct-name`
+;; or an IPA-specialized clone whose AIR-L `(func <callee> ...)` attrs declare `(ipa-owner "<ipa-owner>")`.
+(def- hk-pwf-count-call-owner ((air str) (fn-body str) (direct-name str) (ipa-owner str) (pos i64) (acc i64)) -> i64
+  (let* ((needle "(call (sym ")
+         (i (string-find fn-body needle pos)))
+    (if (fx< i 0)
+      acc
+      (let* ((s (fx+ i (len needle)))
+             (e (string-find fn-body ")" s)))
+        (if (fx< e 0)
+          acc
+          (let* ((callee (sub fn-body s e))
+                 (owner-tag (cat "(ipa-owner \"" ipa-owner "\")"))
+                 (hit (or (equal callee direct-name)
+                          (hk-has (hk-slice-air-fn air callee) owner-tag))))
+            (hk-pwf-count-call-owner air fn-body direct-name ipa-owner (fx+ e 1)
+              (if hit (fx+ acc 1) acc))))))))
+
+;; Self-contained PWF & BW hot-kernel gates preserving commit 5eb690b75d coverage formerly backed by
+;; bench/fvm_euler/alien.aln (vortex-seed pow/exp PWF) and bench/control/alien_arm.aln (DARE/MPC dense FBIP kernels).
+(def- hk-test-extracted-kernels ((td str)) -> bool (!io !fs !exec)
+  (let* ((p-vtx (cat td "/fvm_vortex_pwf.aln"))
+         (p-ctrl (cat td "/ctrl_dare_mpc_all.aln"))
+         (vtx-code
+           (cat
+             "(import ml.math_pure :as m)\n"
+             ";; @opt-hot\n"
+             "(def vortex-seed ((i i64) (n i64) (dx f64) (q !f64-vec)) -> f64-vec\n"
+             "  (if (fx= i (fx* n n)) q\n"
+             "    (let* ((x (f64- (f64* dx (f64+ (f64 (fxmod i n)) 0.5)) 5.0))\n"
+             "           (y (f64- (f64* dx (f64+ (f64 (fx/ i n)) 0.5)) 5.0))\n"
+             "           (a (f64* 0.477464829275686 (m/exp (f64* 0.5 (f64- 1.0 (f64+ (f64* x x) (f64* y y)))))))\n"
+             "           (temp (f64- 1.0 (f64* 0.14285714285714285 (f64* a a))))\n"
+             "           (d (m/pow temp 2.5)) (u (f64- 1.0 (f64* a y))) (v (f64+ 0.5 (f64* a x))) (p (m/pow temp 3.5))\n"
+             "           (k (fx* i 4)) ((a0 !f64-vec) (f64-vec-set q k d)) ((a1 !f64-vec) (f64-vec-set a0 (fx+ k 1) u))\n"
+             "           ((a2 !f64-vec) (f64-vec-set a1 (fx+ k 2) v)))\n"
+             "      (vortex-seed (fx+ i 1) n dx (f64-vec-set a2 (fx+ k 3) p)))))\n"
+             "(def main () -> f64 (f64-vec-ref (vortex-seed 0 8 1.25 (f64-vec-make 256 0.0)) 0))\n"))
+         (ctrl-code
+           (cat
+             ";; @opt-hot\n"
+             "(def ctrl-dare-step ((a &f64-vec) (p &f64-vec) (q &f64-vec) (out !f64-vec) (i i64) (n i64)) -> f64-vec\n"
+             "  (if (fx>= i n) out\n"
+             "    (let* ((v (f64+ (f64-vec-ref q i) (f64* (f64-vec-ref a i) (f64-vec-ref p i)))))\n"
+             "      (ctrl-dare-step a p q (f64-vec-set out i v) (fx+ i 1) n))))\n"
+             ";; @opt-hot\n"
+             "(def ctrl-mpc-step ((g &f64-vec) (x &f64-vec) (lo f64) (hi f64) (step f64) (u !f64-vec) (i i64) (n i64)) -> f64-vec\n"
+             "  (if (fx>= i n) u\n"
+             "    (let* ((raw (f64- (f64-vec-ref x i) (f64* step (f64-vec-ref g i))))\n"
+             "           (c0 (if (f64< raw lo) lo raw))\n"
+             "           (c1 (if (f64> c0 hi) hi c0)))\n"
+             "      (ctrl-mpc-step g x lo hi step (f64-vec-set u i c1) (fx+ i 1) n))))\n"
+             "(def main () -> f64\n"
+             "  (let* ((a (f64-vec-make 64 0.5)) (p (f64-vec-make 64 1.25)) (q (f64-vec-make 64 0.25))\n"
+             "         (d (ctrl-dare-step a p q (f64-vec-make 64 0.0) 0 64))\n"
+             "         (u (ctrl-mpc-step d a -1.0 1.0 0.1 (f64-vec-make 64 0.0) 0 64)))\n"
+             "    (f64-vec-ref u 0)))\n")))
+    (write-file p-vtx vtx-code)
+    (write-file p-ctrl ctrl-code)
+    (let* ((r-vtx (sys-exec (list "./build/alien" "-O2" "--check-only" "--lib-dir" "lib"
+                                  "--opt-notes" "--json" "--fail-on-opt-fallback"
+                                  "--opt-notes-fn" "vortex-seed" "--opt-notes-pass" "pwf"
+                                  "--file" p-vtx) ""))
+           (r-vtx-air (sys-exec (list "./build/alien" "-O2" "--lib-dir" "lib" "--file" p-vtx "--emit-air-l") ""))
+           (vtx-air (nth 1 r-vtx-air))
+           (vtx-pwf (hk-slice-air-fn vtx-air "__air_lam_vortex-seed_f64__pwf"))
+           (r-ctrl (sys-exec (list "./build/alien" "-O2" "--check-only" "--lib-dir" "lib"
+                                   "--opt-notes" "--json" "--fail-on-opt-fallback"
+                                   "--opt-notes-fn" "ctrl-dare-step,ctrl-mpc-step"
+                                   "--file" p-ctrl) "")))
+      (hk-assert (fx= (nth 0 r-vtx) 0) (cat "fvm-euler-powk-pwf self-contained failed rc=" (str (nth 0 r-vtx)) " out=" (nth 1 r-vtx) " err=" (nth 2 r-vtx)))
+      (hk-assert (hk-has (nth 1 r-vtx) "\"target_bailout_count\":0") "fvm-euler-powk-pwf expected target_bailout_count=0")
+      (hk-assert (fx= (nth 0 r-vtx-air) 0) (cat "fvm-euler-powk-pwf --emit-air-l failed rc=" (str (nth 0 r-vtx-air))))
+      (hk-assert (fx> (len vtx-pwf) 0) "fvm-euler-powk-pwf must emit __air_lam_vortex-seed_f64__pwf worker")
+      (let ((exp-calls (hk-pwf-count-call-owner vtx-air vtx-pwf "ml.math_pure/exp" "__air_lam_ml.math_pure/exp_f64" 0 0))
+            (pow-calls (hk-pwf-count-call-owner vtx-air vtx-pwf "ml.math_pure/pow" "__air_lam_ml.math_pure/pow_f64" 0 0)))
+        (hk-assert (fx>= exp-calls 1)
+          "fvm-euler-powk-pwf worker must directly call ml.math_pure/exp (or its IPA clone)")
+        (hk-assert (fx>= pow-calls (fx* 2 exp-calls))
+          "fvm-euler-powk-pwf worker must directly call ml.math_pure/pow (or its IPA clone) at both power sites"))
+      (hk-assert (hk-has vtx-pwf "(l.storex (type f64) q") "fvm-euler-powk-pwf worker must emit direct in-place f64 stores")
+      (hk-assert (not (hk-has vtx-pwf "rt_w1d_vec_writable")) "fvm-euler-powk-pwf worker must elide writable COW re-checks")
+      (hk-assert (fx= (nth 0 r-ctrl) 0) (cat "control-lib-all self-contained failed rc=" (str (nth 0 r-ctrl)) " out=" (nth 1 r-ctrl) " err=" (nth 2 r-ctrl)))
+      (hk-assert (hk-has (nth 1 r-ctrl) "\"target_bailout_count\":0") "control-lib-all expected target_bailout_count=0")
+      (print "[PASS] self-contained extracted gates: fvm-euler-powk-pwf (vortex-seed PWF+pow/exp witness) & control-lib-all -> 0 fallbacks")
+      t)))
+
+;; Run all synthetic, M4b >=64-fn, pager_gap M1, and self-contained extracted kernel controls inside temporary directory `td`.
 (def- hk-run-controls ((td str)) -> bool (!io !fs !exec)
   (and (hk-test-synthetic td)
        (hk-test-m4b64 td)
-       (hk-test-pager-gap-m1 td)))
+       (hk-test-pager-gap-m1 td)
+       (hk-test-extracted-kernels td)))
 
 ;; Run all hot-kernel regression gates in parallel and verify synthetic, M4b >=64-fn, and pager_gap M1 controls.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)

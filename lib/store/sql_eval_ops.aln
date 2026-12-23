@@ -1,0 +1,571 @@
+;;; lib/store/sql_eval_ops.aln -- Generic executor row sorting, top-K selection, dedup, set and compound helpers for sql
+;;; Macro-free internal helpers. Comparison, key normalization and row production use caller-supplied operations.
+
+(module store.sql_eval_ops
+  (export take-n drop-list vcat-vec vtake-vec true-const-cond-p eval-hoist-maybe eval-hoist-specs
+          eval-sort-rows eval-sort-rows-limit eval-dedupe eval-sort-keys group-lists eval-compound make-scan-pred make-scan-pred-ex
+          copy-row-vec distinct-vals count-nonnull core-dist-p core-one-row-p)
+  (import store.sql_bind)
+  (import store.sql_util)
+
+  ;; Elements of v[0..i] prepended to acc.
+  (def- (vlist-pre v) ((a (vec v)) (i i64) (acc (list v))) -> (list v)
+    (if (fx< i 0) acc (vlist-pre a (fx- i 1) (cons (at a i) acc))))
+
+  ;; Copies elements of src[0..n) into dst[off..off+n) (dst at param 0 -> __pwf).
+  (def- (vcopy-into v) ((dst (!vec v)) (src (vec v)) (i i64) (n i64) (off i64)) -> (!vec v)
+    (if (fx>= i n) dst (vcopy-into (vec-set dst (fx+ off i) (at src i)) src (fx+ i 1) n off)))
+
+  ;; Concatenation of two vectors, avoiding list allocation for all widths (direct inline for common join shapes + zero-list copy).
+  (def (vcat-vec v) ((a (vec v)) (b (vec v))) -> (vec v)
+    (let ((la (vec-len a)) (lb (vec-len b)))
+      (cond
+        ((fx= la 0) b)
+        ((fx= lb 0) a)
+        ((and (fx= la 6) (fx= lb 4))
+         (vec (at a 0) (at a 1) (at a 2) (at a 3) (at a 4) (at a 5) (at b 0) (at b 1) (at b 2) (at b 3)))
+        ((and (fx= la 10) (fx= lb 4))
+         (vec (at a 0) (at a 1) (at a 2) (at a 3) (at a 4) (at a 5) (at a 6) (at a 7) (at a 8) (at a 9)
+              (at b 0) (at b 1) (at b 2) (at b 3)))
+        ((and (fx= la 4) (fx= lb 6))
+         (vec (at a 0) (at a 1) (at a 2) (at a 3) (at b 0) (at b 1) (at b 2) (at b 3) (at b 4) (at b 5)))
+        (t (vcopy-into (vcopy-into (vec-make (fx+ la lb) (at a 0)) a 1 la 0) b 0 lb la)))))
+
+  ;; Copies src row into a fresh affine !vec for O(C + K) in-place UPDATE column assignments.
+  (def (copy-row-vec v) ((src (vec v)) (i i64) (n i64) (dst (!vec v))) -> (!vec v)
+    (if (fx>= i n) dst (copy-row-vec src (fx+ i 1) n (vec-set dst i (at src i)))))
+
+  ;; Non-NULL values with duplicates removed (first occurrences, in order).
+  (def (distinct-vals v) ((vs (list v)) (null-p (fn (v) bool)) (vkey (fn (v) v)) (seen (map v bool)) (acc (list v))) -> (list v)
+    (cond
+      ((null vs) (reverse acc))
+      ((funcall null-p (car vs)) (distinct-vals (cdr vs) null-p vkey seen acc))
+      ((has seen (funcall vkey (car vs))) (distinct-vals (cdr vs) null-p vkey seen acc))
+      (t (distinct-vals (cdr vs) null-p vkey (put seen (funcall vkey (car vs)) t) (cons (car vs) acc)))))
+
+  ;; Number of non-NULL values.
+  (def (count-nonnull v) ((vs (list v)) (null-p (fn (v) bool)) (n i64)) -> i64
+    (cond
+      ((null vs) n)
+      ((funcall null-p (car vs)) (count-nonnull (cdr vs) null-p n))
+      (t (count-nonnull (cdr vs) null-p (fx+ n 1)))))
+
+  ;; First n values of a vector (zero-copy when n >= len).
+  (def (vtake-vec v) ((a (vec v)) (n i64)) -> (vec v)
+    (cond
+      ((fx>= n (len a)) a)
+      ((fx<= n 0) (vec))
+      (t (apply vec (vlist-pre a (fx- n 1) nil)))))
+
+  ;; Evaluates numeric comparison op (7==, 8!=, 9<, 10<=, 11>, 12>=) on two f64s (matching cmp-true).
+  (def- cmp-f64-op ((op i64) (a f64) (b f64)) -> bool
+    (cond
+      ((fx= op 7) (f64= a b))
+      ((fx= op 8) (not (f64= a b)))
+      ((fx= op 9) (f64< a b))
+      ((fx= op 10) (not (f64> a b)))
+      ((fx= op 11) (f64> a b))
+      (t (not (f64< a b)))))
+
+  ;; Evaluates numeric comparison op (7==, 8!=, 9<, 10<=, 11>, 12>=) on two fixnum i64s.
+  (def- cmp-fx-op ((op i64) (a i64) (b i64)) -> bool
+    (cond
+      ((fx= op 7) (fx= a b))
+      ((fx= op 8) (not (fx= a b)))
+      ((fx= op 9) (fx< a b))
+      ((fx= op 10) (fx<= a b))
+      ((fx= op 11) (fx> a b))
+      (t (fx>= a b))))
+
+  ;; Specializes one conjunct (text =/!=/OR or numeric =/!=/</<=/>/>= against constant) to avoid per-row AST dispatch.
+  (def- (compile-one-pred v) ((e (BExpr v)) (text-of (fn (v) (? str))) (null-p (fn (v) bool))
+                              (num-fast (fn (v) (values i64 i64 f64)))
+                              (cmp-slow (fn (i64 v v i64) bool)) (ev-one (fn ((BExpr v) (vec v)) bool))) -> (fn ((vec v)) bool)
+    (match e
+      ((BCmp op a b aff)
+       (if (and (fx>= op 7) (fx<= op 12))
+         (match a
+           ((BCol dp c _af)
+            (if (fx= dp 0)
+              (match b
+                ((BConst cv)
+                 (let ((tgt (funcall text-of cv)))
+                   (cond
+                     ((and tgt (or (fx= op 7) (fx= op 8)))
+                      (lambda ((r (vec v))) -> bool
+                        (let* ((vl (at r c)) (s (funcall text-of vl)))
+                          (cond
+                            (s (let ((eqs (or (eq s tgt) (equal s tgt)))) (if (fx= op 7) eqs (not eqs))))
+                            ((funcall null-p vl) nil)
+                            (t (funcall cmp-slow op vl cv aff))))))
+                     ((not (fx= aff 2))
+                      (bind (ck ci cr) (funcall num-fast cv)
+                        (cond
+                          ((and (fx= ck 1) (fx>= ci -9007199254740991) (fx<= ci 9007199254740991))
+                           (let ((cf (f64 ci)))
+                             (lambda ((r (vec v))) -> bool
+                               (let ((vl (at r c)))
+                                 (bind (vk vi vr) (funcall num-fast vl)
+                                   (cond
+                                     ((fx= vk 1) (cmp-fx-op op vi ci))
+                                     ((fx= vk 2) (cmp-f64-op op vr cf))
+                                     ((fx= vk 0) nil)
+                                     (t (funcall cmp-slow op vl cv aff))))))))
+                          ((fx= ck 2)
+                           (lambda ((r (vec v))) -> bool
+                             (let ((vl (at r c)))
+                               (bind (vk vi vr) (funcall num-fast vl)
+                                 (cond
+                                   ((fx= vk 2) (cmp-f64-op op vr cr))
+                                   ((and (fx= vk 1) (fx>= vi -9007199254740991) (fx<= vi 9007199254740991))
+                                    (cmp-f64-op op (f64 vi) cr))
+                                   ((fx= vk 0) nil)
+                                   (t (funcall cmp-slow op vl cv aff)))))))
+                          (t (lambda ((r (vec v))) -> bool (funcall ev-one e r))))))
+                     (t (lambda ((r (vec v))) -> bool (funcall ev-one e r))))))
+                (_ (lambda ((r (vec v))) -> bool (funcall ev-one e r))))
+              (lambda ((r (vec v))) -> bool (funcall ev-one e r))))
+           (_ (lambda ((r (vec v))) -> bool (funcall ev-one e r))))
+         (lambda ((r (vec v))) -> bool (funcall ev-one e r))))
+      ((BOr l r0)
+       (match l
+         ((BCmp op1 (BCol dp1 c1 _a1) (BConst cv1) af1)
+          (let ((t1 (if (and (fx= op1 7) (fx= dp1 0)) (funcall text-of cv1) nil)))
+            (if t1
+              (match r0
+                ((BCmp op2 (BCol dp2 c2 _a2) (BConst cv2) af2)
+                 (let ((t2 (if (and (fx= op2 7) (fx= dp2 0) (fx= c1 c2)) (funcall text-of cv2) nil)))
+                   (if t2
+                     (lambda ((r (vec v))) -> bool
+                       (let* ((vl (at r c1)) (s (funcall text-of vl)))
+                         (cond
+                           (s (or (eq s t1) (eq s t2) (equal s t1) (equal s t2)))
+                           ((funcall null-p vl) nil)
+                           (t (or (funcall cmp-slow 7 vl cv1 af1) (funcall cmp-slow 7 vl cv2 af2))))))
+                     (lambda ((r (vec v))) -> bool (funcall ev-one e r)))))
+                (_ (lambda ((r (vec v))) -> bool (funcall ev-one e r))))
+              (lambda ((r (vec v))) -> bool (funcall ev-one e r)))))
+         (_ (lambda ((r (vec v))) -> bool (funcall ev-one e r)))))
+      (_ (lambda ((r (vec v))) -> bool (funcall ev-one e r)))))
+
+  ;; Specializes 1..3-conjunct filter lists (text + numeric comparisons) into direct closure predicates (zero AST walk).
+  (def (make-scan-pred-ex v) ((fconds (list (BExpr v))) (text-of (fn (v) (? str))) (null-p (fn (v) bool))
+                              (num-fast (fn (v) (values i64 i64 f64))) (cmp-slow (fn (i64 v v i64) bool))
+                              (ev-one (fn ((BExpr v) (vec v)) bool)) (fallback (fn ((vec v)) bool))) -> (fn ((vec v)) bool)
+    (cond
+      ((null fconds) fallback)
+      ((null (cdr fconds))
+       (compile-one-pred (car fconds) text-of null-p num-fast cmp-slow ev-one))
+      ((null (cdr (cdr fconds)))
+       (let ((p1 (compile-one-pred (car fconds) text-of null-p num-fast cmp-slow ev-one))
+             (p2 (compile-one-pred (car (cdr fconds)) text-of null-p num-fast cmp-slow ev-one)))
+         (lambda ((r (vec v))) -> bool (and (funcall p1 r) (funcall p2 r)))))
+      ((null (cdr (cdr (cdr fconds))))
+       (let ((p1 (compile-one-pred (car fconds) text-of null-p num-fast cmp-slow ev-one))
+             (p2 (compile-one-pred (car (cdr fconds)) text-of null-p num-fast cmp-slow ev-one))
+             (p3 (compile-one-pred (car (cdr (cdr fconds))) text-of null-p num-fast cmp-slow ev-one)))
+         (lambda ((r (vec v))) -> bool (and (funcall p1 r) (funcall p2 r) (funcall p3 r)))))
+      (t fallback)))
+
+  ;; Specializes common single-column text =, !=, and OR-of-= predicates to avoid per-row AST dispatch during scans.
+  (def (make-scan-pred v) ((fconds (list (BExpr v))) (text-of (fn (v) (? str))) (null-p (fn (v) bool))
+                           (cmp-slow (fn (i64 v v i64) bool)) (fallback (fn ((vec v)) bool))) -> (fn ((vec v)) bool)
+    (if (and (pairp fconds) (null (cdr fconds)))
+      (match (car fconds)
+        ((BCmp op a b aff)
+         (if (or (fx= op 7) (fx= op 8))
+           (match a
+             ((BCol dp c _af)
+              (if (fx= dp 0)
+                (match b
+                  ((BConst cv)
+                   (let ((tgt (funcall text-of cv)))
+                     (if tgt
+                       (lambda ((r (vec v))) -> bool
+                         (let* ((vl (at r c)) (s (funcall text-of vl)))
+                           (cond
+                             (s (let ((eqs (or (eq s tgt) (equal s tgt)))) (if (fx= op 7) eqs (not eqs))))
+                             ((funcall null-p vl) nil)
+                             (t (funcall cmp-slow op vl cv aff)))))
+                       fallback)))
+                  (_ fallback))
+                fallback))
+             (_ fallback))
+           fallback))
+        ((BOr l r0)
+         (match l
+           ((BCmp op1 (BCol dp1 c1 _a1) (BConst cv1) af1)
+            (let ((t1 (if (and (fx= op1 7) (fx= dp1 0)) (funcall text-of cv1) nil)))
+              (if t1
+                (match r0
+                  ((BCmp op2 (BCol dp2 c2 _a2) (BConst cv2) af2)
+                   (let ((t2 (if (and (fx= op2 7) (fx= dp2 0) (fx= c1 c2)) (funcall text-of cv2) nil)))
+                     (if t2
+                       (lambda ((r (vec v))) -> bool
+                         (let* ((vl (at r c1)) (s (funcall text-of vl)))
+                           (cond
+                             (s (or (eq s t1) (eq s t2) (equal s t1) (equal s t2)))
+                             ((funcall null-p vl) nil)
+                             (t (or (funcall cmp-slow 7 vl cv1 af1) (funcall cmp-slow 7 vl cv2 af2))))))
+                       fallback)))
+                  (_ fallback))
+                fallback)))
+           (_ fallback)))
+        (_ fallback))
+      fallback))
+
+  ;; True when a bound expression has no column references at any depth and no subqueries.
+  (def (true-const-cond-p v) ((e (BExpr v))) -> bool
+    (match e
+      ((BCol _d _i _a) nil)
+      ((BOuterAgg _d _x _s) nil)
+      ((BInSub _x _p _a _n) nil)
+      ((BExists _p) nil)
+      ((BScalar _p) nil)
+      ((BUn _o x) (true-const-cond-p x))
+      ((BArith _o a b) (and (true-const-cond-p a) (true-const-cond-p b)))
+      ((BConcat a b) (and (true-const-cond-p a) (true-const-cond-p b)))
+      ((BBit _o a b) (and (true-const-cond-p a) (true-const-cond-p b)))
+      ((BCmp _o a b _f) (and (true-const-cond-p a) (true-const-cond-p b)))
+      ((BAnd a b) (and (true-const-cond-p a) (true-const-cond-p b)))
+      ((BOr a b) (and (true-const-cond-p a) (true-const-cond-p b)))
+      ((BNot x) (true-const-cond-p x))
+      ((BIsNull x _n) (true-const-cond-p x))
+      ((BTruth x _w _n) (true-const-cond-p x))
+      ((BBetween x lo hi _a _b _n) (and (true-const-cond-p x) (true-const-cond-p lo) (true-const-cond-p hi)))
+      ((BInList x items _a _n) (and (true-const-cond-p x) (true-const-list-p items)))
+      ((BInSet x _k _h _m _a _n) (true-const-cond-p x))
+      ((BLike x p esc _n) (and (true-const-cond-p x) (true-const-cond-p p) (true-const-list-p esc)))
+      ((BCase base ws _af ts els)
+       (and (true-const-list-p base) (true-const-list-p ws) (true-const-list-p ts) (true-const-list-p els)))
+      ((BCast x _a) (true-const-cond-p x))
+      ((BFunc _f args) (true-const-list-p args))
+      (_ t)))
+
+  ;; True when every expression in es is a true non-column, non-subquery constant.
+  (def- (true-const-list-p v) ((es (list (BExpr v)))) -> bool
+    (cond
+      ((null es) t)
+      ((true-const-cond-p (car es)) (true-const-list-p (cdr es)))
+      (t nil)))
+
+  ;; Key set of the first column of subquery rows after comparison affinity, and whether a NULL was seen.
+  (def- (eval-rows-keyset v) ((rows (list (vec v))) (aff i64) (np (fn (v) bool)) (ck (fn (v i64) v))
+                              (m (map v bool)) (hasnull bool)) -> (values (map v bool) bool)
+    (if (null rows)
+      (values m hasnull)
+      (let ((x (at (car rows) 0)))
+        (if (funcall np x)
+          (eval-rows-keyset (cdr rows) aff np ck m t)
+          (eval-rows-keyset (cdr rows) aff np ck (put m (funcall ck x aff) t) hasnull)))))
+
+  ;; Expression with every always-evaluated uncorrelated subquery hoisted to a constant or key set.
+  (def- (eval-hoist v ctx) ((e (BExpr v)) (env ctx) (rp (fn ((Plan v) ctx) (list (vec v))))
+                            (re (fn ((Plan v) ctx) bool)) (rs (fn ((Plan v) ctx) v))
+                            (mkb (fn (bool) v)) (np (fn (v) bool)) (ck (fn (v i64) v))) -> (BExpr v)
+    (match e
+      ((BInSub x p aff neg)
+       (if (esc-plan p)
+         (BInSub (eval-hoist x env rp re rs mkb np ck) p aff neg)
+         (let ((rows (funcall rp p env)))
+           (bind (keys hasnull) (eval-rows-keyset rows aff np ck (map) nil)
+             (BInSet (eval-hoist x env rp re rs mkb np ck) keys hasnull (if (null rows) 2 0) aff neg)))))
+      ((BExists p) (if (esc-plan p) e (BConst (funcall mkb (funcall re p env)))))
+      ((BScalar p) (if (esc-plan p) e (BConst (funcall rs p env))))
+      ((BUn o x) (BUn o (eval-hoist x env rp re rs mkb np ck)))
+      ((BArith o a b) (BArith o (eval-hoist a env rp re rs mkb np ck) (eval-hoist b env rp re rs mkb np ck)))
+      ((BConcat a b) (BConcat (eval-hoist a env rp re rs mkb np ck) (eval-hoist b env rp re rs mkb np ck)))
+      ((BBit o a b) (BBit o (eval-hoist a env rp re rs mkb np ck) (eval-hoist b env rp re rs mkb np ck)))
+      ((BCmp o a b f) (BCmp o (eval-hoist a env rp re rs mkb np ck) (eval-hoist b env rp re rs mkb np ck) f))
+      ((BAnd a b) (BAnd (eval-hoist a env rp re rs mkb np ck) b))
+      ((BOr a b) (BOr (eval-hoist a env rp re rs mkb np ck) b))
+      ((BNot x) (BNot (eval-hoist x env rp re rs mkb np ck)))
+      ((BIsNull x g) (BIsNull (eval-hoist x env rp re rs mkb np ck) g))
+      ((BTruth x w g) (BTruth (eval-hoist x env rp re rs mkb np ck) w g))
+      ((BBetween x lo hi a b g)
+       (BBetween (eval-hoist x env rp re rs mkb np ck) (eval-hoist lo env rp re rs mkb np ck) hi a b g))
+      ((BInList x items a g)
+       (if (null items) (BConst (funcall mkb g))
+         (BInList (eval-hoist x env rp re rs mkb np ck) (eval-hoist-first items env rp re rs mkb np ck) a g)))
+      ((BInSet x k h m a g)
+       (if (fx= m 1) (BConst (funcall mkb g)) (BInSet (eval-hoist x env rp re rs mkb np ck) k h m a g)))
+      ((BLike x p esc g)
+       (BLike (eval-hoist x env rp re rs mkb np ck) (eval-hoist p env rp re rs mkb np ck)
+              (eval-hoist-list esc env rp re rs mkb np ck nil) g))
+      ((BCase base ws af ts els)
+       (BCase (eval-hoist-list base env rp re rs mkb np ck nil) (eval-hoist-first ws env rp re rs mkb np ck) af ts els))
+      ((BCast x a) (BCast (eval-hoist x env rp re rs mkb np ck) a))
+      ((BFunc f args)
+       (BFunc f (if (or (fx= f 10) (fx= f 11) (fx= f 18))
+                  (eval-hoist-first args env rp re rs mkb np ck)
+                  (eval-hoist-list args env rp re rs mkb np ck nil))))
+      (_ e)))
+
+  ;; List with only its first expression hoisted.
+  (def- (eval-hoist-first v ctx) ((es (list (BExpr v))) (env ctx) (rp (fn ((Plan v) ctx) (list (vec v))))
+                                  (re (fn ((Plan v) ctx) bool)) (rs (fn ((Plan v) ctx) v))
+                                  (mkb (fn (bool) v)) (np (fn (v) bool)) (ck (fn (v i64) v))) -> (list (BExpr v))
+    (if (null es) es (cons (eval-hoist (car es) env rp re rs mkb np ck) (cdr es))))
+
+  ;; Hoisted list of expressions.
+  (def- (eval-hoist-list v ctx) ((es (list (BExpr v))) (env ctx) (rp (fn ((Plan v) ctx) (list (vec v))))
+                                 (re (fn ((Plan v) ctx) bool)) (rs (fn ((Plan v) ctx) v))
+                                 (mkb (fn (bool) v)) (np (fn (v) bool)) (ck (fn (v i64) v))
+                                 (acc (list (BExpr v)))) -> (list (BExpr v))
+    (if (null es)
+      (reverse acc)
+      (eval-hoist-list (cdr es) env rp re rs mkb np ck (cons (eval-hoist (car es) env rp re rs mkb np ck) acc))))
+
+  ;; True when any expression in es holds a subquery.
+  (def- (eval-has-sub v) ((es (list (BExpr v)))) -> bool
+    (cond ((null es) nil) ((expr-has-subquery-p (car es)) t) (t (eval-has-sub (cdr es)))))
+
+  ;; Hoisted expressions, skipping the walk when none holds a subquery.
+  (def (eval-hoist-maybe v ctx) ((es (list (BExpr v))) (env ctx) (rp (fn ((Plan v) ctx) (list (vec v))))
+                                 (re (fn ((Plan v) ctx) bool)) (rs (fn ((Plan v) ctx) v))
+                                 (mkb (fn (bool) v)) (np (fn (v) bool)) (ck (fn (v i64) v))) -> (list (BExpr v))
+    (if (eval-has-sub es) (eval-hoist-list es env rp re rs mkb np ck nil) es))
+
+  ;; Aggregate specifications with uncorrelated subqueries hoisted.
+  (def (eval-hoist-specs v ctx) ((ss (list (AggSpec v))) (env ctx) (rp (fn ((Plan v) ctx) (list (vec v))))
+                                 (re (fn ((Plan v) ctx) bool)) (rs (fn ((Plan v) ctx) v))
+                                 (mkb (fn (bool) v)) (np (fn (v) bool)) (ck (fn (v i64) v))
+                                 (acc (list (AggSpec v)))) -> (list (AggSpec v))
+    (if (null ss)
+      (reverse acc)
+      (match (car ss)
+        ((AggSpec f args d)
+         (eval-hoist-specs (cdr ss) env rp re rs mkb np ck
+                           (cons (AggSpec f (eval-hoist-maybe args env rp re rs mkb np ck) d) acc))))))
+
+  ;; First n elements of a list.
+  (def (take-n a) ((xs (list a)) (n i64) (acc (list a))) -> (list a)
+    (if (or (fx<= n 0) (null xs)) (reverse acc) (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; The list without its first n elements.
+  (def (drop-list a) ((xs (list a)) (n i64)) -> (list a)
+    (if (or (fx<= n 0) (null xs)) xs (drop-list (cdr xs) (fx- n 1))))
+
+  ;; Prepends elements of rev (reversed) onto tail without copying tail.
+  (def- (rev-append a) ((rev (list a)) (tail (list a))) -> (list a)
+    (if (null rev) tail (rev-append (cdr rev) (cons (car rev) tail))))
+
+  ;; Stable merge of two lists sorted under cmp (left wins ties).
+  (def- (merge-sorted a) ((x (list a)) (y (list a)) (cmp (fn (a a) i64)) (acc (list a))) -> (list a)
+    (cond
+      ((null x) (rev-append acc y))
+      ((null y) (rev-append acc x))
+      ((fx<= (funcall cmp (car x) (car y)) 0) (merge-sorted (cdr x) y cmp (cons (car x) acc)))
+      (t (merge-sorted x (cdr y) cmp (cons (car y) acc)))))
+
+  ;; Stable merge sort of the first n elements of xs, returning (values sorted-prefix remainder) with zero split copies.
+  (def- (msort-prefix a) ((xs (list a)) (n i64) (cmp (fn (a a) i64))) -> (values (list a) (list a))
+    (cond
+      ((fx<= n 0) (values nil xs))
+      ((fx= n 1) (values (list (car xs)) (cdr xs)))
+      ((fx= n 2)
+       (let* ((x0 (car xs)) (t1 (cdr xs)) (x1 (car t1)) (rest (cdr t1)))
+         (if (fx<= (funcall cmp x0 x1) 0)
+           (values (cons x0 (cons x1 nil)) rest)
+           (values (cons x1 (cons x0 nil)) rest))))
+      (t
+       (let ((h (fxshr n 1)))
+         (bind (a r1) (msort-prefix xs h cmp)
+           (bind (b r2) (msort-prefix r1 (fx- n h) cmp)
+             (values (merge-sorted a b cmp nil) r2)))))))
+
+  ;; Stable merge sort of n elements under cmp.
+  (def- (merge-sort a) ((xs (list a)) (n i64) (cmp (fn (a a) i64))) -> (list a)
+    (if (fx<= n 1)
+      xs
+      (bind (sorted _rest) (msort-prefix xs n cmp)
+        sorted)))
+
+  ;; Lexicographic comparison of two value lists under cmp.
+  (def- (eval-list-cmp v) ((a (list v)) (b (list v)) (cmp (fn (v v) i64))) -> i64
+    (cond
+      ((and (null a) (null b)) 0)
+      ((null a) -1)
+      ((null b) 1)
+      (t (let ((c (funcall cmp (car a) (car b)))) (if (fx= c 0) (eval-list-cmp (cdr a) (cdr b) cmp) c)))))
+
+  ;; Order of two rows under the sort keys (NULL placement per key, DESC reverses).
+  (def- (eval-row-cmp v) ((a (vec v)) (b (vec v)) (keys (list SortKey)) (np (fn (v) bool)) (cmp (fn (v v) i64))) -> i64
+    (if (null keys) 0
+      (match (car keys)
+        ((SortKey i desc nf)
+         (let* ((x (at a i)) (y (at b i))
+                (nx (funcall np x)) (ny (funcall np y))
+                (c (cond ((and nx ny) 0) (nx (if nf -1 1)) (ny (if nf 1 -1))
+                         (t (let ((d (funcall cmp x y))) (if desc (fx- 0 d) d))))))
+           (if (fx= c 0) (eval-row-cmp a b (cdr keys) np cmp) c))))))
+
+  ;; Stable comparison of indexed rows (a . ia) and (b . ib): breaks ties by original index.
+  (def- (idx-row-gt v) ((a (pair (vec v) i64)) (b (pair (vec v) i64)) (keys (list SortKey))
+                        (np (fn (v) bool)) (cmp (fn (v v) i64))) -> bool
+    (let ((c (eval-row-cmp (car a) (car b) keys np cmp)))
+      (or (fx> c 0) (and (fx= c 0) (fx> (cdr a) (cdr b))))))
+
+  ;; Sifts node i down in a pvec max-heap of size k (largest element at index 0).
+  (def- (heap-sift-down v) ((h (pvec (pair (vec v) i64))) (i i64) (k i64) (keys (list SortKey))
+                            (np (fn (v) bool)) (cmp (fn (v v) i64))) -> (pvec (pair (vec v) i64))
+    (let ((l (fx+ (fx* 2 i) 1)))
+      (if (fx>= l k)
+        h
+        (let* ((r (fx+ l 1))
+               (vl (pvec-ref h l))
+               (best (if (and (fx< r k) (idx-row-gt (pvec-ref h r) vl keys np cmp)) r l))
+               (vi (pvec-ref h i))
+               (vb (pvec-ref h best)))
+          (if (idx-row-gt vb vi keys np cmp)
+            (heap-sift-down (pvec-set (pvec-set h i vb) best vi) best k keys np cmp)
+            h)))))
+
+  ;; Builds a max-heap from indices i down to 0.
+  (def- (heap-build v) ((h (pvec (pair (vec v) i64))) (i i64) (k i64) (keys (list SortKey))
+                        (np (fn (v) bool)) (cmp (fn (v v) i64))) -> (pvec (pair (vec v) i64))
+    (if (fx< i 0)
+      h
+      (heap-build (heap-sift-down h i k keys np cmp) (fx- i 1) k keys np cmp)))
+
+  ;; Collects the first k rows paired with their original indices into a pvec, returning (values heap rest).
+  (def- (take-indexed-pvec v) ((xs (list (vec v))) (idx i64) (k i64) (h (pvec (pair (vec v) i64))))
+                              -> (values (pvec (pair (vec v) i64)) (list (vec v)))
+    (if (or (fx<= k 0) (null xs))
+      (values h xs)
+      (take-indexed-pvec (cdr xs) (fx+ idx 1) (fx- k 1) (pvec-push h (cons (car xs) idx)))))
+
+  ;; Streams remaining rows through the k-element max-heap, replacing root whenever a strictly smaller element arrives.
+  (def- (heap-scan v) ((xs (list (vec v))) (idx i64) (h (pvec (pair (vec v) i64))) (k i64)
+                       (keys (list SortKey)) (np (fn (v) bool)) (cmp (fn (v v) i64))) -> (pvec (pair (vec v) i64))
+    (if (null xs)
+      h
+      (let* ((row (car xs))
+             (top (pvec-ref h 0))
+             (c (eval-row-cmp (car top) row keys np cmp)))
+        (if (fx> c 0)
+          (heap-scan (cdr xs) (fx+ idx 1) (heap-sift-down (pvec-set h 0 (cons row idx)) 0 k keys np cmp) k keys np cmp)
+          (heap-scan (cdr xs) (fx+ idx 1) h k keys np cmp)))))
+
+  ;; Extracts elements of the k-element max-heap in sorted ascending order by repeated root extraction.
+  (def- (heap-drain v) ((h (pvec (pair (vec v) i64))) (rem i64) (keys (list SortKey))
+                        (np (fn (v) bool)) (cmp (fn (v v) i64)) (acc (list (vec v)))) -> (list (vec v))
+    (if (fx<= rem 0)
+      acc
+      (let* ((mx (pvec-ref h 0))
+             (last (fx- rem 1)))
+        (if (fx= last 0)
+          (cons (car mx) acc)
+          (let* ((lv (pvec-ref h last))
+                 (h1 (heap-sift-down (pvec-set h 0 lv) 0 last keys np cmp)))
+            (heap-drain h1 last keys np cmp (cons (car mx) acc)))))))
+
+  ;; Stable merge sort of n rows under the sort keys.
+  (def (eval-sort-rows v) ((xs (list (vec v))) (n i64) (keys (list SortKey)) (np (fn (v) bool)) (cmp (fn (v v) i64))) -> (list (vec v))
+    (merge-sort xs n (lambda ((a (vec v)) (b (vec v))) -> i64 (eval-row-cmp a b keys np cmp))))
+
+  ;; Stable top-need sort of n rows under keys: uses an O(N log need) max-heap when need is small, else full merge sort.
+  (def (eval-sort-rows-limit v) ((xs (list (vec v))) (n i64) (need i64) (keys (list SortKey))
+                                 (np (fn (v) bool)) (cmp (fn (v v) i64))) -> (list (vec v))
+    (if (and (fx> need 0) (fx<= need 512) (fx> n (fx* need 2)))
+      (bind (h0 rest) (take-indexed-pvec xs 0 need (pvec-empty))
+        (let* ((h1 (heap-build h0 (fx- (fxshr need 1) 1) need keys np cmp))
+               (h2 (heap-scan rest need h1 need keys np cmp)))
+          (heap-drain h2 need keys np cmp nil)))
+      (eval-sort-rows xs n keys np cmp)))
+
+  ;; Ascending sort keys over the first n columns.
+  (def- all-keys ((i i64) (n i64) (acc (list SortKey))) -> (list SortKey)
+    (if (fx>= i n) (reverse acc) (all-keys (fx+ i 1) n (cons (SortKey i nil t) acc))))
+
+  ;; Key of the first n values of a row, each normalized by kf.
+  (def- (eval-prefix-key v) ((row (vec v)) (i i64) (n i64) (kf (fn (v) v)) (acc (list v))) -> (list v)
+    (if (fx>= i n) (reverse acc) (eval-prefix-key row (fx+ i 1) n kf (cons (funcall kf (at row i)) acc))))
+
+  ;; Rows with duplicates (on the first n columns) removed, keeping first occurrences in order.
+  (def (eval-dedupe v) ((rows (list (vec v))) (n i64) (kf (fn (v) v)) (seen (!map (list v) bool)) (acc (list (vec v)))) -> (list (vec v))
+    (if (null rows) (reverse acc)
+      (let ((k (eval-prefix-key (car rows) 0 n kf nil)))
+        (if (has seen k) (eval-dedupe (cdr rows) n kf seen acc) (eval-dedupe (cdr rows) n kf (put seen k t) (cons (car rows) acc))))))
+
+  ;; Distinct set m with rows added in order; with last set a row replaces a stored row with the same key, else
+  ;; the first row of each key stays (UNION without ORDER BY keeps the later row, sorted merge the first).
+  (def- (eval-set-add-rows v) ((rows (list (vec v))) (n i64) (kf (fn (v) v)) (m (map (list v) (vec v))) (last bool)) -> (map (list v) (vec v))
+    (if (null rows) m (let ((k (eval-prefix-key (car rows) 0 n kf nil))) (eval-set-add-rows (cdr rows) n kf (if (or last (not (has m k))) (put m k (car rows)) m) last))))
+
+  ;; m with each key of rows mapped to bm's row for it (ORDER BY UNION merge outputs the right operand's row).
+  (def- (eval-set-put-first v) ((rows (list (vec v))) (n i64) (kf (fn (v) v)) (m (map (list v) (vec v))) (bm (map (list v) (vec v)))) -> (map (list v) (vec v))
+    (if (null rows) m (let ((k (eval-prefix-key (car rows) 0 n kf nil))) (eval-set-put-first (cdr rows) n kf (put m k (get bm k)) bm))))
+
+  ;; The entries of distinct set m whose keys also occur in rows (INTERSECT keeps m's row of each key).
+  (def- (eval-set-keep-rows v) ((rows (list (vec v))) (n i64) (kf (fn (v) v)) (m (map (list v) (vec v))) (acc (!map (list v) (vec v)))) -> (map (list v) (vec v))
+    (if (null rows) acc (let ((k (eval-prefix-key (car rows) 0 n kf nil))) (eval-set-keep-rows (cdr rows) n kf m (if (has m k) (put acc k (get m k)) acc)))))
+
+  ;; Distinct set m without the keys of rows (EXCEPT).
+  (def- (eval-set-drop-rows v) ((rows (list (vec v))) (n i64) (kf (fn (v) v)) (m (map (list v) (vec v)))) -> (map (list v) (vec v))
+    (if (null rows) m (eval-set-drop-rows (cdr rows) n kf (del m (eval-prefix-key (car rows) 0 n kf nil)))))
+
+  ;; Rows of distinct set m for keys ks, prepended to acc.
+  (def- (eval-set-vals v) ((m (map (list v) (vec v))) (ks (list (list v))) (acc (list (vec v)))) -> (list (vec v))
+    (if (null ks) acc (eval-set-vals m (cdr ks) (cons (get m (car ks)) acc))))
+
+  ;; Rows of distinct set m in ascending order of all n columns (keys are distinct, so their order is total).
+  (def- (eval-set-sorted v) ((m (map (list v) (vec v))) (n i64) (np (fn (v) bool)) (cmp (fn (v v) i64))) -> (list (vec v))
+    (let ((rows (eval-set-vals m (map-keys m) nil))) (eval-sort-rows rows (length rows) (all-keys 0 n nil) np cmp)))
+
+  ;; Merge sort of key lists under cmp.
+  (def (eval-sort-keys v) ((ks (list (list v))) (n i64) (cmp (fn (v v) i64))) -> (list (list v))
+    (merge-sort ks n (lambda ((a (list v)) (b (list v))) -> i64 (eval-list-cmp a b cmp))))
+
+  ;; Row lists of the groups in key order.
+  (def (group-lists v a) ((ks (list (list v))) (m (map (list v) (list a))) (acc (list (list a)))) -> (list (list a))
+    (if (null ks) (reverse acc) (group-lists (cdr ks) m (cons (reverse (get-or m (car ks) nil)) acc))))
+
+  ;; Partial result of a compound SELECT: rows in order (newest first, with their count) or, after a set operator,
+  ;; the distinct rows by key.
+  (data (CompAcc v) (CBag (rev (list (vec v))) (cnt i64)) (CSet (m (map (list v) (vec v)))))
+
+  ;; Distinct set of a partial result; a bag keeps the last row of a key, or the first under ORDER BY (sorted).
+  (def- (comp-set v) ((st (CompAcc v)) (n i64) (srt bool) (kf (fn (v) v))) -> (map (list v) (vec v))
+    (match st ((CSet m) m) ((CBag rev _c) (eval-set-add-rows (reverse rev) n kf (map) (not srt)))))
+
+  ;; Row count of a partial result.
+  (def- (comp-count v) ((st (CompAcc v))) -> i64
+    (match st ((CSet m) (len m)) ((CBag _r c) c)))
+
+  ;; Applies the compound operators to the remaining terms in O(rows read) per step.
+  (def- (comp-loop tm v) ((st (CompAcc v)) (terms (list tm)) (ops (list i64)) (sets i64) (n i64) (srt bool) (need i64)
+                          (kf (fn (v) v)) (np (fn (v) bool)) (cmp (fn (v v) i64))
+                          (prod (fn (tm i64 i64 bool i64) (list (vec v)))) (chk (fn (i64) bool))) -> (CompAcc v)
+    (cond
+      ((null ops) st)
+      ((and (not srt) (fx= sets 0) (fx>= need 0) (fx>= (comp-count st) need)) st)
+      ((and srt (or (fx= (car ops) 3) (fx= (car ops) 4)) (fx= (comp-count st) 0))
+       (comp-loop (CSet (map)) (cdr terms) (cdr ops) (fx- sets 1) n srt need kf np cmp prod chk))
+      (t (let* ((op (car ops)) (rows (funcall prod (car terms) need (comp-count st) srt sets))
+                (st2 (cond
+                       ((and (fx= op 2) (fx> sets 0)) (CSet (eval-set-add-rows rows n kf (comp-set st n srt kf) (not srt))))
+                       ((fx= op 2) (CBag (rev-append rows (match st ((CSet m) (reverse (eval-set-sorted m n np cmp))) ((CBag rev _c) rev))) (fx+ (comp-count st) (length rows))))
+                       ((and (fx= op 1) srt) (CSet (eval-set-put-first rows n kf (comp-set st n t kf) (eval-set-add-rows rows n kf (map) nil))))
+                       ((fx= op 1) (CSet (eval-set-add-rows rows n kf (comp-set st n nil kf) t)))
+                       ((fx= op 3) (CSet (eval-set-keep-rows rows n kf (comp-set st n srt kf) (map))))
+                       (t (CSet (eval-set-drop-rows rows n kf (comp-set st n srt kf)))))))
+           (progn (funcall chk (comp-count st2))
+                  (comp-loop st2 (cdr terms) (cdr ops) (if (fx= op 2) sets (fx- sets 1)) n srt need kf np cmp prod chk))))))
+
+  ;; True when a core has DISTINCT set.
+  (def (core-dist-p v) ((c (CorePlan v))) -> bool
+    (match c ((CorePlan _s _w _wh _a _g _sp _h _o _n dist _v) dist)))
+
+  ;; True when a core is a single-row aggregate with no GROUP BY (DISTINCT is a no-op and OFFSET precedes outputs).
+  (def (core-one-row-p v) ((c (CorePlan v))) -> bool
+    (match c ((CorePlan _s _w _wh agg gb _sp _h _o _n _d vals) (and (null vals) agg (null gb)))))
+
+  ;; Combines term results with compound operators; set operators return distinct rows in sorted order.
+  (def (eval-compound tm v) ((terms (list tm)) (ops (list i64)) (n i64) (srt bool) (need i64)
+                             (kf (fn (v) v)) (np (fn (v) bool)) (cmp (fn (v v) i64))
+                             (prod (fn (tm i64 i64 bool i64) (list (vec v)))) (chk (fn (i64) bool))) -> (list (vec v))
+    (let* ((sets (count-sets ops 0)) (acc (funcall prod (car terms) need 0 srt sets)))
+      (match (comp-loop (CBag (reverse acc) (length acc)) (cdr terms) ops sets n srt need kf np cmp prod chk)
+        ((CSet m) (eval-set-sorted m n np cmp))
+        ((CBag rev _c) (reverse rev))))))

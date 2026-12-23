@@ -2,7 +2,7 @@
 
 - **Status:** Approved v1 (unanimous 3/3 design review; AlienBrowser 5-profile Wasm32 size/soak and 17-gate V12 suite enforced before landing).
 - **Parent design:** [`docs/designs/media/alien-mobile-media-design.md`](alien-mobile-media-design.md) (Sections 4.3, 6.4, 7.2, 9.3, 9.5, 10.2 W4, 11, 13). **Target module:** [`lib/deflate.aln`](../../../lib/deflate.aln) (`--caps none --strict-types`).
-- **Direct downstream importers (`lib/`):** `lib/png_zlib.aln`, `lib/png_enc.aln`, `lib/inflate_stream.aln`, `lib/archive.aln`, `lib/binfmt.aln`, `lib/browser/{aml_bin,aml_bin_enc,decode,net,net_live,storage}.aln`, `lib/dw/format.aln`, `lib/git_{obj,pack}.aln`, `lib/http2_frame.aln`, `lib/data/parquet_pages.aln`, `lib/pdf_filter.aln`, `lib/web/{aln_rpc,compress_core,compress_req,compress_static,compress_stream,compress_stream_io,mw}.aln`, `lib/xz_wire.aln`
+- **Direct downstream importers (`lib/`):** `lib/png_zlib.aln`, `lib/png_enc.aln`, `lib/inflate_stream.aln`, `lib/compress/archive.aln`, `lib/binfmt.aln`, `lib/browser/{aml_bin,aml_bin_enc,decode,net,net_live,storage}.aln`, `lib/dw/format.aln`, `lib/git_{obj,pack}.aln`, `lib/http2_frame.aln`, `lib/data/parquet_pages.aln`, `lib/pdf_filter.aln`, `lib/web/{aln_rpc,compress_core,compress_req,compress_static,compress_stream,compress_stream_io,mw}.aln`, `lib/compress/xz_wire.aln`
 
 ## 1. Motivation, Scope Split, and Baseline Measurements
 

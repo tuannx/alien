@@ -133,366 +133,191 @@ inductive Reachable : State → Prop where
 
 theorem init_inv {s : State} (h : Init s) : Inv s := by
   obtain ⟨hinj, _, htc, hp, ha, hl⟩ := h
-  refine ⟨hinj, fun w => ha _, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-  · intro t ht; simp [hp t] at ht
-  · intro a t ht; simp [htc a] at ht
-  · intro a t ht; simp [hp t] at ht
-  · intro a b t ha'; simp [htc a] at ha'
-  · intro t ht; simp [ha t] at ht
-  · intro a _; exact htc a
-  · intro w a hw; simp [hl w] at hw
+  exact Inv.mk hinj (fun w => ha _) (fun t ht => nomatch (hp t).symm.trans ht)
+    (fun a t ht => nomatch (htc a).symm.trans ht) (fun a t ht => nomatch (hp t).symm.trans ht)
+    (fun a b t ha' => nomatch (htc a).symm.trans ha') (fun t ht => nomatch (ha t).symm.trans ht)
+    (fun a _ => htc a) (fun w a hw => nomatch (hl w).symm.trans hw)
 
+
+private theorem uniq_upd {f : Nat -> Option Nat} (hu : forall a b t, f a = some t -> f b = some t -> a = b)
+    {a : Nat} {o : Option Nat} (ho : forall t b, o = some t -> f b = some t -> False) :
+    forall b c t, upd f a o b = some t -> upd f a o c = some t -> b = c := by
+  intro b c t hb hc
+  by_cases eb : b = a <;> by_cases ec : c = a
+  . rw [eb, ec]
+  . subst eb; simp [ec] at hb hc; exact (ho t c hb hc).elim
+  . subst ec; simp [eb] at hb hc; exact (ho t b hc hb).elim
+  . simp [eb, ec] at hb hc; exact hu b c t hb hc
+
+private theorem dead_upd {st : Nat -> St} {tc : Nat -> Option Nat}
+    (hd : forall b, st b = .dead -> tc b = none) {a : Nat} {v : St} {o : Option Nat}
+    (h : v = .dead -> o = none) : forall b, upd st a v b = .dead -> upd tc a o b = none := by
+  intro b hb
+  by_cases e : b = a
+  . subst e; simp at hb |-; exact h hb
+  . simp [e] at hb |-; exact hd b hb
+
+private theorem dead_upd1 {st : Nat -> St} {tc : Nat -> Option Nat}
+    (hd : forall b, st b = .dead -> tc b = none) {a : Nat} {v : St}
+    (h : v = .dead -> tc a = none) : forall b, upd st a v b = .dead -> tc b = none := by
+  intro b hb
+  by_cases e : b = a
+  . subst e; simp at hb; exact h hb
+  . simp [e] at hb; exact hd b hb
+
+private theorem upd_keep {f : Nat -> Option Nat} {a b x : Nat} (o : Option Nat) (hb : f b = some x)
+    (ha : f a = some x -> False) : upd f a o b = some x := by
+  rw [upd_other _ _ (fun e => by subst e; exact ha hb)]; exact hb
+
+private theorem loan_keep {s : State} (hi : Inv s) {a : Nat} (hna : forall w, s.loan w = some a -> False)
+    {st : Nat -> St} {tc : Nat -> Option Nat} {k : Nat -> Bool} {r : Nat -> Nat}
+    (h : forall b, Not (b = a) -> st b = s.st b /\ tc b = s.tc b /\ k b = s.killed b /\ r b = s.runOn b) :
+    forall w b, s.loan w = some b -> tc b = some (s.rsv w) /\ st b = .running /\ k b = true /\ r b = w := by
+  intro w b hw
+  have e : Not (b = a) := by intro e; subst e; exact hna w hw
+  have h' := h b e
+  rw [h'.1, h'.2.1, h'.2.2.1, h'.2.2.2]; exact hi.loanHeld w b hw
+
+private theorem not_loan_st {s : State} (hi : Inv s) {a : Nat} {x : St} (h : s.st a = x)
+    (hx : Not (x = .running) := by decide) : forall w, s.loan w = some a -> False :=
+  fun w hw => hx (h.symm.trans (hi.loanHeld w a hw).2.1)
+
+private theorem not_loan_k {s : State} (hi : Inv s) {a : Nat} (h : s.killed a = false) :
+    forall w, s.loan w = some a -> False :=
+  fun w hw => nomatch h.symm.trans (hi.loanHeld w a hw).2.2.1
+
+private theorem rsv_owner {s : State} (hi : Inv s) {a w : Nat} (ha : s.tc a = some (s.rsv w)) :
+    s.loan w = some a := by
+  rcases hi.tcSrc a _ ha with h | h
+  . rw [hi.rsvNotAlloc] at h; cases h
+  . cases h with | intro v hv => rw [hi.rsvInj _ _ hv.1]; exact hv.2
+
+private theorem inv_rel {s : State} (hi : Inv s) {a t : Nat} (v : St) (ht : s.tc a = some t)
+    (hna : forall w, s.loan w = some a -> False) :
+    Inv { s with st := upd s.st a v, tc := upd s.tc a none, pool := upd s.pool t true } := by
+  refine Inv.mk hi.rsvInj hi.rsvNotAlloc ?_ ?_ ?_ (uniq_upd hi.uniq fun _ _ h => nomatch h) ?_
+    (dead_upd hi.deadBare fun _ => rfl) (loan_keep hi hna fun b e => by simp [e])
+  . intro x hx; by_cases ex : x = t
+    . subst ex; exact (hi.tcSrc a x ht).elim id fun h => h.elim fun w h => (hna w h.2).elim
+    . simp [ex] at hx; exact hi.poolAlloc x hx
+  . intro b x hb; by_cases e : b = a <;> simp [e] at hb; exact hi.tcSrc b x hb
+  . intro b x hx hb; by_cases e : b = a <;> simp [e] at hb
+    by_cases ex : x = t
+    . subst ex; exact e (hi.uniq b a x hb ht)
+    . simp [ex] at hx; exact hi.poolFree b x hx hb
+  . intro x hx; by_cases ex : x = t
+    . subst ex; exact Or.inl (by simp)
+    . refine (hi.conserv x hx).imp (fun h => by simp [ex, h]) fun h => h.elim fun b hb => .intro b ?_
+      exact upd_keep _ hb fun h => ex (Option.some.inj (h.symm.trans ht))
 
 theorem step_inv {s s' : State} (hi : Inv s) (hst : Step s s') : Inv s' := by
   cases hst with
   | spawn a h =>
-    refine ⟨hi.rsvInj, hi.rsvNotAlloc, hi.poolAlloc, hi.tcSrc, hi.poolFree, hi.uniq,
-      hi.conserv, ?_, ?_⟩
-    · intro b hb
-      by_cases e : b = a
-      · subst e; simp at hb
-      · simp [e] at hb; exact hi.deadBare b hb
-    · intro w b hw
-      have ⟨h1, h2, h3, h4⟩ := hi.loanHeld w b hw
-      have e : b ≠ a := by intro e; subst e; rw [h2] at h; cases h
-      simp [e]; exact ⟨h1, h2, h3, h4⟩
+    exact { hi with deadBare := dead_upd1 hi.deadBare nofun,
+                    loanHeld := loan_keep hi (not_loan_st hi h) fun b e => by simp [e] }
   | attachPool w a t hr hn hp =>
-    have tfree : ∀ b, s.tc b ≠ some t := fun b => hi.poolFree b t hp
-    refine ⟨hi.rsvInj, hi.rsvNotAlloc, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-    · intro x hx
-      by_cases e : x = t
-      · subst e; simp at hx
-      · simp [e] at hx; exact hi.poolAlloc x hx
-    · intro b x hb
-      by_cases e : b = a
-      · subst e; simp at hb; subst hb; exact Or.inl (hi.poolAlloc _ hp)
-      · simp [e] at hb; exact hi.tcSrc b x hb
-    · intro b x hx hb
-      by_cases ex : x = t
-      · subst ex; simp at hx
-      · simp [ex] at hx
-        by_cases e : b = a
-        · subst e; simp at hb; exact ex hb.symm
-        · simp [e] at hb; exact hi.poolFree b x hx hb
-    · intro b c x hb hc
-      by_cases eb : b = a <;> by_cases ec : c = a
-      · rw [eb, ec]
-      · subst eb; simp [ec] at hb hc; subst hb; exact absurd hc (tfree c)
-      · subst ec; simp [eb] at hb hc; subst hc; exact absurd hb (tfree b)
-      · simp [eb, ec] at hb hc; exact hi.uniq b c x hb hc
-    · intro x hx
-      by_cases ex : x = t
-      · subst ex; exact Or.inr ⟨a, by simp⟩
-      · rcases hi.conserv x hx with h | ⟨b, hb⟩
-        · exact Or.inl (by simp [ex, h])
-        · have e : b ≠ a := by intro e; subst e; rw [hn] at hb; cases hb
-          exact Or.inr ⟨b, by simp [e, hb]⟩
-    · intro b hb
-      by_cases e : b = a
-      · subst e; simp at hb
-      · simp [e] at hb ⊢; exact hi.deadBare b hb
-    · intro v b hv
-      have ⟨h1, h2, h3, h4⟩ := hi.loanHeld v b hv
-      have e : b ≠ a := by intro e; subst e; rw [h2] at hr; cases hr
-      simp [e]; exact ⟨h1, h2, h3, h4⟩
+    refine Inv.mk hi.rsvInj hi.rsvNotAlloc ?_ ?_ ?_
+      (uniq_upd hi.uniq fun _ b h => by cases h; exact hi.poolFree b t hp) ?_
+      (dead_upd hi.deadBare nofun) (loan_keep hi (not_loan_st hi hr) fun b e => by simp [e])
+    . intro x hx; by_cases ex : x = t <;> simp [ex] at hx; exact hi.poolAlloc x hx
+    . intro b x hb; by_cases e : b = a <;> simp [e] at hb
+      . subst hb; exact Or.inl (hi.poolAlloc _ hp)
+      . exact hi.tcSrc b x hb
+    . intro b x hx hb; by_cases ex : x = t <;> simp [ex] at hx
+      by_cases e : b = a <;> simp [e] at hb
+      . exact ex hb.symm
+      . exact hi.poolFree b x hx hb
+    . intro x hx; by_cases ex : x = t
+      . subst ex; exact Or.inr (.intro a (by simp))
+      . refine (hi.conserv x hx).imp (fun h => by simp [ex, h]) fun h => h.elim fun b hb => .intro b ?_
+        exact upd_keep _ hb fun h => nomatch hn.symm.trans h
   | attachFresh w a t hr hn ha hnr =>
-    have tfree : ∀ b, s.tc b ≠ some t := by
-      intro b hb
-      rcases hi.tcSrc b t hb with h | ⟨v, hv, _⟩
-      · rw [ha] at h; cases h
-      · exact hnr v hv.symm
-    refine ⟨hi.rsvInj, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-    · intro v
-      have : s.rsv v ≠ t := hnr v
-      simp [this, hi.rsvNotAlloc v]
-    · intro x hx
-      by_cases ex : x = t
-      · subst ex; simp
-      · simp [ex]; exact hi.poolAlloc x hx
-    · intro b x hb
-      by_cases e : b = a
-      · subst e; simp at hb; subst hb; exact Or.inl (by simp)
-      · simp [e] at hb
-        rcases hi.tcSrc b x hb with h | h
-        · by_cases ex : x = t
-          · subst ex; simp
-          · exact Or.inl (by simp [ex, h])
-        · exact Or.inr h
-    · intro b x hx hb
-      by_cases e : b = a
-      · subst e; simp at hb; subst hb
-        have := hi.poolAlloc _ hx; rw [ha] at this; cases this
-      · simp [e] at hb; exact hi.poolFree b x hx hb
-    · intro b c x hb hc
-      by_cases eb : b = a <;> by_cases ec : c = a
-      · rw [eb, ec]
-      · subst eb; simp [ec] at hb hc; subst hb; exact absurd hc (tfree c)
-      · subst ec; simp [eb] at hb hc; subst hc; exact absurd hb (tfree b)
-      · simp [eb, ec] at hb hc; exact hi.uniq b c x hb hc
-    · intro x hx
-      by_cases ex : x = t
-      · subst ex; exact Or.inr ⟨a, by simp⟩
-      · simp [ex] at hx
-        rcases hi.conserv x hx with h | ⟨b, hb⟩
-        · exact Or.inl h
-        · have e : b ≠ a := by intro e; subst e; rw [hn] at hb; cases hb
-          exact Or.inr ⟨b, by simp [e, hb]⟩
-    · intro b hb
-      by_cases e : b = a
-      · subst e; simp at hb
-      · simp [e] at hb ⊢; exact hi.deadBare b hb
-    · intro v b hv
-      have ⟨h1, h2, h3, h4⟩ := hi.loanHeld v b hv
-      have e : b ≠ a := by intro e; subst e; rw [h2] at hr; cases hr
-      simp [e]; exact ⟨h1, h2, h3, h4⟩
+    have tfree : forall b, s.tc b = some t -> False := fun b hb =>
+      (hi.tcSrc b t hb).elim (fun h => nomatch ha.symm.trans h) fun h => h.elim fun v hv => hnr v hv.1.symm
+    refine Inv.mk hi.rsvInj ?_ ?_ ?_ ?_ (uniq_upd hi.uniq fun _ b h => by cases h; exact tfree b) ?_
+      (dead_upd hi.deadBare nofun) (loan_keep hi (not_loan_st hi hr) fun b e => by simp [e])
+    . intro v; simp [hnr v, hi.rsvNotAlloc v]
+    . intro x hx; by_cases ex : x = t <;> simp [ex]; exact hi.poolAlloc x hx
+    . intro b x hb; by_cases e : b = a <;> simp [e] at hb
+      . subst hb; exact Or.inl (by simp)
+      . by_cases ex : x = t
+        . subst ex; simp
+        . exact (hi.tcSrc b x hb).imp (fun h => by simp [ex, h]) id
+    . intro b x hx hb; by_cases e : b = a <;> simp [e] at hb
+      . subst hb; exact nomatch ha.symm.trans (hi.poolAlloc _ hx)
+      . exact hi.poolFree b x hx hb
+    . intro x hx; by_cases ex : x = t
+      . subst ex; exact Or.inr (.intro a (by simp))
+      . simp [ex] at hx
+        refine (hi.conserv x hx).imp id fun h => h.elim fun b hb => .intro b ?_
+        exact upd_keep _ hb fun h => nomatch hn.symm.trans h
   | attachReserve w a hr hn hl =>
-    have rfree : ∀ b, s.tc b ≠ some (s.rsv w) := by
-      intro b hb
-      rcases hi.tcSrc b _ hb with h | ⟨v, hv, hlv⟩
-      · rw [hi.rsvNotAlloc] at h; cases h
-      · have := hi.rsvInj _ _ hv; subst this; rw [hl] at hlv; cases hlv
-    refine ⟨hi.rsvInj, hi.rsvNotAlloc, hi.poolAlloc, ?_, ?_, ?_, ?_, ?_, ?_⟩
-    · intro b x hb
-      by_cases e : b = a
-      · subst e; simp at hb; subst hb; exact Or.inr ⟨w, rfl, by simp⟩
-      · simp [e] at hb
-        rcases hi.tcSrc b x hb with h | ⟨v, hv, hlv⟩
-        · exact Or.inl h
-        · have ev : v ≠ w := by intro ev; subst ev; rw [hl] at hlv; cases hlv
-          exact Or.inr ⟨v, hv, by simp [ev, hlv]⟩
-    · intro b x hx hb
-      by_cases e : b = a
-      · subst e; simp at hb; subst hb
-        have := hi.poolAlloc _ hx; rw [hi.rsvNotAlloc] at this; cases this
-      · simp [e] at hb; exact hi.poolFree b x hx hb
-    · intro b c x hb hc
-      by_cases eb : b = a <;> by_cases ec : c = a
-      · rw [eb, ec]
-      · subst eb; simp [ec] at hb hc; subst hb; exact absurd hc (rfree c)
-      · subst ec; simp [eb] at hb hc; subst hc; exact absurd hb (rfree b)
-      · simp [eb, ec] at hb hc; exact hi.uniq b c x hb hc
-    · intro x hx
-      rcases hi.conserv x hx with h | ⟨b, hb⟩
-      · exact Or.inl h
-      · have e : b ≠ a := by intro e; subst e; rw [hn] at hb; cases hb
-        exact Or.inr ⟨b, by simp [e, hb]⟩
-    · intro b hb
-      by_cases e : b = a
-      · subst e; simp at hb
-      · simp [e] at hb ⊢; exact hi.deadBare b hb
-    · intro v b hv
-      by_cases ev : v = w
-      · subst ev; simp at hv; subst hv; simp
-      · simp [ev] at hv
-        have ⟨h1, h2, h3, h4⟩ := hi.loanHeld v b hv
-        have e : b ≠ a := by intro e; subst e; rw [h2] at hr; cases hr
-        simp [e]; exact ⟨h1, h2, h3, h4⟩
+    have rfree : forall b, s.tc b = some (s.rsv w) -> False := fun b hb =>
+      nomatch hl.symm.trans (rsv_owner hi hb)
+    refine Inv.mk hi.rsvInj hi.rsvNotAlloc hi.poolAlloc ?_ ?_
+      (uniq_upd hi.uniq fun _ b h => by cases h; exact rfree b) ?_ (dead_upd hi.deadBare nofun) ?_
+    . intro b x hb; by_cases e : b = a <;> simp [e] at hb
+      . subst hb; exact Or.inr (.intro w (And.intro rfl (by simp [e])))
+      . refine (hi.tcSrc b x hb).imp id fun h => h.elim fun v hv => .intro v (And.intro hv.1 ?_)
+        have ev : Not (v = w) := by intro ev; subst ev; rw [hl] at hv; exact nomatch hv.2
+        simp [ev, hv.2]
+    . intro b x hx hb; by_cases e : b = a <;> simp [e] at hb
+      . subst hb; exact nomatch (hi.rsvNotAlloc w).symm.trans (hi.poolAlloc _ hx)
+      . exact hi.poolFree b x hx hb
+    . intro x hx
+      refine (hi.conserv x hx).imp id fun h => h.elim fun b hb => .intro b ?_
+      exact upd_keep _ hb fun h => nomatch hn.symm.trans h
+    . intro v b hv; by_cases ev : v = w
+      . subst ev; simp at hv; subst hv; simp
+      . simp [ev] at hv
+        have h := hi.loanHeld v b hv
+        have e : Not (b = a) := by intro e; subst e; rw [h.2.1] at hr; cases hr
+        simp [e]; exact h
   | resume w a t hr ht =>
-    refine ⟨hi.rsvInj, hi.rsvNotAlloc, hi.poolAlloc, hi.tcSrc, hi.poolFree, hi.uniq,
-      hi.conserv, ?_, ?_⟩
-    · intro b hb
-      by_cases e : b = a
-      · subst e; simp at hb
-      · simp [e] at hb; exact hi.deadBare b hb
-    · intro v b hv
-      have ⟨h1, h2, h3, h4⟩ := hi.loanHeld v b hv
-      have e : b ≠ a := by intro e; subst e; rw [h2] at hr; cases hr
-      simp [e]; exact ⟨h1, h2, h3, h4⟩
+    exact { hi with deadBare := dead_upd1 hi.deadBare nofun,
+                    loanHeld := loan_keep hi (not_loan_st hi hr) fun b e => by simp [e] }
   | preempt a hr hk =>
-    refine ⟨hi.rsvInj, hi.rsvNotAlloc, hi.poolAlloc, hi.tcSrc, hi.poolFree, hi.uniq,
-      hi.conserv, ?_, ?_⟩
-    · intro b hb
-      by_cases e : b = a
-      · subst e; simp at hb
-      · simp [e] at hb; exact hi.deadBare b hb
-    · intro v b hv
-      have ⟨h1, h2, h3, h4⟩ := hi.loanHeld v b hv
-      have e : b ≠ a := by intro e; subst e; rw [h3] at hk; cases hk
-      simp [e]; exact ⟨h1, h2, h3, h4⟩
+    exact { hi with deadBare := dead_upd1 hi.deadBare nofun,
+                    loanHeld := loan_keep hi (not_loan_k hi hk) fun b e => by simp [e] }
   | parkKeep a hr hk =>
-    refine ⟨hi.rsvInj, hi.rsvNotAlloc, hi.poolAlloc, hi.tcSrc, hi.poolFree, hi.uniq,
-      hi.conserv, ?_, ?_⟩
-    · intro b hb
-      by_cases e : b = a
-      · subst e; simp at hb
-      · simp [e] at hb; exact hi.deadBare b hb
-    · intro v b hv
-      have ⟨h1, h2, h3, h4⟩ := hi.loanHeld v b hv
-      have e : b ≠ a := by intro e; subst e; rw [h3] at hk; cases hk
-      simp [e]; exact ⟨h1, h2, h3, h4⟩
-  | detach a t hr hk ht =>
-    have notLoan : ∀ v, s.loan v ≠ some a := by
-      intro v hv; have := (hi.loanHeld v a hv).2.2.1; rw [hk] at this; cases this
-    have tAlloc : s.alloc t = true := by
-      rcases hi.tcSrc a t ht with h | ⟨v, _, hv⟩
-      · exact h
-      · exact absurd hv (notLoan v)
-    refine ⟨hi.rsvInj, hi.rsvNotAlloc, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-    · intro x hx
-      by_cases ex : x = t
-      · subst ex; exact tAlloc
-      · simp [ex] at hx; exact hi.poolAlloc x hx
-    · intro b x hb
-      by_cases e : b = a
-      · subst e; simp at hb
-      · simp [e] at hb; exact hi.tcSrc b x hb
-    · intro b x hx hb
-      by_cases e : b = a
-      · subst e; simp at hb
-      · simp [e] at hb
-        by_cases ex : x = t
-        · subst ex; exact e (hi.uniq b a x hb ht)
-        · simp [ex] at hx; exact hi.poolFree b x hx hb
-    · intro b c x hb hc
-      by_cases eb : b = a
-      · subst eb; simp at hb
-      · by_cases ec : c = a
-        · subst ec; simp at hc
-        · simp [eb, ec] at hb hc; exact hi.uniq b c x hb hc
-    · intro x hx
-      by_cases ex : x = t
-      · subst ex; exact Or.inl (by simp)
-      · rcases hi.conserv x hx with h | ⟨b, hb⟩
-        · exact Or.inl (by simp [ex, h])
-        · have e : b ≠ a := by
-            intro e; subst e; rw [ht] at hb; cases hb; exact ex rfl
-          exact Or.inr ⟨b, by simp [e, hb]⟩
-    · intro b hb
-      by_cases e : b = a
-      · subst e; simp
-      · simp [e] at hb ⊢; exact hi.deadBare b hb
-    · intro v b hv
-      have ⟨h1, h2, h3, h4⟩ := hi.loanHeld v b hv
-      have e : b ≠ a := by intro e; subst e; exact notLoan v hv
-      simp [e]; exact ⟨h1, h2, h3, h4⟩
+    exact { hi with deadBare := dead_upd1 hi.deadBare nofun,
+                    loanHeld := loan_keep hi (not_loan_k hi hk) fun b e => by simp [e] }
+  | detach a t hr hk ht => exact inv_rel hi .waiting ht (not_loan_k hi hk)
   | wake a hw =>
-    refine ⟨hi.rsvInj, hi.rsvNotAlloc, hi.poolAlloc, hi.tcSrc, hi.poolFree, hi.uniq,
-      hi.conserv, ?_, ?_⟩
-    · intro b hb
-      by_cases e : b = a
-      · subst e; simp at hb
-      · simp [e] at hb; exact hi.deadBare b hb
-    · intro v b hv
-      have ⟨h1, h2, h3, h4⟩ := hi.loanHeld v b hv
-      have e : b ≠ a := by intro e; subst e; rw [h2] at hw; cases hw
-      simp [e]; exact ⟨h1, h2, h3, h4⟩
+    exact { hi with deadBare := dead_upd1 hi.deadBare nofun,
+                    loanHeld := loan_keep hi (not_loan_st hi hw) fun b e => by simp [e] }
   | kill a hd =>
-    refine ⟨hi.rsvInj, hi.rsvNotAlloc, hi.poolAlloc, hi.tcSrc, hi.poolFree, hi.uniq,
-      hi.conserv, ?_, ?_⟩
-    · intro b hb
+    refine { hi with deadBare := dead_upd1 hi.deadBare fun h => absurd ?_ hd, loanHeld := ?_ }
+    . split at h; cases h; exact h
+    . intro v b hv; have h := hi.loanHeld v b hv
       by_cases e : b = a
-      · subst e
-        simp at hb
-        by_cases hw : s.st b = .waiting
-        · simp [hw] at hb
-        · simp [hw] at hb; exact absurd hb hd
-      · simp [e] at hb; exact hi.deadBare b hb
-    · intro v b hv
-      have ⟨h1, h2, h3, h4⟩ := hi.loanHeld v b hv
-      by_cases e : b = a
-      · subst e; simp [h2, h1, h4]
-      · simp [e]; exact ⟨h1, h2, h3, h4⟩
+      . subst e; simp [h.1, h.2.1, h.2.2.2]
+      . simp [e]; exact h
   | reapPool w a t hr ho ht hne =>
-    have notLoan : ∀ v, s.loan v ≠ some a := by
-      intro v hv
-      have ⟨h1, _, _, h4⟩ := hi.loanHeld v a hv
-      rw [ht] at h1; cases h1; rw [ho] at h4; subst h4; exact hne rfl
-    have tAlloc : s.alloc t = true := by
-      rcases hi.tcSrc a t ht with h | ⟨v, _, hv⟩
-      · exact h
-      · exact absurd hv (notLoan v)
-    refine ⟨hi.rsvInj, hi.rsvNotAlloc, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-    · intro x hx
-      by_cases ex : x = t
-      · subst ex; exact tAlloc
-      · simp [ex] at hx; exact hi.poolAlloc x hx
-    · intro b x hb
-      by_cases e : b = a
-      · subst e; simp at hb
-      · simp [e] at hb; exact hi.tcSrc b x hb
-    · intro b x hx hb
-      by_cases e : b = a
-      · subst e; simp at hb
-      · simp [e] at hb
-        by_cases ex : x = t
-        · subst ex; exact e (hi.uniq b a x hb ht)
-        · simp [ex] at hx; exact hi.poolFree b x hx hb
-    · intro b c x hb hc
-      by_cases eb : b = a
-      · subst eb; simp at hb
-      · by_cases ec : c = a
-        · subst ec; simp at hc
-        · simp [eb, ec] at hb hc; exact hi.uniq b c x hb hc
-    · intro x hx
-      by_cases ex : x = t
-      · subst ex; exact Or.inl (by simp)
-      · rcases hi.conserv x hx with h | ⟨b, hb⟩
-        · exact Or.inl (by simp [ex, h])
-        · have e : b ≠ a := by
-            intro e; subst e; rw [ht] at hb; cases hb; exact ex rfl
-          exact Or.inr ⟨b, by simp [e, hb]⟩
-    · intro b hb
-      by_cases e : b = a
-      · subst e; simp
-      · simp [e] at hb ⊢; exact hi.deadBare b hb
-    · intro v b hv
-      have ⟨h1, h2, h3, h4⟩ := hi.loanHeld v b hv
-      have e : b ≠ a := by intro e; subst e; exact notLoan v hv
-      simp [e]; exact ⟨h1, h2, h3, h4⟩
+    refine inv_rel hi .dead ht fun v hv => hne ?_
+    have h := hi.loanHeld v a hv
+    rw [ht] at h; subst ho; rw [h.2.2.2]; exact Option.some.inj h.1
   | reapReserve w a hr ho ht =>
-    have own : s.loan w = some a := by
-      rcases hi.tcSrc a _ ht with h | ⟨v, hv, hlv⟩
-      · rw [hi.rsvNotAlloc] at h; cases h
-      · have := hi.rsvInj _ _ hv; subst this; exact hlv
-    refine ⟨hi.rsvInj, hi.rsvNotAlloc, hi.poolAlloc, ?_, ?_, ?_, ?_, ?_, ?_⟩
-    · intro b x hb
-      by_cases e : b = a
-      · subst e; simp at hb
-      · simp [e] at hb
-        rcases hi.tcSrc b x hb with h | ⟨v, hv, hlv⟩
-        · exact Or.inl h
-        · have ev : v ≠ w := by intro ev; subst ev; rw [own] at hlv; cases hlv; exact e rfl
-          exact Or.inr ⟨v, hv, by simp [ev, hlv]⟩
-    · intro b x hx hb
-      by_cases e : b = a
-      · subst e; simp at hb
-      · simp [e] at hb; exact hi.poolFree b x hx hb
-    · intro b c x hb hc
-      by_cases eb : b = a
-      · subst eb; simp at hb
-      · by_cases ec : c = a
-        · subst ec; simp at hc
-        · simp [eb, ec] at hb hc; exact hi.uniq b c x hb hc
-    · intro x hx
-      rcases hi.conserv x hx with h | ⟨b, hb⟩
-      · exact Or.inl h
-      · have e : b ≠ a := by
-          intro e; subst e; rw [ht] at hb; cases hb; rw [hi.rsvNotAlloc] at hx; cases hx
-        exact Or.inr ⟨b, by simp [e, hb]⟩
-    · intro b hb
-      by_cases e : b = a
-      · subst e; simp
-      · simp [e] at hb ⊢; exact hi.deadBare b hb
-    · intro v b hv
-      by_cases ev : v = w
-      · subst ev; simp at hv
-      · simp [ev] at hv
-        have ⟨h1, h2, h3, h4⟩ := hi.loanHeld v b hv
-        have e : b ≠ a := by
-          intro e; subst e; rw [ht] at h1
-          exact ev (hi.rsvInj _ _ (Option.some.inj h1).symm)
-        simp [e]; exact ⟨h1, h2, h3, h4⟩
+    have own := rsv_owner hi ht
+    refine Inv.mk hi.rsvInj hi.rsvNotAlloc hi.poolAlloc ?_ ?_ (uniq_upd hi.uniq fun _ _ h => nomatch h) ?_
+      (dead_upd hi.deadBare fun _ => rfl) ?_
+    . intro b x hb; by_cases e : b = a <;> simp [e] at hb
+      refine (hi.tcSrc b x hb).imp id fun h => h.elim fun v hv => .intro v (And.intro hv.1 ?_)
+      have ev : Not (v = w) := by intro ev; subst ev; rw [own] at hv; cases hv.2; exact e rfl
+      simp [ev, hv.2]
+    . intro b x hx hb; by_cases e : b = a <;> simp [e] at hb; exact hi.poolFree b x hx hb
+    . intro x hx
+      refine (hi.conserv x hx).imp id fun h => h.elim fun b hb => .intro b (upd_keep _ hb fun h => ?_)
+      rw [ht] at h; cases h; exact nomatch (hi.rsvNotAlloc w).symm.trans hx
+    . intro v b hv; by_cases ev : v = w <;> simp [ev] at hv
+      have h := hi.loanHeld v b hv
+      have e : Not (b = a) := by
+        intro e; subst e; rw [ht] at h; exact ev (hi.rsvInj _ _ (Option.some.inj h.1).symm)
+      simp [e]; exact h
   | reapBare a hr ht =>
-    refine ⟨hi.rsvInj, hi.rsvNotAlloc, hi.poolAlloc, hi.tcSrc, hi.poolFree, hi.uniq,
-      hi.conserv, ?_, ?_⟩
-    · intro b hb
-      by_cases e : b = a
-      · subst e; exact ht
-      · simp [e] at hb; exact hi.deadBare b hb
-    · intro v b hv
-      have ⟨h1, h2, h3, h4⟩ := hi.loanHeld v b hv
-      have e : b ≠ a := by intro e; subst e; rw [ht] at h1; cases h1
-      simp [e]; exact ⟨h1, h2, h3, h4⟩
+    exact { hi with deadBare := dead_upd1 hi.deadBare fun _ => ht,
+                    loanHeld := loan_keep hi (fun w hw => nomatch ht.symm.trans (hi.loanHeld w a hw).1)
+                      fun b e => by simp [e] }
 
 theorem reachable_inv {s : State} (hs : Reachable s) : Inv s := by
   induction hs with
@@ -534,15 +359,12 @@ theorem reserve_only_for_teardown {s : State} (hs : Reachable s) {a w : Nat}
     s.pool (s.rsv w) = false ∧ s.loan w = some a ∧ s.killed a = true ∧
     s.st a = .running ∧ s.runOn a = w := by
   have hi := reachable_inv hs
-  have own : s.loan w = some a := by
-    rcases hi.tcSrc a _ ha with h | ⟨v, hv, hlv⟩
-    · rw [hi.rsvNotAlloc] at h; cases h
-    · have := hi.rsvInj _ _ hv; subst this; exact hlv
-  have ⟨_, h2, h3, h4⟩ := hi.loanHeld w a own
-  refine ⟨?_, own, h3, h2, h4⟩
+  have own := rsv_owner hi ha
+  have h := hi.loanHeld w a own
+  refine And.intro ?_ (And.intro own (And.intro h.2.2.1 (And.intro h.2.1 h.2.2.2)))
   cases hp : s.pool (s.rsv w) with
   | false => rfl
-  | true => have := hi.poolAlloc _ hp; rw [hi.rsvNotAlloc] at this; cases this
+  | true => exact nomatch (hi.rsvNotAlloc w).symm.trans (hi.poolAlloc _ hp)
 
 /-- Yield kind 6 returns the TC iff `act+32` goes `Some t -> None` on a live actor: such a step
     pools exactly `t`, and a TC enters the pool only when its owner unlinked it. -/
@@ -554,61 +376,27 @@ theorem detach_returns_tc {s s' : State} (hs : Reachable s) (hst : Step s s') {a
     cases hp : s.pool t with
     | false => rfl
     | true => exact absurd h0 (hi.poolFree a t hp)
-  refine ⟨hp0, ?_⟩
+  refine And.intro hp0 ?_
   cases hst with
-  | spawn b _ => simp [h0] at h1
-  | attachPool w b u _ hn _ =>
-    by_cases e : a = b
-    · subst e; simp at h1
-    · simp [e, h0] at h1
-  | attachFresh w b u _ hn _ _ =>
-    by_cases e : a = b
-    · subst e; simp at h1
-    · simp [e, h0] at h1
-  | attachReserve w b _ hn _ =>
-    by_cases e : a = b
-    · subst e; simp at h1
-    · simp [e, h0] at h1
-  | resume w b u _ _ => simp [h0] at h1
-  | preempt b _ _ => simp [h0] at h1
-  | parkKeep b _ _ => simp [h0] at h1
   | detach b u _ _ hu =>
     by_cases e : a = b
-    · subst e; rw [h0] at hu; cases hu; simp
-    · simp [e, h0] at h1
-  | wake b _ => simp [h0] at h1
-  | kill b _ => simp [h0] at h1
-  | reapPool w b u _ _ _ _ =>
-    by_cases e : a = b
-    · subst e; simp at live
-    · simp [e, h0] at h1
-  | reapReserve w b _ _ _ =>
-    by_cases e : a = b
-    · subst e; simp at live
-    · simp [e, h0] at h1
-  | reapBare b _ hu =>
-    by_cases e : a = b
-    · subst e; rw [h0] at hu; cases hu
-    · simp [h0] at h1
+    . subst e; rw [h0] at hu; cases hu; simp
+    . simp [e, h0] at h1
+  | _ => (try simp only [upd] at h1 live); (try split at h1) <;>
+    first | (simp [h0] at h1; done) | (subst_vars; simp at live)
 
 /-- The pool gains a TC only from its unique owner releasing `act+32` (detach or reap). -/
 theorem pool_gain_from_owner {s s' : State} (hst : Step s s') {t : Nat}
     (h0 : s.pool t = false) (h1 : s'.pool t = true) :
     ∃ a, s.tc a = some t ∧ s'.tc a = none := by
   cases hst with
-  | attachPool w b u _ _ _ =>
-    by_cases e : t = u
-    · subst e; simp at h1
-    · simp [e, h0] at h1
   | detach b u _ _ hu =>
-    by_cases e : t = u
-    · subst e; exact ⟨b, hu, by simp⟩
-    · simp [e, h0] at h1
+    by_cases e : t = u <;> simp [e, h0] at h1
+    subst e; exact .intro b (And.intro hu (by simp))
   | reapPool w b u _ _ hu _ =>
-    by_cases e : t = u
-    · subst e; exact ⟨b, hu, by simp⟩
-    · simp [e, h0] at h1
-  | _ => simp_all
+    by_cases e : t = u <;> simp [e, h0] at h1
+    subst e; exact .intro b (And.intro hu (by simp))
+  | _ => (try simp only [upd] at h1); (try split at h1) <;> simp_all
 
 /-- Re-attachment claims a pooled TC (removing it from the pool), a never-used chunk TC, or the
     worker reserve, which is loaned only to an actor marked for forced teardown. -/
@@ -619,30 +407,15 @@ theorem attach_source {s s' : State} (hs : Reachable s) (hst : Step s s') {a t :
   have _hi := reachable_inv hs
   cases hst with
   | attachPool w b u _ _ hp =>
-    by_cases e : a = b
-    · subst e; simp at h1; subst h1; exact Or.inl ⟨hp, by simp⟩
-    · simp [e, h0] at h1
+    by_cases e : a = b <;> simp [e, h0] at h1
+    subst e h1; exact Or.inl (And.intro hp (by simp))
   | attachFresh w b u _ _ ha _ =>
-    by_cases e : a = b
-    · subst e; simp at h1; subst h1; exact Or.inr (Or.inl ha)
-    · simp [e, h0] at h1
+    by_cases e : a = b <;> simp [e, h0] at h1
+    subst e h1; exact Or.inr (Or.inl ha)
   | attachReserve w b _ _ hl =>
-    by_cases e : a = b
-    · subst e; simp at h1; subst h1; exact Or.inr (Or.inr ⟨w, rfl, hl, by simp, by simp⟩)
-    · simp [e, h0] at h1
-  | detach b u _ _ _ =>
-    by_cases e : a = b
-    · subst e; simp at h1
-    · simp [e, h0] at h1
-  | reapPool w b u _ _ _ _ =>
-    by_cases e : a = b
-    · subst e; simp at h1
-    · simp [e, h0] at h1
-  | reapReserve w b _ _ _ =>
-    by_cases e : a = b
-    · subst e; simp at h1
-    · simp [e, h0] at h1
-  | _ => simp_all
+    by_cases e : a = b <;> simp [e, h0] at h1
+    subst e h1; exact Or.inr (Or.inr (.intro w (And.intro rfl (And.intro hl (by simp)))))
+  | _ => (try simp only [upd] at h1); (try split at h1) <;> simp [h0] at h1
 
 /-- Reaping the reserve holder unlinks the reserve without pooling it, so it is free for the
     worker's next reattach failure. -/
@@ -653,12 +426,9 @@ theorem reserve_returned_on_reap {s s' : State} (hs : Reachable s) {w a : Nat}
     Step s s' ∧ s'.loan w = none ∧ s'.pool (s.rsv w) = false ∧ ∀ b, s'.tc b ≠ some (s.rsv w) := by
   have hi := reachable_inv hs
   subst hst
-  refine ⟨Step.reapReserve s w a hr ho ht, by simp, ?_, ?_⟩
-  · exact (reserve_only_for_teardown hs ht).1
-  · intro b hb
-    by_cases e : b = a
-    · subst e; simp at hb
-    · simp [e] at hb; exact e (hi.uniq b a _ hb ht)
+  refine And.intro (Step.reapReserve s w a hr ho ht) (And.intro (by simp) (And.intro ?_ ?_))
+  . exact (reserve_only_for_teardown hs ht).1
+  . intro b hb; by_cases e : b = a <;> simp [e] at hb; exact e (hi.uniq b a _ hb ht)
 
 /-- Non-vacuity: two actors on one worker, where actor 1 detaches, re-attaches the pooled TC,
     detaches again, then hits reattach OOM, tears down on the reserve and is reaped. -/
@@ -674,31 +444,12 @@ theorem s0_init : Init s0 := by
 theorem detach_oom_teardown_reachable :
     ∃ s, Reachable s ∧ s.st 1 = .dead ∧ s.pool 7 = true ∧ s.loan 0 = none ∧
       s.tc 1 = none ∧ s.killed 1 = true := by
-  let s1 : State := { s0 with st := upd s0.st 1 .ready, killed := upd s0.killed 1 false }
-  let s2 : State := { s1 with st := upd s1.st 1 .running, tc := upd s1.tc 1 (some 7),
-                              alloc := upd s1.alloc 7 true, runOn := upd s1.runOn 1 0 }
-  let s3 : State := { s2 with st := upd s2.st 1 .waiting, tc := upd s2.tc 1 none,
-                              pool := upd s2.pool 7 true }
-  let s4 : State := { s3 with st := upd s3.st 1 .ready }
-  let s5 : State := { s4 with st := upd s4.st 1 .running, tc := upd s4.tc 1 (some (s4.rsv 0)),
-                              killed := upd s4.killed 1 true, loan := upd s4.loan 0 (some 1),
-                              runOn := upd s4.runOn 1 0 }
-  let s6 : State := { s5 with st := upd s5.st 1 .dead, tc := upd s5.tc 1 none,
-                              loan := upd s5.loan 0 none }
-  have r0 : Reachable s0 := Reachable.init _ s0_init
-  have r1 : Reachable s1 := Reachable.step _ _ r0 (Step.spawn s0 1 rfl)
-  have r2 : Reachable s2 :=
-    Reachable.step _ _ r1 (Step.attachFresh s1 0 1 7 (by simp [s1]) rfl rfl
-      (by intro v; simp [s1, s0]; omega))
-  have r3 : Reachable s3 :=
-    Reachable.step _ _ r2 (Step.detach s2 1 7 (by simp [s2]) (by simp [s2, s1]) (by simp [s2]))
-  have r4 : Reachable s4 := Reachable.step _ _ r3 (Step.wake s3 1 (by simp [s3]))
-  have r5 : Reachable s5 :=
-    Reachable.step _ _ r4 (Step.attachReserve s4 0 1 (by simp [s4]) (by simp [s4, s3]) rfl)
-  have r6 : Reachable s6 :=
-    Reachable.step _ _ r5 (Step.reapReserve s5 0 1 (by simp [s5]) (by simp [s5]) (by simp [s5]))
-  exact ⟨s6, r6, by simp [s6], by simp [s6, s5, s4, s3], by simp [s6], by simp [s6],
-    by simp [s6, s5]⟩
+  have r2 := Reachable.step _ _ (Reachable.step _ _ (Reachable.init _ s0_init) (Step.spawn s0 1 rfl))
+    (Step.attachFresh _ 0 1 7 rfl rfl rfl fun v h => by simp [s0] at h; omega)
+  have r4 := Reachable.step _ _ (Reachable.step _ _ r2 (Step.detach _ 1 7 rfl rfl rfl)) (Step.wake _ 1 rfl)
+  have r6 := Reachable.step _ _ (Reachable.step _ _ r4 (Step.attachReserve _ 0 1 rfl rfl rfl))
+    (Step.reapReserve _ 0 1 rfl rfl rfl)
+  exact .intro _ (And.intro r6 (And.intro rfl (And.intro rfl (And.intro rfl (And.intro rfl rfl)))))
 
 end TC
 
@@ -765,68 +516,40 @@ inductive Reachable : State → Prop where
 
 theorem step_inv {s t : State} (hi : Inv s) (st : Step s t) : Inv t := by
   cases st with
-  | deliver =>
-    refine ⟨hi.waitTok, ?_, hi.single, hi.tokWakes⟩
-    intro _ _; simp
-  | forceExit =>
-    refine ⟨hi.waitTok, ?_, hi.single, hi.tokWakes⟩
-    intro _ _; simp
+  | deliver => exact Inv.mk hi.waitTok (fun _ _ => Nat.succ_pos _) hi.single hi.tokWakes
+  | forceExit => exact Inv.mk hi.waitTok (fun _ _ => Nat.succ_pos _) hi.single hi.tokWakes
   | check h =>
     by_cases c : (waiting s.phase && s.tok) = true
-    · rw [ifT c]
-      have ⟨_, hw⟩ := hi.waitTok (by simp at c; simp [c])
-      refine ⟨?_, ?_, ?_, ?_⟩
-      · intro hw'; simp [waiting] at hw'
-      · intro hp; cases hp
-      · simp [hw]
-      · intro ht; cases ht
-    · rw [ifF c]
-      refine ⟨hi.waitTok, ?_, hi.single, hi.tokWakes⟩
-      intro hp hm
+    . rw [ifT c]
+      have hw := (hi.waitTok (by simp at c; simp [c])).2
+      exact Inv.mk (fun h => by simp [waiting] at h) nofun (by simp [hw]) nofun
+    . rw [ifF c]
+      refine Inv.mk hi.waitTok (fun hp hm => ?_) hi.single hi.tokWakes
       simp only at hp hm
       have := (hi.waitTok (by simp [waiting, hp])).1
       simp [hp, waiting, this] at c
-  | publish h =>
-    refine ⟨?_, ?_, ?_, ?_⟩
-    · intro _; simp
-    · intro hp; cases hp
-    · simp
-    · intro _; rfl
+  | publish h => exact Inv.mk (fun _ => by simp) nofun (by simp) (fun _ => rfl)
   | recheck h =>
-    have ⟨ht, hw⟩ := hi.waitTok (by simp [waiting, h])
+    have hw := hi.waitTok (by simp [waiting, h])
     by_cases c : (decide (0 < s.mbox) || s.kill) = true
-    · rw [ifT c, ifT ht]
-      refine ⟨?_, ?_, ?_, ?_⟩
-      · intro hw'; simp [waiting] at hw'
-      · intro hp; cases hp
-      · simp [hw]
-      · intro ht'; cases ht'
-    · rw [ifF c]
-      refine ⟨?_, ?_, hi.single, hi.tokWakes⟩
-      · intro _; exact ⟨ht, hw⟩
-      · intro _ hm
-        simp only at hm
-        simp at c
-        rcases hm with hm | hm
-        · omega
-        · rw [c.2] at hm; cases hm
-  | resume h =>
-    refine ⟨?_, ?_, hi.single, hi.tokWakes⟩
-    · intro hw'; simp [waiting] at hw'
-    · intro hp; cases hp
+    . rw [ifT c, ifT hw.1]
+      exact Inv.mk (fun h => by simp [waiting] at h) nofun (by simp [hw.2]) nofun
+    . rw [ifF c]
+      refine Inv.mk (fun _ => hw) (fun _ hm => ?_) hi.single hi.tokWakes
+      simp only at hm; simp at c
+      rcases hm with hm | hm
+      . omega
+      . rw [c.2] at hm; cases hm
+  | resume h => exact Inv.mk (fun h => by simp [waiting] at h) nofun hi.single hi.tokWakes
   | consume h hm =>
-    refine ⟨?_, ?_, hi.single, hi.tokWakes⟩
-    · intro hw'; simp [waiting, h] at hw'
-    · intro hp; rw [h] at hp; cases hp
+    exact Inv.mk (fun h' => by simp [waiting, h] at h') (fun hp => by rw [h] at hp; cases hp)
+      hi.single hi.tokWakes
 
 theorem reachable_inv {s : State} (hs : Reachable s) : Inv s := by
   induction hs with
   | init =>
-    refine ⟨?_, ?_, ?_, ?_⟩
-    · intro h; simp [init, waiting] at h
-    · intro h; simp [init] at h
-    · simp [init]
-    · intro h; simp [init] at h
+    exact Inv.mk (fun h => by simp [init, waiting] at h) (fun h => by simp [init] at h) (by simp [init])
+      (fun h => by simp [init] at h)
   | step s t _ st ih => exact step_inv ih st
 
 /-- No lost wakeup: a committed park with mail or a kill flag pending always has a producer
@@ -900,34 +623,14 @@ inductive NFReachable : NFState → Prop where
 theorem no_fence_loses_wakeup :
     ∃ s, NFReachable s ∧ s.phase = .asleep ∧ 0 < s.mbox ∧ s.pending = 0 ∧
       ∀ t, NFStep s t → t.phase = .asleep := by
-  let a : NFState := { phase := .run, mbox := 0, kill := false, pending := 0, snap := false }
-  let b : NFState := { a with snap := decide (0 < a.mbox) || a.kill }
-  let c : NFState := { b with mbox := b.mbox + 1, pending := b.pending + 1 }
-  let d : NFState := { c with pending := c.pending - 1 }
-  let e : NFState := { d with phase := .stored }
-  let f : NFState := { e with phase := .asleep }
-  have ra : NFReachable a := NFReachable.init
-  have rb : NFReachable b := NFReachable.step _ _ ra (NFStep.earlyLoad a rfl)
-  have rc : NFReachable c := NFReachable.step _ _ rb (NFStep.deliver b)
-  have rd : NFReachable d := by
-    have := NFStep.check c (by simp [c, b, a])
-    have hc : ¬ (c.phase = .stored ∨ c.phase = .asleep) := by simp [c, b, a]
-    rw [ifF hc] at this
-    exact NFReachable.step _ _ rc this
-  have re : NFReachable e := NFReachable.step _ _ rd (NFStep.publish d rfl)
-  have rf : NFReachable f := by
-    have := NFStep.recheckStale e rfl
-    have hs : e.snap = false := by simp [e, d, c, b, a]
-    rw [hs] at this
-    exact NFReachable.step _ _ re this
-  refine ⟨f, rf, rfl, by simp [f, e, d, c, b, a], by simp [f, e, d, c, b, a], ?_⟩
+  have r := NFReachable.step _ _ (NFReachable.step _ _ (NFReachable.step _ _ (NFReachable.step _ _
+    (NFReachable.step _ _ NFReachable.init (NFStep.earlyLoad _ rfl)) (NFStep.deliver _))
+    (NFStep.check _ (by decide))) (NFStep.publish _ rfl)) (NFStep.recheckStale _ rfl)
+  refine .intro _ (And.intro r (And.intro rfl (And.intro (by decide) (And.intro rfl ?_))))
   intro t ht
   cases ht with
   | deliver => rfl
-  | check h => simp [f, e, d, c, b, a] at h
-  | earlyLoad h => cases h
-  | publish h => cases h
-  | recheckStale h => cases h
+  | _ h => exact absurd h (by decide)
 
 end Wake
 
@@ -1005,110 +708,78 @@ inductive Reachable : State → Prop where
   | init : Reachable init
   | step (s t : State) (hs : Reachable s) (st : Step s t) : Reachable t
 
+private theorem drop_owned {l : Loc} {a x : Nat} : drop l a = .owned x <-> l = .owned x /\ Not (x = a) := by
+  unfold drop
+  by_cases h : l = .owned a \/ l = .transit a
+  . simp only [h, ite_true]; rcases h with h | h <;> subst h <;> simp [eq_comm]
+  . simp only [h, ite_false]; constructor
+    . intro e; subst e; exact And.intro rfl fun e => h (Or.inl (by rw [e]))
+    . exact And.left
+
+private theorem drop_transit {l : Loc} {a x : Nat} :
+    drop l a = .transit x <-> l = .transit x /\ Not (x = a) := by
+  unfold drop
+  by_cases h : l = .owned a \/ l = .transit a
+  . simp only [h, ite_true]; rcases h with h | h <;> subst h <;> simp [eq_comm]
+  . simp only [h, ite_false]; constructor
+    . intro e; subst e; exact And.intro rfl fun e => h (Or.inr (by rw [e]))
+    . exact And.left
+
+private theorem inv_at {s : State} (hi : Inv s) {b : Nat} {L : Loc} {H M : Nat -> Nat -> Bool}
+    (hH : forall a y, Not (y = b) -> H a y = s.heap a y) (hM : forall a y, Not (y = b) -> M a y = s.mbox a y)
+    (hHb : forall a, H a b = decide (L = .owned a)) (hMb : forall a, M a b = decide (L = .transit a))
+    (hL : forall a, (L = .owned a \/ L = .transit a) -> s.alive a = true) :
+    Inv { s with heap := H, mbox := M, loc := upd s.loc b L } := by
+  refine Inv.mk (fun a y => ?_) (fun a y => ?_) (fun a y hy => ?_) <;> dsimp only at * <;>
+    by_cases e : y = b
+  . subst e; simp only [upd_same]; exact hHb a
+  . simp only [hH a y e, hi.heapEq, upd_other _ _ e]
+  . subst e; simp only [upd_same]; exact hMb a
+  . simp only [hM a y e, hi.mboxEq, upd_other _ _ e]
+  . subst e; rw [upd_same] at hy; exact hL a hy
+  . rw [upd_other _ _ e] at hy; exact hi.liveOwner a y hy
+
 theorem step_inv {s t : State} (hi : Inv s) (st : Step s t) : Inv t := by
   have hH := hi.heapEq
   have hM := hi.mboxEq
   cases st with
   | spawn a h =>
-    refine ⟨hi.heapEq, hi.mboxEq, ?_⟩
-    intro x b hx
+    refine Inv.mk hi.heapEq hi.mboxEq fun x b hx => ?_
     by_cases e : x = a
-    · subst e; simp
-    · simp [e]; exact hi.liveOwner x b hx
+    . subst e; simp
+    . simp [e]; exact hi.liveOwner x b hx
   | alloc a b h hf =>
-    refine ⟨?_, ?_, ?_⟩
-    · intro x y
-      by_cases ey : y = b <;> by_cases ex : x = a <;> simp [ey, ex, hH, hf, upd] <;> (try subst ey) <;> (first | omega | (simp_all; done) | (simp_all <;> omega))
-    · intro x y
-      by_cases ey : y = b <;> simp [ey, hM, upd] <;> (try subst ey) <;> (first | omega | (simp_all; done) | (simp_all <;> omega))
-    · intro x y hx
-      by_cases ey : y = b
-      · subst ey; simp at hx; rw [← hx]; exact h
-      · simp [ey] at hx; exact hi.liveOwner x y hx
+    refine inv_at hi (fun x y e => by simp [e]) (fun _ _ _ => rfl) (fun x => ?_) (fun x => by simp [hM, hf])
+      (fun x hx => by simp at hx; rw [<- hx]; exact h)
+    by_cases e : x = a <;> simp [e, hH, hf] <;> exact fun h => e h.symm
   | sendLive a q b h hb hq =>
     have hl : s.loc b = .owned a := (hi.heapLoc a b).1 hb
-    refine ⟨?_, ?_, ?_⟩
-    · intro x y
-      by_cases ey : y = b <;> simp [ey, hH, upd] <;> (try subst ey) <;> (first | omega | (simp_all; done) | (simp_all <;> omega))
-    · intro x y
-      by_cases ey : y = b <;> by_cases ex : x = q <;> simp [ey, ex, hM, upd] <;> (try subst ey) <;> (first | omega | (simp_all; done) | (simp_all <;> omega))
-    · intro x y hx
-      by_cases ey : y = b
-      · subst ey; simp at hx; rw [← hx]; exact hq
-      · simp [ey] at hx; exact hi.liveOwner x y hx
+    refine inv_at hi (fun x y e => by simp [e]) (fun x y e => by simp [e]) (fun x => ?_) (fun x => ?_)
+      (fun x hx => by simp at hx; rw [<- hx]; exact hq)
+    . by_cases e : x = a <;> simp [e, hH, hl] <;> exact fun h => e h.symm
+    . by_cases e : x = q <;> simp [e, hM, hl] <;> exact fun h => e h.symm
   | sendDead a q b h hb hq =>
     have hl : s.loc b = .owned a := (hi.heapLoc a b).1 hb
-    refine ⟨?_, ?_, ?_⟩
-    · intro x y
-      by_cases ey : y = b <;> simp [ey, hH, upd] <;> (try subst ey) <;> (first | omega | (simp_all; done) | (simp_all <;> omega))
-    · intro x y
-      by_cases ey : y = b <;> simp [ey, hM, upd] <;> (try subst ey) <;> (first | omega | (simp_all; done) | (simp_all <;> omega))
-    · intro x y hx
-      by_cases ey : y = b
-      · subst ey; simp at hx
-      · simp [ey] at hx; exact hi.liveOwner x y hx
+    refine inv_at hi (fun x y e => by simp [e]) (fun _ _ _ => rfl) (fun x => ?_) (fun x => by simp [hM, hl])
+      (fun x hx => by simp at hx)
+    by_cases e : x = a <;> simp [e, hH, hl] <;> exact fun h => e h.symm
   | recv q b h hb =>
     have hl : s.loc b = .transit q := (hi.mboxLoc q b).1 hb
-    refine ⟨?_, ?_, ?_⟩
-    · intro x y
-      by_cases ey : y = b <;> by_cases ex : x = q <;> simp [ey, ex, hH, upd] <;> (try subst ey) <;> (first | omega | (simp_all; done) | (simp_all <;> omega))
-    · intro x y
-      by_cases ey : y = b <;> simp [ey, hM, upd] <;> (try subst ey) <;> (first | omega | (simp_all; done) | (simp_all <;> omega))
-    · intro x y hx
-      by_cases ey : y = b
-      · subst ey; simp at hx; rw [← hx]; exact h
-      · simp [ey] at hx; exact hi.liveOwner x y hx
+    refine inv_at hi (fun x y e => by simp [e]) (fun x y e => by simp [e]) (fun x => ?_) (fun x => ?_)
+      (fun x hx => by simp at hx; rw [<- hx]; exact h)
+    . by_cases e : x = q <;> simp [e, hH, hl] <;> exact fun h => e h.symm
+    . by_cases e : x = q <;> simp [e, hM, hl] <;> exact fun h => e h.symm
   | free a b h hb =>
     have hl : s.loc b = .owned a := (hi.heapLoc a b).1 hb
-    refine ⟨?_, ?_, ?_⟩
-    · intro x y
-      by_cases ey : y = b <;> simp [ey, hH, upd] <;> (try subst ey) <;> (first | omega | (simp_all; done) | (simp_all <;> omega))
-    · intro x y
-      by_cases ey : y = b <;> simp [ey, hM, upd] <;> (try subst ey) <;> (first | omega | (simp_all; done) | (simp_all <;> omega))
-    · intro x y hx
-      by_cases ey : y = b
-      · subst ey; simp at hx
-      · simp [ey] at hx; exact hi.liveOwner x y hx
+    refine inv_at hi (fun x y e => by simp [e]) (fun _ _ _ => rfl) (fun x => ?_) (fun x => by simp [hM, hl])
+      (fun x hx => by simp at hx)
+    by_cases e : x = a <;> simp [e, hH, hl] <;> exact fun h => e h.symm
   | crash a h =>
-    refine ⟨?_, ?_, ?_⟩
-    · intro x y
-      by_cases ex : x = a
-      · subst ex
-        simp only [upd_same]
-        show false = decide (drop (s.loc y) x = .owned x)
-        unfold drop
-        by_cases d : s.loc y = .owned x ∨ s.loc y = .transit x
-        · simp [d]
-        · simp [d]; intro hc; exact d (Or.inl hc)
-      · simp only [upd_other _ _ ex]
-        rw [hH]
-        unfold drop
-        by_cases d : s.loc y = .owned a ∨ s.loc y = .transit a
-        · rcases d with d | d <;> simp [d, Ne.symm ex]
-        · simp [d]
-    · intro x y
-      by_cases ex : x = a
-      · subst ex
-        simp only [upd_same]
-        show false = decide (drop (s.loc y) x = .transit x)
-        unfold drop
-        by_cases d : s.loc y = .owned x ∨ s.loc y = .transit x
-        · simp [d]
-        · simp [d]; intro hc; exact d (Or.inr hc)
-      · simp only [upd_other _ _ ex]
-        rw [hM]
-        unfold drop
-        by_cases d : s.loc y = .owned a ∨ s.loc y = .transit a
-        · rcases d with d | d <;> simp [d, Ne.symm ex]
-        · simp [d]
-    · intro x y hx
-      unfold drop at hx
-      by_cases d : s.loc y = .owned a ∨ s.loc y = .transit a
-      · simp [d] at hx
-      · simp [d] at hx
-        have hxa : x ≠ a := by
-          intro e; subst e; exact d hx
-        simp [hxa]; exact hi.liveOwner x y hx
+    refine Inv.mk (fun x y => ?_) (fun x y => ?_) (fun x y hx => ?_)
+    . by_cases ex : x = a <;> simp [ex, drop_owned, hH]
+    . by_cases ex : x = a <;> simp [ex, drop_transit, hM]
+    . simp only [drop_owned, drop_transit] at hx
+      rcases hx with hx | hx <;> simp [hx.2] <;> exact hi.liveOwner x y (by simp [hx.1])
 
 theorem reachable_inv {s : State} (hs : Reachable s) : Inv s := by
   induction hs with
@@ -1120,16 +791,9 @@ theorem single_owner {s : State} (hs : Reachable s) {a a' q b : Nat} :
     (s.heap a b = true → s.heap a' b = true → a = a') ∧
     (s.heap a b = true → s.mbox q b = false) := by
   have hi := reachable_inv hs
-  refine ⟨fun h1 h2 => ?_, fun h1 => ?_⟩
-  · have e1 := (hi.heapLoc a b).1 h1
-    have e2 := (hi.heapLoc a' b).1 h2
-    rw [e1] at e2; cases e2; rfl
-  · cases hm : s.mbox q b with
-    | false => rfl
-    | true =>
-      have e1 := (hi.heapLoc a b).1 h1
-      have e2 := (hi.mboxLoc q b).1 hm
-      rw [e1] at e2; cases e2
+  refine And.intro (fun h1 h2 => ?_) (fun h1 => ?_)
+  . exact Loc.owned.inj (((hi.heapLoc a b).1 h1).symm.trans ((hi.heapLoc a' b).1 h2))
+  . simp [hi.mboxEq, (hi.heapLoc a b).1 h1]
 
 /-- No leak: a dead actor (a dead PID or a crashed receiver) owns no buffer and has none in
     flight, so every buffer it held or was sent has been reclaimed. -/
@@ -1138,29 +802,18 @@ theorem dead_owns_nothing {s : State} (hs : Reachable s) {a b : Nat} (hd : s.ali
   have hi := reachable_inv hs
   have h1 : s.loc b ≠ .owned a := fun h => by rw [hi.liveOwner a b (Or.inl h)] at hd; cases hd
   have h2 : s.loc b ≠ .transit a := fun h => by rw [hi.liveOwner a b (Or.inr h)] at hd; cases hd
-  refine ⟨h1, h2, ?_, ?_⟩
-  · cases hh : s.heap a b with
-    | false => rfl
-    | true => exact absurd ((hi.heapLoc a b).1 hh) h1
-  · cases hh : s.mbox a b with
-    | false => rfl
-    | true => exact absurd ((hi.mboxLoc a b).1 hh) h2
+  exact And.intro h1 (And.intro h2 (And.intro (by simp [hi.heapEq, h1]) (by simp [hi.mboxEq, h2])))
 
 /-- Sending to a dead PID reclaims the buffer instead of stranding it. -/
 theorem dead_pid_send_reclaims {s : State} (hs : Reachable s) {a q b : Nat}
     (h : s.alive a = true) (hb : s.heap a b = true) (hq : s.alive q = false) :
     ∃ t, Step s t ∧ t.loc b = .reclaimed ∧ ∀ x, t.heap x b = false ∧ t.mbox x b = false := by
   have hi := reachable_inv hs
-  refine ⟨_, Step.sendDead s a q b h hb hq, by simp, fun x => ⟨?_, ?_⟩⟩
-  · show set2 s.heap a b false x b = false
-    rw [set2_apply]
-    by_cases ex : x = a
-    · simp [ex]
-    · simp [ex, hi.heapEq, (hi.heapLoc a b).1 hb]; intro he; exact ex he.symm
-  · show s.mbox x b = false
-    cases hm : s.mbox x b with
-    | false => rfl
-    | true => have := (hi.mboxLoc x b).1 hm; rw [(hi.heapLoc a b).1 hb] at this; cases this
+  have hl := (hi.heapLoc a b).1 hb
+  refine .intro _ (And.intro (Step.sendDead s a q b h hb hq) (And.intro (by simp) fun x => And.intro ?_ ?_))
+  . show set2 s.heap a b false x b = false
+    by_cases ex : x = a <;> simp [ex, hi.heapEq, hl] <;> exact fun h => ex h.symm
+  . show s.mbox x b = false; simp [hi.mboxEq, hl]
 
 /-- Receiver crash: every buffer it owned or had queued is reclaimed by the reap. -/
 theorem crash_reclaims {s t : State} (hs : Reachable s) {a b : Nat} (h : s.alive a = true)
@@ -1183,73 +836,24 @@ theorem reclaimed_final {s t : State} (hs : Reachable s) (hst : Step s t) {b : N
   have hi := reachable_inv hs
   cases hst with
   | spawn _ _ => exact hr
-  | alloc a c _ hf =>
-    by_cases e : b = c
-    · subst e; rw [hr] at hf; cases hf
-    · simp [e, hr]
-  | sendLive a q c _ hc _ =>
-    by_cases e : b = c
-    · subst e; rw [(hi.heapLoc a b).1 hc] at hr; cases hr
-    · simp [e, hr]
-  | sendDead a q c _ _ _ =>
-    by_cases e : b = c
-    · subst e; simp
-    · simp [e, hr]
-  | recv q c _ hc =>
-    by_cases e : b = c
-    · subst e; rw [(hi.mboxLoc q b).1 hc] at hr; cases hr
-    · simp [e, hr]
-  | free a c _ _ =>
-    by_cases e : b = c
-    · subst e; simp
-    · simp [e, hr]
   | crash a _ => show drop (s.loc b) a = .reclaimed; simp [drop, hr]
+  | _ =>
+    simp only [upd]; split
+    . subst_vars; first | rfl | simp_all [hi.heapLoc, hi.mboxLoc]
+    . exact hr
 
 /-- Non-vacuity: a buffer travels sender -> mailbox -> receiver, a second one is sent to a dead
     PID, and a third is queued when its receiver crashes; all ownership stays single. -/
 theorem linear_transfer_reachable :
     ∃ s, Reachable s ∧ s.loc 10 = .owned 2 ∧ s.loc 11 = .reclaimed ∧ s.loc 12 = .reclaimed := by
-  let s1 : State := { init with alive := upd init.alive 1 true }
-  let s2 : State := { s1 with alive := upd s1.alive 2 true }
-  let s3 : State := { s2 with alive := upd s2.alive 3 true }
-  let a10 : State := { s3 with heap := set2 s3.heap 1 10 true, loc := upd s3.loc 10 (.owned 1) }
-  let a11 : State := { a10 with heap := set2 a10.heap 1 11 true, loc := upd a10.loc 11 (.owned 1) }
-  let a12 : State := { a11 with heap := set2 a11.heap 1 12 true, loc := upd a11.loc 12 (.owned 1) }
-  let m10 : State := { a12 with heap := set2 a12.heap 1 10 false, mbox := set2 a12.mbox 2 10 true,
-                                loc := upd a12.loc 10 (.transit 2) }
-  let r10 : State := { m10 with mbox := set2 m10.mbox 2 10 false, heap := set2 m10.heap 2 10 true,
-                                loc := upd m10.loc 10 (.owned 2) }
-  let m12 : State := { r10 with heap := set2 r10.heap 1 12 false, mbox := set2 r10.mbox 3 12 true,
-                                loc := upd r10.loc 12 (.transit 3) }
-  let c3 : State := { m12 with alive := upd m12.alive 3 false, heap := upd m12.heap 3 (fun _ => false),
-                               mbox := upd m12.mbox 3 (fun _ => false),
-                               loc := fun b => drop (m12.loc b) 3 }
-  let d11 : State := { c3 with heap := set2 c3.heap 1 11 false, loc := upd c3.loc 11 .reclaimed }
-  have r1 : Reachable s1 := Reachable.step _ _ Reachable.init (Step.spawn init 1 rfl)
-  have r2 : Reachable s2 := Reachable.step _ _ r1 (Step.spawn s1 2 rfl)
-  have r3 : Reachable s3 := Reachable.step _ _ r2 (Step.spawn s2 3 rfl)
-  have q1 : Reachable a10 := Reachable.step _ _ r3 (Step.alloc s3 1 10 (by simp [s3, s2, s1]) rfl)
-  have q2 : Reachable a11 :=
-    Reachable.step _ _ q1 (Step.alloc a10 1 11 (by simp [a10, s3, s2, s1]) (by simp [a10]; rfl))
-  have q3 : Reachable a12 :=
-    Reachable.step _ _ q2 (Step.alloc a11 1 12 (by simp [a11, a10, s3, s2, s1])
-      (by simp [a11, a10]; rfl))
-  have q4 : Reachable m10 :=
-    Reachable.step _ _ q3 (Step.sendLive a12 1 2 10 (by simp [a12, a11, a10, s3, s2, s1])
-      (by simp [a12, a11, a10]) (by simp [a12, a11, a10, s3, s2, s1]))
-  have q5 : Reachable r10 :=
-    Reachable.step _ _ q4 (Step.recv m10 2 10 (by simp [m10, a12, a11, a10, s3, s2, s1])
-      (by simp [m10]))
-  have q6 : Reachable m12 :=
-    Reachable.step _ _ q5 (Step.sendLive r10 1 3 12 (by simp [r10, m10, a12, a11, a10, s3, s2, s1])
-      (by simp [r10, m10, a12]) (by simp [r10, m10, a12, a11, a10, s3, s2, s1]))
-  have q7 : Reachable c3 :=
-    Reachable.step _ _ q6 (Step.crash m12 3 (by simp [m12, r10, m10, a12, a11, a10, s3, s2, s1]))
-  have q8 : Reachable d11 :=
-    Reachable.step _ _ q7 (Step.sendDead c3 1 3 11 (by simp [c3, m12, r10, m10, a12, a11, a10, s3, s2, s1])
-      (by simp [c3, m12, r10, m10, a12, a11]) (by simp [c3]))
-  exact ⟨d11, q8, by simp [d11, c3, drop, m12, r10], by simp [d11],
-    by simp [d11, c3, drop, m12]⟩
+  have r3 := Reachable.step _ _ (Reachable.step _ _ (Reachable.step _ _ Reachable.init
+    (Step.spawn init 1 rfl)) (Step.spawn _ 2 rfl)) (Step.spawn _ 3 rfl)
+  have q3 := Reachable.step _ _ (Reachable.step _ _ (Reachable.step _ _ r3
+    (Step.alloc _ 1 10 rfl rfl)) (Step.alloc _ 1 11 rfl rfl)) (Step.alloc _ 1 12 rfl rfl)
+  have q6 := Reachable.step _ _ (Reachable.step _ _ (Reachable.step _ _ q3
+    (Step.sendLive _ 1 2 10 rfl rfl rfl)) (Step.recv _ 2 10 rfl rfl)) (Step.sendLive _ 1 3 12 rfl rfl rfl)
+  exact .intro _ (And.intro (Reachable.step _ _ (Reachable.step _ _ q6 (Step.crash _ 3 rfl))
+    (Step.sendDead _ 1 3 11 rfl rfl rfl)) (And.intro rfl (And.intro rfl rfl)))
 
 end Linear
 end SlabDetachment

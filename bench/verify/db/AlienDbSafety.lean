@@ -242,72 +242,49 @@ def WellKeyed (tbl : Table) : Prop :=
   ∀ pk r, tbl pk = some r → r.pk = pk
 
 theorem empty_wellKeyed : WellKeyed emptyTable := by
-  intro pk r h
-  simp [emptyTable] at h
+  intro pk r h; simp [emptyTable] at h
 
 theorem put_wellKeyed (tbl : Table) (r : Row) (hw : WellKeyed tbl) :
     WellKeyed (tblPut tbl r) := by
-  intro pk r' h
-  simp only [tblPut] at h
-  by_cases heq : pk = r.pk
-  · simp [heq] at h
-    subst h
-    exact heq.symm
-  · simp [beq_iff_eq, heq] at h
-    exact hw pk r' h
+  intro pk r' h; simp only [tblPut] at h; by_cases heq : pk = r.pk
+  . simp [heq] at h; subst h; exact heq.symm
+  . simp [beq_iff_eq, heq] at h; exact hw pk r' h
 
 theorem del_wellKeyed (tbl : Table) (dpk : Nat) (hw : WellKeyed tbl) :
     WellKeyed (tblDel tbl dpk) := by
-  intro pk r h
-  simp only [tblDel] at h
-  by_cases heq : pk = dpk
+  intro pk r h; simp only [tblDel] at h; by_cases heq : pk = dpk
   · simp [heq] at h
-  · simp [beq_iff_eq, heq] at h
-    exact hw pk r h
+  . simp [beq_iff_eq, heq] at h; exact hw pk r h
 
 theorem index_coherent_empty : IndexCoherent emptyTable emptyIdx := by
-  intro k pk
-  simp [emptyTable, emptyIdx]
+  intro k pk; simp [emptyTable, emptyIdx]
 
 theorem index_coherent_del (tbl : Table) (idx : SecIdx) (dpk : Nat)
     (hw : WellKeyed tbl) (hc : IndexCoherent tbl idx) :
     IndexCoherent (tblDel tbl dpk) (idxDel tbl idx dpk) := by
-  intro k pk
-  unfold idxDel idxUnindex tblDel
+  intro k pk; unfold idxDel idxUnindex tblDel
   cases hold : tbl dpk with
   | none =>
     constructor
-    · intro hidx
-      obtain ⟨r, hr, hk, hpk⟩ := (hc k pk).mp hidx
+    . intro hidx; cases ((hc k pk).mp hidx); rename_i r h1_; cases h1_; rename_i hr h2_; cases h2_; rename_i hk hpk
       have hne : pk ≠ dpk := by
-        intro heq
-        subst heq
-        rw [hold] at hr
-        cases hr
+        intro heq; subst heq; rw [hold] at hr; cases hr
       exact ⟨r, by simp [beq_iff_eq, hne, hr], hk, hpk⟩
     · rintro ⟨r, hr, hk, hpk⟩
       by_cases heq : pk = dpk
       · simp [heq] at hr
-      · simp [beq_iff_eq, heq] at hr
-        exact (hc k pk).mpr ⟨r, hr, hk, hpk⟩
+      . simp [beq_iff_eq, heq] at hr; exact (hc k pk).mpr (.intro r (.intro hr (.intro hk hpk)))
   | some oldr =>
-    have holdpk : oldr.pk = dpk := hw dpk oldr hold
-    constructor
-    · intro hidx
-      by_cases hmatch : k = oldr.idxKey ∧ pk = oldr.pk
-      · rcases hmatch with ⟨hk, hpk⟩
-        simp [hk, hpk] at hidx
+    have holdpk : oldr.pk = dpk := hw dpk oldr hold; constructor
+    . intro hidx; by_cases hmatch : k = oldr.idxKey /\ pk = oldr.pk
+      . cases hmatch; rename_i hk hpk; simp [hk, hpk] at hidx
       · have hcond : (k == oldr.idxKey && pk == oldr.pk) = false := by
           cases h1 : (k == oldr.idxKey) <;> cases h2 : (pk == oldr.pk) <;> simp_all
         simp only [hcond, Bool.false_eq_true, ↓reduceIte] at hidx
         obtain ⟨r, hr, hrk, hrpk⟩ := (hc k pk).mp hidx
         have hne : pk ≠ dpk := by
-          intro heq
-          subst heq
-          rw [hold] at hr
-          injection hr with hreq
-          subst hreq
-          exact hmatch ⟨hrk.symm, holdpk.symm⟩
+          intro heq; subst heq; rw [hold] at hr; injection hr with hreq; subst hreq
+          exact hmatch (.intro hrk.symm holdpk.symm)
         exact ⟨r, by simp [beq_iff_eq, hne, hr], hrk, hrpk⟩
     · rintro ⟨r, hr, hrk, hrpk⟩
       by_cases heq : pk = dpk
@@ -315,36 +292,23 @@ theorem index_coherent_del (tbl : Table) (idx : SecIdx) (dpk : Nat)
       · simp [beq_iff_eq, heq] at hr
         have hnepk : pk ≠ oldr.pk := by rw [holdpk]; exact heq
         have hcond : (k == oldr.idxKey && pk == oldr.pk) = false := by
-          have : (pk == oldr.pk) = false := beq_false_of_ne hnepk
-          simp [this]
-        simp [hcond]
-        exact (hc k pk).mpr ⟨r, hr, hrk, hrpk⟩
+          have : (pk == oldr.pk) = false := beq_false_of_ne hnepk; simp [this]
+        simp [hcond]; exact (hc k pk).mpr (.intro r (.intro hr (.intro hrk hrpk)))
 
 theorem index_coherent_put (tbl : Table) (idx : SecIdx) (nr : Row)
     (hw : WellKeyed tbl) (hc : IndexCoherent tbl idx) :
     IndexCoherent (tblPut tbl nr) (idxPut tbl idx nr) := by
-  intro k pk
-  have hdel := index_coherent_del tbl idx nr.pk hw hc
-  unfold idxPut idxInsert tblPut
+  intro k pk; have hdel := index_coherent_del tbl idx nr.pk hw hc; unfold idxPut idxInsert tblPut
   by_cases hpk : pk = nr.pk
-  · subst hpk
-    by_cases hk : k = nr.idxKey
-    · subst hk
-      simp
-    · simp [hk]
-      constructor
-      · intro hidx
-        have hdel' : idxDel tbl idx nr.pk k nr.pk = true := hidx
-        obtain ⟨r, hr, _, _⟩ := (hdel k nr.pk).mp hdel'
+  . subst hpk; by_cases hk : k = nr.idxKey
+    . subst hk; simp
+    . simp [hk]; constructor
+      . intro hidx; have hdel' : idxDel tbl idx nr.pk k nr.pk = true := hidx
+        cases ((hdel k nr.pk).mp hdel'); rename_i r h1_; cases h1_; rename_i hr h2_; cases h2_; rename_i _ _
         simp [tblDel] at hr
-      · intro heq
-        exact False.elim (hk heq.symm)
-  · have hbeq : (pk == nr.pk) = false := beq_false_of_ne hpk
-    simp [hbeq]
-    have hdel' := hdel k pk
-    unfold tblDel idxDel at hdel'
-    simp [hbeq] at hdel'
-    exact hdel'
+      . intro heq; exact False.elim (hk heq.symm)
+  . have hbeq : (pk == nr.pk) = false := beq_false_of_ne hpk; simp [hbeq]; have hdel' := hdel k pk
+    unfold tblDel idxDel at hdel'; simp [hbeq] at hdel'; exact hdel'
 
 /-! ## 2. WAL Crash-Recovery Atomicity -/
 
@@ -368,12 +332,9 @@ theorem index_coherent_apply_ops (tbl : Table) (idx : SecIdx) (ops : List TxnOp)
   | nil => exact ⟨idx, hw, hc⟩
   | cons op rest ih =>
     cases op with
-    | put r =>
-      exact ih (tblPut tbl r) (idxPut tbl idx r)
-        (put_wellKeyed tbl r hw) (index_coherent_put tbl idx r hw hc)
+    | put r => exact ih (tblPut tbl r) (idxPut tbl idx r) (put_wellKeyed tbl r hw) (index_coherent_put tbl idx r hw hc)
     | del pk =>
-      exact ih (tblDel tbl pk) (idxDel tbl idx pk)
-        (del_wellKeyed tbl pk hw) (index_coherent_del tbl idx pk hw hc)
+      exact ih (tblDel tbl pk) (idxDel tbl idx pk) (del_wellKeyed tbl pk hw) (index_coherent_del tbl idx pk hw hc)
 
 inductive WalFrame where
   | beginTx (txId : Nat)
@@ -415,9 +376,7 @@ def encodeTxn (tid : Nat) (ops : List TxnOp) : List WalFrame :=
 
 theorem replayFrames_append (acc : ReplayAcc) (xs ys : List WalFrame) :
     replayFrames acc (xs ++ ys) = replayFrames (replayFrames acc xs) ys := by
-  induction xs generalizing acc with
-  | nil => rfl
-  | cons x rest ih => exact ih (replayStep acc x)
+  induction xs generalizing acc with | nil => rfl | cons x rest ih => exact ih (replayStep acc x)
 
 theorem replay_opFrames_accum (base : Table) (tid : Nat) (pre ops : List TxnOp) :
     replayFrames { committed := base, inTxn := true, curTx := tid, staged := pre }
@@ -426,27 +385,21 @@ theorem replay_opFrames_accum (base : Table) (tid : Nat) (pre ops : List TxnOp) 
   induction ops generalizing pre with
   | nil => simp [replayFrames]
   | cons op rest ih =>
-    simp only [List.map_cons, replayFrames, replayStep, beq_self_eq_true, Bool.and_self, ↓reduceIte]
-    rw [ih (pre ++ [op])]
-    simp [List.append_assoc]
+    simp only [List.map_cons, replayFrames, replayStep, beq_self_eq_true, Bool.and_self, reduceIte]
+    rw [ih (pre ++ [op])]; simp [List.append_assoc]
 
 /-- Replaying one complete encoded transaction applies all its ops atomically and returns to IDLE. -/
 theorem replay_encodeTxn_idle (base : Table) (tid : Nat) (ops : List TxnOp) :
     replayFrames { committed := base, inTxn := false, curTx := 0, staged := [] }
                  (encodeTxn tid ops) =
     { committed := applyOps base ops, inTxn := false, curTx := 0, staged := [] } := by
-  unfold encodeTxn
-  rw [replayFrames_append, replayFrames_append]
-  simp only [replayFrames, replayStep, Bool.false_eq_true, ↓reduceIte]
-  rw [replay_opFrames_accum]
-  simp
+  unfold encodeTxn; rw [replayFrames_append, replayFrames_append]
+  simp only [replayFrames, replayStep, Bool.false_eq_true, reduceIte]; rw [replay_opFrames_accum]; simp
 
 /-- Any uncommitted tail (Begin + arbitrary ops, no Commit) leaves committed state unchanged. -/
 theorem wal_uncommitted_tail_preserves_committed (base : Table) (tid : Nat) (ops : List TxnOp) :
     recover base ([.beginTx tid] ++ ops.map (.opFrame tid)) = base := by
-  unfold recover
-  rw [replayFrames_append]
-  simp only [replayFrames, replayStep, Bool.false_eq_true, ↓reduceIte]
+  unfold recover; rw [replayFrames_append]; simp only [replayFrames, replayStep, Bool.false_eq_true, reduceIte]
   rw [replay_opFrames_accum]
 
 /-- WAL Crash-Recovery Atomicity: committed prefix followed by any torn uncommitted tail recovers exact committed state. -/
@@ -454,11 +407,8 @@ theorem wal_torn_tail_preserves_committed (base : Table) (tid1 tid2 : Nat)
     (ops1 tornOps : List TxnOp) :
     recover base (encodeTxn tid1 ops1 ++ ([.beginTx tid2] ++ tornOps.map (.opFrame tid2))) =
     applyOps base ops1 := by
-  unfold recover
-  rw [replayFrames_append, replay_encodeTxn_idle]
-  rw [replayFrames_append]
-  simp only [replayFrames, replayStep, Bool.false_eq_true, ↓reduceIte]
-  rw [replay_opFrames_accum]
+  unfold recover; rw [replayFrames_append, replay_encodeTxn_idle]; rw [replayFrames_append]
+  simp only [replayFrames, replayStep, Bool.false_eq_true, reduceIte]; rw [replay_opFrames_accum]
 
 /-- Strict replay parameterized on an opaque integrity predicate `valid` (CRC32C or HMAC): fails closed on any invalid frame. -/
 def replayStrict (valid : WalFrame → Bool) (acc : ReplayAcc) : List WalFrame → Option ReplayAcc
@@ -474,9 +424,7 @@ theorem wal_strict_fails_on_corrupt (valid : WalFrame → Bool) (acc : ReplayAcc
   | nil => simp [replayStrict, hbad]
   | cons f rest ih =>
     simp only [List.cons_append, replayStrict]
-    cases hv : valid f with
-    | false => rfl
-    | true => exact ih (replayStep acc f)
+    cases hv : valid f with | false => rfl | true => exact ih (replayStep acc f)
 
 /-- Fail-closed WAL FSM step matching wal.aln (rejects nested BEGIN, mismatched tx_id, and orphan COMMIT). -/
 def replayStepFailClosed (acc : ReplayAcc) (f : WalFrame) : Option ReplayAcc :=
@@ -513,20 +461,15 @@ theorem replay_encodeTxns_idle (base : Table) (txns : List (Nat × List TxnOp)) 
   induction txns generalizing base with
   | nil => rfl
   | cons tx rest ih =>
-    rcases tx with ⟨tid, ops⟩
-    simp only [encodeTxns, applyTxns]
-    rw [replayFrames_append, replay_encodeTxn_idle]
+    cases tx; rename_i tid ops; simp only [encodeTxns, applyTxns]; rw [replayFrames_append, replay_encodeTxn_idle]
     exact ih (applyOps base ops)
 
 theorem wal_recovery_atomic (base : Table) (committed : List (Nat × List TxnOp))
     (tornTid : Nat) (tornOps : List TxnOp) :
     recover base (encodeTxns committed ++ ([.beginTx tornTid] ++ tornOps.map (.opFrame tornTid))) =
     applyTxns base committed := by
-  unfold recover
-  rw [replayFrames_append, replay_encodeTxns_idle]
-  rw [replayFrames_append]
-  simp only [replayFrames, replayStep, Bool.false_eq_true, ↓reduceIte]
-  rw [replay_opFrames_accum]
+  unfold recover; rw [replayFrames_append, replay_encodeTxns_idle]; rw [replayFrames_append]
+  simp only [replayFrames, replayStep, Bool.false_eq_true, reduceIte]; rw [replay_opFrames_accum]
 
 /-- Non-vacuity witness: committed tx1 (pk=1 -> 100) + torn uncommitted tx2 (pk=1 -> 999) recovers 100. -/
 theorem wal_nonvacuity_torn_tail :
@@ -534,9 +477,7 @@ theorem wal_nonvacuity_torn_tail :
     let r2 : Row := ⟨1, 20, 999⟩
     let wal := encodeTxn 1 [.put r1] ++ ([.beginTx 2] ++ [TxnOp.put r2].map (.opFrame 2))
     recover emptyTable wal 1 = some r1 := by
-  dsimp only
-  rw [wal_torn_tail_preserves_committed]
-  simp [applyOps, applyOp, tblPut]
+  dsimp only; rw [wal_torn_tail_preserves_committed]; simp [applyOps, applyOp, tblPut]
 
 /-! ## 3. MVCC Snapshot Isolation & First-Committer-Wins SI -/
 
@@ -557,8 +498,7 @@ theorem mvcc_snapshot_immutable (snapTx newTx : Nat) (val : Option Row) (chain :
     (hgt : snapTx < newTx) :
     readAtVersion snapTx ({ txId := newTx, row := val } :: chain) =
     readAtVersion snapTx chain := by
-  have hnotle : ¬ (newTx ≤ snapTx) := Nat.not_le_of_gt hgt
-  simp [readAtVersion, hnotle]
+  have hnotle : Not (newTx <= snapTx) := Nat.not_le_of_gt hgt; simp [readAtVersion, hnotle]
 
 /-- MVCC Monotonic Visibility: a snapshot at `snapTx >= writeTx` immediately sees a prepended write at `writeTx`. -/
 theorem mvcc_read_monotonic (snapTx writeTx : Nat) (val : Option Row) (chain : VersionChain)
@@ -583,12 +523,9 @@ theorem si_fcw_overlap_rejected (baseTx commitTx : Nat) (hist : List (Nat × Lis
     siCanCommit baseTx hist stagedKeys = false := by
   unfold siCanCommit
   have hov : setsOverlap stagedKeys otherKeys = true := by
-    unfold setsOverlap
-    rw [List.any_eq_true]
-    exact ⟨k, hk1, List.contains_iff_mem.mpr hk2⟩
+    unfold setsOverlap; rw [List.any_eq_true]; exact .intro k (.intro hk1 (List.contains_iff_mem.mpr hk2))
   have hany : hist.any (fun e => decide (baseTx < e.1) && setsOverlap stagedKeys e.2) = true := by
-    rw [List.any_eq_true]
-    exact ⟨(commitTx, otherKeys), hmem, by simp [hgt, hov]⟩
+    rw [List.any_eq_true]; exact .intro (commitTx, otherKeys) (.intro hmem (by simp [hgt, hov]))
   simp [hany]
 
 /-- Full SI commit guard checking active lease existence, schema version equality, and FCW key overlap. -/
@@ -621,28 +558,19 @@ theorem filter_fusion_sound (p1 p2 : Row → Bool) (rows : List Row) :
     (rows.filter p2).filter p1 = rows.filter (fun r => p2 r && p1 r) := by
   induction rows with
   | nil => rfl
-  | cons r rest ih =>
-    simp only [List.filter_cons]
-    cases h2 : p2 r <;> cases h1 : p1 r <;> simp [h1, ih]
+  | cons r rest ih => simp only [List.filter_cons]; cases h2 : p2 r <;> cases h1 : p1 r <;> simp [h1, ih]
 
 /-- Filter Commutation: two pure total predicates commute over any finite row list. -/
 theorem filter_commute_sound (p1 p2 : Row → Bool) (rows : List Row) :
     (rows.filter p2).filter p1 = (rows.filter p1).filter p2 := by
-  rw [filter_fusion_sound, filter_fusion_sound]
-  congr 1
-  funext r
-  exact Bool.and_comm (p2 r) (p1 r)
+  rw [filter_fusion_sound, filter_fusion_sound]; congr 1; funext r; exact Bool.and_comm (p2 r) (p1 r)
 
 /-- Index Seek Equivalence: given `IndexCoherent tbl idx`, probing `idx val pk` matches scanning `tbl pk` for `idxKey == val`. -/
 theorem index_seek_sound (tbl : Table) (idx : SecIdx) (val pk : Nat)
     (hc : IndexCoherent tbl idx) :
     idx val pk = true ↔
     (match tbl pk with | some r => r.idxKey == val && r.pk == pk | none => false) = true := by
-  rw [hc val pk]
-  cases h : tbl pk with
-  | none => simp
-  | some r =>
-    simp [beq_iff_eq]
+  rw [hc val pk]; cases h : tbl pk with | none => simp | some r => simp [beq_iff_eq]
 
 /-! ## 5. AlienGraph Entity-Link Safety (Count Exactness, Inverse Symmetry & Follower Freshness) -/
 
@@ -679,8 +607,7 @@ theorem graphDelEdge_len_absent (id2 : Nat) (edges : List (Nat × Nat))
 theorem graph_count_exact_add_new (id2 time : Nat) (edges : List (Nat × Nat))
     (habs : graphHasId2 id2 edges = false) :
     (graphAddEdge id2 time edges).length = edges.length + 1 := by
-  unfold graphAddEdge
-  simp [graphDelEdge_len_absent id2 edges habs]
+  unfold graphAddEdge; simp [graphDelEdge_len_absent id2 edges habs]
 
 /-- AlienGraph uniqueness invariant: no duplicate `id2` entries in an association list. -/
 def graphNoDup : List (Nat × Nat) → Prop
@@ -694,26 +621,18 @@ theorem graph_count_exact_del (id2 : Nat) (edges : List (Nat × Nat))
   induction edges with
   | nil => simp [graphHasId2] at hmem
   | cons e rest ih =>
-    rcases hnd with ⟨hnot, hndRest⟩
-    simp only [graphDelEdge, List.length_cons]
+    cases hnd; rename_i hnot hndRest; simp only [graphDelEdge, List.length_cons]
     cases h : (e.1 == id2) with
-    | true =>
-      have heq : e.1 = id2 := beq_iff_eq.mp h
-      subst heq
-      simp [graphDelEdge_len_absent e.1 rest hnot]
+    | true => have heq : e.1 = id2 := beq_iff_eq.mp h; subst heq; simp [graphDelEdge_len_absent e.1 rest hnot]
     | false =>
       simp only [graphHasId2, List.any_cons, h, Bool.false_or] at hmem
-      simp only [Bool.false_eq_true, ↓reduceIte, List.length_cons]
-      have hsub := ih hndRest hmem
-      omega
+      simp only [Bool.false_eq_true, reduceIte, List.length_cons]; have hsub := ih hndRest hmem; omega
 
 /-- AlienGraph O(1) Count Exactness on Overwrite: overwriting an existing `id2` preserves exact count. -/
 theorem graph_count_exact_overwrite (id2 time : Nat) (edges : List (Nat × Nat))
     (hnd : graphNoDup edges) (hmem : graphHasId2 id2 edges = true) :
     (graphAddEdge id2 time edges).length = edges.length := by
-  unfold graphAddEdge
-  simp only [List.length_cons]
-  exact graph_count_exact_del id2 edges hnd hmem
+  unfold graphAddEdge; simp only [List.length_cons]; exact graph_count_exact_del id2 edges hnd hmem
 
 /-- Abstract same-shard AlienGraph relation `(id1, atype, id2) -> Bool` with atomic inverse maintenance. -/
 abbrev EntityGraph := Nat → Nat → Nat → Bool
@@ -731,19 +650,14 @@ def GraphSymmetric (g : EntityGraph) (atype inv : Nat) : Prop :=
 theorem graph_inverse_symmetric_same_shard (g : EntityGraph) (atype inv a b : Nat)
     (hneq : atype ≠ inv) (hsym : GraphSymmetric g atype inv) :
     GraphSymmetric (graphAddBidi g a atype inv b) atype inv := by
-  intro x y
-  unfold graphAddBidi graphAddSingle
-  have h1 : (inv == atype) = false := beq_false_of_ne hneq.symm
-  have h2 : (atype == inv) = false := beq_false_of_ne hneq
-  simp [h1, h2, hsym x y, Bool.and_comm]
+  intro x y; unfold graphAddBidi graphAddSingle; have h1 : (inv == atype) = false := beq_false_of_ne hneq.symm
+  have h2 : (atype == inv) = false := beq_false_of_ne hneq; simp [h1, h2, hsym x y, Bool.and_comm]
 
 /-- Same-Shard Self-Inverse Symmetry (e.g. FRIEND <-> FRIEND): atomic `assoc_add` preserves `g x t y = g y t x`. -/
 theorem graph_inverse_symmetric_self (g : EntityGraph) (atype a b : Nat)
     (hsym : GraphSymmetric g atype atype) :
     GraphSymmetric (graphAddBidi g a atype atype b) atype atype := by
-  intro x y
-  unfold graphAddBidi graphAddSingle
-  simp only [beq_self_eq_true, Bool.and_true]
+  intro x y; unfold graphAddBidi graphAddSingle; simp only [beq_self_eq_true, Bool.and_true]
   cases hxa : (x == a) <;> cases hyb : (y == b) <;> cases hxb : (x == b) <;> cases hya : (y == a) <;> simp [hsym x y]
 
 /-- Follower Cache Freshness: after leader write `v` + follower invalidation, read-through returns `v`. -/
@@ -784,9 +698,8 @@ def fencedFlushAll (st : FencedFollowerCache) : FencedFollowerCache :=
 theorem graph_refill_fence_prevents_stale_cache (st : FencedFollowerCache)
     (k invV refillV staleVal : Nat) (hlt : refillV < invV) :
     (fencedRefill (fencedInvalidate st k invV) k refillV staleVal).entries k = none := by
-  unfold fencedRefill fencedInvalidate
-  have hle : invV ≤ max (st.invVer k) invV := Nat.le_max_right (st.invVer k) invV
-  have hnotle : ¬ (max (st.invVer k) invV ≤ refillV) := by omega
+  unfold fencedRefill fencedInvalidate; have hle : invV <= max (st.invVer k) invV := Nat.le_max_right (st.invVer k) invV
+  have hnotle : Not (max (st.invVer k) invV <= refillV) := by omega
   simp [hnotle]
 
 /-- Refill-Version Fencing Liveness: a fresh refill carrying `refillVer >= max(prevInv, invV)` populates the cache cleanly. -/
@@ -794,8 +707,7 @@ theorem graph_refill_fence_accepts_fresh (st : FencedFollowerCache)
     (k invV refillV freshVal : Nat) (hge : max (st.invVer k) invV ≤ refillV) :
     (fencedRefill (fencedInvalidate st k invV) k refillV freshVal).entries k =
     some (refillV, freshVal) := by
-  unfold fencedRefill fencedInvalidate
-  simp [hge]
+  unfold fencedRefill fencedInvalidate; simp [hge]
 
 /-- Flush-All Determinism: `GraphFFlushAll` clears every cached key to `none` while preserving monotonic `invVer` fences. -/
 theorem graph_flush_all_clears_cache (st : FencedFollowerCache) (k : Nat) :
@@ -842,11 +754,7 @@ theorem twopc_any_no_forces_abort (votes : List TwoPcVote)
   have hf : votes.all (· == .yes) = false := by
     induction votes with
     | nil => cases hmem
-    | cons v rest ih =>
-      simp only [List.all_cons]
-      cases hmem with
-      | head => simp
-      | tail _ hrest => simp [ih hrest]
+    | cons v rest ih => simp only [List.all_cons]; cases hmem with | head => simp | tail _ hrest => simp [ih hrest]
   simp [hf]
 
 
@@ -924,8 +832,7 @@ theorem recoverCohort_no_decision_aborts (log : List CoordLogEntry) (txId : Nat)
     (hnc : hasComplete txId log = false)
     (hall : ∀ p ∈ parts, p = .prepared) :
     ∀ p ∈ recoverCohort log txId parts, p = .aborted := by
-  simp only [recoverCohort, hnc, hncd, applyDirToAll, Bool.false_eq_true, ↓reduceIte,
-    List.mem_map]
+  simp only [recoverCohort, hnc, hncd, applyDirToAll, Bool.false_eq_true, reduceIte, List.mem_map]
   rintro _ ⟨st, hmem, rfl⟩
   rw [hall st hmem]; rfl
 
@@ -937,10 +844,7 @@ theorem applyPartCmd_idempotent (st : PartStatus) (dir : TwoPcDecision) :
 /-- (c') Folding applyDirToAll is idempotent over arbitrary lists (by List.map_map + pointwise idempotency). -/
 theorem applyDirToAll_idempotent (parts : List PartStatus) (dir : TwoPcDecision) :
     applyDirToAll (applyDirToAll parts dir) dir = applyDirToAll parts dir := by
-  simp only [applyDirToAll, List.map_map]
-  congr 1
-  funext st
-  exact applyPartCmd_idempotent st dir
+  simp only [applyDirToAll, List.map_map]; congr 1; funext st; exact applyPartCmd_idempotent st dir
 
 /-- Concrete 2PC bank state for a cross-shard transfer. -/
 structure TwoPcBankState where
@@ -969,9 +873,7 @@ theorem twopc_recovery_conservation (st : TwoPcBankState) (amount : Int)
                     then TwoPcDecision.commit else TwoPcDecision.abort
     let st' := runTwoPcTransfer st amount decision
     st'.bal1 + st'.bal2 = st.bal1 + st.bal2 := by
-  simp only
-  cases h : (hasCommitDecision txId log && !hasComplete txId log) <;>
-    simp [runTwoPcTransfer] <;> omega
+  simp only; cases h : (hasCommitDecision txId log && !hasComplete txId log) <;> simp [runTwoPcTransfer] <;> omega
 
 /-- Recovery of a completed transaction is a no-op. -/
 theorem recoverCohort_complete_noop (log : List CoordLogEntry) (txId : Nat)
@@ -984,8 +886,7 @@ theorem recoverCohort_complete_noop (log : List CoordLogEntry) (txId : Nat)
 theorem recoverCohort_preserves_length (log : List CoordLogEntry) (txId : Nat)
     (parts : List PartStatus) :
     (recoverCohort log txId parts).length = parts.length := by
-  unfold recoverCohort
-  split
+  unfold recoverCohort; split
   · rfl
   · split
     · simp [applyDirToAll]
@@ -1090,8 +991,7 @@ private theorem finishMunmap_of_live (tbl : MmapTable) (idx : Nat) (h : (tbl idx
   unfold finishMunmap; simp [h]
 
 /-- Helper: acquireReader returns none when the slot's state is Closing. -/
-private theorem acquireReader_of_closing (tbl : MmapTable) (h : Nat)
-    (hst : (tbl (h % 256)).state = .Closing) :
+private theorem acquireReader_of_closing (tbl : MmapTable) (h : Nat) (hst : (tbl (h % 256)).state = .Closing) :
     acquireReader tbl h = none := by
   unfold acquireReader; simp [decodeSlot, hst]
 
@@ -1099,8 +999,7 @@ private theorem acquireReader_of_closing (tbl : MmapTable) (h : Nat)
 theorem mmap_handle_encode_decode_roundtrip (gen slot : Nat) (hs : slot < 256) :
     decodeGen (encodeHandle gen slot) = gen ∧
     decodeSlot (encodeHandle gen slot) = slot := by
-  unfold encodeHandle decodeGen decodeSlot
-  constructor <;> omega
+  unfold encodeHandle decodeGen decodeSlot; constructor <;> omega
 
 /-- (b) Alloc -> beginClose -> finishMunmap -> re-alloc causes acquireReader on old handle to fail
     (strict gen monotonicity through lifecycle). -/
@@ -1113,8 +1012,7 @@ theorem mmap_alloc_close_reuse_rejects_stale_handle
       finishMunmap tbl2 idx = some tbl3 →
       allocSlot tbl3 idx stSize off2 mlen2 = some (tbl4, h2) →
       acquireReader tbl4 h1 = none := by
-  intro tbl1 h1 tbl2 tbl3 tbl4 h2 ha hbc hfm ha2
-  have hidx_mod : idx % 256 = idx := Nat.mod_eq_of_lt hIdx
+  intro tbl1 h1 tbl2 tbl3 tbl4 h2 ha hbc hfm ha2; have hidx_mod : idx % 256 = idx := Nat.mod_eq_of_lt hIdx
   have hidx_enc : (1 * 256 + idx) % 256 = idx := by omega
   have hgen1 : (1 * 256 + idx) / 256 = 1 := by omega
   simp only [allocSlot, emptyMmapTable, freeMmapSlot, hIdx, hBound, and_self, ↓reduceIte,
@@ -1122,15 +1020,10 @@ theorem mmap_alloc_close_reuse_rejects_stale_handle
   obtain ⟨rfl, rfl⟩ := ha
   simp only [beginClose, encodeHandle, decodeSlot, decodeGen, hidx_enc, beq_self_eq_true,
     ↓reduceIte, hgen1, Option.some.injEq] at hbc
-  subst hbc
-  simp only [finishMunmap, beq_self_eq_true, ↓reduceIte, Option.some.injEq] at hfm
-  subst hfm
-  simp only [allocSlot, beq_self_eq_true, ↓reduceIte, hIdx, hBound2, and_self,
-    Option.some.injEq, Prod.mk.injEq] at ha2
-  obtain ⟨rfl, rfl⟩ := ha2
-  simp only [acquireReader, encodeHandle, decodeSlot, decodeGen, hidx_enc, beq_self_eq_true,
-    ↓reduceIte, hgen1]
-  simp
+  subst hbc; simp only [finishMunmap, beq_self_eq_true, reduceIte, Option.some.injEq] at hfm; subst hfm
+  simp only [allocSlot, beq_self_eq_true, reduceIte, hIdx, hBound2, and_self, Option.some.injEq, Prod.mk.injEq] at ha2
+  cases ha2; rename_i h1_ h2_; subst h1_; subst h2_
+  simp only [acquireReader, encodeHandle, decodeSlot, decodeGen, hidx_enc, beq_self_eq_true, reduceIte, hgen1]; simp
 
 /-- (c) validRead implies every accessed byte is within stSize. -/
 theorem mmap_valid_read_within_st_size (s : MmapSlot) (rOff rLen : Nat)
@@ -1144,19 +1037,14 @@ theorem mmap_finish_munmap_blocked_by_active_reader
     (tbl : MmapTable) (h : Nat) (tbl2 : MmapTable) (s2 : MmapSlot) :
     acquireReader tbl h = some (tbl2, s2) →
     finishMunmap tbl2 (decodeSlot h) = none := by
-  intro hacq
-  simp only [decodeSlot]
-  simp only [acquireReader, decodeSlot, decodeGen] at hacq
+  intro hacq; simp only [decodeSlot]; simp only [acquireReader, decodeSlot, decodeGen] at hacq
   match hst : (tbl (h % 256)).state with
   | .Free => simp [hst] at hacq
   | .Closing => simp [hst] at hacq
   | .Live =>
-    simp only [hst] at hacq
-    by_cases hg : (tbl (h % 256)).gen = h / 256
-    · simp only [hg, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hacq
-      obtain ⟨rfl, _⟩ := hacq
-      apply finishMunmap_of_live
-      simp
+    simp only [hst] at hacq; by_cases hg : (tbl (h % 256)).gen = h / 256
+    . simp only [hg, reduceIte, Option.some.injEq, Prod.mk.injEq] at hacq; cases hacq; rename_i h1_ _; subst h1_
+      apply finishMunmap_of_live; simp
     · simp [hg] at hacq
 
 /-- (e) After beginClose, acquireReader on the same handle returns none
@@ -1165,18 +1053,13 @@ theorem mmap_begin_close_blocks_acquire_reader
     (tbl : MmapTable) (h : Nat) (tbl2 : MmapTable) :
     beginClose tbl h = some tbl2 →
     acquireReader tbl2 h = none := by
-  intro hbc
-  simp only [beginClose, decodeSlot, decodeGen] at hbc
+  intro hbc; simp only [beginClose, decodeSlot, decodeGen] at hbc
   match hst : (tbl (h % 256)).state with
   | .Free => simp [hst] at hbc
   | .Closing => simp [hst] at hbc
   | .Live =>
-    simp only [hst] at hbc
-    by_cases hg : (tbl (h % 256)).gen = h / 256
-    · simp only [hg, ↓reduceIte, Option.some.injEq] at hbc
-      subst hbc
-      apply acquireReader_of_closing
-      simp
+    simp only [hst] at hbc; by_cases hg : (tbl (h % 256)).gen = h / 256
+    . simp only [hg, reduceIte, Option.some.injEq] at hbc; subst hbc; apply acquireReader_of_closing; simp
     · simp [hg] at hbc
 
 /-- (f) Release after acquire restores munmap eligibility (readers back to original). -/
@@ -1191,9 +1074,8 @@ theorem mmap_release_restores_munmap_eligibility
   intro hacq
   simp only [acquireReader, decodeSlot, decodeGen] at hacq hSlot hLive hGen ⊢
   simp only [hLive] at hacq
-  simp only [hGen, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hacq
-  obtain ⟨rfl, rfl⟩ := hacq
-  simp only [releaseReader, beq_self_eq_true, ↓reduceIte, hSlot]
+  simp only [hGen, reduceIte, Option.some.injEq, Prod.mk.injEq] at hacq
+  cases hacq; rename_i h1_ h2_; subst h1_; subst h2_; simp only [releaseReader, beq_self_eq_true, reduceIte, hSlot]
 
 /-! ## 8. Delta Checkpoint + WAL Replay Equivalence & LZ4 Fail-Closed Safety -/
 
@@ -1220,8 +1102,7 @@ theorem delta_apply_preserves_outside (base : Table) (delta : List (Nat × Optio
     unfold applyDelta
     have hne : entry.fst ≠ k := hout entry (List.mem_cons_self ..)
     have hrest : ∀ p ∈ rest, p.fst ≠ k := fun p hp => hout p (List.mem_cons_of_mem _ hp)
-    rw [ih _ hrest]
-    simp [beq_false_of_ne (Ne.symm hne)]
+    rw [ih _ hrest]; simp [beq_false_of_ne (Ne.symm hne)]
 
 /-- Single-key delta application directly substitutes the value for that key. -/
 theorem delta_apply_single (base : Table) (k : Nat) (v : Option Row) :
@@ -1236,17 +1117,12 @@ theorem delta_apply_single_key (base target : Table) (k : Nat) :
 /-- diffKeys maps to corresponding keys. -/
 theorem diffKeys_fst_eq (keys : List Nat) (base target : Table) :
     (diffKeys keys base target).map Prod.fst = keys := by
-  unfold diffKeys
-  induction keys with
-  | nil => rfl
-  | cons k rest ih => simp [List.map_cons, ih]
+  unfold diffKeys; induction keys with | nil => rfl | cons k rest ih => simp [List.map_cons, ih]
 
 /-- diffKeys membership: entries have first component in keys. -/
 theorem diffKeys_mem_fst (keys : List Nat) (base target : Table) (p : Nat × Option Row)
     (hp : p ∈ diffKeys keys base target) : p.fst ∈ keys := by
-  unfold diffKeys at hp
-  rw [List.mem_map] at hp
-  obtain ⟨kk, hkk_mem, rfl⟩ := hp
+  unfold diffKeys at hp; rw [List.mem_map] at hp; cases hp; rename_i kk h2_; cases h2_; rename_i hkk_mem h1_; subst h1_
   exact hkk_mem
 
 /-- (a'') For non-duplicate keys, applyDelta base (diffKeys keys base target) agrees with target on each key (structural induction). -/
@@ -1256,21 +1132,14 @@ theorem delta_apply_covers_all_keys (base target : Table) (keys : List Nat)
   induction keys generalizing base with
   | nil => intro k hk; contradiction
   | cons key rest ih =>
-    intro k hmem
-    simp only [List.nodup_cons] at hnodup
-    obtain ⟨hnotmem, hnodup_rest⟩ := hnodup
-    unfold diffKeys
-    simp only [List.map_cons]
-    unfold applyDelta
-    simp only [List.mem_cons] at hmem
-    rcases hmem with rfl | hrest
+    intro k hmem; simp only [List.nodup_cons] at hnodup; cases hnodup; rename_i hnotmem hnodup_rest; unfold diffKeys
+    simp only [List.map_cons]; unfold applyDelta; simp only [List.mem_cons] at hmem; rcases hmem with rfl | hrest
     · -- k = key: remaining deltas (for rest) don't touch k since k ∉ rest
       have hpres := delta_apply_preserves_outside
         (fun pk => if pk == k then target k else base pk)
         (List.map (fun k => (k, target k)) rest) k
         (fun p hp h => hnotmem (h ▸ diffKeys_mem_fst rest base target p hp))
-      rw [hpres]
-      simp
+      rw [hpres]; simp
     · -- k ∈ rest: recurse
       exact ih (fun pk => if pk == key then target key else base pk) hnodup_rest k hrest
 
@@ -1280,8 +1149,7 @@ theorem delta_plus_wal_replay_eq (base target : Table) (keys : List Nat) (wal : 
     (hunchanged : ∀ k, k ∉ keys → base k = target k) :
     applyOps (applyDelta base (diffKeys keys base target)) wal =
     applyOps target wal := by
-  congr 1
-  funext pk
+  congr 1; funext pk
   by_cases hmem : pk ∈ keys
   · exact delta_apply_covers_all_keys base target keys hnodup pk hmem
   · rw [delta_apply_preserves_outside base (diffKeys keys base target) pk]
@@ -1446,23 +1314,18 @@ def ssiIsPivotFlag (t : SsiTxnRec) : Bool :=
 /-- 1. Concurrency is symmetric. -/
 theorem ssi_concurrent_symm (t1 t2 : SsiTxnRec) (h : ssiConcurrent t1 t2) :
     ssiConcurrent t2 t1 := by
-  rcases h with ⟨hne, h1, h2⟩
-  exact ⟨hne.symm, h2, h1⟩
+  cases h; rename_i hne h1_; cases h1_; rename_i h1 h2; exact .intro hne.symm (.intro h2 h1)
 
 /-- 2. A transaction is never concurrent with itself. -/
 theorem ssi_no_self_concurrent (t : SsiTxnRec) : ¬ ssiConcurrent t t := by
-  intro h
-  exact h.1 rfl
+  intro h; exact h.1 rfl
 
 /-- 3. A transaction that committed at or before t2's snapshot is not concurrent with t2. -/
 theorem ssi_committed_before_snap_not_concurrent (t1 t2 : SsiTxnRec)
     (hc1 : t1.committed = true) (hle : t1.commitVer ≤ t2.snapVer) :
     ¬ ssiConcurrent t1 t2 := by
-  intro h
-  rcases h with ⟨_, _, h2⟩
-  rcases h2 with hfalse | hlt
-  · rw [hc1] at hfalse
-    cases hfalse
+  intro h; cases h; rename_i _ h1_; cases h1_; rename_i _ h2; rcases h2 with hfalse | hlt
+  . rw [hc1] at hfalse; cases hfalse
   · exact Nat.not_lt_of_ge hle hlt
 
 /-- 4. Every rw-antidependency requires the two transactions to be concurrent. -/
@@ -1496,24 +1359,18 @@ theorem ssi_doctor_oncall_invariant_preserved (H : List SsiTxnRec) (hval : SsiVa
     (doctorOnCallAfter t1.committed t2.committed).1 = true ∨
     (doctorOnCallAfter t1.committed t2.committed).2 = true := by
   cases hc1 : t1.committed with
-  | false =>
-    left
-    simp [doctorOnCallAfter]
+  | false => left; simp [doctorOnCallAfter]
   | true =>
     cases hc2 : t2.committed with
-    | false =>
-      right
-      simp [doctorOnCallAfter]
+    | false => right; simp [doctorOnCallAfter]
     | true =>
       exfalso
       have hm12 : predsMatchKey t1.readPreds tid 2 = true := by
-        unfold predsMatchKey
-        rw [List.any_eq_true]
-        exact ⟨SsiPred.key tid 2, hr1, by simp [predMatches]⟩
+        unfold predsMatchKey; rw [List.any_eq_true]
+        exact .intro (SsiPred.key tid 2) (.intro hr1 (by simp [predMatches]))
       have hm21 : predsMatchKey t2.readPreds tid 1 = true := by
-        unfold predsMatchKey
-        rw [List.any_eq_true]
-        exact ⟨SsiPred.key tid 1, hr2, by simp [predMatches]⟩
+        unfold predsMatchKey; rw [List.any_eq_true]
+        exact .intro (SsiPred.key tid 1) (.intro hr2 (by simp [predMatches]))
       have hrw12 : ssiRwEdge t1 t2 := ⟨hconc, tid, 2, hm12, hw2⟩
       have hrw21 : ssiRwEdge t2 t1 := ⟨ssi_concurrent_symm t1 t2 hconc, tid, 1, hm21, hw1⟩
       exact ssi_write_skew_2txn_impossible H hval t1 t2 hm1 hm2 hc1 hc2 hrw12 hrw21
@@ -1529,13 +1386,11 @@ theorem ssi_pred_range_phantom_detected (H : List SsiTxnRec) (hval : SsiValidHis
     (hb1 : lo ≤ pk1 ∧ pk1 ≤ hi) (hb2 : lo ≤ pk2 ∧ pk2 ≤ hi)
     (hw1 : t1.writeKeys tid pk1 = true) (hw2 : t2.writeKeys tid pk2 = true) : False := by
   have hm12 : predsMatchKey t1.readPreds tid pk2 = true := by
-    unfold predsMatchKey
-    rw [List.any_eq_true]
-    exact ⟨SsiPred.range tid lo hi, hr1, by simp [predMatches, hb2.1, hb2.2]⟩
+    unfold predsMatchKey; rw [List.any_eq_true]
+    exact .intro (SsiPred.range tid lo hi) (.intro hr1 (by simp [predMatches, hb2.1, hb2.2]))
   have hm21 : predsMatchKey t2.readPreds tid pk1 = true := by
-    unfold predsMatchKey
-    rw [List.any_eq_true]
-    exact ⟨SsiPred.range tid lo hi, hr2, by simp [predMatches, hb1.1, hb1.2]⟩
+    unfold predsMatchKey; rw [List.any_eq_true]
+    exact .intro (SsiPred.range tid lo hi) (.intro hr2 (by simp [predMatches, hb1.1, hb1.2]))
   have hrw12 : ssiRwEdge t1 t2 := ⟨hconc, tid, pk2, hm12, hw2⟩
   have hrw21 : ssiRwEdge t2 t1 := ⟨ssi_concurrent_symm t1 t2 hconc, tid, pk1, hm21, hw1⟩
   exact ssi_write_skew_2txn_impossible H hval t1 t2 hm1 hm2 hc1 hc2 hrw12 hrw21
@@ -1550,13 +1405,9 @@ theorem ssi_pred_table_phantom_detected (H : List SsiTxnRec) (hval : SsiValidHis
     (hr2 : SsiPred.table tid ∈ t2.readPreds)
     (hw1 : t1.writeKeys tid pk1 = true) (hw2 : t2.writeKeys tid pk2 = true) : False := by
   have hm12 : predsMatchKey t1.readPreds tid pk2 = true := by
-    unfold predsMatchKey
-    rw [List.any_eq_true]
-    exact ⟨SsiPred.table tid, hr1, by simp [predMatches]⟩
+    unfold predsMatchKey; rw [List.any_eq_true]; exact .intro (SsiPred.table tid) (.intro hr1 (by simp [predMatches]))
   have hm21 : predsMatchKey t2.readPreds tid pk1 = true := by
-    unfold predsMatchKey
-    rw [List.any_eq_true]
-    exact ⟨SsiPred.table tid, hr2, by simp [predMatches]⟩
+    unfold predsMatchKey; rw [List.any_eq_true]; exact .intro (SsiPred.table tid) (.intro hr2 (by simp [predMatches]))
   have hrw12 : ssiRwEdge t1 t2 := ⟨hconc, tid, pk2, hm12, hw2⟩
   have hrw21 : ssiRwEdge t2 t1 := ⟨ssi_concurrent_symm t1 t2 hconc, tid, pk1, hm21, hw1⟩
   exact ssi_write_skew_2txn_impossible H hval t1 t2 hm1 hm2 hc1 hc2 hrw12 hrw21
@@ -1585,9 +1436,7 @@ theorem ssi_disjoint_single_key_zero_false_abort (t1 t2 : SsiTxnRec)
     (hdisj_ww : ∀ tid k, t1.writeKeys tid k = true → t2.writeKeys tid k = false) :
     SsiValidHistory [t1, t2] := by
   refine ⟨?_, ?_, ?_⟩
-  · intro t ht _
-    simp only [List.mem_cons, List.not_mem_nil, or_false] at ht
-    rcases ht with rfl | rfl <;> assumption
+  . intro t ht _; simp only [List.mem_cons, List.not_mem_nil, or_false] at ht; rcases ht with rfl | rfl <;> assumption
   · rintro ⟨a, b, ha, hb, _, _, hconc, tid, k, hwa, hwb⟩
     simp only [List.mem_cons, List.not_mem_nil, or_false] at ha hb
     rcases ha with rfl | rfl <;> rcases hb with rfl | rfl
@@ -1611,9 +1460,7 @@ theorem ssi_one_way_rw_no_false_abort (t1 t2 : SsiTxnRec)
     (hno_ww : ∀ tid k, t1.writeKeys tid k = true → t2.writeKeys tid k = false) :
     SsiValidHistory [t1, t2] := by
   refine ⟨?_, ?_, ?_⟩
-  · intro t ht _
-    simp only [List.mem_cons, List.not_mem_nil, or_false] at ht
-    rcases ht with rfl | rfl <;> assumption
+  . intro t ht _; simp only [List.mem_cons, List.not_mem_nil, or_false] at ht; rcases ht with rfl | rfl <;> assumption
   · rintro ⟨a, b, ha, hb, _, _, hconc, tid, k, hwa, hwb⟩
     simp only [List.mem_cons, List.not_mem_nil, or_false] at ha hb
     rcases ha with rfl | rfl <;> rcases hb with rfl | rfl
@@ -1648,20 +1495,16 @@ theorem ssi_potential_strict_mono (H : List SsiTxnRec) (hval : SsiValidHistory H
     (hca : a.committed = true) (hcb : b.committed = true)
     (hedge : ssiDepEdge a b) :
     ssiPotential H a < ssiPotential H b := by
-  have hsa : a.snapVer < a.commitVer := hval.1 a hma hca
-  have hsb : b.snapVer < b.commitVer := hval.1 b hmb hcb
-  unfold ssiPotential
-  rcases hedge with hwr | hww | hrw
-  · have hle : a.commitVer ≤ b.snapVer := hwr.2.2.1
-    split <;> split <;> omega
+  have hsa : a.snapVer < a.commitVer := hval.1 a hma hca; have hsb : b.snapVer < b.commitVer := hval.1 b hmb hcb
+  unfold ssiPotential; rcases hedge with hwr | hww | hrw
+  . have hle : a.commitVer <= b.snapVer := hwr.2.2.1; split <;> split <;> omega
   · rcases hww with ⟨hne, _, _, hlt, tid, k, hwa, hwb⟩
     have hle : a.commitVer ≤ b.snapVer := by
       by_cases hcmp : a.commitVer ≤ b.snapVer
       · exact hcmp
       · exfalso
         have hgt : b.snapVer < a.commitVer := Nat.lt_of_not_ge hcmp
-        have hconc : ssiConcurrent a b :=
-          ⟨hne, Or.inr (Nat.lt_trans hsa hlt), Or.inr hgt⟩
+        have hconc : ssiConcurrent a b := .intro hne (.intro (Or.inr (Nat.lt_trans hsa hlt)) (Or.inr hgt))
         exact hval.2.1 ⟨a, b, hma, hmb, hca, hcb, hconc, tid, k, hwa, hwb⟩
     split <;> split <;> omega
   · have ha_out : ∃ u ∈ H, u.committed = true ∧ ssiRwEdge a u := ⟨b, hmb, hcb, hrw⟩
@@ -1672,8 +1515,7 @@ theorem ssi_potential_strict_mono (H : List SsiTxnRec) (hval : SsiValidHistory H
       rcases hrw.1.2.1 with hfalse | hlt'
       · rw [hcb] at hfalse; cases hfalse
       · exact hlt'
-    simp only [ha_out, hb_no_out, ↓reduceIte]
-    omega
+    simp only [ha_out, hb_no_out, reduceIte]; omega
 
 /-- 15. Global Serializability (Acyclicity): no valid SSI history contains any directed cycle over (wr, ww, rw). -/
 theorem ssi_serializability_acyclic (H : List SsiTxnRec) (hval : SsiValidHistory H)
@@ -1681,10 +1523,8 @@ theorem ssi_serializability_acyclic (H : List SsiTxnRec) (hval : SsiValidHistory
   have hmono : ∀ x y, SsiDepPath H x y → ssiPotential H x < ssiPotential H y := by
     intro x y hp
     induction hp with
-    | single hx hy hcx hcy hedge =>
-      exact ssi_potential_strict_mono H hval _ _ hx hy hcx hcy hedge
-    | step hx hy hcx hcy hedge _ ih =>
-      exact Nat.lt_trans (ssi_potential_strict_mono H hval _ _ hx hy hcx hcy hedge) ih
+    | single hx hy hcx hcy hedge => exact ssi_potential_strict_mono H hval _ _ hx hy hcx hcy hedge
+    | step hx hy hcx hcy hedge _ ih => exact Nat.lt_trans (ssi_potential_strict_mono H hval _ _ hx hy hcx hcy hedge) ih
   exact Nat.lt_irrefl (ssiPotential H a) (hmono a a hpath)
 
 /-- 16. Safe SIREAD GC: any committed txn with `commitVer <= minActiveSnap` has zero concurrency with active/future txns. -/
@@ -1712,30 +1552,19 @@ theorem ssi_gc_preserves_sticky_out_conflict (H : List SsiTxnRec) (minActiveSnap
       t2'.hasOutConflict = true ∧
       ssiIsPivotFlag (ssiRecordInConflict t2') = true := by
   refine ⟨?_, ?_, ?_⟩
-  · intro u hu hcu
-    unfold ssiGcStep at hu
-    rw [List.mem_filterMap] at hu
-    rcases hu with ⟨x, _, hx⟩
-    split at hx
+  . intro u hu hcu; unfold ssiGcStep at hu; rw [List.mem_filterMap] at hu
+    cases hu; rename_i x h1_; cases h1_; rename_i _ hx; split at hx
     · cases hx
-    · rename_i hnp
-      injection hx with hxu
-      subst hxu
-      simp only [ssiGcRetain] at hcu
-      simp only [ssiGcPrunable, hcu, Bool.true_and, decide_eq_true_eq] at hnp
-      exact Nat.lt_of_not_ge hnp
+    . rename_i hnp; injection hx with hxu; subst hxu; simp only [ssiGcRetain] at hcu
+      simp only [ssiGcPrunable, hcu, Bool.true_and, decide_eq_true_eq] at hnp; exact Nat.lt_of_not_ge hnp
   · simp [ssiGcPrunable, hc3, hold3]
   · refine ⟨ssiGcRetain t2 false false, ?_, rfl, ?_, ?_⟩
-    · unfold ssiGcStep
-      rw [List.mem_filterMap]
-      refine ⟨t2, hm2, ?_⟩
+    . unfold ssiGcStep; rw [List.mem_filterMap]; refine .intro t2 (.intro hm2 ?_)
       have hnp : ssiGcPrunable minActiveSnap t2 = false := by
         unfold ssiGcPrunable
         cases t2.committed with
         | false => rfl
-        | true =>
-          have hnotle : ¬ (t2.commitVer ≤ minActiveSnap) := Nat.not_le_of_gt hkeep2
-          simp [hnotle]
+        | true => have hnotle : Not (t2.commitVer <= minActiveSnap) := Nat.not_le_of_gt hkeep2; simp [hnotle]
       simp [hnp]
     · simp [ssiGcRetain, hout2]
     · simp [ssiIsPivotFlag, ssiRecordInConflict, ssiGcRetain, hout2]
@@ -1755,20 +1584,15 @@ def BStarAllLt (L R : List (Nat × Nat)) : Prop :=
 private theorem bstar_sorted_append_iff (L R : List (Nat × Nat)) :
     BStarSorted (L ++ R) ↔ BStarSorted L ∧ BStarSorted R ∧ BStarAllLt L R := by
   induction L with
-  | nil =>
-    simp [BStarAllLt]
-    intro _
-    exact BStarSorted.nil
+  | nil => simp [BStarAllLt]; intro _; exact BStarSorted.nil
   | cons a xs ih =>
     constructor
     · intro h
       cases h with
       | cons _ _ hlt hrest =>
-        have ⟨hxs, hR, hall⟩ := ih.mp hrest
-        refine ⟨BStarSorted.cons a xs (fun y hy => hlt y (List.mem_append_left R hy)) hxs, hR, ?_⟩
-        intro x hx y hy
-        simp only [List.mem_cons] at hx
-        rcases hx with rfl | hxs'
+        have (.intro hxs (.intro hR hall)) := ih.mp hrest
+        refine .intro (BStarSorted.cons a xs (fun y hy => hlt y (List.mem_append_left R hy)) hxs) (.intro hR ?_)
+        intro x hx y hy; simp only [List.mem_cons] at hx; rcases hx with rfl | hxs'
         · exact hlt y (List.mem_append_right xs hy)
         · exact hall x hxs' y hy
     · intro ⟨hL, hR, hall⟩
@@ -1777,8 +1601,7 @@ private theorem bstar_sorted_append_iff (L R : List (Nat × Nat)) :
         apply BStarSorted.cons
         · intro y hy
           change y ∈ xs ++ R at hy
-          rw [List.mem_append] at hy
-          rcases hy with hy | hy
+          rw [List.mem_append] at hy; rcases hy with hy | hy
           · exact hlt y hy
           · exact hall a (List.Mem.head xs) y hy
         · exact ih.mpr ⟨hxs, hR, fun x hx y hy => hall x (List.Mem.tail a hx) y hy⟩
@@ -1816,11 +1639,8 @@ private theorem bstar_leafLookup_none_of_lt (L : List (Nat × Nat)) (k : Nat)
     cases x with
     | mk k' v =>
       have hlt : k' < k := h (k', v) (List.Mem.head xs)
-      have hne : (k == k') = false := by
-        simp [beq_eq_false_iff_ne]
-        exact Nat.ne_of_gt hlt
-      simp only [bstarLeafLookup, hne]
-      exact ih (fun y hy => h y (List.Mem.tail (k', v) hy))
+      have hne : (k == k') = false := by simp [beq_eq_false_iff_ne]; exact Nat.ne_of_gt hlt
+      simp only [bstarLeafLookup, hne]; exact ih (fun y hy => h y (List.Mem.tail (k', v) hy))
 
 private theorem bstar_leafLookup_none_of_gt (R : List (Nat × Nat)) (k : Nat)
     (h : ∀ y ∈ R, k < y.1) : bstarLeafLookup R k = none := by
@@ -1830,11 +1650,8 @@ private theorem bstar_leafLookup_none_of_gt (R : List (Nat × Nat)) (k : Nat)
     cases y with
     | mk k' v =>
       have hlt : k < k' := h (k', v) (List.Mem.head ys)
-      have hne : (k == k') = false := by
-        simp [beq_eq_false_iff_ne]
-        exact Nat.ne_of_lt hlt
-      simp only [bstarLeafLookup, hne]
-      exact ih (fun z hz => h z (List.Mem.tail (k', v) hz))
+      have hne : (k == k') = false := by simp [beq_eq_false_iff_ne]; exact Nat.ne_of_lt hlt
+      simp only [bstarLeafLookup, hne]; exact ih (fun z hz => h z (List.Mem.tail (k', v) hz))
 
 private theorem bstar_leafLookup_append (L R : List (Nat × Nat)) (k : Nat) :
     bstarLeafLookup (L ++ R) k =
@@ -1846,25 +1663,19 @@ private theorem bstar_leafLookup_append (L R : List (Nat × Nat)) (k : Nat) :
   | cons x xs ih =>
     cases x with
     | mk k' v =>
-      simp only [List.cons_append, bstarLeafLookup]
-      by_cases heq : k = k'
+      simp only [List.cons_append, bstarLeafLookup]; by_cases heq : k = k'
       · simp [heq]
       · simp [beq_iff_eq, heq, ih]
 
 private theorem bstar_twoLeafLookup_eq_append (L R : List (Nat × Nat)) (sep k : Nat)
     (hL : ∀ x ∈ L, x.1 < sep) (hR : ∀ y ∈ R, sep ≤ y.1) :
     bstarTwoLeafLookup L R sep k = bstarLeafLookup (L ++ R) k := by
-  rw [bstar_leafLookup_append]
-  unfold bstarTwoLeafLookup
-  by_cases hk : k < sep
+  rw [bstar_leafLookup_append]; unfold bstarTwoLeafLookup; by_cases hk : k < sep
   · simp only [hk, ↓reduceIte]
     have hnone : bstarLeafLookup R k = none :=
       bstar_leafLookup_none_of_gt R k (fun y hy => Nat.lt_of_lt_of_le hk (hR y hy))
-    cases hlook : bstarLeafLookup L k with
-    | some v => rfl
-    | none => exact hnone.symm
-  · simp only [hk, ↓reduceIte]
-    have hge : sep ≤ k := Nat.le_of_not_lt hk
+    cases hlook : bstarLeafLookup L k with | some v => rfl | none => exact hnone.symm
+  . simp only [hk, reduceIte]; have hge : sep <= k := Nat.le_of_not_lt hk
     have hnone : bstarLeafLookup L k = none :=
       bstar_leafLookup_none_of_lt L k (fun x hx => Nat.lt_of_lt_of_le (hL x hx) hge)
     rw [hnone]
@@ -1874,10 +1685,7 @@ private theorem bstar_minKey_le_all (R : List (Nat × Nat)) (hR : BStarSorted R)
   cases hR with
   | nil => intro y hy; cases hy
   | cons a xs hlt _ =>
-    intro y hy
-    simp only [bstarMinKey]
-    simp only [List.mem_cons] at hy
-    rcases hy with rfl | hmem
+    intro y hy; simp only [bstarMinKey]; simp only [List.mem_cons] at hy; rcases hy with rfl | hmem
     · exact Nat.le_refl _
     · exact Nat.le_of_lt (hlt y hmem)
 
@@ -1893,16 +1701,12 @@ theorem bstar_shift_right_sorted (L R : List (Nat × Nat)) (m : Nat)
   dsimp only [bstarShiftRight] at hne ⊢
   have hcat : L.take (L.length - m) ++ (L.drop (L.length - m) ++ R) = L ++ R := by
     rw [← List.append_assoc, List.take_append_drop]
-  have hcomb : BStarSorted (L ++ R) := (bstar_sorted_append_iff L R).mpr ⟨hL, hR, hLR⟩
-  rw [← hcat] at hcomb
-  have ⟨hL', hR', hall⟩ := (bstar_sorted_append_iff _ _).mp hcomb
-  refine ⟨hL', hR', ?_, bstar_minKey_le_all _ hR'⟩
-  intro x hx
+  have hcomb : BStarSorted (L ++ R) := (bstar_sorted_append_iff L R).mpr (.intro hL (.intro hR hLR))
+  rw [<- hcat] at hcomb; have (.intro hL' (.intro hR' hall)) := (bstar_sorted_append_iff _ _).mp hcomb
+  refine .intro hL' (.intro hR' (.intro ?_ (bstar_minKey_le_all _ hR'))); intro x hx
   cases hR'eq : L.drop (L.length - m) ++ R with
   | nil => exact absurd hR'eq hne
-  | cons hd tl =>
-    simp only [bstarMinKey]
-    exact hall x hx hd (by rw [hR'eq]; exact List.Mem.head tl)
+  | cons hd tl => simp only [bstarMinKey]; exact hall x hx hd (by rw [hR'eq]; exact List.Mem.head tl)
 
 /-- 2. Symmetric left shift from `R` into `L` preserves strict sortedness and `max(L') < newSep ≤ min(R')`. -/
 theorem bstar_shift_left_sorted (L R : List (Nat × Nat)) (m : Nat)
@@ -1913,18 +1717,13 @@ theorem bstar_shift_left_sorted (L R : List (Nat × Nat)) (m : Nat)
     BStarSorted L' ∧ BStarSorted R' ∧
     (∀ x ∈ L', x.1 < newSep) ∧ (∀ y ∈ R', newSep ≤ y.1) := by
   dsimp only [bstarShiftLeft] at hne ⊢
-  have hcat : (L ++ R.take m) ++ R.drop m = L ++ R := by
-    rw [List.append_assoc, List.take_append_drop]
-  have hcomb : BStarSorted (L ++ R) := (bstar_sorted_append_iff L R).mpr ⟨hL, hR, hLR⟩
-  rw [← hcat] at hcomb
-  have ⟨hL', hR', hall⟩ := (bstar_sorted_append_iff _ _).mp hcomb
-  refine ⟨hL', hR', ?_, bstar_minKey_le_all _ hR'⟩
-  intro x hx
+  have hcat : (L ++ R.take m) ++ R.drop m = L ++ R := by rw [List.append_assoc, List.take_append_drop]
+  have hcomb : BStarSorted (L ++ R) := (bstar_sorted_append_iff L R).mpr (.intro hL (.intro hR hLR))
+  rw [<- hcat] at hcomb; have (.intro hL' (.intro hR' hall)) := (bstar_sorted_append_iff _ _).mp hcomb
+  refine .intro hL' (.intro hR' (.intro ?_ (bstar_minKey_le_all _ hR'))); intro x hx
   cases hR'eq : R.drop m with
   | nil => exact absurd hR'eq hne
-  | cons hd tl =>
-    simp only [bstarMinKey]
-    exact hall x hx hd (by rw [hR'eq]; exact List.Mem.head tl)
+  | cons hd tl => simp only [bstarMinKey]; exact hall x hx hd (by rw [hR'eq]; exact List.Mem.head tl)
 
 /-- 3. Right sibling shift conserves total entry count: `|L'| + |R'| = |L| + |R|`. -/
 theorem bstar_shift_right_conserves_len (L R : List (Nat × Nat)) (m : Nat) :
@@ -2016,20 +1815,15 @@ def replayUntilTs (base : PitrState) (baseLsn targetTs : Nat) : List PitrTxn →
     else
       base
 
-private theorem replayUntilLsn_eq_applyLog (base : PitrState) (baseLsn targetLsn : Nat)
-    (wal : List PitrTxn) :
-    replayUntilLsn base baseLsn targetLsn wal =
-      pitrApplyLog base (replayLogUntilLsn baseLsn targetLsn wal) := by
+private theorem replayUntilLsn_eq_applyLog (base : PitrState) (baseLsn targetLsn : Nat) (wal : List PitrTxn) :
+    replayUntilLsn base baseLsn targetLsn wal = pitrApplyLog base (replayLogUntilLsn baseLsn targetLsn wal) := by
   induction wal generalizing base with
   | nil => rfl
   | cons tx rest ih =>
-    unfold replayUntilLsn replayLogUntilLsn
-    by_cases hbase : tx.endLsn ≤ baseLsn
-    · simp only [hbase, ↓reduceIte]
-      exact ih base
+    unfold replayUntilLsn replayLogUntilLsn; by_cases hbase : tx.endLsn <= baseLsn
+    . simp only [hbase, reduceIte]; exact ih base
     · by_cases htgt : tx.endLsn ≤ targetLsn
-      · simp only [hbase, htgt, ↓reduceIte, pitrApplyLog, List.foldl_cons]
-        exact ih (pitrApplyTxn base tx)
+      . simp only [hbase, htgt, reduceIte, pitrApplyLog, List.foldl_cons]; exact ih (pitrApplyTxn base tx)
       · simp only [hbase, htgt, ↓reduceIte, pitrApplyLog, List.foldl_nil]
 
 /-- 1. Stop-at-first-past-target LSN replay up to `t1 ≤ t2` always yields a prefix of the
@@ -2040,16 +1834,11 @@ theorem pitr_prefix_monotone (baseLsn t1 t2 : Nat) (wal : List PitrTxn)
   induction wal with
   | nil => exact ⟨[], rfl⟩
   | cons tx rest ih =>
-    unfold replayLogUntilLsn
-    by_cases hbase : tx.endLsn ≤ baseLsn
-    · simp only [hbase, ↓reduceIte]
-      exact ih
+    unfold replayLogUntilLsn; by_cases hbase : tx.endLsn <= baseLsn
+    . simp only [hbase, reduceIte]; exact ih
     · by_cases h1 : tx.endLsn ≤ t1
-      · have h2 : tx.endLsn ≤ t2 := Nat.le_trans h1 hle
-        rcases ih with ⟨suf, hsuf⟩
-        refine ⟨suf, ?_⟩
-        simp only [hbase, h1, h2, ↓reduceIte, List.cons_append]
-        exact congrArg (List.cons tx) hsuf
+      . have h2 : tx.endLsn <= t2 := Nat.le_trans h1 hle; cases ih; rename_i suf hsuf; refine .intro suf ?_
+        simp only [hbase, h1, h2, reduceIte, List.cons_append]; exact congrArg (List.cons tx) hsuf
       · by_cases h2 : tx.endLsn ≤ t2
         · refine ⟨tx :: replayLogUntilLsn baseLsn t2 rest, ?_⟩
           simp only [hbase, h1, h2, ↓reduceIte, List.nil_append]
@@ -2072,13 +1861,10 @@ theorem pitr_restore_excludes_post_disaster (base : PitrState) (baseLsn targetLs
       have hn2 : ¬ (tx.endLsn ≤ targetLsn) := by omega
       simp [replayUntilLsn, hn1, hn2]
   | cons tx rest ih =>
-    simp only [List.cons_append, replayUntilLsn]
-    by_cases hbase : tx.endLsn ≤ baseLsn
-    · simp only [hbase, ↓reduceIte]
-      exact ih base
+    simp only [List.cons_append, replayUntilLsn]; by_cases hbase : tx.endLsn <= baseLsn
+    . simp only [hbase, reduceIte]; exact ih base
     · by_cases htgt : tx.endLsn ≤ targetLsn
-      · simp only [hbase, htgt, ↓reduceIte]
-        exact ih (pitrApplyTxn base tx)
+      . simp only [hbase, htgt, reduceIte]; exact ih (pitrApplyTxn base tx)
       · simp [hbase, htgt]
 
 /-- 3. Restoring to `targetLsn` over `pre ++ post` equals applying `base` plus exactly `pre`
@@ -2088,15 +1874,13 @@ theorem pitr_restore_exact_target (base : PitrState) (baseLsn targetLsn : Nat)
     (hpre : ∀ tx ∈ pre, baseLsn < tx.endLsn ∧ tx.endLsn ≤ targetLsn)
     (hpost : ∀ tx ∈ post, targetLsn < tx.endLsn) (hge : baseLsn ≤ targetLsn) :
     replayUntilLsn base baseLsn targetLsn (pre ++ post) = pitrApplyLog base pre := by
-  rw [pitr_restore_excludes_post_disaster base baseLsn targetLsn pre post hpost hge]
-  rw [replayUntilLsn_eq_applyLog]
+  rw [pitr_restore_excludes_post_disaster base baseLsn targetLsn pre post hpost hge]; rw [replayUntilLsn_eq_applyLog]
   have hkeep : replayLogUntilLsn baseLsn targetLsn pre = pre := by
     induction pre with
     | nil => rfl
     | cons tx rest ih =>
-      have hx := hpre tx (List.Mem.head rest)
-      have hn1 : ¬ (tx.endLsn ≤ baseLsn) := Nat.not_le_of_gt hx.1
-      simp only [replayLogUntilLsn, hn1, hx.2, ↓reduceIte]
+      have hx := hpre tx (List.Mem.head rest); have hn1 : Not (tx.endLsn <= baseLsn) := Nat.not_le_of_gt hx.1
+      simp only [replayLogUntilLsn, hn1, hx.2, reduceIte]
       exact congrArg (List.cons tx) (ih (fun y hy => hpre y (List.Mem.tail tx hy)))
   rw [hkeep]
 
@@ -2113,14 +1897,11 @@ theorem pitr_restore_ts_excludes_post_disaster (base : PitrState) (baseLsn targe
     cases post with
     | nil => rfl
     | cons tx rest =>
-      have hx := hpost tx (List.Mem.head rest)
-      have hn1 : ¬ (tx.endLsn ≤ baseLsn) := Nat.not_le_of_gt hx.1
-      have hn2 : ¬ (tx.commitTs ≤ targetTs) := Nat.not_le_of_gt hx.2
-      simp [replayUntilTs, pitrApplyLog, hn1, hn2]
+      have hx := hpost tx (List.Mem.head rest); have hn1 : Not (tx.endLsn <= baseLsn) := Nat.not_le_of_gt hx.1
+      have hn2 : Not (tx.commitTs <= targetTs) := Nat.not_le_of_gt hx.2; simp [replayUntilTs, pitrApplyLog, hn1, hn2]
   | cons tx rest ih =>
-    have hx := hpre tx (List.Mem.head rest)
-    have hn1 : ¬ (tx.endLsn ≤ baseLsn) := Nat.not_le_of_gt hx.1
-    simp only [List.cons_append, replayUntilTs, pitrApplyLog, List.foldl_cons, hn1, hx.2, ↓reduceIte]
+    have hx := hpre tx (List.Mem.head rest); have hn1 : Not (tx.endLsn <= baseLsn) := Nat.not_le_of_gt hx.1
+    simp only [List.cons_append, replayUntilTs, pitrApplyLog, List.foldl_cons, hn1, hx.2, reduceIte]
     exact ih (pitrApplyTxn base tx) (fun y hy => hpre y (List.Mem.tail tx hy))
 
 /-- Immutable archived WAL segment LSN range `[startLsn, endLsn]`. -/
@@ -2144,8 +1925,7 @@ theorem pitr_archive_contiguous_no_gap (baseLsn tip lsn : Nat) (segs : List Pitr
     (hlo : baseLsn < lsn) (hhi : lsn ≤ tip) :
     ∃ seg ∈ segs, seg.startLsn ≤ lsn ∧ lsn ≤ seg.endLsn := by
   induction hchain with
-  | nil b =>
-    exact absurd hhi (Nat.not_le_of_gt hlo)
+  | nil b => exact absurd hhi (Nat.not_le_of_gt hlo)
   | cons b s rest t hstart hvalid _ ih =>
     by_cases hle : lsn ≤ s.endLsn
     · exact ⟨s, List.Mem.head rest, by omega, hle⟩
@@ -2169,11 +1949,7 @@ def pitrVerifyArchiveAndLoad (manifest : PitrCrcItem) (segs : List PitrCrcItem)
 
 private theorem pitrVerifyChain_false_init (items : List PitrCrcItem) :
     items.foldl (fun ok it => ok && (it.storedCrc == it.computedCrc)) false = false := by
-  induction items with
-  | nil => rfl
-  | cons x xs ih =>
-    simp only [List.foldl_cons, Bool.false_and]
-    exact ih
+  induction items with | nil => rfl | cons x xs ih => simp only [List.foldl_cons, Bool.false_and]; exact ih
 
 private theorem pitrVerifyChain_false_of_bad_mem (items : List PitrCrcItem) (bad : PitrCrcItem)
     (hmem : bad ∈ items) (hbad : bad.storedCrc ≠ bad.computedCrc) :
@@ -2186,8 +1962,7 @@ private theorem pitrVerifyChain_false_of_bad_mem (items : List PitrCrcItem) (bad
     cases hmem with
     | head =>
       have hne : (bad.storedCrc == bad.computedCrc) = false := by simp [beq_eq_false_iff_ne, hbad]
-      rw [hne]
-      exact pitrVerifyChain_false_init xs
+      rw [hne]; exact pitrVerifyChain_false_init xs
     | tail _ htail =>
       cases hxeq : (x.storedCrc == x.computedCrc)
       · exact pitrVerifyChain_false_init xs
@@ -2203,13 +1978,11 @@ theorem pitr_corrupt_manifest_rejected (manifest : PitrCrcItem) (segs : List Pit
   unfold pitrVerifyArchiveAndLoad
   have hfalse : pitrVerifyChain (manifest :: segs) = false := by
     cases hbad with
-    | inl hm =>
-      exact pitrVerifyChain_false_of_bad_mem (manifest :: segs) manifest (List.Mem.head segs) hm
+    | inl hm => exact pitrVerifyChain_false_of_bad_mem (manifest :: segs) manifest (List.Mem.head segs) hm
     | inr hseg =>
       rcases hseg with ⟨s, hs, hsbad⟩
       exact pitrVerifyChain_false_of_bad_mem (manifest :: segs) s (List.Mem.tail manifest hs) hsbad
-  rw [hfalse]
-  rfl
+  rw [hfalse]; rfl
 
 /-! ## 12. Online Shard-Split Dual-Write Linearizability (multi-process TCP/mTLS `ALNR`, `acr_dist_alnr*.aln`) -/
 
@@ -2257,14 +2030,12 @@ def elasticAcceptEpoch (r : ElasticRouter) (reqEpoch : Nat) : Bool :=
   decide (r.epoch ≤ reqEpoch)
 
 private theorem split_dual_write_step (r : ElasticRouter) (wk : Nat) (wv : Option Nat)
-    (hmir : ∀ k, k ≥ r.splitKey → r.child k = r.parent k) :
-    ∀ k, k ≥ (elasticDualWrite r wk wv).splitKey →
-      (elasticDualWrite r wk wv).child k = (elasticDualWrite r wk wv).parent k := by
+    (hmir : forall k, k >= r.splitKey -> r.child k = r.parent k) : forall k, k >= (elasticDualWrite r wk wv).splitKey ->
+    (elasticDualWrite r wk wv).child k = (elasticDualWrite r wk wv).parent k := by
   intro k hk
   dsimp only [elasticDualWrite] at hk ⊢
   by_cases hwk : wk ≥ r.splitKey
-  · simp only [hwk, ↓reduceIte, shardPut]
-    by_cases heq : k = wk
+  . simp only [hwk, reduceIte, shardPut]; by_cases heq : k = wk
     · simp [heq]
     · simp [beq_iff_eq, heq, hmir k hk]
   · simp only [hwk, ↓reduceIte, shardPut]
@@ -2273,30 +2044,22 @@ private theorem split_dual_write_step (r : ElasticRouter) (wk : Nat) (wv : Optio
 
 private theorem split_dual_write_preserves_left_step (r : ElasticRouter) (wk : Nat) (wv : Option Nat) :
     ∀ k, k < r.splitKey → (elasticDualWrite r wk wv).child k = r.child k := by
-  intro k hk
-  dsimp only [elasticDualWrite]
-  by_cases hwk : wk ≥ r.splitKey
+  intro k hk; dsimp only [elasticDualWrite]; by_cases hwk : wk >= r.splitKey
   · have hne : k ≠ wk := by omega
     simp [hwk, shardPut, beq_iff_eq, hne]
   · simp [hwk]
 
 private theorem split_dual_write_seq_splitKey (r : ElasticRouter) (ops : List (Nat × Option Nat)) :
     (elasticDualWriteSeq r ops).splitKey = r.splitKey := by
-  induction ops generalizing r with
-  | nil => rfl
-  | cons kv rest ih => exact ih (elasticDualWrite r kv.1 kv.2)
+  induction ops generalizing r with | nil => rfl | cons kv rest ih => exact ih (elasticDualWrite r kv.1 kv.2)
 
 private theorem split_dual_write_seq_epoch (r : ElasticRouter) (ops : List (Nat × Option Nat)) :
     (elasticDualWriteSeq r ops).epoch = r.epoch := by
-  induction ops generalizing r with
-  | nil => rfl
-  | cons kv rest ih => exact ih (elasticDualWrite r kv.1 kv.2)
+  induction ops generalizing r with | nil => rfl | cons kv rest ih => exact ih (elasticDualWrite r kv.1 kv.2)
 
 private theorem split_dual_write_seq_phase (r : ElasticRouter) (ops : List (Nat × Option Nat)) :
     (elasticDualWriteSeq r ops).phase = r.phase := by
-  induction ops generalizing r with
-  | nil => rfl
-  | cons kv rest ih => exact ih (elasticDualWrite r kv.1 kv.2)
+  induction ops generalizing r with | nil => rfl | cons kv rest ih => exact ih (elasticDualWrite r kv.1 kv.2)
 
 /-- 1. Over any multi-step `DualWriteCatchup` write trace `ops`, writes partition cleanly at
     `splitKey`: keys `< splitKey` never mutate `child`, while keys `>= splitKey` remain
@@ -2309,12 +2072,9 @@ theorem split_partition_disjoint (r : ElasticRouter) (ops : List (Nat × Option 
   induction ops generalizing r with
   | nil => exact ⟨fun _ _ => rfl, hmir⟩
   | cons kv rest ih =>
-    have hstep := split_dual_write_step r kv.1 kv.2 hmir
-    have hleft := split_dual_write_preserves_left_step r kv.1 kv.2
-    have ⟨hl, hr⟩ := ih (elasticDualWrite r kv.1 kv.2) hstep
-    refine ⟨?_, ?_⟩
-    · intro k hk
-      change (elasticDualWriteSeq (elasticDualWrite r kv.1 kv.2) rest).child k = r.child k
+    have hstep := split_dual_write_step r kv.1 kv.2 hmir; have hleft := split_dual_write_preserves_left_step r kv.1 kv.2
+    have (.intro hl hr) := ih (elasticDualWrite r kv.1 kv.2) hstep; refine .intro ?_ ?_
+    . intro k hk; change (elasticDualWriteSeq (elasticDualWrite r kv.1 kv.2) rest).child k = r.child k
       rw [hl k hk, hleft k hk]
     · exact hr
 
@@ -2326,8 +2086,7 @@ theorem split_dual_write_preserves_key (r : ElasticRouter) (ops : List (Nat × O
     ∀ k, k ≥ r'.splitKey → r'.child k = r'.parent k := by
   induction ops generalizing r with
   | nil => exact hmir
-  | cons kv rest ih =>
-    exact ih (elasticDualWrite r kv.1 kv.2) (split_dual_write_step r kv.1 kv.2 hmir)
+  | cons kv rest ih => exact ih (elasticDualWrite r kv.1 kv.2) (split_dual_write_step r kv.1 kv.2 hmir)
 
 /-- 3. After an arbitrary `DualWriteCatchup` write trace `ops` followed by cutover, reading any
     key `k` through the post-cutover 2-shard router returns the EXACT value of the pre-cutover
@@ -2339,18 +2098,12 @@ theorem split_cutover_read_equivalence (r : ElasticRouter) (ops : List (Nat × O
       elasticRead (elasticDualWriteSeq r ops) k := by
   let r' := elasticDualWriteSeq r ops
   have hp' : r'.phase = .DualWriteCatchup := by
-    change (elasticDualWriteSeq r ops).phase = .DualWriteCatchup
-    rw [split_dual_write_seq_phase, hphase]
-  have hmir' : ∀ x, x ≥ r'.splitKey → r'.child x = r'.parent x :=
-    split_dual_write_preserves_key r ops hmir
-  change elasticRead (elasticCutover r') k = elasticRead r' k
-  unfold elasticRead elasticCutover
-  rw [hp']
-  dsimp only
+    change (elasticDualWriteSeq r ops).phase = .DualWriteCatchup; rw [split_dual_write_seq_phase, hphase]
+  have hmir' : forall x, x >= r'.splitKey -> r'.child x = r'.parent x := split_dual_write_preserves_key r ops hmir
+  change elasticRead (elasticCutover r') k = elasticRead r' k; unfold elasticRead elasticCutover; rw [hp']; dsimp only
   by_cases hk : k < r'.splitKey
   · simp [hk]
-  · simp only [hk, ↓reduceIte]
-    exact hmir' k (Nat.le_of_not_lt hk)
+  . simp only [hk, reduceIte]; exact hmir' k (Nat.le_of_not_lt hk)
 
 private theorem split_run_rounds_epoch (r : ElasticRouter)
     (rounds : List (List (Nat × Option Nat))) :
@@ -2358,24 +2111,16 @@ private theorem split_run_rounds_epoch (r : ElasticRouter)
   induction rounds generalizing r with
   | nil => simp [elasticRunRounds]
   | cons ops rest ih =>
-    simp only [elasticRunRounds, List.foldl_cons, List.length_cons]
-    have h1 := ih (elasticRunRound r ops)
-    unfold elasticRunRounds at h1
-    rw [h1]
-    unfold elasticRunRound elasticCutover
-    dsimp only
-    rw [split_dual_write_seq_epoch]
-    omega
+    simp only [elasticRunRounds, List.foldl_cons, List.length_cons]; have h1 := ih (elasticRunRound r ops)
+    unfold elasticRunRounds at h1; rw [h1]; unfold elasticRunRound elasticCutover; dsimp only
+    rw [split_dual_write_seq_epoch]; omega
 
 /-- 4. Across any non-empty multi-round split trace `rounds`, the router epoch strictly increases
     by `rounds.length` (`(elasticRunRounds r rounds).epoch > r.epoch`). -/
 theorem split_epoch_strictly_monotone (r : ElasticRouter)
     (rounds : List (List (Nat × Option Nat))) (hne : rounds ≠ []) :
     (elasticRunRounds r rounds).epoch > r.epoch := by
-  rw [split_run_rounds_epoch]
-  cases rounds with
-  | nil => exact absurd rfl hne
-  | cons _ _ => simp [List.length_cons]
+  rw [split_run_rounds_epoch]; cases rounds with | nil => exact absurd rfl hne | cons _ _ => simp [List.length_cons]
 
 /-- 5. After any multi-round split trace `rounds`, EVERY stale routing epoch
     `reqEpoch < r.epoch + rounds.length` (including every prior round's epoch) is rejected. -/
@@ -2383,9 +2128,7 @@ theorem split_stale_epoch_rejected (r : ElasticRouter)
     (rounds : List (List (Nat × Option Nat))) (reqEpoch : Nat)
     (hstale : reqEpoch < r.epoch + rounds.length) :
     elasticAcceptEpoch (elasticRunRounds r rounds) reqEpoch = false := by
-  unfold elasticAcceptEpoch
-  rw [split_run_rounds_epoch]
-  simp [Nat.not_le_of_gt hstale]
+  unfold elasticAcceptEpoch; rw [split_run_rounds_epoch]; simp [Nat.not_le_of_gt hstale]
 
 /-! ## 13. Transactional `LISTEN`/`NOTIFY` Commit Atomicity (multi-process TCP/mTLS `ALNR`, `acr_dist_stream.aln`) -/
 
@@ -2454,46 +2197,34 @@ private theorem list_filter_all_false {α : Type} (p : α → Bool) (xs : List �
   induction xs with
   | nil => rfl
   | cons a rest ih =>
-    simp only [List.filter_cons, h a (List.Mem.head rest)]
-    exact ih (fun y hy => h y (List.Mem.tail a hy))
+    simp only [List.filter_cons, h a (List.Mem.head rest)]; exact ih (fun y hy => h y (List.Mem.tail a hy))
 
 private theorem list_contains_false_of_not_mem (xs : List Nat) (x : Nat)
     (h : ∀ y ∈ xs, y ≠ x) : xs.contains x = false := by
   induction xs with
   | nil => rfl
   | cons a rest ih =>
-    have hne : (x == a) = false := by
-      simp [beq_eq_false_iff_ne]
-      exact (h a (List.Mem.head rest)).symm
-    simp only [List.contains, List.elem, hne]
-    exact ih (fun y hy => h y (List.Mem.tail a hy))
+    have hne : (x == a) = false := by simp [beq_eq_false_iff_ne]; exact (h a (List.Mem.head rest)).symm
+    simp only [List.contains, List.elem, hne]; exact ih (fun y hy => h y (List.Mem.tail a hy))
 
 private theorem notifyRunSteps_listener (sys : NotifySys) (steps : List TxnStep) :
     (notifyRunSteps sys steps).listener = sys.listener := by
   induction steps generalizing sys with
   | nil => rfl
   | cons st rest ih =>
-    simp only [notifyRunSteps, List.foldl_cons]
-    have h1 := ih (notifyRunStep sys st)
-    unfold notifyRunSteps at h1
-    rw [h1]
-    cases st <;> rfl
+    simp only [notifyRunSteps, List.foldl_cons]; have h1 := ih (notifyRunStep sys st); unfold notifyRunSteps at h1
+    rw [h1]; cases st <;> rfl
 
 private theorem notifyRunSteps_staged (sys : NotifySys) (steps : List TxnStep) :
-    (notifyRunSteps sys steps).activeTxn.staged =
-      sys.activeTxn.staged ++ stagedFromSteps steps := by
+    (notifyRunSteps sys steps).activeTxn.staged = sys.activeTxn.staged ++ stagedFromSteps steps := by
   induction steps generalizing sys with
   | nil => simp [notifyRunSteps, stagedFromSteps]
   | cons st rest ih =>
-    simp only [notifyRunSteps, List.foldl_cons]
-    have h1 := ih (notifyRunStep sys st)
-    unfold notifyRunSteps at h1
+    simp only [notifyRunSteps, List.foldl_cons]; have h1 := ih (notifyRunStep sys st); unfold notifyRunSteps at h1
     rw [h1]
     cases st with
-    | stage m =>
-      simp [notifyRunStep, notifyStage, stagedFromSteps, List.append_assoc]
-    | noop =>
-      simp [notifyRunStep, stagedFromSteps]
+    | stage m => simp [notifyRunStep, notifyStage, stagedFromSteps, List.append_assoc]
+    | noop => simp [notifyRunStep, stagedFromSteps]
 
 /-- 1. Over any arbitrary multi-step uncommitted transaction trace `steps`, staging notifications
     and executing ops before `COMMIT` NEVER modifies any listener's inbox. -/
@@ -2506,10 +2237,7 @@ theorem notify_no_premature_delivery (sys : NotifySys) (steps : List TxnStep) :
 theorem notify_rollback_silent (sys : NotifySys) (steps : List TxnStep) :
     (notifyRollback (notifyRunSteps sys steps)).listener.inbox = sys.listener.inbox ∧
     (notifyRollback (notifyRunSteps sys steps)).activeTxn.staged = [] := by
-  refine ⟨?_, rfl⟩
-  unfold notifyRollback
-  dsimp only
-  rw [notifyRunSteps_listener]
+  refine .intro ?_ rfl; unfold notifyRollback; dsimp only; rw [notifyRunSteps_listener]
 
 /-- 3. Over any multi-step transaction trace `steps` ending in `COMMIT`, all previously and
     newly staged notifications on subscribed channels are delivered in exact FIFO order. -/
@@ -2518,9 +2246,7 @@ theorem notify_commit_delivers_all (sys : NotifySys) (steps : List TxnStep)
       sys.listener.subs.contains m.channel = true) :
     (notifyCommit (notifyRunSteps sys steps)).listener.inbox =
       sys.listener.inbox ++ (sys.activeTxn.staged ++ stagedFromSteps steps) := by
-  unfold notifyCommit notifyDeliver
-  dsimp only
-  rw [notifyRunSteps_listener, notifyRunSteps_staged]
+  unfold notifyCommit notifyDeliver; dsimp only; rw [notifyRunSteps_listener, notifyRunSteps_staged]
   rw [list_filter_all_true _ _ hsub]
 
 /-- 4. After `UNLISTEN ch`, running any multi-step transaction trace `steps` targeting `ch`
@@ -2529,22 +2255,12 @@ theorem notify_unlisten_stops_delivery (l : NotifyListener) (ch : Nat) (steps : 
     (hch : ∀ m ∈ stagedFromSteps steps, m.channel = ch) :
     (notifyCommit (notifyRunSteps { listener := notifyUnlisten l ch, activeTxn := { staged := [] } }
       steps)).listener.inbox = l.inbox := by
-  unfold notifyCommit notifyDeliver
-  dsimp only
-  rw [notifyRunSteps_listener, notifyRunSteps_staged]
-  simp only [List.nil_append]
-  unfold notifyUnlisten
-  dsimp only
+  unfold notifyCommit notifyDeliver; dsimp only; rw [notifyRunSteps_listener, notifyRunSteps_staged]
+  simp only [List.nil_append]; unfold notifyUnlisten; dsimp only
   have hnone : ∀ m ∈ stagedFromSteps steps,
       (l.subs.filter (fun c => c != ch)).contains m.channel = false := by
-    intro m hm
-    rw [hch m hm]
-    apply list_contains_false_of_not_mem
-    intro y hy
-    rw [List.mem_filter] at hy
-    have hne : (y != ch) = true := hy.2
-    simp [bne_iff_ne] at hne
-    exact hne
+    intro m hm; rw [hch m hm]; apply list_contains_false_of_not_mem; intro y hy; rw [List.mem_filter] at hy
+    have hne : (y != ch) = true := hy.2; simp [bne_iff_ne] at hne; exact hne
   rw [list_filter_all_false _ _ hnone, List.append_nil]
 
 /-- 5. `NOTIFY ch1` over any multi-step transaction trace `steps` targeting `ch1` never delivers
@@ -2554,19 +2270,11 @@ theorem notify_channel_isolation (l : NotifyListener) (ch1 ch2 : Nat) (steps : L
     (hmsgs : ∀ m ∈ stagedFromSteps steps, m.channel = ch1) :
     (notifyCommit (notifyRunSteps { listener := l, activeTxn := { staged := [] } }
       steps)).listener.inbox = l.inbox := by
-  unfold notifyCommit notifyDeliver
-  dsimp only
-  rw [notifyRunSteps_listener, notifyRunSteps_staged]
-  simp only [List.nil_append]
-  rw [hsub]
+  unfold notifyCommit notifyDeliver; dsimp only; rw [notifyRunSteps_listener, notifyRunSteps_staged]
+  simp only [List.nil_append]; rw [hsub]
   have hnone : ∀ m ∈ stagedFromSteps steps, ([ch2] : List Nat).contains m.channel = false := by
-    intro m hm
-    rw [hmsgs m hm]
-    apply list_contains_false_of_not_mem
-    intro y hy
-    simp only [List.mem_singleton] at hy
-    subst hy
-    exact hne.symm
+    intro m hm; rw [hmsgs m hm]; apply list_contains_false_of_not_mem; intro y hy; simp only [List.mem_singleton] at hy
+    subst hy; exact hne.symm
   rw [list_filter_all_false _ _ hnone, List.append_nil]
 
 /-! ## 16. Distributed Scatter-Gather Top-k Merge Equivalence (multi-process TCP/mTLS `ALNR`, `acr_dist_aql_{alnr,push}.aln`) -/
@@ -2597,21 +2305,15 @@ def distTopK (k : Nat) (shards : List (List TopkItem)) : List TopkItem :=
 def globalTopK (k : Nat) (shards : List (List TopkItem)) : List TopkItem :=
   localTopK k shards.flatten
 
-private theorem topkLe_trans (a b c : TopkItem) :
-    topkLe a b = true → topkLe b c = true → topkLe a c = true := by
-  simp only [topkLe, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]
-  omega
+private theorem topkLe_trans (a b c : TopkItem) : topkLe a b = true -> topkLe b c = true -> topkLe a c = true := by
+  simp only [topkLe, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega
 
 private theorem topkLe_total (a b : TopkItem) : (topkLe a b || topkLe b a) = true := by
-  simp only [topkLe, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]
-  omega
+  simp only [topkLe, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega
 
-private theorem topkLe_antisymm (a b : TopkItem) :
-    topkLe a b = true → topkLe b a = true → a = b := by
-  obtain ⟨a1, a2⟩ := a
-  obtain ⟨b1, b2⟩ := b
-  simp only [topkLe, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, Prod.mk.injEq]
-  omega
+private theorem topkLe_antisymm (a b : TopkItem) : topkLe a b = true -> topkLe b a = true -> a = b := by
+  cases a; rename_i a1 a2; cases b; rename_i b1 b2
+  simp only [topkLe, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, Prod.mk.injEq]; omega
 
 private theorem topkSort_sorted (l : List TopkItem) : (topkSort l).Pairwise (fun a b => topkLe a b = true) :=
   List.pairwise_mergeSort topkLe_trans topkLe_total l
@@ -2643,17 +2345,12 @@ private theorem take_merge_truncate (le : TopkItem → TopkItem → Bool) :
     obtain ⟨m', rfl⟩ : ∃ m', m = m' + 1 := ⟨m - 1, by omega⟩
     obtain ⟨n', rfl⟩ : ∃ n', n = n' + 1 := ⟨n - 1, by omega⟩
     cases xs with
-    | nil =>
-      simp only [List.take_nil, List.nil_merge, List.take_take]
-      congr 1; omega
+    | nil => simp only [List.take_nil, List.nil_merge, List.take_take]; congr 1; omega
     | cons x xs =>
       cases ys with
-      | nil =>
-        simp only [List.take_nil, List.merge_right, List.take_take]
-        congr 1; omega
+      | nil => simp only [List.take_nil, List.merge_right, List.take_take]; congr 1; omega
       | cons y ys =>
-        simp only [List.take_succ_cons]
-        by_cases hxy : le x y = true
+        simp only [List.take_succ_cons]; by_cases hxy : le x y = true
         · rw [List.cons_merge_cons_pos _ _ _ hxy, List.cons_merge_cons_pos _ _ _ hxy, List.take_succ_cons,
             List.take_succ_cons]
           have := ih xs (y :: ys) m' (n' + 1) (by omega) (by omega)
@@ -2692,24 +2389,21 @@ theorem dist_topk_empty_shard_identity (k : Nat) (pre post : List (List TopkItem
     any shard response order, row order or re-sharding yields the identical answer. -/
 theorem dist_topk_reshard_invariant (k : Nat) (shards shards' : List (List TopkItem))
     (hp : shards.flatten.Perm shards'.flatten) : distTopK k shards = distTopK k shards' := by
-  rw [dist_topk_eq_global, dist_topk_eq_global, globalTopK, globalTopK, localTopK, localTopK]
-  congr 1
+  rw [dist_topk_eq_global, dist_topk_eq_global, globalTopK, globalTopK, localTopK, localTopK]; congr 1
   exact topk_sorted_perm_eq (topkSort_sorted _) (topkSort_sorted _)
     (((List.mergeSort_perm _ _).trans hp).trans (List.mergeSort_perm _ _).symm)
 
 /-- 16.4 Ranked output: the distributed top-k is ordered by (score, pk) with deterministic ties. -/
 theorem dist_topk_sorted (k : Nat) (shards : List (List TopkItem)) :
     (distTopK k shards).Pairwise (fun a b => topkLe a b = true) := by
-  rw [dist_topk_eq_global, globalTopK, localTopK]
-  exact (topkSort_sorted _).sublist (List.take_sublist _ _)
+  rw [dist_topk_eq_global, globalTopK, localTopK]; exact (topkSort_sorted _).sublist (List.take_sublist _ _)
 
 /-- 16.5 Exact cardinality and content: the answer has `min k N` rows over `N` total rows, and every
     returned row is a real row of some shard (no fabricated or lost candidates). -/
 theorem dist_topk_length_and_sound (k : Nat) (shards : List (List TopkItem)) :
     (distTopK k shards).length = min k shards.flatten.length ∧
       ∀ x ∈ distTopK k shards, ∃ s ∈ shards, x ∈ s := by
-  rw [dist_topk_eq_global, globalTopK, localTopK, topkSort]
-  refine ⟨by simp, fun x hx => ?_⟩
+  rw [dist_topk_eq_global, globalTopK, localTopK, topkSort]; refine .intro (by simp) (fun x hx => ?_)
   have hm : x ∈ shards.flatten := List.mem_mergeSort.mp (List.mem_of_mem_take hx)
   exact List.mem_flatten.mp hm
 
@@ -2771,31 +2465,19 @@ theorem shard_partition_perm (f : Nat → Nat) :
       (ids.flatMap (fun i => shardPart f i rows)).Perm rows := by
   intro ids
   induction ids with
-  | nil =>
-    intro rows _ hcov
-    cases rows with
-    | nil => simp
-    | cons x _ => exact absurd (hcov x (by simp)) (by simp)
+  | nil => intro rows _ hcov; cases rows with | nil => simp | cons x _ => exact absurd (hcov x (by simp)) (by simp)
   | cons i rest ih =>
-    intro rows hnd hcov
-    have hnd' := List.nodup_cons.mp hnd
-    let rows' := rows.filter (fun x => !(f x.1 == i))
+    intro rows hnd hcov; have hnd' := List.nodup_cons.mp hnd; let rows' := rows.filter (fun x => !(f x.1 == i))
     have hcov' : ∀ x ∈ rows', f x.1 ∈ rest := by
-      intro x hx
-      have ⟨hxm, hxi⟩ := List.mem_filter.mp hx
+      intro x hx; have (.intro hxm hxi) := List.mem_filter.mp hx
       have hne : f x.1 ≠ i := by simpa using hxi
       rcases List.mem_cons.mp (hcov x hxm) with h | h
       · exact absurd h hne
       · exact h
     have hcongr : rest.flatMap (fun j => shardPart f j rows) = rest.flatMap (fun j => shardPart f j rows') := by
-      apply flatMap_congr_mem
-      intro j hj
+      apply flatMap_congr_mem; intro j hj
       have hji : j ≠ i := fun h => hnd'.1 (h ▸ hj)
-      unfold shardPart
-      rw [List.filter_filter]
-      apply List.filter_congr
-      intro x _
-      by_cases hx : f x.1 = j
+      unfold shardPart; rw [List.filter_filter]; apply List.filter_congr; intro x _; by_cases hx : f x.1 = j
       · simp [hx, hji]
       · simp [hx]
     rw [List.flatMap_cons, hcongr]
@@ -2804,20 +2486,14 @@ theorem shard_partition_perm (f : Nat → Nat) :
 /-- Restricting the right side to the probing shard's partition never drops a key-equal match. -/
 private theorem joinMatches_part_right (f : Nat → Nat) (i : Nat) (l : JoinRow) (R : List JoinRow)
     (hli : f l.1 = i) : joinMatches l (shardPart f i R) = joinMatches l R := by
-  unfold joinMatches shardPart
-  rw [List.filter_filter]
-  apply List.filter_congr
-  intro r _
-  by_cases hr : r.1 = l.1
+  unfold joinMatches shardPart; rw [List.filter_filter]; apply List.filter_congr; intro r _; by_cases hr : r.1 = l.1
   · simp [hr, hli]
   · simp [hr]
 
 /-- Keeping only local build rows preserves every INNER match. -/
 private theorem innerJoin_part_right (f : Nat → Nat) (i : Nat) (L R : List JoinRow) :
     innerJoin (shardPart f i L) (shardPart f i R) = innerJoin (shardPart f i L) R := by
-  unfold innerJoin
-  apply flatMap_congr_mem
-  intro l hl
+  unfold innerJoin; apply flatMap_congr_mem; intro l hl
   rw [joinMatches_part_right f i l R (by simpa [shardPart] using (List.mem_filter.mp hl).2)]
 
 /-- 17.2 Co-located join equivalence: when the join key is the shard key, the union of per-shard
@@ -2828,13 +2504,8 @@ theorem coloc_join_eq_global (f : Nat → Nat) (ids : List Nat) (L R : List Join
   unfold colocJoin
   have h : ids.flatMap (fun i => innerJoin (shardPart f i L) (shardPart f i R)) =
       (ids.flatMap (fun i => shardPart f i L)).flatMap (fun l => (joinMatches l R).map (fun r => (l, r))) := by
-    rw [List.flatMap_assoc]
-    apply flatMap_congr_mem
-    intro i _
-    rw [innerJoin_part_right]
-    rfl
-  rw [h]
-  exact List.Perm.flatMap_right _ (shard_partition_perm f ids L hnd hcov)
+    rw [List.flatMap_assoc]; apply flatMap_congr_mem; intro i _; rw [innerJoin_part_right]; rfl
+  rw [h]; exact List.Perm.flatMap_right _ (shard_partition_perm f ids L hnd hcov)
 
 /-- Co-located LEFT JOIN is also exact: the same complete match list determines NULL padding. -/
 theorem coloc_left_join_eq_global (f : Nat → Nat) (ids : List Nat) (L R : List JoinRow)
@@ -2842,35 +2513,24 @@ theorem coloc_left_join_eq_global (f : Nat → Nat) (ids : List Nat) (L R : List
     (ids.flatMap (fun i => leftJoin (shardPart f i L) (shardPart f i R))).Perm (leftJoin L R) := by
   have hl : ids.flatMap (fun i => leftJoin (shardPart f i L) (shardPart f i R)) =
       leftJoin (ids.flatMap (fun i => shardPart f i L)) R := by
-    unfold leftJoin
-    rw [List.flatMap_assoc]
-    apply flatMap_congr_mem
-    intro i _
-    apply flatMap_congr_mem
-    intro l hl
+    unfold leftJoin; rw [List.flatMap_assoc]; apply flatMap_congr_mem; intro i _; apply flatMap_congr_mem; intro l hl
     rw [joinMatches_part_right f i l R (by simpa [shardPart] using (List.mem_filter.mp hl).2)]
-  rw [hl, leftJoin, leftJoin]
-  exact List.Perm.flatMap_right _ (shard_partition_perm f ids L hnd hcov)
+  rw [hl, leftJoin, leftJoin]; exact List.Perm.flatMap_right _ (shard_partition_perm f ids L hnd hcov)
 
 /-- 17.3 Broadcast INNER join equivalence: for any left partition (any multiset split across
     shards), probing the broadcast right side on every shard returns the global INNER join. -/
 theorem broadcast_inner_join_eq_global (Ls : List (List JoinRow)) (L R : List JoinRow)
     (hp : Ls.flatten.Perm L) : (bcastInnerJoin Ls R).Perm (innerJoin L R) := by
   have h : bcastInnerJoin Ls R = innerJoin Ls.flatten R := by
-    unfold bcastInnerJoin innerJoin
-    exact flatMap_flatten_eq _ Ls
-  rw [h]
-  exact List.Perm.flatMap_right _ hp
+    unfold bcastInnerJoin innerJoin; exact flatMap_flatten_eq _ Ls
+  rw [h]; exact List.Perm.flatMap_right _ hp
 
 /-- 17.4 Broadcast LEFT join equivalence: shard-local NULL padding against the full broadcast right
     side reproduces the global LEFT join exactly (every match kept, every orphan padded once). -/
 theorem broadcast_left_join_eq_global (Ls : List (List JoinRow)) (L R : List JoinRow)
     (hp : Ls.flatten.Perm L) : (bcastLeftJoin Ls R).Perm (leftJoin L R) := by
-  have h : bcastLeftJoin Ls R = leftJoin Ls.flatten R := by
-    unfold bcastLeftJoin leftJoin
-    exact flatMap_flatten_eq _ Ls
-  rw [h]
-  exact List.Perm.flatMap_right _ hp
+  have h : bcastLeftJoin Ls R = leftJoin Ls.flatten R := by unfold bcastLeftJoin leftJoin; exact flatMap_flatten_eq _ Ls
+  rw [h]; exact List.Perm.flatMap_right _ hp
 
 /-- 17.5 LEFT join padding exactness: a NULL-padded row appears iff the left row has no match, and
     every matched pair of the LEFT join is exactly an INNER join pair. -/
@@ -2878,40 +2538,28 @@ theorem left_join_null_padding_exact (L R : List JoinRow) (l r : JoinRow) :
     ((l, none) ∈ leftJoin L R ↔ l ∈ L ∧ ∀ x ∈ R, x.1 ≠ l.1) ∧
       ((l, some r) ∈ leftJoin L R ↔ (l, r) ∈ innerJoin L R) := by
   constructor
-  · simp only [leftJoin, List.mem_flatMap]
-    constructor
+  . simp only [leftJoin, List.mem_flatMap]; constructor
     · rintro ⟨a, ha, hm⟩
       split at hm
-      · rename_i heq
-        simp only [List.mem_singleton, Prod.mk.injEq] at hm
+      . rename_i heq; simp only [List.mem_singleton, Prod.mk.injEq] at hm
         obtain ⟨rfl, -⟩ := hm
         refine ⟨ha, fun x hx hxa => ?_⟩
         have : x ∈ joinMatches l R := List.mem_filter.mpr ⟨hx, by simp [hxa]⟩
-        rw [heq] at this
-        simp at this
+        rw [heq] at this; simp at this
       · simp at hm
     · rintro ⟨hl, hno⟩
       refine ⟨l, hl, ?_⟩
-      have : joinMatches l R = [] := by
-        apply List.filter_eq_nil_iff.mpr
-        intro x hx
-        simpa using hno x hx
-      rw [this]
-      simp
-  · simp only [leftJoin, innerJoin, List.mem_flatMap]
-    constructor
+      have : joinMatches l R = [] := by apply List.filter_eq_nil_iff.mpr; intro x hx; simpa using hno x hx
+      rw [this]; simp
+  . simp only [leftJoin, innerJoin, List.mem_flatMap]; constructor
     · rintro ⟨a, ha, hm⟩
-      refine ⟨a, ha, ?_⟩
-      split at hm
+      refine .intro a (.intro ha ?_); split at hm
       · simp at hm
       · simp only [List.mem_map, Prod.mk.injEq, Option.some.injEq] at hm ⊢
         exact hm
     · rintro ⟨a, ha, hm⟩
-      refine ⟨a, ha, ?_⟩
-      split
-      · rename_i heq
-        rw [heq] at hm
-        simp at hm
+      refine .intro a (.intro ha ?_); split
+      . rename_i heq; rw [heq] at hm; simp at hm
       · simp only [List.mem_map, Prod.mk.injEq, Option.some.injEq] at hm ⊢
         exact hm
 
@@ -2961,8 +2609,7 @@ theorem dist_ssi_local_rw_lifts (shards : List Nat) (s : Nat) (hs : s ∈ shards
   refine ⟨hc, tid, pk, ?_, ?_⟩
   · simp only [predsMatchKey, distGlobalRec, List.any_flatMap, List.any_eq_true] at hr ⊢
     exact ⟨s, hs, hr⟩
-  · simp only [distGlobalRec, List.any_eq_true]
-    exact ⟨s, hs, hw⟩
+  . simp only [distGlobalRec, List.any_eq_true]; exact .intro s (.intro hs hw)
 
 /-- A nonempty rw path assembled from edges observed at possibly different owners. -/
 inductive DistRwPath (shards : List Nat) : DistSsiTxn → DistSsiTxn → Prop
@@ -3002,8 +2649,7 @@ theorem dist_ssi_cross_shard_write_skew_impossible (shards : List Nat)
     fun ps k hk => List.any_eq_true.mpr ⟨_, hk, by simp [predMatches]⟩
   have e12 : distLocalRw a t1 t2 := ⟨hconc, tid, x, hm _ _ hr1, hw2⟩
   have e21 : distLocalRw b t2 t1 := ⟨ssi_concurrent_symm _ _ hconc, tid, y, hm _ _ hr2, hw1⟩
-  have cycle : DistRwPath shards t1 t1 := .join (.edge a ha e12) (.edge b hb e21)
-  refine ⟨cycle, ?_⟩
+  have cycle : DistRwPath shards t1 t1 := .join (.edge a ha e12) (.edge b hb e21); refine .intro cycle ?_
   rintro ⟨rank, h⟩
   have h12 := h t1 (by simp) t2 (by simp) (dist_ssi_local_rw_lifts shards a ha _ _ e12)
   have h21 := h t2 (by simp) t1 (by simp) (dist_ssi_local_rw_lifts shards b hb _ _ e21)
@@ -3015,14 +2661,12 @@ theorem dist_ssi_disjoint_zero_false_abort (shards : List Nat) (H : List DistSsi
     (hdisj : ∀ u ∈ H, ∀ v ∈ H, distFootprintDisjoint shards u v) :
     ∀ p ∈ H, ¬ distCoordAbortsPivot (H.map (distGlobalRec shards)) (distGlobalRec shards p) := by
   intro p hp ⟨⟨u', hu', hrw⟩, _⟩
-  obtain ⟨u, hu, rfl⟩ := List.mem_map.mp hu'
-  obtain ⟨_, tid, pk, hr, hw⟩ := hrw
+  cases (List.mem_map.mp hu'); rename_i u h2_; cases h2_; rename_i hu h1_; subst h1_
+  cases hrw; rename_i _ h1_; cases h1_; rename_i tid h2_; cases h2_; rename_i pk h3_; cases h3_; rename_i hr hw
   simp only [predsMatchKey, distGlobalRec, List.any_flatMap, List.any_eq_true] at hr hw
-  obtain ⟨s, hs, hr⟩ := hr
-  obtain ⟨s', hs', hw⟩ := hw
+  cases hr; rename_i s h1_; cases h1_; rename_i hs hr; cases hw; rename_i s' h1_; cases h1_; rename_i hs' hw
   have := hdisj u hu p hp s hs s' hs' tid pk (List.any_eq_true.mpr hr)
-  rw [hw] at this
-  exact Bool.noConfusion this
+  rw [hw] at this; exact Bool.noConfusion this
 
 /-- A projection in which no transaction both reads and writes has no dangerous structure. -/
 private theorem dist_no_rw_pivot (G : List SsiTxnRec)
@@ -3050,11 +2694,8 @@ theorem dist_ssi_local_check_insufficient :
     (∀ s ∈ [0, 1], ¬ ssiHasDangerousStructure (distSsiWitness.map (distGlobalRec [s]))) ∧
       ssiHasDangerousStructure (distSsiWitness.map (distGlobalRec [0, 1])) := by
   constructor
-  · intro s hs
-    apply dist_no_rw_pivot
-    intro t ht
-    simp only [distSsiWitness, List.map_cons, List.map_nil, List.mem_cons, List.not_mem_nil,
-      or_false] at ht
+  . intro s hs; apply dist_no_rw_pivot; intro t ht
+    simp only [distSsiWitness, List.map_cons, List.map_nil, List.mem_cons, List.not_mem_nil, or_false] at ht
     simp only [List.mem_cons, List.not_mem_nil, or_false] at hs
     rcases hs with rfl | rfl <;> rcases ht with rfl | rfl | rfl <;>
       simp [distGlobalRec]
@@ -3113,8 +2754,7 @@ private theorem merge_source_writes_shape (r : MergeRouter) (ops : List (Nat × 
   induction ops generalizing r with
   | nil => exact ⟨rfl, rfl, rfl⟩
   | cons kv rest ih =>
-    let written := mergeSourceWrite r kv.1 kv.2
-    have h := ih written
+    let written := mergeSourceWrite r kv.1 kv.2; have h := ih written
     have shape : written.epoch = r.epoch ∧ written.merged = r.merged ∧ written.dest = r.dest := by
       dsimp [written, mergeSourceWrite]; split <;> exact ⟨rfl, rfl, rfl⟩
     exact ⟨h.1.trans shape.1, h.2.1.trans shape.2.1, h.2.2.trans shape.2.2⟩
@@ -3125,19 +2765,16 @@ private theorem merge_clean_key_unchanged (r : MergeRouter) (ops : List (Nat × 
   | nil => rfl
   | cons kv rest ih =>
     simp only [List.map_cons, List.mem_cons, not_or] at h
-    change mergeOwnerRead (mergeSourceWrites (mergeSourceWrite r kv.1 kv.2) rest) k = _
-    rw [ih _ h.2]
-    unfold mergeSourceWrite
-    split <;> simp [mergeOwnerRead, shardPut, beq_iff_eq, h.1]
+    change mergeOwnerRead (mergeSourceWrites (mergeSourceWrite r kv.1 kv.2) rest) k = _; rw [ih _ h.2]
+    unfold mergeSourceWrite; split <;> simp [mergeOwnerRead, shardPut, beq_iff_eq, h.1]
 
 /-- 19.1 After SFinal, every destination key agrees with its source, including deleted keys. -/
 theorem merge_conserves_all_keys (r : MergeRouter) (ops : List (Nat × Option Nat)) (k : Nat) :
     (mergeRound r ops).dest k = mergeOwnerRead (mergeSourceWrites (mergeBulkCopy r) ops) k := by
   by_cases h : k ∈ ops.map Prod.fst
   · simp [mergeRound, mergeCutover, mergeFinalDelta, h]
-  · simp only [mergeRound, mergeCutover, mergeFinalDelta, h, ↓reduceIte]
-    rw [(merge_source_writes_shape (mergeBulkCopy r) ops).2.2, merge_clean_key_unchanged _ _ _ h]
-    rfl
+  . simp only [mergeRound, mergeCutover, mergeFinalDelta, h, reduceIte]
+    rw [(merge_source_writes_shape (mergeBulkCopy r) ops).2.2, merge_clean_key_unchanged _ _ _ h]; rfl
 
 /-- 19.2 The final delta makes the cutover invisible to readers of any key. -/
 theorem merge_cutover_read_equivalence (r : MergeRouter) (hm : r.merged = false)
@@ -3154,8 +2791,7 @@ def mergeAutoProposal (r : MergeRouter) (observed : Nat) (ops : List (Nat × Opt
 
 private theorem merge_epoch_advance (r : MergeRouter) (ops : List (Nat × Option Nat)) :
     (mergeRound r ops).epoch = r.epoch + 1 := by
-  simp only [mergeRound, mergeCutover, mergeFinalDelta]
-  rw [(merge_source_writes_shape (mergeBulkCopy r) ops).1]; rfl
+  simp only [mergeRound, mergeCutover, mergeFinalDelta]; rw [(merge_source_writes_shape (mergeBulkCopy r) ops).1]; rfl
 
 /-- 19.3 A cached observation cannot trigger another merge or replace routing state after a cutover. -/
 theorem merge_epoch_monotone_stale_rejected (rounds : List (List (Nat × Option Nat))) (r : MergeRouter) :
@@ -3167,9 +2803,7 @@ theorem merge_epoch_monotone_stale_rejected (rounds : List (List (Nat × Option 
     induction xs generalizing rr with
     | nil => simp
     | cons ops rest ih => simp only [List.foldl_cons, ih, merge_epoch_advance, List.length_cons]; omega
-  refine ⟨advance rounds r, ?_⟩
-  intro h ops
-  simp [mergeAutoProposal, advance, h]
+  refine .intro (advance rounds r) ?_; intro h ops; simp [mergeAutoProposal, advance, h]
 
 /-- Lower half of a split: keys below `mid`. -/
 def splitLo (s : ShardMap) (mid : Nat) : ShardMap := fun k => if k < mid then s k else none
@@ -3189,12 +2823,10 @@ theorem split_then_merge_roundtrip (s : ShardMap) (e mid : Nat) (d : ShardMap) :
   · simp only [mergeRound, mergeCutover, mergeFinalDelta, mergeSourceWrites, List.foldl_nil, List.map_nil, List.not_mem_nil, ↓reduceIte, mergeBulkCopy,
       mergeOwnerRead, splitLo, splitHi]
     by_cases hk : k < mid <;> simp [hk]
-  · simp only [splitLo, mergeBulkCopy, mergeOwnerRead]
-    by_cases hk : k < mid
+  . simp only [splitLo, mergeBulkCopy, mergeOwnerRead]; by_cases hk : k < mid
     · simp [hk]
     · simp [hk, ha k (by omega)]
-  · simp only [splitHi, mergeBulkCopy, mergeOwnerRead]
-    by_cases hk : k < mid
+  . simp only [splitHi, mergeBulkCopy, mergeOwnerRead]; by_cases hk : k < mid
     · simp [hk, hb k hk]
     · simp [hk]
 
@@ -3237,16 +2869,14 @@ theorem auto_rebalance_respects_bounds (p : RebalPolicy) :
     (∀ n h c t, t < p.cooldown → autoRebalanceStep p n h c t = .keep) ∧
       ∀ (obs : List (Nat × Nat × Nat)) (n : Nat), p.minShards ≤ n → n ≤ p.maxShards →
         p.minShards ≤ autoRebalanceRun p n obs ∧ autoRebalanceRun p n obs ≤ p.maxShards := by
-  refine ⟨fun n h c t ht => by simp [autoRebalanceStep, ht], ?_⟩
-  intro obs
+  refine .intro (fun n h c t ht => by simp [autoRebalanceStep, ht]) ?_; intro obs
   induction obs with
   | nil => intro n h1 h2; exact ⟨h1, h2⟩
   | cons o rest ih =>
     intro n h1 h2
     have hstep : p.minShards ≤ applyRebal n (autoRebalanceStep p n o.1 o.2.1 o.2.2) ∧
         applyRebal n (autoRebalanceStep p n o.1 o.2.1 o.2.2) ≤ p.maxShards := by
-      unfold autoRebalanceStep
-      split
+      unfold autoRebalanceStep; split
       · exact ⟨h1, h2⟩
       · split
         · rename_i hs; simp only [applyRebal]; omega
@@ -3357,18 +2987,12 @@ def LexLe (a b : List Nat) : Prop := a = b ∨ LexLt a b
 private theorem lexLt_irrefl (a : List Nat) : ¬ LexLt a a := by
   induction a with
   | nil => intro h; cases h
-  | cons x xs ih =>
-    intro h
-    cases h with
-    | head_lt _ _ hlt => omega
-    | head_eq _ hrest => exact ih hrest
+  | cons x xs ih => intro h; cases h with | head_lt _ _ hlt => omega | head_eq _ hrest => exact ih hrest
 
 private theorem lexLt_trans {a b c : List Nat} (hab : LexLt a b) (hbc : LexLt b c) : LexLt a c := by
   induction hab generalizing c with
   | nil_cons x xs =>
-    cases hbc with
-    | head_lt _ _ _ => exact LexLt.nil_cons _ _
-    | head_eq _ _ => exact LexLt.nil_cons _ _
+    cases hbc with | head_lt _ _ _ => exact LexLt.nil_cons _ _ | head_eq _ _ => exact LexLt.nil_cons _ _
   | head_lt as bs hlt =>
     cases hbc with
     | head_lt _ _ hlt2 => exact LexLt.head_lt _ _ (Nat.lt_trans hlt hlt2)
@@ -3378,23 +3002,15 @@ private theorem lexLt_trans {a b c : List Nat} (hab : LexLt a b) (hbc : LexLt b 
     | head_lt _ _ hlt => exact LexLt.head_lt _ _ hlt
     | head_eq _ hrest => exact LexLt.head_eq x (ih hrest)
 
-private theorem lexLt_append_left (p : List Nat) {a b : List Nat} (h : LexLt a b) :
-    LexLt (p ++ a) (p ++ b) := by
+private theorem lexLt_append_left (p : List Nat) {a b : List Nat} (h : LexLt a b) : LexLt (p ++ a) (p ++ b) := by
+  induction p with | nil => exact h | cons x xs ih => exact LexLt.head_eq x ih
+
+private theorem lexLt_append_left_cancel (p : List Nat) {a b : List Nat} (h : LexLt (p ++ a) (p ++ b)) : LexLt a b := by
   induction p with
   | nil => exact h
-  | cons x xs ih => exact LexLt.head_eq x ih
+  | cons x xs ih => cases h with | head_lt _ _ hlt => omega | head_eq _ hrest => exact ih hrest
 
-private theorem lexLt_append_left_cancel (p : List Nat) {a b : List Nat}
-    (h : LexLt (p ++ a) (p ++ b)) : LexLt a b := by
-  induction p with
-  | nil => exact h
-  | cons x xs ih =>
-    cases h with
-    | head_lt _ _ hlt => omega
-    | head_eq _ hrest => exact ih hrest
-
-private theorem cidxEscByte_head_ge_two (b : Nat) :
-    ∃ h t, cidxEscByte b = h :: t ∧ 2 ≤ h := by
+private theorem cidxEscByte_head_ge_two (b : Nat) : exists h t, cidxEscByte b = h :: t /\ 2 <= h := by
   match b with
   | 0 => exact ⟨2, [1], rfl, by omega⟩
   | 1 => exact ⟨2, [2], rfl, by omega⟩
@@ -3428,45 +3044,33 @@ theorem cidx_tag_strict_order (b : Bool) (n : Int) (s : Bool) (m : Nat) (t1 t2 :
     cidxTag (.cText t1) < cidxTag (.cBytes t2) := by
   simp [cidxTag]
 
-private theorem lexLt_triple_inv {a b c d : Nat} (h : LexLt [2, a, b] [2, c, d]) :
-    a < c ∨ (a = c ∧ b < d) := by
+private theorem lexLt_triple_inv {a b c d : Nat} (h : LexLt [2, a, b] [2, c, d]) : a < c \/ (a = c /\ b < d) := by
   cases h with
   | head_lt _ _ hlt => omega
   | head_eq _ h1 =>
     cases h1 with
     | head_lt _ _ hlt => exact Or.inl hlt
-    | head_eq _ h2 =>
-      cases h2 with
-      | head_lt _ _ hlt => exact Or.inr ⟨rfl, hlt⟩
-      | head_eq _ h3 => cases h3
+    | head_eq _ h2 => cases h2 with | head_lt _ _ hlt => exact Or.inr (.intro rfl hlt) | head_eq _ h3 => cases h3
 
 /-- 20.2 Sign-split integer encoding (`neg -> "20" + (n + 2^60)`, `nonneg -> "21" + n`)
     is strictly monotone across negative, zero, and positive boundaries. -/
 theorem cidx_enc_int_strict_mono (x y : Int)
     (hx : -CidxIntBias ≤ x) (hy : -CidxIntBias ≤ y) :
     x < y ↔ LexLt (cidxEncIntKey x) (cidxEncIntKey y) := by
-  unfold cidxEncIntKey
-  by_cases hxn : x < 0 <;> by_cases hyn : y < 0
-  · simp only [hxn, hyn, ↓reduceIte]
-    constructor
-    · intro hxy
-      exact LexLt.head_eq 2 (LexLt.head_eq 0 (LexLt.head_lt [] [] (by omega)))
+  unfold cidxEncIntKey; by_cases hxn : x < 0 <;> by_cases hyn : y < 0
+  . simp only [hxn, hyn, reduceIte]; constructor
+    . intro hxy; exact LexLt.head_eq 2 (LexLt.head_eq 0 (LexLt.head_lt [] [] (by omega)))
     · intro hlex
       rcases lexLt_triple_inv hlex with h | ⟨_, h⟩ <;> omega
-  · simp only [hxn, hyn, ↓reduceIte]
-    constructor
-    · intro _
-      exact LexLt.head_eq 2 (LexLt.head_lt _ _ (by omega))
+  . simp only [hxn, hyn, reduceIte]; constructor
+    . intro _; exact LexLt.head_eq 2 (LexLt.head_lt _ _ (by omega))
     · intro _; omega
-  · simp only [hxn, hyn, ↓reduceIte]
-    constructor
+  . simp only [hxn, hyn, reduceIte]; constructor
     · intro hxy; omega
     · intro hlex
       rcases lexLt_triple_inv hlex with h | ⟨h, _⟩ <;> omega
-  · simp only [hxn, hyn, ↓reduceIte]
-    constructor
-    · intro hxy
-      exact LexLt.head_eq 2 (LexLt.head_eq 1 (LexLt.head_lt [] [] (by omega)))
+  . simp only [hxn, hyn, reduceIte]; constructor
+    . intro hxy; exact LexLt.head_eq 2 (LexLt.head_eq 1 (LexLt.head_lt [] [] (by omega)))
     · intro hlex
       rcases lexLt_triple_inv hlex with h | ⟨_, h⟩ <;> omega
 
@@ -3482,16 +3086,13 @@ theorem cidx_enc_int_payload_fits_15hex (n : Int)
 theorem cidx_enc_int_injective (x y : Int)
     (hx : -CidxIntBias ≤ x) (hy : -CidxIntBias ≤ y)
     (h : cidxEncIntKey x = cidxEncIntKey y) : x = y := by
-  unfold cidxEncIntKey at h
-  by_cases hxn : x < 0 <;> by_cases hyn : y < 0 <;> simp [hxn, hyn] at h <;> omega
+  unfold cidxEncIntKey at h; by_cases hxn : x < 0 <;> by_cases hyn : y < 0 <;> simp [hxn, hyn] at h <;> omega
 
 /-- 20.5 Escaped byte sequences are strictly NUL-free (`0x00` never appears). -/
 theorem cidx_escape_no_nul (bs : List Nat) : 0 ∉ cidxEscBytes bs := by
   induction bs with
   | nil => simp [cidxEscBytes]
-  | cons b rest ih =>
-    simp only [cidxEscBytes, List.mem_append, not_or]
-    exact ⟨cidxEscByte_no_nul b, ih⟩
+  | cons b rest ih => simp only [cidxEscBytes, List.mem_append, not_or]; exact .intro (cidxEscByte_no_nul b) ih
 
 /-- 20.6 Byte escaping is injective on arbitrary byte sequences. -/
 theorem cidx_escape_injective (a b : List Nat) (h : cidxEscBytes a = cidxEscBytes b) : a = b := by
@@ -3526,9 +3127,7 @@ theorem cidx_escape_injective (a b : List Nat) (h : cidxEscBytes a = cidxEscByte
       | m + 3, 1 => simp [cidxEscByte] at h
       | m + 3, 2 => simp [cidxEscByte] at h
       | m + 3, n + 3 =>
-        simp [cidxEscByte] at h
-        obtain ⟨hm, hrest⟩ := h
-        subst hm
+        simp [cidxEscByte] at h; cases h; rename_i hm hrest; subst hm
         exact congrArg ((m + 3) :: ·) (ih bs hrest)
 
 /-- 20.7 Byte escaping strictly preserves lexicographic order. -/
@@ -3536,15 +3135,10 @@ theorem cidx_escape_lex_mono (a b : List Nat) (h : LexLt a b) :
     LexLt (cidxEscBytes a) (cidxEscBytes b) := by
   induction h with
   | nil_cons x xs =>
-    obtain ⟨hd, tl, heq, _⟩ := cidxEscByte_head_ge_two x
-    simp only [cidxEscBytes, heq, List.cons_append]
-    exact LexLt.nil_cons _ _
-  | head_lt as bs hlt =>
-    simp only [cidxEscBytes]
-    exact cidxEscByte_lt hlt _ _
-  | head_eq x _ ih =>
-    simp only [cidxEscBytes]
-    exact lexLt_append_left (cidxEscByte x) ih
+    cases (cidxEscByte_head_ge_two x); rename_i hd h1_; cases h1_; rename_i tl h2_; cases h2_; rename_i heq _
+    simp only [cidxEscBytes, heq, List.cons_append]; exact LexLt.nil_cons _ _
+  | head_lt as bs hlt => simp only [cidxEscBytes]; exact cidxEscByte_lt hlt _ _
+  | head_eq x _ ih => simp only [cidxEscBytes]; exact lexLt_append_left (cidxEscByte x) ih
 
 /-- 20.8 Escaped byte sequences with field terminator `0x01` preserve lexicographic order
     in both directions (`LexLt a b <-> LexLt (esc a ++ [1]) (esc b ++ [1])`). -/
@@ -3554,62 +3148,45 @@ theorem cidx_escape_terminated_lex_mono (a b : List Nat) :
   · intro h
     induction h with
     | nil_cons x xs =>
-      obtain ⟨hd, tl, heq, hge⟩ := cidxEscByte_head_ge_two x
-      simp only [cidxEscBytes, List.nil_append, heq, List.cons_append]
-      exact LexLt.head_lt _ _ (by omega)
-    | head_lt as bs hlt =>
-      simp only [cidxEscBytes, List.append_assoc]
-      exact cidxEscByte_lt hlt _ _
-    | head_eq x _ ih =>
-      simp only [cidxEscBytes, List.append_assoc]
-      exact lexLt_append_left (cidxEscByte x) ih
+      cases (cidxEscByte_head_ge_two x); rename_i hd h1_; cases h1_; rename_i tl h2_; cases h2_; rename_i heq hge
+      simp only [cidxEscBytes, List.nil_append, heq, List.cons_append]; exact LexLt.head_lt _ _ (by omega)
+    | head_lt as bs hlt => simp only [cidxEscBytes, List.append_assoc]; exact cidxEscByte_lt hlt _ _
+    | head_eq x _ ih => simp only [cidxEscBytes, List.append_assoc]; exact lexLt_append_left (cidxEscByte x) ih
   · intro h
     induction a generalizing b with
-    | nil =>
-      cases b with
-      | nil => exact absurd h (lexLt_irrefl _)
-      | cons b0 bs => exact LexLt.nil_cons b0 bs
+    | nil => cases b with | nil => exact absurd h (lexLt_irrefl _) | cons b0 bs => exact LexLt.nil_cons b0 bs
     | cons a0 as ih =>
       cases b with
       | nil =>
         obtain ⟨hd, tl, heq, hge⟩ := cidxEscByte_head_ge_two a0
         simp only [cidxEscBytes, List.nil_append, heq, List.cons_append] at h
-        cases h with
-        | head_lt _ _ hlt => omega
-        | head_eq _ _ => omega
+        cases h with | head_lt _ _ hlt => omega | head_eq _ _ => omega
       | cons b0 bs =>
         rcases Nat.lt_trichotomy a0 b0 with hlt | heq | hgt
         · exact LexLt.head_lt as bs hlt
-        · subst heq
-          simp only [cidxEscBytes, List.append_assoc] at h
+        . subst heq; simp only [cidxEscBytes, List.append_assoc] at h
           exact LexLt.head_eq a0 (ih bs (lexLt_append_left_cancel (cidxEscByte a0) h))
         · have hrev : LexLt (cidxEscBytes (b0 :: bs) ++ [1]) (cidxEscBytes (a0 :: as) ++ [1]) := by
-            simp only [cidxEscBytes, List.append_assoc]
-            exact cidxEscByte_lt hgt _ _
+            simp only [cidxEscBytes, List.append_assoc]; exact cidxEscByte_lt hgt _ _
           exact absurd (lexLt_trans h hrev) (lexLt_irrefl _)
 
 private theorem cidxEncRealOrd_eq_of_canon (f : FloatKey) (hm : f.expMant < F64SignBit) :
-    (cidxCanonFloat f).sign = true →
-      cidxEncRealOrd f = F64SignBit - 1 - (cidxCanonFloat f).expMant := by
+    (cidxCanonFloat f).sign = true -> cidxEncRealOrd f = F64SignBit - 1 - (cidxCanonFloat f).expMant := by
   intro hs
   have hcm : (cidxCanonFloat f).expMant < F64SignBit := by
-    unfold cidxCanonFloat
-    split <;> simp [F64SignBit] at * <;> omega
+    unfold cidxCanonFloat; split <;> simp [F64SignBit] at * <;> omega
   have hge : F64SignBit ≤ F64SignBit + (cidxCanonFloat f).expMant := by omega
   simp only [cidxEncRealOrd, f64ToBits, hs, ↓reduceIte, hge]
   unfold F64AllOnes F64SignBit at *
   omega
 
 private theorem cidxEncRealOrd_eq_nonneg (f : FloatKey) (hm : f.expMant < F64SignBit) :
-    (cidxCanonFloat f).sign = false →
-      cidxEncRealOrd f = F64SignBit + (cidxCanonFloat f).expMant := by
+    (cidxCanonFloat f).sign = false -> cidxEncRealOrd f = F64SignBit + (cidxCanonFloat f).expMant := by
   intro hs
   have hcm : (cidxCanonFloat f).expMant < F64SignBit := by
-    unfold cidxCanonFloat
-    split <;> simp [F64SignBit] at * <;> omega
+    unfold cidxCanonFloat; split <;> simp [F64SignBit] at * <;> omega
   have hlt : ¬ (F64SignBit ≤ (cidxCanonFloat f).expMant) := by omega
-  simp only [cidxEncRealOrd, f64ToBits, hs, Bool.false_eq_true, ↓reduceIte, hlt]
-  exact Nat.add_comm _ _
+  simp only [cidxEncRealOrd, f64ToBits, hs, Bool.false_eq_true, reduceIte, hlt]; exact Nat.add_comm _ _
 
 /-- 20.9 IEEE-754 sign-bit-flip encoding maps `-0.0` and `+0.0` to the exact same 64-bit
     sortable key (`2^63`). -/
@@ -3629,33 +3206,24 @@ theorem cidx_float_strict_order (a b : FloatKey)
     unfold cidxCanonFloat; split <;> simp [F64SignBit] at * <;> omega
   cases hsa : (cidxCanonFloat a).sign <;> cases hsb : (cidxCanonFloat b).sign
   · -- both non-negative
-    have hoa := cidxEncRealOrd_eq_nonneg a ha hsa
-    have hob := cidxEncRealOrd_eq_nonneg b hb hsb
-    unfold FloatLt
-    simp only [hsa, hsb, hoa, hob, Bool.false_eq_true, false_and, true_and, false_or]
-    omega
+    have hoa := cidxEncRealOrd_eq_nonneg a ha hsa; have hob := cidxEncRealOrd_eq_nonneg b hb hsb; unfold FloatLt
+    simp only [hsa, hsb, hoa, hob, Bool.false_eq_true, false_and, true_and, false_or]; omega
   · -- a non-negative, b negative
-    have hoa := cidxEncRealOrd_eq_nonneg a ha hsa
-    have hob := cidxEncRealOrd_eq_of_canon b hb hsb
-    unfold FloatLt
+    have hoa := cidxEncRealOrd_eq_nonneg a ha hsa; have hob := cidxEncRealOrd_eq_of_canon b hb hsb; unfold FloatLt
     simp only [hsa, hsb, hoa, hob, Bool.false_eq_true, Bool.true_eq_false, false_and, true_and, false_or]
     unfold F64SignBit at *
     constructor
     · intro h; exact False.elim h
     · intro h; omega
   · -- a negative, b non-negative
-    have hoa := cidxEncRealOrd_eq_of_canon a ha hsa
-    have hob := cidxEncRealOrd_eq_nonneg b hb hsb
-    unfold FloatLt
+    have hoa := cidxEncRealOrd_eq_of_canon a ha hsa; have hob := cidxEncRealOrd_eq_nonneg b hb hsb; unfold FloatLt
     simp only [hsa, hsb, hoa, hob, Bool.true_eq_false, true_and, true_or]
     unfold F64SignBit at *
     constructor
     · intro _; omega
     · intro _; trivial
   · -- both negative: larger magnitude is strictly smaller float
-    have hoa := cidxEncRealOrd_eq_of_canon a ha hsa
-    have hob := cidxEncRealOrd_eq_of_canon b hb hsb
-    unfold FloatLt
+    have hoa := cidxEncRealOrd_eq_of_canon a ha hsa; have hob := cidxEncRealOrd_eq_of_canon b hb hsb; unfold FloatLt
     simp only [hsa, hsb, hoa, hob, Bool.true_eq_false, true_and, false_and, and_false, false_or, or_false]
     unfold F64SignBit at *
     omega
@@ -3670,11 +3238,9 @@ theorem cidx_float_finite_lt_nan (f : FloatKey) :
 theorem cidx_prefix_bounds_include_matching (pfx rest : List Nat) (c : Nat) (hc : c < 255) :
     LexLe pfx (pfx ++ c :: rest) ∧ LexLe (pfx ++ c :: rest) (pfx ++ [255]) := by
   constructor
-  · right
-    have h : LexLt ([] : List Nat) (c :: rest) := LexLt.nil_cons c rest
+  . right; have h : LexLt ([] : List Nat) (c :: rest) := LexLt.nil_cons c rest
     simpa [List.append_nil] using lexLt_append_left pfx h
-  · right
-    exact lexLt_append_left pfx (LexLt.head_lt rest [] hc)
+  . right; exact lexLt_append_left pfx (LexLt.head_lt rest [] hc)
 
 /-- 20.13 Inclusive prefix-range bounds `[pfx, pfx ++ [255]]` exclude any key `k` whose
     leading `pfx.length` bytes differ from `pfx` (for `k.length >= pfx.length`). -/
@@ -3701,17 +3267,11 @@ theorem cidx_prefix_bounds_exclude_nonmatching (pfx k : List Nat)
         have hlo' : LexLe ps ks := by
           rcases hlo with heq1 | hlt1
           · left; exact List.cons.inj heq1 |>.2
-          · right
-            cases hlt1 with
-            | head_lt _ _ h1 => omega
-            | head_eq _ hrest => exact hrest
+          . right; cases hlt1 with | head_lt _ _ h1 => omega | head_eq _ hrest => exact hrest
         have hhi' : LexLe ks (ps ++ [255]) := by
           rcases hhi with heq2 | hlt2
           · left; exact List.cons.inj heq2 |>.2
-          · right
-            cases hlt2 with
-            | head_lt _ _ h1 => omega
-            | head_eq _ hrest => exact hrest
+          . right; cases hlt2 with | head_lt _ _ h1 => omega | head_eq _ hrest => exact hrest
         exact ih ks hlen' hne' ⟨hlo', hhi'⟩
       · rcases hhi with heq2 | hlt2
         · have := List.cons.inj heq2 |>.1; omega
@@ -3758,15 +3318,10 @@ private theorem hjBuild_lookup (rs : List AqlRow) (ht : HjBucketMap) (k : Nat) :
   | nil => simp [hjBuild]
   | cons r rest ih =>
     cases hk : r.key with
-    | none =>
-      simp only [hjBuild, hk, List.filter_cons]
-      exact ih ht
+    | none => simp only [hjBuild, hk, List.filter_cons]; exact ih ht
     | some rk =>
-      simp only [hjBuild, hk, List.filter_cons]
-      rw [ih (hjPut ht rk r)]
-      by_cases heq : rk = k
-      · subst heq
-        simp [hjPut, List.reverse_cons, List.append_assoc]
+      simp only [hjBuild, hk, List.filter_cons]; rw [ih (hjPut ht rk r)]; by_cases heq : rk = k
+      . subst heq; simp [hjPut, List.reverse_cons, List.append_assoc]
       · have hne1 : (k == rk) = false := by simp [beq_eq_false_iff_ne]; omega
         have hne2 : (some rk == some k) = false := by simp [beq_eq_false_iff_ne, heq]
         simp [hjPut, hne1, hne2]
@@ -3821,25 +3376,19 @@ private theorem sortedKeyed_all_ge {x : KeyedRow} {xs : List KeyedRow}
   induction xs generalizing x with
   | nil => intro y hy; cases hy
   | cons z zs ih =>
-    intro y hy
-    obtain ⟨hxz, hzs⟩ := hs
-    rcases List.mem_cons.mp hy with rfl | hy'
+    intro y hy; cases hs; rename_i hxz hzs; rcases List.mem_cons.mp hy with rfl | hy'
     · exact hxz
     · exact Nat.le_trans hxz (ih hzs y hy')
 
-private theorem sortedKeyed_tail {x : KeyedRow} {xs : List KeyedRow}
-    (hs : SortedKeyed (x :: xs)) : SortedKeyed xs := by
-  cases xs with
-  | nil => trivial
-  | cons z zs => exact hs.2
+private theorem sortedKeyed_tail {x : KeyedRow} {xs : List KeyedRow} (hs : SortedKeyed (x :: xs)) : SortedKeyed xs := by
+  cases xs with | nil => trivial | cons z zs => exact hs.2
 
 private theorem sortedKeyed_dropWhile {xs : List KeyedRow} (hs : SortedKeyed xs) (p : KeyedRow → Bool) :
     SortedKeyed (xs.dropWhile p) := by
   induction xs with
   | nil => trivial
   | cons x rest ih =>
-    simp only [List.dropWhile]
-    split
+    simp only [List.dropWhile]; split
     · exact ih (sortedKeyed_tail hs)
     · exact hs
 
@@ -3868,11 +3417,8 @@ private theorem filter_eq_empty_of_lt {k : Nat} {rs : List KeyedRow}
   induction rs with
   | nil => rfl
   | cons r rest ih =>
-    have hr : k < r.k := hlt r (by simp)
-    have hne : (r.k == k) = false := by
-      simp [beq_eq_false_iff_ne]; omega
-    simp only [List.filter, hne]
-    exact ih (sortedKeyed_tail hs) (fun x hx => hlt x (by simp [hx]))
+    have hr : k < r.k := hlt r (by simp); have hne : (r.k == k) = false := by simp [beq_eq_false_iff_ne]; omega
+    simp only [List.filter, hne]; exact ih (sortedKeyed_tail hs) (fun x hx => hlt x (by simp [hx]))
 
 private theorem takeWhile_eq_filter_of_sorted {k : Nat} {rs : List KeyedRow}
     (hs : SortedKeyed rs) (hge : ∀ r ∈ rs, k ≤ r.k) :
@@ -3889,8 +3435,7 @@ private theorem takeWhile_eq_filter_of_sorted {k : Nat} {rs : List KeyedRow}
         have := hge r (by simp); omega
       have hall : ∀ x ∈ rest, k < x.k := fun x hx =>
         Nat.lt_of_lt_of_le hgt (sortedKeyed_all_ge hs x hx)
-      simp only [List.takeWhile, List.filter, hbeq]
-      exact (filter_eq_empty_of_lt (sortedKeyed_tail hs) hall).symm
+      simp only [List.takeWhile, List.filter, hbeq]; exact (filter_eq_empty_of_lt (sortedKeyed_tail hs) hall).symm
 
 /-- Columnar `aql-sum-ge` pushdown over an integer column segment. -/
 def colSumGe (xs : List Nat) (thresh : Nat) : Nat × Nat :=
@@ -4002,15 +3547,12 @@ theorem aql_merge_inner_eq_nl (ls rs : List KeyedRow)
     mergeInnerJoin ls rs = nlKeyedInnerJoin ls rs := by
   match ls, rs with
   | [], _ => simp [mergeInnerJoin, nlKeyedInnerJoin]
-  | l :: ls', [] =>
-    simp [mergeInnerJoin, nlKeyedInnerJoin]
+  | l :: ls', [] => simp [mergeInnerJoin, nlKeyedInnerJoin]
   | l :: ls', r :: rs' =>
-    unfold mergeInnerJoin
-    split
+    unfold mergeInnerJoin; split
     · rename_i hlt
       have hall : ∀ x ∈ (r :: rs'), l.k < x.k := by
-        intro x hx
-        rcases List.mem_cons.mp hx with rfl | hx'
+        intro x hx; rcases List.mem_cons.mp hx with rfl | hx'
         · exact hlt
         · exact Nat.lt_of_lt_of_le hlt (sortedKeyed_all_ge hrs x hx')
       have hempty := filter_eq_empty_of_lt hrs hall
@@ -4032,24 +3574,18 @@ theorem aql_merge_inner_eq_nl (ls rs : List KeyedRow)
             induction xs with
             | nil => rfl
             | cons x rest ihx =>
-              have hx := hxs x (by simp)
-              have hrest := ihx (fun y hy => hxs y (by simp [hy]))
+              have hx := hxs x (by simp); have hrest := ihx (fun y hy => hxs y (by simp [hy]))
               unfold nlKeyedInnerJoin at hrest ⊢
               simp only [List.flatMap_cons]
-              rw [List.filter_cons, hx]
-              simp only [Bool.false_eq_true, ↓reduceIte, hrest]
+              rw [List.filter_cons, hx]; simp only [Bool.false_eq_true, reduceIte, hrest]
           exact go (l :: ls') hdrop
-        rw [hstep]
-        exact aql_merge_inner_eq_nl (l :: ls') rs' hls (sortedKeyed_tail hrs)
-      · rename_i h1 h2
-        have heq : l.k = r.k := by omega
+        rw [hstep]; exact aql_merge_inner_eq_nl (l :: ls') rs' hls (sortedKeyed_tail hrs)
+      . rename_i h1 h2; have heq : l.k = r.k := by omega
         have hge : ∀ x ∈ (r :: rs'), l.k ≤ x.k := by
-          intro x hx
-          rcases List.mem_cons.mp hx with rfl | hx'
+          intro x hx; rcases List.mem_cons.mp hx with rfl | hx'
           · omega
           · have := sortedKeyed_all_ge hrs x hx'; omega
-        have htw := takeWhile_eq_filter_of_sorted hrs hge
-        simp only [nlKeyedInnerJoin, List.flatMap_cons, htw]
+        have htw := takeWhile_eq_filter_of_sorted hrs hge; simp only [nlKeyedInnerJoin, List.flatMap_cons, htw]
         exact congrArg _ (aql_merge_inner_eq_nl ls' (r :: rs') (sortedKeyed_tail hls) hrs)
 termination_by ls.length + rs.length
 
@@ -4058,16 +3594,12 @@ theorem aql_filter_conj {α : Type} (p q : α → Bool) (xs : List α) :
     (xs.filter q).filter p = xs.filter (fun x => p x && q x) := by
   induction xs with
   | nil => rfl
-  | cons x rest ih =>
-    cases hq : q x <;> cases hp : p x <;> simp [List.filter, hq, hp, ih]
+  | cons x rest ih => cases hq : q x <;> cases hp : p x <;> simp [List.filter, hq, hp, ih]
 
 /-- 21.7 Filter-Map / Projection commutativity: filtering before projection equals projecting then filtering. -/
 theorem aql_filter_map_commute {α β : Type} (f : α → β) (p : β → Bool) (xs : List α) :
     (xs.filter (fun x => p (f x))).map f = (xs.map f).filter p := by
-  induction xs with
-  | nil => rfl
-  | cons x rest ih =>
-    cases hp : p (f x) <;> simp [List.filter, List.map, hp, ih]
+  induction xs with | nil => rfl | cons x rest ih => cases hp : p (f x) <;> simp [List.filter, List.map, hp, ih]
 
 private theorem colSumGe_foldl_acc (xs : List Nat) (thresh s c : Nat) :
     xs.foldl (fun acc x => if thresh ≤ x then (acc.1 + x, acc.2 + 1) else acc) (s, c) =
@@ -4077,11 +3609,9 @@ private theorem colSumGe_foldl_acc (xs : List Nat) (thresh s c : Nat) :
   | nil => simp
   | cons x rest ih =>
     by_cases h : thresh ≤ x
-    · simp only [List.foldl_cons, List.filter_cons, h, decide_true, ↓reduceIte, List.length_cons]
-      rw [ih (s + x) (c + 1)]
-      exact Prod.ext rfl (by omega)
-    · simp only [List.foldl_cons, List.filter_cons, h, decide_false, ↓reduceIte]
-      exact ih s c
+    . simp only [List.foldl_cons, List.filter_cons, h, decide_true, reduceIte, List.length_cons]
+      rw [ih (s + x) (c + 1)]; exact Prod.ext rfl (by omega)
+    . simp only [List.foldl_cons, List.filter_cons, h, decide_false, reduceIte]; exact ih s c
 
 /-- 21.8 Columnar `colSumGe` pushdown equals exact `List.foldl` sum and count of filtered rows. -/
 theorem aql_col_sum_ge_eq_foldl (xs : List Nat) (thresh : Nat) :
@@ -4105,25 +3635,19 @@ private theorem optMax_comm (a b : Option Nat) : optMax a b = optMax b a := by
 /-- 21.9 `AqlAgg` partition merge is associative (COUNT, SUM, MIN, MAX across arbitrary shard trees). -/
 theorem aql_agg_merge_assoc (a b c : AqlAggState) :
     aqlAggMerge (aqlAggMerge a b) c = aqlAggMerge a (aqlAggMerge b c) := by
-  cases a; cases b; cases c
-  simp [aqlAggMerge, Nat.add_assoc, optMin_assoc, optMax_assoc]
+  cases a; cases b; cases c; simp [aqlAggMerge, Nat.add_assoc, optMin_assoc, optMax_assoc]
 
 /-- 21.10 `AqlAgg` partition merge is commutative across shards. -/
 theorem aql_agg_merge_comm (a b : AqlAggState) :
     aqlAggMerge a b = aqlAggMerge b a := by
-  cases a; cases b
-  simp [aqlAggMerge, Nat.add_comm, optMin_comm, optMax_comm]
+  cases a; cases b; simp [aqlAggMerge, Nat.add_comm, optMin_comm, optMax_comm]
 
 /-- 21.11 `AqlAgg` is a monoid homomorphism over list concatenation (distributed shard pushdown). -/
 theorem aql_agg_merge_homomorphism (xs ys : List Nat) :
     aqlAggOf (xs ++ ys) = aqlAggMerge (aqlAggOf xs) (aqlAggOf ys) := by
   induction xs with
-  | nil =>
-    cases h : aqlAggOf ys
-    simp [aqlAggOf, aqlAggEmpty, aqlAggMerge, optMin, optMax]
-    exact h
-  | cons x rest ih =>
-    simp [aqlAggOf, ih, aql_agg_merge_assoc]
+  | nil => cases h : aqlAggOf ys; simp [aqlAggOf, aqlAggEmpty, aqlAggMerge, optMin, optMax]; exact h
+  | cons x rest ih => simp [aqlAggOf, ih, aql_agg_merge_assoc]
 
 /-- 21.12 Materialized View stale-version detection & repeated-refresh idempotence:
     any snapshot advance `txId ≠ mv.snapTx` marks `mv` stale; after `k + 1` refreshes on
@@ -4138,19 +3662,12 @@ theorem aql_matview_stale_and_refresh_idempotent {Snap RowTy PlanTy : Type}
     matViewStale (matViewRefreshN eval mv snap txId (k + 1)) txId = false ∧
     (matViewRefreshN eval mv snap txId (k + 1)).refreshes = mv.refreshes + (k + 1) := by
   have hplan : ∀ n, (matViewRefreshN eval mv snap txId n).plan = mv.plan := by
-    intro n
-    induction n with
-    | zero => rfl
-    | succ m ih => simp [matViewRefreshN, matViewRefresh, ih]
+    intro n; induction n with | zero => rfl | succ m ih => simp [matViewRefreshN, matViewRefresh, ih]
   have href : ∀ n, (matViewRefreshN eval mv snap txId n).refreshes = mv.refreshes + n := by
     intro n
-    induction n with
-    | zero => simp [matViewRefreshN]
-    | succ m ih => simp [matViewRefreshN, matViewRefresh, ih]; omega
+    induction n with | zero => simp [matViewRefreshN] | succ m ih => simp [matViewRefreshN, matViewRefresh, ih]; omega
   refine ⟨?_, hplan (k + 1), ?_, ?_, href (k + 1)⟩
-  · intro hne
-    unfold matViewStale
-    simp [bne_iff_ne, Ne.symm hne]
+  . intro hne; unfold matViewStale; simp [bne_iff_ne, Ne.symm hne]
   · simp [matViewRefreshN, matViewRefresh, hplan k]
   · simp [matViewRefreshN, matViewRefresh, matViewStale]
 
@@ -4234,10 +3751,7 @@ private theorem foldl_add_init (xs : List Nat) (acc : Nat) :
     xs.foldl (· + ·) acc = acc + xs.foldl (· + ·) 0 := by
   induction xs generalizing acc with
   | nil => simp
-  | cons x rest ih =>
-    simp only [List.foldl_cons]
-    rw [ih (acc + x), ih (0 + x)]
-    omega
+  | cons x rest ih => simp only [List.foldl_cons]; rw [ih (acc + x), ih (0 + x)]; omega
 
 private theorem totalBalance_set (xs : List Nat) (i v : Nat) (hi : i < xs.length) :
     totalBalance (xs.set i v) + xs[i] = totalBalance xs + v := by
@@ -4247,15 +3761,12 @@ private theorem totalBalance_set (xs : List Nat) (i v : Nat) (hi : i < xs.length
     cases i with
     | zero =>
       simp only [List.set, totalBalance, List.foldl_cons, List.getElem_cons_zero]
-      rw [foldl_add_init rest (0 + v), foldl_add_init rest (0 + x)]
-      omega
+      rw [foldl_add_init rest (0 + v), foldl_add_init rest (0 + x)]; omega
     | succ j =>
       have hj : j < rest.length := by simp at hi; omega
       simp only [List.set, totalBalance, List.foldl_cons, List.getElem_cons_succ]
-      rw [foldl_add_init (rest.set j v) (0 + x), foldl_add_init rest (0 + x)]
-      have hsub := ih j hj
-      unfold totalBalance at hsub
-      omega
+      rw [foldl_add_init (rest.set j v) (0 + x), foldl_add_init rest (0 + x)]; have hsub := ih j hj
+      unfold totalBalance at hsub; omega
 
 /-- 22.1 ADBW v1 file-header validation fails closed on bad magic, wrong version, wrong epoch,
     or corrupted header CRC32C. -/
@@ -4263,8 +3774,7 @@ theorem adbw_header_fail_closed {St Txn : Type} (step : St → Txn → St) (st :
     (hdr : AdbwHeader) (expEpoch : Nat) (frames : List (AdbwFrame Txn))
     (hbad : hdr.magic ≠ ADBW_MAGIC ∨ hdr.version ≠ 1 ∨ hdr.epoch ≠ expEpoch ∨ hdr.hdrCrcOk = false) :
     replayAdbwLog step st hdr expEpoch frames = none := by
-  unfold replayAdbwLog adbwHeaderValid
-  rcases hbad with hm | hv | he | hc
+  unfold replayAdbwLog adbwHeaderValid; rcases hbad with hm | hv | he | hc
   · simp [beq_iff_eq, hm]
   · simp [beq_iff_eq, hv]
   · simp [beq_iff_eq, he]
@@ -4293,8 +3803,7 @@ theorem gc_batch_durability_all_or_nothing {St Txn : Type} (step : St → Txn �
     replayAdbwFrames step st [f] = st := by
   constructor
   · simp [replayAdbwFrames, mkValidAdbwFrame, adbwFrameValid]
-  · unfold replayAdbwFrames adbwFrameValid
-    rcases hbad with hm | hh | hp
+  . unfold replayAdbwFrames adbwFrameValid; rcases hbad with hm | hh | hp
     · simp [beq_iff_eq, hm]
     · simp [hh]
     · simp [hp]
@@ -4325,33 +3834,26 @@ theorem gc_append_homomorphism {St Txn : Type} (step : St → Txn → St)
   induction f1 generalizing st with
   | nil => rfl
   | cons f rest ih =>
-    have hf : adbwFrameValid f = true := h1 f (by simp)
-    simp only [List.cons_append, replayAdbwFrames, hf, ↓reduceIte]
+    have hf : adbwFrameValid f = true := h1 f (by simp); simp only [List.cons_append, replayAdbwFrames, hf, reduceIte]
     exact ih (applyTxnBatch step st f.payload) (fun g hg => h1 g (by simp [hg]))
 
 /-- 22.7 Single atomic balance transfer strictly conserves total balance. -/
 theorem gc_transfer_conserves_balance (bal : List Nat) (tx : BankTransfer) :
     totalBalance (applyBankTransfer bal tx) = totalBalance bal := by
-  unfold applyBankTransfer
-  split
-  · rename_i h1
-    split
-    · rename_i h2
-      split
+  unfold applyBankTransfer; split
+  . rename_i h1; split
+    . rename_i h2; split
       · rfl
-      · rename_i hne
-        split
+      . rename_i hne; split
         · rename_i hle
           have hne' : tx.fromAcct ≠ tx.toAcct := by simpa using hne
-          have h2' : tx.toAcct < (bal.set tx.fromAcct (bal[tx.fromAcct] - tx.amount)).length := by
-            simp; exact h2
+          have h2' : tx.toAcct < (bal.set tx.fromAcct (bal[tx.fromAcct] - tx.amount)).length := by simp; exact h2
           have hget : (bal.set tx.fromAcct (bal[tx.fromAcct] - tx.amount))[tx.toAcct]'h2' = bal[tx.toAcct]'h2 := by
             simp [List.getElem_set_ne hne']
           have hset1 := totalBalance_set bal tx.fromAcct (bal[tx.fromAcct] - tx.amount) h1
           have hset2 := totalBalance_set (bal.set tx.fromAcct (bal[tx.fromAcct] - tx.amount))
             tx.toAcct ((bal.set tx.fromAcct (bal[tx.fromAcct] - tx.amount))[tx.toAcct]'h2' + tx.amount) h2'
-          dsimp only
-          omega
+          dsimp only; omega
         · rfl
     · rfl
   · rfl
@@ -4362,10 +3864,8 @@ theorem gc_transfer_batch_conserves_balance (bal : List Nat) (batch : List BankT
   induction batch generalizing bal with
   | nil => rfl
   | cons tx rest ih =>
-    simp only [applyTxnBatch, List.foldl_cons]
-    have h1 := ih (applyBankTransfer bal tx)
-    simp only [applyTxnBatch] at h1
-    rw [h1, gc_transfer_conserves_balance]
+    simp only [applyTxnBatch, List.foldl_cons]; have h1 := ih (applyBankTransfer bal tx)
+    simp only [applyTxnBatch] at h1; rw [h1, gc_transfer_conserves_balance]
 
 /-- 22.9 ADBW v1 group-commit WAL replay of balance transfers conserves total balance even
     under arbitrary torn or CRC-corrupted frames. -/
@@ -4375,8 +3875,7 @@ theorem gc_transfer_wal_crash_conserves_balance (bal : List Nat)
   induction frames generalizing bal with
   | nil => rfl
   | cons f rest ih =>
-    simp only [replayAdbwFrames]
-    split
+    simp only [replayAdbwFrames]; split
     · rw [ih (applyTxnBatch applyBankTransfer bal f.payload), gc_transfer_batch_conserves_balance]
     · rfl
 
@@ -4441,17 +3940,13 @@ private theorem apg1Sorted_all_gt {x : Nat × Nat} {xs : List (Nat × Nat)}
   induction xs generalizing x with
   | nil => intro y hy; cases hy
   | cons z zs ih =>
-    intro y hy
-    obtain ⟨hxz, hzs⟩ := hs
-    rcases List.mem_cons.mp hy with rfl | hy'
+    intro y hy; cases hs; rename_i hxz hzs; rcases List.mem_cons.mp hy with rfl | hy'
     · exact hxz
     · exact Nat.lt_trans hxz (ih hzs y hy')
 
 private theorem apg1Sorted_tail {x : Nat × Nat} {xs : List (Nat × Nat)}
     (hs : Apg1Sorted (x :: xs)) : Apg1Sorted xs := by
-  cases xs with
-  | nil => trivial
-  | cons z zs => exact hs.2
+  cases xs with | nil => trivial | cons z zs => exact hs.2
 
 private theorem apg1Sorted_take {xs : List (Nat × Nat)} (hs : Apg1Sorted xs) (n : Nat) :
     Apg1Sorted (xs.take n) := by
@@ -4467,18 +3962,13 @@ private theorem apg1Sorted_take {xs : List (Nat × Nat)} (hs : Apg1Sorted xs) (n
       | cons y ys =>
         cases m with
         | zero => simp [Apg1Sorted]
-        | succ m' =>
-          simp only [List.take_succ_cons, Apg1Sorted]
-          exact ⟨hs.1, ih hs.2 (m' + 1)⟩
+        | succ m' => simp only [List.take_succ_cons, Apg1Sorted]; exact .intro hs.1 (ih hs.2 (m' + 1))
 
 private theorem apg1Sorted_drop {xs : List (Nat × Nat)} (hs : Apg1Sorted xs) (n : Nat) :
     Apg1Sorted (xs.drop n) := by
   induction xs generalizing n with
   | nil => simp [Apg1Sorted]
-  | cons x rest ih =>
-    cases n with
-    | zero => exact hs
-    | succ m => exact ih (apg1Sorted_tail hs) m
+  | cons x rest ih => cases n with | zero => exact hs | succ m => exact ih (apg1Sorted_tail hs) m
 
 private theorem apg1Sorted_append {a b : List (Nat × Nat)}
     (ha : Apg1Sorted a) (hb : Apg1Sorted b) (hsep : ∀ x ∈ a, ∀ y ∈ b, x.1 < y.1) :
@@ -4490,9 +3980,7 @@ private theorem apg1Sorted_append {a b : List (Nat × Nat)}
     | nil =>
       cases b with
       | nil => trivial
-      | cons y ys =>
-        simp only [List.singleton_append, Apg1Sorted]
-        exact ⟨hsep x (by simp) y (by simp), hb⟩
+      | cons y ys => simp only [List.singleton_append, Apg1Sorted]; exact .intro (hsep x (by simp) y (by simp)) hb
     | cons z zs =>
       simp only [List.cons_append, Apg1Sorted]
       exact ⟨ha.1, ih ha.2 (fun u hu y hy => hsep u (by simp [hu]) y hy)⟩
@@ -4533,10 +4021,8 @@ theorem apg1_w4_bounds_and_roundtrip (p : Apg1LeafPage) (hwf : Apg1LeafWf p) :
   obtain ⟨hcap, _⟩ := hwf
   have hiff : ∀ n w4, apg1LayoutOk n w4 = true ↔
       ∃ start, start + n ≤ APG1_MAX_SLOTS ∧ w4 = apg1LayoutWord n start := by
-    intro n w4
-    unfold apg1LayoutOk apg1LayoutWord APG1_PAGE_BYTES APG1_HDR_BYTES APG1_SLOT_BYTES APG1_MAX_SLOTS
-    simp only [decide_eq_true_eq]
-    constructor
+    intro n w4; unfold apg1LayoutOk apg1LayoutWord APG1_PAGE_BYTES APG1_HDR_BYTES APG1_SLOT_BYTES APG1_MAX_SLOTS
+    simp only [decide_eq_true_eq]; constructor
     · rintro ⟨_, _, hsum, hw4⟩
       exact ⟨(w4 / 4294967296) % 65536, hsum, hw4⟩
     · rintro ⟨start, hsum, rfl⟩
@@ -4548,8 +4034,7 @@ theorem apg1_w4_bounds_and_roundtrip (p : Apg1LeafPage) (hwf : Apg1LeafWf p) :
   have hok : apg1LayoutOk p.entries.length (apg1PackW4 p) = true :=
     (hiff p.entries.length (apg1PackW4 p)).mpr ⟨p.firstSlot, hcap, rfl⟩
   simp only [apg1PackW4, apg1UnpackFreeStart, apg1UnpackFreeEnd, apg1UnpackFirstSlot,
-    apg1FreeStart, apg1FreeEnd, APG1_PAGE_BYTES, APG1_HDR_BYTES, APG1_SLOT_BYTES,
-    APG1_MAX_SLOTS] at hcap ⊢
+    apg1FreeStart, apg1FreeEnd, APG1_PAGE_BYTES, APG1_HDR_BYTES, APG1_SLOT_BYTES, APG1_MAX_SLOTS] at hcap |-
   have hdiv : (64 + (p.firstSlot + p.entries.length) * 16 + 4096 * 65536 +
       p.firstSlot * 4294967296) / 65536 =
       4096 + p.firstSlot * 65536 := by omega
@@ -4576,50 +4061,37 @@ theorem apg1_redist_right_preserves_wf_and_count (left right : Apg1LeafPage) (se
       (left.entries.drop (left.entries.length - k) ++ right.entries) =
       left.entries ++ right.entries := by
     rw [← List.append_assoc, List.take_append_drop]
-  have hmoved_len : (left.entries.drop (left.entries.length - k)).length = k := by
-    simp; omega
+  have hmoved_len : (left.entries.drop (left.entries.length - k)).length = k := by simp; omega
   have hres1_wf : Apg1LeafWf ⟨0, left.entries.take (left.entries.length - k)⟩ := by
     refine ⟨?_, apg1Sorted_take hl.2 _⟩
     have := hl.1
     simp; omega
   have hres2_sorted : Apg1Sorted (left.entries.drop (left.entries.length - k) ++ right.entries) := by
-    have hdrop := apg1Sorted_drop hall (left.entries.length - k)
-    rwa [List.drop_append_of_le_length hkeep] at hdrop
+    have hdrop := apg1Sorted_drop hall (left.entries.length - k); rwa [List.drop_append_of_le_length hkeep] at hdrop
   have hres2_wf : Apg1LeafWf ⟨0, left.entries.drop (left.entries.length - k) ++ right.entries⟩ := by
-    refine ⟨?_, hres2_sorted⟩
-    simp [hmoved_len]; omega
+    refine .intro ?_ hres2_sorted; simp [hmoved_len]; omega
   refine ⟨hres1_wf, hres2_wf, ?_, hcat, ?_⟩
   · simp [apg1RedistRight, hmoved_len]; omega
   · cases hhd : (left.entries.drop (left.entries.length - k) ++ right.entries) with
-    | nil =>
-      have hlen0 := congrArg List.length hhd
-      simp [hmoved_len] at hlen0
-      omega
+    | nil => have hlen0 := congrArg List.length hhd; simp [hmoved_len] at hlen0; omega
     | cons m ms =>
       refine ⟨m.1, ?_, ?_⟩
-      · intro e he
-        dsimp only [apg1RedistRight] at he
+      . intro e he; dsimp only [apg1RedistRight] at he
         have hall' : Apg1Sorted (left.entries.take (left.entries.length - k) ++ m :: ms) := by
-          rw [← hcat, hhd] at hall
-          exact hall
+          rw [<- hcat, hhd] at hall; exact hall
         have hlt_all : ∀ (a b : List (Nat × Nat)),
             Apg1Sorted (a ++ m :: b) → ∀ u ∈ a, u.1 < m.1 := by
           intro a b hs
           induction a with
           | nil => intro u hu; cases hu
           | cons x xs iha =>
-            intro u hu
-            rcases List.mem_cons.mp hu with rfl | hu'
+            intro u hu; rcases List.mem_cons.mp hu with rfl | hu'
             · exact apg1Sorted_all_gt hs m (by simp)
             · exact iha (apg1Sorted_tail hs) u hu'
         exact hlt_all _ ms hall' e he
-      · intro e he
-        dsimp only [apg1RedistRight] at he
-        rw [hhd] at he
-        rcases List.mem_cons.mp he with rfl | he'
+      . intro e he; dsimp only [apg1RedistRight] at he; rw [hhd] at he; rcases List.mem_cons.mp he with rfl | he'
         · exact Nat.le_refl _
-        · rw [hhd] at hres2_sorted
-          exact Nat.le_of_lt (apg1Sorted_all_gt hres2_sorted e he')
+        . rw [hhd] at hres2_sorted; exact Nat.le_of_lt (apg1Sorted_all_gt hres2_sorted e he')
 
 /-- 23.4 Left-neighbor redistribution (`apg1RedistLeft`) preserves `Apg1LeafWf` on both leaves,
     conserves total entry count and concatenated sequence, and establishes a valid sorted parent
@@ -4640,11 +4112,9 @@ theorem apg1_redist_left_preserves_wf_and_count (left right : Apg1LeafPage) (sep
     rw [List.append_assoc, List.take_append_drop]
   have hres1_sorted : Apg1Sorted (left.entries ++ right.entries.take k) := by
     have htk := apg1Sorted_take hall (left.entries.length + k)
-    rw [List.take_append, List.take_of_length_le (Nat.le_add_right _ _), Nat.add_sub_cancel_left] at htk
-    exact htk
+    rw [List.take_append, List.take_of_length_le (Nat.le_add_right _ _), Nat.add_sub_cancel_left] at htk; exact htk
   have hres1_wf : Apg1LeafWf ⟨0, left.entries ++ right.entries.take k⟩ := by
-    refine ⟨?_, hres1_sorted⟩
-    simp; omega
+    refine .intro ?_ hres1_sorted; simp; omega
   have hres2_wf : Apg1LeafWf ⟨0, right.entries.drop k⟩ := by
     refine ⟨?_, apg1Sorted_drop hr.2 k⟩
     have := hr.1
@@ -4652,36 +4122,25 @@ theorem apg1_redist_left_preserves_wf_and_count (left right : Apg1LeafPage) (sep
   refine ⟨hres1_wf, hres2_wf, ?_, hcat, ?_⟩
   · simp [apg1RedistLeft]; omega
   · cases hhd : right.entries.drop k with
-    | nil =>
-      have hlen0 := congrArg List.length hhd
-      simp at hlen0
-      omega
+    | nil => have hlen0 := congrArg List.length hhd; simp at hlen0; omega
     | cons m ms =>
       refine ⟨m.1, ?_, ?_⟩
-      · intro e he
-        dsimp only [apg1RedistLeft] at he
+      . intro e he; dsimp only [apg1RedistLeft] at he
         have hall' : Apg1Sorted ((left.entries ++ right.entries.take k) ++ m :: ms) := by
-          rw [← hcat, hhd] at hall
-          exact hall
+          rw [<- hcat, hhd] at hall; exact hall
         have hlt_all : ∀ (a b : List (Nat × Nat)),
             Apg1Sorted (a ++ m :: b) → ∀ u ∈ a, u.1 < m.1 := by
           intro a b hs
           induction a with
           | nil => intro u hu; cases hu
           | cons x xs iha =>
-            intro u hu
-            rcases List.mem_cons.mp hu with rfl | hu'
+            intro u hu; rcases List.mem_cons.mp hu with rfl | hu'
             · exact apg1Sorted_all_gt hs m (by simp)
             · exact iha (apg1Sorted_tail hs) u hu'
         exact hlt_all _ ms hall' e he
-      · intro e he
-        dsimp only [apg1RedistLeft] at he
-        rw [hhd] at he
-        rcases List.mem_cons.mp he with rfl | he'
+      . intro e he; dsimp only [apg1RedistLeft] at he; rw [hhd] at he; rcases List.mem_cons.mp he with rfl | he'
         · exact Nat.le_refl _
-        · have hs2 := apg1Sorted_drop hr.2 k
-          rw [hhd] at hs2
-          exact Nat.le_of_lt (apg1Sorted_all_gt hs2 e he')
+        . have hs2 := apg1Sorted_drop hr.2 k; rw [hhd] at hs2; exact Nat.le_of_lt (apg1Sorted_all_gt hs2 e he')
 
 /-- Variable-schema heap slotted page state (for variable-length records). -/
 structure SlottedPage where
@@ -4724,8 +4183,7 @@ private theorem sumLivePayload_append (a b : List (Option Nat)) :
     sumLivePayload (a ++ b) = sumLivePayload a + sumLivePayload b := by
   induction a with
   | nil => simp [sumLivePayload]
-  | cons x rest ih =>
-    cases x <;> simp [sumLivePayload, ih, Nat.add_assoc]
+  | cons x rest ih => cases x <;> simp [sumLivePayload, ih, Nat.add_assoc]
 
 private theorem sumLivePayload_set_none (slots : List (Option Nat)) (idx : Nat) :
     sumLivePayload (slots.set idx none) ≤ sumLivePayload slots := by
@@ -4733,8 +4191,7 @@ private theorem sumLivePayload_set_none (slots : List (Option Nat)) (idx : Nat) 
   | nil => simp [sumLivePayload]
   | cons x rest ih =>
     cases idx with
-    | zero =>
-      cases x <;> simp [List.set, sumLivePayload]
+    | zero => cases x <;> simp [List.set, sumLivePayload]
     | succ j =>
       cases x with
       | none => simpa [List.set, sumLivePayload] using ih j
@@ -4752,12 +4209,9 @@ theorem slotted_page_insert_wf (p : SlottedPage) (recLen : Nat)
   obtain ⟨hbound, hlive⟩ := hwf
   unfold pageFreeBytes at *
   refine ⟨⟨?_, ?_⟩, ?_⟩
-  · simp only [pageInsert, List.length_append, List.length_singleton, Nat.add_mul, Nat.one_mul]
-    omega
-  · simp only [pageInsert, sumLivePayload_append, sumLivePayload]
-    omega
-  · simp only [pageInsert, List.length_append, List.length_singleton, Nat.add_mul, Nat.one_mul]
-    omega
+  . simp only [pageInsert, List.length_append, List.length_singleton, Nat.add_mul, Nat.one_mul]; omega
+  . simp only [pageInsert, sumLivePayload_append, sumLivePayload]; omega
+  . simp only [pageInsert, List.length_append, List.length_singleton, Nat.add_mul, Nat.one_mul]; omega
 
 /-- 23.6 Variable-schema heap page delete preserves `PageWf`, and compaction reclaims all dead
     payload bytes while preserving live slots and never decreasing `pageFreeBytes`. -/
@@ -4804,18 +4258,15 @@ theorem pager_secidx_update_removes_old_key (tbl : Table) (idx : SecIdx) (old r 
     let res := applyPagerIdxOp (tbl, idx) (.update r)
     res.2 old.idxKey r.pk = false ∧ res.2 r.idxKey r.pk = true := by
   have hwk1 : WellKeyed (tblDel tbl r.pk) := del_wellKeyed tbl r.pk hwk
-  have hcoh1 : IndexCoherent (tblDel tbl r.pk) (idxDel tbl idx r.pk) :=
-    index_coherent_del tbl idx r.pk hwk hcoh
+  have hcoh1 : IndexCoherent (tblDel tbl r.pk) (idxDel tbl idx r.pk) := index_coherent_del tbl idx r.pk hwk hcoh
   have hcoh2 : IndexCoherent (tblPut (tblDel tbl r.pk) r) (idxPut (tblDel tbl r.pk) (idxDel tbl idx r.pk) r) :=
     index_coherent_put (tblDel tbl r.pk) (idxDel tbl idx r.pk) r hwk1 hcoh1
   refine ⟨?_, ?_⟩
   · cases hval : (applyPagerIdxOp (tbl, idx) (.update r)).2 old.idxKey r.pk with
     | false => rfl
     | true =>
-      obtain ⟨r', hr', hk', _⟩ := (hcoh2 old.idxKey r.pk).mp hval
-      simp [tblPut] at hr'
-      subst hr'
-      exact absurd hk' hne.symm
+      cases ((hcoh2 old.idxKey r.pk).mp hval); rename_i r' h1_; cases h1_; rename_i hr' h2_; cases h2_; rename_i hk' _
+      simp [tblPut] at hr'; subst hr'; exact absurd hk' hne.symm
   · exact (hcoh2 r.idxKey r.pk).mpr ⟨r, by simp [tblPut], rfl, rfl⟩
 
 /-- 23.8 Distinct `.update` (explicit delete-old + insert-new) maintains `WellKeyed` and exact
@@ -4825,9 +4276,8 @@ theorem pager_secidx_update_coherent (tbl : Table) (idx : SecIdx) (r : Row)
     WellKeyed (applyPagerIdxOp (tbl, idx) (.update r)).1 ∧
     IndexCoherent (applyPagerIdxOp (tbl, idx) (.update r)).1
                   (applyPagerIdxOp (tbl, idx) (.update r)).2 := by
-  have hwk1 := del_wellKeyed tbl r.pk hwk
-  have hcoh1 := index_coherent_del tbl idx r.pk hwk hcoh
-  exact ⟨put_wellKeyed _ r hwk1, index_coherent_put _ _ r hwk1 hcoh1⟩
+  have hwk1 := del_wellKeyed tbl r.pk hwk; have hcoh1 := index_coherent_del tbl idx r.pk hwk hcoh
+  exact .intro (put_wellKeyed _ r hwk1) (index_coherent_put _ _ r hwk1 hcoh1)
 
 /-- 23.9 Arbitrary sequences of `put`, `update`, and `del` on primary page entries maintain
     `WellKeyed` and exact secondary index bijection. -/
@@ -4840,15 +4290,12 @@ theorem pager_secidx_batch_put_update_del_coherent (ops : List PagerIdxOp)
   | cons op rest ih =>
     cases op with
     | put r =>
-      exact ih (tblPut tbl r) (idxPut tbl idx r)
-        (put_wellKeyed tbl r hwk) (index_coherent_put tbl idx r hwk hcoh)
+      exact ih (tblPut tbl r) (idxPut tbl idx r) (put_wellKeyed tbl r hwk) (index_coherent_put tbl idx r hwk hcoh)
     | update r =>
       have hupd := pager_secidx_update_coherent tbl idx r hwk hcoh
-      exact ih (applyPagerIdxOp (tbl, idx) (.update r)).1
-               (applyPagerIdxOp (tbl, idx) (.update r)).2 hupd.1 hupd.2
+      exact ih (applyPagerIdxOp (tbl, idx) (.update r)).1 (applyPagerIdxOp (tbl, idx) (.update r)).2 hupd.1 hupd.2
     | del pk =>
-      exact ih (tblDel tbl pk) (idxDel tbl idx pk)
-        (del_wellKeyed tbl pk hwk) (index_coherent_del tbl idx pk hwk hcoh)
+      exact ih (tblDel tbl pk) (idxDel tbl idx pk) (del_wellKeyed tbl pk hwk) (index_coherent_del tbl idx pk hwk hcoh)
 
 /-! ## 24. Coalesced ALNR v1 Group-Commit & OP_PIPELINE Fencing (`acr_alnr_srv.aln`) -/
 
@@ -4937,17 +4384,12 @@ theorem alnr_stage_group_linearizable (snap : Table) (bs : List AlnrTxn)
     (h : alnrStageGroup snap bs recs = some (finalSnap, finalRecs)) :
     execAlnrTxns snap bs = some finalSnap := by
   induction bs generalizing snap recs with
-  | nil =>
-    simp [alnrStageGroup] at h
-    simp [execAlnrTxns, h.1]
+  | nil => simp [alnrStageGroup] at h; simp [execAlnrTxns, h.1]
   | cons tx rest ih =>
     simp only [alnrStageGroup] at h
     cases htx : execAlnrTxn snap tx with
     | none => rw [htx] at h; cases h
-    | some snap' =>
-      rw [htx] at h
-      simp only [execAlnrTxns, htx]
-      exact ih snap' ((snap, tx) :: recs) h
+    | some snap' => rw [htx] at h; simp only [execAlnrTxns, htx]; exact ih snap' ((snap, tx) :: recs) h
 
 /-- 24.2 Coalesced WAL group publish linearizability: whenever `alnrCommitBodies` returns
     status `0`, the newly published snapshot equals sequential execution of the batch on the
@@ -4965,15 +4407,13 @@ theorem alnr_commit_group_publish_linearizable (s : AlnrCommitState) (bs : List 
     cases hst : alnrStageGroup s.snap bs [] with
     | none => simp [hst] at h
     | some pair =>
-      rcases pair with ⟨stagedSnap, recs⟩
-      simp only [hst] at h
+      cases pair; rename_i stagedSnap recs; simp only [hst] at h
       cases hwg : wg recs (s.mode == 0) with
       | encodeErr => simp [hwg] at h
       | ioErr => simp [hwg] at h
       | written n =>
-        simp only [hwg, Prod.mk.injEq, and_true] at h
-        subst h
-        exact ⟨alnr_stage_group_linearizable s.snap bs [] stagedSnap recs hst, by simp⟩
+        simp only [hwg, Prod.mk.injEq, and_true] at h; subst h
+        exact .intro (alnr_stage_group_linearizable s.snap bs [] stagedSnap recs hst) (by simp)
 
 /-- 24.3 Strict-mode durable prefix safety: in tier 0 (`mode = 0`), a status `0` reply implies
     the entire group's WAL bytes were written and fdatasynced before snapshot publication. -/
@@ -4990,15 +4430,11 @@ theorem alnr_commit_strict_durable_prefix (s : AlnrCommitState) (bs : List AlnrT
     cases hst : alnrStageGroup s.snap bs [] with
     | none => simp [hst] at h
     | some pair =>
-      rcases pair with ⟨stagedSnap, recs⟩
-      simp only [hst] at h
+      cases pair; rename_i stagedSnap recs; simp only [hst] at h
       cases hwg : wg recs (s.mode == 0) with
       | encodeErr => simp [hwg] at h
       | ioErr => simp [hwg] at h
-      | written n =>
-        simp only [hwg, Prod.mk.injEq, and_true] at h
-        subst h
-        simp [hmode]
+      | written n => simp only [hwg, Prod.mk.injEq, and_true] at h; subst h; simp [hmode]
 
 /-- 24.4 Fail-closed fencing on `rc = -2` (`ioErr`): sets `fenced = true`, returns status `4`,
     retains the exact pre-batch snapshot (zero partial publication), and never advances `walBytes`. -/
@@ -5054,12 +4490,9 @@ def alnrRunPipeSizes (curSize : Nat) : List Nat → Nat
 theorem alnr_pipe_reply_preserves_budget (curSize bodyLen left : Nat)
     (hinv : curSize + 1 + (left + 1) * 6 ≤ alnrFrameLimit) :
     (alnrPipeReplySize curSize bodyLen left).1 + 1 + left * 6 ≤ alnrFrameLimit := by
-  unfold alnrPipeReplySize
-  by_cases hfits : curSize + 7 + bodyLen + left * 6 ≤ alnrFrameLimit
-  · simp only [hfits, ↓reduceIte]
-    omega
-  · simp only [hfits, ↓reduceIte]
-    omega
+  unfold alnrPipeReplySize; by_cases hfits : curSize + 7 + bodyLen + left * 6 <= alnrFrameLimit
+  . simp only [hfits, reduceIte]; omega
+  . simp only [hfits, reduceIte]; omega
 
 /-- 24.8 Whole-pipeline frame-limit safety: starting from the 4-byte `u32 count` header with
     at most 64 sub-requests (matching `dispatch-pipe`), the assembled `OP_PIPELINE` reply
@@ -5069,9 +4502,7 @@ theorem alnr_pipeline_never_overflows_frame_limit (bodyLens : List Nat)
     alnrRunPipeSizes 4 bodyLens + 1 ≤ alnrFrameLimit := by
   suffices hgen : ∀ (sz : Nat) (xs : List Nat),
       sz + 1 + xs.length * 6 ≤ alnrFrameLimit → alnrRunPipeSizes sz xs + 1 ≤ alnrFrameLimit by
-    apply hgen 4 bodyLens
-    unfold alnrFrameLimit
-    omega
+    apply hgen 4 bodyLens; unfold alnrFrameLimit; omega
   intro sz xs
   induction xs generalizing sz with
   | nil =>
@@ -5079,11 +4510,8 @@ theorem alnr_pipeline_never_overflows_frame_limit (bodyLens : List Nat)
     simp [alnrRunPipeSizes] at *
     omega
   | cons b rest ih =>
-    intro h
-    simp only [alnrRunPipeSizes]
-    apply ih
-    have hstep := alnr_pipe_reply_preserves_budget sz b rest.length (by simp at h; omega)
-    exact hstep
+    intro h; simp only [alnrRunPipeSizes]; apply ih
+    have hstep := alnr_pipe_reply_preserves_budget sz b rest.length (by simp at h; omega); exact hstep
 
 /-! ## 25. Generation-Tagged WalWriter Token Fencing & O(N) Bulk OrdTree Ingest (`wal.aln` & `store.aln`) -/
 
@@ -5167,8 +4595,7 @@ theorem wal_writer_close_once_invalidates_all_copies (tt : WalTokTable) (w1 w2 :
     (hsame : w2.tok = w1.tok) :
     let (tt', _) := walWriterCloseFdOnce tt w1
     walWriterAlive tt' w2 = false ∧ (walWriterCloseFdOnce tt' w2).2 = false := by
-  unfold walWriterCloseFdOnce
-  by_cases hlive : (tt w1.tok.slot).alive && (tt w1.tok.slot).gen == w1.tok.gen
+  unfold walWriterCloseFdOnce; by_cases hlive : (tt w1.tok.slot).alive && (tt w1.tok.slot).gen == w1.tok.gen
   · simp only [hlive, ↓reduceIte, walWriterAlive, hsame, beq_self_eq_true, Bool.false_eq_true,
                Bool.and_false, Bool.false_and, and_self]
   · simp only [hlive, walWriterAlive, hsame]
@@ -5195,19 +4622,12 @@ theorem wal_writer_stale_token_rejected_on_reuse (tt : WalTokTable) (w1 w2 : Wal
   let tt2 := walTokReuseSlot (walWriterCloseFdOnce tt w1).1 w1.tok.slot
   have hslot : tt2 w1.tok.slot = { alive := true, gen := w1.tok.gen + 1 } := by
     simp [tt2, walTokReuseSlot, walWriterCloseFdOnce, hlive.1, hlive.2]
-  have hgenNe : (w1.tok.gen + 1 == w1.tok.gen) = false := by
-    rw [beq_eq_false_iff_ne]; omega
+  have hgenNe : (w1.tok.gen + 1 == w1.tok.gen) = false := by rw [beq_eq_false_iff_ne]; omega
   have halive : walWriterAlive tt2 w2 = false := by
-    unfold walWriterAlive
-    rw [hsame, hslot]
-    cases w2.fenced <;> simp [hgenNe]
+    unfold walWriterAlive; rw [hsame, hslot]; cases w2.fenced <;> simp [hgenNe]
   refine ⟨halive, ?_, ?_⟩
-  · change walWriterAppend tt2 w2 frameLen syncOv = none
-    simp [walWriterAppend, halive]
-  · change (walWriterCloseFdOnce tt2 w2).2 = false
-    unfold walWriterCloseFdOnce
-    rw [hsame, hslot]
-    simp [hgenNe]
+  . change walWriterAppend tt2 w2 frameLen syncOv = none; simp [walWriterAppend, halive]
+  . change (walWriterCloseFdOnce tt2 w2).2 = false; unfold walWriterCloseFdOnce; rw [hsame, hslot]; simp [hgenNe]
 
 /-- 25.3 `WalSyncAlways` durability invariant: every successful append leaves `bufLen = 0`
     and `syncedOff = fileOff` (zero un-synced buffered bytes). -/
@@ -5219,11 +4639,7 @@ theorem wal_sync_always_zero_buffered_and_synced (tt : WalTokTable) (w w' : WalW
   unfold walWriterAppend at h
   cases ha : walWriterAlive tt w with
   | false => rw [ha] at h; simp at h
-  | true =>
-    rw [ha] at h
-    simp [hmode] at h
-    subst h
-    exact ⟨rfl, rfl⟩
+  | true => rw [ha] at h; simp [hmode] at h; subst h; exact .intro rfl rfl
 
 /-- 25.4 `WalSyncBuffered` flush invariant: `walWriterFlush tt w true` drains all buffered
     bytes positionally (`fileOff' = fileOff + bufLen`), resets `bufLen = 0`, and syncs up to
@@ -5234,11 +4650,7 @@ theorem wal_sync_buffered_flush_drains_all (tt : WalTokTable) (w w' : WalWriterS
   unfold walWriterFlush at h
   cases ha : walWriterAlive tt w with
   | false => rw [ha] at h; simp at h
-  | true =>
-    rw [ha] at h
-    simp at h
-    subst h
-    exact ⟨rfl, rfl, rfl⟩
+  | true => rw [ha] at h; simp at h; subst h; exact .intro rfl (.intro rfl rfl)
 
 /-- 25.5 Positional WAL offset monotonicity & byte conservation (no `O_APPEND` duplication):
     every successful append preserves `w'.fileOff + w'.bufLen = w.fileOff + w.bufLen + frameLen`
@@ -5251,16 +4663,9 @@ theorem wal_writer_offset_monotone (tt : WalTokTable) (w w' : WalWriterSt)
   cases ha : walWriterAlive tt w with
   | false => simp [ha] at h
   | true =>
-    simp only [ha, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
-    split at h
-    · simp only [Option.some.injEq] at h
-      subst h
-      simp only [Nat.add_zero]
-      omega
-    · simp only [Option.some.injEq] at h
-      subst h
-      simp only
-      omega
+    simp only [ha, Bool.not_true, Bool.false_eq_true, reduceIte] at h; split at h
+    . simp only [Option.some.injEq] at h; subst h; simp only [Nat.add_zero]; omega
+    . simp only [Option.some.injEq] at h; subst h; simp only; omega
 
 /-- Balanced `OrdTree` modeling `build-ord-pk-range` in `lib/db/store.aln`. -/
 inductive BulkOrdTree where
@@ -5310,27 +4715,19 @@ def bulkOrdIsBst : BulkOrdTree → Prop
 private theorem list_split_at_mid (xs : List Int) (mid : Nat) (hmid : mid < xs.length) :
     xs.take mid ++ [xs[mid]] ++ xs.drop (mid + 1) = xs := by
   have h1 : xs.take mid ++ xs.drop mid = xs := List.take_append_drop mid xs
-  have h2 : xs.drop mid = xs[mid] :: xs.drop (mid + 1) := List.drop_eq_getElem_cons hmid
-  rw [h2] at h1
-  simp
+  have h2 : xs.drop mid = xs[mid] :: xs.drop (mid + 1) := List.drop_eq_getElem_cons hmid; rw [h2] at h1; simp
 
 /-- 25.6 `buildOrdPkRange` exact inorder preservation: the inorder traversal of the constructed
     `OrdTree` equals the input key list `pks` identically. -/
 theorem build_ord_pk_inorder_exact (pks : List Int) :
     bulkOrdInorder (buildOrdPkRange pks) = pks := by
-  unfold buildOrdPkRange
-  split
-  · rename_i hlen
-    exact (List.eq_nil_of_length_eq_zero hlen).symm
-  · rename_i n hlen
-    simp only [bulkOrdInorder]
-    have hlt1 : (pks.take ((n + 1) / 2)).length < pks.length := by
-      simp [List.length_take]; omega
-    have hlt2 : (pks.drop ((n + 1) / 2 + 1)).length < pks.length := by
-      simp [List.length_drop]; omega
+  unfold buildOrdPkRange; split
+  . rename_i hlen; exact (List.eq_nil_of_length_eq_zero hlen).symm
+  . rename_i n hlen; simp only [bulkOrdInorder]
+    have hlt1 : (pks.take ((n + 1) / 2)).length < pks.length := by simp [List.length_take]; omega
+    have hlt2 : (pks.drop ((n + 1) / 2 + 1)).length < pks.length := by simp [List.length_drop]; omega
     rw [build_ord_pk_inorder_exact (pks.take ((n + 1) / 2))]
-    rw [build_ord_pk_inorder_exact (pks.drop ((n + 1) / 2 + 1))]
-    exact list_split_at_mid pks ((n + 1) / 2) (by omega)
+    rw [build_ord_pk_inorder_exact (pks.drop ((n + 1) / 2 + 1))]; exact list_split_at_mid pks ((n + 1) / 2) (by omega)
 termination_by pks.length
 
 private theorem pairwise_split_mid {xs : List Int} {mid : Nat} (hmid : mid < xs.length)
@@ -5339,15 +4736,10 @@ private theorem pairwise_split_mid {xs : List Int} {mid : Nat} (hmid : mid < xs.
     List.Pairwise (· < ·) (xs.drop (mid + 1)) ∧
     (∀ x ∈ xs.take mid, x < xs[mid]) ∧
     (∀ y ∈ xs.drop (mid + 1), xs[mid] < y) := by
-  have hsplit := list_split_at_mid xs mid hmid
-  rw [← hsplit] at hp
-  rw [List.append_assoc, List.pairwise_append] at hp
-  rcases hp with ⟨hpl, hpr_cons, hcross⟩
-  simp only [List.cons_append, List.nil_append, List.pairwise_cons] at hpr_cons
-  rcases hpr_cons with ⟨hmid_lt_r, hpr⟩
-  refine ⟨hpl, hpr, ?_, hmid_lt_r⟩
-  intro x hx
-  exact hcross x hx xs[mid] (List.Mem.head _)
+  have hsplit := list_split_at_mid xs mid hmid; rw [<- hsplit] at hp; rw [List.append_assoc, List.pairwise_append] at hp
+  cases hp; rename_i hpl h1_; cases h1_; rename_i hpr_cons hcross
+  simp only [List.cons_append, List.nil_append, List.pairwise_cons] at hpr_cons; cases hpr_cons; rename_i hmid_lt_r hpr
+  refine .intro hpl (.intro hpr (.intro ?_ hmid_lt_r)); intro x hx; exact hcross x hx xs[mid] (List.Mem.head _)
 
 /-- 25.7 `buildOrdPkRange` BST ordering, exact size, and logarithmic height bound:
     for any strictly sorted input `pks`, `buildOrdPkRange pks` satisfies `bulkOrdIsBst`,
@@ -5356,65 +4748,43 @@ theorem build_ord_pk_bst_and_log_height (pks : List Int) (hp : List.Pairwise (·
     bulkOrdIsBst (buildOrdPkRange pks) ∧
     bulkOrdSize (buildOrdPkRange pks) = pks.length ∧
     (pks.length > 0 → 2 ^ (bulkOrdHeight (buildOrdPkRange pks) - 1) ≤ pks.length) := by
-  unfold buildOrdPkRange
-  split
-  · rename_i hlen
-    simp [hlen, bulkOrdIsBst, bulkOrdSize]
-  · rename_i n hlen
-    simp only [bulkOrdIsBst, bulkOrdSize, bulkOrdHeight]
+  unfold buildOrdPkRange; split
+  . rename_i hlen; simp [hlen, bulkOrdIsBst, bulkOrdSize]
+  . rename_i n hlen; simp only [bulkOrdIsBst, bulkOrdSize, bulkOrdHeight]
     have hmid : (n + 1) / 2 < pks.length := by omega
     have hsp := pairwise_split_mid hmid hp
-    have hlt1 : (pks.take ((n + 1) / 2)).length < pks.length := by
-      simp [List.length_take]; omega
-    have hlt2 : (pks.drop ((n + 1) / 2 + 1)).length < pks.length := by
-      simp [List.length_drop]; omega
+    have hlt1 : (pks.take ((n + 1) / 2)).length < pks.length := by simp [List.length_take]; omega
+    have hlt2 : (pks.drop ((n + 1) / 2 + 1)).length < pks.length := by simp [List.length_drop]; omega
     have ihL := build_ord_pk_bst_and_log_height (pks.take ((n + 1) / 2)) hsp.1
     have ihR := build_ord_pk_bst_and_log_height (pks.drop ((n + 1) / 2 + 1)) hsp.2.1
     refine ⟨⟨ihL.1, ihR.1, ?_, ?_⟩, hlen.symm, ?_⟩
-    · intro x hx
-      rw [build_ord_pk_inorder_exact] at hx
-      exact hsp.2.2.1 x hx
-    · intro y hy
-      rw [build_ord_pk_inorder_exact] at hy
-      exact hsp.2.2.2 y hy
-    · intro _
-      simp only [Nat.add_sub_cancel_left]
-      have hlenL : (pks.take ((n + 1) / 2)).length = (n + 1) / 2 := by
-        simp [List.length_take]; omega
-      have hlenR : (pks.drop ((n + 1) / 2 + 1)).length = n - (n + 1) / 2 := by
-        simp [List.length_drop]; omega
+    . intro x hx; rw [build_ord_pk_inorder_exact] at hx; exact hsp.2.2.1 x hx
+    . intro y hy; rw [build_ord_pk_inorder_exact] at hy; exact hsp.2.2.2 y hy
+    . intro _; simp only [Nat.add_sub_cancel_left]
+      have hlenL : (pks.take ((n + 1) / 2)).length = (n + 1) / 2 := by simp [List.length_take]; omega
+      have hlenR : (pks.drop ((n + 1) / 2 + 1)).length = n - (n + 1) / 2 := by simp [List.length_drop]; omega
       have hboundL : 2 ^ bulkOrdHeight (buildOrdPkRange (pks.take ((n + 1) / 2))) ≤ n + 1 := by
         cases hhl : bulkOrdHeight (buildOrdPkRange (pks.take ((n + 1) / 2))) with
         | zero => simp
         | succ k =>
           have hposL : (pks.take ((n + 1) / 2)).length > 0 := by
-            apply Classical.byContradiction
-            intro h0
-            have hz : (pks.take ((n + 1) / 2)).length = 0 := by omega
+            apply Classical.byContradiction; intro h0; have hz : (pks.take ((n + 1) / 2)).length = 0 := by omega
             have hnil : pks.take ((n + 1) / 2) = [] := List.eq_nil_of_length_eq_zero hz
             have hhe : bulkOrdHeight (buildOrdPkRange (pks.take ((n + 1) / 2))) = 0 := by
               rw [hnil]; unfold buildOrdPkRange; simp [bulkOrdHeight]
             omega
-          have h2 := ihL.2.2 hposL
-          rw [hhl, Nat.add_sub_cancel] at h2
-          rw [Nat.pow_succ]
-          omega
+          have h2 := ihL.2.2 hposL; rw [hhl, Nat.add_sub_cancel] at h2; rw [Nat.pow_succ]; omega
       have hboundR : 2 ^ bulkOrdHeight (buildOrdPkRange (pks.drop ((n + 1) / 2 + 1))) ≤ n + 1 := by
         cases hhr : bulkOrdHeight (buildOrdPkRange (pks.drop ((n + 1) / 2 + 1))) with
         | zero => simp
         | succ k =>
           have hposR : (pks.drop ((n + 1) / 2 + 1)).length > 0 := by
-            apply Classical.byContradiction
-            intro h0
-            have hz : (pks.drop ((n + 1) / 2 + 1)).length = 0 := by omega
+            apply Classical.byContradiction; intro h0; have hz : (pks.drop ((n + 1) / 2 + 1)).length = 0 := by omega
             have hnil : pks.drop ((n + 1) / 2 + 1) = [] := List.eq_nil_of_length_eq_zero hz
             have hhe : bulkOrdHeight (buildOrdPkRange (pks.drop ((n + 1) / 2 + 1))) = 0 := by
               rw [hnil]; unfold buildOrdPkRange; simp [bulkOrdHeight]
             omega
-          have h2 := ihR.2.2 hposR
-          rw [hhr, Nat.add_sub_cancel] at h2
-          rw [Nat.pow_succ]
-          omega
+          have h2 := ihR.2.2 hposR; rw [hhr, Nat.add_sub_cancel] at h2; rw [Nat.pow_succ]; omega
       rw [hlen]
       change 2 ^ max (bulkOrdHeight (buildOrdPkRange (pks.take ((n + 1) / 2))))
                      (bulkOrdHeight (buildOrdPkRange (pks.drop ((n + 1) / 2 + 1)))) ≤ n + 1
@@ -5449,31 +4819,25 @@ theorem bulk_put_rows_rejects_dup_and_preserves_meta (s : BulkSnap) (rows : List
       s'.txId = s.txId ∧ s'.lsn = s.lsn ∧ s'.tbl = rows.foldl tblPut s.tbl) := by
   induction rows generalizing s with
   | nil =>
-    refine ⟨(fun _ h => by cases h), (fun s' h => ?_)⟩
-    simp [bulkPutRows] at h
-    subst h
-    exact ⟨rfl, rfl, rfl⟩
+    refine .intro (fun _ h => by cases h) (fun s' h => ?_); simp [bulkPutRows] at h; subst h
+    exact .intro rfl (.intro rfl rfl)
   | cons r rest ih =>
     constructor
-    · intro x hx hsome
-      simp only [bulkPutRows]
+    . intro x hx hsome; simp only [bulkPutRows]
       cases hpk : s.tbl r.pk with
       | some _ => rfl
       | none =>
         rcases List.mem_cons.mp hx with rfl | hmem
         · rw [hpk] at hsome; simp at hsome
-        · apply (ih { s with tbl := tblPut s.tbl r }).1 x hmem
-          by_cases heq : x.pk = r.pk
+        . apply (ih { s with tbl := tblPut s.tbl r }).1 x hmem; by_cases heq : x.pk = r.pk
           · rw [heq, hpk] at hsome; simp at hsome
           · simp [tblPut, heq]; exact hsome
-    · intro s' h
-      simp only [bulkPutRows] at h
+    . intro s' h; simp only [bulkPutRows] at h
       cases hpk : s.tbl r.pk with
       | some _ => rw [hpk] at h; cases h
       | none =>
-        rw [hpk] at h
-        have hrec := (ih { s with tbl := tblPut s.tbl r }).2 s' h
-        exact ⟨hrec.1, hrec.2.1, hrec.2.2⟩
+        rw [hpk] at h; have hrec := (ih { s with tbl := tblPut s.tbl r }).2 s' h
+        exact .intro hrec.1 (.intro hrec.2.1 hrec.2.2)
 
 /-! ## 26. Multi-Process Distributed ALNR 2PC Recovery & Quorum Safety (`acr_dist_alnr*.aln`) -/
 
@@ -5554,22 +4918,17 @@ private theorem countTrue_sum_le (n : Nat) (q1 q2 : Nat → Bool)
   induction n with
   | zero => simp [countTrue]
   | succ k ih =>
-    have ih' := ih (fun i hi => hdisj i (Nat.lt_succ_of_lt hi))
-    have hk := hdisj k (Nat.lt_succ_self k)
-    simp only [countTrue]
-    cases h1 : q1 k <;> cases h2 : q2 k <;> simp [h1, h2] at hk ⊢ <;> omega
+    have ih' := ih (fun i hi => hdisj i (Nat.lt_succ_of_lt hi)); have hk := hdisj k (Nat.lt_succ_self k)
+    simp only [countTrue]; cases h1 : q1 k <;> cases h2 : q2 k <;> simp [h1, h2] at hk |- <;> omega
 
 /-- 26.4 Strict-majority quorum intersection: any two strict-majority quorums `q1`, `q2`
     in an `rf`-node replica group share at least one common replica `i < rf`. -/
 theorem dan_quorum_strict_majority_intersection (rf : Nat) (q1 q2 : Nat → Bool)
     (hq1 : 2 * countTrue rf q1 > rf) (hq2 : 2 * countTrue rf q2 > rf) :
     ∃ i < rf, q1 i = true ∧ q2 i = true := by
-  apply Classical.byContradiction
-  intro hnone
+  apply Classical.byContradiction; intro hnone
   have hdisj : ∀ i < rf, !(q1 i && q2 i) := by
-    intro i hi
-    cases h1 : q1 i <;> cases h2 : q2 i <;> simp
-    exact hnone ⟨i, hi, h1, h2⟩
+    intro i hi; cases h1 : q1 i <;> cases h2 : q2 i <;> simp; exact hnone (.intro i (.intro hi (.intro h1 h2)))
   have hle := countTrue_sum_le rf q1 q2 hdisj
   omega
 
@@ -5602,40 +4961,31 @@ private theorem danSumBalances_append (a b : List (Nat × Int)) :
     danSumBalances (a ++ b) = danSumBalances a + danSumBalances b := by
   induction a with
   | nil => simp [danSumBalances]
-  | cons p rest ih =>
-    rcases p with ⟨k, v⟩
-    simp [danSumBalances, ih, Int.add_assoc]
+  | cons p rest ih => cases p; rename_i k v; simp [danSumBalances, ih, Int.add_assoc]
 
 private theorem filter_len_partition {α : Type} (xs : List α) (p : α → Bool) :
     (xs.filter p).length + (xs.filter (fun x => !p x)).length = xs.length := by
-  induction xs with
-  | nil => simp
-  | cons x rest ih =>
-    cases hx : p x <;> simp [List.filter, hx] <;> omega
+  induction xs with | nil => simp | cons x rest ih => cases hx : p x <;> simp [List.filter, hx] <;> omega
 
 private theorem filter_sum_partition (xs : List (Nat × Int)) (p : Nat × Int → Bool) :
     danSumBalances (xs.filter p) + danSumBalances (xs.filter (fun x => !p x)) = danSumBalances xs := by
   induction xs with
   | nil => simp [danSumBalances]
-  | cons x rest ih =>
-    rcases x with ⟨k, v⟩
-    cases hx : p (k, v) <;> simp [List.filter, hx, danSumBalances] <;> omega
+  | cons x rest ih => cases x; rename_i k v; cases hx : p (k, v) <;> simp [List.filter, hx, danSumBalances] <;> omega
 
 /-- 26.6 Online split/merge row-count conservation across source and destination shards. -/
 theorem dan_move_conserves_row_count (src dst : List (Nat × Int)) (lo hi : Nat) :
     let (src', dst') := danMoveInterval src dst lo hi
     src'.length + dst'.length = src.length + dst.length := by
   simp only [danMoveInterval, List.length_append]
-  have hpart := filter_len_partition src (fun p => lo ≤ p.1 && p.1 ≤ hi)
-  omega
+  have hpart := filter_len_partition src (fun p => lo <= p.1 && p.1 <= hi); omega
 
 /-- 26.7 Online split/merge balance-sum conservation across source and destination shards. -/
 theorem dan_move_conserves_balance_sum (src dst : List (Nat × Int)) (lo hi : Nat) :
     let (src', dst') := danMoveInterval src dst lo hi
     danSumBalances src' + danSumBalances dst' = danSumBalances src + danSumBalances dst := by
   simp only [danMoveInterval, danSumBalances_append]
-  have hpart := filter_sum_partition src (fun p => lo ≤ p.1 && p.1 ≤ hi)
-  omega
+  have hpart := filter_sum_partition src (fun p => lo <= p.1 && p.1 <= hi); omega
 
 /-- Mirrors `dist-alnr-hybrid` -> `aq/aql-rrf ... k` in `lib/db/acr_dist_alnr.aln`:
     `none` models a shard failure (fails closed), `some []` models zero hits on one modality.
@@ -5658,10 +5008,7 @@ theorem dan_hybrid_empty_fts_preserves_vec_hits (vs : List Nat) (k : Nat)
     0 < (vs.take k).length ∧
     danHybridMerge (some vs) none k = none ∧
     danHybridMerge none (some vs) k = none := by
-  have hlen : 0 < vs.length := by
-    cases vs with
-    | nil => exact absurd rfl hvs
-    | cons _ _ => simp
+  have hlen : 0 < vs.length := by cases vs with | nil => exact absurd rfl hvs | cons _ _ => simp
   refine ⟨?_, ?_, ?_, rfl, rfl⟩
   · simp [danHybridMerge]
   · rw [List.length_take]; omega
@@ -5732,52 +5079,37 @@ theorem opt_bounds_sound_for_pred (row : Nat → Int) (p : OptPred) (acc : List 
     ∀ b ∈ optExtractBounds p acc, optSatBound row b = true := by
   induction p generalizing acc with
   | andP a b iha ihb =>
-    simp only [evalOptPred, Bool.and_eq_true] at hp
-    simp only [optExtractBounds]
+    simp only [evalOptPred, Bool.and_eq_true] at hp; simp only [optExtractBounds]
     exact iha (optExtractBounds b acc) hp.1 (ihb acc hp.2 hacc)
-  | trueP | orP _ _ | notP _ =>
-    simp only [optExtractBounds, optSingleBound]
-    exact hacc
+  | trueP | orP _ _ | notP _ => simp only [optExtractBounds, optSingleBound]; exact hacc
   | eqP c v =>
-    simp only [evalOptPred, beq_iff_eq] at hp
-    intro b hb
-    simp only [optExtractBounds, optSingleBound, List.mem_cons] at hb
-    rcases hb with rfl | hmem
+    simp only [evalOptPred, beq_iff_eq] at hp; intro b hb
+    simp only [optExtractBounds, optSingleBound, List.mem_cons] at hb; rcases hb with rfl | hmem
     · simp [optSatBound, hp]
     · exact hacc b hmem
   | betweenP c lo hi =>
-    simp only [evalOptPred, Bool.and_eq_true, decide_eq_true_eq] at hp
-    intro b hb
-    simp only [optExtractBounds, optSingleBound, List.mem_cons] at hb
-    rcases hb with rfl | hmem
+    simp only [evalOptPred, Bool.and_eq_true, decide_eq_true_eq] at hp; intro b hb
+    simp only [optExtractBounds, optSingleBound, List.mem_cons] at hb; rcases hb with rfl | hmem
     · simp [optSatBound, hp.1, hp.2]
     · exact hacc b hmem
   | gtP c v =>
-    simp only [evalOptPred, decide_eq_true_eq] at hp
-    intro b hb
-    simp only [optExtractBounds, optSingleBound, List.mem_cons] at hb
-    rcases hb with rfl | hmem
+    simp only [evalOptPred, decide_eq_true_eq] at hp; intro b hb
+    simp only [optExtractBounds, optSingleBound, List.mem_cons] at hb; rcases hb with rfl | hmem
     · simp [optSatBound]; omega
     · exact hacc b hmem
   | geP c v =>
-    simp only [evalOptPred, decide_eq_true_eq] at hp
-    intro b hb
-    simp only [optExtractBounds, optSingleBound, List.mem_cons] at hb
-    rcases hb with rfl | hmem
+    simp only [evalOptPred, decide_eq_true_eq] at hp; intro b hb
+    simp only [optExtractBounds, optSingleBound, List.mem_cons] at hb; rcases hb with rfl | hmem
     · simp [optSatBound, hp]
     · exact hacc b hmem
   | ltP c v =>
-    simp only [evalOptPred, decide_eq_true_eq] at hp
-    intro b hb
-    simp only [optExtractBounds, optSingleBound, List.mem_cons] at hb
-    rcases hb with rfl | hmem
+    simp only [evalOptPred, decide_eq_true_eq] at hp; intro b hb
+    simp only [optExtractBounds, optSingleBound, List.mem_cons] at hb; rcases hb with rfl | hmem
     · simp [optSatBound]; omega
     · exact hacc b hmem
   | leP c v =>
-    simp only [evalOptPred, decide_eq_true_eq] at hp
-    intro b hb
-    simp only [optExtractBounds, optSingleBound, List.mem_cons] at hb
-    rcases hb with rfl | hmem
+    simp only [evalOptPred, decide_eq_true_eq] at hp; intro b hb
+    simp only [optExtractBounds, optSingleBound, List.mem_cons] at hb; rcases hb with rfl | hmem
     · simp [optSatBound, hp]
     · exact hacc b hmem
 
@@ -5791,11 +5123,8 @@ theorem opt_access_residual_filter_exact {α : Type} (rows : List α) (idxCond p
   | nil => rfl
   | cons r rest ih =>
     cases hp : pred r with
-    | true =>
-      have hi := hsound r hp
-      simp [List.filter, hi, hp, ih]
-    | false =>
-      cases hi : idxCond r <;> simp [List.filter, hi, hp, ih]
+    | true => have hi := hsound r hp; simp [List.filter, hi, hp, ih]
+    | false => cases hi : idxCond r <;> simp [List.filter, hi, hp, ih]
 
 /-- Mirrors `pk-aligned` in `lib/db/aql_opt.aln`. -/
 def optPkAligned (rows : List (Int × (Nat → Int))) (pkCol : Nat) : Bool :=
@@ -5814,15 +5143,10 @@ theorem opt_pk_aligned_seek_exact (rows : List (Int × (Nat → Int))) (pkCol : 
   induction rows with
   | nil => rfl
   | cons r rest ih =>
-    simp only [optPkAligned, List.all_cons, Bool.and_eq_true, beq_iff_eq] at halign
-    have ih' := ih halign.2
+    simp only [optPkAligned, List.all_cons, Bool.and_eq_true, beq_iff_eq] at halign; have ih' := ih halign.2
     cases hp : evalOptPred r.2 p with
-    | true =>
-      have hb := himp r.2 hp
-      rw [halign.1] at hb
-      simp [List.filter, hp, hb.1, hb.2, ih']
-    | false =>
-      cases hrg : (decide (lo ≤ r.1) && decide (r.1 ≤ hi)) <;> simp [List.filter, hp, hrg, ih']
+    | true => have hb := himp r.2 hp; rw [halign.1] at hb; simp [List.filter, hp, hb.1, hb.2, ih']
+    | false => cases hrg : (decide (lo <= r.1) && decide (r.1 <= hi)) <;> simp [List.filter, hp, hrg, ih']
 
 /-- Nested-loop inner equi-join emitting `(l, r)` pairs where `lk l = rk r`. -/
 def optNlJoin {α β : Type} (ls : List α) (rs : List β) (lk : α → Int) (rk : β → Int) :
@@ -5840,17 +5164,14 @@ def optSwapJoin {α β : Type} (ls : List α) (rs : List β) (lk : α → Int) (
 theorem opt_hash_join_swap_preserves_rows {α β : Type} (ls : List α) (rs : List β)
     (lk : α → Int) (rk : β → Int) (l : α) (r : β) :
     (l, r) ∈ optSwapJoin ls rs lk rk ↔ (l, r) ∈ optNlJoin ls rs lk rk := by
-  simp only [optSwapJoin, optNlJoin, List.mem_map, List.mem_flatMap, List.mem_filter, beq_iff_eq]
-  constructor
+  simp only [optSwapJoin, optNlJoin, List.mem_map, List.mem_flatMap, List.mem_filter, beq_iff_eq]; constructor
   · rintro ⟨⟨r', l'⟩, ⟨r0, hr0, l0, ⟨hl0, hkey⟩, hpair⟩, hswap⟩
-    simp only [Prod.mk.injEq] at hpair hswap
-    rcases hpair with ⟨rfl, rfl⟩
-    rcases hswap with ⟨rfl, rfl⟩
-    exact ⟨l0, hl0, r0, ⟨hr0, hkey.symm⟩, rfl⟩
+    simp only [Prod.mk.injEq] at hpair hswap; cases hpair; rename_i h1_ h2_; subst h1_; subst h2_
+    cases hswap; rename_i h1_ h2_; subst h1_; subst h2_
+    exact .intro l0 (.intro hl0 (.intro r0 (.intro (.intro hr0 hkey.symm) rfl)))
   · rintro ⟨l0, hl0, r0, ⟨hr0, hkey⟩, hpair⟩
-    simp only [Prod.mk.injEq] at hpair
-    rcases hpair with ⟨rfl, rfl⟩
-    exact ⟨(r0, l0), ⟨r0, hr0, l0, ⟨hl0, hkey.symm⟩, rfl⟩, rfl⟩
+    simp only [Prod.mk.injEq] at hpair; cases hpair; rename_i h1_ h2_; subst h1_; subst h2_
+    exact .intro (r0, l0) (.intro (.intro r0 (.intro hr0 (.intro l0 (.intro (.intro hl0 hkey.symm) rfl)))) rfl)
 
 /-- 27.5 `source-order` / `project-order` layout restoration: concatenating shifted column
     tuples in physical join order and indexing via `layout` recovers the exact logical column. -/
@@ -5862,11 +5183,7 @@ theorem opt_source_order_restores_projection {α : Type} (a b : List α) (i : Na
 
 private theorem length_dropWhile_le {α : Type} (p : α → Bool) (xs : List α) :
     (xs.dropWhile p).length ≤ xs.length := by
-  induction xs with
-  | nil => simp
-  | cons a rest ih =>
-    simp only [List.dropWhile_cons]
-    cases p a <;> simp <;> omega
+  induction xs with | nil => simp | cons a rest ih => simp only [List.dropWhile_cons]; cases p a <;> simp <;> omega
 
 private theorem mem_takeWhile_imp {α : Type} {p : α → Bool} {xs : List α} {x : α}
     (h : x ∈ xs.takeWhile p) : p x = true := by
@@ -5877,8 +5194,7 @@ private theorem mem_takeWhile_imp {α : Type} {p : α → Bool} {xs : List α} {
     cases ha : p a with
     | false => simp [ha] at h
     | true =>
-      simp only [ha, ↓reduceIte, List.mem_cons] at h
-      rcases h with rfl | hmem
+      simp only [ha, reduceIte, List.mem_cons] at h; rcases h with rfl | hmem
       · exact ha
       · exact ih hmem
 
@@ -5911,8 +5227,7 @@ private theorem list_flatMap_congr {α β : Type} (xs : List α) (f g : α → L
   induction xs with
   | nil => rfl
   | cons a rest ih =>
-    simp only [List.flatMap_cons]
-    rw [h a (List.Mem.head _), ih (fun x hx => h x (List.mem_cons_of_mem a hx))]
+    simp only [List.flatMap_cons]; rw [h a (List.Mem.head _), ih (fun x hx => h x (List.mem_cons_of_mem a hx))]
 
 private theorem sorted_dropWhile_gt {α : Type} (xs : List α) (k : α → Int) (v : Int)
     (hsort : List.Pairwise (fun a b => k a ≤ k b) xs)
@@ -5923,18 +5238,12 @@ private theorem sorted_dropWhile_gt {α : Type} (xs : List α) (k : α → Int) 
   | cons a rest ih =>
     simp only [List.dropWhile_cons]
     cases heq : (k a == v) with
-    | true =>
-      apply ih (List.pairwise_cons.mp hsort).2
-      intro x hx; exact hge x (List.mem_cons_of_mem a hx)
+    | true => apply ih (List.pairwise_cons.mp hsort).2; intro x hx; exact hge x (List.mem_cons_of_mem a hx)
     | false =>
-      intro x hx
-      have hv := hge x hx
-      rcases List.mem_cons.mp hx with rfl | hmem
+      intro x hx; have hv := hge x hx; rcases List.mem_cons.mp hx with rfl | hmem
       · rw [beq_eq_false_iff_ne] at heq; omega
-      · have hale := (List.pairwise_cons.mp hsort).1 x hmem
-        have ha_ge := hge a (List.Mem.head _)
-        rw [beq_eq_false_iff_ne] at heq
-        omega
+      . have hale := (List.pairwise_cons.mp hsort).1 x hmem; have ha_ge := hge a (List.Mem.head _)
+        rw [beq_eq_false_iff_ne] at heq; omega
 
 private theorem takeWhile_eq_filter_sorted {α : Type} (xs : List α) (k : α → Int) (v : Int)
     (hsort : List.Pairwise (fun a b => k a ≤ k b) xs)
@@ -5949,22 +5258,14 @@ private theorem takeWhile_eq_filter_sorted {α : Type} (xs : List α) (k : α �
       simp only [↓reduceIte, List.cons.injEq, true_and]
       exact ih (List.pairwise_cons.mp hsort).2 (fun x hx => hge x (List.mem_cons_of_mem a hx))
     | false =>
-      simp only [Bool.false_eq_true, ↓reduceIte]
-      symm
-      rw [List.filter_eq_nil_iff]
-      intro x hx
-      have hale := (List.pairwise_cons.mp hsort).1 x hx
-      have ha_ge := hge a (List.Mem.head _)
-      rw [beq_eq_false_iff_ne] at heq
-      intro hkv
-      rw [beq_iff_eq] at hkv
-      omega
+      simp only [Bool.false_eq_true, reduceIte]; symm; rw [List.filter_eq_nil_iff]; intro x hx
+      have hale := (List.pairwise_cons.mp hsort).1 x hx; have ha_ge := hge a (List.Mem.head _)
+      rw [beq_eq_false_iff_ne] at heq; intro hkv; rw [beq_iff_eq] at hkv; omega
 
 private theorem filter_empty_of_lt {α : Type} (xs : List α) (k : α → Int) (v : Int)
     (hgt : ∀ x ∈ xs, v < k x) :
     xs.filter (fun x => v == k x) = [] := by
-  rw [List.filter_eq_nil_iff]
-  intro x hx
+  rw [List.filter_eq_nil_iff]; intro x hx
   have := hgt x hx
   simp [beq_iff_eq]; omega
 
@@ -5976,49 +5277,34 @@ theorem opt_sort_merge_join_eq_nl_join {α β : Type} (ls : List α) (rs : List 
     optMergeSorted ls rs lk rk = optNlJoin ls rs lk rk := by
   match ls, rs with
   | [], _ => simp [optMergeSorted, optNlJoin]
-  | l :: ls', [] =>
-    simp [optMergeSorted, optNlJoin]
+  | l :: ls', [] => simp [optMergeSorted, optNlJoin]
   | l :: ls', r :: rs' =>
-    unfold optMergeSorted
-    have hls' := List.pairwise_cons.mp hls
-    have hrs' := List.pairwise_cons.mp hrs
+    unfold optMergeSorted; have hls' := List.pairwise_cons.mp hls; have hrs' := List.pairwise_cons.mp hrs
     by_cases hlt : lk l < rk r
-    · simp only [hlt, ↓reduceIte]
-      rw [opt_sort_merge_join_eq_nl_join ls' (r :: rs') lk rk hls'.2 hrs]
+    . simp only [hlt, reduceIte]; rw [opt_sort_merge_join_eq_nl_join ls' (r :: rs') lk rk hls'.2 hrs]
       simp only [optNlJoin, List.flatMap_cons]
       have hempty : ((r :: rs').filter (fun y => lk l == rk y)) = [] := by
-        apply filter_empty_of_lt
-        intro y hy
-        rcases List.mem_cons.mp hy with rfl | hmem
+        apply filter_empty_of_lt; intro y hy; rcases List.mem_cons.mp hy with rfl | hmem
         · exact hlt
         · have := hrs'.1 y hmem; omega
       simp [hempty]
-    · simp only [hlt, ↓reduceIte]
-      by_cases hgt : rk r < lk l
-      · simp only [hgt, ↓reduceIte]
-        rw [opt_sort_merge_join_eq_nl_join (l :: ls') rs' lk rk hls hrs'.2]
-        simp only [optNlJoin]
-        apply list_flatMap_congr
-        intro x hx
+    . simp only [hlt, reduceIte]; by_cases hgt : rk r < lk l
+      . simp only [hgt, reduceIte]; rw [opt_sort_merge_join_eq_nl_join (l :: ls') rs' lk rk hls hrs'.2]
+        simp only [optNlJoin]; apply list_flatMap_congr; intro x hx
         have hge : lk l ≤ lk x := by
           rcases List.mem_cons.mp hx with rfl | hmem
           · exact Int.le_refl _
           · exact hls'.1 x hmem
         have hne : (lk x == rk r) = false := by rw [beq_eq_false_iff_ne]; omega
         simp [hne]
-      · simp only [hgt, ↓reduceIte]
-        have heq : lk l = rk r := by omega
-        let lSame := l :: ls'.takeWhile (fun x => lk x == lk l)
-        let lRest := ls'.dropWhile (fun x => lk x == lk l)
-        let rSame := r :: rs'.takeWhile (fun y => rk y == rk r)
-        let rRest := rs'.dropWhile (fun y => rk y == rk r)
+      . simp only [hgt, reduceIte]; have heq : lk l = rk r := by omega
+        let lSame := l :: ls'.takeWhile (fun x => lk x == lk l); let lRest := ls'.dropWhile (fun x => lk x == lk l)
+        let rSame := r :: rs'.takeWhile (fun y => rk y == rk r); let rRest := rs'.dropWhile (fun y => rk y == rk r)
         have hlRest_sort : List.Pairwise (fun a b => lk a ≤ lk b) lRest := by
-          have hsp := List.takeWhile_append_dropWhile (p := fun x => lk x == lk l) (l := ls')
-          rw [← hsp] at hls'
+          have hsp := List.takeWhile_append_dropWhile (p := fun x => lk x == lk l) (l := ls'); rw [<- hsp] at hls'
           exact (List.pairwise_append.mp hls'.2).2.1
         have hrRest_sort : List.Pairwise (fun a b => rk a ≤ rk b) rRest := by
-          have hsp := List.takeWhile_append_dropWhile (p := fun y => rk y == rk r) (l := rs')
-          rw [← hsp] at hrs'
+          have hsp := List.takeWhile_append_dropWhile (p := fun y => rk y == rk r) (l := rs'); rw [<- hsp] at hrs'
           exact (List.pairwise_append.mp hrs'.2).2.1
         change lSame.flatMap (fun x => rSame.map (fun y => (x, y))) ++
                optMergeSorted lRest rRest lk rk = optNlJoin (l :: ls') (r :: rs') lk rk
@@ -6030,44 +5316,33 @@ theorem opt_sort_merge_join_eq_nl_join {α β : Type} (ls : List α) (rs : List 
         have hrhs : optNlJoin (l :: ls') (r :: rs') lk rk =
             optNlJoin (lSame ++ lRest) (r :: rs') lk rk := by
           rw [← hlSplit]
-        rw [hrhs]
-        simp only [optNlJoin, List.flatMap_append]
-        congr 1
-        · apply list_flatMap_congr
-          intro x hx
+        rw [hrhs]; simp only [optNlJoin, List.flatMap_append]; congr 1
+        . apply list_flatMap_congr; intro x hx
           have hkx : lk x = rk r := by
             rcases List.mem_cons.mp hx with rfl | hmem
             · exact heq
-            · have htw := mem_takeWhile_imp hmem
-              simp [beq_iff_eq] at htw; omega
+            . have htw := mem_takeWhile_imp hmem; simp [beq_iff_eq] at htw; omega
           have hrFilt : (r :: rs').filter (fun y => lk x == rk y) = rSame := by
-            simp only [List.filter_cons, hkx, beq_self_eq_true, ↓reduceIte, rSame, List.cons.injEq, true_and]
-            have htw := takeWhile_eq_filter_sorted rs' rk (rk r) hrs'.2 hrs'.1
-            rw [htw]
-            congr 1; funext y
+            simp only [List.filter_cons, hkx, beq_self_eq_true, reduceIte, rSame, List.cons.injEq, true_and]
+            have htw := takeWhile_eq_filter_sorted rs' rk (rk r) hrs'.2 hrs'.1; rw [htw]; congr 1; funext y
             by_cases hy : rk y = rk r
             · simp [hy]
             · have h1 : (rk r == rk y) = false := by rw [beq_eq_false_iff_ne]; exact Ne.symm hy
               have h2 : (rk y == rk r) = false := by rw [beq_eq_false_iff_ne]; exact hy
               rw [h1, h2]
           rw [hrFilt]
-        · apply list_flatMap_congr
-          intro x hx
+        . apply list_flatMap_congr; intro x hx
           have hkx : rk r < lk x := by
             have := sorted_dropWhile_gt ls' lk (lk l) hls'.2 hls'.1 x hx
             omega
           rw [hrSplit, List.filter_append]
           have hzero : rSame.filter (fun y => lk x == rk y) = [] := by
-            rw [List.filter_eq_nil_iff]
-            intro y hy
+            rw [List.filter_eq_nil_iff]; intro y hy
             have hky : rk y = rk r := by
               rcases List.mem_cons.mp hy with rfl | hmem
               · rfl
-              · have htw := mem_takeWhile_imp hmem
-                exact beq_iff_eq.mp htw
-            intro heq'
-            rw [beq_iff_eq] at heq'
-            omega
+              . have htw := mem_takeWhile_imp hmem; exact beq_iff_eq.mp htw
+            intro heq'; rw [beq_iff_eq] at heq'; omega
           rw [hzero, List.nil_append]
 termination_by ls.length + rs.length
 decreasing_by
@@ -6116,8 +5391,7 @@ private theorem optHistogram_foldl_aux (depth : Nat) (hd : depth > 0) (acc : Nat
   | [] => simp
   | x :: rest =>
     simp only [List.foldl_cons]
-    have hlt : ((x :: rest).drop depth).length < (x :: rest).length := by
-      simp [List.length_drop]; omega
+    have hlt : ((x :: rest).drop depth).length < (x :: rest).length := by simp [List.length_drop]; omega
     rw [optHistogram_foldl_aux depth hd (acc + ((x :: rest).take depth).length) ((x :: rest).drop depth)]
     have hsum : ((x :: rest).take depth).length + ((x :: rest).drop depth).length = (x :: rest).length := by
       rw [← List.length_append, List.take_append_drop]
@@ -6188,33 +5462,23 @@ theorem branch_fork_commit_isolates_parent (parent child : DbBranch) (newName : 
     ∀ q ≤ parent.headLsn,
       (∀ r ∈ parent.history, r.lsn ≤ parent.headLsn) →
       dbBranchAsOf child'.history q = dbBranchAsOf parent.history q := by
-  subst hfork
-  unfold dbBranchCommit at hcomm
+  subst hfork; unfold dbBranchCommit at hcomm
   cases hbad : (decide (lsn' ≤ (dbBranchFork parent newName).headLsn) ||
                 decide (ts' < (dbBranchFork parent newName).headTs)) with
   | true => simp [hbad] at hcomm
   | false =>
-    simp only [hbad, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hcomm
-    subst hcomm
+    simp only [hbad, Bool.false_eq_true, reduceIte, Option.some.injEq] at hcomm; subst hcomm
     have hlt : parent.headLsn < lsn' := by
-      simp only [dbBranchFork, Bool.or_eq_false_iff] at hbad
-      exact Nat.lt_of_not_le (of_decide_eq_false hbad.1)
-    refine ⟨rfl, ?_⟩
-    intro q hq hle
-    simp only [dbBranchFork]
-    have hgt : q < lsn' := by omega
+      simp only [dbBranchFork, Bool.or_eq_false_iff] at hbad; exact Nat.lt_of_not_le (of_decide_eq_false hbad.1)
+    refine .intro rfl ?_; intro q hq hle; simp only [dbBranchFork]; have hgt : q < lsn' := by omega
     have hstep : ∀ (h : List BranchRev),
         (∀ r ∈ h, r.lsn ≤ parent.headLsn) →
         dbBranchAsOf (h ++ [{ lsn := lsn', ts := ts', snap := snap' }]) q = dbBranchAsOf h q := by
       intro h
       induction h with
-      | nil =>
-        intro _
-        simp [dbBranchAsOf, Nat.not_le.mpr hgt]
+      | nil => intro _; simp [dbBranchAsOf, Nat.not_le.mpr hgt]
       | cons r rest ih =>
-        intro hall
-        simp only [List.cons_append, dbBranchAsOf]
-        split
+        intro hall; simp only [List.cons_append, dbBranchAsOf]; split
         · rw [ih (fun x hx => hall x (List.mem_cons_of_mem r hx))]
         · rfl
     exact hstep parent.history hle
@@ -6230,21 +5494,14 @@ theorem branch_commit_strictly_monotone_lsn (b b' : DbBranch) (snap' : Table) (l
   cases hbad : (decide (lsn' ≤ b.headLsn) || decide (ts' < b.headTs)) with
   | true => simp [hbad] at hcomm
   | false =>
-    simp only [hbad, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hcomm
-    subst hcomm
+    simp only [hbad, Bool.false_eq_true, reduceIte, Option.some.injEq] at hcomm; subst hcomm
     have hlt : b.headLsn < lsn' := by
-      simp only [Bool.or_eq_false_iff] at hbad
-      exact Nat.lt_of_not_le (of_decide_eq_false hbad.1)
-    refine ⟨hlt, ?_⟩
-    unfold branchHistorySorted
-    rw [List.pairwise_append]
-    refine ⟨hsort, List.pairwise_singleton _ _, ?_⟩
-    intro a ha c hc
-    simp only [List.mem_singleton] at hc
+      simp only [Bool.or_eq_false_iff] at hbad; exact Nat.lt_of_not_le (of_decide_eq_false hbad.1)
+    refine .intro hlt ?_; unfold branchHistorySorted; rw [List.pairwise_append]
+    refine .intro hsort (.intro (List.pairwise_singleton _ _) ?_); intro a ha c hc; simp only [List.mem_singleton] at hc
     subst hc
     have := hmax a ha
-    dsimp only
-    omega
+    dsimp only; omega
 
 /-- 28.3 `branch-as-of` exactness: on any strictly LSN-sorted history `h`, querying at `q`
     returns the exact revision with maximal LSN `≤ q` (or `none` iff every revision has `lsn > q`). -/
@@ -6253,44 +5510,28 @@ theorem branch_as_of_exact (h : List BranchRev) (q : Nat) (hsort : branchHistory
       r ∈ h ∧ r.lsn ≤ q ∧ ∀ r' ∈ h, r'.lsn ≤ q → r'.lsn ≤ r.lsn) ∧
     (dbBranchAsOf h q = none → ∀ r' ∈ h, q < r'.lsn) := by
   induction h with
-  | nil =>
-    refine ⟨(fun _ h => by cases h), (fun _ _ hm => by cases hm)⟩
+  | nil => refine .intro (fun _ h => by cases h) (fun _ _ hm => by cases hm)
   | cons a rest ih =>
-    have hs := List.pairwise_cons.mp hsort
-    have ih' := ih hs.2
-    constructor
-    · intro r hr
-      simp only [dbBranchAsOf] at hr
-      split at hr
+    have hs := List.pairwise_cons.mp hsort; have ih' := ih hs.2; constructor
+    . intro r hr; simp only [dbBranchAsOf] at hr; split at hr
       · rename_i hale
         cases hrest : dbBranchAsOf rest q with
         | some r2 =>
-          rw [hrest] at hr
-          simp only [Option.some.injEq] at hr
-          subst hr
-          have h2 := ih'.1 r2 hrest
-          refine ⟨List.mem_cons_of_mem a h2.1, h2.2.1, ?_⟩
-          intro r' hr' hle'
+          rw [hrest] at hr; simp only [Option.some.injEq] at hr; subst hr; have h2 := ih'.1 r2 hrest
+          refine .intro (List.mem_cons_of_mem a h2.1) (.intro h2.2.1 ?_); intro r' hr' hle'
           rcases List.mem_cons.mp hr' with rfl | hmem
           · have := hs.1 r2 h2.1; omega
           · exact h2.2.2 r' hmem hle'
         | none =>
-          rw [hrest] at hr
-          simp only [Option.some.injEq] at hr
-          subst hr
-          refine ⟨List.Mem.head _, hale, ?_⟩
-          intro r' hr' hle'
+          rw [hrest] at hr; simp only [Option.some.injEq] at hr; subst hr
+          refine .intro (List.Mem.head _) (.intro hale ?_); intro r' hr' hle'
           rcases List.mem_cons.mp hr' with rfl | hmem
           · exact Nat.le_refl _
-          · have hgt := ih'.2 hrest r' hmem
-            omega
+          . have hgt := ih'.2 hrest r' hmem; omega
       · cases hr
-    · intro hnone r' hr'
-      simp only [dbBranchAsOf] at hnone
-      split at hnone
+    . intro hnone r' hr'; simp only [dbBranchAsOf] at hnone; split at hnone
       · cases hrest : dbBranchAsOf rest q <;> rw [hrest] at hnone <;> cases hnone
-      · rename_i hgt
-        rcases List.mem_cons.mp hr' with rfl | hmem
+      . rename_i hgt; rcases List.mem_cons.mp hr' with rfl | hmem
         · omega
         · have := hs.1 r' hmem; omega
 
@@ -6321,12 +5562,10 @@ theorem branch_merge_disjoint_commutes (base ours theirs : Option Row)
     dbBranchMergeKey base ours theirs = dbBranchMergeKey base theirs ours ∧
     (dbBranchMergeKey base ours theirs).isSome = true := by
   rcases hdisj with h1 | h2
-  · subst h1
-    by_cases hbt : base = theirs
+  . subst h1; by_cases hbt : base = theirs
     · subst hbt; simp [dbBranchMergeKey]
     · simp [dbBranchMergeKey, hbt]
-  · subst h2
-    by_cases hbo : base = ours
+  . subst h2; by_cases hbo : base = ours
     · subst hbo; simp [dbBranchMergeKey]
     · simp [dbBranchMergeKey, hbo]
 
@@ -6335,8 +5574,7 @@ theorem branch_merge_disjoint_commutes (base ours theirs : Option Row)
 theorem branch_merge_convergent_idempotent (base ours theirs : Option Row)
     (hconv : ours = theirs) :
     dbBranchMergeKey base ours theirs = some ours := by
-  subst hconv
-  by_cases hbo : base = ours <;> simp [dbBranchMergeKey, hbo]
+  subst hconv; by_cases hbo : base = ours <;> simp [dbBranchMergeKey, hbo]
 
 /-- 28.6 Zero partial mutation on conflict: if any key in `keys` has a true write-write
     conflict (`base k ≠ ours k ∧ base k ≠ theirs k ∧ ours k ≠ theirs k`), `dbBranchMerge`
@@ -6345,11 +5583,9 @@ theorem branch_merge_conflict_zero_partial_mutation (base ours theirs : Table)
     (keys : List Nat) (k : Nat) (hk : k ∈ keys)
     (h1 : base k ≠ ours k) (h2 : base k ≠ theirs k) (h3 : ours k ≠ theirs k) :
     dbBranchMerge base ours theirs keys = none := by
-  have hnone : dbBranchMergeKey (base k) (ours k) (theirs k) = none := by
-    simp [dbBranchMergeKey, h1, h2, h3]
+  have hnone : dbBranchMergeKey (base k) (ours k) (theirs k) = none := by simp [dbBranchMergeKey, h1, h2, h3]
   have hany : keys.any (fun j => (dbBranchMergeKey (base j) (ours j) (theirs j)).isNone) = true := by
-    rw [List.any_eq_true]
-    exact ⟨k, hk, by simp [hnone]⟩
+    rw [List.any_eq_true]; exact .intro k (.intro hk (by simp [hnone]))
   simp [dbBranchMerge, hany]
 
 /-- Reactive stream helpers modeling incremental delta maintenance for the surviving
@@ -6392,14 +5628,11 @@ private theorem streamCountAgg_cons (p : Row → Bool) (a : Nat) (rest : List Na
   induction xs generalizing init with
   | nil => simp
   | cons x xs' ih =>
-    simp only [List.foldl_cons, Nat.zero_add]
-    rw [ih (init + streamMember p (tbl x)), ih (streamMember p (tbl x))]
+    simp only [List.foldl_cons, Nat.zero_add]; rw [ih (init + streamMember p (tbl x)), ih (streamMember p (tbl x))]
     omega
 
-private theorem streamSumAgg_cons (p : Row → Bool) (val : Row → Int) (a : Nat) (rest : List Nat)
-    (tbl : Table) :
-    streamSumAgg p val (a :: rest) tbl =
-    streamContrib p val (tbl a) + streamSumAgg p val rest tbl := by
+private theorem streamSumAgg_cons (p : Row -> Bool) (val : Row -> Int) (a : Nat) (rest : List Nat) (tbl : Table) :
+    streamSumAgg p val (a :: rest) tbl = streamContrib p val (tbl a) + streamSumAgg p val rest tbl := by
   suffices h : ∀ (init : Int) (xs : List Nat),
       xs.foldl (fun acc k => acc + streamContrib p val (tbl k)) init =
       init + xs.foldl (fun acc k => acc + streamContrib p val (tbl k)) 0 by
@@ -6409,8 +5642,7 @@ private theorem streamSumAgg_cons (p : Row → Bool) (val : Row → Int) (a : Na
   | nil => simp
   | cons x xs' ih =>
     simp only [List.foldl_cons, Int.zero_add]
-    rw [ih (init + streamContrib p val (tbl x)), ih (streamContrib p val (tbl x))]
-    omega
+    rw [ih (init + streamContrib p val (tbl x)), ih (streamContrib p val (tbl x))]; omega
 
 private theorem streamCountAgg_not_mem (p : Row → Bool) (ks : List Nat) (tbl : Table)
     (k : Nat) (v : Option Row) (hnot : k ∉ ks) :
@@ -6420,8 +5652,7 @@ private theorem streamCountAgg_not_mem (p : Row → Bool) (ks : List Nat) (tbl :
   | cons a rest ih =>
     have hne : a ≠ k := fun h => hnot (h ▸ List.Mem.head _)
     have hnot' : k ∉ rest := fun h => hnot (List.mem_cons_of_mem a h)
-    rw [streamCountAgg_cons, streamCountAgg_cons, ih hnot']
-    simp [streamTblSet, hne]
+    rw [streamCountAgg_cons, streamCountAgg_cons, ih hnot']; simp [streamTblSet, hne]
 
 private theorem streamSumAgg_not_mem (p : Row → Bool) (val : Row → Int) (ks : List Nat)
     (tbl : Table) (k : Nat) (v : Option Row) (hnot : k ∉ ks) :
@@ -6431,8 +5662,7 @@ private theorem streamSumAgg_not_mem (p : Row → Bool) (val : Row → Int) (ks 
   | cons a rest ih =>
     have hne : a ≠ k := fun h => hnot (h ▸ List.Mem.head _)
     have hnot' : k ∉ rest := fun h => hnot (List.mem_cons_of_mem a h)
-    rw [streamSumAgg_cons, streamSumAgg_cons, ih hnot']
-    simp [streamTblSet, hne]
+    rw [streamSumAgg_cons, streamSumAgg_cons, ih hnot']; simp [streamTblSet, hne]
 
 /-- 28.7 Reactive `COUNT` incremental delta conservation: updating key `k ∈ ks` (with distinct
     keys `ks`) satisfies `count(tbl') + removed = count(tbl) + added`. -/
@@ -6445,18 +5675,15 @@ theorem stream_count_delta_conservation (p : Row → Bool) (ks : List Nat) (tbl 
   induction ks with
   | nil => cases hk
   | cons a rest ih =>
-    have hnd := List.nodup_cons.mp hnodup
-    rcases List.mem_cons.mp hk with rfl | hmem
-    · simp only [streamCountDelta]
+    have hnd := List.nodup_cons.mp hnodup; rcases List.mem_cons.mp hk with rfl | hmem
+    . simp only [streamCountDelta]
       rw [streamCountAgg_cons, streamCountAgg_cons, streamCountAgg_not_mem p rest tbl k newRow hnd.1]
-      simp [streamTblSet]
-      omega
+      simp [streamTblSet]; omega
     · have hne : a ≠ k := fun h => hnd.1 (h ▸ hmem)
       have ih' := ih hnd.2 hmem
       simp only [streamCountDelta] at ih' ⊢
       rw [streamCountAgg_cons, streamCountAgg_cons]
-      simp only [streamTblSet, beq_iff_eq, hne, ↓reduceIte]
-      omega
+      simp only [streamTblSet, beq_iff_eq, hne, reduceIte]; omega
 
 /-- 28.8 Reactive `SUM` incremental delta conservation: updating key `k ∈ ks` (with distinct
     keys `ks`) satisfies `sum(tbl') = sum(tbl) + newContrib - oldContrib` (exact integer
@@ -6470,18 +5697,15 @@ theorem stream_sum_delta_conservation (p : Row → Bool) (val : Row → Int) (ks
   induction ks with
   | nil => cases hk
   | cons a rest ih =>
-    have hnd := List.nodup_cons.mp hnodup
-    rcases List.mem_cons.mp hk with rfl | hmem
-    · simp only [streamSumDelta]
-      rw [streamSumAgg_cons, streamSumAgg_cons, streamSumAgg_not_mem p val rest tbl k newRow hnd.1]
-      simp [streamTblSet]
+    have hnd := List.nodup_cons.mp hnodup; rcases List.mem_cons.mp hk with rfl | hmem
+    . simp only [streamSumDelta]
+      rw [streamSumAgg_cons, streamSumAgg_cons, streamSumAgg_not_mem p val rest tbl k newRow hnd.1]; simp [streamTblSet]
       omega
     · have hne : a ≠ k := fun h => hnd.1 (h ▸ hmem)
       have ih' := ih hnd.2 hmem
       simp only [streamSumDelta] at ih' ⊢
       rw [streamSumAgg_cons, streamSumAgg_cons]
-      simp only [streamTblSet, beq_iff_eq, hne, ↓reduceIte]
-      omega
+      simp only [streamTblSet, beq_iff_eq, hne, reduceIte]; omega
 
 /-- Mirrors subscriber session state (`subs` active session list + current `lsn`) and
     serialized subscription barrier messages for the surviving multi-process TCP/mTLS `ALNR`
@@ -6523,9 +5747,7 @@ private theorem streamRunMailbox_append (s : StreamSrvSt) (m1 m2 : List OwnerMsg
   induction m1 generalizing s with
   | nil => simp [streamRunMailbox]
   | cons m ms ih =>
-    simp only [List.cons_append, streamRunMailbox]
-    have h := ih (streamStep s m).1
-    simp only [h, List.append_assoc]
+    simp only [List.cons_append, streamRunMailbox]; have h := ih (streamStep s m).1; simp only [h, List.append_assoc]
 
 private theorem streamRunMailbox_no_push_after_unsub (s : StreamSrvSt) (sid : Nat)
     (after : List OwnerMsg) (habsent : sid ∉ s.subs)
@@ -6542,28 +5764,22 @@ private theorem streamRunMailbox_no_push_after_unsub (s : StreamSrvSt) (sid : Na
     | Subscribe sid' =>
       have hne : sid' ≠ sid := fun h => hm (h ▸ rfl)
       have habs' : sid ∉ (streamStep s (.Subscribe sid')).1.subs := by
-        simp only [streamStep]
-        split
+        simp only [streamStep]; split
         · exact habsent
         · simp [List.mem_cons, Ne.symm hne, habsent]
-      intro p hp
-      rcases hp with hp1 | hp2
+      intro p hp; rcases hp with hp1 | hp2
       · simp [streamStep] at hp1
       · exact ih (streamStep s (.Subscribe sid')).1 habs' hms p hp2
     | Unsubscribe sid' =>
       have habs' : sid ∉ (streamStep s (.Unsubscribe sid')).1.subs := by
-        simp only [streamStep, List.mem_filter]
-        intro h; exact habsent h.1
-      intro p hp
-      rcases hp with hp1 | hp2
+        simp only [streamStep, List.mem_filter]; intro h; exact habsent h.1
+      intro p hp; rcases hp with hp1 | hp2
       · simp [streamStep] at hp1
       · exact ih (streamStep s (.Unsubscribe sid')).1 habs' hms p hp2
     | Commit lsn =>
       have habs' : sid ∉ (streamStep s (.Commit lsn)).1.subs := habsent
-      intro p hp
-      rcases hp with hp1 | hp2
-      · simp only [streamStep, List.mem_map] at hp1
-        rcases hp1 with ⟨i, hi, rfl⟩
+      intro p hp; rcases hp with hp1 | hp2
+      . simp only [streamStep, List.mem_map] at hp1; cases hp1; rename_i i h2_; cases h2_; rename_i hi h1_; subst h1_
         intro heq; exact habsent (heq ▸ hi)
       · exact ih (streamStep s (.Commit lsn)).1 habs' hms p hp2
 
@@ -6610,14 +5826,12 @@ def wfDiskOff (records pending : Nat) : Nat :=
 /-- 29.1 Positional frame offsets are strictly non-overlapping for distinct frame indices. -/
 theorem wf_frame_offset_non_overlap (i j : Nat) (hij : i < j) :
     wfFrameOffset i + wfFrameSize ≤ wfFrameOffset j := by
-  simp only [wfFrameOffset, wfHeaderSize, wfFrameSize]
-  omega
+  simp only [wfFrameOffset, wfHeaderSize, wfFrameSize]; omega
 
 /-- 29.2 `disk-off` with `k` buffered 48-byte frames lands on exact frame boundary `records - k`. -/
 theorem wf_disk_off_exact (records k : Nat) (hk : k ≤ records) :
     wfDiskOff records (k * wfFrameSize) = wfFrameOffset (records - k) := by
-  simp only [wfDiskOff, wfFrameOffset, wfHeaderSize, wfFrameSize]
-  omega
+  simp only [wfDiskOff, wfFrameOffset, wfHeaderSize, wfFrameSize]; omega
 
 /-- Three-i61 value payload stored in each dense KV slot. -/
 structure WfTriple where
@@ -6641,9 +5855,7 @@ def wfApplyFrames (m : Nat → Option WfTriple) : List WfDiskFrame → (Nat → 
 
 private theorem wfApplyFrames_append (m : Nat → Option WfTriple) (xs ys : List WfDiskFrame) :
     wfApplyFrames m (xs ++ ys) = wfApplyFrames (wfApplyFrames m xs) ys := by
-  induction xs generalizing m with
-  | nil => rfl
-  | cons x xs ih => exact ih _
+  induction xs generalizing m with | nil => rfl | cons x xs ih => exact ih _
 
 /-- Runtime state of an active `wal_fast` writer and its affine state buffer. -/
 structure WfWriterSt where
@@ -6700,15 +5912,10 @@ theorem wf_sync_durable_before_visible (st : WfWriterSt) (pk : Nat) (val : WfTri
     cases hio : ioOk with
     | false => simp [hal, hio] at hok
     | true =>
-      simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, List.append_nil,
-                 List.take_length]
-      refine ⟨trivial, ?_⟩
-      rw [wfApplyFrames_append]
-      have htake : st.diskFrames.take st.syncedCount = st.diskFrames := by
-        rw [hinv.1, List.take_length]
-      rw [htake] at hinv
-      rw [hinv.2]
-      rfl
+      simp only [Bool.not_true, Bool.false_eq_true, reduceIte, List.append_nil, List.take_length]
+      refine .intro trivial ?_; rw [wfApplyFrames_append]
+      have htake : st.diskFrames.take st.syncedCount = st.diskFrames := by rw [hinv.1, List.take_length]
+      rw [htake] at hinv; rw [hinv.2]; rfl
 
 /-- 29.4 Uncertain I/O failure fences the writer (`alive = false`) and publishes zero state changes. -/
 theorem wf_put_io_error_fences_and_no_publish (st : WfWriterSt) (pk : Nat) (val : WfTriple)
@@ -6752,8 +5959,7 @@ def wfReuseSlot (tab : WfTokenTable) (slot : Nat) : WfTokenTable × WfHandle :=
 theorem wf_retire_one_shot_prevents_double_close (tab : WfTokenTable) (h : WfHandle) :
     let (tab1, _) := wfRetire tab h
     (wfRetire tab1 h).2 = false := by
-  simp only [wfRetire]
-  split <;> simp_all
+  simp only [wfRetire]; split <;> simp_all
 
 /-- 29.6 After retiring `h` and reusing the same slot/fd with a newer generation, `wfOwns`
     rejects the stale handle and buffer token (immune to fd-reuse aliasing). -/
@@ -6762,8 +5968,7 @@ theorem wf_stale_token_rejected_after_reuse (tab : WfTokenTable) (h : WfHandle)
     let (tab1, _) := wfRetire tab h
     let (tab2, _hNew) := wfReuseSlot tab1 h.slot
     wfOwns tab2 h h.gen = false := by
-  simp only [wfRetire, wfReuseSlot, wfOwns]
-  cases tab.slotAlive h.slot <;> simp [hgen]
+  simp only [wfRetire, wfReuseSlot, wfOwns]; cases tab.slotAlive h.slot <;> simp [hgen]
 
 /-- On-disk `fast.adbw` file model for `replay-rows` / `open-replayed` in `wal_fast.aln`. -/
 structure WfDiskFile where
@@ -6810,18 +6015,13 @@ private theorem wfReplayLoop_valid_prefix (base req totalEnd : Nat) :
   intro r pref
   induction pref generalizing r with
   | nil =>
-    intro suf _
-    simp only [List.nil_append, List.length_nil, Nat.add_zero]
+    intro suf _; simp only [List.nil_append, List.length_nil, Nat.add_zero]
     cases wfReplayLoop base req totalEnd r suf <;> rfl
   | cons f fs ih =>
     intro suf ⟨hcrc, hseq, hrest⟩
-    simp only [List.cons_append, wfReplayLoop, hcrc, hseq, beq_self_eq_true, Bool.and_self, ↓reduceIte,
-               List.length_cons]
-    have hstep := ih (r + 1) suf hrest
-    have hlen : r + 1 + fs.length = r + (fs.length + 1) := by omega
-    rw [hlen] at hstep
-    rw [hstep]
-    cases wfReplayLoop base req totalEnd (r + (fs.length + 1)) suf <;> rfl
+    simp only [List.cons_append, wfReplayLoop, hcrc, hseq, beq_self_eq_true, Bool.and_self, reduceIte, List.length_cons]
+    have hstep := ih (r + 1) suf hrest; have hlen : r + 1 + fs.length = r + (fs.length + 1) := by omega
+    rw [hlen] at hstep; rw [hstep]; cases wfReplayLoop base req totalEnd (r + (fs.length + 1)) suf <;> rfl
 
 /-- 29.7 Torn-tail recovery: a valid committed prefix of length `n >= reqCount` followed by either
     `< 48` trailing bytes or a single corrupt tail frame (`<= 48` bytes) recovers the exact
@@ -6847,9 +6047,8 @@ theorem wf_torn_tail_recovers_exact_committed_prefix (base req : Nat)
     simp only [wfReplayFile, List.length_append, List.length_singleton, wfFrameSize]
     have h1 : ¬ (pref.length + 1 < req) := by omega
     have h2 : ¬ (0 ≥ 48) := by omega
-    simp only [h1, h2, ↓reduceIte]
-    have h := wfReplayLoop_valid_prefix base req (wfFrameOffset (pref.length + 1) + 0) 0 pref [f] hvalid
-    rw [h]
+    simp only [h1, h2, reduceIte]
+    have h := wfReplayLoop_valid_prefix base req (wfFrameOffset (pref.length + 1) + 0) 0 pref [f] hvalid; rw [h]
     simp only [Nat.zero_add, wfReplayLoop, hbad, Bool.false_and, Bool.false_eq_true, ↓reduceIte,
                wfFrameOffset, wfHeaderSize, wfFrameSize]
     have hle : 24 + (pref.length + 1) * 48 ≤ 48 + (24 + pref.length * 48) := by omega
@@ -6862,8 +6061,7 @@ theorem wf_mid_log_corruption_fails_closed (base req : Nat)
     (hvalid : wfValidSeq base 0 pref) (hbad : bad.validCrc = false)
     (hmid : pref.length < req ∨ suf.length ≥ 1) :
     wfReplayFile { baseLsn := base, reqCount := req, frames := pref ++ bad :: suf, trailingBytes := 0 } = none := by
-  simp only [wfReplayFile, List.length_append, List.length_cons, wfFrameSize]
-  split
+  simp only [wfReplayFile, List.length_append, List.length_cons, wfFrameSize]; split
   · rfl
   · split
     · rfl
@@ -6896,8 +6094,7 @@ private theorem wfApplyFrames_not_mem (m0 : Nat → Option WfTriple) (fs : List 
   | nil => rfl
   | cons x xs ih =>
     have hne : k ≠ x.pk := Ne.symm (hnot x (List.mem_cons_self ..))
-    rw [wfApplyFrames, ih _ (fun f hf => hnot f (List.mem_cons_of_mem x hf))]
-    simp [hne]
+    rw [wfApplyFrames, ih _ (fun f hf => hnot f (List.mem_cons_of_mem x hf))]; simp [hne]
 
 private theorem wfCheckpointFramesLoop_pks_sub (base idx : Nat) (m : Nat → Option WfTriple)
     (ks : List Nat) (f : WfDiskFrame) (hf : f ∈ wfCheckpointFramesLoop base idx m ks) :
@@ -6907,12 +6104,9 @@ private theorem wfCheckpointFramesLoop_pks_sub (base idx : Nat) (m : Nat → Opt
   | cons x xs ih =>
     simp only [wfCheckpointFramesLoop] at hf
     cases hmx : m x with
-    | none =>
-      simp only [hmx] at hf
-      exact List.mem_cons_of_mem x (ih idx hf)
+    | none => simp only [hmx] at hf; exact List.mem_cons_of_mem x (ih idx hf)
     | some v =>
-      simp only [hmx, List.mem_cons] at hf
-      rcases hf with rfl | hrest
+      simp only [hmx, List.mem_cons] at hf; rcases hf with rfl | hrest
       · exact List.mem_cons_self ..
       · exact List.mem_cons_of_mem x (ih (idx + 1) hrest)
 
@@ -6923,20 +6117,15 @@ private theorem wfCheckpointFramesLoop_apply (base idx : Nat) (m m0 : Nat → Op
   induction ks generalizing idx m0 with
   | nil => simp [wfCheckpointFramesLoop, wfApplyFrames]
   | cons x xs ih =>
-    rw [List.nodup_cons] at hnd
-    simp only [wfCheckpointFramesLoop]
+    rw [List.nodup_cons] at hnd; simp only [wfCheckpointFramesLoop]
     cases hmx : m x with
     | none =>
-      rw [ih idx m0 hnd.2]
-      by_cases hkx : k = x
+      rw [ih idx m0 hnd.2]; by_cases hkx : k = x
       · subst hkx; simp [hnd.1, hmx]
       · simp [List.mem_cons, hkx]
     | some v =>
-      simp only [wfApplyFrames]
-      rw [ih (idx + 1) _ hnd.2]
-      by_cases hkx : k = x
-      · subst hkx
-        simp [hnd.1, hmx]
+      simp only [wfApplyFrames]; rw [ih (idx + 1) _ hnd.2]; by_cases hkx : k = x
+      . subst hkx; simp [hnd.1, hmx]
       · simp [List.mem_cons, hkx]
 
 /-- 29.9 Atomic checkpoint crash equivalence: replaying the compacted checkpoint frames over
@@ -6945,8 +6134,7 @@ private theorem wfCheckpointFramesLoop_apply (base idx : Nat) (m m0 : Nat → Op
 theorem wf_checkpoint_crash_equiv (base : Nat) (m : Nat → Option WfTriple) (ks : List Nat)
     (hnd : ks.Nodup) (hcover : ∀ k, (m k).isSome → k ∈ ks) :
     ∀ k, wfApplyFrames (fun _ => none) (wfCheckpointFrames base m ks) k = m k := by
-  intro k
-  rw [wfCheckpointFrames, wfCheckpointFramesLoop_apply base 0 m (fun _ => none) ks hnd k]
+  intro k; rw [wfCheckpointFrames, wfCheckpointFramesLoop_apply base 0 m (fun _ => none) ks hnd k]
   cases hmk : m k with
   | none => simp
   | some v =>
@@ -7007,8 +6195,7 @@ private theorem jValSize_mem_list {x : JVal} {xs : List JVal} (h : x ∈ xs) :
   induction xs with
   | nil => cases h
   | cons y ys ih =>
-    simp only [jListSize]
-    rcases List.mem_cons.mp h with rfl | h'
+    simp only [jListSize]; rcases List.mem_cons.mp h with rfl | h'
     · omega
     · have := ih h'; omega
 
@@ -7019,8 +6206,7 @@ private theorem jValSize_mem_kvs {k : String} {v : JVal} {kvs : List (String × 
   | cons kv rest ih =>
     cases kv with
     | mk k' v' =>
-      simp only [jKvsSize]
-      rcases List.mem_cons.mp h with heq | h'
+      simp only [jKvsSize]; rcases List.mem_cons.mp h with heq | h'
       · cases heq; omega
       · have := ih h'; omega
 
@@ -7104,22 +6290,15 @@ private theorem jObjGet_mem {kvs : List (String × JVal)} {k : String} {v : JVal
   cases hf : kvs.find? (fun p => p.1 == k) with
   | none => simp [hf] at h
   | some p =>
-    simp only [hf, Option.some.injEq] at h
-    have hmem := List.mem_of_find?_eq_some hf
-    have heq := List.find?_some hf
-    have hk : p.1 = k := eq_of_beq heq
-    cases p with
-    | mk pk pv =>
-      simp only at hk h
-      subst hk; subst h; exact hmem
+    simp only [hf, Option.some.injEq] at h; have hmem := List.mem_of_find?_eq_some hf; have heq := List.find?_some hf
+    have hk : p.1 = k := eq_of_beq heq; cases p with | mk pk pv => simp only at hk h; subst hk; subst h; exact hmem
 
 private theorem mem_ginExtractArr_iff (path : List GinStep) (query : Bool) (xs : List JVal) (key : GinKey) :
     key ∈ ginExtractArr path query xs ↔ ∃ x ∈ xs, key ∈ ginExtract path query x := by
   induction xs with
   | nil => simp [ginExtractArr]
   | cons a as ih =>
-    simp only [ginExtractArr, List.mem_append, List.mem_cons, ih]
-    constructor
+    simp only [ginExtractArr, List.mem_append, List.mem_cons, ih]; constructor
     · rintro (h | ⟨x, hx, hk⟩)
       · exact ⟨a, Or.inl rfl, h⟩
       · exact ⟨x, Or.inr hx, hk⟩
@@ -7135,8 +6314,7 @@ private theorem mem_ginExtractObj_iff (path : List GinStep) (query : Bool)
   | cons kv rest ih =>
     cases kv with
     | mk k0 v0 =>
-      simp only [ginExtractObj, List.mem_append, List.mem_cons, ih]
-      constructor
+      simp only [ginExtractObj, List.mem_append, List.mem_cons, ih]; constructor
       · rintro (h | ⟨k, v, hmem, hk⟩)
         · exact ⟨k0, v0, Or.inl rfl, h⟩
         · exact ⟨k, v, Or.inr hmem, hk⟩
@@ -7149,8 +6327,7 @@ private theorem jArrAnyContains_iff (dXs : List JVal) (nv : JVal) :
   induction dXs with
   | nil => simp [jArrAnyContains]
   | cons d ds ih =>
-    simp only [jArrAnyContains, Bool.or_eq_true, List.mem_cons, ih]
-    constructor
+    simp only [jArrAnyContains, Bool.or_eq_true, List.mem_cons, ih]; constructor
     · rintro (h | ⟨dv, hdv, hc⟩)
       · exact ⟨d, Or.inl rfl, h⟩
       · exact ⟨dv, Or.inr hdv, hc⟩
@@ -7163,13 +6340,11 @@ private theorem jArrAllContains_iff (dXs nXs : List JVal) :
   induction nXs with
   | nil => simp [jArrAllContains]
   | cons n ns ih =>
-    simp only [jArrAllContains, Bool.and_eq_true, jArrAnyContains_iff, List.mem_cons, ih]
-    constructor
+    simp only [jArrAllContains, Bool.and_eq_true, jArrAnyContains_iff, List.mem_cons, ih]; constructor
     · rintro ⟨h1, h2⟩ nv (rfl | hmem)
       · exact h1
       · exact h2 nv hmem
-    · intro h
-      exact ⟨h n (Or.inl rfl), fun nv hnv => h nv (Or.inr hnv)⟩
+    . intro h; exact .intro (h n (Or.inl rfl)) (fun nv hnv => h nv (Or.inr hnv))
 
 private theorem jObjAllContains_iff (dKvs nKvs : List (String × JVal)) :
     jObjAllContains dKvs nKvs = true ↔
@@ -7179,18 +6354,15 @@ private theorem jObjAllContains_iff (dKvs nKvs : List (String × JVal)) :
   | cons kv rest ih =>
     cases kv with
     | mk k0 nv0 =>
-      simp only [jObjAllContains, Bool.and_eq_true, List.mem_cons, ih]
-      constructor
+      simp only [jObjAllContains, Bool.and_eq_true, List.mem_cons, ih]; constructor
       · rintro ⟨h1, h2⟩ k nv (heq | hmem)
         · cases heq
           cases hg : jObjGet dKvs k0 with
           | none => simp [hg] at h1
           | some dv => exact ⟨dv, rfl, by simpa [hg] using h1⟩
         · exact h2 k nv hmem
-      · intro h
-        refine ⟨?_, fun k nv hmem => h k nv (Or.inr hmem)⟩
-        rcases h k0 nv0 (Or.inl rfl) with ⟨dv, hget, hc⟩
-        simp [hget, hc]
+      . intro h; refine .intro ?_ (fun k nv hmem => h k nv (Or.inr hmem))
+        cases (h k0 nv0 (Or.inl rfl)); rename_i dv h1_; cases h1_; rename_i hget hc; simp [hget, hc]
 
 private theorem gin_extract_monotone_aux :
     ∀ (sz : Nat) (doc needle : JVal) (path : List GinStep),
@@ -7199,25 +6371,16 @@ private theorem gin_extract_monotone_aux :
       ∀ key ∈ ginExtract path true needle, key ∈ ginExtract path false doc := by
   intro sz
   induction sz with
-  | zero =>
-    intro doc
-    cases doc <;> simp [jValSize]
+  | zero => intro doc; cases doc <;> simp [jValSize]
   | succ sz' ih =>
     intro doc needle path hsz hcont key hmem
     cases doc with
-    | jNull => cases needle <;> simp_all [jNodeContains, jScalarEq, ginExtract]
-    | jBool b => cases needle <;> simp_all [jNodeContains, jScalarEq, ginExtract]
-    | jInt z => cases needle <;> simp_all [jNodeContains, jScalarEq, ginExtract]
-    | jFloatInt z => cases needle <;> simp_all [jNodeContains, jScalarEq, ginExtract]
-    | jFloatFrac bits => cases needle <;> simp_all [jNodeContains, jScalarEq, ginExtract]
-    | jStr s => cases needle <;> simp_all [jNodeContains, jScalarEq, ginExtract]
     | jArr dXs =>
       cases needle with
       | jArr nXs =>
         simp only [ginExtract, Bool.not_true, Bool.false_or, List.mem_append] at hmem ⊢
         rcases hmem with hself | hsub
-        · left
-          split at hself
+        . left; split at hself
           · simp at hself; simp [hself]
           · simp at hself
         · right
@@ -7225,9 +6388,7 @@ private theorem gin_extract_monotone_aux :
           rcases hsub with ⟨nv, hnv, hkey⟩
           rw [jNodeContains, jArrAllContains_iff] at hcont
           rcases hcont nv hnv with ⟨dv, hdv, hcdv⟩
-          have hdvSz : jValSize dv ≤ sz' := by
-            have h1 := jValSize_mem_list hdv
-            simp only [jValSize] at hsz; omega
+          have hdvSz : jValSize dv <= sz' := by have h1 := jValSize_mem_list hdv; simp only [jValSize] at hsz; omega
           exact ⟨dv, hdv, ih dv nv (path ++ [.elem]) hdvSz hcdv key hkey⟩
       | _ => simp [jNodeContains, jScalarEq] at hcont
     | jObj dKvs =>
@@ -7235,21 +6396,18 @@ private theorem gin_extract_monotone_aux :
       | jObj nKvs =>
         simp only [ginExtract, Bool.not_true, Bool.false_or, List.mem_append] at hmem ⊢
         rcases hmem with hself | hsub
-        · left
-          split at hself
+        . left; split at hself
           · simp at hself; simp [hself]
           · simp at hself
         · right
           rw [mem_ginExtractObj_iff] at hsub ⊢
           rcases hsub with ⟨nk, nv, hnv, hkey⟩
           rw [jNodeContains, jObjAllContains_iff] at hcont
-          rcases hcont nk nv hnv with ⟨dv, hget, hcdv⟩
-          have hdmem := jObjGet_mem hget
-          have hdvSz : jValSize dv ≤ sz' := by
-            have h1 := jValSize_mem_kvs hdmem
-            simp only [jValSize] at hsz; omega
+          cases (hcont nk nv hnv); rename_i dv h1_; cases h1_; rename_i hget hcdv; have hdmem := jObjGet_mem hget
+          have hdvSz : jValSize dv <= sz' := by have h1 := jValSize_mem_kvs hdmem; simp only [jValSize] at hsz; omega
           exact ⟨nk, dv, hdmem, ih dv nv (path ++ [.field nk]) hdvSz hcdv key hkey⟩
       | _ => simp [jNodeContains, jScalarEq] at hcont
+    | _ => clear ih hsz; cases needle <;> simp [jNodeContains, jScalarEq] at hcont <;> simp_all [ginExtract]
 
 /-- 30.1 Extraction monotonicity: if `jNodeContains doc needle = true`, every query key
     extracted from `needle` at `path` is present in the document keys of `doc` at `path`. -/
@@ -7293,9 +6451,8 @@ private theorem ginExtract_query_nonempty_aux :
       | cons x xs' =>
         simp only [ginExtract, ginExtractArr, Bool.not_true, List.isEmpty_cons, Bool.false_or,
                    Bool.false_eq_true, ↓reduceIte, List.nil_append]
-        intro h
-        have h1 : ginExtract (p ++ [.elem]) true x = [] := (List.append_eq_nil_iff.mp h).1
-        have hxs : jValSize x ≤ sz' := by simp [jValSize, jListSize] at hsz; omega
+        intro h; have h1 : ginExtract (p ++ [.elem]) true x = [] := (List.append_eq_nil_iff.mp h).1
+        have hxs : jValSize x <= sz' := by simp [jValSize, jListSize] at hsz; omega
         exact ih x (p ++ [.elem]) hxs h1
     | jObj kvs =>
       cases kvs with
@@ -7305,9 +6462,8 @@ private theorem ginExtract_query_nonempty_aux :
         | mk k0 v0 =>
           simp only [ginExtract, ginExtractObj, Bool.not_true, List.isEmpty_cons, Bool.false_or,
                      Bool.false_eq_true, ↓reduceIte, List.nil_append]
-          intro h
-          have h1 : ginExtract (p ++ [.field k0]) true v0 = [] := (List.append_eq_nil_iff.mp h).1
-          have hvs : jValSize v0 ≤ sz' := by simp [jValSize, jKvsSize] at hsz; omega
+          intro h; have h1 : ginExtract (p ++ [.field k0]) true v0 = [] := (List.append_eq_nil_iff.mp h).1
+          have hvs : jValSize v0 <= sz' := by simp [jValSize, jKvsSize] at hsz; omega
           exact ih v0 (p ++ [.field k0]) hvs h1
     | _ => simp [ginExtract]
 
@@ -7328,25 +6484,16 @@ theorem gin_zero_false_negatives (idx : GinIdx) (hcoh : ginCoherent idx)
       simp only [ginCandidates, hsc, ↓reduceIte, ginExtract, List.mem_append]
       cases doc with
       | jArr dXs =>
-        simp only [jContains, hsc, ↓reduceIte, jArrAnyContains_iff] at hcont
-        rcases hcont with ⟨dv, hdv, hcdv⟩
-        right
-        rw [hcoh]
-        refine ⟨.jArr dXs, hdoc, ?_⟩
-        have hm := gin_extract_monotone_contains dv _ [.elem] hcdv
-        simp only [ginExtract, Bool.not_false, Bool.true_or, ↓reduceIte, List.mem_append,
-                   mem_ginExtractArr_iff]
-        right
-        exact ⟨dv, hdv, hm _ (by simp [ginExtract])⟩
+        simp only [jContains, hsc, reduceIte, jArrAnyContains_iff] at hcont
+        cases hcont; rename_i dv h1_; cases h1_; rename_i hdv hcdv; right; rw [hcoh]
+        refine .intro (.jArr dXs) (.intro hdoc ?_); have hm := gin_extract_monotone_contains dv _ [.elem] hcdv
+        simp only [ginExtract, Bool.not_false, Bool.true_or, reduceIte, List.mem_append, mem_ginExtractArr_iff]; right
+        exact .intro dv (.intro hdv (hm _ (by simp [ginExtract])))
       | _ =>
-        left
-        rw [hcoh]
-        refine ⟨_, hdoc, ?_⟩
-        simp only [jContains] at hcont
+        left; rw [hcoh]; refine .intro _ (.intro hdoc ?_); simp only [jContains] at hcont
         exact gin_extract_monotone_contains _ _ [] hcont _ (by simp [ginExtract])
   · have hscF : jIsScalar needle = false := by cases h : jIsScalar needle <;> simp_all
-    have hnc : jNodeContains doc needle = true := by
-      cases doc <;> simp_all [jContains]
+    have hnc : jNodeContains doc needle = true := by cases doc <;> simp_all [jContains]
     have hne : ginExtract [] true needle ≠ [] := ginExtract_query_nonempty needle []
     cases hq : ginExtract [] true needle with
     | nil => exact absurd hq hne
@@ -7356,8 +6503,7 @@ theorem gin_zero_false_negatives (idx : GinIdx) (hcoh : ginCoherent idx)
       refine ⟨?_, ?_⟩
       · rw [hcoh]
         exact ⟨doc, hdoc, gin_extract_monotone_contains doc needle [] hnc k0 (hq ▸ List.mem_cons_self ..)⟩
-      · intro k hk
-        rw [hcoh]
+      . intro k hk; rw [hcoh]
         exact ⟨doc, hdoc, gin_extract_monotone_contains doc needle [] hnc k (hq ▸ List.mem_cons_of_mem k0 hk)⟩
 
 /- Fast-path leaf-only object verification matching `object-leaves-match?` in `jsonb_gin.aln`. -/
@@ -7380,22 +6526,18 @@ private theorem objectLeavesMatchKvs_iff (dKvs nKvs : List (String × JVal)) :
   | cons kv rest ih =>
     cases kv with
     | mk k0 nv0 =>
-      simp only [objectLeavesMatchKvs, Bool.and_eq_true, List.mem_cons, ih]
-      constructor
+      simp only [objectLeavesMatchKvs, Bool.and_eq_true, List.mem_cons, ih]; constructor
       · rintro ⟨h1, h2⟩ k nv (heq | hmem)
         · cases heq
           cases hg : jObjGet dKvs k0 with
           | none => simp [hg] at h1
           | some dv => exact ⟨dv, rfl, by simpa [hg] using h1⟩
         · exact h2 k nv hmem
-      · intro h
-        refine ⟨?_, fun k nv hmem => h k nv (Or.inr hmem)⟩
-        rcases h k0 nv0 (Or.inl rfl) with ⟨dv, hget, hc⟩
-        simp [hget, hc]
+      . intro h; refine .intro ?_ (fun k nv hmem => h k nv (Or.inr hmem))
+        cases (h k0 nv0 (Or.inl rfl)); rename_i dv h1_; cases h1_; rename_i hget hc; simp [hget, hc]
 
-private theorem gin_fast_path_sound_aux :
-    ∀ (sz : Nat) (doc needle : JVal),
-      jValSize doc ≤ sz → objectLeavesMatch doc needle = true → jNodeContains doc needle = true := by
+private theorem gin_fast_path_sound_aux : forall (sz : Nat) (doc needle : JVal),
+    jValSize doc <= sz -> objectLeavesMatch doc needle = true -> jNodeContains doc needle = true := by
   intro sz
   induction sz with
   | zero => intro doc; cases doc <;> simp [jValSize]
@@ -7406,20 +6548,14 @@ private theorem gin_fast_path_sound_aux :
       cases needle with
       | jObj nKvs =>
         simp only [objectLeavesMatch, Bool.and_eq_true, objectLeavesMatchKvs_iff] at hfast
-        rw [jNodeContains, jObjAllContains_iff]
-        intro k nv hmem
-        rcases hfast.2 k nv hmem with ⟨dv, hget, hsub⟩
+        rw [jNodeContains, jObjAllContains_iff]; intro k nv hmem
+        cases (hfast.2 k nv hmem); rename_i dv h1_; cases h1_; rename_i hget hsub
         have hdvSz : jValSize dv ≤ sz' := by
-          have h1 := jValSize_mem_kvs (jObjGet_mem hget)
-          simp only [jValSize] at hsz; omega
+          have h1 := jValSize_mem_kvs (jObjGet_mem hget); simp only [jValSize] at hsz; omega
         exact ⟨dv, hget, ih dv nv hdvSz hsub⟩
-      | _ =>
-        simp only [objectLeavesMatch] at hfast
-        split at hfast <;> simp_all [jScalarEq]
-    | jArr _ =>
-      cases needle <;> simp_all [objectLeavesMatch, jIsScalar, jScalarEq]
-    | _ =>
-      cases needle <;> simp_all [objectLeavesMatch, jIsScalar, jScalarEq, jNodeContains]
+      | _ => clear ih hsz; simp only [objectLeavesMatch] at hfast; split at hfast <;> simp_all [jScalarEq]
+    | jArr _ => clear ih hsz; cases needle <;> simp_all [objectLeavesMatch, jIsScalar, jScalarEq]
+    | _ => clear ih hsz; cases needle <;> simp_all [objectLeavesMatch, jIsScalar, jScalarEq, jNodeContains]
 
 /-- 30.3 Fast-path soundness: whenever `objectLeavesMatch doc needle = true`, exact containment
     `jContains doc needle = true` holds (zero false positives from the scalar fast path). -/
@@ -7450,10 +6586,8 @@ theorem gin_zero_false_positives (idx : GinIdx) (needle : JVal) (pk : Nat)
   cases hdoc : idx.docs pk with
   | none => simp [hdoc] at hmem
   | some doc =>
-    refine ⟨doc, rfl, ?_⟩
-    have hv : verifyGinCandidate doc needle = true := by simpa [hdoc] using hmem.2
-    simp only [verifyGinCandidate, Bool.or_eq_true] at hv
-    rcases hv with hfast | hcont
+    refine .intro doc (.intro rfl ?_); have hv : verifyGinCandidate doc needle = true := by simpa [hdoc] using hmem.2
+    simp only [verifyGinCandidate, Bool.or_eq_true] at hv; rcases hv with hfast | hcont
     · cases needle with
       | jObj _ => exact gin_fast_path_sound doc _ hfast
       | _ => simp at hfast
@@ -7491,21 +6625,15 @@ theorem gin_put_preserves_old_snapshot_and_coherence (idx : GinIdx) (hcoh : ginC
     (∀ id, id ≠ pk → (ginPut idx pk doc).docs id = idx.docs id) ∧
     (ginPut idx pk doc).docs pk = some doc := by
   refine ⟨?_, ?_, by simp [ginPut]⟩
-  · intro id k
-    simp only [ginPut]
-    by_cases heq : id = pk
-    · subst heq
-      split
-      · rename_i hmem
-        simp [hmem]
-      · rename_i hnot
-        simp [List.mem_filter, hnot]
+  . intro id k; simp only [ginPut]; by_cases heq : id = pk
+    . subst heq; split
+      . rename_i hmem; simp [hmem]
+      . rename_i hnot; simp [List.mem_filter, hnot]
     · split
       · simp only [List.mem_cons, List.mem_filter, bne_iff_ne, heq, false_or, ne_eq, not_false_eq_true,
                    and_true]
         exact hcoh id k
-      · simp only [List.mem_filter, bne_iff_ne, heq, ne_eq, not_false_eq_true, and_true]
-        exact hcoh id k
+      . simp only [List.mem_filter, bne_iff_ne, heq, ne_eq, not_false_eq_true, and_true]; exact hcoh id k
   · intro id hne; simp [ginPut, hne]
 
 /-- 30.7 Persistent `ginDel` preserves coherence, removes `pk` from `docs` and every posting,
@@ -7517,9 +6645,7 @@ theorem gin_del_preserves_old_snapshot_and_removes_pk (idx : GinIdx) (hcoh : gin
     (∀ k, pk ∉ (ginDel idx pk).postings k) ∧
     (∀ id, id ≠ pk → (ginDel idx pk).docs id = idx.docs id) := by
   refine ⟨?_, by simp [ginDel], ?_, ?_⟩
-  · intro id k
-    simp only [ginDel, List.mem_filter, bne_iff_ne]
-    by_cases heq : id = pk
+  . intro id k; simp only [ginDel, List.mem_filter, bne_iff_ne]; by_cases heq : id = pk
     · subst heq; simp
     · simp [heq, hcoh id k]
   · intro k; simp [ginDel, List.mem_filter]
@@ -7560,21 +6686,17 @@ theorem cover_integral_float_canonical (z : Int) :
     encCoverScalar (.jInt z) = encCoverScalar (.jFloatInt z) := by
   simp [encCoverScalar]
 
-private theorem map_sChar_inj {a b : List Char}
-    (h : a.map CoverAtom.sChar = b.map CoverAtom.sChar) : a = b := by
+private theorem map_sChar_inj {a b : List Char} (h : a.map CoverAtom.sChar = b.map CoverAtom.sChar) : a = b := by
   induction a generalizing b with
   | nil => cases b with | nil => rfl | cons _ _ => simp at h
   | cons x xs ih =>
     cases b with
     | nil => simp at h
-    | cons y ys =>
-      simp only [List.map_cons, List.cons.injEq, CoverAtom.sChar.injEq] at h
-      rw [h.1, ih h.2]
+    | cons y ys => simp only [List.map_cons, List.cons.injEq, CoverAtom.sChar.injEq] at h; rw [h.1, ih h.2]
 
 private theorem encCoverScalar_prefix_det {v1 v2 : JVal} {a1 a2 rest1 rest2 : List CoverAtom}
-    (h1 : encCoverScalar v1 = some a1) (h2 : encCoverScalar v2 = some a2)
-    (heq : a1 ++ rest1 = a2 ++ rest2) :
-    jScalarEq v1 v2 = true ∧ rest1 = rest2 := by
+    (h1 : encCoverScalar v1 = some a1) (h2 : encCoverScalar v2 = some a2) (heq : a1 ++ rest1 = a2 ++ rest2) :
+    jScalarEq v1 v2 = true /\ rest1 = rest2 := by
   cases v1 with
   | jNull =>
     simp only [encCoverScalar, Option.some.injEq] at h1; subst h1
@@ -7599,26 +6721,21 @@ private theorem encCoverScalar_prefix_det {v1 v2 : JVal} {a1 a2 rest1 rest2 : Li
   | jInt z1 =>
     simp only [encCoverScalar, Option.some.injEq] at h1; subst h1
     cases v2 with
-    | jInt z2 | jFloatInt z2 =>
-      simp only [encCoverScalar, Option.some.injEq] at h2; subst h2; simp_all [jScalarEq]
+    | jInt z2 | jFloatInt z2 => simp only [encCoverScalar, Option.some.injEq] at h2; subst h2; simp_all [jScalarEq]
     | jBool b => cases b <;> simp [encCoverScalar] at h2 <;> subst h2 <;> simp at heq
-    | jNull | jFloatFrac _ | jStr _ =>
-      simp only [encCoverScalar, Option.some.injEq] at h2; subst h2; simp at heq
+    | jNull | jFloatFrac _ | jStr _ => simp only [encCoverScalar, Option.some.injEq] at h2; subst h2; simp at heq
     | jArr _ | jObj _ => simp [encCoverScalar] at h2
   | jFloatInt z1 =>
     simp only [encCoverScalar, Option.some.injEq] at h1; subst h1
     cases v2 with
-    | jInt z2 | jFloatInt z2 =>
-      simp only [encCoverScalar, Option.some.injEq] at h2; subst h2; simp_all [jScalarEq]
+    | jInt z2 | jFloatInt z2 => simp only [encCoverScalar, Option.some.injEq] at h2; subst h2; simp_all [jScalarEq]
     | jBool b => cases b <;> simp [encCoverScalar] at h2 <;> subst h2 <;> simp at heq
-    | jNull | jFloatFrac _ | jStr _ =>
-      simp only [encCoverScalar, Option.some.injEq] at h2; subst h2; simp at heq
+    | jNull | jFloatFrac _ | jStr _ => simp only [encCoverScalar, Option.some.injEq] at h2; subst h2; simp at heq
     | jArr _ | jObj _ => simp [encCoverScalar] at h2
   | jFloatFrac f1 =>
     simp only [encCoverScalar, Option.some.injEq] at h1; subst h1
     cases v2 with
-    | jFloatFrac f2 =>
-      simp only [encCoverScalar, Option.some.injEq] at h2; subst h2; simp_all [jScalarEq]
+    | jFloatFrac f2 => simp only [encCoverScalar, Option.some.injEq] at h2; subst h2; simp_all [jScalarEq]
     | jBool b => cases b <;> simp [encCoverScalar] at h2 <;> subst h2 <;> simp at heq
     | jNull | jInt _ | jFloatInt _ | jStr _ =>
       simp only [encCoverScalar, Option.some.injEq] at h2; subst h2; simp at heq
@@ -7628,17 +6745,13 @@ private theorem encCoverScalar_prefix_det {v1 v2 : JVal} {a1 a2 rest1 rest2 : Li
     cases v2 with
     | jStr s2 =>
       simp only [encCoverScalar, Option.some.injEq] at h2; subst h2
-      simp only [List.cons_append, List.nil_append, List.cons.injEq,
-                 CoverAtom.sLen.injEq, true_and] at heq
+      simp only [List.cons_append, List.nil_append, List.cons.injEq, CoverAtom.sLen.injEq, true_and] at heq
       have hlen : s1.toList.length = s2.toList.length := heq.1
       have hrest : s1.toList.map CoverAtom.sChar ++ rest1 = s2.toList.map CoverAtom.sChar ++ rest2 := by
         simpa [List.append_assoc] using heq.2
-      have htake : (s1.toList.map CoverAtom.sChar).length = (s2.toList.map CoverAtom.sChar).length := by
-        simp [hlen]
-      have hparts := List.append_inj hrest htake
-      have hchars : s1.toList = s2.toList := map_sChar_inj hparts.1
-      have hstr : s1 = s2 := String.ext hchars
-      exact ⟨by simp [jScalarEq, hstr], hparts.2⟩
+      have htake : (s1.toList.map CoverAtom.sChar).length = (s2.toList.map CoverAtom.sChar).length := by simp [hlen]
+      have hparts := List.append_inj hrest htake; have hchars : s1.toList = s2.toList := map_sChar_inj hparts.1
+      have hstr : s1 = s2 := String.ext hchars; exact .intro (by simp [jScalarEq, hstr]) hparts.2
     | jBool b => cases b <;> simp [encCoverScalar] at h2 <;> subst h2 <;> simp at heq
     | jNull | jInt _ | jFloatInt _ | jFloatFrac _ =>
       simp only [encCoverScalar, Option.some.injEq] at h2; subst h2; simp at heq
@@ -7662,9 +6775,7 @@ theorem cover_tuple_injective_up_to_numeric_canon :
   intro xs
   induction xs with
   | nil =>
-    intro ys bs hx hy
-    simp only [encCoverTuple, Option.some.injEq] at hx
-    subst hx
+    intro ys bs hx hy; simp only [encCoverTuple, Option.some.injEq] at hx; subst hx
     cases ys with
     | nil => exact ⟨rfl, trivial⟩
     | cons y ys' =>
@@ -7677,13 +6788,11 @@ theorem cover_tuple_injective_up_to_numeric_canon :
         | some bys =>
           simp only [hsy, hty, Option.some.injEq] at hy
           have hne : ay ≠ [] := by
-            cases y <;> simp [encCoverScalar] at hsy
-            all_goals try (subst hsy; simp)
+            cases y <;> simp [encCoverScalar] at hsy; all_goals try (subst hsy; simp)
             rename_i b; cases b <;> simp at hsy <;> subst hsy <;> simp
           exact absurd (List.append_eq_nil_iff.mp hy).1 hne
   | cons x xs' ih =>
-    intro ys bs hx hy
-    simp only [encCoverTuple] at hx
+    intro ys bs hx hy; simp only [encCoverTuple] at hx
     cases hsx : encCoverScalar x with
     | none => simp [hsx] at hx
     | some ax =>
@@ -7693,11 +6802,9 @@ theorem cover_tuple_injective_up_to_numeric_canon :
         simp only [hsx, htx, Option.some.injEq] at hx
         cases ys with
         | nil =>
-          simp only [encCoverTuple, Option.some.injEq] at hy
-          subst hy
+          simp only [encCoverTuple, Option.some.injEq] at hy; subst hy
           have hne : ax ≠ [] := by
-            cases x <;> simp [encCoverScalar] at hsx
-            all_goals try (subst hsx; simp)
+            cases x <;> simp [encCoverScalar] at hsx; all_goals try (subst hsx; simp)
             rename_i b; cases b <;> simp at hsx <;> subst hsx <;> simp
           exact absurd (List.append_eq_nil_iff.mp hx).1 hne
         | cons y ys' =>
@@ -7708,12 +6815,9 @@ theorem cover_tuple_injective_up_to_numeric_canon :
             cases hty : encCoverTuple ys' with
             | none => simp [hsy, hty] at hy
             | some bys =>
-              simp only [hsy, hty, Option.some.injEq] at hy
-              have heq : ax ++ bxs = ay ++ bys := hx.trans hy.symm
-              have ⟨hhead, htail⟩ := encCoverScalar_prefix_det hsx hsy heq
-              subst htail
-              have ⟨hlen, hfa⟩ := ih ys' bxs htx hty
-              exact ⟨by simp [hlen], ⟨hhead, hfa⟩⟩
+              simp only [hsy, hty, Option.some.injEq] at hy; have heq : ax ++ bxs = ay ++ bys := hx.trans hy.symm
+              have (.intro hhead htail) := encCoverScalar_prefix_det hsx hsy heq; subst htail
+              have (.intro hlen hfa) := ih ys' bxs htx hty; exact .intro (by simp [hlen]) (.intro hhead hfa)
 
 /-! ==========================================================================
     Section 31. Distributed Pipelined Group Commit, Paged Split/Merge,
@@ -7776,10 +6880,8 @@ def pipeOnSynced (p : PipeState) (seq : Nat) (rc : Int) :
 theorem pipe_held_released_only_after_synced (p : PipeState) (seq : Nat) (rc : Int) (reqId : Nat) :
     (reqId, 0) ∈ (pipeOnSynced p seq rc).2 ↔
       (¬ rc < 0 ∧ ∃ h ∈ p.held, h.reqId = reqId ∧ h.reqSeq ≤ seq) := by
-  simp only [pipeOnSynced]
-  split
-  · rename_i hneg
-    simp [hneg]
+  simp only [pipeOnSynced]; split
+  . rename_i hneg; simp [hneg]
   · rename_i hok
     simp only [hok, not_false_eq_true, true_and, List.mem_map, List.mem_filter, decide_eq_true_eq,
                Prod.mk.injEq, and_true]
@@ -7896,17 +6998,14 @@ theorem paged_move_dirty_delta_exact (src0 src1 dst0 : Nat → Option Int) (lo h
     (∀ k, inSpan lo hi k = true → dstFinal k = src1 k) ∧
     (∀ k, inSpan lo hi k = false → dstFinal k = dst0 k) := by
   constructor
-  · intro k hin
-    simp only [pagedApplyDelta, pagedCopy, hin, Bool.true_and, ↓reduceIte]
+  . intro k hin; simp only [pagedApplyDelta, pagedCopy, hin, Bool.true_and, reduceIte]
     cases hd : dirty k with
     | true => rfl
     | false =>
-      simp only [Bool.false_eq_true, ↓reduceIte]
-      by_cases heq : src1 k = src0 k
+      simp only [Bool.false_eq_true, reduceIte]; by_cases heq : src1 k = src0 k
       · exact heq.symm
       · exact absurd (htracked k hin heq) (by simp [hd])
-  · intro k hout
-    simp [pagedApplyDelta, pagedCopy, hout]
+  . intro k hout; simp [pagedApplyDelta, pagedCopy, hout]
 
 /-- Sum of `(rowCount, valueSum)` over a finite key list `ks` for a shard map. -/
 def shardStats (m : Nat → Option Int) : List Nat → Nat × Int
@@ -7933,16 +7032,11 @@ theorem paged_move_mig_commit_conserves_rows_and_sum (src dst0 : Nat → Option 
   induction ks with
   | nil => simp [shardStats]
   | cons k rest ih =>
-    simp only [shardStats, pagedCopy, srcAfterDrop]
-    by_cases hin : inSpan lo hi k = true
-    · have hdstNone : dst0 k = none := hdisj k hin
-      simp only [hin, ↓reduceIte, hdstNone]
-      cases hsk : src k with
-      | none => exact ih
-      | some v => simp; omega
+    simp only [shardStats, pagedCopy, srcAfterDrop]; by_cases hin : inSpan lo hi k = true
+    . have hdstNone : dst0 k = none := hdisj k hin; simp only [hin, reduceIte, hdstNone]
+      cases hsk : src k with | none => exact ih | some v => simp; omega
     · have hout : inSpan lo hi k = false := by cases h : inSpan lo hi k <;> simp_all
-      simp only [hout, Bool.false_eq_true, ↓reduceIte]
-      cases src k <;> cases dst0 k <;> simp <;> omega
+      simp only [hout, Bool.false_eq_true, reduceIte]; cases src k <;> cases dst0 k <;> simp <;> omega
 
 /-- Follower `INSTALL` phase model matching `plan-install` in `acr_dist_alnr_node.aln`:
     phase 0 wipes to `seq = 0`, phase 1 stores pages with `seq = 0`, phase 2 adopts `primarySeq`. -/
@@ -8061,9 +7155,7 @@ def memDecayScaled (lam age : Nat) : Nat :=
     any memory with `tsMs >= nowMs` has age 0 and maximal recency proxy value 1000. -/
 theorem ai_mem_future_timestamp_clamped_zero (nowMs tsMs lam : Nat) (hfut : tsMs ≥ nowMs) :
     memAge nowMs tsMs = 0 ∧ memDecayScaled lam (memAge nowMs tsMs) = 1000 := by
-  have hage : memAge nowMs tsMs = 0 := by
-    simp only [memAge]
-    split <;> omega
+  have hage : memAge nowMs tsMs = 0 := by simp only [memAge]; split <;> omega
   simp [hage, memDecayScaled]
 
 /-- 32.3 Recency decay monotonicity (under the rational monotone decay proxy `memDecayScaled`):
@@ -8072,8 +7164,7 @@ theorem ai_mem_recency_decay_monotone (lam age1 age2 : Nat) (hle : age1 ≤ age2
     memDecayScaled lam age2 ≤ memDecayScaled lam age1 := by
   simp only [memDecayScaled]
   have hden : 1000 + lam * age1 ≤ 1000 + lam * age2 := by
-    have hm : lam * age1 ≤ lam * age2 := Nat.mul_le_mul_left lam hle
-    omega
+    have hm : lam * age1 <= lam * age2 := Nat.mul_le_mul_left lam hle; omega
   exact Nat.div_le_div_left hden (by omega)
 
 /-- Ranked memory hit matching `MemHit` + `better` (`score desc, pk asc`) in `ai_memory.aln`. -/
@@ -8097,8 +7188,7 @@ theorem ai_mem_better_strict_total_order :
     simp only [memBetter, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hab hbc ⊢
     omega
   · intro ⟨pa, sa⟩ ⟨pb, sb⟩ hne
-    simp only [memBetter, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq]
-    by_cases hs : sa = sb
+    simp only [memBetter, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq]; by_cases hs : sa = sb
     · subst hs
       have hp : pa ≠ pb := fun h => hne (by rw [h])
       omega
@@ -8130,8 +7220,7 @@ theorem ai_mem_fork_episode_isolated (parent : MemMap) (pk : Nat) (v : Int) :
     let ep : MemEpisode := { base := parent, head := parent }
     let ep' : MemEpisode := { ep with head := fun k => if k = pk then some v else ep.head k }
     ep'.base = parent ∧ ∀ k, k ≠ pk → ep'.head k = parent k := by
-  refine ⟨rfl, ?_⟩
-  intro k hne; simp [hne]
+  refine .intro rfl ?_; intro k hne; simp [hne]
 
 /-- 32.6 Conflict-free commit atomicity: if any key in `ks` was modified to distinct values in
     both `parent` and `episode`, `memMergeKeys` returns `conflicted` (zero partial publication). -/
@@ -8141,14 +7230,12 @@ theorem ai_mem_commit_episode_conflict_no_partial_mutation (base parent ep : Mem
     ∃ cs, memMergeKeys base parent ep ks = .conflicted cs ∧ k ∈ cs := by
   unfold memMergeKeys
   have hmem : k ∈ ks.filter (fun x => parent x != base x && ep x != base x && parent x != ep x) := by
-    simp only [List.mem_filter, Bool.and_eq_true, bne_iff_ne]
-    exact ⟨hk, ⟨hp, he⟩, hd⟩
+    simp only [List.mem_filter, Bool.and_eq_true, bne_iff_ne]; exact .intro hk (.intro (.intro hp he) hd)
   have hne : (!(ks.filter (fun x => parent x != base x && ep x != base x && parent x != ep x)).isEmpty) = true := by
     cases h : ks.filter (fun x => parent x != base x && ep x != base x && parent x != ep x) with
     | nil => simp [h] at hmem
     | cons _ _ => rfl
-  refine ⟨_, ?_, hmem⟩
-  simp [hne]
+  refine .intro _ (.intro ?_ hmem); simp [hne]
 
 /-- Signed 512-PK partition function matching `(fxshr pk 9)` in `lib/db/dw_live_bridge.aln`:
     floor division by 512 (`Int.ediv pk 512`), with partition bounds `[key * 512, key * 512 + 511]`. -/
@@ -8160,8 +7247,7 @@ def dwPart (pk : Int) : Int := pk / 512
 theorem dw_partition_cover_and_disjoint (pk1 pk2 : Int) :
     (dwPart pk1 * 512 ≤ pk1 ∧ pk1 ≤ dwPart pk1 * 512 + 511) ∧
     (dwPart pk1 = dwPart pk2 ↔ dwPart pk1 * 512 ≤ pk2 ∧ pk2 ≤ dwPart pk1 * 512 + 511) := by
-  simp only [dwPart]
-  omega
+  simp only [dwPart]; omega
 
 /-- Snapshot header metadata checked by `validate-next` in `lib/db/dw_live_bridge.aln`. -/
 structure DwSnapMeta where
@@ -8207,9 +7293,7 @@ private theorem foldl_agg_congr (f g : Int → Option Int) (ks : List Int) (acc 
   induction ks generalizing acc with
   | nil => rfl
   | cons k rest ih =>
-    simp only [List.foldl_cons]
-    have hk : f k = g k := h k (List.mem_cons_self ..)
-    rw [hk]
+    simp only [List.foldl_cons]; have hk : f k = g k := h k (List.mem_cons_self ..); rw [hk]
     exact ih _ (fun x hx => h x (List.mem_cons_of_mem k hx))
 
 /-- 32.9 Incremental dirty-partition rebuild exact parity: if every key whose value changed
@@ -8219,20 +7303,14 @@ theorem dw_incremental_dirty_rebuild_exact_parity (oldSnap newSnap : Int → Opt
     (ks : List Int) (dirty : Int → Bool)
     (hdirty : ∀ k ∈ ks, oldSnap k ≠ newSnap k → dirty (dwPart k) = true) :
     ∀ p, dwIncPartAgg oldSnap newSnap ks dirty p = dwPartAgg newSnap ks p := by
-  intro p
-  simp only [dwIncPartAgg]
+  intro p; simp only [dwIncPartAgg]
   cases hd : dirty p with
   | true => rfl
   | false =>
-    simp only [Bool.false_eq_true, ↓reduceIte, dwPartAgg]
-    apply foldl_agg_congr
-    intro k hk
-    simp only [List.mem_filter, beq_iff_eq] at hk
-    by_cases heq : oldSnap k = newSnap k
+    simp only [Bool.false_eq_true, reduceIte, dwPartAgg]; apply foldl_agg_congr; intro k hk
+    simp only [List.mem_filter, beq_iff_eq] at hk; by_cases heq : oldSnap k = newSnap k
     · exact heq
-    · have hdp := hdirty k hk.1 heq
-      rw [hk.2] at hdp
-      exact absurd hdp (by simp [hd])
+    . have hdp := hdirty k hk.1 heq; rw [hk.2] at hdp; exact absurd hdp (by simp [hd])
 
 /-! ==========================================================================
     Section 33. Modular Import-Graph Allowlist & Affine Wasm Staging
@@ -8258,9 +7336,7 @@ theorem import_allowlist_transitive_closure (g : ImpGraph) (allowed : String →
     (hclosed : allowlistClosed g allowed) {a b : String}
     (ha : allowed a) (hreach : ImpReach g a b) :
     allowed b := by
-  induction hreach with
-  | direct h => exact hclosed _ ha _ h
-  | step h1 _ ih => exact ih (hclosed _ ha _ h1)
+  induction hreach with | direct h => exact hclosed _ ha _ h | step h1 _ ih => exact ih (hclosed _ ha _ h1)
 
 /-- 33.2 Heavy optional modules (`dw.*`, `acr_raft`, `db.ai_memory`, etc.) outside
     a closed core allowlist are unreachable in ANY number of hops from any core/lite module. -/
@@ -8331,16 +7407,13 @@ theorem wasm_commit_dup_pk_atomic_abort (snap : WasmSnap) (buf : WasmStageBuf)
     (hne : buf.rows ≠ [])
     (hdup : ¬ (buf.rows.map (·.pk)).Nodup ∨ ∃ r ∈ buf.rows, (snap r.pk).isSome = true) :
     wasmCommit snap buf = none := by
-  simp only [wasmCommit]
-  by_cases hp : buf.poisoned = true
+  simp only [wasmCommit]; by_cases hp : buf.poisoned = true
   · simp [hp]
   · have hneB : buf.rows.isEmpty = false := by cases h : buf.rows <;> simp_all
-    simp only [hp, hneB, Bool.false_eq_true, ↓reduceIte]
-    split
+    simp only [hp, hneB, Bool.false_eq_true, reduceIte]; split
     · rfl
     · have hconf : wasmHasConflict snap buf.rows = true := by
-        simp only [wasmHasConflict, Bool.or_eq_true, Bool.not_eq_true', decide_eq_false_iff_not,
-                   List.any_eq_true]
+        simp only [wasmHasConflict, Bool.or_eq_true, Bool.not_eq_true', decide_eq_false_iff_not, List.any_eq_true]
         exact hdup
       simp [hconf]
 
@@ -8362,9 +7435,7 @@ def wasmStageRowCheck (ptr idx : Int) : Bool :=
 theorem wasm_stage_row_rejects_null_misaligned_oob (ptr idx : Int)
     (hok : wasmStageRowCheck ptr idx = true) :
     ptr > 0 ∧ ptr % 8 = 0 ∧ 0 ≤ idx ∧ idx < 200000 ∧ ptr + (idx + 1) * 24 ≤ 4294967296 := by
-  simp only [wasmStageRowCheck, wasmRowSpanOk, Bool.and_eq_true, decide_eq_true_eq,
-             beq_iff_eq] at hok
-  omega
+  simp only [wasmStageRowCheck, wasmRowSpanOk, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hok; omega
 
 /-- 33.8 Non-overlapping 24-byte host staging spans: distinct valid row indices write to
     completely disjoint 24-byte regions of wasm32 linear memory. -/
@@ -8482,14 +7553,11 @@ private theorem w13_stage_fit_words_le (cap s : Nat) (hcap : 64 ≤ cap) :
     w13StageWords (w13StageFit cap s) ≤ (cap / 8) * 512 := by
   induction s using Nat.strongRecOn with
   | ind n ih =>
-    rw [w13StageFit]
-    split
-    · rename_i h
-      rcases h with hle | hfit
+    rw [w13StageFit]; split
+    . rename_i h; rcases h with hle | hfit
       · unfold w13StageWords; omega
       · exact hfit
-    · rename_i h
-      have hgt : 16 < n := by omega
+    . rename_i h; have hgt : 16 < n := by omega
       exact ih (n / 2) (by omega)
 
 /-- 34.1 Read-your-writes: an unfenced `pager-open-wb` put is immediately visible to `pager-get`. -/
@@ -8524,10 +7592,7 @@ theorem w13_wb_flush_idempotent (s : W13WbPager) :
     produces the exact same aggregate sum. -/
 theorem w13_wb_scan_range_flush_equiv (s : W13WbPager) (ks : List Int) (hok : s.err = 0) :
     w13WbRangeSum (w13WbFlush s) ks = w13WbRangeSum s ks := by
-  induction ks with
-  | nil => rfl
-  | cons k rest ih =>
-    simp [w13WbRangeSum, w13_wb_flush_get_equiv s k hok, ih]
+  induction ks with | nil => rfl | cons k rest ih => simp [w13WbRangeSum, w13_wb_flush_get_equiv s k hok, ih]
 
 /-- 34.7 `nowal-group` crash barrier: a failed `fdatasync` sets `PG-ERR-IO` and short-circuits
     BEFORE writing or syncing `pager.wal`. -/
@@ -8562,14 +7627,11 @@ theorem w13_pager_wb_pool_budget (cap s0 : Nat) (_hcap : 8 ≤ cap) :
     7 * cap / 8 ≤ w13LiveFrames cap s0 ∧
     w13StageBytes cap s0 ≤ cap * 512 := by
   have hsf : w13StageFrames cap s0 ≤ cap / 8 := by
-    unfold w13StageFrames w13StageSize
-    by_cases h64 : cap < 64
+    unfold w13StageFrames w13StageSize; by_cases h64 : cap < 64
     · simp [h64]
-    · simp only [h64, ↓reduceIte]
-      split
+    . simp only [h64, reduceIte]; split
       · omega
-      · have hw := w13_stage_fit_words_le cap s0 (by omega)
-        omega
+      . have hw := w13_stage_fit_words_le cap s0 (by omega); omega
   refine ⟨hsf, ?_, ?_, ?_⟩
   · unfold w13LiveFrames; omega
   · unfold w13LiveFrames; omega
@@ -8649,8 +7711,7 @@ theorem w13_wasm_wal_nonconsecutive_lsn_rejected (snap : Int → Option Int) (la
     (f : W13WasmWalFrame) (rest : List W13WasmWalFrame)
     (hhdr : f.hdrCrcOk = true) (hneq : f.lsn ≠ lastLsn + 1) :
     w13WasmReplayFrames snap lastLsn (f :: rest) = none := by
-  have hb : (f.lsn != lastLsn + 1) = true := bne_iff_ne.mpr hneq
-  simp [w13WasmReplayFrames, hhdr, hb]
+  have hb : (f.lsn != lastLsn + 1) = true := bne_iff_ne.mpr hneq; simp [w13WasmReplayFrames, hhdr, hb]
 
 /-- 35.2 Max-LSN boundary: once `lastLsn = DB-U60-MAX`, no further frame can be replayed. -/
 theorem w13_wasm_wal_max_lsn_boundary_rejected (snap : Int → Option Int)
@@ -8669,8 +7730,7 @@ theorem w13_wasm_wal_mid_stream_payload_crc_fails_closed (snap : Int → Option 
     (f : W13WasmWalFrame) (rest : List W13WasmWalFrame)
     (hhdr : f.hdrCrcOk = true) (hcomp : f.complete = true) (hbad : f.payloadCrcOk = false) :
     w13WasmReplayFrames snap lastLsn (f :: rest) = none := by
-  unfold w13WasmReplayFrames
-  simp [hhdr, hcomp, hbad]
+  unfold w13WasmReplayFrames; simp [hhdr, hcomp, hbad]
 
 /-- 35.5 Torn-tail prefix recovery: a valid consecutive prefix followed by an incomplete final frame
     (valid header CRC & next LSN, `complete = false`) recovers the exact prefix state and LSN. -/
@@ -8684,19 +7744,16 @@ theorem w13_wasm_wal_torn_tail_recovers_exact_prefix (snap : Int → Option Int)
   induction pref generalizing snap lastLsn with
   | nil =>
     have hne : (lastLsn == W13_U60_MAX) = false := beq_false_of_ne (Nat.ne_of_lt (by simpa using tlt))
-    have hlsn : (tail.lsn != lastLsn + 1) = false := by
-      simp [bne, tlsn]
+    have hlsn : (tail.lsn != lastLsn + 1) = false := by simp [bne, tlsn]
     simp [w13WasmReplayFrames, w13ApplyWasmFrames, thdr, hne, hlsn, tinc]
   | cons f rest ih =>
     rcases hpref with ⟨fhdr, fcomp, fpay, flt, flsn, hrest⟩
     have hne : (lastLsn == W13_U60_MAX) = false := beq_false_of_ne (Nat.ne_of_lt flt)
     have hflsn : (f.lsn != lastLsn + 1) = false := by simp [bne, flsn]
     simp only [List.cons_append, w13WasmReplayFrames, w13ApplyWasmFrames,
-               fhdr, hne, hflsn, fcomp, fpay, Bool.not_true, Bool.false_or, Bool.false_eq_true,
-               ↓reduceIte]
+               fhdr, hne, hflsn, fcomp, fpay, Bool.not_true, Bool.false_or, Bool.false_eq_true, reduceIte]
     simp only [List.length_cons] at tlt tlsn
-    have h1 := ih (w13ApplyWasmOps snap f.ops) f.lsn hrest
-      (by omega) (by omega)
+    have h1 := ih (w13ApplyWasmOps snap f.ops) f.lsn hrest (by omega) (by omega)
     simpa [flsn, Nat.add_assoc, Nat.add_comm, Nat.add_left_comm] using h1
 
 /-- 35.6 Corrupt mandatory checkpoint base fails closed before replaying any tail frames. -/
@@ -8718,8 +7775,7 @@ theorem w13_wasm_wal_checkpoint_tail_equiv (base : Int → Option Int) (baseLsn 
     have hne : (baseLsn == W13_U60_MAX) = false := beq_false_of_ne (Nat.ne_of_lt flt)
     have hflsn : (f.lsn != baseLsn + 1) = false := by simp [bne, flsn]
     simp only [List.cons_append, w13WasmReplayFrames, w13ApplyWasmFrames,
-               fhdr, hne, hflsn, fcomp, fpay, Bool.not_true, Bool.false_or, Bool.false_eq_true,
-               ↓reduceIte]
+               fhdr, hne, hflsn, fcomp, fpay, Bool.not_true, Bool.false_or, Bool.false_eq_true, reduceIte]
     have h1 := ih (w13ApplyWasmOps base f.ops) f.lsn hrest
     simpa [flsn, Nat.add_assoc, Nat.add_comm, Nat.add_left_comm] using h1
 
@@ -8772,20 +7828,15 @@ def w13UpdateBalanceRow (s : W13AccSnap) (pk code bal : Int) : W13AccSnap :=
 
 private theorem w13_put_account_row_coherent (s : W13AccSnap) (pk code bal : Int)
     (h : w13AccCoherent s) : w13AccCoherent (w13PutAccountRow s pk code bal) := by
-  rcases h with ⟨hpk, hcode⟩
-  constructor
-  · intro k
-    by_cases hk : k = pk
+  cases h; rename_i hpk hcode; constructor
+  . intro k; by_cases hk : k = pk
     · subst hk; simp [w13PutAccountRow]
     · simp [w13PutAccountRow, hk, hpk k]
-  · intro c k
-    by_cases hk : k = pk
-    · subst hk
-      by_cases hc : c = code
+  . intro c k; by_cases hk : k = pk
+    . subst hk; by_cases hc : c = code
       · subst hc; simp [w13PutAccountRow]
-      · have h1 : (c == code) = false := beq_false_of_ne hc
-        have h2 : (code == c) = false := beq_false_of_ne (Ne.symm hc)
-        simp [w13PutAccountRow, h1, h2]
+      . have h1 : (c == code) = false := beq_false_of_ne hc
+        have h2 : (code == c) = false := beq_false_of_ne (Ne.symm hc); simp [w13PutAccountRow, h1, h2]
     · simp [w13PutAccountRow, hk, hcode c k]
 
 /-- 35.8 `insert-integer-row` preserves exact primary and secondary index parity on both
@@ -8795,21 +7846,14 @@ theorem w13_wasm_acc_insert_integer_row_preserves_parity (s : W13AccSnap) (pk co
     w13AccCoherent (w13InsertIntegerRow s pk code bal) := by
   unfold w13InsertIntegerRow w13TryInsertIntegerRow
   cases hrow : s.rows pk with
-  | some p =>
-    simp only [Option.isSome_some, ↓reduceIte]
-    exact w13_put_account_row_coherent s pk code bal h
+  | some p => simp only [Option.isSome_some, reduceIte]; exact w13_put_account_row_coherent s pk code bal h
   | none =>
-    simp only [Option.isSome_none, Bool.false_eq_true, ↓reduceIte]
-    rcases h with ⟨hpk, hcode⟩
-    constructor
-    · intro k
-      by_cases hk : k = pk
+    simp only [Option.isSome_none, Bool.false_eq_true, reduceIte]; cases h; rename_i hpk hcode; constructor
+    . intro k; by_cases hk : k = pk
       · subst hk; simp
       · simp [hk, hpk k]
-    · intro c k
-      by_cases hk : k = pk
-      · subst hk
-        by_cases hc : c = code
+    . intro c k; by_cases hk : k = pk
+      . subst hk; by_cases hc : c = code
         · subst hc; simp
         · have hprev : s.codeIdx c k = false := by simpa [hrow] using hcode c k
           simp [hc, Ne.symm hc, hprev]
@@ -8822,25 +7866,17 @@ theorem w13_wasm_acc_update_balance_row_preserves_parity (s : W13AccSnap) (pk co
     w13AccCoherent (w13UpdateBalanceRow s pk code bal) := by
   unfold w13UpdateBalanceRow w13TryUpdateBalanceRow
   cases hrow : s.rows pk with
-  | none =>
-    exact w13_put_account_row_coherent s pk code bal h
+  | none => exact w13_put_account_row_coherent s pk code bal h
   | some p =>
-    rcases p with ⟨oldCode, oldBal⟩
-    by_cases hc : oldCode = code
-    · subst hc
-      simp only [beq_self_eq_true, ↓reduceIte]
-      rcases h with ⟨hpk, hcode⟩
-      constructor
-      · intro k
-        by_cases hk : k = pk
+    cases p; rename_i oldCode oldBal; by_cases hc : oldCode = code
+    . subst hc; simp only [beq_self_eq_true, reduceIte]; cases h; rename_i hpk hcode; constructor
+      . intro k; by_cases hk : k = pk
         · subst hk; simpa [hrow] using hpk k
         · simp [hk, hpk k]
-      · intro c k
-        by_cases hk : k = pk
+      . intro c k; by_cases hk : k = pk
         · subst hk; simpa [hrow] using hcode c k
         · simp [hk, hcode c k]
-    · have hbc : (oldCode == code) = false := beq_false_of_ne hc
-      simp only [hbc, Bool.false_eq_true, ↓reduceIte]
+    . have hbc : (oldCode == code) = false := beq_false_of_ne hc; simp only [hbc, Bool.false_eq_true, reduceIte]
       exact w13_put_account_row_coherent s pk code bal h
 
 /-- 35.10 When PK exists with unchanged code, `try-update-balance-row` succeeds, reuses both
@@ -8951,8 +7987,7 @@ theorem w13_direct_items_pipelined_role_attach_never_skips_repl (s : W13DirectNo
   · simp [w13DirectStep, hprim, hnew]
   · simp only [w13DirectStep, hprim, Bool.not_true, Bool.false_eq_true, ↓reduceIte, w13KeepFols]
     exact List.length_filter_le _ _
-  · intro hnil
-    simp [w13DirectStep, hprim, w13KeepFols, hnil]
+  . intro hnil; simp [w13DirectStep, hprim, w13KeepFols, hnil]
 
 /-- 36.3 Once demoted (`isPrimary = false`), any tail of `opPut` items in the same batch leaves
     `kv` unchanged and answers status 8 for every put. -/
@@ -8989,8 +8024,7 @@ theorem w13_member_stale_epoch_fenced (cur : W13MemberSt) (expEpoch : Nat) (want
     w13PlanMember cur expEpoch want = (cur, 3) := by
   have h1 : (want == []) = false := beq_false_of_ne hne
   have h2 : (want == cur.members) = false := beq_false_of_ne hdiff
-  have h3 : (expEpoch != cur.epoch) = true := bne_iff_ne.mpr hstale
-  simp [w13PlanMember, h1, h2, h3]
+  have h3 : (expEpoch != cur.epoch) = true := bne_iff_ne.mpr hstale; simp [w13PlanMember, h1, h2, h3]
 
 /-- 36.5 Strict epoch monotonicity: any accepted non-idempotent membership transition strictly
     increments `epoch` by 1. -/
@@ -9004,16 +8038,14 @@ theorem w13_member_epoch_strictly_monotone (cur : W13MemberSt) (expEpoch : Nat) 
   simp only [h1, h2, Bool.false_eq_true, ↓reduceIte] at hok ⊢
   by_cases hep : expEpoch = cur.epoch
   · subst hep; simp
-  · have h3 : (expEpoch != cur.epoch) = true := bne_iff_ne.mpr hep
-    simp [h3] at hok
+  . have h3 : (expEpoch != cur.epoch) = true := bne_iff_ne.mpr hep; simp [h3] at hok
 
 /-- 36.6 Idempotent replay: replaying an already-applied membership change (`want = cur.members`)
     returns status 0 and leaves both `epoch` and `members` unchanged. -/
 theorem w13_member_repeat_idempotent (cur : W13MemberSt) (expEpoch : Nat)
     (hne : cur.members ≠ []) :
     w13PlanMember cur expEpoch cur.members = (cur, 0) := by
-  have h1 : (cur.members == []) = false := beq_false_of_ne hne
-  simp [w13PlanMember, h1]
+  have h1 : (cur.members == []) = false := beq_false_of_ne hne; simp [w13PlanMember, h1]
 
 private theorem w13_nodup_subset_len_le {α : Type} [DecidableEq α] :
     ∀ (xs ys : List α), xs.Nodup → (∀ x, x ∈ xs → x ∈ ys) → xs.length ≤ ys.length := by
@@ -9021,8 +8053,7 @@ private theorem w13_nodup_subset_len_le {α : Type} [DecidableEq α] :
   induction xs with
   | nil => intro _ _ _; simp
   | cons a rest ih =>
-    intro ys hnd hsub
-    rw [List.nodup_cons] at hnd
+    intro ys hnd hsub; rw [List.nodup_cons] at hnd
     have ha : a ∈ ys := hsub a (List.mem_cons_self ..)
     have hrest_sub : ∀ x, x ∈ rest → x ∈ ys.erase a := by
       intro x hx
@@ -9031,10 +8062,8 @@ private theorem w13_nodup_subset_len_le {α : Type} [DecidableEq α] :
     have hle := ih (ys.erase a) hnd.2 hrest_sub
     have hlen_er : (ys.erase a).length + 1 = ys.length := by
       have := List.length_erase_of_mem ha
-      have hpos : 0 < ys.length := List.length_pos_of_mem ha
-      omega
-    simp only [List.length_cons]
-    omega
+      have hpos : 0 < ys.length := List.length_pos_of_mem ha; omega
+    simp only [List.length_cons]; omega
 
 /-- 36.7 Majority quorum intersection: any two strict majorities of a replica set `members`
     share at least one common replica. -/
@@ -9047,19 +8076,13 @@ theorem w13_member_quorum_majority_intersection (members q1 q2 : List Nat)
   · exact hdisj
   · exfalso
     have hnd_app : (q1 ++ q2).Nodup := by
-      rw [List.nodup_append]
-      refine ⟨hnd1, hnd2, ?_⟩
-      intro a ha b hb hab
-      subst hab
-      exact hdisj ⟨a, ha, hb⟩
+      rw [List.nodup_append]; refine .intro hnd1 (.intro hnd2 ?_); intro a ha b hb hab; subst hab
+      exact hdisj (.intro a (.intro ha hb))
     have hsub_app : ∀ x, x ∈ q1 ++ q2 → x ∈ members := by
-      intro x hx
-      rcases List.mem_append.mp hx with h1 | h2
+      intro x hx; rcases List.mem_append.mp hx with h1 | h2
       · exact hsub1 x h1
       · exact hsub2 x h2
-    have hle := w13_nodup_subset_len_le (q1 ++ q2) members hnd_app hsub_app
-    rw [List.length_append] at hle
-    omega
+    have hle := w13_nodup_subset_len_le (q1 ++ q2) members hnd_app hsub_app; rw [List.length_append] at hle; omega
 
 /-- Follower snapshot-install state (`plan-install` phases 0, 1, 2 in `acr_dist_alnr_node.aln`). -/
 structure W13SnapInstallSt where
@@ -9088,24 +8111,19 @@ private theorem w13_apply_chunk_rows_lookup (m : Int → Option Int) (chunk : Li
   induction chunk generalizing m with
   | nil => simp [w13ApplyChunkRows]
   | cons p rest ih =>
-    rcases p with ⟨pk, v⟩
-    simp only [w13ApplyChunkRows, List.reverse_cons, ih]
-    rw [List.find?_append]
+    cases p; rename_i pk v; simp only [w13ApplyChunkRows, List.reverse_cons, ih]; rw [List.find?_append]
     cases hfind : List.find? (fun x => k == x.1) rest.reverse with
     | some q => simp
     | none =>
-      simp only [Option.none_or, List.find?_cons, List.find?_nil]
-      by_cases hk : k = pk
+      simp only [Option.none_or, List.find?_cons, List.find?_nil]; by_cases hk : k = pk
       · subst hk; simp
-      · have hb : (k == pk) = false := beq_false_of_ne hk
-        simp [hb]
+      . have hb : (k == pk) = false := beq_false_of_ne hk; simp [hb]
 
 /-- 36.8 `OP_SNAP_CHUNK` idempotent install: applying the same snapshot chunk twice produces the
     exact same row map and `seq = 0` as applying it once. -/
 theorem w13_snap_chunk_install_idempotent (s : W13SnapInstallSt) (chunk : List (Int × Int)) :
     w13InstallPhase1Chunk (w13InstallPhase1Chunk s chunk) chunk = w13InstallPhase1Chunk s chunk := by
-  simp only [w13InstallPhase1Chunk, W13SnapInstallSt.mk.injEq, true_and]
-  funext k
+  simp only [w13InstallPhase1Chunk, W13SnapInstallSt.mk.injEq, true_and]; funext k
   rw [w13_apply_chunk_rows_lookup, w13_apply_chunk_rows_lookup]
   cases List.find? (fun p => k == p.1) chunk.reverse <;> rfl
 
@@ -9120,8 +8138,7 @@ theorem w13_snap_half_installed_non_promotable (s : W13SnapInstallSt) (chunk : L
     (committedSeq : Nat) :
     ¬ w13CanPromote (w13InstallPhase1Chunk s chunk).seq committedSeq := by
   intro ⟨hpos, hge⟩
-  simp [w13InstallPhase1Chunk] at hge
-  omega
+  simp [w13InstallPhase1Chunk] at hge; omega
 
 /-! ==========================================================================
     SECTION 37: Distributed AQL Scatter-Gather Pushdown Merge Soundness
@@ -9135,8 +8152,7 @@ def w13ClampLo (lo : Int) : Int := if lo < 0 then 0 else lo
     `pk ∈ [lo, hi]` iff `pk ∈ [clampLo lo, hi]`. -/
 theorem w13_aql_scan_neg_lo_clamp_equiv (lo hi pk : Int) (hpk : 0 ≤ pk) :
     (lo ≤ pk ∧ pk ≤ hi) ↔ (w13ClampLo lo ≤ pk ∧ pk ≤ hi) := by
-  unfold w13ClampLo
-  split <;> omega
+  unfold w13ClampLo; split <;> omega
 
 /-- Sorted 2-way merge under a comparison key `le`. -/
 def w13MergeBy {α : Type} (le : α → α → Bool) : List α → List α → List α
@@ -9167,38 +8183,27 @@ theorem w13_aql_scan_filter_union_equiv (p : (Int × Int) → Bool)
     induction ys with
     | nil => simp [w13_merge_by_nil_right]
     | cons y ys ihy =>
-      rcases hxs with ⟨hxle, hxs'⟩
-      rcases hys with ⟨hyle, hys'⟩
-      simp only [w13MergeBy]
-      by_cases hxy : x.1 ≤ y.1
-      · simp only [decide_eq_true hxy, ↓reduceIte, List.filter_cons]
-        cases hpx : p x <;> cases hpy : p y
+      cases hxs; rename_i hxle hxs'; cases hys; rename_i hyle hys'; simp only [w13MergeBy]; by_cases hxy : x.1 <= y.1
+      . simp only [decide_eq_true hxy, reduceIte, List.filter_cons]; cases hpx : p x <;> cases hpy : p y
         · simpa [hpx, hpy] using ihx (y :: ys) hxs' ⟨hyle, hys'⟩
         · simpa [hpx, hpy] using ihx (y :: ys) hxs' ⟨hyle, hys'⟩
-        · simp only [Bool.false_eq_true, ↓reduceIte]
-          have h1 := ihx (y :: ys) hxs' ⟨hyle, hys'⟩
-          simp only [List.filter_cons, hpy, Bool.false_eq_true, ↓reduceIte] at h1
+        . simp only [Bool.false_eq_true, reduceIte]; have h1 := ihx (y :: ys) hxs' (.intro hyle hys')
+          simp only [List.filter_cons, hpy, Bool.false_eq_true, reduceIte] at h1
           cases hysf : ys.filter p with
-          | nil =>
-            rw [hysf, w13_merge_by_nil_right] at h1
-            rw [w13_merge_by_nil_right, h1]
+          | nil => rw [hysf, w13_merge_by_nil_right] at h1; rw [w13_merge_by_nil_right, h1]
           | cons y' ys' =>
             have hy'mem : y' ∈ ys := (List.mem_filter.mp (by rw [hysf]; exact List.mem_cons_self ..)).1
-            have hle' : x.1 ≤ y'.1 := Int.le_trans hxy (hyle y' hy'mem)
-            simp only [w13MergeBy, decide_eq_true hle', ↓reduceIte]
-            rw [hysf] at h1
+            have hle' : x.1 <= y'.1 := Int.le_trans hxy (hyle y' hy'mem)
+            simp only [w13MergeBy, decide_eq_true hle', reduceIte]; rw [hysf] at h1
             exact congrArg (x :: ·) h1
-        · simp only [↓reduceIte, w13MergeBy, decide_eq_true hxy]
-          have h1 := ihx (y :: ys) hxs' ⟨hyle, hys'⟩
-          simp only [List.filter_cons, hpy, ↓reduceIte] at h1
+        . simp only [reduceIte, w13MergeBy, decide_eq_true hxy]; have h1 := ihx (y :: ys) hxs' (.intro hyle hys')
+          simp only [List.filter_cons, hpy, reduceIte] at h1
           exact congrArg (x :: ·) h1
-      · have hxyf : decide (x.1 ≤ y.1) = false := decide_eq_false hxy
-        simp only [hxyf, Bool.false_eq_true, ↓reduceIte, List.filter_cons]
-        cases hpx : p x <;> cases hpy : p y
+      . have hxyf : decide (x.1 <= y.1) = false := decide_eq_false hxy
+        simp only [hxyf, Bool.false_eq_true, reduceIte, List.filter_cons]; cases hpx : p x <;> cases hpy : p y
         · simpa [hpx, hpy] using ihy hys'
-        · simp only [Bool.false_eq_true, ↓reduceIte]
-          have h1 := ihy hys'
-          simp only [List.filter_cons, hpx, Bool.false_eq_true, ↓reduceIte] at h1
+        . simp only [Bool.false_eq_true, reduceIte]; have h1 := ihy hys'
+          simp only [List.filter_cons, hpx, Bool.false_eq_true, reduceIte] at h1
           cases hxsf : xs.filter p with
           | nil =>
             rw [hxsf] at h1
@@ -9207,13 +8212,11 @@ theorem w13_aql_scan_filter_union_equiv (p : (Int × Int) → Bool)
           | cons x' xs' =>
             have hx'mem : x' ∈ xs := (List.mem_filter.mp (by rw [hxsf]; exact List.mem_cons_self ..)).1
             have hnotle : ¬ (x'.1 ≤ y.1) := by have := hxle x' hx'mem; omega
-            simp only [w13MergeBy, decide_eq_false hnotle, Bool.false_eq_true, ↓reduceIte]
-            rw [hxsf] at h1
+            simp only [w13MergeBy, decide_eq_false hnotle, Bool.false_eq_true, reduceIte]; rw [hxsf] at h1
             exact congrArg (y :: ·) h1
         · simpa [hpx, hpy] using ihy hys'
-        · simp only [↓reduceIte, w13MergeBy, hxyf, Bool.false_eq_true]
-          have h1 := ihy hys'
-          simp only [List.filter_cons, hpx, ↓reduceIte] at h1
+        . simp only [reduceIte, w13MergeBy, hxyf, Bool.false_eq_true]; have h1 := ihy hys'
+          simp only [List.filter_cons, hpx, reduceIte] at h1
           exact congrArg (y :: ·) h1
 
 /-- Mergeable partial aggregate (`DaqPart` in `lib/db/acr_dist_aql_push.aln`). -/
@@ -9255,27 +8258,19 @@ def w13DaqPartMerge (a b : W13DaqPart) : W13DaqPart :=
     minV  := w13OptMin a.minV b.minV
     maxV  := w13OptMax a.maxV b.maxV }
 
-private theorem w13_opt_min_assoc (a b c : Option Int) :
-    w13OptMin (w13OptMin a b) c = w13OptMin a (w13OptMin b c) := by
-  cases a <;> cases b <;> cases c <;> simp [w13OptMin]
-  repeat' split
+private theorem w13_opt_min_assoc (a b c : Option Int) : w13OptMin (w13OptMin a b) c = w13OptMin a (w13OptMin b c) := by
+  cases a <;> cases b <;> cases c <;> simp [w13OptMin]; repeat' split
   all_goals omega
 
-private theorem w13_opt_max_assoc (a b c : Option Int) :
-    w13OptMax (w13OptMax a b) c = w13OptMax a (w13OptMax b c) := by
-  cases a <;> cases b <;> cases c <;> simp [w13OptMax]
-  repeat' split
+private theorem w13_opt_max_assoc (a b c : Option Int) : w13OptMax (w13OptMax a b) c = w13OptMax a (w13OptMax b c) := by
+  cases a <;> cases b <;> cases c <;> simp [w13OptMax]; repeat' split
   all_goals omega
 
-private theorem w13_opt_min_comm (a b : Option Int) :
-    w13OptMin a b = w13OptMin b a := by
-  cases a <;> cases b <;> simp [w13OptMin]
-  split <;> split <;> omega
+private theorem w13_opt_min_comm (a b : Option Int) : w13OptMin a b = w13OptMin b a := by
+  cases a <;> cases b <;> simp [w13OptMin]; split <;> split <;> omega
 
-private theorem w13_opt_max_comm (a b : Option Int) :
-    w13OptMax a b = w13OptMax b a := by
-  cases a <;> cases b <;> simp [w13OptMax]
-  split <;> split <;> omega
+private theorem w13_opt_max_comm (a b : Option Int) : w13OptMax a b = w13OptMax b a := by
+  cases a <;> cases b <;> simp [w13OptMax]; split <;> split <;> omega
 
 /-- 37.3 Associativity of distributed `GROUP BY` partial aggregate merge. -/
 theorem w13_aql_part_merge_assoc (a b c : W13DaqPart) :
@@ -9322,10 +8317,8 @@ theorem w13_aql_part_merge_homomorphism (xs ys : List (Option Int)) :
                  Int.add_assoc a.sum b.sum v,
                  w13_opt_min_assoc a.minV b.minV (some v),
                  w13_opt_max_assoc a.maxV b.maxV (some v)⟩
-      rw [hstep]
-      exact ih a (w13DaqPartStep b z)
-  rw [List.foldl_append]
-  have h0 := hgen (xs.foldl w13DaqPartStep w13DaqPartEmpty) w13DaqPartEmpty ys
+      rw [hstep]; exact ih a (w13DaqPartStep b z)
+  rw [List.foldl_append]; have h0 := hgen (xs.foldl w13DaqPartStep w13DaqPartEmpty) w13DaqPartEmpty ys
   have hright : w13DaqPartMerge (xs.foldl w13DaqPartStep w13DaqPartEmpty) w13DaqPartEmpty =
                 xs.foldl w13DaqPartStep w13DaqPartEmpty := by
     rw [w13_aql_part_merge_comm, w13_aql_part_merge_empty_left]
@@ -9346,23 +8339,16 @@ private theorem w13_merge_take_gen {α : Type} (le : α → α → Bool) :
       | zero => omega
       | succ m' =>
         cases a with
-        | nil =>
-          simp only [List.take_nil, w13MergeBy, List.take_take]
-          rw [Nat.min_eq_left hm]
+        | nil => simp only [List.take_nil, w13MergeBy, List.take_take]; rw [Nat.min_eq_left hm]
         | cons x xs =>
           cases b with
-          | nil =>
-            simp only [List.take_nil, w13_merge_by_nil_right, List.take_take]
-            rw [Nat.min_eq_left hn]
+          | nil => simp only [List.take_nil, w13_merge_by_nil_right, List.take_take]; rw [Nat.min_eq_left hn]
           | cons y ys =>
-            simp only [List.take_succ_cons, w13MergeBy]
-            split
-            · simp only [List.take_succ_cons]
-              congr 1
+            simp only [List.take_succ_cons, w13MergeBy]; split
+            . simp only [List.take_succ_cons]; congr 1
               have := ih n' (m' + 1) xs (y :: ys) (by omega) (by omega)
               simpa [List.take_succ_cons] using this
-            · simp only [List.take_succ_cons]
-              congr 1
+            . simp only [List.take_succ_cons]; congr 1
               have := ih (n' + 1) m' (x :: xs) ys (by omega) (by omega)
               simpa [List.take_succ_cons] using this
 
@@ -9382,8 +8368,7 @@ private theorem w13_merge_by_length {α : Type} (le : α → α → Bool) (a b :
     induction b with
     | nil => simp [w13MergeBy]
     | cons y ys ihy =>
-      simp only [w13MergeBy]
-      split
+      simp only [w13MergeBy]; split
       · simp [ihx (y :: ys)]; omega
       · simp [ihy]; omega
 
@@ -9417,18 +8402,14 @@ theorem w13_aql_rrf_rank_strict_antitone (S w rrfK r1 r2 : Nat)
   have hab : rrfK + r1 < rrfK + r2 := by omega
   refine ⟨⟨ha, hab⟩, Nat.mul_lt_mul_of_pos_left hab hw, ?_, ?_⟩
   · unfold w13RrfScaled
-    have h1 : S / (rrfK + r2) * (rrfK + r1) ≤ S / (rrfK + r2) * (rrfK + r2) :=
-      Nat.mul_le_mul_left _ (by omega)
+    have h1 : S / (rrfK + r2) * (rrfK + r1) <= S / (rrfK + r2) * (rrfK + r2) := Nat.mul_le_mul_left _ (by omega)
     have h2 : S / (rrfK + r2) * (rrfK + r2) ≤ S := Nat.div_mul_le_self S (rrfK + r2)
     exact (Nat.le_div_iff_mul_le ha).mpr (Nat.le_trans h1 h2)
-  · intro hS
-    unfold w13RrfScaled
-    have hq : rrfK + r1 ≤ S / (rrfK + r2) := (Nat.le_div_iff_mul_le hb).mpr hS
+  . intro hS; unfold w13RrfScaled; have hq : rrfK + r1 <= S / (rrfK + r2) := (Nat.le_div_iff_mul_le hb).mpr hS
     have h1 : (S / (rrfK + r2) + 1) * (rrfK + r1) ≤ S / (rrfK + r2) * (rrfK + r1 + 1) := by
       rw [Nat.add_mul, Nat.one_mul, Nat.mul_add (S / (rrfK + r2)) (rrfK + r1) 1, Nat.mul_one]
       exact Nat.add_le_add_left hq _
-    have h2 : S / (rrfK + r2) * (rrfK + r1 + 1) ≤ S / (rrfK + r2) * (rrfK + r2) :=
-      Nat.mul_le_mul_left _ (by omega)
+    have h2 : S / (rrfK + r2) * (rrfK + r1 + 1) <= S / (rrfK + r2) * (rrfK + r2) := Nat.mul_le_mul_left _ (by omega)
     have h3 : S / (rrfK + r2) * (rrfK + r2) ≤ S := Nat.div_mul_le_self S (rrfK + r2)
     exact (Nat.le_div_iff_mul_le ha).mpr (Nat.le_trans h1 (Nat.le_trans h2 h3))
 
@@ -9448,8 +8429,7 @@ theorem w13_aql_rrf_tie_break_strict_total_order :
   · intro ⟨s1, p1⟩ ⟨s2, p2⟩ h1 h2; unfold w13RrfBetter at h1 h2; omega
   · intro ⟨s1, p1⟩ ⟨s2, p2⟩ ⟨s3, p3⟩ h1 h2; unfold w13RrfBetter at h1 h2 ⊢; omega
   · intro ⟨s1, p1⟩ ⟨s2, p2⟩ hne
-    unfold w13RrfBetter
-    by_cases hs : s1 = s2
+    unfold w13RrfBetter; by_cases hs : s1 = s2
     · subst hs
       have hp : p1 ≠ p2 := fun heq => hne (by rw [heq])
       omega
@@ -9507,9 +8487,7 @@ theorem w13_htap_collapse_disjoint_fput_fdel (ops : List W13HtapOp) (pk : Int) :
     induction os generalizing c with
     | nil => intro hc k; exact hc k
     | cons op rest ih =>
-      intro hc
-      apply ih
-      intro k
+      intro hc; apply ih; intro k
       cases op with
       | put p v =>
         by_cases hk : k = p
@@ -9552,25 +8530,17 @@ theorem w13_htap_zone_prune_suppress_exact (sup : Int → Bool) (mn mx : Int) (s
     (hzone : w13StripeZoneSound st)
     (hbounds : ∀ pk, sup pk = true → mn ≤ pk ∧ pk ≤ mx) :
     (w13SuppressStripe sup mn mx st).rows = st.rows.filter (fun r => !sup r.1) := by
-  unfold w13SuppressStripe
-  by_cases hov : st.zmin ≤ mx ∧ st.zmax ≥ mn
+  unfold w13SuppressStripe; by_cases hov : st.zmin <= mx /\ st.zmax >= mn
   · simp [hov]
   · have hbf : (decide (st.zmin ≤ mx) && decide (st.zmax ≥ mn)) = false := by
       by_cases h1 : st.zmin ≤ mx
       · have h2 : ¬ (st.zmax ≥ mn) := fun h => hov ⟨h1, h⟩
         simp [h1, h2]
       · simp [h1]
-    simp only [hbf, Bool.false_eq_true, ↓reduceIte]
-    symm
-    apply List.filter_eq_self.mpr
-    intro r hr
+    simp only [hbf, Bool.false_eq_true, reduceIte]; symm; apply List.filter_eq_self.mpr; intro r hr
     cases hsup : sup r.1 with
     | false => simp
-    | true =>
-      have h1 := hzone r hr
-      have h2 := hbounds r.1 hsup
-      exfalso
-      exact hov ⟨by omega, by omega⟩
+    | true => have h1 := hzone r hr; have h2 := hbounds r.1 hsup; exfalso; exact hov (.intro (by omega) (by omega))
 
 /-- 38.5 Zero ghost rows: after `suppressStripes`, no row with `sup pk = true` survives in
     any zone-sound stripe. -/
@@ -9579,13 +8549,10 @@ theorem w13_htap_suppress_removes_all_sup_pks (sup : Int → Bool) (mn mx : Int)
     (hzones : ∀ st, st ∈ stripes → w13StripeZoneSound st)
     (hbounds : ∀ pk, sup pk = true → mn ≤ pk ∧ pk ≤ mx) :
     ∀ r, r ∈ w13AllRows (w13SuppressStripes sup mn mx stripes) → sup r.1 = false := by
-  intro r hr
-  rw [w13AllRows, w13SuppressStripes, List.mem_flatMap] at hr
-  rcases hr with ⟨st', hst', hr'⟩
-  rw [List.mem_map] at hst'
-  rcases hst' with ⟨st, hst, rfl⟩
-  rw [w13_htap_zone_prune_suppress_exact sup mn mx st (hzones st hst) hbounds] at hr'
-  rw [List.mem_filter] at hr'
+  intro r hr; rw [w13AllRows, w13SuppressStripes, List.mem_flatMap] at hr
+  cases hr; rename_i st' h1_; cases h1_; rename_i hst' hr'; rw [List.mem_map] at hst'
+  cases hst'; rename_i st h2_; cases h2_; rename_i hst h1_; subst h1_
+  rw [w13_htap_zone_prune_suppress_exact sup mn mx st (hzones st hst) hbounds] at hr'; rw [List.mem_filter] at hr'
   simpa using hr'.2
 
 /-- 38.6 Zero double-counting on upsert: suppressing all PKs in `newRows` before appending
@@ -9596,20 +8563,14 @@ theorem w13_htap_upsert_no_double_count (oldRows newRows : List (Int × Int))
     (hndOld : (oldRows.map Prod.fst).Nodup)
     (hndNew : (newRows.map Prod.fst).Nodup) :
     (((oldRows.filter fun r => !sup r.1) ++ newRows).map Prod.fst).Nodup := by
-  rw [List.map_append, List.nodup_append]
-  refine ⟨?_, hndNew, ?_⟩
+  rw [List.map_append, List.nodup_append]; refine .intro ?_ (.intro hndNew ?_)
   · have hsub : ((oldRows.filter fun r => !sup r.1).map Prod.fst).Sublist (oldRows.map Prod.fst) :=
       (List.filter_sublist).map Prod.fst
     exact hndOld.sublist hsub
-  · intro pk1 h1 pk2 h2 heq
-    subst heq
-    rw [List.mem_map] at h1 h2
-    rcases h1 with ⟨r1, hr1, rfl⟩
-    rcases h2 with ⟨r2, hr2, hpk⟩
-    rw [List.mem_filter] at hr1
-    have ht := hsup r2 hr2
-    rw [hpk] at ht
-    simp [ht] at hr1
+  . intro pk1 h1 pk2 h2 heq; subst heq; rw [List.mem_map] at h1 h2
+    cases h1; rename_i r1 h2_; cases h2_; rename_i hr1 h1_; subst h1_
+    cases h2; rename_i r2 h1_; cases h1_; rename_i hr2 hpk; rw [List.mem_filter] at hr1; have ht := hsup r2 hr2
+    rw [hpk] at ht; simp [ht] at hr1
 
 /-- Sum of integer values in a row list. -/
 def w13RowSum : List (Int × Int) → Int
@@ -9620,9 +8581,7 @@ private theorem w13_row_sum_append (a b : List (Int × Int)) :
     w13RowSum (a ++ b) = w13RowSum a + w13RowSum b := by
   induction a with
   | nil => simp [w13RowSum]
-  | cons r rest ih =>
-    rcases r with ⟨_, v⟩
-    simp [w13RowSum, ih, Int.add_assoc]
+  | cons r rest ih => cases r; rename_i _ v; simp [w13RowSum, ih, Int.add_assoc]
 
 /-- 38.7 Delete + reinsert exactness: deleting a unique existing row `(pk, oldVal)` from
     `rows` and reinserting `(pk, newVal)` preserves row count and shifts the sum by
@@ -9633,12 +8592,10 @@ theorem w13_htap_delete_reinsert_exact (pre post : List (Int × Int)) (pk oldVal
     let orig := pre ++ (pk, oldVal) :: post
     let after := orig.filter (fun r => r.1 != pk) ++ [(pk, newVal)]
     after.length = orig.length ∧ w13RowSum after = w13RowSum orig + newVal - oldVal := by
-  have hpre : pre.filter (fun r => r.1 != pk) = pre :=
-    List.filter_eq_self.mpr fun r hr => bne_iff_ne.mpr (habsPre r hr)
+  have hpre : pre.filter (fun r => r.1 != pk) = pre := List.filter_eq_self.mpr fun r hr => bne_iff_ne.mpr (habsPre r hr)
   have hpost : post.filter (fun r => r.1 != pk) = post :=
     List.filter_eq_self.mpr fun r hr => bne_iff_ne.mpr (habsPost r hr)
-  simp only [List.filter_append, List.filter_cons, bne_self_eq_false, Bool.false_eq_true,
-             ↓reduceIte, hpre, hpost]
+  simp only [List.filter_append, List.filter_cons, bne_self_eq_false, Bool.false_eq_true, reduceIte, hpre, hpost]
   constructor
   · simp
   · simp only [w13_row_sum_append, w13RowSum]; omega
@@ -9752,24 +8709,20 @@ theorem w14_vac_pre_rename_err_preserves_db_and_removes_vac (fs : W14VacFs)
              fs.walSize ≠ some 0 ∨ renameOk = false) :
     let r := w14PagerVacuum fs vacBytes nl buildErr stop renameOk
     r.found = false ∧ r.fs.dbBytes = fs.dbBytes ∧ r.fs.vacFile = none := by
-  unfold w14PagerVacuum
-  by_cases hsame : fs.sameDir = false
+  unfold w14PagerVacuum; by_cases hsame : fs.sameDir = false
   · simp [hsame]
   · have hst : fs.sameDir = true := by cases h0 : fs.sameDir <;> simp_all
     simp only [hst, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
     by_cases hb : buildErr ≠ W14VacErr.none
     · simp [hb]
-    · simp only [hb, ↓reduceIte]
-      by_cases hs : w14StopTriggers stop nl = true
+    . simp only [hb, reduceIte]; by_cases hs : w14StopTriggers stop nl = true
       · simp [hs]
       · simp only [hs, Bool.false_eq_true, ↓reduceIte]
         by_cases hw : fs.walSize ≠ some 0
         · simp [hw]
-        · simp only [hw, ↓reduceIte]
-          by_cases hr : renameOk = false
+        . simp only [hw, reduceIte]; by_cases hr : renameOk = false
           · simp [hr]
-          · exfalso
-            rcases hfail with h1 | h2 | h3 | h4 | h5
+          . exfalso; rcases hfail with h1 | h2 | h3 | h4 | h5
             · exact hsame h1
             · exact hb h2
             · have ht : w14StopTriggers stop nl = true := by
@@ -9784,8 +8737,7 @@ theorem w14_vac_requires_empty_wal_before_rename (fs : W14VacFs) (vacBytes : Lis
     (renameOk : Bool) (hsame : fs.sameDir = true) (hwal : fs.walSize ≠ some 0) :
     let r := w14PagerVacuum fs vacBytes nl W14VacErr.none 0 renameOk
     r.found = false ∧ r.err = W14VacErr.swap ∧ r.fs.dbBytes = fs.dbBytes ∧ r.fs.vacFile = none := by
-  have hstop : w14StopTriggers 0 nl = false := by
-    simp only [w14StopTriggers, decide_eq_false_iff_not]; omega
+  have hstop : w14StopTriggers 0 nl = false := by simp only [w14StopTriggers, decide_eq_false_iff_not]; omega
   simp [w14PagerVacuum, hsame, hstop, hwal]
 
 /-- Pre-vacuum storage entry: `(pk, some v)` is a live key-value pair, `(pk, none)` is a deleted tombstone. -/
@@ -9816,22 +8768,18 @@ private theorem w14_vac_filter_live_not_mem (entries : List W14RawEntry) (k : In
     · intro v hv; cases hv
     · rfl
   | cons e rest ih =>
-    rcases e with ⟨pk, ov⟩
-    simp only [List.map_cons, List.mem_cons, not_or] at habs
-    rcases ih habs.2 with ⟨hnm, hlk⟩
-    have hne : (pk == k) = false := by
-      simp only [beq_eq_false_iff_ne]; exact Ne.symm habs.1
+    cases e; rename_i pk ov; simp only [List.map_cons, List.mem_cons, not_or] at habs
+    cases (ih habs.2); rename_i hnm hlk
+    have hne : (pk == k) = false := by simp only [beq_eq_false_iff_ne]; exact Ne.symm habs.1
     cases ov with
     | none => exact ⟨hnm, hlk⟩
     | some v0 =>
       constructor
-      · intro v hv
-        simp only [w14VacFilterLive, List.mem_cons, Prod.mk.injEq] at hv
+      . intro v hv; simp only [w14VacFilterLive, List.mem_cons, Prod.mk.injEq] at hv
         rcases hv with ⟨hpk, _⟩ | hrest
         · exact habs.1 hpk
         · exact hnm v hrest
-      · simp only [w14VacFilterLive, w14LiveLookup, hne, Bool.false_eq_true, ↓reduceIte]
-        exact hlk
+      . simp only [w14VacFilterLive, w14LiveLookup, hne, Bool.false_eq_true, reduceIte]; exact hlk
 
 /-- 39.3 Live-key conservation and zero tombstone resurrection: on unique-key pre-vacuum storage
     containing both live `(k, some v)` and deleted `(k, none)` entries, `w14VacFilterLive`
@@ -9842,45 +8790,33 @@ theorem w14_vac_live_keys_conserved_no_resurrection (entries : List W14RawEntry)
     w14LiveLookup (w14VacFilterLive entries) k = w14RawLookup entries k ∧
     ((k, none) ∈ entries → ∀ v, (k, v) ∉ w14VacFilterLive entries) := by
   induction entries with
-  | nil =>
-    exact ⟨rfl, fun h => by cases h⟩
+  | nil => exact .intro rfl (fun h => by cases h)
   | cons e rest ih =>
-    rcases e with ⟨pk, ov⟩
-    simp only [List.map_cons, List.nodup_cons] at hnd
-    rcases ih hnd.2 with ⟨ihLk, ihNoRes⟩
+    cases e; rename_i pk ov; simp only [List.map_cons, List.nodup_cons] at hnd; cases (ih hnd.2); rename_i ihLk ihNoRes
     cases ov with
     | some v0 =>
       constructor
       · by_cases hpk : pk = k
         · subst hpk; simp [w14VacFilterLive, w14LiveLookup, w14RawLookup]
         · have hne : (pk == k) = false := by simp only [beq_eq_false_iff_ne]; exact hpk
-          simp only [w14VacFilterLive, w14LiveLookup, w14RawLookup, hne, Bool.false_eq_true, ↓reduceIte]
-          exact ihLk
-      · intro hdel v hv
-        simp only [List.mem_cons, Prod.mk.injEq] at hdel
+          simp only [w14VacFilterLive, w14LiveLookup, w14RawLookup, hne, Bool.false_eq_true, reduceIte]; exact ihLk
+      . intro hdel v hv; simp only [List.mem_cons, Prod.mk.injEq] at hdel
         rcases hdel with ⟨_, hcontra⟩ | hdelRest
         · cases hcontra
         · simp only [w14VacFilterLive, List.mem_cons, Prod.mk.injEq] at hv
           rcases hv with ⟨heq, _⟩ | hvRest
-          · subst heq
-            apply hnd.1
-            rw [List.mem_map]
-            exact ⟨(k, none), hdelRest, rfl⟩
+          . subst heq; apply hnd.1; rw [List.mem_map]; exact .intro (k, none) (.intro hdelRest rfl)
           · exact ihNoRes hdelRest v hvRest
     | none =>
       constructor
       · by_cases hpk : pk = k
-        · subst hpk
-          simp only [w14VacFilterLive, w14RawLookup, beq_self_eq_true, ↓reduceIte]
+        . subst hpk; simp only [w14VacFilterLive, w14RawLookup, beq_self_eq_true, reduceIte]
           exact (w14_vac_filter_live_not_mem rest pk hnd.1).2
         · have hne : (pk == k) = false := by simp only [beq_eq_false_iff_ne]; exact hpk
-          simp only [w14VacFilterLive, w14RawLookup, hne, Bool.false_eq_true, ↓reduceIte]
-          exact ihLk
-      · intro hdel v hv
-        simp only [List.mem_cons, Prod.mk.injEq] at hdel
+          simp only [w14VacFilterLive, w14RawLookup, hne, Bool.false_eq_true, reduceIte]; exact ihLk
+      . intro hdel v hv; simp only [List.mem_cons, Prod.mk.injEq] at hdel
         rcases hdel with ⟨heq, _⟩ | hdelRest
-        · subst heq
-          exact (w14_vac_filter_live_not_mem rest k hnd.1).1 v hv
+        . subst heq; exact (w14_vac_filter_live_not_mem rest k hnd.1).1 v hv
         · exact ihNoRes hdelRest v hv
 
 /-- Leaf page count of a 95%-full bulk-built tree over `m` live entries (`BULKE = 239`). -/
@@ -9919,15 +8855,11 @@ theorem w14_vac_compact_zero_dead_pages (m oldFilePages : Nat)
     cp ≥ 3 ∧
     cp ≤ oldFilePages ∧
     (w14DeadPages oldFilePages cp > 0 → cp < oldFilePages) := by
-  have hleaves : w14CompactLeaves m ≥ 1 := by
-    unfold w14CompactLeaves
-    split <;> omega
+  have hleaves : w14CompactLeaves m >= 1 := by unfold w14CompactLeaves; split <;> omega
   refine ⟨?_, ?_, hle, ?_⟩
   · simp [w14DeadPages]
   · simp only [w14CompactFilePages, w14CompactTreePages]; omega
-  · intro hdead
-    simp only [w14DeadPages] at hdead
-    omega
+  . intro hdead; simp only [w14DeadPages] at hdead; omega
 
 /-- Exact `dead_pct` formula from `pager_vacuum.aln:put-stats`. -/
 def w14DeadPct (fp cp : Nat) : Nat :=
@@ -9938,18 +8870,12 @@ def w14DeadPct (fp cp : Nat) : Nat :=
 theorem w14_vac_dead_pct_bounds_and_zero_after_compact (fp cp : Nat) :
     w14DeadPct fp cp ≤ 100 ∧ (fp ≤ cp → w14DeadPct fp cp = 0) ∧ w14DeadPct cp cp = 0 := by
   refine ⟨?_, ?_, ?_⟩
-  · unfold w14DeadPct
-    split
-    · rename_i hgt
-      have h1 : 100 * (fp - cp) ≤ 100 * fp := Nat.mul_le_mul_left 100 (Nat.sub_le fp cp)
-      have h2 : (100 * (fp - cp)) / fp ≤ (100 * fp) / fp := Nat.div_le_div_right h1
-      have hfp : fp > 0 := by omega
-      rw [Nat.mul_div_cancel _ hfp] at h2
-      exact h2
+  . unfold w14DeadPct; split
+    . rename_i hgt; have h1 : 100 * (fp - cp) <= 100 * fp := Nat.mul_le_mul_left 100 (Nat.sub_le fp cp)
+      have h2 : (100 * (fp - cp)) / fp <= (100 * fp) / fp := Nat.div_le_div_right h1; have hfp : fp > 0 := by omega
+      rw [Nat.mul_div_cancel _ hfp] at h2; exact h2
     · omega
-  · intro hle
-    unfold w14DeadPct
-    have hng : ¬(fp > cp) := by omega
+  . intro hle; unfold w14DeadPct; have hng : Not (fp > cp) := by omega
     simp [hng]
   · simp [w14DeadPct]
 
@@ -9962,15 +8888,13 @@ def w14LeafNeedSum (m nl : Nat) : Nat → Nat
   | 0     => 0
   | n + 1 => w14LeafNeedSum m nl n + w14LeafNeed n m nl
 
-private theorem w14_leaf_need_sum_prefix (m nl n : Nat) :
-    w14LeafNeedSum m nl n = (n * m) / nl := by
+private theorem w14_leaf_need_sum_prefix (m nl n : Nat) : w14LeafNeedSum m nl n = (n * m) / nl := by
   induction n with
   | zero => simp [w14LeafNeedSum]
   | succ k ih =>
     simp only [w14LeafNeedSum, w14LeafNeed, ih]
     have hle : (k * m) / nl ≤ ((k + 1) * m) / nl := by
-      apply Nat.div_le_div_right
-      exact Nat.mul_le_mul_right m (Nat.le_succ k)
+      apply Nat.div_le_div_right; exact Nat.mul_le_mul_right m (Nat.le_succ k)
     omega
 
 /-- 39.6 Exact entry conservation of `pager_vacuum.aln:leaves`: summing `need(k)` over all
@@ -10013,8 +8937,7 @@ theorem w14_stage_blocks_eio_fails_closed (ckpt : Nat) (acc : List (Int × Int))
   induction pre generalizing acc with
   | nil => simp [w14StageBlocks, hbad]
   | cons b rest ih =>
-    simp only [List.cons_append, w14StageBlocks]
-    cases hb : b.ok
+    simp only [List.cons_append, w14StageBlocks]; cases hb : b.ok
     · rfl
     · exact ih _
 
@@ -10047,8 +8970,7 @@ def w14MinsReplayOk (cnt sz : Nat) (allFixnum : Bool) : Bool :=
 theorem w14_mins_replay_bounds_guard_rejects_malformed (cnt sz : Nat) (allFixnum : Bool)
     (hbad : cnt = 0 ∨ cnt > 252 ∨ sz ≠ 5 + 2 * cnt ∨ allFixnum = false) :
     w14MinsReplayOk cnt sz allFixnum = false := by
-  unfold w14MinsReplayOk
-  rcases hbad with h1 | h2 | h3 | h4
+  unfold w14MinsReplayOk; rcases hbad with h1 | h2 | h3 | h4
   · subst h1; simp
   · have hle : ¬(cnt ≤ 252) := by omega
     simp [hle]
@@ -10095,9 +9017,7 @@ private theorem w14_foldl_add_shift (xs : List Nat) (a : Nat) :
     xs.foldl (· + ·) a = a + xs.foldl (· + ·) 0 := by
   induction xs generalizing a with
   | nil => simp
-  | cons x rest ih =>
-    simp only [List.foldl_cons, Nat.zero_add]
-    rw [ih (a + x), ih x, Nat.add_assoc]
+  | cons x rest ih => simp only [List.foldl_cons, Nat.zero_add]; rw [ih (a + x), ih x, Nat.add_assoc]
 
 private theorem w14_sum_filter_le (secs : List W14WasmSec) (p : W14WasmSec → Bool) :
     ((secs.filter p).map (·.byteSize)).foldl (· + ·) 0 ≤
@@ -10105,8 +9025,7 @@ private theorem w14_sum_filter_le (secs : List W14WasmSec) (p : W14WasmSec → B
   induction secs with
   | nil => simp
   | cons s rest ih =>
-    simp only [List.filter_cons, List.map_cons, List.foldl_cons, Nat.zero_add]
-    cases hp : p s
+    simp only [List.filter_cons, List.map_cons, List.foldl_cons, Nat.zero_add]; cases hp : p s
     · simp only [Bool.false_eq_true, ↓reduceIte]
       rw [w14_foldl_add_shift (rest.map (·.byteSize)) s.byteSize]
       omega
@@ -10126,8 +9045,7 @@ theorem w14_wasm_strip_preserves_magic_version (m : W14WasmMod)
 theorem w14_wasm_strip_rejects_bad_header (m : W14WasmMod)
     (hbad : m.magic ≠ 1836278016 ∨ m.ver ≠ 1) :
     w14StripDebug m = none := by
-  unfold w14StripDebug
-  rcases hbad with h1 | h2
+  unfold w14StripDebug; rcases hbad with h1 | h2
   · simp [h1]
   · by_cases h1 : m.magic = 1836278016 <;> simp [h1, h2]
 
@@ -10136,11 +9054,8 @@ theorem w14_wasm_strip_rejects_bad_header (m : W14WasmMod)
 theorem w14_wasm_strip_preserves_all_non_debug_sections_verbatim (m m' : W14WasmMod)
     (h : w14StripDebug m = some m') (s : W14WasmSec) (hnd : w14IsDebugSec s = false) :
     s ∈ m'.secs ↔ s ∈ m.secs := by
-  unfold w14StripDebug at h
-  split at h
-  · injection h with heq
-    subst heq
-    simp [List.mem_filter, hnd]
+  unfold w14StripDebug at h; split at h
+  . injection h with heq; subst heq; simp [List.mem_filter, hnd]
   · contradiction
 
 /-- 40.4 No debug custom section (`name`, `producers`, `sourceMappingURL`) survives stripping,
@@ -10148,34 +9063,20 @@ theorem w14_wasm_strip_preserves_all_non_debug_sections_verbatim (m m' : W14Wasm
 theorem w14_wasm_strip_drops_only_debug_custom_sections (m m' : W14WasmMod)
     (h : w14StripDebug m = some m') :
     (∀ s, s ∈ m'.secs → w14IsDebugSec s = false) ∧ w14StripDebug m' = some m' := by
-  unfold w14StripDebug at h
-  split at h
-  · rename_i hhdr
-    injection h with heq
-    subst heq
-    constructor
-    · intro s hs
-      rw [List.mem_filter] at hs
-      simpa using hs.2
-    · simp only [w14StripDebug, hhdr, ↓reduceIte, Option.some.injEq]
-      congr 1
-      apply List.filter_eq_self.mpr
-      intro s hs
-      rw [List.mem_filter] at hs
-      exact hs.2
+  unfold w14StripDebug at h; split at h
+  . rename_i hhdr; injection h with heq; subst heq; constructor
+    . intro s hs; rw [List.mem_filter] at hs; simpa using hs.2
+    . simp only [w14StripDebug, hhdr, reduceIte, Option.some.injEq]; congr 1; apply List.filter_eq_self.mpr; intro s hs
+      rw [List.mem_filter] at hs; exact hs.2
   · contradiction
 
 /-- 40.5 `strip-debug-sections` never increases binary size. -/
 theorem w14_wasm_strip_never_grows_size (m m' : W14WasmMod)
     (h : w14StripDebug m = some m') :
     w14ModByteSize m' ≤ w14ModByteSize m := by
-  unfold w14StripDebug at h
-  split at h
-  · injection h with heq
-    subst heq
-    simp only [w14ModByteSize]
-    have hle := w14_sum_filter_le m.secs (fun s => !w14IsDebugSec s)
-    omega
+  unfold w14StripDebug at h; split at h
+  . injection h with heq; subst heq; simp only [w14ModByteSize]
+    have hle := w14_sum_filter_le m.secs (fun s => !w14IsDebugSec s); omega
   · contradiction
 
 /-- A 3-lane staged accounts row `(pk, bal, code)`. -/
@@ -10230,8 +9131,7 @@ theorem w14_load_ordered_lanes_requires_empty_snap (s : W14AccSnap) (lanes : Lis
 theorem w14_load_ordered_lanes_requires_strictly_ascending_pks (s : W14AccSnap)
     (r1 r2 : W14LaneRow) (rest : List W14LaneRow) (hle : r2.pk ≤ r1.pk) :
     w14LoadOrderedLanes s (r1 :: r2 :: rest) = none := by
-  have hnotlt : decide (r1.pk < r2.pk) = false := by
-    simp only [decide_eq_false_iff_not]; omega
+  have hnotlt : decide (r1.pk < r2.pk) = false := by simp only [decide_eq_false_iff_not]; omega
   simp [w14LoadOrderedLanes, w14LanesOrderedOk, hnotlt]
 
 private theorem w14_lanes_ordered_gt_all (prev : Int) (lanes : List W14LaneRow)
@@ -10240,12 +9140,10 @@ private theorem w14_lanes_ordered_gt_all (prev : Int) (lanes : List W14LaneRow)
   induction lanes generalizing prev with
   | nil => intro r hr; cases hr
   | cons x rest ih =>
-    simp only [w14LanesOrderedOk, Bool.and_eq_true, decide_eq_true_eq] at hok
-    intro r hr
+    simp only [w14LanesOrderedOk, Bool.and_eq_true, decide_eq_true_eq] at hok; intro r hr
     rcases List.mem_cons.mp hr with rfl | hmem
     · exact hok.1.1
-    · have hlt := ih x.pk hok.2 r hmem
-      omega
+    . have hlt := ih x.pk hok.2 r hmem; omega
 
 private theorem w14_general_put_disjoint_acc (rowsAcc : List (Int × W14LaneRow))
     (secAcc : List (Int × Int)) (sc : Bool) (lanes : List W14LaneRow)
@@ -10264,22 +9162,13 @@ private theorem w14_general_put_disjoint_acc (rowsAcc : List (Int × W14LaneRow)
       List.filter_eq_self.mpr fun kv hkv => bne_iff_ne.mpr (hdisjR r (List.mem_cons_self ..) kv hkv)
     have hfS : secAcc.filter (fun cp => cp.2 != r.pk) = secAcc :=
       List.filter_eq_self.mpr fun cp hcp => bne_iff_ne.mpr (hdisjS r (List.mem_cons_self ..) cp hcp)
-    simp only [w14GeneralPutAll, hfR, hfS]
-    rw [ih ((r.pk, r) :: rowsAcc) ((r.code, r.pk) :: secAcc)]
+    simp only [w14GeneralPutAll, hfR, hfS]; rw [ih ((r.pk, r) :: rowsAcc) ((r.code, r.pk) :: secAcc)]
     · simp [List.reverse_cons, List.append_assoc]
-    · intro x hx kv hkv
-      rcases List.mem_cons.mp hkv with rfl | hkv'
-      · intro heq
-        apply hnd.1
-        rw [List.mem_map]
-        exact ⟨x, hx, heq.symm⟩
+    . intro x hx kv hkv; rcases List.mem_cons.mp hkv with rfl | hkv'
+      . intro heq; apply hnd.1; rw [List.mem_map]; exact .intro x (.intro hx heq.symm)
       · exact hdisjR x (List.mem_cons_of_mem _ hx) kv hkv'
-    · intro x hx cp hcp
-      rcases List.mem_cons.mp hcp with rfl | hcp'
-      · intro heq
-        apply hnd.1
-        rw [List.mem_map]
-        exact ⟨x, hx, heq.symm⟩
+    . intro x hx cp hcp; rcases List.mem_cons.mp hcp with rfl | hcp'
+      . intro heq; apply hnd.1; rw [List.mem_map]; exact .intro x (.intro hx heq.symm)
       · exact hdisjS x (List.mem_cons_of_mem _ hx) cp hcp'
     · exact hnd.2
 
@@ -10296,20 +9185,12 @@ private theorem w14_lanes_ordered_nodup (lanes : List W14LaneRow)
       induction xs generalizing p with
       | nil => simp
       | cons y ys ih =>
-        simp only [w14LanesOrderedOk, Bool.and_eq_true, decide_eq_true_eq] at hxs
-        rw [List.map_cons, List.nodup_cons]
-        refine ⟨?_, ih y.pk hxs.2⟩
-        intro hmem
-        rw [List.mem_map] at hmem
-        rcases hmem with ⟨z, hz, hpk⟩
-        have hgt := w14_lanes_ordered_gt_all y.pk ys hxs.2 z hz
+        simp only [w14LanesOrderedOk, Bool.and_eq_true, decide_eq_true_eq] at hxs; rw [List.map_cons, List.nodup_cons]
+        refine .intro ?_ (ih y.pk hxs.2); intro hmem; rw [List.mem_map] at hmem
+        cases hmem; rename_i z h1_; cases h1_; rename_i hz hpk; have hgt := w14_lanes_ordered_gt_all y.pk ys hxs.2 z hz
         omega
-    rw [List.map_cons, List.nodup_cons]
-    refine ⟨?_, aux r.pk rest hok.2⟩
-    intro hmem
-    rw [List.mem_map] at hmem
-    rcases hmem with ⟨z, hz, hpk⟩
-    have hgt := w14_lanes_ordered_gt_all r.pk rest hok.2 z hz
+    rw [List.map_cons, List.nodup_cons]; refine .intro ?_ (aux r.pk rest hok.2); intro hmem; rw [List.mem_map] at hmem
+    cases hmem; rename_i z h1_; cases h1_; rename_i hz hpk; have hgt := w14_lanes_ordered_gt_all r.pk rest hok.2 z hz
     omega
 
 /-- 40.8 `load-ordered-lanes` equivalence: on an empty accounts snapshot with valid strictly
@@ -10319,20 +9200,15 @@ theorem w14_load_ordered_lanes_matches_general_put (s s' : W14AccSnap)
     (lanes : List W14LaneRow) (hsecEmpty : s.secIdx = [])
     (h : w14LoadOrderedLanes s lanes = some s') :
     s' = w14GeneralPutAll s lanes := by
-  unfold w14LoadOrderedLanes at h
-  split at h
+  unfold w14LoadOrderedLanes at h; split at h
   · contradiction
-  · rename_i hcond
-    injection h with heq
-    subst heq
-    simp only [Bool.or_eq_true, Bool.not_eq_true', not_or] at hcond
+  . rename_i hcond; injection h with heq; subst heq; simp only [Bool.or_eq_true, Bool.not_eq_true', not_or] at hcond
     have hemp : s.rows = [] := by
       have he : w14EmptyAccountsP s = true := by
         cases h0 : w14EmptyAccountsP s
         · exact absurd h0 hcond.1.1
         · rfl
-      simp only [w14EmptyAccountsP, Bool.and_eq_true, List.isEmpty_iff] at he
-      exact he.1
+      simp only [w14EmptyAccountsP, Bool.and_eq_true, List.isEmpty_iff] at he; exact he.1
     have hok : w14LanesOrderedOk none lanes = true := by
       cases h0 : w14LanesOrderedOk none lanes
       · exact absurd h0 hcond.2
@@ -10340,10 +9216,8 @@ theorem w14_load_ordered_lanes_matches_general_put (s s' : W14AccSnap)
     have hnd := w14_lanes_ordered_nodup lanes hok
     cases s with
     | mk rows secIdx sc =>
-      simp only at hemp hsecEmpty
-      subst hemp hsecEmpty
-      rw [w14_general_put_disjoint_acc [] [] sc lanes (by simp) (by simp) hnd]
-      simp
+      simp only at hemp hsecEmpty; subst hemp hsecEmpty
+      rw [w14_general_put_disjoint_acc [] [] sc lanes (by simp) (by simp) hnd]; simp
 
 /-- Ordered B-tree (`db.btree/OrdTree`) with cached subtree size. -/
 inductive W14OrdTree
@@ -10394,64 +9268,46 @@ def w14StrictSorted : List Int → Prop
   | [_] => True
   | a :: b :: rest => a < b ∧ w14StrictSorted (b :: rest)
 
-private theorem w14_ord_size_eq_count (t : W14OrdTree) (hv : w14OrdSizeValid t) :
-    w14OrdSize t = w14OrdCount t := by
-  cases t with
-  | empty => rfl
-  | node sz pk l r => exact hv.1
+private theorem w14_ord_size_eq_count (t : W14OrdTree) (hv : w14OrdSizeValid t) : w14OrdSize t = w14OrdCount t := by
+  cases t with | empty => rfl | node sz pk l r => exact hv.1
 
-private theorem w14_in_order_len_eq_count (t : W14OrdTree) :
-    (w14InOrder t).length = w14OrdCount t := by
+private theorem w14_in_order_len_eq_count (t : W14OrdTree) : (w14InOrder t).length = w14OrdCount t := by
   induction t with
   | empty => rfl
-  | node _ pk l r ihl ihr =>
-    simp only [w14InOrder, w14OrdCount, List.length_append, List.length_singleton, ihl, ihr]
+  | node _ pk l r ihl ihr => simp only [w14InOrder, w14OrdCount, List.length_append, List.length_singleton, ihl, ihr]
 
 private theorem w14_in_order_len_eq_size (t : W14OrdTree) (hv : w14OrdSizeValid t) :
     (w14InOrder t).length = w14OrdSize t := by
   rw [w14_in_order_len_eq_count, w14_ord_size_eq_count t hv]
 
 private theorem w14_fill_colseg_at_outside (t : W14OrdTree) (hv : w14OrdSizeValid t)
-    (start idx : Nat) (arr : Nat → Int)
-    (hout : idx < start ∨ start + w14OrdSize t ≤ idx) :
+    (start idx : Nat) (arr : Nat -> Int) (hout : idx < start \/ start + w14OrdSize t <= idx) :
     w14FillColsegAt t start arr idx = arr idx := by
   induction t generalizing start arr with
   | empty => rfl
   | node sz pk l r ihl ihr =>
-    rcases hv with ⟨hsz, hvl, hvr⟩
-    have hsl := w14_ord_size_eq_count l hvl
-    have hsr := w14_ord_size_eq_count r hvr
-    simp only [w14OrdSize] at hout
-    simp only [w14FillColsegAt]
-    have houtr : idx < start + w14OrdSize l + 1 ∨ start + w14OrdSize l + 1 + w14OrdSize r ≤ idx := by
-      omega
-    rw [ihr hvr (start + w14OrdSize l + 1) _ houtr]
-    have houtl : idx < start ∨ start + w14OrdSize l ≤ idx := by omega
+    cases hv; rename_i hsz h1_; cases h1_; rename_i hvl hvr; have hsl := w14_ord_size_eq_count l hvl
+    have hsr := w14_ord_size_eq_count r hvr; simp only [w14OrdSize] at hout; simp only [w14FillColsegAt]
+    have houtr : idx < start + w14OrdSize l + 1 \/ start + w14OrdSize l + 1 + w14OrdSize r <= idx := by omega
+    rw [ihr hvr (start + w14OrdSize l + 1) _ houtr]; have houtl : idx < start \/ start + w14OrdSize l <= idx := by omega
     rw [ihl hvl start _ houtl]
-    have hnemid : (idx == start + w14OrdSize l) = false := by
-      simp only [beq_eq_false_iff_ne]; omega
+    have hnemid : (idx == start + w14OrdSize l) = false := by simp only [beq_eq_false_iff_ne]; omega
     simp [hnemid]
 
 private theorem w14_fill_colseg_at_eq_in_order (t : W14OrdTree) (hv : w14OrdSizeValid t)
-    (start i : Nat) (arr : Nat → Int) (hi : i < w14OrdSize t) :
-    w14FillColsegAt t start arr (start + i) =
-      (w14InOrder t)[i]'(by rw [w14_in_order_len_eq_size t hv]; exact hi) := by
+    (start i : Nat) (arr : Nat -> Int) (hi : i < w14OrdSize t) : w14FillColsegAt t start arr (start + i) =
+    (w14InOrder t)[i]'(by rw [w14_in_order_len_eq_size t hv]; exact hi) := by
   induction t generalizing start i arr with
-  | empty =>
-    simp only [w14OrdSize] at hi; omega
+  | empty => simp only [w14OrdSize] at hi; omega
   | node sz pk l r ihl ihr =>
-    rcases hv with ⟨hsz, hvl, hvr⟩
-    have hsl := w14_ord_size_eq_count l hvl
+    cases hv; rename_i hsz h1_; cases h1_; rename_i hvl hvr; have hsl := w14_ord_size_eq_count l hvl
     have hsr := w14_ord_size_eq_count r hvr
     have hlenL : (w14InOrder l).length = w14OrdSize l := w14_in_order_len_eq_size l hvl
-    have hlenR : (w14InOrder r).length = w14OrdSize r := w14_in_order_len_eq_size r hvr
-    simp only [w14OrdSize] at hi
-    simp only [w14FillColsegAt, w14InOrder]
-    by_cases hlt : i < w14OrdSize l
+    have hlenR : (w14InOrder r).length = w14OrdSize r := w14_in_order_len_eq_size r hvr; simp only [w14OrdSize] at hi
+    simp only [w14FillColsegAt, w14InOrder]; by_cases hlt : i < w14OrdSize l
     · have houtr : start + i < start + w14OrdSize l + 1 ∨
                    start + w14OrdSize l + 1 + w14OrdSize r ≤ start + i := Or.inl (by omega)
-      rw [w14_fill_colseg_at_outside r hvr (start + w14OrdSize l + 1) (start + i) _ houtr]
-      rw [ihl hvl start i _ hlt]
+      rw [w14_fill_colseg_at_outside r hvr (start + w14OrdSize l + 1) (start + i) _ houtr]; rw [ihl hvl start i _ hlt]
       have hiL : i < (w14InOrder l).length := by omega
       simp [List.append_assoc, List.getElem_append_left hiL]
     · by_cases heq : i = w14OrdSize l
@@ -10462,15 +9318,12 @@ private theorem w14_fill_colseg_at_eq_in_order (t : W14OrdTree) (hv : w14OrdSize
         have houtl : start + w14OrdSize l < start ∨
                      start + w14OrdSize l ≤ start + w14OrdSize l := Or.inr (Nat.le_refl _)
         rw [w14_fill_colseg_at_outside l hvl start (start + w14OrdSize l) _ houtl]
-        simp only [beq_self_eq_true, ↓reduceIte]
-        have hgeL : (w14InOrder l).length ≤ w14OrdSize l := by omega
+        simp only [beq_self_eq_true, reduceIte]; have hgeL : (w14InOrder l).length <= w14OrdSize l := by omega
         simp [List.append_assoc, List.getElem_append_right hgeL, hlenL]
       · have hgt : w14OrdSize l < i := by omega
-        let k := i - w14OrdSize l - 1
-        have hk : k < w14OrdSize r := by omega
+        let k := i - w14OrdSize l - 1; have hk : k < w14OrdSize r := by omega
         have hidx : start + i = (start + w14OrdSize l + 1) + k := by omega
-        rw [hidx, ihr hvr (start + w14OrdSize l + 1) k _ hk]
-        have hgeL : (w14InOrder l).length ≤ i := by omega
+        rw [hidx, ihr hvr (start + w14OrdSize l + 1) k _ hk]; have hgeL : (w14InOrder l).length <= i := by omega
         have hsub : i - (w14InOrder l).length = k + 1 := by omega
         simp [List.append_assoc, List.getElem_append_right hgeL, hsub]
 
@@ -10481,24 +9334,17 @@ private theorem w14_strict_sorted_append_mid (l r : List Int) (pk : Int)
   induction l with
   | nil =>
     simp only [List.nil_append, List.cons_append]
-    cases r with
-    | nil => trivial
-    | cons y ys =>
-      exact ⟨hgt y (List.mem_cons_self ..), hr⟩
+    cases r with | nil => trivial | cons y ys => exact .intro (hgt y (List.mem_cons_self ..)) hr
   | cons a as ih =>
     cases as with
     | nil =>
-      simp only [List.cons_append, List.nil_append]
-      refine ⟨hlt a (List.mem_cons_self ..), ?_⟩
-      cases r with
-      | nil => trivial
-      | cons y ys => exact ⟨hgt y (List.mem_cons_self ..), hr⟩
+      simp only [List.cons_append, List.nil_append]; refine .intro (hlt a (List.mem_cons_self ..)) ?_
+      cases r with | nil => trivial | cons y ys => exact .intro (hgt y (List.mem_cons_self ..)) hr
     | cons b bs =>
       simp only [List.cons_append] at *
       exact ⟨hl.1, ih hl.2 (fun x hx => hlt x (List.mem_cons_of_mem _ hx))⟩
 
-private theorem w14_in_order_strict_sorted (t : W14OrdTree) (hbst : w14OrdBst t) :
-    w14StrictSorted (w14InOrder t) := by
+private theorem w14_in_order_strict_sorted (t : W14OrdTree) (hbst : w14OrdBst t) : w14StrictSorted (w14InOrder t) := by
   induction t with
   | empty => trivial
   | node _ pk l r ihl ihr =>
@@ -10506,8 +9352,7 @@ private theorem w14_in_order_strict_sorted (t : W14OrdTree) (hbst : w14OrdBst t)
     exact w14_strict_sorted_append_mid _ _ pk (ihl hbl) (ihr hbr) hlt hgt
 
 private theorem w14_strict_sorted_getElem (xs : List Int) (hs : w14StrictSorted xs)
-    (i j : Nat) (hij : i < j) (hj : j < xs.length) :
-    xs[i]'(Nat.lt_trans hij hj) < xs[j]'hj := by
+    (i j : Nat) (hij : i < j) (hj : j < xs.length) : xs[i]'(Nat.lt_trans hij hj) < xs[j]'hj := by
   induction xs generalizing i j with
   | nil => simp at hj
   | cons a rest ih =>
@@ -10523,18 +9368,14 @@ private theorem w14_strict_sorted_getElem (xs : List Int) (hs : w14StrictSorted 
           cases j' with
           | zero => exact hab
           | succ j'' =>
-            have hj' : j'' + 1 < (b :: bs).length := by
-              simp only [List.length_cons] at hj ⊢; omega
-            have hbj : (b :: bs)[0]'(by simp) < (b :: bs)[j'' + 1]'hj' :=
-              ih hrest 0 (j'' + 1) (by omega) hj'
+            have hj' : j'' + 1 < (b :: bs).length := by simp only [List.length_cons] at hj |-; omega
+            have hbj : (b :: bs)[0]'(by simp) < (b :: bs)[j'' + 1]'hj' := ih hrest 0 (j'' + 1) (by omega) hj'
             simp only [List.getElem_cons_zero, List.getElem_cons_succ] at hbj ⊢
             omega
       | succ i' =>
         cases j with
         | zero => omega
-        | succ j' =>
-          simp only [List.getElem_cons_succ]
-          exact ih hrest i' j' (by omega) (by simp at hj; omega)
+        | succ j' => simp only [List.getElem_cons_succ]; exact ih hrest i' j' (by omega) (by simp at hj; omega)
 
 /-- 40.9 `fill-colseg-pks` indexed scatter exactness: for any size-valid `OrdTree`,
     `w14FillColsegAt t start arr` writes `(w14InOrder t)[i]` at `start + i` for every
@@ -10636,9 +9477,7 @@ private theorem w14_merge_by_pk_mem {α : Type} (pkOf : α → Int) (xs ys : Lis
     induction ys with
     | nil => intro hz; rw [w14_merge_by_pk_nil_right] at hz; exact Or.inl hz
     | cons y ys ihy =>
-      intro hz
-      simp only [w14MergeByPk] at hz
-      split at hz
+      intro hz; simp only [w14MergeByPk] at hz; split at hz
       · rcases List.mem_cons.mp hz with rfl | hz'
         · exact Or.inl (List.mem_cons_self ..)
         · rcases ihx (y :: ys) hz' with h1 | h2
@@ -10659,21 +9498,14 @@ private theorem w14_merge_by_pk_sorted {α : Type} (pkOf : α → Int) (xs ys : 
     induction ys with
     | nil => rw [w14_merge_by_pk_nil_right]; exact hxs
     | cons y ys ihy =>
-      rcases hxs with ⟨hxle, hxs'⟩
-      rcases hys with ⟨hyle, hys'⟩
-      simp only [w14MergeByPk]
-      split
-      · rename_i hxy
-        refine ⟨?_, ihx (y :: ys) hxs' ⟨hyle, hys'⟩⟩
-        intro z hz
+      cases hxs; rename_i hxle hxs'; cases hys; rename_i hyle hys'; simp only [w14MergeByPk]; split
+      . rename_i hxy; refine .intro ?_ (ihx (y :: ys) hxs' (.intro hyle hys')); intro z hz
         rcases w14_merge_by_pk_mem pkOf xs (y :: ys) z hz with h1 | h2
         · exact hxle z h1
         · rcases List.mem_cons.mp h2 with rfl | h2'
           · exact hxy
           · have hyz := hyle z h2'; omega
-      · rename_i hxy
-        refine ⟨?_, ihy hys'⟩
-        intro z hz
+      . rename_i hxy; refine .intro ?_ (ihy hys'); intro z hz
         rcases w14_merge_by_pk_mem pkOf (x :: xs) ys z hz with h1 | h2
         · rcases List.mem_cons.mp h1 with rfl | h1'
           · omega
@@ -10711,8 +9543,7 @@ private theorem w14_merge_by_pk_append_right {β : Type} (pkB : β → Int)
     cases xs with
     | nil => simp [w14MergeByPk]
     | cons a as =>
-      have hba : ¬(pkB a ≤ pkB b) := by
-        have h := hlt b (List.mem_cons_self ..) a (List.mem_cons_self ..); omega
+      have hba : Not (pkB a <= pkB b) := by have h := hlt b (List.mem_cons_self ..) a (List.mem_cons_self ..); omega
       simp only [List.cons_append, w14MergeByPk, hba, ↓reduceIte]
       rw [ih (fun y hy x hx => hlt y (List.mem_cons_of_mem _ hy) x hx)]
 
@@ -10726,33 +9557,22 @@ private theorem w14_merge_by_pk_flatMap_comm {α β : Type} (pkA : α → Int) (
     induction ys with
     | nil => simp [w14_merge_by_pk_nil_right]
     | cons y ys ihy =>
-      rcases hxs with ⟨hxle, hxs'⟩
-      rcases hys with ⟨hyle, hys'⟩
-      simp only [w14MergeByPk]
-      split
-      · rename_i hxy
-        have hstep : (x :: xs).flatMap f = f x ++ xs.flatMap f := List.flatMap_cons
+      cases hxs; rename_i hxle hxs'; cases hys; rename_i hyle hys'; simp only [w14MergeByPk]; split
+      . rename_i hxy; have hstep : (x :: xs).flatMap f = f x ++ xs.flatMap f := List.flatMap_cons
         rw [hstep, List.flatMap_cons (x := x) (xs := w14MergeByPk pkA xs (y :: ys))]
         rw [w14_merge_by_pk_append_left pkB (f x) (xs.flatMap f) ((y :: ys).flatMap f)]
         · rw [ihx (y :: ys) hxs' ⟨hyle, hys'⟩]
-        · intro a ha b hb
-          rw [hpk x a ha]
-          rw [List.mem_flatMap] at hb
-          rcases hb with ⟨y', hy', hbf⟩
-          rw [hpk y' b hbf]
+        . intro a ha b hb; rw [hpk x a ha]; rw [List.mem_flatMap] at hb
+          cases hb; rename_i y' h1_; cases h1_; rename_i hy' hbf; rw [hpk y' b hbf]
           rcases List.mem_cons.mp hy' with rfl | hy''
           · exact hxy
           · have := hyle y' hy''; omega
-      · rename_i hxy
-        have hstep : (y :: ys).flatMap f = f y ++ ys.flatMap f := List.flatMap_cons
+      . rename_i hxy; have hstep : (y :: ys).flatMap f = f y ++ ys.flatMap f := List.flatMap_cons
         rw [hstep, List.flatMap_cons (x := y) (xs := w14MergeByPk pkA (x :: xs) ys)]
         rw [w14_merge_by_pk_append_right pkB ((x :: xs).flatMap f) (f y) (ys.flatMap f)]
         · rw [ihy hys']
-        · intro b hb a ha
-          rw [hpk y b hb]
-          rw [List.mem_flatMap] at ha
-          rcases ha with ⟨x', hx', haf⟩
-          rw [hpk x' a haf]
+        . intro b hb a ha; rw [hpk y b hb]; rw [List.mem_flatMap] at ha
+          cases ha; rename_i x' h1_; cases h1_; rename_i hx' haf; rw [hpk x' a haf]
           rcases List.mem_cons.mp hx' with rfl | hx''
           · omega
           · have := hxle x' hx''; omega
@@ -10778,10 +9598,8 @@ theorem w14_bjoin_inner_distributed_eq_oracle (shards : List (List W14ProbeRow))
     w14KWayMergeByPk (·.1.pk) (shards.map (fun sh => w14HashJoinInner sh build)) =
     w14HashJoinInner (w14KWayMergeByPk (·.pk) shards) build := by
   apply w14_kway_merge_flatMap_comm (·.pk) (·.1.pk) (fun p => w14ProbeInner p build)
-  · intro p b hb
-    simp only [w14ProbeInner, List.mem_map] at hb
-    rcases hb with ⟨_, _, rfl⟩
-    rfl
+  . intro p b hb; simp only [w14ProbeInner, List.mem_map] at hb
+    cases hb; rename_i _ h2_; cases h2_; rename_i _ h1_; subst h1_; rfl
   · exact hsorted
 
 /-- 41.2 Broadcast LEFT hash-join distributed pushdown + real K-way PK-order merge equals
@@ -10791,13 +9609,9 @@ theorem w14_bjoin_left_distributed_eq_oracle (shards : List (List W14ProbeRow))
     w14KWayMergeByPk (·.1.pk) (shards.map (fun sh => w14HashJoinLeft sh build)) =
     w14HashJoinLeft (w14KWayMergeByPk (·.pk) shards) build := by
   apply w14_kway_merge_flatMap_comm (·.pk) (·.1.pk) (fun p => w14ProbeLeft p build)
-  · intro p b hb
-    dsimp only [w14ProbeLeft] at hb
-    split at hb
+  . intro p b hb; dsimp only [w14ProbeLeft] at hb; split at hb
     · simp only [List.mem_singleton] at hb; subst hb; rfl
-    · simp only [w14ProbeInner, List.mem_map] at hb
-      rcases hb with ⟨_, _, rfl⟩
-      rfl
+    . simp only [w14ProbeInner, List.mem_map] at hb; cases hb; rename_i _ h2_; cases h2_; rename_i _ h1_; subst h1_; rfl
   · exact hsorted
 
 /-- 41.3 NULL join keys never match any build row in INNER or LEFT join; in LEFT join
@@ -10806,9 +9620,7 @@ theorem w14_bjoin_null_key_never_matches (p : W14ProbeRow) (build : List W14Buil
     (hnull : p.jkey = none) :
     w14ProbeInner p build = [] ∧ w14ProbeLeft p build = [(p, none)] := by
   have hf : build.filter (fun b => w14KeyMatch p.jkey b.jkey) = [] := by
-    induction build with
-    | nil => rfl
-    | cons b rest ih => simp [hnull, w14KeyMatch]
+    induction build with | nil => rfl | cons b rest ih => simp [hnull, w14KeyMatch]
   simp [w14ProbeInner, w14ProbeLeft, hf]
 
 private theorem w14_flatMap_congr {α β : Type} (xs : List α) (f g : α → List β)
@@ -10816,8 +9628,7 @@ private theorem w14_flatMap_congr {α β : Type} (xs : List α) (f g : α → Li
   induction xs with
   | nil => rfl
   | cons x rest ih =>
-    simp only [List.flatMap_cons]
-    rw [h x (List.mem_cons_self ..), ih (fun y hy => h y (List.mem_cons_of_mem _ hy))]
+    simp only [List.flatMap_cons]; rw [h x (List.mem_cons_self ..), ih (fun y hy => h y (List.mem_cons_of_mem _ hy))]
 
 /-- Co-partitioned KV×Doc join on `id`: returns `(id, val, bodyLen)` pairs. -/
 def w14CopartJoin (kvs : List (Int × Int)) (docs : List (Int × Nat)) : List (Int × Int × Nat) :=
@@ -10833,11 +9644,8 @@ theorem w14_cjoin_copart_rows_eq_oracle
     (h21 : ∀ kv ∈ kv2, ∀ d ∈ doc1, d.1 ≠ kv.1) :
     w14CopartJoin kv1 doc1 ++ w14CopartJoin kv2 doc2 =
     w14CopartJoin (kv1 ++ kv2) (doc1 ++ doc2) := by
-  unfold w14CopartJoin
-  rw [List.flatMap_append]
-  congr 1
-  · apply w14_flatMap_congr
-    intro kv hkv
+  unfold w14CopartJoin; rw [List.flatMap_append]; congr 1
+  . apply w14_flatMap_congr; intro kv hkv
     have hempty : doc2.filter (fun d => d.1 == kv.1) = [] := by
       induction doc2 with
       | nil => rfl
@@ -10847,8 +9655,7 @@ theorem w14_cjoin_copart_rows_eq_oracle
         simp only [List.filter_cons, hbeq, Bool.false_eq_true, ↓reduceIte]
         exact ih (fun k hk d' hd' => h12 k hk d' (List.mem_cons_of_mem _ hd'))
     simp [List.filter_append, hempty]
-  · apply w14_flatMap_congr
-    intro kv hkv
+  . apply w14_flatMap_congr; intro kv hkv
     have hempty : doc1.filter (fun d => d.1 == kv.1) = [] := by
       induction doc1 with
       | nil => rfl
@@ -10884,8 +9691,7 @@ theorem w14_cjoin_copart_agg_homomorphism (a b : List (Int × Int × Nat)) :
   induction a with
   | nil => simp [w14EvalCopartAgg, w14MergeAgg]
   | cons row rest ih =>
-    rcases row with ⟨_, v, nb⟩
-    simp only [List.cons_append, w14EvalCopartAgg, ih, w14MergeAgg]
+    cases row; rename_i _ h1_; cases h1_; rename_i v nb; simp only [List.cons_append, w14EvalCopartAgg, ih, w14MergeAgg]
     congr 1 <;> omega
 
 /-- Secondary index predicate `SIDX`: `vlo ≤ val ≤ vhi ∧ lo ≤ pk ≤ hi`. -/
@@ -10898,11 +9704,9 @@ private theorem w14_sidx_filter_eq_flatMap (rows : List (Int × Int)) (vlo vhi l
   induction rows with
   | nil => rfl
   | cons kv rest ih =>
-    unfold w14SidxFilter
-    rw [List.filter_cons, List.flatMap_cons]
-    cases h : decide (lo ≤ kv.1 ∧ kv.1 ≤ hi ∧ vlo ≤ kv.2 ∧ kv.2 ≤ vhi)
-    · simp only [Bool.false_eq_true, ↓reduceIte, List.nil_append]
-      exact ih
+    unfold w14SidxFilter; rw [List.filter_cons, List.flatMap_cons]
+    cases h : decide (lo <= kv.1 /\ kv.1 <= hi /\ vlo <= kv.2 /\ kv.2 <= vhi)
+    . simp only [Bool.false_eq_true, reduceIte, List.nil_append]; exact ih
     · simp only [↓reduceIte, List.cons_append, List.nil_append]
       exact congrArg (kv :: ·) ih
 
@@ -10914,21 +9718,16 @@ theorem w14_sidx_scatter_gather_eq_exact (shards : List (List (Int × Int)))
     w14SidxFilter (w14KWayMergeByPk Prod.fst shards) vlo vhi lo hi := by
   have hmap : shards.map (fun sh => w14SidxFilter sh vlo vhi lo hi) =
       shards.map (·.flatMap (fun kv => if decide (lo ≤ kv.1 ∧ kv.1 ≤ hi ∧ vlo ≤ kv.2 ∧ kv.2 ≤ vhi) then [kv] else [])) := by
-    apply List.map_congr_left
-    intro sh _
-    exact w14_sidx_filter_eq_flatMap sh vlo vhi lo hi
-  rw [hmap, w14_sidx_filter_eq_flatMap]
-  apply w14_kway_merge_flatMap_comm Prod.fst Prod.fst _ _ shards hsorted
-  intro kv b hb
-  split at hb
+    apply List.map_congr_left; intro sh _; exact w14_sidx_filter_eq_flatMap sh vlo vhi lo hi
+  rw [hmap, w14_sidx_filter_eq_flatMap]; apply w14_kway_merge_flatMap_comm Prod.fst Prod.fst _ _ shards hsorted
+  intro kv b hb; split at hb
   · simp only [List.mem_singleton] at hb; subst hb; rfl
   · cases hb
 
 /-- 41.7 `dist-aql-sec-idx-eq` (`vlo = vhi = v`) selects exactly rows with `val = v` and `lo ≤ pk ≤ hi`. -/
 theorem w14_sidx_eq_is_singleton_range (rows : List (Int × Int)) (v lo hi : Int) (kv : Int × Int) :
     kv ∈ w14SidxFilter rows v v lo hi ↔ kv ∈ rows ∧ lo ≤ kv.1 ∧ kv.1 ≤ hi ∧ kv.2 = v := by
-  simp only [w14SidxFilter, List.mem_filter, decide_eq_true_eq]
-  constructor
+  simp only [w14SidxFilter, List.mem_filter, decide_eq_true_eq]; constructor
   · intro ⟨hmem, h1, h2, h3, h4⟩
     exact ⟨hmem, h1, h2, by omega⟩
   · intro ⟨hmem, h1, h2, h3⟩
@@ -10958,10 +9757,7 @@ theorem w14_2pc_coalesce_commits_only_sets_deadline (curDue : Nat) (before infli
       w14NextDue curDue before inflight synced nowNs ops > 0) := by
   constructor
   · intro hnc; simp [w14NextDue, hnc]
-  · intro hc hle
-    unfold w14NextDue
-    simp only [hc, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-    split
+  . intro hc hle; unfold w14NextDue; simp only [hc, Bool.not_true, Bool.false_eq_true, reduceIte]; split
     · assumption
     · have hng : ¬(before > if inflight ≥ 0 then inflight else synced) := by omega
       simp [hng]
@@ -10984,12 +9780,9 @@ theorem w14_2pc_coalesce_holds_replies_until_nsynced (held : List W14HeldReply)
     (h ∈ (w14PipeRelease held syncedSeq).1 → h.seq ≤ syncedSeq) ∧
     (h.seq > syncedSeq → h ∈ (w14PipeRelease held syncedSeq).2) := by
   constructor
-  · intro hr
-    simp only [w14PipeRelease, List.mem_filter, decide_eq_true_eq] at hr
-    exact hr.2
-  · intro hgt
-    simp only [w14PipeRelease, List.mem_filter, Bool.not_eq_true', decide_eq_false_iff_not]
-    exact ⟨hmem, by omega⟩
+  . intro hr; simp only [w14PipeRelease, List.mem_filter, decide_eq_true_eq] at hr; exact hr.2
+  . intro hgt; simp only [w14PipeRelease, List.mem_filter, Bool.not_eq_true', decide_eq_false_iff_not]
+    exact .intro hmem (by omega)
 
 /-- Pipeline state for `on-synced`. -/
 structure W14PipeSt where
@@ -11073,16 +9866,13 @@ theorem w14_stream_fresh_dedup_exact (evs : List W14StreamEv) (w upto : Nat)
     (w14Fresh evs w).length ≤ evs.length ∧
     w14Fresh evs upto = [] := by
   refine ⟨?_, ?_, ?_⟩
-  · intro e he
-    simp only [w14Fresh, List.mem_filter, decide_eq_true_eq] at he
-    exact he.2
+  . intro e he; simp only [w14Fresh, List.mem_filter, decide_eq_true_eq] at he; exact he.2
   · exact List.length_filter_le _ _
   · induction evs with
     | nil => rfl
     | cons e rest ih =>
       have hle : e.seq ≤ upto := hbound e (List.mem_cons_self ..)
-      have hng : decide (e.seq > upto) = false := by
-        simp only [decide_eq_false_iff_not]; omega
+      have hng : decide (e.seq > upto) = false := by simp only [decide_eq_false_iff_not]; omega
       simp only [w14Fresh, List.filter_cons, hng, Bool.false_eq_true, ↓reduceIte]
       exact ih (fun x hx => hbound x (List.mem_cons_of_mem _ hx))
 
@@ -11127,18 +9917,14 @@ theorem w14_stream_cdc_quorum_required_for_replicated (nd : W14CdcNode) (fromSeq
 theorem w14_stream_cdc_only_serves_committed_le_hw (nd : W14CdcNode) (fromSeq maxN : Nat)
     (evs : List W14StreamEv) (hok : w14CdcRead nd fromSeq maxN = (0, evs)) :
     ∀ e ∈ evs, fromSeq < e.seq ∧ e.seq ≤ nd.hw := by
-  unfold w14CdcRead at hok
+  unfold w14CdcRead at hok; split at hok; . simp at hok
   split at hok; · simp at hok
   split at hok; · simp at hok
   split at hok; · simp at hok
   split at hok; · simp at hok
-  split at hok; · simp at hok
-  simp only [Prod.mk.injEq] at hok
-  rcases hok with ⟨_, rfl⟩
-  intro e he
+  simp only [Prod.mk.injEq] at hok; cases hok; rename_i _ h1_; subst h1_; intro e he
   simp only [List.mem_filter, decide_eq_true_eq] at he
-  have hhi : (if fromSeq + maxN > nd.hw then nd.hw else fromSeq + maxN) ≤ nd.hw := by
-    split <;> omega
+  have hhi : (if fromSeq + maxN > nd.hw then nd.hw else fromSeq + maxN) <= nd.hw := by split <;> omega
   exact ⟨he.2.1, Nat.le_trans he.2.2 hhi⟩
 
 /-- 42.7 Out-of-window gap detection (cursor older than retained log): fails closed with status `1`. -/
@@ -11185,9 +9971,7 @@ theorem w14_stream_missing_group_triggers_rediscover (retry : Bool)
     (hwm : g ∈ wmGroups) (hmiss : g ∉ viewGroups) :
     w14ShouldRediscover retry gs wmGroups viewGroups = true := by
   have hmg : w14MissingGroupP wmGroups viewGroups = true := by
-    unfold w14MissingGroupP
-    rw [List.any_eq_true]
-    exact ⟨g, hwm, by simp [hmiss]⟩
+    unfold w14MissingGroupP; rw [List.any_eq_true]; exact .intro g (.intro hwm (by simp [hmiss]))
   simp only [w14ShouldRediscover, hmg, Bool.or_true]
 
 /-- 42.10 Post-failover continuity: while a shard is in `GRetry` its watermark `w` is preserved
@@ -11208,8 +9992,7 @@ theorem w14_stream_rediscovery_resumes_from_preserved_wm (w : Nat) (nd : W14CdcN
     · simp [ht]
   have h4 : ¬(w > nd.hw) := by omega
   have h5 : ¬(w < nd.hw ∧ w + 1 < nd.oldestRet) := by omega
-  have hhi : (if w + 4096 > nd.hw then nd.hw else w + 4096) = nd.hw := by
-    split <;> omega
+  have hhi : (if w + 4096 > nd.hw then nd.hw else w + 4096) = nd.hw := by split <;> omega
   refine ⟨hrw, ?_, ?_⟩
   · simp only [hrw, w14CdcRead, h1, ↓reduceIte, hp, Bool.true_eq_false, h3, h4, h5]
   · simp only [hrw, w14CdcRead, h1, ↓reduceIte, hp, Bool.true_eq_false, h3, h4, h5,
@@ -11243,8 +10026,7 @@ theorem w14_dist_htap_disjoint_ranges_no_pk_collision (a b : W14ShardRange) (pk 
     ¬(w14PkInRangeP a pk = true ∧ w14PkInRangeP b pk = true) := by
   intro ⟨ha, hb⟩
   simp only [w14PkInRangeP, Bool.and_eq_true, decide_eq_true_eq] at ha hb
-  simp only [w14RangesOverlapP, Bool.and_eq_false_iff, decide_eq_false_iff_not] at hdisj
-  omega
+  simp only [w14RangesOverlapP, Bool.and_eq_false_iff, decide_eq_false_iff_not] at hdisj; omega
 
 /-- Pure multi-shard HTAP state: per-shard LSN vector watermark and unified PK -> val map. -/
 structure W14DistHtapState where
@@ -11284,9 +10066,7 @@ private theorem w14_apply_ops_pointwise (f g : Int → Option Int) (ops : List (
   induction ops generalizing f g with
   | nil => exact hfg
   | cons p ps ih =>
-    rcases p with ⟨pk, ov⟩
-    apply ih
-    by_cases hkp : k = pk
+    cases p; rename_i pk ov; apply ih; by_cases hkp : k = pk
     · subst hkp; simp
     · have hkb : (k == pk) = false := by simp only [beq_eq_false_iff_ne]; exact hkp
       simp [hkb, hfg]
@@ -11304,8 +10084,7 @@ private theorem w14_apply_ops_comm_disjoint (rows : Int → Option Int)
       (w14_apply_ops_other_pk rows ops2 op1.1 habs2).symm
   · have habs1 : ∀ op1 ∈ ops1, op1.1 ≠ k := fun op1 hop1 heq => h1 ⟨op1, hop1, heq⟩
     rw [w14_apply_ops_other_pk _ ops1 k habs1]
-    exact w14_apply_ops_pointwise (w14ApplyOpsMap rows ops1) rows ops2 k
-      (w14_apply_ops_other_pk rows ops1 k habs1)
+    exact w14_apply_ops_pointwise (w14ApplyOpsMap rows ops1) rows ops2 k (w14_apply_ops_other_pk rows ops1 k habs1)
 
 /-- 43.2 Out-of-order inter-shard batch arrival commutes for disjoint shard ranges: applying
     shard `s1` then `s2` produces the exact same watermarks and unified row map as `s2` then `s1`. -/
@@ -11326,32 +10105,18 @@ theorem w14_dist_htap_disjoint_batches_commute (ranges : Nat → W14ShardRange)
     cases ha2 : w14DistHtapApply ranges st s2 lsn2 ops2 with
     | none => simp [ha2] at h21
     | some st2 =>
-      rw [ha2, Option.bind_some] at h21
-      unfold w14DistHtapApply at ha1
+      rw [ha2, Option.bind_some] at h21; unfold w14DistHtapApply at ha1; split at ha1; . simp at ha1
       split at ha1; · simp at ha1
-      split at ha1; · simp at ha1
-      rename_i _ hops1
-      injection ha1 with hst1; subst hst1
-      unfold w14DistHtapApply at ha2
+      rename_i _ hops1; injection ha1 with hst1; subst hst1; unfold w14DistHtapApply at ha2; split at ha2; . simp at ha2
       split at ha2; · simp at ha2
-      split at ha2; · simp at ha2
-      rename_i _ hops2
-      injection ha2 with hst2; subst hst2
-      unfold w14DistHtapApply at h12
-      split at h12; · simp at h12
-      injection h12 with heq12; subst heq12
-      unfold w14DistHtapApply at h21
-      split at h21; · simp at h21
-      injection h21 with heq21; subst heq21
-      constructor
-      · intro s
-        by_cases hs1 : s = s1
-        · subst hs1
-          have hne' : (s == s2) = false := by simp only [beq_eq_false_iff_ne]; exact hne
+      rename_i _ hops2; injection ha2 with hst2; subst hst2; unfold w14DistHtapApply at h12; split at h12; . simp at h12
+      injection h12 with heq12; subst heq12; unfold w14DistHtapApply at h21; split at h21; . simp at h21
+      injection h21 with heq21; subst heq21; constructor
+      . intro s; by_cases hs1 : s = s1
+        . subst hs1; have hne' : (s == s2) = false := by simp only [beq_eq_false_iff_ne]; exact hne
           simp [hne']
         · by_cases hs2 : s = s2
-          · subst hs2
-            have hne' : (s == s1) = false := by simp only [beq_eq_false_iff_ne]; exact Ne.symm hne
+          . subst hs2; have hne' : (s == s1) = false := by simp only [beq_eq_false_iff_ne]; exact Ne.symm hne
             simp [hne']
           · have h1' : (s == s1) = false := by simp only [beq_eq_false_iff_ne]; exact hs1
             have h2' : (s == s2) = false := by simp only [beq_eq_false_iff_ne]; exact hs2
@@ -11366,11 +10131,9 @@ theorem w14_dist_htap_disjoint_batches_commute (ranges : Nat → W14ShardRange)
           · exact absurd (by simp [h0]) hops2
           · rfl
         have hdisjOps : ∀ op1 ∈ ops1, ∀ op2 ∈ ops2, op1.1 ≠ op2.1 := by
-          intro op1 h1 op2 h2 heq
-          have hr1 := List.all_eq_true.mp hop1All op1 h1
-          have hr2 := List.all_eq_true.mp hop2All op2 h2
-          rw [heq] at hr1
-          exact w14_dist_htap_disjoint_ranges_no_pk_collision _ _ op2.1 hdisj ⟨hr1, hr2⟩
+          intro op1 h1 op2 h2 heq; have hr1 := List.all_eq_true.mp hop1All op1 h1
+          have hr2 := List.all_eq_true.mp hop2All op2 h2; rw [heq] at hr1
+          exact w14_dist_htap_disjoint_ranges_no_pk_collision _ _ op2.1 hdisj (.intro hr1 hr2)
         exact w14_apply_ops_comm_disjoint st.rows ops1 ops2 hdisjOps k
 
 /-- 43.3 Stale LSN (`lsn ≤ wm[sid]`) or out-of-range PK in `dist-htap-apply-shard-batch`
@@ -11387,8 +10150,7 @@ theorem w14_dist_htap_stale_or_oob_rejected_unchanged (ranges : Nat → W14Shard
     · have hall : ops.all (fun o => w14PkInRangeP (ranges sid) o.1) = false := by
         cases h0 : ops.all (fun o => w14PkInRangeP (ranges sid) o.1)
         · rfl
-        · have ht := List.all_eq_true.mp h0 op hop
-          rw [hoob] at ht; contradiction
+        . have ht := List.all_eq_true.mp h0 op hop; rw [hoob] at ht; contradiction
       simp [hle, hall]
 
 /-- Analytical `(count, sum)` fold over integer row values. -/
@@ -11407,8 +10169,7 @@ theorem w14_dist_htap_union_rebuild_sum_count_parity (shards : List (List Int)) 
   suffices ∀ (acc : Nat × Int) (ss : List (List Int)),
       (acc.1 + (w14HtapSumCount ss.flatten).1, acc.2 + (w14HtapSumCount ss.flatten).2) =
       ss.foldl (fun a sh => let r := w14HtapSumCount sh; (a.1 + r.1, a.2 + r.2)) acc by
-    have h := this (0, 0) shards
-    simpa using h
+    have h := this (0, 0) shards; simpa using h
   intro acc ss
   induction ss generalizing acc with
   | nil => simp [w14HtapSumCount]
@@ -11421,11 +10182,8 @@ theorem w14_dist_htap_union_rebuild_sum_count_parity (shards : List (List Int)) 
       intro a b
       induction a with
       | nil => simp [w14HtapSumCount]
-      | cons v vs iha =>
-        simp only [List.cons_append, w14HtapSumCount, iha]
-        ext <;> omega
-    rw [happ sh rest.flatten, ← ih (acc.1 + (w14HtapSumCount sh).1, acc.2 + (w14HtapSumCount sh).2)]
-    ext <;> omega
+      | cons v vs iha => simp only [List.cons_append, w14HtapSumCount, iha]; ext <;> omega
+    rw [happ sh rest.flatten, <- ih (acc.1 + (w14HtapSumCount sh).1, acc.2 + (w14HtapSumCount sh).2)]; ext <;> omega
 
 /-- Exact `suite-valid-p` predicate of `lib/db/backup_enc.aln`. -/
 def w14AdbeSuiteValidP (suite : Nat) : Bool :=
@@ -11448,23 +10206,15 @@ def w14DecLe : List Nat → Nat
   | b :: rest => b + 256 * w14DecLe rest
 
 private theorem w14_enc_le_len (k n : Nat) : (w14EncLe k n).length = k := by
-  induction k generalizing n with
-  | zero => rfl
-  | succ k ih => simp [w14EncLe, ih]
+  induction k generalizing n with | zero => rfl | succ k ih => simp [w14EncLe, ih]
 
-private theorem w14_dec_enc_le (k n : Nat) (h : n < 256 ^ k) :
-    w14DecLe (w14EncLe k n) = n := by
+private theorem w14_dec_enc_le (k n : Nat) (h : n < 256 ^ k) : w14DecLe (w14EncLe k n) = n := by
   induction k generalizing n with
-  | zero =>
-    simp only [Nat.pow_zero] at h
-    simp [w14EncLe, w14DecLe]; omega
+  | zero => simp only [Nat.pow_zero] at h; simp [w14EncLe, w14DecLe]; omega
   | succ k ih =>
     simp only [w14EncLe, w14DecLe]
-    have hdiv : n / 256 < 256 ^ k := by
-      have hp : 256 ^ (k + 1) = 256 ^ k * 256 := Nat.pow_succ 256 k
-      omega
-    rw [ih (n / 256) hdiv]
-    omega
+    have hdiv : n / 256 < 256 ^ k := by have hp : 256 ^ (k + 1) = 256 ^ k * 256 := Nat.pow_succ 256 k; omega
+    rw [ih (n / 256) hdiv]; omega
 
 /-- 64-byte `ADBE` v1 header fields serialized by `backup_enc.aln:encode-header`. -/
 structure W14AdbeHdr where
@@ -11540,8 +10290,7 @@ private theorem w14_drop_append_exact {α : Type} (xs ys : List α) (n : Nat) (h
     (xs ++ ys).drop n = ys := by
   subst h; exact List.drop_left
 
-private theorem w14_encode_header_len (h : W14AdbeHdr) (hv : w14AdbeHdrValid h) :
-    (w14EncodeHeader h).length = 64 := by
+private theorem w14_encode_header_len (h : W14AdbeHdr) (hv : w14AdbeHdrValid h) : (w14EncodeHeader h).length = 64 := by
   rcases hv with ⟨hm, _, _, _, _, hs, _, _, _⟩
   simp only [w14EncodeHeader, List.length_append, w14_enc_le_len, hm, hs]
 
@@ -11549,11 +10298,8 @@ private theorem w14_decode_encode_header (h : W14AdbeHdr) (hv : w14AdbeHdrValid 
     w14DecodeHeader (w14EncodeHeader h) = some h := by
   have hlen := w14_encode_header_len h hv
   rcases hv with ⟨hm, hver, hsuite, hgen, hlsn, hs, hcs, hcc, hpt⟩
-  unfold w14DecodeHeader
-  simp only [hlen, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
-  unfold w14EncodeHeader
-  simp only [List.append_assoc]
-  rw [w14_take_append_exact _ _ 4 hm, w14_drop_append_exact _ _ 4 hm]
+  unfold w14DecodeHeader; simp only [hlen, bne_self_eq_false, Bool.false_eq_true, reduceIte]; unfold w14EncodeHeader
+  simp only [List.append_assoc]; rw [w14_take_append_exact _ _ 4 hm, w14_drop_append_exact _ _ 4 hm]
   rw [w14_take_append_exact _ _ 2 (w14_enc_le_len 2 _), w14_drop_append_exact _ _ 2 (w14_enc_le_len 2 _)]
   rw [w14_take_append_exact _ _ 2 (w14_enc_le_len 2 _), w14_drop_append_exact _ _ 2 (w14_enc_le_len 2 _)]
   rw [w14_take_append_exact _ _ 8 (w14_enc_le_len 8 _), w14_drop_append_exact _ _ 8 (w14_enc_le_len 8 _)]
@@ -11563,8 +10309,7 @@ private theorem w14_decode_encode_header (h : W14AdbeHdr) (hv : w14AdbeHdrValid 
   rw [w14_take_append_exact _ _ 8 (w14_enc_le_len 8 _), w14_drop_append_exact _ _ 8 (w14_enc_le_len 8 _)]
   rw [w14_take_append_exact _ _ 8 (w14_enc_le_len 8 _)]
   rw [w14_dec_enc_le 2 _ hver, w14_dec_enc_le 2 _ hsuite, w14_dec_enc_le 8 _ hgen,
-      w14_dec_enc_le 8 _ hlsn, w14_dec_enc_le 4 _ hcs, w14_dec_enc_le 8 _ hcc,
-      w14_dec_enc_le 8 _ hpt]
+      w14_dec_enc_le 8 _ hlsn, w14_dec_enc_le 4 _ hcs, w14_dec_enc_le 8 _ hcc, w14_dec_enc_le 8 _ hpt]
 
 /-- ASCII bytes of `"aliendb-backup-v1"` bound into HKDF `info`. -/
 def w14AdbeDomainLabel : List Nat :=
@@ -11581,15 +10326,9 @@ theorem w14_adbe_hkdf_info_header_domain_separation (h1 h2 : W14AdbeHdr)
     (hv1 : w14AdbeHdrValid h1) (hv2 : w14AdbeHdrValid h2) (hne : h1 ≠ h2) :
     w14EncodeHeader h1 ≠ w14EncodeHeader h2 ∧ w14AdbeHkdfInfo h1 ≠ w14AdbeHkdfInfo h2 := by
   have henc : w14EncodeHeader h1 ≠ w14EncodeHeader h2 := by
-    intro heq
-    have hd := congrArg w14DecodeHeader heq
-    rw [w14_decode_encode_header h1 hv1, w14_decode_encode_header h2 hv2] at hd
-    injection hd with h12
-    exact hne h12
-  refine ⟨henc, ?_⟩
-  intro hinfo
-  unfold w14AdbeHkdfInfo at hinfo
-  exact henc (List.append_cancel_left hinfo)
+    intro heq; have hd := congrArg w14DecodeHeader heq
+    rw [w14_decode_encode_header h1 hv1, w14_decode_encode_header h2 hv2] at hd; injection hd with h12; exact hne h12
+  refine .intro henc ?_; intro hinfo; unfold w14AdbeHkdfInfo at hinfo; exact henc (List.append_cancel_left hinfo)
 
 /-- Exact `all-zero-bytes-p` predicate of `lib/db/backup_enc.aln`. -/
 def w14AllZeroBytesP (bs : List Nat) : Bool :=
@@ -11604,8 +10343,7 @@ def w14DeriveKeysValid (masterKey salt : List Nat) : Bool :=
 theorem w14_adbe_all_zero_key_or_salt_rejected (masterKey salt : List Nat)
     (hbad : w14AllZeroBytesP masterKey = true ∨ w14AllZeroBytesP salt = true) :
     w14DeriveKeysValid masterKey salt = false := by
-  unfold w14DeriveKeysValid
-  rcases hbad with h1 | h2
+  unfold w14DeriveKeysValid; rcases hbad with h1 | h2
   · simp [h1]
   · simp [h2]
 
@@ -11620,11 +10358,9 @@ theorem w14_adbe_open_length_preguard_prevents_wrap (ptlen ccnt bodyAvail : Nat)
     (hok : w14OpenLengthGuard ptlen ccnt bodyAvail = true) :
     ccnt * 16 ≤ bodyAvail ∧ ptlen + ccnt * 16 = bodyAvail := by
   simp only [w14OpenLengthGuard, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hok
-  rcases hok with ⟨⟨hpt, hcc⟩, heq⟩
-  constructor
-  · have h1 : ccnt * 16 ≤ (bodyAvail / 16) * 16 := Nat.mul_le_mul_right 16 hcc
-    have h2 : (bodyAvail / 16) * 16 ≤ bodyAvail := Nat.div_mul_le_self bodyAvail 16
-    exact Nat.le_trans h1 h2
+  cases hok; rename_i h1_ heq; cases h1_; rename_i hpt hcc; constructor
+  . have h1 : ccnt * 16 <= (bodyAvail / 16) * 16 := Nat.mul_le_mul_right 16 hcc
+    have h2 : (bodyAvail / 16) * 16 <= bodyAvail := Nat.div_mul_le_self bodyAvail 16; exact Nat.le_trans h1 h2
   · omega
 
 /-- Exact per-chunk XOR nonce derivation of `backup_enc.aln:chunk-nonce`:
@@ -11634,24 +10370,19 @@ def w14ChunkNonce (baseLo baseHi idx : Nat) : Nat × Nat :=
 
 private theorem w14_nat_xor_left_inj (a x y : Nat) (h : a ^^^ x = a ^^^ y) : x = y := by
   have h1 : a ^^^ (a ^^^ x) = a ^^^ (a ^^^ y) := congrArg (fun z => a ^^^ z) h
-  rw [← Nat.xor_assoc, Nat.xor_self, Nat.zero_xor, ← Nat.xor_assoc, Nat.xor_self, Nat.zero_xor] at h1
-  exact h1
+  rw [<- Nat.xor_assoc, Nat.xor_self, Nat.zero_xor, <- Nat.xor_assoc, Nat.xor_self, Nat.zero_xor] at h1; exact h1
 
 /-- 43.9 Per-chunk XOR nonce uniqueness: for all distinct chunk indices `i ≠ j` below `2^60`,
     `chunk-nonce(base, i) ≠ chunk-nonce(base, j)`. -/
 theorem w14_adbe_chunk_nonce_unique (baseLo baseHi i j : Nat)
     (hi : i < 2 ^ 60) (hj : j < 2 ^ 60) (hne : i ≠ j) :
     w14ChunkNonce baseLo baseHi i ≠ w14ChunkNonce baseLo baseHi j := by
-  intro heq
-  unfold w14ChunkNonce at heq
-  simp only [Prod.mk.injEq] at heq
+  intro heq; unfold w14ChunkNonce at heq; simp only [Prod.mk.injEq] at heq
   have hlo : i % 4294967296 = j % 4294967296 := w14_nat_xor_left_inj baseLo _ _ heq.1
-  have hhiMod : (i / 4294967296) % 4294967296 = (j / 4294967296) % 4294967296 :=
-    w14_nat_xor_left_inj baseHi _ _ heq.2
+  have hhiMod : (i / 4294967296) % 4294967296 = (j / 4294967296) % 4294967296 := w14_nat_xor_left_inj baseHi _ _ heq.2
   have hiDiv : i / 4294967296 < 4294967296 := by omega
   have hjDiv : j / 4294967296 < 4294967296 := by omega
-  rw [Nat.mod_eq_of_lt hiDiv, Nat.mod_eq_of_lt hjDiv] at hhiMod
-  have hij : i = j := by omega
+  rw [Nat.mod_eq_of_lt hiDiv, Nat.mod_eq_of_lt hjDiv] at hhiMod; have hij : i = j := by omega
   exact hne hij
 
 /-- Exact anti-rollback check of `backup-enc-open`: requires `gen ≥ minExpectedGen`. -/
